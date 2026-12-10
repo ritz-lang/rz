@@ -42,8 +42,16 @@
 # prompt no DOOM key reached (AGAST #5661); held forward walks 35 tics a
 # second of clock, not one tic a frame (AGAST #5818), and Up held with one
 # key-down and one key-up walks the whole hold: the pane reports the
-# release, so there is no keyboard-repeat gap (AGAST #5964). Another boot
-# runs `-- mode=prismd`:
+# release, so there is no keyboard-repeat gap (AGAST #5964). A panda boot
+# runs /bin/panda from the terminal on a machine with `make prism`'s ivshmem
+# window, its own ESP's image carrying panic-panda's assets at the
+# /src/rz path panda opens. prism_session.py's fake renderer answers each
+# request with a solid frame (no host Vulkan): the frame must fill the
+# centered third, a pointer drag across it must leave at most three rows of
+# text on the terminal (panda reads its pty raw, so the session's `P x y b`
+# lines are not echoed), and `q` must take the window down, the region as it
+# was before panda, after panda counted the drag's pointer lines (AGAST
+# #6141). Another boot runs `-- mode=prismd`:
 # init starts /bin/prismd and /bin/prism_client, the client creates a surface
 # on a buffer prismd grants, prismd composites it and logs a frame time, the
 # client disconnects, and init's exit powers the machine off. Its transcript
@@ -107,7 +115,8 @@
 #        PRISMD_BOOTS=N  boot `-- mode=prismd` N times, each checked (default 1)
 #        PRISM_STAGES=S  run only these stages, in this order (default all):
 #                        session (no serial port), serial (COM1 on a file),
-#                        ps2, virtio-gpu, vkcube, doom, dash, split (`-- mode=
+#                        ps2, virtio-gpu, vkcube, doom, dash, panda
+#                        (/bin/panda's window over ivshmem), split (`-- mode=
 #                        prism-v2`), prismd (`-- mode=prismd`, the stress
 #                        run with PRISMD_BOOTS), home (a write and a
 #                        read-back across a reboot of one /home disk, AGAST
@@ -154,7 +163,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # image and this run's ESP, so PRISM_STAGES can run any of them alone. The
 # gate runs every stage, in this order, one boot at a time: two TCG Prism
 # guests at once slow DOOM under its pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 virtio-gpu vkcube doom dash split prismd home home-rebuild"
+ALL_STAGES="session serial ps2 virtio-gpu vkcube doom dash panda split prismd home home-rebuild"
 stages="${PRISM_STAGES:-$ALL_STAGES}"
 for stage in $stages; do
     case " $ALL_STAGES " in
@@ -204,7 +213,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial virtio-gpu vkcube doom dash m1 home-write home-read; do
+        for b in no-serial ps2 serial virtio-gpu vkcube doom dash panda m1 home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -231,13 +240,20 @@ mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 # The splash ships pre-decoded, as the image build writes it.
 python3 "$INDIUM_DIR/tools/prism_art.py" xrgb "$INDIUM_DIR/assets/indium.png" "$WORK/indium.xrgb" \
     || { echo "FAIL: the splash art did not convert"; exit 1; }
-python3 "$PROJECTS_DIR/harland/tools/mkinitramfs.py" \
-    --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    --file "$PROJECTS_DIR/doom/test/fixtures/e1m1.wad:/share/doom/e1m1.wad" \
-    --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
-    --file "$INDIUM_DIR/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png" \
-    --output "$WORK/initramfs.tar" >/dev/null \
-    || { echo "FAIL: mkinitramfs failed"; exit 1; }
+# The image every boot packs: the staged /bin and /test, DOOM's map, the
+# splash and the wallpaper. $1 is the tar to write; the rest are more
+# mkinitramfs arguments.
+pack_initramfs() {
+    local out="$1"
+    shift
+    python3 "$PROJECTS_DIR/harland/tools/mkinitramfs.py" \
+        --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+        --file "$PROJECTS_DIR/doom/test/fixtures/e1m1.wad:/share/doom/e1m1.wad" \
+        --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
+        --file "$INDIUM_DIR/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png" \
+        "$@" --output "$out" >/dev/null
+}
+pack_initramfs "$WORK/initramfs.tar" || { echo "FAIL: mkinitramfs failed"; exit 1; }
 initramfs_files="$(tar -tf "$WORK/initramfs.tar")" \
     || { echo "FAIL: cannot list the initramfs"; exit 1; }
 for tool in $SHIPPED_TOOLS; do
@@ -368,6 +384,29 @@ qemu_home+=(
     -device "virtio-blk-pci,drive=storage"
 )
 
+# The panda machine (AGAST #6141): `make prism`'s ivshmem window, a 64 MiB
+# host file the fake renderer in prism_session.py fills, and its own ESP.
+# /bin/panda opens its assets under /src/rz, the src layer `make prism`'s
+# image carries and this run's image does not: the panda ESP's image adds
+# panic-panda's assets there, so no other boot packs 30 MB it never reads.
+PANDA_ESP="$WORK/panda-esp"
+PANDA_SHM="$WORK/panda-shm"
+PANDA_ASSETS="/src/rz/projects/panic-panda/assets"
+qemu_panda=()
+for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
+    if [ "${qemu_machine[$i]}" = "-drive" ] \
+            && [ "${qemu_machine[$((i + 1))]:-}" = "format=raw,file=fat:rw:$WORK/esp" ]; then
+        qemu_panda+=(-drive "format=raw,file=fat:rw:$PANDA_ESP")
+        i=$((i + 1))
+        continue
+    fi
+    qemu_panda+=("${qemu_machine[$i]}")
+done
+qemu_panda+=(
+    -object "memory-backend-file,id=panda-mb,size=64M,mem-path=$PANDA_SHM,share=on"
+    -device "ivshmem-plain,memdev=panda-mb"
+)
+
 # The accelerator flags PRISM_ACCEL asks for: none for TCG, -enable-kvm for KVM.
 accel=()
 [ "${PRISM_ACCEL:-tcg}" = "kvm" ] && accel=(-enable-kvm)
@@ -389,6 +428,10 @@ boot() {
     [ "$scenario" = "virtio-gpu" ] && machine=("${qemu_vgpu[@]}")
     [ "$scenario" = "doom" ] && vk=(--doom)
     [ "$scenario" = "dash" ] && vk=(--dash)
+    if [ "$scenario" = "panda" ]; then
+        vk=(--panda "$PANDA_SHM")
+        machine=("${qemu_panda[@]}")
+    fi
     # The M1.5 and prismd stages rewrite the ESP's cmdline.
     printf '%s\n' "$PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
@@ -820,6 +863,33 @@ stage_dash() {
     fi
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: dash draws each process's command at the COMMAND column, refresh after refresh, and q returns to the prompt"
+}
+
+# The panda boot (AGAST #6141): its ESP is the shared one's loader and
+# kernel with an image that also carries panda's assets, and its ivshmem
+# window starts empty, so no request is acked before panda publishes one.
+stage_panda() {
+    local rc=0 out marker
+    [ -f "$INITRAMFS_BIN/panda.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/panda.elf" >&2; return 1; }
+    mkdir -p "$PANDA_ESP/EFI/BOOT" "$PANDA_ESP/harland"
+    pack_initramfs "$PANDA_ESP/harland/initramfs.tar" \
+            --dir "$PROJECTS_DIR/panic-panda/assets:$PANDA_ASSETS" \
+        || { echo "FAIL: mkinitramfs failed for the panda image" >&2; return 1; }
+    cp "$LOADER_EFI" "$PANDA_ESP/EFI/BOOT/BOOTX64.EFI"
+    cp "$KERNEL_ELF" "$PANDA_ESP/harland/kernel.elf"
+    printf '%s\n' "$PRISM_CMDLINE" > "$PANDA_ESP/harland/cmdline"
+    rm -f "$PANDA_SHM"
+    truncate -s 64M "$PANDA_SHM"
+    out="$(boot panda none panda)" || rc=1
+    printf '%s\n' "$out"
+    for marker in "PANDA UP" "PANDA QUIET" "PANDA CLOSED"; do
+        if ! printf '%s\n' "$out" | grep -qF "$marker"; then
+            echo "FAIL: the panda boot did not report '$marker' (AGAST #6141)" >&2
+            rc=1
+        fi
+    done
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: panda's window shows its frame, a drag over it leaves its terminal quiet, and q takes it down"
 }
 
 stage_split() {

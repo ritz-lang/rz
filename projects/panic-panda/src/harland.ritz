@@ -2,96 +2,118 @@
 #
 # Prints the private OSC the session answers with a centered third of the
 # screen, publishes the scene into the ivshmem window, and reads pointer
-# lines from the terminal that started it. The framebuffer is not mapped:
-# mapping it would take the session's frame.
+# lines from the terminal that started it, in raw mode so they are not
+# echoed back onto it. Ctrl-C, Ctrl-D or `q` quits; every way out closes the
+# window. The terminal gets one line at the start and one at the end, each
+# copied to the kernel console. The framebuffer is not mapped: mapping it
+# would take the session's frame.
 
-import coreutils.ps { ps_collect }
+import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_borrow, fd_stdin }
 import ritzlib.frame { FbInfo, IvshmemMap, fb_info, ivshmem_map }
 import ritzlib.io { prints }
 import ritzlib.os.pid { process_id }
-import ritzlib.span { Span, span_empty, span_from_ptr }
+import ritzlib.span { Span, span_from_ptr }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.termsession { TermSession, term_enter_raw }
 
+import lib.input { Fed, LineReader }
 import lib.scene { Scene, SceneError }
 import lib.window { Window, floating_window }
 
 const ASSETS: StrView = "/src/rz/projects/panic-panda/assets"
+const OPEN_WINDOW: StrView = "\e]5465;panda\x07"
+const CLOSE_WINDOW: StrView = "\e]5465;panda-close\x07"
 # Past the process fd table. write of this number is the kernel console,
 # so the line reaches COM1. A port instruction here is a #GP.
 const CONSOLE_FD: i32 = 256
-const LINE_MAX: i64 = 128
+const READ_CHUNK: i64 = 128
+
+# What a run of the window did, for the closing line.
+struct Served
+    lines: i64              # pointer lines read
+    frames: i64             # frames published, the first included
 
 pub fn main(args: Span<StrView>) -> i32
     let _args: Span<StrView> = args
-    prints("\e]5465;panda\x07")
-    let pid: i32 = process_id()
-    var line: String = string_new()
-    format_into(@&line, "panda pid {pid}\n")
-    say(@&line)
-    let listing = ps_collect(span_empty<StrView>())
-    say_view(listing.out.as_view())
+    prints(OPEN_WINDOW)
+    defer prints(CLOSE_WINDOW)
     let info: FbInfo = match fb_info()
         Ok(mode) => mode
         Err(_) =>
-            say_view("panda: no framebuffer\n")
+            say("panda: no framebuffer\n")
             return 1
     if info.width == 0 or info.height == 0
-        say_view("panda: no framebuffer\n")
+        say("panda: no framebuffer\n")
         return 1
     let window: Window = floating_window(info.width as i64, info.height as i64)
-    var placed: String = string_new()
-    format_into(@&placed, "panda window {window.width}x{window.height} at {window.x},{window.y}\n")
-    say(@&placed)
     let mapped: IvshmemMap = match ivshmem_map()
         Ok(got) => got
         Err(_) =>
-            say_view("panda: no shared frame\n")
+            say("panda: no shared frame\n")
             return 1
     if mapped.va == 0 or mapped.size == 0
-        say_view("panda: no shared frame\n")
+        say("panda: no shared frame\n")
         return 1
     match Scene.open(ASSETS, window.width, window.height)
         Ok(opened) =>
             var scene: Scene = opened
-            serve(@&scene, mapped.va as *u8, mapped.size as i64)
+            let pid: i32 = process_id()
+            var started: String = string_new()
+            let w: i64 = window.width
+            let h: i64 = window.height
+            format_into(@&started, "panda pid {pid}: {w}x{h} at {window.x},{window.y}; q quits\n")
+            say(started.as_view())
+            let shared: Span<u8> = span_from_ptr<u8>(mapped.va as *u8, mapped.size as i64)
+            let served: Served = serve(@&scene, shared)
+            var ended: String = string_new()
+            format_into(@&ended, "panda: {served.lines} pointer lines, {served.frames} frames\n")
+            say(ended.as_view())
             0
         Err(e) =>
-            say_view(scene_why(e))
+            say(scene_why(e))
             1
 
-fn serve(scene: @&Scene, base: *u8, size: i64)
-    let dst: Span<u8> = span_from_ptr<u8>(base, size)
-    var seq: i64 = 1
-    if not scene.publish(dst, seq as u32)
-        say_view("panda: the request does not fit\n")
-        return
+impl Served
+    # One line from the terminal: a pointer line moves the view and
+    # publishes the next frame into `dst`; anything else is ignored.
+    fn take(self: @&Served, scene: @&Scene, dst: Span<u8>, line: StrView)
+        if not scene.apply_line(line)
+            return
+        self.lines += 1
+        self.frames += 1
+        let _sent: bool = scene.publish(dst, self.frames as u32)
+
+# Publish the first frame into `dst`, then one per pointer line until a quit
+# key, the end of input or a read error. The terminal is raw for as long as
+# this runs.
+fn serve(scene: @&Scene, dst: Span<u8>) -> Served
+    var served: Served = Served { lines: 0, frames: 0 }
+    if not scene.publish(dst, 1)
+        say("panda: the request does not fit\n")
+        return served
+    served.frames = 1
     let input: Fd = fd_stdin()
-    var buf: [LINE_MAX]u8
-    var acc: [LINE_MAX]u8
-    var acc_len: i64 = 0
+    # Held, not matched: dropping it when this returns gives the shell its
+    # terminal back.
+    let raw: Result<TermSession, Errno> = term_enter_raw(input.raw())
+    if raw.is_err()
+        say("panda: stdin is not a terminal; q quits after Enter\n")
+    var reader: LineReader = LineReader.new()
+    var buf: [READ_CHUNK]u8
     let chunk: Span<u8> = @buf
     loop
         let n: i64 = match input.read(chunk)
             Ok(got) => got
-            Err(_) => return
+            Err(_) => return served
         if n == 0
-            return
-        var i: i64 = 0
-        while i < n
-            let b: u8 = buf[i]
-            i = i + 1
-            if acc_len < LINE_MAX
-                acc[acc_len] = b
-                acc_len = acc_len + 1
-            if b == '\n' or acc_len == LINE_MAX
-                let text: StrView = StrView { ptr: @acc[0], len: acc_len }
-                if scene.apply_line(text)
-                    note(text)
-                    seq = seq + 1
-                    let _sent: bool = scene.publish(dst, seq as u32)
-                acc_len = 0
+            return served
+        for i in 0..n
+            match reader.feed(buf[i])
+                Fed.Pending => pass
+                Fed.Quit => return served
+                Fed.Line => served.take(scene, dst, reader.line())
 
 fn scene_why(e: SceneError) -> StrView
     match e
@@ -100,17 +122,10 @@ fn scene_why(e: SceneError) -> StrView
         BadShader => "panda: a shader module is not SPIR-V\n"
         BadTexture => "panda: a texture is not KTX\n"
 
-fn say(text: @String)
-    prints(text.as_view())
-    note(text.as_view())
-
-fn say_view(text: StrView)
+# `text` on the terminal and on the kernel console, the copy a serial log
+# can read. A console failure leaves the terminal copy.
+fn say(text: StrView)
     prints(text)
-    note(text)
-
-# `text` on the kernel console. The terminal already has it; this is the
-# copy a serial log can read. A failure here leaves that terminal copy.
-fn note(text: StrView)
     let console: Fd = fd_borrow(CONSOLE_FD)
     match console.write_str(text)
         Ok(_) => pass

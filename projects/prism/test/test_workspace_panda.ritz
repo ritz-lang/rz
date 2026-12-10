@@ -1,0 +1,89 @@
+# test_workspace_panda.ritz - the panda window follows its program: up at
+# its request, down at its close, and what it covered painted again.
+#
+# The pane runs a stand-in for /bin/panda: it asks for the window, waits for
+# a key, then closes it, as panda does on `q`.
+
+import ritzlib.input { InputEvent, EV_KEY, KEY_PRESS, KEY_RELEASE }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+
+import backend.scanout { RamFrame }
+import test.support.counting_frame { CountingFrame }
+import session.desk { Session }
+import session.tile { tile_rect }
+import session.workspace { Workspace, workspace_paint }
+import term.terminal { Terminal, spawn }
+import types.picture { Picture }
+
+const W: i64 = 640
+const H: i64 = 400
+const WALLPAPER: u32 = 0x00203040
+const WAIT_MS: i64 = 5000
+const POLL_MS: i64 = 5
+const KEY_Q: u16 = 16
+
+# The stand-in's script, and the two writes it makes: $1 before the key,
+# $2 after it.
+const STANDIN: StrView = "stty raw -echo; printf \"$1\"; head -c 1 >/dev/null; printf \"$2\"; cat"
+const OPENS: StrView = "\e]5465;panda\x07ready\r\n"
+const CLOSES: StrView = "\e]5465;panda-close\x07done\r\n"
+
+fn key(code: u16, value: i32) -> InputEvent
+    InputEvent { kind: EV_KEY, code: code, value: value }
+
+# A one-pane desktop running the stand-in, painted once, after it asked for
+# the window. None where this host cannot open a pty (the test then skips).
+[[test_helper]]
+fn desktop_with_panda() -> Option<Workspace>
+    let argv: [6]StrView = ["sh", "-c", STANDIN, "panda", OPENS, CLOSES]
+    let terminal: Terminal = match spawn("/bin/sh", @argv, 40, 10)
+        Ok(t) => t
+        Err(_) => return None
+    let wallpaper: Picture = Picture.solid(W, H, WALLPAPER)
+    let session: Session = Session.pane(tile_rect(W, H))
+    var ws: Workspace = Workspace.with_terminal(session, terminal, wallpaper, W, H)
+    var frame = RamFrame.new(W, H)
+    workspace_paint(@&ws, @&frame)
+    assert wait_for_line(@&ws, "ready"), "the stand-in starts"
+    Some(ws)
+
+# Pump the pane's program until the focused pane shows `want` on some row,
+# or the deadline passes.
+fn wait_for_line(ws: @&Workspace, want: StrView) -> bool
+    let deadline: i64 = now_millis() + WAIT_MS
+    while now_millis() < deadline
+        let _changed: bool = ws.pump()
+        match ws.focused_session()
+            Some(s) =>
+                if s.shows_line(want)
+                    return true
+            None => return false
+        sleep_ms(POLL_MS)
+    false
+
+[[test]]
+fn test_the_panda_request_puts_the_window_up() -> i32
+    var ws: Workspace = match desktop_with_panda()
+        Some(w) => w
+        None => return 0
+    assert ws.shows_panda(), "the request is taken"
+    0
+
+[[test]]
+fn test_the_panda_close_takes_the_window_down_and_repaints_under_it() -> i32
+    var ws: Workspace = match desktop_with_panda()
+        Some(w) => w
+        None => return 0
+    var out = CountingFrame.new(W, H)
+    workspace_paint(@&ws, @&out)
+    ws.key_event(key(KEY_Q, KEY_PRESS))
+    ws.key_event(key(KEY_Q, KEY_RELEASE))
+    assert wait_for_line(@&ws, "done"), "the stand-in closed its window"
+    assert not ws.shows_panda(), "the window is down"
+    out.written = 0
+    workspace_paint(@&ws, @&out)
+    assert out.written >= W * H, "the whole desktop is painted again"
+    0

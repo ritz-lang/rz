@@ -69,6 +69,20 @@ the tics it walked, each within 10%: the pane reports the release, so the
 walk has no repeat gap. Prints `DOOM MENU`, `DOOM WALK`, `DOOM FRAMES`,
 `DOOM EXIT`, `DOOM PACE`, `DOOM FPS` and `PASS`.
 
+`--panda SHM` runs the panda-window scenario instead, on a machine whose
+ivshmem window is the host file SHM: a fake renderer here answers each
+request /bin/panda publishes with a solid PANDA_RGB frame, acked the way
+panic-panda's vkrender daemon acks one, so no host Vulkan is needed. After
+the login `panda` at the prompt must put that colour up in the centered
+third of the screen; a pointer drag across it (QMP abs events on the
+virtio tablet, which the session writes to panda's pty as `P x y buttons`
+lines) must leave at most PANDA_QUIET_ROWS new rows of text on the
+terminal after panda's start line, since panda reads its pty raw and
+nothing echoes the lines; then `q` must take the window down, the region
+showing what it showed before panda ran, and panda's closing line must
+count the pointer lines it read. Prints `PANDA UP`, `PANDA QUIET <rows>`,
+`PANDA CLOSED` and `PASS`.
+
 `--ssh PORT USER` runs the ssh scenario instead: after the login, the
 terminal runs the shipped `/bin/ssh -i /keys/id_ed25519 ... id`,
 whose screen must show the remote `uid=` line and `SSHOK=0`; then the same
@@ -94,9 +108,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import mmap
 import re
+import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -310,6 +327,43 @@ PING_LINE = "p i n g spc 1 dot 1 dot 1 dot 1 ret"
 PING_PROBE = "icmp_seq="
 PING_STOP_S = 5.0
 NUMBERED_LINE = re.compile(r"line (\d+)")
+
+# The panda scenario (`--panda SHM`). /bin/panda asks the session for the
+# centered third of the screen and publishes a render request into the
+# ivshmem window (panic-panda lib/wire.ritz): magic, version 1, seq at 8,
+# ack at 12, width and height at 16 and 20, RGBA8 pixels at byte 4096.
+PANDA = "p a n d a ret"
+PANDA_QUIT = "q"
+PANDA_MAGIC = 0x50414E44
+PANDA_VERSION = 1
+PANDA_OFF_SEQ = 8
+PANDA_OFF_ACK = 12
+PANDA_OFF_SIZE = 16
+PANDA_PIXEL_OFF = 4096
+PANDA_MAX_EDGE = 4096
+# The fake renderer's fill: magenta is in neither the wallpaper nor the
+# terminal's palette, so a region of it is the panda frame and nothing else.
+PANDA_RGB = (0xFF, 0x00, 0xFF)
+# How the window region is sampled, and how much of it must be the frame
+# while panda runs, or match the screen before panda once it has quit (the
+# pointer's cross is painted there once the window is down).
+PANDA_STEP = 4
+PANDA_SHOWN_PERCENT = 98
+PANDA_RESTORED_PERCENT = 99
+# The drag: left button down inside the window, PANDA_DRAG_STEPS moves
+# across its middle, button up. Each step is a pointer line on panda's pty.
+PANDA_DRAG_STEPS = 24
+PANDA_DRAG_GAP_S = 0.03
+# The rows of text panda's terminal may gain after its start line while the
+# drag runs: a cooked pty echoes every pointer line as a row.
+PANDA_QUIET_ROWS = 3
+PANDA_SETTLE_S = 1.5
+PANDA_UP_TIMEOUT_S = 60.0
+PANDA_CLOSE_TIMEOUT_S = 15.0
+PANDA_START = "panda pid "
+PANDA_END = re.compile(r"panda: (\d+) pointer lines, (\d+) frames")
+# The virtio tablet's absolute axes, as QMP's input-send-event takes them.
+TABLET_MAX = 0x7FFF
 
 # The --ssh scenario: the shipped /bin/ssh in a prismterm, against a hermetic
 # sshd the boot test started on the host (10.0.2.2 through netd). The private
@@ -1330,6 +1384,137 @@ def hold_key(qmp: fbcon_screen.Qmp, key: str, seconds: float) -> float:
     return time.monotonic() - start
 
 
+def panda_window(width: int, height: int) -> tuple[int, int, int, int]:
+    """The panda window, (x, y, w, h): the centered third of the screen, as
+    prism's session/panda_frame.ritz frame_window places it."""
+    w, h = width // 3, height // 3
+    return (width - w) // 2, (height - h) // 2, w, h
+
+
+def region_percent(width: int, rect: tuple[int, int, int, int], same) -> float:
+    """The percentage of `rect`'s PANDA_STEP grid where `same(x, y)` holds."""
+    x0, y0, w, h = rect
+    total = hits = 0
+    for y in range(y0, y0 + h, PANDA_STEP):
+        for x in range(x0, x0 + w, PANDA_STEP):
+            total += 1
+            if same(x, y):
+                hits += 1
+    return 100.0 * hits / total if total else 0.0
+
+
+def panda_shown_percent(width: int, height: int, rgb: bytes) -> float:
+    """How much of the panda window is the fake renderer's fill."""
+    return region_percent(width, panda_window(width, height),
+                          lambda x, y: pixel(rgb, width, x, y) == PANDA_RGB)
+
+
+def panda_restored_percent(width: int, height: int, rgb: bytes, before: bytes) -> float:
+    """How much of the panda window shows what the screen `before` showed."""
+    return region_percent(width, panda_window(width, height),
+                          lambda x, y: pixel(rgb, width, x, y) == pixel(before, width, x, y))
+
+
+def decode_beside_panda(width: int, height: int, rgb: bytes,
+                        face: tuple[int, int, dict[int, str]]) -> list[str]:
+    """The terminal's text left of the panda window, every row: the window
+    covers the middle columns, and its pixels are not text."""
+    font_w = face[0]
+    ox, _oy = tile_origin(width, height)
+    cols = max((panda_window(width, height)[0] - ox) // font_w, 1)
+    return decode(width, height, rgb, face, cols=cols)
+
+
+def panda_rows_after_start(lines: list[str]) -> int | None:
+    """The rows of text after panda's start line, or None before it shows."""
+    start = next((i for i, line in enumerate(lines) if line.startswith(PANDA_START)), None)
+    if start is None:
+        return None
+    return sum(1 for line in lines[start + 1:] if line)
+
+
+def panda_prompt_back(lines: list[str]) -> bool:
+    """Whether panda's closing line shows with a fresh prompt after it. The
+    pointer's cross, left where the drag ended, may read as a stray cell
+    below, so the prompt need not be the last row."""
+    end = next((i for i, line in enumerate(lines) if PANDA_END.search(line)), None)
+    return end is not None and any(line == "rzsh>" for line in lines[end + 1:])
+
+
+def tablet_event(axis: str, pixel_at: int, extent: int) -> dict:
+    """One absolute axis event at pixel `pixel_at` of `extent` pixels."""
+    value = round(pixel_at * TABLET_MAX / max(extent - 1, 1))
+    return {"type": "abs", "data": {"axis": axis, "value": value}}
+
+
+def pointer_to(qmp: fbcon_screen.Qmp, width: int, height: int, x: int, y: int,
+               button: bool | None = None) -> None:
+    """Move the tablet to (x, y), then press (True) or release (False) the
+    left button, or leave it."""
+    events = [tablet_event("x", x, width), tablet_event("y", y, height)]
+    if button is not None:
+        events.append({"type": "btn", "data": {"down": button, "button": "left"}})
+    reply = qmp.call("input-send-event", events=events)
+    if "error" in reply:
+        raise ConnectionError(f"input-send-event pointer: {reply['error']}")
+
+
+def drag_across_panda(qmp: fbcon_screen.Qmp, width: int, height: int) -> int:
+    """Drag left to right across the panda window's middle, left button
+    held. The input events sent."""
+    x0, y0, w, h = panda_window(width, height)
+    y = y0 + h // 2
+    left, right = x0 + w // 4, x0 + 3 * w // 4
+    pointer_to(qmp, width, height, left, y)
+    pointer_to(qmp, width, height, left, y, True)
+    for step in range(1, PANDA_DRAG_STEPS + 1):
+        time.sleep(PANDA_DRAG_GAP_S)
+        pointer_to(qmp, width, height, left + (right - left) * step // PANDA_DRAG_STEPS, y)
+    pointer_to(qmp, width, height, right, y, False)
+    return PANDA_DRAG_STEPS + 3
+
+
+def fake_render(shm, rgba: bytes) -> bool:
+    """Answer one pending request in the shared window `shm` with a solid
+    `rgba` frame, the order vkrender.c's daemon keeps: a published seq not
+    yet acked, the size read, the pixels written, then ack stored only if
+    the guest has not published another meanwhile. False when nothing was
+    pending."""
+    magic, version, seq, ack = struct.unpack_from("<IIII", shm, 0)
+    if seq == 0 or seq == ack or magic != PANDA_MAGIC or version != PANDA_VERSION:
+        return False
+    w, h = struct.unpack_from("<II", shm, PANDA_OFF_SIZE)
+    end = PANDA_PIXEL_OFF + w * h * 4
+    if w == 0 or h == 0 or w > PANDA_MAX_EDGE or h > PANDA_MAX_EDGE or end > len(shm):
+        return False
+    shm[PANDA_PIXEL_OFF:end] = rgba * (w * h)
+    if struct.unpack_from("<I", shm, PANDA_OFF_SEQ)[0] == seq:
+        struct.pack_into("<I", shm, PANDA_OFF_ACK, seq)
+    return True
+
+
+class FakeRenderer(threading.Thread):
+    """The host side of the panda window without Vulkan: polls the ivshmem
+    file and fills every request with PANDA_RGB."""
+
+    POLL_S = 0.002
+
+    def __init__(self, path: str):
+        super().__init__(daemon=True)
+        self.path = path
+        self.stopping = threading.Event()
+        self.frames = 0
+
+    def run(self) -> None:
+        rgba = bytes(PANDA_RGB) + b"\xff"
+        with open(self.path, "r+b") as f, mmap.mmap(f.fileno(), 0) as shm:
+            while not self.stopping.is_set():
+                if fake_render(shm, rgba):
+                    self.frames += 1
+                else:
+                    time.sleep(self.POLL_S)
+
+
 def frame_is_solid(width: int, height: int, rgb: bytes) -> bool:
     """True when every FRAME_STEP grid pixel is one colour: DOOM's first
     frame, up while it reads the wad and before its menu."""
@@ -1713,6 +1898,12 @@ def watch(args: argparse.Namespace) -> int:
     has_tablet = any("virtio-tablet-pci" in a for a in args.qemu)
     pointer_empty = b""
     pointer_box: tuple[int, int, int, int] | None = None
+    # The panda scenario: the screen before panda ran, and its host side.
+    panda_before = b""
+    renderer = None
+    if args.panda is not None:
+        renderer = FakeRenderer(args.panda)
+        renderer.start()
     why = "timeout"
     rc = EXIT_FAIL
     qmp = None
@@ -1806,6 +1997,11 @@ def watch(args: argparse.Namespace) -> int:
                     if args.dash:
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
                         phase = "dash-terminal"
+                        time.sleep(0.1)
+                        continue
+                    if args.panda is not None:
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
+                        phase = "panda-terminal"
                         time.sleep(0.1)
                         continue
                     late = type_timed(qmp, shots, art, face, WRONG, "login", key_budget, deadline)
@@ -2483,6 +2679,93 @@ def watch(args: argparse.Namespace) -> int:
                     break
                 time.sleep(0.1)
                 continue
+            if phase == "panda-terminal":
+                if terminal_ready(lines) and settled:
+                    save(shots, "panda-terminal", shot, text)
+                    print("PANDA TERMINAL")
+                    panda_before = rgb
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PANDA))
+                    phase_at = time.monotonic()
+                    phase = "panda-up"
+                time.sleep(0.1)
+                continue
+            if phase == "panda-up":
+                # A `panda:` line before the start line is panda refusing to
+                # start (no framebuffer, no shared frame, an asset).
+                failed = next((line for line in lines
+                               if line.startswith(("panda:", PANDA_START))), None)
+                if failed is not None and not failed.startswith(PANDA_START):
+                    save(shots, "panda-failed", shot, text)
+                    why = f"panda did not start: {failed!r}"
+                    break
+                shown = panda_shown_percent(width, height, rgb)
+                beside = decode_beside_panda(width, height, rgb, face)
+                if shown >= PANDA_SHOWN_PERCENT and panda_rows_after_start(beside) is not None:
+                    save(shots, "panda-up", shot, "\n".join(beside))
+                    x, y, w, h = panda_window(width, height)
+                    print(f"PANDA UP window {w}x{h} at {x},{y}, {shown:.0f}% the rendered "
+                          f"frame ({renderer.frames} frame(s) rendered)")
+                    sent = drag_across_panda(qmp, width, height)
+                    print(f"PANDA DRAG {sent} pointer events across the window")
+                    phase_at = time.monotonic()
+                    phase = "panda-quiet"
+                elif time.monotonic() - phase_at >= PANDA_UP_TIMEOUT_S:
+                    save(shots, "panda-not-up", shot, text)
+                    why = (f"panda's window is not up: {shown:.0f}% of the region is the "
+                           f"rendered frame ({renderer.frames} frame(s) rendered)")
+                    break
+                time.sleep(0.1)
+                continue
+            if phase == "panda-quiet":
+                if time.monotonic() - phase_at < PANDA_SETTLE_S or not settled:
+                    time.sleep(0.1)
+                    continue
+                beside = decode_beside_panda(width, height, rgb, face)
+                rows = panda_rows_after_start(beside)
+                save(shots, "panda-quiet", shot, "\n".join(beside))
+                if rows is None:
+                    why = "panda's start line is gone from the terminal after the drag"
+                    break
+                if rows > PANDA_QUIET_ROWS:
+                    why = (f"the drag left {rows} rows of text on panda's terminal, over "
+                           f"{PANDA_QUIET_ROWS}: its pointer lines were echoed")
+                    break
+                shown = panda_shown_percent(width, height, rgb)
+                if shown < PANDA_SHOWN_PERCENT:
+                    why = f"the panda window went away during the drag ({shown:.0f}% shown)"
+                    break
+                print(f"PANDA QUIET {rows} rows after the start line (at most {PANDA_QUIET_ROWS})")
+                fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PANDA_QUIT))
+                phase_at = time.monotonic()
+                phase = "panda-closed"
+                time.sleep(0.1)
+                continue
+            if phase == "panda-closed":
+                shown = panda_shown_percent(width, height, rgb)
+                restored = panda_restored_percent(width, height, rgb, panda_before)
+                end = next((m for m in map(PANDA_END.search, lines) if m), None)
+                if (settled and panda_prompt_back(lines)
+                        and restored >= PANDA_RESTORED_PERCENT):
+                    save(shots, "panda-closed", shot, text)
+                    pointer_lines, frames = int(end.group(1)), int(end.group(2))
+                    if pointer_lines == 0:
+                        why = "panda read no pointer line: the drag never reached it"
+                        break
+                    print(f"PANDA CLOSED {restored:.0f}% of the region as before panda, "
+                          f"{shown:.0f}% the frame; panda read {pointer_lines} pointer "
+                          f"lines and published {frames} frames")
+                    print("PASS")
+                    rc = 0
+                    why = "pass"
+                    break
+                if time.monotonic() - phase_at >= PANDA_CLOSE_TIMEOUT_S:
+                    save(shots, "panda-not-closed", shot, text)
+                    why = (f"after q the panda window region is {restored:.0f}% as before "
+                           f"panda and {shown:.0f}% the frame"
+                           + ("" if end is not None else "; panda printed no closing line"))
+                    break
+                time.sleep(0.1)
+                continue
             if phase == "vk-terminal":
                 # The right password is the first thing typed at this login,
                 # so a splash key that reached the field shows as a denial.
@@ -2783,6 +3066,8 @@ def watch(args: argparse.Namespace) -> int:
         why = f"{type(e).__name__}: {e}"
     finally:
         timeline.enter("stop")
+        if renderer is not None:
+            renderer.stopping.set()
         qemu.kill()
         try:
             qemu.wait(timeout=5)
@@ -2824,6 +3109,14 @@ def main(argv: list[str]) -> int:
         help="the monitor scenario: dash from the terminal draws its process "
              "table with every command readable at the COMMAND column across "
              "refreshes, and q returns to the prompt",
+    )
+    w.add_argument(
+        "--panda",
+        metavar="SHM",
+        help="the panda-window scenario on a machine whose ivshmem window "
+             "is the host file SHM: answer panda's requests with a solid "
+             "frame, drag across its window, and require a quiet terminal "
+             "and the window gone after q",
     )
     w.add_argument(
         "--ssh",
