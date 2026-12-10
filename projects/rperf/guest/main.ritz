@@ -10,22 +10,26 @@
 # reads its command line from /sys/boot/cmdline, the words after `--`.
 
 import ritzlib.fs { read_file }
-import ritzlib.io { eprints }
+import ritzlib.gvec { Vec }
+import ritzlib.io { eprints, prints }
 import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
-import ritzlib.timer { now_millis }
+import ritzlib.timer { now_millis, now_nanos }
 import boot_abi.cmdline { cmdline_init_words }
-import libnet.client { NetExchange }
+import libnet.attach { link_mtu }
+import libnet.client { BindResult, Datagram, NetExchange, RecvResult, SendResult, socket_of }
 import libnet.error { NetError }
 import libnet.records { net_addr }
-import libnet.ring { app_ev_ring, app_req_ring }
+import libnet.ring { AppBytes, app_ev_ring, app_req_ring }
 import libnet.session { Session }
 import libnet.tcp { TcpListener, TcpStream }
-import lib.plan { Plan, PlanError, Role, parse_plan }
+import lib.hist { Histogram, LatencyReport, cycles_per_packet, emit_latency, percentiles, report_of, samples_new }
+import lib.plan { Plan, PlanError, Role, RunKind, Transport, parse_plan, MAX_RR_SIZE }
 import lib.summary { Summary, print_listening }
 import lib.xfer { Pipe, XferError, EmptyStep, RecvPhase, drain, empty_step, recv_counted, send_counted, wait_expired }
 
@@ -53,6 +57,7 @@ fn from_net(err: NetError) -> XferError
         TimedOut => XferError.TimedOut
         Closed => XferError.Closed
         NoDev => XferError.NoService
+        ServiceGone => XferError.NoService
         Unreachable => XferError.Io
         Io => XferError.Io
 
@@ -61,13 +66,15 @@ fn wake()
 
 fn park()
     match g_session.park(PARK_MS)
-        Some(_) => pass
-        None => pass
+        Inbox(_) => pass
+        ServiceGone => pass
+        Woke => pass
 
 fn park_write()
     match g_session.park_writer(PARK_MS)
-        Some(_) => pass
-        None => pass
+        Inbox(_) => pass
+        ServiceGone => pass
+        Woke => pass
 
 fn stalled(started: i64) -> bool
     now_millis() - started > STALL_MS
@@ -236,10 +243,326 @@ fn send_to(plan: @Plan, host: Ipv4Addr) -> Result<Summary, XferError>
     drain(@&pipe, view)?
     Ok(report)
 
+# The TSC delta of one run fits in an i64: a multi-hour benchmark at a
+# few gigahertz is still far under 2^63.
+const I64_MAX_U: u64 = 9223372036854775807
+
+const NANOS_PER_MS: i64 = 1000000
+
+const UDP_GRACE_MS: i64 = 2000
+
+fn rdtsc() -> u64
+    var low: u32 = 0
+    var high: u32 = 0
+    var low_ptr: *u32 = @low
+    var high_ptr: *u32 = @high
+    asm x86_64:
+        rdtsc
+        movq {low_ptr}, %r8
+        movl %eax, (%r8)
+        movq {high_ptr}, %r8
+        movl %edx, (%r8)
+    ((high as u64) << 32) | (low as u64)
+
+fn cycles_between(start: u64, end: u64) -> i64
+    if end <= start
+        return 0
+    let delta: u64 = end - start
+    if delta > I64_MAX_U
+        return I64_MAX_U as i64
+    delta as i64
+
+fn read_full(stream: @TcpStream, buf: [u8]) -> Result<bool, XferError>
+    var filled: i64 = 0
+    var since: i64 = -1
+    let need: i64 = buf.len
+    while filled < need
+        let rest: [u8] = buf[filled..need]
+        match stream.read(rest)
+            Ok(got) =>
+                match got
+                    Some(n) =>
+                        if n == 0
+                            if filled == 0
+                                return Ok(false)
+                            return Err(XferError.Closed)
+                        filled += n
+                        wake()
+                    None =>
+                        if stalled_wait(@&since)
+                            return Err(XferError.TimedOut)
+                        wake()
+                        park()
+            Err(e) => return Err(from_net(e))
+    Ok(true)
+
+fn write_full(stream: @TcpStream, bytes: [u8]) -> Result<(), XferError>
+    var sent: i64 = 0
+    var since: i64 = -1
+    while sent < bytes.len
+        let rest: [u8] = bytes[sent..bytes.len]
+        match stream.write(rest)
+            Ok(n) =>
+                if n > 0
+                    sent += n
+                    wake()
+                else
+                    if stalled_wait(@&since)
+                        return Err(XferError.TimedOut)
+                    park_write()
+            Err(e) => return Err(from_net(e))
+    Ok(())
+
+fn shutdown_full(stream: @TcpStream) -> Result<(), XferError>
+    var since: i64 = -1
+    loop
+        match stream.shutdown()
+            Ok(done) =>
+                match done
+                    Some(_) =>
+                        wake()
+                        return Ok(())
+                    None =>
+                        if stalled_wait(@&since)
+                            return Err(XferError.TimedOut)
+                        wake()
+                        park_write()
+            Err(e) => return Err(from_net(e))
+
+fn finish_guest(
+    transport: Transport,
+    plan: @Plan,
+    samples: @&Vec<i64>,
+    started_ns: i64,
+    total_cycles: i64,
+) -> i32
+    var elapsed: i64 = now_nanos() - started_ns
+    if elapsed < 1
+        elapsed = 1
+    let hist: Histogram = match percentiles(samples)
+        Ok(h) => h
+        Err(_) =>
+            eprints("rperf: no exchanges completed\n")
+            return 1
+    let count: i64 = samples.len()
+    let per: i64 = cycles_per_packet(total_cycles, count)
+    let report: LatencyReport = report_of(plan.payload, plan.duration_ms, count, elapsed, hist, Some(per))
+    match emit_latency(transport.name(), transport.pair(), @report, plan.json)
+        Ok(_) => 0
+        Err(err) =>
+            eprints("rperf: ")
+            eprints(err.message())
+            eprints("\n")
+            1
+
+fn count_line(label: StrView, n: i64)
+    var shown: String = string_new()
+    shown.push_i64(n)
+    prints("rperf: rr server ")
+    prints(label)
+    prints(" count ")
+    prints(shown.as_view())
+    prints("\n")
+
+fn tcp_rr_serve(plan: Plan) -> i32
+    let any = SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([0, 0, 0, 0])), plan.port as u16)
+    let listener: TcpListener = match bind_one(any)
+        Ok(bound) => bound
+        Err(e) => return fail(e)
+    print_listening(listener.local_addr().port() as i64)
+    let stream: TcpStream = match accept_one(@listener)
+        Ok(accepted) => accepted
+        Err(e) => return fail(e)
+    var storage: [MAX_RR_SIZE]u8 = [0; MAX_RR_SIZE]
+    let window: [u8] = span_from_ptr<u8>(@storage[0], plan.payload)
+    var replies: i64 = 0
+    loop
+        match read_full(@stream, window)
+            Ok(more) =>
+                if not more
+                    break
+                match write_full(@stream, window)
+                    Ok(_) =>
+                        replies += 1
+                    Err(e) => return fail(e)
+            Err(e) => return fail(e)
+    count_line("tcp", replies)
+    0
+
+fn tcp_rr_client(plan: Plan, host: Ipv4Addr) -> i32
+    let addr = SocketAddr.new(IpAddr.V4(host), plan.port as u16)
+    let stream: TcpStream = match connect_one(addr)
+        Ok(opened) => opened
+        Err(e) => return fail(e)
+    var tx: [MAX_RR_SIZE]u8 = [0x5A; MAX_RR_SIZE]
+    var rx: [MAX_RR_SIZE]u8 = [0; MAX_RR_SIZE]
+    let request: [u8] = span_from_ptr<u8>(@tx[0], plan.payload)
+    let reply: [u8] = span_from_ptr<u8>(@rx[0], plan.payload)
+    var samples: Vec<i64> = samples_new(256)
+    let started: i64 = now_nanos()
+    let c0: u64 = rdtsc()
+    let limit: i64 = plan.duration_ms * NANOS_PER_MS
+    loop
+        if samples.len() > 0 and now_nanos() - started >= limit
+            break
+        let t0: i64 = now_nanos()
+        match write_full(@stream, request)
+            Ok(_) => pass
+            Err(e) => return fail(e)
+        match read_full(@stream, reply)
+            Ok(more) =>
+                if not more
+                    eprints("rperf: the server closed\n")
+                    return 1
+            Err(e) => return fail(e)
+        var dt: i64 = now_nanos() - t0
+        if dt < 0
+            dt = 0
+        if not samples.push(dt)
+            eprints("rperf: the sample does not fit\n")
+            return 1
+        if now_nanos() - started >= limit
+            break
+    match shutdown_full(@stream)
+        Ok(_) => pass
+        Err(_) => pass
+    let total: i64 = cycles_between(c0, rdtsc())
+    finish_guest(Transport.Tcp, @plan, @&samples, started, total)
+
+fn udp_bind(port: u16) -> Result<u32, XferError>
+    let started: i64 = now_millis()
+    loop
+        if stalled(started)
+            return Err(XferError.TimedOut)
+        match g_exchange.net_bind(port)
+            BindResult.Bound(handle) =>
+                wake()
+                return Ok(handle)
+            BindResult.Pending =>
+                wake()
+                park()
+            BindResult.Err(_) => return Err(XferError.Io)
+
+fn udp_send(handle: u32, bytes: [u8], peer: SocketAddr) -> Result<(), XferError>
+    let mtu: Option<u32> = link_mtu()
+    let started: i64 = now_millis()
+    loop
+        if stalled(started)
+            return Err(XferError.TimedOut)
+        match g_exchange.net_send_to_peer(handle, bytes, peer, mtu)
+            SendResult.Sent =>
+                wake()
+                return Ok(())
+            SendResult.Pending =>
+                wake()
+                park_write()
+            SendResult.BadF => return Err(XferError.Closed)
+            SendResult.Err(_) => return Err(XferError.Io)
+
+# The next datagram, or None when `deadline_ms` passes with the queue empty.
+fn udp_recv(handle: u32, dst: @&AppBytes, deadline_ms: i64) -> Result<Option<Datagram>, XferError>
+    loop
+        if now_millis() >= deadline_ms
+            return Ok(None)
+        match g_exchange.net_recv_from(handle, dst)
+            RecvResult.Datagram(dgram) => return Ok(Some(dgram))
+            RecvResult.Empty =>
+                wake()
+                park()
+            RecvResult.BadF => return Err(XferError.Closed)
+            RecvResult.Err(_) => return Err(XferError.Io)
+
+fn udp_rr_serve(plan: Plan) -> i32
+    let handle: u32 = match udp_bind(plan.port as u16)
+        Ok(h) => h
+        Err(e) => return fail(e)
+    print_listening(plan.port)
+    var dst: AppBytes = [0; 2048]
+    let deadline: i64 = now_millis() + plan.duration_ms + UDP_GRACE_MS
+    var replies: i64 = 0
+    loop
+        let dgram: Datagram = match udp_recv(handle, @&dst, deadline)
+            Ok(got) =>
+                match got
+                    Some(d) => d
+                    None => break
+            Err(e) => return fail(e)
+        let n: i64 = dgram.length as i64
+        if n == 0
+            break
+        let raw: [u8] = @dst
+        let packet: [u8] = raw[0..n]
+        let from: SocketAddr = socket_of(dgram.addr, dgram.port)
+        match udp_send(handle, packet, from)
+            Ok(_) =>
+                replies += 1
+            Err(e) => return fail(e)
+    count_line("udp", replies)
+    0
+
+fn udp_rr_client(plan: Plan, host: Ipv4Addr) -> i32
+    let handle: u32 = match udp_bind(0)
+        Ok(h) => h
+        Err(e) => return fail(e)
+    let peer: SocketAddr = SocketAddr.new(IpAddr.V4(host), plan.port as u16)
+    var tx: [MAX_RR_SIZE]u8 = [0x5A; MAX_RR_SIZE]
+    var dst: AppBytes = [0; 2048]
+    let request: [u8] = span_from_ptr<u8>(@tx[0], plan.payload)
+    var samples: Vec<i64> = samples_new(256)
+    let started: i64 = now_nanos()
+    let c0: u64 = rdtsc()
+    let limit: i64 = plan.duration_ms * NANOS_PER_MS
+    loop
+        if samples.len() > 0 and now_nanos() - started >= limit
+            break
+        let t0: i64 = now_nanos()
+        match udp_send(handle, request, peer)
+            Ok(_) => pass
+            Err(e) => return fail(e)
+        let dgram: Datagram = match udp_recv(handle, @&dst, now_millis() + UDP_GRACE_MS)
+            Ok(got) =>
+                match got
+                    Some(d) => d
+                    None =>
+                        eprints("rperf: timed out\n")
+                        return 1
+            Err(e) => return fail(e)
+        if dgram.length as i64 != plan.payload
+            eprints("rperf: a short reply\n")
+            return 1
+        var dt: i64 = now_nanos() - t0
+        if dt < 0
+            dt = 0
+        if not samples.push(dt)
+            eprints("rperf: the sample does not fit\n")
+            return 1
+        if now_nanos() - started >= limit
+            break
+    let stop: [0]u8 = []
+    match udp_send(handle, @stop, peer)
+        Ok(_) => pass
+        Err(_) => pass
+    let total: i64 = cycles_between(c0, rdtsc())
+    finish_guest(Transport.Udp, @plan, @&samples, started, total)
+
+fn run_latency(plan: Plan, transport: Transport) -> i32
+    match transport
+        Transport.Tcp =>
+            match plan.role
+                Role.Listen => tcp_rr_serve(plan)
+                Role.Connect(host) => tcp_rr_client(plan, host)
+        Transport.Udp =>
+            match plan.role
+                Role.Listen => udp_rr_serve(plan)
+                Role.Connect(host) => udp_rr_client(plan, host)
+
 fn execute(plan: Plan) -> i32
     match attach()
         Ok(_) => pass
         Err(e) => return fail(e)
+    match plan.kind
+        RunKind.Latency(transport) => return run_latency(plan, transport)
+        RunKind.Throughput => pass
     match plan.role
         Role.Listen =>
             match serve(@plan)

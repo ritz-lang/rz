@@ -188,6 +188,7 @@ itself.
     - [utf16](#utf16) - UTF-16 code units, lone surrogates, and WTF-8
     - [elf](#elf) - ELF binary parsing
     - [endian](#endian) - Big- and little-endian integers in a byte buffer
+    - [snapshot](#snapshot) - Tagged state snapshot: header, records and fields
     - [base64](#base64) - RFC 4648 base64, standard and URL-safe
     - [hex](#hex) - Hexadecimal encode and decode
     - [testing](#testing) - Removed; use `assert`
@@ -6988,6 +6989,102 @@ fn main() -> i32
 
 Swapping the bytes of an integer value is the language's `x.swap_bytes()`
 (`ritzlib/tests/test_bitops.ritz`), not this module.
+
+---
+
+### snapshot
+
+**Module**: `ritzlib.snapshot`
+
+A tagged state snapshot in a buffer the caller owns. The writer stamps a
+header (magic `RZSS`, format version, flags, producer build id) and then
+records. Each record is a type tag, a body length and a body of tagged
+fields. Encoding copies into that buffer and allocates nothing per record.
+Decoding returns `Result<T, SnapError>` and never allocates either.
+
+A reader skips a record type or a field tag it does not know, and leaves a
+missing field at the default the caller stored in the slot. A field marked
+required is refused with `SnapError.Missing`, which carries that field's
+name. Version 0, a wrong magic, a type tag of 0, a field tag of 0 and a
+kind byte that is not a `FieldKind` are `BadTag`. A buffer that ends inside
+the header, a record or a field is `Truncated`. `MAX_SNAPSHOT_RECORDS`
+records or a body longer than `MAX_SNAPSHOT_RECORD` is `CapExceeded`. A
+declared length is checked against the cap before it is checked against the
+bytes that remain. Flags in the header are ignored, and any version other
+than 0 is accepted, so a nearby older or newer producer needs no migration
+code for an added field.
+
+Little-endian. Header (`SNAP_HEADER_LEN`, 16): `u32` magic, `u16` version,
+`u16` flags, `u64` build. Record (`SNAP_RECORD_HEADER`, 6): `u16` type,
+`u32` body length, body. Field (`SNAP_FIELD_HEADER`, 3): `u16` tag, `u8`
+kind, then a `u64` (`FieldKind.Num`) or a `u32` length and that many bytes
+(`FieldKind.Bytes`). `SnapRecord.body` and the writer's buffer view the
+caller's bytes. `SnapError.Missing`'s name views the schema.
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `SNAP_MAGIC` | `0x53535A52` | The bytes `RZSS` |
+| `SNAP_VERSION` | `1` | The version this module writes |
+| `SNAP_HEADER_LEN` | `16` | Header size in bytes |
+| `SNAP_RECORD_HEADER` | `6` | Type tag and body length |
+| `SNAP_FIELD_HEADER` | `3` | Field tag and kind |
+| `MAX_SNAPSHOT_RECORDS` | `4096` | Most records in one snapshot |
+| `MAX_SNAPSHOT_RECORD` | `65536` | Most bytes in one record body |
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `snap_writer` | `fn(buf: [u8], build: u64) -> Result<SnapWriter, SnapError>` | Stamp a header. `Truncated` when `buf` is shorter than the header |
+| `snap_reader` | `fn(buf: [u8]) -> Result<SnapReader, SnapError>` | Open a snapshot. `Truncated` or `BadTag` |
+| `snap_fields` | `fn(body: [u8], spec: [FieldSpec], slots: [FieldSlot]) -> Result<(), SnapError>` | Fill `slots` from `body`. `spec` and `slots` are one list (`CapExceeded` when their lengths differ) |
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `SnapError.describe` | `fn(self: @SnapError) -> String` | One line; `Missing` includes the field name |
+| `SnapWriter.begin` | `fn(self: @&SnapWriter, type_tag: u16) -> Result<(), SnapError>` | Start a record. Tag 0 is `BadTag`; past the record cap is `CapExceeded` |
+| `SnapWriter.end` | `fn(self: @&SnapWriter) -> Result<(), SnapError>` | Close the open record |
+| `SnapWriter.put_num` | `fn(self: @&SnapWriter, tag: u16, value: u64) -> Result<(), SnapError>` | Write a `Num` field |
+| `SnapWriter.put_bytes` | `fn(self: @&SnapWriter, tag: u16, data: [u8]) -> Result<(), SnapError>` | Copy a `Bytes` field |
+| `SnapWriter.finish` | `fn(self: @&SnapWriter) -> Result<i64, SnapError>` | Bytes written, header included |
+| `SnapReader.header` | `fn(self: @SnapReader) -> SnapHeader` | Version and build id |
+| `SnapReader.next` | `fn(self: @&SnapReader) -> Result<Option<SnapRecord>, SnapError>` | The next record, or `None` at the end. An unknown type's body is not parsed |
+
+```ritz
+import ritzlib.snapshot
+import ritzlib.span { span_from_ptr }
+
+fn main() -> i32
+    var buf: [64]u8 = [0; 64]
+    var w = match snap_writer(@buf, 1)
+        Ok(got) => got
+        Err(_) => return 1
+    match w.begin(1)
+        Ok(_) => pass
+        Err(_) => return 1
+    match w.put_num(1, 7)
+        Ok(_) => pass
+        Err(_) => return 1
+    let n: i64 = match w.finish()
+        Ok(wrote) => wrote
+        Err(_) => return 1
+    var reader = match snap_reader(span_from_ptr<u8>(@buf[0], n))
+        Ok(r) => r
+        Err(_) => return 1
+    let rec = match reader.next()
+        Ok(item) =>
+            match item
+                Some(found) => found
+                None => return 1
+        Err(_) => return 1
+    var spec: [1]FieldSpec = [
+        FieldSpec { tag: 1, name: "n", required: true, kind: FieldKind.Num }
+    ]
+    var slots: [1]FieldSlot = [
+        FieldSlot { present: false, num: 0, at: 0, len: 0 }
+    ]
+    match snap_fields(rec.body, @spec, @slots)
+        Ok(_) => if slots[0].num == 7 then 0 else 1
+        Err(_) => 1
+```
 
 ---
 
