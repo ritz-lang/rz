@@ -19,8 +19,10 @@ THE TESTS
 Each program is built as a package (build.py compiles and links every
 imported module) under ritz0 and ritz1; ritz0 is the oracle. The imported
 methods cover each return shape the call site spells differently: i64, i32,
-bool, void, a struct returned by value, a >256-byte struct returned via sret and passed byval, plus
-`@` / `@&` reference receivers (HashMapI64) and i32 params.
+bool, void, a struct returned by value, a >256-byte struct returned via sret
+and passed byval, a struct inside a Result (Socket.accept's shape), plus
+`@` / `@&` reference receivers (HashMapI64) and i32 params.  50_http itself
+is built and run under every compiler by the regression matrix.
 """
 
 import os
@@ -43,7 +45,7 @@ impl Sq
 """
 
 MAIN_SQ = """\
-import shape
+import sq
 
 pub fn main() -> i32
     var s: Sq = Sq { a: 3 }
@@ -67,6 +69,9 @@ pub struct Big
 pub struct Huge
     pad: [40]i64
     tag: i64
+
+pub enum Why
+    Far
 
 impl Pt
     pub fn sum(self: *Pt) -> i64
@@ -95,6 +100,11 @@ impl Pt
 
     pub fn weigh(self: *Pt, h: Huge) -> i64
         return h.tag + h.pad[39] + self.x
+
+    pub fn moved(self: *Pt, by: i64) -> Result<Pt, Why>
+        if by > 100
+            return Err(Why.Far)
+        Ok(Pt { x: self.x + by, y: self.y })
 """
 
 MAIN_ALL = """\
@@ -109,6 +119,9 @@ pub fn main() -> i32
     var r: i64 = p.sum() + q.x * 10 + g.e * 100 + h.tag * 7 + h.pad[39] * 11
     r = r + (p.narrow(3) as i64) * 1000
     r = r + p.weigh(h) * 13
+    match p.moved(4)
+        Ok(m) => r = r + m.x * 17
+        Err(_) => r = 1
     if p.is_origin()
         r = 0
     return (r % 251) as i32
@@ -131,37 +144,8 @@ pub fn main() -> i32
     return (r + m.cap()) as i32
 """
 
-# 50_http's shape: ritzlib.net Socket methods, incl. a struct-returning one
-# (a Result<Socket, Errno> since #3880 / #4298).
-# accept() would block, so it sits on a branch that never runs; the build is
-# what was broken.
-MAIN_SOCKET = """\
-import ritzlib.net
-
-pub fn main() -> i32
-    var s: Socket
-    match socket_tcp()
-        Ok(t) => s = t
-        Err(_) => return 1
-    var r: i32 = 0
-    match s.set_reuseaddr()
-        Ok(_) => r = 0
-        Err(e) => r = e.code()
-    if s.fd < -1000
-        match s.accept()
-            Ok(c) =>
-                var p: Socket = c
-                p.close()
-            Err(_) => pass
-    s.close()
-    return 40 + r
-"""
-
-
-def _build_and_run(
-    compiler: str, tmp_path: Path, name: str, files: dict[str, str]
-) -> int:
-    """Build a package whose src/ holds `files`, run it, return its exit code."""
+def _build(compiler: str, tmp_path: Path, name: str, files: dict[str, str]):
+    """Build a package whose src/ holds `files`; return (exe, build output)."""
     pkg = tmp_path / f"{name}_{compiler}"
     (pkg / "src").mkdir(parents=True)
     for fname, text in files.items():
@@ -189,10 +173,16 @@ def _build_and_run(
         timeout=600,
     )
     exe = pkg / "build" / "debug" / name
-    assert proc.returncode == 0 and exe.exists(), (
-        f"{compiler} failed to build {name}:\n"
-        f"{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
-    )
+    built = proc.returncode == 0 and exe.exists()
+    return (exe if built else None), f"{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
+
+
+def _build_and_run(
+    compiler: str, tmp_path: Path, name: str, files: dict[str, str]
+) -> int:
+    """Build a package whose src/ holds `files`, run it, return its exit code."""
+    exe, out = _build(compiler, tmp_path, name, files)
+    assert exe is not None, f"{compiler} failed to build {name}:\n{out}"
     return subprocess.run([str(exe)], capture_output=True, timeout=60).returncode
 
 
@@ -292,10 +282,9 @@ pub fn main() -> i32
 
 
 CASES = {
-    "two_file_repro": ({"main.ritz": MAIN_SQ, "shape.ritz": SHAPE_SQ}, 9),
+    "two_file_repro": ({"main.ritz": MAIN_SQ, "sq.ritz": SHAPE_SQ}, 9),
     "every_return_shape": ({"main.ritz": MAIN_ALL, "shape.ritz": SHAPE_ALL}, None),
     "ritzlib_hashmap": ({"main.ritz": MAIN_HASHMAP}, None),
-    "ritzlib_socket": ({"main.ritz": MAIN_SOCKET}, None),
     "cross_module_field_method_local": (
         {"main.ritz": MAIN_FIELD_METHOD, "store.ritz": STORE_WITH_FIELD_METHOD}, 7),
     "cross_module_generic_lends_try_payload": (
@@ -303,20 +292,89 @@ CASES = {
 }
 
 
+_MAIN_FN = re.compile(r"^(?:pub )?fn main\(\) -> i32$", re.MULTILINE)
+
+
+def _merged_files() -> dict[str, str]:
+    """Every case in one package: each case's main.ritz becomes the module
+    `<case>.ritz` with `run_<case>`, and main.ritz runs the case argv names.
+    Each module is still compiled on its own, so a case's call sites and
+    declares are the ones its own build would emit."""
+    files = {}
+    for case, (case_files, _) in CASES.items():
+        for fname, text in case_files.items():
+            if fname == "main.ritz":
+                fname, text = f"{case}.ritz", _MAIN_FN.sub(
+                    f"pub fn run_{case}() -> i32", text, count=1)
+            assert files.setdefault(fname, text) == text, f"two cases define {fname}"
+    imports = "".join(f"import {c} {{ run_{c} }}\n" for c in sorted(CASES))
+    arms = "".join(f'    if name.eq("{c}")\n        return run_{c}()\n'
+                   for c in sorted(CASES))
+    files["main.ritz"] = (
+        "import ritzlib.span { Span }\n"
+        "import ritzlib.strview { StrView }\n"
+        f"{imports}\n"
+        "pub fn main(args: Span<StrView>) -> i32\n"
+        "    if args.len != 2\n"
+        "        return 255\n"
+        "    let name: StrView = args[1]\n"
+        f"{arms}"
+        "    255\n"
+    )
+    return files
+
+
+@pytest.fixture(scope="module")
+def run_case(tmp_path_factory):
+    """Run a case under a compiler: from one merged package per compiler
+    (18 package builds become 3), else from the case's own package.
+
+    The merged answer only ever passes a case: a merged build that fails, or
+    an exit that isn't the one the test wants, is answered again by the
+    case's own build, so every failure is the case's own."""
+    merged = {}
+
+    def run(compiler: str, case: str, tmp_path: Path, want: int | None = None) -> int:
+        if compiler not in merged:
+            work = tmp_path_factory.mktemp(f"merged_{compiler}")
+            merged[compiler], _ = _build(compiler, work, "cases", _merged_files())
+        exe = merged[compiler]
+        if exe is not None:
+            got = subprocess.run([str(exe), case], capture_output=True,
+                                 timeout=60).returncode
+            if want is None or got == want:
+                return got
+        return _build_and_run(compiler, tmp_path, case, CASES[case][0])
+
+    return run
+
+
+# One worker builds the merged packages once for every case.
 @pytest.mark.integration
+@pytest.mark.xdist_group("imported_impl_method")
 @pytest.mark.parametrize("case", sorted(CASES))
-def test_imported_impl_method_matches_ritz0(ritz1_bin, ritz1, tmp_path, case):
-    files, expected = CASES[case]
-    want = _build_and_run("ritz0", tmp_path, case, files)
+def test_imported_impl_method_matches_ritz0(ritz1_bin, ritz1, run_case, tmp_path, case):
+    expected = CASES[case][1]
+    want = run_case("ritz0", case, tmp_path, expected)
     if expected is not None:
         assert want == expected, f"ritz0 oracle drifted for {case}: {want}"
-    got = _build_and_run("ritz1_bootstrap", tmp_path, case, files)
+    got = run_case("ritz1_bootstrap", case, tmp_path, want)
     assert got == want, f"{case}: ritz1 exit {got}, ritz0 exit {want}"
     # AGAST #4914: ritz1_bootstrap and ritz1 must accept an identical set of
     # programs (projects/ritz/CLAUDE.md); this case was the first the two
     # disagreed on (ritz1 inherited the bug from its own source).
-    got_sh = _build_and_run("ritz1", tmp_path, case, files)
+    got_sh = run_case("ritz1", case, tmp_path, want)
     assert got_sh == want, f"{case}: ritz1 exit {got_sh}, ritz0 exit {want}"
+
+
+def test_merged_package_holds_every_case():
+    """The merged package names each case once and runs it by name."""
+    files = _merged_files()
+    assert sorted(f[:-5] for f in files if f[:-5] in CASES) == sorted(CASES)
+    for case in CASES:
+        assert f"pub fn run_{case}() -> i32" in files[f"{case}.ritz"]
+        assert "fn main()" not in files[f"{case}.ritz"]
+        assert f'name.eq("{case}")' in files["main.ritz"]
 
 
 @pytest.mark.integration
@@ -324,7 +382,7 @@ def test_local_impl_method_is_not_also_declared(ritz1_bin, tmp_path):
     """The method defined in THIS file must stay a single `define` with no
     `declare` beside it (LLVM: invalid redefinition)."""
     src = tmp_path / "local.ritz"
-    src.write_text(SHAPE_SQ + "\n" + MAIN_SQ.replace("import shape\n", ""))
+    src.write_text(SHAPE_SQ + "\n" + MAIN_SQ.replace("import sq\n", ""))
     ll = tmp_path / "local.ll"
     env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT))
     comp = subprocess.run(
@@ -381,6 +439,7 @@ def test_imported_method_declare_matches_signature(ritz1_bin, tmp_path):
             "big",
             "huge",
             "weigh",
+            "moved",
         )
     )
     assert declares["Pt_huge"].startswith("declare void @Pt_huge__")
@@ -390,6 +449,7 @@ def test_imported_method_declare_matches_signature(ritz1_bin, tmp_path):
     assert declares["Pt_narrow"].startswith("declare i32 @Pt_narrow__")
     assert declares["Pt_swapped"].startswith("declare %Pt @Pt_swapped__")
     assert declares["Pt_bump"].startswith("declare void @Pt_bump__")
+    assert declares["Pt_moved"].startswith("declare %Result$Pt_Why @Pt_moved__")
 
 
 # A method's symbol carries its type declaration's key, and a call compiled
