@@ -3,13 +3,23 @@
 # Each complete() records the request it was given, then returns the next
 # body. The default test suite uses this and never opens a connection.
 
+import ritzlib.errno { Errno }
+import ritzlib.fd { fd_open, O_APPEND, O_CREAT, O_WRONLY }
+import ritzlib.fs { read_file }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
-import ritzlib.string { String, string_from }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import lib.api { ApiError }
 import lib.transport { Transport }
+
+# Where a test asks for every request body, one JSON object per line.
+const REQUEST_LOG: StrView = "STEVEN_REQUEST_LOG"
+
+const LOG_MODE: i32 = 420
 
 # Canned replies, in the order complete() returns them, and every request
 # the loop actually sent.
@@ -34,10 +44,70 @@ impl Scripted
     pub fn request(self: @Scripted, i: i64) -> StrView
         self.seen[i].as_view()
 
+# Why a replies file could not become a script.
+pub enum ScriptFileError
+    Unreadable(Errno)           # the file would not read
+    NotArray                    # the file is not a JSON array of strings
+
+impl ScriptFileError
+    # The failure as one line.
+    pub fn describe(self: ScriptFileError) -> String
+        var out: String = string_new()
+        match self
+            Unreadable(e) => format_into(@&out, "cannot read the replies: {e.message()}")
+            NotArray => out.push_str("the replies file is not a JSON array of strings")
+        out
+
+# The replies file at `path`: a JSON array of Messages bodies, in order.
+pub fn scripted_from_file(path: StrView) -> Result<Scripted, ScriptFileError>
+    let text: String = match read_file(path)
+        Ok(got) => got
+        Err(e) => return Err(ScriptFileError.Unreadable(e))
+    let root: Json = match json_parse(text.as_view())
+        Ok(value) => value
+        Err(_) => return Err(ScriptFileError.NotArray)
+    match root
+        Array(items) => bodies_of(items)
+        _ => Err(ScriptFileError.NotArray)
+
+fn bodies_of(items: Vec<Json>) -> Result<Scripted, ScriptFileError>
+    var script: Scripted = scripted_new()
+    var i: i64 = 0
+    while i < items.len()
+        match items[i].get_string()
+            Some(body) => script.push_reply(body)
+            None => return Err(ScriptFileError.NotArray)
+        i += 1
+    Ok(script)
+
 impl Transport for Scripted
     fn complete(self: @&Scripted, request: StrView) -> Result<String, ApiError>
+        note_request(request)
         let i: i64 = self.seen.len()
         self.seen.push(string_from(request))
         if i >= self.replies.len()
             return Err(ApiError.NoReply)
         Ok(self.replies[i].clone())
+
+# Append `request` as one line when $STEVEN_REQUEST_LOG names a file.
+# A missing variable, or a file that will not open, leaves the turn running:
+# the log is for a test, and the model call is the work.
+fn note_request(request: StrView)
+    match env_get(REQUEST_LOG)
+        Some(path) =>
+            if path.is_empty()
+                return
+            match fd_open(path, O_WRONLY | O_CREAT | O_APPEND, LOG_MODE)
+                Ok(f) =>
+                    var fd = f
+                    match fd.write_str(request)
+                        Ok(_) => pass
+                        Err(_) => pass
+                    match fd.write_str("\n")
+                        Ok(_) => pass
+                        Err(_) => pass
+                    match fd.close()
+                        Ok(_) => pass
+                        Err(_) => pass
+                Err(_) => pass
+        None => pass
