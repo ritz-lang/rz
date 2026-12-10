@@ -508,8 +508,59 @@ than a single release key rotated by a package:
   key.
 - Today a local, insecure development root key exists for reference only:
   nothing is released on it, and a reinstall is acceptable when it
-  changes. The signing tooling is #6034; production custody of the root
-  (offline, or a cloud KMS) is #6035.
+  changes. The signing tooling is `tools/pkgkeys.py`; production custody
+  of the root (offline, or a cloud KMS) is #6035.
+
+### The chain's format
+
+Three fixed-layout records, little endian. Each opens with its own magic,
+a `u16` version (1), a `u16` flags word and a `u32`, and ends with an
+Ed25519 signature over every byte before it, so no signature over one kind
+can be replayed as another. Flag bit 0 is **DEV**: an insecure development
+key. Any other flag bit, or a nonzero reserved word, is refused.
+
+| Record | Bytes | Layout after the 16-byte head | Signed by |
+|---|---|---|---|
+| Root record `RZPKROOT` (`/etc/keys/root/`, the media) | 120 | created `u64`, root key [32] | itself |
+| Release cert `RZPKRCRT` | 168 | sequence `u64`, not_before `u64`, not_after `u64` (unix seconds), root key [32], release key [32] | the root |
+| Signed index `RZPKSIDX` | 184 + n + 64 | the release cert [168], the index [n], where the head's `u32` is n (at most 1 MiB) | the release key |
+
+`updated` checks a signed index in this order and refuses on the first
+failure, all before it parses a byte of the index: the envelope's length
+is exactly 184 + n + 64; the cert's shape; the cert's root key is a
+trusted root record (whose self-signature holds); the root's signature on
+the cert; the cert's DEV flag equals its root's; a DEV chain only where
+DEV is allowed; `not_before <= now < not_after`; the cert's sequence is at
+least the highest the machine has installed; the release key's signature
+over the envelope. Ed25519 follows cryptosec's verifier: A and R canonical
+and not of small order, s < L.
+
+**Decided with this format** (#6034):
+
+- **Rotation** issues the next release key with sequence + 1. The old cert
+  stops working where a newer one has been installed (the sequence
+  ratchet), or at its `not_after` everywhere else. That ratchet is the
+  only revocation until a list exists.
+- **A DEV root issues only DEV certs**, and a production root none. A
+  verifier refuses a DEV chain unless told to allow it, so a dev-signed
+  package cannot install on a production machine by mistake.
+- **Signers are named by URI.** `file:<path>` is a local key file (dev and
+  test keys only; the tool's Ed25519 is not constant time). Root custody
+  (#6035) adds a scheme, not a format.
+- `tools/pkgkeys.py dev-root` writes the local development chain into
+  `projects/harland/keys/dev/` (gitignored). No key from it is committed,
+  released or shared, and making a new one only means rebuilding and
+  reinstalling.
+
+```bash
+T=projects/harland/tools/pkgkeys.py
+python3 $T dev-root                    # keys/dev: root.key root.pub release.key release.cert
+python3 $T sign-index --cert projects/harland/keys/dev/release.cert \
+    --signer file:projects/harland/keys/dev/release.key --index authd.toml --out authd.signed
+python3 $T verify --allow-dev --root projects/harland/keys/dev/root.pub --signed authd.signed
+python3 $T rotate-release --root .../root.pub --root-signer file:.../root.key \
+    --from .../release.cert --key new.key --out new.cert
+```
 
 A package installs into a clone, so it needs Goliath's snapshots and
 clones (G3, #5622). Until G3, S2 can be built and tested against a
