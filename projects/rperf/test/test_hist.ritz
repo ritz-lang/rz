@@ -1,0 +1,217 @@
+# Nearest-rank percentiles and the JSON result. The expected ranks are
+# the nearest-rank rule: ceil(P/100 * N) into a sorted sample, with
+# 99.9 as 999/1000. They are not computed by calling the rank helper.
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { capture }
+
+import lib.hist {
+    HistError, Histogram, LatencyReport, cycles_per_packet, emit_latency, format_date,
+    host_label, latency_json, latency_line, packets_per_sec, percentiles, report_of,
+    result_file_name, results_dir, samples_new, today_label, write_latency_result,
+}
+
+# 1000 down to 1, so a reader that forgets to sort reports the wrong rank.
+fn thousand_descending() -> Vec<i64>
+    var samples: Vec<i64> = vec_with_cap<i64>(1000)
+    for i in 0..1000
+        let value: i64 = 1000 - i
+        let stored: bool = samples.push(value)
+        if not stored
+            return vec_new<i64>()
+    samples
+
+[[test]]
+fn test_percentiles_nearest_rank_on_a_thousand_samples() -> i32
+    # Sorted, the sample is 1..=1000.
+    # p50 rank ceil(0.50 * 1000) = 500, value 500.
+    # p99 rank ceil(0.99 * 1000) = 990, value 990.
+    # p99.9 rank ceil(0.999 * 1000) = 999, value 999.
+    var samples: Vec<i64> = thousand_descending()
+    assert samples.len() == 1000, "one thousand samples"
+    match percentiles(@&samples)
+        Ok(hist) =>
+            assert hist.p50 == 500, "p50"
+            assert hist.p99 == 990, "p99"
+            assert hist.p999 == 999, "p99.9"
+        Err(_) =>
+            assert false, "a thousand samples have a histogram"
+            pass
+    0
+
+[[test]]
+fn test_percentiles_of_one_sample_are_that_sample() -> i32
+    var samples: Vec<i64> = vec_new<i64>()
+    let stored: bool = samples.push(42)
+    assert stored, "the sample is stored"
+    match percentiles(@&samples)
+        Ok(hist) =>
+            assert hist.p50 == 42, "p50"
+            assert hist.p99 == 42, "p99"
+            assert hist.p999 == 42, "p99.9"
+        Err(_) =>
+            assert false, "one sample has a histogram"
+            pass
+    0
+
+[[test]]
+fn test_percentiles_refuse_an_empty_sample() -> i32
+    var samples: Vec<i64> = vec_new<i64>()
+    match percentiles(@&samples)
+        Err(why) =>
+            match why
+                HistError.Empty => pass
+        Ok(_) =>
+            assert false, "an empty sample is not a histogram"
+            pass
+    0
+
+[[test]]
+fn test_rate_counts_packets_over_elapsed_seconds() -> i32
+    # 8 packets in 2 seconds is 4 per second.
+    assert packets_per_sec(8, 2000000000) == 4, "eight in two seconds"
+    assert packets_per_sec(0, 1000000000) == 0, "no packets"
+    assert packets_per_sec(5, 0) == 0, "no time"
+    assert packets_per_sec(5, -1) == 0, "a backwards clock"
+    0
+
+[[test]]
+fn test_sixty_four_byte_rate_follows_only_that_size() -> i32
+    # 1000 packets in one second is 1000 per second.
+    var samples: Vec<i64> = thousand_descending()
+    let hist: Histogram = match percentiles(@&samples)
+        Ok(h) => h
+        Err(_) =>
+            assert false, "the sample has a histogram"
+            return 1
+    let at64: LatencyReport = report_of(64, 1000, 1000, 1000000000, hist, None)
+    assert at64.packets_per_sec == 1000, "packets per second"
+    assert at64.packets_per_sec_64 == 1000, "64-byte packets per second"
+    assert at64.p50_ns == 500, "p50 is carried into the report"
+    assert at64.p99_ns == 990, "p99 is carried into the report"
+    assert at64.p999_ns == 999, "p99.9 is carried into the report"
+    let other: LatencyReport = report_of(128, 1000, 1000, 1000000000, hist, None)
+    assert other.packets_per_sec == 1000, "the rate is still measured"
+    assert other.packets_per_sec_64 == 0, "128 bytes is not the 64-byte figure"
+    0
+
+fn fixed_report(cycles: Option<i64>) -> LatencyReport
+    LatencyReport {
+        size: 64,
+        duration_ms: 1000,
+        count: 4,
+        elapsed_ns: 1000000000,
+        p50_ns: 10,
+        p99_ns: 20,
+        p999_ns: 30,
+        packets_per_sec: 4,
+        packets_per_sec_64: 4,
+        cycles_per_packet: cycles,
+    }
+
+[[test]]
+fn test_latency_json_names_percentiles_and_the_64_byte_rate() -> i32
+    let report: LatencyReport = fixed_report(None)
+    let doc: String = latency_json("tcp", @report)
+    let text: StrView = doc.as_view()
+    let expected: StrView = "{\n  \"mode\": \"rr\",\n  \"transport\": \"tcp\",\n  \"size\": 64,\n  \"duration_ms\": 1000,\n  \"count\": 4,\n  \"elapsed_ns\": 1000000000,\n  \"p50_ns\": 10,\n  \"p99_ns\": 20,\n  \"p99_9_ns\": 30,\n  \"packets_per_sec\": 4,\n  \"packets_per_sec_64\": 4\n}\n"
+    assert text.eq(expected), "the document"
+    assert not text.contains("cycles_per_packet"), "no cycles off Harland"
+    0
+
+[[test]]
+fn test_latency_json_includes_cycles_when_measured() -> i32
+    let report: LatencyReport = fixed_report(Some(250))
+    let doc: String = latency_json("udp", @report)
+    let text: StrView = doc.as_view()
+    assert text.contains("\"transport\": \"udp\""), "udp"
+    assert text.contains("\"p50_ns\": 10"), "p50"
+    assert text.contains("\"p99_ns\": 20"), "p99"
+    assert text.contains("\"p99_9_ns\": 30"), "p99.9"
+    assert text.contains("\"packets_per_sec_64\": 4"), "64-byte rate"
+    assert text.contains("\"cycles_per_packet\": 250"), "cycles per packet"
+    0
+
+[[test]]
+fn test_latency_line_lists_the_same_fields() -> i32
+    let report: LatencyReport = fixed_report(None)
+    let line: String = latency_line("tcp", @report)
+    assert line.eq("rr tcp size 64 count 4 elapsed_ns 1000000000 p50_ns 10 p99_ns 20 p99_9_ns 30 packets_per_sec 4 packets_per_sec_64 4"), "the line"
+    let with_cycles: LatencyReport = fixed_report(Some(250))
+    let timed: String = latency_line("tcp", @with_cycles)
+    assert timed.as_view().ends_with(" cycles_per_packet 250"), "cycles on the line"
+    0
+
+[[test]]
+fn test_cycles_per_packet_divides_the_total() -> i32
+    # 1000 cycles across 4 packets is 250 each.
+    assert cycles_per_packet(1000, 4) == 250, "250 cycles"
+    assert cycles_per_packet(1000, 0) == 0, "no packets"
+    assert cycles_per_packet(0, 4) == 0, "no cycles"
+    0
+
+[[test]]
+fn test_result_file_name_is_date_host_pair() -> i32
+    let name: String = result_file_name("2026-12-09", "omega", "tcp-rr")
+    assert name.eq("2026-12-09-omega-tcp-rr.json"), "date host pair"
+    let messy: String = result_file_name("2026-12-09", "a/b", "udp-rr")
+    assert messy.eq("2026-12-09-a_b-udp-rr.json"), "a slash is not a directory"
+    let date: String = format_date(2026, 3, 7)
+    assert date.eq("2026-03-07"), "month and day are two digits"
+    0
+
+fn print_fixed() -> i32
+    let report: LatencyReport = fixed_report(None)
+    match emit_latency("tcp", "tcp-rr", @report, false)
+        Ok(_) => 0
+        Err(_) => 1
+
+[[test]]
+fn test_emit_latency_prints_the_line_without_writing() -> i32
+    match capture(print_fixed)
+        Ok(captured) =>
+            assert captured.status.exit_code == 0, "printing succeeds"
+            let text: StrView = captured.output().as_strview()
+            assert text.contains("p50_ns 10"), "p50"
+            assert text.contains("packets_per_sec_64 4"), "64-byte rate"
+            assert not text.contains("wrote"), "json was not requested"
+        Err(_) =>
+            assert false, "capture runs"
+            pass
+    0
+
+[[test]]
+fn test_labels_name_a_day_a_host_and_the_results_directory() -> i32
+    let day: String = today_label()
+    assert day.len() == 10, "YYYY-MM-DD"
+    assert day.as_view().get(4) == '-', "the year separator"
+    assert day.as_view().get(7) == '-', "the month separator"
+    let host: String = host_label()
+    assert host.len() > 0, "a host label"
+    let dir: StrView = results_dir()
+    let at_package: bool = dir.eq("results")
+    let at_root: bool = dir.eq("projects/rperf/results")
+    assert at_package or at_root, "the results directory"
+    var samples: Vec<i64> = samples_new(4)
+    assert samples.len() == 0, "a new sample buffer is empty"
+    0
+
+[[test]]
+fn test_write_latency_result_round_trips_the_document() -> i32
+    let body: StrView = "{\"p50_ns\": 10, \"packets_per_sec_64\": 4}\n"
+    match write_latency_result("2026-12-09", "unit", "tcp-rr", body)
+        Ok(path) =>
+            assert path.as_view().ends_with("2026-12-09-unit-tcp-rr.json"), "the file name"
+            match read_file(path.as_view())
+                Ok(text) =>
+                    assert text.eq(body), "the document on disk"
+                Err(_) =>
+                    assert false, "the file is readable"
+                    pass
+        Err(_) =>
+            assert false, "the result is written"
+            pass
+    0

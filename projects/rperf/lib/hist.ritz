@@ -1,0 +1,288 @@
+# Request/response latency: a nearest-rank RTT histogram, the packet
+# rate, and the JSON result file.
+#
+# Percentiles use the nearest-rank method. For N samples sorted
+# ascending, the rank of percentile P (a fraction numer/denom, so 99.9
+# is 999/1000) is ceil(numer * N / denom), clamped to 1..=N, and the
+# value is the sample at that 1-based rank. `percentiles` sorts its
+# argument in place.
+#
+# `packets_per_sec_64` is that rate when the payload is 64 bytes, and
+# zero for any other size. Cycles per packet are a caller's total
+# divided by the exchange count; a Linux run passes no total and the
+# JSON omits the field.
+
+import ritzlib.datetime { UnixTime, UtcDateTime }
+import ritzlib.errno { Errno }
+import ritzlib.fs { mkdir_all, path_exists, read_file, write_file }
+import ritzlib.io { prints }
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.time { now }
+
+# The payload whose packet rate is reported as the 64-byte figure.
+pub const PAYLOAD_64: i64 = 64
+
+const NANOS_PER_SEC: i64 = 1000000000
+
+# count * NANOS_PER_SEC fits an i64 up to this count.
+const MAX_PPS_COUNT: i64 = 9223372036
+
+# Why a histogram cannot be read.
+pub enum HistError
+    Empty
+
+# p50, p99 and p99.9 of one sample, in the sample's units.
+pub struct Histogram
+    p50: i64
+    p99: i64
+    p999: i64
+
+# One finished request/response run. `cycles_per_packet` is None off
+# Harland, where the TSC is not the clock this tool reports.
+pub struct LatencyReport
+    size: i64
+    duration_ms: i64
+    count: i64
+    elapsed_ns: i64
+    p50_ns: i64
+    p99_ns: i64
+    p999_ns: i64
+    packets_per_sec: i64
+    packets_per_sec_64: i64
+    cycles_per_packet: Option<i64>
+
+# ceil(numer * n / denom), clamped to 1..=n. `n` is at least 1.
+fn nearest_rank(n: i64, numer: i64, denom: i64) -> i64
+    let prod: i64 = numer * n
+    var rank: i64 = (prod + denom - 1) / denom
+    if rank < 1
+        rank = 1
+    if rank > n
+        rank = n
+    rank
+
+# The nearest-rank p50, p99 and p99.9 of `samples`. Sorts `samples`
+# ascending. Err(Empty) when there is no sample.
+pub fn percentiles(samples: @&Vec<i64>) -> Result<Histogram, HistError>
+    let n: i64 = samples.len()
+    if n <= 0
+        return Err(HistError.Empty)
+    sort<i64>(samples)
+    let p50: i64 = samples.get(nearest_rank(n, 50, 100) - 1)
+    let p99: i64 = samples.get(nearest_rank(n, 99, 100) - 1)
+    let p999: i64 = samples.get(nearest_rank(n, 999, 1000) - 1)
+    Ok(Histogram { p50: p50, p99: p99, p999: p999 })
+
+# Exchanges per second. Zero when `count` or `elapsed_ns` is not positive.
+# A count above MAX_PPS_COUNT divides first, so the product cannot overflow.
+pub fn packets_per_sec(count: i64, elapsed_ns: i64) -> i64
+    if count <= 0 or elapsed_ns <= 0
+        return 0
+    if count > MAX_PPS_COUNT
+        return count / elapsed_ns * NANOS_PER_SEC
+    count * NANOS_PER_SEC / elapsed_ns
+
+# `total_cycles` spread across `count` exchanges. Zero when either is
+# not positive.
+pub fn cycles_per_packet(total_cycles: i64, count: i64) -> i64
+    if total_cycles <= 0 or count <= 0
+        return 0
+    total_cycles / count
+
+# The report for one run. `packets_per_sec_64` equals the rate at
+# PAYLOAD_64 and is zero otherwise.
+pub fn report_of(
+    size: i64,
+    duration_ms: i64,
+    count: i64,
+    elapsed_ns: i64,
+    hist: Histogram,
+    cycles_per_packet: Option<i64>,
+) -> LatencyReport
+    let rate: i64 = packets_per_sec(count, elapsed_ns)
+    var rate64: i64 = 0
+    if size == PAYLOAD_64
+        rate64 = rate
+    LatencyReport {
+        size: size,
+        duration_ms: duration_ms,
+        count: count,
+        elapsed_ns: elapsed_ns,
+        p50_ns: hist.p50,
+        p99_ns: hist.p99,
+        p999_ns: hist.p999,
+        packets_per_sec: rate,
+        packets_per_sec_64: rate64,
+        cycles_per_packet: cycles_per_packet,
+    }
+
+fn push_key_str(out: @&String, key: StrView, value: StrView)
+    out.push_str("  \"")
+    out.push_str(key)
+    out.push_str("\": \"")
+    out.push_str(value)
+    out.push_str("\",\n")
+
+fn push_key_num(out: @&String, key: StrView, value: i64, comma: bool)
+    out.push_str("  \"")
+    out.push_str(key)
+    out.push_str("\": ")
+    out.push_i64(value)
+    if comma
+        out.push(',')
+    out.push('\n')
+
+# The JSON document for `report`. `transport` is `tcp` or `udp`.
+# `cycles_per_packet` is present only when the report has one.
+pub fn latency_json(transport: StrView, report: @LatencyReport) -> String
+    var out: String = string_with_cap(320)
+    out.push_str("{\n")
+    push_key_str(@&out, "mode", "rr")
+    push_key_str(@&out, "transport", transport)
+    push_key_num(@&out, "size", report.size, true)
+    push_key_num(@&out, "duration_ms", report.duration_ms, true)
+    push_key_num(@&out, "count", report.count, true)
+    push_key_num(@&out, "elapsed_ns", report.elapsed_ns, true)
+    push_key_num(@&out, "p50_ns", report.p50_ns, true)
+    push_key_num(@&out, "p99_ns", report.p99_ns, true)
+    push_key_num(@&out, "p99_9_ns", report.p999_ns, true)
+    push_key_num(@&out, "packets_per_sec", report.packets_per_sec, true)
+    match report.cycles_per_packet
+        Some(cycles) =>
+            push_key_num(@&out, "packets_per_sec_64", report.packets_per_sec_64, true)
+            push_key_num(@&out, "cycles_per_packet", cycles, false)
+        None =>
+            push_key_num(@&out, "packets_per_sec_64", report.packets_per_sec_64, false)
+    out.push_str("}\n")
+    out
+
+# One human line, without the `rperf: ` prefix or the trailing newline.
+pub fn latency_line(transport: StrView, report: @LatencyReport) -> String
+    let size: i64 = report.size
+    let count: i64 = report.count
+    let elapsed_ns: i64 = report.elapsed_ns
+    let p50: i64 = report.p50_ns
+    let p99: i64 = report.p99_ns
+    let p999: i64 = report.p999_ns
+    let pps: i64 = report.packets_per_sec
+    let pps64: i64 = report.packets_per_sec_64
+    var out: String = string_with_cap(160)
+    format_into(@&out, "rr {transport} size {size} count {count} elapsed_ns {elapsed_ns} p50_ns {p50} p99_ns {p99} p99_9_ns {p999} packets_per_sec {pps} packets_per_sec_64 {pps64}")
+    match report.cycles_per_packet
+        Some(cycles) => format_into(@&out, " cycles_per_packet {cycles}")
+        None => pass
+    out
+
+fn push_two(out: @&String, n: i64)
+    if n < 10
+        out.push('0')
+    out.push_i64(n)
+
+# `year-month-day` with the month and day on two digits.
+pub fn format_date(year: i64, month: i64, day: i64) -> String
+    var out: String = string_with_cap(10)
+    out.push_i64(year)
+    out.push('-')
+    push_two(@&out, month)
+    out.push('-')
+    push_two(@&out, day)
+    out
+
+fn token_byte(b: u8) -> bool
+    let digit: bool = b >= '0' and b <= '9'
+    let lower: bool = b >= 'a' and b <= 'z'
+    let upper: bool = b >= 'A' and b <= 'Z'
+    digit or lower or upper or b == '.' or b == '-' or b == '_'
+
+fn push_token(out: @&String, text: StrView)
+    if text.len == 0
+        out.push_str("unknown")
+        return
+    for b in text
+        if token_byte(b)
+            out.push(b)
+        else
+            out.push('_')
+
+# `<date>-<host>-<pair>.json`. A byte that is not a name character
+# becomes `_`. An empty piece becomes `unknown`.
+pub fn result_file_name(date: StrView, host: StrView, pair: StrView) -> String
+    var out: String = string_with_cap(64)
+    push_token(@&out, date)
+    out.push('-')
+    push_token(@&out, host)
+    out.push('-')
+    push_token(@&out, pair)
+    out.push_str(".json")
+    out
+
+# Where a run writes its JSON. The repo-relative directory when this
+# process was started at the workspace root, and `results` when it was
+# started in the rperf package.
+pub fn results_dir() -> StrView
+    if path_exists("projects/rperf/ritz.toml")
+        return "projects/rperf/results"
+    if path_exists("ritz.toml")
+        return "results"
+    "projects/rperf/results"
+
+# Write `body` to results_dir()/result_file_name(...). Ok is the path
+# that was written.
+pub fn write_latency_result(date: StrView, host: StrView, pair: StrView, body: StrView) -> Result<String, Errno>
+    let dir: StrView = results_dir()
+    mkdir_all(dir)?
+    let name: String = result_file_name(date, host, pair)
+    var path: String = string_new()
+    let file_name: StrView = name.as_view()
+    format_into(@&path, "{dir}/{file_name}")
+    write_file(path.as_view(), body)?
+    Ok(path)
+
+# The UTC date as `YYYY-MM-DD`. The epoch date when the clock cannot
+# be read as a civil day.
+pub fn today_label() -> String
+    let tv = now()
+    match UtcDateTime.from_unix(UnixTime { seconds: tv.tv_sec, nanos: 0 })
+        Ok(stamp) => format_date(stamp.year, stamp.month, stamp.day)
+        Err(_) => string_from("1970-01-01")
+
+# The first line of `/etc/hostname`, or `unknown` when that file is
+# missing or empty. The caller still runs `result_file_name`, which
+# replaces bytes that cannot sit in a file name.
+pub fn host_label() -> String
+    match read_file("/etc/hostname")
+        Ok(text) =>
+            let view: StrView = text.as_view().trim()
+            let nl: i64 = view.find_byte('\n')
+            let line: StrView = view.take(nl).trim()
+            if line.len == 0
+                return string_from("unknown")
+            string_from(line)
+        Err(_) => string_from("unknown")
+
+# A sample buffer for one run. `hint` is a guess at the exchange count.
+pub fn samples_new(hint: i64) -> Vec<i64>
+    vec_with_cap<i64>(hint)
+
+# Print the latency line. When `json` is set, write the document and
+# print the path. Err is a failed write; the line was still printed.
+pub fn emit_latency(transport: StrView, pair: StrView, report: @LatencyReport, json: bool) -> Result<(), Errno>
+    let line: String = latency_line(transport, report)
+    prints("rperf: ")
+    prints(line.as_view())
+    prints("\n")
+    if not json
+        return Ok(())
+    let body: String = latency_json(transport, report)
+    let date: String = today_label()
+    let host: String = host_label()
+    let path: String = write_latency_result(date.as_view(), host.as_view(), pair, body.as_view())?
+    prints("rperf: wrote ")
+    prints(path.as_view())
+    prints("\n")
+    Ok(())

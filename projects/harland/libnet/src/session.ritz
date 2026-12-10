@@ -7,6 +7,7 @@
 # app wakes the service after it publishes (Session.wake) and parks on the
 # exchange when a call answers Pending (Session.park). Harland only.
 
+import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno }
 import ritzlib.net_record { net_exchange }
 import ritzlib.option { Option }
@@ -16,8 +17,8 @@ import ritzlib.span { span_of_bytes }
 import ritzlib.strview { StrView }
 
 import driver_abi.wait {
-    EVENT_ATTACH, EVENT_DATA, EVENT_SPACE, EVENT_SYS, WAIT_STDIN, WaitSource, WaitEvent,
-    WaitRequest,
+    EVENT_ATTACH, EVENT_DATA, EVENT_DRIVER_GONE, EVENT_PEER_CLOSE, EVENT_SPACE, EVENT_SYS,
+    WAIT_STDIN, WaitSource, WaitEvent, WaitRequest,
 }
 
 # ShmWait's answer when it copied records out (1 is the deadline, 0 an IRQ).
@@ -25,6 +26,28 @@ const WAIT_COLLECTED: i64 = 2
 
 # The inbox records a wait hands back to its caller rather than lose.
 const INBOX_EVENTS: u32 = EVENT_ATTACH | EVENT_SYS
+
+# Kernel posts that mean the exchange will not answer again. The park mask
+# asks only for DATA and SPACE; the kernel copies these bits anyway.
+const SERVICE_GONE: u32 = EVENT_PEER_CLOSE | EVENT_DRIVER_GONE
+
+# What one ShmWait gave a parked stream.
+pub enum ParkNotice
+    Inbox(WaitEvent)                 # ATTACH or SYS, for a process that serves
+    ServiceGone                      # the exchange was retired
+    Woke                             # DATA, SPACE, a deadline or an errno
+
+# Classify one ShmWait answer. `event` counts only when the wait copied one
+# record (`r` = WAIT_COLLECTED and `out_count` = 1). A close bit wins over an
+# inbox bit on that same record: the exchange is finished.
+pub fn park_notice(r: i64, out_count: u32, event: WaitEvent) -> ParkNotice
+    if r != WAIT_COLLECTED or out_count != 1
+        return ParkNotice.Woke
+    if (event.bits & SERVICE_GONE) != 0
+        return ParkNotice.ServiceGone
+    if (event.bits & INBOX_EVENTS) != 0
+        return ParkNotice.Inbox(event)
+    ParkNotice.Woke
 
 # Which attach step failed, and why.
 pub enum SessionError
@@ -67,34 +90,45 @@ impl Session
                 Ok(_) => pass
                 Err(_) => pass
 
-    # Sleep until the service posts DATA or `deadline_ms` passes. A post
-    # that came before the call is latched, so an event that arrived after
-    # the caller's last look still ends the wait at once.
+    # Drop this process's handle. The next NetAttach can open a new exchange;
+    # until then a second attach is Errno.Exist while this handle is held.
+    # A failed revoke leaves the entry until this process exits, which drops it.
+    pub fn release(self: @Session)
+        let cap: CapHandle = CapHandle.from_packed(self.handle)
+        match cap.revoke()
+            Ok(_) => pass
+            Err(_) => pass
+
+    # Sleep until the service posts DATA, the exchange is retired, or
+    # `deadline_ms` passes. A post that came before the call is latched, so
+    # an event that arrived after the caller's last look still ends the wait
+    # at once. ServiceGone is that retirement: PEER_CLOSE or DRIVER_GONE,
+    # which the kernel copies whatever mask this wait listed.
     #
     # The kernel also hands a wait the process's inbox records, listed
     # source or not. An ATTACH (a client attaching to a service this
     # process serves) or a SYS (a /sys request to it) is copied out once
     # and never again, so it is returned rather than lost; a process that
-    # serves nothing gets None.
-    pub fn park(self: @Session, deadline_ms: u64) -> Option<WaitEvent>
+    # serves nothing gets Woke.
+    pub fn park(self: @Session, deadline_ms: u64) -> ParkNotice
         self.park_on(EVENT_DATA, 0, deadline_ms)
 
     # park for a writer whose request ring was full: it also wakes when the
-    # service takes requests and so frees ring SPACE. Inbox records come
-    # back as park's do.
-    pub fn park_writer(self: @Session, deadline_ms: u64) -> Option<WaitEvent>
+    # service takes requests and so frees ring SPACE. A retired exchange and
+    # inbox records come back as park's do.
+    pub fn park_writer(self: @Session, deadline_ms: u64) -> ParkNotice
         self.park_on(EVENT_DATA | EVENT_SPACE, 0, deadline_ms)
 
     # park that also ends once a read of the process's fd 0 would not block
     # (WAIT_STDIN): a terminal client waits on its connection and its
     # keyboard in one call. Which of them is ready is the caller's to look
-    # at. Inbox records come back as park's do.
-    pub fn park_or_stdin(self: @Session, deadline_ms: u64) -> Option<WaitEvent>
+    # at. A retired exchange and inbox records come back as park's do.
+    pub fn park_or_stdin(self: @Session, deadline_ms: u64) -> ParkNotice
         self.park_on(EVENT_DATA, WAIT_STDIN, deadline_ms)
 
     # One ShmWait on the exchange for the posts in `mask`, under the
     # WaitRequest `flags`.
-    fn park_on(self: @Session, mask: u32, flags: u32, deadline_ms: u64) -> Option<WaitEvent>
+    fn park_on(self: @Session, mask: u32, flags: u32, deadline_ms: u64) -> ParkNotice
         var source = WaitSource { handle: self.handle, mask: mask, _pad: 0 }
         var event = WaitEvent { handle: 0, bits: 0, grant: 0 }
         var req = WaitRequest {
@@ -102,16 +136,17 @@ impl Session
             deadline: deadline_ms, out_count: 0, flags: flags
         }
         # The kernel reads `source` and writes `event` and out_count, all of
-        # which outlive the call. An errno is None, as a negative code is.
+        # which outlive the call. An errno is Woke, as a negative code is.
         match shm_wait(span_of_bytes<WaitRequest>(@&req))
-            Ok(n) => inbox_record(n, req.out_count, event)
-            Err(_) => None
+            Ok(n) => park_notice(n, req.out_count, event)
+            Err(_) => ParkNotice.Woke
 
 # The inbox record a one-slot ShmWait copied out: `event` when the wait
 # answered `r` = WAIT_COLLECTED with `out_count` 1 and the record is an
 # ATTACH or a /sys request (SYS); None for a DATA post, a deadline or an
 # errno.
 pub fn inbox_record(r: i64, out_count: u32, event: WaitEvent) -> Option<WaitEvent>
-    if r == WAIT_COLLECTED and out_count == 1 and (event.bits & INBOX_EVENTS) != 0
-        return Some(event)
-    None
+    match park_notice(r, out_count, event)
+        Inbox(e) => Some(e)
+        ServiceGone => None
+        Woke => None
