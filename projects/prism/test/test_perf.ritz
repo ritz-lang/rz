@@ -18,12 +18,18 @@ import backend.scanout { RamFrame, Scanout }
 import pump {
     BufferedSource, DRAIN_BUDGET, Drained, Frame, drain, frame_once, stream_frames,
 }
+import session.counters { FrameCounters }
 import session.desk { LoginOutcome, Session, session_paint }
 import term.terminal { OutputSource, TerminalRead }
 
 const SCREEN_W: i64 = 1920
 const SCREEN_H: i64 = 1080
 const LINES: i64 = 200000
+const TRICKLE_LINES: i64 = 2000
+const TRICKLE_CHUNK: i64 = 256          # bytes per frame: under four lines
+const ROWS_BESIDE_LINEFEEDS: i64 = 2    # the row a frame starts on, and the caret's
+const REDRAW_EVERY: i64 = 16            # trickle frames per calibration redraw
+const TRICKLE_SPEEDUP: i64 = 2          # a trickle frame: under half a redraw
 const ITEM_DIR: StrView = "/usr/src/rustc-1.75.0/src/tools/rustdoc/src/librustdoc/"
 
 fn logged_in() -> Session
@@ -170,16 +176,73 @@ fn test_a_large_output_drains_interactively() -> i32
     assert ms < 6000, "200000 lines at 1920x1080 inside the frame budget"
     0
 
-# A trickle of output: a block every few lines. It must stay interactive,
-# which is what turning the strip ring buys over rasterising every row.
+# A run of frames: how many, the strips they rasterised, their wall time.
+struct Tally
+    frames: i64
+    strips: i64
+    micros: i64
+
+impl Tally
+    fn new() -> Tally
+        Tally { frames: 0, strips: 0, micros: 0 }
+
+    fn add(self: @&Tally, c: FrameCounters, micros: i64)
+        self.frames += 1
+        self.strips += c.strips_rasterised()
+        self.micros += micros
+
+fn linefeeds(text: StrView) -> i64
+    var n: i64 = 0
+    for b in text
+        if b == '\n'
+            n += 1
+    n
+
+# One frame of the trickle: parse `chunk`, paint. Its wall time in µs.
+fn trickle_frame(s: @&Session, frame: @&RamFrame, chunk: StrView) -> i64
+    let start: Instant = Instant.now()
+    s.begin_frame()
+    s.show_stream(chunk)
+    session_paint(s, frame)
+    start.elapsed().as_micros()
+
+# One full redraw of the same screen: what a trickle frame must stay well
+# under. Its wall time in µs.
+fn redraw_frame(s: @&Session, frame: @&RamFrame) -> i64
+    let start: Instant = Instant.now()
+    s.invalidate()
+    s.begin_frame()
+    session_paint(s, frame)
+    start.elapsed().as_micros()
+
+# A trickle of output: a block every few lines. Turning the strip ring keeps
+# each frame to the rows its lines wrote and entered, never the grid. The
+# time check is against full redraws interleaved in the same run, so a
+# loaded host slows both sides alike.
 [[test]]
 fn test_a_trickling_output_paints_without_a_full_redraw() -> i32
-    let data: String = listing(2000)
+    let data: String = listing(TRICKLE_LINES)
     var s: Session = logged_in()
     var frame: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
     session_paint(@&s, @&frame)
-    let ms: i64 = pump(@&s, @&frame, data.as_view(), 256)
-    assert ms < 4500, "2000 lines from a slow producer stay interactive"
+    var trickle: Tally = Tally.new()
+    var redraw: Tally = Tally.new()
+    var rest: StrView = data.as_view()
+    while rest.len() > 0
+        let chunk: StrView = rest.take(TRICKLE_CHUNK)
+        rest = rest.skip(TRICKLE_CHUNK)
+        let micros: i64 = trickle_frame(@&s, @&frame, chunk)
+        let c: FrameCounters = s.frame_counters()
+        let touched: i64 = linefeeds(chunk) + ROWS_BESIDE_LINEFEEDS
+        assert c.strips_rasterised() <= touched, "a frame rasterises the rows its lines touched"
+        trickle.add(c, micros)
+        if trickle.frames % REDRAW_EVERY == 0
+            let full: i64 = redraw_frame(@&s, @&frame)
+            redraw.add(s.frame_counters(), full)
+    assert redraw.strips == redraw.frames * s.rows(), "a redraw rasterises every row"
+    let trickle_cost: i64 = trickle.micros * redraw.frames * TRICKLE_SPEEDUP
+    let redraw_cost: i64 = redraw.micros * trickle.frames
+    assert trickle_cost < redraw_cost, "a trickle frame costs a fraction of a redraw"
     0
 
 # The counters name the work of one drain-and-paint frame: the bytes the
