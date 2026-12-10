@@ -61,7 +61,9 @@
 # The session boots also type the WM chords (AGAST #5674): Alt+Enter twice
 # tiles three columns, Alt+Space stacks them as rows, Alt+2..Alt+9 and Alt+0
 # each show their empty desktop (the indicator's dot is read off the frame),
-# Alt+Enter on desktop 10 fills it, Alt+1 brings desktop 1's rows back as
+# on a machine with the tablet the pointer is moved across the empty desktop
+# 10 by QMP input-send-event and must leave no trail, its old place the
+# desktop again (AGAST #6140), Alt+Enter on desktop 10 fills it, Alt+1 brings desktop 1's rows back as
 # they were, and `exit` empties desktop 10 and retiles desktop 1 to two rows,
 # then one pane. Alt+\` then shows the launcher: `term` and Enter run the
 # Terminal app in a new tiled pane, whose `exit` retiles, and Escape puts

@@ -129,6 +129,14 @@ ECHO_TEN = "e c h o spc t e n ret"
 # Alt+` shows the launcher over the tiles; `term` then Enter launches the
 # Terminal app in a new tiled pane, and Escape puts the launcher away.
 ALT_GRAVE = "alt-grave_accent"
+# The pointer's arrow as prism/src/compositor/cursor.ritz draws it, and the
+# tablet positions the trail check moves it to, in QEMU's 0..32767 scale:
+# two far apart on the empty desktop 10, then the bottom-right corner, where
+# only its tip shows and no later check looks.
+CURSOR_W, CURSOR_H = 12, 19
+POINTER_A = (8000, 8000)
+POINTER_B = (24000, 22000)
+POINTER_PARK = (32767, 32767)
 LAUNCH_TERMINAL = "t e r m ret"
 ESCAPE = "esc"
 
@@ -682,6 +690,37 @@ def shown_desktop(width: int, height: int, rgb: bytes) -> int | None:
     lit = [d for d in range(1, DESKTOP_COUNT + 1)
            if pixel(rgb, width, *dot_centre(d, width, height)) == ACCENT]
     return lit[0] if len(lit) == 1 else None
+
+
+def changed_box(width: int, before: bytes, after: bytes) -> tuple[int, int, int, int] | None:
+    """The smallest box, (x0, y0, x1, y1) exclusive, holding every pixel that
+    differs between two frames of the same size; None when none does."""
+    stride = width * 3
+    rows = [y for y in range(len(after) // stride)
+            if before[y * stride:(y + 1) * stride] != after[y * stride:(y + 1) * stride]]
+    if not rows:
+        return None
+    x0, x1 = width, 0
+    for y in rows:
+        a = before[y * stride:(y + 1) * stride]
+        b = after[y * stride:(y + 1) * stride]
+        diff = [x for x in range(width) if a[x * 3:x * 3 + 3] != b[x * 3:x * 3 + 3]]
+        x0, x1 = min(x0, diff[0]), max(x1, diff[-1] + 1)
+    return x0, rows[0], x1, rows[-1] + 1
+
+
+def arrow_sized(box: tuple[int, int, int, int]) -> bool:
+    """Whether a changed box fits inside the pointer's one arrow."""
+    x0, y0, x1, y1 = box
+    return x1 - x0 <= CURSOR_W and y1 - y0 <= CURSOR_H
+
+
+def tablet_to(qmp: fbcon_screen.Qmp, at: tuple[int, int]) -> None:
+    """Move the virtio tablet to `at`, in QEMU's 0..32767 scale."""
+    qmp.call("input-send-event", events=[
+        {"type": "abs", "data": {"axis": "x", "value": at[0]}},
+        {"type": "abs", "data": {"axis": "y", "value": at[1]}},
+    ])
 
 
 def desktop_is_empty(width: int, height: int, rgb: bytes) -> bool:
@@ -1452,6 +1491,10 @@ def watch(args: argparse.Namespace) -> int:
     vk_columns_extent = 0
     vk_spin_at = 0.0
     vk_spin_sig = 0
+    # The pointer trail check: only a machine with a tablet moves a pointer.
+    has_tablet = any("virtio-tablet-pci" in a for a in args.qemu)
+    pointer_empty = b""
+    pointer_box: tuple[int, int, int, int] | None = None
     why = "timeout"
     rc = EXIT_FAIL
     qmp = None
@@ -1867,8 +1910,55 @@ def watch(args: argparse.Namespace) -> int:
                     else:
                         save(shots, "chord-desktop-10", shot, text)
                         print("CHORD Alt+2..Alt+9, Alt+0 each showed its empty desktop")
-                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_ENTER))
-                        phase = "chord-ten-open"
+                        if has_tablet:
+                            phase = "pointer-empty"
+                        else:
+                            fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_ENTER))
+                            phase = "chord-ten-open"
+                time.sleep(0.1)
+                continue
+            # The pointer leaves no trail (AGAST #6140): on the empty desktop
+            # 10, the arrow moved from A to B leaves a frame that differs from
+            # the empty desktop only inside one arrow at B, so A's pixels are
+            # the desktop's again.
+            if phase == "pointer-empty":
+                if settled and shown_desktop(width, height, rgb) == DESKTOP_COUNT \
+                        and desktop_is_empty(width, height, rgb):
+                    pointer_empty = rgb
+                    tablet_to(qmp, POINTER_A)
+                    phase = "pointer-a"
+                time.sleep(0.1)
+                continue
+            if phase == "pointer-a":
+                box = changed_box(width, pointer_empty, rgb)
+                if settled and box is not None:
+                    if not arrow_sized(box):
+                        why = f"the arrow at A changed {box}, more than one {CURSOR_W}x{CURSOR_H} arrow"
+                        break
+                    pointer_box = box
+                    save(shots, "pointer-a", shot, text)
+                    tablet_to(qmp, POINTER_B)
+                    phase = "pointer-b"
+                time.sleep(0.1)
+                continue
+            if phase == "pointer-b":
+                box = changed_box(width, pointer_empty, rgb)
+                if settled and box is not None and box != pointer_box:
+                    save(shots, "pointer-b", shot, text)
+                    if not arrow_sized(box):
+                        why = (f"the pointer left a trail: moved from {pointer_box}, the frame "
+                               f"differs from the empty desktop over {box}, not one arrow")
+                        break
+                    print(f"POINTER moved from {pointer_box[:2]} to {box[:2]} and left no trail")
+                    tablet_to(qmp, POINTER_PARK)
+                    phase = "pointer-park"
+                time.sleep(0.1)
+                continue
+            if phase == "pointer-park":
+                box = changed_box(width, pointer_empty, rgb)
+                if settled and box is not None and box[2] == width and box[3] == height:
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_ENTER))
+                    phase = "chord-ten-open"
                 time.sleep(0.1)
                 continue
             if phase == "chord-ten-open":
