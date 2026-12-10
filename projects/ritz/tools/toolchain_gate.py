@@ -46,6 +46,7 @@ and command it would use and changes nothing.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import shlex
 import shutil
@@ -67,6 +68,11 @@ SELFHOSTED = "ritz1"
 COMPILERS = ("ritz1", "ritz1_bootstrap")
 BUILD_REL = Path("projects/ritz/ritz1/build")
 SELFHOSTED_REL = BUILD_REL / SELFHOSTED
+# Beside a seeded build tree: the sha256 of the ritz1 seeded with it.
+# check_fixed_point.sh relinks that ritz1 with this host's tools before it
+# compares it with stage 3; the publisher's clang and ld link the same IR to
+# other bytes.
+SEEDED_MARKER = "ritz1.seeded"
 OS_BUILD = Path("projects/indium/tools/build_os.sh")
 
 EXIT_SETUP = 3
@@ -374,6 +380,8 @@ def seed_build_tree(root: Path, checkout: Path) -> Path:
     # which sort after most of them) came out newer than the objects, and
     # make rebuilt the whole compiler (AGAST #5901).
     now = time.time_ns()
+    marker = dest / SEEDED_MARKER
+    marker.unlink(missing_ok=True)
     for path in sorted(src.rglob("*")):
         target = dest / path.relative_to(src)
         if path.is_dir():
@@ -390,6 +398,11 @@ def seed_build_tree(root: Path, checkout: Path) -> Path:
             # sources were written after it.  Make must see the artifacts as
             # newer, or it rebuilds the same bytes.
             os.utime(target, ns=(now, now))
+    seeded = dest / SELFHOSTED
+    if seeded.is_file():
+        digest = hashlib.sha256(seeded.read_bytes()).hexdigest()
+        marker.write_text(digest + "\n")
+        os.utime(marker, ns=(now, now))
     return dest
 
 

@@ -192,7 +192,11 @@ python3 projects/ritz/tools/toolchain_tarball.py export-build \
 use it.)  Both write the tarball and its descriptor, and both record
 `"fixed_point": true` in the descriptor: the bootstrap stage ran
 `check_fixed_point.sh`, so a build that fetched this artifact need not run
-the stage-2 == stage-3 check again.
+the stage-2 == stage-3 check again.  CI's `toolchain` job runs it anyway;
+seeding writes `build/ritz1.seeded` (the sha256 of the ritz1 it installed),
+and the check relinks that stage 2 from its own `.ll` with the host's clang
+and ld before comparing it with stage 3, because the image's tools link the
+same IR to other bytes (AGAST #6131).
 
 **Who publishes, who fetches (AGAST #5072).** Only a trusted run publishes:
 CI on a push to `main` exports the tarball and saves it in the Actions

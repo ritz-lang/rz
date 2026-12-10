@@ -22,6 +22,7 @@ contribution to `tools/ unit tests`' CPU-s budget near zero.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import sys
@@ -391,6 +392,23 @@ def test_seed_installs_the_whole_build_tree(tmp_path: Path, monkeypatch) -> None
     # as copied, they came out newer and make rebuilt all 330 modules.
     stamps = {f.stat().st_mtime_ns for f in build.iterdir() if f.is_file()}
     assert len(stamps) == 1, stamps
+
+
+def test_seed_marks_the_ritz1_it_installed(tmp_path: Path) -> None:
+    """check_fixed_point.sh relinks a seeded stage 2 with this host's tools
+    before comparing it with stage 3: the publisher's clang and ld are not
+    this host's, so the same IR links to other bytes (AGAST #6131).  The
+    marker names the ritz1 seeded, so a later local rebuild is not taken for
+    it."""
+    artifact = _build_tree_artifact(tmp_path)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    gate.seed("unused", key=KEY, cache=tmp_path / "cache",
+              tarball=str(artifact / tt.tarball_name(KEY)),
+              sha256=_sha(artifact), checkout=checkout)
+    build = checkout / "projects" / "ritz" / "ritz1" / "build"
+    want = hashlib.sha256((build / "ritz1").read_bytes()).hexdigest()
+    assert (build / gate.SEEDED_MARKER).read_text() == want + "\n"
 
 
 def test_seed_falls_back_to_the_binaries_of_a_runtime_artifact(
