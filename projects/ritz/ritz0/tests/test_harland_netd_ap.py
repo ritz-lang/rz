@@ -117,10 +117,13 @@ def test_the_busy_bsp_window_runs_before_the_restart_test_with_interrupts_off():
 def test_netds_spin_makes_no_wait():
     # A poll's Spin arm posts the passes' app notifies (ShmNotify, SYS_LOCAL)
     # and pauses; only Check and Park wait.
-    body = _fn_body(_code(NETD), "poll")
+    code = _code(NETD)
+    body = _fn_body(code, "poll")
     spin = body[body.index("PollStep.Spin =>"):body.index("PollStep.Check =>")]
     assert "wait" not in spin
-    assert "shm_notify(" in spin and "cpu_relax()" in spin
+    assert "post_bits(" in spin and "cpu_relax()" in spin
+    post = _fn_body(code, "post_bits")
+    assert "shm_notify(" in post and "wait" not in post
     check = body[body.index("PollStep.Check =>"):body.index("PollStep.Park =>")]
     assert "wait_and_take(svc, 0)" in check
 

@@ -205,7 +205,9 @@ class StmtEmitter:
             elif self._emit_large_lit_into(stmt.value, alloca):
                 pass
             # Check if this is an enum variant constructor that needs type context
-            elif self._is_enum_variant_call(stmt.value) and stmt.type and isinstance(stmt.type, rast.NamedType):
+            elif stmt.type and isinstance(stmt.type, rast.NamedType) and (
+                    self._is_enum_variant_call(stmt.value)
+                    or self._slot_carrier_ctor(stmt.value, self._let_annotation_enum(stmt.type))):
                 # Use declared enum type to construct the correct variant.
                 # A generic annotation (`Option<Foo>`) must resolve to its
                 # specialization (`Option$Foo`) — the raw name is not a
@@ -438,7 +440,8 @@ class StmtEmitter:
     def _emit_assign_value(self, stmt: rast.AssignStmt, target_enum,
                            target_slot) -> ir.Value:
         """Emit the assignment's value, in the target's enum/slot context."""
-        if target_enum is not None and self._is_enum_variant_call(stmt.value):
+        if target_enum is not None and (self._is_enum_variant_call(stmt.value)
+                                        or self._slot_carrier_ctor(stmt.value, target_enum)):
             v = self._emit_enum_variant_with_type(stmt.value, target_enum)
         else:
             # A variant in a tail of the value (an `if`/`match`/block arm) is

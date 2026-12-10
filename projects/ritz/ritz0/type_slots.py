@@ -12,6 +12,18 @@ from monomorph_core import bind_type_params
 CARRIER_VARIANTS = {'Option': ('Some', 'None'), 'Result': ('Ok', 'Err')}
 
 
+def bare_variant_name(expr: rast.Expr) -> Optional[str]:
+    """The variant a bare `V` / `V(..)` names, or a bare carrier name the
+    import resolver wrote qualified (`bare_carrier`), else None."""
+    if isinstance(expr, rast.Ident):
+        return expr.name
+    if isinstance(expr, rast.Call) and isinstance(expr.func, rast.Ident):
+        return expr.func.name
+    if getattr(expr, 'bare_carrier', False):
+        return expr.field if isinstance(expr, rast.Field) else expr.method
+    return None
+
+
 class SlotInferMixin:
     """TypeChecker methods that type an expression against the slot it fills.
     Mixed into type_checker.TypeChecker; reads its current fn and tail state."""
@@ -68,10 +80,13 @@ class SlotInferMixin:
             ty = self._infer_type(expr)
             self._tail_slot = None
             return ty
-        saved, self._carrier_in_slot = self._carrier_in_slot, self._slot_carrier(expr, slot)
+        saved = (self._carrier_in_slot, self._carrier_slot)
+        self._carrier_in_slot = self._slot_carrier(expr, slot)
+        self._carrier_slot = slot if self._carrier_in_slot is not None else None
         ty = self._infer_type(expr)
-        self._carrier_in_slot = saved
+        self._carrier_in_slot, self._carrier_slot = saved
         ty = self._slot_variant_type(expr, ty, slot)
+        ty = self._slot_array_type(expr, ty, slot)
         ty = self._slot_string_type(expr, ty, slot)
         if slot is not None and self._is_vec_range_view(expr, ty, slot):
             ty = copy.copy(slot)    # a view of the Vec there, so if arms agree
@@ -94,11 +109,11 @@ class SlotInferMixin:
         `enum Display` with a `None` made every `None` Display's.  Option and
         Result are the emitter's own, so their slots declare their variants
         with or without ritzlib's enum in scope.  Anything else keeps `ty`."""
-        if isinstance(expr, rast.Ident):
-            name = expr.name
-        elif isinstance(expr, rast.Call) and isinstance(expr.func, rast.Ident):
-            name = expr.func.name
-        else:
+        if getattr(expr, 'bare_carrier', False):
+            in_slot = self._slot_carrier(expr, slot) is not None
+            return copy.copy(self._resolve_alias(slot)) if in_slot else ty
+        name = bare_variant_name(expr)
+        if name is None:
             return ty
         # No local can be named like a variant (AGAST #2407), so the name is
         # the variant.
@@ -111,6 +126,21 @@ class SlotInferMixin:
             return copy.copy(base)
         return ty
 
+    def _slot_array_type(self, expr: rast.Expr, ty: rast.Type,
+                         slot: Optional[rast.Type]) -> rast.Type:
+        """An array literal of bare variants (`[None, None]` beside a user
+        enum's `None`) in an `[N]Option<T>` slot is the slot's array: each
+        element is the slot's variant, as _slot_variant_type types one
+        alone.  Anything else keeps `ty`."""
+        if not isinstance(expr, rast.ArrayLit) or not expr.elements or slot is None:
+            return ty
+        base = self._resolve_alias(slot)
+        if not isinstance(base, rast.ArrayType):
+            return ty
+        if all(self._slot_variant_type(e, None, base.inner) is not None for e in expr.elements):
+            return copy.copy(base)
+        return ty
+
     def _slot_carrier(self, expr: rast.Expr,
                       slot: Optional[rast.Type]) -> Optional[rast.Expr]:
         """`expr` when it is a bare `Some` / `None` / `Ok(..)` / `Err(..)`
@@ -119,11 +149,8 @@ class SlotInferMixin:
         also declare the name (AGAST #4945; ritz1's users_variant_wins):
         goliath's `ErrorCode` and harland's `VtdDma` each declaring a unit
         `Ok` made every `Ok(())` in the kernel #2039's ambiguity error."""
-        if isinstance(expr, rast.Ident):
-            name = expr.name
-        elif isinstance(expr, rast.Call) and isinstance(expr.func, rast.Ident):
-            name = expr.func.name
-        else:
+        name = bare_variant_name(expr)
+        if name is None:
             return None
         base = self._resolve_alias(slot) if slot is not None else None
         if isinstance(base, rast.NamedType) and name in CARRIER_VARIANTS.get(base.name, ()):
@@ -176,9 +203,9 @@ class SlotInferMixin:
                 self._infer_into(element, part)
         elif isinstance(slot, rast.NamedType) and slot.name in self.enums:
             if isinstance(expr, rast.Call) and isinstance(expr.func, rast.Ident):
-                self._check_payload(expr.args, slot.name, expr.func.name)
+                self._check_payload(expr.args, slot.name, expr.func.name, slot.args)
             elif isinstance(expr, rast.MethodCall):
-                self._check_payload(expr.args, slot.name, expr.method)
+                self._check_payload(expr.args, slot.name, expr.method, slot.args)
         elif isinstance(slot, rast.NamedType) and isinstance(expr, rast.Call) \
                 and isinstance(expr.func, rast.Ident) and len(expr.args) == 1:
             # The emitter's own Option and Result: the slot names the payload.
@@ -186,13 +213,30 @@ class SlotInferMixin:
             if slot.name in ('Option', 'Result') and part is not None and part < len(slot.args):
                 self._infer_into(expr.args[0], slot.args[part])
 
+    def _carrier_args(self, expr: rast.Expr, enum_name: str) -> Optional[List[rast.Type]]:
+        """The type arguments of the `enum_name` slot `expr` is the carrier
+        constructor in (_infer_into), else None."""
+        if expr is not self._carrier_in_slot or self._carrier_slot is None:
+            return None
+        slot = self._resolve_alias(self._carrier_slot)
+        if isinstance(slot, rast.NamedType) and slot.name == enum_name:
+            return slot.args
+        return None
+
     def _check_payload(self, args: List[rast.Expr], enum_name: Optional[str],
-                       variant: str) -> List[rast.Type]:
+                       variant: str, type_args: Optional[List[rast.Type]] = None
+                       ) -> List[rast.Type]:
         """The arguments of `enum_name`'s `variant`, or of an unknown enum's;
-        returns their types."""
+        returns their types.  `type_args` are the slot's arguments of a
+        generic enum: ritzlib's `Ok(None)` in a `Result<Option<T>, E>` slot
+        types its payload into `Option<T>`, not the bare `T`."""
         enum = self.enums.get(enum_name) if enum_name else None
         found = next((v for v in enum.variants if v.name == variant), None) if enum else None
         fields = found.fields if found is not None else []
+        params = enum.type_params if enum else []
+        if type_args and len(type_args) == len(params):
+            subst = dict(zip(params, type_args))
+            fields = [self._subst_type(f, subst) for f in fields]
         return [self._infer_into(arg, fields[i] if i < len(fields) else None)
                 for i, arg in enumerate(args)]
 

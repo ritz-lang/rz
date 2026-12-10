@@ -199,6 +199,17 @@ def _imports_from(code, module):
     return set(re.findall(r"\w+", m.group(1))) if m else None
 
 
+# Handlers whose area lives outside syscall/runtime, by the module entry.ritz
+# imports them from.
+OUTSIDE_RUNTIME = {
+    "vm.call": [
+        "sys_vm_create_handler", "sys_vcpu_create_handler", "sys_vm_map_handler",
+        "sys_vm_destroy_handler", "sys_vcpu_run_handler", "sys_vcpu_regs_handler",
+        "sys_vcpu_inject_handler", "sys_vm_timer_handler",
+    ],
+}
+
+
 def _area(name):
     return RUNTIME / f"{name}.ritz"
 
@@ -309,9 +320,18 @@ def test_table_registers_handlers_imported_from_their_area():
     # ProfDrain (242-244, #5648); 90 with InputAxis (52, #5890); 91 with
     # Reboot (201, #5811); 94 with JobCreate, JobKill and JobList (245-247);
     # 95 with NetPublishAsync (236, #6076, NetPublish's fire-and-forget twin);
-    # 96 with IvshmemMap (213, the panda demo's shared request).
-    assert len(regs) == 96, regs
+    # 96 with IvshmemMap (213, the panda demo's shared request); 104 with
+    # lx's hypervisor calls, VmCreate, VcpuCreate, VmMap, VmDestroy,
+    # VcpuRun, VcpuRegs, VcpuInject and VmTimer, from the vm area.
+    assert len(regs) == 104, regs
     for _, handler in regs:
+        owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
+        if owner:
+            path = KERNEL_SRC.joinpath(*owner[0].split(".")).with_suffix(".ritz")
+            assert handler in (_imports_from(code, owner[0]) or set()), \
+                f"entry.ritz doesn't import {handler} from {owner[0]}"
+            assert _fns(_code(path))[handler], f"{handler} is not pub in {path.name}"
+            continue
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"
         imported = _imports_from(code, f"syscall.runtime.{owner[0]}") or set()

@@ -184,6 +184,10 @@ RITZLIB_TEST_PINS = {
     "test_process_fork.ritz": 4,
     # strview_from_cstr / strview_from_ptr, each tested once.
     "test_strview.ritz": 2,
+    # mmap_anon_shared and its munmap x2: the shared mapping that holds the
+    # futex word a parent and its forked child wait and wake on, the
+    # subject of the test.
+    "test_futex.ritz": 3,
     # time.sleep (exempt only as a free fn): its own tests.
     "test_time.ritz": 2,
     # toml_write (exempt only as a free fn, the document-level pair of

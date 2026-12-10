@@ -281,12 +281,15 @@ def test_ritz0s_allocator_objects_export_every_function(ritz1_bin):
     # helpers and any `impl Drop` method: a program dropping one of its types
     # had an undefined reference (HashMapI64_drop).  An internal function is a
     # local `t` symbol in its object.  ritz0 only: ritz1 keeps a Drop method
-    # global by itself, and its objects are what build.py links.
+    # global by itself, and its objects are what build.py links.  The
+    # compiler's own `__ritz_` helpers (@__ritz_match_trap, @__ritz_sret_copy)
+    # are internal on purpose: every object that needs one carries its own copy.
     local = {}
     for obj in _objects("ritz0", ritz1_bin):
         out = subprocess.run(["nm", "--defined-only", obj], capture_output=True, text=True,
                              check=True).stdout
-        if names := [ln.split()[-1] for ln in out.splitlines() if ln.split()[1:2] == ["t"]]:
+        if names := [ln.split()[-1] for ln in out.splitlines()
+                     if ln.split()[1:2] == ["t"] and not ln.split()[-1].startswith("__ritz_")]:
             local[Path(obj).stem] = names
     assert not local, f"internal functions in the allocator's objects: {local}"
 

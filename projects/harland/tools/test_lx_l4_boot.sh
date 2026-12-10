@@ -25,9 +25,6 @@ PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 
 export RZ_IMPL="${RZ_IMPL:-rz0}"
-export RITZ_RLLVM="${RITZ_RLLVM:-$ROOT_DIR/projects/ritz/build/producers/6d09671a75b8/rllvm}"
-export RITZ_RAZM="${RITZ_RAZM:-$ROOT_DIR/projects/ritz/build/producers/6d09671a75b8/razm}"
-export RITZ_RLD="${RITZ_RLD:-$ROOT_DIR/projects/rld/build/debug/rld}"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -62,7 +59,7 @@ LX_ELF="$ROOT_DIR/projects/lx/build/debug/lx.elf"
 LXK_ELF="$ROOT_DIR/projects/lx/build/debug/lxk.elf"
 L4_ELF="$ROOT_DIR/projects/lx/build/debug/l4init.elf"
 TEST_ELF="$ROOT_DIR/projects/lx/guest/l4test"
-for f in "$KERNEL_ELF" "$LOADER_EFI" "$LX_ELF" "$LXK_ELF" "$L4_ELF" "$TEST_ELF" "$RITZ_RLD"; do
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$LX_ELF" "$LXK_ELF" "$L4_ELF" "$TEST_ELF"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 

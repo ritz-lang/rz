@@ -131,6 +131,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         # The carrier ctor _infer_into is typing into its own slot, which
         # no user enum's same-named variant makes ambiguous (AGAST #4945).
         self._carrier_in_slot: Optional[rast.Expr] = None
+        # Its slot, whose type arguments type the carrier's payload.
+        self._carrier_slot: Optional[rast.Type] = None
         # The `if`, `match` or block next inferred is dropped (_infer_discarded).
         self._discarding = False
         # id() of each untyped let / var's value: a generic variant there
@@ -1016,13 +1018,18 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 # A bare `V(x)` of a name several enums declare says nothing
                 # about which: _check_parts knows when a slot does.
                 only = self.variant_owners[fn_name] == 1 and '$' not in enum_name
-                arg_types = self._check_payload(expr.args, enum_name if only else None, fn_name)
+                arg_types = self._check_payload(expr.args, enum_name if only else None, fn_name,
+                                                self._carrier_args(expr, enum_name))
                 return self._variant_type(expr, fn_name, expr.args, arg_types)
 
             # Look up function
             fn_sig = self.functions.get(fn_name)
             if fn_sig is None and fn_name in BUILTIN_VARIANTS:
-                self._infer_args(expr)
+                # In its carrier's slot the payload has a slot of its own,
+                # which _check_parts types it into: a bare `None` there is
+                # Option's, never an ambiguous user variant.
+                if expr is not self._carrier_in_slot:
+                    self._infer_args(expr)
                 return rast.NamedType(expr.span, 'unknown', [])
             if fn_sig is None:
                 self._error(f"undefined function: {fn_name}", expr.func.span)

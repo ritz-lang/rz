@@ -5432,6 +5432,8 @@ session (AGAST #5299) is its first user.
 |----------|-----------|-------------|
 | `tcgetattr` | `fn(fd: i32) -> Result<Termios, Errno>` | Linux: the terminal attributes of `fd` (TCGETS) |
 | `tcsetattr` | `fn(fd: i32, t: @Termios, when: TcsetWhen) -> Result<(), Errno>` | Linux: set them: `TcsetWhen.Now` (TCSETS), `.Drain` after pending output (TCSETSW), `.Flush` after a drain, discarding unread input (TCSETSF) |
+| `make_raw` | `fn(fd: i32) -> Result<(), Errno>` | Raw mode for good: no echo, line editing or signal keys, a read returns each byte at once (Linux also clears IEXTEN, ICRNL, IXON; VMIN 1, VTIME 0). Nothing restores it: `ritzlib.termsession` for a mode given back |
+| `termios_raw` | `fn(t: @Termios) -> Termios` | Linux: a copy of `t` with echo, line editing, signal keys, IEXTEN, ICRNL and IXON off, VMIN 1, VTIME 0 (`make_raw` and `termsession` set it) |
 | `get_winsize` | `fn(fd: i32) -> Result<Winsize, Errno>` | Rows and columns of the terminal on `fd` (Linux TIOCGWINSZ; Harland a pty's own, the console 24x80) |
 | `set_winsize` | `fn(fd: i32, ws: @Winsize) -> Result<(), Errno>` | Set them (Linux TIOCSWINSZ; on a pty master the slave's foreground group gets SIGWINCH. Harland: the pty's own; no signal yet) |
 | `new_session` | `fn() -> Result<i32, Errno>` | setsid(2): a new session and process group led by this process, with no controlling terminal; `Ok(the session id)`, `Err(Perm)` for a group leader. A child about to take a pty as its terminal calls it first. Linux |

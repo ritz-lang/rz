@@ -1428,13 +1428,13 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         elif isinstance(expr, rast.Field):
             return rast.Field(expr.span,
                              self._specialize_expr(expr.expr, subst),
-                             expr.field, expr.name_span)
+                             expr.field, expr.name_span, expr.bare_carrier)
         elif isinstance(expr, rast.MethodCall):
             return rast.MethodCall(expr.span,
                                    self._specialize_expr(expr.expr, subst),
                                    expr.method,
                                    [self._specialize_expr(arg, subst) for arg in expr.args],
-                                   expr.name_span)
+                                   expr.name_span, expr.bare_carrier)
         elif isinstance(expr, rast.If):
             return rast.If(expr.span,
                           self._specialize_expr(expr.cond, subst),

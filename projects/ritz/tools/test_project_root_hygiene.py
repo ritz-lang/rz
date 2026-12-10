@@ -101,9 +101,18 @@ def test_no_elf_tracked_at_project_root():
 
 REPO_ROOT = RITZ_ROOT.parent.parent
 
-# ELF files tracked on purpose (test fixtures). Empty today; add a path here,
-# with a comment saying which test reads it, rather than weakening the check.
-ELF_FIXTURES: frozenset[str] = frozenset()
+# ELF files tracked on purpose (test fixtures). Add a path here, with a
+# comment saying which test reads it, rather than weakening the check.
+ELF_FIXTURES: frozenset[str] = frozenset({
+    # lx's static musl guests (projects/lx/guest/build.sh): hello-musl is read
+    # by lx/test/test_load.ritz and test_linux.ritz, busybox-musl by
+    # test_linux.ritz, busybox-job by harland/tools/test_lx_l3_boot.sh, and
+    # l4test by harland/tools/test_lx_l4_boot.sh.
+    "projects/lx/guest/busybox-job",
+    "projects/lx/guest/busybox-musl",
+    "projects/lx/guest/hello-musl",
+    "projects/lx/guest/l4test",
+})
 
 # Compiler-emitted LLVM IR starts with this line (ritz0 and clang both write
 # it). The hand-written runtime/*.ll start stubs do not, so they pass.

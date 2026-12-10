@@ -301,7 +301,7 @@ class MonoRewriteMixin:
         elif isinstance(expr, rast.Field):
             return rast.Field(expr.span,
                              self._rewrite_expr(expr.expr),
-                             expr.field, expr.name_span)
+                             expr.field, expr.name_span, expr.bare_carrier)
         elif isinstance(expr, rast.MethodCall):
             recv = expr.expr
             if isinstance(recv, rast.TypeExpr) and isinstance(recv.ty, rast.NamedType) \
@@ -315,7 +315,7 @@ class MonoRewriteMixin:
                                    recv,
                                    expr.method,
                                    [self._rewrite_expr(arg) for arg in expr.args],
-                                   expr.name_span)
+                                   expr.name_span, expr.bare_carrier)
         elif isinstance(expr, rast.If):
             return rast.If(expr.span,
                           self._rewrite_expr(expr.cond),

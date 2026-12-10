@@ -399,20 +399,26 @@ class SliceExpr(Expr):
 @dataclass
 class Field(Expr):
     """Field access: a.b. `name_span` is where `b` is: the errors for a field
-    neither the struct nor its `Deref` target has are located there (§7.7)."""
+    neither the struct nor its `Deref` target has are located there (§7.7).
+    `bare_carrier`: a bare `None` the import resolver wrote `E.None`, which an
+    `Option` slot still builds as its own (LANGUAGE_SPEC §10)."""
     expr: Expr
     field: str
     name_span: Optional[Span] = None
+    bare_carrier: bool = False
 
 
 @dataclass
 class MethodCall(Expr):
     """Method call: a.foo(b) - sugar for Type_foo(a, b). `name_span` is where
-    `foo` is (§7.7's errors)."""
+    `foo` is (§7.7's errors).  `bare_carrier`: a bare `Some(x)` / `Ok(x)` /
+    `Err(x)` the import resolver wrote `E.Some(x)`, which the carrier's slot
+    still builds as its own (LANGUAGE_SPEC §10)."""
     expr: Expr
     method: str
     args: List[Expr]
     name_span: Optional[Span] = None
+    bare_carrier: bool = False
 
 
 @dataclass

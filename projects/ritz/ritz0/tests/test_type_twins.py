@@ -267,6 +267,118 @@ def a_hidden_enums_variant_leaves_a_bare_variant_unambiguous(compiler, tmp_path)
     assert _run(compiler, tmp_path, {"ta": ta, "ea": EA, "t": t}) == 172
 
 
+@_row
+def a_carrier_slot_takes_none_beside_a_hidden_twin(compiler, tmp_path):
+    """t's own DbKind and a FileKind t doesn't see both declare `None` and
+    `Some(i64)`: t's bare `None` / `Some(7)` are DbKind's where no slot
+    decides, and Option's in every Option slot, a fn tail, a `return`, a let,
+    an assignment, a field and an argument (LANGUAGE_SPEC §10; rllvm's
+    `enum DbKind` beside ritzlib.harland.abi's FileKind)."""
+    hk = "pub enum FileKind\n    None\n    Some(i64)\n    Dir\n"
+    hb = ("import hk { FileKind }\n\n"
+          "pub fn hb() -> i64\n"
+          "    match FileKind.Dir\n"
+          "        FileKind.Dir => 1\n"
+          "        _ => 0\n")
+    t = ("import hb { hb }\n\n"
+         "enum DbKind\n    None\n    Some(i64)\n    File\n\n"
+         "struct Slot\n    o: Option<i64>\n\n"
+         "fn tail_none(x: i64) -> Option<i64>\n"
+         "    if x > 0\n        return Some(x)\n    None\n\n"
+         "fn early_none(x: i64) -> Option<i64>\n"
+         "    if x > 0\n        return None\n    Some(x)\n\n"
+         "fn kind_none() -> DbKind\n    None\n\n"
+         "fn or_zero(o: Option<i64>) -> i64\n"
+         "    match o\n        Some(v) => v\n        None => 0\n\n"
+         "fn none_ten(o: Option<i64>) -> i64\n"
+         "    match o\n        Some(_) => 0\n        None => 10\n\n"
+         "fn main() -> i32\n"
+         "    let a: Option<i64> = None\n"
+         "    var b: Option<i64> = Some(4)\n"
+         "    b = None\n"
+         "    let s: Slot = Slot { o: None }\n"
+         "    var total: i64 = hb()\n"
+         "    total += none_ten(tail_none(0))\n"
+         "    total += or_zero(tail_none(5))\n"
+         "    total += none_ten(early_none(1))\n"
+         "    total += none_ten(a)\n"
+         "    total += none_ten(b)\n"
+         "    total += none_ten(s.o)\n"
+         "    total += none_ten(None)\n"
+         "    total += or_zero(Some(7))\n"
+         "    let k: i64 = match kind_none()\n"
+         "        DbKind.None => 100\n"
+         "        _ => 0\n"
+         "    (total + k) as i32\n")
+    assert _run(compiler, tmp_path, {"hk": hk, "hb": hb, "t": t}) == 173
+
+
+@_row
+def a_generic_fns_nested_none_takes_its_payload_slot(compiler, tmp_path):
+    """`Ok(None)` / `Ok(Some(n))` in a generic fn's `Result<Option<i64>,
+    i64>` return, where ritzlib.sys's FileKind and gk's GameKey both declare
+    `None`: the payload's slot is the Option, so it is Option's, never
+    ambiguous (prism's virtio_gpu_display_changed beside doom's GameKey).
+    Once with the compiler's own Option and Result, once with ritzlib's."""
+    gk = ("pub enum GameKey\n    None\n    Fire\n\n"
+          "pub fn fire() -> i64\n"
+          "    match GameKey.Fire\n"
+          "        GameKey.Fire => 1\n"
+          "        GameKey.None => 0\n")
+    g = ("import ritzlib.sys\n\n"
+         "pub trait Dev\n    fn ready(self: @Self) -> bool\n\n"
+         "pub struct Fake\n    up: bool\n\n"
+         "impl Dev for Fake\n"
+         "    fn ready(self: @Fake) -> bool\n        self.up\n\n"
+         "pub fn changed<T: Dev>(dev: @T, n: i64) -> Result<Option<i64>, i64>\n"
+         "    if not dev.ready()\n        return Ok(None)\n"
+         "    Ok(Some(n))\n")
+    t = ("import gk { fire }\n"
+         "import g { Fake, changed }\n\n"
+         "fn score(r: Result<Option<i64>, i64>) -> i64\n"
+         "    match r\n"
+         "        Ok(o) =>\n"
+         "            match o\n"
+         "                Some(v) => v\n"
+         "                None => 10\n"
+         "        Err(_) => 0\n\n"
+         "fn main() -> i32\n"
+         "    let down: Fake = Fake { up: false }\n"
+         "    let up: Fake = Fake { up: true }\n"
+         "    (fire() + score(changed(@down, 3)) + score(changed(@up, 30))) as i32\n")
+    carriers = "import ritzlib.option { Option }\nimport ritzlib.result { Result }\n"
+    for shape, header in (("builtin", ""), ("ritzlib", carriers)):
+        shape_dir = tmp_path / shape
+        shape_dir.mkdir()
+        files = {"gk": gk, "g": header + g, "t": header + t}
+        assert _run(compiler, shape_dir, files) == 41, shape
+
+
+@_row
+def an_array_of_none_takes_its_option_slot(compiler, tmp_path):
+    """`[None, None, None]` beside ritzlib.sys's FileKind, which declares
+    `None` too: in an `[N]Option<T>` slot, a field, a let or an argument,
+    each element is Option's, so the array is `[N]Option<T>`, never
+    `[N]FileKind` (valet's `Streams { slots: [None, ...] }`)."""
+    t = ("import ritzlib.option { Option }\n"
+         "import ritzlib.sys\n\n"
+         "struct Conn\n    fd: i64\n\n"
+         "struct Streams\n    slots: [3]Option<Conn>\n\n"
+         "fn empty(slots: [3]Option<Conn>) -> i32\n"
+         "    var n: i32 = 0\n"
+         "    for o in slots\n"
+         "        let add: i32 = match o\n"
+         "            Some(_) => 0\n"
+         "            None => 1\n"
+         "        n += add\n"
+         "    n\n\n"
+         "fn main() -> i32\n"
+         "    let s: Streams = Streams { slots: [None, None, None] }\n"
+         "    let listed: [3]Option<Conn> = [None, None, None]\n"
+         "    empty(s.slots) + empty(listed) + empty([None, None, None]) + 30\n")
+    assert _run(compiler, tmp_path, {"t": t}) == 39
+
+
 # `Value` and `Kind` are types and, in two enums, variants: z8's
 # `PropertyRead.Value(Value)` beside `NativeResult.Value(ValueHandle)`.
 VALS = """\

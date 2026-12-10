@@ -133,6 +133,7 @@ def _rename_const_uses(node, renamed: Dict[str, str], seen: Set[int]) -> None:
 
 # The carriers' constructors that take a payload (LANGUAGE_SPEC §10).
 CARRIER_PAYLOAD_CTORS = ('Some', 'Ok', 'Err')
+CARRIER_NAMES = CARRIER_PAYLOAD_CTORS + ('None',)
 
 
 def _qualified(node, owner: Dict[str, str], unit: Set[str]):
@@ -140,16 +141,20 @@ def _qualified(node, owner: Dict[str, str], unit: Set[str]):
     enum for: `V` -> `E.V`, `V(x)` -> `E.V(x)`; else None.  `unit` holds the
     owned names whose variant is a unit one: such a carrier name called with
     a payload, `Ok(())`, is Option's / Result's constructor, which every file
-    sees, so it stays bare for its slot to decide (AGAST #4945)."""
+    sees, so it stays bare for its slot to decide (AGAST #4945).  A carrier
+    name written qualified is marked `bare_carrier`: in its carrier's slot
+    it is still the carrier's."""
     if isinstance(node, rast.Ident) and node.name in owner:
         return rast.Field(node.span, rast.Ident(node.span, owner[node.name]),
-                          node.name, name_span=node.span)
+                          node.name, name_span=node.span,
+                          bare_carrier=node.name in CARRIER_NAMES)
     if (isinstance(node, rast.Call) and isinstance(node.func, rast.Ident)
             and node.func.name in owner and not node.type_args
             and not (node.args and node.func.name in unit
                      and node.func.name in CARRIER_PAYLOAD_CTORS)):
         return rast.MethodCall(node.span, rast.Ident(node.span, owner[node.func.name]),
-                               node.func.name, node.args, name_span=node.func.span)
+                               node.func.name, node.args, name_span=node.func.span,
+                               bare_carrier=node.func.name in CARRIER_NAMES)
     return None
 
 

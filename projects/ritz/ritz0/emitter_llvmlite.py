@@ -3690,9 +3690,29 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return expr.name, expr.span
         return None
 
+    def _slot_carrier_ctor(self, expr: rast.Expr, slot_enum: Optional[str]):
+        """(name, args, span) of a bare carrier name the import resolver wrote
+        qualified (`bare_carrier`: `None` as `E.None`, `Some(x)` as
+        `E.Some(x)`), when `slot_enum` is the Option / Result declaring it,
+        else None.  That slot builds its own variant, whatever user enums
+        declare the name (LANGUAGE_SPEC §10)."""
+        if not slot_enum or not getattr(expr, 'bare_carrier', False):
+            return None
+        if isinstance(expr, rast.Field):
+            name, args = expr.field, []
+        elif isinstance(expr, rast.MethodCall):
+            name, args = expr.method, expr.args
+        else:
+            return None
+        if name not in CARRIER_VARIANTS.get(slot_enum.split('$', 1)[0], ()):
+            return None
+        return name, args, expr.name_span or expr.span
+
     def _is_enum_variant_call(self, expr: rast.Expr, slot_enum: Optional[str] = None) -> bool:
         """Check if expression is an enum variant constructor call, built
         into `slot_enum` when it is known (_check_variant_unambiguous)."""
+        if self._slot_carrier_ctor(expr, slot_enum) is not None:
+            return True
         ctor = self._variant_ctor_name(expr)
         if ctor is None:
             return False
@@ -3706,6 +3726,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         we need to construct the variant using the declared type, not
         the first registered enum with that variant name.
         """
+        carrier = self._slot_carrier_ctor(expr, enum_type_name)
+        if carrier is not None:
+            name, args, span = carrier
+            return self._emit_enum_variant_constructor_for_type(name, args, enum_type_name, span)
         if isinstance(expr, rast.Call) and isinstance(expr.func, rast.Ident):
             variant_name = expr.func.name
             return self._emit_enum_variant_constructor_for_type(variant_name, expr.args, enum_type_name, expr.span)
