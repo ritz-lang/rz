@@ -107,8 +107,12 @@ def session(con: Console, mon: Monitor, rperf: str, timeout: float) -> int:
     rc |= _ok(ls is not None and any("rperf -s [-p PORT]" in x for x in ls)
               and ls[-1] == "0",
               "`rperf --help` prints the usage and exits 0", "\n".join(ls or []).encode())
+    # The usage is every line before the exit status; wc must count the same
+    # lines through a pipe, which only holds if the usage goes to stdout.
+    usage_lines = len(ls) - 1 if ls else 0
     ls = run("rperf --help | wc")
-    rc |= _ok(ls is not None and len(ls) > 0 and ls[-1].split()[:1] == ["3"],
+    rc |= _ok(usage_lines > 0 and ls is not None and len(ls) > 0
+              and ls[-1].split()[:1] == [str(usage_lines)],
               "`rperf --help` writes its usage to stdout", "\n".join(ls or []).encode())
 
     # The guest connects out to a host server.
