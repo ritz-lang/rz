@@ -403,14 +403,14 @@ fi
 # doubt, no base, or an unknown path keeps the full bootstrap.  Set
 # RZ_GATE_ALWAYS_BOOTSTRAP=1 to force it (recovery, and the delta baseline).
 #
-# The compiler steps (AGAST #5903): inside the bootstrap jobs, ci-local's
-# --compiler-gate auto skips the ritz0 and ritz1 suites, the matrix and the
+# The compiler steps (AGAST #5903, #6104): ci-local's
+# --compiler-gate auto skips the ritz0 and ritz1 suites, the matrix, rz's parity and the
 # differentials when ritz1's build closure at HEAD hashes the same as at the
 # base (tools/compiler_closure.py, the rule smoke-plan.sh and train.sh's
 # planning share).  RZ_GATE_COMPILER=1 is the full compiler gate whatever the
 # diff (a bug hunt, a language-standard change): the toolchain jobs and every
-# compiler step.  RZ_GATE_COMPILER=0 asks for auto; unset, ci-local's
-# default stands (COMPILER_GATE_DEFAULT).
+# compiler step.  RZ_GATE_COMPILER=0, or unset, is ci-local's
+# default, auto (COMPILER_GATE_DEFAULT).
 BASE="${RZ_GATE_BASE:-}"
 [[ -n "$BASE" ]] || BASE="$(git -C "$WT" merge-base origin/main HEAD 2>/dev/null)" || BASE=""
 BASE="$(git -C "$WT" rev-parse --verify --quiet "${BASE:-none}^{commit}" 2>/dev/null)" || BASE=""
@@ -432,7 +432,7 @@ TOOLCHAIN_FETCH=0
 # (AGAST #5476), and the toolchain job builds or fetches the compiler they
 # all take (AGAST #6103).
 COMPILER_JOBS="--job build-all --job test-all --job tools-tests --job toolchain"
-TOOLCHAIN_JOBS="$COMPILER_JOBS --job compiler-suites --job selfhosted-build --job selfhosted-test --job selfhosted-os"
+TOOLCHAIN_JOBS="$COMPILER_JOBS --job compiler-suites --job selfhosted-build --job selfhosted-os"
 TOOLCHAIN_KEY=""
 TOOLCHAIN_CACHE=""
 # RZ_GATE_COMPILER=1 builds it here whatever is published: a forced compiler

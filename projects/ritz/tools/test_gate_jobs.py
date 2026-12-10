@@ -112,8 +112,7 @@ def _expand(cmd: str, env: dict[str, str]) -> str:
 # and unset).  `nproc` is the runner's: the job count without the knob.
 RZ_STEPS = {
     "Build workspace": ("./rz build --all", "./rz build --all"),
-    "Test workspace": ("./rz test --all -j 24", "./rz test --all -j {nproc}"),
-    "Test every package with ritz1": (
+    "Test workspace": (
         "./rz test --all --compiler ritz1 -j 24",
         "./rz test --all --compiler ritz1 -j {nproc}",
     ),

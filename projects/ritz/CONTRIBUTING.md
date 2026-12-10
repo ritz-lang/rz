@@ -327,7 +327,7 @@ A tag or release requires the `release` tier, which adds those four steps back.
 On the tagged SHA, run it locally and require it green before publishing:
 
 ```bash
-make -C projects/ritz ci-local ARGS="--tier release --job build-all --job test-all --job tools-tests --job toolchain --job compiler-suites --job selfhosted-build --job selfhosted-test --job selfhosted-os"
+make -C projects/ritz ci-local ARGS="--tier release --job build-all --job test-all --job tools-tests --job toolchain --job compiler-suites --job selfhosted-build --job selfhosted-os"
 ```
 
 Pushing the tag runs the same tier in CI: `main.yml` gates the release-only

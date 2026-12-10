@@ -716,14 +716,28 @@ jobs:
       - name: Seed the toolchain job's build
         run: bash projects/ritz/scripts/toolchain-handoff.sh seed
 
+      # AGAST #4591, #5899, #6104. M1.1's criterion: every package's tests
+      # pass under ritz1, the compiler that ships. The gate's one package
+      # test sweep: test-all runs in every gate, compiler change or not.
+      # Not ritz1_bootstrap: the intermediate's failures are ritz0
+      # miscompiles of ritz1's source, which building ritz1 and the
+      # fixed-point check already catch. A package ritz1 cannot build is
+      # also reported by selfhosted-build's sweep. A package that builds but
+      # whose tests fail only under ritz1 is a known-failures/ `parity` entry
+      # naming ritz1 and its ticket (PKG KNOWN); one that then passes is PKG
+      # XPASS and fails the step until it is delisted.
       - name: Test workspace
-        run: ./rz test --all -j "${RZ_GATE_JOBS:-$(nproc)}"
+        run: ./rz test --all --compiler ritz1 -j "${RZ_GATE_JOBS:-$(nproc)}"
 
       # AGAST #5905. rz's test.sh compares rz with rz0, its Python bootstrap,
       # building deckard and its fixtures under ritz0. That comparison
       # is the same whatever compiler a sweep is for, so the sweeps skip it
-      # (RZ_TEST_COMPILER is not ritz0) and it runs once, here.
+      # (RZ_TEST_COMPILER is not ritz0) and it runs once, here. A compiler
+      # step (AGAST #6104): it runs when the push moves the compiler closure
+      # (the toolchain job's verdict), and ci_local also runs it for a change
+      # to rz or rz0 themselves.
       - name: rz parity with rz0 (ritz0)
+        if: needs.toolchain.outputs.compiler-gate != 'false'
         run: ./rz test rz --compiler ritz0
 
       # AGAST #5612. The FDE crypt layer's budgets (docs/FULL_DISK_ENCRYPTION.md
@@ -823,20 +837,22 @@ jobs:
   # AGAST #5901: the bootstrap chain was one serial job of ~30 steps, the
   # gate's critical path (5,013 s on train-51e9fe58ad9a).  Most of its steps
   # need only the two compilers, so `toolchain` builds them once (and
-  # nothing else that is slow), hands the build on, and four jobs that
+  # nothing else that is slow), hands the build on, and three jobs that
   # `needs: toolchain` run the rest side by side:
   #
   #   compiler-suites    the compiler's own suites: docs, examples, the
   #                      harness, ritz1-unit, ritz0, matrix-full, regression.sh
   #   selfhosted-build   ritzlib and every package built by the self-hosted
   #                      compilers, and the builder-matrix suites
-  #   selfhosted-test    every package's tests under ritz1_bootstrap
   #   selfhosted-os      the OS image built by each, and booted
   #
+  # Every package's tests under ritz1 run once, in test-all (AGAST #6104).
   # tools/ci_local.py --parallel honours `needs:` the same way: toolchain
-  # first, then the four at once, each in its own checkout.
+  # first, then the rest at once, each in its own checkout.
   toolchain:
     runs-on: ubuntu-latest
+    outputs:
+      compiler-gate: ${{ steps.compiler-gate.outputs.run }}
     steps:
       - uses: actions/checkout@v4
 
@@ -862,6 +878,31 @@ jobs:
       - name: Python dependencies match requirements.lock
         run: python tools/python_deps.py
         working-directory: projects/ritz
+
+      # AGAST #6104. The compiler gate, as ci_local's `--compiler-gate auto`
+      # decides it for a room or a train: the compiler steps (ci_local.py's
+      # COMPILER_STEPS) run only when the push moves ritz1's build closure
+      # (tools/compiler_closure.py). Each of them reads this job's output in
+      # its `if:`. A tag, a dispatch, a new branch or any doubt runs them.
+      # Under ci_local no GITHUB_OUTPUT is set and the step stands aside:
+      # ci_local decides for itself.
+      - name: The compiler gate (does this push move the compiler closure?)
+        id: compiler-gate
+        env:
+          PUSH_BASE: ${{ github.event.before }}
+        run: |
+          if [ -z "${GITHUB_OUTPUT:-}" ]; then
+            echo "compiler gate: ci_local decides it (--compiler-gate)"
+            exit 0
+          fi
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = branch ] \
+              && git fetch -q --depth=1 origin "$PUSH_BASE" \
+              && python3 projects/ritz/tools/compiler_closure.py "$PUSH_BASE"; then
+            run=false
+          fi
+          echo "compiler gate: run=$run"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
 
       # AGAST #5072: if a toolchain-<key> is published for this commit's
       # compiler inputs, restore it and seed its compiled bytes; the build
@@ -1032,6 +1073,7 @@ jobs:
       # that runs zero tests and on finding zero files: the 23 programs that
       # sat in ritz1/test/ before were run by nothing and could not fail.
       - name: ritz1 unit suites
+        if: needs.toolchain.outputs.compiler-gate != 'false'
         run: make ritz1-unit
         working-directory: projects/ritz
 
@@ -1040,6 +1082,7 @@ jobs:
       # After the bootstrap build, which this reuses; clang is on the runner,
       # so it runs here rather than only on a host that built both compilers.
       - name: Enum layout differential (ritz0 vs ritz1)
+        if: needs.toolchain.outputs.compiler-gate != 'false'
         run: make enum-layout-diff
         working-directory: projects/ritz
 
@@ -1137,6 +1180,7 @@ jobs:
       # are roughly 3x the observed cost (matrix ~72s, differential ~6m25s), so
       # tripping one means something is wedged, not merely slow.
       - name: Bootstrap chain + regression matrix
+        if: needs.toolchain.outputs.compiler-gate != 'false'
         run: make matrix-full
         working-directory: projects/ritz
         timeout-minutes: 20
@@ -1144,6 +1188,7 @@ jobs:
           RITZ_VERIFY_IR: '1'
 
       - name: Differential corpus regression (ritz0 vs ritz1_bootstrap vs self-hosted)
+        if: needs.toolchain.outputs.compiler-gate != 'false'
         run: ./scripts/regression.sh
         working-directory: projects/ritz
         timeout-minutes: 25
@@ -1216,45 +1261,6 @@ jobs:
       - name: Build every package with ritz1_bootstrap + ritz1
         run: make build-all-ritz1
         working-directory: projects/ritz
-
-  # Every package's tests under ritz1 (AGAST #5901, #5899): the slowest job
-  # after the toolchain and so the gate's critical path.
-  selfhosted-test:
-    needs: [toolchain]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python, toolchain and ritz0 dependencies
-        uses: ./.github/actions/setup
-        with:
-          clang-version: ${{ env.CLANG_VERSION }}
-
-      - name: Download the toolchain job's build
-        uses: actions/download-artifact@v4
-        with:
-          name: rz-toolchain-handoff
-          path: ${{ runner.temp }}/rz-toolchain-handoff
-
-      # The toolchain job's ritz1_bootstrap + ritz1 build, seeded with fresh
-      # mtimes (scripts/toolchain-handoff.sh), so this job's
-      # `make ritz1-bootstrap` is a no-op rather than a second bootstrap.
-      # Under ci_local the download is a `uses:` step it skips, and the
-      # hand-off directory is the one ci_local shares between its jobs.
-      - name: Seed the toolchain job's build
-        run: bash projects/ritz/scripts/toolchain-handoff.sh seed
-
-      # AGAST #4591, #5899. M1.1's criterion: every package's tests pass under
-      # ritz1, the compiler that ships, as under ritz0 (test-all's `rz test
-      # --all`). Not ritz1_bootstrap: the intermediate's failures are ritz0
-      # miscompiles of ritz1's source, which building ritz1 and the
-      # fixed-point check already catch. A package ritz1 cannot build is also
-      # reported by selfhosted-build's sweep. A package that builds but whose
-      # tests fail only under ritz1 is a known-failures/ `parity` entry naming
-      # ritz1 and its ticket (PKG KNOWN); one that then passes is PKG XPASS
-      # and fails the step until it is delisted.
-      - name: Test every package with ritz1
-        run: ./rz test --all --compiler ritz1 -j "${RZ_GATE_JOBS:-$(nproc)}"
 
   # The OS built by each self-hosted compiler, and booted (AGAST #5901):
   # ~870 s of the old serial chain.
@@ -1335,7 +1341,7 @@ jobs:
   # push to main that built it) to the GitHub release, where the cache's
   # eviction cannot reach it. `SEED=<name>` fetches it from there.
   release-seed:
-    needs: [build-all, test-all, tools-tests, toolchain, compiler-suites, selfhosted-build, selfhosted-test, selfhosted-os]
+    needs: [build-all, test-all, tools-tests, toolchain, compiler-suites, selfhosted-build, selfhosted-os]
     if: startsWith(github.ref, 'refs/tags/ritz1-v')
     runs-on: ubuntu-latest
     timeout-minutes: 10

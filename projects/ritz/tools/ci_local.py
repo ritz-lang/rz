@@ -28,7 +28,7 @@ Usage
     python3 tools/ci_local.py --list              # what CI declares
     python3 tools/ci_local.py                     # run the bootstrap jobs
     python3 tools/ci_local.py --job build-all
-    python3 tools/ci_local.py --job selfhosted-test   # and the toolchain job
+    python3 tools/ci_local.py --job selfhosted-os     # and the toolchain job
     python3 tools/ci_local.py --job build-all --job test-all \
         --job tools-tests --job toolchain ... \
         --parallel                                # the room gate, concurrently
@@ -149,16 +149,16 @@ no change under <inputs> (base <sha7>)` and listed in the summary; otherwise
 the line says which path may reach it. The gate runner passes its base (a room's merge-base with origin/main,
 a train's BASE). No --diff-base, as on CI, runs everything.
 
-The compiler steps (AGAST #5903, COMPILER_STEPS: the ritz0 and ritz1 unit
-suites, the enum-layout and three-way differentials and `make matrix-full`)
-prove the compilers, which a
-change that leaves ritz1's build closure byte-identical cannot move.
-`--compiler-gate auto` with a `--diff-base` asks tools/compiler_closure.py
-and, when the closure key at HEAD equals the base's, skips them, printing
-both keys and a `SKIPPED <step>` line each.  ritz1's build, the package
-sweeps under ritz1, ritzlib's tests, the OS image and its boots still run.
-`run` keeps them; it is the default (COMPILER_GATE_DEFAULT) until every
-package is tested under ritz1 (AGAST #5899).
+The compiler steps (AGAST #5903, #6104, COMPILER_STEPS: the ritz0 and ritz1
+unit suites, the enum-layout and three-way differentials, `make matrix-full`
+and rz's parity with rz0 under ritz0) prove the compilers, which a change
+that leaves ritz1's build closure byte-identical cannot move.
+`--compiler-gate auto`, the default, with a `--diff-base` asks
+tools/compiler_closure.py and, when the closure key at HEAD equals the
+base's, skips them, printing both keys and a `SKIPPED <step>` line each, and
+builds build-all's OS image under ritz1_bootstrap rather than ritz0.
+ritz1's build, the package sweep under ritz1, ritzlib's tests, the OS image
+and its boots still run.  `run` (RZ_GATE_COMPILER=1), or no base, keeps them.
 
 The boots also run as one pool (AGAST #5063): each writes its own KEEP_WORK
 directory under the boot-logs root, and tools/boot_pool.py sizes the width
@@ -207,7 +207,6 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boot_pool
 import compiler_closure
-import compiler_scope
 import likely_tests
 import ritz0_scope
 
@@ -224,8 +223,10 @@ SETUP_STEP_MARKERS = ("install toolchain", "install ritz0 dependencies", "instal
 # run-gate.sh drops all but `toolchain` when no change can reach the compiler
 # (build-all and test-all need it too, AGAST #6103).
 BOOTSTRAP_JOBS = ("toolchain", "compiler-suites", "selfhosted-build",
-                  "selfhosted-test", "selfhosted-os")
+                  "selfhosted-os")
 DEFAULT_JOBS = BOOTSTRAP_JOBS
+# Every job a room or train gate runs (run-gate.sh's TOOLCHAIN_JOBS).
+GATE_JOBS = ("build-all", "test-all", "tools-tests", *BOOTSTRAP_JOBS)
 
 # The directory the toolchain job packs its build into and the jobs that need
 # it seed from (scripts/toolchain-handoff.sh).  CI's is under RUNNER_TEMP,
@@ -264,26 +265,40 @@ DEFAULT_TIER = "train"
 # than restating the step names.
 RELEASE_MARKER = "github.ref_type == 'tag'"
 
-# The compiler steps (AGAST #5903): what proves ritz0, ritz1_bootstrap and
-# ritz1 themselves.  A gate that knows its base runs them only when a change
-# moves ritz1's build closure (tools/compiler_closure.py); ritz1's build,
-# the package sweeps under ritz1, ritzlib's tests, the OS image and its
-# boots run every time.  The workflow's exact names: a test pins each to a
-# bootstrap step.
+# The compiler steps (AGAST #5903, #6104): what proves ritz0, ritz1_bootstrap
+# and ritz1 themselves, and the parity runs under ritz0.  A gate that knows
+# its base runs them only when a change moves ritz1's build closure
+# (tools/compiler_closure.py), and builds build-all's OS image under ritz0
+# only then; ritz1's build, the package sweep under ritz1, ritzlib's tests,
+# the OS image and its boots run every time.  The workflow's exact names: a
+# test pins each to a gate step.
+RZ_PARITY_STEP = "rz parity with rz0 (ritz0)"
 COMPILER_STEPS = (
     "ritz0 unit tests",
     "ritz1 unit suites",
     "Enum layout differential (ritz0 vs ritz1)",
     "Bootstrap chain + regression matrix",
     "Differential corpus regression (ritz0 vs ritz1_bootstrap vs self-hosted)",
+    RZ_PARITY_STEP,
 )
 
+# A compiler step's own inputs outside the compiler closure: a change under
+# one keeps the step on an unchanged closure.  rz's parity step compares rz
+# (projects/rz) with rz0, its Python bootstrap, and the `./rz` dispatcher
+# that routes between them.  A path ending "/" is a directory.
+COMPILER_STEP_READS = {
+    RZ_PARITY_STEP: ("projects/rz/", "rz", "rz0", "tools/rz-routes"),
+}
+
 # `--compiler-gate`: `auto` skips COMPILER_STEPS on an unchanged closure,
-# `run` keeps them (run-gate.sh passes it for RZ_GATE_COMPILER=1).  The
-# default is the one switch: `run` until the gate tests every package under
-# ritz1 (AGAST #5899) on main as well as on a train.
+# `run` keeps them (run-gate.sh passes it for RZ_GATE_COMPILER=1, a train of
+# compiler cars for KIND=compiler).  With no base, `auto` keeps them too.
 COMPILER_GATE_MODES = ("auto", "run")
-COMPILER_GATE_DEFAULT = "run"
+COMPILER_GATE_DEFAULT = "auto"
+
+# main.yml's toolchain job output that carries the same verdict on CI, which
+# each compiler step's `if:` reads.
+CI_COMPILER_GATE_OUTPUT = "compiler-gate"
 
 # A step's exit code for "a toolchain binary is missing" -- rz's and
 # build.py's EXIT_SETUP (AGAST #2141).
@@ -808,62 +823,87 @@ DEFAULT_OS_COMPILER = "ritz1_bootstrap"
 COMPILER_CHANGE_OS_COMPILER = "ritz0"
 
 
-def scope_os_compiler(steps: list[Step], diff_base: str | None) -> list[str]:
-    """Build build-all's OS image, and boot it, under ritz0 only when a
-    change since `diff_base` may reach the compiler.
+def compiler_gate(diff_base: str | None, mode: str) -> compiler_closure.Decision:
+    """Whether this gate runs COMPILER_STEPS, and the lines that say why.
 
-    build_os.sh and os_out.sh default to ritz1_bootstrap; ritz0 and ritz1
-    are at parity, so only a compiler change needs the image ritz0 builds.
-    tools/compiler_scope.py is the same fail-safe verdict that leaves the
-    bootstrap job out, and with no `diff_base` to judge, the gate takes
-    ritz0 too.  Sets RZ_OS_COMPILER=ritz0 on each build-all step whose
-    workflow `env:` does not name a compiler, and returns the lines to
-    print: none without a build-all step.
+    Only `auto` with a base asks tools/compiler_closure.py; `run` and a gate
+    with no base to diff against (CI on main) keep every compiler step."""
+    if mode != "auto":
+        return compiler_closure.Decision(
+            True, ["compiler gate: --compiler-gate run keeps every compiler step"])
+    if not diff_base:
+        return compiler_closure.Decision(
+            True, ["compiler gate: no --diff-base, every compiler step runs"])
+    return compiler_closure.decide(REPO_ROOT, diff_base)
+
+
+def scope_os_compiler(steps: list[Step],
+                      gate: compiler_closure.Decision | None) -> list[str]:
+    """Build build-all's OS image, and boot it, under ritz0 only in a
+    compiler gate.
+
+    build_os.sh and os_out.sh default to ritz1_bootstrap; ritz0's image is
+    a compiler check, so it is built only when `gate` runs COMPILER_STEPS.
+    Sets RZ_OS_COMPILER=ritz0 on each build-all step whose workflow `env:`
+    does not name a compiler, and returns the lines to print: none without
+    a build-all step.
     """
     os_steps = [s for s in steps if s.job == "build-all"]
     if not os_steps:
         return []
-    if diff_base:
-        decision = compiler_scope.decide(REPO_ROOT, diff_base)
-        if decision.skip:
-            return [f"build-all: the OS image and its boots under "
-                    f"{DEFAULT_OS_COMPILER} (tools/compiler_scope.py: no "
-                    "change can reach the compiler)"]
-        why = "tools/compiler_scope.py: a change may reach the compiler"
-    else:
-        why = "no --diff-base: a change may reach the compiler"
+    head = "build-all: the OS image and its boots under"
+    if gate is None or not gate.changed:
+        return [f"{head} {DEFAULT_OS_COMPILER} (the compiler closure is unchanged)"]
     for s in os_steps:
         s.env.setdefault(OS_COMPILER_ENV, COMPILER_CHANGE_OS_COMPILER)
-    return [f"build-all: the OS image and its boots under "
-            f"{COMPILER_CHANGE_OS_COMPILER}, not {DEFAULT_OS_COMPILER} ({why})"]
+    return [f"{head} {COMPILER_CHANGE_OS_COMPILER}, not {DEFAULT_OS_COMPILER} (a compiler gate)"]
 
 
-def scope_compiler_steps(steps: list[Step], diff_base: str | None, mode: str,
-                         skip: list[str], reach: dict[str, list[str]]
-                         ) -> tuple[list[str], list[str]]:
+def _own_inputs(name: str, diff_base: str) -> str | None:
+    """Why `name` runs on an unchanged closure: a changed path under its
+    COMPILER_STEP_READS, or a diff git cannot list.  None: no reason."""
+    reads = COMPILER_STEP_READS.get(name)
+    if not reads:
+        return None
+    try:
+        changed = [p for _, p in ritz0_scope.changes(REPO_ROOT, diff_base)]
+    except (subprocess.CalledProcessError, OSError):
+        return f"git could not list the diff from {diff_base[:12]}"
+    for p in changed:
+        if any(p.startswith(r) if r.endswith("/") else p == r or p.startswith(f"{r}/")
+               for r in reads):
+            return f"{p} is one of its own inputs"
+    return None
+
+
+def scope_compiler_steps(steps: list[Step], gate: compiler_closure.Decision | None,
+                         diff_base: str | None, skip: list[str],
+                         reach: dict[str, list[str]]) -> tuple[list[str], list[str]]:
     """(COMPILER_STEPS to leave out, lines to print) for this gate.
 
-    Only `auto` with a base asks tools/compiler_closure.py, and only when a
-    compiler step would otherwise run; an unchanged closure leaves out every
-    such step, each with a SKIPPED line under the verdict, which names both
-    keys.  Anything else leaves them all in.
+    A `gate` that does not run the compiler steps (an unchanged closure)
+    leaves out every such step, each with a SKIPPED line under the verdict,
+    which names both keys.  Anything else leaves them all in.
 
-    `reach` is tools/ritz0_scope.py's measure, per step it scopes, of the
-    changed paths that may reach it.  Those steps also read package trees
-    outside projects/ritz (harland, indium, ...), which the closure does
-    not cover, so a change there that reaches one keeps it."""
+    Two kinds of input outside the closure keep a step anyway: `reach`,
+    tools/ritz0_scope.py's measure of the changed paths that may reach the
+    steps it scopes (they read package trees such as harland and indium),
+    and the step's own COMPILER_STEP_READS."""
     names = [s.name for s in steps if s.name in COMPILER_STEPS and s.name not in skip]
-    if mode != "auto" or not diff_base or not names:
+    if gate is None or not names:
         return [], []
-    decision = compiler_closure.decide(REPO_ROOT, diff_base)
-    if decision.changed:
-        return [], decision.lines
-    out, lines = [], list(decision.lines)
+    if gate.changed:
+        return [], gate.lines
+    out, lines = [], list(gate.lines)
     for n in names:
         outside = [p for p in reach.get(n, []) if not p.startswith(f"{compiler_closure.RITZ}/")]
         if outside:
             lines.append(f"running {n}: {outside[0]} is outside the compiler closure "
                          "and may reach it (tools/ritz0_scope.py)")
+            continue
+        why = _own_inputs(n, diff_base) if diff_base else None
+        if why:
+            lines.append(f"running {n}: {why}")
             continue
         out.append(n)
         lines.append(f"SKIPPED {n}: the compiler closure is unchanged "
@@ -1755,13 +1795,17 @@ def _run_selected(args, steps: list[Step], selected: list[str],
                 # The read set is reachable: a boot may be the thing this
                 # change breaks, so run the boots first (AGAST #5064).
                 boots_likely = True
-    closure_out, lines = scope_compiler_steps(chosen, args.diff_base,
-                                              args.compiler_gate,
+    # AGAST #6104: one verdict for the compiler steps and the ritz0 OS
+    # image, asked only when one of them is in this gate.
+    asks = [s for s in chosen if s.job == "build-all" or (
+        s.name in COMPILER_STEPS and s.name not in args.skip + scoped_out)]
+    gate = compiler_gate(args.diff_base, args.compiler_gate) if asks else None
+    closure_out, lines = scope_compiler_steps(chosen, gate, args.diff_base,
                                               args.skip + scoped_out, reach)
     if lines:
         print("\n".join(lines), flush=True)
     scoped_out.extend(closure_out)
-    for line in scope_os_compiler(chosen, args.diff_base):
+    for line in scope_os_compiler(chosen, gate):
         print(line, flush=True)
     plan_skip = args.skip + scoped_out
     if args.parallel and len(selected) > 1 and not args.dry_run:

@@ -541,7 +541,7 @@ l18="$(gate_hdr "$W18" t18)"
 check '[[ -z "$(base_of "$l18")" ]] && grep -qx "BASE=" "$l18"' "no origin/main, no RZ_GATE_BASE: an empty BASE= line"
 check '! cmd_of "$l18" | grep -q -- --diff-base' "and no --diff-base in the command"
 check 'grep -q "ci-local ARGS=--fail-fast --parallel --job build-all" "$RZ_TEST_ORDER.make"' "make ci-local ran without --diff-base"
-check 'grep -q -- "--job tools-tests --job toolchain --job compiler-suites --job selfhosted-build --job selfhosted-test --job selfhosted-os" "$RZ_TEST_ORDER.make"' "and runs the toolchain job and the four that need it (#5901)"
+check 'grep -q -- "--job tools-tests --job toolchain --job compiler-suites --job selfhosted-build --job selfhosted-os" "$RZ_TEST_ORDER.make"' "and runs the toolchain job and the three that need it (#5901, #6104)"
 check '! grep -q "smoke" "$RZ_TEST_ORDER.make"' "smoke is the toolchain job's first step, not a make ahead of ci-local (#6103)"
 # A room gate: its merge-base with origin/main.
 git -C "$W18" update-ref refs/remotes/origin/main "$B18"
@@ -566,7 +566,7 @@ printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' > "$W18/projects/ritz
 rm -f "$RZ_TEST_ORDER.make"
 l18="$(RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
 check 'grep -q -- "--job build-all --job test-all --job tools-tests --job toolchain$" "$RZ_TEST_ORDER.make"' "a userland gate keeps the userland jobs and the toolchain job"
-check '! grep -q -- "--job selfhosted-test" "$RZ_TEST_ORDER.make"' "and drops the jobs with the compiler suites"
+check '! grep -q -- "--job selfhosted-build" "$RZ_TEST_ORDER.make"' "and drops the jobs with the compiler suites"
 # RZ_GATE_COMPILER (#5903): 1 forces the full compiler gate, the toolchain
 # jobs even on a userland diff and every compiler step (--compiler-gate run);
 # 0 asks ci-local to skip the compiler steps on an unchanged ritz1 build
@@ -587,7 +587,7 @@ check '! grep -q -- "--compiler-gate" "$RZ_TEST_ORDER.make"' "unset, ci-local's 
 printf '#!/usr/bin/env python3\nprint("bootstrap=0 key=k5903")\n' > "$W18/projects/ritz/tools/toolchain_gate.py"
 rm -f "$RZ_TEST_ORDER.make"
 l18="$(RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
-check '! grep -q -- "--job selfhosted-test" "$RZ_TEST_ORDER.make" && grep -q -- "--job toolchain$" "$RZ_TEST_ORDER.make" && grep -qx "COMPILER=fetch" "$l18"' "a published toolchain drops the compiler-suite jobs, not the toolchain job"
+check '! grep -q -- "--job selfhosted-build" "$RZ_TEST_ORDER.make" && grep -q -- "--job toolchain$" "$RZ_TEST_ORDER.make" && grep -qx "COMPILER=fetch" "$l18"' "a published toolchain drops the compiler-suite jobs, not the toolchain job"
 rm -f "$RZ_TEST_ORDER.make"
 l18="$(RZ_GATE_COMPILER=1 RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
 check 'grep -q -- "--job toolchain" "$RZ_TEST_ORDER.make" && grep -qx "COMPILER=forced" "$l18"' "RZ_GATE_COMPILER=1 builds it here whatever is published"

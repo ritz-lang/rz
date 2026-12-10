@@ -407,8 +407,7 @@ def test_gate_runner_runs_build_all_test_all_and_bootstrap():
     jobs_line = next(line for line in text.splitlines()
                      if line.startswith("TOOLCHAIN_JOBS="))
     jobs = set(re.findall(r"--job ([A-Za-z0-9-]+)", jobs_line))
-    assert compiler_jobs | jobs == {"build-all", "test-all", "tools-tests",
-                                    *ci_local.BOOTSTRAP_JOBS}, jobs_line
+    assert compiler_jobs | jobs == set(ci_local.GATE_JOBS), jobs_line
     fetch_line = next(line for line in text.splitlines()
                       if line.strip().startswith('TOOLCHAIN_JOBS="$COMPILER_JOBS"'))
     assert fetch_line, "the publish/scope paths must drop the bootstrap"
@@ -1751,14 +1750,14 @@ def test_the_ritz1_sweep_is_never_scoped_out(tmp_path, monkeypatch):
 def test_the_gate_tests_every_package_under_ritz1():
     """AGAST #4591, #5899: M1.1's criterion is that every package's tests
     pass under ritz1, the compiler that ships, as under ritz0.  The
-    selfhosted-test job sweeps `rz test --all --compiler ritz1` once it has
-    seeded the toolchain job's build (#5901), from the workspace root, and no
+    test-all job sweeps `rz test --all --compiler ritz1` once it has
+    seeded the toolchain job's build (#5901, #6104), from the workspace root, and no
     per-step read set may scope it out.  A ritz1-only test failure is a
     known-failures/ `parity` entry naming ritz1 and its ticket.  No job
     sweeps the workspace under ritz1_bootstrap: the intermediate's failures
     are ritz0 miscompiles of ritz1's source, which building ritz1 and the
     fixed-point check catch."""
-    steps = [s for s in ci_local.load_steps() if s.job == "selfhosted-test"]
+    steps = [s for s in ci_local.load_steps() if s.job == "test-all"]
     names = [s.name for s in steps]
     sweep = [i for i, s in enumerate(steps)
              if re.search(r"(^|\s)\./rz test --all --compiler ritz1(\s|$)", s.run)]
@@ -2106,9 +2105,10 @@ def test_parallel_carries_the_boot_pool_and_boots_first(
 
 # --------------------------------------------------------------------------
 # The OS image is built, and booted, under ritz1_bootstrap: build_os.sh and
-# os_out.sh default to it.  ritz0 builds it only by explicit override, which
-# ci_local sets (RZ_OS_COMPILER=ritz0) when a change may reach the compiler
-# (tools/compiler_scope.py) or when there is no diff base to tell.
+# os_out.sh default to it.  ritz0 builds it only in a compiler gate, the
+# verdict that runs COMPILER_STEPS: ci_local then sets RZ_OS_COMPILER=ritz0
+# (AGAST #6104).  A gate whose compiler closure is unchanged builds no ritz0
+# image.
 # --------------------------------------------------------------------------
 
 
@@ -2118,75 +2118,63 @@ def _os_steps():
             _step("test-all", "Test workspace")]
 
 
-@pytest.fixture
-def compiler_verdict(monkeypatch):
-    calls = []
-
-    def set_verdict(skip: bool):
-        def fake(repo, base):
-            calls.append(base)
-            return ci_local.compiler_scope.Decision(skip, ["verdict", "  why"])
-        monkeypatch.setattr(ci_local.compiler_scope, "decide", fake)
-    set_verdict.calls = calls
-    return set_verdict
+def _gate(changed: bool):
+    return ci_local.compiler_closure.Decision(changed, ["verdict", "  why"])
 
 
 @pytest.mark.unit
-def test_a_userland_diff_builds_and_boots_the_os_under_the_default(compiler_verdict):
-    compiler_verdict(True)
+def test_an_unchanged_closure_builds_and_boots_the_os_under_the_default():
     steps = _os_steps()
-    lines = ci_local.scope_os_compiler(steps, BASE)
-    assert compiler_verdict.calls == [BASE]
+    lines = ci_local.scope_os_compiler(steps, _gate(False))
     assert all("RZ_OS_COMPILER" not in s.env for s in steps), \
         "ritz1_bootstrap is build_os.sh's default: nothing to override"
     assert any("ritz1_bootstrap" in ln for ln in lines), lines
 
 
 @pytest.mark.unit
-def test_a_compiler_diff_overrides_the_os_to_ritz0(compiler_verdict):
-    compiler_verdict(False)
+def test_a_compiler_gate_overrides_the_os_to_ritz0():
     steps = _os_steps()
-    lines = ci_local.scope_os_compiler(steps, BASE)
+    lines = ci_local.scope_os_compiler(steps, _gate(True))
     assert [s.env.get("RZ_OS_COMPILER") for s in steps] == [
         "ritz0", "ritz0", None], "only build-all's steps"
     assert any("ritz0" in ln for ln in lines), lines
 
 
 @pytest.mark.unit
-def test_without_a_diff_base_the_os_is_overridden_to_ritz0(compiler_verdict):
-    compiler_verdict(True)
-    steps = _os_steps()
-    lines = ci_local.scope_os_compiler(steps, None)
-    assert compiler_verdict.calls == [], "no base: nothing to diff"
-    assert [s.env.get("RZ_OS_COMPILER") for s in steps] == [
-        "ritz0", "ritz0", None]
-    assert any("ritz0" in ln for ln in lines), lines
-
-
-@pytest.mark.unit
-def test_a_workflow_rz_os_compiler_wins(compiler_verdict):
-    compiler_verdict(False)
+def test_a_workflow_rz_os_compiler_wins():
     steps = _os_steps()
     steps[0].env["RZ_OS_COMPILER"] = "ritz1"
-    ci_local.scope_os_compiler(steps, BASE)
+    ci_local.scope_os_compiler(steps, _gate(True))
     assert steps[0].env["RZ_OS_COMPILER"] == "ritz1"
 
 
 @pytest.mark.unit
-def test_no_compiler_check_without_build_all(compiler_verdict):
-    compiler_verdict(True)
-    assert ci_local.scope_os_compiler([_step("test-all", "Test workspace")], BASE) == []
-    assert compiler_verdict.calls == []
+def test_no_os_compiler_line_without_build_all():
+    assert ci_local.scope_os_compiler([_step("test-all", "Test workspace")], None) == []
+
+
+@pytest.mark.unit
+def test_the_compiler_gate_verdict_asks_the_closure_only_for_auto_with_a_base(monkeypatch):
+    asked = []
+    monkeypatch.setattr(ci_local.compiler_closure, "decide",
+                        lambda repo, base: asked.append(base) or _gate(False))
+    assert ci_local.compiler_gate(BASE, "auto").changed is False
+    assert asked == [BASE]
+    assert ci_local.compiler_gate(BASE, "run").changed     # RZ_GATE_COMPILER=1
+    assert ci_local.compiler_gate(None, "auto").changed    # CI on main: no base
+    assert asked == [BASE]
 
 
 @pytest.mark.integration
-def test_main_scopes_the_os_compiler(scope, monkeypatch):
+def test_main_scopes_the_os_compiler_by_the_compiler_gate(scope, monkeypatch):
     seen = []
+    monkeypatch.setattr(ci_local.compiler_closure, "decide",
+                        lambda repo, base: _gate(False))
     monkeypatch.setattr(ci_local, "scope_os_compiler",
-                        lambda steps, base: seen.append(base) or [])
+                        lambda steps, gate: seen.append(gate.changed) or [])
     scope.set_verdict(True)
     assert ci_local.main(GATE + ["--diff-base", BASE]) == 0
-    assert seen == [BASE]
+    assert seen == [False]
 
 
 @pytest.mark.unit
@@ -2406,12 +2394,11 @@ def test_a_job_that_builds_ritz1_itself_fails_the_gate(tmp_path, monkeypatch, ca
     assert "[toolchain] linked ritz1" not in out
 
 
-# AGAST #5903: the compiler steps run only when a change moves ritz1's build
-# closure (tools/compiler_closure.py; its own tests pin the verdict).  With
-# `--compiler-gate auto` and a base, an unchanged closure skips them and says
-# so with both keys; packages, the OS image and its boots still run.  `run`,
-# COMPILER_GATE_DEFAULT until packages are tested under ritz1 (#5899), keeps
-# every step.
+# AGAST #5903, #6104: the compiler steps run only when a change moves ritz1's
+# build closure (tools/compiler_closure.py; its own tests pin the verdict).
+# With `--compiler-gate auto` (the default) and a base, an unchanged closure
+# skips them and says so with both keys; packages, the OS image and its boots
+# still run.  `run` (RZ_GATE_COMPILER=1) keeps every step, as does no base.
 # --------------------------------------------------------------------------
 
 CLOSURE_WF = """\
@@ -2478,7 +2465,7 @@ def test_a_changed_closure_runs_every_compiler_step(closure, capsys):
 def test_the_compiler_steps_run_unless_auto_with_a_base(closure):
     for argv in (["--compiler-gate", "run", "--diff-base", BASE],  # RZ_GATE_COMPILER=1
                  ["--compiler-gate", "auto"],                      # no base: CI on main
-                 ["--diff-base", BASE]):                           # the default, until #5899
+                 []):                                              # the default, no base
         (Path(ci_local.WORKFLOW).parent / "log").unlink(missing_ok=True)
         assert ci_local.main(["--job", "bootstrap", *argv]) == 0
         assert closure["asked"] == [], argv
@@ -2495,20 +2482,26 @@ def test_no_closure_check_when_no_compiler_step_would_run(closure):
     assert closure["asked"] == []
 
 
-@pytest.mark.unit
-def test_the_compiler_gate_default_is_one_switch_still_off():
-    """Off until the gate's ritz1 workspace sweep (#5899), which the skip
-    never drops, is on main."""
-    assert ci_local.COMPILER_GATE_DEFAULT == "run"
+@pytest.mark.integration
+def test_the_default_gate_skips_the_compiler_steps_on_an_unchanged_closure(closure):
+    """AGAST #6104: a train with no compiler car pays for no compiler step."""
+    assert ci_local.COMPILER_GATE_DEFAULT == "auto"
+    assert ci_local.main(["--job", "bootstrap", "--diff-base", BASE]) == 0
+    assert closure["asked"] == [BASE]
+    assert closure["ran"]() == ["build", "sweep", "pkgtest", "os"]
 
 
 @pytest.mark.unit
-def test_every_compiler_step_is_a_bootstrap_step_and_packages_are_not():
+def test_every_compiler_step_is_a_gate_step_and_packages_are_not():
     """A renamed step would silently fall out of the skip; and the steps
     that always run (ritz1's build, the package sweeps under ritz1, ritzlib
-    under ritz1, the OS image and its boots) must never be in it."""
+    under ritz1, the OS image and its boots) must never be in it.  rz's
+    parity with rz0 is one (AGAST #6104): it compares two implementations
+    under ritz0, which a compiler gate proves."""
     steps = {s.name: s for s in ci_local.load_steps()
-             if s.job in ci_local.BOOTSTRAP_JOBS}
+             if s.job in ci_local.GATE_JOBS}
+    assert ci_local.RZ_PARITY_STEP in ci_local.COMPILER_STEPS
+    assert steps[ci_local.RZ_PARITY_STEP].job == "test-all"
     for name in ci_local.COMPILER_STEPS:
         assert name in steps, name
     for name in steps:
@@ -2548,3 +2541,167 @@ jobs:
         out = capsys.readouterr().out
         outside = f"running {step}: {reach[0]} is outside the compiler closure"
         assert (outside in out) == (len(ran) == 2), out
+
+
+# AGAST #6104: rz's parity with rz0 runs under ritz0 and is a compiler step,
+# but it also compares two implementations of rz that live outside the
+# compiler closure.  A change to either keeps it on an unchanged closure.
+PARITY_WF = """\
+jobs:
+  test-all:
+    steps:
+      - name: Test workspace
+        run: echo sweep >> {log}
+      - name: rz parity with rz0 (ritz0)
+        run: echo parity >> {log}
+"""
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("path, ran", [
+    ("projects/rz/src/cli.ritz", ["sweep", "parity"]),
+    ("rz0", ["sweep", "parity"]),
+    ("tools/rz-routes", ["sweep", "parity"]),
+    ("projects/harland/kernel/a.ritz", ["sweep"]),
+])
+def test_rz_parity_runs_on_an_unchanged_closure_only_when_rz_or_rz0_changed(
+        closure, monkeypatch, tmp_path, capsys, path, ran):
+    log = tmp_path / "log"
+    (tmp_path / "main.yml").write_text(PARITY_WF.format(log=log))
+    monkeypatch.setattr(ci_local.ritz0_scope, "changes",
+                        lambda repo, base: [("M", path)])
+    assert ci_local.main(["--job", "test-all", "--diff-base", BASE]) == 0
+    assert closure["ran"]() == ran
+    out = capsys.readouterr().out
+    step = ci_local.RZ_PARITY_STEP
+    if len(ran) == 2:
+        assert f"running {step}: {path} is one of its own inputs" in out, out
+    else:
+        assert f"SKIPPED {step}: the compiler closure is unchanged" in out, out
+
+
+@pytest.mark.integration
+def test_rz_parity_runs_when_the_diff_cannot_be_listed(closure, monkeypatch, tmp_path):
+    log = tmp_path / "log"
+    (tmp_path / "main.yml").write_text(PARITY_WF.format(log=log))
+
+    def broken(repo, base):
+        raise subprocess.CalledProcessError(128, ["git", "diff"])
+    monkeypatch.setattr(ci_local.ritz0_scope, "changes", broken)
+    assert ci_local.main(["--job", "test-all", "--diff-base", BASE]) == 0
+    assert closure["ran"]() == ["sweep", "parity"]
+
+
+# The negative of the default `auto` gate (AGAST #6104): a diff that can
+# break a compiler step must never skip it, or main goes red with no gate
+# that saw it.  Judged end to end on a throwaway repo: the real closure key
+# (tools/compiler_closure.py), the real diff listing and the real gate's
+# steps; nothing stubbed.  ritz0_scope's `reach` is left empty, since it only
+# ever adds steps.
+GATE_TREE = {
+    "projects/ritz/ritz0/ritz0.py": "x = 1\n",
+    "projects/ritz/ritz1/src/main.ritz": "import ritzlib.io\n\nfn main() -> i32\n    0\n",
+    "projects/ritz/ritzlib/io.ritz": "fn f() -> i32\n    0\n",
+    "projects/ritz/ritzlib/net.ritz": "fn g() -> i32\n    0\n",
+    "projects/ritz/test/t1/main.ritz": "fn main() -> i32\n    0\n",
+    "projects/rz/src/main.ritz": "fn main() -> i32\n    0\n",
+    "rz": "#!/bin/sh\n",
+    "rz0": "#!/bin/sh\n",
+    "tools/rz-routes": "build\n",
+    "projects/prism/src/main.ritz": "fn main() -> i32\n    0\n",
+    "docs/guide.md": "# guide\n",
+}
+EVERY_COMPILER_STEP = set(ci_local.COMPILER_STEPS)
+GATE_CASES = [
+    # A compiler diff keeps every compiler step: parity, ritz1-unit,
+    # enum layout, the matrix and the rest.
+    ("projects/ritz/ritz1/src/main.ritz", EVERY_COMPILER_STEP),
+    ("projects/ritz/ritzlib/io.ritz", EVERY_COMPILER_STEP),   # ritz1 imports it
+    ("projects/ritz/ritz0/ritz0.py", EVERY_COMPILER_STEP),
+    ("projects/ritz/test/t1/main.ritz", EVERY_COMPILER_STEP),  # the matrix corpus
+    # An rz or rz0 diff keeps rz's parity with rz0.
+    ("projects/rz/src/main.ritz", {ci_local.RZ_PARITY_STEP}),
+    ("rz", {ci_local.RZ_PARITY_STEP}),
+    ("rz0", {ci_local.RZ_PARITY_STEP}),
+    ("tools/rz-routes", {ci_local.RZ_PARITY_STEP}),
+    # The control: a diff no compiler step reads skips them all, so the rows
+    # above can tell a kept step from a skipped one.
+    ("projects/ritz/ritzlib/net.ritz", set()),
+    ("projects/prism/src/main.ritz", set()),
+    ("docs/guide.md", set()),
+]
+
+
+def _git_in(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+@pytest.mark.integration
+def test_the_default_gate_never_skips_a_compiler_step_a_diff_can_break(
+        tmp_path, monkeypatch):
+    monkeypatch.delenv(ci_local.compiler_closure.FORCE_ENV, raising=False)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git_in(repo, "init", "-q")
+    _git_in(repo, "config", "user.email", "t@t")
+    _git_in(repo, "config", "user.name", "t")
+    for rel, text in GATE_TREE.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text)
+    _git_in(repo, "add", "-A")
+    _git_in(repo, "commit", "-qm", "base")
+    monkeypatch.setattr(ci_local, "REPO_ROOT", repo)
+    steps = [s for s in ci_local.load_steps() if s.job in ci_local.GATE_JOBS]
+    assert EVERY_COMPILER_STEP <= {s.name for s in steps}
+    for path, kept in GATE_CASES:
+        (repo / path).write_text(GATE_TREE[path] + "# edited\n")
+        _git_in(repo, "commit", "-qam", f"edit {path}")
+        gate = ci_local.compiler_gate("HEAD^", "auto")
+        out, lines = ci_local.scope_compiler_steps(steps, gate, "HEAD^", [], {})
+        assert EVERY_COMPILER_STEP - set(out) == kept, (path, lines)
+
+
+@pytest.mark.unit
+def test_one_package_test_sweep_in_the_gate():
+    """AGAST #6104: every package's tests run once per gate, under ritz1, in
+    test-all, which every gate runs (run-gate.sh's COMPILER_JOBS).  A second
+    `rz test --all` would test the same packages with the same compiler."""
+    sweeps = [(s.job, s.name) for s in ci_local.load_steps()
+              if re.search(r"(^|\s)\./rz test --all\b", s.run)]
+    assert sweeps == [("test-all", "Test workspace")], sweeps
+    assert "selfhosted-test" not in ci_local.BOOTSTRAP_JOBS
+
+
+@pytest.mark.unit
+def test_ci_on_main_runs_the_compiler_steps_only_for_a_compiler_push():
+    """main.yml mirrors --compiler-gate auto (AGAST #6104): the toolchain job
+    asks tools/compiler_closure.py about the pushed range and publishes the
+    verdict; each compiler step runs on it, or is release-only (a tag runs
+    the whole gate).  The verdict step stands aside under ci_local, which
+    decides for itself."""
+    spec = yaml.safe_load(ci_local.WORKFLOW.read_text())
+    toolchain = spec["jobs"]["toolchain"]
+    out = toolchain["outputs"][ci_local.CI_COMPILER_GATE_OUTPUT]
+    (verdict,) = [s for s in toolchain["steps"] if s.get("id") == "compiler-gate"]
+    assert out == "${{ steps.compiler-gate.outputs.run }}"
+    assert "tools/compiler_closure.py" in verdict["run"]
+    assert 'if [ -z "${GITHUB_OUTPUT:-}" ]' in verdict["run"]
+    cond = f"needs.toolchain.outputs.{ci_local.CI_COMPILER_GATE_OUTPUT} != 'false'"
+    for s in ci_local.load_steps():
+        if s.name in ci_local.COMPILER_STEPS:
+            assert cond in s.if_ or ci_local.is_release_only(s), (s.name, s.if_)
+            assert "toolchain" in spec["jobs"][s.job]["needs"], s.job
+
+
+@pytest.mark.integration
+def test_the_ci_compiler_gate_step_stands_aside_under_ci_local():
+    spec = yaml.safe_load(ci_local.WORKFLOW.read_text())
+    (verdict,) = [s for s in spec["jobs"]["toolchain"]["steps"]
+                  if s.get("id") == "compiler-gate"]
+    env = {k: v for k, v in os.environ.items() if k != "GITHUB_OUTPUT"}
+    r = subprocess.run(["bash", "-c", verdict["run"]], cwd=ci_local.REPO_ROOT,
+                       env={**env, **{k: str(v) for k, v in verdict["env"].items()}},
+                       capture_output=True, text=True, timeout=30, check=False)
+    assert r.returncode == 0, r.stderr
+    assert "ci_local" in r.stdout

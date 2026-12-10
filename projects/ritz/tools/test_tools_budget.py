@@ -317,7 +317,7 @@ def test_tools_unit_tests_are_their_own_gate_job():
                      for s in job.get("steps") or [])]
     assert owners == ["tools-tests"], owners
     bootstrap = ("toolchain", "compiler-suites", "selfhosted-build",
-                 "selfhosted-test", "selfhosted-os")
+                 "selfhosted-os")
     assert "tools/ unit tests" not in {
         s.get("name") for j in bootstrap for s in jobs[j]["steps"]}, (
         "tools/ unit tests is still a serial bootstrap step")
