@@ -426,13 +426,16 @@ def test_run_gate_runs_smoke_as_the_toolchain_jobs_first_step():
     ritz1_bootstrap it builds is the one the job hands off; run ahead of
     ci-local, in the gate's own tree, it was a build no job used.  Every job
     that compiles needs the toolchain job, so a red smoke still stops them
-    all before they start, and --fail-fast cancels the rest."""
+    all before they start.  The rest run to the end: one gate names every
+    failure (RZ_GATE_FAIL_FAST=1 opts back into stopping at the first)."""
     text = (REPO_ROOT / ".claude" / "skills" / "rz-iterate" / "run-gate.sh").read_text()
     m = re.search(r'^CMD="\$\{RZ_GATE_CMD:-(.*)\}"$', text, re.M)
     assert m, "default RZ_GATE_CMD not found"
     cmd = m.group(1).replace('\\"', '"')  # as bash expands the default
     assert "smoke" not in cmd and "Smoke" not in cmd, cmd
-    assert "--fail-fast" in cmd[cmd.index("ci-local"):]
+    assert "--fail-fast" not in cmd, cmd
+    assert "${FAIL_FAST:+$FAIL_FAST }--parallel" in cmd, cmd
+    assert '[[ "${RZ_GATE_FAIL_FAST:-0}" == 1 ]] && FAIL_FAST="--fail-fast"' in text
     compiler_line = next(line for line in text.splitlines()
                          if line.startswith("COMPILER_JOBS="))
     assert "--job toolchain" in compiler_line, compiler_line

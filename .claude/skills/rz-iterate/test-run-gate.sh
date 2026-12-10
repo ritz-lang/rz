@@ -540,7 +540,7 @@ rm -f "$RZ_TEST_ORDER.make"
 l18="$(gate_hdr "$W18" t18)"
 check '[[ -z "$(base_of "$l18")" ]] && grep -qx "BASE=" "$l18"' "no origin/main, no RZ_GATE_BASE: an empty BASE= line"
 check '! cmd_of "$l18" | grep -q -- --diff-base' "and no --diff-base in the command"
-check 'grep -q "ci-local ARGS=--fail-fast --parallel --job build-all" "$RZ_TEST_ORDER.make"' "make ci-local ran without --diff-base"
+check 'grep -q "ci-local ARGS=--parallel --job build-all" "$RZ_TEST_ORDER.make"' "make ci-local ran without --diff-base"
 check 'grep -q -- "--job tools-tests --job toolchain --job compiler-suites --job selfhosted-build --job selfhosted-os" "$RZ_TEST_ORDER.make"' "and runs the toolchain job and the three that need it (#5901, #6104)"
 check '! grep -q "smoke" "$RZ_TEST_ORDER.make"' "smoke is the toolchain job's first step, not a make ahead of ci-local (#6103)"
 # A room gate: its merge-base with origin/main.

@@ -364,7 +364,7 @@ fi
 #
 # Smoke (AGAST #1803) is the toolchain job's first step, so a fully broken
 # commit fails in minutes: every job that compiles needs that job, and
-# tools-tests, the one beside it, is cancelled by --fail-fast.  It runs there,
+# tools-tests, the one beside it, still runs to the end.  It runs there,
 # not ahead of ci-local in this tree, because the toolchain job's checkout is
 # where its ritz1_bootstrap gets used (AGAST #6103): the toolchain job builds
 # ritz1_bootstrap, ritz1 and the native rz once and hands them to every job
@@ -517,7 +517,11 @@ esac
 # A fetched toolchain is seeded by the toolchain job's build step
 # (scripts/toolchain-build.sh asks the same plan), in the checkout it hands
 # off from; the unit's environment names the cache the plan unpacked into.
-CMD="${RZ_GATE_CMD:-rm -rf projects/ritz/.regression projects/ritz/ritz1/build && make -C projects/ritz ci-local ARGS=\"--fail-fast --parallel ${BASE:+--diff-base $BASE }${COMPILER_GATE:+$COMPILER_GATE }${TOOLCHAIN_JOBS}\"}"
+# A gate runs every job to the end, so one pass names every failure and a
+# red train is fixed in one round.  RZ_GATE_FAIL_FAST=1 stops at the first.
+FAIL_FAST=""
+[[ "${RZ_GATE_FAIL_FAST:-0}" == 1 ]] && FAIL_FAST="--fail-fast"
+CMD="${RZ_GATE_CMD:-rm -rf projects/ritz/.regression projects/ritz/ritz1/build && make -C projects/ritz ci-local ARGS=\"${FAIL_FAST:+$FAIL_FAST }--parallel ${BASE:+--diff-base $BASE }${COMPILER_GATE:+$COMPILER_GATE }${TOOLCHAIN_JOBS}\"}"
 UNIT="ritz-gate-$NAME"
 PROBE="${RZ_GATE_PROBE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)/projects/ritz/tools/exec_tmpdir.py}"
 
