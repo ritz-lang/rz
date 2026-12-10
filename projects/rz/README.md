@@ -119,7 +119,8 @@ python3 tools/deps_env_corpus.py --write
 `lib/cache.ritz` and `lib/cache_key.ritz` (AGAST #5107) are the Ritz port of
 rz0's `cas.py`: one machine-wide content-addressed store, keyed identically,
 so a module built by one CLI is a hit for the other. The store keeps immutable
-files under `$RITZ_CACHE_DIR` (default `~/.cache/ritz/cas`) at
+files under `$RITZ_CACHE_DIR` (default `~/.cache/ritz/cas`, or
+`/var/cache/ritz/cas` with no `$HOME`, as on Harland) at
 `objects/<k[:2]>/<k>.<ext>`, a `<key>.lock` dotfile for single-flight misses,
 and `meta/<k[:2]>/<k>.json`; writes go through a private temp file and
 `rename(2)`. A key is the sha256 of the module's canonical material — compiler
@@ -136,6 +137,19 @@ material and the key; it also checks the interface-digest assembly.
 `test/test_cache_store.ritz` checks the layout, atomic writes and the blocking
 lock, and drives `tools/cache_store_peer.py` to prove a hit in both directions
 between `cas.py` and the native store.
+
+Both native builds compile through it (`lib/object_cache.ritz`, AGAST #6091):
+the host pipeline (`src/build_compile.ritz`, glue in `src/build_cache.ritz`)
+and the Harland dev box's (`src/guest_build.ritz`, `Plan.run_through`). A
+module's key covers the compiler's bytes, the object producer, the flags and
+target, and the source digest of the module and every file of its import
+closure, so ritzlib's objects are built once per machine and every package
+and worktree after the first links them from the store; a build that reuses
+any says `♻ <n> of <m> module object(s) from the shared cache`. Their keys
+are not cas.py's (imports are digested by source, and `emit` names the native
+producer), so neither CLI is handed an object the other built another way.
+On the host a worker holds the key's lock while it compiles, so concurrent
+builds that miss together compile once; `--no-cache` bypasses the store.
 
 ## Native test (AGAST #5108)
 

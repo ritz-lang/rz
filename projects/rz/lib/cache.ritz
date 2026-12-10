@@ -2,7 +2,8 @@
 #
 # The same on-disk layout and atomic/concurrent semantics as rz0's `cas.py`,
 # so a module written by one CLI is a hit for the other. Immutable files live
-# under `$RITZ_CACHE_DIR` (default `~/.cache/ritz/cas`):
+# under `$RITZ_CACHE_DIR` (default `~/.cache/ritz/cas`, or `/var/cache/ritz/cas`
+# where there is no home, as on Harland):
 #
 #     objects/<k[:2]>/<k>.<ext>    an artifact (ll, o, ...)
 #     objects/<k[:2]>/.<k>.lock    the per-key single-flight lock
@@ -22,23 +23,23 @@ import ritzlib.fs { FileTime, is_dir, is_file, mkdir, path_basename,
 import ritzlib.os.env { env_get }
 import ritzlib.process { process_id }
 import ritzlib.result { Result }
-import ritzlib.span { span_from_strview }
+import ritzlib.sha256 { sha256_hex }
 import ritzlib.string { String, string_from, string_new, string_with_cap }
 import ritzlib.strview { StrView }
-import cryptosec.sha256 { Sha256 }
 import lib.file_lock { FileLock, lock_file }
 
 # `$RITZ_CACHE_DIR`, as cas.py's `default_root` names it.
 const CACHE_DIR_ENV: StrView = "RITZ_CACHE_DIR"
 # 0644: what cas.py's artifacts and Python's `open(..., "a")` lock get.
 const FILE_MODE: i32 = 420
+# The machine's store when there is no home directory to hold one.
+const SYSTEM_ROOT: StrView = "/var/cache/ritz/cas"
 # 0755: the store's own directories.
 const DIR_MODE: i32 = 493
 
 # Why a cache operation failed.
 pub enum CacheError
     Io(Errno)                    # a file or directory operation failed
-    NoStoreRoot                  # neither RITZ_CACHE_DIR nor HOME is set
     UnsupportedCompiler(StrView) # ritz0's fingerprint needs its front end
 
 impl CacheError
@@ -49,8 +50,6 @@ impl CacheError
             Io(e) =>
                 out.push_str("i/o error: ")
                 out.push_str(e.message())
-            NoStoreRoot =>
-                out.push_str("no cache directory: set RITZ_CACHE_DIR or HOME")
             UnsupportedCompiler(name) =>
                 out.push_str("unsupported compiler: ")
                 out.push_str(name)
@@ -59,12 +58,6 @@ impl CacheError
 # ============================================================================
 # SHA-256 and files
 # ============================================================================
-
-# The lowercase hex SHA-256 of `data`'s bytes.
-pub fn sha256_hex(data: StrView) -> String
-    var ctx: Sha256 = Sha256.new()
-    ctx.update(span_from_strview(data))
-    hex_digest(ctx.finish())
 
 # The lowercase hex of a 32-byte digest.
 pub fn hex_digest(digest: [32]u8) -> String
@@ -90,17 +83,23 @@ pub struct ArtifactStore
     root: String
 
 impl ArtifactStore
-    # The store at `$RITZ_CACHE_DIR`, else `$HOME/.cache/ritz/cas`.
-    pub fn new() -> Result<ArtifactStore, CacheError>
-        match env_get(CACHE_DIR_ENV)
-            Some(v) => Ok(ArtifactStore { root: expand_home(v) })
+    # The store at `$RITZ_CACHE_DIR`, else `$HOME/.cache/ritz/cas`, else
+    # the system's `/var/cache/ritz/cas`.
+    pub fn new() -> ArtifactStore
+        ArtifactStore.for_env(env_get(CACHE_DIR_ENV), env_get("HOME"))
+
+    # The store `new` picks given those two variables' values: `cache_dir`
+    # (a leading `~/` is `home`), else below `home`, else the system's.
+    pub fn for_env(cache_dir: Option<StrView>, home: Option<StrView>) -> ArtifactStore
+        match cache_dir
+            Some(v) => ArtifactStore { root: expand_home(v, home) }
             None =>
-                match env_get("HOME")
+                match home
                     Some(h) =>
                         var out: String = string_from(h)
                         out.push_str("/.cache/ritz/cas")
-                        Ok(ArtifactStore { root: out })
-                    None => Err(CacheError.NoStoreRoot)
+                        ArtifactStore { root: out }
+                    None => ArtifactStore { root: string_from(SYSTEM_ROOT) }
 
     # The store at `root`.
     pub fn with_root(root: StrView) -> ArtifactStore
@@ -180,10 +179,10 @@ impl ArtifactStore
             Ok(held) => Ok(held)
             Err(e) => Err(CacheError.Io(e))
 
-# `$RITZ_CACHE_DIR`'s `~/` prefix, as Python's `Path.expanduser`.
-fn expand_home(v: StrView) -> String
+# `$RITZ_CACHE_DIR`'s `~/` prefix as `home`, as Python's `Path.expanduser`.
+fn expand_home(v: StrView, home: Option<StrView>) -> String
     if v.len > 1 and v.get(0) == 126 and v.get(1) == 47
-        match env_get("HOME")
+        match home
             Some(h) =>
                 var out: String = string_from(h)
                 out.push_str(v.skip(1))
@@ -193,6 +192,8 @@ fn expand_home(v: StrView) -> String
         string_from(v)
 
 # Write `data` to a private temp file beside `dst` and rename it over `dst`.
+# On any failure the temp file is removed: a full disk fails the write after
+# the open has created it.
 fn atomic_write(dst: StrView, data: StrView) -> Result<(), CacheError>
     let dir: StrView = path_dirname(dst)
     mkdir_parents(dir)?
@@ -206,14 +207,20 @@ fn atomic_write(dst: StrView, data: StrView) -> Result<(), CacheError>
     tmp.push_str(".tmp")
     match write_file(tmp.as_view(), data)
         Ok(_) => pass
-        Err(e) => return Err(CacheError.Io(e))
+        Err(e) =>
+            discard(tmp.as_view())
+            return Err(CacheError.Io(e))
     match rename(tmp.as_view(), dst)
         Ok(_) => Ok(())
         Err(e) =>
-            match unlink(tmp.as_view())
-                Ok(_) => pass
-                Err(_) => pass
+            discard(tmp.as_view())
             Err(CacheError.Io(e))
+
+# Remove a temp file a failed write left; one already gone is no error.
+fn discard(path: StrView)
+    match unlink(path)
+        Ok(_) => pass
+        Err(_) => pass
 
 # mkdir -p: every missing ancestor, then `path` itself. An existing directory
 # is success.
