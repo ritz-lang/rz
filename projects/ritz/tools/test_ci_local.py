@@ -369,13 +369,16 @@ def test_cas_stats_log_path_names_a_gate_artifact(tmp_path, monkeypatch):
     path2.unlink(missing_ok=True)  # the temp file this test owns
 
 
-def test_gate_runner_defaults_to_fail_fast():
+def test_gate_runner_runs_every_job_to_the_end():
+    """A gate names every failure in one pass, so a red train is fixed in
+    one round; RZ_GATE_FAIL_FAST=1 opts back into stopping at the first."""
     gate = ci_local.REPO_ROOT / ".claude/skills/rz-iterate/run-gate.sh"
     if not gate.is_file():
         pytest.skip("run-gate.sh is not part of this checkout")
     cmd_line = next(line for line in gate.read_text().splitlines()
                     if line.startswith("CMD="))
-    assert re.search(r"ci-local ARGS=\S*--fail-fast", cmd_line), cmd_line
+    assert "--fail-fast" not in cmd_line, cmd_line
+    assert "ci-local ARGS=\\\"${FAIL_FAST:+$FAIL_FAST }" in cmd_line, cmd_line
 
 
 def test_gate_runner_runs_build_all_test_all_and_bootstrap():
