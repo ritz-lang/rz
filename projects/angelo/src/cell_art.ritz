@@ -1,0 +1,334 @@
+# cell_art: box-drawing and block-element glyphs, drawn to fill a cell.
+#
+# U+2500..U+259F are drawn from their geometry at whatever cell size a face
+# has, not taken from a font: a font's glyphs stop short of the cell's edges,
+# and these must tile without a gap. Lines, blocks and shades are whole
+# pixels; rounded corners and diagonals are drawn supersampled
+# (cell_art.supersample). What each codepoint is made of is in
+# cell_art.tables.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.int_ops { int_max, int_min }
+import ritzlib.option { Option }
+
+import cell_art.supersample { Diagonals, Ring, SUPER, fold_supersampled }
+import cell_art.tables {
+    Axis, BOX_ARCS, BOX_ARMS, BOX_DASHES, BOX_DIAGONALS, BoxArc, BoxArms, BoxDashes, Diagonal,
+    FULL_COVERAGE, HorizontalArm, QUADRANTS, Stroke, VerticalArm, Weight
+}
+
+# The first box-drawing codepoint: where cell art starts.
+pub const FIRST_CELL_ART: u32 = 0x2500
+# The last block element: where cell art ends.
+pub const LAST_CELL_ART: u32 = 0x259F
+
+const FIRST_BLOCK: u32 = 0x2580
+const UPPER_HALF: u32 = 0x2580
+const FULL_BLOCK: u32 = 0x2588
+const RIGHT_HALF: u32 = 0x2590
+const UPPER_EIGHTH: u32 = 0x2594
+const RIGHT_EIGHTH: u32 = 0x2595
+
+# A light stroke is one pixel per this many of the cell's width, rounded.
+const WIDTH_PER_LIGHT: i64 = 11
+
+# A heavy stroke is this many light ones.
+const HEAVY_PER_LIGHT: i64 = 3
+
+# The ink of each shade per step: a quarter, a half and three quarters.
+const SHADE_STEP: i64 = 68
+
+# True when `cp` is a box-drawing or block-element codepoint
+# (U+2500..U+259F), which cell_art draws instead of the font.
+pub fn is_cell_art(cp: u32) -> bool
+    cp >= FIRST_CELL_ART and cp <= LAST_CELL_ART
+
+# `cp`'s picture in a `width` x `height` cell: one coverage byte (0..255) per
+# pixel, row-major, `width * height` long. Only for a codepoint is_cell_art
+# accepts; any other is a blank cell.
+pub fn draw_cell_art(cp: u32, width: i64, height: i64) -> Vec<u8>
+    var c: Cell = Cell.new(width, height)
+    if is_cell_art(cp)
+        if cp >= FIRST_BLOCK
+            c.draw_block(cp)
+        else
+            c.draw_box(cp)
+    c.px
+
+# The first and last pixel a stroke covers across one axis.
+struct Band
+    lo: i64
+    hi: i64
+
+# `n / d` rounded to the nearest integer, a half to the even one, as
+# Python's round() does. `n` >= 0, `d` > 0.
+fn round_div(n: i64, d: i64) -> i64
+    let q: i64 = n / d
+    let twice_rest: i64 = (n % d) * 2
+    if twice_rest > d or (twice_rest == d and (q % 2) == 1)
+        q + 1
+    else
+        q
+
+# A width-by-height coverage canvas that box and block glyphs draw on.
+struct Cell
+    w: i64
+    h: i64
+    px: Vec<u8>
+    cx: i64             # the centre stroke's column
+    cy: i64             # the centre stroke's row
+    light: i64          # stroke thicknesses
+    heavy: i64
+
+impl Cell
+    fn new(w: i64, h: i64) -> Cell
+        let light: i64 = int_max(1, round_div(w, WIDTH_PER_LIGHT))
+        Cell {
+            w: w,
+            h: h,
+            px: vec_zeroed<u8>(w * h),
+            cx: w / 2,
+            cy: h / 2,
+            light: light,
+            heavy: light * HEAVY_PER_LIGHT,
+        }
+
+    # Sets columns x0..x1 and rows y0..y1, both exclusive at the end, clipped
+    # to the cell.
+    fn fill(self: @&Cell, x0: i64, y0: i64, x1: i64, y1: i64, level: u8)
+        for y in int_max(0, y0)..int_min(self.h, y1)
+            for x in int_max(0, x0)..int_min(self.w, x1)
+                self.px[y * self.w + x] = level
+
+    fn ink(self: @&Cell, x0: i64, y0: i64, x1: i64, y1: i64)
+        self.fill(x0, y0, x1, y1, FULL_COVERAGE)
+
+    # The `stroke` line centred on `centre`.
+    fn band(self: @Cell, centre: i64, stroke: Stroke) -> Band
+        let t: i64 = match stroke
+            Light => self.light
+            Heavy => self.heavy
+        let lo: i64 = centre - (t - 1) / 2
+        Band { lo: lo, hi: lo + t - 1 }
+
+    # The pixels an arm of `weight` covers across its axis; None for no arm.
+    fn arm_band(self: @Cell, centre: i64, weight: Weight) -> Option<Band>
+        match weight
+            Weight.Absent => None
+            Weight.Light => Some(self.band(centre, Stroke.Light))
+            Weight.Heavy => Some(self.band(centre, Stroke.Heavy))
+            Weight.Double => Some(Band { lo: centre - self.light, hi: centre + self.light })
+
+    # The pixels two opposite arms cover across their axis, or the centre
+    # line alone when neither is there.
+    fn across(self: @Cell, centre: i64, a: Weight, b: Weight) -> Band
+        let first: Option<Band> = self.arm_band(centre, a)
+        let second: Option<Band> = self.arm_band(centre, b)
+        match first
+            Some(p) =>
+                match second
+                    Some(q) => Band { lo: int_min(p.lo, q.lo), hi: int_max(p.hi, q.hi) }
+                    None => p
+            None => second.unwrap_or(Band { lo: centre, hi: centre })
+
+    # How far past the centre a double line on the `near` side starts.
+    fn double_start(self: @Cell, near: Weight, far: Weight) -> i64
+        match near
+            Weight.Double => self.light
+            Weight.Light => 0
+            Weight.Heavy => 0
+            Weight.Absent =>
+                match far
+                    Weight.Double => 0 - self.light
+                    Weight.Absent => 0
+                    Weight.Light => 0
+                    Weight.Heavy => 0
+
+    # Up, right, down and left arms from the centre to the edges. A single
+    # arm reaches across the perpendicular arms so a corner is solid. A
+    # double arm is two light lines a light stroke either side of the centre;
+    # each stops where it meets the perpendicular arm on its own side, or
+    # runs to the far line of the opposite arm when there is none, so a
+    # double corner has an outer and an inner line.
+    fn draw_arms(self: @&Cell, a: BoxArms)
+        let across_v: Band = self.across(self.cx, a.up, a.down)
+        let across_h: Band = self.across(self.cy, a.left, a.right)
+        self.horizontal_arm(a.right, HorizontalArm.Right, across_v, a.up, a.down)
+        self.horizontal_arm(a.left, HorizontalArm.Left, across_v, a.up, a.down)
+        self.vertical_arm(a.down, VerticalArm.Down, across_h, a.left, a.right)
+        self.vertical_arm(a.up, VerticalArm.Up, across_h, a.left, a.right)
+    fn horizontal_arm(
+        self: @&Cell, weight: Weight, arm: HorizontalArm, across_v: Band, up: Weight, down: Weight
+    )
+        match weight
+            Weight.Absent => pass
+            Weight.Light => self.horizontal_single(Stroke.Light, arm, across_v)
+            Weight.Heavy => self.horizontal_single(Stroke.Heavy, arm, across_v)
+            Weight.Double =>
+                self.horizontal_double(self.cy - self.light, self.double_start(up, down), arm)
+                self.horizontal_double(self.cy + self.light, self.double_start(down, up), arm)
+
+    fn horizontal_single(self: @&Cell, stroke: Stroke, arm: HorizontalArm, across_v: Band)
+        let b: Band = self.band(self.cy, stroke)
+        match arm
+            Right => self.ink(across_v.lo, b.lo, self.w, b.hi + 1)
+            Left => self.ink(0, b.lo, across_v.hi + 1, b.hi + 1)
+
+    fn horizontal_double(self: @&Cell, y: i64, reach: i64, arm: HorizontalArm)
+        match arm
+            Right => self.ink(self.cx + reach, y, self.w, y + 1)
+            Left => self.ink(0, y, self.cx - reach + 1, y + 1)
+
+    fn vertical_arm(
+        self: @&Cell, weight: Weight, arm: VerticalArm, across_h: Band, left: Weight, right: Weight
+    )
+        match weight
+            Weight.Absent => pass
+            Weight.Light => self.vertical_single(Stroke.Light, arm, across_h)
+            Weight.Heavy => self.vertical_single(Stroke.Heavy, arm, across_h)
+            Weight.Double =>
+                self.vertical_double(self.cx - self.light, self.double_start(left, right), arm)
+                self.vertical_double(self.cx + self.light, self.double_start(right, left), arm)
+
+    fn vertical_single(self: @&Cell, stroke: Stroke, arm: VerticalArm, across_h: Band)
+        let b: Band = self.band(self.cx, stroke)
+        match arm
+            Down => self.ink(b.lo, across_h.lo, b.hi + 1, self.h)
+            Up => self.ink(b.lo, 0, b.hi + 1, across_h.hi + 1)
+
+    fn vertical_double(self: @&Cell, x: i64, reach: i64, arm: VerticalArm)
+        match arm
+            Down => self.ink(x, self.cy + reach, x + 1, self.h)
+            Up => self.ink(x, 0, x + 1, self.cy - reach + 1)
+
+    # `pieces` dashes per cell, each followed by its gap, so they tile.
+    fn draw_dashes(self: @&Cell, d: BoxDashes)
+        let length: i64 = match d.axis
+            Horizontal => self.w
+            Vertical => self.h
+        let gap: i64 = int_max(1, round_div(length, d.pieces * 3))
+        for i in 0..d.pieces
+            let a: i64 = round_div(i * length, d.pieces)
+            let b: i64 = round_div((i + 1) * length, d.pieces) - gap
+            match d.axis
+                Horizontal =>
+                    let across: Band = self.band(self.cy, d.stroke)
+                    self.ink(a, across.lo, b, across.hi + 1)
+                Vertical =>
+                    let across: Band = self.band(self.cx, d.stroke)
+                    self.ink(across.lo, a, across.hi + 1, b)
+
+    # A light rounded corner joining the centre lines toward `arc`'s two
+    # arms, with straight runs from the arc's ends out to the edges.
+    fn draw_arc(self: @&Cell, arc: BoxArc)
+        let near: i64 = int_min(self.cx, self.cy)
+        let r: i64 = int_min(near, int_min(self.w - 1 - self.cx, self.h - 1 - self.cy))
+        let v: Band = self.band(self.cx, Stroke.Light)
+        match arc.vertical
+            Down => self.ink(v.lo, self.cy + r, v.hi + 1, self.h)
+            Up => self.ink(v.lo, 0, v.hi + 1, self.cy - r + 1)
+        let h: Band = self.band(self.cy, Stroke.Light)
+        match arc.horizontal
+            Right => self.ink(self.cx + r, h.lo, self.w, h.hi + 1)
+            Left => self.ink(0, h.lo, self.cx - r + 1, h.hi + 1)
+        # The circle's centre is half a pixel past a pixel's centre.
+        let outer: i64 = (2 * r + self.light) * SUPER
+        let ring = Ring {
+            ox: (2 * (self.cx + arc.horizontal.sign() * r) + 1) * SUPER,
+            oy: (2 * (self.cy + arc.vertical.sign() * r) + 1) * SUPER,
+            outer: outer,
+            inner: int_max(0, outer - 2 * self.light * SUPER),
+            horizontal: arc.horizontal,
+            vertical: arc.vertical,
+        }
+        fold_supersampled(@ring, self.w, self.h, @&self.px)
+
+    # Corner-to-corner light diagonals, so they meet the next cell's.
+    fn draw_diagonals(self: @&Cell, which: Diagonal)
+        let lines = Diagonals {
+            w: self.w * SUPER,
+            h: self.h * SUPER,
+            half_width: self.light * SUPER,
+            which: which,
+        }
+        fold_supersampled(@lines, self.w, self.h, @&self.px)
+
+    fn draw_box(self: @&Cell, cp: u32)
+        for entry in BOX_ARMS
+            if entry.code == cp
+                self.draw_arms(entry)
+                return
+        for entry in BOX_DASHES
+            if entry.code == cp
+                self.draw_dashes(entry)
+                return
+        for entry in BOX_ARCS
+            if entry.code == cp
+                self.draw_arc(entry)
+                return
+        for entry in BOX_DIAGONALS
+            if entry.code == cp
+                self.draw_diagonals(entry.diagonal)
+                return
+
+    # A block element: eighths, halves, quadrants and the three shades.
+    # Eighths are floored, so four of them is exactly a half block and a
+    # glyph and its complement share an edge.
+    fn draw_block(self: @&Cell, cp: u32)
+        let w: i64 = self.w
+        let h: i64 = self.h
+        let hx: i64 = w / 2
+        let hy: i64 = h / 2
+        if cp == UPPER_HALF
+            self.ink(0, 0, w, hy)
+        else if cp > UPPER_HALF and cp <= FULL_BLOCK
+            let k: i64 = (cp - UPPER_HALF) as i64
+            self.ink(0, h * (8 - k) / 8, w, h)
+        else if cp > FULL_BLOCK and cp < RIGHT_HALF
+            let k: i64 = (RIGHT_HALF - cp) as i64
+            self.ink(0, 0, w * k / 8, h)
+        else if cp == RIGHT_HALF
+            self.ink(hx, 0, w, h)
+        else if cp > RIGHT_HALF and cp < UPPER_EIGHTH
+            # A shade is one flat level, so a run of them has no seam.
+            self.fill(0, 0, w, h, (((cp - RIGHT_HALF) as i64) * SHADE_STEP) as u8)
+        else if cp == UPPER_EIGHTH
+            self.ink(0, 0, w, h / 8)
+        else if cp == RIGHT_EIGHTH
+            self.ink(w * 7 / 8, 0, w, h)
+        else
+            for q in QUADRANTS
+                if q.code == cp
+                    if q.upper_left
+                        self.ink(0, 0, hx, hy)
+                    if q.upper_right
+                        self.ink(hx, 0, w, hy)
+                    if q.lower_left
+                        self.ink(0, hy, hx, h)
+                    if q.lower_right
+                        self.ink(hx, hy, w, h)
+
+
+[[test]]
+fn test_is_cell_art_covers_box_and_block_only() -> i32
+    assert is_cell_art(0x2500), "the first box-drawing codepoint"
+    assert is_cell_art(0x2580), "the first block element"
+    assert is_cell_art(0x259F), "the last block element"
+    assert not is_cell_art(0x24FF), "one before"
+    assert not is_cell_art(0x25A0), "one after: a geometric shape"
+    assert not is_cell_art('A' as u32), "ASCII"
+    0
+
+[[test]]
+fn test_every_cell_size_draws() -> i32
+    for w in 7..=21
+        var h: i64 = 15
+        while h <= 41
+            for cp in FIRST_CELL_ART..=LAST_CELL_ART
+                let got: Vec<u8> = draw_cell_art(cp, w, h)
+                assert got.len() == w * h, "one byte per pixel"
+            let full: Vec<u8> = draw_cell_art(FULL_BLOCK, w, h)
+            for at in 0..w * h
+                assert full[at] == FULL_COVERAGE, "a full block is all ink"
+            h += 2
+    0

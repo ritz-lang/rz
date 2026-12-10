@@ -89,9 +89,12 @@ PYTHON_FILES = [
 # package, which tempest names as a dependency (`ritz = { path = "../ritz" }`).
 # buddhafinger's tests read ritz1's keyword table (test_lexer.ritz) and
 # rzsh's builtin list (test_lang_bash.ritz), so they pass in the image and
-# not only against a mounted checkout (AGAST #4867).
+# not only against a mounted checkout (AGAST #4867). angelo's, prism's and
+# buddhafinger's tests rasterize the terminal face from angelo/fonts.
 DATA_FILES = ["projects/ritz/ritz.toml", "projects/ritz/ritz1/src/lexer_scan_gen.ritz",
-              "projects/rzsh/src/stage.ritz"]
+              "projects/rzsh/src/stage.ritz",
+              "projects/angelo/fonts/JetBrainsMonoNL-Regular.ttf",
+              "projects/angelo/fonts/OFL.txt"]
 
 SELFHOSTED = "projects/ritz/ritz1/build/ritz1"
 

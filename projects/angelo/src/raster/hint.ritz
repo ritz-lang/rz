@@ -1,0 +1,165 @@
+# hint: a light vertical hint, so a horizontal stem lands on whole pixel rows.
+#
+# An unhinted outline puts the top and bottom of a bar (`_`, `-`, the arms of
+# `E`) wherever the scale takes them, so a one-pixel bar straddles two rows
+# at half ink and reads as a grey smear. This snaps every flat horizontal
+# edge (two on-curve points in a row at the same height) to the nearest
+# pixel row, keeps every stem at least one row tall, and moves each other
+# point by interpolating between the snapped edges above and below it, as
+# TrueType's IUP does along y. Nothing moves horizontally.
+
+import ritzlib.gvec { Vec, vec_new }
+
+import types { Contour, GlyphOutline, OutlinePoint }
+
+# One flat edge: its height in font units and the height, in pixels from the
+# baseline, it is snapped to.
+struct SnappedEdge
+    units: i64
+    px: f32
+
+# `outline` with its flat horizontal edges on whole pixel rows at `size_px`
+# pixels per em, and every other point carried along between them. An
+# outline with no flat edge comes back unchanged.
+pub fn snap_horizontal_edges(
+    outline: @GlyphOutline, units_per_em: u16, size_px: u32
+) -> GlyphOutline
+    let scale: f32 = size_px as f32 / units_per_em as f32
+    let edges: Vec<SnappedEdge> = snapped_edges(outline, scale)
+    var hinted = GlyphOutline.new()
+    hinted.x_min = outline.x_min
+    hinted.x_max = outline.x_max
+    hinted.y_min = outline.y_min
+    hinted.y_max = outline.y_max
+    for contour in @outline.contours
+        var moved = Contour.new()
+        for point in @contour.points
+            let y: i64 = point.y as i64
+            let px: f32 = if edges.len() == 0 then y as f32 * scale else hinted_px(@edges, y, scale)
+            let units: f32 = px / scale
+            let rounded: f32 = if units < 0.0 then units - 0.5 else units + 0.5
+            moved.add_point(OutlinePoint.new(point.x, rounded as i16, point.on_curve))
+        hinted.add_contour(moved)
+    hinted
+
+# Every distinct flat-edge height in `outline`, lowest first, each snapped to
+# the nearest row and pushed up a row where it would land on the one below:
+# a stem keeps at least one row.
+fn snapped_edges(outline: @GlyphOutline, scale: f32) -> Vec<SnappedEdge>
+    var heights: Vec<i64> = vec_new<i64>()
+    for contour in @outline.contours
+        let n: i64 = contour.points.len()
+        for i in 0..n
+            let a: OutlinePoint = contour.points[i]
+            let b: OutlinePoint = contour.points[(i + 1) % n]
+            if a.on_curve and b.on_curve and a.y == b.y and a.x != b.x
+                insert_sorted(@&heights, a.y as i64)
+    var edges: Vec<SnappedEdge> = vec_new<SnappedEdge>()
+    for i in 0..heights.len()
+        let units: i64 = heights[i]
+        var px: f32 = round_px(units as f32 * scale)
+        if i > 0
+            let below: f32 = edges[i - 1].px
+            if px <= below
+                px = below + 1.0
+        edges.push(SnappedEdge { units: units, px: px })
+    edges
+
+# `y` font units as pixels above the baseline, moved as the snapped edges
+# around it moved: between two edges in proportion, past the last by its
+# shift. `edges` is not empty.
+fn hinted_px(edges: @Vec<SnappedEdge>, y: i64, scale: f32) -> f32
+    let last: i64 = edges.len() - 1
+    if y <= edges[0].units
+        return edges[0].px + (y - edges[0].units) as f32 * scale
+    if y >= edges[last].units
+        return edges[last].px + (y - edges[last].units) as f32 * scale
+    var above: i64 = 1
+    while edges[above].units < y
+        above += 1
+    let lo: SnappedEdge = edges[above - 1]
+    let hi: SnappedEdge = edges[above]
+    let t: f32 = (y - lo.units) as f32 / (hi.units - lo.units) as f32
+    lo.px + t * (hi.px - lo.px)
+
+# `px` rounded to the nearest whole pixel, halves away from zero.
+fn round_px(px: f32) -> f32
+    let shifted: f32 = if px < 0.0 then px - 0.5 else px + 0.5
+    (shifted as i64) as f32
+
+# `value` put into ascending `heights` unless it is there already.
+fn insert_sorted(heights: @&Vec<i64>, value: i64)
+    var at: i64 = 0
+    while at < heights.len() and heights[at] < value
+        at += 1
+    if at < heights.len() and heights[at] == value
+        return
+    heights.insert(at, value)
+
+# A bar `bottom..top` font units high and 1000 wide, as one rectangle.
+[[test_helper]]
+fn bar(bottom: i16, top: i16) -> GlyphOutline
+    var contour = Contour.new()
+    contour.add_point(OutlinePoint.new(0, bottom, true))
+    contour.add_point(OutlinePoint.new(0, top, true))
+    contour.add_point(OutlinePoint.new(1000, top, true))
+    contour.add_point(OutlinePoint.new(1000, bottom, true))
+    var outline = GlyphOutline.new()
+    outline.add_contour(contour)
+    outline
+
+# The y of every point of the first contour.
+[[test_helper]]
+fn ys(outline: @GlyphOutline) -> Vec<i64>
+    var out: Vec<i64> = vec_new<i64>()
+    for point in @outline.contours[0].points
+        out.push(point.y as i64)
+    out
+
+[[test]]
+fn test_a_bar_lands_on_whole_rows() -> i32
+    # 100..190 units at 16 px per 1000 is 1.6..3.04 px: rows 2..3.
+    let plain = bar(100, 190)
+    let hinted = snap_horizontal_edges(@plain, 1000, 16)
+    let y: Vec<i64> = ys(@hinted)
+    assert y[0] == 125, "125 units is 2 px"
+    assert y[1] == 187 or y[1] == 188, "3 px is 187.5 units"
+    0
+
+[[test]]
+fn test_a_thin_stem_keeps_a_row() -> i32
+    # 100..120 units at 16 px is 1.6..1.92 px: both round to 2.
+    let plain = bar(100, 120)
+    let hinted = snap_horizontal_edges(@plain, 1000, 16)
+    let y: Vec<i64> = ys(@hinted)
+    assert y[1] - y[0] >= 62, "the top is pushed a row above the bottom"
+    0
+
+[[test]]
+fn test_points_between_edges_are_carried_along() -> i32
+    var contour = Contour.new()
+    contour.add_point(OutlinePoint.new(0, 100, true))
+    contour.add_point(OutlinePoint.new(500, 100, true))
+    contour.add_point(OutlinePoint.new(500, 145, true))
+    contour.add_point(OutlinePoint.new(1000, 190, true))
+    contour.add_point(OutlinePoint.new(0, 190, true))
+    var outline = GlyphOutline.new()
+    outline.add_contour(contour)
+    let hinted = snap_horizontal_edges(@outline, 1000, 16)
+    let y: Vec<i64> = ys(@hinted)
+    assert y[2] > y[0] and y[2] < y[4], "the middle point stays between the edges"
+    assert y[2] == 156 or y[2] == 157, "half way between 125 and 188"
+    0
+
+[[test]]
+fn test_an_outline_with_no_flat_edge_is_unchanged() -> i32
+    var contour = Contour.new()
+    contour.add_point(OutlinePoint.new(0, 0, true))
+    contour.add_point(OutlinePoint.new(500, 700, true))
+    contour.add_point(OutlinePoint.new(1000, 10, true))
+    var outline = GlyphOutline.new()
+    outline.add_contour(contour)
+    let hinted = snap_horizontal_edges(@outline, 1000, 16)
+    let y: Vec<i64> = ys(@hinted)
+    assert y[0] == 0 and y[1] == 700 and y[2] == 10, "no point moves"
+    0

@@ -971,7 +971,7 @@ def _frame_with_block(w: int, h: int, row: int, col: int) -> bytes:
     return bytes(pix)
 
 
-@pytest.mark.unit
+@pytest.mark.integration  # load_faces builds and runs angelo's mono-face
 def test_boot_driver_finds_the_caret_block_at_the_prompt():
     """The terminal cursor is a solid TERM_CURSOR cell one column past the prompt;
     the screendump reader must find it, or the boot fails on text alone."""
@@ -1176,7 +1176,7 @@ def _prism_art():
     return prism_art
 
 
-@pytest.mark.unit
+@pytest.mark.integration  # load_faces builds and runs angelo's mono-face
 def test_art_stage_at_the_boot_mode_matches_the_session():
     """The numbers prism/test/test_session.ritz pins for stage_layout at
     1600x900: the driver's copy of the arithmetic gives the same."""
@@ -1412,7 +1412,7 @@ def _decoder_cache_reads_what_the_pixels_say():
         == _decode_by_pixel(width, height, rgb, other, (0, 0), cols, rows)
 
 
-@pytest.mark.unit
+@pytest.mark.integration  # load_faces builds and runs angelo's mono-face
 def test_boot_driver_reads_the_screen():
     """The boot driver's frame readers, one row each (docs/TESTING.md's
     case-table pattern): scrollback, the client frame and the cached

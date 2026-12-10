@@ -2,7 +2,7 @@
 """Drive the Prism session through QMP screendumps.
 
 The session paints JetBrains Mono NL (projects/angelo/src/mono.ritz)
-at 1:1 with one of two baked faces, the larger above 1280 pixels wide. This
+at 1:1, rasterized at one of two sizes, the larger above 1280 pixels wide. This
 is not the kernel 8x16 console: that decoder reads a Prism frame as blank.
 
   prism_session.py watch --qmp SOCK --shots DIR --timeout S -- QEMU ARGV...
@@ -125,7 +125,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 FBCON_TOOLS = HERE.parents[1] / "harland" / "tools"
 FONT_SRC = ROOT / "projects" / "angelo" / "src" / "mono.ritz"
-FONT_DATA_SRC = ROOT / "projects" / "angelo" / "src" / "mono_data.ritz"
+# The face prism rasterizes, and angelo's tool that rasterizes it the same way.
+MONO_TTF = ROOT / "projects" / "angelo" / "fonts" / "JetBrainsMonoNL-Regular.ttf"
+MONO_FACE_BIN = ROOT / "projects" / "angelo" / "build" / "debug" / "mono-face"
 TILE_SRC = ROOT / "projects" / "prism" / "src" / "session" / "tile.ritz"
 THEME_SRC = ROOT / "projects" / "prism" / "src" / "term" / "theme.ritz"
 LAUNCHER_SRC = ROOT / "projects" / "prism" / "src" / "wm" / "launcher.ritz"
@@ -566,8 +568,8 @@ def keylag_verdict(tag: str, lags_ms: list[float], budget_ms: float) -> tuple[bo
                   f"(keys: {shown} ms)")
 
 
-def baked_codepoints(src_text: str) -> list[int]:
-    """The codepoint of each baked glyph, in table order: mono.ritz's
+def held_codepoints(src_text: str) -> list[int]:
+    """The codepoint of each glyph a size holds, in table order: mono.ritz's
     GLYPH_RANGES, then U+FFFD."""
     ranges = re.findall(
         r"GlyphRange \{ first: (0x[0-9A-Fa-f]+), last: (0x[0-9A-Fa-f]+) \}", src_text
@@ -578,55 +580,68 @@ def baked_codepoints(src_text: str) -> list[int]:
     return codes + [0xFFFD]
 
 
-def load_face(
-    size: str, codes: list[int], data: str, data_src: Path
-) -> tuple[int, int, dict[int, str]]:
-    """(cell width, cell height, glyph point mask -> character) of a face.
+def mono_face_dump(px: int) -> str:
+    """angelo's `mono-face` output for the face at `px` pixels: the cell on
+    the first line, then each glyph's packed coverage in hex. The tool is
+    built first, so the decoder reads the face prism paints."""
+    built = subprocess.run([str(ROOT / "rz"), "build", "angelo"], cwd=ROOT,
+                           capture_output=True, text=True)
+    if built.returncode != 0:
+        raise RuntimeError(f"rz build angelo failed:\n{built.stdout}{built.stderr}")
+    run = subprocess.run([str(MONO_FACE_BIN), str(MONO_TTF), str(px)],
+                         capture_output=True, text=True)
+    if run.returncode != 0:
+        raise RuntimeError(f"mono-face {px} failed: {run.stderr}")
+    return run.stdout
 
-    The 16-level coverage, two pixels per byte, is in `data`. A pixel is ink
-    when more than half its block is covered, the same threshold the
-    painter's `Face.on` uses.
+
+def load_face(dump: str, codes: list[int]) -> tuple[int, int, dict[int, str]]:
+    """(cell width, cell height, glyph point mask -> character) of the face
+    `mono-face` printed as `dump`.
+
+    Each glyph's line is its packed coverage, 16 levels, two pixels per byte
+    high nibble first, from the byte its first pixel is in. A pixel is ink
+    when it is past half the glyph's own darkest level: the threshold
+    `cell_glyph` puts halfway between a cell's lightest and darkest pixel,
+    so a glyph with no fully inked pixel reads back as itself.
     """
-    width = int(re.search(rf"pub const FONT_CELL_W_{size}: i64 = (\d+)", data).group(1))
-    height = int(re.search(rf"pub const FONT_CELL_H_{size}: i64 = (\d+)", data).group(1))
-    m = re.search(
-        rf"^pub const FONT_COVERAGE_{size}: \[\d+\]u8 = \[(.*?)^\]",
-        data,
-        re.DOTALL | re.MULTILINE,
-    )
-    if m is None:
-        raise ValueError(f"{data_src}: no FONT_COVERAGE_{size} table")
-    body = re.sub(r"#[^\n]*", "", m.group(1))
-    packed = [int(v, 16) for v in re.findall(r"0x[0-9A-Fa-f]{2}", body)]
-    coverage = [level for b in packed for level in (b >> 4, b & 0x0F)]
+    lines = dump.split()
+    width, height = int(lines[0]), int(lines[1])
+    glyph_lines = lines[2:]
+    if len(glyph_lines) != len(codes):
+        raise ValueError(f"mono-face: {len(glyph_lines)} glyphs, mono.ritz names {len(codes)}")
     cell = width * height
-    if len(coverage) < cell:
-        raise ValueError(f"{data_src}: {len(coverage)} pixels, less than one cell")
-    if len(coverage) // cell != len(codes):
-        raise ValueError(f"{data_src}: {len(coverage) // cell} glyphs, mono.ritz names {len(codes)}")
     glyphs: dict[int, str] = {}
-    for i in range(len(coverage) // cell):
+    for i, line in enumerate(glyph_lines):
+        packed = bytes.fromhex(line)
+        levels = [level for b in packed for level in (b >> 4, b & 0x0F)]
+        first = (i * cell) % 2
+        glyph = levels[first : first + cell]
+        darkest = max(glyph)
         mask = 0
-        for p, level in enumerate(coverage[i * cell : (i + 1) * cell]):
-            if level > 7:
+        for p, level in enumerate(glyph):
+            if level * 2 > darkest:
                 mask |= 1 << p
         glyphs.setdefault(mask, chr(codes[i]))
     return width, height, glyphs
 
 
 def load_faces(
-    src: Path = FONT_SRC, data_src: Path = FONT_DATA_SRC
+    src: Path = FONT_SRC,
 ) -> tuple[int, dict[str, tuple[int, int, dict[int, str]]]]:
-    """(width the large face starts above, each baked face).
+    """(width the large face starts above, the face at each size prism picks).
 
-    The face metrics and glyph ranges are in `src`; the coverage tables are in
-    `data_src`; both are read so the decoder cannot drift from the painter.
+    The sizes, the switch and the glyph ranges are read from mono.ritz and the
+    faces rasterized by angelo itself, so the decoder cannot drift from the
+    painter.
     """
     text = src.read_text()
     large_at = int(re.search(r"pub const LARGE_AT: i64 = (\d+)", text).group(1))
-    codes = baked_codepoints(text)
-    data = data_src.read_text()
-    faces = {size: load_face(size, codes, data, data_src) for size in ("SMALL", "LARGE")}
+    codes = held_codepoints(text)
+    faces = {}
+    for size in ("SMALL", "LARGE"):
+        px = int(re.search(rf"pub const {size}_PX: i64 = (\d+)", text).group(1))
+        faces[size] = load_face(mono_face_dump(px), codes)
     return large_at, faces
 
 

@@ -1,0 +1,189 @@
+# Tests of mono's runtime rasterization against the font file, and against
+# the 16 and 18 px tables FreeType once rasterized (mono_data) as the
+# reference for how close the rasterizer comes.
+
+import ritzlib.gvec { Vec }
+import ritzlib.int_ops { int_abs }
+
+import mono { Face, MonoError, MonoFont, LARGE_PX, MAX_PX, MIN_PX, SMALL_PX, glyph_index }
+import mono_data {
+    FONT_COVERAGE_LARGE, FONT_COVERAGE_SMALL,
+    FONT_CELL_H_LARGE, FONT_CELL_H_SMALL,
+    FONT_CELL_W_LARGE, FONT_CELL_W_SMALL
+}
+
+const MONO_TTF: StrView = "fonts/JetBrainsMonoNL-Regular.ttf"
+
+# Mean |coverage difference| over every pixel of the outline glyphs, on
+# 0..255, that the rasterizer may not exceed against FreeType's.
+const MEAN_DIFF_MAX: i64 = 6
+# The same, over one glyph's cell: the worst single glyph.
+const GLYPH_MEAN_DIFF_MAX: i64 = 24
+
+[[test_helper]]
+fn mono_font() -> MonoFont
+    let loaded = MonoFont.load(MONO_TTF)
+    assert loaded.is_ok(), "the repo's terminal font loads"
+    loaded.unwrap()
+
+# The level of pixel (x, y) of glyph `g` in a baked table, on 0..255.
+[[test_helper]]
+fn baked_coverage(table: [u8], cw: i64, ch: i64, g: i64, x: i64, y: i64) -> i64
+    let at: i64 = (g * ch + y) * cw + x
+    let packed: u8 = table[at / 2]
+    let level: u8 = if (at % 2) == 0 then (packed >> 4) else (packed & 0x0F)
+    level as i64 * 17
+
+# Sum of |face - baked| over glyph `cp`'s cell.
+[[test_helper]]
+fn glyph_diff(face: Face, table: [u8], cp: u32) -> i64
+    var sum: i64 = 0
+    for y in 0..face.cell_h()
+        for x in 0..face.cell_w()
+            let g: i64 = glyph_index(cp)
+            let baked: i64 = baked_coverage(table, face.cell_w(), face.cell_h(), g, x, y)
+            sum += int_abs(face.coverage(cp, x, y) as i64 - baked)
+    sum
+
+# Mean |difference| per pixel over the outline glyphs printable ASCII and
+# Latin-1 hold, checking each glyph's own mean on the way.
+[[test_helper]]
+fn mean_diff(face: Face, table: [u8]) -> i64
+    let cell: i64 = face.cell_w() * face.cell_h()
+    var total: i64 = 0
+    var glyphs: i64 = 0
+    for cp in 0x21..0x100
+        if cp < 0x7F or cp > 0xA0
+            let sum: i64 = glyph_diff(face, table, cp as u32)
+            assert sum / cell <= GLYPH_MEAN_DIFF_MAX, "one glyph strays from FreeType's"
+            total += sum
+            glyphs += 1
+    total / (glyphs * cell)
+
+[[test]]
+fn test_cells_match_the_freetype_metrics() -> i32
+    var font = mono_font()
+    let small: Face = font.face(SMALL_PX)
+    let large: Face = font.face(LARGE_PX)
+    assert small.cell_w() == FONT_CELL_W_SMALL, "16 px width"
+    assert small.cell_h() == FONT_CELL_H_SMALL, "16 px height"
+    assert large.cell_w() == FONT_CELL_W_LARGE, "18 px width"
+    assert large.cell_h() == FONT_CELL_H_LARGE, "18 px height"
+    0
+
+[[test]]
+fn test_coverage_is_close_to_freetype_at_16_px() -> i32
+    var font = mono_font()
+    assert mean_diff(font.face(SMALL_PX), @FONT_COVERAGE_SMALL) <= MEAN_DIFF_MAX, "16 px"
+    0
+
+[[test]]
+fn test_coverage_is_close_to_freetype_at_18_px() -> i32
+    var font = mono_font()
+    assert mean_diff(font.face(LARGE_PX), @FONT_COVERAGE_LARGE) <= MEAN_DIFF_MAX, "18 px"
+    0
+
+[[test]]
+fn test_box_art_matches_the_reference() -> i32
+    var font = mono_font()
+    let face: Face = font.face(SMALL_PX)
+    assert glyph_diff(face, @FONT_COVERAGE_SMALL, 0x2502) == 0, "a light vertical"
+    assert glyph_diff(face, @FONT_COVERAGE_SMALL, 0x253C) == 0, "a light cross"
+    assert glyph_diff(face, @FONT_COVERAGE_SMALL, 0x2588) == 0, "a full block"
+    0
+
+[[test]]
+fn test_a_size_is_rasterized_once() -> i32
+    var font = mono_font()
+    let first: Face = font.face(SMALL_PX)
+    let again: Face = font.face(SMALL_PX)
+    assert font.rasterized_sizes() == 1, "the second ask is a cache hit"
+    let a: u32 = 'A' as u32
+    assert first.glyph(a).bytes().ptr == again.glyph(a).bytes().ptr, "the same table"
+    let _other: Face = font.face(LARGE_PX)
+    assert font.rasterized_sizes() == 2, "a new size is rasterized"
+    let _small_again: Face = font.face(SMALL_PX)
+    assert font.rasterized_sizes() == 2, "the first is still cached"
+    0
+
+[[test]]
+fn test_a_file_that_is_not_a_font_is_refused() -> i32
+    match MonoFont.load("fonts/OFL.txt")
+        Ok(_) =>
+            assert false, "a licence is not a font"
+        Err(e) =>
+            match e
+                MonoError.NotTrueType(_) => pass
+                _ =>
+                    assert false, "read, then refused as not TrueType"
+            assert e.describe().len() > 0, "a sentence for a person"
+    match MonoFont.load("no/such/font.ttf")
+        Ok(_) =>
+            assert false, "a missing file is not a font"
+        Err(e) =>
+            match e
+                MonoError.Unreadable(_) => pass
+                _ =>
+                    assert false, "a missing file is unreadable"
+    0
+
+[[test]]
+fn test_sizes_outside_the_range_clamp() -> i32
+    var font = mono_font()
+    assert font.face(1).px() == MIN_PX, "too small"
+    assert font.face(1000).px() == MAX_PX, "too large"
+    0
+
+[[test]]
+fn test_every_size_from_10_to_32_px_draws_cells() -> i32
+    var font = mono_font()
+    var last_w: i64 = 0
+    var last_h: i64 = 0
+    for px in 10..33
+        let face: Face = font.face(px)
+        assert face.cell_w() >= last_w and face.cell_h() > last_h, "cells grow with the size"
+        assert face.cell_h() > face.cell_w(), "a cell is taller than wide"
+        var ink: i64 = 0
+        var space: i64 = 0
+        for y in 0..face.cell_h()
+            for x in 0..face.cell_w()
+                ink += face.coverage('M' as u32, x, y) as i64
+                space += face.coverage(' ' as u32, x, y) as i64
+                assert face.coverage(0x2588, x, y) == 255, "a full block fills its cell"
+        assert ink > 0, "M has ink"
+        assert space == 0, "a space is blank"
+        last_w = face.cell_w()
+        last_h = face.cell_h()
+    0
+
+[[test]]
+fn test_glyph_outside_the_ranges_is_the_replacement() -> i32
+    var font = mono_font()
+    let face: Face = font.face(SMALL_PX)
+    let want = face.glyph(0xFFFD)
+    let got = face.glyph(0x2713)
+    assert got.first_pixel() == want.first_pixel(), "same start"
+    assert got.bytes().len == want.bytes().len, "same length"
+    for i in 0..want.bytes().len
+        assert got.bytes()[i] == want.bytes()[i], "same coverage"
+    0
+
+# True when some pixel of `c`'s glyph is fully inked.
+[[test_helper]]
+fn has_full_ink(face: Face, c: u32) -> bool
+    for y in 0..face.cell_h()
+        for x in 0..face.cell_w()
+            if face.coverage(c, x, y) == 255
+                return true
+    false
+
+[[test]]
+fn test_bars_land_on_whole_rows_at_every_size() -> i32
+    var font = mono_font()
+    for px in 10..33
+        let face: Face = font.face(px)
+        assert has_full_ink(face, '_' as u32), "an underscore has a solid row"
+        assert has_full_ink(face, '-' as u32), "a hyphen has a solid row"
+        assert has_full_ink(face, '=' as u32), "an equals sign has a solid row"
+        assert has_full_ink(face, 'E' as u32), "E's arms are solid"
+    0
