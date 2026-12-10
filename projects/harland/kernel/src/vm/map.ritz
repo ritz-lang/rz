@@ -28,6 +28,8 @@ pub const NPT_ADDR: u64 = 0x000FFFFFFFFFF000
 const NPT_PRESENT: u64 = 1
 const NPT_HUGE: u64 = 128
 const NPT_WORDS: i64 = 512
+# Table levels above a leaf: PML4, PDPT and PD.
+const NPT_LEVELS: i64 = 3
 
 # Why a span does not go into the map.
 pub enum VmMapError
@@ -69,6 +71,12 @@ pub struct NptPages
 struct NptStep
     page: i64
     next: i64
+
+# How far a read-only walk got: `levels` present table entries, ending at
+# table page `page`. A full walk reaches the page that holds the leaf.
+struct NptReach
+    page: i64
+    levels: i64
 
 fn range_end(start: u64, bytes: u64) -> Option<u64>
     if bytes > U64_MAX - start
@@ -213,15 +221,46 @@ impl NptPages
     pub fn map_4k(self: @NptPages, next: i64, gpa: u64, hpa: u64) -> Result<i64, NptError>
         self.map_4k_bits(next, gpa, hpa, NPT_LEAF, NPT_TABLE)
 
+    # Follow the present table entries toward `gpa` without writing. None
+    # when an entry is huge or names a page outside the pool.
+    fn reach(self: @NptPages, gpa: u64) -> Option<NptReach>
+        if self.count < 1
+            return None
+        let shifts: [3]i64 = [39, 30, 21]
+        var page: i64 = 0
+        var levels: i64 = 0
+        for shift in shifts
+            let base: u64 = self.addr_at(page)
+            if base == 0
+                return None
+            let slot: i64 = ((gpa >> (shift as u64)) & 511) as i64
+            let entry: u64 = NptPages.word(base, slot)
+            if (entry & NPT_PRESENT) == 0
+                return Some(NptReach { page: page, levels: levels })
+            if (entry & NPT_HUGE) != 0
+                return None
+            let found: i64 = self.find(entry & NPT_ADDR)
+            if found < 0
+                return None
+            page = found
+            levels += 1
+        Some(NptReach { page: page, levels: levels })
+
     # Map one 4KB page. `leaf` and `table` are the flags stored beside the
     # host address. Nested pages use NPT_LEAF and NPT_TABLE. EPT uses
-    # read/write/execute and, on a leaf, a memory type.
+    # read/write/execute and, on a leaf, a memory type. Full writes
+    # nothing, so the caller may add pages and retry with the same `next`.
     pub fn map_4k_bits(
         self: @NptPages, next: i64, gpa: u64, hpa: u64, leaf: u64, table: u64
     ) -> Result<i64, NptError>
         if not page_aligned(gpa) or (hpa & NPT_ADDR) != hpa
             return Err(NptError.Align)
         if self.count < 1 or next < 1
+            return Err(NptError.Full)
+        let reached: NptReach = match self.reach(gpa)
+            Some(r) => r
+            None => return Err(NptError.Missing)
+        if NPT_LEVELS - reached.levels > self.count - next
             return Err(NptError.Full)
         let shifts: [3]i64 = [39, 30, 21]
         var page: i64 = 0
@@ -244,23 +283,12 @@ impl NptPages
 
     # The leaf entry for `gpa`, or 0 when a level is absent.
     pub fn leaf(self: @NptPages, gpa: u64) -> u64
-        if self.count < 1
+        let reached: NptReach = match self.reach(gpa)
+            Some(r) => r
+            None => return 0
+        if reached.levels < NPT_LEVELS
             return 0
-        let shifts: [3]i64 = [39, 30, 21]
-        var page: i64 = 0
-        for shift in shifts
-            let base: u64 = self.addr_at(page)
-            if base == 0
-                return 0
-            let slot: i64 = ((gpa >> (shift as u64)) & 511) as i64
-            let entry: u64 = NptPages.word(base, slot)
-            if (entry & NPT_PRESENT) == 0 or (entry & NPT_HUGE) != 0
-                return 0
-            let found: i64 = self.find(entry & NPT_ADDR)
-            if found < 0
-                return 0
-            page = found
-        let leaf: u64 = self.addr_at(page)
+        let leaf: u64 = self.addr_at(reached.page)
         if leaf == 0
             return 0
         let slot: i64 = ((gpa >> 12) & 511) as i64
