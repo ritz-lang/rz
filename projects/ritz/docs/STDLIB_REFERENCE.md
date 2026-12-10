@@ -3947,6 +3947,7 @@ extension.
 | `read_file` | `fn(path: StrView) -> Result<String, Errno>` | Whole contents of a file |
 | `write_file` | `fn(path: StrView, content: StrView) -> Result<i64, Errno>` | Create/truncate (0644) and write; `Ok` = bytes written |
 | `write_file_bytes` | `fn(path: StrView, content: [u8]) -> Result<i64, Errno>` | `write_file` for binary content, NULs included; `Ok` = bytes written |
+| `write_file_bytes_mode` | `fn(path: StrView, content: [u8], mode: i32) -> Result<i64, Errno>` | `write_file_bytes`, a new file made with permission bits `mode` (umask applies on Linux; Harland records bits only at creation) |
 | `copy_file` | `fn(src: StrView, dest: StrView, mode: i32) -> Result<i64, Errno>` | Copy; `Ok` = bytes copied |
 | `mkdir` | `fn(path: StrView, mode: i32) -> Result<i32, Errno>` | Create directory (`Ok(0)`; `Err(Exist)` if it exists) |
 | `mkdir_all` | `fn(path: StrView) -> Result<(), Errno>` | `mkdir -p`: create `path` and every missing parent (0755); `Ok` if it is already a directory, `Err(NotDir)` if it or a parent is something else |

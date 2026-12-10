@@ -1,0 +1,182 @@
+# linux: an Alpine shell, or one Alpine command, in this terminal.
+#
+#   linux                 an interactive shell, prompt `alpine:~$ `
+#   linux CMD [ARGS...]   run CMD in the Alpine root; its exit code is ours
+#
+# The guest's `/` is the Alpine root under /home, made from the image's
+# minirootfs on the first run. /home is the host's, at the same path, and
+# the guest starts in the host's working directory when it can see it.
+# The terminal is raw while the guest runs: lxk is its line discipline,
+# so Ctrl-C and job control reach Linux. A terminal that understands it
+# is told when Linux takes the foreground and when the native shell has
+# it back. A failure to start is named, with its fix, and exits 125.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_borrow }
+import ritzlib.fs { cwd, is_file, mkdir_all, read_file, write_file }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.termsession { TermSession, term_enter_raw }
+import ritzlib.tty { is_terminal }
+
+import lib.args { GuestSetup }
+import lib.guestpath { PathBuf, guest_absolute, host_path }
+import lib.linuxcmd {
+    Invocation, LinuxError, GUEST_PATH, MINIROOTFS, PROMPT, ROOT_DIR, ROOT_MARK, SHELL,
+    guest_cwd, guest_home, package_to_fetch, parse_invocation,
+}
+import lib.rootfs { unpack_rootfs_gz }
+
+import lib.vmrun { GuestReport, RunError, run }
+
+const LXK_PATH: StrView = "/bin/lxk.elf"
+# prismterm's private OSC (session/guest_osc.ritz): Linux holds the
+# foreground, and then the native shell has it back.
+const OSC_LINUX: StrView = "\e]5465;linux\x07"
+const OSC_NATIVE: StrView = "\e]5465;native\x07"
+# Ours, not the guest's: as `env` and container runners do, a failure to
+# start is 125, apart from every code a Linux program exits with.
+const EXIT_NOT_STARTED: i32 = 125
+const STDIN: i32 = 0
+const STDOUT: i32 = 1
+
+pub fn main(args: Span<StrView>) -> i32
+    match start(args)
+        Ok(code) => code
+        Err(e) =>
+            eprint("linux: {e.describe().as_view()}\n{e.fix()}\n")
+            EXIT_NOT_STARTED
+
+# The environment the guest starts with, owned for as long as it runs.
+struct GuestEnv
+    home: String
+    path: String
+    term: String
+    prompt: String
+    shell: String
+
+fn guest_env(home: StrView) -> GuestEnv
+    var env = GuestEnv {
+        home: string_new(), path: string_new(), term: string_new(), prompt: string_new(), shell: string_new(),
+    }
+    let term: StrView = env_get("TERM").unwrap_or("xterm")
+    format_into(@&env.home, "HOME={home}")
+    format_into(@&env.path, "PATH={GUEST_PATH}")
+    format_into(@&env.term, "TERM={term}")
+    format_into(@&env.prompt, "PS1={PROMPT}")
+    format_into(@&env.shell, "SHELL={SHELL}")
+    env
+
+fn start(args: Span<StrView>) -> Result<i32, LinuxError>
+    let invocation: Invocation = parse_invocation(args)?
+    var shell_argv: [2]StrView = ["sh", "-i"]
+    let shell_words: Span<StrView> = @shell_argv
+    let words: Span<StrView> = match invocation
+        Invocation.Shell => shell_words
+        Invocation.Run(typed) => typed
+    match package_to_fetch(words)
+        Some(pkg) => return Err(LinuxError.FetchFailed(pkg))
+        None => pass
+    ensure_root()?
+    let host_cwd: String = match cwd()
+        Ok(path) => path
+        Err(_) => string_new()
+    let start_in: StrView = guest_cwd(host_cwd.as_view())
+    let exe: PathBuf = match invocation
+        Invocation.Shell => command_path(SHELL, start_in)?
+        Invocation.Run(_) => command_path(words[0], start_in)?
+    let env: GuestEnv = guest_env(guest_home(env_get("HOME"), host_cwd.as_view()))
+    var env_views: [5]StrView = [env.home.as_view(), env.path.as_view(), env.term.as_view(), env.prompt.as_view(), env.shell.as_view()]
+    let setup = GuestSetup { root: ROOT_DIR, cwd: start_in, env: @env_views }
+    let lxk: String = match read_file(LXK_PATH)
+        Ok(text) => text
+        Err(_) => return Err(LinuxError.NoLx(LXK_PATH))
+    let elf_path: PathBuf = match on_host(exe.view())
+        Some(hp) => hp
+        None => return Err(LinuxError.NotFound(words[0]))
+    let elf: String = match read_file(elf_path.view())
+        Ok(text) => text
+        Err(_) => return Err(LinuxError.NotFound(words[0]))
+    run_in_terminal(lxk.as_view(), elf.as_view(), words, exe.view(), @setup)
+
+# The guest runs with the terminal raw and the foreground marked Linux.
+fn run_in_terminal(lxk: StrView, elf: StrView, words: [StrView], exe: StrView, setup: @GuestSetup) -> Result<i32, LinuxError>
+    # Held to the end of this fn, which restores the terminal. An Err is a
+    # stdin that is no terminal (a pipe): it needs no raw mode.
+    let _raw: Result<TermSession, Errno> = term_enter_raw(STDIN)
+    let marked: bool = is_terminal(STDOUT)
+    if marked
+        say(OSC_LINUX)
+    let ran: Result<i32, RunError> = run(span_from_strview(lxk), span_from_strview(elf), words, exe, setup, GuestReport.Quiet)
+    if marked
+        say(OSC_NATIVE)
+    match ran
+        Ok(code) => Ok(code)
+        Err(e) =>
+            match e
+                RunError.NoVirt(why) => Err(LinuxError.NoVirt(why))
+                RunError.Guest(_) => Err(LinuxError.Run(e))
+                RunError.Host(_, _) => Err(LinuxError.Run(e))
+
+# Write `text` to the terminal; a lost marker only loses the tint.
+fn say(text: StrView)
+    let out: Fd = fd_borrow(STDOUT)
+    match out.write_all(span_from_strview(text))
+        Ok(_) => pass
+        Err(_) => pass
+
+# Unpack the image's minirootfs into ROOT_DIR unless a whole root is
+# already there, then mark it whole.
+fn ensure_root() -> Result<(), LinuxError>
+    if is_file(ROOT_MARK)
+        return Ok(())
+    let gz: String = match read_file(MINIROOTFS)
+        Ok(text) => text
+        Err(_) => return Err(LinuxError.NoRoot)
+    eprint("linux: making the Alpine root in {ROOT_DIR}\n")
+    match mkdir_all(ROOT_DIR)
+        Ok(_) => pass
+        Err(e) => return Err(LinuxError.MakeRoot(e))
+    match unpack_rootfs_gz(span_from_strview(gz.as_view()), ROOT_DIR)
+        Ok(_) => pass
+        Err(e) => return Err(LinuxError.Unpack(e))
+    match write_file(ROOT_MARK, "")
+        Ok(_) => Ok(())
+        Err(e) => Err(LinuxError.MakeRoot(e))
+
+# Where the guest path lives on the host; None when that path is too long.
+fn on_host(guest: StrView) -> Option<PathBuf>
+    match host_path(ROOT_DIR, guest)
+        Ok(hp) => Some(hp)
+        Err(_) => None
+
+# True when the guest path names a file in the root.
+fn in_root(guest: StrView) -> bool
+    match on_host(guest)
+        Some(hp) => is_file(hp.view())
+        None => false
+
+# The guest path of `name`: itself (made absolute against `start_in`) when
+# it has a slash, else the first PATH directory holding a file of that name.
+fn command_path(name: StrView, start_in: StrView) -> Result<PathBuf, LinuxError>
+    if name.find_byte('/') < name.len
+        let path: PathBuf = match guest_absolute(start_in, name)
+            Ok(p) => p
+            Err(_) => return Err(LinuxError.NotFound(name))
+        if not in_root(path.view())
+            return Err(LinuxError.NotFound(name))
+        return Ok(path)
+    var dirs: StrView = GUEST_PATH
+    while dirs.len > 0
+        let colon: i64 = dirs.find_byte(':')
+        let joined: PathBuf = match guest_absolute(dirs.take(colon), name)
+            Ok(p) => p
+            Err(_) => return Err(LinuxError.NotFound(name))
+        if in_root(joined.view())
+            return Ok(joined)
+        dirs = dirs.skip(colon + 1)
+    Err(LinuxError.NotFound(name))

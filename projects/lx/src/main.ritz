@@ -1,363 +1,34 @@
-# lx: build a guest window, load lxk and a Linux ELF, run vCPU 0.
+# lx: run a Linux ELF in a long-mode guest.
 #
 # Hello has no arguments: its exit hypercall is the only code-0 path, and
 # a run that comes back is a failure. A busybox guest halts with an exit
 # word. Each command is its own window and its own VM.
 
 import ritzlib.errno
-import ritzlib.fd { fd_borrow }
 import ritzlib.fs { chdir, read_file }
 import ritzlib.strview { StrView }
-import ritzlib.mapping { mmap_anon }
-import ritzlib.span { Span, span_from_ptr, span_from_strview }
+import ritzlib.span { Span, span_empty, span_from_strview }
 import ritzlib.string { String }
-import ritzlib.timedread { wait_readable }
-import ritzlib.vm { vm_create, vcpu_create, vm_map, vcpu_set_rip, vcpu_run }
 
-import lib.args { write_arg_block, write_launch_path, write_no_args }
-import lib.hyring { OP_READ, OP_WAIT, STATE_DONE, STATE_SUBMITTED, WAIT_FOREVER }
-import lib.layout {
-    ARG_BYTES, ARG_GPA, COW_GPA, COW_PAGES, CPU_GPA, EFAULT, ELF_FILE_GPA,
-    ELF_FILE_MAX, EXIT_GPA, EXIT_MAGIC, EXTRA_BYTES, EXTRA_GPA, GDT_GPA, GDT_LEN, GDTR_GPA, KSTACK_GPA,
-    LXK_GPA, LXK_LIMIT, MAIL_GPA, MAIL_LEN, PAGE, PARK_GPA, PT_ARENA,
-    PT_ARENA_PAGES, PT_GPA, PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
-    STUB_GPA, STUB_LEN, USER_LO, VCPU1_GPA, VCPU_STUB_GPA, WINDOW_BYTES, WINDOW_GPA,
-}
-import lib.load { plan_image, copy_bytes, Image }
-import lib.pt { tables_new, Tables }
-import lib.stub { write_gdt, write_gdtr, write_stub, mail_write }
+import lib.args { GuestSetup }
 
-fn die(why: StrView) -> i32
-    eprint("lx: {why}\n")
-    1
+import lib.vmrun { GuestReport, run }
 
-# Talk prints the guest banner on stdout. Quiet keeps a pipe stage's stdout
-# for the guest alone.
-enum GuestReport
-    Talk
-    Quiet
+# The host's own tree, from `/`, with no environment.
+fn plain_setup() -> GuestSetup
+    GuestSetup { root: "", cwd: "", env: span_empty<StrView>() }
 
-fn at_gpa(window: Span<u8>, gpa: u64, len: i64) -> Span<u8>
-    let off: i64 = (gpa - WINDOW_GPA) as i64
-    window.slice(off, off + len)
-
-# Map the pages `vaddr` occupies. `vaddr + memsz` does not wrap: the
-# planner already refused an image where it would.
-fn map_load(tables: @&Tables, vaddr: u64, memsz: u64, user: bool) -> i32
-    let start: u64 = vaddr - (vaddr & (PAGE - 1))
-    let end: u64 = vaddr + memsz
-    match tables.map_span(start, end - start, user)
-        Ok(_) => 0
-        Err(_) => die("guest map failed")
-
-fn place_loads(tables: @&Tables, window: Span<u8>, image: @Image, file: Span<u8>, user: bool) -> i32
-    var i: i64 = 0
-    while i < image.loads
-        let seg = image.segs[i]
-        if map_load(tables, seg.vaddr, seg.memsz, user) != 0
-            return 1
-        match seg.place(window, WINDOW_GPA, file)
-            Ok(_) => pass
-            Err(_) => return die("a load does not fit")
-        i += 1
-    0
-
-fn u64_at(window: Span<u8>, gpa: u64) -> u64
-    let off: i64 = (gpa - WINDOW_GPA) as i64
-    if off < 0 or off > window.len - 8
-        return 0
-    var v: u64 = 0
-    var i: i64 = 0
-    while i < 8
-        v = v | ((window[off + i] as u64) << ((i as u64) * 8))
-        i += 1
-    v
-
-const HOST_READ_MAX: i64 = 256
-const SPIN_CAP: i64 = 10000
-const INPUT_SLICE_MS: i32 = 50
-# The longest bounded wait served at once.
-const WAIT_SLICE_CAP_MS: i32 = 1000
-
-fn put_u64_at(window: Span<u8>, gpa: u64, value: u64)
-    let off: i64 = (gpa - WINDOW_GPA) as i64
-    if off < 0 or off > window.len - 8
-        return
-    var n: u64 = value
-    var i: i64 = 0
-    while i < 8
-        window[off + i] = (n & 0xFF) as u8
-        n = n >> 8
-        i += 1
-
-fn write_user(window: Span<u8>, gpa: u64, src: [u8], n: i64) -> bool
-    if gpa < WINDOW_GPA or n < 0 or n > src.len
-        return false
-    let off_u: u64 = gpa - WINDOW_GPA
-    if off_u > 9223372036854775807
-        return false
-    let off: i64 = off_u as i64
-    if n > window.len or off > window.len - n
-        return false
-    var i: i64 = 0
-    while i < n
-        window[off + i] = src[i]
-        i += 1
-    true
-
-# The host read blocks, so the kernel can run the other end of the pipe.
-fn finish_read(window: Span<u8>, base: u64)
-    let fd_u: u64 = u64_at(window, base + 16)
-    let gpa: u64 = u64_at(window, base + 24)
-    let len_u: u64 = u64_at(window, base + 32)
-    var n: i64 = HOST_READ_MAX
-    if len_u < (HOST_READ_MAX as u64)
-        n = len_u as i64
-    if n < 0
-        n = 0
-    var buf: [256]u8 = [0; 256]
-    let borrowed = fd_borrow(fd_u as i32)
-    var result: i64 = EFAULT
-    if n == 0
-        result = 0
-    else
-        await_input(fd_u as i32)
-        match borrowed.read(span_from_ptr<u8>(@buf[0], n))
-            Ok(got) =>
-                if got > 0
-                    if write_user(window, gpa, @buf, got)
-                        result = got
-                    else
-                        result = EFAULT
-                else
-                    result = got
-            Err(e) => result = -(e.code() as i64)
-    put_u64_at(window, base + 48, result as u64)
-    put_u64_at(window, base, STATE_DONE)
-
-# Wait until `fd` has input, a slice at a time. A read that sleeps on a pty
-# was seen not to wake for a later write from the master, while a poll
-# does: so the read below runs only once there is something to read.
-fn await_input(fd: i32)
-    loop
-        match wait_readable(fd, INPUT_SLICE_MS)
-            Ok(ready) =>
-                if ready
-                    return
-            Err(_) => return            # not pollable: the read decides
-
-# Wait until the slot's fd has input, or its limit in milliseconds passes.
-fn finish_wait(window: Span<u8>, base: u64)
-    let fd: i32 = u64_at(window, base + 16) as i32
-    let limit: u64 = u64_at(window, base + 32)
-    if limit == WAIT_FOREVER
-        await_input(fd)
-    else
-        let ms: i32 = if limit > (WAIT_SLICE_CAP_MS as u64) then WAIT_SLICE_CAP_MS else limit as i32
-        match wait_readable(fd, ms)
-            Ok(_) => pass
-            Err(_) => pass              # the guest polls again on the next pass
-    put_u64_at(window, base + 48, 0)
-    put_u64_at(window, base, STATE_DONE)
-
-fn service_ring(window: Span<u8>)
-    var i: i64 = 0
-    while i < RING_COUNT
-        let base: u64 = RING_GPA + (i as u64) * RING_STRIDE
-        let state: u64 = u64_at(window, base)
-        let op: u64 = u64_at(window, base + 8)
-        if state == STATE_SUBMITTED and op == OP_READ
-            finish_read(window, base)
-        else if state == STATE_SUBMITTED and op == OP_WAIT
-            finish_wait(window, base)
-        i += 1
-
-fn guest_code(window: Span<u8>) -> i32
-    let magic: u64 = u64_at(window, EXIT_GPA)
-    let code: u64 = u64_at(window, EXIT_GPA + 8)
-    if magic == EXIT_MAGIC and code <= 255
-        return code as i32
-    -1
-
-fn resumed(window: Span<u8>, args: [StrView], vcpu: i64, vcpu1: i64) -> i32
-    var spins: i64 = 0
-    var vcpu1_long: bool = false
-    loop
-        let coded: i32 = guest_code(window)
-        if coded >= 0
-            return coded
-        if args.len == 0
-            return die("guest halted")
-        if u64_at(window, PARK_GPA) == 0
-            return die("guest halted")
-        put_u64_at(window, PARK_GPA, 0)
-        spins += 1
-        if spins > SPIN_CAP
-            return die("guest halted")
-        let resume: u64 = u64_at(window, RESUME_GPA)
-        if resume == 0
-            return die("guest halted")
-        if u64_at(window, VCPU1_GPA) != 0
-            put_u64_at(window, CPU_GPA, 1)
-            var entry: u64 = resume
-            if not vcpu1_long
-                let stub: Span<u8> = at_gpa(window, VCPU_STUB_GPA, STUB_LEN)
-                match write_stub(stub, GDTR_GPA, PT_GPA, resume)
-                    Ok(_) => pass
-                    Err(_) => return die("vcpu stub")
-                entry = VCPU_STUB_GPA
-            match vcpu_set_rip(vcpu1, entry)
-                Ok(_) => pass
-                Err(e) =>
-                    eprint("lx: rip failed: {e.message()}\n")
-                    return 1
-            match vcpu_run(vcpu1)
-                Ok(_) => vcpu1_long = true
-                Err(e) =>
-                    eprint("lx: run failed: {e.message()}\n")
-                    return 1
-            let coded_b: i32 = guest_code(window)
-            if coded_b >= 0
-                return coded_b
-            put_u64_at(window, PARK_GPA, 0)
-        service_ring(window)
-        put_u64_at(window, CPU_GPA, 0)
-        match vcpu_set_rip(vcpu, resume)
-            Ok(_) => pass
-            Err(e) =>
-                eprint("lx: rip failed: {e.message()}\n")
-                return 1
-        match vcpu_run(vcpu)
-            Ok(_) => pass
-            Err(e) =>
-                eprint("lx: run failed: {e.message()}\n")
-                return 1
-
-fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrView, report: GuestReport) -> i32
-    if (elf_bytes.len as u64) > ELF_FILE_MAX
-        return die("elf is too large")
-    let lxk: Image = match plan_image(lxk_bytes, 0)
-        Ok(image) => image
-        Err(_) => return die("lxk does not plan")
-    match lxk.within(LXK_GPA, LXK_LIMIT)
-        Ok(_) => pass
-        Err(_) => return die("lxk is not a guest")
-    let mapped: Span<u8> = match mmap_anon(WINDOW_BYTES as i64)
-        Ok(m) => m
+# The guest's exit code, or 1 after naming why it did not run.
+fn run_reported(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrView, report: GuestReport) -> i32
+    let setup: GuestSetup = plain_setup()
+    match run(lxk_bytes, elf_bytes, args, exe, @setup, report)
+        Ok(code) => code
         Err(e) =>
-            eprint("lx: no window: {e.message()}\n")
-            return 1
-    if mapped.ptr == 0 as *u8 or ((mapped.ptr as u64) & (PAGE - 1)) != 0
-        return die("window is not a page")
-    let extra: Span<u8> = match mmap_anon(EXTRA_BYTES as i64)
-        Ok(m) => m
-        Err(e) =>
-            eprint("lx: no second window: {e.message()}\n")
-            return 1
-    if extra.ptr == 0 as *u8 or ((extra.ptr as u64) & (PAGE - 1)) != 0
-        return die("second window is not a page")
-    let pt_virt: u64 = (mapped.ptr as u64) + (PT_GPA - WINDOW_GPA)
-    var tables: Tables = tables_new(pt_virt, PT_GPA, PT_PAGES)
-    let low: u64 = (PT_GPA + (PT_PAGES as u64) * PAGE) - WINDOW_GPA
-    match tables.map_span(WINDOW_GPA, low, false)
-        Ok(_) => pass
-        Err(_) => return die("guest map failed")
-    if place_loads(@&tables, mapped, @lxk, lxk_bytes, false) != 0
-        return 1
-    match tables.map_span(KSTACK_GPA, USER_LO - KSTACK_GPA, false)
-        Ok(_) => pass
-        Err(_) => return die("guest map failed")
-    match tables.map_span(PT_ARENA, (PT_ARENA_PAGES as u64) * PAGE, false)
-        Ok(_) => pass
-        Err(_) => return die("guest map failed")
-    match tables.map_span(COW_GPA, (COW_PAGES as u64) * PAGE, false)
-        Ok(_) => pass
-        Err(_) => return die("guest map failed")
-    let elf_pages: u64 = (((elf_bytes.len as u64) + PAGE - 1) / PAGE) * PAGE
-    match tables.map_span(ELF_FILE_GPA, elf_pages, false)
-        Ok(_) => pass
-        Err(_) => return die("guest map failed")
-    let elf_at: i64 = (ELF_FILE_GPA - WINDOW_GPA) as i64
-    if not copy_bytes(mapped, elf_at, elf_bytes, 0, elf_bytes.len)
-        return die("elf does not fit")
-    let gdt: Span<u8> = at_gpa(mapped, GDT_GPA, GDT_LEN)
-    match write_gdt(gdt)
-        Ok(_) => pass
-        Err(_) => return die("gdt does not fit")
-    let gdtr: Span<u8> = at_gpa(mapped, GDTR_GPA, 8)
-    match write_gdtr(gdtr, GDT_GPA)
-        Ok(_) => pass
-        Err(_) => return die("gdtr does not fit")
-    let stub: Span<u8> = at_gpa(mapped, STUB_GPA, STUB_LEN)
-    match write_stub(stub, GDTR_GPA, PT_GPA, lxk.entry)
-        Ok(_) => pass
-        Err(_) => return die("stub does not fit")
-    let mail: Span<u8> = at_gpa(mapped, MAIL_GPA, MAIL_LEN)
-    match mail_write(mail, ELF_FILE_GPA, elf_bytes.len as u64, tables.pages_used() as u64)
-        Ok(_) => pass
-        Err(_) => return die("mail does not fit")
-    let arg_page: Span<u8> = at_gpa(mapped, ARG_GPA, ARG_BYTES)
-    if args.len == 0
-        match write_no_args(arg_page)
-            Ok(_) => pass
-            Err(_) => return die("args do not fit")
-        match write_launch_path(arg_page, 8, exe)
-            Ok(_) => pass
-            Err(_) => return die("args do not fit")
-    else
-        let packed: i64 = match write_arg_block(arg_page, args)
-            Ok(at) => at
-            Err(_) => return die("args do not fit")
-        match write_launch_path(arg_page, packed, exe)
-            Ok(_) => pass
-            Err(_) => return die("args do not fit")
-    put_u64_at(mapped, EXIT_GPA, 0)
-    put_u64_at(mapped, EXIT_GPA + 8, 0)
-    put_u64_at(mapped, PARK_GPA, 0)
-    put_u64_at(mapped, CPU_GPA, 0)
-    put_u64_at(mapped, VCPU1_GPA, 0)
-    put_u64_at(mapped, RESUME_GPA, 0)
-    let vm: i64 = match vm_create()
-        Ok(id) => id
-        Err(e) =>
-            eprint("lx: vm create failed: {e.message()}\n")
-            return 1
-    let vcpu: i64 = match vcpu_create(vm)
-        Ok(id) => id
-        Err(e) =>
-            eprint("lx: vcpu create failed: {e.message()}\n")
-            return 1
-    let vcpu1: i64 = match vcpu_create(vm)
-        Ok(id) => id
-        Err(e) =>
-            eprint("lx: vcpu create failed: {e.message()}\n")
-            return 1
-    match vm_map(vm, WINDOW_GPA, mapped.ptr as u64, WINDOW_BYTES)
-        Ok(_) => pass
-        Err(e) =>
-            eprint("lx: vm map failed: {e.message()}\n")
-            return 1
-    match vm_map(vm, EXTRA_GPA, extra.ptr as u64, EXTRA_BYTES)
-        Ok(_) => pass
-        Err(e) =>
-            eprint("lx: vm map failed: {e.message()}\n")
-            return 1
-    match vcpu_set_rip(vcpu, STUB_GPA)
-        Ok(_) => pass
-        Err(e) =>
-            eprint("lx: rip failed: {e.message()}\n")
-            return 1
-    match report
-        GuestReport.Talk => print("lx: guest\n")
-        GuestReport.Quiet => pass
-    match vcpu_run(vcpu)
-        Ok(_) => resumed(mapped, args, vcpu, vcpu1)
-        Err(e) =>
-            eprint("lx: run failed: {e.message()}\n")
+            eprint("lx: {e.describe().as_view()}\n")
             1
 
 fn expect_code(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrView, expect: i32) -> i32
-    let code: i32 = run(lxk_bytes, elf_bytes, args, exe, GuestReport.Talk)
+    let code: i32 = run_reported(lxk_bytes, elf_bytes, args, exe, GuestReport.Talk)
     if code != expect
         print("lx: exit {code}\n")
         return 1
@@ -395,8 +66,7 @@ fn run_hello(lxk_text: String) -> i32
             print("lx: no elf: {e.message()}\n")
             return 1
     let elf_bytes: Span<u8> = span_from_strview(elf_text.as_view())
-    var scratch: [1]StrView
-    run(lxk_bytes, elf_bytes, span_from_ptr<StrView>(@scratch[0] as *StrView, 0), "/test/hello-musl", GuestReport.Talk)
+    run_reported(lxk_bytes, elf_bytes, span_empty<StrView>(), "/test/hello-musl", GuestReport.Talk)
 
 fn boot() -> i32
     match chdir("/")
@@ -434,10 +104,9 @@ fn run_file(args: Span<StrView>) -> i32
     let lxk_bytes: Span<u8> = span_from_strview(lxk_text.as_view())
     let elf_bytes: Span<u8> = span_from_strview(elf_text.as_view())
     if args.len > 2
-        return run(lxk_bytes, elf_bytes, args.slice(2, args.len), args[1], GuestReport.Quiet)
-    var only: [1]StrView
-    only[0] = args[1]
-    run(lxk_bytes, elf_bytes, span_from_ptr<StrView>(@only[0] as *StrView, 1), args[1], GuestReport.Quiet)
+        return run_reported(lxk_bytes, elf_bytes, args.slice(2, args.len), args[1], GuestReport.Quiet)
+    var only: [1]StrView = [args[1]]
+    run_reported(lxk_bytes, elf_bytes, @only, args[1], GuestReport.Quiet)
 
 pub fn main(args: Span<StrView>) -> i32
     if args.len >= 2 and args[1].len > 0 and args[1].get(0) == '/'

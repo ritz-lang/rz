@@ -1,0 +1,369 @@
+# The ustar reader: headers, long names, pax records, the end of the archive
+# and every way a hostile archive is refused. Archives are built here, block
+# by block, the way POSIX lays them out.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import lib.tar
+
+const CHECKSUM_AT: i64 = 148
+const CHECKSUM_LEN: i64 = 8
+const SIZE_AT: i64 = 124
+
+# An archive under construction.
+struct Archive
+    bytes: Vec<u8>
+
+fn archive_new() -> Archive
+    Archive { bytes: vec_new<u8>() }
+
+# `value` as `width - 1` octal digits and a NUL, into `block` at `at`.
+fn put_octal(block: @&Vec<u8>, at: i64, width: i64, value: i64)
+    var v: i64 = value
+    var i: i64 = width - 2
+    while i >= 0
+        block.set(at + i, ('0' as i64 + v % 8) as u8)
+        v = v / 8
+        i -= 1
+    block.set(at + width - 1, 0)
+
+fn put_text(block: @&Vec<u8>, at: i64, text: StrView)
+    for i in 0..text.len
+        block.set(at + i, text.get(i))
+
+impl Archive
+    # A header block for `name` with prefix `prefix` and the given typeflag,
+    # link name and data, its checksum set, then the data padded to a block.
+    fn add_full(self: @&Archive, prefix: StrView, name: StrView, flag: u8, link: StrView, data: StrView)
+        var block: Vec<u8> = vec_new<u8>()
+        for _ in 0..TAR_BLOCK
+            block.push(0)
+        put_text(@&block, 0, name)
+        put_octal(@&block, 100, 8, 420)
+        put_octal(@&block, 108, 8, 0)
+        put_octal(@&block, 116, 8, 0)
+        put_octal(@&block, SIZE_AT, 12, data.len)
+        put_octal(@&block, 136, 12, 0)
+        block.set(156, flag)
+        put_text(@&block, 157, link)
+        put_text(@&block, 257, "ustar\0")
+        put_text(@&block, 263, "00")
+        put_text(@&block, 345, prefix)
+        reseal(@&block, 0)
+        self.bytes.push_span(span_from_vec(@block))
+        self.bytes.push_view(data)
+        while self.bytes.len % TAR_BLOCK != 0
+            self.bytes.push(0)
+
+    fn add(self: @&Archive, name: StrView, flag: u8, link: StrView, data: StrView)
+        self.add_full("", name, flag, link, data)
+
+    fn zero_block(self: @&Archive)
+        for _ in 0..TAR_BLOCK
+            self.bytes.push(0)
+
+    fn end(self: @&Archive)
+        self.zero_block()
+        self.zero_block()
+
+    fn view(self: @Archive) -> [u8]
+        span_from_vec(@self.bytes)
+
+# Recompute the checksum of the header at `at`, after a test changed it.
+fn reseal(bytes: @&Vec<u8>, at: i64)
+    for i in 0..CHECKSUM_LEN
+        bytes.set(at + CHECKSUM_AT + i, ' ')
+    var sum: i64 = 0
+    for i in 0..TAR_BLOCK
+        sum += bytes.get(at + i) as i64
+    put_octal(bytes, at + CHECKSUM_AT, 7, sum)
+
+# The next entry, which the archive must have.
+[[test_helper]]
+fn next_entry(reader: @&TarReader) -> TarEntry
+    match reader.next()
+        Ok(found) =>
+            match found
+                Some(e) => return e
+                None =>
+                    assert false, "another entry"
+        Err(_) =>
+            assert false, "the archive reads"
+    TarEntry { path: string_new(), kind: TarKind.Other(0), link: "", mode: 0, data: Span<u8> { ptr: null, len: 0 } }
+
+[[test_helper]]
+fn expect_end(reader: @&TarReader)
+    match reader.next()
+        Ok(found) =>
+            assert found.is_none(), "the archive has ended"
+        Err(_) =>
+            assert false, "the end reads"
+
+# The kind of error reading the whole archive gives.
+fn first_error(bytes: [u8]) -> Option<TarError>
+    var reader = TarReader.new(bytes)
+    loop
+        match reader.next()
+            Ok(found) =>
+                if found.is_none()
+                    return None
+            Err(e) => return Some(e)
+
+[[test_helper]]
+fn expect_error(bytes: [u8], want: StrView, at: i64)
+    match first_error(bytes)
+        Some(e) =>
+            let got: StrView = match e.kind
+                TruncatedHeader => "TruncatedHeader"
+                TruncatedData => "TruncatedData"
+                BadChecksum => "BadChecksum"
+                BadNumber(_) => "BadNumber"
+                BadPax => "BadPax"
+                LoneZeroBlock => "LoneZeroBlock"
+                MissingEnd => "MissingEnd"
+                DanglingExtension => "DanglingExtension"
+            assert got.eq(want), "the error kind"
+            assert e.at == at, "the offset of the failing block"
+        None =>
+            assert false, "the archive is refused"
+
+fn is_kind(kind: TarKind, want: StrView) -> bool
+    let name: StrView = match kind
+        File => "File"
+        HardLink => "HardLink"
+        Symlink => "Symlink"
+        Dir => "Dir"
+        Other(_) => "Other"
+    name.eq(want)
+
+[[test]]
+fn test_tar_reads_files_dirs_and_links_in_order() -> i32
+    var a = archive_new()
+    a.add("etc/", '5', "", "")
+    a.add("etc/hostname", '0', "", "alpine\n")
+    a.add("etc/name2", '1', "etc/hostname", "")
+    a.add("bin/sh", '2', "/bin/busybox", "")
+    a.add("dev/null", '3', "", "")
+    a.end()
+    var r = TarReader.new(a.view())
+    let dir = next_entry(@&r)
+    assert dir.path.eq("etc/"), "the directory's path"
+    assert is_kind(dir.kind, "Dir"), "a directory"
+    let file = next_entry(@&r)
+    assert file.path.eq("etc/hostname"), "the file's path"
+    assert is_kind(file.kind, "File"), "a file"
+    assert file.mode == 420, "the mode 0644"
+    assert strview_from_bytes(file.data).eq("alpine\n"), "the file's bytes"
+    assert file.link.is_empty(), "a file has no link"
+    let hard = next_entry(@&r)
+    assert is_kind(hard.kind, "HardLink"), "a hard link"
+    assert hard.link.eq("etc/hostname"), "the hard link's target"
+    let soft = next_entry(@&r)
+    assert is_kind(soft.kind, "Symlink"), "a symlink"
+    assert soft.link.eq("/bin/busybox"), "the symlink's text"
+    let dev = next_entry(@&r)
+    match dev.kind
+        Other(flag) =>
+            assert flag == '3', "the device's typeflag"
+        _ =>
+            assert false, "a character device is Other"
+    expect_end(@&r)
+    expect_end(@&r)
+    0
+
+[[test]]
+fn test_tar_reads_a_nul_typeflag_as_a_file() -> i32
+    var a = archive_new()
+    a.add("old", 0, "", "x")
+    a.end()
+    var r = TarReader.new(a.view())
+    assert is_kind(next_entry(@&r).kind, "File"), "an old-style file"
+    0
+
+[[test]]
+fn test_tar_joins_the_ustar_prefix_to_the_name() -> i32
+    var a = archive_new()
+    a.add_full("usr/share/very/deep", "file.txt", '0', "", "abc")
+    a.end()
+    var r = TarReader.new(a.view())
+    assert next_entry(@&r).path.eq("usr/share/very/deep/file.txt"), "prefix/name"
+    0
+
+[[test]]
+fn test_tar_ignores_the_prefix_area_of_a_gnu_header() -> i32
+    var a = archive_new()
+    a.add_full("junk", "file.txt", '0', "", "abc")
+    a.end()
+    # GNU's magic "ustar  \0" keeps other data where POSIX has the prefix.
+    put_text(@&a.bytes, 257, "ustar  ")
+    reseal(@&a.bytes, 0)
+    var r = TarReader.new(a.view())
+    assert next_entry(@&r).path.eq("file.txt"), "no prefix"
+    0
+
+[[test]]
+fn test_tar_applies_gnu_long_names_to_the_next_entry_only() -> i32
+    var a = archive_new()
+    a.add("././@LongLink", 'L', "", "a/very/long/name/past/one/hundred/bytes\0")
+    a.add("././@LongLink", 'K', "", "the/long/target\0")
+    a.add("a/very/long/name", '2', "short", "")
+    a.add("plain", '0', "", "")
+    a.end()
+    var r = TarReader.new(a.view())
+    let link = next_entry(@&r)
+    assert link.path.eq("a/very/long/name/past/one/hundred/bytes"), "the long name"
+    assert link.link.eq("the/long/target"), "the long link"
+    assert next_entry(@&r).path.eq("plain"), "the next entry has its own name"
+    expect_end(@&r)
+    0
+
+[[test]]
+fn test_tar_applies_pax_path_and_linkpath() -> i32
+    var a = archive_new()
+    a.add("pax_global_header", 'g', "", "21 comment=ignore me\n")
+    a.add("PaxHeaders/x", 'x', "", "21 path=pax/the/path\n19 linkpath=pax/to\n13 mtime=1.5\n")
+    a.add("short", '1', "shortlink", "")
+    a.add("after", '0', "", "")
+    a.end()
+    var r = TarReader.new(a.view())
+    let e = next_entry(@&r)
+    assert e.path.eq("pax/the/path"), "pax path"
+    assert e.link.eq("pax/to"), "pax linkpath"
+    assert next_entry(@&r).path.eq("after"), "pax applies to one entry"
+    expect_end(@&r)
+    0
+
+[[test]]
+fn test_tar_ends_at_one_zero_block_that_ends_the_bytes() -> i32
+    var a = archive_new()
+    a.add("f", '0', "", "1")
+    a.zero_block()
+    var r = TarReader.new(a.view())
+    assert next_entry(@&r).path.eq("f"), "the entry"
+    expect_end(@&r)
+    0
+
+[[test]]
+fn test_tar_reads_nothing_after_the_end_blocks() -> i32
+    var a = archive_new()
+    a.end()
+    a.add("hidden", '0', "", "x")
+    var r = TarReader.new(a.view())
+    expect_end(@&r)
+    0
+
+[[test]]
+fn test_tar_refuses_an_archive_without_end_blocks() -> i32
+    var a = archive_new()
+    a.add("f", '0', "", "1")
+    expect_error(a.view(), "MissingEnd", 1024)
+    var empty = archive_new()
+    expect_error(empty.view(), "MissingEnd", 0)
+    0
+
+[[test]]
+fn test_tar_refuses_a_lone_zero_block() -> i32
+    var a = archive_new()
+    a.zero_block()
+    a.add("f", '0', "", "1")
+    a.end()
+    expect_error(a.view(), "LoneZeroBlock", 0)
+    0
+
+[[test]]
+fn test_tar_refuses_a_truncated_header() -> i32
+    var a = archive_new()
+    a.add("f", '0', "", "1")
+    a.end()
+    a.bytes.truncate(100)
+    expect_error(a.view(), "TruncatedHeader", 0)
+    0
+
+[[test]]
+fn test_tar_refuses_a_size_past_the_end() -> i32
+    var a = archive_new()
+    a.add("f", '0', "", "1")
+    a.end()
+    put_octal(@&a.bytes, SIZE_AT, 12, 4096)
+    reseal(@&a.bytes, 0)
+    expect_error(a.view(), "TruncatedData", 0)
+    var huge = archive_new()
+    huge.add("f", '0', "", "1")
+    huge.end()
+    put_text(@&huge.bytes, SIZE_AT, "77777777777")
+    reseal(@&huge.bytes, 0)
+    expect_error(huge.view(), "TruncatedData", 0)
+    0
+
+[[test]]
+fn test_tar_refuses_a_bad_checksum() -> i32
+    var a = archive_new()
+    a.add("f", '0', "", "1")
+    a.end()
+    a.bytes.set(0, 'g')
+    expect_error(a.view(), "BadChecksum", 0)
+    var garbled = archive_new()
+    garbled.add("f", '0', "", "1")
+    garbled.end()
+    put_text(@&garbled.bytes, CHECKSUM_AT, "zz")
+    expect_error(garbled.view(), "BadChecksum", 0)
+    0
+
+[[test]]
+fn test_tar_refuses_a_number_that_is_not_octal() -> i32
+    var a = archive_new()
+    a.add("f", '0', "", "1")
+    a.end()
+    put_text(@&a.bytes, SIZE_AT, "0000000008")
+    reseal(@&a.bytes, 0)
+    expect_error(a.view(), "BadNumber", 0)
+    var blank = archive_new()
+    blank.add("f", '0', "", "1")
+    blank.end()
+    put_text(@&blank.bytes, 100, "\0\0\0\0\0\0\0\0")
+    reseal(@&blank.bytes, 0)
+    expect_error(blank.view(), "BadNumber", 0)
+    var trailing = archive_new()
+    trailing.add("f", '0', "", "1")
+    trailing.end()
+    put_text(@&trailing.bytes, 100, "0644 x\0")
+    reseal(@&trailing.bytes, 0)
+    expect_error(trailing.view(), "BadNumber", 0)
+    0
+
+[[test]]
+fn test_tar_refuses_malformed_pax_records() -> i32
+    var bad: [6]StrView = [
+        "99 path=x\n",          # longer than the data
+        "8 path=x\n",           # shorter than the record
+        "x path=x\n",           # no length
+        "10 path=x!",           # no newline
+        "10path=xy\n",          # no space after the length
+        "9 pathx\n\n",          # no `=`
+    ]
+    for i in 0..6
+        var a = archive_new()
+        a.add("PaxHeaders/x", 'x', "", bad[i])
+        a.add("f", '0', "", "")
+        a.end()
+        expect_error(a.view(), "BadPax", 0)
+    0
+
+[[test]]
+fn test_tar_refuses_an_extension_with_no_entry() -> i32
+    var a = archive_new()
+    a.add("f", '0', "", "")
+    a.add("././@LongLink", 'L', "", "orphan\0")
+    a.end()
+    expect_error(a.view(), "DanglingExtension", 512)
+    0
+
+[[test]]
+fn test_tar_error_describes_itself() -> i32
+    let e = TarError { kind: TarErrorKind.BadNumber("size"), at: 1024 }
+    assert e.describe().eq("the size field at 1024 is not octal"), "the message"
+    0

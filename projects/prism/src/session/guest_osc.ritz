@@ -3,9 +3,10 @@
 # The request is a private OSC: ESC ] 5465 ; name, ended by BEL or by ST
 # (ESC backslash). It is how a command running on the shell's pty asks the
 # session for a tile beside the terminal; `vkcube` names the cube. `panda`
-# puts the panda window up and `panda-close` takes it down. Every
-# other byte, including another program's OSC, goes to the terminal in the
-# order it arrived.
+# puts the panda window up and `panda-close` takes it down. `linux` and
+# `native` say who holds the terminal's foreground: sent just before a Linux
+# guest takes it and just after it gives it back. Every other byte, including
+# another program's OSC, goes to the terminal in the order it arrived.
 
 import ritzlib.option { Option }
 import ritzlib.strview { StrView }
@@ -19,6 +20,8 @@ const OSC_PREFIX: StrView = "\e]5465;"
 const VKCUBE: StrView = "vkcube"
 const PANDA: StrView = "panda"
 const PANDA_CLOSE: StrView = "panda-close"
+const LINUX: StrView = "linux"
+const NATIVE: StrView = "native"
 # The longest guest name accepted; a longer payload is not a request.
 const NAME_MAX: i64 = 16
 
@@ -34,6 +37,18 @@ pub enum PandaChange
     Opened
     Closed
 
+# Who holds the terminal's foreground.
+pub enum Foreground
+    Native      # the native shell, or a program it started
+    Linux       # a Linux guest, until it sends `native`
+
+# The guest names the session answers.
+enum Request
+    Cube        # `vkcube`: a tile for the cube beside the terminal
+    Panda(PandaChange)  # `panda` / `panda-close`: the panda window
+    Linux       # `linux`: a Linux guest takes the foreground
+    Native      # `native`: the native shell has it back
+
 # How the request ended: BEL, or ST (ESC backslash).
 enum End
     Bel
@@ -46,10 +61,22 @@ pub struct GuestOsc
     buf: [NAME_MAX]u8       # the prefix matched, then the name
     len: i64
     panda: Option<PandaChange>  # the last panda request, until taken
+    foreground: Foreground      # set by the last `linux` or `native` request
 
 impl GuestOsc
     pub fn new() -> GuestOsc
-        GuestOsc { scan: Scan.Plain, buf: [0; NAME_MAX], len: 0, panda: None }
+        GuestOsc {
+            scan: Scan.Plain,
+            buf: [0; NAME_MAX],
+            len: 0,
+            panda: None,
+            foreground: Foreground.Native,
+        }
+
+    # Who holds the terminal: Native until a `linux` request, and again
+    # after a `native` one.
+    pub fn foreground(self: @GuestOsc) -> Foreground
+        self.foreground
 
     # The last panda request since the previous take, once; None when there
     # was none. The name is not drawn and does not open the cube's split: the
@@ -141,32 +168,52 @@ impl GuestOsc
         self.feed(cells, b)
 
     # The name is complete. `vkcube` is the request the caller answers with
-    # a split. `panda` and `panda-close` are remembered for take_panda and
-    # are not drawn.
+    # a split; `panda` and `panda-close` are remembered for take_panda;
+    # `linux` and `native` set the foreground. None of those is drawn.
     # Anything else is another program's use of the number and is left to
     # the terminal.
     fn finish(self: @&GuestOsc, cells: @&Cells, end: End) -> bool
-        if self.name_is(VKCUBE)
-            self.scan = Scan.Plain
-            self.len = 0
-            return true
-        if self.name_is(PANDA)
-            return self.take_request(PandaChange.Opened)
-        if self.name_is(PANDA_CLOSE)
-            return self.take_request(PandaChange.Closed)
-        self.flush(cells)
-        match end
-            Bel => cells.write_byte(BEL)
-            St =>
-                cells.write_byte(ESC)
-                cells.write_byte('\\')
-        false
+        match self.request()
+            Some(request) =>
+                self.scan = Scan.Plain
+                self.len = 0
+                self.take_request(request)
+            None =>
+                self.flush(cells)
+                match end
+                    Bel => cells.write_byte(BEL)
+                    St =>
+                        cells.write_byte(ESC)
+                        cells.write_byte('\\')
+                false
 
-    fn take_request(self: @&GuestOsc, change: PandaChange) -> bool
-        self.scan = Scan.Plain
-        self.len = 0
-        self.panda = Some(change)
-        false
+    # Act on a recognised request; true for the cube's.
+    fn take_request(self: @&GuestOsc, request: Request) -> bool
+        match request
+            Request.Cube => true
+            Request.Panda(change) =>
+                self.panda = Some(change)
+                false
+            Request.Linux =>
+                self.foreground = Foreground.Linux
+                false
+            Request.Native =>
+                self.foreground = Foreground.Native
+                false
+
+    # The request the collected name makes, or None for a name not ours.
+    fn request(self: @GuestOsc) -> Option<Request>
+        if self.name_is(VKCUBE)
+            return Some(Request.Cube)
+        if self.name_is(PANDA)
+            return Some(Request.Panda(PandaChange.Opened))
+        if self.name_is(PANDA_CLOSE)
+            return Some(Request.Panda(PandaChange.Closed))
+        if self.name_is(LINUX)
+            return Some(Request.Linux)
+        if self.name_is(NATIVE)
+            return Some(Request.Native)
+        None
 
     fn name_is(self: @GuestOsc, want: StrView) -> bool
         if self.len != want.len

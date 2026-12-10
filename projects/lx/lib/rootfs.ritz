@@ -1,0 +1,256 @@
+# rootfs: unpack a Linux root filesystem archive into a directory.
+#
+# The `linux` command fills its Alpine root from the minirootfs tarball the
+# image ships. Every entry lands under the root; a path that would leave it
+# refuses the whole archive. Harland has hard links but no symbolic links, so
+# each symlink becomes a hard link to the file its chain of links ends at,
+# made once every file is written. A symlink that ends at a directory,
+# outside the root or at nothing is skipped and counted.
+import ritzlib.errno { Errno }
+import ritzlib.fs { chmod, hard_link, is_dir, is_file, mkdir_all, path_dirname, path_exists, path_join, unlink, write_file_bytes_mode }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import squeeze.decompress { SqueezeError, gzip_decode }
+import squeeze.tar { TarEntry, TarError, TarKind, TarReader }
+
+# The most bytes a root archive may inflate to: the minirootfs is under 16 MiB.
+pub const ROOTFS_MAX_BYTES: i64 = 64 * 1024 * 1024
+# A chain of symlinks longer than this is a loop, as Linux's ELOOP judges it.
+pub const MAX_LINK_HOPS: i64 = 8
+
+# What an unpack made.
+pub struct Unpacked
+    files: i64
+    dirs: i64
+    links: i64          # hard links, and symlinks made into hard links
+    skipped: i64        # symlinks to a directory, to nothing or out of the root; devices and fifos
+
+# Why the root was not unpacked. A path is the entry's, relative to the root.
+pub enum RootfsError
+    Gzip(SqueezeError)          # the archive does not inflate
+    Archive(TarError)           # the tar inside it does not read
+    Escapes(String)             # the entry path that leaves the root
+    Loop(String)                # the hard link whose chain of symlinks never ends
+    MakeDir(String, Errno)
+    Write(String, Errno)
+    Link(String, Errno)
+    Mode(String, Errno)         # a directory's mode could not be set
+
+impl RootfsError
+    pub fn describe(self: @RootfsError) -> String
+        var out: String = string_new()
+        match self
+            Gzip(e) => format_into(@&out, "the root archive does not inflate: {e.describe()}")
+            Archive(e) => format_into(@&out, "the root archive is not a tar: {e.describe().as_view()}")
+            Escapes(path) => format_into(@&out, "{path.as_view()}: leaves the root")
+            Loop(path) => format_into(@&out, "{path.as_view()}: its links never end")
+            MakeDir(path, e) => format_into(@&out, "{path.as_view()}: cannot make the directory: {e.message()}")
+            Write(path, e) => format_into(@&out, "{path.as_view()}: cannot write: {e.message()}")
+            Link(path, e) => format_into(@&out, "{path.as_view()}: cannot link: {e.message()}")
+            Mode(path, e) => format_into(@&out, "{path.as_view()}: cannot set its mode: {e.message()}")
+        out
+
+# A link entry kept until the files it may name are written.
+pub struct LinkEntry
+    path: String        # normalised, relative to the root
+    text: StrView       # the link's target as the archive gives it, a view into the archive
+
+# Unpack the gzip-compressed tar `gz` under `root`, as unpack_rootfs does.
+pub fn unpack_rootfs_gz(gz: [u8], root: StrView) -> Result<Unpacked, RootfsError>
+    let tar: Vec<u8> = match gzip_decode(gz, ROOTFS_MAX_BYTES)
+        Ok(bytes) => bytes
+        Err(e) => return Err(RootfsError.Gzip(e))
+    unpack_rootfs(@tar, root)
+
+# Unpack the tar `archive` under `root`, making `root` if it is missing.
+# Directories and files first, in archive order (an existing file is replaced);
+# then hard links; then symlinks, as hard links to what they resolve to.
+# Directory modes are set last, so a read-only directory is still filled.
+pub fn unpack_rootfs(archive: [u8], root: StrView) -> Result<Unpacked, RootfsError>
+    match mkdir_all(root)
+        Ok(_) => pass
+        Err(e) => return Err(RootfsError.MakeDir(string_from(root), e))
+    var done = Unpacked { files: 0, dirs: 0, links: 0, skipped: 0 }
+    var hard = vec_new<LinkEntry>()
+    var soft = vec_new<LinkEntry>()
+    var dir_modes = vec_new<DirMode>()
+    var reader = TarReader.new(archive)
+    loop
+        let found: Option<TarEntry> = match reader.next()
+            Ok(f) => f
+            Err(e) => return Err(RootfsError.Archive(e))
+        let entry: TarEntry = match found
+            Some(e) => e
+            None => break
+        let rel: String = match rootfs_path(entry.path.as_view())
+            Some(p) => p
+            None => return Err(RootfsError.Escapes(entry.path.clone()))
+        match entry.kind
+            Dir =>
+                make_dir(root, rel.as_view())?
+                dir_modes.push(DirMode { path: rel, mode: entry.mode })
+                done.dirs += 1
+            File =>
+                write_entry(root, rel, @entry)?
+                done.files += 1
+            HardLink => hard.push(LinkEntry { path: rel, text: entry.link })
+            Symlink => soft.push(LinkEntry { path: rel, text: entry.link })
+            Other(_) =>
+                done.skipped += 1
+    for i in 0..hard.len
+        # A hard link names another entry by its archive path, from the root.
+        let target: String = match rootfs_path(hard[i].text)
+            Some(p) => p
+            None => return Err(RootfsError.Escapes(hard[i].path.clone()))
+        let resolved: String = match follow_symlinks(@soft, target.as_view())
+            Ok(p) => p
+            Err(e) =>
+                match e
+                    LinkError.Escapes => return Err(RootfsError.Escapes(hard[i].path.clone()))
+                    LinkError.Loop => return Err(RootfsError.Loop(hard[i].path.clone()))
+        link_entry(root, resolved.as_view(), hard[i].path.as_view())?
+        done.links += 1
+    for i in 0..soft.len
+        let resolved: String = match follow_symlinks(@soft, soft[i].path.as_view())
+            Ok(p) => p
+            Err(_) =>
+                done.skipped += 1
+                continue
+        let full: String = path_join(root, resolved.as_view())
+        if not is_file(full.as_view())
+            done.skipped += 1
+            continue
+        link_entry(root, resolved.as_view(), soft[i].path.as_view())?
+        done.links += 1
+    for i in 0..dir_modes.len
+        let full: String = path_join(root, dir_modes[i].path.as_view())
+        match chmod(full.as_view(), dir_modes[i].mode as i32)
+            Ok(_) => pass
+            Err(e) => return Err(RootfsError.Mode(dir_modes[i].path.clone(), e))
+    Ok(done)
+
+# `path` relative to the root, normal: no empty, `.` or `..` component and no
+# leading `/` (an absolute path is taken from the root). "" is the root
+# itself. None when a `..` climbs out of the root, or a name holds a NUL.
+pub fn rootfs_path(path: StrView) -> Option<String>
+    var parts = vec_new<StrView>()
+    var rest: StrView = path
+    while rest.len > 0
+        let cut: i64 = rest.find_byte('/')
+        let part: StrView = rest.take(cut)
+        rest = rest.skip(cut + 1)
+        if part.is_empty() or part.eq(".")
+            continue
+        if part.eq("..")
+            if parts.is_empty()
+                return None
+            parts.pop()
+            continue
+        if part.find_byte(0) < part.len
+            return None
+        parts.push(part)
+    var out: String = string_new()
+    for i in 0..parts.len
+        if i > 0
+            out.push('/')
+        out.push_str(parts[i])
+    Some(out)
+
+# Where the symlink at `link_path` (normal, relative to the root) points:
+# `text` from the root when it is absolute, else from the link's directory.
+# None when it leaves the root.
+pub fn symlink_target(link_path: StrView, text: StrView) -> Option<String>
+    if text.starts_with("/")
+        return rootfs_path(text)
+    let slash: i64 = link_path.rfind("/")
+    let dir: StrView = if slash < link_path.len then link_path.take(slash) else ""
+    rootfs_path(path_join(dir, text).as_view())
+
+# Why a chain of symlinks has no end in the root.
+pub enum LinkError
+    Escapes             # a target leaves the root
+    Loop                # the chain runs past MAX_LINK_HOPS
+
+# `path` (normal, relative to the root) with every symlink in `links` that
+# names it, or a directory on the way to it, replaced by its target, until
+# none does.
+pub fn follow_symlinks(links: [LinkEntry], path: StrView) -> Result<String, LinkError>
+    var current: String = string_from(path)
+    for _ in 0..(MAX_LINK_HOPS + 1)
+        let hit: LinkHit = match first_link_on(links, current.as_view())
+            Some(h) => h
+            None => return Ok(current)
+        let target: String = match symlink_target(links[hit.link].path.as_view(), links[hit.link].text)
+            Some(t) => t
+            None => return Err(LinkError.Escapes)
+        let joined: String = path_join(target.as_view(), current.as_view().skip(hit.len))
+        current = match rootfs_path(joined.as_view())
+            Some(p) => p
+            None => return Err(LinkError.Escapes)
+    Err(LinkError.Loop)
+
+# A symlink found on a path: which one, and how much of the path it names.
+struct LinkHit
+    link: i64
+    len: i64
+
+# The shortest leading run of whole components of `path` that a link names.
+fn first_link_on(links: [LinkEntry], path: StrView) -> Option<LinkHit>
+    for end in 1..(path.len + 1)
+        if end < path.len and path.get(end) != '/'
+            continue
+        let prefix: StrView = path.take(end)
+        for i in 0..links.len
+            if links[i].path.as_view().eq(prefix)
+                return Some(LinkHit { link: i, len: end })
+    None
+
+# A directory whose mode is set once everything under it is written.
+struct DirMode
+    path: String
+    mode: i64
+
+fn make_dir(root: StrView, rel: StrView) -> Result<(), RootfsError>
+    let full: String = path_join(root, rel)
+    match mkdir_all(full.as_view())
+        Ok(_) => Ok(())
+        Err(e) => Err(RootfsError.MakeDir(string_from(rel), e))
+
+# Make `full` free for a new file: a file or link already there goes.
+fn clear_path(full: StrView) -> Result<(), Errno>
+    if path_exists(full) and not is_dir(full)
+        unlink(full)?
+    Ok(())
+
+fn write_entry(root: StrView, rel: String, entry: @TarEntry) -> Result<(), RootfsError>
+    let full: String = path_join(root, rel.as_view())
+    let written: Result<(), Errno> = write_file_at(full.as_view(), entry.data, entry.mode)
+    match written
+        Ok(_) => Ok(())
+        Err(e) => Err(RootfsError.Write(rel, e))
+
+# The file is made with its mode, since Harland records permission bits
+# only at creation; the chmod after it gives Linux the bits the umask took.
+fn write_file_at(full: StrView, data: [u8], mode: i64) -> Result<(), Errno>
+    mkdir_all(path_dirname(full))?
+    clear_path(full)?
+    write_file_bytes_mode(full, data, mode as i32)?
+    chmod(full, mode as i32)
+
+# Hard-link `rel` to `target`, both relative to `root`.
+fn link_entry(root: StrView, target: StrView, rel: StrView) -> Result<(), RootfsError>
+    let from: String = path_join(root, target)
+    let to: String = path_join(root, rel)
+    let linked: Result<(), Errno> = link_at(from.as_view(), to.as_view())
+    match linked
+        Ok(_) => Ok(())
+        Err(e) => Err(RootfsError.Link(string_from(rel), e))
+
+fn link_at(from: StrView, to: StrView) -> Result<(), Errno>
+    mkdir_all(path_dirname(to))?
+    clear_path(to)?
+    hard_link(from, to)

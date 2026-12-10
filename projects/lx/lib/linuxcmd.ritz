@@ -1,0 +1,127 @@
+# What `linux` decides before it starts a guest: the command, the guest's
+# working directory and home, and the failures it names with their fix.
+#
+# `linux` alone is an Alpine shell; `linux CMD ARGS...` runs one command.
+# Both run in the Alpine root, with the host's /home at the same path.
+
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.guestpath { is_bound }
+import lib.rootfs { RootfsError }
+import lib.vmrun { RunError }
+
+# The host directory that is the guest's `/`. Under /home, so the root
+# lives on the persistent tree and an installed package outlives a reboot.
+pub const ROOT_DIR: StrView = "/home/.linux/alpine"
+# Written once the whole minirootfs is unpacked: the root is ready when it
+# exists, and a root an interrupted unpack left behind is made again.
+pub const ROOT_MARK: StrView = "/home/.linux/alpine/.lx-ready"
+# Where the image carries Alpine's minirootfs.
+pub const MINIROOTFS: StrView = "/usr/share/linux/alpine-minirootfs.tar.gz"
+# The host directory users' homes are in.
+const HOME_PREFIX: StrView = "/home/"
+# Where the guest searches for a command, as Alpine's /etc/profile has it.
+pub const GUEST_PATH: StrView = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# The shell `linux` opens, and its prompt: `alpine:~$ ` at home.
+pub const SHELL: StrView = "/bin/sh"
+pub const PROMPT: StrView = "alpine:\\w\\$ "
+# The most argv words the guest's argument block holds.
+pub const ARGV_CAP: i64 = 8
+
+# What `linux` was asked to do.
+pub enum Invocation
+    Shell                   # no command: an interactive Alpine shell
+    Run([StrView])          # the command and its arguments, as typed
+
+# Why `linux` did not start the guest, or why the guest did not run.
+pub enum LinuxError
+    NoRoot                      # no Alpine root yet, and no minirootfs to make one
+    MakeRoot(Errno)             # the root's directory or its mark could not be written
+    Unpack(RootfsError)         # the minirootfs did not unpack
+    NoVirt(Errno)               # the host refused a VM: no SVM or VMX, or it is out of VMs
+    NoLx(StrView)               # a part of lx is missing from the image: which file
+    FetchFailed(StrView)        # apk would have to download this package
+    NotFound(StrView)           # no such command in the guest's PATH
+    TooManyArgs(i64)            # more argv words than the guest takes
+    Run(RunError)               # the guest could not be built or run
+
+impl LinuxError
+    # One line: what went wrong.
+    pub fn describe(self: @LinuxError) -> String
+        var out: String = string_new()
+        match self
+            NoRoot => format_into(@&out, "no Alpine root at {ROOT_DIR}, and this image has no {MINIROOTFS} to make one")
+            MakeRoot(e) => format_into(@&out, "{ROOT_DIR}: {e.message()}")
+            Unpack(e) => format_into(@&out, "the Alpine root did not unpack: {e.describe().as_view()}")
+            NoVirt(e) => format_into(@&out, "lx is unavailable: no virtual machine ({e.message()}); the CPU may offer no SVM or VMX")
+            NoLx(file) => format_into(@&out, "lx is not installed: {file} is missing")
+            FetchFailed(pkg) => format_into(@&out, "package fetch failed: {pkg} needs a download, and the Linux guest has no network")
+            NotFound(cmd) => format_into(@&out, "{cmd}: command not found in the Alpine root")
+            TooManyArgs(n) => format_into(@&out, "{n} words; the guest takes at most {ARGV_CAP}")
+            Run(e) => format_into(@&out, "{e.describe().as_view()}")
+        out
+
+    # One line: what to do about it.
+    pub fn fix(self: @LinuxError) -> StrView
+        match self
+            NoRoot => "fix: run `make -C projects/indium alpine-rootfs` on the build host, then rebuild the image"
+            MakeRoot(_) => "fix: check that /home is writable and has room"
+            Unpack(_) => "fix: remove /home/.linux/alpine and run `linux` again"
+            NoVirt(_) => "fix: turn on virtualization in the firmware, or give qemu `-cpu host` (KVM) or `+svm,+npt` (TCG)"
+            NoLx(_) => "fix: rebuild the image with projects/lx"
+            FetchFailed(_) => "fix: copy the .apk into /home and run `linux apk add --allow-untrusted /home/<path>.apk`"
+            NotFound(_) => "fix: install it with `linux apk add`, or name it by its path"
+            TooManyArgs(_) => "fix: pass fewer arguments, or run them from `linux sh -c '...'`"
+            Run(_) => "fix: rebuild the image so /bin/linux and /bin/lxk.elf come from one lx"
+
+# What the words after `linux` ask for. Err(TooManyArgs) when the command
+# and its arguments are more than the guest takes.
+pub fn parse_invocation(args: Span<StrView>) -> Result<Invocation, LinuxError>
+    if args.len <= 1
+        return Ok(Invocation.Shell)
+    let words: Span<StrView> = args.slice(1, args.len)
+    if words.len > ARGV_CAP
+        return Err(LinuxError.TooManyArgs(words.len))
+    Ok(Invocation.Run(words))
+
+# The package `apk` would download for this command, or None. Only a local
+# `.apk` file installs without a repository.
+pub fn package_to_fetch(words: [StrView]) -> Option<StrView>
+    if words.len < 2 or not words[0].eq("apk")
+        return None
+    var adding: bool = false
+    for word in words.slice(1, words.len)
+        if adding
+            if not word.starts_with("-") and not word.ends_with(".apk")
+                return Some(word)
+        else if word.eq("add")
+            adding = true
+    None
+
+# The guest's working directory for the host's `host_cwd`: the same path
+# when the guest can see it (under /home), else the guest's `/`.
+pub fn guest_cwd(host_cwd: StrView) -> StrView
+    if is_bound(host_cwd)
+        return host_cwd
+    "/"
+
+# The guest's HOME: the host's when it is set, else the user directory
+# the working directory is in (`/home/<user>`), else `/root`.
+pub fn guest_home(host_home: Option<StrView>, host_cwd: StrView) -> StrView
+    match host_home
+        Some(home) =>
+            if home.len > 0
+                return home
+        None => pass
+    if not host_cwd.starts_with(HOME_PREFIX)
+        return "/root"
+    let user: StrView = host_cwd.skip(HOME_PREFIX.len)
+    let slash: i64 = user.find_byte('/')
+    if slash == 0
+        return "/root"
+    host_cwd.take(HOME_PREFIX.len + slash)

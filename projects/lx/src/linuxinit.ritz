@@ -1,0 +1,185 @@
+# linuxinit: drive /bin/linux as a user would, from a terminal in their home.
+#
+# The first `linux` makes the Alpine root from the image's minirootfs.
+# Then: a one-shot `uname -a`; a shell that writes ~/x, which is read back
+# natively; an interactive shell that runs two dynamic programs, loses a
+# `sleep` to Ctrl-C and exits; and an `apk add` that needs the network
+# and must say so. Every transcript is copied to the serial line.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.fs { chdir, mkdir_all, read_file }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.strview { StrView }
+import ritzlib.term { Pty }
+
+import lib.hostpty { guest_pty }
+import lib.transcript { Transcript }
+
+const HOME: StrView = "/home/harland"
+const NOTE: StrView = "/home/harland/x"
+const LINUX: StrView = "/bin/linux"
+const PROMPT: StrView = "alpine:~$ "
+# Polls of 20 ms. Unpacking the root under TCG is the slow step.
+const FIRST_POLLS: i64 = 30000
+const POLLS: i64 = 6000
+const CTRL_C: u8 = 3
+const NOT_STARTED: i32 = 125
+
+fn fail(what: StrView) -> i32
+    eprint("\nlinuxinit: {what}\n")
+    1
+
+# A guest started on a fresh pty: its stdin is the pty too when
+# `interactive`, else a pipe with no writer.
+struct Guest
+    pty: Pty
+    child: Child
+
+fn spawn_linux(words: [StrView], interactive: bool) -> Option<Guest>
+    var pty: Pty = match guest_pty()
+        Ok(p) => p
+        Err(_) => return None
+    var cmd: Command = command(LINUX, words)
+    var ends: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return None
+    if interactive
+        cmd.stdin_from(pty.slave_fd())
+    else
+        cmd.stdin_from(@ends.read)
+    cmd.stdout_to(pty.slave_fd())
+    cmd.stderr_to(pty.slave_fd())
+    let child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return None
+    match ends.read.close()
+        Ok(_) => pass
+        Err(_) => return None
+    match ends.write.close()
+        Ok(_) => pass
+        Err(_) => return None
+    match pty.close_slave()
+        Ok(_) => pass
+        Err(_) => return None
+    Some(Guest { pty: pty, child: child })
+
+# The exit code of a one-shot `linux` run, once `want` appeared on its
+# terminal. None when it never did or the child could not be waited for.
+fn one_shot(words: [StrView], want: StrView, polls: i64, seen: @&Transcript) -> Option<i32>
+    var guest: Guest = spawn_linux(words, false)?
+    if not seen.wait_text(guest.pty.master_fd(), want, polls)
+        return None
+    match guest.child.wait()
+        Ok(code) => Some(code)
+        Err(_) => None
+
+# True when the run ended with exit code `want`.
+fn exited_with(code: Option<i32>, want: i32) -> bool
+    match code
+        Some(c) => c == want
+        None => false
+
+fn send(pty: @Pty, text: StrView) -> bool
+    match pty.master_fd().write_all(span_from_strview(text))
+        Ok(_) => true
+        Err(_) => false
+
+fn send_byte(pty: @Pty, b: u8) -> bool
+    var raw: [1]u8 = [b]
+    match pty.master_fd().write_all(@raw)
+        Ok(_) => true
+        Err(_) => false
+
+fn uname() -> i32
+    var seen: Transcript = Transcript.new()
+    var words: [3]StrView = ["linux", "uname", "-a"]
+    if not exited_with(one_shot(@words, "Linux ", FIRST_POLLS, @&seen), 0)
+        return fail("uname")
+    eprint("\nlinuxinit: uname ok\n")
+    0
+
+fn write_note() -> i32
+    var seen: Transcript = Transcript.new()
+    var words: [4]StrView = ["linux", "sh", "-c", "echo hi > ~/x; echo wrote"]
+    if not exited_with(one_shot(@words, "wrote", POLLS, @&seen), 0)
+        return fail("sh -c")
+    let text = match read_file(NOTE)
+        Ok(t) => t
+        Err(_) => return fail("~/x is not on the host")
+    if not text.as_view().eq("hi\n")
+        return fail("~/x does not say hi")
+    eprint("\nlinuxinit: note ok\n")
+    0
+
+# Type `line`, wait for the line `mark` its command prints last, then for
+# the prompt after it, as a person would before typing again: busybox drops
+# what was typed ahead of a line it is still finishing. Every wait is for
+# output, never for time: under TCG a timed wait can run far past its
+# length.
+fn run_line(guest: @Guest, seen: @&Transcript, line: StrView, mark: StrView) -> bool
+    let prompts: i64 = seen.count(PROMPT)
+    if not send(@guest.pty, line)
+        return false
+    let master: @Fd = guest.pty.master_fd()
+    if not seen.wait_line(master, mark, POLLS)
+        return false
+    seen.wait_count(master, PROMPT, prompts + 1, POLLS)
+
+fn shell() -> i32
+    var words: [1]StrView = ["linux"]
+    var guest: Guest = match spawn_linux(@words, true)
+        Some(g) => g
+        None => return fail("spawn shell")
+    var seen: Transcript = Transcript.new()
+    let master: @Fd = guest.pty.master_fd()
+    if not seen.wait_text(master, PROMPT, POLLS)
+        return fail("prompt")
+    if not run_line(@guest, @&seen, "ls /; echo mark-ls\n", "mark-ls") or not seen.has_text("etc")
+        return fail("ls")
+    if not run_line(@guest, @&seen, "uname -m; echo mark-uname\n", "mark-uname") or not seen.has_line("x86_64")
+        return fail("uname -m")
+    if not send(@guest.pty, "sleep 30\n")
+        return fail("type sleep")
+    if not seen.wait_text(master, "sleep 30\n", POLLS)
+        return fail("sleep not echoed")
+    let prompts: i64 = seen.count(PROMPT)
+    if not send_byte(@guest.pty, CTRL_C)
+        return fail("Ctrl-C")
+    if not seen.wait_count(master, PROMPT, prompts + 1, POLLS)
+        return fail("sleep outlived Ctrl-C")
+    if not run_line(@guest, @&seen, "echo status-$?\n", "status-130")
+        return fail("status after Ctrl-C")
+    if not send(@guest.pty, "exit\n")
+        return fail("type exit")
+    match guest.child.wait()
+        Ok(code) =>
+            if code != 0
+                return fail("shell status")
+        Err(_) => return fail("shell wait")
+    eprint("\nlinuxinit: shell ok\n")
+    0
+
+fn fetch_refused() -> i32
+    var seen: Transcript = Transcript.new()
+    var words: [4]StrView = ["linux", "apk", "add", "htop"]
+    if not exited_with(one_shot(@words, "package fetch failed", POLLS, @&seen), NOT_STARTED)
+        return fail("apk add")
+    if not seen.has_text("fix: ")
+        return fail("apk add names no fix")
+    eprint("\nlinuxinit: fetch ok\n")
+    0
+
+pub fn main() -> i32
+    eprint("linuxinit: start\n")
+    match mkdir_all(HOME)
+        Ok(_) => pass
+        Err(_) => return fail("mkdir home")
+    match chdir(HOME)
+        Ok(_) => pass
+        Err(_) => return fail("chdir home")
+    if uname() != 0 or write_note() != 0 or shell() != 0 or fetch_refused() != 0
+        return 1
+    eprint("linuxinit: done\n")
+    0

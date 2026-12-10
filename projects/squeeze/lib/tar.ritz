@@ -1,0 +1,283 @@
+# tar: a reader for ustar archives held in memory.
+#
+# `TarReader.new(bytes)` walks the archive one entry at a time. It reads POSIX
+# ustar headers (the name joined to the 155-byte prefix), GNU long names and
+# long link targets ('L', 'K'), and pax extended headers ('x': `path` and
+# `linkpath`; the global 'g' header is read past). The archive is untrusted:
+# every size and offset a header gives is checked against the bytes that are
+# left before it is used, and every header's checksum is verified.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+# Headers and data are laid out in blocks of this many bytes.
+pub const TAR_BLOCK: i64 = 512
+
+# Where each header field this reader uses sits, and how wide it is.
+const NAME_AT: i64 = 0
+const NAME_LEN: i64 = 100
+const MODE_AT: i64 = 100
+const MODE_LEN: i64 = 8
+const SIZE_AT: i64 = 124
+const SIZE_LEN: i64 = 12
+const CHECKSUM_AT: i64 = 148
+const CHECKSUM_LEN: i64 = 8
+const TYPEFLAG_AT: i64 = 156
+const LINKNAME_AT: i64 = 157
+const LINKNAME_LEN: i64 = 100
+const MAGIC_AT: i64 = 257
+const MAGIC_LEN: i64 = 6
+const PREFIX_AT: i64 = 345
+const PREFIX_LEN: i64 = 155
+
+# Only a POSIX header has a prefix: GNU's "ustar  " keeps other fields there.
+const USTAR_MAGIC: StrView = "ustar\0"
+const PERMISSION_BITS: i64 = 4095       # 07777
+const SIGNED_BYTE_BIAS: i64 = 256
+
+const TYPE_FILE: u8 = '0'
+const TYPE_FILE_OLD: u8 = 0             # pre-POSIX archives leave the flag NUL
+const TYPE_HARD_LINK: u8 = '1'
+const TYPE_SYMLINK: u8 = '2'
+const TYPE_DIR: u8 = '5'
+const TYPE_CONTIGUOUS: u8 = '7'         # a regular file to every reader but one
+const TYPE_GNU_LONG_NAME: u8 = 'L'
+const TYPE_GNU_LONG_LINK: u8 = 'K'
+const TYPE_PAX: u8 = 'x'
+const TYPE_PAX_GLOBAL: u8 = 'g'
+
+# What an entry is.
+pub enum TarKind
+    File
+    HardLink
+    Symlink
+    Dir
+    Other(u8)                   # the typeflag: a device, a fifo or a type not read here
+
+# One member of the archive.
+pub struct TarEntry
+    path: String                # as the archive names it: prefix and name joined, or the long name
+    kind: TarKind
+    link: StrView               # a link's target, a view into the archive; empty for other kinds
+    mode: i64                   # the permission bits
+    data: Span<u8>              # the entry's bytes, a view into the archive
+
+# What is wrong with the archive.
+pub enum TarErrorKind
+    TruncatedHeader             # the archive ends inside a header
+    TruncatedData               # the header's size runs past the end of the archive
+    BadChecksum                 # the header's bytes do not sum to its checksum
+    BadNumber(StrView)          # the named field is not an octal number
+    BadPax                      # a pax extended header's records do not parse
+    LoneZeroBlock               # one zero block followed by more archive
+    MissingEnd                  # the archive stops without its end-of-archive blocks
+    DanglingExtension           # a long name or pax header with no entry after it
+
+# Why the archive did not read, and the offset of the block where it went wrong.
+pub struct TarError
+    kind: TarErrorKind
+    at: i64
+
+impl TarError
+    # What went wrong, in a few words, for a caller that prints it.
+    pub fn describe(self: @TarError) -> String
+        var out: String = string_new()
+        match self.kind
+            TruncatedHeader => format_into(@&out, "archive ends inside the header at {self.at}")
+            TruncatedData => format_into(@&out, "the entry at {self.at} runs past the end")
+            BadChecksum => format_into(@&out, "bad header checksum at {self.at}")
+            BadNumber(field) => format_into(@&out, "the {field} field at {self.at} is not octal")
+            BadPax => format_into(@&out, "malformed pax header at {self.at}")
+            LoneZeroBlock => format_into(@&out, "a lone zero block at {self.at}")
+            MissingEnd => format_into(@&out, "no end-of-archive blocks at {self.at}")
+            DanglingExtension => format_into(@&out, "an extended header at {self.at} has no entry")
+        out
+
+# Walks an archive. Entries view `bytes`, which must outlive them.
+pub struct TarReader
+    bytes: Span<u8>             # the whole archive
+    at: i64                     # the next header's offset
+    done: bool
+    long_path: Option<StrView>  # a pending 'L' or pax `path`, a view into `bytes`
+    long_link: Option<StrView>  # a pending 'K' or pax `linkpath`
+    pending_at: i64             # the header that left them pending
+
+impl TarReader
+    pub fn new(bytes: [u8]) -> TarReader
+        TarReader { bytes: bytes, at: 0, done: false, long_path: None, long_link: None, pending_at: 0 }
+
+    # The next entry, or None after the end-of-archive blocks: two zero
+    # blocks, or one that ends the bytes. Bytes after them are not read.
+    pub fn next(self: @&TarReader) -> Result<Option<TarEntry>, TarError>
+        loop
+            if self.done
+                return Ok(None)
+            let at: i64 = self.at
+            let header: [u8] = self.header_at(at)?
+            if is_zero_block(header)
+                self.finish(at)?
+                return Ok(None)
+            if not checksum_matches(header)
+                return Err(TarError { kind: TarErrorKind.BadChecksum, at: at })
+            let size: i64 = number_field(header, SIZE_AT, SIZE_LEN, "size", at)?
+            let data_at: i64 = at + TAR_BLOCK
+            if size > self.bytes.len - data_at
+                return Err(TarError { kind: TarErrorKind.TruncatedData, at: at })
+            let data: [u8] = self.bytes.slice(data_at, data_at + size)
+            let padded: i64 = (size + TAR_BLOCK - 1) / TAR_BLOCK * TAR_BLOCK
+            # Padding the archive leaves off its last entry shows as MissingEnd.
+            self.at = if padded > self.bytes.len - data_at then self.bytes.len else data_at + padded
+            let flag: u8 = header[TYPEFLAG_AT]
+            match flag
+                TYPE_GNU_LONG_NAME =>
+                    self.long_path = Some(text_until_nul(data))
+                    self.pending_at = at
+                TYPE_GNU_LONG_LINK =>
+                    self.long_link = Some(text_until_nul(data))
+                    self.pending_at = at
+                TYPE_PAX =>
+                    self.read_pax(data, at)?
+                    self.pending_at = at
+                TYPE_PAX_GLOBAL => pass
+                _ =>
+                    let mode: i64 = number_field(header, MODE_AT, MODE_LEN, "mode", at)?
+                    return Ok(Some(self.entry(header, flag, mode, data)))
+
+    # The 512 bytes at `at`, or why there are not 512 there.
+    fn header_at(self: @TarReader, at: i64) -> Result<[u8], TarError>
+        let left: i64 = self.bytes.len - at
+        if left == 0
+            return Err(TarError { kind: TarErrorKind.MissingEnd, at: at })
+        if left < TAR_BLOCK
+            return Err(TarError { kind: TarErrorKind.TruncatedHeader, at: at })
+        Ok(self.bytes.slice(at, at + TAR_BLOCK))
+
+    # The zero block at `at` ends the archive if another follows it or the bytes end.
+    fn finish(self: @&TarReader, at: i64) -> Result<(), TarError>
+        let next: i64 = at + TAR_BLOCK
+        if next < self.bytes.len
+            let second: [u8] = self.header_at(next)?
+            if not is_zero_block(second)
+                return Err(TarError { kind: TarErrorKind.LoneZeroBlock, at: at })
+        if self.long_path.is_some() or self.long_link.is_some()
+            return Err(TarError { kind: TarErrorKind.DanglingExtension, at: self.pending_at })
+        self.done = true
+        Ok(())
+
+    # The entry a plain header describes, with any pending long names applied.
+    fn entry(self: @&TarReader, header: [u8], flag: u8, mode: i64, data: [u8]) -> TarEntry
+        let path: String = match self.long_path
+            Some(long) => string_from(long)
+            None => header_path(header)
+        let link: StrView = match self.long_link
+            Some(long) => long
+            None => field_text(header, LINKNAME_AT, LINKNAME_LEN)
+        self.long_path = None
+        self.long_link = None
+        let kind: TarKind = kind_of(flag)
+        let target: StrView = match kind
+            HardLink | Symlink => link
+            _ => ""
+        TarEntry { path: path, kind: kind, link: target, mode: mode & PERMISSION_BITS, data: data }
+
+    # Take `path` and `linkpath` from a pax header's records, each
+    # "<length> <key>=<value>\n" with <length> counting the whole record.
+    fn read_pax(self: @&TarReader, data: [u8], at: i64) -> Result<(), TarError>
+        let bad = TarError { kind: TarErrorKind.BadPax, at: at }
+        var rest: StrView = strview_from_bytes(data)
+        while rest.len > 0
+            let digits = rest.split_digits()
+            let len: i64 = match digits.before.parse_i64()
+                Some(n) => n
+                None => return Err(bad)
+            # The shortest record is "<length> k=\n".
+            if len < digits.before.len + 3 or len > rest.len
+                return Err(bad)
+            if rest.get(digits.before.len) != ' ' or rest.get(len - 1) != '\n'
+                return Err(bad)
+            let body: StrView = rest.slice(digits.before.len + 1, len - 1)
+            let pair = match body.split_once('=')
+                Some(p) => p
+                None => return Err(bad)
+            match pair.before
+                "path" => self.long_path = Some(pair.after)
+                "linkpath" => self.long_link = Some(pair.after)
+                _ => pass
+            rest = rest.skip(len)
+        Ok(())
+
+fn kind_of(flag: u8) -> TarKind
+    match flag
+        TYPE_FILE | TYPE_FILE_OLD | TYPE_CONTIGUOUS => TarKind.File
+        TYPE_HARD_LINK => TarKind.HardLink
+        TYPE_SYMLINK => TarKind.Symlink
+        TYPE_DIR => TarKind.Dir
+        _ => TarKind.Other(flag)
+
+# The header's name, joined to its prefix when it is a POSIX header with one.
+fn header_path(header: [u8]) -> String
+    let name: StrView = field_text(header, NAME_AT, NAME_LEN)
+    let magic: StrView = strview_from_bytes(header.slice(MAGIC_AT, MAGIC_AT + MAGIC_LEN))
+    let prefix: StrView = field_text(header, PREFIX_AT, PREFIX_LEN)
+    if not magic.eq(USTAR_MAGIC) or prefix.is_empty()
+        return string_from(name)
+    var path: String = string_new()
+    format_into(@&path, "{prefix}/{name}")
+    path
+
+# The text of a NUL-padded field of `header`.
+fn field_text(header: [u8], at: i64, width: i64) -> StrView
+    text_until_nul(header.slice(at, at + width))
+
+fn text_until_nul(bytes: [u8]) -> StrView
+    let text: StrView = strview_from_bytes(bytes)
+    text.take(text.find_byte(0))
+
+# An octal header field: optional leading spaces, at least one octal digit,
+# then only NULs and spaces. At most 12 digits, so it cannot overflow.
+fn number_field(header: [u8], at: i64, width: i64, name: StrView, header_at: i64) -> Result<i64, TarError>
+    match parse_octal(strview_from_bytes(header.slice(at, at + width)))
+        Some(n) => Ok(n)
+        None => Err(TarError { kind: TarErrorKind.BadNumber(name), at: header_at })
+
+fn parse_octal(field: StrView) -> Option<i64>
+    var i: i64 = 0
+    while i < field.len and field.get(i) == ' '
+        i += 1
+    let first_digit: i64 = i
+    var n: i64 = 0
+    while i < field.len and field.get(i) >= '0' and field.get(i) <= '7'
+        n = n * 8 + ((field.get(i) - '0') as i64)
+        i += 1
+    if i == first_digit
+        return None
+    while i < field.len
+        let c: u8 = field.get(i)
+        if c != ' ' and c != 0
+            return None
+        i += 1
+    Some(n)
+
+fn is_zero_block(block: [u8]) -> bool
+    for b in block
+        if b != 0
+            return false
+    true
+
+# The header's bytes summed with the checksum field read as spaces, as
+# unsigned bytes (POSIX) or signed ones (some old writers), against the field.
+fn checksum_matches(header: [u8]) -> bool
+    let want: i64 = match parse_octal(strview_from_bytes(header.slice(CHECKSUM_AT, CHECKSUM_AT + CHECKSUM_LEN)))
+        Some(n) => n
+        None => return false
+    var unsigned_sum: i64 = 0
+    var signed_sum: i64 = 0
+    for i in 0..TAR_BLOCK
+        var b: i64 = header[i] as i64
+        if i >= CHECKSUM_AT and i < CHECKSUM_AT + CHECKSUM_LEN
+            b = ' ' as i64
+        unsigned_sum += b
+        signed_sum += if b >= 128 then b - SIGNED_BYTE_BIAS else b
+    want == unsigned_sum or want == signed_sum
