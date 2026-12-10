@@ -888,6 +888,20 @@ check 'grep -qx EXIT=0 "$l28"' "RZ_GATE_DSTATE_MAX=0 turns the check off"
 out="$(RZ_GATE_DSTATE_MAX=ten RZ_GATE_CMD='exit 0' gate "$W" t28 2>&1)"; rc=$?
 check '[[ $rc -eq 2 && "$out" == *RZ_GATE_DSTATE_MAX* ]]' "a non-number RZ_GATE_DSTATE_MAX is refused"
 
+# 29. A gate leaves no per-tree compile cache behind (AGAST #6087).  The
+# command stands in for the compilers: a sig for a source of its checkout and
+# of its TMPDIR in two namespaces.  A mirror of another tree survives.
+V29="$T/v29"; git init -q "$V29"; mkdir -p "$V29/projects/ritz"
+cp "$HERE/../../../projects/ritz/cas.py" "$V29/projects/ritz/cas.py"
+git -C "$V29" add -A; git -C "$V29" commit -qm cas
+C29="$T/xdg29/ritz"; mkdir -p "$C29/ritz0$T/other/src"; touch "$C29/ritz0$T/other/src/b.ritz.sig"
+l29="$(XDG_CACHE_HOME="$T/xdg29" RITZ_CACHE_DIR= RZ_GATE_CMD='for ns in ritz0 ritz1; do for d in "$(pwd -P)" "$(realpath "$TMPDIR")"; do mkdir -p "$XDG_CACHE_HOME/ritz/$ns$d/src" && touch "$XDG_CACHE_HOME/ritz/$ns$d/src/a.ritz.sig"; done; done; ls "$XDG_CACHE_HOME"/ritz/ritz1"$(pwd -P)"/src > "$RZ_TEST_ORDER.sigs"' gate "$V29" t29)"
+check 'grep -qx EXIT=0 "$l29"' "the cache-writing gate passes"
+check '[[ "$(cat "$RZ_TEST_ORDER.sigs")" == a.ritz.sig ]]' "the gate's command wrote its sigs"
+check '[[ -z "$(find "$C29" -name a.ritz.sig)" ]]' "no sig of the gate's checkout or TMPDIR is left (got: $(find "$C29" -name a.ritz.sig | head -2))"
+check '[[ -z "$(find "$C29" -path "*ritz-gate-t29*")" ]]' "no mirror directory of the gate's tree is left"
+check '[[ -f "$C29/ritz0$T/other/src/b.ritz.sig" ]]' "another tree's sig survives the gate"
+
 echo
 [[ $fails -eq 0 ]] && { echo "all passed"; exit 0; }
 echo "$fails failed"; exit 1

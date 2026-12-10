@@ -1259,7 +1259,12 @@ def _job_checkouts(selected: list[str]) -> tuple[dict[str, Path], Path | None]:
 
 
 def _remove_checkouts(trees: dict[str, Path], scratch: Path | None) -> None:
-    """Drop the per-job worktrees and their scratch dir (AGAST #5057)."""
+    """Drop the per-job worktrees and their scratch dir (AGAST #5057), and
+    the compile caches the compilers keyed by their paths (AGAST #6087)."""
+    if scratch is not None:
+        removed, freed = _cas_module().forget_tree(scratch)
+        print(f"[ritz-cas] forget-tree {scratch}: removed {removed} files, "
+              f"freed {freed} bytes", flush=True)
     for tree in trees.values():
         subprocess.run(["git", "-C", str(REPO_ROOT), "worktree", "remove",
                         "--force", str(tree)], capture_output=True)

@@ -47,7 +47,7 @@ objects (build.cas_object), and ritz1/Makefile's ritzlib objects through
 `cas.py get-or-build SRC OUT.o`. All share build.cas_module_key, so one
 compile of a module serves all of them, in every worktree.
 
-Size: `rz cache gc` (`cas.py gc`) does two passes (AGAST #4421):
+Size: `rz cache gc` (`cas.py gc`) does three passes (AGAST #4421, #6087):
 
 * trims least-recently-used objects to $RITZ_CACHE_MAX_BYTES (default
   DEFAULT_GC_BYTES); every ci_local gate ends with that trim. `--max-bytes`
@@ -59,6 +59,13 @@ Size: `rz cache gc` (`cas.py gc`) does two passes (AGAST #4421):
   working set: it is skipped and every skip is logged. Biggest win first.
   That is where the space actually goes: 7.5 G of stale clones on chungus
   against 75 M of `<compiler>/tmp` (AGAST #4421).
+* evicts the compilers' sig mirrors of deleted trees (AGAST #6087): a
+  `<compiler>/<path>` whose `/<path>` is no longer a directory, older than
+  GC_ORPHAN_GRACE_SECONDS, never under a per-unit mount (/tmp, /run). A
+  gate's teardown drops its own trees' mirrors first (`forget-tree`); this
+  catches a run killed before it. Bangerang filled its disk with ~20 G of
+  them while the age pass kept the whole of `ritz-lang/gate-logs`, which
+  every gate touches.
 
 Stats: `RITZ_CAS_STATS=1` prints hits/misses/bytes for the process to stderr
 at exit, and apart from them ritz0's module-interface hits/misses (a miss is
@@ -80,6 +87,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -103,6 +111,14 @@ DEFAULT_GC_BYTES = 4 * 1024 ** 3
 # goes; anything younger may belong to a live gate and is left alone
 # (AGAST #4421, the `-mtime +1` pass that reclaimed 7.5 G on chungus).
 GC_MAX_AGE_SECONDS = 24 * 60 * 60
+# A sig mirror whose source directory is gone is evicted once it is older
+# than this (AGAST #6087). The grace covers a tree created between gc's
+# existence check and its eviction.
+GC_ORPHAN_GRACE_SECONDS = 60 * 60
+# Top-level directories a unit may see privately (room and gate units run
+# PrivateTmp=yes): gc cannot tell a path there is gone, so their mirrors are
+# left to the age pass.
+PRIVATE_MOUNT_ROOTS = frozenset({"tmp", "run", "var", "dev", "proc", "sys"})
 # ArtifactStore.fetch: hits lost to a concurrent gc before giving up. Each
 # retry after the first rebuilds under the key's lock, so 2 is the norm.
 _FETCH_ATTEMPTS = 5
@@ -832,6 +848,9 @@ class ArtifactStore:
         `max_bytes`; it never removes everything just because it can, only
         the oldest files beyond the cap.
 
+        Orphan pass (AGAST #6087): sig mirrors of deleted trees; see
+        `orphan_mirrors`.
+
         Age pass (AGAST #4421): sandbox repo copies under
         `<cache>/<compiler>/home/**/ritz-lang/*` (and `<cache>/home/**/...`)
         and entries in `<compiler>/tmp` older than `max_age_seconds` are
@@ -839,8 +858,41 @@ class ArtifactStore:
         set: it is skipped, never touched, and `log` receives the reason.
         """
         removed, freed = self._gc_objects(max_bytes)
+        r, f = self._gc_orphan_mirrors(log=log)
+        removed, freed = removed + r, freed + f
         r, f = self._gc_stale_workdirs(max_age_seconds=max_age_seconds, log=log)
         return removed + r, freed + f
+
+    def _gc_orphan_mirrors(self, *, log: Callable[[str], None] | None) -> tuple:
+        """Evict sig mirrors whose source directory no longer exists and
+        that are older than GC_ORPHAN_GRACE_SECONDS; see `orphan_mirrors`.
+
+        Only the host's store does: the sig root comes from the environment,
+        so a private store (a test's) has no mirrors of its own."""
+        if os.path.realpath(self.root) != os.path.realpath(default_root()):
+            return 0, 0
+        now = time.time()
+        removed = freed = 0
+        for p in orphan_mirrors(exclude=self.root):
+            try:
+                age = now - p.lstat().st_mtime
+            except OSError:
+                continue
+            if age <= GC_ORPHAN_GRACE_SECONDS:
+                _emit(log, f"[ritz-cas] gc: skip orphan mirror {p}: "
+                          f"{_fmt_age(age)} old, inside the "
+                          f"{_fmt_age(GC_ORPHAN_GRACE_SECONDS)} grace")
+                continue
+            files, size = _tree_usage(p)
+            shutil.rmtree(p, ignore_errors=True)
+            if p.exists():
+                _emit(log, f"[ritz-cas] gc: skip orphan mirror {p}: not removable")
+                continue
+            removed += files
+            freed += size
+            _emit(log, f"[ritz-cas] gc: evict orphan mirror {p} "
+                      f"({size} bytes, {files} files)")
+        return removed, freed
 
     def _gc_objects(self, max_bytes: int) -> tuple:
         """The CAS-only pass: LRU trim of `objects/` to `max_bytes`."""
@@ -1013,6 +1065,118 @@ def _tree_usage(path: Path) -> tuple:
     return files, total
 
 
+# ============================================================================
+# Sig mirrors (AGAST #6087)
+# ============================================================================
+#
+# ritz0 and ritz1 keep one sig per source at
+# `<sig root>/<compiler>/<realpath of source>.sig` (ritz0/emitter/fn_cache.py,
+# ritz1/src/fn_cache.ritz), so every tree that is compiled leaves a mirror of
+# itself in every compiler's namespace, and a deleted tree's mirror is dead
+# weight. Teardowns drop theirs with `forget_tree`; gc evicts the rest.
+
+def sig_root() -> Path:
+    """The compilers' sig root: the chain of fn_cache.sig_cache_root."""
+    explicit = os.environ.get("RITZ_CACHE_DIR")
+    if explicit:
+        return Path(explicit)
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        return Path(xdg) / "ritz"
+    home = os.environ.get("HOME")
+    if home:
+        return Path(home) / ".cache" / "ritz"
+    return Path("/tmp/ritz-cache")
+
+
+def _namespaces(exclude: Path | None) -> list[Path]:
+    """The compiler namespaces under the sig root (ritz0, ritz1, a renamed
+    ritz1 binary's), minus the artifact store when it lives there."""
+    root = sig_root()
+    skip = Path(os.path.realpath(exclude)) if exclude is not None else None
+    # $RITZ_CACHE_DIR is both roots: the store's own directories sit beside
+    # the namespaces.
+    own = {"objects", "meta"} if skip == Path(os.path.realpath(root)) else set()
+    try:
+        children = sorted(root.iterdir())
+    except OSError:
+        return []
+    return [c for c in children
+            if c.is_dir() and not c.is_symlink() and c.name not in own
+            and Path(os.path.realpath(c)) != skip]
+
+
+def _source_dir_gone(real: Path) -> bool:
+    """True when `real` is certainly not a directory; an unreadable path
+    (EACCES) is not proof of anything."""
+    try:
+        return not stat.S_ISDIR(os.stat(real).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+
+
+def orphan_mirrors(exclude: Path | None = None) -> Iterable[Path]:
+    """Mirror directories whose source directory is gone, outermost only.
+
+    Only mirrors of a real, shared top-level directory are walked: a
+    `<compiler>/<top>` with no `/<top>` (exe-id, the store's objects) is not
+    a mirror, and one under PRIVATE_MOUNT_ROOTS may be another unit's live
+    path. The walk descends only where the source still exists.
+    """
+    for ns in _namespaces(exclude if exclude is not None else default_root()):
+        try:
+            tops = sorted(ns.iterdir())
+        except OSError:
+            continue
+        for top in tops:
+            if (top.name in PRIVATE_MOUNT_ROOTS or top.is_symlink()
+                    or not top.is_dir() or _source_dir_gone(Path("/") / top.name)):
+                continue
+            stack = [top]
+            while stack:
+                d = stack.pop()
+                try:
+                    kids = sorted(k for k in d.iterdir()
+                                  if k.is_dir() and not k.is_symlink())
+                except OSError:
+                    continue
+                for k in kids:
+                    if _source_dir_gone(Path("/") / k.relative_to(ns)):
+                        yield k
+                    else:
+                        stack.append(k)
+
+
+def forget_tree(tree: Path, *, log: Callable[[str], None] | None = None) -> tuple:
+    """Remove `tree`'s mirror from every compiler namespace: the teardown of
+    a gate tree or checkout. Works before or after the tree is deleted.
+
+    Returns (files removed, bytes freed). Refuses a relative path, `/` and a
+    top-level directory, whose mirror is every tree's.
+    """
+    if not Path(tree).is_absolute():
+        raise ValueError(f"forget_tree: {tree} is not an absolute path")
+    rel = Path(os.path.realpath(tree)).relative_to("/")
+    if len(rel.parts) < 2:
+        raise ValueError(f"forget_tree: refusing {tree}: it holds every tree's mirror")
+    removed = freed = 0
+    for ns in _namespaces(default_root()):
+        m = ns / rel
+        if m.is_symlink() or not m.is_dir():
+            continue
+        files, size = _tree_usage(m)
+        shutil.rmtree(m, ignore_errors=True)
+        if m.exists():
+            _emit(log, f"[ritz-cas] forget-tree: cannot remove {m}")
+            continue
+        removed += files
+        freed += size
+        _emit(log, f"[ritz-cas] forget-tree: removed {m} ({size} bytes, {files} files)")
+    return removed, freed
+
+
 def _fmt_age(seconds: float) -> str:
     if seconds >= 86400:
         return f"{seconds / 86400:.1f}d"
@@ -1117,7 +1281,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.add_parser("path", help="print the store directory")
     g = sub.add_parser(
         "gc", help="trim the store to a cap and evict stale sandbox working sets",
-        description="Two passes: LRU-trim objects to --max-bytes, then evict "
+        description="Three passes: LRU-trim objects to --max-bytes, evict the "
+                    "compilers' sig mirrors of deleted trees, then evict "
                     "sandbox repo copies and <compiler>/tmp entries older than "
                     f"{GC_MAX_AGE_SECONDS // 86400} day(s), biggest first. A "
                     "recent mtime means a live gate: it is skipped, never touched.")
@@ -1129,6 +1294,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     b.add_argument("src")
     b.add_argument("out")
     b.add_argument("--project-root", default=str(Path(__file__).resolve().parent))
+    f = sub.add_parser(
+        "forget-tree", help="drop a tree's sig mirrors from every compiler's namespace",
+        description="Remove <sig root>/<compiler>/<realpath of TREE> for every "
+                    "compiler: what a deleted gate tree or checkout leaves behind.")
+    f.add_argument("trees", nargs="+", metavar="TREE")
     s = sub.add_parser("summary", help="aggregate a RITZ_CAS_STATS_LOG file")
     s.add_argument("log")
     args = ap.parse_args(argv)
@@ -1139,6 +1309,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         cap = args.max_bytes if args.max_bytes is not None else default_max_bytes()
         removed, freed = store.gc(cap, log=print)
         print(f"removed {removed} files, freed {freed} bytes from {store.root}")
+    elif args.cmd == "forget-tree":
+        removed = freed = 0
+        for tree in args.trees:
+            r, f = forget_tree(Path(tree).absolute())
+            removed, freed = removed + r, freed + f
+        print(f"forgot {len(args.trees)} tree(s): removed {removed} files, "
+              f"freed {freed} bytes from {sig_root()}")
     elif args.cmd == "get-or-build":
         return get_or_build(Path(args.src), Path(args.out), Path(args.project_root))
     elif args.cmd == "summary":

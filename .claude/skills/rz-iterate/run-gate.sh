@@ -746,7 +746,19 @@ ahead() {
 }
 # The gate's own checkout of RZ_SHA (AGAST #3559; see the header).  untree
 # also clears one a killed run left behind: same unit, same path.
+#
+# The compilers keep a sig per source under ~/.cache/ritz/<compiler>/<its
+# path>, so a deleted tree's caches stay behind unless they go with it
+# (AGAST #6087: ~20 GB on bangerang).  The tree's own cas.py drops them,
+# while it still exists; a checkout that predates forget-tree has none, and
+# `cas.py gc` evicts what a killed run leaves.  Output goes to the journal:
+# the log ends with the verdict.
 untree() {
+    if [ -f "$RZ_TREE/projects/ritz/cas.py" ] \
+        && grep -q '"forget-tree"' "$RZ_TREE/projects/ritz/cas.py"; then
+        python3 "$RZ_TREE/projects/ritz/cas.py" forget-tree "$RZ_TREE" "$RZ_TMPDIR" >&2 \
+            || echo "warning: forget-tree $RZ_TREE failed; cas.py gc will evict it" >&2
+    fi
     git worktree remove --force "$RZ_TREE" >/dev/null 2>&1
     rm -rf "$RZ_TREE"
     git worktree prune
