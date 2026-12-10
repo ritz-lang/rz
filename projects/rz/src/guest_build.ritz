@@ -5,9 +5,15 @@
 # runtime's start object and PIE linker script in /lib, and ritzlib's sources
 # under /share. A [[bin]] is linked from one object per module: each file of
 # its entry module's import closure (src.imports) is compiled to a .ll
-# (`ritzlib.x` against `-I /share`) and assembled by rllvm, and rld links the
-# objects with the start object. A [[lib]] compiles each of its modules to
-# an object, then src.archive writes them into `lib<name>.a`.
+# and assembled by rllvm, and rld links the objects with the start object. A
+# [[lib]] compiles each of its modules to an object, then src.archive writes
+# them into `lib<name>.a`. A [[bin]] for another system is skipped.
+#
+# The compiler resolves imports as the host's build has it do: one `--dep`
+# per source root of each of the package's import namespaces (src.deps), and
+# an `-I` search path of the ritz path (/share, for `ritzlib.x`), then the
+# parent of each namespace named after its directory, where ritz1's
+# `<root>/<pkg>/{lib,src}` probe finds the workspace's other packages.
 #
 # The plan is data (plan_build), so a host test pins every argv. Each step
 # names the file it writes, the files it reads and the steps that make them:
@@ -35,15 +41,18 @@ import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import lib.cache { ArtifactStore, file_sha256 }
+import lib.manifest { Manifest }
 import lib.manifest_sources { discover_sources, resolve_entry_point }
 import lib.manifest_types { Bin, Lib, OnlyFor, Package, span_at, string_at }
 import lib.object_cache { ObjectCache }
 import src.archive { ArchiveError, write_archive }
 import src.guest_progress { Progress }
-import src.imports { ImportGraph }
+import src.deps { Dependencies, DepsError, import_namespaces }
+import src.imports { ImportGraph, ImportSearch }
 
 const GUEST_TRIPLE: StrView = "x86_64-unknown-none"
-const GUEST_OS: StrView = "harland"
+# The system every program the guest builds runs on.
+pub const GUEST_OS: StrView = "harland"
 const ARCHIVE_SUFFIX: StrView = ".a"
 
 # Where the tools and the link inputs a guest build runs are.
@@ -103,12 +112,19 @@ pub struct Plan
     programs: Vec<String>   # each [[bin]]'s linked program, in manifest order
     archives: Vec<Archive>  # each [[lib]]'s archive, written after the steps
     modules: Vec<ModuleSteps>
+    skipped: Vec<SkippedBin>    # each [[bin]] for another system, not planned
 
-# Why a package has no guest build. Each variant views the package's text.
+# A [[bin]] the guest does not build: it is for another system.
+pub struct SkippedBin
+    name: String
+    target_os: String
+
+# Why a package has no guest build. A view is into the package's text.
 pub enum PlanError
     NoTargets               # neither a [[bin]] nor a [[lib]]
     NoEntry(StrView)        # the [[bin]] whose entry names no source file
-    NotForHarland(StrView)  # the [[bin]] built for another system
+    NoneForHarland          # every [[bin]] is for another system, and no [[lib]]
+    Dependencies(DepsError) # the [dependencies] do not resolve
 
 impl PlanError
     # The failure as one line the caller prints.
@@ -119,9 +135,12 @@ impl PlanError
                 format_into(@&out, "the package has no [[bin]] or [[lib]] to build")
             NoEntry(name) =>
                 format_into(@&out, "[[bin]] {name}: its entry names no source file")
-            NotForHarland(name) =>
-                format_into(@&out, "[[bin]] {name} is not built for Harland")
+            NoneForHarland =>
+                out.push_str("the package has no [[bin]] or [[lib]] for Harland")
                 out.push_str(" (target_os = \"harland\")")
+            Dependencies(e) =>
+                out.push_str("[dependencies]: ")
+                out.push_str(e.message().as_view())
                 pass
         out
 
@@ -151,8 +170,10 @@ impl RunError
                 format_into(@&out, "cannot write {path}: {error.message().as_view()}")
         out
 
-# The steps that build `pkg` (loaded from its directory) with `tools`.
-pub fn plan_build(pkg: @Package, tools: @Toolchain) -> Result<Plan, PlanError>
+# The steps that build the package `manifest` describes (loaded from its
+# directory) with `tools`.
+pub fn plan_build(manifest: @Manifest, tools: @Toolchain) -> Result<Plan, PlanError>
+    let pkg: @Package = manifest.package()
     let bins: Span<Bin> = pkg.bins()
     let libs: Span<Lib> = pkg.libs()
     if bins.len == 0 and libs.len == 0
@@ -164,22 +185,32 @@ pub fn plan_build(pkg: @Package, tools: @Toolchain) -> Result<Plan, PlanError>
         programs: vec_new<String>(),
         archives: vec_new<Archive>(),
         modules: vec_new<ModuleSteps>(),
+        skipped: vec_new<SkippedBin>(),
     }
-    var graph: ImportGraph = ImportGraph.new(tools.ritz_path.as_view())
+    let namespaces: Dependencies = match import_namespaces(manifest.document(), pkg.dir())
+        Ok(found) => found
+        Err(e) => return Err(PlanError.Dependencies(e))
+    let search: ImportSearch = ImportSearch.for_package(@namespaces, tools.ritz_path.as_view())
+    var graph: ImportGraph = ImportGraph.with_search(search)
     for i in 0..bins.len
         plan_bin(@&plan, @&graph, span_at<Bin>(@bins, i), pkg.dir(), tools)?
+    if plan.programs.len == 0 and libs.len == 0
+        return Err(PlanError.NoneForHarland)
     for i in 0..libs.len
         plan_lib(@&plan, @&graph, span_at<Lib>(@libs, i), pkg.dir(), tools)
     Ok(plan)
 
 # Compile and assemble each module of one [[bin]]'s import closure, then
 # link the objects. A module another target already planned is not planned
-# twice.
+# twice. A [[bin]] for another system is only recorded in `plan.skipped`.
 fn plan_bin(plan: @&Plan, graph: @&ImportGraph, bin: @Bin, pkg_dir: StrView,
             tools: @Toolchain) -> Result<(), PlanError>
     let name: StrView = bin.name()
     if not bin.target_os().eq(GUEST_OS)
-        return Err(PlanError.NotForHarland(name))
+        plan.skipped.push(SkippedBin {
+            name: string_from(name), target_os: string_from(bin.target_os()),
+        })
+        return Ok(())
     let source: String = match bin_source(bin, pkg_dir)
         Some(path) => path
         None => return Err(PlanError.NoEntry(name))
@@ -187,7 +218,7 @@ fn plan_bin(plan: @&Plan, graph: @&ImportGraph, bin: @Bin, pkg_dir: StrView,
     var objects: Vec<String> = vec_new<String>()
     for i in 0..modules.len
         let module: StrView = modules[i].as_view()
-        let stem: String = object_stem(module, pkg_dir, tools.ritz_path.as_view())
+        let stem: String = object_stem(module, pkg_dir, @graph.search)
         objects.push(plan_module(plan, graph, module, stem.as_view(), tools))
 
     let program: String = out_path(plan, name, "")
@@ -229,7 +260,7 @@ fn plan_lib(plan: @&Plan, graph: @&ImportGraph, lib: @Lib, pkg_dir: StrView, too
         let source: StrView = files[i].as_view()
         if excluded_for_os(lib, source, pkg_dir)
             continue
-        let stem: String = object_stem(source, pkg_dir, tools.ritz_path.as_view())
+        let stem: String = object_stem(source, pkg_dir, @graph.search)
         objects.push(plan_module(plan, graph, source, stem.as_view(), tools))
     var name: String = string_from("lib")
     name.push_str(lib.name())
@@ -261,7 +292,7 @@ fn plan_module(plan: @&Plan, graph: @&ImportGraph, source: StrView, stem: StrVie
     let obj: String = out_path(plan, stem, ".o")
     if plan.step_making(obj.as_view()).is_none()
         let closure: Vec<String> = graph.closure(source)
-        plan.steps.push(compile_step(source, @closure, ll.as_view(), stem, tools))
+        plan.steps.push(compile_step(source, @closure, ll.as_view(), stem, @graph.search, tools))
         let compile: i64 = plan.steps.len - 1
         plan.steps.push(assemble_step(ll.as_view(), obj.as_view(), stem, compile, tools))
         plan.modules.push(ModuleSteps {
@@ -285,16 +316,19 @@ pub fn guest_object_cache(tools: @Toolchain, store: ArtifactStore) -> Option<Obj
     Some(ObjectCache.new(store, path_basename(tools.compiler.as_view()), compiler.as_view(),
                          GUEST_TRIPLE, producer.as_view(), @flags))
 
-# An object's name: the module's path below the package or the ritz path,
-# `src/a/b.ritz` -> `src.a.b`, `ritzlib/fmt.ritz` -> `ritzlib.fmt`, so two
-# modules never share one.
-fn object_stem(source: StrView, pkg_dir: StrView, ritz_path: StrView) -> String
+# An object's name: the module's path below the package or the first search
+# root that holds it, `src/a/b.ritz` -> `src.a.b`, `ritzlib/fmt.ritz` ->
+# `ritzlib.fmt`, `prism/src/gop.ritz` -> `prism.src.gop`, so two modules
+# never share one.
+fn object_stem(source: StrView, pkg_dir: StrView, search: @ImportSearch) -> String
     match below(source, pkg_dir)
         Some(rel) => return module_stem(rel)
         None => pass
-    match below(source, ritz_path)
-        Some(rel) => module_stem(rel)
-        None => module_stem(path_basename(source))
+    for i in 0..search.roots.len
+        match below(source, search.roots[i].as_view())
+            Some(rel) => return module_stem(rel)
+            None => pass
+    module_stem(path_basename(source))
 
 # `path` relative to `dir`, when it lies below it.
 fn below(path: StrView, dir: StrView) -> Option<StrView>
@@ -317,7 +351,7 @@ fn bin_source(bin: @Bin, pkg_dir: StrView) -> Option<String>
 
 # Compile `source`, which reads each file of `closure`, to `ll`.
 fn compile_step(source: StrView, closure: @Vec<String>, ll: StrView, stem: StrView,
-                tools: @Toolchain) -> Step
+                search: @ImportSearch, tools: @Toolchain) -> Step
     var argv: Vec<String> = vec_new<String>()
     argv.push(string_from(tools.compiler.as_view()))
     argv.push(string_from(source))
@@ -328,7 +362,11 @@ fn compile_step(source: StrView, closure: @Vec<String>, ll: StrView, stem: StrVi
     argv.push(string_from("--target-os"))
     argv.push(string_from(GUEST_OS))
     argv.push(string_from("-I"))
-    argv.push(string_from(tools.ritz_path.as_view()))
+    argv.push(search.include_path())
+    let deps: Vec<String> = search.dependency_arguments()
+    for i in 0..deps.len
+        argv.push(string_from("--dep"))
+        argv.push(string_from(deps[i].as_view()))
     var inputs: Vec<String> = vec_new<String>()
     inputs.push(string_from(tools.compiler.as_view()))
     for i in 0..closure.len

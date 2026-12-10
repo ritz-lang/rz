@@ -23,8 +23,8 @@ import lib.manifest { manifest_load }
 import lib.manifest_types { string_at }
 import lib.object_cache { ObjectCache }
 import src.guest_build {
-    Archive, ModuleSteps, Plan, RunError, RunReport, Step, Toolchain, guest_object_cache,
-    harland_toolchain, image_toolchain, plan_build, run_program
+    Archive, ModuleSteps, Plan, RunError, RunReport, SkippedBin, Step, Toolchain,
+    guest_object_cache, harland_toolchain, image_toolchain, plan_build, run_program
 }
 import src.guest_progress { Progress, Stamps }
 import src.new { Host, Kind, Layout, NewRequest }
@@ -66,7 +66,7 @@ fn planned(dir: StrView, tools: @Toolchain) -> Vec<String>
     var lines: Vec<String> = vec_new<String>()
     match manifest_load(dir)
         Ok(m) =>
-            match plan_build(m.package(), tools)
+            match plan_build(@m, tools)
                 Ok(plan) =>
                     for i in 0..plan.steps.len
                         lines.push(argv_line(@plan.steps[i]))
@@ -83,7 +83,7 @@ fn plan_error(dir: StrView) -> String
     let tools: Toolchain = harland_toolchain()
     match manifest_load(dir)
         Ok(m) =>
-            match plan_build(m.package(), @tools)
+            match plan_build(@m, @tools)
                 Ok(_) => string_new()
                 Err(e) => e.message()
         Err(e) => string_from(e.message())
@@ -98,8 +98,10 @@ fn out(dir: StrView, file: StrView) -> String
     let debug: String = expect(dir, "/build/debug")
     path_join(debug.as_view(), file)
 
-# The compile line for `source` into `<stem>.ll`, against `ritz_path`.
-fn compile_line(source: StrView, dir: StrView, stem: StrView, ritz_path: StrView) -> String
+# The compile line for `source` into `<stem>.ll`: `include` is the -I search
+# path, `dep` the one `--dep name=dir` of a package with no [dependencies].
+fn compile_line(source: StrView, dir: StrView, stem: StrView, include: StrView,
+                dep: StrView) -> String
     var ll: String = string_from(stem)
     ll.push_str(".ll")
     var line: String = string_from("/bin/ritz1_bootstrap ")
@@ -107,8 +109,17 @@ fn compile_line(source: StrView, dir: StrView, stem: StrView, ritz_path: StrView
     line.push_str(" -o ")
     line.push_str(out(dir, ll.as_view()).as_view())
     line.push_str(" --target x86_64-unknown-none --target-os harland -I ")
-    line.push_str(ritz_path)
+    line.push_str(include)
+    line.push_str(" --dep ")
+    line.push_str(dep)
     line
+
+# `a:b`, a two-entry search path.
+fn two_roots(first: StrView, second: StrView) -> String
+    var out: String = string_from(first)
+    out.push(':')
+    out.push_str(second)
+    out
 
 # `root/share`, holding stub copies of the ritzlib modules a new bin imports.
 fn stub_ritzlib(root: StrView) -> String
@@ -132,10 +143,12 @@ fn test_plan_build_compiles_each_module_of_a_new_bin_and_links_them() -> i32
     remove_dir_all(root.as_view())
 
     let d: StrView = dir.as_view()
-    let s: StrView = share.as_view()
+    let s: String = two_roots(share.as_view(), root.as_view())
+    let dep: String = expect("hello=", expect(d, "/src").as_view())
     assert lines.len == 12, "five modules compiled and assembled, one link, the program"
     let main_src: String = expect(d, "/src/main.ritz")
-    let main_line: String = compile_line(main_src.as_view(), d, "src.main", s)
+    let main_line: String = compile_line(main_src.as_view(), d, "src.main", s.as_view(),
+                                         dep.as_view())
     assert lines[0].as_view().eq(main_line.as_view()), "the entry first, for Harland"
     var want_asm: String = string_from("/bin/rllvm -c ")
     want_asm.push_str(out(d, "src.main.ll").as_view())
@@ -143,10 +156,12 @@ fn test_plan_build_compiles_each_module_of_a_new_bin_and_links_them() -> i32
     want_asm.push_str(out(d, "src.main.o").as_view())
     assert lines[1].as_view().eq(want_asm.as_view()), "rllvm makes its object"
     let fmt_src: String = path_join(ritzlib_dir.as_view(), "fmt.ritz")
-    let fmt_line: String = compile_line(fmt_src.as_view(), d, "ritzlib.fmt", s)
+    let fmt_line: String = compile_line(fmt_src.as_view(), d, "ritzlib.fmt", s.as_view(),
+                                        dep.as_view())
     assert lines[2].as_view().eq(fmt_line.as_view()), "a ritzlib module is compiled too"
     let greeting_src: String = expect(d, "/src/greeting.ritz")
-    let greeting_line: String = compile_line(greeting_src.as_view(), d, "src.greeting", s)
+    let greeting_line: String = compile_line(greeting_src.as_view(), d, "src.greeting",
+                                             s.as_view(), dep.as_view())
     assert lines[8].as_view().eq(greeting_line.as_view()), "the package's helper module"
 
     var want_link: String = string_from("/bin/rld --pie --no-dynamic-linker")
@@ -198,7 +213,7 @@ fn test_plan_build_labels_each_step_with_the_module_or_program() -> i32
     var labels: Vec<String> = vec_new<String>()
     match manifest_load(dir.as_view())
         Ok(m) =>
-            match plan_build(m.package(), @tools)
+            match plan_build(@m, @tools)
                 Ok(plan) =>
                     for i in 0..plan.steps.len
                         labels.push(string_from(plan.steps[i].label.as_view()))
@@ -224,7 +239,10 @@ fn test_plan_build_compiles_each_lib_module_to_its_own_object() -> i32
     let d: StrView = dir.as_view()
     assert lines.len == 2, "compile and assemble, nothing linked"
     let lib_src: String = expect(d, "/lib/greet.ritz")
-    let want_compile: String = compile_line(lib_src.as_view(), d, "lib.greet", "/share")
+    let include: String = two_roots("/share", root.as_view())
+    let dep: String = expect("greet=", expect(d, "/lib").as_view())
+    let want_compile: String = compile_line(lib_src.as_view(), d, "lib.greet", include.as_view(),
+                                            dep.as_view())
     assert lines[0].as_view().eq(want_compile.as_view()), "the module, named by its path"
     var want_asm: String = string_from("/bin/rllvm -c ")
     want_asm.push_str(expect(d, "/build/debug/lib.greet.ll -o ").as_view())
@@ -240,11 +258,11 @@ fn test_plan_build_archives_a_lib_into_named_file() -> i32
     var plan: Plan = Plan {
         out_dir: string_new(), steps: vec_new<Step>(),
         programs: vec_new<String>(), archives: vec_new<Archive>(),
-        modules: vec_new<ModuleSteps>(),
+        modules: vec_new<ModuleSteps>(), skipped: vec_new<SkippedBin>(),
     }
     match manifest_load(dir.as_view())
         Ok(m) =>
-            match plan_build(m.package(), @tools)
+            match plan_build(@m, @tools)
                 Ok(built) => plan = built
                 Err(_) => pass
         Err(_) => pass
@@ -277,11 +295,11 @@ fn test_plan_build_leaves_out_a_module_only_for_another_os() -> i32
     var plan: Plan = Plan {
         out_dir: string_new(), steps: vec_new<Step>(),
         programs: vec_new<String>(), archives: vec_new<Archive>(),
-        modules: vec_new<ModuleSteps>(),
+        modules: vec_new<ModuleSteps>(), skipped: vec_new<SkippedBin>(),
     }
     match manifest_load(dir.as_view())
         Ok(m) =>
-            match plan_build(m.package(), @tools)
+            match plan_build(@m, @tools)
                 Ok(built) => plan = built
                 Err(_) => pass
         Err(_) => pass
@@ -315,11 +333,11 @@ fn test_plan_build_leaves_out_an_only_for_module_under_dot_sources() -> i32
     var plan: Plan = Plan {
         out_dir: string_new(), steps: vec_new<Step>(),
         programs: vec_new<String>(), archives: vec_new<Archive>(),
-        modules: vec_new<ModuleSteps>(),
+        modules: vec_new<ModuleSteps>(), skipped: vec_new<SkippedBin>(),
     }
     match manifest_load(dir.as_view())
         Ok(m) =>
-            match plan_build(m.package(), @tools)
+            match plan_build(@m, @tools)
                 Ok(built) => plan = built
                 Err(_) => pass
         Err(_) => pass
@@ -376,7 +394,7 @@ fn package_with(root: StrView, name: StrView, lines: Span<StrView>) -> String
     dir
 
 [[test]]
-fn test_plan_build_refuses_a_linux_bin_a_missing_entry_and_no_targets() -> i32
+fn test_plan_build_refuses_only_linux_bins_a_missing_entry_and_no_targets() -> i32
     let root: String = fresh_root("refuse")
     let linux_toml: [7]StrView = [
         "[package]", "name = \"linux\"", "sources = [\"src\"]",
@@ -401,8 +419,9 @@ fn test_plan_build_refuses_a_linux_bin_a_missing_entry_and_no_targets() -> i32
     let empty: String = plan_error(empty_dir.as_view())
     remove_dir_all(root.as_view())
 
-    let not_harland: StrView = "[[bin]] linux is not built for Harland (target_os = \"harland\")"
-    assert linux.as_view().eq(not_harland), "a Linux bin"
+    let not_harland: String = expect("the package has no [[bin]] or [[lib]] for Harland",
+                                     " (target_os = \"harland\")")
+    assert linux.as_view().eq(not_harland.as_view()), "only a Linux bin"
     let no_entry: StrView = "[[bin]] noentry: its entry names no source file"
     assert noentry.as_view().eq(no_entry), "a missing entry module"
     assert empty.as_view().eq("the package has no [[bin]] or [[lib]] to build"), "nothing to build"
@@ -433,6 +452,81 @@ fn test_plan_build_compiles_a_module_two_bins_share_once() -> i32
     assert lines[7].as_view().ends_with(common_obj.as_view()), "the second link still takes it"
     0
 
+[[test]]
+fn test_plan_build_skips_a_bin_for_another_os_and_plans_the_rest() -> i32
+    let root: String = fresh_root("mixed")
+    let toml: [12]StrView = [
+        "[package]", "name = \"mixed\"", "sources = [\"src\"]",
+        "[[bin]]", "name = \"host\"", "entry = \"main::main\"", "target_os = \"linux\"",
+        "[[bin]]", "name = \"guest\"", "entry = \"main::main\"", "target_os = \"harland\"",
+        "",
+    ]
+    let dir: String = package_with(root.as_view(), "mixed", @toml)
+    let src_dir: String = path_join(dir.as_view(), "src")
+    mkdir(src_dir.as_view(), 493)
+    write_file(path_join(src_dir.as_view(), "main.ritz").as_view(), "# main\n")
+    let tools: Toolchain = harland_toolchain()
+    var programs: i64 = -1
+    var skipped: Vec<String> = vec_new<String>()
+    match manifest_load(dir.as_view())
+        Ok(m) =>
+            match plan_build(@m, @tools)
+                Ok(plan) =>
+                    programs = plan.programs.len
+                    for i in 0..plan.skipped.len
+                        var line: String = string_from(plan.skipped[i].name.as_view())
+                        line.push(' ')
+                        line.push_str(plan.skipped[i].target_os.as_view())
+                        skipped.push(line)
+                Err(_) => pass
+        Err(_) => pass
+    let guest: String = out(dir.as_view(), "guest")
+    let lines: Vec<String> = planned(dir.as_view(), @tools)
+    remove_dir_all(root.as_view())
+
+    assert programs == 1, "the Harland bin is planned"
+    assert lines[lines.len - 1].as_view().ends_with(guest.as_view()), "and it is the program"
+    assert skipped.len == 1, "the Linux bin is skipped, not refused"
+    assert skipped[0].eq("host linux"), "by name, with the system it is for"
+    0
+
+[[test]]
+fn test_plan_build_hands_the_compiler_each_dependency_and_compiles_its_modules() -> i32
+    let root: String = fresh_root("deps")
+    let greet_toml: [2]StrView = ["[package]", "name = \"greet\""]
+    let greet_dir: String = package_with(root.as_view(), "greet", @greet_toml)
+    let greet_src: String = path_join(greet_dir.as_view(), "src")
+    mkdir(greet_src.as_view(), 493)
+    write_file(path_join(greet_src.as_view(), "hello.ritz").as_view(), "# hello\n")
+    let app_toml: [10]StrView = [
+        "[package]", "name = \"app\"", "sources = [\"src\"]",
+        "[[bin]]", "name = \"app\"", "entry = \"main::main\"", "target_os = \"harland\"",
+        "[dependencies]", "greet = { path = \"../greet\" }", "",
+    ]
+    let app_dir: String = package_with(root.as_view(), "app", @app_toml)
+    let app_src: String = path_join(app_dir.as_view(), "src")
+    mkdir(app_src.as_view(), 493)
+    write_file(path_join(app_src.as_view(), "main.ritz").as_view(), "import greet.hello\n")
+    let tools: Toolchain = harland_toolchain()
+    let lines: Vec<String> = planned(app_dir.as_view(), @tools)
+    remove_dir_all(root.as_view())
+
+    let a: StrView = app_dir.as_view()
+    var want_main: String = string_from("/bin/ritz1_bootstrap ")
+    want_main.push_str(expect(a, "/src/main.ritz -o ").as_view())
+    want_main.push_str(out(a, "src.main.ll").as_view())
+    want_main.push_str(" --target x86_64-unknown-none --target-os harland -I /share:")
+    want_main.push_str(root.as_view())
+    want_main.push_str(" --dep greet=")
+    want_main.push_str(greet_src.as_view())
+    want_main.push_str(" --dep app=")
+    want_main.push_str(app_src.as_view())
+    let greet_ll: String = out(a, "greet.src.hello.ll")
+    assert lines.len == 6, "main and greet.hello compiled and assembled, one link, the program"
+    assert lines[0].as_view().eq(want_main.as_view()), "each namespace, then the package's own"
+    assert lines[2].as_view().contains(greet_ll.as_view()), "a dependency's module, by its root"
+    0
+
 # Progress that prints its lines without stamps.
 fn quiet_progress() -> Progress
     Progress.new("test", duration_ms(0), Stamps.Off)
@@ -443,7 +537,7 @@ fn plan_of(out_dir: StrView, programs: Span<StrView>) -> Plan
     var plan: Plan = Plan {
         out_dir: string_from(out_dir), steps: vec_new<Step>(),
         programs: vec_new<String>(), archives: vec_new<Archive>(),
-        modules: vec_new<ModuleSteps>(),
+        modules: vec_new<ModuleSteps>(), skipped: vec_new<SkippedBin>(),
     }
     for i in 0..programs.len
         var argv: Vec<String> = vec_new<String>()
@@ -533,7 +627,7 @@ fn empty_plan() -> Plan
     Plan {
         out_dir: string_new(), steps: vec_new<Step>(),
         programs: vec_new<String>(), archives: vec_new<Archive>(),
-        modules: vec_new<ModuleSteps>(),
+        modules: vec_new<ModuleSteps>(), skipped: vec_new<SkippedBin>(),
     }
 
 # The plan for the package at `dir`.
@@ -541,7 +635,7 @@ fn empty_plan() -> Plan
 fn plan_for(dir: StrView, tools: @Toolchain) -> Plan
     match manifest_load(dir)
         Ok(m) =>
-            match plan_build(m.package(), tools)
+            match plan_build(@m, tools)
                 Ok(plan) => return plan
                 Err(_) =>
                     assert false, "the package plans"

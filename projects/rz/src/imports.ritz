@@ -3,23 +3,30 @@
 # A program is linked from one object per module, so a build compiles every
 # file the entry module imports, transitively. On Linux ritz0's list_deps.py
 # lists them; the Harland dev box has no Python, so this scan finds the same
-# files by the rules ritz1 resolves an import with:
+# files by the rules ritz1 resolves an import with. An ImportSearch holds
+# what ritz1's command line gives them: each `--dep <name>=<dir>` and the
+# `-I` roots, the first of which holds ritzlib/.
 #
-#   `ritzlib.a.b`  <ritz_path>/ritzlib/a/b.ritz
+#   `ns.a.b`       <dir>/a/b.ritz, for each `--dep ns=<dir>` in order, first
+#   `ritzlib.a.b`  <root>/ritzlib/a/b.ritz
 #   `src.a`        <dir>/src/a.ritz in the importing file's directory or the
 #                  nearest parent that has it (the package root, for a
-#                  package's own modules), else <ritz_path>/src/a.ritz
+#                  package's own modules)
+#   any name       then, for each root, <root>/src/a.ritz, and the workspace
+#                  probes <root>/src/lib/a.ritz and <root>/src/src/a.ritz
 #
 # An import is a line that starts with `import ` or `pub import ` (imports
 # are top-level, so never indented); its name list, `{ ... }`, may run onto
 # later lines and is not read. A name that resolves nowhere is left out:
 # compiling the file that imports it reports the error.
 
-import ritzlib.fs { is_file, path_dirname, path_join, read_file }
+import ritzlib.fs { is_file, path_basename, path_dirname, path_join, read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
+import ritzlib.path { path_absolute }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+import src.deps { Dependencies }
 
 # How many parents above the importing file's directory are searched: a
 # package's modules sit at most a few levels below its root.
@@ -31,10 +38,107 @@ pub fn import_closure(entry: StrView, ritz_path: StrView) -> Vec<String>
     var graph: ImportGraph = ImportGraph.new(ritz_path)
     graph.closure(entry)
 
+# One `--dep <name>=<dir>`: imports starting with `name` look in `dir`.
+pub struct DepRoot
+    name: String
+    dir: String
+
+# Where imports resolve: ritz1's `--dep` namespaces, in order, and its `-I`
+# roots, the first of which holds ritzlib/.
+pub struct ImportSearch
+    namespaces: Vec<DepRoot>
+    roots: Vec<String>
+
+impl ImportSearch
+    # A search with no namespaces and the one root `ritz_path`.
+    pub fn new(ritz_path: StrView) -> ImportSearch
+        var roots: Vec<String> = vec_new<String>()
+        roots.push(string_from(ritz_path))
+        ImportSearch { namespaces: vec_new<DepRoot>(), roots: roots }
+
+    # What the compiler searches for a package whose import namespaces are
+    # `namespaces`: one `--dep` per source root of each, as the host's build
+    # passes them, and the roots of env.compiler_env with `ritz_path` in
+    # place of the compiler root: then the parent of each namespace named
+    # after its directory.
+    pub fn for_package(namespaces: @Dependencies, ritz_path: StrView) -> ImportSearch
+        var search: ImportSearch = ImportSearch.new(ritz_path)
+        for i in 0..namespaces.deps.len
+            let ns: StrView = namespaces.deps[i].name.as_view()
+            let path: StrView = namespaces.deps[i].path.as_view()
+            let sources: @Vec<String> = @namespaces.deps[i].sources
+            for j in 0..sources.len
+                let source: StrView = sources[j].as_view()
+                if source.starts_with("!")
+                    continue
+                let joined: String = path_join(path, source)
+                match path_absolute(joined.as_view())
+                    Ok(dir) => search.add_dependency(ns, dir.as_view())
+                    Err(_) => search.add_dependency(ns, joined.as_view())
+        for i in 0..namespaces.deps.len
+            let path: StrView = namespaces.deps[i].path.as_view()
+            if path_basename(path).eq(namespaces.deps[i].name.as_view())
+                search.add_root(path_dirname(path))
+        search
+
+    # Add `--dep name=dir`, searched after the namespaces already added.
+    pub fn add_dependency(self: @&ImportSearch, name: StrView, dir: StrView)
+        self.namespaces.push(DepRoot { name: string_from(name), dir: string_from(dir) })
+
+    # Add the root `dir` after the others, unless it is one already.
+    pub fn add_root(self: @&ImportSearch, dir: StrView)
+        for i in 0..self.roots.len
+            if self.roots[i].eq(dir)
+                return
+        self.roots.push(string_from(dir))
+
+    # Each namespace as ritz1's `--dep` value, `name=dir`, in order.
+    pub fn dependency_arguments(self: @ImportSearch) -> Vec<String>
+        var out: Vec<String> = vec_new<String>()
+        for i in 0..self.namespaces.len
+            var arg: String = string_from(self.namespaces[i].name.as_view())
+            arg.push('=')
+            arg.push_str(self.namespaces[i].dir.as_view())
+            out.push(arg)
+        out
+
+    # The roots as ritz1's `-I` value: joined with ':', first match wins.
+    pub fn include_path(self: @ImportSearch) -> String
+        var out: String = string_new()
+        for i in 0..self.roots.len
+            if i > 0
+                out.push(':')
+            out.push_str(self.roots[i].as_view())
+        out
+
+    # The file module `name` is, imported from a file in `from_dir`, or None
+    # when no file has it (see the module header for the order).
+    pub fn resolve(self: @ImportSearch, name: StrView, from_dir: StrView) -> Option<String>
+        let rel: String = module_file(name)
+        let dot: i64 = name.find_byte('.')
+        if dot < name.len
+            let head: StrView = name.take(dot)
+            let rest: String = module_file(name.skip(dot + 1))
+            for i in 0..self.namespaces.len
+                let ns: @DepRoot = @self.namespaces[i]
+                if ns.name.eq(head)
+                    let candidate: String = path_join(ns.dir.as_view(), rest.as_view())
+                    if is_file(candidate.as_view())
+                        return Some(candidate)
+        if not name.starts_with("ritzlib.")
+            match climb(rel.as_view(), from_dir)
+                Some(found) => return Some(found)
+                None => pass
+        for i in 0..self.roots.len
+            match in_root(self.roots[i].as_view(), name, rel.as_view())
+                Some(found) => return Some(found)
+                None => pass
+        None
+
 # The import edges among the files a build has looked at, each file read
 # once however many closures it is part of.
 pub struct ImportGraph
-    ritz_path: String
+    search: ImportSearch
     files: Vec<String>
     scanned: Vec<bool>      # each file: its imports are in `edges`
     first: Vec<i64>         # each file: where its imports start in `edges`
@@ -44,8 +148,12 @@ pub struct ImportGraph
 impl ImportGraph
     # An empty graph that resolves `ritzlib.` imports under `ritz_path`.
     pub fn new(ritz_path: StrView) -> ImportGraph
+        ImportGraph.with_search(ImportSearch.new(ritz_path))
+
+    # An empty graph that resolves imports with `search`.
+    pub fn with_search(search: ImportSearch) -> ImportGraph
         ImportGraph {
-            ritz_path: string_from(ritz_path),
+            search: search,
             files: vec_new<String>(),
             scanned: vec_new<bool>(),
             first: vec_new<i64>(),
@@ -97,7 +205,7 @@ impl ImportGraph
         let from_dir: StrView = path_dirname(path.as_view())
         var deps: Vec<i64> = vec_new<i64>()
         for i in 0..names.len
-            match resolve_import(names[i], from_dir, self.ritz_path.as_view())
+            match self.search.resolve(names[i], from_dir)
                 Some(found) =>
                     let dep: i64 = self.index_of(found.as_view())
                     if dep != file and not order_has(@deps, dep)
@@ -158,19 +266,39 @@ fn is_name_byte(c: u8) -> bool
 # The file module `name` is, imported from a file in `from_dir`, or None when
 # no file has it (see the module header for the search).
 pub fn resolve_import(name: StrView, from_dir: StrView, ritz_path: StrView) -> Option<String>
-    let rel: String = module_file(name)
-    if name.starts_with("ritzlib.")
-        return existing(path_join(ritz_path, rel.as_view()))
+    ImportSearch.new(ritz_path).resolve(name, from_dir)
+
+# `<dir>/<rel>` for `from_dir` or the nearest of its parents that has it.
+fn climb(rel: StrView, from_dir: StrView) -> Option<String>
     var dir: StrView = from_dir
     for _ in 0..MAX_CLIMB
-        let candidate: String = path_join(dir, rel.as_view())
+        let candidate: String = path_join(dir, rel)
         if is_file(candidate.as_view())
             return Some(candidate)
         let parent: StrView = path_dirname(dir)
         if parent.eq(dir)
-            return existing(path_join(ritz_path, rel.as_view()))
+            return None
         dir = parent
-    existing(path_join(ritz_path, rel.as_view()))
+    None
+
+# Module `name` (file `rel`) under `root`: `<root>/<rel>`, else the
+# workspace probes of package `<head>` in `<root>/<head>/lib`, then `src`.
+fn in_root(root: StrView, name: StrView, rel: StrView) -> Option<String>
+    match existing(path_join(root, rel))
+        Some(found) => return Some(found)
+        None => pass
+    let dot: i64 = name.find_byte('.')
+    if dot >= name.len
+        return None
+    let package: String = path_join(root, name.take(dot))
+    let rest: String = module_file(name.skip(dot + 1))
+    let subdirs: [2]StrView = ["lib", "src"]
+    for sub in subdirs
+        let dir: String = path_join(package.as_view(), sub)
+        match existing(path_join(dir.as_view(), rest.as_view()))
+            Some(found) => return Some(found)
+            None => pass
+    None
 
 fn existing(path: String) -> Option<String>
     if is_file(path.as_view())

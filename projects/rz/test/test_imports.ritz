@@ -1,14 +1,16 @@
 # test_imports.ritz - the import closure the Harland dev box builds a
 # program from: which lines are imports, where a name resolves, and the
-# closure over a small package and a stand-in ritzlib.
+# closure over a small package and a stand-in ritzlib, and the search a
+# package with [dependencies] gives the compiler.
 
 import ritzlib.fs { mkdir_all, path_dirname, path_join, remove_dir_all, write_file }
-import ritzlib.gvec { Vec }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
-import src.imports { ImportGraph, import_closure, import_names, resolve_import }
+import src.deps { Dependencies, Dependency }
+import src.imports { ImportGraph, ImportSearch, import_closure, import_names, resolve_import }
 
 # Write `text` to `root/rel`, making its directory.
 fn put(root: StrView, rel: StrView, text: StrView)
@@ -118,4 +120,95 @@ fn test_import_graph_gives_each_module_its_own_closure() -> i32
     assert of_main.len == want_main.len, "a shared graph gives import_closure's answer"
     for i in 0..of_main.len
         assert of_main[i].as_view().eq(want_main[i].as_view()), "in import_closure's order"
+    0
+
+# `<root>/share` holding ritzlib, a dependency `greet` at `<root>/greet/src`,
+# and workspace packages under `<root>/projects`: `tool` with a module in
+# both lib/ and src/, `other` with one in src/ only.
+fn plant_workspace(root: StrView)
+    put(root, "share/ritzlib/fmt.ritz", "# fmt\n")
+    put(root, "greet/src/hello.ritz", "# greet\n")
+    put(root, "projects/greet/src/hello.ritz", "# the workspace's greet, behind the dependency\n")
+    put(root, "projects/tool/lib/both.ritz", "# lib\n")
+    put(root, "projects/tool/src/both.ritz", "# src\n")
+    put(root, "projects/other/src/only.ritz", "# src only\n")
+
+# `name` resolved from `from` under `search`, or "" when nothing has it.
+fn found(search: @ImportSearch, name: StrView, from: StrView) -> String
+    match search.resolve(name, from)
+        Some(p) => p
+        None => string_new()
+
+[[test]]
+fn test_import_search_tries_a_dependency_then_each_roots_package_lib_then_src() -> i32
+    let root: String = sandbox_path("imports", "search")
+    remove_dir_all(root.as_view())
+    plant_workspace(root.as_view())
+    let r: StrView = root.as_view()
+    var search: ImportSearch = ImportSearch.new(path_join(r, "share").as_view())
+    search.add_dependency("greet", path_join(r, "greet/src").as_view())
+    search.add_root(path_join(r, "projects").as_view())
+    let from: String = path_join(r, "app/src")
+    let greet: String = found(@search, "greet.hello", from.as_view())
+    let both: String = found(@search, "tool.both", from.as_view())
+    let only: String = found(@search, "other.only", from.as_view())
+    let fmt: String = found(@search, "ritzlib.fmt", from.as_view())
+    let none: String = found(@search, "other.missing", from.as_view())
+    let want_greet: String = path_join(r, "greet/src/hello.ritz")
+    let want_both: String = path_join(r, "projects/tool/lib/both.ritz")
+    let want_only: String = path_join(r, "projects/other/src/only.ritz")
+    let want_fmt: String = path_join(r, "share/ritzlib/fmt.ritz")
+    remove_dir_all(r)
+
+    assert greet.eq(want_greet.as_view()), "a dependency namespace before the roots"
+    assert both.eq(want_both.as_view()), "a root's package: lib/ before src/"
+    assert only.eq(want_only.as_view()), "a root's package: src/"
+    assert fmt.eq(want_fmt.as_view()), "ritzlib from the first root"
+    assert none.len() == 0, "a module no root has"
+    0
+
+[[test]]
+fn test_import_search_gives_the_compiler_each_dependency_and_the_roots_in_order() -> i32
+    var search: ImportSearch = ImportSearch.new("/share")
+    search.add_dependency("greet", "/src/rz/projects/greet/src")
+    search.add_dependency("app", "/src/rz/projects/app/src")
+    search.add_root("/src/rz/projects")
+    search.add_root("/share")
+    search.add_root("/src/rz/projects")
+    let deps: Vec<String> = search.dependency_arguments()
+    let path: String = search.include_path()
+
+    assert deps.len == 2, "one --dep per dependency source root"
+    assert deps[0].eq("greet=/src/rz/projects/greet/src"), "name=dir, in declaration order"
+    assert deps[1].eq("app=/src/rz/projects/app/src"), "the second"
+    assert path.eq("/share:/src/rz/projects"), "the roots once each, the ritz path first"
+    0
+
+# One namespace `name` at `path`, with source roots `sources`.
+fn namespace(name: StrView, path: StrView, sources: [StrView]) -> Dependency
+    var roots: Vec<String> = vec_new<String>()
+    for source in sources
+        roots.push(string_from(source))
+    Dependency { name: string_from(name), path: string_from(path), sources: roots }
+
+[[test]]
+fn test_import_search_for_a_package_mirrors_the_hosts_dep_arguments_and_roots() -> i32
+    var namespaces: Dependencies = Dependencies {
+        deps: vec_new<Dependency>(), warnings: vec_new<String>(),
+    }
+    let greet_sources: [2]StrView = ["src", "!tests"]
+    let ritzlib_sources: [1]StrView = ["."]
+    let app_sources: [1]StrView = ["src"]
+    namespaces.deps.push(namespace("greet", "/w/projects/greet", @greet_sources))
+    namespaces.deps.push(namespace("ritzlib", "/share/ritzlib", @ritzlib_sources))
+    namespaces.deps.push(namespace("app", "/w/apps/my-app", @app_sources))
+    let search: ImportSearch = ImportSearch.for_package(@namespaces, "/share")
+    let deps: Vec<String> = search.dependency_arguments()
+    let path: String = search.include_path()
+
+    assert deps.len == 3, "one per source root, the excluded one left out"
+    assert deps[0].eq("greet=/w/projects/greet/src"), "a declared dependency"
+    assert deps[1].eq("ritzlib=/share/ritzlib"), "a `.` root is the package itself"
+    assert deps[2].eq("app=/w/apps/my-app/src"), "the package's own namespace, last"
+    assert path.eq("/share:/w/projects"), "the parent of each namespace named after its directory"
     0
