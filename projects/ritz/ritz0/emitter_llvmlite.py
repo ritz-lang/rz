@@ -37,6 +37,7 @@ import let_rules
 import bool_rules
 import float_rules
 import future_rules
+import enum_rules
 import binder_names
 import type_order
 import match_coverage
@@ -3601,64 +3602,71 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         tag_ptr = self.builder.gep(enum_alloca, [ir.Constant(self.i32, 0), ir.Constant(self.i32, 0)])
         self.builder.store(self._enum_tag_const(enum_name, variant_name), tag_ptr)
 
-        # Store payload data if any
-        if variant.fields and args:
-            # Get pointer to data buffer (index depends on alignment padding)
-            data_index = self._get_enum_data_index(enum_name)
-            data_ptr = self.builder.gep(enum_alloca, [ir.Constant(self.i32, 0), ir.Constant(self.i32, data_index)])
-
-            # For each field in the variant, store the corresponding arg.
-            # Offsets come from the shared layout helper so that construction
-            # and match binding agree on where each field lives.
-            field_offsets, _, _ = self._enum_variant_field_layout(variant)
-            for i, (field_type, arg) in enumerate(zip(variant.fields, args)):
-                arg_val = self._emit_variant_payload(field_type, arg)
-                llvm_field_type = self._ritz_type_to_llvm(field_type)
-                # Generic placeholder fields (e.g., T/E in unspecialized Result/Option)
-                # lower to i8; use the argument's concrete LLVM type instead so the
-                # payload (e.g. Vec<u8>) is preserved.
-                if (
-                    isinstance(field_type, rast.NamedType)
-                    and not field_type.args
-                    and len(field_type.name) == 1
-                    and field_type.name.isupper()
-                    and llvm_field_type == self.i8
-                    and arg_val.type != self.i8
-                ):
-                    llvm_field_type = arg_val.type
-
-                # Convert arg to field type (e.g., i64 literal -> i32)
-                arg_val = self._convert_type(arg_val, llvm_field_type)
-                # If conversion could not realize an unresolved generic i8 placeholder,
-                # keep the concrete argument type to preserve payload fidelity.
-                if arg_val.type != llvm_field_type and llvm_field_type == self.i8:
-                    llvm_field_type = arg_val.type
-
-                # Cast data buffer to pointer to field type.
-                # data_ptr has type [N x i8]* -- a *pointer to array* -- so the
-                # GEP needs two indices: the first (0) steps through the
-                # pointer, the second selects the byte within the array. A
-                # single index strides by whole [N x i8] arrays instead of by
-                # bytes, so every field past the first was written N*offset
-                # bytes away, outside the enum, silently corrupting the stack.
-                # Must stay in lockstep with the match binding in
-                # _emit_enum_match.
-                field_ptr = self.builder.bitcast(
-                    self.builder.gep(data_ptr, [ir.Constant(self.i32, 0),
-                                                ir.Constant(self.i32, field_offsets[i])]),
-                    ir.PointerType(llvm_field_type)
-                )
-                if (arg_val.type != llvm_field_type
-                        and isinstance(arg_val.type, ir.LiteralStructType)
-                        and isinstance(llvm_field_type, ir.IdentifiedStructType)
-                        and arg_val.type.elements == llvm_field_type.elements):
-                    # A StrView built before the struct was registered is its
-                    # anonymous `{i8*, i64}`: the same layout (#2433).
-                    field_ptr = self.builder.bitcast(field_ptr, ir.PointerType(arg_val.type))
-                self.builder.store(arg_val, field_ptr)
+        self._store_variant_payloads(enum_alloca, enum_name, variant_name, variant, args)
 
         # Load and return the enum value
         return self.builder.load(enum_alloca)
+
+    def _store_variant_payloads(self, enum_alloca: ir.Value, enum_name: str, variant_name: str,
+                                variant, args: List[rast.Expr]) -> None:
+        """Store each of `args` into its field of `variant`'s payload in `enum_alloca`.
+
+        Offsets come from _enum_variant_field_layout, so construction and the
+        match binding in _emit_enum_match agree on where each field lives. A
+        payload of another type than its field's is refused at its argument
+        (enum_rules.payload_mismatch).
+        """
+        if not (variant.fields and args):
+            return
+        data_index = self._get_enum_data_index(enum_name)
+        data_ptr = self.builder.gep(enum_alloca, [ir.Constant(self.i32, 0), ir.Constant(self.i32, data_index)])
+        field_offsets, _, _ = self._enum_variant_field_layout(variant)
+        for i, (field_type, arg) in enumerate(zip(variant.fields, args)):
+            arg_val = self._emit_variant_payload(field_type, arg)
+            llvm_field_type = self._ritz_type_to_llvm(field_type)
+            # A generic placeholder field (T / E of an unspecialized Result or
+            # Option) lowers to i8: the argument's own type keeps the payload
+            # (a Vec<u8>, say) whole.
+            if (
+                isinstance(field_type, rast.NamedType)
+                and not field_type.args
+                and len(field_type.name) == 1
+                and field_type.name.isupper()
+                and llvm_field_type == self.i8
+                and arg_val.type != self.i8
+            ):
+                llvm_field_type = arg_val.type
+
+            arg_val = self._convert_type(arg_val, llvm_field_type)   # an i64 literal into i32
+            if arg_val.type != llvm_field_type and llvm_field_type == self.i8:
+                llvm_field_type = arg_val.type
+
+            # data_ptr is a `[N x i8]*`: index 0 steps through the pointer,
+            # the second index selects the byte.
+            field_ptr = self.builder.bitcast(
+                self.builder.gep(data_ptr, [ir.Constant(self.i32, 0),
+                                            ir.Constant(self.i32, field_offsets[i])]),
+                ir.PointerType(llvm_field_type)
+            )
+            if arg_val.type != llvm_field_type:
+                if (isinstance(arg_val.type, ir.LiteralStructType)
+                        and isinstance(llvm_field_type, ir.IdentifiedStructType)
+                        and arg_val.type.elements == llvm_field_type.elements):
+                    # A StrView built before the struct was registered is its
+                    # anonymous `{i8*, i64}`: the same layout.
+                    field_ptr = self.builder.bitcast(field_ptr, ir.PointerType(arg_val.type))
+                else:
+                    raise EmitError(
+                        enum_rules.payload_mismatch(variant_name,
+                                                    self._format_ritz_type(field_type),
+                                                    self._llvm_type_display(arg_val.type)),
+                        getattr(arg, 'span', None))
+            self.builder.store(arg_val, field_ptr)
+
+    def _llvm_type_display(self, ty: ir.Type) -> str:
+        """`ty` as a diagnostic spells it: a struct or enum by its Ritz name,
+        an integer as LLVM does (`i64`), else LLVM's spelling."""
+        return self._named_aggregates().get(ty, str(ty))
 
     def _emit_variant_payload(self, field_type: 'rast.Type', arg: rast.Expr) -> ir.Value:
         """Emit a variant constructor's payload argument into its slot.
@@ -3881,61 +3889,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         tag_ptr = self.builder.gep(enum_alloca, [ir.Constant(self.i32, 0), ir.Constant(self.i32, 0)])
         self.builder.store(self._enum_tag_const(enum_name, variant_name), tag_ptr)
 
-        # Store payload data if any
-        if variant.fields and args:
-            # Get pointer to data buffer (index depends on alignment padding)
-            data_index = self._get_enum_data_index(enum_name)
-            data_ptr = self.builder.gep(enum_alloca, [ir.Constant(self.i32, 0), ir.Constant(self.i32, data_index)])
-
-            # For each field in the variant, store the corresponding arg.
-            # Offsets come from the shared layout helper so that construction
-            # and match binding agree on where each field lives.
-            field_offsets, _, _ = self._enum_variant_field_layout(variant)
-            for i, (field_type, arg) in enumerate(zip(variant.fields, args)):
-                arg_val = self._emit_variant_payload(field_type, arg)
-                llvm_field_type = self._ritz_type_to_llvm(field_type)
-                # Generic placeholder fields (e.g., T/E in unspecialized Result/Option)
-                # lower to i8; use the argument's concrete LLVM type instead so the
-                # payload (e.g. Vec<u8>) is preserved.
-                if (
-                    isinstance(field_type, rast.NamedType)
-                    and not field_type.args
-                    and len(field_type.name) == 1
-                    and field_type.name.isupper()
-                    and llvm_field_type == self.i8
-                    and arg_val.type != self.i8
-                ):
-                    llvm_field_type = arg_val.type
-
-                # Convert arg to field type (e.g., i64 literal -> i32)
-                arg_val = self._convert_type(arg_val, llvm_field_type)
-                # If conversion could not realize an unresolved generic i8 placeholder,
-                # keep the concrete argument type to preserve payload fidelity.
-                if arg_val.type != llvm_field_type and llvm_field_type == self.i8:
-                    llvm_field_type = arg_val.type
-
-                # Cast data buffer to pointer to field type.
-                # data_ptr has type [N x i8]* -- a *pointer to array* -- so the
-                # GEP needs two indices: the first (0) steps through the
-                # pointer, the second selects the byte within the array. A
-                # single index strides by whole [N x i8] arrays instead of by
-                # bytes, so every field past the first was written N*offset
-                # bytes away, outside the enum, silently corrupting the stack.
-                # Must stay in lockstep with the match binding in
-                # _emit_enum_match.
-                field_ptr = self.builder.bitcast(
-                    self.builder.gep(data_ptr, [ir.Constant(self.i32, 0),
-                                                ir.Constant(self.i32, field_offsets[i])]),
-                    ir.PointerType(llvm_field_type)
-                )
-                if (arg_val.type != llvm_field_type
-                        and isinstance(arg_val.type, ir.LiteralStructType)
-                        and isinstance(llvm_field_type, ir.IdentifiedStructType)
-                        and arg_val.type.elements == llvm_field_type.elements):
-                    # A StrView built before the struct was registered is its
-                    # anonymous `{i8*, i64}`: the same layout (#2433).
-                    field_ptr = self.builder.bitcast(field_ptr, ir.PointerType(arg_val.type))
-                self.builder.store(arg_val, field_ptr)
+        self._store_variant_payloads(enum_alloca, enum_name, variant_name, variant, args)
 
         # Load and return the enum value
         return self.builder.load(enum_alloca)

@@ -268,6 +268,50 @@ def a_hidden_enums_variant_leaves_a_bare_variant_unambiguous(compiler, tmp_path)
 
 
 @_row
+def a_payload_of_another_type_is_refused_at_its_argument(compiler, tmp_path):
+    """A constructor's payload must have its slot's type: `Err(e)` with `e`
+    an `i64` doesn't fit `Result<i32, Errno>`'s Errno. `match Ok(())` gives
+    its unwritten E the default i64 (#2419), so its `Err(e)` binds one;
+    passing it on was stored as an Errno, an llc failure on ritz1 and an
+    llvmlite crash on ritz0. A user enum's payload is held to its type too.
+    Through a typed `let`, the same program runs."""
+    fits = "`Err`'s payload is `Errno` but this argument has type `i64`"
+    cases = {
+        "slotless_ok": ("fn pick(n: i32) -> Result<i32, Errno>\n"
+                        "    match Ok(())\n"
+                        "        Ok(_) => Ok(n)\n"
+                        "        Err(e) => Err(e)\n", fits),
+        "i64_local": ("fn pick(n: i32) -> Result<i32, Errno>\n"
+                      "    let x: i64 = 5\n"
+                      "    Err(x)\n", fits),
+        "user_enum": ("enum Box\n    A(Errno)\n    B\n\n"
+                      "fn mk() -> Box\n    let x: i64 = 5\n    Box.A(x)\n\n"
+                      "fn pick(n: i32) -> Result<i32, Errno>\n"
+                      "    match mk()\n"
+                      "        Box.A(e) => Err(e)\n"
+                      "        Box.B => Ok(n)\n",
+                      "`A`'s payload is `Errno` but this argument has type `i64`"),
+    }
+    main = ("\nfn main() -> i32\n"
+            "    match pick(7)\n"
+            "        Ok(v) => v - 7\n"
+            "        Err(_) => 1\n")
+    for name, (body, text) in cases.items():
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        _refused(compiler, case_dir, {"t": "import ritzlib.errno\n\n" + body + main}, "t", text)
+    typed = ("import ritzlib.errno\n\n"
+             "fn pick(n: i32) -> Result<i32, Errno>\n"
+             "    let r: Result<(), Errno> = Ok(())\n"
+             "    match r\n"
+             "        Ok(_) => Ok(n)\n"
+             "        Err(e) => Err(e)\n" + main)
+    typed_dir = tmp_path / "typed"
+    typed_dir.mkdir()
+    assert _run(compiler, typed_dir, {"t": typed}) == 0
+
+
+@_row
 def a_carrier_slot_takes_none_beside_a_hidden_twin(compiler, tmp_path):
     """t's own DbKind and a FileKind t doesn't see both declare `None` and
     `Some(i64)`: t's bare `None` / `Some(7)` are DbKind's where no slot

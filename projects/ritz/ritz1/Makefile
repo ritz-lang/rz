@@ -92,6 +92,7 @@ SOURCES = \
 	deref_field \
 	ownership \
 	text_bridge \
+	payload_type \
 	emitter_seam \
 	emitter_float \
 	emitter_aggregate \

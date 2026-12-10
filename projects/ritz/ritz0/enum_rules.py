@@ -10,3 +10,10 @@ int_as_enum_refused).
 def int_as_enum(enum_name: str) -> str:
     return (f"an integer can't be converted to enum `{enum_name}` with `as`: "
             f"it may name no variant; `match` on it")
+
+
+def payload_mismatch(variant: str, slot: str, found: str) -> str:
+    """A variant constructor's argument of another type than its payload slot:
+    `Err(e)` with `e: i64` in a `Result<i32, Errno>`.  ritz1 says the same
+    words for an integer local (ritz1/src/payload_type.ritz)."""
+    return f"`{variant}`'s payload is `{slot}` but this argument has type `{found}`"
