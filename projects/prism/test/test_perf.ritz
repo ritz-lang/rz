@@ -6,8 +6,9 @@
 # paint touches, so a full redraw per linefeed cannot pass unnoticed.
 
 import ritzlib.errno { Errno }
-import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.fd { Fd }
 import ritzlib.instant { Instant }
+import ritzlib.net { UnixPair, unix_socketpair }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.string { String, string_new, string_with_cap }
@@ -52,12 +53,12 @@ fn pump(s: @&Session, frame: @&RamFrame, data: StrView, chunk: i64) -> i64
         at = end
     start.elapsed().as_millis()
 
-# A pipe's read end as a pane's output: what a shell's pty gives the pump.
-struct PipeSource
+# A stream's read end as a pane's output: what a shell's pty gives the pump.
+struct FdSource
     fd: Fd
 
-impl OutputSource for PipeSource
-    fn read_output(self: @&PipeSource, buf: Span<u8>) -> TerminalRead
+impl OutputSource for FdSource
+    fn read_output(self: @&FdSource, buf: Span<u8>) -> TerminalRead
         match wait_readable(self.fd.raw(), 0)
             Ok(ready) =>
                 if not ready
@@ -69,6 +70,10 @@ impl OutputSource for PipeSource
 
 # The boot pump drains everything the pty has ready before painting. A burst
 # of 45 KiB must reach the session in one call, not one small read per paint.
+# The burst goes through a socketpair, not a pipe: once a user's pipes pass
+# fs.pipe-user-pages-soft, Linux gives each new pipe 8 KiB and refuses
+# F_SETPIPE_SZ, so the burst would not fit. The write end is nonblocking, so
+# a buffer too small for the burst fails the assert instead of hanging.
 [[test]]
 fn test_drain_takes_the_whole_ready_burst_in_one_call() -> i32
     var s: Session = Session.new(320, 200)
@@ -76,15 +81,21 @@ fn test_drain_takes_the_whole_ready_burst_in_one_call() -> i32
     for b in "harland"
         s.type_byte(b)
     let _opened: LoginOutcome = s.enter()
-    var ends: Pipe = match pipe()
-        Ok(p) => p
+    var ends: UnixPair = match unix_socketpair()
+        Ok(pair) => pair
         Err(_) =>
-            assert false, "a pipe"
+            assert false, "a socketpair"
             return 1
+    var shell: Fd = ends.first
+    var pane: Fd = ends.second
+    defer shell.close()
+    defer pane.close()
+    let unblocked: Result<(), Errno> = shell.set_nonblocking(true)
+    assert unblocked.is_ok(), "the shell's end goes nonblocking"
     let data: String = listing(700)
-    let written: Result<(), Errno> = ends.write.write_all(span_from_strview(data.as_view()))
-    assert written.is_ok(), "the burst fits a pipe"
-    var src: PipeSource = PipeSource { fd: ends.read }
+    let written: Result<(), Errno> = shell.write_all(span_from_strview(data.as_view()))
+    assert written.is_ok(), "the whole burst is ready before the drain"
+    var src: FdSource = FdSource { fd: pane }
     var buf: [4096]u8
     let chunk: Span<u8> = @buf
     match drain(@&s, @&src, chunk, DRAIN_BUDGET)
@@ -93,14 +104,13 @@ fn test_drain_takes_the_whole_ready_burst_in_one_call() -> i32
         Drained.Idle =>
             assert false, "bytes were ready"
         Drained.Ended =>
-            assert false, "the pipe is open"
+            assert false, "the stream is open"
     match drain(@&s, @&src, chunk, DRAIN_BUDGET)
         Drained.Fed(_) =>
             assert false, "the burst is consumed"
         Drained.Idle => pass
         Drained.Ended =>
-            assert false, "the write end is still open"
-    let _closed: Result<(), Errno> = ends.close()
+            assert false, "the shell's end is still open"
     0
 
 # A scanout that counts the work a paint asks of it, so a scroll can be
