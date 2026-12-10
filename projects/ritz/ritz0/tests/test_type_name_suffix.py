@@ -9,8 +9,11 @@ had two names depending on which path named it.  Both now spell it `ptr_T`:
 `*mut T` is another spelling of `*T` (LARB R74, AGAST #3959).
 
 The suffix now matches `mangle_type_name` for every Type node, except that a
-generic NamedType nested inside keeps the emitter's `Base$args` spelling
-(the name the struct is registered under), and raises on an unknown node.
+generic NamedType nested in a pointer, reference, array or tuple keeps the
+emitter's `Base$args` spelling (the name the struct is registered under), and
+raises on an unknown node.  A fn type is spelled whole as `mangle_type_name`
+spells it, nested generics too, so it names the instance the monomorphizer
+made.
 """
 
 from dataclasses import dataclass
@@ -84,10 +87,12 @@ def test_import_dedup_treats_mut_ptr_as_ptr():
 
 
 @pytest.mark.unit
-def test_nested_generic_keeps_emitter_spelling():
-    # Inside a fn type, `Vec<i32>` is the struct `Vec$i32`, as at top level.
-    assert suffix(rast.FnType(None, [named("Vec", I32)], I32)) == (
-        "fn1_Vec$i32_ret_i32")
+def test_nested_generic_in_fn_type_spells_as_monomorph():
+    # A fn type is spelled whole as mangle_type_name spells it, `Vec<i32>`
+    # inside it as `Vec_i32`: the monomorphizer names `Option<fn(..)>`'s
+    # instance so, and the emitter must name the same one.
+    ty = rast.FnType(None, [named("Vec", I32)], I32)
+    assert suffix(ty) == mangle_type_name(ty) == "fn1_Vec_i32_ret_i32"
 
 
 @pytest.mark.unit

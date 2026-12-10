@@ -15200,9 +15200,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 return "unit"
             return "tuple_" + "_".join(suffix(e) for e in ty.elements)
         elif isinstance(ty, rast.FnType):
-            params = "".join(f"_{suffix(p)}" for p in ty.params)
-            ret = suffix(ty.ret) if ty.ret is not None else "unit"
-            return f"fn{len(ty.params)}{params}_ret_{ret}"
+            # Spelled whole as mangle_type_name spells it, a generic inside
+            # it with `_` (`fn1_Key_ret_Option_i64`), as the monomorphizer
+            # names the instance a fn-typed argument makes.
+            return mangle_type_name(ty)
         elif isinstance(ty, rast.VectorType):
             return f"vec{ty.count}_{suffix(ty.inner)}"
         raise TypeError(

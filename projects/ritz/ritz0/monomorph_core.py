@@ -261,7 +261,9 @@ def mangle_type_name(ty: rast.Type) -> str:
         if ty.args:
             arg_names = "_".join(mangle_type_name(arg) for arg in ty.args)
             return f"{ty.name}_{arg_names}"
-        return ty.name
+        # A name substitution already mangled (`Option$i64`, from `Option<M>`
+        # at M = i64) is spelled as the type it names, `Option_i64`.
+        return ty.name.replace("$", "_")
     elif isinstance(ty, rast.PtrType):
         # `*mut T` is another spelling of `*T` (LARB R74, AGAST #3959): one
         # type, so one mangled name and one instance.
