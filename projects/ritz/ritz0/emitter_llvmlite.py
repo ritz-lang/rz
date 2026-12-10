@@ -6043,6 +6043,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._let_slots.clear()
         self._let_values.clear()
         self._arm_values.clear()
+        # The marks are on nodes an instance shares with every other
+        # instance of its generic fn: `T` is f32 in one and i64 in the next.
+        self._float_slot_ids.clear()
         self._scan_let_addresses(fn_def.body)
         self.has_returned = False
         self.current_fn_def = fn_def
