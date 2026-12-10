@@ -5,9 +5,10 @@ Two renderers live here:
 
   * ``--session`` draws the Prism session (the PT4 canvas and terminal tile)
     pixel for pixel: the geometry and colours are read from the Ritz sources
-    (``src/session/tile.ritz``, ``desk.ritz``) and the glyphs from the baked
-    coverage in angelo's ``src/mono_data.ritz``. It needs only the standard
-    library and writes ``output/session_preview.ppm`` and ``.png``.
+    (``src/session/tile.ritz``, ``desk.ritz``) and the glyphs rasterized by
+    angelo's ``mono-face`` tool, the face prism paints. It needs only the
+    standard library and the workspace's ``rz``, and writes
+    ``output/session_preview.ppm`` and ``.png``.
 
   * the default mode renders a font sample sheet of the text pipeline, which
     needs Pillow (``pip install pillow``).
@@ -19,6 +20,7 @@ import argparse
 import os
 import re
 import struct
+import subprocess
 import sys
 import zlib
 
@@ -26,6 +28,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PRISM = os.path.dirname(HERE)
 ANGELO = os.path.join(os.path.dirname(PRISM), "angelo")
 OUTPUT = os.path.join(PRISM, "output")
+ROOT = os.path.dirname(os.path.dirname(PRISM))
+MONO_TTF = os.path.join(ANGELO, "fonts", "JetBrainsMonoNL-Regular.ttf")
+MONO_FACE_BIN = os.path.join(ANGELO, "build", "debug", "mono-face")
 
 
 def read_source(name, subdir="session", package=PRISM):
@@ -49,14 +54,21 @@ def constants(text, known=None):
     return found
 
 
-def font_coverage(text, size):
-    """The packed 16-level glyph coverage table for one baked `size`."""
-    block = re.search(
-        rf"FONT_COVERAGE_{size}:\s*\[\d+\]u8\s*=\s*\[(.*?)\]", text, re.S
-    )
-    if not block:
-        raise SystemExit(f"mono_data.ritz: no FONT_COVERAGE_{size}")
-    return bytes(int(b, 16) for b in re.findall(r"0x([0-9A-Fa-f]{2})", block.group(1)))
+def mono_face(px):
+    """(cell width, cell height, each glyph's 0..15 levels) of the face at
+    `px` pixels, from angelo's ``mono-face``, built first."""
+    subprocess.run([os.path.join(ROOT, "rz"), "build", "angelo"], cwd=ROOT,
+                   check=True, capture_output=True)
+    dump = subprocess.run([MONO_FACE_BIN, MONO_TTF, str(px)], check=True,
+                          capture_output=True, text=True).stdout.split()
+    width, height = int(dump[0]), int(dump[1])
+    cell = width * height
+    glyphs = []
+    for i, line in enumerate(dump[2:]):
+        levels = [level for b in bytes.fromhex(line) for level in (b >> 4, b & 0x0F)]
+        first = (i * cell) % 2
+        glyphs.append(levels[first : first + cell])
+    return width, height, glyphs
 
 
 class Session:
@@ -70,13 +82,11 @@ class Session:
         tile = read_source("tile.ritz")
         desk = read_source("desk.ritz")
         font = read_source("mono.ritz", "", ANGELO)
-        font_data = read_source("mono_data.ritz", "", ANGELO)
 
         theme = constants(read_source("theme.ritz", "term"))
         c = constants(tile, theme)
         c.update(constants(desk, theme))
-        c.update({k: v for k, v in constants(font).items() if k.startswith("FONT_")})
-        c.update(constants(font_data))
+        c.update(constants(font))
 
         self.width = width
         self.height = height
@@ -98,28 +108,23 @@ class Session:
         # angelo's mono.ritz makes.
         self.large_at = int(re.search(r"pub const LARGE_AT: i64 = (\d+)", font).group(1))
         self.face = "LARGE" if width > self.large_at else "SMALL"
-        self.font_w = c[f"FONT_CELL_W_{self.face}"]
-        self.font_h = c[f"FONT_CELL_H_{self.face}"]
+        self.font_w, self.font_h, self.glyphs = mono_face(c[f"{self.face}_PX"])
         self.cols = max(self.inner[2] // self.font_w, 1)
         self.rows = max(self.inner[3] // self.font_h, 1)
         self.font_size = self.font_w, self.font_h
-        # Each baked glyph's codepoint, in table order: mono.ritz's
+        # Each glyph's codepoint, in table order: mono.ritz's
         # GLYPH_RANGES, then U+FFFD for everything else.
         ranges = re.findall(r"GlyphRange \{ first: (0x[0-9A-Fa-f]+), last: (0x[0-9A-Fa-f]+) \}", font)
         codes = [cp for lo, hi in ranges for cp in range(int(lo, 16), int(hi, 16) + 1)]
         self.glyph_index = {cp: i for i, cp in enumerate(codes)}
         self.replacement = len(codes)
-        self.coverage = font_coverage(font_data, self.face)
 
     def glyph_coverage(self, ch, gx, gy):
         gw, gh = self.font_size
-        index = self.glyph_index.get(ord(ch), self.replacement)
-        at = index * gh * gw + gy * gw + gx
-        if at < 0 or at // 2 >= len(self.coverage):
+        if gx < 0 or gy < 0 or gx >= gw or gy >= gh:
             return 0
-        packed = self.coverage[at // 2]
-        level = packed >> 4 if at % 2 == 0 else packed & 0x0F
-        return level * 17
+        index = self.glyph_index.get(ord(ch), self.replacement)
+        return self.glyphs[index][gy * gw + gx] * 17
 
     @staticmethod
     def inside_rounded(dx, dy, w, h, r):

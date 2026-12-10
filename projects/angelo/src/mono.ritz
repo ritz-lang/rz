@@ -1,45 +1,55 @@
-# The baked monospace faces: a terminal's, a login's and an editor's text.
+# The terminal's monospace face, rasterized at any pixel size at runtime.
 #
-# JetBrains Mono NL Regular (SIL OFL, prism/fonts/OFL.txt), baked at two
-# sizes by prism/tools/bake_font.py into mono_data.ritz. A screen draws the
-# face its width calls for at 1:1: one coverage level is one screen pixel,
-# never a block, so the text is as sharp as the frame allows.
+# JetBrains Mono NL Regular (SIL OFL, angelo/fonts/OFL.txt) is read from its
+# TrueType file once; each pixel size is rasterized the first time it is
+# asked for, every glyph at once, into a 4-bit coverage table that the
+# MonoFont keeps. A screen draws the face at 1:1: one coverage level is one
+# screen pixel, never a block, so the text is as sharp as the frame allows.
 # prism/docs/FONT.md is the design.
 #
-# A glyph is looked up by codepoint. The tables hold printable ASCII,
-# Latin-1, box drawing, block elements and geometric shapes, then U+FFFD,
-# which every other codepoint draws as. Box and block glyphs fill the cell
-# to its edges, so a run of them tiles without a gap.
+# A glyph is looked up by codepoint. A size holds printable ASCII, Latin-1,
+# box drawing, block elements and geometric shapes, then U+FFFD, which every
+# other codepoint draws as. Box and block glyphs are drawn by cell_art to
+# the cell's edges, so a run of them tiles without a gap.
 
-import mono_data {
-    FONT_COVERAGE_LARGE, FONT_COVERAGE_SMALL,
-    FONT_CELL_H_LARGE, FONT_CELL_H_SMALL,
-    FONT_CELL_W_LARGE, FONT_CELL_W_SMALL
-}
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.int_ops { int_clamp, int_min }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
 
-# A run of codepoints baked one after another, from `first` through `last`.
+import cell_art { draw_cell_art, is_cell_art }
+import font { Font, load_font_data }
+import loader.file { read_file_bytes }
+import raster.bezier { Point2D }
+import raster.fill { Bitmap }
+import raster.hint { snap_horizontal_edges }
+import raster.render { rasterize_into }
+
+# A run of codepoints held one after another, from `first` through `last`.
 struct GlyphRange
     first: u32
     last: u32
 
-# The baked ranges in table order: the order prism/tools/bake_font.py writes.
+# The ranges a size holds, in table order.
 const GLYPH_RANGES: [3]GlyphRange = [
     GlyphRange { first: 0x20, last: 0x7E },         # printable ASCII
     GlyphRange { first: 0xA0, last: 0xFF },         # Latin-1 supplement
     GlyphRange { first: 0x2500, last: 0x25FF },     # box, block and shapes
 ]
 
-# The glyph each table holds after its ranges: U+FFFD.
+# The glyph each size holds after its ranges: U+FFFD.
 pub const REPLACEMENT_GLYPH: i64 = 95 + 96 + 256
 
-# How many glyphs each baked table holds.
+# How many glyphs each size holds.
 pub const GLYPH_COUNT: i64 = REPLACEMENT_GLYPH + 1
 
 # The codepoint every glyph the faces lack draws as.
 const REPLACEMENT_CHARACTER: u32 = 0xFFFD
 
-# The glyph that draws `cp`: its place in the baked tables, or
-# REPLACEMENT_GLYPH for a codepoint they do not hold.
+# The glyph that draws `cp`: its place in a size's table, or
+# REPLACEMENT_GLYPH for a codepoint it does not hold.
 pub fn glyph_index(cp: u32) -> i64
     var base: i64 = 0
     for range in GLYPH_RANGES
@@ -48,24 +58,66 @@ pub fn glyph_index(cp: u32) -> i64
         base += (range.last - range.first) as i64 + 1
     REPLACEMENT_GLYPH
 
-# True when `cp` is in the baked ranges or is U+FFFD itself, false when it
-# would draw as U+FFFD. A shape the font file lacks is in a range and baked
+# True when `cp` is in the held ranges or is U+FFFD itself, false when it
+# would draw as U+FFFD. A shape the font file lacks is in a range and drawn
 # as U+FFFD's picture, so it counts as held.
 pub fn has_glyph(cp: u32) -> bool
     cp == REPLACEMENT_CHARACTER or glyph_index(cp) != REPLACEMENT_GLYPH
 
-# The widest screen that still uses the small face. Above it the large face
-# keeps about 129 columns at 1600 wide and 156 at 1920.
+# The widest screen that still uses SMALL_PX. Above it LARGE_PX keeps about
+# 129 columns at 1600 wide and 156 at 1920.
 pub const LARGE_AT: i64 = 1280
 
-# The baked face a screen of `width` pixels uses.
-pub enum Face
-    Small
-    Large
+# The pixel sizes px_for picks between.
+pub const SMALL_PX: i64 = 16
+pub const LARGE_PX: i64 = 18
 
-# A glyph's packed coverage: two pixels per byte, high nibble first, as the
-# baked table stores it. `first_pixel` is 0 or 1: which pixel of `bytes`'
-# first byte is the glyph's (0, 0), because an odd-width glyph need not start
+# The smallest and largest pixel size a MonoFont rasterizes; a request
+# outside them is clamped.
+pub const MIN_PX: i64 = 6
+pub const MAX_PX: i64 = 72
+
+# Coverage is stored as 16 levels, 17 apart on 0..255.
+const LEVEL_STEP: u8 = 17
+const TOP_LEVEL: i64 = 15
+
+# The codepoint whose advance sets the cell's width.
+const WIDTH_GLYPH: u32 = 'M' as u32
+
+# The most font units an em, an advance or an ascender may span: TrueType's
+# own limit on unitsPerEm. Above it a cell would be absurd at any size.
+const MAX_FONT_UNITS: i64 = 16384
+
+# Why a MonoFont could not be made.
+pub enum MonoError
+    Unreadable(StrView)         # the file could not be read: angelo's reason
+    NotTrueType(StrView)        # the bytes are not a TrueType font: angelo's reason
+    NoWidthGlyph                # the font has no 'M' to take the cell's width from
+    BadMetrics                  # an em, advance, ascender or descender out of range
+
+impl MonoError
+    # A sentence saying what went wrong, for a message to a person.
+    pub fn describe(self: @MonoError) -> String
+        var text: String = string_from("")
+        match *self
+            MonoError.Unreadable(why) => format_into(@&text, "the font file cannot be read: {why}")
+            MonoError.NotTrueType(why) => format_into(@&text, "the font is not TrueType: {why}")
+            MonoError.NoWidthGlyph => format_into(@&text, "the font has no 'M' to size its cell by")
+            MonoError.BadMetrics =>
+                format_into(@&text, "the font's em, advance or ascent is out of range")
+        text
+
+# One pixel size of the face: its cell and its glyphs' packed coverage. A
+# view into a table its MonoFont owns, so the MonoFont must outlive it.
+pub struct Face
+    px: i64
+    cell_w: i64
+    cell_h: i64
+    table: [u8]     # GLYPH_COUNT cells, 16 levels, two pixels per byte, high nibble first
+
+# A glyph's packed coverage: two pixels per byte, high nibble first, as a
+# size's table stores it. `first_pixel` is 0 or 1: which pixel of `bytes`'
+# first byte is the glyph's (0, 0), because an odd-sized cell need not start
 # on a byte boundary.
 pub struct PackedGlyph
     bytes: [u8]
@@ -80,38 +132,33 @@ impl PackedGlyph
     pub fn first_pixel(self: @PackedGlyph) -> i64
         self.first_pixel
 
-# The face a screen of `width` pixels draws with.
-pub fn face_for(width: i64) -> Face
-    if width > LARGE_AT
-        Face.Large
-    else
-        Face.Small
-
 impl Face
+    # The pixel size, one em, the face was rasterized at.
+    pub fn px(self: Face) -> i64
+        self.px
+
     # The cell's width in pixels: the advance from one column to the next.
     pub fn cell_w(self: Face) -> i64
-        match self
-            Face.Small => FONT_CELL_W_SMALL
-            Face.Large => FONT_CELL_W_LARGE
+        self.cell_w
 
     # The cell's height in pixels: the advance from one row to the next.
     pub fn cell_h(self: Face) -> i64
-        match self
-            Face.Small => FONT_CELL_H_SMALL
-            Face.Large => FONT_CELL_H_LARGE
+        self.cell_h
 
     # How much of pixel (x, y) of codepoint `c`'s glyph is ink, 0..255. Zero
     # outside the cell.
     pub fn coverage(self: Face, c: u32, x: i64, y: i64) -> u8
-        match self
-            Face.Small =>
-                coverage_in(
-                    @FONT_COVERAGE_SMALL, FONT_CELL_W_SMALL, FONT_CELL_H_SMALL, c, x, y
-                )
-            Face.Large =>
-                coverage_in(
-                    @FONT_COVERAGE_LARGE, FONT_CELL_W_LARGE, FONT_CELL_H_LARGE, c, x, y
-                )
+        if x < 0 or y < 0 or x >= self.cell_w or y >= self.cell_h
+            return 0
+        let at: i64 = (glyph_index(c) * self.cell_h + y) * self.cell_w + x
+        let packed: u8 = self.table[at / 2]
+        let level: u8 = if (at % 2) == 0 then (packed >> 4) else (packed & 0x0F)
+        level * LEVEL_STEP
+
+    # Every glyph's packed coverage, in glyph_index order: cell_w * cell_h
+    # pixels each, 16 levels, two pixels per byte, high nibble first.
+    pub fn table(self: Face) -> [u8]
+        self.table
 
     # True when more than half of pixel (x, y) of codepoint `c`'s glyph is ink.
     pub fn on(self: Face, c: u32, x: i64, y: i64) -> bool
@@ -121,31 +168,190 @@ impl Face
     # per-pixel `coverage` call is a function call and a division each, and
     # a full 1080p screen is two million of them.
     pub fn glyph(self: Face, c: u32) -> PackedGlyph
-        match self
-            Face.Small =>
-                packed_glyph(@FONT_COVERAGE_SMALL, FONT_CELL_W_SMALL, FONT_CELL_H_SMALL, c)
-            Face.Large =>
-                packed_glyph(@FONT_COVERAGE_LARGE, FONT_CELL_W_LARGE, FONT_CELL_H_LARGE, c)
+        let cell: i64 = self.cell_w * self.cell_h
+        let start: i64 = glyph_index(c) * cell
+        let end: i64 = start + cell
+        PackedGlyph {
+            bytes: self.table.slice(start / 2, (end + 1) / 2),
+            first_pixel: start % 2,
+        }
 
-# `c`'s packed bytes in `table`. A glyph's pixels are contiguous in the
-# table, so a glyph is a byte range plus the pixel its first byte starts at.
-fn packed_glyph(table: [u8], cw: i64, ch: i64, c: u32) -> PackedGlyph
-    let start: i64 = glyph_index(c) * ch * cw
-    let end: i64 = start + ch * cw
-    PackedGlyph {
-        bytes: table.slice(start / 2, (end + 1) / 2),
-        first_pixel: start % 2,
-    }
+# The pixel size a screen `width` pixels wide draws with.
+pub fn px_for(width: i64) -> i64
+    if width > LARGE_AT
+        LARGE_PX
+    else
+        SMALL_PX
 
-# The coverage at one pixel of one glyph in a face's packed table: 16 levels,
-# two pixels per byte, high nibble first.
-fn coverage_in(table: [u8], cw: i64, ch: i64, c: u32, x: i64, y: i64) -> u8
-    if x < 0 or y < 0 or x >= cw or y >= ch
-        return 0
-    let at: i64 = (glyph_index(c) * ch + y) * cw + x
-    let packed: u8 = table[at / 2]
-    let level: u8 = if (at % 2) == 0 then (packed >> 4) else (packed & 0x0F)
-    level * 17
+# One size's cell: its width and height, and the row its baseline is on.
+struct CellMetrics
+    px: i64
+    cell_w: i64
+    cell_h: i64
+    baseline: i64
+
+# One rasterized size: its cell and the packed coverage its Faces view.
+struct SizeTable
+    cell: CellMetrics
+    packed: Vec<u8>     # GLYPH_COUNT cells, 16 levels, two pixels per byte
+
+impl SizeTable
+    # A view of this size, valid while the table lives.
+    fn face(self: @SizeTable) -> Face
+        Face {
+            px: self.cell.px,
+            cell_w: self.cell.cell_w,
+            cell_h: self.cell.cell_h,
+            table: span_from_vec(@self.packed),
+        }
+
+# The terminal face's font and every size of it rasterized so far.
+pub struct MonoFont
+    font: Font
+    units_per_em: i64
+    ascender: i64       # font units above the baseline
+    descender: i64      # font units below it, positive
+    advance: i64        # font units from one column to the next
+    sizes: Vec<SizeTable>
+
+impl MonoFont
+    # The face in the TrueType file at `path`.
+    pub fn load(path: StrView) -> Result<MonoFont, MonoError>
+        match read_file_bytes(path)
+            Ok(data) => MonoFont.from_bytes(data)
+            Err(why) => Err(MonoError.Unreadable(why))
+
+    # The face in the TrueType font `data`.
+    pub fn from_bytes(data: Vec<u8>) -> Result<MonoFont, MonoError>
+        match load_font_data(data)
+            Ok(f) => mono_font_from(f)
+            Err(why) => Err(MonoError.NotTrueType(why))
+
+    # The face at `px` pixels per em, clamped to MIN_PX..MAX_PX: rasterized
+    # the first time a size is asked for, the cached table after.
+    pub fn face(self: @&MonoFont, px: i64) -> Face
+        let size: i64 = int_clamp(px, MIN_PX, MAX_PX)
+        for i in 0..self.sizes.len()
+            let known: @SizeTable = @self.sizes[i]
+            if known.cell.px == size
+                return known.face()
+        self.sizes.push(self.rasterize(self.cell_at(size)))
+        let added: @SizeTable = @self.sizes[self.sizes.len() - 1]
+        added.face()
+
+    # The face a screen `width` pixels wide draws with.
+    pub fn face_for(self: @&MonoFont, width: i64) -> Face
+        self.face(px_for(width))
+
+    # How many sizes have been rasterized: each is done once.
+    pub fn rasterized_sizes(self: @MonoFont) -> i64
+        self.sizes.len()
+
+    # The cell at `px`: the advance and the ascender and descender, each
+    # rounded up, plus a pixel of side bearing and one below the baseline.
+    fn cell_at(self: @MonoFont, px: i64) -> CellMetrics
+        let baseline: i64 = ceil_div(self.ascender * px, self.units_per_em)
+        CellMetrics {
+            px: px,
+            cell_w: ceil_div(self.advance * px, self.units_per_em) + 1,
+            cell_h: baseline + ceil_div(self.descender * px, self.units_per_em) + 1,
+            baseline: baseline,
+        }
+
+    # Every glyph in `cell`, packed into a table.
+    fn rasterize(self: @&MonoFont, cell: CellMetrics) -> SizeTable
+        var levels: Vec<u8> = vec_with_cap<u8>(cell.cell_w * cell.cell_h * GLYPH_COUNT)
+        let blank: Vec<u8> = Bitmap.new(cell.cell_w as u32, cell.cell_h as u32).data
+        let replacement: Vec<u8> = match self.glyph_coverage(REPLACEMENT_CHARACTER, cell)
+            Some(drawn) => drawn
+            None => blank
+        for range in GLYPH_RANGES
+            for cp in range.first..=range.last
+                if is_cell_art(cp)
+                    push_levels(@&levels, @draw_cell_art(cp, cell.cell_w, cell.cell_h))
+                else
+                    match self.glyph_coverage(cp, cell)
+                        Some(drawn) => push_levels(@&levels, @drawn)
+                        None => push_levels(@&levels, @replacement)
+        push_levels(@&levels, @replacement)
+        SizeTable { cell: cell, packed: pack_levels(@levels) }
+
+    # Codepoint `cp`'s outline, its flat edges snapped to whole rows, drawn
+    # in `cell` with its origin at the cell's left edge on the baseline: one
+    # coverage byte per pixel. None when the
+    # font has no glyph for `cp`.
+    fn glyph_coverage(self: @&MonoFont, cp: u32, cell: CellMetrics) -> Option<Vec<u8>>
+        let id: u16 = self.font.glyph_id(cp)?
+        var bitmap = Bitmap.new(cell.cell_w as u32, cell.cell_h as u32)
+        match self.font.glyph_outline(id)
+            Some(outline) =>
+                let em: u16 = self.units_per_em as u16
+                let hinted = snap_horizontal_edges(@outline, em, cell.px as u32)
+                let origin = Point2D.new(0.0, cell.baseline as f32)
+                rasterize_into(@hinted, em, cell.px as u32, @&bitmap, origin)
+            None => pass
+        Some(bitmap.data)
+
+# A MonoFont over a loaded font, its cell metrics read from it and checked:
+# they come from the file, and a cell is sized from them.
+fn mono_font_from(f: Font) -> Result<MonoFont, MonoError>
+    var font: Font = f
+    let metrics = font.metrics()
+    let advance: i64 = match font.glyph_id(WIDTH_GLYPH)
+        Some(id) =>
+            match font.glyph_metrics(id)
+                Some(m) => m.advance_width as i64
+                None => return Err(MonoError.NoWidthGlyph)
+        None => return Err(MonoError.NoWidthGlyph)
+    let units_per_em: i64 = metrics.units_per_em as i64
+    let ascender: i64 = metrics.ascender as i64
+    let descender: i64 = 0 - metrics.descender as i64
+    checked_metrics(units_per_em, advance, ascender, descender)?
+    Ok(MonoFont {
+        font: font,
+        units_per_em: units_per_em,
+        ascender: ascender,
+        descender: descender,
+        advance: advance,
+        sizes: vec_new<SizeTable>(),
+    })
+
+# Ok when the em and the advance are at least a unit, the ascender and
+# descender (both measured away from the baseline) at least none, and none
+# of them past MAX_FONT_UNITS; BadMetrics otherwise.
+fn checked_metrics(
+    units_per_em: i64, advance: i64, ascender: i64, descender: i64
+) -> Result<(), MonoError>
+    if not in_font_units(units_per_em, 1) or not in_font_units(advance, 1)
+        return Err(MonoError.BadMetrics)
+    if not in_font_units(ascender, 0) or not in_font_units(descender, 0)
+        return Err(MonoError.BadMetrics)
+    Ok(())
+
+# True when `n` is from `least` to MAX_FONT_UNITS.
+fn in_font_units(n: i64, least: i64) -> bool
+    n >= least and n <= MAX_FONT_UNITS
+
+# `n / d` rounded up, for n >= 0 and d > 0.
+fn ceil_div(n: i64, d: i64) -> i64
+    (n + d - 1) / d
+
+# `coverage`'s bytes, 0..255, appended to `levels` as 0..15 levels.
+fn push_levels(levels: @&Vec<u8>, coverage: @Vec<u8>)
+    for i in 0..coverage.len()
+        let level: i64 = (coverage.get(i) as i64 + 8) / LEVEL_STEP as i64
+        levels.push(int_min(level, TOP_LEVEL) as u8)
+
+# `levels` two to a byte, high nibble first; an odd last level is padded.
+fn pack_levels(levels: @Vec<u8>) -> Vec<u8>
+    let n: i64 = levels.len()
+    var packed: Vec<u8> = vec_with_cap<u8>((n + 1) / 2)
+    for pair in 0..(n + 1) / 2
+        let i: i64 = pair * 2
+        let high: u8 = levels.get(i)
+        let low: u8 = if i + 1 < n then levels.get(i + 1) else 0
+        packed.push((high << 4) | low)
+    packed
 
 # `fg` at coverage `a` (0 blank, 255 ink) over `bg`, both 0x00RRGGBB.
 pub fn blend(bg: u32, fg: u32, a: u8) -> u32
@@ -159,7 +365,7 @@ pub fn blend(bg: u32, fg: u32, a: u8) -> u32
     (r << 16) | (g << 8) | b
 
 [[test]]
-fn test_has_glyph_follows_the_baked_ranges() -> i32
+fn test_has_glyph_follows_the_held_ranges() -> i32
     assert has_glyph('A' as u32), "printable ASCII"
     assert has_glyph(0xE9), "Latin-1"
     assert has_glyph(0x2502), "box drawing"
@@ -171,12 +377,41 @@ fn test_has_glyph_follows_the_baked_ranges() -> i32
     0
 
 [[test]]
-fn test_glyph_outside_the_ranges_is_the_replacement() -> i32
-    let face = Face.Small
-    let want = face.glyph(0xFFFD)
-    let got = face.glyph(0x2713)
-    assert got.first_pixel() == want.first_pixel(), "same start"
-    assert got.bytes().len == want.bytes().len, "same length"
-    for i in 0..want.bytes().len
-        assert got.bytes()[i] == want.bytes()[i], "same coverage"
+fn test_px_for_switches_above_large_at() -> i32
+    assert px_for(LARGE_AT) == SMALL_PX, "at the switch"
+    assert px_for(LARGE_AT + 1) == LARGE_PX, "above it"
+    0
+
+[[test]]
+fn test_pack_levels_is_high_nibble_first() -> i32
+    var levels: Vec<u8> = vec_new<u8>()
+    levels.push(1)
+    levels.push(15)
+    levels.push(7)
+    let packed: Vec<u8> = pack_levels(@levels)
+    assert packed.len() == 2, "an odd count pads"
+    assert packed.get(0) == 0x1F, "first pair"
+    assert packed.get(1) == 0x70, "the pad is blank"
+    0
+
+
+[[test_helper]]
+fn refuses(units_per_em: i64, advance: i64, ascender: i64, descender: i64) -> bool
+    match checked_metrics(units_per_em, advance, ascender, descender)
+        Ok(_) => false
+        Err(e) =>
+            match e
+                MonoError.BadMetrics => true
+                _ => false
+
+[[test]]
+fn test_metrics_out_of_range_are_refused() -> i32
+    assert not refuses(1000, 600, 1020, 300), "JetBrains Mono's own"
+    assert not refuses(1000, 600, 1020, 0), "a font with no descent"
+    assert refuses(0, 600, 1020, 300), "an empty em"
+    assert refuses(1000, 0, 1020, 300), "no advance"
+    assert refuses(1000, 600, -1, 300), "an ascender below the baseline"
+    assert refuses(1000, 600, 1020, -1), "a descender above it"
+    assert refuses(MAX_FONT_UNITS + 1, 600, 1020, 300), "too many units an em"
+    assert refuses(1000, 600, MAX_FONT_UNITS + 1, 300), "an ascender past the limit"
     0

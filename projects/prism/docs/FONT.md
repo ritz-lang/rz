@@ -1,56 +1,73 @@
 # The session's text face
 
-The terminal and the login draw JetBrains Mono NL Regular (SIL OFL,
-`fonts/OFL.txt`) at 1:1: one coverage level is one screen pixel. The session
-picks a baked face by the frame's width, so the same grid reads well on a
-small frame and on a desktop monitor.
+The terminal, the session and the unlock prompt draw JetBrains Mono NL
+Regular (SIL OFL; the file and its licence are in `angelo/fonts`) at 1:1:
+one coverage level is one screen pixel. The face is rasterized at run
+time, at any pixel size, by angelo's `MonoFont` (`angelo/src/mono.ritz`)
+from the TrueType file the image ships at `/usr/share/fonts/JetBrainsMonoNL-Regular.ttf` (`MONO_FONT_PATH` in
+`src/term/font.ritz`; `harland/tools/mkinitramfs.py` packs it into every
+image). The session picks a size by the frame's width, so the same grid reads
+well on a small frame and on a desktop monitor.
 
-| Frame width | Face | Point size | Cell | Grid at the size |
-|---|---|---|---|---|
-| 1280 or under | small | 16px | 11x23 | — |
-| above 1280 | large | 18px | 12x26 | 129x32 at 1600x900, 156x39 at 1920x1080 |
+| Frame width | Size | Cell | Grid at the size |
+|---|---|---|---|
+| 1280 or under | `SMALL_PX`, 16px | 11x23 | — |
+| above 1280 | `LARGE_PX`, 18px | 12x26 | 129x32 at 1600x900, 156x39 at 1920x1080 |
 
-`LARGE_AT` in angelo's `src/mono.ritz` is the switch. A screen wider than it
-draws the large face; the boot's 1600x900 GOP mode and a 1920x1080 desktop
-both do.
+`LARGE_AT` in angelo's `src/mono.ritz` is the switch, `px_for` the choice
+and `MonoFont.face_for` the face it names. Any other size is one
+`MonoFont.face(px)` away (clamped to `MIN_PX..MAX_PX`).
 
 ## The cell
 
-The cell is not a padded box chosen by hand. `tools/bake_font.py` reads the
-font's metrics and derives it:
+The cell is not a padded box chosen by hand. `MonoFont` derives it from the
+font's metrics at the size:
 
-- width: the advance rounded up, plus one pixel of side bearing;
-- height: the ascender and the descender, plus one pixel below the baseline,
-  so a descender never touches the next row.
+- width: the advance of `M` rounded up, plus one pixel of side bearing;
+- height: the ascender and the descender, each rounded up, plus one pixel
+  below the baseline, so a descender never touches the next row.
 
-The baked cells are `FONT_CELL_W_*` / `FONT_CELL_H_*` in
-angelo's `src/mono_data.ritz`, next to the coverage tables. Every glyph of a
-face is rasterised into that one cell, so the grid is dense: no cell carries
-padding a screen could spend on another column.
+Every glyph of a size is rasterized into that one cell, its origin on the
+cell's left edge and its baseline the rounded-up ascender below the top, so
+the grid is dense: no cell carries padding a screen could spend on another
+column.
 
-## Changing the size
+## The cache
 
-The size is a bake-time choice, not a runtime setting:
+A size is rasterized the first time it is asked for, every glyph at once
+(printable ASCII, Latin-1, box drawing, block elements, geometric shapes and
+U+FFFD), into a table of 16 coverage levels, two pixels per byte, high nibble
+first, row-major. The `MonoFont` keeps the table; a `Face` is a view of one
+size's table and its cell, so the `MonoFont` must outlive its faces. Asking
+for a size again returns the cached table.
 
-1. Change `LARGE_POINT` (or pass `--large-point`) in `tools/bake_font.py`.
-2. Regenerate the tables:
+Box drawing (U+2500-257F) and block elements (U+2580-259F) are drawn by
+angelo's `src/cell_art.ritz` rather than taken from the font: the font's
+glyphs stop short of the cell's edges, and these must tile without a gap.
 
-   ```bash
-   pip install pillow
-   python3 projects/prism/tools/bake_font.py
-   ```
+## How close it is to FreeType
 
-3. Pin the new cell in `test/test_aa.ritz` (`test_large_face_is_18px`) and
-   run `./rz test prism`.
+The face was baked by FreeType (through Pillow) at 16 and 18px until the
+runtime rasterizer replaced it. Those two tables are kept, only as the
+reference angelo's `src/mono_test.ritz` measures the rasterizer against
+(`src/mono_data.ritz`; no binary imports it): the cells match exactly, the
+outline glyphs' mean coverage difference stays under `MEAN_DIFF_MAX` and each
+glyph's under `GLYPH_MEAN_DIFF_MAX`.
 
-`--large-point 20` rebakes the 20px large face (a 13x28 cell, 144x36 at
-1920x1080), so an old size stays reproducible. `--small-point` does the same
-for the small face.
+Before it rasterizes a glyph, angelo applies a light vertical hint
+(`angelo/src/raster/hint.ritz`): every flat horizontal edge snaps to a whole
+pixel row, a stem keeps at least one row, and the points between edges move
+with them. Without it a one-pixel bar (`_`, `-`, the arms of `E`) straddles
+two rows at half ink and reads as a grey smear. Nothing is hinted
+horizontally.
 
-The coverage is 16 levels, two pixels per byte, high nibble first, row-major;
-angelo's `mono.ritz` reads it (prism's `term/font.ritz` re-exports it), and both `tools/render_preview.py --session`
-and Indium's boot screendump decoder follow the same tables and cell metrics.
-A preview at a given frame size is one command:
+## Reading a screen back
+
+The host tools that turn a prism frame back into text read the same face:
+angelo's `mono-face TTF PX` prints a size's cell and packed table, and
+`indium/tools/prism_session.py` (the boot harness) and
+`tools/render_preview.py --session` build and run it. A preview at a given
+frame size is one command:
 
 ```bash
 python3 projects/prism/tools/render_preview.py --session --width 1920 --height 1080
