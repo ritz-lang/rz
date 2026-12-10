@@ -1,0 +1,323 @@
+# Unpacking a root archive: entry paths kept under the root, symlinks
+# resolved to the file they end at, and a small archive unpacked for real.
+import ritzlib.fs { is_dir, is_file, read_file, remove_dir_all, stat }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import squeeze.compress { Level, gzip_encode }
+import squeeze.tar { TAR_BLOCK }
+
+import lib.rootfs
+
+const CHECKSUM_AT: i64 = 148
+const CHECKSUM_LEN: i64 = 8
+
+# A ustar archive under construction, laid out as POSIX gives it.
+struct Archive
+    bytes: Vec<u8>
+
+fn archive_new() -> Archive
+    Archive { bytes: vec_new<u8>() }
+
+# `value` as `width - 1` octal digits and a NUL, into `block` at `at`.
+fn put_octal(block: @&Vec<u8>, at: i64, width: i64, value: i64)
+    var v: i64 = value
+    var i: i64 = width - 2
+    while i >= 0
+        block.set(at + i, ('0' as i64 + v % 8) as u8)
+        v = v / 8
+        i -= 1
+    block.set(at + width - 1, 0)
+
+fn put_text(block: @&Vec<u8>, at: i64, text: StrView)
+    for i in 0..text.len
+        block.set(at + i, text.get(i))
+
+impl Archive
+    fn add(self: @&Archive, name: StrView, flag: u8, link: StrView, data: StrView)
+        var block: Vec<u8> = vec_new<u8>()
+        for _ in 0..TAR_BLOCK
+            block.push(0)
+        put_text(@&block, 0, name)
+        put_octal(@&block, 100, 8, 493)
+        put_octal(@&block, 124, 12, data.len)
+        block.set(156, flag)
+        put_text(@&block, 157, link)
+        put_text(@&block, 257, "ustar\0")
+        for i in 0..CHECKSUM_LEN
+            block.set(CHECKSUM_AT + i, ' ')
+        var sum: i64 = 0
+        for i in 0..TAR_BLOCK
+            sum += block.get(i) as i64
+        put_octal(@&block, CHECKSUM_AT, 7, sum)
+        self.bytes.push_span(span_from_vec(@block))
+        self.bytes.push_view(data)
+        while self.bytes.len % TAR_BLOCK != 0
+            self.bytes.push(0)
+
+    fn end(self: @&Archive)
+        for _ in 0..(2 * TAR_BLOCK)
+            self.bytes.push(0)
+
+[[test_helper]]
+fn expect_path(got: Option<String>, want: StrView)
+    match got
+        Some(p) =>
+            assert p.eq(want), "the resolved path"
+        None =>
+            assert false, "the path stays in the root"
+
+[[test_helper]]
+fn expect_end(got: Result<String, LinkError>, want: StrView)
+    match got
+        Ok(p) =>
+            assert p.eq(want), "the resolved path"
+        Err(_) =>
+            assert false, "the chain ends in the root"
+
+fn is_loop(got: Result<String, LinkError>) -> bool
+    match got
+        Ok(_) => false
+        Err(e) =>
+            match e
+                LinkError.Loop => true
+                LinkError.Escapes => false
+
+fn is_escape(got: Result<String, LinkError>) -> bool
+    match got
+        Ok(_) => false
+        Err(e) =>
+            match e
+                LinkError.Escapes => true
+                LinkError.Loop => false
+
+[[test]]
+fn test_rootfs_path_normalises_inside_the_root() -> i32
+    expect_path(rootfs_path("./etc/hostname"), "etc/hostname")
+    expect_path(rootfs_path("/etc//apk/./keys/"), "etc/apk/keys")
+    expect_path(rootfs_path("usr/lib/../bin"), "usr/bin")
+    expect_path(rootfs_path("./"), "")
+    0
+
+[[test]]
+fn test_rootfs_path_refuses_an_escape() -> i32
+    assert rootfs_path("../etc/passwd").is_none(), "a leading .."
+    assert rootfs_path("usr/../../x").is_none(), ".. past the root"
+    assert rootfs_path("/..").is_none(), "an absolute .."
+    assert rootfs_path("a\0b").is_none(), "a NUL in a name"
+    0
+
+[[test]]
+fn test_symlink_target_resolves_relative_and_absolute_text() -> i32
+    expect_path(symlink_target("lib/libc.musl-x86_64.so.1", "ld-musl-x86_64.so.1"), "lib/ld-musl-x86_64.so.1")
+    expect_path(symlink_target("bin/sh", "/bin/busybox"), "bin/busybox")
+    expect_path(symlink_target("usr/bin/env", "../../bin/busybox"), "bin/busybox")
+    expect_path(symlink_target("top", "file"), "file")
+    0
+
+[[test]]
+fn test_symlink_target_refuses_an_escape() -> i32
+    assert symlink_target("usr/bin/x", "../../../etc/passwd").is_none(), "relative escape"
+    assert symlink_target("x", "/../x").is_none(), "absolute escape"
+    0
+
+fn link(path: StrView, text: StrView) -> LinkEntry
+    LinkEntry { path: string_from(path), text: text }
+
+[[test]]
+fn test_follow_symlinks_walks_a_chain_and_a_linked_directory() -> i32
+    var links = vec_new<LinkEntry>()
+    links.push(link("bin/sh", "busybox"))
+    links.push(link("bin/busybox", "/usr/real/busybox"))
+    links.push(link("lib64", "usr/lib"))
+    expect_end(follow_symlinks(@links, "bin/sh"), "usr/real/busybox")
+    expect_end(follow_symlinks(@links, "lib64/libz.so"), "usr/lib/libz.so")
+    expect_end(follow_symlinks(@links, "etc/plain"), "etc/plain")
+    0
+
+[[test]]
+fn test_follow_symlinks_refuses_loops_and_escapes() -> i32
+    var links = vec_new<LinkEntry>()
+    links.push(link("a", "b"))
+    links.push(link("b", "a"))
+    links.push(link("out", "../../x"))
+    assert is_loop(follow_symlinks(@links, "a")), "a loop"
+    assert is_escape(follow_symlinks(@links, "out")), "an escape"
+    0
+
+[[test]]
+fn test_follow_symlinks_stops_a_chain_past_the_hop_limit() -> i32
+    var links = vec_new<LinkEntry>()
+    let names: [10]StrView = ["l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9"]
+    for i in 0..9
+        links.push(link(names[i], names[i + 1]))
+    assert is_loop(follow_symlinks(@links, "l0")), "nine hops is a loop"
+    expect_end(follow_symlinks(@links, "l2"), "l9")
+    0
+
+fn sample_archive() -> Archive
+    var a = archive_new()
+    a.add("./etc/", '5', "", "")
+    a.add("./etc/hostname", '0', "", "alpine\n")
+    a.add("./bin/busybox", '0', "", "BUSYBOX")
+    a.add("./bin/sh", '2', "busybox", "")
+    a.add("./usr/bin/env", '2', "../../bin/busybox", "")
+    a.add("./etc/hostname.bak", '1', "./etc/hostname", "")
+    a.add("./var/empty/", '5', "", "")
+    a.add("./etc/to-dir", '2', "/var/empty", "")
+    a.add("./etc/dangling", '2', "missing", "")
+    a.add("./dev/null", '3', "", "")
+    a.end()
+    a
+
+[[test_helper]]
+fn expect_text(path: StrView, want: StrView)
+    match read_file(path)
+        Ok(text) =>
+            assert text.eq(want), "the file's bytes"
+        Err(_) =>
+            assert false, "the file reads"
+
+[[test_helper]]
+fn expect_same_file(a: StrView, b: StrView)
+    match stat(a)
+        Ok(sa) =>
+            match stat(b)
+                Ok(sb) =>
+                    assert sa.st_ino == sb.st_ino, "one file under two names"
+                Err(_) =>
+                    assert false, "the link exists"
+        Err(_) =>
+            assert false, "the file exists"
+
+[[test_helper]]
+fn check_sample_tree(root: StrView, done: Unpacked)
+    assert done.files == 2, "two files"
+    assert done.dirs == 2, "two directories"
+    assert done.links == 3, "a hard link and two symlinks"
+    assert done.skipped == 3, "a link to a directory, a dangling link, a device"
+    var hostname = string_from(root)
+    format_into(@&hostname, "/etc/hostname")
+    expect_text(hostname.as_view(), "alpine\n")
+    var bak = string_from(root)
+    format_into(@&bak, "/etc/hostname.bak")
+    expect_same_file(hostname.as_view(), bak.as_view())
+    var busybox = string_from(root)
+    format_into(@&busybox, "/bin/busybox")
+    var sh = string_from(root)
+    format_into(@&sh, "/bin/sh")
+    var env = string_from(root)
+    format_into(@&env, "/usr/bin/env")
+    expect_text(sh.as_view(), "BUSYBOX")
+    expect_same_file(busybox.as_view(), sh.as_view())
+    expect_same_file(busybox.as_view(), env.as_view())
+    var empty = string_from(root)
+    format_into(@&empty, "/var/empty")
+    assert is_dir(empty.as_view()), "the directory"
+    var to_dir = string_from(root)
+    format_into(@&to_dir, "/etc/to-dir")
+    assert not is_file(to_dir.as_view()), "a link to a directory is skipped"
+
+[[test]]
+fn test_unpack_rootfs_writes_files_dirs_and_links() -> i32
+    let a = sample_archive()
+    let root: String = sandbox_path("lx_rootfs", "plain")
+    let result: Result<Unpacked, RootfsError> = unpack_rootfs(span_from_vec(@a.bytes), root.as_view())
+    var done = Unpacked { files: 0, dirs: 0, links: 0, skipped: 0 }
+    var unpacked: bool = false
+    match result
+        Ok(d) =>
+            done = d
+            unpacked = true
+        Err(_) => pass
+    if unpacked
+        check_sample_tree(root.as_view(), done)
+    let removed = remove_dir_all(root.as_view())
+    assert unpacked, "the archive unpacks"
+    assert removed.is_ok(), "the tree is removed"
+    0
+
+[[test]]
+fn test_unpack_rootfs_gz_inflates_then_unpacks() -> i32
+    let a = sample_archive()
+    let gz: Vec<u8> = match gzip_encode(span_from_vec(@a.bytes), Level.Default)
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the archive compresses"
+            vec_new<u8>()
+    let root: String = sandbox_path("lx_rootfs", "gz")
+    let result: Result<Unpacked, RootfsError> = unpack_rootfs_gz(span_from_vec(@gz), root.as_view())
+    let removed = remove_dir_all(root.as_view())
+    match result
+        Ok(done) =>
+            assert done.files == 2, "the files"
+            assert done.links == 3, "the links"
+        Err(_) =>
+            assert false, "the archive unpacks"
+    assert removed.is_ok(), "the tree is removed"
+    0
+
+[[test]]
+fn test_unpack_rootfs_refuses_an_entry_that_leaves_the_root() -> i32
+    var a = archive_new()
+    a.add("../escaped", '0', "", "x")
+    a.end()
+    let root: String = sandbox_path("lx_rootfs", "escape")
+    let result: Result<Unpacked, RootfsError> = unpack_rootfs(span_from_vec(@a.bytes), root.as_view())
+    let removed = remove_dir_all(root.as_view())
+    match result
+        Ok(_) =>
+            assert false, "the escape is refused"
+        Err(e) =>
+            assert e.describe().eq("../escaped: leaves the root"), "names the path"
+    assert removed.is_ok(), "the tree is removed"
+    0
+
+[[test]]
+fn test_unpack_rootfs_names_a_hard_link_into_a_symlink_loop() -> i32
+    var a = archive_new()
+    a.add("a", '2', "b", "")
+    a.add("b", '2', "a", "")
+    a.add("h", '1', "a", "")
+    a.end()
+    let root: String = sandbox_path("lx_rootfs", "loop")
+    let result: Result<Unpacked, RootfsError> = unpack_rootfs(span_from_vec(@a.bytes), root.as_view())
+    let removed = remove_dir_all(root.as_view())
+    match result
+        Ok(_) =>
+            assert false, "a link into a loop is refused"
+        Err(e) =>
+            assert e.describe().eq("h: its links never end"), "names the link and the loop"
+    assert removed.is_ok(), "the tree is removed"
+    0
+
+[[test]]
+fn test_unpack_rootfs_reports_a_broken_archive() -> i32
+    var a = archive_new()
+    a.add("f", '0', "", "x")
+    let root: String = sandbox_path("lx_rootfs", "broken")
+    let result: Result<Unpacked, RootfsError> = unpack_rootfs(span_from_vec(@a.bytes), root.as_view())
+    let removed = remove_dir_all(root.as_view())
+    match result
+        Ok(_) =>
+            assert false, "an archive without its end is refused"
+        Err(e) =>
+            match e
+                Archive(_) => pass
+                _ =>
+                    assert false, "a tar error"
+    assert removed.is_ok(), "the tree is removed"
+    let bad_gz: [4]u8 = [1, 2, 3, 4]
+    match unpack_rootfs_gz(@bad_gz, root.as_view())
+        Ok(_) =>
+            assert false, "not gzip"
+        Err(e) =>
+            match e
+                Gzip(_) => pass
+                _ =>
+                    assert false, "a gzip error"
+    0

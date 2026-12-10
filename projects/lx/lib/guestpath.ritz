@@ -1,0 +1,129 @@
+# Guest paths: absolute and normalised in the guest's view, then placed on
+# the host under the guest's root.
+#
+# Harland has no symlinks, so `..` is resolved by the text alone. A guest
+# with a root sees `root` + its path, except under /home, which is the
+# host's own: the user's files keep their path inside.
+
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+# The host directories a rooted guest sees at the same path. Harland has
+# no /dev, so the guest keeps the root's own.
+const BINDS: [1]StrView = ["/home"]
+
+# Why a path could not be built.
+pub enum PathError
+    TooLong             # longer than a guest path, or than a PathBuf holds
+    NoCwd               # a relative path, and the working directory is not absolute
+
+# The longest guest path, as Linux paths are copied in.
+pub const GUEST_PATH_CAP: i64 = 128
+# The longest path a PathBuf holds: a root and a guest path under it.
+pub const PATH_BUF_CAP: i64 = 256
+
+# One path kept by value: a task's working directory, the guest's root, a
+# guest path placed on the host.
+pub struct PathBuf
+    bytes: [PATH_BUF_CAP]u8
+    len: i64
+
+impl PathBuf
+    # `/`.
+    pub fn slash() -> PathBuf
+        var buf = PathBuf.empty()
+        buf.bytes[0] = '/'
+        buf.len = 1
+        buf
+
+    # The empty path: a guest with no root of its own.
+    pub fn empty() -> PathBuf
+        PathBuf { bytes: [0; PATH_BUF_CAP], len: 0 }
+
+    # `text` as a path. Err(TooLong) past PATH_BUF_CAP.
+    pub fn from(text: StrView) -> Result<PathBuf, PathError>
+        var buf = PathBuf.empty()
+        buf.set(text)?
+        Ok(buf)
+
+    pub fn view(self: @PathBuf) -> StrView
+        strview_from_bytes(span_from_ptr<u8>(@self.bytes[0] as *u8, self.len))
+
+    # Replace the path with `text`. Err(TooLong) leaves it as it was.
+    pub fn set(self: @&PathBuf, text: StrView) -> Result<(), PathError>
+        if text.len > PATH_BUF_CAP
+            return Err(PathError.TooLong)
+        for i in 0..text.len
+            self.bytes[i] = text.get(i)
+        self.len = text.len
+        Ok(())
+
+    fn push(self: @&PathBuf, b: u8) -> Result<(), PathError>
+        if self.len >= PATH_BUF_CAP
+            return Err(PathError.TooLong)
+        self.bytes[self.len] = b
+        self.len += 1
+        Ok(())
+
+    fn push_str(self: @&PathBuf, text: StrView) -> Result<(), PathError>
+        for b in text
+            self.push(b)?
+        Ok(())
+
+    # Drop the last component of a normalised path; the root stays.
+    fn pop_component(self: @&PathBuf)
+        while self.len > 1 and self.bytes[self.len - 1] != '/'
+            self.len -= 1
+        if self.len > 1
+            self.len -= 1
+
+    # Fold `text`'s components onto this normalised path.
+    fn fold(self: @&PathBuf, text: StrView) -> Result<(), PathError>
+        var rest: StrView = text
+        while rest.len > 0
+            let slash: i64 = rest.find_byte('/')
+            let part: StrView = rest.take(slash)
+            rest = rest.skip(slash + 1)
+            if part.len == 0 or part.eq(".")
+                continue
+            if part.eq("..")
+                self.pop_component()
+                continue
+            if self.len > 1
+                self.push('/')?
+            self.push_str(part)?
+        Ok(())
+
+# `path` as an absolute, normalised guest path: joined to `cwd` when
+# relative, with `.`, `..` and repeated slashes folded away. `..` at the
+# root stays at the root. Err(TooLong) past GUEST_PATH_CAP.
+pub fn guest_absolute(cwd: StrView, path: StrView) -> Result<PathBuf, PathError>
+    var out: PathBuf = PathBuf.slash()
+    if not path.starts_with("/")
+        if not cwd.starts_with("/")
+            return Err(PathError.NoCwd)
+        out.fold(cwd)?
+    out.fold(path)?
+    if out.len > GUEST_PATH_CAP
+        return Err(PathError.TooLong)
+    Ok(out)
+
+# True when the guest path is at or below a directory the host binds.
+pub fn is_bound(guest: StrView) -> bool
+    for dir in BINDS
+        if guest.starts_with(dir) and (guest.len == dir.len or guest.get(dir.len) == '/')
+            return true
+    false
+
+# Where the absolute, normalised guest path lives on the host. No root, or
+# a bound directory: the same path. Otherwise `root` + path, and the
+# guest's `/` is `root` itself.
+pub fn host_path(root: StrView, guest: StrView) -> Result<PathBuf, PathError>
+    var out: PathBuf = PathBuf.empty()
+    if root.len > 0 and not is_bound(guest)
+        out.push_str(root)?
+        if guest.eq("/")
+            return Ok(out)
+    out.push_str(guest)?
+    Ok(out)

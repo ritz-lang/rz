@@ -2,13 +2,20 @@
 #
 # One u64 count, then each argument as a u64 length, that many bytes, and
 # a NUL. Count 0 is the hello guest: it keeps the fixed stack. At most
-# eight arguments.
+# eight arguments. The launch path follows as a u64 length and its bytes.
+# Then the setup: the root and the working directory, each a u64 length
+# and its bytes, and the environment, a u64 count and records shaped like
+# the arguments. A page with no setup reads as an empty one: the host maps
+# the page zeroed.
 
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.strview { StrView, strview_from_bytes }
 
 const ARG_CAP: i64 = 8
+
+# The most environment strings the setup carries.
+pub const ENV_CAP: i64 = 16
 
 # Why the block could not be written or read.
 pub enum ArgError
@@ -44,38 +51,65 @@ pub fn write_no_args(page: [u8]) -> Result<(), ArgError>
 pub fn write_arg_block(page: [u8], args: [StrView]) -> Result<i64, ArgError>
     if args.len > ARG_CAP
         return Err(ArgError.Count)
-    if page.len < 8
-        return Err(ArgError.Short)
-    put_u64(page, 0, args.len as u64)
-    var at: i64 = 8
-    for arg in args
-        if at > page.len - 8
-            return Err(ArgError.Short)
-        let room: i64 = page.len - at - 8
-        if room < 1 or arg.len > room - 1
-            return Err(ArgError.Short)
-        put_u64(page, at, arg.len as u64)
-        var j: i64 = 0
-        while j < arg.len
-            page[at + 8 + j] = arg.get(j)
-            j += 1
-        page[at + 8 + arg.len] = 0
-        at += 8 + arg.len + 1
-    Ok(at)
+    write_records(page, 0, args)
 
-# The path the host launched, packed at `at` (the end of the argument
-# records). A zero-length path stores a zero count. Err(Short) when
-# `page` cannot hold the count and the bytes.
-pub fn write_launch_path(page: [u8], at: i64, path: StrView) -> Result<(), ArgError>
+# A u64 count at `at`, then each string as a u64 length, its bytes and a
+# NUL. The value is the offset after the last record.
+fn write_records(page: [u8], at: i64, items: [StrView]) -> Result<i64, ArgError>
     if at < 0 or at > page.len - 8
         return Err(ArgError.Short)
-    if path.len > page.len - at - 8
+    put_u64(page, at, items.len as u64)
+    var end: i64 = at + 8
+    for item in items
+        if end > page.len - 8
+            return Err(ArgError.Short)
+        let room: i64 = page.len - end - 8
+        if room < 1 or item.len > room - 1
+            return Err(ArgError.Short)
+        put_u64(page, end, item.len as u64)
+        var j: i64 = 0
+        while j < item.len
+            page[end + 8 + j] = item.get(j)
+            j += 1
+        page[end + 8 + item.len] = 0
+        end += 8 + item.len + 1
+    Ok(end)
+
+# The path the host launched, packed at `at` (the end of the argument
+# records). A zero-length path stores a zero count. The value is the
+# offset after it, where the setup goes. Err(Short) when `page` cannot
+# hold the count and the bytes.
+pub fn write_launch_path(page: [u8], at: i64, path: StrView) -> Result<i64, ArgError>
+    write_text(page, at, path)
+
+# A u64 length at `at` and the bytes of `text`, with no NUL. The value is
+# the offset after them.
+fn write_text(page: [u8], at: i64, text: StrView) -> Result<i64, ArgError>
+    if at < 0 or at > page.len - 8
         return Err(ArgError.Short)
-    put_u64(page, at, path.len as u64)
+    if text.len > page.len - at - 8
+        return Err(ArgError.Short)
+    put_u64(page, at, text.len as u64)
     var j: i64 = 0
-    while j < path.len
-        page[at + 8 + j] = path.get(j)
+    while j < text.len
+        page[at + 8 + j] = text.get(j)
         j += 1
+    Ok(at + 8 + text.len)
+
+# What a guest starts in besides its argv. The views are the caller's.
+pub struct GuestSetup
+    root: StrView           # the host directory that is the guest's `/`; "" for the host's own
+    cwd: StrView            # the guest's working directory; "" for `/`
+    env: [StrView]          # NAME=value strings, at most ENV_CAP
+
+# Pack `setup` at `at`, the offset write_launch_path gave. Err(Count)
+# above ENV_CAP strings. Err(Short) when `page` cannot hold it.
+pub fn write_setup(page: [u8], at: i64, setup: @GuestSetup) -> Result<(), ArgError>
+    if setup.env.len > ENV_CAP
+        return Err(ArgError.Count)
+    let after_root: i64 = write_text(page, at, setup.root)?
+    let after_cwd: i64 = write_text(page, after_root, setup.cwd)?
+    write_records(page, after_cwd, setup.env)?
     Ok(())
 
 # The launch path stored after the arguments. An empty view when that
@@ -83,6 +117,11 @@ pub fn write_launch_path(page: [u8], at: i64, path: StrView) -> Result<(), ArgEr
 # argument record or the path runs off the page. Err(Count) when the
 # argument count itself is above eight.
 pub fn read_launch_path(page: [u8]) -> Result<StrView, ArgError>
+    let at: i64 = args_end(page)?
+    read_text(page, at)
+
+# The offset after the argument records.
+fn args_end(page: [u8]) -> Result<i64, ArgError>
     let count: i64 = read_arg_count(page)?
     var at: i64 = 8
     var i: i64 = 0
@@ -90,6 +129,11 @@ pub fn read_launch_path(page: [u8]) -> Result<StrView, ArgError>
         let len: i64 = arg_len(page, at)?
         at += 8 + len + 1
         i += 1
+    Ok(at)
+
+# The text record at `at`: an empty view when it is past the page or its
+# length is zero. Err(Short) when its bytes run off the page.
+fn read_text(page: [u8], at: i64) -> Result<StrView, ArgError>
     if at < 0 or at > page.len - 8
         return Ok("")
     let n: u64 = read_u64(page, at)
@@ -101,6 +145,58 @@ pub fn read_launch_path(page: [u8]) -> Result<StrView, ArgError>
     let start: i64 = at + 8
     if start > page.len or len > page.len - start
         return Err(ArgError.Short)
+    Ok(strview_from_bytes(page.slice(start, start + len)))
+
+# The offset after the text record at `at`. An absent record ends at `at` + 8.
+fn text_end(page: [u8], at: i64) -> Result<i64, ArgError>
+    let text: StrView = read_text(page, at)?
+    Ok(at + 8 + text.len)
+
+fn setup_at(page: [u8]) -> Result<i64, ArgError>
+    let args: i64 = args_end(page)?
+    text_end(page, args)
+
+# The guest's root, or "" for the host's own. Errors as read_launch_path.
+pub fn read_root(page: [u8]) -> Result<StrView, ArgError>
+    let at: i64 = setup_at(page)?
+    read_text(page, at)
+
+# The guest's working directory, or "" for `/`. Errors as read_launch_path.
+pub fn read_cwd(page: [u8]) -> Result<StrView, ArgError>
+    let at: i64 = setup_at(page)?
+    let cwd_at: i64 = text_end(page, at)?
+    read_text(page, cwd_at)
+
+fn env_at(page: [u8]) -> Result<i64, ArgError>
+    let at: i64 = setup_at(page)?
+    let cwd_at: i64 = text_end(page, at)?
+    text_end(page, cwd_at)
+
+# How many environment strings there are: 0 when the page ends first.
+# Err(Count) above ENV_CAP.
+pub fn read_env_count(page: [u8]) -> Result<i64, ArgError>
+    let at: i64 = env_at(page)?
+    if at < 0 or at > page.len - 8
+        return Ok(0)
+    let n: u64 = read_u64(page, at)
+    if n > (ENV_CAP as u64)
+        return Err(ArgError.Count)
+    Ok(n as i64)
+
+# Environment string `index`. Err(Count) outside the count. Err(Short)
+# when a record runs off the page.
+pub fn read_env(page: [u8], index: i64) -> Result<StrView, ArgError>
+    let count: i64 = read_env_count(page)?
+    if index < 0 or index >= count
+        return Err(ArgError.Count)
+    var at: i64 = env_at(page)? + 8
+    var i: i64 = 0
+    while i < index
+        let len: i64 = arg_len(page, at)?
+        at += 8 + len + 1
+        i += 1
+    let len: i64 = arg_len(page, at)?
+    let start: i64 = at + 8
     Ok(strview_from_bytes(page.slice(start, start + len)))
 
 # The count. Err(Short) when the count word does not fit. Err(Count) when

@@ -223,7 +223,7 @@ def test_a_generic_array_field_shape(run_with, compiler, shape):
     assert run_with(compiler, f"shape_{shape}", GENERIC_SHAPES[shape]) == 0
 
 
-# AGAST #6143: `["A=1"; 3]` into a `[3]StrView` slot.  emit_array_fill_into
+# `["A=1"; 3]` into a `[3]StrView` slot.  emit_array_fill_into
 # stored the literal's %Span$u8 into the %StrView elements (clang refused it)
 # where the `[a, b]` literal rebuilt each element.  Every element is checked,
 # length and last byte, and the struct rows keep their canaries.

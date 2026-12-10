@@ -11,14 +11,15 @@
 import ritzlib.harland.abi { FileKind }
 import ritzlib.harland.stat { Stat }
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.strview { StrView, strview_from_bytes }
 
-import lib.args { read_arg, read_arg_count, read_launch_path }
+import lib.args { read_arg, read_arg_count, read_cwd, read_env, read_env_count, read_launch_path, read_root, ENV_CAP }
 import lib.fd { ClosePlan, DupResult, FdFail, FdKind, FdTable, HostRefs }
 import lib.layout {
     ANON_LO, ARCH_GET_FS, ARCH_SET_FS, ARG_BYTES, ARG_GPA, AT_EMPTY_PATH,
-    AT_FDCWD, AT_SYMLINK_NOFOLLOW, COW_GPA, COW_PAGES, EAGAIN, EBADF, ECHILD, EFAULT, EPERM,
+    AT_FDCWD, AT_SYMLINK_NOFOLLOW, COW_GPA, E2BIG, ERANGE, LINUX_CHDIR, LINUX_FCHDIR, COW_PAGES, EAGAIN, EBADF, ECHILD, EFAULT, EPERM,
     EPIPE, EINVAL, EISDIR, ELF_FILE_GPA, ELF_FILE_MAX, EMFILE, ENAMETOOLONG,
     ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTDIR, ENOTTY, ESPIPE, ESRCH, EXIT_GPA, EXIT_MAGIC,
     F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA,
@@ -34,7 +35,7 @@ import lib.layout {
     LINUX_UNAME, LINUX_WAIT4, LINUX_WRITE, LINUX_WRITEV, LINUX_CLONE, LINUX_MSYNC,
     LINUX_GETCWD, LINUX_LSEEK, LINUX_MKDIR, LINUX_MKDIRAT, LINUX_READLINK, LINUX_RENAME, LINUX_RENAMEAT, LINUX_SYSINFO, LINUX_UNLINK, LINUX_UNLINKAT, LINUX_CLOCK_GETTIME, LINUX_GETRANDOM, LINUX_ACCESS, LINUX_FACCESSAT, LINUX_FSTATFS, LINUX_LINKAT, LINUX_UMASK, LINUX_UTIMENSAT, LOG_GPA, MAIL_GPA,
     MAIL_LEN, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MSR_FS_BASE, MSR_LSTAR, MSR_SFMASK,
-    MSR_STAR, NATIVE_CLOSE, NATIVE_CLOCK, NATIVE_EXIT, NATIVE_FSTAT, NATIVE_GETCWD,
+    MSR_STAR, NATIVE_CLOSE, NATIVE_CLOCK, NATIVE_EXIT, NATIVE_FSTAT,
     NATIVE_GETDENTS, NATIVE_GETRANDOM,
     NATIVE_LINK, NATIVE_LSEEK, NATIVE_MKDIR, NATIVE_OPEN, NATIVE_POLL, NATIVE_READ, NATIVE_RENAME, NATIVE_RMDIR, NATIVE_STAT, NATIVE_STATFS, NATIVE_UNLINK, NATIVE_UTIMENSAT, NATIVE_WRITE, O_CLOEXEC, STATFS_BYTES,
     PAGE, CPU_GPA, GDT_GPA, PARK_GPA, PF_CR2_GPA, PF_ERR_GPA, PF_RIP_GPA, PT_ARENA, PT_ARENA_PAGES, PT_GPA,
@@ -50,6 +51,7 @@ import lib.linux {
     FlockResult, FlockTable,
     write_linux_stat, write_sysinfo, write_uname,
 }
+import lib.guestpath { PathBuf, PATH_BUF_CAP, guest_absolute, host_path }
 import lib.load { plan_with, load_bias, Image }
 import lib.fcache { FileCache, cache_key }
 import lib.pt { tables_at, Tables }
@@ -119,6 +121,7 @@ struct Task
     files: i64
     vcpu: i64
     vm: i64
+    cwd: PathBuf
 
 # The leaf word of one user address: the table that holds it, and the word.
 struct LeafRef
@@ -135,6 +138,9 @@ var g_anon: AnonSpace
 var g_stat: Stat
 var g_path: [128]u8
 var g_dest: [128]u8
+var g_root: PathBuf
+var g_env_store: [2048]u8
+var g_env_lens: [ENV_CAP]i64
 var g_space: [120]u8
 var g_times: [32]u8
 var g_tmp: i64
@@ -414,6 +420,51 @@ fn copy_user_cstr(va: u64, dest: [u8]) -> i64
                 dest[i] = b
                 i += 1
     ENAMETOOLONG
+
+# The running task's working directory in the guest's view.
+fn cwd_view() -> StrView
+    if not task_ok(g_cur) or g_tasks[g_cur].cwd.len == 0
+        return "/"
+    g_tasks[g_cur].cwd.view()
+
+# The user path at `va`, made absolute against the working directory.
+# An empty path is the empty PathBuf. Err is the errno: the copy's, or
+# ENAMETOOLONG.
+fn guest_user_path(va: u64) -> Result<PathBuf, i64>
+    var local: [128]u8 = [0; 128]
+    let n: i64 = copy_user_cstr(va, @local)
+    if n < 0
+        return Err(n)
+    if n == 0
+        return Ok(PathBuf.empty())
+    absolute_from(cwd_view(), bytes_view(@local, n))
+
+# `path` against `base`, as guest_absolute; Err is ENAMETOOLONG.
+fn absolute_from(base: StrView, path: StrView) -> Result<PathBuf, i64>
+    match guest_absolute(base, path)
+        Ok(p) => Ok(p)
+        Err(_) => Err(ENAMETOOLONG)
+
+# Copy a guest path into g_path, where the file calls read it. The
+# length, or ENAMETOOLONG when it does not fit.
+fn keep_path(path: @PathBuf) -> i64
+    if path.len > g_path.len
+        return ENAMETOOLONG
+    for i in 0..path.len
+        g_path[i] = path.bytes[i]
+    path.len
+
+# Where the guest path lives on the host. Err is ENAMETOOLONG.
+fn host_of_view(guest: StrView) -> Result<PathBuf, i64>
+    match host_path(g_root.view(), guest)
+        Ok(p) => Ok(p)
+        Err(_) => Err(ENAMETOOLONG)
+
+# g_path[0..n] on the host.
+fn host_of(n: i64) -> Result<PathBuf, i64>
+    if n < 0 or n > g_path.len
+        return Err(EINVAL)
+    host_of_view(bytes_view(@g_path, n))
 
 fn store_u64(addr: u64, value: u64)
     var n: u64 = value
@@ -715,7 +766,7 @@ fn stat_to_user(statbuf: u64) -> i64
     let sec: i64 = g_stat.modified.tv_sec
     let nsec: i64 = g_stat.modified.tv_nsec
     var raw: [144]u8 = [0; 144]
-    if not write_linux_stat(@raw, class_of(kind), ino, size, sec, nsec)
+    if not write_linux_stat(@raw, class_of(kind), g_stat.perm, ino, size, sec, nsec)
         return EFAULT
     copy_to_user_at(statbuf, @raw, 0, LINUX_STAT_BYTES)
 
@@ -734,12 +785,15 @@ fn synth_stat(id: i64, statbuf: u64) -> i64
             Err(_) => return EFAULT
     var raw: [144]u8 = [0; 144]
     let ino: u64 = (id + 1) as u64
-    if not write_linux_stat(@raw, class, ino, size, 0, 0)
+    if not write_linux_stat(@raw, class, 0, ino, size, 0, 0)
         return EFAULT
     copy_to_user_at(statbuf, @raw, 0, LINUX_STAT_BYTES)
 
 fn host_stat(n: i64, statbuf: u64) -> i64
-    let got: i64 = hypercall(NATIVE_STAT, @g_path[0] as i64, n, @g_stat as i64, 0)
+    let host: PathBuf = match host_of(n)
+        Ok(hp) => hp
+        Err(e) => return e
+    let got: i64 = hypercall(NATIVE_STAT, @host.bytes[0] as i64, host.len, @g_stat as i64, 0)
     if got < 0
         return got
     if g_stat.ino == 0
@@ -760,7 +814,7 @@ fn fstat_fd(fd: u64, statbuf: u64) -> i64
         FdKind.Empty => EBADF
         FdKind.Pipe =>
             var raw: [144]u8 = [0; 144]
-            if not write_linux_stat(@raw, StatClass.Fifo, 1, 0, 0, 0)
+            if not write_linux_stat(@raw, StatClass.Fifo, 0, 1, 0, 0, 0)
                 return EFAULT
             copy_to_user_at(statbuf, @raw, 0, LINUX_STAT_BYTES)
         FdKind.ProcFile | FdKind.ProcDir => synth_stat(g_fds.proc_of(slot), statbuf)
@@ -779,7 +833,9 @@ fn stat_copied(n: i64, statbuf: u64) -> i64
         ProcHit.Dir(id) => synth_stat(id, statbuf)
 
 fn stat_user(va: u64, statbuf: u64) -> i64
-    let n: i64 = copy_user_cstr(va, @g_path)
+    let n: i64 = match guest_user_path(va)
+        Ok(p) => keep_path(@p)
+        Err(e) => e
     if n < 0
         return n
     if n == 0
@@ -791,15 +847,13 @@ fn stat_user(va: u64, statbuf: u64) -> i64
 fn resolve_user(dirfd: u64, va: u64) -> i64
     var local: [128]u8 = [0; 128]
     let n: i64 = copy_user_cstr(va, @local)
-    if n < 0
+    if n <= 0
         return n
     let at_cwd: bool = (dirfd as i64) == AT_FDCWD
-    if n == 0 or at_cwd or (n > 0 and local[0] == '/')
-        var i: i64 = 0
-        while i < n
-            g_path[i] = local[i]
-            i += 1
-        return n
+    if at_cwd or local[0] == '/'
+        return match absolute_from(cwd_view(), bytes_view(@local, n))
+            Ok(p) => keep_path(@p)
+            Err(e) => e
     let slot: i64 = fd_slot(dirfd)
     match g_fds.kind_of(slot)
         FdKind.Empty => EBADF
@@ -809,9 +863,9 @@ fn resolve_user(dirfd: u64, va: u64) -> i64
             let dn: i64 = match g_fds.copy_path(slot, @dirbuf)
                 Ok(k) => k
                 Err(_) => return EFAULT
-            match join_path(bytes_view(@dirbuf, dn), bytes_view(@local, n), @g_path)
-                Ok(k) => k
-                Err(_) => ENAMETOOLONG
+            match absolute_from(bytes_view(@dirbuf, dn), bytes_view(@local, n))
+                Ok(p) => keep_path(@p)
+                Err(e) => e
 
 fn install_named(id: i64, dir: bool, n: i64) -> i64
     match g_fds.install_proc(id, dir, bytes_view(@g_path, n))
@@ -840,7 +894,10 @@ fn plain_flags(flags: u64) -> u64
 # Flags for the kernel open. None when `flags` ask to write a directory.
 # A directory is opened with O_DIRECTORY so later *at calls can use the fd.
 fn adjusted_flags(n: i64, flags: u64) -> Option<u64>
-    let got: i64 = hypercall(NATIVE_STAT, @g_path[0] as i64, n, @g_stat as i64, 0)
+    let host: PathBuf = match host_of(n)
+        Ok(hp) => hp
+        Err(_) => return Some(plain_flags(flags))
+    let got: i64 = hypercall(NATIVE_STAT, @host.bytes[0] as i64, host.len, @g_stat as i64, 0)
     if got < 0
         return Some(plain_flags(flags))
     match g_stat.kind
@@ -914,7 +971,10 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
     let mode_n: i64 = match fits_i64(mode)
         Some(v) => v
         None => return EINVAL
-    let got: i64 = hypercall(NATIVE_OPEN, @g_path[0] as i64, n, flag_n, mode_n)
+    let host: PathBuf = match host_of(n)
+        Ok(hp) => hp
+        Err(e) => return e
+    let got: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, flag_n, mode_n)
     if got < 0
         return got
     match g_fds.install_host(got, bytes_view(@g_path, n))
@@ -943,7 +1003,9 @@ fn open_copied(n: i64, flags: u64, mode: u64) -> i64
         ProcHit.Dir(id) => install_named(id, true, n)
 
 fn open_user(va: u64, flags: u64, mode: u64) -> i64
-    let n: i64 = copy_user_cstr(va, @g_path)
+    let n: i64 = match guest_user_path(va)
+        Ok(p) => keep_path(@p)
+        Err(e) => e
     if n < 0
         return n
     open_copied(n, flags, mode)
@@ -1334,7 +1396,9 @@ fn linux_getrandom(va: u64, len: u64, flags: u64) -> i64
 fn linux_readlink(path_va: u64, buf_va: u64, bufsiz: u64) -> i64
     if bufsiz == 0
         return EINVAL
-    let n: i64 = copy_user_cstr(path_va, @g_path)
+    let n: i64 = match guest_user_path(path_va)
+        Ok(p) => keep_path(@p)
+        Err(e) => e
     if n < 0
         return n
     if n == 0
@@ -1437,7 +1501,10 @@ fn access_copied(n: i64) -> i64
         ProcHit.File(_) => 0
         ProcHit.Dir(_) => 0
         ProcHit.NotProc =>
-            let got: i64 = hypercall(NATIVE_STAT, @g_path[0] as i64, n, @g_stat as i64, 0)
+            let host: PathBuf = match host_of(n)
+                Ok(hp) => hp
+                Err(e) => return e
+            let got: i64 = hypercall(NATIVE_STAT, @host.bytes[0] as i64, host.len, @g_stat as i64, 0)
             if got < 0
                 return got
             0
@@ -1468,7 +1535,10 @@ fn linux_mkdirat(dirfd: u64, path_va: u64, mode: u64) -> i64
         return n
     if n == 0
         return ENOENT
-    hypercall(NATIVE_MKDIR, @g_path[0] as i64, n, 0, 0)
+    let host: PathBuf = match host_of(n)
+        Ok(hp) => hp
+        Err(e) => return e
+    hypercall(NATIVE_MKDIR, @host.bytes[0] as i64, host.len, 0, 0)
 
 fn linux_mkdir(path_va: u64, mode: u64) -> i64
     linux_mkdirat(cwd_fd(), path_va, mode)
@@ -1481,9 +1551,12 @@ fn linux_unlinkat(dirfd: u64, path_va: u64, flags: u64) -> i64
         return n
     if n == 0
         return ENOENT
+    let host: PathBuf = match host_of(n)
+        Ok(hp) => hp
+        Err(e) => return e
     if flags == AT_REMOVEDIR
-        return hypercall(NATIVE_RMDIR, @g_path[0] as i64, n, 0, 0)
-    hypercall(NATIVE_UNLINK, @g_path[0] as i64, n, 0, 0)
+        return hypercall(NATIVE_RMDIR, @host.bytes[0] as i64, host.len, 0, 0)
+    hypercall(NATIVE_UNLINK, @host.bytes[0] as i64, host.len, 0, 0)
 
 fn linux_unlink(path_va: u64) -> i64
     linux_unlinkat(cwd_fd(), path_va, 0)
@@ -1515,7 +1588,13 @@ fn two_names(nr: i64, olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
     let kept: i64 = take_bytes(@from, from_n, @g_dest)
     if kept < 0
         return kept
-    hypercall(nr, @g_dest[0] as i64, kept, @g_path[0] as i64, to_n)
+    let from_host: PathBuf = match host_of_view(bytes_view(@g_dest, kept))
+        Ok(hp) => hp
+        Err(e) => return e
+    let to_host: PathBuf = match host_of(to_n)
+        Ok(hp) => hp
+        Err(e) => return e
+    hypercall(nr, @from_host.bytes[0] as i64, from_host.len, @to_host.bytes[0] as i64, to_host.len)
 
 fn linux_renameat(olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
     two_names(NATIVE_RENAME, olddir, old_va, newdir, new_va)
@@ -1537,11 +1616,14 @@ fn linux_utimensat(dirfd: u64, path_va: u64, times_va: u64, flags: u64) -> i64
     let n: i64 = resolve_user(dirfd, path_va)
     if n < 0
         return n
-    if n == 0 or n >= g_path.len
-        if n == 0
-            return ENOENT
+    if n == 0
+        return ENOENT
+    var host: PathBuf = match host_of(n)
+        Ok(hp) => hp
+        Err(e) => return e
+    if host.len >= PATH_BUF_CAP
         return ENAMETOOLONG
-    g_path[n] = 0
+    host.bytes[host.len] = 0
     var times_at: i64 = 0
     if times_va != 0
         if not copy_user_bytes(times_va, @g_times, TIMES_BYTES)
@@ -1550,7 +1632,7 @@ fn linux_utimensat(dirfd: u64, path_va: u64, times_va: u64, flags: u64) -> i64
     let flag_n: i64 = match fits_i64(flags)
         Some(v) => v
         None => return EINVAL
-    hypercall(NATIVE_UTIMENSAT, @g_path[0] as i64, n + 1, times_at, flag_n)
+    hypercall(NATIVE_UTIMENSAT, @host.bytes[0] as i64, host.len + 1, times_at, flag_n)
 
 fn linux_umask(mask: u64) -> i64
     let _mask: u64 = mask
@@ -1567,20 +1649,73 @@ fn linux_fstatfs(fd: u64, va: u64) -> i64
         Err(_) => return EFAULT
     if n <= 0
         return ENOENT
-    let got: i64 = hypercall(NATIVE_STATFS, @g_path[0] as i64, n, @g_space[0] as i64, 0)
+    let host: PathBuf = match host_of(n)
+        Ok(hp) => hp
+        Err(e) => return e
+    let got: i64 = hypercall(NATIVE_STATFS, @host.bytes[0] as i64, host.len, @g_space[0] as i64, 0)
     if got < 0
         return got
     copy_to_user_at(va, @g_space, 0, STATFS_BYTES)
 
+# The working directory in the guest's view, with its NUL. The value is
+# the bytes written. ERANGE when `size` cannot hold them.
 fn linux_getcwd(va: u64, size: u64) -> i64
-    if size == 0
-        return EINVAL
-    let n: u64 = cap_len(va, size)
+    let cwd: StrView = cwd_view()
+    let need: i64 = cwd.len + 1
+    if size < (need as u64)
+        return ERANGE
+    var raw: [PATH_BUF_CAP]u8 = [0; PATH_BUF_CAP]
+    if need > raw.len
+        return ENAMETOOLONG
+    for i in 0..cwd.len
+        raw[i] = cwd.get(i)
+    let copied: i64 = copy_to_user_at(va, @raw, 0, need)
+    if copied < 0
+        return copied
+    need
+
+# Make the guest directory g_path[0..n] the task's working directory.
+# ENOTDIR when it names anything else.
+fn enter_dir(n: i64) -> i64
+    let host: PathBuf = match host_of(n)
+        Ok(hp) => hp
+        Err(e) => return e
+    let got: i64 = hypercall(NATIVE_STAT, @host.bytes[0] as i64, host.len, @g_stat as i64, 0)
+    if got < 0
+        return got
+    match g_stat.kind
+        FileKind.Dir => pass
+        FileKind.None | FileKind.File | FileKind.Console | FileKind.Pipe | FileKind.Pty => return ENOTDIR
+    match g_tasks[g_cur].cwd.set(bytes_view(@g_path, n))
+        Ok(_) => 0
+        Err(_) => ENAMETOOLONG
+
+fn linux_chdir(path_va: u64) -> i64
+    if not task_ok(g_cur)
+        return ESRCH
+    let n: i64 = match guest_user_path(path_va)
+        Ok(p) => keep_path(@p)
+        Err(e) => e
+    if n < 0
+        return n
     if n == 0
-        return EINVAL
-    match guest_translate(va, n)
-        None => EFAULT
-        Some(gpa) => hypercall(NATIVE_GETCWD, gpa as i64, n as i64, 0, 0)
+        return ENOENT
+    enter_dir(n)
+
+fn linux_fchdir(fd: u64) -> i64
+    if not task_ok(g_cur)
+        return ESRCH
+    let slot: i64 = fd_slot(fd)
+    match g_fds.kind_of(slot)
+        FdKind.Empty => return EBADF
+        FdKind.Stdio | FdKind.Pipe | FdKind.ProcFile => return ENOTDIR
+        FdKind.ProcDir | FdKind.Host => pass
+    let n: i64 = match g_fds.copy_path(slot, @g_path)
+        Ok(k) => k
+        Err(_) => return EFAULT
+    if n <= 0
+        return ENOENT
+    enter_dir(n)
 
 fn linux_mprotect(addr: u64, len: u64, prot: u64) -> i64
     let _prot: u64 = prot
@@ -3131,6 +3266,7 @@ fn linux_fork() -> i64
     g_tasks[child].brk = brk
     g_tasks[child].anon = anon
     g_tasks[child].regs = regs
+    g_tasks[child].cwd = g_tasks[g_cur].cwd
     copy_handlers(child, g_cur)
     g_tasks[child].kind = RunKind.Ready
     pid
@@ -3348,7 +3484,20 @@ fn fail_exec() -> i64
         wake_parent(g_cur)
     0
 
-fn write_exec_stack(page: u64, image: @Image, base: u64, store: [u8], lens: [i64], argc: i64, path_n: i64) -> u64
+# The views of the first `count` strings read_exec_strings stored. False
+# when a length does not fit `store`.
+fn stored_views(store: [u8], lens: [i64], count: i64, views: [StrView]) -> bool
+    if count < 0 or count > views.len or count > lens.len
+        return false
+    for i in 0..count
+        let at: i64 = i * ARG_EACH
+        let kn: i64 = lens[i]
+        if at < 0 or kn < 0 or at > store.len or kn > store.len - at
+            return false
+        views[i] = strview_from_bytes(store.slice(at, at + kn))
+    true
+
+fn write_exec_stack(page: u64, image: @Image, base: u64, store: [u8], lens: [i64], argc: i64, path_n: i64, envc: i64) -> u64
     var views: [8]StrView
     var count: i64 = argc
     if count <= 0
@@ -3356,25 +3505,23 @@ fn write_exec_stack(page: u64, image: @Image, base: u64, store: [u8], lens: [i64
             return 0
         views[0] = strview_from_bytes(span_from_ptr<u8>(@g_path[0] as *u8, path_n))
         count = 1
-    else
-        if count > ARG_N
-            return 0
-        var i: i64 = 0
-        while i < count
-            let at: i64 = i * ARG_EACH
-            let kn: i64 = lens[i]
-            if at < 0 or kn < 0 or at > store.len or kn > store.len - at
-                return 0
-            views[i] = strview_from_bytes(store.slice(at, at + kn))
-            i += 1
+    else if not stored_views(store, lens, count, @views)
+        return 0
     let args: Span<StrView> = span_from_ptr<StrView>(@views[0] as *StrView, count)
+    var env_views: [ENV_CAP]StrView
+    if not stored_views(@g_env_store, @g_env_lens, envc, @env_views)
+        return 0
+    let env: Span<StrView> = span_from_ptr<StrView>(@env_views[0] as *StrView, envc)
     let page_bytes: Span<u8> = span_at(page, PAGE as i64)
-    match write_linux_argv(page_bytes, STACK_HI, image.entry, image.phdr, image.phent, image.phnum, base, args)
+    match write_linux_argv(page_bytes, STACK_HI, image.entry, image.phdr, image.phent, image.phnum, base, args, env)
         Ok(sp) => sp
         Err(_) => 0
 
 fn stage_elf(n: i64) -> i64
-    let fd: i64 = hypercall(NATIVE_OPEN, @g_path[0] as i64, n, 0, 0)
+    let host: PathBuf = match host_of(n)
+        Ok(hp) => hp
+        Err(e) => return e
+    let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, 0, 0)
     if fd < 0
         return fd
     var off: u64 = 0
@@ -3401,7 +3548,7 @@ fn stage_elf(n: i64) -> i64
     g_elf_len = off
     0
 
-fn commit_image(image: Image, store: [u8], lens: [i64], argc: i64, path_n: i64) -> i64
+fn commit_image(image: Image, store: [u8], lens: [i64], argc: i64, path_n: i64, envc: i64) -> i64
     match image.within(USER_LO, USER_HI)
         Ok(_) => pass
         Err(_) => return EINVAL
@@ -3433,7 +3580,7 @@ fn commit_image(image: Image, store: [u8], lens: [i64], argc: i64, path_n: i64) 
     let page: u64 = map_stack_top(cr3)
     if page == 0
         return fail_exec()
-    let sp: u64 = write_exec_stack(page, @image, at_base, store, lens, argc, path_n)
+    let sp: u64 = write_exec_stack(page, @image, at_base, store, lens, argc, path_n, envc)
     if sp == 0
         return fail_exec()
     close_cloexec()
@@ -3466,11 +3613,15 @@ fn place_interp_fd(cr3: u64, fd: i64, floor: u64) -> Option<Planted>
         s += 1
     Some(plan.planted())
 
-fn read_exec_args(argv_va: u64, store: [u8], lens: [i64]) -> i64
+# The NULL-ended user string vector at `vec_va`, at most `cap` strings of
+# ARG_EACH bytes, into `store` (string i at i * ARG_EACH) and `lens`. The
+# value is the count, or a negative errno; E2BIG past `cap`.
+fn read_exec_strings(vec_va: u64, cap: i64, store: [u8], lens: [i64]) -> i64
+    let argv_va: u64 = vec_va
     if argv_va == 0
         return 0
     var n: i64 = 0
-    while n < ARG_N
+    while n <= cap
         if argv_va > U64_MAX - ((n as u64) * 8)
             return EFAULT
         var ent: [8]u8 = [0; 8]
@@ -3480,6 +3631,8 @@ fn read_exec_args(argv_va: u64, store: [u8], lens: [i64]) -> i64
         let ptr: u64 = u64_at(@ent, 0)
         if ptr == 0
             return n
+        if n == cap
+            return E2BIG
         var tmp: [128]u8 = [0; 128]
         let kn: i64 = copy_user_cstr(ptr, @tmp)
         if kn < 0
@@ -3495,20 +3648,24 @@ fn read_exec_args(argv_va: u64, store: [u8], lens: [i64]) -> i64
             return EINVAL
         lens[n] = kn
         n += 1
-    EINVAL
+    E2BIG
 
 fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
-    let _envp: u64 = envp_va
-    let n: i64 = copy_user_cstr(path_va, @g_path)
+    let n: i64 = match guest_user_path(path_va)
+        Ok(p) => keep_path(@p)
+        Err(e) => e
     if n < 0
         return n
     if n == 0
         return ENOENT
     var store: [1024]u8 = [0; 1024]
     var lens: [8]i64 = [0; 8]
-    let argc: i64 = read_exec_args(argv_va, @store, @lens)
+    let argc: i64 = read_exec_strings(argv_va, ARG_N, @store, @lens)
     if argc < 0
         return argc
+    let envc: i64 = read_exec_strings(envp_va, ENV_CAP, @g_env_store, @g_env_lens)
+    if envc < 0
+        return envc
     if path_is(n, "/proc/self/exe")
         if g_elf_len == 0
             return ENOENT
@@ -3524,7 +3681,7 @@ fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
     let image: Image = match plan_with(file, g_elf_len, bias)
         Ok(parsed) => parsed
         Err(_) => return EINVAL
-    commit_image(image, @store, @lens, argc, n)
+    commit_image(image, @store, @lens, argc, n, envc)
 
 fn read_accounts(dest: [u8]) -> i64
     if dest.len <= 0
@@ -3812,6 +3969,7 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             g_tasks[child].brk = g_break
             g_tasks[child].anon = g_anon
             g_tasks[child].regs = regs
+            g_tasks[child].cwd = g_tasks[g_cur].cwd
             copy_handlers(child, g_cur)
             if ask.parent_settid
                 let wrote: i64 = store_user_i32(ask.parent_tid, pid)
@@ -4111,6 +4269,10 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_msync(a1, a2, a3)
     if nr == LINUX_GETCWD
         return linux_getcwd(a1, a2)
+    if nr == LINUX_CHDIR
+        return linux_chdir(a1)
+    if nr == LINUX_FCHDIR
+        return linux_fchdir(a1)
     if nr == LINUX_CLOCK_GETTIME
         return linux_clock(a1, a2)
     if nr == LINUX_GETRANDOM
@@ -4185,7 +4347,16 @@ fn build_stack(page: Span<u8>, entry: u64, phdr: u64, phent: u64, phnum: u64, ba
             Err(_) => return None
         i += 1
     let args: Span<StrView> = span_from_ptr<StrView>(@views[0] as *StrView, g_argc)
-    match write_linux_argv(page, STACK_HI, entry, phdr, phent, phnum, base, args)
+    let envc: i64 = match read_env_count(args_page)
+        Ok(n) => n
+        Err(_) => return None
+    var env_views: [ENV_CAP]StrView
+    for e in 0..envc
+        match read_env(args_page, e)
+            Ok(text) => env_views[e] = text
+            Err(_) => return None
+    let env: Span<StrView> = span_from_ptr<StrView>(@env_views[0] as *StrView, envc)
+    match write_linux_argv(page, STACK_HI, entry, phdr, phent, phnum, base, args, env)
         Ok(sp) => Some(sp)
         Err(_) => None
 
@@ -4274,7 +4445,10 @@ fn interp_path(base: u64, off: u64, len: u64, elf_len: u64, dest: [u8]) -> Optio
 fn open_interp(base: u64, off: u64, len: u64, elf_len: u64) -> Option<i64>
     var path: [128]u8 = [0; 128]
     let n: i64 = interp_path(base, off, len, elf_len, @path)?
-    let fd: i64 = hypercall(NATIVE_OPEN, @path[0] as i64, n, 0, 0)
+    let host: PathBuf = match host_of_view(bytes_view(@path, n))
+        Ok(hp) => hp
+        Err(_) => return None
+    let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, 0, 0)
     if fd < 0
         return None
     Some(fd)
@@ -4347,6 +4521,13 @@ fn boot_guest() -> i64
     if mail.elf_len > ELF_FILE_MAX
         return stop()
     var tables: Tables = tables_at(PT_GPA, PT_GPA, PT_PAGES, mail.pt_next as i64)
+    let setup_page: Span<u8> = span_at(ARG_GPA, ARG_BYTES)
+    let root: StrView = match read_root(setup_page)
+        Ok(text) => text
+        Err(_) => return stop()
+    match g_root.set(root)
+        Ok(_) => pass
+        Err(_) => return stop()
     let file: Span<u8> = span_at(mail.elf_gpa, mail.elf_len as i64)
     let bias: u64 = match load_bias(file, mail.elf_len, USER_LO)
         Some(b) => b
@@ -4418,6 +4599,13 @@ fn boot_guest() -> i64
         Some(_) => pass
         None => return stop()
     boot_task(mail.elf_len)
+    match read_cwd(setup_page)
+        Ok(cwd) =>
+            if cwd.len > 0
+                match g_tasks[0].cwd.set(cwd)
+                    Ok(_) => pass
+                    Err(_) => return stop()
+        Err(_) => return stop()
     enter_user(rip, rsp)
     stop()
 
