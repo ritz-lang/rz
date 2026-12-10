@@ -678,10 +678,10 @@ def test_hub_boot_types_through_the_hub_and_replugs_it(tree):
 
 
 def _plant_image(root: Path) -> None:
-    """The OS image the boot consumes: out/ritz1_bootstrap/debug/ + MANIFEST (AGAST #5062)."""
+    """The OS image the boot consumes: out/ritz1/debug/ + MANIFEST (AGAST #5062)."""
     import hashlib
     import json as _json
-    out = root / "out" / "ritz1_bootstrap" / "debug"
+    out = root / "out" / "ritz1" / "debug"
     (out / "initramfs").mkdir(parents=True, exist_ok=True)
     files = {}
     for rel in ("harland.elf", "BOOTX64.EFI", "HWINV.EFI",
@@ -692,7 +692,7 @@ def _plant_image(root: Path) -> None:
         p.write_bytes(b"\x7fELF")
         files[rel] = hashlib.sha256(b"\x7fELF").hexdigest()
     (out / "MANIFEST").write_text(_json.dumps({
-        "version": 1, "compiler": "ritz1_bootstrap", "profile": "debug",
+        "version": 1, "compiler": "ritz1", "profile": "debug",
         "source_tree": "", "files": files,
     }))
 

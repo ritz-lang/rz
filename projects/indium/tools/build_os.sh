@@ -21,7 +21,7 @@
 # already names this tree and every file hashes as it records, so nothing is
 # rebuilt. Compilers never overwrite each other: each has its own out/ dir.
 #
-# Environment: COMPILER (default RZ_OS_COMPILER, else ritz1_bootstrap;
+# Environment: COMPILER (default RZ_OS_COMPILER, else ritz1;
 # overridden by the first argument; ritz0 builds only when named),
 # PROFILE (default debug), OS_TREE (the source-tree key; default
 # `os_build.py tree`: the git HEAD, plus a digest of any uncommitted change,
@@ -39,7 +39,7 @@ ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 OS_BUILD_PY="$SCRIPT_DIR/os_build.py"
 EXIT_SETUP=3
 
-COMPILER="${1:-${COMPILER:-${RZ_OS_COMPILER:-ritz1_bootstrap}}}"
+COMPILER="${1:-${COMPILER:-${RZ_OS_COMPILER:-ritz1}}}"
 case "$COMPILER" in
     ritz0|ritz1_bootstrap|ritz1) ;;
     *) echo "usage: $0 [ritz0|ritz1_bootstrap|ritz1] (got '$COMPILER')" >&2; exit 2 ;;

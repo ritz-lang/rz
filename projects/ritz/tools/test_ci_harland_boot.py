@@ -127,8 +127,8 @@ def _tier1_steps() -> list[tuple[str, dict]]:
 
 
 def test_tier1_boot_steps_are_found():
-    """The build-all boot and the ritz1_bootstrap/ritz1 ones (#1848)."""
-    assert len(_tier1_steps()) == 3, [s.get("name") for _, s in _tier1_steps()]
+    """build-all's boot of the gate's ritz1 image and ritz0-os's of ritz0's."""
+    assert len(_tier1_steps()) == 2, [s.get("name") for _, s in _tier1_steps()]
 
 
 @pytest.mark.parametrize(
@@ -369,7 +369,7 @@ def tree(tmp_path):
     (root / "projects/indium/ritz.toml").write_text(
         '[package]\nname = "indium"\n\n'
         '[[bin]]\nname = "init"\ntarget_os = "harland"\n')
-    _plant_image(root, "ritz1_bootstrap")
+    _plant_image(root, "ritz1")
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     ovmf = tmp_path / "OVMF_CODE.fd"
@@ -1129,72 +1129,48 @@ def test_red_zone_use_fails_before_booting(tree):
 
 @pytest.mark.integration
 def test_missing_build_output_is_a_failure_not_a_setup_error(tree):
-    (tree["root"] / "out" / "ritz1_bootstrap" / "debug" / "harland.elf").unlink()
+    (tree["root"] / "out" / "ritz1" / "debug" / "harland.elf").unlink()
     r = _run(tree, PASSED)
     assert r.returncode == 1, r.stdout + r.stderr
 
 
 # --------------------------------------------------------------------------
-# AGAST #1848 (M2.2): the boot again, on the image ritz1_bootstrap builds
-# --------------------------------------------------------------------------
-#
-# main.yml's bootstrap job builds ritz1_bootstrap and ritz1, so it builds the
-# OS image once per compiler (build_os.sh) and boots each with COMPILER=<name>.
-# COMPILER makes the boot consume out/<compiler>/<profile>/ read-only and
-# refuse (os_build.py check) an image whose MANIFEST names another compiler or
-# a different source tree. Without that check, a stale image would boot and
-# pass as "<name>'s image" while <name> had built nothing.
-
-COMPILERS = ("ritz1_bootstrap", "ritz1")
-BUILD_STEP = "Build ritz1_bootstrap + ritz1"
-
-
-# --------------------------------------------------------------------------
-# Wiring: main.yml's bootstrap jobs (AGAST #5901: the toolchain job, then
-# selfhosted-os, which needs it and boots the images)
+# The ritz0 image's boot (AGAST #6107): the gate's one image is ritz1's,
+# booted in build-all; ritz0-os builds ritz0's and boots it with
+# COMPILER=ritz0, only in a compiler gate.  COMPILER makes the boot consume
+# out/<compiler>/<profile>/ read-only and refuse (os_build.py check) an image
+# whose MANIFEST names another compiler or a different source tree.  Without
+# that check, a stale image would boot and pass as "ritz0's image" while
+# ritz0 had built nothing.
 # --------------------------------------------------------------------------
 
+RITZ0_OS_JOB = "ritz0-os"
 
-def _bootstrap() -> list[dict]:
+
+def _ritz0_os() -> list[dict]:
     spec = yaml.safe_load(ci_local.WORKFLOW.read_text())
-    return [s for j in ci_local.BOOTSTRAP_JOBS for s in spec["jobs"][j]["steps"]]
+    return spec["jobs"][RITZ0_OS_JOB]["steps"]
 
 
-def _boot_steps(steps: list[dict]) -> dict[str, int]:
-    """{compiler: index} of the bootstrap steps that boot a ritz1-family image."""
-    found: dict[str, int] = {}
-    for i, s in enumerate(steps):
-        run = str(s.get("run", ""))
-        if BOOT_SCRIPT not in run:
-            continue
-        for c in COMPILERS:
-            if f"COMPILER={c} " in run:
-                assert c not in found, f"two bootstrap steps boot the {c} image"
-                found[c] = i
-    return found
+def _boot_index(steps: list[dict]) -> int:
+    found = [i for i, s in enumerate(steps) if BOOT_SCRIPT in str(s.get("run", ""))]
+    assert len(found) == 1, found
+    return found[0]
 
 
-def test_bootstrap_boots_each_self_hosted_image_once():
-    found = _boot_steps(_bootstrap())
-    assert sorted(found) == sorted(COMPILERS), found
-
-
-def test_boots_come_after_the_compilers_are_built():
-    steps = _bootstrap()
-    build = [i for i, s in enumerate(steps) if s.get("name") == BUILD_STEP]
-    assert len(build) == 1
-    assert all(i > build[0] for i in _boot_steps(steps).values())
+def test_ritz0_os_boots_the_ritz0_image_after_building_it():
+    steps = _ritz0_os()
+    boot = _boot_index(steps)
+    assert "COMPILER=ritz0 " in steps[boot]["run"]
+    builds = [i for i, s in enumerate(steps)
+              if "build_os.sh ritz0" in str(s.get("run", ""))]
+    assert len(builds) == 1 and builds[0] < boot
 
 
 def test_boot_step_is_a_real_gate():
     """Both boots (native and GRUB), no escape hatch, a bound, and not a step
-    ci_local would skip as setup, for each compiler."""
-    steps = _bootstrap()
-    for compiler in COMPILERS:
-        _assert_real_boot_gate(steps[_boot_steps(steps)[compiler]])
-
-
-def _assert_real_boot_gate(step: dict) -> None:
+    ci_local would skip as setup."""
+    step = _ritz0_os()[_boot_index(_ritz0_os())]
     assert not step.get("continue-on-error", False)
     assert "|| true" not in step["run"]
     assert "SKIP_BUILD=1" in step["run"], "the step must consume the OS image, not build it"
@@ -1202,38 +1178,26 @@ def _assert_real_boot_gate(step: dict) -> None:
     assert 0 < int(step.get("timeout-minutes", 0)) <= 10
     assert "test_tier1_boot.sh native" not in step["run"]
     assert "test_tier1_boot.sh grub" not in step["run"]
-    parsed = [
-        s for s in ci_local.load_steps()
-        if s.job in ci_local.BOOTSTRAP_JOBS and s.name == step["name"]
-    ]
+    parsed = [s for s in ci_local.load_steps()
+              if s.job == RITZ0_OS_JOB and s.name == step["name"]]
     assert len(parsed) == 1 and not parsed[0].is_setup
 
 
-def test_boot_tools_installed_in_bootstrap_as_a_setup_step():
-    steps = _bootstrap()
+def test_boot_tools_installed_in_ritz0_os_as_a_setup_step():
+    steps = _ritz0_os()
     installs = [i for i, s in enumerate(steps) if INSTALL_SCRIPT in str(s.get("run", ""))]
-    assert len(installs) == 1
-    assert installs[0] < min(_boot_steps(steps).values())
-    parsed = [
-        s for s in ci_local.load_steps()
-        if s.job in ci_local.BOOTSTRAP_JOBS and INSTALL_SCRIPT in s.run
-    ]
+    assert len(installs) == 1 and installs[0] < _boot_index(steps)
+    parsed = [s for s in ci_local.load_steps()
+              if s.job == RITZ0_OS_JOB and INSTALL_SCRIPT in s.run]
     assert len(parsed) == 1 and parsed[0].is_setup
 
 
-def test_each_boot_keeps_its_own_serial_logs_and_they_are_uploaded():
-    """native.log/grub.log per compiler: one shared KEEP_WORK would let the
-    second boot overwrite the first's logs."""
-    steps = _bootstrap()
-    dirs = set()
-    for c, i in _boot_steps(steps).items():
-        run = steps[i]["run"]
-        assert f"boot-logs/{c}" in run and "KEEP_WORK=" in run
-        dirs.add(c)
-    assert len(dirs) == len(COMPILERS)
-    last = max(_boot_steps(steps).values())
+def test_the_ritz0_boot_keeps_its_own_serial_logs_and_they_are_uploaded():
+    steps = _ritz0_os()
+    boot = _boot_index(steps)
+    assert "boot-logs/ritz0" in steps[boot]["run"] and "KEEP_WORK=" in steps[boot]["run"]
     uploads = [
-        s for s in steps[last + 1:]
+        s for s in steps[boot + 1:]
         if "actions/upload-artifact" in str(s.get("uses", ""))
         and "boot-logs" in str(s.get("with", {}).get("path", ""))
     ]
@@ -1247,19 +1211,18 @@ def test_each_boot_keeps_its_own_serial_logs_and_they_are_uploaded():
 
 @pytest.mark.integration
 def test_a_bare_boot_refuses_a_ritz0_image(tree):
-    """Naming no compiler boots ritz1_bootstrap's image: ritz0's alone is
-    not enough."""
-    shutil.rmtree(tree["root"] / "out" / "ritz1_bootstrap")
+    """Naming no compiler boots ritz1's image: ritz0's alone is not enough."""
+    shutil.rmtree(tree["root"] / "out" / "ritz1")
     _plant_image(tree["root"], "ritz0")
     r = _run(tree, PASSED)
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "build_os.sh ritz1_bootstrap" in r.stdout + r.stderr
+    assert "build_os.sh ritz1" in r.stdout + r.stderr
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("var", ["COMPILER", "RZ_OS_COMPILER"])
 def test_ritz0_boots_only_when_named(tree, var):
-    shutil.rmtree(tree["root"] / "out" / "ritz1_bootstrap")
+    shutil.rmtree(tree["root"] / "out" / "ritz1")
     _plant_image(tree["root"], "ritz0")
     r = _run(tree, PASSED, env_extra={var: "ritz0"})
     assert r.returncode == 0, r.stdout + r.stderr
@@ -1267,8 +1230,8 @@ def test_ritz0_boots_only_when_named(tree, var):
 
 @pytest.mark.integration
 def test_image_built_by_the_compiler_passes(tree):
-    _plant_image(tree["root"], "ritz1_bootstrap")
-    r = _run(tree, PASSED, env_extra={"COMPILER": "ritz1_bootstrap"})
+    _plant_image(tree["root"], "ritz1")
+    r = _run(tree, PASSED, env_extra={"COMPILER": "ritz1"})
     assert r.returncode == 0, r.stdout + r.stderr
 
 
@@ -1276,21 +1239,21 @@ def test_image_built_by_the_compiler_passes(tree):
 def test_image_built_by_another_compiler_fails(tree):
     """A boot under COMPILER refuses an image whose MANIFEST names another
     compiler (AGAST #5062's out/ directory is the compiler)."""
-    _plant_image(tree["root"], "ritz1_bootstrap")
-    out = tree["root"] / "out" / "ritz1_bootstrap" / "debug" / "MANIFEST"
+    _plant_image(tree["root"], "ritz1")
+    out = tree["root"] / "out" / "ritz1" / "debug" / "MANIFEST"
     record = json.loads(out.read_text())
     record["compiler"] = "ritz0"
     out.write_text(json.dumps(record))
-    r = _run(tree, PASSED, env_extra={"COMPILER": "ritz1_bootstrap"})
+    r = _run(tree, PASSED, env_extra={"COMPILER": "ritz1"})
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "was built by ritz0, not ritz1_bootstrap" in r.stdout + r.stderr
+    assert "was built by ritz0, not ritz1" in r.stdout + r.stderr
 
 
 @pytest.mark.integration
 def test_image_without_a_manifest_fails(tree):
-    _plant_image(tree["root"], "ritz1_bootstrap")
-    (tree["root"] / "out" / "ritz1_bootstrap" / "debug" / "MANIFEST").unlink()
-    r = _run(tree, PASSED, env_extra={"COMPILER": "ritz1_bootstrap"})
+    _plant_image(tree["root"], "ritz1")
+    (tree["root"] / "out" / "ritz1" / "debug" / "MANIFEST").unlink()
+    r = _run(tree, PASSED, env_extra={"COMPILER": "ritz1"})
     assert r.returncode == 1, r.stdout + r.stderr
     assert "no MANIFEST" in r.stdout + r.stderr
 

@@ -1396,20 +1396,20 @@ def test_a_full_step_without_a_fresh_report_keeps_the_last_history(
 
 # --------------------------------------------------------------------------
 # AGAST #5061: tiers.  The train gate (default) skips the release-only steps
-# -- ritz0's Tier-1 boot and the full ritz0 unit suite -- and runs the ritz0
+# -- the full ritz0 unit suite and the seed checks -- and runs the ritz0
 # unit suite's likely-first pre-pass alone.  `--tier release` runs every step.
 # --------------------------------------------------------------------------
 
 RELEASE_SEED_STEP = "Bootstrap from the tree's release seed (no ritz0)"
 
 
-def test_release_only_steps_are_the_tier1_boot_seed_checks_and_unit_suite():
-    """The release tier is the train gate plus exactly four steps: ritz0's
-    boot and full suite (AGAST #5061), the ritz0/key seed cross-check
-    (AGAST #5073) and the release-seeded bootstrap (AGAST #5074)."""
+def test_release_only_steps_are_the_seed_checks_and_unit_suite():
+    """The release tier is the train gate plus exactly three steps: ritz0's
+    full suite (AGAST #5061), the ritz0/key seed cross-check (AGAST #5073)
+    and the release-seeded bootstrap (AGAST #5074).  The Tier-1 boot of the
+    gate's one image runs in every tier (AGAST #6107)."""
     release_only = [s for s in ci_local.load_steps() if ci_local.is_release_only(s)]
     assert [s.name for s in release_only] == [
-        "Boot harland under OVMF (native + GRUB-EFI, init Tier-1 suite)",
         "Cross-check the ritz0-seeded and key-seeded bootstraps",
         RELEASE_SEED_STEP,
         ci_local.PYTEST_STEP,
@@ -1433,12 +1433,12 @@ def test_list_marks_release_only_steps(capsys):
     out = capsys.readouterr().out
     boot = "Boot harland under OVMF (native + GRUB-EFI, init Tier-1 suite)"
     cross = "Cross-check the ritz0-seeded and key-seeded bootstraps"
-    assert f"{boot}  (release)" in out
+    assert f"{boot}  (release)" not in out
     assert f"{cross}  (release)" in out
     assert f"{ci_local.PYTEST_STEP}  (release)" in out
     assert f"{RELEASE_SEED_STEP}  (release)" in out
-    # The four release-only steps are the only `(release)` tags.
-    assert out.count("(release)") == 4
+    # The three release-only steps are the only `(release)` tags.
+    assert out.count("(release)") == 3
 
 
 @pytest.mark.integration
@@ -1856,15 +1856,16 @@ def test_boot_steps_without_a_diff_base_all_run(boots, capsys):
 
 def test_is_boot_step_matches_the_workflows_boot_steps():
     """Every `Boot ...` step is a boot step, "Bootstrap ..." is not, and there
-    are 34 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
+    are 33 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
     #5115's Prism boot, the self-host image boot #5233, the dig boot #5123,
     the resolvd boot #5130, the two-profile resolve boot #5131, the DNS
     acceptance boot on fakelan #5133, the guest's ritz1 build #5688,
     Prism's ping by name on fakelan #5726, /bin/rperf from rzsh #5742 and
     /bin/grab against its HTTP(S) fixture #5167, and the virtio tablet and
-    mouse through the input syscalls #5890, and the SVM guest #6255)."""
+    mouse through the input syscalls #5890, the SVM guest #6255, less the
+    second self-hosted image's Tier-1 boot #6107)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 34, names
+    assert len(names) == 33, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -2109,18 +2110,16 @@ def test_parallel_carries_the_boot_pool_and_boots_first(
 
 
 # --------------------------------------------------------------------------
-# The OS image is built, and booted, under ritz1_bootstrap: build_os.sh and
-# os_out.sh default to it.  ritz0 builds it only in a compiler gate, the
-# verdict that runs COMPILER_STEPS: ci_local then sets RZ_OS_COMPILER=ritz0
-# (AGAST #6104).  A gate whose compiler closure is unchanged builds no ritz0
-# image.
+# One OS image per gate, built by ritz1 (AGAST #6107): build-all builds it,
+# naming no compiler (build_os.sh's and os_out.sh's default is ritz1), and
+# every boot, the Tier-1 boot included, reads it in every tier.  The ritz0
+# image and its Tier-1 boot are compiler steps of the ritz0-os job, so a gate
+# whose compiler closure is unchanged builds no second image.
 # --------------------------------------------------------------------------
 
-
-def _os_steps():
-    return [_step("build-all", "Build the OS image"),
-            _step("build-all", "Boot a"),
-            _step("test-all", "Test workspace")]
+OS_BUILD_CMD = "bash projects/indium/tools/build_os.sh"
+RITZ0_OS_STEPS = ("Build the OS image (ritz0)",
+                  "Boot harland built by ritz0 (native + GRUB-EFI, init Tier-1 suite)")
 
 
 def _gate(changed: bool):
@@ -2128,34 +2127,58 @@ def _gate(changed: bool):
 
 
 @pytest.mark.unit
-def test_an_unchanged_closure_builds_and_boots_the_os_under_the_default():
-    steps = _os_steps()
-    lines = ci_local.scope_os_compiler(steps, _gate(False))
-    assert all("RZ_OS_COMPILER" not in s.env for s in steps), \
-        "ritz1_bootstrap is build_os.sh's default: nothing to override"
-    assert any("ritz1_bootstrap" in ln for ln in lines), lines
+def test_build_all_builds_the_one_os_image_with_the_default_compiler():
+    """build_os.sh and os_out.sh default to ritz1, and build-all's build step
+    names no compiler, so the image every boot reads is ritz1's."""
+    root = ci_local.REPO_ROOT
+    build_os = (root / "projects/indium/tools/build_os.sh").read_text()
+    assert 'COMPILER="${1:-${COMPILER:-${RZ_OS_COMPILER:-ritz1}}}"' in build_os
+    assert "--compiler ritz0" not in build_os, "the DNS fixture follows the image"
+    os_out = (root / "projects/harland/tools/os_out.sh").read_text()
+    assert 'OS_COMPILER="${COMPILER:-${RZ_OS_COMPILER:-ritz1}}"' in os_out
+    builds = [s.run.strip() for s in ci_local.load_steps()
+              if s.job == "build-all" and OS_BUILD_CMD in s.run]
+    assert builds == [OS_BUILD_CMD], builds
 
 
 @pytest.mark.unit
-def test_a_compiler_gate_overrides_the_os_to_ritz0():
-    steps = _os_steps()
-    lines = ci_local.scope_os_compiler(steps, _gate(True))
-    assert [s.env.get("RZ_OS_COMPILER") for s in steps] == [
-        "ritz0", "ritz0", None], "only build-all's steps"
-    assert any("ritz0" in ln for ln in lines), lines
+def test_a_gate_with_an_unchanged_closure_builds_one_os_image():
+    """Every OS build outside build-all is a compiler step: on CI its `if:`
+    reads the toolchain job's compiler-gate output, and ci_local skips it
+    on an unchanged closure."""
+    steps = [s for s in ci_local.load_steps() if OS_BUILD_CMD in s.run]
+    others = [s for s in steps if s.job != "build-all"]
+    assert [s.name for s in others] == [RITZ0_OS_STEPS[0]]
+    for name in RITZ0_OS_STEPS:
+        assert name in ci_local.COMPILER_STEPS, name
+    for s in (s for s in ci_local.load_steps() if s.name in RITZ0_OS_STEPS):
+        assert s.job == "ritz0-os", s
+        assert ci_local.CI_COMPILER_GATE_OUTPUT in s.if_, s
+    os_steps = [s for s in ci_local.load_steps() if s.job == "ritz0-os"]
+    skip, lines = ci_local.scope_compiler_steps(os_steps, _gate(False), None, [], {})
+    assert set(skip) == set(RITZ0_OS_STEPS), lines
+    assert ci_local.scope_compiler_steps(os_steps, _gate(True), None, [], {})[0] == []
 
 
 @pytest.mark.unit
-def test_a_workflow_rz_os_compiler_wins():
-    steps = _os_steps()
-    steps[0].env["RZ_OS_COMPILER"] = "ritz1"
-    ci_local.scope_os_compiler(steps, _gate(True))
-    assert steps[0].env["RZ_OS_COMPILER"] == "ritz1"
+def test_build_all_boots_the_tier1_suite_in_every_tier():
+    """The Tier-1 boot of the ritz1 image is no longer release-only: the
+    self-hosted job that used to boot ritz1's image is gone."""
+    tier1 = [s for s in ci_local.load_steps()
+             if s.job == "build-all" and "test_tier1_boot.sh" in s.run]
+    assert len(tier1) == 1 and ci_local.is_boot_step(tier1[0].name)
+    assert not ci_local.is_release_only(tier1[0]), tier1[0].if_
+    assert "COMPILER=" not in tier1[0].run, "it boots build-all's image"
 
 
 @pytest.mark.unit
-def test_no_os_compiler_line_without_build_all():
-    assert ci_local.scope_os_compiler([_step("test-all", "Test workspace")], None) == []
+def test_no_step_sets_the_os_compiler_of_build_all():
+    """ci_local no longer swaps build-all's image to ritz0 in a compiler gate:
+    a compiler gate builds ritz0's in ritz0-os, beside ritz1's."""
+    assert not hasattr(ci_local, "scope_os_compiler")
+    for s in ci_local.load_steps():
+        if s.job == "build-all":
+            assert "RZ_OS_COMPILER" not in s.env and "COMPILER=" not in s.run, s
 
 
 @pytest.mark.unit
@@ -2168,33 +2191,6 @@ def test_the_compiler_gate_verdict_asks_the_closure_only_for_auto_with_a_base(mo
     assert ci_local.compiler_gate(BASE, "run").changed     # RZ_GATE_COMPILER=1
     assert ci_local.compiler_gate(None, "auto").changed    # CI on main: no base
     assert asked == [BASE]
-
-
-@pytest.mark.integration
-def test_main_scopes_the_os_compiler_by_the_compiler_gate(scope, monkeypatch):
-    seen = []
-    monkeypatch.setattr(ci_local.compiler_closure, "decide",
-                        lambda repo, base: _gate(False))
-    monkeypatch.setattr(ci_local, "scope_os_compiler",
-                        lambda steps, gate: seen.append(gate.changed) or [])
-    scope.set_verdict(True)
-    assert ci_local.main(GATE + ["--diff-base", BASE]) == 0
-    assert seen == [False]
-
-
-@pytest.mark.unit
-def test_the_os_image_compiler_comes_from_rz_os_compiler():
-    """build-all's build step names no compiler: build_os.sh and every boot
-    (through os_out.sh) take RZ_OS_COMPILER, ritz1_bootstrap when unset."""
-    root = ci_local.REPO_ROOT
-    wf = (root / ".github/workflows/main.yml").read_text()
-    assert "run: bash projects/indium/tools/build_os.sh\n" in wf
-    assert "build_os.sh ritz0" not in wf
-    build_os = (root / "projects/indium/tools/build_os.sh").read_text()
-    assert 'COMPILER="${1:-${COMPILER:-${RZ_OS_COMPILER:-ritz1_bootstrap}}}"' in build_os
-    assert "--compiler ritz0" not in build_os, "the DNS fixture follows the image"
-    os_out = (root / "projects/harland/tools/os_out.sh").read_text()
-    assert 'OS_COMPILER="${COMPILER:-${RZ_OS_COMPILER:-ritz1_bootstrap}}"' in os_out
 
 
 # --------------------------------------------------------------------------
@@ -2258,8 +2254,8 @@ def test_needs_and_the_shares_of_the_host(tmp_path, monkeypatch):
     # Two jobs that boot at once split the host's pool by their boots, each
     # at least one guest, rather than each taking all of it.
     for width, counts, shares in [
-            (6, {"build-all": 25, "selfhosted-os": 2},
-             {"build-all": 5, "selfhosted-os": 1}),
+            (6, {"build-all": 25, "ritz0-os": 1},
+             {"build-all": 5, "ritz0-os": 1}),
             (4, {"a": 1, "b": 1}, {"a": 2, "b": 2}),
             (1, {"a": 3, "b": 1}, {"a": 1, "b": 1}),
             (8, {"a": 4, "c": 0}, {"a": 8}),
@@ -2502,7 +2498,8 @@ def test_every_compiler_step_is_a_gate_step_and_packages_are_not():
     that always run (ritz1's build, the package sweeps under ritz1, ritzlib
     under ritz1, the OS image and its boots) must never be in it.  rz's
     parity with rz0 is one (AGAST #6104): it compares two implementations
-    under ritz0, which a compiler gate proves."""
+    under ritz0, which a compiler gate proves; so are ritz0's OS image and
+    its boot (AGAST #6107)."""
     steps = {s.name: s for s in ci_local.load_steps()
              if s.job in ci_local.GATE_JOBS}
     assert ci_local.RZ_PARITY_STEP in ci_local.COMPILER_STEPS
@@ -2510,6 +2507,8 @@ def test_every_compiler_step_is_a_gate_step_and_packages_are_not():
     for name in ci_local.COMPILER_STEPS:
         assert name in steps, name
     for name in steps:
+        if name in ci_local.RITZ0_OS_STEPS:
+            continue
         if (name.startswith(("Build ", "Boot ")) or "ritzlib" in name
                 or "builder-matrix" in name):
             assert name not in ci_local.COMPILER_STEPS, name

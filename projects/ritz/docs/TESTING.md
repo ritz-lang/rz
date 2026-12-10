@@ -317,24 +317,26 @@ SKIP_BUILD=1 bash projects/indium/tools/test_prism_boot.sh
 ```
 
 `build_os.sh` and every boot script (through `harland/tools/os_out.sh`) take
-the compiler from `COMPILER`, else `RZ_OS_COMPILER`, else ritz1_bootstrap: a
-bare boot script builds and boots the ritz1_bootstrap image, and ritz0's
-only when one of them names it (`COMPILER=ritz0`, or `build_os.sh ritz0`).
+the compiler from `COMPILER`, else `RZ_OS_COMPILER`, else ritz1: a bare
+boot script builds and boots the ritz1 image, and ritz0's only when one of
+them names it (`COMPILER=ritz0`, or `build_os.sh ritz0`).
 A room's smoke plan follows the same rule
 (`.claude/skills/rz-iterate/smoke-plan.sh`: `pkg:<p>` under ritz1,
-`parity:<p>` under all three compilers for a language diff), and so does the train gate: in a compiler gate (below), `ci_local.py` sets
-`RZ_OS_COMPILER=ritz0` for the build-all job's OS image and boots.
+`parity:<p>` under all three compilers for a language diff), and so does the
+gate: build-all builds one OS image, ritz1's, and every boot reads it; a
+compiler gate (below) also builds ritz0's and boots its Tier-1 suite, in the
+ritz0-os job (AGAST #6107).
 
 ### When the gate runs the compiler steps (AGAST #5903, #6104)
 
 The compiler steps (`ci_local.py`'s `COMPILER_STEPS`: the ritz0 and ritz1
 unit suites, `make matrix-full`, the enum-layout and three-way
-differentials, and rz's parity with rz0 under ritz0) prove the compilers,
-and with them the build-all OS image under ritz0. A train whose closure key (`tools/compiler_closure.py key`)
+differentials, rz's parity with rz0 under ritz0, and the ritz0 OS image and
+its Tier-1 boot) prove the compilers. A train whose closure key (`tools/compiler_closure.py key`)
 equals its base's cannot change what they prove. With `--compiler-gate
 auto`, the default, the gate skips them and prints both keys; ritz1's
 build, the one package test sweep under ritz1 (test-all), ritzlib's tests,
-the OS image under ritz1_bootstrap and its boots still run. A
+the OS image under ritz1 and its boots still run. A
 step that `tools/ritz0_scope.py` finds reachable from a package outside
 `projects/ritz` (the ritz0 suite reads harland's tree) runs anyway, as does
 rz's parity step for a change to rz, rz0 or the `./rz` dispatcher

@@ -418,7 +418,7 @@ def boot_tree(tmp_path):
     stubs.mkdir()
     (tmp_path / "OVMF_CODE.fd").write_bytes(b"")
     # The OS image: present, but its MANIFEST names a different tree.
-    out = root / "out" / "ritz1_bootstrap" / "debug"
+    out = root / "out" / "ritz1" / "debug"
     (out / "initramfs").mkdir(parents=True)
     for f in ("harland.elf", "BOOTX64.EFI"):
         (out / f).write_bytes(b"\x7fELF")
@@ -426,7 +426,7 @@ def boot_tree(tmp_path):
     head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"],
                                    text=True).strip()
     (out / "MANIFEST").write_text(json.dumps({
-        "version": 1, "compiler": "ritz1_bootstrap", "profile": "debug",
+        "version": 1, "compiler": "ritz1", "profile": "debug",
         "source_tree": "0" * 40,  # not this checkout
         "files": {"harland.elf": "x"},
     }))
@@ -485,7 +485,7 @@ def test_each_boot_step_has_no_build_action():
     """Every boot step consumes out/ read-only: SKIP_BUILD=1 and no rz build
     or stager build in its run block."""
     offenders = []
-    for job in ("build-all", "selfhosted-os"):
+    for job in ("build-all", "ritz0-os"):
         for s in _steps(job):
             run = str(s.get("run", ""))
             if "projects/harland/tools/" not in run or ".sh" not in run:
@@ -503,28 +503,24 @@ def test_each_boot_step_has_no_build_action():
 
 
 def test_one_os_build_step_per_compiler():
-    """The OS is built once per compiler, before the boots consume it."""
-    steps = _steps("selfhosted-os")
-    for compiler in ("ritz1_bootstrap", "ritz1"):
-        builds = [s for s in steps
-                  if (run := str(s.get("run", ""))) and BUILD_OS in run
-                  and run.split()[-1] == compiler]
-        assert len(builds) == 1, [
-            (s.get("name"), s.get("run")) for s in steps
-            if BUILD_OS in str(s.get("run", ""))]
+    """The OS is built once per compiler, before the boots consume it:
+    ritz1's in build-all (the default, named by nothing), ritz0's in
+    ritz0-os."""
+    runs = [str(s.get("run", "")) for job in ("build-all", "ritz0-os")
+            for s in _steps(job) if BUILD_OS in str(s.get("run", ""))]
+    assert sorted(runs) == [f"bash {BUILD_OS}", f"bash {BUILD_OS} ritz0"], runs
 
 
 def test_build_all_builds_one_os_image_naming_no_compiler():
     """build-all builds the image its boots feed on once, and names no
-    compiler: RZ_OS_COMPILER picks it, ritz1_bootstrap unless ci_local.py
-    finds the diff may reach the compiler and names ritz0."""
+    compiler: build_os.sh's default, ritz1."""
     builds = [str(s.get("run", "")) for s in _steps("build-all")
               if BUILD_OS in str(s.get("run", ""))]
     assert builds == [f"bash {BUILD_OS}"], builds
 
 
 def test_os_build_steps_come_before_the_boots():
-    steps = _steps("selfhosted-os")
+    steps = _steps("ritz0-os")
     first_build = min(i for i, s in enumerate(steps) if BUILD_OS in str(s.get("run", "")))
     boots = [i for i, s in enumerate(steps)
              if "projects/harland/tools/" in str(s.get("run", ""))

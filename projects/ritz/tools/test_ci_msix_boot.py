@@ -2179,11 +2179,11 @@ def test_e1000e_msi_shell_without_msi_fails(tree):
 
 
 def _plant_image(root: Path) -> None:
-    """The OS image the boot consumes: out/ritz1_bootstrap/debug/ + MANIFEST (AGAST #5062)."""
+    """The OS image the boot consumes: out/ritz1/debug/ + MANIFEST (AGAST #5062)."""
     import hashlib
     import json as _json
 
-    out = root / "out" / "ritz1_bootstrap" / "debug"
+    out = root / "out" / "ritz1" / "debug"
     (out / "initramfs").mkdir(parents=True, exist_ok=True)
     files = {}
     for rel in (
@@ -2204,7 +2204,7 @@ def _plant_image(root: Path) -> None:
         _json.dumps(
             {
                 "version": 1,
-                "compiler": "ritz1_bootstrap",
+                "compiler": "ritz1",
                 "profile": "debug",
                 "source_tree": "",
                 "files": files,

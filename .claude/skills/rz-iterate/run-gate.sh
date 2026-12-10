@@ -432,7 +432,7 @@ TOOLCHAIN_FETCH=0
 # (AGAST #5476), and the toolchain job builds or fetches the compiler they
 # all take (AGAST #6103).
 COMPILER_JOBS="--job build-all --job test-all --job tools-tests --job toolchain"
-TOOLCHAIN_JOBS="$COMPILER_JOBS --job compiler-suites --job selfhosted-build --job selfhosted-os"
+TOOLCHAIN_JOBS="$COMPILER_JOBS --job compiler-suites --job selfhosted-build --job ritz0-os"
 TOOLCHAIN_KEY=""
 TOOLCHAIN_CACHE=""
 # RZ_GATE_COMPILER=1 builds it here whatever is published: a forced compiler

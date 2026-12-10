@@ -321,7 +321,7 @@ def test_the_bootstrap_chain_is_a_toolchain_job_and_jobs_that_need_it():
     assert len(chain) == len(set(chain)), chain
     # The likely-first pre-pass follows compiler-suites' seed (else pytest's
     # controller bootstraps ritz1 itself); with the toolchain job selected,
-    # it follows the build.  Boots first keeps selfhosted-os's seed before
+    # it follows the build.  Boots first keeps ritz0-os's seed before
     # its OS build.
     steps = ci_local.load_steps()
     suites = [s for s in steps if s.job == "compiler-suites"]
@@ -330,8 +330,8 @@ def test_the_bootstrap_chain_is_a_toolchain_job_and_jobs_that_need_it():
     every = [s for s in steps if s.job in ci_local.BOOTSTRAP_JOBS]
     assert [s.name for s in ci_local.pytest_prereqs(every)] == [
         ci_local.PYTEST_PREREQ]
-    os_steps = [s for s in steps if s.job == "selfhosted-os"]
+    os_steps = [s for s in steps if s.job == "ritz0-os"]
     boots = {s.name for s in os_steps if ci_local.is_boot_step(s.name)}
     order = [s.name for s in ci_local.plan_boot_order(os_steps, boots, likely=True)]
     assert order.index(ci_local.HANDOFF_SEED_STEP) < order.index(
-        "Build the OS image (ritz1_bootstrap)")
+        "Build the OS image (ritz0)")
