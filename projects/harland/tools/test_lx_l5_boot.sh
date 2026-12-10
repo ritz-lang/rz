@@ -48,7 +48,7 @@ fi
 # SSE4.1. Without these flags that instruction shuts the guest down.
 # qemu64 does not advertise RDRAND. The kernel's GetRandom answers only
 # when the CPU has it, and python's startup asks for those bytes.
-accel_tcg "svm" "qemu64,+svm,+npt,+ssse3,+sse4.1,+sse4.2,+popcnt,+rdrand"
+accel_tcg "the guest runs under SVM and this host CPU has none" "qemu64,+svm,+npt,+ssse3,+sse4.1,+sse4.2,+popcnt,+rdrand"
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
 # ritz1 is the self-hosted compiler. ritz1_bootstrap only builds ritz1.
