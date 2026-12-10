@@ -465,8 +465,9 @@ def test_boot_verdicts_pass_only_what_the_scenario_proves():
     # units, 8.33: vanilla's thrust and friction.
     assert abs(ps.doom_walk_want(42) - 350.0) < 0.01
 
-    def report(ms: int, tics: int, walk_tics: int, dx: int, dy: int) -> list[str]:
-        line = f"doom: played {ms} ms, {tics} tics, walked {walk_tics} tics, moved {dx} {dy}"
+    def report(ms: int, tics: int, walk_tics: int, dx: int, dy: int, dropped: int = 0) -> list[str]:
+        line = (f"doom: played {ms} ms, {tics} tics, dropped {dropped}, "
+                f"walked {walk_tics} tics, moved {dx} {dy}")
         return ["rzsh> doom", line, "rzsh>"]
 
     walks = [
@@ -474,7 +475,11 @@ def test_boot_verdicts_pass_only_what_the_scenario_proves():
         (report(6000, 210, 42, -240, -255), True, ""),       # the length, any direction
         (report(6000, 210, 60, 500, 0), True, ""),           # a slow frame held it longer
         (report(6000, 30, 42, 350, 0), False, "tics"),       # one tic a frame at 5 fps
+        (report(2608, 70, 35, 292, 0, 21), True, "21 dropped"),   # a 1.6 s stall's tics past 1 s
+        (report(2608, 70, 35, 292, 0), False, "tics"),       # 21 due, neither run nor dropped
+        (report(2608, 70, 35, 292, 0, 50), False, "tics"),   # more dropped than were due
         (report(6000, 210, 10, 83, 0), False, "keys"),       # forward barely got through
+        (report(2608, 70, 14, 117, 0, 21), False, "21 dropped"),  # the hold fell in a stall
         (report(6000, 210, 42, 30, 0), False, "moved"),      # no momentum: 0.78 a tic
         (report(6000, 210, 42, 400, 0), False, "moved"),
     ]

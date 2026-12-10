@@ -354,7 +354,7 @@ DOOM_FRICTION = 0xE800 / 65536
 DOOM_WALK_UNITS_PER_TIC = 25 * 2048 / 65536 / (1 - DOOM_FRICTION)   # a settled walk tic, in map units
 DOOM_WALK_TOLERANCE = 0.10
 DOOM_REPORT = re.compile(
-    r"doom: played (\d+) ms, (\d+) tics, walked (\d+) tics, moved (-?\d+) (-?\d+)")
+    r"doom: played (\d+) ms, (\d+) tics, dropped (\d+), walked (\d+) tics, moved (-?\d+) (-?\d+)")
 DOOM_FPS = re.compile(r"doom: showed (\d+) frames, (\d+) fps")
 # How long to wait after Enter before the first Ctrl-C, so the command is
 # running on its pty rather than still queued for the shell.
@@ -1517,18 +1517,22 @@ def doom_walk_verdict(lines: list[str], walk_s: float) -> tuple[bool, str] | Non
     """Whether DOOM's quit line shows game time at 35 tics a second of the
     time it was played, and the player moved what its walk tics cover, each
     within DOOM_WALK_TOLERANCE, after at least half of `walk_s` seconds of
-    held forward walked. None without the line."""
+    held forward walked. A frame stalled past a second runs a second of tics
+    and drops the rest (doom's lib/pace.ritz): the tics it dropped were due
+    and are paced, and named. None without the line."""
     report = next((m for m in map(DOOM_REPORT.search, lines) if m), None)
     if report is None:
         return None
-    ms, tics, walk_tics, dx, dy = (int(g) for g in report.groups())
+    ms, tics, dropped, walk_tics, dx, dy = (int(g) for g in report.groups())
     pace = ms * DOOM_TICRATE / 1000
-    paced = f"{tics} tics in {ms} ms of play, want {pace:.0f}"
-    if pace <= 0 or abs(tics - pace) > DOOM_WALK_TOLERANCE * pace:
+    stalls = f" and {dropped} dropped in stalls" if dropped else ""
+    paced = f"{tics} tics{stalls} in {ms} ms of play, want {pace:.0f}"
+    if pace <= 0 or abs(tics + dropped - pace) > DOOM_WALK_TOLERANCE * pace:
         return (False, f"{paced}: game time does not follow the clock")
     held = walk_s * DOOM_TICRATE
     if walk_tics < held / 2:
-        return (False, f"walked {walk_tics} tics of {held:.0f} held: the keys did not get through")
+        return (False, f"walked {walk_tics} tics of {held:.0f} held: the keys did not get "
+                       f"through, or a stall dropped their tics ({paced})")
     moved = (dx * dx + dy * dy) ** 0.5
     want = doom_walk_want(walk_tics)
     walked = f"moved {moved:.0f} units in {walk_tics} walk tics, want {want:.0f}"
