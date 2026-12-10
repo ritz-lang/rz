@@ -8,7 +8,7 @@
 
 import ritzlib.fmt
 import ritzlib.fs {
-    FileTime, is_dir, is_file, mkdir, mkdir_all, path_join, read_file, remove_dir_all,
+    FileTime, chmod, is_dir, is_file, mkdir, mkdir_all, path_join, read_file, remove_dir_all,
     set_times, write_file
 }
 import ritzlib.gvec { Vec, vec_new }
@@ -18,11 +18,13 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms }
 import ritzlib.testlib { sandbox_path }
+import lib.cache { ArtifactStore }
 import lib.manifest { manifest_load }
 import lib.manifest_types { string_at }
+import lib.object_cache { ObjectCache }
 import src.guest_build {
-    Archive, Plan, RunError, Step, Toolchain, harland_toolchain, image_toolchain, plan_build,
-    run_program
+    Archive, ModuleSteps, Plan, RunError, RunReport, Step, Toolchain, guest_object_cache,
+    harland_toolchain, image_toolchain, plan_build, run_program
 }
 import src.guest_progress { Progress, Stamps }
 import src.new { Host, Kind, Layout, NewRequest }
@@ -238,6 +240,7 @@ fn test_plan_build_archives_a_lib_into_named_file() -> i32
     var plan: Plan = Plan {
         out_dir: string_new(), steps: vec_new<Step>(),
         programs: vec_new<String>(), archives: vec_new<Archive>(),
+        modules: vec_new<ModuleSteps>(),
     }
     match manifest_load(dir.as_view())
         Ok(m) =>
@@ -274,6 +277,7 @@ fn test_plan_build_leaves_out_a_module_only_for_another_os() -> i32
     var plan: Plan = Plan {
         out_dir: string_new(), steps: vec_new<Step>(),
         programs: vec_new<String>(), archives: vec_new<Archive>(),
+        modules: vec_new<ModuleSteps>(),
     }
     match manifest_load(dir.as_view())
         Ok(m) =>
@@ -311,6 +315,7 @@ fn test_plan_build_leaves_out_an_only_for_module_under_dot_sources() -> i32
     var plan: Plan = Plan {
         out_dir: string_new(), steps: vec_new<Step>(),
         programs: vec_new<String>(), archives: vec_new<Archive>(),
+        modules: vec_new<ModuleSteps>(),
     }
     match manifest_load(dir.as_view())
         Ok(m) =>
@@ -438,6 +443,7 @@ fn plan_of(out_dir: StrView, programs: Span<StrView>) -> Plan
     var plan: Plan = Plan {
         out_dir: string_from(out_dir), steps: vec_new<Step>(),
         programs: vec_new<String>(), archives: vec_new<Archive>(),
+        modules: vec_new<ModuleSteps>(),
     }
     for i in 0..programs.len
         var argv: Vec<String> = vec_new<String>()
@@ -527,6 +533,7 @@ fn empty_plan() -> Plan
     Plan {
         out_dir: string_new(), steps: vec_new<Step>(),
         programs: vec_new<String>(), archives: vec_new<Archive>(),
+        modules: vec_new<ModuleSteps>(),
     }
 
 # The plan for the package at `dir`.
@@ -838,4 +845,133 @@ fn test_plan_run_records_a_target_per_program_it_links() -> i32
             assert false, "both steps run"
     assert progress.times.targets.len == 1, "the link makes the one target; the compile does not"
     assert progress.times.targets[0].name.eq("hello"), "named by the program"
+    0
+
+# ============================================================================
+# The shared object store
+# ============================================================================
+
+# A shell script at `dir/name` that logs `name` to `dir/runs.log`, then does
+# `body`.
+fn fake_tool(dir: StrView, name: StrView, body: StrView) -> String
+    let path: String = path_join(dir, name)
+    var script: String = string_new()
+    format_into(@&script, "#!/bin/sh\necho {name} >> {dir}/runs.log\n{body}\n")
+    write_file(path.as_view(), script.as_view())
+    chmod(path.as_view(), 493)
+    path
+
+# Tools with ritzlib at `share` whose compiler, assembler and linker are
+# scripts in `bin` that write their outputs and log each run.
+fn fake_toolchain(bin: StrView, share: StrView) -> Toolchain
+    mkdir_all(bin)
+    var tools: Toolchain = toolchain_at(share)
+    tools.compiler = fake_tool(bin, "compile", "printf 'll %s\\n' \"$1\" > \"$3\"")
+    tools.assembler = fake_tool(bin, "assemble", "cp \"$2\" \"$4\"")
+    tools.linker = fake_tool(bin, "link", "echo linked > \"$6\"")
+    tools
+
+# How many times the fake tool `name` in `bin` has run.
+fn runs_of(bin: StrView, name: StrView) -> i64
+    let log: String = path_join(bin, "runs.log")
+    let text: String = match read_file(log.as_view())
+        Ok(t) => t
+        Err(_) => return 0
+    var n: i64 = 0
+    var rest: StrView = text.as_view()
+    while rest.len > 0
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(end)
+        if line.eq(name)
+            n += 1
+        rest = if end < rest.len then rest.skip(end + 1) else rest.skip(rest.len)
+    n
+
+# The object cache of `tools` in the store at `store`.
+[[test_helper]]
+fn cache_in(tools: @Toolchain, store: StrView) -> ObjectCache
+    match guest_object_cache(tools, ArtifactStore.with_root(store))
+        Some(cache) => cache
+        None =>
+            assert false, "the fake tools are read"
+            ObjectCache.new(ArtifactStore.with_root(store), "", "", "", "", span_empty<StrView>())
+
+# The report of running `plan` through the store at `store`.
+[[test_helper]]
+fn run_cached(plan: @Plan, tools: @Toolchain, store: StrView) -> RunReport
+    var progress: Progress = quiet_progress()
+    match plan.run_through(2, cache_in(tools, store), @&progress)
+        Ok(report) => report
+        Err(_) =>
+            assert false, "the build runs"
+            RunReport { ran: vec_new<bool>(), archives_written: vec_new<bool>(), cached: 0 }
+
+# A package rebuilt from scratch takes every object from the store and only
+# links; built again with nothing changed, it runs nothing at all.
+[[test]]
+fn test_plan_run_through_rebuilds_a_package_from_the_store() -> i32
+    let root: String = fresh_root("cas_rebuild")
+    let share: String = stub_ritzlib(root.as_view())
+    let dir: String = scaffold(root.as_view(), "hello", Kind.Bin)
+    let bin: String = path_join(root.as_view(), "bin")
+    let store: String = path_join(root.as_view(), "cas")
+    let tools: Toolchain = fake_toolchain(bin.as_view(), share.as_view())
+    let plan: Plan = plan_for(dir.as_view(), @tools)
+    let first: RunReport = run_cached(@plan, @tools, store.as_view())
+    remove_dir_all(path_join(dir.as_view(), "build").as_view())
+    let second: RunReport = run_cached(@plan, @tools, store.as_view())
+    let third: RunReport = run_cached(@plan, @tools, store.as_view())
+    let compiles: i64 = runs_of(bin.as_view(), "compile")
+    let links: i64 = runs_of(bin.as_view(), "link")
+    remove_dir_all(root.as_view())
+
+    assert first.cached == 0, "an empty store"
+    assert first.steps_run() == 11, "every step"
+    assert second.cached == 5, "each module's object from the store"
+    assert second.steps_run() == 1, "only the link"
+    assert third.cached == 5, "the objects are the store's still"
+    assert third.steps_run() == 0, "an object the store matches is not taken for new"
+    assert compiles == 5, "each module compiled once"
+    assert links == 2, "linked by the first two builds"
+    0
+
+# A second package importing the same ritzlib modules compiles only its own.
+[[test]]
+fn test_plan_run_through_shares_objects_between_packages() -> i32
+    let root: String = fresh_root("cas_share")
+    let share: String = stub_ritzlib(root.as_view())
+    let hello: String = scaffold(root.as_view(), "hello", Kind.Bin)
+    let other: String = scaffold(root.as_view(), "other", Kind.Bin)
+    let bin: String = path_join(root.as_view(), "bin")
+    let store: String = path_join(root.as_view(), "cas")
+    let tools: Toolchain = fake_toolchain(bin.as_view(), share.as_view())
+    let hello_plan: Plan = plan_for(hello.as_view(), @tools)
+    let other_plan: Plan = plan_for(other.as_view(), @tools)
+    run_cached(@hello_plan, @tools, store.as_view())
+    let second: RunReport = run_cached(@other_plan, @tools, store.as_view())
+    let compiles: i64 = runs_of(bin.as_view(), "compile")
+    remove_dir_all(root.as_view())
+
+    assert second.cached == 3, "ritzlib's three modules from the first package"
+    assert compiles == 7, "five, then the second package's own two"
+    0
+
+# Another compiler binary misses every object a former one made.
+[[test]]
+fn test_plan_run_through_misses_after_the_compiler_changes() -> i32
+    let root: String = fresh_root("cas_compiler")
+    let share: String = stub_ritzlib(root.as_view())
+    let dir: String = scaffold(root.as_view(), "hello", Kind.Bin)
+    let bin: String = path_join(root.as_view(), "bin")
+    let store: String = path_join(root.as_view(), "cas")
+    let tools: Toolchain = fake_toolchain(bin.as_view(), share.as_view())
+    let plan: Plan = plan_for(dir.as_view(), @tools)
+    run_cached(@plan, @tools, store.as_view())
+    remove_dir_all(path_join(dir.as_view(), "build").as_view())
+    fake_tool(bin.as_view(), "compile", "printf 'll2 %s\\n' \"$1\" > \"$3\"")
+    let rebuilt: RunReport = run_cached(@plan, @tools, store.as_view())
+    remove_dir_all(root.as_view())
+
+    assert rebuilt.cached == 0, "no object of the old compiler"
+    assert rebuilt.steps_run() == 11, "everything compiled again"
     0
