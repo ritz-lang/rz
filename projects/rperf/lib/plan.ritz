@@ -4,6 +4,11 @@
 # 0 is a listener that lets the kernel pick). `-t` is a whole number of
 # seconds, ten when omitted. `-n` is a byte count and, when present, ends
 # the transfer at that size instead of at the timer.
+#
+# `--rr tcp` or `--rr udp` selects request/response latency instead of the
+# bulk transfer. `--size` is the request and the response length (64 when
+# omitted). `--duration` is the same whole-second bound as `-t`. `--json`
+# writes the latency report under the results directory.
 
 import ritzlib.io { eprints, prints }
 import ritzlib.net_addr { Ipv4Addr }
@@ -18,20 +23,54 @@ const MAX_PORT: i64 = 65535
 const MAX_SECONDS: i64 = 86400
 const MAX_BYTES: i64 = 9223372036854775807
 
+# The request and the response of one exchange, when `--size` is omitted.
+pub const DEFAULT_RR_SIZE: i64 = 64
+
+# The largest `--size`. One datagram must carry it, and the guest stack
+# holds one buffer of this length.
+pub const MAX_RR_SIZE: i64 = 2048
+
 # Asked for, it goes to stdout; shown for a bad invocation, to stderr.
-const USAGE: StrView = "rperf: tcp throughput\n  rperf -s [-p PORT]\n  rperf -c HOST [-p PORT] [-t SECONDS] [-n BYTES]\n"
+const USAGE: StrView = "rperf: tcp throughput\n  rperf -s [-p PORT]\n  rperf -c HOST [-p PORT] [-t SECONDS] [-n BYTES]\n  rperf -s --rr tcp|udp [-p PORT] [--size BYTES]\n  rperf -c HOST --rr tcp|udp [-p PORT] [--size BYTES] [--duration SECONDS] [--json]\n"
 
 # Which end this process is.
 pub enum Role
     Listen
     Connect(Ipv4Addr)
 
+# The request/response transport. Bulk throughput is always TCP.
+pub enum Transport
+    Tcp
+    Udp
+
+impl Transport
+    # `tcp` or `udp`, the JSON transport field.
+    pub fn name(self: Transport) -> StrView
+        match self
+            Tcp => "tcp"
+            Udp => "udp"
+
+    # The `<pair>` piece of the result file name.
+    pub fn pair(self: Transport) -> StrView
+        match self
+            Tcp => "tcp-rr"
+            Udp => "udp-rr"
+
+# Bulk throughput, or request/response latency on `Transport`.
+pub enum RunKind
+    Throughput
+    Latency(Transport)
+
 # One parsed invocation. `byte_count` is None when the run is timed.
+# `payload` is the request/response size; throughput does not read it.
 pub struct Plan
     role: Role
     port: i64
     byte_count: Option<i64>
     duration_ms: i64
+    kind: RunKind
+    payload: i64
+    json: bool
 
 # Why the arguments were rejected. Help is not a failure of the program.
 pub enum PlanError
@@ -42,6 +81,7 @@ pub enum PlanError
     BadHost
     NoRole
     BothRoles
+    BadTransport
 
 # A whole number of at least 1. `limit` is the largest value accepted.
 fn positive(text: StrView, limit: i64) -> Result<i64, PlanError>
@@ -74,6 +114,9 @@ pub fn parse_plan(args: Span<StrView>) -> Result<Plan, PlanError>
     var port: i64 = DEFAULT_PORT
     var seconds: i64 = DEFAULT_SECONDS
     var byte_count: Option<i64> = None
+    var kind: RunKind = RunKind.Throughput
+    var payload: i64 = DEFAULT_RR_SIZE
+    var json: bool = false
     while i < args.len
         let arg: StrView = args.get(i)
         if arg.eq("-h") or arg.eq("--help")
@@ -109,6 +152,30 @@ pub fn parse_plan(args: Span<StrView>) -> Result<Plan, PlanError>
             let n: i64 = positive(args.get(i + 1), MAX_BYTES)?
             byte_count = Some(n)
             i += 2
+        else if arg.eq("--rr")
+            if i + 1 >= args.len
+                return Err(PlanError.Usage)
+            let which: StrView = args.get(i + 1)
+            if which.eq("tcp")
+                kind = RunKind.Latency(Transport.Tcp)
+            else if which.eq("udp")
+                kind = RunKind.Latency(Transport.Udp)
+            else
+                return Err(PlanError.BadTransport)
+            i += 2
+        else if arg.eq("--size")
+            if i + 1 >= args.len
+                return Err(PlanError.Usage)
+            payload = positive(args.get(i + 1), MAX_RR_SIZE)?
+            i += 2
+        else if arg.eq("--duration")
+            if i + 1 >= args.len
+                return Err(PlanError.Usage)
+            seconds = positive(args.get(i + 1), MAX_SECONDS)?
+            i += 2
+        else if arg.eq("--json")
+            json = true
+            i += 1
         else
             return Err(PlanError.Usage)
     if not listening and not connecting
@@ -116,18 +183,30 @@ pub fn parse_plan(args: Span<StrView>) -> Result<Plan, PlanError>
     if port == 0 and not listening
         return Err(PlanError.BadPort)
     let duration_ms: i64 = seconds * 1000
+    match kind
+        RunKind.Latency(_) =>
+            match byte_count
+                Some(_) => return Err(PlanError.Usage)
+                None => pass
+        RunKind.Throughput => pass
     if listening
         return Ok(Plan {
             role: Role.Listen,
             port: port,
             byte_count: byte_count,
             duration_ms: duration_ms,
+            kind: kind,
+            payload: payload,
+            json: json,
         })
     Ok(Plan {
         role: Role.Connect(host),
         port: port,
         byte_count: byte_count,
         duration_ms: duration_ms,
+        kind: kind,
+        payload: payload,
+        json: json,
     })
 
 impl PlanError
@@ -144,7 +223,7 @@ impl PlanError
                 eprints("rperf: the port must be 1..65535, or 0 to let a listener pick one\n")
                 2
             BadNumber =>
-                eprints("rperf: -t and -n need a positive number\n")
+                eprints("rperf: -t, -n, --duration and --size need a positive number in range\n")
                 2
             BadHost =>
                 eprints("rperf: -c needs an IPv4 address\n")
@@ -154,4 +233,7 @@ impl PlanError
                 2
             BothRoles =>
                 eprints("rperf: pass -s or -c, not both\n")
+                2
+            BadTransport =>
+                eprints("rperf: --rr is tcp or udp\n")
                 2
