@@ -48,12 +48,15 @@ REPO = ci_local.REPO_ROOT
 SCRIPT = "projects/harland/tools/test_selfbuild_boot.sh"
 SELFHOST = "projects/harland/tools/test_selfhost_boot.sh"
 COPYOUT = REPO / "projects/harland/tools/selfbuild_copyout.py"
+GOLIATH_DISK = REPO / "projects/harland/tools/goliath_disk.py"
 GUEST = REPO / "projects/harland/tier1/src/selfbuild_check.ritz"
 
 _spec = importlib.util.spec_from_file_location("selfbuild_copyout", COPYOUT)
 copyout = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = copyout
 _spec.loader.exec_module(copyout)
+# copyout imports the one disk decoder from its own directory.
+gdisk = sys.modules["goliath_disk"]
 
 ELF_BYTES = b"\x7fELF" + bytes(range(256)) * 40
 
@@ -76,19 +79,19 @@ def transcript(elf: bytes, *, sha: str | None = None, size: int | None = None,
 
 def slot_header(gen: int, lba: int, length: int, *, version: int = 2) -> bytes:
     """One slot header as goliath's block_store writes it."""
-    head = copyout.MAGIC + struct.pack("<IIQQQ", version, copyout.SECTOR, gen, lba, length)
-    head = head.ljust(copyout.CHECKSUM_AT, b"\0")
-    return head + struct.pack("<Q", copyout.fnv1a64(head))
+    head = gdisk.MAGIC + struct.pack("<IIQQQ", version, gdisk.SECTOR, gen, lba, length)
+    head = head.ljust(gdisk.CHECKSUM_AT, b"\0")
+    return head + struct.pack("<Q", gdisk.fnv1a64(head))
 
 
 def disk(images: list[tuple[int, bytes]], sectors: int = 64) -> bytes:
     """A data disk holding each (generation, image), one per slot header."""
-    out = bytearray(sectors * copyout.SECTOR)
-    lba = copyout.HEADERS
+    out = bytearray(sectors * gdisk.SECTOR)
+    lba = gdisk.HEADERS
     for slot, (gen, image) in enumerate(images):
-        out[slot * copyout.SECTOR:(slot + 1) * copyout.SECTOR] = slot_header(gen, lba, len(image))
-        out[lba * copyout.SECTOR:lba * copyout.SECTOR + len(image)] = image
-        lba += -(-len(image) // copyout.SECTOR)
+        out[slot * gdisk.SECTOR:(slot + 1) * gdisk.SECTOR] = slot_header(gen, lba, len(image))
+        out[lba * gdisk.SECTOR:lba * gdisk.SECTOR + len(image)] = image
+        lba += -(-len(image) // gdisk.SECTOR)
     return bytes(out)
 
 
@@ -167,36 +170,36 @@ def test_disk_image_is_the_newest_valid_slot():
     old, new = b"old image", b"new image"
 
     def names(raw, want):
-        assert copyout.disk_image(raw) == want
+        assert gdisk.disk_image(raw) == want
 
     def damaged(raw):
-        with pytest.raises(copyout.CopyoutError, match="no valid goliath slot header"):
-            copyout.disk_image(raw)
+        with pytest.raises(gdisk.DiskError, match="no valid goliath slot header"):
+            gdisk.disk_image(raw)
 
     newest = disk([(1, old), (2, new)])
     bad_sum = bytearray(newest)
-    bad_sum[copyout.SECTOR + 16] ^= 1           # slot 1's generation, after the checksum
+    bad_sum[gdisk.SECTOR + 16] ^= 1           # slot 1's generation, after the checksum
     assert_rows(names, [
         ("newest", (newest, new)),
         ("newest in slot 0", (disk([(3, new), (2, old)]), new)),
         ("bad checksum skipped", (bytes(bad_sum), old)),
     ])
-    one = slot_header(1, 2, 5).ljust(copyout.SECTOR, b"\0")
+    one = slot_header(1, 2, 5).ljust(gdisk.SECTOR, b"\0")
     assert_rows(damaged, [
-        ("blank", (bytes(64 * copyout.SECTOR),)),
-        ("bad magic", (b"X" + newest[1:copyout.SECTOR] + bytes(63 * copyout.SECTOR),)),
-        ("version", (slot_header(1, 2, 5, version=1).ljust(4 * copyout.SECTOR, b"\0"),)),
-        ("version 4", (slot_header(1, 2, 5, version=4).ljust(4 * copyout.SECTOR, b"\0"),)),
-        ("generation 0", (slot_header(0, 2, 5).ljust(4 * copyout.SECTOR, b"\0"),)),
-        ("past the end", (one + bytes(copyout.SECTOR),)),
+        ("blank", (bytes(64 * gdisk.SECTOR),)),
+        ("bad magic", (b"X" + newest[1:gdisk.SECTOR] + bytes(63 * gdisk.SECTOR),)),
+        ("version", (slot_header(1, 2, 5, version=1).ljust(4 * gdisk.SECTOR, b"\0"),)),
+        ("version 4", (slot_header(1, 2, 5, version=4).ljust(4 * gdisk.SECTOR, b"\0"),)),
+        ("generation 0", (slot_header(0, 2, 5).ljust(4 * gdisk.SECTOR, b"\0"),)),
+        ("past the end", (one + bytes(gdisk.SECTOR),)),
     ])
 
 
 def goliath_image(root: bytes, blobs: list[tuple[bytes, bytes]]) -> bytes:
     """A goliath image: `root` and (id, data) blobs, as goliath.image writes it."""
-    out = [copyout.IMAGE_HEADER.pack(copyout.IMAGE_MAGIC, copyout.IMAGE_VERSION, len(blobs), root)]
+    out = [gdisk.IMAGE_HEADER.pack(gdisk.IMAGE_MAGIC, gdisk.IMAGE_VERSION, len(blobs), root)]
     for blob_id, data in blobs:
-        out += [copyout.BLOB_HEADER.pack(blob_id, len(data)), data]
+        out += [gdisk.BLOB_HEADER.pack(blob_id, len(data)), data]
     return b"".join(out)
 
 
@@ -207,14 +210,68 @@ def test_chain_image_merges_a_chain_under_its_last_root():
     a, b, c = (bytes([n]) * 32 for n in (1, 2, 3))
     first = goliath_image(a, [(a, b"root one"), (b, b"file")])
     second = goliath_image(c, [(c, b"root two")])
-    pad = -len(first) % copyout.SECTOR
+    pad = -len(first) % gdisk.SECTOR
     chain = first + bytes(pad) + second
-    assert copyout.chain_image(chain) == goliath_image(
+    assert gdisk.chain_image(chain) == goliath_image(
         c, [(a, b"root one"), (b, b"file"), (c, b"root two")])
-    assert copyout.chain_image(first) == first
+    assert gdisk.chain_image(first) == first
     for bad in (first[:-1], first + bytes(pad + 1), chain[:-1]):
-        with pytest.raises(copyout.CopyoutError):
-            copyout.chain_image(bad)
+        with pytest.raises(gdisk.DiskError):
+            gdisk.chain_image(bad)
+
+
+def dir_blob(children: list[tuple[str, int, bytes]]) -> bytes:
+    """A goliath directory blob of (name, kind, child id) entries."""
+    out = [gdisk.DIR_COUNT.pack(len(children))]
+    for name, kind, child in children:
+        entry = bytearray(gdisk.DIR_ENTRY)
+        entry[:len(name)] = name.encode()
+        entry[gdisk.DIR_KIND_AT] = kind
+        entry[gdisk.DIR_ID_AT:gdisk.DIR_ID_AT + 32] = child
+        out.append(bytes(entry))
+    return b"".join(out)
+
+
+def var_chain_disk() -> bytes:
+    """A /var disk whose chain is a whole image of {boots} then an image of
+    the save that added x/ and its file: the tree only the chain holds."""
+    root1, root2, boots, xdir, xfile = (bytes([n]) * 32 for n in (1, 2, 3, 4, 5))
+    first = goliath_image(root1, [(root1, dir_blob([("boots", 0, boots)])), (boots, b"1\n")])
+    second = goliath_image(root2, [
+        (root2, dir_blob([("boots", 0, boots), ("x", gdisk.KIND_DIR, xdir)])),
+        (xdir, dir_blob([("data", 0, xfile)])), (xfile, b"x")])
+    chain = first + bytes(-len(first) % gdisk.SECTOR) + second
+    return disk([(1, chain)], sectors=gdisk.HEADERS + len(chain) // gdisk.SECTOR + 1)
+
+
+def test_entries_lists_the_tree_under_the_chains_last_root():
+    """The paths of the last image's root, reaching blobs of every image."""
+    root, blobs = gdisk.chain_blobs(gdisk.disk_image(var_chain_disk()))
+    assert list(gdisk.entries(root, blobs)) == ["/boots", "/x/", "/x/data"]
+
+
+@pytest.mark.integration
+def test_entries_cli_is_what_the_tier1_boot_reads(tmp_path):
+    """test_tier1_boot.sh runs `goliath_disk.py entries RAW`: a chain's tree,
+    or exit 1 on a disk with no slot header."""
+    raw = tmp_path / "storage.raw"
+    raw.write_bytes(var_chain_disk())
+    r = subprocess.run([sys.executable, "-I", str(GOLIATH_DISK), "entries", str(raw)],
+                       check=False, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.splitlines()[1:] == ["  /boots", "  /x/", "  /x/data"]
+    raw.write_bytes(bytes(8 * gdisk.SECTOR))
+    r = subprocess.run([sys.executable, "-I", str(GOLIATH_DISK), "entries", str(raw)],
+                       check=False, capture_output=True, text=True)
+    assert r.returncode == 1 and "no valid goliath slot header" in r.stdout
+
+
+def test_tier1_boot_reads_the_disk_through_the_shared_decoder():
+    """The tier-1 boot's saved-subtree check uses goliath_disk.py, not a copy
+    of the format, and fails when the reader does."""
+    script = (REPO / "projects/harland/tools/test_tier1_boot.sh").read_text()
+    assert '"$SCRIPT_DIR/goliath_disk.py" entries' in script
+    assert "GOLIATHB" not in script
 
 
 def test_guest_report_needs_the_build_and_the_save():
@@ -281,8 +338,8 @@ def var_disk() -> bytes:
     image of an older file, then an image of the save that replaced it."""
     old = goliath_image(b"\1" * 32, stub_tree(b"\1" * 32, b"\2" * 32, b"old elf"))
     new = goliath_image(b"\3" * 32, stub_tree(b"\3" * 32, b"\4" * 32, ELF_BYTES))
-    chain = old + bytes(-len(old) % copyout.SECTOR) + new
-    return disk([(1, chain)], sectors=copyout.HEADERS + len(chain) // copyout.SECTOR + 1)
+    chain = old + bytes(-len(old) % gdisk.SECTOR) + new
+    return disk([(1, chain)], sectors=gdisk.HEADERS + len(chain) // gdisk.SECTOR + 1)
 
 
 @pytest.mark.integration
@@ -293,7 +350,7 @@ def test_copyout_accepts_only_the_guests_elf(var_disk, goliath):
     assert "saved to /var in 4321 ms" in summary
 
     def refuses(log, raw, why):
-        with pytest.raises(copyout.CopyoutError, match=why):
+        with pytest.raises(gdisk.DiskError, match=why):
             copyout.copyout(log, raw, goliath)
 
     assert_rows(refuses, [
