@@ -1,0 +1,108 @@
+# main: oci-pull, a manual anonymous pull from Docker Hub.
+#
+# `oci-pull IMAGE [ROOT]` stores the image under ROOT, or under /var/lib/lx
+# when ROOT is omitted. Tests never run this: a missing image prints usage
+# and does not open a connection.
+
+import ritzlib.gvec { Vec }
+import ritzlib.io { eprintln, println }
+import ritzlib.net_addr { IpAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import http.client { client_new }
+import http.message { Request }
+import http.stream { StreamError }
+import http.tcp { TcpStream }
+
+import cryptosec.tls13_stream { TlsError }
+import dns.lookup { LookupError }
+import dns.system { lookup_host }
+
+import lib.error { PullError }
+import lib.pull { Exchange, Reply, DEFAULT_ROOT, http_exchange, pull }
+import tls { Trust, TlsSetupError, secure_conn }
+
+const HTTPS_PORT: i32 = 443
+
+# One dial per request. The host is the name TLS checks, not the address.
+struct Hub
+    dials: i64
+
+impl Exchange for Hub
+    fn call(self: @&Hub, host: StrView, req: @Request) -> Result<Reply, PullError>
+        self.dials += 1
+        dial(host, req)
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len < 2 or args.len > 3
+        eprintln("usage: oci-pull IMAGE [ROOT]")
+        eprintln("example: oci-pull alpine:3.20")
+        return 2
+    let image: StrView = args[1]
+    let root: StrView = if args.len == 3 then args[2] else DEFAULT_ROOT
+    var hub: Hub = Hub { dials: 0 }
+    match pull(@&hub, image, root)
+        Ok(outcome) =>
+            var line: String = string_new()
+            line.push_str(outcome.name())
+            line.push(' ')
+            line.push_str(outcome.tag())
+            line.push(' ')
+            line.push_str(outcome.manifest_digest())
+            println(line.as_view())
+            0
+        Err(e) =>
+            var line: String = string_from("oci-pull: ")
+            let said: String = e.describe()
+            line.push_string(@said)
+            eprintln(line.as_view())
+            1
+
+fn dial(host: StrView, req: @Request) -> Result<Reply, PullError>
+    let found: Vec<IpAddr> = match lookup_host(host)
+        Ok(addrs) => addrs
+        Err(e) => return Err(lookup_failed(e))
+    let ip: String = match first_v4(@found)
+        Some(text) => text
+        None => return Err(PullError.Transport(string_from("lookup: no ipv4 address")))
+    let stream: TcpStream = match TcpStream.connect(ip.as_view(), HTTPS_PORT)
+        Ok(conn) => conn
+        Err(e) =>
+            let why: StreamError = e
+            let said: String = why.describe()
+            return Err(note("connect: ", said.as_view()))
+    match secure_conn(stream, host, Trust.System)
+        Ok(conn) =>
+            var client = client_new(conn)
+            http_exchange(@&client, req)
+        Err(e) => Err(tls_failed(e))
+
+# The first IPv4 address, as text. Docker Hub is reached over IPv4.
+fn first_v4(addrs: @Vec<IpAddr>) -> Option<String>
+    var i: i64 = 0
+    while i < addrs.len
+        let text: String = addrs[i].to_string()
+        if text.as_view().find_byte(':') >= text.len()
+            return Some(text)
+        i += 1
+    None
+
+fn lookup_failed(e: LookupError) -> PullError
+    let said: String = e.describe()
+    note("lookup: ", said.as_view())
+
+fn tls_failed(e: TlsSetupError) -> PullError
+    match e
+        CertificateStore(text) => note("tls: ", text.as_view())
+        Handshake(err) =>
+            let said: String = err.describe()
+            note("tls: ", said.as_view())
+
+fn note(prefix: StrView, detail: StrView) -> PullError
+    var out: String = string_from(prefix)
+    out.push_str(detail)
+    PullError.Transport(out)

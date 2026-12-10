@@ -1,0 +1,477 @@
+# Layer unpack: entry types, escapes, whiteouts, caps, and a host directory.
+
+import ritzlib.fs { is_dir, is_symlink, lstat, mkdir_all, path_exists, path_join, read_file, read_link, remove_dir_all, symlink }
+import ritzlib.io { println }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import squeeze.compress { Level, gzip_encode }
+
+import lib.tar { scanner_new, scanner_next }
+import lib.unpack { Caps, caps_default, unpack_gzip, unpack_tar }
+
+import test.support.archive { add_bad_checksum, add_base256, add_dir, add_file, add_gnu_link, add_gnu_name, add_hardlink, add_node, add_pax_file, add_pax_sized, add_prefixed, add_symlink, archive_end, archive_new }
+import test.support.dirfs { DirFs, dir_find, dir_new, placed_gid, placed_mode, placed_uid }
+import test.support.memfs { MemFs, mem_find, mem_gid, mem_len, mem_link, mem_mode, mem_new, mem_tag, mem_text, mem_uid }
+
+[[test_helper]]
+fn unpacked(arc: @&Vec<u8>) -> MemFs
+    archive_end(arc)
+    var fs: MemFs = mem_new()
+    match unpack_tar(span_from_vec<u8>(arc), @&fs, caps_default())
+        Ok(_) => pass
+        Err(err) =>
+            let said: String = err.describe()
+            println(said.as_view())
+            assert false, "unpacks"
+    fs
+
+[[test_helper]]
+fn refused(arc: @&Vec<u8>, caps: Caps, expect: StrView)
+    archive_end(arc)
+    var fs: MemFs = mem_new()
+    match unpack_tar(span_from_vec<u8>(arc), @&fs, caps)
+        Ok(_) =>
+            assert false, "refused"
+        Err(err) =>
+            let said: String = err.describe()
+            if not said.as_view().eq(expect)
+                println(said.as_view())
+                println(expect)
+                assert false, "describe"
+
+fn wide_caps(entries: i64, path_bytes: i64, depth: i64, bytes: i64) -> Caps
+    Caps { entries: entries, path_bytes: path_bytes, depth: depth, bytes: bytes }
+
+fn repeated(byte: u8, n: i64) -> String
+    var out: String = string_new()
+    var i: i64 = 0
+    while i < n
+        out.push(byte)
+        i += 1
+    out
+
+fn forget(root: StrView)
+    match remove_dir_all(root)
+        Ok(_) => pass
+        Err(_) => pass
+
+[[test]]
+fn test_unpack_file_keeps_bytes_owner_and_mode() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_file(@&arc, "bin/tool", 416, 3, 4, "xyz")
+    let fs: MemFs = unpacked(@&arc)
+    assert mem_tag(@fs, "bin/tool").eq("file"), "file"
+    assert mem_text(@fs, "bin/tool").eq("xyz"), "bytes"
+    assert mem_uid(@fs, "bin/tool") == 3, "uid"
+    assert mem_gid(@fs, "bin/tool") == 4, "gid"
+    assert mem_mode(@fs, "bin/tool") == 416, "mode"
+    0
+
+[[test]]
+fn test_unpack_directory_keeps_owner_and_mode() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_dir(@&arc, "bin", 493, 1, 2)
+    let fs: MemFs = unpacked(@&arc)
+    assert mem_tag(@fs, "bin").eq("dir"), "dir"
+    assert mem_uid(@fs, "bin") == 1, "uid"
+    assert mem_gid(@fs, "bin") == 2, "gid"
+    assert mem_mode(@fs, "bin") == 493, "mode"
+    0
+
+[[test]]
+fn test_unpack_symlink_keeps_absolute_and_dotdot_targets() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_symlink(@&arc, "bin/sh", "/bin/busybox", 511, 0, 0)
+    add_symlink(@&arc, "etc/mtab", "../proc/mounts", 511, 0, 0)
+    let fs: MemFs = unpacked(@&arc)
+    assert mem_tag(@fs, "bin/sh").eq("symlink"), "absolute"
+    assert mem_link(@fs, "bin/sh").eq("/bin/busybox"), "absolute target"
+    assert mem_link(@fs, "etc/mtab").eq("../proc/mounts"), "dotdot target"
+    assert mem_mode(@fs, "bin/sh") == 511, "mode"
+    0
+
+[[test]]
+fn test_unpack_hardlink_records_the_normalised_target() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_file(@&arc, "bin/tool", 416, 3, 4, "xyz")
+    add_hardlink(@&arc, "bin/also", "bin/./tool", 416, 3, 4)
+    let fs: MemFs = unpacked(@&arc)
+    assert mem_tag(@fs, "bin/also").eq("hardlink"), "hardlink"
+    assert mem_link(@fs, "bin/also").eq("bin/tool"), "target"
+    assert mem_mode(@fs, "bin/also") == 416, "mode"
+    0
+
+[[test]]
+fn test_unpack_devices_are_recorded_and_not_written() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_node(@&arc, "dev/char", '3')
+    add_node(@&arc, "dev/block", '4')
+    add_node(@&arc, "dev/fifo", '6')
+    archive_end(@&arc)
+    var fs: MemFs = mem_new()
+    match unpack_tar(span_from_vec<u8>(@arc), @&fs, caps_default())
+        Ok(got) =>
+            assert got.devices.len == 3, "three devices"
+            assert got.devices[0].as_view().eq("dev/char"), "char"
+            assert got.devices[1].as_view().eq("dev/block"), "block"
+            assert got.devices[2].as_view().eq("dev/fifo"), "fifo"
+        Err(_) =>
+            assert false, "devices unpack"
+    assert mem_tag(@fs, "dev/char").eq("absent"), "char is not written"
+    assert mem_tag(@fs, "dev/block").eq("absent"), "block is not written"
+    assert mem_tag(@fs, "dev/fifo").eq("absent"), "fifo is not written"
+    0
+
+[[test]]
+fn test_unpack_refuses_an_absolute_path() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_file(@&arc, "/etc/passwd", 420, 0, 0, "x")
+    refused(@&arc, caps_default(), "absolute path `/etc/passwd`")
+    0
+
+[[test]]
+fn test_unpack_refuses_dotdot_after_normalisation() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_file(@&arc, "foo/../../etc", 420, 0, 0, "x")
+    refused(@&arc, caps_default(), "path escapes `foo/../../etc`")
+    0
+
+[[test]]
+fn test_unpack_dotdot_inside_stays_in_the_root() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_file(@&arc, "foo/../bar", 420, 0, 0, "ok")
+    let fs: MemFs = unpacked(@&arc)
+    assert mem_text(@fs, "bar").eq("ok"), "normalised"
+    assert mem_tag(@fs, "foo/../bar").eq("absent"), "raw path is not stored"
+    0
+
+[[test]]
+fn test_unpack_refuses_a_write_through_a_symlink() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_symlink(@&arc, "link", "/abs/out", 511, 0, 0)
+    add_file(@&arc, "link/evil", 420, 0, 0, "pwn")
+    archive_end(@&arc)
+    var fs: MemFs = mem_new()
+    match unpack_tar(span_from_vec<u8>(@arc), @&fs, caps_default())
+        Err(err) =>
+            let said: String = err.describe()
+            assert said.as_view().eq("write through symlink `link`"), "describe"
+        Ok(_) =>
+            assert false, "refused"
+    assert mem_tag(@fs, "link").eq("symlink"), "the link stays"
+    assert mem_tag(@fs, "link/evil").eq("absent"), "nothing is written through it"
+    0
+
+[[test]]
+fn test_unpack_refuses_a_hardlink_outside() -> i32
+    var absolute: Vec<u8> = archive_new()
+    add_hardlink(@&absolute, "bin/out", "/etc/passwd", 420, 0, 0)
+    refused(@&absolute, caps_default(), "hardlink outside `/etc/passwd`")
+    var escapes: Vec<u8> = archive_new()
+    add_hardlink(@&escapes, "bin/out", "../out", 420, 0, 0)
+    refused(@&escapes, caps_default(), "hardlink outside `../out`")
+    0
+
+[[test]]
+fn test_unpack_name_whiteout_deletes_the_name() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_dir(@&arc, "sub", 493, 0, 0)
+    add_file(@&arc, "sub/a", 420, 0, 0, "a")
+    add_file(@&arc, "keep", 420, 0, 0, "k")
+    add_file(@&arc, ".wh.sub", 420, 0, 0, "")
+    let fs: MemFs = unpacked(@&arc)
+    assert mem_tag(@fs, "sub").eq("absent"), "the directory is gone"
+    assert mem_tag(@fs, "sub/a").eq("absent"), "its child is gone"
+    assert mem_text(@fs, "keep").eq("k"), "another name stays"
+    assert mem_tag(@fs, ".wh.sub").eq("absent"), "the marker is not stored"
+    0
+
+[[test]]
+fn test_unpack_opaque_whiteout_empties_the_directory() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_dir(@&arc, "dir", 493, 0, 0)
+    add_file(@&arc, "dir/a", 420, 0, 0, "a")
+    add_file(@&arc, "dir/.wh..wh..opq", 420, 0, 0, "")
+    add_file(@&arc, "dir/c", 420, 0, 0, "c")
+    let fs: MemFs = unpacked(@&arc)
+    assert mem_tag(@fs, "dir").eq("dir"), "the directory stays"
+    assert mem_tag(@fs, "dir/a").eq("absent"), "the old child is gone"
+    assert mem_text(@fs, "dir/c").eq("c"), "a later name returns"
+    assert mem_tag(@fs, "dir/.wh..wh..opq").eq("absent"), "the marker is not stored"
+    0
+
+[[test]]
+fn test_unpack_a_whiteout_component_is_a_normal_name() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_file(@&arc, "dir/.wh.keep/file", 420, 0, 0, "x")
+    let fs: MemFs = unpacked(@&arc)
+    assert mem_text(@fs, "dir/.wh.keep/file").eq("x"), "only the leaf is a marker"
+    0
+
+[[test]]
+fn test_unpack_stops_at_the_entry_cap() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_file(@&arc, "kept", 420, 0, 0, "a")
+    add_file(@&arc, "dropped", 420, 0, 0, "b")
+    archive_end(@&arc)
+    var fs: MemFs = mem_new()
+    let caps: Caps = wide_caps(1, 4096, 8, 100)
+    match unpack_tar(span_from_vec<u8>(@arc), @&fs, caps)
+        Err(err) =>
+            let said: String = err.describe()
+            assert said.as_view().eq("too many entries"), "describe"
+        Ok(_) =>
+            assert false, "the second entry is refused"
+    assert mem_find(@fs, "kept") >= 0, "the first entry stays"
+    assert mem_find(@fs, "dropped") < 0, "the second entry is not written"
+    0
+
+[[test]]
+fn test_unpack_stops_at_the_path_cap() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_file(@&arc, "abcde", 420, 0, 0, "a")
+    refused(@&arc, wide_caps(10, 4, 8, 100), "path is 5 bytes")
+    0
+
+[[test]]
+fn test_unpack_stops_at_the_depth_cap() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_file(@&arc, "a/b", 420, 0, 0, "a")
+    refused(@&arc, wide_caps(10, 4096, 1, 100), "link depth 2")
+    0
+
+[[test]]
+fn test_unpack_stops_at_the_byte_cap() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_file(@&arc, "big", 420, 0, 0, "abcd")
+    archive_end(@&arc)
+    var fs: MemFs = mem_new()
+    match unpack_tar(span_from_vec<u8>(@arc), @&fs, wide_caps(10, 4096, 8, 3))
+        Err(err) =>
+            let said: String = err.describe()
+            assert said.as_view().eq("4 bytes exceeds the cap"), "describe"
+        Ok(_) =>
+            assert false, "the file is refused"
+    assert mem_find(@fs, "big") < 0, "the file is not written"
+    0
+
+[[test]]
+fn test_unpack_pax_path_overrides_the_header_name() -> i32
+    let name: String = repeated('p', 110)
+    var arc: Vec<u8> = archive_new()
+    add_pax_file(@&arc, "path", name.as_view(), "short", "hi")
+    let fs: MemFs = unpacked(@&arc)
+    assert mem_text(@fs, name.as_view()).eq("hi"), "pax path"
+    assert mem_tag(@fs, "short").eq("absent"), "the header name is not used"
+    0
+
+[[test]]
+fn test_unpack_pax_size_overrides_a_zero_header() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_pax_sized(@&arc, "hello.txt", "hello")
+    let fs: MemFs = unpacked(@&arc)
+    assert mem_text(@fs, "hello.txt").eq("hello"), "pax size"
+    0
+
+[[test]]
+fn test_unpack_gnu_long_name() -> i32
+    let name: String = repeated('g', 110)
+    var arc: Vec<u8> = archive_new()
+    add_gnu_name(@&arc, name.as_view(), "z")
+    let fs: MemFs = unpacked(@&arc)
+    assert mem_text(@fs, name.as_view()).eq("z"), "gnu name"
+    assert mem_tag(@fs, "short").eq("absent"), "the short header name is not used"
+    0
+
+[[test]]
+fn test_unpack_gnu_long_link() -> i32
+    let target: String = repeated('t', 110)
+    var arc: Vec<u8> = archive_new()
+    add_gnu_link(@&arc, "link", target.as_view())
+    let fs: MemFs = unpacked(@&arc)
+    assert mem_tag(@fs, "link").eq("symlink"), "symlink"
+    assert mem_link(@fs, "link").eq(target.as_view()), "gnu link"
+    0
+
+[[test]]
+fn test_unpack_ustar_prefix_joins_the_name() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_prefixed(@&arc, "usr", "bin", "q")
+    let fs: MemFs = unpacked(@&arc)
+    assert mem_text(@fs, "usr/bin").eq("q"), "prefix and name"
+    0
+
+[[test]]
+fn test_unpack_base256_size() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_base256(@&arc, "n", "Z")
+    let fs: MemFs = unpacked(@&arc)
+    assert mem_text(@fs, "n").eq("Z"), "base-256 size"
+    0
+
+[[test]]
+fn test_unpack_bad_checksum_is_named() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_bad_checksum(@&arc)
+    refused(@&arc, caps_default(), "bad tar `bad checksum`")
+    0
+
+[[test]]
+fn test_scanner_reads_nothing_from_an_empty_archive() -> i32
+    var scan = scanner_new()
+    let none: Vec<u8> = vec_new<u8>()
+    match scanner_next(@&scan, span_from_vec<u8>(@none))
+        Ok(item) => match item
+            None => pass
+            Some(_) =>
+                assert false, "no member"
+        Err(_) =>
+            assert false, "empty input"
+    0
+
+[[test]]
+fn test_scanner_names_a_bad_checksum() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_bad_checksum(@&arc)
+    var scan = scanner_new()
+    match scanner_next(@&scan, span_from_vec<u8>(@arc))
+        Err(err) =>
+            assert err.reason().eq("bad checksum"), "reason"
+        Ok(_) =>
+            assert false, "bad checksum"
+    0
+
+[[test]]
+fn test_unpack_gzip_round_trip() -> i32
+    var arc: Vec<u8> = archive_new()
+    add_file(@&arc, "bin/tool", 416, 3, 4, "xyz")
+    archive_end(@&arc)
+    match gzip_encode(span_from_vec<u8>(@arc), Level.Fast)
+        Ok(gz) =>
+            var fs: MemFs = mem_new()
+            match unpack_gzip(span_from_vec<u8>(@gz), @&fs, caps_default())
+                Ok(_) =>
+                    assert mem_text(@fs, "bin/tool").eq("xyz"), "bytes"
+                Err(_) =>
+                    assert false, "gzip layer unpacks"
+        Err(_) =>
+            assert false, "gzip encodes"
+    0
+
+[[test]]
+fn test_unpack_bad_gzip_is_named() -> i32
+    var fs: MemFs = mem_new()
+    let bad: Vec<u8> = vec_of("not a gzip header!!!")
+    match unpack_gzip(span_from_vec<u8>(@bad), @&fs, caps_default())
+        Err(err) =>
+            let said: String = err.describe()
+            assert said.as_view().eq("bad gzip `not a gzip or zlib stream`"), "describe"
+        Ok(_) =>
+            assert false, "refused"
+    assert mem_len(@fs) == 0, "nothing is written"
+    0
+
+fn vec_of(text: StrView) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_span(span_from_strview(text))
+    out
+
+[[test]]
+fn test_unpack_host_writer_records_mode_and_bytes() -> i32
+    let root: String = sandbox_path("oci-root", "mode")
+    defer forget(root.as_view())
+    match mkdir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "mkdir"
+    var fs: DirFs = dir_new(root.as_view())
+    var arc: Vec<u8> = archive_new()
+    add_dir(@&arc, "bin", 493, 1, 2)
+    add_file(@&arc, "bin/tool", 416, 3, 4, "xyz")
+    add_symlink(@&arc, "bin/alias", "/bin/tool", 511, 8, 9)
+    add_hardlink(@&arc, "bin/also", "bin/tool", 416, 3, 4)
+    archive_end(@&arc)
+    match unpack_tar(span_from_vec<u8>(@arc), @&fs, caps_default())
+        Ok(_) => pass
+        Err(err) =>
+            let said: String = err.describe()
+            println(said.as_view())
+            assert false, "unpacks"
+    let tool: String = path_join(root.as_view(), "bin/tool")
+    match read_file(tool.as_view())
+        Ok(text) =>
+            assert text.as_view().eq("xyz"), "bytes"
+        Err(_) =>
+            assert false, "read"
+    match lstat(tool.as_view())
+        Ok(st) =>
+            assert ((st.st_mode as i64) & 4095) == 416, "file mode"
+        Err(_) =>
+            assert false, "lstat"
+    let bin: String = path_join(root.as_view(), "bin")
+    assert is_dir(bin.as_view()), "dir"
+    match lstat(bin.as_view())
+        Ok(st) =>
+            assert ((st.st_mode as i64) & 4095) == 493, "dir mode"
+        Err(_) =>
+            assert false, "dir lstat"
+    let alias: String = path_join(root.as_view(), "bin/alias")
+    match read_link(alias.as_view())
+        Ok(target) =>
+            assert target.as_view().eq("/bin/tool"), "symlink"
+        Err(_) =>
+            assert false, "readlink"
+    let also: String = path_join(root.as_view(), "bin/also")
+    match read_file(also.as_view())
+        Ok(text) =>
+            assert text.as_view().eq("xyz"), "hardlink bytes"
+        Err(_) =>
+            assert false, "hardlink read"
+    let at: i64 = dir_find(@fs, "bin/tool")
+    assert at >= 0, "recorded"
+    assert placed_uid(@fs, at) == 3, "uid"
+    assert placed_gid(@fs, at) == 4, "gid"
+    assert placed_mode(@fs, at) == 416, "recorded mode"
+    let link_at: i64 = dir_find(@fs, "bin/alias")
+    assert link_at >= 0, "symlink recorded"
+    assert placed_uid(@fs, link_at) == 8, "symlink uid"
+    assert placed_gid(@fs, link_at) == 9, "symlink gid"
+    0
+
+[[test]]
+fn test_unpack_host_does_not_follow_a_symlink() -> i32
+    let root: String = sandbox_path("oci-root", "esc")
+    let out: String = sandbox_path("oci-out", "esc")
+    defer forget(root.as_view())
+    defer forget(out.as_view())
+    match mkdir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "mkdir root"
+    match mkdir_all(out.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "mkdir out"
+    let link: String = path_join(root.as_view(), "link")
+    match symlink(out.as_view(), link.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "symlink"
+    var fs: DirFs = dir_new(root.as_view())
+    var arc: Vec<u8> = archive_new()
+    add_file(@&arc, "link/evil", 420, 0, 0, "pwn")
+    archive_end(@&arc)
+    match unpack_tar(span_from_vec<u8>(@arc), @&fs, caps_default())
+        Err(err) =>
+            let said: String = err.describe()
+            assert said.as_view().eq("write through symlink `link`"), "describe"
+        Ok(_) =>
+            assert false, "refused"
+    let evil: String = path_join(out.as_view(), "evil")
+    assert not path_exists(evil.as_view()), "nothing outside the root"
+    assert is_symlink(link.as_view()), "the link stays"
+    0

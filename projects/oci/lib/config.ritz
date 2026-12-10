@@ -1,0 +1,427 @@
+# config: an image config plus `lx run` flags, as one island config.
+#
+# Precedence is Docker's. The image stores Entrypoint and Cmd as arrays.
+# Shell form is the baked ["/bin/sh", "-c", text] array: it ignores Cmd and
+# extra args. Exec form runs the entrypoint, then the cmd. Extra run args
+# replace Cmd. `--entrypoint` is one executable and is not wrapped in
+# `sh -c`; it clears the image Cmd unless new args are given. `-e` overrides
+# the same key and the last flag wins. `--memory` defaults to 512 MiB.
+# `--cpus` stays unset until the flag is given. `-v host:ctr` is recorded
+# only when `granted` names that host path.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+# 512 MiB. The guest memory size when `--memory` is omitted.
+pub const DEFAULT_MEMORY_BYTES: i64 = 536870912
+
+const MIN_PORT: i64 = 1
+const MAX_PORT: i64 = 65535
+
+# Why the flags and the image config do not make an island.
+pub enum ConfigError
+    NoCommand                       # neither entrypoint nor cmd, after overrides
+    BadUser(String)                 # not a name, a uid, or uid:gid
+    BadEnv(String)                  # not KEY=VALUE, or the key is empty
+    BadPublish(String)              # not host-port:container-port
+    BadVolume(String)               # not host:container, container absolute
+    Unreachable(String)             # -v host is not in the granted paths
+    BadMemory(i64)                  # not a positive byte count
+    BadCpus(i64)                    # not a positive vCPU count
+    BadEntrypoint(String)           # `--entrypoint` was empty
+
+impl ConfigError
+    # One line a caller can print. The text is owned by the caller.
+    pub fn describe(self: @ConfigError) -> String
+        match *self
+            NoCommand => string_from("no command specified")
+            BadUser(text) => quoted("bad user", text.as_view())
+            BadEnv(text) => quoted("bad environment assignment", text.as_view())
+            BadPublish(text) => quoted("bad publish", text.as_view())
+            BadVolume(text) => quoted("bad volume", text.as_view())
+            Unreachable(text) => quoted("host path is not granted", text.as_view())
+            BadMemory(n) =>
+                var out: String = string_new()
+                format_into(@&out, "memory {n} is not a positive byte count")
+                out
+            BadCpus(n) =>
+                var out: String = string_new()
+                format_into(@&out, "cpus {n} is not a positive count")
+                out
+            BadEntrypoint(text) => quoted("bad entrypoint", text.as_view())
+
+# Who the island runs as. Absent when the image names nobody.
+pub enum RunUser
+    Absent
+    Name(String)
+    Uid(i64)
+    UidGid
+        uid: i64
+        gid: i64
+
+# One `-p host:container` publish. Both ports are in 1..=65535.
+pub struct PortPublish
+    host: i64
+    container: i64
+
+# One `-v host:container` bind. `host` was in the granted list.
+pub struct Bind
+    host: String
+    container: String
+
+# The image config fields the merge reads. Text is owned by this value.
+pub struct ImageConfig
+    entrypoint: Vec<String>
+    cmd: Vec<String>
+    env: Vec<String>                # KEY=VALUE, image order
+    working_dir: String             # empty when the image sets none
+    user: String                    # empty when the image sets none
+    exposed: Vec<String>            # as the image spells them, "80/tcp"
+
+impl ImageConfig
+    # An image that sets nothing.
+    pub fn new() -> ImageConfig
+        ImageConfig {
+            entrypoint: vec_new<String>(),
+            cmd: vec_new<String>(),
+            env: vec_new<String>(),
+            working_dir: string_new(),
+            user: string_new(),
+            exposed: vec_new<String>(),
+        }
+
+    pub fn push_entrypoint(self: @&ImageConfig, word: StrView)
+        self.entrypoint.push(string_from(word))
+
+    pub fn push_cmd(self: @&ImageConfig, word: StrView)
+        self.cmd.push(string_from(word))
+
+    pub fn push_env(self: @&ImageConfig, line: StrView)
+        self.env.push(string_from(line))
+
+    pub fn push_exposed(self: @&ImageConfig, port: StrView)
+        self.exposed.push(string_from(port))
+
+    pub fn set_working_dir(self: @&ImageConfig, dir: StrView)
+        self.working_dir = string_from(dir)
+
+    pub fn set_user(self: @&ImageConfig, user: StrView)
+        self.user = string_from(user)
+
+# The `lx run` flags. An absent Option means the flag was not passed.
+pub struct RunFlags
+    entrypoint: Option<String>      # `--entrypoint`, one executable
+    args: Vec<String>               # words after the image name
+    env: Vec<String>                # `-e`, in order; the last key wins
+    working_dir: Option<String>     # `-w`
+    memory_bytes: Option<i64>       # `--memory`, bytes
+    cpus: Option<i64>               # `--cpus`, vCPU count
+    interactive: bool               # `-it`
+    publishes: Vec<String>          # `-p` text, parsed by merge
+    volumes: Vec<String>            # `-v` text, parsed by merge
+
+impl RunFlags
+    # No flags: memory will default, cpus stay unset.
+    pub fn new() -> RunFlags
+        RunFlags {
+            entrypoint: None,
+            args: vec_new<String>(),
+            env: vec_new<String>(),
+            working_dir: None,
+            memory_bytes: None,
+            cpus: None,
+            interactive: false,
+            publishes: vec_new<String>(),
+            volumes: vec_new<String>(),
+        }
+
+    pub fn set_entrypoint(self: @&RunFlags, bin: StrView)
+        self.entrypoint = Some(string_from(bin))
+
+    pub fn push_arg(self: @&RunFlags, word: StrView)
+        self.args.push(string_from(word))
+
+    pub fn push_env(self: @&RunFlags, line: StrView)
+        self.env.push(string_from(line))
+
+    pub fn set_working_dir(self: @&RunFlags, dir: StrView)
+        self.working_dir = Some(string_from(dir))
+
+    pub fn set_memory_bytes(self: @&RunFlags, bytes: i64)
+        self.memory_bytes = Some(bytes)
+
+    pub fn set_cpus(self: @&RunFlags, count: i64)
+        self.cpus = Some(count)
+
+    pub fn set_interactive(self: @&RunFlags, on: bool)
+        self.interactive = on
+
+    pub fn push_publish(self: @&RunFlags, text: StrView)
+        self.publishes.push(string_from(text))
+
+    pub fn push_volume(self: @&RunFlags, text: StrView)
+        self.volumes.push(string_from(text))
+
+# What `lx run` asks an island to be.
+pub struct IslandConfig
+    argv: Vec<String>
+    env: Vec<String>
+    working_dir: String
+    user: RunUser
+    exposed: Vec<String>
+    publishes: Vec<PortPublish>
+    volumes: Vec<Bind>
+    memory_bytes: i64
+    cpus: Option<i64>
+    interactive: bool
+
+impl IslandConfig
+    # The word at `index`, or None when `index` is outside `argv`.
+    pub fn argv_at(self: @IslandConfig, index: i64) -> Option<StrView>
+        if index < 0 or index >= self.argv.len
+            return None
+        Some(self.argv[index].as_view())
+
+    pub fn argv_len(self: @IslandConfig) -> i64
+        self.argv.len
+
+    # The env line at `index`, or None when `index` is outside `env`.
+    pub fn env_at(self: @IslandConfig, index: i64) -> Option<StrView>
+        if index < 0 or index >= self.env.len
+            return None
+        Some(self.env[index].as_view())
+
+    pub fn env_len(self: @IslandConfig) -> i64
+        self.env.len
+
+fn quoted(what: StrView, text: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "{what} `{text}`")
+    out
+
+fn copy_strings(src: @Vec<String>) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    var i: i64 = 0
+    while i < src.len
+        out.push(string_from(src[i].as_view()))
+        i += 1
+    out
+
+# Shell form, as the image config stores it: ["/bin/sh", "-c", text].
+fn is_shell_form(args: @Vec<String>) -> bool
+    if args.len != 3
+        return false
+    args[0].eq("/bin/sh") and args[1].eq("-c")
+
+fn all_digits(text: StrView) -> bool
+    if text.len == 0
+        return false
+    for b in text
+        if b < '0' or b > '9'
+            return false
+    true
+
+fn parse_port(text: StrView) -> Option<i64>
+    if not all_digits(text)
+        return None
+    match text.parse_i64()
+        Some(n) =>
+            if n < MIN_PORT or n > MAX_PORT
+                return None
+            Some(n)
+        None => None
+
+# A uid or gid: a run of digits that fits in i64. Zero is a uid.
+fn parse_id(text: StrView) -> Option<i64>
+    if not all_digits(text)
+        return None
+    text.parse_i64()
+
+fn parse_user(text: StrView) -> Result<RunUser, ConfigError>
+    if text.len == 0
+        return Ok(RunUser.Absent)
+    match text.split_once(':')
+        Some(pair) =>
+            match parse_id(pair.before)
+                Some(uid) =>
+                    match parse_id(pair.after)
+                        Some(gid) => Ok(RunUser.UidGid { uid: uid, gid: gid })
+                        None => Err(ConfigError.BadUser(string_from(text)))
+                None => Err(ConfigError.BadUser(string_from(text)))
+        None =>
+            match parse_id(text)
+                Some(uid) => Ok(RunUser.Uid(uid))
+                None => Ok(RunUser.Name(string_from(text)))
+
+fn env_key(line: StrView) -> Result<StrView, ConfigError>
+    match line.split_once('=')
+        Some(pair) =>
+            if pair.before.len == 0
+                return Err(ConfigError.BadEnv(string_from(line)))
+            Ok(pair.before)
+        None => Err(ConfigError.BadEnv(string_from(line)))
+
+fn replace_or_append(env: @&Vec<String>, key: StrView, line: String)
+    var i: i64 = 0
+    while i < env.len
+        let view: StrView = env[i].as_view()
+        match view.split_once('=')
+            Some(pair) =>
+                if pair.before.eq(key)
+                    env.set(i, line)
+                    return
+            None => pass
+        i += 1
+    env.push(line)
+
+fn reject_bad_env(lines: @Vec<String>) -> Result<(), ConfigError>
+    var i: i64 = 0
+    while i < lines.len
+        match env_key(lines[i].as_view())
+            Ok(_) => pass
+            Err(e) => return Err(e)
+        i += 1
+    Ok(())
+
+fn merge_env(image: @Vec<String>, flags: @Vec<String>) -> Result<Vec<String>, ConfigError>
+    reject_bad_env(image)?
+    reject_bad_env(flags)?
+    var env: Vec<String> = copy_strings(image)
+    var i: i64 = 0
+    while i < flags.len
+        let line: StrView = flags[i].as_view()
+        let key: StrView = env_key(line)?
+        replace_or_append(@&env, key, string_from(line))
+        i += 1
+    Ok(env)
+
+fn parse_publish(text: StrView) -> Result<PortPublish, ConfigError>
+    match text.split_once(':')
+        None => Err(ConfigError.BadPublish(string_from(text)))
+        Some(pair) =>
+            match parse_port(pair.before)
+                None => Err(ConfigError.BadPublish(string_from(text)))
+                Some(host) =>
+                    match parse_port(pair.after)
+                        None => Err(ConfigError.BadPublish(string_from(text)))
+                        Some(container) =>
+                            Ok(PortPublish { host: host, container: container })
+
+fn host_is_granted(host: StrView, granted: [StrView]) -> bool
+    for path in granted
+        if path.eq(host)
+            return true
+    false
+
+fn parse_volume(text: StrView, granted: [StrView]) -> Result<Bind, ConfigError>
+    match text.split_once(':')
+        None => Err(ConfigError.BadVolume(string_from(text)))
+        Some(pair) =>
+            if pair.before.len == 0 or pair.after.len == 0
+                return Err(ConfigError.BadVolume(string_from(text)))
+            if not pair.after.starts_with("/")
+                return Err(ConfigError.BadVolume(string_from(text)))
+            if pair.after.find_byte(':') < pair.after.len
+                return Err(ConfigError.BadVolume(string_from(text)))
+            if not host_is_granted(pair.before, granted)
+                return Err(ConfigError.Unreachable(string_from(pair.before)))
+            Ok(Bind {
+                host: string_from(pair.before),
+                container: string_from(pair.after),
+            })
+
+fn memory_of(flags: @RunFlags) -> Result<i64, ConfigError>
+    match flags.memory_bytes
+        None => Ok(DEFAULT_MEMORY_BYTES)
+        Some(n) =>
+            if n <= 0
+                return Err(ConfigError.BadMemory(n))
+            Ok(n)
+
+fn cpus_of(flags: @RunFlags) -> Result<Option<i64>, ConfigError>
+    match flags.cpus
+        None => Ok(None)
+        Some(n) =>
+            if n <= 0
+                return Err(ConfigError.BadCpus(n))
+            Ok(Some(n))
+
+fn working_dir_of(image: @ImageConfig, flags: @RunFlags) -> String
+    match flags.working_dir
+        Some(dir) => string_from(dir.as_view())
+        None => string_from(image.working_dir.as_view())
+
+# Entrypoint after `--entrypoint`. The bool is true when the flag was set,
+# which is what clears the image Cmd.
+fn entrypoint_of(image: @ImageConfig, flags: @RunFlags) -> Result<Vec<String>, ConfigError>
+    match flags.entrypoint
+        Some(bin) =>
+            if bin.as_view().len == 0
+                return Err(ConfigError.BadEntrypoint(string_from("")))
+            var one: Vec<String> = vec_new<String>()
+            one.push(string_from(bin.as_view()))
+            Ok(one)
+        None => Ok(copy_strings(@image.entrypoint))
+
+fn entrypoint_was_set(flags: @RunFlags) -> bool
+    match flags.entrypoint
+        Some(_) => true
+        None => false
+
+# Cmd after overrides. A shell-form image entrypoint ignores args and Cmd.
+# `--entrypoint` clears the image Cmd; new args are then the only Cmd.
+fn command_of(image: @ImageConfig, flags: @RunFlags, entry: @Vec<String>) -> Vec<String>
+    let shell: bool = is_shell_form(entry) and not entrypoint_was_set(flags)
+    if shell
+        return vec_new<String>()
+    if flags.args.len > 0
+        return copy_strings(@flags.args)
+    if entrypoint_was_set(flags)
+        return vec_new<String>()
+    copy_strings(@image.cmd)
+
+fn append_argv(argv: @&Vec<String>, words: @Vec<String>)
+    var i: i64 = 0
+    while i < words.len
+        argv.push(string_from(words[i].as_view()))
+        i += 1
+
+# `image` merged with `flags`. `granted` is the host paths `-v` may name.
+# The result owns every string. A failure names which check refused.
+pub fn merge(image: @ImageConfig, flags: @RunFlags, granted: [StrView]) -> Result<IslandConfig, ConfigError>
+    let entry: Vec<String> = entrypoint_of(image, flags)?
+    let cmd: Vec<String> = command_of(image, flags, @entry)
+    if entry.len == 0 and cmd.len == 0
+        return Err(ConfigError.NoCommand)
+    let user: RunUser = parse_user(image.user.as_view())?
+    let env: Vec<String> = merge_env(@image.env, @flags.env)?
+    let memory: i64 = memory_of(flags)?
+    let cpus: Option<i64> = cpus_of(flags)?
+    var publishes: Vec<PortPublish> = vec_new<PortPublish>()
+    var pi: i64 = 0
+    while pi < flags.publishes.len
+        publishes.push(parse_publish(flags.publishes[pi].as_view())?)
+        pi += 1
+    var volumes: Vec<Bind> = vec_new<Bind>()
+    var vi: i64 = 0
+    while vi < flags.volumes.len
+        volumes.push(parse_volume(flags.volumes[vi].as_view(), granted)?)
+        vi += 1
+    var argv: Vec<String> = vec_new<String>()
+    append_argv(@&argv, @entry)
+    append_argv(@&argv, @cmd)
+    Ok(IslandConfig {
+        argv: argv,
+        env: env,
+        working_dir: working_dir_of(image, flags),
+        user: user,
+        exposed: copy_strings(@image.exposed),
+        publishes: publishes,
+        volumes: volumes,
+        memory_bytes: memory,
+        cpus: cpus,
+        interactive: flags.interactive,
+    })

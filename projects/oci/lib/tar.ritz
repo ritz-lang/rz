@@ -1,0 +1,442 @@
+# tar: ustar headers, PAX extended records, and GNU long names.
+#
+# One entry at a time. The payload is a span of the archive the caller still
+# holds; names are owned because PAX and GNU replace the header fields. A
+# bad header is a TarError. Path policy lives in the unpacker.
+
+import ritzlib.int_ops { checked_add }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+
+const BLOCK: i64 = 512
+const NAME_AT: i64 = 0
+const NAME_LEN: i64 = 100
+const MODE_AT: i64 = 100
+const MODE_LEN: i64 = 8
+const UID_AT: i64 = 108
+const UID_LEN: i64 = 8
+const GID_AT: i64 = 116
+const GID_LEN: i64 = 8
+const SIZE_AT: i64 = 124
+const SIZE_LEN: i64 = 12
+const CHKSUM_AT: i64 = 148
+const CHKSUM_LEN: i64 = 8
+const TYPE_AT: i64 = 156
+const LINK_AT: i64 = 157
+const LINK_LEN: i64 = 100
+const MAGIC_AT: i64 = 257
+const PREFIX_AT: i64 = 345
+const PREFIX_LEN: i64 = 155
+const PERM_MASK: i64 = 4095
+const MAX_I64: i64 = 9223372036854775807
+
+# Why the archive cannot be read. Each one is a fixed phrase.
+pub enum TarError
+    Truncated
+    BadChecksum
+    BadNumber
+    BadType
+    BadPax
+    BadSize
+
+impl TarError
+    # The phrase `describe` quotes for this failure.
+    pub fn reason(self: TarError) -> StrView
+        match self
+            Truncated => "truncated"
+            BadChecksum => "bad checksum"
+            BadNumber => "bad number"
+            BadType => "bad type"
+            BadPax => "bad pax"
+            BadSize => "bad size"
+
+# What a real archive member is. PAX and GNU headers are not members.
+pub enum ItemKind
+    File
+    Directory
+    Symlink
+    Hardlink
+    CharDevice
+    BlockDevice
+    Fifo
+
+# One member. `data_at` / `data_len` view the caller's archive for a file;
+# other kinds leave `data_len` at 0. `link` is the symlink or hardlink target.
+pub struct Item
+    kind: ItemKind
+    path: String
+    link: String
+    uid: i64
+    gid: i64
+    mode: i64
+    data_at: i64
+    data_len: i64
+
+enum HeaderKind
+    File
+    Directory
+    Symlink
+    Hardlink
+    CharDevice
+    BlockDevice
+    Fifo
+    Pax
+    PaxGlobal
+    GnuName
+    GnuLink
+
+# Overrides from a PAX record. Per-entry ones clear after the next member.
+struct Pax
+    has_path: bool
+    path: String
+    has_link: bool
+    link: String
+    has_size: bool
+    size: i64
+    has_uid: bool
+    uid: i64
+    has_gid: bool
+    gid: i64
+
+# A cursor over one archive, plus the PAX state that applies ahead of it.
+pub struct Scanner
+    at: i64
+    next: Pax
+    global: Pax
+
+# A scanner at the first byte, with no PAX state.
+pub fn scanner_new() -> Scanner
+    Scanner { at: 0, next: pax_new(), global: pax_new() }
+
+# The next member, or None at the end block. Meta headers are consumed here.
+pub fn scanner_next(self: @&Scanner, src: [u8]) -> Result<Option<Item>, TarError>
+    loop
+        if self.at == src.len
+            return Ok(None)
+        if self.at < 0 or self.at > src.len
+            return Err(TarError.Truncated)
+        if src.len - self.at < BLOCK
+            if is_zero(src.slice(self.at, src.len))
+                return Ok(None)
+            return Err(TarError.Truncated)
+        let block: [u8] = src.slice(self.at, self.at + BLOCK)
+        if is_zero(block)
+            return Ok(None)
+        let stored: i64 = parse_number(block.slice(CHKSUM_AT, CHKSUM_AT + CHKSUM_LEN))?
+        if header_sum(block) != stored
+            return Err(TarError.BadChecksum)
+        let header_size: i64 = parse_number(block.slice(SIZE_AT, SIZE_AT + SIZE_LEN))?
+        let kind: HeaderKind = classify(block[TYPE_AT])?
+        self.at += BLOCK
+        match kind
+            Pax =>
+                let body: [u8] = take_payload(self, src, header_size)?
+                apply_pax(@&self.next, body)?
+            PaxGlobal =>
+                let body: [u8] = take_payload(self, src, header_size)?
+                apply_pax(@&self.global, body)?
+            GnuName =>
+                let body: [u8] = take_payload(self, src, header_size)?
+                self.next.has_path = true
+                self.next.path = c_payload(body)
+            GnuLink =>
+                let body: [u8] = take_payload(self, src, header_size)?
+                self.next.has_link = true
+                self.next.link = c_payload(body)
+            File => return finish(self, src, block, ItemKind.File, header_size)
+            Directory => return finish(self, src, block, ItemKind.Directory, header_size)
+            Symlink => return finish(self, src, block, ItemKind.Symlink, header_size)
+            Hardlink => return finish(self, src, block, ItemKind.Hardlink, header_size)
+            CharDevice => return finish(self, src, block, ItemKind.CharDevice, header_size)
+            BlockDevice => return finish(self, src, block, ItemKind.BlockDevice, header_size)
+            Fifo => return finish(self, src, block, ItemKind.Fifo, header_size)
+
+fn finish(self: @&Scanner, src: [u8], block: [u8], kind: ItemKind, header_size: i64) -> Result<Option<Item>, TarError>
+    let raw_path: String = header_path(block)
+    let path: String = chosen_text(self.next.has_path, @self.next.path, self.global.has_path, @self.global.path, raw_path)
+    let raw_link: String = c_field(block, LINK_AT, LINK_LEN)
+    let link: String = chosen_text(self.next.has_link, @self.next.link, self.global.has_link, @self.global.link, raw_link)
+    let uid_raw: i64 = parse_number(block.slice(UID_AT, UID_AT + UID_LEN))?
+    let uid: i64 = chosen_num(self.next.has_uid, self.next.uid, self.global.has_uid, self.global.uid, uid_raw)
+    let gid_raw: i64 = parse_number(block.slice(GID_AT, GID_AT + GID_LEN))?
+    let gid: i64 = chosen_num(self.next.has_gid, self.next.gid, self.global.has_gid, self.global.gid, gid_raw)
+    let size: i64 = chosen_num(self.next.has_size, self.next.size, self.global.has_size, self.global.size, header_size)
+    let mode_raw: i64 = parse_number(block.slice(MODE_AT, MODE_AT + MODE_LEN))?
+    let data_at: i64 = self.at
+    take_payload(self, src, size)?
+    let data_len: i64 = match kind
+        File => size
+        Directory | Symlink | Hardlink | CharDevice | BlockDevice | Fifo => 0
+    pax_clear(@&self.next)
+    Ok(Some(Item {
+        kind: kind,
+        path: path,
+        link: link,
+        uid: uid,
+        gid: gid,
+        mode: mode_raw & PERM_MASK,
+        data_at: data_at,
+        data_len: data_len,
+    }))
+
+fn take_payload(self: @&Scanner, src: [u8], size: i64) -> Result<[u8], TarError>
+    if size < 0
+        return Err(TarError.BadSize)
+    let step: i64 = padded(size)?
+    if self.at < 0 or self.at > src.len or step > src.len - self.at
+        return Err(TarError.Truncated)
+    let body: [u8] = src.slice(self.at, self.at + size)
+    self.at += step
+    Ok(body)
+
+fn padded(size: i64) -> Result<i64, TarError>
+    let rem: i64 = size % BLOCK
+    let pad: i64 = if rem == 0 then 0 else BLOCK - rem
+    match checked_add(size, pad)
+        Some(n) => Ok(n)
+        None => Err(TarError.BadSize)
+
+fn classify(flag: u8) -> Result<HeaderKind, TarError>
+    if flag == 0 or flag == '0' or flag == '7'
+        return Ok(HeaderKind.File)
+    if flag == '1'
+        return Ok(HeaderKind.Hardlink)
+    if flag == '2'
+        return Ok(HeaderKind.Symlink)
+    if flag == '3'
+        return Ok(HeaderKind.CharDevice)
+    if flag == '4'
+        return Ok(HeaderKind.BlockDevice)
+    if flag == '5'
+        return Ok(HeaderKind.Directory)
+    if flag == '6'
+        return Ok(HeaderKind.Fifo)
+    if flag == 'x'
+        return Ok(HeaderKind.Pax)
+    if flag == 'g'
+        return Ok(HeaderKind.PaxGlobal)
+    if flag == 'L'
+        return Ok(HeaderKind.GnuName)
+    if flag == 'K'
+        return Ok(HeaderKind.GnuLink)
+    Err(TarError.BadType)
+
+fn header_sum(block: [u8]) -> i64
+    var sum: i64 = 0
+    var i: i64 = 0
+    while i < block.len
+        var b: i64 = block[i] as i64
+        if i >= CHKSUM_AT and i < CHKSUM_AT + CHKSUM_LEN
+            b = 32
+        sum += b
+        i += 1
+    sum
+
+fn is_zero(data: [u8]) -> bool
+    for b in data
+        if b != 0
+            return false
+    true
+
+fn is_ustar(block: [u8]) -> bool
+    block[MAGIC_AT] == 'u' and block[MAGIC_AT + 1] == 's' and block[MAGIC_AT + 2] == 't' and block[MAGIC_AT + 3] == 'a' and block[MAGIC_AT + 4] == 'r'
+
+fn header_path(block: [u8]) -> String
+    let name: String = c_field(block, NAME_AT, NAME_LEN)
+    if not is_ustar(block)
+        return name
+    let prefix: String = c_field(block, PREFIX_AT, PREFIX_LEN)
+    if prefix.len() == 0
+        return name
+    if name.len() == 0
+        return prefix
+    var joined: String = string_new()
+    joined.push_string(@prefix)
+    joined.push('/')
+    joined.push_string(@name)
+    joined
+
+fn c_field(block: [u8], at: i64, n: i64) -> String
+    var end: i64 = at
+    let stop: i64 = at + n
+    while end < stop
+        if block[end] == 0
+            break
+        end += 1
+    string_from_bytes(block.slice(at, end))
+
+fn c_payload(data: [u8]) -> String
+    var n: i64 = data.len
+    while n > 0 and data[n - 1] == 0
+        n -= 1
+    string_from_bytes(data.slice(0, n))
+
+fn parse_number(field: [u8]) -> Result<i64, TarError>
+    if field.len == 0 or field[0] == 0
+        return Ok(0)
+    if field[0] == 128
+        return base256(field)
+    if field[0] == 255
+        return Err(TarError.BadNumber)
+    var i: i64 = 0
+    while i < field.len and field[i] == ' '
+        i += 1
+    var n: i64 = 0
+    while i < field.len
+        let b: u8 = field[i]
+        if b == 0 or b == ' '
+            break
+        if b < '0' or b > '7'
+            return Err(TarError.BadNumber)
+        let digit: i64 = b as i64 - 48
+        if n > (MAX_I64 - digit) / 8
+            return Err(TarError.BadNumber)
+        n = n * 8 + digit
+        i += 1
+    while i < field.len
+        let b: u8 = field[i]
+        if b != 0 and b != ' '
+            return Err(TarError.BadNumber)
+        i += 1
+    Ok(n)
+
+fn base256(field: [u8]) -> Result<i64, TarError>
+    var n: i64 = 0
+    var i: i64 = 1
+    while i < field.len
+        let digit: i64 = field[i] as i64
+        if n > (MAX_I64 - digit) / 256
+            return Err(TarError.BadNumber)
+        n = n * 256 + digit
+        i += 1
+    Ok(n)
+
+fn apply_pax(pax: @&Pax, body: [u8]) -> Result<(), TarError>
+    var at: i64 = 0
+    while at < body.len
+        let start: i64 = at
+        var length: i64 = 0
+        var saw: bool = false
+        while at < body.len and body[at] != ' '
+            let b: u8 = body[at]
+            if b < '0' or b > '9'
+                return Err(TarError.BadPax)
+            let digit: i64 = b as i64 - 48
+            if length > (MAX_I64 - digit) / 10
+                return Err(TarError.BadPax)
+            length = length * 10 + digit
+            saw = true
+            at += 1
+        if not saw or at >= body.len or length > body.len - start or length < 1
+            return Err(TarError.BadPax)
+        if body[start + length - 1] != '\n'
+            return Err(TarError.BadPax)
+        let value_at: i64 = at + 1
+        let value_end: i64 = start + length - 1
+        at = start + length
+        if value_at > value_end
+            return Err(TarError.BadPax)
+        let text: [u8] = body.slice(value_at, value_end)
+        let eq: i64 = find_byte(text, '=')
+        if eq >= text.len or eq == 0
+            return Err(TarError.BadPax)
+        let key: [u8] = text.slice(0, eq)
+        let value: [u8] = text.slice(eq + 1, text.len)
+        if same(key, "path")
+            pax.has_path = true
+            pax.path = string_from_bytes(value)
+        else if same(key, "linkpath")
+            pax.has_link = true
+            pax.link = string_from_bytes(value)
+        else if same(key, "size")
+            pax.has_size = true
+            pax.size = decimal_of(value)?
+        else if same(key, "uid")
+            pax.has_uid = true
+            pax.uid = decimal_of(value)?
+        else if same(key, "gid")
+            pax.has_gid = true
+            pax.gid = decimal_of(value)?
+
+    Ok(())
+
+fn find_byte(data: [u8], want: u8) -> i64
+    var i: i64 = 0
+    while i < data.len
+        if data[i] == want
+            return i
+        i += 1
+    data.len
+
+fn same(data: [u8], word: StrView) -> bool
+    if data.len != word.len
+        return false
+    var i: i64 = 0
+    while i < data.len
+        if data[i] != word.get(i)
+            return false
+        i += 1
+    true
+
+fn decimal_of(data: [u8]) -> Result<i64, TarError>
+    if data.len == 0
+        return Err(TarError.BadPax)
+    var i: i64 = 0
+    var neg: bool = false
+    if data[0] == '-'
+        neg = true
+        i = 1
+    if i >= data.len
+        return Err(TarError.BadPax)
+    var n: i64 = 0
+    while i < data.len
+        let b: u8 = data[i]
+        if b < '0' or b > '9'
+            return Err(TarError.BadPax)
+        let digit: i64 = b as i64 - 48
+        if n > (MAX_I64 - digit) / 10
+            return Err(TarError.BadPax)
+        n = n * 10 + digit
+        i += 1
+    if neg
+        return Ok(-n)
+    Ok(n)
+
+fn chosen_text(next_has: bool, next: @String, global_has: bool, global: @String, header: String) -> String
+    if next_has
+        return next.clone()
+    if global_has
+        return global.clone()
+    header
+
+fn chosen_num(next_has: bool, next: i64, global_has: bool, global: i64, header: i64) -> i64
+    if next_has
+        return next
+    if global_has
+        return global
+    header
+
+fn pax_new() -> Pax
+    Pax {
+        has_path: false,
+        path: string_new(),
+        has_link: false,
+        link: string_new(),
+        has_size: false,
+        size: 0,
+        has_uid: false,
+        uid: 0,
+        has_gid: false,
+        gid: 0,
+    }
+
+fn pax_clear(pax: @&Pax)
+    pax.has_path = false
+    pax.path = string_new()
+    pax.has_link = false
+    pax.link = string_new()
+    pax.has_size = false
+    pax.has_uid = false
+    pax.has_gid = false

@@ -1,0 +1,185 @@
+# A host rootfs under one directory. uid and gid are recorded; the mode is
+# applied with chmod. Symlinks are not chmod'd, because that follows them.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { chmod, hard_link, lstat, list_dir, mkdir_all, mode_is_dir, mode_is_file, mode_is_link, path_dirname, path_join, remove_dir_all, symlink, unlink, write_file_bytes }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.unpack { LayerFs, Node, WriteError }
+
+# One member this writer was asked to store, including the uid and gid.
+pub struct Placed
+    path: String
+    uid: i64
+    gid: i64
+    mode: i64
+
+pub struct DirFs
+    root: String
+    placed: Vec<Placed>
+
+pub fn dir_new(root: StrView) -> DirFs
+    DirFs { root: string_from(root), placed: vec_new<Placed>() }
+
+pub fn placed_uid(fs: @DirFs, at: i64) -> i64
+    let row: @Placed = @fs.placed[at]
+    row.uid
+
+pub fn placed_gid(fs: @DirFs, at: i64) -> i64
+    let row: @Placed = @fs.placed[at]
+    row.gid
+
+pub fn placed_mode(fs: @DirFs, at: i64) -> i64
+    let row: @Placed = @fs.placed[at]
+    row.mode
+
+pub fn dir_find(fs: @DirFs, path: StrView) -> i64
+    var i: i64 = 0
+    while i < fs.placed.len
+        let row: @Placed = @fs.placed[i]
+        if row.path.as_view().eq(path)
+            return i
+        i += 1
+    -1
+
+impl LayerFs for DirFs
+    fn kind(self: @DirFs, path: StrView) -> Node
+        let abs: String = full(self, path)
+        match lstat(abs.as_view())
+            Err(_) => Node.Absent
+            Ok(st) =>
+                if mode_is_link(st.st_mode)
+                    Node.Symlink
+                else if mode_is_dir(st.st_mode)
+                    Node.Directory
+                else if mode_is_file(st.st_mode)
+                    Node.File
+                else
+                    Node.Other
+
+    fn put_file(self: @&DirFs, path: StrView, uid: i64, gid: i64, mode: i64, data: [u8]) -> Result<(), WriteError>
+        let abs: String = full(self, path)
+        erase(abs.as_view())?
+        ensure_parent(abs.as_view())?
+        match write_file_bytes(abs.as_view(), data)
+            Ok(_) => pass
+            Err(err) => return Err(failed("write", err))
+        match chmod(abs.as_view(), bits(mode))
+            Ok(_) => pass
+            Err(err) => return Err(failed("chmod", err))
+        note(self, path, uid, gid, mode)
+
+    fn put_dir(self: @&DirFs, path: StrView, uid: i64, gid: i64, mode: i64) -> Result<(), WriteError>
+        let abs: String = full(self, path)
+        match lstat(abs.as_view())
+            Ok(st) =>
+                if mode_is_dir(st.st_mode) and not mode_is_link(st.st_mode)
+                    match chmod(abs.as_view(), bits(mode))
+                        Ok(_) => return note(self, path, uid, gid, mode)
+                        Err(err) => return Err(failed("chmod", err))
+            Err(_) => pass
+        erase(abs.as_view())?
+        ensure_parent(abs.as_view())?
+        match mkdir_all(abs.as_view())
+            Ok(_) => pass
+            Err(err) => return Err(failed("mkdir", err))
+        match chmod(abs.as_view(), bits(mode))
+            Ok(_) => pass
+            Err(err) => return Err(failed("chmod", err))
+        note(self, path, uid, gid, mode)
+
+    fn put_symlink(self: @&DirFs, path: StrView, uid: i64, gid: i64, mode: i64, target: StrView) -> Result<(), WriteError>
+        let abs: String = full(self, path)
+        erase(abs.as_view())?
+        ensure_parent(abs.as_view())?
+        match symlink(target, abs.as_view())
+            Ok(_) => pass
+            Err(err) => return Err(failed("symlink", err))
+        note(self, path, uid, gid, mode)
+
+    fn put_hardlink(self: @&DirFs, path: StrView, uid: i64, gid: i64, mode: i64, target: StrView) -> Result<(), WriteError>
+        let abs: String = full(self, path)
+        let existing: String = full(self, target)
+        erase(abs.as_view())?
+        ensure_parent(abs.as_view())?
+        match hard_link(existing.as_view(), abs.as_view())
+            Ok(_) => pass
+            Err(err) => return Err(failed("hardlink", err))
+        match chmod(abs.as_view(), bits(mode))
+            Ok(_) => pass
+            Err(err) => return Err(failed("chmod", err))
+        note(self, path, uid, gid, mode)
+
+    fn delete(self: @&DirFs, path: StrView) -> Result<(), WriteError>
+        if path.len == 0
+            return Ok(())
+        erase(full(self, path).as_view())
+
+    fn clear(self: @&DirFs, path: StrView) -> Result<(), WriteError>
+        let abs: String = full(self, path)
+        match lstat(abs.as_view())
+            Err(_) => return Ok(())
+            Ok(st) =>
+                if mode_is_link(st.st_mode) or not mode_is_dir(st.st_mode)
+                    return Ok(())
+        match list_dir(abs.as_view())
+            Err(err) => Err(failed("list", err))
+            Ok(names) =>
+                var i: i64 = 0
+                while i < names.len
+                    let child: String = path_join(abs.as_view(), names[i].as_view())
+                    erase(child.as_view())?
+                    i += 1
+                Ok(())
+
+fn full(fs: @DirFs, path: StrView) -> String
+    if path.len == 0
+        return fs.root.clone()
+    path_join(fs.root.as_view(), path)
+
+fn bits(mode: i64) -> i32
+    (mode & 4095) as i32
+
+fn note(fs: @&DirFs, path: StrView, uid: i64, gid: i64, mode: i64) -> Result<(), WriteError>
+    let row: Placed = Placed {
+        path: string_from(path),
+        uid: uid,
+        gid: gid,
+        mode: mode,
+    }
+    if fs.placed.push(row)
+        return Ok(())
+    Err(failed_text("out of memory"))
+
+fn erase(path: StrView) -> Result<(), WriteError>
+    match lstat(path)
+        Err(_) => Ok(())
+        Ok(st) =>
+            if mode_is_link(st.st_mode) or not mode_is_dir(st.st_mode)
+                match unlink(path)
+                    Ok(_) => Ok(())
+                    Err(err) => Err(failed("unlink", err))
+            else
+                match remove_dir_all(path)
+                    Ok(_) => Ok(())
+                    Err(err) => Err(failed("remove", err))
+
+fn ensure_parent(path: StrView) -> Result<(), WriteError>
+    let parent: StrView = path_dirname(path)
+    if parent.len == 0 or parent.eq(".")
+        return Ok(())
+    match mkdir_all(parent)
+        Ok(_) => Ok(())
+        Err(err) => Err(failed("mkdir", err))
+
+fn failed(step: StrView, err: Errno) -> WriteError
+    var out: String = string_new()
+    let msg: StrView = err.message()
+    format_into(@&out, "{step}: {msg}")
+    WriteError.Failed(out)
+
+fn failed_text(text: StrView) -> WriteError
+    WriteError.Failed(string_from(text))
