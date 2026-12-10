@@ -10,15 +10,12 @@ import ritzlib.result { Result }
 
 import http.stream { Stream, StreamError }
 
-import libnet.blocking { BlockingTcp, net_init, wait_for_service }
+import libnet.blocking { BlockingTcp, reconnect }
 import libnet.error { ERRNO_NODEV, ERRNO_UNREACHABLE, NetError }
-import libnet.session { Session, SessionError }
 
 import lib.dial { Endpoint }
 
-# The process's attachment to netd; every stream is opened on it, so it lives
-# as long as the process.
-var g_session: Session
+# True once reconnect has attached this process. A later dial reuses it.
 var g_attached: bool
 
 # The StreamError a libnet failure is for the HTTP client.
@@ -30,36 +27,44 @@ fn net_stream_error(error: NetError) -> StreamError
         TimedOut => StreamError.Failed(Errno.TimedOut)
         Unreachable => StreamError.Failed(errno_from_raw(ERRNO_UNREACHABLE))
         Closed => StreamError.Closed
+        ServiceGone => StreamError.Failed(errno_from_raw(ERRNO_NODEV))
         Io => StreamError.Failed(Errno.Io)
 
-# Attach to netd once, after it has a configured lease.
+# Attach to netd once, after it has a configured lease. A dial that follows
+# a retired exchange calls this again: reconnect drops the old handle first.
 fn attach() -> Result<(), StreamError>
     if g_attached
         return Ok(())
-    if not wait_for_service()
-        return Err(net_stream_error(NetError.NoDev))
-    let session: Session = match Session.attach()
-        Ok(value) => value
-        Err(error) =>
-            match error
-                NetAttach(e) => return Err(StreamError.Failed(e))
-                ShmMap(e) => return Err(StreamError.Failed(e))
-    g_session = session
-    g_attached = true
-    net_init(@g_session)
-    Ok(())
+    match reconnect()
+        Ok(_) =>
+            g_attached = true
+            Ok(())
+        Err(error) => Err(net_stream_error(error))
 
 # A TCP connection through netd to the first of `at`'s addresses that
 # accepts, tried in the lookup's order, each connect and the I/O bounded by
-# its --max-time. When none accepts, the last address's failure.
+# its --max-time. When none accepts, the last address's failure. One
+# ServiceGone drops the dead exchange, waits for netd, and tries the
+# addresses once more.
 pub fn dial_harland(at: @Endpoint) -> Result<HarlandStream, StreamError>
-    attach()?
-    var last: NetError = NetError.Unreachable
-    for addr in at.addrs
-        match BlockingTcp.connect(addr, at.max_time_ms)
-            Ok(stream) => return Ok(HarlandStream { inner: stream })
-            Err(error) => last = error
-    Err(net_stream_error(last))
+    var recovered: bool = false
+    loop
+        attach()?
+        var last: NetError = NetError.Unreachable
+        var gone: bool = false
+        for addr in at.addrs
+            match BlockingTcp.connect(addr, at.max_time_ms)
+                Ok(stream) => return Ok(HarlandStream { inner: stream })
+                Err(error) =>
+                    last = error
+                    match last
+                        ServiceGone => gone = true
+                        _ => pass
+        if gone and not recovered
+            recovered = true
+            g_attached = false
+            continue
+        return Err(net_stream_error(last))
 
 # A libnet TCP stream as the HTTP client's Stream.
 pub struct HarlandStream

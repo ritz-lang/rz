@@ -99,7 +99,8 @@ import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import syscall.runtime.net { net_link_register, ring_driver_published, net_addr_register, net_service_register, net_handoff_arm, net_handoff_ready, net_handoff_done }
 import syscall.runtime.net { ServicePage, NETD_RESTARTS, net_service_page, net_service_boot, net_service_attach_page, net_restart_arm, net_restart_armed, net_service_pid, net_addr_configured_by, net_addr_snapshot, pml4_of }
 import syscall.runtime.driver { drv_device_bind, drv_device_fit, drv_device_unmask }
-import syscall.runtime.process { process_create_init, process_spawn_program, process_spawn_program_held, process_start_on, process_mark_exit }
+import syscall.runtime.process { process_create_init, process_spawn_program, process_spawn_program_held, process_start_on, process_mark_exit, process_wait }
+import boot_options { boot_cmdline, cmdline_has_kernel_word }
 import drivers.nic { NicGrant, NicIrq, nic_msix_aim, nic_msi_aim }
 import arch.x86_64.cpu_map { place_pinned, cpu_map_apic_id }
 import proc.place { place_reserve }
@@ -617,6 +618,41 @@ fn restart_wait(us: u64)
     while not deadline_passed(deadline)
         sched_yield()
 
+# How long the swap probe may take to reach its parked read, and how long a
+# stretch of not being parked must last before that park counts. The connect
+# parks too; the probe then runs, not parked, and only then parks on the read.
+const PROBE_REACH_US: u64 = 15000000
+const PROBE_SAMPLE_US: u64 = 20000
+const PROBE_CALM_HITS: i32 = 15
+const PROBE_PARK_HITS: i32 = 25
+
+# True once `pid` has been running (not parked) for PROBE_CALM_HITS samples
+# and is then parked for PROBE_PARK_HITS samples. The calm stretch is the
+# probe's gap between its connect and its read, so the park is the read.
+fn probe_reached_read(pid: u64) -> bool
+    let deadline: u64 = deadline_after_us(PROBE_REACH_US)
+    var calm: i32 = 0
+    var armed: bool = false
+    var hits: i32 = 0
+    while not deadline_passed(deadline)
+        let parked: bool = ring1_parked(pid)
+        if not armed
+            if parked
+                calm = 0
+            else
+                calm = calm + 1
+                if calm >= PROBE_CALM_HITS
+                    armed = true
+                    hits = 0
+        else if parked
+            hits = hits + 1
+            if hits >= PROBE_PARK_HITS
+                return true
+        else
+            hits = 0
+        restart_wait(PROBE_SAMPLE_US)
+    false
+
 # As pid 1 after the handoff, before init (kernel_tail), when `enabled`:
 # NETD_RESTARTS + 1 rounds of waiting for the running netd's lease (its own
 # configured NetPublish, then its park in ShmWait: netd logs "[netd]
@@ -635,6 +671,7 @@ pub fn net_netd_restart_test(enabled: bool)
     if not net_restart_armed()
         return
     var round: u32 = 0
+    var probe: u64 = 0
     while round <= NETD_RESTARTS
         let leased: u64 = deadline_after_us(NETD_LEASE_US)
         var pid: u32 = 0
@@ -647,6 +684,19 @@ pub fn net_netd_restart_test(enabled: bool)
         if not leased_here
             restart_fail("never reached configured", pid)
             return
+        if round == 0 and probe == 0 and cmdline_has_kernel_word(boot_cmdline(), "netd-swap")
+            match process_spawn_program("/bin/netd_swap")
+                Result.Ok(child) =>
+                    if not probe_reached_read(child)
+                        restart_fail("swap probe never parked on its read", child as u32)
+                        return
+                    probe = child
+                    klog("[net-restart] swap probe pid ")
+                    klog_dec(child as i64)
+                    klog(" parked on its read\n")
+                Result.Err(_) =>
+                    restart_fail("swap probe was not spawned", 0)
+                    return
         klog("[net-restart] killing netd pid ")
         klog_dec(pid as i64)
         klog(" after its lease\n")
@@ -672,6 +722,14 @@ pub fn net_netd_restart_test(enabled: bool)
         klog("[net-restart] NetAddr NoDev after netd pid ")
         klog_dec(pid as i64)
         klog(" died\n")
+        if probe != 0
+            let child: u64 = probe
+            let code: i64 = process_wait(child as i32)
+            probe = 0
+            if code != 0
+                restart_fail("swap probe failed", child as u32)
+                return
+            klog("[net-restart] swap probe passed\n")
         round = round + 1
     restart_wait(NETD_BUDGET_SETTLE_US)
     match net_addr_snapshot()
