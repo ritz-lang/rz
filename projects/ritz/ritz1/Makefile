@@ -69,6 +69,7 @@ SOURCES = \
 	struct_index \
 	struct_variants \
 	monomorph \
+	param_pass \
 	mono_clone \
 	impl_placement \
 	generic_infer \

@@ -164,6 +164,7 @@ an entry here, and every entry names a module that exists (`--check`).
 | `generic_infer` | Infers a generic call's type args from its arguments (LANGUAGE_SPEC §4.4). |
 | `monomorph` | Specialises generic fns, structs and impls per instantiation. |
 | `mono_clone` | Monomorphization's cloning: a generic fn, struct or impl method copied with its type parameters substituted. Nothing in `monomorph` calls it; `main` and the generic call sites import it (AGAST #1818). |
+| `param_pass` | The order `mono_clone` binds a multi-parameter template's arguments in, one parameter per pass: placeholders first when an argument spells a parameter's name, so a user type `E` is never taken for `Result<T, E>`'s `E`. |
 | `struct_index` | `[]` on a struct through `Index` / `IndexMut` / `IndexSet` (§7.8). |
 
 **Checking phase (Sema)**
