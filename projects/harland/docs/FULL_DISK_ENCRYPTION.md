@@ -70,7 +70,7 @@ Does not protect against:
   detected without an anchor outside the device (a TPM counter or a
   remembered root). Same limit as Goliath 2 §6.16.
 - **Traffic analysis.** When and how much is written stays visible.
-- **Goliath 1 integrity.** Goliath 1 saves a whole image behind an
+- **Goliath 1 integrity.** Goliath 1 saves images behind an
   FNV-1a header checksum, which an attacker can recompute. Goliath 1 plus
   FDE is confidentiality only. Goliath 2 has integrity, and its own
   encryption.
@@ -290,8 +290,8 @@ context, with no allocation and a 16 KiB stack.
 - Target: at least 300 MB/s sequential on the laptop CPU, and under
   20 µs added latency per 4 KiB random I/O. The desktop's real workload
   is small random I/O, so latency matters more than the sequential rate.
-- The Goliath 1 whole-image save re-encrypts the whole image on every
-  sync. That is a cost of Goliath 1, not of encryption.
+- A Goliath 1 save encrypts every blob it changed, and periodically the
+  whole tree. That is a cost of Goliath 1, not of encryption.
 - Bench it (`./rz bench cryptosec`), and put the numbers in CI so a slower
   cipher path is caught. Measure both 512-byte and 4 KiB sectors. A CI
   runner is rarely the laptop, so `tools/check_fde_bench.py` translates

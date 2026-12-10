@@ -62,7 +62,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/storage` | Dir | Dir | the saves of the persistent subtree to the storage device |
 | `/sys/storage/saves` | File | StorageSaves | saves that returned Ok since boot, the mount's own included |
 | `/sys/storage/last_save_ns` | File | StorageLastSaveNs | ns the last of them took, 0 before the first |
-| `/sys/storage/last_save_bytes` | File | StorageLastSaveBytes | bytes of the image the last of them wrote |
+| `/sys/storage/last_save_bytes` | File | StorageLastSaveBytes | image bytes the last of them wrote: what changed, or the whole tree |
 
 `<pid>` is a decimal pid, `<n>` a decimal CPU index (or an IDT vector,
 0..255, under `/sys/irq`), and `<addr>` a PCI address as sysfs spells it
@@ -98,7 +98,9 @@ words after `--`.
 `/home` under the `home-mount` boot option) to the storage device: every
 save that returned Ok, whether a close's debounced save, an `O_SYNC`
 close's or the power-off one, timed on the kernel's monotonic clock around
-the whole image write and its flushes. A failed save leaves all three as
+its image write (only the blobs that changed since the last save, unless
+it wrote the whole tree afresh: goliath's `block_store.ritz`) and its
+flushes. A failed save leaves all three as
 they were. Without a storage device they stay 0. Reading `last_save_ns`
 right after a save to `/home` returns is how `test_prism_boot.sh` times a
 save without the noise of the shell around it.

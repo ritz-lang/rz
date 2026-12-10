@@ -34,7 +34,7 @@ Code: `fs/persist.ritz` (the gate, plain and durable commits) and
    `test_deferred_exclusive_create_fails_if_the_path_appeared`,
    `test_two_deferred_creates_last_close_wins`.
 3. **The gate at power-off.** The power-off save (init's exit, the ACPI
-   power-off, and each process's exit) is `kfs_flush_pending`: it takes the
+   power-off and reboot) is `kfs_flush_pending`: it takes the
    gate like any save, so if a parked caller holds it, it waits for that
    caller, then saves whatever is still pending. It never skips the save
    and never writes beside another. Tests:
