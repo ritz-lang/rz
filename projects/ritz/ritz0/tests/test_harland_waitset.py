@@ -879,9 +879,11 @@ def test_sched_tick_expires_wait_set_deadlines():
 def test_sched_ap_tick_update_runs_for_an_armed_deadline():
     """AGAST #6076: an AP's own tick turns on not only for two or more
     homed processes, but also while any wait-set deadline is armed, so a
-    lone process parked on it is not stranded when the BSP cannot tick."""
+    lone process parked on it is not stranded when the BSP cannot tick.
+    The rule itself is proc/tick.ritz's ap_tick_wanted (host-tested in
+    harland's test/test_isolate.ritz, isolated CPUs excepted)."""
     body = _fn_body(SCHED.read_text(), "sched_ap_tick_update")
-    assert "proc_homed_count(cpu) >= 2 or waitset_any_armed()" in body, body
+    assert "ap_tick_wanted(homed, waitset_any_armed(), cpu_map_isolated(cpu))" in body, body
 
 
 def test_entry_registers_drv_irq_wait():

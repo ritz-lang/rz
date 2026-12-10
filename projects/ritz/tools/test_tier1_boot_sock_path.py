@@ -45,7 +45,7 @@ FAKE_QEMU = textwrap.dedent("""\
     # the kernel's banner and boot-test self-tests (\\harland\\boot-test,
     # #1887), then its ring dump repeating both (\\harland\\klog-dump, #1885)
     names = ("cmdline vmm random crypto fde-layout fde-xts aes-ni higher-half heap ipc channel-close ipc-cap channel-debug-print munmap "
-             "mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window mmap-demand elf-loader clock-realtime sysret nmi-gs ist-nest nmi-nest cap-device shm-map shm-create block-key virtio-blk-read proc-create-init proc-pty-stress driver-enter driver-fault driver-preempt prof-sample simd-preempt simd-trap driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages drv-quiesce smp-user").split()
+             "mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window mmap-demand elf-loader clock-realtime sysret nmi-gs ist-nest nmi-nest cap-device shm-map shm-create block-key virtio-blk-read proc-create-init proc-pty-stress driver-enter driver-fault driver-preempt prof-sample simd-preempt simd-trap driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages drv-quiesce smp-user isolated-core").split()
     log = ("\\n========================================\\n    Hello from Harland!\\n========================================\\n"
            + "\\r  [OK] Entropy source: RDRAND\\n"
            + "".join(f"[boot-test] PASS {n}\\n" for n in names)
@@ -90,6 +90,7 @@ FAKE_QEMU = textwrap.dedent("""\
                 "[smp-user] concurrent syscalls OK: cpu0 100000 cpu3 100000, forwarded 100002\\n"
                 "[smp-user] cross-CPU wake OK: woken on cpu 3 by cpu 0, on cpu 0 by cpu 3\\n"
                 "[smp-user] cpu time OK: cpu 3 busy 100%, idle cpu 1 busy 0%\\n"
+                "[isolated-core] OK: cpu 1 max gap 40 us, 0 long; shared cpu 3 max gap 10050 us, 998 long; cpu 1 ticks 0\\n"
                 "[test] ping nodev ... ping: NetAttach: Errno.NoDev (no network service) (-19)\\nPASS (exit=19)\\n"
                 "[test] udp-send nodev ... udp-send: NetAttach: Errno.NoDev (no network service) (-19)\\nPASS (exit=19)\\n"
                 "[test] udp-recv nodev ... udp-recv: NetAttach: Errno.NoDev (no network service) (-19)\\nPASS (exit=19)\\n"

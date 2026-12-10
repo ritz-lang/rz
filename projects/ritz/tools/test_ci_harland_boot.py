@@ -298,7 +298,12 @@ SMP_WAKE_OK = "[smp-user] cross-CPU wake OK: woken on cpu 3 by cpu 0, on cpu 0 b
 # A spinner kept the last AP over 90% busy for a second while a quiet AP
 # stayed under 10% (/sys/cpu/<n>/busy_ns; SMP_USER.md §6, test (d)).
 SMP_CPUTIME_OK = "[smp-user] cpu time OK: cpu 3 busy 100%, idle cpu 1 busy 0%\n"
-SMP_OK = SMP_OK + MBOX_OK + TLB_OK + SMP_USER_OK + SMP_WAKE_OK + SMP_CPUTIME_OK
+# A thread pinned to the isolated cpu 1 took no tick in 10 s and was off its
+# CPU far less than two sharing cpu 3 (docs/NETWORK_FASTPATH.md F5).
+ISOLATED_OK = ("[isolated-core] OK: cpu 1 max gap 40 us, 0 long; shared cpu 3 max gap 10050 us,"
+               " 998 long; cpu 1 ticks 0\n")
+ISOLATED_SKIP = "[isolated-core] skipped: no started AP is isolated\n"
+SMP_OK = SMP_OK + MBOX_OK + TLB_OK + SMP_USER_OK + SMP_WAKE_OK + SMP_CPUTIME_OK + ISOLATED_OK
 PREEMPT_OK = TIMER_OK + BUSY_OK + SCHED_OK
 # The native ESP carries \\harland\\klog-dump, so the kernel dumps its crash
 # ring before init: the dump must be exactly the kernel's serial output up to
@@ -314,7 +319,7 @@ BOOT_TESTS = (
     "munmap", "mmap-failure", "pmm-above-4g", "mmap-overlap", "mmap-cursor",
     "mmap-driver-window", "mmap-demand",
     "elf-loader", "clock-realtime", "sysret", "nmi-gs", "ist-nest", "nmi-nest", "cap-device", "shm-map", "shm-create", "block-key", "virtio-blk-read",
-    "proc-create-init", "proc-pty-stress", "driver-enter", "driver-fault", "driver-preempt", "prof-sample", "simd-preempt", "simd-trap", "driver-reap", "drv-irq-wait", "drv-mmio-map", "drv-dma-alloc", "drv-dma-free", "console-poll", "shm-wait", "net-attach", "net-info", "shm-retire", "net-addr", "frame-ring", "spawn-pages", "drv-quiesce", "smp-user",
+    "proc-create-init", "proc-pty-stress", "driver-enter", "driver-fault", "driver-preempt", "prof-sample", "simd-preempt", "simd-trap", "driver-reap", "drv-irq-wait", "drv-mmio-map", "drv-dma-alloc", "drv-dma-free", "console-poll", "shm-wait", "net-attach", "net-info", "shm-retire", "net-addr", "frame-ring", "spawn-pages", "drv-quiesce", "smp-user", "isolated-core",
 )
 BOOT_TEST_OK = "".join(f"[boot-test] PASS {t}\n" for t in BOOT_TESTS) + (
     f"[boot-test] {len(BOOT_TESTS)} passed, 0 failed\n"
@@ -830,6 +835,27 @@ def test_a_spinning_ap_must_read_busy_and_a_quiet_one_idle(tree, line, verdict):
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    "line",
+    [
+        "",
+        ISOLATED_OK.replace("ticks 0", "ticks 12"),
+        ISOLATED_OK.replace("OK: cpu 1", "OK: cpu 2"),
+        ISOLATED_OK.replace("shared cpu 3", "shared cpu 2"),
+        ISOLATED_SKIP,
+    ],
+    ids=["silent", "ticked", "another-cpu", "another-shared-cpu", "skipped"],
+)
+def test_an_isolated_core_must_take_no_tick(tree, line):
+    """The isolated-core boot test (docs/NETWORK_FASTPATH.md F5): at four
+    CPUs the boot isolates cpu 1, and a thread pinned there took no timer
+    tick while it was compared with two sharing the last AP."""
+    r = _run(tree, PASSED.replace(ISOLATED_OK, line))
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "no isolated-core verdict for cpu 1 against cpu 3" in r.stdout
+
+
+@pytest.mark.integration
 def test_one_cpu_with_an_smp_verdict_fails(tree):
     """At one CPU the kernel runs no SMP self-test, so a verdict is news."""
     r = _run(tree, PASSED.replace(MBOX_OK, "[mbox] no APs to ping\n"), env_extra={"QEMU_SMP": "1"})
@@ -1299,6 +1325,8 @@ def test_native_esp_carries_the_boot_test_marker(tree):
     assert "ESP ./harland/boot-test" in (tree["tmp"] / "stub.log").read_text()
     # ...and \\harland\\smp-user, the boot test of processes on APs (#4881).
     assert "ESP ./harland/smp-user" in (tree["tmp"] / "stub.log").read_text()
+    # ...and \\harland\\cmdline, which isolates cpu 1 at four CPUs (F5).
+    assert "ESP ./harland/cmdline" in (tree["tmp"] / "stub.log").read_text()
     assert f"PASS (native): {len(BOOT_TESTS)} kernel boot self-tests passed" in r.stdout
 
 
@@ -1306,7 +1334,7 @@ def test_grub_boots_pass_boot_test_on_the_cmdline():
     """GRUB has no ESP marker for the kernel to see: the multiboot2 cmdline
     carries the same option."""
     text = (REPO / BOOT_SCRIPT).read_text()
-    assert "multiboot2 /boot/harland.elf boot-test smp-user;" in text
+    assert "multiboot2 /boot/harland.elf boot-test smp-user $ISOLATE_WORD;" in text
 
 
 @pytest.mark.integration

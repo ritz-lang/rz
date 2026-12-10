@@ -47,7 +47,8 @@
 # processes, or while any process anywhere holds an armed wait-set deadline
 # (sched_ap_tick_update): a deadline-driven wait (DrvIrqWait, SLAAC's
 # timers) is served by whichever CPU's tick next reaches it, so a lone
-# process homed on an AP is not stranded on the BSP's tick alone. The rest
+# process homed on an AP is not stranded on the BSP's tick alone. An
+# isolated AP's tick runs only to preempt (proc/tick.ritz). The rest
 # of the global duties (the NVMe watchdog, shm detach timeouts) stay the
 # BSP's.
 #
@@ -64,7 +65,8 @@ import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import mm.vmm { vmm_switch_pml4, vmm_get_current_pml4, vmm_load_kernel_pml4 }
 import arch.x86_64.gdt { gdt_set_kernel_stack_cpu }
 import arch.x86_64.percpu { cpu_index, cpu_stack_top, CPU_IDLE }
-import arch.x86_64.cpu_map { MAX_CPUS, cpu_map_mark_cpu_started }
+import arch.x86_64.cpu_map { MAX_CPUS, cpu_map_mark_cpu_started, cpu_map_isolated }
+import proc.tick { ap_tick_wanted }
 import proc.cputime { cputime_join, cputime_enter_idle, cputime_leave_idle }
 import sync.idle { cpu_idle_begin, cpu_idle_cancel, cpu_idle_sleep }
 import sync.mbox { MboxMsg, MBOX_FORWARD, MBOX_RETURN, mbox_msg, mbox_post, mbox_has_work, mbox_drain }
@@ -341,12 +343,14 @@ pub fn sched_ap_enter()
 # wait-set deadline: that deadline's own CPU may not be the BSP, and
 # waitset_tick runs off any CPU's tick, so an AP otherwise idle for ticks
 # must still take them to deliver it. A lone pinned process with nothing
-# armed still sees no timer interrupt (SMP_USER.md §4). The BSP's tick is
-# sched_start's.
+# armed still sees no timer interrupt (SMP_USER.md §4), and on an isolated
+# AP an armed deadline is left to the others' ticks (proc/tick.ritz). The
+# BSP's tick is sched_start's.
 fn sched_ap_tick_update(cpu: i32)
     if cpu == PROC_BSP_CPU
         return
-    let want: bool = proc_homed_count(cpu) >= 2 or waitset_any_armed()
+    let homed: i32 = proc_homed_count(cpu)
+    let want: bool = ap_tick_wanted(homed, waitset_any_armed(), cpu_map_isolated(cpu))
     if want and not sched_running[cpu]
         if lapic_local_tick_start()
             sched_running[cpu] = true
@@ -571,6 +575,15 @@ pub fn sched_user_entry(slot: i32) -> u64
 # driver-preempt boot test, #4713).
 pub fn sched_preemption_count() -> u64
     sched_totals().preemptions
+
+# How many timer ticks CPU `cpu` has taken since boot; 0 for an index
+# outside the map. Another CPU's count is read as it stands: only its own
+# CPU writes it, one aligned word at a time, so a reader sees an old count
+# or a new one, never a torn one.
+pub fn sched_tick_count(cpu: i32) -> u64
+    if cpu < 0 or cpu >= MAX_CPUS
+        return 0
+    volatile_load(@sched_counts[cpu].ticks)
 
 # How many process switches, and how many of them loaded another page
 # table, since boot (the latency window's before/after, AGAST #4768).

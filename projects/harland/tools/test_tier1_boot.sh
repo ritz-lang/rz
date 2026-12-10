@@ -133,6 +133,13 @@ SMP="${QEMU_SMP:-4}"
 # per-CPU syscall self-test.
 SMP_NCPUS="$(printf '%s\n' "$SMP" | sed -nE 's/^([0-9]+).*/\1/p' | head -1)"
 [ -n "$SMP_NCPUS" ] || SMP_NCPUS=4
+# The isolated-core test (docs/NETWORK_FASTPATH.md F5) isolates the lowest
+# AP, and compares it with the last, which smp-user also pins to: only with
+# three CPUs or more. With fewer every AP is smp-user's, and the kernel
+# skips the test.
+ISOLATE_CPU=1
+ISOLATE_WORD=""
+[ "$SMP_NCPUS" -ge 3 ] && ISOLATE_WORD="isolate=$ISOLATE_CPU"
 MODE="${1:-all}"
 
 EXIT_SETUP=3
@@ -440,7 +447,7 @@ PY
 # boot_self_tests and boot_process_tests). channel-close and
 # channel-debug-print were skipped as page faults until AGAST #1887; the
 # gate now requires both.
-BOOT_TESTS="cmdline vmm random crypto fde-layout fde-xts aes-ni higher-half heap ipc channel-close ipc-cap channel-debug-print munmap mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window mmap-demand elf-loader clock-realtime sysret nmi-gs ist-nest nmi-nest cap-device shm-map shm-create block-key virtio-blk-read proc-create-init proc-pty-stress driver-enter driver-fault driver-preempt prof-sample simd-preempt simd-trap driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages drv-quiesce smp-user"
+BOOT_TESTS="cmdline vmm random crypto fde-layout fde-xts aes-ni higher-half heap ipc channel-close ipc-cap channel-debug-print munmap mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window mmap-demand elf-loader clock-realtime sysret nmi-gs ist-nest nmi-nest cap-device shm-map shm-create block-key virtio-blk-read proc-create-init proc-pty-stress driver-enter driver-fault driver-preempt prof-sample simd-preempt simd-trap driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages drv-quiesce smp-user isolated-core"
 # boot_tests_passed NAME: pass only if the kernel's boot-test summary is in
 # the log (before any ring dump, which repeats it) with 0 failed, no test logged FAIL, and every BOOT_TESTS name
 # logged PASS (AGAST #1887).
@@ -946,8 +953,13 @@ tlb_owner_unmap() {
 # cpu K". Test (d): a spinner on cpu K kept it over 90% busy for a second
 # (/sys/cpu/K/busy_ns), and with a third CPU an AP with nothing on it stayed
 # under 10%: "[smp-user] cpu time OK: cpu K busy B%, idle cpu J busy I%".
+# With three CPUs or more the boot isolates cpu ISOLATE_CPU, and a thread
+# pinned there must have taken no timer tick in 10 s and been off its CPU
+# far less than two sharing the last AP: "[isolated-core] OK: cpu 1 max gap
+# A us, N long; shared cpu K max gap B us, M long; cpu 1 ticks 0". With
+# fewer the kernel isolates nothing and says it skipped the test.
 smp_user() {
-    local last=$((SMP_NCPUS - 1)) line wake cputime
+    local last=$((SMP_NCPUS - 1)) line wake cputime iso
     if grep -aq '\[smp-user\] FAIL' "$WORK/$1.log"; then
         grep -a '\[smp-user\]' "$WORK/$1.log" | head -5
         echo "FAIL ($1): the smp-user boot test failed"
@@ -980,9 +992,24 @@ smp_user() {
         echo "FAIL ($1): no busy/idle verdict for cpu $last (got: ${cputime:-none})"
         return 1
     fi
+    if [ -n "$ISOLATE_WORD" ]; then
+        iso="$(grep -aoE '\[isolated-core\] OK: cpu [0-9]+ max gap [0-9]+ us, [0-9]+ long; shared cpu [0-9]+ max gap [0-9]+ us, [0-9]+ long; cpu [0-9]+ ticks 0' "$WORK/$1.log" | head -1)"
+        if ! printf '%s\n' "$iso" | grep -qE "^\[isolated-core\] OK: cpu $ISOLATE_CPU .*; shared cpu $last .*; cpu $ISOLATE_CPU ticks 0\$"; then
+            grep -a '\[isolated-core\]' "$WORK/$1.log" | head -5
+            echo "FAIL ($1): no isolated-core verdict for cpu $ISOLATE_CPU against cpu $last (got: ${iso:-none})"
+            return 1
+        fi
+    else
+        iso="$(grep -aoE '\[isolated-core\] skipped: .*' "$WORK/$1.log" | head -1 | tr -d '\r')"
+        if [ -z "$iso" ]; then
+            echo "FAIL ($1): $SMP_NCPUS CPUs isolate nothing, but no \"[isolated-core] skipped\" line"
+            return 1
+        fi
+    fi
     echo "PASS ($1): $line"
     echo "PASS ($1): $wake"
     echo "PASS ($1): $cputime"
+    echo "PASS ($1): $iso"
     return 0
 }
 
@@ -1011,6 +1038,7 @@ if [ "$MODE" != grub ]; then
     : > "$WORK/esp-native/harland/klog-dump"
     : > "$WORK/esp-native/harland/boot-test"
     : > "$WORK/esp-native/harland/smp-user"
+    [ -n "$ISOLATE_WORD" ] && printf '%s\n' "$ISOLATE_WORD" > "$WORK/esp-native/harland/cmdline"
 fi
 
 if [ "$MODE" = kvm ]; then
@@ -1087,10 +1115,10 @@ if [ "$MODE" != native ]; then
     mkdir -p "$WORK/esp-grub/EFI/BOOT"
     # A standalone GRUB image loads no video driver by itself; without one
     # it can't honour the kernel's multiboot2 framebuffer request.
-    cat > "$WORK/grub.cfg" <<'EOF'
+    cat > "$WORK/grub.cfg" <<EOF
 set timeout=0
 insmod all_video
-menuentry "Harland" { multiboot2 /boot/harland.elf boot-test smp-user; boot; }
+menuentry "Harland" { multiboot2 /boot/harland.elf boot-test smp-user $ISOLATE_WORD; boot; }
 EOF
     grub-mkstandalone -O x86_64-efi -o "$WORK/esp-grub/EFI/BOOT/BOOTX64.EFI" \
         "boot/grub/grub.cfg=$WORK/grub.cfg" "boot/harland.elf=$KERNEL_ELF" \

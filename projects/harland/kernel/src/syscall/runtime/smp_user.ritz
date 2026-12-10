@@ -45,15 +45,34 @@
 #   [smp-user] single CPU: pinned spawn ran on the BSP
 #     no AP started: place_pinned falls back to the BSP, and the spawn runs
 #     there (SMP_USER.md §5).
+#
+# isolated_core_selftest, its own boot test, runs after it
+# (docs/NETWORK_FASTPATH.md F5, the boot carrying `isolate=K`):
+#   [isolated-core] OK: cpu K max gap A us, N long; shared cpu J max gap
+#   B us, M long; cpu K ticks 0
+#     the stub's MODE_JITTER reads the TSC back to back for
+#     JITTER_WINDOW_US on isolated AP K, and twice over on AP J, which
+#     place_pinned picks and the two share. A gap between two readings is
+#     time the thread was off its CPU. K took no timer tick over the window,
+#     though pid 1 holds a wait-set deadline all along (which keeps every
+#     other AP's tick running), and its device interrupts route elsewhere.
+#     Its long gaps (LONG_GAP_US and over) are under a LONG_GAP_RATIO-th of
+#     J's, whose tick preempts each thread for the other, and its longest
+#     is under MAX_GAP_SLACK times J's. The longest gaps are bounded, not
+#     ordered: under TCG both are the host descheduling a vCPU.
+#   [isolated-core] skipped: <why>
+#     no started isolated AP, or no other AP to compare it with.
 
 import klog { klog, klog_dec }
-import io { cpu_pause, rdtsc }
-import arch.x86_64.tsc { deadline_after_us, deadline_passed, delay_ms }
+import io { cpu_pause, rdtsc, disable_interrupts, enable_interrupts }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed, delay_ms, tsc_hz }
 import ritzlib.span { Span, span_from_ptr }
 import syscall.errno { Errno }
 import ritzlib.strview { StrView }
 import arch.x86_64.percpu { cpu_index }
-import arch.x86_64.cpu_map { MAX_CPUS, place_pinned }
+import arch.x86_64.cpu_map {
+    MAX_CPUS, place_pinned, cpu_map_isolated, cpu_map_started, cpu_map_apic_id
+}
 import proc.table {
     PROC_BSP_CPU, PROC_BLOCKED, BLOCK_WAIT, proc_current_slot, proc_state, proc_at, proc_on, proc_homed_count
 }
@@ -62,7 +81,9 @@ import sync.idle { cpu_is_idle }
 import mm.shm { shm_create, shm_destroy, shm_exists }
 import cap.table { cap_kernel_grant, cap_inserts_served_count }
 import cap.types { CapHandle, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE }
-import proc.sched { sched_start, sched_stop, sched_moves_out_count }
+import proc.sched { sched_start, sched_stop, sched_moves_out_count, sched_tick_count, SCHED_HZ }
+import proc.waitset { waitset_arm, waitset_disarm }
+import arch.x86_64.apic { irq_route_dest }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import syscall.runtime.process { process_spawn_image_on, process_spawn_program_on, process_wait }
@@ -80,6 +101,8 @@ const OP_PEER_PARKED: u64 = 6    # local, RSI the role: 1 once the other role is
 const OP_DONE: u64 = 7       # local, RSI the role: its wait returned
 const OP_PEER_DONE: u64 = 8  # local, RSI the role: 1 once the other role's wait returned
 const OP_SPIN: u64 = 9       # local: 1 once the spinner may stop
+const OP_JITTER_LONG: u64 = 10   # local: the TSC cycles of a long gap
+const OP_JITTER_REPORT: u64 = 11 # local, RSI the longest gap, RDX the long ones
 
 # The stub's modes (RDI at entry) and what it exits with: its local WHERE,
 # and its forwarded WHERE shifted left 8.
@@ -87,6 +110,7 @@ const MODE_COUNT: u64 = 1    # RSI bumps of each kind, after both arrived
 const MODE_WHERE: u64 = 2    # only the two WHEREs
 const MODE_WAKE: u64 = 3     # test (b): RSI the role
 const MODE_SPIN: u64 = 4     # test (d): OP_SPIN until told to stop
+const MODE_JITTER: u64 = 5   # isolated core: RSI the TSC deadline to read until
 
 # MODE_WAKE's roles, and the slots of wake_handle and wake_slot.
 const WAITS_FIRST: u64 = 0       # the AP process
@@ -111,6 +135,19 @@ const BUSY_MIN_PERCENT: u64 = 90
 const IDLE_MAX_PERCENT: u64 = 10
 const SPIN_START_US: u64 = 5000000
 
+# The isolated-core test: how long each thread reads the TSC, what counts
+# as a long gap (half a tick period: a preemption is a whole one), how many
+# times fewer long gaps the isolated CPU must have than the shared one, and
+# the fewest the shared one must show for the comparison to mean anything.
+const JITTER_WINDOW_US: u64 = 10000000
+const LONG_GAP_US: u64 = 1000000 / SCHED_HZ / 2
+const LONG_GAP_RATIO: u64 = 4
+const MAX_GAP_SLACK: u64 = 2
+const SHARED_LONG_MIN: u64 = 100
+const US_PER_S: u64 = 1000000
+# The two threads that share the compared AP.
+const SHARED_THREADS: u64 = 2
+
 var smp_active: bool = false
 # BSP-owned: written only by forwarded SmpUser calls, never atomically.
 var smp_shared: u64 = 0
@@ -132,6 +169,11 @@ var wake_late: [2]bool
 # MODE_SPIN: the spinner has run (u32: an atomic word), and may stop.
 var spin_seen: u32 = 0
 var spin_stop: u32 = 0
+# MODE_JITTER, each CPU's own: the reports its threads made, the longest
+# gap any of them saw and the long gaps they saw between them, in cycles.
+var jitter_reports: [64]u64
+var jitter_max: [64]u64
+var jitter_long: [64]u64
 
 fn reset()
     smp_shared = 0
@@ -141,6 +183,9 @@ fn reset()
         smp_local[c] = 0
         smp_first[c] = 0
         smp_last[c] = 0
+        jitter_reports[c] = 0
+        jitter_max[c] = 0
+        jitter_long[c] = 0
         c = c + 1
     var r: i32 = 0
     while r < 2
@@ -193,6 +238,14 @@ pub fn sys_smp_user_local_handler(op: u64, a2: u64, a3: u64, a4: u64) -> i64
     if op == OP_SPIN
         atomic_store(@spin_seen, 1)
         return atomic_load(@spin_stop) as i64
+    if op == OP_JITTER_LONG
+        return us_to_cycles(LONG_GAP_US) as i64
+    if op == OP_JITTER_REPORT
+        jitter_reports[cpu] = jitter_reports[cpu] + 1
+        if a2 > jitter_max[cpu]
+            jitter_max[cpu] = a2
+        jitter_long[cpu] = jitter_long[cpu] +% a3
+        return 0
     if op == OP_HANDLE or op == OP_PEER_PARKED or op == OP_DONE or op == OP_PEER_DONE
         if a2 >= 2
             return Errno.Inval as i64
@@ -485,5 +538,138 @@ pub fn smp_user_selftest() -> bool
         ok = single_cpu()
     else
         ok = concurrent(ap) and cross_wake(ap) and cpu_time(ap)
+    smp_active = false
+    ok
+
+# ----------------------------------------------------------------------------
+# The isolated-core boot test
+# ----------------------------------------------------------------------------
+
+fn us_to_cycles(us: u64) -> u64
+    tsc_hz() / US_PER_S * us
+
+fn cycles_to_us(cycles: u64) -> u64
+    let per_us: u64 = tsc_hz() / US_PER_S
+    if per_us == 0
+        return 0
+    cycles / per_us
+
+fn isolated_fail(why: StrView) -> bool
+    klog("[isolated-core] FAIL: ")
+    klog(why)
+    klog("\n")
+    false
+
+fn isolated_skip(why: StrView) -> bool
+    klog("[isolated-core] skipped: ")
+    klog(why)
+    klog("\n")
+    true
+
+# The first started AP the boot line isolated, or None.
+fn started_isolated_ap() -> Option<i32>
+    for cpu in (PROC_BSP_CPU + 1)..MAX_CPUS
+        if cpu_map_isolated(cpu) and cpu_map_started(cpu) != 0
+            return Some(cpu)
+    None
+
+# Device interrupts meant for CPU `cpu` go to another CPU.
+fn irqs_routed_away(cpu: i32) -> bool
+    match cpu_map_apic_id(cpu)
+        Some(id) => irq_route_dest(id) != id
+        None => false
+
+# A MODE_JITTER thread on CPU `cpu` reading until TSC `until`: its pid, or
+# None when it could not be spawned.
+fn jitter_spawn(cpu: i32, until: u64) -> Option<u64>
+    match process_spawn_image_on(stub(), MODE_JITTER, until, cpu)
+        Ok(p) => Some(p)
+        Err(_) => None
+
+# " cpu K max gap A us, N long", for the verdict line.
+fn klog_jitter(cpu: i32)
+    klog(" cpu ")
+    klog_dec(cpu as i64)
+    klog(" max gap ")
+    klog_dec(cycles_to_us(jitter_max[cpu]) as i64)
+    klog(" us, ")
+    klog_dec(jitter_long[cpu] as i64)
+    klog(" long")
+
+# One thread on isolated AP `iso` and two sharing AP `shared` read the TSC
+# over the same window.
+fn isolated_core(iso: i32, shared: i32) -> bool
+    if not irqs_routed_away(iso)
+        return isolated_fail("device interrupts are still routed to the isolated CPU")
+    let me: i32 = proc_current_slot()
+    sched_start(me)
+    let until: u64 = deadline_after_us(JITTER_WINDOW_US)
+    # A deadline armed for the whole window: an AP that is not isolated
+    # keeps its tick for it, so only isolation keeps the isolated one quiet.
+    # Pid 1 waits on its children meanwhile, never on its wait set.
+    disable_interrupts()
+    waitset_arm(me, until + us_to_cycles(JITTER_WINDOW_US))
+    enable_interrupts()
+    let ticks_before: u64 = sched_tick_count(iso)
+    let pids: [3]Option<u64> = [
+        jitter_spawn(iso, until), jitter_spawn(shared, until), jitter_spawn(shared, until)
+    ]
+    var spawned: bool = true
+    var statuses_ok: bool = true
+    for spawn in pids
+        match spawn
+            Some(pid) =>
+                if process_wait(pid as i32) != 0
+                    statuses_ok = false
+            None => spawned = false
+    let ticks: u64 = sched_tick_count(iso) - ticks_before
+    disable_interrupts()
+    waitset_disarm(me)
+    enable_interrupts()
+    sched_stop()
+    klog("[isolated-core]")
+    klog_jitter(iso)
+    klog(";")
+    klog_jitter(shared)
+    klog("; cpu ")
+    klog_dec(iso as i64)
+    klog(" ticks ")
+    klog_dec(ticks as i64)
+    klog("\n")
+    if not spawned
+        return isolated_fail("a jitter thread was not spawned")
+    if not statuses_ok
+        return isolated_fail("a jitter thread did not exit cleanly")
+    if jitter_reports[iso] != 1 or jitter_reports[shared] != SHARED_THREADS
+        return isolated_fail("a jitter thread did not report from its own CPU")
+    if ticks != 0
+        return isolated_fail("the isolated CPU took timer ticks")
+    if jitter_long[shared] < SHARED_LONG_MIN
+        return isolated_fail("the shared CPU's threads were not seen preempting each other")
+    if jitter_long[iso] * LONG_GAP_RATIO >= jitter_long[shared]
+        return isolated_fail("the isolated CPU's thread was off its CPU as often as a shared one")
+    if jitter_max[iso] > jitter_max[shared] * MAX_GAP_SLACK
+        return isolated_fail("the isolated CPU's longest gap is far longer than the shared CPU's")
+    klog("[isolated-core] OK:")
+    klog_jitter(iso)
+    klog("; shared")
+    klog_jitter(shared)
+    klog("; cpu ")
+    klog_dec(iso as i64)
+    klog(" ticks 0\n")
+    true
+
+# The isolated-core boot test, as pid 1 on its own kernel stack.
+pub fn isolated_core_selftest() -> bool
+    klog("\nTesting an isolated core...\n")
+    let iso: i32 = match started_isolated_ap()
+        Some(cpu) => cpu
+        None => return isolated_skip("no started AP is isolated")
+    let shared: i32 = place_pinned(-1)
+    if shared == PROC_BSP_CPU
+        return isolated_skip("no AP that is not isolated to compare with")
+    reset()
+    smp_active = true
+    let ok: bool = isolated_core(iso, shared)
     smp_active = false
     ok

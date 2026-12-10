@@ -1,0 +1,118 @@
+# Isolated cores (docs/NETWORK_FASTPATH.md, F5): the `isolate=` boot word
+# names the CPUs reserved for one pinned thread each. Spawn placement never
+# homes anything there, a pin with no CPU named never lands there, and the
+# CPU's periodic tick runs only to preempt between two processes pinned to
+# it, never for a deadline someone else armed.
+
+import ritzlib.span { Span }
+import boot_options { cmdline_isolated, cmdline_unknown_word }
+import arch.x86_64.cpu_map {
+    CpuSet, cpu_map_reset, cpu_map_add, cpu_map_mark_cpu_started, cpu_map_isolate,
+    cpu_map_isolated, place_pinned
+}
+import proc.place { CpuLoad, place_pick }
+import proc.tick { ap_tick_wanted }
+
+fn known(line: StrView) -> bool
+    cmdline_unknown_word(line).is_none()
+
+[[test]]
+fn test_isolate_word_names_its_cpus() -> i32
+    let set: CpuSet = cmdline_isolated("boot-test isolate=1,3")
+    assert set.has(1), "cpu 1"
+    assert set.has(3), "cpu 3"
+    assert not set.has(2), "only the CPUs named"
+    assert not set.has(0), "never the BSP"
+    assert known("boot-test isolate=1,3"), "a known word"
+    assert cmdline_isolated("isolate=63").has(63), "the last CPU index"
+    0
+
+[[test]]
+fn test_no_isolate_word_isolates_nothing() -> i32
+    assert cmdline_isolated("boot-test smp-user").is_empty(), "no word"
+    assert cmdline_isolated("boot-test -- isolate=1").is_empty(), "after -- it is init's"
+    0
+
+[[test]]
+fn test_a_malformed_isolate_word_is_unknown_and_isolates_nothing() -> i32
+    let bad: [7]StrView = [
+        "isolate=", "isolate=0", "isolate=1,", "isolate=,1",
+        "isolate=64", "isolate=x", "isolate=1;2"
+    ]
+    for line in bad
+        assert not known(line), "a malformed list is reported"
+        assert cmdline_isolated(line).is_empty(), "and isolates nothing"
+    0
+
+[[test]]
+fn test_cpu_set_ignores_indices_outside_the_map() -> i32
+    var set: CpuSet = CpuSet.empty()
+    set = set.with(-1).with(64).with(5)
+    assert set.has(5), "an index in range"
+    assert not set.has(-1), "a negative index"
+    assert not set.has(64), "past MAX_CPUS"
+    0
+
+[[test]]
+fn test_the_bsp_is_never_isolated() -> i32
+    cpu_map_reset()
+    cpu_map_isolate(CpuSet.empty().with(0).with(2))
+    assert not cpu_map_isolated(0), "the BSP is every process's fallback"
+    assert cpu_map_isolated(2), "an AP"
+    assert not cpu_map_isolated(1), "only the CPUs named"
+    cpu_map_reset()
+    assert cpu_map_isolated(2), "the boot line's choice outlives the MADT's reset"
+    cpu_map_isolate(CpuSet.empty())
+    assert not cpu_map_isolated(2), "an empty set isolates nothing"
+    0
+
+fn up(runnable: i32) -> CpuLoad
+    CpuLoad { started: true, runnable: runnable, reserved: false, isolated: false }
+
+fn isolated(runnable: i32) -> CpuLoad
+    CpuLoad { started: true, runnable: runnable, reserved: false, isolated: true }
+
+fn netd(runnable: i32) -> CpuLoad
+    CpuLoad { started: true, runnable: runnable, reserved: true, isolated: false }
+
+[[test]]
+fn test_place_never_homes_a_spawn_on_an_isolated_cpu() -> i32
+    let cpus: [3]CpuLoad = [up(4), isolated(0), up(2)]
+    assert place_pick(@cpus) == 2, "the least loaded CPU that is not isolated"
+    let only: [2]CpuLoad = [up(9), isolated(0)]
+    assert place_pick(@only) == 0, "not even when it is the only idle one"
+    let reserved: [3]CpuLoad = [up(9), isolated(0), netd(1)]
+    assert place_pick(@reserved) == 2, "a reserved CPU before an isolated one"
+    0
+
+# CPUs 0..3 started, with `iso` isolated.
+fn four_cpus(iso: CpuSet)
+    cpu_map_reset()
+    for i in 0..4
+        cpu_map_add(i as u32)
+        cpu_map_mark_cpu_started(i as i32)
+    cpu_map_isolate(iso)
+
+[[test]]
+fn test_a_pin_with_no_cpu_named_skips_isolated_cpus() -> i32
+    four_cpus(CpuSet.empty().with(3))
+    assert place_pinned(-1) == 2, "the last AP that is not isolated"
+    assert place_pinned(3) == 3, "an isolated CPU named is where the pin goes"
+    four_cpus(CpuSet.empty().with(1).with(2).with(3))
+    assert place_pinned(-1) == 0, "every AP isolated: the BSP"
+    four_cpus(CpuSet.empty())
+    0
+
+[[test]]
+fn test_an_ap_ticks_to_preempt_or_for_a_deadline() -> i32
+    assert not ap_tick_wanted(1, false, false), "a lone process: no tick"
+    assert ap_tick_wanted(2, false, false), "two processes: preempt between them"
+    assert ap_tick_wanted(0, true, false), "an armed deadline anywhere"
+    0
+
+[[test]]
+fn test_an_isolated_cpu_ticks_only_to_preempt() -> i32
+    assert not ap_tick_wanted(1, true, true), "a deadline is not its tick's to serve"
+    assert not ap_tick_wanted(0, true, true), "nothing homed"
+    assert ap_tick_wanted(2, true, true), "two processes pinned there still share it"
+    0
