@@ -221,3 +221,30 @@ def _shape_rows():
 @pytest.mark.parametrize(("shape", "compiler"), list(_shape_rows()))
 def test_a_generic_array_field_shape(run_with, compiler, shape):
     assert run_with(compiler, f"shape_{shape}", GENERIC_SHAPES[shape]) == 0
+
+
+# AGAST #6143: `["A=1"; 3]` into a `[3]StrView` slot.  emit_array_fill_into
+# stored the literal's %Span$u8 into the %StrView elements (clang refused it)
+# where the `[a, b]` literal rebuilt each element.  Every element is checked,
+# length and last byte, and the struct rows keep their canaries.
+def _walk_fill(it: str) -> str:
+    return _ind(f"var i: i32 = 0\nfor v in {it}\n"
+                f"    if v.len != 3 or *(v.ptr + 2) != 49\n        return 1 + i\n"
+                f"    i = i + 1\nif i != 3\n    return 8\nreturn 0\n")
+
+
+_FILL = '["A=1"; 3]'
+STRVIEW_FILLS = {
+    "local": MAIN + f"    var a: [3]StrView = {_FILL}\n" + _walk_fill("a"),
+    "assign": MAIN + f'    var a: [3]StrView = ["", "", ""]\n    a = {_FILL}\n' + _walk_fill("a"),
+    "struct_lit": (_H + MAIN + f"    let h: H = H {{ lo: 11, a: {_FILL}, hi: 22 }}\n"
+                   + _CANARIES + _walk_fill("h.a")),
+    "field_assign": (_H + MAIN + f"    var h: H\n    h.lo = 11\n    h.hi = 22\n    h.a = {_FILL}\n"
+                     + _CANARIES + _walk_fill("h.a")),
+}
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("holder", sorted(STRVIEW_FILLS))
+def test_a_string_literal_fills_a_strview_array(run_with, compiler, holder):
+    assert run_with(compiler, f"fill_{holder}", STRVIEW_FILLS[holder]) == 0
