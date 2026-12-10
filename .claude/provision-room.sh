@@ -135,7 +135,7 @@ fi
 # No --room: a worktree on branch ritz-task-<id> is that room.  `adele room
 # spawn` names the branch after the room and runs this hook as
 # `provision-room.sh <worktree>`, before it starts the unit; without this the
-# room's account drop-in would never be installed (AGAST #6101).
+# room's account drop-in would never be installed.
 if [[ -z "$ROOM" && $MODE != check ]]; then
     branch="$(git -C "$WT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
     if [[ "$branch" =~ ^ritz-task-[0-9]+$ ]]; then

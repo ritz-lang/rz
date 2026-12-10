@@ -68,7 +68,7 @@ def _fake_bin(tmp_path: Path) -> Path:
             f'#!/bin/sh\necho "{name} $*" >> "{log}"\n' + is_active + "exit 0\n"
         )
         script.chmod(0o755)
-    # A healthy process table: run-gate.sh's D-state check (AGAST #6088)
+    # A healthy process table: run-gate.sh's D-state check
     # reads ps, and a process stuck on the gate host must not fail these.
     ps = bin_dir / "ps"
     ps.write_text("#!/bin/sh\nexit 0\n")

@@ -161,7 +161,7 @@ cat > "$T/bin/systemctl" <<'STUB'
 [[ -n "${!#}" && -e "$RZ_TEST_ACTIVE/${!#}" ]] && exit 0
 exit 3
 STUB
-# A healthy process table: run-gate.sh's D-state check (AGAST #6088) reads
+# A healthy process table: run-gate.sh's D-state check reads
 # ps.  The host's own ps sits behind it on PATH and reports a process stuck
 # for an hour, so a test that reads the host instead of the stub fails on
 # every host, not only on a sick one.

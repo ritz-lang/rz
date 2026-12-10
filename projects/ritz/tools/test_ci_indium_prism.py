@@ -514,7 +514,7 @@ def test_dash_verdict_reads_each_command_at_the_command_column():
     assert ps.dash_table_verdict([head]) is None
 
 
-# dash's heading with all four measured columns (AGAST #6261): each is
+# dash's heading with all four measured columns: each is
 # right-aligned in its width (CPU 4, MEM GB 6, I/O 9, NET 9) and one space.
 DASH_HEAD4 = "PID STATE    CPU MEM GB  I/O GB/s  NET GB/s COMMAND"
 

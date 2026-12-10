@@ -12,8 +12,8 @@
 # (`print-prism-cmdline`, `-- mode=prism`), so the desktop and the chords are
 # proved on the mode a person gets (AGAST #5722, #5723): init runs the v1
 # desktop, /bin/prism_session. The login opens an empty desktop, desktop 1's
-# dot lit, no tile and the clock at the right of the top margin (AGAST
-# #6260); every boot then types Alt+Enter for its terminal, which must be one
+# dot lit, no tile and the clock at the right of the top margin;
+# every boot then types Alt+Enter for its terminal, which must be one
 # tile inside the margin, its rim drawn, with the wallpaper around it: a
 # fullscreen terminal fails. The M1.5 stage below is the one that boots the
 # split session (`-- mode=prism-v2`). The session starts one interactive
@@ -864,7 +864,7 @@ stage_doom() {
 # dash from the terminal: its process table, read across two refreshes,
 # has one state word in each STATE cell, well-formed CPU, MEM, I/O and NET
 # cells under their headings and every command readable from the COMMAND
-# column (AGAST #6139, #6261); /test/spin, started in the background first,
+# column; /test/spin, started in the background first,
 # shows CPU above 0%, and the guest's rperf, sending to the host's, shows
 # NET (unless PRISM_DASH_NET=0); and `q` returns to the prompt.
 stage_dash() {

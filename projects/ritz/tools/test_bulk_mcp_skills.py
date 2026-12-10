@@ -128,7 +128,7 @@ def test_fan_out_is_one_send_room_messages_call():
     assert re.search(r'"sender_name"\s*:', spawn)
     assert "ask_claude" in spawn
     # A batch spawn sends no message per room: each briefing goes in with
-    # its own `adele room spawn --briefing-file` (#6101), and anything sent
+    # its own `adele room spawn --briefing-file`, and anything sent
     # to the batch afterwards is one send_room_messages call.
     batch = section("spawn", "## Batch Spawning")
     assert "--briefing-file" in batch

@@ -460,7 +460,7 @@ def test_level_pins_get_a_directed_eoi_when_the_broadcast_cannot_match():
     assert "ioapic_level_selftest(" in _body(code, "ioapic_init")
 
 
-# --- DMA translation domains (AGAST #6223) ------------------------------------
+# --- DMA translation domains --------------------------------------------------
 
 @pytest.mark.unit
 def test_ir_routes_dma_domains_to_amdvi():

@@ -268,7 +268,7 @@ DASH_QUIT = "q"
 DASH_HOLD_S = 2.0
 # The table's heading, and the state words /sys/proc/<pid>/state holds
 # (harland kernel/src/fs/sys.ritz state_name). Between STATE and COMMAND sit
-# the measured columns (AGAST #6261, dash lib/proc_usage.ritz UsageColumn),
+# the measured columns (dash lib/proc_usage.ritz UsageColumn),
 # each right-aligned in its width and one space; a narrow table drops them
 # from the last, so the heading holds a prefix of the four.
 DASH_HEADING = re.compile(

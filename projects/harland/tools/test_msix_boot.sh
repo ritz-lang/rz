@@ -93,7 +93,7 @@
 #     net_ring1_allowed holds ("ring-1 owner allowed ... the owner is
 #     /bin/netd"). The pc run must give the NIC no domain and refuse a
 #     ring-1 owner.
-#   - "amdvi", the AMD machine (AGAST #6223): the vtd machine with
+#   - "amdvi", the AMD machine: the vtd machine with
 #     -device amd-iommu,intremap=on,xtsup=on,dma-remap=on instead. AMD-Vi
 #     remaps interrupts ("Interrupt remapping: AMD-Vi on"), turns its event
 #     log on and holds the NIC on an empty table while every other requester
@@ -487,7 +487,7 @@ busy_checks() {
 }
 
 # nic_dma_checks SERIAL NIC NAME: the NIC's private DMA domain on the
-# translating boot NAME (AGAST #4724); sets rc=1 on any failure.
+# translating boot NAME; sets rc=1 on any failure.
 nic_dma_checks() {
     local SERIAL="$1" nic="${2:-virtio-net}" name="${3:-vtd}" line sid dom hole dma iova ddom rec
     line=$(grep -aoE "\[nic-dma\] private domain [0-9]+ for [0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] and [0-9]+ alias\(es\), never in the identity map; bus master on" "$SERIAL" | head -1)
