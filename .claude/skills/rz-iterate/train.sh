@@ -6,13 +6,13 @@
 # instead of each room rebasing and re-gating in turn, rz stacks them on
 # origin/main in queue order and gates only the top, in full.
 #
-#   train.sh build <branch>:<sha> ...         stack the cars on origin/main,
-#                                             replacing every train
-#   train.sh build --next <branch>:<sha> ...  keep train 1 (the one gating) and
-#                                             stack these cars on its tail as
-#                                             train 2, replacing trains 2+
-#                                             (keeps a train 2 gating on a
-#                                             remote host too: then train 3)
+#   train.sh build <branch>:<sha> ...         stack the cars on origin/main as
+#                                             one train, replacing every train
+#   train.sh build --next <branch>:<sha> ...  keep every train up to the last
+#                                             one with a gate, and stack the
+#                                             cars of the trains above it,
+#                                             then these, on its tail as one
+#                                             train (AGAST #6133)
 #   train.sh gate [<k>]                 gate the train to gate (below) here,
 #                                       or train <k> (prints the log)
 #   train.sh gate --next [<host>]       gate the train to gate (train 1
@@ -24,9 +24,9 @@
 #                                       (prints the local log path; AGAST
 #                                       #4031, #4422)
 #   train.sh gate --next <host> <k>     gate exactly train <k> on <host>,
-#                                       past the bisect rule: for a red
-#                                       prefix whose fix rides in a later
-#                                       train (nothing to bisect out)
+#                                       past pick_target (a re-gate, or a
+#                                       fix built before its red verdict was
+#                                       read)
 #   train.sh wait <log>                 wait for a gate, local or remote, and
 #                                       exit with its verdict (fetches a
 #                                       remote log back first)
@@ -38,17 +38,15 @@
 #                                       stopped, .train-waiting and
 #                                       .train-reserved dropped, GATED=
 #                                       cleared (AGAST #5051)
-#   train.sh fail <log>                 train k's gate failed: drop train k
-#                                       and every train after it (gates
-#                                       stopped), print train k's cars as
-#                                       HELD, and restack the later trains'
-#                                       cars on train k-1's tail
+#   train.sh fail <log>                 eject train k, whose gate failed:
+#                                       drop train k and every train after
+#                                       it (gates stopped), print train k's
+#                                       cars as HELD, and restack the later
+#                                       trains' cars on train k-1's tail
 #   train.sh pending                    the train to gate: GATE now, or
-#                                       WAIT (8 cars, or 60 s with no new
-#                                       car on the first train; a train
-#                                       behind a gating one buffers to 8);
-#                                       FAIL: a red train with nothing
-#                                       below it to bisect
+#                                       WAIT (60 s with no new car, or a
+#                                       gate below still running); FAIL: a
+#                                       red train to fix forward on its tip
 #   train.sh precheck [<k>]             make train-precheck (tools-ratchets
 #                                       and the ritz0 test-count cap) on the
 #                                       tip of the train pending would gate,
@@ -98,8 +96,9 @@
 #                                       ref, and never from a test against
 #                                       origin's real refs.
 #
-# Stacked trains (AGAST #3809): a train holds at most 8 cars (RZ_TRAIN_MAX);
-# car 9 onward start the next train on its tail.  Each train has its own
+# One train, no car cap (AGAST #6133; Aaron, 2026-12-09): every car with no
+# train gate below it rides one train, and a train stacks on another's tail
+# only when that one has a gate (`build --next`; AGAST #3809).  Each train has its own
 # worktree (train 1 first used $RZ_TRAIN_WT, the next free slot <wt>-2, ...)
 # and state file, so building train 2 while train 1 gates leaves train 1's
 # tree and state alone.  Trains land in order, and the landing order is the
@@ -109,17 +108,15 @@
 # fast-forward), prints MERGED for every car of trains 1..k, cancels trains
 # 1..k-1's gates (stops the local ritz-gate-<name> unit and clears its
 # .train-waiting; stops a remote SPEC gate and deletes its ref: CANCELLED
-# lines), and promotes train k+1.  The 8-car cap is per gate, not per land.
+# lines), and promotes train k+1.
 #
-# Compiler trains (AGAST #5903): a car whose own diff moves ritz1's build
-# closure (tools/compiler_closure.py, the rule the gate skips its compiler
-# steps by) makes its whole train pay for the compiler gate.  So `build`
-# boards the other cars first, in queue order, then the compiler cars, in
-# queue order, from a new train on their tail: its TRAIN line ends
-# ` compiler` and its state holds KIND=compiler.  A car rebased onto a
-# compiler car rides that compiler train, after it.  RZ_GATE_COMPILER=1
-# makes every car a compiler car.
-#
+# Compiler trains (AGAST #5903, #6133): a train holding a car whose own diff
+# moves ritz1's build closure (tools/compiler_closure.py, the rule the gate
+# skips its compiler steps by) is a compiler train: its TRAIN line ends
+# ` compiler` and its state holds KIND=compiler.  The cars still ride in
+# queue order on the one train.  RZ_GATE_COMPILER=1 makes every car a
+# compiler car.
+
 # `build` prints one line per item, then a summary per train:
 #   APPLIED  <branch> <sha12> as <new12>   (cherry-picked; same patch.  Also
 #                                          a car its room rebased cleanly
@@ -153,7 +150,6 @@
 #
 # Env overrides (for tests):
 #   RZ_TRAIN_WT    train 1's worktree  (default ~/dev/ritz-lang/rz-train)
-#   RZ_TRAIN_MAX   cars per train      (default 8)
 #   RZ_TRAIN_DEPTH trains in flight    (default: host.env RZ_TRAIN_DEPTH,
 #                  else 6; AGAST #4031, #4409)
 #   RZ_TRAIN_HOSTS where every train (train 1 included) may gate, in order:
@@ -225,8 +221,8 @@
 # N trains in flight (AGAST #4031): the 2-train cap is RZ_TRAIN_DEPTH (default
 # 6: host.env RZ_TRAIN_DEPTH, else 6; AGAST #4409), counting every train with
 # a GATED= or SPEC=.  `gate --next` gates the
-# train to gate (pick_target, AGAST #4156: the deepest, or a bisect prefix;
-# train 1 included, #4422), on the first host in RZ_TRAIN_HOSTS with a free
+# train to gate (pick_target, AGAST #4156: the deepest; train 1 included,
+# #4422), on the first host in RZ_TRAIN_HOSTS with a free
 # train slot (pick_train_host: rz_train_free in host-env.sh, over ssh for a
 # remote host; an unreachable host is skipped).  Train 1 gates the same way:
 # `gate --next` tries the remote hosts first and falls back to a gate here
@@ -262,42 +258,44 @@
 # them in RZ_HELD_TAILS/RZ_HELD_RESOLVES (main worktree's git dir); `land`
 # deletes every held ref whose SHA is now an ancestor of the landed tip (a
 # fix-forward or resolution always reboards into a later train, so a land
-# covering it also covers the tail or resolve it was pushed for).
+# covering it also covers the tail or resolve it was pushed for).  Nothing
+# else deletes a held ref (drop_ref, AGAST #6133): a train rebuilt over the
+# held cars alone has the held tail's SHA, so its `fail`, discard or
+# replacing build would otherwise delete the ref the fix-forward room is on.
 # `prune-refs` is the sweep for everything else that leaked: any rz-train/*
 # or rz-resolve/* ref no live train or held file names, deleted once it is
 # fully on main or RZ_PRUNE_DAYS days old (default 2).
 #
-# Dispatch (AGAST #4031, #4156; Aaron 2026-11-20; trains.md):
-# `build` stamps each train it starts with BUILT=<epoch>, and each REAP is a
-# rebuild, so BUILT is the last car's arrival.  The first train (nothing
-# gating below it) gates at 8 cars or after RZ_TRAIN_DEBOUNCE seconds with no
-# new car, else WAIT.  A train stacked behind a gating one does not spend a
-# second slot early: it buffers to 8 cars before GATE, and WAITs until then.
-# The whole stack is gated at its tip, so a full buffered train gates every
-# car below it at once.  `gate` marks the gated train GATED=<log> (or a
-# remote SPEC=<host> ...), so a train already gating is never pending.
+# Dispatch (AGAST #4031, #4156, #6133; trains.md): `build` stamps each train
+# it starts with BUILT=<epoch>, and each REAP is a rebuild, so BUILT is the
+# last car's arrival.  The deepest train gates after RZ_TRAIN_DEBOUNCE
+# seconds with no new car, else WAIT; no car count gates it early.  One
+# train gate at a time (Aaron, 2026-12-04): a train with a gate still
+# running below it WAITs for that verdict.  `gate` marks the gated train
+# GATED=<log> (or a remote SPEC=<host> ...), so a train already gating is
+# never pending.
 #
-# Deepest train first (AGAST #4156): a pass of train k lands trains 1..k
-# (#4151), so gating a shorter prefix while a deeper train is built only
-# repeats part of that verdict.  The train to gate (pick_target) is the
-# deepest built train, once it isn't gating already, if it or a train below
-# it needs a gate; each train still holds at most 8 cars.  A shorter prefix
-# gates only to bisect a red deeper gate: with train r the lowest red and
-# train g the highest green below it (0: none), gate train g + (r-g)/2, once
-# no train between them is still gating; when r = g+1 there is nothing to
-# bisect, and `pending` says FAIL (car-level bisect: `fail`, trains.md step
-# 6).  A verdict is the train's gate log (GATED=, or SPEC's local log, which
-# a remote gate has once `wait` fetched it) whose SHA= is the train's tip.
-# `gate` gates the train to gate here: train 1 as GATED=, a later train as a
-# local SPEC (`SPEC=<this host> - <log> <log>`, the form `gate --next` writes
-# for this host, so wait/land/fail/discard treat it as before).  `gate <k>`
-# gates train <k> here whatever the rule says (a retry, a hand bisect).
+# Deepest train first, fix forward (AGAST #4156, #6133): a pass of train k
+# lands trains 1..k (#4151), so the train to gate (pick_target) is the
+# deepest built train, once it isn't gating already, if any train needs a
+# gate.  The deepest train with a verdict decides: a pass lands, a running
+# gate is waited for, and a red one is fixed forward, never bisected by
+# gating a shorter prefix.  A train built after the red verdict holds the fix
+# (a commit on the red tip, boarded by `build --next`, which keeps the red
+# train): the deepest gates at once.  With none, `pending` says FAIL: rz asks
+# the culprit's room for a fix on the red tip, or ejects the train with
+# `fail` (trains.md step 6).  A verdict is the train's gate log (GATED=, or
+# SPEC's local log, which a remote gate has once `wait` fetched it) whose
+# SHA= is the train's tip; its time is the log's mtime.  `gate` gates the
+# train to gate here: train 1 as GATED=, a later train as a local SPEC
+# (`SPEC=<this host> - <log> <log>`, the form `gate --next` writes for this
+# host, so wait/land/fail/discard treat it as before).  `gate <k>` gates
+# train <k> here whatever the rule says (a retry of a flake).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 MAIN_WT="${RZ_MAIN_WT:-$HOME/dev/ritz-lang/rz}"
 TRAIN_WT="${RZ_TRAIN_WT:-$HOME/dev/ritz-lang/rz-train}"
-MAX="${RZ_TRAIN_MAX:-8}"
 NAME="${RZ_TRAIN_NAME:-train}"
 GATE="${RZ_GATE_SCRIPT:-$HERE/run-gate.sh}"
 GATES="${RZ_GATE_DIR:-$HOME/dev/ritz-lang/gate-logs}"
@@ -554,8 +552,7 @@ discard_spec() {
             stop_local "$(gname)"
         else
             remote "$host" stop "$(gname)" >/dev/null 2>&1 || echo "warning: could not stop the gate on $host" >&2
-            git -C "$MAIN_WT" push -q origin --delete "refs/heads/$ref" 2>/dev/null \
-                || echo "warning: could not delete $ref on origin" >&2
+            drop_ref "$ref" || echo "warning: could not delete $ref on origin" >&2
         fi
         [[ -n "$first_host" ]] || { first_host="$host"; first_llog="$llog"; }
     done < <(field SPEC "$st")
@@ -638,7 +635,7 @@ unpublish_tail() {
     [[ -f "$st" ]] || return 0
     tip="$(field TIP "$st")"
     [[ -n "$tip" ]] || return 0
-    git -C "$MAIN_WT" push -q origin --delete "refs/heads/rz-train/${tip:0:12}" 2>/dev/null || true
+    drop_ref "rz-train/${tip:0:12}" || true
 }
 
 # --- Held tails and resolves (AGAST #4753) ----------------------------------
@@ -651,6 +648,30 @@ unpublish_tail() {
 # main worktree's git dir until the fix-forward or resolution lands.
 held_file() { echo "$(git -C "$MAIN_WT" rev-parse --path-format=absolute --git-common-dir)/RZ_HELD_TAILS"; }
 held_resolve_file() { echo "$(git -C "$MAIN_WT" rev-parse --path-format=absolute --git-common-dir)/RZ_HELD_RESOLVES"; }
+
+# is_held <ref>: hold-tail or hold-resolve recorded <ref>.
+is_held() {
+    local f
+    for f in "$(held_file)" "$(held_resolve_file)"; do
+        [[ -f "$f" ]] && awk -v r="$1" '$1 == r { found = 1 } END { exit !found }' "$f" && return 0
+    done
+    return 1
+}
+
+# drop_ref <ref>: delete refs/heads/<ref> on origin, unless it is held: a
+# rebuilt train over the held cars has the held tail's very SHA, so its tail
+# ref and its gate's ref are the held ref, and a `fail`, a discard or a
+# replacing build of that train must not delete what a fix-forward room is
+# based on (AGAST #6133).  Only held_drop_landed deletes a held ref, once it
+# has landed (prune-refs skips held refs too).  Returns the push's status; 0
+# for a held ref.
+drop_ref() {
+    if is_held "$1"; then
+        echo "note: $1 is held (hold-tail): kept on origin" >&2
+        return 0
+    fi
+    git -C "$MAIN_WT" push -q origin --delete "refs/heads/$1" 2>/dev/null
+}
 
 # held_add <file> <ref> <sha>: record <ref> <sha> in <file>, once (idempotent:
 # `hold-tail`/`hold-resolve` re-ensuring an already-held ref adds no second
@@ -793,28 +814,6 @@ moves_closure() {
     ! python3 "$CLOSURE" --repo "$MAIN_WT" --tip "$1" "$1^" >/dev/null 2>&1
 }
 
-# patch_id_of <commit>: its `git patch-id --verbatim`, the key a car keeps
-# when a train cherry-picks it.
-patch_id_of() {
-    git -C "$MAIN_WT" show --no-color --format='commit %H' "$1" \
-        | git -C "$MAIN_WT" patch-id --verbatim | cut -d' ' -f1
-}
-
-# sits_on_any <commit> <patch id>...: one of <commit>'s commits over
-# origin/main, below it, has one of the patch ids.
-sits_on_any() {
-    local tip="$1" mb p _; shift
-    [[ $# -gt 0 ]] || return 1
-    local -A ids=(); for p; do ids[$p]=1; done
-    mb="$(git -C "$MAIN_WT" merge-base origin/main "$tip")" || return 1
-    [[ "$(git -C "$MAIN_WT" rev-list --count "$mb..$tip")" -gt 1 ]] || return 1
-    while read -r p _; do
-        [[ -z "$p" || -z "${ids[$p]:-}" ]] || return 0
-    done < <(git -C "$MAIN_WT" log -p --no-color --format='commit %H' "$mb..$tip^" \
-                | git -C "$MAIN_WT" patch-id --verbatim)
-    return 1
-}
-
 # finish_train: the summary.  A later train nothing boarded is dropped.
 # A compiler train (a car that moves the closure, AGAST #5903) says so last.
 finish_train() {
@@ -865,25 +864,41 @@ build_abort() {
 }
 
 cmd_build() {
-    local next=0 old=() keep=0 i st
+    local next=0 old=() keep=0 i st b room new item given carried=()
     if [[ "${1:-}" == --next ]]; then next=1; shift; fi
     [[ $# -ge 1 ]] || die "usage: $0 build [--next] <branch>:<sha> ..."
     mapfile -t old < <(queue)
     if [[ $next -eq 1 && ${#old[@]} -gt 0 ]]; then
-        # Keep every train up to the last one gating (one with a SPEC, AGAST
-        # #3988, #4031), and stack these cars on its tail.  A train below it
-        # that isn't gating stays too: its cars ride under that gate, since
-        # the gated tip contains them (trains 1-3 held under a fix-forward
-        # train 4's gate).  Train 1 is always kept.
-        keep=1
-        for ((i = 1; i < ${#old[@]}; i++)); do
+        # Keep every train up to the last one with a gate (GATED= or SPEC=,
+        # any verdict; AGAST #3988, #4031, #5257): a train below it with no
+        # gate of its own stays too, its cars riding under that gate.  Every
+        # train above it is replaced by one train (AGAST #6133): its cars
+        # ride first, in their order, whether or not they are named again,
+        # then the named cars not already among them.
+        for ((i = 0; i < ${#old[@]}; i++)); do
             use_slot "${old[$i]}"; st="$(state)"
-            if [[ -f "$st" && -n "$(field SPEC "$st")" ]]; then keep=$((i + 1)); fi
+            if [[ -f "$st" && -n "$(field SPEC "$st")$(field GATED "$st")" ]]; then keep=$((i + 1)); fi
+        done
+        for ((i = keep; i < ${#old[@]}; i++)); do
+            use_slot "${old[$i]}"; st="$(state)"
+            [[ -f "$st" ]] || continue
+            while read -r b room new; do carried+=("$b:$room"); done < <(field ITEM "$st")
         done
     elif [[ $next -eq 1 ]]; then
         echo "note: no train to stack on; building on origin/main" >&2
     fi
-    build_on "$keep" "$@"
+    local items=(${carried[@]+"${carried[@]}"})
+    for given in "$@"; do
+        # A named car may give its SHA abbreviated; ITEM= holds it full.  A
+        # malformed item (no colon, no SHA) never matches: build_on dies on it.
+        if [[ "$given" == ?*:?* ]]; then
+            for item in ${carried[@]+"${carried[@]}"}; do
+                [[ "${given%%:*}" == "${item%%:*}" && "${item#*:}" == "${given#*:}"* ]] && continue 2
+            done
+        fi
+        items+=("$given")
+    done
+    build_on "$keep" "${items[@]}"
 }
 
 # rebased_of <reaped> <tip>: the commit over main on <tip>'s branch with
@@ -948,28 +963,14 @@ build_on() {
         fi
         items+=("$branch:$full")
     done
-    # Compiler cars ride their own trains (AGAST #5903): one car that moves
-    # ritz1's build closure makes its whole gate run the compiler steps, so
-    # the cars that do not board first, in queue order, and the compiler
-    # cars after them, in queue order, from a new train.  A car rebased onto
-    # a compiler car (its commits under it hold that car's patch) rides the
-    # compiler train too: boarded ahead of it, it would be BAD.
-    local user=() comp=() p
-    local -A compiler=() comp_pid=()
+    # A train holding any car that moves ritz1's build closure is a compiler
+    # train (AGAST #5903): its gate runs the compiler steps.  Every car rides
+    # one train in queue order, compiler or not (AGAST #6133).
+    local -A compiler=()
     for item in ${items[@]+"${items[@]}"}; do
         full="${item#*:}"; full="${full%%:*}"
-        if moves_closure "$full"; then
-            compiler[$item]=1; p="$(patch_id_of "$full")"; [[ -z "$p" ]] || comp_pid[$p]=1
-        fi
+        if moves_closure "$full"; then compiler[$item]=1; fi
     done
-    for item in ${items[@]+"${items[@]}"}; do
-        full="${item#*:}"; full="${full%%:*}"
-        if [[ -z "${compiler[$item]:-}" ]] && sits_on_any "$full" "${!comp_pid[@]}"; then
-            compiler[$item]=1; p="$(patch_id_of "$full")"; [[ -z "$p" ]] || comp_pid[$p]=1
-        fi
-        if [[ -n "${compiler[$item]:-}" ]]; then comp+=("$item"); else user+=("$item"); fi
-    done
-    items=(${user[@]+"${user[@]}"} ${comp[@]+"${comp[@]}"})
     local old=() s base i
     mapfile -t old < <(queue)
     slots=(); k=0
@@ -1043,13 +1044,6 @@ build_on() {
             fi
             pick="${left[0]}"
         fi
-        local car_kind=""
-        [[ -z "${compiler[$item]:-}" ]] || car_kind=compiler
-        if [[ $n -ge $MAX || ( $n -gt 0 && "$car_kind" != "$TKIND" ) ]]; then
-            finish_train
-            start_train "$(free_slot)" "$(g rev-parse HEAD)"
-        fi
-        TKIND="$car_kind"
         parent="$(g rev-parse "$pick^")"
         if [[ "$parent" == "$(g rev-parse HEAD)" && -z "$reaped" ]]; then
             # On the tail already: keep its SHA, so a room's full gate of it
@@ -1059,6 +1053,7 @@ build_on() {
             echo "KEPT     $branch ${shown:0:12}"
             printf 'ITEM=%s %s %s\n' "$branch" "$full" "$pick" >> "$(state)"
             lat_rec enq "$full"
+            [[ -z "${compiler[$item]:-}" ]] || TKIND=compiler
             n=$((n + 1)); continue
         fi
         # The car's committer date: the same car on the same tail is the
@@ -1077,6 +1072,7 @@ build_on() {
         echo "APPLIED  $branch ${shown:0:12} as $(g rev-parse --short=12 HEAD)"
         printf 'ITEM=%s %s %s\n' "$branch" "$shown" "$(g rev-parse HEAD)" >> "$(state)"
         lat_rec enq "$shown"
+        [[ -z "${compiler[$item]:-}" ]] || TKIND=compiler
         n=$((n + 1)); picked=$((picked + 1))
     done
     finish_train
@@ -1298,45 +1294,57 @@ verdict() {
     case "$rc" in "") echo running ;; 0) echo pass ;; *) echo red ;; esac
 }
 
-# pick_target: the train to gate (AGAST #4156; see the header).  Sets TGT
-# (its number), REASON (deepest|bisect red train <r>) and returns 0; else
-# returns 1 with WHY, and FAILK=<r> when a red train has nothing below it
-# to bisect.
+# pick_target: the train to gate (AGAST #4156, #6133; see the header).
+# Sets TGT (its number), REASON (deepest, or fix forward over red train <r>)
+# and returns 0; else returns 1 with WHY, and FAILK=<r> when train r is the
+# red train to fix forward (or eject).  Never a shorter prefix: a red gate is
+# fixed by a commit on its tip, not bisected.
 pick_target() {
-    local q v=() i r=0 g=0 last need=0
+    local q v=() i last top=-1 need=0 log vt built
     TGT=0; REASON=""; WHY=""; FAILK=0
     mapfile -t q < <(queue)
     [[ ${#q[@]} -gt 0 ]] || { WHY="no train built"; return 1; }
     for i in "${!q[@]}"; do use_slot "${q[$i]}"; v+=("$(verdict)"); done
-    for i in "${!q[@]}"; do
-        if [[ ${v[$i]} == red ]]; then r=$((i + 1)); break; fi
-        [[ ${v[$i]} != pass ]] || g=$((i + 1))
-    done
-    if [[ $r -gt 0 ]]; then
-        use_slot "${q[$((r - 1))]}"
-        if [[ $((r - g)) -lt 2 ]]; then
-            FAILK=$r
-            WHY="train $r's gate is red with nothing below it to bisect: train.sh fail $(gate_log) (or re-gate it: train.sh gate $r)"
-            return 1
-        fi
-        for ((i = g; i < r - 1; i++)); do
-            if [[ ${v[$i]} == running ]]; then
-                WHY="train $((i + 1)) is gating below red train $r: wait for its verdict"; return 1
-            fi
-        done
-        TGT=$((g + (r - g) / 2)); REASON="bisect red train $r"; return 0
-    fi
     last=${#q[@]}
+    # The deepest train with a gate decides: every train below it is in
+    # its tip.
+    for ((i = last - 1; i >= 0; i--)); do
+        if [[ ${v[$i]} != none ]]; then top=$i; break; fi
+    done
+    if [[ $top -ge 0 ]]; then
+        use_slot "${q[$top]}"; log="$(gate_log)"
+        case "${v[$top]}" in
+            red)
+                # A train built after the red verdict is the fix forward on
+                # its tip (or rides on it): gate the deepest.  One stacked
+                # while the red train gated holds no fix: FAIL.
+                vt="$(stat -c %Y "$log" 2>/dev/null || echo 0)"
+                for ((i = top + 1; i < last; i++)); do
+                    use_slot "${q[$i]}"; built="$(field BUILT "$(state)")"
+                    if [[ "$built" =~ ^[0-9]+$ && $built -gt $vt ]]; then
+                        use_slot "${q[$((last - 1))]}"
+                        TGT=$last; REASON="fix forward over red train $((top + 1))"; return 0
+                    fi
+                done
+                use_slot "${q[$top]}"
+                FAILK=$((top + 1))
+                WHY="train $FAILK's gate is red: fix forward on its tip $(field TIP "$(state)" | cut -c1-12) (build --next the fix, then gate), or eject: train.sh fail $log (or re-gate a flake: train.sh gate $FAILK)"
+                return 1 ;;
+            running)
+                if [[ $top -eq $((last - 1)) ]]; then
+                    WHY="train $last is already gating (deepest first: no shorter prefix gates): train.sh wait $log"; return 1
+                fi ;;
+            pass)
+                if [[ $top -eq $((last - 1)) ]]; then WHY="train $last passed: train.sh land $log"; return 1; fi ;;
+        esac
+    fi
     use_slot "${q[$((last - 1))]}"
-    case "${v[$((last - 1))]}" in
-        running) WHY="train $last is already gating (deepest first: no shorter prefix gates unless it goes red): train.sh wait $(gate_log)"; return 1 ;;
-        pass) WHY="train $last passed: train.sh land $(gate_log)"; return 1 ;;
-    esac
     for i in "${!q[@]}"; do
         use_slot "${q[$i]}"
         [[ "$(field GATE "$(state)")" != needed ]] || need=1
     done
     [[ $need -eq 1 ]] || { WHY="no train needs a gate (each gate=not-needed): train.sh land"; return 1; }
+    use_slot "${q[$((last - 1))]}"
     TGT=$last; REASON=deepest
 }
 
@@ -1384,8 +1392,8 @@ cmd_gate() {
     echo "$log"
 }
 
-# gate_next [<host>]: gate the train to gate (pick_target: the deepest, or a
-# bisect prefix; AGAST #4156), train 1 included, on <host> or the first
+# gate_next [<host>]: gate the train to gate (pick_target: the deepest; AGAST
+# #4156, #6133), train 1 included, on <host> or the first
 # RZ_TRAIN_HOSTS host with a free train slot (AGAST #3988, #4031, #4422; see
 # the header).  Train 1 tries the remote hosts first and falls back to a gate
 # here (plain `gate`) when none has a free train slot, if this host is in
@@ -1399,8 +1407,7 @@ gate_next() {
         pick_target || die "$WHY"
         k=$TGT
     else
-        # Exactly train k, past pick_target: a red prefix whose fix rides in
-        # a later train has no bad car to bisect out (see the header).
+        # Exactly train k, past pick_target (see the header).
         [[ -n "$host" ]] || die "usage: $0 gate --next <host> <k>"
         [[ "$k" =~ ^[1-9][0-9]*$ && $k -le ${#q[@]} ]] || die "no train $k (${#q[@]} built)"
         REASON="train $k named"
@@ -1461,7 +1468,7 @@ gate_next() {
     fi
     if ! rlog="$(remote "$host" start "$REMOTE_REPO" "$(rwt)" "$REMOTE_GATE" "$ref" "$tip" "$base" "$(gname)" | tail -1)" \
             || [[ "$rlog" != /*.log ]]; then
-        g push -q origin --delete "refs/heads/$ref" 2>/dev/null || true
+        drop_ref "$ref" || true
         if [[ $k -eq 1 ]]; then
             die "the remote gate on $host did not start (got '$rlog'); gate train 1 elsewhere (gate --next <host>) or here (plain \`gate\`)"
         fi
@@ -1474,7 +1481,7 @@ gate_next() {
     # once (AGAST #4526).  Only after the remote gate has started, and never
     # on the local branch above, whose fallback gate the reservation protects.
     rm -f "$RESERVED"
-    echo "SPEC train $k tip=${tip:0:12} on $host: $rlog" >&2
+    echo "SPEC train $k tip=${tip:0:12} on $host${REASON:+ ($REASON)}: $rlog" >&2
     echo "$llog"
 }
 
@@ -1803,16 +1810,16 @@ cmd_land() {
             # The landed train's speculative ref (AGAST #3988) has served its purpose.
             read -r _ spec _ <<<"$spec"
             if [[ "$spec" != - ]]; then
-                g push -q origin --delete "refs/heads/$spec" 2>/dev/null \
-                    || echo "warning: could not delete $spec on origin" >&2
+                drop_ref "$spec" || echo "warning: could not delete $spec on origin" >&2
             fi
         fi
         # Every train's tail ref (AGAST #4409) is covered by main now; a
         # local-gate or never-gated tail has no SPEC to delete it.  Best
         # effort: a missing ref (or one already deleted above) is fine.
         tip="$(field TIP "$st")"
-        [[ -z "$tip" ]] \
-            || g push -q origin --delete "refs/heads/rz-train/${tip:0:12}" 2>/dev/null || true
+        # A held one is left to held_drop_landed below, which deletes it and
+        # drops its line.
+        [[ -z "$tip" ]] || drop_ref "rz-train/${tip:0:12}" || true
         rm -f "$st"
     done
     # A fix-forward or resolve ref held for a train that just landed has
@@ -1829,12 +1836,13 @@ cmd_land() {
     fi
 }
 
-# cmd_fail <log>: train k's gate failed (AGAST #4031).  Every train after it
-# sits on its tail, so their gates test a tree that holds the culprit: stop
-# them (DISCARDED lines) and restack their cars on train k-1's tail (main
-# for k = 1), as `build` would.  Train k's own cars come out, one HELD line
-# each: bisect them (trains.md step 6) with `build --next`, culprit-suspect
-# first out.  Trains 1..k-1 and their gates stay as they are.
+# cmd_fail <log>: eject train k, whose gate failed (AGAST #4031; trains.md
+# step 6: only when it can't be fixed forward).  Every train after it sits
+# on its tail, so their gates test a tree that holds the culprit: stop them
+# (DISCARDED lines) and restack their cars on train k-1's tail (main for
+# k = 1), as `build` would.  Train k's own cars come out, one HELD line
+# each, for `build --next` without the suspect.  Trains 1..k-1 and their
+# gates stay as they are.  A held tail (`hold-tail`) stays on origin.
 cmd_fail() {
     local log="${1:?usage: $0 fail <log>}" lsha q i k=0 items=() b room new s tip
     [[ -f "$log" ]] || die "no such gate log: $log"
@@ -1870,55 +1878,46 @@ cmd_fail() {
     done
 }
 
-# cmd_pending: the dispatch rule (AGAST #4031, #4156; trains.md,
-# "The model"), for the train to gate (pick_target: the deepest built train, or
-# a prefix bisecting a red deeper gate), one line, or none:
+# cmd_pending: the dispatch rule (AGAST #4031, #4156, #6133; trains.md,
+# "The model"), for the train to gate (pick_target: the deepest built train),
+# one line, or none:
 #   GATE train <k> n=<cars> (<why>): <command>   gate it now
 #   WAIT train <k> n=<cars> <s>s                 more cars may come
-#   FAIL train <r> n=<cars> (...): train.sh fail <log>
-#                                                red, nothing below it to
-#                                                bisect: bisect its cars
-# The deepest train gates at 8 cars, or once RZ_TRAIN_DEBOUNCE seconds pass
-# after its last car boarded (its BUILT=, stamped by each build); a state
-# with no BUILT= (built before #4031) gates now.  A train with another train
-# GATING below it skips the debounce and buffers to 8 cars: it takes no
-# second slot until it is full (Aaron, 2026-11-20), so the next train is
-# gated as a whole rather than car by car.  A bisect prefix gates at once:
-# no car boards it.  <command> is `train.sh gate --next` for every train,
-# train 1 included (AGAST #4422: it prefers a remote free slot and falls
-# back to a local gate, plain `gate` here); plain `gate` stays the local-
-# only path.
+#   WAIT train <k> n=<cars> (train <j> is gating: its verdict first)
+#   FAIL train <r> n=<cars> tip=<12> (red): fix forward on its tip, or
+#        eject: train.sh fail <log>
+# The deepest train gates once RZ_TRAIN_DEBOUNCE seconds pass after its last
+# car boarded (its BUILT=, stamped by each build); a state with no BUILT=
+# (built before #4031) gates now.  No car count gates it early: there is no
+# car cap.  One train gate at a time (Aaron, 2026-12-04): a train with a gate
+# still running below it waits for that verdict, gathering every car that
+# comes meanwhile.  A fix forward over a red train gates at once.
+# <command> is `train.sh gate --next` for every train, train 1 included
+# (AGAST #4422: it prefers a remote free slot and falls back to a local gate,
+# plain `gate` here); plain `gate` stays the local-only path.
 cmd_pending() {
-    local q st n built left now cmd
+    local q st n built left now cmd i gating=0
     mapfile -t q < <(queue)
     [[ ${#q[@]} -gt 0 ]] || return 0
     if ! pick_target; then
         if [[ $FAILK -gt 0 ]]; then
-            use_slot "${q[$((FAILK - 1))]}"
-            echo "FAIL train $FAILK n=$(field ITEM "$(state)" | wc -l) (red, nothing below to bisect): train.sh fail $(gate_log)"
+            use_slot "${q[$((FAILK - 1))]}"; st="$(state)"
+            echo "FAIL train $FAILK n=$(field ITEM "$st" | wc -l) tip=$(field TIP "$st" | cut -c1-12) (red): fix forward on its tip, or eject: train.sh fail $(gate_log)"
         fi
         return 0
     fi
+    for ((i = 0; i < TGT - 1; i++)); do
+        use_slot "${q[$i]}"
+        if [[ "$(verdict)" == running ]]; then gating=$((i + 1)); fi
+    done
     use_slot "${q[$((TGT - 1))]}"; st="$(state)"
     now="$(date +%s)"
     n="$(field ITEM "$st" | wc -l)"; built="$(field BUILT "$st")"
-    # A train stacked behind a gating one buffers to MAX before it spends a
-    # second slot (Aaron, 2026-11-20).  Only the first train -- nothing
-    # gating below it -- uses the debounce.
-    local below=0 q2=() i
-    mapfile -t q2 < <(queue)
-    for ((i = 0; i < TGT - 1; i++)); do
-        use_slot "${q2[$i]}"
-        if [[ -n "$(field GATED "$(state)")" || -n "$(field SPEC "$(state)")" ]]; then below=1; break; fi
-    done
-    use_slot "${q[$((TGT - 1))]}"
     cmd="train.sh gate --next"
     if [[ $REASON != deepest ]]; then
         echo "GATE train $TGT n=$n ($REASON): $cmd"
-    elif [[ $n -ge $MAX ]]; then
-        echo "GATE train $TGT n=$n (full): $cmd"
-    elif [[ $below -eq 1 ]]; then
-        echo "WAIT train $TGT n=$n (buffer to $MAX: a train below is gating)"
+    elif [[ $gating -gt 0 ]]; then
+        echo "WAIT train $TGT n=$n (train $gating is gating: its verdict first)"
     elif [[ ! "$built" =~ ^[0-9]+$ ]] || (( (left = built + DEBOUNCE - now) <= 0 )); then
         echo "GATE train $TGT n=$n (no new car for ${DEBOUNCE}s): $cmd"
     else

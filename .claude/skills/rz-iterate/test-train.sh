@@ -363,8 +363,9 @@ train projects/ritz/ritzlib/net.ritz
 log="$(bash "$TR" gate 2>/dev/null)"
 has "$(cat "$log")" "^AFTER=$" "a ritzlib-only train adds no package-test step to its gate"
 
-# 10. Stacked trains (AGAST #3809).  A train holds at most 8 cars; the next
-# train builds on its tail (`build --next`, or overflow) and lands after it.
+# 10. Stacked trains (AGAST #3809).  A train stacks on a gating train's tail
+# (`build --next`) and lands after it.  No car cap (AGAST #6133): every car
+# with no train gate below it rides one train.
 st1() { cat "$(git -C "$T/train" rev-parse --absolute-git-dir)/RZ_TRAIN"; }
 tipof() { sed -nE "s/^TRAIN $1 .*tip=([0-9a-f]{12}).*/\1/p" <<<"$2"; }
 fetch; git -C "$M" checkout -q main; git -C "$M" merge -q --ff-only origin/main
@@ -400,26 +401,28 @@ has "$out" "^MERGED +sb2 " "train 2 lands after train 1"
 [[ "$(git -C "$M" rev-parse --short=12 origin/main)" == "$t2" ]] && ok "main is train 2's tail" || bad "main is train 2's tail"
 out="$(bash "$TR" land 2>&1)"; has "$out" "no train built" "nothing left to land"
 
-# 10b. 10 cars: trains of 8 and 2, the second on the first's tail.
+# 10b. No car cap (AGAST #6133): 10 cars are one train, and one gate on its
+# tip lands all 10.
 fetch; git -C "$M" checkout -q main; b10="$(git -C "$M" rev-parse origin/main)"
 items=(); for i in 0 1 2 3 4 5 6 7 8 9; do items+=("sc$i:$(room "sc$i" "s/c$i" "C$i")"); done
 fetch; git -C "$M" checkout -q main
-out="$(bash "$TR" build "${items[@]}" 2>&1)"
-has "$out" "^TRAIN 1 base=${b10:0:12} .*n=8 gate=needed" "the first 8 cars form train 1"
+out="$(RZ_TRAIN_MAX=8 bash "$TR" build "${items[@]}" 2>&1)"
+has "$out" "^TRAIN 1 base=${b10:0:12} .*n=10 gate=needed" "all 10 cars form train 1 (RZ_TRAIN_MAX is gone)"
+[[ "$(grep -c '^TRAIN' <<<"$out")" == 1 ]] && ok "10 cars build no second train" \
+    || { bad "10 cars build no second train"; echo "$out" | sed 's/^/     | /'; }
 tt1="$(tipof 1 "$out")"
-has "$out" "^TRAIN 2 base=$tt1 .*n=2 gate=needed" "cars 9-10 form train 2 on train 1's tail"
-[[ "$(git -C "$M" rev-list --count "$b10..$tt1")" == 8 ]] && ok "train 1 holds 8 commits" || bad "train 1 holds 8 commits"
-# Deepest first (AGAST #4156): one gate, on train 2's tip, lands all 10.
+[[ "$(git -C "$M" rev-list --count "$b10..$tt1")" == 10 ]] && ok "train 1 holds 10 commits" || bad "train 1 holds 10 commits"
 out="$(bash "$TR" land "$(bash "$TR" gate)" 2>&1)"
-[[ "$(grep -c '^MERGED' <<<"$out")" == 10 ]] && ok "one gate on train 2's tip lands all 10 cars" \
-    || bad "one gate on train 2's tip lands all 10 cars"
-has "$out" "^MERGED +sc9 " "train 2 lands its cars"
+[[ "$(grep -c '^MERGED' <<<"$out")" == 10 ]] && ok "one gate on its tip lands all 10 cars" \
+    || bad "one gate on its tip lands all 10 cars"
+has "$out" "^MERGED +sc9 " "the tenth car lands with the rest"
 
 # 10c. A car rebased onto an unlanded train commit boards, not BAD.
 fetch; git -C "$M" checkout -q main
 d1="$(room sd1 s/d1 D1)"; d2="$(room sd2 s/d2 D2)"; fetch; git -C "$M" checkout -q main
 out="$(bash "$TR" build "sd1:$d1" "sd2:$d2" 2>&1)"; td="$(git -C "$T/train" rev-parse HEAD)"
 e="$(room se s/e E "$td")"; fetch; git -C "$M" checkout -q main
+bash "$TR" gate 1 >/dev/null 2>&1           # a train stacks only on a gated one
 out="$(bash "$TR" build --next "se:$e" 2>&1)"
 has "$out" "^KEPT +se ${e:0:12}" "a car rebased onto the gating train's tail is KEPT"
 has "$out" "^TRAIN 2 .*n=1 gate=needed" "a KEPT car's train still needs a full gate (#4580)"
@@ -737,11 +740,12 @@ grep -q "^hostx bash -l -s -- stop $RZ_TRAIN_NAME" "$T/ssh-log" && ok "a discard
 out="$(bash "$TR" wait "$llog" 2>&1)"; rc=$?
 [[ $rc -ne 0 ]] && has "$out" "discarded" "wait refuses a discarded remote gate" || bad "wait refuses a discarded remote gate (rc=$rc)"
 n1="$(git -C "$T/train" rev-parse HEAD)"
+log1b="$(bash "$TR" gate 1 2>/dev/null)"    # a train stacks only on a gated one
 out="$(bash "$TR" build --next "fb1:$fb1" "fb2:$fb2" 2>&1)"
 has "$out" "^TRAIN 2 base=${n1:0:12} " "N+1 is rebuilt on the new train 1's tail"
 nt2="$(git -C "$T/train-2" rev-parse HEAD)"
 [[ "$nt2" != "$t2" ]] && ok "the rebuilt N+1 has a new tip" || bad "the rebuilt N+1 has a new tip"
-bash "$TR" land "$(bash "$TR" gate 1)" >/dev/null 2>&1
+bash "$TR" land "$log1b" >/dev/null 2>&1
 out="$(bash "$TR" land "$llog" 2>&1)"; has "$out" "another commit" "the old speculative verdict can't land the rebuilt N+1"
 llog="$(bash "$TR" gate --next 2>/dev/null)"; rc=$?
 [[ $rc -eq 0 && "$(specof | cut -d' ' -f1)" == hostx ]] \
@@ -1124,9 +1128,9 @@ out="$(bash "$TR" land "$llog" 2>&1)"
 # 12d. Train 1 gating remotely (a promoted speculative train) and train 2 on
 # another host: train 2's pass stops train 1's remote gate and deletes its ref.
 fetch; git -C "$M" checkout -q main
-two ja s/ja; bash "$TR" build "ja1:$c1" "ja2:$c2" >/dev/null 2>&1; log1="$(bash "$TR" gate)"
+two jz s/jz; bash "$TR" build "jz1:$c1" "jz2:$c2" >/dev/null 2>&1; log1="$(bash "$TR" gate)"
 two jb s/jb; bash "$TR" build --next "jb1:$c1" "jb2:$c2" >/dev/null 2>&1
-tb="$(git -C "$T/train-2" rev-parse HEAD)"
+tb="$(bash "$TR" show | sed -n 's/^TIP=//p' | sed -n 2p)"
 blog="$(bash "$TR" gate --next 2>/dev/null)"; brlog="$(specof | cut -d' ' -f3)"
 bash "$TR" land "$log1" >/dev/null 2>&1          # train jb is train 1 now, gating on hostx
 sed -i '/^EXIT=/d' "$brlog"
@@ -1237,32 +1241,46 @@ out="$(bash "$TR" fail "$(RZ_FAKE_EXIT=1 bash "$TR" gate)" 2>&1)"
 has "$out" "^HELD +mf2 " "a failed lone train holds its cars"
 out="$(bash "$TR" show 2>&1)"; has "$out" "no train built" "and leaves no train"
 
-# 13b2. `gate --next <host> <k>` gates exactly train k there: a red train 1
-# whose fix rides in train 2 is no bad car to bisect out, so the coordinator
-# gates the deepest train past pick_target, and its pass lands both.
+# 13b2. Fix forward, never bisect (AGAST #6133).  A red train with nothing
+# built after its verdict is FAIL: rz asks for a fix on its tip.  A train
+# stacked on it before the verdict holds no fix, so it changes nothing.  The
+# fix's `build --next` keeps the red train (it has a gate) and stacks the fix
+# on its tail: that train is the one to gate, and its pass lands both.
 fetch; git -C "$M" checkout -q main
-two ra s/ra; bash "$TR" build "ra1:$c1" "ra2:$c2" >/dev/null 2>&1
-RZ_FAKE_EXIT=1 bash "$TR" gate >/dev/null 2>&1
-two rb s/rb; bash "$TR" build --next "rb1:$c1" "rb2:$c2" >/dev/null 2>&1; t2="$(tipn 2)"
-out="$(bash "$TR" gate --next 2>&1)"; has "$out" "nothing below it to bisect" "gate --next will not gate past a red train 1"
+two ra s/ra; bash "$TR" build "ra1:$c1" "ra2:$c2" >/dev/null 2>&1; t1="$(tipn 1)"
+l1="$(RZ_FAKE_EXIT=1 bash "$TR" gate 2>/dev/null)"
+eq "$(bash "$TR" pending)" "FAIL train 1 n=2 tip=${t1:0:12} (red): fix forward on its tip, or eject: train.sh fail $l1" \
+    "a red train with nothing after its verdict is FAIL: fix forward on its tip"
+out="$(bash "$TR" gate --next 2>&1)"; rc=$?
+[[ $rc -ne 0 && -z "$(specof)" ]] && has "$out" "fix forward on its tip" "gate --next will not gate a red train again" \
+    || bad "gate --next will not gate a red train again (rc=$rc, spec: $(specof))"
+two rq s/rq; bash "$TR" build --next "rq1:$c1" "rq2:$c2" >/dev/null 2>&1
+st2="$(git -C "$T/train-2" rev-parse --absolute-git-dir)/RZ_TRAIN"
+sed -i "s/^BUILT=.*/BUILT=$(( $(stat -c %Y "$l1") - 5 ))/" "$st2"
+has "$(bash "$TR" pending)" "^FAIL train 1 " "a train stacked before the red verdict holds no fix: still FAIL"
+touch -d "@$(( $(date +%s) - 10 ))" "$l1"
+two rb s/rb; out="$(bash "$TR" build --next "rb1:$c1" "rb2:$c2" 2>&1)"; t2="$(tipn 2)"
+has "$out" "^TRAIN 2 base=${t1:0:12} .*n=4 gate=needed" "the fix stacks on the kept red train, with the cars already stacked there"
+eq "$(bash "$TR" pending)" "GATE train 2 n=4 (fix forward over red train 1): train.sh gate --next" \
+    "a train built after the red verdict is the fix: gate it"
 out="$(bash "$TR" gate --next hostx 3 2>&1)"; rc=$?
 [[ $rc -ne 0 ]] && has "$out" "no train 3" "gate --next <host> <k> refuses a train that is not built" \
     || bad "gate --next <host> <k> refuses a train that is not built (rc=$rc)"
 out="$(bash "$TR" gate --next hostx 0 2>&1)"; rc=$?
 [[ $rc -ne 0 ]] && has "$out" "no train 0" "gate --next <host> <k> refuses train 0" \
     || bad "gate --next <host> <k> refuses train 0 (rc=$rc)"
-l2="$(bash "$TR" gate --next hostx 2 2>"$T/err")"; rc=$?
+l2="$(bash "$TR" gate --next 2>"$T/err")"; rc=$?
 [[ $rc -eq 0 && "$l2" == "$RZ_GATE_DIR/"*"@hostx.log" && "$(specof | cut -d' ' -f1)" == hostx ]] \
-    && ok "gate --next hostx 2 gates train 2 on hostx past the red train 1" \
-    || { bad "gate --next hostx 2 gates train 2 on hostx (rc=$rc, '$l2', spec: $(specof))"; sed 's/^/     | /' "$T/err"; }
-grep -q "SPEC train 2 tip=${t2:0:12} on hostx" "$T/err" && ok "it names train 2 and its tip" \
-    || { bad "it names train 2 and its tip"; sed 's/^/     | /' "$T/err"; }
+    && ok "gate --next gates the fix-forward train on hostx" \
+    || { bad "gate --next gates the fix-forward train on hostx (rc=$rc, '$l2', spec: $(specof))"; sed 's/^/     | /' "$T/err"; }
+grep -q "SPEC train 2 tip=${t2:0:12} on hostx (fix forward over red train 1)" "$T/err" \
+    && ok "it names train 2, its tip and why" || { bad "it names train 2, its tip and why"; sed 's/^/     | /' "$T/err"; }
 bash "$TR" wait "$l2" >/dev/null 2>&1
 out="$(bash "$TR" land "$l2" 2>&1)"
-has "$out" "^MERGED +ra1 " "train 2's pass lands the red train 1's cars"
-has "$out" "^MERGED +rb2 " "and train 2's own"
-[[ "$(git -C "$M" rev-parse origin/main)" == "$t2" ]] && ok "main is train 2's tail" \
-    || bad "main is train 2's tail"
+has "$out" "^MERGED +ra1 " "the fix's pass lands the red train's cars"
+has "$out" "^MERGED +rb2 " "and the fix's own"
+[[ "$(git -C "$M" rev-parse origin/main)" == "$t2" ]] && ok "main is the fix-forward train's tail" \
+    || bad "main is the fix-forward train's tail"
 
 # 13c. pick_train_host: the first host with a free train slot.  This host
 # (RZ_TRAIN_LOCAL, 1 slot) and hostx (2 slots, 1 reserved) are full: hosty.
@@ -1306,8 +1324,8 @@ out="$(bash "$TR" land "$l2" 2>&1)"; has "$out" "^MERGED +phb2 " "a local specul
 ! grep -q "warning" <<<"$out" && ok "with no ref to delete" || { bad "with no ref to delete"; echo "$out" | sed 's/^/     | /'; }
 export RZ_TRAIN_HOSTS=hostx; rm -f "$T/host-hostx.env"
 
-# 13d. pending (the dispatch rule): gate at 8 cars, or after 60 s with no new
-# car; each car (a rebuild) restarts the 60 s.
+# 13d. pending (the dispatch rule): gate after 60 s with no new car; each car
+# (a rebuild) restarts the 60 s.  No car count gates early (AGAST #6133).
 # The slack (50-60 s) is for a loaded host: #4902 saw `58s` at load ~30,
 # where three cars took ~2 s to build.  A window that did not restart
 # prints GATE, not WAIT.
@@ -1321,161 +1339,196 @@ has "$(bash "$TR" pending)" "^GATE train 1 n=2 \(no new car for 60s\): train.sh 
 c3="$(room qa3 s/qa3 X)"; fetch; git -C "$M" checkout -q main
 bash "$TR" build "qa1:$c1" "qa2:$c2" "qa3:$c3" >/dev/null 2>&1
 has "$(bash "$TR" pending)" "^WAIT train 1 n=3 (5[0-9]|60)s$" "another car restarts the window"
-log1="$(bash "$TR" gate)"
+log1="$(bash "$TR" gate)"; sed -i '/^EXIT=/d' "$log1"     # still running
 [[ -z "$(bash "$TR" pending)" ]] && ok "a gating train is not pending" || bad "a gating train is not pending"
-# A train stacked behind a gating one buffers to 8: it takes no second slot
-# for a partly-filled train, so the whole next train is gated at once
-# (Aaron, 2026-11-20).
+# A train stacked behind a gating one waits for its verdict: one train gate
+# at a time (Aaron, 2026-12-04), and no car cap to fill (AGAST #6133).
 c9="$(room qb9 s/qb9 X)"; fetch; git -C "$M" checkout -q main
 bash "$TR" build --next "qb9:$c9" >/dev/null 2>&1
-eq "$(bash "$TR" pending)" "WAIT train 2 n=1 (buffer to 8: a train below is gating)" \
-    "a train behind a gating one buffers to 8 instead of gating"
+eq "$(bash "$TR" pending)" "WAIT train 2 n=1 (train 1 is gating: its verdict first)" \
+    "a train behind a gating one waits for its verdict"
 items=(); for i in 0 1 2 3 4 5 6 7; do items+=("qb$i:$(room "qb$i" "s/qb$i" "Q$i")"); done
 fetch; git -C "$M" checkout -q main
-bash "$TR" build --next "${items[@]}" >/dev/null 2>&1
-has "$(bash "$TR" pending)" "^GATE train 2 n=8 \(full\): train.sh gate --next$" "a train of 8 gates at once"
+out="$(bash "$TR" build --next "${items[@]}" 2>&1)"
+has "$out" "^TRAIN 2 .*n=9 gate=needed" "build --next keeps the replaced train's car: one train of 9"
+eq "$(bash "$TR" pending)" "WAIT train 2 n=9 (train 1 is gating: its verdict first)" \
+    "no car cap: 9 cars still wait for the gate below"
 l2="$(bash "$TR" gate --next 2>/dev/null)"
 [[ -z "$(bash "$TR" pending)" ]] && ok "a speculatively gating train is not pending" || bad "a speculatively gating train is not pending"
 bash "$TR" wait "$l2" >/dev/null 2>&1; bash "$TR" land "$l2" >/dev/null 2>&1
 
-# 14. Deepest train first (AGAST #4156).  Since #4151 a pass of train k lands
-# trains 1..k, so the train to gate is the deepest built one (its tip covers
-# every car below it); a shorter prefix gates only to bisect a red deeper
-# gate.  Trains of 2 cars here (RZ_TRAIN_MAX), so 6 cars are 3 trains.
-export RZ_TRAIN_MAX=2 RZ_TRAIN_DEBOUNCE=0
+# 14. One train, deepest first, fix forward (AGAST #4156, #6133).  A pass of
+# train k lands trains 1..k (#4151), so the train to gate is the deepest
+# built one.  A train stacks only on a train with a gate (`build --next`):
+# every other car rides one train, and a red gate is fixed forward on its
+# tip, never bisected by gating a shorter prefix.
+export RZ_TRAIN_DEBOUNCE=0
 # cars <prefix> <n>: <n> one-file cars on the current main, as build items.
 cars() { local i; items=(); for ((i = 1; i <= $2; i++)); do items+=("$1$i:$(room "$1$i" "s/$1$i" X)"); done; fetch; git -C "$M" checkout -q main; }
 specn() { bash "$TR" show 2>/dev/null | awk -v k="$1" '/^== train /{t=$3} t==k && /^SPEC=/{sub(/^SPEC=/,""); print}'; }
 gatedn() { bash "$TR" show 2>/dev/null | awk -v k="$1" '/^== train /{t=$3} t==k && /^GATED=/{sub(/^GATED=/,""); print}'; }
 shaof() { sed -n 's/^SHA=//p' "$1" 2>/dev/null | head -1; }
+# running <log>: the gate has no verdict yet.
+running() { sed -i '/^EXIT=/d' "$1"; }
+# backdate <log>: its verdict came 10 s ago, before any build that follows.
+backdate() { touch -d "@$(( $(date +%s) - 10 ))" "$1"; }
+# stack <prefix> <k>: <k> trains of two cars each, every train but the last
+# gated here (`gate <j>`, a pass), so each `build --next` keeps it and stacks
+# the next train on its tail.
+stack() {
+    local j; cars "$1" 2; bash "$TR" build "${items[@]}" >/dev/null 2>&1
+    for ((j = 2; j <= $2; j++)); do
+        bash "$TR" gate $((j - 1)) >/dev/null 2>&1
+        cars "$1$j-" 2; bash "$TR" build --next "${items[@]}" >/dev/null 2>&1
+    done
+}
 
-# 14.0. `build --next` keeps every train up to the last one with a SPEC
-# (AGAST #5257): trains 1-3 are held under train 4's gate with no SPEC of
-# their own, and a REAP that arrives then boards as train 5 instead of
-# dropping trains 2-4 (which would kill train 4's running gate).
+# 14.0. `build --next` keeps every train up to the last one with a gate
+# (AGAST #5257): train 1 gates here and train 2 on hostx, and a REAP that
+# arrives then boards as train 3 instead of dropping train 2 (which would
+# kill its running gate).
 fetch; git -C "$M" checkout -q main
-cars kz 8; bash "$TR" build "${items[@]}" >/dev/null 2>&1
-eq "$(ntrains)" 4 "eight cars build four trains"
-t4="$(tipn 4)"
-eq "$(gating)" 0 "no train gates before gate --next"
-l4="$(bash "$TR" gate --next 2>/dev/null)"
-eq "$(gating)" 1 "train 4 gates with one SPEC"
-eq "$(specof | cut -d' ' -f1)" hostx "train 4's SPEC is on hostx"
+cars kz 2; bash "$TR" build "${items[@]}" >/dev/null 2>&1
+l1="$(bash "$TR" gate)"; running "$l1"
+cars ky 2; bash "$TR" build --next "${items[@]}" >/dev/null 2>&1; t2="$(tipn 2)"
+l2="$(bash "$TR" gate --next 2>/dev/null)"
+eq "$(specn 2 | cut -d' ' -f1)" hostx "train 2 gates on hostx while train 1 gates here"
 sk9="$(room kz9 s/kz9 X)"; fetch; git -C "$M" checkout -q main
 out="$(bash "$TR" build --next "kz9:$sk9" 2>&1)"
-has "$out" "^TRAIN 5 base=${t4:0:12} " "build --next keeps 1-4 and stacks the REAP as train 5"
-eq "$(ntrains)" 5 "all five trains are kept"
-[[ "$(specof | cut -d' ' -f1)" == hostx && "$(tipn 4)" == "$t4" ]] \
-    && ok "train 4's SPEC and tip are intact" || bad "train 4's SPEC and tip are intact"
-bash "$TR" wait "$l4" >/dev/null 2>&1
-out="$(bash "$TR" land "$l4" 2>&1)"; has "$out" "^MERGED +kz8 " "train 4's pass lands the four trains below it"
+has "$out" "^TRAIN 3 base=${t2:0:12} " "build --next keeps trains 1-2 and stacks the REAP as train 3"
+eq "$(ntrains)" 3 "all three trains are kept"
+[[ "$(specn 2 | cut -d' ' -f1)" == hostx && "$(tipn 2)" == "$t2" && "$(gatedn 1)" == "$l1" ]] \
+    && ok "trains 1 and 2 keep their gates and tips" || bad "trains 1 and 2 keep their gates and tips"
+bash "$TR" wait "$l2" >/dev/null 2>&1
+out="$(bash "$TR" land "$l2" 2>&1)"; has "$out" "^MERGED +kz2 " "train 2's pass lands train 1 under it"
 gland >/dev/null 2>&1
 
-# 14a. Three trains built, none gating: pending names train 3 only, and plain
-# `gate` gates train 3's tip here (a local SPEC, so wait/land/fail know it),
-# against main, train 1's base.
+# 14.0b. No gate below: `build --next` folds every car into one train, the
+# replaced train's cars first, even when they are not named again.
+fetch; git -C "$M" checkout -q main
+cars ka 2; bash "$TR" build "${items[@]}" >/dev/null 2>&1
+cars kb 1; out="$(bash "$TR" build --next "${items[@]}" 2>&1)"
+has "$out" "^TRAIN 1 .*n=3 gate=needed" "no train has a gate: the new car joins train 1"
+[[ "$(grep -c '^TRAIN' <<<"$out")" == 1 ]] && ok "no train stacks on a train with no gate" \
+    || { bad "no train stacks on a train with no gate"; echo "$out" | sed 's/^/     | /'; }
+order="$(sed -nE 's/^(APPLIED|KEPT) +([a-z0-9]+) .*/\2/p' <<<"$out" | paste -sd' ')"
+eq "$order" "ka1 ka2 kb1" "the replaced train's cars ride first, in their order"
+out="$(bash "$TR" build --next "kb1:" 2>&1)"; rc=$?
+[[ $rc -ne 0 ]] && has "$out" "bad item 'kb1:'" "a malformed item naming a carried car still dies" \
+    || bad "a malformed item naming a carried car still dies (rc=$rc)"
+gland >/dev/null 2>&1
+
+# 14a. Plain `gate` gates the deepest train here (a local SPEC, so wait/land/
+# fail know it), against main, train 1's base; a train behind a gating one
+# waits for its verdict.
 fetch; git -C "$M" checkout -q main; m0="$(git -C "$M" rev-parse origin/main)"
-cars ua 6; out="$(bash "$TR" build "${items[@]}" 2>&1)"
-has "$out" "^TRAIN 3 .*n=2 gate=needed" "six cars build three trains of two"
-t3="$(tipn 3)"
-out="$(bash "$TR" pending)"
-eq "$out" "GATE train 3 n=2 (full): train.sh gate --next" "pending names only the deepest train"
-log3="$(bash "$TR" gate 2>/dev/null)"; rc=$?
-[[ $rc -eq 0 && "$(shaof "$log3")" == "$t3" ]] && ok "plain gate gates the deepest train's tip" \
-    || bad "plain gate gates the deepest train's tip (rc=$rc, sha $(shaof "$log3"))"
-eq "$(specn 3)" "localbox - $log3 $log3" "a local gate of train 3 is recorded as a local SPEC"
-[[ -z "$(gatedn 1)$(specn 1)$(specn 2)" ]] && ok "trains 1 and 2 are not gated" || bad "trains 1 and 2 are not gated"
-has "$(cat "$log3")" "^GBASE=$m0$" "train 3's gate diffs against main, train 1's base"
-sed -i '/^EXIT=/d' "$log3"                       # still running
+cars ua 2; bash "$TR" build "${items[@]}" >/dev/null 2>&1
+l1="$(bash "$TR" gate)"; running "$l1"
+cars ub 2; bash "$TR" build --next "${items[@]}" >/dev/null 2>&1; t2="$(tipn 2)"
+eq "$(bash "$TR" pending)" "WAIT train 2 n=2 (train 1 is gating: its verdict first)" "the deepest train waits on the gate below"
+log2="$(bash "$TR" gate 2>/dev/null)"; rc=$?
+[[ $rc -eq 0 && "$(shaof "$log2")" == "$t2" ]] && ok "plain gate gates the deepest train's tip" \
+    || bad "plain gate gates the deepest train's tip (rc=$rc, sha $(shaof "$log2"))"
+eq "$(specn 2)" "localbox - $log2 $log2" "a local gate of train 2 is recorded as a local SPEC"
+has "$(cat "$log2")" "^GBASE=$m0$" "train 2's gate diffs against main, train 1's base"
+running "$log2"
 eq "$(bash "$TR" pending)" "" "nothing is pending while the deepest train gates"
 out="$(bash "$TR" gate 2>&1)"; rc=$?
-[[ $rc -ne 0 ]] && has "$out" "train 3 is already gating.*train.sh wait" "gate refuses while the deepest train gates" \
+[[ $rc -ne 0 ]] && has "$out" "train 2 is already gating.*train.sh wait" "gate refuses while the deepest train gates" \
     || bad "gate refuses while the deepest train gates (rc=$rc)"
-out="$(bash "$TR" gate 3 2>&1)"; rc=$?
-[[ $rc -ne 0 ]] && has "$out" "train 3 is already gating on localbox: train.sh wait $log3" "gate 3 refuses a train gating here" \
-    || bad "gate 3 refuses a train gating here (rc=$rc)"
+out="$(bash "$TR" gate 2 2>&1)"; rc=$?
+[[ $rc -ne 0 ]] && has "$out" "train 2 is already gating on localbox: train.sh wait $log2" "gate 2 refuses a train gating here" \
+    || bad "gate 2 refuses a train gating here (rc=$rc)"
 out="$(bash "$TR" gate --next 2>&1)"; rc=$?
-[[ $rc -ne 0 && -z "$(specn 2)" ]] && has "$out" "already gating" "gate --next gates no shorter prefix while the deepest gates" \
+[[ $rc -ne 0 && -z "$(specn 1)" ]] && has "$out" "already gating" "gate --next gates no shorter prefix while the deepest gates" \
     || bad "gate --next gates no shorter prefix while the deepest gates (rc=$rc)"
-echo EXIT=0 >> "$log3"
-out="$(bash "$TR" wait "$log3" 2>&1)"; rc=$?
-[[ $rc -eq 0 ]] && ok "wait on the local gate of train 3" || bad "wait on the local gate of train 3 (rc=$rc)"
-out="$(bash "$TR" land "$log3" 2>&1)"
-[[ "$(grep -c '^MERGED' <<<"$out")" == 6 && "$(git -C "$M" rev-parse origin/main)" == "$t3" ]] \
-    && ok "train 3's pass lands all six cars" || { bad "train 3's pass lands all six cars"; echo "$out" | sed 's/^/     | /'; }
+echo EXIT=0 >> "$log2"
+out="$(bash "$TR" wait "$log2" 2>&1)"; rc=$?
+[[ $rc -eq 0 ]] && ok "wait on the local gate of train 2" || bad "wait on the local gate of train 2 (rc=$rc)"
+out="$(bash "$TR" land "$log2" 2>&1)"
+[[ "$(grep -c '^MERGED' <<<"$out")" == 4 && "$(git -C "$M" rev-parse origin/main)" == "$t2" ]] \
+    && ok "train 2's pass lands all four cars" || { bad "train 2's pass lands all four cars"; echo "$out" | sed 's/^/     | /'; }
 
 # 14b. gate --next (a remote slot frees) also takes the deepest train.
 fetch; git -C "$M" checkout -q main
-cars ub 6; bash "$TR" build "${items[@]}" >/dev/null 2>&1; t3="$(tipn 3)"
-l3="$(bash "$TR" gate --next 2>/dev/null)"
-[[ "$(specn 3 | cut -d' ' -f1)" == hostx && -z "$(specn 2)" && "$(oref "${t3:0:12}")" == "$t3" ]] \
+cars uc 2; bash "$TR" build "${items[@]}" >/dev/null 2>&1
+l1="$(bash "$TR" gate)"; running "$l1"
+cars ud 2; bash "$TR" build --next "${items[@]}" >/dev/null 2>&1; t2="$(tipn 2)"
+l2="$(bash "$TR" gate --next 2>/dev/null)"
+[[ "$(specn 2 | cut -d' ' -f1)" == hostx && -z "$(specn 1)" && "$(oref "${t2:0:12}")" == "$t2" ]] \
     && ok "gate --next gates the deepest train on the free host" \
-    || bad "gate --next gates the deepest train on the free host (2: '$(specn 2)', 3: '$(specn 3)')"
-bash "$TR" wait "$l3" >/dev/null 2>&1
-out="$(bash "$TR" land "$l3" 2>&1)"; has "$out" "^MERGED +ub1 " "its pass lands train 1 too"
+    || bad "gate --next gates the deepest train on the free host (1: '$(specn 1)', 2: '$(specn 2)')"
+bash "$TR" wait "$l2" >/dev/null 2>&1
+out="$(bash "$TR" land "$l2" 2>&1)"; has "$out" "^MERGED +uc1 " "its pass lands train 1 too"
 
-# 14c. A KEPT-only deepest train covers the train below it: it is the one
-# to gate (and, since #4580, needs a gate itself).
+# 14c. A car on train 1's tail with no gate below joins train 1, KEPT (and,
+# since #4580, the train still needs a gate).
 fetch; git -C "$M" checkout -q main
-two uc s/uc; bash "$TR" build "uc1:$c1" "uc2:$c2" >/dev/null 2>&1
-k1="$(room uc3 s/uc3 X "$(tipn 1)")"; fetch; git -C "$M" checkout -q main
-out="$(bash "$TR" build --next "uc3:$k1" 2>&1)"
-has "$out" "^TRAIN 2 .*n=1 gate=needed" "a car on train 1's tail is a KEPT train 2 that needs a gate"
-eq "$(bash "$TR" pending)" "GATE train 2 n=1 (no new car for 0s): train.sh gate --next" \
-    "the KEPT deepest train over a needed one is the one to gate"
+two ue s/ue; bash "$TR" build "ue1:$c1" "ue2:$c2" >/dev/null 2>&1
+k1="$(room ue3 s/ue3 X "$(tipn 1)")"; fetch; git -C "$M" checkout -q main
+out="$(bash "$TR" build --next "ue3:$k1" 2>&1)"
+has "$out" "^KEPT +ue3 ${k1:0:12}" "a car on train 1's tail is KEPT"
+has "$out" "^TRAIN 1 .*n=3 gate=needed" "in train 1, which needs a gate"
+eq "$(bash "$TR" pending)" "GATE train 1 n=3 (no new car for 0s): train.sh gate --next" "the one train is the one to gate"
 log="$(bash "$TR" gate 2>/dev/null)"
-[[ "$(shaof "$log")" == "$(tipn 2)" ]] && ok "gate gates it" || bad "gate gates it"
-out="$(bash "$TR" land "$log" 2>&1)"; has "$out" "^MERGED +uc3 " "and its pass lands both"
+[[ "$(shaof "$log")" == "$k1" ]] && ok "gate gates the KEPT car's tip" || bad "gate gates the KEPT car's tip"
+out="$(bash "$TR" land "$log" 2>&1)"; has "$out" "^MERGED +ue3 " "and its pass lands all three"
 
-# 14d. Bisect a red deeper gate with shorter prefixes: 4 trains, train 4 red
-# -> gate train 2 (half); it passes and lands -> the red train is train 2 ->
-# gate train 1; it is red with nothing below -> fail it.
+# 14d. A red deepest gate is fixed forward, never bisected: train 1 still
+# gating, train 2 red -> FAIL train 2, and no shorter prefix gates.  The fix,
+# a car on train 2's tip, stacks as train 3; it gates, and its pass lands
+# every car.
 fetch; git -C "$M" checkout -q main
-cars ud 8; bash "$TR" build "${items[@]}" >/dev/null 2>&1
-t2="$(tipn 2)"
-log4="$(RZ_FAKE_EXIT=1 bash "$TR" gate 2>/dev/null)"
-eq "$(bash "$TR" pending)" "GATE train 2 n=2 (bisect red train 4): train.sh gate --next" \
-    "a red train 4 bisects: gate train 2"
-log2="$(bash "$TR" gate --next 2>/dev/null)"
-[[ "$(specn 2 | cut -d' ' -f1)" == hostx ]] && ok "gate --next gates the bisect prefix" \
-    || bad "gate --next gates the bisect prefix (2: '$(specn 2)')"
-eq "$(bash "$TR" pending)" "" "nothing more is pending while the bisect prefix gates"
-bash "$TR" wait "$log2" >/dev/null 2>&1
-out="$(bash "$TR" land "$log2" 2>&1)"
-[[ "$(git -C "$M" rev-parse origin/main)" == "$t2" ]] && ok "the green prefix lands" || bad "the green prefix lands"
-eq "$(bash "$TR" pending)" "GATE train 1 n=2 (bisect red train 2): train.sh gate --next" \
-    "the red train is now train 2: gate train 1"
-log1="$(RZ_FAKE_EXIT=1 bash "$TR" gate 2>/dev/null)"
-[[ -n "$(gatedn 1)" && -z "$(specn 1)" ]] && ok "plain gate gates train 1 as before (GATED=)" \
-    || bad "plain gate gates train 1 as before (GATED=)"
-eq "$(bash "$TR" pending)" "FAIL train 1 n=2 (red, nothing below to bisect): train.sh fail $log1" \
-    "a red train 1 is failed, not bisected further"
+cars yf 2; bash "$TR" build "${items[@]}" >/dev/null 2>&1
+l1="$(bash "$TR" gate)"; running "$l1"
+cars yg 2; bash "$TR" build --next "${items[@]}" >/dev/null 2>&1; t2="$(tipn 2)"
+l2="$(RZ_FAKE_EXIT=1 bash "$TR" gate --next 2>/dev/null)"; bash "$TR" wait "$l2" >/dev/null 2>&1
+eq "$(bash "$TR" pending)" "FAIL train 2 n=2 tip=${t2:0:12} (red): fix forward on its tip, or eject: train.sh fail $l2" \
+    "a red deepest train is FAIL, never a bisect prefix"
 out="$(bash "$TR" gate 2>&1)"; rc=$?
-[[ $rc -ne 0 ]] && has "$out" "train.sh fail" "plain gate refuses a red train with nothing to bisect" \
-    || bad "plain gate refuses a red train with nothing to bisect (rc=$rc)"
-out="$(bash "$TR" fail "$log1" 2>&1)"
-has "$out" "^HELD +ud5 " "fail holds the culprit train's cars"
-has "$out" "^TRAIN 1 .*n=2 gate=needed" "the train above it is restacked on main"
-eq "$(bash "$TR" pending)" "GATE train 1 n=2 (full): train.sh gate --next" "the restacked train gates"
-bash "$TR" land "$(bash "$TR" gate)" >/dev/null 2>&1
+[[ $rc -ne 0 ]] && has "$out" "fix forward on its tip" "plain gate refuses a red deepest train" \
+    || bad "plain gate refuses a red deepest train (rc=$rc)"
+out="$(bash "$TR" gate --next 2>&1)"; rc=$?
+[[ $rc -ne 0 && -z "$(specn 1)" ]] && ok "gate --next gates no shorter prefix under a red train" \
+    || bad "gate --next gates no shorter prefix under a red train (rc=$rc, 1: '$(specn 1)')"
+backdate "$l2"
+fx="$(room ygfix s/ygfix FIX "$t2")"; fetch; git -C "$M" checkout -q main
+out="$(bash "$TR" build --next "ygfix:$fx" 2>&1)"
+has "$out" "^KEPT +ygfix ${fx:0:12}" "the fix on the red tip is KEPT"
+has "$out" "^TRAIN 3 base=${t2:0:12} .*n=1 gate=needed" "and stacks on the kept red train"
+eq "$(bash "$TR" pending)" "GATE train 3 n=1 (fix forward over red train 2): train.sh gate --next" \
+    "the fix-forward train gates at once"
+l3="$(bash "$TR" gate --next 2>/dev/null)"; bash "$TR" wait "$l3" >/dev/null 2>&1
+out="$(bash "$TR" land "$l3" 2>&1)"
+[[ "$(grep -c '^MERGED' <<<"$out")" == 5 && "$(git -C "$M" rev-parse origin/main)" == "$fx" ]] \
+    && ok "the fix's pass lands every car, the red train's too" \
+    || { bad "the fix's pass lands every car, the red train's too"; echo "$out" | sed 's/^/     | /'; }
 
-# 14e. A green train below the red one: bisect only above it; train 3 red
-# over a green train 2 (not landed yet) is failed, not bisected.
+# 14e. A fix-forward train that goes red is the deepest red: FAIL on its own
+# tip.  `fail` ejects it, and the red train below is FAIL again.
 fetch; git -C "$M" checkout -q main
-cars ue 6; bash "$TR" build "${items[@]}" >/dev/null 2>&1
-l3="$(RZ_FAKE_EXIT=1 bash "$TR" gate 2>/dev/null)"
-eq "$(bash "$TR" pending)" "GATE train 1 n=2 (bisect red train 3): train.sh gate --next" "a red train 3 bisects: gate train 1"
-bash "$TR" gate 2 >/dev/null 2>&1
-eq "$(bash "$TR" pending)" "FAIL train 3 n=2 (red, nothing below to bisect): train.sh fail $l3" \
-    "a red train over a green one is failed"
+two uh s/uh; bash "$TR" build "uh1:$c1" "uh2:$c2" >/dev/null 2>&1; t1="$(tipn 1)"
+l1="$(RZ_FAKE_EXIT=1 bash "$TR" gate 2>/dev/null)"; backdate "$l1"
+fx="$(room uhfix s/uhfix FIX "$t1")"; fetch; git -C "$M" checkout -q main
+bash "$TR" build --next "uhfix:$fx" >/dev/null 2>&1
+l2="$(RZ_FAKE_EXIT=1 bash "$TR" gate --next 2>/dev/null)"; bash "$TR" wait "$l2" >/dev/null 2>&1
+has "$(bash "$TR" pending)" "^FAIL train 2 n=1 tip=${fx:0:12} \(red\)" "a red fix is FAIL on its own tip"
+out="$(bash "$TR" fail "$l2" 2>&1)"; has "$out" "^HELD +uhfix " "fail ejects the red fix"
+has "$(bash "$TR" pending)" "^FAIL train 1 n=2 tip=${t1:0:12} \(red\)" "the red train below is FAIL again"
+out="$(bash "$TR" fail "$l1" 2>&1)"; has "$out" "^HELD +uh1 " "and fail ejects it"
+has "$(bash "$TR" show 2>&1)" "no train built" "leaving no train"
 
-# 14f. gate <k> gates train k here, whatever the rule says.
+# 14f. gate <k> gates train k here, whatever the rule says: a red train 1
+# re-gates (a flake).
+fetch; git -C "$M" checkout -q main
+two ui s/ui; bash "$TR" build "ui1:$c1" "ui2:$c2" >/dev/null 2>&1
+RZ_FAKE_EXIT=1 bash "$TR" gate >/dev/null 2>&1
+has "$(bash "$TR" pending)" "^FAIL train 1 " "the red train is FAIL"
 l1="$(bash "$TR" gate 1 2>/dev/null)"
-[[ "$(shaof "$l1")" == "$(tipn 1)" && "$(gatedn 1)" == "$l1" ]] && ok "gate 1 gates train 1 here" || bad "gate 1 gates train 1 here"
+[[ "$(shaof "$l1")" == "$(tipn 1)" && "$(gatedn 1 | tail -1)" == "$l1" ]] && ok "gate 1 gates train 1 here" || bad "gate 1 gates train 1 here"
 out="$(bash "$TR" gate 9 2>&1)"; rc=$?
 [[ $rc -ne 0 ]] && has "$out" "no train 9" "gate <k> refuses a train that isn't built" || bad "gate <k> refuses a train that isn't built (rc=$rc)"
-bash "$TR" land "$(specn 2 | cut -d' ' -f3)" >/dev/null 2>&1
-bash "$TR" fail "$l3" >/dev/null 2>&1
+out="$(bash "$TR" land "$l1" 2>&1)"; has "$out" "^MERGED +ui2 " "the re-gated train lands"
 
 # 14g. Trains that need no gate are never pending; a gate log for another
 # SHA than the tip is no verdict of this train (it gates again, not FAIL).
@@ -1493,7 +1546,7 @@ out="$(bash "$TR" gate 2>&1)"; rc=$?
 two ug s/ug; bash "$TR" build "ug1:$c1" "ug2:$c2" >/dev/null 2>&1
 l1="$(RZ_FAKE_EXIT=1 bash "$TR" gate 2>/dev/null)"
 sed -i "s/^SHA=.*/SHA=$(git -C "$M" rev-parse origin/main)/" "$l1"
-eq "$(bash "$TR" pending)" "GATE train 1 n=2 (full): train.sh gate --next" "a red log for another SHA is no verdict: the train gates again"
+eq "$(bash "$TR" pending)" "GATE train 1 n=2 (no new car for 0s): train.sh gate --next" "a red log for another SHA is no verdict: the train gates again"
 bash "$TR" land "$(bash "$TR" gate)" >/dev/null 2>&1
 
 # 15. A malformed build item changes nothing (AGAST #4337).  `build --next
@@ -1517,9 +1570,8 @@ same() {
     [[ "$after" == "$1" ]] && ok "$2" || { bad "$2"; diff <(echo "$1") <(echo "$after") | sed 's/^/     | /'; }
 }
 fetch; git -C "$M" checkout -q main
-cars va 6; bash "$TR" build "${items[@]}" >/dev/null 2>&1
 # Train 1 gates here, trains 2 and 3 as local SPECs: build --next keeps all 3.
-bash "$TR" gate 1 >/dev/null 2>&1; bash "$TR" gate 2 >/dev/null 2>&1; l3="$(bash "$TR" gate 3 2>/dev/null)"
+stack va 3; l3="$(bash "$TR" gate 3 2>/dev/null)"
 [[ -n "$(gatedn 1)" && -n "$(specn 2)" && -n "$(specn 3)" ]] && ok "three trains gating" || bad "three trains gating"
 c7="$(room va7 s/va7 X)"; fetch; git -C "$M" checkout -q main
 before="$(snap)"
@@ -1545,10 +1597,10 @@ eq "$(bash "$TR" show 2>/dev/null | grep -c '^== train')" 3 "a build that dies p
     && ok "their gates are untouched" || bad "their gates are untouched"
 out="$(bash "$TR" land "$l3" 2>&1)"
 [[ "$(grep -c '^MERGED' <<<"$out")" == 6 ]] && ok "the kept trains still land" || { bad "the kept trains still land"; echo "$out" | sed 's/^/     | /'; }
-# Dying part-way after trains 2 and 3 (not gating) were replaced: the queue
-# is train 1 alone, not a list naming slots with no state.
+# Dying part-way after train 2 (not gating) was replaced: the queue is train
+# 1 alone, not a list naming slots with no state.
 fetch; git -C "$M" checkout -q main
-cars vb 6; bash "$TR" build "${items[@]}" >/dev/null 2>&1; l1="$(bash "$TR" gate 1 2>/dev/null)"
+stack vb 2; l1="$(gatedn 1)"
 c7="$(room vb7 s/vb7 X)"; fetch; git -C "$M" checkout -q main
 t1="$(snap | sed -n '/^--- .*\/train /,/^---/p')"
 lock="$(git -C "$T/train-2" rev-parse --absolute-git-dir)/index.lock"; : > "$lock"
@@ -1577,7 +1629,7 @@ exec /bin/rm "$@"
 STUB
 chmod +x "$T/bin/rm"
 fetch; git -C "$M" checkout -q main
-cars wc 6; bash "$TR" build "${items[@]}" >/dev/null 2>&1
+stack wc 3
 eq "$(bash "$TR" show 2>/dev/null | grep -c '^== train')" 3 "three trains built"
 l3="$(bash "$TR" gate 3 2>/dev/null)"
 q="$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)/RZ_TRAINS"
@@ -1616,6 +1668,8 @@ tip1="$(tipn 1)"
     || bad "build publishes a train's tail (train 1, never gated)"
 
 # 17b. A room based on that tail boards as KEPT: the new-room base rule.
+# Train 1 gates first, so the room's car stacks as train 2 on its tail.
+bash "$TR" gate 1 >/dev/null 2>&1
 tr="$(room ta_room s/ta_room X "$tip1")"; fetch; git -C "$M" checkout -q main
 out="$(bash "$TR" build --next "ta_room:$tr" 2>&1)"
 has "$out" "^KEPT +ta_room ${tr:0:12}" "a room based on the deepest tail boards as KEPT"
@@ -1690,7 +1744,7 @@ out="$(bash "$TR" land "$log6" 2>&1)"
 # remote room alike) to that tail, SKIPs a room mid-gate with the reason, and
 # prints exactly one rebase message for a room that must move.  It moves
 # nothing itself: no branch, no worktree.
-export RZ_TRAIN_MAX=8 RZ_TRAIN_DEBOUNCE=0
+export RZ_TRAIN_DEBOUNCE=0
 # 17f left its seventh train in flight: the build succeeds and it is the gate
 # that refuses past the depth.  Drop it so these tests start from no train.
 lg7="$(RZ_FAKE_EXIT=1 bash "$TR" gate 2>/dev/null)" || true
@@ -1709,8 +1763,9 @@ t1="$(tipn 1)"; p1="${t1:0:12}"
     && ok "tail names the built train's published tip" || bad "tail names the built train's published tip"
 eq "$(bash "$TR" tail)" "$p1 rz-train/$p1" "tail prints '<tip12> rz-train/<tip12>'"
 
-# 18c. Two trains: the deepest is the tail.
+# 18c. Two trains (train 2 stacked on a gated train 1): the deepest is the tail.
 zb="$(room zb s/zb ZB)"; fetch; git -C "$M" checkout -q main
+bash "$TR" gate 1 >/dev/null 2>&1
 bash "$TR" build --next "zb:$zb" >/dev/null 2>&1
 t2="$(tipn 2)"; p2="${t2:0:12}"
 eq "$(tail1)" "$p2" "tail is the deepest of two trains"
@@ -1721,7 +1776,8 @@ eq "$(tail1)" "$p1" "tail falls back past a train whose tail ref was discarded"
 git -C "$M" push -q origin --delete "refs/heads/rz-train/$p1"
 eq "$(bash "$TR" tail)" "" "tail prints nothing when every tail ref is gone"
 # Restore the two trains (same cars on the same tail give the same tips).
-bash "$TR" build "za:$za" >/dev/null 2>&1; bash "$TR" build --next "zb:$zb" >/dev/null 2>&1
+bash "$TR" build "za:$za" >/dev/null 2>&1; bash "$TR" gate 1 >/dev/null 2>&1
+bash "$TR" build --next "zb:$zb" >/dev/null 2>&1
 eq "$(tail1)" "$p2" "a rebuilt train republishes its tail"
 
 # 18e. A failed train names the tail a room based on it must leave (AGAST
@@ -1760,7 +1816,7 @@ has "$out" "^ROOM zunk base=. tail=$p1 unknown$" "an unknown base is listed as u
 ! grep -q '^REBASE zunk' <<<"$out" && ok "an unknown base gets no rebase message" || bad "an unknown base gets no rebase message"
 
 # 18h. No train built: main is the reference (a room on main is on-tail).
-gland >/dev/null 2>&1   # train 1's car is KEPT; it still gates (#4580)
+bash "$TR" land "$(gatedn 1 | tail -1)" >/dev/null 2>&1   # train 1's KEPT car passed its gate (#4580)
 eq "$(bash "$TR" tail)" "" "tail prints nothing once the trains land"
 main="$(git -C "$M" rev-parse origin/main)"; m12="${main:0:12}"
 older="$(git -C "$M" rev-parse origin/main~1)"; o12="${older:0:12}"
@@ -1862,6 +1918,7 @@ ty="$(tipn 1)"
 rx2="$(room rx s/rx RX "$ty")"; fetch; git -C "$M" checkout -q main
 [[ "$rx2" != "$rx" && "$(git -C "$M" rev-parse "$rx2^")" == "$ty" ]] \
     && ok "setup: rx's rebased commit sits on train 1's tail" || bad "setup: rx's rebased commit sits on train 1's tail"
+bash "$TR" gate 1 >/dev/null 2>&1           # a train stacks only on a gated one
 out="$(bash "$TR" build --next "rx:$rx" 2>&1)"
 has "$out" "^APPLIED +rx ${rx:0:12} as " "a cleanly rebased, ungated car boards on its original REAP as APPLIED"
 ! grep -q "^KEPT +rx\|^BAD +rx" <<<"$out" && ok "the rebased car is neither KEPT nor BAD" \
@@ -1905,7 +1962,7 @@ has "$out" "^MERGED +ry " "the room's log lands train 1 too"
 has "$out" "^MERGED +rz7 ${rz7:0:12} as ${rz7:0:12}" "the room's log lands its own train"
 rm -f "$RES"
 
-unset RZ_TRAIN_DEBOUNCE; export RZ_TRAIN_MAX=8
+unset RZ_TRAIN_DEBOUNCE
 
 # 21. A host whose venv misses a pin of the train tip's requirements.lock is
 # a skipped host, not a red train (AGAST #4583).  hostx's venv has rzfake-b
@@ -2012,6 +2069,7 @@ eq "$(bash "$TR" show | sed -n 's/^PRECHECK=//p' | tail -1)" "$tp 1" "the red ve
 
 # 22c. No <k>: the train `pending` would gate (pick_target): the deepest.
 q1="$(room pc3 s/pc3 P3 "$tp")"; fetch; git -C "$M" checkout -q main
+bash "$TR" gate 1 >/dev/null 2>&1           # a train stacks only on a gated one
 bash "$TR" build --next "pc3:$q1" >/dev/null 2>&1
 tp2="$(tipn 2)"
 out="$(bash "$TR" precheck 2>&1)"
@@ -2068,11 +2126,30 @@ eq "$(cat "$heldfile" 2>/dev/null)" "rz-train/${tipx:0:12} $tipx" "hold-tail rec
 bash "$TR" hold-tail "$tipx" >/dev/null 2>&1
 eq "$(wc -l < "$heldfile")" 1 "hold-tail is idempotent: no duplicate line"
 
+# 23a2. A held tail survives every train that drops its ref (AGAST #6133:
+# on 2026-12-10 `fail` deleted rz-train/4e7d0c5f3c27, published with
+# `hold-tail`).  The held car rebuilt alone on the same main is the same
+# commit, so the rebuilt train's tail ref is the held one: its red remote
+# gate's `fail` (the SPEC's ref and the tail) and a build replacing the
+# train must both leave it on origin and in RZ_HELD_TAILS.
+bash "$TR" build "wa1:$sx1" >/dev/null 2>&1
+eq "$(tipn 1)" "$tipx" "the held car rebuilt alone is the held tail again"
+lx="$(RZ_FAKE_EXIT=1 bash "$TR" gate --next hostx 2>/dev/null)"; bash "$TR" wait "$lx" >/dev/null 2>&1
+eq "$(specn 1 | cut -d' ' -f2)" "rz-train/${tipx:0:12}" "its remote gate's ref is the held tail"
+out="$(bash "$TR" fail "$lx" 2>&1)"
+has "$out" "^HELD +wa1 " "the rebuilt train fails again"
+[[ "$(oref "${tipx:0:12}")" == "$tipx" ]] && ok "fail leaves a held tail on origin" \
+    || { bad "fail leaves a held tail on origin"; echo "$out" | sed 's/^/     | /'; }
+eq "$(cat "$heldfile" 2>/dev/null)" "rz-train/${tipx:0:12} $tipx" "and in RZ_HELD_TAILS"
+bash "$TR" build "wa1:$sx1" >/dev/null 2>&1
+
 # 23b. prune-refs never touches a live train's tail, held or not.
 fetch; git -C "$M" checkout -q main
 sx2="$(room wa2 s/wa2 Y)"; fetch; git -C "$M" checkout -q main
 bash "$TR" build "wa2:$sx2" >/dev/null 2>&1
 tipx2="$(tipn 1)"
+[[ "$(oref "${tipx:0:12}")" == "$tipx" ]] && ok "a build replacing the held tail's train leaves its ref" \
+    || bad "a build replacing the held tail's train leaves its ref"
 out="$(bash "$TR" prune-refs --dry-run 2>&1)"
 ! grep -q "rz-train/${tipx2:0:12}" <<<"$out" && ok "prune-refs spares a live train's tail" \
     || { bad "prune-refs spares a live train's tail"; echo "$out" | sed 's/^/     | /'; }
@@ -2190,43 +2267,43 @@ out="$(bash "$TR" discard local 2>&1)"; rc=$?
 # 24e. The train re-gates and lands as usual.
 outl="$(gland 2>&1)"; has "$outl" "^MERGED +xa1 " "the cancelled train re-gates and lands"
 
-# 25. Compiler cars ride their own trains (AGAST #5903): a car whose commit
-# moves ritz1's build closure (tools/compiler_closure.py) boards after every
-# other car of the build, starting a train of its own, so the cars that
-# leave the compiler alone land on a gate that may skip the compiler steps.
+# 25. No kind split (AGAST #6133, was #5903's own compiler train): compiler
+# cars (a commit that moves ritz1's build closure, tools/compiler_closure.py)
+# and the rest ride one train in queue order, and a train holding any
+# compiler car is a compiler train: its gate runs the compiler steps.
 fetch; git -C "$M" checkout -q main
 u1="$(room cu1 s/cu1 X)"; k1="$(room ck1 projects/ritz/ritz0/x.py X)"
 u2="$(room cu2 s/cu2 X)"; k2="$(room ck2 projects/ritz/runtime/r.ll X)"
 fetch; git -C "$M" checkout -q main
 out="$(bash "$TR" build "cu1:$u1" "ck1:$k1" "cu2:$u2" "ck2:$k2" 2>&1)"
 order="$(sed -nE 's/^(APPLIED|KEPT) +([a-z0-9]+) .*/\2/p' <<<"$out" | paste -sd' ')"
-eq "$order" "cu1 cu2 ck1 ck2" "the cars that leave the closure alone board first"
-has "$out" "^TRAIN 1 .*n=2 gate=needed$" "they form train 1, with no compiler car"
-has "$out" "^TRAIN 2 .*n=2 gate=needed compiler$" "the compiler cars form train 2 on its tail, marked compiler"
+eq "$order" "cu1 ck1 cu2 ck2" "every car boards in queue order, compiler or not"
+has "$out" "^TRAIN 1 .*n=4 gate=needed compiler$" "one train of all four, marked compiler"
+[[ "$(grep -c '^TRAIN' <<<"$out")" == 1 ]] && ok "a compiler car starts no train of its own" \
+    || { bad "a compiler car starts no train of its own"; echo "$out" | sed 's/^/     | /'; }
 has "$(bash "$TR" show 2>&1)" "^KIND=compiler$" "the train's state names its kind"
 out="$(bash "$TR" build "ck1:$k1" "cu1:$u1" 2>&1)"
-has "$out" "^TRAIN 1 .*n=1 gate=needed$" "a lone userland car is train 1"
-has "$out" "^TRAIN 2 .*n=1 gate=needed compiler$" "and a lone compiler car train 2"
+has "$out" "^TRAIN 1 .*n=2 gate=needed compiler$" "a compiler car first still makes one compiler train"
 out="$(RZ_GATE_COMPILER=1 bash "$TR" build "cu1:$u1" "cu2:$u2" 2>&1)"
-has "$out" "^TRAIN 1 .*n=2 gate=needed compiler$" "RZ_GATE_COMPILER=1 makes every car a compiler car: one train"
+has "$out" "^TRAIN 1 .*n=2 gate=needed compiler$" "RZ_GATE_COMPILER=1 makes every car a compiler car"
 out="$(bash "$TR" build "cu1:$u1" "cu2:$u2" 2>&1)"
-[[ "$(grep -c '^TRAIN' <<<"$out")" == 1 ]] && ok "no compiler car: one train, as before" \
-    || bad "no compiler car: one train, as before"
+has "$out" "^TRAIN 1 .*n=2 gate=needed$" "no compiler car: one plain train"
+! grep -q '^KIND=' <<<"$(bash "$TR" show 2>&1)" && ok "a plain train's state names no kind" \
+    || bad "a plain train's state names no kind"
 
-# 26. A car rebased onto a compiler car rides that compiler train: boarded in
-# the userland train, ahead of the compiler car, its commit's parent would
-# not be there yet and it would be BAD.  cu3 sits on train 2's tail, whose
-# commits are cu4's and ck3's picks (matched by patch, not by SHA).
+# 26. A car rebased onto a compiler car boards after it, in queue order, on
+# the same train.  cu3 sits on the train's tail, whose commits are cu4's and
+# ck3's picks (matched by patch, not by SHA).
 fetch; git -C "$M" checkout -q main
 u4="$(room cu4 s/cu4 X)"; k3="$(room ck3 projects/ritz/ritz0/y.py X)"
 fetch; git -C "$M" checkout -q main
 out="$(bash "$TR" build "cu4:$u4" "ck3:$k3" 2>&1)"
-t2="$(tipof 2 "$out")"
-u3="$(room cu3 s/cu3 X "$t2")"; fetch; git -C "$M" checkout -q main
+t1="$(tipof 1 "$out")"
+u3="$(room cu3 s/cu3 X "$t1")"; fetch; git -C "$M" checkout -q main
 out="$(bash "$TR" build "cu4:$u4" "ck3:$k3" "cu3:$u3" 2>&1)"
 order="$(sed -nE 's/^(APPLIED|KEPT) +([a-z0-9]+) .*/\2/p' <<<"$out" | paste -sd' ')"
 eq "$order" "cu4 ck3 cu3" "a car on a compiler car boards after it"
-has "$out" "^TRAIN 2 .*n=2 gate=needed compiler$" "and rides its compiler train"
+has "$out" "^TRAIN 1 .*n=3 gate=needed compiler$" "on the one compiler train"
 [[ -z "$(grep '^BAD' <<<"$out")" ]] && ok "no car is BAD" || { bad "no car is BAD"; sed 's/^/     | /' <<<"$out"; }
 
 echo;[[ $fails -eq 0 ]] && echo "all passed" || { echo "$fails failed"; exit 1; }

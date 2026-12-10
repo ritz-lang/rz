@@ -39,16 +39,18 @@ Aaron shouldn't have to repeat any of these.
    (no new spawns) only while Aaron asks for it.
 3. **Rooms smoke-check, trains gate.** A room runs only its smoke plan
    (`smoke-plan.sh run`); no full gates, hand-run boot scripts or stress
-   loops. One full gate runs per train, on its tip, **one train gate at a
-   time fleet-wide**, always the deepest train.
+   loops. **One train**: every queued car stacks on it, with no car cap and
+   no compiler/non-compiler split (Aaron, 2026-12-09). One full gate runs
+   on its tip, **one train gate at a time fleet-wide**, always the deepest
+   train; cars that arrive meanwhile gather on the train behind it.
 4. **Rooms don't chase the train.** A room starts on the deepest train tail,
    rebases once just before its REAP, and is never sent a rebase because
    `main` or a train moved. `rz` stacks its car. Only a `CONFLICT`, a `BAD`
    or a red gate that names its car sends a room back.
-5. **A red train is fixed in the train**: name the culprit, hold the
-   train, the culprit's room commits a fix on the red tail, and everything
-   boards together. Innocent cars never go back. Bisect only when no
-   culprit can be named.
+5. **A red train is fixed forward**: name the culprit, its room commits a
+   fix on the red tip, and the fix boards on the end of the train. Never
+   gate a shorter prefix to bisect. Innocent cars never go back; eject a
+   car only when no fix can come (`trains.md` step 6).
 6. **Finish work; don't breed tickets** (`/agast`, "Filing").
 7. **Hands off what isn't ours.** Rooms that aren't `ritz-task-*`, `adele`'s
    and other agents' rooms, Aaron's hosts and anything he has held back. No
