@@ -2429,6 +2429,33 @@ fn path_norm_example() -> i64
 
 ---
 
+### path
+
+**Module**: `ritzlib.path`
+
+Paths as owned Strings, over `path_norm`, and the process's working
+directory. Every failure is an `Errno`.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `path_resolve` | `fn(cwd: StrView, path: StrView) -> Result<String, Errno>` | `path` against `cwd`, normal and absolute; no syscall |
+| `path_absolute` | `fn(path: StrView) -> Result<String, Errno>` | `path` against the working directory |
+| `current_dir` | `fn() -> Result<String, Errno>` | the working directory, absolute, without a NUL |
+
+```ritz
+import ritzlib.errno
+import ritzlib.path
+import ritzlib.result
+import ritzlib.string
+
+fn current_dir_example() -> i64
+    match current_dir()
+        Ok(dir) => dir.len()    # "/home/user" is 10
+        Err(_) => -1
+```
+
+---
+
 ### fmt.digits
 
 **Module**: `ritzlib.fmt.digits` (core)

@@ -1,0 +1,162 @@
+# The --model names: each alias's id, a full id passed through, an unknown
+# name refused naming the four, and what an OAuth request must carry.
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.guest { messages_http }
+import lib.model { CLAUDE_CODE_SYSTEM, DEFAULT_MODEL, USER_AGENT, model_id }
+import lib.repl { launch_from }
+import lib.session { Session, session_new }
+
+# The id `name` resolves to. Fails the calling test when it is refused.
+[[test_helper]]
+fn id_of(name: StrView) -> StrView
+    match model_id(name)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "the name resolves"
+            ""
+
+[[test]]
+fn test_model_id_maps_each_alias_to_a_served_id() -> i32
+    assert id_of("opus").eq("claude-opus-5-5"), "opus"
+    assert id_of("sonnet").eq("claude-sonnet-5-5"), "sonnet"
+    assert id_of("fable").eq("claude-fable-5-2"), "fable"
+    assert id_of("haiku").eq("claude-haiku-5-5"), "haiku"
+    0
+
+[[test]]
+fn test_model_id_passes_a_full_id_through() -> i32
+    assert id_of("claude-haiku-4-5-20251001").eq("claude-haiku-4-5-20251001"), "a dated id"
+    assert id_of("claude-opus-4-8").eq("claude-opus-4-8"), "an older id"
+    0
+
+[[test]]
+fn test_model_id_refuses_an_unknown_name_naming_the_aliases() -> i32
+    match model_id("gpt")
+        Ok(_) =>
+            assert false, "gpt is not a model"
+        Err(e) =>
+            let msg: String = e.describe()
+            assert msg.as_view().contains("gpt"), "the refused name"
+            assert msg.as_view().contains("opus"), "names opus"
+            assert msg.as_view().contains("sonnet"), "names sonnet"
+            assert msg.as_view().contains("fable"), "names fable"
+            assert msg.as_view().contains("haiku"), "names haiku"
+    assert model_id("").is_err(), "an empty name"
+    assert model_id("Opus").is_err(), "aliases are lower case"
+    assert model_id("claude-").is_err(), "the prefix alone is no id"
+    0
+
+# The model a command line launches with; empty on a usage error.
+fn launched_model(args: Span<StrView>) -> String
+    match launch_from(args)
+        Ok(launch) => launch.model
+        Err(_) => string_new()
+
+[[test]]
+fn test_launch_resolves_the_model_alias() -> i32
+    let args: [3]StrView = ["steven", "--model", "opus"]
+    assert launched_model(@args).eq("claude-opus-5-5"), "--model opus sends the opus id"
+    let full: [3]StrView = ["steven", "--model", "claude-opus-4-8"]
+    assert launched_model(@full).eq("claude-opus-4-8"), "a full id is sent as given"
+    let none: [1]StrView = ["steven"]
+    assert launched_model(@none).eq(DEFAULT_MODEL), "no --model is the default"
+    0
+
+[[test]]
+fn test_launch_refuses_an_unknown_model() -> i32
+    let args: [3]StrView = ["steven", "--model", "big"]
+    match launch_from(@args)
+        Ok(_) =>
+            assert false, "--model big is a usage error"
+        Err(e) =>
+            let msg: String = e.describe()
+            assert msg.as_view().contains("big"), "names the bad value"
+            assert msg.as_view().contains("opus, sonnet, fable, haiku"), "names the four aliases"
+    0
+
+[[test]]
+fn test_launch_refuses_a_flag_without_its_value() -> i32
+    let args: [2]StrView = ["steven", "--model"]
+    match launch_from(@args)
+        Ok(_) =>
+            assert false, "a trailing --model is a usage error"
+        Err(e) =>
+            let msg: String = e.describe()
+            assert msg.as_view().contains("--model"), "names the flag"
+    let zero: [3]StrView = ["steven", "--max-tokens", "0"]
+    assert launch_from(@zero).is_err(), "--max-tokens 0"
+    0
+
+[[test]]
+fn test_launch_refuses_a_prompt_with_a_script() -> i32
+    let args: [4]StrView = ["steven", "--scripted", "replies.json", "hello"]
+    match launch_from(@args)
+        Ok(_) =>
+            assert false, "a prompt with --scripted is a usage error"
+        Err(e) =>
+            let msg: String = e.describe()
+            assert msg.as_view().contains("--scripted"), "names the conflict"
+    0
+
+# The patch number of the claude-cli 2.1 version a User-Agent value claims.
+fn cli_version(agent: StrView) -> Option<i64>
+    let prefix: StrView = "claude-cli/2.1."
+    if not agent.starts_with(prefix)
+        return None
+    let rest: StrView = agent.skip(prefix.len())
+    rest.take(rest.find_byte(' ')).parse_i64()
+
+# The API refuses an OAuth request for claude-fable-5-2 from a Claude Code
+# older than 2.1.290 and for claude-opus-5-5 older than 2.1.280
+# (invalid_request_error, claude_code_version_too_old).
+const NEWEST_MINIMUM_PATCH: i64 = 290
+
+[[test]]
+fn test_requests_claim_a_cli_new_enough_for_every_alias() -> i32
+    match cli_version(USER_AGENT)
+        Some(patch) =>
+            assert patch >= NEWEST_MINIMUM_PATCH, "claude-cli 2.1.290 or newer"
+        None =>
+            assert false, "the User-Agent names a claude-cli 2.1 version"
+    let wire: String = messages_http("bearer", "{}")
+    var line: String = string_from("User-Agent: ")
+    line.push_str(USER_AGENT)
+    assert wire.as_view().contains(line.as_view()), "the Harland request sends it"
+    let betas: StrView = "anthropic-beta: claude-code-20250219,oauth-2025-04-20"
+    assert wire.as_view().contains(betas), "the oauth betas"
+    0
+
+# The text of block `i` of the request's system array; empty when absent.
+fn system_block(root: @Json, i: i64) -> StrView
+    match root.get_field("system")
+        Some(blocks) =>
+            match blocks.get_index(i)
+                Some(block) =>
+                    match block.get_field("text")
+                        Some(text) => text.get_string().unwrap_or("")
+                        None => ""
+                None => ""
+        None => ""
+
+# Anthropic answers an OAuth request whose system is a plain string, or whose
+# first system block is anything but the Claude Code line, with a 429.
+[[test]]
+fn test_request_system_opens_with_the_claude_code_block() -> i32
+    var session: Session = session_new("claude-opus-5-5", 16, 1)
+    session.set_system("You are Steven.")
+    session.push_user("hi")
+    let body: String = session.request_json()
+    match json_parse(body.as_view())
+        Ok(root) =>
+            assert system_block(@root, 0).eq(CLAUDE_CODE_SYSTEM), "the identity block first"
+            assert system_block(@root, 1).eq("You are Steven."), "the session's prompt second"
+            assert system_block(@root, 2).is_empty(), "nothing else"
+        Err(_) =>
+            assert false, "the request is json"
+    0

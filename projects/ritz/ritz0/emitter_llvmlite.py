@@ -2526,6 +2526,26 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             self.const_strviews = {}
         self.const_strviews[name] = gvar
 
+    @staticmethod
+    def _names_strview(ty: rast.Type) -> bool:
+        """Is `ty` written `StrView`?"""
+        return isinstance(ty, rast.NamedType) and ty.name == "StrView" and not ty.args
+
+    def _alias_const_strviews(self, aliases: List[rast.ConstDef]) -> None:
+        """`const B: StrView = A`: B reads A's global.  A may be declared
+        later or be such a const itself; a name that is no StrView const is
+        refused as any other non-constant initialiser is."""
+        pending = list(aliases)
+        while pending:
+            known = getattr(self, 'const_strviews', {})
+            ready = [item for item in pending if item.value.name in known]
+            if not ready:
+                item = pending[0]
+                raise EmitError(f"const '{item.name}' {_GLOBAL_NON_CONSTANT}", item.value.span)
+            for item in ready:
+                known[item.name] = known[item.value.name]
+                pending.remove(item)
+
     # Module counter for unique naming
     _module_counter = 0
 
@@ -2846,6 +2866,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Third pass: collect constants, module-level vars, and extern declarations
         const_arrays = []
         const_exprs = []
+        strview_aliases = []
         global_vars = []
         for item in module.items:
             if isinstance(item, rast.VarDef) and item.is_let:
@@ -2883,6 +2904,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 elif isinstance(item.value, rast.StringLit):
                     # String constant - emit as global StrView
                     self._emit_const_strview(item.name, item.value.value)
+                elif isinstance(item.value, rast.Ident) and self._names_strview(item.type):
+                    # `const B: StrView = A` (§4.3): A may come later.
+                    strview_aliases.append(item)
                 elif isinstance(ty, ir.BaseStructType):
                     # LARB R60 / R75: `const C: P = P { ... }`, `const E: Color =
                     # Color.Blue`: read-only data, lowered once every scalar
@@ -2898,6 +2922,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             elif isinstance(item, rast.ExternFn):
                 self._declare_extern(item)
         self._fold_scalar_consts(const_exprs)
+        self._alias_const_strviews(strview_aliases)
         # After every scalar const is folded, so `var g: i32 = MAX` reads
         # MAX's value even when MAX is declared later or derived (#3702),
         # and before the globals, which may name any const (LARB R60).

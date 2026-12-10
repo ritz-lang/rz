@@ -1,10 +1,11 @@
 # The turn loop against a scripted transport: no socket, the real tools.
-import ritzlib.fs { mkdir, path_join, read_file, remove_dir_all, symlink, write_file }
+import ritzlib.fs { chdir, mkdir, path_join, read_file, remove_dir_all, symlink, write_file }
 import ritzlib.json { Json, json_parse }
-import ritzlib.string { String }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
 
+import lib.account { workspace_of }
 import lib.fixture { FIXTURE_REPLY, Fixture, fixture_new, run_recorded }
 import lib.session { LoopError, Session, run_user_turn, session_new }
 import lib.scripted { Scripted, scripted_new }
@@ -398,4 +399,78 @@ fn test_turn_read_does_not_follow_a_symlink_out_of_the_workspace() -> i32
             assert not result_content(@root, "s1").contains("OUTSIDE_SECRET"), "the outside text stays out"
         Err(_) =>
             assert false, "the follow-up request is json"
+    0
+
+# A read reply for `path`, as tool_use `id`.
+fn read_reply(id: StrView, path: StrView) -> String
+    var out: String = string_from("{\"content\":[{\"type\":\"tool_use\",\"id\":\"")
+    out.push_str(id)
+    out.push_str("\",\"name\":\"read\",\"input\":{\"path\":\"")
+    out.push_str(path)
+    out.push_str("\"}}],\"stop_reason\":\"tool_use\"}")
+    out
+
+# Whether reading `path` from a session rooted at the default workspace (the
+# cwd) is refused, and the outside text stays out of the follow-up request.
+[[test_helper]]
+fn refused_from_cwd(path: StrView) -> bool
+    let root: String = match workspace_of(None)
+        Ok(dir) => dir
+        Err(_) =>
+            assert false, "the cwd resolves"
+            return false
+    var session: Session = session_new("test-model", 32, 4)
+    session.add_read()
+    session.set_root(root.as_view())
+    var transport: Scripted = scripted_new()
+    let reply: String = read_reply("e1", path)
+    transport.push_reply(reply.as_view())
+    transport.push_reply(AFTER_LINK)
+    match run_user_turn(@&session, @&transport, "read outside")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a refused read does not abort the turn"
+            return false
+    match json_parse(transport.request(1))
+        Ok(root_json) =>
+            let leaked: bool = result_content(@root_json, "e1").contains("OUTSIDE_SECRET")
+            result_failed(@root_json, "e1") and not leaked
+        Err(_) => false
+
+# With no $STEVEN_WORKSPACE the cwd is the root, and the escape checks hold.
+[[test]]
+fn test_turn_rooted_at_the_cwd_refuses_paths_outside_it() -> i32
+    let outside: String = sandbox_path("steven", "cwdout")
+    let dir: String = sandbox_path("steven", "cwd")
+    match mkdir(outside.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the outside directory is creatable"
+            return 1
+    defer remove_dir_all(outside.as_view())
+    match mkdir(dir.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the workspace is creatable"
+            return 1
+    defer remove_dir_all(dir.as_view())
+    let secret: String = path_join(outside.as_view(), "secret.txt")
+    match write_file(secret.as_view(), "OUTSIDE_SECRET")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the outside file is writable"
+            return 1
+    let link: String = path_join(dir.as_view(), "out")
+    match symlink(outside.as_view(), link.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the link is creatable"
+            return 1
+    assert chdir(dir.as_view()).is_ok(), "chdir into the workspace"
+    var up: String = string_from("../")
+    up.push_str(outside.as_view().skip(outside.as_view().rfind("/") + 1))
+    up.push_str("/secret.txt")
+    assert refused_from_cwd(up.as_view()), "a .. path"
+    assert refused_from_cwd(secret.as_view()), "an absolute path"
+    assert refused_from_cwd("out/secret.txt"), "a symlink out"
     0

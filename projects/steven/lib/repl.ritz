@@ -7,18 +7,17 @@
 
 import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.termsession { InputEnd, Key, KeyReader, key_reader, term_enter_raw }
 import ritzlib.tty { is_terminal }
 
+import lib.model { DEFAULT_MODEL, ModelError, model_id }
 import lib.screen { Screen, push_scalar, screen_new }
 import lib.session { Session, run_user_turn_traced }
 import lib.transport { Transport }
-
-# The model a live session uses when `--model` is absent.
-pub const DEFAULT_MODEL: StrView = "claude-haiku-4-5-20251001"
 
 # A one-shot prompt stays short. An interactive turn has room for a small
 # program and the tool calls that write it.
@@ -26,7 +25,7 @@ pub const ONE_SHOT_TOKENS: i64 = 32
 pub const INTERACTIVE_TOKENS: i64 = 8192
 pub const INTERACTIVE_ITERS: i64 = 32
 
-pub const USAGE: StrView = "usage: steven --fixture [prompt]\n       steven [--model NAME] [--max-tokens N] [PROMPT]\n       steven [--model NAME] [--max-tokens N] --scripted FILE\n"
+pub const USAGE: StrView = "usage: steven --fixture [prompt]\n       steven [--model NAME] [--max-tokens N] [PROMPT]\n       steven [--model NAME] [--max-tokens N] --scripted FILE\nNAME is opus, sonnet, fable, haiku (the default) or a full claude-... id.\nThe workspace is $STEVEN_WORKSPACE, or the current directory when it is unset.\n"
 
 const STDIN_FD: i32 = 0
 const STDOUT_FD: i32 = 1
@@ -34,17 +33,39 @@ const STDOUT_FD: i32 = 1
 # What the command line asked for. An empty prompt with no fixture is the
 # interactive session.
 pub struct Launch
-    model: String
+    model: String               # the model id, aliases already resolved
     max_tokens: i64
     tokens_set: bool
     prompt: String
     scripted: String
     fixture: bool
     help: bool
-    bad: bool
 
-# `args` includes the program name at index 0.
-pub fn launch_from(args: Span<StrView>) -> Launch
+# Why a command line was refused. Each names the argument at fault.
+pub enum UsageError
+    MissingValue(StrView)       # the flag the line ends on
+    BadTokens(StrView)          # the --max-tokens value, not a positive integer
+    BadModel(ModelError)
+    PromptWithScript            # a prompt and --scripted together
+
+impl UsageError
+    # The refusal as one line.
+    pub fn describe(self: UsageError) -> String
+        match self
+            MissingValue(flag) =>
+                var out: String = string_new()
+                format_into(@&out, "{flag} needs a value")
+                out
+            BadTokens(text) =>
+                var out: String = string_new()
+                format_into(@&out, "--max-tokens wants a positive integer, not '{text}'")
+                out
+            BadModel(why) => why.describe()
+            PromptWithScript => string_from("a prompt and --scripted cannot be used together")
+
+# The launch `args` asks for; `args` includes the program name at index 0.
+# The views in an Err borrow `args`.
+pub fn launch_from(args: Span<StrView>) -> Result<Launch, UsageError>
     var launch: Launch = Launch {
         model: string_from(DEFAULT_MODEL),
         max_tokens: ONE_SHOT_TOKENS,
@@ -53,7 +74,6 @@ pub fn launch_from(args: Span<StrView>) -> Launch
         scripted: string_new(),
         fixture: false,
         help: false,
-        bad: false,
     }
     var i: i64 = 1
     while i < args.len
@@ -63,38 +83,38 @@ pub fn launch_from(args: Span<StrView>) -> Launch
         else if arg.eq("--help")
             launch.help = true
         else if arg.eq("--model")
+            let name: StrView = value_after(args, i)?
             i += 1
-            if i >= args.len
-                launch.bad = true
-                return launch
-            launch.model = string_from(args[i])
+            match model_id(name)
+                Ok(id) => launch.model = string_from(id)
+                Err(why) => return Err(UsageError.BadModel(why))
         else if arg.eq("--max-tokens")
+            let text: StrView = value_after(args, i)?
             i += 1
-            if i >= args.len
-                launch.bad = true
-                return launch
-            match args[i].parse_i64()
+            match text.parse_i64()
                 Some(n) =>
                     if n < 1
-                        launch.bad = true
-                        return launch
+                        return Err(UsageError.BadTokens(text))
                     launch.max_tokens = n
                     launch.tokens_set = true
-                None =>
-                    launch.bad = true
-                    return launch
+                None => return Err(UsageError.BadTokens(text))
         else if arg.eq("--scripted")
+            launch.scripted = string_from(value_after(args, i)?)
             i += 1
-            if i >= args.len
-                launch.bad = true
-                return launch
-            launch.scripted = string_from(args[i])
         else
             if not launch.prompt.is_empty()
                 launch.prompt.push(' ')
             launch.prompt.push_str(arg)
         i += 1
-    launch
+    if not launch.prompt.is_empty() and not launch.scripted.is_empty()
+        return Err(UsageError.PromptWithScript)
+    Ok(launch)
+
+# The argument after the flag at `i`.
+fn value_after(args: Span<StrView>, i: i64) -> Result<StrView, UsageError>
+    if i + 1 >= args.len
+        return Err(UsageError.MissingValue(args[i]))
+    Ok(args[i + 1])
 
 # The token budget for an interactive session: 8192 unless `--max-tokens` set one.
 pub fn interactive_tokens(launch: @Launch) -> i64
@@ -162,7 +182,7 @@ fn interactive_system(workspace: StrView, config: StrView) -> String
     out.push_str(config)
     out.push_str(". Skill files packaged there can be read by a path relative to that directory, for example skills/ritz/syntax.md, when the file is not in the workspace.\n")
     out.push_str("A turn that starts with /name already includes that skill's instructions here. Finish a turn by answering in plain text once the tools have done the work.\n")
-    out.push_str("On this machine the Ritz workspace tool is /bin/rz when that file exists, and otherwise rz on PATH. A project is a directory with ritz.toml and source files. Create it inside the workspace with argv [\"/bin/rz\",\"new\",\"NAME\"] or [\"rz\",\"new\",\"NAME\"] and omit cwd. Build it with argv [\"/bin/rz\",\"build\"] or [\"rz\",\"build\"] and cwd set to that project directory, then run the binary it prints. Never pass --all, and do not write a workspace rz.toml. Source files are Ritz, with indentation, StrView, print and match. Do not put the project under /home.\n")
+    out.push_str("On this machine the Ritz workspace tool is /bin/rz when that file exists, and otherwise rz on PATH. A project is a directory with ritz.toml and source files. Create it inside the workspace with argv [\"/bin/rz\",\"new\",\"NAME\"] or [\"rz\",\"new\",\"NAME\"] and omit cwd. Build it with argv [\"/bin/rz\",\"build\"] or [\"rz\",\"build\"] and cwd set to that project directory, then run the binary it prints. Never pass --all, and do not write a workspace rz.toml. Source files are Ritz, with indentation, StrView, print and match.\n")
     out
 
 fn pipe_loop<T: Transport>(screen: @&Screen, session: @&Session, transport: @&T) -> i32
