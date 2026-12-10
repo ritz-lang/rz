@@ -1,0 +1,369 @@
+# Recorded Docker Hub pulls. Large transcripts are cached by sha256.
+# A miss downloads once; a hit reads the cache and does not dial.
+
+import ritzlib.fs { list_dir, path_exists, path_join, read_file, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hex { hex_encode }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import http.client { Client, client_new }
+import http.message { Request }
+import http.stream { Stream, StreamError }
+
+import lib.error { PullError }
+import lib.pull { Exchange, Reply, DEFAULT_ROOT, PullOutcome, http_exchange, pull }
+import lib.store { blob_path, repositories_path }
+
+import test.support.transcripts { transcript }
+
+const READ_LIMIT: i64 = 4096
+
+const ACCEPT_CATALOG: StrView = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+
+const TOKEN_THEN_REGISTRY: StrView = "registry-1.docker.io\nauth.docker.io\nregistry-1.docker.io\n"
+
+# A transcript played back through one HTTP client, so a response the client
+# buffered is still there for the next request. `hosts` is one name per line,
+# in call order.
+struct Replay
+    client: Client<CannedStream>
+    hosts: String
+
+struct CannedStream
+    input: Vec<u8>
+    pos: i64
+    written: Vec<u8>
+
+impl Stream for CannedStream
+    fn read(self: @&CannedStream, buf: [u8]) -> Result<i64, StreamError>
+        let left: i64 = self.input.len - self.pos
+        if left <= 0
+            return Ok(0)
+        let room: i64 = if buf.len < left then buf.len else left
+        let n: i64 = if READ_LIMIT < room then READ_LIMIT else room
+        var i: i64 = 0
+        while i < n
+            buf[i] = self.input[self.pos + i]
+            i += 1
+        self.pos += n
+        Ok(n)
+
+    fn write_all(self: @&CannedStream, data: [u8]) -> Result<(), StreamError>
+        if not self.written.push_span(data)
+            return Err(StreamError.Closed)
+        Ok(())
+
+impl Exchange for Replay
+    fn call(self: @&Replay, host: StrView, req: @Request) -> Result<Reply, PullError>
+        self.hosts.push_str(host)
+        self.hosts.push('\n')
+        http_exchange(@&self.client, req)
+
+# An exchange that records whether a pull tried to send. A bad reference
+# returns before any request.
+struct Quiet
+    called: bool
+
+impl Exchange for Quiet
+    fn call(self: @&Quiet, host: StrView, req: @Request) -> Result<Reply, PullError>
+        self.called = true
+        var why: String = string_from("no request is sent to ")
+        why.push_str(host)
+        why.push(' ')
+        let wire: String = req.serialize()
+        why.push_str(wire.as_view().take(24))
+        Err(PullError.Transport(why))
+
+[[test]]
+fn test_default_root_is_var_lib_lx() -> i32
+    assert DEFAULT_ROOT.eq("/var/lib/lx"), "/var/lib/lx"
+    0
+
+[[test]]
+fn test_pull_refuses_a_bad_reference() -> i32
+    var quiet: Quiet = Quiet { called: false }
+    refused(@&quiet, "", "bad reference ``")
+    refused(@&quiet, "alpine", "bad reference `alpine`")
+    refused(@&quiet, "alpine:", "bad reference `alpine:`")
+    refused(@&quiet, "alpine:3.20/extra", "bad reference `alpine:3.20/extra`")
+    assert not quiet.called, "a bad reference sends nothing"
+    0
+
+[[test]]
+fn test_pull_alpine_takes_a_token_then_stores() -> i32
+    let root: String = sandbox_path("oci", "alpine")
+    defer forget(root.as_view())
+    let bytes: String = transcript("alpine-3.20")
+    var replay: Replay = replay_of(bytes.as_view())
+    match pull(@&replay, "alpine:3.20", root.as_view())
+        Ok(outcome) =>
+            check_store(@outcome, root.as_view(), "library/alpine", "3.20")
+            let sent: StrView = written(@replay)
+            let head: StrView = first_head(sent)
+            assert not head.contains("Authorization"), "the first manifest is anonymous"
+            assert head.contains("User-Agent: oci-pull"), "the client names itself"
+            assert head.contains(ACCEPT_CATALOG), "the first accept lists the catalog types"
+            assert sent.contains("/v2/library/alpine/manifests/3.20"), "the tag manifest"
+            assert sent.contains("/token?service=registry.docker.io&scope=repository%3Alibrary%2Falpine%3Apull"), "the token query"
+            let token: String = bearer_of(bytes.as_view())
+            var auth: String = string_from("Authorization: Bearer ")
+            auth.push_string(@token)
+            assert sent.contains(auth.as_view()), "the retry sends the token"
+            assert sent.find("Authorization: Bearer ") < sent.find("/manifests/sha256:"), "the child manifest follows the token"
+            assert sent.contains("Accept: application/octet-stream"), "blobs are fetched as bytes"
+            assert cdn_drops_authorization(sent), "a redirect to another host drops the token"
+            assert replay.hosts.as_view().starts_with(TOKEN_THEN_REGISTRY), "registry, then the token host, then the registry"
+        Err(e) =>
+            let said: String = e.describe()
+            assert said.as_view().eq("alpine:3.20 is stored"), "alpine:3.20 is stored"
+    0
+
+[[test]]
+fn test_pull_oci_index_fetches_the_amd64_manifest() -> i32
+    stored_child("alpine-index", "ociindex", "alpine:3.20", "library/alpine", "3.20")
+    0
+
+[[test]]
+fn test_pull_docker_list_fetches_the_amd64_manifest() -> i32
+    stored_child("alpine-list", "ocilist", "alpine:3.20", "library/alpine", "3.20")
+    0
+
+[[test]]
+fn test_pull_single_manifest_skips_the_child() -> i32
+    let root: String = sandbox_path("oci", "ocisingle")
+    defer forget(root.as_view())
+    let bytes: String = transcript("alpine-single")
+    var replay: Replay = replay_of(bytes.as_view())
+    match pull(@&replay, "alpine:3.20", root.as_view())
+        Ok(outcome) =>
+            check_store(@outcome, root.as_view(), "library/alpine", "3.20")
+            let sent: StrView = written(@replay)
+            assert sent.find("/manifests/sha256:") >= sent.len, "a single manifest is already the image"
+            assert sent.find("/blobs/sha256:") < sent.len, "the config and the layer are fetched"
+        Err(e) =>
+            let said: String = e.describe()
+            assert said.as_view().eq("the single manifest is stored"), "the single manifest is stored"
+    0
+
+[[test]]
+fn test_pull_nginx_stores_the_alpine_tag() -> i32
+    let root: String = sandbox_path("oci", "nginx")
+    defer forget(root.as_view())
+    let bytes: String = transcript("nginx-alpine")
+    var replay: Replay = replay_of(bytes.as_view())
+    match pull(@&replay, "nginx:alpine", root.as_view())
+        Ok(outcome) =>
+            check_store(@outcome, root.as_view(), "library/nginx", "alpine")
+            let sent: StrView = written(@replay)
+            assert sent.contains("/token?service=registry.docker.io&scope=repository%3Alibrary%2Fnginx%3Apull"), "the nginx token scope"
+            assert sent.find("/manifests/sha256:") < sent.len, "nginx is an index"
+            assert replay.hosts.as_view().starts_with(TOKEN_THEN_REGISTRY), "nginx takes a token first"
+        Err(e) =>
+            let said: String = e.describe()
+            assert said.as_view().eq("nginx:alpine is stored"), "nginx:alpine is stored"
+    0
+
+[[test]]
+fn test_pull_digest_mismatch_deletes_the_blob() -> i32
+    let root: String = sandbox_path("oci", "baddigest")
+    defer forget(root.as_view())
+    let bytes: String = fixture("alpine-bad-digest.http")
+    let side: String = fixture("alpine-bad-digest.digest")
+    let digest: StrView = side.as_view().trim()
+    var replay: Replay = replay_of(bytes.as_view())
+    match pull(@&replay, "alpine:3.20", root.as_view())
+        Ok(_) =>
+            assert false, "a flipped layer byte is a digest mismatch"
+        Err(e) =>
+            let said: String = e.describe()
+            var want: String = string_from("digest mismatch ")
+            want.push_str(digest)
+            assert said.as_view().eq(want.as_view()), "digest mismatch names the layer"
+            match e
+                DigestMismatch(_) => pass
+                BadReference | BadAuth | Unauthorized | NoAmd64 | BadManifest | BadDigest | UnexpectedStatus | TooLarge | Store | Transport =>
+                    assert false, "the error is DigestMismatch"
+            match blob_path(root.as_view(), digest)
+                Ok(path) =>
+                    assert not path_exists(path.as_view()), "the mismatched blob is deleted"
+                Err(_) =>
+                    assert false, "the layer digest is sha256"
+            let repos: String = repositories_path(root.as_view())
+            assert not path_exists(repos.as_view()), "a mismatch records no tag"
+    0
+
+[[test]]
+fn test_pull_list_without_amd64_stores_nothing() -> i32
+    let root: String = sandbox_path("oci", "noamd")
+    defer forget(root.as_view())
+    let bytes: String = fixture("alpine-no-amd64.http")
+    var replay: Replay = replay_of(bytes.as_view())
+    match pull(@&replay, "alpine:3.20", root.as_view())
+        Ok(_) =>
+            assert false, "a list with no linux/amd64 is refused"
+        Err(e) =>
+            let said: String = e.describe()
+            assert said.as_view().eq("no linux/amd64 manifest"), "no linux/amd64 manifest"
+            match e
+                NoAmd64 => pass
+                BadReference | BadAuth | Unauthorized | BadManifest | DigestMismatch | BadDigest | UnexpectedStatus | TooLarge | Store | Transport =>
+                    assert false, "the error is NoAmd64"
+            let blobs: String = path_join(root.as_view(), "blobs")
+            assert not path_exists(blobs.as_view()), "no blob directory is created"
+            let sent: StrView = written(@replay)
+            assert sent.find("/blobs/") >= sent.len, "no blob is requested"
+            assert replay.hosts.as_view().eq(TOKEN_THEN_REGISTRY), "the pull stops after the list"
+    0
+
+[[test_helper]]
+fn stored_child(file: StrView, suffix: StrView, image: StrView, name: StrView, tag: StrView)
+    let root: String = sandbox_path("oci", suffix)
+    defer forget(root.as_view())
+    let bytes: String = transcript(file)
+    var replay: Replay = replay_of(bytes.as_view())
+    match pull(@&replay, image, root.as_view())
+        Ok(outcome) =>
+            check_store(@outcome, root.as_view(), name, tag)
+            let sent: StrView = written(@replay)
+            assert sent.find("/manifests/sha256:") < sent.len, "the linux/amd64 manifest is fetched"
+            assert sent.find("Authorization: Bearer ") < sent.find("/manifests/sha256:"), "the child request carries the token"
+        Err(e) =>
+            let said: String = e.describe()
+            assert said.as_view().eq("the index is stored"), "the index is stored"
+
+[[test_helper]]
+fn refused(ex: @&Quiet, image: StrView, expect: StrView)
+    let root: String = sandbox_path("oci", "ref")
+    defer forget(root.as_view())
+    match pull(ex, image, root.as_view())
+        Ok(_) =>
+            assert false, "a bad reference is refused"
+        Err(e) =>
+            let said: String = e.describe()
+            assert said.as_view().eq(expect), "the reference error names the text"
+            match e
+                BadReference(_) => pass
+                Unauthorized | NoAmd64 | BadAuth | BadManifest | DigestMismatch | BadDigest | UnexpectedStatus | TooLarge | Store | Transport =>
+                    assert false, "the error is BadReference"
+
+[[test_helper]]
+fn check_store(outcome: @PullOutcome, root: StrView, name: StrView, tag: StrView)
+    assert outcome.name().eq(name), "the repository name"
+    assert outcome.tag().eq(tag), "the tag"
+    let digest: StrView = outcome.manifest_digest()
+    assert digest.starts_with("sha256:"), "the manifest digest"
+    let blobs: String = path_join(path_join(root, "blobs").as_view(), "sha256")
+    let names: Vec<String> = match list_dir(blobs.as_view())
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the blob directory lists"
+            return
+    assert names.len >= 3, "manifest, config and a layer"
+    var i: i64 = 0
+    while i < names.len
+        let file_name: StrView = names[i].as_view()
+        let path: String = path_join(blobs.as_view(), file_name)
+        let body: String = match read_file(path.as_view())
+            Ok(text) => text
+            Err(_) =>
+                assert false, "a stored blob reads"
+                return
+        let raw: [32]u8 = sha256_digest(span_from_strview(body.as_view()))
+        let hex: String = hex_encode(@raw)
+        assert hex.as_view().eq(file_name), "the blob name is its sha256"
+        i += 1
+    match blob_path(root, digest)
+        Ok(path) =>
+            assert path_exists(path.as_view()), "the manifest blob is stored"
+        Err(_) =>
+            assert false, "the manifest digest is sha256"
+    let repos: String = repositories_path(root)
+    let text: String = match read_file(repos.as_view())
+        Ok(got) => got
+        Err(_) =>
+            assert false, "repositories reads"
+            return
+    var line: String = string_new()
+    line.push_str(name)
+    line.push(' ')
+    line.push_str(tag)
+    line.push(' ')
+    line.push_str(digest)
+    line.push('\n')
+    assert text.as_view().eq(line.as_view()), "repositories maps the tag"
+
+[[test_helper]]
+fn fixture(name: StrView) -> String
+    var path: String = string_from("test/fixtures/")
+    path.push_str(name)
+    match read_file(path.as_view())
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the fixture reads"
+            string_new()
+
+[[test_helper]]
+fn replay_of(text: StrView) -> Replay
+    var input: Vec<u8> = vec_new<u8>()
+    if not input.push_view(text)
+        assert false, "the transcript fits in memory"
+    Replay {
+        client: client_new(CannedStream {
+            input: input,
+            pos: 0,
+            written: vec_new<u8>(),
+        }),
+        hosts: string_new(),
+    }
+
+[[test_helper]]
+fn written(replay: @Replay) -> StrView
+    replay.client.stream().written.as_view()
+
+[[test_helper]]
+fn first_head(sent: StrView) -> StrView
+    let end: i64 = sent.find("\r\n\r\n")
+    if end >= sent.len
+        sent
+    else
+        sent.take(end)
+
+[[test_helper]]
+fn bearer_of(transcript: StrView) -> String
+    let key: StrView = "\"token\":\""
+    let at: i64 = transcript.find(key)
+    if at >= transcript.len
+        assert false, "the transcript has a token"
+        return string_new()
+    let rest: StrView = transcript.skip(at + key.len)
+    let end: i64 = rest.find_byte('"')
+    if end >= rest.len
+        assert false, "the token is quoted"
+        return string_new()
+    string_from(rest.take(end))
+
+[[test_helper]]
+fn cdn_drops_authorization(sent: StrView) -> bool
+    var rest: StrView = sent
+    var saw: bool = false
+    while rest.len > 0
+        let end: i64 = rest.find("\r\n\r\n")
+        if end >= rest.len
+            return false
+        let head: StrView = rest.take(end)
+        rest = rest.skip(end + 4)
+        if head.contains("Host: production.cloudfront.docker.com")
+            saw = true
+            if head.contains("Authorization")
+                return false
+    saw
+
+fn forget(root: StrView)
+    match remove_dir_all(root)
+        Ok(_) => pass
+        Err(_) => pass

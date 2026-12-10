@@ -1,0 +1,599 @@
+# The Docker entrypoint/cmd table and the lx run flags, against merge.
+
+import ritzlib.gvec { vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_empty }
+import ritzlib.string { string_new }
+import ritzlib.strview { StrView }
+
+import lib.config {
+    Bind, ConfigError, ImageConfig, IslandConfig, PortPublish, RunFlags, RunUser,
+    DEFAULT_MEMORY_BYTES, merge,
+}
+
+[[test_helper]]
+fn argv_is(cfg: @IslandConfig, expect: [StrView]) -> bool
+    if cfg.argv_len() != expect.len
+        return false
+    var i: i64 = 0
+    while i < expect.len
+        match cfg.argv_at(i)
+            Some(word) =>
+                if not word.eq(expect[i])
+                    return false
+            None => return false
+        i += 1
+    true
+
+[[test_helper]]
+fn env_is(cfg: @IslandConfig, expect: [StrView]) -> bool
+    if cfg.env_len() != expect.len
+        return false
+    var i: i64 = 0
+    while i < expect.len
+        match cfg.env_at(i)
+            Some(line) =>
+                if not line.eq(expect[i])
+                    return false
+            None => return false
+        i += 1
+    true
+
+fn blank_island() -> IslandConfig
+    IslandConfig {
+        argv: vec_new<String>(),
+        env: vec_new<String>(),
+        working_dir: string_new(),
+        user: RunUser.Absent,
+        exposed: vec_new<String>(),
+        publishes: vec_new<PortPublish>(),
+        volumes: vec_new<Bind>(),
+        memory_bytes: 0,
+        cpus: None,
+        interactive: false,
+    }
+
+[[test_helper]]
+fn merged(image: @ImageConfig, flags: @RunFlags) -> IslandConfig
+    match merge(image, flags, span_empty<StrView>())
+        Ok(cfg) => cfg
+        Err(_) =>
+            assert false, "merge should succeed"
+            blank_island()
+
+fn shell_entry(image: @&ImageConfig, text: StrView)
+    image.push_entrypoint("/bin/sh")
+    image.push_entrypoint("-c")
+    image.push_entrypoint(text)
+
+fn shell_cmd(image: @&ImageConfig, text: StrView)
+    image.push_cmd("/bin/sh")
+    image.push_cmd("-c")
+    image.push_cmd(text)
+
+# Docker's table: no command is an error; cmd alone runs; a shell entrypoint
+# is `/bin/sh -c <text>` and ignores cmd; an exec entrypoint appends an exec
+# cmd, and appends a shell cmd as `/bin/sh -c <text>`.
+[[test]]
+fn test_merge_applies_the_docker_entrypoint_cmd_table() -> i32
+    var no_entry: ImageConfig = ImageConfig.new()
+    no_entry.push_cmd("exec_cmd")
+    no_entry.push_cmd("p1_cmd")
+    var bare_1: RunFlags = RunFlags.new()
+    let exec_cmd: IslandConfig = merged(@no_entry, @bare_1)
+    var expect_exec_cmd: [2]StrView = ["exec_cmd", "p1_cmd"]
+    assert argv_is(@exec_cmd, @expect_exec_cmd), "cmd alone runs the cmd"
+
+    var no_entry_shell: ImageConfig = ImageConfig.new()
+    shell_cmd(@&no_entry_shell, "exec_cmd p1_cmd")
+    var bare_2: RunFlags = RunFlags.new()
+    let shell_only: IslandConfig = merged(@no_entry_shell, @bare_2)
+    var expect_shell_cmd: [3]StrView = ["/bin/sh", "-c", "exec_cmd p1_cmd"]
+    assert argv_is(@shell_only, @expect_shell_cmd), "shell cmd is /bin/sh -c"
+
+    var shell_entry_no_cmd: ImageConfig = ImageConfig.new()
+    shell_entry(@&shell_entry_no_cmd, "exec_entry p1_entry")
+    var bare_3: RunFlags = RunFlags.new()
+    let shell_ne: IslandConfig = merged(@shell_entry_no_cmd, @bare_3)
+    var expect_shell_entry: [3]StrView = ["/bin/sh", "-c", "exec_entry p1_entry"]
+    assert argv_is(@shell_ne, @expect_shell_entry), "shell entrypoint, no cmd"
+
+    var shell_entry_exec_cmd: ImageConfig = ImageConfig.new()
+    shell_entry(@&shell_entry_exec_cmd, "exec_entry p1_entry")
+    shell_entry_exec_cmd.push_cmd("exec_cmd")
+    shell_entry_exec_cmd.push_cmd("p1_cmd")
+    var bare_4: RunFlags = RunFlags.new()
+    let shell_ignores: IslandConfig = merged(@shell_entry_exec_cmd, @bare_4)
+    assert argv_is(@shell_ignores, @expect_shell_entry), "shell entrypoint ignores exec cmd"
+
+    var shell_both: ImageConfig = ImageConfig.new()
+    shell_entry(@&shell_both, "exec_entry p1_entry")
+    shell_cmd(@&shell_both, "exec_cmd p1_cmd")
+    var bare_5: RunFlags = RunFlags.new()
+    let shell_ignores_shell: IslandConfig = merged(@shell_both, @bare_5)
+    assert argv_is(@shell_ignores_shell, @expect_shell_entry), "shell entrypoint ignores shell cmd"
+
+    var exec_no_cmd: ImageConfig = ImageConfig.new()
+    exec_no_cmd.push_entrypoint("exec_entry")
+    exec_no_cmd.push_entrypoint("p1_entry")
+    var bare_6: RunFlags = RunFlags.new()
+    let exec_ne: IslandConfig = merged(@exec_no_cmd, @bare_6)
+    var expect_exec_entry: [2]StrView = ["exec_entry", "p1_entry"]
+    assert argv_is(@exec_ne, @expect_exec_entry), "exec entrypoint, no cmd"
+
+    var exec_and_exec: ImageConfig = ImageConfig.new()
+    exec_and_exec.push_entrypoint("exec_entry")
+    exec_and_exec.push_entrypoint("p1_entry")
+    exec_and_exec.push_cmd("exec_cmd")
+    exec_and_exec.push_cmd("p1_cmd")
+    var bare_7: RunFlags = RunFlags.new()
+    let both_exec: IslandConfig = merged(@exec_and_exec, @bare_7)
+    var expect_both: [4]StrView = ["exec_entry", "p1_entry", "exec_cmd", "p1_cmd"]
+    assert argv_is(@both_exec, @expect_both), "exec entrypoint appends exec cmd"
+
+    var exec_and_shell: ImageConfig = ImageConfig.new()
+    exec_and_shell.push_entrypoint("exec_entry")
+    exec_and_shell.push_entrypoint("p1_entry")
+    shell_cmd(@&exec_and_shell, "exec_cmd p1_cmd")
+    var bare_8: RunFlags = RunFlags.new()
+    let exec_shell: IslandConfig = merged(@exec_and_shell, @bare_8)
+    var expect_exec_shell: [5]StrView = [
+        "exec_entry", "p1_entry", "/bin/sh", "-c", "exec_cmd p1_cmd"
+    ]
+    assert argv_is(@exec_shell, @expect_exec_shell), "exec entrypoint appends shell cmd"
+    0
+
+[[test]]
+fn test_merge_refuses_no_command() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    var bare_9: RunFlags = RunFlags.new()
+    match merge(@image, @bare_9, span_empty<StrView>())
+        Ok(_) =>
+            assert false, "no entrypoint and no cmd is an error"
+        Err(e) =>
+            let said = e.describe()
+            match e
+                NoCommand =>
+                    assert said.eq("no command specified"), "describe"
+                BadUser | BadEnv | BadPublish | BadVolume | Unreachable | BadMemory | BadCpus | BadEntrypoint =>
+                    assert false, "the error is NoCommand"
+    0
+
+[[test]]
+fn test_merge_extra_args_replace_cmd() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_entrypoint("exec_entry")
+    image.push_entrypoint("p1_entry")
+    image.push_cmd("exec_cmd")
+    image.push_cmd("p1_cmd")
+    var flags: RunFlags = RunFlags.new()
+    flags.push_arg("from")
+    flags.push_arg("the run")
+    let cfg: IslandConfig = merged(@image, @flags)
+    var expect: [4]StrView = ["exec_entry", "p1_entry", "from", "the run"]
+    assert argv_is(@cfg, @expect), "extra args replace cmd"
+    0
+
+[[test]]
+fn test_merge_shell_entrypoint_ignores_extra_args() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    shell_entry(@&image, "exec_entry p1_entry")
+    image.push_cmd("exec_cmd")
+    var flags: RunFlags = RunFlags.new()
+    flags.push_arg("ignored")
+    let cfg: IslandConfig = merged(@image, @flags)
+    var expect: [3]StrView = ["/bin/sh", "-c", "exec_entry p1_entry"]
+    assert argv_is(@cfg, @expect), "shell entrypoint ignores extra args"
+    0
+
+[[test]]
+fn test_merge_entrypoint_flag_is_one_executable() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    shell_entry(@&image, "exec_entry p1_entry")
+    image.push_cmd("kept-only-with-args")
+    var flags: RunFlags = RunFlags.new()
+    flags.set_entrypoint("/bin/echo")
+    flags.push_arg("hello")
+    let cfg: IslandConfig = merged(@image, @flags)
+    var expect: [2]StrView = ["/bin/echo", "hello"]
+    assert argv_is(@cfg, @expect), "--entrypoint is not wrapped in sh -c"
+    0
+
+[[test]]
+fn test_merge_entrypoint_flag_drops_image_cmd_without_new_args() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_entrypoint("exec_entry")
+    image.push_cmd("from-the-image")
+    var flags: RunFlags = RunFlags.new()
+    flags.set_entrypoint("/bin/echo")
+    let cfg: IslandConfig = merged(@image, @flags)
+    var expect: [1]StrView = ["/bin/echo"]
+    assert argv_is(@cfg, @expect), "image cmd is cleared when no new args are given"
+    0
+
+[[test]]
+fn test_merge_entrypoint_flag_keeps_cmd_only_as_new_args() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_entrypoint("exec_entry")
+    image.push_cmd("from-the-image")
+    var flags: RunFlags = RunFlags.new()
+    flags.set_entrypoint("/bin/echo")
+    flags.push_arg("from-the-run")
+    let cfg: IslandConfig = merged(@image, @flags)
+    var expect: [2]StrView = ["/bin/echo", "from-the-run"]
+    assert argv_is(@cfg, @expect), "new args are the cmd; the image cmd is not appended"
+    0
+
+[[test]]
+fn test_merge_refuses_an_empty_entrypoint_flag() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_cmd("exec_cmd")
+    var flags: RunFlags = RunFlags.new()
+    flags.set_entrypoint("")
+    match merge(@image, @flags, span_empty<StrView>())
+        Ok(_) =>
+            assert false, "an empty --entrypoint is refused"
+        Err(e) =>
+            let said = e.describe()
+            match e
+                BadEntrypoint(_) =>
+                    assert said.eq("bad entrypoint ``"), "describe"
+                NoCommand | BadUser | BadEnv | BadPublish | BadVolume | Unreachable | BadMemory | BadCpus =>
+                    assert false, "the error is BadEntrypoint"
+    0
+
+[[test]]
+fn test_merge_env_override_last_flag_wins() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_cmd("exec_cmd")
+    image.push_env("PATH=/usr/bin")
+    image.push_env("HOME=/root")
+    var flags: RunFlags = RunFlags.new()
+    flags.push_env("PATH=/bin")
+    flags.push_env("PATH=/usr/local/bin")
+    flags.push_env("EXTRA=1")
+    let cfg: IslandConfig = merged(@image, @flags)
+    var expect: [3]StrView = ["PATH=/usr/local/bin", "HOME=/root", "EXTRA=1"]
+    assert env_is(@cfg, @expect), "last -e wins, other image env stays"
+    0
+
+[[test]]
+fn test_merge_refuses_bad_env() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_cmd("exec_cmd")
+    var flags: RunFlags = RunFlags.new()
+    flags.push_env("NOVALUE")
+    match merge(@image, @flags, span_empty<StrView>())
+        Ok(_) =>
+            assert false, "-e without = is refused"
+        Err(e) =>
+            let said = e.describe()
+            match e
+                BadEnv(_) =>
+                    assert said.eq("bad environment assignment `NOVALUE`"), "describe"
+                NoCommand | BadUser | BadPublish | BadVolume | Unreachable | BadMemory | BadCpus | BadEntrypoint =>
+                    assert false, "the error is BadEnv"
+    var image_bad: ImageConfig = ImageConfig.new()
+    image_bad.push_cmd("exec_cmd")
+    image_bad.push_env("=empty-key")
+    var bare_10: RunFlags = RunFlags.new()
+    match merge(@image_bad, @bare_10, span_empty<StrView>())
+        Ok(_) =>
+            assert false, "an empty env key is refused"
+        Err(e2) =>
+            match e2
+                BadEnv(_) => pass
+                NoCommand | BadUser | BadPublish | BadVolume | Unreachable | BadMemory | BadCpus | BadEntrypoint =>
+                    assert false, "the error is BadEnv"
+    0
+
+[[test]]
+fn test_merge_user_name_uid_and_uid_gid() -> i32
+    var named: ImageConfig = ImageConfig.new()
+    named.push_cmd("exec_cmd")
+    named.set_user("root")
+    var bare_11: RunFlags = RunFlags.new()
+    let name_cfg: IslandConfig = merged(@named, @bare_11)
+    match name_cfg.user
+        Name(text) =>
+            assert text.eq("root"), "name"
+        Absent | Uid | UidGid =>
+            assert false, "a name stays a name"
+
+    var numeric: ImageConfig = ImageConfig.new()
+    numeric.push_cmd("exec_cmd")
+    numeric.set_user("0")
+    var bare_12: RunFlags = RunFlags.new()
+    let uid_cfg: IslandConfig = merged(@numeric, @bare_12)
+    match uid_cfg.user
+        Uid(n) =>
+            assert n == 0, "uid 0"
+        Absent | Name | UidGid =>
+            assert false, "digits are a uid"
+
+    var both: ImageConfig = ImageConfig.new()
+    both.push_cmd("exec_cmd")
+    both.set_user("10:20")
+    var bare_13: RunFlags = RunFlags.new()
+    let pair_cfg: IslandConfig = merged(@both, @bare_13)
+    match pair_cfg.user
+        UidGid { uid, gid } =>
+            assert uid == 10, "uid"
+            assert gid == 20, "gid"
+        Absent | Name | Uid =>
+            assert false, "uid:gid"
+
+    var absent: ImageConfig = ImageConfig.new()
+    absent.push_cmd("exec_cmd")
+    var bare_14: RunFlags = RunFlags.new()
+    let absent_cfg: IslandConfig = merged(@absent, @bare_14)
+    match absent_cfg.user
+        Absent => pass
+        Name | Uid | UidGid =>
+            assert false, "an empty user is absent"
+    0
+
+[[test]]
+fn test_merge_refuses_malformed_user() -> i32
+    var name_gid: ImageConfig = ImageConfig.new()
+    name_gid.push_cmd("exec_cmd")
+    name_gid.set_user("root:0")
+    var bare_15: RunFlags = RunFlags.new()
+    match merge(@name_gid, @bare_15, span_empty<StrView>())
+        Ok(_) =>
+            assert false, "name:gid is refused"
+        Err(e) =>
+            let said = e.describe()
+            match e
+                BadUser(_) =>
+                    assert said.eq("bad user `root:0`"), "describe"
+                NoCommand | BadEnv | BadPublish | BadVolume | Unreachable | BadMemory | BadCpus | BadEntrypoint =>
+                    assert false, "the error is BadUser"
+    var uid_group: ImageConfig = ImageConfig.new()
+    uid_group.push_cmd("exec_cmd")
+    uid_group.set_user("0:root")
+    var bare_16: RunFlags = RunFlags.new()
+    match merge(@uid_group, @bare_16, span_empty<StrView>())
+        Ok(_) =>
+            assert false, "uid:group is refused"
+        Err(e2) =>
+            match e2
+                BadUser(_) => pass
+                NoCommand | BadEnv | BadPublish | BadVolume | Unreachable | BadMemory | BadCpus | BadEntrypoint =>
+                    assert false, "the error is BadUser"
+    var name_group: ImageConfig = ImageConfig.new()
+    name_group.push_cmd("exec_cmd")
+    name_group.set_user("root:wheel")
+    var bare_17: RunFlags = RunFlags.new()
+    match merge(@name_group, @bare_17, span_empty<StrView>())
+        Ok(_) =>
+            assert false, "name:group is refused"
+        Err(e3) =>
+            match e3
+                BadUser(_) => pass
+                NoCommand | BadEnv | BadPublish | BadVolume | Unreachable | BadMemory | BadCpus | BadEntrypoint =>
+                    assert false, "the error is BadUser"
+    0
+
+[[test]]
+fn test_merge_memory_defaults_to_512_mib() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_cmd("exec_cmd")
+    var bare_18: RunFlags = RunFlags.new()
+    let cfg: IslandConfig = merged(@image, @bare_18)
+    assert cfg.memory_bytes == DEFAULT_MEMORY_BYTES, "omitted --memory is 512 MiB"
+    assert DEFAULT_MEMORY_BYTES == 536870912, "512 MiB in bytes"
+    var flags: RunFlags = RunFlags.new()
+    flags.set_memory_bytes(1048576)
+    let set: IslandConfig = merged(@image, @flags)
+    assert set.memory_bytes == 1048576, "an explicit size is kept"
+    0
+
+[[test]]
+fn test_merge_refuses_bad_memory() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_cmd("exec_cmd")
+    var flags: RunFlags = RunFlags.new()
+    flags.set_memory_bytes(0)
+    match merge(@image, @flags, span_empty<StrView>())
+        Ok(_) =>
+            assert false, "zero memory is refused"
+        Err(e) =>
+            let said = e.describe()
+            match e
+                BadMemory(n) =>
+                    assert n == 0, "the refused size"
+                    assert said.eq("memory 0 is not a positive byte count"), "describe"
+                NoCommand | BadUser | BadEnv | BadPublish | BadVolume | Unreachable | BadCpus | BadEntrypoint =>
+                    assert false, "the error is BadMemory"
+    var negative: RunFlags = RunFlags.new()
+    negative.set_memory_bytes(0 - 1)
+    match merge(@image, @negative, span_empty<StrView>())
+        Ok(_) =>
+            assert false, "a negative size is refused"
+        Err(e2) =>
+            match e2
+                BadMemory(n2) =>
+                    assert n2 == (0 - 1), "the refused size"
+                NoCommand | BadUser | BadEnv | BadPublish | BadVolume | Unreachable | BadCpus | BadEntrypoint =>
+                    assert false, "the error is BadMemory"
+    0
+
+[[test]]
+fn test_merge_cpus_stay_unset_until_given() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_cmd("exec_cmd")
+    var bare_19: RunFlags = RunFlags.new()
+    let cfg: IslandConfig = merged(@image, @bare_19)
+    match cfg.cpus
+        None => pass
+        Some(_) =>
+            assert false, "omitted --cpus is not invented"
+    var flags: RunFlags = RunFlags.new()
+    flags.set_cpus(4)
+    let set: IslandConfig = merged(@image, @flags)
+    match set.cpus
+        Some(n) =>
+            assert n == 4, "the vCPU count"
+        None =>
+            assert false, "--cpus is kept"
+    0
+
+[[test]]
+fn test_merge_refuses_bad_cpus() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_cmd("exec_cmd")
+    var flags: RunFlags = RunFlags.new()
+    flags.set_cpus(0)
+    match merge(@image, @flags, span_empty<StrView>())
+        Ok(_) =>
+            assert false, "zero cpus is refused"
+        Err(e) =>
+            let said = e.describe()
+            match e
+                BadCpus(n) =>
+                    assert n == 0, "the refused count"
+                    assert said.eq("cpus 0 is not a positive count"), "describe"
+                NoCommand | BadUser | BadEnv | BadPublish | BadVolume | Unreachable | BadMemory | BadEntrypoint =>
+                    assert false, "the error is BadCpus"
+    0
+
+[[test]]
+fn test_merge_working_dir_flag_replaces_image() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_cmd("exec_cmd")
+    image.set_working_dir("/app")
+    var bare_20: RunFlags = RunFlags.new()
+    let kept: IslandConfig = merged(@image, @bare_20)
+    assert kept.working_dir.eq("/app"), "the image working dir"
+    var flags: RunFlags = RunFlags.new()
+    flags.set_working_dir("/tmp")
+    let replaced: IslandConfig = merged(@image, @flags)
+    assert replaced.working_dir.eq("/tmp"), "-w replaces WorkingDir"
+    0
+
+[[test]]
+fn test_merge_keeps_exposed_ports_and_adds_publish() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_cmd("exec_cmd")
+    image.push_exposed("80/tcp")
+    image.push_exposed("443/tcp")
+    var flags: RunFlags = RunFlags.new()
+    flags.push_publish("8080:80")
+    let cfg: IslandConfig = merged(@image, @flags)
+    assert cfg.exposed.len == 2, "image exposed ports stay"
+    assert cfg.exposed[0].eq("80/tcp"), "first exposed port"
+    assert cfg.exposed[1].eq("443/tcp"), "second exposed port"
+    assert cfg.publishes.len == 1, "one publish"
+    assert cfg.publishes[0].host == 8080, "host port"
+    assert cfg.publishes[0].container == 80, "container port"
+    0
+
+[[test]]
+fn test_merge_refuses_bad_publish() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_cmd("exec_cmd")
+    var flags: RunFlags = RunFlags.new()
+    flags.push_publish("80")
+    match merge(@image, @flags, span_empty<StrView>())
+        Ok(_) =>
+            assert false, "a publish needs host:container"
+        Err(e) =>
+            let said = e.describe()
+            match e
+                BadPublish(_) =>
+                    assert said.eq("bad publish `80`"), "describe"
+                NoCommand | BadUser | BadEnv | BadVolume | Unreachable | BadMemory | BadCpus | BadEntrypoint =>
+                    assert false, "the error is BadPublish"
+    var zero: RunFlags = RunFlags.new()
+    zero.push_publish("0:80")
+    match merge(@image, @zero, span_empty<StrView>())
+        Ok(_) =>
+            assert false, "port 0 is refused"
+        Err(e2) =>
+            match e2
+                BadPublish(_) => pass
+                NoCommand | BadUser | BadEnv | BadVolume | Unreachable | BadMemory | BadCpus | BadEntrypoint =>
+                    assert false, "the error is BadPublish"
+    0
+
+[[test]]
+fn test_merge_records_interactive() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_cmd("exec_cmd")
+    var bare_21: RunFlags = RunFlags.new()
+    let plain: IslandConfig = merged(@image, @bare_21)
+    assert not plain.interactive, "-it is off until asked"
+    var flags: RunFlags = RunFlags.new()
+    flags.set_interactive(true)
+    let it: IslandConfig = merged(@image, @flags)
+    assert it.interactive, "-it is recorded"
+    0
+
+[[test]]
+fn test_merge_volume_requires_a_grant() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_cmd("exec_cmd")
+    var flags: RunFlags = RunFlags.new()
+    flags.push_volume("/data:/mnt")
+    flags.push_volume("/etc/hosts:/etc/hosts")
+    match merge(@image, @flags, span_empty<StrView>())
+        Ok(_) =>
+            assert false, "a volume without a grant is refused"
+        Err(e) =>
+            let said = e.describe()
+            match e
+                Unreachable(_) =>
+                    assert said.eq("host path is not granted `/data`"), "describe"
+                NoCommand | BadUser | BadEnv | BadPublish | BadVolume | BadMemory | BadCpus | BadEntrypoint =>
+                    assert false, "the error is Unreachable"
+    var granted: [2]StrView = ["/data", "/etc/hosts"]
+    match merge(@image, @flags, @granted)
+        Ok(cfg) =>
+            assert cfg.volumes.len == 2, "both binds"
+            assert cfg.volumes[0].host.eq("/data"), "first host"
+            assert cfg.volumes[0].container.eq("/mnt"), "first container"
+            assert cfg.volumes[1].host.eq("/etc/hosts"), "second host"
+            assert cfg.volumes[1].container.eq("/etc/hosts"), "second container"
+        Err(_) =>
+            assert false, "granted hosts are recorded"
+    var half: [1]StrView = ["/data"]
+    match merge(@image, @flags, @half)
+        Ok(_) =>
+            assert false, "the second host is still refused"
+        Err(e2) =>
+            match e2
+                Unreachable(path) =>
+                    assert path.eq("/etc/hosts"), "the ungranted host"
+                NoCommand | BadUser | BadEnv | BadPublish | BadVolume | BadMemory | BadCpus | BadEntrypoint =>
+                    assert false, "the error is Unreachable"
+    0
+
+[[test]]
+fn test_merge_refuses_bad_volume() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_cmd("exec_cmd")
+    var flags: RunFlags = RunFlags.new()
+    flags.push_volume("/data")
+    var granted: [1]StrView = ["/data"]
+    match merge(@image, @flags, @granted)
+        Ok(_) =>
+            assert false, "a volume needs host:container"
+        Err(e) =>
+            let said = e.describe()
+            match e
+                BadVolume(_) =>
+                    assert said.eq("bad volume `/data`"), "describe"
+                NoCommand | BadUser | BadEnv | BadPublish | Unreachable | BadMemory | BadCpus | BadEntrypoint =>
+                    assert false, "the error is BadVolume"
+    var relative: RunFlags = RunFlags.new()
+    relative.push_volume("/data:mnt")
+    match merge(@image, @relative, @granted)
+        Ok(_) =>
+            assert false, "the container path must be absolute"
+        Err(e2) =>
+            match e2
+                BadVolume(_) => pass
+                NoCommand | BadUser | BadEnv | BadPublish | Unreachable | BadMemory | BadCpus | BadEntrypoint =>
+                    assert false, "the error is BadVolume"
+    0
