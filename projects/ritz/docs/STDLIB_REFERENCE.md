@@ -218,6 +218,9 @@ enum Option<T>
 | `option_is_none` | `fn<T>(opt: *Option<T>) -> i32` | Returns 1 if None, 0 if Some |
 | `option_unwrap_or` | `fn<T>(opt: *Option<T>, default: T) -> T` | Returns value or default |
 
+**Methods**: `o.is_some()` and `o.is_none()` read the Option; `o.unwrap_or(default)`
+takes it and returns its value, or `default`.
+
 **Example**:
 ```ritz
 import ritzlib.option
@@ -255,9 +258,12 @@ enum Result<T, E>
 |--------|-----------|-------------|
 | `r.is_ok()` | `fn() -> bool` | Whether it is `Ok` |
 | `r.is_err()` | `fn() -> bool` | Whether it is `Err` |
-| `r.unwrap_or(default)` | `fn(default: T) -> T` | The `Ok` value, or `default` |
-| `r.ok()` | `fn() -> Option<T>` | The `Ok` value as an Option, discarding the error |
-| `r.err()` | `fn() -> Option<E>` | The `Err` value as an Option |
+| `r.unwrap_or(default)` | `fn(self, default: T) -> T` | Takes `r`: the `Ok` value, or `default` |
+| `r.ok()` | `fn(self) -> Option<T>` | Takes `r`: the `Ok` value as an Option, the error dropped |
+| `r.err()` | `fn(self) -> Option<E>` | Takes `r`: the `Err` value as an Option, the `Ok` value dropped |
+
+`unwrap_or`, `ok` and `err` take the Result, so a move-only value leaves it
+once, owned by the caller: `let v = load().unwrap_or(vec_new<u8>())`.
 
 **Example**:
 ```ritz

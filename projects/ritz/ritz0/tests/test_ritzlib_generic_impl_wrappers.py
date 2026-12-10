@@ -83,6 +83,10 @@ VEC_FREE_TWINS = {
 }
 VEC_TWIN_OF = {"deinit": "drop", "push_span": "push_bytes"}
 OPTION_METHODS = {"is_some", "is_none", "unwrap_or"}
+# Methods that take the Option and so hold their own body: the free fn they
+# would wrap reads through a pointer, and a move-only value must not be
+# moved out through one.
+OWN_BODY_METHODS = {"unwrap_or"}
 
 # Methods whose raw (data, len) shape is the print-sink protocol.
 PROTOCOL_METHODS = {"push_bytes"}
@@ -108,6 +112,11 @@ def test_impl_wraps_each_free_fn(path, type_name, prefix, want):
             # forward the Span the free fn now takes.
             assert params == ["self", "data", "len"], (
                 f"{type_name}.{name}: params {params!r}, want the protocol form")
+            continue
+        if name in OWN_BODY_METHODS:
+            self_ty = fn.params[0].type
+            assert getattr(self_ty, 'name', None) == type_name, (
+                f"{type_name}.{name} takes the {type_name} by value")
             continue
         call = f"{prefix}_{name}<T>({', '.join(params)})"
         want_body = f"return {call}" if fn.ret_type is not None else call
