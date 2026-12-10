@@ -1,0 +1,684 @@
+# Round trip, skip, default, required-by-name, and every short or over-cap
+# buffer of a state snapshot. Lengths are the format's named sizes: a cut
+# that still parses is stated beside the cut that must not.
+
+import ritzlib.endian {
+    endian_read_u32_le, endian_write_u16_le, endian_write_u32_le, endian_write_u64_le
+}
+import ritzlib.gvec { vec_zeroed }
+import ritzlib.result { Result }
+import ritzlib.snapshot {
+    FieldKind, FieldSlot, FieldSpec, MAX_SNAPSHOT_RECORD, MAX_SNAPSHOT_RECORDS,
+    SNAP_FIELD_HEADER, SNAP_HEADER_LEN, SNAP_MAGIC, SNAP_RECORD_HEADER, SNAP_VERSION,
+    SnapError, snap_fields, snap_reader, snap_writer
+}
+import ritzlib.span { span_from_ptr, span_from_strview, span_from_vec }
+import ritzlib.strview { StrView }
+
+const SAMPLE_BUILD: u64 = 0x0102030405060708
+
+# Type 3, field 1 = 42, field 2 = "hi". The caller keeps `buf`.
+fn write_sample(buf: [u8]) -> Result<i64, SnapError>
+    var w = snap_writer(buf, SAMPLE_BUILD)?
+    w.begin(3)?
+    w.put_num(1, 42)?
+    w.put_bytes(2, span_from_strview("hi"))?
+    w.end()?
+    w.finish()
+
+fn num_spec(tag: u16, name: StrView, required: bool) -> FieldSpec
+    FieldSpec { tag: tag, name: name, required: required, kind: FieldKind.Num }
+
+fn bytes_spec(tag: u16, name: StrView, required: bool) -> FieldSpec
+    FieldSpec { tag: tag, name: name, required: required, kind: FieldKind.Bytes }
+
+fn empty_slot(num: u64) -> FieldSlot
+    FieldSlot { present: false, num: num, at: 0, len: 0 }
+
+fn stamp_header(buf: [u8], version: u16)
+    endian_write_u32_le(buf, 0, SNAP_MAGIC)
+    endian_write_u16_le(buf, 4, version)
+    endian_write_u16_le(buf, 6, 0)
+    endian_write_u64_le(buf, 8, SAMPLE_BUILD)
+
+[[test_helper]]
+fn assert_truncated(err: SnapError)
+    match err
+        Truncated => pass
+        BadTag =>
+            assert false, "truncated, not a bad tag"
+        Missing(_) =>
+            assert false, "truncated, not a missing field"
+        CapExceeded =>
+            assert false, "truncated, not the cap"
+
+[[test_helper]]
+fn assert_bad_tag(err: SnapError)
+    match err
+        BadTag => pass
+        Truncated =>
+            assert false, "bad tag, not truncated"
+        Missing(_) =>
+            assert false, "bad tag, not a missing field"
+        CapExceeded =>
+            assert false, "bad tag, not the cap"
+
+[[test_helper]]
+fn assert_cap(err: SnapError)
+    match err
+        CapExceeded => pass
+        Truncated =>
+            assert false, "the cap, not truncated"
+        BadTag =>
+            assert false, "the cap, not a bad tag"
+        Missing(_) =>
+            assert false, "the cap, not a missing field"
+
+[[test_helper]]
+fn assert_missing(err: SnapError, name: StrView)
+    match err
+        Missing(got) =>
+            assert got.eq(name), "the missing field's name"
+            assert err.describe().as_view().starts_with("missing "), "describe says missing"
+            assert err.describe().as_view().ends_with(name), "describe names the field"
+        Truncated =>
+            assert false, "missing field, not truncated"
+        BadTag =>
+            assert false, "missing field, not a bad tag"
+        CapExceeded =>
+            assert false, "missing field, not the cap"
+
+[[test]]
+fn test_snapshot_round_trip() -> i32
+    var buf: [64]u8 = [0; 64]
+    let n: i64 = match write_sample(@buf)
+        Ok(wrote) => wrote
+        Err(_) =>
+            assert false, "the sample fits in 64 bytes"
+            return 1
+    assert endian_read_u32_le(@buf, 0) == SNAP_MAGIC, "the magic bytes are RZSS"
+    var reader = match snap_reader(span_from_ptr<u8>(@buf[0], n))
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the sample opens"
+            return 1
+    let head = reader.header()
+    assert head.version == SNAP_VERSION, "version"
+    assert head.build == SAMPLE_BUILD, "build id"
+    let rec = match reader.next()
+        Ok(item) =>
+            match item
+                Some(r) => r
+                None =>
+                    assert false, "the record is there"
+                    return 1
+        Err(_) =>
+            assert false, "the record is whole"
+            return 1
+    assert rec.type_tag == 3, "record type"
+    var spec: [2]FieldSpec = [
+        num_spec(1, "seq", true),
+        bytes_spec(2, "name", true)
+    ]
+    var slots: [2]FieldSlot = [empty_slot(0), empty_slot(0)]
+    match snap_fields(rec.body, @spec, @slots)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "both fields are present"
+            return 1
+    assert slots[0].present, "seq is present"
+    assert slots[0].num == 42, "seq"
+    # Field 1 is 11 bytes; the bytes payload starts after that field and a
+    # 7-byte bytes header.
+    assert slots[1].present, "name is present"
+    assert slots[1].at == 18, "name sits after the num field"
+    assert slots[1].len == 2, "name length"
+    let hi = span_from_strview("hi")
+    assert rec.body[18] == hi[0], "h"
+    assert rec.body[19] == hi[1], "i"
+    match reader.next()
+        Ok(item) =>
+            match item
+                None => pass
+                Some(_) =>
+                    assert false, "one record"
+        Err(_) =>
+            assert false, "a clean end"
+    0
+
+[[test]]
+fn test_snapshot_older_reader_skips_a_new_field() -> i32
+    var buf: [64]u8 = [0; 64]
+    let n: i64 = match write_sample(@buf)
+        Ok(wrote) => wrote
+        Err(_) =>
+            assert false, "the sample fits"
+            return 1
+    var reader = match snap_reader(span_from_ptr<u8>(@buf[0], n))
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the sample opens"
+            return 1
+    let rec = match reader.next()
+        Ok(item) =>
+            match item
+                Some(r) => r
+                None =>
+                    assert false, "the record is there"
+                    return 1
+        Err(_) =>
+            assert false, "the record is whole"
+            return 1
+    # The sample also carries field 2. This reader does not know it.
+    var spec: [1]FieldSpec = [num_spec(1, "seq", true)]
+    var slots: [1]FieldSlot = [empty_slot(0)]
+    match snap_fields(rec.body, @spec, @slots)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an unknown field is skipped"
+            return 1
+    assert slots[0].present, "the known field is present"
+    assert slots[0].num == 42, "the known field"
+    0
+
+[[test]]
+fn test_snapshot_older_reader_skips_an_unknown_record() -> i32
+    # Record 1 is a num field. Record 2 is four 0xFF bytes, which is not a
+    # field this reader could parse. Skipping the record must not look.
+    let total: i64 = SNAP_HEADER_LEN + SNAP_RECORD_HEADER + 11 + SNAP_RECORD_HEADER + 4
+    var raw = vec_zeroed<u8>(total)
+    let buf = span_from_vec(@raw)
+    stamp_header(buf, SNAP_VERSION)
+    endian_write_u16_le(buf, SNAP_HEADER_LEN, 1)
+    endian_write_u32_le(buf, SNAP_HEADER_LEN + 2, 11)
+    let field: i64 = SNAP_HEADER_LEN + SNAP_RECORD_HEADER
+    endian_write_u16_le(buf, field, 1)
+    buf[field + 2] = FieldKind.Num as u8
+    endian_write_u64_le(buf, field + SNAP_FIELD_HEADER, 5)
+    let second: i64 = field + 11
+    endian_write_u16_le(buf, second, 99)
+    endian_write_u32_le(buf, second + 2, 4)
+    buf[second + SNAP_RECORD_HEADER] = 255 as u8
+    buf[second + SNAP_RECORD_HEADER + 1] = 255 as u8
+    buf[second + SNAP_RECORD_HEADER + 2] = 255 as u8
+    buf[second + SNAP_RECORD_HEADER + 3] = 255 as u8
+    var reader = match snap_reader(buf)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the snapshot opens"
+            return 1
+    let first = match reader.next()
+        Ok(item) =>
+            match item
+                Some(r) => r
+                None =>
+                    assert false, "the known record"
+                    return 1
+        Err(_) =>
+            assert false, "the known record is whole"
+            return 1
+    assert first.type_tag == 1, "the known type"
+    var spec: [1]FieldSpec = [num_spec(1, "seq", true)]
+    var slots: [1]FieldSlot = [empty_slot(0)]
+    match snap_fields(first.body, @spec, @slots)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the known field parses"
+            return 1
+    assert slots[0].num == 5, "the known value"
+    let unknown = match reader.next()
+        Ok(item) =>
+            match item
+                Some(r) => r
+                None =>
+                    assert false, "the unknown record is returned"
+                    return 1
+        Err(_) =>
+            assert false, "the unknown record is not parsed"
+            return 1
+    assert unknown.type_tag == 99, "the unknown type"
+    assert unknown.body.len == 4, "its body is opaque"
+    assert unknown.body[0] == (255 as u8), "the body is the raw bytes"
+    match reader.next()
+        Ok(item) =>
+            match item
+                None => pass
+                Some(_) =>
+                    assert false, "two records"
+        Err(_) =>
+            assert false, "a clean end"
+    0
+
+[[test]]
+fn test_snapshot_newer_reader_defaults_a_missing_field() -> i32
+    var buf: [64]u8 = [0; 64]
+    var w = match snap_writer(@buf, SAMPLE_BUILD)
+        Ok(got) => got
+        Err(_) =>
+            assert false, "the header fits"
+            return 1
+    match w.begin(3)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the record starts"
+            return 1
+    match w.put_num(1, 42)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the one field fits"
+            return 1
+    let n: i64 = match w.finish()
+        Ok(wrote) => wrote
+        Err(_) =>
+            assert false, "the snapshot closes"
+            return 1
+    var reader = match snap_reader(span_from_ptr<u8>(@buf[0], n))
+        Ok(r) => r
+        Err(_) =>
+            assert false, "it opens"
+            return 1
+    let rec = match reader.next()
+        Ok(item) =>
+            match item
+                Some(r) => r
+                None =>
+                    assert false, "the record is there"
+                    return 1
+        Err(_) =>
+            assert false, "the record is whole"
+            return 1
+    var spec: [2]FieldSpec = [
+        num_spec(1, "seq", true),
+        num_spec(2, "window", false)
+    ]
+    var slots: [2]FieldSlot = [empty_slot(0), empty_slot(99)]
+    match snap_fields(rec.body, @spec, @slots)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an optional field may be absent"
+            return 1
+    assert slots[0].present, "seq is present"
+    assert slots[0].num == 42, "seq"
+    assert not slots[1].present, "window was not in the snapshot"
+    assert slots[1].num == 99, "the caller's default stands"
+    0
+
+[[test]]
+fn test_snapshot_required_field_refused_by_name() -> i32
+    var buf: [64]u8 = [0; 64]
+    var w = match snap_writer(@buf, 1)
+        Ok(got) => got
+        Err(_) =>
+            assert false, "the header fits"
+            return 1
+    match w.begin(3)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the record starts"
+            return 1
+    match w.put_num(1, 42)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the other field fits"
+            return 1
+    let n: i64 = match w.finish()
+        Ok(wrote) => wrote
+        Err(_) =>
+            assert false, "the snapshot closes"
+            return 1
+    var reader = match snap_reader(span_from_ptr<u8>(@buf[0], n))
+        Ok(r) => r
+        Err(_) =>
+            assert false, "it opens"
+            return 1
+    let rec = match reader.next()
+        Ok(item) =>
+            match item
+                Some(r) => r
+                None =>
+                    assert false, "the record is there"
+                    return 1
+        Err(_) =>
+            assert false, "the record is whole"
+            return 1
+    var spec: [1]FieldSpec = [num_spec(7, "window", true)]
+    var slots: [1]FieldSlot = [empty_slot(0)]
+    match snap_fields(rec.body, @spec, @slots)
+        Err(e) => assert_missing(e, "window")
+        Ok(_) =>
+            assert false, "window is required"
+    0
+
+[[test]]
+fn test_snapshot_short_header_is_truncated() -> i32
+    var buf: [64]u8 = [0; 64]
+    let n: i64 = match write_sample(@buf)
+        Ok(wrote) => wrote
+        Err(_) =>
+            assert false, "the sample fits"
+            return 1
+    match snap_reader(span_from_ptr<u8>(@buf[0], 0))
+        Err(e) => assert_truncated(e)
+        Ok(_) =>
+            assert false, "no bytes is not a header"
+    match snap_reader(span_from_ptr<u8>(@buf[0], 4))
+        Err(e) => assert_truncated(e)
+        Ok(_) =>
+            assert false, "the magic alone is not a header"
+    match snap_reader(span_from_ptr<u8>(@buf[0], 8))
+        Err(e) => assert_truncated(e)
+        Ok(_) =>
+            assert false, "magic and version are not a header"
+    match snap_reader(span_from_ptr<u8>(@buf[0], SNAP_HEADER_LEN - 1))
+        Err(e) => assert_truncated(e)
+        Ok(_) =>
+            assert false, "one byte short of the header"
+    var tiny: [15]u8 = [0; 15]
+    match snap_writer(@tiny, 1)
+        Err(e) => assert_truncated(e)
+        Ok(_) =>
+            assert false, "a writer needs a whole header"
+    var only: [16]u8 = [0; 16]
+    match snap_writer(@only, SAMPLE_BUILD)
+        Ok(got) =>
+            var w = got
+            let wrote: i64 = match w.finish()
+                Ok(k) => k
+                Err(_) =>
+                    assert false, "an empty snapshot closes"
+                    return 1
+            assert wrote == SNAP_HEADER_LEN, "the header is the whole snapshot"
+            var reader = match snap_reader(@only)
+                Ok(r) => r
+                Err(_) =>
+                    assert false, "a whole header opens"
+                    return 1
+            match reader.next()
+                Ok(item) =>
+                    match item
+                        None => pass
+                        Some(_) =>
+                            assert false, "no records were written"
+                Err(_) =>
+                    assert false, "nothing follows the header"
+        Err(_) =>
+            assert false, "a 16-byte buffer holds a header"
+    assert n > SNAP_HEADER_LEN, "the sample has a record"
+    0
+
+[[test]]
+fn test_snapshot_short_record_is_truncated() -> i32
+    var buf: [64]u8 = [0; 64]
+    let n: i64 = match write_sample(@buf)
+        Ok(wrote) => wrote
+        Err(_) =>
+            assert false, "the sample fits"
+            return 1
+    match snap_reader(span_from_ptr<u8>(@buf[0], SNAP_HEADER_LEN + 1))
+        Ok(r) =>
+            var reader = r
+            match reader.next()
+                Err(e) => assert_truncated(e)
+                Ok(_) =>
+                    assert false, "one byte is not a record header"
+        Err(_) =>
+            assert false, "the header itself is whole"
+    match snap_reader(span_from_ptr<u8>(@buf[0], SNAP_HEADER_LEN + SNAP_RECORD_HEADER - 1))
+        Ok(r) =>
+            var reader = r
+            match reader.next()
+                Err(e) => assert_truncated(e)
+                Ok(_) =>
+                    assert false, "a record header one byte short"
+        Err(_) =>
+            assert false, "the header itself is whole"
+    match snap_reader(span_from_ptr<u8>(@buf[0], n - 1))
+        Ok(r) =>
+            var reader = r
+            match reader.next()
+                Err(e) => assert_truncated(e)
+                Ok(_) =>
+                    assert false, "a body shorter than it declares"
+        Err(_) =>
+            assert false, "the header itself is whole"
+    var claimed = vec_zeroed<u8>(SNAP_HEADER_LEN + SNAP_RECORD_HEADER)
+    let raw = span_from_vec(@claimed)
+    stamp_header(raw, SNAP_VERSION)
+    endian_write_u16_le(raw, SNAP_HEADER_LEN, 1)
+    endian_write_u32_le(raw, SNAP_HEADER_LEN + 2, 4)
+    var reader = match snap_reader(raw)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the header opens"
+            return 1
+    match reader.next()
+        Err(e) => assert_truncated(e)
+        Ok(_) =>
+            assert false, "four declared body bytes are not there"
+    0
+
+[[test]]
+fn test_snapshot_short_field_is_truncated() -> i32
+    var two: [2]u8 = [1, 0]
+    var spec: [1]FieldSpec = [num_spec(1, "seq", false)]
+    var slots: [1]FieldSlot = [empty_slot(0)]
+    match snap_fields(@two, @spec, @slots)
+        Err(e) => assert_truncated(e)
+        Ok(_) =>
+            assert false, "two bytes are not a field header"
+    var num_short: [6]u8 = [0; 6]
+    endian_write_u16_le(@num_short, 0, 1)
+    num_short[2] = FieldKind.Num as u8
+    match snap_fields(@num_short, @spec, @slots)
+        Err(e) => assert_truncated(e)
+        Ok(_) =>
+            assert false, "a num field needs eight payload bytes"
+    var bytes_short: [8]u8 = [0; 8]
+    endian_write_u16_le(@bytes_short, 0, 1)
+    bytes_short[2] = FieldKind.Bytes as u8
+    endian_write_u32_le(@bytes_short, SNAP_FIELD_HEADER, 5)
+    match snap_fields(@bytes_short, @spec, @slots)
+        Err(e) => assert_truncated(e)
+        Ok(_) =>
+            assert false, "five declared bytes with one present"
+    0
+
+[[test]]
+fn test_snapshot_bad_tag() -> i32
+    var buf: [64]u8 = [0; 64]
+    let n: i64 = match write_sample(@buf)
+        Ok(wrote) => wrote
+        Err(_) =>
+            assert false, "the sample fits"
+            return 1
+    buf[0] = 0 as u8
+    match snap_reader(span_from_ptr<u8>(@buf[0], n))
+        Err(e) => assert_bad_tag(e)
+        Ok(_) =>
+            assert false, "a wrong magic is refused"
+    var version0 = vec_zeroed<u8>(SNAP_HEADER_LEN)
+    stamp_header(span_from_vec(@version0), 0)
+    match snap_reader(span_from_vec(@version0))
+        Err(e) => assert_bad_tag(e)
+        Ok(_) =>
+            assert false, "version 0 is refused"
+    var zero_type = vec_zeroed<u8>(SNAP_HEADER_LEN + SNAP_RECORD_HEADER)
+    let raw = span_from_vec(@zero_type)
+    stamp_header(raw, SNAP_VERSION)
+    endian_write_u16_le(raw, SNAP_HEADER_LEN, 0)
+    endian_write_u32_le(raw, SNAP_HEADER_LEN + 2, 0)
+    var reader = match snap_reader(raw)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the header opens"
+            return 1
+    match reader.next()
+        Err(e) => assert_bad_tag(e)
+        Ok(_) =>
+            assert false, "record type 0 is refused"
+    var tag0: [11]u8 = [0; 11]
+    tag0[2] = FieldKind.Num as u8
+    var spec: [1]FieldSpec = [num_spec(1, "seq", false)]
+    var slots: [1]FieldSlot = [empty_slot(0)]
+    match snap_fields(@tag0, @spec, @slots)
+        Err(e) => assert_bad_tag(e)
+        Ok(_) =>
+            assert false, "field tag 0 is refused"
+    var kind: [11]u8 = [0; 11]
+    endian_write_u16_le(@kind, 0, 1)
+    kind[2] = 9 as u8
+    match snap_fields(@kind, @spec, @slots)
+        Err(e) => assert_bad_tag(e)
+        Ok(_) =>
+            assert false, "kind 9 is not a field"
+    var out: [64]u8 = [0; 64]
+    var w = match snap_writer(@out, 1)
+        Ok(got) => got
+        Err(_) =>
+            assert false, "the writer starts"
+            return 1
+    match w.begin(0)
+        Err(e) => assert_bad_tag(e)
+        Ok(_) =>
+            assert false, "a writer refuses type 0"
+    match w.begin(1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "type 1 starts"
+            return 1
+    match w.put_num(0, 1)
+        Err(e) => assert_bad_tag(e)
+        Ok(_) =>
+            assert false, "a writer refuses field tag 0"
+    0
+
+[[test]]
+fn test_snapshot_record_count_cap() -> i32
+    let room: i64 = SNAP_HEADER_LEN + (MAX_SNAPSHOT_RECORDS + 1) * SNAP_RECORD_HEADER
+    var storage = vec_zeroed<u8>(room)
+    var w = match snap_writer(span_from_vec(@storage), 1)
+        Ok(got) => got
+        Err(_) =>
+            assert false, "the buffer holds the cap"
+            return 1
+    var accepted: i64 = 0
+    var hit: bool = false
+    while accepted < MAX_SNAPSHOT_RECORDS + 2 and not hit
+        match w.begin(1)
+            Ok(_) =>
+                accepted += 1
+            Err(e) =>
+                assert_cap(e)
+                hit = true
+    assert hit, "one past the record cap"
+    assert accepted == MAX_SNAPSHOT_RECORDS, "the cap is the last one accepted"
+    var hostile = vec_zeroed<u8>(room)
+    let raw = span_from_vec(@hostile)
+    stamp_header(raw, SNAP_VERSION)
+    var i: i64 = 0
+    while i < MAX_SNAPSHOT_RECORDS + 1
+        let at: i64 = SNAP_HEADER_LEN + i * SNAP_RECORD_HEADER
+        endian_write_u16_le(raw, at, 1)
+        endian_write_u32_le(raw, at + 2, 0)
+        i += 1
+    var reader = match snap_reader(raw)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the header opens"
+            return 1
+    var seen: i64 = 0
+    var refused: bool = false
+    while seen < MAX_SNAPSHOT_RECORDS + 2 and not refused
+        match reader.next()
+            Ok(item) =>
+                match item
+                    Some(_) =>
+                        seen += 1
+                    None =>
+                        assert false, "the extra record is present"
+                        refused = true
+            Err(e) =>
+                assert_cap(e)
+                refused = true
+    assert refused, "the reader stops at the cap"
+    assert seen == MAX_SNAPSHOT_RECORDS, "the reader yields the capped count"
+    0
+
+[[test]]
+fn test_snapshot_record_size_cap() -> i32
+    var blob = vec_zeroed<u8>(MAX_SNAPSHOT_RECORD + 1)
+    var storage = vec_zeroed<u8>(SNAP_HEADER_LEN + SNAP_RECORD_HEADER + 64)
+    var w = match snap_writer(span_from_vec(@storage), 1)
+        Ok(got) => got
+        Err(_) =>
+            assert false, "the writer starts"
+            return 1
+    match w.begin(1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the record starts"
+            return 1
+    match w.put_bytes(1, span_from_vec(@blob))
+        Err(e) => assert_cap(e)
+        Ok(_) =>
+            assert false, "a body past the size cap"
+    var hostile = vec_zeroed<u8>(SNAP_HEADER_LEN + SNAP_RECORD_HEADER)
+    let raw = span_from_vec(@hostile)
+    stamp_header(raw, SNAP_VERSION)
+    endian_write_u16_le(raw, SNAP_HEADER_LEN, 1)
+    endian_write_u32_le(raw, SNAP_HEADER_LEN + 2, (MAX_SNAPSHOT_RECORD + 1) as u32)
+    var reader = match snap_reader(raw)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the header opens"
+            return 1
+    match reader.next()
+        Err(e) => assert_cap(e)
+        Ok(_) =>
+            assert false, "a declared body past the size cap"
+    0
+
+[[test]]
+fn test_snapshot_ignores_unknown_header_flags() -> i32
+    var buf: [64]u8 = [0; 64]
+    let n: i64 = match write_sample(@buf)
+        Ok(wrote) => wrote
+        Err(_) =>
+            assert false, "the sample fits"
+            return 1
+    buf[6] = 255 as u8
+    buf[7] = 255 as u8
+    var reader = match snap_reader(span_from_ptr<u8>(@buf[0], n))
+        Ok(r) => r
+        Err(_) =>
+            assert false, "flags are not part of the magic"
+            return 1
+    let rec = match reader.next()
+        Ok(item) =>
+            match item
+                Some(r) => r
+                None =>
+                    assert false, "the record survives unknown flags"
+                    return 1
+        Err(_) =>
+            assert false, "the record is whole"
+            return 1
+    var spec: [1]FieldSpec = [num_spec(1, "seq", true)]
+    var slots: [1]FieldSlot = [empty_slot(0)]
+    match snap_fields(rec.body, @spec, @slots)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the field still parses"
+            return 1
+    assert slots[0].num == 42, "the value"
+    var newer: [64]u8 = [0; 64]
+    for i in 0..n
+        newer[i] = buf[i]
+    endian_write_u16_le(@newer, 4, 2)
+    var again = match snap_reader(span_from_ptr<u8>(@newer[0], n))
+        Ok(r) => r
+        Err(_) =>
+            assert false, "version 2 still opens"
+            return 1
+    assert again.header().version == 2, "the newer version is kept"
+    0
