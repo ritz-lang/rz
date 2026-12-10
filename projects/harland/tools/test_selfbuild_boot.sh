@@ -1,8 +1,14 @@
 #!/bin/bash
-# The compiler builds itself on Harland (M1.6): one boot of the dev-box
-# image in which the guest's own rz builds ritz1 from /src/rz with the
-# image's ritz1_bootstrap -> rllvm -> rld, and the binary it makes is the
-# one the Linux toolchain makes from the same tree, byte for byte.
+# Harland builds its own programs: one boot of the dev-box image in which the
+# guest's own rz builds one [[bin]] from /src/rz with the image's
+# ritz1_bootstrap -> rllvm -> rld, and the binary it makes is the one the
+# Linux toolchain makes from the same tree, byte for byte. The TARGET is
+#
+#   ritz1   `rz build projects/ritz/ritz1 --bin ritz1.harland`: the compiler
+#           builds itself (M1.6)
+#   netd    `rz build projects/harland/system --bin netd`: the network
+#           service, the first step to swapping in a netd built on the guest
+#           (docs/NETD_LIVE_SWAP.md section 7, N1)
 #
 # The image is the dev box's (projects/indium/Makefile, DEVBOX_INITRAMFS),
 # assembled from the gate's OS build like every boot step:
@@ -16,13 +22,14 @@
 #
 # The TAR is \harland\initramfs.tar on the ESP, as `make shell` boots it: the
 # loader keeps it in boot memory and the kernel adopts its files in place.
-# \harland\cmdline is `-- run=/test/selfbuild_check`, so init starts the
-# program, prints "[init] run /test/selfbuild_check exited N" and powers off.
+# \harland\cmdline is `-- run=/test/selfbuild_check /src/rz/PACKAGE BIN`, so
+# init starts the program, prints "[init] run /test/selfbuild_check exited N"
+# and powers off.
 #
 # selfbuild_check (projects/harland/tier1/src/selfbuild_check.ritz) runs
-# `rz build /src/rz/projects/ritz/ritz1`, prints the linked ritz1.harland's
-# size and sha256 (the sha256 again alone, as "SELFBUILD_SHA256 <hex>"),
-# writes it to /var/ritz1.harland and syncs /var. kfs saves /var to
+# `rz build /src/rz/PACKAGE --bin BIN`, prints the linked ELF's size and
+# sha256 (the sha256 again alone, as "SELFBUILD_SHA256 <hex>"), writes it to
+# /var/BIN and syncs /var. kfs saves /var to
 # virtio-blk device 1, a blank raw disk here (device 0 is an empty
 # placeholder: the initramfs comes from the ESP). After power-off
 # tools/selfbuild_copyout.py takes the file out of the disk's goliath image
@@ -45,12 +52,12 @@
 # times the cap; REQUIRE_KVM=1 makes TCG a SKIP (exit 0) instead, for the
 # gate.
 #
-# Usage: tools/test_selfbuild_boot.sh
+# Usage: tools/test_selfbuild_boot.sh [ritz1|netd]   (default ritz1)
 #        SKIP_BUILD=1    consume the existing out/<compiler>/<profile>/ image
 #        BOOT_TIMEOUT=N  seconds the boot may take (default 600; TCG: x4)
 #        KEEP_WORK=DIR   copy the serial log (selfbuild.log), the host's
-#                        reference (ritz1.reference) and the guest's
-#                        ritz1.harland into DIR
+#                        reference (BIN.reference) and the guest's BIN into
+#                        DIR
 #        OVMF_CODE=F     OVMF firmware (default: search the usual paths)
 #
 # Exit: 0 pass (or the REQUIRE_KVM skip); 1 a check or a build failed; 3 a
@@ -65,6 +72,14 @@ ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
+
+# PACKAGE (below /src/rz), BIN, and the known-failures/ unit of its hash.
+TARGET="${1:-ritz1}"
+case "$TARGET" in
+    ritz1) PACKAGE=projects/ritz/ritz1; BIN=ritz1.harland; SHA_CHECK=selfbuild-sha256 ;;
+    netd) PACKAGE=projects/harland/system; BIN=netd; SHA_CHECK=netd-sha256 ;;
+    *) echo "usage: $0 [ritz1|netd]" >&2; exit 2 ;;
+esac
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
 command -v python3 >/dev/null || setup_error "python3 not found"
@@ -128,7 +143,7 @@ for f in "$HOST_RZ" "$HOST_COMPILER" "$HOST_RLLVM" "$HOST_RLD"; do
 done
 
 WORK="$(mktemp -d)" || setup_error "mktemp -d failed"
-trap '[ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && cp "$WORK"/selfbuild.log "$WORK"/ritz1.reference "$WORK"/ritz1.harland "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
+trap '[ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && cp "$WORK"/selfbuild.log "$WORK/$BIN.reference" "$WORK/$BIN" "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 
 python3 "$PROJECTS_DIR/indium/tools/src_layer.py" stage --root "$ROOT_DIR" --out "$WORK/src" \
     > "$WORK/src.log" 2>&1
@@ -151,12 +166,13 @@ ln -s "$HOST_RLLVM" "$REF/bin/rllvm"
 ln -s "$HOST_RLD" "$REF/bin/rld"
 ln -s "$SHIM" "$REF/lib/ritz_start.o"
 ln -s "$LINK_SCRIPT" "$REF/lib/linker_pie.ld"
-(cd "$REF/src/rz" && "$HOST_RZ" build --image-root "$REF" projects/ritz/ritz1) > "$WORK/ref.log" 2>&1 \
-    || { cat "$WORK/ref.log"; echo "FAIL: the host's reference build of ritz1 failed"; exit 1; }
-cp "$REF/src/rz/projects/ritz/ritz1/build/debug/ritz1.harland" "$WORK/ritz1.reference"
+REFERENCE="$WORK/$BIN.reference"
+(cd "$REF/src/rz" && "$HOST_RZ" build --image-root "$REF" "$PACKAGE" --bin "$BIN") > "$WORK/ref.log" 2>&1 \
+    || { cat "$WORK/ref.log"; echo "FAIL: the host's reference build of $BIN failed"; exit 1; }
+cp "$REF/src/rz/$PACKAGE/build/debug/$BIN" "$REFERENCE"
 rm -rf "$REF"
-REF_SHA="$(sha256sum "$WORK/ritz1.reference" | cut -d' ' -f1)"
-echo "reference: ritz1.harland $(stat -c %s "$WORK/ritz1.reference") bytes sha256 $REF_SHA (host, the guest's plan)"
+REF_SHA="$(sha256sum "$REFERENCE" | cut -d' ' -f1)"
+echo "reference: $BIN $(stat -c %s "$REFERENCE") bytes sha256 $REF_SHA (host, the guest's plan)"
 
 ESP="$WORK/esp"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
@@ -168,7 +184,7 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-di
 echo "image: $(stat -c %s "$ESP/harland/initramfs.tar") bytes, /src/rz layer $(stat -c %s "$WORK/src/src.tar") bytes"
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
-printf '%s\n' "-- run=/test/selfbuild_check" > "$ESP/harland/cmdline"
+printf '%s\n' "-- run=/test/selfbuild_check /src/rz/$PACKAGE $BIN" > "$ESP/harland/cmdline"
 VARS=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then
@@ -185,7 +201,7 @@ truncate -s 1M "$WORK/placeholder.img"
 truncate -s 256M "$WORK/data.img"
 
 LOG="$WORK/selfbuild.log"
-echo "--- boot: selfbuild_check (timeout ${TIMEOUT}s)"
+echo "--- boot: selfbuild_check $PACKAGE $BIN (timeout ${TIMEOUT}s)"
 started=$(date +%s)
 timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m "$GUEST_MEM" \
     -display none -vga none -no-reboot -monitor none -serial "file:$LOG" \
@@ -233,15 +249,16 @@ fi
 grep -aqF "[selfbuild] ALL PASSED" "$LOG" || { echo "FAIL: selfbuild_check did not report ALL PASSED"; rc=1; }
 grep -aqF "[init] run /test/selfbuild_check exited 0" "$LOG" \
     || { echo "FAIL: init's run mode did not report selfbuild_check's exit 0"; rc=1; }
-python3 "$SCRIPT_DIR/selfbuild_copyout.py" "$LOG" "$WORK/data.img" "$WORK/ritz1.harland" \
-    --goliath "$GOLIATH" || rc=1
-if [ "$rc" -eq 0 ] && [ "$(head -c 4 "$WORK/ritz1.harland" | od -An -tx1 | tr -d ' ')" != "7f454c46" ]; then
-    echo "FAIL: the copied ritz1.harland is not an ELF"
+GUEST_ELF="$WORK/$BIN"
+python3 "$SCRIPT_DIR/selfbuild_copyout.py" "$LOG" "$WORK/data.img" "$GUEST_ELF" \
+    --goliath "$GOLIATH" --name "$BIN" || rc=1
+if [ "$rc" -eq 0 ] && [ "$(head -c 4 "$GUEST_ELF" | od -An -tx1 | tr -d ' ')" != "7f454c46" ]; then
+    echo "FAIL: the copied $BIN is not an ELF"
     rc=1
 fi
 # The hash comparison is the check known-failures/ may excuse: a mismatch
 # it lists is advisory, and a match while it is listed fails (strict xpass).
-SHA_UNIT="harland/tools/test_selfbuild_boot.sh selfbuild-sha256"
+SHA_UNIT="harland/tools/test_selfbuild_boot.sh $SHA_CHECK"
 identical="not yet byte-identical to the host's build (known failure)"
 guest_sha="$(grep -aoE "SELFBUILD_SHA256 [0-9a-f]{64}" "$LOG" | head -1 | cut -d' ' -f2)"
 if [ -z "$guest_sha" ]; then
@@ -257,21 +274,21 @@ else
             echo "byte-identical: guest sha256 $guest_sha = host sha256 $REF_SHA"
             identical="byte-identical to the host's build" ;;
         known*)
-            echo "KNOWN: the guest's ritz1.harland is not the host's: guest sha256 $guest_sha, host sha256 $REF_SHA"
+            echo "KNOWN: the guest's $BIN is not the host's: guest sha256 $guest_sha, host sha256 $REF_SHA"
             echo "  excused by ${verdict#known	}" ;;
         xpass*)
             echo "FAIL: byte-identical (sha256 $guest_sha), but known-failures/ still excuses it: delete the entry"
             echo "  ${verdict#xpass	}"
             rc=1 ;;
         *)
-            echo "FAIL: the guest's ritz1.harland is not the host's: guest sha256 $guest_sha, host sha256 $REF_SHA"
+            echo "FAIL: the guest's $BIN is not the host's: guest sha256 $guest_sha, host sha256 $REF_SHA"
             rc=1 ;;
     esac
-    if [ "$status" = fail ] && [ -f "$WORK/ritz1.harland" ]; then
-        echo "first difference (byte offset, guest, host): $(cmp -l "$WORK/ritz1.harland" "$WORK/ritz1.reference" 2>&1 | head -1)"
+    if [ "$status" = fail ] && [ -f "$GUEST_ELF" ]; then
+        echo "first difference (byte offset, guest, host): $(cmp -l "$GUEST_ELF" "$REFERENCE" 2>&1 | head -1)"
     fi
 fi
-echo "selfbuild: boot wall ${wall}s ($ACCEL)"
+echo "selfbuild: $BIN boot wall ${wall}s ($ACCEL)"
 if [ "$rc" -ne 0 ]; then
     echo "----- serial tail -----"
     tail -c 3000 "$LOG" | tr -d '\r'
@@ -279,5 +296,5 @@ if [ "$rc" -ne 0 ]; then
     echo "-----------------------"
     exit 1
 fi
-echo "PASS: the guest built ritz1 with ritz1_bootstrap -> rllvm -> rld, $identical ($ACCEL)"
+echo "PASS: the guest built $BIN with ritz1_bootstrap -> rllvm -> rld, $identical ($ACCEL)"
 exit 0

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Borque's `verify` for ritz (.borque/profile.toml, AGAST #3722): gate a room's
+# Borque's `verify` for ritz (.borque/profile.toml): gate a room's
 # HEAD and BLOCK until the verdict, exiting with the gate's own code.
 #
 #   .borque/verify.sh <worktree> <room>      e.g. ... ritz-task-3722

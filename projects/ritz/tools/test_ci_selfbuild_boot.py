@@ -66,7 +66,7 @@ def transcript(elf: bytes, *, sha: str | None = None, size: int | None = None,
     """A serial log as selfbuild_check writes it."""
     digest = sha or hashlib.sha256(elf).hexdigest()
     lines = [
-        "[selfbuild] building /src/rz/projects/ritz/ritz1 on the guest",
+        "[selfbuild] building ritz1.harland of /src/rz/projects/ritz/ritz1 on the guest",
         "Building ritz1",
         "[selfbuild] build ok in 123456 ms",
         f"[selfbuild] elf {size if size is not None else len(elf)} bytes sha256 {digest}",
@@ -123,7 +123,7 @@ def test_the_step_script_and_guest_keep_their_contract():
     script = (REPO / SCRIPT).read_text()
     guest = GUEST.read_text()
     steps = _build_all()
-    [boot] = _indices(steps, SCRIPT)
+    [boot, netd] = _indices(steps, SCRIPT)
     [selfhost] = _indices(steps, SELFHOST)
     step = steps[boot]
     uploads = [i for i, s in enumerate(steps) if "upload-artifact" in str(s.get("uses", ""))]
@@ -135,10 +135,13 @@ def test_the_step_script_and_guest_keep_their_contract():
 
     assert_rows(check, [
         ("order", (boot > selfhost, "runs after the self-host boot")),
-        ("upload", (bool(uploads) and min(uploads) > boot, "selfbuild.log is uploaded")),
+        ("upload", (bool(uploads) and min(uploads) > netd, "selfbuild.log is uploaded")),
+        ("netd", (netd == boot + 1 and steps[netd]["run"].rstrip().endswith("test_selfbuild_boot.sh netd")
+                  and "boot-logs/selfbuild-netd" in steps[netd]["run"],
+                  "the netd build boots next, into its own logs")),
         ("gates", ("continue-on-error" not in step and "|| true" not in step["run"],
                    "the step gates for real")),
-        ("parsed", (len(parsed) == 1 and not parsed[0].is_setup, "ci_local runs it")),
+        ("parsed", (len(parsed) == 2 and not any(p.is_setup for p in parsed), "ci_local runs both")),
         ("cap", (default < step["timeout-minutes"] * 60, "BOOT_TIMEOUT under the step timeout")),
         *[(word, (word in step["run"], f"the step sets {word}"))
           for word in ("REQUIRE_KVM=1", "SKIP_BUILD=1", "KEEP_WORK=", "boot-logs/selfbuild")],
@@ -151,15 +154,17 @@ def test_the_step_script_and_guest_keep_their_contract():
         *[(f"script {w}", (script, w)) for w in (
             "os_out.sh", "accel_setup", "src_layer.py", "--layer",
             ":/lib/ritz_start.o", ":/lib/linker_pie.ld",
-            "run=/test/selfbuild_check", "selfbuild_copyout.py", "ritz1.harland",
+            "run=/test/selfbuild_check /src/rz/$PACKAGE $BIN", "selfbuild_copyout.py",
+            "PACKAGE=projects/ritz/ritz1; BIN=ritz1.harland",
+            "PACKAGE=projects/harland/system; BIN=netd", '--bin "$BIN"', '--name "$BIN"',
             "GUEST_MEM=2G", '-m "$GUEST_MEM"', "Free pages:", "-vga none",
             "[exit] free pages low water", "PEAK_BUDGET_MIB",
             "data.img", "drive=data", '--goliath "$GOLIATH"',
             "build --image-root", "SELFBUILD_SHA256",
             "guest sha256 $guest_sha, host sha256 $REF_SHA")],
         *[(f"guest {w}", (guest, w)) for w in (
-            '"/bin/rz"', '"build"', '"/src/rz/projects/ritz/ritz1"',
-            '"/var/ritz1.harland"', "sync()", '"SELFBUILD_SHA256 {sha')],
+            '"/bin/rz"', '"build"', '"--bin"', '"/var"', "sync()",
+            '"SELFBUILD_SHA256 {sha')],
     ])
 
 
@@ -326,9 +331,10 @@ def goliath(tmp_path_factory) -> str:
     return str(stub)
 
 
-def stub_tree(root: bytes, file_id: bytes, data: bytes) -> list[tuple[bytes, bytes]]:
-    """The stub CLI's tree: a root naming IMAGE_PATH = `data` at `file_id`."""
-    return [(root, copyout.IMAGE_PATH.encode() + b"\n" + file_id.hex().encode()),
+def stub_tree(root: bytes, file_id: bytes, data: bytes,
+              name: str = "ritz1.harland") -> list[tuple[bytes, bytes]]:
+    """The stub CLI's tree: a root naming /<name> = `data` at `file_id`."""
+    return [(root, b"/" + name.encode() + b"\n" + file_id.hex().encode()),
             (file_id, data)]
 
 
@@ -359,6 +365,29 @@ def test_copyout_accepts_only_the_guests_elf(var_disk, goliath):
         ("not an image", (transcript(ELF_BYTES), disk([(1, b"not a goliath image" * 4)]),
                           "no goliath image")),
     ])
+
+
+@pytest.mark.integration
+def test_cli_names_the_file_the_guest_saved(tmp_path, goliath):
+    """--name netd reads /var/netd off the disk and the guest's netd lines;
+    a log that saved ritz1.harland instead is refused."""
+    image = goliath_image(b"\5" * 32, stub_tree(b"\5" * 32, b"\6" * 32, ELF_BYTES, "netd"))
+    raw = tmp_path / "data.img"
+    raw.write_bytes(disk([(1, image)], sectors=gdisk.HEADERS + len(image) // gdisk.SECTOR + 2))
+    netd_log = transcript(ELF_BYTES).replace(b"/var/ritz1.harland", b"/var/netd")
+    out = tmp_path / "netd"
+
+    def run(log: bytes):
+        (tmp_path / "selfbuild.log").write_bytes(log)
+        return subprocess.run([sys.executable, str(COPYOUT), str(tmp_path / "selfbuild.log"),
+                               str(raw), str(out), "--goliath", goliath, "--name", "netd"],
+                              capture_output=True, text=True)
+
+    ok = run(netd_log)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert out.read_bytes() == ELF_BYTES and f"netd {len(ELF_BYTES)} bytes" in ok.stdout
+    refused = run(transcript(ELF_BYTES))
+    assert refused.returncode == 1 and "did not save" in refused.stdout
 
 
 @pytest.mark.integration

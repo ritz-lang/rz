@@ -333,7 +333,7 @@ def test_init_prism_v2_starts_the_split_session_and_never_rzsh():
     module = INIT.read_text()
     # mode=prism-v2 starts prismd as the broker's display server, then
     # prism-session, and falls back to the v1 session when either is not in
-    # the image, fails, or exits (AGAST #5717).
+    # the image, fails, or exits.
     assert "run_split_session()" in source, source
     assert '"/bin/prismd", "--broker"' in module, module
     assert '"/bin/prism-session"' in module, module

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Which Claude account a ritz task room runs on (AGAST #4699).
+# Which Claude account a ritz task room runs on.
 #
 #   .claude/room-account.sh <room>              = --describe
 #   .claude/room-account.sh --describe <room>   one line, no secret: which account
@@ -38,7 +38,7 @@
 #   /an/env/file   a host-local file of CLAUDE_CODE_OAUTH_TOKEN= and/or
 #                  CLAUDE_CONFIG_DIR= lines (a `claude setup-token` token);
 #                  KEY=VALUE only, no quotes, no other keys
-# No key: the room keeps the unit's environment (adele.env), as before #4699.
+# No key: the room keeps the unit's environment (adele.env).
 # Account names live in host.env only, never in this repo: a test keeps them
 # out (projects/ritz/tools/test_room_account.py).
 #

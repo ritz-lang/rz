@@ -1121,6 +1121,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_selfhost_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/selfbuild" REQUIRE_KVM=1 SKIP_BUILD=1 '
         "bash projects/harland/tools/test_selfbuild_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/selfbuild-netd" REQUIRE_KVM=1 SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_selfbuild_boot.sh netd",
     ]
 
 
@@ -1856,16 +1858,17 @@ def test_boot_steps_without_a_diff_base_all_run(boots, capsys):
 
 def test_is_boot_step_matches_the_workflows_boot_steps():
     """Every `Boot ...` step is a boot step, "Bootstrap ..." is not, and there
-    are 33 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
+    are 34 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
     #5115's Prism boot, the self-host image boot #5233, the dig boot #5123,
     the resolvd boot #5130, the two-profile resolve boot #5131, the DNS
-    acceptance boot on fakelan #5133, the guest's ritz1 build #5688,
+    acceptance boot on fakelan #5133, the guest's ritz1 build #5688 and its
+    netd build,
     Prism's ping by name on fakelan #5726, /bin/rperf from rzsh #5742 and
     /bin/grab against its HTTP(S) fixture #5167, and the virtio tablet and
     mouse through the input syscalls #5890, the SVM guest #6255, less the
     second self-hosted image's Tier-1 boot #6107)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 33, names
+    assert len(names) == 34, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")

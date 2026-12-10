@@ -137,7 +137,7 @@ import prism_frame  # noqa: E402  (the demo's grey background and triangle)
 
 # The focused pane's rim.
 ACCENT = (0x7E, 0xC8, 0xE3)
-# Super+Space opens the second pane; Alt+Tab moves focus (AGAST #5305).
+# Super+Space opens the second pane; Alt+Tab moves focus.
 SUPER_SPACE = "meta_l-spc"
 ALT_TAB = "alt-tab"
 # The WM chords the session's grab table takes (AGAST #5674): Alt+Enter
@@ -175,7 +175,7 @@ SAMPLE_STEP = 4
 # every BAR_STEP-th pixel of its rows.
 ART_STEP = 16
 BAR_STEP = 2
-# The smallest frame the boot accepts (AGAST #5459). Under it the screen is
+# The smallest frame the boot accepts. Under it the screen is
 # the firmware's 1280x800 default, not the 1600x900 mode the harness asks
 # QEMU's VGA EDID to advertise.
 MIN_WIDTH = 1400
