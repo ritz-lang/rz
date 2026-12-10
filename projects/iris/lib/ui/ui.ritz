@@ -1,0 +1,531 @@
+# iris.ui runtime: one surface's frames, input and accessibility tree
+# (docs/DESIGN.md §6, §7).
+#
+# `show` takes the tree an app's `view` returned and turns it into a frame:
+# each node becomes an element (its role, name, message, focus state) and a
+# box of an iris.core layout tree, matched against the last frame so layout
+# and paint redo only what changed. Pointer and key input are resolved
+# against the frame into the app's messages; focus, the pressed button and
+# the hovered node live here, kept from frame to frame by each node's
+# identity, its key path. The elements are the accessibility tree: a test
+# finds nodes by role and name and drives them as a user would.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.math.round { ceil, round }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+
+import imaging.image { Image }
+import iris.core.diff { reconcile }
+import iris.core.geom { Insets, Rect, Size }
+import iris.core.layout { Measure, layout }
+import iris.core.paint { Damage, PaintKey, PaintList, PaintOp }
+import iris.core.pixels { PixelBuffer, PixelRect }
+import iris.core.raster { GlyphMask, GlyphSource, rasterize }
+import iris.core.style { Style }
+import iris.core.theme { Radius, Surface, Theme, Tone, TypeRole }
+import iris.core.tree { LayoutTree, NodeId, layout_tree_new }
+import iris.ui.key { Key }
+import iris.ui.node { KeyHandler, Node, Role, Widget }
+
+# A line box is this many times its type size tall.
+const LINE_HEIGHT: f32 = 1.25
+const ROOT_ID: u64 = 0xcbf29ce484222325
+const ID_PRIME: u64 = 0x100000001b3
+const BUTTON_KIND: u64 = 6
+
+# A node of the frame on show. It names the same node only until the next
+# `show`; find it again after one.
+pub struct UiNode
+    index: i64
+
+impl UiNode
+    # True when both name the same node.
+    pub fn eq(self: UiNode, other: UiNode) -> bool
+        self.index == other.index
+
+# One node of the frame, flattened in tree order.
+struct Element<M>
+    id: u64                     # the key path: the same node in every frame
+    parent: Option<i64>
+    depth: i64
+    layout: NodeId
+    role: Role
+    name: String
+    content: String             # the text it draws; empty for none
+    pad: Insets
+    surface: Option<Surface>
+    tone: Tone
+    type_role: TypeRole
+    rounded: bool
+    click: Option<i64>          # its slot in `Ui.messages`
+    on_key: Option<i64>         # its slot in `Ui.handlers`
+    focusable: bool
+    autofocus: bool
+
+# Each leaf's measured size, by element index: what layout asks a leaf.
+struct LeafSizes
+    sizes: Vec<Size>
+
+impl Measure for LeafSizes
+    fn measure(self: @&LeafSizes, content: i64, available: Size) -> Size
+        self.sizes.get(content)
+
+# One surface's runtime: the frame on show and the input state around it.
+# `G` is the face text is measured and painted with.
+pub struct Ui<M, G>
+    glyphs: G
+    theme: Theme
+    viewport: Size              # logical pixels
+    scale: f32                  # physical pixels per logical pixel
+    elements: Vec<Element<M>>
+    messages: Vec<Option<M>>    # each clickable element's message, until sent
+    handlers: Vec<KeyHandler<M>>    # each `on_key` element's handler
+    tree: LayoutTree
+    root: Option<NodeId>        # None before the first frame
+    focus: Option<u64>
+    pressed: Option<u64>
+    paint: PaintList
+    pending: Damage             # changed since the last `render`
+    whole: bool                 # the next frame repaints everything
+
+impl<M, G: GlyphSource> Ui<M, G>
+    # A surface `viewport` logical pixels big at `scale`, painted with
+    # `theme` and `glyphs`. It shows nothing until the first `show`.
+    pub fn new(glyphs: G, theme: Theme, viewport: Size, scale: f32) -> Ui<M, G>
+        Ui {
+            glyphs: glyphs,
+            theme: theme,
+            viewport: viewport,
+            scale: scale,
+            elements: vec_new<Element<M>>(),
+            messages: vec_new<Option<M>>(),
+            handlers: vec_new<KeyHandler<M>>(),
+            tree: layout_tree_new(),
+            root: None,
+            focus: None,
+            pressed: None,
+            paint: PaintList.new(),
+            pending: Damage.none(),
+            whole: true
+        }
+
+    # Makes the surface `viewport` logical pixels big at `scale`. The next
+    # `show` lays out and repaints everything.
+    pub fn resize(self: @&Ui<M, G>, viewport: Size, scale: f32)
+        self.viewport = viewport
+        self.scale = scale
+        self.whole = true
+        self.tree.mark_all_dirty()
+
+    # Shows `view` as the next frame: laid out against the last, its focus
+    # carried over by identity, its changed pixels added to the damage.
+    pub fn show(self: @&Ui<M, G>, view: Node<M>)
+        self.elements.clear()
+        self.messages.clear()
+        self.handlers.clear()
+        var next: LayoutTree = layout_tree_new()
+        var sizes: LeafSizes = LeafSizes { sizes: vec_new<Size>() }
+        let next_root: NodeId = self.lower(@&next, @&sizes, view, None, ROOT_ID, 0)
+        match self.root
+            Some(last_root) =>
+                if not self.whole
+                    reconcile(@self.tree, last_root, @&next, next_root)
+            None => pass
+        layout(@&next, next_root, self.viewport, @&sizes)
+        self.tree = next
+        self.root = Some(next_root)
+        self.settle_focus()
+        self.repaint()
+
+    # The physical pixel size of the surface.
+    pub fn pixel_width(self: @Ui<M, G>) -> i64
+        ceil((self.viewport.width * self.scale) as f64) as i64
+
+    pub fn pixel_height(self: @Ui<M, G>) -> i64
+        ceil((self.viewport.height * self.scale) as f64) as i64
+
+    # This frame's drawing, back to front.
+    pub fn paint_list(self: @Ui<M, G>) -> @PaintList
+        @self.paint
+
+    # The physical pixels that changed since the last `render`.
+    pub fn damage(self: @Ui<M, G>) -> @Damage
+        @self.pending
+
+    # Paints what changed since the last `render` into `out`, the surface's
+    # pixels as the last render left them, and returns that damage: what a
+    # commit tells the compositor.
+    pub fn render(self: @&Ui<M, G>, images: [Image], out: @&PixelBuffer) -> Damage
+        rasterize(@self.paint, @self.theme, images, @&self.glyphs, @self.pending, out)
+        var done: Damage = Damage.none()
+        for k in 0..self.pending.len()
+            done.add(self.pending.get(k))
+        self.pending = Damage.none()
+        done
+
+    # ---- pointer -------------------------------------------------------------
+
+    # A press at (`x`, `y`), in logical pixels: the clickable node under it is
+    # pressed, and takes focus if it can.
+    pub fn pointer_down(self: @&Ui<M, G>, x: f32, y: f32)
+        match self.hit(x, y)
+            Some(i) =>
+                let el: @Element<M> = @self.elements[i]
+                self.pressed = Some(el.id)
+                if el.focusable
+                    self.focus = Some(el.id)
+            None => self.pressed = None
+        self.repaint()
+
+    # A release at (`x`, `y`): a click when it is over the node the press
+    # was, whose message it returns. A frame hands each message out once.
+    pub fn pointer_up(self: @&Ui<M, G>, x: f32, y: f32) -> Option<M>
+        let was: Option<u64> = self.pressed
+        self.pressed = None
+        self.repaint()
+        let i: i64 = self.hit(x, y)?
+        let pressed: u64 = was?
+        if pressed != self.elements[i].id
+            return None
+        self.take_message(i)
+
+    # The top-most clickable node at (`x`, `y`), or None.
+    pub fn hit_test(self: @Ui<M, G>, x: f32, y: f32) -> Option<UiNode>
+        let i: i64 = self.hit(x, y)?
+        Some(UiNode { index: i })
+
+    # ---- keyboard ------------------------------------------------------------
+
+    # A key press. Tab and Shift+Tab move focus; Enter or Space on a focused
+    # button clicks it; any other key bubbles from the focused node up to the
+    # first `on_key` that wants it. Returns the message it made, if any.
+    pub fn key(self: @&Ui<M, G>, key: Key) -> Option<M>
+        match key
+            Tab =>
+                self.move_focus(1)
+                return None
+            BackTab =>
+                self.move_focus(-1)
+                return None
+            _ => pass
+        match self.focused_index()
+            Some(f) =>
+                if key.activates() and self.elements[f].click.is_some()
+                    return self.take_message(f)
+                self.bubble(f, key)
+            None =>
+                if self.elements.len() == 0
+                    return None
+                self.bubble(0, key)
+
+    # ---- the accessibility tree ----------------------------------------------
+
+    # How many nodes the frame has.
+    pub fn len(self: @Ui<M, G>) -> i64
+        self.elements.len()
+
+    # The root node, or None before the first frame.
+    pub fn root(self: @Ui<M, G>) -> Option<UiNode>
+        if self.elements.len() == 0
+            return None
+        Some(UiNode { index: 0 })
+
+    # The first node, in tree order, with `role` and accessible name `name`.
+    pub fn find(self: @Ui<M, G>, role: Role, name: StrView) -> Option<UiNode>
+        for i in 0..self.elements.len()
+            let el: @Element<M> = @self.elements[i]
+            if el.role == role and el.name.as_view().eq(name)
+                return Some(UiNode { index: i })
+        None
+
+    # The first node, in tree order, with `role`.
+    pub fn find_role(self: @Ui<M, G>, role: Role) -> Option<UiNode>
+        for i in 0..self.elements.len()
+            if self.elements[i].role == role
+                return Some(UiNode { index: i })
+        None
+
+    # The node with focus, or None.
+    pub fn focused(self: @Ui<M, G>) -> Option<UiNode>
+        let i: i64 = self.focused_index()?
+        Some(UiNode { index: i })
+
+    # What `node` is.
+    pub fn role(self: @Ui<M, G>, node: UiNode) -> Role
+        self.elements[node.index].role
+
+    # `node`'s accessible name: its label, else its text.
+    pub fn name(self: @Ui<M, G>, node: UiNode) -> StrView
+        self.elements[node.index].name.as_view()
+
+    # The node `node` is a child of, or None for the root.
+    pub fn parent(self: @Ui<M, G>, node: UiNode) -> Option<UiNode>
+        let p: i64 = self.elements[node.index].parent?
+        Some(UiNode { index: p })
+
+    # How many ancestors `node` has.
+    pub fn depth(self: @Ui<M, G>, node: UiNode) -> i64
+        self.elements[node.index].depth
+
+    # Where `node` is on the surface, in logical pixels.
+    pub fn bounds(self: @Ui<M, G>, node: UiNode) -> Rect
+        self.tree.rect(self.elements[node.index].layout).unwrap_or(empty_rect())
+
+    # True when `node` has focus.
+    pub fn is_focused(self: @Ui<M, G>, node: UiNode) -> bool
+        match self.focus
+            Some(id) => id == self.elements[node.index].id
+            None => false
+
+    # True when `node` is a stop of Tab's focus order.
+    pub fn is_focusable(self: @Ui<M, G>, node: UiNode) -> bool
+        self.elements[node.index].focusable
+
+    # True when a click on `node` sends a message.
+    pub fn is_clickable(self: @Ui<M, G>, node: UiNode) -> bool
+        self.elements[node.index].click.is_some()
+
+    # True while `node` is pressed by the pointer.
+    pub fn is_pressed(self: @Ui<M, G>, node: UiNode) -> bool
+        match self.pressed
+            Some(id) => id == self.elements[node.index].id
+            None => false
+
+    # ---- frame building ------------------------------------------------------
+
+    # Lowers `n` and its subtree into `tree`, an element per node in tree
+    # order, and returns its box.
+    fn lower(
+        self: @&Ui<M, G>,
+        tree: @&LayoutTree,
+        sizes: @&LeafSizes,
+        n: Node<M>,
+        parent: Option<i64>,
+        id: u64,
+        depth: i64
+    ) -> NodeId
+        let index: i64 = self.elements.len()
+        let style: Style = self.resolved_style(@n)
+        let name: String = String.from(n.name())
+        let content: String = String.from(n.content())
+        sizes.sizes.push(self.text_size(content.as_view(), n.type_role))
+        let rounded: bool = widget_kind(@n.widget) == BUTTON_KIND
+        let box: NodeId = match n.widget
+            Row => tree.row(style)
+            Column => tree.column(style)
+            Stack => tree.stack(style)
+            Grid(cols, rows) => tree.grid(span_from_vec(@cols), span_from_vec(@rows), style)
+            Spacer | Text | Button => tree.leaf(index, style)
+        match n.key
+            Some(k) => tree.set_key(box, k)
+            None => pass
+        var click: Option<i64> = None
+        if n.on_click.is_some()
+            click = Some(self.messages.len())
+        var on_key: Option<i64> = None
+        match n.on_key
+            Some(handler) =>
+                on_key = Some(self.handlers.len())
+                self.handlers.push(handler)
+            None => pass
+        let el: Element<M> = Element {
+            id: id,
+            parent: parent,
+            depth: depth,
+            layout: box,
+            role: n.role,
+            name: name,
+            content: content,
+            pad: style.pad,
+            surface: n.surface,
+            tone: n.tone,
+            type_role: n.type_role,
+            rounded: rounded,
+            click: click,
+            on_key: on_key,
+            focusable: n.focusable,
+            autofocus: n.autofocus
+        }
+        self.elements.push(el)
+        if click.is_some()
+            self.messages.push(n.on_click)
+        var kids: Vec<Node<M>> = n.children
+        var position: i64 = 0
+        while kids.len() > 0
+            let child: Node<M> = kids.remove(0)
+            let child_id: u64 = identity(id, child.key, position, @child.widget)
+            let child_box: NodeId = self.lower(tree, sizes, child, Some(index), child_id, depth + 1)
+            tree.add_child(box, child_box)
+            position += 1
+        box
+
+    # `n`'s layout style, its theme spacing resolved to logical pixels.
+    fn resolved_style(self: @Ui<M, G>, n: @Node<M>) -> Style
+        var style: Style = n.style
+        match n.pad
+            Some(space) => style = style.pad(Insets.all(self.theme.space(space)))
+            None => pass
+        match n.gap
+            Some(space) => style = style.gap(self.theme.space(space))
+            None => pass
+        style
+
+    # The line box of `content` in `role`'s type: its glyphs' advances wide.
+    fn text_size(self: @&Ui<M, G>, content: StrView, role: TypeRole) -> Size
+        if content.len == 0
+            return Size { width: 0.0, height: 0.0 }
+        let size: f32 = self.theme.type_size(role)
+        let size_px: i64 = round((size * self.scale) as f64) as i64
+        var advance: f32 = 0.0
+        let bytes: [u8] = content.as_bytes()
+        var i: i64 = 0
+        while i < bytes.len
+            let unit: Utf8Unit = utf8_unit_at(bytes, i)
+            i += unit.len
+            match self.glyphs.glyph(unit.cp, size_px)
+                Some(mask) =>
+                    advance += mask.advance
+                None => pass
+        Size { width: advance / self.scale, height: size * LINE_HEIGHT }
+
+    # Keeps focus on the node that had it, if it is still focusable; else
+    # gives it to the first `autofocus` node, if any.
+    fn settle_focus(self: @&Ui<M, G>)
+        if self.focused_index().is_some()
+            return
+        self.focus = None
+        for i in 0..self.elements.len()
+            let el: @Element<M> = @self.elements[i]
+            if el.autofocus and el.focusable
+                self.focus = Some(el.id)
+                return
+
+    # Moves focus `step` stops along the focus order, wrapping at its ends;
+    # from no focus, Tab starts at the first stop and Shift+Tab at the last.
+    fn move_focus(self: @&Ui<M, G>, step: i64)
+        var stops: Vec<i64> = vec_new<i64>()
+        var current: i64 = -1
+        for i in 0..self.elements.len()
+            if self.elements[i].focusable
+                match self.focus
+                    Some(id) =>
+                        if id == self.elements[i].id
+                            current = stops.len()
+                    None => pass
+                stops.push(i)
+        let n: i64 = stops.len()
+        if n == 0
+            return
+        var to: i64 = if step > 0 then 0 else n - 1
+        if current >= 0
+            to = ((current + step) % n + n) % n
+        self.focus = Some(self.elements[stops[to]].id)
+        self.repaint()
+
+    # The message of the first `on_key` handler that wants `key`, asking node
+    # `from` and then each of its ancestors in turn.
+    fn bubble(self: @Ui<M, G>, from: i64, key: Key) -> Option<M>
+        var at: Option<i64> = Some(from)
+        loop
+            let i: i64 = at?
+            match self.elements[i].on_key
+                Some(slot) =>
+                    match (self.handlers[slot].handle)(key)
+                        Some(msg) => return Some(msg)
+                        None => pass
+                None => pass
+            at = self.elements[i].parent
+
+    fn focused_index(self: @Ui<M, G>) -> Option<i64>
+        let id: u64 = self.focus?
+        for i in 0..self.elements.len()
+            if self.elements[i].id == id and self.elements[i].focusable
+                return Some(i)
+        None
+
+    fn hit(self: @Ui<M, G>, x: f32, y: f32) -> Option<i64>
+        var i: i64 = self.elements.len()
+        while i > 0
+            i -= 1
+            let el: @Element<M> = @self.elements[i]
+            if el.click.is_some()
+                match self.tree.rect(el.layout)
+                    Some(r) =>
+                        if x >= r.x and y >= r.y and x < r.x + r.width and y < r.y + r.height
+                            return Some(i)
+                    None => pass
+        None
+
+    fn take_message(self: @&Ui<M, G>, i: i64) -> Option<M>
+        let slot: i64 = self.elements[i].click?
+        let sent: Option<M> = None
+        self.messages.replace(slot, sent)
+
+    # Rebuilds the paint list from the frame and the input state and adds
+    # what changed to the damage.
+    fn repaint(self: @&Ui<M, G>)
+        var list: PaintList = PaintList.new()
+        for i in 0..self.elements.len()
+            self.paint_element(@&list, i)
+        match self.focused_index()
+            Some(f) =>
+                let el: @Element<M> = @self.elements[f]
+                let ring: Rect = self.tree.rect(el.layout).unwrap_or(empty_rect())
+                list.push(PaintKey.new(el.id), ring, PaintOp.FocusRing)
+            None => pass
+        if self.whole
+            self.pending.add(PixelRect.new(0, 0, self.pixel_width(), self.pixel_height()))
+            self.whole = false
+        else
+            let changed: Damage = list.damage_since(@self.paint, self.scale)
+            for k in 0..changed.len()
+                self.pending.add(changed.get(k))
+        self.paint = list
+
+    fn paint_element(self: @Ui<M, G>, list: @&PaintList, i: i64)
+        let el: @Element<M> = @self.elements[i]
+        let r: Rect = match self.tree.rect(el.layout)
+            Some(placed) => placed
+            None => return
+        let key: PaintKey = PaintKey.new(el.id)
+        match el.surface
+            Some(fill) =>
+                var shade: Surface = fill
+                match self.pressed
+                    Some(id) =>
+                        if id == el.id
+                            shade = Surface.Sunken
+                    None => pass
+                if el.rounded
+                    list.push(key, r, PaintOp.RoundedFill(shade, Radius.M))
+                else
+                    list.push(key, r, PaintOp.Fill(shade))
+            None => pass
+        if el.content.len() > 0
+            let content: String = String.from(el.content.as_view())
+            list.push(key, r.inset(@el.pad), PaintOp.Text(content, el.tone, el.type_role))
+
+fn empty_rect() -> Rect
+    Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+
+# A child's identity: its parent's, mixed with its key, or with its
+# position and kind for a child without one.
+fn identity(parent: u64, key: Option<i64>, position: i64, widget: @Widget) -> u64
+    let part: u64 = match key
+        Some(k) => ((k as u64) << 1) | 1
+        None => (((position as u64) << 4) | widget_kind(widget)) << 1
+    (parent ^ part) *% ID_PRIME
+
+fn widget_kind(widget: @Widget) -> u64
+    match *widget
+        Row => 0
+        Column => 1
+        Grid => 2
+        Stack => 3
+        Spacer => 4
+        Text => 5
+        Button => BUTTON_KIND

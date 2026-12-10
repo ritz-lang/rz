@@ -87,6 +87,9 @@ PARSES = {
     "nested_ptr": _body("var p: Box<*Box<*Box<i64>>>"),
     "second_arg": "struct Pair<A, B>\n    a: A\n    b: B\n\n"
     + _body("var p: Pair<i64, *Box<i64>>"),
+    # AGAST #5753: a fn type whose return type's `>>` closes the list.
+    "fn_return": _body("var p: Box<fn(i64) -> Box<i64>>"),
+    "fn_no_params": _body("var p: Box<fn() -> Box<i64>>"),
     "call_ptr": "import ritzlib.gvec\n\n"
     + _body("var v: Vec<*Vec<i32>> = vec_new<*Vec<i32>>()"),
 }

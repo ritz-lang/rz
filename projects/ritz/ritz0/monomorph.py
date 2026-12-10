@@ -90,6 +90,11 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         self._wild_methods: Dict[str, None] = {}
         self._impl_shells: Dict[Tuple[int, str], rast.ImplBlock] = {}
         self._done_methods: Set[Tuple[str, Tuple[str, ...], str]] = set()
+        # A `for x in xs` binding over a Vec or Span -> its element type, for
+        # the fn being visited: `x.m()` wants the element's `m`, not every
+        # instance's (a wild `first` made `Vec<String>.first`, which refuses
+        # a move-only T).
+        self._for_bindings: Dict[str, rast.Type] = {}
 
         # Variable type tracking for slice/index syntax
         # Maps variable name -> declared type (for current scope)
@@ -328,6 +333,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         """A non-generic fn's (or an instance's) signature and body."""
         # Clear variable types for new function scope
         self.var_types = {}
+        self._for_bindings = {}
         self._tuple_lit_names = set()
         # Register parameter types
         for param in item.params:
@@ -449,6 +455,9 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             self._visit_block(stmt.body)
         elif isinstance(stmt, rast.ForStmt):
             self._visit_expr(stmt.iter)
+            elem = self._iterated_element(self._type_of(stmt.iter))
+            if elem is not None:
+                self._for_bindings[stmt.var] = elem
             self._visit_block(stmt.body)
         elif isinstance(stmt, rast.AssertStmt):
             self._visit_expr(stmt.condition)
@@ -826,6 +835,19 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
                    and any(m.name == method for m in generic_impl.methods)
                    for generic_impl in self.generic_impls.get(base_name, ()))
 
+    def _iterated_element(self, ty: Optional[rast.Type]) -> Optional[rast.Type]:
+        """The element a `for` over a value of type `ty` binds, when `ty` is
+        (a reference or pointer to) a Vec<T> or Span<T>, by its args or its
+        mangled name (`Vec$P`): T.  None otherwise."""
+        while isinstance(ty, (rast.RefType, rast.PtrType)):
+            ty = ty.inner
+        if not isinstance(ty, rast.NamedType):
+            return None
+        ty = self._instance_of_mangled(ty)
+        if ty.name in ('Vec', 'Span') and len(ty.args) == 1:
+            return ty.args[0]
+        return None
+
     def _want_called_method(self, expr: rast.MethodCall) -> None:
         """`x.m()` / `T.m()` names inherent method `m` of x's / the slot's
         instance (AGAST #3617)."""
@@ -850,7 +872,11 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
                     return
             self._want_method(None, expr.method)
             return
-        self._want_method(self._type_of(recv), expr.method)
+        recv_type = self._type_of(recv)
+        if recv_type is None and isinstance(recv, rast.Ident):
+            # A `for` binding the typing table leaves untyped (§6.3).
+            recv_type = self._for_bindings.get(recv.name)
+        self._want_method(recv_type, expr.method)
 
     def _want_method(self, receiver: Optional[rast.Type], method: str) -> None:
         """A call names `method` on `receiver`, a type (None: unknown)."""

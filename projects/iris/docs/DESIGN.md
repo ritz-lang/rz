@@ -600,6 +600,27 @@ both. The launcher (I4) is the sign-off of the whole design: if the launcher
 isn't clearly shorter and clearer than today's file, the API is wrong and
 changes before I5.
 
+### 12.1 Where I3 stands
+
+The headless half of I3 is in `lib/ui/`: `Node<M>` and its builders and
+modifiers (`node.ritz`), `App<M>` and `Effect` (`app.ritz`), the frame runtime
+`Ui<M, G>` with pointer capture, hit testing, focus by identity, Tab order, key
+bubbling, the accessibility tree, paint and damage (`ui.ritz`), and `TestUi`
+(`testui.ritz`). Two differences from §4 remain until the language catches up:
+
+- A builder names its message type, `column<Msg>()`, `text<Msg>(..)`: a generic
+  call's type parameter is not yet inferred from the expected type.
+- `.on_key` takes the plain `fn(Key) -> Option<M>` of §4.5, but `Node` stores
+  it in a `KeyHandler<M>` struct, because ritz1 cannot yet hold a fn type as a
+  generic argument (`Option<fn(..) -> ..>`, #6264).
+
+Still to do for I3: the runner on a prismd surface through `DisplayPort`
+(the client `DisplayEvent` carries keys but no pointer events yet), and the
+QEMU boot that maps an Iris surface.
+
+`iris.core`'s layout node is `LayoutNode`, so that it and `iris.ui`'s `Node<M>`
+can be imported together.
+
 ## 13. Sign-off
 
 1. **Accepted:** the API sketch in §4 and §9 (builder functions, positional

@@ -1,0 +1,241 @@
+# test/test_ui_runtime.ritz - the iris.ui runtime under a test's own hands:
+# pointer capture, hit testing, focus state across frames, and the damage
+# and pixels a frame produces.
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import imaging.image { Image }
+import iris.core.color { Color }
+import iris.core.geom { Rect, Size }
+import iris.core.paint { Damage }
+import iris.core.pixels { PixelBuffer, PixelRect, RGBA_BYTES }
+import iris.core.theme { Theme }
+import iris.ui.app { App }
+import iris.ui.key { Key }
+import iris.ui.node { Node, Role, row, spacer, text }
+import iris.ui.testui { BlockGlyphs }
+import iris.ui.ui { Ui, UiNode }
+import test.support.keypad { Keypad, Msg, keypad }
+
+const W: f32 = 160.0
+const H: f32 = 240.0
+
+# The keypad's first frame on a W by H surface at `scale`.
+fn shown(app: @Keypad, scale: f32) -> Ui<Msg, BlockGlyphs>
+    let size: Size = Size { width: W, height: H }
+    var ui: Ui<Msg, BlockGlyphs> = Ui.new(BlockGlyphs.new(), Theme.default(), size, scale)
+    ui.show(app.view())
+    ui
+
+# The node with `role` and `name`. Fails the calling test when there is none.
+[[test_helper]]
+fn node(ui: @Ui<Msg, BlockGlyphs>, role: Role, name: StrView) -> UiNode
+    match ui.find(role, name)
+        Some(n) => n
+        None =>
+            assert false, "the node is on show"
+            UiNode { index: 0 }
+
+# The colour at (x, y). Fails the calling test off the surface.
+[[test_helper]]
+fn colour_at(out: @PixelBuffer, x: i64, y: i64) -> Color
+    match out.pixel(x, y)
+        Some(c) => c
+        None =>
+            assert false, "the pixel is on the surface"
+            Color { r: 0, g: 0, b: 0, a: 0 }
+
+fn middle(r: Rect) -> Size
+    Size { width: r.x + r.width / 2.0, height: r.y + r.height / 2.0 }
+
+# True when `msg` is the digit `d`.
+fn is_digit(msg: Msg, d: i64) -> bool
+    match msg
+        Digit(got) => got == d
+        Add | Equals | Clear | Copy | Quit => false
+
+[[test]]
+fn test_ui_release_on_the_pressed_node_clicks_it() -> i32
+    let app: Keypad = keypad()
+    var ui: Ui<Msg, BlockGlyphs> = shown(@app, 1.0)
+    let seven: Size = middle(ui.bounds(node(@ui, Role.Button, "7")))
+    ui.pointer_down(seven.width, seven.height)
+    assert ui.is_pressed(node(@ui, Role.Button, "7")), "the press holds the button"
+    match ui.pointer_up(seven.width, seven.height)
+        Some(msg) =>
+            assert is_digit(msg, 7), "the click sends 7's message"
+        None =>
+            assert false, "a press and release on 7 is a click"
+    assert not ui.is_pressed(node(@ui, Role.Button, "7")), "the release lets go"
+    0
+
+[[test]]
+fn test_ui_release_off_the_pressed_node_sends_nothing() -> i32
+    let app: Keypad = keypad()
+    var ui: Ui<Msg, BlockGlyphs> = shown(@app, 1.0)
+    let seven: Size = middle(ui.bounds(node(@ui, Role.Button, "7")))
+    let eight: Size = middle(ui.bounds(node(@ui, Role.Button, "8")))
+    ui.pointer_down(seven.width, seven.height)
+    assert ui.pointer_up(eight.width, eight.height).is_none(), "dragged off 7 onto 8"
+    ui.pointer_down(seven.width, seven.height)
+    assert ui.pointer_up(-5.0, -5.0).is_none(), "released off the surface"
+    0
+
+[[test]]
+fn test_ui_a_frame_hands_each_message_out_once() -> i32
+    let app: Keypad = keypad()
+    var ui: Ui<Msg, BlockGlyphs> = shown(@app, 1.0)
+    let seven: Size = middle(ui.bounds(node(@ui, Role.Button, "7")))
+    ui.pointer_down(seven.width, seven.height)
+    assert ui.pointer_up(seven.width, seven.height).is_some()
+    ui.pointer_down(seven.width, seven.height)
+    assert ui.pointer_up(seven.width, seven.height).is_none(), "sent already: show the next frame"
+    ui.show(app.view())
+    ui.pointer_down(seven.width, seven.height)
+    assert ui.pointer_up(seven.width, seven.height).is_some(), "the next frame has its own"
+    0
+
+[[test]]
+fn test_ui_hit_test_finds_the_top_most_clickable_node() -> i32
+    let app: Keypad = keypad()
+    let ui: Ui<Msg, BlockGlyphs> = shown(@app, 1.0)
+    let five: UiNode = node(@ui, Role.Button, "5")
+    let at: Size = middle(ui.bounds(five))
+    match ui.hit_test(at.width, at.height)
+        Some(hit) =>
+            assert hit.eq(five), "the button, not the grid or the column under it"
+        None =>
+            assert false, "a button is clickable"
+    let shown_at: Size = middle(ui.bounds(node(@ui, Role.Status, "0")))
+    assert ui.hit_test(shown_at.width, shown_at.height).is_none(), "the display sends nothing"
+    assert ui.hit_test(W + 1.0, 1.0).is_none(), "off the surface"
+    0
+
+[[test]]
+fn test_ui_focus_survives_a_frame_by_identity() -> i32
+    var app: Keypad = keypad()
+    var ui: Ui<Msg, BlockGlyphs> = shown(@app, 1.0)
+    ui.key(Key.BackTab)
+    match ui.focused()
+        Some(f) =>
+            assert ui.name(f).eq("+"), "one stop back from ="
+        None =>
+            assert false, "focus moved"
+    app.update(Msg.Digit(4))
+    ui.show(app.view())
+    match ui.focused()
+        Some(f) =>
+            assert ui.name(f).eq("+"), "the same button in the new frame"
+        None =>
+            assert false, "focus is kept"
+    0
+
+[[test]]
+fn test_ui_first_frame_damages_the_whole_surface() -> i32
+    let app: Keypad = keypad()
+    let ui: Ui<Msg, BlockGlyphs> = shown(@app, 2.0)
+    let all: PixelRect = ui.damage().bounds()
+    assert all.x0 == 0 and all.y0 == 0, "from the corner"
+    assert all.x1 == ui.pixel_width() and all.y1 == ui.pixel_height(), "to the far corner"
+    assert ui.pixel_width() == 320 and ui.pixel_height() == 480, "physical pixels at 2x"
+    0
+
+[[test]]
+fn test_ui_a_new_digit_damages_the_display_not_the_keys() -> i32
+    var app: Keypad = keypad()
+    var ui: Ui<Msg, BlockGlyphs> = shown(@app, 1.0)
+    var pixels: Vec<u8> = vec_zeroed<u8>(ui.pixel_width() * ui.pixel_height() * RGBA_BYTES)
+    let bytes: [u8] = pixels[0..pixels.len()]
+    var out: PixelBuffer = match PixelBuffer.lend(bytes, ui.pixel_width(), ui.pixel_height(), 1.0)
+        Ok(buffer) => buffer
+        Err(_) =>
+            assert false, "the buffer is big enough"
+            return 1
+    let images: Vec<Image> = vec_new<Image>()
+    let first: Damage = ui.render(images[0..images.len()], @&out)
+    assert not first.is_empty(), "the first render paints everything"
+    assert ui.damage().is_empty(), "and leaves nothing pending"
+    app.update(Msg.Digit(9))
+    ui.show(app.view())
+    let display: PixelRect = PixelRect.covering(@ui.bounds(node(@ui, Role.Status, "9")), 1.0)
+    let key: PixelRect = PixelRect.covering(@ui.bounds(node(@ui, Role.Button, "1")), 1.0)
+    assert ui.damage().touches(@display), "the display changed"
+    assert not ui.damage().touches(@key), "the keys did not"
+    let painted: Damage = ui.render(images[0..images.len()], @&out)
+    assert painted.len() > 0 and ui.damage().is_empty()
+    0
+
+[[test]]
+fn test_ui_render_paints_the_display_ink() -> i32
+    var app: Keypad = keypad()
+    app.update(Msg.Digit(8))
+    var ui: Ui<Msg, BlockGlyphs> = shown(@app, 1.0)
+    var pixels: Vec<u8> = vec_zeroed<u8>(ui.pixel_width() * ui.pixel_height() * RGBA_BYTES)
+    let bytes: [u8] = pixels[0..pixels.len()]
+    var out: PixelBuffer = match PixelBuffer.lend(bytes, ui.pixel_width(), ui.pixel_height(), 1.0)
+        Ok(buffer) => buffer
+        Err(_) =>
+            assert false, "the buffer is big enough"
+            return 1
+    let images: Vec<Image> = vec_new<Image>()
+    ui.render(images[0..images.len()], @&out)
+    let r: Rect = ui.bounds(node(@ui, Role.Status, "8"))
+    let y: i64 = (r.y + r.height / 2.0) as i64
+    let ink: Color = colour_at(@out, (r.x + 2.0) as i64, y)
+    let ground: Color = colour_at(@out, (r.x + r.width - 2.0) as i64, y)
+    assert not ink.eq(@ground), "the 8's block stands out from the display behind it"
+    0
+
+[[test]]
+fn test_ui_resize_lays_out_again_and_damages_everything() -> i32
+    let app: Keypad = keypad()
+    var ui: Ui<Msg, BlockGlyphs> = shown(@app, 1.0)
+    var pixels: Vec<u8> = vec_zeroed<u8>(ui.pixel_width() * ui.pixel_height() * RGBA_BYTES)
+    let bytes: [u8] = pixels[0..pixels.len()]
+    var out: PixelBuffer = match PixelBuffer.lend(bytes, ui.pixel_width(), ui.pixel_height(), 1.0)
+        Ok(buffer) => buffer
+        Err(_) =>
+            assert false, "the buffer is big enough"
+            return 1
+    let images: Vec<Image> = vec_new<Image>()
+    ui.render(images[0..images.len()], @&out)
+    let narrow: Rect = ui.bounds(node(@ui, Role.Button, "1"))
+    ui.resize(Size { width: W * 2.0, height: H }, 1.0)
+    ui.show(app.view())
+    let wide: Rect = ui.bounds(node(@ui, Role.Button, "1"))
+    assert wide.width > narrow.width, "the Fr columns grew with the surface"
+    let all: PixelRect = ui.damage().bounds()
+    assert all.x1 == 320 and all.y1 == 240, "the whole new surface is damaged"
+    0
+
+# "left" made a focusable click target, pushed apart from "right" by a spacer.
+fn strip() -> Node<Msg>
+    row<Msg>()
+        text<Msg>("left").on_click(Msg.Clear).focusable()
+        spacer<Msg>(1.0)
+        text<Msg>("right")
+
+[[test]]
+fn test_ui_any_node_can_be_clicked_focused_and_spaced() -> i32
+    let size: Size = Size { width: W, height: H }
+    var ui: Ui<Msg, BlockGlyphs> = Ui.new(BlockGlyphs.new(), Theme.default(), size, 1.0)
+    ui.show(strip())
+    let left: UiNode = node(@ui, Role.Text, "left")
+    let right: UiNode = node(@ui, Role.Text, "right")
+    assert ui.is_clickable(left) and ui.is_focusable(left), "on_click and focusable"
+    assert not ui.is_clickable(right) and not ui.is_focusable(right), "plain text is neither"
+    let r: Rect = ui.bounds(right)
+    assert r.x + r.width == W, "the spacer pushes right to the far edge"
+    ui.key(Key.Tab)
+    match ui.focused()
+        Some(f) =>
+            assert f.eq(left), "Tab stops on the focusable text"
+        None =>
+            assert false, "there is a stop"
+    match ui.key(Key.Enter)
+        Some(msg) =>
+            assert not is_digit(msg, 0), "Enter clicks it"
+        None =>
+            assert false, "the text is clickable"
+    0

@@ -1,0 +1,151 @@
+# iris.ui TestUi: an app driven headlessly, by meaning rather than
+# coordinates (docs/DESIGN.md §7.3).
+#
+# A TestUi owns the app and a surface with no display behind it. A test
+# finds a node by its role and accessible name, clicks it or presses keys as
+# a user would, and reads the app's state, the effects its updates asked
+# for, and the accessibility tree of the frame they produced.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+
+import iris.core.geom { Rect, Size }
+import iris.core.raster { GlyphMask, GlyphSource }
+import iris.core.theme { Theme }
+import iris.ui.app { App, Effect }
+import iris.ui.key { Key }
+import iris.ui.node { Role }
+import iris.ui.ui { Ui, UiNode }
+
+# The surface a TestUi lays its app out on, in logical pixels.
+pub const TEST_WIDTH: f32 = 320.0
+pub const TEST_HEIGHT: f32 = 480.0
+
+# A face with no font behind it: every character but a space is a solid
+# block half its size wide, and every character advances by half its size.
+pub struct BlockGlyphs
+    asked: i64                  # how many glyphs were asked for
+
+impl BlockGlyphs
+    pub fn new() -> BlockGlyphs
+        BlockGlyphs { asked: 0 }
+
+impl GlyphSource for BlockGlyphs
+    fn ascent(self: @&BlockGlyphs, size_px: i64) -> i64
+        size_px
+
+    fn glyph(self: @&BlockGlyphs, codepoint: u32, size_px: i64) -> Option<GlyphMask>
+        self.asked += 1
+        let w: i64 = size_px / 2
+        var coverage: Vec<u8> = vec_zeroed<u8>(w * size_px)
+        if codepoint != 0x20
+            for i in 0..coverage.len()
+                coverage[i] = 255
+        Some(GlyphMask {
+            coverage: coverage,
+            width: w,
+            height: size_px,
+            left: 0,
+            top: size_px,
+            advance: w as f32
+        })
+
+# An app `A` with messages `M` on a headless surface.
+pub struct TestUi<A, M>
+    app: A
+    ui: Ui<M, BlockGlyphs>
+
+impl<A: App<M>, M> TestUi<A, M>
+    # `app` shown on a TEST_WIDTH by TEST_HEIGHT surface in the default theme.
+    pub fn new(app: A) -> TestUi<A, M>
+        TestUi.sized(app, Size { width: TEST_WIDTH, height: TEST_HEIGHT })
+
+    # `app` shown on a surface `viewport` logical pixels big.
+    pub fn sized(app: A, viewport: Size) -> TestUi<A, M>
+        var ui: Ui<M, BlockGlyphs> = Ui.new(BlockGlyphs.new(), Theme.default(), viewport, 1.0)
+        ui.show(app.view())
+        TestUi { app: app, ui: ui }
+
+    # The app, as its updates have left it.
+    pub fn app(self: @TestUi<A, M>) -> @A
+        @self.app
+
+    # The runtime, for what the accessibility tree reads.
+    pub fn ui(self: @TestUi<A, M>) -> @Ui<M, BlockGlyphs>
+        @self.ui
+
+    # A press and release at the middle of `node`. Returns the effect of
+    # the message the click sent, or Effect.None when it sent none.
+    pub fn click(self: @&TestUi<A, M>, node: UiNode) -> Effect
+        let r: Rect = self.ui.bounds(node)
+        let x: f32 = r.x + r.width / 2.0
+        let y: f32 = r.y + r.height / 2.0
+        self.ui.pointer_down(x, y)
+        match self.ui.pointer_up(x, y)
+            Some(msg) => self.send(msg)
+            None => Effect.None
+
+    # Clicks the first node with `role` and name `name`. None when there is
+    # no such node.
+    pub fn click_on(self: @&TestUi<A, M>, role: Role, name: StrView) -> Option<Effect>
+        let node: UiNode = self.ui.find(role, name)?
+        Some(self.click(node))
+
+    # A key press. Returns the effect of the message it made, if any.
+    pub fn press(self: @&TestUi<A, M>, key: Key) -> Effect
+        match self.ui.key(key)
+            Some(msg) => self.send(msg)
+            None => Effect.None
+
+    # Presses the key for each character of `text`, in order. Returns the
+    # last effect that was not Effect.None, or Effect.None.
+    pub fn type_text(self: @&TestUi<A, M>, text: StrView) -> Effect
+        var last: Effect = Effect.None
+        let bytes: [u8] = text.as_bytes()
+        var i: i64 = 0
+        while i < bytes.len
+            let unit: Utf8Unit = utf8_unit_at(bytes, i)
+            i += unit.len
+            match self.press(Key.Char(unit.cp))
+                None => pass
+                Close => last = Effect.Close
+                Request(r) => last = Effect.Request(r)
+        last
+
+    # The first node with `role` and name `name`, or None.
+    pub fn find(self: @TestUi<A, M>, role: Role, name: StrView) -> Option<UiNode>
+        self.ui.find(role, name)
+
+    # The first node with `role`, or None.
+    pub fn find_role(self: @TestUi<A, M>, role: Role) -> Option<UiNode>
+        self.ui.find_role(role)
+
+    # `node`'s accessible name.
+    pub fn name(self: @TestUi<A, M>, node: UiNode) -> StrView
+        self.ui.name(node)
+
+    # The accessible name of the first node with `role`, or None.
+    pub fn read(self: @TestUi<A, M>, role: Role) -> Option<StrView>
+        let node: UiNode = self.ui.find_role(role)?
+        Some(self.ui.name(node))
+
+    # The node with focus, or None.
+    pub fn focused(self: @TestUi<A, M>) -> Option<UiNode>
+        self.ui.focused()
+
+    # The role of the node with focus, or None.
+    pub fn focused_role(self: @TestUi<A, M>) -> Option<Role>
+        let node: UiNode = self.ui.focused()?
+        Some(self.ui.role(node))
+
+    # The name of the node with focus, or None.
+    pub fn focused_name(self: @TestUi<A, M>) -> Option<StrView>
+        let node: UiNode = self.ui.focused()?
+        Some(self.ui.name(node))
+
+    fn send(self: @&TestUi<A, M>, msg: M) -> Effect
+        let effect: Effect = self.app.update(msg)
+        self.ui.show(self.app.view())
+        effect

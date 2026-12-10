@@ -29,7 +29,7 @@ The toolkit has two layers:
 
 | Layer | What it is |
 |---|---|
-| `iris.ui` | Widgets (text, field, button, list, ...), the `App` runner and the theme |
+| `iris.ui` | Widgets (text, field, button, list, ...), the `App` runner, the theme, and `TestUi` to drive an app headlessly by role and name |
 | `iris.core` | Node tree, diff by key, layout (flex, grid, stack, measure), paint list, damage, hit testing, focus and the accessibility tree |
 
 prism-wm's tiling and Tempest's CSS boxes are laid out by `iris.core` as

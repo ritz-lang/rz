@@ -206,7 +206,7 @@ class StmtEmitter:
                 pass
             # Check if this is an enum variant constructor that needs type context
             elif stmt.type and isinstance(stmt.type, rast.NamedType) and (
-                    self._is_enum_variant_call(stmt.value)
+                    self._is_enum_variant_call(stmt.value, self._let_annotation_enum(stmt.type))
                     or self._slot_carrier_ctor(stmt.value, self._let_annotation_enum(stmt.type))):
                 # Use declared enum type to construct the correct variant.
                 # A generic annotation (`Option<Foo>`) must resolve to its
@@ -440,7 +440,7 @@ class StmtEmitter:
     def _emit_assign_value(self, stmt: rast.AssignStmt, target_enum,
                            target_slot) -> ir.Value:
         """Emit the assignment's value, in the target's enum/slot context."""
-        if target_enum is not None and (self._is_enum_variant_call(stmt.value)
+        if target_enum is not None and (self._is_enum_variant_call(stmt.value, target_enum)
                                         or self._slot_carrier_ctor(stmt.value, target_enum)):
             v = self._emit_enum_variant_with_type(stmt.value, target_enum)
         else:

@@ -478,9 +478,13 @@ fn gi_type_of(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
         ExprKind.Call =>
             return gi_call_type(mono, m, e)
         ExprKind.Method =>
-            return gi_method_type(mono, m, e)
+            match gi_variant_type(m, e)
+                Some(t) => return Some(t)
+                None => return gi_method_type(mono, m, e)
         ExprKind.Member =>
-            return gi_member_type(mono, m, e)
+            match gi_variant_type(m, e)
+                Some(t) => return Some(t)
+                None => return gi_member_type(mono, m, e)
         ExprKind.Index =>
             return gi_index_type(mono, m, e)
         ExprKind.StructLit =>
@@ -488,6 +492,25 @@ fn gi_type_of(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
         ExprKind.Match =>
             return gi_match_type(mono, m, e)
         _ => pass
+    None
+
+# `E.V` or `E.V(..)`, a variant of the concrete enum `E`, is an `E`
+# (§10.2), as ritz0's typing pass types it.  None for anything else: a
+# local named like the enum is a value, not the enum.
+fn gi_variant_type(m: *Module, e: *Expr) -> Option<GiType>
+    let left: *Expr = e.left
+    if left == null or left.kind != ExprKind.Ident or gi_find_local(left.ident).is_some()
+        return None
+    var en: *EnumDef = m.enums
+    while en != null
+        if en.type_params == null and en.name.eq(left.ident)
+            var v: *EnumVariant = en.variants
+            while v != null
+                if v.name.eq(e.ident)
+                    return Some(gi_new(TypeKind.Struct, en.name, TypeKind.Void))
+                v = v.next
+            return None
+        en = en.next
     None
 
 # The global `name`'s declared type, as gi_note_decl types a local declared
@@ -579,10 +602,10 @@ fn gi_arms_leave(arms: *MatchArm) -> bool
         arm = arm.next
     true
 
-# The names `arm`'s pattern binds, as locals of the arm: a one-payload
-# variant's binding is that payload's type in the scrutinee's enum instance.
-# Any other binding is untyped, so it still hides an earlier local of its
-# name.
+# The names `arm`'s pattern binds, as locals of the arm: each binding of a
+# variant pattern is its payload field's type in the scrutinee's enum
+# instance, when the pattern binds every field.  Any other binding is
+# untyped, so it still hides an earlier local of its name.
 fn gi_bind_arm(mono: *MonoCtx, m: *Module, scrut: Option<GiType>, arm: *MatchArm)
     let untyped: GiType = gi_new(TypeKind.Void, strview_empty(), TypeKind.Void)
     if arm.pattern_kind == PAT_IDENT
@@ -592,20 +615,42 @@ fn gi_bind_arm(mono: *MonoCtx, m: *Module, scrut: Option<GiType>, arm: *MatchArm
         return
     if arm.pattern_bind_count >= 2
         var b: *TupleName = arm.pattern_binds
-        while b != null
-            gi_add_local(b.name, untyped)
+        for slot in 0..arm.pattern_bind_count
+            if b == null
+                return
+            let typed: GiType = gi_arm_slot_type(mono, m, scrut, arm, slot, arm.pattern_bind_count)
+            gi_add_local(b.name, typed)
             b = b.next
         return
     if arm.pattern_inner_kind != PAT_IDENT
         return
-    let t: GiType = match scrut
-        Some(st) => gi_payload_type(mono, m, st, arm.pattern_name).unwrap_or(untyped)
-        None => untyped
-    gi_add_local(arm.pattern_inner_name, t)
+    gi_add_local(arm.pattern_inner_name, gi_arm_slot_type(mono, m, scrut, arm, 0, 1))
 
-# The payload of the one-field variant `variant` of the enum `scrut` is (an
-# instance such as `Result$Host$i32`, or a concrete enum), or None.
-fn gi_payload_type(mono: *MonoCtx, m: *Module, scrut: GiType, variant: StrView) -> Option<GiType>
+# The type of binding `slot` of `binds` in `arm`'s pattern, or untyped.
+fn gi_arm_slot_type(
+    mono: *MonoCtx,
+    m: *Module,
+    scrut: Option<GiType>,
+    arm: *MatchArm,
+    slot: i32,
+    binds: i32
+) -> GiType
+    let untyped: GiType = gi_new(TypeKind.Void, strview_empty(), TypeKind.Void)
+    match scrut
+        Some(st) => gi_payload_type(mono, m, st, arm.pattern_name, slot, binds).unwrap_or(untyped)
+        None => untyped
+
+# The type of field `slot` of the variant `variant` of the enum `scrut` (an
+# instance such as `Result$Host$i32`, or a concrete enum), when the variant
+# has exactly `fields` fields; None otherwise.
+fn gi_payload_type(
+    mono: *MonoCtx,
+    m: *Module,
+    scrut: GiType,
+    variant: StrView,
+    slot: i32,
+    fields: i32
+) -> Option<GiType>
     let sn: StrView = gi_struct_of(scrut)
     if sn.ptr == null or sn.len <= 0
         return None
@@ -613,8 +658,15 @@ fn gi_payload_type(mono: *MonoCtx, m: *Module, scrut: GiType, variant: StrView) 
     let base: StrView = sn.take(dollar)
     let ei: i32 = enum_find(mono.pctx, base)?
     let vi: i32 = enum_variant_index(mono.pctx, base, variant)?
-    let f: *StructField = enum_variant_fields(mono.pctx, ei, vi)
-    if f == null or f.next != null
+    var at: *StructField = enum_variant_fields(mono.pctx, ei, vi)
+    var f: *StructField = null
+    var count: i32 = 0
+    while at != null
+        if count == slot
+            f = at
+        count = count + 1
+        at = at.next
+    if f == null or count != fields
         return None
     let tps: *TypeParam = generic_enum_params(mono.pctx, ei)
     if tps == null
