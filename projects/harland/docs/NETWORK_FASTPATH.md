@@ -1,0 +1,136 @@
+# Zero-cost networking: queues, virtual functions and guest fast paths
+
+Ritz's promise is that an abstraction costs nothing you would not have written by
+hand. This doc applies that to Harland's network: **one protocol stack,
+placed wherever the packets need it**, with the placement chosen when the program is deployed
+and every layer dispatched statically. Status: design, Indium Hardening epic (#6177).
+
+## 1. Today (main `684cdef2e`)
+
+- netd is one ring-3 process with the NIC driver linked in (RING2_NET.md D8/D9). It
+  runs Ethernet through TCP. Apps exchange payloads with it over per-app
+  shared-memory rings (`NetAttach`).
+- **The stack is already a Sans-IO library** (`harland/netstack`) and is
+  compiled once per NIC type behind `trait Nic`. The pieces for placing it are there.
+- There is one RX and one TX queue (virtio-net, e1000e), with no RSS, multiqueue or
+  SR-IOV. AMD-Vi does interrupt remapping only, so an AMD machine falls back to the
+  in-kernel stack.
+- Measured: under KVM, Harland to Harland rperf moves about 3 GiB/s. Under TCG, UDP echo through
+  netd has a median of 315-439 µs (RING2_NET.md rollout). There is no latency benchmark for
+  guests yet.
+
+## 2. The tiers
+
+The same `netstack`, generic over where its frames come from:
+
+```
+Stack<Q: Queue, C: Clock>          monomorphized per placement; no vtables
+  Queue: rx_burst(&mut [Frame]) / tx_burst([Frame])   frames borrow DMA memory
+```
+
+| Tier | Who runs the stack | Data path | Syscalls per packet | Isolation |
+|---|---|---|---|---|
+| **1 Shared** (today) | netd | app ↔ netd rings ↔ NIC | 0 when busy; a notify when parked | netd mediates everything |
+| **2 Queue** | the app | app ↔ its own hardware queue pair | 0 | **trusted apps only** (below) |
+| **3 VF** | the app | app ↔ its own SR-IOV virtual function | 0 | hardware: own MAC, own IOMMU domain |
+
+- **netd becomes the control plane** in tiers 2 and 3. It owns the physical
+  function, creates queues and VFs, programs steering rules, sets each VF's MAC,
+  VLAN, spoof check and rate limit, and hands them out as capabilities. It is never
+  on their data path.
+- **Why a queue is trusted-only:** a queue shares its device's PCI requester
+  ID, so the IOMMU cannot fence one queue's DMA from another's. An app
+  that owns a queue could point descriptors at its neighbours' buffers. Hardware with
+  PASID (Intel Scalable IOV) fixes this, but we don't have any. So tier 2 is for
+  first-party services, and anything untrusted gets a VF (IH-D5).
+- **The load balancer** Aaron described is tier 3: a VF with its own MAC
+  and IP, its own RX/TX queues and MSI-X vector, polled from an isolated core
+  (F5). Ideally it makes no system calls at all in the steady state.
+
+### What "zero cost" means here, checked by tests
+- No allocation per packet: fixed pools sized at start-up.
+- No copy on RX: a frame is a borrowed view into the DMA buffer, and the app's
+  parser reads it in place. TX builds frames in place.
+- No dynamic dispatch on the packet path: `Queue` and `Clock` are generic
+  parameters, and a test checks that the hot loop's symbols contain no indirect calls.
+- Batching everywhere: bursts of up to 64 frames, one doorbell per burst.
+
+## 3. Guests: Linux programs and containers in lx
+
+A socket in an lx guest can reach the network in three ways, from simplest to
+fastest:
+
+| Tier | Path | Cost |
+|---|---|---|
+| **1g Hypercall** (L6, #6055) | lxk turns each socket call into a native libnet call through a hypercall | one VM exit per call |
+| **2g Mapped exchange** (F6) | the island's netd exchange rings are mapped into guest physical memory. lxk reads and writes them directly and makes a hypercall only to wake a parked netd | no exit while busy |
+| **3g VF passthrough** (F7) | a VF's DMA domain is mapped to guest physical memory and its MSI-X is injected into the VM. lxk links `netstack` and the VF driver itself | no exit and no netd; the container has its own MAC and IP |
+
+- 1g is the simple baseline and the reference for correctness.
+- 2g is the default for containers once it lands, because it keeps netd's policy and
+  port publishing.
+- 3g is for a container that needs line rate or its own address.
+
+The same `netstack` source runs inside lxk in 3g. A Ritz stack in a Ritz guest
+kernel needs no extra layer.
+
+**Nested virtualization** (Harland inside KVM, running lx): every VM exit from
+the inner guest goes through the outer hypervisor too, so it costs far more than on
+bare metal. Tiers 2g and 3g matter most there, because they avoid exits altogether.
+The benchmark reports bare-metal and nested numbers separately.
+
+## 4. Traffic between guests and apps on one machine
+
+Traffic between islands, or between an island and a native app, on the same machine:
+- **Through netd (default):** netd switches between exchanges by **handing a
+  buffer over**, not copying it. The receiver's ring gets a descriptor to a buffer
+  the sender no longer owns. The packet never touches the wire.
+- **Through the NIC's own switch:** two VFs on one physical function
+  can talk through the NIC's built-in bridge, so the CPU never touches the packet.
+
+## 5. Hardware and test bed
+
+- **CI (QEMU, TCG, hermetic):**
+  - virtio-net multiqueue (`mq=on`) tests tier 2.
+  - QEMU's `igb` (82576) with SR-IOV tests tier 3. It has 7 VFs and an `igbvf` driver, and QEMU 10.2
+    on our hosts has it.
+  - These runs prove the code works, not how fast it is.
+- **Performance (real silicon):** numbers come from KVM hosts and, for tier 3,
+  real SR-IOV NICs (Intel X710/E810 or Mellanox ConnectX). The benchmark host is
+  decision IH-D6.
+- **AMD:** VF isolation needs AMD-Vi DMA domains (F8). Today only interrupt
+  remapping exists.
+
+## 6. Benchmarks (B1-B3)
+
+`rperf` grows latency modes (B1): UDP and TCP request/response with a p50,
+p99 and p99.9 RTT histogram, 64-byte packets per second, and, on Harland,
+cycles per packet. Results are JSON, kept in `projects/rperf/results/`.
+
+The matrix, filled in as each tier lands:
+
+| Pair | Tiers |
+|---|---|
+| Harland ↔ host Linux | 1, 2, 3 |
+| Harland ↔ Harland (two guests, a bridge with vhost) | 1, 2, 3 |
+| Harland native ↔ lx guest on the same machine | 1g, 2g, 3g |
+| host Linux ↔ `iperf3` in lx (Alpine static) | 1g, 2g, 3g |
+| host Linux ↔ the `iperf3` **Docker image** via `lx run` | 1g, 2g, 3g |
+
+Each F card's DONE includes its row in this table, so the cost of every layer is
+measured, not assumed.
+
+## 7. Decisions
+
+| # | Question | Default |
+|---|---|---|
+| IH-D5 | Who may own a raw hardware queue (tier 2) | first-party services only; untrusted code gets a VF |
+| IH-D6 | Benchmark host(s): KVM with nested virtualization, and a real SR-IOV NIC | **needs Aaron** |
+
+## 8. Done when
+
+- The benchmark table above is filled in for every tier that has landed.
+- A tier-3 rperf server on an isolated core sustains line rate on a real NIC
+  with zero system calls in its steady state, counted by the kernel.
+- An `iperf3` container on a VF (3g) measures within 10% of the same
+  `iperf3` run natively on Harland.
