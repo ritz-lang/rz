@@ -358,14 +358,22 @@ def run_impl(cmd: list[str], root: Path, timeout: float,
     # side only.
     if summary:
         env["RITZ_KNOWN_FAILURES"] = str(root / "known-failures")
-    try:
-        cp = subprocess.run(cmd, cwd=root, env=env, timeout=timeout,
-                            capture_output=True, text=True,
-                            errors="surrogateescape")
-    except FileNotFoundError as e:
-        raise UsageError(f"cannot run {cmd[0]}: {e}") from e
-    except subprocess.TimeoutExpired as e:
-        raise CaseTimeout(f"{' '.join(cmd)} timed out after {timeout:g}s") from e
+    # Each run gets its own empty object store. The native rz reports the
+    # modules it takes from the shared store (`♻ N of M module object(s)
+    # from the shared cache`) and rz0 has no such store, so a store shared
+    # across runs makes B's output depend on which case ran before it (and,
+    # under -j, on scheduling). A cold store per run compares the same work.
+    with tempfile.TemporaryDirectory(prefix="parity-cas-") as cas:
+        env["RITZ_CACHE_DIR"] = cas
+        try:
+            cp = subprocess.run(cmd, cwd=root, env=env, timeout=timeout,
+                                capture_output=True, text=True,
+                                errors="surrogateescape")
+        except FileNotFoundError as e:
+            raise UsageError(f"cannot run {cmd[0]}: {e}") from e
+        except subprocess.TimeoutExpired as e:
+            raise CaseTimeout(
+                f"{' '.join(cmd)} timed out after {timeout:g}s") from e
     return cp.returncode, cp.stdout, cp.stderr
 
 
