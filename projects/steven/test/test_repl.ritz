@@ -1,0 +1,223 @@
+# The interactive entry: scripted model replies, real tools, skills from a
+# config directory. No network. The bearer is the fake one.
+import ritzlib.fs { is_file, mkdir_all, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_emit_string, json_parse }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { exec_capture, sandbox_path_under }
+
+const FAKE_BEARER: StrView = "fake-bearer-not-a-secret"
+const SENTINEL: StrView = "RITZ_SKILL_BODY_SENTINEL"
+const SKILL: StrView = "---\nname: ritz\ndescription: The Ritz rule book\n---\nRITZ_SKILL_BODY_SENTINEL\n"
+const USER: StrView = "/ritz do the work\nlook again\n"
+
+const READ_SKILL: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"s1\",\"name\":\"read\",\"input\":{\"path\":\"skills/ritz/SKILL.md\"}}],\"stop_reason\":\"tool_use\"}"
+const WRITE_OUT: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"write\",\"input\":{\"path\":\"out.txt\",\"content\":\"WROTE_THIS\"}}],\"stop_reason\":\"tool_use\"}"
+const READ_OUT: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"r1\",\"name\":\"read\",\"input\":{\"path\":\"out.txt\"}}],\"stop_reason\":\"tool_use\"}"
+const RUN_ECHO: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"command\",\"input\":{\"argv\":[\"/bin/echo\",\"CMD_OUT\"]}}],\"stop_reason\":\"tool_use\"}"
+const DONE: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"ALL_DONE\"}],\"stop_reason\":\"end_turn\"}"
+const PLAIN: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"PLAIN_DONE\"}],\"stop_reason\":\"end_turn\"}"
+
+fn steven_bin() -> StrView
+    if is_file("build/debug/steven")
+        return "build/debug/steven"
+    "projects/steven/build/debug/steven"
+
+fn kv(name: StrView, value: StrView) -> String
+    var out: String = string_from(name)
+    out.push('=')
+    out.push_str(value)
+    out
+
+fn json_string(text: StrView) -> String
+    var buf: Vec<u8> = vec_new<u8>()
+    json_emit_string(text, @&buf)
+    var out: String = string_new()
+    out.push_span(span_from_vec<u8>(@buf))
+    out
+
+[[test_helper]]
+fn write_replies(path: StrView)
+    let bodies: [6]StrView = [READ_SKILL, WRITE_OUT, READ_OUT, RUN_ECHO, DONE, PLAIN]
+    var out: String = string_new()
+    out.push('[')
+    for i in 0..6
+        if i > 0
+            out.push(',')
+        let encoded: String = json_string(bodies[i])
+        out.push_str(encoded.as_view())
+    out.push(']')
+    match write_file(path, out.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the replies file is writable"
+
+fn system_of(root: @Json) -> StrView
+    match root.get_field("system")
+        Some(value) => value.get_string().unwrap_or("")
+        None => ""
+
+fn result_content(root: @Json, id: StrView) -> StrView
+    match root.get_field("messages")
+        Some(messages) =>
+            var i: i64 = 0
+            while i < messages.array_len()
+                match messages.get_index(i)
+                    Some(msg) =>
+                        match msg.get_field("content")
+                            Some(content) =>
+                                var j: i64 = 0
+                                while j < content.array_len()
+                                    match content.get_index(j)
+                                        Some(block) =>
+                                            match block.get_field("tool_use_id")
+                                                Some(found) =>
+                                                    match found.get_string()
+                                                        Some(text) =>
+                                                            if text.eq(id)
+                                                                match block.get_field("content")
+                                                                    Some(body) => return body.get_string().unwrap_or("")
+                                                                    None => return ""
+                                                        None => pass
+                                                None => pass
+                                        None => pass
+                                    j += 1
+                            None => pass
+                    None => pass
+                i += 1
+            ""
+        None => ""
+
+fn line_of(text: StrView, n: i64) -> StrView
+    var rest: StrView = text
+    var i: i64 = 0
+    while i < n and not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        rest = rest.skip(end + 1)
+        i += 1
+    let end: i64 = rest.find_byte('\n')
+    rest.take(end)
+
+struct Drive
+    out: String
+    log: String
+    file: String
+
+# One interactive run. `suffix` keeps two runs from sharing a directory.
+[[test_helper]]
+fn drive(suffix: StrView, account_in_env: bool) -> Drive
+    let ws: String = sandbox_path_under("/tmp", "steven", suffix)
+    let cfg: String = sandbox_path_under("/tmp", "stevencfg", suffix)
+    let skill_dir: String = path_join(cfg.as_view(), "skills")
+    let ritz_dir: String = path_join(skill_dir.as_view(), "ritz")
+    match mkdir_all(ritz_dir.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the skill directory is creatable"
+    match mkdir_all(ws.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the workspace is creatable"
+    defer remove_dir_all(ws.as_view())
+    defer remove_dir_all(cfg.as_view())
+    let skill: String = path_join(ritz_dir.as_view(), "SKILL.md")
+    match write_file(skill.as_view(), SKILL)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the skill file is writable"
+    let account: String = path_join(cfg.as_view(), "account.env")
+    var account_text: String = string_from("CLAUDE_CODE_OAUTH_TOKEN=")
+    account_text.push_str(FAKE_BEARER)
+    account_text.push('\n')
+    match write_file(account.as_view(), account_text.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the account file is writable"
+    let replies: String = path_join(cfg.as_view(), "replies.json")
+    write_replies(replies.as_view())
+    let log: String = path_join(cfg.as_view(), "requests.log")
+    let account_kv: String = kv("STEVEN_ACCOUNT", account.as_view())
+    let config_kv: String = kv("STEVEN_CONFIG_DIR", cfg.as_view())
+    let ws_kv: String = kv("STEVEN_WORKSPACE", ws.as_view())
+    let log_kv: String = kv("STEVEN_REQUEST_LOG", log.as_view())
+    var env: [4]StrView = [config_kv.as_view(), ws_kv.as_view(), log_kv.as_view(), ""]
+    if account_in_env
+        env[3] = account_kv.as_view()
+    else
+        env[3] = "STEVEN_ACCOUNT="
+    let args: [2]StrView = ["--scripted", replies.as_view()]
+    let bin: StrView = steven_bin()
+    match exec_capture(bin, @args, @env, span_from_strview(USER))
+        Ok(got) =>
+            assert got.status.exit_code == 0, "the interactive entry exits 0"
+            var out: String = string_new()
+            out.push_span(got.output())
+            assert not out.as_view().contains(FAKE_BEARER), "the bearer is not printed"
+            assert out.as_view().contains("ALL_DONE"), "the final assistant text"
+            let body: String = match read_file(log.as_view())
+                Ok(text) => text
+                Err(_) =>
+                    assert false, "the request log was written"
+                    string_new()
+            let written: String = path_join(ws.as_view(), "out.txt")
+            let file: String = match read_file(written.as_view())
+                Ok(text) => text
+                Err(_) =>
+                    assert false, "write created out.txt under the workspace"
+                    string_new()
+            Drive { out: out, log: body, file: file }
+        Err(_) =>
+            assert false, "steven spawns"
+            Drive { out: string_new(), log: string_new(), file: string_new() }
+
+fn request_line(log: StrView, n: i64) -> StrView
+    line_of(log, n)
+
+[[test]]
+fn test_interactive_tools_and_ritz_skill() -> i32
+    let first: Drive = drive("tools", true)
+    assert first.file.as_view().eq("WROTE_THIS"), "write stored the bytes"
+    assert first.out.as_view().contains("PLAIN_DONE"), "the second turn's text"
+    match json_parse(request_line(first.log.as_view(), 0))
+        Ok(root) =>
+            let system: StrView = system_of(@root)
+            assert system.contains(SENTINEL), "the /ritz turn includes the skill body"
+            assert not system.contains("name: ritz"), "the frontmatter stays out of the body"
+        Err(_) =>
+            assert false, "the first request is json"
+    match json_parse(request_line(first.log.as_view(), 1))
+        Ok(root) =>
+            let got: StrView = result_content(@root, "s1")
+            assert got.contains(SENTINEL), "read returned the skill file"
+            assert got.contains("name: ritz"), "read returned the file bytes, frontmatter included"
+        Err(_) =>
+            assert false, "the read follow-up is json"
+    match json_parse(request_line(first.log.as_view(), 3))
+        Ok(root) =>
+            assert result_content(@root, "r1").eq("WROTE_THIS"), "read returned the written file"
+        Err(_) =>
+            assert false, "the file-read follow-up is json"
+    match json_parse(request_line(first.log.as_view(), 4))
+        Ok(root) =>
+            assert result_content(@root, "c1").contains("CMD_OUT"), "the command output is the tool result"
+        Err(_) =>
+            assert false, "the command follow-up is json"
+    match json_parse(request_line(first.log.as_view(), 5))
+        Ok(root) =>
+            assert not system_of(@root).contains(SENTINEL), "a turn that does not select /ritz omits the body"
+        Err(_) =>
+            assert false, "the plain turn's request is json"
+    let second: Drive = drive("toolsb", true)
+    assert second.file.as_view().eq(first.file.as_view()), "the same write"
+    assert second.out.as_view().contains("ALL_DONE"), "the same final text"
+    assert second.out.as_view().contains("PLAIN_DONE"), "the same second text"
+    0
+
+[[test]]
+fn test_interactive_loads_the_packaged_account_when_unset() -> i32
+    let got: Drive = drive("acct", false)
+    assert got.out.as_view().contains("ALL_DONE"), "an unset STEVEN_ACCOUNT still runs"
+    assert not got.out.as_view().contains("set STEVEN_ACCOUNT"), "the default account file was used"
+    0

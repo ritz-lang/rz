@@ -620,6 +620,66 @@ fn test_tls_stream_reads_a_large_transfer_across_records() -> i32
     assert mem_eq(@got[body], @payload[0], PAYLOAD_LEN) == 1, "the payload is intact across records"
     0
 
+# Larger than tls13_record_encrypt's 8192-byte staging buffer. The stream
+# has to split it into records or the write fails before any byte is sent.
+# A GET, like the small write above: s_server -www answers that, and a POST
+# of this size waits out the socket timeout without a status line.
+const BIG_PAD: i64 = 9000
+
+[[test]]
+fn test_tls_stream_writes_a_body_bigger_than_one_encrypt_buffer() -> i32
+    let bin: String = match openssl_or_skip("large write")
+        Some(b) => b
+        None => return 0
+    let ca: CertificateAuthority = generate_ca(bin.as_view(), "tls13stream_bigwrite")
+    let cert: ServerCertificate = generate_server_cert(
+        bin.as_view(), "tls13stream_bigwrite", @ca, false)
+    let payload_path: String = sandbox_path("tls13stream_bigwrite", "payload")
+    write_file_bytes(payload_path.as_view(), span_empty<u8>())
+
+    let server: TestServer = start_server(bin.as_view(), @cert, payload_path.as_view(), "-www")
+    let conn: TcpConnection = match connect_to(server.port)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the s_server listens"
+            return 1
+    var stream = match tls_stream_connect(conn, "localhost", load_roots(ca.pem.as_view()))
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a trusted chain connects"
+            return 1
+
+    let head: StrView = "GET / HTTP/1.0\r\nX-Pad: "
+    let tail: StrView = "\r\n\r\n"
+    var raw: [9100]u8
+    for i in 0..head.len
+        raw[i] = head.get(i)
+    var filled: i64 = 0
+    while filled < BIG_PAD
+        var n: i64 = 64
+        if filled + n > BIG_PAD
+            n = BIG_PAD - filled
+        for j in 0..n
+            raw[head.len + filled + j] = 'x'
+        filled += n
+    for i in 0..tail.len
+        raw[head.len + BIG_PAD + i] = tail.get(i)
+    let sent_len: i64 = head.len + BIG_PAD + tail.len
+    assert sent_len > 8191, "the request is bigger than one encrypt buffer"
+    let sent: [u8] = span_from_ptr<u8>(@raw[0], sent_len)
+    match stream.write(sent)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a body larger than one encrypt buffer is written"
+            return 1
+
+    var got: [READ_PIECE]u8
+    let nread: i64 = read_to_close<TcpConnection>(@&stream, @got)
+    assert nread > 0, "the server answers the large get"
+    let prefix: [u8] = span_from_ptr<u8>(@got[0], 16)
+    assert prefix_eq_status_line(prefix), "the reply is an HTTP status line"
+    0
+
 [[test]]
 fn test_tls_stream_writes_a_request_and_reads_the_reply() -> i32
     let bin: String = match openssl_or_skip("write")

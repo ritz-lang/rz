@@ -51,6 +51,14 @@ REPO_ROOT = $(abspath $(HARLAND_DIR)/../..)
 SRC_LAYER_DIR = $(BUILD_DIR)/src
 SRC_LAYER_TAR = $(SRC_LAYER_DIR)/src.tar
 DEVBOX_HOME = $(BUILD_DIR)/devbox-home
+# Steven's config, packed at /home/harland/.steven: the ritz skill tree and
+# the oauth account. The account is copied from the developer's nevelis.env
+# at image-build time and is never committed. Shell mode sees it; prism's
+# home-mount hides this path until the virtio disk hang is fixed.
+STEVEN_HOME = $(BUILD_DIR)/steven-home
+STEVEN_HOME_STAMP = $(BUILD_DIR)/steven-home.stamp
+STEVEN_ACCOUNT_SRC = $(HOME)/.config/rz/accounts/nevelis.env
+RITZ_SKILL = $(REPO_ROOT)/.claude/skills/ritz
 RUNTIME_SHIM = $(HARLAND_DIR)/../ritz/runtime/ritz_start.harland.x86_64.o
 LINKER_PIE = ../ritz/runtime/harland/linker_pie.ld
 # Freedoom's first map. /bin/doom opens this path.
@@ -77,6 +85,7 @@ DEVBOX_INITRAMFS = \
 	--file $(KERNEL_S):/lib/isr_stubs.s \
 	--file $(DEVBOX_ISR_O):/lib/isr_stubs.linux.o \
 	--dir $(DEVBOX_HOME):/home \
+	--dir $(STEVEN_HOME):/home/harland/.steven \
 	--file $(DOOM_WAD):/share/doom/e1m1.wad \
 	--file $(SPLASH_XRGB):/usr/share/indium/indium.xrgb \
 	--file $(INDIUM_ASSETS)/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png \
@@ -424,7 +433,7 @@ $(SPLASH_XRGB): $(INDIUM_ASSETS)/indium.png tools/prism_art.py
 # build/src/src.tar. The image is packed to a scratch file and moved in only
 # when its bytes changed (mkinitramfs.py packs reproducibly), so a mode that
 # finds the image current replaces nothing.
-$(INDIUM_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png
+$(INDIUM_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(STEVEN_HOME_STAMP)
 	@$(PHASE) "=== Staging the monorepo for /src/rz ==="
 	python3 tools/src_layer.py stage --root $(REPO_ROOT) --out $(SRC_LAYER_DIR)
 	@mkdir -p $(DEVBOX_HOME)
@@ -432,6 +441,21 @@ $(INDIUM_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(IN
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
 		--test-dir $(INITRAMFS_TEST) $(DEVBOX_INITRAMFS) --output $@.new
 	@if cmp -s $@.new $@; then rm -f $@.new; echo "indium image unchanged: $@"; else mv -f $@.new $@; fi
+
+# Stage /home/harland/.steven. A missing account file fails here, naming the
+# path and never the token. The account is a prerequisite when it exists, so
+# a changed token restages; the recipe's test is the message when it does not.
+$(STEVEN_HOME_STAMP): $(wildcard $(RITZ_SKILL)/*.md) $(STEVEN_ACCOUNT_SRC)
+	@test -f "$(STEVEN_ACCOUNT_SRC)" || { \
+		echo "error: steven account file $(STEVEN_ACCOUNT_SRC) is missing" >&2; \
+		echo "error: the image needs that file's CLAUDE_CODE_OAUTH_TOKEN line" >&2; \
+		exit 1; }
+	rm -rf $(STEVEN_HOME)
+	mkdir -p $(STEVEN_HOME)/skills/ritz
+	cp $(RITZ_SKILL)/*.md $(STEVEN_HOME)/skills/ritz/
+	cp "$(STEVEN_ACCOUNT_SRC)" $(STEVEN_HOME)/account.env
+	chmod 600 $(STEVEN_HOME)/account.env
+	touch $@
 
 image: $(INDIUM_TAR)
 
