@@ -2,7 +2,8 @@
 #
 # A namespace and every blob its store holds, as one byte string. The host
 # file the CLI keeps (goliath.file_store) is an image; a block device
-# (goliath.block_store) holds two, A/B, so a save cut short keeps the last.
+# (goliath.block_store) holds a chain of them, each later one carrying only
+# the blobs its save changed (image_write_staged, image_read_part).
 #
 # Format (integers little-endian):
 #
@@ -19,10 +20,15 @@
 # references and frees any blob the tree doesn't reach.
 
 import goliath.blob_id { BlobId, blob_id_compute, blob_id_eq, blob_id_from_hash, blob_id_is_zero }
-import goliath.blob_store { MemoryBlobStore, memory_store_put, memory_store_exists, memory_store_count, memory_store_capacity, memory_store_slot_used, memory_store_slot_id, memory_store_slot_data, memory_store_slot_size }
+import goliath.blob_store {
+    MemoryBlobStore, memory_store_put, memory_store_exists, memory_store_capacity,
+    memory_store_slot_used, memory_store_slot_id, memory_store_slot_data, memory_store_slot_size
+}
 import goliath.namespace { Namespace, namespace_root, namespace_store, namespace_open_whole }
 import goliath.error { ErrorCode }
 import ritzlib.strview { StrView }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.result
 
 pub const IMAGE_VERSION: u32 = 1
 pub const IMAGE_HEADER_SIZE: i64 = 48
@@ -56,27 +62,45 @@ fn sink_write(sink: *ImageSink, data: *u8, len: i64) -> bool
     let f: fn(*u8, *u8, i64) -> bool = (*sink).write
     f((*sink).ctx, data, len)
 
-# Bytes image_write will send for `ns`
-pub fn image_size(ns: *Namespace) -> u64
+# Which of the store's blobs an image carries
+enum ImageBlobs
+    All
+    Staged      # those MemoryBlobStore.stage marked for the save under way
+
+fn image_carries(store: *MemoryBlobStore, slot: i32, which: ImageBlobs) -> bool
+    match which
+        All => memory_store_slot_used(store, slot)
+        Staged => store.slot_staged(slot)
+
+fn size_of(ns: *Namespace, which: ImageBlobs) -> u64
     let store: *MemoryBlobStore = namespace_store(ns)
     var total: u64 = IMAGE_HEADER_SIZE as u64
-    var slot: i32 = 0
-    while slot < memory_store_capacity(store)
-        if memory_store_slot_used(store, slot)
+    for slot in 0..memory_store_capacity(store)
+        if image_carries(store, slot, which)
             total = total + IMAGE_BLOB_HEADER_SIZE as u64 + memory_store_slot_size(store, slot)
-        slot = slot + 1
     total
 
-# Send `ns` and its store's blobs to `sink`. False if the sink failed.
-pub fn image_write(ns: *Namespace, sink: *ImageSink) -> bool
+# Bytes image_write will send for `ns`
+pub fn image_size(ns: *Namespace) -> u64
+    size_of(ns, ImageBlobs.All)
+
+# Bytes image_write_staged will send for `ns`
+pub fn image_staged_size(ns: *Namespace) -> u64
+    size_of(ns, ImageBlobs.Staged)
+
+fn write_of(ns: *Namespace, sink: *ImageSink, which: ImageBlobs) -> bool
     let store: *MemoryBlobStore = namespace_store(ns)
+    var count: u64 = 0
+    for slot in 0..memory_store_capacity(store)
+        if image_carries(store, slot, which)
+            count = count + 1
     var header: [48]u8
     var i: i64 = 0
     while i < 8
         header[i] = image_magic_byte(i)
         i = i + 1
     image_put_le(@header[8], IMAGE_VERSION as u64, 4)
-    image_put_le(@header[12], memory_store_count(store) as u64, 4)
+    image_put_le(@header[12], count, 4)
     var root: BlobId = namespace_root(ns)
     i = 0
     while i < 32
@@ -86,9 +110,8 @@ pub fn image_write(ns: *Namespace, sink: *ImageSink) -> bool
         return false
 
     var blob_header: [40]u8
-    var slot: i32 = 0
-    while slot < memory_store_capacity(store)
-        if memory_store_slot_used(store, slot)
+    for slot in 0..memory_store_capacity(store)
+        if image_carries(store, slot, which)
             var id: BlobId = memory_store_slot_id(store, slot)
             let size: u64 = memory_store_slot_size(store, slot)
             var j: i64 = 0
@@ -100,49 +123,82 @@ pub fn image_write(ns: *Namespace, sink: *ImageSink) -> bool
                 return false
             if not sink_write(sink, memory_store_slot_data(store, slot), size as i64)
                 return false
-        slot = slot + 1
     true
 
-# Fill the empty `store` from the `len`-byte image at `buf` and set `ns_out`
-# to its namespace. ErrorCode.Ok, ErrorCode.CorruptBlob,
-# ErrorCode.OutOfSpace.
-pub fn image_load(buf: *u8, len: i64, store: *MemoryBlobStore, ns_out: *Namespace) -> ErrorCode
+# Send `ns` and its store's blobs to `sink`. False if the sink failed.
+pub fn image_write(ns: *Namespace, sink: *ImageSink) -> bool
+    write_of(ns, sink, ImageBlobs.All)
+
+# Send `ns` and only the blobs staged for the save under way
+# (MemoryBlobStore.stage) to `sink`: an image that loads on top of the images
+# holding the rest (image_read_part). False if the sink failed.
+pub fn image_write_staged(ns: *Namespace, sink: *ImageSink) -> bool
+    write_of(ns, sink, ImageBlobs.Staged)
+
+# One image read into a store: its root, and how many bytes it took
+pub struct ImagePart
+    root: BlobId
+    len: i64
+
+# Put the blobs of the image at the start of `bytes` into `store`, which may
+# already hold blobs (those of the images before it in a chain). Its root
+# and length; ErrorCode.CorruptBlob or ErrorCode.OutOfSpace. Bytes after the
+# image are not read.
+pub fn image_read_part(bytes: Span<u8>, store: *MemoryBlobStore) -> Result<ImagePart, ErrorCode>
+    let buf: *u8 = bytes.ptr
+    let len: i64 = bytes.len
     if len < IMAGE_HEADER_SIZE
-        return ErrorCode.CorruptBlob
+        return Err(ErrorCode.CorruptBlob)
     var i: i64 = 0
     while i < 8
         if *(buf + i) != image_magic_byte(i)
-            return ErrorCode.CorruptBlob
+            return Err(ErrorCode.CorruptBlob)
         i = i + 1
     if image_get_le(buf + 8, 4) as u32 != IMAGE_VERSION
-        return ErrorCode.CorruptBlob
+        return Err(ErrorCode.CorruptBlob)
     let count: u64 = image_get_le(buf + 12, 4)
-    var root: BlobId = blob_id_from_hash(buf + 16)
+    let root: BlobId = blob_id_from_hash(buf + 16)
 
     var off: i64 = IMAGE_HEADER_SIZE
     var k: u64 = 0
     while k < count
         if len - off < IMAGE_BLOB_HEADER_SIZE
-            return ErrorCode.CorruptBlob
+            return Err(ErrorCode.CorruptBlob)
         var id: BlobId = blob_id_from_hash(buf + off)
         let size: u64 = image_get_le(buf + off + 32, 8)
         off = off + IMAGE_BLOB_HEADER_SIZE
         if size > (len - off) as u64
-            return ErrorCode.CorruptBlob
+            return Err(ErrorCode.CorruptBlob)
         let data: *u8 = buf + off
         # Content addressing: the bytes must still be the ones named
         var actual: BlobId = blob_id_compute(data, size)
         if not blob_id_eq(@actual, @id)
-            return ErrorCode.CorruptBlob
+            return Err(ErrorCode.CorruptBlob)
         var stored: BlobId = memory_store_put(store, data, size)
         if blob_id_is_zero(@stored)
-            return ErrorCode.OutOfSpace
+            return Err(ErrorCode.OutOfSpace)
         off = off + size as i64
         k = k + 1
-    if off != len
+    Ok(ImagePart { root: root, len: off })
+
+# Open the tree at `root` in `store`, now holding every image of it, as
+# `ns_out`: ErrorCode.Ok, or ErrorCode.CorruptBlob when the store lacks a
+# blob the tree names. Frees the blobs the tree does not reach.
+pub fn image_open(store: *MemoryBlobStore, root: BlobId, ns_out: *Namespace) -> ErrorCode
+    var top: BlobId = root
+    if not memory_store_exists(store, @top)
         return ErrorCode.CorruptBlob
-    if not memory_store_exists(store, @root)
-        return ErrorCode.CorruptBlob
-    if not namespace_open_whole(store, @root, ns_out)
+    if not namespace_open_whole(store, @top, ns_out)
         return ErrorCode.CorruptBlob
     ErrorCode.Ok
+
+# Fill the empty `store` from the `len`-byte image at `buf` and set `ns_out`
+# to its namespace. ErrorCode.Ok, ErrorCode.CorruptBlob,
+# ErrorCode.OutOfSpace.
+pub fn image_load(buf: *u8, len: i64, store: *MemoryBlobStore, ns_out: *Namespace) -> ErrorCode
+    let part: ImagePart = match image_read_part(span_from_ptr<u8>(buf, len), store)
+        Ok(p) => p
+        Err(code) => return code
+    if part.len != len
+        return ErrorCode.CorruptBlob
+    image_open(store, part.root, ns_out)

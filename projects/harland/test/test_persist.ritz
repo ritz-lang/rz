@@ -41,6 +41,7 @@ struct RamDisk
     sectors: u64
     fail_write: bool
     writes: i64
+    written: i64            # sectors, over every write
 
 fn ram_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     let d: *RamDisk = dev as *RamDisk
@@ -58,6 +59,7 @@ fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     if (*d).fail_write or lba + count as u64 > (*d).sectors
         return -5
     (*d).writes = (*d).writes + 1
+    d.written = d.written + count as i64
     let disk: [u8] = (*d).data[(lba * 512) as i64..((lba + count as u64) * 512) as i64]
     var i: i64 = 0
     while i < disk.len
@@ -69,7 +71,13 @@ fn ram_flush(dev: *u8) -> i32
     0
 
 fn ram_new(sectors: u64) -> RamDisk
-    RamDisk { data: vec_zeroed<u8>((sectors * 512) as i64), sectors: sectors, fail_write: false, writes: 0 }
+    RamDisk {
+        data: vec_zeroed<u8>((sectors * 512) as i64),
+        sectors: sectors,
+        fail_write: false,
+        writes: 0,
+        written: 0
+    }
 
 fn ram_device(d: *RamDisk) -> BlockDevice
     BlockDevice { dev: d as *u8, sectors: (*d).sectors, read: ram_read, write: ram_write, flush: ram_flush }
@@ -132,7 +140,11 @@ struct Rig
 # A rig, wired: its device and namespace point into it, so it is made in
 # place (rig_new, then rig_wire on the local) and stays put.
 fn rig_new() -> Rig
-    var disk: RamDisk = ram_new(256)
+    rig_sized(256)
+
+# rig_new on a disk of `sectors` sectors
+fn rig_sized(sectors: u64) -> Rig
+    var disk: RamDisk = ram_new(sectors)
     let dev: BlockDevice = BlockDevice { dev: null, sectors: 0, read: ram_read, write: ram_write, flush: ram_flush }
     var store: MemoryBlobStore = memory_store_new()
     Rig { store: store, ns: Namespace { store: null, root: blob_id_zero() }, dev: dev, disk: disk }
@@ -370,8 +382,9 @@ fn test_persist_mkdir_mode_sets_the_directory_mode() -> i32
     0
 
 # Each save that reaches the device is counted with how long it took by the
-# Persist's clock and the bytes of the image it wrote, whichever path saved
-# (a save, a durable commit); a failed save leaves the counts as they were.
+# Persist's clock and the image bytes it wrote (the whole tree first, then
+# only what changed), whichever path saved (a save, a durable commit); a
+# failed save leaves the counts as they were.
 [[test]]
 fn test_saves_are_counted_and_timed() -> i32
     var rig: Rig = rig_new()
@@ -387,13 +400,134 @@ fn test_saves_are_counted_and_timed() -> i32
     assert durable(@p, "/g", "two, longer").is_ok()
     let second: SaveStats = p.stats
     assert second.saves == 2
-    assert second.last_bytes > first.last_bytes
+    assert second.last_bytes < image_size(@r.ns), "/f was not written again"
     r.disk.fail_write = true
     assert plain(@p, "/f", "three").is_ok()
     assert persist_save(@p).is_err()
     let failed: SaveStats = p.stats
     assert failed.saves == 2
     assert failed.last_bytes == second.last_bytes
+    rig_end(r)
+    0
+
+# A clock a test sets: g_manual_ns, unmoved by reading it
+var g_manual_ns: u64 = 0
+
+fn manual_clock() -> u64
+    g_manual_ns
+
+const WINDOW_NS: u64 = 50
+
+# A lone commit after a quiet spell saves at once; a commit owes nothing
+# more once saved.
+[[test]]
+fn test_save_later_saves_a_lone_commit_at_once() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = persist_new(@r.ns, Some(@r.dev), test_gate(), manual_clock)
+    g_manual_ns = 100
+    assert p.save_later(WINDOW_NS).is_ok()
+    assert r.disk.writes == 0, "nothing owed, nothing written"
+    assert plain(@p, "/f", "one").is_ok()
+    assert p.save_later(WINDOW_NS).is_ok()
+    assert p.stats.saves == 1
+    assert not p.pending
+    assert image_reads(@r.dev, "/f", "one")
+    rig_end(r)
+    0
+
+# A burst of commits saves at most once per window from the last save's
+# end: the commits in between are gathered into the next save.
+[[test]]
+fn test_save_later_gathers_a_burst_into_one_save_per_window() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = persist_new(@r.ns, Some(@r.dev), test_gate(), manual_clock)
+    g_manual_ns = 100
+    assert plain(@p, "/f", "a").is_ok()
+    assert p.save_later(WINDOW_NS).is_ok()
+    assert p.stats.saves == 1
+    for step in 1..5
+        g_manual_ns = 100 + step as u64 * 10
+        assert plain(@p, "/f", "b").is_ok()
+        assert p.save_later(WINDOW_NS).is_ok()
+    assert p.stats.saves == 1, "gathered while the window runs"
+    assert p.pending
+    assert image_reads(@r.dev, "/f", "a")
+    g_manual_ns = 150
+    assert plain(@p, "/g", "last").is_ok()
+    assert p.save_later(WINDOW_NS).is_ok()
+    assert p.stats.saves == 2, "the window passed"
+    assert not p.pending
+    assert image_reads(@r.dev, "/f", "b")
+    assert image_reads(@r.dev, "/g", "last")
+    rig_end(r)
+    0
+
+const TREE_FILES: i64 = 16
+const TREE_FILE_BYTES: i64 = 16000
+const BUILD_OUTPUTS: i64 = 30
+const BUILD_OUTPUT_BYTES: i64 = 100
+const BUILD_STEP_NS: u64 = 10
+
+# A plain commit of `data` at `path`
+fn file_commit(path: StrView, data: Span<u8>) -> FileCommit
+    FileCommit { path: path, data: data, mode: WriteMode.Keep, mtime: 7, excl: false }
+
+# "<dir>/f" and a letter
+fn numbered(dir: StrView, k: i64) -> String
+    var name: String = string_from(dir)
+    name.push_str("/f")
+    name.push(('a' as i64 + k) as u8)
+    name
+
+# A build in a big /var: each output file's close, then its process's exit,
+# BUILD_STEP_NS apart. It saves once per window, not once per close or
+# exit, and all its saves together write less than one copy of the tree.
+[[test]]
+fn test_a_build_saves_what_it_wrote_once_per_window() -> i32
+    var rig: Rig = rig_sized(4096)
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = persist_new(@r.ns, Some(@r.dev), test_gate(), manual_clock)
+    g_manual_ns = 100
+    assert persist_mkdir(@p, "/src").is_ok()
+    var fill: Vec<u8> = vec_zeroed<u8>(TREE_FILE_BYTES)
+    for k in 0..TREE_FILES
+        fill.set(0, k as u8)
+        let name: String = numbered("/src", k)
+        let c: FileCommit = file_commit(name.as_view(), fill[0..TREE_FILE_BYTES])
+        assert persist_commit(@p, @c).is_ok()
+    assert persist_save(@p).is_ok()
+    let tree_sectors: i64 = ((image_size(@r.ns) + 511) / 512) as i64
+    let before: u64 = p.stats.saves
+
+    r.disk.written = 0
+    g_manual_ns = 1000
+    assert persist_mkdir(@p, "/out").is_ok()
+    for k in 0..BUILD_OUTPUTS
+        g_manual_ns = g_manual_ns + BUILD_STEP_NS
+        let name: String = numbered("/out", k)
+        let c: FileCommit = file_commit(name.as_view(), fill[0..BUILD_OUTPUT_BYTES])
+        assert persist_commit(@p, @c).is_ok()
+        assert p.save_later(WINDOW_NS).is_ok()
+        g_manual_ns = g_manual_ns + BUILD_STEP_NS
+        assert p.save_later(WINDOW_NS).is_ok()
+    # The next close or exit past the window saves the build's tail
+    g_manual_ns = g_manual_ns + WINDOW_NS
+    assert p.save_later(WINDOW_NS).is_ok()
+    assert not p.pending
+
+    let span_ns: u64 = BUILD_OUTPUTS as u64 * 2 * BUILD_STEP_NS + WINDOW_NS
+    assert p.stats.saves - before <= span_ns / WINDOW_NS + 1, "one save per window"
+    assert r.disk.written < tree_sectors, "less than one copy of the tree"
+    let last: String = numbered("/out", BUILD_OUTPUTS - 1)
+    var store: MemoryBlobStore = memory_store_new()
+    var loaded: Namespace
+    assert block_store_load(@r.dev, @store, @loaded) == ErrorCode.Ok
+    assert namespace_exists(@loaded, last.as_view())
+    assert namespace_exists(@loaded, "/src/fa")
+    memory_store_free(@store)
+    fill.deinit()
     rig_end(r)
     0
 

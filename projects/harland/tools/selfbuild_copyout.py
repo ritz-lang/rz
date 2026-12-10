@@ -35,7 +35,8 @@ import tempfile
 
 SECTOR = 512
 MAGIC = b"GOLIATHB"
-VERSION = 2
+# 3: the header names a chain of images (2: one image, a chain of one)
+VERSIONS = (2, 3)
 HEADERS = 2
 CHECKSUM_AT = 504
 FNV_OFFSET = 0xCBF29CE484222325
@@ -61,14 +62,14 @@ def fnv1a64(data: bytes) -> int:
 
 
 def header(sector: bytes, sectors: int) -> tuple[int, int, int] | None:
-    """(generation, image_lba, image_len) of a valid slot header, else None:
+    """(generation, chain_lba, chain_len) of a valid slot header, else None:
     goliath's block_store header_read, the same checks in the same order."""
     if sector[:8] != MAGIC:
         return None
     if struct.unpack_from("<Q", sector, CHECKSUM_AT)[0] != fnv1a64(sector[:CHECKSUM_AT]):
         return None
     version, size, gen, lba, length = struct.unpack_from("<IIQQQ", sector, 8)
-    if version != VERSION or size != SECTOR:
+    if version not in VERSIONS or size != SECTOR:
         return None
     if gen == 0 or length == 0 or lba < HEADERS or lba + -(-length // SECTOR) > sectors:
         return None
@@ -76,7 +77,7 @@ def header(sector: bytes, sectors: int) -> tuple[int, int, int] | None:
 
 
 def disk_image(disk: bytes) -> bytes:
-    """The goliath image the disk's newest valid slot header names."""
+    """The chain of goliath images the disk's newest valid slot header names."""
     sectors = len(disk) // SECTOR
     found = [h for h in (header(disk[i * SECTOR:(i + 1) * SECTOR], sectors)
                          for i in range(min(HEADERS, sectors))) if h]
@@ -84,6 +85,46 @@ def disk_image(disk: bytes) -> bytes:
         raise CopyoutError("the data disk holds no valid goliath slot header (was /var saved?)")
     _, lba, length = max(found)
     return disk[lba * SECTOR:lba * SECTOR + length]
+
+
+IMAGE_MAGIC = b"GOLIATHS"
+IMAGE_VERSION = 1
+IMAGE_HEADER = struct.Struct("<8sII32s")      # magic, version, count, root
+BLOB_HEADER = struct.Struct("<32sQ")          # id, size
+
+
+def chain_image(chain: bytes) -> bytes:
+    """One goliath image holding a chain's tree: every blob of its images
+    (each starting on a sector boundary, the last ending at the chain's end)
+    under the last one's root, as the goliath CLI loads a store file. The
+    blobs the tree no longer reaches go too; loading frees them."""
+    blobs: dict[bytes, bytes] = {}
+    at = 0
+    while True:
+        if len(chain) - at < IMAGE_HEADER.size:
+            raise CopyoutError(f"the chain is cut short at byte {at}")
+        magic, version, count, root = IMAGE_HEADER.unpack_from(chain, at)
+        if magic != IMAGE_MAGIC or version != IMAGE_VERSION:
+            raise CopyoutError(f"no goliath image at byte {at} of the chain")
+        off = at + IMAGE_HEADER.size
+        for _ in range(count):
+            if len(chain) - off < BLOB_HEADER.size:
+                raise CopyoutError(f"the chain is cut short at byte {off}")
+            blob_id, size = BLOB_HEADER.unpack_from(chain, off)
+            off += BLOB_HEADER.size
+            if size > len(chain) - off:
+                raise CopyoutError(f"a blob at byte {off} runs past the chain's end")
+            blobs[blob_id] = chain[off:off + size]
+            off += size
+        if off == len(chain):
+            break
+        at = -(-off // SECTOR) * SECTOR
+        if at >= len(chain):
+            raise CopyoutError(f"the chain ends inside the padding after byte {off}")
+    out = [IMAGE_HEADER.pack(IMAGE_MAGIC, IMAGE_VERSION, len(blobs), root)]
+    for blob_id, data in blobs.items():
+        out += [BLOB_HEADER.pack(blob_id, len(data)), data]
+    return b"".join(out)
 
 
 def guest_report(log: bytes) -> tuple[int, str, int | None, int | None]:
@@ -121,7 +162,7 @@ def goliath_file(goliath: str, image: bytes, path: str) -> bytes:
 def copyout(log: bytes, disk: bytes, goliath: str) -> tuple[bytes, str]:
     """The ELF, checked against the guest's size and sha256, and a summary."""
     size, sha, build_ms, save_ms = guest_report(log)
-    elf = goliath_file(goliath, disk_image(disk), IMAGE_PATH)
+    elf = goliath_file(goliath, chain_image(disk_image(disk)), IMAGE_PATH)
     if len(elf) != size:
         raise CopyoutError(f"the disk's ritz1.harland is {len(elf)} bytes, the guest's {size}")
     got = hashlib.sha256(elf).hexdigest()

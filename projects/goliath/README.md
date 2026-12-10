@@ -83,16 +83,19 @@ deleting a file frees its blobs. `TreeBuild` (`src/tree_build.ritz`)
 stores a whole tree at once, writing each directory once. Harland's
 initramfs loader builds the boot tree with it.
 
-The durable form is one image holding every live blob (`src/image.ritz`).
-A host file (`src/file_store.ritz`) or a block device
-(`src/block_store.ritz`) holds the image, and the block device keeps two
-image slots so that an interrupted save still loads the previous tree.
+The durable form is an image of the live blobs (`src/image.ritz`). A host
+file (`src/file_store.ritz`) holds one. A block device
+(`src/block_store.ritz`) holds a chain: a whole image, then an image per
+save of only the blobs that save changed, until the chain outgrows twice
+the tree and a save writes it whole again. Two slot headers name the chain
+so that an interrupted save still loads the previous tree.
 Loading checks every blob against its id and refuses the whole image on
 one mismatch.
 
 These are the limits that Goliath 2 removes:
 
-- every save rewrites every live byte;
+- a save rewrites every blob it changed in whole, and periodically the
+  whole tree;
 - a write rebuilds every ancestor directory;
 - a directory holds at most 4096 entries;
 - a blob is at most 1 GiB;

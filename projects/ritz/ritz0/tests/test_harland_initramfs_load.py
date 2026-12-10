@@ -462,6 +462,7 @@ import io { halt_count }
 import goliath.hosted { memory_store_new }
 import goliath.blob_store { MemoryBlobStore }
 import goliath.block_store { BlockDevice, block_store_save, block_store_load }
+import ritzlib.result
 import goliath.namespace { Namespace, namespace_new, namespace_write, namespace_mkdir }
 import goliath.error { ErrorCode }
 import syscall.errno { Errno }
@@ -496,7 +497,7 @@ fn write_image() -> i32
     if namespace_write(@ns, "/boots", @one_bytes) != ErrorCode.Ok
         return 42
     let dev: BlockDevice = BlockDevice { dev: 0 as *u8, sectors: 2048, read: disk_read, write: disk_write, flush: disk_flush }
-    if block_store_save(@dev, @ns) != ErrorCode.Ok
+    if block_store_save(@dev, @ns).is_err()
         return 43
     0
 
