@@ -230,6 +230,7 @@ _FRONT = re.compile(
     r"|test_harland_initramfs_load\.py::"
     r"|test_heap_padded_size\.py::"
     r"|test_runner_compile_once\.py::"
+    r"|test_ritz1_imported_impl_method\.py::test_imported_impl_method_matches_ritz0\["
     r"|test_ritz1_session_build\.py::"
     r"|test_build\.py::Test\w+::test_(build_exits_nonzero|package_builds_when|package_imports_a_sibling)"
     r"|test_build_lib\.py::TestLibraryBuild::)"
