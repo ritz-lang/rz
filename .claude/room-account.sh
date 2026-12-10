@@ -2,11 +2,12 @@
 #
 # Which Claude account a ritz task room runs on (AGAST #4699).
 #
-#   .claude/room-account.sh <room>              the room's account env, as lines
-#                                               (KEY=VALUE set, `-KEY` unset);
-#                                               may print a token: host-local use only
+#   .claude/room-account.sh <room>              = --describe
 #   .claude/room-account.sh --describe <room>   one line, no secret: which account
 #                                               the room would authenticate as
+#   .claude/room-account.sh --env-lines <room>  the room's account env, as lines
+#                                               (KEY=VALUE set, `-KEY` unset);
+#                                               PRINTS A TOKEN: host-local use only
 #   .claude/room-account.sh --config-dir <room> the CLAUDE_CONFIG_DIR the room runs
 #                                               under: a dir, `default` (unset, so
 #                                               ~/.claude and ~/.claude.json), or
@@ -58,6 +59,12 @@
 #    once, so nothing can be added to room.env before the first start.  A
 #    drop-in installed beforehand, like 50-ritz-host-budget.conf and
 #    60-rz-room-tmpdir.conf, is in place when the unit starts.
+# 4. `adele room spawn` without --account also writes 55-adele-account.conf,
+#    the parent room's account, which unsets the keys its file lacks.
+#    UnsetEnvironment= accumulates across drop-ins (systemd.exec(5)), so a
+#    token-file parent would strip a config-dir room's CLAUDE_CONFIG_DIR.
+#    This drop-in sorts after it and resets the list (an empty
+#    UnsetEnvironment=) before its own: the room's account is the last word.
 # Measured with a scratch unit reading an adele.env (token + dir) and a
 # room.env (dir): the drop-in's EnvironmentFile= won over both, and its
 # UnsetEnvironment= removed the variable outright.
@@ -86,16 +93,17 @@ _d="${BASH_SOURCE[0]%/*}"; [[ "$_d" != "${BASH_SOURCE[0]}" ]] || _d=.
 source "$_d/host-env.sh"
 unset _d
 
-MODE=lines
+MODE=describe
 case "${1:-}" in
     --describe) MODE=describe; shift ;;
+    --env-lines) MODE=lines; shift ;;
     --config-dir) MODE=config-dir; shift ;;
     --install) MODE=install; shift ;;
     --verify) MODE=verify; shift ;;
     --remove) MODE=remove; shift ;;
 esac
-if [[ $# -ne 1 ]]; then
-    echo "usage: $0 [--describe|--config-dir|--install|--verify|--remove] <ritz-task-<id> | <id>>" >&2
+if [[ $# -ne 1 || "$1" == -* ]]; then
+    echo "usage: $0 [--describe|--env-lines|--config-dir|--install|--verify|--remove] <ritz-task-<id> | <id>>" >&2
     exit 2
 fi
 if [[ "$1" =~ ^[0-9]+$ ]]; then
@@ -276,7 +284,7 @@ if [[ -z "$SRC_FILE" && -n "${SET[CLAUDE_CONFIG_DIR]+x}" ]]; then
     ENV_FILE="$ACCT_ENV"
 fi
 [[ -n "$ENV_FILE" ]] && BODY+=$'\n'"EnvironmentFile=$ENV_FILE"
-BODY+=$'\n'"UnsetEnvironment=${UNSET[*]}"
+BODY+=$'\n'"UnsetEnvironment="$'\n'"UnsetEnvironment=${UNSET[*]}"
 ENV_BODY="CLAUDE_CONFIG_DIR=${SET[CLAUDE_CONFIG_DIR]:-}"
 
 current() { [[ -f "$1" ]] && [[ "$(cat "$1")" == "$2" ]]; }

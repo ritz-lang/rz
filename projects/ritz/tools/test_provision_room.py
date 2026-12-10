@@ -23,6 +23,7 @@ Run with:
 from __future__ import annotations
 
 import json
+import re
 import os
 import subprocess
 from pathlib import Path
@@ -595,3 +596,41 @@ def test_briefing_template_is_at_most_150_words_and_points_at_room_md():
         assert head in room, head
     # A "Messages" rule for agent-to-agent traffic stays in the skill.
     assert "### Messages" in text
+
+
+SPAWN_CMD = REPO / ".claude" / "commands" / "spawn-ritz-room.md"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("doc", [SPAWN_CMD, SPAWN], ids=["spawn-ritz-room", "spawn.md"])
+def test_local_spawn_is_one_adele_room_spawn_call(doc):
+    """AGAST #6101: a room installed by hand (`adele install` + `systemctl
+    --user start`) never gets its agent credential minted into room.env and
+    403s forever.  `adele room spawn` mints it, and already runs
+    provision-room.sh and host-budget.sh before the unit starts, so the
+    local spawn is that one call, followed by the --verify checks."""
+    text = doc.read_text()
+    if doc == SPAWN:
+        at = text.index("## Spawning on omegalisk")
+        text = text[at : text.index("\n## ", at + 1)]
+    flat = " ".join(text.split())
+    # No hand-run step in any command block (prose may name them).
+    code = "\n".join(re.findall(r"```[a-z]*\n(.*?)```", text, re.S))
+    for step in (r"adele install\b", r"systemctl --user start\b", r"git worktree add\b",
+                 r"\.claude/provision-room\.sh --room", r"\.claude/host-budget\.sh ritz-task"):
+        assert not re.search(rf"(?m)^\s*{step}", code), step
+    m = re.search(r"adele room spawn ritz-task-<id>(.*?)(?:\n\s*\n|```)", text, re.S)
+    assert m, "no `adele room spawn ritz-task-<id>` call"
+    call = " ".join(m.group(1).replace("\\\n", " ").split())
+    for flag in ("--task <id>", "--callback rz", "--no-gatekeeper",
+                 "--no-claim", "--repo ~/dev/ritz-lang/rz",
+                 "--worktree ~/dev/ritz-lang/rz-task-<id>",
+                 "--briefing-file -"):
+        assert flag in call, flag
+    # Never a harness or model pin (spawn.md, "Fleet model").
+    assert "--model" not in call and "--harness" not in call
+    if doc == SPAWN_CMD:
+        for check in ("provision-room.sh --verify --room ritz-task-<id>",
+                      "host-budget.sh --verify ritz-task-<id>",
+                      "room-account.sh --verify ritz-task-<id>"):
+            assert check in flat, check

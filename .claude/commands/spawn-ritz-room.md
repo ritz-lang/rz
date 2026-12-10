@@ -1,6 +1,6 @@
 Spawn a new Adele agent room for parallel ritz development tasks.
 
-**Usage:** `/spawn-ritz-room <task-id> [model]`
+**Usage:** `/spawn-ritz-room <task-id>`
 
 Arguments: $ARGUMENTS
 
@@ -28,12 +28,12 @@ names it.
 
 Parse the arguments:
 - First token: **task-id** (required) — AGAST task ID (e.g., `69`). Room name will be `ritz-task-<id>`.
-- Second token (optional): **model** — `haiku`, `sonnet` (default), or `opus`
 
 ## Prerequisites
 
-**CRITICAL: Commit all changes before spawning.** The worktree gets a snapshot of HEAD,
-not the working directory. Uncommitted changes will NOT be in the worktree.
+**CRITICAL: Commit all changes before spawning.** The worktree branches from
+`--base` (a train tail or `main`), not from the working directory: anything
+not on that branch will NOT be in the worktree.
 
 ```bash
 # Check for uncommitted changes FIRST
@@ -45,6 +45,12 @@ Also: `git fetch origin && git rebase origin/main` to ensure we're on latest.
 
 ## Process
 
+The local spawn is **one `adele room spawn` call**. Never hand-run its steps
+(`git worktree add`, the hooks, `adele install`, `systemctl --user start`):
+spawn also mints the room's agent credential into `room.env` (AGAST #3868),
+and a room started without it crash-loops on `server rejected WebSocket
+connection: HTTP 403` (AGAST #6101).
+
 1. **Fetch and claim the AGAST task** before creating anything, so a claim
    conflict aborts the spawn (see `/agast`, "Who owns a ticket"). One
    spawn is `claim_task(task_id=<id>, agent_name="ritz-task-<id>")`; a batch
@@ -55,132 +61,95 @@ Also: `git fetch origin && git rebase origin/main` to ensure we're on latest.
        ...
    ])
    ```
-   A refused op aborts only that spawn; report it.
+   A refused op aborts only that spawn; report it. Spawn then runs
+   `--no-claim`.
 
-2. **Create the room(s)** (each must exist before its agent connects). One
-   room is `send_room_message(...)`; a batch is **one** call:
-   ```
-   send_room_messages(
-       sender_name="rz",
-       messages=[
-           {"room_id": "ritz-task-<id>", "message": "Room initialized for AGAST #<id>.",
-            "sender_name": "rz"},
-           ...
-       ])
-   ```
-   Each entry is independent and reported on its own; read the failed ones.
-
-3. **Create a git worktree** as a sibling to the monorepo:
+2. **Spawn**, the briefing on stdin (the short template in
+   `.claude/skills/rz-iterate/spawn.md`, "### The briefing", at most 150
+   words; the standing rules are in `.claude/skills/rz-iterate/ROOM.md`,
+   which the room reads from its own worktree, so don't paste them):
    ```bash
-   cd ~/dev/ritz-lang/rz
-   git worktree add ~/dev/ritz-lang/rz-task-<id> -b ritz-task-<id>
+   adele room spawn ritz-task-<id> --task <id> --no-claim --callback rz \
+       --no-gatekeeper --repo ~/dev/ritz-lang/rz \
+       --worktree ~/dev/ritz-lang/rz-task-<id> \
+       --base rz-train/<tail12> --description "<20-60 chars>" \
+       --briefing-file - <<'BRIEFING'
+   <briefing>
+   BRIEFING
    ```
+   `--base` names a branch: `rz-train/<tail12>` from `train.sh tail`, or
+   `main` when no train is built. No `--model` or `--harness`
+   (`spawn.md`, "Fleet model").
 
-   **Location convention:** `~/dev/ritz-lang/rz-task-<id>` — sibling to `rz/`.
+   In order, spawn makes the worktree on branch `ritz-task-<id>`, runs
+   `.claude/provision-room.sh <worktree>` (the branch names the room, so it
+   also installs the room's `RZ_ROOM_ACCOUNTS` account drop-in) and
+   `.claude/host-budget.sh ritz-task-<id>`, creates the server room with its
+   description, mints the agent credential, runs `adele install`, posts the
+   briefing (`ask_claude`, before the agent boots), starts the unit, and
+   pokes it until its turn starts. A non-zero exit names the failed step;
+   fix that and **re-run the same command**: every step is idempotent and
+   skips what is done.
 
-   **This path is not named for the room.** Because it is `rz-task-<id>`, not
-   the default `rz-ritz-task-<id>`, teardown's `room rm` refuses with
-   `workspace_not_ours` unless it is given `--repo ~/dev/ritz-lang/rz`. The
-   same applies to the guarded dry run. Either use the default worktree name,
-   or make the TEARDOWN message spell out `--repo ~/dev/ritz-lang/rz` (seen on
-   bangerang, starbux and huburght, 2026-11-22).
+   **The worktree is not named for the room.** It is `rz-task-<id>`, not
+   spawn's default `rz-ritz-task-<id>`, so teardown's `room rm` refuses with
+   `workspace_not_ours` unless it is given `--repo ~/dev/ritz-lang/rz`, as
+   is the guarded dry run (seen on bangerang, starbux and huburght,
+   2026-11-22).
 
-4. **Provision room permissions — MANDATORY, and it is not optional plumbing:**
+3. **Verify** the room is running, **can write**, and is on its account
+   and budget:
    ```bash
-   .claude/provision-room.sh --room ritz-task-<id> ~/dev/ritz-lang/rz-task-<id>
+   .claude/provision-room.sh --verify --room ritz-task-<id> ~/dev/ritz-lang/rz-task-<id>
+   .claude/host-budget.sh --verify ritz-task-<id>
+   .claude/room-account.sh --verify ritz-task-<id>
+   systemctl --user show -p Slice adele-agent@ritz-task-<id>   # Slice=ritz-rooms.slice
+   adele room credential ritz-task-<id>   # "already has an agent credential"
    ```
+   Any failure: re-run step 2's command, which repairs it and restarts the
+   unit if it minted a credential. `adele status` reports `active` for a room
+   stalled on an approval nobody will answer, as it did for `ritz-task-1373`;
+   it is no substitute.
 
-   The script exits non-zero unless both facts hold afterwards. **If it fails,
-   stop — do not start the agent.** A room that cannot write is worse than no
-   room: it looks healthy, burns budget, and produces nothing.
-
-   `--room` also puts the room on its account: the host's `host.env`
-   `RZ_ROOM_ACCOUNTS`, by ticket parity (`.claude/room-account.sh`, AGAST
-   #4699). It installs the account's unit drop-in before the unit starts,
-   writes trust into that account's `.claude.json`, and refuses an account
-   that `claude auth status` reports logged out. `.claude/room-account.sh
-   --describe ritz-task-<id>` says which account a room would get.
-
-   **Why this step exists.** A brand-new worktree is a path Claude Code has
-   never seen, so it is an **untrusted workspace**, and Claude Code *silently
-   ignores every `permissions.allow` entry* in an untrusted workspace. Nothing
-   then shadows adele's `can_use_tool` callback, which classifies `Write` as
-   DESTRUCTIVE and blocks on a WebSocket approval from a human. **There is no
-   human in a spawned room.** It waits the full 1800 s and the write is denied:
+   **Why provisioning matters.** A brand-new worktree is a path Claude Code
+   has never seen, so it is an **untrusted workspace**, and Claude Code
+   *silently ignores every `permissions.allow` entry* in an untrusted
+   workspace. Nothing then shadows adele's `can_use_tool` callback, which
+   classifies `Write` as DESTRUCTIVE and blocks on a WebSocket approval from
+   a human. **There is no human in a spawned room.** It waits the full
+   1800 s and the write is denied:
 
    ```
    21:35:53  ⚠️ DESTRUCTIVE tool requires approval: Write — /tmp/migrate_amp.py
    22:05:53  ⏰ approval timed out after 1800.0s → deny
    ```
 
-   That is 30 minutes of wall clock, from `ritz-task-1373`, for one file. The
-   parent room never hits it because `~/dev/ritz-lang/rz` was trusted long ago.
-   Every worktree we spawn starts without it. See AGAST **#1378** and the header
-   of `provision-room.sh` for the measured chain and two rule-syntax traps that
-   look like typos and are not.
+   That is 30 minutes of wall clock, from `ritz-task-1373`, for one file.
+   See AGAST **#1378** and the header of `provision-room.sh`.
+   `.claude/room-account.sh ritz-task-<id>` says which Claude account a room
+   runs on (`RZ_ROOM_ACCOUNTS` in the host's `host.env`, by ticket parity,
+   AGAST #4699), and never prints its token.
 
-4b. **Put the room on the machine budget — MANDATORY, before step 6:**
-   ```bash
-   .claude/host-budget.sh ritz-task-<id>
-   ```
+   **Why the budget matters.** `host-budget.sh` moves the whole room
+   (agent, shells, `make`, `pytest`) into `ritz-rooms.slice`: CPUWeight=20,
+   MemoryHigh=3.5G / MemoryMax=5G per room, 8G for all rooms together. The
+   gate runs in `ritz-gate.slice` at CPUWeight=100 (`run-gate.sh`). Gate
+   wall time doubled in a week (21 → 44–54 min) from room builds running
+   unthrottled next to it (AGAST **#1811**).
 
-   Must print "host budget OK". It installs a drop-in on
-   `adele-agent@ritz-task-<id>.service` that moves the whole room (agent,
-   shells, `make`, `pytest`) into `ritz-rooms.slice`: CPUWeight=20,
-   MemoryHigh=3.5G / MemoryMax=5G per room, 8G for all rooms together. The gate
-   runs in `ritz-gate.slice` at CPUWeight=100 (`run-gate.sh`). Per room, not
-   per command: a wrapper is bypassed the moment a room runs `make` directly.
-   A drop-in only takes effect when the unit starts, so do this first.
+4. **The AGAST task is already claimed** (step 1). Don't claim it again.
 
-   **Why:** gate wall time doubled in a week (21 → 44–54 min) from room
-   builds running unthrottled next to it on the 12-core / 15 GB VM (AGAST
-   **#1811**; the numbers are in the script's header).
-
-5. **Install the room** using `adele install`:
-   ```bash
-   adele install --room ritz-task-<id> \
-       --name ritz-task-<id> \
-       --workspace ~/dev/ritz-lang/rz-task-<id> \
-       --model <model> \
-       --display-name "Adele" \
-       --server wss://adele.lab.amazingland.live
-   ```
-
-6. **Start the agent**:
-   ```bash
-   systemctl --user start adele-agent@ritz-task-<id>.service
-   ```
-
-7. **The AGAST task is already claimed** (step 1). Don't claim it again.
-
-8. **Send the briefing**: the short template in
-   `.claude/skills/rz-iterate/spawn.md` ("### The briefing"), at most 150
-   words. The standing rules (verification, REAP line, never self-merge)
-   are in `.claude/skills/rz-iterate/ROOM.md`, which the room reads from
-   its own worktree; don't paste them.
-
-   Send with `ask_claude=True`; a batch of briefings is **one** call:
-   ```
-   send_room_messages(
-       sender_name="rz",
-       messages=[
-           {"room_id": "ritz-task-<id>", "message": briefing_message,
-            "ask_claude": True, "sender_name": "rz"},
-           ...
-       ])
-   ```
-
-9. **Verify** the room is running **and can write**:
-   ```bash
-   adele status
-   .claude/provision-room.sh --verify --room ritz-task-<id> ~/dev/ritz-lang/rz-task-<id>
-   .claude/host-budget.sh --verify ritz-task-<id>
-   systemctl --user show -p Slice adele-agent@ritz-task-<id>   # Slice=ritz-rooms.slice
-   ```
-
-   `adele status` reports `active` for a room that is stalled on an approval
-   nobody will answer — it did exactly that for `ritz-task-1373`. Both checks,
-   every spawn.
+A message to several rooms after their spawn (a re-brief, a nudge) is
+**one** call:
+```
+send_room_messages(
+    sender_name="rz",
+    messages=[
+        {"room_id": "ritz-task-<id>", "message": text,
+         "ask_claude": True, "sender_name": "rz"},
+        ...
+    ])
+```
 
 ## The Scratchpad Is A FIFO Queue, Not A Report
 
@@ -222,39 +191,37 @@ reap.
 
 ## Batch Spawning
 
-When spawning multiple rooms, commit first, then create all worktrees, install all,
-start all, then send all briefings. Order matters:
+Commit first, claim every ticket in one `batch_tasks` call, then one
+`adele room spawn` per room, each with its own briefing; then verify each:
 
 ```bash
 # 1. Commit everything first!
 git add ... && git commit ...
 
-# 2. Create worktrees
-git worktree add ~/dev/ritz-lang/rz-task-69 -b ritz-task-69
-git worktree add ~/dev/ritz-lang/rz-task-70 -b ritz-task-70
+# 2. One batch_tasks call claims ritz-task-69 and ritz-task-70 (Process, step 1).
 
-# 2b. Provision EVERY worktree — a batch spawn is where this is easiest to
-#     forget, and a room that cannot write still reports `active`.
-.claude/provision-room.sh --room ritz-task-69 ~/dev/ritz-lang/rz-task-69
-.claude/provision-room.sh --room ritz-task-70 ~/dev/ritz-lang/rz-task-70
+# 3. Spawn each: worktree, provision, budget, server room, credential,
+#    install, briefing and start, in one idempotent call per room.
+adele room spawn ritz-task-69 --task 69 --no-claim --callback rz --no-gatekeeper \
+    --repo ~/dev/ritz-lang/rz --worktree ~/dev/ritz-lang/rz-task-69 \
+    --base rz-train/<tail12> --description "..." --briefing-file - < /tmp/brief-69.md
+adele room spawn ritz-task-70 --task 70 --no-claim --callback rz --no-gatekeeper \
+    --repo ~/dev/ritz-lang/rz --worktree ~/dev/ritz-lang/rz-task-70 \
+    --base rz-train/<tail12> --description "..." --briefing-file - < /tmp/brief-70.md
 
-# 2c. Machine budget for EVERY room, before it starts.
-.claude/host-budget.sh ritz-task-69
-.claude/host-budget.sh ritz-task-70
+# 4. Verify EVERY room (Process, step 3): a batch is where one is skipped.
+```
 
-# 3. Install + start
-adele install --room ritz-task-69 ...
-adele install --room ritz-task-70 ...
-systemctl --user start adele-agent@ritz-task-69.service
-systemctl --user start adele-agent@ritz-task-70.service
+Anything sent to the whole batch afterwards is one call, `ask_claude` per
+entry:
 
-# 4. Send every briefing in ONE call (ask_claude per entry)
+```
 send_room_messages(
     sender_name="rz",
     messages=[
-        {"room_id": "ritz-task-69", "message": briefing_69,
+        {"room_id": "ritz-task-69", "message": text_69,
          "ask_claude": True, "sender_name": "rz"},
-        {"room_id": "ritz-task-70", "message": briefing_70,
+        {"room_id": "ritz-task-70", "message": text_70,
          "ask_claude": True, "sender_name": "rz"},
     ])
 ```

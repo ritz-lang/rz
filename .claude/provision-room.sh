@@ -12,7 +12,9 @@
 #   so trust and the allow list land in the .claude.json the room reads.
 #   Apply installs the room's account drop-in first and refuses a logged-out
 #   account; --verify checks the drop-in; --remove drops it.  Without
-#   --room, the caller's environment decides, as before.
+#   --room, a worktree on branch ritz-task-<id> is that room (how `adele
+#   room spawn` runs this hook); any other branch, the caller's
+#   environment decides.
 #
 # Config file: ${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json, or the room's
 # account's with --room.  Trust is set under the
@@ -128,6 +130,18 @@ elif [[ $MODE == remove ]]; then
 else
     echo "error: worktree does not exist: $1" >&2
     exit 1
+fi
+
+# No --room: a worktree on branch ritz-task-<id> is that room.  `adele room
+# spawn` names the branch after the room and runs this hook as
+# `provision-room.sh <worktree>`, before it starts the unit; without this the
+# room's account drop-in would never be installed (AGAST #6101).
+if [[ -z "$ROOM" && $MODE != check ]]; then
+    branch="$(git -C "$WT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+    if [[ "$branch" =~ ^ritz-task-[0-9]+$ ]]; then
+        ROOM="$branch"
+    fi
+    unset branch
 fi
 
 SETTINGS="$WT/.claude/settings.json"

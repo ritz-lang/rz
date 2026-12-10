@@ -26,32 +26,30 @@ and closes in `/agast`.
 
 ## Spawning on omegalisk
 
-Use `/spawn-ritz-room`'s mechanics with these values:
+One idempotent call, the briefing (template below) on stdin. It makes the
+worktree, runs `.claude/provision-room.sh` (which also applies the room's
+account, as the branch names the room) and `.claude/host-budget.sh`,
+creates and describes the server room, mints the room's agent credential,
+installs, posts the briefing, starts the unit and pokes it until its turn
+starts. Never hand-run `adele install` or `systemctl --user start`: that
+skips the credential, and the room 403s forever (AGAST #6101).
 
-| Parameter | Value |
-|---|---|
-| Room / branch / unit | `ritz-task-<id>` |
-| Worktree | `~/dev/ritz-lang/rz-task-<id>`, passed as `--worktree` explicitly |
-| Install from | `~/dev/nevelis/adele`, `--workspace` = the worktree, `ADELE_NO_GATEKEEPER=1` |
-| Callback room | `rz` |
+```bash
+adele room spawn ritz-task-<id> --task <id> --no-claim --callback rz \
+    --no-gatekeeper --repo ~/dev/ritz-lang/rz \
+    --worktree ~/dev/ritz-lang/rz-task-<id> \
+    --base rz-train/<tail12> --description "<20-30 chars>" \
+    --briefing-file - <<'BRIEFING'
+<briefing>
+BRIEFING
+```
 
-In order, each step required:
-1. **Create the room on the server** with `send_room_message` ("Room
-   initialized for AGAST #<id>."), or the agent crash-loops on HTTP 400.
-   `update_room_description` does not create a room. Then give it a
-   description of 20-30 characters, 60 at most ("Re-gating after rebase").
-2. **Provision:** `.claude/provision-room.sh --room ritz-task-<id>
-   <worktree>` must print "room permissions OK". It trusts the main
-   checkout's key in the room account's `.claude.json`; without it every
-   `Write`, `rm` or `git push` waits on an approval nobody gives.
-3. **Budget:** `.claude/host-budget.sh ritz-task-<id>` must print "host
-   budget OK" before `systemctl --user start`. It puts the unit in
-   `ritz-rooms.slice` (CPUWeight=20); gates run in `ritz-gate.slice`.
-4. **Start, then preflight:** within ~2 minutes the room must post a
-   `claude_response` or tool use, and see the AGAST and Adele MCP tools.
-   Silent: re-send with `adele room spawn <room> ... --poke` (the poke is a
-   live broadcast; a reconnecting agent misses it).
-5. **Brief it** (template below).
+- `--base` is the tail's branch, or `main` when no train is built.
+- A non-zero exit names its step: fix it and re-run the same command.
+- Then the `--verify` checks in `/spawn-ritz-room` (step 3); a failing one
+  is repaired by re-running the spawn.
+- Silent after ~2 minutes (no `claude_response` or tool use): re-run with
+  `--poke` (the poke is a live broadcast; a reconnecting agent misses it).
 
 ## Spawning on a remote host
 
@@ -61,7 +59,7 @@ claim as `ritz-task-<id>@<host>`; send `SPAWN` (verb line, then the
 briefing with its `Host` line) to `adele-<host>`; wait for `SPAWNED`, then
 watch for the room's first message. No answer in 10 minutes: `STATUS`.
 
-**Fleet model:** rooms run the **default harness and model**. Do **not** pass `--harness` / `--model` to `adele install`, do **not** install any harness drop-in (`90-adele-deepseek.conf`, `95-adele-harness.conf`), and don't put `model=` on a host `SPAWN`. **Each host's `~/.config/rz/host.env` `RZ_ROOM_ACCOUNTS` decides the room's Claude account, by ticket parity**: room `<id>` gets account `<id> % N` of the list; an entry is `default`, a config dir or a host-local mode-600 env file (a bare name is refused). Account names live in host.env only, never in this repo. `.claude/provision-room.sh --room ritz-task-<id>` applies it with a `55-rz-room-account.conf` drop-in and refuses an account `claude auth status` reports logged out. A stale DeepSeek pin hides in three places and crashes a room with `unrecognized_model`: `ADELE_HARNESS`/`ADELE_MODEL` in `room.env`, a harness drop-in, and the room's `"model"` entry in `~/.adele/rooms.json`; clear all three.
+**Fleet model:** rooms run the **default harness and model**. Do **not** pass `--harness` / `--model` to `adele room spawn`, do **not** install any harness drop-in (`90-adele-deepseek.conf`, `95-adele-harness.conf`), and don't put `model=` on a host `SPAWN`. **Each host's `~/.config/rz/host.env` `RZ_ROOM_ACCOUNTS` decides the room's Claude account, by ticket parity**: room `<id>` gets account `<id> % N` of the list; an entry is `default`, a config dir or a host-local mode-600 env file (a bare name is refused). Account names live in host.env only, never in this repo. `.claude/provision-room.sh --room ritz-task-<id>` (or, as spawn runs it, the worktree on branch `ritz-task-<id>`) applies it with a `55-rz-room-account.conf` drop-in and refuses an account `claude auth status` reports logged out. A stale DeepSeek pin hides in three places and crashes a room with `unrecognized_model`: `ADELE_HARNESS`/`ADELE_MODEL` in `room.env`, a harness drop-in, and the room's `"model"` entry in `~/.adele/rooms.json`; clear all three.
 
 ### The briefing (send verbatim, with the placeholders filled)
 

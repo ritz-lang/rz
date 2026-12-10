@@ -127,8 +127,11 @@ def test_fan_out_is_one_send_room_messages_call():
     assert "sender_name=" in spawn
     assert re.search(r'"sender_name"\s*:', spawn)
     assert "ask_claude" in spawn
-    # The batch-spawn section fans out with one call, not one per room.
+    # A batch spawn sends no message per room: each briefing goes in with
+    # its own `adele room spawn --briefing-file` (#6101), and anything sent
+    # to the batch afterwards is one send_room_messages call.
     batch = section("spawn", "## Batch Spawning")
+    assert "--briefing-file" in batch
     assert re.search(r"send_room_messages\(", batch)
     assert not invocation("send_room_message").search(batch)
     # A fan-out in the coordinator skill says so too.

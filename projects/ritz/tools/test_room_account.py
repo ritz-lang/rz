@@ -133,7 +133,7 @@ def test_one_account_serves_every_room(h):
 def test_no_key_leaves_the_units_environment_alone(h):
     """No RZ_ROOM_ACCOUNTS (or no host.env): today's behaviour, no drop-in."""
     assert _run(h, "--config-dir", "ritz-task-7").stdout.strip() == "inherit"
-    r = _run(h, "ritz-task-7")
+    r = _run(h, "--env-lines", "ritz-task-7")
     assert r.returncode == 0 and r.stdout == ""
     r = _run(h, "--install", "ritz-task-7")
     assert r.returncode == 0, r.stderr
@@ -172,6 +172,20 @@ def test_config_dir_account_drops_the_env_token(h):
     assert _run(h, "--verify", "ritz-task-12").returncode == 0
 
 
+def test_dropin_resets_unsets_from_adeles_account_dropin(h):
+    """`adele room spawn` without --account copies the parent's account
+    into 55-adele-account.conf, which unsets the keys its file lacks.
+    UnsetEnvironment= accumulates across drop-ins, so a token-file parent
+    would strip a config-dir room's CLAUDE_CONFIG_DIR.  Ours sorts after
+    it and empties the list before its own unsets (#6101)."""
+    _host_env(h, f"RZ_ROOM_ACCOUNTS={h['acct']}")
+    assert _run(h, "--install", "ritz-task-12").returncode == 0
+    lines = _dropin(h, "ritz-task-12").read_text().splitlines()
+    assert "55-adele-account.conf" < _dropin(h, "ritz-task-12").name
+    reset = lines.index("UnsetEnvironment=")
+    assert lines[reset + 1:] == ["UnsetEnvironment=CLAUDE_CODE_OAUTH_TOKEN"]
+
+
 def test_default_account_unsets_both_variables(h):
     """An empty CLAUDE_CONFIG_DIR= is NOT ~/.claude (the CLI reports
     configDirectory '' and logged out), so `default` must unset it."""
@@ -191,7 +205,7 @@ def test_env_file_account_supplies_its_own_token(h):
     tok.write_text("CLAUDE_CODE_OAUTH_TOKEN=sk-b\n")
     tok.chmod(0o600)
     _host_env(h, f'RZ_ROOM_ACCOUNTS="default {tok}"')
-    r = _run(h, "ritz-task-15")
+    r = _run(h, "--env-lines", "ritz-task-15")
     assert r.stdout.split() == ["CLAUDE_CODE_OAUTH_TOKEN=sk-b", "-CLAUDE_CONFIG_DIR"]
     r = _run(h, "--install", "ritz-task-15")
     assert r.returncode == 0, r.stderr
@@ -211,6 +225,29 @@ def test_env_file_readable_by_others_is_refused(h):
     r = _run(h, "ritz-task-16")
     assert r.returncode == 2
     assert "chmod 600" in r.stderr and "sk-b" not in r.stderr
+
+
+@pytest.mark.parametrize("room", ["ritz-task-15", "15"])
+def test_no_flag_describes_and_never_prints_a_token(h, room):
+    """The bare verb is the safe one: `room-account.sh <room>` is --describe.
+    Only --env-lines prints the account's env, token included (#6101)."""
+    tok = h["tmp"] / "b.env"
+    tok.write_text("CLAUDE_CODE_OAUTH_TOKEN=sk-b\n")
+    tok.chmod(0o600)
+    _host_env(h, f'RZ_ROOM_ACCOUNTS="default {tok}"')
+    bare = _run(h, room)
+    assert bare.returncode == 0, bare.stderr
+    assert "sk-b" not in bare.stdout + bare.stderr
+    assert bare.stdout == _run(h, "--describe", room).stdout
+    assert "logged in as the token in" in bare.stdout
+
+
+def test_unknown_flag_is_a_usage_error(h):
+    """A typo'd flag must not fall through to a mode, least of all one
+    that prints a token."""
+    r = _run(h, "--env", "ritz-task-15")
+    assert r.returncode == 2
+    assert "usage:" in r.stderr and "--env-lines" in r.stderr
 
 
 # --------------------------------------------------------------------------
@@ -304,6 +341,51 @@ def test_provision_verify_fails_without_the_dropin(h, wt):
     r = _provision(h, "--verify", "--room", "ritz-task-30", str(wt))
     assert r.returncode == 1
     assert "drop-in is missing or stale" in r.stderr
+
+
+@pytest.fixture()
+def room_wt(h) -> Path:
+    """A worktree on branch ritz-task-30, as `adele room spawn` makes one:
+    branch = room name, path not named for the room."""
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+    main = h["tmp"] / "main"
+    w = h["tmp"] / "main-task-30"
+    subprocess.run([*git, "init", "-q", str(main)], check=True)
+    subprocess.run(
+        [*git, "-C", str(main), "commit", "-q", "--allow-empty", "-m", "x"], check=True
+    )
+    subprocess.run(
+        [*git, "-C", str(main), "worktree", "add", "-q", "-b", "ritz-task-30", str(w)],
+        check=True,
+    )
+    return w.resolve()
+
+
+def test_provision_takes_the_room_from_a_ritz_task_branch(h, room_wt):
+    """`adele room spawn` runs the hook as `provision-room.sh <worktree>`,
+    with no --room (#6101).  The worktree's branch is the room, so the
+    account drop-in is in place before spawn starts the unit, and trust
+    lands in that account's .claude.json; --verify checks the drop-in."""
+    _host_env(h, f"RZ_ROOM_ACCOUNTS={h['acct']} default")
+    r = _provision(h, str(room_wt))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "room permissions OK" in r.stdout
+    assert _dropin(h, "ritz-task-30").exists()
+    assert str(room_wt) in _trusted(h["acct"] / ".claude.json")
+    assert _trusted(h["home"] / ".claude.json") == set()
+    _dropin(h, "ritz-task-30").unlink()
+    r = _provision(h, "--verify", str(room_wt))
+    assert r.returncode == 1
+    assert "drop-in is missing or stale" in r.stderr
+
+
+def test_provision_without_a_room_branch_keeps_the_callers_config(h, wt):
+    """A worktree on any other branch is no room: the caller's env decides."""
+    _host_env(h, f"RZ_ROOM_ACCOUNTS={h['acct']} default")
+    r = _provision(h, str(wt))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not _dropin(h, "ritz-task-30").exists()
+    assert str(wt) in _trusted(h["home"] / ".claude.json")
 
 
 # --------------------------------------------------------------------------
