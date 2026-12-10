@@ -1,0 +1,314 @@
+# Linux request/response. The client times each exchange; the server
+# echoes one payload and stops when the client closes (TCP) or sends an
+# empty datagram (UDP).
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.io { eprints, prints }
+import ritzlib.net { Socket, socket_tcp, socket_udp }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.timer { now_nanos }
+
+import lib.hist {
+    Histogram, LatencyReport, cycles_per_packet, emit_latency, percentiles,
+    report_of, samples_new,
+}
+import lib.plan { Plan, Role, Transport }
+import lib.summary { print_listening }
+
+# shutdown(2) SHUT_WR.
+const SHUT_WR: i32 = 1
+
+# One recv that sees nothing this long fails the exchange.
+const EXCHANGE_TIMEOUT_MS: i32 = 2000
+
+# A quiet server recv this long means the client has gone.
+const SERVER_TIMEOUT_MS: i32 = 5000
+
+const NANOS_PER_MS: i64 = 1000000
+
+fn io_fail(err: Errno) -> i32
+    eprints("rperf: ")
+    eprints(err.message())
+    eprints("\n")
+    1
+
+fn fill_payload(buf: @&Vec<u8>, n: i64) -> bool
+    buf.clear()
+    var i: i64 = 0
+    while i < n
+        if not buf.push(0x5A)
+            return false
+        i += 1
+    true
+
+fn payload_span(buf: @&Vec<u8>) -> Span<u8>
+    span_from_ptr<u8>(buf.get_ptr(0), buf.len())
+
+# Read exactly `n` bytes. Ok(false) is a clean end before any byte of
+# this exchange. A zero read after some bytes is a reset of the exchange.
+fn read_n(sock: @&Socket, buf: @&Vec<u8>, n: i64) -> Result<bool, Errno>
+    buf.clear()
+    while buf.len() < n
+        let got: i64 = sock.recv_into(buf, n - buf.len())?
+        if got == 0
+            if buf.len() == 0
+                return Ok(false)
+            return Err(Errno.Pipe)
+    Ok(true)
+
+fn finish_rr(
+    transport: Transport,
+    plan: @Plan,
+    samples: @&Vec<i64>,
+    started_ns: i64,
+    total_cycles: Option<i64>,
+) -> i32
+    var elapsed: i64 = now_nanos() - started_ns
+    if elapsed < 1
+        elapsed = 1
+    let hist: Histogram = match percentiles(samples)
+        Ok(h) => h
+        Err(_) =>
+            eprints("rperf: no exchanges completed\n")
+            return 1
+    let count: i64 = samples.len()
+    var per_packet: Option<i64> = None
+    match total_cycles
+        Some(total) => per_packet = Some(cycles_per_packet(total, count))
+        None => pass
+    let report: LatencyReport = report_of(plan.payload, plan.duration_ms, count, elapsed, hist, per_packet)
+    match emit_latency(transport.name(), transport.pair(), @report, plan.json)
+        Ok(_) => 0
+        Err(err) => io_fail(err)
+
+fn serve_tcp(plan: @Plan) -> i32
+    var listener: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(err) => return io_fail(err)
+    match listener.set_reuseaddr()
+        Ok(_) => pass
+        Err(err) => return io_fail(err)
+    match listener.bind("0.0.0.0", plan.port as i32)
+        Ok(_) => pass
+        Err(err) => return io_fail(err)
+    match listener.listen(1)
+        Ok(_) => pass
+        Err(err) => return io_fail(err)
+    let bound: i32 = match listener.local_port()
+        Ok(p) => p
+        Err(err) => return io_fail(err)
+    print_listening(bound as i64)
+    var conn: Socket = match listener.accept()
+        Ok(s) => s
+        Err(err) => return io_fail(err)
+    match conn.set_nodelay()
+        Ok(_) => pass
+        Err(err) => return io_fail(err)
+    match conn.set_io_timeout(SERVER_TIMEOUT_MS)
+        Ok(_) => pass
+        Err(err) => return io_fail(err)
+    var inbox: Vec<u8> = vec_new<u8>()
+    var replies: i64 = 0
+    loop
+        match read_n(@&conn, @&inbox, plan.payload)
+            Ok(more) =>
+                if not more
+                    break
+                let bytes: Span<u8> = payload_span(@&inbox)
+                match conn.send_all(bytes)
+                    Ok(_) =>
+                        replies += 1
+                    Err(err) => return io_fail(err)
+            Err(err) =>
+                match err
+                    Again => break
+                    TimedOut => break
+                    _ => return io_fail(err)
+    prints("rperf: rr server tcp count ")
+    let port_text: String = string_port(replies)
+    prints(port_text.as_view())
+    prints("\n")
+    0
+
+fn client_tcp(plan: @Plan, host: Ipv4Addr) -> i32
+    let text = host.to_string()
+    var sock: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(err) => return io_fail(err)
+    match sock.connect(text.as_view(), plan.port as i32)
+        Ok(_) => pass
+        Err(err) => return io_fail(err)
+    match sock.set_nodelay()
+        Ok(_) => pass
+        Err(err) => return io_fail(err)
+    match sock.set_io_timeout(EXCHANGE_TIMEOUT_MS)
+        Ok(_) => pass
+        Err(err) => return io_fail(err)
+    var payload: Vec<u8> = vec_with_cap<u8>(plan.payload)
+    if not fill_payload(@&payload, plan.payload)
+        eprints("rperf: the payload does not fit\n")
+        return 1
+    var inbox: Vec<u8> = vec_new<u8>()
+    var samples: Vec<i64> = samples_new(1024)
+    let started: i64 = now_nanos()
+    let limit: i64 = plan.duration_ms * NANOS_PER_MS
+    loop
+        let now: i64 = now_nanos()
+        if samples.len() > 0 and now - started >= limit
+            break
+        let t0: i64 = now_nanos()
+        let bytes: Span<u8> = payload_span(@&payload)
+        match sock.send_all(bytes)
+            Ok(_) => pass
+            Err(err) => return io_fail(err)
+        match read_n(@&sock, @&inbox, plan.payload)
+            Ok(more) =>
+                if not more
+                    eprints("rperf: the server closed\n")
+                    return 1
+            Err(err) => return io_fail(err)
+        let t1: i64 = now_nanos()
+        var dt: i64 = t1 - t0
+        if dt < 0
+            dt = 0
+        if not samples.push(dt)
+            eprints("rperf: the sample does not fit\n")
+            return 1
+        if now_nanos() - started >= limit
+            break
+    match sock.shutdown(SHUT_WR)
+        Ok(_) => pass
+        Err(_) => pass
+    finish_rr(Transport.Tcp, plan, @&samples, started, None)
+
+fn serve_udp(plan: @Plan) -> i32
+    var sock: Socket = match socket_udp()
+        Ok(s) => s
+        Err(err) => return io_fail(err)
+    match sock.set_reuseaddr()
+        Ok(_) => pass
+        Err(err) => return io_fail(err)
+    match sock.bind("0.0.0.0", plan.port as i32)
+        Ok(_) => pass
+        Err(err) => return io_fail(err)
+    match sock.set_io_timeout(SERVER_TIMEOUT_MS)
+        Ok(_) => pass
+        Err(err) => return io_fail(err)
+    let bound: i32 = match sock.local_port()
+        Ok(p) => p
+        Err(err) => return io_fail(err)
+    print_listening(bound as i64)
+    var inbox: Vec<u8> = vec_new<u8>()
+    var replies: i64 = 0
+    loop
+        inbox.clear()
+        match sock.recv_from(@&inbox, plan.payload)
+            Ok(dgram) =>
+                let n: i64 = dgram.len()
+                if n == 0
+                    break
+                let from: SocketAddr = dgram.from()
+                let bytes: Span<u8> = span_from_ptr<u8>(inbox.get_ptr(0), n)
+                match sock.send_to(bytes, @from)
+                    Ok(_) =>
+                        replies += 1
+                    Err(err) => return io_fail(err)
+            Err(err) =>
+                match err
+                    Again => break
+                    TimedOut => break
+                    _ => return io_fail(err)
+    prints("rperf: rr server udp count ")
+    let shown: String = string_port(replies)
+    prints(shown.as_view())
+    prints("\n")
+    0
+
+fn client_udp(plan: @Plan, host: Ipv4Addr) -> i32
+    var sock: Socket = match socket_udp()
+        Ok(s) => s
+        Err(err) => return io_fail(err)
+    match sock.bind("0.0.0.0", 0)
+        Ok(_) => pass
+        Err(err) => return io_fail(err)
+    match sock.set_io_timeout(EXCHANGE_TIMEOUT_MS)
+        Ok(_) => pass
+        Err(err) => return io_fail(err)
+    let peer: SocketAddr = SocketAddr.new(IpAddr.V4(host), plan.port as u16)
+    var payload: Vec<u8> = vec_with_cap<u8>(plan.payload)
+    if not fill_payload(@&payload, plan.payload)
+        eprints("rperf: the payload does not fit\n")
+        return 1
+    var inbox: Vec<u8> = vec_new<u8>()
+    var samples: Vec<i64> = samples_new(1024)
+    let started: i64 = now_nanos()
+    let limit: i64 = plan.duration_ms * NANOS_PER_MS
+    loop
+        let now: i64 = now_nanos()
+        if samples.len() > 0 and now - started >= limit
+            break
+        let t0: i64 = now_nanos()
+        let bytes: Span<u8> = payload_span(@&payload)
+        match sock.send_to(bytes, @peer)
+            Ok(n) =>
+                if n != plan.payload
+                    eprints("rperf: a short datagram\n")
+                    send_stop(@&sock, @peer)
+                    return 1
+            Err(err) =>
+                send_stop(@&sock, @peer)
+                return io_fail(err)
+        inbox.clear()
+        match sock.recv_from(@&inbox, plan.payload)
+            Ok(dgram) =>
+                if dgram.len() != plan.payload
+                    eprints("rperf: a short reply\n")
+                    send_stop(@&sock, @peer)
+                    return 1
+            Err(err) =>
+                send_stop(@&sock, @peer)
+                return io_fail(err)
+        let t1: i64 = now_nanos()
+        var dt: i64 = t1 - t0
+        if dt < 0
+            dt = 0
+        if not samples.push(dt)
+            send_stop(@&sock, @peer)
+            eprints("rperf: the sample does not fit\n")
+            return 1
+        if now_nanos() - started >= limit
+            break
+    send_stop(@&sock, @peer)
+    finish_rr(Transport.Udp, plan, @&samples, started, None)
+
+# An empty datagram tells the server the run is over.
+fn send_stop(sock: @&Socket, peer: @SocketAddr)
+    var marker: [1]u8 = [0]
+    let stop: Span<u8> = span_from_ptr<u8>(@marker[0], 0)
+    match sock.send_to(stop, peer)
+        Ok(_) => pass
+        Err(_) => pass
+
+fn string_port(n: i64) -> String
+    var out: String = string_new()
+    out.push_i64(n)
+    out
+
+# Run the latency mode `transport` describes. The client writes JSON
+# when `plan.json` is set. Linux does not report cycles per packet.
+pub fn run_rr(plan: Plan, transport: Transport) -> i32
+    match plan.role
+        Role.Listen =>
+            match transport
+                Transport.Tcp => serve_tcp(@plan)
+                Transport.Udp => serve_udp(@plan)
+        Role.Connect(host) =>
+            match transport
+                Transport.Tcp => client_tcp(@plan, host)
+                Transport.Udp => client_udp(@plan, host)

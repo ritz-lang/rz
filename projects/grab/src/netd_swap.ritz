@@ -1,0 +1,75 @@
+# netd_swap: the guest half of the netd-restart swap boot.
+#
+# The kernel spawns this while netd holds a lease, then kills netd once this
+# process has parked in a read. The read must return instead of waiting out
+# the park, and grab's dial must fetch once netd is back. The host listens
+# on 127.0.0.1:8088, which the guest reaches at 10.0.2.2.
+
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.span { span_from_ptr }
+import ritzlib.strview { StrView }
+import ritzlib.sched { sched_yield }
+import ritzlib.timer { now_millis }
+
+import libnet.blocking { BlockingTcp, net_init, wait_for_service }
+import libnet.error { NetError }
+import libnet.session { Session }
+
+import lib.cli { run }
+import lib.exit { ExitCode }
+
+import harland_dial { HarlandStream, dial_harland }
+import libnet.resolve_client { lookup_host }
+
+const PORT: u16 = 8088
+const SETTLE_MS: i64 = 800
+
+fn fail(why: StrView) -> i32
+    print("[netd-swap] FAIL {why}\n")
+    1
+
+# Run, not parked, so the kernel's calm stretch is this gap and not the
+# connect's park. The read that follows is the one it kills netd under.
+fn settle()
+    let start: i64 = now_millis()
+    while now_millis() - start < SETTLE_MS
+        match sched_yield()
+            Ok(_) => pass
+            Err(_) => pass
+
+fn parked_read() -> i32
+    if not wait_for_service()
+        return fail("no service")
+    let session: Session = match Session.attach()
+        Ok(value) => value
+        Err(_) => return fail("attach")
+    net_init(@session)
+    let ip: [4]u8 = [10, 0, 2, 2]
+    let addr: SocketAddr = SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(ip)), PORT)
+    var stream: BlockingTcp = match BlockingTcp.connect(addr, Some(15000))
+        Ok(connected) => connected
+        Err(error) => return fail(error.message())
+    settle()
+    print("[netd-swap] parked read\n")
+    var buf: [64]u8
+    match stream.read(@buf)
+        Err(error) =>
+            match error
+                ServiceGone =>
+                    print("[netd-swap] network service gone\n")
+                    0
+                other =>
+                    let text: StrView = other.message()
+                    print("[netd-swap] FAIL {text}\n")
+                    1
+        Ok(_) => fail("read returned bytes")
+
+pub fn main() -> i32
+    if parked_read() != 0
+        return 1
+    let argv: [2]StrView = ["netd_swap", "http://10.0.2.2:8088/"]
+    let code: ExitCode = run<HarlandStream>(span_from_ptr<StrView>(@argv[0], 2), dial_harland, lookup_host)
+    if code.code() != 0
+        return fail("grab")
+    print("[netd-swap] grab ok\n")
+    0
