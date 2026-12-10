@@ -1143,14 +1143,17 @@ fn zero_app(r: u64)
         *(words + i) = 0
         i += 1
 
+# The pid the kernel vouches for in the test app's ATTACH.
+const APP_PID: u32 = 77
+
 # A fresh exchange at g_app, the app's halves over it, and the service
-# attached to it as APP_H.
+# attached to it as APP_H for process APP_PID.
 fn app_attach(svc: @&NetSvc<LoopNic>) -> u64
     let r: u64 = @g_app as u64
     zero_app(r)
     g_req = AppProducer.new(app_req_ring(r))
     g_ev = AppConsumer.new(app_ev_ring(r))
-    if not svc.attach(APP_H, r)
+    if not svc.attach(APP_H, r, APP_PID)
         return 0
     r
 
@@ -1211,7 +1214,7 @@ fn test_attach_drains_a_request_published_before_it() -> i32
     g_ev = AppConsumer.new(app_ev_ring(r))
     if not app_bind(1, 5000)
         return 1
-    if not svc.attach(APP_H, r)
+    if not svc.attach(APP_H, r, APP_PID)
         return 2
     # Attach alone asks for a pass before the park.
     if svc.deadline(0) != 0
@@ -1415,7 +1418,7 @@ fn test_overfull_request_ring_closes_that_attachment_only() -> i32
     app_attach(svc)
     let r2: u64 = @g_app2 as u64
     zero_app(r2)
-    if not svc.attach(APP_H2, r2)
+    if not svc.attach(APP_H2, r2, APP_PID + 1)
         return 1
     # APP_H's app stores an impossible write_idx.
     let ctrl = (@g_app as u64) as *u64
@@ -1469,9 +1472,9 @@ fn test_sixth_attachment_is_refused() -> i32
     let r: u64 = @g_app as u64
     zero_app(r)
     for i in 0..5
-        if not svc.attach(30 + i as u64, r)
+        if not svc.attach(30 + i as u64, r, APP_PID)
             return 1
-    if svc.attach(40, r)
+    if svc.attach(40, r, APP_PID)
         return 2
     0
 
@@ -2108,7 +2111,7 @@ fn is_missing(l: SysLookup) -> bool
 fn test_sys_net_lists_the_interface_the_arp_table_sockets_and_tcp() -> i32
     let svc = started(0)
     let out = sys_out()
-    if not is_listing(svc.sys_list("/sys/net", out, 0), "eth0/\narp\nsockets\ntcp\n")
+    if not is_listing(svc.sys_list("/sys/net", out, 0), "eth0/\narp\nsockets\ntcp\nprocs\n")
         return 1
     let files: StrView = "addr\naddr6\ndns6\nmac\nrx_packets\ntx_packets\nrx_bytes\ntx_bytes\ndrops\n"
     if not is_listing(svc.sys_list("/sys/net/eth0", out, 0), files)
@@ -5064,4 +5067,52 @@ fn test_tcp_v6_packet_too_big_shrinks_the_resent_segment() -> i32
             return 4
     assert resent.seq == first_seq, "from the oldest unacknowledged byte"
     assert resent.payload.len == 1220, "at 1280 less 60 bytes of headers"
+    0
+
+# /sys/net/procs as text, or "" when it is not a file.
+fn procs_text(svc: @&NetSvc<LoopNic>, out: [u8], now: u64) -> StrView
+    match svc.sys_get("/sys/net/procs", out, now)
+        SysLookup.File(n) => out.slice(0, n).as_strview()
+        _ => ""
+
+# A datagram's payload counts as received by the process its port belongs
+# to, and a payload it sends as sent, on its `pid rx tx` line.
+[[test]]
+fn test_sys_net_procs_counts_datagram_bytes_per_process() -> i32
+    let svc = bound(0)
+    let out = sys_out()
+    assert procs_text(svc, out, 0).eq(""), "no attachment, no lines"
+    app_attach(svc)
+    app_bind(1, 5000)
+    svc.service(1)
+    app_event()
+    assert procs_text(svc, out, 1).eq("77 0 0\n"), "attached, nothing moved"
+    drv_udp(4000, 5000, "hello")
+    svc.service(2)
+    assert app_event(), "the datagram is delivered"
+    let peer = app_addr_v4([10, 0, 2, 3])
+    assert app_req(APP_SEND_TO, 0, 1, 7000, peer, "abc"), "the send is on the ring"
+    svc.service(3)
+    assert procs_text(svc, out, 3).eq("77 5 3\n"), "5 bytes in, 3 out"
+    assert app_req(APP_SEND_TO, 0, 9, 7000, peer, "zz"), "a send on a handle it never bound"
+    svc.service(4)
+    assert procs_text(svc, out, 4).eq("77 5 3\n"), "a send that fails moves nothing"
+    0
+
+# A stream's bytes count too: what the app wrote, and what reached its ring.
+[[test]]
+fn test_sys_net_procs_counts_stream_bytes() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None => return 1
+    assert app_write(2, st.handle, "hello"), "the write is on the ring"
+    svc.service(20)
+    assert got_tcp(drv_take()).is_some(), "the segment is out"
+    assert drv_tcp(80, st.local_port, seq_add(st.peer_iss, 1), seq_add(st.our_iss, 6), TCP_ACK | TCP_PSH, 4096, "hi"), "peer data"
+    svc.service(21)
+    assert app_event() and g_evd.kind == EV_STREAM, "the app has it"
+    let out = sys_out()
+    assert procs_text(svc, out, 21).eq("77 2 5\n"), "2 bytes in, 5 out"
     0

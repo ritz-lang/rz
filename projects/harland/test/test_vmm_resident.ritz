@@ -1,0 +1,116 @@
+# Harland - resident pages per address space (mm/vmm.ritz, "Resident
+# pages"): /sys/proc/<pid>/mem_bytes reads the count vmm keeps as it maps
+# and clears a tracked space's own frames.
+#
+# RAM is g_ram, reached through vmm_set_physmap_offset, and the walk PML4 is
+# a table in it. Every leaf here is kernel-only: a PTE_USER leaf flushes the
+# TLB with invlpg, which a hosted test can't run.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import mm.pmm {
+    PAGE_SIZE, pmm_init, pmm_irqsave, pmm_mark_region_free, pmm_alloc_page, pmm_fail_allocs_off
+}
+import mm.vmm {
+    PTE_WRITABLE, PTE_NO_EXECUTE, PTE_DEVICE, PTE_SHM,
+    vmm_set_physmap_offset, vmm_set_walk_pml4, vmm_reserve_demand_page, vmm_fault_in,
+    vmm_map_page, vmm_clear_leaf_in, vmm_resident_track, vmm_resident_untrack,
+    vmm_resident_pages
+}
+
+# The kernel's is arch/x86_64/percpu.ritz cpu_index.
+pub fn cpu_index() -> i32
+    0
+
+# 64 frames of RAM; frame 0 is never handed out.
+const PAGES: u64 = 64
+var g_bm: [8]u8
+const RAM_BYTES: i64 = 266240   # (PAGES + 1) * PAGE_SIZE: room to align
+var g_ram: [266240]u8
+const VA: u64 = 0x80_0000_0000           # USER_MMAP_START
+const KERNEL_VA: u64 = 0xFFFF_8800_0000_0000
+const FLAGS: u64 = PTE_WRITABLE | PTE_NO_EXECUTE
+
+# Fresh RAM and a fresh PML4 in it, tracked when `tracked`, nothing mapped.
+[[test_helper]]
+fn fresh(tracked: bool) -> u64
+    pmm_irqsave(false)
+    pmm_fail_allocs_off()
+    let base: u64 = ((@g_ram[0] as u64) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+    for i in 0..RAM_BYTES
+        g_ram[i] = 0
+    vmm_set_physmap_offset(base)
+    pmm_init(@g_bm[0], PAGES)
+    pmm_mark_region_free(0, PAGES * PAGE_SIZE)
+    let pml4: u64 = pmm_alloc_page()
+    vmm_set_walk_pml4(pml4)
+    if tracked
+        assert vmm_resident_track(pml4), "a slot for the space"
+    pml4
+
+# What no tracked space's count can be.
+const UNTRACKED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+# `pml4`'s resident pages, UNTRACKED when it is not tracked.
+fn resident(pml4: u64) -> u64
+    vmm_resident_pages(pml4).unwrap_or(UNTRACKED)
+
+fn map(va: u64, flags: u64) -> bool
+    let frame: u64 = pmm_alloc_page()
+    vmm_map_page(va, frame, flags) == 0
+
+[[test]]
+fn test_resident_counts_mapped_and_faulted_frames_not_reservations() -> i32
+    let pml4: u64 = fresh(true)
+    assert resident(pml4) == 0, "a new space holds nothing"
+    assert map(VA, FLAGS), "map"
+    assert map(VA + PAGE_SIZE, FLAGS), "map a second"
+    assert resident(pml4) == 2, "two mapped frames"
+    let demand: u64 = VA + 4 * PAGE_SIZE
+    match vmm_reserve_demand_page(demand, FLAGS)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "reserve"
+    assert resident(pml4) == 2, "a reservation has no frame"
+    match vmm_fault_in(demand)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "fault in"
+    assert resident(pml4) == 3, "the faulted frame"
+    assert vmm_clear_leaf_in(pml4, VA) != 0, "clear"
+    assert resident(pml4) == 2, "a cleared frame is gone"
+    assert vmm_clear_leaf_in(pml4, VA) == 0, "clear again"
+    assert resident(pml4) == 2, "clearing nothing changes nothing"
+    vmm_resident_untrack(pml4)
+    0
+
+# MMIO and shared frames are not the space's own; neither is the kernel half.
+[[test]]
+fn test_resident_skips_device_shared_and_kernel_frames() -> i32
+    let pml4: u64 = fresh(true)
+    assert map(VA, FLAGS | PTE_DEVICE), "device"
+    assert map(VA + PAGE_SIZE, FLAGS | PTE_SHM), "shared"
+    assert map(KERNEL_VA, FLAGS), "kernel half"
+    assert resident(pml4) == 0, "none of them is resident"
+    assert vmm_clear_leaf_in(pml4, VA) != 0, "clear the device page"
+    assert resident(pml4) == 0, "clearing one is not a negative count"
+    vmm_resident_untrack(pml4)
+    0
+
+# An untracked space reads 0 and maps as before; untracking frees the slot
+# and a space tracked again starts from 0.
+[[test]]
+fn test_resident_untracked_space_is_zero() -> i32
+    let pml4: u64 = fresh(false)
+    assert map(VA, FLAGS), "map in an untracked space"
+    assert vmm_resident_pages(pml4).is_none(), "not counted"
+    assert vmm_resident_track(pml4), "track it now"
+    assert resident(pml4) == 0, "counting starts at tracking"
+    assert map(VA + PAGE_SIZE, FLAGS), "map"
+    assert resident(pml4) == 1, "counted"
+    vmm_resident_untrack(pml4)
+    assert vmm_resident_pages(pml4).is_none(), "untracked"
+    assert vmm_resident_track(pml4), "the slot is free again"
+    assert resident(pml4) == 0, "a fresh count"
+    vmm_resident_untrack(pml4)
+    0

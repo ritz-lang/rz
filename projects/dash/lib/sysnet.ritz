@@ -1,14 +1,17 @@
 # sysnet: the network interfaces netd lists under /sys/net, and their
-# counters. An interface is a directory with an `rx_bytes` file: resolvd's
-# `dns/` and netd's `arp` and `sockets` files are not interfaces.
+# counters, and the bytes each process moved. An interface is a directory
+# with an `rx_bytes` file: resolvd's `dns/` and netd's `arp`, `sockets` and
+# `procs` files are not interfaces.
 import ritzlib.fs { DirIter, dir_open, path_join, read_file }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.int_ops { checked_add }
 import ritzlib.option { Option }
 import ritzlib.string { string_from }
 import ritzlib.strview { StrView }
 
 import lib.console
 import lib.counters
+import lib.proc_usage
 
 # Where netd serves its tree on Harland.
 pub const SYS_NET: StrView = "/sys/net"
@@ -49,3 +52,60 @@ fn counter(dir: StrView, leaf: StrView) -> i64
     match read_file(path.as_view())
         Ok(text) => file_number(text.as_view())
         Err(_) => 0
+
+# The bytes one process received and sent through netd since it attached.
+pub struct NetBytes
+    pid: i64
+    rx: i64
+    tx: i64
+
+# netd's `procs` file: one `pid rx_bytes tx_bytes` line per attachment. A
+# line that is not three whole, non-negative numbers is skipped; a pid's
+# lines add up, stopping at the largest i64.
+pub fn parse_net_procs(text: StrView) -> Vec<NetBytes>
+    var rows: Vec<NetBytes> = vec_new<NetBytes>()
+    var rest = text
+    while rest.len > 0
+        let line = match rest.split_once('\n')
+            Some(pair) =>
+                rest = pair.after
+                pair.before
+            None =>
+                let last = rest
+                rest = ""
+                last
+        match net_line(line)
+            Some(row) => add_net_bytes(@&rows, row)
+            None => pass
+    rows
+
+fn net_line(line: StrView) -> Option<NetBytes>
+    let first = line.split_once(' ')?
+    let second = first.after.split_once(' ')?
+    let pid = counter_value(first.before)?
+    let rx = counter_value(second.before)?
+    let tx = counter_value(second.after)?
+    Some(NetBytes { pid: pid, rx: rx, tx: tx })
+
+fn add_net_bytes(rows: @&Vec<NetBytes>, row: NetBytes)
+    for i in 0..rows.len()
+        if rows[i].pid == row.pid
+            rows[i].rx = checked_add(rows[i].rx, row.rx).unwrap_or(I64_MAX)
+            rows[i].tx = checked_add(rows[i].tx, row.tx).unwrap_or(I64_MAX)
+            return
+    rows.push(row)
+
+# `<root>/procs` (root is SYS_NET, or a test's fake tree), or None when it
+# cannot be read: no network service is running.
+pub fn read_net_procs(root: StrView) -> Option<Vec<NetBytes>>
+    let path = path_join(root, "procs")
+    match read_file(path.as_view())
+        Ok(text) => Some(parse_net_procs(text.as_view()))
+        Err(_) => None
+
+# `pid`'s row in `rows`; a process netd does not list moved nothing.
+pub fn net_bytes_of(rows: @Vec<NetBytes>, pid: i64) -> NetBytes
+    for i in 0..rows.len()
+        if rows[i].pid == pid
+            return rows[i]
+    NetBytes { pid: pid, rx: 0, tx: 0 }

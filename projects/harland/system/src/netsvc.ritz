@@ -427,6 +427,13 @@ pub struct AppCounters
     rejects: u64                     # bad slots and requests not dispatched
     send_drops: u64                  # APP_SEND_TOs that did not reach the wire
     ev_drops: u64                    # datagrams dropped to keep the reply slot
+    rx_bytes: u64                    # payload bytes posted to the app
+    tx_bytes: u64                    # payload bytes the app sent
+
+# Which way a payload moved for an attachment's process.
+enum Moved
+    In
+    Out
 
 # One app attachment.
 pub struct AppAttach
@@ -436,6 +443,7 @@ pub struct AppAttach
     revoke: bool
     handle: u64                      # netd's CAP_TYPE_SHM handle
     serial: u32                      # which attachment this slot holds
+    pid: u32                         # the process the kernel attached it for
     req: AppConsumer
     ev: AppProducer
     owed: [32]Owed                   # OWED_CAP, a FIFO
@@ -2606,6 +2614,7 @@ impl<N: Nic> NetSvc<N>
             return true
         if self.apps[a].ev.cursor() > index
             self.note_posted(slot, index, piece.len)
+            self.count_moved(a, Moved.In, piece.len)
             return true
         false
 
@@ -2974,6 +2983,7 @@ impl<N: Nic> NetSvc<N>
         let accepted: i64 = g_tcp.conn(slot).queue_write(bytes)
         if accepted > 0
             self.tcp.note_bytes_out(accepted as u64)
+        self.count_moved(a, Moved.Out, bytes.len)
         if accepted < bytes.len
             let rest: i64 = bytes.len - accepted
             let base: i64 = slot * TCP_PEND_ROW
@@ -3170,10 +3180,11 @@ impl<N: Nic> NetSvc<N>
     # ------------------------------------------------------------------
 
     # Serve the exchange netd mapped at `region` for its handle `handle`
-    # (an ATTACH record). The next pass drains its requests before netd
-    # parks. False when APP_ATTACH_CAP attachments are live: netd revokes
-    # the handle. A handle already attached is true and changes nothing.
-    pub fn attach(self: @&NetSvc<N>, handle: u64, region: u64) -> bool
+    # (an ATTACH record) for process `pid`, as the kernel's grant word
+    # vouches. The next pass drains its requests before netd parks. False
+    # when APP_ATTACH_CAP attachments are live: netd revokes the handle. A
+    # handle already attached is true and changes nothing.
+    pub fn attach(self: @&NetSvc<N>, handle: u64, region: u64, pid: u32) -> bool
         if self.app_slot(handle).is_some()
             return true
         for a in 0..APP_ATTACH_CAP
@@ -3182,13 +3193,16 @@ impl<N: Nic> NetSvc<N>
                 self.apps[a].live = true
                 self.apps[a].handle = handle
                 self.apps[a].serial = self.app_serial
+                self.apps[a].pid = pid
                 self.apps[a].req = AppConsumer.new(app_req_ring(region))
                 self.apps[a].ev = AppProducer.new(app_ev_ring(region))
                 self.apps[a].owed_head = 0
                 self.apps[a].owed_count = 0
                 self.apps[a].taken = 0
                 self.apps[a].posted = 0
-                self.apps[a].counters = AppCounters { requests: 0, rejects: 0, send_drops: 0, ev_drops: 0 }
+                self.apps[a].counters = AppCounters {
+                    requests: 0, rejects: 0, send_drops: 0, ev_drops: 0, rx_bytes: 0, tx_bytes: 0
+                }
                 self.apps[a].ping = PingState.Idle
                 self.ports.attach(a)
                 self.app_more = true
@@ -3386,7 +3400,9 @@ impl<N: Nic> NetSvc<N>
                         self.owe(a, EV_ERROR, id, 0, 0, status)
             AppReq.Close(id, handle) => self.tcp_close(a, id, handle, now)
             AppReq.SendTo =>
-                if not self.app_send(a, d, len, now)
+                if self.app_send(a, d, len, now)
+                    self.count_moved(a, Moved.Out, len as i64)
+                else
                     self.apps[a].counters.send_drops += 1
             AppReq.Ping(id) => self.ping_start(a, id, d, len, now)
             AppReq.Connect(id) => self.tcp_connect(a, id, d, now)
@@ -3566,6 +3582,7 @@ impl<N: Nic> NetSvc<N>
             AppPublish.Done =>
                 self.apps[a].posted += 1
                 self.app_moves += 1
+                self.count_moved(a, Moved.In, payload.len)
             AppPublish.Full =>
                 self.apps[a].counters.ev_drops += 1
             AppPublish.BadLength =>
@@ -3831,6 +3848,7 @@ impl<N: Nic> NetSvc<N>
             SysNode.Arp => SysLookup.File(self.sys_fmt_arp(out, now))
             SysNode.Sockets => SysLookup.File(self.sys_fmt_sockets(out))
             SysNode.Tcp => SysLookup.File(self.sys_fmt_tcp(out))
+            SysNode.Procs => SysLookup.File(self.sys_fmt_procs(out))
             SysNode.Field(f) => SysLookup.File(self.sys_fmt_field(f, out))
             SysNode.Missing => SysLookup.Missing
 
@@ -3838,11 +3856,12 @@ impl<N: Nic> NetSvc<N>
     # child directory), or NotDir for a file and Missing for no object.
     pub fn sys_list(self: @&NetSvc<N>, path: StrView, out: [u8], now: u64) -> SysLookup
         match sys_node(path)
-            SysNode.Root => SysLookup.Listing(sys_put_str(out, 0, "eth0/\narp\nsockets\ntcp\n"))
+            SysNode.Root => SysLookup.Listing(sys_put_str(out, 0, SYS_NET_ROOT))
             SysNode.If => SysLookup.Listing(sys_put_str(out, 0, IF_FILES))
             SysNode.Arp => SysLookup.NotDir
             SysNode.Sockets => SysLookup.NotDir
             SysNode.Tcp => SysLookup.NotDir
+            SysNode.Procs => SysLookup.NotDir
             SysNode.Field(_) => SysLookup.NotDir
             SysNode.Missing => SysLookup.Missing
 
@@ -3900,6 +3919,29 @@ impl<N: Nic> NetSvc<N>
             at = sys_put_byte(out, at, ' ')
             at = sys_put_mac(out, at, views[i].mac)
             at = sys_put_byte(out, at, 10)
+        at
+
+    # Attachment `a`'s process moved `n` payload bytes `way`. Wraps at 2^64
+    # rather than stop netd.
+    fn count_moved(self: @&NetSvc<N>, a: i64, way: Moved, n: i64)
+        if n <= 0
+            return
+        match way
+            Moved.In => self.apps[a].counters.rx_bytes = self.apps[a].counters.rx_bytes +% n as u64
+            Moved.Out => self.apps[a].counters.tx_bytes = self.apps[a].counters.tx_bytes +% n as u64
+
+    # "pid rx_bytes tx_bytes\n" per live attachment: the payload bytes each
+    # process received and sent since it attached.
+    fn sys_fmt_procs(self: @NetSvc<N>, out: [u8]) -> i64
+        var at: i64 = 0
+        for a in 0..APP_ATTACH_CAP
+            if self.apps[a].live
+                at = sys_put_u64(out, at, self.apps[a].pid as u64)
+                at = sys_put_byte(out, at, ' ')
+                at = sys_put_u64(out, at, self.apps[a].counters.rx_bytes)
+                at = sys_put_byte(out, at, ' ')
+                at = sys_put_u64(out, at, self.apps[a].counters.tx_bytes)
+                at = sys_put_byte(out, at, '\n')
         at
 
     # "port handle att\n" per live UDP endpoint.
@@ -3989,6 +4031,7 @@ enum SysNode
     Arp
     Sockets
     Tcp
+    Procs
     Field(IfField)
     Missing
 
@@ -4013,6 +4056,9 @@ pub enum SysLookup
     NotDir
     Missing
 
+# The entries of /sys/net itself.
+const SYS_NET_ROOT: StrView = "eth0/\narp\nsockets\ntcp\nprocs\n"
+
 # What `path` names under /sys/net ("/sys/net", "/sys/net/eth0", ...).
 fn sys_node(path: StrView) -> SysNode
     let prefix: StrView = "/sys/net"
@@ -4033,6 +4079,8 @@ fn sys_node(path: StrView) -> SysNode
         return SysNode.Sockets
     if rest.eq("tcp")
         return SysNode.Tcp
+    if rest.eq("procs")
+        return SysNode.Procs
     if rest.starts_with("eth0/")
         match sys_if_field(rest.skip("eth0/".len))
             Some(f) => return SysNode.Field(f)

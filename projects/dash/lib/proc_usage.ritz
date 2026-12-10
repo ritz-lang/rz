@@ -1,0 +1,215 @@
+# proc_usage: what one process used between two reads of its counters,
+# and the process table's CPU, MEM, I/O and NET cells for it.
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.counters
+
+# Bytes in one GB, the unit of MEM, I/O and NET.
+const GB: i64 = 1000000000
+
+# A GB value is drawn from its hundredths.
+const GB_HUNDREDTH: i64 = GB / 100
+
+# A non-zero amount too small to show as a hundredth of a GB.
+const UNDER_A_HUNDREDTH: StrView = "<.01"
+
+# The largest GB value a four-character cell holds.
+const GB_CELL_MAX: i64 = 9999
+
+const NS_PER_MS: i64 = 1000000
+
+# What a cell shows when there is no reading or no interval to measure over.
+const NO_READING: StrView = "-"
+
+# One read of a process's counters. A counter is None when its file is
+# missing or is not a number.
+pub struct ProcCounters
+    pid: i64
+    cpu_ns: Option<i64>         # ns it has run on any CPU, since it started
+    mem_bytes: Option<i64>      # resident now
+    io_read: Option<i64>        # file bytes read, since it started
+    io_write: Option<i64>       # file bytes written, since it started
+    net_rx: Option<i64>         # network bytes received, since it attached
+    net_tx: Option<i64>         # network bytes sent, since it attached
+
+# How long passed between two reads, and how many CPUs could run in it.
+pub struct Interval
+    ms: i64
+    cpus: i64
+
+# One process's use over an interval: CPU in thousandths of every CPU's
+# time, the rates in bytes per second, memory as read. None is '-'.
+pub struct ProcUsage
+    cpu_milli: Option<i64>
+    mem_bytes: Option<i64>
+    io_read_rate: Option<i64>
+    io_write_rate: Option<i64>
+    net_rx_rate: Option<i64>
+    net_tx_rate: Option<i64>
+
+impl ProcUsage
+    # Nothing measured: every cell is '-'.
+    pub fn unknown() -> ProcUsage
+        ProcUsage {
+            cpu_milli: None,
+            mem_bytes: None,
+            io_read_rate: None,
+            io_write_rate: None,
+            net_rx_rate: None,
+            net_tx_rate: None,
+        }
+
+# The counter in a /sys file's text, or None when it is not a whole,
+# non-negative decimal that fits an i64.
+pub fn counter_value(text: StrView) -> Option<i64>
+    match text.trim().parse_i64()
+        Some(n) => if n < 0 then None else Some(n)
+        None => None
+
+# `now`'s use since the read in `prev` with the same pid. A pid `prev`
+# lacks has no rates (the first frame, or a new process); so has a counter
+# that went backwards (it wrapped, or the pid was reused).
+pub fn usage_since(prev: @Vec<ProcCounters>, now: @ProcCounters, interval: Interval) -> ProcUsage
+    var usage = ProcUsage.unknown()
+    usage.mem_bytes = now.mem_bytes
+    let at = match find_pid(prev, now.pid)
+        Some(i) => i
+        None => return usage
+    let before = @prev[at]
+    usage.cpu_milli = cpu_share(before.cpu_ns, now.cpu_ns, interval)
+    usage.io_read_rate = rate(before.io_read, now.io_read, interval.ms)
+    usage.io_write_rate = rate(before.io_write, now.io_write, interval.ms)
+    usage.net_rx_rate = rate(before.net_rx, now.net_rx, interval.ms)
+    usage.net_tx_rate = rate(before.net_tx, now.net_tx, interval.ms)
+    usage
+
+fn find_pid(reads: @Vec<ProcCounters>, pid: i64) -> Option<i64>
+    for i in 0..reads.len()
+        if reads[i].pid == pid
+            return Some(i)
+    None
+
+# How far a counter moved, or None when either read is missing or it went back.
+fn moved(prev: Option<i64>, next: Option<i64>) -> Option<i64>
+    match prev
+        None => None
+        Some(a) =>
+            match next
+                None => None
+                Some(b) => if b < a then None else Some(b - a)
+
+fn rate(prev: Option<i64>, next: Option<i64>, ms: i64) -> Option<i64>
+    if ms <= 0
+        return None
+    match moved(prev, next)
+        Some(delta) => Some(per_second(delta, ms))
+        None => None
+
+# CPU ns over every CPU's wall time in the interval, in thousandths.
+fn cpu_share(prev: Option<i64>, next: Option<i64>, interval: Interval) -> Option<i64>
+    if interval.ms <= 0 or interval.cpus <= 0
+        return None
+    match moved(prev, next)
+        Some(ns) => Some(thousandths(ns, interval.ms * NS_PER_MS * interval.cpus))
+        None => None
+
+# CPU as a whole percent, rounded half up and at most 100: "3%".
+pub fn percent_cell(milli: Option<i64>) -> String
+    match milli
+        None => string_from(NO_READING)
+        Some(m) =>
+            let shown = if m > MILLI then MILLI else if m < 0 then 0 else m
+            var text = string_new()
+            text.push_i64((shown + 5) / 10)
+            text.push('%')
+            text
+
+# Bytes in GB in at most four characters, rounded down: "0.12", "12.3",
+# "123", and "9999" for anything larger; "<.01" for a non-zero amount under
+# a hundredth, so a little use is not drawn as none.
+pub fn gb_cell(bytes: Option<i64>) -> String
+    match bytes
+        None => string_from(NO_READING)
+        Some(b) =>
+            var text = string_new()
+            push_gb(@&text, b)
+            text
+
+# Two rates as "first/second" in GB, each '-' when unknown; one '-' when
+# both are.
+pub fn pair_cell(first: Option<i64>, second: Option<i64>) -> String
+    if first.is_none() and second.is_none()
+        return string_from(NO_READING)
+    var text = string_new()
+    push_gb_or_dash(@&text, first)
+    text.push('/')
+    push_gb_or_dash(@&text, second)
+    text
+
+fn push_gb_or_dash(text: @&String, bytes: Option<i64>)
+    match bytes
+        Some(b) => push_gb(text, b)
+        None => text.push_str(NO_READING)
+
+fn push_gb(text: @&String, bytes: i64)
+    if bytes > 0 and bytes < GB_HUNDREDTH
+        text.push_str(UNDER_A_HUNDREDTH)
+        return
+    let hundredths = if bytes < 0 then 0 else bytes / GB_HUNDREDTH
+    let whole = hundredths / 100
+    if whole >= GB_CELL_MAX
+        text.push_i64(GB_CELL_MAX)
+        return
+    text.push_i64(whole)
+    if whole >= 100
+        return
+    text.push('.')
+    let frac = hundredths % 100
+    if whole >= 10
+        text.push_i64(frac / 10)
+        return
+    if frac < 10
+        text.push('0')
+    text.push_i64(frac)
+
+# The process table's measured columns, in the order they are drawn; a
+# narrow table drops them from the last.
+pub enum UsageColumn
+    Cpu
+    Mem
+    Io
+    Net
+
+pub const USAGE_COLUMN_COUNT: i64 = 4
+
+pub const USAGE_COLUMNS: [4]UsageColumn = [
+    UsageColumn.Cpu, UsageColumn.Mem, UsageColumn.Io, UsageColumn.Net
+]
+
+impl UsageColumn
+    # The column's heading: its name, and the unit of its numbers.
+    pub fn heading(self) -> StrView
+        match self
+            UsageColumn.Cpu => "CPU"
+            UsageColumn.Mem => "MEM GB"
+            UsageColumn.Io => "I/O GB/s"
+            UsageColumn.Net => "NET GB/s"
+
+    # Cells the column takes: its widest cell, or its heading when wider.
+    pub fn width(self) -> i64
+        match self
+            UsageColumn.Cpu => 4        # "100%"
+            UsageColumn.Mem => 6        # the heading
+            UsageColumn.Io => 9         # "9999/9999"
+            UsageColumn.Net => 9
+
+    # The column's cell for `usage`. I/O is read/write, NET received/sent.
+    pub fn cell(self, usage: @ProcUsage) -> String
+        match self
+            UsageColumn.Cpu => percent_cell(usage.cpu_milli)
+            UsageColumn.Mem => gb_cell(usage.mem_bytes)
+            UsageColumn.Io => pair_cell(usage.io_read_rate, usage.io_write_rate)
+            UsageColumn.Net => pair_cell(usage.net_rx_rate, usage.net_tx_rate)

@@ -509,6 +509,108 @@ def test_dash_verdict_reads_each_command_at_the_command_column():
     assert ps.dash_table_verdict([head]) is None
 
 
+# dash's heading with all four measured columns (AGAST #6261): each is
+# right-aligned in its width (CPU 4, MEM GB 6, I/O 9, NET 9) and one space.
+DASH_HEAD4 = "PID STATE    CPU MEM GB  I/O GB/s  NET GB/s COMMAND"
+
+
+def _dash_row(pid: str, state: str, cells: list[str], command: str) -> str:
+    widths = (4, 6, 9, 9)
+    shown = "".join(c.rjust(w) + " " for c, w in zip(cells, widths))
+    return f"{pid:>3} {state:<7} {shown}{command}"
+
+
+@pytest.mark.unit
+def test_dash_verdict_reads_the_measured_columns():
+    """AGAST #6261: the CPU, MEM, I/O and NET cells sit between STATE and
+    COMMAND, each right-aligned under its heading. A narrow table drops them
+    from the last, so any prefix of the four is a table; a cell of the wrong
+    form, or one that pushes into its neighbour, fails and names the column."""
+    ps = _prism_session()
+    first = [DASH_HEAD4,
+             _dash_row("1", "BLOCKED", ["-", "0.01", "-", "-"], "init"),
+             _dash_row("12", "RUNNING", ["-", "0.12", "-", "-"], "dash")]
+    got = ps.dash_table_verdict(first)
+    assert got is not None and got[0], got
+    later = [DASH_HEAD4,
+             _dash_row("1", "BLOCKED", ["0%", "0.01", "0.00/0.00", "-"], "init"),
+             _dash_row("7", "RUNNING", ["25%", "12.3", "1.50/-", "0.02/0.01"], "/test/spin"),
+             _dash_row("12", "RUNNING", ["100%", "123", "-/0.00", "9999/9999"], "dash --x")]
+    got = ps.dash_table_verdict(later)
+    assert got is not None and got[0] and "3 processes" in got[1], got
+    assert "COMMAND" in DASH_HEAD4 and later[1].index("init") == DASH_HEAD4.index("COMMAND")
+    # Fewer columns: CPU only, CPU+MEM, CPU+MEM+I/O.
+    for n in (1, 2, 3):
+        widths = (4, 6, 9, 9)[:n]
+        names = ("CPU", "MEM GB", "I/O GB/s", "NET GB/s")[:n]
+        head = "PID STATE   " + "".join(h.rjust(w) + " " for h, w in zip(names, widths)) + "COMMAND"
+        cells = ["3%", "0.12", "0.00/0.00"][:n]
+        got = ps.dash_table_verdict([head, _dash_row("1", "BLOCKED", cells, "init")])
+        assert got is not None and got[0], (n, head, got)
+    bad = [
+        (["101%", "0.01", "-", "-"], "CPU"),
+        (["3", "0.01", "-", "-"], "CPU"),
+        (["-", "x.1", "-", "-"], "MEM GB"),
+        (["-", "0.01", "1.5", "-"], "I/O GB/s"),
+        (["-", "0.01", "-", "1/2/3"], "NET GB/s"),
+        (["-", "0.01", "-", "a/0.00"], "NET GB/s"),
+    ]
+    for cells, column in bad:
+        row = _dash_row("1", "BLOCKED", cells, "init")
+        got = ps.dash_table_verdict([DASH_HEAD4, row])
+        assert got is not None and not got[0] and column in got[1], (row, got)
+    # A cell wider than its column runs into the one before it.
+    row = _dash_row("1", "BLOCKED", ["-", "0.01", "-", "-"], "init")
+    io_end = DASH_HEAD4.index("I/O GB/s") + len("I/O GB/s")
+    wide = row[:io_end - 10] + "12345/0.00" + row[io_end:]
+    got = ps.dash_table_verdict([DASH_HEAD4, wide])
+    assert got is not None and not got[0] and "I/O GB/s" in got[1], (wide, got)
+    # A left-aligned cell is not under its heading's end.
+    shifted = row[:io_end - 9] + "1.0/0.0  " + row[io_end:]
+    got = ps.dash_table_verdict([DASH_HEAD4, shifted])
+    assert got is not None and not got[0] and "I/O GB/s" in got[1], (shifted, got)
+    # The old checks still hold with the columns drawn.
+    cases = [
+        (_dash_row("1", "BLOCKED", ["-", "0.01", "-", "-"], "BLOCKED init"), "covers the command"),
+        (_dash_row("1", "BLOCKEDX", ["-", "0.01", "-", "-"], "init"), "not one state word"),
+        (_dash_row("1", "BLOCKED", ["-", "0.01", "-", "-"], " init"), "no command"),
+        (_dash_row("1", "BLOCKED", ["-", "0.01", "-", "-"], ""), "no command"),
+    ]
+    for row, word in cases:
+        got = ps.dash_table_verdict([DASH_HEAD4, row])
+        assert got is not None and not got[0] and word in got[1], (row, got)
+
+
+@pytest.mark.unit
+def test_dash_usage_row_finds_measured_use_by_command():
+    """AGAST #6261: the boot's dash stage starts /test/spin (and, opt-in,
+    rperf) in the background and waits for its row to show use: CPU above
+    0% for spin, a non-zero NET side for rperf. `-`, 0% and 0.00/0.00 are
+    no use yet; another command's use is not this one's."""
+    ps = _prism_session()
+    table = [DASH_HEAD4,
+             _dash_row("1", "BLOCKED", ["9%", "0.01", "-", "-"], "init"),
+             _dash_row("7", "RUNNING", ["0%", "0.01", "-", "0.00/0.00"], "/test/spin"),
+             _dash_row("9", "BLOCKED", ["-", "0.01", "-", "-"], "rperf -c 10.0.2.2"),
+             _dash_row("12", "RUNNING", ["2%", "0.12", "-", "-"], "dash")]
+    assert ps.dash_usage_row(table, "spin", "CPU") is None
+    assert ps.dash_usage_row(table, "rperf", "NET GB/s") is None
+    table[2] = _dash_row("7", "RUNNING", ["25%", "0.01", "-", "-"], "/test/spin")
+    table[3] = _dash_row("9", "BLOCKED", ["0%", "0.01", "-", "-/0.02"], "rperf -c 10.0.2.2")
+    assert ps.dash_usage_row(table, "spin", "CPU") == table[2]
+    assert ps.dash_usage_row(table, "rperf", "NET GB/s") == table[3]
+    # Traffic under a hundredth of a GB/s still shows: `<.01`.
+    table[3] = _dash_row("9", "BLOCKED", ["0%", "<.01", "-", "<.01/0.00"], "rperf -c 10.0.2.2")
+    assert ps.dash_usage_row(table, "rperf", "NET GB/s") == table[3]
+    # A table without the column (too narrow) never shows the use.
+    head = "PID STATE    CPU COMMAND"
+    narrow = [head, "  7 RUNNING  25% /test/spin"]
+    assert ps.dash_usage_row(narrow, "spin", "CPU") == narrow[1]
+    assert ps.dash_usage_row(narrow, "spin", "NET GB/s") is None
+    # A malformed table shows nothing.
+    assert ps.dash_usage_row(["rzsh> dash"], "spin", "CPU") is None
+
+
 @pytest.mark.unit
 def test_init_prism_starts_the_session_and_runs_no_tool():
     """init starts the session and nothing else: no boot-time run of a

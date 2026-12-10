@@ -10,6 +10,7 @@ import ritzlib.strview { StrView }
 import driver_abi.link { NetAddr }
 
 import lib.counters
+import lib.proc_usage
 import lib.widgets
 
 # `configured` in a NetAddr record while the lease is held.
@@ -30,22 +31,55 @@ pub const STATE_WIDTH: i64 = 7
 # The PID column is never narrower than its heading.
 const PID_MIN_DIGITS: i64 = 3
 
+# A measured column is dropped, the last first, rather than leave COMMAND
+# fewer cells than this.
+pub const COMMAND_MIN: i64 = 12
+
 # The byte /sys/proc/<pid>/cmdline separates arguments with.
 const ARG_SEPARATOR: u8 = 0
 
-# A process the console lists: its pid, its state word and the command it
-# runs. Owns its text.
+# The texts of a process's /sys/proc files the table shows, borrowed.
+pub struct ProcFiles
+    pid: StrView
+    name: StrView
+    state: StrView
+    cmdline: Option<StrView>    # None when there is no such file
+
+# A process the console lists: its pid, its state word, what it used over
+# the last interval and the command it runs. Owns its text.
 pub struct ConsoleProc
     pid: i64
     state: String
+    usage: ProcUsage
     command: String
 
 # Where the process table's columns start. PID is right-aligned in the
-# `pid_digits` cells before `state_col`'s space.
+# `pid_digits` cells before `state_col`'s space. The first `usage_shown` of
+# USAGE_COLUMNS follow STATE from `usage_col`, each right-aligned and
+# followed by a space; COMMAND comes last.
 pub struct ProcColumns
     pid_digits: i64
     state_col: i64
+    usage_col: i64
+    usage_shown: i64
     command_col: i64
+
+impl ProcColumns
+    # The column just past the `k`th shown measured column's last cell;
+    # COMMAND's column for a `k` that is not shown.
+    pub fn usage_end(self: @ProcColumns, k: i64) -> i64
+        if k < 0 or k >= self.usage_shown
+            return self.command_col
+        usage_end_from(self.usage_col, k)
+
+# Where the `k`th measured column ends when they start at `usage_col`.
+fn usage_end_from(usage_col: i64, k: i64) -> i64
+    var end = usage_col
+    for i in 0..k + 1
+        end += USAGE_COLUMNS[i].width()
+        if i < k
+            end += 1
+    end
 
 impl HasPid for ConsoleProc
     fn pid(self: @ConsoleProc) -> i64
@@ -111,19 +145,17 @@ impl ConsoleView
             milli: shown,
         })
 
-    # One process from its `pid`, `name`, `state` and `cmdline` file texts;
-    # `cmdline` is None when there is no such file. A pid that is not a
-    # whole number is skipped.
-    pub fn add_proc(
-        self: @&ConsoleView, pid: StrView, name: StrView, state: StrView, cmdline: Option<StrView>
-    )
-        match pid.trim().parse_i64()
+    # One process from its /sys/proc file texts, and what it used over the
+    # last interval. A pid that is not a whole number is skipped.
+    pub fn add_proc(self: @&ConsoleView, files: ProcFiles, usage: ProcUsage)
+        match files.pid.trim().parse_i64()
             Some(n) =>
                 if n >= 0
                     self.procs.push(ConsoleProc {
                         pid: n,
-                        state: string_from(state.trim()),
-                        command: command_text(name, cmdline),
+                        state: string_from(files.state.trim()),
+                        usage: usage,
+                        command: command_text(files.name, files.cmdline),
                     })
             None => pass
 
@@ -147,10 +179,12 @@ impl ConsoleView
             })
         self.net = Some(rows)
 
-# The process table's columns for `procs`: PID as wide as the widest pid
-# (at least PID_MIN_DIGITS) and a space, then STATE as wide as the longest
-# state (at least STATE_WIDTH) and a space, then COMMAND.
-pub fn proc_columns(procs: @Vec<ConsoleProc>) -> ProcColumns
+# The process table's columns for `procs` in a pane ending before column
+# `stop`: PID as wide as the widest pid (at least PID_MIN_DIGITS) and a
+# space, then STATE as wide as the longest state (at least STATE_WIDTH) and
+# a space, then as many of USAGE_COLUMNS as leave COMMAND_MIN cells, then
+# COMMAND.
+pub fn proc_columns(procs: @Vec<ConsoleProc>, stop: i64) -> ProcColumns
     var digits = PID_MIN_DIGITS
     var state_w = STATE_WIDTH
     for i in 0..procs.len()
@@ -161,8 +195,23 @@ pub fn proc_columns(procs: @Vec<ConsoleProc>) -> ProcColumns
         if n > state_w
             state_w = n
     let state_col = digits + 1
-    let command_col = state_col + state_w + 1
-    ProcColumns { pid_digits: digits, state_col: state_col, command_col: command_col }
+    let usage_col = state_col + state_w + 1
+    var shown = USAGE_COLUMN_COUNT
+    var command_col = usage_col
+    while shown > 0
+        command_col = usage_end_from(usage_col, shown - 1) + 1
+        if stop - command_col >= COMMAND_MIN
+            break
+        shown -= 1
+    if shown == 0
+        command_col = usage_col
+    ProcColumns {
+        pid_digits: digits,
+        state_col: state_col,
+        usage_col: usage_col,
+        usage_shown: shown,
+        command_col: command_col,
+    }
 
 # Busyness from `(prev_busy, prev_idle)` to `(busy, idle)`, in thousandths
 # of that interval. Idle is 0, fully busy is 1000, and half of each is 500.

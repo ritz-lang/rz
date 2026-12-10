@@ -147,6 +147,19 @@ pub struct Cwd
     bytes: [256]u8
     len: u16
 
+# Which way a process moved file bytes.
+pub enum IoDir
+    Read
+    Write
+
+# The file bytes a process has read and written since it started
+# (/sys/proc/<pid>/io_read_bytes, io_write_bytes). Added to by the CPU the
+# process is on and read from any, so both are atomic only; each wraps at
+# 2^64 rather than stop the kernel.
+pub struct IoBytes
+    read: u64
+    written: u64
+
 pub struct Proc
     pid: u64
     word: u64               # the state word: generation << 32 | state (above); atomic only
@@ -169,6 +182,7 @@ pub struct Proc
     image_bias: u64         # added to its ELF's link-time addresses (elf_bias): 0 for a static image
     job: u64                # its job (proc/job.ritz); 0 only before init's is set
     run: RunClock           # its time on a CPU (proc/runclock.ritz)
+    io: IoBytes
 
 var procs: [MAX_PROCS]Proc
 # This CPU's current slot plus one, by CPU index: 0 is none (before init, or
@@ -250,6 +264,7 @@ fn proc_free(i: i32)
     procs[i].image_bias = 0
     procs[i].job = 0
     procs[i].run = RunClock.new()
+    procs[i].io = IoBytes { read: 0, written: 0 }
 
 # Empty table, nothing running (boot; the host tests).
 pub fn proc_table_reset()
@@ -381,6 +396,7 @@ pub fn proc_enter_init(pml4: u64) -> i32
     (*p).ksp = 0
     (*p).wait_pid = 0
     p.run = RunClock.new()
+    p.io = IoBytes { read: 0, written: 0 }
     (*p).exit_code = 0
     (*p).home = PROC_BSP_CPU
     atomic_store(@(*p).on, PROC_BSP_CPU as u32)
@@ -422,6 +438,7 @@ pub fn proc_new_child() -> i32
     (*c).ksp = 0
     (*c).wait_pid = 0
     c.run = RunClock.new()
+    c.io = IoBytes { read: 0, written: 0 }
     (*c).exit_code = 0
     # The BSP, whatever the parent's home: only the kernel places a process
     # elsewhere (proc_set_home).
@@ -747,6 +764,24 @@ pub fn proc_run_cycles(slot: i32, now: u64) -> u64
     if slot < 0 or slot >= MAX_PROCS
         return 0
     procs[slot].run.cycles(now)
+
+# Slot `slot`'s process moved `bytes` file bytes `dir`. A count that is not
+# positive, or a slot outside the table, changes nothing.
+pub fn proc_count_io(slot: i32, dir: IoDir, bytes: i64)
+    if slot < 0 or slot >= MAX_PROCS or bytes <= 0
+        return
+    match dir
+        IoDir.Read => atomic_fetch_add(@procs[slot].io.read, bytes as u64)
+        IoDir.Write => atomic_fetch_add(@procs[slot].io.written, bytes as u64)
+
+# The file bytes slot `slot`'s process has moved `dir`; 0 for a slot
+# outside the table.
+pub fn proc_io_bytes(slot: i32, dir: IoDir) -> u64
+    if slot < 0 or slot >= MAX_PROCS
+        return 0
+    match dir
+        IoDir.Read => atomic_load(@procs[slot].io.read)
+        IoDir.Write => atomic_load(@procs[slot].io.written)
 
 # Set the running process's cwd to `path` (the caller checked it exists).
 # 0, or Errno.NameTooLong.

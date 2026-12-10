@@ -225,8 +225,13 @@ var g_addr_va: u64 = 0
 var g_sources: [8]WaitSource         # WAIT_SOURCE_CAP: the frame object, or APP_ATTACH_CAP exchanges
 var g_events: [8]WaitEvent
 var g_notes: [8]WaitEvent            # WAIT_NOTIFY_CAP: the notifies the next wait posts
+# An app's ATTACH that came before the service ran: its handle and pid.
+struct EarlyAttach
+    handle: u64
+    pid: u32
+
 # App exchanges that arrived in the wait that brought the address page.
-var g_early: [8]u64
+var g_early: [8]EarlyAttach
 var g_early_count: i64 = 0
 # The first received frame's DMA was logged (once per boot).
 var g_dma_logged: bool = false
@@ -501,12 +506,12 @@ fn wait_once(count: i64, deadline: u64, notes: [WaitEvent]) -> Result<[WaitEvent
 # ============================================================================
 
 # An ATTACH before the service runs: the address page when it maps and
-# holds a ServiceBoot; any other handle is an app's exchange, kept for the
-# service.
-fn seat_attach(h: u64)
+# holds a ServiceBoot; any other handle is an app's exchange for process
+# `pid`, kept for the service.
+fn seat_attach(h: u64, pid: u32)
     if g_addr != 0
         if g_early_count < 8
-            g_early[g_early_count] = h
+            g_early[g_early_count] = EarlyAttach { handle: h, pid: pid }
             g_early_count += 1
         else
             cap_revoke(h)
@@ -571,7 +576,7 @@ fn seat_loop<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>) -> Result<(), Errno>
                     if ev.handle == g_boot.irq
                         continue
                     if (ev.bits & EVENT_ATTACH) != 0
-                        seat_attach(ev.handle)
+                        seat_attach(ev.handle, ev.grant)
                     else if (ev.bits & (EVENT_PEER_CLOSE | EVENT_DRIVER_GONE)) != 0 and g_seat.attached and ev.handle == g_seat.handle
                         seat_detach()
             Err(e) =>
@@ -615,7 +620,7 @@ fn take_over<N: Nic>(svc: @&NetSvc<N>, seed: u32) -> bool
     svc.set_link(link, now_ms())
     svc.nic.tx_kick()
     for i in 0..g_early_count
-        attach(svc, g_early[i])
+        attach(svc, g_early[i].handle, g_early[i].pid)
     g_early_count = 0
     true
 
@@ -628,11 +633,12 @@ fn register_sysfs() -> Result<(), Errno>
     sysfs_register(prefix)?
     Ok(())
 
-# An ATTACH record's exchange: map it and serve it, or drop it.
-fn attach<N: Nic>(svc: @&NetSvc<N>, h: u64)
+# An ATTACH record's exchange for process `pid` (the record's grant word):
+# map it and serve it, or drop it.
+fn attach<N: Nic>(svc: @&NetSvc<N>, h: u64, pid: u32)
     match shm_map(h)
         Ok(va) =>
-            if not svc.attach(h, va)
+            if not svc.attach(h, va, pid)
                 cap_revoke(h)
         Err(_) => cap_revoke(h)
 
@@ -714,7 +720,7 @@ fn wait_and_take<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>, deadline: u64) -
             svc.app_wake(events)
             for i in 0..events.len
                 if (events[i].bits & EVENT_ATTACH) != 0
-                    attach(svc, events[i].handle)
+                    attach(svc, events[i].handle, events[i].grant)
                 else if (events[i].bits & EVENT_SYS) != 0
                     serve_sys(svc, events[i].handle)
             # A flood stopped the pass at its last flush point: the wait

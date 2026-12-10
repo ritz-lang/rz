@@ -22,7 +22,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys` | Dir | Dir | the kernel view's root |
 | `/sys/klog` | File | Klog | the whole kernel log ring, oldest first (dmesg) |
 | `/sys/proc` | Dir | Dir | one directory per live process, named by pid |
-| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu, cmdline, job, cpu_ns |
+| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu, cmdline, job, cpu_ns, mem_bytes, io_read_bytes, io_write_bytes |
 | `/sys/proc/<pid>/name` | File | ProcName | the process's name |
 | `/sys/proc/<pid>/pid` | File | ProcPid | the process's pid |
 | `/sys/proc/<pid>/ppid` | File | ProcPpid | the pid of its parent, 0 for init |
@@ -32,6 +32,9 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/proc/<pid>/cmdline` | File | ProcCmdline | its arguments, NUL-separated; empty when spawned with none |
 | `/sys/proc/<pid>/job` | File | ProcJob | the id of the job it belongs to, set at spawn; 1 is init's root job |
 | `/sys/proc/<pid>/cpu_ns` | File | ProcCpuNs | ns it has run on a CPU since it started |
+| `/sys/proc/<pid>/mem_bytes` | File | ProcMemBytes | bytes of RAM its own pages hold now, not shared or device memory |
+| `/sys/proc/<pid>/io_read_bytes` | File | ProcIoReadBytes | file bytes it has read since it started |
+| `/sys/proc/<pid>/io_write_bytes` | File | ProcIoWriteBytes | file bytes it has written since it started |
 | `/sys/cpu` | Dir | Dir | one directory per CPU, plus count |
 | `/sys/cpu/count` | File | CpuCount | the CPUs the MADT recorded |
 | `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started, busy_ns, idle_ns |
@@ -83,6 +86,13 @@ another process learns which job a pid is in. Ids are never reused.
 user mode or in a syscall, from the scheduler's TSC stamps at each switch
 (`proc/runclock.ritz`): a process parked in a wait does not add to it, so
 two reads a few seconds apart tell a waiting process from a spinning one.
+`/sys/proc/<pid>/mem_bytes` is the RAM its own pages hold now: vmm counts
+each frame mapped into, faulted into or cleared from its address space
+(`mm/vmm.ritz`, "Resident pages"), and skips MMIO and shared memory, which
+is not the process's to free. `io_read_bytes` and `io_write_bytes` count
+what read and write on its file descriptors moved; pipes, ptys and the
+console are not files and do not count. All four are totals: a monitor
+takes the difference of two reads for a rate.
 `/sys/pci/<addr>/irq` is the function's interrupt
 line from config space (`0xff` when firmware assigned none); a device using
 MSI-X raises its own vectors instead. `/sys/irq/<n>/count` counts each

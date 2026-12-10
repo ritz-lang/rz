@@ -127,6 +127,12 @@
 #                        must not touch PRISM_STORAGE).
 #        PRISM_ACCEL=kvm boot on KVM, where a login key's budget is 50 ms
 #                        (default tcg, 250 ms)
+#        PRISM_DASH_NET=0 the dash stage skips its network half: by default
+#                        it runs the host's rperf server
+#                        (projects/rperf/build/debug/rperf, which `./rz
+#                        build --all` builds, as CI does), starts the
+#                        guest's rperf sending to it before dash, and
+#                        requires rperf's NET cell to show traffic
 #
 # Each session boot prints a TIMELINE line, its slowest phases and the
 # screendumps' cost (the whole breakdown is timeline.txt among its frames);
@@ -431,6 +437,8 @@ boot() {
     [ "$scenario" = "virtio-gpu" ] && machine=("${qemu_vgpu[@]}")
     [ "$scenario" = "doom" ] && vk=(--doom)
     [ "$scenario" = "dash" ] && vk=(--dash)
+    [ "$scenario" = "dash" ] && [ "${PRISM_DASH_NET:-1}" = "1" ] \
+        && vk+=(--dash-net "$PROJECTS_DIR/rperf/build/debug/rperf")
     if [ "$scenario" = "panda" ]; then
         vk=(--panda "$PANDA_SHM")
         machine=("${qemu_panda[@]}")
@@ -854,22 +862,30 @@ stage_doom() {
 }
 
 # dash from the terminal: its process table, read across two refreshes,
-# has one state word in each STATE cell and every command readable from
-# the COMMAND column, and `q` returns to the prompt (AGAST #6139).
+# has one state word in each STATE cell, well-formed CPU, MEM, I/O and NET
+# cells under their headings and every command readable from the COMMAND
+# column (AGAST #6139, #6261); /test/spin, started in the background first,
+# shows CPU above 0%, and the guest's rperf, sending to the host's, shows
+# NET (unless PRISM_DASH_NET=0); and `q` returns to the prompt.
 stage_dash() {
-    local rc=0 out marker
+    local rc=0 out marker markers=("DASH CPU" "DASH TABLE" "DASH QUIT")
+    if [ "${PRISM_DASH_NET:-1}" = "1" ]; then
+        [ -x "$PROJECTS_DIR/rperf/build/debug/rperf" ] \
+            || { echo "FAIL: the dash stage needs the host rperf at projects/rperf/build/debug/rperf (built with every package), or PRISM_DASH_NET=0" >&2; return 1; }
+        markers+=("DASH NET")
+    fi
     out="$(boot dash none dash)" || rc=1
     printf '%s\n' "$out"
     if [ "$rc" -eq 0 ]; then
-        for marker in "DASH TABLE" "DASH QUIT"; do
+        for marker in "${markers[@]}"; do
             if ! printf '%s\n' "$out" | grep -qF "$marker"; then
-                echo "FAIL: the dash boot did not report '$marker' (AGAST #6139)" >&2
+                echo "FAIL: the dash boot did not report '$marker' (AGAST #6139, #6261)" >&2
                 rc=1
             fi
         done
     fi
     [ "$rc" -eq 0 ] || return 1
-    echo "PASS: dash draws each process's command at the COMMAND column, refresh after refresh, and q returns to the prompt"
+    echo "PASS: dash draws its measured columns and each process's command at the COMMAND column, refresh after refresh, a busy process shows CPU, rperf shows NET (unless PRISM_DASH_NET=0), and q returns to the prompt"
 }
 
 # The panda boot (AGAST #6141): its ESP is the shared one's loader and

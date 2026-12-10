@@ -267,9 +267,42 @@ DASH = "d a s h ret"
 DASH_QUIT = "q"
 DASH_HOLD_S = 2.0
 # The table's heading, and the state words /sys/proc/<pid>/state holds
-# (harland kernel/src/fs/sys.ritz state_name).
-DASH_HEADING = re.compile(r"^ *PID STATE +COMMAND")
+# (harland kernel/src/fs/sys.ritz state_name). Between STATE and COMMAND sit
+# the measured columns (AGAST #6261, dash lib/proc_usage.ritz UsageColumn),
+# each right-aligned in its width and one space; a narrow table drops them
+# from the last, so the heading holds a prefix of the four.
+DASH_HEADING = re.compile(
+    r"^ *PID STATE +"
+    r"(?:(?P<cpu>CPU) +(?:(?P<mem>MEM GB) +(?:(?P<io>I/O GB/s) +"
+    r"(?:(?P<net>NET GB/s) +)?)?)?)?"
+    r"COMMAND"
+)
 DASH_STATES = ("RUNNING", "BLOCKED", "ZOMBIE", "NEW", "FREE")
+# Each measured column: its heading group, its heading, its width, and the
+# forms of its cells (`-` is no reading yet).
+# A GB amount: a number, or `<.01` for a non-zero amount under a hundredth.
+DASH_GB = r"(?:\d+(?:\.\d+)?|<\.01)"
+DASH_PAIR = rf"(?:{DASH_GB}|-)/(?:{DASH_GB}|-)|-"
+DASH_COLUMNS = (
+    ("cpu", "CPU", 4, re.compile(r"(?:\d+%|-)"), "a whole percent or -"),
+    ("mem", "MEM GB", 6, re.compile(rf"(?:{DASH_GB}|-)"), "GB or -"),
+    ("io", "I/O GB/s", 9, re.compile(DASH_PAIR), "read/write GB/s or -"),
+    ("net", "NET GB/s", 9, re.compile(DASH_PAIR), "rx/tx GB/s or -"),
+)
+# The dash stage's busy process: started in the background before dash,
+# its row must show CPU above 0% within DASH_USAGE_WAIT_S of the first
+# table (dash's first frame has no rates). /test/spin computes forever
+# without a syscall (harland tier1 src/spin.ritz).
+DASH_BUSY = "/test/spin &"
+DASH_BUSY_COMMAND = "spin"
+DASH_BUSY_STARTED = "spin: running"
+DASH_USAGE_WAIT_S = 30.0
+# The NET check (`--dash-net HOST_RPERF`, which test_prism_boot.sh passes
+# unless PRISM_DASH_NET=0): the guest's rperf sends to a host rperf server
+# for long enough to outlast the stage, and its row must show a non-zero NET
+# side (`<.01` counts: slirp under TCG moves well under 10 MB/s).
+DASH_NET_SECONDS = 120
+DASH_NET_COMMAND = "rperf"
 # The guest surface (`--vkcube`): the line that splits the screen, the
 # resize key that swaps the split, and how long the spin must be seen over.
 VKCUBE = "v k c u b e ret"
@@ -1351,17 +1384,12 @@ def cube_inside(bounds: tuple[int, int, int, int, int], rect: tuple[int, int, in
     return left >= x0 and top >= y0 and right <= x0 + w and bottom <= y0 + h
 
 
-def dash_table_verdict(lines: list[str]) -> tuple[bool, str] | None:
-    """dash's process table as the screen shows it: None until the heading
-    and a process row are drawn; (False, why) when a row's STATE cell is not
-    one state word or its COMMAND does not start, readable, at the heading's
-    COMMAND column; else (True, how many rows were read)."""
+def dash_table(lines: list[str]) -> tuple[str, list[str]] | None:
+    """dash's heading and the process rows under it, or None until the
+    heading and a process row are drawn."""
     at = next((i for i, line in enumerate(lines) if DASH_HEADING.match(line)), None)
     if at is None:
         return None
-    heading = lines[at]
-    state_col = heading.index("STATE")
-    command_col = heading.index("COMMAND")
     rows = []
     for line in lines[at + 1:]:
         if not re.match(r"^ *\d+ ", line):
@@ -1369,16 +1397,104 @@ def dash_table_verdict(lines: list[str]) -> tuple[bool, str] | None:
         rows.append(line)
     if not rows:
         return None
+    return lines[at], rows
+
+
+def dash_cells(heading: str, row: str) -> tuple[dict[str, str] | None, str]:
+    """One row's measured cells by heading, or (None, why) when the STATE
+    cell is not one state word, a measured cell is not right-aligned under
+    its heading in its column's form, or COMMAND does not start, readable,
+    at the heading's COMMAND column. The why is "" for a good row."""
+    m = DASH_HEADING.match(heading)
+    state_col = heading.index("STATE")
+    command_col = m.end() - len("COMMAND")
+    shown = [c for c in DASH_COLUMNS if m.group(c[0]) is not None]
+    state_end = m.end(shown[0][0]) - shown[0][2] if shown else command_col
+    state = row[state_col:state_end].rstrip()
+    if state not in DASH_STATES:
+        return None, f"STATE is {state!r}, not one state word: {row!r}"
+    cells: dict[str, str] = {}
+    for group, name, width, form, says in shown:
+        end = m.end(group)
+        cell = row[end - width:end]
+        # The space before the cell is its own: a cell too wide for its
+        # column runs into it. The last one's space after is its own too.
+        apart = row[end - width - 1:end - width] == " " and (
+            group != shown[-1][0] or row[end:end + 1] == " ")
+        if not apart or cell != cell.rstrip() or not form.fullmatch(cell.lstrip()):
+            return None, f"the {name} cell {cell!r} is not {says}, right-aligned: {row!r}"
+        if name == "CPU" and cell.strip() != "-" and int(cell.strip()[:-1]) > 100:
+            return None, f"the {name} cell {cell!r} is over 100%: {row!r}"
+        cells[name] = cell.strip()
+    words = row[command_col:].split()
+    if not words or row[command_col] == " ":
+        return None, f"no command at column {command_col}: {row!r}"
+    if words[0] in DASH_STATES:
+        return None, f"a state word covers the command: {row!r}"
+    cells["COMMAND"] = row[command_col:].strip()
+    return cells, ""
+
+
+def dash_table_verdict(lines: list[str]) -> tuple[bool, str] | None:
+    """dash's process table as the screen shows it: None until the heading
+    and a process row are drawn; (False, why) when a row is not one state
+    word, its measured cells and its command at the heading's columns (see
+    dash_cells); else (True, how many rows were read)."""
+    table = dash_table(lines)
+    if table is None:
+        return None
+    heading, rows = table
     for row in rows:
-        state = row[state_col:command_col].rstrip()
-        if state not in DASH_STATES:
-            return False, f"STATE is {state!r}, not one state word: {row!r}"
-        words = row[command_col:].split()
-        if not words or row[command_col] == " ":
-            return False, f"no command at column {command_col}: {row!r}"
-        if words[0] in DASH_STATES:
-            return False, f"a state word covers the command: {row!r}"
-    return True, f"{len(rows)} processes, each command at column {command_col}"
+        cells, why = dash_cells(heading, row)
+        if cells is None:
+            return False, why
+    m = DASH_HEADING.match(heading)
+    measured = ", ".join(c[1] for c in DASH_COLUMNS if m.group(c[0]) is not None)
+    command_col = m.end() - len("COMMAND")
+    return True, (f"{len(rows)} processes, each command at column {command_col}"
+                  + (f" after {measured}" if measured else ""))
+
+
+def rperf_host_server(rperf: str) -> tuple[subprocess.Popen, int] | None:
+    """`rperf -s -p 0` on the host, which the guest reaches as 10.0.2.2,
+    and the port it took (projects/rperf/tools/indium_session.py). Its
+    output after the first line goes nowhere: nothing reads it."""
+    proc = subprocess.Popen([rperf, "-s", "-p", "0"], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
+    m = re.match(r"rperf: listening (\d+)", proc.stdout.readline())
+    if m is None:
+        proc.kill()
+        proc.wait()
+        return None
+    return proc, int(m.group(1))
+
+
+def dash_use_shown(column: str, cell: str) -> bool:
+    """A measured cell that reads above zero: CPU over 0%, a pair with
+    either side over 0.00."""
+    if column == "CPU":
+        return cell != "-" and int(cell[:-1]) > 0
+    return any(side == "<.01" or (side not in ("", "-") and float(side) > 0)
+               for side in cell.split("/"))
+
+
+def dash_usage_row(lines: list[str], command: str, column: str) -> str | None:
+    """The first row of dash's table whose command is `command` (its first
+    word's last path part) and whose `column` cell shows use, or None while
+    no row does (no table, a malformed one, or no such column)."""
+    table = dash_table(lines)
+    if table is None:
+        return None
+    heading, rows = table
+    for row in rows:
+        cells, _why = dash_cells(heading, row)
+        if cells is None or column not in cells:
+            continue
+        if cells["COMMAND"].split()[0].rsplit("/", 1)[-1] != command:
+            continue
+        if dash_use_shown(column, cells[column]):
+            return row
+    return None
 
 
 def doom_leftovers(lines: list[str]) -> list[str]:
@@ -1960,6 +2076,10 @@ def watch(args: argparse.Namespace) -> int:
     pointer_box: tuple[int, int, int, int] | None = None
     # The panda scenario: the screen before panda ran, and its host side.
     panda_before = b""
+    # The dash scenario: the rows that showed use, and the host rperf.
+    dash_cpu_row: str | None = None
+    dash_net_row: str | None = None
+    rperf_server: subprocess.Popen | None = None
     renderer = None
     if args.panda is not None:
         renderer = FakeRenderer(args.panda)
@@ -2610,6 +2730,25 @@ def watch(args: argparse.Namespace) -> int:
                 if terminal_ready(lines):
                     save(shots, "dash-terminal", shot, text)
                     print("DASH TERMINAL")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(DASH_BUSY)))
+                    phase = "dash-busy"
+                time.sleep(0.1)
+                continue
+            if phase == "dash-busy":
+                # The busy process has started before dash does; with
+                # --dash-net, rperf sends to the host through dash's life.
+                if any(line.startswith(DASH_BUSY_STARTED) for line in lines):
+                    save(shots, "dash-busy", shot, text)
+                    print(f"DASH BUSY {DASH_BUSY}")
+                    if args.dash_net is not None:
+                        started = rperf_host_server(args.dash_net)
+                        if started is None:
+                            why = f"the host rperf {args.dash_net} did not listen"
+                            break
+                        rperf_server, port = started
+                        sender = f"rperf -c 10.0.2.2 -p {port} -t {DASH_NET_SECONDS} &"
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(sender)))
+                        print(f"DASH SENDING {sender}")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(DASH))
                     phase_at = 0.0
                     phase = "dash-table"
@@ -2618,7 +2757,9 @@ def watch(args: argparse.Namespace) -> int:
             if phase == "dash-table":
                 # Each refresh clears the screen and draws it again, so only
                 # a settled frame is judged, and the table must hold for
-                # DASH_HOLD_S of refreshes.
+                # DASH_HOLD_S of refreshes. Within DASH_USAGE_WAIT_S the
+                # busy process must show CPU (and, with --dash-net, rperf
+                # NET): dash's first frame has no rates.
                 verdict = dash_table_verdict(lines) if settled else None
                 if verdict is not None:
                     ok, what = verdict
@@ -2626,10 +2767,30 @@ def watch(args: argparse.Namespace) -> int:
                         save(shots, "dash-table", shot, text)
                         why = f"dash's process table: {what}"
                         break
+                    if dash_cpu_row is None:
+                        dash_cpu_row = dash_usage_row(lines, DASH_BUSY_COMMAND, "CPU")
+                        if dash_cpu_row is not None:
+                            save(shots, "dash-cpu", shot, text)
+                            print(f"DASH CPU {dash_cpu_row.strip()}")
+                    if args.dash_net is not None and dash_net_row is None:
+                        dash_net_row = dash_usage_row(lines, DASH_NET_COMMAND, "NET GB/s")
+                        if dash_net_row is not None:
+                            save(shots, "dash-net", shot, text)
+                            print(f"DASH NET {dash_net_row.strip()}")
+                    used = dash_cpu_row is not None and (
+                        args.dash_net is None or dash_net_row is not None)
                     if phase_at == 0.0:
                         save(shots, "dash-first", shot, text)
                         phase_at = time.monotonic()
-                    elif time.monotonic() - phase_at >= DASH_HOLD_S:
+                    elif not used and time.monotonic() - phase_at >= DASH_USAGE_WAIT_S:
+                        save(shots, "dash-table", shot, text)
+                        missing = (f"no {DASH_BUSY_COMMAND} row showed CPU above 0%"
+                                   if dash_cpu_row is None else
+                                   f"no {DASH_NET_COMMAND} row showed NET above 0.00")
+                        why = (f"dash's process table: {missing} within "
+                               f"{DASH_USAGE_WAIT_S:.0f} s: {dash_table(lines)}")
+                        break
+                    elif used and time.monotonic() - phase_at >= DASH_HOLD_S:
                         save(shots, "dash-table", shot, text)
                         print(f"DASH TABLE {what}")
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(DASH_QUIT))
@@ -3160,6 +3321,9 @@ def watch(args: argparse.Namespace) -> int:
         timeline.enter("stop")
         if renderer is not None:
             renderer.stopping.set()
+        if rperf_server is not None:
+            rperf_server.kill()
+            rperf_server.wait()
         qemu.kill()
         try:
             qemu.wait(timeout=5)
@@ -3200,7 +3364,15 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="the monitor scenario: dash from the terminal draws its process "
              "table with every command readable at the COMMAND column across "
-             "refreshes, and q returns to the prompt",
+             "refreshes, /test/spin started first shows CPU above 0%%, and q "
+             "returns to the prompt",
+    )
+    w.add_argument(
+        "--dash-net",
+        metavar="HOST_RPERF",
+        help="with --dash: run HOST_RPERF -s on the host, start the guest's "
+             "rperf sending to it before dash, and require rperf's NET cell "
+             "above 0.00 (opt-in: see DASH_NET_SECONDS)",
     )
     w.add_argument(
         "--panda",

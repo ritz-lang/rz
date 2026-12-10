@@ -315,6 +315,77 @@ pub fn vmm_pcid_synced(cpu: i32, pcid: u32)
     if pcid_ok(pcid) and pc_seen != 0 as *u8
         pc_seen_put(vmm_cpu_of(cpu), pcid, pcid_gen[pcid])
 
+# ============================================================================
+# Resident pages
+# ============================================================================
+#
+# How many frames each tracked address space owns, for
+# /sys/proc/<pid>/mem_bytes. vmm_map_page, vmm_fault_in and
+# vmm_clear_leaf_in (and the unmaps built on them) keep the count of the
+# space they edit, so it is right whichever process is current: spawn maps
+# a child's pages while its parent runs. A frame is the space's own when its
+# leaf is in the lower half and is neither MMIO (PTE_DEVICE) nor shared
+# (PTE_SHM), the same test vmm_free_user_pt frees by. A slot is claimed by
+# compare-and-swap and never moves while tracked, so a count is added to
+# without a lock; an untracked space (the kernel's, a boot test's) counts
+# nothing.
+
+# The PML4 entries of the lower, user half.
+const USER_PML4_ENTRIES: u64 = 256
+
+var resident_pml4: [PCID_LIVE_MAX]u64
+var resident_pages: [PCID_LIVE_MAX]i64
+
+fn resident_slot(pml4: u64) -> Option<i32>
+    if pml4 == 0
+        return None
+    for i in 0..PCID_LIVE_MAX
+        if atomic_load(@resident_pml4[i]) == pml4
+            return Some(i)
+    None
+
+# Count `pml4`'s own frames from 0 from now on. False when every slot is
+# taken. Called before anything maps into `pml4`, so the reset after the
+# claim races no count.
+pub fn vmm_resident_track(pml4: u64) -> bool
+    if pml4 == 0
+        return false
+    for i in 0..PCID_LIVE_MAX
+        if atomic_cmpxchg(@resident_pml4[i], 0, pml4) == 0
+            atomic_store(@resident_pages[i], 0)
+            return true
+    false
+
+# Stop counting `pml4`'s frames and give its slot back (vmm_free_pml4).
+pub fn vmm_resident_untrack(pml4: u64)
+    match resident_slot(pml4)
+        Some(i) =>
+            atomic_store(@resident_pages[i], 0)
+            atomic_store(@resident_pml4[i], 0)
+        None => pass
+
+# The frames tracked space `pml4` owns, or None when it is not tracked. A
+# count below 0 (a clear of a space untracked and tracked again while it
+# ran) is no count, not 2^64 pages.
+pub fn vmm_resident_pages(pml4: u64) -> Option<u64>
+    match resident_slot(pml4)
+        Some(i) =>
+            let n: i64 = atomic_load(@resident_pages[i])
+            if n < 0 then None else Some(n as u64)
+        None => None
+
+fn owned_leaf(vaddr: u64, leaf: u64) -> bool
+    let user_half = vmm_pml4_index(vaddr) < USER_PML4_ENTRIES
+    user_half and (leaf & PTE_PRESENT) != 0 and (leaf & (PTE_DEVICE | PTE_SHM)) == 0
+
+# `pml4`'s count, moved by `delta` frames when `leaf` at `vaddr` is its own.
+fn resident_move(pml4: u64, vaddr: u64, leaf: u64, delta: i64)
+    if not owned_leaf(vaddr, leaf)
+        return
+    match resident_slot(pml4)
+        Some(i) => atomic_fetch_add(@resident_pages[i], delta)
+        None => pass
+
 # A CPU index that indexes the per-CPU arrays.
 fn vmm_cpu_of(cpu: i32) -> i32
     if cpu < 0 or cpu >= VMM_MAX_CPUS
@@ -859,7 +930,10 @@ pub fn vmm_map_page(vaddr: u64, paddr: u64, flags: u64) -> i32
 
     # Set the final page table entry
     let old_leaf: u64 = vmm_get_entry(pt_phys, pti)
-    vmm_set_entry(pt_phys, pti, paddr | flags | PTE_PRESENT)
+    let new_leaf: u64 = paddr | flags | PTE_PRESENT
+    vmm_set_entry(pt_phys, pti, new_leaf)
+    resident_move(vmm_pml4_phys(), vaddr, old_leaf, -1)
+    resident_move(vmm_pml4_phys(), vaddr, new_leaf, 1)
 
     # x86 caches no not-present translation, so a new leaf needs no flush
     # (SMP_USER.md §3 "Mapping needs no message"). Replacing a present one,
@@ -889,6 +963,7 @@ pub fn vmm_unmap_page(vaddr: u64) -> u64
         return 0
 
     vmm_set_entry(pt_phys, pti, 0)
+    resident_move(vmm_pml4_phys(), vaddr, pt_entry, -1)
     vmm_pcid_changed(vmm_pcid_of(vmm_pml4_phys()))
     vmm_flush_tlb(vaddr)
     return pt_entry & PTE_ADDR_MASK
@@ -974,6 +1049,7 @@ pub fn vmm_fault_in(vaddr: u64) -> Result<u64, DemandError>
     let mapped: u64 = frame | (reserved & ~PTE_DEMAND) | PTE_PRESENT
     let seen: u64 = atomic_cmpxchg(leaf, reserved, mapped)
     if seen == reserved
+        resident_move(vmm_pml4_phys(), vaddr, mapped, 1)
         return Ok(frame)
     pmm_free_page(frame)
     if (seen & PTE_PRESENT) != 0
@@ -1361,6 +1437,7 @@ pub fn vmm_create_user_pml4() -> u64
     # AP (#4881), and the live table is only written on this side.
     if g_pcid_enabled
         vmm_pcid_assign(new_pml4)
+    vmm_resident_track(new_pml4)
     return new_pml4
 
 # True if any PML4 entry below the kernel half (index 256) is present.
@@ -1478,6 +1555,7 @@ pub fn vmm_clear_leaf_in(pml4: u64, vaddr: u64) -> u64
     if (pt_entry & PTE_PRESENT) == 0
         return 0
     vmm_set_entry(pt, vmm_pt_index(vaddr), 0)
+    resident_move(pml4, vaddr, pt_entry, -1)
     vmm_pcid_changed(vmm_pcid_of(pml4))
     pt_entry & PTE_ADDR_MASK
 
@@ -1655,6 +1733,7 @@ pub fn vmm_free_pml4(pml4: u64)
     # Retire the space's PCID before its frames can be reused: entries still
     # tagged with it are made stale for every CPU.
     vmm_pcid_release(pml4)
+    vmm_resident_untrack(pml4)
     # First free all user pages
     vmm_free_user_pages(pml4)
 

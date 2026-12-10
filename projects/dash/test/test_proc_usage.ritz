@@ -1,0 +1,156 @@
+# test/test_proc_usage.ritz - per-process rates between two reads, and their cells.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.proc_usage
+
+# One second, two CPUs.
+const SECOND_TWO_CPUS: Interval = Interval { ms: 1000, cpus: 2 }
+
+# A process whose every counter reads `n`.
+fn all_at(pid: i64, n: i64) -> ProcCounters
+    ProcCounters {
+        pid: pid,
+        cpu_ns: Some(n),
+        mem_bytes: Some(n),
+        io_read: Some(n),
+        io_write: Some(n),
+        net_rx: Some(n),
+        net_tx: Some(n),
+    }
+
+fn one(c: ProcCounters) -> Vec<ProcCounters>
+    var v: Vec<ProcCounters> = vec_new<ProcCounters>()
+    v.push(c)
+    v
+
+fn is(got: Option<i64>, want: i64) -> bool
+    match got
+        Some(n) => n == want
+        None => false
+
+fn cell_is(got: String, want: StrView) -> bool
+    got.as_view().eq(want)
+
+# A counter file is a decimal, possibly ending in a newline; anything else
+# is no reading.
+[[test]]
+fn test_counter_value_reads_a_decimal_or_nothing() -> i32
+    assert is(counter_value("123\n"), 123), "a decimal and its newline"
+    assert is(counter_value("0"), 0), "zero"
+    assert counter_value("").is_none(), "an empty file"
+    assert counter_value("abc\n").is_none(), "not a number"
+    assert counter_value("-5\n").is_none(), "a counter is never negative"
+    assert counter_value("99999999999999999999\n").is_none(), "past i64"
+    0
+
+# The first frame has no earlier read: every rate is '-', memory is not a rate.
+[[test]]
+fn test_first_frame_has_no_rates() -> i32
+    let none: Vec<ProcCounters> = vec_new<ProcCounters>()
+    let u = usage_since(@none, @all_at(7, 5000000000), SECOND_TWO_CPUS)
+    assert u.cpu_milli.is_none(), "cpu"
+    assert u.io_read_rate.is_none(), "io read"
+    assert u.io_write_rate.is_none(), "io write"
+    assert u.net_rx_rate.is_none(), "net rx"
+    assert u.net_tx_rate.is_none(), "net tx"
+    assert is(u.mem_bytes, 5000000000), "memory is the reading itself"
+    assert cell_is(percent_cell(u.cpu_milli), "-"), "cpu cell"
+    assert cell_is(pair_cell(u.io_read_rate, u.io_write_rate), "-"), "io cell"
+    assert cell_is(gb_cell(u.mem_bytes), "5.00"), "mem cell"
+    0
+
+# CPU is the process's ns over the wall time of every CPU: one CPU busy all
+# second on a two-CPU machine is 50%.
+[[test]]
+fn test_cpu_is_share_of_all_cpus_over_the_interval() -> i32
+    let prev = one(all_at(7, 0))
+    var now = all_at(7, 0)
+    now.cpu_ns = Some(1000000000)
+    assert is(usage_since(@prev, @now, SECOND_TWO_CPUS).cpu_milli, 500), "one of two cpus"
+    now.cpu_ns = Some(2000000000)
+    assert is(usage_since(@prev, @now, SECOND_TWO_CPUS).cpu_milli, 1000), "both cpus"
+    now.cpu_ns = Some(30000000)
+    let quarter_sec = Interval { ms: 250, cpus: 1 }
+    assert is(usage_since(@prev, @now, quarter_sec).cpu_milli, 120), "30ms of 250ms"
+    assert usage_since(@prev, @now, Interval { ms: 0, cpus: 2 }).cpu_milli.is_none(), "no time"
+    assert usage_since(@prev, @now, Interval { ms: 1000, cpus: 0 }).cpu_milli.is_none(), "no cpus"
+    0
+
+# Byte rates are the delta per second, matched by pid; another pid's read
+# is not this process's earlier read.
+[[test]]
+fn test_rates_are_deltas_per_second_by_pid() -> i32
+    var prev = one(all_at(7, 1000))
+    prev.push(all_at(8, 0))
+    var now = all_at(7, 1000)
+    now.io_read = Some(1000 + 3000000000)
+    now.io_write = Some(1000 + 500)
+    now.net_rx = Some(1000 + 1500000000)
+    now.net_tx = Some(1000)
+    let half = Interval { ms: 500, cpus: 1 }
+    let u = usage_since(@prev, @now, half)
+    assert is(u.io_read_rate, 6000000000), "3 GB in half a second"
+    assert is(u.io_write_rate, 1000), "500 B in half a second"
+    assert is(u.net_rx_rate, 3000000000), "net rx"
+    assert is(u.net_tx_rate, 0), "no traffic is 0, not '-'"
+    let stranger = all_at(9, 0)
+    assert usage_since(@prev, @stranger, half).io_read_rate.is_none(), "a new pid has no rate"
+    0
+
+# A counter that went backwards wrapped or belongs to a reused pid: no rate.
+# A counter that cannot be read has no rate either.
+[[test]]
+fn test_counter_that_went_back_or_is_missing_has_no_rate() -> i32
+    let prev = one(all_at(7, 5000))
+    var now = all_at(7, 6000)
+    now.cpu_ns = Some(10)
+    now.io_write = Some(4999)
+    now.net_rx = None
+    let u = usage_since(@prev, @now, SECOND_TWO_CPUS)
+    assert u.cpu_milli.is_none(), "cpu went back"
+    assert u.io_write_rate.is_none(), "io write went back"
+    assert is(u.io_read_rate, 1000), "io read still moved"
+    assert u.net_rx_rate.is_none(), "unreadable"
+    assert is(u.net_tx_rate, 1000), "tx still moved"
+    assert cell_is(pair_cell(u.io_read_rate, u.io_write_rate), "<.01/-"), "the half that moved"
+    assert cell_is(pair_cell(u.net_rx_rate, u.net_tx_rate), "-/<.01"), "the half that moved"
+    0
+
+# CPU is a whole percent, rounded; past 100% shows 100%.
+[[test]]
+fn test_percent_cell_is_whole_percent() -> i32
+    assert cell_is(percent_cell(Some(0)), "0%"), "idle"
+    assert cell_is(percent_cell(Some(4)), "0%"), "under half a percent"
+    assert cell_is(percent_cell(Some(25)), "3%"), "2.5 rounds up"
+    assert cell_is(percent_cell(Some(500)), "50%"), "half"
+    assert cell_is(percent_cell(Some(1000)), "100%"), "full"
+    assert cell_is(percent_cell(Some(4000)), "100%"), "clamped"
+    assert cell_is(percent_cell(None), "-"), "no reading"
+    0
+
+# GB (10^9 bytes) in at most four characters: two decimals under 10, one
+# under 100, none above, and 9999 at most. Rounded down, except that a
+# non-zero amount under a hundredth is "<.01", not nothing.
+[[test]]
+fn test_gb_cell_fits_four_characters() -> i32
+    assert cell_is(gb_cell(Some(0)), "0.00"), "nothing"
+    assert cell_is(gb_cell(Some(9999999)), "<.01"), "something, under a hundredth"
+    assert cell_is(gb_cell(Some(1)), "<.01"), "one byte is not nothing"
+    assert cell_is(gb_cell(Some(120000000)), "0.12"), "0.12 GB"
+    assert cell_is(gb_cell(Some(1500000000)), "1.50"), "1.5 GB"
+    assert cell_is(gb_cell(Some(9999999999)), "9.99"), "just under 10"
+    assert cell_is(gb_cell(Some(12345678901)), "12.3"), "one decimal"
+    assert cell_is(gb_cell(Some(123456789012)), "123"), "no decimals"
+    assert cell_is(gb_cell(Some(9223372036854775807)), "9999"), "the most it shows"
+    assert cell_is(gb_cell(None), "-"), "no reading"
+    0
+
+# I/O and NET are two rates split by a slash; '-' alone when neither moved.
+[[test]]
+fn test_pair_cell_is_two_rates() -> i32
+    assert cell_is(pair_cell(Some(1500000000), Some(20000000)), "1.50/0.02"), "read/write"
+    assert cell_is(pair_cell(None, None), "-"), "neither"
+    0
