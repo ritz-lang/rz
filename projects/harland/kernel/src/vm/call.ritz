@@ -5,6 +5,9 @@ import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
 import ritzlib.strview { StrView }
 
+import arch.x86_64.apic { lapic_watchdog_arm, lapic_watchdog_stop }
+import arch.x86_64.exceptions { irq_vector_count }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import cap.table { CapTable, cap_table_get, cap_table_lookup, cap_table_insert }
 import cap.types {
     CapEntry, CapHandle, CAP_TYPE_VM, CAP_TYPE_VCPU,
@@ -12,6 +15,7 @@ import cap.types {
     CAP_RIGHT_EXECUTE, CAP_RIGHT_READ, CAP_RIGHT_SEND,
     cap_handle_unpack, cap_handle_pack, cap_handle_is_valid, cap_has_right,
 }
+import io { enable_interrupts, disable_interrupts, interrupts_enabled, cpu_pause }
 import klog { klog, klog_dec }
 import mm.pmm { pmm_alloc_page, pmm_free_page }
 import mm.vmm {
@@ -34,6 +38,16 @@ const GUEST_LEN: u64 = 4096
 
 # CREATE makes a vCPU, WRITE maps, DELETE destroys.
 const VM_RIGHTS: u32 = CAP_RIGHT_CREATE | CAP_RIGHT_WRITE | CAP_RIGHT_DELETE
+
+# The LAPIC timer's two vectors: the scheduler tick, and the watchdog's
+# one-shot before the tick runs (arch/x86_64/apic.ritz).
+const TICK_VECTOR: u64 = 32
+const WATCHDOG_VECTOR: u64 = 96
+
+# The probe's one-shot, in bus clock / 16 ticks (~1 ms at QEMU's 1 GHz), and
+# how long it may take to arrive: generous, for TCG on a loaded host.
+const IRQ_PROBE_TICKS: u32 = 0x10000
+const IRQ_PROBE_US: u64 = 1000000
 
 # EXECUTE runs, READ reads and sets registers, SEND injects.
 const VCPU_RIGHTS: u32 = CAP_RIGHT_EXECUTE | CAP_RIGHT_READ | CAP_RIGHT_SEND
@@ -139,9 +153,30 @@ fn vm_fail(why: StrView, code: i64) -> bool
     klog("\n")
     false
 
+fn timer_irqs() -> u64
+    irq_vector_count(TICK_VECTOR) + irq_vector_count(WATCHDOG_VECTOR)
+
+# Whether this CPU still takes an interrupt: a LAPIC timer interrupt arrives
+# within IRQ_PROBE_US with IF=1. A #VMEXIT clears GIF, and while GIF is clear
+# no interrupt is delivered whatever IF says. Spins rather than halts, so a
+# CPU that takes none still returns. Leaves IF as it found it.
+fn interrupts_reach_cpu() -> bool
+    let was_on: bool = interrupts_enabled()
+    let before: u64 = timer_irqs()
+    let until: u64 = deadline_after_us(IRQ_PROBE_US)
+    lapic_watchdog_arm(IRQ_PROBE_TICKS)
+    enable_interrupts()
+    while timer_irqs() == before and not deadline_passed(until)
+        cpu_pause()
+    disable_interrupts()
+    lapic_watchdog_stop()
+    if was_on
+        enable_interrupts()
+    timer_irqs() != before
+
 # The boot guest: a write, a timer, a halt, then a hypercall the owner may
 # not make, then a run at an unmapped guest address. The owner is still
-# here after that last run ends the VM.
+# here after that last run ends the VM, and its CPU still takes interrupts.
 pub fn vm_boot_test() -> bool
     if not vm_svm_present()
         return false
@@ -197,5 +232,7 @@ pub fn vm_boot_test() -> bool
     pmm_free_page(page)
     if fault != (Errno.Fault as i64)
         return vm_fail("unmapped", fault)
+    if not interrupts_reach_cpu()
+        return vm_fail("no interrupt after a guest run", 0)
     klog("[vm] owner survived\n")
     true
