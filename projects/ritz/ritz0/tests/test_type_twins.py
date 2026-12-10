@@ -312,6 +312,49 @@ def a_payload_of_another_type_is_refused_at_its_argument(compiler, tmp_path):
 
 
 @_row
+def an_integer_local_is_refused_in_an_enum_slot(compiler, tmp_path):
+    """No integer converts to an enum: an `i64` local given to an `Errno`
+    `let`, an `Option<i32>` one, an assignment, or a free, method or static
+    call's `Errno` parameter is refused at the value, as a payload is. ritz1
+    stored the i64 as the enum, IR llc rejects. An enum local in the same
+    slots runs."""
+    head = ("import ritzlib.errno\n\n"
+            "struct K\n    n: i32\n\n"
+            "impl K\n"
+            "    fn put(self: @K, e: Errno) -> i32\n        0\n"
+            "    fn mk(e: Errno) -> i32\n        0\n\n"
+            "fn take(e: Errno) -> i32\n    0\n\n"
+            "fn main() -> i32\n"
+            "    let k: K = K { n: 1 }\n")
+    cases = {
+        "let": ("    let x: i64 = 5\n    let y: Errno = x\n    0\n",
+                "`y` is declared `Errno` but its initialiser has type `i64`"),
+        "let_generic": ("    let x: i32 = 5\n    let o: Option<i32> = x\n    0\n",
+                        "but its initialiser has type `i32`"),
+        "assign": ("    let x: u8 = 5\n    var y: Errno = Errno.Inval\n    y = x\n    0\n",
+                   "cannot assign to `y`: cannot store "),
+        "call": ("    let x: i64 = 5\n    take(x)\n",
+                 "argument 1 of `take` has the wrong type"),
+        "method": ("    let x: i64 = 5\n    k.put(x)\n",
+                   "argument 2 of `put` has the wrong type"),
+        "static": ("    let x: i64 = 5\n    K.mk(x)\n",
+                   "argument 1 of `mk` has the wrong type"),
+    }
+    for name, (body, text) in cases.items():
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        _refused(compiler, case_dir, {"t": head + body}, "t", text)
+    fits = ("    let x: Errno = Errno.Inval\n"
+            "    let y: Errno = x\n"
+            "    var z: Errno = Errno.Io\n"
+            "    z = y\n"
+            "    take(x) + k.put(y) + K.mk(z)\n")
+    fits_dir = tmp_path / "fits"
+    fits_dir.mkdir()
+    assert _run(compiler, fits_dir, {"t": head + fits}) == 0
+
+
+@_row
 def a_carrier_slot_takes_none_beside_a_hidden_twin(compiler, tmp_path):
     """t's own DbKind and a FileKind t doesn't see both declare `None` and
     `Some(i64)`: t's bare `None` / `Some(7)` are DbKind's where no slot
