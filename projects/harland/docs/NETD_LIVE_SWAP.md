@@ -1,0 +1,167 @@
+# Swapping netd without dropping a connection
+
+The goal: replace the running netd with a new build while an SSH session and
+an `rperf` stream are open, and neither notices. Status: design, Indium
+Hardening epic (#6177). It extends [SUPERVISOR.md](SUPERVISOR.md) §7 (the swap
+protocol), which today says netd "drops state, `stop-start`" (§8) and is
+kernel-managed until a device-assign capability exists (S-D5, §4.3).
+
+## 1. Today (main `684cdef2e`)
+
+- **All connection state is netd's private memory:** the TCP table
+  (`netstack/src/tcp/table.ritz`, 32 slots), send buffers (a global in
+  `tcp/conn.ritz`), the hold and pending buffers (`netsvc.ritz:526-546`),
+  the neighbour caches and the DHCP lease.
+- **The kernel starts and restarts netd** (`kernel/src/net/ring1.ritz`).
+  It allows three restarts per boot, and each new netd starts with empty state
+  and resets the NIC.
+- **App exchanges die with netd.** The kernel retires every exchange, and a new
+  netd does not resume them (RING2_NET.md:600). libnet does not handle
+  `PEER_CLOSE` at all, so an app parked on a dead exchange hangs (X1).
+- **There is no SSH server.** `projects/ssh` is a client. The test is the
+  Harland `ssh` client logged in to a host sshd.
+
+## 2. The idea: serialize the running netd, deserialize it into the new one
+
+netd keeps its state in its own memory, exactly as today, so the steady state
+costs nothing. A swap **serializes** that state at the moment netd A freezes
+and **deserializes** it into netd B (IH-D4). The usual case is Aaron hacking
+on netd: build a candidate, rehearse it in a sandbox (section 4), and swap it
+in once it is trusted.
+
+```
+            svcd (holds: device cap, service name, the snapshot buffer)
+             │ hands over
+   netd A ───┼──► netd B
+     │ snapshot()   restore() │
+     └── state snapshot (TCBs, buffers, caches, leases, attachment map)
+     └── NIC: DMA domain, rings, MSI-X        (kept, never reset)
+     └── app exchanges (kernel SHM)            (kept, server end moved)
+```
+
+What survives a swap:
+
+| State | Carried by | Survives because |
+|---|---|---|
+| TCP/UDP endpoints, sequence numbers, windows, timers | the snapshot | B restores it |
+| Unacknowledged send and unread receive bytes | the snapshot | as above |
+| ARP/NDP caches, DHCP lease, SLAAC addresses, port allocations, bridge ports | the snapshot | as above |
+| App request and event rings, and their indices | kernel SHM per exchange | the kernel moves the server end from A to B |
+| NIC rings, DMA buffers, link state | the device's DMA domain | the device capability moves; B adopts it without a reset |
+
+### The snapshot format (ritzlib, W1)
+- A header (magic, format version, producer build) and a run of **tagged
+  records**, each field tagged too.
+- A reader skips record types and fields it does not know and defaults ones
+  that are missing, so a nearby older or newer netd reads the snapshot with no
+  migration code. A field marked *required* makes an older reader refuse the
+  snapshot by name, before anything is frozen (section 4).
+- Writing allocates nothing per record. Reading returns a `Result` with a named
+  error and has caps on record count and size. It is fuzzed.
+- **W2** gives netstack and netsvc `snapshot` and `restore`. `restore` checks
+  the invariants (sequence space, buffer bounds, no duplicate 4-tuple) and
+  refuses a snapshot that breaks one.
+
+## 3. The swap (W5)
+
+1. **Prepare:** svcd starts netd B in a fresh job from its manifest. B checks
+   that it can read the live snapshot's schema (section 4) and sends `Ready`.
+   It holds no device and serves nothing yet.
+2. **Freeze:** svcd sends `Freeze` to A. A finishes its current pass (at most
+   one RX batch of 64 frames), stops polling, serializes its state with its ring
+   indices and the time into svcd's buffer, and answers `Frozen`. A missing answer within 5 ms
+   aborts the swap, and A keeps running.
+3. **Hand over, in one kernel call:** the device capability, the snapshot
+   buffer, the server end of every app exchange, and the service name all move
+   from A to B together. If any part fails, nothing moves.
+4. **Activate:** B restores the snapshot, re-arms the NIC interrupt,
+   drains the RX frames that queued up during the freeze (256 buffers), catches
+   up timers that fell due, and resumes the apps' request rings at the
+   recorded indices.
+5. **Retire:** A is ended. svcd watches B for 30 s, and a crash in that
+   window rolls back (section 5).
+
+**The blackout runs from Freeze to Activate**, serialize and restore included.
+Snapshotting 32 connections with full buffers is a few MiB of copying, a few
+ms. The budget is under 20 ms on KVM,
+measured and logged by every swap. TCP peers see a short delay, far below the
+200 ms minimum RTO, so nothing is retransmitted unless the RX ring
+overflowed. If it did, TCP recovers through normal retransmission. The SSH
+session sees a keystroke arrive a few ms late.
+
+### Kernel pieces
+- **DEVICE capability with ASSIGN (W3):** move a quiesced device's MMIO, IRQ
+  and DMA domain between processes **without** a reset or a DMA quarantine.
+  This retires S-D5: netd moves under svcd like every other service.
+  S-D5's reset check and DMA quarantine still guard a device given to a
+  *new* owner. A live swap is different: A froze the device, and the DMA domain
+  passes to B unchanged, so in-flight DMA can only land in memory B now
+  owns. The kernel checks that A answered `Frozen` and that the domain moves
+  whole. Without both, it falls back to reset and quarantine.
+- **Exchange handover (W4):** the server end of each netd exchange moves
+  with the service name, in the same atomic step as `ServiceHandover`
+  (SUPERVISOR.md S-D2). Apps get no `PEER_CLOSE`, and their parked waits stay valid.
+
+## 4. Rehearsal and compatibility (W8, W6)
+
+**Rehearse before swapping (W8).** `svc rehearse netd --binary <path>` runs the
+candidate in a sandbox job with no device. Its uplink is a port on the live
+netd's `lx0` bridge (OCI.md section 5), so it has its own MAC and address and
+reaches the real network through the live netd. Test apps attach to the
+candidate and run rperf and a TCP echo through it. `--state` hands it a copy of
+the live snapshot: the candidate restores it in a dry run (every record
+validated, nothing sent) and reports what it would adopt. `svc swap` refuses a
+binary that has not passed a rehearsal unless `--skip-rehearsal` is given.
+
+**No migration chain (W6).** Compatibility comes from the tagged records: a new
+field is optional with a default, and becomes required only when a reader
+without it would be wrong. Before Freeze, svcd asks B whether it can read the
+live snapshot's schema and refuses the swap if it cannot, naming the field;
+`--stop-start` then restarts netd and drops connections. Rolling back is just a
+swap to the old binary, checked the same way. A host test pins it: v1 → v2 (a
+field added) → v1 with a TCP stream open.
+
+## 5. Crashes (W7)
+
+There is no shared state for a successor to adopt after a crash, so a crash
+drops connections: svcd restarts netd clean with backoff, the NIC is reset and
+quarantined as for any new owner, and apps get `PEER_CLOSE` and reconnect
+(X1). This replaces the kernel's "three restarts, then the stack is gone"
+budget for netd. A periodic checkpoint a successor could restore is possible
+later and not planned.
+
+## 6. Testing on the host first
+
+netstack is a Sans-IO library, so the handover can be proved without QEMU:
+two stack instances on a simulated wire. A carries half of a 16 MiB TCP
+transfer, snapshots, B restores the snapshot and finishes it. The test checks that the
+bytes are exact and that no segment was retransmitted (W2).
+
+## 7. Building netd inside Indium
+
+`rz build` already runs in the guest (the self-built ritz1 matches the host's,
+#5781). The path from a build in the guest to a live swap:
+1. **N1:** in a boot test, `rz build harland/system --bin netd` runs inside Indium,
+   and the result matches the host's build by hash.
+2. **N2:** `svc restart netd --binary <path>` restarts netd stop-start with that
+   binary, after W3. It needs svcd (#6011), and the dev build is signed with
+   the insecure local dev root (#6034, SUPERVISOR.md S-D6). Connections
+   drop and apps reconnect (X1).
+3. **N3:** `svc rehearse netd --binary <path>` (W8), then
+   `svc swap netd --binary <path>` does a live swap. In the boot test,
+   an Indium terminal edits netd, builds it, swaps it, and the SSH session
+   stays up.
+
+## 8. Decisions
+
+| # | Question | Decision |
+|---|---|---|
+| IH-D4 | How state reaches the new netd | **decided:** serialize the running netd, deserialize into the new one; tagged records, no migration chain; rehearse in a sandbox first |
+
+## 9. Done when
+
+In a QEMU boot test under KVM: `ssh` from Harland to the host's sshd runs
+`while true; do date; sleep 0.1; done`, and `rperf` streams 1 GiB. netd is
+swapped three times, the third time from a build made inside the guest. The
+SSH output has no gap longer than the logged blackout, `rperf` completes
+byte-exact, and no connection resets.

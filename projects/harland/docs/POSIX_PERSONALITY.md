@@ -46,7 +46,7 @@ a project with them (stage L8).
 - **The lx host process** is a small native program. It creates the VM,
   loads lxk and the first Linux binary into guest memory, and runs the
   vCPUs. It holds the island's capabilities.
-- **One island per session** (proposed, PX-D5). Every Linux process of a
+- **One island per session** (PX-D5). Every Linux process of a
   login runs inside one lxk, so pipes, `fork`, `ps` and job control between
   Linux processes stay inside the VM. A native shell that starts a Linux
   binary asks the session's island to `execve` it.
@@ -493,11 +493,12 @@ That's a large, real-world conformance suite we already have.
 The A and H tracks can start now and don't depend on the hypervisor.
 V0 can also start now.
 
-## 7. Open questions
+## 7. Decisions
 
-PX-D6 is decided: the native ABI module is `ritzlib.harland.abi`.
+All four were decided as proposed (Aaron, 2026-12-10). PX-D6 put the
+native ABI module in `ritzlib.harland.abi`.
 
-| # | Question | Proposed |
+| # | Question | Decision |
 |---|---|---|
 | PX-D5 | One lx island per session, or one per launch? | Per session: Linux processes share pipes, `/tmp` and job control. A separate island stays possible for a sandboxed launch. |
 | PX-D7 | Names | `lx` for the personality and the host program, `lxk` for the guest kernel |

@@ -250,6 +250,9 @@ reset and the DMA quarantine before it hands a device over, so its safety
 checks stay where they are; only the choice of process moves. Until then,
 a netd update takes a reboot.
 
+The live swap that keeps netd's connections open, including the device
+handover without a reset, is [NETD_LIVE_SWAP.md](NETD_LIVE_SWAP.md).
+
 ## 5. Start, health and restart
 
 ### 5.1 The control channel
@@ -396,7 +399,7 @@ part of S3.
 |---|---|---|---|
 | authd | clean, `overlap` | accounts and wrapped keys (on disk); sessions (they hold their own jobs and keys); the `users` job (svcd holds it) | the job-to-account map: persisted in `/run/authd` (decided, S-D9, #6032), checked against INSPECT on `users` at start. Rate-limit counters: persisted beside it, or a swap resets a guesser's delay. Sessions' control channels: reconnect. An unlock typed during the gap waits for the reconnect |
 | resolvd | clean, `overlap` | `/etc/resolve.toml`, the lease's servers (re-read) | its cache, which refills |
-| netd | drops state, `stop-start`, kernel-managed today | the DHCP lease, if netd writes it to `/run/netd` | open TCP connections and sockets: clients see PEER_CLOSE and reconnect. Clean only once netd can hand its connection table to its successor, a later design |
+| netd | drops state, `stop-start`, kernel-managed today | the DHCP lease, if netd writes it to `/run/netd` | open TCP connections and sockets: clients see PEER_CLOSE and reconnect. Clean once netd serializes its state into its successor ([NETD_LIVE_SWAP.md](NETD_LIVE_SWAP.md)) |
 | prismd | drops state, `stop-start` | nothing on screen | every surface: Prism clients reconnect and redraw. **Decided: a restarted prismd starts with every session locked** (S-D8, #6031): it can't know which were unlocked, and fail-closed costs a password |
 | svcd | clean, by init | its state in `/run/svcd`, and every service (§3.2) | nothing: the new svcd adopts |
 | updated | clean, `overlap` | its downloads and progress, in its state dataset | an apply in flight is refused by the old one at `Drain` and retried |
