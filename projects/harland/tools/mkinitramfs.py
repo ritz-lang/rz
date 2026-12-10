@@ -9,6 +9,7 @@ Creates a TAR archive containing:
 - /etc/ssl/certs/ca-certificates.crt, /etc/ssl/cert.pem - the pinned CA
   bundle (AGAST #6082)
 - /usr/share/zoneinfo/* - the pinned IANA zone files, and /etc/localtime
+- /usr/share/fonts/JetBrainsMonoNL-Regular.ttf - the face prism rasterizes
 - each --layer: a prebuilt tar segment appended as is (the Indium image's
   src layer, projects/indium/tools/src_layer.py)
 """
@@ -32,6 +33,13 @@ ZONEINFO_DIR = Path(__file__).resolve().parent.parent / "zoneinfo"
 # has nothing to verify a server certificate against.
 CA_BUNDLE_PATH = (Path(__file__).resolve().parent.parent.parent
                    / "cryptosec" / "certs" / "ca-certificates.crt")
+
+# The terminal's face, which prism's session, terminal and unlock prompt
+# rasterize at run time (angelo's MonoFont; prism term/font.ritz
+# MONO_FONT_PATH), from angelo's copy (SIL OFL, angelo/fonts/OFL.txt).
+MONO_FONT_PATH = (Path(__file__).resolve().parent.parent.parent
+                  / "angelo" / "fonts" / "JetBrainsMonoNL-Regular.ttf")
+MONO_FONT_DEST = "/usr/share/fonts/JetBrainsMonoNL-Regular.ttf"
 
 
 def _reproducible(info: tarfile.TarInfo) -> tarfile.TarInfo:
@@ -290,6 +298,15 @@ Goliath filesystem initialized.
             elif ca_bundle is not None:
                 raise SystemExit(
                     f"mkinitramfs: --ca-bundle {ca_bundle}: not a file")
+
+            # The terminal face, readable by every user job.
+            if MONO_FONT_PATH.is_file():
+                print("  Adding /usr/share/fonts...")
+                _add_parent_dirs(tar, added, MONO_FONT_DEST)
+                arcname = "." + MONO_FONT_DEST
+                tar.add(str(MONO_FONT_PATH), arcname=arcname,
+                        filter=_reproducible_mode(0o644))
+                added.add(arcname)
 
             # Add user binaries
             init_installed = False
