@@ -186,9 +186,35 @@ def test_disk_image_is_the_newest_valid_slot():
         ("blank", (bytes(64 * copyout.SECTOR),)),
         ("bad magic", (b"X" + newest[1:copyout.SECTOR] + bytes(63 * copyout.SECTOR),)),
         ("version", (slot_header(1, 2, 5, version=1).ljust(4 * copyout.SECTOR, b"\0"),)),
+        ("version 4", (slot_header(1, 2, 5, version=4).ljust(4 * copyout.SECTOR, b"\0"),)),
         ("generation 0", (slot_header(0, 2, 5).ljust(4 * copyout.SECTOR, b"\0"),)),
         ("past the end", (one + bytes(copyout.SECTOR),)),
     ])
+
+
+def goliath_image(root: bytes, blobs: list[tuple[bytes, bytes]]) -> bytes:
+    """A goliath image: `root` and (id, data) blobs, as goliath.image writes it."""
+    out = [copyout.IMAGE_HEADER.pack(copyout.IMAGE_MAGIC, copyout.IMAGE_VERSION, len(blobs), root)]
+    for blob_id, data in blobs:
+        out += [copyout.BLOB_HEADER.pack(blob_id, len(data)), data]
+    return b"".join(out)
+
+
+def test_chain_image_merges_a_chain_under_its_last_root():
+    """A whole image then one of changes, the second on the sector after the
+    first's end: one image with every blob, under the second's root. One
+    image is itself; a chain cut short or padded past its end is refused."""
+    a, b, c = (bytes([n]) * 32 for n in (1, 2, 3))
+    first = goliath_image(a, [(a, b"root one"), (b, b"file")])
+    second = goliath_image(c, [(c, b"root two")])
+    pad = -len(first) % copyout.SECTOR
+    chain = first + bytes(pad) + second
+    assert copyout.chain_image(chain) == goliath_image(
+        c, [(a, b"root one"), (b, b"file"), (c, b"root two")])
+    assert copyout.chain_image(first) == first
+    for bad in (first[:-1], first + bytes(pad + 1), chain[:-1]):
+        with pytest.raises(copyout.CopyoutError):
+            copyout.chain_image(bad)
 
 
 def test_guest_report_needs_the_build_and_the_save():
@@ -208,23 +234,28 @@ def test_guest_report_needs_the_build_and_the_save():
 
 
 # A stand-in for the goliath CLI with the two commands the copy-out runs, on
-# a store that is one file: `ls PATH` prints "<blob> <size> <path>" or fails,
-# `get BLOB` writes the bytes.  Building the real CLI is a package build
-# (test_tools_no_package_builds.py); the boot step reads a real disk with it.
-STUB_MAGIC = b"STUBSTORE\n"
+# a store that is one goliath image whose root blob, in place of a
+# directory, is "<path>\n<file blob id, hex>": `ls PATH` prints
+# "<blob> <size> <path>" or fails, `get BLOB` writes the bytes. Building the
+# real CLI is a package build (test_tools_no_package_builds.py); the boot
+# step reads a real disk with it.
 STUB_GOLIATH = f"""#!{sys.executable}
-import hashlib, os, sys
+import os, struct, sys
 raw = open(os.environ["GOLIATH_STORE"], "rb").read()
-magic, _, rest = raw.partition(b"\\n")
-path, _, data = rest.partition(b"\\n")
-blob = hashlib.sha256(data).hexdigest()
-cmd, arg = sys.argv[1], sys.argv[2]
-if magic + b"\\n" != {STUB_MAGIC!r}:
+magic, version, count, root = struct.unpack_from("<8sII32s", raw, 0)
+if magic != b"GOLIATHS":
     sys.exit("goliath: not a store")
-if cmd == "ls" and arg.encode() == path:
-    print(blob, len(data), arg)
-elif cmd == "get" and arg == blob:
-    sys.stdout.buffer.write(data)
+blobs, off = {{}}, 48
+for _ in range(count):
+    blob_id, size = struct.unpack_from("<32sQ", raw, off)
+    blobs[blob_id.hex()] = raw[off + 40:off + 40 + size]
+    off += 40 + size
+path, _, blob = blobs[root.hex()].decode().partition("\\n")
+cmd, arg = sys.argv[1], sys.argv[2]
+if cmd == "ls" and arg == path and blob in blobs:
+    print(blob, len(blobs[blob]), arg)
+elif cmd == "get" and arg in blobs:
+    sys.stdout.buffer.write(blobs[arg])
 else:
     sys.exit(f"goliath: {{cmd}} {{arg}}: not found")
 """
@@ -238,11 +269,20 @@ def goliath(tmp_path_factory) -> str:
     return str(stub)
 
 
+def stub_tree(root: bytes, file_id: bytes, data: bytes) -> list[tuple[bytes, bytes]]:
+    """The stub CLI's tree: a root naming IMAGE_PATH = `data` at `file_id`."""
+    return [(root, copyout.IMAGE_PATH.encode() + b"\n" + file_id.hex().encode()),
+            (file_id, data)]
+
+
 @pytest.fixture(scope="module")
 def var_disk() -> bytes:
-    """A data disk whose image holds /ritz1.harland = ELF_BYTES."""
-    image = STUB_MAGIC + copyout.IMAGE_PATH.encode() + b"\n" + ELF_BYTES
-    return disk([(1, image)], sectors=copyout.HEADERS + len(image) // copyout.SECTOR + 1)
+    """A data disk whose chain holds /ritz1.harland = ELF_BYTES: a whole
+    image of an older file, then an image of the save that replaced it."""
+    old = goliath_image(b"\1" * 32, stub_tree(b"\1" * 32, b"\2" * 32, b"old elf"))
+    new = goliath_image(b"\3" * 32, stub_tree(b"\3" * 32, b"\4" * 32, ELF_BYTES))
+    chain = old + bytes(-len(old) % copyout.SECTOR) + new
+    return disk([(1, chain)], sectors=copyout.HEADERS + len(chain) // copyout.SECTOR + 1)
 
 
 @pytest.mark.integration
@@ -259,8 +299,8 @@ def test_copyout_accepts_only_the_guests_elf(var_disk, goliath):
     assert_rows(refuses, [
         ("size", (transcript(ELF_BYTES, size=len(ELF_BYTES) + 1), var_disk, "bytes, the guest's")),
         ("sha256", (transcript(ELF_BYTES, sha="0" * 64), var_disk, "sha256 .*, the guest's")),
-        ("not an image", (transcript(ELF_BYTES), disk([(1, b"not a goliath image")]),
-                          "not in the disk's image")),
+        ("not an image", (transcript(ELF_BYTES), disk([(1, b"not a goliath image" * 4)]),
+                          "no goliath image")),
     ])
 
 

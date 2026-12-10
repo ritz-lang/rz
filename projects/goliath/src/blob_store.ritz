@@ -18,6 +18,11 @@
 #
 # The store grows as needed: it starts with STORE_INITIAL_CAPACITY slots and
 # doubles when full.
+#
+# Each blob also knows whether it is on the disk the store was last saved to
+# or loaded from (DiskState), so a save (goliath.block_store) can write only
+# the blobs that are not. A save stages what it writes (stage) and settles
+# it once the disk has it, or hasn't (settle).
 
 import ritzlib.span { Span, span_empty, span_from_ptr }
 import ritzlib.memory { Allocator }
@@ -28,6 +33,17 @@ import goliath.blob_id { BlobId, blob_id_eq, blob_id_zero, blob_id_compute, blob
 pub const BLOB_MAX_SIZE: u64 = 1073741824
 
 const STORE_INITIAL_CAPACITY: i32 = 64
+
+# Where a blob stands with the disk the store is synced with
+pub enum DiskState
+    Unsaved     # not known to be on it
+    Writing     # in the save under way
+    Saved       # in the tree the disk loads
+
+# Which blobs a save writes
+pub enum SaveKind
+    Whole       # every blob: the disk's tree is written afresh
+    Changes     # only the blobs the disk does not hold
 
 # A stored blob. `refs` is 0 only for a slot that is not in use.
 struct BlobEntry
@@ -42,6 +58,7 @@ struct BlobEntry
     # initramfs image), so the store never frees them, and `id` names the
     # blob with a counter rather than the content's hash
     borrowed: bool
+    disk: DiskState
 
 pub struct MemoryBlobStore
     alloc: Allocator
@@ -57,6 +74,9 @@ pub struct MemoryBlobStore
     index_capacity: i32
     # The last counter handed to a borrowed blob's name
     borrowed_next: u64
+    # Which copy on disk the Saved blobs are in: a tag the saver chooses
+    # (goliath.block_store: the slot header naming it), 0 for none
+    synced: u64
 
 # Index cell values. Slots are >= 0.
 const INDEX_EMPTY: i32 = -1
@@ -192,6 +212,7 @@ fn entries_alloc(a: *Allocator, capacity: i32) -> *BlobEntry
         (*entry).bytes = span_empty<u8>()
         (*entry).holds_children = false
         (*entry).borrowed = false
+        (*entry).disk = DiskState.Unsaved
         i = i + 1
     entries
 
@@ -236,7 +257,8 @@ pub fn memory_store_new_in(alloc: Allocator) -> MemoryBlobStore
         total_size: 0,
         index: null,
         index_capacity: 0,
-        borrowed_next: 0
+        borrowed_next: 0,
+        synced: 0
     }
     let entries: *BlobEntry = entries_alloc(@store.alloc, STORE_INITIAL_CAPACITY)
     if entries != null
@@ -278,6 +300,7 @@ fn entry_free(store: *MemoryBlobStore, entry: *BlobEntry)
     (*entry).refs = 0
     (*entry).holds_children = false
     (*entry).borrowed = false
+    (*entry).disk = DiskState.Unsaved
 
 pub fn memory_store_exists(store: *MemoryBlobStore, id: *BlobId) -> bool
     store_find(store, id) != null
@@ -346,6 +369,7 @@ pub fn memory_store_put(store: *MemoryBlobStore, data: *u8, size: u64) -> BlobId
     (*slot).bytes = copy
     (*slot).refs = 1
     (*slot).holds_children = false
+    (*slot).disk = DiskState.Unsaved
     (*store).count = (*store).count + 1
     (*store).total_size = (*store).total_size + size
     index_insert(store, @(*slot).id, slot_index)
@@ -552,3 +576,43 @@ pub fn memory_store_slot_data(store: *MemoryBlobStore, slot: i32) -> *u8
 
 pub fn memory_store_slot_size(store: *MemoryBlobStore, slot: i32) -> u64
     (*((*store).entries + slot)).bytes.len as u64
+
+# ============================================================================
+# Disk state (goliath.block_store's saves)
+# ============================================================================
+
+impl MemoryBlobStore
+    # Mark Writing the blobs a save of `kind` writes: every stored blob, or
+    # those not Saved. How many.
+    pub fn stage(self: @&MemoryBlobStore, kind: SaveKind) -> i32
+        var staged: i32 = 0
+        for slot in 0..self.capacity
+            let entry: *BlobEntry = self.entries + slot
+            if entry.refs > 0
+                let take: bool = match kind
+                    Whole => true
+                    Changes => entry.disk != DiskState.Saved
+                entry.disk = if take then DiskState.Writing else DiskState.Saved
+                if take
+                    staged = staged + 1
+        staged
+
+    # Whether slot `slot`'s blob is in the save under way
+    pub fn slot_staged(self: @MemoryBlobStore, slot: i32) -> bool
+        let entry: *BlobEntry = self.entries + slot
+        entry.refs > 0 and entry.disk == DiskState.Writing
+
+    # The save under way is over. `landed`: the disk now loads the tree it
+    # wrote, named by `tag`, so the staged blobs are Saved; otherwise they
+    # are Unsaved, and the disk still loads what it did.
+    pub fn settle(self: @&MemoryBlobStore, landed: bool, tag: u64)
+        for slot in 0..self.capacity
+            let entry: *BlobEntry = self.entries + slot
+            if entry.disk == DiskState.Writing
+                entry.disk = if landed then DiskState.Saved else DiskState.Unsaved
+        if landed
+            self.synced = tag
+
+    # The tag of the disk copy the Saved blobs are in (settle), 0 for none
+    pub fn synced_tag(self: @MemoryBlobStore) -> u64
+        self.synced

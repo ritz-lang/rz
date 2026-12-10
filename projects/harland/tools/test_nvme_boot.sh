@@ -226,7 +226,7 @@ for idx in (0, 1):
         continue
     version, sector = struct.unpack_from("<II", sb, 8)
     lba, length = struct.unpack_from("<QQ", sb, 24)
-    if (version, sector) != (2, 512) or lba < 2 or length == 0:
+    if version not in (2, 3) or sector != 512 or lba < 2 or length == 0:
         print("header %d names a bad image (lba %d, len %d)" % (idx, lba, length)); sys.exit()
     if data[lba * 512:lba * 512 + 8] != b"GOLIATHS":
         print("header %d names an image at sector %d, which is not a goliath image" % (idx, lba)); sys.exit()
