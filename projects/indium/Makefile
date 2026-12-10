@@ -51,13 +51,15 @@ REPO_ROOT = $(abspath $(HARLAND_DIR)/../..)
 SRC_LAYER_DIR = $(BUILD_DIR)/src
 SRC_LAYER_TAR = $(SRC_LAYER_DIR)/src.tar
 DEVBOX_HOME = $(BUILD_DIR)/devbox-home
-# Steven's config, packed at /home/harland/.steven: the ritz skill tree and
-# the oauth account. The account is copied from the developer's nevelis.env
-# at image-build time and is never committed. Shell mode sees it; prism's
-# home-mount hides this path until the virtio disk hang is fixed.
+# Steven's config, packed at /home/harland/.steven: the ritz skill tree and,
+# when the developer has one, the oauth account. The account is copied from
+# STEVEN_ACCOUNT_SRC at image-build time and is never committed; a host
+# without that file (CI, a gate box) builds the image without an account.
+# Shell mode sees it; prism's home-mount hides this path until the virtio
+# disk hang is fixed.
 STEVEN_HOME = $(BUILD_DIR)/steven-home
 STEVEN_HOME_STAMP = $(BUILD_DIR)/steven-home.stamp
-STEVEN_ACCOUNT_SRC = $(HOME)/.config/rz/accounts/nevelis.env
+STEVEN_ACCOUNT_SRC ?= $(HOME)/.config/rz/accounts/nevelis.env
 RITZ_SKILL = $(REPO_ROOT)/.claude/skills/ritz
 RUNTIME_SHIM = $(HARLAND_DIR)/../ritz/runtime/ritz_start.harland.x86_64.o
 LINKER_PIE = ../ritz/runtime/harland/linker_pie.ld
@@ -442,19 +444,20 @@ $(INDIUM_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(IN
 		--test-dir $(INITRAMFS_TEST) $(DEVBOX_INITRAMFS) --output $@.new
 	@if cmp -s $@.new $@; then rm -f $@.new; echo "indium image unchanged: $@"; else mv -f $@.new $@; fi
 
-# Stage /home/harland/.steven. A missing account file fails here, naming the
-# path and never the token. The account is a prerequisite when it exists, so
-# a changed token restages; the recipe's test is the message when it does not.
-$(STEVEN_HOME_STAMP): $(wildcard $(RITZ_SKILL)/*.md) $(STEVEN_ACCOUNT_SRC)
-	@test -f "$(STEVEN_ACCOUNT_SRC)" || { \
-		echo "error: steven account file $(STEVEN_ACCOUNT_SRC) is missing" >&2; \
-		echo "error: the image needs that file's CLAUDE_CODE_OAUTH_TOKEN line" >&2; \
-		exit 1; }
+# Stage /home/harland/.steven. The account is a prerequisite only when it
+# exists, so a changed token restages; without it the image has no account
+# and steven asks for $$STEVEN_ACCOUNT at run time. The message names the
+# path, never the token.
+$(STEVEN_HOME_STAMP): $(wildcard $(RITZ_SKILL)/*.md) $(wildcard $(STEVEN_ACCOUNT_SRC))
 	rm -rf $(STEVEN_HOME)
 	mkdir -p $(STEVEN_HOME)/skills/ritz
 	cp $(RITZ_SKILL)/*.md $(STEVEN_HOME)/skills/ritz/
-	cp "$(STEVEN_ACCOUNT_SRC)" $(STEVEN_HOME)/account.env
-	chmod 600 $(STEVEN_HOME)/account.env
+	@if [ -f "$(STEVEN_ACCOUNT_SRC)" ]; then \
+		cp "$(STEVEN_ACCOUNT_SRC)" $(STEVEN_HOME)/account.env; \
+		chmod 600 $(STEVEN_HOME)/account.env; \
+	else \
+		echo "note: no steven account at $(STEVEN_ACCOUNT_SRC); the image has none"; \
+	fi
 	touch $@
 
 image: $(INDIUM_TAR)
