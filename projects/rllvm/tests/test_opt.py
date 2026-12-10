@@ -582,11 +582,13 @@ entry:
 
 def test_cse_reaches_a_block_the_first_dominates(rllvm_bin, tmp_path):
     """`3 * x` in `high` repeats `x * 3` in the entry, which dominates it.
-    `y * 5` in `low` and in `join` do not dominate one another: both stay."""
+    The two arms are pure, so they become one select in the entry. `y * 5`
+    from `low` then dominates the same multiply in `join`, and that one goes
+    too. Two multiplies remain: `x * 3` and `y * 5`."""
     got = optimize(rllvm_bin, tmp_path, "cse_dom", CSE_ACROSS)
     assert got["o2"]["stdout"] == printed(16 + 20 + 20 + 20)
     f2 = objdump(got["o2"]["obj"], "f")
-    assert f2.count("imul") == 3, f2
+    assert f2.count("imul") == 2, f2
 
 
 # `%z` is false, so `entry` stops reaching `join`; `mid` then merges into
