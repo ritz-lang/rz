@@ -38,6 +38,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import ci_local  # noqa: E402
+from case_table import assert_rows  # noqa: E402
 
 REPO = ci_local.REPO_ROOT
 SHELL_SCRIPT = "projects/harland/tools/test_shell_boot.sh"
@@ -534,13 +535,30 @@ def test_a_different_prompt_fails(tree):
     assert "FAIL: no rzsh prompt" in r.stdout
 
 
+# Answers a later check reads: cmdline_session takes the pid for its
+# `cat /sys/proc/<pid>/cmdline` from `sleep 5 &`'s job notice, so that cat is
+# checked only when the notice is right.
+FEEDS = ("sleep 5 &",)
+
+
 @pytest.mark.integration
-@pytest.mark.parametrize("cmd", list(REPLIES))
-def test_a_wrong_answer_fails(tree, cmd):
-    replies = dict(REPLIES, **{cmd: "nope\n"})
-    r = _run(tree, replies=replies)
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert f"FAIL: `{cmd}`" in r.stdout
+def test_a_wrong_answer_fails(tree):
+    """Every scripted command's answer is checked.  Two sessions, not one per
+    command: one gets every answer wrong but FEEDS, the other only FEEDS
+    wrong, and each command must be named FAIL in the session that got its
+    answer wrong.  It was a 42-row matrix, 42 boots and ~240 s; this is two
+    boots and one collected test (test_tools_budget.py's cap)."""
+    sessions = {}
+    for wrong in ([c for c in REPLIES if c not in FEEDS], list(FEEDS)):
+        r = _run(tree, replies=dict(REPLIES, **{c: "nope\n" for c in wrong}))
+        assert r.returncode == 1, r.stdout + r.stderr
+        sessions.update(dict.fromkeys(wrong, r.stdout))
+
+    def check(cmd):
+        fails = [ln for ln in sessions[cmd].splitlines() if ln.startswith("FAIL")]
+        assert f"FAIL: `{cmd}`" in sessions[cmd], f"not named among {fails}"
+
+    assert_rows(check, [(cmd, (cmd,)) for cmd in REPLIES])
 
 
 @pytest.mark.integration
