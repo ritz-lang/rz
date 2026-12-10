@@ -1,0 +1,113 @@
+# Flatten the recorded alpine and nginx layers and compare with docker export.
+#
+# The transcripts come from the sha256 cache. The export lists stay in
+# test/fixtures. `docker create` injects .dockerenv, dev nodes and resolv.conf,
+# and rewrites hostname, hosts and (on nginx) the mtab target. The expected
+# image list is the export with only those create-time edits undone.
+
+import ritzlib.fs { read_file }
+import ritzlib.io { println }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.unpack { caps_default, unpack_gzip }
+
+import test.support.layers { gzip_layers }
+import test.support.memfs { MemFs, mem_lines, mem_new }
+import test.support.transcripts { transcript }
+
+[[test]]
+fn test_flatten_alpine_matches_docker_export() -> i32
+    flatten("alpine-3.20", 1, 517, false)
+    0
+
+[[test]]
+fn test_flatten_nginx_matches_docker_export() -> i32
+    flatten("nginx-alpine", 8, 2126, true)
+    0
+
+[[test_helper]]
+fn flatten(name: StrView, layers: i64, entries: i64, nginx: bool)
+    let http: String = transcript(name)
+    let list_path: String = fixture(name, ".list")
+    if http.len() == 0
+        return
+    match read_file(list_path.as_view())
+        Err(_) =>
+            assert false, "export list"
+        Ok(list) =>
+            assert list.as_view().contains(".dockerenv"), "the fixture is a docker export"
+            let bodies: Vec<Vec<u8>> = gzip_layers(span_from_strview(http.as_view()))
+            assert bodies.len == layers, "gzip layers"
+            var fs: MemFs = mem_new()
+            var i: i64 = 0
+            while i < bodies.len
+                match unpack_gzip(span_from_vec<u8>(@bodies[i]), @&fs, caps_default())
+                    Ok(got) =>
+                        assert got.devices.len == 0, "no devices"
+                    Err(err) =>
+                        let said: String = err.describe()
+                        println(said.as_view())
+                        assert false, "layer unpacks"
+                i += 1
+            let got: Vec<String> = mem_lines(@fs)
+            let exp: Vec<String> = image_lines(list.as_view(), nginx)
+            assert exp.len == entries, "image entries"
+            same(got, exp)
+
+fn fixture(name: StrView, suffix: StrView) -> String
+    var path: String = string_from("test/fixtures/")
+    path.push_str(name)
+    path.push_str(suffix)
+    path
+
+fn image_lines(docker: StrView, nginx: bool) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    var rest: StrView = docker
+    loop
+        if rest.len == 0
+            break
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = if nl < rest.len then rest.take(nl) else rest
+        rest = if nl < rest.len then rest.skip(nl + 1) else rest.skip(rest.len)
+        if line.len == 0
+            continue
+        keep(line, nginx, @&out)
+    out
+
+fn keep(line: StrView, nginx: bool, out: @&Vec<String>)
+    if injected(line)
+        return
+    if line.eq("f 0755 0 0 etc/hostname")
+        out.push(string_from("f 0644 0 0 etc/hostname"))
+        return
+    if line.eq("f 0755 0 0 etc/hosts")
+        out.push(string_from("f 0644 0 0 etc/hosts"))
+        return
+    if nginx and line.eq("l 0777 0 0 etc/mtab -> /proc/mounts")
+        out.push(string_from("l 0777 0 0 etc/mtab -> ../proc/mounts"))
+        return
+    out.push(string_from(line))
+
+fn injected(line: StrView) -> bool
+    line.eq("f 0755 0 0 .dockerenv") or line.eq("f 0755 0 0 dev/console") or line.eq("d 0755 0 0 dev/pts") or line.eq("d 0755 0 0 dev/shm") or line.eq("f 0755 0 0 etc/resolv.conf")
+
+[[test_helper]]
+fn same(got: Vec<String>, exp: Vec<String>)
+    if got.len != exp.len
+        var note: String = string_new()
+        let n: i64 = got.len
+        let m: i64 = exp.len
+        format_into(@&note, "got {n} exp {m}")
+        println(note.as_view())
+    assert got.len == exp.len, "line count"
+    var i: i64 = 0
+    let stop: i64 = if got.len < exp.len then got.len else exp.len
+    while i < stop
+        if not got[i].as_view().eq(exp[i].as_view())
+            println(got[i].as_view())
+            println(exp[i].as_view())
+            assert false, "export line"
+        i += 1

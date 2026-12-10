@@ -1,0 +1,373 @@
+# unpack: a layer archive applied to a rootfs the caller owns.
+#
+# Absolute paths and `..` that survive normalisation are refused. An ancestor
+# that is already a symlink is refused, so a later layer cannot write through
+# it. Symlink targets are kept as the archive spelled them. Hardlink targets
+# are normalised and must stay inside the root. A target that is a symlink,
+# or that walks through one, is refused. `.wh.<name>` deletes that
+# name and `.wh..wh..opq` empties the directory; neither marker is stored.
+# Link depth is the number of components in the normalised path (`a/b` is 2).
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.int_ops { checked_add }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import squeeze.decompress { SqueezeError, gzip_decode }
+
+import lib.tar { Item, ItemKind, Scanner, TarError, scanner_new, scanner_next }
+
+const PERM_BITS: i64 = 4095
+const GZIP_SLACK: i64 = 1048576
+const DEFAULT_ENTRIES: i64 = 100000
+const DEFAULT_PATH_BYTES: i64 = 4096
+const DEFAULT_DEPTH: i64 = 64
+const DEFAULT_LAYER_BYTES: i64 = 536870912
+
+# How many members, how long a path, how deep it is, and how many file bytes
+# one layer may add. `depth` counts components of the normalised path.
+pub struct Caps
+    entries: i64
+    path_bytes: i64
+    depth: i64
+    bytes: i64
+
+# Caps that fit an alpine or nginx layer: 100000 members, 4096 byte paths,
+# 64 components, 512 MiB of file bytes.
+pub fn caps_default() -> Caps
+    Caps {
+        entries: DEFAULT_ENTRIES,
+        path_bytes: DEFAULT_PATH_BYTES,
+        depth: DEFAULT_DEPTH,
+        bytes: DEFAULT_LAYER_BYTES,
+    }
+
+impl Caps
+    # Uncompressed-tar ceiling: the file-byte cap plus room for tar headers.
+    pub fn gzip_limit(self: Caps) -> i64
+        if self.bytes < 0
+            return 0
+        match checked_add(self.bytes, GZIP_SLACK)
+            Some(n) => n
+            None => self.bytes
+
+# Why a layer was not applied. Text variants own the path they name.
+pub enum UnpackError
+    BadTar(StrView)
+    BadGzip(StrView)
+    Absolute(String)
+    Escapes(String)
+    ThroughSymlink(String)
+    HardlinkOutside(String)
+    TooManyEntries
+    PathTooLong(i64)
+    LinkTooDeep(i64)
+    TooManyBytes(i64)
+    Writer(String)
+
+impl UnpackError
+    # One line a caller can print.
+    pub fn describe(self: @UnpackError) -> String
+        match *self
+            BadTar(text) => quoted("bad tar", text)
+            BadGzip(text) => quoted("bad gzip", text)
+            Absolute(text) => quoted("absolute path", text.as_view())
+            Escapes(text) => quoted("path escapes", text.as_view())
+            ThroughSymlink(text) => quoted("write through symlink", text.as_view())
+            HardlinkOutside(text) => quoted("hardlink outside", text.as_view())
+            TooManyEntries => string_from("too many entries")
+            PathTooLong(n) => counted("path is", n, "bytes")
+            LinkTooDeep(n) => counted("link depth", n, "")
+            TooManyBytes(n) => counted("", n, "bytes exceeds the cap")
+            Writer(text) =>
+                var out: String = string_new()
+                let shown: StrView = text.as_view()
+                format_into(@&out, "writer: {shown}")
+                out
+
+fn quoted(what: StrView, text: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "{what} `{text}`")
+    out
+
+fn counted(before: StrView, n: i64, after: StrView) -> String
+    var out: String = string_new()
+    if before.len == 0
+        format_into(@&out, "{n} {after}")
+    else if after.len == 0
+        format_into(@&out, "{before} {n}")
+    else
+        format_into(@&out, "{before} {n} {after}")
+    out
+
+# Why the writer could not store one member. ThroughSymlink is a path whose
+# ancestor is already a symlink; Failed is anything else the writer hit.
+pub enum WriteError
+    Failed(String)
+    ThroughSymlink(String)
+
+# What the rootfs already has at one relative path. Absent means nothing.
+pub enum Node
+    Absent
+    File
+    Directory
+    Symlink
+    Other
+
+# The rootfs a layer is applied to. Paths are relative and already checked.
+pub trait LayerFs
+    fn kind(self: @Self, path: StrView) -> Node
+    fn put_file(self: @&Self, path: StrView, uid: i64, gid: i64, mode: i64, data: [u8]) -> Result<(), WriteError>
+    fn put_dir(self: @&Self, path: StrView, uid: i64, gid: i64, mode: i64) -> Result<(), WriteError>
+    fn put_symlink(self: @&Self, path: StrView, uid: i64, gid: i64, mode: i64, target: StrView) -> Result<(), WriteError>
+    fn put_hardlink(self: @&Self, path: StrView, uid: i64, gid: i64, mode: i64, target: StrView) -> Result<(), WriteError>
+    fn delete(self: @&Self, path: StrView) -> Result<(), WriteError>
+    fn clear(self: @&Self, path: StrView) -> Result<(), WriteError>
+
+# Device and fifo paths the layer named and this unpack skipped.
+pub struct UnpackResult
+    devices: Vec<String>
+
+# Entries seen and file bytes written in one layer.
+pub struct Budget
+    seen: i64
+    used: i64
+
+# A path split into components, plus the joined text.
+pub struct RelPath
+    parts: Vec<String>
+    text: String
+
+# Why `walk` refused a path.
+pub enum WalkFail
+    Nul
+    Absolute
+    Escapes
+    TooLong(i64)
+    TooDeep(i64)
+
+impl WalkFail
+    # The unpack error for a member path this walk refused.
+    pub fn entry_error(self: WalkFail, raw: StrView) -> UnpackError
+        match self
+            Nul => UnpackError.BadTar("nul in path")
+            Absolute => UnpackError.Absolute(string_from(raw))
+            Escapes => UnpackError.Escapes(string_from(raw))
+            TooLong(n) => UnpackError.PathTooLong(n)
+            TooDeep(n) => UnpackError.LinkTooDeep(n)
+
+    # The unpack error for a hardlink target. Escape is outside the root.
+    pub fn link_error(self: WalkFail, raw: StrView) -> UnpackError
+        match self
+            Nul => UnpackError.BadTar("nul in path")
+            Absolute | Escapes => UnpackError.HardlinkOutside(string_from(raw))
+            TooLong(n) => UnpackError.PathTooLong(n)
+            TooDeep(n) => UnpackError.LinkTooDeep(n)
+
+# `src` applied as one tar layer. Earlier members stay if a later one fails.
+pub fn unpack_tar<W: LayerFs>(src: [u8], fs: @&W, caps: Caps) -> Result<UnpackResult, UnpackError>
+    var scan: Scanner = scanner_new()
+    var budget: Budget = Budget { seen: 0, used: 0 }
+    var devices: Vec<String> = vec_new<String>()
+    loop
+        let item: Option<Item> = match scanner_next(@&scan, src)
+            Ok(found) => found
+            Err(err) => return Err(UnpackError.BadTar(err.reason()))
+        match item
+            None => break
+            Some(found) => apply_item(found, src, fs, caps, @&budget, @&devices)?
+    Ok(UnpackResult { devices: devices })
+
+# `src` is one gzip layer. The uncompressed tar is capped just above `caps.bytes`.
+pub fn unpack_gzip<W: LayerFs>(src: [u8], fs: @&W, caps: Caps) -> Result<UnpackResult, UnpackError>
+    let limit: i64 = caps.gzip_limit()
+    let tar: Vec<u8> = match gzip_decode(src, limit)
+        Ok(bytes) => bytes
+        Err(err) => return Err(gzip_failed(err, caps))
+    unpack_tar(span_from_vec<u8>(@tar), fs, caps)
+
+# Map a gzip failure onto an unpack error. The output limit is the byte cap.
+pub fn gzip_failed(err: SqueezeError, caps: Caps) -> UnpackError
+    match err
+        OutputLimitExceeded => UnpackError.TooManyBytes(caps.bytes)
+        BadHeader | BadChecksum | Truncated | InvalidBlock | InvalidDistance | OutOfMemory =>
+            UnpackError.BadGzip(err.describe())
+
+# Apply one member: caps, the path policy, then the writer.
+pub fn apply_item<W: LayerFs>(
+    item: Item,
+    src: [u8],
+    fs: @&W,
+    caps: Caps,
+    budget: @&Budget,
+    devices: @&Vec<String>
+) -> Result<(), UnpackError>
+    if budget.seen >= caps.entries
+        return Err(UnpackError.TooManyEntries)
+    budget.seen += 1
+    let rel: RelPath = match walk(item.path.as_view(), caps)
+        Ok(path) => path
+        Err(fail) => return Err(fail.entry_error(item.path.as_view()))
+    if rel.parts.len == 0
+        match item.kind
+            Directory => return Ok(())
+            File | Symlink | Hardlink | CharDevice | BlockDevice | Fifo =>
+                return Err(UnpackError.BadTar("empty path"))
+    wrote(reject_symlink(fs, @rel.parts))?
+    if apply_whiteout(fs, @rel)?
+        return Ok(())
+    let mode: i64 = item.mode & PERM_BITS
+    match item.kind
+        CharDevice | BlockDevice | Fifo => record_device(devices, rel.text.as_view())
+        Directory => wrote(fs.put_dir(rel.text.as_view(), item.uid, item.gid, mode))
+        Symlink => put_link(fs, rel.text.as_view(), item.uid, item.gid, mode, item.link.as_view())
+        Hardlink => put_hard(fs, @rel, item.uid, item.gid, mode, item.link.as_view(), caps)
+        File => put_bytes(fs, @rel, item, src, caps, budget)
+
+# Write a file if its bytes fit in the layer cap.
+pub fn put_bytes<W: LayerFs>(
+    fs: @&W,
+    rel: @RelPath,
+    item: Item,
+    src: [u8],
+    caps: Caps,
+    budget: @&Budget
+) -> Result<(), UnpackError>
+    if item.data_len < 0 or budget.used > caps.bytes or item.data_len > caps.bytes - budget.used
+        return Err(UnpackError.TooManyBytes(item.data_len))
+    let data: [u8] = file_bytes(src, item.data_at, item.data_len)?
+    wrote(fs.put_file(rel.text.as_view(), item.uid, item.gid, item.mode & PERM_BITS, data))?
+    budget.used += item.data_len
+    Ok(())
+
+# Store a symlink. The target is kept as the archive spelled it.
+pub fn put_link<W: LayerFs>(fs: @&W, path: StrView, uid: i64, gid: i64, mode: i64, target: StrView) -> Result<(), UnpackError>
+    if has_nul(target)
+        return Err(UnpackError.BadTar("nul in path"))
+    wrote(fs.put_symlink(path, uid, gid, mode, target))
+
+# Store a hardlink whose target stays inside the root. A symlink ancestor,
+# or a target that is itself a symlink, is refused: link(2) names that inode
+# and chmod follows it out of the root.
+pub fn put_hard<W: LayerFs>(
+    fs: @&W,
+    rel: @RelPath,
+    uid: i64,
+    gid: i64,
+    mode: i64,
+    target: StrView,
+    caps: Caps
+) -> Result<(), UnpackError>
+    let dest: RelPath = match walk(target, caps)
+        Ok(path) => path
+        Err(fail) => return Err(fail.link_error(target))
+    if dest.parts.len == 0
+        return Err(UnpackError.HardlinkOutside(string_from(target)))
+    wrote(reject_symlink(fs, @dest.parts))?
+    match fs.kind(dest.text.as_view())
+        Symlink => return Err(UnpackError.ThroughSymlink(string_from(dest.text.as_view())))
+        Absent | File | Directory | Other => pass
+    wrote(fs.put_hardlink(rel.text.as_view(), uid, gid, mode, dest.text.as_view()))
+
+# The file payload. A range outside `src` is a truncated archive.
+pub fn file_bytes(src: [u8], at: i64, n: i64) -> Result<[u8], UnpackError>
+    if at < 0 or n < 0 or at > src.len or n > src.len - at
+        return Err(UnpackError.BadTar("truncated"))
+    Ok(src.slice(at, at + n))
+
+# Remember a device or fifo path. Nothing is written for it.
+pub fn record_device(devices: @&Vec<String>, path: StrView) -> Result<(), UnpackError>
+    if devices.push(string_from(path))
+        return Ok(())
+    Err(UnpackError.BadTar("out of memory"))
+
+# Apply a whiteout leaf. Returns true when the member was a marker.
+pub fn apply_whiteout<W: LayerFs>(fs: @&W, rel: @RelPath) -> Result<bool, UnpackError>
+    if rel.parts.len == 0
+        return Ok(false)
+    let leaf: StrView = rel.parts[rel.parts.len - 1].as_view()
+    if leaf.eq(".wh..wh..opq")
+        let parent: String = join_n(@rel.parts, rel.parts.len - 1)
+        wrote(fs.clear(parent.as_view()))?
+        return Ok(true)
+    if leaf.starts_with(".wh.") and leaf.len > 4
+        var victim: String = join_n(@rel.parts, rel.parts.len - 1)
+        if victim.len() != 0
+            victim.push('/')
+        victim.push_str(leaf.skip(4))
+        wrote(fs.delete(victim.as_view()))?
+        return Ok(true)
+    Ok(false)
+
+# Refuse when an ancestor is already a symlink.
+pub fn reject_symlink<W: LayerFs>(fs: @&W, parts: @Vec<String>) -> Result<(), WriteError>
+    var i: i64 = 0
+    while i + 1 < parts.len
+        let prefix: String = join_n(parts, i + 1)
+        match fs.kind(prefix.as_view())
+            Symlink => return Err(WriteError.ThroughSymlink(prefix))
+            Absent | File | Directory | Other => pass
+        i += 1
+    Ok(())
+
+# Map a writer failure onto the unpack error that names it.
+pub fn wrote(result: Result<(), WriteError>) -> Result<(), UnpackError>
+    match result
+        Ok(_) => Ok(())
+        Err(err) => match err
+            Failed(text) => Err(UnpackError.Writer(text))
+            ThroughSymlink(text) => Err(UnpackError.ThroughSymlink(text))
+
+# Normalise `raw` under the caps. Absolute and leftover `..` fail.
+pub fn walk(raw: StrView, caps: Caps) -> Result<RelPath, WalkFail>
+    if has_nul(raw)
+        return Err(WalkFail.Nul)
+    if raw.len > 0 and raw.get(0) == '/'
+        return Err(WalkFail.Absolute)
+    var parts: Vec<String> = vec_new<String>()
+    var rest: StrView = raw
+    loop
+        if rest.len == 0
+            break
+        let slash: i64 = rest.find_byte('/')
+        let part: StrView = if slash < rest.len then rest.take(slash) else rest
+        rest = if slash < rest.len then rest.skip(slash + 1) else rest.skip(rest.len)
+        if part.len == 0 or part.eq(".")
+            continue
+        if part.eq("..")
+            if parts.len == 0
+                return Err(WalkFail.Escapes)
+            parts.truncate(parts.len - 1)
+            continue
+        if part.len > caps.path_bytes
+            return Err(WalkFail.TooLong(part.len))
+        if parts.len + 1 > caps.depth
+            return Err(WalkFail.TooDeep(parts.len + 1))
+        if not parts.push(string_from(part))
+            return Err(WalkFail.TooLong(part.len))
+    let text: String = join_n(@parts, parts.len)
+    if text.len() > caps.path_bytes
+        return Err(WalkFail.TooLong(text.len()))
+    Ok(RelPath { parts: parts, text: text })
+
+# The first `n` components joined with slashes.
+pub fn join_n(parts: @Vec<String>, n: i64) -> String
+    var out: String = string_new()
+    var i: i64 = 0
+    let stop: i64 = if n < parts.len then n else parts.len
+    while i < stop
+        if i > 0
+            out.push('/')
+        out.push_string(@parts[i])
+        i += 1
+    out
+
+# True when `text` contains a zero byte.
+pub fn has_nul(text: StrView) -> bool
+    for b in text
+        if b == 0
+            return true
+    false

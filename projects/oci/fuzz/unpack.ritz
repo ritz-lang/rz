@@ -1,0 +1,128 @@
+# Fuzz the layer unpacker. A refused archive is normal. A write of an
+# absolute path, an empty component, `..`, or a path under a symlink is a
+# finding. The guard remembers symlinks so a missed ancestor check shows up.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.unpack { Caps, LayerFs, Node, WriteError, unpack_gzip, unpack_tar }
+
+const FINDING: i32 = 1
+
+struct Guard
+    bad: bool
+    links: Vec<String>
+
+fn guard_new() -> Guard
+    Guard { bad: false, links: vec_new<String>() }
+
+fn fuzz_caps() -> Caps
+    Caps { entries: 64, path_bytes: 256, depth: 8, bytes: 4096 }
+
+[[fuzz]]
+fn fuzz_unpack(input: [u8]) -> i32
+    var tar: Guard = guard_new()
+    match unpack_tar(input, @&tar, fuzz_caps())
+        Ok(_) => pass
+        Err(_) => pass
+    var gz: Guard = guard_new()
+    match unpack_gzip(input, @&gz, fuzz_caps())
+        Ok(_) => pass
+        Err(_) => pass
+    if tar.bad or gz.bad
+        return FINDING
+    0
+
+impl LayerFs for Guard
+    fn kind(self: @Guard, path: StrView) -> Node
+        if listed(@self.links, path)
+            return Node.Symlink
+        Node.Absent
+
+    fn put_file(self: @&Guard, path: StrView, uid: i64, gid: i64, mode: i64, data: [u8]) -> Result<(), WriteError>
+        mark_put(self, path)
+        Ok(())
+
+    fn put_dir(self: @&Guard, path: StrView, uid: i64, gid: i64, mode: i64) -> Result<(), WriteError>
+        mark_put(self, path)
+        Ok(())
+
+    fn put_symlink(self: @&Guard, path: StrView, uid: i64, gid: i64, mode: i64, target: StrView) -> Result<(), WriteError>
+        mark_put(self, path)
+        self.links.push(string_from(path))
+        Ok(())
+
+    fn put_hardlink(self: @&Guard, path: StrView, uid: i64, gid: i64, mode: i64, target: StrView) -> Result<(), WriteError>
+        mark_put(self, path)
+        if unsafe_path(target)
+            self.bad = true
+        Ok(())
+
+    fn delete(self: @&Guard, path: StrView) -> Result<(), WriteError>
+        mark_remove(self, path)
+        Ok(())
+
+    fn clear(self: @&Guard, path: StrView) -> Result<(), WriteError>
+        mark_remove(self, path)
+        Ok(())
+
+fn mark_put(g: @&Guard, path: StrView)
+    if path.len == 0 or unsafe_path(path) or through_link(g, path)
+        g.bad = true
+
+fn mark_remove(g: @&Guard, path: StrView)
+    if path.len == 0
+        return
+    if unsafe_path(path) or through_link(g, path)
+        g.bad = true
+
+fn unsafe_path(path: StrView) -> bool
+    if path.len == 0
+        return true
+    if path.get(0) == '/'
+        return true
+    var rest: StrView = path
+    loop
+        if rest.len == 0
+            break
+        let slash: i64 = rest.find_byte('/')
+        let part: StrView = if slash < rest.len then rest.take(slash) else rest
+        if part.len == 0 or part.eq(".") or part.eq("..") or nul_byte(part)
+            return true
+        rest = if slash < rest.len then rest.skip(slash + 1) else rest.skip(rest.len)
+    false
+
+fn through_link(g: @Guard, path: StrView) -> bool
+    var acc: String = string_new()
+    var rest: StrView = path
+    loop
+        if rest.len == 0
+            break
+        let slash: i64 = rest.find_byte('/')
+        let more: bool = slash < rest.len
+        if not more
+            break
+        let part: StrView = rest.take(slash)
+        if acc.len() != 0
+            acc.push('/')
+        acc.push_str(part)
+        if listed(@g.links, acc.as_view())
+            return true
+        rest = rest.skip(slash + 1)
+    false
+
+fn listed(links: @Vec<String>, path: StrView) -> bool
+    var i: i64 = 0
+    while i < links.len
+        if links[i].as_view().eq(path)
+            return true
+        i += 1
+    false
+
+fn nul_byte(text: StrView) -> bool
+    for b in text
+        if b == 0
+            return true
+    false

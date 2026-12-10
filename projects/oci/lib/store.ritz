@@ -1,0 +1,142 @@
+# store: blobs and the tag map under a caller-chosen root.
+#
+# Layout, relative to the root (`/var/lib/lx` for lx, a temp directory in
+# tests): `blobs/sha256/<hex>` holds the manifest, config and layers, and
+# `repositories` maps `name tag sha256:<hex>` to the image manifest. A blob
+# is written, then hashed. A mismatch deletes that path and leaves no tag.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { mkdir_all, path_exists, path_join, read_file, unlink, write_file, write_file_bytes }
+import ritzlib.gvec { Vec }
+import ritzlib.hex { hex_encode }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.error { PullError }
+
+# A layer or manifest larger than this is refused before it is stored.
+pub const MAX_BLOB_BYTES: i64 = 512 * 1024 * 1024
+
+const DIGEST_PREFIX: StrView = "sha256:"
+const HEX_LEN: i64 = 64
+
+# The hex digits of a `sha256:<64 lowercase hex>` digest, viewed from `digest`.
+pub fn digest_hex(digest: StrView) -> Result<StrView, PullError>
+    if not digest.starts_with(DIGEST_PREFIX)
+        return Err(PullError.BadDigest(string_from(digest)))
+    let hex: StrView = digest.skip(DIGEST_PREFIX.len)
+    if hex.len != HEX_LEN
+        return Err(PullError.BadDigest(string_from(digest)))
+    var i: i64 = 0
+    while i < hex.len
+        let b: u8 = hex.get(i)
+        let digit: bool = (b >= '0' and b <= '9') or (b >= 'a' and b <= 'f')
+        if not digit
+            return Err(PullError.BadDigest(string_from(digest)))
+        i += 1
+    Ok(hex)
+
+# `<root>/blobs/sha256/<hex>` for a well-formed digest.
+pub fn blob_path(root: StrView, digest: StrView) -> Result<String, PullError>
+    let hex: StrView = digest_hex(digest)?
+    Ok(blob_file(root, hex))
+
+# `<root>/repositories`, the tag map.
+pub fn repositories_path(root: StrView) -> String
+    path_join(root, "repositories")
+
+# `sha256:` plus the lowercase hex of `body`.
+pub fn content_digest(body: @Vec<u8>) -> Result<String, PullError>
+    if body.len > MAX_BLOB_BYTES
+        return Err(PullError.TooLarge(body.len))
+    let raw: [32]u8 = sha256_digest(span_from_vec<u8>(body))
+    let hex: String = hex_encode(@raw)
+    var out: String = string_from(DIGEST_PREFIX)
+    out.push_string(@hex)
+    Ok(out)
+
+# Create the root and the blob directory. An existing directory is kept.
+pub fn prepare_store(root: StrView) -> Result<(), PullError>
+    match mkdir_all(root)
+        Ok(_) => pass
+        Err(e) => return Err(store_io("create store", e))
+    let blobs: String = path_join(root, "blobs")
+    let dir: String = path_join(blobs.as_view(), "sha256")
+    match mkdir_all(dir.as_view())
+        Ok(_) => Ok(())
+        Err(e) => Err(store_io("create blob directory", e))
+
+# Store `body` at its digest. The bytes are written first; when they do not
+# hash to `digest` that file is removed and the error names `digest`.
+pub fn store_blob(root: StrView, digest: StrView, body: @Vec<u8>) -> Result<(), PullError>
+    let hex: StrView = digest_hex(digest)?
+    if body.len > MAX_BLOB_BYTES
+        return Err(PullError.TooLarge(body.len))
+    let path: String = blob_file(root, hex)
+    match write_file_bytes(path.as_view(), span_from_vec<u8>(body))
+        Ok(_) => pass
+        Err(e) => return Err(store_io("write blob", e))
+    let hashed: String = content_digest(body)?
+    if hashed.as_view().eq(digest)
+        return Ok(())
+    match unlink(path.as_view())
+        Ok(_) => Err(PullError.DigestMismatch(string_from(digest)))
+        Err(e) => Err(store_io("delete mismatched blob", e))
+
+# Record `name tag digest`, replacing a previous line for the same name and tag.
+pub fn record_tag(
+    root: StrView, name: StrView, tag: StrView, digest: StrView
+) -> Result<(), PullError>
+    let path: String = repositories_path(root)
+    var kept: String = string_new()
+    if path_exists(path.as_view())
+        let existing: String = match read_file(path.as_view())
+            Ok(text) => text
+            Err(e) => return Err(store_io("read repositories", e))
+        var rest: StrView = existing.as_view()
+        while rest.len > 0
+            let nl: i64 = rest.find_byte('\n')
+            let line: StrView = rest.take(nl)
+            if nl < rest.len
+                rest = rest.skip(nl + 1)
+            else
+                rest = rest.skip(nl)
+            if line.len == 0
+                continue
+            if line_is_tag(line, name, tag)
+                continue
+            kept.push_str(line)
+            kept.push('\n')
+    kept.push_str(name)
+    kept.push(' ')
+    kept.push_str(tag)
+    kept.push(' ')
+    kept.push_str(digest)
+    kept.push('\n')
+    match write_file(path.as_view(), kept.as_view())
+        Ok(_) => Ok(())
+        Err(e) => Err(store_io("write repositories", e))
+
+fn blob_file(root: StrView, hex: StrView) -> String
+    let blobs: String = path_join(root, "blobs")
+    let dir: String = path_join(blobs.as_view(), "sha256")
+    path_join(dir.as_view(), hex)
+
+fn line_is_tag(line: StrView, name: StrView, tag: StrView) -> bool
+    match line.split_once(' ')
+        None => false
+        Some(first) =>
+            if not first.before.eq(name)
+                return false
+            match first.after.split_once(' ')
+                Some(second) => second.before.eq(tag)
+                None => false
+
+fn store_io(step: StrView, err: Errno) -> PullError
+    var out: String = string_new()
+    let why: StrView = err.message()
+    format_into(@&out, "{step}: {why}")
+    PullError.Store(out)

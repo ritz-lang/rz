@@ -1,0 +1,284 @@
+# Recorded registry transcripts, fetched once and checked by sha256.
+#
+# test/fixtures/transcripts.lock names each transcript, its digest and the
+# asset to download. A file already at
+# ${OCI_FIXTURE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/oci}/sha256/<digest>
+# is read and hashed. A miss, or a file whose hash differs, is downloaded
+# from OCI_FIXTURE_URL or the lock's url line. The small error fixtures stay
+# in test/fixtures and do not come through here.
+
+import ritzlib.command { Child, command, find_command }
+import ritzlib.errno { Errno }
+import ritzlib.fs { is_file, mkdir_all, path_join, read_file, rename, unlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hex { hex_encode }
+import ritzlib.io { println }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get, env_get_or }
+import ritzlib.os.pid { process_id }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+const LOCK_PATH: StrView = "test/fixtures/transcripts.lock"
+const HEX_LEN: i64 = 64
+
+struct Pin
+    digest: StrView             # 64 lowercase hex digits, viewed from the lock
+    asset: StrView              # the file name under the lock's url
+
+# The recorded transcript `name`. Owned bytes. Empty after a failed assert:
+# the pin is missing, the cache cannot be created, or the download's sha256
+# is not the pin.
+[[test_helper]]
+pub fn transcript(name: StrView) -> String
+    let lock: String = match read_file(LOCK_PATH)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "transcripts.lock reads"
+            return string_new()
+    let pin: Pin = match find_pin(lock.as_view(), name)
+        Some(found) => found
+        None =>
+            assert false, "the transcript is pinned"
+            return string_new()
+    if not hex_ok(pin.digest) or not plain_name(pin.asset)
+        assert false, "the pin is a sha256 and a file name"
+        return string_new()
+    let root: String = match cache_root()
+        Some(dir) => dir
+        None =>
+            assert false, "OCI_FIXTURE_CACHE, XDG_CACHE_HOME or HOME is set"
+            return string_new()
+    let cache: String = path_join(root.as_view(), "sha256")
+    match mkdir_all(cache.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the cache directory is created"
+            return string_new()
+    let path: String = path_join(cache.as_view(), pin.digest)
+    if is_file(path.as_view())
+        match read_hashed(path.as_view(), pin.digest)
+            Some(hit) => return hit
+            None =>
+                match unlink(path.as_view())
+                    Ok(_) => pass
+                    Err(_) =>
+                        assert false, "a bad cache file is removed"
+                        return string_new()
+    let url: String = asset_url(lock.as_view(), pin.asset)
+    if url.len() == 0
+        assert false, "OCI_FIXTURE_URL or the lock url is set"
+        return string_new()
+    fetch_into(name, url.as_view(), path.as_view(), pin.digest)
+
+fn find_pin(text: StrView, name: StrView) -> Option<Pin>
+    var rest: StrView = text
+    while rest.len > 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl).trim()
+        if nl < rest.len
+            rest = rest.skip(nl + 1)
+        else
+            rest = rest.skip(rest.len)
+        if line.len == 0 or line.starts_with("#")
+            continue
+        let gap: i64 = line.find_byte(' ')
+        if gap >= line.len
+            continue
+        let row_name: StrView = line.take(gap)
+        if row_name.eq("url")
+            continue
+        let after: StrView = line.skip(gap + 1).trim()
+        let gap2: i64 = after.find_byte(' ')
+        if gap2 >= after.len
+            continue
+        if row_name.eq(name)
+            let row_digest: StrView = after.take(gap2)
+            let row_asset: StrView = after.skip(gap2 + 1).trim()
+            return Some(Pin { digest: row_digest, asset: row_asset })
+    None
+
+fn lock_url(text: StrView) -> StrView
+    var rest: StrView = text
+    while rest.len > 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl).trim()
+        if nl < rest.len
+            rest = rest.skip(nl + 1)
+        else
+            rest = rest.skip(rest.len)
+        if line.starts_with("url ")
+            return line.skip(4).trim()
+    ""
+
+fn cache_root() -> Option<String>
+    match env_get("OCI_FIXTURE_CACHE")
+        Some(over) =>
+            let over_text: StrView = over.trim()
+            if over_text.len == 0
+                return None
+            return Some(string_from(over_text))
+        None => pass
+    match env_get("XDG_CACHE_HOME")
+        Some(xdg) =>
+            let xdg_text: StrView = xdg.trim()
+            if xdg_text.len == 0
+                return None
+            var xdg_base: String = string_from(xdg_text)
+            xdg_base.push_str("/oci")
+            return Some(xdg_base)
+        None => pass
+    let home: StrView = env_get_or("HOME", "").trim()
+    if home.len == 0
+        return None
+    var home_base: String = string_from(home)
+    home_base.push_str("/.cache/oci")
+    Some(home_base)
+
+fn asset_url(lock: StrView, asset: StrView) -> String
+    let base: StrView = match env_get("OCI_FIXTURE_URL")
+        Some(over) => over.trim()
+        None => lock_url(lock)
+    if base.len == 0
+        return string_new()
+    let root: StrView = if base.ends_with("/") then base.take(base.len - 1) else base
+    var out: String = string_from(root)
+    out.push('/')
+    out.push_str(asset)
+    out
+
+# Why a recorded transcript did not land in the cache.
+enum FetchFail
+    NoCurl                      # curl is not on PATH
+    CannotStart(Errno)          # it could not be spawned
+    Exited(i32)                 # it ran and returned this status
+    Lost(Errno)                 # its exit could not be collected
+
+impl FetchFail
+    fn describe(self: FetchFail) -> String
+        var out: String = string_new()
+        match self
+            NoCurl => format_into(@&out, "curl is not installed")
+            CannotStart(start_err) =>
+                format_into(@&out, "curl did not start: {start_err.message()}")
+            Exited(code) => format_into(@&out, "curl exited {code}")
+            Lost(lost_err) => format_into(@&out, "curl was lost: {lost_err.message()}")
+        out
+
+[[test_helper]]
+fn fetch_into(name: StrView, url: StrView, path: StrView, digest: StrView) -> String
+    # Two tests can fetch one digest together. The pid keeps their partial
+    # files apart; rename into the cache name is atomic.
+    let partial: String = partial_path(path)
+    match curl_to(url, partial.as_view())
+        Ok(_) => pass
+        Err(fail) =>
+            drop_partial(partial.as_view())
+            let why: String = fail.describe()
+            tell(name, digest, url, why.as_view())
+            assert false, "the transcript downloads"
+            return string_new()
+    match read_hashed(partial.as_view(), digest)
+        Some(body) =>
+            match rename(partial.as_view(), path)
+                Ok(_) => body
+                Err(cache_err) =>
+                    drop_partial(partial.as_view())
+                    tell(name, digest, url, cache_err.message())
+                    assert false, "the transcript is cached"
+                    string_new()
+        None =>
+            drop_partial(partial.as_view())
+            tell(name, digest, url, "sha256 does not match the pin")
+            assert false, "the download matches its digest"
+            string_new()
+
+fn partial_path(final_path: StrView) -> String
+    let pid: i64 = process_id() as i64
+    var out: String = string_from(final_path)
+    out.push('.')
+    out.push_i64(pid)
+    out.push_str(".partial")
+    out
+
+fn curl_to(url: StrView, dest: StrView) -> Result<(), FetchFail>
+    let bin: String = match curl_bin()
+        Some(found) => found
+        None => return Err(FetchFail.NoCurl)
+    var args: Vec<StrView> = vec_new<StrView>()
+    if not args.push(bin.as_view())
+        return Err(FetchFail.CannotStart(Errno.NoMem))
+    if not args.push("-fsSL")
+        return Err(FetchFail.CannotStart(Errno.NoMem))
+    if not args.push("--retry")
+        return Err(FetchFail.CannotStart(Errno.NoMem))
+    if not args.push("3")
+        return Err(FetchFail.CannotStart(Errno.NoMem))
+    if not args.push("-o")
+        return Err(FetchFail.CannotStart(Errno.NoMem))
+    if not args.push(dest)
+        return Err(FetchFail.CannotStart(Errno.NoMem))
+    if not args.push(url)
+        return Err(FetchFail.CannotStart(Errno.NoMem))
+    let cmd: Command = command(bin.as_view(), span_from_vec<StrView>(@args))
+    var child: Child = match cmd.spawn()
+        Ok(born) => born
+        Err(spawn_err) => return Err(FetchFail.CannotStart(spawn_err))
+    match child.wait()
+        Ok(code) =>
+            if code == 0
+                Ok(())
+            else
+                Err(FetchFail.Exited(code))
+        Err(wait_err) => Err(FetchFail.Lost(wait_err))
+
+fn curl_bin() -> Option<String>
+    match find_command("curl")
+        Some(found) => Some(found)
+        None =>
+            if is_file("/usr/bin/curl")
+                Some(string_from("/usr/bin/curl"))
+            else
+                None
+
+fn read_hashed(path: StrView, digest: StrView) -> Option<String>
+    match read_file(path)
+        Err(_) => None
+        Ok(body) =>
+            let raw: [32]u8 = sha256_digest(span_from_strview(body.as_view()))
+            let hex: String = hex_encode(@raw)
+            if hex.as_view().eq(digest) then Some(body) else None
+
+fn hex_ok(text: StrView) -> bool
+    if text.len != HEX_LEN
+        return false
+    for b in text
+        let digit: bool = (b >= '0' and b <= '9') or (b >= 'a' and b <= 'f')
+        if not digit
+            return false
+    true
+
+fn plain_name(text: StrView) -> bool
+    if text.len == 0
+        return false
+    for b in text
+        let letter: bool = (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')
+        let digit: bool = b >= '0' and b <= '9'
+        let mark: bool = b == '.' or b == '_' or b == '-'
+        if not (letter or digit or mark)
+            return false
+    true
+
+# The partial is scratch. A missing one is already gone.
+fn drop_partial(path: StrView)
+    match unlink(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+fn tell(name: StrView, digest: StrView, url: StrView, why: StrView)
+    var note: String = string_new()
+    format_into(@&note, "transcript {name} {digest} {url}: {why}")
+    println(note.as_view())

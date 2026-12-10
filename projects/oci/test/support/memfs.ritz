@@ -1,0 +1,264 @@
+# An in-memory rootfs. Records every member the unpacker asks to store.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
+import ritzlib.strview { StrView }
+
+import lib.unpack { LayerFs, Node, WriteError }
+
+# One stored member. A hardlink's `link` is the normalised target path.
+pub struct Rec
+    kind: RecKind
+    path: String
+    link: String
+    uid: i64
+    gid: i64
+    mode: i64
+    data: Vec<u8>
+
+pub enum RecKind
+    File
+    Dir
+    Symlink
+    Hardlink
+
+pub struct MemFs
+    rows: Vec<Rec>
+
+pub fn mem_new() -> MemFs
+    MemFs { rows: vec_new<Rec>() }
+
+pub fn mem_len(fs: @MemFs) -> i64
+    fs.rows.len
+
+fn row_kind(fs: @MemFs, at: i64) -> RecKind
+    let row: @Rec = @fs.rows[at]
+    row.kind
+
+fn row_uid(fs: @MemFs, at: i64) -> i64
+    let row: @Rec = @fs.rows[at]
+    row.uid
+
+fn row_gid(fs: @MemFs, at: i64) -> i64
+    let row: @Rec = @fs.rows[at]
+    row.gid
+
+fn row_mode(fs: @MemFs, at: i64) -> i64
+    let row: @Rec = @fs.rows[at]
+    row.mode
+
+fn row_link(fs: @MemFs, at: i64) -> StrView
+    let row: @Rec = @fs.rows[at]
+    row.link.as_view()
+
+fn row_text(fs: @MemFs, at: i64) -> StrView
+    let row: @Rec = @fs.rows[at]
+    row.data.as_view()
+
+fn row_path(fs: @MemFs, at: i64) -> StrView
+    let row: @Rec = @fs.rows[at]
+    row.path.as_view()
+
+pub fn mem_find(fs: @MemFs, path: StrView) -> i64
+    var i: i64 = 0
+    while i < fs.rows.len
+        if row_path(fs, i).eq(path)
+            return i
+        i += 1
+    -1
+
+# "file", "dir", "symlink", "hardlink", or "absent".
+pub fn mem_tag(fs: @MemFs, path: StrView) -> StrView
+    let at: i64 = mem_find(fs, path)
+    if at < 0
+        return "absent"
+    match row_kind(fs, at)
+        File => "file"
+        Dir => "dir"
+        Symlink => "symlink"
+        Hardlink => "hardlink"
+
+pub fn mem_uid(fs: @MemFs, path: StrView) -> i64
+    let at: i64 = mem_find(fs, path)
+    if at < 0
+        return -1
+    row_uid(fs, at)
+
+pub fn mem_gid(fs: @MemFs, path: StrView) -> i64
+    let at: i64 = mem_find(fs, path)
+    if at < 0
+        return -1
+    row_gid(fs, at)
+
+pub fn mem_mode(fs: @MemFs, path: StrView) -> i64
+    let at: i64 = mem_find(fs, path)
+    if at < 0
+        return -1
+    row_mode(fs, at)
+
+pub fn mem_link(fs: @MemFs, path: StrView) -> StrView
+    let at: i64 = mem_find(fs, path)
+    if at < 0
+        return ""
+    row_link(fs, at)
+
+pub fn mem_text(fs: @MemFs, path: StrView) -> StrView
+    let at: i64 = mem_find(fs, path)
+    if at < 0
+        return ""
+    row_text(fs, at)
+
+# Sorted `kind mode uid gid path` lines, symlinks and hardlinks with `->`.
+pub fn mem_lines(fs: @MemFs) -> Vec<String>
+    var ids: Vec<i64> = vec_new<i64>()
+    var i: i64 = 0
+    while i < fs.rows.len
+        ids.push(i)
+        i += 1
+    sort_ids(fs, @&ids)
+    var lines: Vec<String> = vec_new<String>()
+    i = 0
+    while i < ids.len
+        let line: String = render_at(fs, ids[i])
+        lines.push(line)
+        i += 1
+    lines
+
+impl LayerFs for MemFs
+    fn kind(self: @MemFs, path: StrView) -> Node
+        let at: i64 = mem_find(self, path)
+        if at < 0
+            return Node.Absent
+        match row_kind(self, at)
+            File | Hardlink => Node.File
+            Dir => Node.Directory
+            Symlink => Node.Symlink
+
+    fn put_file(self: @&MemFs, path: StrView, uid: i64, gid: i64, mode: i64, data: [u8]) -> Result<(), WriteError>
+        remember(self, RecKind.File, path, "", uid, gid, mode, data)
+
+    fn put_dir(self: @&MemFs, path: StrView, uid: i64, gid: i64, mode: i64) -> Result<(), WriteError>
+        remember(self, RecKind.Dir, path, "", uid, gid, mode, span_empty<u8>())
+
+    fn put_symlink(self: @&MemFs, path: StrView, uid: i64, gid: i64, mode: i64, target: StrView) -> Result<(), WriteError>
+        remember(self, RecKind.Symlink, path, target, uid, gid, mode, span_empty<u8>())
+
+    fn put_hardlink(self: @&MemFs, path: StrView, uid: i64, gid: i64, mode: i64, target: StrView) -> Result<(), WriteError>
+        remember(self, RecKind.Hardlink, path, target, uid, gid, mode, span_empty<u8>())
+
+    fn delete(self: @&MemFs, path: StrView) -> Result<(), WriteError>
+        drop_tree(self, path, false)
+        Ok(())
+
+    fn clear(self: @&MemFs, path: StrView) -> Result<(), WriteError>
+        drop_tree(self, path, true)
+        Ok(())
+
+fn remember(fs: @&MemFs, kind: RecKind, path: StrView, link: StrView, uid: i64, gid: i64, mode: i64, data: [u8]) -> Result<(), WriteError>
+    let owned: String = string_from(path)
+    let target: String = string_from(link)
+    let bytes: Vec<u8> = copied(data)?
+    drop_exact(fs, owned.as_view())
+    let rec: Rec = Rec {
+        kind: kind,
+        path: owned,
+        link: target,
+        uid: uid,
+        gid: gid,
+        mode: mode,
+        data: bytes,
+    }
+    if fs.rows.push(rec)
+        return Ok(())
+    Err(oom())
+
+fn copied(data: [u8]) -> Result<Vec<u8>, WriteError>
+    var out: Vec<u8> = vec_new<u8>()
+    if data.len > 0 and not out.push_span(data)
+        return Err(oom())
+    Ok(out)
+
+fn oom() -> WriteError
+    WriteError.Failed(string_from("out of memory"))
+
+fn drop_exact(fs: @&MemFs, path: StrView)
+    var i: i64 = 0
+    while i < fs.rows.len
+        let exact: bool = row_path(fs, i).eq(path)
+        if exact
+            fs.rows.remove_at(i)
+            return
+        i += 1
+
+# `keep_self` removes only descendants. Otherwise the path itself goes too.
+fn drop_tree(fs: @&MemFs, path: StrView, keep_self: bool)
+    var i: i64 = 0
+    while i < fs.rows.len
+        let exact: bool = row_path(fs, i).eq(path)
+        let under: bool = is_under(row_path(fs, i), path)
+        var drop_row: bool = exact or under
+        if keep_self and exact
+            drop_row = false
+        if drop_row
+            fs.rows.remove_at(i)
+        else
+            i += 1
+
+fn is_under(row: StrView, parent: StrView) -> bool
+    if parent.len == 0
+        return row.len > 0
+    if row.len <= parent.len
+        return false
+    if row.get(parent.len) != '/'
+        return false
+    row.take(parent.len).eq(parent)
+
+fn render_at(fs: @MemFs, at: i64) -> String
+    let rec: @Rec = @fs.rows[at]
+    var out: String = string_new()
+    match rec.kind
+        File => out.push('f')
+        Dir => out.push('d')
+        Symlink => out.push('l')
+        Hardlink => out.push('h')
+    out.push(' ')
+    push_octal4(@&out, rec.mode)
+    out.push(' ')
+    let uid: String = string_from_i64(rec.uid)
+    out.push_str(uid.as_view())
+    out.push(' ')
+    let gid: String = string_from_i64(rec.gid)
+    out.push_str(gid.as_view())
+    out.push(' ')
+    out.push_str(rec.path.as_view())
+    match rec.kind
+        Symlink | Hardlink =>
+            out.push_str(" -> ")
+            out.push_str(rec.link.as_view())
+        File | Dir => pass
+    out
+
+fn push_octal4(out: @&String, mode: i64)
+    var n: i64 = mode & 4095
+    var place: i64 = 512
+    while place > 0
+        let digit: i64 = (n / place) % 8
+        out.push(('0' as i64 + digit) as u8)
+        place = place / 8
+
+# Indices, ordered by path. The rendered line is not the sort key.
+fn sort_ids(fs: @MemFs, ids: @&Vec<i64>)
+    var i: i64 = 1
+    while i < ids.len
+        var j: i64 = i
+        while j > 0
+            let order: Ordering = row_path(fs, ids[j - 1]).cmp(row_path(fs, ids[j]))
+            match order
+                Greater =>
+                    ids.swap(j - 1, j)
+                    j -= 1
+                Less | Equal => break
+        i += 1

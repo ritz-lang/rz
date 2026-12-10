@@ -1,0 +1,103 @@
+# manifest: an OCI index, a Docker manifest list, or one image manifest.
+#
+# The bytes are the registry's. A list or an index contributes its
+# linux/amd64 digest; an image manifest contributes its config and layers.
+# Anything else is a named error, and a body over the cap is never parsed.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.error { PullError }
+import lib.store { digest_hex }
+
+# An index, a list or an image manifest larger than this is refused.
+pub const MAX_MANIFEST_BYTES: i64 = 4 * 1024 * 1024
+
+# `body` as JSON, or TooLarge / BadManifest. The value owns its strings.
+pub fn parse_manifest(body: @Vec<u8>) -> Result<Json, PullError>
+    if body.len > MAX_MANIFEST_BYTES
+        return Err(PullError.TooLarge(body.len))
+    match json_parse(body.as_view())
+        Ok(doc) => Ok(doc)
+        Err(_) => Err(PullError.BadManifest(string_from("manifest is not json")))
+
+# schemaVersion is 2 when the field is present. An absent field is left alone.
+pub fn require_schema(doc: @Json) -> Result<(), PullError>
+    match doc.get_field("schemaVersion")
+        None => Ok(())
+        Some(value) =>
+            match value.get_number()
+                Some(n) =>
+                    if n == 2
+                        Ok(())
+                    else
+                        Err(PullError.BadManifest(string_from("schemaVersion is not 2")))
+                None => Err(PullError.BadManifest(string_from("schemaVersion is not 2")))
+
+# The digest of the linux/amd64 entry, or NoAmd64 when the list has none.
+pub fn select_amd64(doc: @Json) -> Result<String, PullError>
+    match doc.get_field("manifests")
+        None => Err(PullError.BadManifest(string_from("no manifests")))
+        Some(list) =>
+            let n: i64 = list.array_len()
+            for i in 0..n
+                match list.get_index(i)
+                    None => return Err(PullError.BadManifest(string_from("manifest list is short")))
+                    Some(item) =>
+                        if is_linux_amd64(item)
+                            return owned_digest(item)
+            Err(PullError.NoAmd64)
+
+# The digest of the descriptor at `key` (`config` on an image manifest).
+pub fn descriptor_digest(doc: @Json, key: StrView) -> Result<String, PullError>
+    match doc.get_field(key)
+        None => Err(PullError.BadManifest(string_from("image has no config")))
+        Some(desc) => owned_digest(desc)
+
+# One digest per layer, in order. A missing or non-array field is BadManifest.
+pub fn layer_digests(doc: @Json) -> Result<Vec<String>, PullError>
+    match doc.get_field("layers")
+        None => Err(PullError.BadManifest(string_from("image has no layers")))
+        Some(list) =>
+            match list.get_string()
+                Some(_) => return Err(PullError.BadManifest(string_from("layers is not an array")))
+                None => pass
+            if list.is_null()
+                return Err(PullError.BadManifest(string_from("layers is not an array")))
+            var out: Vec<String> = vec_new<String>()
+            let n: i64 = list.array_len()
+            for i in 0..n
+                match list.get_index(i)
+                    None => return Err(PullError.BadManifest(string_from("layers is short")))
+                    Some(layer) =>
+                        let digest: String = owned_digest(layer)?
+                        if not out.push(digest)
+                            return Err(PullError.Store(string_from("out of memory")))
+            Ok(out)
+
+fn is_linux_amd64(item: @Json) -> bool
+    match item.get_field("platform")
+        None => false
+        Some(platform) =>
+            field_eq(platform, "os", "linux") and field_eq(platform, "architecture", "amd64")
+
+fn field_eq(doc: @Json, key: StrView, want: StrView) -> bool
+    match doc.get_field(key)
+        None => false
+        Some(value) =>
+            match value.get_string()
+                Some(text) => text.eq(want)
+                None => false
+
+fn owned_digest(doc: @Json) -> Result<String, PullError>
+    match doc.get_field("digest")
+        None => Err(PullError.BadManifest(string_from("descriptor has no digest")))
+        Some(value) =>
+            match value.get_string()
+                None => Err(PullError.BadManifest(string_from("descriptor digest is not a string")))
+                Some(text) =>
+                    let _hex: StrView = digest_hex(text)?
+                    Ok(string_from(text))

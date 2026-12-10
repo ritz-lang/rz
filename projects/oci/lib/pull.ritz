@@ -1,0 +1,467 @@
+# pull: an OCI distribution client for anonymous Docker Hub.
+#
+# The registry is an `Exchange`. Tests replay a recorded byte stream through
+# `http_exchange`; `oci-pull` dials TLS per host. One pull: anonymous
+# manifest, a bearer token from a 401 challenge, then the manifest again.
+# An OCI index or a Docker manifest list yields its linux/amd64 image; a
+# single manifest is used as it stands. Config and layers are stored only
+# when their sha256 matches the digest the manifest names.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import http.client { Client }
+import http.message { Method, Request, Response }
+import http.stream { Stream }
+
+import lib.error { PullError }
+import lib.manifest {
+    MAX_MANIFEST_BYTES, descriptor_digest, layer_digests, parse_manifest, require_schema,
+    select_amd64,
+}
+import lib.store {
+    MAX_BLOB_BYTES, content_digest, digest_hex, prepare_store, record_tag, store_blob,
+}
+
+# The store lx uses when a caller does not pass a root.
+pub const DEFAULT_ROOT: StrView = "/var/lib/lx"
+
+const DEFAULT_REGISTRY: StrView = "registry-1.docker.io"
+const MAX_REDIRECTS: i64 = 4
+
+const ACCEPT_CATALOG: StrView = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+const ACCEPT_IMAGE: StrView = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+const ACCEPT_BLOB: StrView = "application/octet-stream"
+const ACCEPT_TOKEN: StrView = "application/json"
+
+# One HTTP response the exchange has already framed.
+pub struct Reply
+    status: i64
+    www_authenticate: String    # empty when the field is absent
+    docker_digest: String       # Docker-Content-Digest, or empty
+    location: String            # Location, or empty
+    body: Vec<u8>
+
+# One request against `host`. The caller owns connection reuse: a test
+# keeps one stream, and the live client dials per call.
+pub trait Exchange
+    fn call(self: @&Self, host: StrView, req: @Request) -> Result<Reply, PullError>
+
+# What a pull stored. `manifest_digest` is the image manifest, `sha256:` plus hex.
+pub struct PullOutcome
+    name: String
+    tag: String
+    manifest_digest: String
+
+impl PullOutcome
+    # The repository name, `library/alpine` for `alpine:3.20`.
+    pub fn name(self: @PullOutcome) -> StrView
+        self.name.as_view()
+
+    # The tag that was pulled.
+    pub fn tag(self: @PullOutcome) -> StrView
+        self.tag.as_view()
+
+    # The image manifest digest the tag now maps to.
+    pub fn manifest_digest(self: @PullOutcome) -> StrView
+        self.manifest_digest.as_view()
+
+# Send `req` on `client` and read one response, body included.
+pub fn http_exchange<S: Stream>(client: @&Client<S>, req: @Request) -> Result<Reply, PullError>
+    match client.send(req)
+        Ok(_) => pass
+        Err(e) =>
+            let said: String = e.describe()
+            return Err(PullError.Transport(said))
+    let resp: Response = match client.receive()
+        Ok(parsed) => parsed
+        Err(e) =>
+            let said: String = e.describe()
+            return Err(PullError.Transport(said))
+    var body: Vec<u8> = vec_new<u8>()
+    match client.read_body_all(@&body)
+        Ok(_) => pass
+        Err(e) =>
+            let said: String = e.describe()
+            return Err(PullError.Transport(said))
+    let status: i64 = resp.status() as i64
+    Ok(Reply {
+        status: status,
+        www_authenticate: header_owned(@resp, "Www-Authenticate"),
+        docker_digest: header_owned(@resp, "Docker-Content-Digest"),
+        location: header_owned(@resp, "Location"),
+        body: body,
+    })
+
+# Pull `image` (`name:tag` on Docker Hub) into `root`.
+pub fn pull<E: Exchange>(ex: @&E, image: StrView, root: StrView) -> Result<PullOutcome, PullError>
+    let reference: ImageRef = parse_image(image)?
+    let opened: Opened = open_manifest(ex, @reference)?
+    let resolved: Resolved = resolve_image(ex, @reference, opened.token.as_view(), opened.reply)?
+    prepare_store(root)?
+    store_blob(root, resolved.digest.as_view(), @resolved.body)?
+    let config: Vec<u8> = fetch_blob(
+        ex, reference.host.as_view(), reference.name.as_view(),
+        resolved.config.as_view(), opened.token.as_view()
+    )?
+    store_blob(root, resolved.config.as_view(), @config)?
+    var i: i64 = 0
+    while i < resolved.layers.len
+        let layer: StrView = resolved.layers[i].as_view()
+        let bytes: Vec<u8> = fetch_blob(
+            ex, reference.host.as_view(), reference.name.as_view(),
+            layer, opened.token.as_view()
+        )?
+        store_blob(root, layer, @bytes)?
+        i += 1
+    record_tag(
+        root, reference.name.as_view(), reference.tag.as_view(), resolved.digest.as_view()
+    )?
+    Ok(PullOutcome {
+        name: reference.name,
+        tag: reference.tag,
+        manifest_digest: resolved.digest,
+    })
+
+# --------------------------------------------------------------------------
+# Reference and requests
+# --------------------------------------------------------------------------
+
+struct ImageRef
+    host: String
+    name: String
+    tag: String
+
+struct Opened
+    token: String
+    reply: Reply
+
+struct Resolved
+    digest: String
+    body: Vec<u8>
+    config: String
+    layers: Vec<String>
+
+struct Dest
+    host: String
+    path: String
+
+fn parse_image(text: StrView) -> Result<ImageRef, PullError>
+    if text.len == 0
+        return Err(PullError.BadReference(string_from(text)))
+    let colon: i64 = text.rfind(":")
+    if colon >= text.len or colon == 0
+        return Err(PullError.BadReference(string_from(text)))
+    let name: StrView = text.take(colon)
+    let tag: StrView = text.skip(colon + 1)
+    if name.len == 0 or tag.len == 0 or tag.find_byte('/') < tag.len
+        return Err(PullError.BadReference(string_from(text)))
+    var full: String = string_new()
+    if name.find_byte('/') >= name.len
+        full.push_str("library/")
+    full.push_str(name)
+    Ok(ImageRef {
+        host: string_from(DEFAULT_REGISTRY),
+        name: full,
+        tag: string_from(tag),
+    })
+
+fn open_manifest<E: Exchange>(ex: @&E, reference: @ImageRef) -> Result<Opened, PullError>
+    let path: String = manifest_request(reference.name.as_view(), reference.tag.as_view())
+    let first: Reply = get(
+        ex, reference.host.as_view(), path.as_view(), ACCEPT_CATALOG, ""
+    )?
+    if first.status == 200
+        return Ok(Opened { token: string_new(), reply: first })
+    if first.status != 401
+        return Err(PullError.UnexpectedStatus(first.status))
+    let token: String = bearer_token(ex, first.www_authenticate.as_view())?
+    let second: Reply = get(
+        ex, reference.host.as_view(), path.as_view(), ACCEPT_CATALOG, token.as_view()
+    )?
+    if second.status == 401
+        return Err(PullError.Unauthorized)
+    if second.status != 200
+        return Err(PullError.UnexpectedStatus(second.status))
+    Ok(Opened { token: token, reply: second })
+
+fn resolve_image<E: Exchange>(
+    ex: @&E, reference: @ImageRef, token: StrView, reply: Reply
+) -> Result<Resolved, PullError>
+    let doc: Json = parse_manifest(@reply.body)?
+    require_schema(@doc)?
+    let hashed: String = content_checked(@reply.body)?
+    if reply.docker_digest.len() != 0 and not reply.docker_digest.as_view().eq(hashed.as_view())
+        return Err(PullError.DigestMismatch(string_from(reply.docker_digest.as_view())))
+    match doc.get_field("manifests")
+        Some(_) =>
+            let wanted: String = select_amd64(@doc)?
+            let path: String = manifest_request(reference.name.as_view(), wanted.as_view())
+            let child: Reply = get(
+                ex, reference.host.as_view(), path.as_view(), ACCEPT_IMAGE, token
+            )?
+            if child.status != 200
+                return Err(PullError.UnexpectedStatus(child.status))
+            take_image(child, Some(wanted.as_view()))
+        None => take_image(reply, None)
+
+# `expected` is the digest an index named, when this manifest was reached that way.
+fn take_image(reply: Reply, expected: Option<StrView>) -> Result<Resolved, PullError>
+    let hashed: String = content_checked(@reply.body)?
+    if reply.docker_digest.len() != 0 and not reply.docker_digest.as_view().eq(hashed.as_view())
+        return Err(PullError.DigestMismatch(string_from(reply.docker_digest.as_view())))
+    match expected
+        Some(want) =>
+            if not hashed.as_view().eq(want)
+                return Err(PullError.DigestMismatch(hashed))
+        None => pass
+    let doc: Json = parse_manifest(@reply.body)?
+    require_schema(@doc)?
+    match doc.get_field("manifests")
+        Some(_) => return Err(PullError.BadManifest(string_from("nested manifest list")))
+        None => pass
+    let config: String = descriptor_digest(@doc, "config")?
+    let layers: Vec<String> = layer_digests(@doc)?
+    Ok(Resolved {
+        digest: hashed,
+        body: reply.body,
+        config: config,
+        layers: layers,
+    })
+
+fn fetch_blob<E: Exchange>(
+    ex: @&E, host: StrView, name: StrView, digest: StrView, token: StrView
+) -> Result<Vec<u8>, PullError>
+    let _hex: StrView = digest_hex(digest)?
+    let path: String = blob_request(name, digest)
+    let reply: Reply = get(ex, host, path.as_view(), ACCEPT_BLOB, token)?
+    if reply.status != 200
+        return Err(PullError.UnexpectedStatus(reply.status))
+    if reply.body.len > MAX_BLOB_BYTES
+        return Err(PullError.TooLarge(reply.body.len))
+    let body: Vec<u8> = reply.body
+    Ok(body)
+
+fn get<E: Exchange>(
+    ex: @&E, host: StrView, path: StrView, accept: StrView, token: StrView
+) -> Result<Reply, PullError>
+    var hop_host: String = string_from(host)
+    var hop_path: String = string_from(path)
+    var hop_token: String = string_from(token)
+    var redirects: i64 = 0
+    loop
+        let reply: Reply = one_get(
+            ex, hop_host.as_view(), hop_path.as_view(), accept, hop_token.as_view()
+        )?
+        if not is_redirect(reply.status)
+            return Ok(reply)
+        if redirects >= MAX_REDIRECTS
+            return Err(PullError.Transport(string_from("too many redirects")))
+        if reply.location.len() == 0
+            return Err(PullError.Transport(string_from("redirect has no location")))
+        let dest: Dest = resolve_location(hop_host.as_view(), reply.location.as_view())?
+        if not dest.host.as_view().eq(hop_host.as_view())
+            hop_token = string_new()
+        hop_host = dest.host
+        hop_path = dest.path
+        redirects += 1
+
+fn one_get<E: Exchange>(
+    ex: @&E, host: StrView, path: StrView, accept: StrView, token: StrView
+) -> Result<Reply, PullError>
+    var req: Request = Request.new(Method.Get, path)
+    req.add_header("Host", host)
+    req.add_header("User-Agent", "oci-pull")
+    if accept.len != 0
+        req.add_header("Accept", accept)
+    if token.len != 0
+        var auth: String = string_from("Bearer ")
+        auth.push_str(token)
+        req.add_header("Authorization", auth.as_view())
+    ex.call(host, @req)
+
+fn is_redirect(status: i64) -> bool
+    status == 301 or status == 302 or status == 303 or status == 307 or status == 308
+
+fn resolve_location(host: StrView, location: StrView) -> Result<Dest, PullError>
+    let loc: StrView = location.trim()
+    if loc.starts_with("https://")
+        let after: StrView = loc.skip(8)
+        let slash: i64 = after.find_byte('/')
+        let host_text: StrView = if slash < after.len then after.take(slash) else after
+        if host_text.len == 0 or host_text.find_byte(':') < host_text.len
+            return Err(PullError.Transport(string_from("redirect host is not a name")))
+        let path_text: StrView = if slash < after.len then after.skip(slash) else "/"
+        return Ok(Dest { host: string_from(host_text), path: string_from(path_text) })
+    if loc.starts_with("/")
+        return Ok(Dest { host: string_from(host), path: string_from(loc) })
+    Err(PullError.Transport(string_from("redirect is not https")))
+
+fn manifest_request(name: StrView, reference: StrView) -> String
+    var path: String = string_from("/v2/")
+    path.push_str(name)
+    path.push_str("/manifests/")
+    path.push_str(reference)
+    path
+
+fn blob_request(name: StrView, digest: StrView) -> String
+    var path: String = string_from("/v2/")
+    path.push_str(name)
+    path.push_str("/blobs/")
+    path.push_str(digest)
+    path
+
+# --------------------------------------------------------------------------
+# Bearer token
+# --------------------------------------------------------------------------
+
+fn bearer_token<E: Exchange>(ex: @&E, challenge: StrView) -> Result<String, PullError>
+    let parsed: Bearer = parse_bearer(challenge)?
+    var path: String = string_from(parsed.path.as_view())
+    if path.as_view().find_byte('?') < path.len()
+        path.push('&')
+    else
+        path.push('?')
+    path.push_str("service=")
+    percent_encode(parsed.service.as_view(), @&path)
+    path.push_str("&scope=")
+    percent_encode(parsed.scope.as_view(), @&path)
+    let reply: Reply = get(ex, parsed.host.as_view(), path.as_view(), ACCEPT_TOKEN, "")?
+    if reply.status != 200
+        return Err(PullError.BadAuth(string_from("token endpoint refused")))
+    token_from_json(@reply.body)
+
+struct Bearer
+    host: String
+    path: String
+    service: String
+    scope: String
+
+fn parse_bearer(header: StrView) -> Result<Bearer, PullError>
+    let text: StrView = header.trim()
+    if not text.starts_with("Bearer ")
+        return Err(PullError.BadAuth(string_from("challenge is not Bearer")))
+    var rest: StrView = text.skip(7)
+    var realm: String = string_new()
+    var service: String = string_new()
+    var scope: String = string_new()
+    while rest.len > 0
+        rest = rest.trim_start()
+        if rest.len == 0
+            break
+        let eq: i64 = rest.find_byte('=')
+        if eq >= rest.len or eq == 0
+            return Err(PullError.BadAuth(string_from("challenge parameter has no value")))
+        let key: StrView = rest.take(eq)
+        let parsed: Param = parameter_value(rest.skip(eq + 1))?
+        rest = parsed.rest
+        if key.eq("realm")
+            realm = parsed.value
+        else if key.eq("service")
+            service = parsed.value
+        else if key.eq("scope")
+            scope = parsed.value
+    if realm.len() == 0 or service.len() == 0 or scope.len() == 0
+        return Err(PullError.BadAuth(string_from("challenge is missing realm, service or scope")))
+    let located: Dest = https_destination(realm.as_view())?
+    Ok(Bearer {
+        host: located.host,
+        path: located.path,
+        service: service,
+        scope: scope,
+    })
+
+struct Param
+    value: String
+    rest: StrView
+
+# The next parameter's value, and the challenge text after it.
+fn parameter_value(rest: StrView) -> Result<Param, PullError>
+    if rest.len > 0 and rest.get(0) == '"'
+        let quoted: StrView = rest.skip(1)
+        let end: i64 = quoted.find_byte('"')
+        if end >= quoted.len
+            return Err(PullError.BadAuth(string_from("challenge quote is unclosed")))
+        var next: StrView = quoted.skip(end + 1)
+        if next.len > 0 and next.get(0) == ','
+            next = next.skip(1)
+        return Ok(Param { value: string_from(quoted.take(end)), rest: next })
+    let comma: i64 = rest.find_byte(',')
+    let end: i64 = if comma < rest.len then comma else rest.len
+    var next: StrView = rest.skip(end)
+    if next.len > 0 and next.get(0) == ','
+        next = next.skip(1)
+    Ok(Param { value: string_from(rest.take(end).trim()), rest: next })
+
+fn https_destination(url: StrView) -> Result<Dest, PullError>
+    if not url.starts_with("https://")
+        return Err(PullError.BadAuth(string_from("realm is not https")))
+    let after: StrView = url.skip(8)
+    let slash: i64 = after.find_byte('/')
+    let host: StrView = if slash < after.len then after.take(slash) else after
+    if host.len == 0 or host.find_byte(':') < host.len
+        return Err(PullError.BadAuth(string_from("realm host is not a name")))
+    let path: StrView = if slash < after.len then after.skip(slash) else "/"
+    Ok(Dest { host: string_from(host), path: string_from(path) })
+
+fn token_from_json(body: @Vec<u8>) -> Result<String, PullError>
+    if body.len > MAX_MANIFEST_BYTES
+        return Err(PullError.TooLarge(body.len))
+    let doc: Json = match json_parse(body.as_view())
+        Ok(parsed) => parsed
+        Err(_) => return Err(PullError.BadAuth(string_from("token response is not json")))
+    match string_field(@doc, "token")
+        Some(token) => Ok(token)
+        None =>
+            match string_field(@doc, "access_token")
+                Some(token) => Ok(token)
+                None => Err(PullError.BadAuth(string_from("token response has no token")))
+
+fn percent_encode(text: StrView, out: @&String)
+    var i: i64 = 0
+    while i < text.len
+        let b: u8 = text.get(i)
+        if is_unreserved(b)
+            out.push(b)
+        else
+            push_pct(out, b)
+        i += 1
+
+fn is_unreserved(b: u8) -> bool
+    let letter: bool = (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')
+    let digit: bool = b >= '0' and b <= '9'
+    let mark: bool = b == '-' or b == '.' or b == '_' or b == '~'
+    letter or digit or mark
+
+fn push_pct(out: @&String, b: u8)
+    let n: i64 = b as i64
+    let digits: StrView = "0123456789ABCDEF"
+    out.push('%')
+    out.push(digits.get(n / 16))
+    out.push(digits.get(n % 16))
+
+fn content_checked(body: @Vec<u8>) -> Result<String, PullError>
+    let hashed: String = content_digest(body)?
+    let _hex: StrView = digest_hex(hashed.as_view())?
+    Ok(hashed)
+
+fn string_field(doc: @Json, key: StrView) -> Option<String>
+    match doc.get_field(key)
+        None => None
+        Some(value) =>
+            match value.get_string()
+                Some(text) =>
+                    if text.len == 0
+                        None
+                    else
+                        Some(string_from(text))
+                None => None
+
+fn header_owned(resp: @Response, name: StrView) -> String
+    match resp.header(name)
+        Some(value) => string_from(value.trim())
+        None => string_new()
