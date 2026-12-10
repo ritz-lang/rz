@@ -8,15 +8,22 @@ import ritzlib.span { Span, Bytes, span_from_strview }
 import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.string { String, string_new, string_from_bytes }
 import goliath.alloc { allocator_alloc, allocator_free }
-import goliath.blob_id { BlobId }
-import goliath.blob_store { MemoryBlobStore, memory_store_new_in, memory_store_free, memory_store_count, memory_store_get_span }
+import goliath.blob_id { BlobId, blob_id_zero }
+import goliath.blob_store {
+    MemoryBlobStore, SaveKind, memory_store_new_in, memory_store_free, memory_store_count,
+    memory_store_get_span
+}
 import goliath.hosted { memory_store_new, hosted_allocator }
 import ritzlib.result
 import goliath.namespace { Namespace, NsStat, namespace_new, namespace_read, namespace_write, namespace_write_mode, namespace_mkdir, namespace_delete, namespace_exists, namespace_resolve, namespace_stat }
 import goliath.block_store {
-    BlockDevice, block_store_save, block_store_load, BLOCK_SECTOR_SIZE, BLOCK_WRITE_SECTORS
+    BlockDevice, SaveReport, block_store_save, block_store_load, BLOCK_SECTOR_SIZE,
+    BLOCK_WRITE_SECTORS
 }
-import goliath.image { image_size }
+import goliath.image {
+    ImageSink, ImagePart, image_size, image_staged_size, image_write_staged, image_read_part,
+    image_open
+}
 import goliath.error { ErrorCode }
 
 # ---------------------------------------------------------------------------
@@ -120,6 +127,21 @@ fn reads_back(ns: *Namespace, path: StrView, want: StrView) -> bool
     let got: Span<u8> = namespace_read(ns, path)
     got.ptr != null and got.as_strview().eq(want)
 
+# block_store_save's verdict alone, for a test that checks only that
+fn save_code(dev: *BlockDevice, ns: *Namespace) -> ErrorCode
+    match block_store_save(dev, ns)
+        Ok(_) => ErrorCode.Ok
+        Err(code) => code
+
+# The report of a save that must succeed
+[[test_helper]]
+fn saved(dev: *BlockDevice, ns: *Namespace) -> SaveReport
+    match block_store_save(dev, ns)
+        Ok(report) => report
+        Err(_) =>
+            assert false, "the save succeeds"
+            SaveReport { kind: SaveKind.Whole, bytes: 0 }
+
 # ---------------------------------------------------------------------------
 # Persistence
 # ---------------------------------------------------------------------------
@@ -139,7 +161,7 @@ fn test_block_store_survives_reboot() -> i32
     assert namespace_delete(@ns, "/etc/gone") == ErrorCode.Ok
     assert write_text(@ns, "/top", "t") == ErrorCode.Ok
     let blobs: i32 = memory_store_count(@store)
-    assert block_store_save(@dev, @ns) == ErrorCode.Ok
+    assert save_code(@dev, @ns) == ErrorCode.Ok
     memory_store_free(@store)
 
     var store2: MemoryBlobStore = memory_store_new()
@@ -151,7 +173,7 @@ fn test_block_store_survives_reboot() -> i32
     assert memory_store_count(@store2) == blobs
     # The loaded tree is live: change it and round-trip again
     assert write_text(@ns2, "/etc/motd", "v2") == ErrorCode.Ok
-    assert block_store_save(@dev, @ns2) == ErrorCode.Ok
+    assert save_code(@dev, @ns2) == ErrorCode.Ok
     memory_store_free(@store2)
 
     var store3: MemoryBlobStore = memory_store_new()
@@ -172,7 +194,7 @@ fn test_block_store_keeps_modified_and_mode() -> i32
     var ns: Namespace = namespace_new(@store)
     let data: Span<u8> = span_from_strview("kept")
     assert namespace_write_mode(@ns, "/f", @data, 384, 123456789) == ErrorCode.Ok
-    assert block_store_save(@dev, @ns) == ErrorCode.Ok
+    assert save_code(@dev, @ns) == ErrorCode.Ok
     memory_store_free(@store)
 
     var store2: MemoryBlobStore = memory_store_new()
@@ -202,7 +224,7 @@ fn test_block_store_refuses_blank_damaged_and_full() -> i32
 
     ns = namespace_new(@store)
     assert write_text(@ns, "/f", "payload") == ErrorCode.Ok
-    assert block_store_save(@dev, @ns) == ErrorCode.Ok
+    assert save_code(@dev, @ns) == ErrorCode.Ok
 
     # One flipped byte in the image (the first save puts it at sector 2)
     disk.data.set(1124, disk.data.get(1124) ^ 1)
@@ -213,7 +235,7 @@ fn test_block_store_refuses_blank_damaged_and_full() -> i32
 
     # I/O errors surface as such
     disk.fail_io = true
-    assert block_store_save(@dev, @ns) == ErrorCode.IoError
+    assert save_code(@dev, @ns) == ErrorCode.IoError
     var s3: MemoryBlobStore = memory_store_new()
     assert block_store_load(@dev, @s3, @ns2) == ErrorCode.IoError
     memory_store_free(@s3)
@@ -225,7 +247,7 @@ fn test_block_store_refuses_blank_damaged_and_full() -> i32
     let big: Vec<u8> = vec_zeroed<u8>(8192)
     let big_span: Span<u8> = big[0..8192]
     assert namespace_write(@ns, "/big", @big_span) == ErrorCode.Ok
-    assert block_store_save(@tdev, @ns) == ErrorCode.OutOfSpace
+    assert save_code(@tdev, @ns) == ErrorCode.OutOfSpace
     assert tiny.data.get(0) == 0
 
     memory_store_free(@store)
@@ -277,8 +299,8 @@ fn crash_disk(disk: *RamDisk, pad0: i64, pad1: i64) -> bool
     var dev: BlockDevice = ram_device(disk)
     var store: MemoryBlobStore = memory_store_new()
     var ns: Namespace = namespace_new(@store)
-    var ok: bool = crash_tree(@ns, 0, pad0) == ErrorCode.Ok and block_store_save(@dev, @ns) == ErrorCode.Ok
-    ok = ok and crash_tree(@ns, 1, pad1) == ErrorCode.Ok and block_store_save(@dev, @ns) == ErrorCode.Ok
+    var ok: bool = crash_tree(@ns, 0, pad0) == ErrorCode.Ok and save_code(@dev, @ns) == ErrorCode.Ok
+    ok = ok and crash_tree(@ns, 1, pad1) == ErrorCode.Ok and save_code(@dev, @ns) == ErrorCode.Ok
     memory_store_free(@store)
     ok and loaded_gen(@dev) == 1
 
@@ -297,7 +319,7 @@ fn crash_every_sector(pad0: i64, pad1: i64, pad2: i64, torn: bool) -> bool
     if crash_tree(@ns2, 2, pad2) != ErrorCode.Ok
         return false
     probe.written = 0
-    if block_store_save(@pdev, @ns2) != ErrorCode.Ok or loaded_gen(@pdev) != 2
+    if save_code(@pdev, @ns2) != ErrorCode.Ok or loaded_gen(@pdev) != 2
         return false
     let total: i64 = probe.written
     ram_free(@probe)
@@ -313,7 +335,7 @@ fn crash_every_sector(pad0: i64, pad1: i64, pad2: i64, torn: bool) -> bool
         disk.written = 0
         disk.write_budget = n
         disk.torn = torn
-        let rc: ErrorCode = block_store_save(@dev, @ns2)
+        let rc: ErrorCode = save_code(@dev, @ns2)
         disk.write_budget = -1
         let g: i32 = loaded_gen(@dev)
         if n < total
@@ -325,7 +347,7 @@ fn crash_every_sector(pad0: i64, pad1: i64, pad2: i64, torn: bool) -> bool
         # The store keeps working after the crash
         var s3: MemoryBlobStore = memory_store_new()
         var ns3: Namespace = namespace_new(@s3)
-        if crash_tree(@ns3, 3, pad0 + 700) != ErrorCode.Ok or block_store_save(@dev, @ns3) != ErrorCode.Ok
+        if crash_tree(@ns3, 3, pad0 + 700) != ErrorCode.Ok or save_code(@dev, @ns3) != ErrorCode.Ok
             return false
         memory_store_free(@s3)
         if loaded_gen(@dev) != 3
@@ -363,12 +385,12 @@ fn test_block_store_out_of_space_keeps_previous() -> i32
     var k: u8 = 0
     while k < 6
         assert crash_tree(@ns, k, 3000) == ErrorCode.Ok
-        assert block_store_save(@dev, @ns) == ErrorCode.Ok
+        assert save_code(@dev, @ns) == ErrorCode.Ok
         assert loaded_gen(@dev) == k as i32
         k = k + 1
     # Too big to fit beside generation 5: refused, 5 still loads
     assert crash_tree(@ns, 6, 9000) == ErrorCode.Ok
-    assert block_store_save(@dev, @ns) == ErrorCode.OutOfSpace
+    assert save_code(@dev, @ns) == ErrorCode.OutOfSpace
     assert loaded_gen(@dev) == 5
     memory_store_free(@store)
     ram_free(@disk)
@@ -399,11 +421,11 @@ fn test_block_store_save_flushes_image_then_header() -> i32
     var store: MemoryBlobStore = memory_store_new()
     var ns: Namespace = namespace_new(@store)
     assert write_text(@ns, "/f", "first") == ErrorCode.Ok
-    assert block_store_save(@dev, @ns) == ErrorCode.Ok
+    assert save_code(@dev, @ns) == ErrorCode.Ok
     assert durable_order(disk.log.as_view())
     disk.log.clear()
     assert write_text(@ns, "/f", "second") == ErrorCode.Ok
-    assert block_store_save(@dev, @ns) == ErrorCode.Ok
+    assert save_code(@dev, @ns) == ErrorCode.Ok
     assert durable_order(disk.log.as_view())
     var store2: MemoryBlobStore = memory_store_new()
     var ns2: Namespace
@@ -430,7 +452,7 @@ fn test_block_store_save_batches_image_writes() -> i32
     let sectors: i64 = ((image_size(@ns) + 511) / 512) as i64
     let writes: i64 = (sectors + BLOCK_WRITE_SECTORS as i64 - 1) / BLOCK_WRITE_SECTORS as i64
     assert writes > 1, "the image takes more than one request"
-    assert block_store_save(@dev, @ns) == ErrorCode.Ok
+    assert save_code(@dev, @ns) == ErrorCode.Ok
     assert disk.log.len() == writes + 3
     assert durable_order(disk.log.as_view())
     assert disk.largest_write == BLOCK_WRITE_SECTORS as i64
@@ -453,11 +475,11 @@ fn test_block_store_failed_flush_keeps_previous() -> i32
     var store: MemoryBlobStore = memory_store_new()
     var ns: Namespace = namespace_new(@store)
     assert write_text(@ns, "/f", "old") == ErrorCode.Ok
-    assert block_store_save(@dev, @ns) == ErrorCode.Ok
+    assert save_code(@dev, @ns) == ErrorCode.Ok
     disk.log.clear()
     disk.fail_flush = true
     assert write_text(@ns, "/f", "new") == ErrorCode.Ok
-    assert block_store_save(@dev, @ns) == ErrorCode.IoError
+    assert save_code(@dev, @ns) == ErrorCode.IoError
     assert not disk.log.as_view().contains("H")
     disk.fail_flush = false
     var store2: MemoryBlobStore = memory_store_new()
@@ -467,6 +489,355 @@ fn test_block_store_failed_flush_keeps_previous() -> i32
     memory_store_free(@store2)
     memory_store_free(@store)
     ram_free(@disk)
+    0
+
+# ---------------------------------------------------------------------------
+# Incremental saves
+# ---------------------------------------------------------------------------
+
+# `len` bytes, each `seed` plus its index, at `path`
+fn fill(ns: *Namespace, path: StrView, len: i64, seed: u8) -> ErrorCode
+    var bytes: Vec<u8> = vec_zeroed<u8>(len)
+    for i in 0..len
+        bytes.set(i, (i +% seed as i64) as u8)
+    let data: Span<u8> = bytes[0..len]
+    namespace_write(ns, path, @data)
+
+# Whether `path` holds what fill(`len`, `seed`) wrote
+fn filled(ns: *Namespace, path: StrView, len: i64, seed: u8) -> bool
+    let got: Span<u8> = namespace_read(ns, path)
+    if got.ptr == null or got.len != len
+        return false
+    for i in 0..len
+        if got[i] != (i +% seed as i64) as u8
+            return false
+    true
+
+# "/d/f" and a letter: file `k` of the many-files tree
+fn file_name(k: i64) -> String
+    var name: String = string_from("/d/f")
+    name.push(('a' as i64 + k) as u8)
+    name
+
+const MANY_FILES: i64 = 20
+const MANY_FILE_BYTES: i64 = 8000
+
+# MANY_FILES files of MANY_FILE_BYTES each under /d, file k seeded k
+fn many_files(ns: *Namespace) -> bool
+    if namespace_mkdir(ns, "/d") != ErrorCode.Ok
+        return false
+    for k in 0..MANY_FILES
+        let name: String = file_name(k)
+        if fill(ns, name.as_view(), MANY_FILE_BYTES, k as u8) != ErrorCode.Ok
+            return false
+    true
+
+# Whether a reboot of `dev` reads the many-files tree, file `changed` holding
+# `changed_len` bytes seeded 99 (-1: none changed)
+fn many_files_load(dev: *BlockDevice, changed: i64, changed_len: i64) -> bool
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace
+    var ok: bool = block_store_load(dev, @store, @ns) == ErrorCode.Ok
+    var k: i64 = 0
+    while ok and k < MANY_FILES
+        let name: String = file_name(k)
+        if k == changed
+            ok = filled(@ns, name.as_view(), changed_len, 99)
+        else
+            ok = filled(@ns, name.as_view(), MANY_FILE_BYTES, k as u8)
+        k = k + 1
+    memory_store_free(@store)
+    ok
+
+# The first save writes the whole tree; after one small file changes, the
+# next writes only that file and the directories above it, and the disk
+# still loads every file.
+[[test]]
+fn test_block_store_save_writes_only_what_changed() -> i32
+    var disk: RamDisk = ram_new(2048)
+    var dev: BlockDevice = ram_device(@disk)
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert many_files(@ns)
+    let first: SaveReport = saved(@dev, @ns)
+    assert first.kind == SaveKind.Whole
+    assert first.bytes == image_size(@ns)
+
+    let name: String = file_name(7)
+    assert fill(@ns, name.as_view(), 10, 99) == ErrorCode.Ok
+    disk.written = 0
+    disk.log.clear()
+    let second: SaveReport = saved(@dev, @ns)
+    assert second.kind == SaveKind.Changes
+    assert second.bytes < MANY_FILE_BYTES as u64, "less than one unchanged file"
+    # Its image sectors and the one header, nothing else
+    assert disk.written == (((second.bytes + 511) / 512) + 1) as i64
+    assert durable_order(disk.log.as_view())
+    assert many_files_load(@dev, 7, 10)
+    memory_store_free(@store)
+    ram_free(@disk)
+    0
+
+# A store loaded from the disk knows what the disk holds: its first save
+# writes only what changed since.
+[[test]]
+fn test_block_store_loaded_store_saves_only_changes() -> i32
+    var disk: RamDisk = ram_new(2048)
+    var dev: BlockDevice = ram_device(@disk)
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert many_files(@ns)
+    assert saved(@dev, @ns).kind == SaveKind.Whole
+    memory_store_free(@store)
+
+    var store2: MemoryBlobStore = memory_store_new()
+    var ns2: Namespace
+    assert block_store_load(@dev, @store2, @ns2) == ErrorCode.Ok
+    let name: String = file_name(3)
+    assert fill(@ns2, name.as_view(), 20, 99) == ErrorCode.Ok
+    let report: SaveReport = saved(@dev, @ns2)
+    assert report.kind == SaveKind.Changes
+    assert report.bytes < MANY_FILE_BYTES as u64
+    assert many_files_load(@dev, 3, 20)
+    memory_store_free(@store2)
+    ram_free(@disk)
+    0
+
+# A store that last saved to another disk can't know what this one holds:
+# its save to it writes the whole tree, which then loads whole.
+[[test]]
+fn test_block_store_save_to_another_disk_writes_the_whole_tree() -> i32
+    var disk1: RamDisk = ram_new(2048)
+    var dev1: BlockDevice = ram_device(@disk1)
+    var disk2: RamDisk = ram_new(2048)
+    var dev2: BlockDevice = ram_device(@disk2)
+    # disk2 holds another tree, saved by another store
+    var other: MemoryBlobStore = memory_store_new()
+    var ons: Namespace = namespace_new(@other)
+    assert write_text(@ons, "/other", "other") == ErrorCode.Ok
+    assert saved(@dev2, @ons).kind == SaveKind.Whole
+    memory_store_free(@other)
+
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert many_files(@ns)
+    assert saved(@dev1, @ns).kind == SaveKind.Whole
+    let name: String = file_name(0)
+    assert fill(@ns, name.as_view(), 5, 99) == ErrorCode.Ok
+    let report: SaveReport = saved(@dev2, @ns)
+    assert report.kind == SaveKind.Whole
+    assert report.bytes == image_size(@ns)
+    assert many_files_load(@dev2, 0, 5)
+    memory_store_free(@store)
+    ram_free(@disk1)
+    ram_free(@disk2)
+    0
+
+# A save cut short leaves its changes unsaved: the next save writes them
+# again, and the disk then loads them.
+[[test]]
+fn test_block_store_failed_save_writes_its_changes_next_time() -> i32
+    var disk: RamDisk = ram_new(2048)
+    var dev: BlockDevice = ram_device(@disk)
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert many_files(@ns)
+    assert saved(@dev, @ns).kind == SaveKind.Whole
+    let name: String = file_name(5)
+    assert fill(@ns, name.as_view(), 3000, 99) == ErrorCode.Ok
+    disk.written = 0
+    disk.write_budget = 2
+    assert save_code(@dev, @ns) == ErrorCode.IoError
+    disk.write_budget = -1
+    assert many_files_load(@dev, -1, 0)
+    assert saved(@dev, @ns).kind == SaveKind.Changes
+    assert many_files_load(@dev, 5, 3000)
+    memory_store_free(@store)
+    ram_free(@disk)
+    0
+
+# Saves of a file rewritten over and over pile old copies up on the disk;
+# before they outgrow it the save writes the whole tree afresh, so a disk a
+# few times the tree's size takes any number of saves.
+[[test]]
+fn test_block_store_rewrites_compact_the_disk() -> i32
+    var disk: RamDisk = ram_new(40)
+    var dev: BlockDevice = ram_device(@disk)
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    var wholes: i64 = 0
+    for k in 0..30
+        assert fill(@ns, "/f", 3000, k as u8) == ErrorCode.Ok
+        if saved(@dev, @ns).kind == SaveKind.Whole
+            wholes = wholes + 1
+        var s2: MemoryBlobStore = memory_store_new()
+        var ns2: Namespace
+        assert block_store_load(@dev, @s2, @ns2) == ErrorCode.Ok
+        assert filled(@ns2, "/f", 3000, k as u8)
+        memory_store_free(@s2)
+    assert wholes > 1, "compacted at least once"
+    assert wholes < 30, "and appended in between"
+    memory_store_free(@store)
+    ram_free(@disk)
+    0
+
+# An ImageSink that keeps what it is sent
+fn keep_bytes(ctx: *u8, data: *u8, len: i64) -> bool
+    let out: *Vec<u8> = ctx as *Vec<u8>
+    for i in 0..len
+        if not out.push(*(data + i))
+            return false
+    true
+
+# The image image_write_staged sends for `ns`
+[[test_helper]]
+fn staged_image(ns: *Namespace) -> Vec<u8>
+    var out: Vec<u8> = vec_zeroed<u8>(0)
+    var sink: ImageSink = ImageSink { ctx: @out as *u8, write: keep_bytes }
+    assert image_write_staged(ns, @sink), "the sink takes every byte"
+    out
+
+# The root and length image_read_part finds in `bytes`; fails the test on Err
+[[test_helper]]
+fn read_part(bytes: Span<u8>, store: *MemoryBlobStore) -> ImagePart
+    match image_read_part(bytes, store)
+        Ok(part) => part
+        Err(_) =>
+            assert false, "the image reads"
+            ImagePart { root: blob_id_zero(), len: 0 }
+
+# An image of the staged changes carries only them; read into a store after
+# the whole image it changes, its root opens the changed tree, and on its
+# own it is not a whole tree.
+[[test]]
+fn test_image_of_changes_opens_on_top_of_the_whole_image() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert write_text(@ns, "/a", "one") == ErrorCode.Ok
+    assert write_text(@ns, "/b", "two") == ErrorCode.Ok
+    store.stage(SaveKind.Whole)
+    let whole: Vec<u8> = staged_image(@ns)
+    assert whole.len() as u64 == image_size(@ns)
+    store.settle(true, 1)
+    assert write_text(@ns, "/b", "changed") == ErrorCode.Ok
+    store.stage(SaveKind.Changes)
+    let changes: Vec<u8> = staged_image(@ns)
+    assert changes.len() as u64 == image_staged_size(@ns)
+    assert changes.len() as u64 < image_size(@ns)
+    store.settle(true, 2)
+
+    var loaded: MemoryBlobStore = memory_store_new()
+    let first: ImagePart = read_part(whole[0..whole.len()], @loaded)
+    assert first.len == whole.len()
+    let last: ImagePart = read_part(changes[0..changes.len()], @loaded)
+    var ns2: Namespace
+    assert image_open(@loaded, last.root, @ns2) == ErrorCode.Ok
+    assert reads_back(@ns2, "/a", "one")
+    assert reads_back(@ns2, "/b", "changed")
+
+    var alone: MemoryBlobStore = memory_store_new()
+    let only: ImagePart = read_part(changes[0..changes.len()], @alone)
+    var ns3: Namespace
+    assert image_open(@alone, only.root, @ns3) == ErrorCode.CorruptBlob
+    memory_store_free(@alone)
+    memory_store_free(@loaded)
+    memory_store_free(@store)
+    0
+
+# FNV-1a 64 of `bytes`: the slot header's checksum
+fn fnv1a(bytes: [u8]) -> u64
+    var h: u64 = 14695981039346656037
+    for b in bytes
+        h = (h ^ b as u64) *% 1099511628211
+    h
+
+# Rewrite slot header `idx` of `disk` as the version 2 header naming the same
+# image: version 2, no root, its checksum recomputed
+fn as_version_2(disk: *RamDisk, idx: i64)
+    let sector: [u8] = disk.data[idx * 512..idx * 512 + 512]
+    sector[8] = 2
+    for i in 40..72
+        sector[i] = 0
+    let sum: u64 = fnv1a(sector[0..504])
+    for i in 0..8
+        sector[504 + i] = ((sum >> (i * 8) as u64) & 255) as u8
+
+# A disk a version 2 kernel saved (one whole image, no root in the header)
+# still loads, and the store loaded from it saves only its changes on top.
+[[test]]
+fn test_block_store_loads_a_version_2_disk() -> i32
+    var disk: RamDisk = ram_new(2048)
+    var dev: BlockDevice = ram_device(@disk)
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert many_files(@ns)
+    assert saved(@dev, @ns).kind == SaveKind.Whole
+    memory_store_free(@store)
+    as_version_2(@disk, 0)
+
+    var store2: MemoryBlobStore = memory_store_new()
+    var ns2: Namespace
+    assert block_store_load(@dev, @store2, @ns2) == ErrorCode.Ok
+    let name: String = file_name(9)
+    assert fill(@ns2, name.as_view(), 4, 99) == ErrorCode.Ok
+    assert saved(@dev, @ns2).kind == SaveKind.Changes
+    assert many_files_load(@dev, 9, 4)
+    memory_store_free(@store2)
+    ram_free(@disk)
+    0
+
+# On a disk holding generations 0 and 1 of one store's tree, cut that
+# store's save of generation 2 (only what changed) after every number of
+# sectors: the disk loads 1 until the save is whole, then 2.
+fn crash_append_every_sector(torn: bool) -> bool
+    var n: i64 = 0
+    var total: i64 = -1
+    while total < 0 or n <= total
+        var disk: RamDisk = ram_new(256)
+        var dev: BlockDevice = ram_device(@disk)
+        var store: MemoryBlobStore = memory_store_new()
+        var ns: Namespace = namespace_new(@store)
+        if crash_tree(@ns, 0, 3000) != ErrorCode.Ok or save_code(@dev, @ns) != ErrorCode.Ok
+            return false
+        if crash_tree(@ns, 1, 3000) != ErrorCode.Ok or save_code(@dev, @ns) != ErrorCode.Ok
+            return false
+        if crash_tree(@ns, 2, 100) != ErrorCode.Ok
+            return false
+        disk.written = 0
+        if total >= 0
+            disk.write_budget = n
+            disk.torn = torn
+        let rc: ErrorCode = save_code(@dev, @ns)
+        disk.write_budget = -1
+        let g: i32 = loaded_gen(@dev)
+        if total < 0
+            # The probe: an uncut save, to count its sectors
+            if rc != ErrorCode.Ok or g != 2
+                return false
+            total = disk.written
+        else if n < total
+            if rc != ErrorCode.IoError or g != 1
+                return false
+            # The same store saves again, whole or not, and loads
+            if save_code(@dev, @ns) != ErrorCode.Ok or loaded_gen(@dev) != 2
+                return false
+            n = n + 1
+        else
+            if rc != ErrorCode.Ok or g != 2
+                return false
+            n = n + 1
+        memory_store_free(@store)
+        ram_free(@disk)
+    true
+
+[[test]]
+fn test_block_store_append_cut_at_every_sector() -> i32
+    assert crash_append_every_sector(false)
+    0
+
+[[test]]
+fn test_block_store_append_torn_at_every_sector() -> i32
+    assert crash_append_every_sector(true)
     0
 
 # ---------------------------------------------------------------------------

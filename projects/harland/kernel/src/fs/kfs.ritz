@@ -165,8 +165,6 @@ var g_kfs_initialized: bool = false
 # and apply them when the Persist is built.
 var g_kfs_fault_persist: bool = false
 var g_kfs_fault_sync: bool = false
-# When kfs_save last ran (time_ns; 0 = never), for kfs_save_later's debounce
-var g_kfs_last_save_ns: u64 = 0
 # The file clock (kfs_clock): this boot's offset, and the last time it gave.
 var g_kfs_clock_base: u64 = 0
 var g_kfs_clock_last: u64 = 0
@@ -327,19 +325,15 @@ pub fn kfs_blob_count() -> i32
 pub fn kfs_save() -> i32
     if not kfs_has_storage()
         return Errno.NoDev as i32
-    let rc: i32 = kfs_rc(persist_save(@g_kfs_persist))
-    # A failing disk is not retried harder either: the next save is still a
-    # debounce interval away.
-    g_kfs_last_save_ns = time_ns()
-    rc
+    kfs_rc(persist_save(@g_kfs_persist))
 
 # What the saves to the storage device have cost so far (/sys/storage):
 # all zero before the first, and with no storage device.
 pub fn kfs_save_stats() -> SaveStats
     g_kfs_persist.stats
 
-# Save the persistent subtree if a commit is owed a save: process exit,
-# init's exit and the ACPI power-off. If a parked process holds the save
+# Save the persistent subtree if a commit is owed a save, now: init's exit,
+# the ACPI power-off and reboot. If a parked process holds the save
 # gate, this waits for it rather than skip the save or write beside it
 # (fs/persist.ritz persist_flush_pending). Its callers can't hand an error
 # to anyone (the process is gone, or the machine is going down), so a
@@ -354,24 +348,22 @@ pub fn kfs_flush_pending()
             klog_dec(0 - e as i64)
             klog("\n")
 
-# How long a save on close is deferred after the last one: a burst of
-# writes then costs one disk image, not one per file.
+# How long a burst of /var changes is gathered into one save: a build's
+# closes and exits then cost a save per window, each writing only what
+# changed, not one per file.
 const SAVE_DEBOUNCE_NS: u64 = 200000000
 
-# Save the persistent subtree, at most once per SAVE_DEBOUNCE_NS. The
-# syscalls call this when a written /var file closes, so a program that
-# writes a hundred files in one go saves once and the next write past the
-# window saves again. A deferred save is not lost: kfs_save (the Sync
-# syscall) and the power-off path both save unconditionally. 0, or an Errno
-# (NoDev without storage).
+# Save the persistent subtree if a change is owed a save and SAVE_DEBOUNCE_NS
+# has passed since the last save ended (fs/persist.ritz Persist.save_later).
+# The syscalls call this when a written /var file closes, and every process
+# exit does. A lone change after a quiet spell saves at once. A save deferred
+# is not lost: the next close or exit past the window makes it, and kfs_save
+# (the Sync syscall), the power-off and reboot save unconditionally. 0, or an
+# Errno (NoDev without storage).
 pub fn kfs_save_later() -> i32
     if not kfs_has_storage()
         return Errno.NoDev as i32
-    let now: u64 = time_ns()
-    # The commit left `pending` set; a save past the window clears it.
-    if g_kfs_last_save_ns != 0 and now - g_kfs_last_save_ns < SAVE_DEBOUNCE_NS
-        return KFS_OK
-    kfs_save()
+    kfs_rc(g_kfs_persist.save_later(SAVE_DEBOUNCE_NS))
 
 # Fault injection (AGAST #4833, redefined by #4835; the fault-persist and
 # fault-sync boot options): with fault-persist every /var commit (a plain

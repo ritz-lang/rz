@@ -10,7 +10,8 @@
 #     change the tree being serialized. A caller that finds the gate held
 #     parks (SaveGate.park) until the holder releases it.
 #   * plain commits: a file or directory is published at once and the save
-#     is owed (`pending`) until one succeeds (kfs debounces it).
+#     is owed (`pending`) until one succeeds. Persist.save_later debounces
+#     it: a burst of commits costs one save per window.
 #   * removes (unlink, rmdir): a plain commit of the entry's absence.
 #   * durable commits, an O_SYNC fd's last close: prepare (fork the tree and
 #     commit the file into the fork), persist (save the fork), publish
@@ -31,8 +32,7 @@ import ritzlib.option
 import syscall.errno { Errno }
 import fs.open_plan { WriteMode }
 import goliath.namespace { Namespace, NsStat, namespace_exists, namespace_stat, namespace_read, namespace_write_at, namespace_write_mode, namespace_mkdir, namespace_mkdir_mode, namespace_delete, namespace_fork, namespace_adopt, namespace_drop, namespace_link }
-import goliath.block_store { BlockDevice, block_store_save }
-import goliath.image { image_size }
+import goliath.block_store { BlockDevice, SaveReport, block_store_save }
 import goliath.error { ErrorCode }
 
 # The ErrorCode as a Result (kfs's runtime-tree writes use it too)
@@ -94,7 +94,8 @@ fn gate_leave(g: *SaveGate)
 # ============================================================================
 
 # What the saves that reached the storage device and returned Ok cost
-# (/sys/storage): how many, and the last one's duration and image bytes.
+# (/sys/storage): how many, and the last one's duration and the image bytes
+# it wrote (only what changed, unless it wrote the whole tree afresh).
 pub struct SaveStats
     saves: u64
     last_ns: u64
@@ -105,7 +106,8 @@ pub struct Persist
     dev: Option<*BlockDevice>   # the storage device, if there is one
     gate: SaveGate
     pending: bool               # a commit is published but not yet saved
-    clock: fn() -> u64          # ns on a monotonic clock, to time a save
+    saved_at: Option<u64>       # when the last save ended, Ok or not
+    clock: fn() -> u64          # ns on a monotonic clock
     stats: SaveStats
     # Fault injection (the fault-persist and fault-sync boot options, #4833):
     # every commit, plain or durable, fails EIO before it changes anything;
@@ -120,6 +122,7 @@ pub fn persist_new(ns: *Namespace, dev: Option<*BlockDevice>, gate: SaveGate,
         dev: dev,
         gate: gate,
         pending: false,
+        saved_at: None,
         clock: clock,
         stats: SaveStats { saves: 0, last_ns: 0, last_bytes: 0 },
         fault_persist: false,
@@ -151,13 +154,17 @@ fn save_held(p: *Persist, ns: *Namespace) -> Result<(), Errno>
                 return Err(Errno.Io)
             let clock: fn() -> u64 = p.clock
             let began: u64 = clock()
-            persist_checked(block_store_save(dev, ns))?
+            let saved: Result<SaveReport, ErrorCode> = block_store_save(dev, ns)
             let ended: u64 = clock()
-            var took: u64 = 0
-            if ended > began
-                took = ended - began
-            let bytes: u64 = image_size(ns)
-            p.stats = SaveStats { saves: p.stats.saves + 1, last_ns: took, last_bytes: bytes }
+            p.saved_at = Some(ended)
+            let report: SaveReport = match saved
+                Ok(r) => r
+                Err(code) => return persist_checked(code)
+            p.stats = SaveStats {
+                saves: p.stats.saves + 1,
+                last_ns: elapsed(ended, began),
+                last_bytes: report.bytes
+            }
             Ok(())
         None => Err(Errno.NoDev)
 
@@ -171,7 +178,44 @@ pub fn persist_save(p: *Persist) -> Result<(), Errno>
     gate_leave(@(*p).gate)
     r
 
-# Save the subtree if a commit is owed one: the power-off and process-exit
+# The ns from `since` to `now`; 0 for a `since` the clock has not reached
+fn elapsed(now: u64, since: u64) -> u64
+    if now > since then now - since else 0
+
+impl Persist
+    # Whether a save is owed and `window_ns` has passed since the last save
+    # ended. A lone commit after a quiet spell is due at once; a burst of
+    # them is due once per window however long each save takes, and a
+    # failing disk is not retried faster than that either.
+    fn save_due(self: @Persist, window_ns: u64) -> bool
+        if not self.pending
+            return false
+        match self.saved_at
+            Some(at) =>
+                let clock: fn() -> u64 = self.clock
+                elapsed(clock(), at) >= window_ns
+            None => true
+
+    # Save the subtree if a commit is owed one and its window has passed
+    # (save_due): what a written file's close and a process's exit call, so
+    # a build's closes and exits cost a save per window, not one each. A
+    # save still owed after the burst is made by the next of these past the
+    # window, by Sync (persist_save) or by the power-off
+    # (persist_flush_pending).
+    pub fn save_later(self: @&Persist, window_ns: u64) -> Result<(), Errno>
+        if not self.save_due(window_ns)
+            return Ok(())
+        gate_enter(@self.gate)?
+        var r: Result<(), Errno> = Ok(())
+        # A save the gate's holder made may have paid what was owed
+        if self.save_due(window_ns)
+            r = save_held(self, self.ns)
+            if r.is_ok()
+                self.pending = false
+        gate_leave(@self.gate)
+        r
+
+# Save the subtree if a commit is owed one: the power-off and init's exit
 # save. It takes the gate like any save, so if a parked caller holds it,
 # this waits for that caller to finish (whose save may carry the change)
 # and then decides; it never skips a pending change and never writes beside

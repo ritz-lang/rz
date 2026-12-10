@@ -447,9 +447,10 @@ HOME_WRITE_TEXT = f"rzsh> echo {HOME_PERSIST_TOKEN} > {HOME_PERSIST_FILE}"
 HOME_READ_KEYS = typed_line(f"cat {HOME_PERSIST_FILE}").removesuffix("ret")
 HOME_READ_TEXT = f"rzsh> cat {HOME_PERSIST_FILE}"
 
-# The /home save checks (--home-persist write, after the token). Every close
-# of a written /home file saves the whole /home image, so a save must neither
-# take long nor stop the rest of the system while it runs. `seq` fills /tmp
+# The /home save checks (--home-persist write, after the token). A close of
+# a written /home file saves what changed (at most once per debounce
+# window), so a save must neither take long nor stop the rest of the system
+# while it runs. `seq` fills /tmp
 # with 1,050,895 bytes (just over 1 MiB, no disk involved), and copying it
 # into /home must save it: /sys/storage counts one more save, of an image
 # at least that big, which took at most HOME_SAVE_BUDGET_S on the kernel's
@@ -457,7 +458,7 @@ HOME_READ_TEXT = f"rzsh> cat {HOME_PERSIST_FILE}"
 # shell's round trip can't time the save; it is printed beside the same
 # copy into /tmp.) Then keys are typed and timed twice: once with nothing
 # saving, and once just after a small file is copied into /home in the
-# background, which saves that 1 MiB image again. Each key of the second
+# background, which saves it. Each key of the second
 # run must show within the key budget of the first run's slowest (the
 # screendumps' own cost): the shell, the session and the kernel keep
 # running while the disk works.

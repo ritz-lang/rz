@@ -1,57 +1,87 @@
 # BlockStore - a goliath image on a block device (AGAST #1881)
 #
-# The kernel's persistent filesystem: the same image goliath.file_store keeps
-# in a host file (goliath.image), behind two one-sector slot headers, on any
+# The kernel's persistent filesystem: the images goliath.file_store keeps in
+# a host file (goliath.image), behind two one-sector slot headers, on any
 # device that reads and writes 512-byte sectors. The device is a BlockDevice
 # (an opaque handle and three functions), so the kernel passes its virtio-blk
 # driver and a test passes a RAM disk.
 #
 # Layout (integers little-endian):
 #
-#     sector 0, 1  two slot headers, each naming one image
+#     sector 0, 1  two slot headers, each naming one chain of images
 #                    0   magic       "GOLIATHB"   8 bytes
-#                    8   version     u32 = 2
+#                    8   version     u32 = 3 (2: a chain of one image, no root)
 #                    12  sector      u32 = 512
 #                    16  generation  u64 >= 1     newer saves count higher
-#                    24  image_lba   u64          first sector of the image
-#                    32  image_len   u64          bytes of image
-#                    40  zero up to 504
+#                    24  chain_lba   u64          first sector of the chain
+#                    32  chain_len   u64          bytes of chain
+#                    40  root        BlobId       the last image's root, so
+#                                                 copies of two trees differ
+#                    72  zero up to 504
 #                    504 checksum    u64          FNV-1a 64 of bytes 0..504
-#     sector 2..   images, each zero padded to a whole sector
+#     sector 2..   chains, each image in one starting on a sector boundary
+#
+# A chain is a whole image of the tree followed by images that each hold
+# only the blobs one later save changed (goliath.image's staged images). Its
+# tree is the last image's root, over the blobs of all of them.
+#
+# A save writes only what changed (SaveKind.Changes): it appends an image of
+# the blobs the store does not know to be on the disk (MemoryBlobStore.stage)
+# after the chain in use, and names the longer chain in the other header.
+# Each append leaves the blobs it replaces behind, so when the chain would
+# outgrow twice the tree, or leave no room for a whole image beside it, the
+# save writes the whole tree afresh (SaveKind.Whole) as a new chain where it
+# doesn't overlap the one in use: ahead of it if it fits, otherwise after
+# it. A store synced with another disk, or another copy of this one, writes
+# whole too: what it knows is on disk is checked against the header it last
+# wrote or loaded (its tag, the header checksum).
 #
 # Crash safety (AGAST #4226): load takes the valid header with the highest
-# generation. Save never touches that header or its image: it writes the new
-# image where it doesn't overlap the one in use (ahead of it if it fits,
-# otherwise after it), then the other header, with the next generation. So
-# until that last one-sector write lands the disk still loads the previous
-# tree; a header cut mid-sector fails its checksum and is skipped. The image
-# needs room for itself beside the one in use.
+# generation. Save never writes inside the chain that header names, nor the
+# header itself: the new images go past the chain's end or beside it, then
+# the other header names the result with the next generation. So until that
+# last one-sector write lands the disk still loads the previous tree; a
+# header cut mid-sector fails its checksum and is skipped.
 #
 # Write-back caches (AGAST #4835): a disk that acknowledges a write before
 # it reaches the media (NVMe, AHCI with its write cache on) may make the
-# header durable before the image it names. So a save is image, flush,
-# header, flush: the header is written only once the image is on the media,
-# and the save returns Ok only once the header is too. A failed flush fails
-# the save before the header is written.
+# header durable before the images it names. So a save is images, flush,
+# header, flush: the header is written only once the images are on the
+# media, and the save returns Ok only once the header is too. A failed flush
+# fails the save before the header is written.
 #
-# Free space needs no map: the store is in memory and the image holds only
-# live blobs, so a deleted file's blobs are gone from the next save.
+# Free space needs no map: the store is in memory and a whole image holds
+# only live blobs, so a deleted file's blobs are gone from the next one.
 
 import ritzlib.memory { Allocator }
 import ritzlib.strview { StrView }
 import ritzlib.span { Span, span_from_ptr }
 import goliath.alloc { allocator_alloc, allocator_free }
-import goliath.blob_store { MemoryBlobStore, memory_store_allocator }
-import goliath.namespace { Namespace, namespace_store }
-import goliath.image { ImageSink, image_size, image_write, image_load, image_put_le, image_get_le }
+import goliath.blob_id { BlobId }
+import goliath.blob_store { MemoryBlobStore, SaveKind, memory_store_allocator }
+import goliath.namespace { Namespace, namespace_store, namespace_root }
+import goliath.image {
+    ImageSink, ImagePart, image_size, image_staged_size, image_write_staged, image_read_part,
+    image_open, image_put_le, image_get_le
+}
 import goliath.error { ErrorCode }
+import ritzlib.result
+import ritzlib.option
 
 pub const BLOCK_SECTOR_SIZE: i64 = 512
-pub const BLOCK_STORE_VERSION: u32 = 2
+pub const BLOCK_STORE_VERSION: u32 = 3
+# The version before chains: one whole image, no root in the header
+const BLOCK_STORE_VERSION_ONE_IMAGE: u32 = 2
 
 # Sectors before the first image: the two slot headers
 const BLOCK_HEADERS: u64 = 2
+const BLOCK_ROOT_AT: i64 = 40
 const BLOCK_CHECKSUM_AT: i64 = 504
+
+# A chain may grow to twice the whole image plus this many sectors before a
+# save writes the tree afresh: a small tree appends a while rather than
+# rewriting itself every other save.
+const COMPACT_SLACK_SECTORS: u64 = 64
 
 # Sectors per device call when loading (one page)
 const BLOCK_IO_SECTORS: u32 = 8
@@ -107,6 +137,7 @@ struct SlotHeader
     generation: u64
     lba: u64
     len: u64
+    tag: u64            # its checksum: which copy of the tree it names
 
 # FNV-1a 64 of the header bytes before the checksum; the multiply wraps,
 # by request (LARB R63)
@@ -124,6 +155,7 @@ fn header_read(dev: *BlockDevice, idx: u64, h: *SlotHeader) -> bool
     (*h).generation = 0
     (*h).lba = 0
     (*h).len = 0
+    (*h).tag = 0
     if idx >= (*dev).sectors
         return true
     var sb: [512]u8
@@ -135,9 +167,11 @@ fn header_read(dev: *BlockDevice, idx: u64, h: *SlotHeader) -> bool
             return true
         i = i + 1
     (*h).state = HEADER_BAD
-    if image_get_le(@sb[BLOCK_CHECKSUM_AT], 8) != header_checksum(@sb[0])
+    let tag: u64 = header_checksum(@sb[0])
+    if image_get_le(@sb[BLOCK_CHECKSUM_AT], 8) != tag
         return true
-    if image_get_le(@sb[8], 4) as u32 != BLOCK_STORE_VERSION
+    let version: u32 = image_get_le(@sb[8], 4) as u32
+    if version != BLOCK_STORE_VERSION and version != BLOCK_STORE_VERSION_ONE_IMAGE
         return true
     if image_get_le(@sb[12], 4) != BLOCK_SECTOR_SIZE as u64
         return true
@@ -150,9 +184,13 @@ fn header_read(dev: *BlockDevice, idx: u64, h: *SlotHeader) -> bool
     (*h).generation = gen
     (*h).lba = lba
     (*h).len = len
+    (*h).tag = tag
     true
 
-fn header_write(dev: *BlockDevice, idx: u64, gen: u64, lba: u64, len: u64) -> bool
+# Write header `idx` naming the `len`-byte chain at `lba` whose tree is
+# `root`. Its tag, or None on an I/O error.
+fn header_write(dev: *BlockDevice, idx: u64, gen: u64, lba: u64, len: u64,
+                root: @BlobId) -> Option<u64>
     var sb: [512]u8
     var i: i64 = 0
     while i < BLOCK_SECTOR_SIZE
@@ -167,8 +205,13 @@ fn header_write(dev: *BlockDevice, idx: u64, gen: u64, lba: u64, len: u64) -> bo
     image_put_le(@sb[16], gen, 8)
     image_put_le(@sb[24], lba, 8)
     image_put_le(@sb[32], len, 8)
-    image_put_le(@sb[BLOCK_CHECKSUM_AT], header_checksum(@sb[0]), 8)
-    dev_write(dev, idx, 1, @sb[0])
+    for j in 0..32
+        sb[BLOCK_ROOT_AT + j] = root.hash[j]
+    let tag: u64 = header_checksum(@sb[0])
+    image_put_le(@sb[BLOCK_CHECKSUM_AT], tag, 8)
+    if not dev_write(dev, idx, 1, @sb[0])
+        return None
+    Some(tag)
 
 # The header in use: the valid one with the higher generation. -1 if neither
 # is valid; ErrorCode.IoError as -2.
@@ -221,43 +264,70 @@ fn writer_write(ctx: *u8, data: *u8, len: i64) -> bool
             return false
     true
 
-# Write `ns` (its whole store) to `dev`. ErrorCode.Ok, ErrorCode.OutOfSpace
-# (the image doesn't fit beside the one in use, or there is no memory for
-# the write buffer; the device is untouched either way) or
-# ErrorCode.IoError. Cut short at any point, the device still loads the tree
-# of the last save that returned ErrorCode.Ok.
-pub fn block_store_save(dev: *BlockDevice, ns: *Namespace) -> ErrorCode
-    let len: u64 = image_size(ns)
-    let sectors: u64 = sectors_for(len)
-    if BLOCK_HEADERS + sectors > (*dev).sectors
-        return ErrorCode.OutOfSpace
-    var h0: SlotHeader
-    var h1: SlotHeader
-    let cur: i32 = header_current(dev, @h0, @h1)
-    if cur == -2
-        return ErrorCode.IoError
+# What a save that returned Ok wrote
+pub struct SaveReport
+    kind: SaveKind
+    bytes: u64          # image bytes: the whole tree's, or the appended changes'
 
-    # Where the new image goes, which header names it, and its generation
-    var lba: u64 = BLOCK_HEADERS
-    var idx: u64 = 0
-    var gen: u64 = 1
-    if cur >= 0
-        var live: *SlotHeader = @h0
-        idx = 1
-        if cur == 1
-            live = @h1
-            idx = 0
-        gen = (*live).generation + 1
-        if BLOCK_HEADERS + sectors > (*live).lba
-            lba = (*live).lba + sectors_for((*live).len)
-            if lba + sectors > (*dev).sectors
-                return ErrorCode.OutOfSpace
+# Where a save puts its image and what it writes there
+struct SavePlan
+    kind: SaveKind
+    at: u64             # the image's first sector
+    chain_lba: u64      # the chain the header will name
+    chain_len: u64
 
+# Where the next save goes, given the chain `live` the disk loads (None: a
+# blank disk), the whole tree's image bytes and, when the store knows what
+# the disk holds, the bytes of its changes. None when nothing fits.
+fn plan_save(dev: *BlockDevice, live: Option<@SlotHeader>, whole_bytes: u64,
+             changes: Option<u64>) -> Option<SavePlan>
+    let total: u64 = dev.sectors
+    let whole: u64 = sectors_for(whole_bytes)
+    let fresh: SavePlan = SavePlan {
+        kind: SaveKind.Whole,
+        at: BLOCK_HEADERS,
+        chain_lba: BLOCK_HEADERS,
+        chain_len: whole_bytes
+    }
+    let chain: @SlotHeader = match live
+        Some(h) => h
+        None => return Some(fresh)
+    let chain_end: u64 = chain.lba + sectors_for(chain.len)
+
+    var append: Option<SavePlan> = None
+    var append_preferred: bool = false
+    match changes
+        Some(bytes) =>
+            let end: u64 = chain_end + sectors_for(bytes)
+            if end <= total
+                append = Some(SavePlan {
+                    kind: SaveKind.Changes,
+                    at: chain_end,
+                    chain_lba: chain.lba,
+                    chain_len: (chain_end - chain.lba) * BLOCK_SECTOR_SIZE as u64 + bytes
+                })
+                # Room left for the whole tree beside the longer chain, and
+                # the chain not yet mostly what its saves replaced
+                let room: bool = chain.lba >= BLOCK_HEADERS + whole or total - end >= whole
+                append_preferred = room and end - chain.lba <= 2 * whole + COMPACT_SLACK_SECTORS
+        None => pass
+    if append_preferred
+        return append
+
+    var at: u64 = BLOCK_HEADERS
+    if BLOCK_HEADERS + whole > chain.lba
+        at = chain_end
+    if at + whole > total
+        return append
+    Some(SavePlan { kind: SaveKind.Whole, at: at, chain_lba: at, chain_len: whole_bytes })
+
+# Write the staged blobs of `ns` as one image from sector `lba`
+fn write_staged(dev: *BlockDevice, ns: *Namespace, lba: u64) -> Result<(), ErrorCode>
     let alloc: *Allocator = memory_store_allocator(namespace_store(ns))
     # goliath's injected allocator is C-shaped: null is its out of memory
     let buf: *u8 = allocator_alloc(alloc, WRITER_BYTES)
     if buf == null
-        return ErrorCode.OutOfSpace
+        return Err(ErrorCode.OutOfSpace)
     var w: SectorWriter = SectorWriter {
         dev: dev,
         lba: lba,
@@ -265,29 +335,91 @@ pub fn block_store_save(dev: *BlockDevice, ns: *Namespace) -> ErrorCode
         buf: span_from_ptr<u8>(buf, WRITER_BYTES)
     }
     var sink: ImageSink = ImageSink { ctx: @w as *u8, write: writer_write }
-    let written: bool = image_write(ns, @sink) and writer_flush(@w)
+    let written: bool = image_write_staged(ns, @sink) and writer_flush(@w)
     allocator_free(alloc, buf, WRITER_BYTES)
     if not written
-        return ErrorCode.IoError
+        return Err(ErrorCode.IoError)
+    Ok(())
+
+# Write `plan`'s image of the staged blobs, then the header naming its
+# chain in slot `idx` with generation `gen`: the new chain's tag.
+fn save_staged(dev: *BlockDevice, ns: *Namespace, plan: @SavePlan, idx: u64,
+               gen: u64) -> Result<u64, ErrorCode>
+    write_staged(dev, ns, plan.at)?
     # The image on the media before the header that names it
     if not dev_flush(dev)
-        return ErrorCode.IoError
+        return Err(ErrorCode.IoError)
+    let root: BlobId = namespace_root(ns)
     # The flip: one sector, last, and on the media before Ok
-    if not header_write(dev, idx, gen, lba, len) or not dev_flush(dev)
-        return ErrorCode.IoError
-    ErrorCode.Ok
+    let tag: u64 = match header_write(dev, idx, gen, plan.chain_lba, plan.chain_len, @root)
+        Some(t) => t
+        None => return Err(ErrorCode.IoError)
+    if not dev_flush(dev)
+        return Err(ErrorCode.IoError)
+    Ok(tag)
+
+# Save `ns` to `dev`: only what changed since the store's last save to (or
+# load from) this disk, or the whole tree (see the top of this file). What
+# it wrote; ErrorCode.OutOfSpace (no room beside the chain in use, or no
+# memory for the write buffer; the device is untouched either way) or
+# ErrorCode.IoError. Cut short at any point, the device still loads the tree
+# of the last save that returned Ok.
+pub fn block_store_save(dev: *BlockDevice, ns: *Namespace) -> Result<SaveReport, ErrorCode>
+    let whole_bytes: u64 = image_size(ns)
+    if BLOCK_HEADERS + sectors_for(whole_bytes) > dev.sectors
+        return Err(ErrorCode.OutOfSpace)
+    var h0: SlotHeader
+    var h1: SlotHeader
+    let cur: i32 = header_current(dev, @h0, @h1)
+    if cur == -2
+        return Err(ErrorCode.IoError)
+    let store: *MemoryBlobStore = namespace_store(ns)
+
+    # Which header names the result, and its generation
+    var live: Option<@SlotHeader> = None
+    var idx: u64 = 0
+    var gen: u64 = 1
+    var changes: Option<u64> = None
+    if cur >= 0
+        var h: @SlotHeader = @h0
+        idx = 1
+        if cur == 1
+            h = @h1
+            idx = 0
+        live = Some(h)
+        gen = h.generation + 1
+        if store.synced_tag() == h.tag
+            store.stage(SaveKind.Changes)
+            changes = Some(image_staged_size(ns))
+
+    let plan: SavePlan = match plan_save(dev, live, whole_bytes, changes)
+        Some(p) => p
+        None =>
+            store.settle(false, 0)
+            return Err(ErrorCode.OutOfSpace)
+    if plan.kind == SaveKind.Whole
+        store.stage(SaveKind.Whole)
+    let bytes: u64 = image_staged_size(ns)
+    match save_staged(dev, ns, @plan, idx, gen)
+        Ok(tag) =>
+            store.settle(true, tag)
+            Ok(SaveReport { kind: plan.kind, bytes: bytes })
+        Err(code) =>
+            store.settle(false, 0)
+            Err(code)
 
 # ============================================================================
 # Load
 # ============================================================================
 
-# Load the newest whole image on `dev` into the empty `store` and set
-# `ns_out` to its namespace.
+# Load the tree the newest valid header on `dev` names into the empty
+# `store` and set `ns_out` to its namespace. The store then knows every blob
+# it holds is on the disk, so its next save writes only what changes.
 #
 #   ErrorCode.Ok
 #   ErrorCode.NotFound     no goliath header: a blank (or foreign) device;
 #                     the caller starts an empty namespace (namespace_new)
-#   ErrorCode.CorruptBlob  goliath headers, but none valid, or the image
+#   ErrorCode.CorruptBlob  goliath headers, but none valid, or the chain
 #                     they name isn't whole
 #   ErrorCode.IoError / ErrorCode.OutOfSpace
 pub fn block_store_load(dev: *BlockDevice, store: *MemoryBlobStore, ns_out: *Namespace) -> ErrorCode
@@ -300,12 +432,12 @@ pub fn block_store_load(dev: *BlockDevice, store: *MemoryBlobStore, ns_out: *Nam
         if h0.state == HEADER_BAD or h1.state == HEADER_BAD
             return ErrorCode.CorruptBlob
         return ErrorCode.NotFound
-    var live: *SlotHeader = @h0
+    var live: @SlotHeader = @h0
     if cur == 1
         live = @h1
-    let len: u64 = (*live).len
+    let len: u64 = live.len
     let sectors: u64 = sectors_for(len)
-    let first: u64 = (*live).lba
+    let first: u64 = live.lba
 
     let alloc: *Allocator = memory_store_allocator(store)
     let buf_len: i64 = (sectors * BLOCK_SECTOR_SIZE as u64) as i64
@@ -322,6 +454,24 @@ pub fn block_store_load(dev: *BlockDevice, store: *MemoryBlobStore, ns_out: *Nam
             return ErrorCode.IoError
         done = done + n as u64
 
-    let rc: ErrorCode = image_load(buf, len as i64, store, ns_out)
+    let chain: Span<u8> = span_from_ptr<u8>(buf, len as i64)
+    let rc: ErrorCode = match chain_read(chain, store)
+        Ok(root) => image_open(store, root, ns_out)
+        Err(code) => code
     allocator_free(alloc, buf, buf_len)
+    if rc == ErrorCode.Ok
+        store.stage(SaveKind.Whole)
+        store.settle(true, live.tag)
     rc
+
+# Put every image of `chain` into `store`: the last one's root. Each image
+# starts on a sector boundary, and the last ends exactly at the chain's end.
+fn chain_read(chain: Span<u8>, store: *MemoryBlobStore) -> Result<BlobId, ErrorCode>
+    var at: i64 = 0
+    while at < chain.len
+        let part: ImagePart = image_read_part(chain[at..chain.len], store)?
+        let end: i64 = at + part.len
+        if end == chain.len
+            return Ok(part.root)
+        at = sectors_for(end as u64) as i64 * BLOCK_SECTOR_SIZE
+    Err(ErrorCode.CorruptBlob)
