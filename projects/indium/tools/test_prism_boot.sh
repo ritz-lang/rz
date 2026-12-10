@@ -60,7 +60,7 @@
 # a wrong password and open a new terminal, and the serial boot's COM1 must
 # show both logins announced by the same process id. Each key of both wrong
 # passwords is timed from send-key to the screendump that shows it in the
-# field (KEYLAG login, KEYLAG relogin): under 250 ms on TCG, 50 ms on KVM.
+# field (KEYLAG login, KEYLAG relogin): all but the slowest under 250 ms on TCG, 50 ms on KVM.
 #
 # The session boots also type the WM chords (AGAST #5674): Alt+Enter twice
 # tiles three columns, Alt+Space stacks them as rows, Alt+2..Alt+9 and Alt+0
@@ -87,7 +87,7 @@
 # fullscreen `prismterm`, all on the display protocol. Its harness is
 # prism_m1.py: prismd's ready line from the serial log, the greeter's splash
 # and login, each key of a wrong password timed from send-key to the frame
-# that shows it (KEYLAG: under 250 ms on TCG, 50 ms on KVM), the password
+# that shows it (KEYLAG: all but the slowest under 250 ms on TCG, 50 ms on KVM), the password
 # denied, a PPM framebuffer readback decoded to
 # text, tab/echo/clear/colour assertions, the second-connection verdict,
 # then `exit` back to the greeter under the same prismd and a second login.

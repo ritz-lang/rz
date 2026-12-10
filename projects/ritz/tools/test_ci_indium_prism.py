@@ -1189,9 +1189,22 @@ def test_v1_login_times_each_key_of_both_wrong_passwords():
     assert ps.key_tokens("n o p e ret") == ["n", "o", "p", "e"]
 
     ok, line = ps.keylag_verdict("login", [12.0, 40.4, 9.0], 250.0)
-    assert ok and line == "KEYLAG login: key-to-frame max 40 ms, budget 250 ms (keys: 12, 40, 9 ms)", line
-    ok, line = ps.keylag_verdict("relogin", [12.0, 260.0], 250.0)
-    assert not ok and line.startswith("relogin: key-to-frame 260 ms over the 250 ms budget"), line
+    assert ok and line == ("KEYLAG login: key-to-frame 12 ms on all but the slowest key "
+                           "(max 40 ms), budget 250 ms (keys: 12, 40, 9 ms)"), line
+    # One host scheduling spike among the keys is not the guest's lag
+    # (train 2's re-gate: 30, 373, 34, 30 ms under host load 9-11).
+    ok, line = ps.keylag_verdict("login", [30.0, 373.0, 34.0, 30.0], 250.0)
+    assert ok and line.startswith("KEYLAG login: key-to-frame 34 ms on all but the slowest key (max 373 ms)"), line
+    # A second slow key is a lag, whichever keys they are.
+    ok, line = ps.keylag_verdict("relogin", [12.0, 260.0, 9.0, 255.0], 250.0)
+    assert not ok and line == ("relogin: key-to-frame 255 ms on 2 of 4 keys over the 250 ms "
+                               "budget (keys: 12, 260, 9, 255 ms)"), line
+    # A guest whose key path slows every key fails, the spike allowance aside.
+    ok, line = ps.keylag_verdict("login", [400.0, 380.0, 390.0, 410.0], 250.0)
+    assert not ok and "on 4 of 4 keys over the 250 ms budget" in line, line
+    # Too few keys to spare one: each key is judged.
+    ok, line = ps.keylag_verdict("relogin", [260.0], 250.0)
+    assert not ok and line.startswith("relogin: key-to-frame 260 ms on 1 of 1 keys over"), line
 
     # The field's pixels, row after row: a change outside it is not a key.
     w = 4
