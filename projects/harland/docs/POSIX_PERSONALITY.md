@@ -87,7 +87,7 @@ a project with them (stage L8).
 | **SVM** (AMD) | QEMU TCG, which emulates SVM and nested paging; AMD hardware | Runs everywhere, including Aaron's WSL2 (no KVM) and CI. Correctness first. |
 | **VMX** (Intel) | Intel hardware (Aaron's i7-5930K has VT-x with EPT); skronks if their KVM passes VT-x through to Harland | Speed |
 
-**V0, measured 2026-12-07.** The probe is
+**V0, measured 2026-12-09.** The probe is
 `projects/harland/tools/v0_probe` (`v0.S`, `v0.ld`): a freestanding
 multiboot ELF. It does not boot the Harland kernel. QEMU `-kernel` loads a
 32-bit image, so the probe stays in protected mode, turns on PAE paging,
@@ -105,15 +105,15 @@ vmrun exit=0x0000000000000081
 vmrun info=0x0000000000000000 0000000000000000
 vmrun reason=vmmcall
 vmrun basis=rdtsc
-vmrun cycles=0x000000000003E834
-vmrun cycles_dec=256052
+vmrun cycles=0x00000000000465F8
+vmrun cycles_dec=288248
 ```
 
 CPUID reports SVM and NPT. `VMRUN` of a guest whose body is `vmmcall`
 returns exit `0x81`, reason `vmmcall`, with both exit-info words zero.
-The round trip is `rdtsc` around that `VMRUN`: 256052 cycles. The second
-boot printed the same reason and the same basis; its count was 238604
-cycles (`0x3A40C`). The count moves between boots. The exit reason does
+The round trip is `rdtsc` around that `VMRUN`: 288248 cycles. The second
+boot printed the same reason and the same basis; its count was 306638
+cycles (`0x000000000004ADCE`). The count moves between boots. The exit reason does
 not. QEMU's `isa-debug-exit` turns the probe's port write of `0x10` into
 process status 33, `(0x10 << 1) | 1`. That status means the probe
 finished.
