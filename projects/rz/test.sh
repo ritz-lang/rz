@@ -1028,6 +1028,15 @@ else
 fi
 }
 
+# --- part closure-ref: tools/closure_reference.py on a cold interface store
+part_closure_ref() {
+if python3 "$PWD/test/test_closure_reference.py"; then
+    echo "ok: closure-ref"
+else
+    echo "FAIL: closure-ref"; fails=$((fails+1))
+fi
+}
+
 # --- part real: `rz test` against rz0 on real packages
 part_real() {
 # --- test parity on real projects (AGAST #5108) ----------------------------
@@ -1090,7 +1099,7 @@ fi
 
 # --- the runner -------------------------------------------------------------
 # Longest first, so the parts that bound the wall time start at once.
-ALL_PARTS=(parity real jobs new plan test-runner run dispatch clean cli)
+ALL_PARTS=(parity real jobs new plan closure-ref test-runner run dispatch clean cli)
 
 usage() {
     echo "usage: bash test.sh [PART...]   parts: ${ALL_PARTS[*]}" >&2
