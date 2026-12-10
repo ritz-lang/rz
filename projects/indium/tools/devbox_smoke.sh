@@ -12,6 +12,8 @@
 #   ls /bin                       -> ls, ritz1_bootstrap, rllvm, razm, rld, rz, rzsh;
 #                                    no link input
 #   ls /lib                       -> ritz_start.o, linker_pie.ld, isr_stubs.s, isr_stubs.linux.o
+#   jamz; echo $?                 -> the 1 kHz tone line, no play failure, 0: the
+#                                    HD Audio driver plays on this machine
 #   rz --version                  -> rz 0.1.0
 #   cd /src/rz; rz list           -> Projects (N): every project the host lists
 #   /test/src_check               -> every file matches MANIFEST.sha256
@@ -246,6 +248,12 @@ RZ_FIXTURE = "/src/rz/projects/rz/testdata/fixtures/harland-workspace"
 DEVBOX_SESSION = [
     ("ls /bin", "lists the toolchain, rzsh and rz, no Tier-1 fixture and no link input", ls_bin),
     ("ls /lib", "holds the start object, the linker script and the razm reference", ls_lib),
+    # The machine's HD Audio (print-shell-qemu's, on a silent audiodev): the
+    # kernel's driver claims the controller behind the IOMMU and the stream
+    # completes, so `make shell` plays the tone on the host.
+    ("jamz", "jamz plays its tone on the shell machine's HD Audio",
+     lambda ls: contains("jamz: 1000 Hz 200 ms")(ls) and not contains("play failed")(ls)),
+    ("echo $?", "jamz exits 0", only("0")),
     ("cat /sys/mem/free_bytes", "the guest reports its free RAM",
      lambda ls: any(line.strip().isdigit() for line in nonempty(ls))),
     ("rz --version", "the Harland rz prints its version", only("rz 0.1.0")),

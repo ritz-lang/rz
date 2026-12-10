@@ -266,7 +266,8 @@ done
 
 # The machine under test, shared by every boot: q35 with an IOMMU
 # (-device intel-iommu,intremap=on,eim=on) in front of the VirtIO NIC, the
-# large VGA EDID mode, the keyboard the display server reads, and the ESP.
+# large VGA EDID mode, the keyboard the display server reads, `make prism`'s
+# HD Audio on a silent audiodev, and the ESP.
 # A boot adds its own serial and display flags.
 qemu_machine=(
     -cpu Haswell-v1 -smp 4 -m 2G
@@ -276,6 +277,8 @@ qemu_machine=(
     -device "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT"
     -device "virtio-keyboard-pci,romfile="
     -device "virtio-tablet-pci"
+    -device "ich9-intel-hda,id=hda" -device "hda-output,audiodev=snd0,bus=hda.0"
+    -audiodev "none,id=snd0"
     -no-reboot -monitor none
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
     -drive "format=raw,file=fat:rw:$WORK/esp"

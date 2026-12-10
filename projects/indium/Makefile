@@ -116,6 +116,18 @@ NET_DEV = virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=10
 # through tools/shell_session.py --net (which fills in @PORT@).
 NETDEV ?= user,id=net0
 
+# Sound. Both machines carry QEMU's ICH9 HD Audio controller and its codec,
+# which the kernel's HDA driver claims and /bin/jamz plays through, on the
+# audiodev snd0. The hand-run boots (`make shell`, `make prism`) give snd0
+# the host's sound server, which tools/qemu_audio.sh picks once and prints:
+# pipewire, then pa, then alsa, else none. AUDIO=<driver> overrides the
+# pick; AUDIO=none silences the guest. print-shell-qemu, the gate's machine,
+# is always silent.
+AUDIO ?=
+HDA_DEVICES = -device ich9-intel-hda,id=hda -device hda-output,audiodev=snd0,bus=hda.0
+AUDIO_BACKEND = $(eval AUDIO_BACKEND := $(or $(shell bash $(CURDIR)/tools/qemu_audio.sh $(firstword $(QEMU)) $(AUDIO)),$(error tools/qemu_audio.sh chose no audio backend)))$(AUDIO_BACKEND)
+audiodev = -audiodev $(1),id=snd0
+
 # `make prism`'s console (AGAST #5115). No serial device by default: with no
 # COM1 the kernel logs to its ring and the framebuffer console and every
 # console write is a memory write, not the byte-at-a-time COM1 port writes
@@ -490,14 +502,15 @@ SHELL_QEMU = $(QEMU) $(QEMU_CPU) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	-drive file=$(SHELL_STORAGE),format=qcow2,if=none,id=storage \
 	-device virtio-blk-pci,drive=storage \
 	-device $(NET_DEV) \
-	-netdev $(NETDEV)
+	-netdev $(NETDEV) \
+	$(HDA_DEVICES)
 
 shell: QEMU_DISPLAY = -display none
 shell: shell-image
 	@if [ -z "$(OVMF_CODE)" ]; then echo "ERROR: OVMF not found. Install ovmf package."; exit 1; fi
 	@$(PHASE) "=== Booting to rzsh on this terminal (Ctrl-A x quits QEMU) ==="
 	$(RDB_FIFOS)
-	$(SHELL_QEMU) $(SERIAL_MON)$(RDB_SERIAL) $(QEMU_DISPLAY) -no-reboot
+	$(SHELL_QEMU) $(call audiodev,$(AUDIO_BACKEND)) $(SERIAL_MON)$(RDB_SERIAL) $(QEMU_DISPLAY) -no-reboot
 
 # After the bootstrap, the image builds with the native toolchain alone:
 # prism-image under strace, with an empty object cache, runs no clang, no
@@ -548,7 +561,8 @@ PRISM_QEMU = $(QEMU) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	-drive file=$(PRISM_STORAGE),format=qcow2,if=none,id=storage \
 	-device virtio-blk-pci,drive=storage \
 	-device $(NET_DEV) \
-	-netdev $(NETDEV)
+	-netdev $(NETDEV) \
+	$(HDA_DEVICES)
 
 prism: prism-image $(PRISM_STORAGE)
 	@if [ -z "$(OVMF_CODE)" ]; then echo "ERROR: OVMF not found. Install ovmf package."; exit 1; fi
@@ -558,7 +572,7 @@ prism: prism-image $(PRISM_STORAGE)
 	cc -O2 -o $(PANDA_RENDER) ../panic-panda/tools/vkrender.c -lvulkan
 	$(PANDA_RENDER) daemon $(PANDA_SHM) $(PANDA_ASSETS) > $(abspath $(BUILD_DIR)/panda-daemon.log) 2>&1 & pid=$$!; \
 	bash ./tools/prism_qemu.sh $(word 2,$(QEMU_CPU)) \
-		$(PRISM_QEMU) -serial $(PRISM_SERIAL) $(QEMU_DISPLAY) -no-reboot ; \
+		$(PRISM_QEMU) $(call audiodev,$(AUDIO_BACKEND)) -serial $(PRISM_SERIAL) $(QEMU_DISPLAY) -no-reboot ; \
 	ec=$$?; kill $$pid 2>/dev/null; wait $$pid 2>/dev/null; exit $$ec
 
 # Wipe prism's persistent /home on purpose: the only other way is deleting
@@ -571,7 +585,7 @@ prism-reset-home:
 # gives shell_session.py the shell machine's argv; NETDEV adds QEMU's UDP
 # hostfwd, whose @PORT@ shell_session.py --net auto fills in.
 print-shell-qemu:
-	@for a in $(SHELL_QEMU); do echo "$$a"; done
+	@for a in $(SHELL_QEMU) $(call audiodev,none); do echo "$$a"; done
 
 print-net-dev:
 	@echo $(NET_DEV)
@@ -669,11 +683,11 @@ help:
 	@echo "  run         - Boot in QEMU (UEFI, translating IOMMU; ring-3 networking)"
 	@echo "  run-iso     - Boot in QEMU (BIOS/GRUB; no IOMMU, so no ring-3 networking)"
 	@echo "  run-uefi    - Boot in QEMU (UEFI, translating IOMMU); headless: QEMU_DISPLAY=\"-display none\""
-	@echo "  shell       - Boot to an rzsh prompt on this terminal (UEFI + IOMMU; Ctrl-A x quits); try ping 10.0.2.2"
+	@echo "  shell       - Boot to an rzsh prompt on this terminal (UEFI + IOMMU; Ctrl-A x quits); try ping 10.0.2.2; jamz plays on the host (AUDIO=pipewire|pa|alsa|none overrides the pick)"
 	@echo "  native-check - Build prism-image under strace: no clang, no ritz0, no hosted link after the bootstrap (a clean checkout)"
 	@echo "  devbox-smoke - Boot the same image headless and check /bin, rz, a guest hello build and rz new/build/run"
 	@echo "  rdb-smoke    - Boot the same image and debug /test/hello from the host with rdb"
-	@echo "  prism       - Boot straight into Indium on a display: splash, compositor login, then a terminal; 1600x900 GOP (GOP_WIDTH/GOP_HEIGHT); no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log; /home persists in PRISM_STORAGE across runs and image rebuilds"
+	@echo "  prism       - Boot straight into Indium on a display: splash, compositor login, then a terminal; 1600x900 GOP (GOP_WIDTH/GOP_HEIGHT); no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log; /home persists in PRISM_STORAGE across runs and image rebuilds; sound as for shell (AUDIO)"
 	@echo "  prism-reset-home - Wipe prism's persistent /home (deletes PRISM_STORAGE); a rebuild never does"
 	@echo "  debug       - Boot with GDB server on :1234 (BIOS; no ring-3 networking)"
 	@echo "  debug-uefi  - Boot with GDB server on :1234 (UEFI, translating IOMMU)"
