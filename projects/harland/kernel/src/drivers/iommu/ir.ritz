@@ -33,6 +33,11 @@ import ritzlib.option
 import ritzlib.span
 import drivers.iommu.ivrs { AMDVI_MSI_ADDR, amdvi_msi_data, amdvi_msi_handle, amdvi_rte_lo, amdvi_rte_handle }
 import drivers.iommu.amdvi { amdvi_ir_init, amdvi_ir_enabled, amdvi_ir_x2apic, amdvi_ir_set, amdvi_ir_get_dest, amdvi_ioapic_sid }
+import drivers.iommu.amdvi {
+    amdvi_dma_init, amdvi_dma_translation_on, amdvi_private_domain, amdvi_requester_isolated,
+    amdvi_domain_enter, amdvi_domain_enter_at, amdvi_domain_iova_alloc, amdvi_domain_leave,
+    amdvi_domain_phys, amdvi_domain_leaf_bytes, amdvi_fault_next, amdvi_isolation_live
+}
 
 # No handle: the message isn't in a format that names a table entry.
 pub const IR_NO_HANDLE: u32 = 0xFFFFFFFF
@@ -43,8 +48,9 @@ pub const IR_NO_HANDLE: u32 = 0xFFFFFFFF
 # With VT-d remapping on, DMA translation comes on too where every unit
 # can translate: an identity context for every requester, then TE
 # (AGAST #4723). The NIC and its DMA aliases are held out of the identity
-# domain (AGAST #4724): its probe gives them a private one. AMD-Vi stays
-# DMA pass-through (decision D6).
+# domain (AGAST #4724): its probe gives them a private one. With AMD-Vi
+# every other requester stays DMA pass-through and the NIC is held the same
+# way (amdvi_dma_init).
 pub fn ir_init(x2apic: bool) -> i32
     if acpi_find_table(ACPI_SIG_DMAR) != 0
         if vtd_ir_init(x2apic) == 0
@@ -56,6 +62,9 @@ pub fn ir_init(x2apic: bool) -> i32
     if rc == -2
         klog("      Interrupt remapping: off (no DMAR or IVRS table)\n")
         return -1
+    if rc == 0
+        var nic: DmaRequesters = nic_requesters()
+        amdvi_dma_init(span_from_ptr<u32>(@nic.sids[0], nic.count as i64))
     return rc
 
 # The firmware's remapping flags, read before ir_init, for the LAPIC mode
@@ -65,18 +74,19 @@ pub fn ir_init(x2apic: bool) -> i32
 pub fn ir_dmar_flags() -> u8
     vtd_dmar_flags()
 
-# Is device DMA translated by an IOMMU on this boot (VT-d TE on, every
-# requester in a context)? Then a virtio device is asked for
-# VIRTIO_F_ACCESS_PLATFORM so its DMA goes through the domain.
+# Can a device's DMA be translated by a private domain on this boot (VT-d
+# TE on, every requester in a context; or AMD-Vi with the NIC held)? Then a
+# virtio device is asked for VIRTIO_F_ACCESS_PLATFORM so its DMA goes
+# through the domain.
 pub fn dma_translation_on() -> bool
-    return vtd_dma_translation_on()
+    vtd_dma_translation_on() or amdvi_dma_translation_on()
 
 # ============================================================================
 # Private DMA domains (AGAST #4724, RING1_DRIVER.md "DMA domain")
 # ============================================================================
 #
-# VT-d only: AMD-Vi is DMA pass-through, so every call here refuses there,
-# and a boot without translation keeps the NIC on physical addresses.
+# VT-d or AMD-Vi, whichever translates; a boot without translation keeps
+# the NIC on physical addresses. Domain handles are the vendor's.
 
 # The ring NIC's requesters (pci_find_ring_nic: the virtio-net, else the
 # e1000e), the ones vtd_dma_init holds out of the identity domain; none
@@ -93,6 +103,8 @@ fn nic_requesters() -> DmaRequesters
 
 # A private domain for the requesters `sids` (vtd_private_domain).
 pub fn dma_private_domain(sids: Span<u32>) -> Option<u32>
+    if amdvi_dma_translation_on()
+        return amdvi_private_domain(sids)
     if not vtd_dma_translation_on()
         return None
     vtd_private_domain(sids)
@@ -100,31 +112,45 @@ pub fn dma_private_domain(sids: Span<u32>) -> Option<u32>
 # Is requester `sid` in a private domain? What a queue-register grant
 # (DrvMmioMap) and the ring-1 cutover check.
 pub fn dma_requester_isolated(sid: u32) -> bool
+    if amdvi_dma_translation_on()
+        return amdvi_requester_isolated(sid)
     vtd_requester_isolated(sid)
 
 # Map the contiguous run of `pages` pages at `phys` into domain `dom`
 # (vtd_domain_enter: Entered(iova), Refused, or Stuck).
 pub fn dma_domain_enter(dom: u32, phys: u64, pages: u64) -> VtdEnter
+    if amdvi_dma_translation_on()
+        return amdvi_domain_enter(dom, phys, pages)
     vtd_domain_enter(dom, phys, pages)
 
 # ... at `iova` (fresh from dma_domain_iova_alloc, or a confirmed free's).
 pub fn dma_domain_enter_at(dom: u32, iova: u64, phys: u64, pages: u64) -> VtdEnter
+    if amdvi_dma_translation_on()
+        return amdvi_domain_enter_at(dom, iova, phys, pages)
     vtd_domain_enter_at(dom, iova, phys, pages)
 
 # `pages` pages of IOVA in `dom` never handed out before: the first.
 pub fn dma_domain_iova_alloc(dom: u32, pages: u64) -> Option<u64>
+    if amdvi_dma_translation_on()
+        return amdvi_domain_iova_alloc(dom, pages)
     vtd_domain_iova_alloc(dom, pages)
 
 # Take it out again: true once the device reaches none of it.
 pub fn dma_domain_leave(dom: u32, iova: u64, pages: u64) -> bool
+    if amdvi_dma_translation_on()
+        return amdvi_domain_leave(dom, iova, pages)
     vtd_domain_leave(dom, iova, pages)
 
 # An IOVA page in `dom` that nothing will map (a fault probe's target).
 pub fn dma_domain_hole(dom: u32) -> Option<u64>
+    if amdvi_dma_translation_on()
+        return amdvi_domain_iova_alloc(dom, 1)
     vtd_domain_iova_alloc(dom, 1)
 
 # The physical page domain `dom` maps `iova` to, None if unmapped.
 pub fn dma_domain_phys(dom: u32, iova: u64) -> Option<u64>
+    if amdvi_dma_translation_on()
+        return amdvi_domain_phys(dom, iova)
     let leaf: u64 = vtd_domain_entry(dom, iova - iova % 4096).unwrap_or(0)
     if not sl_present(leaf)
         return None
@@ -143,21 +169,26 @@ pub fn dma_domain_entry_count(dom: u32, iova: u64, pages: u64) -> Option<u64>
     var at: u64 = iova
     var entries: u64 = 0
     while at < end
-        let leaf: u64 = vtd_domain_entry(dom, at)?
-        if sl_is_large(leaf)
-            at = (at | (IOVA_LEAF_2M - 1)) + 1
-        else
-            at = at + IOVA_PAGE
+        var bytes: u64 = IOVA_PAGE
+        if amdvi_dma_translation_on()
+            bytes = amdvi_domain_leaf_bytes(dom, at)?
+        else if sl_is_large(vtd_domain_entry(dom, at)?)
+            bytes = IOVA_LEAF_2M
+        at = (at | (bytes - 1)) + 1
         entries = entries + 1
     Some(entries)
 
 # The next recorded DMA fault, cleared (vtd_fault_next).
 pub fn dma_fault_next() -> Option<VtdFault>
+    if amdvi_dma_translation_on()
+        return amdvi_fault_next()
     vtd_fault_next()
 
 # Is the platform isolating devices now, read from the hardware: DMA
 # translated, interrupts remapped, compatibility format blocked.
 pub fn dma_isolation_live() -> bool
+    if amdvi_dma_translation_on()
+        return amdvi_isolation_live()
     vtd_isolation_live()
 
 # Is interrupt remapping on? Then every MSI and redirection entry must name

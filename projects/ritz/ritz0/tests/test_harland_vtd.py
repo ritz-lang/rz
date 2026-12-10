@@ -1025,9 +1025,10 @@ def test_vtd_sets_translation_enable_only_in_the_translating_boot():
     assert "if not vtd_on" in init, init
     ir_init = _body(_code(IR), "ir_init")
     assert re.search(r"vtd_ir_init\(x2apic\) == 0", ir_init) and "vtd_dma_init(pmm_top_phys(), " in ir_init, ir_init
-    # the boot's answer: VT-d's; AMD-Vi stays pass-through (decision D6)
+    # the boot's answer: VT-d's, or AMD-Vi's private domains
+    # (test_harland_amdvi.py)
     on = _body(_code(IR), "dma_translation_on")
-    assert "vtd_dma_translation_on()" in on and "amdvi" not in on, on
+    assert "vtd_dma_translation_on()" in on, on
 
 
 @pytest.mark.unit
@@ -1310,7 +1311,9 @@ def test_nic_dma_goes_through_its_domain():
     assert probe.index("nic_faults_drain()") < probe.index("virtq_kick(txq)") < probe.index("nic_fault_seen(sid, hole)")
     assert "virtio_net_reset_done(vdev)" in probe
     seen = _body(_code(NIC), "nic_fault_seen")
-    assert "match dma_fault_next()" in seen and "f.sid == sid and f.iova == hole" in seen
+    assert "match dma_fault_next()" in seen and "f.sid == sid and (f.iova == hole or no_address)" in seen
+    # only a record with no address (QEMU's amd-iommu writes 0) stands in for the hole
+    assert "no_address = f.iova == 0" in seen
     assert "nic_ring1_allowed(virtio_net.pci_dev, virtio_net_dom)" in _body(net, "net_ring1_allowed")
     allowed = _body(_code(NIC), "nic_ring1_allowed")
     assert "dma_isolation_live()" in allowed and "dma_requester_isolated(" in allowed
@@ -1323,9 +1326,9 @@ def test_ir_init_holds_the_nic_out_of_the_identity_domain():
     assert "var nic: DmaRequesters = nic_requesters()" in body
     assert "vtd_dma_init(pmm_top_phys(), span_from_ptr<u32>(@nic.sids[0], nic.count as i64))" in body
     assert "pci_dma_requesters(nic)" in _body(ir, "nic_requesters")
-    # the private-domain calls are VT-d's alone
+    # the private-domain calls reach VT-d when it translates
     for fn in ("dma_private_domain", "dma_requester_isolated", "dma_isolation_live"):
-        assert "amdvi" not in _body(ir, fn), fn
+        assert "vtd_" in _body(ir, fn), fn
     assert "if not vtd_dma_translation_on()\n        return None" in _body(ir, "dma_private_domain")
 
 

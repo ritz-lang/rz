@@ -1388,7 +1388,7 @@ NIC_DOMAIN_BREAKS = [
             DMA_RUN_LEAVES,
             DMA_RUN_LEAVES.replace("2 IOMMU entries", "1024 IOMMU entries"),
         ),
-        "is not one IOMMU entry per leaf: 1024 page(s) in 1024 IOMMU entries",
+        "is not one IOMMU entry per 2 MiB leaf: 1024 page(s) in 1024 IOMMU entries",
     ),
     (
         "no-whole-leaf-run",

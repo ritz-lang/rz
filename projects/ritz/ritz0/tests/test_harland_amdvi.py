@@ -202,6 +202,37 @@ fn main() -> i32
         return 33
     if cmd_next_tail(0) != 1 or cmd_next_tail(255) != 0
         return 34
+    # DTE q0 translated: V, TV, Mode 4, root 51:12, IR, IW; q1 domain ID 15:0
+    if dte_q0_translated(0x12345000) != 0x6000000012345803 or dte_q0_translated(0x12345FFF) != 0x6000000012345803
+        return 36
+    if dte_q0_mode(dte_q0_translated(0x5000)) != 4 or dte_q0_mode(dte_q0_passthrough()) != 0
+        return 37
+    if dte_q0_root(dte_q0_translated(0x7000)) != 0x7000 or dte_q1_domain(0x10002) != 0x2 or dte_q1_did(0xABCD0005) != 5
+        return 38
+    # I/O page tables: a table entry names the level below (NextLevel 11:9)
+    # with IR/IW, a leaf has NextLevel 0
+    if pte_table(0x9000, 4) != 0x6000000000009601 or pte_table(0x9000, 2) != 0x6000000000009201
+        return 39
+    if pte_leaf(0xA000, true) != 0x600000000000A001 or pte_leaf(0xAFFF, false) != 0x200000000000A001
+        return 40
+    if not pte_present(0x1) or pte_present(0x6000000000009600) or not pte_is_table(pte_table(0x9000, 3)) or pte_is_table(pte_leaf(0xA000, true))
+        return 42
+    if pte_addr(pte_table(0x9000, 3)) != 0x9000 or pte_addr(pte_leaf(0x40201000, false)) != 0x40201000
+        return 43
+    # table index: 9 bits per level above the 4 KiB offset
+    if pt_index(0x1000000000, 4) != 0 or pt_index(0x1000000000, 3) != 64 or pt_index(0x1000201000, 2) != 1 or pt_index(0x1000201000, 1) != 1
+        return 44
+    # INVALIDATE_IOMMU_PAGES (opcode 3): domain 47:32; hi: every page, S and PDE
+    if cmd_inv_pages_lo(0x10007) != 0x3000000700000000 or cmd_inv_pages_all_hi() != 0x7FFFFFFFFFFFF003
+        return 45
+    # event log: base 51:12, EventLen 8 (256 entries) in 59:56; an entry's
+    # code 63:60, device ID 15:0, RW flag bit 53
+    if amdvi_evtlog_reg(0x8000) != 0x0800000000008000 or evt_next_head(0xFF0) != 0 or evt_next_head(0x10) != 0x20
+        return 46
+    if evt_code(0x2000000000000010) != 2 or evt_devid(0x2000000000010028) != 0x28
+        return 47
+    if not evt_is_write(0x2020000000000028) or evt_is_write(0x2000000000000028)
+        return 48
     0
 """
 
@@ -214,7 +245,11 @@ CLAIMS = {1: "highest IVHD type, two units", 2: "IVinfo", 3: "unit bases/devids"
           24: "IRTE GA vector", 25: "MSI data handle", 26: "RTE handle", 27: "control bits",
           28: "control drops XT", 29: "pick GA/XT", 30: "no GA", 31: "cmdbuf reg",
           32: "COMPLETION_WAIT", 33: "invalidation commands", 34: "command tail",
-          35: "one segment, one device table"}
+          35: "one segment, one device table", 36: "DTE q0 translated", 37: "DTE mode",
+          38: "DTE root / domain ID", 39: "PTE table", 40: "PTE 4 KiB leaf",
+          42: "PTE present / table", 43: "PTE address", 44: "page table index",
+          45: "INVALIDATE_IOMMU_PAGES", 46: "event log reg / head", 47: "event code / device ID",
+          48: "event RW flag"}
 
 # AGAST #4339: multi-segment EPYC. Three IOMMUs, two on segment 0 and one on
 # segment 1: a device table per segment, each as long as its own IOMMUs'
@@ -423,3 +458,68 @@ def test_level_pins_get_a_directed_eoi_when_the_broadcast_cannot_match():
     assert "ioapic_set_irq_mode(" in _body(code, "ioapic_set_irq"), "edge pins share the worker"
     # the boot exercises one: tools/test_irq_dest_boot.sh checks the line
     assert "ioapic_level_selftest(" in _body(code, "ioapic_init")
+
+
+# --- DMA translation domains (AGAST #6223) ------------------------------------
+
+@pytest.mark.unit
+def test_ir_routes_dma_domains_to_amdvi():
+    # the private-domain API VT-d serves is served by AMD-Vi too, through ir.ritz
+    code = _code(IR)
+    for fn, amd in (("dma_translation_on", "amdvi_dma_translation_on("),
+                    ("dma_private_domain", "amdvi_private_domain("),
+                    ("dma_requester_isolated", "amdvi_requester_isolated("),
+                    ("dma_domain_enter", "amdvi_domain_enter("),
+                    ("dma_domain_enter_at", "amdvi_domain_enter_at("),
+                    ("dma_domain_iova_alloc", "amdvi_domain_iova_alloc("),
+                    ("dma_domain_leave", "amdvi_domain_leave("),
+                    ("dma_domain_hole", "amdvi_domain_iova_alloc("),
+                    ("dma_domain_phys", "amdvi_domain_phys("),
+                    ("dma_domain_entry_count", "amdvi_domain_leaf_bytes("),
+                    ("dma_fault_next", "amdvi_fault_next("),
+                    ("dma_isolation_live", "amdvi_isolation_live(")):
+        assert amd in _body(code, fn), fn
+    # the NIC is held out of pass-through from the start, as under VT-d
+    init = _body(code, "ir_init")
+    assert "amdvi_dma_init(" in init and "nic_requesters()" in init, init
+
+
+@pytest.mark.unit
+def test_amdvi_private_domain_translates_and_invalidates():
+    code = _code(AMDVI)
+    move = _body(code, "amdvi_dev_move")
+    # the DTE names the domain's table (Mode 4), then the IOMMU drops the old
+    # entry and everything cached under the old domain ID
+    assert "dte_q0_translated(" in _body(code, "amdvi_dte_point"), "DTE not translated"
+    assert "cmd_inv_dte_lo(" in move and "amdvi_flush_domain(" in move, move
+    assert "cmd_inv_pages_lo(" in _body(code, "amdvi_flush_domain")
+    # every change to a domain's tables is followed by an IOTLB flush
+    assert "amdvi_flush_domain(" in _body(code, "amdvi_domain_leave")
+    assert "amdvi_flush_domain(" in _body(code, "amdvi_domain_enter_at")
+    # held requesters point at an empty table, not at Mode 0 with IR/IW clear:
+    # a Mode-0 entry is a pass-through on QEMU's amd-iommu
+    init = _body(code, "amdvi_dma_init")
+    assert "amdvi_blocked_root" in init and "amdvi_dev_move(" in init, init
+
+
+@pytest.mark.unit
+def test_amdvi_records_faults_in_the_event_log():
+    code = _code(AMDVI)
+    init = _body(code, "amdvi_dma_init")
+    assert "AMDVI_REG_EVTLOG" in init and "CTRL_EVT_LOG_EN" in init, init
+    nxt = _body(code, "amdvi_fault_next")
+    assert "AMDVI_REG_EVT_TAIL" in nxt and "AMDVI_REG_EVT_HEAD" in nxt and "evt_devid(" in nxt, nxt
+    # isolation is read back from every IOMMU's control register
+    live = _body(code, "amdvi_isolation_live")
+    assert "AMDVI_REG_CONTROL" in live and "CTRL_EVT_LOG_EN" in live, live
+
+
+@pytest.mark.unit
+def test_amdvi_maps_4k_leaves_only():
+    # QEMU 10.2's amd-iommu sizes a level-2 (2 MiB) leaf as 4 KiB and drops
+    # the IOVA's offset inside it: every DMA into the leaf lands in its first
+    # page. The specification has no other 2 MiB encoding, so AMD-Vi domains
+    # map pages, and DrvDmaAlloc's 2 MiB runs are 512 entries each.
+    code = _code(AMDVI)
+    assert "pte_leaf(" in _body(code, "amdvi_domain_enter_at")
+    assert "2m" not in code.lower() and "LEAF_2M" not in code

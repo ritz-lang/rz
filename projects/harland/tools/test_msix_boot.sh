@@ -93,6 +93,13 @@
 #     net_ring1_allowed holds ("ring-1 owner allowed ... the owner is
 #     /bin/netd"). The pc run must give the NIC no domain and refuse a
 #     ring-1 owner.
+#   - "amdvi", the AMD machine (AGAST #6223): the vtd machine with
+#     -device amd-iommu,intremap=on,xtsup=on,dma-remap=on instead. AMD-Vi
+#     remaps interrupts ("Interrupt remapping: AMD-Vi on"), turns its event
+#     log on and holds the NIC on an empty table while every other requester
+#     passes through ("[amdvi] translation on ... 1 requester(s) held"),
+#     and every check of the vtd run's NIC, domain, fault probe, netd,
+#     seat, busy window and restarts must pass on it too.
 #
 # The cutover (AGAST #4735, #4875, docs/RING1_DRIVER.md sections 8-9 and
 # PR 8, RING2_NET.md "Drivers inside netd (D9)"): the vtd boot translates
@@ -214,13 +221,13 @@
 #        ACCEL=kvm|tcg  the accelerator (default: KVM where it works, else
 #                       TCG; tools/accel.sh)
 #        KEEP_WORK=DIR  copy the serial logs (msix.log, msix-vtd.log,
-#                       msix-vtd-shell.log, msix-e1000e.log,
+#                       msix-vtd-shell.log, msix-amdvi.log, msix-e1000e.log,
 #                       msix-e1000e-shell.log, msix-e1000e-msi.log,
 #                       msix-e1000e-msi-shell.log) into DIR
 #        BUSY_COUNT=N   timed echoes in the busy-BSP window (default 10, at
 #                       most 28: 100 ms apart inside its 3 s)
 #        BOOTS="..."    the boots to run, in order (default: pc vtd
-#                       vtd-shell e1000e e1000e-shell e1000e-msi
+#                       vtd-shell amdvi e1000e e1000e-shell e1000e-msi
 #                       e1000e-msi-shell); a pass needs them all
 #        OVMF_CODE=F    OVMF firmware to use (default: search the usual paths)
 #
@@ -234,7 +241,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-BOOTS="${BOOTS:-pc vtd vtd-shell e1000e e1000e-shell e1000e-msi e1000e-msi-shell}"
+BOOTS="${BOOTS:-pc vtd vtd-shell amdvi e1000e e1000e-shell e1000e-msi e1000e-msi-shell}"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -343,6 +350,10 @@ qemu_cmd() {
         # DMAR has no opt-out to ask for xAPIC) and 8-bit destinations. The
         # CPU model is ACCEL_ARGS' last word.
         case "$name" in e1000e-msi*) iommu=(-device intel-iommu,intremap=on,eim=off); accel[-1]+=,-x2apic ;; esac
+        # The AMD machine: AMD-Vi instead, xtsup for 32-bit destinations.
+        # dma-remap=on puts QEMU's own devices behind its translation: off,
+        # a translated DTE changes nothing and no fault is ever logged.
+        case "$name" in amdvi*) iommu=(-device amd-iommu,intremap=on,xtsup=on,dma-remap=on) ;; esac
         platform=",iommu_platform=on"
     fi
     if [ -n "$OVMF_VARS" ]; then
@@ -475,10 +486,10 @@ busy_checks() {
     fi
 }
 
-# nic_dma_checks SERIAL: the NIC's private DMA domain on the translating
-# boot (AGAST #4724); sets rc=1 on any failure.
+# nic_dma_checks SERIAL NIC NAME: the NIC's private DMA domain on the
+# translating boot NAME (AGAST #4724); sets rc=1 on any failure.
 nic_dma_checks() {
-    local SERIAL="$1" nic="${2:-virtio-net}" line sid dom hole dma iova ddom
+    local SERIAL="$1" nic="${2:-virtio-net}" name="${3:-vtd}" line sid dom hole dma iova ddom rec
     line=$(grep -aoE "\[nic-dma\] private domain [0-9]+ for [0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] and [0-9]+ alias\(es\), never in the identity map; bus master on" "$SERIAL" | head -1)
     dom=$(echo "$line" | sed -nE 's/.*private domain ([0-9]+) for.*/\1/p')
     sid=$(echo "$line" | sed -nE 's/.* for ([0-9a-f:.]+) and .*/\1/p')
@@ -500,8 +511,15 @@ nic_dma_checks() {
         grep -a "\[nic-dma\] fault" "$SERIAL" | head -3
         echo "FAIL: no fault record with the NIC's source ID ($sid) for an unmapped IOVA"
         rc=1
-    elif ! grep -aqE "\[nic-dma\] fault record: source $sid IOVA 0x$hole reason [0-9]+" "$SERIAL"; then
-        echo "FAIL: the fault probe's record (IOVA 0x$hole) was not logged from the unit"
+    fi
+    # QEMU's amd-iommu writes 0 in every event's address field: the kernel
+    # says so on its verdict, and the record it logged is at IOVA 0.
+    rec="$hole"
+    grep -aqE "faulted with its source ID $sid \(the record carries no address\)" "$SERIAL" && rec=0
+    if [ -z "$hole" ]; then
+        :
+    elif ! grep -aqE "\[nic-dma\] fault record: source $sid IOVA 0x$rec reason [0-9]+" "$SERIAL"; then
+        echo "FAIL: the fault probe's record (IOVA 0x$rec) was not logged from the unit"
         rc=1
     else
         echo "PASS: the NIC's DMA to unmapped IOVA 0x$hole faulted with its source ID $sid"
@@ -546,9 +564,11 @@ nic_dma_checks() {
     fi
     # A run of whole 2 MiB leaves is 2 MiB aligned (mm/dma.ritz
     # dma_alloc_aligned_2m), so the domain maps it with one IOMMU entry per
-    # leaf, not one per page. netd's buffer pools are such runs.
+    # leaf, not one per page. netd's buffer pools are such runs. AMD-Vi maps
+    # 4 KiB leaves only (drivers/iommu/amdvi.ritz): one entry per page.
     if [ "$nic" = virtio-net ]; then
-        local lrun lpages lentries leaf_runs=0 leaf_pages=0 leaf_entries=0 bad=""
+        local lrun lpages lentries leaf_runs=0 leaf_pages=0 leaf_entries=0 bad="" per=512 what="2 MiB leaf"
+        [ "$name" = amdvi ] && per=1 what="page"
         while read -r lrun; do
             lpages=$(echo "$lrun" | sed -nE 's/.*, ([0-9]+) page\(s\) at IOVA.*/\1/p')
             lentries=$(echo "$lrun" | sed -nE 's/.*, ([0-9]+) IOMMU entries$/\1/p')
@@ -557,10 +577,10 @@ nic_dma_checks() {
             leaf_runs=$((leaf_runs + 1))
             leaf_pages=$((leaf_pages + lpages))
             leaf_entries=$((leaf_entries + lentries))
-            [ "$lentries" -eq $((lpages / 512)) ] || bad="$lpages page(s) in $lentries IOMMU entries"
+            [ "$lentries" -eq $((lpages / per)) ] || bad="$lpages page(s) in $lentries IOMMU entries"
         done < <(grep -aoE "\[nic-dma\] DrvDmaAlloc: pid [0-9]+, [0-9]+ page\(s\) at IOVA 0x[0-9A-Fa-f]+ in domain [0-9]+ phys 0x[0-9A-Fa-f]+, [0-9]+ IOMMU entries" "$SERIAL")
         if [ -n "$bad" ]; then
-            echo "FAIL: a DrvDmaAlloc run of whole 2 MiB leaves is not one IOMMU entry per leaf: $bad"
+            echo "FAIL: a DrvDmaAlloc run of whole 2 MiB leaves is not one IOMMU entry per $what: $bad"
             rc=1
         elif [ "$leaf_runs" -eq 0 ]; then
             grep -a "\[nic-dma\] DrvDmaAlloc" "$SERIAL" | head -3
@@ -857,6 +877,46 @@ nic_of() {
     case "$1" in e1000e*) echo e1000e ;; *) echo virtio-net ;; esac
 }
 
+# translated_checks NAME SERIAL NIC: what every translating boot (VT-d or
+# AMD-Vi) must show once its IOMMU is on: the NIC's DMA through its private
+# domain, netd owning it, the seat, the busy-BSP window, netd's restarts
+# and /sys/pci. Sets rc=1 on any failure.
+translated_checks() {
+    local name="$1" SERIAL="$2" nic="$3"
+    # QEMU's e1000e always DMAs through the IOMMU: no bit to negotiate.
+    if [ "$nic" = e1000e ]; then
+        :
+    elif grep -aqF "[virtio-net] VIRTIO_F_ACCESS_PLATFORM negotiated" "$SERIAL"; then
+        echo "PASS: virtio-net negotiated VIRTIO_F_ACCESS_PLATFORM: its DMA goes through the IOMMU"
+    else
+        echo "FAIL: virtio-net did not negotiate VIRTIO_F_ACCESS_PLATFORM (bit 33) on the translating boot"
+        rc=1
+    fi
+    nic_dma_checks "$SERIAL" "$nic" "$name"
+    ring1_checks "$SERIAL" "$nic"
+    seat_checks "$SERIAL"
+    busy_checks "$name" "$SERIAL"
+    restart_checks "$SERIAL"
+    # /sys/pci names the device's bound driver (AGAST #5096): on a
+    # translating boot the ring NIC is netd's, so `cat
+    # /sys/pci/<addr>/driver` reads netd. sys_test prints it with the
+    # vendor ID, which separates virtio-net (0x1af4) from e1000e
+    # (0x8086).
+    local want
+    if [ "$nic" = e1000e ]; then
+        want="\\[sys_test\\] pci .* driver netd vendor 0x8086"
+    else
+        want="\\[sys_test\\] pci .* driver netd vendor 0x1af4"
+    fi
+    if grep -aqE "$want" "$SERIAL"; then
+        echo "PASS: /sys/pci reports the ring NIC's driver as netd"
+    else
+        grep -a "\[sys_test\]" "$SERIAL" | head -3
+        echo "FAIL: /sys/pci did not report the ring NIC's driver as netd"
+        rc=1
+    fi
+}
+
 # check NAME SERIAL: the verdicts for one boot; sets rc=1 on any failure.
 # The NIC's own lines are its kind's: virtio-net's transport and queue cap,
 # or the e1000e probe's BAR0 grant (AGAST #4893); every NIC-neutral check
@@ -866,7 +926,7 @@ check() {
     nic=$(nic_of "$name")
     echo "===== msix boot ($name) ====="
     echo "----- msix boot ($name): MSI-X and IOMMU lines -----"
-    grep -aE "\[msix\]|Interrupt remapping|\[vtd\]|ACCESS_PLATFORM|\[nic-dma\]" "$SERIAL" | head -42
+    grep -aE "\[msix\]|Interrupt remapping|\[vtd\]|\[amdvi\]|ACCESS_PLATFORM|\[nic-dma\]" "$SERIAL" | head -42
     echo "----------------------------------"
 
     if grep -aqE "EXCEPTION|KERNEL PANIC" "$SERIAL"; then
@@ -1079,8 +1139,8 @@ check() {
             rc=1
         fi
         # No IOMMU on pc: nothing may claim DMA is translated
-        if grep -aqF "[vtd] translation on" "$SERIAL"; then
-            echo "FAIL: \"[vtd] translation on\" on the pc machine, which has no IOMMU"
+        if grep -aqE "\[(vtd|amdvi)\] translation on" "$SERIAL"; then
+            echo "FAIL: DMA translation on on the pc machine, which has no IOMMU"
             rc=1
         fi
         # ... nor give the NIC a domain, nor allow a ring-1 owner (AGAST #4724)
@@ -1094,6 +1154,24 @@ check() {
             echo "FAIL: no \"[nic-dma] ring-1 owner refused\" on the pc machine"
             rc=1
         fi
+    elif [ "$name" = amdvi ]; then
+        # The AMD machine: AMD-Vi remaps interrupts and the NIC's DMA goes
+        # through its private domain; every other requester passes through
+        if grep -aq "Interrupt remapping: AMD-Vi on" "$SERIAL"; then
+            echo "PASS: AMD-Vi interrupt remapping is on"
+        else
+            grep -a "Interrupt remapping\|IVRS" "$SERIAL" | head -3
+            echo "FAIL: AMD-Vi interrupt remapping did not come on"
+            rc=1
+        fi
+        if grep -aqF "[amdvi] translation on" "$SERIAL"; then
+            echo "PASS: AMD-Vi private domains are on: event log on, the NIC held"
+        else
+            grep -a "\[amdvi\]" "$SERIAL" | head -3
+            echo "FAIL: no \"[amdvi] translation on\": the NIC's DMA was not translated"
+            rc=1
+        fi
+        translated_checks "$name" "$SERIAL" "$nic"
     else
         # The translating boot (AGAST #4723): interrupt remapping, then TE
         # with an identity context for every requester, and the NIC's DMA
@@ -1112,38 +1190,7 @@ check() {
             echo "FAIL: no \"[vtd] translation on\": DMA was not translated"
             rc=1
         fi
-        # QEMU's e1000e always DMAs through the IOMMU: no bit to negotiate.
-        if [ "$nic" = e1000e ]; then
-            :
-        elif grep -aqF "[virtio-net] VIRTIO_F_ACCESS_PLATFORM negotiated" "$SERIAL"; then
-            echo "PASS: virtio-net negotiated VIRTIO_F_ACCESS_PLATFORM: its DMA goes through the IOMMU"
-        else
-            echo "FAIL: virtio-net did not negotiate VIRTIO_F_ACCESS_PLATFORM (bit 33) on the translating boot"
-            rc=1
-        fi
-        nic_dma_checks "$SERIAL" "$nic"
-        ring1_checks "$SERIAL" "$nic"
-        seat_checks "$SERIAL"
-        busy_checks "$name" "$SERIAL"
-        restart_checks "$SERIAL"
-        # /sys/pci names the device's bound driver (AGAST #5096): on a
-        # translating boot the ring NIC is netd's, so `cat
-        # /sys/pci/<addr>/driver` reads netd. sys_test prints it with the
-        # vendor ID, which separates virtio-net (0x1af4) from e1000e
-        # (0x8086).
-        local want
-        if [ "$nic" = e1000e ]; then
-            want="\\[sys_test\\] pci .* driver netd vendor 0x8086"
-        else
-            want="\\[sys_test\\] pci .* driver netd vendor 0x1af4"
-        fi
-        if grep -aqE "$want" "$SERIAL"; then
-            echo "PASS: /sys/pci reports the ring NIC's driver as netd"
-        else
-            grep -a "\[sys_test\]" "$SERIAL" | head -3
-            echo "FAIL: /sys/pci did not report the ring NIC's driver as netd"
-            rc=1
-        fi
+        translated_checks "$name" "$SERIAL" "$nic"
     fi
     if grep -aq "ALL TESTS PASSED" "$SERIAL"; then
         echo "PASS: init Tier-1 suite: ALL TESTS PASSED"
@@ -1205,6 +1252,7 @@ for b in $BOOTS; do
         pc) boot pc "$WORK/msix.log"; check pc "$WORK/msix.log" ;;
         vtd) boot vtd "$WORK/msix-vtd.log"; check vtd "$WORK/msix-vtd.log" ;;
         vtd-shell) net_shell_boot vtd-shell ;;
+        amdvi) boot amdvi "$WORK/msix-amdvi.log"; check amdvi "$WORK/msix-amdvi.log" ;;
         e1000e) boot e1000e "$WORK/msix-e1000e.log" e1000e; check e1000e "$WORK/msix-e1000e.log" ;;
         e1000e-shell) net_shell_boot e1000e-shell e1000e ;;
         e1000e-msi) boot e1000e-msi "$WORK/msix-e1000e-msi.log" e1000e "$WORK/esp-msi"; check e1000e-msi "$WORK/msix-e1000e-msi.log" ;;

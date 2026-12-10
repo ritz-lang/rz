@@ -39,7 +39,10 @@ import io { memory_barrier, cpu_pause }
 import mm.pmm { pmm_alloc_page, pmm_alloc_contig }
 import mm.vmm { vmm_map_mmio, vmm_ensure_mapped, phys_to_virt }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import ritzlib.option
+import ritzlib.span
 import drivers.acpi.tables { acpi_find_table }
+import drivers.iommu.vtd { VtdEnter, VtdFault }
 import drivers.iommu.ivrs {
     ACPI_SIG_IVRS, IVRS_DEVID_NONE,
     ivrs_parse, ivrs_ivhd_type, ivrs_num_units, ivrs_unit_base, ivrs_unit_efr,
@@ -54,7 +57,14 @@ import drivers.iommu.ivrs {
     AMDVI_REG_CMD_HEAD, AMDVI_REG_CMD_TAIL, AMDVI_REG_STATUS,
     EFR_IA_SUP, STATUS_CMDBUF_RUN,
     amdvi_control, amdvi_pick_modes, amdvi_cmdbuf_reg,
-    CMD_SIZE, CMD_ENTRIES, cmd_wait_lo, cmd_inv_irt_lo, cmd_inv_dte_lo, cmd_inv_all_lo, cmd_next_tail
+    CMD_SIZE, CMD_ENTRIES, cmd_wait_lo, cmd_inv_irt_lo, cmd_inv_dte_lo, cmd_inv_all_lo,
+    cmd_next_tail,
+    dte_q0_translated, dte_q0_mode, dte_q0_root, dte_q1_domain, dte_q1_did, AMDVI_PT_LEVELS,
+    pte_table, pte_leaf, pte_present, pte_is_table, pte_addr, pt_index,
+    cmd_inv_pages_lo, cmd_inv_pages_all_hi,
+    AMDVI_REG_EVTLOG, AMDVI_REG_EVT_HEAD, AMDVI_REG_EVT_TAIL,
+    CTRL_IOMMU_EN, CTRL_CMDBUF_EN, CTRL_EVT_LOG_EN, STATUS_EVT_OVERFLOW, EVT_PTR_MASK,
+    amdvi_evtlog_reg, evt_next_head, evt_code, evt_devid, evt_is_write
 }
 
 # How long an IOMMU gets to work through its command buffer.
@@ -149,15 +159,15 @@ fn amdvi_cmd_sync(u: i32) -> bool
         cpu_pause()
     return true
 
-# Queue `lo` (a 128-bit command whose hi half is 0) on every IOMMU of
+# Queue the 128-bit command `lo`, `hi` on every IOMMU of
 # segment index `si` (the ones reading that segment's device table) and
 # wait for each. False if any didn't confirm.
-fn amdvi_cmd_seg(si: i32, lo: u64) -> bool
+fn amdvi_cmd_seg(si: i32, lo: u64, hi: u64) -> bool
     var ok: bool = true
     var u: i32 = 0
     while u < amdvi_units
         if ivrs_unit_seg_index[u] == si
-            if not amdvi_cmd_submit(u, lo, 0) or not amdvi_cmd_sync(u)
+            if not amdvi_cmd_submit(u, lo, hi) or not amdvi_cmd_sync(u)
                 ok = false
         u = u + 1
     return ok
@@ -213,7 +223,7 @@ fn amdvi_irt(dev: u32) -> u64
     memory_barrier()
     volatile_store(q2p, dte_q2_remap(irt))
     memory_barrier()
-    if not amdvi_cmd_seg((dev >> 16) as i32, cmd_inv_dte_lo(dev & 0xFFFF))
+    if not amdvi_cmd_seg((dev >> 16) as i32, cmd_inv_dte_lo(dev & 0xFFFF), 0)
         return 0
     return irt
 
@@ -243,7 +253,7 @@ pub fn amdvi_ir_set(handle: u32, vector: u8, dest: u32, level: bool, sid: u32) -
     else
         volatile_store((phys_to_virt(irt) + (handle as u64) * 4) as *u32, irte32(vector, dest))
     memory_barrier()
-    if not amdvi_cmd_seg((dev >> 16) as i32, cmd_inv_irt_lo(dev & 0xFFFF))
+    if not amdvi_cmd_seg((dev >> 16) as i32, cmd_inv_irt_lo(dev & 0xFFFF), 0)
         return -1
     return 0
 
@@ -439,3 +449,347 @@ pub fn amdvi_ir_init(x2apic: bool) -> i32
     else
         klog(", 8-bit xAPIC destinations (legacy IRTEs)\n")
     return 0
+
+# ============================================================================
+# DMA translation domains (RING1_DRIVER.md "DMA domain")
+# ============================================================================
+#
+# The same contract as drivers/iommu/vtd.ritz's private domains, which
+# drivers/iommu/ir.ritz serves under either vendor. Every requester stays
+# DMA pass-through (Mode 0) except the NIC and its aliases:
+#   - amdvi_dma_init turns each IOMMU's event log on and points the held
+#     requesters at an empty table (amdvi_blocked_root), so their DMA
+#     faults until a private domain is theirs. Not Mode 0 with IR and IW
+#     clear: QEMU's amd-iommu passes a Mode-0 device's DMA through whatever
+#     its permissions say.
+#   - amdvi_private_domain gives them a domain: a domain ID and an empty
+#     4-level I/O page table, which amdvi_domain_enter_at / _leave fill and
+#     empty in 4 KiB leaves. Not 2 MiB ones: QEMU 10.2's amd-iommu sizes a
+#     level-2 leaf as 4 KiB and drops the IOVA's offset inside it, and the
+#     only 2 MiB encoding the specification allows is that leaf.
+#   - amdvi_fault_next reads the event log.
+# After any change to a domain's tables every IOMMU of its segment drops
+# all it cached under the domain ID (INVALIDATE_IOMMU_PAGES, every page)
+# and confirms: coarser than one page, and correct on an IOMMU that caches
+# not-present entries too.
+
+pub const AMDVI_MAX_DOMAINS: i32 = 8
+# The held requesters' domain ID: never one of the private domains' (1..8).
+const AMDVI_BLOCKED_DID: u32 = 0xFFFF
+# Private domains' IOVAs start at 64 GiB, as VT-d's (vtd.ritz VTD_IOVA_BASE),
+# and stop at what Mode 4 translates: 48 bits.
+pub const AMDVI_IOVA_BASE: u64 = 0x1000000000
+const AMDVI_IOVA_LIMIT: u64 = 0x1000000000000
+const PAGE_BYTES: u64 = 4096
+const PAGE_OFFSET_MASK: u64 = 0xFFF
+
+var amdvi_dma_on: bool = false
+var amdvi_blocked_root: u64 = 0     # the held requesters' table: empty
+var amdvi_held_count: i32 = 0
+var amdvi_evt_phys: [8]u64          # each IOMMU's event log (one page)
+var amdvi_evt_head: [8]u32          # the byte offset of its next unread entry
+# Domain d (0-based) has domain ID d + 1, the handle the callers hold.
+var amdvi_num_doms: i32 = 0
+var amdvi_dom_root: [8]u64          # its level-4 table
+var amdvi_dom_seg: [8]i32           # the segment index it serves
+var amdvi_dom_private: [8]bool      # every requester given to it names it
+var amdvi_dom_iova_next: [8]u64     # its next unallocated IOVA
+
+# Are private domains available: the event log on, the NIC held?
+pub fn amdvi_dma_translation_on() -> bool
+    amdvi_dma_on
+
+fn amdvi_dom_index(dom: u32) -> i32
+    if dom == 0 or dom > (amdvi_num_doms as u32)
+        return -1
+    (dom - 1) as i32
+
+fn amdvi_iova_ok(iova: u64) -> bool
+    (iova & PAGE_OFFSET_MASK) == 0 and iova < AMDVI_IOVA_LIMIT
+
+# Drop everything segment index `si`'s IOMMUs cached under domain ID `did`
+# and wait for each. False if one didn't confirm.
+fn amdvi_flush_domain(si: i32, did: u32) -> bool
+    amdvi_cmd_seg(si, cmd_inv_pages_lo(did), cmd_inv_pages_all_hi())
+
+# The kernel address of the 4 KiB leaf entry for `iova` in domain index
+# `d`. A missing table is made with `alloc`; else (with no page for it, or
+# a leaf above level 1 in the way) 0, never an entry's address.
+fn amdvi_pt_entry(d: i32, iova: u64, alloc: bool) -> u64
+    var table: u64 = amdvi_dom_root[d]
+    var level: u64 = AMDVI_PT_LEVELS
+    while level > 1
+        let e: u64 = phys_to_virt(table) + pt_index(iova, level) * 8
+        var v: u64 = volatile_load(e as *u64)
+        if pte_present(v) and not pte_is_table(v)
+            return 0
+        if not pte_present(v)
+            if not alloc
+                return 0
+            let next: u64 = amdvi_alloc_page()
+            if next == 0
+                return 0
+            v = pte_table(next, level)
+            volatile_store(e as *u64, v)
+        table = pte_addr(v)
+        level = level - 1
+    phys_to_virt(table) + pt_index(iova, 1) * 8
+
+# Domain index `d`'s leaf for `iova`, None if nothing maps it.
+fn amdvi_leaf(d: i32, iova: u64) -> Option<u64>
+    let e: u64 = amdvi_pt_entry(d, iova, false)
+    if e == 0
+        return None
+    let v: u64 = volatile_load(e as *u64)
+    if not pte_present(v)
+        return None
+    Some(v)
+
+fn amdvi_seg_domain_new(si: i32) -> Option<u32>
+    if amdvi_num_doms >= AMDVI_MAX_DOMAINS
+        return None
+    let root: u64 = amdvi_alloc_page()
+    if root == 0
+        return None
+    let d: i32 = amdvi_num_doms
+    amdvi_dom_root[d] = root
+    amdvi_dom_seg[d] = si
+    amdvi_dom_private[d] = false
+    amdvi_dom_iova_next[d] = AMDVI_IOVA_BASE
+    amdvi_num_doms = d + 1
+    Some((d + 1) as u32)
+
+# Point device `dev`'s DTE (amdvi_devid) at the table `root` under domain
+# ID `did`: the domain ID first, then the root and mode. Interrupts (q2)
+# stay as they are.
+fn amdvi_dte_point(dev: u32, did: u32, root: u64)
+    let e: u64 = amdvi_dte(dev)
+    volatile_store((e + 8) as *u64, dte_q1_domain(did))
+    memory_barrier()
+    volatile_store(e as *u64, dte_q0_translated(root))
+    memory_barrier()
+
+# Move device `dev` to domain ID `did` with table `root`, and make its
+# segment's IOMMUs drop the old DTE and every translation cached under the
+# old domain ID. False if one didn't confirm: the device may still reach
+# the old domain's pages.
+fn amdvi_dev_move(dev: u32, did: u32, root: u64) -> bool
+    let old: u32 = dte_q1_did(volatile_load((amdvi_dte(dev) + 8) as *u64))
+    amdvi_dte_point(dev, did, root)
+    let si: i32 = (dev >> 16) as i32
+    amdvi_cmd_seg(si, cmd_inv_dte_lo(dev & 0xFFFF), 0) and amdvi_flush_domain(si, old)
+
+# A new private domain for the requesters `sids` (a function and its DMA
+# aliases, all on one segment), every one's DTE pointed at it. None if
+# translation is off, a requester has no device table entry or another
+# segment's, no domain is left, or an IOMMU didn't confirm; a requester
+# already moved then names a domain with nothing in it.
+pub fn amdvi_private_domain(sids: Span<u32>) -> Option<u32>
+    if not amdvi_dma_on or sids.is_empty()
+        return None
+    let first: u32 = amdvi_devid(sids.get(0))
+    if first == IVRS_DEVID_NONE
+        return None
+    let si: i32 = (first >> 16) as i32
+    var k: i64 = 1
+    while k < sids.len()
+        let dev: u32 = amdvi_devid(sids.get(k))
+        if dev == IVRS_DEVID_NONE or (dev >> 16) as i32 != si
+            return None
+        k = k + 1
+    let dom: u32 = amdvi_seg_domain_new(si)?
+    let d: i32 = amdvi_dom_index(dom)
+    k = 0
+    while k < sids.len()
+        if not amdvi_dev_move(amdvi_devid(sids.get(k)), dom, amdvi_dom_root[d])
+            return None
+        k = k + 1
+    amdvi_dom_private[d] = true
+    Some(dom)
+
+# Is requester `sid`'s DTE a private domain's: translated, naming the
+# domain's table under its domain ID?
+pub fn amdvi_requester_isolated(sid: u32) -> bool
+    if not amdvi_dma_on
+        return false
+    let dev: u32 = amdvi_devid(sid)
+    if dev == IVRS_DEVID_NONE
+        return false
+    let e: u64 = amdvi_dte(dev)
+    let q0: u64 = volatile_load(e as *u64)
+    let d: i32 = amdvi_dom_index(dte_q1_did(volatile_load((e + 8) as *u64)))
+    if d < 0 or not amdvi_dom_private[d]
+        return false
+    dte_q0_mode(q0) == AMDVI_PT_LEVELS and dte_q0_root(q0) == amdvi_dom_root[d]
+
+# `pages` pages of fresh IOVA in domain `dom`, contiguous: the first. None
+# if `dom` isn't a domain or the run would pass 48 bits.
+pub fn amdvi_domain_iova_alloc(dom: u32, pages: u64) -> Option<u64>
+    let d: i32 = amdvi_dom_index(dom)
+    if d < 0 or pages == 0
+        return None
+    let first: u64 = amdvi_dom_iova_next[d]
+    if not amdvi_iova_ok(first + (pages - 1) * PAGE_BYTES)
+        return None
+    amdvi_dom_iova_next[d] = first + pages * PAGE_BYTES
+    Some(first)
+
+# Clear the leaves mapping the `pages` pages from `iova` in domain index
+# `d`. No flush.
+fn amdvi_clear_run(d: i32, iova: u64, pages: u64)
+    var p: u64 = 0
+    while p < pages
+        let e: u64 = amdvi_pt_entry(d, iova + p * PAGE_BYTES, false)
+        if e != 0
+            volatile_store(e as *u64, 0)
+        p = p + 1
+    memory_barrier()
+
+# Map the `pages` contiguous physical pages from `phys` read-write into
+# domain `dom` at fresh IOVAs.
+pub fn amdvi_domain_enter(dom: u32, phys: u64, pages: u64) -> VtdEnter
+    let iova: u64 = match amdvi_domain_iova_alloc(dom, pages)
+        Some(v) => v
+        None => return VtdEnter.Refused
+    amdvi_domain_enter_at(dom, iova, phys, pages)
+
+# ... at `iova`, which the caller owns. A page already mapped there refuses
+# the run and keeps that mapping. On Refused nothing of the run is mapped;
+# on Stuck an IOMMU didn't confirm and the device may still reach it.
+pub fn amdvi_domain_enter_at(dom: u32, iova: u64, phys: u64, pages: u64) -> VtdEnter
+    let d: i32 = amdvi_dom_index(dom)
+    if d < 0 or pages == 0 or (phys & PAGE_OFFSET_MASK) != 0
+        return VtdEnter.Refused
+    if not amdvi_iova_ok(iova) or not amdvi_iova_ok(iova + (pages - 1) * PAGE_BYTES)
+        return VtdEnter.Refused
+    let si: i32 = amdvi_dom_seg[d]
+    var p: u64 = 0
+    while p < pages
+        let e: u64 = amdvi_pt_entry(d, iova + p * PAGE_BYTES, true)
+        if e == 0 or pte_present(volatile_load(e as *u64))
+            if p == 0
+                return VtdEnter.Refused
+            amdvi_clear_run(d, iova, p)
+            if not amdvi_flush_domain(si, dom)
+                return VtdEnter.Stuck
+            return VtdEnter.Refused
+        volatile_store(e as *u64, pte_leaf(phys + p * PAGE_BYTES, true))
+        p = p + 1
+    memory_barrier()
+    if not amdvi_flush_domain(si, dom)
+        amdvi_clear_run(d, iova, pages)
+        if amdvi_flush_domain(si, dom)
+            return VtdEnter.Refused
+        return VtdEnter.Stuck
+    VtdEnter.Entered(iova)
+
+# Take the `pages` pages from `iova` out of domain `dom` and wait for every
+# IOMMU of its segment: true once the device can reach none of them.
+pub fn amdvi_domain_leave(dom: u32, iova: u64, pages: u64) -> bool
+    let d: i32 = amdvi_dom_index(dom)
+    if d < 0
+        return false
+    amdvi_clear_run(d, iova, pages)
+    amdvi_flush_domain(amdvi_dom_seg[d], dom)
+
+# The physical address domain `dom` maps `iova` to, None if unmapped.
+pub fn amdvi_domain_phys(dom: u32, iova: u64) -> Option<u64>
+    let d: i32 = amdvi_dom_index(dom)
+    if d < 0 or iova >= AMDVI_IOVA_LIMIT
+        return None
+    let leaf: u64 = amdvi_leaf(d, iova)?
+    Some(pte_addr(leaf) + iova % PAGE_BYTES)
+
+# The size of the leaf mapping `iova` in `dom`: one page; None if unmapped.
+pub fn amdvi_domain_leaf_bytes(dom: u32, iova: u64) -> Option<u64>
+    let d: i32 = amdvi_dom_index(dom)
+    if d < 0 or iova >= AMDVI_IOVA_LIMIT
+        return None
+    match amdvi_leaf(d, iova)
+        Some(_) => Some(PAGE_BYTES)
+        None => None
+
+# The next entry any IOMMU's event log holds, consumed; None if every log
+# is empty. A page fault's `iova` is the page it addressed; another event's
+# reason is its code and `iova` its address field.
+pub fn amdvi_fault_next() -> Option<VtdFault>
+    if not amdvi_dma_on
+        return None
+    for u in 0..amdvi_units
+        if (amdvi_reg32(u, AMDVI_REG_STATUS) & STATUS_EVT_OVERFLOW) != 0
+            amdvi_wreg32(u, AMDVI_REG_STATUS, STATUS_EVT_OVERFLOW)
+        let tail: u32 = amdvi_reg32(u, AMDVI_REG_EVT_TAIL) & EVT_PTR_MASK
+        let head: u32 = amdvi_evt_head[u]
+        if head != tail
+            let ev: u64 = phys_to_virt(amdvi_evt_phys[u]) + head as u64
+            let q0: u64 = volatile_load(ev as *u64)
+            let q1: u64 = volatile_load((ev + 8) as *u64)
+            amdvi_evt_head[u] = evt_next_head(head)
+            amdvi_wreg64(u, AMDVI_REG_EVT_HEAD, amdvi_evt_head[u] as u64)
+            let seg: u32 = ivrs_seg_id[ivrs_unit_seg_index[u]] as u32
+            let page: u64 = q1 & (0xFFFFFFFFFFFFFFFF ^ PAGE_OFFSET_MASK)
+            let sid: u32 = (seg << 16) | evt_devid(q0)
+            let read: bool = not evt_is_write(q0)
+            return Some(VtdFault { sid: sid, iova: page, reason: evt_code(q0), read: read })
+    None
+
+# Is every IOMMU translating and logging now, read back from its control
+# register: on, command buffer on, event log on? Interrupts are remapped
+# whenever AMD-Vi is on: every DTE aborts or remaps them.
+pub fn amdvi_isolation_live() -> bool
+    if not amdvi_on or not amdvi_dma_on or amdvi_units == 0
+        return false
+    let want: u64 = CTRL_IOMMU_EN | CTRL_CMDBUF_EN | CTRL_EVT_LOG_EN
+    for u in 0..amdvi_units
+        if (amdvi_reg64(u, AMDVI_REG_CONTROL) & want) != want
+            return false
+    true
+
+fn amdvi_dma_fail(what: StrView) -> bool
+    klog("      [amdvi] translation off (")
+    klog(what)
+    klog(")\n")
+    false
+
+# Turn private domains on, once interrupt remapping is (amdvi_ir_init): an
+# event log on every IOMMU, then the requesters in `held` (the NIC and its
+# aliases) pointed at an empty table, so their DMA faults until
+# amdvi_private_domain gives them their own. Every other requester stays
+# pass-through. False, with private domains off (logged why), if remapping
+# is off, there is no page for a log or the table, or an IOMMU didn't
+# confirm.
+pub fn amdvi_dma_init(held: Span<u32>) -> bool
+    if not amdvi_on
+        return false
+    if amdvi_dma_on
+        return true
+    amdvi_blocked_root = amdvi_alloc_page()
+    if amdvi_blocked_root == 0
+        return amdvi_dma_fail("no page for the held requesters' table")
+    for u in 0..amdvi_units
+        amdvi_evt_phys[u] = amdvi_alloc_page()
+        if amdvi_evt_phys[u] == 0
+            return amdvi_dma_fail("no page for an event log")
+        let ctrl: u64 = amdvi_reg64(u, AMDVI_REG_CONTROL) & (0xFFFFFFFFFFFFFFFF ^ CTRL_EVT_LOG_EN)
+        amdvi_wcontrol(u, ctrl)
+        amdvi_wreg64(u, AMDVI_REG_EVTLOG, amdvi_evtlog_reg(amdvi_evt_phys[u]))
+        amdvi_wreg64(u, AMDVI_REG_EVT_HEAD, 0)
+        amdvi_wreg64(u, AMDVI_REG_EVT_TAIL, 0)
+        amdvi_evt_head[u] = 0
+        amdvi_wcontrol(u, ctrl | CTRL_EVT_LOG_EN)
+    amdvi_held_count = 0
+    var h: i64 = 0
+    while h < held.len()
+        let dev: u32 = amdvi_devid(held.get(h))
+        if dev != IVRS_DEVID_NONE
+            if not amdvi_dev_move(dev, AMDVI_BLOCKED_DID, amdvi_blocked_root)
+                return amdvi_dma_fail("an IOMMU didn't confirm a held requester's DTE")
+            amdvi_held_count = amdvi_held_count + 1
+        h = h + 1
+    amdvi_dma_on = true
+    klog("      [amdvi] translation on: event log on ")
+    klog_dec(amdvi_units as i64)
+    klog(" IOMMU(s), every other requester passes through, ")
+    klog_dec(amdvi_held_count as i64)
+    klog(" requester(s) held for a private domain\n")
+    true

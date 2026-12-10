@@ -346,6 +346,33 @@ pub fn dte_q2_is_remap(q2: u64) -> bool
 pub fn dte_q2_irt(q2: u64) -> u64
     return q2 & DTE_IRT_ROOT_MASK
 
+# q0 of a translated device: its DMA walks the 4-level (Mode 4, 48-bit
+# IOVA) I/O page table at `root`, reads and writes allowed as far as the
+# table's entries allow.
+pub const DTE_MODE_SHIFT: u64 = 9
+pub const DTE_MODE_MASK: u64 = 0x7
+pub const DTE_PT_ROOT_MASK: u64 = 0x000FFFFFFFFFF000   # q0 bits 51:12
+pub const DTE_DOMAIN_MASK: u64 = 0xFFFF                # q1 bits 15:0
+pub const AMDVI_PT_LEVELS: u64 = 4
+
+pub fn dte_q0_translated(root: u64) -> u64
+    let mode: u64 = AMDVI_PT_LEVELS << DTE_MODE_SHIFT
+    DTE_V | DTE_TV | mode | (root & DTE_PT_ROOT_MASK) | DTE_IR | DTE_IW
+
+# The paging mode q0 names: 0 is no translation.
+pub fn dte_q0_mode(q0: u64) -> u64
+    (q0 >> DTE_MODE_SHIFT) & DTE_MODE_MASK
+
+pub fn dte_q0_root(q0: u64) -> u64
+    q0 & DTE_PT_ROOT_MASK
+
+# q1 naming domain `did`: the tag the IOMMU caches its translations under.
+pub fn dte_q1_domain(did: u32) -> u64
+    (did as u64) & DTE_DOMAIN_MASK
+
+pub fn dte_q1_did(q1: u64) -> u32
+    (q1 & DTE_DOMAIN_MASK) as u32
+
 # Device table base register: 4 KiB-aligned address, size in pages - 1.
 pub fn amdvi_devtab_reg(phys: u64, pages: u64) -> u64
     return (phys & 0x000FFFFFFFFFF000) | ((pages - 1) & 0x1FF)
@@ -354,6 +381,48 @@ pub fn amdvi_devtab_reg(phys: u64, pages: u64) -> u64
 pub fn amdvi_devtab_pages(last_devid: u32) -> u64
     let bytes: u64 = ((last_devid & 0xFFFF) as u64 + 1) * DTE_SIZE
     return (bytes + 4095) / 4096
+
+# ============================================================================
+# I/O page tables (AMD-Vi "host page tables", v1 format)
+# ============================================================================
+#
+# Each table is one 4 KiB page of 512 entries. An entry: PR (bit 0),
+# NextLevel 11:9 (the level of the table it points at; 0 in a leaf),
+# address 51:12, IR (61) and IW (62). The IOMMU ANDs IR and IW over every
+# level, so a table entry allows both and the leaf decides.
+
+pub const PTE_PR: u64 = 0x1
+pub const PTE_NEXT_LEVEL_SHIFT: u64 = 9
+pub const PTE_NEXT_LEVEL_MASK: u64 = 0x7
+pub const PTE_ADDR_MASK: u64 = 0x000FFFFFFFFFF000
+pub const PT_INDEX_MASK: u64 = 0x1FF
+
+# The entry, in a level-`level` table, pointing at the level `level` - 1
+# table at `next`.
+pub fn pte_table(next: u64, level: u64) -> u64
+    PTE_PR | ((level - 1) << PTE_NEXT_LEVEL_SHIFT) | (next & PTE_ADDR_MASK) | DTE_IR | DTE_IW
+
+# A 4 KiB leaf: the device reads `phys`, and writes it if `write`.
+pub fn pte_leaf(phys: u64, write: bool) -> u64
+    var e: u64 = PTE_PR | (phys & PTE_ADDR_MASK) | DTE_IR
+    if write
+        e = e | DTE_IW
+    e
+
+pub fn pte_present(e: u64) -> bool
+    (e & PTE_PR) != 0
+
+# Does present entry `e` point at a lower table (else it is a leaf)?
+pub fn pte_is_table(e: u64) -> bool
+    let next: u64 = (e >> PTE_NEXT_LEVEL_SHIFT) & PTE_NEXT_LEVEL_MASK
+    next != 0 and next != PTE_NEXT_LEVEL_MASK
+
+pub fn pte_addr(e: u64) -> u64
+    e & PTE_ADDR_MASK
+
+# The index of `iova`'s entry in a level-`level` table.
+pub fn pt_index(iova: u64, level: u64) -> u64
+    (iova >> (12 + 9 * (level - 1))) & PT_INDEX_MASK
 
 # ============================================================================
 # IRTEs
@@ -429,6 +498,8 @@ pub const AMDVI_REG_CONTROL: u64 = 0x0018
 pub const AMDVI_REG_EFR: u64 = 0x0030
 pub const AMDVI_REG_CMD_HEAD: u64 = 0x2000
 pub const AMDVI_REG_CMD_TAIL: u64 = 0x2008
+pub const AMDVI_REG_EVT_HEAD: u64 = 0x2010
+pub const AMDVI_REG_EVT_TAIL: u64 = 0x2018
 pub const AMDVI_REG_STATUS: u64 = 0x2020
 
 # Control register
@@ -444,7 +515,9 @@ pub const EFR_XT_SUP: u64 = 0x4                # bit 2
 pub const EFR_IA_SUP: u64 = 0x40               # bit 6: INVALIDATE_ALL
 pub const EFR_GA_SUP: u64 = 0x80               # bit 7
 
-# Status register: the command buffer is running.
+# Status register: the event log overflowed (write 1 to clear; nothing is
+# logged until it is), the command buffer is running.
+pub const STATUS_EVT_OVERFLOW: u32 = 0x1
 pub const STATUS_CMDBUF_RUN: u32 = 0x10
 
 # The control value that turns unit on from `ctrl` (what firmware left):
@@ -479,6 +552,7 @@ pub const CMD_ENTRIES: u32 = 256
 pub const CMD_SIZE: u64 = 16
 pub const CMD_COMPLETION_WAIT: u64 = 0x1
 pub const CMD_INV_DEVTAB_ENTRY: u64 = 0x2
+pub const CMD_INV_IOMMU_PAGES: u64 = 0x3
 pub const CMD_INV_IRT: u64 = 0x5
 pub const CMD_INV_ALL: u64 = 0x8
 
@@ -502,3 +576,47 @@ pub fn cmd_inv_all_lo() -> u64
 # Tail after `tail` (a command index) advances by one.
 pub fn cmd_next_tail(tail: u32) -> u32
     return (tail + 1) % CMD_ENTRIES
+
+# INVALIDATE_IOMMU_PAGES for domain `did` (bits 47:32). Its hi half below
+# names every page (S set, the address all ones above bit 12) and the table
+# entries cached on the way (PDE).
+const INV_PAGES_S: u64 = 0x1
+const INV_PAGES_PDE: u64 = 0x2
+const INV_PAGES_ALL: u64 = 0x7FFFFFFFFFFFF000
+
+pub fn cmd_inv_pages_lo(did: u32) -> u64
+    (((did as u64) & DTE_DOMAIN_MASK) << 32) | (CMD_INV_IOMMU_PAGES << 60)
+
+pub fn cmd_inv_pages_all_hi() -> u64
+    INV_PAGES_ALL | INV_PAGES_S | INV_PAGES_PDE
+
+# ============================================================================
+# Event log (128-bit entries: q0, q1)
+# ============================================================================
+#
+# One 4 KiB page of 256 entries (EventLen 8). The IOMMU writes at the tail
+# and advances it; the head register (a byte offset) is how far software
+# has read. q0: device ID 15:0, flags 59:48 (RW at bit 53), event code
+# 63:60; q1: the address.
+
+pub const EVT_SIZE: u32 = 16
+pub const EVT_LOG_BYTES: u32 = 4096
+pub const EVT_PTR_MASK: u32 = 0x7FFF0
+pub const EVT_IO_PAGE_FAULT: u8 = 0x2
+const EVT_RW: u64 = 0x20000000000000
+
+pub fn amdvi_evtlog_reg(phys: u64) -> u64
+    (phys & 0x000FFFFFFFFFF000) | (8 << 56)
+
+pub fn evt_next_head(head: u32) -> u32
+    (head + EVT_SIZE) % EVT_LOG_BYTES
+
+pub fn evt_code(q0: u64) -> u8
+    (q0 >> 60) as u8
+
+pub fn evt_devid(q0: u64) -> u32
+    (q0 & 0xFFFF) as u32
+
+# Was the access a write (else a read)?
+pub fn evt_is_write(q0: u64) -> bool
+    (q0 & EVT_RW) != 0
