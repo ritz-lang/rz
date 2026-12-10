@@ -17,6 +17,11 @@
 # this process's stdio, `jobs` at a time, each once the steps it follows
 # have finished, then writes each archive a rebuilt object is part of,
 # printing the host build's progress lines (src.guest_progress) as it goes.
+#
+# Plan.run_through runs it against the machine's object store
+# (lib.object_cache): a stale module whose object the store holds is copied
+# from it, its compile and assemble skipped, and each object assembled is
+# stored for the next package that imports the module.
 
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
@@ -25,11 +30,14 @@ import ritzlib.fs { mkdir_all, path_basename, path_join, stat, unlink }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_hex }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+import lib.cache { ArtifactStore, file_sha256 }
 import lib.manifest_sources { discover_sources, resolve_entry_point }
 import lib.manifest_types { Bin, Lib, OnlyFor, Package, span_at, string_at }
+import lib.object_cache { ObjectCache }
 import src.archive { ArchiveError, write_archive }
 import src.guest_progress { Progress }
 import src.imports { ImportGraph }
@@ -82,12 +90,19 @@ pub struct Archive
     path: String            # <out_dir>/lib<name>.a
     members: Vec<String>    # each module's object
 
+# The two steps that make one module's object.
+pub struct ModuleSteps
+    source: String
+    compile: i64            # its inputs: the compiler, then the import closure
+    assemble: i64           # its output: the object
+
 # Everything a package's build runs, in order.
 pub struct Plan
     out_dir: String         # <package>/build/debug, made before the first step
     steps: Vec<Step>
     programs: Vec<String>   # each [[bin]]'s linked program, in manifest order
     archives: Vec<Archive>  # each [[lib]]'s archive, written after the steps
+    modules: Vec<ModuleSteps>
 
 # Why a package has no guest build. Each variant views the package's text.
 pub enum PlanError
@@ -148,6 +163,7 @@ pub fn plan_build(pkg: @Package, tools: @Toolchain) -> Result<Plan, PlanError>
         steps: vec_new<Step>(),
         programs: vec_new<String>(),
         archives: vec_new<Archive>(),
+        modules: vec_new<ModuleSteps>(),
     }
     var graph: ImportGraph = ImportGraph.new(tools.ritz_path.as_view())
     for i in 0..bins.len
@@ -248,7 +264,26 @@ fn plan_module(plan: @&Plan, graph: @&ImportGraph, source: StrView, stem: StrVie
         plan.steps.push(compile_step(source, @closure, ll.as_view(), stem, tools))
         let compile: i64 = plan.steps.len - 1
         plan.steps.push(assemble_step(ll.as_view(), obj.as_view(), stem, compile, tools))
+        plan.modules.push(ModuleSteps {
+            source: string_from(source), compile: compile, assemble: compile + 1,
+        })
     obj
+
+# The object cache a guest build with `tools` keeps in `store`: keyed on the
+# compiler's and the assembler's bytes and the guest target. None when either
+# cannot be read; then every module compiles.
+pub fn guest_object_cache(tools: @Toolchain, store: ArtifactStore) -> Option<ObjectCache>
+    let compiler: String = match file_sha256(tools.compiler.as_view())
+        Ok(d) => d
+        Err(_) => return None
+    let assembler: String = match file_sha256(tools.assembler.as_view())
+        Ok(d) => d
+        Err(_) => return None
+    var producer: String = string_from("rllvm:")
+    producer.push_str(assembler.as_view())
+    let flags: [5]StrView = ["-c", "--target", GUEST_TRIPLE, "--target-os", GUEST_OS]
+    Some(ObjectCache.new(store, path_basename(tools.compiler.as_view()), compiler.as_view(),
+                         GUEST_TRIPLE, producer.as_view(), @flags))
 
 # An object's name: the module's path below the package or the ritz path,
 # `src/a/b.ritz` -> `src.a.b`, `ritzlib/fmt.ritz` -> `ritzlib.fmt`, so two
@@ -352,10 +387,17 @@ fn label(verb: StrView, what: StrView) -> String
 
 const NANOS_PER_SEC: i64 = 1000000000
 
+# A module's store key and the material it was computed from, kept until
+# its object is assembled and stored.
+struct Keyed
+    key: String
+    material: String
+
 # What a successful Plan.run did.
 pub struct RunReport
     ran: Vec<bool>                  # each step: false when its output was current
     archives_written: Vec<bool>     # each archive: false when it was current
+    cached: i64                     # module objects copied from the store
 
 impl RunReport
     # How many steps ran.
@@ -399,9 +441,17 @@ impl Plan
     # is stale. An input that does not exist is not judged: running the
     # step that reads it reports it.
     pub fn stale_steps(self: @Plan) -> Vec<bool>
+        var served: Vec<bool> = vec_new<bool>()
+        for _ in 0..self.steps.len
+            served.push(false)
+        self.stale_besides(@served)
+
+    # stale_steps, with each step `served` marks current: its output came
+    # from the store.
+    fn stale_besides(self: @Plan, served: @Vec<bool>) -> Vec<bool>
         var stale: Vec<bool> = vec_new<bool>()
         for i in 0..self.steps.len
-            stale.push(self.step_is_stale(i, @stale))
+            stale.push(not served[i] and self.step_is_stale(i, @stale))
         stale
 
     # Step `i`'s staleness, given each earlier step's in `stale`.
@@ -430,10 +480,32 @@ impl Plan
     # line per step and archive started, a ✓ line per program and archive
     # made, and an up-to-date line for each one that was current.
     pub fn run(self: @Plan, jobs: i64, progress: @&Progress) -> Result<RunReport, RunError>
+        let none: Option<ObjectCache> = None
+        self.execute(jobs, @none, progress)
+
+    # run, with each stale module's object copied from `cache` when it holds
+    # one, and each object assembled stored in it.
+    pub fn run_through(self: @Plan, jobs: i64, cache: ObjectCache,
+                       progress: @&Progress) -> Result<RunReport, RunError>
+        let some: Option<ObjectCache> = Some(cache)
+        self.execute(jobs, @some, progress)
+
+    fn execute(self: @Plan, jobs: i64, cache: @Option<ObjectCache>,
+               progress: @&Progress) -> Result<RunReport, RunError>
         match mkdir_all(self.out_dir.as_view())
             Ok(_) => pass
             Err(e) => return Err(RunError.CreateFailed(self.out_dir.as_view(), e))
-        let stale: Vec<bool> = self.stale_steps()
+        var served: Vec<bool> = vec_new<bool>()
+        for _ in 0..self.steps.len
+            served.push(false)
+        var keyed: Vec<Option<Keyed>> = vec_new<Option<Keyed>>()
+        var cached: i64 = 0
+        match cache
+            Some(c) => cached = self.serve_from(@c, @&served, @&keyed)
+            None => pass
+        if cached > 0
+            print("  ♻ {cached} of {self.modules.len} module object(s) from the shared cache\n")
+        let stale: Vec<bool> = self.stale_besides(@served)
         var states: Vec<StepState> = vec_new<StepState>()
         for i in 0..stale.len
             states.push(if stale[i] then StepState.Waiting else StepState.Done)
@@ -455,6 +527,9 @@ impl Plan
                         failure = Some(e)
         match failure
             Some(e) => return Err(e)
+            None => pass
+        match cache
+            Some(c) => self.store_built(@c, @stale, @keyed)
             None => pass
         for i in 0..self.programs.len
             let program: StrView = self.programs[i].as_view()
@@ -480,7 +555,56 @@ impl Plan
                 Ok(_) => written.push(true)
                 Err(e) => return Err(RunError.ArchiveFailed(path, e))
             progress.done(archive_target(file), path)
-        Ok(RunReport { ran: stale, archives_written: written })
+        Ok(RunReport { ran: stale, archives_written: written, cached: cached })
+
+    # Copy each stale module's object from `cache` when it holds one,
+    # marking its compile and assemble `served`. `keyed` gets each module's
+    # key, or None for one served, current or unkeyed. Returns how many
+    # objects were copied.
+    fn serve_from(self: @Plan, cache: @ObjectCache, served: @&Vec<bool>,
+                  keyed: @&Vec<Option<Keyed>>) -> i64
+        let fresh: Vec<bool> = self.stale_steps()
+        var copied: i64 = 0
+        for i in 0..self.modules.len
+            let m: @ModuleSteps = @self.modules[i]
+            if not fresh[m.assemble]
+                keyed.push(None)
+                continue
+            let inputs: @Vec<String> = @self.steps[m.compile].inputs
+            var closure: Vec<StrView> = vec_new<StrView>()
+            for j in 1..inputs.len
+                closure.push(inputs[j].as_view())
+            let material: String = match cache.material(m.source.as_view(),
+                                                        span_from_vec<StrView>(@closure))
+                Ok(text) => text
+                Err(_) =>
+                    keyed.push(None)
+                    continue
+            let key: String = sha256_hex(material.as_view())
+            if cache.fetch(key.as_view(), self.steps[m.assemble].output.as_view())
+                served.set(m.compile, true)
+                served.set(m.assemble, true)
+                copied += 1
+                keyed.push(None)
+            else
+                keyed.push(Some(Keyed { key: key, material: material }))
+        copied
+
+    # Store each object this run assembled under the key `keyed` holds for
+    # its module. A store that refuses one costs a warning, not the build.
+    fn store_built(self: @Plan, cache: @ObjectCache, ran: @Vec<bool>,
+                   keyed: @Vec<Option<Keyed>>)
+        for i in 0..self.modules.len
+            let assemble: i64 = self.modules[i].assemble
+            if not ran[assemble]
+                continue
+            match keyed[i]
+                Some(k) =>
+                    let obj: StrView = self.steps[assemble].output.as_view()
+                    match cache.insert(k.key.as_view(), obj, k.material.as_view())
+                        Ok(_) => pass
+                        Err(e) => eprint("  ⚠ object cache: {e.message().as_view()}\n")
+                None => pass
 
     # Report step `i`, which has just succeeded: a ✓ line when it links one
     # of the plan's programs.

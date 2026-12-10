@@ -432,6 +432,9 @@ part_jobs() {
 # property of the pool rather than of how fast the host spawns.
 JW=$TMP/jobsws
 mkdir -p "$JW/projects/multi/src" "$JW/shim"
+# The machine's object store, kept to this fixture: a module compiled by
+# another run must not turn this part's compiles into hits.
+export RITZ_CACHE_DIR=$JW/cas
 printf '%s\n' '[workspace]' 'name = "jobsfixture"' 'version = "0.1.0"' \
     'members = ["projects/*"]' >"$JW/rz.toml"
 printf '%s\n' '[package]' 'name = "multi"' 'version = "0.1.0"' \
@@ -600,6 +603,91 @@ lrun; lcheck archive-uptodate-import-edit-reused reused 0
 printf 'x' >>"$JW/projects/lp/build/debug/liblp.a"
 lrun; lcheck archive-uptodate-rewritten rebuilt
 lrun --no-cache; lcheck archive-uptodate-no-cache rebuilt
+
+# --- one object per module per machine (AGAST #6091) -------------------------
+# Two packages import the same dependency modules. The first compiles them;
+# the second, and a rebuild of the first from scratch, take their objects
+# from the shared store and run no compiler for them. An edit misses for the
+# edited module and its importers only.
+mkdir -p "$JW/projects/common/lib" "$JW/projects/pa/src" "$JW/projects/pb/src"
+printf '%s\n' '[package]' 'name = "common"' 'version = "0.1.0"' 'sources = ["lib"]' \
+    >"$JW/projects/common/ritz.toml"
+printf 'pub fn c1() -> i32\n    1\n' >"$JW/projects/common/lib/c1.ritz"
+printf 'import common.c3 { c3 }\n\npub fn c2() -> i32\n    c3() + 1\n' \
+    >"$JW/projects/common/lib/c2.ritz"
+printf 'pub fn c3() -> i32\n    3\n' >"$JW/projects/common/lib/c3.ritz"
+for p in pa pb; do
+    printf '%s\n' '[package]' "name = \"$p\"" 'version = "0.1.0"' 'sources = ["src"]' '' \
+        '[[bin]]' "name = \"$p\"" 'entry = "main::main"' \
+        'target = "x86_64-unknown-linux-gnu"' 'target_os = "linux"' 'link_runtime = true' '' \
+        '[dependencies]' 'common = { path = "../common" }' >"$JW/projects/$p/ritz.toml"
+done
+printf 'import common.c1 { c1 }\nimport common.c2 { c2 }\n\nfn main() -> i32\n    c1() + c2()\n' \
+    >"$JW/projects/pa/src/main.ritz"
+printf 'import common.c1 { c1 }\nimport common.c2 { c2 }\n\nfn main() -> i32\n    10 + c1() + c2()\n' \
+    >"$JW/projects/pb/src/main.ritz"
+orun() {
+    local pkg=$1; shift
+    : >"$JW/concurrency.log"
+    ( cd "$JW" && PATH="$JW/shim:$PATH" timeout 120 "$BIN" build "$pkg" \
+        --compiler ritz0 "$@" ) >"$JW/build.out" 2>&1
+}
+# ocheck NAME PKG HITS STATUS MAX_PYTHON_RUNS: HITS is "<n> of <m>", or "none"
+# when no object may come from the store.
+ocheck() {
+    local name=$1 pkg=$2 hits=$3 status=$4 hi=$5 got runs runs_status
+    got=$(sed -n 's/.*♻ \([0-9]* of [0-9]*\) module object(s) from the shared cache$/\1/p' \
+        "$JW/build.out")
+    [ -n "$got" ] || got=none
+    "$JW/projects/$pkg/build/debug/$pkg"; runs_status=$?
+    runs=$(pyruns)
+    if [ "$got" != "$hits" ]; then
+        echo "FAIL: $name: hits $got, want $hits: $(tail -6 "$JW/build.out")"; fails=$((fails+1))
+    elif [ "$runs_status" -ne "$status" ]; then
+        echo "FAIL: $name: the binary exits $runs_status, want $status (stale?)"; fails=$((fails+1))
+    elif [ "$runs" -gt "$hi" ]; then
+        echo "FAIL: $name: $runs Python processes, want at most $hi"; fails=$((fails+1))
+    else
+        echo "ok: $name"
+    fi
+}
+# pa: its closure, then main, c1, c2 and c3 compiled.
+orun pa; ocheck object-cache-first pa none 5 5
+# pb: only its own main compiles; c1, c2 and c3 are pa's objects.
+orun pb; ocheck object-cache-second-package pb "3 of 4" 15 2
+rm -rf "$JW/projects/pa/build"
+orun pa; ocheck object-cache-rebuild-all-hits pa "4 of 4" 5 1
+# c3 changes: c3, its importer c2 and pb's main (which reaches c3) miss.
+sed -i 's/^    3$/    30/' "$JW/projects/common/lib/c3.ritz"
+orun pb; ocheck object-cache-edit-misses pb "1 of 4" 42 4
+orun pa --no-cache; ocheck object-cache-off pa none 32 5
+
+# Two builds that miss together into an empty store: each module compiles
+# once (the first to take its key's lock compiles it, the other copies it),
+# both link the right program, and no write leaves a torn or temp file.
+export RITZ_CACHE_DIR=$JW/cas-race
+rm -rf "$JW/projects/pa/build" "$JW/projects/pb/build"
+: >"$JW/concurrency.log"
+for p in pa pb; do
+    ( cd "$JW" && PATH="$JW/shim:$PATH" timeout 120 "$BIN" build "$p" --compiler ritz0 \
+        >"$JW/race-$p.out" 2>&1 ) &
+done
+wait
+"$JW/projects/pa/build/debug/pa"; sa=$?
+"$JW/projects/pb/build/debug/pb"; sb=$?
+compiles=$(( $(pyruns) - 2 ))
+torn=$(find "$RITZ_CACHE_DIR" -name '*.tmp' | wc -l)
+if [ $sa -ne 32 ] || [ $sb -ne 42 ]; then
+    echo "FAIL: object-cache-concurrent: programs exit $sa and $sb, want 32 and 42:" \
+        "$(tail -4 "$JW/race-pa.out") $(tail -4 "$JW/race-pb.out")"; fails=$((fails+1))
+elif [ "$compiles" -ne 5 ]; then
+    echo "FAIL: object-cache-concurrent: $compiles compiles, want 5 (c1-c3 once, two mains)"
+    fails=$((fails+1))
+elif [ "$torn" -ne 0 ]; then
+    echo "FAIL: object-cache-concurrent: $torn temp file(s) left in the store"; fails=$((fails+1))
+else
+    echo "ok: object-cache-concurrent"
+fi
 }
 
 # --- part new: the deps-env reference, then native new (it adds a package to the real tree)
