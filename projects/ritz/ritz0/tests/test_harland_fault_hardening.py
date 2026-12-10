@@ -54,7 +54,7 @@ def _fn(path, name):
 
 # mm/pmm logs through klog (#1885), which imports serial, whose `asm x86_64:`
 # blocks only ritz0 parses; klog imports ritzlib.fmt.digits (#1957) and ritzlib.str.
-PMM_MODULES = ["mm.pmm", "sync.spin", "klog", "serial", "io", "boot_abi.serial", "boot_abi.portio", "ritzlib.fmt.digits", "ritzlib.str"]
+PMM_MODULES = ["mm.pmm", "sync.spin", "klog", "serial", "io", "boot_abi.serial", "boot_abi.portio", "ritzlib.ascii", "ritzlib.fmt.digits", "ritzlib.str"]
 
 # Exit code i names the i-th failing check.
 PMM_OWN_FRAMES = """\

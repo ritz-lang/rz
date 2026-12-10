@@ -59,7 +59,7 @@ PLAIN_WIPE = "for j in 0..37\n        key[j] = 0"
 
 # Each compiler emits one module per source; an imported fn is a `declare`.
 # ritzlib.memory and what it imports, compiled alongside the program.
-RITZLIB_MODULES = ("memory", "str", "sys", "fmt/digits")
+RITZLIB_MODULES = ("memory", "str", "sys", "ascii", "fmt/digits")
 
 
 def _llvm_tool(name):

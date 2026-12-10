@@ -291,7 +291,7 @@ def test_pty_pair(tmp_path):
         (tree / rel, Path(rel).stem, ("--no-runtime",)) for _, rel in
         [(ERRNO, "syscall/errno.ritz"), (LDISC, "tty/ldisc.ritz"), (PTY, "tty/pty.ritz")]] + [
         (RITZ_ROOT / "ritzlib" / name, name[:-5], ("--no-runtime",))
-        for name in ("str.ritz", "span.ritz", "strview.ritz")]
+        for name in ("str.ritz", "span.ritz", "ascii.ritz", "strview.ritz")]
     objs = []
     for src, name, extra in units:
         ll = tmp_path / f"{name}.ll"

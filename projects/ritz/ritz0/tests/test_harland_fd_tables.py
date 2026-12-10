@@ -560,7 +560,9 @@ FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz"
               str(RITZ_ROOT / "ritzlib" / "str.ritz"),
               # fs/route.ritz and fs/syscall.ritz's /sys open call StrView's
               # methods (starts_with, get, skip); they live here (AGAST #5096).
-              str(RITZ_ROOT / "ritzlib" / "strview.ritz")]
+              str(RITZ_ROOT / "ritzlib" / "strview.ritz"),
+              # strview's byte classes.
+              str(RITZ_ROOT / "ritzlib" / "ascii.ritz")]
 
 # --- FdTable (fs/fd.ritz) ---------------------------------------------------------
 

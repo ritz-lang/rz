@@ -48,7 +48,7 @@ GVEC = "import ritzlib.gvec\n\n"
 ENV = dict(os.environ, RITZ_PATH=str(RITZ_ROOT))
 
 # What ritzlib.gvec's `realloc` needs, as build.py would link it.
-UNITS = ("memory", "sys", "str", "fmt/digits")
+UNITS = ("memory", "sys", "str", "ascii", "fmt/digits")
 
 
 def _emit(compiler, ritz1_bin, src: Path, ll: Path):

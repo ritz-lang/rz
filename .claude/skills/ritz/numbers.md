@@ -65,7 +65,8 @@ fn main() -> i32
 you want to promote it, reject it, or retry wide. `ritzlib.int_ops` has
 `checked_*` (`Option<T>`) and `overflowing_*` (`(T, bool)`) for every integer
 type, so the caller need not widen to i128 or compute the result twice to find
-out.
+out. It also has `int_min`, `int_max`, `int_clamp` and `int_abs` for every
+integer type: don't write a `min_i64` of your own.
 
 ```ritz
 import ritzlib.option { Option }

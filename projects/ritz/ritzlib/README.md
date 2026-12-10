@@ -12,7 +12,7 @@ The library is organized as individual `.ritz` files, each providing a focused s
 
 Ritzlib spans from low-level syscall wrappers to high-level abstractions like async I/O with io_uring, JSON parsing, and hash maps. It targets Linux userspace and Harland userspace programs; the Harland kernel does not link it, and imports only `ritzlib.option`. Syscall numbers live only in `sys.ritz`, each under a `[[target_os]]`; `memory` gets its pages from a pluggable `PageSource` so a host without mmap can supply them.
 
-Ritzlib's **core** (`str`, `strview`, `span`, `option`, `result`, `cmp`, `gvec`, `deque`, `string`, `hashmap`, `sha256`, `siphash`, `int_ops`, `memory`, `fmt`, `drop`, `hash`) builds freestanding: it imports nothing outside the core, so never `ritzlib.sys`, and reaches the platform only through four `extern fn ritz_platform_*` hooks that `sys` (or, weakly, every hosted `_start`) defines and a kernel defines for itself. The rest is **hosted**. `tools/ritzlib_layers.py` holds the list and fails when a core module imports a hosted one (docs/STDLIB_REFERENCE.md, "Core and hosted").
+Ritzlib's **core** (`ascii`, `str`, `strview`, `span`, `option`, `result`, `cmp`, `gvec`, `deque`, `string`, `hashmap`, `sha256`, `siphash`, `int_ops`, `memory`, `fmt`, `drop`, `hash`) builds freestanding: it imports nothing outside the core, so never `ritzlib.sys`, and reaches the platform only through four `extern fn ritz_platform_*` hooks that `sys` (or, weakly, every hosted `_start`) defines and a kernel defines for itself. The rest is **hosted**. `tools/ritzlib_layers.py` holds the list and fails when a core module imports a hosted one (docs/STDLIB_REFERENCE.md, "Core and hosted").
 
 ## Features
 
@@ -65,6 +65,7 @@ pub fn main() -> i32
 |--------|--------|-------------|
 | `arena.ritz` | `ritzlib.arena` | typed slab of values addressed by generational handles |
 | `argspec.ritz` | `ritzlib.argspec` | Command-line parsing, the idiomatic way (AGAST #1448) |
+| `ascii.ritz` | `ritzlib.ascii` | ASCII byte classification, case mapping and digit values |
 | `async/blocking_fs.ritz` | `ritzlib.async.blocking_fs` | File calls with an `async fn` signature |
 | `async/runtime.ritz` | `ritzlib.async.runtime` | Drive one future on one io_uring |
 | `async/tasks.ritz` | `ritzlib.async.tasks` | Multi-task async executor with io_uring |
@@ -120,7 +121,7 @@ pub fn main() -> i32
 | `indexmap.ritz` | `ritzlib.indexmap` | Insertion-ordered hash map, IndexMap<K, V> |
 | `input.ritz` | `ritzlib.input` | input device records and pointer events (Harland) |
 | `instant.ritz` | `ritzlib.instant` | the monotonic Instant, time that cannot be set back |
-| `int_ops.ritz` | `ritzlib.int_ops` | checked and overflowing arithmetic on every integer type |
+| `int_ops.ritz` | `ritzlib.int_ops` | checked arithmetic, min, max, clamp, abs and parsing on every integer type |
 | `intern.ritz` | `ritzlib.intern` | Interned strings: Symbol and Interner |
 | `io.ritz` | `ritzlib.io` | High-level I/O functions |
 | `iovec.ritz` | `ritzlib.iovec` | Vectored I/O for scatter/gather writes |
@@ -170,7 +171,7 @@ pub fn main() -> i32
 | `snapshot.ritz` | `ritzlib.snapshot` | tagged state snapshot: header, records and fields |
 | `sort.ritz` | `ritzlib.sort` | stable in-place sorting of a Vec |
 | `span.ritz` | `ritzlib.span` | Non-owning views into contiguous memory |
-| `str.ritz` | `ritzlib.str` | byte predicates and the libc memory symbols |
+| `str.ritz` | `ritzlib.str` | the libc memory symbols |
 | `string.ritz` | `ritzlib.string` | Owned string type |
 | `strview.ritz` | `ritzlib.strview` | Zero-copy string view |
 | `suggest.ritz` | `ritzlib.suggest` | Edit distance and closest-match suggestions. |

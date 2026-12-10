@@ -37,7 +37,7 @@ RITZ1_SH = str(RITZ_ROOT / "ritz1/build/ritz1")
 # to link, a minority of the modules on disk; ritzlib_coverage_line() prints
 # the real denominator on every run. Widening it is separate work.
 RITZLIB_DIR = RITZ_ROOT / "ritzlib"
-RITZLIB_MODULES = ["sys", "io", "str", "fmt/digits", "cmp", "strview", "string", "hash", "siphash", "memory",
+RITZLIB_MODULES = ["sys", "io", "str", "ascii", "fmt/digits", "cmp", "strview", "string", "hash", "siphash", "memory",
                    "gvec", "drop", "option", "result", "hashmap",
                    "span", "errno"]
 

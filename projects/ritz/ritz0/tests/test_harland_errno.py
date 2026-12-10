@@ -53,7 +53,7 @@ RITZLIB_NAME = {
 # one log API, #1885) over serial, with digits from ritzlib.fmt.digits (#1957)
 # and ritzlib.str (klog itself has needed none since #4686 deleted klog_cstr;
 # a listed module nothing imports links nothing).
-SERIAL = ["klog", "serial", "io", "boot_abi.serial", "boot_abi.portio", "ritzlib.fmt.digits", "ritzlib.str"]
+SERIAL = ["klog", "serial", "io", "boot_abi.serial", "boot_abi.portio", "ritzlib.ascii", "ritzlib.fmt.digits", "ritzlib.str"]
 
 # serial.ritz and mm/vmm.ritz hold `asm x86_64:` blocks, which ritz1 can't
 # parse yet (AGAST #1455/#1825; harland under ritz1 is #1848), so a test that

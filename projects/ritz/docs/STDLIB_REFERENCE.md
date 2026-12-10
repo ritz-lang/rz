@@ -86,7 +86,7 @@ itself.
 1. [Core Types](#core-types)
    - [option](#option) - Optional values
    - [result](#result) - Error handling
-   - [int_ops](#int_ops) - Checked and overflowing integer arithmetic
+   - [int_ops](#int_ops) - Checked and overflowing integer arithmetic; min, max, clamp, abs; parse_int
    - [drop](#drop) - Automatic cleanup trait
    - [hash](#hash) - Hashing utilities
    - [crc32](#crc32) - CRC-32 and CRC-32C checksums
@@ -113,7 +113,8 @@ itself.
    - [span](#span) - Non-owning memory views
 4. [String Utilities](#string-utilities)
    - [strview](#strview) - Borrowed string views (`StrView`)
-   - [str](#str) - C-string interop
+   - [str](#str) - The libc memory symbols
+   - [ascii](#ascii) - ASCII byte classes, case mapping and digit values
    - [path_norm](#path_norm) - Lexical path normalisation into a buffer
    - [fmt.digits](#fmtdigits) - Integer-to-text digit routines
    - [fmt](#fmt) - Writer, Display / Debug, format specs
@@ -260,14 +261,20 @@ enum Result<T, E>
 
 **Example**:
 ```ritz
-import ritzlib.option
-import ritzlib.result
-import ritzlib.strview
+import ritzlib.int_ops { ParseIntError, parse_int }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
 
-fn parse_int(s: StrView) -> Result<i64, i32>
-    match s.parse_i64()
-        Some(n) => Ok(n)
-        None => Err(1)             # error code: not a whole decimal number
+# Why a count did not read.
+enum CountError
+    NotANumber(ParseIntError)
+    Negative(i64)
+
+# A count of items: a whole decimal number, not below zero.
+fn parse_count(s: StrView) -> Result<i64, CountError>
+    match parse_int<i64>(s, 10)
+        Ok(n) => if n < 0 then Err(CountError.Negative(n)) else Ok(n)
+        Err(e) => Err(CountError.NotANumber(e))
 ```
 
 ---
@@ -280,7 +287,9 @@ Checked and overflowing arithmetic on every integer type: `checked_*` return
 `Option<T>` where the trapping operator would stop the program, and
 `overflowing_add` / `overflowing_sub` / `overflowing_mul` return `(T, bool)`.
 Both operands are the same `T`. Division by zero and a signed minimum over
--1 give `None`; so does a shift count outside `0..bits-1`.
+-1 give `None`; so does a shift count outside `0..bits-1`. `int_min`,
+`int_max`, `int_clamp` and `int_abs` are the same for every integer type, so
+a package needs no `min_i64` / `clamp_u8` of its own.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
@@ -295,11 +304,20 @@ Both operands are the same `T`. Division by zero and a signed minimum over
 | `overflowing_add` | `fn<T>(a: T, b: T) -> (T, bool)` | The wrapped sum and whether it wrapped |
 | `overflowing_sub` | `fn<T>(a: T, b: T) -> (T, bool)` | The wrapped difference and whether it wrapped |
 | `overflowing_mul` | `fn<T>(a: T, b: T) -> (T, bool)` | The wrapped product and whether it wrapped |
+| `int_min` | `fn<T>(a: T, b: T) -> T` | The smaller of the two |
+| `int_max` | `fn<T>(a: T, b: T) -> T` | The larger of the two |
+| `int_clamp` | `fn<T>(x: T, lo: T, hi: T) -> T` | `x` held to `lo..=hi`; `lo` when `lo > hi` |
+| `int_abs` | `fn<T>(a: T) -> T` | `\|a\|`; like `-a`, stops the program on a signed minimum |
+| `checked_abs` | `fn<T>(a: T) -> Option<T>` | `\|a\|`, or None for a signed minimum |
 
 **Example**:
 ```ritz
 import ritzlib.option { Option }
-import ritzlib.int_ops { checked_add, overflowing_mul }
+import ritzlib.int_ops { checked_add, int_clamp, overflowing_mul }
+
+# A volume held to 0..=100, whatever the caller asked for.
+fn volume(asked: i32) -> i32
+    int_clamp(asked, 0, 100)
 
 # The sum as an i64, or None when it leaves u16.
 fn widened(a: u16, b: u16) -> Option<i64>
@@ -310,6 +328,27 @@ fn widened(a: u16, b: u16) -> Option<i64>
 # The wrapped product and whether it wrapped: a checksum must not stop.
 fn fold(a: u32, b: u32) -> (u32, bool)
     overflowing_mul(a, b)
+```
+
+**Integer parsing** (a free generic fn: a method can't be generic; `StrView.parse_i64` is `parse_int<i64>(s, 10)`):
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `parse_int` | `fn<T>(text: StrView, radix: i64) -> Result<T, ParseIntError>` | The whole of `text` as a `T` in `radix` 2..36: an optional `+`/`-`, then digits of either case. No white space, no `0x` prefix |
+
+`ParseIntError` names each failure: `NoDigits` (empty, or a bare sign),
+`InvalidDigit(i64)` (the offset of the first byte that is no digit of the
+radix; a `-` for an unsigned `T` is one, at 0), `Overflow` (outside `T`) and
+`InvalidRadix(i64)`.
+
+```ritz
+import ritzlib.int_ops { ParseIntError, parse_int }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+# A TCP port written in hex, as a u16; `Overflow` past 0xffff.
+fn hex_port(text: StrView) -> Result<u16, ParseIntError>
+    parse_int<u16>(text, 16)
 ```
 
 ---
@@ -2169,7 +2208,7 @@ Access / conversion:
 | `s.is_empty()` | `fn() -> bool` | `len == 0` |
 | `s.get(idx)` | `fn(idx: i64) -> u8` | Byte at `idx` (unchecked) |
 | `s.as_ptr()` | `fn() -> *u8` | Pointer to the first byte |
-| `s.parse_i64()` | `fn() -> Option<i64>` | The whole view as decimal, optional `+`/`-`: `None` for empty, a bare sign, whitespace, junk or overflow. Trim first if needed |
+| `s.parse_i64()` | `fn() -> Option<i64>` | `parse_int<i64>(s, 10)` with the error dropped: `None` for empty, a bare sign, whitespace, junk or overflow. Trim first if needed |
 
 Comparison:
 
@@ -2264,7 +2303,8 @@ that names a NUL-terminated `*u8`, for argv/envp, syscalls and C APIs.
 
 **Module**: `ritzlib.str`
 
-Byte predicates and the libc memory symbols. The C-string API is in
+The libc memory symbols. The byte predicates (`isdigit` .. `tolower`) are
+[ascii](#ascii)'s `ascii_is_digit` .. `ascii_to_lower`. The C-string API is in
 [cstr](#cstr); `strcmp`, `strcpy`, `strcat`, `strchr`, `strstr` and `atoi` are
 gone (AGAST #4688). New code uses `StrView` (`ritzlib.strview`, borrowed) and
 `String` (`ritzlib.string`, owned).
@@ -2279,7 +2319,8 @@ gone (AGAST #4688). New code uses `StrView` (`ritzlib.strview`, borrowed) and
 | `bzero`, `explicit_bzero` | `s.zero()`, `s.secure_zero()` on a `Span` |
 | `strcpy`, `strncpy` | `string_from` (a `String` owns its copy); `s.take(n)` to bound it |
 | `strcat` | `s.push_str(v)`, `s.push_string(other)` |
-| `atoi` | `s.parse_i64() -> Option<i64>`: `None` for empty, junk or overflow, where `atoi` returned 0 or a prefix |
+| `atoi` | `parse_int<T>(s, 10) -> Result<T, ParseIntError>`, or `s.parse_i64() -> Option<i64>`: an error for empty, junk or overflow, where `atoi` returned 0 or a prefix |
+| `isdigit` .. `tolower` | `ascii_is_digit` .. `ascii_to_lower` ([ascii](#ascii)) |
 | `itoa` (deleted, AGAST #4685) | `s.push_i64(n) -> bool` / `string_from_i64` / `{n}`; `fmt_i64_into(@buf, n)` with no allocation |
 | `String.push_cstr`, `Vec.push_str(*T)` | `s.push_str(v)` / `v.push_view(sv)` |
 | `String.eq_cstr`, `StrView.eq_cstr` | `s.eq(t)` / `==` |
@@ -2290,19 +2331,6 @@ gone (AGAST #4688). New code uses `StrView` (`ritzlib.strview`, borrowed) and
 `memset`/`memcpy`/`memcmp`/`bcmp`/`memmove` stay here because the compiler
 emits calls to those symbols.
 
-**Character Classification**:
-
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `isdigit` | `fn(c: u8) -> bool` | Is digit (0-9) |
-| `isalpha` | `fn(c: u8) -> bool` | Is letter |
-| `isalnum` | `fn(c: u8) -> bool` | Is alphanumeric |
-| `isspace` | `fn(c: u8) -> bool` | Is whitespace |
-| `isupper` | `fn(c: u8) -> bool` | Is uppercase |
-| `islower` | `fn(c: u8) -> bool` | Is lowercase |
-| `toupper` | `fn(c: u8) -> u8` | To uppercase |
-| `tolower` | `fn(c: u8) -> u8` | To lowercase |
-
 **Memory Operations**:
 
 | Function | Signature | Description |
@@ -2310,6 +2338,64 @@ emits calls to those symbols.
 | `memset` | `fn(dest: *u8, c: u8, n: i64) -> *u8` | Fill memory |
 | `memcpy` | `fn(dest: *u8, src: *u8, n: i64) -> *u8` | Copy memory |
 | `memcmp` | `fn(a: *u8, b: *u8, n: i64) -> i32` | Compare memory |
+
+---
+
+### ascii
+
+**Module**: `ritzlib.ascii`
+
+One byte's ASCII meaning: its class, its case, its value as a digit. A byte
+at or above 0x80 is in no class and keeps its case. Free functions with the
+`ascii_` prefix, since `u8` takes no `impl`; each is a `fn(u8) -> bool` where
+a predicate is wanted, so `b.take_while(ascii_is_digit)` works. Bare (no
+allocator, no syscalls), so freestanding code uses it too.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `ascii_is_digit` | `fn(c: u8) -> bool` | `0-9` |
+| `ascii_is_hex` | `fn(c: u8) -> bool` | `0-9`, `a-f`, `A-F` |
+| `ascii_is_alpha` | `fn(c: u8) -> bool` | `A-Z`, `a-z` |
+| `ascii_is_alnum` | `fn(c: u8) -> bool` | A letter or a digit |
+| `ascii_is_upper` | `fn(c: u8) -> bool` | `A-Z` |
+| `ascii_is_lower` | `fn(c: u8) -> bool` | `a-z` |
+| `ascii_is_space` | `fn(c: u8) -> bool` | POSIX white space: space, tab, LF, VT, FF, CR |
+| `ascii_is_blank` | `fn(c: u8) -> bool` | Space or tab |
+| `ascii_is_control` | `fn(c: u8) -> bool` | `0x00-0x1f` and DEL |
+| `ascii_is_graphic` | `fn(c: u8) -> bool` | Visible: `!` to `~` |
+| `ascii_is_print` | `fn(c: u8) -> bool` | Visible or space: ` ` to `~` |
+| `ascii_is_punct` | `fn(c: u8) -> bool` | Visible, not a letter or digit |
+| `ascii_to_lower` | `fn(c: u8) -> u8` | An upper-case letter lowered; any other byte as it is |
+| `ascii_to_upper` | `fn(c: u8) -> u8` | A lower-case letter raised; any other byte as it is |
+| `ascii_digit_value` | `fn(c: u8, radix: i64) -> Option<u8>` | `c`'s value in `radix` 2..36 (letters 10..35, either case); None when it is no digit of the radix, or the radix is out of range |
+| `ascii_hex_value` | `fn(c: u8) -> Option<u8>` | A hex digit's value 0..15, either case |
+| `ascii_hex_digit` | `fn(v: u8, upper: bool) -> u8` | The hex digit for `v`'s low four bits: `b >> 4` and `b` are a byte's two |
+
+```ritz
+import ritzlib.ascii { ascii_hex_value, ascii_is_space }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+# The byte a `%XX` escape at `at` spells, or None.
+fn percent_byte(text: StrView, at: i64) -> Option<u8>
+    if at + 2 >= text.len or text.get(at) != '%'
+        return None
+    let hi: u8 = match ascii_hex_value(text.get(at + 1))
+        Some(v) => v
+        None => return None
+    let lo: u8 = match ascii_hex_value(text.get(at + 2))
+        Some(v) => v
+        None => return None
+    Some((hi << 4) | lo)
+
+# The number of white-space bytes in `text`.
+fn spaces(text: StrView) -> i64
+    var n: i64 = 0
+    for b in text
+        if ascii_is_space(b)
+            n += 1
+    n
+```
 
 ---
 
@@ -2648,7 +2734,7 @@ struct Buffer
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `buf_is_digit` | `fn(c: u8) -> bool` | `[0-9]` |
+| `ascii_is_digit` | `fn(c: u8) -> bool` | `[0-9]` ([ascii](#ascii); any of its predicates fits) |
 | `buf_is_ident` | `fn(c: u8) -> bool` | `[A-Za-z0-9_]` |
 | `buf_is_space` | `fn(c: u8) -> bool` | space, tab, CR, LF |
 

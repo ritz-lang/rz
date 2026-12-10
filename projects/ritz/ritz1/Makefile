@@ -167,8 +167,9 @@ SOURCES = \
 # - sha256: the interface-text store key (iface_text.ritz, AGAST #1901).
 # - fs/fd: every path ritz1 opens, stats, makes or renames is a StrView;
 #   fd_open and fs terminate it for the kernel (AGAST #4774).
+# - ascii: the byte classes and digit values strview and fmt_digits use.
 RITZLIB_DIR = ../ritzlib
-RITZLIB_MODULES = sys io str cstr fs fd fmt_digits string strview cmp hash siphash hashmap memory gvec drop option result json span os_env timer errno float fmt_display fmt_impls fmt_writer fmt_spec path path_norm sha256
+RITZLIB_MODULES = sys io str cstr fs fd ascii fmt_digits string strview cmp hash siphash hashmap memory gvec drop option result json span os_env timer errno float fmt_display fmt_impls fmt_writer fmt_spec path path_norm sha256
 
 # Build artifacts
 LL_FILES = $(patsubst %,$(BUILD_DIR)/%.ll,$(SOURCES))

@@ -33,7 +33,8 @@ comment on the field says what that text is. Otherwise it is a `String`.
 | a piece | `s.take(n)`, `s.skip(n)`, `s.slice(a, b)`: views, clamped to the text, no copy |
 | two halves | `s.split_once('=')`: an `Option<SplitPair>` with `.before` and `.after`, the delimiter in neither |
 | trimmed | `s.trim()`, `s.trim_start()`, `s.trim_end()` |
-| a number | `s.parse_i64()`: `Option<i64>`, `None` for anything but a whole decimal; `s.split_digits()` to scan one off the front |
+| a number | `parse_int<T>(s, radix)`: a `Result<T, ParseIntError>` for any integer type; `s.parse_i64()` when the reason doesn't matter; `s.split_digits()` to scan one off the front |
+| a byte's class, case or digit value | `ritzlib.ascii`: `ascii_is_digit(b)`, `ascii_is_space(b)`, `ascii_to_lower(b)`, `ascii_hex_value(b)`, `ascii_hex_digit(v, upper)`; never a private `is_digit` |
 | a keyword | `match s` with `"get" => ...` arms and a `_` |
 | its bytes | `s.as_bytes()`, a `[u8]` over the same memory |
 
