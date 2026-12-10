@@ -15,10 +15,14 @@ import serial { StrView }
 import mm.pmm {
     PAGE_SIZE, pmm_alloc_page, pmm_alloc_page_high, pmm_alloc_contig,
     pmm_free_page, pmm_get_free_pages, pmm_get_total_pages,
-    pmm_range_has_free, pmm_kernel_phys_end
+    pmm_range_has_free, pmm_kernel_phys_end, pmm_fail_allocs_after,
+    pmm_fail_allocs_off
 }
 import mm.vmm { PTE_PRESENT, PTE_ACCESSED, PTE_DIRTY, PTE_ADDR_MASK, PTE_WRITABLE, DRV_MMIO_BASE, DRV_DMA_BASE, vmm_map_page, vmm_unmap_page, vmm_virt_to_phys, phys_to_virt, vmm_create_user_pml4, vmm_free_pml4, vmm_pte_in }
-import mm.heap { KERNEL_VIRT_BASE, kalloc, kfree, heap_get_free, heap_check, heap_grown_pages }
+import mm.heap {
+    KERNEL_VIRT_BASE, HEAP_END, HEAP_MAX_SIZE, kalloc, kfree, heap_get_free,
+    heap_check, heap_grown_pages
+}
 import ipc.message { Message, MSG_FLAG_NONE }
 import ipc.channel { ChannelEndpoint, ChannelPair, channel_create, channel_send, channel_recv, channel_close, channel_debug_print }
 import ipc.cap_selftest { ipc_cap_selftest }
@@ -135,14 +139,20 @@ import driver_abi.link { link_publish }
 # "[boot-test] N passed, M failed" summary, which tools/test_tier1_boot.sh
 # asserts. A failure is a KERNEL PANIC: every boot gate fails on one.
 
-# The test patterns and addresses: a page mapped past the 1 GiB of 2 MiB
-# boot pages, and the kernel's load address seen through both of its maps.
-const VMM_TEST_VADDR: u64 = 0xFFFFFFFFD0000000
+# The test patterns and addresses: the page past the heap's window, which
+# nothing else maps, and the kernel's load address seen through both maps.
+const VMM_TEST_VADDR: u64 = HEAP_END
 const VMM_TEST_PATTERN: u64 = 0xDEADBEEFCAFEBABE
 const KERNEL_LOAD_PHYS: u64 = 0x100000
 const HEAP_TEST_PATTERN: u64 = 0x1234567890ABCDEF
 # One page table's span (2 MiB): a heap that grows by it maps a new table.
 const HEAP_GROWTH_TEST_BYTES: u64 = 0x200000
+# A size no heap can hold: its header and alignment overflow a u64.
+const HEAP_UNREPRESENTABLE_BYTES: u64 = 0xFFFFFFFFFFFFFFFF
+# Larger than any free block the heap tests leave, so kalloc must grow.
+const HEAP_SHORT_GROWTH_BYTES: u64 = 0x400000
+# Frames the PMM hands the short growth before it runs out.
+const HEAP_SHORT_GROWTH_FRAMES: u64 = 2
 const IPC_TEST_MSG_TYPE: u32 = 42
 const IPC_TEST_SENDER: u32 = 1
 const IPC_TEST_RECEIVER: u32 = 2
@@ -237,6 +247,46 @@ fn heap_growth_self_test() -> bool
     klog("\n")
     window.kept() == 0
 
+# Requests the heap's window can't hold are refused with null, and the heap
+# takes no page for them and still serves after.
+fn heap_ceiling_self_test() -> bool
+    let before: PageMark = page_mark()
+    let past_window: *u8 = kalloc(HEAP_MAX_SIZE - PAGE_SIZE)
+    let unrepresentable: *u8 = kalloc(HEAP_UNREPRESENTABLE_BYTES)
+    let window = PageWindow { before: before, after: page_mark() }
+    let after: *u8 = kalloc(HEAP_GROWTH_TEST_BYTES)
+    klog("  ceiling: ")
+    window.log()
+    klog("\n")
+    if after == null
+        klog("  kalloc after the refusals failed\n")
+        return false
+    kfree(after)
+    let refused: bool = past_window == null and unrepresentable == null
+    refused and window.heap_grew() == 0 and window.kept() == 0
+
+# A growth the PMM cuts short fails, and the frames it did take are free
+# heap, not lost: the PMM's loss is the heap's growth, all of it free.
+fn heap_short_growth_self_test() -> bool
+    let free_before: u64 = heap_get_free()
+    let before: PageMark = page_mark()
+    pmm_fail_allocs_after(HEAP_SHORT_GROWTH_FRAMES)
+    let cut_short: *u8 = kalloc(HEAP_SHORT_GROWTH_BYTES)
+    pmm_fail_allocs_off()
+    let window = PageWindow { before: before, after: page_mark() }
+    let free_after: u64 = heap_get_free()
+    klog("  short growth: ")
+    window.log()
+    klog(", free heap ")
+    klog_dec(free_before as i64)
+    klog(" before, ")
+    klog_dec(free_after as i64)
+    klog(" after\n")
+    if cut_short != null
+        kfree(cut_short)
+        return false
+    window.heap_grew() > 0 and window.kept() == 0 and free_after > free_before
+
 fn heap_self_test() -> bool
     klog("\nTesting Kernel Heap...\n")
     let alloc1: *u8 = kalloc(64)
@@ -260,7 +310,10 @@ fn heap_self_test() -> bool
     if alloc4 != 0 as *u8
         kfree(alloc4)
     let grown: bool = heap_growth_self_test()
-    return alloc4 != 0 as *u8 and read_back == HEAP_TEST_PATTERN and heap_check() == 0 and grown
+    let ceiling: bool = heap_ceiling_self_test()
+    let short_growth: bool = heap_short_growth_self_test()
+    let intact: bool = alloc4 != 0 as *u8 and read_back == HEAP_TEST_PATTERN and heap_check() == 0
+    return intact and grown and ceiling and short_growth
 
 # One message from endpoint A to endpoint B: type, sender and payload arrive.
 fn ipc_self_test(pair: ChannelPair) -> bool
