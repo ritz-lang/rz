@@ -1,0 +1,344 @@
+# ritzlib/snapshot.ritz - tagged state snapshot: header, records and fields
+#
+# A producer freezes state into a buffer the caller owns. A consumer on the
+# other side of a version skew reads it back: unknown record types and
+# unknown fields are skipped, a missing field keeps the caller's default,
+# and a missing field the schema marks required is refused by that field's
+# name. Nothing here allocates. The bytes are untrusted, so every length is
+# checked against what remains and against the named caps before it is used.
+#
+# Little-endian layout:
+#
+#   header, SNAP_HEADER_LEN bytes
+#     u32 magic SNAP_MAGIC (the bytes RZSS)
+#     u16 version (SNAP_VERSION when we write; 0 is refused)
+#     u16 flags (written 0, ignored on read)
+#     u64 producer build id
+#   record, SNAP_RECORD_HEADER bytes plus its body
+#     u16 type tag (0 is refused; any other tag is returned opaque)
+#     u32 body length (above MAX_SNAPSHOT_RECORD is the cap error)
+#     body
+#   field, inside a body the caller chose to parse
+#     u16 field tag (0 is refused)
+#     u8  FieldKind (any other byte is refused; a known kind is skipped
+#         when the schema does not list the tag)
+#     Num:   u64
+#     Bytes: u32 length, then that many bytes
+#
+# A declared length is checked against the cap before it is checked against
+# the bytes that remain, so an over-cap claim is CapExceeded even when the
+# buffer is also short.
+
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u32_le, endian_read_u64_le,
+    endian_write_u16_le, endian_write_u32_le, endian_write_u64_le
+}
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+# The bytes RZSS, as a little-endian u32.
+pub const SNAP_MAGIC: u32 = 0x53535A52
+
+# What this module writes. A reader accepts any version other than 0.
+pub const SNAP_VERSION: u16 = 1
+
+# Header size, in bytes.
+pub const SNAP_HEADER_LEN: i64 = 16
+
+# Type tag plus body length, in bytes.
+pub const SNAP_RECORD_HEADER: i64 = 6
+
+# Tag plus kind, in bytes. The payload follows.
+pub const SNAP_FIELD_HEADER: i64 = 3
+
+# How many records one snapshot may hold.
+pub const MAX_SNAPSHOT_RECORDS: i64 = 4096
+
+# How many bytes one record body may hold.
+pub const MAX_SNAPSHOT_RECORD: i64 = 65536
+
+const FIELD_NUM_LEN: i64 = 11
+const FIELD_BYTES_PREFIX: i64 = 7
+
+# Why a snapshot did not encode or decode.
+pub enum SnapError
+    Truncated                   # the buffer ended inside a header, record or field
+    BadTag                      # a magic, version, type or field tag this format refuses
+    Missing(StrView)            # the required field's name; it views the schema
+    CapExceeded                 # past the record-count cap or the body-size cap
+
+impl SnapError
+    # The failure in one line. `Missing` names the field.
+    pub fn describe(self: @SnapError) -> String
+        match self
+            Truncated => string_from("truncated")
+            BadTag => string_from("bad tag")
+            Missing(name) =>
+                var out: String = string_from("missing ")
+                out.push_str(name)
+                out
+            CapExceeded => string_from("cap exceeded")
+
+# The payload that follows a field's tag. Stored as the wire byte.
+pub enum FieldKind: u8
+    Num = 1
+    Bytes = 2
+
+# One field a reader knows. `name` is not on the wire; a missing required
+# field is reported by it, so the text must outlive the error.
+pub struct FieldSpec
+    tag: u16
+    name: StrView
+    required: bool
+    kind: FieldKind
+
+# Where a decoded field landed. Untouched when the field was absent, so the
+# caller's values are the default. `at` and `len` are a slice of the record
+# body for `FieldKind.Bytes`; `num` is the integer for `FieldKind.Num`.
+pub struct FieldSlot
+    present: bool
+    num: u64
+    at: i64
+    len: i64
+
+# What the header said. `version` and `build` are copies; they do not view
+# the buffer.
+pub struct SnapHeader
+    version: u16
+    build: u64
+
+# A snapshot being written into `buf`. `buf` views the caller's buffer and
+# must outlive the writer. The writer never allocates.
+pub struct SnapWriter
+    buf: Span<u8>
+    at: i64
+    records: i64
+    open: bool
+    len_at: i64
+    body_at: i64
+
+# A snapshot being read. `buf` views the caller's bytes and must outlive
+# every `SnapRecord` taken from this reader.
+pub struct SnapReader
+    buf: Span<u8>
+    at: i64
+    records: i64
+    version: u16
+    build: u64
+
+# One record's body, a view into the buffer passed to `snap_reader`.
+pub struct SnapRecord
+    type_tag: u16
+    body: Span<u8>
+
+# True when `n` bytes fit at `at` in a buffer of `len`.
+fn fits(len: i64, at: i64, n: i64) -> bool
+    if at < 0 or n < 0 or at > len
+        return false
+    n <= len - at
+
+# `buf` as an empty snapshot stamped with `build`. The header occupies the
+# first SNAP_HEADER_LEN bytes. `Truncated` when `buf` is shorter than that.
+pub fn snap_writer(buf: [u8], build: u64) -> Result<SnapWriter, SnapError>
+    if not fits(buf.len, 0, SNAP_HEADER_LEN)
+        return Err(SnapError.Truncated)
+    endian_write_u32_le(buf, 0, SNAP_MAGIC)
+    endian_write_u16_le(buf, 4, SNAP_VERSION)
+    endian_write_u16_le(buf, 6, 0)
+    endian_write_u64_le(buf, 8, build)
+    Ok(SnapWriter {
+        buf: buf,
+        at: SNAP_HEADER_LEN,
+        records: 0,
+        open: false,
+        len_at: 0,
+        body_at: 0
+    })
+
+impl SnapWriter
+    # Start a record of type `type_tag`. A tag of 0 is `BadTag`. One past
+    # MAX_SNAPSHOT_RECORDS is `CapExceeded`. A buffer with no room for the
+    # record header is `Truncated`. An open record is closed first; its
+    # length already covers the fields written into it.
+    pub fn begin(self: @&SnapWriter, type_tag: u16) -> Result<(), SnapError>
+        if type_tag == 0
+            return Err(SnapError.BadTag)
+        if self.records >= MAX_SNAPSHOT_RECORDS
+            return Err(SnapError.CapExceeded)
+        if not fits(self.buf.len, self.at, SNAP_RECORD_HEADER)
+            return Err(SnapError.Truncated)
+        let start: i64 = self.at
+        endian_write_u16_le(self.buf, start, type_tag)
+        endian_write_u32_le(self.buf, start + 2, 0)
+        self.at = start + SNAP_RECORD_HEADER
+        self.len_at = start + 2
+        self.body_at = self.at
+        self.records += 1
+        self.open = true
+        Ok(())
+
+    # Close the open record. A second close is the same as the first.
+    pub fn end(self: @&SnapWriter) -> Result<(), SnapError>
+        self.open = false
+        Ok(())
+
+    fn patch(self: @&SnapWriter)
+        let body: i64 = self.at - self.body_at
+        endian_write_u32_le(self.buf, self.len_at, body as u32)
+
+    fn room_for(self: @SnapWriter, n: i64) -> Result<(), SnapError>
+        if not self.open
+            return Err(SnapError.BadTag)
+        let used: i64 = self.at - self.body_at
+        if used < 0 or used > MAX_SNAPSHOT_RECORD
+            return Err(SnapError.CapExceeded)
+        if n > MAX_SNAPSHOT_RECORD - used
+            return Err(SnapError.CapExceeded)
+        if not fits(self.buf.len, self.at, n)
+            return Err(SnapError.Truncated)
+        Ok(())
+
+    # Write a `FieldKind.Num` field. `BadTag` outside a record or for tag 0.
+    pub fn put_num(self: @&SnapWriter, tag: u16, value: u64) -> Result<(), SnapError>
+        if tag == 0
+            return Err(SnapError.BadTag)
+        self.room_for(FIELD_NUM_LEN)?
+        endian_write_u16_le(self.buf, self.at, tag)
+        self.buf[self.at + 2] = FieldKind.Num as u8
+        endian_write_u64_le(self.buf, self.at + SNAP_FIELD_HEADER, value)
+        self.at += FIELD_NUM_LEN
+        self.patch()
+        Ok(())
+
+    # Write a `FieldKind.Bytes` field. The bytes are copied. A payload longer
+    # than MAX_SNAPSHOT_RECORD, or one that would push the body past it, is
+    # `CapExceeded`.
+    pub fn put_bytes(self: @&SnapWriter, tag: u16, data: [u8]) -> Result<(), SnapError>
+        if tag == 0
+            return Err(SnapError.BadTag)
+        if data.len < 0 or data.len > MAX_SNAPSHOT_RECORD
+            return Err(SnapError.CapExceeded)
+        let n: i64 = FIELD_BYTES_PREFIX + data.len
+        self.room_for(n)?
+        endian_write_u16_le(self.buf, self.at, tag)
+        self.buf[self.at + 2] = FieldKind.Bytes as u8
+        endian_write_u32_le(self.buf, self.at + SNAP_FIELD_HEADER, data.len as u32)
+        let dest: Span<u8> = self.buf.slice(self.at + FIELD_BYTES_PREFIX, self.at + n)
+        dest.copy_from(data)
+        self.at += n
+        self.patch()
+        Ok(())
+
+    # The number of bytes written, header included. Closes an open record.
+    pub fn finish(self: @&SnapWriter) -> Result<i64, SnapError>
+        self.open = false
+        Ok(self.at)
+
+# The snapshot in `buf`, or `Truncated` when the header does not fit,
+# `BadTag` when the magic is not SNAP_MAGIC or the version is 0.
+pub fn snap_reader(buf: [u8]) -> Result<SnapReader, SnapError>
+    if not fits(buf.len, 0, SNAP_HEADER_LEN)
+        return Err(SnapError.Truncated)
+    let magic: u32 = endian_read_u32_le(buf, 0)
+    if magic != SNAP_MAGIC
+        return Err(SnapError.BadTag)
+    let version: u16 = endian_read_u16_le(buf, 4)
+    if version == 0
+        return Err(SnapError.BadTag)
+    let build: u64 = endian_read_u64_le(buf, 8)
+    Ok(SnapReader {
+        buf: buf,
+        at: SNAP_HEADER_LEN,
+        records: 0,
+        version: version,
+        build: build
+    })
+
+impl SnapReader
+    # The header's version and build id.
+    pub fn header(self: @SnapReader) -> SnapHeader
+        SnapHeader { version: self.version, build: self.build }
+
+    # The next record, or None at the end. An unknown type is returned with
+    # its body unparsed so the caller can skip it. `CapExceeded` when the
+    # declared body is over MAX_SNAPSHOT_RECORD, or this would be the record
+    # past MAX_SNAPSHOT_RECORDS. `Truncated` when the header or the declared
+    # body does not fit. `BadTag` when the type tag is 0.
+    pub fn next(self: @&SnapReader) -> Result<Option<SnapRecord>, SnapError>
+        if self.at == self.buf.len
+            return Ok(None)
+        if not fits(self.buf.len, self.at, SNAP_RECORD_HEADER)
+            return Err(SnapError.Truncated)
+        let type_tag: u16 = endian_read_u16_le(self.buf, self.at)
+        let body_len: i64 = endian_read_u32_le(self.buf, self.at + 2) as i64
+        if type_tag == 0
+            return Err(SnapError.BadTag)
+        if body_len > MAX_SNAPSHOT_RECORD
+            return Err(SnapError.CapExceeded)
+        if not fits(self.buf.len, self.at + SNAP_RECORD_HEADER, body_len)
+            return Err(SnapError.Truncated)
+        if self.records >= MAX_SNAPSHOT_RECORDS
+            return Err(SnapError.CapExceeded)
+        let body_at: i64 = self.at + SNAP_RECORD_HEADER
+        let body: Span<u8> = self.buf.slice(body_at, body_at + body_len)
+        self.at = body_at + body_len
+        self.records += 1
+        Ok(Some(SnapRecord { type_tag: type_tag, body: body }))
+
+# Remember `tag` in the first matching slot that is not already set.
+fn remember(spec: [FieldSpec], slots: [FieldSlot], tag: u16, num: u64, at: i64, len: i64)
+    for i in 0..spec.len
+        if spec[i].tag == tag
+            let slot: *FieldSlot = slots.get_ptr(i)
+            if not slot.present
+                slot.present = true
+                slot.num = num
+                slot.at = at
+                slot.len = len
+            return
+
+# Parse `body` against `spec`, writing into the parallel `slots`. `spec` and
+# `slots` must be the same length (`CapExceeded` otherwise). An unknown field
+# whose kind is known is skipped. A missing required field is
+# `Missing(name)`. A field that runs past the body is `Truncated`. A tag of
+# 0 or a kind byte that is not a FieldKind is `BadTag`.
+pub fn snap_fields(body: [u8], spec: [FieldSpec], slots: [FieldSlot]) -> Result<(), SnapError>
+    if spec.len != slots.len
+        return Err(SnapError.CapExceeded)
+    var at: i64 = 0
+    while at < body.len
+        if not fits(body.len, at, SNAP_FIELD_HEADER)
+            return Err(SnapError.Truncated)
+        let tag: u16 = endian_read_u16_le(body, at)
+        let kind_b: u8 = body[at + 2]
+        if tag == 0
+            return Err(SnapError.BadTag)
+        let kind: FieldKind = match FieldKind.from(kind_b)
+            Some(k) => k
+            None => return Err(SnapError.BadTag)
+        at += SNAP_FIELD_HEADER
+        match kind
+            Num =>
+                if not fits(body.len, at, 8)
+                    return Err(SnapError.Truncated)
+                let value: u64 = endian_read_u64_le(body, at)
+                remember(spec, slots, tag, value, 0, 0)
+                at += 8
+            Bytes =>
+                if not fits(body.len, at, 4)
+                    return Err(SnapError.Truncated)
+                let n: i64 = endian_read_u32_le(body, at) as i64
+                at += 4
+                if not fits(body.len, at, n)
+                    return Err(SnapError.Truncated)
+                remember(spec, slots, tag, 0, at, n)
+                at += n
+    for s in 0..spec.len
+        if spec[s].required
+            let slot: *FieldSlot = slots.get_ptr(s)
+            if not slot.present
+                return Err(SnapError.Missing(spec[s].name))
+    Ok(())
