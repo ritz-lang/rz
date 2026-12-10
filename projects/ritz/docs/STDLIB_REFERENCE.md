@@ -6010,6 +6010,31 @@ fn measure() -> Duration
     start.elapsed()
 ```
 
+`CpuInstant` (Linux only: Harland keeps no CPU clocks) reads the calling
+thread's CPU clock, `CLOCK_THREAD_CPUTIME_ID`, instead: time spent blocked,
+asleep or waiting for a CPU does not count. A busy host stretches what an
+`Instant` measures but not this, so it is the clock for a budget on the cost
+of work, such as a test's.
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `CpuInstant.now()` | `fn() -> CpuInstant` | The thread's CPU time now |
+| `c.elapsed()` | `fn() -> Duration` | The CPU time the thread has used since `c` |
+| `a.compare(@b)` | `fn(other: @CpuInstant) -> Ordering` | The total order (`Ord`) |
+
+```ritz
+import ritzlib.instant
+import ritzlib.time { Duration }
+
+# The CPU time `n` additions take, however busy the host is.
+fn cost_of_sums(n: i64) -> Duration
+    let start: CpuInstant = CpuInstant.now()
+    var total: i64 = 0
+    for i in 0..n
+        total = total +% i
+    start.elapsed()
+```
+
 ---
 
 ### time
