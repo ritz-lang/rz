@@ -485,6 +485,31 @@ def test_boot_verdicts_pass_only_what_the_scenario_proves():
 
 
 @pytest.mark.unit
+def test_dash_verdict_reads_each_command_at_the_command_column():
+    """AGAST #6139: the dash stage passes only when every process row has
+    one state word under STATE and its command readable from the heading's
+    COMMAND column. A second state word, a shifted command or a blank one
+    fails; a screen with no table yet is no verdict."""
+    ps = _prism_session()
+    head = "PID STATE   COMMAND"
+    good = [head, "  1 BLOCKED init", "  4 BLOCKED resolvd --serve", " 10 RUNNING dash", "",
+            "network"]
+    cases = [
+        (good, True, "3 processes"),
+        ([head, "  1 BLOCKED BLOCKED init"], False, "covers the command"),
+        ([head, "  1 BLOCKEDBLOCKED"], False, "not one state word"),
+        ([head, "  1 BLOCKED  init"], False, "no command"),
+        ([head, "  1 BLOCKED"], False, "no command"),
+        ([head, "  1 BLOCKBLOCKED init"], False, "not one state word"),
+    ]
+    for lines, ok, word in cases:
+        got = ps.dash_table_verdict(lines)
+        assert got is not None and got[0] == ok and word in got[1], (lines, got)
+    assert ps.dash_table_verdict(["rzsh> dash"]) is None
+    assert ps.dash_table_verdict([head]) is None
+
+
+@pytest.mark.unit
 def test_init_prism_starts_the_session_and_runs_no_tool():
     """init starts the session and nothing else: no boot-time run of a
     shipped tool, whose output would land on COM1 or delay the first frame."""

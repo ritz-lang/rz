@@ -103,7 +103,7 @@
 #        PRISMD_BOOTS=N  boot `-- mode=prismd` N times, each checked (default 1)
 #        PRISM_STAGES=S  run only these stages, in this order (default all):
 #                        session (no serial port), serial (COM1 on a file),
-#                        ps2, virtio-gpu, vkcube, doom, split (`-- mode=
+#                        ps2, virtio-gpu, vkcube, doom, dash, split (`-- mode=
 #                        prism-v2`), prismd (`-- mode=prismd`, the stress
 #                        run with PRISMD_BOOTS), home (a write and a
 #                        read-back across a reboot of one /home disk, AGAST
@@ -150,7 +150,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # image and this run's ESP, so PRISM_STAGES can run any of them alone. The
 # gate runs every stage, in this order, one boot at a time: two TCG Prism
 # guests at once slow DOOM under its pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 virtio-gpu vkcube doom split prismd home home-rebuild"
+ALL_STAGES="session serial ps2 virtio-gpu vkcube doom dash split prismd home home-rebuild"
 stages="${PRISM_STAGES:-$ALL_STAGES}"
 for stage in $stages; do
     case " $ALL_STAGES " in
@@ -200,7 +200,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial virtio-gpu vkcube doom m1 home-write home-read; do
+        for b in no-serial ps2 serial virtio-gpu vkcube doom dash m1 home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -381,6 +381,7 @@ boot() {
     [ "$scenario" = "ps2" ] && machine=("${qemu_ps2[@]}")
     [ "$scenario" = "virtio-gpu" ] && machine=("${qemu_vgpu[@]}")
     [ "$scenario" = "doom" ] && vk=(--doom)
+    [ "$scenario" = "dash" ] && vk=(--dash)
     # The M1.5 and prismd stages rewrite the ESP's cmdline.
     printf '%s\n' "$PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
@@ -786,6 +787,25 @@ stage_vkcube() {
 stage_doom() {
     run_doom_boot || return 1
     echo "PASS: doom runs from the terminal, walks at 35 tics a second, and Ctrl-C returns a clean prompt"
+}
+
+# dash from the terminal: its process table, read across two refreshes,
+# has one state word in each STATE cell and every command readable from
+# the COMMAND column, and `q` returns to the prompt (AGAST #6139).
+stage_dash() {
+    local rc=0 out marker
+    out="$(boot dash none dash)" || rc=1
+    printf '%s\n' "$out"
+    if [ "$rc" -eq 0 ]; then
+        for marker in "DASH TABLE" "DASH QUIT"; do
+            if ! printf '%s\n' "$out" | grep -qF "$marker"; then
+                echo "FAIL: the dash boot did not report '$marker' (AGAST #6139)" >&2
+                rc=1
+            fi
+        done
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: dash draws each process's command at the COMMAND column, refresh after refresh, and q returns to the prompt"
 }
 
 stage_split() {

@@ -236,6 +236,16 @@ SLEEP_LINE = "s l e e p spc 1 0 0"
 SLEEP_TEXT = "rzsh> sleep 100"
 CTRL_C = "ctrl-c"
 UP = "up"
+# The monitor (`--dash`): dash from the terminal, its process table read
+# for long enough to span two of its 800 ms refreshes, and `q` back to the
+# prompt.
+DASH = "d a s h ret"
+DASH_QUIT = "q"
+DASH_HOLD_S = 2.0
+# The table's heading, and the state words /sys/proc/<pid>/state holds
+# (harland kernel/src/fs/sys.ritz state_name).
+DASH_HEADING = re.compile(r"^ *PID STATE +COMMAND")
+DASH_STATES = ("RUNNING", "BLOCKED", "ZOMBIE", "NEW", "FREE")
 # The guest surface (`--vkcube`): the line that splits the screen, the
 # resize key that swaps the split, and how long the spin must be seen over.
 VKCUBE = "v k c u b e ret"
@@ -1200,6 +1210,36 @@ def cube_inside(bounds: tuple[int, int, int, int, int], rect: tuple[int, int, in
     return left >= x0 and top >= y0 and right <= x0 + w and bottom <= y0 + h
 
 
+def dash_table_verdict(lines: list[str]) -> tuple[bool, str] | None:
+    """dash's process table as the screen shows it: None until the heading
+    and a process row are drawn; (False, why) when a row's STATE cell is not
+    one state word or its COMMAND does not start, readable, at the heading's
+    COMMAND column; else (True, how many rows were read)."""
+    at = next((i for i, line in enumerate(lines) if DASH_HEADING.match(line)), None)
+    if at is None:
+        return None
+    heading = lines[at]
+    state_col = heading.index("STATE")
+    command_col = heading.index("COMMAND")
+    rows = []
+    for line in lines[at + 1:]:
+        if not re.match(r"^ *\d+ ", line):
+            break
+        rows.append(line)
+    if not rows:
+        return None
+    for row in rows:
+        state = row[state_col:command_col].rstrip()
+        if state not in DASH_STATES:
+            return False, f"STATE is {state!r}, not one state word: {row!r}"
+        words = row[command_col:].split()
+        if not words or row[command_col] == " ":
+            return False, f"no command at column {command_col}: {row!r}"
+        if words[0] in DASH_STATES:
+            return False, f"a state word covers the command: {row!r}"
+    return True, f"{len(rows)} processes, each command at column {command_col}"
+
+
 def doom_leftovers(lines: list[str]) -> list[str]:
     """The lines after `rzsh> doom` that are neither DOOM's own `doom:`
     output nor the prompt: a key DOOM did not take, echoed by the terminal."""
@@ -1583,6 +1623,11 @@ def watch(args: argparse.Namespace) -> int:
                     if args.doom:
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
                         phase = "doom-terminal"
+                        time.sleep(0.1)
+                        continue
+                    if args.dash:
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
+                        phase = "dash-terminal"
                         time.sleep(0.1)
                         continue
                     late = type_timed(qmp, shots, art, face, WRONG, "login", key_budget, deadline)
@@ -2111,6 +2156,46 @@ def watch(args: argparse.Namespace) -> int:
                     phase = "echo"
                 time.sleep(0.1)
                 continue
+            if phase == "dash-terminal":
+                if terminal_ready(lines):
+                    save(shots, "dash-terminal", shot, text)
+                    print("DASH TERMINAL")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(DASH))
+                    phase_at = 0.0
+                    phase = "dash-table"
+                time.sleep(0.1)
+                continue
+            if phase == "dash-table":
+                # Each refresh clears the screen and draws it again, so only
+                # a settled frame is judged, and the table must hold for
+                # DASH_HOLD_S of refreshes.
+                verdict = dash_table_verdict(lines) if settled else None
+                if verdict is not None:
+                    ok, what = verdict
+                    if not ok:
+                        save(shots, "dash-table", shot, text)
+                        why = f"dash's process table: {what}"
+                        break
+                    if phase_at == 0.0:
+                        save(shots, "dash-first", shot, text)
+                        phase_at = time.monotonic()
+                    elif time.monotonic() - phase_at >= DASH_HOLD_S:
+                        save(shots, "dash-table", shot, text)
+                        print(f"DASH TABLE {what}")
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(DASH_QUIT))
+                        phase = "dash-quit"
+                time.sleep(0.1)
+                continue
+            if phase == "dash-quit":
+                if terminal_ready(lines) and dash_table_verdict(lines) is None:
+                    save(shots, "dash-quit", shot, text)
+                    print("DASH QUIT")
+                    print("PASS")
+                    rc = 0
+                    why = "pass"
+                    break
+                time.sleep(0.1)
+                continue
             if phase == "doom-terminal":
                 if terminal_ready(lines):
                     save(shots, "doom-terminal", shot, text)
@@ -2550,6 +2635,13 @@ def main(argv: list[str]) -> int:
         help="the fullscreen-client scenario: doom from the terminal takes "
              "the keyboard, NEW GAME draws frames that keys turn, and "
              "Ctrl-C returns to a clean prompt",
+    )
+    w.add_argument(
+        "--dash",
+        action="store_true",
+        help="the monitor scenario: dash from the terminal draws its process "
+             "table with every command readable at the COMMAND column across "
+             "refreshes, and q returns to the prompt",
     )
     w.add_argument(
         "--ssh",
