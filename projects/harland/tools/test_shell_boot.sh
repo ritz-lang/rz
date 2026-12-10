@@ -165,6 +165,7 @@ boot() {
         echo "FAIL: kernel exception or panic on the serial console"
         brc=1
     fi
+    bash "$SCRIPT_DIR/kernel_complaints.sh" "$log" || brc=1
     if [ "$brc" -ne 0 ]; then
         echo "----- serial tail -----"
         tail -c 1500 "$log" 2>/dev/null | tr -d '\r'

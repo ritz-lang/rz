@@ -121,8 +121,9 @@ def test_runtime_object_is_not_written_in_place(buildpy, tmp_path, monkeypatch,
     assert seen[0]["final_existed"] is False, "a reader could see the object mid-write"
     assert obj.read_bytes() == b"\x7fELF-half"
     stamp = buildpy.runtime_stamp_path(obj)
-    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([ll.name, obj.name, stamp.name]), (
-        "temp file left behind")
+    source = buildpy.runtime_source_path(obj)
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
+        [ll.name, obj.name, stamp.name, source.name]), "temp file left behind"
 
 
 def test_failed_runtime_build_publishes_nothing(buildpy, tmp_path, monkeypatch,

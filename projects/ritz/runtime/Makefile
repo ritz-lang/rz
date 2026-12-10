@@ -30,9 +30,12 @@ all: $(OBJS)
 
 # clang accepts LLVM IR directly, so no separate llvm-as/llc step is needed.
 # One pattern rule covers every arch/OS variant because the target triple and
-# datalayout are declared inside each .ll.
+# datalayout are declared inside each .ll. The records the build drivers keep
+# beside an object (`.producer`, `.source`: the `.ll` it was lowered from) go
+# first, so neither vouches for an object this rule wrote.
 %.o: %.ll
+	rm -f $@.producer $@.source
 	$(CC) -c -o $@ $<
 
 clean:
-	rm -f *.o
+	rm -f *.o *.o.producer *.o.source

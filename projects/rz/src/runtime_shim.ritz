@@ -1,0 +1,142 @@
+# runtime_shim.ritz - the runtime shim objects a link takes its `_start` from.
+#
+# `runtime/<shim>.ll` is tracked; `runtime/<shim>.o` is lowered from it and
+# shared by every build of the tree. `<shim>.o.source` holds the sha256 of
+# the `.ll` the object was lowered from, the record build_pipeline's
+# ensure_runtime_object keeps too: an object is reused only for the text it
+# came from, whatever the files' mtimes say.
+
+import ritzlib.fs { path_exists, read_file, rename, unlink, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.process { process_id }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_hex }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
+import ritzlib.strview { StrView, strview_empty }
+import src.build_proc { Output, run_merged }
+import src.build_step { HOSTED_TRIPLE, StepError }
+
+# `runtime/ritz_start.<arch>.o`, the hosted `_start`.
+pub fn ensure_runtime_object(ritz_root: StrView, env: Span<StrView>) -> Result<String, StepError>
+    ensure_runtime_shim(ritz_root, "ritz_start.x86_64", env)
+
+# `runtime/<shim>.o` for `runtime/<shim>.ll` as it is now: the object there
+# when its record names this text, else one lowered with `-c` and the triple
+# the shim declares. The object and its record are each written to a
+# private file and renamed into place, the object first: a reader that pairs
+# the new object with the old record lowers it again, and none pairs an old
+# object with a new record.
+pub fn ensure_runtime_shim(ritz_root: StrView, shim: StrView,
+                           env: Span<StrView>) -> Result<String, StepError>
+    let obj: String = runtime_path(ritz_root, shim, ".o")
+    let ll: String = runtime_path(ritz_root, shim, ".ll")
+    let record: String = runtime_path(ritz_root, shim, ".o.source")
+    let text: String = read_shim(ll.as_view())?
+    let digest: String = sha256_hex(text.as_view())
+    if path_exists(obj.as_view()) and recorded_source(record.as_view()).eq(digest.as_view())
+        return Ok(obj)
+    let tmp_obj: String = private_beside(obj.as_view())
+    match lower_shim(text.as_view(), ll.as_view(), tmp_obj.as_view(), env)
+        Ok(_) => pass
+        Err(e) =>
+            discard(tmp_obj.as_view())
+            return Err(e)
+    replace_with(tmp_obj.as_view(), obj.as_view())?
+    publish(record.as_view(), digest.as_view())?
+    Ok(obj)
+
+# `<ritz_root>/runtime/<shim><suffix>`.
+fn runtime_path(ritz_root: StrView, shim: StrView, suffix: StrView) -> String
+    var path: String = string_from(ritz_root)
+    path.push_str("/runtime/")
+    path.push_str(shim)
+    path.push_str(suffix)
+    path
+
+fn read_shim(ll: StrView) -> Result<String, StepError>
+    match read_file(ll)
+        Ok(text) => Ok(text)
+        Err(_) =>
+            var message: String = string_new()
+            format_into(@&message, "Runtime source not found: {ll}")
+            Err(StepError.Missing(message))
+
+# The sha256 a shim's `.source` record holds, or "" when there is none.
+fn recorded_source(record: StrView) -> String
+    match read_file(record)
+        Ok(text) => text
+        Err(_) => string_new()
+
+# Lower the shim `ll`, whose text is `text`, to `obj` with clang: `-c` and
+# the triple it declares (the host's when it names none), not a module's
+# flags.
+fn lower_shim(text: StrView, ll: StrView, obj: StrView,
+              env: Span<StrView>) -> Result<(), StepError>
+    let triple: StrView = declared_triple(text)
+    var target_flag: String = string_from("--target=")
+    if triple.len > 0
+        target_flag.push_str(triple)
+    else
+        target_flag.push_str(HOSTED_TRIPLE)
+    var args: Vec<StrView> = vec_new<StrView>()
+    args.push("-c")
+    args.push(target_flag.as_view())
+    args.push(ll)
+    args.push("-o")
+    args.push(obj)
+    let result: Output = match run_merged("clang", span_from_vec<StrView>(@args), env)
+        Ok(o) => o
+        Err(e) => return Err(StepError.Proc(e))
+    if result.code != 0
+        return Err(StepError.Object(string_from(result.out.as_view())))
+    Ok(())
+
+# The triple a `.ll` declares (`target triple = "..."`), or "".
+fn declared_triple(text: StrView) -> StrView
+    let marker: StrView = "target triple = \""
+    let at: i64 = text.find(marker)
+    if at >= text.len
+        return strview_empty()
+    let rest: StrView = text.skip(at + marker.len)
+    let close: i64 = rest.find_byte('"')
+    if close >= rest.len
+        return strview_empty()
+    rest.take(close)
+
+# Write `content` to `path` through a private file renamed into place.
+fn publish(path: StrView, content: StrView) -> Result<(), StepError>
+    let tmp: String = private_beside(path)
+    match write_file(tmp.as_view(), content)
+        Ok(_) => pass
+        Err(_) =>
+            discard(tmp.as_view())
+            return Err(cannot_write(path))
+    replace_with(tmp.as_view(), path)
+
+# `<path>.<pid>.tmp` beside `path`: this process's own file to rename over it.
+fn private_beside(path: StrView) -> String
+    var tmp: String = string_from(path)
+    tmp.push('.')
+    tmp.push_str(string_from_i64(process_id() as i64).as_view())
+    tmp.push_str(".tmp")
+    tmp
+
+# Remove a private file a failed step left behind.
+fn discard(path: StrView)
+    match unlink(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+# Rename `tmp` over `dest`, removing `tmp` when it can't.
+fn replace_with(tmp: StrView, dest: StrView) -> Result<(), StepError>
+    match rename(tmp, dest)
+        Ok(_) => Ok(())
+        Err(_) =>
+            discard(tmp)
+            Err(cannot_write(dest))
+
+fn cannot_write(path: StrView) -> StepError
+    var message: String = string_new()
+    format_into(@&message, "cannot write {path}")
+    StepError.Object(message)

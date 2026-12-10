@@ -402,6 +402,7 @@ if [ "$rc" -eq "$EXIT_SETUP" ]; then
     echo "SETUP ERROR: QEMU could not be started" >&2
     exit "$EXIT_SETUP"
 fi
+bash "$HARLAND_TOOLS/kernel_complaints.sh" "$LOG" || rc=1
 if [ "$rc" -ne 0 ]; then
     if grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$LOG" 2>/dev/null; then
         echo "FAIL: kernel exception or panic on the serial console"

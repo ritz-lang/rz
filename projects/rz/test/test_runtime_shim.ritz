@@ -1,0 +1,98 @@
+# Tests for src/runtime_shim.ritz: a shim object is lowered again when its
+# `.ll` changes, and reused while it does not.
+
+import ritzlib.fs { mkdir, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import src.build_proc { EnvUpdate, as_strings, environment }
+import src.runtime_shim { ensure_runtime_shim }
+
+# A runtime shim whose one global holds `marker`, so two markers lower to
+# two different objects.
+fn shim_source(marker: StrView) -> String
+    var text: String = string_from("target triple = \"x86_64-unknown-linux-gnu\"\n")
+    text.push_str("@ritz_shim_marker = global i64 ")
+    text.push_str(marker)
+    text.push('\n')
+    text
+
+# Writes `<root>/runtime/shim.ll` holding `marker`.
+[[test_helper]]
+fn write_shim(root: StrView, marker: StrView)
+    let ll: String = path_join(root, "runtime/shim.ll")
+    let text: String = shim_source(marker)
+    match write_file(ll.as_view(), text.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write runtime/shim.ll"
+
+# The bytes of `<root>/runtime/shim.o` after ensure_runtime_shim.
+[[test_helper]]
+fn ensured_shim(root: StrView) -> String
+    let updates: Vec<EnvUpdate> = vec_new<EnvUpdate>()
+    let entries: Vec<String> = environment(span_from_vec<EnvUpdate>(@updates))
+    let views: Vec<StrView> = as_strings(@entries)
+    match ensure_runtime_shim(root, "shim", span_from_vec<StrView>(@views))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the shim lowers"
+    let obj: String = path_join(root, "runtime/shim.o")
+    match read_file(obj.as_view())
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the shim object is there"
+            string_from("")
+
+# A sandbox ritz root with an empty runtime/ directory.
+[[test_helper]]
+fn shim_root(name: StrView) -> String
+    let root: String = sandbox_path(name, "root")
+    let runtime: String = path_join(root.as_view(), "runtime")
+    match mkdir(root.as_view(), 511)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "mkdir root"
+    match mkdir(runtime.as_view(), 511)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "mkdir runtime"
+    root
+
+# A shim object is lowered again when its `.ll` changes, as a checkout
+# changes it: the old object carries the other branch's syscall numbers into
+# every program linked with it.
+[[test]]
+fn test_ensure_runtime_shim_relowers_a_changed_source() -> i32
+    let root: String = shim_root("shim_changed")
+    write_shim(root.as_view(), "1")
+    let first: String = ensured_shim(root.as_view())
+    write_shim(root.as_view(), "2")
+    let second: String = ensured_shim(root.as_view())
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    assert not first.is_empty(), "an object"
+    assert not first.eq(second.as_view()), "the changed source is lowered again"
+    0
+
+# An unchanged `.ll` reuses the object it lowered: a repeat build is free.
+[[test]]
+fn test_ensure_runtime_shim_reuses_the_object_of_an_unchanged_source() -> i32
+    let root: String = shim_root("shim_same")
+    write_shim(root.as_view(), "1")
+    let lowered: String = ensured_shim(root.as_view())
+    let obj: String = path_join(root.as_view(), "runtime/shim.o")
+    let written: bool = match write_file(obj.as_view(), "sentinel")
+        Ok(_) => true
+        Err(_) => false
+    let again: String = ensured_shim(root.as_view())
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    assert not lowered.is_empty(), "an object"
+    assert written, "overwrite the object"
+    assert again.eq("sentinel"), "the object is not lowered again"
+    0

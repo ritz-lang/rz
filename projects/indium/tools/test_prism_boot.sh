@@ -706,6 +706,7 @@ stage_serial() {
             | sed 's/^/  serial: /' >&2
         rc=1
     fi
+    bash "$SCRIPT_DIR/../../harland/tools/kernel_complaints.sh" "$log" || rc=1
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: a wrong password was denied, harland logged in, exit logged out, and the login came back in the same process (pid $(login_pids "$log" | head -1))"
     echo "PASS: Alt+Tab repaints only the two rims"

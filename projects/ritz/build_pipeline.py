@@ -838,7 +838,12 @@ def ensure_runtime_object(obj_path: Path) -> bool:
     link against a months-old object.
 
     A derived artifact must be a dependency, not a documented manual step.
-    Compile on demand, keyed on mtime so repeat builds stay free.
+    Compile on demand, keyed on the `.ll`'s bytes so repeat builds stay
+    free: `<obj>.source` (`runtime_source_path`) holds the sha256 of the
+    `.ll` the object was lowered from, the record rz's native
+    ensure_runtime_shim keeps too. An mtime says nothing when a changed
+    source is older than the object (a copied or restored tree), and a stale
+    object carries another branch's syscall numbers into every program.
 
     AGAST #4808: compiled as a module's `.ll` is (compile_ll_to_obj: rllvm,
     clang on its exit 2), with the shim's flags, `-c` alone. The producer
@@ -858,10 +863,12 @@ def ensure_runtime_object(obj_path: Path) -> bool:
         print(f"  ✗ Failed to build runtime object {obj_path.name}: {e}", file=sys.stderr)
         return False
     stamp_path = runtime_stamp_path(obj_path)
+    source_path = runtime_source_path(obj_path)
+    source = hashlib.sha256(ll_path.read_bytes()).hexdigest()
 
     # Up to date? Nothing to do.
-    if (obj_path.exists() and obj_path.stat().st_mtime >= ll_path.stat().st_mtime
-            and _read_text(stamp_path) == stamp):
+    if (obj_path.exists() and _read_text(stamp_path) == stamp
+            and _read_text(source_path) == source):
         return True
 
     # Build into a private temp file and rename it into place (AGAST #2792).
@@ -872,6 +879,7 @@ def ensure_runtime_object(obj_path: Path) -> bool:
     obj_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = obj_path.with_name(f".{obj_path.name}.{os.getpid()}.tmp")
     tmp_stamp = stamp_path.with_name(f".{stamp_path.name}.{os.getpid()}.tmp")
+    tmp_source = source_path.with_name(f".{source_path.name}.{os.getpid()}.tmp")
     try:
         error = compile_ll_to_obj(ll_path, tmp_path, ll_path, runtime_obj_flags(ll_path))
         if error is not None:
@@ -879,14 +887,17 @@ def ensure_runtime_object(obj_path: Path) -> bool:
                   file=sys.stderr)
             return False
         os.replace(tmp_path, obj_path)
-        # The stamp after the object: a concurrent reader at worst pairs a
-        # new object with an old stamp and rebuilds it, never an old object
-        # with a new stamp (DESIGN "Cache identity").
+        # The records after the object: a concurrent reader at worst pairs a
+        # new object with an old record and rebuilds it, never an old object
+        # with a new record (DESIGN "Cache identity").
         tmp_stamp.write_text(stamp)
         os.replace(tmp_stamp, stamp_path)
+        tmp_source.write_text(source)
+        os.replace(tmp_source, source_path)
     finally:
         tmp_path.unlink(missing_ok=True)
         tmp_stamp.unlink(missing_ok=True)
+        tmp_source.unlink(missing_ok=True)
     return True
 
 
@@ -909,6 +920,12 @@ def runtime_obj_flags(ll_path: Path) -> List[str]:
 def runtime_stamp_path(obj_path: Path) -> Path:
     """`<obj>.producer`: who wrote a runtime shim object (AGAST #4808)."""
     return obj_path.with_name(obj_path.name + ".producer")
+
+
+def runtime_source_path(obj_path: Path) -> Path:
+    """`<obj>.source`: the sha256 of the `.ll` a runtime shim object was
+    lowered from."""
+    return obj_path.with_name(obj_path.name + ".source")
 
 
 def _read_text(path: Path) -> Optional[str]:

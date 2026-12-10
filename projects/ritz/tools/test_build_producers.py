@@ -374,6 +374,20 @@ def test_missing_or_different_stamp_rebuilds_the_shim(build, fakes, tmp_path, st
     assert obj.read_text() == "obj by rllvm"
 
 
+def test_changed_source_rebuilds_the_shim_whatever_its_mtime(build, fakes, tmp_path):
+    """The object is keyed on the `.ll`'s bytes: a source changed under an
+    object that is newer than it still lowers again."""
+    obj = _shim(tmp_path)
+    ll = obj.with_suffix(".ll")
+    assert build.ensure_runtime_object(obj) is True
+    assert obj.with_name(obj.name + ".source").read_text() == build.hashlib.sha256(b"; shim\n").hexdigest()
+    ll.write_text("; the other branch's shim\n")
+    older = obj.stat().st_mtime_ns - 10**9
+    os.utime(ll, ns=(older, older))
+    assert build.ensure_runtime_object(obj) is True
+    assert len(fakes.calls()) == 2, "the changed source was not lowered again"
+
+
 def test_switching_producer_rebuilds_the_shim(build, fakes, tmp_path, monkeypatch):
     obj = _shim(tmp_path)
     assert build.ensure_runtime_object(obj) is True

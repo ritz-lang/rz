@@ -367,6 +367,7 @@ def tree(tmp_path):
     tools.mkdir(parents=True)
     shutil.copy(REPO / SHELL_SCRIPT, tools / "test_shell_boot.sh")
     shutil.copy(REPO / "projects/harland/tools/shell_session.py", tools / "shell_session.py")
+    shutil.copy(REPO / "projects/harland/tools/kernel_complaints.sh", tools / "kernel_complaints.sh")
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
     # ...and stages the image through indium's planner, which ships every
     # Harland [[bin]] of the workspace.
@@ -635,6 +636,56 @@ def test_a_kernel_exception_fails(tree):
     r = _run(tree, env_extra={"FAKE_EXIT": EXIT + "!!! EXCEPTION !!! #GP\r\n"})
     assert r.returncode == 1, r.stdout + r.stderr
     assert "kernel exception" in r.stdout
+
+
+# Kernel complaints a passing session must not print: a program built for
+# another syscall table, and a process table filled by children that die.
+KERNEL_COMPLAINTS = (
+    ("unknown syscall", "[syscall] unknown: 2817\r\n"),
+    ("child slots exhausted", "[spawn_args] No child process slot\r\n"),
+)
+
+
+@pytest.mark.integration
+def test_a_kernel_complaint_fails(tree):
+    for why, line in KERNEL_COMPLAINTS:
+        r = _run(tree, env_extra={"FAKE_BANNER": line})
+        assert r.returncode == 1, why + ": " + r.stdout + r.stderr
+        assert "FAIL: the kernel complained on the serial console" in r.stdout, why
+        assert line.strip() in r.stdout, why + ": the line is quoted"
+
+
+COMPLAINTS = REPO / "projects/harland/tools/kernel_complaints.sh"
+
+
+# (log text or None for no log, exit status, lines the scanner must print).
+COMPLAINT_SCANS = (
+    ("[init] Starting rzsh...\r\nrzsh> [syscall] known\r\n", 0, ()),
+    (None, 0, ()),
+    ("[syscall] unknown: 2817\r\n" * 3 + "[spawn_args] No child process slot\r\n", 1,
+     ("3 [syscall] unknown: 2817", "1 No child process slot")),
+)
+
+
+@pytest.mark.integration
+def test_kernel_complaints_fails_only_on_a_complaint_and_counts_each_once(tmp_path):
+    for i, (text, status, want) in enumerate(COMPLAINT_SCANS):
+        log = tmp_path / f"serial{i}.log"
+        if text is not None:
+            log.write_text(text)
+        r = subprocess.run(["bash", str(COMPLAINTS), str(log)], capture_output=True, text=True, timeout=30)
+        assert r.returncode == status, f"row {i}: {r.stdout}"
+        for line in want:
+            assert line in r.stdout, f"row {i}: {r.stdout}"
+        if status == 0:
+            assert r.stdout == "", f"row {i}: a clean log prints nothing"
+
+
+@pytest.mark.unit
+def test_indium_boots_scan_their_serial_log_for_kernel_complaints():
+    """The Indium image's boots fail on the same lines as the shell boot."""
+    for script in ("projects/indium/tools/devbox_smoke.sh", "projects/indium/tools/test_prism_boot.sh"):
+        assert '/kernel_complaints.sh" "$' in (REPO / script).read_text(), script
 
 
 def _mkinitramfs(tmp_path, *extra) -> subprocess.CompletedProcess:
