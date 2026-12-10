@@ -1,0 +1,386 @@
+# screen: the interactive session's transcript.
+#
+# A terminal gets a full-screen session: a header, the scrollback, a status
+# line and a line editor. A pipe gets the same words as a framed transcript,
+# so a test and a serial log can read them. Every line is redacted before it
+# is stored or printed. The status text is the bytes `steven: ready` or
+# `steven: working`.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { Winsize }
+import ritzlib.term { get_winsize }
+import ritzlib.termsession { Color, Style, TermOut, style_plain, term_out }
+
+import lib.redact { shown_text }
+import lib.session { TurnTrace }
+
+const READY: StrView = "steven: ready"
+const WORKING: StrView = "steven: working"
+const FALLBACK_ROWS: i32 = 24
+const FALLBACK_COLS: i32 = 80
+const STDOUT_FD: i32 = 1
+
+# Who a transcript line belongs to.
+enum Speaker
+    You
+    Steven
+    Tool
+    Note
+
+struct Line
+    speaker: Speaker
+    text: String
+
+# The session on screen. `secret` is the caller's bearer, used only to
+# redact; this screen does not own it and does not print it.
+pub struct Screen
+    secret: StrView
+    model: String
+    workspace: String
+    config: String
+    lines: Vec<Line>
+    draft: String
+    cursor: i64
+    status: String
+    full: bool
+
+# A pipe transcript. `full_screen` is the alt-screen session.
+pub fn screen_new(
+    secret: StrView, model: StrView, workspace: StrView, config: StrView, full_screen: bool
+) -> Screen
+    Screen {
+        secret: secret,
+        model: string_from(model),
+        workspace: string_from(workspace),
+        config: string_from(config),
+        lines: vec_new<Line>(),
+        draft: string_new(),
+        cursor: 0,
+        status: string_from(READY),
+        full: full_screen,
+    }
+
+impl Screen
+    # The banner: title, model, workspace, config. A pipe prints it; a
+    # terminal draws it on the next paint.
+    pub fn open(self: @&Screen)
+        if self.full
+            var out: TermOut = term_out()
+            out.enter_alt_screen()
+            out.hide_cursor()
+            match out.flush(STDOUT_FD)
+                Ok(_) => pass
+                Err(_) => pass
+            self.paint()
+            return
+        self.emit("steven")
+        self.emit_labeled("model", self.model.as_view())
+        self.emit_labeled("workspace", self.workspace.as_view())
+        self.emit_labeled("config", self.config.as_view())
+
+    # Leave the alternate screen. A pipe has nothing to undo.
+    pub fn close(self: @&Screen)
+        if not self.full
+            return
+        var out: TermOut = term_out()
+        out.show_cursor()
+        out.reset_style()
+        out.leave_alt_screen()
+        match out.flush(STDOUT_FD)
+            Ok(_) => pass
+            Err(_) => pass
+
+    pub fn ready(self: @&Screen)
+        self.set_status(READY)
+
+    pub fn working(self: @&Screen)
+        self.set_status(WORKING)
+
+    # The user's line, then the draft is empty for the next one.
+    pub fn take_draft(self: @&Screen) -> String
+        let text: String = string_from(self.draft.as_view())
+        self.draft.clear()
+        self.cursor = 0
+        text
+
+    # The line being edited, for the key loop.
+    pub fn draft_view(self: @Screen) -> StrView
+        self.draft.as_view()
+
+    pub fn you(self: @&Screen, text: StrView)
+        self.add(Speaker.You, text)
+
+    pub fn steven(self: @&Screen, text: StrView)
+        self.add(Speaker.Steven, text)
+
+    pub fn note(self: @&Screen, text: StrView)
+        self.add(Speaker.Note, text)
+
+    pub fn type_text(self: @&Screen, extra: StrView)
+        var next: String = string_new()
+        next.push_str(self.draft.as_view().take(self.cursor))
+        next.push_str(extra)
+        next.push_str(self.draft.as_view().skip(self.cursor))
+        self.cursor += extra.len()
+        self.draft = next
+
+    pub fn backspace(self: @&Screen)
+        if self.cursor <= 0
+            return
+        let at: i64 = char_start(self.draft.as_view(), self.cursor)
+        self.remove_range(at, self.cursor)
+        self.cursor = at
+
+    pub fn delete_at(self: @&Screen)
+        if self.cursor >= self.draft.len()
+            return
+        let end: i64 = char_end(self.draft.as_view(), self.cursor)
+        self.remove_range(self.cursor, end)
+
+    pub fn move_left(self: @&Screen)
+        self.cursor = char_start(self.draft.as_view(), self.cursor)
+
+    pub fn move_right(self: @&Screen)
+        self.cursor = char_end(self.draft.as_view(), self.cursor)
+
+    pub fn move_home(self: @&Screen)
+        self.cursor = 0
+
+    pub fn move_end(self: @&Screen)
+        self.cursor = self.draft.len()
+
+    pub fn clear_draft(self: @&Screen)
+        self.draft.clear()
+        self.cursor = 0
+
+    # Draw the terminal session. A pipe ignores this: its lines were printed
+    # as they were added.
+    pub fn paint(self: @&Screen)
+        if not self.full
+            return
+        let size: Winsize = match get_winsize(STDOUT_FD)
+            Ok(got) => got
+            Err(_) => Winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 }
+        var rows: i32 = size.ws_row as i32
+        var cols: i32 = size.ws_col as i32
+        if rows < 4
+            rows = FALLBACK_ROWS
+        if cols < 8
+            cols = FALLBACK_COLS
+        var out: TermOut = term_out()
+        out.hide_cursor()
+        out.cursor_to(1, 1)
+        out.clear_screen()
+        paint_header(@&out, self, cols)
+        let room: i32 = rows - 5
+        let shown: i32 = if room < 1 then 1 else room
+        paint_lines(@&out, self, shown, cols)
+        out.cursor_to(rows - 1, 1)
+        out.style(status_style())
+        out.text(" ")
+        out.text(self.status.as_view())
+        out.text(" ")
+        out.reset_style()
+        out.clear_to_eol()
+        paint_draft(@&out, self, rows, cols)
+        out.show_cursor()
+        match out.flush(STDOUT_FD)
+            Ok(_) => pass
+            Err(_) => pass
+
+    fn set_status(self: @&Screen, text: StrView)
+        self.status = string_from(text)
+        if self.full
+            self.paint()
+            return
+        let shown: String = shown_text(text, self.secret)
+        print("{shown.as_view()}\n")
+
+    fn add(self: @&Screen, speaker: Speaker, text: StrView)
+        let shown: String = shown_text(text, self.secret)
+        if not self.full
+            let label: StrView = speaker_label(speaker)
+            print("{label} {shown.as_view()}\n")
+        self.lines.push(Line { speaker: speaker, text: shown })
+        if self.full
+            self.paint()
+
+    fn emit(self: @Screen, text: StrView)
+        let shown: String = shown_text(text, self.secret)
+        print("{shown.as_view()}\n")
+
+    fn emit_labeled(self: @Screen, label: StrView, text: StrView)
+        let shown: String = shown_text(text, self.secret)
+        print("{label} {shown.as_view()}\n")
+
+    fn remove_range(self: @&Screen, from: i64, to: i64)
+        var next: String = string_new()
+        next.push_str(self.draft.as_view().take(from))
+        next.push_str(self.draft.as_view().skip(to))
+        self.draft = next
+
+impl TurnTrace for Screen
+    fn on_tool(self: @&Screen, name: StrView, detail: StrView, failed: bool)
+        var line: String = string_new()
+        if failed
+            line.push_str("failed ")
+        line.push_str(name)
+        if not detail.is_empty()
+            line.push(' ')
+            line.push_str(detail)
+        self.add(Speaker.Tool, line.as_view())
+
+fn speaker_label(speaker: Speaker) -> StrView
+    match speaker
+        You => "you"
+        Steven => "steven"
+        Tool => "tool"
+        Note => "note"
+
+fn paint_header(out: @&TermOut, screen: @Screen, cols: i32)
+    out.cursor_to(1, 1)
+    out.style(title_style())
+    out.text(" steven ")
+    out.reset_style()
+    out.text(" ")
+    out.text(fit(screen.model.as_view(), cols - 10))
+    out.clear_to_eol()
+    out.cursor_to(2, 1)
+    out.style(dim_style())
+    out.text(" workspace ")
+    out.reset_style()
+    out.text(fit(screen.workspace.as_view(), cols - 12))
+    out.clear_to_eol()
+    out.cursor_to(3, 1)
+    out.style(dim_style())
+    out.text(" config ")
+    out.reset_style()
+    out.text(fit(screen.config.as_view(), cols - 9))
+    out.clear_to_eol()
+
+fn paint_lines(out: @&TermOut, screen: @Screen, room: i32, cols: i32)
+    let total: i64 = screen.lines.len()
+    var start: i64 = 0
+    if total > room as i64
+        start = total - room as i64
+    var row: i32 = 4
+    var i: i64 = start
+    while i < total
+        out.cursor_to(row, 1)
+        let line: @Line = @screen.lines[i]
+        out.style(speaker_style(line.speaker))
+        let label: StrView = speaker_label(line.speaker)
+        out.text(label)
+        out.reset_style()
+        out.text(" ")
+        let used: i64 = label.len() + 1
+        let width: i64 = cols as i64 - used
+        if width > 0
+            out.text(fit(line.text.as_view(), width as i32))
+        out.clear_to_eol()
+        row += 1
+        i += 1
+
+fn paint_draft(out: @&TermOut, screen: @Screen, rows: i32, cols: i32)
+    out.cursor_to(rows, 1)
+    out.style(prompt_style())
+    out.text("> ")
+    out.reset_style()
+    let room: i64 = cols as i64 - 2
+    var win: i64 = 0
+    if room > 0 and screen.cursor >= room
+        win = screen.cursor - room + 1
+    let shown: StrView = screen.draft.as_view().skip(win)
+    if room > 0
+        out.text(fit(shown, room as i32))
+    out.clear_to_eol()
+    var col: i32 = 3
+    if room > 0
+        col = (2 + screen.cursor - win) as i32 + 1
+    out.cursor_to(rows, col)
+
+fn title_style() -> Style
+    var s: Style = style_plain()
+    s.bold = true
+    s.fg = Color.Index(15 as u8)
+    s.bg = Color.Index(24 as u8)
+    s
+
+fn dim_style() -> Style
+    var s: Style = style_plain()
+    s.fg = Color.Index(245 as u8)
+    s
+
+fn prompt_style() -> Style
+    var s: Style = style_plain()
+    s.bold = true
+    s.fg = Color.Index(6 as u8)
+    s
+
+fn status_style() -> Style
+    var s: Style = style_plain()
+    s.bold = true
+    s.fg = Color.Index(0 as u8)
+    s.bg = Color.Index(2 as u8)
+    s
+
+fn speaker_style(speaker: Speaker) -> Style
+    var s: Style = style_plain()
+    s.bold = true
+    match speaker
+        You => s.fg = Color.Index(6 as u8)
+        Steven => s.fg = Color.Index(2 as u8)
+        Tool => s.fg = Color.Index(3 as u8)
+        Note => s.fg = Color.Index(1 as u8)
+    s
+
+fn fit(text: StrView, width: i32) -> StrView
+    if width <= 0
+        return text.take(0)
+    let n: i64 = width as i64
+    if text.len() <= n
+        return text
+    text.take(n)
+
+fn is_cont(b: u8) -> bool
+    (b & 0xC0) == 0x80
+
+fn char_start(text: StrView, cursor: i64) -> i64
+    if cursor <= 0
+        return 0
+    var at: i64 = cursor - 1
+    while at > 0 and is_cont(text.get(at))
+        at -= 1
+    at
+
+fn char_end(text: StrView, cursor: i64) -> i64
+    if cursor >= text.len()
+        return text.len()
+    var at: i64 = cursor + 1
+    while at < text.len() and is_cont(text.get(at))
+        at += 1
+    at
+
+# Encode one Unicode scalar as UTF-8. A value past the scalar range is skipped.
+pub fn push_scalar(out: @&String, scalar: u32)
+    let n: i64 = scalar as i64
+    if n < 0 or n > 0x10FFFF or (n >= 0xD800 and n <= 0xDFFF)
+        return
+    if n < 0x80
+        out.push(n as u8)
+        return
+    if n < 0x800
+        out.push((0xC0 + (n / 64)) as u8)
+        out.push((0x80 + (n % 64)) as u8)
+        return
+    if n < 0x10000
+        out.push((0xE0 + (n / 4096)) as u8)
+        out.push((0x80 + ((n / 64) % 64)) as u8)
+        out.push((0x80 + (n % 64)) as u8)
+        return
+    out.push((0xF0 + (n / 262144)) as u8)
+    out.push((0x80 + ((n / 4096) % 64)) as u8)
+    out.push((0x80 + ((n / 64) % 64)) as u8)
+    out.push((0x80 + (n % 64)) as u8)

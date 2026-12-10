@@ -15,19 +15,22 @@ import ritzlib.string { String, string_from, string_from_bytes, string_new }
 import ritzlib.strview { StrView }
 
 import cryptosec.ca_store { CaStore }
+import cryptosec.tls13_client { tls_client_error }
 import cryptosec.tls13_stream {
     Read, TlsError, TlsStream, Write, tls_stream_connect,
 }
 import dns.system { lookup_host }
-import http.client { client_new }
-import http.message { Method, Request }
+import http.client { Client, client_new }
+import http.message { HttpError, Method, Request }
 import http.stream { Stream, StreamError }
 import http.tcp { TcpStream }
 
 const HOST: StrView = "api.anthropic.com"
 const PATH: StrView = "/v1/messages"
 const PORT: i32 = 443
-const TIMEOUT_MS: i32 = 20000
+# A coding turn writes a program before the first byte comes back. 20s drops
+# that response. Three minutes covers a short program and its tool calls.
+const TIMEOUT_MS: i32 = 180000
 
 # The betas a Claude Code OAuth token is accepted with.
 const OAUTH_BETA: StrView = "claude-code-20250219,oauth-2025-04-20"
@@ -79,32 +82,74 @@ impl Write for Pipe
                     StreamError.Closed => Err(Errno.ConnReset)
                     StreamError.Failed(e) => Err(e)
 
-# TLS as the HTTP client's byte stream.
+# How many times one Messages POST is attempted. A tool turn is several
+# posts, and a single dropped socket would otherwise end it.
+const POST_ATTEMPTS: i64 = 3
+
+# TLS as the HTTP client's byte stream. `tls_error` keeps the last non-I/O
+# TLS failure, which the HTTP layer can only report as a closed stream.
 struct HttpsConn
     inner: TlsStream<Pipe>
+    tls_error: String
 
 impl Stream for HttpsConn
     fn read(self: @&HttpsConn, buf: [u8]) -> Result<i64, StreamError>
         match self.inner.read(buf)
             Ok(n) => Ok(n)
-            Err(e) => Err(tls_as_stream(e))
+            Err(e) => Err(note_tls(self, e))
 
     fn write_all(self: @&HttpsConn, data: [u8]) -> Result<(), StreamError>
         match self.inner.write(data)
             Ok(_) => Ok(())
-            Err(e) => Err(tls_as_stream(e))
+            Err(e) => Err(note_tls(self, e))
 
-fn tls_as_stream(e: TlsError) -> StreamError
+# An I/O failure stays an errno. Anything else is a closed stream, and its
+# text is kept on `conn` so the caller can say which TLS failure it was.
+fn note_tls(conn: @&HttpsConn, e: TlsError) -> StreamError
     match e
         TlsError.Io(err) => StreamError.Failed(err)
-        _ => StreamError.Closed
+        TlsError.Alert(desc) =>
+            var msg: String = string_new()
+            format_into(@&msg, "tls alert {desc}")
+            conn.tls_error = msg
+            StreamError.Closed
+        TlsError.BadCertificate(reason) =>
+            var msg: String = string_new()
+            format_into(@&msg, "bad certificate: {reason}")
+            conn.tls_error = msg
+            StreamError.Closed
+        TlsError.HostnameMismatch =>
+            conn.tls_error = string_from("certificate does not match the hostname")
+            StreamError.Closed
+        TlsError.Expired =>
+            conn.tls_error = string_from("certificate has expired")
+            StreamError.Closed
+        TlsError.Protocol =>
+            let code: i32 = tls_client_error(conn.inner.client.as_ptr())
+            var msg: String = string_new()
+            format_into(@&msg, "tls protocol error {code}")
+            conn.tls_error = msg
+            StreamError.Closed
 
 # POST `body` to /v1/messages with `token` as the bearer. Ok carries the
-# status and the body, including a 4xx body the caller reports.
+# status and the body, including a 4xx body the caller reports. A dropped
+# connection is tried again; a refusal from the server is not.
 pub fn post_messages(token: StrView, body: StrView) -> Result<ApiHttp, NetError>
+    var attempt: i64 = 0
+    loop
+        match post_once(token, body)
+            Ok(http) => return Ok(http)
+            Err(err) =>
+                let shown: String = err.describe()
+                let retry: bool = should_retry(shown.as_view())
+                attempt += 1
+                if not retry or attempt >= POST_ATTEMPTS
+                    return Err(rehome(shown))
+
+fn post_once(token: StrView, body: StrView) -> Result<ApiHttp, NetError>
     let ip: String = resolve()?
     let tls: TlsStream<Pipe> = open_tls(ip.as_view())?
-    var client = client_new(HttpsConn { inner: tls })
+    var client = client_new(HttpsConn { inner: tls, tls_error: string_new() })
     var req: Request = Request.new(Method.Post, PATH)
     req.add_header("Host", HOST)
     req.add_header("Connection", "close")
@@ -121,18 +166,65 @@ pub fn post_messages(token: StrView, body: StrView) -> Result<ApiHttp, NetError>
     req.add_header("Authorization", auth.as_view())
     if not req.set_body(body.as_bytes())
         return Err(NetError.Http(string_from("out of memory")))
+    let body_len: i64 = body.len
     match client.send(@req)
         Ok(_) => pass
-        Err(e) => return Err(NetError.Http(e.describe()))
+        Err(e) => return Err(http_failed_at(@client, e, "send", body_len))
     let resp = match client.receive()
         Ok(got) => got
-        Err(e) => return Err(NetError.Http(e.describe()))
+        Err(e) => return Err(http_failed_at(@client, e, "recv", body_len))
     var buf: Vec<u8> = vec_new<u8>()
     match client.read_body_all(@&buf)
         Ok(_) => pass
-        Err(e) => return Err(NetError.Http(e.describe()))
+        Err(e) => return Err(http_failed_at(@client, e, "body", body_len))
     let status: i64 = resp.status() as i64
     Ok(ApiHttp { status: status, body: string_from_bytes(span_from_vec<u8>(@buf)) })
+
+# The HTTP failure, with the TLS text appended when the stream kept one.
+fn http_failed(client: @Client<HttpsConn>, err: HttpError) -> NetError
+    let base: String = err.describe()
+    let conn: @HttpsConn = client.stream()
+    let tls: StrView = conn.tls_error.as_view()
+    if tls.is_empty()
+        return NetError.Http(base)
+    var msg: String = string_new()
+    format_into(@&msg, "{base.as_view()} ({tls})")
+    NetError.Http(msg)
+
+# `http_failed`, plus which step and how many request bytes were offered.
+fn http_failed_at(client: @Client<HttpsConn>, err: HttpError, where: StrView, n: i64) -> NetError
+    let inner: NetError = http_failed(client, err)
+    let shown: String = inner.describe()
+    var msg: String = string_new()
+    format_into(@&msg, "{shown.as_view()} at {where} body {n}")
+    rehome(msg)
+
+# A dropped socket or a TLS alert can be another connection. A lookup
+# failure, a rejected certificate, or an HTTP status is not retried.
+fn should_retry(shown: StrView) -> bool
+    if shown.contains("connection closed")
+        return true
+    if shown.contains("tls alert")
+        return true
+    if shown.contains("tls protocol")
+        return true
+    shown.starts_with("connect:")
+
+# `shown` is already `NetError.describe` text. Put it back in the variant
+# that produces that same line, so a retry does not add a second prefix.
+fn rehome(shown: String) -> NetError
+    let text: StrView = shown.as_view()
+    if text.starts_with("http: ")
+        return NetError.Http(string_from(text.skip(6)))
+    if text.starts_with("tls: ")
+        return NetError.Tls(string_from(text.skip(5)))
+    if text.starts_with("connect: ")
+        return NetError.Connect(string_from(text.skip(9)))
+    if text.starts_with("lookup: ")
+        return NetError.Lookup(string_from(text.skip(8)))
+    if text.eq("tls certificate was rejected")
+        return NetError.Certificate
+    NetError.Http(shown)
 
 fn resolve() -> Result<String, NetError>
     match lookup_host(HOST)

@@ -1,47 +1,56 @@
 # harland: /bin/steven on Indium.
 #
-# The bearer is the CLAUDE_CODE_OAUTH_TOKEN line of the file $STEVEN_ACCOUNT
-# names, as on Linux. The user text is the arguments after the program name,
-# or "Hello Claude" when there are none. No bearer fails before any request.
-# Assistant text and errors are printed with the bearer removed.
+# No positional prompt starts the interactive session: tools, skills from
+# the config directory (default /home/harland/.steven), and the bearer from
+# account.env there when $STEVEN_ACCOUNT is unset. A prompt is still one
+# Messages call, as before. Assistant text and errors are printed with the
+# bearer removed.
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
 import ritzlib.span { Span }
-import ritzlib.string { String, string_from, string_new }
+import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
-import lib.account { account_token }
-import lib.guest { guest_reply }
+import lib.account { CONFIG_VAR, WORKSPACE_VAR, account_token, config_dir_of, workspace_of }
+import lib.api { ApiError }
+import lib.guest { guest_reply, messages_http }
 import lib.harland_https { Messages }
 import lib.redact { shown_text }
+import lib.repl {
+    INTERACTIVE_ITERS, Launch, USAGE, interactive_tokens, launch_from, run_interactive,
+}
+import lib.scripted { scripted_from_file }
+import lib.session { session_new }
+import lib.transport { Transport }
 
 const EXIT_OK: i32 = 0
 const EXIT_FAIL: i32 = 1
-const HELLO: StrView = "Hello Claude"
-
-# The words to send. Arguments after the program name, separated by spaces.
-fn user_text(args: Span<StrView>) -> String
-    if args.len < 2
-        return string_from(HELLO)
-    var out: String = string_new()
-    var i: i64 = 1
-    while i < args.len
-        if i > 1
-            out.push(' ')
-        out.push_str(args[i])
-        i += 1
-    out
 
 pub fn main(args: Span<StrView>) -> i32
+    let launch: Launch = launch_from(args)
+    if launch.help
+        print("{USAGE}\n")
+        return EXIT_OK
+    if launch.bad
+        print("{USAGE}\n")
+        return EXIT_FAIL
     var token: String = match account_token()
         Ok(got) => got
         Err(why) =>
             let msg: String = why.message()
             print("steven: {msg.as_view()}\n")
             return EXIT_FAIL
-    defer token.secure_clear()
-    let secret: StrView = token.as_view()
-    let prompt: String = user_text(args)
+    var secret: String = token.clone()
+    defer secret.secure_clear()
+    if not launch.prompt.is_empty() and launch.scripted.is_empty()
+        token.secure_clear()
+        return one_shot(secret.as_view(), launch.prompt.as_view())
+    interactive(token, secret.as_view(), @launch)
+
+# One Messages call, no tools. `secret` redacts the printed text.
+fn one_shot(secret: StrView, prompt: StrView) -> i32
     var transport: Messages = Messages.new()
-    match guest_reply(secret, prompt.as_view(), @&transport)
+    match guest_reply(secret, prompt, @&transport)
         Ok(answer) =>
             let shown: String = shown_text(answer.text.as_view(), secret)
             let stop: StrView = answer.stop.name()
@@ -55,3 +64,35 @@ pub fn main(args: Span<StrView>) -> i32
             let shown: String = shown_text(msg.as_view(), secret)
             print("steven: {shown.as_view()}\n")
             EXIT_FAIL
+
+fn interactive(token: String, secret: StrView, launch: @Launch) -> i32
+    let config: StrView = config_dir_of(env_get(CONFIG_VAR))
+    let workspace: StrView = workspace_of(env_get(WORKSPACE_VAR))
+    var session = session_new(launch.model.as_view(), interactive_tokens(launch), INTERACTIVE_ITERS)
+    if launch.scripted.is_empty()
+        var live: GuestLive = GuestLive { bearer: token, http: Messages.new() }
+        defer live.bearer.secure_clear()
+        return run_interactive(
+            @&session, @&live, secret, launch.model.as_view(), workspace, config,
+        )
+    token.secure_clear()
+    var script = match scripted_from_file(launch.scripted.as_view())
+        Ok(got) => got
+        Err(why) =>
+            let msg: String = why.describe()
+            let shown: String = shown_text(msg.as_view(), secret)
+            print("steven: {shown.as_view()}\n")
+            return EXIT_FAIL
+    run_interactive(@&session, @&script, secret, launch.model.as_view(), workspace, config)
+
+# JSON in, the HTTP request on the wire, the JSON body back. The bearer
+# stays in the header this builds; the session loop never sees it.
+struct GuestLive
+    bearer: String
+    http: Messages
+
+impl Transport for GuestLive
+    fn complete(self: @&GuestLive, request: StrView) -> Result<String, ApiError>
+        var wire: String = messages_http(self.bearer.as_view(), request)
+        defer wire.secure_clear()
+        self.http.complete(wire.as_view())

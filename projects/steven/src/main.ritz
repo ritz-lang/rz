@@ -1,90 +1,105 @@
-# steven: a Claude client. `--fixture` runs the disconnected model and
-# prints its final assistant text. Without it, one turn goes to the
-# Messages API with the bearer from the account file (lib/account.ritz).
+# steven: a Claude client.
+#
+# `--fixture` runs the disconnected model. A positional prompt is one live
+# turn. With no prompt, steven is an interactive session: tools, skills from
+# the config directory, and a transcript. `--scripted FILE` feeds that
+# session from a JSON array of reply bodies and opens no connection.
 import ritzlib.io { eprints, prints }
+import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
-import ritzlib.string { String, string_from, string_new }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
-import lib.account { account_token }
+import lib.account { CONFIG_VAR, WORKSPACE_VAR, account_token, config_dir_of, workspace_of }
 import lib.api { ApiError }
 import lib.fixture { run_fixture }
 import lib.https { post_messages }
 import lib.redact { shown_text }
+import lib.repl {
+    INTERACTIVE_ITERS, Launch, USAGE, interactive_tokens, launch_from, run_interactive,
+}
+import lib.scripted { scripted_from_file }
 import lib.session { LoopError, run_user_turn, session_new }
 import lib.transport { Transport }
 
-const DEFAULT_MODEL: StrView = "claude-haiku-4-5-20251001"
-const DEFAULT_MAX_TOKENS: i64 = 32
 const LIVE_SYSTEM: StrView = "You are Claude Code, Anthropic's official CLI for Claude."
-
-const USAGE: StrView = "usage: steven --fixture [prompt]\n       steven [--model NAME] [--max-tokens N] PROMPT\n"
 
 const EXIT_OK: i32 = 0
 const EXIT_FAIL: i32 = 1
 
 pub fn main(args: Span<StrView>) -> i32
-    var fixture: bool = false
-    var model: String = string_from(DEFAULT_MODEL)
-    var max_tokens: i64 = DEFAULT_MAX_TOKENS
-    var prompt: String = string_new()
-    var i: i64 = 1
-    while i < args.len
-        let arg: StrView = args[i]
-        if arg.eq("--fixture")
-            fixture = true
-        else if arg.eq("--help")
-            prints(USAGE)
-            return EXIT_OK
-        else if arg.eq("--model")
-            i += 1
-            if i >= args.len
-                return usage()
-            model = string_from(args[i])
-        else if arg.eq("--max-tokens")
-            i += 1
-            if i >= args.len
-                return usage()
-            match args[i].parse_i64()
-                Some(n) =>
-                    if n < 1
-                        return usage()
-                    max_tokens = n
-                None => return usage()
-        else
-            if not prompt.is_empty()
-                prompt.push(' ')
-            prompt.push_str(arg)
-        i += 1
-    if fixture
-        var text: StrView = "hello"
-        if not prompt.is_empty()
-            text = prompt.as_view()
-        return finish(run_fixture(text))
-    if prompt.is_empty()
+    let launch: Launch = launch_from(args)
+    if launch.help
+        prints(USAGE)
+        return EXIT_OK
+    if launch.bad
         return usage()
-    let token: String = match account_token()
+    if launch.fixture
+        var text: StrView = "hello"
+        if not launch.prompt.is_empty()
+            text = launch.prompt.as_view()
+        return finish(run_fixture(text))
+    if not launch.prompt.is_empty()
+        if not launch.scripted.is_empty()
+            return usage()
+        return one_shot(@launch)
+    interactive(@launch)
+
+# One live turn, no tools. The token budget stays at the one-shot default
+# unless `--max-tokens` named one.
+fn one_shot(launch: @Launch) -> i32
+    var token: String = match account_token()
         Ok(got) => got
-        Err(why) =>
-            let msg: String = why.message()
-            eprint("steven: {msg.as_view()}\n")
-            return EXIT_FAIL
-    var session = session_new(model.as_view(), max_tokens, 1)
+        Err(why) => return fail_account(why.message())
+    var secret: String = token.clone()
+    defer secret.secure_clear()
+    var session = session_new(launch.model.as_view(), launch.max_tokens, 1)
     session.set_system(LIVE_SYSTEM)
     var live: Live = Live { token: token }
     defer live.token.secure_clear()
-    let outcome: Result<String, LoopError> = run_user_turn(@&session, @&live, prompt.as_view())
+    let outcome: Result<String, LoopError> = run_user_turn(@&session, @&live, launch.prompt.as_view())
     match outcome
         Ok(text) =>
-            let shown: String = shown_text(text.as_view(), live.token.as_view())
+            let shown: String = shown_text(text.as_view(), secret.as_view())
             print("{shown.as_view()}\n")
             EXIT_OK
         Err(e) =>
             let msg: String = e.describe()
-            let shown: String = shown_text(msg.as_view(), live.token.as_view())
+            let shown: String = shown_text(msg.as_view(), secret.as_view())
             eprint("steven: {shown.as_view()}\n")
             EXIT_FAIL
+
+fn interactive(launch: @Launch) -> i32
+    var token: String = match account_token()
+        Ok(got) => got
+        Err(why) => return fail_account(why.message())
+    var secret: String = token.clone()
+    defer secret.secure_clear()
+    let config: StrView = config_dir_of(env_get(CONFIG_VAR))
+    let workspace: StrView = workspace_of(env_get(WORKSPACE_VAR))
+    var session = session_new(launch.model.as_view(), interactive_tokens(launch), INTERACTIVE_ITERS)
+    if launch.scripted.is_empty()
+        var live: Live = Live { token: token }
+        defer live.token.secure_clear()
+        return run_interactive(
+            @&session, @&live, secret.as_view(), launch.model.as_view(), workspace, config,
+        )
+    token.secure_clear()
+    var script = match scripted_from_file(launch.scripted.as_view())
+        Ok(got) => got
+        Err(why) =>
+            let msg: String = why.describe()
+            let shown: String = shown_text(msg.as_view(), secret.as_view())
+            eprint("steven: {shown.as_view()}\n")
+            return EXIT_FAIL
+    run_interactive(
+        @&session, @&script, secret.as_view(), launch.model.as_view(), workspace, config,
+    )
+
+fn fail_account(msg: String) -> i32
+    eprint("steven: {msg.as_view()}\n")
+    EXIT_FAIL
 
 # HTTPS as a Transport. The token stays here; a failure's text is redacted
 # again by main before it is printed.

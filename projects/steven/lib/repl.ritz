@@ -1,0 +1,284 @@
+# repl: the interactive session shared by the Linux and Harland binaries.
+#
+# No positional prompt starts this. A turn runs the tools, then prints the
+# assistant text. `exit` or `/exit` leaves without a model call. On a
+# terminal the screen is the full-screen session; on a pipe it is a framed
+# transcript. The bearer is redacted by the screen and is never printed here.
+
+import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.termsession { InputEnd, Key, KeyReader, key_reader, term_enter_raw }
+import ritzlib.tty { is_terminal }
+
+import lib.screen { Screen, push_scalar, screen_new }
+import lib.session { Session, run_user_turn_traced }
+import lib.transport { Transport }
+
+# The model a live session uses when `--model` is absent.
+pub const DEFAULT_MODEL: StrView = "claude-haiku-4-5-20251001"
+
+# A one-shot prompt stays short. An interactive turn has room for a small
+# program and the tool calls that write it.
+pub const ONE_SHOT_TOKENS: i64 = 32
+pub const INTERACTIVE_TOKENS: i64 = 8192
+pub const INTERACTIVE_ITERS: i64 = 32
+
+pub const USAGE: StrView = "usage: steven --fixture [prompt]\n       steven [--model NAME] [--max-tokens N] [PROMPT]\n       steven [--model NAME] [--max-tokens N] --scripted FILE\n"
+
+const STDIN_FD: i32 = 0
+const STDOUT_FD: i32 = 1
+
+# What the command line asked for. An empty prompt with no fixture is the
+# interactive session.
+pub struct Launch
+    model: String
+    max_tokens: i64
+    tokens_set: bool
+    prompt: String
+    scripted: String
+    fixture: bool
+    help: bool
+    bad: bool
+
+# `args` includes the program name at index 0.
+pub fn launch_from(args: Span<StrView>) -> Launch
+    var launch: Launch = Launch {
+        model: string_from(DEFAULT_MODEL),
+        max_tokens: ONE_SHOT_TOKENS,
+        tokens_set: false,
+        prompt: string_new(),
+        scripted: string_new(),
+        fixture: false,
+        help: false,
+        bad: false,
+    }
+    var i: i64 = 1
+    while i < args.len
+        let arg: StrView = args[i]
+        if arg.eq("--fixture")
+            launch.fixture = true
+        else if arg.eq("--help")
+            launch.help = true
+        else if arg.eq("--model")
+            i += 1
+            if i >= args.len
+                launch.bad = true
+                return launch
+            launch.model = string_from(args[i])
+        else if arg.eq("--max-tokens")
+            i += 1
+            if i >= args.len
+                launch.bad = true
+                return launch
+            match args[i].parse_i64()
+                Some(n) =>
+                    if n < 1
+                        launch.bad = true
+                        return launch
+                    launch.max_tokens = n
+                    launch.tokens_set = true
+                None =>
+                    launch.bad = true
+                    return launch
+        else if arg.eq("--scripted")
+            i += 1
+            if i >= args.len
+                launch.bad = true
+                return launch
+            launch.scripted = string_from(args[i])
+        else
+            if not launch.prompt.is_empty()
+                launch.prompt.push(' ')
+            launch.prompt.push_str(arg)
+        i += 1
+    launch
+
+# The token budget for an interactive session: 8192 unless `--max-tokens` set one.
+pub fn interactive_tokens(launch: @Launch) -> i64
+    if launch.tokens_set
+        return launch.max_tokens
+    INTERACTIVE_TOKENS
+
+# Register the tools, point them at the workspace and the config directory,
+# and install the system prompt. Returns how many skills were loaded.
+pub fn arm_session(session: @&Session, workspace: StrView, config: StrView) -> i64
+    session.set_root(workspace)
+    session.set_config(config)
+    session.add_read()
+    session.add_write()
+    session.add_command()
+    let prompt: String = interactive_system(workspace, config)
+    session.set_system(prompt.as_view())
+    session.load_skills(config)
+
+# Run the interactive session until the user leaves or the input ends.
+# `secret` redacts what is printed; it is not sent anywhere by this function.
+pub fn run_interactive<T: Transport>(
+    session: @&Session,
+    transport: @&T,
+    secret: StrView,
+    model: StrView,
+    workspace: StrView,
+    config: StrView,
+) -> i32
+    let loaded: i64 = arm_session(session, workspace, config)
+    if is_terminal(STDIN_FD) and is_terminal(STDOUT_FD)
+        match term_enter_raw(STDIN_FD)
+            Ok(raw) =>
+                var screen: Screen = screen_new(secret, model, workspace, config, true)
+                screen.open()
+                announce(@&screen, loaded)
+                let code: i32 = tui_loop(@&screen, session, transport)
+                screen.close()
+                match raw.restore()
+                    Ok(_) => pass
+                    Err(_) => pass
+                return code
+            Err(_) => pass
+    var screen: Screen = screen_new(secret, model, workspace, config, false)
+    screen.open()
+    announce(@&screen, loaded)
+    pipe_loop(@&screen, session, transport)
+
+fn announce(screen: @&Screen, loaded: i64)
+    if loaded <= 0
+        return
+    var msg: String = string_new()
+    format_into(@&msg, "skills loaded: {loaded}")
+    screen.note(msg.as_view())
+
+fn interactive_system(workspace: StrView, config: StrView) -> String
+    var out: String = string_new()
+    out.push_str("You are Steven, a coding assistant. Use the tools to read and write files and to run programs.\n")
+    out.push_str("The workspace root is ")
+    out.push_str(workspace)
+    out.push_str(". Paths for read, write and command cwd are relative to that root. write creates missing parent directories. Every path is relative. An absolute path fails.\n")
+    out.push_str("command runs a program. Its input is argv, a list of strings whose first element is the program, and an optional cwd relative to the workspace. Omit cwd to run in the workspace root. Never pass cwd \".\". The tool result is the program's output.\n")
+    out.push_str("The config directory is ")
+    out.push_str(config)
+    out.push_str(". Skill files packaged there can be read by a path relative to that directory, for example skills/ritz/syntax.md, when the file is not in the workspace.\n")
+    out.push_str("A turn that starts with /name already includes that skill's instructions here. Finish a turn by answering in plain text once the tools have done the work.\n")
+    out.push_str("On this machine the Ritz workspace tool is /bin/rz when that file exists, and otherwise rz on PATH. A project is a directory with ritz.toml and source files. Create it inside the workspace with argv [\"/bin/rz\",\"new\",\"NAME\"] or [\"rz\",\"new\",\"NAME\"] and omit cwd. Build it with argv [\"/bin/rz\",\"build\"] or [\"rz\",\"build\"] and cwd set to that project directory, then run the binary it prints. Never pass --all, and do not write a workspace rz.toml. Source files are Ritz, with indentation, StrView, print and match. Do not put the project under /home.\n")
+    out
+
+fn pipe_loop<T: Transport>(screen: @&Screen, session: @&Session, transport: @&T) -> i32
+    loop
+        screen.ready()
+        match read_line()
+            None => return 0
+            Some(line) =>
+                let trimmed: StrView = line.as_view().trim()
+                if trimmed.is_empty()
+                    continue
+                if is_exit(trimmed)
+                    return 0
+                one_turn(screen, session, transport, trimmed)
+
+fn tui_loop<T: Transport>(screen: @&Screen, session: @&Session, transport: @&T) -> i32
+    var keys: KeyReader = key_reader(STDIN_FD)
+    loop
+        match keys.read_key()
+            Ok(key) =>
+                match apply_key(screen, key)
+                    Stay => screen.paint()
+                    Submit =>
+                        let typed: String = screen.take_draft()
+                        let trimmed: StrView = typed.as_view().trim()
+                        if trimmed.is_empty()
+                            screen.paint()
+                            continue
+                        if is_exit(trimmed)
+                            return 0
+                        one_turn(screen, session, transport, trimmed)
+                    Quit => return 0
+            Err(end) =>
+                match end
+                    Eof => return 0
+                    Failed(_) => return 1
+
+enum Action
+    Stay
+    Submit
+    Quit
+
+fn apply_key(screen: @&Screen, key: Key) -> Action
+    match key
+        Char(scalar) =>
+            var buf: String = string_new()
+            push_scalar(@&buf, scalar)
+            screen.type_text(buf.as_view())
+            Stay
+        Enter => Submit
+        Backspace =>
+            screen.backspace()
+            Stay
+        Delete =>
+            screen.delete_at()
+            Stay
+        Left =>
+            screen.move_left()
+            Stay
+        Right =>
+            screen.move_right()
+            Stay
+        Home =>
+            screen.move_home()
+            Stay
+        End =>
+            screen.move_end()
+            Stay
+        Ctrl(letter) => ctrl_action(screen, letter)
+        _ => Stay
+
+fn ctrl_action(screen: @&Screen, letter: u8) -> Action
+    if letter == 'c'
+        if screen.draft_view().is_empty()
+            return Quit
+        screen.clear_draft()
+        return Stay
+    if letter == 'd'
+        return Quit
+    if letter == 'u'
+        screen.clear_draft()
+        return Stay
+    Stay
+
+fn is_exit(text: StrView) -> bool
+    text.eq("exit") or text.eq("/exit")
+
+fn one_turn<T: Transport>(
+    screen: @&Screen, session: @&Session, transport: @&T, text: StrView
+)
+    screen.you(text)
+    screen.working()
+    match run_user_turn_traced(session, transport, text, screen)
+        Ok(answer) =>
+            if not answer.as_view().is_empty()
+                screen.steven(answer.as_view())
+        Err(e) =>
+            let msg: String = e.describe()
+            screen.note(msg.as_view())
+    screen.ready()
+
+fn read_line() -> Option<String>
+    var line: String = string_new()
+    var byte: [1]u8
+    let stdin: Fd = fd_stdin()
+    loop
+        match stdin.read(span_from_ptr<u8>(@byte[0], 1))
+            Ok(n) =>
+                if n == 0
+                    if line.is_empty()
+                        return None
+                    return Some(line)
+                let b: u8 = byte[0]
+                if b == '\n' or b == '\r'
+                    return Some(line)
+                line.push(b)
+            Err(_) =>
+                if line.is_empty()
+                    return None
+                return Some(line)
