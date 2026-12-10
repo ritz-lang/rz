@@ -327,6 +327,44 @@ FN_SLOT_REFUSED = {
     "tail": (TWO + "fn pick() -> fn(i32) -> i32\n    f\n\nfn main() -> i32\n    0\n",
              5, 5, "block expression has type fn(i32, i32) -> i32, expected fn(i32) -> i32"),
 }
+# A call through the slot passes and reads exactly the slot's types (AGAST
+# #6249): a return of another type, none for some or some for none, or a
+# param of another width or signedness is refused, as is a `-> Result<..>`
+# fn in a `fn(..)` slot, which the call gives no sret pointer to write.
+WIRE = "fn f(a: u64, b: u32){}\n    {}\n\n"
+NONE = WIRE.format("", "pass")
+I32, I64 = WIRE.format(" -> i32", "0"), WIRE.format(" -> i64", "0")
+RES = ("enum Errno\n    Inval\n    Other\n\n"
+       + WIRE.format(" -> Result<(), Errno>", "Ok(())"))
+FN_SLOT_REFUSED.update({
+    "let_some_into_none": (I32 + "fn main() -> i32\n    let p: fn(u64, u32) = f\n    0\n",
+                           5, 5, "cannot initialize fn(u64, u32) -> void with fn(u64, u32) -> i32"),
+    "let_none_into_some": (NONE + "fn main() -> i32\n    let p: fn(u64, u32) -> i32 = f\n    0\n",
+                           5, 5, "cannot initialize fn(u64, u32) -> i32 with fn(u64, u32) -> void"),
+    "let_other_width_return": (I64 + "fn main() -> i32\n    let p: fn(u64, u32) -> i32 = f\n    0\n",
+                               5, 5, ("cannot initialize fn(u64, u32) -> i32 with "
+                                      "fn(u64, u32) -> i64")),
+    "let_other_sign_param": (NONE.replace("a: u64", "a: i64")
+                             + "fn main() -> i32\n    let p: fn(u64, u32) = f\n    0\n",
+                             5, 5, "cannot initialize fn(u64, u32) -> void with fn(i64, u32) -> void"),
+    "global_result_into_none": ("var g_p: fn(u64, u32) = null\n\n" + RES
+                                + "fn main() -> i32\n    g_p = f\n    0\n",
+                                11, 5, ("cannot assign fn(u64, u32) -> Result<(), Errno> to "
+                                        "fn(u64, u32) -> void")),
+    "argument_some_into_none": (I32 + "fn call(h: fn(u64, u32))\n    h(1, 2)\n\n"
+                                "fn main() -> i32\n    call(f)\n    0\n",
+                                8, 10, ("argument 1 ('h'): expected fn(u64, u32) -> void, "
+                                        "got fn(u64, u32) -> i32")),
+    "argument_enum_into_none": (("enum E\n    A\n    B\n\n" + WIRE.format(" -> E", "E.A"))
+                                + "fn call(h: fn(u64, u32))\n    h(1, 2)\n\n"
+                                "fn main() -> i32\n    call(f)\n    0\n",
+                                12, 10, ("argument 1 ('h'): expected fn(u64, u32) -> void, "
+                                         "got fn(u64, u32) -> E")),
+    "field_none_into_some": ("struct S\n    h: fn(u64, u32) -> i32\n\n" + NONE
+                             + "fn main() -> i32\n    let s = S { h: f }\n    0\n",
+                             8, 20, ("field 'h': expected fn(u64, u32) -> i32, "
+                                     "got fn(u64, u32) -> void")),
+})
 for _param in ("a:& [2]i32", "a: @[2]i32"):
     for _slot, _decl in OTHER_ARRAY:
         _spelt = "[2]i32" if _param.startswith("a:&") else "@[2]i32"
@@ -335,9 +373,9 @@ for _param in ("a:& [2]i32", "a: @[2]i32"):
             .replace("var b: [2]i32 = [1, 3]", _decl),
             5, 5, f"cannot initialize {_slot} -> i32 with fn({_spelt}) -> i32")
 
-# What ritz0 lets in stays in: a fn value that fits, and the leniencies of
-# `_types_compatible` (an integer return of another width, a value-returning
-# fn in a `fn(..)` slot, a `:&` param in a by-value slot, a method's argument).
+# What ritz0 lets in stays in: a fn value that fits, a `:&` param in a
+# by-value slot, a method's argument (ritz0 judges none), and the unit type
+# spelled either way.
 FN_SLOT_ACCEPTED = {
     "lent_as_ref": LENT_AS_VALUE,
     # AGAST #4324: the shapes the two captures above must keep accepting.
@@ -355,10 +393,8 @@ FN_SLOT_ACCEPTED = {
                         "fn pick() -> fn(i32) -> i32\n    if 1 > 2\n        return f\n    f\n\n"
                         "fn main() -> i32\n    var h: fn(i32) -> i32 = f\n    h = pick()\n"
                         "    let s = S { h: h }\n    call(s.h) - 1\n"),
-    "int_width_return": ("fn f(a: i32) -> i64\n    0\n\n"
-                         "fn main() -> i32\n    let h: fn(i32) -> i32 = f\n    h(1)\n"),
-    "value_fn_in_void_slot": ("fn f(a: i32) -> i32\n    a\n\n"
-                              "fn main() -> i32\n    let h: fn(i32) = f\n    h(1)\n    0\n"),
+    "unit_spelled_either_way": ("fn f(a: u64)\n    pass\n\n"
+                                "fn main() -> i32\n    let h: fn(u64) -> () = f\n    h(1)\n    0\n"),
     "lent_in_value_slot": ("fn f(a:& i32) -> i32\n    a\n\n"
                            "fn main() -> i32\n    let h: fn(i32) -> i32 = f\n    0\n"),
     "method_argument": ("struct S\n    n: i32\n\nimpl S\n"

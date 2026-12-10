@@ -13,15 +13,15 @@
 # above (which reads a `[3]i32` as a `[2]i32`) all compiled.  The shared table
 # is ritz0/test_type_errors_after_emit.py's FN_SLOT_REFUSED / FN_SLOT_ACCEPTED.
 #
-# THE RULE, as ritz0's: the same number of params; each param fits its slot's
-# (`_types_compatible`, and arrays through matching `*` / `@` layers of the
-# same length and element type), or is a `name:& T` whose slot is a `@T` /
-# `@&T` / `*T` with T fitting; and the return fits.  `_types_compatible`'s
-# leniencies are kept, so nothing ritz0 accepts is refused: integers of any
-# width fit each other, f32 fits f64, `void` fits anything, a pointer fits an
-# i64 / u64 and the other way, any pointer fits a `*u8` and a `*u8` any
-# pointer, `*` and `@` fit each other.  A StrView / Span / Future slot, whose
-# views ritz0 rules elsewhere, is taken as fitting.
+# THE RULE, as ritz0's (`_fn_part_fits`): the same number of params; each
+# param fits its slot's, or is a `name:& T` whose slot is a `@T` / `@&T` /
+# `*T` with T fitting; and the return fits.  A call through the slot passes
+# and reads exactly the slot's types, so a named type (a primitive, a struct,
+# an enum, a generic instance) fits only itself and `void` only `void`.
+# Behind a pointer `_types_compatible`'s leniencies are kept: a pointer fits
+# an i64 / u64 and the other way, any pointer fits a `*u8` and a `*u8` any
+# pointer, `*` and `@` fit each other, and arrays through matching `*` / `@`
+# layers have the same length and element type.
 #
 # WHERE, in ritz0's words and at ritz0's place (sema_walk hooks each):
 #   let / var with a type  "cannot initialize S with V", at the statement
@@ -34,7 +34,7 @@
 #
 # SILENT WHEN UNSURE.  Both signatures are decoded off the AST's Param /
 # FnDef fields into an FsTy; a part the decoder can't spell as ritz0 spells it
-# (a generic fn, a type alias, a mangled generic instance, an N-D array) leaves
+# (a generic fn, a type alias, an N-D array) leaves
 # the value unjudged, so a gap here is a missed refusal, never a refused
 # program ritz0 accepts.  A global's fn signature is kept on its GlobalVarDef
 # and a fn type's `-> *T` / `-> @T` / `-> [N]T` return on its FnDef (#4324).
@@ -52,6 +52,7 @@ import ast_query       # eprint_bytes, find_field_index, get_field_type
 import sema
 import sema_type
 import bool_check      # sbk_global, sbk_value_fn_sig, sbk_member_field
+import trait_bound     # tb_eprint_type: a generic instance as written
 import ritzlib.strview
 
 # A `fn(..) -> T` base; no TYPE_* is this.
@@ -106,16 +107,11 @@ fn fs_push(t: *FsTy, k: TypeKind)
     t.lv[t.n] = k
     t.n = t.n + 1
 
-# A struct name ritz0 spells the same: not a mangled generic instance
-# (`Box$u8`), and not an alias, which ritz0 resolves first.
+# A struct name ritz0 judges as written: not an alias, which ritz0 resolves
+# first.  A generic instance (`Box$u8`) is spelled back by tb_eprint_type.
 fn fs_name_ok(ctx: *ParseCtx, name: StrView) -> bool
     if name.ptr == null or name.len <= 0
         return false
-    var i: i32 = 0
-    while i < name.len
-        if name.get(i) == '$'   # '$'
-            return false
-        i = i + 1
     if type_alias_target_spelling(ctx, name).ptr != null
         return false
     true
@@ -337,6 +333,14 @@ fn fs_agree(a: *FsTy, ai: i32, e: *FsTy, ei: i32) -> i32
         return (x.base == y.base) as i32
     fs_agree(x, 0, y, 0)
 
+# Does a param or return `a` (from level `ai`) fit its slot's `e` (from
+# `ei`)?  No call converts it: a base named type fits only itself.
+fn fs_part_fits(sm: *Sema, a: *FsTy, ai: i32, e: *FsTy, ei: i32) -> bool
+    let behind_pointer: bool = a.n - ai > 0 or e.n - ei > 0
+    if behind_pointer or a.base == TypeKind.FnSig or a.base == TypeKind.Array
+        return fs_compat(sm, a, ai, e, ei) and fs_agree(a, ai, e, ei) == 1
+    a.base == e.base and (a.base != TypeKind.Struct or a.name.eq(e.name))
+
 # Does fn `a` fit a slot of fn type `e`?  Both decode (fs_sig_ok).
 fn fs_sig_fits(sm: *Sema, a: *FnDef, e: *FnDef) -> bool
     var pa: *Param = a.params
@@ -346,10 +350,10 @@ fn fs_sig_fits(sm: *Sema, a: *FnDef, e: *FnDef) -> bool
         var y: FsTy
         fs_param(sm.pctx, pa, @x)
         fs_param(sm.pctx, pe, @y)
-        var fits: bool = fs_compat(sm, @x, 0, @y, 0) and fs_agree(@x, 0, @y, 0) == 1
+        var fits: bool = fs_part_fits(sm, @x, 0, @y, 0)
         # A `name:& T` param is physically a `*T` (AGAST #3034).
         if not fits and x.lent == 1 and y.n > 0
-            fits = fs_compat(sm, @x, 0, @y, 1) and fs_agree(@x, 0, @y, 1) == 1
+            fits = fs_part_fits(sm, @x, 0, @y, 1)
         if not fits
             return false
         pa = pa.next
@@ -360,7 +364,7 @@ fn fs_sig_fits(sm: *Sema, a: *FnDef, e: *FnDef) -> bool
     var re: FsTy
     fs_ret(sm, a, @ra)
     fs_ret(sm, e, @re)
-    fs_compat(sm, @ra, 0, @re, 0)
+    fs_part_fits(sm, @ra, 0, @re, 0)
 
 # ---- Spelling, as ritz0's str(Type) ----
 
@@ -383,7 +387,7 @@ fn fs_print(sm: *Sema, t: *FsTy)
             eprint("[{t.size as i64}]")
             fs_print(sm, t.elem)
         TypeKind.Struct =>
-            eprint_bytes(t.name)
+            tb_eprint_type(sm.pctx, sm.module, t.name)
         TypeKind.Void =>
             eprints("void")
         _ =>

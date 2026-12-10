@@ -531,19 +531,38 @@ class TypeQueriesMixin:
             if len(actual.params) != len(expected.params):
                 return False
             for i, (a, e) in enumerate(zip(actual.params, expected.params)):
-                if self._types_compatible(a, e) and self._arrays_agree(a, e):
+                if self._fn_part_fits(a, e):
                     continue
                 # A `name:& T` slot is physically a `*T` (AGAST #3034): it
                 # fits a `@T` / `@&T` / `*T` param, as the emitter lowers it
                 # (AGAST #4260, test_ritz1_borrow_array's fn_value).
                 if i in actual.lent and isinstance(e, (rast.RefType, rast.PtrType)) \
-                        and self._types_compatible(a, e.inner) \
-                        and self._arrays_agree(a, e.inner):
+                        and self._fn_part_fits(a, e.inner):
                     continue
                 return False
-            return self._types_compatible(actual.ret, expected.ret)
+            return self._fn_part_fits(actual.ret, expected.ret)
 
         return False
+
+    def _fn_part_fits(self, actual: Optional[rast.Type], expected: Optional[rast.Type]) -> bool:
+        """A param or return of a fn value fits its slot's: no call converts it.
+
+        A call through the slot passes and reads exactly the slot's types, so
+        the value-level leniencies don't hold here: a missing return is unit,
+        not unknown, and unit fits only unit (a `-> Result<..>` fn called
+        through a `fn(..)` slot gets no sret pointer); a named type fits only
+        itself, of the same width and signedness, type args alike.
+        """
+        actual = rast.TupleType(None, []) if actual is None else self._resolve_alias(actual)
+        expected = rast.TupleType(None, []) if expected is None else self._resolve_alias(expected)
+        if self._is_opaque(actual) or self._is_opaque(expected):
+            return True
+        if self._is_unit(actual) or self._is_unit(expected):
+            return self._is_unit(actual) and self._is_unit(expected)
+        if isinstance(actual, rast.NamedType) and isinstance(expected, rast.NamedType):
+            return actual.name == expected.name and len(actual.args) == len(expected.args) \
+                and all(self._fn_part_fits(a, e) for a, e in zip(actual.args, expected.args))
+        return self._types_compatible(actual, expected) and self._arrays_agree(actual, expected)
 
     def _arrays_agree(self, actual: rast.Type, expected: rast.Type) -> bool:
         """An array a fn's param reads is the array its slot's type passes.
@@ -567,6 +586,8 @@ class TypeQueriesMixin:
                 and actual.size != expected.size:
             return False
         a, e = self._resolve_alias(actual.inner), self._resolve_alias(expected.inner)
+        if self._is_opaque(a) or self._is_opaque(e):
+            return True
         # `_types_compatible` has checked any type args; the widening rules
         # (i32 into i64, f32 into f64) are for a value, not an element read
         if isinstance(a, rast.NamedType) and isinstance(e, rast.NamedType):

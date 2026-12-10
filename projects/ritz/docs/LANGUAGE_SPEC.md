@@ -2136,6 +2136,17 @@ fn main() -> i32
     apply(add, 1, 2) + apply_op(g, 1, 1) + g(1, 1) - 7
 ```
 
+A fn value fits a slot of fn type (a `let`, an assignment, an argument, a
+field, a return) only when the two agree exactly: the same number of params,
+each of the slot's type, and the same return. A call through the slot passes
+and reads the slot's types and converts nothing, so none of a value's
+implicit conversions apply: an `i64` param or return doesn't fit an `i32` or
+`u64` one, and a fn with no return (`void`, or `()`) fits only a slot with
+none. `fn f(h: u64, bits: u32) -> Result<(), Errno>` doesn't fit
+`fn(u64, u32)`: write a fn of the slot's type that calls it. Behind a pointer
+the pointer rules hold (`*T` and `@T` fit each other, `*u8` is the byte
+pointer), and a `name:& T` param fits a `@T` / `@&T` / `*T` slot.
+
 A struct field of function type is called like a method (LARB R41, AGAST #2218):
 `h.f(1)` calls the method `f` if the type has one, and otherwise the field `f` if
 it is a `fn(...)`. `h` isn't passed; the arguments are exactly those written. If
