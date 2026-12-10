@@ -85,15 +85,17 @@ owner. The compiler checks the first on *places*: `x`, `x.f`, `x[i]`.
 | `cannot move out of a reference` | `*r` or `r.field` by value, of a move-only type | borrow it (`@r.field`), or have the owner hand it over |
 | `cannot move out of an array element` | `consume(a[i])` | `@a[i]`, or keep the items in a `Vec` and `pop`/`replace` |
 | ``cannot return a reference to local `c` `` | `return @c` | return `c` |
+| ``` `args` borrows from `text`, which is dropped at F:L:C (end of match arm) ``` | a view (`s.as_view()`, `v[a..b]`, `@x`) is read after what it views ended with its block, arm or loop body, moved or was reassigned | `match @x` so the payload borrows in place, declare the owner in the outer block, or copy the text out (`string_from(v)`) |
 | ``a store into a call's temporary is lost`` | `make().n = 2` | bind the call to a `var` first |
 
 Disjoint fields don't overlap (`swap(@&c.x, @&c.y)` is fine); two indexes
 always do. `@x` held in a raw `*T` is not a borrow, so nothing protects it.
 
-Not checked, so on you: a reference or `Span` stored in a struct field or a
-global, a reference inside an `Option` or another value, and anything that
-went through `as`. When a struct holds a view or a reference, the comment on
-the field says what must outlive it.
+A view in a local, in a field of a local, or in an `Option` or tuple is
+followed to every read. Not checked, so on you: a view stored through a
+reference or pointer or in a global, one a callee keeps (`names.push(s.as_view())`),
+and anything that went through `as`. When a struct holds a view or a reference,
+the comment on the field says what must outlive it.
 
 ## Release: `Drop`, then `defer`, never by hand
 

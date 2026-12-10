@@ -1,0 +1,1148 @@
+# ritz1/src/view_life.ritz - a view must not outlive the local it borrows (§13.5)
+#
+# LANGUAGE_SPEC §13.5's second rule.  A view (StrView, Span<T>, @T, @&T, or a
+# type holding one) read after the local it borrows from was dropped (its
+# block, match arm or loop body ended), moved or reassigned is an error at the
+# read, naming both and where the root went.  ritz0's twin is view_life.py,
+# whose docstring states what borrows from what; this walk mirrors it step for
+# step, and ritz0/tests/test_view_outlives_root.py holds all three compilers to
+# the same words.
+#
+# Sema's walk is single-pass, and the rule needs a loop body walked until what
+# reaches its head stops changing, so it runs in two steps.  While Sema's scope
+# is live, hooks note what the second step can't type itself, keyed by node:
+# an expression's view class and the fn a call reaches (view_life_note_expr),
+# a declared binding's class (view_life_note_decl), the place a store writes
+# (view_life_note_store), and the identifiers the move check moved a binding
+# at (view_life_note_move, own_check.ritz).  When the fn's body is walked,
+# view_life_check_fn walks it again, flow-sensitively, with its own scope and
+# state.  Its errors wait with the move check's and are printed after them
+# (view_life_flush).
+
+import ritzlib.gvec
+import ritzlib.hash
+import ritzlib.hashmap
+import ritzlib.io
+import ritzlib.option
+import ritzlib.span
+import ritzlib.string
+import ritzlib.strview
+
+import ast
+import ast_expr_syntax   # arm_bind_count, arm_select_bind
+import ast_helpers       # param_is_self, enum_find_node
+import ast_query         # span_view_base, find_field_index, get_field_type
+import diag              # diag_span, diag_file_view, diag_inst_notes_into
+import sema
+import sema_type
+import view_type   # a type's view class, and what a view views
+
+# A node's facts (Sema.vl_facts), as bits: view_type's VL_TYPED .. VL_MAY, and
+const VL_MOVES: i64 = 16   # an identifier the move check moved its binding at
+const VL_THROUGH: i64 = 32 # a store's place, reached through a reference or a pointer
+# An argument or receiver lent to a view-returning call whose place can't hold
+# what the result views (vl_note_holds): it lends what its value borrows.
+const VL_CANT_HOLD: i64 = 64
+
+# How many times a loop body is walked at most, as ritz0 bounds it.
+const VL_LOOP_PASSES: i32 = 8
+# VlRoot.gone of a root that still lives.
+const VL_LIVE: i32 = -1
+
+# --- Lending to a call ----------------------------------------------------------------
+
+# `arg`, lent to a call whose result views `targets`: its place (`x` of
+# `@x`) can't hold one of them, so it lends nothing.
+fn vl_mark_hold(sm: *Sema, arg: *Expr, targets: @Vec<VlTy>)
+    var place: *Expr = arg
+    if vl_is_addr(arg) and arg.operand != null
+        place = arg.operand
+    var t: SemaTy
+    sema_expr_ty(sm, place, @t)
+    if not vl_can_hold(sm, vl_ty_of(@t), targets)
+        let key: i64 = arg as i64
+        sm.vl_facts.insert(key, sm.vl_facts.get(key).unwrap_or(0) | VL_CANT_HOLD)
+
+# Call or method call `e`: mark its arguments and receiver that can't hold
+# what its result views.  A variant's arguments are held whole: none.
+fn vl_note_holds(sm: *Sema, e: *Expr)
+    if e.kind == ExprKind.Call and vl_builds_variant(e)
+        return
+    let recv: *Expr = e.left
+    if e.kind == ExprKind.Method and recv != null and recv.kind == ExprKind.Ident
+        if not sema_is_local(sm, recv.ident) and enum_find_node(sm.pctx, recv.ident) != null
+            return
+    var t: SemaTy
+    sema_expr_ty(sm, e, @t)
+    var targets: Vec<VlTy> = vec_new<VlTy>()
+    var seen: Vec<StrView> = vec_new<StrView>()
+    if not vl_targets(sm, vl_ty_of(@t), @&targets, @&seen, 0)
+        return
+    if e.kind == ExprKind.Method and e.left != null
+        vl_mark_hold(sm, e.left, @targets)
+    var a: *Expr = e.args
+    while a != null
+        vl_mark_hold(sm, a, @targets)
+        a = a.next
+
+# --- Sema's notes ---------------------------------------------------------------
+
+# Sema's walk reached `e`, in its own scope: its class, and for a call or a
+# method call the fn it reaches.  The first visit wins, as sema_note_expr_ty's.
+pub fn view_life_note_expr(sm: *Sema, e: *Expr)
+    let key: i64 = e as i64
+    let had: i64 = sm.vl_facts.get(key).unwrap_or(0)
+    if (had & (VL_TYPED | VL_MAY)) != 0
+        return
+    sm.vl_facts.insert(key, vl_expr_class(sm, e) | had)
+    let k: ExprKind = e.kind
+    var f: *FnDef = null
+    match k
+        ExprKind.Call =>
+            f = sema_call_fn(sm, e)
+        ExprKind.Method =>
+            f = sema_method_call_fn(sm, e)
+        _ =>
+            return
+    if f != null
+        sm.vl_callee.insert(key, f as i64)
+    vl_note_holds(sm, e)
+
+# `let` / `var` `st` is bound: its type's class, the one written, else its
+# initialiser's.
+pub fn view_life_note_decl(sm: *Sema, st: *Stmt)
+    var class: i64 = VL_MAY
+    if st.var_declared_type != TypeKind.Void
+        var t: SemaTy
+        sema_name_ty(sm, st.var_name, @t)
+        class = vl_class(sm, @t)
+    else if st.var_init != null
+        class = vl_fact(sm, st.var_init) & (VL_TYPED | VL_REF | VL_VIEW | VL_MAY)
+    sm.vl_facts.insert(st as i64, class)
+
+# A step of `place` reads through a reference or a pointer.
+fn vl_reads_through(sm: *Sema, place: *Expr) -> bool
+    var p: *Expr = place
+    while p != null and p.left != null and vl_is_step(p)
+        if (vl_expr_class(sm, p.left) & VL_REF) != 0
+            return true
+        p = p.left
+    p != null and p.kind == ExprKind.Unary and p.op == OpKind.Deref
+
+# What an element of `t` is: an array's, or a Vec's, Span's or String's.
+fn vl_elem_class(sm: *Sema, t: @SemaTy) -> i64
+    var elem: SemaTy
+    if t.kind == TypeKind.Array
+        sema_arr_elem(t, @elem)
+    else
+        sema_buffer_ty(sm, t, @elem)
+    vl_class(sm, @elem)
+
+# Assignment `st` to a part of something (`h.f = v`, `a[i] = v`, `p.f = v`):
+# the class of the place it stores into, and VL_THROUGH when that place is
+# reached through a reference or a pointer.
+pub fn view_life_note_store(sm: *Sema, st: *Stmt)
+    let k: StmtKind = st.kind
+    var base: SemaTy
+    var field: SemaTy
+    var class: i64 = VL_MAY
+    var through: bool = false
+    match k
+        StmtKind.Assign =>
+            if st.assign_target.len > 0 or st.if_cond == null
+                return
+            class = vl_expr_class(sm, st.if_cond)
+            through = vl_reads_through(sm, st.if_cond)
+        StmtKind.IndexAssign =>
+            sema_name_ty(sm, st.assign_target, @base)
+            class = vl_elem_class(sm, @base)
+            through = (vl_class(sm, @base) & VL_REF) != 0
+        StmtKind.MemberAssign | StmtKind.MemberIndexAssign =>
+            sema_expr_ty(sm, st.if_cond, @base)
+            through = vl_reads_through(sm, st.if_cond) or (vl_class(sm, @base) & VL_REF) != 0
+            sema_field_ty(sm, @base, st.assign_target, @field)
+            class = vl_class(sm, @field)
+        StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
+            sema_name_ty(sm, st.var_name, @base)
+            through = (vl_class(sm, @base) & VL_REF) != 0
+            sema_field_ty(sm, @base, st.assign_target, @field)
+            class = vl_class(sm, @field)
+        _ =>
+            return
+    match k
+        StmtKind.MemberIndexAssign | StmtKind.LocalFieldIndexAssign =>
+            through = through or (class & VL_REF) != 0
+            class = vl_elem_class(sm, @field)
+        _ => pass
+    if through
+        class = class | VL_THROUGH
+    sm.vl_facts.insert(st as i64, class)
+
+# The move check moved the binding identifier `e` names, there.
+pub fn view_life_note_move(sm: *Sema, e: *Expr)
+    let key: i64 = e as i64
+    sm.vl_facts.insert(key, sm.vl_facts.get(key).unwrap_or(0) | VL_MOVES)
+
+# What the notes say of the node at `key`: one Sema didn't type may hold a
+# view.
+fn vl_fact_at(sm: *Sema, key: i64) -> i64
+    let f: i64 = sm.vl_facts.get(key).unwrap_or(0)
+    if (f & (VL_TYPED | VL_MAY)) == 0
+        return f | VL_MAY
+    f
+
+fn vl_fact(sm: *Sema, e: *Expr) -> i64
+    vl_fact_at(sm, e as i64)
+
+fn vl_callee(sm: *Sema, e: *Expr) -> *FnDef
+    sm.vl_callee.get(e as i64).unwrap_or(0) as *FnDef
+
+# A param that borrows its argument: `@T`, `@&T`, `*T` or `name:& T`.
+fn vl_param_lends(p: *Param) -> bool
+    if p.is_borrow or p.is_self_borrow
+        return true
+    let k: TypeKind = p.param_type
+    k == TypeKind.Ref or k == TypeKind.MutRef or k == TypeKind.Ptr or k == TypeKind.PtrPtr
+
+# `Some(x)`, `Ok(x)`, `Err(x)`: the value holds what it is given.
+fn vl_builds_variant(e: *Expr) -> bool
+    e.func_name.eq("Some") or e.func_name.eq("Ok") or e.func_name.eq("Err")
+
+# --- Places and positions -------------------------------------------------------------
+
+# Where `e` starts: its leftmost operand's position.
+fn vl_start(e: *Expr) -> SrcSpan
+    var r: *Expr = e
+    while r.left != null
+        let k: ExprKind = r.kind
+        let step: bool = k == ExprKind.Member or k == ExprKind.Index or k == ExprKind.Method
+        let operand: bool = k == ExprKind.Binary or k == ExprKind.Cast or k == ExprKind.Try
+        if not step and not operand and k != ExprKind.Range
+            break
+        r = r.left
+    r.span
+
+fn vl_stmt_at(st: *Stmt) -> SrcSpan
+    if st.kind == StmtKind.Expr and st.expr != null
+        return vl_start(st.expr)
+    st.span
+
+# Where a block's last statement starts: where its bindings are dropped.
+fn vl_last_at(first: *Stmt) -> SrcSpan
+    if first == null
+        return diag_span(0, 0)
+    var st: *Stmt = first
+    while st.next != null
+        st = st.next
+    vl_stmt_at(st)
+
+# Where an arm's value, else its last statement, starts.
+fn vl_arm_last_at(arm: *MatchArm) -> SrcSpan
+    if arm.body != null and not arm.is_pass
+        return vl_start(arm.body)
+    if arm.body_stmts != null
+        return vl_last_at(arm.body_stmts)
+    if arm.is_pass
+        return arm.pass_span
+    arm.head_span
+
+# A field or index step of a place.
+fn vl_is_step(e: *Expr) -> bool
+    e.kind == ExprKind.Member or e.kind == ExprKind.Index
+
+# The base of a place, below its field and index steps.
+fn vl_place_root(place: *Expr) -> *Expr
+    var p: *Expr = place
+    while p != null and p.left != null and vl_is_step(p)
+        p = p.left
+    p
+
+# --- The walk's state ---------------------------------------------------------------
+
+# How a root went.
+enum VlHow
+    ArmEnd       # its match arm ended
+    BlockEnd     # its block ended
+    LoopEnd      # its loop body ended
+    Moved
+    Reassigned
+
+struct VlGone
+    how: VlHow
+    at: SrcSpan
+    scrutinee: StrView   # the match its root was bound by value from; empty if none
+    # A move still in flight: where the value lands decides (settle, reroot),
+    # so the root isn't gone yet.
+    pending: bool
+
+# A binding the walk has met.
+struct VlBind
+    name: StrView
+    class: i64           # its type's VL_* bits
+    scrutinee: StrView   # a match payload bound by value: the scrutinee to name
+    lent: bool           # a payload of `match @x`, or one reached through a reference
+
+# A value borrows `root` (a VlBind index), which went at `gone` (a VlGone
+# index), or VL_LIVE.
+struct VlRoot
+    root: i32
+    gone: i32
+
+# The binding `bind` borrows `root`.
+struct VlEntry
+    bind: i32
+    root: i32
+    gone: i32
+
+# What every binding borrows at a point of the walk.  Not live on a path that
+# has left (`return`, `break`, `continue`): it joins nothing.
+struct VlState
+    live: bool
+    entries: Vec<VlEntry>
+
+# A `break` or `continue` out of the loop walked at `depth`, and its state.
+struct VlExit
+    depth: i32
+    is_break: bool
+    state: VlState
+
+# An error said: one per binding and way its root went.
+struct VlReport
+    decl: i64
+    gone: i32
+
+fn vl_none() -> Vec<VlRoot>
+    vec_new<VlRoot>()
+
+fn vl_dead() -> VlState
+    VlState { live: false, entries: vec_new<VlEntry>() }
+
+fn vl_has_entry(v: @Vec<VlEntry>, e: VlEntry) -> bool
+    for i in 0..v.len()
+        let x: VlEntry = v.get(i)
+        if x.bind == e.bind and x.root == e.root and x.gone == e.gone
+            return true
+    false
+
+fn vl_has_root(v: @Vec<VlRoot>, r: VlRoot) -> bool
+    for i in 0..v.len()
+        let x: VlRoot = v.get(i)
+        if x.root == r.root and x.gone == r.gone
+            return true
+    false
+
+fn vl_has_index(v: @Vec<i32>, n: i32) -> bool
+    for i in 0..v.len()
+        if v.get(i) == n
+            return true
+    false
+
+# `into` and what `from` adds to it.
+fn vl_union(into: @&Vec<VlRoot>, from: @Vec<VlRoot>)
+    for i in 0..from.len()
+        let r: VlRoot = from.get(i)
+        var found: bool = false
+        for j in 0..into.len()
+            let x: VlRoot = into.get(j)
+            if x.root == r.root and x.gone == r.gone
+                found = true
+        if not found
+            into.push(r)
+
+# `root` went at `gone`: so did every borrow of it in `roots`.
+fn vl_kill_roots(roots: @&Vec<VlRoot>, root: i32, gone: i32)
+    var killed: Vec<VlRoot> = vl_none()
+    for i in 0..roots.len()
+        var r: VlRoot = roots.get(i)
+        if r.root == root and r.gone == VL_LIVE
+            r.gone = gone
+        if not vl_has_root(@killed, r)
+            killed.push(r)
+    roots.clear()
+    for i in 0..killed.len()
+        roots.push(killed.get(i))
+
+impl VlState
+    fn copy(self: @VlState) -> VlState
+        VlState { live: self.live, entries: self.entries.clone() }
+
+    fn add(self: @&VlState, e: VlEntry)
+        if not vl_has_entry(@self.entries, e)
+            self.entries.push(e)
+
+    # This state and what `other`'s path adds: where the two paths meet.
+    fn join(self: @&VlState, other: @VlState)
+        if not other.live
+            return
+        if not self.live
+            self.live = true
+            self.entries.clear()
+        for i in 0..other.entries.len()
+            self.add(other.entries.get(i))
+
+    fn same(self: @VlState, other: @VlState) -> bool
+        if self.live != other.live or self.entries.len() != other.entries.len()
+            return false
+        for i in 0..other.entries.len()
+            if not vl_has_entry(@self.entries, other.entries.get(i))
+                return false
+        true
+
+    fn roots_of(self: @VlState, bind: i32) -> Vec<VlRoot>
+        var out: Vec<VlRoot> = vl_none()
+        for i in 0..self.entries.len()
+            let x: VlEntry = self.entries.get(i)
+            if x.bind == bind
+                out.push(VlRoot { root: x.root, gone: x.gone })
+        out
+
+    fn add_roots(self: @&VlState, bind: i32, roots: @Vec<VlRoot>)
+        if not self.live
+            return
+        for i in 0..roots.len()
+            let r: VlRoot = roots.get(i)
+            self.add(VlEntry { bind: bind, root: r.root, gone: r.gone })
+
+    # `bind` is gone, or is about to borrow something else.
+    fn forget(self: @&VlState, bind: i32)
+        var kept: Vec<VlEntry> = vec_new<VlEntry>()
+        for i in 0..self.entries.len()
+            let x: VlEntry = self.entries.get(i)
+            if x.bind != bind
+                kept.push(x)
+        self.entries = kept
+
+    # `root` went at `gone`: so did every borrow of it.
+    fn kill(self: @&VlState, root: i32, gone: i32)
+        var kept: Vec<VlEntry> = vec_new<VlEntry>()
+        for i in 0..self.entries.len()
+            var x: VlEntry = self.entries.get(i)
+            if x.root == root and x.gone == VL_LIVE
+                x.gone = gone
+            if not vl_has_entry(@kept, x)
+                kept.push(x)
+        self.entries = kept
+
+    # The roots `moved` live on in `owner` now: so does every borrow of them.
+    fn reroot(self: @&VlState, moved: @Vec<i32>, owner: i32)
+        var kept: Vec<VlEntry> = vec_new<VlEntry>()
+        for i in 0..self.entries.len()
+            var x: VlEntry = self.entries.get(i)
+            if x.gone == VL_LIVE and vl_has_index(moved, x.root)
+                x.root = owner
+            if not vl_has_entry(@kept, x)
+                kept.push(x)
+        self.entries = kept
+
+# --- The walk -------------------------------------------------------------------------
+
+# One fn body's walk: its scope (indexes into binds, innermost last, with
+# where each open block began), the state, and the exits of the loops it is in.
+struct ViewLife
+    sm: *Sema
+    binds: Vec<VlBind>
+    visible: Vec<i32>
+    marks: Vec<i64>
+    gones: Vec<VlGone>
+    state: VlState
+    exits: Vec<VlExit>
+    depth: i32
+    reported: Vec<VlReport>
+
+impl ViewLife
+    # The innermost binding in scope named `name`.
+    fn lookup(self: @ViewLife, name: StrView) -> Option<i32>
+        var i: i64 = self.visible.len()
+        while i > 0
+            i -= 1
+            let b: i32 = self.visible.get(i)
+            let vb: VlBind = self.binds.get(b as i64)
+            if vb.name.eq(name)
+                return Some(b)
+        None
+
+    fn define(self: @&ViewLife, vb: VlBind, roots: @Vec<VlRoot>) -> i32
+        let b: i32 = self.binds.len() as i32
+        self.binds.push(vb)
+        self.visible.push(b)
+        self.state.add_roots(b, roots)
+        b
+
+    fn define_named(self: @&ViewLife, name: StrView, class: i64, roots: @Vec<VlRoot>)
+        if name.len > 0
+            self.define(VlBind { name: name, class: class, scrutinee: "", lent: false }, roots)
+
+    fn define_bare(self: @&ViewLife, name: StrView, class: i64) -> i32
+        let none: Vec<VlRoot> = vl_none()
+        self.define(VlBind { name: name, class: class, scrutinee: "", lent: false }, @none)
+
+    fn gone(self: @&ViewLife, how: VlHow, at: SrcSpan, scrutinee: StrView, pending: bool) -> i32
+        for i in 0..self.gones.len()
+            let g: VlGone = self.gones.get(i)
+            let here: bool = g.at.line == at.line and g.at.col == at.col
+            if g.how == how and here and g.scrutinee.eq(scrutinee) and g.pending == pending
+                return i as i32
+        self.gones.push(VlGone { how: how, at: at, scrutinee: scrutinee, pending: pending })
+        (self.gones.len() - 1) as i32
+
+    fn pending(self: @ViewLife, gone: i32) -> bool
+        gone != VL_LIVE and self.gones.get(gone as i64).pending
+
+    # The innermost exit left is from the loop being walked.
+    fn exit_here(self: @&ViewLife) -> bool
+        let n: i64 = self.exits.len()
+        n > 0 and self.exits.get_ptr(n - 1).depth == self.depth
+
+    fn open(self: @&ViewLife)
+        self.marks.push(self.visible.len())
+
+    # Close the innermost block, whose last line starts at `at`: its bindings
+    # are dropped, for every borrow of them, `tail` (its value) included, but
+    # for one moved out as that value.
+    fn close(self: @&ViewLife, at: SrcSpan, how: VlHow, tail: @&Vec<VlRoot>)
+        let mark: i64 = self.marks.pop()
+        for i in mark..self.visible.len()
+            let b: i32 = self.visible.get(i)
+            var moved_out: bool = false
+            for j in 0..tail.len()
+                let r: VlRoot = tail.get(j)
+                if r.root == b and self.pending(r.gone)
+                    moved_out = true
+            if not moved_out
+                let vb: VlBind = self.binds.get(b as i64)
+                let g: i32 = self.gone(how, at, vb.scrutinee, false)
+                self.state.kill(b, g)
+                vl_kill_roots(tail, b, g)
+                self.state.forget(b)
+        self.visible.truncate(mark)
+
+    # A value that leaves the fn's locals (a call's argument, a statement's
+    # value): a root moved in it is gone for every view of it.  The rest.
+    fn settle(self: @&ViewLife, roots: Vec<VlRoot>) -> Vec<VlRoot>
+        var kept: Vec<VlRoot> = vl_none()
+        for i in 0..roots.len()
+            let r: VlRoot = roots.get(i)
+            if self.pending(r.gone)
+                let moved: VlGone = self.gones.get(r.gone as i64)
+                let g: i32 = self.gone(moved.how, moved.at, "", false)
+                self.state.kill(r.root, g)
+            else
+                kept.push(r)
+        kept
+
+    # A value stored in the local `owner`: a root moved in it lives as long as
+    # `owner` does now, and so do the views of it (the heap a String or a Vec
+    # owns moves with it).  The value's roots, so rewritten.
+    fn reroot(self: @&ViewLife, roots: Vec<VlRoot>, owner: i32) -> Vec<VlRoot>
+        var moved: Vec<i32> = vec_new<i32>()
+        var kept: Vec<VlRoot> = vl_none()
+        for i in 0..roots.len()
+            let r: VlRoot = roots.get(i)
+            if self.pending(r.gone)
+                moved.push(r.root)
+            else
+                kept.push(r)
+        if moved.len() == 0
+            return kept
+        if self.state.live
+            self.state.reroot(@moved, owner)
+        var out: Vec<VlRoot> = vl_none()
+        for i in 0..kept.len()
+            var r: VlRoot = kept.get(i)
+            if r.gone == VL_LIVE and vl_has_index(@moved, r.root)
+                r.root = owner
+            if not vl_has_root(@out, r)
+                out.push(r)
+        out
+
+    # A read of `b` at `at`: an error if it borrows from a root gone on any path.
+    fn read(self: @&ViewLife, b: i32, at: *Expr)
+        if not self.state.live
+            return
+        for i in 0..self.state.entries.len()
+            let x: VlEntry = self.state.entries.get(i)
+            if x.bind == b and x.gone != VL_LIVE and not self.pending(x.gone)
+                self.report(b, x.root, x.gone, at)
+                return
+
+    fn report(self: @&ViewLife, b: i32, root: i32, gone: i32, at: *Expr)
+        let vb: VlBind = self.binds.get(b as i64)
+        let decl: i64 = vb.name.ptr as i64
+        for i in 0..self.reported.len()
+            let r: VlReport = self.reported.get(i)
+            if r.decl == decl and r.gone == gone
+                return
+        self.reported.push(VlReport { decl: decl, gone: gone })
+        let root_name: StrView = self.binds.get(root as i64).name
+        vl_say(self.sm, at.span, vb.name, root_name, self.gones.get(gone as i64))
+
+    # --- statements ---
+
+    fn stmts(self: @&ViewLife, first: *Stmt)
+        var st: *Stmt = first
+        while st != null
+            self.stmt(st)
+            st = st.next
+
+    # A block's statements, in the current scope: its last line's value when
+    # that is an expression, as ritz0's Block.expr.
+    fn stmts_tail(self: @&ViewLife, first: *Stmt) -> Vec<VlRoot>
+        var st: *Stmt = first
+        while st != null
+            if st.next == null and st.kind == StmtKind.Expr
+                return self.expr(st.expr)
+            self.stmt(st)
+            st = st.next
+        vl_none()
+
+    # A block in its own scope: its value.
+    fn block(self: @&ViewLife, first: *Stmt) -> Vec<VlRoot>
+        self.open()
+        var tail: Vec<VlRoot> = self.stmts_tail(first)
+        self.close(vl_last_at(first), VlHow.BlockEnd, @&tail)
+        tail
+
+    fn stmt(self: @&ViewLife, st: *Stmt)
+        let k: StmtKind = st.kind
+        match k
+            StmtKind.VarDecl =>
+                let init: Vec<VlRoot> = self.expr(st.var_init)
+                let class: i64 = vl_fact_at(self.sm, st as i64)
+                let b: i32 = self.define_bare(st.var_name, class)
+                let held: Vec<VlRoot> = self.reroot(init, b)
+                if (class & VL_MAY) != 0
+                    self.state.add_roots(b, @held)
+            StmtKind.TupleDecl =>
+                let value: Vec<VlRoot> = self.expr(st.var_init)
+                let tuple: Vec<VlRoot> = self.settle(value)
+                self.define_named(st.var_name, VL_MAY, @tuple)
+                self.define_named(st.assign_target, VL_MAY, @tuple)
+                var tn: *TupleName = st.tuple_more
+                while tn != null
+                    self.define_named(tn.name, VL_MAY, @tuple)
+                    tn = tn.next
+            StmtKind.Expr =>
+                self.walk_settled(st.expr)
+            StmtKind.Assert =>
+                self.walk_settled(st.if_cond)
+            StmtKind.Return =>
+                self.walk_settled(st.return_value)
+                self.state = vl_dead()
+            StmtKind.If =>
+                self.walk_settled(st.if_cond)
+                let before: VlState = self.state.copy()
+                var value: Vec<VlRoot> = self.block(st.if_then)
+                var joined: VlState = self.state.copy()
+                self.state = before
+                if st.if_else != null
+                    let other: Vec<VlRoot> = self.block(st.if_else)
+                    vl_union(@&value, @other)
+                joined.join(@self.state)
+                self.state = joined
+                self.settle(value)
+            StmtKind.While =>
+                self.walk_loop(st.while_body, st.while_cond, true, "", vl_none())
+            StmtKind.Loop =>
+                # `loop` is ritz0's `while true`: its head is one way out.
+                self.walk_loop(st.while_body, null, true, "", vl_none())
+            StmtKind.For =>
+                if st.for_end != null
+                    self.walk_settled(st.for_start)
+                    self.walk_settled(st.for_end)
+                    self.walk_loop(st.for_body, null, false, st.for_var, vl_none())
+                else
+                    let iter: Vec<VlRoot> = self.expr(st.for_start)
+                    let each: Vec<VlRoot> = self.settle(iter)
+                    self.walk_loop(st.for_body, null, false, st.for_var, each)
+            StmtKind.Break =>
+                self.leave(true)
+            StmtKind.Continue =>
+                self.leave(false)
+            StmtKind.Match =>
+                let value: Vec<VlRoot> = self.walk_match(st.if_cond, st.if_then as *MatchArm)
+                self.settle(value)
+            # `defer`, `unsafe` and `asm` bodies are not checked, as ritz0's.
+            StmtKind.Defer | StmtKind.Unsafe | StmtKind.Asm | StmtKind.Stripped | StmtKind.Unset =>
+                pass
+            _ =>
+                self.assign(st)
+
+    # `e`, whose value goes nowhere.
+    fn walk_settled(self: @&ViewLife, e: *Expr)
+        let value: Vec<VlRoot> = self.expr(e)
+        self.settle(value)
+
+    fn leave(self: @&ViewLife, is_break: bool)
+        if self.depth > 0 and self.state.live
+            let left: VlState = self.state.copy()
+            self.exits.push(VlExit { depth: self.depth, is_break: is_break, state: left })
+        self.state = vl_dead()
+
+    # An assignment: a whole binding's replaces what it borrows (and what
+    # borrowed it is gone); a part's adds to its root's.
+    fn assign(self: @&ViewLife, st: *Stmt)
+        let k: StmtKind = st.kind
+        let value: Vec<VlRoot> = self.expr(st.assign_value)
+        if k == StmtKind.Assign and st.assign_target.len > 0
+            let whole: i32 = match self.lookup(st.assign_target)
+                Some(found) => found
+                None =>
+                    self.settle(value)
+                    return
+            let g: i32 = self.gone(VlHow.Reassigned, st.span, "", false)
+            self.state.kill(whole, g)
+            let held: Vec<VlRoot> = self.reroot(value, whole)
+            self.state.forget(whole)
+            if (self.binds.get(whole as i64).class & VL_MAY) != 0
+                self.state.add_roots(whole, @held)
+            return
+        var name: StrView = ""
+        match k
+            StmtKind.Assign | StmtKind.MemberAssign | StmtKind.MemberIndexAssign =>
+                if k == StmtKind.MemberIndexAssign
+                    self.walk_settled(st.while_cond)
+                self.walk_place(st.if_cond)
+                let base: *Expr = vl_place_root(st.if_cond)
+                if base != null and base.kind == ExprKind.Ident
+                    name = base.ident
+            StmtKind.IndexAssign =>
+                self.walk_settled(st.while_cond)
+                name = st.assign_target
+            StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
+                if k == StmtKind.LocalFieldIndexAssign
+                    self.walk_settled(st.while_cond)
+                name = st.var_name
+            _ => pass
+        let store: i64 = vl_fact_at(self.sm, st as i64)
+        let b: i32 = match self.lookup(name)
+            Some(found) => found
+            None =>
+                self.settle(value)
+                return
+        if (store & VL_THROUGH) != 0
+            self.settle(value)
+            return
+        let owner: VlBind = self.binds.get(b as i64)
+        if owner.lent or (owner.class & VL_REF) != 0
+            self.settle(value)
+            return
+        let held: Vec<VlRoot> = self.reroot(value, b)
+        if (store & VL_MAY) != 0
+            self.state.add_roots(b, @held)
+
+    # The reads in a store's target, `a[i].f`: its indexes, and the base when
+    # it is reached through something other than a local.
+    fn walk_place(self: @&ViewLife, target: *Expr)
+        var t: *Expr = target
+        while t != null and t.left != null and vl_is_step(t)
+            if t.kind == ExprKind.Index
+                self.expr(t.right)
+            t = t.left
+        if t != null and t.kind != ExprKind.Ident
+            self.expr(t)
+
+    # A loop: its body runs until the state at its head stops growing.
+    fn walk_loop(self: @&ViewLife, body: *Stmt, cond: *Expr, has_cond: bool, var_name: StrView,
+                 var_roots: Vec<VlRoot>)
+        self.depth += 1
+        var head: VlState = self.state.copy()
+        var out: VlState = vl_dead()
+        for _ in 0..VL_LOOP_PASSES
+            self.state = head.copy()
+            self.expr(cond)
+            out = if has_cond then self.state.copy() else vl_dead()
+            self.open()
+            self.define_named(var_name, VL_MAY, @var_roots)
+            self.stmts_tail(body)
+            var none: Vec<VlRoot> = vl_none()
+            self.close(vl_last_at(body), VlHow.LoopEnd, @&none)
+            var next: VlState = head.copy()
+            next.join(@self.state)
+            while self.exit_here()
+                let exit: VlExit = self.exits.pop()
+                if exit.is_break
+                    out.join(@exit.state)
+                else
+                    next.join(@exit.state)
+            if next.same(@head)
+                break
+            head = next
+        self.depth -= 1
+        head.join(@out)
+        self.state = head
+
+    # --- expressions ---
+
+    # Walk `e`, reporting reads of dangling views: what its value borrows.
+    fn expr(self: @&ViewLife, e: *Expr) -> Vec<VlRoot>
+        if e == null
+            return vl_none()
+        let k: ExprKind = e.kind
+        match k
+            ExprKind.Ident =>
+                return self.ident(e)
+            ExprKind.Unary =>
+                if vl_is_addr(e)
+                    return self.lent(e.operand)
+                let operand: Vec<VlRoot> = self.expr(e.operand)
+                if e.op == OpKind.Deref
+                    return operand
+                self.settle(operand)
+            ExprKind.Call =>
+                return self.call(e)
+            ExprKind.Method =>
+                return self.method(e)
+            ExprKind.Member =>
+                let base: Vec<VlRoot> = self.expr(e.left)
+                if (vl_fact(self.sm, e) & VL_MAY) != 0
+                    return base
+            ExprKind.Index =>
+                if span_view_base(e) != null
+                    self.walk_settled(e.right)
+                    return self.slice(e.left)
+                let indexed: Vec<VlRoot> = self.expr(e.left)
+                self.walk_settled(e.right)
+                return indexed
+            ExprKind.StructLit =>
+                let fields: Vec<VlRoot> = self.fields(e)
+                let viewed: *Expr = span_view_base(e)
+                if viewed != null
+                    return self.slice(viewed)
+                return fields
+            ExprKind.ArrayLit =>
+                var elems: Vec<VlRoot> = vl_none()
+                var a: *Expr = e.args
+                while a != null
+                    let one: Vec<VlRoot> = self.expr(a)
+                    vl_union(@&elems, @one)
+                    a = a.next
+                return elems
+            ExprKind.Try =>
+                return self.expr(e.left)
+            ExprKind.ArrayFill =>
+                self.walk_settled(e.left)
+            ExprKind.Cast =>
+                let cast: Vec<VlRoot> = self.expr(e.left)
+                if e.type_kind != TypeKind.Ptr and e.type_kind != TypeKind.PtrPtr
+                    return cast
+            ExprKind.Binary | ExprKind.Range =>
+                self.walk_settled(e.left)
+                self.walk_settled(e.right)
+            ExprKind.If =>
+                self.walk_settled(e.left)
+                let arms: *MatchArm = e.args as *MatchArm
+                return self.walk_arms(arms, vl_none(), VlHow.BlockEnd, "", false, false)
+            ExprKind.Match =>
+                return self.walk_match(e.left, e.args as *MatchArm)
+            ExprKind.StringLit =>
+                var ip: *InterpParse = e.interp
+                while ip != null
+                    self.walk_settled(ip.expr)
+                    ip = ip.next
+            ExprKind.Await =>
+                self.walk_settled(e.operand)
+            _ => pass
+        vl_none()
+
+    # A read of a binding: what it borrows, and itself as a move in flight
+    # when the move check moved it here.
+    fn ident(self: @&ViewLife, e: *Expr) -> Vec<VlRoot>
+        let b: i32 = match self.lookup(e.ident)
+            Some(found) => found
+            None => return vl_none()
+        self.read(b, e)
+        var roots: Vec<VlRoot> = self.state.roots_of(b)
+        if (vl_fact(self.sm, e) & VL_MOVES) != 0
+            let g: i32 = self.gone(VlHow.Moved, e.span, "", true)
+            let moving: VlRoot = VlRoot { root: b, gone: g }
+            if not vl_has_root(@roots, moving)
+                roots.push(moving)
+        roots
+
+    fn fields(self: @&ViewLife, e: *Expr) -> Vec<VlRoot>
+        var out: Vec<VlRoot> = vl_none()
+        var fi: *FieldInit = e.args as *FieldInit
+        while fi != null
+            let one: Vec<VlRoot> = self.expr(fi.value)
+            vl_union(@&out, @one)
+            fi = fi.next
+        out
+
+    # What `@place` borrows: its root local, or what a reference root refers to.
+    fn lent(self: @&ViewLife, place: *Expr) -> Vec<VlRoot>
+        var roots: Vec<VlRoot> = self.expr(place)
+        let base: *Expr = vl_place_root(place)
+        if base == null or base.kind != ExprKind.Ident
+            return roots
+        let b: i32 = match self.lookup(base.ident)
+            Some(found) => found
+            None => return roots
+        let vb: VlBind = self.binds.get(b as i64)
+        var class: i64 = vb.class
+        if (class & VL_TYPED) == 0
+            class = vl_fact(self.sm, base)
+        if vb.lent or (class & (VL_REF | VL_VIEW)) != 0 or self.through_pointer(place)
+            return roots
+        let own: VlRoot = VlRoot { root: b, gone: VL_LIVE }
+        if not vl_has_root(@roots, own)
+            roots.push(own)
+        roots
+
+    # A step of `place` reads through a reference or a pointer.
+    fn through_pointer(self: @ViewLife, place: *Expr) -> bool
+        var p: *Expr = place
+        while p != null and p.left != null and vl_is_step(p)
+            if (vl_fact(self.sm, p.left) & VL_REF) != 0
+                return true
+            p = p.left
+        p != null and p.kind == ExprKind.Unary and p.op == OpKind.Deref
+
+    # A slice of `base`, whose bounds were walked: a view's slice views what it
+    # does, any other's views the base.
+    fn slice(self: @&ViewLife, base: *Expr) -> Vec<VlRoot>
+        if (vl_fact(self.sm, base) & VL_VIEW) != 0
+            let viewed: Vec<VlRoot> = self.expr(base)
+            return self.settle(viewed)
+        self.lent(base)
+
+    fn lent_payload(self: @ViewLife, e: *Expr) -> bool
+        if e == null or e.kind != ExprKind.Ident
+            return false
+        match self.lookup(e.ident)
+            Some(b) => self.binds.get(b as i64).lent
+            None => false
+
+    # A call's arguments: what they lend a view-returning result.  `keeps`:
+    # the result holds the arguments themselves (a variant), so their moves
+    # land with it.
+    fn args(self: @&ViewLife, first: *Expr, params: *Param, result: i64, keeps: bool) -> Vec<VlRoot>
+        var out: Vec<VlRoot> = vl_none()
+        var a: *Expr = first
+        var p: *Param = params
+        while a != null
+            let got: Vec<VlRoot> = self.arg(a, p)
+            if keeps
+                vl_union(@&out, @got)
+            else
+                let settled: Vec<VlRoot> = self.settle(got)
+                vl_union(@&out, @settled)
+            a = a.next
+            if p != null
+                p = p.next
+        if not keeps and (result & VL_MAY) == 0
+            return vl_none()
+        out
+
+    # What argument `a` (to param `p`, or null) can lend a view-returning
+    # call: a place lent as `@place` or to a `:&` param, if that place can
+    # hold what the result views, else what the argument's value borrows.
+    fn arg(self: @&ViewLife, a: *Expr, p: *Param) -> Vec<VlRoot>
+        var place: *Expr = null
+        if vl_is_addr(a)
+            place = a.operand
+        else if p != null and p.is_borrow and (vl_fact(self.sm, a) & VL_REF) == 0
+            place = a
+        if place == null
+            return self.expr(a)
+        if (vl_fact(self.sm, a) & VL_CANT_HOLD) == 0
+            return self.lent(place)
+        self.expr(place)
+
+    fn call(self: @&ViewLife, e: *Expr) -> Vec<VlRoot>
+        if e.func_name.eq("sizeof")
+            return vl_none()
+        match self.lookup(e.func_name)
+            Some(b) => self.read(b, e)
+            None => pass
+        let f: *FnDef = vl_callee(self.sm, e)
+        var params: *Param = null
+        if f != null
+            params = f.params
+        self.args(e.args, params, vl_fact(self.sm, e), vl_builds_variant(e))
+
+    fn method(self: @&ViewLife, e: *Expr) -> Vec<VlRoot>
+        let result: i64 = vl_fact(self.sm, e)
+        let recv: *Expr = e.left
+        let f: *FnDef = vl_callee(self.sm, e)
+        let has_self: bool = f != null and param_is_self(f.params)
+        if recv != null and recv.kind == ExprKind.Ident and self.lookup(recv.ident).is_none()
+            # `Type.f(..)`, a variant or a global's method: each is an argument.
+            var statics: *Param = null
+            if f != null and not has_self
+                statics = f.params
+            let variant: bool = enum_find_node(self.sm.pctx, recv.ident) != null
+            return self.args(e.args, statics, result, variant)
+        let lends: bool = has_self and vl_param_lends(f.params)
+        let rc: i64 = vl_fact(self.sm, recv)
+        var got: Vec<VlRoot> = vl_none()
+        if (rc & (VL_REF | VL_VIEW | VL_CANT_HOLD)) != 0 or not lends or self.lent_payload(recv)
+            let read: Vec<VlRoot> = self.expr(recv)
+            got = self.settle(read)
+        else
+            got = self.lent(recv)
+        if (result & VL_MAY) == 0
+            got.clear()
+        var rest: *Param = null
+        if has_self
+            rest = f.params.next
+        let more: Vec<VlRoot> = self.args(e.args, rest, result, false)
+        vl_union(@&got, @more)
+        got
+
+    fn walk_match(self: @&ViewLife, scrut: *Expr, arms: *MatchArm) -> Vec<VlRoot>
+        let read: Vec<VlRoot> = self.expr(scrut)
+        let scrut_roots: Vec<VlRoot> = self.settle(read)
+        var lent: bool = false
+        var hint: StrView = ""
+        if scrut != null
+            # A payload bound by value is the arm's own: name the scrutinee in
+            # the hint.  One reached through a reference is lent, as `match
+            # @x`'s is.
+            lent = (vl_fact(self.sm, scrut) & VL_REF) != 0 or self.through_pointer(scrut)
+            if self.lent_payload(vl_place_root(scrut)) or vl_is_addr(scrut)
+                lent = true
+            if scrut.kind == ExprKind.Ident and not lent
+                hint = scrut.ident
+        self.walk_arms(arms, scrut_roots, VlHow.ArmEnd, hint, lent, true)
+
+    # Each arm from the state before them, joined after: what their values
+    # borrow.  `binds`: a match's arms bind its payloads, an if's don't.
+    fn walk_arms(self: @&ViewLife, first: *MatchArm, scrut: Vec<VlRoot>, how: VlHow, hint: StrView,
+                 lent: bool, binds: bool) -> Vec<VlRoot>
+        var value: Vec<VlRoot> = vl_none()
+        if first == null
+            return value
+        let before: VlState = self.state.copy()
+        var after: VlState = vl_dead()
+        var arm: *MatchArm = first
+        while arm != null
+            self.state = before.copy()
+            self.open()
+            if binds
+                self.bind_arm(arm, @scrut, hint, lent)
+            self.stmts(arm.body_stmts)
+            var tail: Vec<VlRoot> = vl_none()
+            if arm.body != null and not arm.is_pass
+                tail = self.expr(arm.body)
+            self.close(vl_arm_last_at(arm), how, @&tail)
+            vl_union(@&value, @tail)
+            after.join(@self.state)
+            arm = arm.next
+        self.state = after
+        value
+
+    fn bind_arm(self: @&ViewLife, arm: *MatchArm, scrut: @Vec<VlRoot>, hint: StrView, lent: bool)
+        if arm.pattern_kind == PAT_VARIANT
+            for k in 0..arm_bind_count(arm)
+                arm_select_bind(arm, k)
+                if arm.pattern_inner_kind == PAT_IDENT
+                    self.bind_payload(arm.pattern_inner_name, scrut, hint, lent)
+            arm_select_bind(arm, 0)
+        else if arm.pattern_kind == PAT_IDENT and arm.qualifier.len == 0
+            self.bind_payload(arm.pattern_name, scrut, hint, lent)
+
+    fn bind_payload(self: @&ViewLife, name: StrView, scrut: @Vec<VlRoot>, hint: StrView, lent: bool)
+        self.define(VlBind { name: name, class: VL_MAY, scrutinee: hint, lent: lent }, scrut)
+
+# --- Errors ---------------------------------------------------------------------------
+
+# The errors, held until the module's walk is done (view_life_flush).  A
+# String has Drop, which a module-level value never runs: it lives behind a
+# pointer, made once and kept for the compile, as own_check's does.
+var g_vl_out: *String = null
+var g_vl_errors: i64 = 0
+
+fn vl_out() -> *String
+    if g_vl_out == null
+        g_vl_out = heap string_new()
+    g_vl_out
+
+fn vl_put_at(out: *String, file: StrView, at: SrcSpan)
+    out.push_str(file)
+    out.push(':')
+    out.push_i64(at.line as i64)
+    out.push(':')
+    out.push_i64(at.col as i64)
+
+# ref_rules.view_outlives's words: `view` read at `at` borrows from `root`,
+# which went as `g` says.
+fn vl_say(sm: *Sema, at: SrcSpan, view: StrView, root: StrView, g: VlGone)
+    let out: *String = vl_out()
+    let file: StrView = diag_file_view(sema_file(sm))
+    vl_put_at(out, file, at)
+    out.push_str(": error: `")
+    out.push_str(view)
+    out.push_str("` borrows from `")
+    out.push_str(root)
+    out.push_str("`, which is ")
+    match g.how
+        VlHow.Moved =>
+            out.push_str("moved at ")
+            vl_put_at(out, file, g.at)
+        VlHow.Reassigned =>
+            out.push_str("reassigned at ")
+            vl_put_at(out, file, g.at)
+        VlHow.ArmEnd =>
+            out.push_str("dropped at ")
+            vl_put_at(out, file, g.at)
+            out.push_str(" (end of match arm)")
+        VlHow.BlockEnd =>
+            out.push_str("dropped at ")
+            vl_put_at(out, file, g.at)
+            out.push_str(" (end of block)")
+        VlHow.LoopEnd =>
+            out.push_str("dropped at ")
+            vl_put_at(out, file, g.at)
+            out.push_str(" (end of loop body)")
+    if g.scrutinee.len > 0
+        out.push_str("; bind the scrutinee by reference (`match @")
+        out.push_str(g.scrutinee)
+        out.push_str("`) or keep `")
+        out.push_str(root)
+        out.push_str("` alive\n")
+    else
+        out.push_str("; keep `")
+        out.push_str(root)
+        out.push_str("` alive while `")
+        out.push_str(view)
+        out.push_str("` is used\n")
+    if sm.cur_fn != null and sm.cur_fn.inst_site != null
+        diag_inst_notes_into(out, sm.cur_fn)
+    g_vl_errors += 1
+
+# --- Entry points -----------------------------------------------------------------------
+
+# Sema has walked `f`'s body: walk it again, flow-sensitively.  The notes
+# Sema made for it are dropped after.
+pub fn view_life_check_fn(sm: *Sema, f: *FnDef)
+    if f.body != null
+        var vl: ViewLife = ViewLife {
+            sm: sm,
+            binds: vec_new<VlBind>(),
+            visible: vec_new<i32>(),
+            marks: vec_new<i64>(),
+            gones: vec_new<VlGone>(),
+            state: VlState { live: true, entries: vec_new<VlEntry>() },
+            exits: vec_new<VlExit>(),
+            depth: 0,
+            reported: vec_new<VlReport>()
+        }
+        var p: *Param = f.params
+        while p != null
+            vl.define_bare(p.name, vl_param_class(sm, p))
+            p = p.next
+        vl.stmts(f.body)
+    sm.vl_facts.clear()
+    sm.vl_callee.clear()
+
+pub fn view_life_errors() -> i32
+    g_vl_errors as i32
+
+# The module's walk is done: print the errors when `clean` (no check but the
+# move check reported one), counting them.
+pub fn view_life_flush(sm: *Sema, clean: bool)
+    if clean and g_vl_errors > 0
+        eprints(vl_out().as_view())
+        sm.error_count = sm.error_count + g_vl_errors as i32
+    vl_out().clear()
+    g_vl_errors = 0

@@ -44,6 +44,7 @@ from trait_bounds import check_trait_args, check_unknown_bound_traits
 from reachability import check_reachable
 from no_effect import check_no_effect
 from move_checker import MoveChecker, OwnershipError
+from view_life import ViewLife
 from monomorph import infer_struct_lit_args
 from type_checker import TypeError as RitzTypeError
 from typed import type_module
@@ -440,7 +441,10 @@ def _check_ownership(ctx: _Compile) -> bool:
     """Move and borrow rules (on unless --no-check-ownership)."""
     if not ctx.check_ownership:
         return True
-    ownership_errors = MoveChecker().check(ctx.module)
+    checker = MoveChecker()
+    ownership_errors = checker.check(ctx.module)
+    # After the move checker: it marks the moves a view's root can end with.
+    ownership_errors += ViewLife(checker).check(ctx.module)
     if not ownership_errors:
         return True
     # `c` in a reference slot wants `@c`, not "cannot move out".

@@ -84,6 +84,20 @@ def returns_local(name: str) -> str:
     return f"cannot return a reference to local `{name}`: it ends with the fn"
 
 
+# A view used after the value it borrows from is gone (LANGUAGE_SPEC §13.5):
+# `view` is the binding read, `root` the local it borrows from, `how` what ended
+# it: "dropped at F:L:C (end of match arm)", "moved at F:L:C" or "reassigned at
+# F:L:C".  `scrutinee` names the match whose arm bound `root` by value, when that
+# match is on a plain name: borrowing it in place is the fix.  ritz1 prints the
+# same words (view_life.ritz).
+def view_outlives(view: str, root: str, how: str, scrutinee: str = "") -> str:
+    if scrutinee:
+        hint = f"bind the scrutinee by reference (`match @{scrutinee}`) or keep `{root}` alive"
+    else:
+        hint = f"keep `{root}` alive while `{view}` is used"
+    return f"`{view}` borrows from `{root}`, which is {how}; {hint}"
+
+
 # `@x` of a `let`'s own storage where an `@&T` or `:&` goes: the emitter's wording
 # for `@&x` of one, since both ask for the same thing.
 def let_into_mut(name: str) -> str:

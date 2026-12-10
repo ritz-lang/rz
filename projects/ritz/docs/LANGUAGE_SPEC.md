@@ -6696,16 +6696,101 @@ fn main() -> i32
     *q + g.n
 ```
 
+Inside a function the compiler follows views to every read (AGAST #6246). A
+**view type** is `StrView`, `Span<T>`, `@T` or `@&T`, or a struct, enum, tuple,
+array or generic argument holding one; a raw `*T` isn't one. A value **borrows
+from** a local root `x` when it's `@x`, `@&x` or `@x.f`, or a view-typed result
+of a call that was lent a place in `x`: as a receiver taken by reference, as a
+`:&` argument, or as an `@x` argument. That's by type, as the return rule's call
+case is, so `s.as_view()`, `v[a..b]` and `t.trim()` all count with no list of
+methods. A view-typed receiver or argument passes on what it borrows instead: a
+slice of a `StrView` borrows what that `StrView` does. Borrowing follows `let`
+and `var`, `if` and `match` arm tails, `Option`, `Result`, tuple and struct
+literals, and assignment: `x = v` replaces what `x` borrows, `x.f = v` and
+`x[i] = v` add to it.
+
+A root goes when its block, match arm or loop body ends, when it's moved, and
+when it's assigned. Reading a value that borrows from a root that has gone, on
+any path to the read, is an error at the read naming both:
+
+```ritz expect-error="`args` borrows from `text`, which is dropped at"
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.option
+
+fn main() -> i32
+    let cmdline: Option<String> = Some(string_from("ls"))
+    let args: Option<StrView> = match cmdline
+        Some(text) => Some(text.as_view())     # `text` owns the String...
+        None => None                           # ...and drops it as the arm ends
+    match args                                 # error: reads the freed bytes
+        Some(v) => v.len as i32
+        None => 0
+```
+
+Matching on `@cmdline` binds `text` by reference, so the view borrows from
+`cmdline`, which lives on:
+
+```ritz
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.option
+
+fn main() -> i32
+    let cmdline: Option<String> = Some(string_from("ls"))
+    let args: Option<StrView> = match @cmdline
+        Some(text) => Some(text.as_view())
+        None => None
+    match args
+        Some(v) => v.len as i32
+        None => 0
+```
+
+A loop body ends every iteration, so a view kept across one reads the last
+iteration's value; a move or an assignment ends the root as its block would:
+
+```ritz expect-error="`last` borrows from `s`, which is dropped at"
+import ritzlib.string
+import ritzlib.strview
+
+fn main() -> i32
+    var last: StrView = ""
+    var total: i64 = 0
+    for i in 0..3
+        total = total + last.len               # error: the last iteration's `s`
+        let s = string_from("ab")
+        last = s.as_view()
+    total as i32
+```
+
+```ritz expect-error="`v` borrows from `s`, which is reassigned at"
+import ritzlib.string
+import ritzlib.strview
+
+fn main() -> i32
+    var s = string_from("abc")
+    let v = s.as_view()
+    s = string_from("de")                      # the first String drops here
+    v.len as i32
+```
+
+A view passed straight into a call, a view of a parameter, a global or a `:&`
+binding, and a view whose root outlives its last read are all legal, and so is
+a view assigned anew before it's read again.
+
 Nothing else is checked, and each of these can still dangle:
 
-- a reference or a `Span<T>` stored in a field or a global, or a reference in a
-  value such as an `Option<@T>`;
+- a reference or a view stored through a reference or a pointer, or in a
+  global;
+- a view a callee keeps (`names.push(s.as_view())`), and anything through
+  another function's stored state;
+- a field or element moved out of a root (`let t = h.s`) under a view of it;
 - a raw pointer after a cast: `@x as *u8`;
-- anything through another function's stored state;
-- a call's result held in a binding, or passed to another call, and a call through
-  a `fn(...)` value;
-- a binding initialised from an `if` or `match`, or assigned its reference after
-  its declaration, and a reference taken behind such a binding: `@r.f`.
+- a read in a `defer` body;
+- for the return rule: a call's result held in a binding, or passed to another
+  call, and a call through a `fn(...)` value; a binding initialised from an `if`
+  or `match`, or assigned its reference after its declaration, and a reference
+  taken behind such a binding: `@r.f`.
 
 ### 13.6 Drop
 

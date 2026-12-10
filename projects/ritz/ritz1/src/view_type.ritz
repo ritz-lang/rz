@@ -1,0 +1,371 @@
+# ritz1/src/view_type.ritz - a type's view class, and what a view views (§13.5)
+#
+# view_life.ritz's types: whether a type Sema gave is a reference, a view
+# (StrView, Span<T>, @T, @&T, or a type holding one) or may hold one, and, for
+# the call rule, what a view-typed result views and whether a place can hold
+# that.  ritz0's twins are view_life.py's _is_view / _may_view / _targets /
+# _can_hold.
+
+import ritzlib.gvec
+import ritzlib.hash
+import ritzlib.hashmap
+import ritzlib.option
+import ritzlib.span
+import ritzlib.strview
+
+import ast
+import ast_helpers       # enum_find_node, primitive_type_from_name
+import ast_query         # span_view_base, find_field_index, get_field_type
+import ast_type_syntax   # mangled_ref_prefix
+import sema
+import sema_type
+
+# A type's view class, as bits (view_life keeps more on the same nodes).
+pub const VL_TYPED: i64 = 1    # Sema typed it: without this it may hold a view
+pub const VL_REF: i64 = 2      # a reference or a raw pointer
+pub const VL_VIEW: i64 = 4     # a view type, or one holding a view
+pub const VL_MAY: i64 = 8      # a view, or a type Sema can't name: what a sink keeps
+
+# Deeper than any real nesting of type arguments and fields.
+const VL_MAX_DEPTH: i32 = 32
+
+# `@x` or `@&x`.
+pub fn vl_is_addr(e: *Expr) -> bool
+    e.kind == ExprKind.Unary and (e.op == OpKind.Addr or e.op == OpKind.AddrMut)
+
+# --- View types -------------------------------------------------------------------
+
+# A field that is, or holds, a view.
+fn vl_field_views(sm: *Sema, f: *StructField, seen: @&Vec<StrView>, depth: i32) -> bool
+    if f.field_mut_ref or f.field_shared_ref
+        return true
+    let k: TypeKind = f.field_type
+    match k
+        TypeKind.Ref | TypeKind.MutRef => return true
+        TypeKind.Struct => return vl_name_views(sm, f.field_type_name, seen, depth + 1)
+        TypeKind.Array => pass
+        _ => return false
+    let elem: TypeKind = f.array_elem_type
+    match elem
+        TypeKind.Ref | TypeKind.MutRef => true
+        TypeKind.Struct => vl_name_views(sm, f.array_elem_type_name, seen, depth + 1)
+        _ => false
+
+fn vl_fields_view(sm: *Sema, first: *StructField, seen: @&Vec<StrView>, depth: i32) -> bool
+    var f: *StructField = first
+    while f != null
+        if vl_field_views(sm, f, seen, depth)
+            return true
+        f = f.next
+    false
+
+# The struct or enum `name` (a monomorphised `Option$StrView` included) is a
+# view or holds one: an argument of a generic's instance, a field, or a
+# variant's payload does.  `seen` stops a recursive type, as ritz0's does.
+fn vl_name_views(sm: *Sema, name: StrView, seen: @&Vec<StrView>, depth: i32) -> bool
+    if name.len == 0 or depth > VL_MAX_DEPTH
+        return false
+    if mangled_ref_prefix(name) > 0
+        return not name.starts_with("ptr_")
+    if name.eq("StrView") or name.eq("Span") or name.starts_with("Span$")
+        return true
+    for i in 0..seen.len()
+        if seen.get(i).eq(name)
+            return false
+    seen.push(name)
+    var at: i64 = name.find_byte('$')
+    if at < name.len
+        var args: StrView = name.skip(at + 1)
+        while args.len > 0
+            at = args.find_byte('$')
+            if vl_name_views(sm, args.take(at), seen, depth + 1)
+                return true
+            args = if at < args.len then args.skip(at + 1) else args.skip(args.len)
+    var st: *StructDef = sema_tuple_struct(name)
+    if st == null
+        st = sema_find_struct(sm, name)
+    if st != null
+        return st.type_params == null and vl_fields_view(sm, st.fields, seen, depth)
+    let ed: *EnumDef = enum_find_node(sm.pctx, name)
+    if ed == null or ed.type_params != null
+        return false
+    var v: *EnumVariant = ed.variants
+    while v != null
+        if vl_fields_view(sm, v.fields, seen, depth)
+            return true
+        v = v.next
+    false
+
+# vl_name_views from the top, remembered per name for the compile.
+fn vl_views(sm: *Sema, name: StrView) -> bool
+    let key: i64 = fnv1a_str(span_from_strview(name)) as i64
+    match sm.vl_views.get(key)
+        Some(known) => return known != 0
+        None => pass
+    var seen: Vec<StrView> = vec_new<StrView>()
+    let views: bool = vl_name_views(sm, name, @&seen, 0)
+    sm.vl_views.insert(key, if views then 1 else 0)
+    views
+
+# A generic's template, named without its arguments: what it holds isn't known.
+fn vl_template(sm: *Sema, name: StrView) -> bool
+    let st: *StructDef = sema_find_struct(sm, name)
+    if st != null
+        return st.type_params != null
+    let ed: *EnumDef = enum_find_node(sm.pctx, name)
+    ed != null and ed.type_params != null
+
+# The VL_* class of a type Sema gave.
+pub fn vl_class(sm: *Sema, t: @SemaTy) -> i64
+    let k: TypeKind = t.kind
+    match k
+        TypeKind.Unknown => return VL_MAY
+        TypeKind.Ref | TypeKind.MutRef => return VL_TYPED | VL_REF | VL_VIEW | VL_MAY
+        TypeKind.Ptr | TypeKind.PtrPtr => return VL_TYPED | VL_REF
+        TypeKind.Struct =>
+            if t.name.len == 0 or vl_template(sm, t.name)
+                return VL_TYPED | VL_MAY
+            if vl_views(sm, t.name)
+                return VL_TYPED | VL_VIEW | VL_MAY
+            return VL_TYPED
+        TypeKind.Array => pass
+        _ => return VL_TYPED
+    let elem: TypeKind = t.pointee
+    match elem
+        TypeKind.Ref | TypeKind.MutRef => VL_TYPED | VL_VIEW | VL_MAY
+        TypeKind.Struct => if vl_views(sm, t.name) then VL_TYPED | VL_VIEW | VL_MAY else VL_TYPED
+        _ => VL_TYPED
+
+# `e.f` with `f` a reference field, which Sema types as the pointer it lowers to.
+fn vl_ref_field(sm: *Sema, e: *Expr) -> bool
+    if e.left == null
+        return false
+    var r: SemaTy
+    sema_expr_ty(sm, e.left, @r)
+    let st: *StructDef = sema_recv_struct(sm, @r)
+    if st == null
+        return false
+    let idx: i32 = find_field_index(st, e.ident).unwrap_or(-1)
+    if idx < 0
+        return false
+    let f: *StructField = get_field_type(st, idx)
+    f.field_mut_ref or f.field_shared_ref
+
+pub fn vl_expr_class(sm: *Sema, e: *Expr) -> i64
+    if vl_is_addr(e)
+        return VL_TYPED | VL_REF | VL_VIEW | VL_MAY
+    var t: SemaTy
+    sema_expr_ty(sm, e, @t)
+    var class: i64 = vl_class(sm, @t)
+    if span_view_base(e) != null
+        class = class | VL_VIEW | VL_MAY
+    if e.kind == ExprKind.Member and vl_ref_field(sm, e)
+        class = class | VL_REF | VL_VIEW | VL_MAY
+    class
+
+# The class of a param's binding: a `:&` param's is its referent's.
+pub fn vl_param_class(sm: *Sema, p: *Param) -> i64
+    var t: SemaTy
+    sema_ty_unknown(@t)
+    if p.is_borrow
+        t.kind = p.param_pointee_type
+        t.name = p.param_type_name
+    else if p.is_self_borrow
+        t.kind = TypeKind.Struct
+        t.name = p.param_type_name
+        if t.name.len == 0 and sm.cur_impl != null
+            t.name = sm.cur_impl.type_name
+    else if p.param_type == TypeKind.Array
+        sema_arr_ty(@t, p.param_array_elem_type, p.param_type_name, p.param_array_shape)
+    else
+        t.kind = p.param_type
+        t.name = p.param_type_name
+        t.pointee = p.param_pointee_type
+    if t.kind == TypeKind.Void
+        return VL_MAY
+    vl_class(sm, @t)
+
+# --- What a view views --------------------------------------------------------------
+#
+# The call rule goes by type, as §13.5's return rule does: `@x` lends a
+# view-typed result only if x's type can hold what that result views.  A
+# StrView views u8s, a Span<T> and an @T view Ts.
+
+# A type as both sides of that rule read it: a struct (by name) or a scalar,
+# or a pointer, reference or array of `pointee` (the struct `name`).
+pub struct VlTy
+    kind: TypeKind
+    name: StrView
+    pointee: TypeKind
+
+pub fn vl_ty_of(t: @SemaTy) -> VlTy
+    VlTy { kind: t.kind, name: t.name, pointee: t.pointee }
+
+fn vl_field_ty(f: *StructField) -> VlTy
+    if f.field_mut_ref or f.field_shared_ref or f.field_type == TypeKind.Ptr
+        return VlTy { kind: TypeKind.Ptr, name: f.field_type_name, pointee: f.ptr_pointee }
+    if f.field_type == TypeKind.Array
+        let elem: TypeKind = f.array_elem_type
+        return VlTy { kind: TypeKind.Array, name: f.array_elem_type_name, pointee: elem }
+    VlTy { kind: f.field_type, name: f.field_type_name, pointee: TypeKind.Void }
+
+# What a pointer, reference or array of `t` holds.
+fn vl_inner(t: VlTy) -> VlTy
+    var k: TypeKind = t.pointee
+    if k == TypeKind.Void
+        k = if t.name.len > 0 then TypeKind.Struct else TypeKind.Unknown
+    VlTy { kind: k, name: t.name, pointee: TypeKind.Void }
+
+# The type a mangled argument names: a scalar's, else a struct's.
+fn vl_named(name: StrView) -> VlTy
+    let k: TypeKind = primitive_type_from_name(name)
+    if k != TypeKind.Void
+        return VlTy { kind: k, name: "", pointee: TypeKind.Void }
+    VlTy { kind: TypeKind.Struct, name: name, pointee: TypeKind.Void }
+
+fn vl_seen(seen: @&Vec<StrView>, name: StrView) -> bool
+    for i in 0..seen.len()
+        if seen.get(i).eq(name)
+            return true
+    seen.push(name)
+    false
+
+# What a value of `t` views, added to `out`; false when that isn't known.
+pub fn vl_targets(sm: *Sema, t: VlTy, out: @&Vec<VlTy>, seen: @&Vec<StrView>, depth: i32) -> bool
+    let k: TypeKind = t.kind
+    match k
+        TypeKind.Unknown => false
+        TypeKind.Ref | TypeKind.MutRef =>
+            out.push(vl_inner(t))
+            true
+        TypeKind.Array => vl_targets(sm, vl_inner(t), out, seen, depth + 1)
+        TypeKind.Struct => vl_name_targets(sm, t.name, out, seen, depth)
+        _ => true
+
+fn vl_fields_targets(sm: *Sema, first: *StructField, out: @&Vec<VlTy>, seen: @&Vec<StrView>,
+                     depth: i32) -> bool
+    var known: bool = true
+    var f: *StructField = first
+    while f != null
+        if f.field_mut_ref or f.field_shared_ref
+            out.push(vl_inner(vl_field_ty(f)))
+        else if not vl_targets(sm, vl_field_ty(f), out, seen, depth + 1)
+            known = false
+        f = f.next
+    known
+
+fn vl_name_targets(sm: *Sema, name: StrView, out: @&Vec<VlTy>, seen: @&Vec<StrView>,
+                   depth: i32) -> bool
+    if name.len == 0
+        return false
+    if depth > VL_MAX_DEPTH
+        return true
+    if name.eq("StrView")
+        out.push(VlTy { kind: TypeKind.U8, name: "", pointee: TypeKind.Void })
+        return true
+    if name.eq("Span")
+        return false
+    if name.starts_with("Span$")
+        out.push(vl_named(name.skip(5)))
+        return true
+    let prefix: i32 = mangled_ref_prefix(name)
+    if prefix > 0
+        if not name.starts_with("ptr_")
+            out.push(vl_named(name.skip(prefix as i64)))
+        return true
+    if vl_seen(seen, name)
+        return true
+    var st: *StructDef = sema_tuple_struct(name)
+    if st == null
+        st = sema_find_struct(sm, name)
+    if st != null
+        return st.type_params == null and vl_fields_targets(sm, st.fields, out, seen, depth)
+    let ed: *EnumDef = enum_find_node(sm.pctx, name)
+    if ed != null
+        if ed.type_params != null
+            return false
+        var known: bool = true
+        var v: *EnumVariant = ed.variants
+        while v != null
+            if not vl_fields_targets(sm, v.fields, out, seen, depth)
+                known = false
+            v = v.next
+        return known
+    # An instance Sema has no declaration of: its arguments.
+    var known: bool = true
+    var at: i64 = name.find_byte('$')
+    if at < name.len
+        var args: StrView = name.skip(at + 1)
+        while args.len > 0
+            at = args.find_byte('$')
+            if not vl_name_targets(sm, args.take(at), out, seen, depth + 1)
+                known = false
+            args = if at < args.len then args.skip(at + 1) else args.skip(args.len)
+    known
+
+# A value of `t` can hold a `target`.  What isn't known can.
+fn vl_holds(sm: *Sema, t: VlTy, target: VlTy, seen: @&Vec<StrView>, depth: i32) -> bool
+    if target.kind == TypeKind.Unknown or (target.kind == TypeKind.Struct and target.name.len == 0)
+        return true
+    let k: TypeKind = t.kind
+    if k == TypeKind.Unknown or depth > VL_MAX_DEPTH
+        return true
+    if k == target.kind and (k != TypeKind.Struct or t.name.eq(target.name))
+        return true
+    let through: bool = k == TypeKind.Ref or k == TypeKind.MutRef or k == TypeKind.Ptr
+    if through or k == TypeKind.PtrPtr or k == TypeKind.Array
+        return vl_holds(sm, vl_inner(t), target, seen, depth + 1)
+    if k != TypeKind.Struct
+        return false
+    let name: StrView = t.name
+    if name.len == 0
+        return true
+    if name.eq("String") or name.eq("StrView")
+        return target.kind == TypeKind.U8
+    if vl_seen(seen, name)
+        return false
+    var st: *StructDef = sema_tuple_struct(name)
+    if st == null
+        st = sema_find_struct(sm, name)
+    if st != null
+        if st.type_params != null
+            return true
+        return vl_fields_hold(sm, st.fields, target, seen, depth)
+    let ed: *EnumDef = enum_find_node(sm.pctx, name)
+    if ed != null
+        if ed.type_params != null
+            return true
+        var v: *EnumVariant = ed.variants
+        while v != null
+            if vl_fields_hold(sm, v.fields, target, seen, depth)
+                return true
+            v = v.next
+        return false
+    var at: i64 = name.find_byte('$')
+    if at < name.len
+        var args: StrView = name.skip(at + 1)
+        while args.len > 0
+            at = args.find_byte('$')
+            if vl_holds(sm, vl_named(args.take(at)), target, seen, depth + 1)
+                return true
+            args = if at < args.len then args.skip(at + 1) else args.skip(args.len)
+    false
+
+fn vl_fields_hold(sm: *Sema, first: *StructField, target: VlTy, seen: @&Vec<StrView>,
+                  depth: i32) -> bool
+    var f: *StructField = first
+    while f != null
+        if vl_holds(sm, vl_field_ty(f), target, seen, depth + 1)
+            return true
+        f = f.next
+    false
+
+# A place of `t` can hold one of `targets`.
+pub fn vl_can_hold(sm: *Sema, t: VlTy, targets: @Vec<VlTy>) -> bool
+    if t.kind == TypeKind.Unknown
+        return true
+    for i in 0..targets.len()
+        var seen: Vec<StrView> = vec_new<StrView>()
+        if vl_holds(sm, t, targets.get(i), @&seen, 0)
+            return true
+    false
