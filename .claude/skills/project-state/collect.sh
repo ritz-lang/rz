@@ -56,15 +56,31 @@ LAYERS = {
     # AGAST project 71 (epic #4781): the assembler, IR compiler and linker
     # that replace clang/lld for ELF builds. Its own row, so the compiler
     # row's kLOC stays comparable with reports before 2026-11-26.
-    "1b · Native toolchain": ["razm", "rllvm", "rld"],
+    # rdb: GDB-class debugger for Harland guests, the other half of a
+    # native toolchain (its stub lives in harland/rdb_abi).
+    # ritz-c: ritzc, the C compiler written in Ritz.
+    "1b · Native toolchain": ["razm", "rllvm", "rld", "rdb", "ritz-c"],
     "2 · Kernel": ["harland"],
-    "3 · OS / userland": ["indium", "rzsh", "ls", "coreutils", "dash"],
-    "4 · Desktop": ["prism", "angelo", "iris"],
+    # rperf: the iperf-style network benchmark that ships in the image.
+    # authd: the account service (USERS.md). lx: the Linux personality,
+    # the lx launcher and the lxk guest kernel (POSIX_PERSONALITY.md).
+    "3 · OS / userland": ["indium", "rzsh", "ls", "coreutils", "dash", "rperf",
+                          "authd", "lx"],
+    # imaging: the PNG/JPEG codecs that feed Indium's splash and Prism's
+    # compositor, so one RGBA image format across the desktop.
+    # doom: the DOOM port, a fullscreen Prism client and the desktop's
+    # first real graphical workload. jamz: the music player (Media epic).
+    # audio, media: decoders and demuxers under jamz. richtext: the document
+    # model under rich-text editing. imgview: the image viewer's engine.
+    # panic-panda: the Vulkan demo in a Prism window.
+    "4 · Desktop": ["prism", "angelo", "iris", "imaging", "doom", "jamz",
+                    "audio", "media", "richtext", "imgview", "panic-panda"],
     # buddhafinger: AGAST project 72 (epic #4782), the editor.
     # deckard: our git. rythoz (Python) and z8 (JavaScript): language runtimes,
     # here until P9/P10 get a row of their own.
+    # calc: the Tempest calculator's engine. steven: the Claude client.
     "5 · Productivity": ["tempest", "lexis", "sage", "nexus", "buddhafinger",
-                         "deckard", "rythoz", "z8"],
+                         "deckard", "rythoz", "z8", "calc", "steven"],
     # builder: AGAST project 73 (epic #4783), the CI builder image (no .ritz).
     "Foundation · Server & infra": ["valet", "zeus", "spire", "http", "cryptosec",
                                     "squeeze", "mausoleum", "tome", "goliath",
