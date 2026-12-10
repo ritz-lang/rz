@@ -41,6 +41,12 @@ const SESSION_APPS: [3]StrView = ["prism-wm", "prismterm", "prism-launcher"]
 # The app that runs before authentication and after the last session process
 # exits. The supervisor compares a child's id with this too.
 pub const GREETER_APP: StrView = "prism-greeter"
+# Greeters in a row that may exit before they ask anything and still be
+# started again, and the pause before the first of those restarts; each
+# pause doubles the one before. One that dies at once would otherwise be
+# respawned until the process table is full.
+const GREETER_RESTARTS: i64 = 3
+const GREETER_FIRST_BACKOFF_MS: i64 = 250
 
 # What the broker cannot do by itself: start and stop processes, and ask
 # prismd for a child's display connection. A host test supplies a mock; the
@@ -118,6 +124,7 @@ pub enum AfterExit
     Continue        # the session goes on
     StartSession    # the greeter handed off and is gone
     StartGreeter    # no one is logged in: show the greeter (again)
+    GiveUp          # greeter after greeter died before it asked anything
 
 # The pid the broker assigned the request.
 pub struct LaunchReply
@@ -147,6 +154,8 @@ pub struct Session<I: BrokerIo>
     next_request: i64
     greeter: Option<i32>    # the running greeter's pid
     gate: AuthGate          # the running greeter's login
+    greeter_spoke: bool     # the running greeter has sent an auth request
+    greeter_failures: i64   # greeters in a row that exited before speaking
 
 impl<I: BrokerIo> Session<I>
     # A session over `io`, launching from `registry`, with no children.
@@ -158,6 +167,8 @@ impl<I: BrokerIo> Session<I>
             next_request: 0,
             greeter: None,
             gate: AuthGate.new(),
+            greeter_spoke: false,
+            greeter_failures: 0,
         }
 
     # How many children the session is tracking.
@@ -204,7 +215,16 @@ impl<I: BrokerIo> Session<I>
         let pid: i32 = self.launch_app(GREETER_APP)?
         self.greeter = Some(pid)
         self.gate = AuthGate.new()
+        self.greeter_spoke = false
         Ok(pid)
+
+    # How long to wait before the next start_greeter: 0 unless the last
+    # greeters exited before they asked anything, then a pause that doubles
+    # with each one.
+    pub fn greeter_backoff_ms(self: @Session<I>) -> i64
+        if self.greeter_failures == 0
+            return 0
+        GREETER_FIRST_BACKOFF_MS << (self.greeter_failures - 1)
 
     # Answer one auth-channel request `frame` from `from_pid`, writing any
     # reply into `out`. Only the running greeter may ask.
@@ -219,12 +239,14 @@ impl<I: BrokerIo> Session<I>
                 if pid != from_pid
                     return Err(AuthRefusal.NotGreeter)
             None => return Err(AuthRefusal.NotGreeter)
+        self.greeter_spoke = true
         self.gate.handle(frame, out)
 
     # The child `pid` exited: revoke and reap it, then say what comes next.
     # The session starts only after a greeter that handed off is reaped, so
     # its pid is gone before the session's first process exists; a greeter
-    # that exits any other way is shown again.
+    # that exits any other way is shown again, unless greeter after greeter
+    # has exited before asking anything.
     pub fn after_exit(self: @&Session<I>, pid: i32) -> Result<AfterExit, SessionError>
         var was_greeter: bool = false
         match self.greeter
@@ -235,7 +257,16 @@ impl<I: BrokerIo> Session<I>
             self.greeter = None
             let handed_off: bool = self.gate.begun()
             self.gate = AuthGate.new()
-            return Ok(if handed_off then AfterExit.StartSession else AfterExit.StartGreeter)
+            if handed_off
+                self.greeter_failures = 0
+                return Ok(AfterExit.StartSession)
+            if self.greeter_spoke
+                self.greeter_failures = 0
+                return Ok(AfterExit.StartGreeter)
+            if self.greeter_failures >= GREETER_RESTARTS
+                return Ok(AfterExit.GiveUp)
+            self.greeter_failures += 1
+            return Ok(AfterExit.StartGreeter)
         if self.children.len() == 0
             return Ok(AfterExit.StartGreeter)
         Ok(AfterExit.Continue)
