@@ -10,12 +10,15 @@
 # (or Alt+Tab) move the focus, Alt+Shift+] and Alt+Shift+[ move the focused
 # pane along the order, and Alt+1..Alt+9, Alt+0 show desktops 1..10.
 # `session.tiling` owns where each pane goes. `exit` in a pane closes it and
-# the rest retile; `exit` in the session's last pane logs out. Alt+` shows
+# the rest retile; the last one's leaves the desktop empty, and only
+# Alt+Shift+Q logs out. A console with no input device types the chords
+# after a Ctrl-A: Enter opens a terminal and Q logs out. Alt+` shows
 # the launcher over the tiles; while it is up it takes every key but a
 # chord, and what it launches runs in a new pane on the shown desktop.
 # Keys that reach a pane are encoded with the kitty keyboard flags its
 # program pushed (`input.key_event` encode_key): a program that asked for
-# them also gets repeats, releases and the modifier keys themselves.
+# them also gets repeats, releases and the modifier keys themselves. The
+# clock (`session.clock`) sits in the top margin.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.input {
@@ -44,6 +47,7 @@ import pump { DRAIN_BUDGET, Drained, drain }
 import protocol.event { KeyCode, KeyEvent, Modifiers }
 import session.art { paint_backdrop }
 import session.chrome { paint_tile_at, paint_tile_rim, tile_rim_pixels }
+import session.clock { DeskClock, clock_paint }
 import session.desk { ACCENT, Session, session_paint_pane }
 import session.guest_osc { PandaChange }
 import session.panda_frame { FrameWindow, frame_window, overlay_panda }
@@ -63,6 +67,8 @@ import wm.layout { Place }
 
 # One read from a shell's terminal; a burst is several, up to DRAIN_BUDGET.
 const SHELL_READ_CHUNK: i64 = 4096
+# The console byte that arms a chord, as tmux's prefix: Ctrl-A.
+const CHORD_PREFIX: u8 = 0x01
 
 # One terminal tile: its screen session, the index of its shell in the
 # workspace's list (-1 once its shell has exited), and where the tiling put
@@ -116,7 +122,10 @@ pub struct Workspace
     back: RamFrame          # where a whole repaint is composed before it is shown
     typed: Vec<HeldKey>     # keys held down whose press reached a pane
     dirty: bool
-    logged_out: bool        # the last pane's shell exited: the user logged out
+    logged_out: bool        # Alt+Shift+Q: the user logged out
+    clock: DeskClock
+    clock_stale: bool       # the clock's minute changed since it was painted
+    prefixed: bool          # a console Ctrl-A waits for its chord byte
     pointer: PointerTracker
     axis_x: AxisRange
     axis_y: AxisRange
@@ -135,7 +144,7 @@ impl Workspace
     # A workspace whose first pane is `session`, with a shell started on it,
     # on `wallpaper`, a picture the size of the screen.
     pub fn single(session: Session, wallpaper: Picture, width: i64, height: i64) -> Workspace
-        var ws: Workspace = Workspace.empty(wallpaper, width, height)
+        var ws: Workspace = Workspace.new(wallpaper, width, height)
         if ws.open_first(session)
             let _started: bool = ws.start_terminal(0, None)
         ws
@@ -146,7 +155,7 @@ impl Workspace
     pub fn with_terminal(
         session: Session, terminal: Terminal, wallpaper: Picture, width: i64, height: i64
     ) -> Workspace
-        var ws: Workspace = Workspace.empty(wallpaper, width, height)
+        var ws: Workspace = Workspace.new(wallpaper, width, height)
         if ws.open_first(session)
             ws.terminals.push(terminal)
             ws.owners.push(0)
@@ -154,8 +163,9 @@ impl Workspace
             p.terminal = 0
         ws
 
-    # A workspace with no pane yet.
-    fn empty(wallpaper: Picture, width: i64, height: i64) -> Workspace
+    # The desktop a login opens: no pane yet, on `wallpaper`, a picture the
+    # size of the screen.
+    pub fn new(wallpaper: Picture, width: i64, height: i64) -> Workspace
         Workspace {
             width: width,
             height: height,
@@ -176,6 +186,9 @@ impl Workspace
             typed: vec_new<HeldKey>(),
             dirty: true,
             logged_out: false,
+            clock: DeskClock.new(),
+            clock_stale: false,
+            prefixed: false,
             pointer: PointerTracker.new(),
             axis_x: AxisRange { min: 0, max: 0 },
             axis_y: AxisRange { min: 0, max: 0 },
@@ -239,10 +252,22 @@ impl Workspace
                 Some(@&p.session)
             None => None
 
-    # One key byte from the console. Forwarded to the focused pane's shell;
-    # the session also reads the scroll sequences among them, and consumes the
+    # One key byte from the console. A Ctrl-A arms a chord: Enter after it
+    # opens a terminal, Q logs out, and any other byte (a second Ctrl-A
+    # too) is typed. The rest go to the focused pane's shell; the session
+    # also reads the scroll sequences among them, and consumes the
     # compositor's Ctrl-T while a guest tile is up.
     pub fn key_byte(self: @&Workspace, b: u8)
+        if self.prefixed
+            self.prefixed = false
+            match byte_chord(b)
+                Some(action) =>
+                    self.apply_chord(action)
+                    return
+                None => pass
+        else if b == CHORD_PREFIX
+            self.prefixed = true
+            return
         let i: i64 = match self.focused_pane()
             Some(found) => found
             None => return
@@ -453,9 +478,8 @@ impl Workspace
             self.dirty = true
         changed
 
-    # Close every shell that has exited. A pane that is not the session's
-    # last closes (an `exit`) and its desktop retiles; the last pane's exit
-    # logs out. True when the layout changed.
+    # Close every shell that has exited: its pane closes (an `exit`) and its
+    # desktop retiles. True when the layout changed.
     pub fn reap(self: @&Workspace) -> bool
         var reaped: bool = false
         var j: i64 = 0
@@ -468,10 +492,7 @@ impl Workspace
                 renumber_terminals(self, j)
                 let p: @&Pane = @&*self.panes.get_ptr(owner)
                 p.terminal = -1
-                if self.panes.len() > 1
-                    self.close_pane(owner)
-                else
-                    self.logged_out = true
+                self.close_pane(owner)
                 reaped = true
             else
                 j += 1
@@ -479,10 +500,31 @@ impl Workspace
             self.dirty = true
         reaped
 
-    # True once the last pane's shell has exited: the session is over and
-    # no shell is left running.
+    # True once Alt+Shift+Q ended the session: no shell is left running.
     pub fn logged_out(self: @Workspace) -> bool
         self.logged_out
+
+    # Log out: stop every program still running and close every pane.
+    fn quit(self: @&Workspace)
+        while self.terminals.len() > 0
+            var gone: Terminal = self.terminals.remove(self.terminals.len() - 1)
+            gone.stop()
+        self.owners = vec_new<i64>()
+        self.panes = vec_new<Pane>()
+        self.typed = vec_new<HeldKey>()
+        self.tiling = Tiling.new(tile_rect(self.width, self.height))
+        self.logged_out = true
+        self.redraw(Chrome.Whole)
+
+    # Take the wall clock's reading `now`, seconds since the epoch or None
+    # without one. True when the clock's minute changed and it must be
+    # painted again.
+    pub fn tick_clock(self: @&Workspace, now: Option<i64>) -> bool
+        if not self.clock.tick(now)
+            return false
+        self.clock_stale = true
+        self.dirty = true
+        true
 
     # Take the layout's name down once its time is up, and mark what it
     # covered for repainting. True when the frame changed.
@@ -620,11 +662,8 @@ impl Workspace
                 self.dirty = true
                 false
 
-    # `exit` at a pane's shell closes it, and its desktop retiles. The
-    # session's last pane stays: its exit is the logout.
+    # `exit` at a pane's shell closes it, and its desktop retiles.
     fn close_pane(self: @&Workspace, i: i64)
-        if self.panes.len() <= 1
-            return
         let gone: Pane = self.panes.remove(i)
         let _closed: bool = self.tiling.close(gone.surface)
         self.renumber_owners(i)
@@ -677,6 +716,11 @@ impl Workspace
 
     # A chord the grab table took.
     fn apply_chord(self: @&Workspace, action: ChordAction)
+        match action
+            ChordAction.Quit =>
+                self.quit()
+                return
+            _ => pass
         match self.tiling.apply(action)
             TileChange.Opened(surface) => self.add_pane(surface, None)
             TileChange.Full => pass
@@ -724,6 +768,14 @@ fn terminal_exited(w: @&Workspace, j: i64) -> bool
     let t: @&Terminal = @&*w.terminals.get_ptr(j)
     t.ended() and t.exited()
 
+# The chord a console byte after Ctrl-A names, or None for a byte to type.
+fn byte_chord(b: u8) -> Option<ChordAction>
+    match b
+        '\r' => Some(ChordAction.NewTerminal)
+        '\n' => Some(ChordAction.NewTerminal)
+        'Q' => Some(ChordAction.Quit)
+        _ => None
+
 # The programs the launcher offers. An unreadable PATH_DIR offers none.
 fn listed_programs() -> Executables
     match Executables.scan(PATH_DIR)
@@ -757,14 +809,15 @@ fn renumber_terminals(w: @&Workspace, gone: i64)
             pk.terminal = pk.terminal - 1
 
 # Bring the frame up to date. A whole repaint (the wallpaper, the desktop
-# dots, the shown tiles and their rims, then each shown pane's grid and the
-# launcher) is composed in the workspace's back frame and put on `out` in
-# one pass, so no layer of it is ever seen alone. A focus change writes only
-# the rims; then each shown pane's grid paints the cells that changed,
-# straight onto `out`. The arrow comes off `out` before any of it and goes
-# back on last, so nothing is painted under it and a motion leaves no
-# trail. The painter is generic over Scanout, and the compiler has no
-# method generics, so it is a free function.
+# dots and the clock, the shown tiles and their rims, then each shown pane's
+# grid and the launcher) is composed in the workspace's back frame and put
+# on `out` in one pass, so no layer of it is ever seen alone. A focus change
+# writes only the rims; then each shown pane's grid paints the cells that
+# changed, and the clock when its minute did, straight onto `out`. The
+# arrow comes off `out` before any of it and goes back on last, so nothing
+# is painted under it and a motion leaves no trail. The painter is generic
+# over Scanout, and the compiler has no method generics, so it is a free
+# function.
 pub fn workspace_paint<S: Scanout>(w: @&Workspace, out: @&S)
     cursor_hide(@&w.cursor, out)
     match w.chrome
@@ -775,12 +828,21 @@ pub fn workspace_paint<S: Scanout>(w: @&Workspace, out: @&S)
         Chrome.Rims =>
             let wrote: i64 = paint_rims(w, out)
             paint_panes(w, out)
+            paint_stale_clock(w, out)
             print("prism: frame rims {wrote}px\n")
-        Chrome.Clean => paint_panes(w, out)
+        Chrome.Clean =>
+            paint_panes(w, out)
+            paint_stale_clock(w, out)
     paint_panda(w, out)
     paint_cursor(w, out)
     w.chrome = Chrome.Clean
+    w.clock_stale = false
     w.dirty = false
+
+# The clock, when its minute changed since the last paint.
+fn paint_stale_clock<S: Scanout>(w: @Workspace, out: @&S)
+    if w.clock_stale
+        clock_paint(@w.clock, out)
 
 fn button_bit(button: PointerButton) -> u32
     match button
@@ -821,6 +883,7 @@ fn paint_whole(w: @&Workspace)
     let back: @&RamFrame = @&w.back
     paint_backdrop(@w.wallpaper, back, Rect.new(0, 0, w.width as u32, w.height as u32))
     paint_desktop_dots(w, back)
+    clock_paint(@w.clock, back)
     let focus: Option<SurfaceId> = w.tiling.focused()
     for i in 0..w.panes.len()
         let p: @&Pane = @&*w.panes.get_ptr(i)

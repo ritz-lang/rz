@@ -17,7 +17,9 @@ follows must be clean), a login that is that art with one field under the bar
 asking for harland's password, a wrong password that the field refuses, each
 of its keys timed from send-key to the screendump that shows it (`KEYLAG
 login`: all but the slowest under 250 ms on TCG, 50 ms on KVM, `--key-budget-ms` overrides), the
-password harland, then a terminal on the wallpaper: the interactive rzsh on its pty completes `ec<TAB>` to `echo` and `cat /et<TAB>`
+password harland, then the empty desktop on the wallpaper (desktop 1's dot
+lit, no tile, the clock's panel at the right end of the top margin: `DESKTOP`)
+and, once Alt+Enter asks for one, a terminal: the interactive rzsh on its pty completes `ec<TAB>` to `echo` and `cat /et<TAB>`
 to `/etc/`, echoes `echo` before Enter is typed (live echo), a completed
 `echo hi` shows a line `hi` and a prompt, `echo xyz` with two Lefts and an
 inserted `a` runs as `echo xayz` (the editor edits at the caret, not only at
@@ -31,10 +33,12 @@ recalling that line (ESC [ A reaches the shell's editor), then `ping 1.1.1.1`
 stopped by one Ctrl-C once its first probe line shows (a program parked on
 the network service, not in a sleep, still dies), then /test/numbered
 printing `line 1` to `line 200`, then Shift+PgUp, typed as the tty's escape
-sequence, showing an earlier line and not the last. Then `exit` logs out:
-the same login must come back and stay clean for the settle the first login
+sequence, showing an earlier line and not the last. Then `exit` in that
+last terminal must leave the empty desktop up, not log out (`SESSION`), and
+Alt+Shift+Q logs out (`QUIT`): the same login must come back and stay clean for the settle the first login
 has, deny a wrong password again (its keys timed as `KEYLAG relogin`) and
-open a fresh terminal for harland.
+open a fresh terminal for harland, again on an empty desktop first. Every
+scenario's login goes through that empty desktop and its Alt+Enter.
 The splash's screendump also has to be at least 1400x900 (AGAST #5459):
 below that the frame is the firmware's small default mode, which the loader
 did not raise. The terminal's caret is checked on the screendump too: the
@@ -146,6 +150,8 @@ ECHO_TEN = "e c h o spc t e n ret"
 # Alt+` shows the launcher over the tiles; `term` then Enter launches the
 # Terminal app in a new tiled pane, and Escape puts the launcher away.
 ALT_GRAVE = "alt-grave_accent"
+# The desktop clock's panel (prism/src/session/clock.ritz).
+CLOCK_SRC = ROOT / "projects" / "prism" / "src" / "session" / "clock.ritz"
 # The pointer's arrow as prism/src/compositor/cursor.ritz draws it, and the
 # tablet positions the trail check moves it to, in QEMU's 0..32767 scale:
 # two far apart on the empty desktop 10, then the bottom-right corner, where
@@ -428,8 +434,12 @@ def typed_lf_line(text: str) -> str:
     return typed_line(text).removesuffix("ret") + LINE_FEED
 
 
-# `exit` in the last pane logs out: the login comes back in the same process.
-LOGOUT = typed_line("exit")
+# `exit` in the last pane closes it and leaves the empty desktop up for
+# SESSION_KEPT_S; Alt+Shift+Q then logs out, and the login comes back in the
+# same process.
+LAST_EXIT = typed_line("exit")
+SESSION_KEPT_S = 2.0
+ALT_SHIFT_Q = "alt-shift-q"
 
 # The home-persistence scenario (--home-persist write|read, AGAST #6083): a
 # reboot of the same /home disk must see back what an earlier boot wrote
@@ -627,6 +637,20 @@ MARGIN, PAD, GAP, TILE_BG, TILE_BORDER = load_tile()
 # The cursor block's colour (term/theme.ritz TERM_CURSOR, which
 # session/desk.ritz paints the cursor cell with).
 CURSOR = colour_const("TERM_CURSOR", THEME_SRC.read_text())
+CLOCK_PANEL = colour_const("CLOCK_PANEL", CLOCK_SRC.read_text())
+
+
+def load_clock_width(src: Path = CLOCK_SRC, font: Path = FONT_DATA_SRC) -> int:
+    """The widest the clock's panel gets: CLOCK_CELLS of the larger face's
+    cells and CLOCK_PAD each side, as session/clock.ritz clock_rect sizes it."""
+    text = src.read_text()
+    cells = int(re.search(r"const CLOCK_CELLS: i64 = (\d+)", text).group(1))
+    pad = int(re.search(r"const CLOCK_PAD: i64 = (\d+)", text).group(1))
+    cell_w = int(re.search(r"pub const FONT_CELL_W_LARGE: i64 = (\d+)", font.read_text()).group(1))
+    return cells * cell_w + 2 * pad
+
+
+CLOCK_MAX_W = load_clock_width()
 
 
 def load_dots(src: Path = TILE_SRC) -> tuple[int, int, tuple[int, int, int]]:
@@ -829,6 +853,33 @@ def desktop_is_empty(width: int, height: int, rgb: bytes) -> bool:
     return all(c not in (TILE_BG, TILE_BORDER, ACCENT) for c in (centre, corner))
 
 
+def clock_shown(width: int, height: int, rgb: bytes) -> bool:
+    """Whether the clock's panel is at the right end of the top margin: its
+    right pad, centred in the margin, as session/clock.ritz clock_rect puts
+    it."""
+    margin = min(MARGIN, min(width, height) // 4)
+    return pixel(rgb, width, width - margin - 2, margin // 2) == CLOCK_PANEL
+
+
+def without_clock(width: int, height: int, rgb: bytes) -> bytes:
+    """The frame with the clock's corner of the top margin blacked out, so
+    two frames a minute apart compare equal there."""
+    margin = min(MARGIN, min(width, height) // 4)
+    x0 = max(width - margin - CLOCK_MAX_W, 0) * 3
+    x1 = (width - margin) * 3
+    out = bytearray(rgb)
+    for y in range(min(margin, height)):
+        row = y * width * 3
+        out[row + x0:row + x1] = bytes(x1 - x0)
+    return bytes(out)
+
+
+def desktop_up(width: int, height: int, rgb: bytes) -> bool:
+    """Whether the frame is desktop 1 with no tile on it and the clock up."""
+    return shown_desktop(width, height, rgb) == 1 \
+        and desktop_is_empty(width, height, rgb) and clock_shown(width, height, rgb)
+
+
 def content_rect(rect: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
     """The pane inset by the tile's PAD, as session/tile.ritz does."""
     x, y, w, h = rect
@@ -929,8 +980,11 @@ class Art:
             for x in range(0, width, ART_STEP // 2):
                 if margin <= x < width - margin and margin <= y < height - margin:
                     continue
-                # The desktop indicator sits in the top margin over the wallpaper.
+                # The desktop indicator and the clock sit in the top margin
+                # over the wallpaper.
                 if dots_x0 <= x < dots_x1 and dots_y0 <= y < dots_y1:
+                    continue
+                if y < margin and width - margin - CLOCK_MAX_W <= x < width - margin:
                     continue
                 seen += 1
                 if pixel(rgb, width, x, y) != cover.sample(self.wallpaper, x, y):
@@ -1877,6 +1931,11 @@ def watch(args: argparse.Namespace) -> int:
 
     deadline = start + args.timeout
     phase = "splash"
+    # Where the empty desktop after a login hands over once Alt+Enter is
+    # typed, and whether the first one was kept as a screenshot.
+    after_desktop = "terminal"
+    desktop_seen = False
+    empty_since = 0.0
     login_settle_at = 0.0
     progress_saved = False
     lowest_live = 0
@@ -1976,33 +2035,33 @@ def watch(args: argparse.Namespace) -> int:
                         # The ssh scenario takes the right password first:
                         # the terminal, not the login, is what it proves.
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
-                        phase = "ssh-terminal"
+                        phase, after_desktop = "desktop", "ssh-terminal"
                         time.sleep(0.1)
                         continue
                     if args.ping is not None:
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
-                        phase = "lookup-terminal"
+                        phase, after_desktop = "desktop", "lookup-terminal"
                         time.sleep(0.1)
                         continue
                     if args.vkcube:
                         # The vkcube scenario skips the wrong-password proof.
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
-                        phase = "vk-terminal"
+                        phase, after_desktop = "desktop", "vk-terminal"
                         time.sleep(0.1)
                         continue
                     if args.doom:
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
-                        phase = "doom-terminal"
+                        phase, after_desktop = "desktop", "doom-terminal"
                         time.sleep(0.1)
                         continue
                     if args.dash:
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
-                        phase = "dash-terminal"
+                        phase, after_desktop = "desktop", "dash-terminal"
                         time.sleep(0.1)
                         continue
                     if args.panda is not None:
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
-                        phase = "panda-terminal"
+                        phase, after_desktop = "desktop", "panda-terminal"
                         time.sleep(0.1)
                         continue
                     late = type_timed(qmp, shots, art, face, WRONG, "login", key_budget, deadline)
@@ -2018,7 +2077,19 @@ def watch(args: argparse.Namespace) -> int:
                     save(shots, "denied", shot, field)
                     print("DENIED")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
-                    phase = "terminal"
+                    phase, after_desktop = "desktop", "terminal"
+                time.sleep(0.1)
+                continue
+            if phase == "desktop":
+                # The login opens an empty desktop with its clock: no
+                # terminal until Alt+Enter asks for one.
+                if settled and desktop_up(width, height, rgb):
+                    if not desktop_seen:
+                        save(shots, "desktop", shot, note)
+                        print("DESKTOP empty with the clock, no terminal")
+                        desktop_seen = True
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_ENTER))
+                    phase = after_desktop
                 time.sleep(0.1)
                 continue
             lines = decode(width, height, rgb, face)
@@ -2348,13 +2419,13 @@ def watch(args: argparse.Namespace) -> int:
             if phase == "pointer-empty":
                 if settled and shown_desktop(width, height, rgb) == DESKTOP_COUNT \
                         and desktop_is_empty(width, height, rgb):
-                    pointer_empty = rgb
+                    pointer_empty = without_clock(width, height, rgb)
                     tablet_to(qmp, POINTER_A)
                     phase = "pointer-a"
                 time.sleep(0.1)
                 continue
             if phase == "pointer-a":
-                box = changed_box(width, pointer_empty, rgb)
+                box = changed_box(width, pointer_empty, without_clock(width, height, rgb))
                 if settled and box is not None:
                     if not arrow_sized(box):
                         why = f"the arrow at A changed {box}, more than one {CURSOR_W}x{CURSOR_H} arrow"
@@ -2366,7 +2437,7 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "pointer-b":
-                box = changed_box(width, pointer_empty, rgb)
+                box = changed_box(width, pointer_empty, without_clock(width, height, rgb))
                 if settled and box is not None and box != pointer_box:
                     save(shots, "pointer-b", shot, text)
                     if not arrow_sized(box):
@@ -2379,7 +2450,7 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "pointer-park":
-                box = changed_box(width, pointer_empty, rgb)
+                box = changed_box(width, pointer_empty, without_clock(width, height, rgb))
                 if settled and box is not None and box[2] == width and box[3] == height:
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_ENTER))
                     phase = "chord-ten-open"
@@ -3017,8 +3088,27 @@ def watch(args: argparse.Namespace) -> int:
                 continue
             if phase == "logout-prompt":
                 if last_line_is(lines, "rzsh>"):
-                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(LOGOUT))
-                    phase = "logout"
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(LAST_EXIT))
+                    empty_since = 0.0
+                    phase = "last-exit"
+                time.sleep(0.1)
+                continue
+            if phase == "last-exit":
+                # The last terminal's exit closes its pane and not the
+                # session: the empty desktop stays up, not the login.
+                if art.login_frame(width, height, rgb, face):
+                    why = "exit in the last terminal logged out"
+                    break
+                if settled and desktop_up(width, height, rgb):
+                    if empty_since == 0.0:
+                        empty_since = time.monotonic()
+                    elif time.monotonic() - empty_since >= SESSION_KEPT_S:
+                        save(shots, "last-exit", shot, note)
+                        print("SESSION exit closed the last terminal, the desktop stays")
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_SHIFT_Q))
+                        phase = "logout"
+                else:
+                    empty_since = 0.0
                 time.sleep(0.1)
                 continue
             if phase in ("logout", "relogin-settle", "relogin-denied"):
@@ -3027,6 +3117,7 @@ def watch(args: argparse.Namespace) -> int:
                 on_login = art.login_frame(width, height, rgb, face)
                 if phase == "logout" and on_login and field == art.k.placeholder:
                     save(shots, "logout", shot, field)
+                    print("QUIT Alt+Shift+Q logged out")
                     print("LOGOUT the login came back")
                     login_settle_at = time.monotonic() + LOGIN_SETTLE_S
                     phase = "relogin-settle"
@@ -3046,7 +3137,7 @@ def watch(args: argparse.Namespace) -> int:
                     save(shots, "relogin-denied", shot, field)
                     print("RELOGIN denied a wrong password")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
-                    phase = "relogin"
+                    phase, after_desktop = "desktop", "relogin"
                 time.sleep(0.1)
                 continue
             if phase == "relogin" and terminal_ready(lines):

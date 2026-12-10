@@ -302,9 +302,17 @@ so it must be rebindable and the serial path needs either a prefix key
 | **Alt+Tab** | an alias of `Alt+]`; `Alt+Shift+Tab` of `Alt+[` |
 | **Alt+1..9, Alt+0** | switch to desktop 1..9, 10 |
 | **Alt+`** | toggle the launcher |
+| **Alt+Shift+Q** | quit: log out. Every program the session started is stopped and the greeter comes back. Shift keeps `Alt+Q` a key a program can read |
 
 Repeats of a chord are ignored; in `full`, `Alt+]` and `Alt+[` change which
 pane is shown.
+
+The login opens an empty desktop: no terminal, the wallpaper, the desktop
+dots and a clock (the wall clock's `HH:MM`, at the right end of the top
+margin). A terminal closing, by `exit` or by its window closing, closes its
+pane and never the session, even the last one; only **Alt+Shift+Q** logs
+out. A console with no modifiers types the chords after `Ctrl-A`, as tmux
+does: `Ctrl-A Enter` opens a terminal and `Ctrl-A Q` logs out.
 
 ## Window manager
 

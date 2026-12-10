@@ -11,8 +11,10 @@
 # boots run the command line `make prism` boots, read from the Makefile
 # (`print-prism-cmdline`, `-- mode=prism`), so the desktop and the chords are
 # proved on the mode a person gets (AGAST #5722, #5723): init runs the v1
-# desktop, /bin/prism_session. After the login the terminal must be one tile
-# inside the margin, its rim drawn, with the wallpaper around it: a
+# desktop, /bin/prism_session. The login opens an empty desktop, desktop 1's
+# dot lit, no tile and the clock at the right of the top margin (AGAST
+# #6260); every boot then types Alt+Enter for its terminal, which must be one
+# tile inside the margin, its rim drawn, with the wallpaper around it: a
 # fullscreen terminal fails. The M1.5 stage below is the one that boots the
 # split session (`-- mode=prism-v2`). The session starts one interactive
 # /bin/rzsh on a pseudo-terminal:
@@ -64,8 +66,9 @@
 # kernel's clock (/sys/storage), and keys typed while a small copy into
 # /home saves in the background reach the screen within the key budget.
 # `PRISM_STAGES=home` runs these alone. Each session
-# boot also logs out: `exit` in the last pane must bring the login back, deny
-# a wrong password and open a new terminal, and the serial boot's COM1 must
+# boot also logs out: `exit` in the last pane must leave the empty desktop up
+# and the session running, then Alt+Shift+Q must bring the login back, which
+# must deny a wrong password and open a new terminal, and the serial boot's COM1 must
 # show both logins announced by the same process id. Each key of both wrong
 # passwords is timed from send-key to the screendump that shows it in the
 # field (KEYLAG login, KEYLAG relogin): all but the slowest under 250 ms on TCG, 50 ms on KVM.
@@ -694,7 +697,10 @@ stage_session() {
                       "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen" \
                       "${CHORD_MARKERS[@]}" \
                       "KEYLAG login" "KEYLAG relogin" \
-                      "DENIED" "LOGOUT the login came back" "RELOGIN denied a wrong password" "RELOGIN terminal"; do
+                      "DENIED" "DESKTOP empty with the clock, no terminal" \
+                      "SESSION exit closed the last terminal, the desktop stays" \
+                      "QUIT Alt+Shift+Q logged out" "LOGOUT the login came back" \
+                      "RELOGIN denied a wrong password" "RELOGIN terminal"; do
             if ! printf '%s\n' "$out" | grep -qF "$marker"; then
                 echo "FAIL: the Prism terminal did not report '$marker' (AGAST #5474)" >&2
                 rc=1
@@ -709,6 +715,7 @@ stage_session() {
     echo "PASS: each key of both wrong passwords reached the login field within the key budget"
     echo "PASS: the shell echoed keys before Enter, the editor inserted at the caret, and clear left only a prompt"
     echo "PASS: one Ctrl-C stopped a running ping and returned the prompt"
+    echo "PASS: the login opens an empty desktop with its clock, the last terminal's exit keeps the session, and Alt+Shift+Q logs out"
     echo "PASS: Alt+Enter tiles terminals, Alt+Space cycles the layout, Alt+1..Alt+0 switch among ten desktops, exit retiles, and Alt+\` launches into a tile"
     echo "PASS: deckard --help, grab --help and ssh-keygen -h ran from the shell"
     echo "PASS: Indium renders at $(resolution "$out") (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
@@ -774,7 +781,7 @@ stage_ps2() {
     out="$(boot ps2 none ps2)" || rc=1
     printf '%s\n' "$out"
     if [ "$rc" -eq 0 ]; then
-        for marker in "TILE one terminal tile inside the margin" \
+        for marker in "DESKTOP empty with the clock, no terminal" "TILE one terminal tile inside the margin" \
                       "KEYLAG login" "ECHO before Enter" "CLEAR" "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen" \
                       "${CHORD_MARKERS[@]}"; do
             if ! printf '%s\n' "$out" | grep -qF "$marker"; then
@@ -798,7 +805,7 @@ stage_virtio_gpu() {
     printf '%s\n' "$out"
     boot_times virtio-gpu "$log"
     if [ "$rc" -eq 0 ]; then
-        for marker in "TILE one terminal tile inside the margin" \
+        for marker in "DESKTOP empty with the clock, no terminal" "TILE one terminal tile inside the margin" \
                       "KEYLAG login" "ECHO before Enter" "CLEAR"; do
             if ! printf '%s\n' "$out" | grep -qF "$marker"; then
                 echo "FAIL: the virtio-gpu boot did not report '$marker' (AGAST #5821)" >&2

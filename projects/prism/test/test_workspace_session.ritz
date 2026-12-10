@@ -1,0 +1,169 @@
+# test_workspace_session.ritz - how long the session lasts, as `make prism`
+# delivers the keys: evdev events into Workspace.key_event.
+#
+# The login opens a desktop with no terminal on it. Alt+Enter opens one, any
+# number of times; a terminal's program exiting closes its pane, the last
+# one too, and the session goes on with an empty desktop. Only Alt+Shift+Q
+# ends it, and it stops every program still running.
+
+import ritzlib.input { InputEvent, EV_KEY, KEY_PRESS, KEY_RELEASE }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+
+import backend.scanout { RamFrame }
+import session.clock { CLOCK_PANEL, clock_rect }
+import session.desk { Session }
+import session.tile { tile_rect }
+import session.workspace { Workspace, workspace_paint }
+import term.terminal { Terminal, spawn }
+import types.picture { Picture }
+import types.rect { Rect }
+
+const W: i64 = 640
+const H: i64 = 400
+const WALLPAPER: u32 = 0x00203040
+const WAIT_MS: i64 = 5000
+const POLL_MS: i64 = 5
+
+# The evdev codes of the chord keys.
+const KEY_ALT: u16 = 56
+const KEY_SHIFT: u16 = 42
+const KEY_ENTER: u16 = 28
+const KEY_Q: u16 = 16
+# The console byte that arms a chord.
+const CTRL_A: u8 = 0x01
+
+fn key(code: u16, value: i32) -> InputEvent
+    InputEvent { kind: EV_KEY, code: code, value: value }
+
+# Alt held, `code` struck, both let go.
+fn chord(ws: @&Workspace, code: u16)
+    ws.key_event(key(KEY_ALT, KEY_PRESS))
+    ws.key_event(key(code, KEY_PRESS))
+    ws.key_event(key(code, KEY_RELEASE))
+    ws.key_event(key(KEY_ALT, KEY_RELEASE))
+
+# Alt+Shift+Q.
+fn quit(ws: @&Workspace)
+    ws.key_event(key(KEY_ALT, KEY_PRESS))
+    ws.key_event(key(KEY_SHIFT, KEY_PRESS))
+    ws.key_event(key(KEY_Q, KEY_PRESS))
+    ws.key_event(key(KEY_Q, KEY_RELEASE))
+    ws.key_event(key(KEY_SHIFT, KEY_RELEASE))
+    ws.key_event(key(KEY_ALT, KEY_RELEASE))
+
+fn wallpaper() -> Picture
+    Picture.solid(W, H, WALLPAPER)
+
+# A desktop whose one pane runs `/bin/sh -c line`; None where this host
+# cannot open a pty.
+fn desktop_running(line: StrView) -> Option<Workspace>
+    let argv: [3]StrView = ["sh", "-c", line]
+    let terminal: Terminal = match spawn("/bin/sh", @argv, 40, 10)
+        Ok(t) => t
+        Err(_) => return None
+    let session: Session = Session.pane(tile_rect(W, H))
+    Some(Workspace.with_terminal(session, terminal, wallpaper(), W, H))
+
+# Pump and reap until no pane is left or the deadline passes.
+fn wait_for_no_panes(ws: @&Workspace) -> bool
+    let deadline: i64 = now_millis() + WAIT_MS
+    while now_millis() < deadline
+        let _pumped: bool = ws.pump()
+        let _reaped: bool = ws.reap()
+        if ws.pane_count() == 0
+            return true
+        sleep_ms(POLL_MS)
+    false
+
+[[test]]
+fn test_a_new_desktop_has_no_terminal_and_its_clock() -> i32
+    var ws: Workspace = Workspace.new(wallpaper(), W, H)
+    assert ws.pane_count() == 0, "the login opens no terminal"
+    assert not ws.logged_out(), "an empty desktop is a session"
+    assert ws.focused_session().is_none(), "nothing takes keys"
+    var frame: RamFrame = RamFrame.new(W, H)
+    workspace_paint(@&ws, @&frame)
+    assert frame.pixel(W / 2, H / 2) == WALLPAPER, "the wallpaper where a tile would be"
+    let r: Rect = clock_rect(W, H)
+    let right: i64 = (r.left() as i64) + (r.width as i64) - 2
+    let middle: i64 = (r.top() as i64) + (r.height as i64) / 2
+    assert frame.pixel(right, middle) == CLOCK_PANEL, "the clock is on the desktop"
+    0
+
+[[test]]
+fn test_alt_enter_opens_a_terminal_each_time() -> i32
+    var ws: Workspace = Workspace.new(wallpaper(), W, H)
+    chord(@&ws, KEY_ENTER)
+    assert ws.pane_count() == 1, "the first terminal"
+    assert ws.focused_session().is_some(), "it takes the keys"
+    chord(@&ws, KEY_ENTER)
+    chord(@&ws, KEY_ENTER)
+    assert ws.pane_count() == 3, "as many as are asked for"
+    assert not ws.logged_out(), "opening is not quitting"
+    0
+
+[[test]]
+fn test_the_last_terminals_exit_keeps_the_session() -> i32
+    var ws: Workspace = match desktop_running("exit 0")
+        Some(w) => w
+        None => return 0
+    assert wait_for_no_panes(@&ws), "the exited program's pane closes"
+    assert not ws.logged_out(), "closing the last terminal does not log out"
+    chord(@&ws, KEY_ENTER)
+    assert ws.pane_count() == 1, "Alt+Enter opens a terminal again"
+    0
+
+[[test]]
+fn test_alt_shift_q_logs_out_and_stops_every_program() -> i32
+    var ws: Workspace = match desktop_running("sleep 60")
+        Some(w) => w
+        None => return 0
+    chord(@&ws, KEY_ENTER)
+    quit(@&ws)
+    assert ws.logged_out(), "Alt+Shift+Q logs out"
+    assert ws.pane_count() == 0, "every terminal is closed"
+    assert ws.focused_session().is_none(), "nothing is left to type into"
+    0
+
+[[test]]
+fn test_alt_shift_q_logs_out_of_an_empty_desktop() -> i32
+    var ws: Workspace = Workspace.new(wallpaper(), W, H)
+    quit(@&ws)
+    assert ws.logged_out(), "no terminal is needed to log out"
+    0
+
+[[test]]
+fn test_the_clock_repaints_when_its_minute_changes() -> i32
+    var ws: Workspace = Workspace.new(wallpaper(), W, H)
+    var frame: RamFrame = RamFrame.new(W, H)
+    let _first: bool = ws.tick_clock(Some(10 * 3600))
+    workspace_paint(@&ws, @&frame)
+    let before: u32 = frame.digest()
+    assert not ws.tick_clock(Some(10 * 3600 + 30)), "the same minute"
+    assert not ws.needs_paint(), "nothing to repaint"
+    assert ws.tick_clock(Some(10 * 3600 + 60)), "the next minute"
+    assert ws.needs_paint(), "the clock repaints"
+    workspace_paint(@&ws, @&frame)
+    assert frame.digest() != before, "the new minute is on the frame"
+    0
+
+# A console with no input device types the chords after a Ctrl-A.
+[[test]]
+fn test_console_ctrl_a_enter_opens_and_ctrl_a_q_logs_out() -> i32
+    var ws: Workspace = Workspace.new(wallpaper(), W, H)
+    ws.key_byte(CTRL_A)
+    ws.key_byte('\r')
+    assert ws.pane_count() == 1, "Ctrl-A Enter opens a terminal"
+    ws.key_byte('Q')
+    assert not ws.logged_out(), "a Q alone is typed"
+    ws.key_byte(CTRL_A)
+    ws.key_byte(CTRL_A)
+    ws.key_byte('Q')
+    assert not ws.logged_out(), "Ctrl-A Ctrl-A types a Ctrl-A, and the Q after it"
+    ws.key_byte(CTRL_A)
+    ws.key_byte('Q')
+    assert ws.logged_out(), "Ctrl-A Q logs out"
+    0

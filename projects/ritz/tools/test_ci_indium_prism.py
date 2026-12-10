@@ -912,12 +912,12 @@ def test_prism_session_runs_one_interactive_shell_on_a_pty():
     assert "term_enter_raw" in boot, "the console's stdin is raw"
     assert "wait_readable" in boot, "the pty master is polled, not blocked on"
     assert "fb_epoch" in boot, "a client that maps the frame owns it"
-    assert "self.logged_out = true" in workspace, "the last shell's exit logs out"
+    assert "ChordAction.Quit =>" in workspace, "Alt+Shift+Q, not the last shell's exit, logs out"
 
 
 @pytest.mark.unit
 def test_logout_returns_to_the_login_in_the_same_process():
-    """AGAST #5564: `exit` in the last pane ends the desktop, and the session
+    """AGAST #5564, #6260: Alt+Shift+Q ends the desktop, and the session
     loops back to its login instead of restarting the shell or exiting, so
     the display stays with the one process that announces its pid."""
     boot = (PROJECTS / "prism" / "src" / "boot.ritz").read_text()
@@ -929,15 +929,19 @@ def test_logout_returns_to_the_login_in_the_same_process():
 
 @pytest.mark.unit
 def test_boot_script_requires_logout_and_a_second_login():
-    """The gate covers a failed and a successful login, a logout back to the
-    login, and the same session pid on both logins."""
+    """The gate covers a failed and a successful login onto an empty desktop,
+    the last terminal's exit keeping the session, Alt+Shift+Q back to the
+    login, and the same session pid on both logins (AGAST #6260)."""
     text = BOOT_SCRIPT.read_text()
-    for marker in ("DENIED", "LOGOUT the login came back",
+    for marker in ("DENIED", "DESKTOP empty with the clock, no terminal",
+                   "SESSION exit closed the last terminal, the desktop stays",
+                   "QUIT Alt+Shift+Q logged out", "LOGOUT the login came back",
                    "RELOGIN denied a wrong password", "RELOGIN terminal"):
         assert f'"{marker}"' in text, marker
     assert "same_session_pid" in text and "prism: logged out" in text, text
     ps = _prism_session()
-    assert ps.LOGOUT == "e x i t ret", ps.LOGOUT
+    assert ps.LAST_EXIT == "e x i t ret", ps.LAST_EXIT
+    assert ps.ALT_SHIFT_Q == "alt-shift-q", ps.ALT_SHIFT_Q
 
 
 @pytest.mark.integration
