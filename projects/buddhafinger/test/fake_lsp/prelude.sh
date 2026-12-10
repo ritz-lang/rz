@@ -6,7 +6,8 @@
 #   read_msg      read one frame; its body goes to $D/msg.$n (n counts from 1)
 #   send BODY     write BODY as a frame (ASCII bodies: dash's ${#} counts bytes)
 #   version       the "version" in the last message read
-#   wait_for F    wait until the test creates $D/F
+#   wait_for F    wait until the test creates $D/F, or exit once the test
+#                 is gone (it reads no stdin, so it would never see EOF)
 D=$(dirname "$0")
 cr=$(printf '\r')
 n=0
@@ -23,5 +24,19 @@ read_msg() {
 }
 send() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
 version() { sed -n 's/.*"version":\([0-9]*\).*/\1/p' "$D/msg.$n" | head -n 1; }
-wait_for() { while [ ! -e "$D/$1" ]; do sleep 0.01; done; }
+# A test that aborts, or a runner that kills it on timeout, never creates F:
+# the server is then reparented, and polling on would orphan it for good.
+# Field 4 of /proc/$$/stat is the parent now ($PPID is the one at start);
+# `read` is a builtin, so the check costs no fork and no PID can be reused.
+orphaned() {
+  read -r st < "/proc/$$/stat"
+  set -- ${st##*) }
+  [ "$2" != "$PPID" ]
+}
+wait_for() {
+  while [ ! -e "$D/$1" ]; do
+    orphaned && exit 0
+    sleep 0.01
+  done
+}
 CAPS='{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"definitionProvider":true}}}'
