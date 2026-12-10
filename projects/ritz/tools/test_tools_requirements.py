@@ -99,6 +99,7 @@ LOCAL_MODULES = {
     "standard_report",  # docs/STANDARD.md's conformance report (AGAST #1344)
     "toml_corpus",  # tools/toml_corpus.py, the tomllib corpus reference (#5099)
     "undefined_names",  # tools/undefined_names.py, the F821 ratchet (AGAST #5692)
+    "ticket_refs",  # tools/ticket_refs.py, the census of tickets in comments
     # ritz0's compiler and ritz/resolve.py, on sys.path by the test that
     # imports them (test_nexus_r59_worlds.py, AGAST #4158)
     "ritz0",

@@ -6,6 +6,7 @@ the `--unit-plan` / `--unit-file` entry points `rz test --all -j N`
 schedules. build.py re-exports all of it.
 """
 
+import importlib.util
 import os
 import re
 import signal
@@ -675,7 +676,20 @@ def run_tests(pkg_dir: Path, config: dict, compiler: str = "ritz0",
     if not tests_found:
         print(f"  ⚠ No tests found, skipping")
 
+    if not ticket_refs_hold(pkg_dir):
+        all_passed = False
+
     return all_passed
+
+
+def ticket_refs_hold(pkg_dir: Path) -> bool:
+    """The package's ticket references in comments are within its pin
+    (tools/ticket_refs.py); it prints each breach."""
+    spec = importlib.util.spec_from_file_location(
+        "ticket_refs", Path(__file__).resolve().parent / "tools" / "ticket_refs.py")
+    ticket_refs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ticket_refs)
+    return ticket_refs.check(*ticket_refs.package_counts(pkg_dir))
 
 
 _FUZZ_RUNNER = None

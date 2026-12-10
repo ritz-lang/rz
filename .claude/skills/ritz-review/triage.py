@@ -28,6 +28,7 @@ could not). The same module gives the review bot its diff parser.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
 import subprocess
@@ -38,6 +39,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 STANDARD_REPORT = ROOT / "projects/ritz/tools/standard_report.py"
+# The ticket-reference census `./rz test` pins.
+_spec = importlib.util.spec_from_file_location("ticket_refs", ROOT / "projects/ritz/tools/ticket_refs.py")
+ticket_refs = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ticket_refs)
 RITZ_METRICS = ROOT / "projects/larb/tools/ritz-metrics/ritz_metrics.py"
 
 BOOK = ".claude/skills/ritz/"
@@ -283,7 +288,8 @@ def scan_ritz(f: FileDiff) -> tuple:
                 run += 1
                 longest = max(longest, run)
             reasons = []
-            if _TICKET.search(comment) or _DATE.search(comment):
+            if ticket_refs.cites_ticket("# " + comment) or (
+                    _TICKET.search(comment) and not ticket_refs.OPEN_MARKER.match("# " + comment)) or _DATE.search(comment):
                 tickets += 1
                 reasons.append("a ticket or a date")
             if _HISTORY.search(comment):
@@ -534,7 +540,14 @@ def process_checks(files: list) -> list:
                 reason = raw.split(":", 2)[-1].strip() if raw.count(":") >= 2 else ""
                 note = "a new exemption: is the boundary raw by nature?" if len(reason) >= 12 else "a new exemption with no real reason"
                 out.append(("B2", path, no, note, raw.strip()))
-        if "test_standard_pins/" in path or path.endswith("test_standard_callers.py") or path.endswith("_ratchet.py"):
+        if not path.endswith((".ritz", ".md")):
+            for no, raw in f.added:
+                if any(ticket_refs.cites_ticket(c) for _n, c in ticket_refs.comments(path, raw)):
+                    note = ("a ticket in a comment: the commit message has it; "
+                            "an open bug behind an oddity is `# open #N: <why>`")
+                    out.append(("B5", path, no, note, raw.strip()))
+        if "test_standard_pins/" in path or path.endswith(
+                ("test_standard_callers.py", "_ratchet.py", "ticket_ref_pins.toml")):
             old = {re.sub(r"\d+", "N", t.strip()): t for _n, t in f.removed}
             for no, raw in f.added:
                 was = old.get(re.sub(r"\d+", "N", raw.strip()))

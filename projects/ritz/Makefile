@@ -189,7 +189,8 @@ TOOLS_RATCHETS_NODES = tools/test_project_root_hygiene.py::test_no_merge_or_edit
 	tools/test_build_stray_tests_dir.py::test_no_package_in_the_repo_has_stray_tests \
 	tools/test_repo_cleanup.py::test_no_transcripts_or_generated_assets_are_tracked \
 	tools/test_room_account.py::test_repo_names_no_account_dirs \
-	tools/test_rz_names.py::test_old_cli_name_only_in_rename_notes
+	tools/test_rz_names.py::test_old_cli_name_only_in_rename_notes \
+	tools/test_ticket_refs.py::test_real_tree_within_pins
 
 #
 # The ratchets under ritz0/tests run too (AGAST #4622: train 2026-11-24 went

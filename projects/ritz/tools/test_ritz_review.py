@@ -266,6 +266,18 @@ def check_a_comment_that_says_what_code_cannot_is_left_alone():
     assert [line for line in DEAD if "B5" not in leads_for(line)] == []
 
 
+def check_ticket_references_follow_the_census():
+    """The `# open #N:` marker is the one ticket a comment may name, in any
+    language the census pins; a ticket in a string is not a comment."""
+    assert "B5" not in leads_for("# open #4119: the emitter drops the alignment")
+    assert "B5" in leads_for("# landed by ritz-task-6227")
+    assert "B5" in leads_for("# open #4119: as in AGAST #5016")
+    py = triage.FileDiff(path="projects/foo/tools/t.py", added=[
+        (1, "x = 1  # AGAST #4119"), (2, 'y = "AGAST #4119"'), (3, "# open #4119: why")])
+    sh = triage.FileDiff(path="projects/foo/test.sh", added=[(4, "echo ok  # (#5016)")])
+    assert [(lead[0], lead[2]) for lead in triage.process_checks([py, sh])] == [("B5", 1), ("B5", 4)]
+
+
 def check_comment_density_is_reported_and_judged():
     chatty = triage.FileDiff(path="p/x.ritz", added=[
         (n, f"    let v{n} = f({n})   # set v{n}") for n in range(1, 21)])
@@ -306,6 +318,9 @@ def check_a_raised_pin_is_a_lead_and_a_lowered_one_is_not():
                                removed=[(5, f'    "valet": {old},')], added=[(5, f'    "valet": {new},')])
     assert [lead[0] for lead in triage.process_checks([pin(206, 207)])] == ["B3"]
     assert triage.process_checks([pin(206, 205)]) == []
+    census = triage.FileDiff(path="projects/ritz/tools/ticket_ref_pins.toml",
+                             removed=[(9, "ritz = 11703")], added=[(9, "ritz = 11704")])
+    assert [lead[0] for lead in triage.process_checks([census])] == ["B3"]
 
 
 def check_exemptions_and_known_failures_are_leads():
@@ -947,6 +962,7 @@ def test_triage_reads_comments():
     check_a_comment_that_carries_history_is_a_b5_lead()
     check_a_comment_that_says_what_code_cannot_is_left_alone()
     check_comment_density_is_reported_and_judged()
+    check_ticket_references_follow_the_census()
 
 @pytest.mark.unit
 def test_triage_reads_pins_exemptions_and_known_failures():

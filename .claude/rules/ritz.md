@@ -170,7 +170,11 @@ what the code does. A comment is for what the code cannot say.
   names the ticket; `git blame` and `git log -L` give the lineage of any
   line. A comment that repeats it is clutter the day it lands and wrong soon
   after. The one ticket a comment may name is an *open* one behind a
-  deliberate oddity, so the reader knows when the oddity can go.
+  deliberate oddity, so the reader knows when the oddity can go. It takes one
+  fixed form, which opens the comment: `# open #N: <why>`. A job lists them
+  (`projects/ritz/tools/ticket_refs.py --open`) to check each is still open;
+  every other ticket reference in a comment counts against the project's pin
+  (`ticket_ref_pins.toml`, run by `./rz test`), a ceiling that only falls.
 
 If deleting a comment loses nothing a reader needs, delete it. A diff that
 litters code with history is rejected at review (REVIEW.md B5).
