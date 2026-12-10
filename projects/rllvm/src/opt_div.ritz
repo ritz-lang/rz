@@ -1,0 +1,422 @@
+# opt_div: a variable divided or remaindered by a non-zero constant becomes a
+# multiply and shifts (Hacker's Delight, ch. 10). Division by zero stays a
+# division, and so does a signed division of the type's minimum by -1.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.opt_ir
+
+# The multiply a unsigned division lowers to.
+struct UMagic
+    magic: i64
+    pre: i64
+    post: i64
+    is_add: bool
+
+# The multiply a signed division lowers to, before the sign correction.
+struct SMagic
+    magic: i64
+    shift: i64
+
+# Rewrite constant integer division and remainder in `m`. True when a
+# division was replaced.
+pub fn fold_div(m: @&Module) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and div_fn(m, @f)
+            changed = true
+        fi += 1
+    changed
+
+fn div_fn(m: @&Module, f: @Function) -> bool
+    var changed: bool = false
+    var b: i64 = 0
+    while b < f.nblocks
+        let bi: i64 = f.first_block + b
+        let blk: Block = m.blocks.get(bi)
+        var keep: Vec<i64> = vec_new<i64>()
+        var grew: bool = false
+        var k: i64 = 0
+        while k < blk.count
+            let at: i64 = blk.first + k
+            let inst: Inst = m.insts.get(at)
+            if rewrite_div(m, f, @inst, @&keep)
+                grew = true
+            else
+                keep.push(at)
+            k += 1
+        if grew
+            rebuild_block(m, bi, @keep)
+            changed = true
+        b += 1
+    changed
+
+fn rewrite_div(m: @&Module, f: @Function, inst: @Inst, keep: @&Vec<i64>) -> bool
+    if inst.name.len == 0 or inst.count != 2 or not div_op(inst.op)
+        return false
+    let bits: i64 = int_width(m, operand(m, inst, 0))
+    if not width_ok(bits, signed_op(inst.op))
+        return false
+    match int_of(m, operand(m, inst, 1))
+        None => false
+        Some(raw) =>
+            let d: i64 = mask_bits(raw, bits)
+            if d == 0
+                return false
+            let signed: bool = signed_op(inst.op)
+            if signed and signed_trap(d, bits)
+                return false
+            let dividend: i64 = operand(m, inst, 0)
+            let divisor: i64 = operand(m, inst, 1)
+            let ty: i64 = operand_type(m, dividend)
+            match quotient(m, ty, bits, dividend, d, signed, keep)
+                None => false
+                Some(q) =>
+                    let result: i64 = if rem_op(inst.op) then remainder(m, ty, bits, dividend, divisor, d, q, signed, keep) else q
+                    rauw(m, f, inst.name, result)
+                    true
+
+fn div_op(op: Opcode) -> bool
+    op == Opcode.UDiv or op == Opcode.SDiv or op == Opcode.URem or op == Opcode.SRem
+
+fn signed_op(op: Opcode) -> bool
+    op == Opcode.SDiv or op == Opcode.SRem
+
+fn rem_op(op: Opcode) -> bool
+    op == Opcode.URem or op == Opcode.SRem
+
+# i1 is too narrow for the multiply, and a width between 32 and 64 does not
+# fit the product this pass emits.
+fn width_ok(bits: i64, signed: bool) -> bool
+    if bits == 64
+        return true
+    if signed
+        return bits >= 3 and bits <= 32
+    bits >= 2 and bits <= 32
+
+# Signed division of the minimum by -1 does not fit the result type.
+fn signed_trap(d: i64, bits: i64) -> bool
+    let s: i64 = sext_bits(d, bits)
+    let min_bits: i64 = mask_bits(1 << (bits - 1), bits)
+    s == -1 or (neg_bit(d, bits) and mask_bits(d, bits) == min_bits)
+
+fn quotient(m: @&Module, ty: i64, bits: i64, n: i64, d: i64, signed: bool, keep: @&Vec<i64>) -> Option<i64>
+    if not signed
+        match shift_of_pow2(d, bits)
+            Some(sh) => return Some(shift_right(m, ty, n, sh, keep))
+            None => pass
+        match magic_u(d, bits, 0)
+            None => return None
+            Some(info) =>
+                if info.is_add and info.pre != 0
+                    return None
+                return Some(emit_udiv(m, ty, bits, n, info, keep))
+    if sext_bits(d, bits) == 1
+        return Some(n)
+    match magic_s(d, bits)
+        None => None
+        Some(info) => Some(emit_sdiv(m, ty, bits, n, d, info, keep))
+
+# `n - q * d` at `ty`. An unsigned power of two is a mask; a signed one is not,
+# because the remainder keeps the dividend's sign.
+fn remainder(m: @&Module, ty: i64, bits: i64, n: i64, divisor: i64, d: i64, q: i64, signed: bool, keep: @&Vec<i64>) -> i64
+    if not signed
+        match shift_of_pow2(d, bits)
+            Some(sh) =>
+                if sh == 0
+                    return add_int(m, ty, 0)
+                return binary(m, Opcode.And, ty, n, add_int(m, ty, mask_bits(d -% 1, bits)), keep)
+            None => pass
+    if signed and sext_bits(d, bits) == 1
+        return add_int(m, ty, 0)
+    let prod: i64 = binary(m, Opcode.Mul, ty, q, divisor, keep)
+    binary(m, Opcode.Sub, ty, n, prod, keep)
+
+fn shift_right(m: @&Module, ty: i64, n: i64, sh: i64, keep: @&Vec<i64>) -> i64
+    if sh == 0
+        return n
+    binary(m, Opcode.LShr, ty, n, add_int(m, ty, sh), keep)
+
+fn emit_udiv(m: @&Module, ty: i64, bits: i64, n: i64, info: UMagic, keep: @&Vec<i64>) -> i64
+    var q: i64 = n
+    if info.pre > 0
+        q = binary(m, Opcode.LShr, ty, q, add_int(m, ty, info.pre), keep)
+    let magic: i64 = add_int(m, ty, info.magic)
+    q = mulhu(m, ty, bits, q, magic, keep)
+    if info.is_add
+        let diff: i64 = binary(m, Opcode.Sub, ty, n, q, keep)
+        let half: i64 = binary(m, Opcode.LShr, ty, diff, add_int(m, ty, 1), keep)
+        q = binary(m, Opcode.Add, ty, half, q, keep)
+    if info.post > 0
+        q = binary(m, Opcode.LShr, ty, q, add_int(m, ty, info.post), keep)
+    q
+
+fn emit_sdiv(m: @&Module, ty: i64, bits: i64, n: i64, d: i64, info: SMagic, keep: @&Vec<i64>) -> i64
+    let magic: i64 = add_int(m, ty, info.magic)
+    var q: i64 = mulhs(m, ty, bits, n, magic, info.magic, keep)
+    let fac: i64 = factor_of(d, info.magic, bits)
+    if fac == 1
+        q = binary(m, Opcode.Add, ty, q, n, keep)
+    else if fac == -1
+        q = binary(m, Opcode.Sub, ty, q, n, keep)
+    if info.shift > 0
+        q = binary(m, Opcode.AShr, ty, q, add_int(m, ty, info.shift), keep)
+    let sign: i64 = binary(m, Opcode.LShr, ty, q, add_int(m, ty, bits - 1), keep)
+    binary(m, Opcode.Add, ty, q, sign, keep)
+
+# High half of an unsigned product. Below 64 bits the product fits a wrapping
+# i64 multiply; at 64 bits it is four 32-bit multiplies.
+fn mulhu(m: @&Module, ty: i64, bits: i64, a: i64, b: i64, keep: @&Vec<i64>) -> i64
+    if bits >= 64
+        return mulhu64(m, a, b, keep)
+    let wide_a: i64 = cast(m, Opcode.ZExt, TY_I64, a, keep)
+    let wide_b: i64 = cast(m, Opcode.ZExt, TY_I64, b, keep)
+    let prod: i64 = binary(m, Opcode.Mul, TY_I64, wide_a, wide_b, keep)
+    let hi: i64 = binary(m, Opcode.LShr, TY_I64, prod, add_int(m, TY_I64, bits), keep)
+    cast(m, Opcode.Trunc, ty, hi, keep)
+
+fn mulhu64(m: @&Module, a: i64, b: i64, keep: @&Vec<i64>) -> i64
+    let mask: i64 = add_int(m, TY_I64, low_ones(32))
+    let half: i64 = add_int(m, TY_I64, 32)
+    let a0: i64 = binary(m, Opcode.And, TY_I64, a, mask, keep)
+    let a1: i64 = binary(m, Opcode.LShr, TY_I64, a, half, keep)
+    let b0: i64 = binary(m, Opcode.And, TY_I64, b, mask, keep)
+    let b1: i64 = binary(m, Opcode.LShr, TY_I64, b, half, keep)
+    let low: i64 = binary(m, Opcode.Mul, TY_I64, a0, b0, keep)
+    let k0: i64 = binary(m, Opcode.LShr, TY_I64, low, half, keep)
+    let mid: i64 = binary(m, Opcode.Add, TY_I64, binary(m, Opcode.Mul, TY_I64, a1, b0, keep), k0, keep)
+    let w1: i64 = binary(m, Opcode.And, TY_I64, mid, mask, keep)
+    let w2: i64 = binary(m, Opcode.LShr, TY_I64, mid, half, keep)
+    let cross: i64 = binary(m, Opcode.Add, TY_I64, binary(m, Opcode.Mul, TY_I64, a0, b1, keep), w1, keep)
+    let k1: i64 = binary(m, Opcode.LShr, TY_I64, cross, half, keep)
+    let high: i64 = binary(m, Opcode.Add, TY_I64, binary(m, Opcode.Mul, TY_I64, a1, b1, keep), w2, keep)
+    binary(m, Opcode.Add, TY_I64, high, k1, keep)
+
+# Signed high half: the unsigned high half, minus each negative operand.
+fn mulhs(m: @&Module, ty: i64, bits: i64, n: i64, magic: i64, magic_bits: i64, keep: @&Vec<i64>) -> i64
+    let hu: i64 = mulhu(m, ty, bits, n, magic, keep)
+    let sign: i64 = binary(m, Opcode.AShr, ty, n, add_int(m, ty, bits - 1), keep)
+    let corr: i64 = binary(m, Opcode.And, ty, sign, magic, keep)
+    var q: i64 = binary(m, Opcode.Sub, ty, hu, corr, keep)
+    if neg_bit(magic_bits, bits)
+        q = binary(m, Opcode.Sub, ty, q, n, keep)
+    q
+
+# +1 when the magic is negative and the divisor is not, -1 the other way.
+fn factor_of(d: i64, magic: i64, bits: i64) -> i64
+    let d_neg: bool = neg_bit(d, bits)
+    let m_neg: bool = neg_bit(magic, bits)
+    if not d_neg and m_neg
+        return 1
+    if d_neg and not m_neg and mask_bits(magic, bits) != 0
+        return -1
+    0
+
+fn shift_of_pow2(d: i64, bits: i64) -> Option<i64>
+    let v: i64 = mask_bits(d, bits)
+    if v == 0
+        return None
+    var n: i64 = v
+    var sh: i64 = 0
+    while (n & 1) == 0
+        n = lshr1(n, bits)
+        sh += 1
+        if sh >= bits
+            return None
+    if n == 1 then Some(sh) else None
+
+# --------------------------------------------------------------------- magic
+
+fn magic_u(d0: i64, bits: i64, leading: i64) -> Option<UMagic>
+    if leading < 0 or leading >= bits
+        return None
+    let d: i64 = mask_bits(d0, bits)
+    if d == 0
+        return None
+    let sign: i64 = 1 << (bits - 1)
+    let signed_max: i64 = mask_bits(sign -% 1, bits)
+    let all_ones: i64 = low_ones(bits - leading)
+    let t: i64 = u_sub(u_add(all_ones, 1, bits), d, bits)
+    let nc: i64 = u_sub(all_ones, u_rem(t, d, bits), bits)
+    if nc == 0
+        return None
+    var is_add: bool = false
+    var p: i64 = bits - 1
+    var q1: i64 = u_div(sign, nc, bits)
+    var r1: i64 = u_rem(sign, nc, bits)
+    var q2: i64 = u_div(signed_max, d, bits)
+    var r2: i64 = u_rem(signed_max, d, bits)
+    var guard: i64 = 0
+    loop
+        guard += 1
+        if guard > bits * 2 + 4
+            return None
+        p += 1
+        if u_ge(r1, u_sub(nc, r1, bits))
+            q1 = u_add(shl1(q1, bits), 1, bits)
+            r1 = u_sub(shl1(r1, bits), nc, bits)
+        else
+            q1 = shl1(q1, bits)
+            r1 = shl1(r1, bits)
+        if u_ge(u_add(r2, 1, bits), u_sub(d, r2, bits))
+            if u_ge(q2, signed_max)
+                is_add = true
+            q2 = u_add(shl1(q2, bits), 1, bits)
+            r2 = u_sub(u_add(shl1(r2, bits), 1, bits), d, bits)
+        else
+            if u_ge(q2, sign)
+                is_add = true
+            q2 = shl1(q2, bits)
+            r2 = u_add(shl1(r2, bits), 1, bits)
+        let delta: i64 = u_sub(u_sub(d, 1, bits), r2, bits)
+        let again: bool = p < bits * 2 and (u_lt(q1, delta) or (q1 == delta and r1 == 0))
+        if not again
+            break
+    if is_add and (d & 1) == 0
+        return magic_u_even(d, bits, leading)
+    let post: i64 = p - bits - (if is_add then 1 else 0)
+    if post < 0 or post >= bits
+        return None
+    Some(UMagic { magic: u_add(q2, 1, bits), pre: 0, post: post, is_add: is_add })
+
+# An even divisor whose multiply needs an add is a shift, then the odd part.
+fn magic_u_even(d: i64, bits: i64, leading: i64) -> Option<UMagic>
+    var pre: i64 = 0
+    var dd: i64 = d
+    while (dd & 1) == 0
+        dd = lshr1(dd, bits)
+        pre += 1
+        if pre >= bits
+            return None
+    if dd == 1
+        return None
+    match magic_u(dd, bits, leading + pre)
+        None => None
+        Some(inner) =>
+            if inner.is_add or inner.pre != 0
+                return None
+            Some(UMagic { magic: inner.magic, pre: pre, post: inner.post, is_add: false })
+
+fn magic_s(d0: i64, bits: i64) -> Option<SMagic>
+    let d: i64 = mask_bits(d0, bits)
+    let sign: i64 = 1 << (bits - 1)
+    let neg: bool = neg_bit(d, bits)
+    let ad: i64 = if neg then u_add(bit_not(d, bits), 1, bits) else d
+    if ad == 0
+        return None
+    let top: i64 = lshr_to(d, bits - 1, bits)
+    let t: i64 = u_add(sign, top, bits)
+    let anc: i64 = u_sub(u_sub(t, 1, bits), u_rem(t, ad, bits), bits)
+    if anc == 0
+        return None
+    var p: i64 = bits - 1
+    var q1: i64 = u_div(sign, anc, bits)
+    var r1: i64 = u_rem(sign, anc, bits)
+    var q2: i64 = u_div(sign, ad, bits)
+    var r2: i64 = u_rem(sign, ad, bits)
+    var guard: i64 = 0
+    loop
+        guard += 1
+        if guard > bits * 2 + 4
+            return None
+        p += 1
+        q1 = shl1(q1, bits)
+        r1 = shl1(r1, bits)
+        if u_ge(r1, anc)
+            q1 = u_add(q1, 1, bits)
+            r1 = u_sub(r1, anc, bits)
+        q2 = shl1(q2, bits)
+        r2 = shl1(r2, bits)
+        if u_ge(r2, ad)
+            q2 = u_add(q2, 1, bits)
+            r2 = u_sub(r2, ad, bits)
+        let delta: i64 = u_sub(ad, r2, bits)
+        if not (u_lt(q1, delta) or (q1 == delta and r1 == 0))
+            break
+    var magic: i64 = u_add(q2, 1, bits)
+    if neg
+        magic = u_add(bit_not(magic, bits), 1, bits)
+    let shift: i64 = p - bits
+    if shift < 0 or shift >= bits
+        return None
+    Some(SMagic { magic: magic, shift: shift })
+
+# --------------------------------------------------------------------- bits
+
+fn low_ones(n: i64) -> i64
+    if n >= 64
+        return -1
+    if n <= 0
+        return 0
+    (1 << n) -% 1
+
+fn neg_bit(v: i64, bits: i64) -> bool
+    (mask_bits(v, bits) & (1 << (bits - 1))) != 0
+
+fn bit_not(v: i64, bits: i64) -> i64
+    mask_bits(v ^ low_ones(bits), bits)
+
+fn u_add(a: i64, b: i64, bits: i64) -> i64
+    mask_bits(a +% b, bits)
+
+fn u_sub(a: i64, b: i64, bits: i64) -> i64
+    mask_bits(a -% b, bits)
+
+fn shl1(v: i64, bits: i64) -> i64
+    mask_bits(v << 1, bits)
+
+fn lshr1(v: i64, bits: i64) -> i64
+    lshr_to(v, 1, bits)
+
+fn lshr_to(v: i64, sh: i64, bits: i64) -> i64
+    let shifted: u64 = (mask_bits(v, bits) as u64) >> (sh as u64)
+    mask_bits(shifted as i64, bits)
+
+fn u_div(a: i64, b: i64, bits: i64) -> i64
+    let q: u64 = (mask_bits(a, bits) as u64) / (mask_bits(b, bits) as u64)
+    mask_bits(q as i64, bits)
+
+fn u_rem(a: i64, b: i64, bits: i64) -> i64
+    let r: u64 = (mask_bits(a, bits) as u64) % (mask_bits(b, bits) as u64)
+    mask_bits(r as i64, bits)
+
+fn u_lt(a: i64, b: i64) -> bool
+    (mask_bits(a, 64) as u64) < (mask_bits(b, 64) as u64)
+
+fn u_ge(a: i64, b: i64) -> bool
+    (mask_bits(a, 64) as u64) >= (mask_bits(b, 64) as u64)
+
+fn int_width(m: @Module, vid: i64) -> i64
+    let ty: i64 = operand_type(m, vid)
+    if ty < 0 or ty >= m.types.len
+        return -1
+    let id: i64 = m.resolve(ty)
+    if id < 0 or id >= m.types.len
+        return -1
+    let t: Type = m.types.get(id)
+    if t.kind != TypeKind.Int
+        return -1
+    t.width
+
+fn operand_type(m: @Module, vid: i64) -> i64
+    m.values.get(vid).ty
+
+fn cast(m: @&Module, op: Opcode, to: i64, v: i64, keep: @&Vec<i64>) -> i64
+    let name: StrView = fresh(m)
+    let vid: i64 = add_local(m, to, name)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(v)
+    keep.push(emit(m, inst_blank(op, name, to), @ops))
+    vid
+
+fn binary(m: @&Module, op: Opcode, ty: i64, lhs: i64, rhs: i64, keep: @&Vec<i64>) -> i64
+    let name: StrView = fresh(m)
+    let vid: i64 = add_local(m, ty, name)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(lhs)
+    ops.push(rhs)
+    keep.push(emit(m, inst_blank(op, name, ty), @ops))
+    vid

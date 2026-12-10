@@ -1,0 +1,995 @@
+# opt_new: local folds, memory folds and loop rewrites the earlier passes do
+# not do. Each one is a pure rewrite of the module. -O0 never calls them.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.layout { type_size }
+import rllvm.opt_ir
+
+const I64_MAX: i64 = 9223372036854775807
+
+# A load already seen in this block.
+struct Prior
+    key: StrView
+    ty: i64
+    vid: i64
+
+# The add that steps an induction phi.
+struct Step
+    at: i64
+    block: i64
+    step: i64
+
+# --------------------------------------------------------------------- casts
+
+# Drop a cast that yields its input: a trunc of an extend back to the source
+# width, an extend or trunc whose source is already that width, a bitcast to
+# the same type. True when a cast was replaced.
+pub fn fold_casts(m: @&Module) -> bool
+    var changed: bool = false
+    for fi in 0..m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and casts_fn(m, @f)
+            changed = true
+    changed
+
+fn casts_fn(m: @&Module, f: @Function) -> bool
+    var changed: bool = false
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            if fold_cast_at(m, f, blk.first + k)
+                changed = true
+    changed
+
+fn fold_cast_at(m: @&Module, f: @Function, at: i64) -> bool
+    let inst: Inst = m.insts.get(at)
+    if inst.name.len == 0 or inst.count < 1
+        return false
+    let src: i64 = operand(m, @inst, 0)
+    if inst.op == Opcode.Bitcast
+        if same_ty(m, m.values.get(src).ty, inst.ty)
+            return become(m, f, inst.name, src)
+        return false
+    if inst.op != Opcode.Trunc and inst.op != Opcode.ZExt and inst.op != Opcode.SExt
+        return false
+    let to: i64 = ty_width(m, inst.ty)
+    let from: i64 = ty_width(m, m.values.get(src).ty)
+    if to <= 0 or from <= 0
+        return false
+    if from == to
+        return become(m, f, inst.name, src)
+    if inst.op != Opcode.Trunc
+        return false
+    let bare: StrView = local_bare(m, src)
+    if bare.len == 0
+        return false
+    let def: i64 = find_def(m, f, m.values.get(src).text)
+    if def < 0
+        return false
+    let inner: Inst = m.insts.get(def)
+    if inner.op != Opcode.ZExt and inner.op != Opcode.SExt or inner.count < 1
+        return false
+    let origin: i64 = operand(m, @inner, 0)
+    if ty_width(m, m.values.get(origin).ty) != to
+        return false
+    become(m, f, inst.name, origin)
+
+# --------------------------------------------------------------------- select
+
+# A select of one value is that value. A select of i1 true, false is the
+# condition; false, true is the condition inverted. True when one folded.
+pub fn fold_selects(m: @&Module) -> bool
+    var changed: bool = false
+    for fi in 0..m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and selects_fn(m, @f)
+            changed = true
+    changed
+
+fn selects_fn(m: @&Module, f: @Function) -> bool
+    var changed: bool = false
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            if fold_select_at(m, f, blk.first + k)
+                changed = true
+    changed
+
+fn fold_select_at(m: @&Module, f: @Function, at: i64) -> bool
+    let inst: Inst = m.insts.get(at)
+    if inst.op != Opcode.Select or inst.name.len == 0 or inst.count != 3
+        return false
+    let cond: i64 = operand(m, @inst, 0)
+    let yes: i64 = operand(m, @inst, 1)
+    let no: i64 = operand(m, @inst, 2)
+    if same_val(m, yes, no)
+        return become(m, f, inst.name, yes)
+    if ty_width(m, m.values.get(yes).ty) != 1
+        return false
+    match int_of(m, yes)
+        None => false
+        Some(t) =>
+            match int_of(m, no)
+                None => false
+                Some(fbit) =>
+                    let on: bool = mask_bits(t, 1) == 1
+                    let off: bool = mask_bits(fbit, 1) == 1
+                    if on and not off
+                        return become(m, f, inst.name, cond)
+                    if not off or on
+                        return false
+                    var rewritten: Inst = inst
+                    rewritten.op = Opcode.Xor
+                    m.insts.set(at, rewritten)
+                    var ops: Vec<i64> = vec_new<i64>()
+                    ops.push(cond)
+                    ops.push(add_int(m, TY_I1, 1))
+                    set_ops(m, at, @ops)
+                    true
+
+# --------------------------------------------------------------------- masked icmp
+
+# An icmp of `(and x, C)` against a constant C cannot produce becomes that
+# constant, so a later pass can delete the untaken edge. True when one folded.
+pub fn fold_masked_icmp(m: @&Module) -> bool
+    var changed: bool = false
+    for fi in 0..m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and mask_fn(m, @f)
+            changed = true
+    changed
+
+fn mask_fn(m: @&Module, f: @Function) -> bool
+    var changed: bool = false
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            if fold_mask_at(m, f, blk.first + k)
+                changed = true
+    changed
+
+fn fold_mask_at(m: @&Module, f: @Function, at: i64) -> bool
+    let inst: Inst = m.insts.get(at)
+    if inst.op != Opcode.ICmp or inst.name.len == 0 or inst.count != 2
+        return false
+    let left: i64 = operand(m, @inst, 0)
+    let right: i64 = operand(m, @inst, 1)
+    var k: i64 = 0
+    var masked: i64 = 0
+    if int_of(m, right).is_some()
+        k = int_of(m, right).unwrap_or(0)
+        masked = left
+    else if int_of(m, left).is_some()
+        k = int_of(m, left).unwrap_or(0)
+        masked = right
+    else
+        return false
+    let bare: StrView = local_bare(m, masked)
+    if bare.len == 0
+        return false
+    let def: i64 = find_def(m, f, m.values.get(masked).text)
+    if def < 0
+        return false
+    let and_inst: Inst = m.insts.get(def)
+    if and_inst.op != Opcode.And or and_inst.count != 2
+        return false
+    let bits: i64 = ty_width(m, m.values.get(masked).ty)
+    if bits <= 0 or bits > 64
+        return false
+    var mask: i64 = 0
+    if int_of(m, operand(m, @and_inst, 1)).is_some()
+        mask = int_of(m, operand(m, @and_inst, 1)).unwrap_or(0)
+    else if int_of(m, operand(m, @and_inst, 0)).is_some()
+        mask = int_of(m, operand(m, @and_inst, 0)).unwrap_or(0)
+    else
+        return false
+    match masked_answer(inst.pred, k, mask, bits)
+        None => false
+        Some(bit) =>
+            rauw(m, f, inst.name, add_int(m, TY_I1, bit))
+            true
+
+# 0 or 1 when `(x & mask)` compared with `k` is that constant, else None.
+fn masked_answer(pred: StrView, k0: i64, mask0: i64, bits: i64) -> Option<i64>
+    let k: i64 = mask_bits(k0, bits)
+    let mask: i64 = mask_bits(mask0, bits)
+    let covered: bool = mask_bits(k & mask, bits) == k
+    if pred.eq("eq")
+        if not covered
+            return Some(0)
+        return None
+    if pred.eq("ne")
+        if not covered
+            return Some(1)
+        return None
+    if pred.eq("ult")
+        if ult(mask, k)
+            return Some(1)
+        if k == 0
+            return Some(0)
+        return None
+    if pred.eq("ule")
+        if ule(mask, k)
+            return Some(1)
+        return None
+    if pred.eq("ugt")
+        if ule(mask, k)
+            return Some(0)
+        return None
+    if pred.eq("uge")
+        if k == 0
+            return Some(1)
+        if ult(mask, k)
+            return Some(0)
+        return None
+    if neg_bit(mask, bits)
+        return None
+    let sk: i64 = sext_bits(k, bits)
+    let sm: i64 = sext_bits(mask, bits)
+    if pred.eq("slt")
+        if sk > sm
+            return Some(1)
+        if sk <= 0
+            return Some(0)
+        return None
+    if pred.eq("sle")
+        if sk >= sm
+            return Some(1)
+        if sk < 0
+            return Some(0)
+        return None
+    if pred.eq("sgt")
+        if sk < 0
+            return Some(1)
+        if sk >= sm
+            return Some(0)
+        return None
+    if pred.eq("sge")
+        if sk <= 0
+            return Some(1)
+        if sk > sm
+            return Some(0)
+        return None
+    None
+
+# --------------------------------------------------------------------- memory
+
+# A load of a private or internal constant integer global becomes that
+# constant. True when a load was replaced.
+pub fn fold_const_globals(m: @&Module) -> bool
+    var changed: bool = false
+    for fi in 0..m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and globals_fn(m, @f)
+            changed = true
+    changed
+
+fn globals_fn(m: @&Module, f: @Function) -> bool
+    var changed: bool = false
+    for b in 0..f.nblocks
+        let bi: i64 = f.first_block + b
+        let blk: Block = m.blocks.get(bi)
+        var keep: Vec<i64> = vec_new<i64>()
+        var grew: bool = false
+        for k in 0..blk.count
+            let at: i64 = blk.first + k
+            let inst: Inst = m.insts.get(at)
+            match const_global(m, @inst)
+                Some(n) =>
+                    rauw(m, f, inst.name, add_int(m, inst.ty, n))
+                    grew = true
+                None => keep.push(at)
+        if grew
+            rebuild_block(m, bi, @keep)
+            changed = true
+    changed
+
+# The integer a private constant global holds, when `inst` loads it.
+fn const_global(m: @Module, inst: @Inst) -> Option<i64>
+    if inst.op != Opcode.Load or inst.is_volatile or inst.is_atomic or inst.count < 1 or inst.name.len == 0
+        return None
+    let ptr: IrValue = m.values.get(operand(m, inst, 0))
+    if ptr.kind != ValueKind.Global
+        return None
+    let bits: i64 = ty_width(m, inst.ty)
+    if bits <= 0
+        return None
+    var g: i64 = 0
+    while g < m.globals.len
+        let glob: Global = m.globals.get(g)
+        if sigil_name(glob.name).eq(sigil_name(ptr.text))
+            if not glob.is_const or glob.init < 0
+                return None
+            if glob.linkage != Linkage.Private and glob.linkage != Linkage.Internal
+                return None
+            if ty_width(m, glob.ty) != bits
+                return None
+            let init: IrValue = m.values.get(glob.init)
+            if init.kind == ValueKind.Zero
+                return Some(0)
+            if init.kind == ValueKind.Int
+                return int_of(m, glob.init)
+            return None
+        g += 1
+    None
+
+# Two non-volatile, non-atomic loads of one address in a block, with no store
+# between them, become one load. True when a load was reused.
+pub fn fold_redundant_loads(m: @&Module) -> bool
+    var changed: bool = false
+    for fi in 0..m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and reloads_fn(m, @f)
+            changed = true
+    changed
+
+fn reloads_fn(m: @&Module, f: @Function) -> bool
+    var changed: bool = false
+    for b in 0..f.nblocks
+        let bi: i64 = f.first_block + b
+        let blk: Block = m.blocks.get(bi)
+        var seen: Vec<Prior> = vec_new<Prior>()
+        var keep: Vec<i64> = vec_new<i64>()
+        var grew: bool = false
+        for k in 0..blk.count
+            let at: i64 = blk.first + k
+            let inst: Inst = m.insts.get(at)
+            if clobbers(@inst)
+                seen = vec_new<Prior>()
+                keep.push(at)
+            else if inst.op == Opcode.Load and not inst.is_volatile and not inst.is_atomic and inst.name.len > 0 and inst.count >= 1
+                let key: StrView = ptr_key(m, operand(m, @inst, 0))
+                let prior: i64 = find_prior(@seen, key, inst.ty)
+                if key.len > 0 and prior >= 0
+                    rauw(m, f, inst.name, prior)
+                    grew = true
+                else
+                    if key.len > 0
+                        seen.push(Prior { key: key, ty: inst.ty, vid: add_local(m, inst.ty, inst.name) })
+                    keep.push(at)
+            else
+                keep.push(at)
+        if grew
+            rebuild_block(m, bi, @keep)
+            changed = true
+    changed
+
+fn clobbers(inst: @Inst) -> bool
+    if inst.is_volatile or inst.is_atomic
+        return true
+    inst.op == Opcode.Store or inst.op == Opcode.Call or inst.op == Opcode.Fence or inst.op == Opcode.Cmpxchg or inst.op == Opcode.AtomicRmw
+
+fn ptr_key(m: @Module, vid: i64) -> StrView
+    let v: IrValue = m.values.get(vid)
+    if v.kind == ValueKind.Local or v.kind == ValueKind.Global
+        return sigil_name(v.text)
+    ""
+
+fn find_prior(seen: @Vec<Prior>, key: StrView, ty: i64) -> i64
+    if key.len == 0
+        return -1
+    var i: i64 = 0
+    while i < seen.len
+        let p: Prior = seen.get(i)
+        if p.ty == ty and p.key.eq(key)
+            return p.vid
+        i += 1
+    -1
+
+# --------------------------------------------------------------------- loops
+
+# Move one pure instruction out of a multi-block loop into its preheader.
+# A single-block self-loop is left to the pass that already hoists those.
+# True when an instruction moved.
+pub fn hoist_loop_invariants(m: @&Module) -> bool
+    var changed: bool = false
+    for fi in 0..m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and hoist_fn(m, @f)
+            changed = true
+    changed
+
+fn hoist_fn(m: @&Module, f: @Function) -> bool
+    var moved: i64 = 0
+    var changed: bool = false
+    while moved < 8
+        if hoist_one(m, f)
+            changed = true
+            moved += 1
+        else
+            moved = 8
+    changed
+
+fn hoist_one(m: @&Module, f: @Function) -> bool
+    var latch: i64 = 0
+    while latch < f.nblocks
+        var suc: Vec<i64> = vec_new<i64>()
+        edges(m, f, latch, @&suc)
+        var s: i64 = 0
+        while s < suc.len
+            let header: i64 = suc.get(s)
+            if header != latch and dominates(m, f, header, latch)
+                if hoist_loop(m, f, header, latch)
+                    return true
+            s += 1
+        latch += 1
+    false
+
+fn hoist_loop(m: @&Module, f: @Function, header: i64, latch: i64) -> bool
+    let marks: Vec<i64> = loop_blocks(m, f, header, latch)
+    let pre: i64 = outside_preheader(m, f, header, @marks)
+    if pre < 0 or not dominates(m, f, pre, header)
+        return false
+    var b: i64 = 0
+    while b < f.nblocks
+        if marks.get(b) != 0
+            let blk: Block = m.blocks.get(f.first_block + b)
+            var k: i64 = 0
+            while k < blk.count
+                let at: i64 = blk.first + k
+                if can_hoist(m, f, pre, @marks, m.insts.get(at))
+                    move_to_preheader(m, f, pre, b, at)
+                    return true
+                k += 1
+        b += 1
+    false
+
+# Header, latch, and every block that reaches the latch without crossing
+# the header. 1 marks a block in the loop.
+fn loop_blocks(m: @Module, f: @Function, header: i64, latch: i64) -> Vec<i64>
+    var mark: Vec<i64> = vec_new<i64>()
+    var i: i64 = 0
+    while i < f.nblocks
+        mark.push(0)
+        i += 1
+    mark.set(header, 1)
+    mark.set(latch, 1)
+    var stack: Vec<i64> = vec_new<i64>()
+    stack.push(latch)
+    while stack.len > 0
+        let b: i64 = stack.pop()
+        var pred: Vec<i64> = vec_new<i64>()
+        predecessors(m, f, b, @&pred)
+        var p: i64 = 0
+        while p < pred.len
+            let from: i64 = pred.get(p)
+            if from != header and mark.get(from) == 0
+                mark.set(from, 1)
+                stack.push(from)
+            p += 1
+    mark
+
+fn outside_preheader(m: @Module, f: @Function, header: i64, marks: @Vec<i64>) -> i64
+    var found: i64 = -1
+    var n: i64 = 0
+    var pred: Vec<i64> = vec_new<i64>()
+    predecessors(m, f, header, @&pred)
+    var i: i64 = 0
+    while i < pred.len
+        let p: i64 = pred.get(i)
+        if marks.get(p) == 0
+            if not uncond_to(m, f, p, header)
+                return -1
+            n += 1
+            found = p
+        i += 1
+    if n == 1 then found else -1
+
+fn can_hoist(m: @Module, f: @Function, pre: i64, marks: @Vec<i64>, inst: Inst) -> bool
+    if inst.name.len == 0 or not pure_op(inst.op) or inst.is_volatile or inst.is_atomic
+        return false
+    var j: i64 = 0
+    while j < inst.count
+        if not invariant(m, f, pre, marks, operand(m, @inst, j))
+            return false
+        j += 1
+    true
+
+fn invariant(m: @Module, f: @Function, pre: i64, marks: @Vec<i64>, vid: i64) -> bool
+    let v: IrValue = m.values.get(vid)
+    if v.kind == ValueKind.Int or v.kind == ValueKind.Null or v.kind == ValueKind.Zero or v.kind == ValueKind.Global or v.kind == ValueKind.Undef
+        return true
+    if v.kind != ValueKind.Local or v.ty == TY_LABEL
+        return false
+    let bare: StrView = sigil_name(v.text)
+    if is_param(m, f, bare)
+        return true
+    let d: i64 = def_block(m, f, bare)
+    if d < 0 or marks.get(d) != 0
+        return false
+    dominates(m, f, d, pre)
+
+fn move_to_preheader(m: @&Module, f: @Function, pre: i64, from: i64, at: i64)
+    let src: Block = m.blocks.get(f.first_block + from)
+    var kept: Vec<i64> = vec_new<i64>()
+    var k: i64 = 0
+    while k < src.count
+        if src.first + k != at
+            kept.push(src.first + k)
+        k += 1
+    rebuild_block(m, f.first_block + from, @kept)
+    let neu: i64 = m.insts.len
+    m.insts.push(m.insts.get(at))
+    let pre_blk: Block = m.blocks.get(f.first_block + pre)
+    var pre_keep: Vec<i64> = vec_new<i64>()
+    k = 0
+    while k + 1 < pre_blk.count
+        pre_keep.push(pre_blk.first + k)
+        k += 1
+    pre_keep.push(neu)
+    if pre_blk.count > 0
+        pre_keep.push(pre_blk.first + pre_blk.count - 1)
+    rebuild_block(m, f.first_block + pre, @pre_keep)
+
+# A pointer induction: the phi is only a getelementptr index of constant
+# size, so the address steps by that many bytes and the scaled index is gone.
+# True when one induction was rewritten.
+pub fn reduce_induction(m: @&Module) -> bool
+    var changed: bool = false
+    for fi in 0..m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and induct_fn(m, @f)
+            changed = true
+    changed
+
+fn induct_fn(m: @&Module, f: @Function) -> bool
+    var n: i64 = 0
+    var changed: bool = false
+    while n < 4
+        if induct_one(m, f)
+            changed = true
+            n += 1
+        else
+            n = 4
+    changed
+
+fn induct_one(m: @&Module, f: @Function) -> bool
+    var b: i64 = 0
+    while b < f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        var k: i64 = 0
+        while k < blk.count
+            let at: i64 = blk.first + k
+            let inst: Inst = m.insts.get(at)
+            if inst.op != Opcode.Phi
+                k = blk.count
+            else if rewrite_induction(m, f, b, at, @inst)
+                return true
+            k += 1
+        b += 1
+    false
+
+fn rewrite_induction(m: @&Module, f: @Function, header: i64, at: i64, phi: @Inst) -> bool
+    if phi.name.len == 0 or phi.count != 4
+        return false
+    let bare: StrView = sigil_name(phi.name)
+    if use_count(m, f, phi.name) != 2
+        return false
+    var zero_at: i64 = -1
+    var step: Step = Step { at: -1, block: -1, step: 0 }
+    var arm: i64 = 0
+    while arm < 2
+        let val: i64 = operand(m, phi, arm * 2)
+        let lab: i64 = operand(m, phi, arm * 2 + 1)
+        let pred: i64 = block_by_label(m, f, m.values.get(lab).text)
+        if pred < 0
+            return false
+        match int_of(m, val)
+            Some(n) =>
+                if mask_bits(n, 64) == 0 and zero_at < 0
+                    zero_at = pred
+                else
+                    return false
+            None =>
+                match induction_step(m, f, bare, val)
+                    Some(found) =>
+                        if found.block != pred
+                            return false
+                        step = found
+                    None => return false
+        arm += 1
+    if zero_at < 0 or step.at < 0 or step.block == header
+        return false
+    if not dominates(m, f, header, step.block) or dominates(m, f, header, zero_at)
+        return false
+    if not uncond_to(m, f, zero_at, header)
+        return false
+    if use_count(m, f, m.insts.get(step.at).name) != 1
+        return false
+    let gep_at: i64 = gep_of_phi(m, f, bare, step.at)
+    if gep_at < 0
+        return false
+    let gep: Inst = m.insts.get(gep_at)
+    let base: i64 = operand(m, @gep, 0)
+    if not available(m, f, base, zero_at)
+        return false
+    # A narrower index sign-extends and wraps. A byte bump does neither.
+    let idx: i64 = operand(m, @gep, 1)
+    if ty_width(m, m.values.get(idx).ty) != 64
+        return false
+    let size: i64 = type_size(m, gep.ty)
+    if size <= 0 or step.step > I64_MAX / size
+        return false
+    let byte: i64 = step.step * size
+    let pname: StrView = fresh(m)
+    let pvid: i64 = add_local(m, TY_PTR, pname)
+    let bname: StrView = fresh(m)
+    let bvid: i64 = add_local(m, TY_PTR, bname)
+    var bump: Inst = inst_blank(Opcode.Gep, bname, TY_I8)
+    bump.inbounds = gep.inbounds
+    var bops: Vec<i64> = vec_new<i64>()
+    bops.push(pvid)
+    bops.push(add_int(m, TY_I64, byte))
+    let bump_at: i64 = emit(m, bump, @bops)
+    var pops: Vec<i64> = vec_new<i64>()
+    pops.push(base)
+    pops.push(label_of(m, f, phi, zero_at))
+    pops.push(bvid)
+    pops.push(label_of(m, f, phi, step.block))
+    let phi_at: i64 = emit(m, inst_blank(Opcode.Phi, pname, TY_PTR), @pops)
+    rauw(m, f, gep.name, pvid)
+    let gep_block: i64 = block_of_inst(m, f, gep_at)
+    if gep_block < 0
+        return false
+    rebuild_header(m, f, header, at, phi_at)
+    if gep_block == step.block
+        rebuild_drop(m, f, step.block, gep_at, step.at, bump_at)
+    else
+        rebuild_drop(m, f, gep_block, gep_at, -1, -1)
+        rebuild_drop(m, f, step.block, step.at, -1, bump_at)
+    true
+
+fn induction_step(m: @Module, f: @Function, phi: StrView, vid: i64) -> Option<Step>
+    let bare: StrView = local_bare(m, vid)
+    if bare.len == 0
+        return None
+    let at: i64 = find_def(m, f, m.values.get(vid).text)
+    if at < 0
+        return None
+    let inst: Inst = m.insts.get(at)
+    if inst.op != Opcode.Add or inst.count != 2
+        return None
+    var other: i64 = -1
+    if local_bare(m, operand(m, @inst, 0)).eq(phi)
+        other = operand(m, @inst, 1)
+    else if local_bare(m, operand(m, @inst, 1)).eq(phi)
+        other = operand(m, @inst, 0)
+    else
+        return None
+    match int_of(m, other)
+        None => None
+        Some(n) =>
+            if n <= 0
+                return None
+            Some(Step { at: at, block: def_block(m, f, bare), step: n })
+
+fn gep_of_phi(m: @Module, f: @Function, phi: StrView, add_at: i64) -> i64
+    var found: i64 = -1
+    var b: i64 = 0
+    while b < f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        var k: i64 = 0
+        while k < blk.count
+            let at: i64 = blk.first + k
+            if at != add_at
+                let inst: Inst = m.insts.get(at)
+                var j: i64 = 0
+                while j < inst.count
+                    if local_bare(m, operand(m, @inst, j)).eq(phi)
+                        if inst.op != Opcode.Gep or inst.count != 2 or j != 1 or found >= 0
+                            return -1
+                        found = at
+                    j += 1
+            k += 1
+        b += 1
+    found
+
+fn label_of(m: @Module, f: @Function, phi: @Inst, block: i64) -> i64
+    var arm: i64 = 0
+    while arm < phi.count / 2
+        let lab: i64 = operand(m, phi, arm * 2 + 1)
+        if block_by_label(m, f, m.values.get(lab).text) == block
+            return lab
+        arm += 1
+    operand(m, phi, 1)
+
+fn available(m: @Module, f: @Function, vid: i64, at: i64) -> bool
+    let v: IrValue = m.values.get(vid)
+    if v.kind == ValueKind.Int or v.kind == ValueKind.Null or v.kind == ValueKind.Zero or v.kind == ValueKind.Global or v.kind == ValueKind.Undef
+        return true
+    if v.kind != ValueKind.Local or v.ty == TY_LABEL
+        return false
+    let bare: StrView = sigil_name(v.text)
+    if is_param(m, f, bare)
+        return true
+    let d: i64 = def_block(m, f, bare)
+    d >= 0 and dominates(m, f, d, at)
+
+fn rebuild_header(m: @&Module, f: @Function, header: i64, drop: i64, phi_at: i64)
+    let blk: Block = m.blocks.get(f.first_block + header)
+    var keep: Vec<i64> = vec_new<i64>()
+    keep.push(phi_at)
+    var k: i64 = 0
+    while k < blk.count
+        if blk.first + k != drop
+            keep.push(blk.first + k)
+        k += 1
+    rebuild_block(m, f.first_block + header, @keep)
+
+# Drop `a` and `b` (-1 skips) and place `extra` (-1 skips) before the terminator.
+fn rebuild_drop(m: @&Module, f: @Function, block: i64, a: i64, b: i64, extra: i64)
+    let blk: Block = m.blocks.get(f.first_block + block)
+    var keep: Vec<i64> = vec_new<i64>()
+    var k: i64 = 0
+    while k < blk.count
+        let at: i64 = blk.first + k
+        if k + 1 == blk.count and extra >= 0
+            keep.push(extra)
+        if at != a and at != b
+            keep.push(at)
+        k += 1
+    rebuild_block(m, f.first_block + block, @keep)
+
+fn block_of_inst(m: @Module, f: @Function, at: i64) -> i64
+    var b: i64 = 0
+    while b < f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        if at >= blk.first and at < blk.first + blk.count
+            return b
+        b += 1
+    -1
+
+# --------------------------------------------------------------------- phi, diamond
+
+# A phi whose every incoming value is the same value becomes that value.
+# True when a phi was replaced.
+pub fn fold_same_phis(m: @&Module) -> bool
+    var changed: bool = false
+    for fi in 0..m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and same_phi_fn(m, @f)
+            changed = true
+    changed
+
+fn same_phi_fn(m: @&Module, f: @Function) -> bool
+    var changed: bool = false
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            if inst.op == Opcode.Phi and inst.name.len > 0 and inst.count >= 4 and same_inputs(m, @inst)
+                rauw(m, f, inst.name, operand(m, @inst, 0))
+                changed = true
+    changed
+
+fn same_inputs(m: @Module, inst: @Inst) -> bool
+    let first: i64 = operand(m, inst, 0)
+    var i: i64 = 2
+    while i < inst.count
+        if not same_val(m, first, operand(m, inst, i))
+            return false
+        i += 2
+    true
+
+# A diamond whose arms only compute a value becomes a select, and the arms
+# disappear. Volatile, atomic, call, asm and store arms stay branches.
+# True when a diamond was converted.
+pub fn fold_diamonds(m: @&Module) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and diamond_fn(m, fi, @f)
+            changed = true
+        fi += 1
+    changed
+
+fn diamond_fn(m: @&Module, fi: i64, f: @Function) -> bool
+    var b: i64 = 0
+    while b < f.nblocks
+        if convert_diamond(m, fi, f, b)
+            return true
+        b += 1
+    false
+
+fn convert_diamond(m: @&Module, fi: i64, f: @Function, entry: i64) -> bool
+    let blk: Block = m.blocks.get(f.first_block + entry)
+    if blk.count == 0
+        return false
+    let term: Inst = m.insts.get(blk.first + blk.count - 1)
+    if term.op != Opcode.Br or term.count < 3
+        return false
+    let yes: i64 = dest_block(m, f, operand(m, @term, 1))
+    let no: i64 = dest_block(m, f, operand(m, @term, 2))
+    if yes < 0 or no < 0 or yes == no or yes == entry or no == entry
+        return false
+    let join: i64 = sole_succ(m, f, yes)
+    if join < 0 or join != sole_succ(m, f, no) or join == entry
+        return false
+    if pred_count(m, f, yes) != 1 or pred_count(m, f, no) != 1
+        return false
+    if not pure_arm(m, f, yes, no, join) or not pure_arm(m, f, no, yes, join)
+        return false
+    if not join_phis(m, f, join, yes, no)
+        return false
+    let cond: i64 = operand(m, @term, 0)
+    rewrite_join_phis(m, f, join, yes, no, cond)
+    splice_arms(m, f, entry, yes, no)
+    var keep: Vec<i64> = vec_new<i64>()
+    var i: i64 = 0
+    while i < f.nblocks
+        if i != yes and i != no
+            keep.push(f.first_block + i)
+        i += 1
+    retarget(m, fi, @keep)
+    true
+
+fn pure_arm(m: @Module, f: @Function, arm: i64, other: i64, join: i64) -> bool
+    let blk: Block = m.blocks.get(f.first_block + arm)
+    if blk.count == 0
+        return false
+    var k: i64 = 0
+    while k + 1 < blk.count
+        let inst: Inst = m.insts.get(blk.first + k)
+        if not pure_op(inst.op) or inst.is_volatile or inst.is_atomic
+            return false
+        var j: i64 = 0
+        while j < inst.count
+            let d: i64 = def_of(m, f, operand(m, @inst, j))
+            if d == other or d == join
+                return false
+            j += 1
+        k += 1
+    let term: Inst = m.insts.get(blk.first + blk.count - 1)
+    term.op == Opcode.Br and term.count == 1
+
+fn join_phis(m: @Module, f: @Function, join: i64, yes: i64, no: i64) -> bool
+    let blk: Block = m.blocks.get(f.first_block + join)
+    var phis: i64 = 0
+    var k: i64 = 0
+    while k < blk.count
+        let inst: Inst = m.insts.get(blk.first + k)
+        if inst.op != Opcode.Phi
+            return phis > 0
+        if not phi_from(m, f, @inst, yes, no)
+            return false
+        phis += 1
+        k += 1
+    phis > 0
+
+fn phi_from(m: @Module, f: @Function, inst: @Inst, yes: i64, no: i64) -> bool
+    if inst.count != 4
+        return false
+    let a: i64 = dest_block(m, f, operand(m, inst, 1))
+    let b: i64 = dest_block(m, f, operand(m, inst, 3))
+    (a == yes and b == no) or (a == no and b == yes)
+
+fn rewrite_join_phis(m: @&Module, f: @Function, join: i64, yes: i64, no: i64, cond: i64)
+    let blk: Block = m.blocks.get(f.first_block + join)
+    var k: i64 = 0
+    while k < blk.count
+        let at: i64 = blk.first + k
+        let inst: Inst = m.insts.get(at)
+        if inst.op != Opcode.Phi
+            return
+        var yes_v: i64 = operand(m, @inst, 0)
+        var no_v: i64 = operand(m, @inst, 2)
+        if dest_block(m, f, operand(m, @inst, 1)) != yes
+            yes_v = operand(m, @inst, 2)
+            no_v = operand(m, @inst, 0)
+        var sel: Inst = inst
+        sel.op = Opcode.Select
+        m.insts.set(at, sel)
+        var ops: Vec<i64> = vec_new<i64>()
+        ops.push(cond)
+        ops.push(yes_v)
+        ops.push(no_v)
+        set_ops(m, at, @ops)
+        k += 1
+
+fn splice_arms(m: @&Module, f: @Function, entry: i64, yes: i64, no: i64)
+    let entry_blk: Block = m.blocks.get(f.first_block + entry)
+    var keep: Vec<i64> = vec_new<i64>()
+    var k: i64 = 0
+    while k + 1 < entry_blk.count
+        keep.push(entry_blk.first + k)
+        k += 1
+    append_body(m, f, yes, @&keep)
+    append_body(m, f, no, @&keep)
+    var label: i64 = 0
+    let yes_blk: Block = m.blocks.get(f.first_block + yes)
+    if yes_blk.count > 0
+        let term: Inst = m.insts.get(yes_blk.first + yes_blk.count - 1)
+        if term.count > 0
+            label = operand(m, @term, 0)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(label)
+    keep.push(emit(m, inst_blank(Opcode.Br, "", TY_VOID), @ops))
+    rebuild_block(m, f.first_block + entry, @keep)
+
+fn append_body(m: @&Module, f: @Function, block: i64, keep: @&Vec<i64>)
+    let blk: Block = m.blocks.get(f.first_block + block)
+    var k: i64 = 0
+    while k + 1 < blk.count
+        let neu: i64 = m.insts.len
+        m.insts.push(m.insts.get(blk.first + k))
+        keep.push(neu)
+        k += 1
+
+# --------------------------------------------------------------------- blocks
+
+fn predecessors(m: @Module, f: @Function, target: i64, out: @&Vec<i64>)
+    var b: i64 = 0
+    while b < f.nblocks
+        var suc: Vec<i64> = vec_new<i64>()
+        edges(m, f, b, @&suc)
+        if contains(@suc, target)
+            out.push(b)
+        b += 1
+
+fn pred_count(m: @Module, f: @Function, target: i64) -> i64
+    var n: i64 = 0
+    var pred: Vec<i64> = vec_new<i64>()
+    predecessors(m, f, target, @&pred)
+    n = pred.len
+    n
+
+fn sole_succ(m: @Module, f: @Function, b: i64) -> i64
+    var suc: Vec<i64> = vec_new<i64>()
+    edges(m, f, b, @&suc)
+    if suc.len == 1 then suc.get(0) else -1
+
+fn uncond_to(m: @Module, f: @Function, b: i64, header: i64) -> bool
+    let blk: Block = m.blocks.get(f.first_block + b)
+    if blk.count == 0
+        return false
+    let term: Inst = m.insts.get(blk.first + blk.count - 1)
+    term.op == Opcode.Br and term.count == 1 and dest_block(m, f, operand(m, @term, 0)) == header
+
+fn dest_block(m: @Module, f: @Function, vid: i64) -> i64
+    block_by_label(m, f, m.values.get(vid).text)
+
+fn def_of(m: @Module, f: @Function, vid: i64) -> i64
+    let bare: StrView = local_bare(m, vid)
+    if bare.len == 0
+        return -1
+    def_block(m, f, bare)
+
+fn contains(xs: @Vec<i64>, n: i64) -> bool
+    var i: i64 = 0
+    while i < xs.len
+        if xs.get(i) == n
+            return true
+        i += 1
+    false
+
+fn become(m: @&Module, f: @Function, name: StrView, vid: i64) -> bool
+    rauw(m, f, name, vid)
+    true
+
+fn same_ty(m: @Module, a: i64, b: i64) -> bool
+    a >= 0 and b >= 0 and m.resolve(a) == m.resolve(b)
+
+fn ty_width(m: @Module, ty: i64) -> i64
+    if ty < 0 or ty >= m.types.len
+        return -1
+    let id: i64 = m.resolve(ty)
+    if id < 0 or id >= m.types.len
+        return -1
+    let t: Type = m.types.get(id)
+    if t.kind != TypeKind.Int
+        return -1
+    t.width
+
+fn neg_bit(v: i64, bits: i64) -> bool
+    if bits <= 0 or bits > 64
+        return false
+    (mask_bits(v, bits) & (1 << (bits - 1))) != 0
+
+fn ult(a: i64, b: i64) -> bool
+    (a as u64) < (b as u64)
+
+fn ule(a: i64, b: i64) -> bool
+    (a as u64) <= (b as u64)
