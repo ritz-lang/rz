@@ -339,6 +339,7 @@ An `iN` wider than 64 bits whose `N` is a whole number of 32-bit words (ritz1's 
 | `llvm.bswap.iN` | `N` is 16, 32, or 64. `bswap` at 32 and 64. At 16 bits it is `rolw $8`, because `bswap` has no defined 16-bit form. ritz does not emit `i8` (`swap_bytes` of a byte is the identity). |
 | `llvm.memset.p0i8.i64` / `llvm.memset.p0.i64` | `rep stosb`: the pointer in `%rdi`, the byte in `%al`, the length in `%rcx`. The `i1` (volatile) changes nothing: every byte is written. Inline, so no libc `memset` is called; the direction flag is clear at every call boundary. ritz0 emits it to zero a large local (`[2048 x u8]`). |
 | `llvm.fabs.f32` / `llvm.fabs.f64` | Clear the sign bit (`andps` / `andpd`). No libcall. |
+| `llvm.copysign.f32` / `llvm.copysign.f64` | The first operand's magnitude and the second's sign bit: `andps` / `andpd` with the magnitude mask, `andnps` / `andnpd` with the same mask, then `orps` / `orpd`. NaN payloads pass through. No libcall. ritz emits it at the end of `floor`, `ceil`, `round` and `trunc`, so a zero result keeps the operand's sign. |
 | `llvm.fptosi.sat.iN.f32` / `.f64`, `llvm.fptoui.sat.iN.f32` / `.f64` | Saturating convert. `N` is 8, 16, 32, or 64. Out of range becomes the integer minimum or maximum. NaN becomes 0 (an unordered `ucomis*` test). The range check compares the float against the bounds before converting, so `cvtt*2si`'s out-of-range value never reaches the result. `fptoui.sat.i64` subtracts 2^63 before converting values at or above 2^63. |
 
 The x86 rows are the intrinsics ritz1 declares (`emit_x86_simd_intrinsic`) and tags with `"target-features"`. `llvm.x86.sse2.psad.bw` is baseline x86-64 and carries no feature tag. A function tagged `+sha`, `+aes`, or `+pclmul` is lowered with that feature even when the host lacks it. rllvm does not consult the host CPU.
@@ -446,6 +447,7 @@ Each runnable entry prints its results to stdout and returns a status, so the or
 - `ctpop`: 0, all ones, and alternating bits.
 - `bswap`: at 16, 32, and 64.
 - `fabs`: `-0.0`, NaN, and both infinities.
+- `copysign`: through `floor`/`ceil`/`round`/`trunc` on `+-0.0`, `+-0.4`, `+-0.5`, both infinities and NaN; and directly (test_intrinsics.py) on every pair of `+-0.0`, `+-inf`, NaN of either sign and normal values.
 - `fptosi.sat`/`fptoui.sat`: NaN, both infinities, the exact bounds, one ulp past each bound, `-0.0`, and 2^63 for `fptoui.sat.i64`.
 
 `asm_run.ll` runs inline asm that is safe on the host (`addq`, `xchgq`, `leaq`, `shlq`, `xorq`, `bswap` through a template, `rdtsc` only for its constraints). It covers a tied `inout`, an early-clobber unpinned output (`=&r`) beside inputs that would otherwise share its register, pinned inputs and outputs, a multi-output literal-struct return, and `$$`.
@@ -472,7 +474,7 @@ Each side prints what it received.
 
 `simd.ll` is not executed. The check is that the object contains each x86 intrinsic's instruction. Running SHA-NI on a host without it would SIGILL, and the build already treats those intrinsics as compile-time, not run-time, requirements.
 
-`intrin.ll` contains every scalar row at every width that row names: `llvm.trap`, all six `with.overflow` ops at `N` of 8, 16, 32, and 64, `fshl` and `fshr` both as a rotate and as a funnel shift, `ctlz` and `cttz` with the `i1` false, `ctpop`, `bswap` at 16, 32, and 64, `fabs.f32` and `fabs.f64`, and all sixteen `fptosi.sat` / `fptoui.sat` combinations. It is not executed (`ud2`). It stays separate from `intrin_run.ll` so the trap never sits in a binary that runs. Its job is the disassembly and the absence of compiler-rt and libc references; `intrin_run.ll` proves the values.
+`intrin.ll` contains every scalar row at every width that row names: `llvm.trap`, all six `with.overflow` ops at `N` of 8, 16, 32, and 64, `fshl` and `fshr` both as a rotate and as a funnel shift, `ctlz` and `cttz` with the `i1` false, `ctpop`, `bswap` at 16, 32, and 64, `fabs.f32` and `fabs.f64`, `copysign.f32` and `copysign.f64` (through `trunc`), and all sixteen `fptosi.sat` / `fptoui.sat` combinations. It is not executed (`ud2`). It stays separate from `intrin_run.ll` so the trap never sits in a binary that runs. Its job is the disassembly and the absence of compiler-rt and libc references; `intrin_run.ll` proves the values.
 
 Freestanding entries are link tests. The Harland shim exits with syscall 513 (0x201), and the kernel VMA is not a Linux mapping, so they are not run on the host. Link success against `ld.lld`, the clang-built shim, and one razm object is the contract those entries prove. Until razm's corpus is green, that object is built with `as --64`.
 

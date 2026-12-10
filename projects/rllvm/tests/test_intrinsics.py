@@ -187,9 +187,44 @@ entry:
 """
 
 
-@pytest.mark.parametrize("ir", ["funnel", "sat_u64"])
+def copysign_ir() -> str:
+    """copysign.f32/f64 on every pair of a magnitude and a sign source from
+    +-0, +-inf, NaN of either sign and normal values: ritz emits copysign only
+    inside a rounding, where a NaN or infinite operand never reaches it."""
+    f64 = [0x0000000000000000, 0x8000000000000000, 0x7FF0000000000000,
+           0xFFF0000000000000, 0x7FF8000000000001, 0xFFF8000000000002,
+           0x3FF8000000000000, 0xC006000000000000]
+    f32 = [0x00000000, 0x80000000, 0x7F800000, 0xFF800000,
+           0x7FC00001, 0xFFC00002, 0x3FC00000, 0xC0300000]
+    lines = ["declare void @rt_hex(...)",
+             "declare double @llvm.copysign.f64(double, double)",
+             "declare float @llvm.copysign.f32(float, float)",
+             "define internal void @d(i64 %m, i64 %s) {", "entry:",
+             "  %mf = bitcast i64 %m to double", "  %sf = bitcast i64 %s to double",
+             "  %r = call double @llvm.copysign.f64(double %mf, double %sf)",
+             "  %b = bitcast double %r to i64",
+             "  call void (...) @rt_hex(i64 %b)", "  ret void", "}",
+             "define internal void @s(i32 %m, i32 %s) {", "entry:",
+             "  %mf = bitcast i32 %m to float", "  %sf = bitcast i32 %s to float",
+             "  %r = call float @llvm.copysign.f32(float %mf, float %sf)",
+             "  %b = bitcast float %r to i32", "  %w = zext i32 %b to i64",
+             "  call void (...) @rt_hex(i64 %w)", "  ret void", "}",
+             "define i32 @main() {", "entry:"]
+    lines += [f"  call void @d(i64 {m}, i64 {s})" for m in f64 for s in f64]
+    lines += [f"  call void @s(i32 {m}, i32 {s})" for m in f32 for s in f32]
+    return "\n".join(lines + ["  ret i32 0", "}", ""])
+
+
+ROWS_RITZ_DOES_NOT_REACH = {
+    "funnel": funnel_ir,
+    "sat_u64": lambda: SAT_U64_IR,
+    "copysign": copysign_ir,
+}
+
+
+@pytest.mark.parametrize("ir", sorted(ROWS_RITZ_DOES_NOT_REACH))
 def test_rows_ritz_does_not_reach_run_as_clang(rllvm_bin, tmp_path, ir):
-    text = funnel_ir() if ir == "funnel" else SAT_U64_IR
+    text = ROWS_RITZ_DOES_NOT_REACH[ir]()
     oracle, ours = run_both(rllvm_bin, tmp_path, text)
     assert oracle.status == 0 and oracle.stdout
     assert ours == oracle
