@@ -17,7 +17,11 @@
 #   it is received at the next irq_arm, after the device would have checked
 #   for work to interrupt about (the re-arm race netd's drain closes), and
 #   complete_at_arm is the same for TX: every sent frame completes at the
-#   next irq_arm, raising nothing.
+#   next irq_arm, raising nothing;
+# - with set_rx_ring the device has a ring of that many RX buffers, as the
+#   e1000e does: a released buffer is the device's again only at the next
+#   tx_kick, and inject refuses a frame while every buffer is filled or
+#   released unannounced (the e1000e's RDH at RDT).
 
 import driver_abi.frame_ring { FRAME_MAX }
 import driver_abi.link { NetInfo, ETH_HEADER_LEN }
@@ -45,6 +49,10 @@ pub struct LoopNic
     rx_head: u32
     rx_count: u32
     rx_polled: u32
+    # The device's RX buffers (LOOP_CAP unless set_rx_ring), and those
+    # released since the last tx_kick, which it can't fill yet.
+    rx_ring: u32
+    rx_unposted: u32
     # TX: buffer b's state; the sent ones in order.
     tx: [256]FrameBytes
     tx_lens: [256]u32
@@ -59,7 +67,8 @@ pub struct LoopNic
     released: u64
     submitted: u64
     refused: u64
-    kicks: u64
+    kicks: u64                       # TX doorbells
+    rx_kicks: u64                    # RX doorbells: released buffers reposted
     arms: u64
     masks: u64
     # Group joins and leaves; the "device" accepts every frame, so they are
@@ -88,6 +97,8 @@ impl LoopNic
         self.rx_head = 0
         self.rx_count = 0
         self.rx_polled = 0
+        self.rx_ring = LOOP_CAP
+        self.rx_unposted = 0
         for i in 0..LOOP_CAP
             self.rx_released[i] = false
             self.tx_state[i] = LoopBuf.Free
@@ -101,6 +112,7 @@ impl LoopNic
         self.submitted = 0
         self.refused = 0
         self.kicks = 0
+        self.rx_kicks = 0
         self.arms = 0
         self.masks = 0
         self.mc_joins = 0
@@ -113,16 +125,23 @@ impl LoopNic
         self.complete_at_arm = false
         self.due = false
 
+    # A device RX ring of `n` buffers, 1..=LOOP_CAP; anything else is
+    # LOOP_CAP.
+    pub fn set_rx_ring(self: @&LoopNic, n: u32)
+        self.rx_ring = if n == 0 or n > LOOP_CAP then LOOP_CAP else n
+
     # `frame` lands during the next irq_arm (above). One at a time.
     pub fn inject_at_arm(self: @&LoopNic, frame: [u8])
         for i in 0..frame.len
             self.at_arm[i] = frame[i]
         self.at_arm_len = frame.len as u32
 
-    # The device received `frame`. False when LOOP_CAP frames wait, or the
-    # frame is empty or longer than FRAME_MAX.
+    # The device received `frame`. False when no RX buffer is posted (every
+    # one filled, or released since the last tx_kick), or the frame is empty
+    # or longer than FRAME_MAX.
     pub fn inject(self: @&LoopNic, frame: [u8]) -> bool
-        if self.rx_count >= LOOP_CAP or frame.len == 0 or frame.len as u64 > FRAME_MAX
+        let none_posted: bool = self.rx_count + self.rx_unposted >= self.rx_ring
+        if none_posted or frame.len == 0 or frame.len as u64 > FRAME_MAX
             return false
         let slot: u32 = (self.rx_head + self.rx_count) % LOOP_CAP
         for i in 0..frame.len
@@ -135,6 +154,10 @@ impl LoopNic
     # Injected frames not yet released, polled or not.
     pub fn rx_waiting(self: @LoopNic) -> u32
         self.rx_count
+
+    # RX buffers released and not yet announced by a tx_kick.
+    pub fn rx_unposted(self: @LoopNic) -> u32
+        self.rx_unposted
 
     # Frames polled and not released.
     pub fn rx_out(self: @LoopNic) -> u32
@@ -189,6 +212,7 @@ impl Nic for LoopNic
             self.rx_head = (self.rx_head + 1) % LOOP_CAP
             self.rx_count = self.rx_count - 1
             self.rx_polled = self.rx_polled - 1
+            self.rx_unposted = self.rx_unposted + 1
 
     fn tx_buffer(self: @&LoopNic) -> Option<TxFrame>
         for k in 0..self.tx_limit
@@ -229,6 +253,9 @@ impl Nic for LoopNic
         false
 
     fn tx_kick(self: @&LoopNic)
+        if self.rx_unposted > 0
+            self.rx_unposted = 0
+            self.rx_kicks = self.rx_kicks + 1
         if self.due
             self.due = false
             self.kicks = self.kicks + 1

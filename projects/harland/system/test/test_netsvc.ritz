@@ -46,7 +46,7 @@ import netstack.arp { ARP_RETRY_INTERVAL_MS, ARP_RETRY_LIMIT }
 import netstack.dhcp { DHCP_MAGIC, DhcpState }
 import system.netsvc {
     NetSvc, Sent, SysLookup, PENDING_TX_CAP, WAIT_IDLE_MS, RX_BUDGET,
-    RX_FLUSHES, TX_KICK_BATCH, BULK_BYTES, bulk_seen, PassPhases, pass_phases_new,
+    RX_FLUSHES, TX_KICK_BATCH, RX_REPOST_BATCH, BULK_BYTES, bulk_seen, PassPhases, pass_phases_new,
     STREAM_NOTIFY, g_app_ping,
     OWED_RETRY_MS, OWED_CAP, TCP_BACKLOG, TCP_RCV_CAP, addr_record,
     ICMPV6_ERROR_RATE, ICMPV6_ERROR_WINDOW_MS, PMTU_AGE_MS, IPV6_MIN_MTU,
@@ -936,6 +936,71 @@ fn test_a_pass_kicks_once_and_arms_the_interrupt() -> i32
     svc.service(2)
     if g_svc.nic.kicks != 2 or g_svc.nic.arms != 3
         return 3
+    0
+
+# The e1000e's ring is 32 buffers and a released one is the device's again
+# only at the next doorbell. A pass that takes frames it sends nothing for
+# (a flood's RSTs) still reposts them before netd parks, so the device
+# never runs dry while netd waits for an interrupt that can't come. Each
+# pass takes less than a repost batch: the park rings what is left.
+[[test]]
+fn test_a_pass_with_nothing_to_send_reposts_its_rx_buffers_before_the_park() -> i32
+    let svc = bound(0)
+    drv_take_all()
+    g_svc.nic.set_rx_ring(32)
+    let kicks: u64 = g_svc.nic.kicks
+    for round in 0..4
+        for i in 0..RX_REPOST_BATCH - 1
+            assert drv_foreign(60), "the device has a posted buffer"
+        svc.service(1 + round as u64)
+        assert g_svc.nic.rx_unposted() == 0, "every buffer reposted at the park"
+    assert g_svc.nic.kicks == kicks, "no TX doorbell: nothing was sent"
+    assert drv_ping(PEER_IP, peer_mac()), "the device still receives"
+    svc.service(10)
+    assert drv_take() > 0, "the ping is answered"
+    0
+
+# A frame the seat held at the handoff goes through the stack, and its
+# buffer is reposted by the next doorbell like one rx_poll handed out.
+[[test]]
+fn test_an_adopted_rx_frame_is_read_and_reposted_at_the_doorbell() -> i32
+    let svc = bound(0)
+    drv_take_all()
+    assert drv_ping(PEER_IP, peer_mac())
+    let f: RxFrame = match g_svc.nic.rx_poll()
+        Some(x) => x
+        None =>
+            assert false, "the injected ping"
+            return 1
+    let frames: u64 = svc.counters.rx_frames
+    svc.adopt_rx(f, 1)
+    assert svc.counters.rx_frames == frames + 1
+    assert g_svc.nic.rx_unposted() == 1, "released, not yet reposted"
+    svc.flush_doorbell()
+    assert g_svc.nic.rx_unposted() == 0
+    assert drv_take() > 0, "the ping is answered"
+    0
+
+# The same for netd polling on its own core, which parks rarely: a poll
+# pass reposts once RX_REPOST_BATCH buffers wait, so the device keeps at
+# least half of a 32-buffer ring through a burst that needs no reply.
+[[test]]
+fn test_a_poll_pass_reposts_rx_buffers_by_the_batch() -> i32
+    let svc = bound(0)
+    drv_take_all()
+    g_svc.nic.set_rx_ring(32)
+    for round in 0..8
+        for i in 0..RX_REPOST_BATCH
+            assert drv_foreign(60), "the device has a posted buffer"
+        svc.poll(1 + round as u64)
+        assert g_svc.nic.rx_unposted() < RX_REPOST_BATCH as u32, "a full batch is reposted"
+    # Fewer than a batch wait for a later pass, or the poller's check.
+    for i in 0..RX_REPOST_BATCH - 1
+        assert drv_foreign(60), "the device has a posted buffer"
+    svc.poll(20)
+    assert g_svc.nic.rx_unposted() == (RX_REPOST_BATCH - 1) as u32, "a short batch waits"
+    svc.flush_doorbell()
+    assert g_svc.nic.rx_unposted() == 0, "the check's flush reposts the tail"
     0
 
 # With a TX buffer free and nothing queued, the stack builds a reply in the

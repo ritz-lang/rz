@@ -34,8 +34,8 @@
 # starve other processes: netd checks its wait once, yields, and the next
 # pass drains on. Otherwise the pass runs the timers and the app exchanges
 # and rings one doorbell when TX_KICK_BATCH frames have been submitted
-# since the last one. The re-arm rings a shorter tail, then arms the
-# interrupt and polls RX once more,
+# or RX_REPOST_BATCH buffers released since the last one. The re-arm rings
+# a shorter tail of either, then arms the interrupt and polls RX once more,
 # so a frame that landed during the re-arm is taken now, not stranded
 # until the next interrupt. TX completions are armed only while a send
 # waits in the pending-TX queue: a reply that went out needs no wake-up,
@@ -198,6 +198,11 @@ fn fire_app_ping(handle: u64, bits: u32)
 # burst is dozens of them. The device still sees every frame: the tail is
 # rung from the re-arm, not dropped.
 pub const TX_KICK_BATCH: i64 = 16
+
+# RX buffers a poll pass releases before it reposts them with a doorbell.
+# Until then the device can't fill them: half of the e1000e's 32-buffer
+# ring, so a burst that needs no reply leaves the device at least half.
+pub const RX_REPOST_BATCH: i64 = 16
 
 # Ethernet bytes on one direction before the bulk account is worth printing.
 # A handshake is far under this. The line is printed once the bytes are
@@ -744,9 +749,11 @@ pub struct NetSvc<N: Nic>
     # This pass's frames since its last flush point, and its flush points.
     rx_batch: i64
     rx_flushes: i64
-    # Frames submitted since the last doorbell. A poll pass rings at
-    # TX_KICK_BATCH; the re-arm rings whatever is still unannounced.
+    # Frames submitted and RX buffers released since the last doorbell. A
+    # poll pass rings at TX_KICK_BATCH or RX_REPOST_BATCH; the re-arm rings
+    # whatever is still unannounced.
     tx_since_kick: i64
+    rx_since_kick: i64
     # Doorbells rung since init. The bulk account reads this after the transfer.
     doorbells: u64
     # The interrupt is masked by a pass and not armed since: a poll pass
@@ -838,6 +845,7 @@ impl<N: Nic> NetSvc<N>
         self.rx_batch = 0
         self.rx_flushes = 0
         self.tx_since_kick = 0
+        self.rx_since_kick = 0
         self.doorbells = 0
         self.masked = false
         self.app_moves = 0
@@ -883,6 +891,14 @@ impl<N: Nic> NetSvc<N>
         self.counters.rx_bytes += frame.len as u64
         # A seat frame has no virtio header, so the stack verifies it.
         self.on_frame(frame, false, now)
+
+    # An RX frame netd's seat half took from the NIC and the kernel never
+    # saw (a full ring held it): through the stack, then its buffer back to
+    # the NIC, reposted at the next doorbell.
+    pub fn adopt_rx(self: @&NetSvc<N>, f: RxFrame, now: u64)
+        self.rx_frame(f.bytes, now)
+        self.nic.rx_release(f)
+        self.rx_since_kick += 1
 
     # A TX buffer the NIC handed out before the handoff (netd's seat half
     # held it): the next frame is built in it, or it goes back unsent.
@@ -1223,10 +1239,11 @@ impl<N: Nic> NetSvc<N>
         self.tx_since_kick += 1
 
     # One doorbell. The NIC writes a register only when a queue has
-    # something new, and the batch count starts over either way.
+    # something new, and both batch counts start over either way.
     fn ring_doorbell(self: @&NetSvc<N>)
         self.nic.tx_kick()
         self.tx_since_kick = 0
+        self.rx_since_kick = 0
         self.doorbells += 1
 
     # The NIC totals for the bulk account. Zeros until a frame moves.
@@ -1240,14 +1257,15 @@ impl<N: Nic> NetSvc<N>
             doorbells: self.doorbells,
         }
 
-    # Ring when this burst has filled the batch. A shorter one waits.
+    # Ring when this burst has filled either batch. A shorter one waits.
     fn kick_batch(self: @&NetSvc<N>)
-        if self.tx_since_kick >= TX_KICK_BATCH
+        if self.tx_since_kick >= TX_KICK_BATCH or self.rx_since_kick >= RX_REPOST_BATCH
             self.ring_doorbell()
 
-    # Ring frames the batch has not filled. Quiet when none are waiting.
+    # Ring what the batches have not filled: frames to send, and RX buffers
+    # the device can't fill until it is told. Quiet when neither waits.
     fn kick_tail(self: @&NetSvc<N>)
-        if self.tx_since_kick > 0
+        if self.tx_since_kick > 0 or self.rx_since_kick > 0
             self.ring_doorbell()
 
     # Announce a short burst a poll is about to hold across a wait.
@@ -1452,6 +1470,7 @@ impl<N: Nic> NetSvc<N>
         self.counters.rx_bytes += f.bytes.len as u64
         self.on_frame(f.bytes, f.csum_ok, now)
         self.nic.rx_release(f)
+        self.rx_since_kick += 1
         self.rx_batch += 1
 
     # The replies so far leave: queued frames into free buffers, one
