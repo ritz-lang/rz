@@ -1233,9 +1233,9 @@ def test_art_stage_at_the_boot_mode_matches_the_session():
     large_at, faces = ps.load_faces()
     font_w, font_h, _ = faces["LARGE" if GOP_WIDTH > large_at else "SMALL"]
     stage = pa.stage_layout(pa.load_consts(), 1254, 1254, GOP_WIDTH, GOP_HEIGHT, font_w, font_h)
-    assert stage.cover.off_y == 382
-    assert stage.bar == (400, 792, 800, 6)
-    assert stage.field == (646, 826, 308, 46)
+    assert stage.cover.off_y == 380
+    assert stage.bar == (400, 795, 800, 6)
+    assert stage.field == (658, 829, 284, 43)
 
 
 @pytest.mark.unit
