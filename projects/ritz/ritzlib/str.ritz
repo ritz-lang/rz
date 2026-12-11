@@ -49,25 +49,56 @@ pub fn memset(dest: *u8, c: u8, n: i64) -> *u8
         i += 1
     return dest
 
-# Word by word when `dest` and `src` share an alignment, so every word
-# access is aligned; byte by byte when they don't.
+# How a copy of `n` bytes splits: `head` bytes up to `dest`'s first 8-byte
+# boundary, `words` aligned words, then the bytes from `tail` to `n`. When
+# `dest` and `src` don't share an alignment no word access would be aligned
+# on both sides, so it is all head.
+struct CopySplit
+    head: i64
+    words: i64
+    tail: i64
+
+fn copy_split(dest: *u8, src: *u8, n: i64) -> CopySplit
+    if (((dest as u64) ^ (src as u64)) & 7) != 0
+        return CopySplit { head: n, words: 0, tail: n }
+    let head: i64 = bytes_to_word(dest as u64, n)
+    let words: i64 = (n - head) / WORD
+    CopySplit { head: head, words: words, tail: head + words * WORD }
+
+# The ascending loops are ranges with no checked arithmetic in their bodies,
+# so an optimising backend can widen them into vector moves.
+fn copy_bytes_up(dest: *u8, src: *u8, n: i64)
+    for i in 0..n
+        *(dest + i) = *(src + i)
+
+fn copy_words_up(dest: *u8, src: *u8, words: i64)
+    let to: *u64 = dest as *u64
+    let from: *u64 = src as *u64
+    for w in 0..words
+        *(to + w) = *(from + w)
+
+fn copy_bytes_down(dest: *u8, src: *u8, n: i64)
+    for k in 0..n
+        let i: i64 = n - 1 - k
+        *(dest + i) = *(src + i)
+
+fn copy_words_down(dest: *u8, src: *u8, words: i64)
+    let to: *u64 = dest as *u64
+    let from: *u64 = src as *u64
+    for k in 0..words
+        let w: i64 = words - 1 - k
+        *(to + w) = *(from + w)
+
+# Ascending, word by word when `dest` and `src` share an alignment. Also
+# right for an overlap with `dest` below `src`: each word is read before the
+# store that could clobber it.
 # standard-exempt: ptr-len-param, raw-ptr-param: LLVM/libc ABI symbol: memcpy(3), the compiler emits calls
 pub fn memcpy(dest: *u8, src: *u8, n: i64) -> *u8
-    var i: i64 = 0
-    if (((dest as u64) ^ (src as u64)) & 7) == 0
-        let head: i64 = bytes_to_word(dest as u64, n)
-        while i < head
-            *(dest + i) = *(src + i)
-            i += 1
-        while i + WORD <= n
-            let to: *u64 = (dest + i) as *u64
-            let from: *u64 = (src + i) as *u64
-            *to = *from
-            i += WORD
-    while i < n
-        *(dest + i) = *(src + i)
-        i += 1
-    return dest
+    let s: CopySplit = copy_split(dest, src, n)
+    copy_bytes_up(dest, src, s.head)
+    copy_words_up(dest + s.head, src + s.head, s.words)
+    copy_bytes_up(dest + s.tail, src + s.tail, n - s.tail)
+    dest
 
 # C memcmp: three-way ordering (-1/0/1), not an error (S-RESULT-1).
 # standard-exempt: sentinel-return, raw-ptr-param: C memcmp(3) ABI: three-way ordering, not an error
@@ -108,31 +139,20 @@ pub fn bcmp(a: *u8, b: *u8, n: i64) -> i32
             return 1
     return 0
 
-# Copy that stays correct when the regions overlap.
-#
-# Direction matters: copying forward while dest > src overwrites source bytes
-# before they are read. Comparing as integers because Ritz has no relational
-# operator on raw pointers.
+# Copy that stays correct when the regions overlap: memcpy's split walked
+# from the top down when `dest` lies inside the source, memcpy itself
+# otherwise. Comparing as integers because Ritz has no relational operator
+# on raw pointers.
 # standard-exempt: ptr-len-param, raw-ptr-param: LLVM/libc ABI symbol: memmove(3), the compiler emits calls
 pub fn memmove(dest: *u8, src: *u8, n: i64) -> *u8
-    if n <= 0
+    let d: u64 = dest as u64
+    let s: u64 = src as u64
+    if n <= 0 or d == s
         return dest
-
-    let d: i64 = dest as i64
-    let s: i64 = src as i64
-    if d == s
-        return dest
-
-    if d < s
-        # Destination is below the source: ascending order reads each byte
-        # before the write that would clobber it.
-        for i in 0..n
-            *(dest + i) = *(src + i)
-    else
-        # Destination overlaps above the source: walk down from the top.
-        var i: i64 = n
-        while i > 0
-            i = i - 1
-            *(dest + i) = *(src + i)
-
-    return dest
+    if d < s or d - s >= n as u64
+        return memcpy(dest, src, n)
+    let split: CopySplit = copy_split(dest, src, n)
+    copy_bytes_down(dest + split.tail, src + split.tail, n - split.tail)
+    copy_words_down(dest + split.head, src + split.head, split.words)
+    copy_bytes_down(dest, src, split.head)
+    dest
