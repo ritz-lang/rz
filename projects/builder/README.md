@@ -447,9 +447,13 @@ child process.
 pulls in ritz0's front end: lexer, parser, AST, monomorph. ritz0's back end
 (`emitter_llvmlite` and the rest) and llvmlite are **not** loaded when the
 compiler is ritz1, so the image has no llvmlite and no ritz0
-compiler. `stage_tree.PYTHON_FILES` lists the 35 files: `rz0`, nine
-`projects/ritz/*.py` modules, `tools/known_failures.py`, and 24 ritz0
-modules. Nothing outside the standard library is imported.
+compiler. `stage_tree.PYTHON_FILES` lists them: `rz0`, the
+`projects/ritz/*.py` modules, `tools/known_failures.py`,
+`tools/ticket_refs.py` (the ticket-reference check `rz test` ends with; its
+pins ship in `DATA_FILES`), and ritz0's front end. Nothing outside the
+standard library is imported. `tools/test_builder_python_files.py` fails
+when a staged module names a Python file the list leaves out
+(`UNSHIPPED_PYTHON` holds the deliberate omissions).
 
 The standard library modules include `tomllib`, `shutil`, `tempfile`,
 `concurrent.futures`, `uuid`, `lzma` and `bz2`. Debian's `python3-minimal`

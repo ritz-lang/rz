@@ -13,6 +13,7 @@ checkout, so the import that breaks the image breaks here first.
 from __future__ import annotations
 
 import importlib.util
+import re
 import shutil
 import subprocess
 import sys
@@ -49,7 +50,7 @@ def test_the_pipeline_imports_from_the_staged_python_files_alone(tmp_path):
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / rel, dest)
     # -I: no PYTHONPATH, no user site, no script dir; -B: no __pycache__.
-    r = subprocess.run([sys.executable, "-I", "-B", "-c", PROBE], cwd=tmp_path,
+    r = subprocess.run([sys.executable, "-I", "-B", "-c", PROBE], check=False, cwd=tmp_path,
                        capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, (
         "a module the image needs is missing from projects/builder/stage_tree.py "
@@ -75,3 +76,72 @@ def test_staged_ritzlib_keeps_its_manifest_and_drops_its_tests(tmp_path):
     assert (staged / "strview.ritz").is_file()
     assert (staged / "fmt" / "digits.ritz").is_file()
     assert not (staged / "tests").exists()
+
+
+def _staged_tree(tmp_path: Path) -> Path:
+    """tmp_path/ws holding what stage_tree.py ships of the Python side: the
+    Python files and the single data files, and no .git."""
+    st = _stage_tree()
+    ws = tmp_path / "ws"
+    for rel in [*st.PYTHON_FILES, *st.DATA_FILES]:
+        st.copy_file(REPO_ROOT, ws, Path(rel))
+    return ws
+
+
+#: Runs build_testrun's last step of `rz test` on one package in the staged
+#: tree, printing its verdict.
+TICKET_REFS_PROBE = """
+import sys
+from pathlib import Path
+sys.path.insert(0, "projects/ritz")
+sys.path.insert(1, "projects/ritz/ritz0")
+import build_testrun
+print("HOLDS" if build_testrun.ticket_refs_hold(Path(sys.argv[1])) else "BREACH")
+"""
+
+
+def _ticket_refs_verdict(ws: Path, pkg: Path) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-I", "-B", "-c", TICKET_REFS_PROBE, str(pkg)],
+                          check=False, cwd=ws, capture_output=True, text=True, timeout=120)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("comment, verdict", [
+    ("# the parser's entry point", "HOLDS"),
+    ("# see AGAST #4242 for the story", "BREACH"),
+])
+def test_rz_tests_ticket_check_runs_in_the_staged_tree(tmp_path, comment, verdict):
+    """`rz test` ends with the ticket-reference check, so the image ships the
+    checker and its pins, and the check works without a git checkout: a
+    package with no pin holds a clean comment and breaks on a ticket."""
+    ws = _staged_tree(tmp_path)
+    pkg = ws / "projects" / "probe"
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "ritz.toml").write_text('[package]\nname = "probe"\nversion = "0.1.0"\n')
+    (pkg / "src" / "main.ritz").write_text(f"{comment}\nfn main() -> i32\n    0\n")
+    r = _ticket_refs_verdict(ws, pkg)
+    assert r.stdout.strip() == verdict, (
+        "rz test's ticket check in the image's tree:\n" + r.stdout + r.stderr[-2000:])
+
+
+#: A literal path to a .py file, possibly built with `/`: `"tools" / "x.py"`.
+_PY_PATH = re.compile(r'((?:"[\w.-]+"\s*/\s*)*"[\w./-]+\.py")')
+
+
+@pytest.mark.unit
+def test_every_python_file_a_staged_file_names_is_staged():
+    """A staged module that loads another Python file by path (build_testrun
+    runs tools/ticket_refs.py) needs that file staged too, or every `rz test`
+    in the image dies on a FileNotFoundError."""
+    staged = set(_python_files()) | _stage_tree().UNSHIPPED_PYTHON
+    missing = []
+    for rel in sorted(staged):
+        here = (REPO_ROOT / rel).parent
+        for m in _PY_PATH.finditer((REPO_ROOT / rel).read_text()):
+            target = here.joinpath(*re.findall(r'"([\w./-]+)"', m.group(1)))
+            if target.is_file():
+                named = target.resolve().relative_to(REPO_ROOT).as_posix()
+                if named not in staged:
+                    missing.append(f"{rel} names {named}")
+    assert not missing, ("add these to projects/builder/stage_tree.py PYTHON_FILES:\n"
+                         + "\n".join(missing))

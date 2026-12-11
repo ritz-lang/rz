@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import os
 import re
 import subprocess
 import sys
@@ -164,10 +165,20 @@ def project_of(path: str) -> str:
     return parts[0] if len(parts) > 1 else "."
 
 
-def tracked(root: Path) -> list:
-    out = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], check=True,
-                         capture_output=True).stdout.decode()
-    return [p for p in out.split("\0") if p and _kind(p)]
+def tracked(root: Path, under: str = "") -> list:
+    """The counted files under `root` (those below `under`, when given): git's
+    tracked files in a checkout, and in a tree without git (the builder
+    image's workspace) every file outside hidden and build directories."""
+    if (root / ".git").exists():
+        out = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], check=True,
+                             capture_output=True).stdout.decode()
+        paths = out.split("\0")
+    else:
+        paths = []
+        for d, dirs, files in os.walk(root / under):
+            dirs[:] = [n for n in dirs if not n.startswith(".") and n not in ("build", "__pycache__")]
+            paths += [Path(d, f).relative_to(root).as_posix() for f in files]
+    return [p for p in paths if p and p.startswith(under) and _kind(p)]
 
 
 def _read(root: Path, path: str) -> str | None:
@@ -180,9 +191,7 @@ def _read(root: Path, path: str) -> str | None:
 def census(root: Path, under: str = "") -> tuple:
     """({project: pinned-kind count}, {project: .md count}) over tracked files."""
     code, docs = {}, {}
-    for path in tracked(root):
-        if under and not path.startswith(under):
-            continue
+    for path in tracked(root, under):
         text = _read(root, path)
         if text is None:
             continue

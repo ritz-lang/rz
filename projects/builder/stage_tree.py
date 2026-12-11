@@ -56,6 +56,7 @@ PYTHON_FILES = [
     "projects/ritz/producers.py",
     "projects/ritz/resolve.py",
     "projects/ritz/tools/known_failures.py",
+    "projects/ritz/tools/ticket_refs.py",
     "projects/ritz/ritz0/bench_runner.py",
     "projects/ritz/ritz0/binder_names.py",
     "projects/ritz/ritz0/compiler_identity.py",
@@ -85,13 +86,19 @@ PYTHON_FILES = [
     "projects/ritz/ritz0/typed.py",
 ]
 
+# Python files a staged module names but the image leaves out: ritz0's compiler
+# needs llvmlite, and only `--compiler ritz0` reaches it.
+UNSHIPPED_PYTHON = {"projects/ritz/ritz0/ritz0.py"}
+
 # Single files outside any package.  projects/ritz/ritz.toml makes `ritz` a
 # package, which tempest names as a dependency (`ritz = { path = "../ritz" }`).
 # buddhafinger's tests read ritz1's keyword table (test_lexer.ritz) and
 # rzsh's builtin list (test_lang_bash.ritz), so they pass in the image and
 # not only against a mounted checkout (AGAST #4867). angelo's, prism's and
-# buddhafinger's tests rasterize the terminal face from angelo/fonts.
-DATA_FILES = ["projects/ritz/ritz.toml", "projects/ritz/ritz1/src/lexer_scan_gen.ritz",
+# buddhafinger's tests rasterize the terminal face from angelo/fonts. `rz test`
+# checks each package's ticket references against ticket_ref_pins.toml.
+DATA_FILES = ["projects/ritz/ritz.toml", "projects/ritz/tools/ticket_ref_pins.toml",
+              "projects/ritz/ritz1/src/lexer_scan_gen.ritz",
               "projects/rzsh/src/stage.ritz",
               "projects/angelo/fonts/JetBrainsMonoNL-Regular.ttf",
               "projects/angelo/fonts/OFL.txt"]
