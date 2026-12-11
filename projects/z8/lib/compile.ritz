@@ -185,6 +185,17 @@ impl Control
                 return true
         false
 
+# How a call reaches its callee: `f()`, or `f?.()`, which ends its optional
+# chain when the callee is null or undefined.
+enum CalleeLink
+    Plain
+    Optional
+
+# A call's callee with any `?.` link before its arguments taken off.
+struct CalleeTarget
+    node: NodeId
+    link: CalleeLink
+
 # Which jump a break or continue statement is.
 enum JumpKind
     Break
@@ -197,6 +208,7 @@ struct Compiler
     states: Vec<FuncState>
     functions: Vec<Function>
     controls: Vec<Control>
+    chain_exits: Vec<i64>       # jumps out of the optional chains being compiled
     withs: Vec<WithFrame>
 
 # A `with` statement being compiled: the register holding its object, the
@@ -265,6 +277,7 @@ fn compiler_new(ast: @Ast) -> Compiler
         states: vec_new<FuncState>(),
         functions: vec_new<Function>(),
         controls: vec_new<Control>(),
+        chain_exits: vec_new<i64>(),
         withs: vec_new<WithFrame>()
     }
 
@@ -946,6 +959,10 @@ impl Compiler
             Member(_, _) =>
                 self.compile_expression_statement(id, depth)
             Index(_, _) =>
+                self.compile_expression_statement(id, depth)
+            OptionalChain(_) =>
+                self.compile_expression_statement(id, depth)
+            OptionalLink(_) =>
                 self.compile_expression_statement(id, depth)
             Sequence(_) =>
                 self.compile_expression_statement(id, depth)
@@ -1660,6 +1677,12 @@ impl Compiler
                 self.compile_member(object, name, depth)
             Index(object, key) =>
                 self.compile_index(object, key, depth)
+            OptionalChain(chain) =>
+                self.compile_optional_chain(chain, depth)
+            OptionalLink(base) =>
+                let value_reg: i64 = self.compile_expression(base, depth + 1)?
+                self.exit_chain_if_nullish(value_reg)?
+                Ok(value_reg)
             ArrayLiteral(_) =>
                 self.compile_array(id, depth)
             ObjectLiteral(_) =>
@@ -1874,6 +1897,50 @@ impl Compiler
         self.patch(end_jump, end_at)?
         self.release(dst + 1)
         Ok(dst)
+
+    # Compile an optional chain: its value, or undefined when a link in it
+    # was null or undefined.
+    fn compile_optional_chain(self: @&Compiler, chain: NodeId,
+                              depth: i64) -> Result<i64, CompileError>
+        let dst: i64 = self.alloc(1)?
+        let mark: i64 = self.chain_exits.len
+        let value_reg: i64 = self.compile_expression(chain, depth + 1)?
+        self.emit2(Opcode.Move, dst, value_reg)?
+        let end_jump: i64 = self.emit_jump(Opcode.Jump)?
+        let short_at: i64 = self.pc()
+        for at in mark..self.chain_exits.len
+            self.patch(self.chain_exits[at], short_at)?
+        self.chain_exits.truncate(mark)
+        self.emit1(Opcode.LoadUndefined, dst)?
+        let end_at: i64 = self.pc()
+        self.patch(end_jump, end_at)?
+        self.release(dst + 1)
+        Ok(dst)
+
+    # Leave the optional chain being compiled when `reg` is null or undefined.
+    fn exit_chain_if_nullish(self: @&Compiler, reg: i64) -> Result<(), CompileError>
+        let present_jump: i64 = self.emit_jump_if(Opcode.JumpIfNotNullish, reg)?
+        let exit_jump: i64 = self.emit_jump(Opcode.Jump)?
+        self.chain_exits.push(exit_jump)
+        let present_at: i64 = self.pc()
+        self.patch(present_jump, present_at)
+
+    # Leave the optional chain when an `f?.()` callee in `reg` is nullish.
+    fn exit_chain_if_optional(self: @&Compiler, link: CalleeLink,
+                              reg: i64) -> Result<(), CompileError>
+        match link
+            Optional => self.exit_chain_if_nullish(reg)
+            Plain => Ok(())
+
+    # The callee behind `callee?.()`'s link, or `callee` itself, and how
+    # the call reaches it.
+    fn callee_link(self: @Compiler, callee: NodeId) -> CalleeTarget
+        match self.ast.node(callee)
+            Some(node) =>
+                match node
+                    OptionalLink(base) => CalleeTarget { node: base, link: CalleeLink.Optional }
+                    _ => CalleeTarget { node: callee, link: CalleeLink.Plain }
+            None => CalleeTarget { node: callee, link: CalleeLink.Plain }
 
     # Compile a unary operation, including `delete`.
     fn compile_unary(self: @&Compiler, operator: UnOp, operand: NodeId,
@@ -2178,13 +2245,14 @@ impl Compiler
                     depth: i64) -> Result<i64, CompileError>
         if self.has_spread_argument(node_id)
             return self.compile_spread_call(Opcode.CallSpread, node_id, callee, depth)
-        match self.ast.node(callee)
+        let target: CalleeTarget = self.callee_link(callee)
+        match self.ast.node(target.node)
             Some(callee_node) =>
                 match callee_node
                     Member(object, name) =>
-                        self.compile_method_call(node_id, callee, object, name, depth)
+                        self.compile_method_call(node_id, target, object, name, depth)
                     Index(object, key) =>
-                        self.compile_computed_call(node_id, object, key, depth)
+                        self.compile_computed_call(node_id, target.link, object, key, depth)
                     _ =>
                         self.compile_plain_call(node_id, callee, depth)
             None =>
@@ -2225,7 +2293,8 @@ impl Compiler
                            depth: i64) -> Result<i64, CompileError>
         let dst: i64 = self.alloc(1)?
         let this_reg: i64 = self.alloc(1)?
-        let callee_node: Node = match self.ast.node(callee)
+        let target: CalleeTarget = self.callee_link(callee)
+        let callee_node: Node = match self.ast.node(target.node)
             Some(found) => found
             None => return Err(CompileError.MissingBinding("a callee"))
         var is_method: bool = false
@@ -2248,7 +2317,9 @@ impl Compiler
                     self.emit_aux(Opcode.GetIndex, dst, this_reg, key_reg, load_slot)?
                     is_method = true
                 _ => pass
-        if not is_method
+        if is_method
+            self.exit_chain_if_optional(target.link, dst)?
+        else
             let callee_reg: i64 = self.compile_expression(callee, depth + 1)?
             self.emit2(Opcode.Move, dst, callee_reg)?
             self.emit1(Opcode.LoadUndefined, this_reg)?
@@ -2257,7 +2328,7 @@ impl Compiler
         self.emit1(Opcode.NewArray, args_reg)?
         self.push_elements(args_reg, node_id, 1, depth)?
         let slot: u32 = self.reserve_feedback()
-        self.name_callee(slot, callee)
+        self.name_callee(slot, target.node)
         self.emit_aux(op, dst, args_reg, 0, slot)?
         self.release(dst + 1)
         Ok(dst)
@@ -2347,8 +2418,9 @@ impl Compiler
         Ok(dst)
 
     # Compile `object.name(...)`, whose receiver is `object`.
-    fn compile_method_call(self: @&Compiler, node_id: NodeId, callee: NodeId, object: NodeId,
-                           name: StrView, depth: i64) -> Result<i64, CompileError>
+    fn compile_method_call(self: @&Compiler, node_id: NodeId, target: CalleeTarget,
+                           object: NodeId, name: StrView,
+                           depth: i64) -> Result<i64, CompileError>
         let argc: i64 = self.ast.child_count(node_id) - 1
         let dst: i64 = self.alloc(1)?
         let this_reg: i64 = self.alloc(1)?
@@ -2358,6 +2430,7 @@ impl Compiler
         let key: i64 = self.intern_text(name)?
         let load_slot: u32 = self.reserve_feedback()
         self.emit_aux(Opcode.GetProperty, dst, this_reg, key, load_slot)?
+        self.exit_chain_if_optional(target.link, dst)?
         let arg_base: i64 = self.alloc(argc)?
         for i in 0..argc
             let arg_id: NodeId = match self.ast.child(node_id, i + 1)
@@ -2366,14 +2439,15 @@ impl Compiler
             let arg_reg: i64 = self.compile_expression(arg_id, depth + 1)?
             self.emit2(Opcode.Move, arg_base + i, arg_reg)?
         let call_slot: u32 = self.reserve_feedback()
-        self.name_callee(call_slot, callee)
+        self.name_callee(call_slot, target.node)
         self.emit_aux(Opcode.CallMethod, dst, arg_base, argc, call_slot)?
         self.release(dst + 1)
         Ok(dst)
 
     # Compile `object[key](...)`, whose receiver is `object`.
-    fn compile_computed_call(self: @&Compiler, node_id: NodeId, object: NodeId,
-                             key_id: NodeId, depth: i64) -> Result<i64, CompileError>
+    fn compile_computed_call(self: @&Compiler, node_id: NodeId, link: CalleeLink,
+                             object: NodeId, key_id: NodeId,
+                             depth: i64) -> Result<i64, CompileError>
         let argc: i64 = self.ast.child_count(node_id) - 1
         let dst: i64 = self.alloc(1)?
         let this_reg: i64 = self.alloc(1)?
@@ -2384,6 +2458,7 @@ impl Compiler
         let load_slot: u32 = self.reserve_feedback()
         self.emit_aux(Opcode.GetIndex, dst, this_reg, key_reg, load_slot)?
         self.release(this_reg + 1)
+        self.exit_chain_if_optional(link, dst)?
         let arg_base: i64 = self.alloc(argc)?
         for i in 0..argc
             let arg_id: NodeId = match self.ast.child(node_id, i + 1)

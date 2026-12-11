@@ -1,0 +1,116 @@
+# test_chain: optional chains (`a?.b`, `a?.[k]`, `f?.()`) parsed from source,
+# compiled and run. Every expected value is what Node prints for the script.
+
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.compile { CompiledProgram, compile_program }
+import lib.fault { Completion }
+import lib.host { Host, HostError, TimerId }
+import lib.parse { ParsedScript, parse_script }
+import lib.vm { Vm, vm_new }
+
+const STACK_SLOTS: i64 = 64
+const HEAP_BYTES: i64 = 1_048_576
+
+# A host that keeps what the script logs; it has no clock, timers or modules.
+struct LogHost
+    console: String
+
+impl Host for LogHost
+    fn write_console(self: @&LogHost, text: StrView) -> Result<(), HostError>
+        self.console.push_str(text)
+        Ok(())
+
+    fn now_ms(self: @LogHost) -> Result<f64, HostError>
+        Ok(0.0)
+
+    fn schedule_timer(self: @&LogHost, delay_ms: i64) -> Result<TimerId, HostError>
+        Err(HostError.Timer)
+
+    fn fetch_module(self: @&LogHost, specifier: StrView,
+                    referrer: StrView) -> Result<String, HostError>
+        Err(HostError.Fetch)
+
+    fn random_seed(self: @&LogHost) -> Result<u64, HostError>
+        Ok(1)
+
+# What `source` logs, or `Name: message` when it throws; the test fails when
+# the source does not parse, compile or run without an engine fault.
+[[test_helper]]
+fn outcome(source: StrView) -> String
+    let script: ParsedScript = match parse_script(source)
+        Ok(found) => found
+        Err(e) =>
+            print("SyntaxError at {e.line}:{e.column}: {e.message} in {source}\n")
+            assert false, "the source parses"
+            return string_new()
+    var vm: Vm<LogHost> = match vm_new(LogHost { console: string_new() }, STACK_SLOTS, HEAP_BYTES)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the realm installs"
+            return string_new()
+    let program: CompiledProgram = match compile_program(@script.ast, script.root)
+        Ok(found) => found
+        Err(e) =>
+            print("compile error: {e.describe().as_view()} in {source}\n")
+            assert false, "the source compiles"
+            return string_new()
+    match vm.run_program(program)
+        Ok(done) =>
+            match done
+                Completion.Normal(_) => vm.host().console.clone()
+                Completion.Throw(v) => vm.describe_thrown(v)
+                _ =>
+                    assert false, "a script completes normally or throws"
+                    string_new()
+        Err(_) =>
+            assert false, "the script runs without an engine fault"
+            string_new()
+
+[[test_helper]]
+fn expect_source(source: StrView, want: StrView)
+    let got: String = outcome(source)
+    if not got.as_view().eq(want)
+        print("{source}\n  got '{got.as_view()}', want '{want}'\n")
+    assert got.as_view().eq(want), "what the script logs"
+
+[[test]]
+fn test_optional_chain_reads_through_present_links() -> i32
+    expect_source("let c = { d: { e: 7 } }; console.log(c?.d?.e)", "7\n")
+    expect_source("let a = [4, 5]; console.log(a?.[1])", "5\n")
+    expect_source("let f = (x) => x + 1; console.log(f?.(1))", "2\n")
+    0
+
+[[test]]
+fn test_optional_call_keeps_its_receiver() -> i32
+    expect_source("let o = { n: 2, f() { return this.n } }; console.log(o?.f())", "2\n")
+    expect_source("let o = { n: 3, f() { return this.n } }; console.log(o.f?.())", "3\n")
+    expect_source("let o = { n: 4, f() { return this.n } }; console.log(o['f']?.())", "4\n")
+    expect_source("let o = { n: 5, f(a, b) { return this.n + a + b } }; console.log(o.f?.(...[1, 2]))", "8\n")
+    expect_source("let o = { n: 6, f(a) { return this.n + a } }; console.log(o['f']?.(...[1]))", "7\n")
+    0
+
+[[test]]
+fn test_optional_chain_short_circuits_the_whole_chain() -> i32
+    expect_source("let n = null; console.log(n?.a.b.c)", "undefined\n")
+    expect_source("let u; console.log(u?.[0].x)", "undefined\n")
+    expect_source("let o = {}; console.log(o.f?.().x)", "undefined\n")
+    expect_source("let o = {}; console.log(o.f?.(...[1]).x)", "undefined\n")
+    expect_source("let o = { a: null }; console.log(o.a?.b.c())", "undefined\n")
+    expect_source("let k = 0; let n = null; n?.[k++]; console.log(k)", "0\n")
+    0
+
+[[test]]
+fn test_optional_chain_tests_only_null_and_undefined() -> i32
+    expect_source("let o = { a: 0 }; console.log(o?.a)", "0\n")
+    expect_source("let o = { a: '' }; console.log(typeof o?.a.length)", "number\n")
+    expect_source("let z = 0; console.log(z?.toString())", "0\n")
+    0
+
+[[test]]
+fn test_parentheses_end_an_optional_chain() -> i32
+    let got: String = outcome("let n = null; (n?.a).b")
+    assert got.as_view().starts_with("TypeError"), "reading .b of undefined throws"
+    0
