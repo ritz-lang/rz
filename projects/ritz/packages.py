@@ -523,7 +523,38 @@ def archive_modules(pkg_dir: Path, profile: str):
             if rel not in rels:
                 raise PackageError(f"lib{lib.name}: only_for: {rel} is not a module "
                                    f"of lib{lib.name}")
-    return type(lib)(lib.name, lib.modules_for_os(pkg_dir, os_name), lib.only_for)
+    kept = lib.modules_for_os(pkg_dir, os_name)
+    _check_import_closed(pkg_dir, profile, kept, set(lib.modules) - set(kept))
+    return type(lib)(lib.name, kept, lib.only_for)
+
+
+def _check_import_closed(pkg_dir: Path, profile: str, kept, dropped) -> None:
+    """PackageError when a module of `profile`'s archive imports one its
+    `only_for` leaves out. A consumer importing the kept
+    module reaches the dropped one too, which the archive cannot supply, so
+    package_link compiles the whole package from source."""
+    dropped = {Path(m).resolve() for m in dropped}
+    if not dropped:
+        return
+    import cache
+    import manifest
+    from resolve import package_import_namespaces, package_sources
+    config = manifest.load(pkg_dir / "ritz.toml")
+    ir = cache._import_resolver_module()
+    resolver = ir.ImportResolver(
+        str(pkg_dir), use_cache=False,
+        dependencies={name: ir.DependencyMapping(name=name, path=s.path, sources=s.sources)
+                      for name, s in package_import_namespaces(config, pkg_dir).items()},
+        source_roots=package_sources(config))
+    for module in kept:
+        for imported in resolver.direct_imports(str(module)):
+            if Path(imported).resolve() in dropped:
+                rel = Path(module).resolve().relative_to(pkg_dir).as_posix()
+                gone = Path(imported).resolve().relative_to(pkg_dir).as_posix()
+                raise PackageError(
+                    f"{profile}: {rel} imports {gone}, which only_for keeps out "
+                    f"of that archive: give {gone} to every target OS, or "
+                    f"{rel} to the same one")
 
 
 def build_archive(pkg_dir: Path, profile: str, compiler: str, out_dir: Path,
