@@ -106,9 +106,9 @@ fn fs_stat_impl(path: StrView, follow: i32) -> Result<Stat, Errno>
         return Err(errno_from_raw(ret))
     Ok(st)
 
-# Harland's stat takes the path's bytes and length, (path, path_len, *Stat),
-# so an absolute view goes to the kernel as it is; a relative one is
-# resolved first. No symlinks: `follow` changes nothing (AGAST #4832).
+# Harland's stat and lstat take the path's bytes and length, (path,
+# path_len, *Stat), so an absolute view goes to the kernel as it is; a
+# relative one is resolved first.
 [[target_os = "harland"]]
 fn fs_stat_impl(path: StrView, follow: i32) -> Result<Stat, Errno>
     if not path.starts_with("/")
@@ -118,7 +118,8 @@ fn fs_stat_impl(path: StrView, follow: i32) -> Result<Stat, Errno>
     if path.len >= FS_PATH_MAX
         return Err(errno_from_raw(FS_ENAMETOOLONG))
     var st: Stat
-    let ret: i32 = syscall3(SYS_STAT, path.ptr as i64, path.len, @st as i64) as i32
+    let nr: i64 = if follow != 0 then SYS_STAT else SYS_LSTAT
+    let ret: i32 = syscall3(nr, path.ptr as i64, path.len, @st as i64) as i32
     if ret < 0
         return Err(errno_from_raw(ret))
     Ok(st)
@@ -638,10 +639,17 @@ pub fn symlink(target: StrView, link: StrView) -> Result<(), Errno>
         return Err(errno_from_raw(lerr))
     fs_done(sys_symlink(@ctarget[0], @clink[0]))
 
-# Harland has no symbolic links: Err(NoSys).
+# Harland's symlink: the target as given, and the link's path as bytes and
+# length, resolved against the working directory first if relative.
 [[target_os = "harland"]]
 pub fn symlink(target: StrView, link: StrView) -> Result<(), Errno>
-    Err(Errno.NoSys)
+    if not link.starts_with("/")
+        let abs: String = path_absolute(link)?
+        return symlink(target, abs.as_view())
+    if target.len >= FS_PATH_MAX or link.len >= FS_PATH_MAX
+        return Err(errno_from_raw(FS_ENAMETOOLONG))
+    let rc: i64 = syscall4(SYS_SYMLINK, target.ptr as i64, target.len, link.ptr as i64, link.len)
+    fs_done(rc as i32)
 
 # Give the file at `existing` a second name, `new_path` (link(2)): both
 # names are then the same file. Err(Exist) if `new_path` is taken.
@@ -714,12 +722,24 @@ pub fn read_link(path: StrView) -> Result<String, Errno>
     out.push_span(Span<u8> { ptr: @buf[0], len: n })
     Ok(out)
 
-# Harland has no symbolic links (AGAST #4959): Err(Inval) for a path that
-# exists, as readlink(2) says of one that is not a link; else stat's Err.
+# Harland's readlink: the path as bytes and length, resolved against the
+# working directory first if relative.
 [[target_os = "harland"]]
 pub fn read_link(path: StrView) -> Result<String, Errno>
-    stat(path)?
-    Err(Errno.Inval)
+    if not path.starts_with("/")
+        let abs: String = path_absolute(path)?
+        return read_link(abs.as_view())
+    if path.len >= FS_PATH_MAX
+        return Err(errno_from_raw(FS_ENAMETOOLONG))
+    var buf: [4096]u8
+    let n: i64 = syscall4(SYS_READLINK, path.ptr as i64, path.len, @buf[0] as i64, 4096)
+    if n < 0
+        return Err(errno_from_raw(n as i32))
+    if n >= 4096
+        return Err(Errno.NameTooLong)
+    var out: String = string_with_cap(n + 1)
+    out.push_span(Span<u8> { ptr: @buf[0], len: n })
+    Ok(out)
 
 # Drop the last name from the absolute path `dir`; "/" stays "/".
 fn fs_pop_name(dir: @&String)
@@ -732,8 +752,7 @@ fn fs_pop_name(dir: @&String)
 # the working directory. Every name must exist: Err(NoEnt) for a missing
 # one or an empty `path`, Err(NotDir) when a name that is not a directory
 # has more after it, Err(Other(40)) (ELOOP) after FS_LINKS_MAX links, else
-# lstat's or read_link's Err. Harland has no links, so there it checks that
-# each name exists.
+# lstat's or read_link's Err.
 pub fn real_path(path: StrView) -> Result<String, Errno>
     if path.is_empty()
         return Err(Errno.NoEnt)

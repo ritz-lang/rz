@@ -1,0 +1,145 @@
+# Harland - following symbolic links in a syscall's path (fs/links.ritz)
+#
+# resolve_links reads links through a LinkTable. These tests give it a fake
+# table of (link, target) pairs and check what each path resolves to.
+
+import ritzlib.strview { StrView }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.namespace { LinkHit }
+import fs.links { LinkTable, Follow, LinkError, LINKS_MAX, resolve_links }
+
+# One link: the absolute path it is at, and its target as written.
+struct FakeLink
+    at: StrView
+    target: StrView
+
+# A table of up to four links.
+struct FakeTable
+    links: [4]FakeLink
+    count: i64
+
+impl LinkTable for FakeTable
+    fn first_link(self: @FakeTable, path: StrView, follow_last: bool) -> Option<LinkHit>
+        for end in 2..path.len + 1
+            let at_end: bool = end == path.len
+            if at_end or path.get(end) == '/'
+                if at_end and not follow_last
+                    return None
+                let prefix: StrView = path.take(end)
+                for i in 0..self.count
+                    if self.links[i].at.eq(prefix)
+                        return Some(LinkHit { end: end, target: self.links[i].target })
+        None
+
+fn table(links: [FakeLink]) -> FakeTable
+    var t: FakeTable = FakeTable { links: [FakeLink { at: "", target: "" }; 4], count: links.len }
+    for i in 0..links.len
+        t.links[i] = links[i]
+    t
+
+# What `path` resolves to through `t`, or the error's name.
+fn resolved(t: @FakeTable, path: StrView, follow: Follow, buf: [u8]) -> StrView
+    match resolve_links(t, path, follow, buf)
+        Ok(p) => p
+        Err(e) =>
+            match e
+                Loop => "<loop>"
+                TooLong => "<toolong>"
+
+fn alpine() -> FakeTable
+    var links: [4]FakeLink = [
+        FakeLink { at: "/bin/ls", target: "busybox" },
+        FakeLink { at: "/lib", target: "/usr/lib" },
+        FakeLink { at: "/usr/lib/ld.so", target: "../../lib/real/ld" },
+        FakeLink { at: "/up", target: "../../../.." },
+    ]
+    table(@links)
+
+[[test]]
+fn test_resolve_leaves_a_path_without_links_as_it_is() -> i32
+    let t: FakeTable = alpine()
+    var buf: [256]u8
+    assert resolved(@t, "/bin/busybox", Follow.Last, @buf).eq("/bin/busybox")
+    assert resolved(@t, "/", Follow.Last, @buf).eq("/")
+    0
+
+[[test]]
+fn test_resolve_takes_a_relative_target_against_the_links_directory() -> i32
+    let t: FakeTable = alpine()
+    var buf: [256]u8
+    assert resolved(@t, "/bin/ls", Follow.Last, @buf).eq("/bin/busybox")
+    0
+
+[[test]]
+fn test_resolve_follows_an_absolute_target_inside_a_path() -> i32
+    let t: FakeTable = alpine()
+    var buf: [256]u8
+    assert resolved(@t, "/lib/libc.so", Follow.Last, @buf).eq("/usr/lib/libc.so")
+    0
+
+[[test]]
+fn test_resolve_follows_a_chain_and_applies_dotdot_in_a_target() -> i32
+    let t: FakeTable = alpine()
+    var buf: [256]u8
+    # /lib/ld.so -> /usr/lib/ld.so -> /usr/lib/../../lib/real/ld = /lib/real/ld,
+    # and /lib is a link again: /usr/lib/real/ld.
+    assert resolved(@t, "/lib/ld.so", Follow.Last, @buf).eq("/usr/lib/real/ld")
+    0
+
+[[test]]
+fn test_resolve_keeps_dotdot_in_a_target_at_the_root() -> i32
+    let t: FakeTable = alpine()
+    var buf: [256]u8
+    assert resolved(@t, "/up/etc", Follow.Last, @buf).eq("/etc")
+    0
+
+[[test]]
+fn test_resolve_with_parents_leaves_the_last_link() -> i32
+    let t: FakeTable = alpine()
+    var buf: [256]u8
+    assert resolved(@t, "/bin/ls", Follow.Parents, @buf).eq("/bin/ls")
+    assert resolved(@t, "/lib", Follow.Parents, @buf).eq("/lib")
+    # A link before the last component is still followed.
+    assert resolved(@t, "/lib/ld.so", Follow.Parents, @buf).eq("/usr/lib/ld.so")
+    0
+
+[[test]]
+fn test_resolve_refuses_a_loop() -> i32
+    var links: [2]FakeLink = [
+        FakeLink { at: "/a", target: "/b" },
+        FakeLink { at: "/b", target: "a" },
+    ]
+    let t: FakeTable = table(@links)
+    var buf: [256]u8
+    assert resolved(@t, "/a/x", Follow.Last, @buf).eq("<loop>")
+    assert resolved(@t, "/a", Follow.Last, @buf).eq("<loop>")
+    0
+
+[[test]]
+fn test_resolve_refuses_a_link_to_itself() -> i32
+    var links: [1]FakeLink = [FakeLink { at: "/self", target: "self" }]
+    let t: FakeTable = table(@links)
+    var buf: [256]u8
+    assert resolved(@t, "/self", Follow.Last, @buf).eq("<loop>")
+    assert LINKS_MAX == 40, "Linux's MAXSYMLINKS"
+    0
+
+[[test]]
+fn test_resolve_refuses_a_path_that_outgrows_the_buffer() -> i32
+    var links: [1]FakeLink = [FakeLink { at: "/l", target: "/a-target-longer-than-the-buffer" }]
+    let t: FakeTable = table(@links)
+    var buf: [16]u8
+    assert resolved(@t, "/l", Follow.Last, @buf).eq("<toolong>")
+    0
+
+[[test]]
+fn test_resolve_accepts_a_path_already_in_the_buffer() -> i32
+    let t: FakeTable = alpine()
+    var buf: [256]u8
+    let text: StrView = "/lib/x"
+    for i in 0..text.len
+        buf[i] = text.get(i)
+    let inside: StrView = StrView { ptr: @buf[0], len: text.len }
+    assert resolved(@t, inside, Follow.Last, @buf).eq("/usr/lib/x")
+    0
