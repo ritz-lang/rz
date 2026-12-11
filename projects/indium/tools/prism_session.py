@@ -690,17 +690,17 @@ CURSOR = colour_const("TERM_CURSOR", THEME_SRC.read_text())
 CLOCK_PANEL = colour_const("CLOCK_PANEL", CLOCK_SRC.read_text())
 
 
-def load_clock_width(src: Path = CLOCK_SRC, font: Path = FONT_DATA_SRC) -> int:
-    """The widest the clock's panel gets: CLOCK_CELLS of the larger face's
-    cells and CLOCK_PAD each side, as session/clock.ritz clock_rect sizes it."""
-    text = src.read_text()
-    cells = int(re.search(r"const CLOCK_CELLS: i64 = (\d+)", text).group(1))
-    pad = int(re.search(r"const CLOCK_PAD: i64 = (\d+)", text).group(1))
-    cell_w = int(re.search(r"pub const FONT_CELL_W_LARGE: i64 = (\d+)", font.read_text()).group(1))
+def clock_width(clock_src: str, cell_w: int) -> int:
+    """The clock's panel width in a face `cell_w` wide: CLOCK_CELLS cells and
+    CLOCK_PAD each side, as session/clock.ritz clock_rect sizes it."""
+    cells = int(re.search(r"const CLOCK_CELLS: i64 = (\d+)", clock_src).group(1))
+    pad = int(re.search(r"const CLOCK_PAD: i64 = (\d+)", clock_src).group(1))
     return cells * cell_w + 2 * pad
 
 
-CLOCK_MAX_W = load_clock_width()
+def clock_max_w(faces: dict[str, tuple[int, int, dict[int, str]]]) -> int:
+    """The widest the clock's panel gets: in the larger of load_faces' faces."""
+    return clock_width(CLOCK_SRC.read_text(), faces["LARGE"][0])
 
 
 def load_dots(src: Path = TILE_SRC) -> tuple[int, int, tuple[int, int, int]]:
@@ -911,11 +911,12 @@ def clock_shown(width: int, height: int, rgb: bytes) -> bool:
     return pixel(rgb, width, width - margin - 2, margin // 2) == CLOCK_PANEL
 
 
-def without_clock(width: int, height: int, rgb: bytes) -> bytes:
-    """The frame with the clock's corner of the top margin blacked out, so
-    two frames a minute apart compare equal there."""
+def without_clock(width: int, height: int, rgb: bytes, clock_w: int) -> bytes:
+    """The frame with the clock's corner of the top margin, `clock_w` wide
+    (clock_max_w), blacked out, so two frames a minute apart compare equal
+    there."""
     margin = min(MARGIN, min(width, height) // 4)
-    x0 = max(width - margin - CLOCK_MAX_W, 0) * 3
+    x0 = max(width - margin - clock_w, 0) * 3
     x1 = (width - margin) * 3
     out = bytearray(rgb)
     for y in range(min(margin, height)):
@@ -1020,11 +1021,13 @@ class Art:
                        cols=self.k.field_cols, rows=1)
         return lines[0]
 
-    def wallpaper_shown(self, width: int, height: int, rgb: bytes) -> bool:
-        """Around the terminal tile the screen is the wallpaper."""
+    def wallpaper_shown(self, width: int, height: int, rgb: bytes, clock_w: int) -> bool:
+        """Around the terminal tile the screen is the wallpaper, but for the
+        clock's corner, `clock_w` wide (clock_max_w)."""
         cover = prism_art.Cover.new(self.wallpaper.width, self.wallpaper.height, width, height)
         margin = min(MARGIN, min(width, height) // 4)
         dots_x0, dots_y0, dots_x1, dots_y1 = dot_row(width, height)
+        clock_x0 = width - margin - clock_w
         seen = 0
         for y in range(0, height, ART_STEP // 2):
             for x in range(0, width, ART_STEP // 2):
@@ -1034,7 +1037,7 @@ class Art:
                 # over the wallpaper.
                 if dots_x0 <= x < dots_x1 and dots_y0 <= y < dots_y1:
                     continue
-                if y < margin and width - margin - CLOCK_MAX_W <= x < width - margin:
+                if y < margin and clock_x0 <= x < width - margin:
                     continue
                 seen += 1
                 if pixel(rgb, width, x, y) != cover.sample(self.wallpaper, x, y):
@@ -2043,6 +2046,7 @@ def watch(args: argparse.Namespace) -> int:
     shots = Path(args.shots)
     shots.mkdir(parents=True, exist_ok=True)
     large_at, faces = load_faces()
+    clock_w = clock_max_w(faces)
     ssh_ok_line = ""
     ssh_bad_line = ""
     ssh_shell_line = ""
@@ -2447,7 +2451,7 @@ def watch(args: argparse.Namespace) -> int:
                     if problem is not None:
                         why = f"the terminal has no caret: {problem}"
                         break
-                    if not art.wallpaper_shown(width, height, rgb):
+                    if not art.wallpaper_shown(width, height, rgb, clock_w):
                         why = "the terminal is not on the wallpaper"
                         break
                     problem = tiles_problem(width, height, rgb, "columns", tiled_rects("columns", 1, width, height), 0)
@@ -2576,13 +2580,13 @@ def watch(args: argparse.Namespace) -> int:
             if phase == "pointer-empty":
                 if settled and shown_desktop(width, height, rgb) == DESKTOP_COUNT \
                         and desktop_is_empty(width, height, rgb):
-                    pointer_empty = without_clock(width, height, rgb)
+                    pointer_empty = without_clock(width, height, rgb, clock_w)
                     tablet_to(qmp, POINTER_A)
                     phase = "pointer-a"
                 time.sleep(0.1)
                 continue
             if phase == "pointer-a":
-                box = changed_box(width, pointer_empty, without_clock(width, height, rgb))
+                box = changed_box(width, pointer_empty, without_clock(width, height, rgb, clock_w))
                 if settled and box is not None:
                     if not arrow_sized(box):
                         why = f"the arrow at A changed {box}, more than one {CURSOR_W}x{CURSOR_H} arrow"
@@ -2594,7 +2598,7 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "pointer-b":
-                box = changed_box(width, pointer_empty, without_clock(width, height, rgb))
+                box = changed_box(width, pointer_empty, without_clock(width, height, rgb, clock_w))
                 if settled and box is not None and box != pointer_box:
                     save(shots, "pointer-b", shot, text)
                     if not arrow_sized(box):
@@ -2607,7 +2611,7 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "pointer-park":
-                box = changed_box(width, pointer_empty, without_clock(width, height, rgb))
+                box = changed_box(width, pointer_empty, without_clock(width, height, rgb, clock_w))
                 if settled and box is not None and box[2] == width and box[3] == height:
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_ENTER))
                     phase = "chord-ten-open"

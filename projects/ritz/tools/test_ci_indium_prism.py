@@ -719,7 +719,7 @@ def test_the_first_terminal_is_a_tile_on_the_wallpaper_not_fullscreen():
     reader = (INDIUM / "tools" / "prism_session.py").read_text()
     phase = reader[reader.index('if phase == "terminal":'):]
     phase = phase[:phase.index('phase = "tiling-open"')]
-    assert "art.wallpaper_shown(width, height, rgb)" in phase, phase
+    assert "art.wallpaper_shown(width, height, rgb, clock_w)" in phase, phase
     assert 'tiles_problem(width, height, rgb, "columns", tiled_rects("columns", 1, width, height), 0)' in phase, phase
     assert 'print("TILE one terminal tile inside the margin")' in phase, phase
     # It judges a settled frame, the same as the screendump before it: a
@@ -936,6 +936,26 @@ def _prism_session():
     import prism_session
 
     return prism_session
+
+
+@pytest.mark.unit
+def test_clock_width_is_its_cells_of_the_given_face_and_its_pads():
+    """clock.ritz clock_rect: CLOCK_CELLS cells of the face's width and
+    CLOCK_PAD on each side. The width comes from the face, not a baked table,
+    so the module imports with no font data to read."""
+    ps = _prism_session()
+    clock = """const CLOCK_PAD: i64 = 4\nconst CLOCK_CELLS: i64 = 5\n"""
+    assert ps.clock_width(clock, 12) == 5 * 12 + 2 * 4
+    assert ps.clock_width(clock, 11) == 5 * 11 + 2 * 4
+
+
+@pytest.mark.unit
+def test_clock_max_width_is_sized_by_the_large_face():
+    """The widest clock panel is in the larger face's cell, the face the
+    session paints above LARGE_AT, read from clock.ritz's own constants."""
+    ps = _prism_session()
+    faces = {"SMALL": (11, 23, {}), "LARGE": (12, 26, {})}
+    assert ps.clock_max_w(faces) == ps.clock_width(ps.CLOCK_SRC.read_text(), 12)
 
 
 def _waits_for_the_numbered_lines_then_reads_scrollback():
@@ -1288,9 +1308,10 @@ def test_wallpaper_check_skips_the_desktop_indicator():
     for y in range(y0, y1):
         for x in range(x0, x1):
             paint(x, y, (0xA0, 0xA4, 0xAA))
-    assert ps.Art.wallpaper_shown(Plain(), width, height, bytes(frame))
+    clock_w = ps.clock_width(ps.CLOCK_SRC.read_text(), 12)
+    assert ps.Art.wallpaper_shown(Plain(), width, height, bytes(frame), clock_w)
     paint(0, 0, (0xFF, 0, 0))
-    assert not ps.Art.wallpaper_shown(Plain(), width, height, bytes(frame))
+    assert not ps.Art.wallpaper_shown(Plain(), width, height, bytes(frame), clock_w)
 
 
 # --------------------------------------------------------------------------
