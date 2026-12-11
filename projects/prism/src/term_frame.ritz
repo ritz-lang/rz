@@ -1,0 +1,246 @@
+# term_frame: the terminal's throughput and key-to-echo, with no display,
+# for the in-OS profiler (projects/harland/docs/PROFILING.md).
+#
+# Usage: term_frame cat|ls|scroll|key
+#
+# The first three feed the terminal what a program's output would be and
+# time the parser, the grid and the renderer, with no pty and no shell in
+# the way:
+#
+#   cat     1 MiB of 58-byte text lines, as `cat` of a text file writes
+#           them, drained in the pump's 4 KiB reads and painted once per
+#           64 KiB batch, as prismterm's loop does
+#   ls      1 MiB of short path lines, as `ls -R /` writes them, the same
+#           way
+#   scroll  one line at the bottom of a full screen and a paint after each:
+#           every frame scrolls the whole screen
+#
+# `key` runs the real thing: an interactive /bin/rzsh on a pty behind a
+# TermApp, a key typed into it and the frame that shows its echo, wall time
+# from the key to the painted echo.
+#
+# Each mode repeats for at least RUN_MS of wall time so the sampler's 100 Hz
+# tick collects enough samples, and prints the rounds and the mean
+# microseconds of one. projects/prism/tools/profile_term.sh boots it under
+# /bin/prof.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+
+import protocol.event { KeyCode, Modifiers }
+import term.app { TermApp }
+import term.display { KeyInput }
+import term.font { MONO_FONT_PATH, Face, MonoFont, ScreenFaces }
+import term.render { Renderer, Surface, Theme, row_bytes }
+import term.screen { Cells }
+import term.terminal { Terminal, shell_start }
+import types.rect { Rect }
+
+const USAGE: StrView = "usage: term_frame cat|ls|scroll|key\n"
+const EXIT_USAGE: i32 = 2
+const EXIT_FAILED: i32 = 1
+const RUN_MS: i64 = 4000
+const OUTPUT_W: i64 = 1600
+const OUTPUT_H: i64 = 900
+
+# What prismterm's loop reads and paints at a time.
+const READ_CHUNK: i64 = 4096
+const BATCH: i64 = 65536
+
+const STREAM_BYTES: i64 = 1024 * 1024
+const TEXT_LINE: StrView = "The quick brown fox jumps over the lazy dog; pack my box.\n"
+const SCROLL_LINES: i64 = 200
+# How long the shell gets to print its first prompt, and to answer a key.
+const PROMPT_MS: i64 = 2000
+const ECHO_MS: i64 = 1000
+const POLL_MS: i64 = 1
+
+# The frame the renderer paints into.
+struct Canvas
+    bytes: Vec<u8>
+
+impl Canvas
+    fn new() -> Canvas
+        Canvas { bytes: vec_zeroed<u8>(row_bytes(OUTPUT_W) * OUTPUT_H) }
+
+    fn surface(self: @Canvas) -> Surface
+        Surface.new(span_from_vec(@self.bytes), OUTPUT_W, OUTPUT_H, row_bytes(OUTPUT_W))
+
+# What a run measured: its rounds, the wall time they took and the bytes the
+# terminal parsed.
+struct Run
+    rounds: i64
+    micros: i64
+    bytes: i64
+
+enum Mode
+    Cat
+    Ls
+    Scroll
+    Key
+
+fn parse_mode(text: StrView) -> Option<Mode>
+    if text.eq("cat")
+        return Some(Mode.Cat)
+    if text.eq("ls")
+        return Some(Mode.Ls)
+    if text.eq("scroll")
+        return Some(Mode.Scroll)
+    if text.eq("key")
+        return Some(Mode.Key)
+    None
+
+# 58-byte lines of text, STREAM_BYTES of it.
+fn cat_text() -> String
+    var out: String = string_with_cap(STREAM_BYTES + TEXT_LINE.len())
+    while out.len() < STREAM_BYTES
+        out.push_str(TEXT_LINE)
+    out
+
+# What `ls -R /` prints: a directory header and short names, in a few
+# directories deep.
+fn ls_text() -> String
+    var out: String = string_with_cap(STREAM_BYTES + 256)
+    var dir: i64 = 0
+    while out.len() < STREAM_BYTES
+        format_into(@&out, "/usr/share/doc/pkg-{dir}:\n")
+        for entry in 0..24
+            format_into(@&out, "file-{entry}.txt  README  copyright\n")
+        out.push_str("\n")
+        dir += 1
+    out
+
+fn grid_for(face: Face) -> Cells
+    Cells.new(OUTPUT_W / face.cell_w(), OUTPUT_H / face.cell_h())
+
+# `text` through the grid in READ_CHUNK reads and a paint per BATCH.
+fn stream_once(text: StrView, cells: @&Cells, renderer: @Renderer, out: @Surface)
+    var at: i64 = 0
+    var batched: i64 = 0
+    while at < text.len
+        let n: i64 = if text.len - at < READ_CHUNK then text.len - at else READ_CHUNK
+        cells.write(text.slice(at, at + n))
+        at += n
+        batched += n
+        if batched >= BATCH or at >= text.len
+            let _ = renderer.render(cells, out)
+            batched = 0
+
+fn run_stream(text: String, faces: ScreenFaces, out: @Surface) -> Run
+    let face: Face = faces.for_width(OUTPUT_W)
+    var cells: Cells = grid_for(face)
+    let renderer: Renderer = Renderer.new(face, Theme.translucent())
+    let start: Instant = Instant.now()
+    var rounds: i64 = 0
+    while rounds == 0 or start.elapsed().as_millis() < RUN_MS
+        stream_once(text.as_view(), @&cells, @renderer, out)
+        rounds += 1
+    Run { rounds: rounds, micros: start.elapsed().as_micros(), bytes: text.len() * rounds }
+
+# One line at the bottom of a full grid, painted: every frame scrolls the
+# screen. A round is SCROLL_LINES of them.
+fn run_scroll(faces: ScreenFaces, out: @Surface) -> Run
+    let face: Face = faces.for_width(OUTPUT_W)
+    var cells: Cells = grid_for(face)
+    let renderer: Renderer = Renderer.new(face, Theme.translucent())
+    for _ in 0..cells.rows()
+        cells.write(TEXT_LINE)
+    let _ = renderer.render(@&cells, out)
+    let start: Instant = Instant.now()
+    var rounds: i64 = 0
+    while rounds == 0 or start.elapsed().as_millis() < RUN_MS
+        for _ in 0..SCROLL_LINES
+            cells.write(TEXT_LINE)
+            let _ = renderer.render(@&cells, out)
+        rounds += 1
+    Run {
+        rounds: rounds * SCROLL_LINES,
+        micros: start.elapsed().as_micros(),
+        bytes: rounds * SCROLL_LINES * TEXT_LINE.len(),
+    }
+
+# Pump and paint `app` until it drew something or `limit_ms` has passed;
+# the microseconds that took, or -1 when nothing came.
+fn settle(app: @&TermApp, renderer: @Renderer, out: @Surface, limit_ms: i64) -> i64
+    let start: Instant = Instant.now()
+    while start.elapsed().as_millis() < limit_ms
+        if app.pump()
+            let _ = renderer.render(@&app.cells, out)
+            return start.elapsed().as_micros()
+        sleep_ms(POLL_MS)
+    -1
+
+fn key_input(code: KeyCode) -> KeyInput
+    KeyInput { code: code, mods: Modifiers.none(), pressed: true, repeat: false }
+
+# Type `code` and wait for the frame that shows the echo; the microseconds
+# that took.
+fn key_to_echo(app: @&TermApp, renderer: @Renderer, out: @Surface, code: KeyCode) -> i64
+    let sent: Instant = Instant.now()
+    let _ = app.key(key_input(code))
+    let _ = settle(app, renderer, out, ECHO_MS)
+    sent.elapsed().as_micros()
+
+# A key typed into rzsh and the frame that shows its echo, then the key
+# rubbed out the same way: each is one key-to-echo.
+fn run_key(faces: ScreenFaces, out: @Surface) -> Result<Run, String>
+    let face: Face = faces.for_width(OUTPUT_W)
+    let cols: i64 = OUTPUT_W / face.cell_w()
+    let rows: i64 = OUTPUT_H / face.cell_h()
+    let terminal: Terminal = match shell_start(cols, rows)
+        Ok(t) => t
+        Err(e) => return Err(e.describe())
+    var app: TermApp = TermApp.new(terminal, cols, rows, face)
+    let renderer: Renderer = Renderer.new(face, Theme.translucent())
+    if settle(@&app, @renderer, out, PROMPT_MS) < 0
+        app.stop()
+        return Err(string_from("no prompt from /bin/rzsh"))
+    var rounds: i64 = 0
+    var micros: i64 = 0
+    let start: Instant = Instant.now()
+    while rounds == 0 or start.elapsed().as_millis() < RUN_MS
+        micros += key_to_echo(@&app, @renderer, out, KeyCode.X)
+        micros += key_to_echo(@&app, @renderer, out, KeyCode.Backspace)
+        rounds += 2
+    app.stop()
+    Ok(Run { rounds: rounds, micros: micros, bytes: 0 })
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len != 2
+        eprint("{USAGE}")
+        return EXIT_USAGE
+    let mode: Mode = match parse_mode(args[1])
+        Some(m) => m
+        None =>
+            eprint("{USAGE}")
+            return EXIT_USAGE
+    var font: MonoFont = match MonoFont.load(MONO_FONT_PATH)
+        Ok(f) => f
+        Err(e) =>
+            let why: String = e.describe()
+            let text: StrView = why.as_view()
+            eprint("term_frame: {MONO_FONT_PATH}: {text}\n")
+            return EXIT_FAILED
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    let buffer: Canvas = Canvas.new()
+    let out: Surface = buffer.surface()
+    let ran: Result<Run, String> = match mode
+        Cat => Ok(run_stream(cat_text(), faces, @out))
+        Ls => Ok(run_stream(ls_text(), faces, @out))
+        Scroll => Ok(run_scroll(faces, @out))
+        Key => run_key(faces, @out)
+    match ran
+        Ok(run) =>
+            let each: i64 = run.micros / run.rounds
+            let kib: i64 = run.bytes / 1024
+            let mode_name: StrView = args[1]
+            print("[term_frame] {mode_name}: {run.rounds} rounds, {each} us each, {kib} KiB\n")
+            0
+        Err(why) =>
+            eprint("term_frame: {why.as_view()}\n")
+            EXIT_FAILED
