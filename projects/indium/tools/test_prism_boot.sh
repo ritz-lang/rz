@@ -118,7 +118,9 @@
 #        PRISMD_BOOTS=N  boot `-- mode=prismd` N times, each checked (default 1)
 #        PRISM_STAGES=S  run only these stages, in this order (default all):
 #                        session (no serial port), serial (COM1 on a file),
-#                        ps2, virtio-gpu, vkcube, doom, dash, panda
+#                        ps2, virtio-gpu, resize (the virtio-gpu machine's
+#                        window resized live, smaller then larger),
+#                        vkcube, doom, dash, panda
 #                        (/bin/panda's window over ivshmem), split (`-- mode=
 #                        prism-v2`), prismd (`-- mode=prismd`, the stress
 #                        run with PRISMD_BOOTS), home (a write and a
@@ -172,7 +174,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # image and this run's ESP, so PRISM_STAGES can run any of them alone. The
 # gate runs every stage, in this order, one boot at a time: two TCG Prism
 # guests at once slow DOOM under its pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 virtio-gpu vkcube doom dash panda split prismd home home-rebuild"
+ALL_STAGES="session serial ps2 virtio-gpu resize vkcube doom dash panda split prismd home home-rebuild"
 stages="${PRISM_STAGES:-$ALL_STAGES}"
 for stage in $stages; do
     case " $ALL_STAGES " in
@@ -834,6 +836,30 @@ stage_virtio_gpu() {
     fi
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: on a virtio-gpu alone, the session reaches the screen at ${VGPU_WIDTH}x${VGPU_HEIGHT}"
+}
+
+# The live-resize boot: the virtio-gpu machine on QEMU's D-Bus display, its
+# window resized as GTK resizes it (SetUIInfo, the same ui_info) to a
+# smaller mode, which keeps the frame, then a larger one, which needs a new
+# frame. Each time the kernel must rescan and re-scanout, the display server
+# must read the change, and the session must paint the new mode
+# (tools/vgpu_resize.py; prism/docs/DISPLAY_RESIZE.md).
+RESIZE_SIZES="1280x720,1920x1200"
+stage_resize() {
+    local rc=0 out dir="$WORK/resize"
+    mkdir -p "$dir"
+    printf '%s\n' "$PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
+    out="$(python3 "$SCRIPT_DIR/vgpu_resize.py" --serial "$dir/serial.log" --qmp "$dir/qmp.sock" \
+        --shots "$dir" --sizes "$RESIZE_SIZES" --timeout "$TIMEOUT" -- \
+        qemu-system-x86_64 -audio none ${accel[@]+"${accel[@]}"} "${qemu_vgpu[@]}" \
+        -serial "file:$dir/serial.log")" || rc=$?
+    printf '%s\n' "$out"
+    [ "$rc" -eq 3 ] && setup_error "the resize stage needs dbus-daemon and gdbus"
+    if [ "$rc" -ne 0 ]; then
+        grep -aE "virtio-gpu|\[display\]|Scanout 0" "$dir/serial.log" | sed 's/^/  serial: /' >&2
+        return 1
+    fi
+    echo "PASS: the virtio-gpu window resized live to $RESIZE_SIZES: rescanned, re-scanned out, followed by the session"
 }
 
 # The guest-surface boot: `vkcube` splits the screen into the terminal and
