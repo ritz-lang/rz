@@ -71,8 +71,12 @@ Lexis has no required dependencies beyond `ritzlib`. Future integration with Iri
 document held in memory (`html_parser_new` + `html_parser_run`) into events
 for an `EventSink`; it does not yet take input incrementally, so
 `document.write()` and feeding bytes as they arrive are not supported.
-Parts of tree construction are simplified (tables, the adoption agency
-algorithm, foreign content). `lexis --tree` shows what the tree builder makes
+Tree construction follows the WHATWG insertion modes, checked against a
+vendored html5lib-tests subset (`test/html5lib/`); `<template>` contents,
+foreign (SVG, MathML) content and scripting are not implemented. The tree
+builder builds the whole document and replays it to the sink as events when
+parsing stops, since the adoption agency and foster parenting move nodes
+already in the tree. `lexis --tree` shows what the tree builder makes
 of a file, and [tempest's BROWSER.md](../tempest/docs/BROWSER.md) lists what it
 gets wrong. [tempest](../tempest)'s `tempest-dump` feeds it real pages;
 [iris](../iris) does not yet.

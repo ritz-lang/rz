@@ -1,954 +1,1520 @@
-# lib/html/tree_builder.ritz - HTML5 Tree Builder
+# lib/html/tree_builder.ritz - HTML5 tree construction.
 #
-# Implements HTML5 tree construction algorithm with insertion modes.
-# Receives tokens from tokenizer, emits DOM events to Tempest.
+# Takes the tokenizer's tokens through the insertion modes of the WHATWG
+# parsing spec, building the document in a DocTree; when parsing stops the
+# tree is replayed to the EventSink in document order. Not implemented:
+# <template> contents, foreign (SVG, MathML) content, fragment parsing and
+# scripting, which lexis does not run.
 #
 # Reference: https://html.spec.whatwg.org/multipage/parsing.html#tree-construction
 
-import ritzlib.strview
-import ritzlib.span
-import ritzlib.utf8 { utf8_encode_cp }
-import lib.html.token { Token, TOKEN_START_TAG, TOKEN_END_TAG, TOKEN_CHARACTER, TOKEN_COMMENT, TOKEN_DOCTYPE, TOKEN_EOF }
-import lib.dom.tag { Tag, tag_from_name, tag_is_void, tag_is_formatting, tag_is_special }
-import lib.html.categories { BodyEnd, Scope, body_end_kind, is_heading, is_list_item_passthrough,
-    is_same_list_item, is_scope_boundary, same_tag }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_empty, span_from_ptr }
+import ritzlib.strview { StrView }
+import lib.html.token { Token, TOKEN_START_TAG, TOKEN_END_TAG, TOKEN_CHARACTER, TOKEN_COMMENT,
+    TOKEN_DOCTYPE, TOKEN_EOF }
 import lib.dom.attribute { Attribute }
-import lib.event { EventSink, emit_document_start, emit_document_end, emit_element_start, emit_element_end, emit_text, emit_comment, emit_doctype }
+import lib.dom.tag { Tag, tag_is_special }
+import lib.html.categories { Scope, is_heading, is_implied_end, is_list_item_passthrough,
+    is_quirks_doctype, is_scope_boundary, is_table_section }
+import lib.html.doc_tree { DocTree, DOCUMENT, doc_tree_new, emit_tree }
+import lib.event { EventSink }
 
 # =============================================================================
 # Insertion Modes
 # =============================================================================
 
-pub const MODE_INITIAL: i32 = 0
-pub const MODE_BEFORE_HTML: i32 = 1
-pub const MODE_BEFORE_HEAD: i32 = 2
-pub const MODE_IN_HEAD: i32 = 3
-pub const MODE_IN_HEAD_NOSCRIPT: i32 = 4
-pub const MODE_AFTER_HEAD: i32 = 5
-pub const MODE_IN_BODY: i32 = 6
-pub const MODE_TEXT: i32 = 7
-pub const MODE_IN_TABLE: i32 = 8
-pub const MODE_IN_TABLE_TEXT: i32 = 9
-pub const MODE_IN_CAPTION: i32 = 10
-pub const MODE_IN_COLUMN_GROUP: i32 = 11
-pub const MODE_IN_TABLE_BODY: i32 = 12
-pub const MODE_IN_ROW: i32 = 13
-pub const MODE_IN_CELL: i32 = 14
-pub const MODE_IN_SELECT: i32 = 15
-pub const MODE_IN_SELECT_IN_TABLE: i32 = 16
-pub const MODE_IN_TEMPLATE: i32 = 17
-pub const MODE_AFTER_BODY: i32 = 18
-pub const MODE_IN_FRAMESET: i32 = 19
-pub const MODE_AFTER_FRAMESET: i32 = 20
-pub const MODE_AFTER_AFTER_BODY: i32 = 21
-pub const MODE_AFTER_AFTER_FRAMESET: i32 = 22
+# The insertion modes (13.2.4.1).
+pub enum Mode
+    Initial
+    BeforeHtml
+    BeforeHead
+    InHead
+    InHeadNoscript
+    AfterHead
+    InBody
+    Text
+    InTable
+    InTableText
+    InCaption
+    InColumnGroup
+    InTableBody
+    InRow
+    InCell
+    InSelect
+    InSelectInTable
+    InTemplate
+    AfterBody
+    InFrameset
+    AfterFrameset
+    AfterAfterBody
+    AfterAfterFrameset
 
-# =============================================================================
-# Stack Entry
-# =============================================================================
+# The adoption agency's loop bounds (13.2.6.4.7).
+const ADOPTION_OUTER_LOOPS: i64 = 8
+const ADOPTION_INNER_LOOPS: i64 = 3
+# Noah's Ark: at most this many identical formatting elements after a marker.
+const NOAHS_ARK_LIMIT: i64 = 3
 
-const MAX_STACK_DEPTH: u32 = 512
+# An entry of the list of active formatting elements.
+pub enum Active
+    Marker
+    Element(i64)        # a node of the tree
 
-pub struct StackEntry
-    tag: Tag
-    # Tag.Unknown only: its name is names[name_off, name_off + name_len)
-    # (#4621). The tag's own StrView is not read back: it points into the
-    # tokenizer's tag-name buffer, which the next tag overwrites.
-    name_off: u32
-    name_len: u32
-    # TODO: namespace for SVG/MathML
+# Where a new node goes: into `parent`, before `before` (None: last).
+struct Place
+    parent: i64
+    before: Option<i64>
 
-# Bytes for the names of open Tag.Unknown elements. Names go in and come out
-# in stack order, so popping an entry frees its bytes. A name that doesn't fit
-# in what's left is truncated to it (to "" when the arena is full): the
-# element still opens and closes, but its end event carries the shorter name
-# (the start event is emitted from the token, before the push). Offsets, not
-# pointers, so a TreeBuilder moved by value keeps its names.
-const NAME_ARENA_CAP: u32 = 4096
-
-# =============================================================================
-# Active Formatting Elements
-# =============================================================================
-
-const MAX_FORMATTING_ELEMENTS: u32 = 128
-
-pub const FORMATTING_MARKER: i32 = 0
-pub const FORMATTING_ELEMENT: i32 = 1
-
-pub struct FormattingEntry
-    kind: i32               # FORMATTING_MARKER or FORMATTING_ELEMENT
-    tag: Tag
-    attrs: *Attribute
-    attr_count: u32
-
-# =============================================================================
-# Tree Builder State
-# =============================================================================
-
-pub struct TreeBuilder<S: EventSink>
-    # Event sink for DOM events, owned by value (a concrete type: R55)
-    sink: S
-
-    # Current insertion mode
-    mode: i32
-    original_mode: i32      # For returning from TEXT mode
-
-    # Stack of open elements
-    stack: [MAX_STACK_DEPTH]StackEntry
-    stack_len: u32
-
-    # Active formatting elements
-    formatting: [MAX_FORMATTING_ELEMENTS]FormattingEntry
-    formatting_len: u32
-
-    # Special pointers
-    head_element_idx: i32   # -1 if not set
-    form_element_idx: i32   # -1 if not set
-
-    # Flags
-    frameset_ok: i32
-    scripting: i32          # Is scripting enabled?
-    fragment_context: i32   # Are we parsing a fragment?
-
-    # Pending text accumulator
-    pending_text: [PENDING_TEXT_CAP]u8
-    pending_text_len: u32
-
-    # Names of open Tag.Unknown elements; see StackEntry. Inline, no heap,
-    # so nothing to free.
-    names: [NAME_ARENA_CAP]u8
-    names_len: u32
-
+# Tree construction's state: the tree so far, the stack of open elements and
+# the list of active formatting elements, as node indices into the tree.
+pub struct Construction
+    tree: DocTree
+    mode: Mode
+    original_mode: Mode
+    open: Vec<i64>
+    active: Vec<Active>
+    head: Option<i64>
+    form: Option<i64>
+    frameset_ok: bool
+    foster_parenting: bool
+    quirks: bool
     # A newline right after <pre>, <listing> or <textarea> is not content.
     skip_newline: bool
+    # "in table text": the characters held back until the run ends.
+    table_text: Vec<u32>
+    stopped: bool
+    # Fragment parsing: the context element, which is not in the tree.
+    context: Option<i64>
 
-# =============================================================================
-# Initialization
-# =============================================================================
+# Tree construction feeding `sink`, which gets the document once parsing
+# stops (tree_builder_process_token with EOF, or tree_builder_finish).
+pub struct TreeBuilder<S: EventSink>
+    sink: S
+    tc: Construction
 
 pub fn tree_builder_new<S: EventSink>(sink: S) -> TreeBuilder<S>
-    var tb: TreeBuilder<S>
+    TreeBuilder { sink: sink, tc: construction_new() }
 
-    tb.sink = sink
-    tb.mode = MODE_INITIAL
-    tb.original_mode = MODE_INITIAL
-    tb.stack_len = 0
-    tb.formatting_len = 0
-    tb.head_element_idx = -1
-    tb.form_element_idx = -1
-    tb.frameset_ok = 1
-    tb.scripting = 0
-    tb.fragment_context = 0
-    tb.pending_text_len = 0
-    tb.names_len = 0
-    tb.skip_newline = false
+fn construction_new() -> Construction
+    Construction {
+        tree: doc_tree_new(),
+        mode: Mode.Initial,
+        original_mode: Mode.Initial,
+        open: vec_new<i64>(),
+        active: vec_new<Active>(),
+        head: None,
+        form: None,
+        frameset_ok: true,
+        foster_parenting: false,
+        quirks: false,
+        skip_newline: false,
+        table_text: vec_new<u32>(),
+        stopped: false,
+        context: None
+    }
 
-    tb
+# A builder for the fragment parsing algorithm: the input is parsed as the
+# content of an element named `context`, and only that content is replayed.
+pub fn tree_builder_new_fragment<S: EventSink>(sink: S, context: StrView) -> TreeBuilder<S>
+    var tc = construction_new()
+    let context_node = tc.tree.new_element(context, span_empty<Attribute>())
+    tc.context = Some(context_node)
+    let root = tc.tree.new_element("html", span_empty<Attribute>())
+    tc.tree.append(DOCUMENT, root)
+    tc.open.push(root)
+    tc.reset_insertion_mode()
+    if context.eq("form")
+        tc.form = Some(context_node)
+    TreeBuilder { sink: sink, tc: tc }
 
-# =============================================================================
-# Stack Operations
-# =============================================================================
-
-fn push_element<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag)
-    if tb.stack_len < MAX_STACK_DEPTH
-        tb.stack[tb.stack_len].tag = tag
-        tb.stack[tb.stack_len].name_off = tb.names_len
-        tb.stack[tb.stack_len].name_len = 0
-        match tag
-            Tag.Unknown(name) => copy_unknown_name(tb, name)
-            _ => pass
-        tb.stack_len = tb.stack_len + 1
-
-# Copy `name` into the arena for the entry being pushed at stack_len.
-fn copy_unknown_name<S: EventSink>(tb:& TreeBuilder<S>, name: StrView)
-    var n = name.len as u32
-    if n > NAME_ARENA_CAP - tb.names_len
-        n = NAME_ARENA_CAP - tb.names_len
-    var i: u32 = 0
-    while i < n
-        tb.names[tb.names_len + i] = name.get(i as i64)
-        i = i + 1
-    tb.stack[tb.stack_len].name_len = n
-    tb.names_len = tb.names_len + n
-
-# names[off, off + len) as text.
-fn arena_name<S: EventSink>(tb: @TreeBuilder<S>, off: u32, len: u32) -> StrView
-    let names: [u8] = @tb.names
-    let name: [u8] = names[off as i64..(off + len) as i64]
-    name.as_strview()
-
-# The tag of stack entry `idx`, an Unknown's name read from the arena.
-fn stack_tag<S: EventSink>(tb: @TreeBuilder<S>, idx: u32) -> Tag
-    let entry = @tb.stack[idx]
-    match entry.tag
-        Tag.Unknown(_) => Tag.Unknown(arena_name(tb, entry.name_off, entry.name_len))
-        _ => entry.tag
-
-# The returned Unknown's name stays valid until the next push.
-fn pop_element<S: EventSink>(tb:& TreeBuilder<S>) -> Tag
-    if tb.stack_len > 0
-        tb.stack_len = tb.stack_len - 1
-        tb.names_len = tb.stack[tb.stack_len].name_off
-        return stack_tag(@tb, tb.stack_len)
-    Tag.Unknown("")
-
-fn current_node<S: EventSink>(tb: @TreeBuilder<S>) -> Tag
-    if tb.stack_len > 0
-        return stack_tag(tb, tb.stack_len - 1)
-    Tag.Unknown("")
-
-# =============================================================================
-# Formatting Elements
-# =============================================================================
-
-fn push_formatting_element<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag, attrs: *Attribute, attr_count: u32)
-    if tb.formatting_len < MAX_FORMATTING_ELEMENTS
-        tb.formatting[tb.formatting_len].kind = FORMATTING_ELEMENT
-        tb.formatting[tb.formatting_len].tag = tag
-        tb.formatting[tb.formatting_len].attrs = attrs
-        tb.formatting[tb.formatting_len].attr_count = attr_count
-        tb.formatting_len = tb.formatting_len + 1
-
-fn push_formatting_marker<S: EventSink>(tb:& TreeBuilder<S>)
-    if tb.formatting_len < MAX_FORMATTING_ELEMENTS
-        tb.formatting[tb.formatting_len].kind = FORMATTING_MARKER
-        tb.formatting_len = tb.formatting_len + 1
-
-fn clear_formatting_to_marker<S: EventSink>(tb:& TreeBuilder<S>)
-    while tb.formatting_len > 0
-        tb.formatting_len = tb.formatting_len - 1
-        if tb.formatting[tb.formatting_len].kind == FORMATTING_MARKER
-            break
-
-fn reconstruct_active_formatting<S: EventSink>(tb:& TreeBuilder<S>)
-    # TODO: Implement adoption agency adjacent algorithm
-    # For now, stub
-    pass
-
-# =============================================================================
-# Pending Text
-# =============================================================================
-
-const PENDING_TEXT_CAP: u32 = 4096
-
-fn flush_pending_text<S: EventSink>(tb:& TreeBuilder<S>)
-    if tb.pending_text_len > 0
-        let text = StrView {
-            ptr: @tb.pending_text[0],
-            len: tb.pending_text_len as u64
-        }
-        emit_text(tb.sink, text)
-        tb.pending_text_len = 0
-
-# Append code point `cp` as UTF-8. A full buffer goes out as a text event
-# first, so a run of any length arrives whole, in chunks that each end on a
-# code point boundary.
-fn append_pending_text<S: EventSink>(tb:& TreeBuilder<S>, cp: u32)
-    let e = utf8_encode_cp(cp)
-    if e.len as u32 > PENDING_TEXT_CAP - tb.pending_text_len
-        flush_pending_text(tb)
-    for k in 0..e.len
-        tb.pending_text[tb.pending_text_len] = e.bytes[k]
-        tb.pending_text_len = tb.pending_text_len + 1
-
-# =============================================================================
-# Token Processing - Main Entry Point
-# =============================================================================
-
+# Feed one token. The EOF token stops parsing and replays the document to
+# the sink.
 pub fn tree_builder_process_token<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    if tb.skip_newline
-        tb.skip_newline = false
-        if token.kind == TOKEN_CHARACTER and token.character.char == '\n'
-            return
-    match tb.mode
-        MODE_INITIAL => process_initial(tb, token)
-        MODE_BEFORE_HTML => process_before_html(tb, token)
-        MODE_BEFORE_HEAD => process_before_head(tb, token)
-        MODE_IN_HEAD => process_in_head(tb, token)
-        MODE_AFTER_HEAD => process_after_head(tb, token)
-        MODE_IN_BODY => process_in_body(tb, token)
-        MODE_TEXT => process_text(tb, token)
-        MODE_IN_TABLE => process_in_table(tb, token)
-        MODE_IN_TABLE_BODY => process_in_table_body(tb, token)
-        MODE_IN_ROW => process_in_row(tb, token)
-        MODE_IN_CELL => process_in_cell(tb, token)
-        MODE_IN_SELECT => process_in_select(tb, token)
-        MODE_AFTER_BODY => process_after_body(tb, token)
-        MODE_AFTER_AFTER_BODY => process_after_after_body(tb, token)
-        _ => process_in_body(tb, token)  # Default fallback
-
-# =============================================================================
-# Insertion Mode Handlers
-# =============================================================================
-
-fn process_initial<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    if token.kind == TOKEN_DOCTYPE
-        emit_doctype(tb.sink, token.doctype.name, token.doctype.public_id.unwrap_or(""),
-            token.doctype.system_id.unwrap_or(""))
-        tb.mode = MODE_BEFORE_HTML
-    else if token.kind == TOKEN_CHARACTER
-        # Ignore whitespace
-        let c = token.character.char
-        if c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 12  # 12 = form feed (no '\f' escape)
-            return
-        # Otherwise, reprocess in before_html
-        tb.mode = MODE_BEFORE_HTML
-        process_before_html(tb, token)
-    else
-        # Missing DOCTYPE, but continue anyway
-        tb.mode = MODE_BEFORE_HTML
-        process_before_html(tb, token)
-
-fn process_before_html<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    if token.kind == TOKEN_DOCTYPE
-        # Parse error, ignore
+    if tb.tc.stopped
         return
-    else if token.kind == TOKEN_COMMENT
-        emit_comment(tb.sink, token.comment.data)
-    else if token.kind == TOKEN_CHARACTER
-        let c = token.character.char
-        if c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 12  # 12 = form feed (no '\f' escape)
-            return  # Ignore whitespace
-        # Fall through to insert html element
-        insert_html_element(tb)
-        tb.mode = MODE_BEFORE_HEAD
-        process_before_head(tb, token)
-    else if token.kind == TOKEN_START_TAG
-        if (token.start_tag.name).eq("html")
-            emit_element_start(tb.sink, Tag.Html, token.start_tag.attrs, token.start_tag.attr_count, 0)
-            push_element(tb, Tag.Html)
-            tb.mode = MODE_BEFORE_HEAD
-        else
-            insert_html_element(tb)
-            tb.mode = MODE_BEFORE_HEAD
-            process_before_head(tb, token)
-    else if token.kind == TOKEN_END_TAG
-        let name = token.end_tag.name
-        if name.eq("head") or name.eq("body") or name.eq("html") or name.eq("br")
-            insert_html_element(tb)
-            tb.mode = MODE_BEFORE_HEAD
-            process_before_head(tb, token)
-        # else: parse error, ignore
-    else if token.kind == TOKEN_EOF
-        insert_html_element(tb)
-        tb.mode = MODE_BEFORE_HEAD
-        process_before_head(tb, token)
+    tb.tc.process(token)
+    if token.kind == TOKEN_EOF
+        tree_builder_finish(tb)
 
-fn insert_html_element<S: EventSink>(tb:& TreeBuilder<S>)
-    emit_element_start(tb.sink, Tag.Html, null, 0, 0)
-    push_element(tb, Tag.Html)
-
-fn process_before_head<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    if token.kind == TOKEN_CHARACTER
-        let c = token.character.char
-        if c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 12  # 12 = form feed (no '\f' escape)
-            return
-        # Fall through
-        insert_head_element(tb)
-        tb.mode = MODE_IN_HEAD
-        process_in_head(tb, token)
-    else if token.kind == TOKEN_COMMENT
-        emit_comment(tb.sink, token.comment.data)
-    else if token.kind == TOKEN_DOCTYPE
-        # Parse error, ignore
-        return
-    else if token.kind == TOKEN_START_TAG
-        if (token.start_tag.name).eq("html")
-            process_in_body(tb, token)
-        else if (token.start_tag.name).eq("head")
-            emit_element_start(tb.sink, Tag.Head, token.start_tag.attrs, token.start_tag.attr_count, 0)
-            push_element(tb, Tag.Head)
-            tb.head_element_idx = tb.stack_len as i32 - 1
-            tb.mode = MODE_IN_HEAD
-        else
-            insert_head_element(tb)
-            tb.mode = MODE_IN_HEAD
-            process_in_head(tb, token)
-    else if token.kind == TOKEN_END_TAG
-        let name = token.end_tag.name
-        if name.eq("head") or name.eq("body") or name.eq("html") or name.eq("br")
-            insert_head_element(tb)
-            tb.mode = MODE_IN_HEAD
-            process_in_head(tb, token)
-    else
-        insert_head_element(tb)
-        tb.mode = MODE_IN_HEAD
-        process_in_head(tb, token)
-
-fn insert_head_element<S: EventSink>(tb:& TreeBuilder<S>)
-    emit_element_start(tb.sink, Tag.Head, null, 0, 0)
-    push_element(tb, Tag.Head)
-    tb.head_element_idx = tb.stack_len as i32 - 1
-
-fn process_in_head<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    if token.kind == TOKEN_CHARACTER
-        let c = token.character.char
-        if c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 12  # 12 = form feed (no '\f' escape)
-            append_pending_text(tb, c)
-            return
-        # Non-whitespace falls through
-        pop_head_and_continue(tb, token)
-    else if token.kind == TOKEN_COMMENT
-        emit_comment(tb.sink, token.comment.data)
-    else if token.kind == TOKEN_DOCTYPE
-        # Parse error, ignore
-        return
-    else if token.kind == TOKEN_START_TAG
-        let name = token.start_tag.name
-        let tag = tag_from_name(name)
-
-        if name.eq("html")
-            process_in_body(tb, token)
-        else if name.eq("base") or name.eq("basefont") or name.eq("bgsound") or name.eq("link")
-            # Self-closing head elements
-            emit_element_start(tb.sink, tag, token.start_tag.attrs, token.start_tag.attr_count, 1)
-        else if name.eq("meta")
-            emit_element_start(tb.sink, Tag.Meta, token.start_tag.attrs, token.start_tag.attr_count, 1)
-        else if name.eq("title")
-            # Parse RCDATA
-            emit_element_start(tb.sink, Tag.Title, token.start_tag.attrs, token.start_tag.attr_count, 0)
-            push_element(tb, Tag.Title)
-            tb.original_mode = tb.mode
-            tb.mode = MODE_TEXT
-        else if name.eq("style") or name.eq("noframes")
-            emit_element_start(tb.sink, tag, token.start_tag.attrs, token.start_tag.attr_count, 0)
-            push_element(tb, tag)
-            tb.original_mode = tb.mode
-            tb.mode = MODE_TEXT
-        else if name.eq("script")
-            emit_element_start(tb.sink, Tag.Script, token.start_tag.attrs, token.start_tag.attr_count, 0)
-            push_element(tb, Tag.Script)
-            tb.original_mode = tb.mode
-            tb.mode = MODE_TEXT
-        else if name.eq("noscript")
-            if tb.scripting == 1
-                # TODO: Handle scripting enabled case
-                pass
-            else
-                emit_element_start(tb.sink, Tag.Noscript, token.start_tag.attrs, token.start_tag.attr_count, 0)
-                push_element(tb, Tag.Noscript)
-                tb.mode = MODE_IN_HEAD_NOSCRIPT
-        else if name.eq("head")
-            # Parse error, ignore
-            return
-        else
-            pop_head_and_continue(tb, token)
-
-    else if token.kind == TOKEN_END_TAG
-        let name = token.end_tag.name
-        if name.eq("head")
-            flush_pending_text(tb)
-            emit_element_end(tb.sink, Tag.Head)
-            pop_element(tb)
-            tb.mode = MODE_AFTER_HEAD
-        else if name.eq("body") or name.eq("html") or name.eq("br")
-            pop_head_and_continue(tb, token)
-        else
-            # Parse error, ignore
-            return
-    else
-        pop_head_and_continue(tb, token)
-
-fn pop_head_and_continue<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    flush_pending_text(tb)
-    emit_element_end(tb.sink, Tag.Head)
-    pop_element(tb)
-    tb.mode = MODE_AFTER_HEAD
-    process_after_head(tb, token)
-
-fn process_after_head<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    if token.kind == TOKEN_CHARACTER
-        let c = token.character.char
-        if c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 12  # 12 = form feed (no '\f' escape)
-            append_pending_text(tb, c)
-            return
-        insert_body_and_continue(tb, token)
-    else if token.kind == TOKEN_COMMENT
-        emit_comment(tb.sink, token.comment.data)
-    else if token.kind == TOKEN_DOCTYPE
-        # Parse error, ignore
-        return
-    else if token.kind == TOKEN_START_TAG
-        let name = token.start_tag.name
-        if name.eq("html")
-            process_in_body(tb, token)
-        else if name.eq("body")
-            flush_pending_text(tb)
-            emit_element_start(tb.sink, Tag.Body, token.start_tag.attrs, token.start_tag.attr_count, 0)
-            push_element(tb, Tag.Body)
-            tb.frameset_ok = 0
-            tb.mode = MODE_IN_BODY
-        else if name.eq("frameset")
-            flush_pending_text(tb)
-            emit_element_start(tb.sink, Tag.Frameset, token.start_tag.attrs, token.start_tag.attr_count, 0)
-            push_element(tb, Tag.Frameset)
-            tb.mode = MODE_IN_FRAMESET
-        else if name.eq("base") or name.eq("basefont") or name.eq("bgsound") or name.eq("link") or name.eq("meta") or name.eq("noframes") or name.eq("script") or name.eq("style") or name.eq("template") or name.eq("title")
-            # Parse error: element in wrong place
-            # Push back to head and process
-            tb.mode = MODE_IN_HEAD
-            process_in_head(tb, token)
-        else if name.eq("head")
-            # Parse error, ignore
-            return
-        else
-            insert_body_and_continue(tb, token)
-    else if token.kind == TOKEN_END_TAG
-        let name = token.end_tag.name
-        if name.eq("template")
-            process_in_head(tb, token)
-        else if name.eq("body") or name.eq("html") or name.eq("br")
-            insert_body_and_continue(tb, token)
-        else
-            # Parse error, ignore
-            return
-    else
-        insert_body_and_continue(tb, token)
-
-fn insert_body_and_continue<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    flush_pending_text(tb)
-    emit_element_start(tb.sink, Tag.Body, null, 0, 0)
-    push_element(tb, Tag.Body)
-    tb.frameset_ok = 1
-    tb.mode = MODE_IN_BODY
-    process_in_body(tb, token)
-
-fn process_in_body<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    if token.kind == TOKEN_CHARACTER
-        let c = token.character.char
-        if c == 0
-            # Parse error, ignore null
-            return
-        reconstruct_active_formatting(tb)
-        append_pending_text(tb, c)
-        if c != ' ' and c != '\t' and c != '\n' and c != '\r' and c != 12  # 12 = form feed (no '\f' escape)
-            tb.frameset_ok = 0
-
-    else if token.kind == TOKEN_COMMENT
-        flush_pending_text(tb)
-        emit_comment(tb.sink, token.comment.data)
-
-    else if token.kind == TOKEN_DOCTYPE
-        # Parse error, ignore
-        return
-
-    else if token.kind == TOKEN_START_TAG
-        flush_pending_text(tb)
-        process_start_tag_in_body(tb, token)
-
-    else if token.kind == TOKEN_END_TAG
-        flush_pending_text(tb)
-        process_end_tag_in_body(tb, token)
-
-    else if token.kind == TOKEN_EOF
-        flush_pending_text(tb)
-        # Check for unclosed elements
-        # For now, just emit document end
-        close_all_elements(tb)
-
-# What a start tag does in "in body", by name: the spec groups by name, and
-# "keygen" (a group member) has no Tag variant.
-enum BodyStart
-    Ignore          # html, body, frameset: attributes not merged yet
-    HeadContent     # processed as in "in head"
-    Block           # closes an open <p>, then opens
-    Pre             # Block, and frameset_ok = 0
-    Form
-    ListItem        # li, dd, dt
-    Formatting      # a, b, ..., nobr: joins the active formatting list
-    Table
-    Void            # area, br, ..., input: self-closing, not pushed
-    Hr
-    Textarea
-    Iframe
-    Select
-    Option          # optgroup, option
-    Generic
-
-fn body_start_kind(name: StrView) -> BodyStart
-    match name
-        "html" | "body" | "frameset" => BodyStart.Ignore
-        "base" | "basefont" | "bgsound" | "link" | "meta" => BodyStart.HeadContent
-        "noframes" | "script" | "style" | "template" | "title" => BodyStart.HeadContent
-        "address" | "article" | "aside" | "blockquote" | "center" | "details" => BodyStart.Block
-        "dialog" | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure" => BodyStart.Block
-        "footer" | "header" | "hgroup" | "main" | "menu" | "nav" | "ol" | "p" => BodyStart.Block
-        "search" | "section" | "summary" | "ul" => BodyStart.Block
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => BodyStart.Block
-        "pre" | "listing" => BodyStart.Pre
-        "form" => BodyStart.Form
-        "li" | "dd" | "dt" => BodyStart.ListItem
-        "a" | "b" | "big" | "code" | "em" | "font" | "i" | "nobr" => BodyStart.Formatting
-        "s" | "small" | "strike" | "strong" | "tt" | "u" => BodyStart.Formatting
-        "table" => BodyStart.Table
-        "area" | "br" | "embed" | "img" | "keygen" | "wbr" | "input" => BodyStart.Void
-        "hr" => BodyStart.Hr
-        "textarea" => BodyStart.Textarea
-        "iframe" => BodyStart.Iframe
-        "select" => BodyStart.Select
-        "optgroup" | "option" => BodyStart.Option
-        _ => BodyStart.Generic
-
-fn process_start_tag_in_body<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    let tag = tag_from_name(token.start_tag.name)
-    match body_start_kind(token.start_tag.name)
-        BodyStart.Ignore => return
-        BodyStart.HeadContent => process_in_head(tb, token)
-        BodyStart.Block => start_block(tb, tag, token)
-        BodyStart.Pre => start_pre(tb, tag, token)
-        BodyStart.Form => start_form(tb, token)
-        BodyStart.ListItem => start_list_item(tb, tag, token)
-        BodyStart.Formatting => start_formatting(tb, tag, token)
-        BodyStart.Table => start_table(tb, token)
-        BodyStart.Void => start_void(tb, tag, token)
-        BodyStart.Hr => start_hr(tb, token)
-        BodyStart.Textarea => start_textarea(tb, token)
-        BodyStart.Iframe => start_iframe(tb, token)
-        BodyStart.Select => start_select(tb, token)
-        BodyStart.Option => open_element(tb, tag, token)
-        BodyStart.Generic => start_generic(tb, tag, token)
-
-# Emit the start tag as `tag` and push it on the stack of open elements.
-fn open_element<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag, token: Token)
-    emit_element_start(tb.sink, tag, token.start_tag.attrs, token.start_tag.attr_count, 0)
-    push_element(tb, tag)
-
-# Emit the start tag as a self-closing `tag`; nothing is pushed.
-fn emit_void<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag, token: Token)
-    emit_element_start(tb.sink, tag, token.start_tag.attrs, token.start_tag.attr_count, 1)
-    tb.frameset_ok = 0
-
-# address, article, ..., h1-h6: close an open <p>, then open.
-fn start_block<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag, token: Token)
-    close_p_in_button_scope(tb)
-    open_element(tb, tag, token)
-
-fn start_pre<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag, token: Token)
-    start_block(tb, tag, token)
-    tb.frameset_ok = 0
-    tb.skip_newline = true
-
-fn start_form<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    if tb.form_element_idx >= 0 and not stack_has_template(@tb)
-        # Parse error, ignore
-        return
-    start_block(tb, Tag.Form, token)
-    if not stack_has_template(@tb)
-        tb.form_element_idx = tb.stack_len as i32 - 1
-
-fn start_list_item<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag, token: Token)
-    tb.frameset_ok = 0
-    close_open_list_item(tb, tag)
-    start_block(tb, tag, token)
-
-fn start_formatting<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag, token: Token)
-    # TODO: <a>: check for an existing <a> in the formatting list; <nobr>:
-    # check for nobr in scope and run the adoption agency
-    reconstruct_active_formatting(tb)
-    open_element(tb, tag, token)
-    push_formatting_element(tb, tag, token.start_tag.attrs, token.start_tag.attr_count)
-
-fn start_table<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    # TODO: Close <p> in button scope only if not quirks mode
-    start_block(tb, Tag.Table, token)
-    tb.frameset_ok = 0
-    tb.mode = MODE_IN_TABLE
-
-fn start_void<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag, token: Token)
-    # TODO: <input type=hidden> leaves frameset_ok alone
-    reconstruct_active_formatting(tb)
-    emit_void(tb, tag, token)
-
-fn start_hr<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    close_p_in_button_scope(tb)
-    emit_void(tb, Tag.Hr, token)
-
-fn start_textarea<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    open_element(tb, Tag.Textarea, token)
-    tb.skip_newline = true
-    tb.frameset_ok = 0
-    tb.original_mode = tb.mode
-    tb.mode = MODE_TEXT
-
-fn start_iframe<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    tb.frameset_ok = 0
-    open_element(tb, Tag.Iframe, token)
-    tb.original_mode = tb.mode
-    tb.mode = MODE_TEXT
-
-fn start_select<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    reconstruct_active_formatting(tb)
-    open_element(tb, Tag.Select, token)
-    tb.frameset_ok = 0
-    if tb.mode == MODE_IN_TABLE or tb.mode == MODE_IN_CAPTION or tb.mode == MODE_IN_TABLE_BODY or tb.mode == MODE_IN_ROW or tb.mode == MODE_IN_CELL
-        tb.mode = MODE_IN_SELECT_IN_TABLE
-    else
-        tb.mode = MODE_IN_SELECT
-
-fn start_generic<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag, token: Token)
-    reconstruct_active_formatting(tb)
-    open_element(tb, tag, token)
-
-fn process_end_tag_in_body<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    let tag = tag_from_name(token.end_tag.name)
-    match body_end_kind(token.end_tag.name)
-        BodyEnd.Template => process_in_head(tb, token)
-        BodyEnd.Body =>
-            if has_in_scope(@tb, Tag.Body, Scope.Default)
-                tb.mode = MODE_AFTER_BODY
-        BodyEnd.Html =>
-            if has_in_scope(@tb, Tag.Body, Scope.Default)
-                tb.mode = MODE_AFTER_BODY
-                process_after_body(tb, token)
-        BodyEnd.Block => close_in_scope(tb, tag, Scope.Default)
-        BodyEnd.Form =>
-            if not stack_has_template(@tb)
-                tb.form_element_idx = -1
-            close_in_scope(tb, Tag.Form, Scope.Default)
-        BodyEnd.P =>
-            if not has_in_scope(@tb, Tag.P, Scope.Button)
-                emit_element_start(tb.sink, Tag.P, null, 0, 0)
-                push_element(tb, Tag.P)
-            close_p_element(tb)
-        BodyEnd.ListItem => close_in_scope(tb, Tag.Li, Scope.ListItem)
-        BodyEnd.DefinitionItem => close_in_scope(tb, tag, Scope.Default)
-        BodyEnd.Heading => close_heading(tb)
-        BodyEnd.Formatting => close_formatting(tb, tag)
-        BodyEnd.Br =>
-            reconstruct_active_formatting(tb)
-            emit_element_start(tb.sink, Tag.Br, null, 0, 1)
-            tb.frameset_ok = 0
-        BodyEnd.Other => close_any_other(tb, tag)
-
-fn process_text<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    if token.kind == TOKEN_CHARACTER
-        append_pending_text(tb, token.character.char)
-    else if token.kind == TOKEN_EOF
-        # Parse error
-        flush_pending_text(tb)
-        pop_element(tb)
-        tb.mode = tb.original_mode
-        tree_builder_process_token(tb, token)
-    else if token.kind == TOKEN_END_TAG
-        flush_pending_text(tb)
-        let tag = current_node(@tb)
-        emit_element_end(tb.sink, tag)
-        pop_element(tb)
-        tb.mode = tb.original_mode
-
-fn process_in_table<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    # TODO: Implement table parsing
-    # For now, foster parent into body
-    process_in_body(tb, token)
-
-fn process_in_table_body<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    # TODO: Implement
-    process_in_body(tb, token)
-
-fn process_in_row<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    # TODO: Implement
-    process_in_body(tb, token)
-
-fn process_in_cell<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    # TODO: Implement
-    process_in_body(tb, token)
-
-fn process_in_select<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    # TODO: Implement
-    if token.kind == TOKEN_CHARACTER
-        append_pending_text(tb, token.character.char)
-    else if token.kind == TOKEN_START_TAG
-        let name = token.start_tag.name
-        if name.eq("option")
-            # Close previous option
-            emit_element_start(tb.sink, Tag.Option, token.start_tag.attrs, token.start_tag.attr_count, 0)
-            push_element(tb, Tag.Option)
-    else if token.kind == TOKEN_END_TAG
-        let name = token.end_tag.name
-        if name.eq("select")
-            flush_pending_text(tb)
-            close_in_scope(tb, Tag.Select, Scope.Default)
-            tb.mode = MODE_IN_BODY
-
-fn process_after_body<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    if token.kind == TOKEN_CHARACTER
-        let c = token.character.char
-        if c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 12  # 12 = form feed (no '\f' escape)
-            process_in_body(tb, token)
-            return
-        tb.mode = MODE_IN_BODY
-        process_in_body(tb, token)
-    else if token.kind == TOKEN_COMMENT
-        emit_comment(tb.sink, token.comment.data)
-    else if token.kind == TOKEN_DOCTYPE
-        # Parse error, ignore
-        return
-    else if token.kind == TOKEN_START_TAG
-        if (token.start_tag.name).eq("html")
-            process_in_body(tb, token)
-        else
-            tb.mode = MODE_IN_BODY
-            process_in_body(tb, token)
-    else if token.kind == TOKEN_END_TAG
-        if (token.end_tag.name).eq("html")
-            tb.mode = MODE_AFTER_AFTER_BODY
-        else
-            tb.mode = MODE_IN_BODY
-            process_in_body(tb, token)
-    else if token.kind == TOKEN_EOF
-        close_all_elements(tb)
-
-fn process_after_after_body<S: EventSink>(tb:& TreeBuilder<S>, token: Token)
-    if token.kind == TOKEN_COMMENT
-        emit_comment(tb.sink, token.comment.data)
-    else if token.kind == TOKEN_DOCTYPE
-        process_in_body(tb, token)
-    else if token.kind == TOKEN_CHARACTER
-        let c = token.character.char
-        if c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 12  # 12 = form feed (no '\f' escape)
-            process_in_body(tb, token)
-            return
-        tb.mode = MODE_IN_BODY
-        process_in_body(tb, token)
-    else if token.kind == TOKEN_START_TAG
-        if (token.start_tag.name).eq("html")
-            process_in_body(tb, token)
-        else
-            tb.mode = MODE_IN_BODY
-            process_in_body(tb, token)
-    else if token.kind == TOKEN_EOF
-        close_all_elements(tb)
-
-# =============================================================================
-# Helper Functions
-# =============================================================================
-
-# An open `target` is reachable from the current node without crossing a
-# boundary of `scope`.
-fn has_in_scope<S: EventSink>(tb: @TreeBuilder<S>, target: Tag, scope: Scope) -> bool
-    var i = tb.stack_len
-    while i > 0
-        i = i - 1
-        let tag = stack_tag(tb, i)
-        if same_tag(tag, target)
-            return true
-        if is_scope_boundary(tag, scope)
-            return false
-    false
-
-fn has_heading_in_scope<S: EventSink>(tb: @TreeBuilder<S>) -> bool
-    var i = tb.stack_len
-    while i > 0
-        i = i - 1
-        let tag = stack_tag(tb, i)
-        if is_heading(tag)
-            return true
-        if is_scope_boundary(tag, Scope.Default)
-            return false
-    false
-
-# Pop the current node and emit its end.
-fn pop_and_close<S: EventSink>(tb:& TreeBuilder<S>) -> Tag
-    let tag = pop_element(tb)
-    emit_element_end(tb.sink, tag)
-    tag
-
-# Close elements down to and including the innermost open `target`, which
-# must be on the stack. Closing the elements above it is what the spec's
-# "generate implied end tags" and its parse errors come to, since lexis
-# reports neither.
-fn pop_until<S: EventSink>(tb:& TreeBuilder<S>, target: Tag)
-    while tb.stack_len > 0
-        if same_tag(pop_and_close(tb), target)
-            return
-
-# The end tag of `target`: ignored unless `target` is in `scope`.
-fn close_in_scope<S: EventSink>(tb:& TreeBuilder<S>, target: Tag, scope: Scope)
-    if not has_in_scope(@tb, target, scope)
-        return
-    pop_until(tb, target)
-
-fn close_p_element<S: EventSink>(tb:& TreeBuilder<S>)
-    pop_until(tb, Tag.P)
-
-fn close_p_in_button_scope<S: EventSink>(tb:& TreeBuilder<S>)
-    if has_in_scope(@tb, Tag.P, Scope.Button)
-        close_p_element(tb)
-
-# Any heading end tag closes the innermost open heading, whatever its level.
-fn close_heading<S: EventSink>(tb:& TreeBuilder<S>)
-    if not has_heading_in_scope(@tb)
-        return
-    while tb.stack_len > 0
-        if is_heading(pop_and_close(tb))
-            return
-
-# A formatting end tag closes its element and leaves the active formatting
-# list. The adoption agency's re-parenting of misnested formatting is not
-# implemented, so content after a misnested end tag is not re-wrapped.
-fn close_formatting<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag)
-    if not has_in_scope(@tb, tag, Scope.Default)
-        return
-    remove_formatting_entry(tb, tag)
-    pop_until(tb, tag)
-
-fn remove_formatting_entry<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag)
-    var i = tb.formatting_len
-    while i > 0
-        i = i - 1
-        let entry = tb.formatting[i]
-        if entry.kind == FORMATTING_MARKER
-            return
-        if same_tag(entry.tag, tag)
-            for j in i..tb.formatting_len - 1
-                tb.formatting[j] = tb.formatting[j + 1]
-            tb.formatting_len = tb.formatting_len - 1
-            return
-
-# "Any other end tag": close the innermost element of that name, unless a
-# special element is open inside it, which makes the end tag a stray.
-fn close_any_other<S: EventSink>(tb:& TreeBuilder<S>, target: Tag)
-    var i = tb.stack_len
-    while i > 0
-        i = i - 1
-        let tag = stack_tag(@tb, i)
-        if same_tag(tag, target)
-            pop_until(tb, target)
-            return
-        if tag_is_special(tag)
-            return
-
-# A new li (or dd/dt) closes the open one, unless a special element other
-# than address, div or p sits between them.
-fn close_open_list_item<S: EventSink>(tb:& TreeBuilder<S>, tag: Tag)
-    var i = tb.stack_len
-    while i > 0
-        i = i - 1
-        let open = stack_tag(@tb, i)
-        if is_same_list_item(open, tag)
-            pop_until(tb, open)
-            return
-        if tag_is_special(open) and not is_list_item_passthrough(open)
-            return
-
-fn stack_has_template<S: EventSink>(tb: @TreeBuilder<S>) -> bool
-    var i = tb.stack_len
-    while i > 0
-        i = i - 1
-        match tb.stack[i].tag
-            Template => return true
-            _ => pass
-    false
-
-fn close_all_elements<S: EventSink>(tb:& TreeBuilder<S>)
-    while tb.stack_len > 0
-        pop_and_close(tb)
-    emit_document_end(tb.sink)
-
-# =============================================================================
-# High-Level API
-# =============================================================================
-
+# Stop parsing, if no EOF has, and replay the document to the sink.
 pub fn tree_builder_finish<S: EventSink>(tb:& TreeBuilder<S>)
-    flush_pending_text(tb)
-    close_all_elements(tb)
+    if tb.tc.stopped
+        return
+    tb.tc.stopped = true
+    let root = if tb.tc.context.is_some() then tb.tc.open[0] else DOCUMENT
+    emit_tree(@tb.tc.tree, root, tb.sink)
+
+fn is_ws(c: u32) -> bool
+    c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 12
+
+fn is_ws_token(token: Token) -> bool
+    token.kind == TOKEN_CHARACTER and is_ws(token.character.char)
+
+fn start_named(token: Token, name: StrView) -> bool
+    token.kind == TOKEN_START_TAG and token.start_tag.name.eq(name)
+
+fn end_named(token: Token, name: StrView) -> bool
+    token.kind == TOKEN_END_TAG and token.end_tag.name.eq(name)
+
+impl Construction
+    # =========================================================================
+    # Dispatch
+    # =========================================================================
+
+    pub fn process(self: @&Construction, token: Token)
+        if self.skip_newline
+            self.skip_newline = false
+            if token.kind == TOKEN_CHARACTER and token.character.char == '\n'
+                return
+        self.process_in(self.mode, token)
+
+    # Process `token` by the rules of `mode`, which need not be the current one.
+    fn process_in(self: @&Construction, mode: Mode, token: Token)
+        match mode
+            Mode.Initial => self.initial(token)
+            Mode.BeforeHtml => self.before_html(token)
+            Mode.BeforeHead => self.before_head(token)
+            Mode.InHead => self.in_head(token)
+            Mode.InHeadNoscript => self.in_head_noscript(token)
+            Mode.AfterHead => self.after_head(token)
+            Mode.InBody => self.in_body(token)
+            Mode.Text => self.text(token)
+            Mode.InTable => self.in_table(token)
+            Mode.InTableText => self.in_table_text(token)
+            Mode.InCaption => self.in_caption(token)
+            Mode.InColumnGroup => self.in_column_group(token)
+            Mode.InTableBody => self.in_table_body(token)
+            Mode.InRow => self.in_row(token)
+            Mode.InCell => self.in_cell(token)
+            Mode.InSelect => self.in_select(token)
+            Mode.InSelectInTable => self.in_select_in_table(token)
+            Mode.AfterBody => self.after_body(token)
+            Mode.InFrameset => self.in_frameset(token)
+            Mode.AfterFrameset => self.after_frameset(token)
+            Mode.AfterAfterBody => self.after_after_body(token)
+            Mode.AfterAfterFrameset => self.after_after_frameset(token)
+            Mode.InTemplate => self.in_body(token)
+
+    fn reprocess(self: @&Construction, mode: Mode, token: Token)
+        self.mode = mode
+        self.process_in(mode, token)
+
+    # =========================================================================
+    # The stack of open elements
+    # =========================================================================
+
+    # The current node; the document while no element is open.
+    fn current(self: @Construction) -> i64
+        if self.open.len == 0
+            return DOCUMENT
+        self.open[self.open.len - 1]
+
+    fn current_is(self: @Construction, name: StrView) -> bool
+        self.tree.name(self.current()).eq(name)
+
+    fn pop(self: @&Construction)
+        if self.open.len > 0
+            self.open.pop()
+
+    # Pop elements until one named `name` has been popped.
+    fn pop_until(self: @&Construction, name: StrView)
+        while self.open.len > 0
+            let node = self.open.pop()
+            if self.tree.name(node).eq(name)
+                return
+
+    fn pop_until_heading(self: @&Construction)
+        while self.open.len > 0
+            let node = self.open.pop()
+            if is_heading(self.tree.tag(node))
+                return
+
+    fn pop_until_node(self: @&Construction, target: i64)
+        while self.open.len > 0
+            if self.open.pop() == target
+                return
+
+    # Where `node` is on the stack, or None when it is not open.
+    fn stack_index(self: @Construction, node: i64) -> Option<i64>
+        var i = self.open.len
+        while i > 0
+            i -= 1
+            if self.open[i] == node
+                return Some(i)
+        None
+
+    fn is_open(self: @Construction, node: i64) -> bool
+        self.stack_index(node).is_some()
+
+    fn remove_from_stack(self: @&Construction, node: i64)
+        match self.stack_index(node)
+            Some(i) => self.open.remove_at(i)
+            None => pass
+
+    # An element named `name` is open and reachable from the current node
+    # without crossing a boundary of `scope`.
+    fn in_scope(self: @Construction, name: StrView, scope: Scope) -> bool
+        var i = self.open.len
+        while i > 0
+            i -= 1
+            let tag = self.tree.tag(self.open[i])
+            if self.tree.name(self.open[i]).eq(name)
+                return true
+            if is_scope_boundary(tag, scope)
+                return false
+        false
+
+    fn heading_in_scope(self: @Construction) -> bool
+        var i = self.open.len
+        while i > 0
+            i -= 1
+            let tag = self.tree.tag(self.open[i])
+            if is_heading(tag)
+                return true
+            if is_scope_boundary(tag, Scope.Default)
+                return false
+        false
+
+    fn node_in_scope(self: @Construction, node: i64) -> bool
+        var i = self.open.len
+        while i > 0
+            i -= 1
+            if self.open[i] == node
+                return true
+            if is_scope_boundary(self.tree.tag(self.open[i]), Scope.Default)
+                return false
+        false
+
+    # Pop the elements whose end tags are implied, except one named `except`.
+    fn generate_implied_end_tags(self: @&Construction, except: StrView)
+        loop
+            let node = self.current()
+            if self.tree.name(node).eq(except)
+                return
+            if not is_implied_end(self.tree.tag(node))
+                return
+            self.pop()
+
+    fn generate_all_implied_end_tags(self: @&Construction)
+        self.generate_implied_end_tags("")
+
+    fn close_p(self: @&Construction)
+        self.generate_implied_end_tags("p")
+        self.pop_until("p")
+
+    fn close_p_in_button_scope(self: @&Construction)
+        if self.in_scope("p", Scope.Button)
+            self.close_p()
+
+    # "Clear the stack back to a table context" and its table body and row
+    # variants: pop until the current node is that context, template or html.
+    fn clear_to_table_context(self: @&Construction)
+        while self.open.len > 0
+            match self.tree.tag(self.current())
+                Table | Template | Html => return
+                _ => self.pop()
+
+    fn clear_to_table_body_context(self: @&Construction)
+        while self.open.len > 0
+            match self.tree.tag(self.current())
+                Tbody | Tfoot | Thead | Template | Html => return
+                _ => self.pop()
+
+    fn clear_to_row_context(self: @&Construction)
+        while self.open.len > 0
+            match self.tree.tag(self.current())
+                Tr | Template | Html => return
+                _ => self.pop()
+
+    # =========================================================================
+    # Inserting nodes
+    # =========================================================================
+
+    # Where a node inserted now goes, with `target` as the parent the spec
+    # would pick before foster parenting.
+    fn place_in(self: @Construction, target: i64) -> Place
+        if not self.foster_parenting
+            return Place { parent: target, before: None }
+        match self.tree.tag(target)
+            Table | Tbody | Tfoot | Thead | Tr => self.foster_place()
+            _ => Place { parent: target, before: None }
+
+    # Before the last open table, or in the element below it on the stack
+    # when the table has been taken out of the tree.
+    fn foster_place(self: @Construction) -> Place
+        var i = self.open.len
+        while i > 0
+            i -= 1
+            let node = self.open[i]
+            if self.tree.name(node).eq("table")
+                match self.tree.parent(node)
+                    Some(parent) => return Place { parent: parent, before: Some(node) }
+                    None => pass
+                return Place { parent: self.open[i - 1], before: None }
+        Place { parent: self.open[0], before: None }
+
+    fn place(self: @Construction) -> Place
+        self.place_in(self.current())
+
+    fn insert_node(self: @&Construction, node: i64)
+        let at = self.place()
+        self.tree.insert(at.parent, node, at.before)
+
+    # Insert an element for the start tag `token` and push it.
+    fn insert_element(self: @&Construction, token: Token) -> i64
+        let node = self.tree.new_element(token.start_tag.name, token_attrs(token))
+        self.insert_node(node)
+        self.open.push(node)
+        node
+
+    # Insert an element named `name` with no attributes and push it.
+    fn insert_named(self: @&Construction, name: StrView) -> i64
+        let node = self.tree.new_element(name, span_empty<Attribute>())
+        self.insert_node(node)
+        self.open.push(node)
+        node
+
+    fn insert_void(self: @&Construction, token: Token)
+        let node = self.insert_element(token)
+        self.tree.set_void(node)
+        self.pop()
+
+    fn insert_char(self: @&Construction, cp: u32)
+        let at = self.place()
+        if at.parent == DOCUMENT
+            return
+        self.tree.insert_char(at.parent, at.before, cp)
+
+    fn insert_comment(self: @&Construction, token: Token)
+        let node = self.tree.new_comment(token.comment.data)
+        self.insert_node(node)
+
+    fn append_comment_to(self: @&Construction, parent: i64, token: Token)
+        let node = self.tree.new_comment(token.comment.data)
+        self.tree.append(parent, node)
+
+    # The generic raw text and RCDATA element parsing algorithms: the
+    # tokenizer switches its own state on the tag name.
+    fn insert_text_element(self: @&Construction, token: Token)
+        self.insert_element(token)
+        self.original_mode = self.mode
+        self.mode = Mode.Text
+
+    # =========================================================================
+    # Active formatting elements
+    # =========================================================================
+
+    fn push_marker(self: @&Construction)
+        self.active.push(Active.Marker)
+
+    fn clear_to_marker(self: @&Construction)
+        while self.active.len > 0
+            match self.active.pop()
+                Marker => return
+                Element(_) => pass
+
+    # Where `node`'s entry is in the list, or None when it has none.
+    fn active_index(self: @Construction, node: i64) -> Option<i64>
+        var i = self.active.len
+        while i > 0
+            i -= 1
+            match self.active[i]
+                Element(n) =>
+                    if n == node
+                        return Some(i)
+                Marker => pass
+        None
+
+    # The last element named `name` after the last marker.
+    fn active_named(self: @Construction, name: StrView) -> Option<i64>
+        var i = self.active.len
+        while i > 0
+            i -= 1
+            match self.active[i]
+                Marker => return None
+                Element(n) =>
+                    if self.tree.name(n).eq(name)
+                        return Some(n)
+        None
+
+    fn remove_active(self: @&Construction, node: i64)
+        match self.active_index(node)
+            Some(i) => self.active.remove_at(i)
+            None => pass
+
+    # Add `node` to the list, first dropping the earliest of three identical
+    # elements already there after the last marker (Noah's Ark).
+    fn push_active(self: @&Construction, node: i64)
+        var count: i64 = 0
+        var earliest: i64 = 0
+        var i = self.active.len
+        while i > 0
+            i -= 1
+            match self.active[i]
+                Marker => i = 0
+                Element(n) =>
+                    if self.tree.same_element(n, node)
+                        count += 1
+                        earliest = i
+        if count >= NOAHS_ARK_LIMIT
+            self.active.remove_at(earliest)
+        self.active.push(Active.Element(node))
+
+    # Reopen the formatting elements that were closed while still active.
+    fn reconstruct_active(self: @&Construction)
+        if self.active.len == 0 or self.is_open_or_marker(self.active.len - 1)
+            return
+        var i = self.active.len - 1
+        while i > 0 and not self.is_open_or_marker(i - 1)
+            i -= 1
+        for j in i..self.active.len
+            match self.active[j]
+                Element(n) =>
+                    let copy = self.tree.clone_element(n)
+                    self.insert_node(copy)
+                    self.open.push(copy)
+                    self.active.set(j, Active.Element(copy))
+                Marker => pass
+
+    fn is_open_or_marker(self: @Construction, i: i64) -> bool
+        match self.active[i]
+            Marker => true
+            Element(n) => self.is_open(n)
+
+    # The adoption agency algorithm for the end tag `name` (13.2.6.4.7).
+    # False when the end tag is to be treated as "any other end tag".
+    fn adoption_agency(self: @&Construction, name: StrView) -> bool
+        let cur = self.current()
+        if self.tree.name(cur).eq(name) and self.active_index(cur).is_none()
+            self.pop()
+            return true
+        for _ in 0..ADOPTION_OUTER_LOOPS
+            let fe = match self.active_named(name)
+                Some(n) => n
+                None => return false
+            let fe_stack = match self.stack_index(fe)
+                Some(i) => i
+                None =>
+                    self.remove_active(fe)
+                    return true
+            if not self.node_in_scope(fe)
+                return true
+            match self.furthest_block(fe_stack)
+                Some(fb) => self.adopt(fe, fe_stack, fb)
+                None =>
+                    self.pop_until_node(fe)
+                    self.remove_active(fe)
+                    return true
+        true
+
+    # The lowest special element above stack index `i`.
+    fn furthest_block(self: @Construction, i: i64) -> Option<i64>
+        for j in i + 1..self.open.len
+            if tag_is_special(self.tree.tag(self.open[j]))
+                return Some(self.open[j])
+        None
+
+    # One pass of the adoption agency's outer loop, from step 4.7 on, with
+    # formatting element `fe` at stack index `fe_stack` and furthest block
+    # `fb`. Both are on the stack and `fe` is in the list.
+    fn adopt(self: @&Construction, fe: i64, fe_stack: i64, fb: i64)
+        let ancestor = self.open[fe_stack - 1]
+        var bookmark = self.active_index(fe).unwrap_or(0)
+        var node_index = self.stack_index(fb).unwrap_or(0)
+        var last = fb
+        var inner: i64 = 0
+        loop
+            inner += 1
+            node_index -= 1
+            let node = self.open[node_index]
+            if node == fe
+                break
+            let entry = self.active_index(node)
+            if inner > ADOPTION_INNER_LOOPS or entry.is_none()
+                bookmark = self.remove_active_entry(entry, bookmark)
+                self.open.remove_at(node_index)
+                continue
+            let e = entry.unwrap_or(0)
+            let copy = self.tree.clone_element(node)
+            self.active.set(e, Active.Element(copy))
+            self.open.set(node_index, copy)
+            if last == fb
+                bookmark = e + 1
+            self.tree.append(copy, last)
+            last = copy
+        let at = self.place_in(ancestor)
+        self.tree.insert(at.parent, last, at.before)
+        let copy = self.tree.clone_element(fe)
+        self.tree.move_children(fb, copy)
+        self.tree.append(fb, copy)
+        bookmark = self.remove_active_entry(self.active_index(fe), bookmark)
+        self.active.insert(bookmark, Active.Element(copy))
+        self.remove_from_stack(fe)
+        self.open.insert(self.stack_index(fb).unwrap_or(0) + 1, copy)
+
+    # Remove list entry `entry`, if there is one. The bookmark, moved down
+    # when the entry was below it so it keeps its place.
+    fn remove_active_entry(self: @&Construction, entry: Option<i64>, bookmark: i64) -> i64
+        match entry
+            Some(e) =>
+                self.active.remove_at(e)
+                if e < bookmark then bookmark - 1 else bookmark
+            None => bookmark
+
+    # =========================================================================
+    # Resetting the insertion mode
+    # =========================================================================
+
+    fn reset_insertion_mode(self: @&Construction)
+        var i = self.open.len
+        while i > 0
+            i -= 1
+            let last = i == 0
+            var node = self.open[i]
+            if last
+                node = self.context.unwrap_or(node)
+            match self.tree.tag(node)
+                Select =>
+                    self.mode = self.select_mode(i)
+                    return
+                Td | Th =>
+                    if not last
+                        self.mode = Mode.InCell
+                        return
+                Tr =>
+                    self.mode = Mode.InRow
+                    return
+                Tbody | Thead | Tfoot =>
+                    self.mode = Mode.InTableBody
+                    return
+                Caption =>
+                    self.mode = Mode.InCaption
+                    return
+                Colgroup =>
+                    self.mode = Mode.InColumnGroup
+                    return
+                Table =>
+                    self.mode = Mode.InTable
+                    return
+                Head =>
+                    if not last
+                        self.mode = Mode.InHead
+                        return
+                Body =>
+                    self.mode = Mode.InBody
+                    return
+                Frameset =>
+                    self.mode = Mode.InFrameset
+                    return
+                Html =>
+                    if self.head.is_none()
+                        self.mode = Mode.BeforeHead
+                    else
+                        self.mode = Mode.AfterHead
+                    return
+                _ => pass
+        self.mode = Mode.InBody
+
+    # A select at stack index `i`: in a table when a table is open below it.
+    fn select_mode(self: @Construction, i: i64) -> Mode
+        var j = i
+        while j > 0
+            j -= 1
+            match self.tree.tag(self.open[j])
+                Table => return Mode.InSelectInTable
+                Template => return Mode.InSelect
+                _ => pass
+        Mode.InSelect
+
+    # =========================================================================
+    # Modes before the body
+    # =========================================================================
+
+    fn initial(self: @&Construction, token: Token)
+        if is_ws_token(token)
+            return
+        if token.kind == TOKEN_COMMENT
+            self.append_comment_to(DOCUMENT, token)
+            return
+        if token.kind == TOKEN_DOCTYPE
+            let d = token.doctype
+            let node = self.tree.new_doctype(d.name, d.public_id.unwrap_or(""),
+                d.system_id.unwrap_or(""))
+            self.tree.append(DOCUMENT, node)
+            self.quirks = d.force_quirks != 0 or is_quirks_doctype(d.name, d.public_id, d.system_id)
+            self.mode = Mode.BeforeHtml
+            return
+        self.quirks = true
+        self.reprocess(Mode.BeforeHtml, token)
+
+    fn before_html(self: @&Construction, token: Token)
+        if token.kind == TOKEN_DOCTYPE or is_ws_token(token)
+            return
+        if token.kind == TOKEN_COMMENT
+            self.append_comment_to(DOCUMENT, token)
+            return
+        if start_named(token, "html")
+            self.insert_element(token)
+            self.mode = Mode.BeforeHead
+            return
+        if token.kind == TOKEN_END_TAG and not is_head_body_html_br(token.end_tag.name)
+            return
+        self.insert_named("html")
+        self.reprocess(Mode.BeforeHead, token)
+
+    fn before_head(self: @&Construction, token: Token)
+        if token.kind == TOKEN_DOCTYPE or is_ws_token(token)
+            return
+        if token.kind == TOKEN_COMMENT
+            self.insert_comment(token)
+            return
+        if start_named(token, "html")
+            self.in_body(token)
+            return
+        if start_named(token, "head")
+            self.head = Some(self.insert_element(token))
+            self.mode = Mode.InHead
+            return
+        if token.kind == TOKEN_END_TAG and not is_head_body_html_br(token.end_tag.name)
+            return
+        self.head = Some(self.insert_named("head"))
+        self.reprocess(Mode.InHead, token)
+
+    fn in_head(self: @&Construction, token: Token)
+        if is_ws_token(token)
+            self.insert_char(token.character.char)
+            return
+        if token.kind == TOKEN_COMMENT
+            self.insert_comment(token)
+            return
+        if token.kind == TOKEN_DOCTYPE
+            return
+        if token.kind == TOKEN_START_TAG
+            match token.start_tag.name
+                "html" => self.in_body(token)
+                "base" | "basefont" | "bgsound" | "link" | "meta" => self.insert_void(token)
+                "title" | "noframes" | "style" | "script" => self.insert_text_element(token)
+                "noscript" =>
+                    self.insert_element(token)
+                    self.mode = Mode.InHeadNoscript
+                "head" => pass
+                _ => self.leave_head(token)
+            return
+        if token.kind == TOKEN_END_TAG
+            match token.end_tag.name
+                "head" =>
+                    self.pop()
+                    self.mode = Mode.AfterHead
+                "body" | "html" | "br" => self.leave_head(token)
+                _ => pass
+            return
+        self.leave_head(token)
+
+    fn leave_head(self: @&Construction, token: Token)
+        self.pop()
+        self.reprocess(Mode.AfterHead, token)
+
+    fn in_head_noscript(self: @&Construction, token: Token)
+        if token.kind == TOKEN_DOCTYPE
+            return
+        if start_named(token, "html")
+            self.in_body(token)
+            return
+        if end_named(token, "noscript")
+            self.pop()
+            self.mode = Mode.InHead
+            return
+        if is_ws_token(token) or token.kind == TOKEN_COMMENT
+            self.in_head(token)
+            return
+        if token.kind == TOKEN_START_TAG
+            match token.start_tag.name
+                "basefont" | "bgsound" | "link" | "meta" | "noframes" | "style" =>
+                    self.in_head(token)
+                    return
+                "head" | "noscript" => return
+                _ => pass
+        if token.kind == TOKEN_END_TAG and not token.end_tag.name.eq("br")
+            return
+        self.pop()
+        self.reprocess(Mode.InHead, token)
+
+    fn after_head(self: @&Construction, token: Token)
+        if is_ws_token(token)
+            self.insert_char(token.character.char)
+            return
+        if token.kind == TOKEN_COMMENT
+            self.insert_comment(token)
+            return
+        if token.kind == TOKEN_DOCTYPE
+            return
+        if token.kind == TOKEN_START_TAG
+            match token.start_tag.name
+                "html" =>
+                    self.in_body(token)
+                    return
+                "body" =>
+                    self.insert_element(token)
+                    self.frameset_ok = false
+                    self.mode = Mode.InBody
+                    return
+                "frameset" =>
+                    self.insert_element(token)
+                    self.mode = Mode.InFrameset
+                    return
+                "base" | "basefont" | "bgsound" | "link" | "meta" =>
+                    self.in_head_again(token)
+                    return
+                "noframes" | "script" | "style" | "template" | "title" =>
+                    self.in_head_again(token)
+                    return
+                "head" => return
+                _ => pass
+        if token.kind == TOKEN_END_TAG and not is_head_body_html_br(token.end_tag.name)
+            return
+        self.insert_named("body")
+        self.reprocess(Mode.InBody, token)
+
+    # Head content after the head: processed in the head element, reopened
+    # for it.
+    fn in_head_again(self: @&Construction, token: Token)
+        match self.head
+            Some(head) =>
+                self.open.push(head)
+                self.in_head(token)
+                self.remove_from_stack(head)
+            None => self.in_head(token)
+
+    # =========================================================================
+    # In body
+    # =========================================================================
+
+    fn in_body(self: @&Construction, token: Token)
+        if token.kind == TOKEN_CHARACTER
+            let c = token.character.char
+            if c == 0
+                return
+            self.reconstruct_active()
+            self.insert_char(c)
+            if not is_ws(c)
+                self.frameset_ok = false
+        else if token.kind == TOKEN_COMMENT
+            self.insert_comment(token)
+        else if token.kind == TOKEN_START_TAG
+            self.body_start_tag(token)
+        else if token.kind == TOKEN_END_TAG
+            self.body_end_tag(token)
+
+    # A start tag in "in body": the document's structure and its blocks here,
+    # phrasing content in body_start_phrasing, the rest in body_start_other.
+    fn body_start_tag(self: @&Construction, token: Token)
+        match token.start_tag.name
+            "html" => self.tree.merge_attrs(self.open[0], token_attrs(token))
+            "base" | "basefont" | "bgsound" | "link" | "meta" => self.in_head(token)
+            "noframes" | "script" | "style" | "template" | "title" => self.in_head(token)
+            "body" => self.start_body(token)
+            "frameset" => self.start_frameset(token)
+            "address" | "article" | "aside" | "blockquote" | "center" => self.start_block(token)
+            "details" | "dialog" | "dir" | "div" | "dl" | "fieldset" => self.start_block(token)
+            "figcaption" | "figure" | "footer" | "header" | "hgroup" => self.start_block(token)
+            "main" | "menu" | "nav" | "ol" | "p" | "search" | "section" => self.start_block(token)
+            "summary" | "ul" | "plaintext" => self.start_block(token)
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" =>
+                self.close_p_in_button_scope()
+                if is_heading(self.tree.tag(self.current()))
+                    self.pop()
+                self.insert_element(token)
+            "pre" | "listing" =>
+                self.start_block(token)
+                self.skip_newline = true
+                self.frameset_ok = false
+            "form" =>
+                if self.form.is_none()
+                    self.close_p_in_button_scope()
+                    self.form = Some(self.insert_element(token))
+            "li" => self.start_list_item(token, "li", "li")
+            "dd" | "dt" => self.start_list_item(token, "dd", "dt")
+            "button" =>
+                if self.in_scope("button", Scope.Default)
+                    self.generate_all_implied_end_tags()
+                    self.pop_until("button")
+                self.reconstruct_active()
+                self.insert_element(token)
+                self.frameset_ok = false
+            "table" =>
+                if not self.quirks
+                    self.close_p_in_button_scope()
+                self.insert_element(token)
+                self.frameset_ok = false
+                self.mode = Mode.InTable
+            "hr" =>
+                self.close_p_in_button_scope()
+                self.insert_void(token)
+                self.frameset_ok = false
+            "caption" | "col" | "colgroup" | "frame" | "head" | "tbody" | "td" => pass
+            "tfoot" | "th" | "thead" | "tr" => pass
+            _ => self.body_start_phrasing(token)
+
+    # Formatting elements, objects and void elements, in "in body".
+    fn body_start_phrasing(self: @&Construction, token: Token)
+        match token.start_tag.name
+            "a" =>
+                match self.active_named("a")
+                    Some(open_a) =>
+                        self.adoption_agency("a")
+                        self.remove_active(open_a)
+                        self.remove_from_stack(open_a)
+                    None => pass
+                self.start_formatting(token)
+            "b" | "big" | "code" | "em" | "font" | "i" | "s" => self.start_formatting(token)
+            "small" | "strike" | "strong" | "tt" | "u" => self.start_formatting(token)
+            "nobr" =>
+                self.reconstruct_active()
+                if self.in_scope("nobr", Scope.Default)
+                    self.adoption_agency("nobr")
+                self.start_formatting(token)
+            "applet" | "marquee" | "object" =>
+                self.reconstruct_active()
+                self.insert_element(token)
+                self.push_marker()
+                self.frameset_ok = false
+            "area" | "br" | "embed" | "img" | "keygen" | "wbr" =>
+                self.reconstruct_active()
+                self.insert_void(token)
+                self.frameset_ok = false
+            "input" =>
+                self.reconstruct_active()
+                self.insert_void(token)
+                if not is_hidden_input(token)
+                    self.frameset_ok = false
+            "param" | "source" | "track" => self.insert_void(token)
+            "image" =>
+                var img = token
+                img.start_tag.name = "img"
+                self.body_start_phrasing(img)
+            _ => self.body_start_other(token)
+
+    # Text-holding elements, select and its options, ruby, and any other
+    # element, in "in body".
+    fn body_start_other(self: @&Construction, token: Token)
+        match token.start_tag.name
+            "textarea" =>
+                self.insert_element(token)
+                self.skip_newline = true
+                self.frameset_ok = false
+                self.original_mode = self.mode
+                self.mode = Mode.Text
+            "xmp" =>
+                self.close_p_in_button_scope()
+                self.reconstruct_active()
+                self.frameset_ok = false
+                self.insert_text_element(token)
+            "iframe" =>
+                self.frameset_ok = false
+                self.insert_text_element(token)
+            "noembed" => self.insert_text_element(token)
+            "select" =>
+                self.reconstruct_active()
+                self.insert_element(token)
+                self.frameset_ok = false
+                match self.mode
+                    Mode.InTable | Mode.InCaption | Mode.InTableBody | Mode.InRow | Mode.InCell =>
+                        self.mode = Mode.InSelectInTable
+                    _ => self.mode = Mode.InSelect
+            "optgroup" | "option" =>
+                if self.current_is("option")
+                    self.pop()
+                self.reconstruct_active()
+                self.insert_element(token)
+            "rb" | "rtc" =>
+                if self.in_scope("ruby", Scope.Default)
+                    self.generate_implied_end_tags("")
+                self.insert_element(token)
+            "rp" | "rt" =>
+                if self.in_scope("ruby", Scope.Default)
+                    self.generate_implied_end_tags("rtc")
+                self.insert_element(token)
+            _ =>
+                self.reconstruct_active()
+                self.insert_element(token)
+                if token.start_tag.self_closing != 0 and is_foreign_root(token.start_tag.name)
+                    self.pop()
+
+    fn start_body(self: @&Construction, token: Token)
+        if self.open.len < 2 or not self.tree.name(self.open[1]).eq("body")
+            return
+        self.frameset_ok = false
+        self.tree.merge_attrs(self.open[1], token_attrs(token))
+
+    fn start_frameset(self: @&Construction, token: Token)
+        if self.open.len < 2 or not self.tree.name(self.open[1]).eq("body") or not self.frameset_ok
+            return
+        self.tree.detach(self.open[1])
+        self.open.truncate(1)
+        self.insert_element(token)
+        self.mode = Mode.InFrameset
+
+    fn start_block(self: @&Construction, token: Token)
+        self.close_p_in_button_scope()
+        self.insert_element(token)
+
+    # li closes an open li; dd and dt close an open dd or dt. `a` and `b` are
+    # the names that close.
+    fn start_list_item(self: @&Construction, token: Token, a: StrView, b: StrView)
+        self.frameset_ok = false
+        var i = self.open.len
+        while i > 0
+            i -= 1
+            let node = self.open[i]
+            let name = self.tree.name(node)
+            if name.eq(a) or name.eq(b)
+                let closing = if name.eq(a) then a else b
+                self.generate_implied_end_tags(closing)
+                self.pop_until(closing)
+                break
+            let tag = self.tree.tag(node)
+            if tag_is_special(tag) and not is_list_item_passthrough(tag)
+                break
+        self.start_block(token)
+
+    fn start_formatting(self: @&Construction, token: Token)
+        self.reconstruct_active()
+        let node = self.insert_element(token)
+        self.push_active(node)
+
+    fn body_end_tag(self: @&Construction, token: Token)
+        let name = token.end_tag.name
+        match name
+            "template" => self.in_head(token)
+            "body" =>
+                if self.in_scope("body", Scope.Default)
+                    self.mode = Mode.AfterBody
+            "html" =>
+                if self.in_scope("body", Scope.Default)
+                    self.reprocess(Mode.AfterBody, token)
+            "address" | "article" | "aside" | "blockquote" | "button" => self.end_block(name)
+            "center" | "details" | "dialog" | "dir" | "div" | "dl" => self.end_block(name)
+            "fieldset" | "figcaption" | "figure" | "footer" | "header" => self.end_block(name)
+            "hgroup" | "listing" | "main" | "menu" | "nav" | "ol" | "pre" => self.end_block(name)
+            "search" | "section" | "summary" | "ul" => self.end_block(name)
+            "form" => self.end_form()
+            "p" =>
+                if not self.in_scope("p", Scope.Button)
+                    self.insert_named("p")
+                self.close_p()
+            "li" =>
+                if self.in_scope("li", Scope.ListItem)
+                    self.generate_implied_end_tags("li")
+                    self.pop_until("li")
+            "dd" | "dt" =>
+                if self.in_scope(name, Scope.Default)
+                    self.generate_implied_end_tags(name)
+                    self.pop_until(name)
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" =>
+                if self.heading_in_scope()
+                    self.generate_all_implied_end_tags()
+                    self.pop_until_heading()
+            "a" | "b" | "big" | "code" | "em" | "font" | "i" => self.end_formatting(name)
+            "nobr" | "s" | "small" | "strike" | "strong" | "tt" | "u" => self.end_formatting(name)
+            "applet" | "marquee" | "object" =>
+                if self.in_scope(name, Scope.Default)
+                    self.generate_all_implied_end_tags()
+                    self.pop_until(name)
+                    self.clear_to_marker()
+            "br" =>
+                self.reconstruct_active()
+                self.tree.set_void(self.insert_named("br"))
+                self.pop()
+                self.frameset_ok = false
+            _ => self.any_other_end_tag(name)
+
+    # </form> closes the form element even when other elements are open in
+    # it: it leaves the stack, they stay.
+    fn end_form(self: @&Construction)
+        match self.form
+            Some(node) =>
+                self.form = None
+                if self.node_in_scope(node)
+                    self.generate_all_implied_end_tags()
+                    self.remove_from_stack(node)
+            None => pass
+
+    fn end_formatting(self: @&Construction, name: StrView)
+        if not self.adoption_agency(name)
+            self.any_other_end_tag(name)
+
+    fn end_block(self: @&Construction, name: StrView)
+        if self.in_scope(name, Scope.Default)
+            self.generate_all_implied_end_tags()
+            self.pop_until(name)
+
+    # Close the innermost open element named `name`, unless a special element
+    # is open inside it.
+    fn any_other_end_tag(self: @&Construction, name: StrView)
+        var i = self.open.len
+        while i > 0
+            i -= 1
+            let node = self.open[i]
+            if self.tree.name(node).eq(name)
+                self.generate_implied_end_tags(name)
+                self.pop_until_node(node)
+                return
+            if tag_is_special(self.tree.tag(node))
+                return
+
+    # =========================================================================
+    # Text
+    # =========================================================================
+
+    fn text(self: @&Construction, token: Token)
+        if token.kind == TOKEN_CHARACTER
+            self.insert_char(token.character.char)
+        else if token.kind == TOKEN_EOF
+            self.pop()
+            self.reprocess(self.original_mode, token)
+        else if token.kind == TOKEN_END_TAG
+            self.pop()
+            self.mode = self.original_mode
+
+    # =========================================================================
+    # Tables
+    # =========================================================================
+
+    fn in_table(self: @&Construction, token: Token)
+        if token.kind == TOKEN_CHARACTER
+            match self.tree.tag(self.current())
+                Table | Tbody | Template | Tfoot | Thead | Tr =>
+                    self.table_text.clear()
+                    self.original_mode = self.mode
+                    self.reprocess(Mode.InTableText, token)
+                    return
+                _ => pass
+        else if token.kind == TOKEN_COMMENT
+            self.insert_comment(token)
+            return
+        else if token.kind == TOKEN_DOCTYPE
+            return
+        else if token.kind == TOKEN_START_TAG
+            if self.table_start_tag(token)
+                return
+        else if token.kind == TOKEN_END_TAG
+            match token.end_tag.name
+                "table" =>
+                    if self.in_scope("table", Scope.Table)
+                        self.pop_until("table")
+                        self.reset_insertion_mode()
+                    return
+                "body" | "caption" | "col" | "colgroup" | "html" => return
+                "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => return
+                "template" =>
+                    self.in_head(token)
+                    return
+                _ => pass
+        else if token.kind == TOKEN_EOF
+            self.in_body(token)
+            return
+        self.foster_parenting = true
+        self.in_body(token)
+        self.foster_parenting = false
+
+    # A start tag in "in table"; false for "anything else".
+    fn table_start_tag(self: @&Construction, token: Token) -> bool
+        match token.start_tag.name
+            "caption" =>
+                self.clear_to_table_context()
+                self.push_marker()
+                self.insert_element(token)
+                self.mode = Mode.InCaption
+            "colgroup" =>
+                self.clear_to_table_context()
+                self.insert_element(token)
+                self.mode = Mode.InColumnGroup
+            "col" =>
+                self.clear_to_table_context()
+                self.insert_named("colgroup")
+                self.reprocess(Mode.InColumnGroup, token)
+            "tbody" | "tfoot" | "thead" =>
+                self.clear_to_table_context()
+                self.insert_element(token)
+                self.mode = Mode.InTableBody
+            "td" | "th" | "tr" =>
+                self.clear_to_table_context()
+                self.insert_named("tbody")
+                self.reprocess(Mode.InTableBody, token)
+            "table" =>
+                if self.in_scope("table", Scope.Table)
+                    self.pop_until("table")
+                    self.reset_insertion_mode()
+                    self.process(token)
+            "style" | "script" | "template" => self.in_head(token)
+            "input" =>
+                if not is_hidden_input(token)
+                    return false
+                self.insert_void(token)
+            "form" =>
+                if self.form.is_none()
+                    self.form = Some(self.insert_element(token))
+                    self.pop()
+            _ => return false
+        true
+
+    fn in_table_text(self: @&Construction, token: Token)
+        if token.kind == TOKEN_CHARACTER
+            if token.character.char != 0
+                self.table_text.push(token.character.char)
+            return
+        var all_ws = true
+        for i in 0..self.table_text.len
+            if not is_ws(self.table_text[i])
+                all_ws = false
+        for i in 0..self.table_text.len
+            let c = self.table_text[i]
+            if all_ws
+                self.insert_char(c)
+            else
+                self.foster_parenting = true
+                self.reconstruct_active()
+                self.insert_char(c)
+                self.foster_parenting = false
+                if not is_ws(c)
+                    self.frameset_ok = false
+        self.table_text.clear()
+        self.reprocess(self.original_mode, token)
+
+    fn in_caption(self: @&Construction, token: Token)
+        if end_named(token, "caption")
+            self.close_caption()
+            return
+        let starts_part = token.kind == TOKEN_START_TAG and is_table_part(token.start_tag.name)
+        if starts_part or end_named(token, "table")
+            if self.close_caption()
+                self.process(token)
+            return
+        if token.kind == TOKEN_END_TAG
+            match token.end_tag.name
+                "body" | "col" | "colgroup" | "html" => return
+                "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => return
+                _ => pass
+        self.in_body(token)
+
+    # False when no caption is in table scope (the token is ignored).
+    fn close_caption(self: @&Construction) -> bool
+        if not self.in_scope("caption", Scope.Table)
+            return false
+        self.generate_all_implied_end_tags()
+        self.pop_until("caption")
+        self.clear_to_marker()
+        self.mode = Mode.InTable
+        true
+
+    fn in_column_group(self: @&Construction, token: Token)
+        if is_ws_token(token)
+            self.insert_char(token.character.char)
+            return
+        if token.kind == TOKEN_COMMENT
+            self.insert_comment(token)
+            return
+        if token.kind == TOKEN_DOCTYPE
+            return
+        if start_named(token, "html")
+            self.in_body(token)
+            return
+        if start_named(token, "col")
+            self.insert_void(token)
+            return
+        if end_named(token, "colgroup")
+            if self.current_is("colgroup")
+                self.pop()
+                self.mode = Mode.InTable
+            return
+        if end_named(token, "col")
+            return
+        if start_named(token, "template") or end_named(token, "template")
+            self.in_head(token)
+            return
+        if token.kind == TOKEN_EOF
+            self.in_body(token)
+            return
+        if not self.current_is("colgroup")
+            return
+        self.pop()
+        self.reprocess(Mode.InTable, token)
+
+    fn in_table_body(self: @&Construction, token: Token)
+        if start_named(token, "tr")
+            self.clear_to_table_body_context()
+            self.insert_element(token)
+            self.mode = Mode.InRow
+            return
+        if start_named(token, "th") or start_named(token, "td")
+            self.clear_to_table_body_context()
+            self.insert_named("tr")
+            self.reprocess(Mode.InRow, token)
+            return
+        if token.kind == TOKEN_END_TAG and is_table_section(token.end_tag.name)
+            if self.in_scope(token.end_tag.name, Scope.Table)
+                self.clear_to_table_body_context()
+                self.pop()
+                self.mode = Mode.InTable
+            return
+        var leaves = end_named(token, "table")
+        if token.kind == TOKEN_START_TAG
+            match token.start_tag.name
+                "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" => leaves = true
+                _ => pass
+        if leaves
+            if self.table_section_in_scope()
+                self.clear_to_table_body_context()
+                self.pop()
+                self.reprocess(Mode.InTable, token)
+            return
+        if token.kind == TOKEN_END_TAG
+            match token.end_tag.name
+                "body" | "caption" | "col" | "colgroup" | "html" | "td" | "th" | "tr" => return
+                _ => pass
+        self.in_table(token)
+
+    fn table_section_in_scope(self: @Construction) -> bool
+        (self.in_scope("tbody", Scope.Table) or self.in_scope("thead", Scope.Table)
+            or self.in_scope("tfoot", Scope.Table))
+
+    fn in_row(self: @&Construction, token: Token)
+        if start_named(token, "th") or start_named(token, "td")
+            self.clear_to_row_context()
+            self.insert_element(token)
+            self.mode = Mode.InCell
+            self.push_marker()
+            return
+        if end_named(token, "tr")
+            self.close_row()
+            return
+        var leaves = end_named(token, "table")
+        if token.kind == TOKEN_START_TAG
+            match token.start_tag.name
+                "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" | "tr" => leaves = true
+                _ => pass
+        if leaves
+            if self.close_row()
+                self.process(token)
+            return
+        if token.kind == TOKEN_END_TAG and is_table_section(token.end_tag.name)
+            if self.in_scope(token.end_tag.name, Scope.Table) and self.close_row()
+                self.process(token)
+            return
+        if token.kind == TOKEN_END_TAG
+            match token.end_tag.name
+                "body" | "caption" | "col" | "colgroup" | "html" | "td" | "th" => return
+                _ => pass
+        self.in_table(token)
+
+    # False when no tr is in table scope (the token is ignored).
+    fn close_row(self: @&Construction) -> bool
+        if not self.in_scope("tr", Scope.Table)
+            return false
+        self.clear_to_row_context()
+        self.pop()
+        self.mode = Mode.InTableBody
+        true
+
+    fn in_cell(self: @&Construction, token: Token)
+        if end_named(token, "td") or end_named(token, "th")
+            let name = token.end_tag.name
+            if self.in_scope(name, Scope.Table)
+                self.generate_all_implied_end_tags()
+                self.pop_until(name)
+                self.clear_to_marker()
+                self.mode = Mode.InRow
+            return
+        if token.kind == TOKEN_START_TAG and is_table_part(token.start_tag.name)
+            if self.in_scope("td", Scope.Table) or self.in_scope("th", Scope.Table)
+                self.close_cell()
+                self.process(token)
+            return
+        if token.kind == TOKEN_END_TAG
+            match token.end_tag.name
+                "body" | "caption" | "col" | "colgroup" | "html" => return
+                "table" | "tbody" | "tfoot" | "thead" | "tr" =>
+                    if self.in_scope(token.end_tag.name, Scope.Table)
+                        self.close_cell()
+                        self.process(token)
+                    return
+                _ => pass
+        self.in_body(token)
+
+    fn close_cell(self: @&Construction)
+        self.generate_all_implied_end_tags()
+        while self.open.len > 0
+            let node = self.open.pop()
+            match self.tree.tag(node)
+                Td | Th => break
+                _ => pass
+        self.clear_to_marker()
+        self.mode = Mode.InRow
+
+    # =========================================================================
+    # Select
+    # =========================================================================
+
+    fn in_select(self: @&Construction, token: Token)
+        if token.kind == TOKEN_CHARACTER
+            if token.character.char != 0
+                self.insert_char(token.character.char)
+        else if token.kind == TOKEN_COMMENT
+            self.insert_comment(token)
+        else if token.kind == TOKEN_START_TAG
+            self.select_start_tag(token)
+        else if token.kind == TOKEN_END_TAG
+            self.select_end_tag(token)
+        else if token.kind == TOKEN_EOF
+            self.in_body(token)
+
+    fn select_start_tag(self: @&Construction, token: Token)
+        match token.start_tag.name
+            "html" => self.in_body(token)
+            "option" =>
+                self.pop_if_current("option")
+                self.insert_element(token)
+            "optgroup" =>
+                self.pop_if_current("option")
+                self.pop_if_current("optgroup")
+                self.insert_element(token)
+            "hr" =>
+                self.pop_if_current("option")
+                self.pop_if_current("optgroup")
+                self.insert_void(token)
+            "select" => self.close_select()
+            "input" | "keygen" | "textarea" =>
+                if self.close_select()
+                    self.process(token)
+            "script" | "template" => self.in_head(token)
+            _ => pass
+
+    fn select_end_tag(self: @&Construction, token: Token)
+        match token.end_tag.name
+            "optgroup" =>
+                let n = self.open.len
+                let in_optgroup = n >= 2 and self.tree.name(self.open[n - 2]).eq("optgroup")
+                if in_optgroup and self.current_is("option")
+                    self.pop()
+                self.pop_if_current("optgroup")
+            "option" => self.pop_if_current("option")
+            "select" => self.close_select()
+            "template" => self.in_head(token)
+            _ => pass
+
+    fn pop_if_current(self: @&Construction, name: StrView)
+        if self.current_is(name)
+            self.pop()
+
+    # False when no select is in select scope (the token is ignored).
+    fn close_select(self: @&Construction) -> bool
+        if not self.in_scope("select", Scope.Select)
+            return false
+        self.pop_until("select")
+        self.reset_insertion_mode()
+        true
+
+    fn in_select_in_table(self: @&Construction, token: Token)
+        if token.kind == TOKEN_START_TAG and is_select_breaker(token.start_tag.name)
+            self.close_select()
+            self.process(token)
+            return
+        if token.kind == TOKEN_END_TAG and is_select_breaker(token.end_tag.name)
+            if self.in_scope(token.end_tag.name, Scope.Table)
+                self.close_select()
+                self.process(token)
+            return
+        self.in_select(token)
+
+    # =========================================================================
+    # After the body, and framesets
+    # =========================================================================
+
+    fn after_body(self: @&Construction, token: Token)
+        if is_ws_token(token) or start_named(token, "html")
+            self.in_body(token)
+        else if token.kind == TOKEN_COMMENT
+            self.append_comment_to(self.open[0], token)
+        else if token.kind == TOKEN_DOCTYPE or token.kind == TOKEN_EOF
+            pass
+        else if end_named(token, "html")
+            self.mode = Mode.AfterAfterBody
+        else
+            self.reprocess(Mode.InBody, token)
+
+    fn in_frameset(self: @&Construction, token: Token)
+        if is_ws_token(token)
+            self.insert_char(token.character.char)
+        else if token.kind == TOKEN_COMMENT
+            self.insert_comment(token)
+        else if token.kind == TOKEN_START_TAG
+            match token.start_tag.name
+                "html" => self.in_body(token)
+                "frameset" => self.insert_element(token)
+                "frame" => self.insert_void(token)
+                "noframes" => self.in_head(token)
+                _ => pass
+        else if end_named(token, "frameset")
+            if self.open.len > 1
+                self.pop()
+                if not self.current_is("frameset")
+                    self.mode = Mode.AfterFrameset
+
+    fn after_frameset(self: @&Construction, token: Token)
+        if is_ws_token(token)
+            self.insert_char(token.character.char)
+        else if token.kind == TOKEN_COMMENT
+            self.insert_comment(token)
+        else if start_named(token, "html")
+            self.in_body(token)
+        else if end_named(token, "html")
+            self.mode = Mode.AfterAfterFrameset
+        else if start_named(token, "noframes")
+            self.in_head(token)
+
+    fn after_after_body(self: @&Construction, token: Token)
+        if token.kind == TOKEN_COMMENT
+            self.append_comment_to(DOCUMENT, token)
+        else if token.kind == TOKEN_DOCTYPE or is_ws_token(token) or start_named(token, "html")
+            self.in_body(token)
+        else if token.kind != TOKEN_EOF
+            self.reprocess(Mode.InBody, token)
+
+    fn after_after_frameset(self: @&Construction, token: Token)
+        if token.kind == TOKEN_COMMENT
+            self.append_comment_to(DOCUMENT, token)
+        else if token.kind == TOKEN_DOCTYPE or is_ws_token(token) or start_named(token, "html")
+            self.in_body(token)
+        else if start_named(token, "noframes")
+            self.in_head(token)
+
+# The start tag's attributes, a view into the tokenizer's array.
+fn token_attrs(token: Token) -> [Attribute]
+    span_from_ptr<Attribute>(token.start_tag.attrs, token.start_tag.attr_count as i64)
+
+fn is_head_body_html_br(name: StrView) -> bool
+    name.eq("head") or name.eq("body") or name.eq("html") or name.eq("br")
+
+fn is_hidden_input(token: Token) -> bool
+    for a in token_attrs(token)
+        if a.name.eq("type")
+            return a.value.eq_ignore_ascii_case("hidden")
+    false
+
+# The start tags that end a caption or a cell.
+fn is_table_part(name: StrView) -> bool
+    match name
+        "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => true
+        _ => false
+
+# The tags that close a select inside a table.
+fn is_select_breaker(name: StrView) -> bool
+    match name
+        "caption" | "table" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th" => true
+        _ => false
+
+# svg and math: their self-closing start tags close at once.
+fn is_foreign_root(name: StrView) -> bool
+    name.eq("svg") or name.eq("math")

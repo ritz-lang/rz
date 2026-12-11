@@ -11,7 +11,7 @@ import ritzlib.span
 import lib.event { EventSink, ElementStartEvent, ElementEndEvent, TextEvent, CommentEvent, DoctypeEvent, ParseErrorEvent, ParseWarningEvent }
 import lib.dom.tag { Tag, tag_name, tag_is_formatting }
 import lib.lexis { HtmlParser, html_parser_new, html_parser_run }
-import lib.html.tree_builder { MODE_IN_TABLE, MODE_IN_SELECT }
+import lib.html.tree_builder { Active, Mode }
 
 const TRACE_CAP: i64 = 512
 
@@ -93,12 +93,13 @@ fn trace_is(hp: @HtmlParser<Trace>, want: StrView) -> bool
     let got: [u8] = buf[0..t.len]
     got.as_strview().eq(want)
 
-# A body start tag that is ignored (html, body, frameset) emits nothing.
+# html and body in body open nothing (their attributes merge onto the open
+# ones), and a <body> there clears frameset_ok, so <frameset> is ignored.
 [[test]]
 fn test_ignored_start_tags_emit_nothing() -> i32
     let hp = parse("<span><html><body><frameset>")
     assert trace_is(@hp, "html head -head body span -span -body -html ")
-    assert hp.tree_builder.frameset_ok == 1
+    assert not hp.tree_builder.tc.frameset_ok
     0
 
 # Head content in body goes through "in head": <meta> comes out self-closing.
@@ -113,7 +114,7 @@ fn test_head_content_goes_through_in_head() -> i32
 fn test_block_closes_open_p() -> i32
     let hp = parse("<p><div><h2><p><center>")
     assert trace_is(@hp, "html head -head body p -p div h2 p -p center -center -h2 -div -body -html ")
-    assert hp.tree_builder.frameset_ok == 1
+    assert hp.tree_builder.tc.frameset_ok
     0
 
 # <pre> and <listing> also clear frameset_ok.
@@ -121,7 +122,7 @@ fn test_block_closes_open_p() -> i32
 fn test_pre_clears_frameset_ok() -> i32
     let hp = parse("<p><listing>")
     assert trace_is(@hp, "html head -head body p -p listing -listing -body -html ")
-    assert hp.tree_builder.frameset_ok == 0
+    assert not hp.tree_builder.tc.frameset_ok
     0
 
 # <form> records the form element; a second one is ignored.
@@ -129,7 +130,7 @@ fn test_pre_clears_frameset_ok() -> i32
 fn test_form_is_recorded_once() -> i32
     let hp = parse("<p><form><form>")
     assert trace_is(@hp, "html head -head body p -p form -form -body -html ")
-    assert hp.tree_builder.form_element_idx == 2
+    assert hp.tree_builder.tc.form.is_some()
     0
 
 # <li>, <dd> and <dt> clear frameset_ok and close an open <p>.
@@ -137,7 +138,7 @@ fn test_form_is_recorded_once() -> i32
 fn test_list_items_clear_frameset_ok() -> i32
     let hp = parse("<p><li><p><dt>")
     assert trace_is(@hp, "html head -head body p -p li p -p dt -dt -li -body -html ")
-    assert hp.tree_builder.frameset_ok == 0
+    assert not hp.tree_builder.tc.frameset_ok
     0
 
 # <a>, <b>, <nobr> ... open and join the active formatting list.
@@ -145,10 +146,10 @@ fn test_list_items_clear_frameset_ok() -> i32
 fn test_formatting_elements_join_the_list() -> i32
     let hp = parse("<a><b><nobr>")
     assert trace_is(@hp, "html head -head body a b nobr -nobr -b -a -body -html ")
-    assert hp.tree_builder.formatting_len == 3
+    assert hp.tree_builder.tc.active.len == 3
     let font = parse("<font>")
     assert trace_is(@font, "html head -head body font -font -body -html ")
-    assert font.tree_builder.formatting_len == 1
+    assert font.tree_builder.tc.active.len == 1
     0
 
 # The formatting list holds the parsed variant, so tag_is_formatting (and
@@ -156,12 +157,15 @@ fn test_formatting_elements_join_the_list() -> i32
 # before #4620.  The trace above prints by name and could not tell.
 fn formatting_tag_is_known(src: StrView, name: StrView) -> i32
     let hp = parse(src)
-    if hp.tree_builder.formatting_len != 1
+    if hp.tree_builder.tc.active.len != 1
         return 0
-    let tag = hp.tree_builder.formatting[0].tag
-    match tag
-        Tag.Unknown(_) => 0
-        _ => (tag_is_formatting(tag) and (tag_name(tag)).eq(name)) as i32
+    match hp.tree_builder.tc.active[0]
+        Active.Marker => 0
+        Active.Element(node) =>
+            let tag = hp.tree_builder.tc.tree.tag(node)
+            match tag
+                Tag.Unknown(_) => 0
+                _ => (tag_is_formatting(tag) and (tag_name(tag)).eq(name)) as i32
 
 [[test]]
 fn test_formatting_list_holds_known_tags() -> i32
@@ -176,10 +180,10 @@ fn test_formatting_list_holds_known_tags() -> i32
 # <table> closes an open <p> and switches to "in table".
 [[test]]
 fn test_table_switches_mode() -> i32
-    let hp = parse("<p><table>")
+    let hp = parse("<!DOCTYPE html><p><table>")
     assert trace_is(@hp, "html head -head body p -p table -table -body -html ")
-    assert hp.tree_builder.mode == MODE_IN_TABLE
-    assert hp.tree_builder.frameset_ok == 0
+    assert hp.tree_builder.tc.mode == Mode.InTable
+    assert not hp.tree_builder.tc.frameset_ok
     0
 
 # Void elements emit self-closing and push nothing; <hr> closes an open <p>.
@@ -187,33 +191,39 @@ fn test_table_switches_mode() -> i32
 fn test_void_elements_push_nothing() -> i32
     let hp = parse("<p><br><input><hr><keygen>")
     assert trace_is(@hp, "html head -head body p br/ input/ -p hr/ keygen/ -body -html ")
-    assert hp.tree_builder.frameset_ok == 0
-    assert hp.tree_builder.stack_len == 0
+    assert not hp.tree_builder.tc.frameset_ok
+    assert hp.tree_builder.tc.open.len == 2
     0
 
-# <textarea> and <iframe> switch to text mode, where EOF leaves them open
-# (no `-textarea`): a generic element would be closed.
+# In quirks mode (no doctype) a <table> opens inside an open <p>.
+[[test]]
+fn test_table_in_quirks_mode_stays_in_p() -> i32
+    let hp = parse("<p><table>")
+    assert trace_is(@hp, "html head -head body p table -table -p -body -html ")
+    0
+
+# <textarea> and <iframe> switch to text mode.
 [[test]]
 fn test_textarea_switches_to_text() -> i32
     let hp = parse("<textarea>")
-    assert trace_is(@hp, "html head -head body textarea -body -html ")
-    assert hp.tree_builder.frameset_ok == 0
+    assert trace_is(@hp, "html head -head body textarea -textarea -body -html ")
+    assert not hp.tree_builder.tc.frameset_ok
     0
 
 [[test]]
 fn test_iframe_switches_to_text() -> i32
     let hp = parse("<iframe>")
-    assert trace_is(@hp, "html head -head body iframe -body -html ")
-    assert hp.tree_builder.frameset_ok == 0
+    assert trace_is(@hp, "html head -head body iframe -iframe -body -html ")
+    assert not hp.tree_builder.tc.frameset_ok
     0
 
-# <select> switches to "in select" from body, where EOF closes nothing.
+# <select> switches to "in select" from body.
 [[test]]
 fn test_select_switches_mode() -> i32
     let hp = parse("<select>")
-    assert trace_is(@hp, "html head -head body select ")
-    assert hp.tree_builder.mode == MODE_IN_SELECT
-    assert hp.tree_builder.stack_len == 3
+    assert trace_is(@hp, "html head -head body select -select -body -html ")
+    assert hp.tree_builder.tc.mode == Mode.InSelect
+    assert hp.tree_builder.tc.open.len == 3
     0
 
 # <option> opens without touching the formatting list; anything else is a
@@ -222,8 +232,8 @@ fn test_select_switches_mode() -> i32
 fn test_option_and_generic() -> i32
     let hp = parse("<option><blink><span>")
     assert trace_is(@hp, "html head -head body option blink span -span -blink -option -body -html ")
-    assert hp.tree_builder.formatting_len == 0
-    assert hp.tree_builder.frameset_ok == 1
+    assert hp.tree_builder.tc.active.len == 0
+    assert hp.tree_builder.tc.frameset_ok
     0
 
 # An unknown tag's name outlives the tokenizer's tag-name buffer, which the
@@ -257,12 +267,9 @@ fn put_str(buf:& [4400]u8, at: i64, s: StrView) -> i64
         i = i + 1
     n
 
-# The name arena holds 4096 bytes. Sixteen 250-byte unknown names take 4000;
-# the 17th keeps the 96 left and <zz> keeps "", which their end events show
-# (start events still carry the tokenizer's full name). </div> pops them all
-# and frees their bytes, so <qq> keeps its name.
+# Long unknown names keep every byte, however many are open at once.
 [[test]]
-fn test_unknown_names_past_the_arena_truncate_then_reclaim() -> i32
+fn test_long_unknown_names_keep_their_bytes() -> i32
     var buf: [4400]u8
     var n: i64 = put_str(buf, 0, "<div>")
     var k = 0
@@ -284,9 +291,9 @@ fn test_unknown_names_past_the_arena_truncate_then_reclaim() -> i32
     while k < 17
         w = put_str(want, w, "#250 ")
         k = k + 1
-    w = put_str(want, w, "zz - -#96 ")
+    w = put_str(want, w, "zz -zz ")
     k = 0
-    while k < 16
+    while k < 17
         w = put_str(want, w, "-#250 ")
         k = k + 1
     w = put_str(want, w, "-div qq -qq -body -html ")

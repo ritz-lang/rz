@@ -1,0 +1,348 @@
+# doc_tree: the document the HTML tree builder builds, as an arena of nodes.
+#
+# Tree construction moves nodes that are already in the tree (the adoption
+# agency, foster parenting), so the builder builds the whole document here and
+# replays it to its EventSink once parsing stops. Nodes live in one Vec and
+# refer to each other by index; names, text and attribute values are copied
+# into one byte Vec, since the tokenizer's views are overwritten by the next
+# token.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { utf8_encode_cp }
+import lib.dom.tag { Tag, tag_from_name }
+import lib.dom.attribute { Attribute }
+import lib.event { EventSink, ElementStartEvent, emit_comment, emit_doctype, emit_document_end,
+    emit_element_end, emit_text }
+
+# The index of the document node, the root every other node hangs from.
+pub const DOCUMENT: i64 = 0
+# A node link that leads nowhere: no parent, child or sibling there.
+const NIL: i64 = -1
+
+const EVENT_ATTR_CAP: i64 = 64
+
+# What a node is.
+pub enum NodeKind
+    Document
+    Doctype
+    Element
+    Text
+    Comment
+
+# bytes[off, off + len)
+struct Bytes
+    off: i64
+    len: i64
+
+struct AttrBytes
+    name: Bytes
+    value: Bytes
+
+struct Node
+    kind: NodeKind
+    # Element: its tag (an Unknown's name is `name`, not the payload).
+    tag: Tag
+    # Element and doctype: the name. Text and comment: the data.
+    name: Bytes
+    # Doctype: the public and system ids.
+    public_id: Bytes
+    system_id: Bytes
+    # Element: attrs[attr_first, attr_first + attr_count)
+    attr_first: i64
+    attr_count: i64
+    # Element: inserted and popped at once, so it has no end tag.
+    void: bool
+    parent: i64
+    first_child: i64
+    last_child: i64
+    prev: i64
+    next: i64
+
+# A document under construction: its nodes, their bytes and attributes.
+# Node 0 is the document; every other node is an index returned by one of
+# the new_* methods.
+pub struct DocTree
+    nodes: Vec<Node>
+    bytes: Vec<u8>
+    attrs: Vec<AttrBytes>
+
+const NO_BYTES: Bytes = Bytes { off: 0, len: 0 }
+
+# A tree holding only the document node.
+pub fn doc_tree_new() -> DocTree
+    var t = DocTree { nodes: vec_new<Node>(), bytes: vec_new<u8>(), attrs: vec_new<AttrBytes>() }
+    t.add(NodeKind.Document, Tag.Unknown(""), NO_BYTES)
+    t
+
+impl DocTree
+    fn add(self: @&DocTree, kind: NodeKind, tag: Tag, name: Bytes) -> i64
+        self.nodes.push(Node {
+            kind: kind, tag: tag, name: name, public_id: NO_BYTES, system_id: NO_BYTES,
+            attr_first: 0, attr_count: 0, void: false,
+            parent: NIL, first_child: NIL, last_child: NIL, prev: NIL, next: NIL
+        })
+        self.nodes.len - 1
+
+    fn copy(self: @&DocTree, text: StrView) -> Bytes
+        let off = self.bytes.len
+        self.bytes.push_view(text)
+        Bytes { off: off, len: text.len }
+
+    fn view(self: @DocTree, b: Bytes) -> StrView
+        self.bytes.as_view().slice(b.off, b.off + b.len)
+
+    # A new, unattached element named `name` with copies of `attrs`.
+    pub fn new_element(self: @&DocTree, name: StrView, attrs: [Attribute]) -> i64
+        let id = self.add(NodeKind.Element, tag_from_name(name), self.copy(name))
+        self.nodes[id].attr_first = self.attrs.len
+        for a in attrs
+            self.push_attr(id, a.name, a.value)
+        id
+
+    fn push_attr(self: @&DocTree, id: i64, name: StrView, value: StrView)
+        let n = self.copy(name)
+        let v = self.copy(value)
+        self.attrs.push(AttrBytes { name: n, value: v })
+        self.nodes[id].attr_count += 1
+
+    # A new, unattached element with `id`'s name and attributes.
+    pub fn clone_element(self: @&DocTree, id: i64) -> i64
+        let src = self.nodes[id]
+        let copy = self.add(NodeKind.Element, src.tag, src.name)
+        self.nodes[copy].attr_first = src.attr_first
+        self.nodes[copy].attr_count = src.attr_count
+        copy
+
+    # Give element `id` each of `attrs` whose name it does not have yet.
+    pub fn merge_attrs(self: @&DocTree, id: i64, attrs: [Attribute])
+        for a in attrs
+            if not self.has_attr(id, a.name)
+                self.move_attrs_to_end(id)
+                self.push_attr(id, a.name, a.value)
+
+    fn has_attr(self: @DocTree, id: i64, name: StrView) -> bool
+        let node = self.nodes[id]
+        for i in node.attr_first..node.attr_first + node.attr_count
+            if self.view(self.attrs[i].name).eq(name)
+                return true
+        false
+
+    # Make `id`'s attributes the last ones in `attrs`, so it can grow; clones
+    # keep the old run.
+    fn move_attrs_to_end(self: @&DocTree, id: i64)
+        let first = self.nodes[id].attr_first
+        let count = self.nodes[id].attr_count
+        if first + count == self.attrs.len
+            return
+        self.nodes[id].attr_first = self.attrs.len
+        for i in first..first + count
+            let a = self.attrs[i]
+            self.attrs.push(a)
+
+    # True when elements `a` and `b` have the same name and attributes.
+    pub fn same_element(self: @DocTree, a: i64, b: i64) -> bool
+        if not self.name(a).eq(self.name(b)) or self.nodes[a].attr_count != self.nodes[b].attr_count
+            return false
+        let first = self.nodes[a].attr_first
+        for i in first..first + self.nodes[a].attr_count
+            if not self.attr(b, self.view(self.attrs[i].name)).eq(self.view(self.attrs[i].value))
+                return false
+            if not self.has_attr(b, self.view(self.attrs[i].name))
+                return false
+        true
+
+    # Mark element `id` as one with no content and no end tag.
+    pub fn set_void(self: @&DocTree, id: i64)
+        self.nodes[id].void = true
+
+    # The value of `id`'s attribute `name`, or "" when it has none.
+    pub fn attr(self: @DocTree, id: i64, name: StrView) -> StrView
+        let node = self.nodes[id]
+        for i in node.attr_first..node.attr_first + node.attr_count
+            if self.view(self.attrs[i].name).eq(name)
+                return self.view(self.attrs[i].value)
+        ""
+
+    # A new, unattached comment holding `data`.
+    pub fn new_comment(self: @&DocTree, data: StrView) -> i64
+        self.add(NodeKind.Comment, Tag.Html, self.copy(data))
+
+    # A new, unattached doctype node.
+    pub fn new_doctype(self: @&DocTree, name: StrView, public_id: StrView,
+            system_id: StrView) -> i64
+        let id = self.add(NodeKind.Doctype, Tag.Html, self.copy(name))
+        self.nodes[id].public_id = self.copy(public_id)
+        self.nodes[id].system_id = self.copy(system_id)
+        id
+
+    # Element `id`'s tag. An Unknown's name is a view into the tree, valid
+    # until the next node or byte is added.
+    pub fn tag(self: @DocTree, id: i64) -> Tag
+        match self.nodes[id].tag
+            Tag.Unknown(_) => Tag.Unknown(self.view(self.nodes[id].name))
+            _ => self.nodes[id].tag
+
+    # Element `id`'s name, or a text or comment node's data: a view into
+    # the tree, valid until the next node or byte is added.
+    pub fn name(self: @DocTree, id: i64) -> StrView
+        self.view(self.nodes[id].name)
+
+    # The node `id` is a child of; None for the document and unattached nodes.
+    pub fn parent(self: @DocTree, id: i64) -> Option<i64>
+        let p = self.nodes[id].parent
+        if p == NIL then None else Some(p)
+
+    # True when `id` is an element.
+    pub fn is_element(self: @DocTree, id: i64) -> bool
+        match self.nodes[id].kind
+            Element => true
+            Document | Doctype | Text | Comment => false
+
+    # Take `id` out of its parent's children, if it has a parent.
+    pub fn detach(self: @&DocTree, id: i64)
+        let parent = self.nodes[id].parent
+        if parent == NIL
+            return
+        let prev = self.nodes[id].prev
+        let next = self.nodes[id].next
+        if prev == NIL
+            self.nodes[parent].first_child = next
+        else
+            self.nodes[prev].next = next
+        if next == NIL
+            self.nodes[parent].last_child = prev
+        else
+            self.nodes[next].prev = prev
+        self.nodes[id].parent = NIL
+        self.nodes[id].prev = NIL
+        self.nodes[id].next = NIL
+
+    # Move `id` into `parent`, before `before` (a child of `parent`), or last
+    # when `before` is None.
+    pub fn insert(self: @&DocTree, parent: i64, id: i64, before: Option<i64>)
+        match before
+            Some(b) => self.link_before(parent, id, b)
+            None => self.link_before(parent, id, NIL)
+
+    fn link_before(self: @&DocTree, parent: i64, id: i64, before: i64)
+        self.detach(id)
+        self.nodes[id].parent = parent
+        if before == NIL
+            let last = self.nodes[parent].last_child
+            self.nodes[id].prev = last
+            if last == NIL
+                self.nodes[parent].first_child = id
+            else
+                self.nodes[last].next = id
+            self.nodes[parent].last_child = id
+        else
+            let prev = self.nodes[before].prev
+            self.nodes[id].prev = prev
+            self.nodes[id].next = before
+            self.nodes[before].prev = id
+            if prev == NIL
+                self.nodes[parent].first_child = id
+            else
+                self.nodes[prev].next = id
+
+    # Move `id` to the end of `parent`'s children.
+    pub fn append(self: @&DocTree, parent: i64, id: i64)
+        self.insert(parent, id, None)
+
+    # Move every child of `from` to the end of `to`'s, in order.
+    pub fn move_children(self: @&DocTree, from: i64, to: i64)
+        var child = self.nodes[from].first_child
+        while child != NIL
+            let next = self.nodes[child].next
+            self.append(to, child)
+            child = next
+
+    # Add code point `cp` as text where a node inserted into `parent` before
+    # `before` would go: onto the text node already there, or as a new one.
+    pub fn insert_char(self: @&DocTree, parent: i64, before: Option<i64>, cp: u32)
+        let prev = match before
+            Some(b) => self.nodes[b].prev
+            None => self.nodes[parent].last_child
+        var text = prev
+        if prev != NIL and self.is_text(prev)
+            self.grow_text(prev)
+        else
+            text = self.add(NodeKind.Text, Tag.Html, Bytes { off: self.bytes.len, len: 0 })
+            self.insert(parent, text, before)
+        let e = utf8_encode_cp(cp)
+        for k in 0..e.len
+            self.bytes.push(e.bytes[k])
+        self.nodes[text].name.len += e.len as i64
+
+    fn is_text(self: @DocTree, id: i64) -> bool
+        match self.nodes[id].kind
+            Text => true
+            Document | Doctype | Element | Comment => false
+
+    # Make text node `id` end at the end of `bytes`, so bytes pushed there
+    # extend it.
+    fn grow_text(self: @&DocTree, id: i64)
+        let b = self.nodes[id].name
+        if b.off + b.len == self.bytes.len
+            return
+        let off = self.bytes.len
+        for i in b.off..b.off + b.len
+            let byte = self.bytes[i]
+            self.bytes.push(byte)
+        self.nodes[id].name = Bytes { off: off, len: b.len }
+
+    fn has_end(self: @DocTree, id: i64) -> bool
+        self.is_element(id) and not self.nodes[id].void
+
+# Replay the nodes below `root` (the document, or a fragment's root) to
+# `sink`, in document order, then end the document. A void element is one
+# self-closing start event.
+pub fn emit_tree<S: EventSink>(tree: @DocTree, root: i64, sink:& S)
+    var id = tree.nodes[root].first_child
+    while id != NIL
+        emit_node(tree, sink, id)
+        let first = tree.nodes[id].first_child
+        if tree.has_end(id) and first != NIL
+            id = first
+            continue
+        if tree.has_end(id)
+            emit_element_end(sink, tree.tag(id))
+        while id != NIL and tree.nodes[id].next == NIL
+            id = tree.nodes[id].parent
+            if id == root
+                id = NIL
+            else
+                emit_element_end(sink, tree.tag(id))
+        if id != NIL
+            id = tree.nodes[id].next
+    emit_document_end(sink)
+
+
+fn emit_node<S: EventSink>(tree: @DocTree, sink:& S, id: i64)
+    let node = tree.nodes[id]
+    match node.kind
+        Document => pass
+        Doctype =>
+            let name = tree.view(node.name)
+            emit_doctype(sink, name, tree.view(node.public_id), tree.view(node.system_id))
+        Text => emit_text(sink, tree.view(node.name))
+        Comment => emit_comment(sink, tree.view(node.name))
+        Element => emit_start(tree, sink, id)
+
+fn emit_start<S: EventSink>(tree: @DocTree, sink:& S, id: i64)
+    let node = tree.nodes[id]
+    var event: ElementStartEvent
+    event.tag = tree.tag(id)
+    event.self_closing = 0
+    if node.void
+        event.self_closing = 1
+    event.attr_count = 0
+    for i in node.attr_first..node.attr_first + node.attr_count
+        if event.attr_count as i64 < EVENT_ATTR_CAP
+            let a = tree.attrs[i]
+            let attr = Attribute { name: tree.view(a.name), value: tree.view(a.value) }
+            event.attrs[event.attr_count] = attr
+            event.attr_count += 1
+    sink.on_element_start(@event)

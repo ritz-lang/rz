@@ -1,0 +1,315 @@
+# lexis against the html5lib-tests tree-construction suite (test/html5lib).
+#
+# Each case's `#data` is parsed as a document (or, with `#document-fragment`,
+# as a fragment in that context) and dumped with dump_html5lib; the dump must
+# equal the case's `#document`. Cases lexis does not claim to handle are
+# skipped and counted by reason: the scripting flag, foreign (svg/math)
+# content, and the cases listed in skips.txt as
+# `<file>.dat <case-index> <reason>`. Every failure is printed; the first few
+# with the whole got/want dump.
+import ritzlib.diff { split_lines }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_from, string_new }
+import lib.html.tree_dump { dump_html5lib, dump_html5lib_fragment }
+
+const SUITE_DIR: StrView = "test/html5lib"
+const SKIPS_FILE: StrView = "skips.txt"
+const SUITE: [8]StrView = [
+    "tests1.dat", "tests2.dat", "tests3.dat", "tests4.dat", "tests5.dat",
+    "tests6.dat", "tables01.dat", "adoption01.dat"
+]
+
+# At least PASS_BAR_NUM / PASS_BAR_DEN of all cases, skipped ones included, pass.
+const PASS_BAR_NUM: i64 = 9
+const PASS_BAR_DEN: i64 = 10
+# Failures printed with their whole dumps; the rest get one line each.
+const FULL_DIFFS: i64 = 5
+
+const CASE_START: StrView = "#data\n"
+const CASE_BREAK: StrView = "\n\n#data\n"
+
+# One test case, as views into its .dat file.
+struct Case
+    index: i64                  # 0-based, in its file
+    data: StrView               # the document to parse
+    document: StrView           # the expected dump, without its final newline
+    fragment: bool              # has #document-fragment
+    context: StrView            # the fragment's context element, `svg path` for a foreign one
+    script_on: bool             # has #script-on
+
+# The cases of a .dat file's text, in order.
+struct CaseReader
+    text: StrView
+    pos: i64
+    index: i64
+
+impl CaseReader
+    fn next(self: @&CaseReader) -> Option<Case>
+        let rest: StrView = self.text.skip(self.pos)
+        if not rest.starts_with(CASE_START)
+            return None
+        let end: i64 = rest.find(CASE_BREAK)
+        self.pos += if end < rest.len then end + 2 else rest.len
+        let c: Case = parse_case(trim_newlines(rest.slice(CASE_START.len, end)), self.index)
+        self.index += 1
+        Some(c)
+
+fn case_reader(text: StrView) -> CaseReader
+    CaseReader { text: text, pos: 0, index: 0 }
+
+fn trim_newlines(text: StrView) -> StrView
+    var end: i64 = text.len
+    while end > 0 and text.get(end - 1) == '\n'
+        end -= 1
+    text.take(end)
+
+fn is_section(line: StrView) -> bool
+    match line
+        "#errors" | "#new-errors" | "#document-fragment" | "#script-off" | "#script-on" | "#document" => true
+        _ => false
+
+# `body` is a case's text after its `#data` line. The data runs to the first
+# section line; the document is everything after `#document`, since a text
+# node's continuation lines are not `| ` lines.
+fn parse_case(body: StrView, index: i64) -> Case
+    var c = Case { index: index, data: "", document: "", fragment: false, context: "", script_on: false }
+    var data_done: bool = false
+    var pos: i64 = 0
+    while pos < body.len
+        let rest: StrView = body.skip(pos)
+        let line: StrView = rest.take(rest.find_byte('\n'))
+        let next: i64 = pos + line.len + 1
+        if is_section(line)
+            if not data_done
+                c.data = if pos > 0 then body.take(pos - 1) else ""
+                data_done = true
+            match line
+                "#document-fragment" =>
+                    c.fragment = true
+                    let after: StrView = body.skip(next)
+                    c.context = after.take(after.find_byte('\n'))
+                "#script-on" =>
+                    c.script_on = true
+                "#document" =>
+                    c.document = body.skip(next)
+                    return c
+                _ => pass
+        pos = next
+    c
+
+# A case skips.txt says to skip.
+struct Skip
+    file: StrView
+    index: i64
+    reason: StrView
+
+[[test_helper]]
+fn parse_skips(text: StrView) -> Vec<Skip>
+    var skips: Vec<Skip> = vec_new<Skip>()
+    let lines: Vec<StrView> = split_lines(text)
+    for i in 0..lines.len()
+        let line: StrView = lines.get(i).trim()
+        if line.is_empty() or line.starts_with("#")
+            continue
+        match line.split_once(' ')
+            Some(file_rest) =>
+                match file_rest.after.trim_start().split_once(' ')
+                    Some(index_rest) =>
+                        match index_rest.before.parse_i64()
+                            Some(n) =>
+                                skips.push(Skip { file: file_rest.before, index: n, reason: index_rest.after.trim() })
+                            None =>
+                                print("skips.txt: bad case index in: {line}\n")
+                                assert false, "skips.txt case index is a number"
+                    None =>
+                        print("skips.txt: no reason in: {line}\n")
+                        assert false, "skips.txt line has a reason"
+            None =>
+                print("skips.txt: no case index in: {line}\n")
+                assert false, "skips.txt line is `<file> <index> <reason>`"
+    skips
+
+fn listed_skip(skips: @Vec<Skip>, file: StrView, index: i64) -> Option<StrView>
+    for i in 0..skips.len()
+        let s: Skip = skips.get(i)
+        if s.file.eq(file) and s.index == index
+            return Some(s.reason)
+    None
+
+# What lexis does not do that a case needs.
+enum AutoSkip
+    Scripting                   # #script-on
+    Foreign                     # svg or math content, or a namespaced fragment context
+
+# Why the suite skips `c` without being told to, or None to run it.
+fn automatic_skip(c: @Case) -> Option<AutoSkip>
+    if c.script_on
+        return Some(AutoSkip.Scripting)
+    let foreign_context: bool = c.context.find_byte(' ') < c.context.len
+    if foreign_context or c.document.contains("<svg ") or c.document.contains("<math ")
+        return Some(AutoSkip.Foreign)
+    None
+
+struct Tally
+    passed: i64
+    failed: i64
+    scripting: i64
+    foreign: i64
+    listed: i64
+
+impl Tally
+    fn skipped(self: @Tally) -> i64
+        self.scripting + self.foreign + self.listed
+
+    fn cases(self: @Tally) -> i64
+        self.passed + self.failed + self.skipped()
+
+    fn count_skip(self: @&Tally, reason: AutoSkip)
+        match reason
+            Scripting =>
+                self.scripting += 1
+            Foreign =>
+                self.foreign += 1
+
+    fn add(self: @&Tally, other: @Tally)
+        self.passed += other.passed
+        self.failed += other.failed
+        self.scripting += other.scripting
+        self.foreign += other.foreign
+        self.listed += other.listed
+
+    fn print_summary(self: @Tally, name: StrView)
+        # Not "N passed, M failed": the test runner reads that shape as its own count.
+        print("{name}: pass {self.passed}, fail {self.failed}, skip {self.skipped()} ")
+        print("(scripting {self.scripting}, foreign {self.foreign}, skips.txt {self.listed}) of {self.cases()}\n")
+
+fn tally_new() -> Tally
+    Tally { passed: 0, failed: 0, scripting: 0, foreign: 0, listed: 0 }
+
+# `text` on one line: newlines and tabs written as `\n` and `\t`.
+fn one_line(text: StrView) -> String
+    var out: String = string_new()
+    for b in text
+        if b == '\n'
+            out.push_str("\\n")
+        else if b == '\t'
+            out.push_str("\\t")
+        else
+            out.push(b)
+    out
+
+fn expected_dump(c: @Case) -> String
+    var want: String = string_from(c.document)
+    want.push('\n')
+    want
+
+struct Run
+    total: Tally
+    full_diffs_left: i64
+
+impl Run
+    # Runs every case of `text`, the .dat file `file`, printing each failure.
+    fn run_file(self: @&Run, file: StrView, text: StrView, skips: @Vec<Skip>)
+        var tally: Tally = tally_new()
+        var reader: CaseReader = case_reader(text)
+        while true
+            match reader.next()
+                Some(c) => self.run_case(@&tally, file, @c, skips)
+                None => break
+        tally.print_summary(file)
+        self.total.add(@tally)
+
+    fn run_case(self: @&Run, tally: @&Tally, file: StrView, c: @Case, skips: @Vec<Skip>)
+        match automatic_skip(c)
+            Some(reason) =>
+                tally.count_skip(reason)
+                return
+            None => pass
+        # A listed case is not parsed at all: it may be listed because it hangs.
+        match listed_skip(skips, file, c.index)
+            Some(reason) =>
+                tally.listed += 1
+                print("SKIP {file} #{c.index}: {reason}\n")
+                return
+            None => pass
+        let got: String = if c.fragment then dump_html5lib_fragment(c.data, c.context) else dump_html5lib(c.data)
+        let want: String = expected_dump(c)
+        if got.eq_string(@want)
+            tally.passed += 1
+            return
+        tally.failed += 1
+        let data: String = one_line(c.data)
+        print("FAIL {file} #{c.index}: {data.as_view()}\n")
+        if self.full_diffs_left > 0
+            self.full_diffs_left -= 1
+            print("--- got\n{got.as_view()}--- want\n{want.as_view()}---\n")
+
+[[test_helper]]
+fn read_suite_file(name: StrView) -> String
+    var path: String = string_from(SUITE_DIR)
+    path.push('/')
+    path.push_str(name)
+    match read_file(path.as_view())
+        Ok(text) => return text
+        Err(_) =>
+            print("cannot read {path.as_view()}\n")
+            assert false, "suite file is readable"
+    string_new()
+
+[[test]]
+fn test_html5lib_reader_splits_cases_and_sections() -> i32
+    let text: StrView = "#data\na\n\nb\n#errors\n(1,0): x\n#document\n| <html>\n|     \"a\n\nb\"\n\n#data\n<p>\n#errors\n#document-fragment\ntd\n#document\n| <p>\n"
+    var reader: CaseReader = case_reader(text)
+    match reader.next()
+        Some(c) =>
+            assert c.index == 0
+            assert c.data.eq("a\n\nb"), "data keeps inner blank lines, drops its final newline"
+            assert c.document.eq("| <html>\n|     \"a\n\nb\""), "document keeps text continuation lines"
+            assert not c.fragment, "no fragment section"
+        None =>
+            assert false, "a first case"
+    match reader.next()
+        Some(c) =>
+            assert c.index == 1
+            assert c.data.eq("<p>"), "second data"
+            assert c.fragment, "fragment section seen"
+            assert c.context.eq("td"), "fragment context"
+            assert c.document.eq("| <p>"), "final document without trailing newline"
+        None =>
+            assert false, "a second case"
+    assert reader.next().is_none(), "two cases"
+    0
+
+[[test]]
+fn test_html5lib_skips_file_is_well_formed() -> i32
+    let parsed: Vec<Skip> = parse_skips("# header\n\ntests1.dat 3 needs X\n")
+    assert parsed.len() == 1
+    let s: Skip = parsed.get(0)
+    assert s.file.eq("tests1.dat"), "file"
+    assert s.index == 3
+    assert s.reason.eq("needs X"), "reason"
+    let text: String = read_suite_file(SKIPS_FILE)
+    let listed: Vec<Skip> = parse_skips(text.as_view())
+    for i in 0..listed.len()
+        let skip: Skip = listed.get(i)
+        assert skip.file.ends_with(".dat"), "a listed file is a .dat file"
+        assert not skip.reason.is_empty(), "a listed skip has a reason"
+    0
+
+[[test]]
+fn test_html5lib_tree_construction_conformance() -> i32
+    let skips_text: String = read_suite_file(SKIPS_FILE)
+    let skips: Vec<Skip> = parse_skips(skips_text.as_view())
+    var run = Run { total: tally_new(), full_diffs_left: FULL_DIFFS }
+    for file in SUITE
+        let text: String = read_suite_file(file)
+        run.run_file(file, text.as_view(), @skips)
+    run.total.print_summary("all")
+    let passed: i64 = run.total.passed
+    let cases: i64 = run.total.cases()
+    assert passed * PASS_BAR_DEN >= cases * PASS_BAR_NUM, "at least 90% of all suite cases pass"
+    assert run.total.failed == 0, "every case not skipped passes (list a known failure in skips.txt with its reason)"
+    0
