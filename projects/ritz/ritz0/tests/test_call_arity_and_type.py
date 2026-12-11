@@ -67,11 +67,18 @@ struct W
 struct HH
     f: fn(i32) -> i32
 
+struct OS
+    id: Option<StrView>
+
 impl S
     fn get(self: @S, i: i32) -> i32
         self.x + i
     fn make(x: i32) -> S
         S { x: x }
+    fn take(self: @S, v: StrView) -> i32
+        self.x + v.len as i32
+    fn of(v: StrView) -> S
+        S { x: v.len as i32 }
 
 fn add(a: i32, b: i32) -> i32
     a + b
@@ -128,6 +135,7 @@ pub fn main() -> i32
 ARITY = "`{f}` called with {n} argument(s) but defined with {m}"
 WRONG = "argument {n} of `{f}` has the wrong type: "
 PRINT = "{f}() requires a single string literal argument"
+OPTION_SV = "parameter `v` is declared `StrView` but its argument is a `Option$StrView`"
 
 # name -> (line with `@` at the column the error names, message[, extra]).
 # Each line is main's next statement; main then returns 0.  With `extra`, it's
@@ -170,6 +178,14 @@ REFUSED = {
     "print_non_literal": ('    let v = "hi"\n    print(@v)', PRINT.format(f="print")),
     "eprint_non_literal": ("    eprint(@p)", PRINT.format(f="eprint")),
     "print_two_args": ('    @print("a", "b")', PRINT.format(f="print")),
+    # An `Option<StrView>` field for a StrView param: a local's or a call's
+    # Option was refused, a field's reached clang as a `%StrView`.
+    "option_field_into_free": ("    return sv(@o.id) as i32", OPTION_SV,
+                               "fn opt_free(o: OS) -> i32\n"),
+    "option_field_into_method": ("    let s = S { x: 1 }\n    return s.take(@o.id)", OPTION_SV,
+                                 "fn opt_method(o: @OS) -> i32\n"),
+    "option_field_into_static": ("    return S.of(@o.id).x", OPTION_SV,
+                                 "fn opt_static(o: OS) -> i32\n"),
 }
 
 # ritz0 raises IndexError on these (#3319).
