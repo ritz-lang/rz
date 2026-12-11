@@ -66,7 +66,8 @@ pub const ETIMEDOUT: i64 = -110
 pub const ECONNREFUSED: i64 = -111
 pub const EHOSTUNREACH: i64 = -113
 
-# The host's answer to a Wait: what the socket has for the guest.
+# The host's answer to a Wait: what the socket has for the guest. A
+# listener has input when a connection waits for accept.
 pub const READY_IN: i64 = 1
 pub const READY_HUP: i64 = 2
 pub const READY_ERR: i64 = 4
@@ -115,6 +116,9 @@ pub enum NetVerb: u8
     Recv = 3                # at most `arg` bytes into the payload; never waits; `addr` is the sender
     Wait = 4                # until one of the payload's `data_len` sockets has input, or `arg` ms pass
     Shutdown = 5            # no more sends on a stream
+    Listen = 6              # listen on `addr`; the answer's `addr` has the port bound
+    Accept = 7              # into socket `arg`, a listener's next connection; never waits; `addr`: peer
+    Bind = 8                # bind a datagram socket's handle to `addr`'s port
 
 # An IPv4 address and port, in host order.
 pub struct Inet4
@@ -232,7 +236,7 @@ pub struct Answer
     result: i64
     from: Inet4
     data_len: i64
-    left_ms: u64
+    left_ms: Option<u64>        # a Wait's milliseconds still to wait; None keeps the call's `arg`
 
 const OFF_VERB: i64 = 0
 const OFF_KIND: i64 = 1
@@ -292,7 +296,9 @@ pub fn stage_answer(buf: [u8], answer: Answer) -> bool
     endian_write_u64_le(buf, OFF_RESULT, answer.result as u64)
     answer.from.write(buf[OFF_ADDR..OFF_ADDR + SOCKADDR_IN_BYTES])
     endian_write_u64_le(buf, OFF_DATA_LEN, answer.data_len as u64)
-    endian_write_u64_le(buf, OFF_ARG, answer.left_ms)
+    match answer.left_ms
+        Some(ms) => endian_write_u64_le(buf, OFF_ARG, ms)
+        None => pass
     true
 
 struct GuestSock
@@ -300,6 +306,8 @@ struct GuestSock
     nonblock: bool
     refs: i32
     peer: Option<Inet4>
+    local: Option<Inet4>
+    listening: bool
 
 # A socket id's place in the table. A Closing id stays taken until the host
 # has released its handle, so a new socket never meets an old one's.
@@ -340,7 +348,10 @@ impl SockTable
         for id in 0..SOCK_CAP
             match self.slots[id]
                 SockSlot.Free =>
-                    self.slots[id] = SockSlot.Open(GuestSock { kind: kind, nonblock: nonblock, refs: 1, peer: None })
+                    self.slots[id] = SockSlot.Open(GuestSock {
+                        kind: kind, nonblock: nonblock, refs: 1,
+                        peer: None, local: None, listening: false,
+                    })
                     return Ok(id)
                 SockSlot.Open(_) => pass
                 SockSlot.Closing(_) => pass
@@ -367,6 +378,13 @@ impl SockTable
                 self.slots[id] = SockSlot.Closing(false)
                 Release.Close
             None => Release.NotOpen
+
+    # Free open socket `id` at once. Only for a socket the host has never
+    # seen: one with host state closes through `release`.
+    pub fn discard(self: @&SockTable, id: i64)
+        match self.open_at(id)
+            Some(_) => self.slots[id] = SockSlot.Free
+            None => pass
 
     # True while `id` waits for its host close to be posted or done.
     pub fn is_closing(self: @SockTable, id: i64) -> bool
@@ -429,5 +447,35 @@ impl SockTable
             Some(s) =>
                 var changed: GuestSock = s
                 changed.peer = Some(peer)
+                self.slots[id] = SockSlot.Open(changed)
+            None => pass
+
+    # The address `id` is bound to, or None.
+    pub fn local_of(self: @SockTable, id: i64) -> Option<Inet4>
+        match self.open_at(id)
+            Some(s) => s.local
+            None => None
+
+    # Bind `id` to `local`.
+    pub fn set_local(self: @&SockTable, id: i64, local: Inet4)
+        match self.open_at(id)
+            Some(s) =>
+                var changed: GuestSock = s
+                changed.local = Some(local)
+                self.slots[id] = SockSlot.Open(changed)
+            None => pass
+
+    # True when `id` is a listening stream.
+    pub fn is_listening(self: @SockTable, id: i64) -> bool
+        match self.open_at(id)
+            Some(s) => s.listening
+            None => false
+
+    # `id` listens: it accepts, and connects and sends nowhere.
+    pub fn set_listening(self: @&SockTable, id: i64)
+        match self.open_at(id)
+            Some(s) =>
+                var changed: GuestSock = s
+                changed.listening = true
                 self.slots[id] = SockSlot.Open(changed)
             None => pass

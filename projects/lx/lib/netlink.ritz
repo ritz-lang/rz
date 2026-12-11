@@ -12,13 +12,13 @@ import ritzlib.timer { now_millis }
 
 import driver_abi.link { NetAddr }
 import libnet.client {
-    BindResult, CloseResult, NetExchange, RecvResult, SendResult, TcpConnectOutcome,
-    TcpReadOutcome, TcpRequestOutcome, TcpWriteOutcome,
+    BindResult, CloseResult, NetExchange, RecvResult, SendResult, TcpAcceptOutcome,
+    TcpConnectOutcome, TcpListenOutcome, TcpReadOutcome, TcpRequestOutcome, TcpWriteOutcome,
 }
 import libnet.ring { AppBytes, app_ev_ring, app_req_ring }
 import libnet.session { ParkNotice, Session }
 import lib.netcall { Inet4, EBADF, errno_of }
-import lib.netsvc { Got, NetLink, ReadOnce, Step }
+import lib.netsvc { Got, Incoming, Listening, NetLink, ReadOnce, Step }
 
 const LEASE_POLL_MS: i32 = 50
 
@@ -41,6 +41,15 @@ fn lease() -> Option<NetAddr>
             None
         Err(_) => None
 
+# The lease's first DNS server, if netd holds a lease that names one.
+pub fn lease_dns_server() -> Option<[4]u8>
+    match lease()
+        Some(rec) =>
+            if rec.dns_count > 0
+                return Some(rec.dns[0])
+            None
+        None => None
+
 # True once netd holds a lease, waiting at most `wait_ms` for one.
 pub fn network_up(wait_ms: i64) -> bool
     let until: i64 = now_millis() + wait_ms
@@ -53,6 +62,12 @@ pub fn network_up(wait_ms: i64) -> bool
 
 fn socket_addr(addr: Inet4) -> SocketAddr
     SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(addr.ip)), addr.port)
+
+# `addr` as an IPv4 address and port; an IPv6 peer reads as 0.0.0.0.
+fn inet4_of(addr: SocketAddr) -> Inet4
+    match addr.ip()
+        IpAddr.V4(v) => Inet4 { ip: v.octets(), port: addr.port() }
+        IpAddr.V6(_) => Inet4 { ip: [0, 0, 0, 0], port: addr.port() }
 
 [[target_os = "harland"]]
 fn open_session() -> Option<Session>
@@ -102,12 +117,7 @@ impl NetLink for HarlandLink
         self.attached
 
     fn lease_dns(self: @HarlandLink) -> Option<[4]u8>
-        match lease()
-            Some(rec) =>
-                if rec.dns_count > 0
-                    return Some(rec.dns[0])
-                None
-            None => None
+        lease_dns_server()
 
     fn now_ms(self: @HarlandLink) -> i64
         now_millis()
@@ -147,8 +157,20 @@ impl NetLink for HarlandLink
     fn tcp_release(self: @&HarlandLink, handle: u32)
         self.exchange.tcp_release(handle)
 
-    fn udp_bind(self: @&HarlandLink) -> Step
-        match self.exchange.net_bind(0)
+    fn tcp_listen(self: @&HarlandLink, local: Inet4) -> Listening
+        match self.exchange.tcp_listen(socket_addr(local))
+            TcpListenOutcome.Bound(h, bound) => Listening.Bound(h, bound.port())
+            TcpListenOutcome.Pending => Listening.Later
+            TcpListenOutcome.Failed(e) => Listening.Failed(errno_of(e))
+
+    fn tcp_accept(self: @&HarlandLink, listener: u32) -> Incoming
+        match self.exchange.tcp_accept(listener)
+            TcpAcceptOutcome.Accepted(h, peer) => Incoming.Conn(h, inet4_of(peer))
+            TcpAcceptOutcome.Pending => Incoming.Nothing
+            TcpAcceptOutcome.Failed(e) => Incoming.Failed(errno_of(e))
+
+    fn udp_bind(self: @&HarlandLink, port: u16) -> Step
+        match self.exchange.net_bind(port)
             BindResult.Bound(h) => Step.Done(h as i64)
             BindResult.Pending => Step.Later
             BindResult.Err(code) => Step.Failed(code as i64)

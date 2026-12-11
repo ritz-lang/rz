@@ -4,11 +4,12 @@ import ritzlib.strview { StrView }
 
 import lib.netcall {
     Inet4, NetVerb, SockKind, StageHead, stage_load, stage_store,
-    EAGAIN, EISCONN, ENOTCONN, ETIMEDOUT, READY_HUP, READY_IN, STAGE_BYTES, STAGE_HEAD_BYTES,
+    EAGAIN, EINVAL, EISCONN, ENOTCONN, ETIMEDOUT, READY_HUP, READY_IN, STAGE_BYTES, STAGE_HEAD_BYTES,
     WAIT_NO_LIMIT,
 }
 import lib.netsvc {
-    Got, NetLink, NetService, ReadOnce, Step, WAIT_SLICE_MS, net_close, net_close_all, net_serve,
+    Got, Incoming, Listening, NetLink, NetService, ReadOnce, Step, WAIT_SLICE_MS, net_close,
+    net_close_all, net_serve,
 }
 
 const FAKE_CAP: i64 = 64
@@ -29,6 +30,10 @@ struct FakeLink
     dgram_from: Inet4
     sent_to: Inet4
     sent_len: i64
+    listened: Inet4                 # the address tcp_listen was asked for
+    incoming: Option<Inet4>         # a connection waiting for tcp_accept
+    accepts: i64
+    udp_port: u16                   # the port udp_bind was asked for
 
 impl NetLink for FakeLink
     fn attach(self: @&FakeLink, wait_ms: i64) -> bool
@@ -74,7 +79,21 @@ impl NetLink for FakeLink
     fn tcp_release(self: @&FakeLink, handle: u32)
         self.released += 1
 
-    fn udp_bind(self: @&FakeLink) -> Step
+    fn tcp_listen(self: @&FakeLink, local: Inet4) -> Listening
+        self.listened = local
+        let port: u16 = if local.port == 0 then 49152 else local.port
+        Listening.Bound(13, port)
+
+    fn tcp_accept(self: @&FakeLink, listener: u32) -> Incoming
+        self.accepts += 1
+        match self.incoming
+            Some(peer) =>
+                self.incoming = None
+                Incoming.Conn(21, peer)
+            None => Incoming.Nothing
+
+    fn udp_bind(self: @&FakeLink, port: u16) -> Step
+        self.udp_port = port
         Step.Done(9)
 
     fn udp_send(self: @&FakeLink, handle: u32, bytes: [u8], to: Inet4) -> Step
@@ -113,6 +132,10 @@ fn fake() -> FakeLink
         dgram_from: Inet4.any(),
         sent_to: Inet4.any(),
         sent_len: 0,
+        listened: Inet4.any(),
+        incoming: None,
+        accepts: 0,
+        udp_port: 0,
     }
 
 fn web() -> Inet4
@@ -135,6 +158,7 @@ fn serve(svc: @&NetService, link: @&FakeLink, stage: [u8], verb: NetVerb, id: i6
             head.data_len = 1
             stage[STAGE_HEAD_BYTES] = id as u8
         NetVerb.Connect | NetVerb.Send | NetVerb.Recv | NetVerb.Shutdown => pass
+        NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => pass
     assert stage_store(stage, head), "a stage holds a head"
     let result: i64 = net_serve(svc, link, stage)
     match stage_load(stage)
@@ -317,4 +341,90 @@ fn test_net_serve_wait_watches_every_listed_socket() -> i32
     assert net_serve(@&svc, @&link, staged) == 1, "one of the two"
     assert staged[STAGE_HEAD_BYTES + 2] == 0, "the stream has nothing"
     assert staged[STAGE_HEAD_BYTES + 3] == (READY_IN as u8), "the datagram socket has input"
+    0
+
+fn client() -> Inet4
+    Inet4 { ip: [10, 0, 2, 2], port: 40000 }
+
+[[test]]
+fn test_net_serve_listen_names_the_port_bound() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    let any_port: Inet4 = Inet4 { ip: [0, 0, 0, 0], port: 0 }
+    let h: StageHead = serve(@&svc, @&link, @stage, NetVerb.Listen, 3, SockKind.Stream, 0, any_port)
+    assert h.result == 0, "listening"
+    assert link.listened.eq(any_port), "on the address the guest bound"
+    assert h.addr.port == 49152, "the port netd picked"
+    let again: StageHead = serve(@&svc, @&link, @stage, NetVerb.Listen, 3, SockKind.Stream, 0, any_port)
+    assert again.result == EINVAL, "a listener listens once"
+    let connected: StageHead = serve(@&svc, @&link, @stage, NetVerb.Connect, 3, SockKind.Stream, 0, web())
+    assert connected.result == EISCONN, "a listener connects nowhere"
+    0
+
+[[test]]
+fn test_net_serve_accept_never_waits() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    let _l: StageHead = serve(@&svc, @&link, @stage, NetVerb.Listen, 3, SockKind.Stream, 0, Inet4.any())
+    let waits_before: i64 = link.waits
+    let none: StageHead = serve(@&svc, @&link, @stage, NetVerb.Accept, 3, SockKind.Stream, 4, Inet4.any())
+    assert none.result == EAGAIN, "no connection yet"
+    assert link.waits == waits_before, "the guest is never held for a connection"
+    let plain: StageHead = serve(@&svc, @&link, @stage, NetVerb.Accept, 1, SockKind.Stream, 4, Inet4.any())
+    assert plain.result == EINVAL, "only a listener accepts"
+    0
+
+[[test]]
+fn test_net_serve_accept_gives_the_new_socket_its_stream() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    let _l: StageHead = serve(@&svc, @&link, @stage, NetVerb.Listen, 3, SockKind.Stream, 0, Inet4.any())
+    link.incoming = Some(client())
+    let w: StageHead = serve(@&svc, @&link, @stage, NetVerb.Wait, 3, SockKind.Stream, WAIT_NO_LIMIT, Inet4.any())
+    assert w.result == 1, "the listener is ready"
+    assert stage[STAGE_HEAD_BYTES + 1] == (READY_IN as u8), "readable: a connection waits"
+    let a: StageHead = serve(@&svc, @&link, @stage, NetVerb.Accept, 3, SockKind.Stream, 4, Inet4.any())
+    assert a.result == 0, "accepted"
+    assert a.arg == 4, "the answer keeps the new socket's id"
+    assert a.addr.eq(client()), "from the client"
+    assert link.accepts == 1, "the connection the Wait found"
+    feed(@&link, "GET")
+    let r: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 4, SockKind.Stream, 10, Inet4.any())
+    assert r.result == 3, "the new socket reads the stream"
+    let busy: StageHead = serve(@&svc, @&link, @stage, NetVerb.Accept, 3, SockKind.Stream, 4, Inet4.any())
+    assert busy.result == EINVAL, "into a socket that has a stream"
+    0
+
+[[test]]
+fn test_net_close_of_a_listener_releases_what_it_held() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    let _l: StageHead = serve(@&svc, @&link, @stage, NetVerb.Listen, 3, SockKind.Stream, 0, Inet4.any())
+    link.incoming = Some(client())
+    let _w: StageHead = serve(@&svc, @&link, @stage, NetVerb.Wait, 3, SockKind.Stream, 0, Inet4.any())
+    net_close(@&svc, @&link, 3)
+    assert link.released == 2, "the listener and the connection nobody accepted"
+    0
+
+[[test]]
+fn test_net_serve_bind_binds_a_datagram_port() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    let here: Inet4 = Inet4 { ip: [0, 0, 0, 0], port: 5353 }
+    let b: StageHead = serve(@&svc, @&link, @stage, NetVerb.Bind, 2, SockKind.Dgram, 0, here)
+    assert b.result == 0, "bound"
+    assert link.udp_port == 5353, "on the port asked"
+    assert b.addr.eq(here), "the address bound"
+    link.dgram_len = 5
+    link.dgram_from = client()
+    let r: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 2, SockKind.Dgram, 64, Inet4.any())
+    assert r.result == 5, "a datagram before any send"
+    assert r.addr.eq(client()), "from its sender"
+    let again: StageHead = serve(@&svc, @&link, @stage, NetVerb.Bind, 2, SockKind.Dgram, 0, here)
+    assert again.result == EINVAL, "bound once"
     0

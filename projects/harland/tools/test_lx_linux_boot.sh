@@ -15,6 +15,12 @@
 # `linux tree /etc/apk` again: the root is not made again and the mirror
 # serves no package.
 #
+# Boot 3 (`-- stage=net`), the same disk again: `linux apk add git curl`
+# (the mirror serves them and what they need), then `curl` fetches a file
+# over HTTPS from tools/lx_net_fixture.py on the host's
+# 127.0.0.1:FIXTURE_PORT; then `nc -l` in the guest serves one connection,
+# which the fixture makes through QEMU's hostfwd of 127.0.0.1:SERVE_PORT.
+#
 # /home is the persistent subtree (the home-mount boot option) on a fresh
 # qcow2, the machine's second virtio-blk disk; the ESP is its first. The
 # NIC is a virtio-net behind the IOMMU, so the kernel hands it to /bin/netd,
@@ -52,6 +58,12 @@ export RZ_IMPL="${RZ_IMPL:-rz0}"
 # linuxinit's SET_REPOSITORY names this port, and its PACKAGE this package.
 MIRROR_PORT=18252
 PACKAGE=tree
+NET_PACKAGES="git curl"
+# linuxinit's HELLO_URL names FIXTURE_PORT; its SERVE listens on
+# GUEST_SERVE_PORT, which QEMU forwards from SERVE_PORT.
+FIXTURE_PORT=18253
+SERVE_PORT=18254
+GUEST_SERVE_PORT=8080
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -95,11 +107,17 @@ if [ -n "${KEEP_WORK:-}" ]; then
     LOGDIR="$KEEP_WORK"
 fi
 MIRROR_PID=""
+FIXTURE_PID=""
 stop_mirror() {
     if [ -n "$MIRROR_PID" ]; then
         kill "$MIRROR_PID" 2>/dev/null
         wait "$MIRROR_PID" 2>/dev/null
         MIRROR_PID=""
+    fi
+    if [ -n "$FIXTURE_PID" ]; then
+        kill "$FIXTURE_PID" 2>/dev/null
+        wait "$FIXTURE_PID" 2>/dev/null
+        FIXTURE_PID=""
     fi
 }
 cleanup() {
@@ -148,7 +166,7 @@ start_mirror() {
     local err="$WORK/mirror-$1.err"
     : > "$log"
     exec 4< <(exec python3 -I "$SCRIPT_DIR/alpine_mirror.py" serve --port "$MIRROR_PORT" \
-        --log "$log" --minirootfs "$ROOTFS" --lifetime "$((TIMEOUT + 60))" "$PACKAGE" 2>"$err")
+        --log "$log" --minirootfs "$ROOTFS" --lifetime "$((TIMEOUT + 60))" "$PACKAGE" $NET_PACKAGES 2>"$err")
     MIRROR_PID=$!
     local ready=""
     read -r -t 300 ready <&4
@@ -165,6 +183,28 @@ start_mirror() {
     exit 1
 }
 
+# start_fixture NAME: lx_net_fixture.py on FIXTURE_PORT, probing SERVE_PORT,
+# its requests logged to $LOGDIR/fixture-NAME.log. Returns once it listens.
+start_fixture() {
+    local log="$LOGDIR/fixture-$1.log"
+    local err="$WORK/fixture-$1.err"
+    : > "$log"
+    exec 5< <(exec python3 -I "$SCRIPT_DIR/lx_net_fixture.py" serve --port "$FIXTURE_PORT" \
+        --log "$log" --probe "$SERVE_PORT" --lifetime "$((TIMEOUT + 60))" 2>"$err")
+    FIXTURE_PID=$!
+    local ready=""
+    read -r -t 120 ready <&5
+    exec 5<&-
+    [ "$ready" = "ready" ] && return 0
+    wait "$FIXTURE_PID"
+    local frc=$?
+    FIXTURE_PID=""
+    cat "$err" >&2
+    [ "$frc" -eq "$EXIT_SETUP" ] && setup_error "the fixture's port $FIXTURE_PORT is taken, or openssl is missing"
+    echo "FAIL: the fixture did not start"
+    exit 1
+}
+
 # boot NAME STAGE: one boot of the ESP and the /home disk with linuxinit in
 # STAGE; its serial log is $LOGDIR/lx_linux_NAME.log.
 boot() {
@@ -173,6 +213,11 @@ boot() {
     : > "$log"
     printf 'home-mount -- stage=%s\n' "$stage" > "$ESP/harland/cmdline"
     start_mirror "$name"
+    local netdev="user,id=net0"
+    if [ "$stage" = net ]; then
+        start_fixture "$name"
+        netdev="$netdev,hostfwd=tcp:127.0.0.1:$SERVE_PORT-:$GUEST_SERVE_PORT"
+    fi
     echo "--- boot $name: linux from a terminal, stage=$stage (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
     timeout "$TIMEOUT" qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split \
         "${ACCEL_ARGS[@]}" -smp 2 -m 2G \
@@ -184,7 +229,7 @@ boot() {
         -drive "file=$HOME_DISK,format=qcow2,if=none,id=home" \
         -device "virtio-blk-pci,drive=home,disable-legacy=on" \
         -device "virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on" \
-        -netdev "user,id=net0"
+        -netdev "$netdev"
     local rc=$?
     stop_mirror
     if [ "$rc" -eq 124 ]; then
@@ -197,12 +242,14 @@ boot() {
 
 # check NAME STAGE: boot NAME's serial log and mirror log, against STAGE.
 check() {
-    python3 -I - "$LOGDIR/lx_linux_$1.log" "$LOGDIR/mirror-$1.log" "$2" "$PACKAGE" <<'PY'
+    python3 -I - "$LOGDIR/lx_linux_$1.log" "$LOGDIR/mirror-$1.log" "$2" "$PACKAGE" "$LOGDIR/fixture-$1.log" <<'PY'
+import os
 import sys
 log = open(sys.argv[1], "rb").read()
 served = open(sys.argv[2], "rb").read()
 stage = sys.argv[3]
 package = sys.argv[4].encode()
+fixture = open(sys.argv[5], "rb").read() if os.path.exists(sys.argv[5]) else b""
 fail = False
 
 
@@ -241,6 +288,25 @@ if stage == "install":
         bad("the mirror served no index")
     if fetched not in served:
         bad("the mirror served no " + package.decode())
+elif stage == "net":
+    marks = [
+        b"linuxinit: start",
+        b"linuxinit: net tools ok",
+        b"lx-https-ok",
+        b"linuxinit: curl ok",
+        b"served-done",
+        b"linuxinit: served ok",
+        b"linuxinit: done",
+        b"[exit] init exited with code 0",
+    ]
+    for want in (b"GET /alpine/main/x86_64/git-", b"GET /alpine/main/x86_64/libcurl-",
+                 b"GET /alpine/main/x86_64/curl-"):
+        if want not in served:
+            bad("the mirror served no " + want.decode().rsplit("/", 1)[1].rstrip("-"))
+    if b"GET /hello.txt 200" not in fixture:
+        bad("curl fetched nothing from the fixture")
+    if b"probe lx-served" not in fixture:
+        bad("the fixture never read the guest's server")
 else:
     marks = [
         b"[OK] Persistent storage (goliath image: boot 2",
@@ -269,6 +335,10 @@ PY
         tail -n 200 "$LOGDIR/lx_linux_$1.log" || true
         echo "----- mirror ($1) -----"
         cat "$LOGDIR/mirror-$1.log" || true
+        if [ -f "$LOGDIR/fixture-$1.log" ]; then
+            echo "----- fixture ($1) -----"
+            cat "$LOGDIR/fixture-$1.log"
+        fi
     fi
     return "$status"
 }
@@ -279,4 +349,7 @@ echo "PASS (install): linux uname, a note in ~ read natively, ash with Ctrl-C, a
 boot reboot persisted || exit 1
 check reboot persisted || exit 1
 echo "PASS (reboot): $PACKAGE ran from the persisted /home and was not fetched again"
+boot net net || exit 1
+check net net || exit 1
+echo "PASS (net): apk add $NET_PACKAGES, curl over HTTPS, nc -l served the host"
 exit 0

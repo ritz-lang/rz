@@ -9,6 +9,10 @@
 #     `apk add` of a package from the test's mirror, which then runs.
 #   stage=persisted a reboot of the same /home: the package installed by
 #     the install stage runs without being fetched again.
+#   stage=net the same /home again: apk adds git and curl (fourteen
+#     packages) from the mirror; curl fetches a file over HTTPS from
+#     tools/lx_net_fixture.py; then `nc -l` serves one connection, which
+#     the fixture makes through QEMU's hostfwd.
 #
 # Every transcript is copied to the serial line.
 
@@ -45,10 +49,16 @@ const INSTALLING: StrView = "Installing tree"
 const APK_DONE: StrView = "OK: "
 # The summary `tree /etc/apk` prints last: `3 directories, 6 files`.
 const PACKAGE_RAN: StrView = " directories, "
+# tools/lx_net_fixture.py, on the host's 127.0.0.1:18253, and what it serves.
+const HELLO_URL: StrView = "https://10.0.2.2:18253/hello.txt"
+const HELLO_TEXT: StrView = "lx-https-ok"
+# The guest's server: QEMU forwards the fixture's probe to this port.
+const SERVE: StrView = "echo lx-served > /tmp/msg; nc -l -p 8080 < /tmp/msg; echo served-done"
 
 enum Stage
     Install
     Persisted
+    Net
 
 impl Stage
     # The stage `name` names, if any.
@@ -57,6 +67,8 @@ impl Stage
             return Some(Stage.Install)
         if name.eq("persisted")
             return Some(Stage.Persisted)
+        if name.eq("net")
+            return Some(Stage.Net)
         None
 
 enum StageError
@@ -260,6 +272,36 @@ fn after_reboot() -> Result<(), InitError>
     eprint("\nlinuxinit: pkg persisted\n")
     Ok(())
 
+# apk adds curl and git: fourteen packages over the guest's sockets.
+fn install_net_tools() -> Result<(), InitError>
+    var seen: Transcript = Transcript.new()
+    var add: [6]StrView = ["linux", "apk", "add", "--no-progress", "git", "curl"]
+    if not exited_with(one_shot(@add, APK_DONE, FIRST_POLLS, @&seen), 0)
+        return Err(InitError.Step("apk add git curl"))
+    eprint("\nlinuxinit: net tools ok\n")
+    Ok(())
+
+fn curl_https() -> Result<(), InitError>
+    var seen: Transcript = Transcript.new()
+    var words: [4]StrView = ["linux", "curl", "-sk", HELLO_URL]
+    if not exited_with(one_shot(@words, HELLO_TEXT, FIRST_POLLS, @&seen), 0)
+        return Err(InitError.Step("curl over HTTPS"))
+    eprint("\nlinuxinit: curl ok\n")
+    Ok(())
+
+fn serve_one() -> Result<(), InitError>
+    var seen: Transcript = Transcript.new()
+    var words: [4]StrView = ["linux", "sh", "-c", SERVE]
+    if not exited_with(one_shot(@words, "served-done", FIRST_POLLS, @&seen), 0)
+        return Err(InitError.Step("nc -l served nobody"))
+    eprint("\nlinuxinit: served ok\n")
+    Ok(())
+
+fn net_boot() -> Result<(), InitError>
+    install_net_tools()?
+    curl_https()?
+    serve_one()
+
 pub fn main() -> i32
     eprint("linuxinit: start\n")
     let stage: Stage = match boot_stage()
@@ -274,6 +316,7 @@ pub fn main() -> i32
     let finished: Result<(), InitError> = match stage
         Install => first_boot()
         Persisted => after_reboot()
+        Net => net_boot()
     match finished
         Ok(_) => pass
         Err(e) =>

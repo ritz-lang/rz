@@ -105,6 +105,8 @@ struct HandleQueue
     closing: bool                    # net_close is waiting on this handle
     peer: AppAddr                    # stream: the remote address; listener: the bound one
     peer_port: u16                   # stream: the remote port; listener: the bound port
+    accept_id: u32                   # listener: its parked APP_ACCEPT's id (0: none)
+    accepted: Option<AcceptEvent>    # listener: that accept's answer, until tcp_accept takes it
 
 # A decoded reply-producing event (EV_BOUND, EV_PING_REPLY, EV_CLOSED or
 # EV_ERROR), copied out of the event ring once drain() matches it to the
@@ -118,6 +120,15 @@ struct ReplyEvent
     port: u16
     length: u32
     bytes: AppBytes
+
+# A parked accept's answer: EV_ACCEPTED (the stream and its peer) or
+# EV_ERROR (the status).
+struct AcceptEvent
+    kind: u16
+    handle: u32
+    status: i16
+    addr: AppAddr
+    port: u16
 
 # The exchange's wire address of `d` (a request or event descriptor).
 fn desc_addr(d: AppDesc) -> AppAddr
@@ -278,6 +289,8 @@ impl NetExchange
         self.handles[idx].half_closed = false
         self.handles[idx].closing = false
         self.handles[idx].peer_port = 0
+        self.handles[idx].accept_id = 0
+        self.handles[idx].accepted = None
 
     # Take a free slot for `handle` as an endpoint of `kind`, recording the
     # peer (or bound address) it came with. None when all MAX_ENDPOINTS
@@ -474,11 +487,30 @@ impl NetExchange
             Some(_) => pass
             None => pass
 
+    # The answer to a listener's parked APP_ACCEPT, kept on the listener.
+    # False when `d` answers no parked accept.
+    fn route_accept(self: @&NetExchange, d: AppDesc) -> bool
+        if d.id == 0 or (d.kind != EV_ACCEPTED and d.kind != EV_ERROR)
+            return false
+        for i in 0..MAX_ENDPOINTS as u64
+            if self.handles[i].kind == EP_LISTENER and self.handles[i].accept_id == d.id
+                if d.kind == EV_ACCEPTED
+                    self.claim_stream(d)
+                self.handles[i].accept_id = 0
+                self.handles[i].accepted = Some(AcceptEvent {
+                    kind: d.kind, handle: d.handle, status: d.status, addr: desc_addr(d),
+                    port: d.port,
+                })
+                return true
+        false
+
     # One validated event: queue its payload or record its stream signal,
     # and cache it when it is the reply the one outstanding call waits for.
     fn route_event(self: @&NetExchange, d: AppDesc, bytes: @AppBytes, len: u32)
         if d.kind == EV_DATAGRAM
             self.route_datagram(d, bytes, len)
+            return
+        if self.route_accept(d)
             return
         if self.outstanding_id != 0 and d.id == self.outstanding_id
             match self.pending_reply
@@ -794,43 +826,51 @@ impl NetExchange
 
     # `APP_ACCEPT` on a listener. Accepted(handle, peer) once a connection
     # completed; the new stream's peer is the event's address and port.
+    # netd holds an accept until a connection completes, so it is not the
+    # exchange's one outstanding reply: it is parked on the listener, asked
+    # once, and other calls go on while it waits.
     pub fn tcp_accept(self: @&NetExchange, listener: u32) -> TcpAcceptOutcome
-        match self.find_handle(listener)
+        let idx: u64 = match self.find_handle(listener)
             None => return TcpAcceptOutcome.Failed(NetError.Io)
-            Some(idx) =>
-                if self.handles[idx as u64].kind != EP_LISTENER
-                    return TcpAcceptOutcome.Failed(NetError.Io)
-        if self.peer_closed
+            Some(i) => i as u64
+        if self.handles[idx].kind != EP_LISTENER
             return TcpAcceptOutcome.Failed(NetError.Io)
-        if self.outstanding_id == 0
+        match self.handles[idx].accepted
+            Some(_) => pass
+            None =>
+                match self.park_accept(idx, listener)
+                    Some(early) => return early
+                    None => pass
+        let ev: AcceptEvent = match self.handles[idx].accepted
+            Some(e) => e
+            None => return TcpAcceptOutcome.Pending
+        self.handles[idx].accepted = None
+        if ev.kind == EV_ACCEPTED
+            match self.find_handle(ev.handle)
+                None => return TcpAcceptOutcome.Failed(NetError.Io)
+                Some(_) => return TcpAcceptOutcome.Accepted(ev.handle, socket_of(ev.addr, ev.port))
+        TcpAcceptOutcome.Failed(net_error(ev.status as i32))
+
+    # Ask once for listener slot `idx`'s next connection, then take what
+    # events have come. Some(outcome) when the call ends here.
+    fn park_accept(self: @&NetExchange, idx: u64, listener: u32) -> Option<TcpAcceptOutcome>
+        if self.peer_closed
+            return Some(TcpAcceptOutcome.Failed(NetError.Io))
+        if self.handles[idx].accept_id == 0
             let id = self.alloc_id()
             let empty: [0]u8 = []
             let none = app_addr_none()
             match self.req.publish(APP_ACCEPT, id, listener, 0, 0, none, @empty)
                 AppPublish.Done =>
                     self.published += 1
-                AppPublish.Full => return TcpAcceptOutcome.Pending
-                AppPublish.BadLength => return TcpAcceptOutcome.Failed(NetError.Io)
+                AppPublish.Full => return Some(TcpAcceptOutcome.Pending)
+                AppPublish.BadLength => return Some(TcpAcceptOutcome.Failed(NetError.Io))
                 AppPublish.Close(_) =>
                     self.peer_closed = true
-                    return TcpAcceptOutcome.Failed(NetError.Io)
-            self.outstanding_id = id
-        if not self.drain()
-            return TcpAcceptOutcome.Pending
-        let ev = match self.pending_reply
-            Some(e) => e
-            None => return TcpAcceptOutcome.Pending
-        self.pending_reply = None
-        self.outstanding_id = 0
-        if ev.kind == EV_ACCEPTED
-            match self.find_handle(ev.handle)
-                None => return TcpAcceptOutcome.Failed(NetError.Io)
-                Some(_) =>
-                    let peer = socket_of(ev.addr, ev.port)
-                    return TcpAcceptOutcome.Accepted(ev.handle, peer)
-        if ev.kind == EV_ERROR
-            return TcpAcceptOutcome.Failed(net_error(ev.status as i32))
-        TcpAcceptOutcome.Failed(NetError.Io)
+                    return Some(TcpAcceptOutcome.Failed(NetError.Io))
+            self.handles[idx].accept_id = id
+        let _replied: bool = self.drain()
+        None
 
     # Copy queued stream bytes for handle slot `hidx` into `buf` starting
     # at `from`. Returns how far the buffer is filled.

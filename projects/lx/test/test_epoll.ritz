@@ -1,0 +1,127 @@
+# The guest's epoll instances.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.epoll {
+    EpollError, EpollTable, Watch, EPOLL_CAP, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD,
+    EPOLL_EVENT_BYTES, EPOLL_WATCH, EPOLLIN, EPOLLONESHOT, EPOLLOUT,
+}
+
+[[test_helper]]
+fn created(table: @&EpollTable) -> i64
+    match table.create()
+        Ok(id) => id
+        Err(_) =>
+            assert false, "a free instance"
+            -1
+
+fn watch(fd: i64, events: u32) -> Watch
+    Watch { fd: fd, events: events, data: (fd as u64) * 100 }
+
+[[test_helper]]
+fn ok(r: Result<(), EpollError>)
+    match r
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the call succeeds"
+
+# The errno a refused call gives.
+fn refusal(r: Result<(), EpollError>) -> i64
+    match r
+        Ok(_) => 0
+        Err(e) => e.errno()
+
+[[test]]
+fn test_epoll_control_adds_modifies_and_deletes() -> i32
+    var table: EpollTable = EpollTable.new()
+    let ep: i64 = created(@&table)
+    ok(table.control(ep, EPOLL_CTL_ADD, watch(4, EPOLLIN)))
+    assert refusal(table.control(ep, EPOLL_CTL_ADD, watch(4, EPOLLOUT))) == -17, "EEXIST"
+    ok(table.control(ep, EPOLL_CTL_MOD, watch(4, EPOLLOUT)))
+    match table.watch_at(ep, 0)
+        Some(w) =>
+            assert w.fd == 4, "the descriptor"
+            assert w.poll_events() == EPOLLOUT, "modified"
+            assert w.data == 400, "the caller's data"
+        None =>
+            assert false, "watched"
+    ok(table.control(ep, EPOLL_CTL_DEL, watch(4, 0)))
+    assert table.watch_at(ep, 0).is_none(), "deleted"
+    assert refusal(table.control(ep, EPOLL_CTL_DEL, watch(4, 0))) == -2, "ENOENT"
+    assert refusal(table.control(ep, EPOLL_CTL_MOD, watch(5, EPOLLIN))) == -2, "ENOENT"
+    assert refusal(table.control(ep, 9, watch(5, EPOLLIN))) == -22, "EINVAL"
+    0
+
+[[test]]
+fn test_epoll_refuses_past_its_caps() -> i32
+    var table: EpollTable = EpollTable.new()
+    let ep: i64 = created(@&table)
+    for fd in 0..EPOLL_WATCH
+        ok(table.control(ep, EPOLL_CTL_ADD, watch(fd, EPOLLIN)))
+    assert refusal(table.control(ep, EPOLL_CTL_ADD, watch(EPOLL_WATCH, EPOLLIN))) == -28, "ENOSPC"
+    for _ in 1..EPOLL_CAP
+        let _more: i64 = created(@&table)
+    match table.create()
+        Ok(_) =>
+            assert false, "every instance is open"
+        Err(e) =>
+            assert e.errno() == -24, "EMFILE"
+    0
+
+[[test]]
+fn test_epoll_instance_goes_with_its_last_reference() -> i32
+    var table: EpollTable = EpollTable.new()
+    let ep: i64 = created(@&table)
+    ok(table.control(ep, EPOLL_CTL_ADD, watch(3, EPOLLIN)))
+    table.hold(ep)
+    table.release(ep)
+    assert table.watch_at(ep, 0).is_some(), "a dup still names it"
+    table.release(ep)
+    assert table.watch_at(ep, 0).is_none(), "gone with the last"
+    let again: i64 = created(@&table)
+    assert again == ep, "the id is free again"
+    assert table.watch_at(again, 0).is_none(), "and starts empty"
+    0
+
+[[test]]
+fn test_epoll_one_shot_asks_for_nothing_once_reported() -> i32
+    var table: EpollTable = EpollTable.new()
+    let ep: i64 = created(@&table)
+    ok(table.control(ep, EPOLL_CTL_ADD, watch(3, EPOLLIN | EPOLLONESHOT)))
+    ok(table.control(ep, EPOLL_CTL_ADD, watch(4, EPOLLIN)))
+    table.reported(ep, 3)
+    table.reported(ep, 4)
+    match table.watch_at(ep, 0)
+        Some(w) =>
+            assert w.poll_events() == 0, "disarmed"
+        None =>
+            assert false, "still watched"
+    match table.watch_at(ep, 1)
+        Some(w) =>
+            assert w.poll_events() == EPOLLIN, "a plain watch stays armed"
+        None =>
+            assert false, "still watched"
+    0
+
+[[test]]
+fn test_epoll_forgets_a_closed_descriptor() -> i32
+    var table: EpollTable = EpollTable.new()
+    let a: i64 = created(@&table)
+    let b: i64 = created(@&table)
+    ok(table.control(a, EPOLL_CTL_ADD, watch(6, EPOLLIN)))
+    ok(table.control(b, EPOLL_CTL_ADD, watch(6, EPOLLIN)))
+    table.forget(6)
+    assert table.watch_at(a, 0).is_none() and table.watch_at(b, 0).is_none(), "no instance watches it"
+    0
+
+[[test]]
+fn test_epoll_event_is_packed_little_endian() -> i32
+    var out: [12]u8 = [0; 12]
+    let w: Watch = Watch { fd: 3, events: EPOLLIN, data: 0x0102030405060708 }
+    assert w.write_event(EPOLLIN, @out), "fits"
+    assert out[0] == 1 and out[1] == 0, "events first"
+    assert out[4] == 8 and out[11] == 1, "then the data, unaligned"
+    var short: [11]u8 = [0; 11]
+    assert not w.write_event(EPOLLIN, @short), "too short"
+    assert EPOLL_EVENT_BYTES == 12, "the x86-64 layout"
+    0

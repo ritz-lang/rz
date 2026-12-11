@@ -18,7 +18,7 @@ import net_abi.app {
     EV_STREAM, EV_BOUND, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, EV_ERROR,
 }
 import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, APP_COPY_MAX, app_req_ring, app_ev_ring }
-import libnet.client { NetExchange }
+import libnet.client { NetExchange, TcpAcceptOutcome, TcpConnectOutcome, TcpListenOutcome }
 import libnet.error { NetError, ERRNO_REFUSED, ERRNO_RESET, ERRNO_TIMEDOUT, ERRNO_UNREACHABLE }
 import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr, Ipv6Addr }
 import libnet.tcp { TcpStream, TcpListener, Keepalive, KeepaliveTuning }
@@ -868,6 +868,82 @@ fn test_accept_keeps_bytes_that_follow_the_accept() -> i32
             return 1
     var buf: [64]u8
     assert read_now(@stream, @buf) == request.len, "the request was queued, not dropped"
+    0
+
+# netd holds an APP_ACCEPT until a connection completes, so a parked accept
+# must not hold the exchange's one reply: a connect made meanwhile goes out
+# and is answered, and the accept is answered after it.
+[[test]]
+fn test_a_parked_accept_leaves_the_exchange_free() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let empty: [0]u8 = []
+    g_exchange.tcp_listen(sa(0, 0, 0, 0, 82))
+    take_req(@&req)
+    assert svc_publish(@&svc, EV_BOUND, 1, 3, 82, 0, no_addr(), @empty), "bound"
+    match g_exchange.tcp_listen(sa(0, 0, 0, 0, 82))
+        TcpListenOutcome.Bound(h, _) =>
+            assert h == 3, "the listener"
+        _ =>
+            assert false, "the listen is answered"
+    match g_exchange.tcp_accept(3)
+        TcpAcceptOutcome.Pending => pass
+        _ =>
+            assert false, "no connection yet"
+    let a = take_req(@&req)
+    assert a.kind == APP_ACCEPT, "the accept went out"
+    match g_exchange.tcp_accept(3)
+        TcpAcceptOutcome.Pending => pass
+        _ =>
+            assert false, "still no connection"
+    assert take_req(@&req).kind == 0, "the parked accept is asked once"
+
+    match g_exchange.tcp_connect(sa(10, 0, 2, 2, 443))
+        TcpConnectOutcome.Pending => pass
+        _ =>
+            assert false, "the connect waits for its handshake"
+    let c = take_req(@&req)
+    assert c.kind == APP_CONNECT, "the connect went out while the accept waits"
+    assert svc_publish(@&svc, EV_CONNECTED, c.id, 11, 443, 0, no_addr(), @empty), "connected"
+    match g_exchange.tcp_connect(sa(10, 0, 2, 2, 443))
+        TcpConnectOutcome.Connected(h) =>
+            assert h == 11, "the connect's own stream"
+        _ =>
+            assert false, "the connect is answered"
+
+    let peer = app_addr_v4(addr(10, 0, 2, 2))
+    assert svc_publish(@&svc, EV_ACCEPTED, a.id, 9, 5555, 0, peer, @empty), "accepted"
+    match g_exchange.tcp_accept(3)
+        TcpAcceptOutcome.Accepted(h, from) =>
+            assert h == 9, "the accepted stream"
+            assert from.port() == 5555, "its peer"
+        _ =>
+            assert false, "the accept is answered"
+    0
+
+# A failed parked accept fails the next accept on its listener.
+[[test]]
+fn test_a_parked_accept_reports_its_error() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let empty: [0]u8 = []
+    g_exchange.tcp_listen(sa(0, 0, 0, 0, 83))
+    take_req(@&req)
+    assert svc_publish(@&svc, EV_BOUND, 1, 3, 83, 0, no_addr(), @empty), "bound"
+    g_exchange.tcp_listen(sa(0, 0, 0, 0, 83))
+    g_exchange.tcp_accept(3)
+    let a = take_req(@&req)
+    assert svc_publish(@&svc, EV_ERROR, a.id, 0, 0, ERRNO_RESET as i16, no_addr(), @empty), "failed"
+    match g_exchange.tcp_accept(3)
+        TcpAcceptOutcome.Failed(e) =>
+            match e
+                NetError.Reset => pass
+                _ =>
+                    assert false, "the service's reason"
+        _ =>
+            assert false, "the accept fails"
     0
 
 # More stream events than the handle queue, already on the ring when
