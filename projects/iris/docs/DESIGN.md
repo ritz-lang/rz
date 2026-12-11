@@ -419,105 +419,72 @@ way an app would write one. Nothing in the set is privileged.
 
 ## 9. Worked example: the launcher
 
-This is the whole UI of the ALT+` launcher in the proposed API: what
-`panel_rect`, `launcher_paint`, `click`, `move_selection` and the field
-editing in `type_key` (about 200 lines) become. Ranking and the registry
-(`launcher/rank.ritz`, `registry.ritz`) don't change. The launch still goes
-to prism-session through `LaunchHost`, now as an `Effect`.
+This is the ALT+` launcher as built in I4: `prism/src/wm/launcher.ritz`, 179
+lines against the 336 it replaces, of which `view` and `update` below are the
+whole UI. The geometry, painting, hit testing and field editing it used to
+carry are gone; ranking and the registry (`launcher/`) don't change, and a
+launch is an `Effect.Request("launch", command)` the session answers.
 
 ```ritz
-# The launcher: a resident floating panel that runs a command by name.
-import ritzlib.gvec { Vec }
-import ritzlib.string { String }
-import ritzlib.strview { StrView }
-
-import iris.ui { App, Effect, Node, column, row, spacer, text, text_field, list, option }
-import iris.ui { Align, Fr, Key, Role, Space, Surface, Tone, Truncate }
-import launcher.rank { rank }
-import launcher.registry { Registry }
-import wm.launch { LaunchItem, LaunchRequest }
-
-const PANEL_WIDTH: f32 = 560.0
-const VISIBLE_ROWS: i64 = 8
-const HINT: StrView = "type a command"
-
-# The launcher's whole state: the field, the ranked hits, the active row.
-pub struct Launcher
-    registry: Registry
-    query: String
-    hits: Vec<LaunchItem>
-    active: i64
-
-pub enum Msg
-    QueryChanged(String)
-    Activate(i64)           # the list's active row moved here
-    Pick(i64)               # a row was clicked or Entered
-    Dismiss
-
-fn on_query(text: String) -> Msg
-    Msg.QueryChanged(text)
-
-fn on_active(index: i64) -> Msg
-    Msg.Activate(index)
-
-# Escape anywhere in the panel dismisses it.
-fn panel_keys(key: Key) -> Option<Msg>
-    match key
-        Key.Escape => Some(Msg.Dismiss)
-        _ => None
-
 impl App<Msg> for Launcher
-    # The panel: a card a quarter of the way down, a field over the hits.
+    # A card a quarter of the way down: the field over the hits.
     fn view(self: @Launcher) -> Node<Msg>
-        column().align(Align.Center).modal().on_outside(Msg.Dismiss)
-            spacer(Fr(1.0))
-            column()
-                .width(Px(PANEL_WIDTH))
+        let shown: Window = rows_around(self.hits.len(), self.active, VISIBLE_ROWS)
+        column<Msg>().align(Align.Center)
+            spacer<Msg>(1.0)
+            column<Msg>()
+                .width(Length.Px(PANEL_WIDTH))
                 .surface(Surface.Overlay)
                 .pad(Space.M)
                 .gap(Space.S)
                 .on_key(panel_keys)
-                .focus_scope()
-                text_field(@self.query, on_query)
+                .on_outside(Msg.Dismiss)
+                text_field<Msg>(self.query.as_view(), on_query)
                     .placeholder(HINT)
+                    .max_len(MAX_QUERY)
                     .autofocus()
                     .label("Run")
-                hit_list(@self.hits, self.active)
-            spacer(Fr(3.0))
+                for i in shown.first..(shown.first + shown.count)
+                    hit_row(@self.hits[i], i, i == self.active)
+            spacer<Msg>(3.0)
 
     fn update(self: @&Launcher, msg: Msg) -> Effect
         match msg
-            QueryChanged(q) =>
-                self.query = q
-                self.hits = rank(@self.registry, self.query.as_view())
-                self.active = 0
-                Effect.None
-            Activate(i) =>
-                self.active = i
-                Effect.None
-            Pick(i) =>
-                let item: @LaunchItem = self.hits.get(i)
-                Effect.Request(LaunchRequest.new(item.command()))
-            Dismiss =>
-                Effect.Close
+            Open => ...
+            QueryChanged(text) => ...
+            Move(by) => ...
+            Run => self.launch(self.active)
+            Choose(i) => self.launch(i)
+            Dismiss => Effect.Close
 
-# The ranked hits, at most VISIBLE_ROWS tall, scrolled to the active row.
-fn hit_list(hits: @Vec<LaunchItem>, active: i64) -> Node<Msg>
-    list(active, on_active)
-        .max_rows(VISIBLE_ROWS)
-        .on_choose(Msg.Pick(active))
-        for i in 0..hits.len()
-            hit_row(hits.get(i), i)
-
-# One hit: its name, and the command line it runs, dimmed.
-fn hit_row(hit: @LaunchItem, index: i64) -> Node<Msg>
-    option()
-        .key(index)
-        .on_click(Msg.Pick(index))
-        row().gap(Space.M).align(Align.Center)
-            text(hit.label()).grow(1.0)
-            text(hit.command()).tone(Tone.Muted).truncate(Truncate.Middle)
+fn hit_row(hit: @LaunchItem, index: i64, active: bool) -> Node<Msg>
+    row<Msg>()
+        .key(index).role(Role.Choice).label(hit.label())
+        .gap(Space.M).pad(Space.S)
+        .selected(active)
+        .on_click(Msg.Choose(index))
+        text<Msg>(hit.label()).grow(1.0)
+        text<Msg>(hit.command()).tone(Tone.Muted)
 ```
+
+What changed in the API against the sketch this section first held, because
+the launcher needed it to be shorter and clearer:
+
+- No `list`/`option` widgets. A row is a `row()` with `.selected(bool)` and
+  `.on_click`, as §4.4 shows, and `rows_around` (`iris.ui.window`) picks the
+  visible window of a long list. A list widget returns when a second consumer
+  needs scrolling that this does not give.
+- Up, Down and Enter are `Move(+-1)` and `Run` from one `on_key` on the card
+  (the §4.1 shape), not a `list` that takes them while focus stays elsewhere.
+- `text_field(value, edited)` is real: typing and Backspace send the text the
+  field would hold, `.max_len` bounds it, `.placeholder` shows when empty.
+- `.on_outside(msg)` replaces `.modal()`: a press outside the node's box.
+- `Panel<A, M>` (`prism/src/wm/iris_panel.ritz`) runs an app on the session's
+  own frame: it maps session keys to Iris keys and blends the painted card
+  over the workspace. The greeter and chooser (I5) reuse it.
+- Imported names share one namespace across projects, so Iris's `Axis` is
+  `LayoutAxis` and `rasterize` is `paint_into` (both clashed with angelo's and
+  prism's in one build).
 
 What you no longer write:
 
@@ -538,12 +505,11 @@ How it is tested:
 ```ritz
 [[test]]
 fn test_launcher_down_then_enter_launches_the_second_hit() -> i32
-    var ui: TestUi<Launcher, Msg> = TestUi.new(launcher_with(["terminal", "doom"]))
+    var ui: TestUi<Launcher, Msg> = opened()
     ui.type_text("t")
     ui.press(Key.Down)
     let effect: Effect = ui.press(Key.Enter)
-    assert ui.focused_role() == Role.TextField, "focus stays in the field"
-    assert effect.requests_launch_of("doom"), "the second hit runs"
+    assert effect.requests("launch", ui.app().command_of(1)), "the second hit runs"
     0
 ```
 

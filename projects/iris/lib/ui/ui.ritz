@@ -20,22 +20,24 @@ import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
 
 import imaging.image { Image }
 import iris.core.diff { reconcile }
-import iris.core.geom { Insets, Rect, Size }
+import iris.core.geom { Insets, Rect, Size, larger, smaller }
 import iris.core.layout { Measure, layout }
 import iris.core.paint { Damage, PaintKey, PaintList, PaintOp }
 import iris.core.pixels { PixelBuffer, PixelRect }
-import iris.core.raster { GlyphMask, GlyphSource, rasterize }
+import iris.core.raster { GlyphMask, GlyphSource, paint_into }
 import iris.core.style { Style }
 import iris.core.theme { Radius, Surface, Theme, Tone, TypeRole }
 import iris.core.tree { LayoutTree, NodeId, layout_tree_new }
 import iris.ui.key { Key }
-import iris.ui.node { KeyHandler, Node, Role, Widget }
+import iris.ui.node { EditHandler, KeyHandler, Node, Role, Widget }
 
 # A line box is this many times its type size tall.
 const LINE_HEIGHT: f32 = 1.25
 const ROOT_ID: u64 = 0xcbf29ce484222325
 const ID_PRIME: u64 = 0x100000001b3
 const BUTTON_KIND: u64 = 6
+const FIELD_KIND: u64 = 7
+const CARET: StrView = "|"
 
 # A node of the frame on show. It names the same node only until the next
 # `show`; find it again after one.
@@ -63,6 +65,11 @@ struct Element<M>
     rounded: bool
     click: Option<i64>          # its slot in `Ui.messages`
     on_key: Option<i64>         # its slot in `Ui.handlers`
+    edit: Option<i64>           # its slot in `Ui.editors`
+    outside: Option<i64>        # its slot in `Ui.messages`
+    limit: Option<i64>          # the most bytes a field takes
+    hint: String                # what an empty field shows
+    ink: f32                    # how wide its text draws, logical pixels
     focusable: bool
     autofocus: bool
 
@@ -84,6 +91,7 @@ pub struct Ui<M, G>
     elements: Vec<Element<M>>
     messages: Vec<Option<M>>    # each clickable element's message, until sent
     handlers: Vec<KeyHandler<M>>    # each `on_key` element's handler
+    editors: Vec<EditHandler<M>>    # each text field's handler
     tree: LayoutTree
     root: Option<NodeId>        # None before the first frame
     focus: Option<u64>
@@ -104,6 +112,7 @@ impl<M, G: GlyphSource> Ui<M, G>
             elements: vec_new<Element<M>>(),
             messages: vec_new<Option<M>>(),
             handlers: vec_new<KeyHandler<M>>(),
+            editors: vec_new<EditHandler<M>>(),
             tree: layout_tree_new(),
             root: None,
             focus: None,
@@ -127,6 +136,7 @@ impl<M, G: GlyphSource> Ui<M, G>
         self.elements.clear()
         self.messages.clear()
         self.handlers.clear()
+        self.editors.clear()
         var next: LayoutTree = layout_tree_new()
         var sizes: LeafSizes = LeafSizes { sizes: vec_new<Size>() }
         let next_root: NodeId = self.lower(@&next, @&sizes, view, None, ROOT_ID, 0)
@@ -160,7 +170,7 @@ impl<M, G: GlyphSource> Ui<M, G>
     # pixels as the last render left them, and returns that damage: what a
     # commit tells the compositor.
     pub fn render(self: @&Ui<M, G>, images: [Image], out: @&PixelBuffer) -> Damage
-        rasterize(@self.paint, @self.theme, images, @&self.glyphs, @self.pending, out)
+        paint_into(@self.paint, @self.theme, images, @&self.glyphs, @self.pending, out)
         var done: Damage = Damage.none()
         for k in 0..self.pending.len()
             done.add(self.pending.get(k))
@@ -182,16 +192,19 @@ impl<M, G: GlyphSource> Ui<M, G>
         self.repaint()
 
     # A release at (`x`, `y`): a click when it is over the node the press
-    # was, whose message it returns. A frame hands each message out once.
+    # was, whose message it returns; else the `on_outside` message of the
+    # first node the point is outside of. A frame hands each message out once.
     pub fn pointer_up(self: @&Ui<M, G>, x: f32, y: f32) -> Option<M>
         let was: Option<u64> = self.pressed
         self.pressed = None
         self.repaint()
-        let i: i64 = self.hit(x, y)?
-        let pressed: u64 = was?
-        if pressed != self.elements[i].id
-            return None
-        self.take_message(i)
+        match self.hit(x, y)
+            Some(i) =>
+                let pressed: u64 = was?
+                if pressed != self.elements[i].id
+                    return None
+                self.take_slot(self.elements[i].click?)
+            None => self.outside(x, y)
 
     # The top-most clickable node at (`x`, `y`), or None.
     pub fn hit_test(self: @Ui<M, G>, x: f32, y: f32) -> Option<UiNode>
@@ -200,8 +213,9 @@ impl<M, G: GlyphSource> Ui<M, G>
 
     # ---- keyboard ------------------------------------------------------------
 
-    # A key press. Tab and Shift+Tab move focus; Enter or Space on a focused
-    # button clicks it; any other key bubbles from the focused node up to the
+    # A key press. Tab and Shift+Tab move focus; a character or Backspace in a
+    # focused text field sends the text it would make; Enter or Space on a
+    # focused button clicks it; any other key bubbles from the focused node up to the
     # first `on_key` that wants it. Returns the message it made, if any.
     pub fn key(self: @&Ui<M, G>, key: Key) -> Option<M>
         match key
@@ -214,8 +228,13 @@ impl<M, G: GlyphSource> Ui<M, G>
             _ => pass
         match self.focused_index()
             Some(f) =>
+                match self.edited(f, key)
+                    Some(text) =>
+                        let slot: i64 = self.elements[f].edit?
+                        return Some((self.editors[slot].handle)(text))
+                    None => pass
                 if key.activates() and self.elements[f].click.is_some()
-                    return self.take_message(f)
+                    return self.take_slot(self.elements[f].click?)
                 self.bubble(f, key)
             None =>
                 if self.elements.len() == 0
@@ -227,6 +246,27 @@ impl<M, G: GlyphSource> Ui<M, G>
     # How many nodes the frame has.
     pub fn len(self: @Ui<M, G>) -> i64
         self.elements.len()
+
+    # The smallest box holding every node that fills its box: the extent of
+    # what a surface actually draws, for a host that blends it over another.
+    pub fn painted(self: @Ui<M, G>) -> Rect
+        var out: Rect = empty_rect()
+        var any: bool = false
+        for i in 0..self.elements.len()
+            let el: @Element<M> = @self.elements[i]
+            if el.surface.is_none()
+                continue
+            let r: Rect = self.tree.rect(el.layout).unwrap_or(empty_rect())
+            if not any
+                out = r
+                any = true
+                continue
+            let x0: f32 = smaller(out.x, r.x)
+            let y0: f32 = smaller(out.y, r.y)
+            let x1: f32 = larger(out.x + out.width, r.x + r.width)
+            let y1: f32 = larger(out.y + out.height, r.y + r.height)
+            out = Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+        out
 
     # The root node, or None before the first frame.
     pub fn root(self: @Ui<M, G>) -> Option<UiNode>
@@ -247,6 +287,24 @@ impl<M, G: GlyphSource> Ui<M, G>
         for i in 0..self.elements.len()
             if self.elements[i].role == role
                 return Some(UiNode { index: i })
+        None
+
+    # How many nodes have `role`.
+    pub fn count(self: @Ui<M, G>, role: Role) -> i64
+        var n: i64 = 0
+        for i in 0..self.elements.len()
+            if self.elements[i].role == role
+                n += 1
+        n
+
+    # The `n`th node, from 0 in tree order, with `role`.
+    pub fn nth(self: @Ui<M, G>, role: Role, n: i64) -> Option<UiNode>
+        var seen: i64 = 0
+        for i in 0..self.elements.len()
+            if self.elements[i].role == role
+                if seen == n
+                    return Some(UiNode { index: i })
+                seen += 1
         None
 
     # The node with focus, or None.
@@ -312,26 +370,44 @@ impl<M, G: GlyphSource> Ui<M, G>
         let style: Style = self.resolved_style(@n)
         let name: String = String.from(n.name())
         let content: String = String.from(n.content())
-        sizes.sizes.push(self.text_size(content.as_view(), n.type_role))
-        let rounded: bool = widget_kind(@n.widget) == BUTTON_KIND
+        let kind: u64 = widget_kind(@n.widget)
+        var ink: Size = self.text_size(content.as_view(), n.type_role)
+        if kind == FIELD_KIND and ink.height == 0.0
+            ink.height = self.theme.type_size(n.type_role) * LINE_HEIGHT
+        sizes.sizes.push(ink)
+        let rounded: bool = kind == BUTTON_KIND
         let box: NodeId = match n.widget
             Row => tree.row(style)
             Column => tree.column(style)
             Stack => tree.stack(style)
             Grid(cols, rows) => tree.grid(span_from_vec(@cols), span_from_vec(@rows), style)
-            Spacer | Text | Button => tree.leaf(index, style)
+            Spacer | Text | Button | Field => tree.leaf(index, style)
         match n.key
             Some(k) => tree.set_key(box, k)
             None => pass
         var click: Option<i64> = None
         if n.on_click.is_some()
             click = Some(self.messages.len())
+            self.messages.push(n.on_click)
         var on_key: Option<i64> = None
         match n.on_key
             Some(handler) =>
                 on_key = Some(self.handlers.len())
                 self.handlers.push(handler)
             None => pass
+        var edit: Option<i64> = None
+        match n.on_edit
+            Some(handler) =>
+                edit = Some(self.editors.len())
+                self.editors.push(handler)
+            None => pass
+        var outside: Option<i64> = None
+        if n.on_outside.is_some()
+            outside = Some(self.messages.len())
+            self.messages.push(n.on_outside)
+        let hint: String = match n.placeholder
+            Some(h) => h
+            None => String.new()
         let el: Element<M> = Element {
             id: id,
             parent: parent,
@@ -347,12 +423,15 @@ impl<M, G: GlyphSource> Ui<M, G>
             rounded: rounded,
             click: click,
             on_key: on_key,
+            edit: edit,
+            outside: outside,
+            limit: n.max_len,
+            hint: hint,
+            ink: ink.width,
             focusable: n.focusable,
             autofocus: n.autofocus
         }
         self.elements.push(el)
-        if click.is_some()
-            self.messages.push(n.on_click)
         var kids: Vec<Node<M>> = n.children
         var position: i64 = 0
         while kids.len() > 0
@@ -440,6 +519,11 @@ impl<M, G: GlyphSource> Ui<M, G>
                 None => pass
             at = self.elements[i].parent
 
+    fn is_focus(self: @Ui<M, G>, id: u64) -> bool
+        match self.focus
+            Some(f) => f == id
+            None => false
+
     fn focused_index(self: @Ui<M, G>) -> Option<i64>
         let id: u64 = self.focus?
         for i in 0..self.elements.len()
@@ -460,10 +544,45 @@ impl<M, G: GlyphSource> Ui<M, G>
                     None => pass
         None
 
-    fn take_message(self: @&Ui<M, G>, i: i64) -> Option<M>
-        let slot: i64 = self.elements[i].click?
+    fn take_slot(self: @&Ui<M, G>, slot: i64) -> Option<M>
         let sent: Option<M> = None
         self.messages.replace(slot, sent)
+
+    # The `on_outside` message of the first node `x`, `y` is not inside.
+    fn outside(self: @&Ui<M, G>, x: f32, y: f32) -> Option<M>
+        for i in 0..self.elements.len()
+            let slot: i64 = match self.elements[i].outside
+                Some(s) => s
+                None => continue
+            let r: Rect = self.tree.rect(self.elements[i].layout).unwrap_or(empty_rect())
+            if x < r.x or y < r.y or x >= r.x + r.width or y >= r.y + r.height
+                return self.take_slot(slot)
+        None
+
+    # What field `f`'s text becomes under `key`, or None when `key` is not
+    # an edit of it, or would leave it past its limit.
+    fn edited(self: @Ui<M, G>, f: i64, key: Key) -> Option<String>
+        let el: @Element<M> = @self.elements[f]
+        let _slot: i64 = el.edit?
+        let now: StrView = el.content.as_view()
+        match key
+            Backspace =>
+                if now.len == 0
+                    return None
+                let last: i64 = last_char_start(now.as_bytes())
+                Some(String.from(now.take(last)))
+            Char(c) =>
+                if c < 0x20 or c == 0x7F
+                    return None
+                var next: String = String.from(now)
+                let _ok: bool = next.push_char(c)
+                match el.limit
+                    Some(most) =>
+                        if next.len() > most
+                            return None
+                    None => pass
+                Some(next)
+            _ => None
 
     # Rebuilds the paint list from the frame and the input state and adds
     # what changed to the damage.
@@ -505,9 +624,26 @@ impl<M, G: GlyphSource> Ui<M, G>
                 else
                     list.push(key, r, PaintOp.Fill(shade))
             None => pass
+        let inner: Rect = r.inset(@el.pad)
         if el.content.len() > 0
             let content: String = String.from(el.content.as_view())
-            list.push(key, r.inset(@el.pad), PaintOp.Text(content, el.tone, el.type_role))
+            list.push(key, inner, PaintOp.Text(content, el.tone, el.type_role))
+        else
+            if el.hint.len() > 0
+                let hint: String = String.from(el.hint.as_view())
+                list.push(key, inner, PaintOp.Text(hint, Tone.Muted, el.type_role))
+        if el.edit.is_some() and self.is_focus(el.id)
+            let at: Rect = Rect {
+                x: inner.x + el.ink, y: inner.y, width: inner.width, height: inner.height
+            }
+            list.push(key, at, PaintOp.Text(String.from(CARET), Tone.Accent, el.type_role))
+
+# The byte where the last character of UTF-8 `bytes` starts.
+fn last_char_start(bytes: [u8]) -> i64
+    var i: i64 = bytes.len - 1
+    while i > 0 and (bytes[i] & 0xC0) == 0x80
+        i -= 1
+    i
 
 fn empty_rect() -> Rect
     Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
@@ -529,3 +665,4 @@ fn widget_kind(widget: @Widget) -> u64
         Spacer => 4
         Text => 5
         Button => BUTTON_KIND
+        Field => FIELD_KIND

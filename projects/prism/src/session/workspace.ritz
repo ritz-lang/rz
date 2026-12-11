@@ -52,18 +52,19 @@ import session.desk { ACCENT, Session, pane_rim, session_paint_pane }
 import session.guest_osc { Foreground, PandaChange }
 import session.panda_frame { FrameWindow, frame_window, overlay_panda }
 import session.panda_map { ShmMap, shared_window }
-import session.launch { PaneLaunch, launch_items }
 import session.layout_osd { LayoutOsd, osd_paint }
 import term.terminal { Terminal, TerminalError, shell_start, terminal_start }
 import session.tile {
     DOT_EMPTY, DOT_OCCUPIED, Tile, desktop_dot, tile_rect
 }
 import session.tiling { MAX_DESKTOP_PANES, TileChange, Tiling }
+import iris.ui.app { Effect }
 import term.font { Face, ScreenFaces }
 import types.id { SurfaceId }
 import types.picture { Picture }
 import types.rect { Rect }
-import wm.launcher { KeyOutcome, LaunchItem, Launcher, launcher_key, launcher_paint }
+import wm.iris_panel { Panel, panel_paint }
+import wm.launcher { Launcher, Msg }
 import wm.layout { Place }
 import wm.splits { SplitDir }
 
@@ -115,10 +116,8 @@ pub struct Workspace
     tiling: Tiling
     grabs: GrabTable        # the WM's chords, matched before anything else
     router: InputRouter
-    launcher: Launcher
+    launcher: Panel<Launcher, Msg>
     osd: LayoutOsd          # the layout's name, just after a cycle
-    apps: Registry          # the launcher's apps
-    programs: Executables   # the launcher's programs, listed from PATH_DIR once
     wallpaper: Picture      # behind the tiles, covering the screen from its top left
     faces: ScreenFaces      # what every pane and overlay draws text with
     chrome: Chrome          # what of the chrome the next paint redraws
@@ -179,10 +178,11 @@ impl Workspace
             grabs: GrabTable.default(),
             router: InputRouter.new(),
             # The session paints the launcher itself: it has no layer surface.
-            launcher: Launcher.new(SurfaceId.invalid()),
+            launcher: Panel.new(
+                Launcher.new(Registry.builtins(), listed_programs()),
+                faces.for_width(width), width, height
+            ),
             osd: LayoutOsd.new(),
-            apps: Registry.builtins(),
-            programs: listed_programs(),
             wallpaper: wallpaper,
             faces: faces,
             chrome: Chrome.Whole,
@@ -312,7 +312,7 @@ impl Workspace
                 self.hold(key)
                 return
             Dispatch.Pass => pass
-        if self.launcher.grabs_keyboard()
+        if self.launcher.is_shown()
             self.hold(key)
             self.key_to_launcher(key)
             return
@@ -324,41 +324,31 @@ impl Workspace
                     self.apply_hotkey(action)
             None => self.type_key(key, if repeat then KeyTransition.Repeat else KeyTransition.Press)
 
-    # One key for the launcher while it is up. Its list follows the field's
-    # text; a launch opens a pane for the command.
+    # One key for the launcher while it is up. A launch opens a pane for its
+    # command while the desktop has room, and is otherwise ignored.
     fn key_to_launcher(self: @&Workspace, key: KeyCode)
-        let room: bool = self.tiling.count_on(self.tiling.active()) < MAX_DESKTOP_PANES
-        var host: PaneLaunch = if room then PaneLaunch.with_room() else PaneLaunch.full()
-        let typed: i64 = self.launcher.query().len
         let mods: Modifiers = self.router.current_modifiers()
-        match launcher_key(@&self.launcher, @&host, key, mods)
-            KeyOutcome.Passed => pass
-            KeyOutcome.Consumed =>
-                if self.launcher.query().len != typed
-                    self.refresh_launcher()
-            KeyOutcome.Dismissed => self.launcher_closed()
-            KeyOutcome.Launched =>
-                self.launcher_closed()
-                match host.command()
-                    Some(command) => self.launch(command)
-                    None => pass
-            KeyOutcome.Refused(_) => pass
+        match self.launcher.key(key, mods)
+            Effect.None => pass
+            Effect.Close => self.launcher_closed()
+            Effect.Request(request) =>
+                if self.tiling.count_on(self.tiling.active()) < MAX_DESKTOP_PANES
+                    self.launcher_closed()
+                    self.launch(request.target())
         self.dirty = true
 
     # Alt+`: show the launcher with every app listed, or put it away.
     fn toggle_launcher(self: @&Workspace)
-        if self.launcher.toggle()
-            self.refresh_launcher()
-        else
+        if self.launcher.is_shown()
             self.launcher_closed()
-
-    fn refresh_launcher(self: @&Workspace)
-        let items: Vec<LaunchItem> = launch_items(self.launcher.query(), @self.apps, @self.programs)
-        self.launcher.set_results(items)
-        self.dirty = true
+        else
+            let _opened: Effect = self.launcher.send(Msg.Open)
+            self.launcher.set_shown(true)
+            self.dirty = true
 
     # The launcher went away: what it covered is repainted.
     fn launcher_closed(self: @&Workspace)
+        self.launcher.set_shown(false)
         self.redraw(Chrome.Whole)
 
     # Run `command` in a new pane on the shown desktop.
@@ -933,7 +923,7 @@ fn paint_panes<S: Scanout>(w: @&Workspace, out: @&S)
             session_paint_pane(@&p.session, out, rim_of(p, focus), @w.wallpaper)
     let face: Face = w.faces.for_width(out.width())
     osd_paint(@w.osd, face, out)
-    launcher_paint(@w.launcher, face, out)
+    panel_paint(@&w.launcher, out)
 
 # The rim colour of `p` when `focus` is the focused pane's name.
 fn rim_of(p: @Pane, focus: Option<SurfaceId>) -> u32

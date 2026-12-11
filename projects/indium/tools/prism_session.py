@@ -133,7 +133,7 @@ MONO_TTF = ROOT / "projects" / "angelo" / "fonts" / "JetBrainsMonoNL-Regular.ttf
 MONO_FACE_BIN = ROOT / "projects" / "angelo" / "build" / "debug" / "mono-face"
 TILE_SRC = ROOT / "projects" / "prism" / "src" / "session" / "tile.ritz"
 PALETTE_SRC = ROOT / "projects" / "ritz" / "ritzlib" / "term_palette.ritz"
-LAUNCHER_SRC = ROOT / "projects" / "prism" / "src" / "wm" / "launcher.ritz"
+THEME_SRC = ROOT / "projects" / "iris" / "lib" / "core" / "theme.ritz"
 sys.path.insert(0, str(FBCON_TOOLS))
 
 import fbcon_screen  # noqa: E402
@@ -165,7 +165,7 @@ CURSOR_W, CURSOR_H = 12, 19
 POINTER_A = (8000, 8000)
 POINTER_B = (24000, 22000)
 POINTER_PARK = (32767, 32767)
-LAUNCH_TERMINAL = "t e r m ret"
+LAUNCH_TERMINAL = "t e r m down up ret"
 ESCAPE = "esc"
 
 
@@ -762,28 +762,23 @@ def load_dots(src: Path = TILE_SRC) -> tuple[int, int, tuple[int, int, int]]:
 DOT, DOT_STEP, DOT_OCCUPIED = load_dots()
 
 
-def load_launcher(src: Path = LAUNCHER_SRC) -> tuple[int, int, tuple[int, int, int], tuple[int, int, int]]:
-    """The launcher panel: (PANEL_MAX_W, SCREEN_MARGIN, field colour, border colour)."""
-    text = src.read_text()
-    max_w = int(re.search(r"const PANEL_MAX_W: i64 = (\d+)", text).group(1))
-    margin = int(re.search(r"const SCREEN_MARGIN: i64 = (\d+)", text).group(1))
-    field = colour_const("LAUNCHER_FIELD", text, PALETTE_SRC)
-    border = colour_const("LAUNCHER_BORDER", text, PALETTE_SRC)
-    return max_w, margin, field, border
+def load_launcher(src: Path = THEME_SRC) -> tuple[int, int, int]:
+    """The launcher's field colour, Iris's Sunken surface, as RGB."""
+    n = int(re.search(r"sunken: Color\.hex\(0x([0-9A-Fa-f]{6})\)", src.read_text()).group(1), 16)
+    return (n >> 16) & 0xFF, (n >> 8) & 0xFF, n & 0xFF
 
 
-PANEL_MAX_W, PANEL_SCREEN_MARGIN, LAUNCHER_FIELD, LAUNCHER_BORDER = load_launcher()
+LAUNCHER_FIELD = load_launcher()
 
 
 def launcher_shown(width: int, height: int, rgb: bytes) -> bool:
-    """Whether the launcher's panel is up: its border at the top-left corner
-    and its text field's fill just inside, where wm/launcher.ritz
-    panel_rect puts them (centred, a quarter of the way down)."""
-    w = min(max(width - 2 * PANEL_SCREEN_MARGIN, 1), PANEL_MAX_W)
-    x = (width - w) // 2
-    y = height // 4
-    return pixel(rgb, width, x, y + 4) == LAUNCHER_BORDER \
-        and pixel(rgb, width, x + 6, y + 6) == LAUNCHER_FIELD
+    """Whether the launcher is up: its text field's Sunken fill, an opaque
+    colour the wallpaper and the terminals do not use, down the left of the
+    card's middle, where Iris lays the field out (a column of the screen's
+    middle, between its eighth and its half)."""
+    x = width // 2 - 200
+    return any(pixel(rgb, width, x, y) == LAUNCHER_FIELD
+               for y in range(height // 8, height // 2, 2))
 
 
 def tile_origin(width: int, height: int) -> tuple[int, int]:
