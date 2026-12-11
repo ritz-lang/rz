@@ -152,10 +152,15 @@ for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
-# The image with the identity key at /keys/id_ed25519.
+# The image with the identity key at /keys/id_ed25519 and the splash the
+# prism session draws (test_prism_boot.sh packs it the same way).
+INDIUM_DIR="$PROJECTS_DIR/indium"
+python3 "$INDIUM_DIR/tools/prism_art.py" xrgb "$INDIUM_DIR/assets/indium.png" "$WORK/indium.xrgb" \
+    || { echo "FAIL: the splash art did not convert"; exit 1; }
 python3 "$PROJECTS_DIR/harland/tools/mkinitramfs.py" \
     --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --file "$SSH_KEY:/keys/id_ed25519" \
+    --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
     --output "$WORK/initramfs.tar" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
 
