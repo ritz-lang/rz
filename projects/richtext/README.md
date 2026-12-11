@@ -3,8 +3,11 @@
 The document model under the Ritz stack's rich-text editing: a document of
 blocks, each holding UTF-8 text and the inline styles over it, the edits a
 user makes to it, and undo and redo that restore it exactly. It loads and
-saves documents as Markdown. It has no views and no UI; those are built on
-it by Iris. It depends on ritzlib only.
+saves documents as Markdown, and sets blocks into lines for display: the
+caret's place for a position and the position under a point. It has no
+views and no UI; those are built on it by Iris. It depends on ritzlib,
+angelo (font measurement) and iris.core (geometry and the measure
+protocol).
 
 ## Using it
 
@@ -19,12 +22,12 @@ import ritzlib.result { Result }
 
 import richtext.document { EditError, Pos, TextRange }
 import richtext.editor { Editor }
-import richtext.style { Style }
+import richtext.style { InlineStyle }
 
 fn demo() -> Result<(), EditError>
     var ed = Editor.new()
     let end = ed.type_text(Pos.new(0, 0), "Hello world")?
-    ed.toggle_style(TextRange.new(Pos.new(0, 6), end), Style.Bold)?
+    ed.toggle_style(TextRange.new(Pos.new(0, 6), end), InlineStyle.Bold)?
     ed.split_block(Pos.new(0, 5))?          # Enter after "Hello"
     ed.undo()                               # the split
     Ok(())
@@ -32,11 +35,13 @@ fn demo() -> Result<(), EditError>
 
 | Module | API |
 |---|---|
-| `richtext.style` | `Style` (bold, italic, underline, code), `StyleSet`, `StyleRun`, `Runs` (a block's runs: `as_span()`, `styles_at`, `covers`, `set_style`) |
+| `richtext.style` | `InlineStyle` (bold, italic, underline, code), `StyleSet`, `StyleRun`, `Runs` (a block's runs: `as_span()`, `styles_at`, `covers`, `set_style`) |
 | `richtext.block` | `BlockKind` (paragraph, heading 1-3, bullet and numbered item; `continuation()`), `Block` (`as_view()`, `len()`, `kind`, `runs`, `is_boundary`) |
 | `richtext.document` | `Pos`, `TextRange`, `EditError`, `Fragment`, `Document` (`block(i)`, `check`, `prev_pos`/`next_pos`, `copy`, `insert`, `delete`, `to_text`, `eq`) |
 | `richtext.editor` | `Editor`: `insert_text`, `type_text`, `split_block`, `delete`, `toggle_style`, `set_kind`, `undo`, `redo` |
 | `richtext.markdown` | `load_markdown(text)` (a `Result<Document, MarkdownError>`), `save_markdown(doc)` (a `String`) |
+| `richtext.layout` | `TextMetrics` (what layout asks of fonts), `layout_block` (a `Paragraph`: `line(i)`, `size`, `caret_rect`, `hit`, `offset_on_line`), `layout_document` (a `DocumentLayout`: `caret_rect`, `hit`, `up`, `down`), `BlockMeasure` (iris.core's `Measure` over a document's blocks) |
+| `richtext.fonts` | `AngeloMetrics` (`TextMetrics` from angelo fonts: `new(regular, sizes)`, `set_face`), `Face`, `TypeSizes` |
 
 ## The model
 
@@ -69,6 +74,32 @@ Each block's text is a flat `String` edited in place
 (`String.insert_str`, `String.remove_range`). That is O(block length) per
 edit, which is fine at paragraph sizes; a rope is for when a measurement
 says otherwise.
+
+## Layout
+
+`richtext.layout` sets a block's runs into lines at a width, measuring each
+character in its run's styles through `TextMetrics`; `richtext.fonts`
+implements it with angelo fonts, a font per face (regular, bold, italic,
+bold italic, code; a face without one is measured in the regular font) and
+a pixel size per block kind. Coordinates are iris.core's logical pixels.
+
+- **Breaking.** A line breaks after its last space when the next
+  character would carry it past the width; spaces at the end of a line
+  hang past it, and a word too long for a line breaks between characters.
+  A line holds at least one character, so any width lays out. A list item
+  is indented by its metrics' `indent`.
+- **Lines** are as tall as the tallest style on them (ascent plus descent);
+  an empty block is one line in the style typing there would take.
+- **Caret.** A caret stands before each character and at the end. At a
+  wrap the position shows at the start of the next line, so a wrapped
+  line's last caret stop is before its last character.
+- **Hit.** A point maps to the nearest caret stop on the line at its
+  height, the earlier of two as near; above or below everything it takes
+  the first or last line. For text with no zero-width characters, the
+  point at any caret gives back its position.
+- **Up and down** go to the line above or below, across blocks, at the
+  caret's x or at a goal x the caller keeps from the move before, so a
+  run of moves across short lines comes back to its column.
 
 ## Markdown
 
@@ -106,6 +137,10 @@ that what it loads is well formed and saves and loads back to itself:
 `./rz test richtext`. `test/test_editor.ritz` includes a property test:
 seeded random sequences of every edit, over multi-byte text, then undo-all
 must give back the original document and redo-all the result.
+`test/test_layout.ritz` checks breaking, caret and hit mapping on fake
+round-number metrics, including a seeded property test that every caret's
+point hits back to its position; `test/test_fonts.ritz` checks angelo's
+measures against the fonts' own tables.
 `test/test_markdown.ritz` loads the hand-written files in `test/fixtures/`
 and saves and loads seeded random documents built from text that means
 something to Markdown.
