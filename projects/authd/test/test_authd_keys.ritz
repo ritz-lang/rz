@@ -1,0 +1,257 @@
+# test/test_authd_keys.ritz - each account's key material through the
+# service: made at adduser, opened by a session's unlock, sealed again by
+# passwd and by the recovery code, and the public half looked up by name.
+
+import ritzlib.fs { remove_dir_all }
+import ritzlib.fs.temp { TempDir }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import cryptosec.fde_recovery { RECOVERY_TEXT_CHARS, RecoveryCode }
+import cryptosec.x25519 { X25519PublicKey }
+
+import lib.authd { Authd, AuthError, JobId, REJECT_DELAY_MS, Verdict, authd_new }
+import lib.keys { UserKeys }
+import lib.store { AccountStore }
+import lib.throttle { MAX_FAILURES }
+
+import support.fake_host { FakeHost, as_admin, fake_host, plain_account, staffed_authd }
+import support.fake_host { test_params }
+
+const PASSWORD: StrView = "hunter2"
+
+# The account `name` with PASSWORD, and its recovery code as printed.
+[[test_helper]]
+fn added_with_code(authd: @&Authd<FakeHost>, name: StrView) -> String
+    match authd.add_user(as_admin(), plain_account(name, PASSWORD))
+        Ok(a) =>
+            let text = a.recovery.text()
+            string_from(text.as_view())
+        Err(_) =>
+            assert false, "the account is added"
+            string_new()
+
+[[test_helper]]
+fn logged_in(authd: @&Authd<FakeHost>, name: StrView, password: StrView) -> JobId
+    match authd.login(name, password)
+        Ok(job) => job
+        Err(_) =>
+            assert false, "the login succeeds"
+            JobId { value: 0 }
+
+# The home key `job`'s session unlocks with `password`, copied out.
+[[test_helper]]
+fn home_key(authd: @&Authd<FakeHost>, job: JobId, password: StrView) -> String
+    match authd.unlock(job, password)
+        Ok(keys) => string_from(strview_from_bytes(keys.home().bytes()))
+        Err(_) =>
+            assert false, "the session unlocks"
+            string_new()
+
+[[test_helper]]
+fn published(authd: @Authd<FakeHost>, name: StrView) -> X25519PublicKey
+    match authd.public_key(name)
+        Some(k) => k
+        None =>
+            assert false, "the account has a public key"
+            X25519PublicKey.from_bytes([0; 32])
+
+fn same_public(a: X25519PublicKey, b: X25519PublicKey) -> bool
+    let a_bytes: [32]u8 = a.to_bytes()
+    let b_bytes: [32]u8 = b.to_bytes()
+    strview_from_bytes(@a_bytes).eq(strview_from_bytes(@b_bytes))
+
+# The refusal `r` carries, in AuthError's words.
+[[test_helper]]
+fn unlock_refusal(r: Result<UserKeys, AuthError>) -> String
+    match r
+        Ok(_) =>
+            assert false, "expected a refusal"
+            string_new()
+        Err(e) => e.describe()
+
+[[test_helper]]
+fn change_refusal(r: Result<(), AuthError>) -> String
+    match r
+        Ok(_) =>
+            assert false, "expected a refusal"
+            string_new()
+        Err(e) => e.describe()
+
+[[test]]
+fn test_add_user_makes_keys_and_a_recovery_code() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    let code = added_with_code(@&authd, "aaron")
+    added_with_code(@&authd, "jimmy")
+    assert code.len() == RECOVERY_TEXT_CHARS, "a printable recovery code"
+    match RecoveryCode.parse(code.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the code parses back"
+    let aaron = published(@authd, "aaron")
+    assert not same_public(aaron, published(@authd, "jimmy")), "a key pair per account"
+    let job = logged_in(@&authd, "aaron", PASSWORD)
+    match authd.unlock(job, PASSWORD)
+        Ok(keys) =>
+            assert same_public(keys.public(), aaron), "the published half is the private half's"
+        Err(_) =>
+            assert false, "aaron's session unlocks"
+    0
+
+[[test]]
+fn test_unlock_keys_survive_a_restart() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    added_with_code(@&authd, "aaron")
+    let job = logged_in(@&authd, "aaron", PASSWORD)
+    let before = home_key(@&authd, job, PASSWORD)
+    let public_before = published(@authd, "aaron")
+    let store = AccountStore.open(dir.path()).unwrap()
+    var again = authd_new<FakeHost>(fake_host(), store, test_params()).unwrap()
+    assert same_public(published(@again, "aaron"), public_before), "the saved public key"
+    let job_again = logged_in(@&again, "aaron", PASSWORD)
+    let after = home_key(@&again, job_again, PASSWORD)
+    assert after.eq_string(@before), "the saved home key"
+    0
+
+[[test]]
+fn test_unlock_refuses_a_wrong_password() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    added_with_code(@&authd, "aaron")
+    let job = logged_in(@&authd, "aaron", PASSWORD)
+    let slept: i64 = authd.host().slept_ms
+    let wrong = unlock_refusal(authd.unlock(job, "hunter3"))
+    assert wrong.eq("wrong name or password"), "a wrong password"
+    assert authd.host().slept_ms == slept + REJECT_DELAY_MS, "after the fixed delay"
+    for _ in 1..MAX_FAILURES
+        authd.unlock(job, "guess")
+    let throttled = unlock_refusal(authd.unlock(job, PASSWORD))
+    assert throttled.eq("too many failures; try again later"), "and throttled like a login"
+    0
+
+[[test]]
+fn test_unlock_answers_only_a_session_authd_created() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    added_with_code(@&authd, "aaron")
+    added_with_code(@&authd, "jimmy")
+    let stranger = unlock_refusal(authd.unlock(JobId { value: 9999 }, PASSWORD))
+    assert stranger.eq("only a session authd started may unlock keys"), "a job no login created"
+    let jimmys = logged_in(@&authd, "jimmy", PASSWORD)
+    assert authd.end_session(jimmys), "jimmy logs out"
+    let ended = unlock_refusal(authd.unlock(jimmys, PASSWORD))
+    assert ended.eq("only a session authd started may unlock keys"), "an ended session"
+    0
+
+[[test]]
+fn test_unlock_opens_only_the_sessions_own_account() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    added_with_code(@&authd, "aaron")
+    match authd.add_user(as_admin(), plain_account("jimmy", "swordfish"))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "jimmy is added"
+    let aarons = logged_in(@&authd, "aaron", PASSWORD)
+    let other = unlock_refusal(authd.unlock(aarons, "swordfish"))
+    assert other.eq("wrong name or password"), "jimmy's password does not open aaron's keys"
+    0
+
+[[test]]
+fn test_change_password_keeps_the_home_key() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    added_with_code(@&authd, "aaron")
+    let job = logged_in(@&authd, "aaron", PASSWORD)
+    let before = home_key(@&authd, job, PASSWORD)
+    match authd.change_password("aaron", PASSWORD, "correct horse")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the password changes"
+    let after = home_key(@&authd, job, "correct horse")
+    assert after.eq_string(@before), "the same master key under the new password"
+    let old = unlock_refusal(authd.unlock(job, PASSWORD))
+    assert old.eq("wrong name or password"), "the old password opens nothing"
+    let store = AccountStore.open(dir.path()).unwrap()
+    var again = authd_new<FakeHost>(fake_host(), store, test_params()).unwrap()
+    let job_again = logged_in(@&again, "aaron", "correct horse")
+    let saved = home_key(@&again, job_again, "correct horse")
+    assert saved.eq_string(@before), "and the re-sealed copy is saved"
+    0
+
+[[test]]
+fn test_change_password_keeps_the_old_keys_when_the_save_fails() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    added_with_code(@&authd, "aaron")
+    let job = logged_in(@&authd, "aaron", PASSWORD)
+    let before = home_key(@&authd, job, PASSWORD)
+    remove_dir_all(dir.path()).unwrap()
+    let unsaved = change_refusal(authd.change_password("aaron", PASSWORD, "swordfish"))
+    assert unsaved.starts_with("account store:"), "the save fails"
+    let after = home_key(@&authd, job, PASSWORD)
+    assert after.eq_string(@before), "the old password still opens the keys"
+    0
+
+[[test]]
+fn test_recover_sets_a_new_password_over_the_same_keys() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    let code = added_with_code(@&authd, "aaron")
+    let job = logged_in(@&authd, "aaron", PASSWORD)
+    let before = home_key(@&authd, job, PASSWORD)
+    match authd.recover("aaron", code.as_view(), "remembered")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the recovery code opens the keys"
+    let new_job = logged_in(@&authd, "aaron", "remembered")
+    let after = home_key(@&authd, new_job, "remembered")
+    assert after.eq_string(@before), "the same master key"
+    let store = AccountStore.open(dir.path()).unwrap()
+    var again = authd_new<FakeHost>(fake_host(), store, test_params()).unwrap()
+    let job_again = logged_in(@&again, "aaron", "remembered")
+    let saved = home_key(@&again, job_again, "remembered")
+    assert saved.eq_string(@before), "and the new password is saved"
+    match authd.recover("aaron", code.as_view(), "again")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the code keeps working"
+    0
+
+[[test]]
+fn test_recover_refuses_a_wrong_or_mistyped_code() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    let code = added_with_code(@&authd, "aaron")
+    let other = RecoveryCode.from_secret([1; 32]).text()
+    let wrong = change_refusal(authd.recover("aaron", other.as_view(), "new"))
+    assert wrong.eq("wrong name or password"), "another code"
+    let nobody = change_refusal(authd.recover("nobody", code.as_view(), "new"))
+    assert nobody.eq("wrong name or password"), "an unknown name"
+    let short = change_refusal(authd.recover("aaron", "ABCD", "new"))
+    assert short.eq("recovery code: a recovery code has 64 symbols in 8 groups"), "a short code"
+    let empty_new = change_refusal(authd.recover("aaron", code.as_view(), ""))
+    assert empty_new.eq("the password is empty"), "an empty new password"
+    match authd.verify("aaron", PASSWORD)
+        Accepted(_) => pass
+        Rejected =>
+            assert false, "the password is unchanged"
+        Throttled =>
+            assert false, "not yet throttled"
+    for _ in 0..MAX_FAILURES
+        authd.recover("aaron", other.as_view(), "new")
+    let throttled = change_refusal(authd.recover("aaron", code.as_view(), "new"))
+    assert throttled.eq("too many failures; try again later"), "guessing codes is throttled"
+    0
+
+[[test]]
+fn test_public_key_is_looked_up_by_name() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    added_with_code(@&authd, "aaron")
+    assert authd.public_key("aaron").is_some(), "aaron's"
+    assert authd.public_key("nobody").is_none(), "no such account"
+    0

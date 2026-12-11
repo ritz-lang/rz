@@ -1,0 +1,311 @@
+# keys: an account's key material, and the sealed copies authd stores.
+#
+# An account has an X25519 key pair, whose public half anyone may look up,
+# and its home dataset's master key (projects/harland/docs/USERS.md, part
+# 2b). The private key and the home key are stored only sealed with
+# ChaCha20-Poly1305, under a key Argon2id derives from a secret: once from
+# the password and once from the recovery code. A new password seals the
+# same keys again, so nothing they encrypt changes. The sealed copy's
+# associated data names the account and the slot, so a copy moved to
+# another account or slot does not open.
+#
+# A sealed copy's stored form is
+#
+#     m=<KiB>,t=<passes>,p=<lanes>$<salt>$<nonce>$<ciphertext and tag>
+#
+# with the binary fields in unpadded standard base64.
+
+import ritzlib.base64 { Alphabet, base64_decode_into, base64_encode_unpadded }
+import ritzlib.endian { endian_write_u32_be }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import cryptosec.argon2 { Argon2Error, Argon2Inputs, Argon2Params }
+import cryptosec.chacha20_poly1305 { ChaCha20Poly1305 }
+import cryptosec.crypto_error { CryptoError }
+import cryptosec.x25519 { X25519PublicKey, X25519Secret }
+
+import lib.account { AccountId }
+import lib.password { HashFormatError, parse_cost, render_cost }
+
+pub const KEY_LEN: i64 = 32
+pub const KEY_SALT_LEN: i64 = 16
+pub const NONCE_LEN: i64 = 12
+# The private key, then the home key.
+const SEALED_LEN: i64 = 64
+const AEAD_TAG_LEN: i64 = 16
+# The tag follows the ciphertext in the stored form.
+const SEALED_FIELD_LEN: i64 = 80
+
+const AAD_PREFIX: StrView = "authd-keys 1 "
+# The prefix, the slot's letter and the account id.
+const AAD_LEN: i64 = 18
+
+# The secret a sealed copy opens with.
+pub enum KeySlot
+    Password
+    Recovery
+
+impl KeySlot
+    fn tag(self: KeySlot) -> u8
+        match self
+            Password => 'p'
+            Recovery => 'r'
+
+# Why keys were not sealed or did not open.
+pub enum KeyError
+    Derivation(Argon2Error)     # Argon2id refused the cost
+    Cipher(CryptoError)         # the AEAD refused its buffers
+    WrongSecret                 # the secret is not the one that sealed it, or the copy was altered
+    NotThePublicHalf            # the stored public key is not the opened private key's
+
+impl KeyError
+    pub fn message(self: KeyError) -> StrView
+        match self
+            Derivation(e) => e.message()
+            Cipher(e) => e.message()
+            WrongSecret => "the keys do not open with that secret"
+            NotThePublicHalf => "the stored public key does not match the private key"
+
+# What is wrong with the stored form of a sealed copy or a public key.
+pub enum KeyFormatError
+    BadParams                   # the `m=..,t=..,p=..` field
+    CostTooHigh                 # a cost past password.ritz's MAX_* limits
+    BadSalt
+    BadNonce
+    BadSealed                   # not base64 of the ciphertext and tag, or fields left over
+    BadPublicKey
+
+# A home dataset's master key, wiped when it is dropped.
+pub struct HomeKey
+    key: [KEY_LEN]u8
+
+impl Drop for HomeKey
+    fn drop(self: @&HomeKey)
+        let view: [u8] = @self.key
+        view.secure_zero()
+
+impl HomeKey
+    # The key: a view into this value, valid while it lives.
+    pub fn bytes(self: @HomeKey) -> [u8]
+        @self.key
+
+# An account's unwrapped keys. Both are wiped when it is dropped.
+pub struct UserKeys
+    private: X25519Secret
+    home: HomeKey
+
+impl UserKeys
+    # Keys whose private scalar and home key are these bytes. The caller
+    # wipes its own copies.
+    pub fn from_bytes(private: [KEY_LEN]u8, home: [KEY_LEN]u8) -> UserKeys
+        UserKeys { private: X25519Secret.from_bytes(private), home: HomeKey { key: home } }
+
+    # All-zero keys, for the caller to fill from its random source.
+    pub fn zeroed() -> UserKeys
+        UserKeys.from_bytes([0; KEY_LEN], [0; KEY_LEN])
+
+    # The two buffers a random source fills: the private scalar and the
+    # home key.
+    pub fn private_bytes(self: @&UserKeys) -> [u8]
+        @self.private.scalar
+
+    pub fn home_bytes(self: @&UserKeys) -> [u8]
+        @self.home.key
+
+    pub fn private(self: @UserKeys) -> @X25519Secret
+        @self.private
+
+    pub fn home(self: @UserKeys) -> @HomeKey
+        @self.home
+
+    pub fn public(self: @UserKeys) -> X25519PublicKey
+        self.private.public()
+
+    # The keys sealed under `secret`, as `slot` of `account`'s copies, with a
+    # key Argon2id derives from `secret` and the fresh salt at `params`.
+    pub fn seal(self: @UserKeys, secret: [u8], slot: KeySlot, account: AccountId,
+                fresh: SealNonces, params: @Argon2Params) -> Result<SealedKeys, KeyError>
+        var copy = SealedKeys.empty()
+        copy.params = *params
+        copy.salt = fresh.salt
+        copy.nonce = fresh.nonce
+        let kek: Kek = derive_kek(secret, @copy.salt, params)?
+        var plain = Plaintext { bytes: [0; SEALED_LEN] }
+        let all: [u8] = @plain.bytes
+        all.slice(0, KEY_LEN).copy_from(@self.private.scalar)
+        all.slice(KEY_LEN, SEALED_LEN).copy_from(@self.home.key)
+        let aead = ChaCha20Poly1305.new(kek.key)
+        let aad: [AAD_LEN]u8 = associated_data(slot, account)
+        match aead.seal(copy.nonce, @aad, @plain.bytes, @copy.sealed)
+            Ok(tag) => copy.tag = tag
+            Err(e) => return Err(KeyError.Cipher(e))
+        Ok(copy)
+
+# The random bytes one sealing needs, fresh from the caller's CSPRNG: a new
+# salt makes a new wrapping key, so the nonce never repeats under one.
+pub struct SealNonces
+    salt: [KEY_SALT_LEN]u8
+    nonce: [NONCE_LEN]u8
+
+# The plaintext a copy seals: the private scalar, then the home key. Wiped
+# when it is dropped.
+struct Plaintext
+    bytes: [SEALED_LEN]u8
+
+impl Drop for Plaintext
+    fn drop(self: @&Plaintext)
+        let view: [u8] = @self.bytes
+        view.secure_zero()
+
+# A key Argon2id derived from a secret, wiped when it is dropped.
+struct Kek
+    key: [KEY_LEN]u8
+
+impl Drop for Kek
+    fn drop(self: @&Kek)
+        let view: [u8] = @self.key
+        view.secure_zero()
+
+# An account's keys sealed under one secret, and what opening them needs
+# besides it.
+pub struct SealedKeys
+    params: Argon2Params
+    salt: [KEY_SALT_LEN]u8
+    nonce: [NONCE_LEN]u8
+    sealed: [SEALED_LEN]u8
+    tag: [AEAD_TAG_LEN]u8
+
+impl SealedKeys
+    # A copy that opens with nothing, to fill in.
+    pub fn empty() -> SealedKeys
+        SealedKeys {
+            params: Argon2Params.new(),
+            salt: [0; KEY_SALT_LEN],
+            nonce: [0; NONCE_LEN],
+            sealed: [0; SEALED_LEN],
+            tag: [0; AEAD_TAG_LEN],
+        }
+
+    # The keys, opened with `secret` as `slot` of `account`'s copies.
+    # Err(WrongSecret) for any other secret, slot or account, and for a copy
+    # that was altered; nothing is returned then.
+    pub fn open(self: @SealedKeys, secret: [u8], slot: KeySlot,
+                account: AccountId) -> Result<UserKeys, KeyError>
+        let kek: Kek = derive_kek(secret, @self.salt, @self.params)?
+        let aead = ChaCha20Poly1305.new(kek.key)
+        var plain = Plaintext { bytes: [0; SEALED_LEN] }
+        let aad: [AAD_LEN]u8 = associated_data(slot, account)
+        match aead.open(self.nonce, @aad, @self.sealed, self.tag, @plain.bytes)
+            Ok(_) => pass
+            Err(_) => return Err(KeyError.WrongSecret)
+        var keys = UserKeys.zeroed()
+        let all: [u8] = @plain.bytes
+        keys.private_bytes().copy_from(all.slice(0, KEY_LEN))
+        keys.home_bytes().copy_from(all.slice(KEY_LEN, SEALED_LEN))
+        Ok(keys)
+
+    # The stored form.
+    pub fn encode(self: @SealedKeys) -> String
+        var out: String = render_cost(@self.params)
+        var field: [SEALED_FIELD_LEN]u8 = [0; SEALED_FIELD_LEN]
+        let whole: [u8] = @field
+        whole.slice(0, SEALED_LEN).copy_from(@self.sealed)
+        whole.slice(SEALED_LEN, SEALED_FIELD_LEN).copy_from(@self.tag)
+        let salt = base64_encode_unpadded(@self.salt, Alphabet.Standard)
+        let nonce = base64_encode_unpadded(@self.nonce, Alphabet.Standard)
+        let sealed = base64_encode_unpadded(@field, Alphabet.Standard)
+        format_into(@&out, "${salt.as_view()}${nonce.as_view()}${sealed.as_view()}")
+        out
+
+# What authd stores of an account's keys: the public half, and the private
+# key and home key sealed under the password and under the recovery code.
+pub struct KeyRecord
+    public: X25519PublicKey
+    by_password: SealedKeys
+    by_recovery: SealedKeys
+
+impl KeyRecord
+    # The keys, opened with `secret` from the copy `slot` names.
+    # Err(WrongSecret) as SealedKeys.open; Err(NotThePublicHalf) when the
+    # opened private key is not the stored public key's, and the keys are
+    # wiped then.
+    pub fn open(self: @KeyRecord, secret: [u8], slot: KeySlot,
+                account: AccountId) -> Result<UserKeys, KeyError>
+        let copy: @SealedKeys = match slot
+            Password => @self.by_password
+            Recovery => @self.by_recovery
+        let keys: UserKeys = copy.open(secret, slot, account)?
+        let derived: [KEY_LEN]u8 = keys.public().to_bytes()
+        let stored: [KEY_LEN]u8 = self.public.to_bytes()
+        if not strview_from_bytes(@derived).eq(strview_from_bytes(@stored))
+            return Err(KeyError.NotThePublicHalf)
+        Ok(keys)
+
+
+# A sealed copy from its stored form.
+pub fn parse_sealed_keys(text: StrView) -> Result<SealedKeys, KeyFormatError>
+    let cost_split = match text.split_once('$')
+        Some(p) => p
+        None => return Err(KeyFormatError.BadParams)
+    var copy = SealedKeys.empty()
+    copy.params = match parse_cost(cost_split.before)
+        Ok(p) => p
+        Err(e) =>
+            match e
+                CostTooHigh => return Err(KeyFormatError.CostTooHigh)
+                _ => return Err(KeyFormatError.BadParams)
+    let salt_split = match cost_split.after.split_once('$')
+        Some(p) => p
+        None => return Err(KeyFormatError.BadSalt)
+    if not decodes_exactly(@copy.salt, salt_split.before)
+        return Err(KeyFormatError.BadSalt)
+    let nonce_split = match salt_split.after.split_once('$')
+        Some(p) => p
+        None => return Err(KeyFormatError.BadNonce)
+    if not decodes_exactly(@copy.nonce, nonce_split.before)
+        return Err(KeyFormatError.BadNonce)
+    var field: [SEALED_FIELD_LEN]u8 = [0; SEALED_FIELD_LEN]
+    if not decodes_exactly(@field, nonce_split.after)
+        return Err(KeyFormatError.BadSealed)
+    let whole: [u8] = @field
+    let sealed_view: [u8] = @copy.sealed
+    sealed_view.copy_from(whole.slice(0, SEALED_LEN))
+    let tag_view: [u8] = @copy.tag
+    tag_view.copy_from(whole.slice(SEALED_LEN, SEALED_FIELD_LEN))
+    Ok(copy)
+
+# A public key's stored form: its 32 bytes in unpadded standard base64.
+pub fn encode_public_key(key: @X25519PublicKey) -> String
+    let bytes: [KEY_LEN]u8 = key.to_bytes()
+    base64_encode_unpadded(@bytes, Alphabet.Standard)
+
+pub fn parse_public_key(text: StrView) -> Result<X25519PublicKey, KeyFormatError>
+    var bytes: [KEY_LEN]u8 = [0; KEY_LEN]
+    if not decodes_exactly(@bytes, text)
+        return Err(KeyFormatError.BadPublicKey)
+    Ok(X25519PublicKey.from_bytes(bytes))
+
+# Whether `text` is base64 of exactly `out.len` bytes, which it fills.
+fn decodes_exactly(out: [u8], text: StrView) -> bool
+    match base64_decode_into(out, text, Alphabet.Standard)
+        Ok(n) => n == out.len
+        Err(_) => false
+
+# The wrapping key `secret` derives under `salt` at `params`.
+fn derive_kek(secret: [u8], salt: [u8], params: @Argon2Params) -> Result<Kek, KeyError>
+    var kek = Kek { key: [0; KEY_LEN] }
+    let inputs = Argon2Inputs.new(secret, salt)
+    match inputs.derive(params, @kek.key)
+        Ok(_) => Ok(kek)
+        Err(e) => Err(KeyError.Derivation(e))
+
+# `authd-keys 1 `, the slot's letter and the account id, big-endian.
+fn associated_data(slot: KeySlot, account: AccountId) -> [AAD_LEN]u8
+    var aad: [AAD_LEN]u8 = [0; AAD_LEN]
+    let view: [u8] = @aad
+    view.slice(0, AAD_PREFIX.len).copy_from(AAD_PREFIX.as_bytes())
+    view[AAD_PREFIX.len] = slot.tag()
+    endian_write_u32_be(view, AAD_PREFIX.len + 1, account.value)
+    aad

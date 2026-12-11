@@ -7,10 +7,11 @@ NAMESPACE that reaches `/etc/authd/`.
 
 | Module | What it is |
 |---|---|
-| `lib/account.ritz` | an account: name, stable id, display name, home, login bundle, password hash |
+| `lib/account.ritz` | an account: name, stable id, display name, home, login bundle, password hash, keys |
 | `lib/password.ritz` | Argon2id hashes (cryptosec) and their PHC string form |
+| `lib/keys.ritz` | an account's X25519 key pair and home key, sealed under the password and the recovery code |
 | `lib/store.ritz` | the store: `/etc/authd/accounts`, saved whole by rename, mode 0600 |
-| `lib/authd.ritz` | the service: verify, login, `owner_of`, adduser, passwd |
+| `lib/authd.ritz` | the service: verify, login, `owner_of`, adduser, passwd, unlock, recover, public keys |
 | `lib/throttle.ritz` | failures per name, and the lockout |
 | `lib/wire.ritz` | requests and replies as bytes on authd's channel |
 | `lib/serve.ritz`, `lib/client.ritz` | the two ends of the channel |
@@ -28,15 +29,28 @@ names cannot evict a running lockout. A login creates a job through the
 kernel has jobs (stage U1), `SystemHost` refuses to create one, so a login is
 `Unavailable` and verify, adduser and passwd work.
 
+## Keys
+
+Each account has an X25519 key pair and its home dataset's master key
+(`projects/harland/docs/USERS.md`, part 2b), made by adduser. The public
+key is anyone's to look up. The private key and the home key are stored
+only sealed with ChaCha20-Poly1305, once under a key Argon2id derives from
+the password and once under one it derives from the recovery code, which
+adduser prints once. `unlock` gives them back only to the session a login
+created, with its account's password. passwd, and passwd `--recover` with
+the recovery code, seal the same keys under the new password: no data is
+re-encrypted.
+
 ## Tools
 
 ```
 printf 'new\nadmin\n' | adduser --store DIR [--as ADMIN] [--admin] [--display NAME] USER
 printf 'old\nnew\n' | passwd --store DIR USER
+printf 'RECOVERY-CODE\nnew\n' | passwd --store DIR --recover USER
 ```
 
 Passwords come on standard input, never in arguments: adduser reads the new
-account's, then ADMIN's. Only a machine's first account is added without
+account's, then ADMIN's, and prints the new account's recovery code. Only a machine's first account is added without
 `--as`; every later one needs an administrator's name and password, checked
 and throttled as a login is. Both tools serve their one request
 in-process, so an image's first account can be made before it boots.

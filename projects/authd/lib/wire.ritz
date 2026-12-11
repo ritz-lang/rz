@@ -14,8 +14,11 @@ import ritzlib.result { Result }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView, strview_from_bytes }
 
+import cryptosec.x25519 { X25519PublicKey }
+
 import lib.account { AccountId, Bundle }
 import lib.authd { Credentials, JobId, NewAccount }
+import lib.keys { KEY_LEN }
 
 pub const WIRE_VERSION: u8 = 1
 # The longest name, display name or password, in bytes.
@@ -30,6 +33,8 @@ enum RequestKind: u8
     OwnerOf = 3
     AddUser = 4
     Passwd = 5
+    PublicKey = 6
+    Recover = 7
 
 # A reply's kind byte.
 enum ReplyKind: u8
@@ -42,6 +47,8 @@ enum ReplyKind: u8
     Added = 7
     Changed = 8
     Refused = 9
+    PublicKey = 10
+    NoAccount = 11
 
 # What authd is asked. Texts view the message they were read from.
 pub enum Request
@@ -50,6 +57,8 @@ pub enum Request
     OwnerOf(JobId)
     AddUser(Option<Credentials>, NewAccount)    # the administrator asking, the account
     Passwd(StrView, StrView, StrView)           # name, old password, new password
+    PublicKey(StrView)                          # name
+    Recover(StrView, StrView, StrView)          # name, recovery code, new password
 
 # Why authd refused a request it understood. Store, hash, entropy and job
 # failures are authd's own trouble and reach a client as Unavailable.
@@ -61,6 +70,7 @@ pub enum Refusal: u8
     Malformed = 5               # the request did not decode
     Unavailable = 6
     NotPermitted = 7
+    BadRecoveryCode = 8         # mistyped: a group does not check, or the length is wrong
 
 impl Refusal
     # The refusal in words, for the user who asked.
@@ -73,6 +83,7 @@ impl Refusal
             Malformed => "authd could not read the request"
             Unavailable => "authd could not complete the request"
             NotPermitted => "only an administrator may do that"
+            BadRecoveryCode => "the recovery code is mistyped"
 
 # authd's answer. Texts view the message they were read from, or the store
 # they were encoded from.
@@ -83,9 +94,11 @@ pub enum Reply
     LoggedIn(JobId)             # the new session's job
     Owner(AccountId, StrView, StrView)          # id, name, display name
     NoOwner                     # no login created that job
-    Added(AccountId)
+    Added(AccountId, StrView)   # the new id, and its recovery code as printed
     Changed
     Refused(Refusal)
+    PublicKey(X25519PublicKey)
+    NoAccount                   # no account has that name
 
 # Why a message did not decode.
 pub enum WireError
@@ -113,7 +126,8 @@ impl WireError
 
 impl Request
     # The request's bytes, or TooLong when a text is past MAX_TEXT. A
-    # request can carry passwords: the caller wipes the bytes when done.
+    # request can carry passwords and a recovery code: the caller wipes the
+    # bytes when done.
     pub fn encode(self: Request) -> Result<Vec<u8>, WireError>
         var w = Writer { out: vec_new<u8>() }
         match self
@@ -146,6 +160,14 @@ impl Request
                 w.put_text(name)?
                 w.put_text(old)?
                 w.put_text(new)?
+            PublicKey(name) =>
+                w.header(RequestKind.PublicKey as u8)
+                w.put_text(name)?
+            Recover(name, code, new) =>
+                w.header(RequestKind.Recover as u8)
+                w.put_text(name)?
+                w.put_text(code)?
+                w.put_text(new)?
         Ok(w.out)
 
 # The request in `message`; its texts view `message`.
@@ -163,35 +185,40 @@ pub fn decode_request(message: [u8]) -> Result<Request, WireError>
             let name: StrView = r.read_text()?
             Request.Login(name, r.read_text()?)
         OwnerOf => Request.OwnerOf(JobId { value: r.read_u64()? })
-        AddUser =>
-            let admin_name: StrView = r.read_text()?
-            let admin_password: StrView = r.read_text()?
-            var admin: Option<Credentials> = None
-            if not admin_name.is_empty()
-                admin = Some(Credentials { name: admin_name, password: admin_password })
-            let name: StrView = r.read_text()?
-            let display: StrView = r.read_text()?
-            let password: StrView = r.read_text()?
-            let bits: u32 = r.read_u32()?
-            let bundle: Bundle = match Bundle.from_bits(bits)
-                Some(b) => b
-                None => return Err(WireError.BadBundle(bits))
-            let account = NewAccount {
-                name: name,
-                display: display,
-                password: password,
-                bundle: bundle,
-            }
-            Request.AddUser(admin, account)
+        AddUser => decode_add_user(@&r)?
         Passwd =>
             let name: StrView = r.read_text()?
             let old: StrView = r.read_text()?
             Request.Passwd(name, old, r.read_text()?)
+        PublicKey => Request.PublicKey(r.read_text()?)
+        Recover =>
+            let name: StrView = r.read_text()?
+            let code: StrView = r.read_text()?
+            Request.Recover(name, code, r.read_text()?)
     r.finish()?
     Ok(request)
 
+# An AddUser request's fields: the administrator asking (an empty name for
+# none), then the account.
+fn decode_add_user(r: @&Reader) -> Result<Request, WireError>
+    let admin_name: StrView = r.read_text()?
+    let admin_password: StrView = r.read_text()?
+    var admin: Option<Credentials> = None
+    if not admin_name.is_empty()
+        admin = Some(Credentials { name: admin_name, password: admin_password })
+    let name: StrView = r.read_text()?
+    let display: StrView = r.read_text()?
+    let password: StrView = r.read_text()?
+    let bits: u32 = r.read_u32()?
+    let bundle: Bundle = match Bundle.from_bits(bits)
+        Some(b) => b
+        None => return Err(WireError.BadBundle(bits))
+    let account = NewAccount { name: name, display: display, password: password, bundle: bundle }
+    Ok(Request.AddUser(admin, account))
+
 impl Reply
-    # The reply's bytes, or TooLong when a text is past MAX_TEXT.
+    # The reply's bytes, or TooLong when a text is past MAX_TEXT. An Added
+    # reply carries a recovery code: the caller wipes the bytes when done.
     pub fn encode(self: Reply) -> Result<Vec<u8>, WireError>
         var w = Writer { out: vec_new<u8>() }
         match self
@@ -209,13 +236,19 @@ impl Reply
                 w.put_text(name)?
                 w.put_text(display)?
             NoOwner => w.header(ReplyKind.NoOwner as u8)
-            Added(id) =>
+            Added(id, code) =>
                 w.header(ReplyKind.Added as u8)
                 w.put_u32(id.value)
+                w.put_text(code)?
             Changed => w.header(ReplyKind.Changed as u8)
             Refused(why) =>
                 w.header(ReplyKind.Refused as u8)
                 w.put_u8(why as u8)
+            PublicKey(key) =>
+                w.header(ReplyKind.PublicKey as u8)
+                let bytes: [KEY_LEN]u8 = key.to_bytes()
+                w.out.push_span(@bytes)
+            NoAccount => w.header(ReplyKind.NoAccount as u8)
         Ok(w.out)
 
 # The reply in `message`; its texts view `message`.
@@ -235,13 +268,22 @@ pub fn decode_reply(message: [u8]) -> Result<Reply, WireError>
             let name: StrView = r.read_text()?
             Reply.Owner(id, name, r.read_text()?)
         NoOwner => Reply.NoOwner
-        Added => Reply.Added(AccountId { value: r.read_u32()? })
+        Added =>
+            let id = AccountId { value: r.read_u32()? }
+            Reply.Added(id, r.read_text()?)
         Changed => Reply.Changed
         Refused =>
             let code: u8 = r.read_u8()?
             match Refusal.from(code)
                 Some(why) => Reply.Refused(why)
                 None => return Err(WireError.BadRefusal(code))
+        PublicKey =>
+            let field: [u8] = r.take(KEY_LEN)?
+            var bytes: [KEY_LEN]u8 = [0; KEY_LEN]
+            let view: [u8] = @bytes
+            view.copy_from(field)
+            Reply.PublicKey(X25519PublicKey.from_bytes(bytes))
+        NoAccount => Reply.NoAccount
     r.finish()?
     Ok(reply)
 

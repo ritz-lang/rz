@@ -9,6 +9,11 @@
 #
 # A login creates a job through the Host and records whose it is; owner_of
 # answers from that record (projects/harland/docs/USERS.md, "Users").
+#
+# Each account has keys (lib/keys.ritz), made when it is added and sealed
+# under its password and its recovery code. Only a session a login created
+# gets them back, from unlock, and only with its account's password. A new
+# password, by passwd or by the recovery code, seals the same keys again.
 
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
@@ -18,9 +23,13 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import cryptosec.argon2 { Argon2Error, Argon2Params }
+import cryptosec.fde_recovery { RECOVERY_SECRET_BYTES, RecoveryCode, RecoveryError }
+import cryptosec.x25519 { X25519PublicKey }
 
 import lib.account { Account, AccountId, Bundle, NameError, check_display_name, check_name }
 import lib.account { home_of }
+import lib.keys { KEY_SALT_LEN, KeyError, KeyRecord, KeySlot, NONCE_LEN, SealNonces, SealedKeys }
+import lib.keys { UserKeys }
 import lib.password { PasswordHash }
 import lib.store { AccountStore, StoreError }
 import lib.throttle { Throttle }
@@ -42,8 +51,8 @@ pub trait Host
     # Milliseconds on a clock that never goes back.
     fn now_ms(self: @&Self) -> i64
     fn sleep_ms(self: @&Self, ms: i64)
-    # Fill `salt` with random bytes.
-    fn fill_random(self: @&Self, salt: [u8]) -> Result<(), Errno>
+    # Fill `out` with random bytes fit for a key.
+    fn fill_random(self: @&Self, out: [u8]) -> Result<(), Errno>
     # A fresh job under the `users` job, for a session to run in.
     fn create_user_job(self: @&Self) -> Result<JobId, Errno>
 
@@ -59,6 +68,12 @@ pub struct NewAccount
     password: StrView
     bundle: Bundle
 
+# An account just added: its id, and the recovery code its user is shown
+# once and authd never again.
+pub struct Added
+    id: AccountId
+    recovery: RecoveryCode
+
 # The answer to a password.
 pub enum Verdict
     Accepted(AccountId)
@@ -72,12 +87,15 @@ pub enum AuthError
     NameTaken
     EmptyPassword
     NotPermitted                # only an administrator adds an account
+    NoSession                   # only a session a login created unlocks keys
+    BadRecoveryCode(RecoveryError)  # mistyped; no secret was tried
     Rejected
     Throttled
     Store(StoreError)
     Hash(Argon2Error)
     Entropy(Errno)
     Job(Errno)
+    Keys(KeyError)
 
 impl AuthError
     # The refusal in words, for a log or the user who asked.
@@ -89,12 +107,15 @@ impl AuthError
             NameTaken => out.push_str("that name is taken")
             EmptyPassword => out.push_str("the password is empty")
             NotPermitted => out.push_str("only an administrator may do that")
+            NoSession => out.push_str("only a session authd started may unlock keys")
+            BadRecoveryCode(e) => format_into(@&out, "recovery code: {e.message()}")
             Rejected => out.push_str("wrong name or password")
             Throttled => out.push_str("too many failures; try again later")
             Store(e) => out.push_string(@e.describe())
             Hash(e) => format_into(@&out, "password hash: {e.message()}")
-            Entropy(e) => format_into(@&out, "no random salt: {e.message()}")
+            Entropy(e) => format_into(@&out, "no random bytes: {e.message()}")
             Job(e) => format_into(@&out, "cannot create the session's job: {e.message()}")
+            Keys(e) => format_into(@&out, "account keys: {e.message()}")
         out
 
 # A login's job, and whose it is.
@@ -168,11 +189,7 @@ impl<H: Host> Authd<H>
 
     # The account whose login created `job`.
     pub fn owner_of(self: @Authd<H>, job: JobId) -> Option<@Account>
-        for i in 0..self.sessions.len()
-            let s: @Session = @self.sessions[i]
-            if s.job.eq(job)
-                return self.store.by_id(s.account)
-        None
+        self.store.by_id(self.session_account(job)?)
 
     # Forget `job`'s owner when its session ends. False when no login
     # created it.
@@ -183,12 +200,12 @@ impl<H: Host> Authd<H>
                 return true
         false
 
-    # Add an account and save the store. Its id is new: no account has had
-    # it, even one that was removed. The first account needs no `admin`: it
-    # is how a machine gets its first user. Every later one needs the
-    # credentials of an administrator, checked as a login is.
+    # Add an account with fresh keys and save the store. Its id is new: no
+    # account has had it, even one that was removed. The first account
+    # needs no `admin`: it is how a machine gets its first user. Every later
+    # one needs the credentials of an administrator, checked as a login is.
     pub fn add_user(self: @&Authd<H>, admin: Option<Credentials>,
-                    account: NewAccount) -> Result<AccountId, AuthError>
+                    account: NewAccount) -> Result<Added, AuthError>
         self.authorise_add(admin)?
         let name: StrView = account.name
         let display: StrView = account.display
@@ -204,6 +221,15 @@ impl<H: Host> Authd<H>
         let id = match self.store.take_id()
             Ok(i) => i
             Err(e) => return Err(AuthError.Store(e))
+        var keys = UserKeys.zeroed()
+        self.fill(keys.private_bytes())?
+        self.fill(keys.home_bytes())?
+        let recovery: RecoveryCode = self.new_recovery_code()?
+        let record = KeyRecord {
+            public: keys.public(),
+            by_password: self.seal(@keys, account.password.as_bytes(), KeySlot.Password, id)?,
+            by_recovery: self.seal(@keys, recovery.secret(), KeySlot.Recovery, id)?,
+        }
         self.store.insert(Account {
             id: id,
             name: string_from(name),
@@ -211,32 +237,83 @@ impl<H: Host> Authd<H>
             home: home_of(name),
             bundle: account.bundle,
             hash: hash,
+            keys: record,
         })
         match self.store.save()
-            Ok(_) => Ok(id)
+            Ok(_) => Ok(Added { id: id, recovery: recovery })
             Err(e) =>
                 self.store.remove_last()
                 Err(AuthError.Store(e))
 
-    # Change `name`'s password from `old` to `new`, under a fresh salt, and
-    # save the store. `old` is checked as a login is, throttle and delay
-    # included.
+    # The public half of `name`'s key pair, which anyone may know.
+    pub fn public_key(self: @Authd<H>, name: StrView) -> Option<X25519PublicKey>
+        match self.store.find(name)
+            Some(a) => Some(a.keys.public)
+            None => None
+
+    # The keys of the account whose login created `job`, opened with its
+    # password, for that session alone. Err(NoSession) for a job no login
+    # created or whose session has ended; the password is checked as a
+    # login's is, throttle and delay included.
+    pub fn unlock(self: @&Authd<H>, job: JobId, password: StrView) -> Result<UserKeys, AuthError>
+        let account: AccountId = match self.session_account(job)
+            Some(a) => a
+            None => return Err(AuthError.NoSession)
+        let name: String = match self.store.by_id(account)
+            Some(a) => string_from(a.name.as_view())
+            None => return Err(AuthError.NoSession)
+        self.accepted(name.as_view(), password)?
+        let record: KeyRecord = match self.store.by_id(account)
+            Some(a) => a.keys
+            None => return Err(AuthError.NoSession)
+        match record.open(password.as_bytes(), KeySlot.Password, account)
+            Ok(keys) => Ok(keys)
+            Err(e) => Err(AuthError.Keys(e))
+
+    # Change `name`'s password from `old` to `new`, under a fresh salt, seal
+    # the same keys under `new`, and save the store. `old` is checked as a
+    # login is, throttle and delay included.
     pub fn change_password(self: @&Authd<H>, name: StrView, old: StrView,
                            new: StrView) -> Result<(), AuthError>
-        self.accepted(name, old)?
-        let hash = self.new_hash(new)?
-        let account: @&Account = match self.store.find_mut(name)
-            Some(a) => a
+        let id: AccountId = self.accepted(name, old)?
+        let record: KeyRecord = match self.store.by_id(id)
+            Some(a) => a.keys
             None => return Err(AuthError.Rejected)
-        let previous: PasswordHash = account.hash
-        account.hash = hash
-        match self.store.save()
-            Ok(_) => Ok(())
-            Err(e) =>
-                match self.store.find_mut(name)
-                    Some(a) => a.hash = previous
-                    None => pass
-                Err(AuthError.Store(e))
+        let keys: UserKeys = match record.open(old.as_bytes(), KeySlot.Password, id)
+            Ok(k) => k
+            Err(e) => return Err(AuthError.Keys(e))
+        self.set_password(name, @keys, new)
+
+    # Give `name` the password `new`, opening its keys with the recovery
+    # code `code`, and save the store. The keys stay the same, and so does
+    # the code. A code that opens nothing answers Rejected after the same
+    # delay, throttle and work as a wrong password; a mistyped one is
+    # BadRecoveryCode, before any of them.
+    pub fn recover(self: @&Authd<H>, name: StrView, code: StrView,
+                   new: StrView) -> Result<(), AuthError>
+        let now: i64 = self.host.now_ms()
+        if self.throttle.is_locked(name, now)
+            self.host.sleep_ms(REJECT_DELAY_MS)
+            return Err(AuthError.Throttled)
+        let typed: RecoveryCode = match RecoveryCode.parse(code)
+            Ok(c) => c
+            Err(e) => return Err(AuthError.BadRecoveryCode(e))
+        if new.is_empty()
+            return Err(AuthError.EmptyPassword)
+        let opened: Option<UserKeys> = match self.store.find(name)
+            Some(a) =>
+                match a.keys.open(typed.secret(), KeySlot.Recovery, a.id)
+                    Ok(keys) => Some(keys)
+                    Err(_) => None
+            None => self.decoy_keys(code)
+        match opened
+            Some(keys) =>
+                self.throttle.forget(name)
+                self.set_password(name, @keys, new)
+            None =>
+                self.throttle.record_failure(name, now)
+                self.host.sleep_ms(REJECT_DELAY_MS)
+                Err(AuthError.Rejected)
 
     # Whether `admin` may add an account: anyone while there are none, then
     # only an administrator whose password checks out.
@@ -259,6 +336,71 @@ impl<H: Host> Authd<H>
             true => None
             false => None
 
+    # No keys, after the Argon2id work opening a real account's would cost.
+    fn decoy_keys(self: @Authd<H>, code: StrView) -> Option<UserKeys>
+        match self.decoy.matches(code)
+            true => None
+            false => None
+
+    # The account whose login created `job`, while its session lasts.
+    fn session_account(self: @Authd<H>, job: JobId) -> Option<AccountId>
+        for i in 0..self.sessions.len()
+            let s: @Session = @self.sessions[i]
+            if s.job.eq(job)
+                return Some(s.account)
+        None
+
+    # Give `name` a hash of `new` and `keys` sealed under it, and save the
+    # store; on a failed save the account keeps its old password.
+    fn set_password(self: @&Authd<H>, name: StrView, keys: @UserKeys,
+                    new: StrView) -> Result<(), AuthError>
+        let hash = self.new_hash(new)?
+        let id: AccountId = match self.store.find(name)
+            Some(a) => a.id
+            None => return Err(AuthError.Rejected)
+        let sealed: SealedKeys = self.seal(keys, new.as_bytes(), KeySlot.Password, id)?
+        let account: @&Account = match self.store.find_mut(name)
+            Some(a) => a
+            None => return Err(AuthError.Rejected)
+        let previous_hash: PasswordHash = account.hash
+        let previous_keys: SealedKeys = account.keys.by_password
+        account.hash = hash
+        account.keys.by_password = sealed
+        match self.store.save()
+            Ok(_) => Ok(())
+            Err(e) =>
+                match self.store.find_mut(name)
+                    Some(a) =>
+                        a.hash = previous_hash
+                        a.keys.by_password = previous_keys
+                    None => pass
+                Err(AuthError.Store(e))
+
+    # `keys` sealed under `secret` as `slot` of `account`'s copies, with a
+    # fresh salt and nonce.
+    fn seal(self: @&Authd<H>, keys: @UserKeys, secret: [u8], slot: KeySlot,
+            account: AccountId) -> Result<SealedKeys, AuthError>
+        var fresh = SealNonces { salt: [0; KEY_SALT_LEN], nonce: [0; NONCE_LEN] }
+        self.fill(@fresh.salt)?
+        self.fill(@fresh.nonce)?
+        match keys.seal(secret, slot, account, fresh, @self.params)
+            Ok(s) => Ok(s)
+            Err(e) => Err(AuthError.Keys(e))
+
+    # A recovery code from the host's random bytes.
+    fn new_recovery_code(self: @&Authd<H>) -> Result<RecoveryCode, AuthError>
+        var secret: [RECOVERY_SECRET_BYTES]u8 = [0; RECOVERY_SECRET_BYTES]
+        let view: [u8] = @secret
+        defer view.secure_zero()
+        self.fill(view)?
+        Ok(RecoveryCode.from_secret(secret))
+
+    # Fill `out` with the host's random bytes.
+    fn fill(self: @&Authd<H>, out: [u8]) -> Result<(), AuthError>
+        match self.host.fill_random(out)
+            Ok(_) => Ok(())
+            Err(e) => Err(AuthError.Entropy(e))
+
     # The account `password` opens, as an AuthError when it opens none.
     fn accepted(self: @&Authd<H>, name: StrView,
                 password: StrView) -> Result<AccountId, AuthError>
@@ -272,9 +414,7 @@ impl<H: Host> Authd<H>
         if password.is_empty()
             return Err(AuthError.EmptyPassword)
         var salt: [16]u8 = [0; 16]
-        match self.host.fill_random(@salt)
-            Ok(_) => pass
-            Err(e) => return Err(AuthError.Entropy(e))
+        self.fill(@salt)?
         match PasswordHash.new(password, salt, @self.params)
             Ok(h) => Ok(h)
             Err(e) => Err(AuthError.Hash(e))
