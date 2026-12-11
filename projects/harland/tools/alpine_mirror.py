@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""A local Alpine `main` mirror for the lx boot tests, over plain HTTP.
+
+Serves the real, signed APKINDEX.tar.gz of the release a minirootfs comes
+from, and the .apk files of the packages named, at
+
+  http://127.0.0.1:PORT/alpine/main/x86_64/APKINDEX.tar.gz
+  http://127.0.0.1:PORT/alpine/main/x86_64/<name>-<version>.apk
+
+so a guest behind QEMU's user network adds `http://10.0.2.2:PORT/alpine/main`
+to /etc/apk/repositories. The index and the packages are fetched from
+dl-cdn once and cached beside alpine_tree.py's (alpine_tree.cache_dir), so
+the index and every .apk served always agree. Each package's dependencies
+must all be provided by what the minirootfs already has installed: `apk
+add` then fetches only the packages named.
+
+  alpine_mirror.py serve --port PORT --log FILE --minirootfs TAR [--lifetime S] PKG...
+
+Prints `ready <repository path>` once it listens. Every request is logged
+to FILE as `GET <path> <status> <bytes>`. Exit 3 when PORT is taken, 1 on
+any other failure.
+"""
+
+import argparse
+import http.server
+import os
+import sys
+import tarfile
+import threading
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from alpine_tree import ARCH, cache_dir, fetch  # noqa: E402
+
+CDN = "https://dl-cdn.alpinelinux.org/alpine/"
+REPO = "main"
+SERVED_ROOT = "/alpine/" + REPO + "/" + ARCH + "/"
+EXIT_PORT_TAKEN = 3
+
+
+def tar_member(tar, name):
+    for candidate in (name, "./" + name):
+        try:
+            member = tar.extractfile(candidate)
+        except KeyError:
+            continue
+        if member is not None:
+            return member.read()
+    raise SystemExit("no " + name + " in the minirootfs")
+
+
+def minirootfs_facts(path):
+    """The release branch (`v3.25`) and every name the installed db provides."""
+    with tarfile.open(path, "r:gz") as tar:
+        release = tar_member(tar, "etc/alpine-release").decode().strip()
+        installed = tar_member(tar, "lib/apk/db/installed").decode("utf-8", "replace")
+    parts = release.split(".")
+    if len(parts) < 2:
+        raise SystemExit("not an Alpine release: " + release)
+    provided = set()
+    for entry in parse_index(installed):
+        provided.add(entry["P"][0])
+        for item in entry.get("p", []):
+            for prov in item.split():
+                provided.add(prov.split("=", 1)[0])
+    return "v" + parts[0] + "." + parts[1], provided
+
+
+def parse_index(text):
+    entries = []
+    cur = {}
+    for line in text.split("\n"):
+        if line == "":
+            if cur.get("P"):
+                entries.append(cur)
+            cur = {}
+        elif len(line) > 2 and line[1] == ":":
+            cur.setdefault(line[0], []).append(line[2:])
+    if cur.get("P"):
+        entries.append(cur)
+    return entries
+
+
+def read_index(path):
+    with tarfile.open(path, "r:gz") as tar:
+        member = tar.extractfile("APKINDEX")
+        if member is None:
+            raise SystemExit("APKINDEX missing in " + path)
+        return parse_index(member.read().decode("utf-8", "replace"))
+
+
+def dep_name(dep):
+    for sep in ("=", ">", "<", "~"):
+        dep = dep.split(sep, 1)[0]
+    return dep
+
+
+def prepare(branch, provided, names):
+    """The files to serve: {served name: cached path}."""
+    upstream = CDN + branch + "/" + REPO + "/" + ARCH + "/"
+    cache = cache_dir()
+    index_path = fetch(upstream + "APKINDEX.tar.gz",
+                       os.path.join(cache, "APKINDEX-" + branch + "-" + REPO + ".tar.gz"))
+    by_name = {e["P"][0]: e for e in read_index(index_path)}
+    files = {"APKINDEX.tar.gz": index_path}
+    for name in names:
+        entry = by_name.get(name)
+        if entry is None:
+            raise SystemExit(name + " is not in " + branch + "/" + REPO)
+        for item in entry.get("D", []):
+            for dep in item.split():
+                if not dep.startswith("!") and dep_name(dep) not in provided:
+                    raise SystemExit(name + " needs " + dep + ", which the minirootfs does not have")
+        apk = name + "-" + entry["V"][0] + ".apk"
+        files[apk] = fetch(upstream + apk, os.path.join(cache, apk))
+    return files
+
+
+class Mirror(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, port, files, log):
+        self.files = files
+        self.log = log
+        self.log_lock = threading.Lock()
+        super().__init__(("127.0.0.1", port), Handler)
+
+    def record(self, line):
+        with self.log_lock:
+            self.log.write(line + "\n")
+            self.log.flush()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def send_file(self, with_body):
+        path = self.path.split("?", 1)[0]
+        name = path[len(SERVED_ROOT):] if path.startswith(SERVED_ROOT) else None
+        source = self.server.files.get(name) if name else None
+        if source is None:
+            body = b"not on this mirror\n"
+            self.send_response(404)
+        else:
+            with open(source, "rb") as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if with_body:
+            self.wfile.write(body)
+        self.server.record("%s %s %d %d" % (self.command, path, 200 if source else 404, len(body)))
+
+    def do_GET(self):
+        self.send_file(True)
+
+    def do_HEAD(self):
+        self.send_file(False)
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+def serve(args):
+    branch, provided = minirootfs_facts(args.minirootfs)
+    files = prepare(branch, provided, args.packages)
+    log = open(args.log, "a", encoding="utf-8")
+    try:
+        mirror = Mirror(args.port, files, log)
+    except OSError as e:
+        print("port %d: %s" % (args.port, e), file=sys.stderr)
+        sys.exit(EXIT_PORT_TAKEN)
+    mirror.record("serving %s from %s: %s" % (SERVED_ROOT, branch, " ".join(sorted(files))))
+    if args.lifetime > 0:
+        threading.Timer(args.lifetime, mirror.shutdown).start()
+    print("ready", SERVED_ROOT.rsplit("/" + ARCH + "/", 1)[0], flush=True)
+    mirror.serve_forever()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("serve")
+    s.add_argument("--port", type=int, required=True)
+    s.add_argument("--log", required=True)
+    s.add_argument("--minirootfs", required=True)
+    s.add_argument("--lifetime", type=int, default=0, help="seconds, then exit (0: until killed)")
+    s.add_argument("packages", nargs="+")
+    args = parser.parse_args()
+    serve(args)
+
+
+if __name__ == "__main__":
+    main()

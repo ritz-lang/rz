@@ -1,0 +1,185 @@
+# netlink: lib.netsvc's NetLink over libnet, for /bin/linux on Harland.
+#
+# The process has one exchange with netd. Its calls never wait; `wait`
+# wakes netd for the requests made and parks on the exchange (ShmWait).
+
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.net_record { net_addr_into }
+import ritzlib.option { Option }
+import ritzlib.span { span_of_bytes }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+
+import driver_abi.link { NetAddr }
+import libnet.client {
+    BindResult, CloseResult, NetExchange, RecvResult, SendResult, TcpConnectOutcome,
+    TcpReadOutcome, TcpRequestOutcome, TcpWriteOutcome,
+}
+import libnet.ring { AppBytes, app_ev_ring, app_req_ring }
+import libnet.session { ParkNotice, Session }
+import lib.netcall { Inet4, EBADF, errno_of }
+import lib.netsvc { Got, NetLink, ReadOnce, Step }
+
+const LEASE_POLL_MS: i32 = 50
+
+# libnet's exchange and the session it lies over. All zero is a link that
+# has not attached, so /bin/linux keeps one in static memory: the exchange
+# is over 1 MiB.
+pub struct HarlandLink
+    exchange: NetExchange
+    session: Session
+    attached: bool
+    dgram: AppBytes
+
+# netd's address record, while it holds a lease.
+fn lease() -> Option<NetAddr>
+    var record: NetAddr
+    match net_addr_into(span_of_bytes<NetAddr>(@&record))
+        Ok(_) =>
+            if record.configured != 0
+                return Some(record)
+            None
+        Err(_) => None
+
+# True once netd holds a lease, waiting at most `wait_ms` for one.
+pub fn network_up(wait_ms: i64) -> bool
+    let until: i64 = now_millis() + wait_ms
+    loop
+        if lease().is_some()
+            return true
+        if now_millis() >= until
+            return false
+        sleep_ms(LEASE_POLL_MS)
+
+fn socket_addr(addr: Inet4) -> SocketAddr
+    SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(addr.ip)), addr.port)
+
+[[target_os = "harland"]]
+fn open_session() -> Option<Session>
+    match Session.attach()
+        Ok(session) => Some(session)
+        Err(_) => None
+
+[[target_os = "linux"]]
+fn open_session() -> Option<Session>
+    None
+
+[[target_os = "harland"]]
+fn park_session(session: @Session, published: u32, ms: u64, writer: bool) -> bool
+    session.wake(published)
+    if ms == 0
+        return true
+    let notice: ParkNotice = if writer then session.park_writer(ms) else session.park(ms)
+    match notice
+        ParkNotice.ServiceGone => false
+        ParkNotice.Inbox(_) => true
+        ParkNotice.Woke => true
+
+[[target_os = "linux"]]
+fn park_session(session: @Session, published: u32, ms: u64, writer: bool) -> bool
+    false
+
+[[target_os = "harland"]]
+fn close_session(session: @Session)
+    session.release()
+
+[[target_os = "linux"]]
+fn close_session(session: @Session)
+    pass
+
+impl NetLink for HarlandLink
+    fn attach(self: @&HarlandLink, wait_ms: i64) -> bool
+        if self.attached
+            return true
+        if not network_up(wait_ms)
+            return false
+        match open_session()
+            Some(session) =>
+                self.session = session
+                self.exchange.init(app_req_ring(session.region), app_ev_ring(session.region))
+                self.attached = true
+            None => pass
+        self.attached
+
+    fn lease_dns(self: @HarlandLink) -> Option<[4]u8>
+        match lease()
+            Some(rec) =>
+                if rec.dns_count > 0
+                    return Some(rec.dns[0])
+                None
+            None => None
+
+    fn now_ms(self: @HarlandLink) -> i64
+        now_millis()
+
+    fn wait(self: @&HarlandLink, ms: i64, writer: bool) -> bool
+        if not self.attached
+            if ms > 0
+                sleep_ms(ms as i32)
+            return true
+        let span: u64 = if ms < 0 then 0 else ms as u64
+        park_session(@self.session, self.exchange.take_published(), span, writer)
+
+    fn tcp_connect(self: @&HarlandLink, peer: Inet4) -> Step
+        match self.exchange.tcp_connect(socket_addr(peer))
+            TcpConnectOutcome.Connected(h) => Step.Done(h as i64)
+            TcpConnectOutcome.Pending => Step.Later
+            TcpConnectOutcome.Failed(e) => Step.Failed(errno_of(e))
+
+    fn tcp_read(self: @&HarlandLink, handle: u32, out: [u8]) -> ReadOnce
+        match self.exchange.tcp_read(handle, out)
+            TcpReadOutcome.Data(n) => ReadOnce.Got(Got { n: n, from: Inet4.any() })
+            TcpReadOutcome.Eof => ReadOnce.Got(Got { n: 0, from: Inet4.any() })
+            TcpReadOutcome.Empty => ReadOnce.Nothing
+            TcpReadOutcome.Failed(e) => ReadOnce.Failed(errno_of(e))
+
+    fn tcp_write(self: @&HarlandLink, handle: u32, bytes: [u8]) -> Step
+        match self.exchange.tcp_write(handle, bytes)
+            TcpWriteOutcome.Written(n) => Step.Done(n)
+            TcpWriteOutcome.Failed(e) => Step.Failed(errno_of(e))
+
+    fn tcp_shutdown(self: @&HarlandLink, handle: u32) -> Step
+        match self.exchange.tcp_shutdown(handle)
+            TcpRequestOutcome.Sent => Step.Done(0)
+            TcpRequestOutcome.Pending => Step.Later
+            TcpRequestOutcome.Failed(e) => Step.Failed(errno_of(e))
+
+    fn tcp_release(self: @&HarlandLink, handle: u32)
+        self.exchange.tcp_release(handle)
+
+    fn udp_bind(self: @&HarlandLink) -> Step
+        match self.exchange.net_bind(0)
+            BindResult.Bound(h) => Step.Done(h as i64)
+            BindResult.Pending => Step.Later
+            BindResult.Err(code) => Step.Failed(code as i64)
+
+    fn udp_send(self: @&HarlandLink, handle: u32, bytes: [u8], to: Inet4) -> Step
+        match self.exchange.net_send_to(handle, bytes, to.ip, to.port, None)
+            SendResult.Sent => Step.Done(bytes.len)
+            SendResult.Pending => Step.Later
+            SendResult.Err(code) => Step.Failed(code as i64)
+            SendResult.BadF => Step.Failed(EBADF)
+
+    fn udp_recv(self: @&HarlandLink, handle: u32, out: [u8]) -> ReadOnce
+        match self.exchange.net_recv_from(handle, @&self.dgram)
+            RecvResult.Datagram(d) =>
+                let len: i64 = d.length as i64
+                let n: i64 = if len < out.len then len else out.len
+                for i in 0..n
+                    out[i] = self.dgram[i]
+                ReadOnce.Got(Got { n: n, from: Inet4 { ip: d.addr.v4_octets(), port: d.port } })
+            RecvResult.Empty => ReadOnce.Nothing
+            RecvResult.Err(code) => ReadOnce.Failed(code as i64)
+            RecvResult.BadF => ReadOnce.Failed(EBADF)
+
+    fn udp_close(self: @&HarlandLink, handle: u32) -> Step
+        match self.exchange.net_close(handle)
+            CloseResult.Closed => Step.Done(0)
+            CloseResult.Pending => Step.Later
+            CloseResult.Err(code) => Step.Failed(code as i64)
+            CloseResult.BadF => Step.Failed(EBADF)
+
+    fn detach(self: @&HarlandLink)
+        if self.attached
+            close_session(@self.session)
+            self.attached = false
