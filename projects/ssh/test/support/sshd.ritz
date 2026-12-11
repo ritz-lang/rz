@@ -4,12 +4,13 @@
 # port with a generated host key, in a private sandbox directory, and kill it
 # when the fixture drops. The caller passes the authentication lines of the
 # config, so one fixture serves publickey, password and keyboard-interactive.
-# Also here: tool lookup with a stated skip, a connected socket with a
-# receive timeout, and an identity loaded from a private key file. Nothing
-# leaves the host; a test whose tool is missing says so.
+# Also here: an ssh-agent holding a test's key, tool lookup with a stated
+# skip, a connected socket with a receive timeout, and an identity loaded
+# from a private key file. Nothing leaves the host; a test whose tool is
+# missing says so.
 
 import ritzlib.command { find_command }
-import ritzlib.fs { is_file, read_file, write_file }
+import ritzlib.fs { is_file, mkdir, read_file, remove_dir_all, write_file }
 import ritzlib.net { Socket, socket_tcp }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -33,6 +34,8 @@ pub const MAX_ROUNDS: i64 = 500
 const RECV_TIMEOUT_MS: i32 = 10000
 const CONNECT_ATTEMPTS: i64 = 100
 const CONNECT_RETRY_MS: i64 = 50
+const AGENT_ATTEMPTS: i64 = 500
+const AGENT_RETRY_MS: i64 = 20
 
 # The system CSPRNG, for a real connection.
 pub struct SystemRng
@@ -201,6 +204,68 @@ pub fn connect(port: i32) -> Option<Socket>
                     assert false, "the connection has a receive timeout"
             Some(socket)
         None => None
+
+# A running ssh-agent on a private socket, holding the keys a test loaded;
+# killed, and its socket directory removed, when this drops.
+pub struct SshAgent
+    socket: String                 # the SSH_AUTH_SOCK value
+    socket_dir: String
+    pid_path: String
+
+impl Drop for SshAgent
+    fn drop(self: @&SshAgent)
+        var kill: String = string_with_cap(self.pid_path.len() + 32)
+        format_into(@&kill, "kill $(cat {self.pid_path.as_view()}) 2>/dev/null")
+        shell(kill.as_view())
+        remove_dir_all(self.socket_dir.as_view())
+
+impl SshAgent
+    # The agent's socket path, the value SSH_AUTH_SOCK names.
+    pub fn socket(self: @SshAgent) -> StrView
+        self.socket.as_view()
+
+# Start `agent_bin` on a fresh socket and load the private key at `key` with
+# `add_bin`. ssh-agent returns before it has bound
+# its socket, so ssh-add is retried for up to ten seconds: a loaded gate host
+# can take that long.
+[[test_helper]]
+pub fn start_agent(agent_bin: StrView, add_bin: StrView, key: StrView) -> Option<SshAgent>
+    let socket_dir: String = agent_socket_dir()
+    match mkdir(socket_dir.as_view(), PRIVATE_DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the agent socket directory is creatable"
+            return None
+    let socket: String = path_in(socket_dir.as_view(), "agent.sock")
+    let pid_path: String = path_in(socket_dir.as_view(), "agent.pid")
+    var start: String = string_with_cap(300)
+    format_into(@&start,
+        "{agent_bin} -D -a {socket.as_view()} >/dev/null 2>&1 & echo $! > {pid_path.as_view()}")
+    let started: bool = shell(start.as_view())
+    let agent: SshAgent = SshAgent { socket: socket, socket_dir: socket_dir, pid_path: pid_path }
+    if not started
+        assert false, "ssh-agent starts"
+        return None
+    var agent_env: String = string_with_cap(agent.socket.len() + 20)
+    format_into(@&agent_env, "SSH_AUTH_SOCK={agent.socket.as_view()}")
+    let env: [1]StrView = [agent_env.as_view()]
+    let add_args: [1]StrView = [key]
+    for _ in 0..AGENT_ATTEMPTS
+        match exec_capture(add_bin, @add_args, @env, "")
+            Ok(captured) =>
+                if captured.status.exit_code == 0
+                    return Some(agent)
+            Err(_) => pass
+        sleep_ms(AGENT_RETRY_MS)
+    assert false, "ssh-add loads the key into the agent"
+    None
+
+# The `<type> <base64>` that known_hosts holds, from a .pub line
+# `<type> <base64> <comment>`; a view into `line`.
+pub fn public_key_text(line: StrView) -> StrView
+    let type_end: i64 = line.find_byte(' ')
+    let rest: StrView = line.skip(type_end + 1)
+    line.take(type_end + 1 + rest.find_byte(' '))
 
 # An OpenSSH private key file, opened with `passphrase`, as an identity.
 [[test_helper]]

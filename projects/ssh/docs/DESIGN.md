@@ -278,8 +278,15 @@ a malicious server. They are not assumed to control the client's machine.
 - **Integration: a throwaway OpenSSH `sshd` on 127.0.0.1.** The test starts a
   local `sshd` with a generated host key on a scratch port and connects to
   it. It is hermetic: nothing leaves the host and no external host is
-  contacted. If no `sshd` binary is present the test is **skipped with a
-  stated reason** — it is never reported as passed. A local `ssh`/`sshd`
+  contacted. Our built `ssh` logs in with a key file and through a real
+  `ssh-agent` with no `-i`, runs a command and returns its exit status, gives
+  a raw-tty shell on a pty (window change, `~?`, `~.`), asks on first contact
+  with the key's SHA256 fingerprint and records it, and refuses a changed
+  key. A non-root sshd can verify no one's password, so password and
+  keyboard-interactive are proved against it only to the server's FAILURE
+  answer; a password that logs in is the manual acceptance below. If no
+  `sshd` binary is present the test is **skipped with a stated reason** — it
+  is never reported as passed. A local `ssh`/`sshd`
   invocation passes `-F /dev/null` so a developer's own config cannot change
   what the test exercises.
 - **Guest: the shipped Harland `/bin/ssh` against the same sshd.**
@@ -295,9 +302,10 @@ a malicious server. They are not assumed to control the client's machine.
 - **Manual acceptance outside CI: `test.rebex.net` and `git@github.com`.**
   `test.rebex.net` (user `demo`, password `password`) exercises password and
   keyboard-interactive authentication, an `exec` command and an interactive
-  `shell` against a real OpenSSH server. `git@github.com` exercises
+  `shell` against a server that is not OpenSSH. `git@github.com` exercises
   `publickey` authentication with an `ssh-ed25519` key. A human runs these by
-  hand; they are never in CI and never gate a merge.
+  hand; they are never in CI and never gate a merge. The runs and their
+  output are in [ACCEPTANCE.md](ACCEPTANCE.md).
 - **Failure paths have tests.** A bad tag, a short packet, a changed host key,
   a missing strict-KEX offer and a truncated name-list each have a test that
   reaches the error.

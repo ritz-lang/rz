@@ -5,7 +5,8 @@
 # real ~/.ssh is read or written. They cover what the client settles before
 # user authentication: a first contact under accept-new records the key, a
 # strict client refuses an unknown key, a changed key is refused under every
-# policy, and an unreachable host or a bad option exits 255. Without sshd a
+# policy, and an unreachable host or a bad option exits 255; then a login
+# with a key file and one through ssh-agent. Without sshd a
 # test reports SKIPPED with the reason, never a pass.
 
 import ritzlib.fs { mkdir, path_exists, path_join, read_file, remove_dir_all, write_file }
@@ -20,7 +21,8 @@ import ritzlib.strview { StrView }
 import ritzlib.testlib { Captured, buf_contains, exec_capture, sandbox_path }
 
 import test.support.sshd {
-    PRIVATE_DIR_MODE, Sshd, connect, find_tool, missing, path_in, read_text, start_publickey_sshd
+    PRIVATE_DIR_MODE, SshAgent, Sshd, connect, find_tool, missing, path_in, public_key_text,
+    read_text, start_agent, start_publickey_sshd
 }
 
 # The runner reports a test's status 77 as SKIPPED.
@@ -119,11 +121,7 @@ fn host_field(scene: @Scene) -> String
 
 # The sshd's key as `<type> <base64>`, without the .pub comment.
 fn host_key_text(scene: @Scene) -> StrView
-    let line: StrView = scene.host_key_line.as_view()
-    let first_space: i64 = line.find_byte(' ')
-    let rest: StrView = line.skip(first_space + 1)
-    let second_space: i64 = rest.find_byte(' ')
-    line.take(first_space + 1 + second_space)
+    public_key_text(scene.host_key_line.as_view())
 
 [[test]]
 fn test_ssh_accept_new_records_the_host_key() -> i32
@@ -247,12 +245,18 @@ fn test_ssh_bad_usage_exits_255() -> i32
             assert false, "our ssh runs"
     0
 
-# Log in to a fresh sshd with a generated key and run `command` with `stdin`
-# as its input. With `trust_first` the host key is planted in known_hosts
-# and checked strictly, so the output is only the command's; else it is
-# accepted as new. None after saying why the test cannot run.
+# How the client key reaches our ssh.
+enum KeyRoute
+    IdentityFile                # `-i <key>`
+    Agent                       # an ssh-agent at SSH_AUTH_SOCK, no `-i`
+
+# Log in to a fresh sshd with a generated key, offered by `route`, and run
+# `command` with `stdin` as its input. With `trust_first` the host key is
+# planted in known_hosts and checked strictly, so the output is only the
+# command's; else it is accepted as new. None after saying why the test
+# cannot run.
 [[test_helper]]
-fn run_logged_in(name: StrView, command: StrView, stdin: StrView,
+fn run_logged_in(name: StrView, route: KeyRoute, command: StrView, stdin: StrView,
                  trust_first: bool) -> Option<Captured>
     let user: StrView = match env_get("USER")
         Some(value) => value
@@ -293,12 +297,45 @@ fn run_logged_in(name: StrView, command: StrView, stdin: StrView,
     format_into(@&port, "{scene.sshd.port}")
     var home: String = string_new()
     format_into(@&home, "HOME={scene.dir.as_view()}")
-    let env: [2]StrView = [home.as_view(), user_env.as_view()]
-    let args: [10]StrView = [
-        "-o", checking, "-o", kh_option.as_view(),
-        "-i", key.as_view(), "-p", port.as_view(), "127.0.0.1", command
-    ]
-    match exec_capture(our_ssh(), @args, @env, span_from_strview(stdin))
+    var env: Vec<StrView> = vec_new<StrView>()
+    env.push(home.as_view())
+    env.push(user_env.as_view())
+    var args: Vec<StrView> = vec_new<StrView>()
+    args.push("-o")
+    args.push(checking)
+    args.push("-o")
+    args.push(kh_option.as_view())
+    # The agent, when there is one, lives until ssh has run.
+    var held_agent: Option<SshAgent> = None
+    var agent_env: String = string_new()
+    match route
+        KeyRoute.IdentityFile =>
+            args.push("-i")
+            args.push(key.as_view())
+        KeyRoute.Agent =>
+            let agent_bin: String = match find_tool("ssh-agent", "/usr/bin/ssh-agent")
+                Some(path) => path
+                None =>
+                    missing("ssh-agent")
+                    return None
+            let add_bin: String = match find_tool("ssh-add", "/usr/bin/ssh-add")
+                Some(path) => path
+                None =>
+                    missing("ssh-add")
+                    return None
+            let held: SshAgent = match start_agent(agent_bin.as_view(), add_bin.as_view(),
+                                                   key.as_view())
+                Some(value) => value
+                None => return None
+            format_into(@&agent_env, "SSH_AUTH_SOCK={held.socket()}")
+            env.push(agent_env.as_view())
+            held_agent = Some(held)
+    args.push("-p")
+    args.push(port.as_view())
+    args.push("127.0.0.1")
+    args.push(command)
+    match exec_capture(our_ssh(), span_from_vec<StrView>(@args), span_from_vec<StrView>(@env),
+                       span_from_strview(stdin))
         Ok(run) => Some(run)
         Err(_) =>
             assert false, "our ssh runs"
@@ -306,7 +343,7 @@ fn run_logged_in(name: StrView, command: StrView, stdin: StrView,
 
 [[test]]
 fn test_ssh_logs_in_with_an_identity_file() -> i32
-    let run: Captured = match run_logged_in("ssh_login", "true", "", false)
+    let run: Captured = match run_logged_in("ssh_login", KeyRoute.IdentityFile, "true", "", false)
         Some(value) => value
         None => return SKIP_STATUS
     if run.status.exit_code != 0
@@ -319,10 +356,22 @@ fn test_ssh_logs_in_with_an_identity_file() -> i32
 
 [[test]]
 fn test_ssh_forwards_stdin_to_the_remote_command() -> i32
-    let run: Captured = match run_logged_in("ssh_stdin", "cat; exit 7", "piped line\n", true)
+    let run: Captured = match run_logged_in("ssh_stdin", KeyRoute.IdentityFile, "cat; exit 7",
+                                            "piped line\n", true)
         Some(value) => value
         None => return SKIP_STATUS
     assert run.status.exit_code == 7, "the remote status after stdin ends"
     let output: [u8] = run.output()
     assert output.as_strview().eq("piped line\n"), "cat echoes what ssh read from stdin"
+    0
+
+[[test]]
+fn test_ssh_logs_in_through_the_agent_without_an_identity_file() -> i32
+    let run: Captured = match run_logged_in("ssh_agent_login", KeyRoute.Agent, "echo via-agent",
+                                            "", true)
+        Some(value) => value
+        None => return SKIP_STATUS
+    assert run.status.exit_code == 0, "the login succeeds"
+    let output: [u8] = run.output()
+    assert output.as_strview().eq("via-agent\n"), "the remote command ran"
     0
