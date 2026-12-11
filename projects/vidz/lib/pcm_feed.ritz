@@ -1,0 +1,95 @@
+# pcm_feed: an AVI's PCM audio packets as the output's 48 kHz stereo s16,
+# through audio's resampler, a packet at a time.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+
+import audio.filter { HALF_TAPS }
+import audio.resample { ResampleError, Resampler }
+import audio.sample { u8_to_s16 }
+import media.avi { AudioFormat }
+
+const PCM_TAG: i64 = 1                  # WAVEFORMATEX's WAVE_FORMAT_PCM
+const S16_SPAN: i64 = 65536
+const S16_LIMIT: i64 = 32768
+
+# Why an audio stream cannot be played.
+pub enum FeedError
+    NotPcm(i64)                 # the WAVEFORMATEX format tag: compressed audio
+    UnsupportedBits(i64)        # bits a sample, neither 8 nor 16
+    BadBlockAlign(i64)          # the block align, not a frame of the samples declared
+    Resample(ResampleError)
+
+impl FeedError
+    # One line for a person: what is wrong with the audio.
+    pub fn describe(self: FeedError) -> String
+        var out: String = string_new()
+        match self
+            NotPcm(tag) => format_into(@&out, "audio format {tag} is not PCM")
+            UnsupportedBits(bits) => format_into(@&out, "{bits}-bit audio is not supported")
+            BadBlockAlign(n) => format_into(@&out, "a {n}-byte audio block is not one frame")
+            Resample(e) => return e.describe()
+        out
+
+# Turns a PCM stream's packets into output frames.
+pub struct PcmFeed
+    resampler: Resampler
+    channels: i64
+    sample_bytes: i64           # 1 (unsigned 8-bit) or 2 (signed 16-bit little-endian)
+    samples: Vec<i16>           # one packet's samples, before resampling
+
+impl PcmFeed
+    # A feed for a stream of `format`. NotPcm, UnsupportedBits or
+    # BadBlockAlign for a format it cannot read; Resample for a rate or a
+    # channel count the resampler refuses.
+    pub fn new(format: @AudioFormat) -> Result<PcmFeed, FeedError>
+        if format.format_tag != PCM_TAG
+            return Err(FeedError.NotPcm(format.format_tag))
+        let sample_bytes: i64 = match format.bits_per_sample
+            8 => 1
+            16 => 2
+            _ => return Err(FeedError.UnsupportedBits(format.bits_per_sample))
+        if format.block_align != sample_bytes * format.channels
+            return Err(FeedError.BadBlockAlign(format.block_align))
+        let resampler: Resampler = match Resampler.new(format.sample_rate, format.channels)
+            Ok(r) => r
+            Err(e) => return Err(FeedError.Resample(e))
+        Ok(PcmFeed {
+            resampler: resampler,
+            channels: format.channels,
+            sample_bytes: sample_bytes,
+            samples: vec_new<i16>()
+        })
+
+    # Append to `out` the 48 kHz stereo frames that `packet`, whole frames of
+    # the stream's PCM, completes. Output lags input by the resampler's
+    # filter until `flush`. Resample(PartialFrame) when the packet is not
+    # whole frames.
+    pub fn push(self: @&PcmFeed, packet: [u8], out: @&Vec<i16>) -> Result<(), FeedError>
+        self.samples.clear()
+        var at: i64 = 0
+        while at + self.sample_bytes <= packet.len
+            self.samples.push(self.sample_at(packet, at))
+            at += self.sample_bytes
+        if at != packet.len
+            let samples: i64 = packet.len / self.sample_bytes
+            return Err(FeedError.Resample(ResampleError.PartialFrame(samples)))
+        match self.resampler.push(self.samples[0..self.samples.len()], out)
+            Ok(_) => Ok(())
+            Err(e) => Err(FeedError.Resample(e))
+
+    # Append to `out` the output the filter still holds back, followed by
+    # silence: the end of the stream.
+    pub fn flush(self: @&PcmFeed, out: @&Vec<i16>) -> Result<(), FeedError>
+        self.samples.clear()
+        for _ in 0..(HALF_TAPS * self.channels)
+            self.samples.push(0)
+        match self.resampler.push(self.samples[0..self.samples.len()], out)
+            Ok(_) => Ok(())
+            Err(e) => Err(FeedError.Resample(e))
+
+    fn sample_at(self: @PcmFeed, packet: [u8], at: i64) -> i16
+        if self.sample_bytes == 1
+            return u8_to_s16(packet[at])
+        let raw: i64 = (packet[at] as i64) + (packet[at + 1] as i64) * 256
+        if raw >= S16_LIMIT then (raw - S16_SPAN) as i16 else raw as i16
