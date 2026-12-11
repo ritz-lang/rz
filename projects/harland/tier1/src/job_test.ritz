@@ -15,6 +15,9 @@
 #   15-20 ending J returns once A, B, D, E and G have exited (137 each),
 #         K with them
 #   21-23 C, outside J, still runs; K and J take no new process (Srch)
+#   24    from the root job, G's ancestry is G, E, job_test, init
+#   25    from inside J (E asking), G's ancestry ends at E, J's root
+#   26    init is outside E's session (Perm); a pid nobody has is Srch
 #
 # Exit 0 only if every step holds; a step number is the failure.
 
@@ -24,8 +27,10 @@ import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, Pipe, pipe }
 import ritzlib.job {
     Job, CAP_TYPE_JOB, ROOT_JOB_ID, JOB_RIGHT_KILL, JOB_RIGHT_INSPECT, JOB_RIGHT_GRANT, job_of,
+    process_ancestry,
 }
 import ritzlib.option { Option }
+import ritzlib.os.pid { process_id }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_of_bytes }
 import ritzlib.strview { StrView }
@@ -76,6 +81,9 @@ struct Fleet
     e: Child
     g_pid: i32
     refused: i64            # the errno E's own job_create got
+    e_chain_len: i64        # G's chain as E saw it: its length (-errno: refused)
+    e_chain_up: i64         # and its second pid
+    e_init_refused: i64     # the errno E got asking for init's chain
 
 # Steps 7-12: each process is in the job it was started in, or born into.
 fn check_members(f: @Fleet, j_id: u64, k_id: u64) -> i32
@@ -117,6 +125,47 @@ fn check_rights(j: @Job, hold: @Fd) -> i32
         Err(err) =>
             if err.code() != Errno.Perm.code()
                 return fail("spawn without SPAWN", err, 14)
+            0
+
+const INIT_PID: u64 = 1
+const NO_SUCH_PID: i32 = 0x7FFF_FFFF
+
+# Step 24: the root job is job_test's session, so G's chain runs to init.
+fn check_root_chain(f: @Fleet) -> i32
+    var chain: [8]u64 = [0; 8]
+    match process_ancestry(f.g_pid, @chain)
+        Ok(n) =>
+            let want: [4]u64 = [f.g_pid as u64, f.e.pid() as u64, process_id() as u64, INIT_PID]
+            if n != 4
+                eprint("job_test: G's ancestry is {n} long, not G, E, job_test, init\n")
+                return 24
+            for i in 0..4
+                if chain[i] != want[i]
+                    eprint("job_test: G's ancestry has {chain[i]} at {i}, not {want[i]}\n")
+                    return 24
+            0
+        Err(err) => fail("G's ancestry", err, 24)
+
+# Steps 25-26: J is E's session, so G's chain ends at E, init's is refused,
+# and a pid no process has is not found.
+fn check_ancestry(f: @Fleet) -> i32
+    let step: i32 = check_root_chain(f)
+    if step != 0
+        return step
+    if f.e_chain_len != 2 or f.e_chain_up != f.e.pid() as i64
+        eprint("job_test: from J, G's ancestry is {f.e_chain_len} long, up to {f.e_chain_up}\n")
+        return 25
+    if f.e_init_refused != Errno.Perm.code() as i64
+        eprint("job_test: from J, init's ancestry got errno {f.e_init_refused}, not Perm\n")
+        return 26
+    var chain: [1]u64 = [0; 1]
+    match process_ancestry(NO_SUCH_PID, @chain)
+        Ok(n) =>
+            eprint("job_test: a pid nobody has has an ancestry {n} long\n")
+            26
+        Err(err) =>
+            if err.code() != Errno.Srch.code()
+                return fail("ancestry of no process", err, 26)
             0
 
 # Steps 15-20: ending J returns once A, B, D, E and G have exited.
@@ -171,8 +220,8 @@ fn check_aftermath(f: @&Fleet, j: @Job, k: @Job, hold: @Fd) -> i32
         Ok(_) => 0
         Err(err) => fail("wait C", err, 21)
 
-# Steps 5-6: start A-E with `hold` as their stdin, and read G's pid and
-# E's refusal from E.
+# Steps 5-6: start A-E with `hold` as their stdin, and read from E G's
+# pid, E's refusal and the ancestry E saw.
 fn start_fleet(j: @Job, k: @Job, hold: @Fd) -> Result<Fleet, i32>
     var report: Pipe = match pipe()
         Ok(p) => p
@@ -200,15 +249,14 @@ fn start_fleet(j: @Job, k: @Job, hold: @Fd) -> Result<Fleet, i32>
     match report.write.close()
         Ok(_) => pass
         Err(err) => return Err(fail("close report", err, 5))
-    var g_pid: i64 = 0
-    var refused: i64 = 0
-    match report.read.read_exact(span_of_bytes<i64>(@&g_pid))
+    var heard: [5]i64 = [0; 5]
+    match report.read.read_exact(span_of_bytes<[5]i64>(@&heard))
         Ok(_) => pass
-        Err(err) => return Err(fail("read G's pid", err, 6))
-    match report.read.read_exact(span_of_bytes<i64>(@&refused))
-        Ok(_) => pass
-        Err(err) => return Err(fail("read E's refusal", err, 6))
-    Ok(Fleet { a: a, b: b, c: c, d: d, e: e, g_pid: g_pid as i32, refused: refused })
+        Err(err) => return Err(fail("read E's report", err, 6))
+    Ok(Fleet {
+        a: a, b: b, c: c, d: d, e: e, g_pid: heard[0] as i32, refused: heard[1],
+        e_chain_len: heard[2], e_chain_up: heard[3], e_init_refused: heard[4],
+    })
 
 pub fn main() -> i32
     let root: Job = Job.from_handle(seeded_handle(0))
@@ -242,6 +290,8 @@ pub fn main() -> i32
         Err(step) => return step
     var step: i32 = check_members(@fleet, j_id, k_id)
     if step == 0
+        step = check_ancestry(@fleet)
+    if step == 0
         step = check_rights(@j, @hold.read)
     if step == 0
         step = check_end(@&fleet, @j)
@@ -249,5 +299,5 @@ pub fn main() -> i32
         step = check_aftermath(@&fleet, @j, @k, @hold.read)
     if step != 0
         return step
-    print("[job_test] PASS: a job ends as a whole with its child jobs, and holds its processes\n")
+    print("[job_test] PASS: jobs end as a whole, hold their processes, bound their ancestry\n")
     0

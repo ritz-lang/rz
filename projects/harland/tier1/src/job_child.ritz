@@ -5,17 +5,20 @@
 #                    end stops it: its exit is 137.
 #   job_child nest   start `job_child wait` (stdin and stdout shared), then
 #                    try to make a job of its own with the handle at index
-#                    0, which is not a JOB capability. Writes the
-#                    grandchild's pid and the refusal's errno code to
-#                    stdout, eight bytes each, then waits as `wait` does.
+#                    0, which is not a JOB capability, and ask for the
+#                    ancestry of the grandchild and of init. Writes the
+#                    grandchild's pid, the refusal's errno code, the
+#                    grandchild's chain length, the chain's second pid and
+#                    init's ancestry errno code (0: answered) to stdout,
+#                    eight bytes each, then waits as `wait` does.
 #
-# Exit 0 at stdin's end; 1-4 for a step that failed.
+# Exit 0 at stdin's end; 1-3 for a step that failed.
 
 import ritzlib.cap { seeded_handle }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_stdin, fd_stdout }
-import ritzlib.job { Job }
+import ritzlib.job { Job, process_ancestry }
 import ritzlib.span { Span, span_of_bytes }
 import ritzlib.strview { StrView }
 
@@ -32,24 +35,35 @@ fn wait_for_eof() -> i32
                     return 0
             Err(_) => return 1
 
+# Write `value` to `out` as eight bytes: false if the write fails.
+fn send(out: @&Fd, value: i64) -> bool
+    var v: i64 = value
+    out.write_all(span_of_bytes<i64>(@&v)).is_ok()
+
 fn nest() -> i32
     let args: [2]StrView = [SELF, "wait"]
     var cmd: Command = command(SELF, @args)
     let grandchild: Child = match cmd.spawn()
         Ok(c) => c
         Err(_) => return 2
-    var pid: i64 = grandchild.pid() as i64
+    let pid: i64 = grandchild.pid() as i64
     # No handle here is a JOB capability: index 0 is the inherited CHANNEL.
-    var refused: i64 = match Job.from_handle(seeded_handle(0)).create_child()
+    let refused: i64 = match Job.from_handle(seeded_handle(0)).create_child()
+        Ok(_) => 0
+        Err(e) => e.code() as i64
+    var chain: [4]u64 = [0; 4]
+    let chain_len: i64 = match process_ancestry(grandchild.pid(), @chain)
+        Ok(n) => n
+        Err(e) => -(e.code() as i64)
+    let chain_up: i64 = chain[1] as i64
+    let init_refused: i64 = match process_ancestry(1, @chain)
         Ok(_) => 0
         Err(e) => e.code() as i64
     var out: Fd = fd_stdout()
-    match out.write_all(span_of_bytes<i64>(@&pid))
-        Ok(_) => pass
-        Err(_) => return 3
-    match out.write_all(span_of_bytes<i64>(@&refused))
-        Ok(_) => pass
-        Err(_) => return 4
+    let report: [5]i64 = [pid, refused, chain_len, chain_up, init_refused]
+    for value in report
+        if not send(@&out, value)
+            return 3
     wait_for_eof()
 
 pub fn main(args: Span<StrView>) -> i32

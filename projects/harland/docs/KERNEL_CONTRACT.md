@@ -467,7 +467,28 @@ fn sys_job_list(job: u64, pids: *u64, max: i64) -> i64   # the count
   there are. EINVAL for a negative `max`, EFAULT for a buffer the caller
   cannot write.
 - `ritzlib.job` is the typed API: `Job.create_child`, `end`, `pids`,
-  `narrow`, `job_of(pid)`, and `Command.in_job`.
+  `narrow`, `job_of(pid)`, `process_ancestry(pid, chain)`, and
+  `Command.in_job`.
+
+#### SYS_PROCESS_ANCESTRY (0x20F)
+
+```ritz
+fn sys_process_ancestry(pid: u64, chain: *u64, max: i64) -> i64   # the length
+```
+
+A process's parents, for an authority that attributes a descendant (a
+shell, `sudo`) to the app it was started by (prism docs/ELEVATION.md
+section 3.2). The caller's session is its own job and the jobs under it;
+the call needs no handle, and answers only about processes in that session.
+
+- The chain is `pid`, its parent, its parent's parent and so on, while each
+  is in the session. It ends at the session's root: the last process whose
+  parent is outside the session, or has none (init, or a process whose
+  parent exited). It writes the first `max` pids and returns the whole
+  chain's length.
+- ESRCH when no live process has `pid` (a zombie has exited), EPERM when
+  it is outside the caller's session, EINVAL for a negative `max`, EFAULT
+  for a buffer the caller cannot write.
 
 ### Capability Syscalls
 
