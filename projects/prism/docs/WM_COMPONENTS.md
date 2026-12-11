@@ -209,20 +209,27 @@ How it's drawn:
   the WM with a WM-only `SetFrame(surface, rim, width, radius)`. It is what
   [`session/chrome.ritz`](../src/session/chrome.ritz) paints by hand today,
   moved to the compositor. It costs no buffer and is repainted on a focus
-  change with no client involved. The colours come from the Iris theme
+  change with no client involved. On the wire it is `SetFrame(client,
+  surface, rim, width, radius)`: surface ids are per connection, so the WM
+  names the client as `PointerEntered` does. The ring sits outside the
+  surface's rect. The colours come from the Iris theme
   (DESIGN.md §6.3): `focus_ring` when focused, `Tone.Muted` otherwise.
 - **The title strip** is a small WM-owned surface above each window, drawn
   by `iris.ui` like any other Iris surface: a `row` holding the title `text`
-  (`.grow(1)`, `.truncate`) and a close `button` that emits
+  (`.grow(1)`, `.truncate(Truncate.End)`) and a close `button` that emits
   `WmMsg.Close(surface)`. Its height comes from `Type.Small` and `Space.S`,
-  not a constant. In the `iris.core` tree, each window is a `column` of its
-  strip and its client leaf, so the strip is laid out by the same pass as
-  the tiles.
+  not a constant. Each window's place is a column of its strip and its
+  client (`wm/chrome.ritz`, `framed`): the strip takes the place's top and
+  the client is configured to the rest, so the tiling itself is unchanged.
+  A hidden window keeps the strip's room, so showing it resizes nothing.
 - **Strips on every window**, tiles and floats alike (§8 D6). In `Full`
   only the shown window's strip is drawn. Strips off for tiles becomes a
   theme option later.
 
-T2 (#5842) builds the strip and the frame.
+T2 (#5842) builds the strip and the frame: `wm/chrome.ritz` (`TitleStrip`,
+`Chrome`, `arrange_chrome` and `handle_chrome` over a `ChromeSink`, the
+chrome's counterpart of `SurfaceSink`), `types/frame.ritz`, and prismd's
+`SetFrame` and ring (`prismd/ring.ritz`).
 
 ### 5.1 Closing
 

@@ -1,0 +1,124 @@
+# prismd/ring: the ring a surface's frame paints around it.
+#
+# The ring lies outside the surface's screen rect, `width` pixels thick. Its
+# outer corners are rounded by `radius`: a pixel whose centre falls outside
+# the corner's circle is not ring. The inner edge is the surface's own
+# square edge.
+
+import ritzlib.option { Option }
+import types.frame { Frame }
+import types.rect { Rect }
+import prismd.blend { OPAQUE_ALPHA, dimmed, faded, over }
+
+# The thickest ring drawn, in pixels: a wider frame is drawn this wide, so a
+# width off the wire cannot overflow the screen arithmetic.
+const MAX_RING_WIDTH: u32 = 255
+
+# A frame placed around one surface on the screen.
+pub struct Ring
+    rim: u32                    # premultiplied 0xAARRGGBB
+    inner: Rect                 # the surface's screen rect
+    outer: Rect                 # the ring's outer edge
+    radius: i64                 # held to half the outer rect's shorter side
+
+impl Ring
+    # The ring `frame` draws around the screen rect `inner`, or None when
+    # the frame draws nothing or the surface covers no pixels.
+    pub fn around(inner: Rect, frame: @Frame) -> Option<Ring>
+        if not frame.is_drawn() or inner.is_empty()
+            return None
+        let width: u32 = if frame.width > MAX_RING_WIDTH then MAX_RING_WIDTH else frame.width
+        let outer: Rect = inner.outset(width)
+        let shorter: u32 = if outer.width < outer.height then outer.width else outer.height
+        let most: i64 = (shorter / 2) as i64
+        let radius: i64 = if frame.radius as i64 > most then most else frame.radius as i64
+        Some(Ring { rim: frame.rim, inner: inner, outer: outer, radius: radius })
+
+    # This ring under a black scrim at `alpha` out of 255, as the surface
+    # it frames is when a modal blocks it.
+    pub fn under_scrim(self: @Ring, alpha: u32) -> Ring
+        var shaded: Ring = *self
+        shaded.rim = dimmed(self.rim, alpha)
+        shaded
+
+    # The rect the ring and its surface cover together.
+    pub fn bounds(self: @Ring) -> Rect
+        self.outer
+
+    # True when screen pixel (x, y) is ring.
+    fn covers(self: @Ring, x: i64, y: i64) -> bool
+        if not in_rect(self.outer, x, y) or in_rect(self.inner, x, y)
+            return false
+        self.inside_corners(x, y)
+
+    # The rim over row `y` of `dst`, whose first pixel is screen x `x0`,
+    # at `fade` out of 255 of its strength. Pixels that are not ring are
+    # left as they are.
+    pub fn paint_row(self: @Ring, dst: [u32], x0: i64, y: i64, fade: u32)
+        let rim: u32 = faded(surface_word(self.rim), fade)
+        if (rim >> 24) == 0
+            return
+        let x_end: i64 = x0 + dst.len()
+        if y >= self.inner.y as i64 and y < self.inner.bottom() as i64
+            self.paint_span(dst, x0, self.outer.x as i64, self.inner.x as i64, y, rim)
+            self.paint_span(dst, x0, self.inner.right() as i64, self.outer.right() as i64, y, rim)
+        else
+            self.paint_span(dst, x0, x0, x_end, y, rim)
+
+    # The rim word `rim` over screen x in [from, to) of row `y`, clipped to
+    # `dst` and to the ring.
+    fn paint_span(self: @Ring, dst: [u32], x0: i64, from: i64, to: i64, y: i64, rim: u32)
+        let start: i64 = if from > x0 then from else x0
+        let end: i64 = if to < x0 + dst.len() then to else x0 + dst.len()
+        for x in start..end
+            if self.covers(x, y)
+                dst[x - x0] = over(dst[x - x0], rim)
+
+    # False when (x, y) is in one of the outer rect's corner squares but
+    # outside that corner's circle. Doubled coordinates keep the pixel
+    # centre (x + 0.5, y + 0.5) whole.
+    fn inside_corners(self: @Ring, x: i64, y: i64) -> bool
+        let r: i64 = self.radius
+        let left: i64 = self.outer.x as i64 + r
+        let right: i64 = self.outer.right() as i64 - r
+        let top: i64 = self.outer.y as i64 + r
+        let bottom: i64 = self.outer.bottom() as i64 - r
+        let in_corner_column: bool = x < left or x >= right
+        let in_corner_row: bool = y < top or y >= bottom
+        if r == 0 or not in_corner_column or not in_corner_row
+            return true
+        let cx: i64 = if x < left then left else right
+        let cy: i64 = if y < top then top else bottom
+        let dx: i64 = 2 * x + 1 - 2 * cx
+        let dy: i64 = 2 * y + 1 - 2 * cy
+        dx * dx + dy * dy <= 4 * r * r
+
+    # The ring's pixel at (x, y) over `under`, both premultiplied RGBA8888
+    # surface words (red in the low byte); `under` when (x, y) is not ring.
+    pub fn word_over(self: @Ring, under: u32, x: i64, y: i64) -> u32
+        if not self.covers(x, y)
+            return under
+        over_word(under, surface_word(self.rim))
+
+fn in_rect(r: Rect, x: i64, y: i64) -> bool
+    x >= r.x as i64 and y >= r.y as i64 and x < r.right() as i64 and y < r.bottom() as i64
+
+# A premultiplied 0xAARRGGBB rim as the RGBA8888 surface word blend.over
+# and the GPU upload take, red in the low byte: the same channels, reordered.
+fn surface_word(rim: u32) -> u32
+    let r: u32 = (rim >> 16) & 0xFF
+    let b: u32 = rim & 0xFF
+    (rim & 0xFF00FF00) | (b << 16) | r
+
+# Premultiplied `src` over premultiplied `under`, channel by channel, the
+# alpha byte included: each becomes src + under * (255 - alpha) / 255.
+fn over_word(under: u32, src: u32) -> u32
+    let keep: u32 = OPAQUE_ALPHA - (src >> 24)
+    if keep == 0
+        return src
+    channel_over(under, src, 0, keep) | channel_over(under, src, 8, keep) |
+        channel_over(under, src, 16, keep) | channel_over(under, src, 24, keep)
+
+fn channel_over(under: u32, src: u32, shift: u32, keep: u32) -> u32
+    let sum: u32 = ((src >> shift) & 0xFF) + ((under >> shift) & 0xFF) * keep / OPAQUE_ALPHA
+    (if sum > OPAQUE_ALPHA then OPAQUE_ALPHA else sum) << shift

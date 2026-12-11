@@ -1,0 +1,202 @@
+# The window manager's chrome on every toplevel: a title strip with a close
+# button over the window, and the focus ring around it (docs/WM_COMPONENTS.md
+# §5). The WM draws it, not the client, so a hung client still has a working
+# close button and a client that links no Iris still gets a title.
+#
+# A window is a column of its strip and its client: `arrange` takes the
+# workspace's places, gives each shown window a strip across its top and
+# configures the client to the rest. In Full only the shown window has a
+# strip; a hidden one keeps the room for it, so showing it resizes nothing.
+# The strip is an `iris.ui` app the WM runs on a small surface of its own;
+# the ring is a frame prismd paints when it composites the window. Both go
+# out through a `ChromeSink`, mocked in the tests.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.math.round { ceil }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import iris.core.color { Color }
+import iris.core.style { Align }
+import iris.core.theme { Radius, Space, Surface, Theme, Tone, TypeRole }
+import iris.ui.app { App, Effect }
+import iris.ui.node { Node, Truncate, button, row, text }
+import types.frame { Frame }
+import types.id { SurfaceId }
+import types.rect { Rect }
+import wm.layout { Place, SurfaceSink }
+
+# How thick the focus ring is, in pixels: the stroke Iris rings a focused
+# control with.
+const RING_WIDTH: u32 = 2
+const CLOSE_GLYPH: StrView = "×"
+const CLOSE_NAME: StrView = "Close"
+
+# What a title strip sends the window manager.
+pub enum WmMsg
+    Close(SurfaceId)            # the user asked the window to close
+
+# Where the chrome's decisions go. The WM's display connection implements it
+# with strip surfaces, SetFrame and Close; a test implements it with a list.
+pub trait ChromeSink
+    # Show `surface`'s title strip at `rect`.
+    fn show_strip(self: @&Self, surface: SurfaceId, rect: Rect)
+    # Hide `surface`'s title strip; the window is not on show.
+    fn hide_strip(self: @&Self, surface: SurfaceId)
+    # Ring `surface` with `frame`.
+    fn set_frame(self: @&Self, surface: SurfaceId, frame: Frame)
+    # Send `surface`'s client Close.
+    fn close(self: @&Self, surface: SurfaceId)
+
+# One window split into its strip and its client.
+pub struct Framed
+    surface: SurfaceId
+    strip: Option<Rect>         # None while the window is not on show
+    client: Rect                # what the client is configured to
+
+# `place` as a column of a strip `strip_height` tall and the client under it.
+# A window shorter than a strip is all strip.
+pub fn framed(place: @Place, strip_height: i64) -> Framed
+    let whole: Rect = place.rect()
+    let tallest: i64 = whole.height as i64
+    let strip_h: i64 = if strip_height < tallest then strip_height else tallest
+    let strip: Rect = Rect.new(whole.x, whole.y, whole.width, strip_h as u32)
+    let client: Rect = Rect.new(
+        whole.x, whole.y + strip_h as i32, whole.width, (tallest - strip_h) as u32
+    )
+    Framed {
+        surface: place.surface(),
+        strip: if place.visible() then Some(strip) else None,
+        client: client,
+    }
+
+# A window's title strip: its title, truncated to fit, and a close button.
+pub struct TitleStrip
+    surface: SurfaceId
+    title: String
+    closing: bool               # its close was asked and Close sent
+
+impl TitleStrip
+    # The strip of `surface`, titled `title`.
+    pub fn new(surface: SurfaceId, title: StrView) -> TitleStrip
+        TitleStrip { surface: surface, title: String.from(title), closing: false }
+
+    # The window the strip belongs to.
+    pub fn surface(self: @TitleStrip) -> SurfaceId
+        self.surface
+
+    # True once its close button was pressed.
+    pub fn closing(self: @TitleStrip) -> bool
+        self.closing
+
+impl App<WmMsg> for TitleStrip
+    fn view(self: @TitleStrip) -> Node<WmMsg>
+        row<WmMsg>()
+            .pad(Space.S)
+            .gap(Space.S)
+            .align(Align.Center)
+            .surface(Surface.Raised)
+            text<WmMsg>(self.title.as_view())
+                .type_role(TypeRole.Small)
+                .grow(1.0)
+                .truncate(Truncate.End)
+            button(CLOSE_GLYPH, WmMsg.Close(self.surface))
+                .type_role(TypeRole.Small)
+                .label(CLOSE_NAME)
+
+    # The window outlives its strip's click: it goes when its client
+    # destroys it, so a close is remembered, not acted on, here.
+    fn update(self: @&TitleStrip, msg: WmMsg) -> Effect
+        match msg
+            Close(_) =>
+                self.closing = true
+                Effect.None
+
+# The chrome of every window the WM manages, and the theme it is drawn in.
+pub struct Chrome
+    theme: Theme
+    strips: Vec<TitleStrip>
+
+impl Chrome
+    # No windows yet, drawn in `theme`.
+    pub fn new(theme: Theme) -> Chrome
+        Chrome { theme: theme, strips: vec_new<TitleStrip>() }
+
+    # Give `surface` a strip titled `title`; a window that has one is
+    # retitled, as a client's SetTitle does.
+    pub fn add(self: @&Chrome, surface: SurfaceId, title: StrView)
+        match self.index_of(surface)
+            Some(i) => self.strips[i].title = String.from(title)
+            None => self.strips.push(TitleStrip.new(surface, title))
+
+    # `surface`'s title, or None when it has no strip.
+    pub fn title(self: @Chrome, surface: SurfaceId) -> Option<StrView>
+        match self.index_of(surface)
+            Some(i) => Some(self.strips[i].title.as_view())
+            None => None
+
+    # Drop `surface`'s strip. True when it had one.
+    pub fn remove(self: @&Chrome, surface: SurfaceId) -> bool
+        match self.index_of(surface)
+            Some(i) =>
+                self.strips.remove_at(i)
+                true
+            None => false
+
+    # How many windows have a strip.
+    pub fn count(self: @Chrome) -> i64
+        self.strips.len()
+
+    # True once `surface`'s close button was pressed.
+    pub fn is_closing(self: @Chrome, surface: SurfaceId) -> bool
+        match self.index_of(surface)
+            Some(i) => self.strips[i].closing()
+            None => false
+
+    # How tall a strip is, in pixels: a line of small type and a small space
+    # above and below it.
+    pub fn strip_height(self: @Chrome) -> i64
+        let height: f32 = self.theme.line_height(TypeRole.Small) + 2.0 * self.theme.space(Space.S)
+        ceil(height as f64) as i64
+
+    # The ring of a focused window, or of one that isn't.
+    pub fn frame_for(self: @Chrome, focused: bool) -> Frame
+        let ink: Color = if focused then self.theme.focus_ring else self.theme.tone(Tone.Muted)
+        let radius: f32 = self.theme.radius(Radius.M)
+        Frame.new(ink.argb(), RING_WIDTH, ceil(radius as f64) as u32)
+
+    fn index_of(self: @Chrome, surface: SurfaceId) -> Option<i64>
+        for i in 0..self.strips.len()
+            if self.strips[i].surface.raw() == surface.raw()
+                return Some(i)
+        None
+
+# Give every place its chrome: configure each client under its strip,
+# show the strips of the windows on show and hide the rest, and ring
+# `focused` in the focus colour, every other window muted.
+pub fn arrange_chrome<S: SurfaceSink + ChromeSink>(
+    chrome: @Chrome, places: [Place], focused: Option<SurfaceId>, sink: @&S
+)
+    let strip_height: i64 = chrome.strip_height()
+    for place in places
+        let window: Framed = framed(@place, strip_height)
+        sink.configure(window.surface, window.client)
+        match window.strip
+            Some(strip) => sink.show_strip(window.surface, strip)
+            None => sink.hide_strip(window.surface)
+        let is_focused: bool = match focused
+            Some(f) => f.raw() == window.surface.raw()
+            None => false
+        sink.set_frame(window.surface, chrome.frame_for(is_focused))
+
+# Act on a strip's message: a close sends the window's client Close. A
+# window with no strip is gone already, and gets nothing.
+pub fn handle_chrome<S: ChromeSink>(chrome: @&Chrome, msg: WmMsg, sink: @&S)
+    match msg
+        Close(surface) =>
+            match chrome.index_of(surface)
+                Some(i) =>
+                    let _ignored: Effect = chrome.strips[i].update(msg)
+                    sink.close(surface)
+                None => pass

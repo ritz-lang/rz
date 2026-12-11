@@ -26,12 +26,16 @@
 # client can draw that frame; only it takes input or focus. The pointer's
 # sprite is the one thing drawn above it. capture() paints the screen as a
 # screenshot must: the scrim where the layer is, never the layer itself.
+#
+# The WM can frame a surface: a ring in a rim colour around it, drawn
+# wherever the surface is (prismd/ring). A surface's damage holds its ring.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.math.f32 { floor_f32, ceil_f32, min_f32, max_f32 }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
+import types.frame { Frame }
 import types.rect { Point, Rect }
 import compositor.damage { DamageTracker }
 import backend.scanout { Scanout }
@@ -39,6 +43,7 @@ import api.display_protocol { DESKTOP_COUNT }
 import prismd.blend {
     OPAQUE_ALPHA, blend_faded, blend_over, copy_opaque, dimmed, faded, over, rgb_of,
 }
+import prismd.ring { Ring }
 import prismd.theme { WmTheme }
 import prismd.transform { Mat4, PixelShift, Point2 }
 
@@ -98,6 +103,7 @@ pub struct SceneNode
     desktop: Option<i64>
     modal_over: Option<u64>     # the parent this surface blocks
     has_modal: bool             # a modal is over it: dimmed, and no input
+    frame: Frame                # the ring the WM set around it
 
 # Why set_modal refused a pair.
 pub enum ModalError
@@ -128,6 +134,7 @@ enum Paint
     Surface(SurfaceView)
     Scrim(u32)                  # black at this alpha out of 255
     Fill(u32)                   # this 0x00RRGGBB colour, opaque
+    Ring(Ring)
 
 # Who a composite is for: the screen, or a capture that must not see the
 # secure layer.
@@ -222,6 +229,7 @@ impl Scene
             desktop: None,
             modal_over: None,
             has_modal: false,
+            frame: Frame.none(),
         }
         var i: i64 = 0
         while i < self.nodes.len() and self.nodes.get(i).z <= z
@@ -235,8 +243,8 @@ impl Scene
         match self.index_of(id)
             Some(i) =>
                 let old: SceneNode = self.nodes.get(i)
-                self.add_damage(node_bounds(@old.surface, @old.transform))
-                self.add_damage(node_bounds(@old.surface, m))
+                self.add_damage(drawn_bounds(@old, @old.transform))
+                self.add_damage(drawn_bounds(@old, m))
                 let node: *SceneNode = self.nodes.get_ptr(i)
                 node.transform = *m
                 true
@@ -259,9 +267,8 @@ impl Scene
             Some(i) =>
                 let node: *SceneNode = self.nodes.get_ptr(i)
                 node.visible = visible
-                let surface: SurfaceView = node.surface
-                let transform: Mat4 = node.transform
-                self.add_damage(node_bounds(@surface, @transform))
+                let shown: SceneNode = *node
+                self.add_damage(drawn_bounds(@shown, @shown.transform))
                 true
             None => false
 
@@ -299,7 +306,7 @@ impl Scene
             Some(found) => found
             None => return false
         let node: SceneNode = self.nodes.get(i)
-        self.add_damage(node_bounds(@node.surface, @node.transform))
+        self.add_damage(drawn_bounds(@node, @node.transform))
         self.nodes.remove_at(i)
         if self.is_secure(id)
             self.close_secure()
@@ -342,6 +349,21 @@ impl Scene
                 self.focus = Some(self.front_of(id))
                 true
             None => false
+
+    # Frame `id` with `frame` from the next composite, damaging the old
+    # ring and the new; Frame.none() takes the ring away. False when `id`
+    # is not in the scene.
+    pub fn set_frame(self: @&Scene, id: u64, frame: Frame) -> bool
+        let i: i64 = match self.index_of(id)
+            Some(found) => found
+            None => return false
+        let old: SceneNode = self.nodes.get(i)
+        self.add_damage(drawn_bounds(@old, @old.transform))
+        let node: *SceneNode = self.nodes.get_ptr(i)
+        node.frame = frame
+        let framed: SceneNode = *node
+        self.add_damage(drawn_bounds(@framed, @framed.transform))
+        true
 
     # Make `modal` modal over `parent`: it is drawn right above the parent,
     # on the parent's desktop, the parent is dimmed and takes no input, and
@@ -481,6 +503,11 @@ impl Scene
             let node: SceneNode = self.nodes.get(i)
             if self.drawn_late(@node)
                 continue
+            match self.ring_of(@node)
+                Some(ring) =>
+                    let shown: Ring = if node.has_modal then ring.under_scrim(scrim) else ring
+                    color = shown.word_over(color, x, y)
+                None => pass
             match shifted_pixel(@node, x, y)
                 Some(px) => color = if node.has_modal then dimmed(px, scrim) else px
                 None => pass
@@ -510,7 +537,7 @@ impl Scene
         match self.index_of(id)
             Some(i) =>
                 let node: SceneNode = self.nodes.get(i)
-                self.add_damage(node_bounds(@node.surface, @node.transform))
+                self.add_damage(drawn_bounds(@node, @node.transform))
                 true
             None => false
 
@@ -600,6 +627,13 @@ impl Scene
                     alpha: view.alpha,
                 })
             None => Some(Placement { transform: node.transform, alpha: 1.0 })
+
+    # The ring `node`'s frame draws where it is placed this frame, or None
+    # when it has no frame or is not drawn.
+    fn ring_of(self: @Scene, node: @SceneNode) -> Option<Ring>
+        match self.placement(node)
+            Some(placed) => Ring.around(node_bounds(@node.surface, @placed.transform), @node.frame)
+            None => None
 
     # True when `id` is on no desktop or on the active one, or on the secure
     # layer: it may take a pointer or the keyboard. The cursor never does:
@@ -797,6 +831,14 @@ fn push_in_order(scene: @&Scene, area: Rect, node: @SceneNode, scrim: u32)
     let placed: Placement = match scene.placement(node)
         Some(p) => p
         None => return
+    if placed.alpha <= 0.0
+        return
+    let bounds: Rect = node_bounds(@node.surface, @placed.transform)
+    match Ring.around(bounds, @node.frame)
+        Some(ring) =>
+            let shown: Ring = if node.has_modal then ring.under_scrim(scrim) else ring
+            push_ring(scene, area.intersection(ring.bounds()), shown, fade_of(placed.alpha))
+        None => pass
     let clip: Rect = match push_surface(scene, area, node, placed)
         Some(c) => c
         None => return
@@ -863,6 +905,18 @@ fn push_scrim(scene: @&Scene, clip: Rect, alpha: u32)
         fade: OPAQUE_ALPHA,
     })
 
+# `ring` over `clip` at `fade`; nothing when the clip is empty.
+fn push_ring(scene: @&Scene, clip: Rect, ring: Ring, fade: u32)
+    if clip.is_empty()
+        return
+    scene.layers.push(Layer {
+        paint: Paint.Ring(ring),
+        clip: clip,
+        inv: Mat4.identity(),
+        shift: None,
+        fade: fade,
+    })
+
 # A desktop's alpha as the 0..255 strength its surfaces are drawn at.
 fn fade_of(alpha: f32) -> u32
     if alpha >= 1.0 then OPAQUE_ALPHA else (alpha * 255.0) as u32
@@ -880,6 +934,7 @@ fn draw_row(line: [u32], x0: i64, y: i64, layer: @Layer)
             for i in 0..dst.len()
                 dst[i] = dimmed(dst[i], alpha)
         Paint.Fill(colour) => dst.fill(colour)
+        Paint.Ring(ring) => ring.paint_row(dst, clip.x as i64, y, layer.fade)
         Paint.Surface(surface) => draw_surface_row(dst, y, @surface, layer)
 
 # `surface`'s pixels on screen row `y` into `dst`, the part of the row
@@ -931,6 +986,14 @@ pub fn centred_in(outer: Rect, width: u32, height: u32) -> Rect
     let x: i64 = outer.x as i64 + (outer.width as i64 - width as i64) / 2
     let y: i64 = outer.y as i64 + (outer.height as i64 - height as i64) / 2
     Rect.new(x as i32, y as i32, width, height)
+
+# The screen rectangle `node` draws in through `transform`: its surface and
+# the ring around it.
+fn drawn_bounds(node: @SceneNode, transform: @Mat4) -> Rect
+    let bounds: Rect = node_bounds(@node.surface, transform)
+    match Ring.around(bounds, @node.frame)
+        Some(ring) => ring.bounds()
+        None => bounds
 
 # The screen rectangle a surface's transformed corners cover.
 fn node_bounds(surface: @SurfaceView, transform: @Mat4) -> Rect
