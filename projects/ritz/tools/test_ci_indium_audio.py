@@ -18,12 +18,17 @@ What these pin:
     machine the gate boots (test_ci_indium_prism.py compares the two);
   * the gate's dev-box boot of the shell machine
     (projects/indium/tools/devbox_smoke.sh) runs jamz and checks its stream
-    completes, so the driver is proved on the machine a person boots.
+    completes and the machine is still up after it, so the driver is
+    proved on the machine a person boots;
+  * every one of those machines, and harland's HDA boot test, takes its
+    HD Audio devices from projects/harland/tools/hda_qemu.sh: one
+    definition, with the codec's use-timer=off.
 
 The paths are spelled out so smoke-plan.sh maps a diff that touches
 projects/indium/Makefile, projects/indium/tools/qemu_audio.sh,
-projects/indium/tools/devbox_smoke.sh or
-projects/indium/tools/test_prism_boot.sh to ci:test_ci_indium_audio.py.
+projects/indium/tools/devbox_smoke.sh,
+projects/indium/tools/test_prism_boot.sh, projects/harland/tools/hda_qemu.sh
+or projects/harland/tools/test_hda_boot.sh to ci:test_ci_indium_audio.py.
 
 Run with:
     python3 -m pytest projects/ritz/tools/test_ci_indium_audio.py -q
@@ -51,7 +56,10 @@ PRISM_BOOT_SCRIPT = INDIUM / "tools" / "test_prism_boot.sh"
 DEVBOX_SCRIPT = INDIUM / "tools" / "devbox_smoke.sh"
 
 HDA_CONTROLLER = "ich9-intel-hda,id=hda"
-HDA_CODEC = "hda-output,audiodev=snd0,bus=hda.0"
+# use-timer=off: QEMU's timer mode starves a real-time backend (hda_qemu.sh).
+HDA_CODEC = "hda-output,audiodev=snd0,bus=hda.0,use-timer=off"
+HDA_DEFINITION = REPO / "projects" / "harland" / "tools" / "hda_qemu.sh"
+HDA_BOOT_SCRIPT = REPO / "projects" / "harland" / "tools" / "test_hda_boot.sh"
 INTERACTIVE_TARGETS = ("shell", "prism")
 
 
@@ -113,14 +121,30 @@ def test_the_gate_boots_the_same_hda_silently():
     text = PRISM_BOOT_SCRIPT.read_text()
     start = text.index("qemu_machine=(")
     block = text[start:text.index("\n)", start)]
-    for word in (f'-device "{HDA_CONTROLLER}"', f'-device "{HDA_CODEC}"',
-                 '-audiodev "none,id=snd0"'):
+    for word in ('"${hda_devices[@]}"', '-audiodev "none,id=snd0"'):
         assert word in block, (word, block)
+    assert "harland/tools/hda_qemu.sh\" snd0)" in text, "the Prism boot takes its HDA from hda_qemu.sh"
 
     session = DEVBOX_SCRIPT.read_text()
     session = session[session.index("DEVBOX_SESSION = ["):]
     assert '("jamz", ' in session, "devbox_smoke.sh's session no longer runs jamz"
     assert 'contains("jamz: 1000 Hz 200 ms")' in session
+    assert 'only("jamz-left-it-up")' in session, "jamz must leave the machine up"
+
+    # One HD Audio definition serves every machine, the HDA boot test's too.
+    out = subprocess.run(["bash", str(HDA_DEFINITION), "snd0"], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.splitlines() == ["-device", HDA_CONTROLLER, "-device", HDA_CODEC]
+    poll = subprocess.run(["bash", str(HDA_DEFINITION), "a", "msi=off"], capture_output=True, text=True)
+    assert poll.stdout.splitlines()[1] == f"{HDA_CONTROLLER},msi=off", poll.stdout
+    assert "hda-output,audiodev=a,bus=hda.0,use-timer=off" in poll.stdout.splitlines()
+    assert subprocess.run(["bash", str(HDA_DEFINITION)], capture_output=True).returncode == 2
+    makefile = (INDIUM / "Makefile").read_text()
+    assert "HDA_DEVICES := $(shell bash $(CURDIR)/../harland/tools/hda_qemu.sh snd0)" in makefile
+    boot = HDA_BOOT_SCRIPT.read_text()
+    assert 'bash "$SCRIPT_DIR/hda_qemu.sh" a "$controller_opts"' in boot
+    assert '"${hda_devices[@]}"' in boot
+    assert "hda-output" not in boot.replace("QEMU's hda-output codec", ""), "no second codec line"
 
 
 # --------------------------------------------------------------------------

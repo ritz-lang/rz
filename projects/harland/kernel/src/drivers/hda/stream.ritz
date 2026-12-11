@@ -1,0 +1,293 @@
+# The HD Audio output stream (docs/HDA.md "Streaming"): one process opens
+# it, writes into the PCM window's ring as room appears, asks where the
+# device is, and drains or drops it on close. The controller and its
+# registers are drivers/hda/hda.ritz's; the ring's arithmetic is
+# hda_abi.pcm_ring's.
+#
+# BSP-only, like the controller: the Pcm* calls are forwarded to the BSP,
+# the stream's MSI is aimed at it, and hda_tick ignores every other CPU. A
+# stream call masks interrupts around each step the interrupt side also
+# takes, so the two never interleave and the state needs no lock.
+
+import ritzlib.option
+import ritzlib.result
+import ritzlib.span { Span }
+import ritzlib.harland.abi { PcmCloseMode, PcmStatus, PcmWriteMode }
+import klog { klog }
+import io { cpu_pause, memory_barrier, enable_interrupts, disable_interrupts, interrupts_enabled }
+import proc.waitq { waitq_can_park, waitq_park, waitq_wake_irq }
+import proc.table { proc_current, proc_reap_pending, proc_slot_of }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import arch.x86_64.apic { lapic_is_bsp }
+import drivers.hda.hda { StreamError, hda, hda_ready }
+import hda_abi.bdl { Bdl, build_bdl }
+import hda_abi.pcm_ring { PcmRing, RingRun }
+
+# The PCM window is the stream's ring: 256 KiB, about 1.4 s of 48 kHz
+# 16-bit stereo, in 32 fragments of 8 KiB (about 43 ms), each one an
+# interrupt. A write copies at most COPY_CHUNK with interrupts off.
+const PCM_FRAME_BYTES: i64 = 4
+const FRAG_BYTES: i64 = 8192
+const COPY_CHUNK: i64 = 8192
+# Silence played after the queue before a drain clears RUN: QEMU's codec
+# holds up to 8 KiB (hw/audio/hda-codec.c B_SIZE) that RUN's clearing
+# throws away, and a real codec's FIFO is far smaller.
+const DRAIN_TAIL_BYTES: i64 = 16384
+# A running stream whose link position has not moved for this long has a
+# dead device: Failed.
+const STALL_US: u64 = 500000
+
+# Where the stream is. Stored as its u8 in `stream_state`.
+enum StreamState: u8
+    Closed = 0              # nobody owns it
+    Open = 1                # owned and programmed, RUN clear, nothing queued
+    Running = 2             # RUN set: the device plays the ring
+    Draining = 3            # running until the queue and the tail have played
+    Failed = 4              # the device stopped moving; only close is left
+
+# The interrupt side writes the state and the waiting syscall reads it,
+# both on the BSP: volatile, so neither copy is cached in a register.
+var stream_state: u8 = 0    # a StreamState
+var stream_owner: u64 = 0   # the pid that opened it; 0 while Closed
+var stream_ring: PcmRing         # set up by prepare before any use
+var stall_deadline: u64 = 0
+
+fn state() -> StreamState
+    match StreamState.from(volatile_load(@stream_state))
+        Some(s) => s
+        None => StreamState.Closed
+
+fn set_state(s: StreamState)
+    volatile_store(@stream_state, s as u8)
+
+# Reset the stream and point it at the whole PCM window, silent, as a ring
+# of FRAG_BYTES fragments. RUN stays clear.
+fn prepare() -> Result<(), StreamError>
+    let window: Span<u8> = hda.pcm.span()
+    window.zero()
+    let list: Bdl = match build_bdl(hda.pcm.phys, window.len, FRAG_BYTES)
+        Ok(l) => l
+        Err(e) => return Err(StreamError.Fragments(e))
+    hda.program_stream(@list, window.len as u32)?
+    stream_ring = PcmRing.new(window.len)
+    Ok(())
+
+fn start()
+    stall_deadline = deadline_after_us(STALL_US)
+    set_state(StreamState.Running)
+    memory_barrier()
+    hda.run()
+
+# Copy as much of `pcm` as the ring has room for, behind what is queued:
+# the bytes taken.
+fn queue(pcm: [u8]) -> i64
+    let window: Span<u8> = hda.pcm.span()
+    let run: RingRun = stream_ring.queue(pcm.len)
+    window.slice(run.at, run.at + run.len).copy_from(pcm.slice(0, run.len))
+    window.slice(0, run.wrapped).copy_from(pcm.slice(run.len, run.taken()))
+    run.taken()
+
+# Zero what the device has consumed, so a device that outruns the writer
+# plays silence rather than the last lap again.
+fn silence(run: RingRun)
+    let window: Span<u8> = hda.pcm.span()
+    window.slice(run.at, run.at + run.len).zero()
+    window.slice(0, run.wrapped).zero()
+
+# Interrupt side, from the MSI, the BSP tick, or a stream call with
+# interrupts off: read the link position, silence what was played, and
+# move the stream on. It does not log: the serial lock taken from an
+# interrupt can deadlock the syscall that is waiting.
+fn service(timer: bool)
+    if not hda_ready
+        return
+    let draining: bool = match state()
+        Running => false
+        Draining => true
+        Closed | Open | Failed => return
+    let run: RingRun = stream_ring.advance(hda.link_position())
+    silence(run)
+    if run.taken() > 0
+        stall_deadline = deadline_after_us(STALL_US)
+    if draining and stream_ring.drained(DRAIN_TAIL_BYTES)
+        hda.stop()
+        set_state(StreamState.Open)
+    else if not draining and stream_ring.starved()
+        stream_ring.resync()
+        if proc_slot_of(stream_owner).is_none()
+            hda.stop()
+            stream_owner = 0
+            set_state(StreamState.Closed)
+    else if timer and deadline_passed(stall_deadline)
+        hda.stop()
+        set_state(StreamState.Failed)
+    waitq_wake_irq()
+
+# The MSI handler's share: a fragment completed, when `vector` is the
+# stream's vector.
+pub fn hda_irq(vector: u64)
+    if not hda_ready
+        return
+    match hda.irq
+        Msi(v) =>
+            if vector == (v as u64)
+                service(false)
+        Polled => pass
+
+# The BSP tick's share: service a polled stream, and fail one whose
+# device has stopped moving, whatever its interrupt.
+pub fn hda_tick()
+    if lapic_is_bsp()
+        service(true)
+
+# Service the stream with interrupts off, as the interrupt side does, and
+# put them back as they were.
+fn masked_service()
+    let was_on: bool = interrupts_enabled()
+    disable_interrupts()
+    service(false)
+    if was_on
+        enable_interrupts()
+
+# What a stream call waits for the interrupt side to do.
+enum Wait
+    Room                    # free part of the ring
+    Drained                 # finish the drain
+
+fn still_waiting(w: Wait) -> bool
+    match w
+        Room => state() == StreamState.Running and stream_ring.room() == 0
+        Drained => state() == StreamState.Draining
+
+# Park until the interrupt side next runs, unless what `w` waits for has
+# happened. That is checked with interrupts off, so a wake between the
+# caller's own check and the park is not lost. Pauses instead when this
+# CPU has no process to park. Interrupts are on afterwards.
+fn await_irq(w: Wait)
+    disable_interrupts()
+    let park: bool = still_waiting(w) and waitq_can_park()
+    if park
+        waitq_park()
+    enable_interrupts()
+    if not park
+        cpu_pause()
+
+# The caller owns the open stream, or why not.
+fn owned_by(pid: u64) -> Result<(), StreamError>
+    if not hda_ready or not lapic_is_bsp()
+        return Err(StreamError.NotReady)
+    match state()
+        Closed => Err(StreamError.NotOwner)
+        Open | Running | Draining | Failed =>
+            if stream_owner == pid then Ok(()) else Err(StreamError.NotOwner)
+
+# Open the output stream for process `pid`: programmed, silent, stopped
+# until the first write. Busy while another live process has it open; a
+# stream whose owner has exited is taken over.
+pub fn hda_stream_open(pid: u64) -> Result<(), StreamError>
+    if not hda_ready or not lapic_is_bsp()
+        return Err(StreamError.NotReady)
+    match state()
+        Closed => pass
+        Open | Running | Draining | Failed =>
+            if stream_owner == pid or proc_slot_of(stream_owner).is_some()
+                return Err(StreamError.Busy)
+    disable_interrupts()
+    hda.stop()
+    set_state(StreamState.Closed)
+    enable_interrupts()
+    prepare()?
+    stream_owner = pid
+    set_state(StreamState.Open)
+    Ok(())
+
+# Queue `pcm`, 48 kHz 16-bit stereo, behind what is already queued: the
+# bytes taken. The first bytes start the device. Wait takes every byte,
+# parking while the ring is full, and returns early only when the process
+# is being killed; Poll takes what fits now, 0 when the ring is full.
+pub fn hda_stream_write(pid: u64, pcm: [u8], mode: PcmWriteMode) -> Result<i64, StreamError>
+    owned_by(pid)?
+    if pcm.len % PCM_FRAME_BYTES != 0
+        return Err(StreamError.BadLength)
+    var done: i64 = 0
+    while done < pcm.len
+        disable_interrupts()
+        service(false)
+        let at: StreamState = state()
+        var took: i64 = 0
+        match at
+            Failed =>
+                enable_interrupts()
+                return Err(StreamError.Stalled)
+            Open | Running | Draining =>
+                let end: i64 = if pcm.len - done < COPY_CHUNK then pcm.len else done + COPY_CHUNK
+                took = queue(pcm.slice(done, end))
+                if took > 0 and at == StreamState.Open
+                    start()
+            Closed =>
+                enable_interrupts()
+                return Err(StreamError.NotOwner)
+        enable_interrupts()
+        done += took
+        if took == 0
+            let poll: bool = match mode
+                Poll => true
+                Wait => false
+            if poll or proc_reap_pending(proc_current())
+                return Ok(done)
+            await_irq(Wait.Room)
+    Ok(done)
+
+# Where the caller's stream is.
+pub fn hda_stream_status(pid: u64) -> Result<PcmStatus, StreamError>
+    owned_by(pid)?
+    masked_service()
+    Ok(PcmStatus {
+        played: stream_ring.played() / PCM_FRAME_BYTES,
+        queued: stream_ring.queued() / PCM_FRAME_BYTES,
+        underruns: stream_ring.underruns()
+    })
+
+# Close the caller's stream. Drain first plays what is queued and then
+# DRAIN_TAIL_BYTES of silence, so the codec's own buffer empties before
+# RUN clears; Stalled when the device stops moving first. The stream is
+# closed either way.
+pub fn hda_stream_close(pid: u64, mode: PcmCloseMode) -> Result<(), StreamError>
+    owned_by(pid)?
+    var result: Result<(), StreamError> = Ok(())
+    disable_interrupts()
+    let drain: bool = match mode
+        Drain => state() == StreamState.Running
+        Drop => false
+    if drain
+        set_state(StreamState.Draining)
+    enable_interrupts()
+    if drain
+        while state() == StreamState.Draining
+            await_irq(Wait.Drained)
+        match state()
+            Failed => result = Err(StreamError.Stalled)
+            Closed | Open | Running | Draining =>
+                match hda.irq
+                    Msi(_) => klog("[hda] stream ran, MSI\n")
+                    Polled => klog("[hda] stream ran, polled\n")
+    disable_interrupts()
+    hda.stop()
+    stream_owner = 0
+    set_state(StreamState.Closed)
+    enable_interrupts()
+    result
+
+# Play `pcm` to its end for process `pid`: open, write it all, drain and
+# close. The bytes played, or why not.
+pub fn hda_pcm_play(pid: u64, pcm: [u8]) -> Result<i64, StreamError>
+    if pcm.len == 0 or pcm.len % PCM_FRAME_BYTES != 0
+        return Err(StreamError.BadLength)
+    hda_stream_open(pid)?
+    let wrote: Result<i64, StreamError> = hda_stream_write(pid, pcm, PcmWriteMode.Wait)
+    let closed: Result<(), StreamError> = match wrote
+        Ok(_) => hda_stream_close(pid, PcmCloseMode.Drain)
+        Err(_) => hda_stream_close(pid, PcmCloseMode.Drop)
+    let n: i64 = wrote?
+    closed?
+    Ok(n)

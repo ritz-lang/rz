@@ -5,7 +5,7 @@
 | Status | Decided (AGAST #5265, the QEMU slice of epic #5263) |
 | Date | 2026-11-30 |
 | Audience | Harland kernel, indium |
-| Drives | A 1 kHz tone from Jamz, captured by QEMU's wav audiodev |
+| Drives | Jamz's tone, streamed gapless and captured by QEMU's wav audiodev |
 
 ## Goal
 
@@ -107,17 +107,19 @@ is sent to the DAC with `Set Converter Format`. The stream tag is 1, sent
 to the DAC with `Set Channel Stream Id` as `0x10` (tag in bits 7:4,
 channel in bits 3:0). QEMU's codec starts its output voice only when the
 controller's running stream number matches that tag, and it pulls samples
-while `RUN` is set. The buffer is cyclic, so `RUN` is cleared when the
-buffer completes; leaving it set repeats the tone into the wav.
+while `RUN` is set. The buffer is cyclic: while `RUN` stays set the
+device plays it lap after lap, so the driver keeps whatever it has not
+been given as silence (see Streaming).
 
 **Buffer descriptor list.** Each entry is 16 bytes, little-endian: address
 low, address high, length, flags. Bit 0 of flags is interrupt-on-completion,
-set on the last entry only, so the interrupt means the whole buffer has
-been played. The entries cover the PCM exactly: their lengths sum to the
-buffer length, and each address is the previous plus that length. The
-addresses are the physical addresses `dma_alloc_zeroed` returned. Fragment
-length and the buffer length are multiples of 128 bytes. An empty buffer
-is rejected.
+set on every entry, so each fragment the device finishes is an interrupt
+and a writer waiting for room hears it free up. The entries cover the PCM
+window exactly: their lengths sum to the window's length, and each address
+is the previous plus that length. The addresses are the physical addresses
+`dma_alloc_zeroed` returned. Fragment length and the window length are
+multiples of 128 bytes. The window is 256 KiB in 32 fragments of 8 KiB,
+about 43 ms each.
 
 **Interrupts.** When the function offers MSI and the boot did not ask for
 the poll path, the driver enables one MSI message on a vector from
@@ -130,22 +132,20 @@ boot that must take the tick path also sets `\harland\hda-poll` (command
 line word `hda-poll`, flag bit 131072), so the kernel does not enable MSI
 even if the capability is still visible.
 
-Completion is one function for both paths. It stops the stream when the
-buffer-completion bit is set or the link position has reached the cyclic
-buffer length, acknowledges the status bit, stores the playback state
-(`Done`) with a volatile store, and wakes the interrupt wait queue. The
-playback syscall parks on that queue when its CPU has a process to park,
-and spins with interrupts on when it has none (`waitq_can_park`). It does
-not read the stream registers while it waits: the poll boot has to be
-proven by the tick, and a syscall that polled MMIO would pass without it.
-The tick also holds the deadline: `N` ms plus half a second after the
-start, it stops the stream and stores `TimedOut`, and the syscall returns
-`Errno.Io`.
+Both paths run one service function. It acknowledges the completion
+bit, reads the link position (`SD_LPIB`), zeroes the bytes the device
+consumed since the last call, and moves the stream on: a drain that has
+played its queue and its tail stops, a stream that ran dry counts an
+underrun, and a device whose position has not moved for half a second
+fails the stream. Then it wakes the interrupt wait queue. A writer waiting
+for room parks on that queue when its CPU has a process to park, and
+spins with interrupts on when it has none (`waitq_can_park`).
 
-All of this state is BSP-owned, like xHCI. `PcmPlay` is not `SYS_LOCAL`,
-so a call from an AP is forwarded to the BSP. Bring-up runs in
-`kernel_main` beside `usb_boot`, after PCI and DMA exist, before user
-processes.
+All of this state is BSP-owned, like xHCI. The `Pcm*` calls are not
+`SYS_LOCAL`, so a call from an AP is forwarded to the BSP. A stream call
+masks interrupts around each step the service function also takes, so the
+two never interleave. Bring-up runs in `kernel_main` beside `usb_boot`,
+after PCI and DMA exist, before user processes.
 
 ## Codec path
 
@@ -205,49 +205,99 @@ The verb list, in order:
 
 ## PCM API
 
-Jamz, and any later player, calls
+The format is only the one stream format above: signed 16-bit
+little-endian, stereo, interleaved, 48 kHz, a frame 4 bytes. A length that
+is not whole frames is `Errno.Inval`. No device is `Errno.NoDev`. A bad
+user pointer is `Errno.Fault`.
+
+### Streaming
+
+One output stream, owned by the process that opened it:
+
+| Call | Number | Does |
+|---|---|---|
+| `PcmOpen()` | 0xB0D | Takes the stream: reset, programmed, silent, RUN clear. `Errno.Busy` while another live process has it; a stream whose owner has exited is taken over. |
+| `PcmWrite(buf, len, mode)` | 0xB0E | Queues bytes behind what is queued and returns how many it took. The first bytes set RUN. `PcmWriteMode.Wait` takes every byte, parking while the ring is full; `Poll` takes what fits now, maybe 0. |
+| `PcmStatus(*PcmStatus)` | 0xB0F | Frames played since open, frames queued, and underruns. |
+| `PcmClose(mode)` | 0xB10 | `PcmCloseMode.Drain` plays the queue and then a tail of silence before clearing RUN; `Drop` stops now. The stream is closed either way. |
+
+The ring is the 256 KiB PCM window, about 1.4 s. `hda_abi.pcm_ring`
+keeps its arithmetic: the bytes written, the bytes the device has played
+(the link position, unwrapped once a lap), the run of offsets each write
+lands in and each service call consumed. Everything outside the queued
+bytes is silence: the service function zeroes what the device consumed,
+so a device that outruns the writer plays silence, never the last lap
+again. When that happens the stream counts an underrun and moves the
+write position to the device's, so the next write plays next. The stream
+keeps running through silence until it is closed, or until its owner has
+exited, which the service function checks only while the stream is dry.
+
+The drain's tail is 16 KiB of silence. Clearing RUN throws away whatever
+the codec still holds: QEMU's `hda-output` buffers up to 8 KiB, and its
+timer mode drops that buffer when the stream stops. A drain without the
+tail lost the last ~10 ms of a stream (479497 of 480000 frames).
+
+Every machine that plays this output runs the codec with
+`use-timer=off` (`tools/hda_qemu.sh`, the one device definition `make
+shell`, `make prism`, their gate boots and the HDA boot test share). In
+QEMU's default timer mode the codec feeds its 8 KiB buffer at exactly the
+guest clock's rate, starting empty, and adds only 1-4 ms a callback when
+the buffer runs low (`hda_audio_adjust`), so a real-time backend
+(pipewire, pa) underflows from the stream's first chunk until the buffer
+catches up. That was jamz's stutter: the trace of a 200 ms tone shows the
+buffer below half full (`pos -4096` to `-1084`) for the whole tone. With
+`use-timer=off` the codec takes each chunk from DMA as the backend asks,
+and the ring keeps the backend fed.
+
+### One buffer
 
 ```text
 pcm_play(buf, len) -> bytes played, or -errno
 ```
 
-`Syscall.PcmPlay` is 234. `buf` is the caller's PCM and `len` is its size
-in bytes. The format is only the one stream format above: signed 16-bit
-little-endian, stereo, interleaved, 48 kHz. A length that is not a
-multiple of a frame (4 bytes) or of 128, or that is longer than the DMA
-window (256 KiB, a bit over a second), is `Errno.Inval`. No device is
-`Errno.NoDev`. A bad user pointer is `Errno.Fault`.
+`Syscall.PcmPlay` is 234: open, write all of `buf`, drain and close, for
+the caller. Any length of whole frames plays; the ring refills as it goes.
 
-The kernel copies those bytes into a DMA buffer allocated once at init
-with `dma_alloc_zeroed`, builds the descriptor list over that physical
-range, and runs the stream as above. The ring the controller plays is
-that DMA buffer. User pages are not programmed into the descriptor list.
+### ritzlib
 
-User code calls it through `ritzlib.pcm`'s `pcm_play(pcm) ->
-Result<i64, Errno>`. In the kernel, the handler checks the user range,
-makes it a slice, and maps the driver's `PlayError` to the errno once.
+`ritzlib.pcm` wraps both: `pcm_play(pcm) -> Result<i64, Errno>`, and
+`pcm_open() -> Result<PcmStream, Errno>` with `write` (poll), `write_all`
+(wait), `status`, `drain` and `close`. A `PcmStream` dropped while open is
+closed without draining. In the kernel each handler checks the user
+range, makes it a slice, and maps the driver's `StreamError` to the errno
+once.
 
-`pcm_bytes(ms)` is `48000 * ms / 1000 * 4`. Jamz plays 200 ms, which is
-38400 bytes, and prints `jamz: 1000 Hz 200 ms` before the call so the boot
-log and the binary name the same duration. The tone is a 1 kHz sine from
-a 65-entry quarter-wave table in the leaf (a recurrence drifts), indexed
-by the phase rounded to the nearest of 256 steps a cycle, so the peak and
-the zero crossings are exact. On the proof boot Jamz is `/init`. After the
-play it calls `AcpiPoweroff`, which pid 1 is allowed to do, and QEMU's
-shutdown finalizes the wav header. A later invocation that is not init
-plays and returns; poweroff without `CAP_TYPE_POWER` fails, and Jamz then
-exits 0, or the status that names the failed step.
+### Jamz
+
+`/bin/jamz` plays a 1 kHz tone for 200 ms and prints `jamz: 1000 Hz 200
+ms` first. The tone is a track (`jamz.tone`) that the deck pumps in 100 ms
+blocks into `jamz.device`'s `StreamSink`, a `PcmSink` over the
+`PcmStream`; jamz drains the stream and exits. It never powers the machine
+off. The tone is a 1 kHz sine from a 65-entry quarter-wave table in the
+leaf (a recurrence drifts), indexed by the frame's phase rounded to the
+nearest of 256 steps a cycle, so the peak and the zero crossings are
+exact and blocks written one after another join without a seam.
+
+The HDA boot test's init is `/test/jamz_boot`. It streams ten seconds of
+the marked tone in 100 ms writes: the sine on the left and each frame's
+index (from 1, mod 2^16) on the right. It prints the stream's status,
+drains, and calls `AcpiPoweroff`, which pid 1 is allowed to do, so
+QEMU's shutdown finalizes the wav header. `tools/wav_continuity.py` then
+reads the capture: every one of the 480000 frames, once and in order, and
+the left channel a continuous tone.
 
 ## Code layout
 
 | Path | Contents |
 |---|---|
-| `projects/harland/hda_abi/` | Leaf package, no MMIO and no kernel imports. `verbs.ritz` and `caps.ritz` are the register map, the verbs, the command word and the capability decoders HWINV shares. `stream.ritz` is the stream descriptor registers. `ring.ritz` is the CORB/RIRB bookkeeping behind `RirbMemory`; `codec.ritz` walks a codec behind `CodecLink`. `output.ritz`, `graph.ritz`, `bdl.ritz` and `pcm.ritz` are the playback path: set-command payloads, the widget graph and path selection, the buffer descriptor list, and the sine filler. Host tests live in its `test/`, against fakes of both traits. |
-| `kernel/src/drivers/hda/hda.ritz` | PCI probe, reset, the rings and the stream, MSI or the tick, `hda_pcm_play`. |
+| `projects/harland/hda_abi/` | Leaf package, no MMIO and no kernel imports. `verbs.ritz` and `caps.ritz` are the register map, the verbs, the command word and the capability decoders HWINV shares. `stream.ritz` is the stream descriptor registers. `ring.ritz` is the CORB/RIRB bookkeeping behind `RirbMemory`; `codec.ritz` walks a codec behind `CodecLink`. `output.ritz`, `graph.ritz`, `bdl.ritz`, `pcm_ring.ritz` and `pcm.ritz` are the playback path: set-command payloads, the widget graph and path selection, the buffer descriptor list, the PCM ring's arithmetic, and the sine filler. Host tests live in its `test/`, against fakes of both traits. |
+| `kernel/src/drivers/hda/hda.ritz` | PCI probe, reset, the rings and the stream, MSI or the tick, the stream calls and `hda_pcm_play`. |
 | `kernel/src/drivers/hda/hw.ritz` | The BAR0 register window, the DMA pages and the RIRB view: the driver's only raw access. |
-| `kernel/src/syscall/runtime/pcm.ritz` | The `PcmPlay` handler: the user range checked, the errno mapped. |
-| `projects/ritz/ritzlib/pcm.ritz` | `pcm_play`, the user-side `Result` wrapper. |
-| `projects/jamz/` | The CLI player, `/bin/jamz`. The HDA boot's initramfs runs it as `/init`. |
+| `kernel/src/syscall/runtime/pcm.ritz` | The `PcmPlay`, `PcmOpen`, `PcmWrite`, `PcmStatus` and `PcmClose` handlers: the user range checked, the errno mapped. |
+| `projects/ritz/ritzlib/pcm.ritz` | `pcm_play` and `PcmStream`, the user-side `Result` wrappers. |
+| `projects/jamz/` | The CLI player, `/bin/jamz`, and the HDA boot test's init, `/test/jamz_boot`. |
+| `tools/hda_qemu.sh` | The QEMU HD Audio devices every machine carries. |
+| `tools/wav_continuity.py` | Reads a captured wav: gaps, drops and repeats, to the frame. |
 
 ## What a later slice adds
 

@@ -99,8 +99,9 @@ test-entropy-both:
 test-usb:
 	./tools/test_usb_boot.sh
 
-# HD Audio on QEMU: ICH9 plus hda-output, Jamz as /init, a captured wav
-# whose peak is the 1 kHz tone (docs/HDA.md).
+# HD Audio on QEMU: ICH9 plus hda-output, jamz_boot as /init streaming ten
+# seconds of the marked tone, and a captured wav that holds every frame of
+# it, once and in order (docs/HDA.md).
 test-hda:
 	./tools/test_hda_boot.sh msi
 

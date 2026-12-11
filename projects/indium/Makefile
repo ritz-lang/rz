@@ -140,9 +140,10 @@ NETDEV ?= user,id=net0
 # the host's sound server, which tools/qemu_audio.sh picks once and prints:
 # pipewire, then pa, then alsa, else none. AUDIO=<driver> overrides the
 # pick; AUDIO=none silences the guest. print-shell-qemu, the gate's machine,
-# is always silent.
+# is always silent. The devices themselves are harland/tools/hda_qemu.sh's,
+# the one definition the HDA boot test shares.
 AUDIO ?=
-HDA_DEVICES = -device ich9-intel-hda,id=hda -device hda-output,audiodev=snd0,bus=hda.0
+HDA_DEVICES := $(shell bash $(CURDIR)/../harland/tools/hda_qemu.sh snd0)
 AUDIO_BACKEND = $(eval AUDIO_BACKEND := $(or $(shell bash $(CURDIR)/tools/qemu_audio.sh $(firstword $(QEMU)) $(AUDIO)),$(error tools/qemu_audio.sh chose no audio backend)))$(AUDIO_BACKEND)
 audiodev = -audiodev $(1),id=snd0
 

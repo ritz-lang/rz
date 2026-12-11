@@ -1,0 +1,101 @@
+# The cyclic PCM buffer one output stream plays (docs/HDA.md "Streaming").
+#
+# The writer queues bytes at the write position and the DMA engine plays
+# them from the link position (SD_LPIB), which wraps at the ring's end.
+# Counts are bytes since the ring was set up: `written` the writer's,
+# `played` the device's. Everything outside [played, written) is silence,
+# so a device that outruns the writer plays zeros, not stale audio. The
+# caller keeps it so by zeroing each run `advance` reports consumed.
+# This module only does the arithmetic; the memory is the caller's.
+
+# A run of ring offsets: `len` bytes at `at`, then `wrapped` more from 0.
+pub struct RingRun
+    at: i64
+    len: i64
+    wrapped: i64
+
+impl RingRun
+    # Every byte of the run.
+    pub fn taken(self: @RingRun) -> i64
+        self.len + self.wrapped
+
+# Where the writer and the device are in a ring of `size` bytes.
+pub struct PcmRing
+    size: i64
+    written: i64
+    played: i64
+    position: i64           # the last link position, an offset in the ring
+    underruns: i64
+    dry: bool               # resynced, and nothing queued since
+
+impl PcmRing
+    # An empty ring of `size` bytes (positive), its position at 0.
+    pub fn new(size: i64) -> PcmRing
+        PcmRing { size: size, written: 0, played: 0, position: 0, underruns: 0, dry: false }
+
+    # Bytes queued and not yet played.
+    pub fn queued(self: @PcmRing) -> i64
+        if self.written > self.played then self.written - self.played else 0
+
+    # Bytes the writer may queue now.
+    pub fn room(self: @PcmRing) -> i64
+        self.size - self.queued()
+
+    # Bytes the device has played since the ring was set up.
+    pub fn played(self: @PcmRing) -> i64
+        self.played
+
+    # Dry spells: times the device ran past the queue, counted once until
+    # the writer queues again.
+    pub fn underruns(self: @PcmRing) -> i64
+        self.underruns
+
+    # True when the device has played past everything queued.
+    pub fn starved(self: @PcmRing) -> bool
+        self.played > self.written
+
+    # True when the device has played everything queued and `tail` bytes
+    # of the silence after it.
+    pub fn drained(self: @PcmRing, tail: i64) -> bool
+        self.played - self.written >= tail
+
+    # Queue up to `n` bytes: the run of offsets they go to, as many as
+    # there is room for. The caller copies them there.
+    pub fn queue(self: @&PcmRing, n: i64) -> RingRun
+        let take: i64 = if n < self.room() then n else self.room()
+        let run: RingRun = self.run_at(self.written, take)
+        self.written += take
+        if take > 0
+            self.dry = false
+        run
+
+    # The device is at link position `position`: the run of offsets it
+    # consumed since the last one, which the caller zeroes. A position
+    # outside the ring consumes nothing. The device must be sampled at
+    # least once a lap, or a whole lap is lost.
+    pub fn advance(self: @&PcmRing, position: i64) -> RingRun
+        if position < 0 or position >= self.size
+            return RingRun { at: self.position, len: 0, wrapped: 0 }
+        var moved: i64 = position - self.position
+        if moved < 0
+            moved += self.size
+        let run: RingRun = self.run_at(self.played, moved)
+        self.played += moved
+        self.position = position
+        run
+
+    # After the device outran the writer: count the dry spell, once, and
+    # move the writer to the device, so the next bytes queued play next.
+    pub fn resync(self: @&PcmRing)
+        if not self.starved()
+            return
+        if not self.dry
+            self.underruns += 1
+            self.dry = true
+        self.written = self.played
+
+    # `n` bytes from count `from`, as ring offsets.
+    fn run_at(self: @PcmRing, from: i64, n: i64) -> RingRun
+        let at: i64 = from % self.size
+        let first: i64 = if n < self.size - at then n else self.size - at
+        RingRun { at: at, len: first, wrapped: n - first }

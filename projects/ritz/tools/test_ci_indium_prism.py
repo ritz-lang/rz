@@ -78,6 +78,7 @@ import indium_build  # noqa: E402
 MAKEFILE = INDIUM / "Makefile"
 INIT = INDIUM / "user" / "init_modes.ritz"
 BOOT_SCRIPT = INDIUM / "tools" / "test_prism_boot.sh"
+HDA_QEMU = INDIUM.parent / "harland" / "tools" / "hda_qemu.sh"
 FRAME_TOOL = INDIUM / "tools" / "prism_frame.py"
 README = INDIUM / "README.md"
 WORKFLOW = ci_local.WORKFLOW
@@ -186,6 +187,12 @@ def _boot_script_devices() -> list[str]:
         for name, word in words.items():
             value = value.replace(name, word)
         devices.append(value)
+    if '"${hda_devices[@]}"' in block:
+        # The HD Audio devices come from harland/tools/hda_qemu.sh, the
+        # definition `make prism` uses too.
+        hda = subprocess.run(["bash", str(HDA_QEMU), "snd0"], capture_output=True,
+                             text=True, check=True).stdout.splitlines()
+        devices += [hda[i + 1] for i, w in enumerate(hda) if w == "-device"]
     return devices
 
 
