@@ -61,6 +61,11 @@ Lexis is a streaming parser that transforms HTML/CSS source into DOM events and 
 
 Lexis is a **streaming parser** — it processes input incrementally and emits events as they occur.
 
+Tree construction is the exception: the adoption agency algorithm and foster
+parenting move nodes that are already in the tree, so the tree builder builds
+the document in an arena (`lib/html/doc_tree.ritz`) and replays it to the
+`EventSink` as events once parsing stops.
+
 ### Why Streaming?
 
 1. **Incremental rendering** — Display content before full document loads
@@ -510,8 +515,8 @@ lexis/
 - [ ] Full tokenizer state machine (RCDATA, RAWTEXT, script data and PLAINTEXT
       are done; escaped script data, CDATA and DOCTYPE public/system ids are not)
 - [x] Character entity decoding
-- [ ] All insertion modes
-- [ ] Adoption agency algorithm
+- [x] All insertion modes but "in template" (html5lib-tests subset in `test/html5lib/`)
+- [x] Adoption agency algorithm
 - [ ] Parse error handling
 
 ### Phase 3: CSS Parsing

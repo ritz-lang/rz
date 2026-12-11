@@ -57,27 +57,19 @@ openssl s_server -accept 18443 -cert c.pem -key k.pem -tls1_3 -WWW
 `lexis --tree` prints the tree lexis's tree builder makes, one node per
 line. On the fixtures:
 
-- **End tags of block elements are dropped.** `stack_has_element_in_scope`
-  in `lib/html/tree_builder.ritz` is a loop whose body is `pass`, so it
-  always says "not in scope", and `</div>`, `</ul>`, `</ol>`, `</table>`
-  are ignored. In `basic.html` everything after the first list ends up
-  inside the nested `<li>`. `close_element` pops one node whatever its
-  target.
-- **No implied end tags.** `<li>first<li>second` nests the second item in
-  the first (`test_tree_builder_start_tag.ritz` pins the same wrong shape
-  for `<dt>` inside `<li>`). `<td>cell<td>cell2` nests the cells.
-- **No table modes.** Every table insertion mode forwards to "in body": no
-  implied `<tbody>`, no foster parenting.
-- **No adoption agency.** `<b>bold <i>both</b> italic</i>` leaves
-  " italic" inside `<b>`; the spec moves it into a new `<i>`.
+- **Tree construction** (fixed in B1b, #5974): scopes, implied end tags,
+  the table, select and after-body modes, foster parenting and the adoption
+  agency follow the spec, and lexis passes the html5lib-tests subset in
+  `projects/lexis/test/html5lib/` (the cases it skips are listed there with
+  their reasons). On these fixtures `<td>cell<td>cell2` gives sibling cells
+  in an implied `<tbody>`, and `<b>bold <i>both</b> italic</i>` moves
+  " italic" into a new `<i>`.
 - **The tokenizer** follows the standard's state machine (character
   references, escaped script data, DOCTYPE identifiers, CDATA) and passes
   the vendored html5lib-tests tokenizer suites
   (`projects/lexis/test/test_html5lib_tokenizer.ritz`) but for their
   ProcessingInstruction cases. It still switches to RCDATA, RAWTEXT and
   script data by tag name itself, not on the tree builder's word.
-- After `</script></body></html>` (example.com) the builder emits a stray
-  `<head>`-close and a second `<body>`.
 
 ### lexis CSS
 
