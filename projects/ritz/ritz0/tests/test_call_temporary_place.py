@@ -151,13 +151,26 @@ impl K
 
 """
 
-# Line 1 of the body is this line of the program.
-_FIRST = PRELUDE.count("\n") + 2
+# A Span returned by value: what it views is `gra`, not the temporary.
+# Only the `span_` rows import ritzlib, so the rest don't pay for it.
+SPAN_PRELUDE = "import ritzlib.span { Span, span_from_ptr }\n\n" + PRELUDE + """\
+var gra: [2]R
+
+fn mks() -> Span<R>
+    calls = calls + 1
+    gra[1].x = 1
+    span_from_ptr<R>(@gra[0], 2)
+
+"""
 
 
-def _prog(body: str, calls: int = 1) -> str:
+def _prelude(name: str) -> str:
+    return SPAN_PRELUDE if name.startswith("span_") else PRELUDE
+
+
+def _prog(body: str, calls: int = 1, prelude: str = PRELUDE) -> str:
     lines = "".join("    " + line + "\n" for line in body.splitlines())
-    return (PRELUDE + "pub fn main() -> i32\n" + lines
+    return (prelude + "pub fn main() -> i32\n" + lines
             + f"    if calls != {calls}\n        return 9\n    return 0\n")
 
 
@@ -188,13 +201,17 @@ REFUSED = {
     "addr_field_store": ("var b: Box\nb.p = ^@mk().x", ref_rules.ADDR_OF_TEMP),
     # A struct literal's field is no call's argument: the Box outlives it.
     "addr_struct_lit": ("let b = Box { p: ^@mk().n[2] }", ref_rules.ADDR_OF_TEMP),
+    # An element of a Span returned by value is refused as ritz1 refuses it.
+    "span_mut_self_elem": ("^mks()[1].bump()", ref_rules.MUT_SELF_ON_TEMP),
+    "span_addr_elem_let": ("let p: @&R = ^@&mks()[1]\np.x = 2", ref_rules.ADDR_OF_TEMP),
 }
 
 
-def _located(text: str) -> tuple[str, str]:
-    """`text` without its `^`, and where the `^` was in the program, `line:col`."""
+def _located(text: str, prelude: str = PRELUDE) -> tuple[str, str]:
+    """`text` without its `^`, and where the `^` was in the program, `line:col`:
+    line 1 of the body is the line after the prelude and `fn main`."""
     before = text[:text.index("^")]
-    line = _FIRST + before.count("\n")
+    line = prelude.count("\n") + 2 + before.count("\n")
     col = len(before) - (before.rfind("\n") + 1) + 5   # the body's 4-space indent
     return text.replace("^", "", 1), f"{line}:{col}"
 
@@ -204,8 +221,8 @@ def _located(text: str) -> tuple[str, str]:
 @pytest.mark.parametrize("name", sorted(REFUSED))
 def test_a_store_or_lasting_at_into_a_calls_temporary_is_refused(compile_with, name, compiler):
     marked, message = REFUSED[name]
-    body, where = _located(marked)
-    comp, ll, _ = compile_with(compiler, name, _prog(body))
+    body, where = _located(marked, _prelude(name))
+    comp, ll, _ = compile_with(compiler, name, _prog(body, prelude=_prelude(name)))
     out = comp.stdout + comp.stderr
     assert comp.returncode != 0 and not ll.exists(), f"{compiler} took {name}:\n{out[-1500:]}"
     assert "Traceback" not in out, out[-2000:]
@@ -256,13 +273,18 @@ RUNS = {
     "pointer_field_store": "mk().rp.x = 7\nif gr.x != 7\n    return 1",
     "pointer_field_elem": "mk().q[1] = 9\nif gr.n[1] != 9\n    return 1",
     "pointer_field_addr": "let p: *i32 = @mk().rp.n[2]\n*p = 6\nif gr.n[2] != 6\n    return 1",
+    # An element of a Span result is in what the Span views: a read-only
+    # method on it, a read through it, and the element lent to a call.
+    "span_read_method_elem": "if mks()[1].get() != 1\n    return 1",
+    "span_arg_elem": "if look(@mks()[1]) != 1\n    return 1",
+    "span_read_elem_array": "gra[1].n[2] = 30\nif mks()[1].n[2] != 30\n    return 1",
 }
 _CALLS = {"arg_method_temp": 1, "arg_nested": 2, "arg_in_let": 2}
 
 
 def _try_prog(body: str, calls: int = 1) -> str:
     """`body` in a `-> Result<i32, Fail>` fn, so it can use `?`: its line 1
-    is _FIRST, as _prog's is. It returns `Ok(n)` for failed check n."""
+    is where _prog puts it. It returns `Ok(n)` for failed check n."""
     lines = "".join("    " + line + "\n" for line in body.splitlines())
     return (PRELUDE + "fn row() -> Result<i32, Fail>\n" + lines + "    Ok(0)\n\n"
             "pub fn main() -> i32\n    let n: i32 = match row()\n        Ok(v) => v\n"
@@ -331,7 +353,7 @@ def test_a_store_or_lasting_at_into_a_try_payload_is_refused(compile_with, name,
 @pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("name", sorted(RUNS))
 def test_a_read_or_an_argument_of_a_calls_temporary_runs(run_with, name, compiler):
-    assert run_with(compiler, name, _prog(RUNS[name], _CALLS.get(name, 1))) == 0
+    assert run_with(compiler, name, _prog(RUNS[name], _CALLS.get(name, 1), _prelude(name))) == 0
 
 
 @pytest.mark.integration

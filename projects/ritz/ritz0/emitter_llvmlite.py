@@ -11415,6 +11415,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return addr
         return None
 
+    def _span_by_value(self, expr: rast.Expr) -> bool:
+        """Whether `expr` is a Span<T> value, not a pointer to one."""
+        ritz_type = self._infer_ritz_type(expr)
+        return (isinstance(ritz_type, rast.NamedType)
+                and self._buffer_field_path(ritz_type) == ('ptr',))
+
     def _emit_lvalue_addr(self, expr: rast.Expr, rvalue_root: bool = False) -> ir.Value:
         """
         Get the address of an lvalue expression (for assignment purposes).
@@ -11564,6 +11570,17 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     base = self._lend_temp_slot(expr.expr, base)
                 else:
                     raise TempPlace(expr.expr)
+            if (isinstance(base.type, ir.BaseStructType)
+                    and self._span_by_value(expr.expr)):
+                # `mks()[i].get()`: a Span returned by value has no place, but
+                # its element is in the buffer it views, at `ptr` + i. A store
+                # or a lasting `@` is refused as for any call's temporary.
+                if (isinstance(expr.expr, TEMP_ROOTS) and not rvalue_root
+                        and not self._lending_temp):
+                    raise TempPlace(expr.expr)
+                if index.type != self.i64:
+                    index = self._convert_type(index, self.i64)
+                return self.builder.gep(self.builder.extract_value(base, 0), [index])
             if isinstance(base.type, ir.PointerType):
                 if isinstance(base.type.pointee, ir.ArrayType):
                     # AGAST #2330, LARB R9: `p[i]` on a `*[N]T`, `@[N]T` or `@&[N]T`
@@ -13557,13 +13574,16 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         An element of an array in the value is as much a part of it as a
         field (`mka()[1]`, `mv().a[1].p`, AGAST #3234); one behind a pointer
         (`mq(@p)[1]`, `mwp().pp[1]`) is a place, and so are a name's elements.
+        An element of a Span the value is (`ms()[1]`) is read as one too: a
+        method that writes it is refused, as ritz1 refuses it.
         """
         if not isinstance(expr, (rast.Field, rast.Index)):
             return False
         while isinstance(expr, (rast.Field, rast.Index)):
             if isinstance(expr, rast.Index) and (
                     isinstance(expr.index, rast.Range)
-                    or not isinstance(self._infer_ritz_type(expr.expr), rast.ArrayType)):
+                    or not (isinstance(self._infer_ritz_type(expr.expr), rast.ArrayType)
+                            or self._span_by_value(expr.expr))):
                 return False
             expr = expr.expr
         if isinstance(expr, rast.Ident):
