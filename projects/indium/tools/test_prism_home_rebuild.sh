@@ -12,7 +12,7 @@
 #
 # Usage: tools/test_prism_home_rebuild.sh
 #        COMPILER=C  the compiler both builds use (default: the Makefile's,
-#                    ritz1_bootstrap when it is built). Name the compiler the
+#                    ritz1 when it is built). Name the compiler the
 #                    tree's objects were built with: test_prism_boot.sh passes
 #                    its OS layer's, so the first build relinks rather than
 #                    recompiling the kernel and every package cold.

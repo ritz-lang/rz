@@ -1027,7 +1027,7 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
     console (#5115; projects/indium/tools/test_prism_boot.sh, held to it by
     test_ci_indium_prism.py), and Buddhafinger on harland's serial console
     (#4833, a step of its own since #4920; tools/test_harland_console.sh
-    exits 3 only for a missing tool), and ritz1_bootstrap and ritz-lsp on Harland
+    exits 3 only for a missing tool), and ritz1 and ritz-lsp on Harland
     (#4959; tools/test_ritz1_boot.sh likewise, SKIP without KVM), and the
     whole toolchain on Harland building and running a program (#5094;
     tools/test_toolchain_boot.sh likewise), and the self-host image carrying
@@ -1051,7 +1051,7 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/valet/test/test_static_conn.sh",
         "bash projects/valet/test/test_cli.sh",
         "python3 projects/ritz/tools/smoke_stack",
-        # ritz1's Harland ELF, the initramfs's /bin/ritz1_bootstrap (#4959).
+        # ritz1's Harland ELF, the initramfs's /bin/ritz1 (#4959).
         "./rz build ritz/ritz1",
         # The OS image, built once per compiler (#5062); every boot below
         # consumes it read-only (SKIP_BUILD=1).
@@ -1142,7 +1142,7 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_usb_boot.sh keyboard-hub",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/buddhafinger" SKIP_BUILD=1 '
         "bash projects/buddhafinger/tools/test_harland_console.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/ritz1_bootstrap" REQUIRE_KVM=1 SKIP_BUILD=1 '
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/ritz1" REQUIRE_KVM=1 SKIP_BUILD=1 '
         "bash projects/harland/tools/test_ritz1_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/toolchain" REQUIRE_KVM=1 SKIP_BUILD=1 '
         "bash projects/harland/tools/test_toolchain_boot.sh",
@@ -1821,7 +1821,7 @@ jobs:
         run: echo build >> {log}
   bootstrap:
     steps:
-      - name: Boot harland built by ritz1_bootstrap (native + GRUB-EFI, init Tier-1 suite)
+      - name: Boot harland built by ritz0 (native + GRUB-EFI, init Tier-1 suite)
         run: echo boot2 >> {log}
       - name: Bootstrap chain + regression matrix
         run: echo chain >> {log}
@@ -1862,7 +1862,7 @@ def test_a_boot_group_skip_drops_every_boot_step(boots, capsys):
     assert "SKIPPED the harland boots: no change under X" in out
     summary = out[out.index("step timings:"):]
     assert "[build-all] Boot harland under OVMF" in summary
-    assert "[bootstrap] Boot harland built by ritz1_bootstrap" in summary
+    assert "[bootstrap] Boot harland built by ritz0" in summary
 
 
 @pytest.mark.integration

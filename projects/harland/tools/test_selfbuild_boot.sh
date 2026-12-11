@@ -1,7 +1,7 @@
 #!/bin/bash
 # Harland builds its own programs: one boot of the dev-box image in which the
 # guest's own rz builds one [[bin]] from /src/rz with the image's
-# ritz1_bootstrap -> rllvm -> rld, and the binary it makes is the one the
+# ritz1 -> rllvm -> rld, and the binary it makes is the one the
 # Linux toolchain makes from the same tree, byte for byte. The TARGET is
 #
 #   ritz1   `rz build projects/ritz/ritz1 --bin ritz1.harland`: the compiler
@@ -14,7 +14,7 @@
 # assembled from the gate's OS build like every boot step:
 #
 #   /bin, /test          out/<compiler>/<profile>'s staged ELFs (rz,
-#                        ritz1_bootstrap, rllvm, rld, /test/selfbuild_check)
+#                        ritz1, rllvm, rld, /test/selfbuild_check)
 #   /lib/ritz_start.o    the runtime's _start and the PIE linker script, the
 #   /lib/linker_pie.ld   link inputs the guest's rz reads
 #   /src/rz              the monorepo, every tracked file, and /share/ritzlib
@@ -40,7 +40,7 @@
 # The reference is built on the host before the boot: the same /src/rz
 # layer, unpacked, built by the Linux rz with `build --image-root`, which
 # runs the guest's own build plan (projects/rz/src/guest_build.ritz) with
-# the Linux ritz1_bootstrap, rllvm and rld laid out as the image lays out
+# the Linux ritz1, rllvm and rld laid out as the image lays out
 # its toolchain. The two sha256s must be equal; a mismatch names both and
 # the first byte where the guest's copy differs from the reference.
 #
@@ -100,7 +100,7 @@ accel_setup
 # 600 s is twice the slowest build.
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
-# ritz1_bootstrap reserves far more address space than it touches: compiling
+# ritz1 reserves far more address space than it touches: compiling
 # ritz1's main.ritz with no interface cache (the guest's first step) maps
 # 2606 MiB at its peak (a parser arena per source, then the 1 GiB IR arena)
 # with an RSS of 225 MiB. Harland's anonymous mmap is demand-paged, so the
@@ -119,7 +119,7 @@ os_out_build
 for f in "$KERNEL_ELF" "$LOADER_EFI"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
-for name in rz ritz1_bootstrap rllvm rld; do
+for name in rz ritz1 rllvm rld; do
     [ -f "$INITRAMFS_BIN/$name.elf" ] || { echo "FAIL: not in the packaged image: /bin/$name"; exit 1; }
 done
 [ -f "$INITRAMFS_TEST/selfbuild_check.elf" ] \
@@ -130,12 +130,12 @@ GOLIATH="$PROJECTS_DIR/goliath/build/debug/goliath"
 [ -x "$GOLIATH" ] || setup_error "goliath CLI not built: $GOLIATH (indium/tools/build_os.sh builds it)"
 SHIM="$PROJECTS_DIR/ritz/runtime/ritz_start.harland.x86_64.o"
 LINK_SCRIPT="$PROJECTS_DIR/ritz/runtime/harland/linker_pie.ld"
-[ -f "$SHIM" ] || setup_error "runtime shim not built: $SHIM (build the ritz1_bootstrap Harland ELF first)"
+[ -f "$SHIM" ] || setup_error "runtime shim not built: $SHIM (build the ritz1 Harland ELF first)"
 [ -f "$LINK_SCRIPT" ] || setup_error "linker script not found: $LINK_SCRIPT"
 # The Linux toolchain the reference is built with: rz runs the guest's plan,
 # the others are the image's /bin tools built for Linux.
 HOST_RZ="$PROJECTS_DIR/rz/build/debug/rz"
-HOST_COMPILER="$PROJECTS_DIR/ritz/ritz1/build/ritz1_bootstrap"
+HOST_COMPILER="$PROJECTS_DIR/ritz/ritz1/build/ritz1"
 HOST_RLLVM="$PROJECTS_DIR/rllvm/build/debug/rllvm"
 HOST_RLD="$PROJECTS_DIR/rld/build/debug/rld"
 for f in "$HOST_RZ" "$HOST_COMPILER" "$HOST_RLLVM" "$HOST_RLD"; do
@@ -161,7 +161,7 @@ fi
 REF="$WORK/ref"
 mkdir -p "$REF/bin" "$REF/lib"
 tar -xf "$WORK/src/src.tar" -C "$REF" || { echo "FAIL: unpacking the /src/rz layer failed"; exit 1; }
-ln -s "$HOST_COMPILER" "$REF/bin/ritz1_bootstrap"
+ln -s "$HOST_COMPILER" "$REF/bin/ritz1"
 ln -s "$HOST_RLLVM" "$REF/bin/rllvm"
 ln -s "$HOST_RLD" "$REF/bin/rld"
 ln -s "$SHIM" "$REF/lib/ritz_start.o"
@@ -296,5 +296,5 @@ if [ "$rc" -ne 0 ]; then
     echo "-----------------------"
     exit 1
 fi
-echo "PASS: the guest built $BIN with ritz1_bootstrap -> rllvm -> rld, $identical ($ACCEL)"
+echo "PASS: the guest built $BIN with ritz1 -> rllvm -> rld, $identical ($ACCEL)"
 exit 0

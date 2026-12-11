@@ -293,10 +293,11 @@ def test_nothing_is_in_both_bin_and_test(plan):
 
 
 def test_the_toolchain_and_cli_ship_under_their_guest_names(plan):
-    """The guest's ritz1_bootstrap -> rllvm -> rld, the CLI, the editor and rperf."""
+    """The guest's ritz1 -> rllvm -> rld, the CLI, the editor and rperf."""
     paths = plan.by_path()
+    assert "/bin/ritz1_bootstrap" not in paths
     want = {
-        "/bin/ritz1_bootstrap": ("ritz/ritz1", "ritz1.harland"),
+        "/bin/ritz1": ("ritz/ritz1", "ritz1.harland"),
         "/bin/rllvm": ("rllvm", "rllvm.harland"),
         "/bin/rld": ("rld", "rld.harland"),
         "/bin/razm": ("razm", "razm.harland"),
@@ -308,7 +309,7 @@ def test_the_toolchain_and_cli_ship_under_their_guest_names(plan):
     }
     got = {p: (paths[p].package, paths[p].bin) for p in want if p in paths}
     assert got == want
-    assert 'find_command("ritz1_bootstrap")' in (
+    assert 'find_command("ritz1")' in (
         PROJECTS / "ritz-lsp" / "src" / "diagnostics.ritz").read_text()
 
 
@@ -322,9 +323,10 @@ def test_echo_and_ps_are_coreutils_only(plan):
         assert not (INDIUM / "user" / f"{name}.ritz").exists(), name
 
 
-def test_buddhafinger_is_pinned_to_a_ritz1_compiler(plan):
-    (bf,) = [p for p in plan.packages if p.name == "buddhafinger"]
-    assert bf.compiler == "ritz1_bootstrap"
+def test_buddhafinger_and_deckard_are_pinned_to_ritz1(plan):
+    pins = {p.name: p.compiler for p in plan.packages
+            if p.name in ("buddhafinger", "deckard")}
+    assert pins == {"buddhafinger": "ritz1", "deckard": "ritz1"}
 
 
 def test_the_staged_directories_hold_exactly_the_plan(plan, tmp_path):
@@ -367,7 +369,7 @@ def _harland_bin(name: str, extra: str = "") -> str:
 def ws(tmp_path):
     """A workspace with the real planner and two packages: `plain` (one
     Harland bin) and `ed` (excluded from the sweep, pinned to
-    ritz1_bootstrap, a Linux and a Harland bin). Its fake rz writes each
+    ritz1, a Linux and a Harland bin). Its fake rz writes each
     Harland bin's ELF with a manifest naming its --compiler (ed's:
     $ED_COMPILER when set); its fake ritz1 build fails when $RITZ1_FAILS is
     set."""
@@ -382,7 +384,7 @@ def ws(tmp_path):
     w = {"root": root, "bin": tmp_path / "bin", "test": tmp_path / "test",
          "log": tmp_path / "calls.log"}
     write_pkg(w, "plain", _harland_bin("plain"))
-    write_pkg(w, "ed", '[indium]\ncompiler = "ritz1_bootstrap"\n'
+    write_pkg(w, "ed", '[indium]\ncompiler = "ritz1"\n'
               '[[bin]]\nname = "ed"\ntarget_os = "linux"\n'
               + _harland_bin("ed.harland"))
     _exe(root / "rz", f'echo "rz $*" >> {w["log"]}\n'
@@ -393,7 +395,7 @@ def ws(tmp_path):
          '  echo "$n" > "$d/$n.elf"\n'
          '  echo "{\\"compiler\\": \\"$c\\"}" > "$d/$n.elf.manifest.json"; done\n')
     ritz1_make = tmp_path / "make-ritz1"
-    _exe(ritz1_make, f'echo "make ritz1_bootstrap" >> {w["log"]}\n[ -z "${{RITZ1_FAILS:-}}" ]\n')
+    _exe(ritz1_make, f'echo "make ritz1" >> {w["log"]}\n[ -z "${{RITZ1_FAILS:-}}" ]\n')
     env = dict(os.environ, RZ_CLI=str(root / "rz"), PKGS_ROOT=str(root / "projects"),
                RITZ1_MAKE=str(ritz1_make), RZ_TIMING="0")
     for k in ("COMPILER", "ED_COMPILER", "RITZ1_FAILS", "INDIUM_WORKSPACE"):
@@ -476,11 +478,11 @@ def test_an_excluded_package_without_an_indium_table_is_not_scanned(ws):
      "plain: bin 'x': '/usr/x' is not a file in /bin or /test"),
     (_harland_bin("x") + '[bin.x.indium]\ninstall = "/bin/plain"\n',
      "/bin/plain: two owners"),
-    ('[indium]\ncompiler = "ritz1"\n' + _harland_bin("x"),
-     "plain: [indium] compiler = 'ritz1': only 'ritz1_bootstrap' can be pinned"),
+    ('[indium]\ncompiler = "ritz1_bootstrap"\n' + _harland_bin("x"),
+     "plain: [indium] compiler = 'ritz1_bootstrap': only 'ritz1' can be pinned"),
     ('[indium]\ndir = "/etc"\n' + _harland_bin("x"), "'/etc/x' is not a file in"),
 ], ids=["duplicate-path", "skip-without-reason", "outside-image",
-        "alias-collision", "ritz1-pin", "bad-dir"])
+        "alias-collision", "ritz1_bootstrap-pin", "bad-dir"])
 def test_a_plan_error_stops_the_build_before_anything_runs(ws, body, error):
     write_pkg(ws, "plain", _harland_bin("plain") + body)
     r = stage(ws)
@@ -502,7 +504,7 @@ def test_stage_builds_a_pinned_package_with_ritz1_on_this_host(ws):
     r = stage(ws)
     assert r.returncode == 0, r.stdout + r.stderr
     assert ws["log"].read_text().splitlines() == [
-        "make ritz1_bootstrap", "rz build ed --compiler ritz1_bootstrap --target-os harland",
+        "make ritz1", "rz build ed --compiler ritz1 --target-os harland",
         "rz build plain --target-os harland"]
     # Only the Harland ELF, as /bin/ed, with its manifest beside it.
     assert staged(ws["bin"]) == ["ed.elf", "ed.elf.manifest.json",
@@ -512,29 +514,29 @@ def test_stage_builds_a_pinned_package_with_ritz1_on_this_host(ws):
 
 
 def test_stage_refuses_a_pinned_package_built_by_another_compiler(ws):
-    r = stage(ws, ED_COMPILER="ritz1")
+    r = stage(ws, ED_COMPILER="ritz1_bootstrap")
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL: ed.harland.elf was built by ritz1, not ritz1_bootstrap" in r.stdout
+    assert "FAIL: ed.harland.elf was built by ritz1_bootstrap, not ritz1" in r.stdout
 
 
 def test_stage_fails_when_ritz1_does_not_build(ws):
     r = stage(ws, RITZ1_FAILS="1")
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL: ritz1_bootstrap did not build" in r.stdout
-    assert ws["log"].read_text().splitlines() == ["make ritz1_bootstrap"]
+    assert "FAIL: ritz1 did not build" in r.stdout
+    assert ws["log"].read_text().splitlines() == ["make ritz1"]
 
 
 def test_a_pin_yields_to_any_compiler_but_ritz0(ws):
-    r = stage(ws, COMPILER="ritz1")
+    r = stage(ws, COMPILER="ritz1_bootstrap")
     assert r.returncode == 0, r.stdout + r.stderr
     assert ws["log"].read_text().splitlines() == [
-        "rz build ed --compiler ritz1 --target-os harland",
-        "rz build plain --compiler ritz1 --target-os harland"]
+        "rz build ed --compiler ritz1_bootstrap --target-os harland",
+        "rz build plain --compiler ritz1_bootstrap --target-os harland"]
     ws["log"].unlink()
     r = stage(ws, COMPILER="ritz0")
     assert r.returncode == 0, r.stdout + r.stderr
     assert ws["log"].read_text().splitlines() == [
-        "make ritz1_bootstrap", "rz build ed --compiler ritz1_bootstrap --target-os harland",
+        "make ritz1", "rz build ed --compiler ritz1 --target-os harland",
         "rz build plain --compiler ritz0 --target-os harland"]
 
 
@@ -666,7 +668,7 @@ def _assert_one_compiler(out: str, compiler: str) -> None:
 @pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
 def test_shell_image_builds_with_ritz1_when_it_is_built(ritz1_bin):
     out = _make_n("shell-image", f"RITZ1_BIN={ritz1_bin}")
-    _assert_one_compiler(out, "ritz1_bootstrap")
+    _assert_one_compiler(out, "ritz1")
     assert out.count("MAKE-RITZ1") == 1, out
     assert out.index("MAKE-RITZ1") < out.index("rz build harland"), out
 
@@ -694,5 +696,5 @@ def test_the_other_image_targets_use_the_one_compiler(ritz1_bin, target):
     out = _make_n(target, f"RITZ1_BIN={ritz1_bin}")
     assert out.count("indium: building with ritz1") == 1, out
     builds = _builds(out)
-    assert all(b.endswith("--compiler ritz1_bootstrap") for b in builds), builds
-    assert _stages(out) and all("COMPILER=ritz1_bootstrap " in ln for ln in _stages(out)), out
+    assert all(b.endswith("--compiler ritz1") for b in builds), builds
+    assert _stages(out) and all("COMPILER=ritz1 " in ln for ln in _stages(out)), out
