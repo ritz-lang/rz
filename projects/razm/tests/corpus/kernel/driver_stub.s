@@ -123,15 +123,16 @@
 #                      (then a cleared record, fence, seq 2)
 #                   5  NetPublish(addr)         -> 0
 #                   6  NetAddr                  -> 0: zero addresses,
-#                      configured 0, generation 2
+#                      configured 0, generation 2, the IPv6 half zero
 #                   7  ShmWait, no source       -> 2: one ATTACH record
 #                   8  NetPublish(exchange)     -> Errno.Perm
 #                   9  seq 3, the lease: address, gateway, netmask, two
 #                      DNS servers, two NTP servers, search "a", configured
-#                      1, a stray _tail byte, fence, seq 4, NetPublish -> 0
+#                      1, one RDNSS count, address6, router6, prefix6_len
+#                      64, fence, seq 4, NetPublish -> 0
 #                   10 NetAddr                  -> 0: the lease, both DNS
-#                      and NTP servers, the search list, _tail zero,
-#                      generation 4
+#                      and NTP servers, the search list, the IPv6 half
+#                      (link_local6 still zero), generation 4
 #                   11 NetAddr(kernel pointer)  -> Errno.Fault
 #   modes 30-32 (#4731, postinit.ritz frame-ring): the ring-1 driver on
 #                   the frame object ring_seat_open made, RETIRE_H (its
@@ -340,10 +341,11 @@
 .equ DRV_RING_BASE,   0x7D8000000000
 # Mode 15 (postinit.ritz ADDR_TEST_*; driver_abi/src/link.ritz NetAddr and
 # ADDR_SEQ_OFF / ADDR_RECORD_OFF). The record follows the seqlock word;
-# NetAddr is 392 bytes: two DNS servers, two NTP servers, the search name
-# "a", one RDNSS server and a SLAAC address are the lease the stub
-# publishes, so the kernel's snapshot is checked to carry them, not just the
-# first address.
+# NetAddr is 432 bytes: two DNS servers, two NTP servers, the search name
+# "a", one RDNSS server, a SLAAC address and its prefix length, and a
+# default router are the lease the stub publishes, so the kernel's snapshot
+# is checked to carry them, not just the first address. The offsets and
+# sizes are pinned to link.ritz by ritz0/tests/test_harland_driver_stub_net_addr.py.
 .equ ADDR_SEQ_OFF,    0x20
 .equ ADDR_RECORD_OFF, 0x28
 .equ NA_DNS_COUNT,    12
@@ -356,9 +358,15 @@
 .equ NA_SEARCH,       56
 .equ NA_DNS6_COUNT,   311
 .equ NA_ADDRESS6,     312
-.equ ADDR_SIZE_QWORDS, 49         # 392-byte NetAddr, for the 0xEE fill
+.equ NA_LINK_LOCAL6,  392
+.equ NA_ROUTER6,      408
+.equ NA_PREFIX6_LEN,  424
+.equ ADDR_SIZE_QWORDS, 54         # 432-byte NetAddr, for the 0xEE fill
 # The first half of address6, fec0::/64 in wire order.
 .equ ADDR_ADDRESS6_HI, 0x000000000000C0FE
+.equ ADDR_PREFIX6_LEN, 64
+# The first half of router6, fe80::/64 in wire order.
+.equ ADDR_ROUTER6_HI, 0x00000000000080FE
 .equ ADDR_ADDR,       0x0F02000A   # 10.0.2.15, wire order
 .equ ADDR_GW,         0x0202000A   # 10.0.2.2
 .equ ADDR_NETMASK,    0x00FFFFFF   # 255.255.255.0
@@ -373,7 +381,7 @@
 .equ ADDR_DNS_PAIR,   0x0402000A0302000A
 .equ ADDR_NTP_PAIR,   0x0602000A0502000A
 .equ ADDR_BUF,        192         # the NetAddr buffer, after the records
-.equ ADDR_FRAME,      592         # r14's area: records, out slots, NetAddr
+.equ ADDR_FRAME,      624         # r14's area: records, out slots, NetAddr
 # Modes 30-32 (postinit.ritz RING_*; driver_abi/src/frame_ring.ritz)
 .equ RING_TX_CTRL,    0x100       # TX write_idx; its read_idx is 0x40 on
 .equ RING_RX_DESC,    0x1000
@@ -1218,6 +1226,12 @@ driver_stub_start:
     jne .Laddr_fail
     cmpq $0, ADDR_BUF+NA_ADDRESS6(%r14)
     jne .Laddr_fail
+    cmpq $0, ADDR_BUF+NA_LINK_LOCAL6(%r14)
+    jne .Laddr_fail
+    cmpq $0, ADDR_BUF+NA_ROUTER6(%r14)
+    jne .Laddr_fail
+    cmpb $0, ADDR_BUF+NA_PREFIX6_LEN(%r14)
+    jne .Laddr_fail
     movl $7, %r15d                      # 7: the attached app's record
     xorl %eax, %eax                      # no sources, out_count and _pad 0
     movq %rax, WR_SOURCES(%r14)
@@ -1255,6 +1269,9 @@ driver_stub_start:
     movb $1, ADDR_RECORD_OFF+NA_DNS6_COUNT(%r12)
     movabsq $ADDR_ADDRESS6_HI, %rax
     movq %rax, ADDR_RECORD_OFF+NA_ADDRESS6(%r12)
+    movabsq $ADDR_ROUTER6_HI, %rax
+    movq %rax, ADDR_RECORD_OFF+NA_ROUTER6(%r12)
+    movb $ADDR_PREFIX6_LEN, ADDR_RECORD_OFF+NA_PREFIX6_LEN(%r12)
     movl $ADDR_DNS1, ADDR_RECORD_OFF+NA_DNS+0(%r12)
     movl $ADDR_DNS2, ADDR_RECORD_OFF+NA_DNS+4(%r12)
     movl $ADDR_NTP1, ADDR_RECORD_OFF+NA_NTP+0(%r12)
@@ -1292,6 +1309,13 @@ driver_stub_start:
     jne .Laddr_fail
     movabsq $ADDR_ADDRESS6_HI, %rax
     cmpq %rax, ADDR_BUF+NA_ADDRESS6(%r14)
+    jne .Laddr_fail
+    cmpq $0, ADDR_BUF+NA_LINK_LOCAL6(%r14)
+    jne .Laddr_fail
+    movabsq $ADDR_ROUTER6_HI, %rax
+    cmpq %rax, ADDR_BUF+NA_ROUTER6(%r14)
+    jne .Laddr_fail
+    cmpb $ADDR_PREFIX6_LEN, ADDR_BUF+NA_PREFIX6_LEN(%r14)
     jne .Laddr_fail
     movl $11, %r15d                      # 11: not the caller's memory
     movl $SYS_NET_ADDR, %eax
