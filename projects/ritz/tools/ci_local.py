@@ -964,6 +964,23 @@ def private_keep_work(step: Step, index: int = 0) -> tuple[Step, Path | None]:
     return clone, log_dir
 
 
+# AGAST #6124: boot scripts whose steps share one lane of the pool, so the
+# host carries one of their guests at a time.  The Prism steps were one step
+# until they moved to KVM; their guests stay busy (the session, DOOM, steven's
+# guest build), and seven of them at the pool's full width overloaded a gate
+# host: /home's 1 MiB save took 2.7 s, an MSI-X boot failed and an authd unit
+# test timed out beside them.
+BOOT_LANES = {"projects/indium/tools/test_prism_boot.sh": "prism"}
+
+
+def boot_lane(step: Step) -> str | None:
+    """The pool lane `step` runs in (`BOOT_LANES`), or None for its own."""
+    for script, lane in BOOT_LANES.items():
+        if script in step.run:
+            return lane
+    return None
+
+
 def pool_boot_jobs(group: list[Step], start: int = 0,
                    dry_run: bool = False) -> list[boot_pool.BootJob]:
     """One `BootJob` per boot step, each with its private log directory."""
@@ -975,6 +992,7 @@ def pool_boot_jobs(group: list[Step], start: int = 0,
             run=lambda s=to_run: timed_step(
                 s, dry_run=dry_run, timeout_s=None if dry_run else s.timeout_s)[0],
             log=str(log_dir) if log_dir is not None else None,
+            lane=boot_lane(step),
         ))
     return jobs
 

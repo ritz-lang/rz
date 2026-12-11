@@ -1476,7 +1476,7 @@ def test_field_probe_reads_the_field_straight_from_the_vga_framebuffer(tmp_path)
     rect = (3, 2, 5, 4)
     probe = ps.FieldProbe(vga, tmp_path / "key.ppm", rect)
     assert probe.how == "framebuffer", probe.how
-    w, h, rgb = ps.screendump(vga, tmp_path / "check.ppm")
+    w, _h, rgb = ps.screendump(vga, tmp_path / "check.ppm")
     assert probe.read() == ps.rect_rgb(w, rgb, rect)
     vga.calls.clear()
     before = probe.read()
@@ -1486,7 +1486,7 @@ def test_field_probe_reads_the_field_straight_from_the_vga_framebuffer(tmp_path)
     vga.put(5, 4, (1, 2, 3))  # inside it
     after = probe.read()
     assert after != before
-    w, h, rgb = ps.screendump(vga, tmp_path / "check.ppm")
+    w, _h, rgb = ps.screendump(vga, tmp_path / "check.ppm")
     assert after == ps.rect_rgb(w, rgb, rect)
 
 
@@ -1503,7 +1503,7 @@ def test_field_probe_screendumps_what_it_cannot_prove_from_the_framebuffer(tmp_p
                 _FakeVga(12, 8, [_STD_VGA], skew=True)):
         probe = ps.FieldProbe(vga, tmp_path / "key.ppm", rect)
         assert probe.how == "screendump", probe.how
-        w, h, rgb = ps.screendump(vga, tmp_path / "check.ppm")
+        w, _h, rgb = ps.screendump(vga, tmp_path / "check.ppm")
         assert probe.read() == ps.rect_rgb(w, rgb, rect)
         vga.calls.clear()
         probe.read()
@@ -1533,10 +1533,10 @@ def test_field_probe_reads_a_virtio_gpu_field_from_the_guest_frame(tmp_path):
     machine = _FakeVga(16, 8, [vgpu], stride=64)
     probe = ps.FieldProbe(machine, tmp_path / "key.ppm", rect, frame=(_LFB, 64))
     assert probe.how == "guest frame", probe.how
-    w, h, rgb = ps.screendump(machine, tmp_path / "check.ppm")
+    w, _h, rgb = ps.screendump(machine, tmp_path / "check.ppm")
     assert probe.read() == ps.rect_rgb(w, rgb, rect)
     machine.put(3, 2, (9, 9, 9))
-    w, h, rgb = ps.screendump(machine, tmp_path / "check.ppm")
+    w, _h, rgb = ps.screendump(machine, tmp_path / "check.ppm")
     assert probe.read() == ps.rect_rgb(w, rgb, rect)
     probe = ps.FieldProbe(machine, tmp_path / "key.ppm", rect, frame=(_LFB, 48))
     assert probe.how == "screendump", probe.how
@@ -1568,7 +1568,10 @@ def test_gate_overlaps_the_prism_stages_as_pooled_boot_steps():
     overlaps them beside the gate's other boots instead of ~10 minutes in
     one step. Each step names its stages, so a stage added to
     ALL_STAGES must be placed in a step, and no step runs more than a third
-    of them."""
+    of them. They share the pool's `prism` lane (AGAST #6124), one busy
+    Prism guest at a time, as the single step did: seven at the pool's full
+    width overloaded a gate host (/home's 1 MiB save took 2.7 s, an MSI-X
+    boot failed and an authd unit test timed out beside them)."""
     steps = _steps()
     prism = [steps[i] for i in _indices(steps, BOOT_SCRIPT_PATH)]
     assert len(prism) >= 4, [s["name"] for s in prism]
@@ -1577,6 +1580,11 @@ def test_gate_overlaps_the_prism_stages_as_pooled_boot_steps():
         assert step["name"].startswith("Boot "), step["name"]
         assert re.search(r"PRISM_STAGES=", step["run"]), step["run"]
         assert len(_step_stages(step["run"])) <= len(_all_stages()) // 3, step["name"]
+        lane = ci_local.boot_lane(ci_local.Step("build-all", step["name"], step["run"], "."))
+        assert lane == "prism", step["name"]
+    other = ci_local.Step("build-all", "Boot into Prism on fakelan and ping a name",
+                          "bash projects/indium/tools/test_prism_ping_boot.sh", ".")
+    assert ci_local.boot_lane(other) is None, "a boot outside test_prism_boot.sh took the lane"
     text = BOOT_SCRIPT.read_text()
     assert "PRISM_ACCEL" not in text, "the accelerator is accel.sh's choice"
 

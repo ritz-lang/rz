@@ -39,7 +39,6 @@ passes the workflow's `timeout-minutes`), so a stalled OVMF/QEMU boot ends.
 from __future__ import annotations
 
 import os
-import queue
 import subprocess
 import sys
 import threading
@@ -75,11 +74,17 @@ class BootJob:
     line; `chain` names the sub-boots a chain runs, in order, for the gate
     log and the tests.  A chain is still one `run`: that is what keeps its
     stages ordered.
+
+    `lane` names jobs that may overlap the rest of the pool but never one
+    another: the Prism steps (AGAST #6124) each keep a busy 4-vCPU guest,
+    so the pool carries one of them at a time, as the single step it was
+    split from did.  A free worker passes over a job whose lane is busy.
     """
     name: str
     run: Callable[[], int]
     log: str | None = None
     chain: tuple[str, ...] = field(default_factory=tuple)
+    lane: str | None = None
 
 
 @dataclass
@@ -242,25 +247,41 @@ def run_pool(jobs: list[BootJob], width: int, *,
         return []
     print(f"[boot pool] {len(jobs)} boot(s), width {max(1, width)}", flush=True)
     results: list[BootResult | None] = [None] * len(jobs)
-    pending: queue.Queue[int] = queue.Queue()
-    for i in range(len(jobs)):
-        pending.put(i)
+    pending = list(range(len(jobs)))  # in job order; guarded by `ready`
+    busy: set[str] = set()            # lanes with a job in flight
+    ready = threading.Condition()
     stop = threading.Event()
 
+    def take() -> int | None:
+        """The first pending job whose lane is free, waiting while every
+        pending one is behind a busy lane; None once nothing is pending."""
+        with ready:
+            while pending:
+                for n, i in enumerate(pending):
+                    lane = jobs[i].lane
+                    if stop.is_set() or lane is None or lane not in busy:
+                        del pending[n]
+                        if lane is not None and not stop.is_set():
+                            busy.add(lane)
+                        return i
+                ready.wait()
+            return None
+
     def worker() -> None:
-        while True:
-            try:
-                i = pending.get_nowait()
-            except queue.Empty:
-                return
+        while (i := take()) is not None:
             job = jobs[i]
-            if stop.is_set():
-                results[i] = BootResult(job, None, 0.0, skipped=True)
-                continue
-            rc, secs, timed_out = _run_one(job)
-            results[i] = BootResult(job, rc, secs, timed_out=timed_out)
-            if rc != 0 and stop_on_failure:
-                stop.set()
+            try:
+                if stop.is_set():
+                    results[i] = BootResult(job, None, 0.0, skipped=True)
+                    continue
+                rc, secs, timed_out = _run_one(job)
+                results[i] = BootResult(job, rc, secs, timed_out=timed_out)
+                if rc != 0 and stop_on_failure:
+                    stop.set()
+            finally:
+                with ready:
+                    busy.discard(job.lane)  # type: ignore[arg-type]
+                    ready.notify_all()
 
     with ThreadPoolExecutor(max_workers=max(1, width)) as pool:
         for _ in range(max(1, width)):

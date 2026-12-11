@@ -128,6 +128,41 @@ def test_independent_boots_overlap(tmp_path):
     assert max(starts) - min(starts) < 0.2, "one boot waited for the other"
 
 
+def test_a_lane_runs_one_job_at_a_time_beside_the_others():
+    """AGAST #6124: jobs that share a lane never overlap one another, but the
+    lane overlaps the jobs outside it, and a free worker takes an outside job
+    instead of idling behind a busy lane."""
+    import time
+    lock = threading.Lock()
+    live: dict[str, int] = {"prism": 0}
+    peak: dict[str, int] = {"prism": 0}
+    spans: dict[str, tuple[float, float]] = {}
+
+    def job(name, lane, delay):
+        def run():
+            t = time.monotonic()
+            with lock:
+                if lane:
+                    live[lane] += 1
+                    peak[lane] = max(peak[lane], live[lane])
+            time.sleep(delay)
+            with lock:
+                if lane:
+                    live[lane] -= 1
+            spans[name] = (t, time.monotonic())
+            return 0
+        return run
+
+    jobs = [boot_pool.BootJob("p1", job("p1", "prism", 0.2), lane="prism"),
+            boot_pool.BootJob("p2", job("p2", "prism", 0.2), lane="prism"),
+            boot_pool.BootJob("p3", job("p3", "prism", 0.2), lane="prism"),
+            boot_pool.BootJob("other", job("other", None, 0.2))]
+    results = boot_pool.run_pool(jobs, 3)
+    assert [r.rc for r in results] == [0, 0, 0, 0]
+    assert peak["prism"] == 1, "two jobs of one lane ran at once"
+    assert spans["other"][0] < spans["p1"][1], "the lane held back an outside job"
+
+
 def test_chain_stages_keep_their_order():
     """A chain is one job: its stages run in order even beside another boot."""
     import time
