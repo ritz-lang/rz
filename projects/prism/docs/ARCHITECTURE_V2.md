@@ -197,6 +197,7 @@ LaunchReply { request, pid }        # from prism-session only
 SwitchTo { desktop, transition, edge }   # from the window manager
 SetDesktop { surface, desktop }
 SetSizeHint { surface, min, preferred, max }
+SetFrame { client, surface, rim, width, radius }   # from the window manager
 ```
 
 ### Server → client

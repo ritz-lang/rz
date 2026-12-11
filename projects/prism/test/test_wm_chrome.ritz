@@ -1,0 +1,335 @@
+# Window chrome: a title strip over every shown window, tiles and floats,
+# only the shown window's in Full; the focus ring from the theme; and the
+# close button, driven through TestUi, sending the window's client Close.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+
+import iris.core.theme { Space, Theme, Tone, TypeRole }
+import iris.ui.app { Effect }
+import iris.ui.node { Role }
+import iris.ui.testui { TestUi }
+import types.frame { Frame }
+import types.hints { SizeHints }
+import types.id { SurfaceId }
+import types.rect { Rect, Size }
+import wm.chrome {
+    Chrome, ChromeSink, Framed, TitleStrip, WmMsg, arrange_chrome, framed, handle_chrome,
+}
+import wm.layout { Place, Preset, SurfaceSink, Toplevel, Tree }
+
+const SCREEN_W: u32 = 1280
+const SCREEN_H: u32 = 800
+
+# What the chrome asked of the display, in order.
+enum Call
+    Configure(u64, Rect)
+    ShowStrip(u64, Rect)
+    HideStrip(u64)
+    SetFrame(u64, Frame)
+    Close(u64)
+
+struct Recorder
+    calls: Vec<Call>
+
+impl Recorder
+    fn new() -> Recorder
+        Recorder { calls: vec_new<Call>() }
+
+impl SurfaceSink for Recorder
+    fn configure(self: @&Recorder, surface: SurfaceId, rect: Rect)
+        self.calls.push(Call.Configure(surface.raw(), rect))
+
+impl ChromeSink for Recorder
+    fn show_strip(self: @&Recorder, surface: SurfaceId, rect: Rect)
+        self.calls.push(Call.ShowStrip(surface.raw(), rect))
+
+    fn hide_strip(self: @&Recorder, surface: SurfaceId)
+        self.calls.push(Call.HideStrip(surface.raw()))
+
+    fn set_frame(self: @&Recorder, surface: SurfaceId, frame: Frame)
+        self.calls.push(Call.SetFrame(surface.raw(), frame))
+
+    fn close(self: @&Recorder, surface: SurfaceId)
+        self.calls.push(Call.Close(surface.raw()))
+
+fn screen() -> Rect
+    Rect.new(0, 0, SCREEN_W, SCREEN_H)
+
+fn resizable(raw: u64) -> Toplevel
+    Toplevel.new(SurfaceId.new(raw), SizeHints.none())
+
+fn fixed(raw: u64, width: u32, height: u32) -> Toplevel
+    Toplevel.new(SurfaceId.new(raw), SizeHints.fixed(Size.new(width, height)))
+
+# Windows 1..=n, every one resizable.
+fn tiles(n: u64) -> Vec<Toplevel>
+    var windows: Vec<Toplevel> = vec_new<Toplevel>()
+    for raw in 1..n + 1
+        windows.push(resizable(raw))
+    windows
+
+fn places_of(preset: Preset, windows: @Vec<Toplevel>, focused: i64) -> Vec<Place>
+    Tree.arrange(preset, span_from_vec<Toplevel>(windows), focused).places(screen())
+
+# `windows` arranged by `preset` and given their chrome, `focused` the
+# focused surface.
+fn arranged(preset: Preset, windows: @Vec<Toplevel>, focused: u64) -> Recorder
+    let places: Vec<Place> = places_of(preset, windows, 0)
+    let chrome: Chrome = Chrome.new(Theme.default())
+    var sink: Recorder = Recorder.new()
+    arrange_chrome(@chrome, span_from_vec<Place>(@places), Some(SurfaceId.new(focused)), @&sink)
+    sink
+
+fn shown_strips(sink: @Recorder) -> i64
+    var n: i64 = 0
+    for call in sink.calls
+        match call
+            ShowStrip(_, _) =>
+                n += 1
+            _ => pass
+    n
+
+# The strip rect shown for `raw`, or None.
+fn strip_of(sink: @Recorder, raw: u64) -> Option<Rect>
+    for call in sink.calls
+        match call
+            ShowStrip(s, r) =>
+                if s == raw
+                    return Some(r)
+            _ => pass
+    None
+
+fn configured(sink: @Recorder, raw: u64) -> Option<Rect>
+    for call in sink.calls
+        match call
+            Configure(s, r) =>
+                if s == raw
+                    return Some(r)
+            _ => pass
+    None
+
+fn frame_of(sink: @Recorder, raw: u64) -> Option<Frame>
+    for call in sink.calls
+        match call
+            SetFrame(s, f) =>
+                if s == raw
+                    return Some(f)
+            _ => pass
+    None
+
+fn is_hidden(sink: @Recorder, raw: u64) -> bool
+    for call in sink.calls
+        match call
+            HideStrip(s) =>
+                if s == raw
+                    return true
+            _ => pass
+    false
+
+# The strip of the window at `place`, and its client below it, as the strip
+# and the client of one column.
+[[test_helper]]
+fn assert_column(sink: @Recorder, place: Place, strip_h: i64)
+    let raw: u64 = place.surface().raw()
+    let whole: Rect = place.rect()
+    match strip_of(sink, raw)
+        Some(strip) =>
+            assert strip.x == whole.x and strip.y == whole.y, "the strip is at the window's top"
+            assert strip.width == whole.width, "the strip spans the window"
+            assert strip.height as i64 == strip_h, "the strip is one strip tall"
+        None =>
+            assert false, "the shown window has a strip"
+    match configured(sink, raw)
+        Some(client) =>
+            assert client.x == whole.x, "the client starts at the window's left"
+            assert client.y as i64 == whole.y as i64 + strip_h, "the client sits under its strip"
+            assert client.width == whole.width, "the client spans the window"
+            let rest: i64 = whole.height as i64 - strip_h
+            assert client.height as i64 == rest, "the strip comes off the client"
+        None =>
+            assert false, "the window is configured"
+
+[[test]]
+fn test_chrome_strip_height_is_small_type_and_small_space() -> i32
+    let theme: Theme = Theme.default()
+    let want: f32 = theme.line_height(TypeRole.Small) + 2.0 * theme.space(Space.S)
+    assert Chrome.new(theme).strip_height() == want as i64, "15 + 2 * 4 logical px"
+    let big: Theme = theme.with_type_size(24.0)
+    assert Chrome.new(big).strip_height() == 38, "a bigger type ramp, a taller strip"
+    0
+
+[[test]]
+fn test_chrome_puts_a_strip_over_every_tile() -> i32
+    let windows: Vec<Toplevel> = tiles(3)
+    let presets: [4]Preset = [Preset.Tiled, Preset.Vsplit, Preset.Hsplit, Preset.Bento]
+    let strip_h: i64 = Chrome.new(Theme.default()).strip_height()
+    for preset in presets
+        let sink: Recorder = arranged(preset, @windows, 1)
+        assert shown_strips(@sink) == 3, "one strip per tile"
+        for place in places_of(preset, @windows, 0)
+            assert_column(@sink, place, strip_h)
+    0
+
+[[test]]
+fn test_chrome_puts_a_strip_over_a_float() -> i32
+    var windows: Vec<Toplevel> = tiles(1)
+    windows.push(fixed(2, 320, 480))
+    let places: Vec<Place> = places_of(Preset.Vsplit, @windows, 0)
+    let sink: Recorder = arranged(Preset.Vsplit, @windows, 2)
+    assert places.get(1).floating(), "the fixed window floats"
+    assert shown_strips(@sink) == 2, "the tile and the float"
+    let strip_h: i64 = Chrome.new(Theme.default()).strip_height()
+    assert_column(@sink, places.get(1), strip_h)
+    0
+
+[[test]]
+fn test_chrome_in_full_shows_only_the_shown_windows_strip() -> i32
+    let windows: Vec<Toplevel> = tiles(4)
+    let sink: Recorder = arranged(Preset.Full, @windows, 1)
+    assert shown_strips(@sink) == 1, "one strip"
+    assert strip_of(@sink, 1).is_some(), "the shown window's"
+    for raw in 2..5
+        assert is_hidden(@sink, raw as u64), "a hidden window's strip is hidden"
+        assert configured(@sink, raw as u64).is_some(), "a hidden window is still configured"
+    0
+
+[[test]]
+fn test_chrome_in_full_keeps_a_floats_strip() -> i32
+    var windows: Vec<Toplevel> = tiles(2)
+    windows.push(fixed(3, 320, 480))
+    let sink: Recorder = arranged(Preset.Full, @windows, 3)
+    assert shown_strips(@sink) == 2, "the shown tile's and the float's"
+    assert strip_of(@sink, 3).is_some(), "the float keeps its strip"
+    assert is_hidden(@sink, 2), "the hidden tile's strip is hidden"
+    0
+
+[[test]]
+fn test_framed_hidden_window_keeps_its_strip_room() -> i32
+    let windows: Vec<Toplevel> = tiles(2)
+    let places: Vec<Place> = places_of(Preset.Full, @windows, 0)
+    let hidden: Framed = framed(@places.get(1), 23)
+    assert hidden.strip.is_none(), "no strip while hidden"
+    assert hidden.client.y == 23, "showing it later does not resize its client"
+    0
+
+[[test]]
+fn test_chrome_rings_the_focused_window_in_the_focus_ring_colour() -> i32
+    let theme: Theme = Theme.default()
+    let windows: Vec<Toplevel> = tiles(2)
+    let sink: Recorder = arranged(Preset.Vsplit, @windows, 2)
+    let chrome: Chrome = Chrome.new(theme)
+    match frame_of(@sink, 2)
+        Some(f) =>
+            assert f.rim == theme.focus_ring.argb(), "focused: the focus ring role"
+            assert f.is_drawn(), "a ring"
+            assert f.eq(@chrome.frame_for(true)), "the focused frame"
+        None =>
+            assert false, "the focused window has a frame"
+    match frame_of(@sink, 1)
+        Some(f) =>
+            assert f.rim == theme.tone(Tone.Muted).argb(), "unfocused: muted"
+            assert f.width == chrome.frame_for(true).width, "the same ring, another colour"
+        None =>
+            assert false, "an unfocused window has a frame"
+    0
+
+[[test]]
+fn test_chrome_with_no_focus_rings_every_window_muted() -> i32
+    let windows: Vec<Toplevel> = tiles(2)
+    let places: Vec<Place> = places_of(Preset.Vsplit, @windows, 0)
+    let chrome: Chrome = Chrome.new(Theme.default())
+    var sink: Recorder = Recorder.new()
+    arrange_chrome(@chrome, span_from_vec<Place>(@places), None, @&sink)
+    for raw in 1..3
+        match frame_of(@sink, raw as u64)
+            Some(f) =>
+                assert f.eq(@chrome.frame_for(false)), "muted"
+            None =>
+                assert false, "every window has a frame"
+    0
+
+# --- The strip itself, on iris.ui ---
+
+fn strip_ui(raw: u64, title: StrView) -> TestUi<TitleStrip, WmMsg>
+    TestUi.new(TitleStrip.new(SurfaceId.new(raw), title))
+
+[[test]]
+fn test_title_strip_shows_the_title_and_a_close_button() -> i32
+    let ui: TestUi<TitleStrip, WmMsg> = strip_ui(7, "Calculator")
+    assert ui.count(Role.Button) == 1, "one button"
+    assert ui.find(Role.Button, "Close").is_some(), "the close button"
+    assert ui.find(Role.Text, "Calculator").is_some(), "the title"
+    assert ui.app().surface().raw() == 7, "the strip knows its window"
+    0
+
+[[test]]
+fn test_title_strip_names_a_long_title_whole() -> i32
+    let long: StrView = "a window whose title is far wider than a three hundred pixel strip"
+    let ui: TestUi<TitleStrip, WmMsg> = strip_ui(7, long)
+    assert ui.find(Role.Text, long).is_some(), "the accessible name is the whole title"
+    assert ui.find(Role.Button, "Close").is_some(), "the close button stays"
+    0
+
+[[test]]
+fn test_title_strip_close_click_asks_to_close_its_window() -> i32
+    var ui: TestUi<TitleStrip, WmMsg> = strip_ui(7, "Calculator")
+    assert not ui.app().closing(), "nothing asked yet"
+    match ui.click_on(Role.Button, "Close")
+        Some(effect) =>
+            assert not effect.closes(), "the strip itself stays until its window goes"
+        None =>
+            assert false, "the close button is there to click"
+    assert ui.app().closing(), "the close was asked"
+    0
+
+[[test]]
+fn test_chrome_close_sends_the_window_its_close() -> i32
+    var chrome: Chrome = Chrome.new(Theme.default())
+    chrome.add(SurfaceId.new(7), "Calculator")
+    chrome.add(SurfaceId.new(8), "Terminal")
+    var sink: Recorder = Recorder.new()
+    handle_chrome(@&chrome, WmMsg.Close(SurfaceId.new(7)), @&sink)
+    assert sink.calls.len() == 1, "one message"
+    match sink.calls.get(0)
+        Close(raw) =>
+            assert raw == 7, "to the clicked window's client"
+        _ =>
+            assert false, "a Close"
+    assert chrome.is_closing(SurfaceId.new(7)), "the strip remembers it asked"
+    assert not chrome.is_closing(SurfaceId.new(8)), "only that window"
+    0
+
+[[test]]
+fn test_chrome_close_of_an_unknown_window_sends_nothing() -> i32
+    var chrome: Chrome = Chrome.new(Theme.default())
+    var sink: Recorder = Recorder.new()
+    handle_chrome(@&chrome, WmMsg.Close(SurfaceId.new(9)), @&sink)
+    assert sink.calls.len() == 0, "no window, no Close"
+    0
+
+[[test]]
+fn test_chrome_remove_forgets_a_window() -> i32
+    var chrome: Chrome = Chrome.new(Theme.default())
+    chrome.add(SurfaceId.new(7), "Calculator")
+    assert chrome.count() == 1, "one strip"
+    assert chrome.remove(SurfaceId.new(7)), "it was there"
+    assert not chrome.remove(SurfaceId.new(7)), "and is gone"
+    assert chrome.count() == 0, "no strips"
+    0
+
+[[test]]
+fn test_chrome_add_again_retitles_the_window() -> i32
+    var chrome: Chrome = Chrome.new(Theme.default())
+    chrome.add(SurfaceId.new(7), "Calculator")
+    chrome.add(SurfaceId.new(7), "Calculator - 36")
+    assert chrome.count() == 1, "still one strip"
+    match chrome.title(SurfaceId.new(7))
+        Some(t) =>
+            assert t.eq("Calculator - 36"), "the new title"
+        None =>
+            assert false, "the window has a strip"
+    assert chrome.title(SurfaceId.new(8)).is_none(), "no strip, no title"
+    0

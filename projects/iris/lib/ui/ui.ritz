@@ -16,7 +16,6 @@ import ritzlib.option { Option }
 import ritzlib.span { span_from_vec }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
-import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
 
 import imaging.image { Image }
 import iris.core.diff { reconcile }
@@ -28,11 +27,10 @@ import iris.core.raster { GlyphMask, GlyphSource, paint_into }
 import iris.core.style { Style }
 import iris.core.theme { Radius, Surface, Theme, Tone, TypeRole }
 import iris.core.tree { LayoutTree, NodeId, layout_tree_new }
+import iris.ui.elide { elided, ink_width, last_char_start }
 import iris.ui.key { Key }
-import iris.ui.node { EditHandler, KeyHandler, Node, Role, Widget }
+import iris.ui.node { EditHandler, KeyHandler, Node, Role, Truncate, Widget }
 
-# A line box is this many times its type size tall.
-const LINE_HEIGHT: f32 = 1.25
 const ROOT_ID: u64 = 0xcbf29ce484222325
 const ID_PRIME: u64 = 0x100000001b3
 const BUTTON_KIND: u64 = 6
@@ -72,6 +70,7 @@ struct Element<M>
     ink: f32                    # how wide its text draws, logical pixels
     focusable: bool
     autofocus: bool
+    truncate: Option<Truncate>  # how `content` is elided to fit its box after layout
 
 # Each leaf's measured size, by element index: what layout asks a leaf.
 struct LeafSizes
@@ -148,6 +147,7 @@ impl<M, G: GlyphSource> Ui<M, G>
         layout(@&next, next_root, self.viewport, @&sizes)
         self.tree = next
         self.root = Some(next_root)
+        self.elide()
         self.settle_focus()
         self.repaint()
 
@@ -373,7 +373,7 @@ impl<M, G: GlyphSource> Ui<M, G>
         let kind: u64 = widget_kind(@n.widget)
         var ink: Size = self.text_size(content.as_view(), n.type_role)
         if kind == FIELD_KIND and ink.height == 0.0
-            ink.height = self.theme.type_size(n.type_role) * LINE_HEIGHT
+            ink.height = self.theme.line_height(n.type_role)
         sizes.sizes.push(ink)
         let rounded: bool = kind == BUTTON_KIND
         let box: NodeId = match n.widget
@@ -429,7 +429,8 @@ impl<M, G: GlyphSource> Ui<M, G>
             hint: hint,
             ink: ink.width,
             focusable: n.focusable,
-            autofocus: n.autofocus
+            autofocus: n.autofocus,
+            truncate: n.truncate
         }
         self.elements.push(el)
         var kids: Vec<Node<M>> = n.children
@@ -457,19 +458,32 @@ impl<M, G: GlyphSource> Ui<M, G>
     fn text_size(self: @&Ui<M, G>, content: StrView, role: TypeRole) -> Size
         if content.len == 0
             return Size { width: 0.0, height: 0.0 }
-        let size: f32 = self.theme.type_size(role)
-        let size_px: i64 = round((size * self.scale) as f64) as i64
-        var advance: f32 = 0.0
-        let bytes: [u8] = content.as_bytes()
-        var i: i64 = 0
-        while i < bytes.len
-            let unit: Utf8Unit = utf8_unit_at(bytes, i)
-            i += unit.len
-            match self.glyphs.glyph(unit.cp, size_px)
-                Some(mask) =>
-                    advance += mask.advance
-                None => pass
-        Size { width: advance / self.scale, height: size * LINE_HEIGHT }
+        let ink: f32 = ink_width(@&self.glyphs, content, self.size_px(role))
+        Size { width: ink / self.scale, height: self.theme.line_height(role) }
+
+    # Physical pixels per em of text in `role`.
+    fn size_px(self: @Ui<M, G>, role: TypeRole) -> i64
+        round((self.theme.type_size(role) * self.scale) as f64) as i64
+
+    # Elides each truncated line wider than its box.
+    fn elide(self: @&Ui<M, G>)
+        for i in 0..self.elements.len()
+            let how: Truncate = match self.elements[i].truncate
+                Some(t) => t
+                None => continue
+            let room: f32 = match self.tree.rect(self.elements[i].layout)
+                Some(r) => r.inset(@self.elements[i].pad).width
+                None => continue
+            if self.elements[i].ink <= room
+                continue
+            let role: TypeRole = self.elements[i].type_role
+            let whole: String = String.from(self.elements[i].content.as_view())
+            let size_px: i64 = self.size_px(role)
+            let room_px: f32 = room * self.scale
+            let shown: String = elided(@&self.glyphs, whole.as_view(), size_px, room_px, how)
+            let ink: f32 = self.text_size(shown.as_view(), role).width
+            self.elements[i].content = shown
+            self.elements[i].ink = ink
 
     # Keeps focus on the node that had it, if it is still focusable; else
     # gives it to the first `autofocus` node, if any.
@@ -637,13 +651,6 @@ impl<M, G: GlyphSource> Ui<M, G>
                 x: inner.x + el.ink, y: inner.y, width: inner.width, height: inner.height
             }
             list.push(key, at, PaintOp.Text(String.from(CARET), Tone.Accent, el.type_role))
-
-# The byte where the last character of UTF-8 `bytes` starts.
-fn last_char_start(bytes: [u8]) -> i64
-    var i: i64 = bytes.len - 1
-    while i > 0 and (bytes[i] & 0xC0) == 0x80
-        i -= 1
-    i
 
 fn empty_rect() -> Rect
     Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }

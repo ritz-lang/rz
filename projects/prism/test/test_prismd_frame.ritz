@@ -1,0 +1,391 @@
+# test_prismd_frame.ritz - the ring prismd paints around a framed surface
+#
+# A frame is drawn outside the surface's rect, `width` pixels thick, its
+# outer corners `radius` round, wherever the surface itself is drawn: on the
+# CPU composite and in the GPU upload alike.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import api.display_protocol { SurfaceFrame }
+import backend.scanout { RamFrame }
+import types.frame { Frame }
+import types.rect { Rect }
+import prismd.conns { Conns }
+import prismd.framing { FrameRefusal, HeldNode, apply_frame }
+import prismd.peers { ClientEnd }
+import prismd.scene { BACKGROUND, ROLE_TOPLEVEL, Scene, SurfaceView, composite }
+
+# Surfaces hold premultiplied RGBA8888 with R in the low byte; the scanout
+# holds 0x00RRGGBB; a rim is 0xAARRGGBB.
+const RED: u32 = 0xFF0000FF
+const RED_RGB: u32 = 0x00FF0000
+const RIM: u32 = 0xFF3366CC
+const RIM_RGB: u32 = 0x003366CC
+# RIM as the surface word the GPU upload carries.
+const RIM_WORD: u32 = 0xFFCC6633
+# RIM under the default 20% scrim: each channel keeps 204 of 255.
+const RIM_RGB_UNDER_20: u32 = 0x002851A3
+const RIM_WORD_UNDER_20: u32 = 0xFFA35128
+# A premultiplied rim at half alpha, and the surface word with its channels.
+const HALF_RIM: u32 = 0x80193366
+const HALF_RIM_WORD: u32 = 0x80663319
+# A rim with no alpha: there is a ring, and it shows nothing.
+const CLEAR_RIM: u32 = 0x00FFFFFF
+
+const SCREEN: i64 = 16
+# The surface: 4x4 at (6, 6). A ring 2 wide spans (4, 4) to (12, 12).
+const AT: i64 = 6
+const SIDE: i64 = 4
+const RING_WIDTH: u32 = 2
+
+fn solid(w: i64, h: i64, px: u32) -> Vec<u32>
+    var v: Vec<u32> = vec_new<u32>()
+    for i in 0..(w * h)
+        v.push(px)
+    v
+
+fn surface_of(pixels: @Vec<u32>) -> SurfaceView
+    SurfaceView.new(SIDE, SIDE, SIDE, span_from_vec(pixels), ROLE_TOPLEVEL, true)
+
+[[test_helper]]
+fn framed(scene: @&Scene, id: u64, frame: Frame)
+    assert scene.set_frame(id, frame), "the surface is in the scene"
+
+[[test_helper]]
+fn assert_ring_drawn(frame: @RamFrame)
+    assert frame.pixel(4, 6) == RIM_RGB, "the left band, outer column"
+    assert frame.pixel(5, 9) == RIM_RGB, "the left band, inner column"
+    assert frame.pixel(10, 6) == RIM_RGB, "the right band"
+    assert frame.pixel(11, 9) == RIM_RGB, "the right band, outer column"
+    assert frame.pixel(6, 4) == RIM_RGB, "the top band"
+    assert frame.pixel(9, 5) == RIM_RGB, "the top band, inner row"
+    assert frame.pixel(6, 10) == RIM_RGB, "the bottom band"
+    assert frame.pixel(9, 11) == RIM_RGB, "the bottom band, outer row"
+
+[[test_helper]]
+fn assert_no_ring(frame: @RamFrame)
+    assert frame.pixel(4, 6) == BACKGROUND, "no left band"
+    assert frame.pixel(11, 9) == BACKGROUND, "no right band"
+    assert frame.pixel(6, 4) == BACKGROUND, "no top band"
+    assert frame.pixel(9, 11) == BACKGROUND, "no bottom band"
+
+[[test]]
+fn test_a_frame_paints_a_ring_of_rim_colour_outside_the_surface() -> i32
+    var out = RamFrame.new(SCREEN, SCREEN)
+    var scene = Scene.new(SCREEN, SCREEN)
+    let red = solid(SIDE, SIDE, RED)
+    let id = scene.add_surface(surface_of(@red), AT, AT, 0)
+    framed(@&scene, id, Frame.new(RIM, RING_WIDTH, 0))
+    composite(@&scene, @&out)
+    assert_ring_drawn(@out)
+    assert out.pixel(4, 4) == RIM_RGB, "a square corner is filled"
+    assert out.pixel(11, 11) == RIM_RGB, "every square corner"
+    assert out.pixel(6, 6) == RED_RGB, "the surface's own pixels are unchanged"
+    assert out.pixel(9, 9) == RED_RGB, "to its far corner"
+    assert out.pixel(3, 6) == BACKGROUND, "the ring is only `width` thick"
+    assert out.pixel(12, 9) == BACKGROUND, "on the right"
+    assert out.pixel(6, 3) == BACKGROUND, "above"
+    assert out.pixel(9, 12) == BACKGROUND, "below"
+    0
+
+[[test]]
+fn test_a_round_frame_leaves_the_pixels_outside_its_corners_untouched() -> i32
+    var out = RamFrame.new(SCREEN, SCREEN)
+    var scene = Scene.new(SCREEN, SCREEN)
+    let red = solid(SIDE, SIDE, RED)
+    let id = scene.add_surface(surface_of(@red), AT, AT, 0)
+    framed(@&scene, id, Frame.new(RIM, RING_WIDTH, 2))
+    composite(@&scene, @&out)
+    assert out.pixel(4, 4) == BACKGROUND, "the top-left corner is cut"
+    assert out.pixel(11, 4) == BACKGROUND, "the top-right corner"
+    assert out.pixel(4, 11) == BACKGROUND, "the bottom-left corner"
+    assert out.pixel(11, 11) == BACKGROUND, "the bottom-right corner"
+    assert out.pixel(5, 5) == RIM_RGB, "inside the curve is ring"
+    assert out.pixel(10, 10) == RIM_RGB, "on every corner"
+    assert_ring_drawn(@out)
+    0
+
+[[test]]
+fn test_set_frame_none_takes_the_ring_away() -> i32
+    var out = RamFrame.new(SCREEN, SCREEN)
+    var scene = Scene.new(SCREEN, SCREEN)
+    let red = solid(SIDE, SIDE, RED)
+    let id = scene.add_surface(surface_of(@red), AT, AT, 0)
+    framed(@&scene, id, Frame.new(RIM, RING_WIDTH, 0))
+    composite(@&scene, @&out)
+    framed(@&scene, id, Frame.none())
+    assert scene.has_damage(), "removing the ring repaints where it was"
+    composite(@&scene, @&out)
+    assert_no_ring(@out)
+    assert out.pixel(6, 6) == RED_RGB, "the surface stays"
+    0
+
+[[test]]
+fn test_set_frame_damages_the_ring_and_no_more_than_it() -> i32
+    var out = RamFrame.new(SCREEN, SCREEN)
+    var scene = Scene.new(SCREEN, SCREEN)
+    let red = solid(SIDE, SIDE, RED)
+    let id = scene.add_surface(surface_of(@red), AT, AT, 0)
+    composite(@&scene, @&out)
+    framed(@&scene, id, Frame.new(RIM, RING_WIDTH, 0))
+    assert scene.region_count() == 1, "one region"
+    match scene.damage_at(0)
+        Some(r) =>
+            assert r.x == 4 and r.y == 4, "from the ring's top left"
+            assert r.width == 8 and r.height == 8, "to its far corner"
+        None =>
+            assert false, "the ring is damaged"
+    0
+
+[[test]]
+fn test_damaging_a_framed_surface_repaints_its_ring() -> i32
+    var out = RamFrame.new(SCREEN, SCREEN)
+    var scene = Scene.new(SCREEN, SCREEN)
+    let red = solid(SIDE, SIDE, RED)
+    let id = scene.add_surface(surface_of(@red), AT, AT, 0)
+    framed(@&scene, id, Frame.new(RIM, RING_WIDTH, 0))
+    composite(@&scene, @&out)
+    assert scene.damage_surface(id)
+    match scene.damage_at(0)
+        Some(r) =>
+            assert r.contains_rect(Rect.new(4, 4, 8, 8)), "the surface's damage holds its ring"
+        None =>
+            assert false, "the surface is damaged"
+    0
+
+[[test]]
+fn test_a_moved_surface_takes_its_ring_and_leaves_none_behind() -> i32
+    var out = RamFrame.new(SCREEN, SCREEN)
+    var scene = Scene.new(SCREEN, SCREEN)
+    let red = solid(SIDE, SIDE, RED)
+    let id = scene.add_surface(surface_of(@red), AT, AT, 0)
+    framed(@&scene, id, Frame.new(RIM, RING_WIDTH, 0))
+    composite(@&scene, @&out)
+    assert scene.set_position(id, 2, 2)
+    composite(@&scene, @&out)
+    assert out.pixel(11, 11) == BACKGROUND, "the old ring's far corner is repainted"
+    assert out.pixel(7, 7) == RIM_RGB, "the ring follows the surface"
+    assert out.pixel(0, 0) == RIM_RGB, "to its new top left"
+    0
+
+[[test]]
+fn test_a_hidden_surface_draws_no_ring() -> i32
+    var out = RamFrame.new(SCREEN, SCREEN)
+    var scene = Scene.new(SCREEN, SCREEN)
+    let red = solid(SIDE, SIDE, RED)
+    let id = scene.add_surface(surface_of(@red), AT, AT, 0)
+    framed(@&scene, id, Frame.new(RIM, RING_WIDTH, 0))
+    composite(@&scene, @&out)
+    assert scene.set_visible(id, false)
+    composite(@&scene, @&out)
+    assert_no_ring(@out)
+    0
+
+[[test]]
+fn test_a_surface_on_a_desktop_not_shown_draws_no_ring() -> i32
+    var out = RamFrame.new(SCREEN, SCREEN)
+    var scene = Scene.new(SCREEN, SCREEN)
+    let red = solid(SIDE, SIDE, RED)
+    let id = scene.add_surface(surface_of(@red), AT, AT, 0)
+    framed(@&scene, id, Frame.new(RIM, RING_WIDTH, 0))
+    assert scene.set_desktop(id, 1)
+    composite(@&scene, @&out)
+    assert_no_ring(@out)
+    scene.show_desktop(1)
+    composite(@&scene, @&out)
+    assert_ring_drawn(@out)
+    0
+
+[[test]]
+fn test_a_rim_with_no_alpha_leaves_what_is_under_it() -> i32
+    var out = RamFrame.new(SCREEN, SCREEN)
+    var scene = Scene.new(SCREEN, SCREEN)
+    let red = solid(SIDE, SIDE, RED)
+    let id = scene.add_surface(surface_of(@red), AT, AT, 0)
+    framed(@&scene, id, Frame.new(CLEAR_RIM, RING_WIDTH, 0))
+    composite(@&scene, @&out)
+    assert_no_ring(@out)
+    0
+
+[[test]]
+fn test_the_ring_reaches_the_gpu_upload_path() -> i32
+    var scene = Scene.new(SCREEN, SCREEN)
+    let red = solid(SIDE, SIDE, RED)
+    let id = scene.add_surface(surface_of(@red), AT, AT, 0)
+    framed(@&scene, id, Frame.new(RIM, RING_WIDTH, 2))
+    var words: [256]u32
+    match scene.copy_damage(0, @words)
+        Some(n) =>
+            assert n == 256, "the whole screen is damaged"
+        None =>
+            assert false, "the first frame has damage"
+    assert words[6 * SCREEN + 4] == RIM_WORD, "the left band is the rim's word"
+    assert words[4 * SCREEN + 6] == RIM_WORD, "the top band"
+    assert words[6 * SCREEN + 6] == RED, "the surface is not"
+    assert words[4 * SCREEN + 4] != RIM_WORD, "the rounded corner is left out"
+    0
+
+[[test]]
+fn test_the_ring_reaches_the_gpu_upload_path_only_where_the_surface_is_shown() -> i32
+    var scene = Scene.new(SCREEN, SCREEN)
+    let red = solid(SIDE, SIDE, RED)
+    let id = scene.add_surface(surface_of(@red), AT, AT, 0)
+    framed(@&scene, id, Frame.new(RIM, RING_WIDTH, 0))
+    assert scene.set_visible(id, false)
+    var words: [256]u32
+    match scene.copy_damage(0, @words)
+        Some(_) => pass
+        None =>
+            assert false, "the first frame has damage"
+    assert words[6 * SCREEN + 4] != RIM_WORD, "a hidden surface has no ring"
+    0
+
+[[test]]
+fn test_set_frame_on_a_surface_not_in_the_scene_is_false() -> i32
+    var scene = Scene.new(SCREEN, SCREEN)
+    assert not scene.set_frame(42, Frame.new(RIM, RING_WIDTH, 0))
+    0
+
+[[test]]
+fn test_a_modal_dims_its_parents_ring_with_the_parent() -> i32
+    var out = RamFrame.new(SCREEN, SCREEN)
+    var scene = Scene.new(SCREEN, SCREEN)
+    let red = solid(SIDE, SIDE, RED)
+    let blue = solid(1, 1, 0xFFFF0000)
+    let parent = scene.add_surface(surface_of(@red), AT, AT, 0)
+    let blue_view = SurfaceView.new(1, 1, 1, span_from_vec(@blue), ROLE_TOPLEVEL, true)
+    let modal = scene.add_surface(blue_view, 7, 7, 0)
+    framed(@&scene, parent, Frame.new(RIM, RING_WIDTH, 2))
+    match scene.set_modal(modal, parent)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the modal is accepted"
+    var words: [256]u32
+    match scene.copy_damage(0, @words)
+        Some(_) => pass
+        None =>
+            assert false, "the scene has damage"
+    assert words[6 * SCREEN + 4] == RIM_WORD_UNDER_20, "the upload's ring is dimmed too"
+    composite(@&scene, @&out)
+    assert out.pixel(4, 6) == RIM_RGB_UNDER_20, "the ring is dimmed"
+    assert out.pixel(4, 4) == BACKGROUND, "the corner the ring leaves out is not"
+    assert out.pixel(3, 6) == BACKGROUND, "nor is the screen beside the ring"
+    0
+
+# --- Routing a SetFrame --------------------------------------------------
+
+const TERM_CONN: u32 = 1
+const TERM_PID: u32 = 10
+const DOOM_CONN: u32 = 2
+const DOOM_PID: u32 = 20
+const WM_CONN: u32 = 3
+const WM_PID: u32 = 30
+# Every client's first surface is its surface 1.
+const FIRST_SURFACE: u32 = 1
+
+fn end_for(id: u32, owner: u32, wm: bool) -> ClientEnd
+    ClientEnd {
+        endpoint: CapHandle.from_packed(id as u64),
+        connection: id,
+        owner: owner,
+        fullscreen: false,
+        wm: wm,
+    }
+
+# A terminal, DOOM and the WM, each having said Connect.
+[[test_helper]]
+fn three_clients() -> Conns
+    var conns: Conns = Conns.new()
+    assert conns.add(end_for(TERM_CONN, TERM_PID, false))
+    assert conns.add(end_for(DOOM_CONN, DOOM_PID, false))
+    assert conns.add(end_for(WM_CONN, WM_PID, true))
+    assert conns.set_peer(TERM_CONN, TERM_PID)
+    assert conns.set_peer(DOOM_CONN, DOOM_PID)
+    assert conns.set_peer(WM_CONN, WM_PID)
+    conns
+
+fn set_frame_for(client: u32, surface: u32) -> SurfaceFrame
+    SurfaceFrame { client: client, surface: surface, frame: Frame.new(RIM, RING_WIDTH, 0) }
+
+[[test_helper]]
+fn assert_refused(result: Result<(), FrameRefusal>, want: FrameRefusal)
+    match result
+        Ok(_) =>
+            assert false, "the SetFrame is refused"
+        Err(e) =>
+            assert e == want, "the named refusal"
+
+[[test]]
+fn test_set_frame_rings_only_the_named_clients_surface() -> i32
+    var out = RamFrame.new(32, SCREEN)
+    var scene = Scene.new(32, SCREEN)
+    let red = solid(SIDE, SIDE, RED)
+    let term = scene.add_surface(surface_of(@red), AT, AT, 0)
+    let doom = scene.add_surface(surface_of(@red), 16 + AT, AT, 0)
+    var held: Vec<HeldNode> = vec_new<HeldNode>()
+    held.push(HeldNode { conn: TERM_CONN, surface: FIRST_SURFACE, node: term })
+    held.push(HeldNode { conn: DOOM_CONN, surface: FIRST_SURFACE, node: doom })
+    let conns: Conns = three_clients()
+    let wire: SurfaceFrame = set_frame_for(DOOM_PID, FIRST_SURFACE)
+    match apply_frame(@&scene, @conns, held[0..held.len()], WM_CONN, @wire)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the WM frames DOOM's surface 1"
+    composite(@&scene, @&out)
+    assert out.pixel(16 + 4, 6) == RIM_RGB, "DOOM's surface 1 has the ring"
+    assert out.pixel(4, 6) == BACKGROUND, "the terminal's surface 1 has none"
+    0
+
+[[test]]
+fn test_set_frame_from_a_client_that_is_not_the_wm_is_refused() -> i32
+    var out = RamFrame.new(SCREEN, SCREEN)
+    var scene = Scene.new(SCREEN, SCREEN)
+    let red = solid(SIDE, SIDE, RED)
+    let term = scene.add_surface(surface_of(@red), AT, AT, 0)
+    var held: Vec<HeldNode> = vec_new<HeldNode>()
+    held.push(HeldNode { conn: TERM_CONN, surface: FIRST_SURFACE, node: term })
+    let conns: Conns = three_clients()
+    let wire: SurfaceFrame = set_frame_for(TERM_PID, FIRST_SURFACE)
+    assert_refused(apply_frame(@&scene, @conns, held[0..held.len()], TERM_CONN, @wire),
+        FrameRefusal.NotWindowManager)
+    assert_refused(apply_frame(@&scene, @conns, held[0..held.len()], 9, @wire),
+        FrameRefusal.NotWindowManager)
+    composite(@&scene, @&out)
+    assert out.pixel(4, 6) == BACKGROUND, "a client cannot frame even its own surface"
+    0
+
+[[test]]
+fn test_set_frame_for_a_surface_its_client_does_not_hold_is_refused() -> i32
+    var scene = Scene.new(SCREEN, SCREEN)
+    let red = solid(SIDE, SIDE, RED)
+    let term = scene.add_surface(surface_of(@red), AT, AT, 0)
+    var held: Vec<HeldNode> = vec_new<HeldNode>()
+    held.push(HeldNode { conn: TERM_CONN, surface: FIRST_SURFACE, node: term })
+    let conns: Conns = three_clients()
+    let other_surface: SurfaceFrame = set_frame_for(TERM_PID, 2)
+    assert_refused(apply_frame(@&scene, @conns, held[0..held.len()], WM_CONN, @other_surface),
+        FrameRefusal.UnknownSurface)
+    let other_client: SurfaceFrame = set_frame_for(DOOM_PID, FIRST_SURFACE)
+    assert_refused(apply_frame(@&scene, @conns, held[0..held.len()], WM_CONN, @other_client),
+        FrameRefusal.UnknownSurface)
+    0
+
+[[test]]
+fn test_a_half_alpha_rim_paints_as_the_premultiplied_surface_word_would() -> i32
+    var ringed = RamFrame.new(SCREEN, SCREEN)
+    var ring_scene = Scene.new(SCREEN, SCREEN)
+    let red = solid(SIDE, SIDE, RED)
+    let id = ring_scene.add_surface(surface_of(@red), AT, AT, 0)
+    framed(@&ring_scene, id, Frame.new(HALF_RIM, RING_WIDTH, 0))
+    composite(@&ring_scene, @&ringed)
+    var painted = RamFrame.new(SCREEN, SCREEN)
+    var word_scene = Scene.new(SCREEN, SCREEN)
+    let word = solid(1, 1, HALF_RIM_WORD)
+    let word_view = SurfaceView.new(1, 1, 1, span_from_vec(@word), ROLE_TOPLEVEL, false)
+    let _ = word_scene.add_surface(word_view, 4, 6, 0)
+    composite(@&word_scene, @&painted)
+    assert ringed.pixel(4, 6) == painted.pixel(4, 6), "the rim blends as its surface word"
+    assert ringed.pixel(4, 6) != BACKGROUND, "and shows"
+    0
