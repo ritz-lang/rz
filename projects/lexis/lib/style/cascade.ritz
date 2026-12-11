@@ -16,11 +16,19 @@ import lib.style.selector_map { RuleEntry }
 pub const ORIGIN_USER_AGENT: i32 = 0
 pub const ORIGIN_USER: i32 = 1
 pub const ORIGIN_AUTHOR: i32 = 2
+# An element's style attribute: author origin, but it beats every author
+# rule of the same importance whatever their specificity.
+pub const ORIGIN_INLINE: i32 = 3
+
+fn origin_rank(origin: i32) -> i32
+    if origin == ORIGIN_INLINE then ORIGIN_AUTHOR else origin
 
 # =============================================================================
 # Matched Rule (rule + metadata for sorting)
 # =============================================================================
 
+# `important` is 1 while the rule is sorted for its `!important`
+# declarations (cascade_apply), 0 otherwise.
 # `declarations` points at the RuleEntry's block in its SelectorMap rather
 # than copying it (a DeclarationBlock is ~46 KB; a list of 256 copies blew
 # the stack, #3700), so a MatchedRule lives no longer than its map's entries.
@@ -69,12 +77,18 @@ pub fn cascade_compare(a: MatchedRule, b: MatchedRule) -> i32
         return a.important - b.important
 
     # For !important, origins are reversed
+    let a_rank = origin_rank(a.origin)
+    let b_rank = origin_rank(b.origin)
     if a.important == 1
-        if a.origin != b.origin
-            return b.origin - a.origin  # Lower origin wins for !important
+        if a_rank != b_rank
+            return b_rank - a_rank  # Lower origin wins for !important
     else
-        if a.origin != b.origin
-            return a.origin - b.origin  # Higher origin wins for normal
+        if a_rank != b_rank
+            return a_rank - b_rank  # Higher origin wins for normal
+
+    let a_inline = a.origin == ORIGIN_INLINE
+    if a_inline != (b.origin == ORIGIN_INLINE)
+        return if a_inline then 1 else -1
 
     # Same importance and origin: compare specificity
     let spec_cmp = specificity_compare(a.specificity, b.specificity)
@@ -120,48 +134,43 @@ pub fn matched_rule_list_sort(list:& MatchedRuleList)
 # Property Application
 # =============================================================================
 
-# Apply declarations from matched rules to build final values
-# Returns a map of property -> value (using DeclarationBlock for now)
-
+# The winning declaration of each property among `matched`'s rules. Normal
+# declarations are applied in cascade order, then `!important` ones in the
+# order cascade_compare gives important rules (origins reversed), so an
+# important declaration beats every normal one whatever rule it is in.
 pub fn cascade_apply(matched: MatchedRuleList) -> DeclarationBlock
     var result = declaration_block_new()
 
-    # Sort rules by cascade order
-    var sorted = matched
-    matched_rule_list_sort(sorted)
+    var normal = matched
+    matched_rule_list_sort(normal)
+    apply_declarations(@&result, @normal, 0)
 
-    # Apply in order (later declarations override earlier)
-    var i: u32 = 0
-    while i < sorted.count
-        let rule = sorted.rules[i]
-
-        # Apply each declaration
-        var d: u32 = 0
-        while d < rule.declarations.count
-            let decl = rule.declarations.declarations[d]
-
-            # Find existing declaration for this property
-            var found = 0
-            var e: u32 = 0
-            while e < result.count
-                # Compare property names
-                if decl_property_eq(result.declarations[e], decl) == 1
-                    # Check if we can override
-                    # (would need to track importance per property)
-                    result.declarations[e] = decl
-                    found = 1
-                    break
-                e = e + 1
-
-            if found == 0 and result.count < MAX_DECLARATIONS
-                result.declarations[result.count] = decl
-                result.count = result.count + 1
-
-            d = d + 1
-
-        i = i + 1
+    var important = matched
+    for i in 0..important.count
+        important.rules[i].important = 1
+    matched_rule_list_sort(important)
+    apply_declarations(@&result, @important, 1)
 
     result
+
+# Each declaration of `sorted`'s rules whose importance is `important`, in
+# order, over what `result` holds for its property.
+fn apply_declarations(result: @&DeclarationBlock, sorted: @MatchedRuleList, important: i32)
+    for i in 0..sorted.count
+        let rule = sorted.rules[i]
+        for d in 0..rule.declarations.count
+            let decl = rule.declarations.declarations[d]
+            if decl.important == important
+                set_declaration(result, decl)
+
+fn set_declaration(result: @&DeclarationBlock, decl: Declaration)
+    for e in 0..result.count
+        if decl_property_eq(result.declarations[e], decl) == 1
+            result.declarations[e] = decl
+            return
+    if result.count < MAX_DECLARATIONS
+        result.declarations[result.count] = decl
+        result.count = result.count + 1
 
 fn decl_property_eq(a: Declaration, b: Declaration) -> i32
     if a.property_len != b.property_len

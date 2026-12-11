@@ -10,6 +10,8 @@
 #   /page      a page, gzip-encoded, declared UTF-8 in Content-Type
 #   /moved     302 to /page
 #   /sjis      a page whose Content-Type declares Shift_JIS
+#   /styled    a page linking /sheet.css by a relative address
+#   /sheet.css its stylesheet
 #   /missing   404
 
 import gzip
@@ -24,6 +26,8 @@ PAGE = (
     "</body></html>"
 ).encode("utf-8")
 GZIPPED_PAGE = gzip.compress(PAGE, 9, mtime=0)
+STYLED = b'<link rel="stylesheet" href="sheet.css"><p>styled</p>'
+SHEET = b"p { width: 7px; border: 1px solid }"
 LIFETIME = 60
 
 
@@ -41,6 +45,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Location", "/page")
             self.send_header("Content-Length", "0")
             self.end_headers()
+        elif self.path == "/styled":
+            self.reply(200, STYLED, "text/html; charset=utf-8", None)
+        elif self.path == "/sheet.css":
+            self.reply(200, SHEET, "text/css", None)
         elif self.path == "/sjis":
             self.reply(200, b"<p>x</p>", "text/html; charset=Shift_JIS", None)
         else:

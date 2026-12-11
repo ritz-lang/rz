@@ -1,0 +1,440 @@
+# page: the computed style of every element of a page, as
+# `tempest-dump --dump-styles` prints it. lexis parses the page twice: once
+# for its stylesheets (<style> text and <link rel=stylesheet> addresses, in
+# document order), and once to cascade them over each element.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lexis.css.rule { DeclarationBlock, Stylesheet }
+import lexis.dom.tag { Tag, tag_name }
+import lexis.event { CommentEvent, DoctypeEvent, ElementEndEvent, ElementStartEvent, EventSink }
+import lexis.event { ParseErrorEvent, ParseWarningEvent, TextEvent }
+import lexis.lexis { StyleEngine, html_parser_new, html_parser_run, css_parse }
+import lexis.lexis { css_parse_declarations, get_default_ua_stylesheet, style_engine_new }
+import lexis.lexis { style_engine_add_stylesheet, style_engine_cascade }
+import lexis.style.bloom { BloomFilter, bloom_filter_new, bloom_filter_insert_str }
+import lexis.style.cascade { ORIGIN_USER_AGENT, ORIGIN_AUTHOR }
+import lexis.style.matching { ElementInfo }
+
+import http.stream { Stream, StreamError }
+
+import dns.lookup { LookupError }
+
+import grab.dial { Endpoint }
+
+import lib.load { Source, is_web_address, load }
+import lib.styles.computed { ComputedStyle }
+
+const INDENT: StrView = "  "
+# The most linked stylesheets a page may have loaded; the rest are ignored.
+pub const MAX_LINKED_SHEETS: i64 = 32
+
+# Where one of a page's author stylesheets comes from.
+pub enum StyleSource
+    Inline(String)      # a <style> element's text
+    Linked(String)      # a <link rel=stylesheet>'s href, as written
+
+# =============================================================================
+# The page's stylesheets
+# =============================================================================
+
+struct SourceCollector
+    sources: Vec<StyleSource>
+    in_style: bool
+    text: String
+
+fn rel_has(rel: StrView, word: StrView) -> bool
+    var rest: StrView = rel.trim()
+    while rest.len > 0
+        let word_end: i64 = rest.find_byte(' ')
+        if rest.take(word_end).eq_ignore_ascii_case(word)
+            return true
+        rest = rest.skip(word_end).trim_start()
+    false
+
+# A link to a stylesheet the page applies: `rel` names `stylesheet` and not
+# `alternate`, which offers a sheet the user has to choose.
+fn is_stylesheet_link(event: @ElementStartEvent) -> bool
+    match event.attr("rel")
+        Some(rel) => rel_has(rel, "stylesheet") and not rel_has(rel, "alternate")
+        None => false
+
+impl SourceCollector
+    fn note_link(self: @&SourceCollector, event: @ElementStartEvent)
+        if not is_stylesheet_link(event)
+            return
+        match event.attr("href")
+            Some(href) => self.sources.push(StyleSource.Linked(string_from(href.trim())))
+            None => pass
+
+impl EventSink for SourceCollector
+    fn on_document_start(self: @&SourceCollector)
+        pass
+
+    fn on_document_end(self: @&SourceCollector)
+        pass
+
+    fn on_element_start(self: @&SourceCollector, event: @ElementStartEvent)
+        match event.tag
+            Style =>
+                self.in_style = true
+                self.text = string_new()
+            Link => self.note_link(event)
+            _ => pass
+
+    fn on_element_end(self: @&SourceCollector, event: @ElementEndEvent)
+        match event.tag
+            Style =>
+                if self.in_style
+                    self.in_style = false
+                    self.sources.push(StyleSource.Inline(string_from(self.text.as_view())))
+            _ => pass
+
+    fn on_text(self: @&SourceCollector, event: @TextEvent)
+        if self.in_style
+            self.text.push_str(event.content)
+
+    fn on_comment(self: @&SourceCollector, event: @CommentEvent)
+        pass
+
+    fn on_doctype(self: @&SourceCollector, event: @DoctypeEvent)
+        pass
+
+    fn on_error(self: @&SourceCollector, event: @ParseErrorEvent)
+        pass
+
+    fn on_warning(self: @&SourceCollector, event: @ParseWarningEvent)
+        pass
+
+# `html`'s <style> texts and stylesheet links, in document order.
+pub fn page_style_sources(html: StrView) -> Vec<StyleSource>
+    let collector = SourceCollector {
+        sources: vec_new<StyleSource>(),
+        in_style: false,
+        text: string_new()
+    }
+    var parser = html_parser_new(html, collector)
+    html_parser_run(parser)
+    parser.tree_builder.sink.sources
+
+# =============================================================================
+# The cascade over the page
+# =============================================================================
+
+# An element's names for selector matching, owned so a view of them outlives
+# the parser's event.
+struct ElementNames
+    tag: StrView        # tag_name's, static
+    id: String
+    classes: String
+
+fn no_attribute(name: StrView) -> StrView
+    StrView { ptr: null, len: 0 }
+
+impl ElementNames
+    fn of(event: @ElementStartEvent) -> ElementNames
+        ElementNames {
+            tag: tag_name(event.tag),
+            id: string_from(event.attr("id").unwrap_or("")),
+            classes: string_from(event.attr("class").unwrap_or(""))
+        }
+
+    # A view of the names with no parent, sibling or ancestors.
+    fn info(self: @ElementNames) -> ElementInfo
+        ElementInfo {
+            tag: self.tag,
+            id: self.id.as_view(),
+            classes: self.classes.as_view(),
+            get_attribute: no_attribute,
+            parent: null,
+            prev_sibling: null,
+            ancestor_filter: bloom_filter_new()
+        }
+
+    # The names `filter` must hold for this element's descendants.
+    fn add_to(self: @ElementNames, filter: @&BloomFilter)
+        bloom_filter_insert_str(*filter, self.tag)
+        if self.id.len() > 0
+            bloom_filter_insert_str(*filter, self.id.as_view())
+        var rest: StrView = self.classes.as_view().trim()
+        while rest.len > 0
+            let word_end: i64 = rest.find_byte(' ')
+            bloom_filter_insert_str(*filter, rest.take(word_end))
+            rest = rest.skip(word_end).trim_start()
+
+# An open element and the children it has closed so far, for sibling
+# selectors. `info.parent` and each child's `parent` point at the frame
+# below in the stack, so link_frames sets them again when the stack moves;
+# each child's `prev_sibling` points into `child_infos`, set again by
+# link_children when that moves.
+struct Frame
+    names: ElementNames
+    info: ElementInfo
+    style: ComputedStyle
+    children: Vec<ElementNames>
+    child_infos: Vec<ElementInfo>   # views of `children`, in order
+    child_filter: BloomFilter       # this element and its ancestors
+
+impl Frame
+    fn link_children(self: @&Frame)
+        for i in 0..self.child_infos.len()
+            self.child_infos[i].parent = @self.info as *ElementInfo
+            if i == 0
+                self.child_infos[i].prev_sibling = null
+            else
+                self.child_infos[i].prev_sibling = @self.child_infos[i - 1] as *ElementInfo
+
+    # Keeps `names`, a child that has closed, as the latest sibling.
+    fn close_child(self: @&Frame, names: ElementNames)
+        let cap: i64 = self.child_infos.cap()
+        var info = names.info()
+        info.ancestor_filter = self.child_filter
+        info.parent = @self.info as *ElementInfo
+        if not self.child_infos.is_empty()
+            info.prev_sibling = @self.child_infos[self.child_infos.len() - 1] as *ElementInfo
+        self.children.push(names)
+        self.child_infos.push(info)
+        if self.child_infos.cap() != cap
+            self.link_children()
+
+    # The child closed last, or None when there is none yet.
+    fn last_child(self: @Frame) -> Option<*ElementInfo>
+        if self.child_infos.is_empty()
+            return None
+        Some(@self.child_infos[self.child_infos.len() - 1] as *ElementInfo)
+
+struct StyleWalk
+    engine: StyleEngine
+    frames: Vec<Frame>
+    root_parent: ComputedStyle
+    initial_lines: Vec<String>
+    out: String
+    linked_cap: i64                 # the stack's capacity when last linked
+
+impl StyleWalk
+    fn link_frames(self: @&StyleWalk)
+        if self.frames.cap() == self.linked_cap
+            return
+        self.linked_cap = self.frames.cap()
+        for i in 0..self.frames.len()
+            if i == 0
+                self.frames[i].info.parent = null
+            else
+                self.frames[i].info.parent = @self.frames[i - 1].info as *ElementInfo
+            self.frames[i].link_children()
+
+    fn line_start(self: @&StyleWalk, depth: i64)
+        for _ in 0..depth
+            self.out.push_str(INDENT)
+
+    # `div#main.a.b`: the tag, then the id and each class.
+    fn write_label(self: @&StyleWalk, names: @ElementNames)
+        self.out.push_str(names.tag)
+        if names.id.len() > 0
+            format_into(@&self.out, "#{names.id.as_view()}")
+        var rest: StrView = names.classes.as_view().trim()
+        while rest.len > 0
+            let word_end: i64 = rest.find_byte(' ')
+            format_into(@&self.out, ".{rest.take(word_end)}")
+            rest = rest.skip(word_end).trim_start()
+        self.out.push_str("\n")
+
+    # Each property line but those still at their initial value; `display`
+    # always.
+    fn write_style(self: @&StyleWalk, style: @ComputedStyle, depth: i64)
+        let lines = style.lines()
+        for i in 0..lines.len()
+            let line: StrView = lines[i].as_view()
+            if i == 0 or not line.eq(self.initial_lines[i].as_view())
+                self.line_start(depth)
+                self.out.push_str(line)
+                self.out.push_str("\n")
+
+    fn start(self: @&StyleWalk, event: @ElementStartEvent)
+        let names = ElementNames.of(event)
+        var info = names.info()
+        let depth: i64 = self.frames.len()
+        self.link_frames()
+        if depth > 0
+            let parent = @self.frames[depth - 1]
+            info.parent = @parent.info as *ElementInfo
+            info.ancestor_filter = parent.child_filter
+            match parent.last_child()
+                Some(sibling) => info.prev_sibling = sibling
+                None => pass
+
+        let inline: DeclarationBlock = css_parse_declarations(event.attr("style").unwrap_or(""))
+        let cascaded = style_engine_cascade(@self.engine, info, @inline)
+        let at: i64 = depth - 1
+        let parent: @ComputedStyle = if depth > 0 then @self.frames[at].style else @self.root_parent
+        let style = ComputedStyle.compute(@cascaded, parent)
+
+        self.line_start(depth)
+        self.write_label(@names)
+        self.write_style(@style, depth + 1)
+
+        if event.self_closing != 0
+            if depth > 0
+                self.frames[depth - 1].close_child(names)
+            return
+        var child_filter: BloomFilter = info.ancestor_filter
+        names.add_to(@&child_filter)
+        info.prev_sibling = null
+        self.frames.push(Frame {
+            names: names,
+            info: info,
+            style: style,
+            children: vec_new<ElementNames>(),
+            child_infos: vec_new<ElementInfo>(),
+            child_filter: child_filter
+        })
+
+    fn end(self: @&StyleWalk)
+        if self.frames.is_empty()
+            return
+        let closed: Frame = self.frames.pop()
+        let depth: i64 = self.frames.len()
+        if depth > 0
+            self.frames[depth - 1].close_child(closed.names)
+
+impl EventSink for StyleWalk
+    fn on_document_start(self: @&StyleWalk)
+        pass
+
+    fn on_document_end(self: @&StyleWalk)
+        pass
+
+    fn on_element_start(self: @&StyleWalk, event: @ElementStartEvent)
+        self.start(event)
+
+    fn on_element_end(self: @&StyleWalk, event: @ElementEndEvent)
+        self.end()
+
+    fn on_text(self: @&StyleWalk, event: @TextEvent)
+        pass
+
+    fn on_comment(self: @&StyleWalk, event: @CommentEvent)
+        pass
+
+    fn on_doctype(self: @&StyleWalk, event: @DoctypeEvent)
+        pass
+
+    fn on_error(self: @&StyleWalk, event: @ParseErrorEvent)
+        pass
+
+    fn on_warning(self: @&StyleWalk, event: @ParseWarningEvent)
+        pass
+
+# Every element of `html` on a line of its own, indented by its depth, and
+# under it each computed property not at its initial value. `sheets` are the
+# page's author stylesheets' texts, in cascade order, applied over lexis's
+# user-agent stylesheet.
+pub fn dump_styles(html: StrView, sheets: @Vec<String>) -> String
+    var engine = style_engine_new()
+    var ua = css_parse(get_default_ua_stylesheet())
+    style_engine_add_stylesheet(engine, @ua, ORIGIN_USER_AGENT)
+    var author = vec_new<Stylesheet>()
+    for i in 0..sheets.len()
+        author.push(css_parse(sheets[i].as_view()))
+    for i in 0..author.len()
+        style_engine_add_stylesheet(engine, @author[i], ORIGIN_AUTHOR)
+
+    let initial = ComputedStyle.initial()
+    let walk = StyleWalk {
+        engine: engine,
+        frames: vec_new<Frame>(),
+        root_parent: ComputedStyle.initial(),
+        initial_lines: initial.lines(),
+        out: string_new(),
+        linked_cap: -1
+    }
+    var parser = html_parser_new(html, walk)
+    html_parser_run(parser)
+    parser.tree_builder.sink.out
+
+# =============================================================================
+# A loaded page
+# =============================================================================
+
+# Where `href` points from a page read from the file `page_path`: beside it,
+# unless `href` is an absolute path.
+fn beside(page_path: StrView, href: StrView) -> String
+    if href.starts_with("/")
+        return string_from(href)
+    var dir_end: i64 = 0
+    for i in 0..page_path.len as i64
+        if page_path.get(i) == '/'
+            dir_end = i + 1
+    var path: String = string_from(page_path.take(dir_end))
+    path.push_str(href)
+    path
+
+# Where the stylesheet `href` is: joined to the page's address when it was
+# fetched, beside it when it was the file `target`. None when it doesn't
+# join, or when a fetched page names anything but an http(s) address: a page
+# from the web never reads a local file.
+pub fn linked_sheet_address(source: @Source, target: StrView, href: StrView) -> Option<String>
+    match source.base()
+        Some(base) =>
+            match base.join(href)
+                Ok(joined) =>
+                    let address: String = joined.to_string()
+                    if is_web_address(address.as_view()) then Some(address) else None
+                Err(_) => None
+        None => Some(beside(target, href))
+
+# The text of the stylesheet `href` links to, fetched with `dial` and
+# `lookup`, or None when it can't be had, and the page is styled without it,
+# as a browser does.
+fn linked_sheet<S: Stream>(
+    source: @Source,
+    target: StrView,
+    href: StrView,
+    dial: fn(@Endpoint) -> Result<S, StreamError>,
+    lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError>
+) -> Option<String>
+    match linked_sheet_address(source, target, href)
+        Some(address) =>
+            match load<S>(address.as_view(), dial, lookup)
+                Ok(sheet) => Some(sheet.html)
+                Err(_) => None
+        None => None
+
+fn add_linked_sheet<S: Stream>(
+    sheets: @&Vec<String>,
+    source: @Source,
+    target: StrView,
+    href: StrView,
+    dial: fn(@Endpoint) -> Result<S, StreamError>,
+    lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError>
+)
+    match linked_sheet<S>(source, target, href, dial, lookup)
+        Some(text) => sheets.push(text)
+        None => pass
+
+# The computed styles of the page `source`, loaded from `target`, with its
+# <style> elements and its first MAX_LINKED_SHEETS linked stylesheets
+# (fetched with `dial` and `lookup`), as dump_styles writes them.
+pub fn page_styles<S: Stream>(
+    source: @Source,
+    target: StrView,
+    dial: fn(@Endpoint) -> Result<S, StreamError>,
+    lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError>
+) -> String
+    let html: StrView = source.html.as_view()
+    let sources = page_style_sources(html)
+    var sheets = vec_new<String>()
+    var links: i64 = 0
+    for i in 0..sources.len()
+        match sources[i]
+            Inline(text) => sheets.push(string_from(text.as_view()))
+            Linked(href) =>
+                if links < MAX_LINKED_SHEETS
+                    links += 1
+                    add_linked_sheet<S>(@&sheets, source, target, href.as_view(), dial, lookup)
+    dump_styles(html, @sheets)
