@@ -11,9 +11,12 @@
 # Intrinsics (to_boolean, to_number of a primitive, display_string).
 #
 # Number arithmetic is f64; the bitwise operators go through ToInt32 and
-# ToUint32 in i64, which holds every 32-bit result without overflow. The
-# realm has no BigInt value yet, so a BigInt never reaches these operations.
+# ToUint32 in i64, which holds every 32-bit result without overflow. BigInt
+# arithmetic is ritzlib.bigint's, on values in the realm's BigInt store; a
+# Number and a BigInt never mix in an operator, but compare exactly.
 
+import ritzlib.bigint { BigInt, BigIntError, bigint_one }
+import ritzlib.cmp { Ordering }
 import ritzlib.float { float_from_bits }
 import ritzlib.math.pow { pow }
 import ritzlib.math.round { fmod, trunc }
@@ -22,6 +25,7 @@ import ritzlib.span { span_empty }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
+import lib.bigint { compare_bigint_number, string_to_bigint }
 import lib.builtin { BuiltinError, Intrinsics }
 import lib.fault { Abrupt, Fault }
 import lib.native { ErrorClass, NativeFailure, builtin_failure }
@@ -35,6 +39,10 @@ const TWO_POW_32: f64 = 4294967296.0
 const TWO_POW_31: i64 = 2147483648
 const LOW_32_BITS: i64 = 0xFFFFFFFF
 const SHIFT_COUNT_MASK: i64 = 31
+
+# The widest BigInt an operator builds, in bits; a result past it is a
+# RangeError before any limb is allocated.
+const MAX_BIGINT_BITS: i64 = 1_073_741_824
 
 # The hint ToPrimitive gives an object's conversion methods (§7.1.1).
 pub enum Hint
@@ -64,8 +72,9 @@ pub trait Machine
     # The property key `method` is read by.
     fn method_key(self: @Self, method: OrdinaryMethod) -> PropertyKey
 
-# A Number operator, applied by NumberOp.apply.
+# A numeric operator: NumberOp.apply on Numbers, apply_bigint on BigInts.
 pub enum NumberOp
+    Add
     Subtract
     Multiply
     Divide
@@ -147,7 +156,7 @@ pub fn to_property_key<M: Machine>(m: @&M, key: Value) -> Result<PropertyKey, Ab
     realm_try(m, resolved)
 
 # The `+` operator (§13.15.3): a String on either side concatenates,
-# anything else adds as Numbers.
+# anything else adds as numerics.
 pub fn add_operands<M: Machine>(m: @&M, left: Value, right: Value) -> Result<Value, Abrupt>
     if left.tag == ValueTag.Number and right.tag == ValueTag.Number
         return Ok(Value.from_number(left.number + right.number))
@@ -158,11 +167,130 @@ pub fn add_operands<M: Machine>(m: @&M, left: Value, right: Value) -> Result<Val
         let rs: JSString = to_js_string(m, rp)?
         let joined: Result<Value, BuiltinError> = m.realm().make_js_string(ls.concat(@rs))
         return realm_try(m, joined)
-    let left_number: Result<f64, BuiltinError> = m.realm().to_number(lp)
-    let x: f64 = realm_try(m, left_number)?
-    let right_number: Result<f64, BuiltinError> = m.realm().to_number(rp)
-    let y: f64 = realm_try(m, right_number)?
-    Ok(Value.from_number(x + y))
+    let x: Value = numeric_of_primitive(m, lp)?
+    let y: Value = numeric_of_primitive(m, rp)?
+    apply_numeric(m, NumberOp.Add, x, y)
+
+# ToNumeric (§7.1.3): a BigInt stays a BigInt, anything else becomes a Number.
+pub fn to_numeric<M: Machine>(m: @&M, value: Value) -> Result<Value, Abrupt>
+    let primitive: Value = to_primitive(m, value, Hint.Number)?
+    numeric_of_primitive(m, primitive)
+
+fn numeric_of_primitive<M: Machine>(m: @&M, primitive: Value) -> Result<Value, Abrupt>
+    if primitive.tag == ValueTag.BigInt
+        return Ok(primitive)
+    let number: Result<f64, BuiltinError> = m.realm().to_number(primitive)
+    Ok(Value.from_number(realm_try(m, number)?))
+
+# `left op right` for every operator but `+` (§13.15.3): both sides through
+# ToNumeric, left first, then Number or BigInt arithmetic.
+pub fn numeric_operation<M: Machine>(m: @&M, op: NumberOp, left: Value,
+                                     right: Value) -> Result<Value, Abrupt>
+    let x: Value = to_numeric(m, left)?
+    let y: Value = to_numeric(m, right)?
+    apply_numeric(m, op, x, y)
+
+# `x op y` on two numerics; a Number with a BigInt is a TypeError.
+fn apply_numeric<M: Machine>(m: @&M, op: NumberOp, x: Value, y: Value) -> Result<Value, Abrupt>
+    if x.tag == ValueTag.Number and y.tag == ValueTag.Number
+        return Ok(Value.from_number(op.apply(x.number, y.number)))
+    if x.tag != ValueTag.BigInt or y.tag != ValueTag.BigInt
+        return Err(m.throw_error(ErrorClass.TypeError,
+                                 "Cannot mix BigInt and other types, use explicit conversions"))
+    let left: Result<@BigInt, BuiltinError> = m.realm().bigint_of(x)
+    let a: @BigInt = realm_try(m, left)?
+    let right: Result<@BigInt, BuiltinError> = m.realm().bigint_of(y)
+    let b: @BigInt = realm_try(m, right)?
+    let result: BigInt = apply_bigint(m, op, a, b)?
+    let made: Result<Value, BuiltinError> = m.realm().make_bigint(result)
+    realm_try(m, made)
+
+# The BigInt operators (§6.1.6.2): `/` and `%` truncate toward zero, the
+# bitwise operators work on two's complement, and `>>>` does not exist.
+fn apply_bigint<M: Machine>(m: @&M, op: NumberOp, a: @BigInt, b: @BigInt) -> Result<BigInt, Abrupt>
+    match op
+        NumberOp.Add => Ok(a.add(b))
+        NumberOp.Subtract => Ok(a.sub(b))
+        NumberOp.Multiply => Ok(a.mul(b))
+        NumberOp.Divide => bigint_result(m, a.div_trunc(b))
+        NumberOp.Remainder => bigint_result(m, a.rem_trunc(b))
+        NumberOp.Exponentiate => bigint_power(m, a, b)
+        NumberOp.ShiftLeft => bigint_shift(m, a, b, false)
+        NumberOp.ShiftRight => bigint_shift(m, a, b, true)
+        NumberOp.ShiftRightUnsigned =>
+            Err(m.throw_error(ErrorClass.TypeError,
+                              "BigInts have no unsigned right shift, use >> instead"))
+        NumberOp.BitAnd => Ok(a.bit_and(b))
+        NumberOp.BitOr => Ok(a.bit_or(b))
+        NumberOp.BitXor => Ok(a.bit_xor(b))
+
+# A ritzlib.bigint result, its failure as the RangeError JavaScript throws.
+fn bigint_result<M: Machine>(m: @&M, result: Result<BigInt, BigIntError>) -> Result<BigInt, Abrupt>
+    match result
+        Ok(value) => Ok(value)
+        Err(cause) =>
+            match cause
+                BigIntError.DivideByZero =>
+                    Err(m.throw_error(ErrorClass.RangeError, "Division by zero"))
+                BigIntError.NegativeExponent =>
+                    Err(m.throw_error(ErrorClass.RangeError, "Exponent must be non-negative"))
+                _ => Err(too_big(m))
+
+fn too_big<M: Machine>(m: @&M) -> Abrupt
+    m.throw_error(ErrorClass.RangeError, "Maximum BigInt size exceeded")
+
+# `a ** b`: a negative exponent is a RangeError, and so is a result wider
+# than MAX_BIGINT_BITS; 0, 1 and -1 stay small for any exponent.
+fn bigint_power<M: Machine>(m: @&M, a: @BigInt, b: @BigInt) -> Result<BigInt, Abrupt>
+    if b.is_negative()
+        return Err(m.throw_error(ErrorClass.RangeError, "Exponent must be non-negative"))
+    let exponent: i64 = match b.to_i64()
+        Some(e) => e
+        None =>
+            if a.bit_length() > 1
+                return Err(too_big(m))
+            # 0, 1 and -1 to a huge power: only the exponent's parity matters.
+            let one: BigInt = bigint_one()
+            if b.bit_and(@one).is_zero() then 2 else 1
+    if a.bit_length() > 1 and exponent > MAX_BIGINT_BITS / (a.bit_length() - 1)
+        return Err(too_big(m))
+    bigint_result(m, a.pow(exponent))
+
+# `a << b`, or `a >> b` when `right`; a negative count shifts the other
+# way. A right shift past every bit leaves 0 or -1.
+fn bigint_shift<M: Machine>(m: @&M, a: @BigInt, b: @BigInt, right: bool) -> Result<BigInt, Abrupt>
+    let toward_right: bool = right != b.is_negative()
+    let count: i64 = match b.abs().to_i64()
+        Some(n) => n
+        None => MAX_BIGINT_BITS + 1
+    if toward_right
+        let bounded: i64 = if count > a.bit_length() then a.bit_length() + 1 else count
+        return bigint_result(m, a.shr(bounded))
+    if a.is_zero()
+        return Ok(a.clone())
+    if count > MAX_BIGINT_BITS - a.bit_length()
+        return Err(too_big(m))
+    bigint_result(m, a.shl(count))
+
+# Unary `-` (§13.5.5): a BigInt negates as a BigInt.
+pub fn negate<M: Machine>(m: @&M, value: Value) -> Result<Value, Abrupt>
+    let x: Value = to_numeric(m, value)?
+    if x.tag == ValueTag.Number
+        return Ok(Value.from_number(-x.number))
+    let held: Result<@BigInt, BuiltinError> = m.realm().bigint_of(x)
+    let operand: @BigInt = realm_try(m, held)?
+    let made: Result<Value, BuiltinError> = m.realm().make_bigint(operand.neg())
+    realm_try(m, made)
+
+# Unary `~` (§13.5.6): ToInt32 of a Number, two's complement of a BigInt.
+pub fn bitwise_not<M: Machine>(m: @&M, value: Value) -> Result<Value, Abrupt>
+    let x: Value = to_numeric(m, value)?
+    if x.tag == ValueTag.Number
+        return Ok(Value.from_number((-1 - to_int32(x.number)) as f64))
+    let held: Result<@BigInt, BuiltinError> = m.realm().bigint_of(x)
+    let operand: @BigInt = realm_try(m, held)?
+    let made: Result<Value, BuiltinError> = m.realm().make_bigint(operand.bit_not())
+    realm_try(m, made)
 
 # The code units of the String `value`, or None when its handle is stale.
 fn code_units<M: Machine>(m: @&M, value: Value) -> Option<@JSString>
@@ -175,6 +303,7 @@ impl NumberOp
     # `x op y`; the bitwise operators work on ToInt32/ToUint32.
     pub fn apply(self: NumberOp, x: f64, y: f64) -> f64
         match self
+            NumberOp.Add => x + y
             NumberOp.Subtract => x - y
             NumberOp.Multiply => x * y
             NumberOp.Divide => x / y
@@ -243,7 +372,7 @@ pub fn strictly_equal<M: Machine>(m: @&M, a: Value, b: Value) -> bool
         ValueTag.Number => a.number == b.number
         ValueTag.String => same_code_units(m, a, b)
         ValueTag.Symbol => a.payload.index() == b.payload.index()
-        ValueTag.BigInt => a.payload.index() == b.payload.index()
+        ValueTag.BigInt => m.realm().same_bigint(a, b)
         ValueTag.Object => a.payload.index() == b.payload.index()
 
 fn same_code_units<M: Machine>(m: @&M, a: Value, b: Value) -> bool
@@ -272,6 +401,10 @@ pub fn loosely_equal<M: Machine>(m: @&M, a: Value, b: Value) -> Result<bool, Abr
         let a_number: Result<f64, BuiltinError> = m.realm().to_number(a)
         let a_value: f64 = realm_try(m, a_number)?
         return Ok(a_value == b.number)
+    if a.tag == ValueTag.BigInt and b.tag == ValueTag.String
+        return Ok(is_equal(bigint_order_with_string(m, a, b, false)))
+    if a.tag == ValueTag.String and b.tag == ValueTag.BigInt
+        return Ok(is_equal(bigint_order_with_string(m, b, a, false)))
     if a.tag == ValueTag.Boolean
         return loosely_equal(m, Value.from_number(a.number), b)
     if b.tag == ValueTag.Boolean
@@ -282,7 +415,36 @@ pub fn loosely_equal<M: Machine>(m: @&M, a: Value, b: Value) -> Result<bool, Abr
     if b.tag == ValueTag.Object
         let primitive: Value = to_primitive(m, b, Hint.Default)?
         return loosely_equal(m, a, primitive)
+    if a.tag == ValueTag.BigInt and b.tag == ValueTag.Number
+        return Ok(is_equal(bigint_order_with_number(m, a, b.number, false)))
+    if a.tag == ValueTag.Number and b.tag == ValueTag.BigInt
+        return Ok(is_equal(bigint_order_with_number(m, b, a.number, false)))
     Ok(false)
+
+# True when `order` is Equal; an unordered pair is never equal.
+fn is_equal(order: Option<Ordering>) -> bool
+    match order
+        Some(found) => found == Ordering.Equal
+        None => false
+
+# How the BigInt `big` orders against the String `text` read by
+# StringToBigInt, reversed when `flip`; None when the text is no integer.
+fn bigint_order_with_string<M: Machine>(m: @&M, big: Value, text: Value,
+                                        flip: bool) -> Option<Ordering>
+    let units: @JSString = code_units(m, text)?
+    let utf8: String = units.to_utf8()
+    let parsed: BigInt = string_to_bigint(utf8.as_view())?
+    let held: @BigInt = m.realm().bigint(big.payload)?
+    let order: Ordering = held.cmp(@parsed)
+    Some(if flip then order.reverse() else order)
+
+# How the BigInt `big` orders against the Number `n`, reversed when `flip`;
+# None for NaN.
+fn bigint_order_with_number<M: Machine>(m: @&M, big: Value, n: f64,
+                                        flip: bool) -> Option<Ordering>
+    let held: @BigInt = m.realm().bigint(big.payload)?
+    let order: Ordering = compare_bigint_number(held, n)?
+    Some(if flip then order.reverse() else order)
 
 # A relational operator through IsLessThan (§7.2.14): both sides become
 # primitives with the number hint, left first; a NaN makes each false.
@@ -295,20 +457,44 @@ pub fn compare<M: Machine>(m: @&M, relation: Relation, a: Value, b: Value) -> Re
         Relation.LessEqual => is_less_than(m, pb, pa, true)
         Relation.GreaterEqual => is_less_than(m, pa, pb, true)
 
-# `x < y` on primitives, or `not (x < y)` when `negate`; a NaN (the spec's
-# undefined) is false either way.
+# `x < y` on primitives, or `not (x < y)` when `negate`; an unordered pair
+# (a NaN, or a String that is no BigInt: the spec's undefined) is false
+# either way.
 fn is_less_than<M: Machine>(m: @&M, x: Value, y: Value, negate: bool) -> Result<bool, Abrupt>
+    let order: Option<Ordering> = order_primitives(m, x, y)?
+    match order
+        Some(found) =>
+            let less: bool = found == Ordering.Less
+            Ok(if negate then not less else less)
+        None => Ok(false)
+
+# How the primitive `x` orders against `y` for IsLessThan (§7.2.14), or None
+# when they are unordered.
+fn order_primitives<M: Machine>(m: @&M, x: Value, y: Value) -> Result<Option<Ordering>, Abrupt>
     if x.tag == ValueTag.String and y.tag == ValueTag.String
         let less: bool = code_units_less(m, x, y)
-        return Ok(if negate then not less else less)
-    let x_number: Result<f64, BuiltinError> = m.realm().to_number(x)
-    let nx: f64 = realm_try(m, x_number)?
-    let y_number: Result<f64, BuiltinError> = m.realm().to_number(y)
-    let ny: f64 = realm_try(m, y_number)?
-    if nx != nx or ny != ny
-        return Ok(false)
-    let less: bool = nx < ny
-    Ok(if negate then not less else less)
+        return Ok(Some(if less then Ordering.Less else Ordering.Greater))
+    if x.tag == ValueTag.BigInt and y.tag == ValueTag.String
+        return Ok(bigint_order_with_string(m, x, y, false))
+    if x.tag == ValueTag.String and y.tag == ValueTag.BigInt
+        return Ok(bigint_order_with_string(m, y, x, true))
+    let nx: Value = numeric_of_primitive(m, x)?
+    let ny: Value = numeric_of_primitive(m, y)?
+    if nx.tag == ValueTag.BigInt and ny.tag == ValueTag.BigInt
+        let left_held: Result<@BigInt, BuiltinError> = m.realm().bigint_of(nx)
+        let left: @BigInt = realm_try(m, left_held)?
+        let right_held: Result<@BigInt, BuiltinError> = m.realm().bigint_of(ny)
+        let right: @BigInt = realm_try(m, right_held)?
+        return Ok(Some(left.cmp(right)))
+    if nx.tag == ValueTag.BigInt
+        return Ok(bigint_order_with_number(m, nx, ny.number, false))
+    if ny.tag == ValueTag.BigInt
+        return Ok(bigint_order_with_number(m, ny, nx.number, true))
+    if nx.number != nx.number or ny.number != ny.number
+        return Ok(None)
+    if nx.number < ny.number
+        return Ok(Some(Ordering.Less))
+    Ok(Some(if nx.number == ny.number then Ordering.Equal else Ordering.Greater))
 
 # Code-unit order of two strings, a prefix first.
 fn code_units_less<M: Machine>(m: @&M, x: Value, y: Value) -> bool
