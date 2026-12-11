@@ -1,7 +1,9 @@
 #!/bin/bash
 # L5: file mmap and ld-musl. A dynamic busybox echo, then Alpine python
-# printing 1. Both are stock musl binaries. The interpreter and libraries
-# come from Alpine packages unpacked into the image.
+# printing 1 and failing, with EACCES, to map /l5-keep shared and writable
+# through a read-only descriptor: the file still reads `keep`. Both are
+# stock musl binaries. The interpreter and libraries come from Alpine
+# packages unpacked into the image.
 #
 # l5init is init. Each guest's stdin is a pipe with no writer and its
 # stdout is a pty. The transcript is the serial line.
@@ -254,8 +256,24 @@ cp "$L5_ELF" "$BINDIR/l5init.elf"
 cp "$LX_ELF" "$BINDIR/lx.elf"
 ESP="$WORK/esp"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
+printf 'keep\n' > "$WORK/l5-keep"
+cat > "$WORK/l5-mmap.py" <<'PY'
+print(1)
+import mmap, os
+fd = os.open('/l5-keep', os.O_RDONLY)
+try:
+    m = mmap.mmap(fd, 0, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+    m[0:4] = b'GONE'
+    m.flush()
+    got = 'mapped'
+except PermissionError:
+    got = 'eacces'
+print('l5-mmap', got, open('/l5-keep').read().strip())
+PY
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$BINDIR" --init l5init \
     --file "$LXK_ELF:/bin/lxk.elf" \
+    --file "$WORK/l5-keep:/l5-keep" \
+    --file "$WORK/l5-mmap.py:/l5-mmap.py" \
     --dir "$TREE:/" \
     --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
@@ -305,6 +323,7 @@ marks = [
     b"l5-busybox",
     b"l5: busybox ok",
     b"1",
+    b"l5-mmap eacces keep",
     b"l5: python ok",
 ]
 pos = 0
@@ -327,7 +346,7 @@ if not fail:
         fail = True
 if fail:
     sys.exit(1)
-print("PASS: dynamic busybox and python print(1)")
+print("PASS: dynamic busybox, python print(1) and a refused writable map")
 PY
 status=$?
 if [ "$status" -ne 0 ]; then

@@ -11,6 +11,10 @@ import ritzlib.strview { StrView }
 
 const FD_CAP: i64 = 16
 const PATH_CAP: i64 = 128
+const O_ACCMODE: u64 = 3
+const O_RDONLY: u64 = 0
+const O_WRONLY: u64 = 1
+const O_RDWR: u64 = 2
 
 # What a guest slot refers to.
 pub enum FdKind
@@ -21,6 +25,29 @@ pub enum FdKind
     ProcDir
     Pipe
     Socket
+
+# What a host file was opened for: the open flags' access mode.
+pub enum FdAccess
+    Neither             # access mode 3, and every slot that is no host file
+    Read
+    Write
+    ReadWrite
+
+# The access mode of open `flags`.
+pub fn access_of_flags(flags: u64) -> FdAccess
+    let mode: u64 = flags & O_ACCMODE
+    if mode == O_RDONLY
+        return FdAccess.Read
+    if mode == O_WRONLY
+        return FdAccess.Write
+    if mode == O_RDWR
+        return FdAccess.ReadWrite
+    FdAccess.Neither
+
+# Why a file mapping is refused. Linux answers both with EACCES.
+pub enum MapDenied
+    NotReadable         # every mapping reads the file
+    NotWritable         # a shared writable mapping writes the file back
 
 # Why a slot was not installed or closed.
 pub enum FdFail
@@ -50,6 +77,7 @@ struct FdSlot
     pipe_end: i64
     sock: i64
     cloexec: bool
+    access: FdAccess
     path_len: i64
     path: [128]u8
 
@@ -142,9 +170,12 @@ impl FdTable
     fn copy_slot(self: @&FdTable, from: i64, to: i64)
         self.slots[to] = self.slots[from]
 
-    # The lowest free slot, holding host descriptor `host` and `path`.
-    # Err(Full) when every slot is live. Err(Long) when `path` exceeds 128.
-    pub fn install_host(self: @&FdTable, host: i64, path: StrView) -> Result<i64, FdFail>
+    # The lowest free slot, holding host descriptor `host`, opened for
+    # `access`, and `path`. Err(Full) when every slot is live. Err(Long)
+    # when `path` exceeds 128.
+    pub fn install_host(
+        self: @&FdTable, host: i64, path: StrView, access: FdAccess
+    ) -> Result<i64, FdFail>
         let fd: i64 = self.take_free()
         if fd < 0
             return Err(FdFail.Full)
@@ -156,6 +187,7 @@ impl FdTable
         self.slots[fd].pipe_id = 0
         self.slots[fd].pipe_end = 0
         self.slots[fd].cloexec = false
+        self.slots[fd].access = access
         Ok(fd)
 
     # The lowest free slot for a synthesized file or directory.
@@ -221,6 +253,23 @@ impl FdTable
         match self.slots[fd].kind
             Pipe => self.slots[fd].pipe_end
             Empty | Stdio | Host | ProcFile | ProcDir | Socket => -1
+
+    # Whether `fd` may back a mapping: every mapping reads the file, and a
+    # shared writable one writes it back. A slot that is no host file
+    # reads nothing.
+    pub fn may_map(self: @FdTable, fd: i64, shared: bool, writable: bool) -> Result<(), MapDenied>
+        if not in_table(fd)
+            return Err(MapDenied.NotReadable)
+        let access: FdAccess = match self.slots[fd].kind
+            Host => self.slots[fd].access
+            Empty | Stdio | ProcFile | ProcDir | Pipe | Socket => FdAccess.Neither
+        match access
+            Neither | Write => Err(MapDenied.NotReadable)
+            Read =>
+                if shared and writable
+                    return Err(MapDenied.NotWritable)
+                Ok(())
+            ReadWrite => Ok(())
 
     pub fn cloexec_of(self: @FdTable, fd: i64) -> bool
         if not in_table(fd)
@@ -341,6 +390,11 @@ impl HostRefs
     pub fn hold(self: @&HostRefs, host: i64)
         if host >= 0 and host < HOST_FD_CAP
             self.counts[host] += 1
+
+    # True when `host` is counted, so `release` closes it only with its
+    # last holder.
+    pub fn tracks(self: @HostRefs, host: i64) -> bool
+        host >= 0 and host < HOST_FD_CAP
 
     # One slot fewer names `host`. True when none is left and the caller
     # closes the host descriptor.

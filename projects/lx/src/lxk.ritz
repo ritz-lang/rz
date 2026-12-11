@@ -16,13 +16,13 @@ import ritzlib.span { Span, span_from_ptr }
 import ritzlib.strview { StrView, strview_from_bytes }
 
 import lib.args { read_arg, read_arg_count, read_cwd, read_env, read_env_count, read_launch_path, read_root, ENV_CAP }
-import lib.fd { ClosePlan, DupResult, FdFail, FdKind, FdTable, HostRefs }
+import lib.fd { ClosePlan, DupResult, FdFail, FdKind, FdTable, HostRefs, access_of_flags }
 import lib.layout {
     ANON_LO, ARCH_GET_FS, ARCH_SET_FS, ARG_BYTES, ARG_GPA, AT_EMPTY_PATH,
     AT_FDCWD, AT_SYMLINK_NOFOLLOW, COW_GPA, E2BIG, ERANGE, LINUX_CHDIR, LINUX_FCHDIR, COW_PAGES, EAGAIN, EBADF, ECHILD, EFAULT, EPERM,
-    EPIPE, EINVAL, EISDIR, ELF_FILE_GPA, ELF_FILE_MAX, EMFILE, ENAMETOOLONG,
+    EPIPE, EINVAL, EISDIR, ELF_FILE_GPA, ELF_FILE_MAX, EACCES, EMFILE, ENFILE, ENAMETOOLONG,
     ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTDIR, ENOTTY, ESPIPE, ESRCH, EXIT_GPA, EXIT_MAGIC,
-    F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA,
+    F_DUPFD, F_DUPFD_CLOEXEC, FIOCLEX, FIONCLEX, F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA,
     IDTR_GPA, KSTACK_RSP, LINUX_ARCH_PRCTL, LINUX_BRK, LINUX_CLOSE, LINUX_DUP,
     LINUX_DUP2, LINUX_EXECVE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL, LINUX_FLOCK,
     LINUX_FORK, LINUX_TKILL, LINUX_TGKILL, LINUX_VFORK, LINUX_SETUID, LINUX_SETGID, LINUX_FSTAT, LINUX_FUTEX, LINUX_GETDENTS, LINUX_GETEGID, LINUX_GETEUID,
@@ -39,7 +39,7 @@ import lib.layout {
     MSR_STAR, NATIVE_CLOSE, NATIVE_CLOCK, NATIVE_EXIT, NATIVE_FSTAT,
     NATIVE_GETDENTS, NATIVE_GETRANDOM,
     NATIVE_LINK, NATIVE_LSEEK, NATIVE_MKDIR, NATIVE_OPEN, NATIVE_POLL, NATIVE_READ, NATIVE_RENAME, NATIVE_RMDIR, NATIVE_STAT, NATIVE_STATFS, NATIVE_UNLINK, NATIVE_UTIMENSAT, NATIVE_WRITE, O_CLOEXEC, STATFS_BYTES,
-    PAGE, CPU_GPA, GDT_GPA, PARK_GPA, PF_CR2_GPA, PF_ERR_GPA, PF_RIP_GPA, PT_ARENA, PT_ARENA_PAGES, PT_GPA,
+    PAGE, PROT_WRITE, CPU_GPA, GDT_GPA, PARK_GPA, PF_CR2_GPA, PF_ERR_GPA, PF_RIP_GPA, PT_ARENA, PT_ARENA_PAGES, PT_GPA,
     PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
     SAVE_GPA, SAVE_NR, SAVE_R10, SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX,
     SAVE_RDI, SAVE_RDX, SAVE_RSI, SAVE_RSP, SESSION_UID, SFMASK, STACK_HI,
@@ -54,7 +54,7 @@ import lib.linux {
 }
 import lib.guestpath { PathBuf, PATH_BUF_CAP, guest_absolute, host_path }
 import lib.load { plan_with, load_bias, Image }
-import lib.fcache { FileCache, cache_key }
+import lib.fcache { Dropped, FileCache, LineSync, cache_key }
 import lib.pt { tables_at, Tables }
 import lib.space { AnonPlace, anon_bytes, AnonError, AnonSpace, GuestBreak }
 import lib.shebang { Shebang, SHEBANG_LINE_MAX, parse_shebang }
@@ -199,8 +199,9 @@ const FD_SLOTS: u64 = 16
 
 var g_flock: FlockTable
 const SEEK_SET: i64 = 0
+const SEEK_CUR: i64 = 1
 const SEEK_END: i64 = 2
-const O_WRONLY: i64 = 1
+const O_WRONLY: u64 = 1
 const PIPE_SLOTS: i64 = 4
 const TASK_CAP: i64 = 8
 const RING_BYTES: i64 = 224
@@ -930,7 +931,7 @@ fn adjusted_flags(n: i64, flags: u64) -> Option<u64>
         return Some(plain_flags(flags))
     match g_stat.kind
         FileKind.Dir =>
-            if (flags & (O_WRONLY as u64)) != 0 or (flags & O_RDWR) != 0
+            if (flags & O_WRONLY) != 0 or (flags & O_RDWR) != 0
                 return None
             var keep: u64 = O_DIRECTORY
             if (flags & O_CLOEXEC) != 0
@@ -1005,7 +1006,7 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
     let got: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, flag_n, mode_n)
     if got < 0
         return got
-    match g_fds.install_host(got, bytes_view(@g_path, n))
+    match g_fds.install_host(got, bytes_view(@g_path, n), access_of_flags(use))
         Ok(fd) =>
             g_host_refs.hold(got)
             fd
@@ -1160,21 +1161,47 @@ fn mmap_anon(addr: u64, len: u64, bytes: u64, fixed: bool) -> i64
                         log_dec('p', 't', bytes)
                         ENOMEM
 
+# Remember a page in the cache. A line that writes back holds its host
+# descriptor until the line is dropped. A full cache keeps no line.
+fn remember(key: u64, gpa: u64, va: u64, off: u64, sync: LineSync)
+    if not g_cache.insert(key, gpa, va, off, sync)
+        return
+    match sync
+        LineSync.WriteTo(host) => g_host_refs.hold(host)
+        LineSync.Keep => pass
+
+# Drop the cache lines in `[addr, addr + len)`, releasing the host
+# descriptors they held.
+fn forget_lines(addr: u64, len: u64)
+    var from: i64 = 0
+    loop
+        let gone: Dropped = match g_cache.drop_next(addr, len, from)
+            Some(d) => d
+            None => return
+        from = gone.next
+        match gone.sync
+            LineSync.WriteTo(host) =>
+                let _closed: i64 = apply_close(ClosePlan.Host(host))
+            LineSync.Keep => pass
+
 # Fill `[dest, dest + bytes)` from the file at `off`. A cached private page
 # is copied. A cached shared page is aliased. A miss reads the file and
 # zeros a short tail. A full cache keeps the bytes and skips the line.
 # Only the boot address space caches a page it read: a private space's
 # pages go back to the pool when its task is reaped.
-fn refill_file(dest: u64, bytes: u64, off: u64, host: i64, path_n: i64, shared: bool) -> bool
+fn refill_file(
+    dest: u64, bytes: u64, off: u64, host: i64, path_n: i64, shared: bool, sync: LineSync
+) -> bool
     if path_n < 0 or path_n > g_path.len
         return false
     let boot_space: bool = read_cr3() == PT_GPA
     var page_off: u64 = off
     var va: u64 = dest
     var left: u64 = bytes
+    let path: StrView = bytes_view(@g_path, path_n)
     while left > 0
-        g_cache.forget(va, PAGE)
-        let key: u64 = cache_key(@g_path, path_n, page_off)
+        forget_lines(va, PAGE)
+        let key: u64 = cache_key(path, page_off)
         match g_cache.find(key)
             Some(line) =>
                 let src: u64 = g_cache.gpa_of(line)
@@ -1183,8 +1210,7 @@ fn refill_file(dest: u64, bytes: u64, off: u64, host: i64, path_n: i64, shared: 
                 if shared
                     if not map_leaf(read_cr3(), va, src, true)
                         return false
-                    if not g_cache.insert(key, src, va, page_off, true, @g_path, path_n)
-                        pass
+                    remember(key, src, va, page_off, sync)
                 else
                     let gpa: u64 = match user_page(va)
                         Some(g) => g
@@ -1211,8 +1237,7 @@ fn refill_file(dest: u64, bytes: u64, off: u64, host: i64, path_n: i64, shared: 
                         put_byte(gpa + z, 0)
                         z += 1
                 if boot_space
-                    if not g_cache.insert(key, gpa, va, page_off, shared, @g_path, path_n)
-                        pass
+                    remember(key, gpa, va, page_off, sync)
         if left <= PAGE
             return true
         if va > U64_MAX - PAGE or page_off > U64_MAX - PAGE
@@ -1235,7 +1260,9 @@ fn user_page(va: u64) -> Option<u64>
     let fresh: LeafRef = find_leaf(read_cr3(), va)?
     Some(fresh.raw & PTE_ADDR)
 
-fn mmap_file(addr: u64, len: u64, bytes: u64, flags: u64, fd: u64, off: u64, fixed: bool) -> i64
+fn mmap_file(
+    addr: u64, len: u64, bytes: u64, prot: u64, flags: u64, fd: u64, off: u64, fixed: bool
+) -> i64
     let is_private: bool = (flags & MAP_PRIVATE) != 0
     let is_shared: bool = (flags & MAP_SHARED) != 0
     if is_private == is_shared
@@ -1252,6 +1279,14 @@ fn mmap_file(addr: u64, len: u64, bytes: u64, flags: u64, fd: u64, off: u64, fix
     let host: i64 = g_fds.host_of(slot)
     if host < 0
         return ENODEV
+    let writable: bool = (prot & PROT_WRITE) != 0
+    match g_fds.may_map(slot, is_shared, writable)
+        Ok(_) => pass
+        Err(_) => return EACCES
+    let writes_back: bool = is_shared and writable
+    if writes_back and not g_host_refs.tracks(host)
+        return ENFILE
+    let sync: LineSync = if writes_back then LineSync.WriteTo(host) else LineSync.Keep
     let path_n: i64 = match g_fds.copy_path(slot, @g_path)
         Ok(n) => n
         Err(_) => return EBADF
@@ -1266,26 +1301,23 @@ fn mmap_file(addr: u64, len: u64, bytes: u64, flags: u64, fd: u64, off: u64, fix
                         release_fresh(got, bytes)
                         log_dec('p', 't', bytes)
                         return ENOMEM
-                    if not refill_file(got, bytes, off, host, path_n, is_shared)
+                    if not refill_file(got, bytes, off, host, path_n, is_shared, sync)
                         release_fresh(got, bytes)
                         return EFAULT
                     got as i64
                 AnonPlace.Kept(got) =>
-                    if not refill_file(got, bytes, off, host, path_n, is_shared)
+                    if not refill_file(got, bytes, off, host, path_n, is_shared, sync)
                         return EFAULT
                     got as i64
 
 fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64
-    let _prot: u64 = prot
-    if _prot == U64_MAX and fd == U64_MAX and off == U64_MAX and len == 0
-        return EINVAL
     let bytes: u64 = match anon_bytes(len)
         Some(n) => n
         None => return EINVAL
     let fixed: bool = (flags & MAP_FIXED) != 0
     if (flags & MAP_ANONYMOUS) != 0
         return mmap_anon(addr, len, bytes, fixed)
-    mmap_file(addr, len, bytes, flags, fd, off, fixed)
+    mmap_file(addr, len, bytes, prot, flags, fd, off, fixed)
 
 fn resident(addr: u64) -> bool
     if addr >= USER_LO and addr < g_break.current
@@ -1297,37 +1329,33 @@ fn resident(addr: u64) -> bool
 fn close_native(fd: i64)
     let _closed: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
 
+# Write a cached page back through the host descriptor its mapping holds,
+# leaving that descriptor's offset where it was. A line that keeps its
+# bytes writes nothing.
 fn write_cache(line: i64) -> bool
-    var path: [128]u8 = [0; 128]
-    let n: i64 = match g_cache.path_of(line, @path)
-        Some(k) => k
+    let host: i64 = match g_cache.sync_of(line)
+        LineSync.WriteTo(h) => h
+        LineSync.Keep => return true
+    let gpa_i: i64 = match fits_i64(g_cache.gpa_of(line))
+        Some(v) => v
         None => return false
-    let gpa: u64 = g_cache.gpa_of(line)
-    let file_off: u64 = g_cache.off_of(line)
-    if gpa == 0
-        return false
-    let fd: i64 = hypercall(NATIVE_OPEN, @path[0] as i64, n, O_WRONLY, 0)
-    if fd < 0
-        return false
-    let off_i: i64 = match fits_i64(file_off)
+    let off_i: i64 = match fits_i64(g_cache.off_of(line))
         Some(v) => v
-        None =>
-            close_native(fd)
-            return false
-    if hypercall(NATIVE_LSEEK, fd, off_i, SEEK_SET, 0) < 0
-        close_native(fd)
+        None => return false
+    if gpa_i == 0
         return false
-    let gpa_i: i64 = match fits_i64(gpa)
-        Some(v) => v
-        None =>
-            close_native(fd)
-            return false
-    let wrote: i64 = hypercall(NATIVE_WRITE, fd, gpa_i, PAGE as i64, 0)
-    let closed: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
-    wrote == (PAGE as i64) and closed >= 0
+    let was: i64 = hypercall(NATIVE_LSEEK, host, 0, SEEK_CUR, 0)
+    if was < 0
+        return false
+    if hypercall(NATIVE_LSEEK, host, off_i, SEEK_SET, 0) < 0
+        return false
+    let wrote: i64 = hypercall(NATIVE_WRITE, host, gpa_i, PAGE as i64, 0)
+    let back: i64 = hypercall(NATIVE_LSEEK, host, was, SEEK_SET, 0)
+    wrote == (PAGE as i64) and back >= 0
 
-# Write shared pages back. A private page, and a page with no cache line,
-# stays as it is. Both sync modes write. A length of zero is success.
+# Write shared writable pages back. Any other page, and a page with no
+# cache line, stays as it is. Both sync modes write. A length of zero is
+# success.
 fn linux_msync(addr: u64, len: u64, flags: u64) -> i64
     let _flags: u64 = flags
     if len == 0
@@ -1347,9 +1375,8 @@ fn linux_msync(addr: u64, len: u64, flags: u64) -> i64
         match g_cache.find_va(va)
             None => pass
             Some(line) =>
-                if g_cache.is_shared(line)
-                    if not write_cache(line)
-                        return EFAULT
+                if not write_cache(line)
+                    return EFAULT
         if va > U64_MAX - PAGE
             return EINVAL
         va += PAGE
@@ -1358,7 +1385,7 @@ fn linux_msync(addr: u64, len: u64, flags: u64) -> i64
 fn linux_munmap(addr: u64, len: u64) -> i64
     match g_anon.release(addr, len)
         Ok(_) =>
-            g_cache.forget(addr, len)
+            forget_lines(addr, len)
             0
         Err(e) =>
             match e
@@ -1819,6 +1846,12 @@ fn linux_uname(va: u64) -> i64
 
 fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64
     let slot: i64 = fd_slot(fd)
+    match g_fds.kind_of(slot)
+        FdKind.Empty => return EBADF
+        FdKind.Stdio | FdKind.Socket | FdKind.ProcFile | FdKind.ProcDir | FdKind.Host | FdKind.Pipe => pass
+    if request == FIOCLEX or request == FIONCLEX
+        g_fds.set_cloexec(slot, request == FIOCLEX)
+        return 0
     match g_fds.kind_of(slot)
         FdKind.Empty => EBADF
         FdKind.Stdio =>
