@@ -6,18 +6,20 @@
 # writes rzsh's output and the line discipline's echo, and exceptions.ritz
 # redraws it as the panic screen.
 #
-# The text is a TextGrid (textgrid.ritz) over a static cell array; the
-# glyphs are font8x16.ritz's, doubled on modes wider than 2000 px, and the
-# inks are ritzlib.term_palette's, the colours Prism's terminals draw in.
+# The text is a TextGrid (textgrid.ritz) over cells the caller stores
+# (fbcon_store) before the console starts: the kernel allocates them at
+# boot, a host test passes arrays of its own. The glyphs are
+# font8x16.ritz's, doubled on modes wider than 2000 px, and the inks are
+# ritzlib.term_palette's, the colours Prism's terminals draw in.
 # Drawing never reads the framebuffer: g_fbcon_shown holds the cell each
 # screen cell shows, so a flush redraws only the cells that changed, and a
 # scroll costs a redraw of the cells that differ from the row below them
 # (blank against blank costs nothing). fb_init maps the framebuffer write-combining
 # (vmm_map_mmio_wc), so those writes go out in bursts.
 #
-# The panic path (fbcon_panic_begin) needs no heap and no interrupts:
-# everything here is static, the framebuffer address is copied in at
-# fbcon_init, and the lock it takes is broken first (the CPU that faulted
+# The panic path (fbcon_panic_begin) needs no heap and no interrupts: the
+# cells were stored before the console started, the framebuffer address is
+# copied in at fbcon_init, and the lock it takes is broken first (the CPU that faulted
 # may hold it). A fault while drawing the panic screen turns the console
 # off, so the nested panic reports on COM1 only.
 #
@@ -29,15 +31,17 @@
 # off COM1.
 
 import io { interrupts_enabled, disable_interrupts, enable_interrupts, cpu_pause }
+import ritzlib.span { Span }
 import ritzlib.strview { StrView }
 import ritzlib.term_palette { TERM_ANSI_16, TERM_FOREGROUND, TERM_BACKGROUND }
 import boot_abi.handoff { FB_FORMAT_RGBX, FB_FORMAT_BGRX }
 import drivers.display.font8x16 { FONT_W, FONT_H, glyph_row }
 import drivers.display.textgrid { TextGrid, GridCell, GridGeometry, DirtyRows, Ink, grid_geometry }
 
-# Cells the static grid holds: a 1920x1200 mode at x1 is 240x75 = 18000,
-# a 3840x2400 one at x2 the same; 32768 leaves room for 2000-px-wide modes
-# at x1. A bigger mode loses its bottom rows (grid_geometry).
+# Cells the kernel stores for the grid: a 1920x1200 mode at x1 is
+# 240x75 = 18000, a 3840x2400 one at x2 the same; 32768 leaves room for
+# 2000-px-wide modes at x1. A bigger mode loses its bottom rows
+# (grid_geometry).
 pub const FBCON_MAX_CELLS: u32 = 32768
 
 # g_fbcon_shown's "unknown": no cell holds code point 0 (the grid draws
@@ -69,8 +73,9 @@ var g_fbcon_format: u8 = 0
 
 var g_fbcon_geom: GridGeometry
 var g_fbcon_grid: TextGrid
-var g_fbcon_cells: [32768]GridCell
-var g_fbcon_shown: [32768]GridCell
+# fbcon_store's cells: the grid's, and the cell each screen cell shows.
+var g_fbcon_cells: [GridCell]
+var g_fbcon_shown: [GridCell]
 
 # The palette in the framebuffer's pixel format: the 16 ANSI colours, then
 # the default inks.
@@ -98,6 +103,14 @@ var g_fbcon_owner_len: i32 = 0
 var g_fbcon_epoch: u64 = 0
 var g_fbcon_lock: u32 = 0
 var g_fbcon_irqsave: bool = true
+
+# Keep the console's text in `cells`, and what the screen shows in `shown`,
+# from the next start or resize on; the grid holds as many cells as the
+# shorter does, up to FBCON_MAX_CELLS. Both must outlive the console.
+pub fn fbcon_store(cells: [GridCell], shown: [GridCell])
+    let n: i64 = if cells.len < shown.len then cells.len else shown.len
+    g_fbcon_cells = cells.to(n)
+    g_fbcon_shown = shown.to(n)
 
 # Whether fbcon_write turns interrupts off around its draw (the kernel: on).
 pub fn fbcon_irqsave(on: bool)
@@ -219,7 +232,7 @@ fn flush()
 fn reset_screen()
     fill_screen(g_fbcon_bg)
     let blank: GridCell = GridCell.blank(Ink.Default)
-    for i in 0..FBCON_MAX_CELLS as i64
+    for i in 0..g_fbcon_shown.len
         g_fbcon_shown[i] = blank
     g_fbcon_cursor_shown = false
     g_fbcon_grid.reset()
@@ -227,7 +240,7 @@ fn reset_screen()
 # Empty the grid and mark every cell unknown: the screen shows something
 # that is not the console's.
 fn forget_screen()
-    for i in 0..FBCON_MAX_CELLS as i64
+    for i in 0..g_fbcon_shown.len
         g_fbcon_shown[i] = SHOWN_UNKNOWN
     g_fbcon_cursor_shown = false
     g_fbcon_grid.reset()
@@ -235,7 +248,8 @@ fn forget_screen()
 # Start the console on a width x height framebuffer at kernel virtual
 # address `base`, `pitch` bytes a line, 32 bits a pixel in FB_FORMAT_*
 # `format`. Clears the screen. Returns false (no console) for a mode it
-# can't draw: not 32 bpp, an unknown format, or smaller than one cell.
+# can't draw: not 32 bpp, an unknown format, smaller than one cell, or no
+# cells stored to hold one row.
 pub fn fbcon_init(base: u64, width: u32, height: u32, pitch: u32, bpp: u8, format: u8) -> bool
     if not start(base, width, height, pitch, bpp, format)
         return false
@@ -254,15 +268,46 @@ pub fn fbcon_init_quiet(base: u64, width: u32, height: u32, pitch: u32, bpp: u8,
     forget_screen()
     true
 
-# The console's state for a mode it can draw, or false for one it can't.
+# The frame under a started console changed mode: the console takes the
+# new one, with an empty grid. The owner stack is kept, and the screen is
+# cleared only when no process owns the frame and the console draws on it.
+# Returns false, the console stopped, for a mode fbcon_init would refuse;
+# does nothing (false) when no console was started.
+pub fn fbcon_resize(base: u64, width: u32, height: u32, pitch: u32, bpp: u8, format: u8) -> bool
+    if g_fbcon_base == 0
+        return false
+    let was_on: bool = lock_irqsave()
+    let taken: bool = set_mode(base, width, height, pitch, bpp, format)
+    if not taken
+        g_fbcon_owner_len = 0
+    else if g_fbcon_owner_len == 0 and draws_text()
+        reset_screen()
+        flush()
+    else
+        forget_screen()
+    unlock_irqrestore(was_on)
+    taken
+
+# A fresh console's state for a mode it can draw, or false for one it can't.
 fn start(base: u64, width: u32, height: u32, pitch: u32, bpp: u8, format: u8) -> bool
+    if not set_mode(base, width, height, pitch, bpp, format)
+        return false
+    g_fbcon_panic = false
+    g_fbcon_owner_len = 0
+    true
+
+# Take the mode for drawing, or stop drawing (false) when it can't be drawn.
+fn set_mode(base: u64, width: u32, height: u32, pitch: u32, bpp: u8, format: u8) -> bool
     g_fbcon_base = 0
     if base == 0 or bpp != 32 or pitch < width * 4
         return false
     if format != FB_FORMAT_RGBX and format != FB_FORMAT_BGRX
         return false
-    let geom: GridGeometry = grid_geometry(width, height, FONT_W, FONT_H, FBCON_MAX_CELLS)
-    if geom.cols == 0
+    var max_cells: u32 = FBCON_MAX_CELLS
+    if g_fbcon_cells.len < max_cells as i64
+        max_cells = g_fbcon_cells.len as u32
+    let geom: GridGeometry = grid_geometry(width, height, FONT_W, FONT_H, max_cells)
+    if geom.cols == 0 or geom.rows == 0
         return false
     g_fbcon_geom = geom
     g_fbcon_width = width
@@ -270,9 +315,7 @@ fn start(base: u64, width: u32, height: u32, pitch: u32, bpp: u8, format: u8) ->
     g_fbcon_pitch = pitch
     g_fbcon_format = format
     load_palette(format, TERM_FOREGROUND, TERM_BACKGROUND)
-    g_fbcon_panic = false
-    g_fbcon_owner_len = 0
-    g_fbcon_grid = TextGrid.new(@g_fbcon_cells, geom.cols, geom.rows)
+    g_fbcon_grid = TextGrid.new(g_fbcon_cells, geom.cols, geom.rows)
     g_fbcon_base = base
     true
 

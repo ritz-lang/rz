@@ -10,6 +10,9 @@ import drivers.virtio.input {
     virtio_input_discard, virtio_input_pending, virtio_input_has_keyboard, virtio_input_axis,
     ring_count
 }
+import ritzlib.option { Option }
+import drivers.display.mod { EV_DISPLAY, display_notice_take, display_notice_pending }
+import drivers.virtio.gpu { virtio_gpu_follow, virtio_gpu_change_waiting }
 import cap.table { cap_process_has }
 import cap.types { CAP_TYPE_INPUT, CAP_RIGHT_READ }
 import mm.uptr { uptr_check_write }
@@ -39,6 +42,10 @@ import tty.console { tty_console_attached }
 # its SYN_REPORT record; input_axis gives a tablet's axis range, to scale a
 # position to the screen.
 #
+# The display is a source too: when it changes mode, the reader (the
+# display server) gets an EV_DISPLAY width record and height record ahead
+# of any device's, the change followed first (virtio_gpu_follow).
+#
 # The syscalls need CAP_TYPE_INPUT with READ: keys are the display server's
 # to read and route, not every process's. The serial console's `tty_attach`
 # path is separate - it carries text to the session over fd 0, not device
@@ -50,15 +57,25 @@ const MAX_AXIS_CODE: u64 = 0xFFFF
 # sys_input_poll: Poll for pending input events
 # Returns: number of events pending in the queue
 fn sys_input_poll_impl() -> i64
+    virtio_gpu_follow()
+    let display: i64 = if display_notice_pending() then 1 else 0
     if not tty_console_attached()
         virtio_input_discard()
         pointer_discard()
-        return 0
-    var pending: i64 = pointer_count()
+        return display
+    var pending: i64 = pointer_count() + display
     if virtio_input_available()
         virtio_input_poll()
         pending += ring_count() as i64
     pending
+
+# The display's next change record, after following a change the device
+# raised.
+fn next_display_record() -> Option<VirtioInputEvent>
+    virtio_gpu_follow()
+    match display_notice_take()
+        Some(r) => Some(VirtioInputEvent { event_type: EV_DISPLAY, code: r.code, value: r.value })
+        None => None
 
 # sys_input_read: Read next input event
 # Args: event_ptr = pointer to 8-byte VirtioInputEvent structure
@@ -67,6 +84,12 @@ fn sys_input_poll_impl() -> i64
 fn sys_input_read_impl(event_ptr: *VirtioInputEvent) -> i64
     if event_ptr == 0 as *VirtioInputEvent
         return Errno.Fault as i64
+
+    match next_display_record()
+        Some(record) =>
+            *event_ptr = record
+            return 0
+        None => pass
 
     if not tty_console_attached()
         virtio_input_discard()
@@ -110,10 +133,13 @@ fn pointer_event(event: @&VirtioInputEvent) -> bool
         None => false
 
 # Whether the input devices have a record for the next read: what a wait
-# under WAIT_INPUT sees (proc/waitset.ritz declares it extern). The virtio
-# devices' and the USB mouse's records, and the console keyboard's queued
-# edges when no virtio keyboard replaces it. Reads only.
+# under WAIT_INPUT sees (proc/waitset.ritz declares it extern). A display
+# change to follow or to read, the virtio devices' and the USB mouse's
+# records, and the console keyboard's queued edges when no virtio keyboard
+# replaces it. Reads only.
 pub fn input_records_pending() -> bool
+    if virtio_gpu_change_waiting() or display_notice_pending()
+        return true
     let pointer: bool = pointer_count() > 0
     if virtio_input_has_keyboard()
         return virtio_input_pending() or pointer

@@ -1109,7 +1109,7 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         'PRISM_STAGES=serial bash projects/indium/tools/test_prism_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        'PRISM_STAGES="ps2 split" bash projects/indium/tools/test_prism_boot.sh',
+        'PRISM_STAGES="ps2 split resize" bash projects/indium/tools/test_prism_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         'PRISM_STAGES="virtio-gpu doom prismd" bash projects/indium/tools/test_prism_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/vidz" SKIP_BUILD=1 '

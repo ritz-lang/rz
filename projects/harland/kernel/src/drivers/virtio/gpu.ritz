@@ -18,6 +18,15 @@
 # collects the pair on a later tick. Bring-up runs before the tick looks at
 # the device, and polls each command to completion.
 #
+# The device raises a display event when the host's window changes size.
+# The tick only notes it: following it allocates and maps a frame, which an
+# interrupt must not. The display owner's input read follows it
+# (virtio_gpu_follow): GET_DISPLAY_INFO, a resource of the new mode on the
+# same frame when its rows fit, or on a new one, SET_SCANOUT, the old
+# resource unreferenced, and the display told (display_change). Meanwhile
+# the tick stands aside: the device is held under g_gpu_lock by whichever
+# of the two runs.
+#
 # Every control command bring-up sends goes out through post_chain: one
 # CtrlWindow.chain on the control queue. SUBMIT_3D and the blob map and
 # unmap are that same chain, posted by CtrlWindow in gpu_chain.ritz.
@@ -28,14 +37,18 @@ import klog { klog, klog_dec, klog_hex }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.strview { StrView }
-import mm.pmm { pmm_alloc_contig, PAGE_SIZE }
+import ritzlib.option { Option }
+import mm.pmm { pmm_alloc_contig, pmm_free_page, PAGE_SIZE }
 import mm.vmm { phys_to_virt }
 import drivers.pci { PciDevice, pci_find_virtio, pci_disable_intx, VIRTIO_DEVICE_GPU }
-import drivers.display.mod { display_init, display_console_start }
+import drivers.display.mod {
+    FrameRun, display_init, display_console_start, display_can_retire, display_change,
+}
 import drivers.display.boot_fb { PIXEL_FORMAT_BGRX }
 import arch.x86_64.apic { lapic_is_bsp }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import proc.sched { SCHED_HZ }
+import sync.spin { SpinLock, SpinGuard, spin_trylock, spin_unlock }
 import drivers.virtio.common {
     VirtioDevice, VIO_TRANSPORT_MMIO, vio_init_device, vio_device_features, vio_set_features,
     vio_features_ok, vio_setup_queue, vio_device_ready, vio_read_config32, vio_write_config32,
@@ -56,9 +69,11 @@ import virtio_abi.gpu {
     GET_CAPSET_INFO_BYTES, read_display_mode, write_get_capset_info,
 }
 
-# The one resource the driver creates (0 is "no resource"), and the
-# scanout it is shown on.
+# The two resources the driver alternates between (0 is "no resource"):
+# a display change creates the next while the last is on the scanout. And
+# the scanout they are shown on.
 const FRAME_RESOURCE: u32 = 1
+const FRAME_RESOURCE_NEXT: u32 = 2
 const FRAME_SCANOUT: u32 = 0
 
 # The tick shows the frame at most FLUSH_HZ times a second.
@@ -91,6 +106,7 @@ pub enum GpuInitError
     NoDisplay               # scanout 0 is off, empty or larger than gpu_frame's MAX_EDGE
     NotReady                # the device set DEVICE_NEEDS_RESET at DRIVER_OK
     DisplayRefused          # display_init could not map the frame
+    FramesHeld              # a larger frame, while every old one is still held
 
 impl GpuInitError
     # The reason, for the boot log.
@@ -106,6 +122,7 @@ impl GpuInitError
             NoDisplay => "scanout 0 has no usable mode"
             NotReady => "the device needs a reset"
             DisplayRefused => "the frame could not be mapped"
+            FramesHeld => "old frames are still mapped"
 
 # The device, once bring-up has finished. Written only by bring-up, before
 # `ready`; read by the BSP tick after. Module state because the timer
@@ -118,6 +135,8 @@ struct GpuState
     dma_phys: u64           # the command page
     dma: Span<u8>           # the same page, through the physmap
     frame_phys: u64
+    frame_pages: u64        # the run at frame_phys; a smaller mode keeps it
+    resource: u32           # the resource on the scanout
     layout: FrameLayout
     pacer: FlushPacer
     pair_heads: u32         # descriptor chains of the pair in flight not yet collected
@@ -125,6 +144,16 @@ struct GpuState
     ready: bool
 
 var g_gpu: GpuState
+
+# Held by the tick or by virtio_gpu_follow while it drives the device. No
+# IRQ save: the tick on the CPU of a follow in progress finds it held and
+# skips.
+var g_gpu_lock: SpinLock = SpinLock {
+    next: 0, serving: 0, irqsave: false, _pad: [0, 0, 0, 0, 0, 0, 0]
+}
+
+# 1 from the tick that took a display event until a follow takes it.
+var g_change_waiting: u32 = 0
 
 # kernel_main's virtio-gpu step, after PCI enumeration: bring the device up
 # and make its scanout the display. No device is a normal boot.
@@ -168,12 +197,111 @@ pub fn virtio_gpu_boot()
 pub fn virtio_gpu_tick()
     if not g_gpu.ready or not lapic_is_bsp()
         return
+    let guard: SpinGuard = match spin_trylock(@g_gpu_lock)
+        Some(g) => g
+        None => return
     match g_gpu.pacer.tick()
         Idle => pass
         Reap => reap_pair()
         Send =>
             note_events(take_events())
             send_pair()
+    spin_unlock(@g_gpu_lock, guard)
+
+# True when the device raised a display change no follow has taken yet:
+# the display owner's input read has work.
+pub fn virtio_gpu_change_waiting() -> bool
+    atomic_load(@g_change_waiting) != 0
+
+# The display owner's input read: when the device raised a display change,
+# put a frame of scanout 0's new mode on it and tell the display. Runs in
+# the reading process. When the tick holds the device, the change waits
+# for the next read.
+pub fn virtio_gpu_follow()
+    if not g_gpu.ready or not virtio_gpu_change_waiting()
+        return
+    let guard: SpinGuard = match spin_trylock(@g_gpu_lock)
+        Some(g) => g
+        None => return
+    atomic_store(@g_change_waiting, 0)
+    finish_pair()
+    match rescan()
+        Ok(_) => pass
+        Err(e) =>
+            klog("[virtio-gpu] display change not followed: ")
+            klog(e.describe())
+            match e
+                Timeout(c) => log_command(c)
+                Refused(c) => log_command(c)
+                _ => pass
+            klog("\n")
+    spin_unlock(@g_gpu_lock, guard)
+
+# Wait out the tick's pair in flight: the control queue is the follow's.
+fn finish_pair()
+    let deadline: u64 = deadline_after_us(COMMAND_TIMEOUT_US)
+    while g_gpu.pair_heads > 0 and not deadline_passed(deadline)
+        if reclaim_one()
+            g_gpu.pair_heads -= 1
+    g_gpu.pacer.done()
+
+# Scanout 0's mode now, and a frame for it on the scanout when it changed:
+# the same run of pages when its rows fit, else a new run, the old one
+# handed to the display to hold. The old resource is unreferenced once the
+# new one is shown.
+fn rescan() -> Result<(), GpuInitError>
+    let layout: FrameLayout = ask_layout()?
+    if layout.width == g_gpu.layout.width and layout.height == g_gpu.layout.height
+        return Ok(())
+    let old: FrameRun = FrameRun { phys: g_gpu.frame_phys, pages: g_gpu.frame_pages }
+    let grows: bool = not layout.fits_in(old.pages)
+    var frame: FrameRun = old
+    var retired: Option<FrameRun> = None
+    if grows
+        if not display_can_retire()
+            return Err(GpuInitError.FramesHeld)
+        let phys: u64 = pmm_alloc_contig(layout.pages)
+        if phys == 0
+            return Err(GpuInitError.NoMemory)
+        frame = FrameRun { phys: phys, pages: layout.pages }
+        retired = Some(old)
+    var resource: u32 = FRAME_RESOURCE
+    if g_gpu.resource == FRAME_RESOURCE
+        resource = FRAME_RESOURCE_NEXT
+    match show_frame(resource, frame.phys, layout)
+        Ok(_) => pass
+        Err(e) =>
+            # The device may hold the run as the new resource's backing.
+            unref(resource)
+            if grows
+                free_run(frame)
+            return Err(e)
+    let shown: u32 = g_gpu.resource
+    g_gpu.resource = resource
+    g_gpu.frame_phys = frame.phys
+    g_gpu.frame_pages = frame.pages
+    g_gpu.layout = layout
+    let mapped: bool = display_change(frame, layout.width, layout.height, layout.pitch, retired)
+    unref(shown)
+    if not mapped
+        return Err(GpuInitError.DisplayRefused)
+    klog("[virtio-gpu] scanout 0: ")
+    klog_dec(layout.width as i64)
+    klog("x")
+    klog_dec(layout.height as i64)
+    klog("\n")
+    Ok(())
+
+# Let the device drop `resource`. A refusal leaves it a stale resource the
+# driver never names again: logged, not fatal.
+fn unref(resource: u32)
+    match call(GpuRequest.ResourceUnref(resource), GpuResponse.OkNodata)
+        Ok(_) => pass
+        Err(_) => klog("[virtio-gpu] the device kept a resource it was told to drop\n")
+
+fn free_run(run: FrameRun)
+    for i in 0..run.pages
+        pmm_free_page(run.phys + i * PAGE_SIZE)
 
 # The events the device raised since the last call, acknowledged through
 # events_clear so it can raise them again (virtio 1.2 §5.7.4).
@@ -184,11 +312,10 @@ fn take_events() -> GpuEvents
         vio_write_config32(g_gpu.dev, VIRTIO_GPU_CONFIG_EVENTS_CLEAR, raised.word())
     raised
 
-# A display change is logged and the frame keeps its size: the rescan and
-# re-scanout at the new mode is AGAST #5959.
+# A display change waits for the display owner's next input read.
 fn note_events(events: GpuEvents)
     if events.display()
-        klog("[virtio-gpu] display changed; the frame keeps its size\n")
+        atomic_store(@g_change_waiting, 1)
 
 fn log_command(c: GpuCommand)
     klog(": command 0x")
@@ -269,13 +396,7 @@ fn virtio_gpu_init() -> Result<(), GpuInitError>
 # Scanout 0's mode, a zeroed frame for it attached to a new resource, the
 # resource on the scanout, and the frame as the display.
 fn show_scanout() -> Result<(), GpuInitError>
-    call(GpuRequest.GetDisplayInfo, GpuResponse.OkDisplayInfo)?
-    let mode = match read_display_mode(response(SLOT_BRINGUP), FRAME_SCANOUT as i64)
-        Some(m) => m
-        None => return Err(GpuInitError.Refused(GpuCommand.GetDisplayInfo))
-    let layout: FrameLayout = match frame_layout(mode)
-        Some(l) => l
-        None => return Err(GpuInitError.NoDisplay)
+    let layout: FrameLayout = ask_layout()?
     let frame_phys: u64 = pmm_alloc_contig(layout.pages)
     if frame_phys == 0
         return Err(GpuInitError.NoMemory)
@@ -283,9 +404,32 @@ fn show_scanout() -> Result<(), GpuInitError>
     # unwritten beside the display's write-combining one, and the console
     # clears the frame through that one when it starts on it.
     g_gpu.frame_phys = frame_phys
+    g_gpu.frame_pages = layout.pages
+    g_gpu.resource = FRAME_RESOURCE
     g_gpu.layout = layout
+    show_frame(FRAME_RESOURCE, frame_phys, layout)?
+    let shown: i32 = display_init(
+        frame_phys, layout.width, layout.height, layout.pitch, FRAME_BPP, PIXEL_FORMAT_BGRX)
+    if shown != 0
+        return Err(GpuInitError.DisplayRefused)
+    display_console_start()
+    Ok(())
+
+# Scanout 0's mode, as the frame it needs.
+fn ask_layout() -> Result<FrameLayout, GpuInitError>
+    call(GpuRequest.GetDisplayInfo, GpuResponse.OkDisplayInfo)?
+    let mode = match read_display_mode(response(SLOT_BRINGUP), FRAME_SCANOUT as i64)
+        Some(m) => m
+        None => return Err(GpuInitError.Refused(GpuCommand.GetDisplayInfo))
+    match frame_layout(mode)
+        Some(l) => Ok(l)
+        None => Err(GpuInitError.NoDisplay)
+
+# `resource`, a B8G8R8X8 image of `layout` backed by the frame at
+# `frame_phys`, on scanout 0.
+fn show_frame(resource: u32, frame_phys: u64, layout: FrameLayout) -> Result<(), GpuInitError>
     call(GpuRequest.ResourceCreate2d {
-        resource: FRAME_RESOURCE,
+        resource: resource,
         format: GpuFormat.B8G8R8X8 as u32,
         width: layout.width,
         height: layout.height,
@@ -296,16 +440,13 @@ fn show_scanout() -> Result<(), GpuInitError>
     let entries: MemEntries = match MemEntries.write(@run_bytes, @runs)
         Some(e) => e
         None => return Err(GpuInitError.Refused(GpuCommand.ResourceAttachBacking))
-    let attach = GpuRequest.AttachBacking { resource: FRAME_RESOURCE, entries: entries }
+    let attach = GpuRequest.AttachBacking { resource: resource, entries: entries }
     call(attach, GpuResponse.OkNodata)?
     call(GpuRequest.SetScanout {
-        rect: whole_frame(), scanout: FRAME_SCANOUT, resource: FRAME_RESOURCE,
+        rect: GpuRect.new(0, 0, layout.width, layout.height),
+        scanout: FRAME_SCANOUT,
+        resource: resource,
     }, GpuResponse.OkNodata)?
-    let shown: i32 = display_init(
-        frame_phys, layout.width, layout.height, layout.pitch, FRAME_BPP, PIXEL_FORMAT_BGRX)
-    if shown != 0
-        return Err(GpuInitError.DisplayRefused)
-    display_console_start()
     Ok(())
 
 # Bits per pixel of B8G8R8X8.
@@ -339,9 +480,9 @@ fn send_pair()
     if g_gpu.ctrl.free_count < PAIR_DESCRIPTORS
         return
     let transfer = GpuRequest.TransferToHost2d {
-        rect: whole_frame(), offset: 0, resource: FRAME_RESOURCE,
+        rect: whole_frame(), offset: 0, resource: g_gpu.resource,
     }
-    let flush = GpuRequest.ResourceFlush { rect: whole_frame(), resource: FRAME_RESOURCE }
+    let flush = GpuRequest.ResourceFlush { rect: whole_frame(), resource: g_gpu.resource }
     if not post(SLOT_TRANSFER, @transfer)
         return
     if not post(SLOT_FLUSH, @flush)
