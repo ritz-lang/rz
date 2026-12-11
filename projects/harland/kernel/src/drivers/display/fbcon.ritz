@@ -89,6 +89,9 @@ var g_fbcon_cursor_col: u32 = 0
 var g_fbcon_cursor_shown: bool = false
 
 var g_fbcon_panic: bool = false
+# Started by fbcon_init_quiet: the screen is the loader's splash, and text
+# reaches only the grid until a panic.
+var g_fbcon_quiet: bool = false
 # The processes that have mapped the frame, oldest first: the last one
 # owns the pixels, and the kernel draws only while this is empty. Read and
 # written under g_fbcon_lock.
@@ -214,11 +217,38 @@ fn reset_screen()
     g_fbcon_cursor_shown = false
     grid_clear(@g_fbcon_grid)
 
+# Empty the grid and mark every cell unknown: the screen shows something
+# that is not the console's.
+fn forget_screen()
+    for i in 0..FBCON_MAX_CELLS as i64
+        g_fbcon_shown[i] = SHOWN_UNKNOWN
+    g_fbcon_cursor_shown = false
+    grid_clear(@g_fbcon_grid)
+
 # Start the console on a width x height framebuffer at kernel virtual
 # address `base`, `pitch` bytes a line, 32 bits a pixel in FB_FORMAT_*
 # `format`. Clears the screen. Returns false (no console) for a mode it
 # can't draw: not 32 bpp, an unknown format, or smaller than one cell.
 pub fn fbcon_init(base: u64, width: u32, height: u32, pitch: u32, bpp: u8, format: u8) -> bool
+    if not start(base, width, height, pitch, bpp, format)
+        return false
+    g_fbcon_quiet = false
+    reset_screen()
+    flush()
+    true
+
+# fbcon_init for a `quiet` boot: the screen keeps what the loader painted.
+# Text is kept in the grid, drawn by nothing until a panic, which clears
+# the screen and draws as on any boot.
+pub fn fbcon_init_quiet(base: u64, width: u32, height: u32, pitch: u32, bpp: u8, format: u8) -> bool
+    if not start(base, width, height, pitch, bpp, format)
+        return false
+    g_fbcon_quiet = true
+    forget_screen()
+    true
+
+# The console's state for a mode it can draw, or false for one it can't.
+fn start(base: u64, width: u32, height: u32, pitch: u32, bpp: u8, format: u8) -> bool
     g_fbcon_base = 0
     if base == 0 or bpp != 32 or pitch < width * 4
         return false
@@ -238,9 +268,12 @@ pub fn fbcon_init(base: u64, width: u32, height: u32, pitch: u32, bpp: u8, forma
     g_fbcon_owner_len = 0
     grid_init(@g_fbcon_grid, @g_fbcon_cells[0], geom.cols, geom.rows)
     g_fbcon_base = base
-    reset_screen()
-    flush()
     true
+
+# Whether text reaches the screen: always, but on a quiet console only once
+# it has panicked.
+fn draws_text() -> bool
+    not g_fbcon_quiet or g_fbcon_panic
 
 # Stop drawing (the screen keeps what it shows).
 pub fn fbcon_stop()
@@ -319,7 +352,7 @@ pub fn fbcon_reclaim(pid: u64)
         return
     let was_on: bool = lock_irqsave()
     let removed: bool = owner_remove(pid)
-    if removed and g_fbcon_owner_len == 0
+    if removed and g_fbcon_owner_len == 0 and draws_text()
         repaint()
     unlock_irqrestore(was_on)
 
@@ -342,6 +375,9 @@ fn record(s: StrView)
 # are fbcon_write and the panic path, or a hosted test.
 pub fn fbcon_draw(s: StrView)
     if g_fbcon_base == 0
+        return
+    if not draws_text()
+        record(s)
         return
     var i: i64 = 0
     while i < s.len

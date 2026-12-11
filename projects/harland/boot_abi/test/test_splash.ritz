@@ -1,0 +1,280 @@
+# The boot splash's file check, placement and paint, on a frame in memory.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import boot_abi.gop { PIXEL_BLUE_GREEN_RED_RESERVED, PIXEL_RED_GREEN_BLUE_RESERVED }
+import boot_abi.splash {
+    SplashArt, SplashError, Placement, Frame, LinearFrame, SPLASH_FILES, SPLASH_LETTERBOX,
+    XRGB_HEADER_BYTES, SPLASH_MAX_EDGE, splash_art, splash_pixel, paint_splash, paint_test_pattern
+}
+
+const FRAME_W: u32 = 6
+const FRAME_H: u32 = 4
+const FRAME_STRIDE: u32 = 8     # pixels a row, wider than the frame as a GOP's can be
+const UNTOUCHED: u32 = 0xDEADBEEF
+
+# A width-by-height frame in memory, FRAME_STRIDE pixels a row.
+struct TestFrame
+    px: [32]u32
+
+impl Frame for TestFrame
+    fn put(self: @&TestFrame, x: u32, y: u32, pixel: u32)
+        self.px[(y * FRAME_STRIDE + x) as i64] = pixel
+
+impl TestFrame
+    fn at(self: @TestFrame, x: u32, y: u32) -> u32
+        self.px[(y * FRAME_STRIDE + x) as i64]
+
+# An .xrgb file: the header, then pixels numbered from 1 in row order.
+struct TestFile
+    bytes: [64]u8
+
+fn put_le(file: @&TestFile, at: i64, v: u32)
+    for i in 0..4
+        file.bytes[at + i] = ((v >> (8 * i as u32)) & 0xFF) as u8
+
+fn test_file(w: u32, h: u32) -> TestFile
+    var f: TestFile = TestFile { bytes: [0; 64] }
+    f.bytes[0] = 'X'
+    f.bytes[1] = 'R'
+    f.bytes[2] = 'G'
+    f.bytes[3] = 'B'
+    put_le(@&f, 4, w)
+    put_le(@&f, 8, h)
+    # Numbered past w * h too, so a read beyond the art shows.
+    var n: u32 = 0
+    while (XRGB_HEADER_BYTES as i64 + 4 * n as i64) + 4 <= 64
+        put_le(@&f, XRGB_HEADER_BYTES as i64 + 4 * n as i64, 0x00100000 + n + 1)
+        n += 1
+    f
+
+fn file_len(w: u32, h: u32) -> u64
+    XRGB_HEADER_BYTES + (w as u64) * (h as u64) * 4
+
+# The art in `f`, a well-formed w-by-h file. Fails the calling test otherwise.
+[[test_helper]]
+fn art_of(f: @TestFile, w: u32, h: u32) -> SplashArt
+    match splash_art(@f.bytes[0] as u64, file_len(w, h))
+        Ok(art) => art
+        Err(_) =>
+            assert false, "a well-formed file"
+            SplashArt { pixels: 0, width: 0, height: 0 }
+
+# Where `art` goes on a width-by-height screen it fits. Fails the calling test otherwise.
+[[test_helper]]
+fn placed(art: @SplashArt, width: u32, height: u32) -> Placement
+    match art.place(width, height)
+        Some(at) => at
+        None =>
+            assert false, "the art fits"
+            Placement { x: 0, y: 0 }
+
+[[test]]
+fn test_splash_art_reads_the_header() -> i32
+    let f: TestFile = test_file(2, 3)
+    match splash_art(@f.bytes[0] as u64, file_len(2, 3))
+        Ok(art) =>
+            assert art.width() == 2, "width"
+            assert art.height() == 3, "height"
+            assert art.pixel(1, 2) == 0x00100006, "the last pixel, row order"
+        Err(_) =>
+            assert false, "a well-formed 2x3 file"
+    0
+
+[[test]]
+fn test_splash_art_refuses_a_bad_magic() -> i32
+    var f: TestFile = test_file(2, 3)
+    f.bytes[0] = 'Y'
+    match splash_art(@f.bytes[0] as u64, file_len(2, 3))
+        Ok(_) =>
+            assert false, "YRGB is not a splash"
+        Err(e) =>
+            match e
+                SplashError.BadMagic => pass
+                SplashError.BadSize =>
+                    assert false, "the magic is checked first"
+                SplashError.WrongLength(_) =>
+                    assert false, "the magic is checked first"
+    0
+
+[[test]]
+fn test_splash_art_refuses_a_file_whose_length_is_not_its_pixels() -> i32
+    let f: TestFile = test_file(2, 3)
+    match splash_art(@f.bytes[0] as u64, file_len(2, 3) - 1)
+        Ok(_) =>
+            assert false, "a pixel short"
+        Err(e) =>
+            match e
+                SplashError.WrongLength(n) =>
+                    assert n == file_len(2, 3) - 1, "the length travels"
+                SplashError.BadMagic =>
+                    assert false, "the magic is good"
+                SplashError.BadSize =>
+                    assert false, "the edges are good"
+    match splash_art(@f.bytes[0] as u64, file_len(2, 3) + 1)
+        Ok(_) =>
+            assert false, "a byte past the pixels"
+        Err(e) =>
+            match e
+                SplashError.WrongLength(n) =>
+                    assert n == file_len(2, 3) + 1, "the length travels"
+                SplashError.BadMagic =>
+                    assert false, "the magic is good"
+                SplashError.BadSize =>
+                    assert false, "the edges are good"
+    match splash_art(@f.bytes[0] as u64, 4)
+        Ok(_) =>
+            assert false, "shorter than the header"
+        Err(e) =>
+            match e
+                SplashError.WrongLength(n) =>
+                    assert n == 4, "a truncated header"
+                SplashError.BadMagic =>
+                    assert false, "the header is not read past the length"
+                SplashError.BadSize =>
+                    assert false, "the header is not read past the length"
+    0
+
+[[test]]
+fn test_splash_art_reads_nothing_past_the_length() -> i32
+    var f: TestFile = test_file(2, 3)
+    f.bytes[0] = 'Y'
+    match splash_art(@f.bytes[0] as u64, 0)
+        Ok(_) =>
+            assert false, "an empty file"
+        Err(e) =>
+            match e
+                SplashError.WrongLength(n) =>
+                    assert n == 0, "refused on its length"
+                SplashError.BadMagic =>
+                    assert false, "the magic is past the length"
+                SplashError.BadSize =>
+                    assert false, "the edges are past the length"
+    0
+
+[[test]]
+fn test_splash_art_refuses_an_empty_or_huge_edge() -> i32
+    let empty: TestFile = test_file(0, 3)
+    match splash_art(@empty.bytes[0] as u64, file_len(0, 3))
+        Ok(_) =>
+            assert false, "a zero width"
+        Err(e) =>
+            match e
+                SplashError.BadSize => pass
+                SplashError.BadMagic =>
+                    assert false, "BadSize"
+                SplashError.WrongLength(_) =>
+                    assert false, "BadSize"
+    # An edge over the cap whose pixel count would wrap a u32 is refused by
+    # size, not by a product that overflowed into a plausible length.
+    let huge: TestFile = test_file(SPLASH_MAX_EDGE + 1, 1)
+    match splash_art(@huge.bytes[0] as u64, file_len(SPLASH_MAX_EDGE + 1, 1))
+        Ok(_) =>
+            assert false, "an edge over SPLASH_MAX_EDGE"
+        Err(e) =>
+            match e
+                SplashError.BadSize => pass
+                SplashError.BadMagic =>
+                    assert false, "BadSize"
+                SplashError.WrongLength(_) =>
+                    assert false, "BadSize"
+    0
+
+[[test]]
+fn test_place_centres_the_art() -> i32
+    let f: TestFile = test_file(2, 2)
+    let art: SplashArt = art_of(@f, 2, 2)
+    match art.place(FRAME_W, FRAME_H)
+        Some(at) =>
+            assert at.x == 2, "(6 - 2) / 2"
+            assert at.y == 1, "(4 - 2) / 2"
+        None =>
+            assert false, "2x2 fits 6x4"
+    # An odd margin leaves the extra pixel on the right and bottom.
+    match art.place(5, 3)
+        Some(at) =>
+            assert at.x == 1, "(5 - 2) / 2 rounds down"
+            assert at.y == 0, "(3 - 2) / 2 rounds down"
+        None =>
+            assert false, "2x2 fits 5x3"
+    0
+
+[[test]]
+fn test_place_refuses_art_wider_or_taller_than_the_screen() -> i32
+    let f: TestFile = test_file(3, 2)
+    let art: SplashArt = art_of(@f, 3, 2)
+    assert art.place(2, 4).is_none(), "too wide: a portrait screen"
+    assert art.place(6, 1).is_none(), "too tall"
+    assert art.place(3, 2).is_some(), "an exact fit"
+    0
+
+[[test]]
+fn test_splash_pixel_swaps_red_and_blue_for_rgbx() -> i32
+    let bgrx: u32 = splash_pixel(0x00112233, PIXEL_BLUE_GREEN_RED_RESERVED)
+    assert bgrx == 0x00112233, "BGRX is the art's order"
+    assert splash_pixel(0x00112233, PIXEL_RED_GREEN_BLUE_RESERVED) == 0x00332211, "RGBX has red low"
+    0
+
+[[test]]
+fn test_paint_splash_letterboxes_the_rest_of_the_screen() -> i32
+    let f: TestFile = test_file(2, 2)
+    let art: SplashArt = art_of(@f, 2, 2)
+    var frame: TestFrame = TestFrame { px: [UNTOUCHED; 32] }
+    let at: Placement = placed(@art, FRAME_W, FRAME_H)
+    paint_splash(@&frame, FRAME_W, FRAME_H, @art, at, PIXEL_BLUE_GREEN_RED_RESERVED)
+    assert frame.at(2, 1) == 0x00100001, "the art's first pixel at the placement"
+    assert frame.at(3, 1) == 0x00100002, "row order"
+    assert frame.at(2, 2) == 0x00100003, "second row"
+    assert frame.at(3, 2) == 0x00100004, "last pixel"
+    assert frame.at(0, 0) == SPLASH_LETTERBOX, "top band"
+    assert frame.at(1, 1) == SPLASH_LETTERBOX, "left of the art"
+    assert frame.at(4, 2) == SPLASH_LETTERBOX, "right of the art"
+    assert frame.at(2, 3) == SPLASH_LETTERBOX, "below the art"
+    assert frame.at(5, 3) == SPLASH_LETTERBOX, "bottom band, last pixel"
+    assert frame.at(FRAME_W, 0) == UNTOUCHED, "past the width, inside the stride"
+    0
+
+[[test]]
+fn test_paint_splash_packs_for_the_frame_format() -> i32
+    let f: TestFile = test_file(2, 2)
+    let art: SplashArt = art_of(@f, 2, 2)
+    var frame: TestFrame = TestFrame { px: [UNTOUCHED; 32] }
+    paint_splash(@&frame, 2, 2, @art, Placement { x: 0, y: 0 }, PIXEL_RED_GREEN_BLUE_RESERVED)
+    assert frame.at(0, 0) == 0x00010010, "0x00100001 with red and blue swapped"
+    0
+
+[[test]]
+fn test_splash_files_run_tallest_first() -> i32
+    for i in 1..SPLASH_FILES.len
+        assert SPLASH_FILES[i].height < SPLASH_FILES[i - 1].height, "the loader tries them in order"
+    assert SPLASH_FILES[0].height <= SPLASH_MAX_EDGE, "every height can be read"
+    0
+
+[[test]]
+fn test_splash_error_describes_each_refusal() -> i32
+    assert SplashError.BadMagic.describe().eq("is not an XRGB file"), "magic"
+    assert SplashError.BadSize.describe().eq("has an edge of 0 or over the cap"), "size"
+    assert SplashError.WrongLength(3).describe().eq("is not its header and pixels long"), "length"
+    0
+
+[[test]]
+fn test_linear_frame_writes_at_the_stride() -> i32
+    var px: [16]u32 = [0; 16]
+    var frame: LinearFrame = LinearFrame { base: @px[0] as u64, stride: 5 }
+    frame.put(2, 1, 0x00ABCDEF)
+    assert px[7] == 0x00ABCDEF, "row 1 starts at the stride"
+    assert px[2] == 0, "row 0 untouched"
+    0
+
+[[test]]
+fn test_paint_test_pattern_runs_red_across_and_blue_down() -> i32
+    var frame: TestFrame = TestFrame { px: [UNTOUCHED; 32] }
+    paint_test_pattern(@&frame, FRAME_W, FRAME_H, PIXEL_BLUE_GREEN_RED_RESERVED)
+    assert frame.at(0, 0) == 0x00008000, "black but for half green at the top left"
+    assert frame.at(FRAME_W - 1, 0) == 0x00D48000, "255 * 5 / 6 red at the right"
+    assert frame.at(0, FRAME_H - 1) == 0x000080BF, "255 * 3 / 4 blue at the bottom"
+    assert frame.at(FRAME_W, 0) == UNTOUCHED, "past the width, inside the stride"
+    var rgbx: TestFrame = TestFrame { px: [UNTOUCHED; 32] }
+    paint_test_pattern(@&rgbx, FRAME_W, FRAME_H, PIXEL_RED_GREEN_BLUE_RESERVED)
+    assert rgbx.at(FRAME_W - 1, 0) == 0x000080D4, "red low for RGBX"
+    0

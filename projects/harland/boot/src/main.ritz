@@ -35,6 +35,9 @@ import boot_abi.handoff {
 import boot_abi.efi_mem { handoff_mem_type }
 import boot_abi.elf64 { Elf64Ehdr, Elf64Phdr, Elf64Shdr, Elf64Sym, ELF_MAGIC, ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, PT_LOAD, SHT_SYMTAB }
 import boot_abi.gop { ModeInfo, choose_mode }
+import boot_abi.splash {
+    LinearFrame, SPLASH_FILES, SPLASH_FILE_MAX, splash_art, paint_splash, paint_test_pattern
+}
 import boot_abi.load_range { LoadRange, load_range_empty, LOAD_PAGE_SIZE }
 import boot_abi.file_read { ReadError, read_exactly }
 import ritzlib.option
@@ -387,10 +390,10 @@ fn efi_gop_set_mode(gop: *EfiGraphicsOutputProtocol, mode_number: u32) -> u64
 # ============================================================================
 # The loader's visible ladder
 #
-# The gradient init_graphics draws is the loader's last visible act on a machine
-# with no COM1 (the Acer): firmware's text console is the only channel until
-# the kernel's framebuffer console starts, so every stage and every fatal return
-# is mirrored to it. ConOut is firmware's and dies with ExitBootServices; that
+# The splash or gradient init_graphics draws is the loader's last visible act
+# on a machine with no COM1 (the Acer): firmware's text console is the only
+# channel until the kernel's framebuffer console starts, so every stage and
+# every fatal return is mirrored to it, unless a splash is up. ConOut is firmware's and dies with ExitBootServices; that
 # one success is paint_kernel_jump_marker's framebuffer square instead.
 # ============================================================================
 
@@ -411,6 +414,8 @@ fn stage(what: StrView)
     note("  [stage] ")
     note(what)
     note("\n")
+    if g_splash_shown
+        return
     conout_say("harland loader: ")
     conout_say(what)
     conout_say("\n")
@@ -538,11 +543,12 @@ fn note_udec(value: u64)
     boot_log_udec(value)
 
 # The loader's final rung, painted on the GOP framebuffer: a white 48x48 square
-# at (16,16), white in both pixel formats. Called after ExitBootServices (ConOut
-# is gone) and before load_page_tables (the loader's own tables, unlike
-# firmware's, do not map the framebuffer).
+# at (16,16), white in both pixel formats; not over a splash, which stays whole
+# for the kernel to keep. Called after ExitBootServices (ConOut is gone) and
+# before load_page_tables (the loader's own tables, unlike firmware's, do not
+# map the framebuffer).
 fn paint_kernel_jump_marker()
-    if fb_addr == 0
+    if fb_addr == 0 or g_splash_shown
         return
     let fb: *u32 = fb_addr as *u32
     let stride: u64 = (fb_pitch / 4) as u64
@@ -966,36 +972,88 @@ fn init_graphics() -> Result<(), GraphicsError>
     fb_bpp = 32
     fb_format = chosen_info.pixel_format
 
-    # Quick visual test: fill framebuffer with a color
-    # This happens before ExitBootServices, so we can access it directly
-    note("    Drawing test pattern...\n")
-    let fb: *u32 = fb_addr as *u32
-    let stride: u64 = chosen_info.pixels_per_scan_line as u64
-    var y: u32 = 0
-    while y < fb_height
-        var x: u32 = 0
-        while x < fb_width
-            # Simple gradient: blue in top-left, red in bottom-right
-            let r: u32 = (x * 255) / fb_width
-            let b: u32 = (y * 255) / fb_height
-            let g: u32 = 128
-            var pixel: u32 = 0
-
-            # Pack pixel based on format
-            if fb_format == EFI_PIXEL_RGBX_8BIT
-                # RGBX: R in low byte
-                pixel = r | (g << 8) | (b << 16)
-            else
-                # BGRX: B in low byte (default for most UEFI)
-                pixel = b | (g << 8) | (r << 16)
-
-            let offset: u64 = (y as u64) * stride + (x as u64)
-            *(fb + offset) = pixel
-            x = x + 1
-        y = y + 1
+    if paint_splash_from_volume()
+        g_splash_shown = true
+    else
+        note("    Drawing test pattern...\n")
+        var frame: LinearFrame = gop_frame()
+        paint_test_pattern(@&frame, fb_width, fb_height, fb_format)
 
     note("    Graphics initialized!\n")
     Ok(())
+
+# ============================================================================
+# The boot splash
+#
+# The splash replaces the gradient when the boot volume carries one
+# (boot_abi/src/splash.ritz has the files and the format). From then on the
+# screen is the splash's: the ladder stays on COM1 and the boot log, and only a
+# fatal is written over it.
+# ============================================================================
+
+var g_splash_shown: bool = false
+
+# The GOP framebuffer as boot_abi.splash paints it.
+fn gop_frame() -> LinearFrame
+    LinearFrame { base: fb_addr, stride: (fb_pitch / 4) as u64 }
+
+# Paint the tallest splash on the boot volume that fits the screen. False,
+# leaving the screen alone, when the volume has none that fits or the one
+# that should is not a splash.
+fn paint_splash_from_volume() -> bool
+    let own: u64 = boot_volume()
+    if own == 0
+        return false
+    let fs: *EfiSimpleFileSystem = own as *EfiSimpleFileSystem
+    var root_file: u64 = 0
+    if (fs.open_volume as EfiFn2)(own, @root_file as u64) != EFI_SUCCESS
+        return false
+    var painted: bool = false
+    for file in SPLASH_FILES
+        if not painted and file.height <= fb_height
+            painted = paint_splash_file(root_file, file.path)
+    let root: *EfiFile = root_file as *EfiFile
+    (root.close as EfiFn1)(root_file)
+    if not painted
+        note("    No splash on the boot volume fits the screen\n")
+    painted
+
+# Read `path` from the open root directory and paint it; false when it is
+# missing, unreadable, not a splash or wider than the screen.
+fn paint_splash_file(root_file: u64, path: StrView) -> bool
+    match read_volume_file(root_file, path, SPLASH_FILE_MAX)
+        Ok(f) =>
+            let painted: bool = paint_splash_at(f, path)
+            let _freed: u64 = efi_free_pages(f.addr, (f.size + 4095) / 4096)
+            painted
+        Err(e) =>
+            match e
+                VolumeReadError.Missing => pass
+                VolumeReadError.BadSize(_) => note_volume_error(path, e, "")
+                VolumeReadError.NoMemory(_) => note_volume_error(path, e, "")
+                VolumeReadError.Read(_) => note_volume_error(path, e, "")
+            false
+
+# Paint the splash read whole into `f`, centred and letterboxed.
+fn paint_splash_at(f: VolumeFile, path: StrView) -> bool
+    note("    Splash ")
+    note(path)
+    match splash_art(f.addr, f.size)
+        Ok(art) =>
+            match art.place(fb_width, fb_height)
+                Some(at) =>
+                    var frame: LinearFrame = gop_frame()
+                    paint_splash(@&frame, fb_width, fb_height, @art, at, fb_format)
+                    note(" painted\n")
+                    true
+                None =>
+                    note(" is wider than the screen\n")
+                    false
+        Err(e) =>
+            note(" ")
+            note(e.describe())
+            note("\n")
+            false
 
 # ============================================================================
 # HarlandBootInfo Population

@@ -116,6 +116,8 @@ LOCAL_MODULES = {
     "esp_image",  # projects/harland/inventory/, the ESP image tool (AGAST #5452)
     "prism_session",  # projects/indium/tools/, the Prism boot driver
     "prism_art",  # projects/indium/tools/, what the Prism session draws from its art
+    "splash_art",  # projects/indium/tools/, the loader's boot splash, scaled at build time
+    "splash_screen",  # projects/harland/tools/, the boot splash's screendump check
     "indium_build",  # projects/indium/tools/, the image planner and stager
 }
 

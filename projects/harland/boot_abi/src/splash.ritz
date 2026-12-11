@@ -1,0 +1,172 @@
+# The boot splash the UEFI loader paints at hand-off, and the gradient it
+# paints when the boot volume has none.
+#
+# The image build scales the splash art once for each height in SPLASH_FILES
+# and puts the files on the boot volume. The loader reads the tallest one that
+# fits the screen, centres it and paints the rest of the screen
+# SPLASH_LETTERBOX; under `quiet` the kernel's console leaves it there. No
+# decoding at boot: a file is a 12-byte header and the pixels as they are
+# painted.
+#
+# The format is prism's pre-decoded art (prism/src/session/art.ritz): "XRGB",
+# the width and the height as little-endian u32, then each pixel, row by row,
+# as a little-endian 0x00RRGGBB word.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import boot_abi.gop { PIXEL_RED_GREEN_BLUE_RESERVED }
+
+# One size of the splash on the boot volume.
+pub struct SplashFile
+    height: u32         # the art's height in pixels; its width keeps the aspect
+    path: StrView       # on the boot volume
+
+# Every size the build writes, tallest first: the loader takes the first that
+# fits. Their heights are common screen heights, so a full-height splash is
+# the usual case and the letterbox the exception.
+pub const SPLASH_FILES: [4]SplashFile = [
+    SplashFile { height: 1080, path: "\\harland\\splash-1080.xrgb" },
+    SplashFile { height: 900, path: "\\harland\\splash-900.xrgb" },
+    SplashFile { height: 720, path: "\\harland\\splash-720.xrgb" },
+    SplashFile { height: 480, path: "\\harland\\splash-480.xrgb" },
+]
+
+# What the screen shows around art narrower or shorter than the screen.
+pub const SPLASH_LETTERBOX: u32 = 0x00000000
+
+# The longest edge a splash may have; refusing more keeps width * height * 4
+# far from overflowing.
+pub const SPLASH_MAX_EDGE: u32 = 4096
+
+pub const XRGB_HEADER_BYTES: u64 = 12
+const XRGB_WIDTH_AT: u64 = 4
+const XRGB_HEIGHT_AT: u64 = 8
+const XRGB_BYTES_PER_PIXEL: u64 = 4
+const XRGB_MAGIC: StrView = "XRGB"
+
+# The largest splash file the loader reads: the tallest size at a 16:9 width.
+pub const SPLASH_FILE_MAX: u64 = XRGB_HEADER_BYTES + 1920 * 1080 * XRGB_BYTES_PER_PIXEL
+
+# Why a file is not a splash the loader can paint.
+pub enum SplashError
+    BadMagic                # not "XRGB"
+    BadSize                 # an edge of 0 or over SPLASH_MAX_EDGE
+    WrongLength(u64)        # the file's length is not the header and its pixels
+
+impl SplashError
+    # Why the file is not a splash, for the loader's log.
+    pub fn describe(self: SplashError) -> StrView
+        match self
+            SplashError.BadMagic => "is not an XRGB file"
+            SplashError.BadSize => "has an edge of 0 or over the cap"
+            SplashError.WrongLength(_) => "is not its header and pixels long"
+
+# Splash art read whole into memory: the file's pixels, width by height.
+pub struct SplashArt
+    pixels: u64         # address of the first pixel, inside the file's buffer
+    width: u32
+    height: u32
+
+# Where the art's top-left corner goes on the screen.
+pub struct Placement
+    x: u32
+    y: u32
+
+# The screen a splash is painted on: one pixel, already packed for it.
+pub trait Frame
+    fn put(self: @&Self, x: u32, y: u32, pixel: u32)
+
+# A linear framebuffer of 32-bit pixels: the GOP's, `stride` pixels a
+# scanline from `base`.
+pub struct LinearFrame
+    base: u64
+    stride: u64
+
+impl Frame for LinearFrame
+    fn put(self: @&LinearFrame, x: u32, y: u32, pixel: u32)
+        let at: u64 = (y as u64) * self.stride + (x as u64)
+        *((self.base as *u32) + at) = pixel
+
+fn byte_at(file: u64, at: u64) -> u8
+    *((file + at) as *u8)
+
+fn le_u32_at(file: u64, at: u64) -> u32
+    var v: u32 = 0
+    for i in 0..4
+        v = v | ((byte_at(file, at + i as u64) as u32) << (8 * i as u32))
+    v
+
+# The splash in the `len` bytes at `file`, checked: the magic, both edges, and
+# a length of exactly the header and its pixels. Reads nothing past `len`.
+pub fn splash_art(file: u64, len: u64) -> Result<SplashArt, SplashError>
+    if len < XRGB_HEADER_BYTES
+        return Err(SplashError.WrongLength(len))
+    for i in 0..XRGB_MAGIC.len
+        if byte_at(file, i as u64) != XRGB_MAGIC.get(i)
+            return Err(SplashError.BadMagic)
+    let width: u32 = le_u32_at(file, XRGB_WIDTH_AT)
+    let height: u32 = le_u32_at(file, XRGB_HEIGHT_AT)
+    if width == 0 or height == 0 or width > SPLASH_MAX_EDGE or height > SPLASH_MAX_EDGE
+        return Err(SplashError.BadSize)
+    let want: u64 = XRGB_HEADER_BYTES + (width as u64) * (height as u64) * XRGB_BYTES_PER_PIXEL
+    if len != want
+        return Err(SplashError.WrongLength(len))
+    Ok(SplashArt { pixels: file + XRGB_HEADER_BYTES, width: width, height: height })
+
+impl SplashArt
+    pub fn width(self: @SplashArt) -> u32
+        self.width
+
+    pub fn height(self: @SplashArt) -> u32
+        self.height
+
+    # The art's pixel (x, y), 0x00RRGGBB. x and y are inside the art.
+    pub fn pixel(self: @SplashArt, x: u32, y: u32) -> u32
+        let index: u64 = (y as u64) * (self.width as u64) + (x as u64)
+        *((self.pixels + index * XRGB_BYTES_PER_PIXEL) as *u32)
+
+    # Where the art goes to sit centred on a width-by-height screen, or None
+    # when it is wider or taller than the screen. An odd margin leaves its
+    # extra pixel on the right or at the bottom.
+    pub fn place(self: @SplashArt, width: u32, height: u32) -> Option<Placement>
+        if self.width > width or self.height > height
+            return None
+        Some(Placement { x: (width - self.width) / 2, y: (height - self.height) / 2 })
+
+# A 0x00RRGGBB art pixel as a frame in GOP pixel format `format` stores it.
+# Little-endian 0x00RRGGBB is blue first, the BGRX order; RGBX swaps red and
+# blue.
+pub fn splash_pixel(xrgb: u32, format: u32) -> u32
+    if format != PIXEL_RED_GREEN_BLUE_RESERVED
+        return xrgb
+    let r: u32 = (xrgb >> 16) & 0xFF
+    let b: u32 = xrgb & 0xFF
+    (xrgb & 0x0000FF00) | (b << 16) | r
+
+# Paint every pixel of a width-by-height frame in GOP format `format`: `art`
+# with its top-left corner at `at`, SPLASH_LETTERBOX around it. `at` is
+# `art.place`'s for this screen, so the art lies inside it.
+pub fn paint_splash<F: Frame>(
+    frame: @&F, width: u32, height: u32, art: @SplashArt, at: Placement, format: u32
+)
+    let band: u32 = splash_pixel(SPLASH_LETTERBOX, format)
+    let art_right: u32 = at.x + art.width
+    let art_bottom: u32 = at.y + art.height
+    for y in 0..height
+        let on_art_row: bool = y >= at.y and y < art_bottom
+        for x in 0..width
+            if on_art_row and x >= at.x and x < art_right
+                frame.put(x, y, splash_pixel(art.pixel(x - at.x, y - at.y), format))
+            else
+                frame.put(x, y, band)
+
+# The screen a boot volume with no splash shows: red rising to the right,
+# blue rising down, green at half.
+pub fn paint_test_pattern<F: Frame>(frame: @&F, width: u32, height: u32, format: u32)
+    let g: u32 = 128
+    for y in 0..height
+        let b: u32 = (y * 255) / height
+        for x in 0..width
+            let r: u32 = (x * 255) / width
+            frame.put(x, y, splash_pixel((r << 16) | (g << 8) | b, format))

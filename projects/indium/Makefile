@@ -36,7 +36,10 @@ CMDLINE_shell ?= -- mode=shell
 # home-mount (AGAST #6083) is a kernel word (projects/harland/kernel/src/boot_options.ritz):
 # it asks kfs to mount its one persistent subtree at /home instead of /var,
 # since prism has no /var of its own. It must come before the `--`.
-CMDLINE_prism ?= home-mount -- mode=prism
+# quiet (a kernel word too) keeps the loader's splash, PRISM_SPLASH on the
+# volume, on screen until prism draws: no console text unless the kernel
+# panics.
+CMDLINE_prism ?= home-mount quiet -- mode=prism
 
 # The dev-box layer (AGAST #5384): what a person at the rzsh prompt needs to
 # build and run a program on the guest. The toolchain ELFs ship by the
@@ -71,6 +74,10 @@ DOOM_WAD = $(REPO_ROOT)/projects/doom/test/fixtures/e1m1.wad
 # its PNG here, so the greeter's first frame has no PNG to decode.
 INDIUM_ASSETS = $(REPO_ROOT)/projects/indium/assets
 SPLASH_XRGB = $(BUILD_DIR)/art/indium.xrgb
+# The loader's boot splash (harland boot_abi/src/splash.ritz): the same art,
+# pre-decoded and scaled once for each screen height the loader tries.
+BOOT_SPLASH_DIR = $(BUILD_DIR)/art/boot-splash
+BOOT_SPLASH_STAMP = $(BOOT_SPLASH_DIR)/.stamp
 # toolchain_check compares the guest razm's object with the host razm's
 # (#4788), so the dev-box image must carry both the kernel .s and that
 # reference object, in /lib with the other inputs a tool reads; the
@@ -429,6 +436,10 @@ $(SPLASH_XRGB): $(INDIUM_ASSETS)/indium.png tools/prism_art.py
 	@mkdir -p $(dir $@)
 	python3 tools/prism_art.py xrgb $< $@
 
+$(BOOT_SPLASH_STAMP): $(INDIUM_ASSETS)/indium.png tools/splash_art.py tools/prism_art.py $(HARLAND_DIR)/boot_abi/src/splash.ritz
+	python3 tools/splash_art.py $< $(BOOT_SPLASH_DIR)
+	touch $@
+
 # The Indium image: every staged binary and fixture, indium's /bin/init, and
 # the dev-box layer (DEVBOX_INITRAMFS) that puts the toolchain's link inputs
 # and the monorepo on it, so the shell can compile and run a program (AGAST
@@ -482,7 +493,12 @@ $(SHELL_BOOT) $(PRISM_BOOT): kernel $(INDIUM_TAR) FORCE
 	ln -sfr $(INDIUM_TAR) $@/harland/initramfs.tar
 	printf '%s\n' '$(CMDLINE_$(MODE))' > $@/harland/cmdline
 	printf '@echo -off\nFS0:\\EFI\\BOOT\\BOOTX64.EFI\n' > $@/startup.nsh
+	$(if $(filter prism,$(MODE)),ln -sfr $(BOOT_SPLASH_DIR)/splash-*.xrgb $@/harland/)
 	@echo "boot volume $@: $$(cat $@/harland/cmdline)"
+
+# Only prism's volume has the splash (linked above): the shell boots to the
+# console as it always has, over the loader's gradient.
+$(PRISM_BOOT): $(BOOT_SPLASH_STAMP)
 
 FORCE:
 
