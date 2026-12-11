@@ -1,0 +1,185 @@
+# Harland netstack: what every state snapshot shares (docs/NETD_LIVE_SWAP.md
+# sections 2 and 6)
+#
+# netd freezes its state into ritzlib's tagged snapshot format and the next
+# netd reads it back. This module holds the pieces each part of the stack
+# uses to do that: the named ways a restore is refused, a field table the
+# reader fills from one record, IP addresses as field bytes, and timers as
+# offsets from the snapshot instant, so the successor re-arms them on its own
+# clock.
+#
+# A part writes its records with a SnapWriter and reads them back through
+# Fields: a field the writer left out (an unset Option) reads as the default,
+# a field this reader does not know is skipped, and the leading `required`
+# tags are refused by name when missing.
+
+import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.snapshot {
+    FieldKind, FieldSlot, FieldSpec, SnapError, SnapReader, SnapRecord, SnapWriter, snap_fields
+}
+import ritzlib.strview { StrView }
+
+# The most fields one record's table holds.
+pub const MAX_FIELDS: i64 = 64
+
+# An address as field bytes: a family byte, then sixteen address bytes.
+pub const IP_FIELD_LEN: i64 = 17
+const FAMILY_V4: u8 = 4
+const FAMILY_V6: u8 = 6
+
+# Why a snapshot was not restored. The state it was restoring into is left
+# as it was.
+pub enum RestoreError
+    Snap(SnapError)                  # the bytes are not a well-formed snapshot
+    BadState                         # a TCP state code no state has
+    BadAddress                       # an address field that is not an address
+    SeqSpace                         # send sequence numbers out of order
+    BufferBounds                     # a buffer, cap or window the connection cannot hold
+    DuplicateTuple                   # two connections with one 4-tuple
+    SlotTaken                        # two connections for one table slot
+    Orphan                           # buffer bytes for a connection the snapshot lacks
+    TableFull                        # a slot or listener past the table's size
+
+impl RestoreError
+    # The refusal in one line, for netd's log.
+    pub fn name(self: @RestoreError) -> StrView
+        match *self
+            Snap(_) => "malformed snapshot"
+            BadState => "unknown TCP state"
+            BadAddress => "bad address"
+            SeqSpace => "send sequence space"
+            BufferBounds => "buffer bounds"
+            DuplicateTuple => "duplicate 4-tuple"
+            SlotTaken => "slot taken"
+            Orphan => "orphan buffer"
+            TableFull => "table full"
+
+# A SnapError as a restore refusal.
+pub fn snap_refused(r: Result<(), SnapError>) -> Result<(), RestoreError>
+    match r
+        Ok(_) => Ok(())
+        Err(e) => Err(RestoreError.Snap(e))
+
+# One record's fields, indexed by tag: tag `t` lives in slot `t - 1`. Big
+# enough that it is filled in place with `load`, never returned by value.
+pub struct Fields
+    slots: [MAX_FIELDS]FieldSlot
+
+impl Fields
+    # Read `body` against `names`, where `names[t - 1]` is tag `t`'s name.
+    # The first `required` tags must be present. At most MAX_FIELDS names.
+    pub fn load(
+        self: @&Fields, body: [u8], names: [StrView], required: i64
+    ) -> Result<(), SnapError>
+        if names.len > MAX_FIELDS
+            return Err(SnapError.CapExceeded)
+        var spec: [MAX_FIELDS]FieldSpec
+        for i in 0..MAX_FIELDS
+            spec[i] = FieldSpec {
+                tag: (i + 1) as u16,
+                name: "",
+                required: false,
+                kind: FieldKind.Num,
+            }
+            self.slots[i] = FieldSlot { present: false, num: 0, at: 0, len: 0 }
+        for i in 0..names.len
+            spec[i].name = names[i]
+            spec[i].required = i < required
+        let specs: [FieldSpec] = @spec
+        let slots: [FieldSlot] = @self.slots
+        snap_fields(body, specs[0..names.len], slots[0..names.len])
+
+    # Tag `tag`'s number, or None when the record did not carry it.
+    pub fn opt(self: @Fields, tag: i64) -> Option<u64>
+        if self.slots[tag - 1].present
+            return Some(self.slots[tag - 1].num)
+        None
+
+    # Tag `tag`'s number, or `default` when absent.
+    pub fn num(self: @Fields, tag: i64, default: u64) -> u64
+        self.opt(tag).unwrap_or(default)
+
+    # Tag `tag`'s bytes out of `body`, or None when absent.
+    pub fn bytes(self: @Fields, tag: i64, body: [u8]) -> Option<[u8]>
+        let s = self.slots[tag - 1]
+        if s.present and s.len > 0
+            return Some(body[s.at..s.at + s.len])
+        None
+
+# Write `value` as `tag` when it is Some. Nothing is written for None, which
+# reads back as None.
+pub fn put_opt(w: @&SnapWriter, tag: u16, value: Option<u64>) -> Result<(), SnapError>
+    match value
+        Some(v) => w.put_num(tag, v)
+        None => Ok(())
+
+# Write `ip` as `tag`: family byte, then the address padded to sixteen bytes.
+pub fn put_ip(w: @&SnapWriter, tag: u16, ip: @IpAddr) -> Result<(), SnapError>
+    var raw: [IP_FIELD_LEN]u8 = [0; IP_FIELD_LEN]
+    match *ip
+        V4(a) =>
+            raw[0] = FAMILY_V4
+            let o = a.octets()
+            for i in 0..4
+                raw[1 + i] = o[i]
+        V6(a) =>
+            raw[0] = FAMILY_V6
+            let b = a.to_bytes()
+            for i in 0..16
+                raw[1 + i] = b[i]
+    let all: [u8] = @raw
+    w.put_bytes(tag, all)
+
+# The address `put_ip` wrote, or None for any other bytes.
+pub fn read_ip(raw: [u8]) -> Option<IpAddr>
+    if raw.len != IP_FIELD_LEN
+        return None
+    if raw[0] == FAMILY_V4
+        var o: [4]u8 = [0; 4]
+        for i in 0..4
+            o[i] = raw[1 + i]
+        return Some(IpAddr.V4(Ipv4Addr.from_octets(o)))
+    if raw[0] == FAMILY_V6
+        var b: [16]u8 = [0; 16]
+        for i in 0..16
+            b[i] = raw[1 + i]
+        return Some(IpAddr.V6(Ipv6Addr.from_bytes(b)))
+    None
+
+# How far past `now_ms` a deadline lies; 0 for one already due.
+pub fn until(at_ms: u64, now_ms: u64) -> u64
+    if at_ms > now_ms
+        return at_ms - now_ms
+    0
+
+# How long before `now_ms` a moment was; 0 for one not yet reached.
+pub fn since(at_ms: u64, now_ms: u64) -> u64
+    until(now_ms, at_ms)
+
+# Write `value` as numeric field `tag`.
+pub fn put_u64(w: @&SnapWriter, tag: i64, value: u64) -> Result<(), SnapError>
+    w.put_num(tag as u16, value)
+
+# Write a bool as 0 or 1.
+pub fn put_flag(w: @&SnapWriter, tag: i64, on: bool) -> Result<(), SnapError>
+    if on
+        return w.put_num(tag as u16, 1)
+    w.put_num(tag as u16, 0)
+
+# The next record of `reader`, or None at the end.
+pub fn next_record(reader: @&SnapReader) -> Result<Option<SnapRecord>, RestoreError>
+    match reader.next()
+        Ok(n) => Ok(n)
+        Err(e) => Err(RestoreError.Snap(e))
+
+# A deadline `offset` ms past `now_ms`, or None when the snapshot had none.
+pub fn deadline_from(offset: Option<u64>, now_ms: u64) -> Option<u64>
+    match offset
+        Some(d) => Some(now_ms + d)
+        None => None
+
+# A moment `age` ms before `now_ms`, clamped at 0.
+pub fn moment_from(age: u64, now_ms: u64) -> u64
+    until(now_ms, age)

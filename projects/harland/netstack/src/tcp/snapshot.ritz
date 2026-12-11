@@ -1,0 +1,500 @@
+# Harland netstack: TCP connection snapshot and restore
+# (docs/NETD_LIVE_SWAP.md section 2)
+#
+# One connection becomes a run of records in ritzlib's snapshot format: a
+# TAG_CONN record with every scalar the state machine keeps, then TAG_SEND
+# records carrying its unacknowledged bytes and TAG_OOO records carrying its
+# out-of-order segments. Timers are written as offsets from the snapshot
+# instant and re-armed from the restoring netd's clock; the timestamp offset
+# is rebased so the peer sees one continuous TSval. Bytes the app has been
+# told about but not consumed live in its event ring, which a swap keeps, so
+# they are not here.
+#
+# `conn_restore` builds the connection from untrusted bytes and checks what
+# the state machine relies on before anything runs: a known state, send
+# sequence numbers in order and covered by the buffered bytes, and buffer
+# sizes the connection can hold. A snapshot that fails is refused by name
+# (RestoreError) and holds no send slot.
+
+import ritzlib.net_addr { IpAddr }
+import ritzlib.endian { endian_read_u32_le, endian_write_u32_le }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.snapshot { SnapError, SnapWriter, snap_reader }
+import ritzlib.strview { StrView }
+import netstack.snap {
+    Fields, RestoreError, put_opt, put_ip, put_u64, read_ip, snap_refused, until, since
+}
+import netstack.tcp.conn {
+    Conn, TcpState, TcpOffer, Keepalive, WindowScale, TsRecent, RttProbe,
+    SND_CAP_MAX, RCV_CAP_MAX, MAX_SEG, OOO_MAX,
+}
+import netstack.tcp.table { MAX_CONN }
+import netstack.tcp.congestion { NewReno, Phase }
+import netstack.tcp.rto { RtoEstimator }
+import netstack.tcp.sack { SeqRanges, SEQ_RANGES_MAX }
+import netstack.tcp.segment { SackBlock, seq_le, seq_diff }
+
+# Record types.
+pub const TAG_CONN: u16 = 0x10
+pub const TAG_SEND: u16 = 0x11
+pub const TAG_OOO: u16 = 0x12
+
+# The most send bytes one TAG_SEND record carries.
+const SEND_CHUNK: i64 = 32768
+
+# TAG_CONN fields. The first F_REQUIRED are required.
+const F_STATE: i64 = 1
+const F_LOCAL_IP: i64 = 2
+const F_LOCAL_PORT: i64 = 3
+const F_REMOTE_IP: i64 = 4
+const F_REMOTE_PORT: i64 = 5
+const F_SND_UNA: i64 = 6
+const F_SND_NXT: i64 = 7
+const F_SND_MAX: i64 = 8
+const F_RCV_NXT: i64 = 9
+const F_SLOT: i64 = 10
+const F_REQUIRED: i64 = 10
+const F_HANDLE: i64 = 11
+const F_FLAGS: i64 = 12
+const F_RX_WINDOW_CAP: i64 = 13
+const F_ISS: i64 = 14
+const F_SND_WND: i64 = 15
+const F_SND_WL1: i64 = 16
+const F_SND_WL2: i64 = 17
+const F_MSS: i64 = 18
+const F_RCV_CAP: i64 = 19
+const F_OFFER: i64 = 20
+const F_RCV_WSCALE: i64 = 21
+const F_SCALE_SND: i64 = 22
+const F_SCALE_RCV: i64 = 23
+const F_TS_OFFSET: i64 = 24
+const F_TS_VAL: i64 = 25
+const F_TS_AGE: i64 = 26
+const F_RECOVERY_POINT: i64 = 27
+const F_HIGH_RXT: i64 = 28
+const F_RCV_UNREAD: i64 = 29
+const F_SACKED: i64 = 30
+const F_SRTT_US: i64 = 31
+const F_RTTVAR_US: i64 = 32
+const F_RTO_MS: i64 = 33
+const F_MIN_RTO_MS: i64 = 34
+const F_PROBE_ENDS: i64 = 35
+const F_PROBE_AGE: i64 = 36
+const F_CC_MSS: i64 = 37
+const F_CC_CWND: i64 = 38
+const F_CC_SSTHRESH: i64 = 39
+const F_CC_PHASE: i64 = 40
+const F_CC_DUPACKS: i64 = 41
+const F_CC_RECOVER: i64 = 42
+const F_CC_ACKED: i64 = 43
+const F_RETRIES: i64 = 44
+const F_RETX_IN: i64 = 45
+const F_PERSIST_IN: i64 = 46
+const F_PERSIST_RTO: i64 = 47
+const F_DELAYED_ACK_IN: i64 = 48
+const F_TIMEWAIT_IN: i64 = 49
+const F_KA_IDLE: i64 = 50
+const F_KA_INTERVAL: i64 = 51
+const F_KA_PROBES_CFG: i64 = 52
+const F_KA_IN: i64 = 53
+const F_KA_PROBES: i64 = 54
+const F_FULL_SEGS: i64 = 55
+const F_FIN_SEQ: i64 = 56
+const F_SEND_CAP: i64 = 57
+const F_SEND_LEN: i64 = 58
+const F_LAST_SEQ: i64 = 59
+
+# TAG_SEND and TAG_OOO fields.
+const D_SLOT: i64 = 1
+const D_SEQ: i64 = 2
+const D_DATA: i64 = 3
+
+# Bits of F_FLAGS.
+const FLAG_PASSIVE: u64 = 1
+const FLAG_RX_HOLD: u64 = 2
+const FLAG_PREVIEWED: u64 = 4
+const FLAG_NAGLE: u64 = 8
+const FLAG_FIN_PENDING: u64 = 16
+const FLAG_FIN_SENT: u64 = 32
+const FLAG_FIN_ACKED: u64 = 64
+const FLAG_SACK_OK: u64 = 128
+
+# Bits of F_OFFER.
+const OFFER_WSCALE: u64 = 1
+const OFFER_TIMESTAMPS: u64 = 2
+const OFFER_SACK: u64 = 4
+
+# A SACK range as bytes: left, right.
+const RANGE_LEN: i64 = 8
+
+# Slack the sequence space allows beyond the buffered bytes: the SYN and FIN.
+const CONTROL_SEQS: i64 = 2
+
+const CONN_FIELDS: [59]StrView = [
+    "state", "local_ip", "local_port", "remote_ip", "remote_port",
+    "snd_una", "snd_nxt", "snd_max", "rcv_nxt", "slot",
+    "handle", "flags", "rx_window_cap", "iss", "snd_wnd", "snd_wl1", "snd_wl2",
+    "mss", "rcv_cap", "offer", "rcv_wscale", "scale_snd", "scale_rcv",
+    "ts_offset", "ts_val", "ts_age", "recovery_point", "high_rxt", "rcv_unread",
+    "sacked", "srtt_us", "rttvar_us", "rto_ms", "min_rto_ms", "probe_ends",
+    "probe_age", "cc_mss", "cc_cwnd", "cc_ssthresh", "cc_phase", "cc_dupacks",
+    "cc_recover", "cc_acked", "retries", "retx_in", "persist_in", "persist_rto",
+    "delayed_ack_in", "timewait_in", "ka_idle", "ka_interval", "ka_probes_cfg",
+    "ka_in", "ka_probes", "full_segs", "fin_seq", "send_cap", "send_len", "last_seq",
+]
+
+const DATA_FIELDS: [3]StrView = ["slot", "seq", "data"]
+
+fn state_code(s: TcpState) -> u64
+    match s
+        Closed => 0
+        Listen => 1
+        SynSent => 2
+        SynReceived => 3
+        Established => 4
+        FinWait1 => 5
+        FinWait2 => 6
+        CloseWait => 7
+        Closing => 8
+        LastAck => 9
+        TimeWait => 10
+
+fn state_from(code: u64) -> Option<TcpState>
+    match code
+        0 => Some(TcpState.Closed)
+        1 => Some(TcpState.Listen)
+        2 => Some(TcpState.SynSent)
+        3 => Some(TcpState.SynReceived)
+        4 => Some(TcpState.Established)
+        5 => Some(TcpState.FinWait1)
+        6 => Some(TcpState.FinWait2)
+        7 => Some(TcpState.CloseWait)
+        8 => Some(TcpState.Closing)
+        9 => Some(TcpState.LastAck)
+        10 => Some(TcpState.TimeWait)
+        _ => None
+
+fn flag(on: bool, bit: u64) -> u64
+    if on
+        return bit
+    0
+
+fn rel(at: Option<u64>, now_ms: u64) -> Option<u64>
+    match at
+        Some(t) => Some(until(t, now_ms))
+        None => None
+
+fn abs(offset: Option<u64>, now_ms: u64) -> Option<u64>
+    match offset
+        Some(d) => Some(now_ms + d)
+        None => None
+
+fn sacked_bytes(set: @SeqRanges, out: [u8]) -> i64
+    for i in 0..set.count
+        endian_write_u32_le(out, i * RANGE_LEN, set.ranges[i].left)
+        endian_write_u32_le(out, i * RANGE_LEN + 4, set.ranges[i].right)
+    set.count * RANGE_LEN
+
+# Write connection `c`, held in table slot `slot`, at time `now_ms`.
+pub fn conn_snapshot(
+    c: @Conn, slot: i64, now_ms: u64, w: @&SnapWriter
+) -> Result<(), SnapError>
+    w.begin(TAG_CONN)?
+    put_u64(w, F_STATE, state_code(c.state))?
+    put_ip(w, F_LOCAL_IP as u16, @c.local_ip)?
+    put_u64(w, F_LOCAL_PORT, c.local_port as u64)?
+    put_ip(w, F_REMOTE_IP as u16, @c.remote_ip)?
+    put_u64(w, F_REMOTE_PORT, c.remote_port as u64)?
+    put_u64(w, F_SND_UNA, c.snd_una as u64)?
+    put_u64(w, F_SND_NXT, c.snd_nxt as u64)?
+    put_u64(w, F_SND_MAX, c.snd_max as u64)?
+    put_u64(w, F_RCV_NXT, c.rcv_nxt as u64)?
+    put_u64(w, F_SLOT, slot as u64)?
+    put_u64(w, F_HANDLE, c.handle as u64)?
+    var flags = flag(c.passive, FLAG_PASSIVE) | flag(c.rx_hold, FLAG_RX_HOLD)
+    flags = flags | flag(c.window_previewed, FLAG_PREVIEWED) | flag(c.nagle, FLAG_NAGLE)
+    flags = flags | flag(c.fin_pending, FLAG_FIN_PENDING) | flag(c.fin_sent, FLAG_FIN_SENT)
+    flags = flags | flag(c.fin_acked, FLAG_FIN_ACKED) | flag(c.sack_ok, FLAG_SACK_OK)
+    put_u64(w, F_FLAGS, flags)?
+    put_u64(w, F_RX_WINDOW_CAP, c.rx_window_cap as u64)?
+    put_u64(w, F_ISS, c.iss as u64)?
+    put_u64(w, F_SND_WND, c.snd_wnd as u64)?
+    put_u64(w, F_SND_WL1, c.snd_wl1 as u64)?
+    put_u64(w, F_SND_WL2, c.snd_wl2 as u64)?
+    put_u64(w, F_MSS, c.mss as u64)?
+    put_u64(w, F_RCV_CAP, c.rcv_cap as u64)?
+    var offer = flag(c.offer.window_scale, OFFER_WSCALE)
+    offer = offer | flag(c.offer.timestamps, OFFER_TIMESTAMPS) | flag(c.offer.sack, OFFER_SACK)
+    put_u64(w, F_OFFER, offer)?
+    put_u64(w, F_RCV_WSCALE, c.rcv_wscale as u64)?
+    match c.scaling
+        Some(s) =>
+            put_u64(w, F_SCALE_SND, s.snd as u64)?
+            put_u64(w, F_SCALE_RCV, s.rcv as u64)?
+        None => pass
+    put_u64(w, F_TS_OFFSET, c.ts_offset as u64)?
+    match c.ts_recent
+        Some(t) =>
+            put_u64(w, F_TS_VAL, t.val as u64)?
+            put_u64(w, F_TS_AGE, since(t.at_ms, now_ms))?
+        None => pass
+    match c.recovery_point
+        Some(p) => put_u64(w, F_RECOVERY_POINT, p as u64)?
+        None => pass
+    put_u64(w, F_HIGH_RXT, c.high_rxt as u64)?
+    put_u64(w, F_RCV_UNREAD, c.rcv_unread as u64)?
+    if c.sacked.count > 0
+        var raw: [SEQ_RANGES_MAX * RANGE_LEN]u8 = [0; SEQ_RANGES_MAX * RANGE_LEN]
+        let all: [u8] = @raw
+        let n = sacked_bytes(@c.sacked, all)
+        w.put_bytes(F_SACKED as u16, all[0..n])?
+    put_opt(w, F_SRTT_US as u16, c.rto.srtt_us)?
+    put_u64(w, F_RTTVAR_US, c.rto.rttvar_us)?
+    put_u64(w, F_RTO_MS, c.rto.rto_ms)?
+    put_u64(w, F_MIN_RTO_MS, c.rto.min_rto_ms)?
+    match c.rtt_probe
+        Some(p) =>
+            put_u64(w, F_PROBE_ENDS, p.ends_at as u64)?
+            put_u64(w, F_PROBE_AGE, since(p.sent_ms, now_ms))?
+        None => pass
+    put_u64(w, F_CC_MSS, c.cc.mss as u64)?
+    put_u64(w, F_CC_CWND, c.cc.cwnd as u64)?
+    put_u64(w, F_CC_SSTHRESH, c.cc.ssthresh as u64)?
+    let phase: u64 = match c.cc.phase
+        Open => 0
+        FastRecovery => 1
+    put_u64(w, F_CC_PHASE, phase)?
+    put_u64(w, F_CC_DUPACKS, c.cc.dupacks as u64)?
+    match c.cc.recover
+        Some(r) => put_u64(w, F_CC_RECOVER, r as u64)?
+        None => pass
+    put_u64(w, F_CC_ACKED, c.cc.acked_in_window as u64)?
+    put_u64(w, F_RETRIES, c.retries as u64)?
+    put_opt(w, F_RETX_IN as u16, rel(c.retx_at, now_ms))?
+    put_opt(w, F_PERSIST_IN as u16, rel(c.persist_at, now_ms))?
+    put_u64(w, F_PERSIST_RTO, c.persist_rto)?
+    put_opt(w, F_DELAYED_ACK_IN as u16, rel(c.delayed_ack_at, now_ms))?
+    put_opt(w, F_TIMEWAIT_IN as u16, rel(c.timewait_at, now_ms))?
+    match c.keepalive
+        Some(k) =>
+            put_u64(w, F_KA_IDLE, k.idle_ms)?
+            put_u64(w, F_KA_INTERVAL, k.interval_ms)?
+            put_u64(w, F_KA_PROBES_CFG, k.probes as u64)?
+        None => pass
+    put_opt(w, F_KA_IN as u16, rel(c.keepalive_at, now_ms))?
+    put_u64(w, F_KA_PROBES, c.keepalive_probes as u64)?
+    put_u64(w, F_FULL_SEGS, c.full_segs_since_ack as u64)?
+    put_u64(w, F_FIN_SEQ, c.fin_seq as u64)?
+    put_u64(w, F_SEND_CAP, c.send_limit() as u64)?
+    let unacked = c.send_unacked()
+    put_u64(w, F_SEND_LEN, unacked.len as u64)?
+    put_u64(w, F_LAST_SEQ, c.recv.last_seq as u64)?
+    w.end()?
+    var at: i64 = 0
+    while at < unacked.len
+        var n = unacked.len - at
+        if n > SEND_CHUNK
+            n = SEND_CHUNK
+        w.begin(TAG_SEND)?
+        put_u64(w, D_SLOT, slot as u64)?
+        w.put_bytes(D_DATA as u16, unacked[at..at + n])?
+        w.end()?
+        at += n
+    for i in 0..OOO_MAX
+        match c.queued_seg(i)
+            Some(q) =>
+                w.begin(TAG_OOO)?
+                put_u64(w, D_SLOT, slot as u64)?
+                put_u64(w, D_SEQ, q.seq as u64)?
+                w.put_bytes(D_DATA as u16, q.data)?
+                w.end()?
+            None => pass
+    Ok(())
+
+fn ranges_from(raw: [u8]) -> Result<SeqRanges, RestoreError>
+    if raw.len % RANGE_LEN != 0 or raw.len > SEQ_RANGES_MAX * RANGE_LEN
+        return Err(RestoreError.BufferBounds)
+    var set = SeqRanges.empty()
+    for i in 0..raw.len / RANGE_LEN
+        set.add(SackBlock {
+            left: endian_read_u32_le(raw, i * RANGE_LEN),
+            right: endian_read_u32_le(raw, i * RANGE_LEN + 4),
+        })
+    Ok(set)
+
+pub fn ip_field(f: @Fields, tag: i64, body: [u8]) -> Result<IpAddr, RestoreError>
+    match f.bytes(tag, body)
+        Some(raw) =>
+            match read_ip(raw)
+                Some(ip) => Ok(ip)
+                None => Err(RestoreError.BadAddress)
+        None => Err(RestoreError.BadAddress)
+
+fn load_conn(f: @&Fields, body: [u8]) -> Result<(), RestoreError>
+    let names: [StrView] = @CONN_FIELDS
+    snap_refused(f.load(body, names, F_REQUIRED))
+
+# What a TAG_CONN record says about the connection beyond its state: the
+# table slot it held and the send bytes it declared, which the TAG_SEND
+# records that follow supply.
+pub struct Restored
+    slot: i64
+    send_len: i64
+
+# Rebuild into `c` the connection a TAG_CONN `body` describes, with its timers
+# re-armed from `now_ms`. `c` is overwritten and holds no send bytes yet:
+# `conn_restore_send` adds them, and `conn_check` is the last word. A Conn is
+# too large to return by value in a Result.
+pub fn conn_restore(c: @&Conn, body: [u8], now_ms: u64) -> Result<Restored, RestoreError>
+    var f: Fields
+    load_conn(@&f, body)?
+    let state = match state_from(f.num(F_STATE, 0))
+        Some(s) => s
+        None => return Err(RestoreError.BadState)
+    let local_ip = ip_field(@f, F_LOCAL_IP, body)?
+    let remote_ip = ip_field(@f, F_REMOTE_IP, body)?
+    let iss = f.num(F_ISS, f.num(F_SND_UNA, 0)) as u32
+    *c = Conn.new_active(
+        local_ip, f.num(F_LOCAL_PORT, 0) as u16,
+        remote_ip, f.num(F_REMOTE_PORT, 0) as u16,
+        iss, f.num(F_HANDLE, 0) as u32,
+    )
+    c.state = state
+    let flags = f.num(F_FLAGS, FLAG_NAGLE)
+    c.passive = (flags & FLAG_PASSIVE) != 0
+    c.rx_hold = (flags & FLAG_RX_HOLD) != 0
+    c.window_previewed = (flags & FLAG_PREVIEWED) != 0
+    c.nagle = (flags & FLAG_NAGLE) != 0
+    c.fin_pending = (flags & FLAG_FIN_PENDING) != 0
+    c.fin_sent = (flags & FLAG_FIN_SENT) != 0
+    c.fin_acked = (flags & FLAG_FIN_ACKED) != 0
+    c.sack_ok = (flags & FLAG_SACK_OK) != 0
+    c.rx_window_cap = f.num(F_RX_WINDOW_CAP, c.rx_window_cap as u64) as i64
+    c.snd_una = f.num(F_SND_UNA, 0) as u32
+    c.snd_nxt = f.num(F_SND_NXT, 0) as u32
+    c.snd_max = f.num(F_SND_MAX, 0) as u32
+    c.snd_wnd = f.num(F_SND_WND, 0) as u32
+    c.snd_wl1 = f.num(F_SND_WL1, 0) as u32
+    c.snd_wl2 = f.num(F_SND_WL2, 0) as u32
+    c.mss = f.num(F_MSS, c.mss as u64) as u16
+    c.rcv_nxt = f.num(F_RCV_NXT, 0) as u32
+    c.rcv_cap = f.num(F_RCV_CAP, c.rcv_cap as u64) as i64
+    let offer = f.num(F_OFFER, OFFER_WSCALE | OFFER_TIMESTAMPS | OFFER_SACK)
+    c.offer = TcpOffer {
+        window_scale: (offer & OFFER_WSCALE) != 0,
+        timestamps: (offer & OFFER_TIMESTAMPS) != 0,
+        sack: (offer & OFFER_SACK) != 0,
+    }
+    c.rcv_wscale = f.num(F_RCV_WSCALE, c.rcv_wscale as u64) as u8
+    c.scaling = match f.opt(F_SCALE_SND)
+        Some(s) => Some(WindowScale { snd: s as u8, rcv: f.num(F_SCALE_RCV, 0) as u8 })
+        None => None
+    c.ts_offset = f.num(F_TS_OFFSET, iss as u64) as u32
+    c.ts_recent = match f.opt(F_TS_VAL)
+        Some(v) => Some(TsRecent { val: v as u32, at_ms: now_ms -% f.num(F_TS_AGE, 0) })
+        None => None
+    c.recovery_point = match f.opt(F_RECOVERY_POINT)
+        Some(p) => Some(p as u32)
+        None => None
+    c.high_rxt = f.num(F_HIGH_RXT, iss as u64) as u32
+    c.rcv_unread = f.num(F_RCV_UNREAD, 0) as i64
+    match f.bytes(F_SACKED, body)
+        Some(raw) => c.sacked = ranges_from(raw)?
+        None => pass
+    c.rto = RtoEstimator {
+        srtt_us: f.opt(F_SRTT_US),
+        rttvar_us: f.num(F_RTTVAR_US, 0),
+        rto_ms: f.num(F_RTO_MS, c.rto.rto_ms),
+        min_rto_ms: f.num(F_MIN_RTO_MS, c.rto.min_rto_ms),
+    }
+    c.rtt_probe = match f.opt(F_PROBE_ENDS)
+        Some(e) => Some(RttProbe { ends_at: e as u32, sent_ms: now_ms -% f.num(F_PROBE_AGE, 0) })
+        None => None
+    let mss = f.num(F_CC_MSS, c.cc.mss as u64) as u32
+    let recover = match f.opt(F_CC_RECOVER)
+        Some(r) => Some(r as u32)
+        None => None
+    c.cc = NewReno {
+        mss: mss,
+        cwnd: f.num(F_CC_CWND, c.cc.cwnd as u64) as u32,
+        ssthresh: f.num(F_CC_SSTHRESH, c.cc.ssthresh as u64) as u32,
+        phase: if f.num(F_CC_PHASE, 0) == 0 then Phase.Open else Phase.FastRecovery,
+        dupacks: f.num(F_CC_DUPACKS, 0) as i64,
+        recover: recover,
+        acked_in_window: f.num(F_CC_ACKED, 0) as u32,
+    }
+    c.retries = f.num(F_RETRIES, 0) as i64
+    c.retx_at = abs(f.opt(F_RETX_IN), now_ms)
+    c.persist_at = abs(f.opt(F_PERSIST_IN), now_ms)
+    c.persist_rto = f.num(F_PERSIST_RTO, c.persist_rto)
+    c.delayed_ack_at = abs(f.opt(F_DELAYED_ACK_IN), now_ms)
+    c.timewait_at = abs(f.opt(F_TIMEWAIT_IN), now_ms)
+    c.keepalive = match f.opt(F_KA_IDLE)
+        Some(idle) =>
+            Some(Keepalive {
+                idle_ms: idle,
+                interval_ms: f.num(F_KA_INTERVAL, 0),
+                probes: f.num(F_KA_PROBES_CFG, 0) as i64,
+            })
+        None => None
+    c.keepalive_at = abs(f.opt(F_KA_IN), now_ms)
+    c.keepalive_probes = f.num(F_KA_PROBES, 0) as i64
+    c.full_segs_since_ack = f.num(F_FULL_SEGS, 0) as i64
+    c.fin_seq = f.num(F_FIN_SEQ, 0) as u32
+    c.recv.last_seq = f.num(F_LAST_SEQ, 0) as u32
+    let cap = f.num(F_SEND_CAP, SND_CAP_MAX as u64)
+    if cap < 1 or cap > SND_CAP_MAX as u64
+        return Err(RestoreError.BufferBounds)
+    c.set_send_cap(cap as i64)
+    Ok(Restored { slot: f.num(F_SLOT, 0) as i64, send_len: f.num(F_SEND_LEN, 0) as i64 })
+
+fn load_data(f: @&Fields, body: [u8]) -> Result<(), RestoreError>
+    let names: [StrView] = @DATA_FIELDS
+    snap_refused(f.load(body, names, 1))
+
+# The table slot a TAG_SEND or TAG_OOO `body` belongs to.
+pub fn data_slot(body: [u8]) -> Result<i64, RestoreError>
+    var f: Fields
+    load_data(@&f, body)?
+    Ok(f.num(D_SLOT, 0) as i64)
+
+# Add a TAG_SEND record's bytes to `c`'s unacknowledged data.
+pub fn conn_restore_send(c: @&Conn, body: [u8]) -> Result<(), RestoreError>
+    var f: Fields
+    load_data(@&f, body)?
+    let data = match f.bytes(D_DATA, body)
+        Some(d) => d
+        None => return Err(RestoreError.BufferBounds)
+    if c.restore_send(data) != data.len
+        return Err(RestoreError.BufferBounds)
+    Ok(())
+
+# Hold a TAG_OOO record's segment on `c`.
+pub fn conn_restore_ooo(c: @&Conn, body: [u8]) -> Result<(), RestoreError>
+    var f: Fields
+    load_data(@&f, body)?
+    let data = match f.bytes(D_DATA, body)
+        Some(d) => d
+        None => return Err(RestoreError.BufferBounds)
+    let seq = match f.opt(D_SEQ)
+        Some(q) => q as u32
+        None => return Err(RestoreError.BufferBounds)
+    if data.len > MAX_SEG or not c.restore_queued(seq, data)
+        return Err(RestoreError.BufferBounds)
+    Ok(())
+
+# The invariants a restored connection must hold: the send bytes the record
+# declared arrived, the sequence space is in order and covered by them, and
+# the windows fit their buffers.
+pub fn conn_check(c: @Conn, send_len: i64) -> Result<(), RestoreError>
+    let held = c.send_unacked().len
+    if held != send_len or held > c.send_limit()
+        return Err(RestoreError.BufferBounds)
+    if c.rcv_cap < MAX_SEG or c.rcv_cap > RCV_CAP_MAX or c.rx_window_cap < 0
+        return Err(RestoreError.BufferBounds)
+    if not seq_le(c.snd_una, c.snd_nxt) or not seq_le(c.snd_nxt, c.snd_max)
+        return Err(RestoreError.SeqSpace)
+    if seq_diff(c.snd_max, c.snd_una) as i64 > held + CONTROL_SEQS
+        return Err(RestoreError.SeqSpace)
+    Ok(())

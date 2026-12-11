@@ -1,0 +1,630 @@
+# Harland netd: the service's snapshot (docs/NETD_LIVE_SWAP.md sections 2
+# and 6)
+#
+# `svc_snapshot` freezes what a successor netd needs to carry on: the TCP
+# connections and listeners with their send and receive bytes, the datagram
+# endpoints and port allocations, the ARP and IPv6 neighbour caches, the
+# DHCP lease, the SLAAC addresses, and the app attachment map with each
+# attachment's ring indices, owed replies, unaccepted writes, held stream
+# bytes and unread-event ledger. `svc_restore` reads it into a service that
+# `init` has just reset, and refuses a snapshot whose tables break an
+# invariant by name, leaving that service reset.
+#
+# Not carried, because they are rebuilt by the first passes: frames waiting
+# for the NIC, ARP-waiting frames, reassembly state, the path-MTU cache and
+# the counters. The kernel moves the exchange mappings: restore sets each
+# ring's indices, and the caller points `req.ring` and `ev.ring` at the
+# successor's mapping of the same memory.
+#
+# Bridge ports are not here yet; their records take
+# the next tag range and restore skips what it does not know.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.snapshot { SnapError, SnapWriter, snap_reader, snap_writer }
+import ritzlib.span { span_from_ptr }
+import ritzlib.strview { StrView }
+import driver_abi.frame_ring { FRAME_MAX }
+import net_abi.app { AppAddr }
+import netstack.app { APP_ATTACH_CAP }
+import netstack.neighbor { NEIGHBOR_CACHE_CAP, NEIGHBOR_ROUTER_CAP }
+import netstack.netsnap {
+    arp_snapshot, arp_restore_record, ports_snapshot, ports_restore_record, ports_check,
+    dhcp_snapshot, dhcp_restore_record, neighbor_snapshot, neighbor_restore_record,
+    slaac_snapshot, slaac_restore_record,
+}
+import netstack.snap { Fields, RestoreError, next_record, put_flag, put_u64, snap_refused, until }
+import netstack.tcp.table_snapshot {
+    Pending, pending_new, table_snapshot, table_restore_record, table_restore_finish,
+    table_rollback,
+}
+import netstack.tcp.table { MAX_CONN, MAX_LISTENERS }
+import nic.nic { Nic }
+import system.netsvc {
+    NetSvc, PingState, OWED_CAP, TCP_POSTED_ROW, TCP_PEND_ROW, TCP_HOLD,
+    g_tcp, g_tcp_posted, g_hold_buf, g_hold_off, g_hold_len,
+}
+
+
+pub const TAG_SVC: u16 = 0x70
+pub const TAG_ATTACH: u16 = 0x71
+pub const TAG_OWED: u16 = 0x72
+pub const TAG_PING_BUF: u16 = 0x73
+pub const TAG_LISTEN: u16 = 0x74
+pub const TAG_TCP_SLOT: u16 = 0x75
+pub const TAG_POSTED: u16 = 0x76
+pub const TAG_HOLD: u16 = 0x77
+
+# The most stream bytes one TAG_HOLD record carries.
+const HOLD_CHUNK: i64 = 32768
+
+const V_UP: i64 = 1
+const V_IPV6: i64 = 2
+const V_RAND: i64 = 3
+const V_APP_SERIAL: i64 = 4
+const V_PING_IDENT: i64 = 5
+const V_GENERATION: i64 = 6
+const SVC_FIELDS: [6]StrView = ["up", "ipv6", "rand", "app_serial", "ping_ident", "generation"]
+
+const A_ATT: i64 = 1
+const A_HANDLE: i64 = 2
+const A_SERIAL: i64 = 3
+const A_PID: i64 = 4
+const A_REQ_READ: i64 = 5
+const A_EV_WRITE: i64 = 6
+const A_EV_STAGED: i64 = 7
+const A_REVOKE: i64 = 8
+const A_TAKEN: i64 = 9
+const A_POSTED: i64 = 10
+const A_OWED_HEAD: i64 = 11
+const A_OWED_COUNT: i64 = 12
+const A_REQUESTS: i64 = 13
+const A_REJECTS: i64 = 14
+const A_SEND_DROPS: i64 = 15
+const A_EV_DROPS: i64 = 16
+const A_RX_BYTES: i64 = 17
+const A_TX_BYTES: i64 = 18
+const A_PING: i64 = 19
+const A_PING_ID: i64 = 20
+const A_PING_FAMILY: i64 = 21
+const A_PING_ADDR: i64 = 22
+const A_PING_SCOPE: i64 = 23
+const A_PING_IDENT: i64 = 24
+const A_PING_SEQ: i64 = 25
+const A_PING_DEADLINE_IN: i64 = 26
+const A_PING_LEN: i64 = 27
+const ATTACH_FIELDS: [27]StrView = [
+    "att", "handle", "serial", "pid", "req_read", "ev_write", "ev_staged", "revoke", "taken",
+    "posted", "owed_head", "owed_count", "requests", "rejects", "send_drops", "ev_drops",
+    "rx_bytes", "tx_bytes", "ping", "ping_id", "ping_family", "ping_addr", "ping_scope",
+    "ping_ident", "ping_seq", "ping_deadline_in", "ping_len",
+]
+
+const O_ATT: i64 = 1
+const O_POS: i64 = 2
+const O_KIND: i64 = 3
+const O_ID: i64 = 4
+const O_HANDLE: i64 = 5
+const O_PORT: i64 = 6
+const O_STATUS: i64 = 7
+const O_FAMILY: i64 = 8
+const O_ADDR: i64 = 9
+const O_SCOPE: i64 = 10
+const OWED_FIELDS: [10]StrView = [
+    "att", "pos", "kind", "id", "handle", "port", "status", "family", "addr", "scope",
+]
+
+const B_SLOT: i64 = 1
+const B_DATA: i64 = 2
+const BYTES_FIELDS: [2]StrView = ["slot", "data"]
+
+const L_IDX: i64 = 1
+const L_ATT: i64 = 2
+const L_HANDLE: i64 = 3
+const L_PORT: i64 = 4
+const L_BACKLOG: i64 = 5
+const L_ACCEPT_ID: i64 = 6
+const L_LOCAL_V4: i64 = 7
+const LISTEN_FIELDS: [7]StrView = [
+    "idx", "att", "handle", "port", "backlog", "accept_id", "local_v4",
+]
+
+const T_SLOT: i64 = 1
+const T_ATT: i64 = 2
+const T_REQ: i64 = 3
+const T_FLAGS: i64 = 4
+const T_PEND_AT: i64 = 5
+const T_PEND_LEN: i64 = 6
+const T_POSTED_HEAD: i64 = 7
+const T_POSTED_COUNT: i64 = 8
+const T_PEND_DATA: i64 = 9
+const TCP_SLOT_FIELDS: [9]StrView = [
+    "slot", "att", "req", "flags", "pend_at", "pend_len", "posted_head", "posted_count",
+    "pend_data",
+]
+
+const P_SLOT: i64 = 1
+const P_INDEX: i64 = 2
+const P_BYTES: i64 = 3
+const POSTED_FIELDS: [3]StrView = ["slot", "index", "bytes"]
+
+const SLOT_READY: u64 = 1
+const SLOT_ACCEPTED: u64 = 2
+const SLOT_ABORT: u64 = 4
+const SLOT_CLOSING: u64 = 8
+const SLOT_EOF_DUE: u64 = 16
+
+fn ping_code(p: PingState) -> u64
+    match p
+        Idle => 0
+        Arp => 1
+        Echo => 2
+        Replied => 3
+
+fn ping_from(n: u64) -> Option<PingState>
+    match n
+        0 => Some(PingState.Idle)
+        1 => Some(PingState.Arp)
+        2 => Some(PingState.Echo)
+        3 => Some(PingState.Replied)
+        _ => None
+
+fn flag_bit(on: bool, bit: u64) -> u64
+    if on
+        return bit
+    0
+
+fn put_app_addr(
+    w: @&SnapWriter, family: i64, addr: i64, scope: i64, a: @AppAddr
+) -> Result<(), SnapError>
+    put_u64(w, family, a.family as u64)?
+    let raw: [u8] = @a.bytes
+    w.put_bytes(addr as u16, raw)?
+    put_u64(w, scope, a.scope_id as u64)
+
+fn load(f: @&Fields, body: [u8], names: [StrView], required: i64) -> Result<(), RestoreError>
+    snap_refused(f.load(body, names, required))
+
+# Write the service. `out` is the caller's buffer; the length written.
+pub fn svc_snapshot<N: Nic>(
+    svc: @NetSvc<N>, now_ms: u64, out: [u8], build: u64
+) -> Result<i64, SnapError>
+    var w = snap_writer(out, build)?
+    w.begin(TAG_SVC)?
+    put_flag(@&w, V_UP, svc.up)?
+    put_flag(@&w, V_IPV6, svc.ipv6)?
+    put_u64(@&w, V_RAND, svc.rand as u64)?
+    put_u64(@&w, V_APP_SERIAL, svc.app_serial as u64)?
+    put_u64(@&w, V_PING_IDENT, svc.ping_ident as u64)?
+    put_u64(@&w, V_GENERATION, svc.generation)?
+    w.end()?
+    for a in 0..APP_ATTACH_CAP
+        if svc.apps[a].live
+            svc_attach_snapshot(svc, a, now_ms, @&w)?
+    for i in 0..MAX_LISTENERS
+        if svc.listeners[i].live
+            w.begin(TAG_LISTEN)?
+            put_u64(@&w, L_IDX, i as u64)?
+            put_u64(@&w, L_ATT, svc.listeners[i].att as u64)?
+            put_u64(@&w, L_HANDLE, svc.listeners[i].handle as u64)?
+            put_u64(@&w, L_PORT, svc.listeners[i].port as u64)?
+            put_u64(@&w, L_BACKLOG, svc.listeners[i].backlog as u64)?
+            put_u64(@&w, L_ACCEPT_ID, svc.listeners[i].accept_id as u64)?
+            match svc.listeners[i].local_v4
+                Some(v) => put_u64(@&w, L_LOCAL_V4, v as u64)?
+                None => pass
+            w.end()?
+    table_snapshot(@g_tcp, now_ms, @&w)?
+    for i in 0..MAX_CONN
+        if g_tcp.is_used(i)
+            svc_slot_snapshot(svc, i, @&w)?
+    arp_snapshot(@svc.arp, now_ms, @&w)?
+    ports_snapshot(@svc.ports, @&w)?
+    neighbor_snapshot(@svc.neighbors, now_ms, @&w)?
+    slaac_snapshot(@svc.slaac, now_ms, @&w)?
+    dhcp_snapshot(@svc.dhcp, now_ms, @&w)?
+    w.finish()
+
+fn svc_attach_snapshot<N: Nic>(
+    svc: @NetSvc<N>, a: i64, now_ms: u64, w: @&SnapWriter
+) -> Result<(), SnapError>
+    let at = @svc.apps[a]
+    w.begin(TAG_ATTACH)?
+    put_u64(w, A_ATT, a as u64)?
+    put_u64(w, A_HANDLE, at.handle)?
+    put_u64(w, A_SERIAL, at.serial as u64)?
+    put_u64(w, A_PID, at.pid as u64)?
+    put_u64(w, A_REQ_READ, at.req.read)?
+    put_u64(w, A_EV_WRITE, at.ev.write)?
+    put_u64(w, A_EV_STAGED, at.ev.staged)?
+    put_flag(w, A_REVOKE, at.revoke)?
+    put_u64(w, A_TAKEN, at.taken as u64)?
+    put_u64(w, A_POSTED, at.posted as u64)?
+    put_u64(w, A_OWED_HEAD, at.owed_head as u64)?
+    put_u64(w, A_OWED_COUNT, at.owed_count as u64)?
+    put_u64(w, A_REQUESTS, at.counters.requests)?
+    put_u64(w, A_REJECTS, at.counters.rejects)?
+    put_u64(w, A_SEND_DROPS, at.counters.send_drops)?
+    put_u64(w, A_EV_DROPS, at.counters.ev_drops)?
+    put_u64(w, A_RX_BYTES, at.counters.rx_bytes)?
+    put_u64(w, A_TX_BYTES, at.counters.tx_bytes)?
+    put_u64(w, A_PING, ping_code(at.ping))?
+    put_u64(w, A_PING_ID, at.ping_id as u64)?
+    put_app_addr(w, A_PING_FAMILY, A_PING_ADDR, A_PING_SCOPE, @at.ping_peer)?
+    put_u64(w, A_PING_IDENT, at.ping_ident as u64)?
+    put_u64(w, A_PING_SEQ, at.ping_seq as u64)?
+    put_u64(w, A_PING_DEADLINE_IN, until(at.ping_deadline, now_ms))?
+    put_u64(w, A_PING_LEN, at.ping_len as u64)?
+    w.end()?
+    for k in 0..at.owed_count
+        let pos = (at.owed_head + k) % OWED_CAP
+        let o = @at.owed[pos]
+        w.begin(TAG_OWED)?
+        put_u64(w, O_ATT, a as u64)?
+        put_u64(w, O_POS, pos as u64)?
+        put_u64(w, O_KIND, o.kind as u64)?
+        put_u64(w, O_ID, o.id as u64)?
+        put_u64(w, O_HANDLE, o.handle as u64)?
+        put_u64(w, O_PORT, o.port as u64)?
+        put_u64(w, O_STATUS, (o.status as u16) as u64)?
+        put_app_addr(w, O_FAMILY, O_ADDR, O_SCOPE, @o.addr)?
+        w.end()?
+    match at.ping
+        Replied =>
+            let echoed: [u8] = span_from_ptr<u8>(@svc.ping_bufs[a][0], at.ping_len as i64)
+            w.begin(TAG_PING_BUF)?
+            put_u64(w, B_SLOT, a as u64)?
+            w.put_bytes(B_DATA as u16, echoed)?
+            w.end()?
+        _ => pass
+    Ok(())
+
+fn svc_slot_snapshot<N: Nic>(svc: @NetSvc<N>, i: i64, w: @&SnapWriter) -> Result<(), SnapError>
+    let s = @svc.tcp_slots[i]
+    w.begin(TAG_TCP_SLOT)?
+    put_u64(w, T_SLOT, i as u64)?
+    put_u64(w, T_ATT, (s.att + 1) as u64)?
+    put_u64(w, T_REQ, s.req as u64)?
+    let flags = flag_bit(s.ready, SLOT_READY) | flag_bit(s.accepted, SLOT_ACCEPTED)
+    let more = flag_bit(s.abort, SLOT_ABORT) | flag_bit(s.closing, SLOT_CLOSING)
+    put_u64(w, T_FLAGS, flags | more | flag_bit(s.eof_due, SLOT_EOF_DUE))?
+    put_u64(w, T_PEND_AT, s.pend_at as u64)?
+    put_u64(w, T_PEND_LEN, s.pend_len as u64)?
+    put_u64(w, T_POSTED_HEAD, s.posted_head as u64)?
+    put_u64(w, T_POSTED_COUNT, s.posted_count as u64)?
+    if s.pend_len > 0
+        let base = i * TCP_PEND_ROW + s.pend_at
+        let tail: [u8] = @svc.tcp_pend
+        w.put_bytes(T_PEND_DATA as u16, tail[base..base + s.pend_len as i64])?
+    w.end()?
+    for k in 0..s.posted_count
+        let p = @g_tcp_posted[i * TCP_POSTED_ROW + (s.posted_head + k) % TCP_POSTED_ROW]
+        w.begin(TAG_POSTED)?
+        put_u64(w, P_SLOT, i as u64)?
+        put_u64(w, P_INDEX, p.index)?
+        put_u64(w, P_BYTES, p.bytes as u64)?
+        w.end()?
+    if g_hold_len[i] > 0
+        let hold: [u8] = g_hold_buf
+        let base = i * TCP_HOLD
+        var done: i64 = 0
+        while done < g_hold_len[i]
+            var n = g_hold_len[i] - done
+            if n > HOLD_CHUNK
+                n = HOLD_CHUNK
+            var at = g_hold_off[i] + done
+            if at >= TCP_HOLD
+                at = at - TCP_HOLD
+            if at + n > TCP_HOLD
+                n = TCP_HOLD - at
+            w.begin(TAG_HOLD)?
+            put_u64(w, B_SLOT, i as u64)?
+            w.put_bytes(B_DATA as u16, hold[base + at..base + at + n])?
+            w.end()?
+            done += n
+    Ok(())
+
+fn app_addr_from(f: @Fields, family: i64, addr: i64, scope: i64, body: [u8]) -> AppAddr
+    let scope_id = f.num(scope, 0) as u32
+    var a = AppAddr { family: f.num(family, 0) as u8, bytes: [0; 16], scope_id: scope_id }
+    match f.bytes(addr, body)
+        Some(raw) =>
+            if raw.len == 16
+                for i in 0..16
+                    a.bytes[i] = raw[i]
+        None => pass
+    a
+
+# Put the service back to what `init` left, undoing a partial restore.
+fn svc_reset<N: Nic>(svc: @&NetSvc<N>, pend: @&Pending)
+    table_rollback(@&g_tcp, pend)
+    g_tcp.init()
+    for a in 0..APP_ATTACH_CAP
+        svc.apps[a].live = false
+    for i in 0..MAX_LISTENERS
+        svc.listeners[i].live = false
+    for i in 0..MAX_CONN
+        svc.tcp_slots[i].att = -1
+        svc.tcp_slots[i].posted_count = 0
+        svc.tcp_slots[i].pend_len = 0
+        g_hold_len[i] = 0
+        g_hold_off[i] = 0
+    svc.ports.init(svc.rand)
+    svc.arp.init()
+    for i in 0..NEIGHBOR_CACHE_CAP
+        svc.neighbors.entries[i].live = false
+    for i in 0..NEIGHBOR_ROUTER_CAP
+        svc.neighbors.routers[i].live = false
+    svc.slaac.count = 0
+
+fn svc_scalar_restore<N: Nic>(svc: @&NetSvc<N>, body: [u8]) -> Result<(), RestoreError>
+    var f: Fields
+    let names: [StrView] = @SVC_FIELDS
+    load(@&f, body, names, 0)?
+    svc.up = f.num(V_UP, 0) != 0
+    svc.ipv6 = f.num(V_IPV6, 0) != 0
+    svc.rand = f.num(V_RAND, svc.rand as u64) as u32
+    svc.app_serial = f.num(V_APP_SERIAL, 0) as u32
+    svc.ping_ident = f.num(V_PING_IDENT, 0) as u16
+    svc.generation = f.num(V_GENERATION, svc.generation)
+    Ok(())
+
+fn svc_attach_restore<N: Nic>(
+    svc: @&NetSvc<N>, body: [u8], now_ms: u64
+) -> Result<(), RestoreError>
+    var f: Fields
+    let names: [StrView] = @ATTACH_FIELDS
+    load(@&f, body, names, 1)?
+    let a = f.num(A_ATT, 0)
+    if a >= APP_ATTACH_CAP as u64
+        return Err(RestoreError.TableFull)
+    if svc.apps[a as i64].live
+        return Err(RestoreError.SlotTaken)
+    let owed_head = f.num(A_OWED_HEAD, 0)
+    let owed_count = f.num(A_OWED_COUNT, 0)
+    if owed_head >= OWED_CAP as u64 or owed_count > OWED_CAP as u64
+        return Err(RestoreError.BufferBounds)
+    if f.num(A_EV_STAGED, 0) != 0
+        return Err(RestoreError.BufferBounds)
+    let ping = match ping_from(f.num(A_PING, 0))
+        Some(p) => p
+        None => return Err(RestoreError.BadState)
+    let at = @&svc.apps[a as i64]
+    at.live = true
+    at.revoke = f.num(A_REVOKE, 0) != 0
+    at.handle = f.num(A_HANDLE, 0)
+    at.serial = f.num(A_SERIAL, 0) as u32
+    at.pid = f.num(A_PID, 0) as u32
+    at.req.read = f.num(A_REQ_READ, 0)
+    at.ev.write = f.num(A_EV_WRITE, 0)
+    at.ev.staged = 0
+    at.taken = f.num(A_TAKEN, 0) as u32
+    at.posted = f.num(A_POSTED, 0) as u32
+    at.owed_head = owed_head as i64
+    at.owed_count = owed_count as i64
+    at.counters.requests = f.num(A_REQUESTS, 0)
+    at.counters.rejects = f.num(A_REJECTS, 0)
+    at.counters.send_drops = f.num(A_SEND_DROPS, 0)
+    at.counters.ev_drops = f.num(A_EV_DROPS, 0)
+    at.counters.rx_bytes = f.num(A_RX_BYTES, 0)
+    at.counters.tx_bytes = f.num(A_TX_BYTES, 0)
+    at.ping = ping
+    at.ping_id = f.num(A_PING_ID, 0) as u32
+    at.ping_peer = app_addr_from(@f, A_PING_FAMILY, A_PING_ADDR, A_PING_SCOPE, body)
+    at.ping_ident = f.num(A_PING_IDENT, 0) as u16
+    at.ping_seq = f.num(A_PING_SEQ, 0) as u16
+    at.ping_deadline = now_ms + f.num(A_PING_DEADLINE_IN, 0)
+    at.ping_len = f.num(A_PING_LEN, 0) as u32
+    Ok(())
+
+fn svc_owed_restore<N: Nic>(svc: @&NetSvc<N>, body: [u8]) -> Result<(), RestoreError>
+    var f: Fields
+    let names: [StrView] = @OWED_FIELDS
+    load(@&f, body, names, 2)?
+    let a = f.num(O_ATT, 0)
+    let pos = f.num(O_POS, 0)
+    if a >= APP_ATTACH_CAP as u64 or not svc.apps[a as i64].live
+        return Err(RestoreError.Orphan)
+    if pos >= OWED_CAP as u64
+        return Err(RestoreError.BufferBounds)
+    let o = @&svc.apps[a as i64].owed[pos as i64]
+    o.kind = f.num(O_KIND, 0) as u16
+    o.id = f.num(O_ID, 0) as u32
+    o.handle = f.num(O_HANDLE, 0) as u32
+    o.port = f.num(O_PORT, 0) as u16
+    o.status = f.num(O_STATUS, 0) as u16 as i16
+    o.addr = app_addr_from(@f, O_FAMILY, O_ADDR, O_SCOPE, body)
+    Ok(())
+
+fn svc_ping_buf_restore<N: Nic>(svc: @&NetSvc<N>, body: [u8]) -> Result<(), RestoreError>
+    var f: Fields
+    let names: [StrView] = @BYTES_FIELDS
+    load(@&f, body, names, 1)?
+    let a = f.num(B_SLOT, 0)
+    if a >= APP_ATTACH_CAP as u64 or not svc.apps[a as i64].live
+        return Err(RestoreError.Orphan)
+    let dst: [u8] = span_from_ptr<u8>(@svc.ping_bufs[a as i64][0], FRAME_MAX)
+    match f.bytes(B_DATA, body)
+        Some(data) =>
+            if data.len > dst.len
+                return Err(RestoreError.BufferBounds)
+            dst[0..data.len].copy_from(data)
+        None => pass
+    Ok(())
+
+fn svc_listen_restore<N: Nic>(svc: @&NetSvc<N>, body: [u8]) -> Result<(), RestoreError>
+    var f: Fields
+    let names: [StrView] = @LISTEN_FIELDS
+    load(@&f, body, names, 4)?
+    let i = f.num(L_IDX, 0)
+    if i >= MAX_LISTENERS as u64
+        return Err(RestoreError.TableFull)
+    if svc.listeners[i as i64].live
+        return Err(RestoreError.SlotTaken)
+    let l = @&svc.listeners[i as i64]
+    l.att = f.num(L_ATT, 0) as i64
+    l.handle = f.num(L_HANDLE, 0) as u32
+    l.port = f.num(L_PORT, 0) as u16
+    l.backlog = f.num(L_BACKLOG, 0) as i64
+    l.accept_id = f.num(L_ACCEPT_ID, 0) as u32
+    l.local_v4 = match f.opt(L_LOCAL_V4)
+        Some(v) => Some(v as u32)
+        None => None
+    l.live = true
+    Ok(())
+
+fn svc_slot_restore<N: Nic>(svc: @&NetSvc<N>, body: [u8]) -> Result<(), RestoreError>
+    var f: Fields
+    let names: [StrView] = @TCP_SLOT_FIELDS
+    load(@&f, body, names, 1)?
+    let i = f.num(T_SLOT, 0)
+    if i >= MAX_CONN as u64
+        return Err(RestoreError.TableFull)
+    let pend_at = f.num(T_PEND_AT, 0)
+    let pend_len = f.num(T_PEND_LEN, 0)
+    let head = f.num(T_POSTED_HEAD, 0)
+    if pend_at + pend_len > TCP_PEND_ROW as u64 or head >= TCP_POSTED_ROW as u64
+        return Err(RestoreError.BufferBounds)
+    if f.num(T_ATT, 0) > APP_ATTACH_CAP as u64
+        return Err(RestoreError.BufferBounds)
+    let s = @&svc.tcp_slots[i as i64]
+    s.att = f.num(T_ATT, 0) as i64 - 1
+    s.req = f.num(T_REQ, 0) as u32
+    let flags = f.num(T_FLAGS, 0)
+    s.ready = (flags & SLOT_READY) != 0
+    s.accepted = (flags & SLOT_ACCEPTED) != 0
+    s.abort = (flags & SLOT_ABORT) != 0
+    s.closing = (flags & SLOT_CLOSING) != 0
+    s.eof_due = (flags & SLOT_EOF_DUE) != 0
+    s.pend_at = pend_at as i64
+    s.pend_len = pend_len as u32
+    s.posted_head = head as i64
+    s.posted_count = 0
+    match f.bytes(T_PEND_DATA, body)
+        Some(data) =>
+            if data.len as u64 != pend_len
+                return Err(RestoreError.BufferBounds)
+            let tail: [u8] = @svc.tcp_pend
+            let base = i as i64 * TCP_PEND_ROW + pend_at as i64
+            tail[base..base + data.len].copy_from(data)
+        None =>
+            if pend_len != 0
+                return Err(RestoreError.BufferBounds)
+    g_hold_off[i as i64] = 0
+    g_hold_len[i as i64] = 0
+    Ok(())
+
+fn svc_posted_restore<N: Nic>(svc: @&NetSvc<N>, body: [u8]) -> Result<(), RestoreError>
+    var f: Fields
+    let names: [StrView] = @POSTED_FIELDS
+    load(@&f, body, names, 3)?
+    let i = f.num(P_SLOT, 0)
+    if i >= MAX_CONN as u64
+        return Err(RestoreError.Orphan)
+    let s = @&svc.tcp_slots[i as i64]
+    if s.posted_count >= TCP_POSTED_ROW
+        return Err(RestoreError.BufferBounds)
+    let at = i as i64 * TCP_POSTED_ROW + (s.posted_head + s.posted_count) % TCP_POSTED_ROW
+    g_tcp_posted[at].index = f.num(P_INDEX, 0)
+    g_tcp_posted[at].bytes = f.num(P_BYTES, 0) as i64
+    s.posted_count += 1
+    Ok(())
+
+fn svc_hold_restore<N: Nic>(svc: @&NetSvc<N>, body: [u8]) -> Result<(), RestoreError>
+    var f: Fields
+    let names: [StrView] = @BYTES_FIELDS
+    load(@&f, body, names, 2)?
+    let i = f.num(B_SLOT, 0)
+    if i >= MAX_CONN as u64
+        return Err(RestoreError.Orphan)
+    let data = match f.bytes(B_DATA, body)
+        Some(d) => d
+        None => return Err(RestoreError.BufferBounds)
+    let slot = i as i64
+    if g_hold_buf.len == 0 or data.len > TCP_HOLD - g_hold_len[slot]
+        return Err(RestoreError.BufferBounds)
+    let hold: [u8] = g_hold_buf
+    let base = slot * TCP_HOLD
+    let at = g_hold_off[slot] + g_hold_len[slot]
+    hold[base + at..base + at + data.len].copy_from(data)
+    g_hold_len[slot] = g_hold_len[slot] + data.len
+    Ok(())
+
+# One record into the service: its own, or whichever table's it is.
+fn svc_record<N: Nic>(
+    svc: @&NetSvc<N>, tag: u16, body: [u8], now_ms: u64, pend: @&Pending
+) -> Result<(), RestoreError>
+    if tag == TAG_SVC
+        return svc_scalar_restore(svc, body)
+    if tag == TAG_ATTACH
+        return svc_attach_restore(svc, body, now_ms)
+    if tag == TAG_OWED
+        return svc_owed_restore(svc, body)
+    if tag == TAG_PING_BUF
+        return svc_ping_buf_restore(svc, body)
+    if tag == TAG_LISTEN
+        return svc_listen_restore(svc, body)
+    if tag == TAG_TCP_SLOT
+        return svc_slot_restore(svc, body)
+    if tag == TAG_POSTED
+        return svc_posted_restore(svc, body)
+    if tag == TAG_HOLD
+        return svc_hold_restore(svc, body)
+    if table_restore_record(@&g_tcp, tag, body, now_ms, pend)?
+        return Ok(())
+    if arp_restore_record(@&svc.arp, tag, body, now_ms)?
+        return Ok(())
+    if ports_restore_record(@&svc.ports, tag, body)?
+        return Ok(())
+    if neighbor_restore_record(@&svc.neighbors, tag, body, now_ms)?
+        return Ok(())
+    if slaac_restore_record(@&svc.slaac, tag, body, now_ms)?
+        return Ok(())
+    if dhcp_restore_record(@&svc.dhcp, tag, body, now_ms)?
+        return Ok(())
+    Ok(())
+
+# What ties the tables together: a connection's or listener's attachment is
+# live, and an owed queue is the length it says.
+fn svc_check<N: Nic>(svc: @NetSvc<N>) -> Result<(), RestoreError>
+    for i in 0..MAX_CONN
+        if svc.tcp_slots[i].att >= 0
+            if svc.tcp_slots[i].att >= APP_ATTACH_CAP or not svc.apps[svc.tcp_slots[i].att].live
+                return Err(RestoreError.Orphan)
+            if not g_tcp.is_used(i)
+                return Err(RestoreError.Orphan)
+    for i in 0..MAX_LISTENERS
+        if svc.listeners[i].live
+            if svc.listeners[i].att < 0 or svc.listeners[i].att >= APP_ATTACH_CAP
+                return Err(RestoreError.Orphan)
+            if not svc.apps[svc.listeners[i].att].live
+                return Err(RestoreError.Orphan)
+    ports_check(@svc.ports)
+
+# Restore `snap` into `svc`, which `init` has just reset and whose NIC the
+# caller has adopted. On a refusal the service is reset again. Record types
+# this build does not know are skipped. The caller then points each live
+# attachment's rings at the successor's mapping.
+pub fn svc_restore<N: Nic>(
+    svc: @&NetSvc<N>, snap: [u8], now_ms: u64
+) -> Result<(), RestoreError>
+    var pend = pending_new()
+    let result = svc_restore_all(svc, snap, now_ms, @&pend)
+    match result
+        Ok(_) => pass
+        Err(_) => svc_reset(svc, @&pend)
+    result
+
+fn svc_restore_all<N: Nic>(
+    svc: @&NetSvc<N>, snap: [u8], now_ms: u64, pend: @&Pending
+) -> Result<(), RestoreError>
+    var reader = match snap_reader(snap)
+        Ok(r) => r
+        Err(e) => return Err(RestoreError.Snap(e))
+    loop
+        let rec = match next_record(@&reader)?
+            Some(r) => r
+            None => break
+        svc_record(svc, rec.type_tag, rec.body, now_ms, pend)?
+    table_restore_finish(@g_tcp, pend)?
+    svc_check(svc)

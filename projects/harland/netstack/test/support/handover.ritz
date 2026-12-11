@@ -1,0 +1,130 @@
+# Two TCP cores on a simulated wire, one of which is swapped for a restored
+# copy of itself part-way through (docs/NETD_LIVE_SWAP.md section 6). The
+# client streams `bytes` to the server; when the client has handed the core
+# `swap_at` of them, its connection is written to a snapshot, its send slot
+# is given back, and a connection restored from the snapshot into a fresh
+# table takes its place. `swap_at` of -1 is the control run: no swap.
+
+import ritzlib.result { Result }
+import ritzlib.snapshot { snap_writer }
+import netstack.linksim { Link, LinkFaults, LinkCounters, LINK_FRAME_MAX }
+import netstack.snap { RestoreError }
+import netstack.tcp.bulk { BulkPeer, BulkStream, BulkError }
+import netstack.tcp.conn { earlier }
+import netstack.tcp.table { ConnTable }
+import netstack.tcp.snapshot { conn_snapshot }
+import netstack.tcp.table_snapshot { table_restore }
+import test.support.transfer {
+    client_conn, server_conn, CLIENT_TAG, SERVER_TAG, SERVER_PORT, SERVER_SEED_MIX, SIM_LIMIT_MS,
+}
+
+
+const SNAP_BUF: i64 = 1048576
+const BUILD: u64 = 0xB11D
+
+var g_snap: [SNAP_BUF]u8
+var g_restored: ConnTable
+
+# What a run measured.
+pub struct Handover
+    swapped: bool
+    snapshot_bytes: i64
+    c2s: LinkCounters
+    s2c: LinkCounters
+    server_rx: i64
+    dropped: i64
+    server_closed: bool
+    client_closed: bool
+
+# Why a run did not finish.
+pub enum HandoverError
+    Peer(BulkError)
+    Refused(RestoreError)
+    SnapshotFailed
+    Stalled
+    TimedOut
+
+fn peer_ok(r: Result<(), BulkError>) -> Result<(), HandoverError>
+    match r
+        Ok(_) => Ok(())
+        Err(e) => Err(HandoverError.Peer(e))
+
+# Swap the client's connection for its restored copy. Returns the snapshot
+# size.
+fn swap(client: @&BulkPeer, now: u64) -> Result<i64, HandoverError>
+    let buf: [u8] = @g_snap
+    var w = match snap_writer(buf, BUILD)
+        Ok(w) => w
+        Err(_) => return Err(HandoverError.SnapshotFailed)
+    match conn_snapshot(@client.conn, 0, now, @&w)
+        Ok(_) => pass
+        Err(_) => return Err(HandoverError.SnapshotFailed)
+    let n = match w.finish()
+        Ok(n) => n
+        Err(_) => return Err(HandoverError.SnapshotFailed)
+    client.conn.release_send()
+    g_restored.init()
+    match table_restore(@&g_restored, buf[0..n], now)
+        Ok(_) => pass
+        Err(e) => return Err(HandoverError.Refused(e))
+    client.conn = g_restored.conns[0]
+    Ok(n)
+
+pub fn run_handover(
+    bytes: i64, swap_at: i64, faults: LinkFaults, seed: u64
+) -> Result<Handover, HandoverError>
+    let up = BulkStream { tag: CLIENT_TAG, total: bytes }
+    let down = BulkStream { tag: SERVER_TAG, total: 0 }
+    var client = BulkPeer.new(client_conn(), up, down)
+    var server = BulkPeer.new(server_conn(SERVER_PORT), down, up)
+    var c2s = Link.new(faults, seed)
+    var s2c = Link.new(faults, seed ^ SERVER_SEED_MIX)
+    var now: u64 = 0
+    var swapped = false
+    var snapshot_bytes: i64 = 0
+    var rx_buf: [LINK_FRAME_MAX]u8 = [0; LINK_FRAME_MAX]
+    let rx: [u8] = @rx_buf
+    peer_ok(client.connect(@&c2s, now))?
+    loop
+        if client.conn.is_closed() and server.conn.is_closed()
+            break
+        if now > SIM_LIMIT_MS
+            return Err(HandoverError.TimedOut)
+        loop
+            let packet = match c2s.receive(now, rx)
+                Some(p) => p
+                None => break
+            peer_ok(server.on_packet(packet, @&s2c, now))?
+        loop
+            let packet = match s2c.receive(now, rx)
+                Some(p) => p
+                None => break
+            peer_ok(client.on_packet(packet, @&c2s, now))?
+        peer_ok(client.on_due_timer(@&c2s, now))?
+        peer_ok(server.on_due_timer(@&s2c, now))?
+        peer_ok(client.pump(@&c2s, now))?
+        peer_ok(server.pump(@&s2c, now))?
+        if swap_at >= 0 and not swapped and client.sent >= swap_at
+            snapshot_bytes = swap(@&client, now)?
+            swapped = true
+        let next = earlier(
+            earlier(c2s.next_due(), s2c.next_due()),
+            earlier(client.next_deadline(), server.next_deadline()),
+        )
+        match next
+            Some(at) =>
+                if at > now
+                    now = at
+            None =>
+                if not (client.conn.is_closed() and server.conn.is_closed())
+                    return Err(HandoverError.Stalled)
+    Ok(Handover {
+        swapped: swapped,
+        snapshot_bytes: snapshot_bytes,
+        c2s: c2s.counters,
+        s2c: s2c.counters,
+        server_rx: server.received,
+        dropped: client.dropped + server.dropped,
+        server_closed: server.conn.is_closed(),
+        client_closed: client.conn.is_closed(),
+    })

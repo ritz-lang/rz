@@ -61,6 +61,12 @@ What survives a swap:
 - **W2** gives netstack and netsvc `snapshot` and `restore`. `restore` checks
   the invariants (sequence space, buffer bounds, no duplicate 4-tuple) and
   refuses a snapshot that breaks one.
+  The code: `netstack/src/snap.ritz` (shared pieces), `tcp/snapshot.ritz` and
+  `tcp/table_snapshot.ritz` (connections, buffers, listeners), `netsnap.ritz`
+  (ARP, ports, DHCP, neighbours, SLAAC) and `system/src/netsvc_snapshot.ritz`
+  (the attachment map, ring indices, owed replies, holds). Packets queued
+  behind an unresolved neighbour, reassembly state and counters are not
+  carried; bridge ports will add records under their own tags.
 
 ## 3. The swap (W5)
 

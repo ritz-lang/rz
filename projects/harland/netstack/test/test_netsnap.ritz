@@ -1,0 +1,391 @@
+# The snapshots of the stack's small tables (src/netsnap.ritz): each table
+# comes back as it was, timers re-armed from the restoring clock, and a
+# snapshot that breaks a table's invariant is refused by name and leaves the
+# table empty.
+
+import ritzlib.net_addr { Ipv6Addr }
+import ritzlib.rand { SplitMix64 }
+import ritzlib.snapshot { SnapWriter, snap_writer }
+import net_abi.app { MAX_ENDPOINTS }
+import netstack.app { AppPorts }
+import netstack.arp { ArpTable, ARP_PENDING_CAP }
+import netstack.dhcp { DhcpClient, DhcpLease, DhcpState, AddrList, DnsSearch }
+import netstack.neighbor { NeighborTable, NeighborState, neighbor_table_new }
+import netstack.netsnap {
+    arp_snapshot, arp_restore, ports_snapshot, ports_restore, dhcp_snapshot, dhcp_restore,
+    neighbor_snapshot, neighbor_restore, slaac_snapshot, slaac_restore,
+}
+import netstack.ndp { RouterPreference }
+import netstack.slaac {
+    Slaac, SlaacConfig, SlaacSource, SlaacState, SLAAC_INFINITE_MS,
+}
+
+
+const BUF: i64 = 262144
+const BUILD: u64 = 5
+const MAC_A: [6]u8 = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+const IP_A: u32 = 0x0A000002
+const IP_B: u32 = 0x0A000003
+const SNAP_NOW: u64 = 100000
+const RESTORE_NOW: u64 = 500000
+
+var g_buf: [BUF]u8
+var g_arp: ArpTable
+var g_arp2: ArpTable
+var g_ports: AppPorts
+var g_ports2: AppPorts
+var g_nbr: NeighborTable
+var g_nbr2: NeighborTable
+
+[[test_helper]]
+fn writer() -> SnapWriter
+    let buf: [u8] = @g_buf
+    match snap_writer(buf, BUILD)
+        Ok(w) => w
+        Err(_) =>
+            assert false, "a header fits"
+            snap_writer(buf, BUILD).unwrap()
+
+[[test_helper]]
+fn sealed(w: @&SnapWriter) -> [u8]
+    let n = match w.finish()
+        Ok(m) => m
+        Err(_) =>
+            assert false, "the snapshot finishes"
+            0
+    let buf: [u8] = @g_buf
+    buf[0..n]
+
+[[test_helper]]
+fn fresh_arp() -> i64
+    g_arp.init()
+    g_arp.cache[0].ip = IP_A
+    g_arp.cache[0].mac = MAC_A
+    g_arp.cache[0].last_used = SNAP_NOW - 5000
+    g_arp.cache[0].live = true
+    g_arp.cache[3].ip = IP_B
+    g_arp.cache[3].mac = [1, 2, 3, 4, 5, 6]
+    g_arp.cache[3].last_used = SNAP_NOW
+    g_arp.cache[3].live = true
+    g_arp.hops[1].ip = 0x0A000009
+    g_arp.hops[1].pending = 4
+    g_arp.hops[1].retries = 2
+    g_arp.hops[1].next_retry = SNAP_NOW + 700
+    g_arp.hops[1].live = true
+    g_arp.send_drops = 11
+    0
+
+[[test]]
+fn test_arp_restore_reproduces_cache_hops_and_ages() -> i32
+    fresh_arp()
+    var w = writer()
+    assert arp_snapshot(@g_arp, SNAP_NOW, @&w).is_ok(), "writes"
+    let snap = sealed(@&w)
+    assert arp_restore(@&g_arp2, snap, RESTORE_NOW).is_ok(), "restores"
+    assert g_arp2.cache[0].last_used == RESTORE_NOW - 5000, "its age is kept"
+    assert g_arp2.lookup(IP_A, RESTORE_NOW).is_some(), "the first entry is cached"
+    assert g_arp2.lookup(IP_B, RESTORE_NOW).is_some(), "the second entry is cached"
+    assert g_arp2.hops[0].ip == 0x0A000009 and g_arp2.hops[0].pending == 4, "the hop"
+    assert g_arp2.hops[0].retries == 2, "its retries"
+    assert g_arp2.hops[0].next_retry == RESTORE_NOW + 700, "its retry re-arms"
+    assert g_arp2.send_drops == 11, "the counter"
+    0
+
+[[test]]
+fn test_arp_restore_refuses_a_duplicate_neighbour_and_stays_empty() -> i32
+    fresh_arp()
+    g_arp.cache[3].ip = IP_A
+    var w = writer()
+    assert arp_snapshot(@g_arp, SNAP_NOW, @&w).is_ok(), "writes"
+    let snap = sealed(@&w)
+    match arp_restore(@&g_arp2, snap, RESTORE_NOW)
+        Err(e) =>
+            match e
+                DuplicateTuple => pass
+                _ =>
+                    assert false, "DuplicateTuple"
+        Ok(_) =>
+            assert false, "refused"
+    assert g_arp2.lookup(IP_A, RESTORE_NOW).is_none(), "nothing was kept"
+    0
+
+[[test]]
+fn test_arp_restore_refuses_more_pending_sends_than_the_cap() -> i32
+    fresh_arp()
+    g_arp.hops[1].pending = ARP_PENDING_CAP + 1
+    var w = writer()
+    assert arp_snapshot(@g_arp, SNAP_NOW, @&w).is_ok(), "writes"
+    let snap = sealed(@&w)
+    match arp_restore(@&g_arp2, snap, RESTORE_NOW)
+        Err(e) =>
+            match e
+                BufferBounds => pass
+                _ =>
+                    assert false, "BufferBounds"
+        Ok(_) =>
+            assert false, "refused"
+    0
+
+[[test]]
+fn test_ports_restore_keeps_endpoints_handles_and_next_handle() -> i32
+    g_ports.init(77)
+    g_ports.attach(2)
+    let first = g_ports.bind(2, 5353).unwrap()
+    let second = g_ports.bind(2, 0).unwrap()
+    var w = writer()
+    assert ports_snapshot(@g_ports, @&w).is_ok(), "writes"
+    let snap = sealed(@&w)
+    assert ports_restore(@&g_ports2, snap, 1).is_ok(), "restores"
+    assert g_ports2.owner(5353).is_some(), "the bound port is owned"
+    assert g_ports2.owner(second.port).is_some(), "the ephemeral port is owned"
+    assert g_ports2.live_count(2) == 2, "both endpoints"
+    assert g_ports2.alloc_handle(2) == g_ports.alloc_handle(2), "handles continue where they were"
+    assert first.handle != second.handle, "distinct handles"
+    0
+
+[[test]]
+fn test_ports_restore_refuses_a_port_bound_twice() -> i32
+    g_ports.init(1)
+    g_ports.attach(0)
+    g_ports.attach(1)
+    let a = g_ports.bind(0, 4000).unwrap()
+    let b = g_ports.bind(1, 4001).unwrap()
+    g_ports.eps[1].port = 4000
+    var w = writer()
+    assert ports_snapshot(@g_ports, @&w).is_ok(), "writes"
+    let snap = sealed(@&w)
+    match ports_restore(@&g_ports2, snap, 1)
+        Err(e) =>
+            match e
+                DuplicateTuple => pass
+                _ =>
+                    assert false, "DuplicateTuple"
+        Ok(_) =>
+            assert false, "refused"
+    assert g_ports2.owner(4000).is_none(), "nothing was kept"
+    assert a.handle > 0 and b.handle > 0, "handles"
+    0
+
+[[test]]
+fn test_ports_restore_refuses_a_handle_its_attachment_would_reissue() -> i32
+    g_ports.init(1)
+    g_ports.attach(0)
+    let a = g_ports.bind(0, 4000).unwrap()
+    g_ports.next_handle[0] = a.handle
+    var w = writer()
+    assert ports_snapshot(@g_ports, @&w).is_ok(), "writes"
+    let snap = sealed(@&w)
+    match ports_restore(@&g_ports2, snap, 1)
+        Err(e) =>
+            match e
+                BufferBounds => pass
+                _ =>
+                    assert false, "BufferBounds"
+        Ok(_) =>
+            assert false, "refused"
+    0
+
+fn bound_client() -> DhcpClient
+    var c = DhcpClient.new(MAC_A, 0x1234)
+    c.state = DhcpState.Bound
+    c.offered = IP_A
+    c.server = Some(0x0A000001)
+    c.rto_ms = 8000
+    c.deadline = None
+    c.sent_at = SNAP_NOW - 20000
+    c.t1_at = SNAP_NOW + 30000
+    c.t2_at = SNAP_NOW + 52500
+    c.expires_at = SNAP_NOW + 60000
+    var dns = AddrList { count: 2 }
+    dns.addrs[0] = 0x0A000001
+    dns.addrs[1] = 0x08080808
+    c.lease = Some(DhcpLease {
+        addr: IP_A,
+        server: 0x0A000001,
+        netmask: Some(0xFFFFFF00),
+        router: Some(0x0A000001),
+        dns: dns,
+        ntp: AddrList { count: 0 },
+        search: DnsSearch { len: 0 },
+        lease_secs: 86400,
+    })
+    c
+
+[[test]]
+fn test_dhcp_restore_reproduces_the_lease_and_re_arms_its_timers() -> i32
+    let c = bound_client()
+    var w = writer()
+    assert dhcp_snapshot(@c, SNAP_NOW, @&w).is_ok(), "writes"
+    let snap = sealed(@&w)
+    var d = DhcpClient.new([0; 6], 1)
+    assert dhcp_restore(@&d, snap, RESTORE_NOW).is_ok(), "restores"
+    assert d.state == DhcpState.Bound, "bound"
+    assert d.xid == 0x1234 and d.chaddr[5] == 0x56, "transaction and hardware address"
+    assert d.t1_at == RESTORE_NOW + 30000, "T1 counts from the restoring clock"
+    assert d.expires_at == RESTORE_NOW + 60000, "expiry too"
+    assert d.sent_at == RESTORE_NOW - 20000, "the last request's age"
+    match d.lease
+        Some(l) =>
+            assert l.addr == IP_A and l.lease_secs == 86400, "the lease"
+            assert l.netmask.unwrap_or(0) == 0xFFFFFF00, "netmask"
+            assert l.dns.count == 2 and l.dns.addrs[1] == 0x08080808, "dns servers"
+            assert l.ntp.count == 0, "no ntp"
+        None =>
+            assert false, "the lease is back"
+    0
+
+[[test]]
+fn test_dhcp_restore_refuses_a_bound_client_with_no_lease() -> i32
+    var c = bound_client()
+    c.lease = None
+    var w = writer()
+    assert dhcp_snapshot(@c, SNAP_NOW, @&w).is_ok(), "writes"
+    let snap = sealed(@&w)
+    var d = DhcpClient.new(MAC_A, 1)
+    match dhcp_restore(@&d, snap, RESTORE_NOW)
+        Err(e) =>
+            match e
+                BadState => pass
+                _ =>
+                    assert false, "BadState"
+        Ok(_) =>
+            assert false, "refused"
+    0
+
+fn nbr_table() -> NeighborTable
+    neighbor_table_new(SplitMix64 { state: 99 }, 30000, 1000)
+
+[[test_helper]]
+fn fill_neighbors()
+    g_nbr = nbr_table()
+    g_nbr.entries[0].addr = Ipv6Addr.parse("fe80::1").unwrap()
+    g_nbr.entries[0].mac = MAC_A
+    g_nbr.entries[0].state = NeighborState.Reachable
+    g_nbr.entries[0].router = true
+    g_nbr.entries[0].deadline = SNAP_NOW + 9000
+    g_nbr.entries[0].last_used = SNAP_NOW - 300
+    g_nbr.entries[0].live = true
+    g_nbr.entries[2].addr = Ipv6Addr.parse("2001:db8::7").unwrap()
+    g_nbr.entries[2].state = NeighborState.Stale
+    g_nbr.entries[2].live = true
+    g_nbr.routers[0].addr = Ipv6Addr.parse("fe80::1").unwrap()
+    g_nbr.routers[0].preference = RouterPreference.High
+    g_nbr.routers[0].deadline = SNAP_NOW + 1800000
+    g_nbr.routers[0].live = true
+    g_nbr.queue_drops = 3
+
+[[test]]
+fn test_neighbor_restore_reproduces_entries_routers_and_states() -> i32
+    fill_neighbors()
+    var w = writer()
+    assert neighbor_snapshot(@g_nbr, SNAP_NOW, @&w).is_ok(), "writes"
+    let snap = sealed(@&w)
+    g_nbr2 = nbr_table()
+    assert neighbor_restore(@&g_nbr2, snap, RESTORE_NOW).is_ok(), "restores"
+    let gw = Ipv6Addr.parse("fe80::1").unwrap()
+    let state = g_nbr2.state_of(gw).unwrap_or(NeighborState.Incomplete)
+    assert state == NeighborState.Reachable, "state"
+    assert g_nbr2.mac_of(gw).is_some(), "mac"
+    assert g_nbr2.neighbor_is_router(gw), "router flag"
+    assert g_nbr2.entries[0].deadline == RESTORE_NOW + 9000, "its timer re-arms"
+    assert g_nbr2.router_deadline(gw).unwrap_or(0) == RESTORE_NOW + 1800000, "router lifetime"
+    assert g_nbr2.router_preference(gw).is_some(), "router preference"
+    assert g_nbr2.entry_count() == 2 and g_nbr2.router_count() == 1, "counts"
+    assert g_nbr2.queue_drops == 3, "counters"
+    0
+
+[[test]]
+fn test_neighbor_restore_refuses_one_address_twice() -> i32
+    fill_neighbors()
+    g_nbr.entries[2].addr = g_nbr.entries[0].addr
+    var w = writer()
+    assert neighbor_snapshot(@g_nbr, SNAP_NOW, @&w).is_ok(), "writes"
+    let snap = sealed(@&w)
+    g_nbr2 = nbr_table()
+    match neighbor_restore(@&g_nbr2, snap, RESTORE_NOW)
+        Err(e) =>
+            match e
+                DuplicateTuple => pass
+                _ =>
+                    assert false, "DuplicateTuple"
+        Ok(_) =>
+            assert false, "refused"
+    assert g_nbr2.entry_count() == 0, "nothing was kept"
+    0
+
+fn slaac_machine() -> Slaac
+    Slaac.new(SlaacConfig.new(MAC_A, [9; 16], 0))
+
+[[test]]
+fn test_slaac_restore_reproduces_addresses_and_lifetimes() -> i32
+    var s = slaac_machine()
+    s.addresses[0].addr = Ipv6Addr.parse("fe80::5054:ff:fe12:3456").unwrap()
+    s.addresses[0].prefix_len = 64
+    s.addresses[0].source = SlaacSource.LinkLocal
+    s.addresses[0].state = SlaacState.Preferred
+    s.addresses[0].preferred_until = SLAAC_INFINITE_MS
+    s.addresses[0].valid_until = SLAAC_INFINITE_MS
+    s.addresses[1].addr = Ipv6Addr.parse("2001:db8::1").unwrap()
+    s.addresses[1].prefix_len = 64
+    s.addresses[1].source = SlaacSource.RouterAdvertisement
+    s.addresses[1].on_link = true
+    s.addresses[1].state = SlaacState.Deprecated
+    s.addresses[1].preferred_until = SNAP_NOW - 1
+    s.addresses[1].valid_until = SNAP_NOW + 7200000
+    s.count = 2
+    var w = writer()
+    assert slaac_snapshot(@s, SNAP_NOW, @&w).is_ok(), "writes"
+    let snap = sealed(@&w)
+    var t = slaac_machine()
+    assert slaac_restore(@&t, snap, RESTORE_NOW).is_ok(), "restores"
+    assert t.len() == 2, "two addresses"
+    assert t.addresses[0].valid_until == SLAAC_INFINITE_MS, "an infinite lifetime stays infinite"
+    assert t.addresses[1].valid_until == RESTORE_NOW + 7200000, "a finite one re-arms"
+    assert t.addresses[1].state == SlaacState.Deprecated, "state"
+    assert t.addresses[1].on_link, "the on-link flag"
+    0
+
+[[test]]
+fn test_slaac_restore_refuses_one_address_twice() -> i32
+    var s = slaac_machine()
+    s.addresses[0].addr = Ipv6Addr.parse("2001:db8::1").unwrap()
+    s.addresses[1].addr = Ipv6Addr.parse("2001:db8::1").unwrap()
+    s.count = 2
+    var w = writer()
+    assert slaac_snapshot(@s, SNAP_NOW, @&w).is_ok(), "writes"
+    let snap = sealed(@&w)
+    var t = slaac_machine()
+    match slaac_restore(@&t, snap, RESTORE_NOW)
+        Err(e) =>
+            match e
+                DuplicateTuple => pass
+                _ =>
+                    assert false, "DuplicateTuple"
+        Ok(_) =>
+            assert false, "refused"
+    assert t.len() == 0, "nothing was kept"
+    0
+
+[[test]]
+fn test_ports_restore_refuses_more_endpoints_than_one_attachment_may_hold() -> i32
+    g_ports.init(1)
+    g_ports.attach(0)
+    for i in 0..MAX_ENDPOINTS as i64 + 1
+        g_ports.eps[i].att = 0
+        g_ports.eps[i].handle = (i + 1) as u32
+        g_ports.eps[i].port = (4000 + i) as u16
+        g_ports.eps[i].live = true
+    g_ports.next_handle[0] = 100
+    var w = writer()
+    assert ports_snapshot(@g_ports, @&w).is_ok(), "writes"
+    let snap = sealed(@&w)
+    match ports_restore(@&g_ports2, snap, 1)
+        Err(e) =>
+            match e
+                TableFull => pass
+                _ =>
+                    assert false, "TableFull"
+        Ok(_) =>
+            assert false, "refused"
+    assert g_ports2.live_count(0) == 0, "nothing was kept"
+    0
