@@ -4,7 +4,8 @@
 # absent and CPUID reports VMX and EPT. VMLAUNCH has not run here, so no
 # exit cost is recorded. The guest is 32-bit with paging off. Nested
 # paging is a 4-level table because the host is already in long mode. A
-# hypercall is the owner's syscall: guest-physical buffer addresses are
+# hypercall is the owner's syscall, made only from guest CPL 0 and only
+# for a call vm.hcall names: guest-physical buffer addresses are
 # translated through the VM map, then the ordinary handler runs.
 
 import ritzlib.option { Option }
@@ -18,16 +19,19 @@ import io {
 import klog { klog, klog_hex, klog_serial_drain }
 import mm.pmm { pmm_alloc_page, pmm_alloc_contig, pmm_free_page }
 import mm.uptr { uptr_check_read }
-import mm.vmm { PTE_PRESENT, PTE_ADDR_MASK, vmm_pml4_phys, vmm_pte_in, phys_to_virt }
+import mm.vmm { PTE_PRESENT, PTE_WRITABLE, PTE_ADDR_MASK, vmm_pml4_phys, vmm_pte_in, phys_to_virt }
 import fs.stat { Stat, Timespec }
+import proc.table { proc_current_pid }
 import syscall.dispatch { syscall_dispatch }
 import syscall.errno { Errno }
 import syscall.numbers { Syscall }
+import vm.hcall { HyperArgs, HyperDeny, hypercall_allowed, ud_event, vmx_ss_cpl }
 import vm.guest { GUEST_GDT_AT, GUEST_GDT_LIMIT, GUEST_IDT_AT, GUEST_IDT_LIMIT, GUEST_STACK_AT }
-import vm.map { VmMap, VmMapError, NptPages, NptError, VM_PAGE }
+import vm.map { VmMap, VmMapError, NptPages, NptError, VM_PAGE, NPT_LEAF, NPT_TABLE, leaf_bits }
 import vm.vmx {
     VmxGuest, VmxStep, vm_vmx_present, vmx_host_on, vmx_prepare, vmx_current,
-    vmx_controls, vmx_launch, vmx_set_rip, vmx_set_intr, vmx_skip,
+    vmx_controls, vmx_launch, vmx_set_rip, vmx_set_intr, vmx_set_event, vmx_skip,
+    vmx_guest_ss_ar,
 }
 import vm.vmx_ctl {
     vmx_eptp, VMX_EPT_LEAF, VMX_EPT_TABLE, VMX_EXIT_HLT, VMX_EXIT_VMCALL,
@@ -132,6 +136,7 @@ const GPR_COUNT: i64 = 5
 
 struct VmObj
     used: bool
+    owner: u64                      # the pid whose memory the spans lend
     dead: bool
     has_guest: bool
     npt_count: i64
@@ -153,6 +158,7 @@ struct VcpuObj
     timer_deadline: u64
     inject: bool
     inject_vector: u32
+    raise_ud: bool                  # a #UD goes in before any pending interrupt
 
 var g_vm: [8]VmObj
 var g_vcpu: [8]VcpuObj
@@ -252,6 +258,9 @@ fn st32(base: u64, off: i64, v: u32)
 fn st64(base: u64, off: i64, v: u64)
     *((base + (off as u64)) as *u64) = v
 
+fn ld8(base: u64, off: i64) -> u8
+    *((base + (off as u64)) as *u8)
+
 fn ld32(base: u64, off: i64) -> u32
     *((base + (off as u64)) as *u32)
 
@@ -317,20 +326,23 @@ fn pages_of(vm: i64) -> NptPages
     let base: i64 = npt_at(vm)
     NptPages.new(@g_npt_virt[base], @g_npt_phys[base], g_vm[vm].npt_count)
 
-# One guest page. SVM stores nested-page bits. VMX stores EPT bits.
-fn nested_map(pages: @NptPages, next: i64, gpa: u64, hpa: u64) -> Result<i64, NptError>
+# One guest page, writable only when the owner's page is. SVM stores
+# nested-page bits. VMX stores EPT bits.
+fn nested_map(
+    pages: @NptPages, next: i64, gpa: u64, hpa: u64, writable: bool,
+) -> Result<i64, NptError>
     if on_vmx()
-        return pages.map_4k_bits(next, gpa, hpa, VMX_EPT_LEAF, VMX_EPT_TABLE)
-    pages.map_4k(next, gpa, hpa)
+        return pages.map_4k_bits(next, gpa, hpa, leaf_bits(VMX_EPT_LEAF, writable), VMX_EPT_TABLE)
+    pages.map_4k_bits(next, gpa, hpa, leaf_bits(NPT_LEAF, writable), NPT_TABLE)
 
 # One guest page. Full means the caller should add a table page and retry.
-fn map_one(vm: i64, gpa: u64, hpa: u64) -> Result<(), Errno>
+fn map_one(vm: i64, gpa: u64, hpa: u64, writable: bool) -> Result<(), Errno>
     var tries: i64 = 0
     while tries < 4
         tries += 1
         let pages: NptPages = pages_of(vm)
         let next: i64 = g_vm[vm].npt_next
-        match nested_map(@pages, next, gpa, hpa)
+        match nested_map(@pages, next, gpa, hpa, writable)
             Ok(n) =>
                 g_vm[vm].npt_next = n
                 return Ok(())
@@ -414,6 +426,7 @@ pub fn vm_alloc() -> Option<i64>
     while i < VM_MAX
         if not g_vm[i].used
             g_vm[i].used = true
+            g_vm[i].owner = proc_current_pid()
             g_vm[i].dead = false
             g_vm[i].has_guest = false
             g_vm[i].map = VmMap.new()
@@ -472,22 +485,36 @@ fn map_errno(e: VmMapError) -> Errno
 fn aligned_page(n: u64) -> bool
     (n & (VM_PAGE - 1)) == 0
 
-fn host_page(user: u64, page: u64) -> Option<u64>
+# The owner's present PTE for page `page` of `user`, or None.
+fn host_pte(user: u64, page: u64) -> Option<u64>
     if page > 0 and user > U64_MAX - page * VM_PAGE
         return None
     let va: u64 = user + page * VM_PAGE
     let pte: u64 = vmm_pte_in(vmm_pml4_phys(), va)
     if (pte & PTE_PRESENT) == 0
         return None
-    Some(pte & PTE_ADDR_MASK)
+    Some(pte)
+
+# True when a live VM of `owner` maps any of the `bytes` of its memory at
+# `user`. Those frames are named by nested leaves, so the owner may not
+# free them while the VM lives.
+pub fn vm_lends_user(owner: u64, user: u64, bytes: u64) -> bool
+    for i in 0..VM_MAX
+        if g_vm[i].used and g_vm[i].owner == owner and g_vm[i].map.lends(user, bytes)
+            return true
+    false
 
 # Map `len` bytes of the owner's user memory at `gpa`. Each page keeps
 # its own host frame: anonymous memory is not one physical run. The user
-# range has to be readable.
+# range has to be readable and the caller the VM's creator; a page the
+# owner cannot write is read-only to the guest too. munmap refuses the
+# range while the VM lives, a failed map's included.
 pub fn vm_map_user(id: i64, gpa: u64, user: u64, len: u64) -> Result<(), Errno>
     let vm: i64 = vm_index(id)
     if vm < 0 or g_vm[vm].dead
         return Err(Errno.Fault)
+    if proc_current_pid() != g_vm[vm].owner
+        return Err(Errno.Perm)
     if len == 0 or not aligned_page(gpa) or not aligned_page(user) or not aligned_page(len)
         return Err(Errno.Inval)
     if len / VM_PAGE > MAP_PAGES_MAX
@@ -495,22 +522,26 @@ pub fn vm_map_user(id: i64, gpa: u64, user: u64, len: u64) -> Result<(), Errno>
     if uptr_check_read(user as *u8, len) != 0
         return Err(Errno.Fault)
     let pages: u64 = len / VM_PAGE
-    let host0: u64 = match host_page(user, 0)
-        Some(h) => h
+    let host0: u64 = match host_pte(user, 0)
+        Some(pte) => pte & PTE_ADDR_MASK
         None => return Err(Errno.Fault)
+    # The span goes in before any leaf: munmap reads it, so no leaf ever
+    # names a frame the map does not record.
+    match g_vm[vm].map.add(gpa, user, host0, len)
+        Ok(_) => pass
+        Err(e) => return Err(map_errno(e))
     var p: u64 = 0
     while p < pages
-        let hpa: u64 = match host_page(user, p)
-            Some(h) => h
+        let pte: u64 = match host_pte(user, p)
+            Some(e) => e
             None => return Err(Errno.Fault)
-        let mapped: Result<(), Errno> = map_one(vm, gpa + p * VM_PAGE, hpa)
+        let writable: bool = (pte & PTE_WRITABLE) != 0
+        let hpa: u64 = pte & PTE_ADDR_MASK
+        let mapped: Result<(), Errno> = map_one(vm, gpa + p * VM_PAGE, hpa, writable)
         match mapped
             Ok(_) => pass
             Err(e) => return Err(e)
         p += 1
-    match g_vm[vm].map.add(gpa, user, host0, len)
-        Ok(_) => pass
-        Err(e) => return Err(map_errno(e))
     if not g_vm[vm].has_guest
         g_vm[vm].has_guest = true
         g_vm[vm].guest_base = gpa
@@ -555,6 +586,7 @@ pub fn vcpu_alloc(vm_id: i64) -> Option<i64>
             g_vcpu[i].rip_pinned = false
             g_vcpu[i].timer_armed = false
             g_vcpu[i].inject = false
+            g_vcpu[i].raise_ud = false
             g_vcpu[i].timer_vector = 0
             g_vcpu[i].inject_vector = 0
             g_vcpu[i].timer_deadline = 0
@@ -582,6 +614,20 @@ pub fn vcpu_drop(id: i64)
     pmm_free_page(g_vcpu[vi].vmcb_phys)
     g_vcpu[vi].used = false
     g_vcpu[vi].vmcb_phys = 0
+
+# Probe only: run the vCPU's next entry at CPL 3, its segments at DPL 3.
+pub fn vcpu_probe_cpl3(id: i64) -> bool
+    let vi: i64 = vcpu_index(id)
+    if vi < 0 or on_vmx()
+        return false
+    let base: u64 = g_vcpu[vi].vmcb_virt
+    set_seg(base, VMCB_ES, SEG_DATA | 3, SEG_DATA_ATTR | 0x60)
+    set_seg(base, VMCB_CS, SEG_CODE | 3, SEG_CODE_ATTR | 0x60)
+    set_seg(base, VMCB_SS, SEG_DATA | 3, SEG_DATA_ATTR | 0x60)
+    set_seg(base, VMCB_DS, SEG_DATA | 3, SEG_DATA_ATTR | 0x60)
+    st8(base, VMCB_CPL, 3)
+    st32(base, VMCB_CLEAN, 0)
+    true
 
 # Point the guest at `rip` and keep later maps from moving it. False when
 # the vCPU or its VM is already gone.
@@ -709,29 +755,34 @@ fn store_rax(vi: i64, value: i64)
     g_vcpu[vi].gpr[GPR_RAX] = bits
     st64(g_vcpu[vi].vmcb_virt, VMCB_RAX, bits)
 
-# Open, getcwd, mkdir, unlink and rmdir take one path: a pointer and a length.
-fn one_path(nr: u64) -> bool
-    if nr == (Syscall.Open as u64) or nr == (Syscall.Getcwd as u64)
-        return true
-    if nr == (Syscall.Mkdir as u64) or nr == (Syscall.Unlink as u64)
-        return true
-    nr == (Syscall.Rmdir as u64)
-
-# Rename and link take two paths, each a pointer and a length.
-fn two_paths(nr: u64) -> bool
-    nr == (Syscall.Rename as u64) or nr == (Syscall.Link as u64)
-
-# Guest-physical `gpa` for `len` bytes, as the owner's user address.
-# A length of zero is not a buffer. Longer than the cap, or a range that
-# is not one mapped span, is None.
+# Guest-physical `gpa` for `len` bytes, as the owner's user address, or
+# None when it is longer than the cap or not inside one mapped span. A
+# zero-length buffer still has to name a mapped guest byte.
 fn user_buf(vm: i64, gpa: u64, len: u64) -> Option<u64>
-    if len == 0
-        return Some(gpa)
     if len > HYPER_BYTES_MAX
         return None
+    if len == 0
+        return g_vm[vm].map.translate(gpa, 1)
     g_vm[vm].map.translate(gpa, len)
 
-fn hypercall(vi: i64) -> i64
+# A path the handler reads up to its NUL: the NUL has to be the buffer's
+# last byte, so the read stays inside the span the guest lent.
+fn user_cstr_buf(vm: i64, gpa: u64, len: u64) -> Option<u64>
+    if len == 0
+        return None
+    let user: u64 = match user_buf(vm, gpa, len)
+        Some(u) => u
+        None => return None
+    let last: u64 = user + len - 1
+    if uptr_check_read(last as *u8, 1) != 0
+        return None
+    if *(last as *u8) != 0
+        return None
+    Some(user)
+
+# The owner's syscall `nr` with each guest buffer translated to the owner's
+# address. `args` says where the buffers are: hypercall_allowed chose it.
+fn hypercall(vi: i64, args: HyperArgs) -> i64
     let nr: u64 = g_vcpu[vi].gpr[GPR_RAX]
     var a1: u64 = g_vcpu[vi].gpr[GPR_RDI]
     var a2: u64 = g_vcpu[vi].gpr[GPR_RSI]
@@ -740,77 +791,81 @@ fn hypercall(vi: i64) -> i64
     let vm: i64 = vm_index(g_vcpu[vi].vm)
     if vm < 0
         return Errno.Fault as i64
-    if nr == (Syscall.Read as u64) or nr == (Syscall.Write as u64) or nr == (Syscall.DebugPrint as u64) or nr == (Syscall.Getdents64 as u64)
-        match user_buf(vm, a2, a3)
-            Some(user) => a2 = user
-            None => return Errno.Fault as i64
-    else if one_path(nr)
-        match user_buf(vm, a1, a2)
-            Some(user) => a1 = user
-            None => return Errno.Fault as i64
-    else if two_paths(nr)
-        match user_buf(vm, a1, a2)
-            Some(user) => a1 = user
-            None => return Errno.Fault as i64
-        match user_buf(vm, a3, a4)
-            Some(user) => a3 = user
-            None => return Errno.Fault as i64
-    else if nr == (Syscall.Statfs as u64)
-        match user_buf(vm, a1, a2)
-            Some(user) => a1 = user
-            None => return Errno.Fault as i64
-        # Fifteen i64 fields, the same record sys_statfs writes.
-        match user_buf(vm, a3, (15 * 8) as u64)
-            Some(user) => a3 = user
-            None => return Errno.Fault as i64
-    else if nr == (Syscall.Utimensat as u64)
-        # The guest passes the path and its length, then the timespec pair.
-        # The handler wants AT_FDCWD, the NUL-terminated path, and the pair.
-        match user_buf(vm, a1, a2)
-            Some(user) => a2 = user
-            None => return Errno.Fault as i64
-        var times: u64 = 0
-        if a3 != 0
-            match user_buf(vm, a3, (sizeof(Timespec) * 2) as u64)
-                Some(user) => times = user
-                None => return Errno.Fault as i64
-        a1 = (0 - 100) as u64
-        a3 = times
-    else if nr == (Syscall.Stat as u64)
-        match user_buf(vm, a1, a2)
-            Some(user) => a1 = user
-            None => return Errno.Fault as i64
-        match user_buf(vm, a3, sizeof(Stat) as u64)
-            Some(user) => a3 = user
-            None => return Errno.Fault as i64
-    else if nr == (Syscall.Fstat as u64)
-        match user_buf(vm, a2, sizeof(Stat) as u64)
-            Some(user) => a2 = user
-            None => return Errno.Fault as i64
-    else if nr == (Syscall.ClockGettime as u64)
-        match user_buf(vm, a2, sizeof(Timespec) as u64)
-            Some(user) => a2 = user
-            None => return Errno.Fault as i64
-    else if nr == (Syscall.Poll as u64)
-        if a2 > POLL_FDS_MAX
-            return Errno.Inval as i64
-        if a2 > 0
-            match user_buf(vm, a1, a2 * POLL_FD_BYTES)
-                Some(user) => a1 = user
-                None => return Errno.Fault as i64
-    else if nr == (Syscall.Nanosleep as u64)
-        match user_buf(vm, a1, sizeof(Timespec) as u64)
-            Some(user) => a1 = user
-            None => return Errno.Fault as i64
-        if a2 != 0
-            match user_buf(vm, a2, sizeof(Timespec) as u64)
+    let fault: i64 = Errno.Fault as i64
+    match args
+        HyperArgs.Scalars => pass
+        HyperArgs.FdBuf =>
+            match user_buf(vm, a2, a3)
                 Some(user) => a2 = user
-                None => return Errno.Fault as i64
-    else if nr == (Syscall.GetRandom as u64)
-        if a2 != 0
+                None => return fault
+        HyperArgs.Path =>
             match user_buf(vm, a1, a2)
                 Some(user) => a1 = user
-                None => return Errno.Fault as i64
+                None => return fault
+        HyperArgs.TwoPaths =>
+            match user_buf(vm, a1, a2)
+                Some(user) => a1 = user
+                None => return fault
+            match user_buf(vm, a3, a4)
+                Some(user) => a3 = user
+                None => return fault
+        HyperArgs.Statfs =>
+            match user_buf(vm, a1, a2)
+                Some(user) => a1 = user
+                None => return fault
+            # Fifteen i64 fields, the same record sys_statfs writes.
+            match user_buf(vm, a3, (15 * 8) as u64)
+                Some(user) => a3 = user
+                None => return fault
+        HyperArgs.Utimensat =>
+            # The guest passes the path and its length, then the timespec
+            # pair. The handler wants AT_FDCWD, the NUL-terminated path,
+            # and the pair.
+            match user_cstr_buf(vm, a1, a2)
+                Some(user) => a2 = user
+                None => return fault
+            var times: u64 = 0
+            if a3 != 0
+                match user_buf(vm, a3, (sizeof(Timespec) * 2) as u64)
+                    Some(user) => times = user
+                    None => return fault
+            a1 = (0 - 100) as u64
+            a3 = times
+        HyperArgs.Stat =>
+            match user_buf(vm, a1, a2)
+                Some(user) => a1 = user
+                None => return fault
+            match user_buf(vm, a3, sizeof(Stat) as u64)
+                Some(user) => a3 = user
+                None => return fault
+        HyperArgs.Fstat =>
+            match user_buf(vm, a2, sizeof(Stat) as u64)
+                Some(user) => a2 = user
+                None => return fault
+        HyperArgs.ClockGettime =>
+            match user_buf(vm, a2, sizeof(Timespec) as u64)
+                Some(user) => a2 = user
+                None => return fault
+        HyperArgs.Poll =>
+            if a2 > POLL_FDS_MAX
+                return Errno.Inval as i64
+            if a2 > 0
+                match user_buf(vm, a1, a2 * POLL_FD_BYTES)
+                    Some(user) => a1 = user
+                    None => return fault
+        HyperArgs.Nanosleep =>
+            match user_buf(vm, a1, sizeof(Timespec) as u64)
+                Some(user) => a1 = user
+                None => return fault
+            if a2 != 0
+                match user_buf(vm, a2, sizeof(Timespec) as u64)
+                    Some(user) => a2 = user
+                    None => return fault
+        HyperArgs.GetRandom =>
+            if a2 != 0
+                match user_buf(vm, a1, a2)
+                    Some(user) => a1 = user
+                    None => return fault
     g_in_guest = true
     g_run_vcpu = vi
     let result: i64 = syscall_dispatch(nr, a1, a2, a3, a4)
@@ -820,6 +875,20 @@ fn hypercall(vi: i64) -> i64
         g_write_bytes += result
         klog_serial_drain()
     result
+
+# What a VMMCALL or VMCALL exit does next.
+enum CallStep
+    Done(i64)           # step past the call; the value is the guest's rax
+    Undefined           # raise #UD at the call itself
+
+# The hypercall the guest made at privilege `cpl`, if the gate lets it run.
+fn guest_call(vi: i64, cpl: u8) -> CallStep
+    match hypercall_allowed(cpl, g_vcpu[vi].gpr[GPR_RAX])
+        Ok(args) => CallStep.Done(hypercall(vi, args))
+        Err(deny) =>
+            match deny
+                HyperDeny.UserMode => CallStep.Undefined
+                HyperDeny.NotServiced => CallStep.Done(Errno.NoSys as i64)
 
 fn end_vm(vm: i64, code: u32, base: u64) -> i64
     g_vm[vm].dead = true
@@ -849,7 +918,10 @@ fn arm_inject(vi: i64)
     st32(base, VMCB_SHADOW, 0)
     st32(base, VMCB_CLEAN, 0)
     st32(base, VMCB_EVENT, 0)
-    if g_vcpu[vi].inject
+    if g_vcpu[vi].raise_ud
+        st32(base, VMCB_EVENT, ud_event())
+        g_vcpu[vi].raise_ud = false
+    else if g_vcpu[vi].inject
         let event: u32 = g_vcpu[vi].inject_vector | SVM_EVENT_VALID
         st32(base, VMCB_EVENT, event)
         g_vcpu[vi].inject = false
@@ -886,10 +958,12 @@ fn run_loop(vi: i64) -> i64
         if code_hi != 0
             return end_vm(vm, code, base)
         if code == SVM_EXIT_VMMCALL
-            if not advance_rip(base)
-                return end_vm(vm, code, base)
-            let result: i64 = hypercall(vi)
-            store_rax(vi, result)
+            match guest_call(vi, ld8(base, VMCB_CPL))
+                CallStep.Done(result) =>
+                    if not advance_rip(base)
+                        return end_vm(vm, code, base)
+                    store_rax(vi, result)
+                CallStep.Undefined => g_vcpu[vi].raise_ud = true
         else if code == SVM_EXIT_HLT
             if g_vcpu[vi].timer_armed
                 wait_timer(vi)
@@ -924,12 +998,17 @@ fn vmx_run_loop(vi: i64) -> i64
     if not vmx_current(g_vcpu[vi].vmcb_phys)
         return vmx_end(vm, 0, false)
     for _ in 0..EXIT_CAP
-        var info: u32 = 0
-        if g_vcpu[vi].inject
-            info = g_vcpu[vi].inject_vector
-            g_vcpu[vi].inject = false
-        if not vmx_set_intr(info)
-            return vmx_end(vm, 0, false)
+        if g_vcpu[vi].raise_ud
+            g_vcpu[vi].raise_ud = false
+            if not vmx_set_event(ud_event())
+                return vmx_end(vm, 0, false)
+        else
+            var info: u32 = 0
+            if g_vcpu[vi].inject
+                info = g_vcpu[vi].inject_vector
+                g_vcpu[vi].inject = false
+            if not vmx_set_intr(info)
+                return vmx_end(vm, 0, false)
         let step: VmxStep = vmx_launch(@g_vcpu[vi].gpr[0])
         compiler_barrier()
         let failed: bool = (step.reason & VMX_EXIT_ENTRY_FAIL) != 0
@@ -937,9 +1016,12 @@ fn vmx_run_loop(vi: i64) -> i64
             return vmx_end(vm, step.reason, false)
         let basic: u32 = step.reason & VMX_EXIT_BASIC
         if basic == VMX_EXIT_VMCALL
-            if not vmx_skip(step.length)
-                return vmx_end(vm, step.reason, false)
-            remember_rax(vi, hypercall(vi))
+            match guest_call(vi, vmx_ss_cpl(vmx_guest_ss_ar()))
+                CallStep.Done(result) =>
+                    if not vmx_skip(step.length)
+                        return vmx_end(vm, step.reason, false)
+                    remember_rax(vi, result)
+                CallStep.Undefined => g_vcpu[vi].raise_ud = true
         else if basic == VMX_EXIT_HLT
             if not vmx_skip(step.length)
                 return vmx_end(vm, step.reason, false)

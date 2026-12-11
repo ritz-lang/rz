@@ -1,6 +1,7 @@
 # VM and VCPU syscalls. The capability is checked here; svm.ritz runs the
 # guest. A hypercall re-enters the syscall table as the owning process.
 
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
 import ritzlib.strview { StrView }
@@ -20,14 +21,18 @@ import klog { klog, klog_dec }
 import mm.pmm { pmm_alloc_page, pmm_free_page }
 import mm.vmm {
     PTE_PRESENT, PTE_WRITABLE, PTE_USER, PTE_ACCESSED, PTE_DIRTY,
-    vmm_map_page, phys_to_virt,
+    vmm_map_page, vmm_unmap_page, phys_to_virt,
 }
 import proc.table { proc_current_pid }
 import syscall.errno { Errno }
-import vm.guest { guest_write_page, GUEST_PERM_AT, GUEST_TEXT_LEN, GUEST_WOKE_LEN }
+import syscall.runtime.memory { sys_munmap_handler }
+import vm.guest {
+    guest_write_page, GUEST_PERM_AT, GUEST_TEXT_AT, GUEST_SYS_WRITE, GUEST_TEXT_LEN, GUEST_WOKE_LEN,
+}
 import vm.svm {
     vm_svm_present, vm_alloc, vm_free, vm_map_user, vcpu_alloc, vcpu_drop, vcpu_run,
-    vcpu_set_rip, vcpu_rax, vcpu_inject, vm_timer_arm, vm_guest_writes, vm_writes_reset,
+    vcpu_set_rip, vcpu_rax, vcpu_probe_cpl3, vcpu_inject, vm_timer_arm, vm_guest_writes,
+    vm_writes_reset,
 }
 
 # 32 GiB. The low 4 GiB is the boot identity map, so the guest page cannot
@@ -145,6 +150,118 @@ pub fn sys_vcpu_inject_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
 pub fn sys_vm_timer_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     vm_timer_arm(rdi, rsi)
 
+# Where the security probes put their guest code, and the owner page the
+# unmap probe lends the guest: in the owner's mmap region, at a guest page
+# above the boot image.
+const SEC_HYPER_AT: i64 = 0x300
+const SEC_MMAP_VA: u64 = 0x8010000000
+const SEC_GPA: u64 = 0x200000
+const VM_CREATE_NR: u32 = 0xC01
+
+# A guest hypercall of a syscall the hypercall table does not translate is
+# refused: the guest names VmCreate, which takes no pointer and would mint a
+# capability in the owner's table.
+fn sec_guest_untranslated_call(image: [u8], vcpu: i64) -> bool
+    image[SEC_HYPER_AT] = 0xB8
+    image[SEC_HYPER_AT + 1] = (VM_CREATE_NR & 0xFF) as u8
+    image[SEC_HYPER_AT + 2] = ((VM_CREATE_NR >> 8) & 0xFF) as u8
+    image[SEC_HYPER_AT + 3] = 0
+    image[SEC_HYPER_AT + 4] = 0
+    image[SEC_HYPER_AT + 5] = 0x0F
+    image[SEC_HYPER_AT + 6] = 0x01
+    image[SEC_HYPER_AT + 7] = 0xD9
+    image[SEC_HYPER_AT + 8] = 0xF4
+    if sys_vcpu_regs_handler(vcpu as u64, 1, GUEST_GPA + (SEC_HYPER_AT as u64), 0) != 0
+        return vm_fail("sec rip", 0)
+    let ran: i64 = sys_vcpu_run_handler(vcpu as u64, 0, 0, 0)
+    let rax: i64 = sys_vcpu_regs_handler(vcpu as u64, 0, 0, 0)
+    klog("[vm-sec] guest VmCreate hypercall: run ")
+    klog_dec(ran)
+    klog(" rax ")
+    klog_dec(rax)
+    klog("\n")
+    rax < 0
+
+# An owner page a VM maps keeps its frame out of the allocator after the
+# owner unmaps it: the guest would read and write whoever gets it next.
+fn sec_unmap_keeps_guest_frame(vm: i64) -> bool
+    let frame: u64 = pmm_alloc_page()
+    if frame == 0
+        return vm_fail("sec page", 0)
+    let flags: u64 = PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_ACCESSED | PTE_DIRTY
+    if vmm_map_page(SEC_MMAP_VA, frame, flags) != 0
+        pmm_free_page(frame)
+        return vm_fail("sec user-map", 0)
+    let mapped: i64 = sys_vm_map_handler(vm as u64, SEC_GPA, SEC_MMAP_VA, GUEST_LEN)
+    if mapped != 0
+        pmm_free_page(vmm_unmap_page(SEC_MMAP_VA))
+        return vm_fail("sec map", mapped)
+    let unmapped: i64 = sys_munmap_handler(SEC_MMAP_VA, GUEST_LEN, 0, 0)
+    let next: u64 = pmm_alloc_page()
+    klog("[vm-sec] munmap of a guest-mapped page: ")
+    klog_dec(unmapped)
+    klog(if next == frame then " frame reused\n" else " frame kept\n")
+    next != frame
+
+const SEC_USER_AT: i64 = 0x320
+
+fn put_mov32(image: [u8], at: i64, opcode: u8, imm: u32) -> i64
+    image[at] = opcode
+    image[at + 1] = (imm & 0xFF) as u8
+    image[at + 2] = ((imm >> 8) & 0xFF) as u8
+    image[at + 3] = ((imm >> 16) & 0xFF) as u8
+    image[at + 4] = ((imm >> 24) & 0xFF) as u8
+    at + 5
+
+# A VMMCALL from guest ring 3 is not serviced: a container's user code
+# makes a Write hypercall, the one its guest kernel makes, and no byte of
+# it reaches the console.
+fn sec_guest_user_hypercall(image: [u8], vcpu: i64) -> bool
+    var at: i64 = put_mov32(image, SEC_USER_AT, 0xB8, GUEST_SYS_WRITE)
+    at = put_mov32(image, at, 0xBF, 1)
+    at = put_mov32(image, at, 0xBE, (GUEST_GPA + (GUEST_TEXT_AT as u64)) as u32)
+    at = put_mov32(image, at, 0xBA, 3)
+    image[at] = 0x0F
+    image[at + 1] = 0x01
+    image[at + 2] = 0xD9
+    image[at + 3] = 0xF4
+    if sys_vcpu_regs_handler(vcpu as u64, 1, GUEST_GPA + (SEC_USER_AT as u64), 0) != 0
+        return vm_fail("sec user rip", 0)
+    let id: i64 = match vcpu_object(vcpu)
+        Some(n) => n
+        None => return vm_fail("sec vcpu cap", 0)
+    if not vcpu_probe_cpl3(id)
+        return vm_fail("sec cpl3", 0)
+    vm_writes_reset()
+    let ran: i64 = sys_vcpu_run_handler(vcpu as u64, 0, 0, 0)
+    let wrote: i64 = vm_guest_writes()
+    klog("[vm-sec] ring-3 Write hypercall: run ")
+    klog_dec(ran)
+    klog(" bytes written ")
+    klog_dec(wrote)
+    klog("\n")
+    wrote == 0
+
+# A VM of its own for the ring-3 probe, which ends the VM it runs: the
+# guest page at GUEST_GPA again.
+fn sec_user_vm(image: [u8]) -> bool
+    let vm: i64 = sys_vm_create_handler(0, 0, 0, 0)
+    if vm <= 0
+        return vm_fail("sec vm", vm)
+    let vcpu: i64 = sys_vcpu_create_handler(vm as u64, 0, 0, 0)
+    if vcpu <= 0
+        return vm_fail("sec vcpu", vcpu)
+    let mapped: i64 = sys_vm_map_handler(vm as u64, GUEST_GPA, GUEST_USER, GUEST_LEN)
+    if mapped != 0
+        return vm_fail("sec user map", mapped)
+    sec_guest_user_hypercall(image, vcpu)
+
+# The vCPU a capability handle names, or None when it names none.
+fn vcpu_object(packed: i64) -> Option<i64>
+    match cap_object(packed as u64, CAP_TYPE_VCPU, CAP_RIGHT_READ)
+        Ok(id) => Some(id as i64)
+        Err(_) => None
+
 fn vm_fail(why: StrView, code: i64) -> bool
     klog("[vm] ")
     klog(why)
@@ -222,16 +339,26 @@ pub fn vm_boot_test() -> bool
         pmm_free_page(page)
         return vm_fail("perm-run", perm_run)
     let perm: i64 = sys_vcpu_regs_handler(vcpu as u64, 0, 0, 0)
-    if perm != (Errno.Perm as i64)
+    if perm != (Errno.NoSys as i64)
         pmm_free_page(page)
         return vm_fail("perm", perm)
+    let image: [u8] = span_from_ptr<u8>(virt as *u8, GUEST_LEN as i64)
+    let refused_call: bool = sec_guest_untranslated_call(image, vcpu)
+    let kept_frame: bool = sec_unmap_keeps_guest_frame(vm)
+    if not refused_call or not kept_frame
+        pmm_free_page(page)
+        return vm_fail("sec", 0)
     if sys_vcpu_regs_handler(vcpu as u64, 1, 0, 0) != 0
         pmm_free_page(page)
         return vm_fail("rip0", 0)
     let fault: i64 = sys_vcpu_run_handler(vcpu as u64, 0, 0, 0)
-    pmm_free_page(page)
     if fault != (Errno.Fault as i64)
+        pmm_free_page(page)
         return vm_fail("unmapped", fault)
+    let refused_user: bool = sec_user_vm(image)
+    pmm_free_page(page)
+    if not refused_user
+        return vm_fail("sec user", 0)
     if not interrupts_reach_cpu()
         return vm_fail("no interrupt after a guest run", 0)
     klog("[vm] owner survived\n")

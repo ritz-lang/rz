@@ -62,11 +62,16 @@ a project with them (stage L8).
 
 - **Guest memory is the owner's own memory.** MAP places a range of the
   host process's anonymous memory at a guest physical address. The kernel
-  never grants a guest more than its owner already has.
+  never grants a guest more than its owner already has: a page the owner
+  cannot write is read-only to the guest, and the owner cannot unmap a
+  range a live VM maps (Busy).
 - **A hypercall is a syscall of the owning process.** When lxk executes
   `vmcall` (or `vmmcall`), the kernel takes the VM exit and dispatches
   it through the ordinary native syscall table, with the owning process's
-  capabilities. Buffer addresses are guest physical, and the kernel
+  capabilities. Only guest CPL 0 may make one: from guest user code the
+  instruction raises #UD. Only the calls `vm/hcall.ritz` names are
+  dispatched, no VM or vCPU call among them; any other number returns
+  NoSys. Buffer addresses are guest physical, and the kernel
   translates them through the VM's memory map. So lxk opens files, talks to
   netd and reads the tty with the **same native ABI** as any Ritz program,
   bounded by the same capabilities. No userspace monitor sits on the path,
