@@ -1,0 +1,177 @@
+# tuple_scope: which tuple types are templates. A tuple over a type
+# parameter in scope where it is spelt (`-> (T, T)` in `fn f<T>`) is a
+# template that monomorph substitutes; any other is a type. The item that
+# spells a tuple claims it (type_tuple's TupleUse, tn_claim's TnScope), and
+# at module end each spelling is settled to a registry entry of its role.
+import ast
+import ast_expr_syntax   # parser_new
+import ast_type_syntax   # the tuple registry
+import ritzlib.memory
+import ritzlib.strview
+
+# Is `name` a generic parameter of any fn, struct, impl or method in m?
+fn module_names_type_param(m: *Module, name_sv: StrView) -> bool
+    var f: *FnDef = m.functions
+    while f != null
+        if type_params_name(f.type_params, name_sv)
+            return true
+        f = f.next
+    var st: *StructDef = m.structs
+    while st != null
+        if type_params_name(st.type_params, name_sv)
+            return true
+        st = st.next
+    var ib: *ImplBlock = m.impls
+    while ib != null
+        if type_params_name(ib.type_params, name_sv)
+            return true
+        var mt: *FnDef = ib.methods
+        while mt != null
+            if type_params_name(mt.type_params, name_sv)
+                return true
+            mt = mt.next
+        ib = ib.next
+    return false
+
+# The type parameters in scope where a tuple is spelt: its item's own and
+# its impl's. A spelling no item claimed falls back to every parameter its
+# module declares.
+struct TupleScope
+    inner: *TypeParam
+    outer: *TypeParam
+    wide: *Module       # the module, for an unclaimed spelling; else null
+
+fn tuple_scope_names(sc: @TupleScope, name_sv: StrView) -> bool
+    if sc.wide != null
+        return module_names_type_param(sc.wide, name_sv)
+    type_params_name(sc.inner, name_sv) or type_params_name(sc.outer, name_sv)
+
+# Append `name_sv` to the parameter list `acc` unless it is there.
+fn tuple_param_add(acc: *TypeParam, name_sv: StrView) -> *TypeParam
+    if type_params_name(acc, name_sv)
+        return acc
+    let tp: *TypeParam = calloc(1, sizeof(TypeParam)) as *TypeParam
+    tp.name = name_sv
+    tp.next = acc
+    return tp
+
+# The parameters in scope that the struct-type name `name` names: a
+# `$`-component that is one (`T`, `Vec$T`), or one a component that is a
+# tuple names (`tuple_T_T`, `Vec$tuple_K_V`), added to `acc`.
+fn tuple_name_params(ctx: *ParseCtx, sc: @TupleScope, name: StrView, acc: *TypeParam) -> *TypeParam
+    var out: *TypeParam = acc
+    var pos: i32 = 0
+    while pos < name.len
+        var end: i32 = pos
+        while end < name.len and name.get(end) != '$'
+            end = end + 1
+        let piece: StrView = name.skip(pos).take(end - pos)
+        if tuple_scope_names(sc, piece)
+            out = tuple_param_add(out, piece)
+        else
+            let inner: *StructDef = tuple_reg_find(ctx, piece)
+            if inner != null
+                var f: *StructField = inner.fields
+                while f != null
+                    if f.field_type == TypeKind.Struct and f.field_type_name.ptr != null
+                        out = tuple_name_params(ctx, sc, f.field_type_name, out)
+                    f = f.next
+        pos = end + 1
+    out
+
+fn field_points(f: *StructField) -> bool
+    let k: TypeKind = f.field_type
+    k == TypeKind.Ptr or k == TypeKind.PtrPtr or k == TypeKind.Ref or k == TypeKind.MutRef
+
+# The parameters in scope that a tuple's elements name: by value, inside a
+# generic argument or a nested tuple, or as the pointee of `*T`, `**T`, `@T`
+# or `@&T`, which tuple_subst substitutes.
+fn tuple_def_params(ctx: *ParseCtx, sc: @TupleScope, def: *StructDef) -> *TypeParam
+    var params: *TypeParam = null
+    var f: *StructField = def.fields
+    while f != null
+        if f.field_type_name.ptr != null
+            if f.field_type == TypeKind.Struct
+                params = tuple_name_params(ctx, sc, f.field_type_name, params)
+            else if field_points(f) and tuple_scope_names(sc, f.field_type_name)
+                params = tuple_param_add(params, f.field_type_name)
+        f = f.next
+    params
+
+# Give the spelling `name_sv` an entry over `params`: a template when it
+# names a parameter in scope, else a type. The entry type_tuple made this
+# module takes the first role asked of it; a second role gets its own
+# entry of the same spelling, a type placed in m, a template in no module.
+fn tuple_settle(p: *Parser, name_sv: StrView, params: *TypeParam)
+    if tuple_reg_over(p.ctx, name_sv, params) != null
+        return
+    var r: *TupleReg = p.ctx.tuple_regs
+    var any: *TupleReg = null
+    while r != null
+        if r.def.name.eq(name_sv)
+            if r.fresh == 1
+                r.fresh = 0
+                r.def.type_params = params
+                return
+            if any == null
+                any = r
+        r = r.next
+    if any == null
+        return
+    let def: *StructDef = parser_new<StructDef>(p)
+    *def = *any.def
+    def.next = null
+    def.fields = null
+    def.type_params = params
+    var last: *StructField = null
+    var f: *StructField = any.def.fields
+    while f != null
+        let nf: *StructField = parser_new<StructField>(p)
+        *nf = *f
+        nf.next = null
+        if last == null
+            def.fields = nf
+        else
+            last.next = nf
+        last = nf
+        f = f.next
+    tuple_reg_place(tuple_reg_add(p.ctx, def, any.elems), p.module)
+
+# Settle the spellings `uses`, those of one role: the types (want_template
+# false) or the templates.
+fn tuple_settle_uses(p: *Parser, sc: @TupleScope, uses: *TupleUse, want_template: bool)
+    var u: *TupleUse = uses
+    while u != null
+        let r: *TupleReg = tuple_reg_lookup(p.ctx, u.name)
+        if r != null
+            let params: *TypeParam = tuple_def_params(p.ctx, sc, r.def)
+            if (params != null) == want_template
+                tuple_settle(p, u.name, params)
+        u = u.next
+
+fn tuple_settle_role(p: *Parser, want_template: bool)
+    let wide: TupleScope = TupleScope { inner: null, outer: null, wide: p.module }
+    tuple_settle_uses(p, @wide, p.ctx.tuple_pending, want_template)
+    var s: *TnScope = p.ctx.tn_scopes
+    while s != null and s != p.ctx.tuple_marked
+        let sc: TupleScope = TupleScope { inner: s.inner, outer: s.outer, wide: null }
+        tuple_settle_uses(p, @sc, s.tuples, want_template)
+        s = s.next
+
+# AGAST #2975: a tuple over a generic parameter (`-> (T, T)` in `fn f<T>`,
+# `(K, V)` in `impl<K, V>`) is a template, as a generic struct is: its
+# StructDef takes the parameters it names as type_params, so it is never
+# emitted (a `%tuple_T_T = {%T, %T}` is invalid IR), and each instantiation
+# substitutes it (monomorph's tuple_subst: `tuple_i32_i32` at T = i32).
+# A parameter is one in scope where the tuple is spelt: `(E, i64)` over a
+# user struct E is a type even when another item declares `<T, E>`. Types
+# settle first, so this module's own entry is the one it emits.
+pub fn tuple_mark_generic(p: *Parser)
+    tuple_settle_role(p, false)
+    tuple_settle_role(p, true)
+    p.ctx.tuple_pending = null
+    p.ctx.tuple_marked = p.ctx.tn_scopes
+    var r: *TupleReg = p.ctx.tuple_regs
+    while r != null
+        r.fresh = 0
+        r = r.next

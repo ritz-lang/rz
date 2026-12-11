@@ -232,16 +232,18 @@ pub fn tr_var_inner_pointee(tr: *TypeRef) -> i32
 
 # The item whose action is running claims every pending note.
 pub fn tn_claim(p: *Parser, inner: *TypeParam, f: *FnDef)
-    if p.ctx.tn_pending == null
+    if p.ctx.tn_pending == null and p.ctx.tuple_pending == null
         return
     let s: *TnScope = parser_new<TnScope>(p)
     s.inner = inner
     s.outer = null
     s.notes = p.ctx.tn_pending
+    s.tuples = p.ctx.tuple_pending
     s.fn_def = f
     s.next = p.ctx.tn_scopes
     p.ctx.tn_scopes = s
     p.ctx.tn_pending = null
+    p.ctx.tuple_pending = null
 
 # The name a `-> T` return gives the fn, from the parser state its type_spec
 # just left: a struct, the pointee of a `-> *T` / `-> **U` / `-> @T`, or
@@ -1495,16 +1497,56 @@ fn tuple_index_name(p: *Parser, i: i32) -> StrView
     var digits: [20]u8
     parser_join2(p, fmt_i64_into(@digits, i as i64), "")
 
-# The registered tuple spelled (name, len), or null.
+# The registered tuple spelled `name_sv`, or null. A spelling can be both a
+# type and a template (`(E, i64)` over a user struct E, and in `fn f<E>`):
+# the type is the one returned.
 pub fn tuple_reg_lookup(ctx: *ParseCtx, name_sv: StrView) -> *TupleReg
+    var template: *TupleReg = null
     var r: *TupleReg = ctx.tuple_regs
     while r != null
         if r.def.name.eq(name_sv)
+            if r.def.type_params == null
+                return r
+            if template == null
+                template = r
+        r = r.next
+    template
+
+# The template spelled `name_sv` over the parameter `type_param`, or null.
+pub fn tuple_reg_template(ctx: *ParseCtx, name_sv: StrView, type_param: StrView) -> *TupleReg
+    var r: *TupleReg = ctx.tuple_regs
+    while r != null
+        if r.def.name.eq(name_sv) and type_params_name(r.def.type_params, type_param)
             return r
         r = r.next
-    return null
+    null
 
-fn tuple_reg_find(ctx: *ParseCtx, name_sv: StrView) -> *StructDef
+# True when a and b name the same parameters, in any order.
+fn type_params_same(a: *TypeParam, b: *TypeParam) -> bool
+    var na: i32 = 0
+    var tp: *TypeParam = a
+    while tp != null
+        if not type_params_name(b, tp.name)
+            return false
+        na += 1
+        tp = tp.next
+    var nb: i32 = 0
+    tp = b
+    while tp != null
+        nb += 1
+        tp = tp.next
+    na == nb
+
+# The entry spelled `name_sv` over exactly `params` (null: the type), or null.
+pub fn tuple_reg_over(ctx: *ParseCtx, name_sv: StrView, params: *TypeParam) -> *TupleReg
+    var r: *TupleReg = ctx.tuple_regs
+    while r != null
+        if r.fresh == 0 and r.def.name.eq(name_sv) and type_params_same(r.def.type_params, params)
+            return r
+        r = r.next
+    null
+
+pub fn tuple_reg_find(ctx: *ParseCtx, name_sv: StrView) -> *StructDef
     let r: *TupleReg = tuple_reg_lookup(ctx, name_sv)
     if r == null
         return null
@@ -1551,6 +1593,10 @@ pub fn type_tuple(p: *Parser, elems: *TupleElem) -> *TypeRef
         cur = cur.next
     *(name + pos) = 0
     let name_sv: StrView = StrView { ptr: name, len: pos as i64 }
+    let spelt: *TupleUse = parser_new<TupleUse>(p)
+    spelt.name = name_sv
+    spelt.next = p.ctx.tuple_pending
+    p.ctx.tuple_pending = spelt
     if tuple_reg_find(p.ctx, name_sv) == null
         var fields: *StructField = null
         var last: *StructField = null
@@ -1872,103 +1918,17 @@ fn tuple_resolve_fn(ctx: *ParseCtx, f: *FnDef)
     tuple_resolve_stmts(ctx, f.body, ctx.tuple_ret_slot)
     ctx.tuple_ret_slot = null
 
-fn type_params_name(tp: *TypeParam, name_sv: StrView) -> bool
+pub fn type_params_name(tp: *TypeParam, name_sv: StrView) -> bool
     while tp != null
         if tp.name.eq(name_sv)
             return true
         tp = tp.next
     return false
 
-# Is `name` a generic parameter of any fn, struct, impl or method in m?
-fn module_names_type_param(m: *Module, name_sv: StrView) -> bool
-    var f: *FnDef = m.functions
-    while f != null
-        if type_params_name(f.type_params, name_sv)
-            return true
-        f = f.next
-    var st: *StructDef = m.structs
-    while st != null
-        if type_params_name(st.type_params, name_sv)
-            return true
-        st = st.next
-    var ib: *ImplBlock = m.impls
-    while ib != null
-        if type_params_name(ib.type_params, name_sv)
-            return true
-        var mt: *FnDef = ib.methods
-        while mt != null
-            if type_params_name(mt.type_params, name_sv)
-                return true
-            mt = mt.next
-        ib = ib.next
-    return false
-
-# Append (name, len) to the parameter list `acc` unless it is there.
-fn tuple_param_add(acc: *TypeParam, name_sv: StrView) -> *TypeParam
-    if type_params_name(acc, name_sv)
-        return acc
-    let tp: *TypeParam = calloc(1, sizeof(TypeParam)) as *TypeParam
-    tp.name = name_sv
-    tp.next = acc
-    return tp
-
-# The generic parameters of m that the struct-type name (name, len) names:
-# a `$`-component that is one (`T`, `Vec$T`), or one a component that is a
-# tuple names (`tuple_T_T`, `Vec$tuple_K_V`), added to `acc`.
-fn tuple_name_params(ctx: *ParseCtx, m: *Module, name: StrView, acc: *TypeParam) -> *TypeParam
-    var out: *TypeParam = acc
-    var pos: i32 = 0
-    while pos < name.len
-        var end: i32 = pos
-        while end < name.len and name.get(end) != '$'   # '$'
-            end = end + 1
-        if module_names_type_param(m, name.skip(pos).take(end - pos))
-            out = tuple_param_add(out, name.skip(pos).take(end - pos))
-        else
-            let inner: *StructDef = tuple_reg_find(ctx, name.skip(pos).take(end - pos))
-            if inner != null
-                var f: *StructField = inner.fields
-                while f != null
-                    if f.field_type == TypeKind.Struct and f.field_type_name.ptr != null
-                        out = tuple_name_params(ctx, m, f.field_type_name, out)
-                    f = f.next
-        pos = end + 1
-    out
-
-# AGAST #2975: a tuple over a generic parameter (`-> (T, T)` in `fn f<T>`,
-# `(K, V)` in `impl<K, V>`) is a template, as a generic struct is: its
-# StructDef takes the parameters it names as type_params, so it is never
-# emitted (a `%tuple_T_T = {%T, %T}` is invalid IR), and each instantiation
-# substitutes it (monomorph's tuple_subst: `tuple_i32_i32` at T = i32).
-# So is one whose element points at a parameter (`(*T, i32)`, `(@T, i32)`,
-# AGAST #3173; `(**T, i32)`, #3184): tuple_subst substitutes the pointee.
-# Checks the spellings this module registered, against every generic
-# parameter name it declares.
-fn tuple_mark_generic(p: *Parser)
-    var r: *TupleReg = p.ctx.tuple_regs
-    while r != null and r.fresh == 1
-        r.fresh = 0
-        var params: *TypeParam = null
-        var f: *StructField = r.def.fields
-        while f != null
-            if f.field_type == TypeKind.Struct and f.field_type_name.ptr != null
-                params = tuple_name_params(p.ctx, p.module, f.field_type_name, params)
-                f = f.next
-            else if (f.field_type == TypeKind.Ptr or f.field_type == TypeKind.PtrPtr or f.field_type == TypeKind.Ref or f.field_type == TypeKind.MutRef) and f.field_type_name.ptr != null and module_names_type_param(p.module, f.field_type_name)
-                # AGAST #3173: `*T` / `@T` / `@&T`, and `**T` (#3184);
-                # tuple_subst substitutes the pointee.
-                params = tuple_param_add(params, f.field_type_name)
-                f = f.next
-            else
-                f = f.next
-        r.def.type_params = params
-        r = r.next
-
-# Module end: name every tuple literal of this module from its slot, and
-# mark each tuple over a generic parameter a template.  A literal left nameless is
-# named by the emitter (tuple_lit_name, AGAST #3005).
+# Module end: name every tuple literal of this module from its slot, once
+# tuple_mark_generic has settled which tuples are templates.  A literal left
+# nameless is named by the emitter (tuple_lit_name, AGAST #3005).
 pub fn tuple_resolve_module(p: *Parser)
-    tuple_mark_generic(p)
     if p.ctx.tuple_lits == 0
         return
     p.ctx.tuple_p = p

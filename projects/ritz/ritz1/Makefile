@@ -56,6 +56,7 @@ SOURCES = \
 	ast_helpers \
 	ast_expr_syntax \
 	ast_type_syntax \
+	tuple_scope \
 	ast_stmt_syntax \
 	child_block \
 	ast_query \
