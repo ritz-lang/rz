@@ -97,6 +97,7 @@ maps onto it one for one:
 
 | Preset | Today | As `iris.core` |
 |---|---|---|
+| Tiled | the workspace's `wm/splits.ritz` tree: nested two-way `Split(Columns)` / `Split(Rows)`, equal weights | the same nesting of `row`s and `column`s, each leaf `.grow(1)` |
 | Vsplit | `Split(Columns)`, equal weights | `row().gap(GAP)`, each leaf `.grow(1)` |
 | Hsplit | `Split(Rows)`, equal weights | `column().gap(GAP)`, each leaf `.grow(1)` |
 | Bento | fixed trees: 1 fills, 2 side by side, 3 a 2:1 master and two stacked, 4 a 2×2, 5+ two balanced rows | the same nesting: `row` of a `.grow(2)` master and a `column`; a 2×2 `grid`; 5+ a `column` of two `row`s |
