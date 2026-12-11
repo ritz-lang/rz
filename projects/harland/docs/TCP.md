@@ -264,7 +264,14 @@ byte is never acknowledged and then dropped.
 Per-connection caps are `SND_CAP` (256 KiB), the receive hold (256 KiB)
 and the reassembly area: the out-of-order queue (`OOO_MAX * MAX_SEG`)
 plus the staging arena (`RCV_ARENA`) a gap fill is gathered into. An in-order segment with an empty queue is not copied; `event_data` borrows it until the next entry point. The table
-cap is `MAX_CONN = 32` connections plus listeners. An attachment that
+cap is `MAX_CONN = 256` connections plus listeners, each with its own send
+slot (`SEND_SLOTS`). The send slots are `.bss`, which the loader maps on
+demand, and the receive holds are anonymous memory netd maps at bring-up
+(`tcp_hold_map`), so a connection costs memory only for the bytes its rings
+have held. An active open past the cap is `OpenError.TableFull`:
+the app's `EV_ERROR` status is `ENFILE` (-23), libnet's `NetError.Full`;
+with no ephemeral port free it is `EADDRNOTAVAIL` (-99). A SYN past the cap
+is dropped. An attachment that
 stops consuming fills the hold, the window closes at zero and the peer
 stalls; the service, other connections and the rest of netd keep
 running.
@@ -275,8 +282,8 @@ There is no timer thread. netd's pinned loop (`RING2_NET.md "Polling on a
 dedicated core"`) calls `table.on_timer(now_ms)` once per turn, before it
 sleeps; the call returns the actions of every timer that is due. A
 connection carries one `next_deadline_ms` for the timer that matters now,
-because `MAX_CONN` is 32 and a linear scan of the table is a few
-nanoseconds. A timer wheel or a min-heap buys nothing at this size and
+because `MAX_CONN` is 256 and a linear scan of the table is about a
+microsecond. A timer wheel or a min-heap buys nothing at this size and
 costs code and memory the kernel does not need; if `MAX_CONN` grows past
 a few hundred, revisit this paragraph.
 

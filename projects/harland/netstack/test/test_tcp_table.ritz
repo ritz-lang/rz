@@ -7,10 +7,10 @@ import ritzlib.net_addr { IpAddr, Ipv6Addr }
 import netstack.ipv4 { ip_from_v4 }
 import netstack.tcp.segment { Segment, TCP_SYN, TCP_RST, TCP_ACK }
 import netstack.tcp.conn {
-    Conn, TcpState, AppCommand, Rng,
+    Conn, TcpState, AppCommand, Rng, SEND_SLOTS,
 }
 import netstack.tcp.table {
-    ConnTable, table_open_active,
+    ConnTable, OpenError, table_open_active,
     EPHEMERAL_MIN, EPHEMERAL_MAX, MAX_CONN,
 }
 
@@ -128,8 +128,8 @@ fn test_active_open_does_not_reuse_a_time_wait_tuple() -> i32
     let opened = match table_open_active<ZeroRng>(
         @&g_table, client_ip(), server_ip(), SERVER_PORT, 2, @&rng
     )
-        Some(s) => s
-        None => return 2
+        Ok(s) => s
+        Err(_) => return 2
     assert opened != i, "a new slot, not the TIME-WAIT one"
     let port = g_table.conn(opened).local_port
     assert port == EPHEMERAL_MIN + 1, "the scan skipped TIME-WAIT"
@@ -195,11 +195,11 @@ fn test_active_open_takes_a_port_and_isn_from_the_rng() -> i32
     g_table.init()
     var rng = SeededRng { s: 0x0BADC0DE }
     let first = match table_open_active(@&g_table, client_ip(), server_ip(), SERVER_PORT, 1, @&rng)
-        Some(i) => i
-        None => return 1
+        Ok(i) => i
+        Err(_) => return 1
     let second = match table_open_active(@&g_table, client_ip(), server_ip(), SERVER_PORT, 2, @&rng)
-        Some(i) => i
-        None => return 2
+        Ok(i) => i
+        Err(_) => return 2
     assert first != second, "two slots"
     let port1 = g_table.conn(first).local_port
     assert port1 >= EPHEMERAL_MIN and port1 <= EPHEMERAL_MAX, "an ephemeral port"
@@ -287,10 +287,56 @@ fn test_v6_active_open_keeps_its_addresses() -> i32
     g_table.init()
     var rng = SeededRng { s: 0x0BADC0DE }
     let i = match table_open_active(@&g_table, client_ip6(), server_ip6(), SERVER_PORT, 1, @&rng)
-        Some(i) => i
-        None => return 1
+        Ok(i) => i
+        Err(_) => return 1
     let c = g_table.conn(i)
     assert c.local_ip.equals(@cl6) and c.remote_ip.equals(@sv6), "the IPv6 ends"
     let port = c.local_port
     assert g_table.lookup(@cl6, port, @sv6, SERVER_PORT).is_some(), "found by its tuple"
+    0
+
+[[test]]
+fn test_the_table_holds_256_connections_each_with_its_own_send_slot() -> i32
+    assert MAX_CONN == 256, "256 connections"
+    assert SEND_SLOTS == MAX_CONN, "one send slot per connection"
+    g_table.init()
+    var rng = SeededRng { s: 0x0BADC0DE }
+    let one: [1]u8 = [0x5A]
+    for n in 0..MAX_CONN
+        let handle: u32 = n as u32 + 1
+        match table_open_active(@&g_table, client_ip(), server_ip(), SERVER_PORT, handle, @&rng)
+            Ok(i) =>
+                g_table.conn(i).state = TcpState.Established
+            Err(_) =>
+                assert false, "a free slot opens"
+    assert g_table.count() == MAX_CONN, "every slot is live"
+    # Each connection queues one byte; no connection takes another's slot.
+    for i in 0..MAX_CONN
+        assert g_table.conn(i).queue_write(@one) == 1, "the byte is queued"
+    var slots: [256]bool = [false; 256]
+    for i in 0..MAX_CONN
+        let slot = g_table.conn(i).send_slot()
+        assert slot >= 0 and slot < SEND_SLOTS, "a send slot"
+        assert not slots[slot], "no two connections share a send slot"
+        slots[slot] = true
+    0
+
+[[test]]
+fn test_an_active_open_past_the_cap_is_table_full() -> i32
+    g_table.init()
+    var rng = SeededRng { s: 0x0BADC0DE }
+    for n in 0..MAX_CONN
+        let handle: u32 = n as u32 + 1
+        match table_open_active(@&g_table, client_ip(), server_ip(), SERVER_PORT, handle, @&rng)
+            Ok(_) => pass
+            Err(_) => return 1
+    match table_open_active(@&g_table, client_ip(), server_ip(), SERVER_PORT, 9999, @&rng)
+        Ok(_) =>
+            assert false, "the table is full"
+        Err(e) =>
+            match e
+                TableFull => pass
+                NoPort =>
+                    assert false, "full, not out of ports"
+    assert g_table.count() == MAX_CONN, "nothing was evicted"
     0

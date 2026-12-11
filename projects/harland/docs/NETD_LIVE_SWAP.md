@@ -82,7 +82,8 @@ What survives a swap:
    window rolls back (section 5).
 
 **The blackout runs from Freeze to Activate**, serialize and restore included.
-Snapshotting 32 connections with full buffers is a few MiB of copying, a few
+Snapshotting the live connections (at most `MAX_CONN`, 256) copies only the
+bytes their buffers hold: with a few dozen busy, a few MiB of copying, a few
 ms. The budget is under 20 ms on KVM,
 measured and logged by every swap. TCP peers see a short delay, far below the
 200 ms minimum RTO, so nothing is retransmitted unless the RX ring
