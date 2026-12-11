@@ -1,0 +1,163 @@
+# webm: a WebM or Matroska file's tracks and frame table.
+#
+#     EBML                the header: DocType "webm" or "matroska"
+#     Segment
+#         Info            the clock: TimestampScale, Duration (webm_tracks)
+#         Tracks          one TrackEntry per track (webm_tracks)
+#         Cluster ...     the frames, as SimpleBlocks and BlockGroups (webm_blocks)
+#         SeekHead, Cues, Tags, ... skipped
+#
+# `webm_open` reads the headers and walks every cluster's block headers to
+# build the frame table; payloads stay in the source until `read_frame`
+# asks for one. Every size is checked against the element that holds it,
+# and the file against the source's size. A Segment or Cluster of unknown
+# size (a live stream) runs to the end of the source, or to the next
+# segment-level element.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+
+pub import media.webm_types {
+    AudioTrack, Codec, DocType, Extent, Frame, Required, Timescale, Track, TrackKind, VideoTrack,
+    WebmError
+}
+import media.ebml { Element }
+import media.source { ByteSource }
+import media.webm_blocks { ID_CLUSTER, FrameSink, read_cluster }
+import media.webm_tracks {
+    ID_INFO, ID_SEGMENT, ID_TRACKS, Info, default_info, element_at, read_ebml_header, read_info,
+    read_tracks
+}
+
+# An opened WebM or Matroska file: its tracks and where each frame is. It
+# does not hold the source; read payloads from the same source with
+# `read_frame`.
+pub struct Webm
+    doc_type: DocType
+    timescale: Timescale
+    duration: Option<f64>       # in ticks, as the file claims
+    tracks: Vec<Track>
+    frames: Vec<Frame>        # in file order
+
+impl Webm
+    # The number of tracks.
+    pub fn track_count(self: @Webm) -> i64
+        self.tracks.len()
+
+    # Track `n` in file order, or None when there is no such track.
+    pub fn track(self: @Webm, n: i64) -> Option<Track>
+        if n < 0 or n >= self.tracks.len()
+            return None
+        Some(self.tracks[n])
+
+    # The number of frames in the table.
+    pub fn frame_count(self: @Webm) -> i64
+        self.frames.len()
+
+    # Frame `i` in file order, or None past the last.
+    pub fn frame(self: @Webm, i: i64) -> Option<Frame>
+        if i < 0 or i >= self.frames.len()
+            return None
+        Some(self.frames[i])
+
+    # Tick `pts` in microseconds; None when that does not fit an i64.
+    pub fn time_us(self: @Webm, pts: i64) -> Option<i64>
+        self.timescale.time_us(pts)
+
+    # The number of the frame to resume `track` from for `time_us`: its
+    # last keyframe at or before that time, or its first keyframe when the
+    # time is before it. None when the track does not exist or has no
+    # keyframe.
+    pub fn seek(self: @Webm, track: i64, time_us: i64) -> Option<i64>
+        if track < 0 or track >= self.tracks.len()
+            return None
+        var found: Option<i64> = None
+        for i in 0..self.frames.len()
+            let p: Frame = self.frames[i]
+            if p.track != track or not p.keyframe
+                continue
+            let at_or_before: bool = match self.time_us(p.pts)
+                Some(t) => t <= time_us
+                None => p.pts < 0
+            if not at_or_before
+                return Some(found.unwrap_or(i))
+            found = Some(i)
+        found
+
+
+# The Segment's children: Info, Tracks and the clusters' frames. The
+# Tracks must come before the first Cluster.
+fn read_segment<S: ByteSource>(src: @&S, segment: @Element, doc: DocType) -> Result<Webm, WebmError>
+    var info: Info = default_info()
+    var tracks: Vec<Track> = vec_new<Track>()
+    var have_tracks: bool = false
+    var sink = FrameSink { frames: vec_new<Frame>(), timestamp_scale_ns: info.timestamp_scale_ns }
+    var at: i64 = segment.data_at
+    while at < segment.data_end()
+        let e: Element = element_at(src, at, segment.data_end())?
+        if e.id == ID_INFO
+            info = read_info(src, @e)?
+            sink.timestamp_scale_ns = info.timestamp_scale_ns
+            at = e.data_end()
+        else if e.id == ID_TRACKS and not have_tracks
+            tracks = read_tracks(src, @e)?
+            have_tracks = true
+            at = e.data_end()
+        else if e.id == ID_CLUSTER
+            if not have_tracks
+                return Err(WebmError.Missing(Required.Tracks))
+            at = read_cluster(src, @e, @tracks, @&sink)?
+        else if e.unknown_size
+            return Err(WebmError.BadSize(e.at))
+        else
+            at = e.data_end()
+    if not have_tracks
+        return Err(WebmError.Missing(Required.Tracks))
+    Ok(Webm {
+        doc_type: doc, timescale: Timescale { timestamp_scale_ns: info.timestamp_scale_ns },
+        duration: info.duration, tracks: tracks, frames: sink.frames
+    })
+
+
+# The WebM or Matroska file in `src`: its tracks and frame table, read
+# without reading a payload. Err names the first thing refused: NotEbml,
+# NotWebm, BadVersion, BadId, BadSize, Oversized, BadValue, Missing
+# (Segment or Tracks, or Tracks after the first Cluster), BadTimestampScale,
+# BadTrack, DuplicateTrack, Encoded, UnknownTrack, BadBlock, TooManyTracks,
+# TooManyFrames, or Io from the source.
+pub fn webm_open<S: ByteSource>(src: @&S) -> Result<Webm, WebmError>
+    let (doc, header_end) = read_ebml_header(src)?
+    var at: i64 = header_end
+    while at < src.size()
+        let e: Element = element_at(src, at, src.size())?
+        if e.id == ID_SEGMENT
+            return read_segment(src, @e, doc)
+        at = e.data_end()
+    Err(WebmError.Missing(Required.Segment))
+
+
+# Frame `frame`'s payload, read from `src` into the front of `buf`: a view
+# of those bytes. Err(BufferTooSmall(size)) when `buf` cannot hold it;
+# Err(Io) when the read fails.
+pub fn read_frame<S: ByteSource>(
+    src: @&S, frame: @Frame, buf: Span<u8>
+) -> Result<[u8], WebmError>
+    read_extent(src, Extent { offset: frame.offset, size: frame.size }, buf)
+
+
+# Track `track`'s CodecPrivate bytes (empty when it has none) in the front
+# of `buf`, as read_frame.
+pub fn read_codec_private<S: ByteSource>(
+    src: @&S, track: @Track, buf: Span<u8>
+) -> Result<[u8], WebmError>
+    read_extent(src, track.codec_private, buf)
+
+
+fn read_extent<S: ByteSource>(src: @&S, extent: Extent, buf: Span<u8>) -> Result<[u8], WebmError>
+    if extent.size > buf.len
+        return Err(WebmError.BufferTooSmall(extent.size))
+    let data: Span<u8> = buf.slice(0, extent.size)
+    match src.read_at(extent.offset, data)
+        Ok(_) => Ok(data)
+        Err(e) => Err(WebmError.Io(e))

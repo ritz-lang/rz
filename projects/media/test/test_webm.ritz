@@ -1,0 +1,380 @@
+# test/test_webm.ritz - the WebM and Matroska demuxer against ffmpeg's demux
+# of the same files (test/fixtures/*.framecrc, tools/make_webm_fixtures.py),
+# against the hand-made tiny.webm laid out frame by frame, and each way a
+# file is refused.
+
+import ritzlib.gvec { Vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import media.source { MemSource }
+import media.webm {
+    AudioTrack, Codec, DocType, Frame, Required, Track, TrackKind, VideoTrack, Webm, WebmError,
+    read_codec_private, read_frame, webm_open
+}
+import test.support.fixture { ExpectedPacket, fixture, framecrc, webm_opened, webm_refusal }
+
+
+# Track `n`. Fails the calling test when there is none.
+[[test_helper]]
+fn track_at(w: @Webm, n: i64) -> Track
+    match w.track(n)
+        Some(t) => t
+        None =>
+            assert false, "the track exists"
+            w.track(0).unwrap()
+
+
+# The video format of track `n`. Fails the calling test for any other kind.
+[[test_helper]]
+fn video_of(w: @Webm, n: i64) -> VideoTrack
+    let none = VideoTrack { width: -1, height: -1 }
+    match track_at(w, n).kind
+        TrackKind.Video(v) => v
+        TrackKind.Audio(_) =>
+            assert false, "a video track"
+            none
+        TrackKind.Other(_) =>
+            assert false, "a video track"
+            none
+
+
+# The audio format of track `n`. Fails the calling test for any other kind.
+[[test_helper]]
+fn audio_of(w: @Webm, n: i64) -> AudioTrack
+    let none = AudioTrack { sample_rate: 0.0, channels: -1, bit_depth: -1 }
+    match track_at(w, n).kind
+        TrackKind.Audio(a) => a
+        TrackKind.Video(_) =>
+            assert false, "an audio track"
+            none
+        TrackKind.Other(_) =>
+            assert false, "an audio track"
+            none
+
+
+# Frame `i`. Fails the calling test when there is none.
+[[test_helper]]
+fn frame_at(w: @Webm, i: i64) -> Frame
+    match w.frame(i)
+        Some(p) => p
+        None =>
+            assert false, "the frame exists"
+            Frame { track: -1, keyframe: false, pts: 0, offset: 0, size: 0 }
+
+
+# The demuxer's frames of fixture `name` are ffmpeg's in `<name>.framecrc`,
+# in the same order: track, timestamp, size and keyframe flag.
+[[test_helper]]
+fn matches_ffmpeg(name: StrView, framecrc_name: StrView)
+    let bytes: String = fixture(name)
+    let w: Webm = webm_opened(@bytes)
+    let want: Vec<ExpectedPacket> = framecrc(framecrc_name)
+    assert w.frame_count() == want.len(), "as many frames as ffmpeg reads"
+    for i in 0..want.len()
+        let p: Frame = frame_at(@w, i)
+        assert p.track == want[i].stream, "the frame's track is ffmpeg's stream"
+        assert p.pts == want[i].pts, "the timestamp is ffmpeg's"
+        assert p.size == want[i].size, "the size is ffmpeg's"
+        assert p.keyframe == want[i].keyframe, "the keyframe flag is ffmpeg's"
+
+
+# The payload of frame `i` of `w` read from `bytes`: `size` bytes of `fill`.
+[[test_helper]]
+fn payload_is(bytes: @String, w: @Webm, i: i64, size: i64, fill: u8)
+    var src = MemSource.new(bytes.as_view().as_bytes())
+    var buf: [512]u8 = [0; 512]
+    let p: Frame = frame_at(w, i)
+    match read_frame(@&src, @p, @buf)
+        Ok(data) =>
+            assert data.len == size, "the payload is the frame's length"
+            for b in data
+                assert b == fill, "every byte is the frame's"
+        Err(_) =>
+            assert false, "the payload reads"
+
+
+# Frame `i` of `w` is on `track` at `pts`, `size` bytes, keyframe or not.
+[[test_helper]]
+fn frame_is(w: @Webm, i: i64, track: i64, pts: i64, size: i64, keyframe: bool)
+    let p: Frame = frame_at(w, i)
+    assert p.track == track, "the track"
+    assert p.pts == pts, "the timestamp"
+    assert p.size == size, "the size"
+    assert p.keyframe == keyframe, "the keyframe flag"
+
+
+# ============================================================================
+# Against ffmpeg
+# ============================================================================
+
+[[test]]
+fn test_vp8_vorbis_packets_match_ffmpeg() -> i32
+    matches_ffmpeg("vp8_vorbis.webm", "vp8_vorbis.webm.framecrc")
+    0
+
+[[test]]
+fn test_mjpeg_pcm_matroska_packets_match_ffmpeg() -> i32
+    matches_ffmpeg("mjpeg_pcm.mkv", "mjpeg_pcm.mkv.framecrc")
+    0
+
+[[test]]
+fn test_vp8_vorbis_tracks() -> i32
+    let bytes: String = fixture("vp8_vorbis.webm")
+    let w: Webm = webm_opened(@bytes)
+    assert w.doc_type == DocType.WebM, "a WebM file"
+    assert w.track_count() == 2, "video and audio"
+    assert track_at(@w, 0).codec == Codec.Vp8, "VP8 video"
+    assert track_at(@w, 1).codec == Codec.Vorbis, "Vorbis audio"
+    let v: VideoTrack = video_of(@w, 0)
+    assert v.width == 32 and v.height == 24, "32x24"
+    let a: AudioTrack = audio_of(@w, 1)
+    assert a.sample_rate == 8000.0 and a.channels == 1, "8 kHz mono"
+    assert w.timescale.timestamp_scale_ns == 1000000, "millisecond ticks"
+    assert track_at(@w, 1).codec_private.size > 0, "Vorbis carries its headers"
+    0
+
+[[test]]
+fn test_mjpeg_pcm_is_matroska() -> i32
+    let bytes: String = fixture("mjpeg_pcm.mkv")
+    let w: Webm = webm_opened(@bytes)
+    assert w.doc_type == DocType.Matroska, "a Matroska file"
+    assert track_at(@w, 0).codec == Codec.Mjpeg, "MJPEG video"
+    assert track_at(@w, 1).codec == Codec.PcmLe, "little-endian PCM"
+    assert audio_of(@w, 1).bit_depth == 16, "16-bit samples"
+    0
+
+[[test]]
+fn test_vp8_payload_starts_with_a_keyframe_tag() -> i32
+    let bytes: String = fixture("vp8_vorbis.webm")
+    let w: Webm = webm_opened(@bytes)
+    var src = MemSource.new(bytes.as_view().as_bytes())
+    var buf: [4096]u8 = [0; 4096]
+    let first: Frame = frame_at(@w, 1)
+    assert first.track == 0, "the first video frame"
+    match read_frame(@&src, @first, @buf)
+        Ok(data) =>
+            assert (data[0] & 1) == 0, "a VP8 keyframe's frame tag"
+            assert data[3] == 0x9D and data[4] == 0x01 and data[5] == 0x2A, "the VP8 start code"
+        Err(_) =>
+            assert false, "the payload reads"
+    0
+
+[[test]]
+fn test_seek_lands_on_a_video_keyframe() -> i32
+    let bytes: String = fixture("vp8_vorbis.webm")
+    let w: Webm = webm_opened(@bytes)
+    let n: i64 = w.seek(0, 1000000).unwrap()
+    let p: Frame = frame_at(@w, n)
+    assert p.track == 0 and p.keyframe, "a video keyframe"
+    assert p.pts == 800, "the last one at or before 1 s (one every 4 frames of 100 ms)"
+    assert frame_at(@w, w.seek(0, -5).unwrap()).pts == 0, "before the start: the first keyframe"
+    assert w.seek(2, 0).is_none(), "no such track"
+    0
+
+
+# ============================================================================
+# tiny.webm, frame by frame
+# ============================================================================
+
+[[test]]
+fn test_tiny_simple_blocks_and_lacing() -> i32
+    let bytes: String = fixture("tiny.webm")
+    let w: Webm = webm_opened(@bytes)
+    assert w.frame_count() == 13, "every frame, laced ones each their own"
+    frame_is(@w, 0, 0, 0, 10, true)
+    # Xiph lacing at -8 ticks, 4 ms (4 ticks) a frame
+    frame_is(@w, 1, 1, -8, 3, true)
+    frame_is(@w, 2, 1, -4, 300, true)
+    frame_is(@w, 3, 1, 0, 5, true)
+    frame_is(@w, 4, 0, 100, 7, false)
+    # fixed-size lacing
+    frame_is(@w, 5, 1, 100, 4, true)
+    frame_is(@w, 6, 1, 104, 4, true)
+    payload_is(@bytes, @w, 2, 300, 0xB1)
+    payload_is(@bytes, @w, 6, 4, 0xB4)
+    0
+
+[[test]]
+fn test_tiny_block_groups_and_ebml_lacing() -> i32
+    let bytes: String = fixture("tiny.webm")
+    let w: Webm = webm_opened(@bytes)
+    frame_is(@w, 7, 0, 200, 9, true)
+    frame_is(@w, 8, 0, 250, 6, false)
+    frame_is(@w, 9, 1, 210, 20, true)
+    frame_is(@w, 10, 1, 214, 30, true)
+    frame_is(@w, 11, 1, 218, 25, true)
+    frame_is(@w, 12, 1, 222, 1, true)
+    payload_is(@bytes, @w, 8, 6, 0xA3)
+    payload_is(@bytes, @w, 11, 25, 0xB7)
+    payload_is(@bytes, @w, 12, 1, 0xB8)
+    0
+
+[[test]]
+fn test_tiny_headers() -> i32
+    let bytes: String = fixture("tiny.webm")
+    let w: Webm = webm_opened(@bytes)
+    assert w.duration.unwrap() == 300.0, "the Duration in ticks"
+    assert w.time_us(250).unwrap() == 250000, "a tick is a millisecond"
+    let audio: Track = track_at(@w, 1)
+    assert audio.number == 2, "the track number blocks name"
+    assert audio.default_duration_ns == 4000000, "4 ms a frame"
+    assert audio_of(@w, 1).bit_depth == 16, "16 bits"
+    var src = MemSource.new(bytes.as_view().as_bytes())
+    var buf: [16]u8 = [0; 16]
+    match read_codec_private(@&src, @audio, @buf)
+        Ok(data) =>
+            assert data.len == 6 and data[0] == 2 and data[1] == 's', "the CodecPrivate bytes"
+        Err(_) =>
+            assert false, "CodecPrivate reads"
+    let video: Track = track_at(@w, 0)
+    match read_codec_private(@&src, @video, @buf)
+        Ok(data) =>
+            assert data.len == 0, "none for the video track"
+        Err(_) =>
+            assert false, "an empty CodecPrivate reads"
+    0
+
+[[test]]
+fn test_tiny_matroska_and_live_read_the_same() -> i32
+    let tiny_bytes: String = fixture("tiny.webm")
+    let tiny: Webm = webm_opened(@tiny_bytes)
+    let mkv_bytes: String = fixture("tiny.mkv")
+    let mkv: Webm = webm_opened(@mkv_bytes)
+    assert mkv.doc_type == DocType.Matroska, "DocType matroska"
+    let live_bytes: String = fixture("tiny_live.webm")
+    let live: Webm = webm_opened(@live_bytes)
+    assert mkv.frame_count() == tiny.frame_count(), "the same frames in Matroska"
+    assert live.frame_count() == tiny.frame_count(), "the same frames with unknown sizes"
+    for i in 0..tiny.frame_count()
+        let want: Frame = frame_at(@tiny, i)
+        let got: Frame = frame_at(@live, i)
+        assert got.track == want.track and got.pts == want.pts, "the same frame"
+        assert got.size == want.size and got.keyframe == want.keyframe, "the same frame"
+    payload_is(@live_bytes, @live, 11, 25, 0xB7)
+    0
+
+[[test]]
+fn test_codec_delay_moves_its_track_earlier_rounded_to_a_tick() -> i32
+    let tiny_bytes: String = fixture("tiny.webm")
+    let tiny: Webm = webm_opened(@tiny_bytes)
+    let delayed_bytes: String = fixture("tiny_delay.webm")
+    let delayed: Webm = webm_opened(@delayed_bytes)
+    assert track_at(@delayed, 1).codec_delay_ns == 2500000, "the CodecDelay"
+    for i in 0..tiny.frame_count()
+        let want: Frame = frame_at(@tiny, i)
+        let got: Frame = frame_at(@delayed, i)
+        if want.track == 1
+            assert got.pts == want.pts - 3, "2.5 ms is 3 ticks, rounded half away from zero"
+        else
+            assert got.pts == want.pts, "the video keeps its times"
+    0
+
+[[test]]
+fn test_read_frame_needs_room_for_the_payload() -> i32
+    let bytes: String = fixture("tiny.webm")
+    let w: Webm = webm_opened(@bytes)
+    var src = MemSource.new(bytes.as_view().as_bytes())
+    var small: [8]u8 = [0; 8]
+    let first: Frame = frame_at(@w, 0)
+    match read_frame(@&src, @first, @small)
+        Ok(_) =>
+            assert false, "10 bytes do not fit 8"
+        Err(e) =>
+            match e
+                WebmError.BufferTooSmall(n) =>
+                    assert n == 10, "says how many it needs"
+                _ =>
+                    assert false, "BufferTooSmall"
+    0
+
+
+# ============================================================================
+# Refusals
+# ============================================================================
+
+# Fixture `name` is refused, and the error says `words`: the variant and
+# what it carries.
+[[test_helper]]
+fn refused_as(name: StrView, words: StrView)
+    let e: WebmError = webm_refusal(name)
+    assert e.describe().as_view().eq(words), "the refusal's words"
+
+[[test]]
+fn test_refuses_what_is_not_webm() -> i32
+    refused_as("bad_not_ebml.webm", "not an EBML file")
+    refused_as("bad_doctype.webm", "an EBML file, not WebM or Matroska")
+    refused_as("bad_version.webm", "needs a reader of version 5")
+    0
+
+[[test]]
+fn test_refuses_malformed_elements() -> i32
+    match webm_refusal("bad_truncated.webm")
+        WebmError.Oversized(_) => pass
+        _ =>
+            assert false, "a cut file's element runs past its parent"
+    match webm_refusal("bad_id.webm")
+        WebmError.BadId(_) => pass
+        _ =>
+            assert false, "an ID with a zero first byte"
+    match webm_refusal("bad_info_size.webm")
+        WebmError.Oversized(_) => pass
+        _ =>
+            assert false, "an Info larger than the Segment"
+    0
+
+[[test]]
+fn test_refuses_bad_headers() -> i32
+    refused_as("bad_scale.webm", "the timestamp scale is 0")
+    match webm_refusal("bad_track_zero.webm")
+        WebmError.BadTrack(_) => pass
+        _ =>
+            assert false, "track number 0"
+    refused_as("bad_duplicate_track.webm", "two tracks numbered 1")
+    refused_as("bad_encoded.webm", "track 1 is compressed or encrypted")
+    refused_as("bad_no_tracks.webm", "no Tracks before the first Cluster")
+    0
+
+[[test]]
+fn test_refuses_bad_blocks() -> i32
+    match webm_refusal("bad_unknown_track.webm")
+        WebmError.UnknownTrack(_) => pass
+        _ =>
+            assert false, "a block of an undeclared track"
+    match webm_refusal("bad_lacing.webm")
+        WebmError.BadBlock(_) => pass
+        _ =>
+            assert false, "Xiph lace sizes past the block"
+    match webm_refusal("bad_fixed_lacing.webm")
+        WebmError.BadBlock(_) => pass
+        _ =>
+            assert false, "3 fixed-size frames over 4 bytes"
+    match webm_refusal("bad_short_block.webm")
+        WebmError.BadBlock(_) => pass
+        _ =>
+            assert false, "a block shorter than its header"
+    0
+
+[[test]]
+fn test_refuses_a_file_without_a_segment() -> i32
+    let bytes: String = fixture("tiny.webm")
+    let header_only = bytes.as_view().as_bytes().slice(0, 40)
+    var src = MemSource.new(header_only)
+    match webm_open(@&src)
+        Ok(_) =>
+            assert false, "no Segment"
+        Err(e) =>
+            match e
+                WebmError.Missing(what) =>
+                    assert what == Required.Segment, "the Segment is missing"
+                WebmError.Oversized(_) => pass
+                _ =>
+                    assert false, "Missing(Segment) or a cut element"
+    0
+
+[[test]]
+fn test_describe_says_what_failed() -> i32
+    assert WebmError.NotEbml.describe().as_view().eq("not an EBML file"), "NotEbml"
+    let dup: WebmError = WebmError.DuplicateTrack(3)
+    assert dup.describe().as_view().eq("two tracks numbered 3"), "DuplicateTrack"
+    0

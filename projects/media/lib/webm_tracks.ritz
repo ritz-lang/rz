@@ -1,0 +1,276 @@
+# webm_tracks: the EBML header, the segment's Info and its Tracks.
+#
+#     EBML                DocType "webm" or "matroska", and the versions a reader needs
+#     Segment
+#         Info            TimestampScale (ns a tick), Duration (ticks)
+#         Tracks
+#             TrackEntry  TrackNumber, TrackType, CodecID, CodecPrivate,
+#                         DefaultDuration, CodecDelay, Video or Audio
+#
+# Every element is read inside its parent; a child this reader does not use
+# is skipped by its size.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import media.ebml { Element, read_count, read_element, read_float, string_is }
+import media.source { ByteSource }
+import media.webm_types {
+    AudioTrack, Codec, DocType, Extent, Required, Track, TrackKind, VideoTrack, WebmError,
+    webm_error_of
+}
+
+pub const ID_EBML: u32 = 0x1A45DFA3
+pub const ID_SEGMENT: u32 = 0x18538067
+pub const ID_INFO: u32 = 0x1549A966
+pub const ID_TRACKS: u32 = 0x1654AE6B
+const ID_TRACK_NUMBER: u32 = 0xD7
+
+const ID_EBML_READ_VERSION: u32 = 0x42F7
+const ID_EBML_MAX_ID_LENGTH: u32 = 0x42F2
+const ID_EBML_MAX_SIZE_LENGTH: u32 = 0x42F3
+const ID_DOC_TYPE: u32 = 0x4282
+const ID_DOC_TYPE_READ_VERSION: u32 = 0x4285
+const ID_TIMESTAMP_SCALE: u32 = 0x2AD7B1
+const ID_DURATION: u32 = 0x4489
+const ID_TRACK_ENTRY: u32 = 0xAE
+const ID_TRACK_TYPE: u32 = 0x83
+const ID_CODEC_ID: u32 = 0x86
+const ID_CODEC_PRIVATE: u32 = 0x63A2
+const ID_DEFAULT_DURATION: u32 = 0x23E383
+const ID_CODEC_DELAY: u32 = 0x56AA
+const ID_CONTENT_ENCODINGS: u32 = 0x6D80
+const ID_VIDEO: u32 = 0xE0
+const ID_PIXEL_WIDTH: u32 = 0xB0
+const ID_PIXEL_HEIGHT: u32 = 0xBA
+const ID_AUDIO: u32 = 0xE1
+const ID_SAMPLING_FREQUENCY: u32 = 0xB5
+const ID_CHANNELS: u32 = 0x9F
+const ID_BIT_DEPTH: u32 = 0x6264
+
+const TRACK_TYPE_VIDEO: i64 = 1
+const TRACK_TYPE_AUDIO: i64 = 2
+const EBML_READ_VERSION: i64 = 1
+const DOC_TYPE_READ_VERSION: i64 = 4         # Matroska v4, the newest
+const MAX_ID_LENGTH: i64 = 4
+const MAX_SIZE_LENGTH: i64 = 8
+const DEFAULT_TIMESTAMP_SCALE_NS: i64 = 1000000
+const DEFAULT_SAMPLE_RATE: f64 = 8000.0
+pub const MAX_TRACKS: i64 = 128
+
+# The segment's Info: its clock and length.
+pub struct Info
+    timestamp_scale_ns: i64     # never 0
+    duration: Option<f64>       # in ticks, as the file claims
+
+
+# The element at `at` inside `parent_end`, with WebmError.
+pub fn element_at<S: ByteSource>(src: @&S, at: i64, parent_end: i64) -> Result<Element, WebmError>
+    match read_element(src, at, parent_end)
+        Ok(e) => Ok(e)
+        Err(err) => Err(webm_error_of(err))
+
+
+# The unsigned integer `e` holds, as an i64, with WebmError.
+pub fn count_of<S: ByteSource>(src: @&S, e: @Element) -> Result<i64, WebmError>
+    match read_count(src, e)
+        Ok(n) => Ok(n)
+        Err(err) => Err(webm_error_of(err))
+
+
+fn float_of<S: ByteSource>(src: @&S, e: @Element) -> Result<f64, WebmError>
+    match read_float(src, e)
+        Ok(v) => Ok(v)
+        Err(err) => Err(webm_error_of(err))
+
+
+fn text_is<S: ByteSource>(src: @&S, e: @Element, want: StrView) -> Result<bool, WebmError>
+    match string_is(src, e, want)
+        Ok(b) => Ok(b)
+        Err(err) => Err(webm_error_of(err))
+
+
+# Err(BadVersion(v)) when `v` is above `most`.
+fn at_most(v: i64, most: i64) -> Result<(), WebmError>
+    if v > most
+        return Err(WebmError.BadVersion(v))
+    Ok(())
+
+
+# The EBML header at the start of `src`: its DocType, checked to be one
+# this reader can read, and the offset just past it. Err(NotEbml) without
+# one, Err(NotWebm) for another DocType, Err(BadVersion) for a newer
+# version or wider IDs or sizes than this reader takes.
+pub fn read_ebml_header<S: ByteSource>(src: @&S) -> Result<(DocType, i64), WebmError>
+    let header: Element = match read_element(src, 0, src.size())
+        Ok(e) => e
+        Err(_) => return Err(WebmError.NotEbml)
+    if header.id != ID_EBML or header.unknown_size
+        return Err(WebmError.NotEbml)
+    var doc: DocType = DocType.Matroska
+    var at: i64 = header.data_at
+    while at < header.data_end()
+        let e: Element = element_at(src, at, header.data_end())?
+        if e.id == ID_DOC_TYPE
+            if text_is(src, @e, "webm")?
+                doc = DocType.WebM
+            else if not text_is(src, @e, "matroska")?
+                return Err(WebmError.NotWebm)
+        else if e.id == ID_DOC_TYPE_READ_VERSION
+            at_most(count_of(src, @e)?, DOC_TYPE_READ_VERSION)?
+        else if e.id == ID_EBML_READ_VERSION
+            at_most(count_of(src, @e)?, EBML_READ_VERSION)?
+        else if e.id == ID_EBML_MAX_ID_LENGTH
+            at_most(count_of(src, @e)?, MAX_ID_LENGTH)?
+        else if e.id == ID_EBML_MAX_SIZE_LENGTH
+            at_most(count_of(src, @e)?, MAX_SIZE_LENGTH)?
+        at = e.data_end()
+    Ok((doc, header.data_end()))
+
+
+# The Info a segment without one has: millisecond ticks, no duration.
+pub fn default_info() -> Info
+    Info { timestamp_scale_ns: DEFAULT_TIMESTAMP_SCALE_NS, duration: None }
+
+
+# The Info element `info`. Err(BadTimestampScale) for a scale of 0.
+pub fn read_info<S: ByteSource>(src: @&S, info: @Element) -> Result<Info, WebmError>
+    var out: Info = default_info()
+    var at: i64 = info.data_at
+    while at < info.data_end()
+        let e: Element = element_at(src, at, info.data_end())?
+        if e.id == ID_TIMESTAMP_SCALE
+            out.timestamp_scale_ns = count_of(src, @e)?
+            if out.timestamp_scale_ns == 0
+                return Err(WebmError.BadTimestampScale)
+        else if e.id == ID_DURATION
+            out.duration = Some(float_of(src, @e)?)
+        at = e.data_end()
+    Ok(out)
+
+
+# The codec a CodecID element names.
+fn codec_of<S: ByteSource>(src: @&S, e: @Element) -> Result<Codec, WebmError>
+    if text_is(src, e, "V_VP8")?
+        return Ok(Codec.Vp8)
+    if text_is(src, e, "V_VP9")?
+        return Ok(Codec.Vp9)
+    if text_is(src, e, "V_AV1")?
+        return Ok(Codec.Av1)
+    if text_is(src, e, "V_MJPEG")?
+        return Ok(Codec.Mjpeg)
+    if text_is(src, e, "A_VORBIS")?
+        return Ok(Codec.Vorbis)
+    if text_is(src, e, "A_OPUS")?
+        return Ok(Codec.Opus)
+    if text_is(src, e, "A_PCM/INT/LIT")?
+        return Ok(Codec.PcmLe)
+    Ok(Codec.Other)
+
+
+# The Video element `video`: the frame size, 0 by 0 when it is left out.
+fn read_video<S: ByteSource>(src: @&S, video: @Element) -> Result<VideoTrack, WebmError>
+    var out = VideoTrack { width: 0, height: 0 }
+    var at: i64 = video.data_at
+    while at < video.data_end()
+        let e: Element = element_at(src, at, video.data_end())?
+        if e.id == ID_PIXEL_WIDTH
+            out.width = count_of(src, @e)?
+        else if e.id == ID_PIXEL_HEIGHT
+            out.height = count_of(src, @e)?
+        at = e.data_end()
+    Ok(out)
+
+
+# The Audio element `audio`, with the spec's defaults for what it leaves out.
+fn read_audio<S: ByteSource>(src: @&S, audio: @Element) -> Result<AudioTrack, WebmError>
+    var out = AudioTrack { sample_rate: DEFAULT_SAMPLE_RATE, channels: 1, bit_depth: 0 }
+    var at: i64 = audio.data_at
+    while at < audio.data_end()
+        let e: Element = element_at(src, at, audio.data_end())?
+        if e.id == ID_SAMPLING_FREQUENCY
+            out.sample_rate = float_of(src, @e)?
+        else if e.id == ID_CHANNELS
+            out.channels = count_of(src, @e)?
+        else if e.id == ID_BIT_DEPTH
+            out.bit_depth = count_of(src, @e)?
+        at = e.data_end()
+    Ok(out)
+
+
+# One TrackEntry. Err(Missing(TrackNumber)) without a number, Err(BadTrack)
+# for number 0, Err(Encoded) when its frames are compressed or encrypted.
+fn read_track_entry<S: ByteSource>(src: @&S, entry: @Element) -> Result<Track, WebmError>
+    var number: Option<i64> = None
+    var track_type: i64 = 0
+    var codec: Codec = Codec.Other
+    var private = Extent { offset: entry.data_at, size: 0 }
+    var default_duration_ns: i64 = 0
+    var codec_delay_ns: i64 = 0
+    var video: Option<VideoTrack> = None
+    var audio: Option<AudioTrack> = None
+    var encoded: bool = false
+    var at: i64 = entry.data_at
+    while at < entry.data_end()
+        let e: Element = element_at(src, at, entry.data_end())?
+        if e.id == ID_TRACK_NUMBER
+            number = Some(count_of(src, @e)?)
+        else if e.id == ID_TRACK_TYPE
+            track_type = count_of(src, @e)?
+        else if e.id == ID_CODEC_ID
+            codec = codec_of(src, @e)?
+        else if e.id == ID_CODEC_PRIVATE
+            private = Extent { offset: e.data_at, size: e.size }
+        else if e.id == ID_DEFAULT_DURATION
+            default_duration_ns = count_of(src, @e)?
+        else if e.id == ID_CODEC_DELAY
+            codec_delay_ns = count_of(src, @e)?
+        else if e.id == ID_VIDEO
+            video = Some(read_video(src, @e)?)
+        else if e.id == ID_AUDIO
+            audio = Some(read_audio(src, @e)?)
+        else if e.id == ID_CONTENT_ENCODINGS
+            encoded = true
+        at = e.data_end()
+    let n: i64 = match number
+        Some(n) => n
+        None => return Err(WebmError.Missing(Required.TrackNumber))
+    if n == 0
+        return Err(WebmError.BadTrack(entry.at))
+    if encoded
+        return Err(WebmError.Encoded(n))
+    let kind: TrackKind = if track_type == TRACK_TYPE_VIDEO
+        TrackKind.Video(video.unwrap_or(VideoTrack { width: 0, height: 0 }))
+    else if track_type == TRACK_TYPE_AUDIO
+        TrackKind.Audio(audio.unwrap_or(AudioTrack {
+            sample_rate: DEFAULT_SAMPLE_RATE, channels: 1, bit_depth: 0
+        }))
+    else
+        TrackKind.Other(track_type)
+    Ok(Track {
+        number: n, kind: kind, codec: codec, codec_private: private,
+        default_duration_ns: default_duration_ns, codec_delay_ns: codec_delay_ns
+    })
+
+
+# The Tracks element `tracks`, in file order. Err(DuplicateTrack) when two
+# entries share a number, Err(TooManyTracks) past MAX_TRACKS, or any
+# entry's error.
+pub fn read_tracks<S: ByteSource>(src: @&S, tracks: @Element) -> Result<Vec<Track>, WebmError>
+    var out = vec_new<Track>()
+    var at: i64 = tracks.data_at
+    while at < tracks.data_end()
+        let e: Element = element_at(src, at, tracks.data_end())?
+        at = e.data_end()
+        if e.id != ID_TRACK_ENTRY
+            continue
+        let t: Track = read_track_entry(src, @e)?
+        for i in 0..out.len()
+            if out[i].number == t.number
+                return Err(WebmError.DuplicateTrack(t.number))
+        if out.len() >= MAX_TRACKS
+            return Err(WebmError.TooManyTracks)
+        if not out.push(t)
+            return Err(WebmError.OutOfMemory)
+    Ok(out)

@@ -1,7 +1,8 @@
 # imaging
 
 Image codecs for the Ritz stack: PNG decode and encode, baseline and
-progressive JPEG, MJPEG and BMP decode, and GIF decode with animation. Every decoder returns the same thing, an `Image` of 8-bit RGBA
+progressive JPEG, MJPEG and BMP decode, GIF decode with animation, and VP8
+video decode. Every decoder returns the same thing, an `Image` of 8-bit RGBA
 pixels, so Indium's splash and wallpaper, Prism's compositor and Tempest's
 renderer handle one pixel format. It is a package of its own, not part of
 ritzlib, and depends on ritzlib and on `squeeze` for zlib.
@@ -37,6 +38,11 @@ fn show_splash(file: [u8])
 | `imaging.bmp_decode` | `bmp_decode(bytes) -> Result<Image, ImageError>` |
 | `imaging.bmp_header` | `is_bmp(bytes)`, `parse_bmp_header(bytes) -> Result<BmpHeader, ImageError>` |
 | `imaging.gif_decode` | `gif_decode(bytes) -> Result<Image, ImageError>` (the first frame), `is_gif(bytes)`, `Animation.new(bytes)` (`width`, `height`, `looping`, `next() -> Result<Option<GifFrame>, ImageError>`), `GifFrame` (`image`, `delay_ms`), `Looping` |
+| `imaging.vp8_decode` | `Vp8Decoder` (`new()`, `decode(frame) -> Result<bool, ImageError>`, true when the frame is shown; `write_i420(@&out)`, `picture_into(@&image)`, `width()`, `height()`) |
+| `imaging.vp8_header` | `parse_frame_tag(frame) -> Result<FrameTag, ImageError>` |
+| `imaging.vp8_bool` | `BoolDecoder` (`new(bytes)`, `read(prob)`, `literal(bits)`, `tree(tree, probs)`, `ran_out()`) |
+| `imaging.vp8_tables` | `MbMode`, `SubMode` (the prediction modes), the RFC's probability, quantizer and filter tables |
+| `imaging.vp8_modes`, `vp8_tokens`, `vp8_recon`, `vp8_plane`, `vp8_inter`, `vp8_loopfilter` | the decoder's stages: modes and motion vectors, residual tokens, macroblock reconstruction, transforms and intra prediction, motion prediction, the loop filter |
 | `imaging.gif_lzw` | `lzw_decode(data, min_code_size, pixels) -> Result<Vec<u8>, ImageError>` |
 
 `Image.bytes()` is `width * height * 4` bytes, rows top to bottom, no
@@ -134,6 +140,36 @@ fn play(file: [u8]) -> Result<(), ImageError>
             None => return Ok(())
 ```
 
+**VP8 decode** (RFC 6386): key and inter frames, every version (six-tap or
+bilinear motion filters, full-sample motion in version 3), B_PRED and the
+whole-macroblock intra modes, split motion vectors, the golden and altref
+references with their sign bias, segmentation, the normal and simple loop
+filters at any sharpness with the reference and mode deltas, up to eight
+token partitions, probabilities kept for one frame or for good, and key
+frames that change the size. `decode` takes one frame as a container packet
+holds it (an IVF frame, a WebM block); a frame marked not to be shown
+updates the references only and returns false. The picture is I420
+(`write_i420`, the visible width x height, chroma rounded up), or RGBA8 by
+BT.601 studio range (`picture_into`). Every shown picture of the RFC's test
+vectors decodes bit-exact. Prediction inside a frame reads unfiltered
+samples, motion reads past a reference's edge as its edge samples repeated,
+and the near motion vectors are clamped as libvpx clamps them. A partition
+whose booleans need more bytes than it has is `Truncated`; after any
+refused frame the stream must restart at a key frame (an inter frame until
+then is `BadHeader`).
+
+```ritz
+import imaging.image { Image, ImageError }
+import imaging.vp8_decode { Vp8Decoder }
+
+var decoder: Vp8Decoder = Vp8Decoder.new()
+var frame: Image = Image.empty()
+for packet in packets
+    if decoder.decode(packet)?
+        decoder.picture_into(@&frame)?
+        present(frame.width, frame.height, frame.bytes())
+```
+
 ## Limits and hostile input
 
 Decoders treat their input as hostile. A width or height over
@@ -178,3 +214,13 @@ versions, local tables, transparency, interlacing, a frame overhanging the
 canvas, a 256-colour image that fills the code table under each clear
 regime, a four-frame animation with each disposal, and each way a file can
 be malformed. `make_fixtures.py gif` rewrites only those.
+
+`test/fixtures/vp8` holds fourteen of the RFC 6386 test vectors
+(`tools/make_vp8_fixtures.py`, which needs a clone of the vectors and an
+ffmpeg): each IVF file with the CRC-32 of every shown frame's I420, taken
+from ffmpeg's decode once that matches every frame's MD5 in the vector's
+own `.md5`. Between them they reach every path of the decoder but two no
+vector takes: the golden frame copied from the altref, and a key frame
+that keeps segmentation without sending a segment map;
+`test/support/ivf.ritz` reads the IVF frames. `./rz fuzz imaging vp8`
+fuzzes a key frame and the frame after it.

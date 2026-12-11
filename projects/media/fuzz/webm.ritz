@@ -1,0 +1,69 @@
+# fuzz/webm.ritz - the WebM and Matroska demuxer against arbitrary bytes.
+#
+# A video file arrives from disk or the network, so every ID, size and lace
+# in it is hostile: any input must open or be refused, never crash, overread
+# or hang. A file that opens must keep its promises: every frame lies inside
+# the source and reads, every frame names a track, and a seek lands on a
+# keyframe of the track asked for.
+import media.source { MemSource }
+import media.webm { Frame, Track, Webm, read_codec_private, read_frame, webm_open }
+
+const SEEK_TIME_US: i64 = 1000000
+
+[[fuzz]]
+fn fuzz_webm_open(input: [u8]) -> i32
+    var src = MemSource.new(input)
+    let w: Webm = match webm_open(@&src)
+        Ok(opened) => opened
+        Err(e) =>
+            e.describe()
+            return 0
+    if frames_read(@&src, @w, input.len) and tracks_seek(@&src, @w) then 0 else 1
+
+
+# True when every frame names a track, lies inside the `len` bytes of `src`
+# and reads.
+fn frames_read(src: @&MemSource, w: @Webm, len: i64) -> bool
+    var buf: [4096]u8 = [0; 4096]
+    for i in 0..w.frame_count()
+        let f: Frame = match w.frame(i)
+            Some(found) => found
+            None => return false
+        if f.track < 0 or f.track >= w.track_count() or f.offset < 0 or f.size < 0
+            return false
+        if f.size > len - f.offset
+            return false
+        if f.size <= buf.len
+            let ok: bool = match read_frame(src, @f, @buf)
+                Ok(data) => data.len == f.size
+                Err(_) => false
+            if not ok
+                return false
+    true
+
+
+# True when every track's CodecPrivate reads and a seek in it lands on its
+# keyframe.
+fn tracks_seek(src: @&MemSource, w: @Webm) -> bool
+    var buf: [4096]u8 = [0; 4096]
+    for t in 0..w.track_count()
+        let track: Track = match w.track(t)
+            Some(found) => found
+            None => return false
+        if track.number == 0
+            return false
+        if track.codec_private.size <= buf.len
+            let ok: bool = match read_codec_private(src, @track, @buf)
+                Ok(data) => data.len == track.codec_private.size
+                Err(_) => false
+            if not ok
+                return false
+        let n: i64 = match w.seek(t, SEEK_TIME_US)
+            Some(found) => found
+            None => continue
+        let f: Frame = match w.frame(n)
+            Some(found) => found
+            None => return false
+        if f.track != t or not f.keyframe
+            return false
+    true

@@ -1,9 +1,10 @@
 # media
 
-Media containers for the Ritz stack. Today: an AVI (RIFF) demuxer that
-lists a file's streams and packets and reads each packet's payload on
-demand, so a file is never loaded whole, and the playback clock that
-paces video against the audio. It depends on ritzlib only.
+Media containers for the Ritz stack: an AVI (RIFF) demuxer and a WebM and
+Matroska (EBML) demuxer, each listing a file's streams and packets and
+reading each packet's payload on demand, so a file is never loaded whole,
+and the playback clock that paces video against the audio. It depends on
+ritzlib only.
 
 ## Using it
 
@@ -43,6 +44,9 @@ fn play(path: StrView) -> Result<(), AviError>
 | `media.avi` | `avi_open(@&src) -> Result<Avi, AviError>`; `Avi` (`header`, `stream_count()`, `stream(n)`, `packet_count()`, `packet(i)`, `seek(stream, time_us)`, `indexed`); `read_packet(@&src, @packet, buf)`; `Stream` (`kind`, `scale`, `rate`, `sample_size`, `time_us(pts)`), `StreamKind` (`Video(VideoFormat)`, `Audio(AudioFormat)`, `Other`), `Packet` (`stream`, `keyframe`, `pts`, `offset`, `size`), `AviError` (`describe()`) |
 | `media.demux` | `demuxer_open(src) -> Result<Demuxer<S>, AviError>`; `Demuxer` (`next_packet()`, `read(@p, buf)`, `seek(stream, time_us)`, `avi()`) |
 | `media.riff` | `FourCC`, `fourcc("movi")`, `Chunk`, `read_chunk`, `read_list_type`, `read_fourcc` |
+| `media.ebml` | `read_element(@&src, at, parent_end) -> Result<Element, EbmlError>`; `Element` (`id`, `at`, `data_at`, `size`, `unknown_size`, `data_end()`); `read_uint`, `read_count`, `read_float`, `string_is` |
+| `media.webm` | `webm_open(@&src) -> Result<Webm, WebmError>`; `Webm` (`doc_type`, `timescale`, `duration`, `track_count()`, `track(n)`, `frame_count()`, `frame(i)`, `time_us(pts)`, `seek(track, time_us)`); `read_frame(@&src, @frame, buf)`, `read_codec_private(@&src, @track, buf)`; `Track` (`number`, `kind`, `codec`, `codec_private`, `default_duration_ns`, `codec_delay_ns`), `TrackKind` (`Video(VideoTrack)`, `Audio(AudioTrack)`, `Other`), `Codec`, `Frame` (`track`, `keyframe`, `pts`, `offset`, `size`), `WebmError` (`describe()`) |
+| `media.webm_demux` | `webm_demuxer_open(src) -> Result<WebmDemuxer<S>, WebmError>`; `WebmDemuxer` (`next_frame()`, `read(@f, buf)`, `read_private(@track, buf)`, `seek(track, time_us)`, `webm()`) |
 | `media.clock` | `Clock` (`played()`, `rate()`: an audio sink's position); `AvSync.new(clock, frame_us, coding)`; `AvSync` (`frame_action(frame)`, `audio_started(time_us)`, `pause()`, `resume()`, `seek(keyframe_us)`, `end_of_stream(end_us)`, `position_us()`, `state()`, `audio_wanted()`, `clock()`); `Coding`, `VideoFrame`, `FrameAction`, `PlayState`, `SyncError` |
 
 ## How it reads a file
@@ -69,6 +73,28 @@ refused (`TrailingData`). OpenDML files are read while their data fits the
 first RIFF (`indx` and `odml` are skipped); a file that goes on in a
 `RIFF AVIX` part, as files past 1 GiB do, is refused with `OpenDml`.
 
+## How it reads a WebM or Matroska file
+
+`webm_open` checks the EBML header (DocType `webm` or `matroska`, a read
+version it knows, IDs of at most 4 bytes and sizes of at most 8), then
+reads the Segment: `Info` for the clock (`TimestampScale`, a millisecond
+unless the file says, and `Duration`), `Tracks` for each `TrackEntry`, and
+every `Cluster`'s block headers into a frame table; `SeekHead`, `Cues`,
+`Tags` and the rest are skipped by their size. A `SimpleBlock` carries its
+keyframe flag; a `BlockGroup`'s `Block` is a keyframe unless a
+`ReferenceBlock` is beside it. Laced blocks (Xiph, EBML or fixed-size) give
+a frame each, every one after the first a `DefaultDuration` later. A
+frame's `pts` is in the segment's ticks, less its track's `CodecDelay`
+rounded to a tick, as ffmpeg reports it. No payload is read until
+`read_frame` asks for one.
+
+A Segment or Cluster of unknown size, as a live stream writes them, runs to
+the end of the source, or for a cluster to the next segment-level element.
+Every size is hostile: an element is accepted only inside its parent
+(`Oversized`), a lace only inside its block (`BadBlock`), a block only for
+a declared track (`UnknownTrack`). A track whose frames are compressed or
+encrypted (`ContentEncodings`) is refused with `Encoded`.
+
 ## The playback clock
 
 The audio is the master: `AvSync` turns the sink's count of played samples
@@ -84,11 +110,13 @@ shows within a frame. `end_of_stream` says when the state turns `Ended`.
 
 ## Tests
 
-`./rz test media` runs `test/` and replays the fuzz corpus. The fixtures
-in `test/fixtures` are written by `tools/make_fixtures.py`: two by ffmpeg
-(MJPEG with PCM, and MPEG-4 with a keyframe every 4 frames), with ffmpeg's
-own demux of each in `<name>.framecrc`, which the tests compare packet by
-packet; the rest are small hand-made files, good and bad.
+`./rz test media` runs `test/` and replays the fuzz corpora. The fixtures
+in `test/fixtures` are written by `tools/make_fixtures.py` (AVI) and
+`tools/make_webm_fixtures.py` (WebM and Matroska): some by ffmpeg (MJPEG
+with PCM, MPEG-4 with a keyframe every 4 frames, VP8 with Vorbis, and MJPEG
+with PCM in Matroska), with ffmpeg's own demux of each in a `.framecrc`
+file, which the tests compare packet by packet; the rest are small
+hand-made files, good and bad.
 
-`./rz fuzz media avi` runs the fuzz target in `fuzz/avi.ritz`, seeded with
-the small fixtures.
+`./rz fuzz media avi` and `./rz fuzz media webm` run the fuzz targets in
+`fuzz/`, seeded with the small fixtures.

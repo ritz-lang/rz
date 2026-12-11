@@ -1,0 +1,240 @@
+# lib/vp8_recon.ritz - a VP8 frame's pictures, and the reconstruction of
+# one macroblock in it (RFC 6386, sections 12, 14 and 18): intra or motion
+# prediction, then the residual added on top.
+
+import ritzlib.result { Result }
+
+
+import image { ImageError }
+
+
+import vp8_inter { InterFilter, predict_inter }
+
+
+import vp8_loopfilter { EdgeKind, EdgeLimits, filter_horizontal, filter_vertical }
+
+
+import vp8_modes { MbInfo, Mv }
+
+
+import vp8_plane { BLOCK_COEFFS, Plane, inverse_wht }
+
+
+import vp8_tables { MbMode }
+
+
+import vp8_tokens { Y2_BLOCK }
+
+
+pub const MB_SIZE: i64 = 16
+
+
+pub const CHROMA_MB: i64 = 8
+
+
+# The three planes of a picture, each padded to whole macroblocks.
+pub struct Frame
+    y: Plane
+    u: Plane
+    v: Plane
+
+
+impl Frame
+    pub fn new(mb_cols: i64, mb_rows: i64) -> Result<Frame, ImageError>
+        Ok(Frame {
+            y: Plane.new(mb_cols * MB_SIZE, mb_rows * MB_SIZE)?,
+            u: Plane.new(mb_cols * CHROMA_MB, mb_rows * CHROMA_MB)?,
+            v: Plane.new(mb_cols * CHROMA_MB, mb_rows * CHROMA_MB)?,
+        })
+
+    pub fn copy(self: @Frame) -> Result<Frame, ImageError>
+        Ok(Frame { y: self.y.copy()?, u: self.u.copy()?, v: self.v.copy()? })
+
+    pub fn empty() -> Frame
+        Frame { y: Plane.empty(), u: Plane.empty(), v: Plane.empty() }
+
+    # Adds the residual in `coeffs` to the predicted macroblock at (mbx, mby):
+    # the Y2 block's transform first gives each luma block its DC. A BPred
+    # macroblock's luma is added block by block as it is predicted, not here.
+    pub fn add_residual(
+        self: @&Frame,
+        info: @MbInfo,
+        mbx: i64,
+        mby: i64,
+        coeffs: @&[400]i64,
+        has_residual: bool
+    )
+        if not has_residual
+            return
+        let x: i64 = mbx * MB_SIZE
+        let y: i64 = mby * MB_SIZE
+        if info.ymode != MbMode.BPred
+            if info.ymode != MbMode.Split
+                let dc: [16]i64 = inverse_wht(@*coeffs, Y2_BLOCK * BLOCK_COEFFS)
+                for b in 0..16
+                    coeffs[b * BLOCK_COEFFS] = dc[b]
+            for b in 0..16
+                self.y.add_idct(@*coeffs, b * BLOCK_COEFFS, x + (b & 3) * 4, y + (b >> 2) * 4)
+        let cx: i64 = mbx * CHROMA_MB
+        let cy: i64 = mby * CHROMA_MB
+        for i in 0..4
+            let bx: i64 = cx + (i & 1) * 4
+            let by: i64 = cy + (i >> 1) * 4
+            self.u.add_idct(@*coeffs, (16 + i) * BLOCK_COEFFS, bx, by)
+            self.v.add_idct(@*coeffs, (20 + i) * BLOCK_COEFFS, bx, by)
+
+    # Predicts an intra macroblock and adds its residual.
+    pub fn predict_intra(
+        self: @&Frame,
+        info: @MbInfo,
+        mbx: i64,
+        mby: i64,
+        mb_cols: i64,
+        coeffs: @&[400]i64,
+        has_residual: bool
+    )
+        let x: i64 = mbx * MB_SIZE
+        let y: i64 = mby * MB_SIZE
+        if info.ymode == MbMode.BPred
+            # The samples above-right of the macroblock, which the right column
+            # of subblocks all use: 127 above the frame, and past its right edge
+            # the last sample of the row above repeated.
+            var right: [4]i64 = [127; 4]
+            if mby > 0
+                for i in 0..4
+                    let rx: i64 = if mbx == mb_cols - 1 then x + MB_SIZE - 1 else x + MB_SIZE + i
+                    right[i] = self.y.get(rx, y - 1)
+            for b in 0..16
+                let bx: i64 = x + (b & 3) * 4
+                let by: i64 = y + (b >> 2) * 4
+                var above: [8]i64 = [0; 8]
+                var left: [4]i64 = [0; 4]
+                for i in 0..4
+                    above[i] = self.y.edge(bx + i, by - 1)
+                    left[i] = self.y.edge(bx - 1, by + i)
+                    above[4 + i] = right[i]
+                    if (b & 3) != 3
+                        above[4 + i] = self.y.edge(bx + 4 + i, by - 1)
+                let corner: i64 = self.y.edge(bx - 1, by - 1)
+                self.y.predict_subblock(info.bmodes[b], bx, by, above, left, corner)
+                if has_residual
+                    self.y.add_idct(@*coeffs, b * BLOCK_COEFFS, bx, by)
+        else
+            self.y.predict_block(info.ymode, x, y, MB_SIZE, mby > 0, mbx > 0)
+        let cx: i64 = mbx * CHROMA_MB
+        let cy: i64 = mby * CHROMA_MB
+        self.u.predict_block(info.uv_mode, cx, cy, CHROMA_MB, mby > 0, mbx > 0)
+        self.v.predict_block(info.uv_mode, cx, cy, CHROMA_MB, mby > 0, mbx > 0)
+        self.add_residual(info, mbx, mby, coeffs, has_residual)
+
+    # Predicts an inter macroblock from `refp` (RFC 6386 section 18).
+    pub fn predict_moving(
+        self: @&Frame,
+        refp: @Frame,
+        info: @MbInfo,
+        mbx: i64,
+        mby: i64,
+        filter: InterFilter,
+        full_pixel: bool
+    )
+        let x: i64 = mbx * MB_SIZE
+        let y: i64 = mby * MB_SIZE
+        let cx: i64 = mbx * CHROMA_MB
+        let cy: i64 = mby * CHROMA_MB
+        if info.ymode != MbMode.Split
+            let row: i64 = if full_pixel then info.mv.row & (0 - 8) else info.mv.row
+            let col: i64 = if full_pixel then info.mv.col & (0 - 8) else info.mv.col
+            predict_inter(@&self.y, @refp.y, x, y, MB_SIZE, MB_SIZE, row, col, filter)
+            let crow: i64 = chroma_component(info.mv.row, full_pixel)
+            let ccol: i64 = chroma_component(info.mv.col, full_pixel)
+            predict_inter(@&self.u, @refp.u, cx, cy, CHROMA_MB, CHROMA_MB, crow, ccol, filter)
+            predict_inter(@&self.v, @refp.v, cx, cy, CHROMA_MB, CHROMA_MB, crow, ccol, filter)
+            return
+        for b in 0..16
+            let m: Mv = info.mvs[b]
+            let bx: i64 = x + (b & 3) * 4
+            let by: i64 = y + (b >> 2) * 4
+            predict_inter(@&self.y, @refp.y, bx, by, 4, 4, m.row, m.col, filter)
+        for i in 0..2
+            for j in 0..2
+                let b: i64 = i * 8 + j * 2
+                let row: i64 = info.mvs[b].row + info.mvs[b + 1].row +
+                    info.mvs[b + 4].row + info.mvs[b + 5].row
+                let col: i64 = info.mvs[b].col + info.mvs[b + 1].col +
+                    info.mvs[b + 4].col + info.mvs[b + 5].col
+                let crow: i64 = chroma_split_component(row, full_pixel)
+                let ccol: i64 = chroma_split_component(col, full_pixel)
+                predict_inter(@&self.u, @refp.u, cx + j * 4, cy + i * 4, 4, 4, crow, ccol, filter)
+                predict_inter(@&self.v, @refp.v, cx + j * 4, cy + i * 4, 4, 4, crow, ccol, filter)
+
+    # Loop filters the macroblock at (mbx, mby) of this frame with `lim`: its left
+    # edge, its inner vertical edges, its top edge, its inner horizontal edges.
+    # The inner edges are skipped for a macroblock with a Y2 block and no
+    # residual; the simple filter touches luma only.
+    pub fn filter_macroblock(
+        self: @&Frame,
+        info: @MbInfo,
+        mbx: i64,
+        mby: i64,
+        lim: @EdgeLimits,
+        simple: bool
+    )
+        let has_y2: bool = info.ymode != MbMode.BPred and info.ymode != MbMode.Split
+        let inner: bool = not has_y2 or not info.coeff_skip
+        if simple
+            filter_simple(@&self.y, mbx, mby, lim, inner)
+            return
+        filter_plane(@&self.y, mbx, mby, MB_SIZE, lim, inner)
+        filter_plane(@&self.u, mbx, mby, CHROMA_MB, lim, inner)
+        filter_plane(@&self.v, mbx, mby, CHROMA_MB, lim, inner)
+
+
+# `a / b` rounded toward zero, as C divides.
+fn div_trunc(a: i64, b: i64) -> i64
+    if a < 0 then 0 - ((0 - a) / b) else a / b
+
+
+# A chroma motion vector component from a whole macroblock's luma one.
+fn chroma_component(v: i64, full_pixel: bool) -> i64
+    let half: i64 = div_trunc(v + (if v < 0 then -1 else 1), 2)
+    if full_pixel then half & (0 - 8) else half
+
+
+# A chroma motion vector component from the sum of four luma subblocks'.
+fn chroma_split_component(sum: i64, full_pixel: bool) -> i64
+    let avg: i64 = div_trunc(sum + (if sum < 0 then -4 else 4), 8)
+    if full_pixel then avg & (0 - 8) else avg
+
+
+# The normal loop filter over one plane's `size` x `size` block of a
+# macroblock: subblock edges every 4 samples inside it.
+fn filter_plane(plane: @&Plane, mbx: i64, mby: i64, size: i64, lim: @EdgeLimits, inner: bool)
+    let x: i64 = mbx * size
+    let y: i64 = mby * size
+    if mbx > 0
+        filter_vertical(plane, x, y, size, EdgeKind.Macroblock, lim)
+    if inner
+        for i in 1..(size / 4)
+            filter_vertical(plane, x + i * 4, y, size, EdgeKind.Subblock, lim)
+    if mby > 0
+        filter_horizontal(plane, x, y, size, EdgeKind.Macroblock, lim)
+    if inner
+        for i in 1..(size / 4)
+            filter_horizontal(plane, x, y + i * 4, size, EdgeKind.Subblock, lim)
+
+
+fn filter_simple(luma: @&Plane, mbx: i64, mby: i64, lim: @EdgeLimits, inner: bool)
+    let x: i64 = mbx * MB_SIZE
+    let y: i64 = mby * MB_SIZE
+    let mb_edge: EdgeKind = EdgeKind.Simple(lim.mb_limit)
+    let sub_edge: EdgeKind = EdgeKind.Simple(lim.sub_limit)
+    if mbx > 0
+        filter_vertical(luma, x, y, MB_SIZE, mb_edge, lim)
+    if inner
+        for i in 1..4
+            filter_vertical(luma, x + i * 4, y, MB_SIZE, sub_edge, lim)
+    if mby > 0
+        filter_horizontal(luma, x, y, MB_SIZE, mb_edge, lim)
+    if inner
+        for i in 1..4
+            filter_horizontal(luma, x, y + i * 4, MB_SIZE, sub_edge, lim)
