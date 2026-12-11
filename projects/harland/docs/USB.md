@@ -85,10 +85,11 @@ the kernel keeps `virtio_net_init` for boots without an IOMMU.
 
 | Path | Contents |
 |---|---|
-| `projects/harland/usb_abi/` | New leaf package on the `virtio_abi` pattern, with no kernel imports and its own host unit tests. It holds the xHCI register and TRB layouts, the TRB ring (enqueue, cycle bit, link TRB, event dequeue), the context layouts (32- and 64-byte, `HCCPARAMS1.CSZ`) and where a device is (`SlotPlace`: root port, route string, TT hub slot and port), the USB descriptor parser, the hub class protocol (`hub.ritz`: requests, hub descriptor, port status and changes, the status change bitmap), the endpoint-interval conversion, and the HID boot report decoder (report diff, US keymap, modifiers, escape sequences). |
+| `projects/harland/usb_abi/` | New leaf package on the `virtio_abi` pattern, with no kernel imports and its own host unit tests. It holds the xHCI register and TRB layouts, the TRB ring (enqueue, cycle bit, link TRB, event dequeue), the context layouts (32- and 64-byte, `HCCPARAMS1.CSZ`) and where a device is (`SlotPlace`: root port, route string, TT hub slot and port), the USB descriptor parser, the hub class protocol (`hub.ritz`: requests, hub descriptor, port status and changes, the status change bitmap), the endpoint-interval conversion, the HID boot report decoder (report diff, US keymap, modifiers, escape sequences), and the HID boot mouse decoder (`hid_mouse.ritz`: button edges and signed motion into evdev records). |
 | `kernel/src/drivers/usb/xhci.ritz` | The controllers, each with its own state: PCI probe, BIOS handoff, reset, DCBAA, scratchpad, command and event rings, interrupter 0 (`setup_vector`, the one place a controller's interrupt source is chosen), port handling, and the tick-driven recovery reset (`xhci_tick`). |
 | `kernel/src/drivers/usb/usb.ritz` | Device enumeration per controller and root port: slots, Address Device, control transfers, descriptors, Set Configuration; a configured device a class driver takes is `Bound` and its events go there. Detach and re-attach, a failed controller's devices, and the entry points `usb_irq` (a vector) and `usb_tick` (the BSP tick). |
-| `kernel/src/drivers/usb/hid_kbd.ritz` | The HID boot keyboard: Set Protocol (boot), Set Idle, Configure Endpoint for the interrupt-IN endpoint, a Normal TRB always queued, report to bytes into the console, the Caps Lock LED, typematic repeat on the BSP tick. |
+| `kernel/src/drivers/usb/hid_boot.ritz` | The HID boot keyboard and mouse: Set Protocol (boot), Set Idle, Configure Endpoint for the interrupt-IN endpoint, a Normal TRB always queued. A keyboard's report to bytes into the console, the Caps Lock LED, typematic repeat on the BSP tick; a mouse's report to records on the pointer queue (see "Mouse"). |
+| `kernel/src/drivers/input/pointer.ritz` | The pointer queue: the USB mouse's evdev records, posted a report at a time, read by the input syscalls beside the virtio devices' ring. |
 | `projects/harland/usb_abi/src/msc.ritz` | The Bulk-Only Transport: the mass-storage interface finder, the SCSI CDBs (TEST UNIT READY, REQUEST SENSE, READ CAPACITY (10), READ (10), WRITE (10)), the CBW encoder and the CSW decoder. |
 | `projects/harland/fat_abi/` | A leaf package with host tests: the FAT32 locator, a pull-style state machine that asks for one sector at a time and finds a file's sectors on a superfloppy, MBR or GPT volume. |
 | `kernel/src/drivers/usb/msc.ritz` | The stick driver: the bulk pair, the medium, the crash file found by the locator on events, and the polled write the panic path uses. |
@@ -182,6 +183,34 @@ key press -> device -> interrupt-IN transfer event (event ring, MSI-X to BSP)
 - **Repeat.** A boot keyboard does not repeat in hardware (Set Idle 0). The
   BSP tick repeats the last held key: 500 ms delay, then every 3 ticks (about
   33 per second).
+
+## Mouse
+
+A HID boot mouse (class 3, subclass 1, protocol 2) is brought up exactly as
+the keyboard is. A device that offers both a boot keyboard and a boot mouse
+interface (a wireless receiver) is driven as its keyboard. Each report is a
+button byte, then X and Y as signed bytes, and usually a wheel byte; the
+Normal TRB asks for the endpoint's packet size, so a longer report is read
+and its extra bytes ignored.
+
+- **Records.** `usb_abi/src/hid_mouse.ritz` turns a report into the Linux
+  evdev records a virtio mouse sends: `BTN_LEFT`, `BTN_RIGHT` and
+  `BTN_MIDDLE` edges against the last report, then `REL_X`, `REL_Y` and
+  `REL_WHEEL` for each axis that moved, then `SYN_REPORT` if anything moved.
+  A reader's `PointerTracker` (ritzlib.input) folds them as it folds a
+  virtio mouse's.
+- **Queue.** The records go onto the pointer queue
+  (`drivers/input/pointer.ritz`) a report at a time, whole or not at all,
+  and wake a wait under `WAIT_INPUT`. `input_read` returns them after the
+  virtio devices' records, under the same `CAP_TYPE_INPUT` gate; an empty
+  read's verdict (Again or NoDev) stays the keyboard's. Like the virtio
+  devices' events they belong to the console: drained while no session is
+  attached and when its owner changes.
+- **Detach.** A mouse unplugged with a button held releases it onto the
+  queue at once, so no drag outlives the device.
+
+Laptop touchpads are not boot mice (an I2C-HID touchpad, a TrackPoint on the
+i8042 aux port) and are not driven here.
 
 ## xHCI bring-up, in order
 
@@ -320,6 +349,9 @@ How it is built (#4889):
 | MSI-only and polled | `tools/test_usb_boot.sh keyboard-msi` (`make test-usb-msi`) and `keyboard-poll` (`make test-usb-poll`): the keyboard boot with `\harland\usb-no-msix` (and `qemu-xhci,msi=on`: QEMU offers MSI only when asked) or `\harland\usb-poll` | hc1's keyboard-ready line on screen names its source (`MSI`, or `polled`; MSI-X boots say `MSI-X`) and no controller runs any other way; `echo hi` types and Ctrl-C kills `spin` (`$?` = 130) |
 | `usb_abi` mass storage | host, `usb_abi/test/test_msc.ritz` | the Bulk-Only interface (and UAS or a half pair refused), the CBW of READ (10) and WRITE (10), the CDBs, the CSW (passed, failed, phase error; short, foreign signature, other tag, bad status), READ CAPACITY |
 | Crash file on the stick | `tools/test_crash_usb_boot.sh` (`make test-crash-usb`) | docs/CRASH_EXPORT.md "Tests": the stick found, a panic after the seat handoff, the ring read back from the image |
+| `usb_abi` mouse tests | host, `usb_abi/test/test_hid_mouse.ritz` | signed motion, an axis that did not move, button edges and the bits past the third, the wheel byte and a 3-byte report without it, record order, a short report, release at detach |
+| Pointer queue | host, `test/test_pointer_queue.ritz` | records back in order, a packet that does not fit dropped whole, wrap, discard |
+| USB mouse | `tools/test_usb_mouse_boot.sh` (`make test-usb-mouse`): q35 with `i8042=off`, one `qemu-xhci` with `usb-kbd` and `usb-mouse` | both are driven; QMP `input-send-event` moves the mouse, clicks each button and turns the wheel, and every record reaches the kernel's pointer queue and init's typed read in order. Unplugged with the left button held, its release reaches init; `cap_input_child` is refused |
 | Dead-vector watch | host, `test/test_usb_irq_mode.ritz` | which sources each boot option allows; a pending interrupt across two health checks with none delivered is a stall, one look or a delivered interrupt is not |
 
 The script joins the `test-tier1` family in `Makefile` as `test-usb`, and the
