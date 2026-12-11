@@ -1,0 +1,559 @@
+# Harland USB HID boot devices: the keyboard and the mouse (docs/USB.md
+# "Data path", "Mouse")
+#
+# A configured device whose configuration has a HID boot interface (class
+# 3, subclass 1) with an interrupt IN endpoint is handed here by
+# drivers/usb/usb.ritz, and every later event for it comes here too. A
+# keyboard interface (protocol 1) is taken before a mouse (protocol 2): a
+# receiver offering both is driven as its keyboard. Bring-up is the same for both, each step on
+# its completion event: SET_PROTOCOL(boot), SET_IDLE(0) (a stall is
+# allowed: the request is optional), Configure Endpoint for the interrupt
+# IN endpoint, then one Normal TRB on its ring, requeued as each report
+# lands.
+#
+# A keyboard's 8-byte boot report goes through usb_abi.hid (diff against
+# the last report, US keymap, Caps Lock) and its bytes into the console
+# through tty_console_input, as COM1's and the PS/2 keyboard's do. A Caps
+# Lock press sets the LED with SET_REPORT on EP0. A boot keyboard under
+# SET_IDLE(0) does not repeat, so the BSP tick (hid_boot_tick) repeats the
+# newest held key: 500 ms, then every 3 ticks.
+#
+# A mouse's report goes through usb_abi.hid_mouse into evdev records
+# (button edges, REL_X, REL_Y, REL_WHEEL, SYN_REPORT), posted whole onto the
+# pointer queue (drivers/input/pointer.ritz) the input syscalls read, the
+# same records a virtio mouse queues.
+#
+# Devices on every controller are told apart by controller and slot, or
+# controller and usb.ritz's device entry (a root port's, or one behind a
+# hub). A detach, or its controller failing, releases a keyboard's held
+# keys and a mouse's held buttons at once (hid_boot_detach: no repeat or
+# drag outlives the device); its pages are freed (hid_boot_free) only once
+# its slot is disabled or its controller reset, when nothing can DMA to
+# them.
+#
+# Ownership: BSP-owned with no lock, as the rest of drivers/usb (usb.ritz's
+# header): xhci_irq's events and the BSP tick, both with interrupts off.
+
+import ritzlib.option
+import ritzlib.strview { StrView }
+import ritzlib.span { span_from_ptr }
+import klog { klog, klog_dec, klog_hex_width }
+import mm.vmm { phys_to_virt }
+import arch.x86_64.apic { lapic_is_bsp }
+import tty.console { tty_console_input }
+import proc.waitset { waitset_input_changed }
+import drivers.input.console { ConsoleEvent, ConsoleKeys, console_keyboard, input_post_key }
+import drivers.input.pointer { pointer_post }
+import drivers.usb.xhci { xhci_irq_via, xhci_ctx64, xhci_doorbell, xhci_command, xhci_alloc_page, xhci_free_page }
+import usb_abi.regs { UsbSpeed, EpKind, ep_interval }
+import usb_abi.trb { Completion, completion_ok, TransferEvent, trb_configure_endpoint, trb_setup_stage, trb_data_stage, trb_status_stage, trb_normal }
+import ritzlib.result
+import usb_abi.ring { TrbPage, TrbRing, RingError, RING_TRBS }
+import usb_abi.context { SlotPlace, InputContext, EpType, ADD_SLOT, input_control, slot_ctx, ep_ctx, add_flag, dci_of }
+import usb_abi.desc { SetupPacket, DescWalk, Desc, InterfaceDesc, EndpointDesc }
+import usb_abi.hid { HidKbd, KeyOut, BOOT_REPORT_LEN, setup_set_protocol, setup_set_idle, setup_set_report_leds }
+import usb_abi.hid_mouse { HidMouse, MouseOut, MOUSE_RECORDS_MAX, MOUSE_REPORT_MIN }
+
+# Keyboards and mice driven at once.
+const HIDS_MAX: u32 = 8
+const HID_CLASS: u8 = 3
+const HID_SUBCLASS_BOOT: u8 = 1
+const HID_PROTOCOL_KEYBOARD: u8 = 1
+const HID_PROTOCOL_MOUSE: u8 = 2
+const DCI_EP0: u8 = 1
+# The buffer page: the report at its start, the LED byte SET_REPORT sends
+# at LED_OFFSET. A mouse's report is read up to LED_OFFSET bytes.
+const LED_OFFSET: u64 = 64
+# Mouse records serial-logged, as proof they reach the pointer queue
+# (tools/test_usb_mouse_boot.sh); then quiet: the desktop's pointing isn't
+# a log.
+const LOGGED_RECORDS: u32 = 64
+
+# Which boot protocol a device speaks.
+enum BootKind
+    Keyboard
+    Mouse
+
+enum HidState
+    Free
+    SettingProtocol         # SET_PROTOCOL(boot) on EP0
+    SettingIdle             # SET_IDLE(0) on EP0
+    ConfiguringEndpoint     # Configure Endpoint queued
+    Running                 # a Normal TRB is always queued
+    Failed                  # stopped; waits for a disconnect
+    Detached                # gone, keys and buttons released; pages wait for hid_boot_free
+
+# What usb.ritz hands over with a configured device.
+pub struct HidAttach
+    hc: u8                  # its controller
+    slot: u8
+    dev: u8                 # usb.ritz's device entry, the owner of its commands
+    speed: UsbSpeed
+    place: SlotPlace        # where it is: root port, route string, TT
+    in_ctx: u64             # the device's input context page (phys)
+    ep0: *TrbRing           # its EP0 transfer ring, usb.ritz's
+
+struct Hid
+    state: HidState
+    kind: BootKind
+    hc: u8
+    slot: u8
+    dev: u8
+    speed: UsbSpeed
+    place: SlotPlace
+    iface: u8
+    ep_addr: u8
+    dci: u8
+    mps: u16
+    interval: u8            # the endpoint context's Interval
+    report_len: u32         # bytes each Normal TRB asks for
+    in_ctx: u64
+    ep0: *TrbRing
+    ring_page: u64          # the interrupt IN transfer ring (phys)
+    ring: TrbRing
+    buf: u64                # report and LED byte (phys)
+    ep_on: bool             # its interrupt IN endpoint is configured
+    ep0_busy: bool          # a SET_REPORT in flight
+    leds_dirty: bool        # Caps Lock changed while it was
+    keys: HidKbd            # a keyboard's state
+    mouse: HidMouse         # a mouse's state
+
+var hids: [8]Hid
+# Running keyboards: the tick's quick way out when there are none.
+var keyboards_running: u32 = 0
+var records_logged: u32 = 0
+
+# The boot interface a configuration offers: its number, what it is, and
+# its interrupt IN endpoint's address, size and bInterval.
+struct BootIface
+    number: u8
+    kind: BootKind
+    ep_addr: u8
+    mps: u16
+    binterval: u8
+
+fn kind_name(kind: BootKind) -> StrView
+    match kind
+        Keyboard => "keyboard"
+        Mouse => "mouse"
+
+fn log_slot(h: *Hid)
+    klog("[usb] hc")
+    klog_dec(h.hc as i64)
+    klog(" slot ")
+    klog_dec(h.slot as i64)
+
+fn is_running_keyboard(h: *Hid) -> bool
+    match h.kind
+        Keyboard => h.state == HidState.Running
+        Mouse => false
+
+# Leave Running (or a state before it) for `next`.
+fn stop(h: *Hid, next: HidState)
+    if is_running_keyboard(h)
+        keyboards_running -= 1
+    h.state = next
+
+fn fail(h: *Hid, what: StrView)
+    log_slot(h)
+    klog(": ")
+    klog(kind_name(h.kind))
+    klog(" ")
+    klog(what)
+    klog("; ")
+    klog(kind_name(h.kind))
+    klog(" stopped\n")
+    stop(h, HidState.Failed)
+
+fn zero_page(phys: u64)
+    let w: *u64 = phys_to_virt(phys) as *u64
+    for i in 0..512
+        *(w + i) = 0
+
+# The boot protocol interface `i` speaks, if it is a boot keyboard or mouse
+# (alternate setting 0).
+fn boot_kind(i: InterfaceDesc) -> Option<BootKind>
+    if i.alternate != 0 or i.class != HID_CLASS or i.subclass != HID_SUBCLASS_BOOT
+        return None
+    if i.protocol == HID_PROTOCOL_KEYBOARD
+        return Some(BootKind.Keyboard)
+    if i.protocol == HID_PROTOCOL_MOUSE
+        return Some(BootKind.Mouse)
+    None
+
+# Interface `number`, a boot `kind`, driven through endpoint `e`: None
+# unless `e` is interrupt IN and, for a mouse, its packet holds a report.
+fn boot_iface(number: u8, kind: BootKind, e: EndpointDesc) -> Option<BootIface>
+    if not e.is_in() or e.kind() != EpKind.Interrupt
+        return None
+    let mps: u16 = e.max_packet()
+    match kind
+        Keyboard => pass
+        Mouse =>
+            if (mps as i64) < MOUSE_REPORT_MIN
+                return None
+    Some(BootIface { number: number, kind: kind, ep_addr: e.address, mps: mps, binterval: e.interval })
+
+# The first HID boot keyboard interface with an interrupt IN endpoint in
+# the configuration `config`, else the first such mouse interface.
+fn find_iface(config: [u8]) -> Option<BootIface>
+    var w = match DescWalk.new(config)
+        Ok(w) => w
+        Err(_) => return None
+    var current: Option<BootKind> = None
+    var number: u8 = 0
+    var mouse: Option<BootIface> = None
+    while true
+        let item: Desc = match w.next()
+            Ok(d) => d
+            Err(_) => return mouse
+        match item
+            Interface(i) =>
+                current = boot_kind(i)
+                number = i.number
+            Endpoint(e) =>
+                let kind: BootKind = match current
+                    Some(k) => k
+                    None => continue
+                match boot_iface(number, kind, e)
+                    Some(f) =>
+                        current = None
+                        match kind
+                            Keyboard => return Some(f)
+                            Mouse =>
+                                if mouse.is_none()
+                                    mouse = Some(f)
+                    None => pass
+            Other(_) => pass
+            End => return mouse
+
+# The device on slot `slot` of controller `hc`, still driven.
+fn hid_of_slot(hc: u8, slot: u8) -> Option<*Hid>
+    for i in 0..HIDS_MAX
+        let h: *Hid = @hids[i]
+        if h.state != HidState.Free and h.state != HidState.Detached and h.hc == hc and h.slot == slot
+            return Some(h)
+    None
+
+# The device on usb.ritz's device entry `dev` of controller `hc`, detached
+# or not.
+fn hid_of_dev(hc: u8, dev: u8) -> Option<*Hid>
+    for i in 0..HIDS_MAX
+        let h: *Hid = @hids[i]
+        if h.state != HidState.Free and h.hc == hc and h.dev == dev
+            return Some(h)
+    None
+
+# A free entry with its two pages from controller `hc`; hid_boot_free
+# gives them back.
+fn hid_entry(hc: u8) -> Option<*Hid>
+    for i in 0..HIDS_MAX
+        let h: *Hid = @hids[i]
+        if h.state == HidState.Free
+            let ring: u64 = match xhci_alloc_page(hc)
+                Ok(p) => p
+                Err(_) => return None
+            match xhci_alloc_page(hc)
+                Ok(p) => h.buf = p
+                Err(_) =>
+                    xhci_free_page(ring)
+                    return None
+            h.ring_page = ring
+            return Some(h)
+    None
+
+# A class request on EP0 with no data stage, or with SET_REPORT's one LED
+# byte (OUT): Setup, Data, Status (IN, the interrupt). The Status TRB's
+# address, or Full with nothing queued.
+fn control(h: *Hid, s: SetupPacket, next: HidState) -> Result<u64, RingError>
+    let need: u32 = if s.length == 0 then 2 else 3
+    if h.ep0.free() < need
+        return Err(RingError.Full)
+    h.ep0.push(trb_setup_stage(s))
+    if s.length != 0
+        h.ep0.push(trb_data_stage(h.buf + LED_OFFSET, s.length as u32, false))
+    let status: Result<u64, RingError> = h.ep0.push(trb_status_stage(true))
+    h.state = next
+    xhci_doorbell(h.hc, h.slot, DCI_EP0)
+    status
+
+# Send the Caps Lock LED, or mark it to send when the SET_REPORT in flight
+# completes.
+fn send_leds(h: *Hid)
+    if h.ep0_busy
+        h.leds_dirty = true
+        return
+    *((phys_to_virt(h.buf) + LED_OFFSET) as *u8) = h.keys.leds()
+    h.leds_dirty = false
+    h.ep0_busy = control(h, setup_set_report_leds(h.iface), HidState.Running).is_ok()
+
+# One Normal TRB for the next report, and the endpoint's doorbell. The
+# TRB's address, or Full.
+fn queue_report(h: *Hid) -> Result<u64, RingError>
+    let r: Result<u64, RingError> = h.ring.push(trb_normal(h.buf, h.report_len))
+    if r.is_ok()
+        xhci_doorbell(h.hc, h.slot, h.dci)
+    r
+
+# SET_IDLE done: add the interrupt IN endpoint to the slot.
+fn configure_endpoint(h: *Hid)
+    zero_page(h.in_ctx)
+    zero_page(h.ring_page)
+    h.ring = TrbRing.new(phys_to_virt(h.ring_page) as *TrbPage, h.ring_page, RING_TRBS)
+    let ic: InputContext = InputContext.over(phys_to_virt(h.in_ctx), xhci_ctx64(h.hc))
+    *ic.control() = input_control(0, ADD_SLOT | add_flag(h.dci))
+    *ic.slot() = slot_ctx(h.speed, h.place, h.dci)
+    *ic.ep(h.dci) = ep_ctx(EpType.InterruptIn, h.mps, h.interval, h.ring.dequeue_ptr())
+    match xhci_command(h.hc, trb_configure_endpoint(h.in_ctx, h.slot), h.dev)
+        Ok(_) => h.state = HidState.ConfiguringEndpoint
+        Err(_) => fail(h, "command ring full")
+
+# The modifier edges `out` carries, into the input queue.
+fn post_edges(out: @KeyOut)
+    var i: i64 = 0
+    while i < out.nedges
+        input_post_key(out.edges[i].code, out.edges[i].down)
+        i += 1
+
+# What `out` sends into the console; true for a Ctrl-C that must kill the
+# process `from_user` says was interrupted.
+fn deliver(out: KeyOut, from_user: bool) -> bool
+    post_edges(@out)
+    if out.len == 0
+        return false
+    var o: KeyOut = out
+    tty_console_input(StrView { ptr: @o.bytes[0], len: o.len }, from_user)
+
+fn log_record(r: ConsoleEvent)
+    if records_logged >= LOGGED_RECORDS
+        return
+    records_logged += 1
+    klog("[usb] mouse event type=")
+    klog_dec(r.event_type as i64)
+    klog(" code=")
+    klog_dec(r.code as i64)
+    klog(" value=")
+    klog_dec(r.value as i64)
+    klog("\n")
+
+# A mouse's records onto the pointer queue, whole, and a wake for a wait
+# under WAIT_INPUT. A packet the queue has no room for is dropped.
+fn deliver_pointer(out: MouseOut)
+    if out.len == 0
+        return
+    let none = ConsoleEvent { event_type: 0, code: 0, value: 0 }
+    var packet: [MOUSE_RECORDS_MAX]ConsoleEvent = [none; MOUSE_RECORDS_MAX]
+    for i in 0..out.len
+        let r = out.records[i]
+        packet[i] = ConsoleEvent { event_type: r.kind, code: r.code, value: r.value }
+    let records: [ConsoleEvent] = @packet
+    if not pointer_post(records.slice(0, out.len))
+        return
+    for i in 0..out.len
+        log_record(packet[i])
+    waitset_input_changed()
+
+# A device there is no entry or DMA page for: logged and left to usb.ritz.
+# False, hid_boot_attach's answer.
+fn not_driven(a: HidAttach, kind: BootKind) -> bool
+    klog("[usb] hc")
+    klog_dec(a.hc as i64)
+    klog(" slot ")
+    klog_dec(a.slot as i64)
+    klog(": HID boot ")
+    klog(kind_name(kind))
+    klog(" not driven (no free entry or DMA page)\n")
+    false
+
+# ============================================================================
+# What usb.ritz calls
+# ============================================================================
+
+# A configured device: take it if its configuration (`config`) has a boot
+# keyboard or mouse interface, and start its bring-up. False leaves the
+# device to usb.ritz.
+pub fn hid_boot_attach(a: HidAttach, config: [u8]) -> bool
+    let f: BootIface = match find_iface(config)
+        Some(f) => f
+        None => return false
+    let h: *Hid = match hid_entry(a.hc)
+        Some(h) => h
+        None => return not_driven(a, f.kind)
+    h.kind = f.kind
+    h.hc = a.hc
+    h.slot = a.slot
+    h.dev = a.dev
+    h.speed = a.speed
+    h.place = a.place
+    h.in_ctx = a.in_ctx
+    h.ep0 = a.ep0
+    h.iface = f.number
+    h.ep_addr = f.ep_addr
+    h.dci = dci_of(f.ep_addr)
+    h.mps = f.mps
+    h.interval = ep_interval(a.speed, EpKind.Interrupt, f.binterval)
+    h.ep0_busy = false
+    h.leds_dirty = false
+    h.ep_on = false
+    h.keys = HidKbd.new()
+    h.mouse = HidMouse.new()
+    match f.kind
+        Keyboard =>
+            h.report_len = BOOT_REPORT_LEN as u32
+            console_keyboard(ConsoleKeys.ModifiersOnly)
+        Mouse =>
+            h.report_len = if f.mps as u64 > LED_OFFSET then LED_OFFSET as u32 else f.mps as u32
+    log_slot(h)
+    klog(": HID boot ")
+    klog(kind_name(f.kind))
+    klog(" on interface ")
+    klog_dec(f.number as i64)
+    klog(", endpoint 0x")
+    klog_hex_width(f.ep_addr as u64, 2)
+    klog("\n")
+    if control(h, setup_set_protocol(h.iface), HidState.SettingProtocol).is_err()
+        fail(h, "EP0 ring full")
+    true
+
+# A command completed for the device on device entry `dev` of controller
+# `hc`. True when it made a keyboard ready.
+pub fn hid_boot_command(hc: u8, dev: u8, code: Completion) -> bool
+    let h: *Hid = match hid_of_dev(hc, dev)
+        Some(h) => h
+        None => return false
+    if h.state != HidState.ConfiguringEndpoint
+        return false
+    if not completion_ok(code)
+        fail(h, "Configure Endpoint failed")
+        return false
+    h.ep_on = true
+    if queue_report(h).is_err()
+        fail(h, "report ring full")
+        return false
+    h.state = HidState.Running
+    log_slot(h)
+    klog(": ")
+    klog(kind_name(h.kind))
+    klog(" ready (endpoint 0x")
+    klog_hex_width(h.ep_addr as u64, 2)
+    klog(", interval ")
+    klog_dec(h.interval as i64)
+    # How its controller is serviced: MSI-X, MSI or polled.
+    klog(", ")
+    klog(xhci_irq_via(h.hc))
+    klog(")\n")
+    match h.kind
+        Keyboard =>
+            keyboards_running += 1
+            true
+        Mouse => false
+
+# A transfer completed on one of a device's endpoints. True for a Ctrl-C
+# that must kill the process `from_user` says was interrupted.
+pub fn hid_boot_transfer(hc: u8, x: TransferEvent, from_user: bool) -> bool
+    let h: *Hid = match hid_of_slot(hc, x.slot)
+        Some(h) => h
+        None => return false
+    if x.dci == DCI_EP0
+        on_ep0(h, x)
+        return false
+    if x.dci != h.dci or h.state != HidState.Running
+        return false
+    let _ = h.ring.retire(x.trb)
+    if not completion_ok(x.code)
+        fail(h, "report failed")
+        return false
+    var n: i64 = h.report_len as i64
+    if x.residual as i64 <= n
+        n = n - x.residual as i64
+    # Decoded before the next TRB is queued: the controller writes the
+    # next report into the same bytes.
+    let report: [u8] = span_from_ptr<u8>(phys_to_virt(h.buf) as *u8, n)
+    match h.kind
+        Keyboard =>
+            let out: KeyOut = h.keys.report(report)
+            if queue_report(h).is_err()
+                fail(h, "report ring full")
+            if out.leds_changed
+                send_leds(h)
+            deliver(out, from_user)
+        Mouse =>
+            let moved: MouseOut = h.mouse.report(report)
+            if queue_report(h).is_err()
+                fail(h, "report ring full")
+            deliver_pointer(moved)
+            false
+
+fn on_ep0(h: *Hid, x: TransferEvent)
+    let _ = h.ep0.retire(x.trb)
+    match h.state
+        SettingProtocol =>
+            if not completion_ok(x.code)
+                fail(h, "SET_PROTOCOL failed")
+            else if control(h, setup_set_idle(h.iface), HidState.SettingIdle).is_err()
+                fail(h, "EP0 ring full")
+        SettingIdle =>
+            # SET_IDLE is optional (HID 1.11 7.2.4): a stall is an answer.
+            match x.code
+                Stall => configure_endpoint(h)
+                _ =>
+                    if completion_ok(x.code)
+                        configure_endpoint(h)
+                    else
+                        fail(h, "SET_IDLE failed")
+        Running =>
+            # A SET_REPORT finished. A device that will not take its LEDs
+            # still types.
+            h.ep0_busy = false
+            if h.leds_dirty
+                send_leds(h)
+        _ => pass
+
+# The device on device entry `dev` of controller `hc` went away, or its
+# controller failed: release its held keys or buttons now, so no repeat or
+# drag outlives it, and stop driving it. The DCI of its interrupt IN
+# endpoint if it was configured (the endpoint the detach stops), else 0.
+# Its pages stay until hid_boot_free.
+pub fn hid_boot_detach(hc: u8, dev: u8) -> u8
+    let h: *Hid = match hid_of_dev(hc, dev)
+        Some(h) => h
+        None => return 0
+    if h.state == HidState.Detached
+        return 0
+    stop(h, HidState.Detached)
+    log_slot(h)
+    match h.kind
+        Keyboard =>
+            h.keys.release_all()
+            klog(": keyboard gone, keys released\n")
+        Mouse =>
+            klog(": mouse gone, buttons released\n")
+            deliver_pointer(h.mouse.release_all())
+    if h.ep_on then h.dci else 0
+
+# The device's slot is disabled or its controller reset: nothing can reach
+# its pages, so they are freed and its entry is free again.
+pub fn hid_boot_free(hc: u8, dev: u8)
+    let h: *Hid = match hid_of_dev(hc, dev)
+        Some(h) => h
+        None => return
+    stop(h, HidState.Free)
+    xhci_free_page(h.ring_page)
+    xhci_free_page(h.buf)
+    h.ring_page = 0
+    h.buf = 0
+    h.ep_on = false
+
+# The periodic tick, on every CPU (irq_handler, after its EOI). On the BSP,
+# each running keyboard's held key repeats when due. True for a Ctrl-C
+# that must kill the process `from_user` says was interrupted.
+pub fn hid_boot_tick(from_user: bool) -> bool
+    if keyboards_running == 0 or not lapic_is_bsp()
+        return false
+    var kill: bool = false
+    for i in 0..HIDS_MAX
+        let h: *Hid = @hids[i]
+        if is_running_keyboard(h)
+            if deliver(h.keys.tick(), from_user)
+                kill = true
+    kill

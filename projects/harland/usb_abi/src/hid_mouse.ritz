@@ -1,0 +1,122 @@
+# Harland HID boot mouse (docs/USB.md "Mouse")
+#
+# What the kernel's HID boot driver (kernel/src/drivers/usb/hid_boot.ritz)
+# does with each boot mouse report, with no hardware. The report (HID 1.11
+# appendix B.2) is a button byte, then the X and Y displacement, each a
+# signed byte; most mice add a wheel byte after them, which the boot
+# protocol allows. It becomes the Linux evdev records a virtio mouse queues
+# for the same motion: a button edge against the last report's buttons is
+# an EV_KEY record, motion is REL_X, REL_Y and REL_WHEEL, and SYN_REPORT
+# closes any motion so a reader folds one report into one move.
+
+# A boot report's bytes: buttons, X, Y. The wheel, when sent, follows.
+pub const MOUSE_REPORT_MIN: i64 = 3
+const AT_BUTTONS: i64 = 0
+const AT_X: i64 = 1
+const AT_Y: i64 = 2
+const AT_WHEEL: i64 = 3
+
+# The button byte's bits (HID 1.11 B.2); the rest are device-specific and
+# never compared.
+const BUTTON_LEFT: u8 = 0x01
+const BUTTON_RIGHT: u8 = 0x02
+const BUTTON_MIDDLE: u8 = 0x04
+
+# Linux evdev (input-event-codes.h), the records the kernel's input queue
+# carries.
+const EV_SYN: u16 = 0x00
+const EV_KEY: u16 = 0x01
+const EV_REL: u16 = 0x02
+const SYN_REPORT: u16 = 0
+const REL_X: u16 = 0x00
+const REL_Y: u16 = 0x01
+const REL_WHEEL: u16 = 0x08
+const BTN_LEFT: u16 = 0x110
+const BTN_RIGHT: u16 = 0x111
+const BTN_MIDDLE: u16 = 0x112
+const PRESS: i32 = 1
+const RELEASE: i32 = 0
+
+# The most records one report makes: three button edges, three axes and
+# the sync.
+pub const MOUSE_RECORDS_MAX: i64 = 7
+
+# One evdev record: its type, code and value.
+pub struct MouseRecord
+    kind: u16
+    code: u16
+    value: i32
+
+# The records one report makes, in the order they are queued: button edges,
+# motion, then the sync.
+pub struct MouseOut
+    records: [MOUSE_RECORDS_MAX]MouseRecord
+    len: i64
+
+impl MouseOut
+    pub fn empty() -> MouseOut
+        let none = MouseRecord { kind: 0, code: 0, value: 0 }
+        MouseOut { records: [none; MOUSE_RECORDS_MAX], len: 0 }
+
+    fn push(self: @&MouseOut, kind: u16, code: u16, value: i32)
+        if self.len < MOUSE_RECORDS_MAX
+            self.records[self.len] = MouseRecord { kind: kind, code: code, value: value }
+            self.len += 1
+
+    # Button `bit` changed between `old` and `new`: its press or release.
+    fn button(self: @&MouseOut, old: u8, new: u8, bit: u8, code: u16)
+        let was: u8 = old & bit
+        let now: u8 = new & bit
+        if was != now
+            self.push(EV_KEY, code, if now != 0 then PRESS else RELEASE)
+
+    fn buttons(self: @&MouseOut, old: u8, new: u8)
+        self.button(old, new, BUTTON_LEFT, BTN_LEFT)
+        self.button(old, new, BUTTON_RIGHT, BTN_RIGHT)
+        self.button(old, new, BUTTON_MIDDLE, BTN_MIDDLE)
+
+    # A relative axis that moved; one that did not sends nothing.
+    fn axis(self: @&MouseOut, code: u16, delta: i32) -> bool
+        if delta == 0
+            return false
+        self.push(EV_REL, code, delta)
+        true
+
+# A displacement byte: two's complement, -128 ..= 127.
+fn displacement(b: u8) -> i32
+    (b as i8) as i32
+
+# One boot mouse's state between reports.
+pub struct HidMouse
+    buttons: u8             # the buttons the last report held
+
+impl HidMouse
+    pub fn new() -> HidMouse
+        HidMouse { buttons: 0 }
+
+    # The report the interrupt-IN endpoint delivered, `b` the bytes it
+    # wrote: what it changed. A report shorter than MOUSE_REPORT_MIN sends
+    # nothing and is not kept. Bytes past the wheel are not read.
+    pub fn report(self: @&HidMouse, b: [u8]) -> MouseOut
+        var out = MouseOut.empty()
+        if b.len < MOUSE_REPORT_MIN
+            return out
+        let now: u8 = b[AT_BUTTONS]
+        out.buttons(self.buttons, now)
+        self.buttons = now
+        var moved: bool = out.axis(REL_X, displacement(b[AT_X]))
+        moved = out.axis(REL_Y, displacement(b[AT_Y])) or moved
+        if b.len > AT_WHEEL
+            moved = out.axis(REL_WHEEL, displacement(b[AT_WHEEL])) or moved
+        if moved
+            out.push(EV_SYN, SYN_REPORT, 0)
+        out
+
+    # The device went away or its controller is resetting: a release for
+    # each button it held, so no button stays down past it. The next
+    # report's buttons count as new presses.
+    pub fn release_all(self: @&HidMouse) -> MouseOut
+        var out = MouseOut.empty()
+        out.buttons(self.buttons, 0)
+        self.buttons = 0
+        out

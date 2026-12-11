@@ -9,7 +9,7 @@
 # configuration (its 9-byte header, then wTotalLength) and
 # SET_CONFIGURATION. Every step is a command or a control transfer whose
 # completion event moves the port's state on; none waits. A configured HID
-# boot keyboard is handed to drivers/usb/hid_kbd.ritz (#4888), and a hub
+# boot keyboard or mouse is handed to drivers/usb/hid_boot.ritz, and a hub
 # to drivers/usb/hub.ritz (#4890), and a Bulk-Only mass-storage stick to
 # drivers/usb/msc.ritz; each configures its endpoints and gets every later
 # event for it.
@@ -37,7 +37,7 @@
 # it drains that controller's event ring into this state machine. Like the
 # controllers, all of it is BSP-owned and has no lock (SMP_USER.md section
 # 2, "In-kernel drivers"). Every other BSP path into it (usb_init here, and
-# usb_tick: recovery, hid_kbd's repeat, the poll) runs with interrupts
+# usb_tick: recovery, hid_boot's repeat, the poll) runs with interrupts
 # off, so xhci_irq never interleaves with it.
 
 import ritzlib.option
@@ -53,7 +53,7 @@ import usb_abi.trb { Trb, Completion, completion_ok, Event, CommandEvent, Transf
 import usb_abi.ring { TrbPage, TrbRing, RING_TRBS }
 import usb_abi.context { SlotPlace, InputContext, DeviceContext, EpType, ADD_SLOT, ADD_EP0, input_control, slot_ctx, ep_ctx, slot_address }
 import drivers.usb.irq_mode { UsbIrqMode }
-import drivers.usb.hid_kbd { HidAttach, hid_kbd_attach, hid_kbd_command, hid_kbd_transfer, hid_kbd_detach, hid_kbd_free, hid_kbd_tick }
+import drivers.usb.hid_boot { HidAttach, hid_boot_attach, hid_boot_command, hid_boot_transfer, hid_boot_detach, hid_boot_free, hid_boot_tick }
 import drivers.usb.hub { HubAttach, HubPort, hub_attach, hub_command, hub_transfer, hub_child_settled, hub_port_free, hub_detach, hub_free, hub_tick }
 import drivers.usb.msc { MscAttach, msc_attach, msc_command, msc_transfer, msc_detach, msc_free }
 import drivers.usb.crash_usb { crash_usb_install }
@@ -88,7 +88,7 @@ enum DevState
     ReadingConfig           # the whole configuration
     SettingConfig           # SET_CONFIGURATION
     Configured
-    Bound                   # the keyboard driver's (drivers/usb/hid_kbd.ritz)
+    Bound                   # the HID boot driver's: a keyboard or mouse (drivers/usb/hid_boot.ritz)
     Hub                     # the hub driver's (drivers/usb/hub.ritz)
     Storage                 # the stick driver's (drivers/usb/msc.ritz)
     Failed                  # stopped; the port waits for a disconnect
@@ -287,7 +287,7 @@ fn release_pages(d: *UsbDevice)
     d.dev_ctx = 0
     d.ep0_page = 0
     d.buf = 0
-    hid_kbd_free(d.hc, d.id)
+    hid_boot_free(d.hc, d.id)
     hub_free(d.hc, d.id)
     msc_free(d.hc, d.id)
 
@@ -481,7 +481,7 @@ fn detach(d: *UsbDevice)
     klog(": disconnected\n")
     var eps: [2]u8 = [0, 0]
     if d.state == DevState.Bound
-        eps[0] = hid_kbd_detach(d.hc, d.id)
+        eps[0] = hid_boot_detach(d.hc, d.id)
     else if d.state == DevState.Hub
         eps[0] = hub_detach(d.hc, d.id)
         detach_below(d)
@@ -494,7 +494,7 @@ fn detach(d: *UsbDevice)
     if d.slot != 0 and not take_slot_down(d, eps)
         log_slot(d)
         klog(": command ring full: slot left enabled, its pages leaked\n")
-        hid_kbd_free(d.hc, d.id)
+        hid_boot_free(d.hc, d.id)
         hub_free(d.hc, d.id)
         msc_free(d.hc, d.id)
         leak_pages(d)
@@ -560,7 +560,7 @@ fn controller_died(hc: u8)
     for id in 1..=DEVS_MAX
         let d: *UsbDevice = dev_of_id(hc, id)
         if d.state == DevState.Bound
-            let _ = hid_kbd_detach(hc, id)
+            let _ = hid_boot_detach(hc, id)
         else if d.state == DevState.Hub
             let _ = hub_detach(hc, id)
         else if d.state == DevState.Storage
@@ -747,8 +747,8 @@ fn got_config(d: *UsbDevice, b: [u8])
     control_nodata(d, setup_set_configuration(d.config_value), DevState.SettingConfig)
 
 # SET_CONFIGURATION done. The configuration read is still in the buffer:
-# a HID boot keyboard, a hub or a mass-storage stick in it takes the
-# device.
+# a HID boot keyboard or mouse, a hub or a mass-storage stick in it takes
+# the device.
 fn configured(d: *UsbDevice)
     d.state = DevState.Configured
     log_slot(d)
@@ -757,7 +757,7 @@ fn configured(d: *UsbDevice)
     klog(")\n")
     let config: [u8] = span_from_ptr<u8>(phys_to_virt(d.buf) as *u8, d.config_len as i64)
     let a = HidAttach { hc: d.hc, slot: d.slot, dev: d.id, speed: d.speed, place: d.place, in_ctx: d.in_ctx, ep0: @d.ep0 }
-    if hid_kbd_attach(a, config)
+    if hid_boot_attach(a, config)
         d.state = DevState.Bound
         return
     let h = HubAttach { hc: d.hc, slot: d.slot, dev: d.id, speed: d.speed, place: d.place, in_ctx: d.in_ctx, ep0: @d.ep0 }
@@ -793,7 +793,7 @@ fn on_command(hc: u8, c: CommandEvent)
             msc_command(hc, id, c.code)
             return
         Bound =>
-            if hid_kbd_command(hc, id, c.code) and usb_fault_armed and hc + 1 == xhci_count()
+            if hid_boot_command(hc, id, c.code) and usb_fault_armed and hc + 1 == xhci_count()
                 usb_fault_armed = false
                 usb_fault_due = true
                 usb_fault_hc = hc
@@ -818,7 +818,7 @@ fn on_transfer(hc: u8, x: TransferEvent, from_user: bool) -> bool
     if d.state == DevState.Detaching or d.state == DevState.Lost
         return false
     if d.state == DevState.Bound
-        return hid_kbd_transfer(hc, x, from_user)
+        return hid_boot_transfer(hc, x, from_user)
     if d.state == DevState.Hub
         match hub_transfer(hc, d.id, x)
             Attached(p) => attach_below(d, p)
@@ -912,7 +912,7 @@ pub fn usb_tick(from_user: bool) -> bool
         if xhci_polled(hc) and xhci_irq(hc, from_user)
             kill = true
     hub_tick()
-    if hid_kbd_tick(from_user)
+    if hid_boot_tick(from_user)
         kill = true
     kill
 
@@ -934,7 +934,7 @@ fn usb_init(mode: UsbIrqMode) -> Result<u8, XhciError>
     r
 
 # xhci_init's own Result is returned: a bare `Ok(...)` is ambiguous here,
-# where hid_kbd's imports bring enums with an `Ok` variant (syscall/errno.ritz).
+# where hid_boot's imports bring enums with an `Ok` variant (syscall/errno.ritz).
 fn usb_init_quiet(mode: UsbIrqMode) -> Result<u8, XhciError>
     let r: Result<u8, XhciError> = xhci_init(mode)
     match r
