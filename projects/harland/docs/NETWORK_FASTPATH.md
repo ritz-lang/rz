@@ -46,6 +46,8 @@ Stack<Q: Queue, C: Clock>          monomorphized per placement; no vtables
 - **The load balancer** Aaron described is tier 3: a VF with its own MAC
   and IP, its own RX/TX queues and MSI-X vector, polled from an isolated core
   (F5). Ideally it makes no system calls at all in the steady state.
+  [SHARDED_INGRESS.md](SHARDED_INGRESS.md) designs it for valet and zeus:
+  RSS shards per core, TLS into the zeus arena, and back pressure.
 
 ### What "zero cost" means here, checked by tests
 - No allocation per packet: fixed pools sized at start-up.
