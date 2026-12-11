@@ -18,19 +18,19 @@
 # workspace, and stacked above every tile (docs/ARCHITECTURE_V2.md, "Size
 # hints"; docs/TEMPEST.md §4).
 #
-# The tree is an arena: a node is an index into `Arena.nodes`, and a split's
-# children are a run of `Arena.branches`. Nodes and branches are copy
-# values, so walking the tree borrows it without moving any node out.
+# The tiling is an `iris.core` layout (`wm.arena`): a split is a flex row or
+# column, a child's weight its `Fr` share, its min size a bound.
 
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.math.f32 { round_f32 }
 import ritzlib.option { Option }
 import ritzlib.span { span_from_vec }
 import ritzlib.strview { StrView }
 
+import iris.core.tree { NodeId }
 import types.hints { SizeHints }
 import types.id { SurfaceId }
 import types.rect { Rect, Size }
+import wm.arena { Arena, Branch, Tile }
 import wm.splits { Cell, SplitDir, Splits }
 
 # Screen space between two neighbouring panes.
@@ -84,17 +84,6 @@ impl Toplevel
     # `surface`, drawn at a size `hints` allows.
     pub fn new(surface: SurfaceId, hints: SizeHints) -> Toplevel
         Toplevel { surface: surface, hints: hints }
-
-# One child of a split: the node it points at and its share of the split.
-struct Branch
-    node: i64
-    weight: f32
-
-# A node of the arena tree. A split names a run of branches in
-# `Arena.branches` by its first index and count.
-enum NodeKind
-    Split(SplitDir, i64, i64)
-    Leaf(Toplevel)
 
 # How a place is drawn.
 enum Layer
@@ -192,7 +181,7 @@ impl Tree
         # Each pass floats the newest window whose tile is below its min and
         # lays the rest out again; each window floats at most once.
         loop
-            match self.last_misfit(@out)
+            match self.last_misfit(@out, area)
                 Some(i) =>
                     floats.set(i, true)
                     out = self.tiles(@floats, area)
@@ -224,12 +213,12 @@ impl Tree
         var out: Vec<Place> = vec_new<Place>()
         if tiled.len() == 0
             return out
-        var arena: Arena = Arena.empty()
-        let root: i64 = match self.preset
-            Preset.Tiled => arena.edited(@self.splits, @tiled)
-            Preset.Vsplit => arena.uniform(SplitDir.Columns, @tiled)
-            Preset.Hsplit => arena.uniform(SplitDir.Rows, @tiled)
-            Preset.Bento => arena.bento(@tiled)
+        var arena: Arena = Arena.new(GAP)
+        let root: NodeId = match self.preset
+            Preset.Tiled => edited(@&arena, @self.splits, @tiled)
+            Preset.Vsplit => uniform(@&arena, SplitDir.Columns, @tiled)
+            Preset.Hsplit => uniform(@&arena, SplitDir.Rows, @tiled)
+            Preset.Bento => bento(@&arena, @tiled)
             Preset.Full =>
                 let focused: Toplevel = self.windows.get(self.focus)
                 let shown: Toplevel = if floats.get(self.focus) then tiled.get(0) else focused
@@ -238,211 +227,139 @@ impl Tree
                     let is_shown: bool = surface.raw() == shown.surface.raw()
                     out.push(tile(surface, area, if is_shown then Layer.Shown else Layer.Hidden))
                 return out
-        arena.layout_node(root, area, @&out)
+        let laid: Vec<Tile> = arena.lay_out(
+            root, area.left() as i64, area.top() as i64, area.width as i64, area.height as i64
+        )
+        for i in 0..laid.len()
+            let t: Tile = laid.get(i)
+            out.push(tile(
+                SurfaceId.new(t.content as u64),
+                Rect.new(t.x as i32, t.y as i32, t.width as u32, t.height as u32),
+                Layer.Shown
+            ))
         out
 
-    # The index of the last window whose tile in `places` is smaller than
-    # its min size, or None when every tile holds its window.
-    fn last_misfit(self: @Tree, places: @Vec<Place>) -> Option<i64>
+    # The index of the last window whose tile in `places`, as far as `area`
+    # holds it, is smaller than its min size, or None when every tile holds
+    # its window. A split that cannot give every child its min lets the last
+    # run past the area, which this counts as too small.
+    fn last_misfit(self: @Tree, places: @Vec<Place>, area: Rect) -> Option<i64>
         var found: Option<i64> = None
         for i in 0..self.windows.len()
             let w: Toplevel = self.windows.get(i)
             for j in 0..places.len()
                 let p: Place = places.get(j)
-                if p.surface.raw() == w.surface.raw() and not w.hints.fits(p.rect)
+                let held: Rect = p.rect.intersection(area)
+                if p.surface.raw() == w.surface.raw() and not w.hints.fits(held)
                     found = Some(i)
         found
 
-# The nodes of one tiling, built over the tiled windows for one layout.
-struct Arena
-    nodes: Vec<NodeKind>
-    branches: Vec<Branch>
+# A leaf for `window`, carrying its surface id.
+fn leaf(arena: @&Arena, window: Toplevel) -> NodeId
+    let min: Size = window.hints.min()
+    arena.leaf(window.surface.raw() as i64, min.width as i64, min.height as i64)
 
-impl Arena
-    fn empty() -> Arena
-        Arena { nodes: vec_new<NodeKind>(), branches: vec_new<Branch>() }
+# The tree `splits` gives `tiled`, with a column added for each window
+# it lacks. `tiled` is not empty.
+fn edited(arena: @&Arena, splits: @Splits, tiled: @Vec<Toplevel>) -> NodeId
+    var parts: Vec<Branch> = vec_new<Branch>()
+    if splits.len() > 0
+        match grow(arena, splits, tiled, 0)
+            Some(node) => parts.push(Branch { node: node, weight: EQUAL_WEIGHT })
+            None => pass
+    for i in 0..tiled.len()
+        let w: Toplevel = tiled.get(i)
+        if not splits.holds(w.surface)
+            parts.push(Branch { node: leaf(arena, w), weight: EQUAL_WEIGHT })
+    if parts.len() == 1
+        return parts.get(0).node
+    arena.split(true, span_from_vec<Branch>(@parts))
 
-    # Append one leaf and return its node index.
-    fn leaf(self: @&Arena, window: Toplevel) -> i64
-        self.nodes.push(NodeKind.Leaf(window))
-        self.nodes.len() - 1
+# The subtree of `splits` that starts at cell `at`, over the windows in
+# `tiled`. A split keeps the children that hold a window and gives its
+# place to its only one; None when none does.
+fn grow(arena: @&Arena, splits: @Splits, tiled: @Vec<Toplevel>, at: i64) -> Option<NodeId>
+    let cell: Cell = match splits.cell(at)
+        Some(c) => c
+        None => return None
+    match cell
+        Cell.Leaf(surface) =>
+            for i in 0..tiled.len()
+                let w: Toplevel = tiled.get(i)
+                if w.surface.raw() == surface.raw()
+                    return Some(leaf(arena, w))
+            None
+        Cell.Split(dir, count) =>
+            var parts: Vec<Branch> = vec_new<Branch>()
+            var child: i64 = at + 1
+            for _ in 0..count
+                match grow(arena, splits, tiled, child)
+                    Some(node) => parts.push(Branch { node: node, weight: EQUAL_WEIGHT })
+                    None => pass
+                child = splits.subtree_end(child)
+            match parts.len()
+                0 => None
+                1 => Some(parts.get(0).node)
+                _ => Some(arena.split(is_columns(dir), span_from_vec<Branch>(@parts)))
 
-    # Append a split over `parts` and return its node index.
-    fn split(self: @&Arena, dir: SplitDir, parts: [Branch]) -> i64
-        let first: i64 = self.branches.len()
-        for i in 0..parts.len()
-            self.branches.push(parts.get(i))
-        self.nodes.push(NodeKind.Split(dir, first, parts.len()))
-        self.nodes.len() - 1
+# A one-weight split over every window in `order`.
+fn uniform(arena: @&Arena, dir: SplitDir, order: @Vec<Toplevel>) -> NodeId
+    var parts: Vec<Branch> = vec_new<Branch>()
+    for i in 0..order.len()
+        parts.push(Branch { node: leaf(arena, order.get(i)), weight: EQUAL_WEIGHT })
+    arena.split(is_columns(dir), span_from_vec<Branch>(@parts))
 
-    # The tree `splits` gives `tiled`, with a column added for each window
-    # it lacks. `tiled` is not empty.
-    fn edited(self: @&Arena, splits: @Splits, tiled: @Vec<Toplevel>) -> i64
-        var parts: Vec<Branch> = vec_new<Branch>()
-        if splits.len() > 0
-            match self.grow(splits, tiled, 0)
-                Some(node) => parts.push(Branch { node: node, weight: EQUAL_WEIGHT })
-                None => pass
-        for i in 0..tiled.len()
-            let w: Toplevel = tiled.get(i)
-            if not splits.holds(w.surface)
-                parts.push(Branch { node: self.leaf(w), weight: EQUAL_WEIGHT })
-        if parts.len() == 1
-            return parts.get(0).node
-        self.split(SplitDir.Columns, span_from_vec<Branch>(@parts))
+# A 1:1 split over two existing nodes.
+fn pair(arena: @&Arena, dir: SplitDir, a: NodeId, b: NodeId) -> NodeId
+    var parts: Vec<Branch> = vec_new<Branch>()
+    parts.push(Branch { node: a, weight: EQUAL_WEIGHT })
+    parts.push(Branch { node: b, weight: EQUAL_WEIGHT })
+    arena.split(is_columns(dir), span_from_vec<Branch>(@parts))
 
-    # The subtree of `splits` that starts at cell `at`, over the windows in
-    # `tiled`. A split keeps the children that hold a window and gives its
-    # place to its only one; None when none does.
-    fn grow(self: @&Arena, splits: @Splits, tiled: @Vec<Toplevel>, at: i64) -> Option<i64>
-        let cell: Cell = match splits.cell(at)
-            Some(c) => c
-            None => return None
-        match cell
-            Cell.Leaf(surface) =>
-                for i in 0..tiled.len()
-                    let w: Toplevel = tiled.get(i)
-                    if w.surface.raw() == surface.raw()
-                        return Some(self.leaf(w))
-                None
-            Cell.Split(dir, count) =>
-                var parts: Vec<Branch> = vec_new<Branch>()
-                var child: i64 = at + 1
-                for _ in 0..count
-                    match self.grow(splits, tiled, child)
-                        Some(node) => parts.push(Branch { node: node, weight: EQUAL_WEIGHT })
-                        None => pass
-                    child = splits.subtree_end(child)
-                match parts.len()
-                    0 => None
-                    1 => Some(parts.get(0).node)
-                    _ => Some(self.split(dir, span_from_vec<Branch>(@parts)))
+# The bento tree over `order`: the first window is the master.
+fn bento(arena: @&Arena, order: @Vec<Toplevel>) -> NodeId
+    let count: i64 = order.len()
+    match count
+        1 => leaf(arena, order.get(0))
+        2 => uniform(arena, SplitDir.Columns, order)
+        3 =>
+            # Master left at two thirds, two stacked right.
+            let master: NodeId = leaf(arena, order.get(0))
+            let right: NodeId = pair(arena,
+                SplitDir.Rows, leaf(arena, order.get(1)), leaf(arena, order.get(2))
+            )
+            var parts: Vec<Branch> = vec_new<Branch>()
+            parts.push(Branch { node: master, weight: MASTER_WEIGHT })
+            parts.push(Branch { node: right, weight: EQUAL_WEIGHT })
+            arena.split(true, span_from_vec<Branch>(@parts))
+        4 =>
+            let top: NodeId = pair(arena,
+                SplitDir.Columns, leaf(arena, order.get(0)), leaf(arena, order.get(1))
+            )
+            let bottom: NodeId = pair(arena,
+                SplitDir.Columns, leaf(arena, order.get(2)), leaf(arena, order.get(3))
+            )
+            pair(arena, SplitDir.Rows, top, bottom)
+        _ =>
+            # Two balanced rows: the top takes the odd pane.
+            let top_count: i64 = (count + 1) / 2
+            let top: NodeId = row(arena, SplitDir.Columns, order, 0, top_count)
+            let bottom: NodeId = row(arena,
+                SplitDir.Columns, order, top_count, count - top_count
+            )
+            pair(arena, SplitDir.Rows, top, bottom)
 
-    # A one-weight split over every window in `order`.
-    fn uniform(self: @&Arena, dir: SplitDir, order: @Vec<Toplevel>) -> i64
-        var parts: Vec<Branch> = vec_new<Branch>()
-        for i in 0..order.len()
-            parts.push(Branch { node: self.leaf(order.get(i)), weight: EQUAL_WEIGHT })
-        self.split(dir, span_from_vec<Branch>(@parts))
-
-    # A 1:1 split over two existing nodes.
-    fn pair(self: @&Arena, dir: SplitDir, a: i64, b: i64) -> i64
-        var parts: Vec<Branch> = vec_new<Branch>()
-        parts.push(Branch { node: a, weight: EQUAL_WEIGHT })
-        parts.push(Branch { node: b, weight: EQUAL_WEIGHT })
-        self.split(dir, span_from_vec<Branch>(@parts))
-
-    # The bento tree over `order`: the first window is the master.
-    fn bento(self: @&Arena, order: @Vec<Toplevel>) -> i64
-        let count: i64 = order.len()
-        match count
-            1 => self.leaf(order.get(0))
-            2 => self.uniform(SplitDir.Columns, order)
-            3 =>
-                # Master left at two thirds, two stacked right.
-                let master: i64 = self.leaf(order.get(0))
-                let right: i64 = self.pair(
-                    SplitDir.Rows, self.leaf(order.get(1)), self.leaf(order.get(2))
-                )
-                var parts: Vec<Branch> = vec_new<Branch>()
-                parts.push(Branch { node: master, weight: MASTER_WEIGHT })
-                parts.push(Branch { node: right, weight: EQUAL_WEIGHT })
-                self.split(SplitDir.Columns, span_from_vec<Branch>(@parts))
-            4 =>
-                let top: i64 = self.pair(
-                    SplitDir.Columns, self.leaf(order.get(0)), self.leaf(order.get(1))
-                )
-                let bottom: i64 = self.pair(
-                    SplitDir.Columns, self.leaf(order.get(2)), self.leaf(order.get(3))
-                )
-                self.pair(SplitDir.Rows, top, bottom)
-            _ =>
-                # Two balanced rows: the top takes the odd pane.
-                let top_count: i64 = (count + 1) / 2
-                let top: i64 = self.row(SplitDir.Columns, order, 0, top_count)
-                let bottom: i64 = self.row(
-                    SplitDir.Columns, order, top_count, count - top_count
-                )
-                self.pair(SplitDir.Rows, top, bottom)
-
-    # A one-weight split over `count` windows from `order` starting at `from`.
-    fn row(
-        self: @&Arena, dir: SplitDir, order: @Vec<Toplevel>, from: i64, count: i64
-    ) -> i64
-        var parts: Vec<Branch> = vec_new<Branch>()
-        for i in 0..count
-            parts.push(Branch {
-                node: self.leaf(order.get(from + i)),
-                weight: EQUAL_WEIGHT
-            })
-        self.split(dir, span_from_vec<Branch>(@parts))
-
-    # Walk one node, dividing `area` among a split's children; one place
-    # per leaf.
-    fn layout_node(self: @Arena, node: i64, area: Rect, out: @&Vec<Place>)
-        match self.nodes.get(node)
-            NodeKind.Leaf(window) =>
-                out.push(tile(window.surface, area, Layer.Shown))
-            NodeKind.Split(dir, first, count) =>
-                let rects: Vec<Rect> = self.child_rects(area, dir, first, count)
-                for i in 0..count
-                    let branch: Branch = self.branches.get(first + i)
-                    self.layout_node(branch.node, rects.get(i), out)
-
-    # The least length `node` needs along the columns (or the rows) axis:
-    # its leaves' min sizes and the gaps between them.
-    fn min_extent(self: @Arena, node: i64, columns: bool) -> i64
-        match self.nodes.get(node)
-            NodeKind.Leaf(window) =>
-                let min: Size = window.hints.min()
-                if columns then min.width as i64 else min.height as i64
-            NodeKind.Split(dir, first, count) =>
-                let along: bool = columns == is_columns(dir)
-                var extent: i64 = 0
-                for i in 0..count
-                    let child: i64 = self.min_extent(self.branches.get(first + i).node, columns)
-                    if along
-                        extent += child
-                    else
-                        extent = max_i64(extent, child)
-                if along and count > 1
-                    extent += GAP * (count - 1)
-                extent
-
-    # The rects of `count` children of a split over `area`. The children's
-    # extents and the gaps add up to the area's length. Each child gets its
-    # weight's share, or its min extent where the share is smaller and the
-    # split can give every child its min; equal weights leave the rounding
-    # remainder to the last children.
-    fn child_rects(
-        self: @Arena, area: Rect, dir: SplitDir, first: i64, count: i64
-    ) -> Vec<Rect>
-        var rects: Vec<Rect> = vec_new<Rect>()
-        if count <= 0
-            return rects
-        let columns: bool = is_columns(dir)
-        let length: i64 = if columns then area.width as i64 else area.height as i64
-        let gaps: i64 = count - 1
-        let gap: i64 = if gaps == 0 then 0 else min_i64(GAP, max_i64(length - count, 0) / gaps)
-        let avail: i64 = max_i64(length - gaps * gap, count)
-        var weights: Vec<f32> = vec_new<f32>()
-        var mins: Vec<i64> = vec_new<i64>()
-        for i in 0..count
-            let branch: Branch = self.branches.get(first + i)
-            weights.push(branch.weight)
-            mins.push(self.min_extent(branch.node, columns))
-        let sizes: Vec<i64> = extents(avail, @weights, @mins)
-        let origin: i64 = if columns then area.left() as i64 else area.top() as i64
-        var used: i64 = 0
-        for i in 0..count
-            let size: i64 = sizes.get(i)
-            let start: i64 = origin + used + gap * i
-            if columns
-                rects.push(Rect.new(start as i32, area.top(), size as u32, area.height))
-            else
-                rects.push(Rect.new(area.left(), start as i32, area.width, size as u32))
-            used += size
-        rects
+# A one-weight split over `count` windows from `order` starting at `from`.
+fn row(
+    arena: @&Arena, dir: SplitDir, order: @Vec<Toplevel>, from: i64, count: i64
+) -> NodeId
+    var parts: Vec<Branch> = vec_new<Branch>()
+    for i in 0..count
+        parts.push(Branch {
+            node: leaf(arena, order.get(from + i)),
+            weight: EQUAL_WEIGHT
+        })
+    arena.split(is_columns(dir), span_from_vec<Branch>(@parts))
 
 # Send every place's rect to `sink` as a Configure: one per live surface,
 # tiled or floating.
@@ -465,75 +382,6 @@ fn floating_rect(hints: @SizeHints, area: Rect) -> Rect
     let x: i64 = area.left() as i64 + (area.width as i64 - width) / 2
     let y: i64 = area.top() as i64 + (area.height as i64 - height) / 2
     Rect.new(x as i32, y as i32, width as u32, height as u32)
-
-# How `avail` is shared among children of `weights` and least extents
-# `mins`. With room for every min, a child whose weighted share is below its
-# min is pinned at its min and the rest share what is left, until every
-# share holds its child; without that room, the weights alone decide.
-fn extents(avail: i64, weights: @Vec<f32>, mins: @Vec<i64>) -> Vec<i64>
-    let shares: Vec<i64> = proportional(avail, weights)
-    var needed: i64 = 0
-    var short: bool = false
-    for i in 0..mins.len()
-        needed += mins.get(i)
-        if shares.get(i) < mins.get(i)
-            short = true
-    if not short or needed > avail
-        return shares
-    var pinned: Vec<bool> = vec_new<bool>()
-    for _ in 0..mins.len()
-        pinned.push(false)
-    # Each pass pins at least one more child; one child always stays free,
-    # because the free shares add up to at least the free children's mins.
-    loop
-        var free_avail: i64 = avail
-        var free_weights: Vec<f32> = vec_new<f32>()
-        for i in 0..mins.len()
-            if pinned.get(i)
-                free_avail -= mins.get(i)
-            else
-                free_weights.push(weights.get(i))
-        let free_shares: Vec<i64> = proportional(free_avail, @free_weights)
-        var sizes: Vec<i64> = vec_new<i64>()
-        var pinned_more: bool = false
-        var k: i64 = 0
-        for i in 0..mins.len()
-            if pinned.get(i)
-                sizes.push(mins.get(i))
-            else
-                let share: i64 = free_shares.get(k)
-                k += 1
-                if share < mins.get(i)
-                    pinned.set(i, true)
-                    pinned_more = true
-                sizes.push(share)
-        if not pinned_more
-            return sizes
-
-# `avail` split in proportion to `weights`, rounded so the parts add up to
-# it exactly. Without a positive weight for every part, the parts are equal.
-fn proportional(avail: i64, weights: @Vec<f32>) -> Vec<i64>
-    let count: i64 = weights.len()
-    var total: f32 = 0.0
-    var positive: bool = true
-    for i in 0..count
-        let weight: f32 = weights.get(i)
-        if weight > 0.0
-            total += weight
-        else
-            positive = false
-    if not positive
-        total = count as f32
-    var parts: Vec<i64> = vec_new<i64>()
-    var cumulative: f32 = 0.0
-    var used: i64 = 0
-    for i in 0..count
-        let share: f32 = if positive then weights.get(i) else EQUAL_WEIGHT
-        cumulative += share
-        let end: i64 = round_f32(avail as f32 * cumulative / total) as i64
-        parts.push(end - used)
-        used = end
-    parts
 
 fn is_columns(dir: SplitDir) -> bool
     match dir

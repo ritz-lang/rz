@@ -1,0 +1,140 @@
+# The tiling tree as an `iris.core` layout: a split is a flex row or column
+# whose children share its length by weight, and a leaf is one pane. Iris
+# arranges it; `lay_out` snaps the result to whole pixels.
+#
+# Each child's weight is its `Fr` share of the split's length and its min
+# size bounds it, so a child below its min takes room from its siblings
+# (`iris.core.flex`), and the gap between two panes is the split's `gap`.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.math.f32 { round_f32 }
+import ritzlib.option { Option }
+
+import iris.core.geom { Length, Size }
+import iris.core.layout { Measure, layout }
+import iris.core.style { Style }
+import iris.core.tree { Kind, LayoutTree, NodeId, layout_tree_new }
+
+# One child of a split: the node it points at and its share of the split.
+pub struct Branch
+    node: NodeId
+    weight: f32
+
+# A pane's whole-pixel rect in the area, and the content its leaf carried.
+pub struct Tile
+    content: i64
+    x: i64
+    y: i64
+    width: i64
+    height: i64
+
+# The least size a node needs, in pixels.
+struct Least
+    width: f32
+    height: f32
+
+# Leaves hold panes, whose size layout never asks for.
+struct NoContent
+    unused: i64
+
+impl Measure for NoContent
+    fn measure(self: @&NoContent, content: i64, available: Size) -> Size
+        Size { width: 0.0, height: 0.0 }
+
+# The nodes of one tiling.
+pub struct Arena
+    tree: LayoutTree
+    least: Vec<Least>           # indexed like the tree's nodes
+    gap: f32                    # between two neighbouring panes
+
+impl Arena
+    # An empty tiling whose panes are `gap` pixels apart.
+    pub fn new(gap: i64) -> Arena
+        Arena { tree: layout_tree_new(), least: vec_new<Least>(), gap: gap as f32 }
+
+    # A leaf carrying `content`, no smaller than `min_width` by `min_height`.
+    pub fn leaf(self: @&Arena, content: i64, min_width: i64, min_height: i64) -> NodeId
+        let least: Least = Least { width: min_width as f32, height: min_height as f32 }
+        let id: NodeId = self.tree.leaf(content, bounded(@least))
+        self.least.push(least)
+        id
+
+    # A split of `parts`, side by side when `columns`, else stacked.
+    pub fn split(self: @&Arena, columns: bool, parts: [Branch]) -> NodeId
+        var along: f32 = 0.0
+        var across: f32 = 0.0
+        for i in 0..parts.len()
+            let child: Least = self.least.get(parts.get(i).node.index)
+            let main: f32 = if columns then child.width else child.height
+            let cross: f32 = if columns then child.height else child.width
+            along += main
+            if cross > across
+                across = cross
+        if parts.len() > 1
+            along += self.gap * ((parts.len() - 1) as f32)
+        var least: Least = Least { width: across, height: along }
+        if columns
+            least = Least { width: along, height: across }
+        let style: Style = bounded(@least).gap(self.gap)
+        let id: NodeId = if columns then self.tree.row(style) else self.tree.column(style)
+        for i in 0..parts.len()
+            let part: Branch = parts.get(i)
+            self.tree.add_child(id, part.node)
+            # The weight sets the length along the split, and only the min
+            # along it binds: across, a child takes the split's whole depth.
+            let child: Style = self.tree.style(part.node)
+            if columns
+                self.tree.set_style(
+                    part.node, child.width(Length.Fr(part.weight)).min_height(Length.Auto)
+                )
+            else
+                self.tree.set_style(
+                    part.node, child.height(Length.Fr(part.weight)).min_width(Length.Auto)
+                )
+        self.least.push(least)
+        id
+
+    # Every leaf's tile when `root` fills the `width` by `height` area at
+    # (`x`, `y`), in tree order.
+    pub fn lay_out(
+        self: @&Arena, root: NodeId, x: i64, y: i64, width: i64, height: i64
+    ) -> Vec<Tile>
+        var measurer: NoContent = NoContent { unused: 0 }
+        let viewport: Size = Size { width: width as f32, height: height as f32 }
+        layout(@&self.tree, root, viewport, @&measurer)
+        var out: Vec<Tile> = vec_new<Tile>()
+        self.collect(root, x, y, @&out)
+        out
+
+    fn collect(self: @Arena, node: NodeId, x: i64, y: i64, out: @&Vec<Tile>)
+        match self.tree.kind(node)
+            Kind.Leaf(content) => self.snap_leaf(node, content, x, y, out)
+            _ =>
+                var at: Option<NodeId> = self.tree.first_child(node)
+                loop
+                    match at
+                        Some(child) =>
+                            self.collect(child, x, y, out)
+                            at = self.tree.next_sibling(child)
+                        None => break
+
+    # `node`'s tile, each edge rounded alone so neighbours keep their gap.
+    fn snap_leaf(self: @Arena, node: NodeId, content: i64, x: i64, y: i64, out: @&Vec<Tile>)
+        match self.tree.rect(node)
+            Some(r) =>
+                let left: i64 = round_f32(r.x) as i64
+                let top: i64 = round_f32(r.y) as i64
+                let right: i64 = round_f32(r.x + r.width) as i64
+                let bottom: i64 = round_f32(r.y + r.height) as i64
+                out.push(Tile {
+                    content: content,
+                    x: x + left,
+                    y: y + top,
+                    width: right - left,
+                    height: bottom - top
+                })
+            None => pass
+
+# A style no smaller than `least`.
+fn bounded(least: @Least) -> Style
+    Style.new().min_width(Length.Px(least.width)).min_height(Length.Px(least.height))

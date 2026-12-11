@@ -16,7 +16,8 @@ import iris.core.tree { LayoutTree, NodeId }
 # One flex child: its hypothetical main size and the one it was given.
 struct FlexItem
     id: NodeId
-    hypothetical: f32
+    base: f32               # the basis, before min and max
+    hypothetical: f32       # the basis held inside min and max
     grow: f32
     shrink: f32
     size: f32
@@ -110,6 +111,7 @@ fn flex_items<M: Measure>(
                 let hypothetical: f32 = cst.clamp(axis, start.basis, inner_main)
                 items.push(FlexItem {
                     id: child,
+                    base: start.basis,
                     hypothetical: hypothetical,
                     grow: start.grow,
                     shrink: cst.shrink,
@@ -175,7 +177,27 @@ fn line_main(items: @Vec<FlexItem>, line: FlexLine, gap: f32) -> f32
         sum += gap * ((line.count - 1) as f32)
     sum
 
+# How much of the free space `item` takes: its grow factor, or its shrink
+# factor weighted by its size.
+fn share_of(item: @FlexItem, growing: bool) -> f32
+    if growing
+        return item.grow
+    item.shrink * item.base
+
+# Whether an item the clamp moved by `off` freezes, when the clamps moved the
+# line by `moved` in all: the min violators if that is positive, the max
+# violators if negative, else every one that moved.
+fn violates_bound(off: f32, moved: f32) -> bool
+    if moved > 0.0
+        return off > 0.0
+    if moved < 0.0
+        return off < 0.0
+    off != 0.0
+
 # Grows or shrinks a line's items to fill `inner_main`, then clamps each.
+# An item the clamp moves is frozen at its bound and the others share what
+# is left, again, until none moves: a min that a share falls below takes its
+# room from its siblings rather than overflowing the line.
 fn resolve_line(
     tree: @LayoutTree,
     items: @&Vec<FlexItem>,
@@ -184,22 +206,61 @@ fn resolve_line(
     inner_main: f32,
     gap: f32
 )
-    let free: f32 = inner_main - line_main(items, line, gap)
-    var total_grow: f32 = 0.0
-    var total_shrink: f32 = 0.0
-    for i in line.first..line.first + line.count
+    let last: i64 = line.first + line.count
+    let growing: bool = inner_main - line_main(items, line, gap) > 0.0
+    var frozen: Vec<bool> = vec_new<bool>()
+    for i in line.first..last
         let item: FlexItem = items.get(i)
-        total_grow += item.grow
-        total_shrink += item.shrink * item.hypothetical
-    for i in line.first..line.first + line.count
-        var item: FlexItem = items.get(i)
-        var size: f32 = item.hypothetical
-        if free > 0.0 and total_grow > 0.0
-            size += free * item.grow / total_grow
-        else if free < 0.0 and total_shrink > 0.0
-            size += free * item.shrink * item.hypothetical / total_shrink
-        item.size = at_least_zero(tree.style(item.id).clamp(axis, size, inner_main))
-        items.set(i, item)
+        let rigid: bool = if growing then item.grow <= 0.0 else item.shrink <= 0.0
+        frozen.push(rigid)
+    # Each pass freezes at least one item, or all of them.
+    loop
+        var taken: f32 = 0.0
+        var weight: f32 = 0.0
+        for i in line.first..last
+            let item: FlexItem = items.get(i)
+            if frozen.get(i - line.first)
+                taken += item.size
+            else
+                taken += item.base
+                weight += share_of(@item, growing)
+        if line.count > 1
+            taken += gap * ((line.count - 1) as f32)
+        let free: f32 = inner_main - taken
+        var moved: f32 = 0.0
+        var targets: Vec<f32> = vec_new<f32>()
+        var bounded: Vec<f32> = vec_new<f32>()
+        for i in line.first..last
+            let item: FlexItem = items.get(i)
+            var target: f32 = item.size
+            if not frozen.get(i - line.first)
+                target = item.base
+                if weight > 0.0
+                    target += free * share_of(@item, growing) / weight
+            let bound: f32 = at_least_zero(tree.style(item.id).clamp(axis, target, inner_main))
+            targets.push(target)
+            bounded.push(bound)
+            if not frozen.get(i - line.first)
+                moved += bound - target
+        var settled: bool = true
+        for i in line.first..last
+            let k: i64 = i - line.first
+            if frozen.get(k)
+                continue
+            let off: f32 = bounded.get(k) - targets.get(k)
+            if violates_bound(off, moved)
+                var item: FlexItem = items.get(i)
+                item.size = bounded.get(k)
+                items.set(i, item)
+                frozen.set(k, true)
+                settled = false
+        if settled
+            for i in line.first..last
+                var item: FlexItem = items.get(i)
+                if not frozen.get(i - line.first)
+                    item.size = bounded.get(i - line.first)
+                    items.set(i, item)
+            return
 
 # A child's cross size on a line `line_cross` deep, its main size settled.
 fn item_cross<M: Measure>(
