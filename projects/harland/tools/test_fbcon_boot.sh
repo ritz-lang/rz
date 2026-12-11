@@ -12,7 +12,9 @@
 #            `rzsh> ` prompt, and then CPU 0 must go idle (HLT=1): rzsh is
 #            blocked in read(0), which before #4868 spun for ever on LSR's
 #            floating data-ready bit, feeding 0xFF into the line discipline.
-#            No panic on screen.
+#            Then it types `ls --color /`: the directories must be drawn in
+#            the palette's bright blue (`01;34`, bold blue), the SGR colours
+#            read back from the screendump. No panic on screen.
 #   panic    the same disk plus \harland\panic-test: the kernel raises #UD
 #            once the console is up. The screen must show the KERNEL PANIC
 #            banner, the exception ("Invalid Opcode"), the register dump and
@@ -114,6 +116,8 @@ rc=0
 boot console \
     --expect '(?m)^rzsh>' \
     --idle-after '(?m)^rzsh>' \
+    --send '(?m)^rzsh>$' 'l s spc minus minus c o l o r spc slash ret' \
+    --expect-ink '\bbin\b' 3B8EEA \
     --absent 'KERNEL PANIC|!!! EXCEPTION !!!' || rc=1
 
 # The log lines are matched after the tail's heading, so only the panic

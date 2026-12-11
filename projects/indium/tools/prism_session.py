@@ -127,7 +127,7 @@ FBCON_TOOLS = HERE.parents[1] / "harland" / "tools"
 FONT_SRC = ROOT / "projects" / "angelo" / "src" / "mono.ritz"
 FONT_DATA_SRC = ROOT / "projects" / "angelo" / "src" / "mono_data.ritz"
 TILE_SRC = ROOT / "projects" / "prism" / "src" / "session" / "tile.ritz"
-THEME_SRC = ROOT / "projects" / "prism" / "src" / "term" / "theme.ritz"
+PALETTE_SRC = ROOT / "projects" / "ritz" / "ritzlib" / "term_palette.ritz"
 LAUNCHER_SRC = ROOT / "projects" / "prism" / "src" / "wm" / "launcher.ritz"
 sys.path.insert(0, str(FBCON_TOOLS))
 
@@ -640,7 +640,7 @@ def _rgb(hex6: str) -> tuple[int, int, int]:
 def colour_const(name: str, text: str, *more: Path) -> tuple[int, int, int]:
     """`pub const <name>: u32` as RGB, whether it is written `0x00RRGGBB` or
     names another colour constant in `text` or one of the `more` sources
-    (tile.ritz's TILE_BG is term.theme's TERM_BACKGROUND)."""
+    (tile.ritz's TILE_BG is ritzlib.term_palette's TERM_BACKGROUND)."""
     sources = [text, *(path.read_text() for path in more)]
     for _ in range(8):
         for src in sources:
@@ -663,15 +663,15 @@ def load_tile(
     margin = int(re.search(r"pub const MARGIN: i64 = (\d+)", text).group(1))
     pad = int(re.search(r"pub const PAD: i64 = (\d+)", text).group(1))
     gap = int(re.search(r"pub const GAP: i64 = (\d+)", text).group(1))
-    tile_bg = colour_const("TILE_BG", text, THEME_SRC)
-    border = colour_const("TILE_BORDER", text, THEME_SRC)
+    tile_bg = colour_const("TILE_BG", text, PALETTE_SRC)
+    border = colour_const("TILE_BORDER", text, PALETTE_SRC)
     return margin, pad, gap, tile_bg, border
 
 
 MARGIN, PAD, GAP, TILE_BG, TILE_BORDER = load_tile()
-# The cursor block's colour (term/theme.ritz TERM_CURSOR, which
+# The cursor block's colour (ritzlib/term_palette.ritz TERM_CURSOR, which
 # session/desk.ritz paints the cursor cell with).
-CURSOR = colour_const("TERM_CURSOR", THEME_SRC.read_text())
+CURSOR = colour_const("TERM_CURSOR", PALETTE_SRC.read_text())
 CLOCK_PANEL = colour_const("CLOCK_PANEL", CLOCK_SRC.read_text())
 
 
@@ -693,7 +693,7 @@ def load_dots(src: Path = TILE_SRC) -> tuple[int, int, tuple[int, int, int]]:
     text = src.read_text()
     dot = int(re.search(r"pub const DOT: i64 = (\d+)", text).group(1))
     step = int(re.search(r"pub const DOT_STEP: i64 = (\d+)", text).group(1))
-    occupied = colour_const("DOT_OCCUPIED", text, THEME_SRC)
+    occupied = colour_const("DOT_OCCUPIED", text, PALETTE_SRC)
     return dot, step, occupied
 
 
@@ -705,8 +705,8 @@ def load_launcher(src: Path = LAUNCHER_SRC) -> tuple[int, int, tuple[int, int, i
     text = src.read_text()
     max_w = int(re.search(r"const PANEL_MAX_W: i64 = (\d+)", text).group(1))
     margin = int(re.search(r"const SCREEN_MARGIN: i64 = (\d+)", text).group(1))
-    field = colour_const("LAUNCHER_FIELD", text, THEME_SRC)
-    border = colour_const("LAUNCHER_BORDER", text, THEME_SRC)
+    field = colour_const("LAUNCHER_FIELD", text, PALETTE_SRC)
+    border = colour_const("LAUNCHER_BORDER", text, PALETTE_SRC)
     return max_w, margin, field, border
 
 

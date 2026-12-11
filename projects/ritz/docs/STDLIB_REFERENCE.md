@@ -156,6 +156,7 @@ itself.
    - [tty](#tty) - Terminal detection and the colour policy
    - [term](#term) - Terminal attributes and size
    - [termsession](#termsession) - Raw mode, keys and escape output
+   - [term_palette](#term_palette) - The terminal colours every Ritz terminal draws with
    - [timedread](#timedread) - A read that gives up after a timeout
    - [input](#input) - Input device records and pointer events (Harland)
    - [argspec](#argspec) - Argument parsing
@@ -5644,6 +5645,27 @@ fn run() -> Result<(), Errno>
 
 ---
 
+### term_palette
+
+**Module**: `ritzlib.term_palette`
+
+The colours a terminal draws with, VS Code's Dark+, each `0xRRGGBB`:
+`TERM_ANSI_16` (the ANSI colours 0..7 and their bright pairs 8..15),
+`TERM_FOREGROUND` and `TERM_BACKGROUND` (a cell with no colour of its own),
+`TERM_CURSOR` and `TERM_SELECTION`. It imports nothing, so a kernel can use
+it: Prism's terminals and Harland's framebuffer console both draw from it.
+
+```ritz
+import ritzlib.term_palette { TERM_ANSI_16, TERM_BACKGROUND }
+
+[[test]]
+fn test_term_palette_example() -> i32
+    assert TERM_ANSI_16[1] == 0xCD3131         # red
+    assert TERM_ANSI_16[9] == 0xF14C4C         # its bright pair
+    assert TERM_BACKGROUND == 0x1E1E1E
+    0
+```
+
 ### timedread
 
 **Module**: `ritzlib.timedread` (Linux and Harland)
@@ -6743,6 +6765,14 @@ it is well-formed, one per malformed byte otherwise.
 UTF-8. A value past U+10FFFF is encoded as U+FFFD; a surrogate is written in
 its three-byte WTF-8 form.
 
+`Utf8Decoder.new()` decodes text that arrives a byte at a time, as a
+terminal's does: `d.push(b)` is a `Utf8Step`, `Pending` inside a sequence
+(which may span two writes), `Char(cp)` on its last byte, `Invalid` for a
+byte no sequence starts with, and `Cut` for a byte that can't continue the
+sequence before it. Each `Invalid` and `Cut` is one malformed sequence
+(one U+FFFD, as the WHATWG decoder gives); after `Cut`, push the same byte
+again.
+
 ```ritz
 import ritzlib.span
 import ritzlib.utf8
@@ -6755,6 +6785,13 @@ fn test_utf8_example() -> i32
     assert utf8_count(text) == 2
     let e = utf8_encode_cp(0xE9)
     assert e.len == 2 and e.bytes[0] == 0xC3 and e.bytes[1] == 0xA9
+    var d = Utf8Decoder.new()
+    var got: u32 = 0
+    for b in text
+        match d.push(b)
+            Char(cp) => got = cp
+            Pending | Invalid | Cut => pass
+    assert got == 0xE9
     0
 ```
 

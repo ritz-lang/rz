@@ -25,6 +25,7 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 PRISM = os.path.dirname(HERE)
 ANGELO = os.path.join(os.path.dirname(PRISM), "angelo")
+PALETTE = os.path.join(os.path.dirname(PRISM), "ritz", "ritzlib", "term_palette.ritz")
 OUTPUT = os.path.join(PRISM, "output")
 
 
@@ -72,7 +73,8 @@ class Session:
         font = read_source("mono.ritz", "", ANGELO)
         font_data = read_source("mono_data.ritz", "", ANGELO)
 
-        theme = constants(read_source("theme.ritz", "term"))
+        with open(PALETTE, encoding="utf-8") as f:
+            theme = constants(f.read())
         c = constants(tile, theme)
         c.update(constants(desk, theme))
         c.update({k: v for k, v in constants(font).items() if k.startswith("FONT_")})
