@@ -260,7 +260,7 @@ File (group 1), 24 calls:
 | Getcwd | 26 | 23 | 0x117 |
 | Chdir | 27 | 24 | 0x118 |
 
-Process (group 2), 14 calls:
+Process (group 2), 15 calls:
 
 | Call | Was | Index | Value |
 |---|---:|---:|---:|
@@ -278,6 +278,7 @@ Process (group 2), 14 calls:
 | JobCreate | 245 | 12 | 0x20C |
 | JobKill | 246 | 13 | 0x20D |
 | JobList | 247 | 14 | 0x20E |
+| ProcessAncestry | — | 15 | 0x20F |
 
 Ipc (group 3): `IpcSend` 30 → `0x301`, `IpcRecv` 31 → `0x302`,
 `IpcClose` 33 → `0x303`, `ChannelCreate` 100 → `0x304`.

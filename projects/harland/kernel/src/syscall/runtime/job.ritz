@@ -10,6 +10,10 @@
 #   job_list(job, pids, max) -> how many processes are in `job` itself, the
 #                         first `max` of their pids written to `pids`;
 #                         needs INSPECT
+#   process_ancestry(pid, chain, max) -> the length of `pid`'s chain of
+#                         parents up to the root of the caller's session
+#                         (its own job and the jobs under it), the first
+#                         `max` written to `chain`; needs no handle
 #
 # A spawn names the job its child starts in through SpawnIo.job (a JOB
 # handle with SPAWN; job_for_spawn), else the child is born into its
@@ -31,11 +35,12 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
 import syscall.errno { Errno }
+import proc.ancestry { AncestryError, Lineage, ancestry }
 import proc.job { JobTable, JobError, ROOT_JOB }
 import proc.table {
     MAX_PROCS, PROC_FREE, PROC_ZOMBIE, BLOCK_JOB, proc_at, proc_state, proc_job, proc_set_job,
     proc_current, proc_current_slot, proc_current_pid, proc_block, proc_wake, proc_mark_exit,
-    proc_reap_pending,
+    proc_reap_pending, proc_slot_of,
 }
 import proc.sched { sched_block }
 import cap.table { CapTable, cap_table_get, cap_table_lookup, cap_table_insert }
@@ -183,3 +188,54 @@ pub fn sys_job_list_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
                 out[n] = proc_at(i).pid
             n += 1
     n
+
+# The slot of `pid` when it is live: a zombie has exited.
+fn live_slot(pid: u64) -> Option<i32>
+    match proc_slot_of(pid)
+        Some(slot) => if proc_state(slot) == PROC_ZOMBIE then None else Some(slot)
+        None => None
+
+# The process table as proc/ancestry walks it, for a caller whose session
+# is job `session` and the jobs under it.
+struct SessionLineage
+    session: u64
+
+impl Lineage for SessionLineage
+    fn is_live(self: @SessionLineage, pid: u64) -> bool
+        live_slot(pid).is_some()
+
+    fn parent(self: @SessionLineage, pid: u64) -> Option<u64>
+        let slot: i32 = match live_slot(pid)
+            Some(s) => s
+            None => return None
+        let up: i32 = proc_at(slot).parent
+        if up < 0 or up >= MAX_PROCS or proc_state(up) == PROC_FREE
+            return None
+        Some(proc_at(up).pid)
+
+    fn in_session(self: @SessionLineage, pid: u64) -> bool
+        match live_slot(pid)
+            Some(slot) => g_jobs.within(proc_job(slot), self.session)
+            None => false
+
+# process_ancestry(pid, chain, max): `pid`, its parent, and so on up to the
+# root of the caller's session: the chain's length, its first `max` pids
+# written to `chain` as u64s. Errno.Srch when no live process has `pid`,
+# Errno.Perm when it is outside the caller's session, Errno.Inval for a
+# negative `max`, Errno.Fault for a buffer the caller cannot write.
+pub fn sys_process_ancestry_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    var room: i64 = rdx as i64
+    if room < 0
+        return Errno.Inval as i64
+    if room > MAX_PROCS as i64
+        room = MAX_PROCS as i64
+    if room > 0 and uptr_check_write(rsi as *u8, (room * 8) as u64) != 0
+        return Errno.Fault as i64
+    let out: Span<u64> = span_from_ptr<u64>(rsi as *u64, room)
+    let lineage: SessionLineage = SessionLineage { session: proc_job(proc_current_slot()) }
+    match ancestry(@lineage, rdi, out)
+        Ok(n) => n
+        Err(e) =>
+            match e
+                AncestryError.NoProcess => Errno.Srch as i64
+                AncestryError.OutsideSession => Errno.Perm as i64

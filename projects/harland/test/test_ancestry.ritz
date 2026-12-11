@@ -1,0 +1,162 @@
+# proc/ancestry.ritz's walk up a process's parents (ProcessAncestry, the
+# elevation authority's P4): the chain from a pid to its session's root,
+# run on the host against a made-up process table.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty }
+import proc.ancestry { AncestryError, Lineage, ancestry }
+
+const SLOTS: i64 = 8
+
+# One made-up process: its parent's pid (0: none) and whether it is in the
+# caller's session.
+struct Fake
+    pid: u64
+    parent: u64
+    in_session: bool
+
+# The live processes a test sets up.
+struct FakeTable
+    procs: [8]Fake
+    len: i64
+
+impl FakeTable
+    fn new() -> FakeTable
+        var t: FakeTable
+        for i in 0..SLOTS
+            t.procs[i] = Fake { pid: 0, parent: 0, in_session: false }
+        t.len = 0
+        t
+
+    fn add(self: @&FakeTable, pid: u64, parent: u64, in_session: bool)
+        self.procs[self.len] = Fake { pid: pid, parent: parent, in_session: in_session }
+        self.len += 1
+
+    fn find(self: @FakeTable, pid: u64) -> Option<Fake>
+        for i in 0..self.len
+            if self.procs[i].pid == pid
+                return Some(self.procs[i])
+        None
+
+impl Lineage for FakeTable
+    fn is_live(self: @FakeTable, pid: u64) -> bool
+        self.find(pid).is_some()
+
+    fn parent(self: @FakeTable, pid: u64) -> Option<u64>
+        match self.find(pid)
+            Some(p) => if p.parent == 0 then None else Some(p.parent)
+            None => None
+
+    fn in_session(self: @FakeTable, pid: u64) -> bool
+        match self.find(pid)
+            Some(p) => p.in_session
+            None => false
+
+# init (1) outside the session; the session process (5) under it; a
+# terminal (7), its shell (9) and sudo (12) under that.
+[[test_helper]]
+fn a_session() -> FakeTable
+    var t: FakeTable = FakeTable.new()
+    t.add(1, 0, false)
+    t.add(5, 1, true)
+    t.add(7, 5, true)
+    t.add(9, 7, true)
+    t.add(12, 9, true)
+    t
+
+# The chain ancestry writes for `pid`, and its length. Fails the calling
+# test when the walk is refused.
+[[test_helper]]
+fn chain_of(t: @FakeTable, pid: u64, out: Span<u64>) -> i64
+    match ancestry(t, pid, out)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "a live pid in the session has a chain"
+            0
+
+[[test]]
+fn test_ancestry_climbs_to_the_session_root() -> i32
+    let t: FakeTable = a_session()
+    var out: [8]u64 = [0; 8]
+    let n: i64 = chain_of(@t, 12, @out)
+    assert n == 4, "sudo, shell, terminal, session process"
+    assert out[0] == 12, "the pid asked about first"
+    assert out[1] == 9, "then its parent"
+    assert out[2] == 7, "then the terminal"
+    assert out[3] == 5, "the session process is the root"
+    assert out[4] == 0, "init, outside the session, is not in the chain"
+    0
+
+[[test]]
+fn test_ancestry_of_the_session_root_is_itself() -> i32
+    let t: FakeTable = a_session()
+    var out: [8]u64 = [0; 8]
+    assert chain_of(@t, 5, @out) == 1, "only the root"
+    assert out[0] == 5, "the root"
+    0
+
+[[test]]
+fn test_ancestry_stops_at_a_process_with_no_parent() -> i32
+    var t: FakeTable = FakeTable.new()
+    t.add(1, 0, true)
+    t.add(4, 1, true)
+    var out: [4]u64 = [0; 4]
+    assert chain_of(@t, 4, @out) == 2, "child and init"
+    assert out[1] == 1, "init ends the chain"
+    0
+
+[[test]]
+fn test_ancestry_counts_the_whole_chain_past_a_short_buffer() -> i32
+    let t: FakeTable = a_session()
+    var out: [2]u64 = [0; 2]
+    assert chain_of(@t, 12, @out) == 4, "the length, not what fit"
+    assert out[0] == 12 and out[1] == 9, "the first two written"
+    0
+
+[[test]]
+fn test_ancestry_with_no_room_still_counts() -> i32
+    let t: FakeTable = a_session()
+    assert chain_of(@t, 9, span_empty<u64>()) == 3, "shell, terminal, session process"
+    0
+
+[[test]]
+fn test_ancestry_refuses_a_pid_outside_the_session() -> i32
+    let t: FakeTable = a_session()
+    var out: [8]u64 = [0; 8]
+    match ancestry(@t, 1, @out)
+        Ok(_) =>
+            assert false, "init is outside the session"
+        Err(e) =>
+            match e
+                AncestryError.OutsideSession => pass
+                AncestryError.NoProcess =>
+                    assert false, "init is live"
+    assert out[0] == 0, "nothing written for a refused pid"
+    0
+
+[[test]]
+fn test_ancestry_refuses_a_pid_no_process_has() -> i32
+    let t: FakeTable = a_session()
+    var out: [8]u64 = [0; 8]
+    match ancestry(@t, 99, @out)
+        Ok(_) =>
+            assert false, "no process 99"
+        Err(e) =>
+            match e
+                AncestryError.NoProcess => pass
+                AncestryError.OutsideSession =>
+                    assert false, "NoProcess, not OutsideSession"
+    0
+
+# A parent is always older than its child, so its pid is smaller. A parent
+# link to a larger pid names a slot reused since the real parent exited.
+[[test]]
+fn test_ancestry_ends_at_a_parent_younger_than_its_child() -> i32
+    var t: FakeTable = FakeTable.new()
+    t.add(5, 0, true)
+    t.add(7, 20, true)
+    t.add(20, 5, true)
+    var out: [8]u64 = [0; 8]
+    assert chain_of(@t, 7, @out) == 1, "20 is not 7's parent"
+    0

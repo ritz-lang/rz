@@ -142,8 +142,12 @@ AREAS = {
     # kernel's block-key store, gated on CAP_TYPE_BLOCK + WRITE (#5600).
     "blockkey": ["sys_block_key_install_handler", "sys_block_key_wipe_handler"],
     "prof": ["sys_prof_start_handler", "sys_prof_stop_handler", "sys_prof_drain_handler"],
-    # JobCreate, JobKill and JobList (245-247): the JOB capability's calls.
-    "job": ["sys_job_create_handler", "sys_job_kill_handler", "sys_job_list_handler"],
+    # JobCreate, JobKill and JobList (245-247): the JOB capability's calls;
+    # ProcessAncestry (0x20F): a pid's parents within the caller's session.
+    "job": [
+        "sys_job_create_handler", "sys_job_kill_handler", "sys_job_list_handler",
+        "sys_process_ancestry_handler",
+    ],
 }
 
 VARS = {
@@ -325,8 +329,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # 96 with IvshmemMap (213, the panda demo's shared request); 104 with
     # lx's hypervisor calls, VmCreate, VcpuCreate, VmMap, VmDestroy,
     # VcpuRun, VcpuRegs, VcpuInject and VmTimer, from the vm area; 108 with
-    # PcmOpen, PcmWrite, PcmStatus and PcmClose, the HDA output stream.
-    assert len(regs) == 108, regs
+    # PcmOpen, PcmWrite, PcmStatus and PcmClose, the HDA output stream; 109
+    # with ProcessAncestry (0x20F).
+    assert len(regs) == 109, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:
