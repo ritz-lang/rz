@@ -1,17 +1,17 @@
-# A loopback Nic: the device is plain memory (AGAST #4875, harland
+# A loopback NIC: the device is plain memory (AGAST #4875, harland
 # docs/RING2_NET.md "Drivers inside netd (D9)")
 #
 # What netd's host tests run its stack and its seat pump on. The "wire"
 # side is the test's: inject() is a frame the device received, and
 # wire_take() a frame the device sent, whose completion frees its buffer.
-# It keeps the Nic rules the virtio-net Nic keeps, so a test that passes
+# It keeps the Queue rules the virtio-net NIC keeps, so a test that passes
 # here exercises the same ownership:
 #
 # - an RX frame's bytes are the NIC's buffer until rx_release, and its slot
 #   is not reused before then;
 # - a TX buffer is busy from tx_buffer until the wire takes the frame;
 #   with tx_limit buffers busy tx_buffer is None;
-# - tx_kick, irq_mask and irq_arm are counted, and the interrupt's state
+# - kick, irq_mask and irq_arm are counted, and the interrupt's state
 #   (masked, and whether TX completions are armed) is kept;
 # - inject_at_arm is a frame that lands while the interrupt is re-armed:
 #   it is received at the next irq_arm, after the device would have checked
@@ -20,13 +20,13 @@
 #   next irq_arm, raising nothing;
 # - with set_rx_ring the device has a ring of that many RX buffers, as the
 #   e1000e does: a released buffer is the device's again only at the next
-#   tx_kick, and inject refuses a frame while every buffer is filled or
+#   kick, and inject refuses a frame while every buffer is filled or
 #   released unannounced (the e1000e's RDH at RDT).
 
 import driver_abi.frame_ring { FRAME_MAX }
 import driver_abi.link { NetInfo, ETH_HEADER_LEN }
 import driver_abi.spsc { FrameBytes }
-import nic.nic { Nic, IrqOn, RxFrame, TxFrame, MacAddr, ipv6_all_nodes_mac }
+import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, MacAddr, ipv6_all_nodes_mac }
 import ritzlib.span
 
 # Frames each way: a frame ring's worth.
@@ -36,7 +36,7 @@ pub const LOOP_CAP: u32 = 256
 pub enum LoopBuf
     Free
     Held                             # tx_buffer handed it out
-    Wire                             # tx_submit sent it; wire_take completes it
+    Wire                             # tx_burst sent it; wire_take completes it
 
 pub struct LoopNic
     info: NetInfo
@@ -50,7 +50,7 @@ pub struct LoopNic
     rx_count: u32
     rx_polled: u32
     # The device's RX buffers (LOOP_CAP unless set_rx_ring), and those
-    # released since the last tx_kick, which it can't fill yet.
+    # released since the last kick, which it can't fill yet.
     rx_ring: u32
     rx_unposted: u32
     # TX: buffer b's state; the sent ones in order.
@@ -69,6 +69,13 @@ pub struct LoopNic
     refused: u64
     kicks: u64                       # TX doorbells
     rx_kicks: u64                    # RX doorbells: released buffers reposted
+    # The bursts: rx_burst calls that handed out a frame, rx_release and
+    # tx_burst calls, and the most frames one of each moved.
+    rx_bursts: u64
+    rx_burst_max: i64
+    rx_releases: u64
+    tx_bursts: u64
+    tx_burst_max: i64
     arms: u64
     masks: u64
     # Group joins and leaves; the "device" accepts every frame, so they are
@@ -76,7 +83,7 @@ pub struct LoopNic
     mc_joins: u64
     mc_leaves: u64
     mc_last: MacAddr                 # the group the last join named
-    # Frames rx_poll handed out while the interrupt was armed: netd's drain
+    # Frames rx_burst handed out while the interrupt was armed: netd's drain
     # takes them masked, all but one that landed in a re-arm.
     rx_unmasked: u64
     # The interrupt: masked (irq_mask, until irq_arm), and whether the last
@@ -113,6 +120,11 @@ impl LoopNic
         self.refused = 0
         self.kicks = 0
         self.rx_kicks = 0
+        self.rx_bursts = 0
+        self.rx_burst_max = 0
+        self.rx_releases = 0
+        self.tx_bursts = 0
+        self.tx_burst_max = 0
         self.arms = 0
         self.masks = 0
         self.mc_joins = 0
@@ -137,7 +149,7 @@ impl LoopNic
         self.at_arm_len = frame.len as u32
 
     # The device received `frame`. False when no RX buffer is posted (every
-    # one filled, or released since the last tx_kick), or the frame is empty
+    # one filled, or released since the last kick), or the frame is empty
     # or longer than FRAME_MAX.
     pub fn inject(self: @&LoopNic, frame: [u8]) -> bool
         let none_posted: bool = self.rx_count + self.rx_unposted >= self.rx_ring
@@ -155,11 +167,11 @@ impl LoopNic
     pub fn rx_waiting(self: @LoopNic) -> u32
         self.rx_count
 
-    # RX buffers released and not yet announced by a tx_kick.
+    # RX buffers released and not yet announced by a kick.
     pub fn rx_unposted(self: @LoopNic) -> u32
         self.rx_unposted
 
-    # Frames polled and not released.
+    # Frames handed out and not released.
     pub fn rx_out(self: @LoopNic) -> u32
         var n: u32 = 0
         for k in 0..self.rx_polled
@@ -191,8 +203,8 @@ impl LoopNic
                 n = n + 1
         n
 
-impl Nic for LoopNic
-    fn rx_poll(self: @&LoopNic) -> Option<RxFrame>
+    # The next injected frame not yet handed out, in place.
+    fn rx_one(self: @&LoopNic) -> Option<RxFrame>
         if self.rx_polled >= self.rx_count
             return None
         let slot: u32 = (self.rx_head + self.rx_polled) % LOOP_CAP
@@ -202,7 +214,7 @@ impl Nic for LoopNic
         let bytes: [u8] = span_from_ptr<u8>(@self.rx[slot][0], self.rx_lens[slot] as i64)
         Some(RxFrame { bytes: bytes, token: slot, csum_ok: false })
 
-    fn rx_release(self: @&LoopNic, f: RxFrame)
+    fn rx_free(self: @&LoopNic, f: RxFrame)
         if f.token >= LOOP_CAP
             return
         self.rx_released[f.token] = true
@@ -213,6 +225,44 @@ impl Nic for LoopNic
             self.rx_count = self.rx_count - 1
             self.rx_polled = self.rx_polled - 1
             self.rx_unposted = self.rx_unposted + 1
+
+    # `f` on the wire, or its buffer free again when it does not start at
+    # the buffer or is shorter than an Ethernet header.
+    fn tx_post(self: @&LoopNic, f: TxFrame)
+        if f.token >= self.tx_limit or self.tx_state[f.token] != LoopBuf.Held
+            return
+        let len: i64 = f.bytes.len
+        let start: u64 = @self.tx[f.token][0] as u64
+        let runt: bool = len < ETH_HEADER_LEN as i64
+        if f.bytes.ptr as u64 != start or runt or len as u64 > FRAME_MAX
+            self.tx_state[f.token] = LoopBuf.Free
+            self.refused = self.refused + 1
+            return
+        self.tx_state[f.token] = LoopBuf.Wire
+        self.tx_lens[f.token] = len as u32
+        self.wire[(self.wire_head + self.wire_count) % LOOP_CAP] = f.token
+        self.wire_count = self.wire_count + 1
+        self.submitted = self.submitted + 1
+        self.due = true
+
+impl Queue for LoopNic
+    fn rx_burst(self: @&LoopNic, frames: [RxFrame]) -> i64
+        var n: i64 = 0
+        for i in 0..frames.len
+            match self.rx_one()
+                Some(f) => frames[i] = f
+                None => break
+            n += 1
+        if n > 0
+            self.rx_bursts += 1
+            if n > self.rx_burst_max
+                self.rx_burst_max = n
+        n
+
+    fn rx_release(self: @&LoopNic, frames: [RxFrame])
+        self.rx_releases += 1
+        for f in frames
+            self.rx_free(f)
 
     fn tx_buffer(self: @&LoopNic) -> Option<TxFrame>
         for k in 0..self.tx_limit
@@ -233,26 +283,23 @@ impl Nic for LoopNic
                 n += 1
         n
 
-    fn tx_submit(self: @&LoopNic, f: TxFrame, len: u32)
-        if f.token >= self.tx_limit or self.tx_state[f.token] != LoopBuf.Held
-            return
-        if len < ETH_HEADER_LEN or len as u64 > FRAME_MAX
-            self.tx_state[f.token] = LoopBuf.Free
-            self.refused = self.refused + 1
-            return
-        self.tx_state[f.token] = LoopBuf.Wire
-        self.tx_lens[f.token] = len
-        self.wire[(self.wire_head + self.wire_count) % LOOP_CAP] = f.token
-        self.wire_count = self.wire_count + 1
-        self.submitted = self.submitted + 1
-        self.due = true
+    fn tx_return(self: @&LoopNic, frame: TxFrame)
+        if frame.token < self.tx_limit and self.tx_state[frame.token] == LoopBuf.Held
+            self.tx_state[frame.token] = LoopBuf.Free
+
+    fn tx_burst(self: @&LoopNic, frames: [TxFrame])
+        self.tx_bursts += 1
+        if frames.len > self.tx_burst_max
+            self.tx_burst_max = frames.len
+        for f in frames
+            self.tx_post(f)
 
     # Loopback delivers the bytes unchanged, so the frame carries its own
     # checksum. There is no device to finish one.
     fn tx_csum_offload(self: @LoopNic) -> bool
         false
 
-    fn tx_kick(self: @&LoopNic)
+    fn kick(self: @&LoopNic)
         if self.rx_unposted > 0
             self.rx_unposted = 0
             self.rx_kicks = self.rx_kicks + 1
@@ -277,6 +324,7 @@ impl Nic for LoopNic
             while self.wire_take().is_some()
                 pass
 
+impl NicControl for LoopNic
     fn link(self: @LoopNic) -> NetInfo
         self.info
 

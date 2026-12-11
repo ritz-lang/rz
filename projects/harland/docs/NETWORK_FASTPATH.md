@@ -11,7 +11,7 @@ and every layer dispatched statically. Status: design, Indium Hardening epic (#6
   runs Ethernet through TCP. Apps exchange payloads with it over per-app
   shared-memory rings (`NetAttach`).
 - **The stack is already a Sans-IO library** (`harland/netstack`) and is
-  compiled once per NIC type behind `trait Nic`. The pieces for placing it are there.
+  compiled once per NIC type behind the `Queue` and `NicControl` traits. The pieces for placing it are there.
 - There is one RX and one TX queue (virtio-net, e1000e), with no RSS, multiqueue or
   SR-IOV. AMD-Vi does interrupt remapping only, so an AMD machine falls back to the
   in-kernel stack.
@@ -24,9 +24,14 @@ and every layer dispatched statically. Status: design, Indium Hardening epic (#6
 The same `netstack`, generic over where its frames come from:
 
 ```
-Stack<Q: Queue, C: Clock>          monomorphized per placement; no vtables
-  Queue: rx_burst(&mut [Frame]) / tx_burst([Frame])   frames borrow DMA memory
+NetSvc<N: Queue + NicControl, C: NetClock, W: AppWake>   monomorphized per placement; no vtables
+  Queue:      rx_burst([RxFrame]) -> i64 / rx_release([RxFrame])
+              tx_buffer() / tx_burst([TxFrame]) / kick()  frames borrow DMA memory
+  NicControl: link, multicast filter                      off the packet path
 ```
+
+The traits are in `nic/src/nic.ritz`, `NetClock` in `netstack/src/clock.ritz`,
+and `NetSvc` and `AppWake` in `system/src/netsvc.ritz`.
 
 | Tier | Who runs the stack | Data path | Syscalls per packet | Isolation |
 |---|---|---|---|---|
@@ -54,7 +59,8 @@ Stack<Q: Queue, C: Clock>          monomorphized per placement; no vtables
 - No copy on RX: a frame is a borrowed view into the DMA buffer, and the app's
   parser reads it in place. TX builds frames in place.
 - No dynamic dispatch on the packet path: `Queue` and `Clock` are generic
-  parameters, and a test checks that the hot loop's symbols contain no indirect calls.
+  parameters (and the app wake is `AppWake`), and `harland/tools/check_hot_path.py`
+  checks that nothing netd's passes reach in its IR makes an indirect call.
 - Batching everywhere: bursts of up to 64 frames, one doorbell per burst.
 
 ## 3. Guests: Linux programs and containers in lx

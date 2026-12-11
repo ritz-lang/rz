@@ -1,4 +1,4 @@
-# Host tests of the e1000e Nic (AGAST #4892; harland docs/E1000E.md "Tests")
+# Host tests of the e1000e NIC (AGAST #4892; harland docs/E1000E.md "Tests")
 #
 # src/e1000e.ritz over a register model of the 82574L: BAR0 is a host
 # array, and the writes that start a handshake answer it as the device
@@ -13,7 +13,8 @@
 
 import driver_abi.boot { DriverBoot }
 import driver_abi.link { NetInfo, NETDEV_TYPE_E1000E, ETH_HEADER_LEN }
-import nic.nic { Nic, IrqOn, RxFrame, TxFrame, DmaRun, MacAddr }
+import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, DmaRun, MacAddr }
+import test.support.one { recv_one, release_one, send_one }
 import nic.e1000e
 import ritzlib.span
 import ritzlib.strview { StrView }
@@ -206,7 +207,7 @@ fn fresh() -> @&E1000eNic<Model>
     # Counted from here: up() wrote RDT and TDT 0 with the rings.
     g_rdt_writes = 0
     g_tdt_writes = 0
-    g_nic.tx_kick()
+    g_nic.kick()
     @&g_nic
 
 fn rx_desc(s: u32) -> *RxDesc
@@ -255,7 +256,7 @@ const NONE: u32 = 0xFFFFFFFF
 var g_empty: [1]u8
 
 fn must_rx(n: @&E1000eNic<Model>) -> RxFrame
-    match n.rx_poll()
+    match recv_one(n)
         Some(f) => f
         None =>
             let none: [u8] = @g_empty
@@ -602,22 +603,45 @@ fn test_irq_arm_on_msi_enables_the_legacy_causes() -> i32
 # ---------------------------------------------------------------------------
 
 [[test]]
-fn test_rx_poll_hands_out_the_frame_in_its_buffer() -> i32
+fn test_rx_burst_hands_out_the_frame_in_its_buffer() -> i32
     let n = fresh()
-    assert n.rx_poll().is_none()
+    assert recv_one(n).is_none()
     assert receive(60, 0x30)
     let f: RxFrame = must_rx(n)
     # Buffer 0, from the Ethernet header: no NIC header to strip.
     assert f.token == 0 and f.bytes.len == 60
     assert f.bytes[0] == 0x30 and f.bytes[59] == 0x30 + 59
     assert f.bytes.ptr as u64 == @g_rx_pool as u64
-    assert n.rx_poll().is_none()
+    assert recv_one(n).is_none()
     # Not reposted until it is released.
-    n.tx_kick()
+    n.kick()
     assert g_rdt_writes == 1
-    n.rx_release(f)
-    n.tx_kick()
+    release_one(n, f)
+    n.kick()
     assert g_rdt_writes == 2
+    0
+
+# A burst takes the completed slots in ring order, up to the span it is
+# given, and one rx_release gives the whole burst back at one RDT write.
+[[test]]
+fn test_rx_burst_takes_completions_in_order_up_to_its_span() -> i32
+    let n = fresh()
+    assert receive(60, 0x10) and receive(60, 0x20) and receive(60, 0x30)
+    var got: [2]RxFrame
+    assert n.rx_burst(@got) == 2, "the span's worth"
+    assert got[0].bytes[0] == 0x10 and got[1].bytes[0] == 0x20, "in ring order"
+    var rest: [4]RxFrame
+    assert n.rx_burst(@rest) == 1, "the one left"
+    assert rest[0].bytes[0] == 0x30
+    assert n.rx_burst(@rest) == 0
+    n.kick()
+    assert g_rdt_writes == 1
+    let rdt: u32 = reg(REG_RDT)
+    n.rx_release(@got)
+    n.kick()
+    assert g_rdt_writes == 2, "the burst back at one doorbell"
+    # Three slots filled: the spare buffer and the burst's two.
+    assert reg(REG_RDT) == (rdt + 3) % E1000E_RING, "both buffers given back"
     0
 
 # The device takes RX slots in ring order, so a release out of order still
@@ -632,30 +656,30 @@ fn test_out_of_order_release_refills_in_ring_order() -> i32
     assert a.token == 0 and b.token == 1 and c.token == 2 and c.bytes.len == 40
     # Releasing c first: the spare buffer 31 and buffer 2 fill slots 31
     # and 0, the next two after RDT.
-    n.rx_release(c)
-    n.tx_kick()
+    release_one(n, c)
+    n.kick()
     assert reg(REG_RDT) == 1
     assert rx_buf_id(rx_desc(31).addr) == 2 or rx_buf_id(rx_desc(31).addr) == 31
     assert rx_buf_id(rx_desc(0).addr) == 2 or rx_buf_id(rx_desc(0).addr) == 31
     assert rx_buf_id(rx_desc(31).addr) != rx_buf_id(rx_desc(0).addr)
-    n.rx_release(a)
-    n.tx_kick()
+    release_one(n, a)
+    n.kick()
     assert reg(REG_RDT) == 2 and rx_buf_id(rx_desc(1).addr) == 0
     # The ring holds 31 again (slots 3..31 and 0..1), so b is the spare: no
     # slot for it, and no RDT write.
-    n.rx_release(b)
-    n.tx_kick()
+    release_one(n, b)
+    n.kick()
     assert reg(REG_RDT) == 2 and g_rdt_writes == 3 and n.rx_free.count == 1
     # A double release does nothing.
-    n.rx_release(b)
+    release_one(n, b)
     assert n.rx_free.count == 1
     # The device keeps going in ring order over the refilled slots.
     var got: u32 = 0
     while receive(60, 9)
         let f: RxFrame = must_rx(n)
         assert f.token != NONE and f.bytes.len == 60
-        n.rx_release(f)
-        n.tx_kick()
+        release_one(n, f)
+        n.kick()
         got = got + 1
         if got == 100
             break
@@ -676,11 +700,11 @@ fn test_a_full_ring_receives_again_only_after_the_doorbell() -> i32
     for i in 0..E1000E_RING_USABLE
         let f: RxFrame = must_rx(n)
         assert f.token != NONE
-        n.rx_release(f)
-    assert n.rx_poll().is_none()
+        release_one(n, f)
+    assert recv_one(n).is_none()
     assert not receive(60, 6), "released, not yet reposted"
     let rdt: u32 = reg(REG_RDT)
-    n.tx_kick()
+    n.kick()
     assert reg(REG_RDT) == (rdt + E1000E_RING_USABLE) % E1000E_RING
     assert g_tdt_writes == 0, "no TX doorbell: nothing was sent"
     filled = 0
@@ -700,9 +724,9 @@ fn test_bad_frames_are_skipped_and_reposted() -> i32
     assert f.token == 2 and f.bytes.len == 42 and f.bytes[0] == 3
     assert n.rx_dropped == 2
     # Both bad buffers went back on the ring at once.
-    n.tx_kick()
+    n.kick()
     assert reg(REG_RDT) == 1
-    n.rx_release(f)
+    release_one(n, f)
     0
 
 # ---------------------------------------------------------------------------
@@ -710,13 +734,13 @@ fn test_bad_frames_are_skipped_and_reposted() -> i32
 # ---------------------------------------------------------------------------
 
 [[test]]
-fn test_tx_submit_writes_eop_ifcs_rs_and_kick_writes_tdt_once() -> i32
+fn test_tx_burst_writes_eop_ifcs_rs_and_kick_writes_tdt_once() -> i32
     let n = fresh()
     let t: TxFrame = must_tx(n)
     assert t.token != NONE and t.bytes.len == 2048
     for i in 0..42
         t.bytes[i] = 0x40 +% (i as u8)
-    n.tx_submit(t, 42)
+    send_one(n, t, 42)
     let d: *TxDesc = tx_desc(0)
     # No NIC header: the descriptor names the buffer's first byte, and a
     # 42-byte frame goes as it is (TCTL.PSP pads it).
@@ -724,10 +748,10 @@ fn test_tx_submit_writes_eop_ifcs_rs_and_kick_writes_tdt_once() -> i32
     assert d.cmd == (TXD_CMD_EOP | TXD_CMD_IFCS | TXD_CMD_RS) and d.status == 0
     assert g_tdt_writes == 0
     let u: TxFrame = must_tx(n)
-    n.tx_submit(u, 60)
-    n.tx_kick()
+    send_one(n, u, 60)
+    n.kick()
     assert g_tdt_writes == 1 and reg(REG_TDT) == 2
-    n.tx_kick()
+    n.kick()
     assert g_tdt_writes == 1
     0
 
@@ -735,15 +759,43 @@ fn test_tx_submit_writes_eop_ifcs_rs_and_kick_writes_tdt_once() -> i32
 fn test_a_runt_or_overlong_submit_gives_the_buffer_back() -> i32
     let n = fresh()
     let t: TxFrame = must_tx(n)
-    n.tx_submit(t, ETH_HEADER_LEN - 1)
+    send_one(n, t, (ETH_HEADER_LEN - 1) as i64)
     let u: TxFrame = must_tx(n)
-    n.tx_submit(u, 2049)
+    send_one(n, u, 2049)
     assert n.tx_refused == 2 and n.tx_busy == 0
-    n.tx_kick()
+    n.kick()
     assert g_tdt_writes == 0
     # A token not held is ignored.
-    n.tx_submit(u, 60)
+    send_one(n, u, 60)
     assert n.tx_busy == 0 and n.tx_next == 0
+    0
+
+# A frame must be a prefix of its buffer: one that starts past it would
+# be sent from the wrong bytes.
+[[test]]
+fn test_a_frame_off_its_buffer_start_is_refused() -> i32
+    let n = fresh()
+    let t: TxFrame = must_tx(n)
+    let past: [u8] = t.bytes.slice(1, 61)
+    var off: [1]TxFrame = [TxFrame { bytes: past, token: t.token, csum_start: 0, csum_off: 0 }]
+    n.tx_burst(@off)
+    assert n.tx_refused == 1 and n.tx_busy == 0
+    n.kick()
+    assert g_tdt_writes == 0
+    0
+
+[[test]]
+fn test_tx_return_gives_the_buffer_back_uncounted() -> i32
+    let n = fresh()
+    let t: TxFrame = must_tx(n)
+    assert n.tx_busy == 1
+    n.tx_return(t)
+    assert n.tx_refused == 0 and n.tx_busy == 0
+    # A second return of the same buffer is ignored.
+    n.tx_return(t)
+    assert n.tx_busy == 0
+    n.kick()
+    assert g_tdt_writes == 0
     0
 
 [[test]]
@@ -756,9 +808,9 @@ fn test_tx_buffer_is_none_with_every_buffer_in_flight() -> i32
         held[i] = t.token
         for j in 0..i
             assert held[j] != held[i]
-        n.tx_submit(t, 60)
+        send_one(n, t, 60)
     assert n.tx_buffer().is_none()
-    n.tx_kick()
+    n.kick()
     assert reg(REG_TDT) == 31
     # Without DD nothing comes back, however often it is asked.
     assert n.tx_buffer().is_none()
@@ -766,7 +818,7 @@ fn test_tx_buffer_is_none_with_every_buffer_in_flight() -> i32
     assert device_send() == 31
     let again: TxFrame = must_tx(n)
     assert again.token != NONE
-    n.tx_submit(again, 60)
+    send_one(n, again, 60)
     0
 
 # AGAST #4073: 300 sends through a 32-descriptor ring, each reclaimed only
@@ -784,11 +836,11 @@ fn test_300_sends_recycle_descriptors() -> i32
                 completed = completed + device_send()
                 continue
         t.bytes[0] = sent as u8
-        n.tx_submit(t, 60)
+        send_one(n, t, 60)
         sent = sent + 1
         if sent % 8 == 0
-            n.tx_kick()
-    n.tx_kick()
+            n.kick()
+    n.kick()
     completed = completed + device_send()
     assert completed == 300
     assert reg(REG_TDT) == 300 % E1000E_RING

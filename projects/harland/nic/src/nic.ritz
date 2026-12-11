@@ -1,31 +1,30 @@
-# The NIC interface (decision D9, harland docs/RING2_NET.md "Drivers inside
-# netd (D9)", AGAST #4875)
+# The NIC interface netd's stack runs on (harland docs/RING2_NET.md "Drivers
+# inside netd (D9)", docs/NETWORK_FASTPATH.md section 2)
 #
-# netd owns the NIC and the stack in one CPL-3 process. Its loop is generic
-# over this trait: Ritz traits are static (LANGUAGE_SPEC §12), so a bound,
-# not a vtable, and one netd binary links the NIC library it serves.
+# Two traits, both static (LANGUAGE_SPEC §12): the stack is generic over
+# them and monomorphized per NIC, so no call on the packet path goes
+# through a pointer.
 #
-# The calls are direct and do not copy (RING2_NET.md, the descriptor
-# ownership rules):
+# - Queue is the data path: one RX and TX queue pair and its interrupt.
+#   Frames move in bursts of up to BURST_MAX and never by copy. rx_burst
+#   fills the caller's frames with views of the DMA buffers the device
+#   wrote, its NIC header stripped; they are the caller's until rx_release
+#   gives them back, and anything kept past that is copied. tx_buffer hands
+#   out a device buffer, past the room for the NIC's own header, that the
+#   stack builds a frame in; tx_burst queues the frames, in order. From
+#   tx_burst until the device returns it a buffer is the device's, and with
+#   every buffer in flight tx_buffer is None. kick rings the doorbells once
+#   for every frame queued and every RX buffer released since the last
+#   kick: once per burst, not per frame.
+# - NicControl is the device: its link record and multicast filter.
 #
-# - RX. rx_poll hands out a frame where the device wrote it, its NIC
-#   header stripped. The buffer is netd's until rx_release gives it back to
-#   the device; anything netd keeps past that it copies.
-# - TX. tx_buffer hands out a device buffer, past the room for the NIC's own
-#   header; the stack builds a frame in it and tx_submit queues it. From
-#   tx_submit until the device returns it the buffer is the device's
-#   (AGAST #4073). With every buffer in flight tx_buffer is None and the
-#   frame waits in netd's pending-TX queue for a completion.
-# - tx_kick rings the doorbells once for everything submitted, and for every
-#   RX buffer released, since the last kick: once per pass, not per frame.
-# - irq_mask stops the device interrupting, and irq_arm lets it interrupt
-#   again: on the next RX completion, and on the next TX completion too when
-#   asked (IrqOn). netd masks for the length of a pass, so frames that land
-#   while it drains cost no wake-up, and arms the TX side only while a send
-#   waits for a buffer: a reply that went out needs no wake-up to say so
-#   (#4876, RING2_NET.md "Drivers inside netd (D9)", the drain loop). Arming
-#   does not look at what landed while masked: the caller polls RX once more
-#   after it arms, so a frame that landed in the re-arm is not stranded.
+# irq_mask stops the queue interrupting and irq_arm lets it interrupt again:
+# on the next RX completion, and on the next TX completion too when asked
+# (IrqOn). netd masks for the length of a pass, so frames that land while
+# it drains cost no wake-up, and arms the TX side only while a send waits
+# for a buffer. Arming does not look at what landed while masked: the
+# caller polls RX once more after it arms, so a frame that landed in the
+# re-arm is not stranded.
 
 import driver_abi.link { NetInfo, MacAddr }
 
@@ -39,7 +38,7 @@ pub fn ipv6_all_nodes_mac() -> MacAddr
     [0x33, 0x33, 0x00, 0x00, 0x00, 0x01]
 
 # A frame the NIC received. `bytes` start at the Ethernet header and lie in
-# the NIC's own DMA buffer: netd's until rx_release returns it to the device.
+# the NIC's own DMA buffer: the caller's until rx_release returns it.
 # `csum_ok` means the L4 checksum was vouched for by the device, or this
 # driver finished a partial one in `bytes`. False: the stack verifies.
 pub struct RxFrame
@@ -48,9 +47,14 @@ pub struct RxFrame
     csum_ok: bool
 
 # A device buffer for one outgoing frame, past the space for the NIC's own
-# header: netd's until tx_submit hands it to the device. `csum_start` and
-# `csum_off` name a TCP checksum the device finishes (virtio csum_start and
-# csum_offset). Both zero: the frame already holds a full checksum.
+# header: the caller's until tx_burst or tx_return hands it back. tx_buffer
+# gives the whole buffer; the caller builds the frame at its start and
+# narrows `bytes` to a prefix, `bytes.slice(0, len)`, before tx_burst. A
+# frame that does not start at the buffer, or is shorter than an Ethernet
+# header, is refused: the buffer goes back unsent and the refusal is
+# counted. `csum_start` and `csum_off` name a TCP checksum the device
+# finishes (virtio csum_start and csum_offset). Both zero: the frame already
+# holds a full checksum.
 pub struct TxFrame
     bytes: [u8]
     token: u32
@@ -58,7 +62,7 @@ pub struct TxFrame
     csum_off: u16
 
 # One DrvDmaAlloc run: the CPU's address and the device's (the IOVA in the
-# NIC's domain). Every Nic's rings and buffer pools are runs netd allocates.
+# NIC's domain). Every NIC's rings and buffer pools are runs netd allocates.
 pub struct DmaRun
     virt: u64
     iova: u64
@@ -69,16 +73,36 @@ pub enum IrqOn
     Rx                               # the next RX completion
     RxAndTx                          # and the next TX completion
 
-pub trait Nic
-    fn rx_poll(self: @&Self) -> Option<RxFrame>        # next received frame, or None
-    fn rx_release(self: @&Self, f: RxFrame)            # repost its buffer
-    fn tx_buffer(self: @&Self) -> Option<TxFrame>      # reclaims sent buffers first. None: all in flight
-    fn tx_free(self: @&Self) -> i64                    # reclaims, then how many buffers are not in flight
-    fn tx_submit(self: @&Self, f: TxFrame, len: u32)   # adds the NIC header, queues it
-    fn tx_kick(self: @&Self)                           # one doorbell for everything submitted
+# Frames one rx_burst or tx_burst moves at most: the stack's arrays are
+# this long, and so is one doorbell's worth of work.
+pub const BURST_MAX: i64 = 64
+
+# One RX and TX queue pair and its interrupt: the packet path.
+pub trait Queue
+    # Fill `frames` from the front with received frames. Returns how many,
+    # 0..=frames.len; 0 when nothing has landed.
+    fn rx_burst(self: @&Self, frames: [RxFrame]) -> i64
+    # Give the buffers of `frames` back to the device, reposted at the next
+    # kick.
+    fn rx_release(self: @&Self, frames: [RxFrame])
+    # A free TX buffer, after reclaiming sent ones. None: all in flight.
+    fn tx_buffer(self: @&Self) -> Option<TxFrame>
+    # Reclaims, then how many buffers are not in flight.
+    fn tx_free(self: @&Self) -> i64
+    # Queue `frames` to send, in order, each the prefix of its buffer that
+    # its `bytes` span. Adds the NIC header; nothing reaches the device
+    # before kick.
+    fn tx_burst(self: @&Self, frames: [TxFrame])
+    # A buffer from tx_buffer back unsent, and not counted as refused.
+    fn tx_return(self: @&Self, frame: TxFrame)
+    # One doorbell for everything queued and released.
+    fn kick(self: @&Self)
     fn tx_csum_offload(self: @Self) -> bool            # the device can finish a TCP checksum
     fn irq_mask(self: @&Self)                          # no interrupt until irq_arm
     fn irq_arm(self: @&Self, on: IrqOn)                # interrupt on the next completion `on` names
+
+# The device behind the queue: its link and its receive filter.
+pub trait NicControl
     fn link(self: @Self) -> NetInfo                    # MAC, link up, MTU, device type
     # Accept frames sent to the group address `mac`. A unicast address is
     # ignored: the filter is consulted for group destinations only. Joining

@@ -6,10 +6,10 @@
 # translated DMA domain (kernel net/ring1.ritz). It holds the NIC's
 # CAP_TYPE_MMIO windows and CAP_TYPE_IRQ (the domain is bound to that IRQ
 # object), the link page, and the frame object while the kernel holds the
-# seat. The NIC's driver is a library here, behind `trait Nic`: nic.virtio
-# for a virtio-net, nic.e1000e for an e1000e (AGAST #4893, docs/E1000E.md
-# "One netd, chosen at boot"). The kernel keeps PCI, bus mastering, the
-# MSI-X table and the IDT.
+# seat. The NIC's driver is a library here, behind the Queue and
+# NicControl traits (nic.nic): nic.virtio for a virtio-net, nic.e1000e for
+# an e1000e (docs/E1000E.md "One netd, chosen at boot"). The kernel keeps
+# PCI, bus mastering, the MSI-X table and the IDT.
 #
 #   1. Copy the boot record (driver_abi.boot DriverBoot) out of the link
 #      page the kernel mapped at DRV_RING_BASE, and check it: its NIC kind
@@ -22,8 +22,8 @@
 #      DRIVER_OK; E1000eNic.up resets the MAC, reads its address, lays the
 #      rings and starts the link. Publish NetInfo on the link page
 #      (link_seq 2) and NetPublish it. Steps 4-6 are one loop, generic over
-#      the kind (run<N: Nic>): compiled once for each, with no per-frame
-#      dispatch.
+#      the kind (run<N: Queue + NicControl + ...>): compiled once for each,
+#      with no per-frame dispatch.
 #   4. Until the handoff, be the kernel seat's producer and consumer
 #      (system/src/seat.ritz): RX frames onto the RX ring, DATA to the
 #      kernel; TX slots to the device; Yield on a full RX ring; park in
@@ -37,7 +37,7 @@
 #      DHCP if the link is up. "[netd] configured <address>" for each lease.
 #   6. Loop: one service pass (system/src/netsvc.ritz's drain loop, AGAST
 #      #4876: the interrupt masked, RX drained with a flush point every
-#      RX_BUDGET frames, one tx_kick, the interrupt re-armed and RX checked
+#      RX_BUDGET frames, one kick, the interrupt re-armed and RX checked
 #      once more), CapRevoke of each exchange the pass closed, NetPublish
 #      when the address record or the link changed, then one DrvNotifyWait:
 #      the pass's DATA/SPACE to each app exchange, and the wait over the IRQ
@@ -82,14 +82,15 @@ import driver_abi.wait {
     WaitRequest, WaitSource, WaitEvent, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE,
     EVENT_ATTACH, EVENT_SYS, WAIT_SOURCE_CAP, WAIT_OUT_CAP, WAIT_NOTIFY_CAP, DEVICE_WAIT_MS,
 }
-import nic.nic { Nic, DmaRun }
+import netstack.clock { NetClock }
+import nic.nic { Queue, NicControl, DmaRun }
 import nic.virtio { VirtioNic, VirtioRegs, VirtioDma, VirtioMsix, VirtioUp, BootWindows, VirtioUpError, POOL_RUN_BUFFERS, POOL_RUNS, COMMON_LEN, NOTIFY_LEN, NET_CFG_LEN, ring_run_bytes, virtio_pool_bytes }
 import nic.e1000e {
     E1000eNic, MmioRegs, Regs, E1000eDma, UpError, E1000E_RING_USABLE, ring_bytes, pool_bytes,
     E1000ePart, e1000e_part, up_error_name, PhyPath
 }
 import system.nicboot { NicChoice, BootRefused, nic_choice }
-import system.netsvc { NetSvc, AppNotify, SNTP_CONFIGURED_SERVER, g_app_ping, tcp_hold_map }
+import system.netsvc { NetSvc, AppNotify, AppWake, SNTP_CONFIGURED_SERVER, tcp_hold_map }
 import system.netpoll { Poller, PollStep, POLL_CHECK_US, poll_ticks }
 import system.seat { FrameSeat, SeatPass, SeatDrain, seat_pump, seat_hand_over }
 import system.tsc { ns_from_ticks }
@@ -159,12 +160,8 @@ fn cpu_relax()
     asm x86_64:
         pause
 
-# Milliseconds on the TSC: any epoch, monotonic on netd's CPU (it never
+# Nanoseconds on the TSC: any epoch, monotonic on netd's CPU (it never
 # leaves its home but for a forwarded syscall, SMP_USER.md section 2).
-fn now_ms() -> u64
-    rdtsc() / g_tsc_per_ms
-
-# Nanoseconds on the same clock: the SNTP client's timestamp resolution.
 fn now_ns() -> u64
     ns_from_ticks(rdtsc(), g_tsc_per_ms)
 
@@ -174,17 +171,29 @@ fn wall_ns() -> Option<u64>
         Ok(ts) => Some(ts.tv_sec as u64 * 1000000000 + ts.tv_nsec as u64)
         Err(_) => None
 
-# Hand the stack the clock each pass. The wall clock costs a forwarded
-# gettime syscall on netd's AP, so it is read only when a query is due
-# (`clock_due`); the service dates a reply from that reading plus the TSC,
-# and the monotonic clock itself is free.
-fn clock_now<N: Nic>(svc: @&NetSvc<N>, now: u64)
-    let mono: u64 = now_ns()
-    svc.set_now(mono, None)
-    if svc.clock_due(now)
-        svc.set_now(mono, wall_ns())
+# The service's clock: the TSC, and the kernel's wall clock, a forwarded
+# gettime on netd's AP that the service reads only when a query is due.
+struct NetdClock
 
-fn clock_apply<N: Nic>(svc: @&NetSvc<N>)
+impl NetClock for NetdClock
+    fn mono_ns(self: @NetdClock) -> u64
+        now_ns()
+
+    fn wall_ns(self: @&NetdClock) -> Option<u64>
+        wall_ns()
+
+    fn cycles(self: @&NetdClock) -> u64
+        rdtsc()
+
+# A receive burst wakes a parked app from inside the pass: a ShmNotify,
+# its result dropped as post_bits does.
+struct ShmWake
+
+impl AppWake for ShmWake
+    fn wake(self: @&ShmWake, handle: u64, bits: u32)
+        post_bits(handle, bits)
+
+fn clock_apply<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>)
     match svc.take_clock_step()
         Some(unix_ns) =>
             match clock_set_realtime(unix_ns)
@@ -216,8 +225,8 @@ fn random_seed() -> Result<u32, Errno>
 var g_boot: DriverBoot
 var g_service: ServiceBoot
 # The service on its NIC: one of the two runs, chosen at bring-up.
-var g_virtio: NetSvc<VirtioNic>
-var g_e1000e: NetSvc<E1000eNic<MmioRegs>>
+var g_virtio: NetSvc<VirtioNic, NetdClock, ShmWake>
+var g_e1000e: NetSvc<E1000eNic<MmioRegs>, NetdClock, ShmWake>
 var g_seat: FrameSeat
 var g_link_va: u64
 # The link_up of the last NetInfo the kernel took.
@@ -314,7 +323,9 @@ fn dma_runs() -> Result<VirtioDma, InitError>
 # the kernel's snapshot is what makes netd the NIC. g_link_up follows only
 # a publish the kernel took, so a refused one is tried again on the next
 # pass.
-fn publish_link<N: Nic>(svc: @&NetSvc<N>) -> Result<NetInfo, Errno>
+fn publish_link<N: Queue + NicControl>(
+    svc: @&NetSvc<N, NetdClock, ShmWake>
+) -> Result<NetInfo, Errno>
     let info: NetInfo = svc.nic.link()
     link_publish(g_link_va, @info)
     net_publish(g_boot.link)?
@@ -322,11 +333,11 @@ fn publish_link<N: Nic>(svc: @&NetSvc<N>) -> Result<NetInfo, Errno>
     Ok(info)
 
 # The first NetPublish, then the RX buffers' first doorbell.
-fn publish_up<N: Nic>(svc: @&NetSvc<N>) -> Result<(), InitError>
+fn publish_up<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>) -> Result<(), InitError>
     match publish_link(svc)
         Ok(_) => pass
         Err(e) => return Err(InitError.Link(e))
-    svc.nic.tx_kick()
+    svc.nic.kick()
     Ok(())
 
 fn log_queue(idx: u32, num: u16, max: u16)
@@ -415,8 +426,8 @@ struct FirstRx
     len: u32
     iova: u64
 
-# What netd's loop asks of its Nic beyond trait Nic. A Nic that keeps no
-# record of its first frame answers None: VirtioNic keeps one, E1000eNic
+# What netd's loop asks of its NIC beyond Queue and NicControl. A NIC that
+# keeps no record of its first frame answers None: VirtioNic keeps one, E1000eNic
 # does not (its ring's first slot is rewritten by the refill).
 trait FirstDma
     fn first_dma(self: @Self) -> Option<FirstRx>
@@ -453,7 +464,7 @@ impl<R: Regs> LinkLog for E1000eNic<R>
                     print("[e1000e] link up, {mbps} Mb/s half duplex\n")
             None => print("[e1000e] link down\n")
 
-fn log_first_dma<N: Nic + FirstDma + LinkLog>(svc: @NetSvc<N>)
+fn log_first_dma<N: Queue + NicControl + FirstDma + LinkLog>(svc: @NetSvc<N, NetdClock, ShmWake>)
     if g_dma_logged
         return
     let first: FirstRx = match svc.nic.first_dma()
@@ -469,7 +480,9 @@ fn log_first_dma<N: Nic + FirstDma + LinkLog>(svc: @NetSvc<N>)
 
 # A config interrupt may mean the link changed: publish the new state.
 # Some(info) when it changed and the kernel took it.
-fn link_changed<N: Nic + LinkLog>(svc: @&NetSvc<N>) -> Option<NetInfo>
+fn link_changed<N: Queue + NicControl + LinkLog>(
+    svc: @&NetSvc<N, NetdClock, ShmWake>
+) -> Option<NetInfo>
     if (svc.nic.link().link_up != 0) == g_link_up
         return None
     svc.nic.log_link()
@@ -560,7 +573,9 @@ fn seat_notes(pass: SeatPass) -> [WaitEvent]
 
 # One pass and, unless the RX ring is full, one wait, which posts the
 # pass's notifies. Returns when the address page has come.
-fn seat_loop<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>) -> Result<(), Errno>
+fn seat_loop<N: Queue + NicControl + FirstDma + LinkLog>(
+    svc: @&NetSvc<N, NetdClock, ShmWake>
+) -> Result<(), Errno>
     while g_addr == 0
         let pass: SeatPass = seat_pump<N>(@&g_seat, @&svc.nic)
         if pass.closed.is_some()
@@ -603,7 +618,7 @@ fn seat_loop<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>) -> Result<(), Errno>
 # the seat is netd's. Then the seat's drain, its CapRevoke, and DHCP.
 # False when the kernel refused the ready publish: netd drops the page and
 # stays the seat's driver.
-fn take_over<N: Nic>(svc: @&NetSvc<N>, seed: u32) -> bool
+fn take_over<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>, seed: u32) -> bool
     g_tsc_per_ms = g_service.tsc_hz / 1000
     svc.init(g_addr_va, seed)
     svc.set_ipv6(true)
@@ -622,13 +637,13 @@ fn take_over<N: Nic>(svc: @&NetSvc<N>, seed: u32) -> bool
     # read them there, not from the copy.
     if g_seat.attached
         let at: *ServiceBoot = service_boot_at(g_addr_va)
-        let drain: SeatDrain = seat_hand_over<N>(@&g_seat, svc, at.seat_rx_read, now_ms())
+        let drain: SeatDrain = seat_hand_over(@&g_seat, svc, at.seat_rx_read)
         cap_revoke(g_seat.handle)
         let tx: u32 = drain.tx_sent
         let rx: u32 = drain.rx_frames
         print("[netd] seat taken: {tx} TX and {rx} RX frames from the kernel\n")
-    svc.set_link(link, now_ms())
-    svc.nic.tx_kick()
+    svc.set_link(link)
+    svc.nic.kick()
     for i in 0..g_early_count
         attach(svc, g_early[i].handle, g_early[i].pid)
     g_early_count = 0
@@ -645,7 +660,7 @@ fn register_sysfs() -> Result<(), Errno>
 
 # An ATTACH record's exchange for process `pid` (the record's grant word):
 # map it and serve it, or drop it.
-fn attach<N: Nic>(svc: @&NetSvc<N>, h: u64, pid: u32)
+fn attach<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>, h: u64, pid: u32)
     match shm_map(h)
         Ok(va) =>
             if not svc.attach(h, va, pid)
@@ -655,16 +670,16 @@ fn attach<N: Nic>(svc: @&NetSvc<N>, h: u64, pid: u32)
 # One forwarded /sys/net request (EVENT_SYS): map the request
 # page the kernel queued, answer it, and leave the handle for the kernel to
 # revoke once it has copied the reply out of its own mapping.
-fn serve_sys<N: Nic>(svc: @&NetSvc<N>, h: u64)
+fn serve_sys<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>, h: u64)
     match shm_map(h)
-        Ok(va) => svc.sys_serve(va, now_ms())
+        Ok(va) => svc.sys_serve(va)
         Err(_) => pass
 
 # "[netd] configured a.b.c.d" when the bound address changes, once each.
 # 0 for none: 0.0.0.0 is never a lease's address.
 var g_logged: u32 = 0
 
-fn log_address<N: Nic>(svc: @NetSvc<N>)
+fn log_address<N: Queue + NicControl>(svc: @NetSvc<N, NetdClock, ShmWake>)
     let now: u32 = svc.address().unwrap_or(0)
     if now == g_logged
         return
@@ -680,7 +695,7 @@ fn log_address<N: Nic>(svc: @NetSvc<N>)
 # The pass's app notifies as DrvNotifyWait's list. One per attachment, so
 # at most APP_ATTACH_CAP; past WAIT_NOTIFY_CAP (never, while that is the
 # larger) one is posted at once.
-fn app_notes<N: Nic>(svc: @&NetSvc<N>) -> [WaitEvent]
+fn app_notes<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>) -> [WaitEvent]
     let notes: [WaitEvent] = @g_notes
     var n: i64 = 0
     while true
@@ -698,7 +713,7 @@ fn app_notes<N: Nic>(svc: @&NetSvc<N>) -> [WaitEvent]
 # CapRevoke for each exchange it closed, and NetPublish when the address
 # record changed. The publish is fire-and-forget: none of this is on the
 # echo path, not even a wait for the BSP to take it.
-fn after_pass<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>)
+fn after_pass<N: Queue + NicControl + FirstDma + LinkLog>(svc: @&NetSvc<N, NetdClock, ShmWake>)
     log_first_dma(svc)
     while true
         match svc.take_revoke()
@@ -712,17 +727,20 @@ fn after_pass<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>)
 
 # A config interrupt may have changed the link: publish it, and on link up
 # send DHCP's discover now, not after the wait.
-fn follow_link<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>)
+fn follow_link<N: Queue + NicControl + FirstDma + LinkLog>(svc: @&NetSvc<N, NetdClock, ShmWake>)
     match link_changed(svc)
         Some(info) =>
-            svc.set_link(info, now_ms())
-            svc.nic.tx_kick()
+            svc.set_link(info)
+            svc.nic.kick()
         None => pass
 
 # One DrvNotifyWait over the live exchanges, at most `deadline` ms, posting
 # the notifies the passes owe; then the closes and ATTACH records it
 # brought. The wait's errno when it failed (Again excepted: netd yields).
-fn wait_and_take<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>, deadline: u64) -> Result<(), Errno>
+fn wait_and_take<N: Queue + NicControl + FirstDma + LinkLog>(
+    svc: @&NetSvc<N, NetdClock, ShmWake>,
+    deadline: u64
+) -> Result<(), Errno>
     let sources: [WaitSource] = @g_sources
     let apps = svc.app_sources(sources)
     match wait_once(apps, deadline, app_notes(svc))
@@ -748,14 +766,14 @@ fn wait_and_take<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>, deadline: u64) -
 # One full pass, the interrupt re-armed at its end, then the wait until a
 # frame, a request or a timer: netd's whole loop on the BSP, and its park
 # on an AP once a poll found nothing for a whole idle window.
-fn park<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>) -> Result<(), Errno>
-    let now = now_ms()
-    clock_now(svc, now)
-    svc.service(now)
+fn park<N: Queue + NicControl + FirstDma + LinkLog>(
+    svc: @&NetSvc<N, NetdClock, ShmWake>
+) -> Result<(), Errno>
+    svc.service()
     clock_apply(svc)
     after_pass(svc)
     follow_link(svc)
-    wait_and_take(svc, svc.deadline(now))
+    wait_and_take(svc, svc.deadline())
 
 # Poll passes back to back, the interrupt masked, until the poll policy
 # (system/src/netpoll.ritz) says park: no syscall while a pass finds an
@@ -763,11 +781,12 @@ fn park<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>) -> Result<(), Errno>
 # pass posted to, and one zero-deadline wait every POLL_CHECK_US for what
 # only a wait delivers (an ATTACH, a close, a link change). Ok when a park
 # is due; a check's failed wait is its errno.
-fn poll<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>, poller: @&Poller) -> Result<(), Errno>
+fn poll<N: Queue + NicControl + FirstDma + LinkLog>(
+    svc: @&NetSvc<N, NetdClock, ShmWake>,
+    poller: @&Poller
+) -> Result<(), Errno>
     while true
-        let now = now_ms()
-        clock_now(svc, now)
-        let worked: bool = svc.poll(now)
+        let worked: bool = svc.poll()
         clock_apply(svc)
         after_pass(svc)
         match poller.after(rdtsc(), worked)
@@ -801,12 +820,15 @@ fn log_placement()
 
 # One round of the loop: the poll passes when netd polls (it is on an AP),
 # then the park.
-fn run_once<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>, poller: @&Poller) -> Result<(), Errno>
+fn run_once<N: Queue + NicControl + FirstDma + LinkLog>(
+    svc: @&NetSvc<N, NetdClock, ShmWake>,
+    poller: @&Poller
+) -> Result<(), Errno>
     if poller.polls()
         poll(svc, poller)?
     park(svc)
 
-fn serve<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>) -> i32
+fn serve<N: Queue + NicControl + FirstDma + LinkLog>(svc: @&NetSvc<N, NetdClock, ShmWake>) -> i32
     # netd owns /sys/net: the kernel forwards reads under it here.
     match register_sysfs()
         Ok(_) => print("[netd] /sys/net registered\n")
@@ -815,8 +837,6 @@ fn serve<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>) -> i32
     # The server a lease's DHCP option 42 does not override.
     svc.set_ntp_server(Some(SNTP_CONFIGURED_SERVER))
     var poller: Poller = Poller.new(poll_ticks(g_boot.poll_us, hz), poll_ticks(POLL_CHECK_US, hz))
-    # A receive burst wakes the app from inside the pass, not only after it.
-    g_app_ping = post_bits
     log_placement()
     while true
         match run_once(svc, @&poller)
@@ -827,7 +847,7 @@ fn serve<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>) -> i32
 
 # Steps 4-6 on the NIC brought up in `svc`: the kernel seat's driver until
 # the handoff, then the service.
-fn run<N: Nic + FirstDma + LinkLog>(svc: @&NetSvc<N>) -> i32
+fn run<N: Queue + NicControl + FirstDma + LinkLog>(svc: @&NetSvc<N, NetdClock, ShmWake>) -> i32
     # The ports must be unpredictable or the service must not start: a CPU
     # without RDSEED/RDRAND fails here, naming the syscall that refused.
     let seed: u32 = match random_seed()

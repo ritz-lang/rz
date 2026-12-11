@@ -18,6 +18,9 @@
 # The guest's NIC talks to tools/lossy_proxy.py, which passes every frame
 # to the fixture and back; only the bulk port's TCP frames meet faults.
 #
+# First, without booting: tools/check_hot_path.py finds no indirect call on
+# netd's packet path.
+#
 # Checks per NIC:
 #   echo     1 MiB written and read back, byte for byte
 #   http     a 200 GET of the fixture; the guest's hex body sha256s to the
@@ -93,6 +96,10 @@ LOADER_EFI="$HARLAND_DIR/build/debug/BOOTX64.EFI"
 for f in "$KERNEL_ELF" "$LOADER_EFI"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
+
+# netd's packet path makes no indirect call (docs/NETWORK_FASTPATH.md
+# section 2): its IR, followed from every NetSvc pass.
+python3 "$HARLAND_DIR/tools/check_hot_path.py" || { echo "FAIL: netd's packet path reaches an indirect call, or its IR did not build"; exit 1; }
 
 WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$WORK"/*.out "$WORK"/body-* "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT

@@ -10,9 +10,9 @@
 import driver_abi.frame_ring { FrameDesc, FRAME_RING_CAP, FRAME_RX_ARENA_OFF, FRAME_REGION_SIZE }
 import driver_abi.link { NetInfo }
 import driver_abi.spsc { SpscProducer, SpscConsumer, Publish, Take, FrameBytes, spsc_rx_ring, spsc_tx_ring }
-import nic.nic { Nic, RxFrame, TxFrame }
+import nic.nic { Queue, RxFrame, TxFrame }
 import nic.loopback { LoopNic }
-import system.netsvc { NetSvc }
+import test.support.svc { TestSvc, CountWake, at, host_reset }
 import system.seat { FrameSeat, SeatPass, SeatDrain, seat_pump, seat_hand_over }
 
 const FRAME_HANDLE: u64 = 7
@@ -20,7 +20,7 @@ const FRAME_HANDLE: u64 = 7
 var g_region: [FRAME_REGION_SIZE / 8]u64
 var g_page: [512]u64
 var g_seat: FrameSeat
-var g_svc: NetSvc<LoopNic>
+var g_svc: TestSvc
 var g_got: FrameBytes
 
 fn info() -> NetInfo
@@ -186,6 +186,7 @@ fn test_a_detached_seat_releases_what_it_receives() -> i32
 [[test]]
 fn test_the_handoff_sends_the_kernels_tx_and_reads_what_it_left() -> i32
     let seat = fresh(4)
+    host_reset(@&g_svc)
     g_svc.init(@g_page as u64, 0x1234)
     g_svc.ready(info())
     var k_rx: SpscConsumer = kernel_rx()
@@ -200,7 +201,7 @@ fn test_the_handoff_sends_the_kernels_tx_and_reads_what_it_left() -> i32
     let r: [60]u8 = frame_of(60, 0x77)
     k_tx.publish(@r)
     let rx_before = g_svc.counters.rx_frames
-    let d: SeatDrain = seat_hand_over<LoopNic>(seat, @&g_svc, k_rx.read, 0)
+    let d: SeatDrain = seat_hand_over(seat, @&g_svc, k_rx.read)
     assert d.tx_sent == 1 and d.rx_frames == 1 and d.rejects == 0
     assert g_svc.counters.rx_frames == rx_before + 1
     assert not seat.attached
@@ -215,6 +216,7 @@ fn test_the_handoff_sends_the_kernels_tx_and_reads_what_it_left() -> i32
 [[test]]
 fn test_the_handoff_reads_the_frame_a_full_ring_held() -> i32
     let seat = fresh(4)
+    host_reset(@&g_svc)
     g_svc.init(@g_page as u64, 0x1234)
     g_svc.ready(info())
     let a: [60]u8 = frame_of(20, 1)
@@ -228,13 +230,41 @@ fn test_the_handoff_reads_the_frame_a_full_ring_held() -> i32
     for i in 0..FRAME_RING_CAP
         assert takes(@&k_rx, 20)
     let rx_before = g_svc.counters.rx_frames
-    let d: SeatDrain = seat_hand_over<LoopNic>(seat, @&g_svc, k_rx.read, 0)
+    let d: SeatDrain = seat_hand_over(seat, @&g_svc, k_rx.read)
     assert d.rx_frames == 1 and nic().rx_out() == 0 and nic().released == 1
     # Through the stack, not only released.
     assert g_svc.counters.rx_frames == rx_before + 1
     # The stack's doorbell reposts the buffer it released.
     g_svc.flush_doorbell()
     assert nic().rx_unposted() == 0
+    0
+
+# A ring with room for one fills in the middle of a burst: the first frame
+# is published and released, the rest stay held on the NIC, and the
+# handoff takes every held frame through the stack.
+[[test]]
+fn test_a_ring_full_mid_burst_holds_the_rest_for_the_handoff() -> i32
+    let seat = fresh(4)
+    host_reset(@&g_svc)
+    g_svc.init(@g_page as u64, 0x1234)
+    g_svc.ready(info())
+    let a: [60]u8 = frame_of(20, 1)
+    for i in 0..FRAME_RING_CAP - 1
+        seat.rx.publish(head(@a, 20))
+    for i in 0..3
+        nic().inject(head(@a, 20))
+    let p: SeatPass = seat_pump<LoopNic>(seat, nic())
+    assert p.full and p.published == 1
+    assert nic().rx_bursts == 1 and nic().released == 1
+    assert seat.held_rx().len == 2 and nic().rx_out() == 2
+    var k_rx: SpscConsumer = kernel_rx()
+    for i in 0..FRAME_RING_CAP
+        assert takes(@&k_rx, 20)
+    let rx_before = g_svc.counters.rx_frames
+    let d: SeatDrain = seat_hand_over(seat, @&g_svc, k_rx.read)
+    assert d.rx_frames == 2 and nic().rx_out() == 0 and nic().released == 3
+    assert g_svc.counters.rx_frames == rx_before + 2, "both through the stack"
+    assert seat.held_rx().len == 0
     0
 
 # A device buffer a rejected TX slot left on the seat goes to the stack at
@@ -244,6 +274,7 @@ fn test_the_handoff_reads_the_frame_a_full_ring_held() -> i32
 [[test]]
 fn test_the_handoff_gives_the_held_tx_buffer_to_the_stack() -> i32
     let seat = fresh(1)
+    host_reset(@&g_svc)
     g_svc.init(@g_page as u64, 0x1234)
     g_svc.ready(info())
     var k_tx: SpscProducer = kernel_tx()
@@ -254,13 +285,32 @@ fn test_the_handoff_gives_the_held_tx_buffer_to_the_stack() -> i32
     assert p.rejected == 1 and p.sent == 0
     assert seat.held_tx.is_some() and nic().tx_held() == 1
     var k_rx: SpscConsumer = kernel_rx()
-    let d: SeatDrain = seat_hand_over<LoopNic>(seat, @&g_svc, k_rx.read, 0)
+    let d: SeatDrain = seat_hand_over(seat, @&g_svc, k_rx.read)
     assert d.tx_sent == 0 and d.rejects == 0
     # The stack holds it now: not sent, not given back.
     assert seat.held_tx.is_none() and nic().tx_held() == 1 and nic().refused == 0
     let frames = g_svc.counters.tx_frames
     let copies = g_svc.counters.tx_copies
-    g_svc.set_link(info(), 1)
+    at(@&g_svc, 1).set_link(info())
     assert g_svc.counters.tx_frames == frames + 1 and g_svc.counters.tx_copies == copies
     assert nic().wire_count() == 1 and nic().refused == 0
+    0
+
+# A second TX buffer adopted while the stack holds one goes back to the
+# NIC unsent, and is not counted as a refused frame.
+[[test]]
+fn test_a_second_adopted_tx_buffer_goes_back_uncounted() -> i32
+    fresh(2)
+    host_reset(@&g_svc)
+    g_svc.init(@g_page as u64, 0x1234)
+    g_svc.ready(info())
+    let before: u32 = nic().tx_held()
+    match nic().tx_buffer()
+        Some(t) => g_svc.adopt_tx(t)
+        None => return 1
+    match nic().tx_buffer()
+        Some(t) => g_svc.adopt_tx(t)
+        None => return 2
+    assert nic().tx_held() == before + 1, "the stack keeps one"
+    assert nic().refused == 0 and nic().wire_count() == 0
     0
