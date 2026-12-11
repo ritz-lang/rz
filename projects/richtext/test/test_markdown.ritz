@@ -1,0 +1,383 @@
+# test/test_markdown.ritz - documents loaded from and saved as Markdown: the
+# subset's blocks and inline styles, unknown Markdown kept as text, the
+# hand-written fixtures, and load(save(d)) == d for random documents.
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.rand { Rng, Xoshiro256StarStar }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import richtext.block { Block, BlockKind }
+import richtext.document { Document }
+import richtext.markdown { MarkdownError, load_markdown, save_markdown }
+import richtext.style { Style, StyleSet }
+
+import test.support.markup { doc_outline }
+
+const SEEDS: u64 = 200
+const MAX_BLOCKS: i64 = 6
+const MAX_PIECES: i64 = 6
+
+# Text that is plain, multi-byte, or means something to Markdown somewhere.
+const PIECES: [31]StrView = [
+    "a", "word", " ", "  ", "\t", "\r", "é", "日本", "😀",
+    "*", "**", "***", "_", "`", "``", "\\", "<u>", "</u>", "<br>", "<",
+    "&", "&#32;", "&amp;", "#", "## ", "- ", "-", "1. ", "12.", "+ ", "[x](y)"
+]
+const STYLES: [4]Style = [Style.Bold, Style.Italic, Style.Underline, Style.Code]
+const KINDS: [6]BlockKind = [
+    BlockKind.Paragraph,
+    BlockKind.Heading1,
+    BlockKind.Heading2,
+    BlockKind.Heading3,
+    BlockKind.BulletItem,
+    BlockKind.NumberedItem
+]
+
+# The document `text` loads as; fails the calling test when it is refused.
+[[test_helper]]
+fn loaded(text: StrView) -> Document
+    match load_markdown(text)
+        Ok(doc) => doc
+        Err(_) =>
+            assert false, "the text loads"
+            Document.new()
+
+# The outline of the document `text` loads as.
+[[test_helper]]
+fn outline_of(text: StrView) -> String
+    let doc = loaded(text)
+    doc_outline(@doc)
+
+[[test_helper]]
+fn assert_loads_as(text: StrView, want: StrView)
+    let got = outline_of(text)
+    assert got.as_view().eq(want), "the document's outline"
+
+# The outline of the file at `path`, relative to the package.
+[[test_helper]]
+fn fixture_outline(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => outline_of(text.as_view())
+        Err(_) =>
+            assert false, "the fixture is readable"
+            outline_of("")
+
+# `lines`, a `\n` between each.
+fn joined(lines: [StrView]) -> String
+    var out = string_new()
+    for i in 0..lines.len
+        if i > 0
+            out.push('\n')
+        out.push_str(lines[i])
+    out
+
+fn block_of(kind: BlockKind, text: StrView, styles: StyleSet) -> Block
+    var b = Block.new(kind)
+    b.push_text(text, styles)
+    b
+
+fn doc_of(blocks: Vec<Block>) -> Document
+    Document.from_blocks(blocks)
+
+fn plain() -> StyleSet
+    StyleSet.none()
+
+[[test_helper]]
+fn assert_saves_as(doc: @Document, want: StrView)
+    let got = save_markdown(doc)
+    assert got.as_view().eq(want), "the saved Markdown"
+
+# ---- blocks -------------------------------------------------------------
+
+[[test]]
+fn test_load_reads_each_block_kind() -> i32
+    assert_loads_as("# One\n\n## Two\n\n### Three\n\n- item\n\n1. first\n\nText\n",
+                    "H1|One\nH2|Two\nH3|Three\nB|item\nN|first\nP|Text")
+    0
+
+[[test]]
+fn test_load_joins_wrapped_lines_with_a_space() -> i32
+    assert_loads_as("one\n  two\nthree\n\n- item\n  goes on\n", "P|one two three\nB|item goes on")
+    0
+
+[[test]]
+fn test_load_starts_a_block_at_each_marker_without_a_blank_line() -> i32
+    assert_loads_as("text\n# Head\nmore\n- a\n- b\n1. c\n2. d\n",
+                    "P|text\nH1|Head\nP|more\nB|a\nB|b\nN|c\nN|d")
+    0
+
+[[test]]
+fn test_load_reads_empty_blocks() -> i32
+    assert_loads_as("#\n\n-\n\n1.\n\n<br>\n", "H1|\nB|\nN|\nP|")
+    0
+
+[[test]]
+fn test_load_of_nothing_is_one_empty_paragraph() -> i32
+    let empty = loaded("")
+    assert empty.eq(@Document.new()), "empty text"
+    let blank = loaded("\n  \n\n")
+    assert blank.eq(@Document.new()), "blank lines only"
+    0
+
+[[test]]
+fn test_load_reads_crlf_line_ends_as_lf() -> i32
+    assert_loads_as("# A\r\n\r\nb **c**\r\n", "H1|A\nP|b [B:c]")
+    0
+
+[[test]]
+fn test_load_refuses_malformed_utf8() -> i32
+    var bytes: [5]u8 = ['o', 'k', 0xC3, '(', '\n']
+    let text = strview_from_bytes(@bytes)
+    match load_markdown(text)
+        Ok(_) =>
+            assert false, "malformed text is refused"
+        Err(e) =>
+            match e
+                MalformedText(at) =>
+                    assert at == 2, "the offset of the bad byte"
+    0
+
+# ---- inline styles ------------------------------------------------------
+
+[[test]]
+fn test_load_reads_each_inline_style() -> i32
+    assert_loads_as("**b** *i* <u>u</u> `c` ***bi***", "P|[B:b] [I:i] [U:u] [C:c] [BI:bi]")
+    0
+
+[[test]]
+fn test_load_lets_styles_overlap() -> i32
+    assert_loads_as("*a **b* c**", "P|[I:a ][BI:b][B: c]")
+    0
+
+[[test]]
+fn test_load_opens_emphasis_only_before_text_and_closes_it_only_after() -> i32
+    assert_loads_as("*a * b*", "P|[I:a * b]")
+    assert_loads_as("**a **b**", "P|**a [B:b]")
+    0
+
+[[test]]
+fn test_load_matches_styles_across_wrapped_lines() -> i32
+    assert_loads_as("**one\ntwo**", "P|[B:one two]")
+    0
+
+[[test]]
+fn test_load_takes_code_spans_as_written() -> i32
+    assert_loads_as("`a *b* \\* <u>`", "P|[C:a *b* \\* <u>]")
+    assert_loads_as("``a`b`` and `` `x` ``", "P|[C:a`b] and [C:`x`]")
+    0
+
+[[test]]
+fn test_load_reads_escapes_and_character_references() -> i32
+    assert_loads_as("\\*x\\* \\\\ \\q", "P|*x* \\ \\q")
+    assert_loads_as("&#233;&#x1F600;&#X41;", "P|é😀A")
+    0
+
+[[test]]
+fn test_load_keeps_unknown_markdown_as_text() -> i32
+    assert_loads_as("#### four", "P|#### four")
+    assert_loads_as("* not a list", "P|* not a list")
+    assert_loads_as("[a](b) _c_ __d__ <b>e</b> &amp;", "P|[a](b) _c_ __d__ <b>e</b> &amp;")
+    assert_loads_as("&#0; &#10; &#xD800; &#12345678; &#;", "P|&#0; &#10; &#xD800; &#12345678; &#;")
+    0
+
+[[test]]
+fn test_load_keeps_unmatched_delimiters_as_text() -> i32
+    assert_loads_as("**open and *open", "P|**open and *open")
+    assert_loads_as("2 * 3 * 4", "P|2 * 3 * 4")
+    assert_loads_as("a </u> b <u> c", "P|a </u> b <u> c")
+    assert_loads_as("`open and ``x", "P|`open and ``x")
+    assert_loads_as("****", "P|****")
+    0
+
+# ---- fixtures -----------------------------------------------------------
+
+[[test]]
+fn test_fixture_notes_loads_its_structure() -> i32
+    let got = fixture_outline("test/fixtures/notes.md")
+    let want_lines: [12]StrView = [
+        "H1|Shopping",
+        "P|Things to buy this week, before the weekend.",
+        "H2|Fruit",
+        "B|apples",
+        "B|pears that are ripe",
+        "B|",
+        "N|first",
+        "N|second",
+        "N|tenth",
+        "H3|Done",
+        "P|Plain paragraph after extra blank lines.",
+        "P|"
+    ]
+    let want = joined(@want_lines)
+    assert got.as_view().eq(want.as_view()), "notes.md"
+    0
+
+[[test]]
+fn test_fixture_inline_loads_its_styles() -> i32
+    let got = fixture_outline("test/fixtures/inline.md")
+    let want_lines: [5]StrView = [
+        "P|Some [B:bold], some [I:italic], some [BI:both] and [U:underlined] words.",
+        "P|Code: [C:let x = a * b * c] and [C:a `tick` inside].",
+        "P|[B:Bold with ][BI:italic][B: inside] and [I:overlap ][BI:here][B: too].",
+        "P|Escaped *stars* and `ticks` and a lone \\ backslash.",
+        "P|Café 😀 a b"
+    ]
+    let want = joined(@want_lines)
+    assert got.as_view().eq(want.as_view()), "inline.md"
+    0
+
+[[test]]
+fn test_fixture_unknown_keeps_every_character() -> i32
+    let got = fixture_outline("test/fixtures/unknown.md")
+    let want_lines: [11]StrView = [
+        "P|#### Four hashes is not a heading",
+        "P|#hashtag and -dash",
+        "P|* star bullet",
+        "P|+ plus bullet",
+        "P|> a quote",
+        "P|A [link](http://x.y) and an ![image](i.png).",
+        "P|__under__ and _single_ and ~~strike~~.",
+        "P|<b>html</b> and &amp; and &#0; and &#xD800; and &#99999999; and &#10;.",
+        "P|**unclosed bold and *unclosed italic",
+        "P|2 * 3 * 4 and a lone </u> and `unclosed code",
+        "P|1) paren list and \\q"
+    ]
+    let want = joined(@want_lines)
+    assert got.as_view().eq(want.as_view()), "unknown.md"
+    0
+
+# ---- save ---------------------------------------------------------------
+
+[[test]]
+fn test_save_writes_blocks_a_blank_line_apart_and_lists_together() -> i32
+    var blocks = vec_new<Block>()
+    blocks.push(block_of(BlockKind.Heading2, "Title", plain()))
+    blocks.push(block_of(BlockKind.Paragraph, "Text", plain()))
+    blocks.push(block_of(BlockKind.BulletItem, "a", plain()))
+    blocks.push(block_of(BlockKind.BulletItem, "b", plain()))
+    blocks.push(block_of(BlockKind.NumberedItem, "c", plain()))
+    blocks.push(block_of(BlockKind.NumberedItem, "d", plain()))
+    blocks.push(block_of(BlockKind.Paragraph, "", plain()))
+    blocks.push(block_of(BlockKind.NumberedItem, "e", plain()))
+    let doc = doc_of(blocks)
+    assert_saves_as(@doc, "## Title\n\nText\n\n- a\n- b\n\n1. c\n2. d\n\n<br>\n\n1. e\n")
+    0
+
+[[test]]
+fn test_save_writes_empty_blocks() -> i32
+    assert_saves_as(@Document.new(), "<br>\n")
+    var blocks = vec_new<Block>()
+    blocks.push(block_of(BlockKind.Heading1, "", plain()))
+    blocks.push(block_of(BlockKind.BulletItem, "", plain()))
+    let doc = doc_of(blocks)
+    assert_saves_as(@doc, "#\n\n-\n")
+    0
+
+[[test]]
+fn test_save_writes_styles_as_delimiters() -> i32
+    var b = Block.new(BlockKind.Paragraph)
+    b.push_text("a", plain())
+    b.push_text("b", plain().with(Style.Bold))
+    b.push_text("c", plain().with(Style.Bold).with(Style.Italic))
+    b.push_text("d", plain().with(Style.Italic))
+    b.push_text("e", plain().with(Style.Underline))
+    b.push_text("f", plain().with(Style.Code).with(Style.Bold))
+    var blocks = vec_new<Block>()
+    blocks.push(b)
+    let doc = doc_of(blocks)
+    assert_saves_as(@doc, "a**b*c**d*<u>e</u>**`f`**\n")
+    0
+
+[[test]]
+fn test_save_escapes_what_would_be_markup() -> i32
+    var blocks = vec_new<Block>()
+    blocks.push(block_of(BlockKind.Paragraph, "# not *a* `head` <u> \\ _x_ [l] &#1; & #", plain()))
+    blocks.push(block_of(BlockKind.Paragraph, "- no", plain()))
+    blocks.push(block_of(BlockKind.Paragraph, "12. no", plain()))
+    blocks.push(block_of(BlockKind.Paragraph, "> + no", plain()))
+    let doc = doc_of(blocks)
+    let want_lines: [7]StrView = [
+        "\\# not \\*a\\* \\`head\\` \\<u> \\\\ \\_x\\_ \\[l] \\&#1; & #",
+        "",
+        "\\- no",
+        "",
+        "12\\. no",
+        "",
+        "\\> + no\n"
+    ]
+    let want = joined(@want_lines)
+    assert_saves_as(@doc, want.as_view())
+    0
+
+[[test]]
+fn test_save_encodes_whitespace_that_load_would_trim() -> i32
+    var blocks = vec_new<Block>()
+    blocks.push(block_of(BlockKind.Paragraph, " a\t", plain()))
+    blocks.push(block_of(BlockKind.Paragraph, "  ", plain()))
+    blocks.push(block_of(BlockKind.Paragraph, "x\ry", plain()))
+    let doc = doc_of(blocks)
+    assert_saves_as(@doc, "&#32;a&#9;\n\n&#32;&#32;\n\nx&#13;y\n")
+    0
+
+[[test]]
+fn test_save_encodes_whitespace_beside_emphasis() -> i32
+    var b = Block.new(BlockKind.Paragraph)
+    b.push_text("a", plain())
+    b.push_text(" b ", plain().with(Style.Italic))
+    b.push_text("c", plain())
+    var blocks = vec_new<Block>()
+    blocks.push(b)
+    let doc = doc_of(blocks)
+    assert_saves_as(@doc, "a*&#32;b&#32;*c\n")
+    0
+
+[[test]]
+fn test_save_fences_code_longer_than_its_backticks() -> i32
+    var blocks = vec_new<Block>()
+    blocks.push(block_of(BlockKind.Paragraph, "a`b", plain().with(Style.Code)))
+    blocks.push(block_of(BlockKind.Paragraph, "`x``", plain().with(Style.Code)))
+    blocks.push(block_of(BlockKind.Paragraph, " y ", plain().with(Style.Code)))
+    blocks.push(block_of(BlockKind.Paragraph, "  ", plain().with(Style.Code)))
+    let doc = doc_of(blocks)
+    assert_saves_as(@doc, "``a`b``\n\n``` `x`` ```\n\n`  y  `\n\n`  `\n")
+    0
+
+# ---- round trip ---------------------------------------------------------
+
+fn pick(rng: @&Xoshiro256StarStar, n: i64) -> i64
+    rng.range(0, n as u64) as i64
+
+fn random_styles(rng: @&Xoshiro256StarStar) -> StyleSet
+    var styles = StyleSet.none()
+    for style in STYLES
+        if pick(rng, 3) == 0
+            styles = styles.with(style)
+    styles
+
+fn random_doc(rng: @&Xoshiro256StarStar) -> Document
+    var blocks = vec_new<Block>()
+    let count = 1 + pick(rng, MAX_BLOCKS)
+    for _ in 0..count
+        var b = Block.new(KINDS[pick(rng, KINDS.len)])
+        let pieces = pick(rng, MAX_PIECES + 1)
+        for _ in 0..pieces
+            b.push_text(PIECES[pick(rng, PIECES.len)], random_styles(rng))
+        blocks.push(b)
+    Document.from_blocks(blocks)
+
+[[test]]
+fn test_load_of_save_gives_back_random_documents() -> i32
+    for seed in 1..(SEEDS + 1)
+        var rng = Xoshiro256StarStar.new(seed)
+        let doc = random_doc(@&rng)
+        let saved = save_markdown(@doc)
+        let back = loaded(saved.as_view())
+        if not back.eq(@doc)
+            let want = doc_outline(@doc)
+            let got = doc_outline(@back)
+            eprint("seed {seed}\nsaved:\n{saved.as_view()}\n")
+            eprint("want:\n{want.as_view()}\ngot:\n{got.as_view()}\n")
+        assert back.eq(@doc), "load(save(d)) == d"
+    0

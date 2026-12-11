@@ -2,8 +2,9 @@
 
 The document model under the Ritz stack's rich-text editing: a document of
 blocks, each holding UTF-8 text and the inline styles over it, the edits a
-user makes to it, and undo and redo that restore it exactly. It has no
-views and no UI; those are built on it by Iris. It depends on ritzlib only.
+user makes to it, and undo and redo that restore it exactly. It loads and
+saves documents as Markdown. It has no views and no UI; those are built on
+it by Iris. It depends on ritzlib only.
 
 ## Using it
 
@@ -35,6 +36,7 @@ fn demo() -> Result<(), EditError>
 | `richtext.block` | `BlockKind` (paragraph, heading 1-3, bullet and numbered item; `continuation()`), `Block` (`as_view()`, `len()`, `kind`, `runs`, `is_boundary`) |
 | `richtext.document` | `Pos`, `TextRange`, `EditError`, `Fragment`, `Document` (`block(i)`, `check`, `prev_pos`/`next_pos`, `copy`, `insert`, `delete`, `to_text`, `eq`) |
 | `richtext.editor` | `Editor`: `insert_text`, `type_text`, `split_block`, `delete`, `toggle_style`, `set_kind`, `undo`, `redo` |
+| `richtext.markdown` | `load_markdown(text)` (a `Result<Document, MarkdownError>`), `save_markdown(doc)` (a `String`) |
 
 ## The model
 
@@ -68,8 +70,42 @@ Each block's text is a flat `String` edited in place
 edit, which is fine at paragraph sizes; a rope is for when a measurement
 says otherwise.
 
+## Markdown
+
+`richtext.markdown` loads and saves a document as a subset of Markdown, and
+`load_markdown(save_markdown(d))` equals `d` for every document.
+
+- **Blocks.** `# `, `## ` and `### ` start headings, `- ` a bullet item,
+  `1. ` (any number up to nine digits) a numbered item; any other line is a
+  paragraph. A blank line ends a block. A line that starts no block
+  continues the paragraph or item above it, joined by a space; a heading
+  is one line. `<br>` alone on a line is an empty paragraph. Saving puts a
+  blank line between blocks, except between items of one list, and numbers
+  each list from 1.
+- **Inline.** `**bold**`, `*italic*` (`***` is both), `<u>underline</u>`
+  and code spans: a run of backticks up to the next run as long, its
+  content taken as written, one space off each end when both ends have one.
+  A `*` opens only before text that is not whitespace and closes only after
+  it. Each style pairs its own delimiters, so styles may overlap.
+- **Escapes.** `\` before ASCII punctuation is that character. `&#N;` and
+  `&#xH;` are the character they name, except NUL and line feed. Saving
+  escapes the characters that would read as markup and writes as
+  references the whitespace loading would trim or that sits beside a `*`,
+  and every carriage return outside code.
+- **Unknown Markdown is text.** `####`, `* ` and `+ ` lists, quotes,
+  links, `_` emphasis, other HTML and named entities, and any delimiter
+  without a partner load as the characters they are; nothing is dropped.
+  Text that is not UTF-8 is refused (`MalformedText`, with its offset).
+
+`fuzz/markdown.ritz` checks, for any bytes, that loading does not crash and
+that what it loads is well formed and saves and loads back to itself:
+`./rz fuzz richtext markdown`.
+
 ## Tests
 
 `./rz test richtext`. `test/test_editor.ritz` includes a property test:
 seeded random sequences of every edit, over multi-byte text, then undo-all
 must give back the original document and redo-all the result.
+`test/test_markdown.ritz` loads the hand-written files in `test/fixtures/`
+and saves and loads seeded random documents built from text that means
+something to Markdown.

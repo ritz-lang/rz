@@ -1,0 +1,550 @@
+# markdown: a document loaded from, and saved as, a subset of Markdown.
+#
+# Blocks are `# `, `## ` and `### ` headings, `- ` bullet items, `1. `
+# numbered items and paragraphs, one blank line apart (list items of one
+# kind are not); `<br>` alone on a line is an empty paragraph, and a line
+# that starts no block continues the paragraph or item above it. Inline,
+# `**bold**`, `*italic*`, `<u>underline</u>` and `` `code` `` spans, `\`
+# before ASCII punctuation and `&#N;` / `&#xH;` character references.
+# Anything else, and any delimiter without a partner, is kept as the text it
+# is. Saving writes what loading reads back exactly: load(save(d)) == d.
+import ritzlib.ascii { ascii_digit_value, ascii_is_blank, ascii_is_digit, ascii_is_punct,
+                       ascii_is_space }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.utf8 { utf8_encode_cp }
+
+import richtext.block { Block, BlockKind }
+import richtext.document { Document, first_malformed_byte }
+import richtext.style { Style, StyleSet }
+
+const EMPTY_PARAGRAPH: StrView = "<br>"
+const UNDERLINE_OPEN: StrView = "<u>"
+const UNDERLINE_CLOSE: StrView = "</u>"
+
+const MAX_HEADING_LEVEL: i64 = 3
+const MAX_ITEM_DIGITS: i64 = 9          # CommonMark's limit on a list number
+const MAX_DECIMAL_REF_DIGITS: i64 = 7
+const MAX_HEX_REF_DIGITS: i64 = 6
+const DECIMAL_RADIX: i64 = 10
+const HEX_RADIX: i64 = 16
+const MAX_EMPHASIS_RUN: i64 = 3         # `***`: bold and italic at once
+
+# A reference to one of these is kept as text: a block holds no NUL and no
+# line break.
+const NUL_CP: u32 = 0
+const LINE_FEED_CP: u32 = 10
+const SURROGATE_FIRST: u32 = 0xD800
+const SURROGATE_LAST: u32 = 0xDFFF
+const LAST_CODE_POINT: u32 = 0x10FFFF
+
+# Backtick runs at least this long are not remembered as closer-less.
+const CLOSER_MEMO_LEN: i64 = 64
+
+# Why a file does not load.
+pub enum MarkdownError
+    MalformedText(i64)          # the byte offset of the first bad byte
+
+# The document `text` holds. Every well-formed UTF-8 text loads: what the
+# subset does not know is kept as text. MalformedText when `text` is not
+# UTF-8. Text with no blocks loads as one empty paragraph.
+pub fn load_markdown(text: StrView) -> Result<Document, MarkdownError>
+    match first_malformed_byte(text)
+        Some(at) => return Err(MarkdownError.MalformedText(at))
+        None => pass
+    var reader = Reader.new()
+    var rest = text
+    while rest.len > 0
+        let nl = rest.find_byte('\n')
+        reader.read_line(rest.take(nl).trim())
+        rest = rest.skip(nl + 1)
+    reader.finish_block()
+    Ok(Document.from_blocks(reader.blocks))
+
+# `doc` as Markdown, each line ending in `\n`.
+pub fn save_markdown(doc: @Document) -> String
+    var out = string_new()
+    var number: i64 = 0
+    for i in 0..doc.block_count()
+        let b: @Block = @doc.blocks[i]
+        let in_list = i > 0 and continues_list(doc.blocks[i - 1].kind, b.kind)
+        if i > 0 and not in_list
+            out.push('\n')
+        number = if in_list then number + 1 else 1
+        write_block(@&out, b, number)
+        out.push('\n')
+    out
+
+# ---- loading: blocks ----------------------------------------------------
+
+# How a line starts a block: its kind, and the text after the marker.
+struct BlockStart
+    kind: BlockKind
+    body: StrView
+
+# The blocks read so far and the one still gathering lines.
+struct Reader
+    blocks: Vec<Block>
+    open: Option<BlockKind>     # the kind of the paragraph or item that may take the next line
+    text: String                # its lines, joined by spaces
+
+impl Reader
+    fn new() -> Reader
+        Reader { blocks: vec_new<Block>(), open: None, text: string_new() }
+
+    # Take one line, trimmed of the whitespace around it.
+    fn read_line(self: @&Reader, line: StrView)
+        if line.len == 0
+            self.finish_block()
+            return
+        if line.eq(EMPTY_PARAGRAPH)
+            self.finish_block()
+            self.blocks.push(Block.new(BlockKind.Paragraph))
+            return
+        match block_start(line)
+            Some(start) =>
+                self.finish_block()
+                self.open = Some(start.kind)
+                self.text.push_str(start.body)
+                if is_heading(start.kind)
+                    self.finish_block()
+            None =>
+                match self.open
+                    Some(_) => self.text.push(' ')
+                    None => self.open = Some(BlockKind.Paragraph)
+                self.text.push_str(line)
+
+    # Close the open block, if there is one, reading its inline markup.
+    fn finish_block(self: @&Reader)
+        match self.open
+            Some(kind) =>
+                self.blocks.push(inline_block(kind, self.text.as_view()))
+                self.text.clear()
+                self.open = None
+            None => pass
+
+fn is_heading(kind: BlockKind) -> bool
+    match kind
+        Heading1 | Heading2 | Heading3 => true
+        Paragraph | BulletItem | NumberedItem => false
+
+# The block `line` starts with its marker, or None for a line that has none.
+fn block_start(line: StrView) -> Option<BlockStart>
+    let hashes = leading_run(line, '#')
+    if hashes >= 1 and hashes <= MAX_HEADING_LEVEL and ends_marker(line, hashes)
+        return Some(BlockStart { kind: heading_kind(hashes), body: line.skip(hashes).trim_start() })
+    if line.get(0) == '-' and ends_marker(line, 1)
+        return Some(BlockStart { kind: BlockKind.BulletItem, body: line.skip(1).trim_start() })
+    let digits = leading_digits(line)
+    let is_number = digits >= 1 and digits <= MAX_ITEM_DIGITS
+    if is_number and digits < line.len and line.get(digits) == '.' and ends_marker(line, digits + 1)
+        let body = line.skip(digits + 1).trim_start()
+        return Some(BlockStart { kind: BlockKind.NumberedItem, body: body })
+    None
+
+# True when a marker `len` bytes long is all of `line` or is followed by a
+# space or tab.
+fn ends_marker(line: StrView, len: i64) -> bool
+    len == line.len or ascii_is_blank(line.get(len))
+
+fn heading_kind(level: i64) -> BlockKind
+    if level == 1
+        return BlockKind.Heading1
+    if level == 2
+        return BlockKind.Heading2
+    BlockKind.Heading3
+
+# How many times `b` repeats at the start of `text`.
+fn leading_run(text: StrView, b: u8) -> i64
+    var n: i64 = 0
+    while n < text.len and text.get(n) == b
+        n += 1
+    n
+
+fn leading_digits(text: StrView) -> i64
+    var n: i64 = 0
+    while n < text.len and ascii_is_digit(text.get(n))
+        n += 1
+    n
+
+# ---- loading: inline markup ---------------------------------------------
+
+# Whether a delimiter turned out to start a style, end one, or neither.
+enum Role
+    Unpaired
+    Opens
+    Closes
+
+# Which way a delimiter may pair, from the text beside it.
+struct Flank
+    can_open: bool
+    can_close: bool
+
+# A delimiter that may turn a style on or off.
+struct Mark
+    style: Style
+    spelling: StrView           # its text, kept when it finds no partner
+    flank: Flank
+    role: Role
+
+# One piece of a line, in order.
+enum Atom
+    Text(StrView)               # literal text
+    Code(StrView)               # a code span's content
+    Char(u32)                   # the character a reference names
+    Delimiter(i64)              # the index of its Mark
+
+# A character reference: its code point and its length in the text.
+struct CharRef
+    cp: u32
+    len: i64
+
+# A line cut into atoms, and the delimiters among them.
+struct InlineScan
+    text: StrView
+    atoms: Vec<Atom>
+    marks: Vec<Mark>
+    literal_from: i64           # where the text not yet in an atom starts
+    no_closer: [CLOSER_MEMO_LEN]bool    # backtick run lengths with no run that long left
+
+impl InlineScan
+    fn new(text: StrView) -> InlineScan
+        InlineScan {
+            text: text,
+            atoms: vec_new<Atom>(),
+            marks: vec_new<Mark>(),
+            literal_from: 0,
+            no_closer: [false; CLOSER_MEMO_LEN]
+        }
+
+    # Cut the whole text into atoms.
+    fn scan(self: @&InlineScan)
+        let text = self.text
+        var i: i64 = 0
+        while i < text.len
+            let b = text.get(i)
+            if b == '\\' and i + 1 < text.len and ascii_is_punct(text.get(i + 1))
+                self.take_atom(i, i + 2, Atom.Text(text.slice(i + 1, i + 2)))
+                i += 2
+            else if b == '`'
+                i = self.scan_backticks(i)
+            else if b == '*'
+                i = self.scan_stars(i)
+            else if b == '<' and text.skip(i).starts_with(UNDERLINE_OPEN)
+                let flank = Flank { can_open: true, can_close: false }
+                self.take_mark(i, Style.Underline, UNDERLINE_OPEN, flank)
+                i += UNDERLINE_OPEN.len
+            else if b == '<' and text.skip(i).starts_with(UNDERLINE_CLOSE)
+                let flank = Flank { can_open: false, can_close: true }
+                self.take_mark(i, Style.Underline, UNDERLINE_CLOSE, flank)
+                i += UNDERLINE_CLOSE.len
+            else if b == '&'
+                match char_ref(text.skip(i))
+                    Some(r) =>
+                        self.take_atom(i, i + r.len, Atom.Char(r.cp))
+                        i += r.len
+                    None =>
+                        i += 1
+            else
+                i += 1
+        self.flush_literal(text.len)
+
+    # A run of backticks at `at`: a code span when a run as long closes it,
+    # literal text otherwise. Where scanning goes on.
+    fn scan_backticks(self: @&InlineScan, at: i64) -> i64
+        let fence = leading_run(self.text.skip(at), '`')
+        let content_start = at + fence
+        match self.find_closer(content_start, fence)
+            Some(close) =>
+                let content = code_content(self.text.slice(content_start, close))
+                self.take_atom(at, close + fence, Atom.Code(content))
+                close + fence
+            None => content_start
+
+    # The start of the first run of exactly `fence` backticks from `from`.
+    fn find_closer(self: @&InlineScan, from: i64, fence: i64) -> Option<i64>
+        let memo = fence < CLOSER_MEMO_LEN
+        if memo and self.no_closer[fence]
+            return None
+        var i = from
+        while i < self.text.len
+            if self.text.get(i) == '`'
+                let run = leading_run(self.text.skip(i), '`')
+                if run == fence
+                    return Some(i)
+                i += run
+            else
+                i += 1
+        if memo
+            self.no_closer[fence] = true
+        None
+
+    # A run of asterisks at `at`: `*` italic, `**` bold, `***` both; longer
+    # runs are text. Where scanning goes on.
+    fn scan_stars(self: @&InlineScan, at: i64) -> i64
+        let run = leading_run(self.text.skip(at), '*')
+        let end = at + run
+        if run > MAX_EMPHASIS_RUN
+            return end
+        let flank = Flank {
+            can_open: end < self.text.len and not ascii_is_space(self.text.get(end)),
+            can_close: at > 0 and not ascii_is_space(self.text.get(at - 1))
+        }
+        if run >= 2
+            self.take_mark(at, Style.Bold, self.text.slice(at, at + 2), flank)
+        if run != 2
+            self.take_mark(end - 1, Style.Italic, self.text.slice(end - 1, end), flank)
+        end
+
+    # Add a delimiter whose text, `spelling`, starts at `at`.
+    fn take_mark(self: @&InlineScan, at: i64, style: Style, spelling: StrView,
+                 flank: Flank)
+        let mark = Mark { style: style, spelling: spelling, flank: flank, role: Role.Unpaired }
+        self.marks.push(mark)
+        self.take_atom(at, at + spelling.len, Atom.Delimiter(self.marks.len - 1))
+
+    # Add `atom`, which stands for the text in start..end, after the literal
+    # text before it.
+    fn take_atom(self: @&InlineScan, start: i64, end: i64, atom: Atom)
+        self.flush_literal(start)
+        self.atoms.push(atom)
+        self.literal_from = end
+
+    fn flush_literal(self: @&InlineScan, end: i64)
+        if end > self.literal_from
+            self.atoms.push(Atom.Text(self.text.slice(self.literal_from, end)))
+        self.literal_from = end
+
+    # Pair each style's delimiters in order: one that can close ends the
+    # open one, one that can open starts a new one. Styles pair separately,
+    # so they may overlap.
+    fn pair_marks(self: @&InlineScan)
+        self.pair_style(Style.Bold)
+        self.pair_style(Style.Italic)
+        self.pair_style(Style.Underline)
+
+    fn pair_style(self: @&InlineScan, style: Style)
+        var open: Option<i64> = None
+        for i in 0..self.marks.len
+            let m: Mark = self.marks[i]
+            if m.style != style
+                continue
+            match open
+                Some(j) =>
+                    if m.flank.can_close
+                        self.marks[j].role = Role.Opens
+                        self.marks[i].role = Role.Closes
+                        open = None
+                    else if m.flank.can_open
+                        open = Some(i)
+                None =>
+                    if m.flank.can_open
+                        open = Some(i)
+
+# A block of `kind` holding `text` with its inline markup read.
+fn inline_block(kind: BlockKind, text: StrView) -> Block
+    var scan = InlineScan.new(text)
+    scan.scan()
+    scan.pair_marks()
+    var block = Block.new(kind)
+    var styles = StyleSet.none()
+    for atom in scan.atoms
+        match atom
+            Text(t) => block.push_text(t, styles)
+            Code(t) => block.push_text(t, styles.with(Style.Code))
+            Char(cp) =>
+                let utf8 = utf8_encode_cp(cp)
+                block.push_text(strview_from_bytes(@utf8.bytes).take(utf8.len), styles)
+            Delimiter(index) =>
+                let m: Mark = scan.marks[index]
+                match m.role
+                    Opens => styles = styles.with(m.style)
+                    Closes => styles = styles.without(m.style)
+                    Unpaired => block.push_text(m.spelling, styles)
+    block
+
+# A code span's content: one space comes off each end when both ends have
+# one and it is not all spaces, so a span can start or end with a backtick.
+fn code_content(raw: StrView) -> StrView
+    if raw.len >= 2 and raw.get(0) == ' ' and raw.get(raw.len - 1) == ' ' and not all_spaces(raw)
+        return raw.slice(1, raw.len - 1)
+    raw
+
+fn all_spaces(text: StrView) -> bool
+    leading_run(text, ' ') == text.len
+
+# The reference `&#N;` or `&#xH;` at the start of `text`, when it names a
+# character a block may hold.
+fn char_ref(text: StrView) -> Option<CharRef>
+    if text.len < 4 or text.get(1) != '#'
+        return None
+    let hex = text.get(2) == 'x' or text.get(2) == 'X'
+    let radix = if hex then HEX_RADIX else DECIMAL_RADIX
+    let max_digits = if hex then MAX_HEX_REF_DIGITS else MAX_DECIMAL_REF_DIGITS
+    let first = if hex then 3 else 2
+    var at = first
+    var cp: u32 = 0
+    while at < text.len and text.get(at) != ';'
+        if at - first == max_digits
+            return None
+        match ascii_digit_value(text.get(at), radix)
+            Some(v) => cp = cp * (radix as u32) + (v as u32)
+            None => return None
+        at += 1
+    if at == first or at >= text.len
+        return None
+    let surrogate = cp >= SURROGATE_FIRST and cp <= SURROGATE_LAST
+    if cp == NUL_CP or cp == LINE_FEED_CP or cp > LAST_CODE_POINT or surrogate
+        return None
+    Some(CharRef { cp: cp, len: at + 1 })
+
+# ---- saving -------------------------------------------------------------
+
+# True when a block of `next` kind after one of `prev` kind is the same
+# list, written with no blank line between.
+fn continues_list(prev: BlockKind, next: BlockKind) -> bool
+    if prev != next
+        return false
+    match next
+        BulletItem | NumberedItem => true
+        Paragraph | Heading1 | Heading2 | Heading3 => false
+
+# One block as one line, without its line end. `number` is a numbered
+# item's place in its list.
+fn write_block(out: @&String, b: @Block, number: i64)
+    match b.kind
+        Paragraph =>
+            if b.len() == 0
+                out.push_str(EMPTY_PARAGRAPH)
+                return
+        Heading1 => out.push_str("#")
+        Heading2 => out.push_str("##")
+        Heading3 => out.push_str("###")
+        BulletItem => out.push_str("-")
+        NumberedItem => format_into(out, "{number}.")
+    if b.len() == 0
+        return
+    if b.kind != BlockKind.Paragraph
+        out.push(' ')
+    let body_start = out.len()
+    write_inline(out, b)
+    escape_block_start(out, body_start)
+
+# Escape the start of the text from `start` on where it would read as a
+# block marker, or as a quote or `+` list to other Markdown readers.
+fn escape_block_start(out: @&String, start: i64)
+    let body = out.as_view().skip(start)
+    if body.len == 0
+        return
+    let first = body.get(0)
+    if first == '#' or first == '-' or first == '+' or first == '>'
+        out.insert_str(start, "\\")
+        return
+    let digits = leading_digits(body)
+    if digits > 0 and digits < body.len and body.get(digits) == '.'
+        out.insert_str(start + digits, "\\")
+
+# The block's text with its styles as delimiters.
+fn write_inline(out: @&String, b: @Block)
+    let text = b.as_view()
+    let runs = b.runs.as_span()
+    var styles = StyleSet.none()
+    var at: i64 = 0
+    for k in 0..runs.len
+        let run = runs[k]
+        let piece = text.slice(at, at + run.len)
+        let next = if k + 1 < runs.len then runs[k + 1].styles else StyleSet.none()
+        write_style_change(out, styles, run.styles)
+        if run.styles.has(Style.Code)
+            write_code(out, piece)
+        else
+            let edges = TextEdges {
+                first: at == 0 or changes_emphasis(styles, run.styles),
+                last: at + run.len == text.len or changes_emphasis(run.styles, next)
+            }
+            write_text(out, piece, edges)
+        styles = run.styles
+        at += run.len
+    write_style_change(out, styles, StyleSet.none())
+
+# Which ends of a piece of text whitespace must be written as a reference
+# at: where loading trims it, or beside `*`, which cannot open before
+# whitespace or close after it.
+struct TextEdges
+    first: bool
+    last: bool
+
+# Close the styles `from` has and `to` lacks, then open the ones `to`
+# adds, code aside.
+fn write_style_change(out: @&String, from: StyleSet, to: StyleSet)
+    if ends(from, to, Style.Underline)
+        out.push_str(UNDERLINE_CLOSE)
+    if ends(from, to, Style.Italic)
+        out.push_str("*")
+    if ends(from, to, Style.Bold)
+        out.push_str("**")
+    if ends(to, from, Style.Bold)
+        out.push_str("**")
+    if ends(to, from, Style.Italic)
+        out.push_str("*")
+    if ends(to, from, Style.Underline)
+        out.push_str(UNDERLINE_OPEN)
+
+# True when `style` is in `from` and not in `to`.
+fn ends(from: StyleSet, to: StyleSet, style: Style) -> bool
+    from.has(style) and not to.has(style)
+
+# True when going from `from` to `to` turns bold or italic on or off.
+fn changes_emphasis(from: StyleSet, to: StyleSet) -> bool
+    from.has(Style.Bold) != to.has(Style.Bold) or from.has(Style.Italic) != to.has(Style.Italic)
+
+# Text outside code: markup characters escaped, a carriage return and the
+# whitespace at the `edges` asked for written as references.
+fn write_text(out: @&String, piece: StrView, edges: TextEdges)
+    let last = piece.len - 1
+    for i in 0..piece.len
+        let c = piece.get(i)
+        let at_edge = (i == 0 and edges.first) or (i == last and edges.last)
+        if c == '\r' or (at_edge and ascii_is_space(c))
+            format_into(out, "&#{c as i64};")
+        else
+            if needs_escape(c, piece.skip(i + 1))
+                out.push('\\')
+            out.push(c)
+
+# True when `c`, before `rest`, would read as markup.
+fn needs_escape(c: u8, rest: StrView) -> bool
+    match c
+        '\\' | '*' | '_' | '`' | '<' | '[' => true
+        '&' => rest.starts_with("#")
+        _ => false
+
+# A code span, fenced by one backtick more than its longest run of them.
+fn write_code(out: @&String, content: StrView)
+    let fence = longest_run(content, '`') + 1
+    let backtick_end = content.get(0) == '`' or content.get(content.len - 1) == '`'
+    let pad = backtick_end or code_content(content).len != content.len
+    push_repeated(out, '`', fence)
+    if pad
+        out.push(' ')
+    out.push_str(content)
+    if pad
+        out.push(' ')
+    push_repeated(out, '`', fence)
+
+fn longest_run(text: StrView, b: u8) -> i64
+    var longest: i64 = 0
+    var i: i64 = 0
+    while i < text.len
+        let run = leading_run(text.skip(i), b)
+        if run > longest
+            longest = run
+        i += if run > 0 then run else 1
+    longest
+
+fn push_repeated(out: @&String, b: u8, count: i64)
+    for _ in 0..count
+        out.push(b)
