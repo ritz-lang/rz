@@ -4,7 +4,10 @@
 # The kernel's boot-test mode runs a one-page guest: it prints through a
 # Write hypercall, sleeps on the one-shot timer, halts, tries a hypercall
 # the hypercall table refuses, then touches an unmapped guest address. The
-# owner is still alive after that last run ends the VM. A CPU without SVM
+# owner is still alive after that last run ends the VM. Before the guest,
+# a destroyed VM's capabilities are refused once its slot is reused; after
+# it, vm-grant sees a process without HYPERVISOR refused, and vm-exit sees
+# a process's exit free the VMs it held. A CPU without SVM
 # logs no vm line; this boot forces TCG's qemu64 with svm and npt, because
 # KVM on this host is the host CPU and that CPU has no SVM.
 #
@@ -104,7 +107,9 @@ while [ "$i" -lt "$TIMEOUT" ]; do
     if [ -f "$LOG" ] && grep -aqF "[boot-test] PASS vm" "$LOG" \
         && grep -aqF "vm-guest" "$LOG" \
         && grep -aqF "vm-woke" "$LOG" \
-        && grep -aqF "[vm] owner survived" "$LOG"; then
+        && grep -aqF "[vm] owner survived" "$LOG" \
+        && grep -aqF "[boot-test] PASS vm-grant" "$LOG" \
+        && grep -aqF "[boot-test] PASS vm-exit" "$LOG"; then
         kill "$qpid" 2>/dev/null || true
         wait "$qpid" 2>/dev/null || true
         qpid=
@@ -143,13 +148,19 @@ fi
 if ! grep -aqF "[vm] owner survived" "$LOG"; then
     fail "the owner did not survive the unmapped guest access"
 fi
+if ! grep -aqF "[boot-test] PASS vm-grant" "$LOG"; then
+    fail "VmCreate without HYPERVISOR was not refused with Perm"
+fi
+if ! grep -aqF "[boot-test] PASS vm-exit" "$LOG"; then
+    fail "a process's exit did not free the VMs it held, or its quota did not hold"
+fi
 if grep -aqF "[boot-test] FAIL vm" "$LOG"; then
-    fail "the vm boot test failed"
+    fail "a vm boot test failed"
 fi
 if grep -aqF "KERNEL PANIC" "$LOG"; then
     fail "kernel panic on the serial console"
 fi
 if [ "$rc" -eq 0 ]; then
-    echo "PASS: vm guest printed, woke, and the owner survived"
+    echo "PASS: vm guest printed, woke, the owner survived, and VM caps, grant and exit held"
 fi
 exit "$rc"

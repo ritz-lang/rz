@@ -214,8 +214,11 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
 
   The check is by type and right, not object
   (`cap_process_has`), so a NAMESPACE cannot yet be narrowed to a subtree.
-- **Not gated today:** spawning any binary in the namespace, `FbInfo`, and
-  `VmCreate`.
+- **Not gated today:** which binary in the namespace a spawn may start
+  (spawning needs JOB SPAWN, not a per-binary right), and `FbInfo`.
+  `VmCreate` needs HYPERVISOR, which init holds and spawn inherits like
+  RESOLVER, so a kernel-spawned process cannot make a VM, and an exact-caps
+  spawn (SPAWN_EXACT_CAPS) without it as a seed starts a child that cannot.
 - **No users.** A process has no uid or gid. Mode bits are stored and shown
   by `stat` but not enforced.
   - [`USERS.md`](USERS.md) is the plan for accounts on top of capabilities.

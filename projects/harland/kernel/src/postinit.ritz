@@ -76,7 +76,7 @@ import syscall.runtime.memory {
 import arch.x86_64.cpu_smp { sysret_selftest }
 import syscall.runtime.smp_user { smp_user_selftest, isolated_core_selftest }
 import vm.call { vm_boot_test }
-import vm.svm { vm_svm_present }
+import vm.svm { VM_MAX, VM_PER_OWNER, vm_svm_present, vm_free_slots }
 import arch.x86_64.nmi_probe { ist_nest_selftest, nmi_gs_selftest, nmi_nest_selftest }
 import arch.x86_64.exceptions { exception_panic_test }
 import cap.selftest { cap_device_selftest }
@@ -102,8 +102,13 @@ import syscall.runtime.process {
     process_wait, process_mark_exit, SPAWN_IMAGE_MAX_PAGES
 }
 import ritzlib.span { Span, span_from_ptr }
-import cap.types { CapHandle, CAP_TYPE_IRQ, CAP_TYPE_MMIO, CAP_RIGHT_READ, CAP_RIGHT_ALL }
-import cap.table { CapTable, cap_kernel_grant, cap_table_alloc, cap_table_free_pid }
+import cap.types {
+    CapHandle, CAP_TYPE_IRQ, CAP_TYPE_MMIO, CAP_TYPE_HYPERVISOR, CAP_RIGHT_READ, CAP_RIGHT_CREATE,
+    CAP_RIGHT_ALL, cap_handle_is_valid,
+}
+import cap.table {
+    CapTable, cap_kernel_grant, cap_table_alloc, cap_table_free_pid, cap_table_insert,
+}
 import proc.waitset { IRQ_NO_VECTOR, irq_object_register, irq_object_unregister, irq_object_latch }
 import syscall.runtime.driver { drv_irq_wait_park_count, drv_mmio_map, drv_mmio_leaf, drv_dma_force_stuck }
 import mm.dma { dma_quarantined_pages }
@@ -2712,6 +2717,56 @@ fn drv_quiesce_self_test() -> bool
     pmm_free_page(page)
     clean and stuck and revoked
 
+const DRIVER_STUB_VM_CREATE: u64 = 60
+const DRIVER_STUB_VM_HOLD: u64 = 61
+
+# The stub's exit status: an errno negated, or for VM_HOLD that shifted
+# left by VM_HOLD_ERRNO_SHIFT over the count of VMs it made.
+const VM_HOLD_ERRNO_SHIFT: i64 = 256
+
+fn vm_stub_log(status: i64)
+    klog("  stub status ")
+    klog_dec(status)
+    klog(", ")
+    klog_dec(vm_free_slots())
+    klog(" VM slots free\n")
+
+# vm-grant: a process init did not grant HYPERVISOR is refused a VM with
+# Errno.Perm, and every slot stays free.
+fn vm_grant_self_test() -> bool
+    klog("\nTesting VmCreate without the hypervisor grant...\n")
+    sched_start(proc_current_slot())
+    let pid: i64 = process_spawn_image(driver_stub(), DRIVER_STUB_VM_CREATE, 0)
+    var status: i64 = -1
+    if pid > 0
+        status = drv_stub_status(pid as u64)
+    sched_stop()
+    vm_stub_log(status)
+    status == 0 - (Errno.Perm as i64) and vm_free_slots() == VM_MAX
+
+# vm-exit: a granted process makes VMs up to its quota, is refused the next
+# with Errno.Again, and exits holding them: its exit frees every one.
+fn vm_exit_self_test() -> bool
+    klog("\nTesting a process that exits holding VMs...\n")
+    sched_start(proc_current_slot())
+    let pid: i64 = process_spawn_image(driver_stub(), DRIVER_STUB_VM_HOLD, 0)
+    var status: i64 = -1
+    if pid > 0
+        # It cannot run before pid 1 yields: the grant lands first.
+        let table: *CapTable = cap_table_get(pid as u32)
+        var granted: bool = false
+        if table != 0 as *CapTable
+            let hyper: CapHandle = cap_table_insert(table, CAP_TYPE_HYPERVISOR, CAP_RIGHT_CREATE, 0)
+            granted = cap_handle_is_valid(hyper)
+        if not granted
+            klog("  no hypervisor grant\n")
+            process_mark_exit(pid as u64)
+        status = drv_stub_status(pid as u64)
+    sched_stop()
+    vm_stub_log(status)
+    let expected: i64 = (0 - (Errno.Again as i64)) * VM_HOLD_ERRNO_SHIFT + VM_PER_OWNER
+    status == expected and vm_free_slots() == VM_MAX
+
 # The driver-* tests, as pid 1 with its scheduler stopped (on pid 1's kernel
 # stack: boot_process_tests).
 fn driver_process_tests()
@@ -2747,6 +2802,8 @@ fn driver_process_tests()
     # no SVM) does not gain a vm line. The dedicated boot forces TCG SVM.
     if vm_svm_present()
         boot_test_result("vm", vm_boot_test())
+        boot_test_result("vm-grant", vm_grant_self_test())
+        boot_test_result("vm-exit", vm_exit_self_test())
 
 # The boot-test mode tests that need SYSCALL set up (syscall_init) and run
 # with no process yet, after boot_self_tests: kernel_main calls them before

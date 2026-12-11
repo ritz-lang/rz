@@ -26,6 +26,7 @@ import syscall.dispatch { syscall_dispatch }
 import syscall.errno { Errno }
 import syscall.numbers { Syscall }
 import vm.hcall { HyperArgs, HyperDeny, hypercall_allowed, ud_event, vmx_ss_cpl }
+import vm.ids { slot_id, id_slot }
 import vm.guest { GUEST_GDT_AT, GUEST_GDT_LIMIT, GUEST_IDT_AT, GUEST_IDT_LIMIT, GUEST_STACK_AT }
 import vm.map { VmMap, VmMapError, NptPages, NptError, VM_PAGE, NPT_LEAF, NPT_TABLE, leaf_bits }
 import vm.vmx {
@@ -38,8 +39,9 @@ import vm.vmx_ctl {
     VMX_EXIT_EPT, VMX_EXIT_BASIC, VMX_EXIT_ENTRY_FAIL,
 }
 
-# lx runs each command in its own VM and does not destroy it.
-const VM_MAX: i64 = 8
+pub const VM_MAX: i64 = 8
+# How many VMs one process may hold at once, so no process takes them all.
+pub const VM_PER_OWNER: i64 = 2
 const VCPU_MAX: i64 = 8
 const NPT_PER_VM: i64 = 64
 # lx maps 97 MiB of the owner's anonymous pages in two windows, each page
@@ -136,8 +138,9 @@ const GPR_COUNT: i64 = 5
 
 struct VmObj
     used: bool
-    owner: u64                      # the pid whose memory the spans lend
+    owner: u64              # the pid that made it: its memory the spans lend, its exit frees it
     dead: bool
+    generation: u64         # vm/ids.ritz: bumped when the slot is freed
     has_guest: bool
     npt_count: i64
     npt_next: i64
@@ -148,6 +151,7 @@ struct VmObj
 
 struct VcpuObj
     used: bool
+    generation: u64
     vm: i64
     vmcb_phys: u64
     vmcb_virt: u64
@@ -228,20 +232,31 @@ pub fn vm_writes_reset()
     g_write_bytes = 0
 
 fn vm_index(id: i64) -> i64
-    if id < 1 or id > VM_MAX
-        return -1
-    let i: i64 = id - 1
-    if not g_vm[i].used
+    let i: i64 = match id_slot(id, VM_MAX)
+        Some(n) => n
+        None => return -1
+    if not g_vm[i].used or slot_id(i, g_vm[i].generation) != id
         return -1
     i
 
 fn vcpu_index(id: i64) -> i64
-    if id < 1 or id > VCPU_MAX
-        return -1
-    let i: i64 = id - 1
-    if not g_vcpu[i].used
+    let i: i64 = match id_slot(id, VCPU_MAX)
+        Some(n) => n
+        None => return -1
+    if not g_vcpu[i].used or slot_id(i, g_vcpu[i].generation) != id
         return -1
     i
+
+# Free vCPU slot `vi` and its VMCB page; its id dies with it. A hypercall
+# that never returns to the run loop (the owner's Exit) leaves no stale
+# in-guest state naming the slot.
+fn vcpu_release(vi: i64)
+    if g_in_guest and g_run_vcpu == vi
+        g_in_guest = false
+    pmm_free_page(g_vcpu[vi].vmcb_phys)
+    g_vcpu[vi].used = false
+    g_vcpu[vi].vmcb_phys = 0
+    g_vcpu[vi].generation = g_vcpu[vi].generation +% 1
 
 fn npt_at(vm: i64) -> i64
     vm * NPT_PER_VM
@@ -420,13 +435,23 @@ fn fill_vmcb(vi: i64)
         st64(base, VMCB_MSRPM, g_vm[vm].msrpm)
     program_vcpu(vi)
 
-# The id of a new VM, or None when the table or the PML4 page is full.
-pub fn vm_alloc() -> Option<i64>
+fn owned_by(owner: u64) -> i64
+    var n: i64 = 0
+    for i in 0..VM_MAX
+        if g_vm[i].used and g_vm[i].owner == owner
+            n += 1
+    n
+
+# The id of a new VM for process `owner`: Err(Again) when it already holds
+# VM_PER_OWNER, Err(NoMem) when the table or the pages for it are short.
+pub fn vm_alloc(owner: u64) -> Result<i64, Errno>
+    if owned_by(owner) >= VM_PER_OWNER
+        return Err(Errno.Again)
     var i: i64 = 0
     while i < VM_MAX
         if not g_vm[i].used
             g_vm[i].used = true
-            g_vm[i].owner = proc_current_pid()
+            g_vm[i].owner = owner
             g_vm[i].dead = false
             g_vm[i].has_guest = false
             g_vm[i].map = VmMap.new()
@@ -438,7 +463,7 @@ pub fn vm_alloc() -> Option<i64>
             let msrpm: u64 = pmm_alloc_contig(MSRPM_PAGES)
             if msrpm == 0
                 g_vm[i].used = false
-                return None
+                return Err(Errno.NoMem)
             zero_pages(phys_to_virt(msrpm), MSRPM_PAGES)
             g_vm[i].msrpm = msrpm
             if not alloc_npt(i)
@@ -446,28 +471,27 @@ pub fn vm_alloc() -> Option<i64>
                 pmm_free_page(msrpm + VM_PAGE)
                 g_vm[i].msrpm = 0
                 g_vm[i].used = false
-                return None
+                return Err(Errno.NoMem)
             g_vm[i].npt_next = 1
             let pml4: u64 = g_npt_phys[npt_at(i)]
             if on_vmx()
                 g_vm[i].nested_cr3 = vmx_eptp(pml4)
             else
                 g_vm[i].nested_cr3 = pml4
-            return Some(i + 1)
+            return Ok(slot_id(i, g_vm[i].generation))
         i += 1
-    None
+    Err(Errno.NoMem)
 
 # Release `id`, its vCPUs and their VMCB pages, and its nested-page pool.
-pub fn vm_free(id: i64)
+# Its id and its vCPUs' ids die with it. False when `id` is not a live VM.
+pub fn vm_free(id: i64) -> bool
     let vm: i64 = vm_index(id)
     if vm < 0
-        return
+        return false
     var c: i64 = 0
     while c < VCPU_MAX
         if g_vcpu[c].used and g_vcpu[c].vm == id
-            pmm_free_page(g_vcpu[c].vmcb_phys)
-            g_vcpu[c].used = false
-            g_vcpu[c].vmcb_phys = 0
+            vcpu_release(c)
         c += 1
     free_npt(vm)
     if g_vm[vm].msrpm != 0
@@ -476,6 +500,24 @@ pub fn vm_free(id: i64)
         g_vm[vm].msrpm = 0
     g_vm[vm].used = false
     g_vm[vm].dead = true
+    g_vm[vm].owner = 0
+    g_vm[vm].generation = g_vm[vm].generation +% 1
+    true
+
+# Process `owner` is exiting: free every VM it made, while its pages are
+# still its own (nested tables point at them).
+pub fn vm_process_end(owner: u64)
+    for i in 0..VM_MAX
+        if g_vm[i].used and g_vm[i].owner == owner
+            vm_free(slot_id(i, g_vm[i].generation))
+
+# How many VMs could be made now, all owners together.
+pub fn vm_free_slots() -> i64
+    var n: i64 = 0
+    for i in 0..VM_MAX
+        if not g_vm[i].used
+            n += 1
+    n
 
 fn map_errno(e: VmMapError) -> Errno
     match e
@@ -508,10 +550,14 @@ pub fn vm_lends_user(owner: u64, user: u64, bytes: u64) -> bool
 # its own host frame: anonymous memory is not one physical run. The user
 # range has to be readable and the caller the VM's creator; a page the
 # owner cannot write is read-only to the guest too. munmap refuses the
-# range while the VM lives, a failed map's included.
+# range while the VM lives, a failed map's included. Err(Inval) when `id`
+# is no live VM, Err(Fault) when the VM has ended, Err(Perm) when the
+# caller did not make it.
 pub fn vm_map_user(id: i64, gpa: u64, user: u64, len: u64) -> Result<(), Errno>
     let vm: i64 = vm_index(id)
-    if vm < 0 or g_vm[vm].dead
+    if vm < 0
+        return Err(Errno.Inval)
+    if g_vm[vm].dead
         return Err(Errno.Fault)
     if proc_current_pid() != g_vm[vm].owner
         return Err(Errno.Perm)
@@ -596,13 +642,11 @@ pub fn vcpu_alloc(vm_id: i64) -> Option<i64>
                 g += 1
             if on_vmx()
                 if not arm_vmx_vcpu(i)
-                    pmm_free_page(g_vcpu[i].vmcb_phys)
-                    g_vcpu[i].used = false
-                    g_vcpu[i].vmcb_phys = 0
+                    vcpu_release(i)
                     return None
             else
                 fill_vmcb(i)
-            return Some(i + 1)
+            return Some(slot_id(i, g_vcpu[i].generation))
         i += 1
     None
 
@@ -611,9 +655,7 @@ pub fn vcpu_drop(id: i64)
     let vi: i64 = vcpu_index(id)
     if vi < 0
         return
-    pmm_free_page(g_vcpu[vi].vmcb_phys)
-    g_vcpu[vi].used = false
-    g_vcpu[vi].vmcb_phys = 0
+    vcpu_release(vi)
 
 # Probe only: run the vCPU's next entry at CPL 3, its segments at DPL 3.
 pub fn vcpu_probe_cpl3(id: i64) -> bool

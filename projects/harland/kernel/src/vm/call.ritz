@@ -9,9 +9,9 @@ import ritzlib.strview { StrView }
 import arch.x86_64.apic { lapic_watchdog_arm, lapic_watchdog_stop }
 import arch.x86_64.exceptions { irq_vector_count }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
-import cap.table { CapTable, cap_table_get, cap_table_lookup, cap_table_insert }
+import cap.table { CapTable, cap_table_get, cap_table_lookup, cap_table_insert, cap_process_has }
 import cap.types {
-    CapEntry, CapHandle, CAP_TYPE_VM, CAP_TYPE_VCPU,
+    CapEntry, CapHandle, CAP_TYPE_VM, CAP_TYPE_VCPU, CAP_TYPE_HYPERVISOR,
     CAP_RIGHT_CREATE, CAP_RIGHT_WRITE, CAP_RIGHT_DELETE,
     CAP_RIGHT_EXECUTE, CAP_RIGHT_READ, CAP_RIGHT_SEND,
     cap_handle_unpack, cap_handle_pack, cap_handle_is_valid, cap_has_right,
@@ -80,10 +80,15 @@ fn grant(cap_type: u8, rights: u32, object_id: u64) -> i64
         return Errno.NoMem as i64
     packed as i64
 
+# A new VM's handle. Err(Perm) without HYPERVISOR's CREATE right,
+# Err(Again) at the caller's VM quota, Err(NoMem) when none is free.
 pub fn sys_vm_create_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
-    let id: i64 = match vm_alloc()
-        Some(n) => n
-        None => return Errno.NoMem as i64
+    let pid: u64 = proc_current_pid()
+    if not cap_process_has(pid as u32, CAP_TYPE_HYPERVISOR, CAP_RIGHT_CREATE)
+        return Errno.Perm as i64
+    let id: i64 = match vm_alloc(pid)
+        Ok(n) => n
+        Err(e) => return e as i64
     let packed: i64 = grant(CAP_TYPE_VM, VM_RIGHTS, id as u64)
     if packed < 0
         vm_free(id)
@@ -113,8 +118,10 @@ pub fn sys_vm_destroy_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let vm_id: u64 = match cap_object(rdi, CAP_TYPE_VM, CAP_RIGHT_DELETE)
         Ok(id) => id
         Err(e) => return e as i64
-    vm_free(vm_id as i64)
-    0
+    if vm_free(vm_id as i64)
+        0
+    else
+        Errno.Inval as i64
 
 pub fn sys_vcpu_run_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let id: u64 = match cap_object(rdi, CAP_TYPE_VCPU, CAP_RIGHT_EXECUTE)
@@ -243,7 +250,8 @@ fn sec_guest_user_hypercall(image: [u8], vcpu: i64) -> bool
     wrote == 0
 
 # A VM of its own for the ring-3 probe, which ends the VM it runs: the
-# guest page at GUEST_GPA again.
+# guest page at GUEST_GPA again. Destroyed after, so its slot and the
+# owner's quota are free again.
 fn sec_user_vm(image: [u8]) -> bool
     let vm: i64 = sys_vm_create_handler(0, 0, 0, 0)
     if vm <= 0
@@ -254,7 +262,11 @@ fn sec_user_vm(image: [u8]) -> bool
     let mapped: i64 = sys_vm_map_handler(vm as u64, GUEST_GPA, GUEST_USER, GUEST_LEN)
     if mapped != 0
         return vm_fail("sec user map", mapped)
-    sec_guest_user_hypercall(image, vcpu)
+    let refused: bool = sec_guest_user_hypercall(image, vcpu)
+    let destroyed: i64 = sys_vm_destroy_handler(vm as u64, 0, 0, 0)
+    if destroyed != 0
+        return vm_fail("sec user destroy", destroyed)
+    refused
 
 # The vCPU a capability handle names, or None when it names none.
 fn vcpu_object(packed: i64) -> Option<i64>
@@ -291,9 +303,43 @@ fn interrupts_reach_cpu() -> bool
         enable_interrupts()
     timer_irqs() != before
 
+# A VM's caps die with it: after VmDestroy, a new VM takes the same slot,
+# and the old VM and VCPU handles name neither it nor its vCPU.
+fn stale_caps_refused() -> bool
+    let old_vm: i64 = sys_vm_create_handler(0, 0, 0, 0)
+    if old_vm <= 0
+        return vm_fail("stale create", old_vm)
+    let old_vcpu: i64 = sys_vcpu_create_handler(old_vm as u64, 0, 0, 0)
+    if old_vcpu <= 0
+        return vm_fail("stale vcpu", old_vcpu)
+    let destroyed: i64 = sys_vm_destroy_handler(old_vm as u64, 0, 0, 0)
+    if destroyed != 0
+        return vm_fail("stale destroy", destroyed)
+    let new_vm: i64 = sys_vm_create_handler(0, 0, 0, 0)
+    if new_vm <= 0
+        return vm_fail("stale recreate", new_vm)
+    let new_vcpu: i64 = sys_vcpu_create_handler(new_vm as u64, 0, 0, 0)
+    if new_vcpu <= 0
+        return vm_fail("stale revcpu", new_vcpu)
+    let mapped: i64 = sys_vm_map_handler(old_vm as u64, GUEST_GPA, GUEST_USER, GUEST_LEN)
+    let injected: i64 = sys_vcpu_inject_handler(old_vcpu as u64, TICK_VECTOR, 0, 0)
+    let again: i64 = sys_vm_destroy_handler(old_vm as u64, 0, 0, 0)
+    let ended: i64 = sys_vm_destroy_handler(new_vm as u64, 0, 0, 0)
+    let inval: i64 = Errno.Inval as i64
+    if mapped != inval
+        return vm_fail("stale map", mapped)
+    if injected != inval
+        return vm_fail("stale inject", injected)
+    if again != inval
+        return vm_fail("stale destroy again", again)
+    if ended != 0
+        return vm_fail("stale end", ended)
+    true
+
 # The boot guest: a write, a timer, a halt, then a hypercall the owner may
 # not make, then a run at an unmapped guest address. The owner is still
-# here after that last run ends the VM, and its CPU still takes interrupts.
+# here after that last run ends the VM, its CPU still takes interrupts, and
+# it destroys the VM.
 pub fn vm_boot_test() -> bool
     if not vm_svm_present()
         return false
@@ -308,6 +354,9 @@ pub fn vm_boot_test() -> bool
     if vmm_map_page(GUEST_USER, page, flags) != 0
         pmm_free_page(page)
         return vm_fail("user-map", 0)
+    if not stale_caps_refused()
+        pmm_free_page(page)
+        return false
     let vm: i64 = sys_vm_create_handler(0, 0, 0, 0)
     if vm <= 0
         pmm_free_page(page)
@@ -361,5 +410,8 @@ pub fn vm_boot_test() -> bool
         return vm_fail("sec user", 0)
     if not interrupts_reach_cpu()
         return vm_fail("no interrupt after a guest run", 0)
+    let destroyed: i64 = sys_vm_destroy_handler(vm as u64, 0, 0, 0)
+    if destroyed != 0
+        return vm_fail("destroy", destroyed)
     klog("[vm] owner survived\n")
     true

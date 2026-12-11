@@ -777,8 +777,9 @@ The ELF loader's failures are not errnos: `loader/image.ritz` returns an
 | 12 | CAP_DISPLAY | Framebuffer mapping (AGAST #1888) |
 | 13 | CAP_CLOCK | Set the wall clock |
 | 14 | CAP_RESOLVER | Ask resolvd (READ), its admin right (WRITE), serve as resolvd (GRANT); object id = profile |
-| 17 | CAP_VM | A virtual machine (V1). CREATE makes a vCPU, WRITE maps the owner's memory, DELETE ends it. The VmCreate syscall inserts it; it is not seeded into init |
-| 18 | CAP_VCPU | One virtual CPU. EXECUTE runs it, READ reads and sets registers, SEND injects an interrupt |
+| 17 | CAP_VM | A virtual machine (V1). CREATE makes a vCPU, WRITE maps the owner's memory, DELETE ends it. The VmCreate syscall inserts it; it is not seeded into init. Its object id carries the VM's generation, so it dies with the VM |
+| 18 | CAP_VCPU | One virtual CPU. EXECUTE runs it, READ reads and sets registers, SEND injects an interrupt. Dies with its VM, as CAP_VM does |
+| 19 | CAP_HYPERVISOR | Make a VM (CREATE). Seeded into init with CREATE and GRANT and inherited like RESOLVER; a kernel-spawned process and an exact-caps child not seeded with it have none |
 
 ### Capability Gate Policy
 
@@ -804,7 +805,7 @@ refused with `-EPERM`; the operation never reaches the subsystem.
 | SYS_READDIR | CAP_NAMESPACE | LIST |
 | SYS_MKDIR | CAP_NAMESPACE | CREATE |
 | SYS_SYNC | CAP_NAMESPACE | WRITE |
-| VmCreate | (none; the call inserts CAP_VM) | CREATE, WRITE and DELETE on the new handle |
+| VmCreate | CAP_HYPERVISOR | CREATE; the new CAP_VM handle has CREATE, WRITE and DELETE. At most two VMs per process (`-EAGAIN` beyond); a process's exit frees its VMs |
 | VcpuCreate | CAP_VM | CREATE |
 | VmMap | CAP_VM | WRITE |
 | VmDestroy | CAP_VM | DELETE |

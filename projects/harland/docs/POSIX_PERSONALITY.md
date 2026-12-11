@@ -350,7 +350,10 @@ Vm (group 12), eight calls. Dispatch stores `group * 32 + index`, so
 | VcpuInject | 268 | 0xC07 |
 | VmTimer | 269 | 0xC08 |
 
-`VmCreate` returns a VM handle. `VcpuCreate(vm)` needs CREATE on that VM
+`VmCreate` needs CREATE on a HYPERVISOR capability and returns a VM
+handle; a process holds at most two VMs (`-EAGAIN` beyond), and its exit
+destroys them. `VmDestroy` ends every handle to the VM and its vCPUs: a
+later VM in the same slot has a new id. `VcpuCreate(vm)` needs CREATE on that VM
 and returns a VCPU handle. `VmMap(vm, gpa, user, len)` needs WRITE.
 `VmDestroy(vm)` needs DELETE. `VcpuRun(vcpu)` needs EXECUTE and returns 0
 when the guest halts, or an errno when the VM has ended. `VcpuRegs(vcpu,
