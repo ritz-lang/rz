@@ -3,7 +3,9 @@
 
 Serves, over HTTPS with a fresh self-signed certificate, on 127.0.0.1:PORT
 
-  /hello.txt         one line, HELLO_TEXT, for `curl`
+  /hello.txt         one line, HELLO_TEXT, for `curl` and `wget`
+  /repo.git/         a dumb-HTTP git repository (git update-server-info) with
+                     one commit holding hello.txt, for `git clone`
 
 and, with --probe HOSTPORT, connects to 127.0.0.1:HOSTPORT (QEMU's hostfwd to
 a server in the guest) every half second until a connection delivers
@@ -13,7 +15,7 @@ PROBE_TEXT.
 
 Prints `ready` once it listens. Every request is logged to FILE as
 `GET <path> <status> <bytes>`, the probe's success as `probe <text>`. Exit 3
-when PORT is taken or openssl is missing, 1 on any other failure.
+when PORT is taken or openssl or git is missing, 1 on any other failure.
 """
 
 import argparse
@@ -48,12 +50,30 @@ def make_cert(work):
     return cert, key
 
 
+def make_repo(work, bare):
+    """A one-commit repository whose bare copy `bare` a dumb HTTP server can serve."""
+    tree = os.path.join(work, "tree")
+    os.mkdir(tree)
+    with open(os.path.join(tree, "hello.txt"), "wb") as f:
+        f.write(HELLO_TEXT)
+    env = dict(os.environ, GIT_AUTHOR_NAME="lx", GIT_AUTHOR_EMAIL="lx@example.invalid",
+               GIT_COMMITTER_NAME="lx", GIT_COMMITTER_EMAIL="lx@example.invalid",
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+    for argv in (["git", "init", "-q", "-b", "main"], ["git", "add", "hello.txt"],
+                 ["git", "commit", "-q", "-m", "lx"],
+                 ["git", "clone", "-q", "--bare", ".", bare]):
+        subprocess.run(argv, cwd=tree, env=env, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["git", "update-server-info"], cwd=bare, env=env, check=True)
+
+
 def make_root(work):
-    """The directory served: hello.txt."""
+    """The directory served: hello.txt and repo.git."""
     served = os.path.join(work, "www")
     os.mkdir(served)
     with open(os.path.join(served, "hello.txt"), "wb") as f:
         f.write(HELLO_TEXT)
+    make_repo(work, os.path.join(served, "repo.git"))
     return served
 
 
@@ -124,8 +144,8 @@ def probe(port, server):
 
 
 def serve(args):
-    if shutil.which("openssl") is None:
-        print("openssl not found", file=sys.stderr)
+    if shutil.which("openssl") is None or shutil.which("git") is None:
+        print("openssl or git not found", file=sys.stderr)
         sys.exit(EXIT_SETUP)
     work = tempfile.mkdtemp(prefix="lx-net-fixture-")
     try:

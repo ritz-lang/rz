@@ -16,9 +16,10 @@
 # serves no package.
 #
 # Boot 3 (`-- stage=net`), the same disk again: `linux apk add git curl`
-# (the mirror serves them and what they need), then `curl` fetches a file
+# (the mirror serves them and what they need), then `curl` and `wget` fetch a file
 # over HTTPS from tools/lx_net_fixture.py on the host's
-# 127.0.0.1:FIXTURE_PORT; then `nc -l` in the guest serves one connection,
+# 127.0.0.1:FIXTURE_PORT and `git clone` copies its repository; then `nc -l`
+# in the guest serves one connection,
 # which the fixture makes through QEMU's hostfwd of 127.0.0.1:SERVE_PORT.
 #
 # /home is the persistent subtree (the home-mount boot option) on a fresh
@@ -294,6 +295,9 @@ elif stage == "net":
         b"linuxinit: net tools ok",
         b"lx-https-ok",
         b"linuxinit: curl ok",
+        b"linuxinit: wget ok",
+        b"cloned-lx-https-ok",
+        b"linuxinit: git clone ok",
         b"served-done",
         b"linuxinit: served ok",
         b"linuxinit: done",
@@ -305,6 +309,8 @@ elif stage == "net":
             bad("the mirror served no " + want.decode().rsplit("/", 1)[1].rstrip("-"))
     if b"GET /hello.txt 200" not in fixture:
         bad("curl fetched nothing from the fixture")
+    if b"GET /repo.git/info/refs" not in fixture:
+        bad("git fetched no refs from the fixture")
     if b"probe lx-served" not in fixture:
         bad("the fixture never read the guest's server")
 else:

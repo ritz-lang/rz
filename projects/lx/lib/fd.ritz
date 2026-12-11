@@ -9,6 +9,8 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 
+import lib.pipebuf { PIPE_BOTH }
+
 pub const FD_CAP: i64 = 32
 const PATH_CAP: i64 = 128
 const O_ACCMODE: u64 = 3
@@ -62,6 +64,7 @@ pub enum ClosePlan
     Local
     Host(i64)
     Pipe(i64, i64)
+    Pair(i64, i64)
     Socket(i64)
     Epoll(i64)
     Event(i64)
@@ -79,6 +82,7 @@ struct FdSlot
     pos: i64
     pipe_id: i64
     pipe_end: i64
+    pipe_out: i64
     sock: i64
     epoll: i64
     event: i64
@@ -162,17 +166,23 @@ impl FdTable
         self.slots[fd].pos = 0
         self.slots[fd].pipe_id = 0
         self.slots[fd].pipe_end = 0
+        self.slots[fd].pipe_out = 0
         self.slots[fd].sock = 0
         self.slots[fd].epoll = 0
         self.slots[fd].event = 0
         self.slots[fd].cloexec = false
         self.slots[fd].path_len = 0
 
+    fn pipe_plan(self: @FdTable, fd: i64) -> ClosePlan
+        if self.slots[fd].pipe_end == PIPE_BOTH
+            return ClosePlan.Pair(self.slots[fd].pipe_id, self.slots[fd].pipe_out)
+        ClosePlan.Pipe(self.slots[fd].pipe_id, self.slots[fd].pipe_end)
+
     fn plan_of(self: @FdTable, fd: i64) -> ClosePlan
         match self.slots[fd].kind
             Empty | Stdio | ProcFile | ProcDir => ClosePlan.Local
             Host => ClosePlan.Host(self.slots[fd].host)
-            Pipe => ClosePlan.Pipe(self.slots[fd].pipe_id, self.slots[fd].pipe_end)
+            Pipe => self.pipe_plan(fd)
             Socket => ClosePlan.Socket(self.slots[fd].sock)
             Epoll => ClosePlan.Epoll(self.slots[fd].epoll)
             Event => ClosePlan.Event(self.slots[fd].event)
@@ -226,6 +236,20 @@ impl FdTable
         self.slots[fd].host = -1
         self.slots[fd].pipe_id = id
         self.slots[fd].pipe_end = end
+        Ok(fd)
+
+    # The lowest free slot for one end of a socketpair: it reads pipe `rd`
+    # and writes pipe `wr`.
+    pub fn install_pair(self: @&FdTable, rd: i64, wr: i64) -> Result<i64, FdFail>
+        let fd: i64 = self.take_free()
+        if fd < 0
+            return Err(FdFail.Full)
+        self.clear(fd)
+        self.slots[fd].kind = FdKind.Pipe
+        self.slots[fd].host = -1
+        self.slots[fd].pipe_id = rd
+        self.slots[fd].pipe_out = wr
+        self.slots[fd].pipe_end = PIPE_BOTH
         Ok(fd)
 
     # The lowest free slot for guest socket `id`. Err(Full) when every
@@ -295,6 +319,12 @@ impl FdTable
         match self.slots[fd].kind
             Pipe => self.slots[fd].pipe_id
             Empty | Stdio | Host | ProcFile | ProcDir | Socket | Epoll | Event => -1
+
+    # The pipe a socketpair end writes; None when `fd` is no socketpair end.
+    pub fn pipe_out(self: @FdTable, fd: i64) -> Option<i64>
+        if self.pipe_end(fd) != PIPE_BOTH
+            return None
+        Some(self.slots[fd].pipe_out)
 
     # The pipe end of `fd`, or -1 when the slot is not a pipe.
     pub fn pipe_end(self: @FdTable, fd: i64) -> i64
@@ -396,10 +426,9 @@ impl FdTable
                 self.clear(fd)
                 Ok(ClosePlan.Host(host))
             Pipe =>
-                let id: i64 = self.slots[fd].pipe_id
-                let end: i64 = self.slots[fd].pipe_end
+                let plan: ClosePlan = self.pipe_plan(fd)
                 self.clear(fd)
-                Ok(ClosePlan.Pipe(id, end))
+                Ok(plan)
             Socket =>
                 let sock: i64 = self.slots[fd].sock
                 self.clear(fd)

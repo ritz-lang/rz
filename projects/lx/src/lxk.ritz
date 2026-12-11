@@ -30,10 +30,11 @@ import lib.layout {
     LINUX_GETTID, LINUX_GETUID, LINUX_IOCTL, LINUX_KILL, LINUX_LSTAT, LINUX_MMAP,
     LINUX_MPROTECT, LINUX_MUNMAP, LINUX_NANOSLEEP, LINUX_NEWFSTATAT, LINUX_OPEN,
     LINUX_OPENAT, LINUX_PIPE, LINUX_PIPE2, LINUX_POLL, LINUX_PPOLL, LINUX_SELECT,
+    LINUX_CHMOD, LINUX_FCHMOD, LINUX_FCHMODAT, LINUX_FCHMODAT2, LINUX_RMDIR,
     LINUX_CHOWN, LINUX_FCHOWN, LINUX_LCHOWN, LINUX_FCHOWNAT, LINUX_SYMLINK, LINUX_SYMLINKAT, ENOEXEC, LINUX_READ, LINUX_RT_SIGACTION,
     LINUX_RT_SIGPROCMASK, LINUX_SCHED_SETSCHEDULER, LINUX_SCHED_YIELD, LINUX_SET_ROBUST,
     LINUX_SET_TID, LINUX_SETPGID, LINUX_SETSID, LINUX_STAT,
-    LINUX_UNAME, LINUX_WAIT4, LINUX_WRITE, LINUX_WRITEV, LINUX_CLONE, LINUX_MSYNC,
+    LINUX_UNAME, LINUX_WAIT4, LINUX_READV, LINUX_WRITE, LINUX_WRITEV, LINUX_CLONE, LINUX_MSYNC,
     LINUX_GETCWD, LINUX_LSEEK, LINUX_MKDIR, LINUX_MKDIRAT, LINUX_READLINK, LINUX_READLINKAT, LINUX_SYMLINK, LINUX_SYMLINKAT, LINUX_RENAME, LINUX_RENAMEAT, LINUX_SYSINFO, LINUX_UNLINK, LINUX_UNLINKAT, LINUX_CLOCK_GETTIME, LINUX_GETRANDOM, LINUX_ACCESS, LINUX_FACCESSAT, LINUX_FSTATFS, LINUX_LINKAT, LINUX_UMASK, LINUX_UTIMENSAT, LOG_GPA, MAIL_GPA,
     MAIL_LEN, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MSR_FS_BASE, MSR_LSTAR, MSR_SFMASK,
     MSR_STAR, NATIVE_CLOSE, NATIVE_CLOCK, NATIVE_EXIT, NATIVE_FSTAT,
@@ -61,7 +62,7 @@ import lib.pt { tables_at, Tables }
 import lib.space { AnonPlace, anon_bytes, AnonError, AnonSpace, GuestBreak }
 import lib.shebang { Shebang, SHEBANG_LINE_MAX, parse_shebang }
 import lib.stack { write_linux_argv, write_linux_stack }
-import lib.pipebuf { PipeBuf, Xfer, PIPE_READ, PIPE_WRITE }
+import lib.pipebuf { PipeBuf, Xfer, PIPE_BOTH, PIPE_NULL, PIPE_READ, PIPE_WRITE }
 import lib.cow { fault_plan, pte_private, pte_share, ref_index, FaultPlan, PTE_COW, PTE_LEAF, REF_PAGES }
 import lib.cloneask { decode_clone }
 import lib.futex {
@@ -75,7 +76,7 @@ import lib.epoll {
 }
 import lib.hyring { ring_pending, ring_submit, ring_take_done, OP_NET, OP_NET_CLOSE, OP_READ, OP_WAIT, WAIT_FOREVER }
 import lib.netcall {
-    Inet4, NetVerb, Release, SockKind, SockTable, StageHead, inet4_parse, open_kind, stage_load, stage_store,
+    Inet4, NetVerb, Release, SockKind, SockTable, StageHead, inet4_parse, open_kind, pair_supported, stage_load, stage_store,
     EDESTADDRREQ, EISCONN, EMSGSIZE, ENOTCONN, ENOTSOCK, EOPNOTSUPP, LINUX_ACCEPT, LINUX_ACCEPT4,
     LINUX_BIND, LINUX_CONNECT, LINUX_GETPEERNAME, LINUX_GETSOCKNAME, LINUX_GETSOCKOPT, LINUX_LISTEN,
     LINUX_RECVFROM, LINUX_RECVMSG, LINUX_SENDMSG, LINUX_SENDTO, LINUX_SETSOCKOPT, LINUX_SHUTDOWN,
@@ -228,6 +229,8 @@ const TABLE_FLAGS: u64 = 0x27
 const LEAF_SUP: u64 = 0x63
 const POLLIN_BIT: u8 = 1
 const POLLOUT_BIT: u8 = 4
+const POLL_ERR_BIT: u8 = 8
+const POLL_HUP_BIT: u8 = 16
 # The longest poll timeout kept, as nanosleep caps its sleep.
 const POLL_SEC_CAP: i64 = 100000
 const SLICE_MS: i64 = 50
@@ -577,6 +580,15 @@ fn hold_pipe(id: i64, end: i64)
     else if end == PIPE_WRITE
         g_pipes[id].add_writer(1)
 
+# A new descriptor now shares the pipes of slot `fd`.
+fn hold_fd_pipes(table: @FdTable, fd: i64)
+    let end: i64 = table.pipe_end(fd)
+    if end == PIPE_BOTH
+        hold_pipe(table.pipe_id(fd), PIPE_READ)
+        hold_pipe(table.pipe_out(fd).unwrap_or(-1), PIPE_WRITE)
+    else if end >= 0
+        hold_pipe(table.pipe_id(fd), end)
+
 fn apply_close(plan: ClosePlan) -> i64
     match plan
         ClosePlan.Local => 0
@@ -598,10 +610,19 @@ fn apply_close(plan: ClosePlan) -> i64
             release_pipe(id, end)
             wake_retry()
             0
+        ClosePlan.Pair(rd, wr) =>
+            release_pipe(rd, PIPE_READ)
+            release_pipe(wr, PIPE_WRITE)
+            wake_retry()
+            0
 
 fn linux_write_pipe(slot: i64, va: u64, count: u64) -> i64
-    let id: i64 = g_fds.pipe_id(slot)
-    if g_fds.pipe_end(slot) != PIPE_WRITE or id < 0 or id >= PIPE_SLOTS
+    let out: i64 = g_fds.pipe_out(slot).unwrap_or(-1)
+    if out == PIPE_NULL
+        return count as i64
+    let end: i64 = g_fds.pipe_end(slot)
+    let id: i64 = if end == PIPE_BOTH then out else g_fds.pipe_id(slot)
+    if (end != PIPE_WRITE and end != PIPE_BOTH) or id < 0 or id >= PIPE_SLOTS
         return EBADF
     if count == 0
         return 0
@@ -631,8 +652,11 @@ fn linux_write_pipe(slot: i64, va: u64, count: u64) -> i64
                 Xfer.Bad => EBADF
 
 fn linux_read_pipe(slot: i64, va: u64, count: u64) -> i64
+    if g_fds.pipe_id(slot) == PIPE_NULL
+        return 0
     let id: i64 = g_fds.pipe_id(slot)
-    if g_fds.pipe_end(slot) != PIPE_READ or id < 0 or id >= PIPE_SLOTS
+    let end: i64 = g_fds.pipe_end(slot)
+    if (end != PIPE_READ and end != PIPE_BOTH) or id < 0 or id >= PIPE_SLOTS
         return EBADF
     if count == 0
         return 0
@@ -1029,6 +1053,12 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
                 return closed
             EMFILE
 
+# /dev/null: a descriptor that reads end of file and takes every write.
+fn open_null() -> i64
+    match g_fds.install_pair(PIPE_NULL, PIPE_NULL)
+        Ok(fd) => fd
+        Err(_) => EMFILE
+
 fn open_copied(n: i64, flags: u64, mode: u64) -> i64
     if n <= 0
         return ENOENT
@@ -1038,6 +1068,8 @@ fn open_copied(n: i64, flags: u64, mode: u64) -> i64
         return open_ident(false, n)
     if path_is(n, "/dev/tty")
         return ENOENT
+    if path_is(n, "/dev/null")
+        return open_null()
     match proc_lookup(bytes_view(@g_path, n))
         ProcHit.Missing => ENOENT
         ProcHit.NotProc => host_open(n, flags, mode)
@@ -1912,13 +1944,10 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64
 fn fcntl_dup(slot: i64, min: u64, cloexec: bool) -> i64
     if min > 9223372036854775807
         return EINVAL
-    let id: i64 = g_fds.pipe_id(slot)
-    let end: i64 = g_fds.pipe_end(slot)
     match g_fds.dup_from(slot, min as i64)
         Ok(n) =>
             g_fds.set_cloexec(n, cloexec)
-            if end >= 0
-                hold_pipe(id, end)
+            hold_fd_pipes(@g_fds, slot)
             hold_host_of(slot)
             n
         Err(fail) =>
@@ -2054,6 +2083,38 @@ fn linux_writev(fd: u64, iov: u64, count: u64) -> i64
             return wrote
         total += wrote
         if (wrote as u64) < ent.len
+            return total
+        i += 1
+    total
+
+# readv: each segment is a read; the call ends at a short segment, and a
+# wait with bytes already read returns them.
+fn linux_readv(fd: u64, iov: u64, count: u64) -> i64
+    match sock_id(fd)
+        Ok(id) => return sock_recv(id, UserBuf.Vec(iov, count), 0, 0, 0)
+        Err(_) => pass
+    var nvec: u64 = count
+    if nvec > IOV_CAP
+        nvec = IOV_CAP
+    var total: i64 = 0
+    var i: u64 = 0
+    while i < nvec
+        let ent: IoVec = match iov_entry(iov, i)
+            Ok(v) => v
+            Err(e) =>
+                if total > 0
+                    return total
+                return e
+        let got: i64 = linux_read(fd, ent.base, ent.len)
+        if g_yield and total > 0
+            g_yield = false
+            return total
+        if got < 0
+            if total > 0
+                return total
+            return got
+        total += got
+        if (got as u64) < ent.len
             return total
         i += 1
     total
@@ -2212,23 +2273,56 @@ fn linux_pipe(va: u64, flags: u64) -> i64
                         return copied
                     0
 
+# socketpair(AF_UNIX, SOCK_STREAM): two descriptors, each reading the pipe
+# the other writes.
+fn linux_socketpair(domain: u64, kind: u64, protocol: u64, sv_va: u64) -> i64
+    if not pair_supported(domain, kind, protocol)
+        return EOPNOTSUPP
+    let a: i64 = alloc_pipe()
+    if a < 0
+        return EMFILE
+    let b: i64 = alloc_pipe()
+    if b < 0
+        g_pipes[a].live = false
+        return EMFILE
+    match g_fds.install_pair(a, b)
+        Err(_) =>
+            g_pipes[a].live = false
+            g_pipes[b].live = false
+            EMFILE
+        Ok(first) =>
+            match g_fds.install_pair(b, a)
+                Err(_) =>
+                    let _closed: i64 = linux_close(first as u64)
+                    g_pipes[a].live = false
+                    g_pipes[b].live = false
+                    EMFILE
+                Ok(second) =>
+                    if (kind & SOCK_CLOEXEC) != 0
+                        g_fds.set_cloexec(first, true)
+                        g_fds.set_cloexec(second, true)
+                    var raw: [8]u8 = [0; 8]
+                    put_i32(@raw, 0, first)
+                    put_i32(@raw, 4, second)
+                    let copied: i64 = copy_to_user_at(sv_va, @raw, 0, 8)
+                    if copied < 0
+                        let _first: i64 = linux_close(first as u64)
+                        let _second: i64 = linux_close(second as u64)
+                        return copied
+                    0
+
 fn linux_dup(fd: u64) -> i64
     let slot: i64 = fd_slot(fd)
-    let id: i64 = g_fds.pipe_id(slot)
-    let end: i64 = g_fds.pipe_end(slot)
     match g_fds.dup(slot)
         Err(_) => EBADF
         Ok(n) =>
-            if end >= 0
-                hold_pipe(id, end)
+            hold_fd_pipes(@g_fds, slot)
             hold_host_of(slot)
             n
 
 fn linux_dup2(from: u64, to: u64) -> i64
     let src: i64 = fd_slot(from)
     let dest: i64 = fd_slot(to)
-    let id: i64 = g_fds.pipe_id(src)
-    let end: i64 = g_fds.pipe_end(src)
     match g_fds.dup2(src, dest)
         Err(_) => EBADF
         Ok(result) =>
@@ -2239,8 +2333,7 @@ fn linux_dup2(from: u64, to: u64) -> i64
                     let closed: i64 = apply_close(plan)
                     if closed < 0
                         return closed
-                    if end >= 0
-                        hold_pipe(id, end)
+                    hold_fd_pipes(@g_fds, src)
                     dest
 
 fn pte_load(table: u64, slot: i64) -> u64
@@ -3312,6 +3405,13 @@ fn i32_at(buf: [u8], at: i64) -> i64
         i += 1
     n as i64
 
+# A C int: the low 32 bits at `at`, sign-extended.
+fn i32_signed_at(buf: [u8], at: i64) -> i64
+    let n: i64 = i32_at(buf, at)
+    if n >= 0x80000000
+        return n - 0x100000000
+    n
+
 fn linux_nanosleep(req: u64, rem: u64) -> i64
     if req == 0
         return EINVAL
@@ -3386,9 +3486,7 @@ fn hold_host_of(slot: i64)
 
 fn bump_pipes(table: @FdTable)
     for fd in 0..(FD_SLOTS as i64)
-        let end: i64 = table.pipe_end(fd)
-        if end >= 0
-            hold_pipe(table.pipe_id(fd), end)
+        hold_fd_pipes(table, fd)
 
 fn copy_handlers(dst: i64, src: i64)
     var s: i64 = 0
@@ -4337,21 +4435,35 @@ fn event_revents(fd: i64, events: u8) -> u8
         revents = revents | (events & POLLIN_BIT)
     revents
 
+# poll's revents for guest pipe or socketpair descriptor `fd`, which asked
+# for `events`. Hangup and error are reported whether asked for or not.
+fn pipe_revents(fd: i64, events: u8) -> u8
+    let end: i64 = g_fds.pipe_end(fd)
+    let rd: i64 = g_fds.pipe_id(fd)
+    let wr: i64 = if end == PIPE_BOTH then g_fds.pipe_out(fd).unwrap_or(-1) else rd
+    if rd == PIPE_NULL
+        return events & (POLLIN_BIT | POLLOUT_BIT)
+    var got: u8 = 0
+    if end == PIPE_READ or end == PIPE_BOTH
+        if rd >= 0 and rd < PIPE_SLOTS
+            got = got | g_pipes[rd].revents(PIPE_READ)
+    if end == PIPE_WRITE or end == PIPE_BOTH
+        if wr >= 0 and wr < PIPE_SLOTS
+            got = got | g_pipes[wr].revents(PIPE_WRITE)
+    got & (events | POLL_ERR_BIT | POLL_HUP_BIT)
+
 const LINUX_SETITIMER: u64 = 38
 const ITIMERVAL_BYTES: i64 = 32
-const IT_VALUE: i64 = 16
 
-# setitimer that disarms (an it_value of zero), as alarm(0) does: no timer
-# is ever armed here, so the old value reads zero. Arming one is ENOSYS.
+# setitimer is taken and no timer runs: the old value reads zero and SIGALRM
+# is never delivered, so a program's alarm guarding a stalled transfer (as
+# busybox wget arms) never fires.
 fn linux_setitimer(new_va: u64, old_va: u64) -> i64
-    var raw: [32]u8 = [0; 32]
     if new_va != 0
+        var raw: [32]u8 = [0; 32]
         let got: i64 = copy_from_user(new_va, @raw, ITIMERVAL_BYTES)
         if got < 0
             return got
-        if u64_at(@raw, IT_VALUE) != 0 or u64_at(@raw, IT_VALUE + 8) != 0
-            let _logged: i64 = log_enosys(LINUX_SETITIMER)
-            return ENOSYS
     if old_va != 0
         let zero: [32]u8 = [0; 32]
         let wrote: i64 = copy_to_user_at(old_va, @zero, 0, ITIMERVAL_BYTES)
@@ -4422,7 +4534,7 @@ fn poll_entries(nfds: i64, timeout_ms: i64) -> Option<i64>
     var i: i64 = 0
     while i < nfds
         let at: i64 = i * POLL_FD
-        let guest_fd: i64 = i32_at(@g_pfds, at)
+        let guest_fd: i64 = i32_signed_at(@g_pfds, at)
         let host: i64 = g_fds.host_of(guest_fd)
         let sock: Option<i64> = g_fds.sock_of(guest_fd)
         g_pfds[at + 6] = 0
@@ -4439,6 +4551,8 @@ fn poll_entries(nfds: i64, timeout_ms: i64) -> Option<i64>
                     None => pass
         else if g_fds.event_of(guest_fd).is_some()
             g_pfds[at + 6] = event_revents(guest_fd, g_pfds[at + 4])
+        else if g_fds.pipe_end(guest_fd) >= 0
+            g_pfds[at + 6] = pipe_revents(guest_fd, g_pfds[at + 4])
         else if host < 0
             g_pfds[at + 6] = POLL_NVAL
         else if slot_is_tty(guest_fd)
@@ -4665,7 +4779,7 @@ fn linux_select(nfds_u: u64, rd_va: u64, wr_va: u64, ex_va: u64, tv_va: u64) -> 
     var total: i64 = 0
     for k in 0..count
         let at: i64 = k * POLL_FD
-        let fd: i64 = i32_at(@g_pfds, at)
+        let fd: i64 = i32_signed_at(@g_pfds, at)
         let revents: u8 = g_pfds[at + 6]
         if (revents & POLL_NVAL) != 0
             return EBADF
@@ -5567,7 +5681,7 @@ fn net_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) ->
     if nr == LINUX_GETSOCKOPT
         return Some(linux_getsockopt(a1, a2, a3, a4, a5))
     if nr == LINUX_SOCKETPAIR
-        return Some(EOPNOTSUPP)
+        return Some(linux_socketpair(a1, a2, a3, a4))
     None
 
 fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64
@@ -5603,6 +5717,8 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_ioctl(a1, a2, a3)
     if nr == LINUX_WRITEV
         return linux_writev(a1, a2, a3)
+    if nr == LINUX_READV
+        return linux_readv(a1, a2, a3)
     if nr == LINUX_GETPID
         return self_tgid()
     if nr == LINUX_GETTID
@@ -5663,8 +5779,16 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_chown_at(cwd_fd(), a1, AT_SYMLINK_NOFOLLOW)
     if nr == LINUX_FCHOWNAT
         return linux_chown_at(a1, a2, a5)
-    if nr == LINUX_FCHOWN
+    if nr == LINUX_FCHOWN or nr == LINUX_FCHMOD
         return linux_fchown(a1)
+    if nr == LINUX_CHMOD
+        return linux_chown_at(cwd_fd(), a1, 0)
+    if nr == LINUX_FCHMODAT
+        return linux_chown_at(a1, a2, 0)
+    if nr == LINUX_FCHMODAT2
+        return linux_chown_at(a1, a2, a4)
+    if nr == LINUX_RMDIR
+        return linux_unlinkat(cwd_fd(), a1, AT_REMOVEDIR)
     if nr == LINUX_PPOLL
         return linux_ppoll(a1, a2, a3)
     if nr == LINUX_CLONE
