@@ -1,0 +1,740 @@
+# Host tests of lx0 in the network service: bridge ports, the traffic
+# between them, the masquerade out of the uplink and the -p rules into it
+# (harland docs/OCI.md section 5).
+#
+# src/netsvc.ritz on a loopback Nic, as test_netsvc.ritz drives it, with
+# three apps: HOST, an attachment that stays on the host (the session), and
+# PORT_A and PORT_B, which become lx0 ports. Traffic between ports never
+# reaches the wire; traffic to the uplink leaves from the lease.
+
+import driver_abi.link { NetInfo }
+import driver_abi.spsc { FrameBytes }
+import driver_abi.wait { WaitEvent, EVENT_PEER_CLOSE }
+import nic.loopback { LoopNic }
+import netstack.bytes { be16_get, be16_put, be32_get, be32_put }
+import netstack.ethernet { MacAddr, SendError }
+import netstack.ipv4 { IPV4_BROADCAST }
+import netstack.udp { udp_frame_write, udp_parse }
+import netstack.icmp { icmp_echo_reply_frame_write, icmp_echo_request_frame_write }
+import netstack.tcp.segment { Segment, TCP_SYN, TCP_ACK, TCP_RST, parse, tcp_frame_write }
+import netstack.dhcp { DHCP_MAGIC }
+import netstack.nat { NAT_PORT_MIN, NAT_PORT_MAX, NatProto, PortInUse }
+import netstack.sntp { SNTP_CLIENT_PORT }
+import ritzlib.net_addr { Ipv6Addr }
+import system.netsvc { NetSvc, Lx0ConfigError, tcp_hold_map }
+import netstack.bridge { BridgeConfig }
+import net_abi.app {
+    AppDesc, AppAddr, AppPublishReq, app_addr_none, app_addr_v4, app_addr_v6, APP_ADDR_V4,
+    APP_REGION_SIZE, APP_REQ_ARENA_OFF, APP_SLOT, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE,
+    APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_PORT, APP_PUBLISH,
+    EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED,
+    EV_ACCEPTED, EV_PORT,
+}
+import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, app_req_ring, app_ev_ring }
+
+const SERVER_IP: u32 = 0x0A000202      # 10.0.2.2, the router and DHCP server
+const OUR_IP: u32 = 0x0A00020F         # 10.0.2.15, the lease
+const PEER_IP: u32 = 0x0A000203        # 10.0.2.3, on the uplink's link
+const NETMASK: u32 = 0xFFFFFF00
+const GATEWAY: u32 = 0x0A580001        # 10.88.0.1, netd on lx0
+const ADDR_A: u32 = 0x0A580002         # 10.88.0.2, the first port
+const ADDR_B: u32 = 0x0A580003         # 10.88.0.3, the second
+
+# The fake apps: slot, the handle netd knows it by, its pid.
+const HOST: i64 = 0
+const PORT_A: i64 = 1
+const PORT_B: i64 = 2
+
+const STATUS_EPERM: i16 = -1
+const STATUS_EIO: i16 = -5
+const STATUS_EBUSY: i16 = -16
+const STATUS_EEXIST: i16 = -17
+const STATUS_EINVAL: i16 = -22
+const STATUS_EADDRNOTAVAIL: i16 = -99
+
+var g_page: [512]u64
+var g_svc: NetSvc<LoopNic>
+var g_got: FrameBytes
+var g_frame: [2048]u8
+var g_msg: [576]u8
+var g_at: i64 = 0
+var g_host_region: [APP_REGION_SIZE / 8]u64
+var g_a_region: [APP_REGION_SIZE / 8]u64
+var g_b_region: [APP_REGION_SIZE / 8]u64
+var g_req: [3]AppProducer
+var g_ev: [3]AppConsumer
+var g_evd: AppDesc
+var g_evbuf: [APP_SLOT]u8
+
+fn our_mac() -> MacAddr
+    [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+
+fn link_info() -> NetInfo
+    NetInfo { mac: our_mac(), link_up: 1, device_type: 1, mtu: 1500 }
+
+fn server_link() -> NetInfo
+    NetInfo { mac: [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02], link_up: 1, device_type: 1, mtu: 1500 }
+
+fn peer_link() -> NetInfo
+    NetInfo { mac: [0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC], link_up: 1, device_type: 1, mtu: 1500 }
+
+fn octets(ip: u32) -> [4]u8
+    [(ip >> 24) as u8, ((ip >> 16) & 0xFF) as u8, ((ip >> 8) & 0xFF) as u8, (ip & 0xFF) as u8]
+
+fn v4(ip: u32) -> AppAddr
+    app_addr_v4(octets(ip))
+
+fn desc_ip(d: AppDesc) -> u32
+    ((d.addr[0] as u32) << 24) | ((d.addr[1] as u32) << 16) | ((d.addr[2] as u32) << 8) | (d.addr[3] as u32)
+
+# ---------------------------------------------------------------------------
+# The service and the wire
+# ---------------------------------------------------------------------------
+
+# A service on a fresh page and loopback NIC, the link up, the DHCP
+# discover taken off the wire: no lease.
+[[test_helper]]
+fn started() -> @&NetSvc<LoopNic>
+    for i in 0..512
+        g_page[i] = 0
+    g_svc.nic.init(link_info(), 32)
+    match tcp_hold_map()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the holds map"
+    g_svc.init(@g_page as u64, 0x1234)
+    g_svc.ready(link_info())
+    g_svc.set_link(link_info(), 0)
+    drv_take_all()
+    @&g_svc
+
+# The same with the lease OUR_IP, its router SERVER_IP.
+fn leased() -> @&NetSvc<LoopNic>
+    let svc = started()
+    drv_dhcp(2)
+    svc.service(0)
+    drv_take_all()
+    drv_dhcp(5)
+    svc.service(0)
+    drv_take_all()
+    svc
+
+fn drv_take() -> i64
+    match g_svc.nic.wire_take()
+        Some(w) =>
+            for i in 0..w.len
+                g_got[i] = w[i]
+            w.len
+        None => 0
+
+fn drv_take_all() -> i64
+    var n: i64 = 0
+    while drv_take() > 0
+        n += 1
+    n
+
+fn got() -> [u8]
+    @g_got
+
+fn drv_publish(frame: [u8]) -> bool
+    g_svc.nic.inject(frame)
+
+fn opt4(code: u8, v: u32)
+    let m: [u8] = @g_msg
+    m[g_at] = code
+    m[g_at + 1] = 4
+    be32_put(m, g_at + 2, v)
+    g_at += 6
+
+# A DHCP server reply of `kind` (2 offer, 5 ack), a one-hour lease.
+[[test_helper]]
+fn drv_dhcp(kind: u8)
+    let m: [u8] = @g_msg
+    for i in 0..m.len
+        m[i] = 0
+    m[0] = 2
+    m[1] = 1
+    m[2] = 6
+    be32_put(m, 4, g_svc.dhcp.xid)
+    be32_put(m, 16, OUR_IP)
+    let mac = our_mac()
+    for i in 0..6
+        m[28 + i] = mac[i]
+    be32_put(m, 236, DHCP_MAGIC)
+    m[240] = 53
+    m[241] = 1
+    m[242] = kind
+    g_at = 243
+    opt4(54, SERVER_IP)
+    opt4(51, 3600)
+    opt4(1, NETMASK)
+    opt4(3, SERVER_IP)
+    m[g_at] = 255
+    let f: [u8] = @g_frame
+    inject(udp_frame_write(f, server_link(), [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], SERVER_IP, IPV4_BROADCAST, 67, 68, m[0..g_at + 1]))
+
+# An ARP reply from `ip` at `mac` to us, so a waiting send leaves.
+fn drv_arp_reply(ip: u32, mac: MacAddr) -> bool
+    let f: [u8] = @g_frame
+    let ours = our_mac()
+    for i in 0..6
+        f[i] = ours[i]
+        f[6 + i] = mac[i]
+    be16_put(f, 12, 0x0806)
+    let a = f[14..f.len]
+    be16_put(a, 0, 1)
+    be16_put(a, 2, 0x0800)
+    a[4] = 6
+    a[5] = 4
+    be16_put(a, 6, 2)
+    for i in 0..6
+        a[8 + i] = mac[i]
+        a[18 + i] = ours[i]
+    be32_put(a, 14, ip)
+    be32_put(a, 24, OUR_IP)
+    drv_publish(f[0..14 + 28])
+
+# The frame on the wire after ARP for the router is answered: the ARP
+# request is taken, answered, and the next pass sends what waited.
+[[test_helper]]
+fn wire_after_arp(svc: @&NetSvc<LoopNic>, now: u64) -> i64
+    assert drv_take() == 14 + 28, "an ARP request for the next hop"
+    drv_arp_reply(SERVER_IP, server_link().mac)
+    svc.service(now)
+    drv_take()
+
+# A frame built into g_frame, onto the RX ring.
+[[test_helper]]
+fn inject(built: Result<i64, SendError>)
+    match built
+        Ok(len) =>
+            let f: [u8] = @g_frame
+            assert drv_publish(f[0..len]), "the frame is on the RX ring"
+        Err(_) =>
+            assert false, "the frame builds"
+
+fn got_src() -> u32
+    be32_get(got(), 14 + 12)
+
+fn got_dst() -> u32
+    be32_get(got(), 14 + 16)
+
+fn got_proto() -> u8
+    got()[14 + 9]
+
+# ---------------------------------------------------------------------------
+# The apps
+# ---------------------------------------------------------------------------
+
+fn region(app: i64) -> u64
+    match app
+        HOST => @g_host_region as u64
+        PORT_A => @g_a_region as u64
+        _ => @g_b_region as u64
+
+fn zero_region(r: u64)
+    let words = r as *u64
+    let n = (APP_REQ_ARENA_OFF / 8) as i64
+    var i: i64 = 0
+    while i < n
+        *(words + i) = 0
+        i += 1
+
+[[test_helper]]
+fn attach(svc: @&NetSvc<LoopNic>, app: i64)
+    let r: u64 = region(app)
+    zero_region(r)
+    g_req[app] = AppProducer.new(app_req_ring(r))
+    g_ev[app] = AppConsumer.new(app_ev_ring(r))
+    assert svc.attach((30 + app) as u64, r, (100 + app) as u32), "the service takes the exchange"
+
+# netd's attachment slot for `app`.
+[[test_helper]]
+fn slot(svc: @&NetSvc<LoopNic>, app: i64) -> i64
+    match svc.app_slot((30 + app) as u64)
+        Some(a) => a
+        None =>
+            assert false, "the app is attached"
+            -1
+
+[[test_helper]]
+fn send(app: i64, kind: u16, id: u32, handle: u32, port: u16, addr: AppAddr, payload: [u8])
+    var req = g_req[app]
+    let done = match req.publish(kind, id, handle, port, 0, addr, payload)
+        AppPublish.Done => true
+        _ => false
+    g_req[app] = req
+    assert done, "the request is published"
+
+fn nothing() -> [u8]
+    let b: [u8] = @g_evbuf
+    b[0..0]
+
+# The app's next event into g_evd (its payload in g_evbuf); false for none.
+fn event(app: i64) -> bool
+    var ev = g_ev[app]
+    let d = match ev.poll()
+        AppPoll.Ready(x) => x
+        _ => return false
+    let buf: [u8] = @g_evbuf
+    ev.copy_from_slot(d, 0, buf)
+    ev.consume()
+    g_ev[app] = ev
+    g_evd = d
+    true
+
+# The app's next event is `kind` for request `id` with `status`.
+[[test_helper]]
+fn expect(app: i64, kind: u16, id: u32, status: i16)
+    assert event(app), "an event is posted"
+    assert g_evd.kind == kind, "its kind"
+    assert g_evd.id == id, "its request"
+    assert g_evd.status == status, "its status"
+
+# Attach `app`, make it an lx0 port, and return the address netd gave it.
+[[test_helper]]
+fn port(svc: @&NetSvc<LoopNic>, app: i64) -> u32
+    attach(svc, app)
+    send(app, APP_PORT, 1, 0, 0, app_addr_none(), nothing())
+    svc.service(1)
+    expect(app, EV_PORT, 1, 0)
+    desc_ip(g_evd)
+
+# Bind UDP `want` for `app`; the handle.
+[[test_helper]]
+fn bind(svc: @&NetSvc<LoopNic>, app: i64, id: u32, want: u16) -> u32
+    send(app, APP_BIND, id, 0, want, app_addr_none(), nothing())
+    svc.service(1)
+    expect(app, EV_BOUND, id, 0)
+    g_evd.handle
+
+# Listen on TCP `want` for `app`; the listener's handle.
+[[test_helper]]
+fn listen(svc: @&NetSvc<LoopNic>, app: i64, id: u32, want: u16) -> u32
+    send(app, APP_LISTEN, id, 0, want, app_addr_none(), nothing())
+    svc.service(1)
+    expect(app, EV_BOUND, id, 0)
+    g_evd.handle
+
+fn publish_req(svc: @&NetSvc<LoopNic>, app: i64, id: u32, protocol: u8, host: u16, inside: u32, inside_port: u16)
+    let p = AppPublishReq { protocol: protocol, inside_port: inside_port }
+    let w = p.encode()
+    send(app, APP_PUBLISH, id, 0, host, v4(inside), @w)
+    svc.service(1)
+
+# ---------------------------------------------------------------------------
+# Ports
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_each_port_gets_its_own_address_on_lx0() -> i32
+    let svc = started()
+    assert port(svc, PORT_A) == ADDR_A, "the first port is 10.88.0.2"
+    assert port(svc, PORT_B) == ADDR_B, "the second is 10.88.0.3"
+    match svc.lx0_port(slot(svc, PORT_A))
+        Some(p) =>
+            let mac = p.mac()
+            assert mac[0] == 0x02 and mac[5] == 2, "its MAC is its address's"
+        None =>
+            assert false, "app A is a port"
+    attach(svc, HOST)
+    assert svc.lx0_port(slot(svc, HOST)).is_none(), "an app that did not ask stays on the host"
+    0
+
+[[test]]
+fn test_port_is_refused_twice_or_with_a_host_socket() -> i32
+    let svc = started()
+    port(svc, PORT_A)
+    send(PORT_A, APP_PORT, 2, 0, 0, app_addr_none(), nothing())
+    svc.service(1)
+    expect(PORT_A, EV_ERROR, 2, STATUS_EEXIST)
+    attach(svc, PORT_B)
+    bind(svc, PORT_B, 3, 5353)
+    send(PORT_B, APP_PORT, 4, 0, 0, app_addr_none(), nothing())
+    svc.service(1)
+    expect(PORT_B, EV_ERROR, 4, STATUS_EBUSY)
+    assert svc.lx0_port(slot(svc, PORT_B)).is_none(), "a busy attachment stays on the host"
+    0
+
+[[test]]
+fn test_ports_reach_each_other_by_ip_over_udp() -> i32
+    let svc = started()
+    port(svc, PORT_A)
+    port(svc, PORT_B)
+    let ha = bind(svc, PORT_A, 2, 9000)
+    let hb = bind(svc, PORT_B, 2, 9000)
+    let body: [u8] = "hello B"
+    send(PORT_A, APP_SEND_TO, 0, ha, 9000, v4(ADDR_B), body)
+    svc.service(2)
+    assert drv_take() == 0, "nothing reaches the wire"
+    assert event(PORT_B), "B gets the datagram"
+    assert g_evd.kind == EV_DATAGRAM and g_evd.handle == hb, "on its own port 9000"
+    assert desc_ip(g_evd) == ADDR_A and g_evd.port == 9000, "from A's address and port"
+    assert g_evd.length == body.len as u32 and g_evbuf[6] == 66, "the bytes"
+    0
+
+[[test]]
+fn test_ports_reach_each_other_by_ip_over_tcp() -> i32
+    let svc = started()
+    port(svc, PORT_A)
+    port(svc, PORT_B)
+    let lb = listen(svc, PORT_B, 2, 80)
+    send(PORT_A, APP_CONNECT, 3, 0, 80, v4(ADDR_B), nothing())
+    send(PORT_B, APP_ACCEPT, 4, lb, 0, app_addr_none(), nothing())
+    for t in 0..4
+        svc.service(2 + t as u64)
+    assert drv_take() == 0, "the handshake never reaches the wire"
+    expect(PORT_A, EV_CONNECTED, 3, 0)
+    let stream_a = g_evd.handle
+    expect(PORT_B, EV_ACCEPTED, 4, 0)
+    assert desc_ip(g_evd) == ADDR_A, "B sees A's address"
+    let body: [u8] = "over lx0"
+    send(PORT_A, APP_WRITE, 5, stream_a, 0, app_addr_none(), body)
+    for t in 0..4
+        svc.service(10 + t as u64)
+    assert event(PORT_B), "B reads"
+    assert g_evd.kind == EV_STREAM and g_evd.length == body.len as u32, "the stream bytes"
+    0
+
+[[test]]
+fn test_a_port_pings_another_port() -> i32
+    let svc = started()
+    port(svc, PORT_A)
+    port(svc, PORT_B)
+    let body: [u8] = "echo"
+    send(PORT_A, APP_PING, 7, 0, 0, v4(ADDR_B), body)
+    svc.service(2)
+    svc.service(3)
+    expect(PORT_A, EV_PING_REPLY, 7, 0)
+    assert desc_ip(g_evd) == ADDR_B, "B's address answered"
+    0
+
+[[test]]
+fn test_the_host_reaches_a_port_from_netds_lx0_address() -> i32
+    let svc = started()
+    attach(svc, HOST)
+    port(svc, PORT_A)
+    let hh = bind(svc, HOST, 2, 7000)
+    bind(svc, PORT_A, 2, 7000)
+    let body: [u8] = "to A"
+    send(HOST, APP_SEND_TO, 0, hh, 7000, v4(ADDR_A), body)
+    svc.service(2)
+    assert drv_take() == 0, "lx0 is inside netd"
+    assert event(PORT_A), "A gets it"
+    assert desc_ip(g_evd) == GATEWAY, "from 10.88.0.1"
+    0
+
+[[test]]
+fn test_a_port_has_no_ipv6() -> i32
+    let svc = started()
+    port(svc, PORT_A)
+    send(PORT_A, APP_CONNECT, 2, 0, 80, app_addr_v6([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 0), nothing())
+    svc.service(2)
+    expect(PORT_A, EV_ERROR, 2, STATUS_EIO)
+    0
+
+# ---------------------------------------------------------------------------
+# Masquerade
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_a_ports_datagram_leaves_from_the_lease_and_its_reply_returns() -> i32
+    let svc = leased()
+    port(svc, PORT_A)
+    let ha = bind(svc, PORT_A, 2, 5000)
+    let body: [u8] = "query"
+    send(PORT_A, APP_SEND_TO, 0, ha, 53, v4(SERVER_IP), body)
+    svc.service(2)
+    let n = wire_after_arp(svc, 2)
+    assert n > 0, "the datagram leaves"
+    assert got_src() == OUR_IP, "from the lease"
+    assert got_dst() == SERVER_IP, "to the server"
+    let out_port: u16 = be16_get(got(), 34)
+    assert out_port >= NAT_PORT_MIN and out_port <= NAT_PORT_MAX, "from a NAT port"
+    let g: [u8] = got()
+    match udp_parse(g[34..n], OUR_IP, SERVER_IP)
+        Ok(u) =>
+            assert u.dst_port == 53 and u.payload.len == body.len, "a valid datagram, checksum and all"
+        Err(_) =>
+            assert false, "the translated checksum holds"
+    let reply: [u8] = "answer"
+    let f: [u8] = @g_frame
+    inject(udp_frame_write(f, server_link(), our_mac(), SERVER_IP, OUR_IP, 53, out_port, reply))
+    svc.service(3)
+    assert event(PORT_A), "the reply reaches A"
+    assert g_evd.kind == EV_DATAGRAM and g_evd.handle == ha, "on its port 5000"
+    assert desc_ip(g_evd) == SERVER_IP and g_evd.port == 53, "from the server"
+    0
+
+[[test]]
+fn test_a_ports_ping_leaves_from_the_lease_and_its_reply_returns() -> i32
+    let svc = leased()
+    port(svc, PORT_A)
+    let body: [u8] = "abcd"
+    send(PORT_A, APP_PING, 5, 0, 0, v4(SERVER_IP), body)
+    svc.service(2)
+    let n = wire_after_arp(svc, 2)
+    assert n > 0, "the echo leaves"
+    assert got_src() == OUR_IP and got_proto() == 1, "an ICMP echo from the lease"
+    let id: u16 = be16_get(got(), 38)
+    let seq: u16 = be16_get(got(), 40)
+    let f: [u8] = @g_frame
+    inject(icmp_echo_reply_frame_write(f, server_link(), our_mac(), SERVER_IP, OUR_IP, id, seq, body))
+    svc.service(3)
+    expect(PORT_A, EV_PING_REPLY, 5, 0)
+    0
+
+[[test]]
+fn test_an_echo_request_to_the_lease_is_the_hosts_to_answer() -> i32
+    let svc = leased()
+    port(svc, PORT_A)
+    let body: [u8] = "abcd"
+    send(PORT_A, APP_PING, 5, 0, 0, v4(SERVER_IP), body)
+    svc.service(2)
+    wire_after_arp(svc, 2)
+    let id: u16 = be16_get(got(), 38)
+    # The server pings us with the identifier A's mapping holds.
+    let f: [u8] = @g_frame
+    inject(icmp_echo_request_frame_write(f, server_link(), our_mac(), SERVER_IP, OUR_IP, id, 1, body))
+    svc.service(3)
+    assert drv_take() > 0, "netd answers"
+    assert got_src() == OUR_IP and got()[34] == 0, "an echo reply from the lease"
+    assert not event(PORT_A), "A is not handed the request"
+    0
+
+# ---------------------------------------------------------------------------
+# Publishing (-p)
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_a_published_port_delivers_a_host_connection_to_a_port() -> i32
+    let svc = leased()
+    attach(svc, HOST)
+    port(svc, PORT_A)
+    let la = listen(svc, PORT_A, 2, 80)
+    publish_req(svc, HOST, 3, 6, 8080, ADDR_A, 80)
+    expect(HOST, EV_BOUND, 3, 0)
+    assert g_evd.port == 8080, "the host port"
+    let empty: [0]u8 = []
+    var syn = Segment.new(50123, 8080, 1000, 0, TCP_SYN, 65535, @empty)
+    let f: [u8] = @g_frame
+    inject(tcp_frame_write(f, server_link(), our_mac(), SERVER_IP, OUR_IP, @syn))
+    svc.service(3)
+    let n = wire_after_arp(svc, 3)
+    assert n > 0, "the SYN-ACK leaves"
+    assert got_src() == OUR_IP, "from the lease"
+    let g: [u8] = got()
+    var their_iss: u32 = 0
+    match parse(g[34..n], OUR_IP, SERVER_IP)
+        Ok(s) =>
+            assert s.src_port == 8080 and s.dst_port == 50123, "from host port 8080"
+            assert s.has(TCP_SYN) and s.has(TCP_ACK), "a SYN-ACK"
+            their_iss = s.seq
+        Err(_) =>
+            assert false, "a valid segment"
+    var ack = Segment.new(50123, 8080, 1001, their_iss +% 1, TCP_ACK, 65535, @empty)
+    inject(tcp_frame_write(f, server_link(), our_mac(), SERVER_IP, OUR_IP, @ack))
+    svc.service(3)
+    send(PORT_A, APP_ACCEPT, 4, la, 0, app_addr_none(), nothing())
+    svc.service(4)
+    expect(PORT_A, EV_ACCEPTED, 4, 0)
+    assert desc_ip(g_evd) == SERVER_IP and g_evd.port == 50123, "A sees the real client"
+    0
+
+[[test]]
+fn test_a_port_has_no_right_to_publish() -> i32
+    let svc = leased()
+    port(svc, PORT_A)
+    port(svc, PORT_B)
+    publish_req(svc, PORT_A, 2, 6, 8080, ADDR_B, 80)
+    expect(PORT_A, EV_ERROR, 2, STATUS_EPERM)
+    publish_req(svc, PORT_A, 3, 6, 8080, ADDR_A, 80)
+    expect(PORT_A, EV_ERROR, 3, STATUS_EPERM)
+    0
+
+[[test]]
+fn test_publish_refuses_an_unassigned_address_and_a_taken_port() -> i32
+    let svc = leased()
+    attach(svc, HOST)
+    port(svc, PORT_A)
+    publish_req(svc, HOST, 2, 17, 5353, 0x0A580009, 53)
+    expect(HOST, EV_ERROR, 2, STATUS_EADDRNOTAVAIL)
+    bind(svc, HOST, 3, 5353)
+    publish_req(svc, HOST, 4, 17, 5353, ADDR_A, 53)
+    expect(HOST, EV_ERROR, 4, STATUS_EEXIST)
+    publish_req(svc, HOST, 5, 17, 5354, ADDR_A, 53)
+    expect(HOST, EV_BOUND, 5, 0)
+    send(HOST, APP_BIND, 6, 0, 5354, app_addr_none(), nothing())
+    svc.service(2)
+    expect(HOST, EV_ERROR, 6, STATUS_EEXIST)
+    0
+
+[[test]]
+fn test_publish_refuses_the_ephemeral_range_host_connections_draw_from() -> i32
+    let svc = leased()
+    attach(svc, HOST)
+    port(svc, PORT_A)
+    publish_req(svc, HOST, 2, 6, 49152, ADDR_A, 80)
+    expect(HOST, EV_ERROR, 2, STATUS_EINVAL)
+    publish_req(svc, HOST, 3, 6, 65535, ADDR_A, 80)
+    expect(HOST, EV_ERROR, 3, STATUS_EINVAL)
+    publish_req(svc, HOST, 4, 6, 49151, ADDR_A, 80)
+    expect(HOST, EV_BOUND, 4, 0)
+    0
+
+[[test]]
+fn test_closing_the_rule_or_the_port_unpublishes() -> i32
+    let svc = leased()
+    attach(svc, HOST)
+    port(svc, PORT_A)
+    publish_req(svc, HOST, 2, 17, 6000, ADDR_A, 60)
+    expect(HOST, EV_BOUND, 2, 0)
+    let rule: u32 = g_evd.handle
+    send(HOST, APP_CLOSE, 3, rule, 0, app_addr_none(), nothing())
+    svc.service(2)
+    expect(HOST, EV_CLOSED, 3, 0)
+    assert g_evd.port == 6000, "the rule's host port"
+    bind(svc, HOST, 4, 6000)
+    0
+
+[[test]]
+fn test_a_port_that_goes_away_takes_its_rules_with_it() -> i32
+    let svc = leased()
+    attach(svc, HOST)
+    port(svc, PORT_A)
+    publish_req(svc, HOST, 2, 17, 6100, ADDR_A, 61)
+    expect(HOST, EV_BOUND, 2, 0)
+    let gone: [1]WaitEvent = [WaitEvent { handle: (30 + PORT_A) as u64, bits: EVENT_PEER_CLOSE, grant: 0 }]
+    svc.app_wake(@gone)
+    svc.service(2)
+    assert svc.lx0_port(slot(svc, HOST)).is_none(), "the host is still the host"
+    bind(svc, HOST, 3, 6100)
+    0
+
+[[test]]
+fn test_a_listener_hears_only_its_own_address() -> i32
+    let svc = leased()
+    attach(svc, HOST)
+    port(svc, PORT_A)
+    port(svc, PORT_B)
+    let lh = listen(svc, HOST, 2, 80)
+    let la = listen(svc, PORT_A, 2, 80)
+    send(PORT_B, APP_CONNECT, 3, 0, 80, v4(ADDR_A), nothing())
+    send(PORT_A, APP_ACCEPT, 4, la, 0, app_addr_none(), nothing())
+    send(HOST, APP_ACCEPT, 4, lh, 0, app_addr_none(), nothing())
+    for t in 0..4
+        svc.service(2 + t as u64)
+    expect(PORT_B, EV_CONNECTED, 3, 0)
+    expect(PORT_A, EV_ACCEPTED, 4, 0)
+    assert desc_ip(g_evd) == ADDR_B, "A's listener took B's connection"
+    assert not event(HOST), "the host's listener on 80 heard nothing"
+    0
+
+[[test]]
+fn test_host_echo_identifiers_stay_out_of_the_nat_range() -> i32
+    let svc = leased()
+    attach(svc, HOST)
+    svc.ping_ident = NAT_PORT_MIN - 1
+    let body: [u8] = "abcd"
+    send(HOST, APP_PING, 2, 0, 0, v4(SERVER_IP), body)
+    svc.service(2)
+    assert wire_after_arp(svc, 2) > 0, "the echo leaves"
+    let id: u16 = be16_get(got(), 38)
+    assert id > NAT_PORT_MAX, "a host echo's identifier is never a mapping's"
+    0
+
+[[test]]
+fn test_lx0_takes_a_configured_subnet_until_a_port_opens() -> i32
+    let svc = started()
+    let cfg: BridgeConfig = match BridgeConfig.new(0x0A630000, 24)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "10.99.0.0/24 is a subnet"
+            BridgeConfig.default()
+    match svc.set_lx0(cfg)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "no port is open yet"
+    assert port(svc, PORT_A) == 0x0A630002, "the first host on the configured subnet"
+    match svc.set_lx0(BridgeConfig.default())
+        Ok(_) =>
+            assert false, "a port is open"
+        Err(e) =>
+            assert e == Lx0ConfigError.PortsOpen, "PortsOpen"
+    0
+
+[[test]]
+fn test_the_uplink_cannot_speak_as_a_bridge_port() -> i32
+    let svc = leased()
+    attach(svc, HOST)
+    port(svc, PORT_A)
+    let ha = bind(svc, PORT_A, 2, 5000)
+    let body: [u8] = "query"
+    send(PORT_A, APP_SEND_TO, 0, ha, 53, v4(SERVER_IP), body)
+    svc.service(2)
+    wire_after_arp(svc, 2)
+    let out_port: u16 = be16_get(got(), 34)
+    let hh = bind(svc, HOST, 3, 7000)
+    let spoof: [u8] = "spoof"
+    let f: [u8] = @g_frame
+    inject(udp_frame_write(f, server_link(), our_mac(), ADDR_B, OUR_IP, 53, out_port, spoof))
+    inject(udp_frame_write(f, server_link(), our_mac(), ADDR_B, OUR_IP, 9, 7000, spoof))
+    svc.service(3)
+    assert not event(PORT_A), "a frame from the uplink claiming port B never reaches A"
+    assert not event(HOST), "nor a host socket"
+    assert hh != 0, "the host socket was bound"
+    0
+
+[[test]]
+fn test_the_sntp_client_port_is_never_a_mapping_or_a_rule() -> i32
+    let svc = leased()
+    attach(svc, HOST)
+    port(svc, PORT_A)
+    assert svc.in_use(NatProto.Udp, SNTP_CLIENT_PORT), "a mapping never takes it"
+    publish_req(svc, HOST, 2, 17, SNTP_CLIENT_PORT, ADDR_A, 123)
+    expect(HOST, EV_ERROR, 2, STATUS_EEXIST)
+    0
+
+[[test]]
+fn test_a_ports_broadcast_stays_off_the_uplink() -> i32
+    let svc = leased()
+    port(svc, PORT_A)
+    let ha = bind(svc, PORT_A, 2, 5000)
+    let body: [u8] = "hello"
+    send(PORT_A, APP_SEND_TO, 0, ha, 9, v4(IPV4_BROADCAST), body)
+    svc.service(2)
+    assert drv_take() == 0, "nothing leaves the uplink"
+    0
+
+[[test]]
+fn test_publish_refuses_a_port_a_host_connection_still_uses() -> i32
+    let svc = leased()
+    attach(svc, HOST)
+    port(svc, PORT_A)
+    let lh = listen(svc, HOST, 2, 8000)
+    let empty: [0]u8 = []
+    var syn = Segment.new(50200, 8000, 1000, 0, TCP_SYN, 65535, @empty)
+    let f: [u8] = @g_frame
+    inject(tcp_frame_write(f, server_link(), our_mac(), SERVER_IP, OUR_IP, @syn))
+    svc.service(3)
+    let n = wire_after_arp(svc, 3)
+    let g: [u8] = got()
+    var their_iss: u32 = 0
+    match parse(g[34..n], OUR_IP, SERVER_IP)
+        Ok(s) =>
+            their_iss = s.seq
+        Err(_) =>
+            assert false, "a SYN-ACK"
+    var ack = Segment.new(50200, 8000, 1001, their_iss +% 1, TCP_ACK, 65535, @empty)
+    inject(tcp_frame_write(f, server_link(), our_mac(), SERVER_IP, OUR_IP, @ack))
+    svc.service(3)
+    send(HOST, APP_ACCEPT, 3, lh, 0, app_addr_none(), nothing())
+    svc.service(4)
+    expect(HOST, EV_ACCEPTED, 3, 0)
+    send(HOST, APP_CLOSE, 4, lh, 0, app_addr_none(), nothing())
+    svc.service(4)
+    expect(HOST, EV_CLOSED, 4, 0)
+    assert svc.in_use(NatProto.Tcp, 8000), "a mapping never takes it either"
+    publish_req(svc, HOST, 5, 6, 8000, ADDR_A, 80)
+    expect(HOST, EV_ERROR, 5, STATUS_EEXIST)
+    0

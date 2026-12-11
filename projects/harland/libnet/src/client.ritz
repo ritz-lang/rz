@@ -4,7 +4,8 @@
 # net_bind, net_send_to, net_recv_from, net_ping and net_close, the five
 # datagram calls the first cutover's ring-3 tools use, plus the TCP stream
 # calls (tcp_connect, tcp_listen, tcp_accept, tcp_read, tcp_write,
-# tcp_shutdown, tcp_release) of docs/TCP.md "App ABI". Both use the same
+# tcp_shutdown, tcp_release) of docs/TCP.md "App ABI", and the lx0 bridge
+# calls (lx0_port, lx0_publish) of docs/OCI.md section 5. All use the same
 # exchange, pump and one-outstanding-reply rule; libnet.tcp is the typed
 # face of the stream calls. Each call is non-blocking:
 # a reply-producing call (net_bind, net_ping, net_close) returns Pending
@@ -30,9 +31,9 @@
 # that is a ritz0/clang limit, not a language rule, so the payload bytes
 # are kept out of any struct that lives in a dynamically indexed array.
 
-import net_abi.app { AppDesc, AppAddr, APP_ADDR_NONE, APP_ADDR_V4, APP_ADDR_V6, app_addr_none, app_addr_v4, app_addr_v6, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE, AppKeepalive, APP_REQ_SLOT, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, MAX_ENDPOINTS, PING_DEADLINE_MS }
+import net_abi.app { AppDesc, AppAddr, APP_ADDR_NONE, APP_ADDR_V4, APP_ADDR_V6, app_addr_none, app_addr_v4, app_addr_v6, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE, AppKeepalive, APP_PORT, APP_PUBLISH, AppPublishReq, APP_REQ_SLOT, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, EV_PORT, MAX_ENDPOINTS, PING_DEADLINE_MS }
 import libnet.ring { AppRing, AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, APP_COPY_MAX }
-import libnet.error { NetError, net_error, ERRNO_NFILE }
+import libnet.error { NetError, net_error, Lx0Error, lx0_error, ERRNO_NFILE }
 import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr, Ipv6Addr }
 import ritzlib.option
 
@@ -49,6 +50,11 @@ const EP_FREE: u8 = 0
 const EP_UDP: u8 = 1
 const EP_STREAM: u8 = 2
 const EP_LISTENER: u8 = 3
+const EP_RULE: u8 = 4                # an lx0 publish rule; net_close removes it
+
+# The IP protocol numbers APP_PUBLISH's payload names (RFC 790).
+const IPPROTO_TCP: u8 = 6
+const IPPROTO_UDP: u8 = 17
 
 # The stream chunks drain() copies off the event ring into handle queues
 # before it stops. What is left stays in the ring, which the service reads
@@ -219,6 +225,30 @@ pub enum TcpRequestOutcome
     Sent
     Pending                          # the request ring is full; retry
     Failed(NetError)
+
+# What lx0_port found: this attachment's bridge address once netd made it
+# a port.
+pub enum PortOutcome
+    Port(Ipv4Addr)
+    Pending
+    Failed(Lx0Error)
+
+# The transport a published host port forwards.
+pub enum PublishProto
+    Tcp
+    Udp
+
+# What lx0_publish found: the rule's handle, which net_close removes.
+pub enum PublishOutcome
+    Published(u32)
+    Pending
+    Failed(Lx0Error)
+
+# Where a bridge request's pump stands.
+enum Pump
+    Reply(ReplyEvent)
+    Pending
+    Gone                             # the exchange closed or refused the request
 
 # One app's attachment: the two rings plus every bit of state the five
 # calls share. One outstanding reply-producing call at a time (net_abi:
@@ -1086,3 +1116,75 @@ impl NetExchange
                 self.published += 1
             _ => pass
         self.free_slot(hidx)
+
+    # ---- The lx0 bridge (docs/OCI.md section 5) ------------------------
+
+    # Publish the one reply-producing request `kind` unless it is already
+    # in flight, then drain for its reply.
+    fn pump(self: @&NetExchange, kind: u16, port: u16, addr: AppAddr, payload: [u8]) -> Pump
+        if self.peer_closed
+            return Pump.Gone
+        if self.outstanding_id == 0
+            let id = self.alloc_id()
+            match self.req.publish(kind, id, 0, port, 0, addr, payload)
+                AppPublish.Done =>
+                    self.published += 1
+                AppPublish.Full => return Pump.Pending
+                AppPublish.BadLength => return Pump.Gone
+                AppPublish.Close(_) =>
+                    self.peer_closed = true
+                    return Pump.Gone
+            self.outstanding_id = id
+        if not self.drain()
+            return Pump.Pending
+        match self.pending_reply
+            Some(ev) =>
+                self.pending_reply = None
+                self.outstanding_id = 0
+                Pump.Reply(ev)
+            None => Pump.Pending
+
+    # `APP_PORT`: make this attachment a port on the lx0 bridge. Port(addr)
+    # once netd assigned the address; the attachment's sockets bind there
+    # from then on. Busy while it already holds sockets.
+    pub fn lx0_port(self: @&NetExchange) -> PortOutcome
+        let empty: [0]u8 = []
+        let ev = match self.pump(APP_PORT, 0, app_addr_none(), @empty)
+            Pump.Reply(e) => e
+            Pump.Pending => return PortOutcome.Pending
+            Pump.Gone => return PortOutcome.Failed(Lx0Error.Io)
+        if ev.kind == EV_PORT and ev.addr.family == APP_ADDR_V4
+            return PortOutcome.Port(Ipv4Addr.from_octets(ev.addr.v4_octets()))
+        if ev.kind == EV_ERROR
+            return PortOutcome.Failed(lx0_error(ev.status as i32))
+        PortOutcome.Failed(Lx0Error.Io)
+
+    # `APP_PUBLISH`: forward host port `host_port` to `inside`, a bridge
+    # port's address and port (`-p host:inside`). Needs the right to listen
+    # on the host, which a bridge port lacks (NoRight). Published(handle)
+    # names the rule; net_close(handle) removes it.
+    # Full, unasked, when no handle slot is free for the rule.
+    pub fn lx0_publish(
+        self: @&NetExchange, proto: PublishProto, host_port: u16, inside: SocketAddr
+    ) -> PublishOutcome
+        let at: Ipv4Addr = match inside.ip()
+            IpAddr.V4(v) => v
+            IpAddr.V6(_) => return PublishOutcome.Failed(Lx0Error.Invalid)
+        if self.outstanding_id == 0 and self.find_handle(0).is_none()
+            return PublishOutcome.Failed(Lx0Error.Full)
+        let number: u8 = match proto
+            Tcp => IPPROTO_TCP
+            Udp => IPPROTO_UDP
+        let req = AppPublishReq { protocol: number, inside_port: inside.port() }
+        let payload: [4]u8 = req.encode()
+        let ev = match self.pump(APP_PUBLISH, host_port, app_addr_v4(at.octets()), @payload)
+            Pump.Reply(e) => e
+            Pump.Pending => return PublishOutcome.Pending
+            Pump.Gone => return PublishOutcome.Failed(Lx0Error.Io)
+        if ev.kind == EV_BOUND
+            match self.claim_slot(ev.handle, EP_RULE, app_addr_v4(at.octets()), inside.port())
+                Some(_) => return PublishOutcome.Published(ev.handle)
+                None => return PublishOutcome.Failed(Lx0Error.Full)
+        if ev.kind == EV_ERROR
+            return PublishOutcome.Failed(lx0_error(ev.status as i32))
+        PublishOutcome.Failed(Lx0Error.Io)

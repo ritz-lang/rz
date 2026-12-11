@@ -1,0 +1,202 @@
+# lx0: netd's internal bridge (harland docs/OCI.md section 5). A private
+# IPv4 subnet, 10.88.0.0/16 unless configured, whose first host address is
+# netd's own (the gateway) and on which each attachment that asks gets a
+# port: an address netd assigns, with no DHCP round trip, and the MAC that
+# address names (net_abi.app's lx0_mac). The port table is lx0's neighbour
+# table too: a destination on the subnet resolves here, never by ARP.
+#
+# Pure: netsvc asks where a destination leads (dest, mac_dest) and routes,
+# translates and delivers itself.
+
+import net_abi.app { lx0_mac }
+import netstack.app { APP_ATTACH_CAP }
+import netstack.ethernet { MacAddr, mac_eq }
+
+# The default subnet and prefix length.
+pub const LX0_SUBNET: u32 = 0x0A580000       # 10.88.0.0
+pub const LX0_PREFIX: u8 = 16
+
+# Ports at once: every attachment can be one.
+pub const BRIDGE_PORT_CAP: i64 = APP_ATTACH_CAP
+
+# The widest and narrowest subnets: a /8, and a /30 (the gateway and one
+# port between the network and broadcast addresses).
+const PREFIX_MIN: u8 = 8
+const PREFIX_MAX: u8 = 30
+
+# Why a subnet is not configurable.
+pub enum ConfigError
+    Prefix                           # outside PREFIX_MIN..=PREFIX_MAX
+    HostBits                         # the subnet address has host bits set
+
+# The subnet lx0 runs on.
+pub struct BridgeConfig
+    subnet: u32
+    prefix: u8
+
+impl BridgeConfig
+    pub fn default() -> BridgeConfig
+        BridgeConfig { subnet: LX0_SUBNET, prefix: LX0_PREFIX }
+
+    # The subnet `subnet`/`prefix`, checked.
+    pub fn new(subnet: u32, prefix: u8) -> Result<BridgeConfig, ConfigError>
+        if prefix < PREFIX_MIN or prefix > PREFIX_MAX
+            return Err(ConfigError.Prefix)
+        let cfg = BridgeConfig { subnet: subnet, prefix: prefix }
+        if (subnet & cfg.mask()) != subnet
+            return Err(ConfigError.HostBits)
+        Ok(cfg)
+
+    pub fn mask(self: @BridgeConfig) -> u32
+        0xFFFFFFFF << (32 - self.prefix) as u32
+
+    pub fn contains(self: @BridgeConfig, addr: u32) -> bool
+        (addr & self.mask()) == self.subnet
+
+    # netd's own address on lx0: the subnet's first host.
+    pub fn gateway(self: @BridgeConfig) -> u32
+        self.subnet + 1
+
+    pub fn broadcast(self: @BridgeConfig) -> u32
+        self.subnet | (self.mask() ^ 0xFFFFFFFF)
+
+# Why a port does not open.
+pub enum BridgeError
+    AlreadyPort                      # this attachment has one
+    Full                             # BRIDGE_PORT_CAP ports are open
+    Exhausted                        # every port address of the subnet is in use
+
+# One open port: the attachment slot it belongs to and its address.
+pub struct BridgePort
+    owner: i64
+    addr: u32
+
+impl BridgePort
+    pub fn mac(self: @BridgePort) -> MacAddr
+        lx0_mac(addr_octets(self.addr))
+
+# Where an IPv4 destination leads on lx0.
+pub enum Lx0Dest
+    Gateway                          # netd's own lx0 address
+    Port(BridgePort)                 # an open port
+    Nowhere                          # on the subnet, no port there
+    Off                              # not on lx0
+
+struct PortSlot
+    live: bool
+    port: BridgePort
+
+pub struct Bridge
+    cfg: BridgeConfig
+    slots: [BRIDGE_PORT_CAP]PortSlot
+    # The host part the next open tries first. It only moves forward, so
+    # a closed port's address is the last to be handed out again and a
+    # peer's stale traffic does not reach its successor at once.
+    cursor: u32
+
+fn addr_octets(addr: u32) -> [4]u8
+    [
+        (addr >> 24) as u8, ((addr >> 16) & 0xFF) as u8,
+        ((addr >> 8) & 0xFF) as u8, (addr & 0xFF) as u8,
+    ]
+
+impl Bridge
+    # A bridge on `cfg` with no ports.
+    pub fn new(cfg: BridgeConfig) -> Bridge
+        var b = Bridge { cfg: cfg, cursor: 2 }
+        for i in 0..BRIDGE_PORT_CAP
+            b.slots[i].live = false
+        b
+
+    pub fn config(self: @Bridge) -> BridgeConfig
+        self.cfg
+
+    # A port for attachment `owner`, at the next free address after the
+    # cursor.
+    pub fn open(self: @&Bridge, owner: i64) -> Result<BridgePort, BridgeError>
+        if self.port_of(owner).is_some()
+            return Err(BridgeError.AlreadyPort)
+        let free: i64 = match self.free_slot()
+            Some(i) => i
+            None => return Err(BridgeError.Full)
+        let addr: u32 = match self.free_addr()
+            Some(a) => a
+            None => return Err(BridgeError.Exhausted)
+        let port = BridgePort { owner: owner, addr: addr }
+        self.slots[free] = PortSlot { live: true, port: port }
+        Ok(port)
+
+    # Close `owner`'s port; the port it had, or None.
+    pub fn close(self: @&Bridge, owner: i64) -> Option<BridgePort>
+        for i in 0..BRIDGE_PORT_CAP
+            if self.slots[i].live and self.slots[i].port.owner == owner
+                self.slots[i].live = false
+                return Some(self.slots[i].port)
+        None
+
+    # Whether any attachment holds a port.
+    pub fn has_ports(self: @Bridge) -> bool
+        for i in 0..BRIDGE_PORT_CAP
+            if self.slots[i].live
+                return true
+        false
+
+    fn free_slot(self: @Bridge) -> Option<i64>
+        for i in 0..BRIDGE_PORT_CAP
+            if not self.slots[i].live
+                return Some(i)
+        None
+
+    pub fn port_of(self: @Bridge, owner: i64) -> Option<BridgePort>
+        for i in 0..BRIDGE_PORT_CAP
+            if self.slots[i].live and self.slots[i].port.owner == owner
+                return Some(self.slots[i].port)
+        None
+
+    pub fn port_at(self: @Bridge, addr: u32) -> Option<BridgePort>
+        for i in 0..BRIDGE_PORT_CAP
+            if self.slots[i].live and self.slots[i].port.addr == addr
+                return Some(self.slots[i].port)
+        None
+
+    pub fn port_with_mac(self: @Bridge, mac: MacAddr) -> Option<BridgePort>
+        for i in 0..BRIDGE_PORT_CAP
+            if self.slots[i].live and mac_eq(self.slots[i].port.mac(), mac)
+                return Some(self.slots[i].port)
+        None
+
+    pub fn gateway_mac(self: @Bridge) -> MacAddr
+        lx0_mac(addr_octets(self.cfg.gateway()))
+
+    # Where IPv4 destination `dst` leads.
+    pub fn dest(self: @Bridge, dst: u32) -> Lx0Dest
+        if not self.cfg.contains(dst)
+            return Lx0Dest.Off
+        if dst == self.cfg.gateway()
+            return Lx0Dest.Gateway
+        match self.port_at(dst)
+            Some(p) => Lx0Dest.Port(p)
+            None => Lx0Dest.Nowhere
+
+    # Where a frame to MAC `mac` leads: the gateway, a port, or Off.
+    pub fn mac_dest(self: @Bridge, mac: MacAddr) -> Lx0Dest
+        if mac_eq(mac, self.gateway_mac())
+            return Lx0Dest.Gateway
+        match self.port_with_mac(mac)
+            Some(p) => Lx0Dest.Port(p)
+            None => Lx0Dest.Off
+
+    # The first address from the cursor on that no port holds, wrapping
+    # once over the host parts 2..broadcast-1; the cursor moves past it.
+    fn free_addr(self: @&Bridge) -> Option<u32>
+        let hosts: u32 = self.cfg.mask() ^ 0xFFFFFFFF          # the broadcast's host part
+        let span: u32 = hosts - 2                              # host parts 2..hosts-1
+        var i: u32 = 0
+        while i < span
+            let host: u32 = 2 + (self.cursor - 2 + i) % span
+            let addr: u32 = self.cfg.subnet | host
+            if self.port_at(addr).is_none()
+                self.cursor = 2 + (host - 2 + 1) % span
+                return Some(addr)
+            i += 1
+        None

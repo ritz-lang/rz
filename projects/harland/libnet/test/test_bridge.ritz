@@ -1,0 +1,258 @@
+# libnet's lx0 bridge calls against a fake service: this file publishes
+# netd's replies onto the event ring and reads the client's requests off
+# the request ring, as test_client.ritz does.
+
+import net_abi.app {
+    MAX_ENDPOINTS,
+    AppAddr, AppDesc, AppPublishReq, app_addr_none, app_addr_v4, app_publish_req, APP_REGION_SIZE,
+    APP_ADDR_NONE, APP_ADDR_V4, APP_PORT, APP_PUBLISH, EV_PORT, EV_BOUND, EV_CLOSED, EV_ERROR,
+}
+import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, app_req_ring, app_ev_ring }
+import libnet.client { NetExchange, PortOutcome, PublishOutcome, PublishProto, CloseResult }
+import libnet.error { Lx0Error, lx0_error }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr }
+import ritzlib.option
+
+var g_region: [APP_REGION_SIZE / 8]u64
+var g_exchange: NetExchange
+var g_payload: AppBytes
+
+# Zero the region, reset the exchange onto it, and return its address.
+fn reset() -> u64
+    for i in 0..(APP_REGION_SIZE / 8)
+        g_region[i] = 0
+    let region = @g_region as u64
+    g_exchange.init(app_req_ring(region), app_ev_ring(region))
+    region
+
+# Publish one event as netd would.
+[[test_helper]]
+fn reply(svc: @&AppProducer, kind: u16, id: u32, handle: u32, status: i16, addr: AppAddr)
+    let empty: [0]u8 = []
+    match svc.publish(kind, id, handle, 0, status, addr, @empty)
+        AppPublish.Done => pass
+        _ =>
+            assert false, "the event ring takes the reply"
+
+# The next request the client published, its payload in g_payload.
+[[test_helper]]
+fn request(con: @&AppConsumer) -> AppDesc
+    match con.poll()
+        AppPoll.Ready(desc) =>
+            match con.take(desc, @&g_payload)
+                AppTake.Desc(d, _) => d
+                _ =>
+                    assert false, "the request is valid"
+                    desc
+        _ =>
+            assert false, "a request was published"
+            AppDesc { kind: 0, flags: 0, id: 0, handle: 0, port: 0, status: 0, family: 0, _af: [0; 3], addr: [0; 16], scope_id: 0, length: 0, arena_off: 0, _pad: 0 }
+
+fn ten_88(last: u8) -> [4]u8
+    [10, 88, 0, last]
+
+[[test]]
+fn test_lx0_port_asks_once_and_returns_the_assigned_address() -> i32
+    let region = reset()
+    var con = AppConsumer.new(app_req_ring(region))
+    var svc = AppProducer.new(app_ev_ring(region))
+    match g_exchange.lx0_port()
+        PortOutcome.Pending => pass
+        _ =>
+            assert false, "pending until netd answers"
+    let d = request(@&con)
+    assert d.kind == APP_PORT, "an APP_PORT request"
+    assert d.handle == 0, "no handle"
+    assert d.port == 0, "no port"
+    assert d.family == APP_ADDR_NONE, "no address"
+    assert d.length == 0, "no payload"
+    match g_exchange.lx0_port()
+        PortOutcome.Pending => pass
+        _ =>
+            assert false, "still pending"
+    match con.poll()
+        AppPoll.Empty => pass
+        _ =>
+            assert false, "a pending call does not ask again"
+    reply(@&svc, EV_PORT, d.id, 0, 0, app_addr_v4(ten_88(2)))
+    match g_exchange.lx0_port()
+        PortOutcome.Port(a) =>
+            assert a.to_u32() == 0x0A580002, "netd's address"
+        _ =>
+            assert false, "EV_PORT makes this a port"
+    0
+
+[[test]]
+fn test_lx0_port_reports_why_netd_refused() -> i32
+    let region = reset()
+    var con = AppConsumer.new(app_req_ring(region))
+    var svc = AppProducer.new(app_ev_ring(region))
+    g_exchange.lx0_port()
+    let d = request(@&con)
+    reply(@&svc, EV_ERROR, d.id, 0, -16, app_addr_none())
+    match g_exchange.lx0_port()
+        PortOutcome.Failed(e) =>
+            match e
+                Lx0Error.Busy => pass
+                _ =>
+                    assert false, "EBUSY is Busy"
+        _ =>
+            assert false, "EV_ERROR fails the call"
+    0
+
+[[test]]
+fn test_lx0_publish_sends_the_rule_and_close_removes_it() -> i32
+    let region = reset()
+    var con = AppConsumer.new(app_req_ring(region))
+    var svc = AppProducer.new(app_ev_ring(region))
+    let inside = SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(ten_88(2))), 80)
+    match g_exchange.lx0_publish(PublishProto.Tcp, 8080, inside)
+        PublishOutcome.Pending => pass
+        _ =>
+            assert false, "pending until netd answers"
+    let d = request(@&con)
+    assert d.kind == APP_PUBLISH, "an APP_PUBLISH request"
+    assert d.port == 8080, "the host port"
+    assert d.family == APP_ADDR_V4, "an IPv4 inside address"
+    assert d.addr[0] == 10 and d.addr[1] == 88 and d.addr[3] == 2, "the inside address"
+    let bytes: [u8] = @g_payload
+    match app_publish_req(bytes[0..d.length as i64])
+        Some(r) =>
+            assert r.protocol == 6, "TCP"
+            assert r.inside_port == 80, "the inside port"
+        None =>
+            assert false, "the payload decodes"
+    reply(@&svc, EV_BOUND, d.id, 40, 0, app_addr_none())
+    match g_exchange.lx0_publish(PublishProto.Tcp, 8080, inside)
+        PublishOutcome.Published(h) =>
+            assert h == 40, "the rule's handle"
+        _ =>
+            assert false, "EV_BOUND publishes"
+    match g_exchange.net_close(40)
+        CloseResult.Pending => pass
+        _ =>
+            assert false, "the rule is a handle net_close knows"
+    let c = request(@&con)
+    reply(@&svc, EV_CLOSED, c.id, 40, 0, app_addr_none())
+    match g_exchange.net_close(40)
+        CloseResult.Closed => pass
+        _ =>
+            assert false, "EV_CLOSED removes the rule"
+    0
+
+[[test]]
+fn test_lx0_publish_udp_carries_protocol_17() -> i32
+    let region = reset()
+    var con = AppConsumer.new(app_req_ring(region))
+    var svc = AppProducer.new(app_ev_ring(region))
+    let inside = SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(ten_88(3))), 53)
+    g_exchange.lx0_publish(PublishProto.Udp, 5353, inside)
+    let d = request(@&con)
+    let bytes: [u8] = @g_payload
+    match app_publish_req(bytes[0..d.length as i64])
+        Some(r) =>
+            assert r.protocol == 17, "UDP"
+        None =>
+            assert false, "the payload decodes"
+    0
+
+[[test]]
+fn test_lx0_publish_without_the_right_is_no_right() -> i32
+    let region = reset()
+    var con = AppConsumer.new(app_req_ring(region))
+    var svc = AppProducer.new(app_ev_ring(region))
+    let inside = SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(ten_88(2))), 80)
+    g_exchange.lx0_publish(PublishProto.Tcp, 8080, inside)
+    let d = request(@&con)
+    reply(@&svc, EV_ERROR, d.id, 0, -1, app_addr_none())
+    match g_exchange.lx0_publish(PublishProto.Tcp, 8080, inside)
+        PublishOutcome.Failed(e) =>
+            match e
+                Lx0Error.NoRight => pass
+                _ =>
+                    assert false, "EPERM is NoRight"
+        _ =>
+            assert false, "EV_ERROR fails the call"
+    0
+
+[[test]]
+fn test_lx0_publish_with_no_free_slot_is_full_unasked() -> i32
+    let region = reset()
+    var con = AppConsumer.new(app_req_ring(region))
+    var svc = AppProducer.new(app_ev_ring(region))
+    let inside = SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(ten_88(2))), 80)
+    for i in 0..MAX_ENDPOINTS
+        let host: u16 = 9000 + i as u16
+        g_exchange.lx0_publish(PublishProto.Tcp, host, inside)
+        let d = request(@&con)
+        reply(@&svc, EV_BOUND, d.id, 100 + i, 0, app_addr_none())
+        match g_exchange.lx0_publish(PublishProto.Tcp, host, inside)
+            PublishOutcome.Published(_) => pass
+            _ =>
+                assert false, "a rule per slot"
+    match g_exchange.lx0_publish(PublishProto.Tcp, 9999, inside)
+        PublishOutcome.Failed(e) =>
+            match e
+                Lx0Error.Full => pass
+                _ =>
+                    assert false, "Full"
+        _ =>
+            assert false, "no slot is free"
+    match con.poll()
+        AppPoll.Empty => pass
+        _ =>
+            assert false, "nothing was published for a rule it could not hold"
+    0
+
+[[test]]
+fn test_lx0_publish_refuses_an_ipv6_inside_address_unasked() -> i32
+    let region = reset()
+    var con = AppConsumer.new(app_req_ring(region))
+    var svc = AppProducer.new(app_ev_ring(region))
+    let inside = SocketAddr.new(IpAddr.V6(Ipv6Addr.from_bytes([0; 16])), 80)
+    match g_exchange.lx0_publish(PublishProto.Tcp, 8080, inside)
+        PublishOutcome.Failed(e) =>
+            match e
+                Lx0Error.Invalid => pass
+                _ =>
+                    assert false, "Invalid"
+        _ =>
+            assert false, "an IPv6 inside address fails"
+    match con.poll()
+        AppPoll.Empty => pass
+        _ =>
+            assert false, "nothing was published"
+    0
+
+[[test]]
+fn test_lx0_error_names_each_status() -> i32
+    match lx0_error(-1)
+        Lx0Error.NoRight => pass
+        _ =>
+            assert false, "EPERM"
+    match lx0_error(-16)
+        Lx0Error.Busy => pass
+        _ =>
+            assert false, "EBUSY"
+    match lx0_error(-17)
+        Lx0Error.Exists => pass
+        _ =>
+            assert false, "EEXIST"
+    match lx0_error(-99)
+        Lx0Error.NoAddress => pass
+        _ =>
+            assert false, "EADDRNOTAVAIL"
+    match lx0_error(-23)
+        Lx0Error.Full => pass
+        _ =>
+            assert false, "ENFILE"
+    match lx0_error(-22)
+        Lx0Error.Invalid => pass
+        _ =>
+            assert false, "EINVAL"
+    match lx0_error(-5)
+        Lx0Error.Io => pass
+        _ =>
+            assert false, "any other status"
+    assert Lx0Error.NoRight.message().eq("no right to publish"), "a phrase"
+    0

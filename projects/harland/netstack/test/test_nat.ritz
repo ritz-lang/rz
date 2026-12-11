@@ -1,0 +1,486 @@
+# Host tests of lx0's address translation: masquerade mappings (their
+# ports, reuse and idle timeouts per protocol), the -p publish rules, and
+# the header rewrite with its checksums (harland docs/OCI.md section 5).
+#
+# The checksum oracle is netstack's own frame writers: a translated packet
+# must equal, byte for byte, the packet built from scratch with the
+# translated addresses and ports.
+
+import driver_abi.link { NetInfo }
+import netstack.ethernet { MacAddr, ETH_PAYLOAD_OFF }
+import netstack.udp { udp_frame_write }
+import netstack.icmp { icmp_echo_request_frame_write, icmp_echo_reply_frame_write }
+import netstack.tcp.segment { Segment, TCP_SYN, TCP_ACK, TCP_FIN, TCP_RST, tcp_frame_write }
+import netstack.nat {
+    NatTable, NatError, NatProto, Endpoint, PortInUse, DnatTable, DnatRule, PublishError,
+    Side, Flow, RewriteError,
+    NAT_PORT_MIN, NAT_PORT_MAX, NAT_CAP, NAT_ADDR_CAP, DNAT_CAP,
+    NAT_UDP_IDLE_MS, NAT_TCP_IDLE_MS, NAT_TCP_CLOSING_MS, NAT_TCP_TRANSITORY_MS, NAT_ICMP_IDLE_MS,
+    nat_outbound, ipv4_flow, nat_rewrite,
+}
+
+const PORT_A: u32 = 0x0A580002       # 10.88.0.2
+const PORT_B: u32 = 0x0A580003       # 10.88.0.3
+const UPLINK: u32 = 0x0A00020F       # 10.0.2.15, the lease
+const PEER: u32 = 0x0A000202         # 10.0.2.2
+const SEED: u32 = 0x9E3779B9
+
+# No host socket holds any port.
+struct NothingInUse
+    none: u8
+
+impl PortInUse for NothingInUse
+    fn in_use(self: @NothingInUse, proto: NatProto, port: u16) -> bool
+        false
+
+# Every outside port but `free` is held by a host socket.
+struct OnlyOneFree
+    free: u16
+
+impl PortInUse for OnlyOneFree
+    fn in_use(self: @OnlyOneFree, proto: NatProto, port: u16) -> bool
+        port != self.free
+
+var g_nat: NatTable
+var g_dnat: DnatTable
+var g_a: [256]u8
+var g_b: [256]u8
+
+fn ep(addr: u32, port: u16) -> Endpoint
+    Endpoint { addr: addr, port: port }
+
+[[test_helper]]
+fn mapped(nat: @&NatTable, proto: NatProto, inside: Endpoint, now: u64) -> u16
+    let none = NothingInUse { none: 0 }
+    match nat_outbound(nat, proto, inside, now, @none)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "a mapping is made"
+            0
+
+fn link() -> NetInfo
+    NetInfo { mac: [0x02, 0x52, 10, 88, 0, 2], link_up: 1, device_type: 1, mtu: 1500 }
+
+fn no_mac() -> MacAddr
+    [0, 0, 0, 0, 0, 0]
+
+# The IPv4 packet of a UDP frame built into `buf`.
+fn udp_packet(buf: [u8], src: u32, sport: u16, dst: u32, dport: u16) -> [u8]
+    let body: [u8] = "nat payload"
+    let n = match udp_frame_write(buf, link(), no_mac(), src, dst, sport, dport, body)
+        Ok(len) => len
+        Err(_) => ETH_PAYLOAD_OFF
+    buf[ETH_PAYLOAD_OFF..n]
+
+fn tcp_packet(buf: [u8], src: u32, sport: u16, dst: u32, dport: u16, flags: u8) -> [u8]
+    let body: [u8] = "GET /"
+    let seg = Segment { src_port: sport, dst_port: dport, seq: 1000, ack: 77, flags: flags, window: 512, urgent: 0, options: [0; 40], options_len: 0, payload: body }
+    let n = match tcp_frame_write(buf, link(), no_mac(), src, dst, @seg)
+        Ok(len) => len
+        Err(_) => ETH_PAYLOAD_OFF
+    buf[ETH_PAYLOAD_OFF..n]
+
+fn echo_request(buf: [u8], src: u32, dst: u32, id: u16) -> [u8]
+    let body: [u8] = "ping"
+    let n = match icmp_echo_request_frame_write(buf, link(), no_mac(), src, dst, id, 9, body)
+        Ok(len) => len
+        Err(_) => ETH_PAYLOAD_OFF
+    buf[ETH_PAYLOAD_OFF..n]
+
+fn echo_reply(buf: [u8], src: u32, dst: u32, id: u16) -> [u8]
+    let body: [u8] = "ping"
+    let n = match icmp_echo_reply_frame_write(buf, link(), no_mac(), src, dst, id, 9, body)
+        Ok(len) => len
+        Err(_) => ETH_PAYLOAD_OFF
+    buf[ETH_PAYLOAD_OFF..n]
+
+[[test_helper]]
+fn same_bytes(got: [u8], want: [u8]) -> bool
+    assert got.len == want.len, "same length"
+    for i in 0..got.len
+        if got[i] != want[i]
+            return false
+    true
+
+[[test_helper]]
+fn rewritten(packet: [u8], side: Side, to: Endpoint)
+    match nat_rewrite(packet, side, to)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the packet rewrites"
+
+# ---------------------------------------------------------------------------
+# Masquerade mappings
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_outbound_maps_into_the_nat_range_and_back() -> i32
+    g_nat = NatTable.new(SEED)
+    let out = mapped(@&g_nat, NatProto.Udp, ep(PORT_A, 5000), 0)
+    assert out >= NAT_PORT_MIN and out <= NAT_PORT_MAX, "an outside port in the NAT range"
+    match g_nat.inbound(NatProto.Udp, out, 10)
+        Some(inside) =>
+            assert inside.addr == PORT_A, "back to the port's address"
+            assert inside.port == 5000, "and its own port"
+        None =>
+            assert false, "the reply finds the mapping"
+    assert g_nat.inbound(NatProto.Tcp, out, 10).is_none(), "a mapping is per protocol"
+    0
+
+[[test]]
+fn test_outbound_reuses_a_live_mapping_and_separates_endpoints() -> i32
+    g_nat = NatTable.new(SEED)
+    let first = mapped(@&g_nat, NatProto.Tcp, ep(PORT_A, 40000), 0)
+    let again = mapped(@&g_nat, NatProto.Tcp, ep(PORT_A, 40000), 1000)
+    assert first == again, "endpoint-independent: one inside endpoint, one outside port"
+    let other = mapped(@&g_nat, NatProto.Tcp, ep(PORT_B, 40000), 1000)
+    assert other != first, "another port's same local port gets its own"
+    0
+
+[[test]]
+fn test_outbound_skips_ports_host_sockets_hold() -> i32
+    g_nat = NatTable.new(SEED)
+    let only = OnlyOneFree { free: 41234 }
+    match nat_outbound(@&g_nat, NatProto.Udp, ep(PORT_A, 9), 0, @only)
+        Ok(p) =>
+            assert p == 41234, "the one port no host socket holds"
+        Err(_) =>
+            assert false, "one port is free"
+    match nat_outbound(@&g_nat, NatProto.Udp, ep(PORT_B, 9), 0, @only)
+        Ok(_) =>
+            assert false, "that port is now the NAT's"
+        Err(e) =>
+            assert e == NatError.NoPort, "no outside port left"
+    0
+
+[[test]]
+fn test_outbound_refuses_past_the_table_cap() -> i32
+    g_nat = NatTable.new(SEED)
+    for i in 0..NAT_CAP
+        let addr: u32 = PORT_A + (i / NAT_ADDR_CAP) as u32
+        mapped(@&g_nat, NatProto.Udp, ep(addr, (1000 + i) as u16), 0)
+    let none = NothingInUse { none: 0 }
+    match nat_outbound(@&g_nat, NatProto.Udp, ep(PORT_A + 100, 1), 0, @none)
+        Ok(_) =>
+            assert false, "every mapping is live"
+        Err(e) =>
+            assert e == NatError.Full, "the table is full"
+    0
+
+[[test]]
+fn test_idle_timeouts_per_protocol() -> i32
+    # RFC 4787 REQ-5 (UDP, at least 2 minutes, 5 recommended), RFC 5382
+    # REQ-5 (established TCP, at least 2 h 4 min) and RFC 5508 REQ-1
+    # (ICMP query, at least 60 s).
+    assert NAT_UDP_IDLE_MS >= 120000, "UDP at least 2 min"
+    assert NAT_TCP_IDLE_MS >= 7440000, "TCP at least 2 h 4 min"
+    assert NAT_ICMP_IDLE_MS >= 60000, "ICMP at least 60 s"
+    g_nat = NatTable.new(SEED)
+    let u = mapped(@&g_nat, NatProto.Udp, ep(PORT_A, 1), 0)
+    let t = mapped(@&g_nat, NatProto.Tcp, ep(PORT_A, 2), 0)
+    assert g_nat.inbound(NatProto.Tcp, t, 0).is_some(), "the peer answers"
+    let i = mapped(@&g_nat, NatProto.Icmp, ep(PORT_A, 3), 0)
+    assert g_nat.holds(NatProto.Icmp, i, NAT_ICMP_IDLE_MS - 1), "ICMP just before its timeout"
+    assert not g_nat.holds(NatProto.Icmp, i, NAT_ICMP_IDLE_MS), "ICMP at its timeout"
+    assert g_nat.holds(NatProto.Udp, u, NAT_UDP_IDLE_MS - 1), "UDP just before"
+    assert g_nat.inbound(NatProto.Udp, u, NAT_UDP_IDLE_MS).is_none(), "UDP gone at its timeout"
+    assert g_nat.holds(NatProto.Tcp, t, NAT_TCP_IDLE_MS - 1), "TCP just before"
+    assert not g_nat.holds(NatProto.Tcp, t, NAT_TCP_IDLE_MS), "TCP at its timeout"
+    0
+
+[[test]]
+fn test_one_address_holds_at_most_its_quota_of_mappings() -> i32
+    assert NAT_ADDR_CAP < NAT_CAP, "one port cannot fill the table"
+    g_nat = NatTable.new(SEED)
+    for i in 0..NAT_ADDR_CAP
+        mapped(@&g_nat, NatProto.Udp, ep(PORT_A, (1000 + i) as u16), 0)
+    let none = NothingInUse { none: 0 }
+    match nat_outbound(@&g_nat, NatProto.Tcp, ep(PORT_A, 1), 0, @none)
+        Ok(_) =>
+            assert false, "past A's quota"
+        Err(e) =>
+            assert e == NatError.Quota, "Quota"
+    mapped(@&g_nat, NatProto.Udp, ep(PORT_B, 1), 0)
+    mapped(@&g_nat, NatProto.Udp, ep(PORT_A, 1000), 0)
+    0
+
+[[test]]
+fn test_an_unanswered_tcp_mapping_lives_the_transitory_timeout() -> i32
+    # RFC 5382 REQ-5: a connection not yet established may be dropped
+    # after 4 minutes.
+    assert NAT_TCP_TRANSITORY_MS >= 240000, "at least 4 min"
+    assert NAT_TCP_TRANSITORY_MS < NAT_TCP_IDLE_MS, "shorter than an established flow's"
+    g_nat = NatTable.new(SEED)
+    let t = mapped(@&g_nat, NatProto.Tcp, ep(PORT_A, 4000), 0)
+    mapped(@&g_nat, NatProto.Tcp, ep(PORT_A, 4000), 1000)
+    assert g_nat.holds(NatProto.Tcp, t, 1000 + NAT_TCP_TRANSITORY_MS - 1), "a SYN resent keeps it"
+    assert not g_nat.holds(NatProto.Tcp, t, 1000 + NAT_TCP_TRANSITORY_MS), "no answer: gone"
+    let u = mapped(@&g_nat, NatProto.Tcp, ep(PORT_A, 4001), 0)
+    assert g_nat.inbound(NatProto.Tcp, u, 10).is_some(), "the peer answers"
+    mapped(@&g_nat, NatProto.Tcp, ep(PORT_A, 4001), 20)
+    assert g_nat.holds(NatProto.Tcp, u, 20 + NAT_TCP_IDLE_MS - 1), "answered: the full timeout"
+    0
+
+[[test]]
+fn test_traffic_refreshes_the_idle_timer() -> i32
+    g_nat = NatTable.new(SEED)
+    let u = mapped(@&g_nat, NatProto.Udp, ep(PORT_A, 7), 0)
+    mapped(@&g_nat, NatProto.Udp, ep(PORT_A, 7), NAT_UDP_IDLE_MS - 1)
+    assert g_nat.holds(NatProto.Udp, u, NAT_UDP_IDLE_MS + 10), "an outbound packet restarts it"
+    let later: u64 = 2 * NAT_UDP_IDLE_MS - 2
+    assert g_nat.inbound(NatProto.Udp, u, later).is_some(), "an inbound one is still in time"
+    assert g_nat.holds(NatProto.Udp, u, later + NAT_UDP_IDLE_MS - 1), "and restarts it too"
+    0
+
+[[test]]
+fn test_tcp_close_shortens_the_timeout() -> i32
+    g_nat = NatTable.new(SEED)
+    let t = mapped(@&g_nat, NatProto.Tcp, ep(PORT_A, 3333), 0)
+    assert g_nat.inbound(NatProto.Tcp, t, 0).is_some(), "an established flow"
+    g_nat.note_closing(t, 100)
+    assert g_nat.holds(NatProto.Tcp, t, 100 + NAT_TCP_CLOSING_MS - 1), "a closing flow lingers"
+    assert not g_nat.holds(NatProto.Tcp, t, 100 + NAT_TCP_CLOSING_MS), "then goes"
+    0
+
+[[test]]
+fn test_expired_port_is_reused() -> i32
+    g_nat = NatTable.new(SEED)
+    let only = OnlyOneFree { free: 40001 }
+    match nat_outbound(@&g_nat, NatProto.Udp, ep(PORT_A, 1), 0, @only)
+        Ok(p) =>
+            assert p == 40001, "the first flow takes it"
+        Err(_) =>
+            assert false, "free at first"
+    match nat_outbound(@&g_nat, NatProto.Udp, ep(PORT_B, 2), NAT_UDP_IDLE_MS, @only)
+        Ok(p) =>
+            assert p == 40001, "an expired mapping's port is free again"
+        Err(_) =>
+            assert false, "the first mapping expired"
+    match g_nat.inbound(NatProto.Udp, 40001, NAT_UDP_IDLE_MS + 1)
+        Some(x) =>
+            assert x.addr == PORT_B, "it leads to the new flow"
+        None =>
+            assert false, "the new mapping is live"
+    0
+
+[[test]]
+fn test_forget_drops_a_closed_ports_mappings() -> i32
+    g_nat = NatTable.new(SEED)
+    let a = mapped(@&g_nat, NatProto.Udp, ep(PORT_A, 1), 0)
+    let b = mapped(@&g_nat, NatProto.Udp, ep(PORT_B, 1), 0)
+    g_nat.forget(PORT_A)
+    assert not g_nat.holds(NatProto.Udp, a, 1), "port A's mapping is gone"
+    assert g_nat.holds(NatProto.Udp, b, 1), "port B's stays"
+    0
+
+# ---------------------------------------------------------------------------
+# Publish rules (-p host:inside)
+# ---------------------------------------------------------------------------
+
+fn rule(proto: NatProto, host: u16, inside: Endpoint, owner: i64, handle: u32) -> DnatRule
+    DnatRule { proto: proto, host_port: host, inside: inside, owner: owner, handle: handle }
+
+[[test]]
+fn test_publish_forwards_the_host_port_and_names_the_reply_port() -> i32
+    g_dnat = DnatTable.new()
+    match g_dnat.publish(rule(NatProto.Tcp, 8080, ep(PORT_A, 80), 1, 7))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an unpublished host port"
+    match g_dnat.inbound(NatProto.Tcp, 8080)
+        Some(x) =>
+            assert x.addr == PORT_A, "to port A"
+            assert x.port == 80, "its port 80"
+        None =>
+            assert false, "8080 is published"
+    assert g_dnat.inbound(NatProto.Udp, 8080).is_none(), "TCP only"
+    match g_dnat.reply_port(NatProto.Tcp, ep(PORT_A, 80))
+        Some(p) =>
+            assert p == 8080, "replies leave from 8080"
+        None =>
+            assert false, "port A's 80 is published"
+    assert g_dnat.holds(NatProto.Tcp, 8080), "the host port is taken"
+    0
+
+[[test]]
+fn test_publish_refuses_a_taken_host_port_and_a_full_table() -> i32
+    g_dnat = DnatTable.new()
+    match g_dnat.publish(rule(NatProto.Udp, 53, ep(PORT_A, 53), 1, 1))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "first"
+    match g_dnat.publish(rule(NatProto.Udp, 53, ep(PORT_B, 53), 2, 1))
+        Ok(_) =>
+            assert false, "53/udp is published"
+        Err(e) =>
+            assert e == PublishError.Taken, "Taken"
+    g_dnat = DnatTable.new()
+    for i in 0..DNAT_CAP
+        match g_dnat.publish(rule(NatProto.Tcp, (2000 + i) as u16, ep(PORT_A, 80), 1, i as u32))
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "under the cap"
+    match g_dnat.publish(rule(NatProto.Tcp, 9999, ep(PORT_A, 80), 1, 999))
+        Ok(_) =>
+            assert false, "past the cap"
+        Err(e) =>
+            assert e == PublishError.Full, "Full"
+    0
+
+[[test]]
+fn test_unpublish_and_dropping_an_owner_or_port() -> i32
+    g_dnat = DnatTable.new()
+    g_dnat.publish(rule(NatProto.Tcp, 8080, ep(PORT_A, 80), 1, 5)).ok()
+    g_dnat.publish(rule(NatProto.Tcp, 8443, ep(PORT_A, 443), 1, 6)).ok()
+    g_dnat.publish(rule(NatProto.Tcp, 9000, ep(PORT_B, 80), 2, 1)).ok()
+    assert g_dnat.owned_by(1), "owner 1 has rules"
+    assert not g_dnat.owned_by(3), "owner 3 has none"
+    assert g_dnat.unpublish(1, 99).is_none(), "no such handle"
+    match g_dnat.unpublish(1, 5)
+        Some(r) =>
+            assert r.host_port == 8080, "the rule removed"
+        None =>
+            assert false, "handle 5 is owner 1's"
+    assert not g_dnat.holds(NatProto.Tcp, 8080), "8080 is free"
+    g_dnat.drop_owner(1)
+    assert not g_dnat.holds(NatProto.Tcp, 8443), "owner 1's rules go with it"
+    assert g_dnat.holds(NatProto.Tcp, 9000), "owner 2's stay"
+    g_dnat.drop_inside(PORT_B)
+    assert not g_dnat.holds(NatProto.Tcp, 9000), "a closed port's rules go"
+    0
+
+# ---------------------------------------------------------------------------
+# Header rewrite
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_flow_reads_each_protocols_endpoints() -> i32
+    let u = udp_packet(@g_a, PORT_A, 5000, PEER, 53)
+    match ipv4_flow(u)
+        Ok(f) =>
+            assert f.proto == NatProto.Udp, "UDP"
+            assert f.src.addr == PORT_A and f.src.port == 5000, "source"
+            assert f.dst.addr == PEER and f.dst.port == 53, "destination"
+        Err(_) =>
+            assert false, "a UDP packet"
+    let t = tcp_packet(@g_a, PORT_A, 41000, PEER, 80, TCP_FIN | TCP_ACK)
+    match ipv4_flow(t)
+        Ok(f) =>
+            assert f.proto == NatProto.Tcp, "TCP"
+            assert f.closing(), "a FIN closes"
+        Err(_) =>
+            assert false, "a TCP packet"
+    match ipv4_flow(echo_reply(@g_b, PEER, UPLINK, 7))
+        Ok(f) =>
+            assert not f.echo_request, "a reply is translated"
+        Err(_) =>
+            assert false, "an echo reply"
+    let r = tcp_packet(@g_a, PORT_A, 41000, PEER, 80, TCP_RST)
+    match ipv4_flow(r)
+        Ok(f) =>
+            assert f.closing(), "an RST closes"
+        Err(_) =>
+            assert false, "a TCP packet"
+    let i = echo_request(@g_a, PORT_A, PEER, 0x1234)
+    match ipv4_flow(i)
+        Ok(f) =>
+            assert f.proto == NatProto.Icmp, "ICMP"
+            assert f.src.port == 0x1234 and f.dst.port == 0x1234, "the echo identifier on both sides"
+            assert not f.closing(), "only TCP closes"
+            assert f.echo_request, "a request, which the host answers itself"
+        Err(_) =>
+            assert false, "an echo"
+    0
+
+[[test]]
+fn test_flow_refuses_what_it_cannot_translate() -> i32
+    let u = udp_packet(@g_a, PORT_A, 5000, PEER, 53)
+    match ipv4_flow(u[0..24])
+        Ok(_) =>
+            assert false, "cut inside the UDP header"
+        Err(e) =>
+            assert e == RewriteError.Short, "Short"
+    var frag = udp_packet(@g_b, PORT_A, 5000, PEER, 53)
+    frag[6] = 0x20                   # MF
+    match ipv4_flow(frag)
+        Ok(_) =>
+            assert false, "a fragment has no ports to read"
+        Err(e) =>
+            assert e == RewriteError.Fragment, "Fragment"
+    var gre = udp_packet(@g_b, PORT_A, 5000, PEER, 53)
+    gre[9] = 47
+    match ipv4_flow(gre)
+        Ok(_) =>
+            assert false, "GRE"
+        Err(e) =>
+            assert e == RewriteError.Protocol, "Protocol"
+    0
+
+[[test]]
+fn test_flow_reads_no_further_than_the_ipv4_total_length() -> i32
+    var padded = udp_packet(@g_b, PORT_A, 5000, PEER, 53)
+    padded[2] = 0
+    padded[3] = 24                   # the header and half a UDP header; the rest is padding
+    match ipv4_flow(padded)
+        Ok(_) =>
+            assert false, "Ethernet padding is not a UDP header"
+        Err(e) =>
+            assert e == RewriteError.Short, "Short"
+    var long = udp_packet(@g_b, PORT_A, 5000, PEER, 53)
+    long[2] = 0x05
+    long[3] = 0xDC                   # 1500 bytes claimed
+    match ipv4_flow(long)
+        Ok(_) =>
+            assert false, "a total length past the packet"
+        Err(e) =>
+            assert e == RewriteError.Short, "Short"
+    0
+
+[[test]]
+fn test_rewrite_source_of_udp_matches_a_fresh_packet() -> i32
+    let got = udp_packet(@g_a, PORT_A, 5000, PEER, 53)
+    rewritten(got, Side.Source, ep(UPLINK, 40001))
+    let want = udp_packet(@g_b, UPLINK, 40001, PEER, 53)
+    assert same_bytes(got, want), "addresses, port and both checksums"
+    0
+
+[[test]]
+fn test_rewrite_destination_of_udp_matches_a_fresh_packet() -> i32
+    let got = udp_packet(@g_a, PEER, 53, UPLINK, 40001)
+    rewritten(got, Side.Destination, ep(PORT_A, 5000))
+    let want = udp_packet(@g_b, PEER, 53, PORT_A, 5000)
+    assert same_bytes(got, want), "the reply un-translated"
+    0
+
+[[test]]
+fn test_rewrite_keeps_a_zero_udp_checksum_zero() -> i32
+    let got = udp_packet(@g_a, PORT_A, 5000, PEER, 53)
+    got[26] = 0                      # UDP checksum: 20 + 6
+    got[27] = 0
+    rewritten(got, Side.Source, ep(UPLINK, 40001))
+    assert got[26] == 0 and got[27] == 0, "no checksum stays none"
+    0
+
+[[test]]
+fn test_rewrite_tcp_both_ways_matches_a_fresh_packet() -> i32
+    let out = tcp_packet(@g_a, PORT_A, 41000, PEER, 80, TCP_SYN)
+    rewritten(out, Side.Source, ep(UPLINK, 33000))
+    let want_out = tcp_packet(@g_b, UPLINK, 33000, PEER, 80, TCP_SYN)
+    assert same_bytes(out, want_out), "SNAT"
+    let back = tcp_packet(@g_a, PEER, 50123, UPLINK, 8080, TCP_SYN)
+    rewritten(back, Side.Destination, ep(PORT_A, 80))
+    let want_back = tcp_packet(@g_b, PEER, 50123, PORT_A, 80, TCP_SYN)
+    assert same_bytes(back, want_back), "DNAT"
+    0
+
+[[test]]
+fn test_rewrite_icmp_echo_matches_a_fresh_packet() -> i32
+    let req = echo_request(@g_a, PORT_A, PEER, 0x0101)
+    rewritten(req, Side.Source, ep(UPLINK, 0x8888))
+    let want_req = echo_request(@g_b, UPLINK, PEER, 0x8888)
+    assert same_bytes(req, want_req), "the request leaves with the outside identifier"
+    let rep = echo_reply(@g_a, PEER, UPLINK, 0x8888)
+    rewritten(rep, Side.Destination, ep(PORT_A, 0x0101))
+    let want_rep = echo_reply(@g_b, PEER, PORT_A, 0x0101)
+    assert same_bytes(rep, want_rep), "the reply comes back with the port's"
+    0

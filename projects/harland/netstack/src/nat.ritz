@@ -1,0 +1,461 @@
+# lx0's address translation (harland docs/OCI.md section 5): the
+# masquerade that sends a bridge port's traffic out from the uplink
+# address, the -p rules that forward a host port to a bridge port, and the
+# IPv4 header rewrite both use.
+#
+#   - NatTable: one mapping per inside endpoint (a port's address and its
+#     TCP or UDP port, or an ICMP echo identifier) to an outside port in
+#     NAT_PORT_MIN..=NAT_PORT_MAX, below the ephemeral range host sockets
+#     draw from. Mapping and filtering are endpoint-independent (RFC 4787
+#     REQ-1, REQ-8): any peer may answer through a live mapping. Each
+#     protocol has its own idle timeout, restarted by traffic either way;
+#     a TCP mapping no inbound packet has answered keeps the transitory
+#     one, and a FIN or RST shortens it to the closing one. An expired
+#     mapping is dead where it stands and its port is free again. One
+#     inside address holds at most NAT_ADDR_CAP mappings, so one port
+#     cannot take the whole table from the others.
+#   - DnatTable: the published host ports, each to one inside endpoint, and
+#     the port a published endpoint's replies leave from.
+#   - ipv4_flow reads a packet's protocol and endpoints; nat_rewrite swaps
+#     one side's address and port and patches the IPv4, TCP, UDP or ICMP
+#     checksum incrementally (RFC 1624). An ICMP echo's identifier is its
+#     port on both sides; other ICMP is not translated.
+#
+# Pure: the caller (netsvc) holds the tables and the clock.
+
+import ritzlib.option { Option }
+import netstack.bytes { be16_get, be16_put, be32_get, be32_put }
+import netstack.ipv4 { IPV4_HEADER_MIN }
+
+# The outside ports a mapping takes, inclusive.
+pub const NAT_PORT_MIN: u16 = 32768
+pub const NAT_PORT_MAX: u16 = 49151
+
+# Mappings and publish rules live at once.
+pub const NAT_CAP: i64 = 256
+# Mappings one inside address (one bridge port) may hold at once.
+pub const NAT_ADDR_CAP: i64 = 64
+pub const DNAT_CAP: i64 = 32
+
+# Idle timeouts, ms: RFC 4787 REQ-5 (UDP: 2 min at least, 5 recommended),
+# RFC 5382 REQ-5 (established TCP: 2 h 4 min at least; 4 min before it is
+# established and once it closes) and RFC 5508 REQ-1 (ICMP query: 60 s at
+# least).
+pub const NAT_UDP_IDLE_MS: u64 = 300000
+pub const NAT_TCP_IDLE_MS: u64 = 7440000
+pub const NAT_TCP_TRANSITORY_MS: u64 = 240000
+pub const NAT_TCP_CLOSING_MS: u64 = 240000
+pub const NAT_ICMP_IDLE_MS: u64 = 60000
+
+# The protocols translated, by their IPv4 protocol number.
+pub enum NatProto: u8
+    Icmp = 1
+    Tcp = 6
+    Udp = 17
+
+impl NatProto
+    # How long a mapping lives idle; `answered` once an inbound packet
+    # came through it.
+    fn idle_ms(self: NatProto, answered: bool) -> u64
+        match self
+            Icmp => NAT_ICMP_IDLE_MS
+            Tcp => if answered then NAT_TCP_IDLE_MS else NAT_TCP_TRANSITORY_MS
+            Udp => NAT_UDP_IDLE_MS
+
+# An IPv4 address and a port (an ICMP echo's identifier).
+pub struct Endpoint
+    addr: u32
+    port: u16
+
+# What else holds outside ports: netsvc answers for the host's own sockets,
+# so a mapping never takes a port one of them is bound to.
+pub trait PortInUse
+    fn in_use(self: @Self, proto: NatProto, port: u16) -> bool
+
+# Why no mapping was made.
+pub enum NatError
+    Full                             # NAT_CAP mappings are live
+    Quota                            # the inside address holds NAT_ADDR_CAP
+    NoPort                           # every outside port is taken
+
+struct NatMap
+    live: bool
+    proto: NatProto
+    inside: Endpoint
+    outside: u16
+    answered: bool                   # an inbound packet came through it
+    idle_until: u64                  # dead at this instant, ms
+
+pub struct NatTable
+    maps: [NAT_CAP]NatMap
+    rng: u32                         # where a port search starts; seeded by netd
+
+impl NatTable
+    # No mappings. `seed` (any non-zero value) seeds the port search, so a
+    # peer cannot predict the next outside port.
+    pub fn new(seed: u32) -> NatTable
+        var t = NatTable { rng: seed }
+        for i in 0..NAT_CAP
+            t.maps[i].live = false
+        t
+
+    # The inside endpoint behind outside `port` at `now`, its idle timer
+    # restarted; None when no live mapping holds it.
+    pub fn inbound(self: @&NatTable, proto: NatProto, port: u16, now: u64) -> Option<Endpoint>
+        let i: i64 = self.find_outside(proto, port, now)?
+        self.maps[i].answered = true
+        self.maps[i].idle_until = now + proto.idle_ms(true)
+        Some(self.maps[i].inside)
+
+    # A live mapping holds outside `port` at `now`.
+    pub fn holds(self: @NatTable, proto: NatProto, port: u16, now: u64) -> bool
+        self.find_outside(proto, port, now).is_some()
+
+    # The TCP flow on outside `port` sent or saw a FIN or RST at `now`: it
+    # lives NAT_TCP_CLOSING_MS more at most.
+    pub fn note_closing(self: @&NatTable, port: u16, now: u64)
+        match self.find_outside(NatProto.Tcp, port, now)
+            Some(i) =>
+                let until: u64 = now + NAT_TCP_CLOSING_MS
+                if until < self.maps[i].idle_until
+                    self.maps[i].idle_until = until
+            None => pass
+
+    # Drop every mapping whose inside address is `addr`: its port closed.
+    pub fn forget(self: @&NatTable, addr: u32)
+        for i in 0..NAT_CAP
+            if self.maps[i].live and self.maps[i].inside.addr == addr
+                self.maps[i].live = false
+
+    fn alive(self: @NatTable, i: i64, now: u64) -> bool
+        self.maps[i].live and now < self.maps[i].idle_until
+
+    fn find_outside(self: @NatTable, proto: NatProto, port: u16, now: u64) -> Option<i64>
+        for i in 0..NAT_CAP
+            if self.alive(i, now) and self.maps[i].proto == proto and self.maps[i].outside == port
+                return Some(i)
+        None
+
+    fn find_inside(self: @NatTable, proto: NatProto, inside: Endpoint, now: u64) -> Option<i64>
+        for i in 0..NAT_CAP
+            if self.alive(i, now) and self.maps[i].proto == proto
+                let m: Endpoint = self.maps[i].inside
+                if m.addr == inside.addr and m.port == inside.port
+                    return Some(i)
+        None
+
+    # Live mappings whose inside address is `addr`.
+    fn held_by(self: @NatTable, addr: u32, now: u64) -> i64
+        var n: i64 = 0
+        for i in 0..NAT_CAP
+            if self.alive(i, now) and self.maps[i].inside.addr == addr
+                n += 1
+        n
+
+    fn free_slot(self: @NatTable, now: u64) -> Option<i64>
+        for i in 0..NAT_CAP
+            if not self.alive(i, now)
+                return Some(i)
+        None
+
+    # The next value of the xorshift the port search starts from.
+    fn next_random(self: @&NatTable) -> u32
+        var x: u32 = self.rng
+        if x == 0
+            x = 0x6E617420           # "nat ": xorshift needs a non-zero state
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        self.rng = x
+        x
+
+# The outside port for `inside`'s traffic at `now`: its live mapping, idle
+# timer restarted, or a new one on a port no mapping and nothing `used`
+# names holds, probed from a random start.
+pub fn nat_outbound<U: PortInUse>(
+    nat: @&NatTable, proto: NatProto, inside: Endpoint, now: u64, used: @U
+) -> Result<u16, NatError>
+    match nat.find_inside(proto, inside, now)
+        Some(i) =>
+            nat.maps[i].idle_until = now + proto.idle_ms(nat.maps[i].answered)
+            return Ok(nat.maps[i].outside)
+        None => pass
+    if nat.held_by(inside.addr, now) >= NAT_ADDR_CAP
+        return Err(NatError.Quota)
+    let slot: i64 = match nat.free_slot(now)
+        Some(s) => s
+        None => return Err(NatError.Full)
+    let span: u32 = (NAT_PORT_MAX - NAT_PORT_MIN) as u32 + 1
+    let start: u32 = nat.next_random() % span
+    var k: u32 = 0
+    while k < span
+        let port: u16 = (NAT_PORT_MIN as u32 + (start + k) % span) as u16
+        if not nat.holds(proto, port, now) and not used.in_use(proto, port)
+            nat.maps[slot] = NatMap {
+                live: true, proto: proto, inside: inside, outside: port, answered: false,
+                idle_until: now + proto.idle_ms(false),
+            }
+            return Ok(port)
+        k += 1
+    Err(NatError.NoPort)
+
+# ---------------------------------------------------------------------------
+# Publish rules
+# ---------------------------------------------------------------------------
+
+# One -p rule: host `host_port` of `proto` forwards to `inside`. `owner` is
+# the attachment that published it and `handle` its name there.
+pub struct DnatRule
+    proto: NatProto
+    host_port: u16
+    inside: Endpoint
+    owner: i64
+    handle: u32
+
+# Why a rule was not added.
+pub enum PublishError
+    Taken                            # the host port is published already
+    Full                             # DNAT_CAP rules are live
+
+struct RuleSlot
+    live: bool
+    rule: DnatRule
+
+pub struct DnatTable
+    slots: [DNAT_CAP]RuleSlot
+
+impl DnatTable
+    pub fn new() -> DnatTable
+        var t = DnatTable {}
+        for i in 0..DNAT_CAP
+            t.slots[i].live = false
+        t
+
+    pub fn publish(self: @&DnatTable, rule: DnatRule) -> Result<(), PublishError>
+        if self.holds(rule.proto, rule.host_port)
+            return Err(PublishError.Taken)
+        for i in 0..DNAT_CAP
+            if not self.slots[i].live
+                self.slots[i] = RuleSlot { live: true, rule: rule }
+                return Ok(())
+        Err(PublishError.Full)
+
+    # Remove `owner`'s rule `handle`; the rule, or None.
+    pub fn unpublish(self: @&DnatTable, owner: i64, handle: u32) -> Option<DnatRule>
+        for i in 0..DNAT_CAP
+            let r: DnatRule = self.slots[i].rule
+            if self.slots[i].live and r.owner == owner and r.handle == handle
+                self.slots[i].live = false
+                return Some(self.slots[i].rule)
+        None
+
+    # Remove every rule `owner` published: it detached.
+    pub fn drop_owner(self: @&DnatTable, owner: i64)
+        for i in 0..DNAT_CAP
+            if self.slots[i].live and self.slots[i].rule.owner == owner
+                self.slots[i].live = false
+
+    # Remove every rule to inside address `addr`: its port closed.
+    pub fn drop_inside(self: @&DnatTable, addr: u32)
+        for i in 0..DNAT_CAP
+            if self.slots[i].live and self.slots[i].rule.inside.addr == addr
+                self.slots[i].live = false
+
+    # `owner` has published a rule.
+    pub fn owned_by(self: @DnatTable, owner: i64) -> bool
+        for i in 0..DNAT_CAP
+            if self.slots[i].live and self.slots[i].rule.owner == owner
+                return true
+        false
+
+    pub fn holds(self: @DnatTable, proto: NatProto, host_port: u16) -> bool
+        self.inbound(proto, host_port).is_some()
+
+    # Where host `host_port` forwards to.
+    pub fn inbound(self: @DnatTable, proto: NatProto, host_port: u16) -> Option<Endpoint>
+        for i in 0..DNAT_CAP
+            let r: DnatRule = self.slots[i].rule
+            if self.slots[i].live and r.proto == proto and r.host_port == host_port
+                return Some(self.slots[i].rule.inside)
+        None
+
+    # The host port `inside`'s replies leave from, when a rule publishes it.
+    pub fn reply_port(self: @DnatTable, proto: NatProto, inside: Endpoint) -> Option<u16>
+        for i in 0..DNAT_CAP
+            if self.slots[i].live and self.slots[i].rule.proto == proto
+                let to: Endpoint = self.slots[i].rule.inside
+                if to.addr == inside.addr and to.port == inside.port
+                    return Some(self.slots[i].rule.host_port)
+        None
+
+# ---------------------------------------------------------------------------
+# The header rewrite
+# ---------------------------------------------------------------------------
+
+# Which end of a packet a rewrite changes.
+pub enum Side
+    Source
+    Destination
+
+# Why a packet is not translated.
+pub enum RewriteError
+    Short                            # the headers do not fit the packet
+    Fragment                         # MF or an offset: no transport header to read
+    Protocol                         # not TCP, UDP or an ICMP echo
+
+const TCP_FLAG_FIN: u8 = 0x01
+const TCP_FLAG_RST: u8 = 0x04
+
+# Header offsets: IPv4 from the packet, the rest from the transport header.
+const IP_TOTAL_LEN_OFF: i64 = 2
+const IP_CSUM_OFF: i64 = 10
+const IP_SRC_OFF: i64 = 12
+const IP_DST_OFF: i64 = 16
+const IP_FRAG_MASK: u16 = 0x3FFF                 # MF and the offset
+const TCP_FLAGS_OFF: i64 = 13
+const TCP_CSUM_OFF: i64 = 16
+const TCP_HEADER_MIN: i64 = 20
+const UDP_CSUM_OFF: i64 = 6
+const UDP_HEADER_LEN: i64 = 8
+const ICMP_CSUM_OFF: i64 = 2
+const ICMP_ID_OFF: i64 = 4
+const ICMP_ECHO_LEN: i64 = 8
+const ICMP_ECHO_REPLY: u8 = 0
+const ICMP_ECHO_REQUEST: u8 = 8
+
+# A packet's protocol and its two endpoints; `tcp_flags` is 0 off TCP.
+pub struct Flow
+    proto: NatProto
+    src: Endpoint
+    dst: Endpoint
+    tcp_flags: u8
+    echo_request: bool               # an ICMP echo request, not a reply
+
+impl Flow
+    # A TCP FIN or RST: the flow is ending.
+    pub fn closing(self: @Flow) -> bool
+        (self.tcp_flags & (TCP_FLAG_FIN | TCP_FLAG_RST)) != 0
+
+# Where the transport header starts and which protocol it is.
+struct Transport
+    proto: NatProto
+    at: i64
+
+fn transport(packet: [u8]) -> Result<Transport, RewriteError>
+    if packet.len < IPV4_HEADER_MIN
+        return Err(RewriteError.Short)
+    let header_len: i64 = (packet[0] & 0x0F) as i64 * 4
+    # The header's total length bounds the packet: what follows it on the
+    # wire is Ethernet padding, not transport bytes.
+    let total: i64 = be16_get(packet, IP_TOTAL_LEN_OFF) as i64
+    if header_len < IPV4_HEADER_MIN or header_len > total or total > packet.len
+        return Err(RewriteError.Short)
+    if (be16_get(packet, 6) & IP_FRAG_MASK) != 0
+        return Err(RewriteError.Fragment)
+    let proto: NatProto = match NatProto.from(packet[9])
+        Some(p) => p
+        None => return Err(RewriteError.Protocol)
+    let need: i64 = match proto
+        Tcp => TCP_HEADER_MIN
+        Udp => UDP_HEADER_LEN
+        Icmp => ICMP_ECHO_LEN
+    if header_len + need > total
+        return Err(RewriteError.Short)
+    if proto == NatProto.Icmp
+        let kind: u8 = packet[header_len]
+        if kind != ICMP_ECHO_REQUEST and kind != ICMP_ECHO_REPLY
+            return Err(RewriteError.Protocol)
+    Ok(Transport { proto: proto, at: header_len })
+
+# The protocol and endpoints of IPv4 `packet` (its header already checked
+# or built by us; the checksum is not read).
+pub fn ipv4_flow(packet: [u8]) -> Result<Flow, RewriteError>
+    let t: Transport = transport(packet)?
+    let src: u32 = be32_get(packet, IP_SRC_OFF)
+    let dst: u32 = be32_get(packet, IP_DST_OFF)
+    match t.proto
+        Icmp =>
+            let id: u16 = be16_get(packet, t.at + ICMP_ID_OFF)
+            Ok(Flow {
+                proto: t.proto,
+                src: Endpoint { addr: src, port: id },
+                dst: Endpoint { addr: dst, port: id },
+                tcp_flags: 0,
+                echo_request: packet[t.at] == ICMP_ECHO_REQUEST,
+            })
+        Tcp =>
+            Ok(Flow {
+                proto: t.proto,
+                src: Endpoint { addr: src, port: be16_get(packet, t.at) },
+                dst: Endpoint { addr: dst, port: be16_get(packet, t.at + 2) },
+                tcp_flags: packet[t.at + TCP_FLAGS_OFF],
+                echo_request: false,
+            })
+        Udp =>
+            Ok(Flow {
+                proto: t.proto,
+                src: Endpoint { addr: src, port: be16_get(packet, t.at) },
+                dst: Endpoint { addr: dst, port: be16_get(packet, t.at + 2) },
+                tcp_flags: 0,
+                echo_request: false,
+            })
+
+# Checksum field `hc` after one covered 16-bit word changes from `old` to
+# `new`: RFC 1624 equation 3, HC' = ~(~HC + ~m + m').
+fn csum_replace(hc: u16, old: u16, new: u16) -> u16
+    var sum: u32 = (hc ^ 0xFFFF) as u32 + (old ^ 0xFFFF) as u32 + new as u32
+    sum = (sum & 0xFFFF) + (sum >> 16)
+    sum = (sum & 0xFFFF) + (sum >> 16)
+    (sum as u16) ^ 0xFFFF
+
+# The checksum field at `off` after the 32-bit word `old` became `new`.
+fn csum_replace32(packet: [u8], off: i64, old: u32, new: u32)
+    var hc: u16 = be16_get(packet, off)
+    hc = csum_replace(hc, (old >> 16) as u16, (new >> 16) as u16)
+    hc = csum_replace(hc, (old & 0xFFFF) as u16, (new & 0xFFFF) as u16)
+    be16_put(packet, off, hc)
+
+fn csum_replace16(packet: [u8], off: i64, old: u16, new: u16)
+    be16_put(packet, off, csum_replace(be16_get(packet, off), old, new))
+
+# Rewrite `side` of IPv4 `packet` in place to `to`: the address, the port
+# (an echo's identifier), and every checksum that covers them. A UDP
+# checksum of 0 (none sent) stays 0; one that comes to 0 is sent as 0xFFFF
+# (RFC 768).
+pub fn nat_rewrite(packet: [u8], side: Side, to: Endpoint) -> Result<(), RewriteError>
+    let t: Transport = transport(packet)?
+    let addr_off: i64 = match side
+        Source => IP_SRC_OFF
+        Destination => IP_DST_OFF
+    let old_addr: u32 = be32_get(packet, addr_off)
+    be32_put(packet, addr_off, to.addr)
+    csum_replace32(packet, IP_CSUM_OFF, old_addr, to.addr)
+    match t.proto
+        Icmp =>
+            let id_off: i64 = t.at + ICMP_ID_OFF
+            let old_id: u16 = be16_get(packet, id_off)
+            be16_put(packet, id_off, to.port)
+            csum_replace16(packet, t.at + ICMP_CSUM_OFF, old_id, to.port)
+        Tcp =>
+            let port_off: i64 = t.at + port_offset(side)
+            let csum: i64 = t.at + TCP_CSUM_OFF
+            let old_port: u16 = be16_get(packet, port_off)
+            be16_put(packet, port_off, to.port)
+            csum_replace32(packet, csum, old_addr, to.addr)
+            csum_replace16(packet, csum, old_port, to.port)
+        Udp =>
+            let port_off: i64 = t.at + port_offset(side)
+            let csum: i64 = t.at + UDP_CSUM_OFF
+            let old_port: u16 = be16_get(packet, port_off)
+            be16_put(packet, port_off, to.port)
+            if be16_get(packet, csum) != 0
+                csum_replace32(packet, csum, old_addr, to.addr)
+                csum_replace16(packet, csum, old_port, to.port)
+                if be16_get(packet, csum) == 0
+                    be16_put(packet, csum, 0xFFFF)
+    Ok(())
+
+fn port_offset(side: Side) -> i64
+    match side
+        Source => 0
+        Destination => 2
