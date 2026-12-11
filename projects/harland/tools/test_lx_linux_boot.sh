@@ -29,8 +29,9 @@
 # qcow2, the machine's second virtio-blk disk; the ESP is its first. The
 # NIC is a virtio-net behind the IOMMU, so the kernel hands it to /bin/netd,
 # on QEMU's user network: the guest reaches the mirror, which listens on
-# the host's 127.0.0.1:MIRROR_PORT, at 10.0.2.2. linuxinit names the same
-# port. The mirror serves the real signed index of the minirootfs's release
+# the host's 127.0.0.1:MIRROR_PORT, at 10.0.2.2. The ports are free ones
+# picked per run and handed to linuxinit as init's `mirror=` and
+# `fixture=` words, so two runs on one host do not collide. The mirror serves the real signed index of the minirootfs's release
 # and the package's .apk, both cached under ~/.cache/ritz/alpine.
 #
 # The image carries Alpine's minirootfs where an Indium image does. Every
@@ -59,14 +60,11 @@ ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 
 export RZ_IMPL="${RZ_IMPL:-rz0}"
 
-# linuxinit's SET_REPOSITORY names this port, and its PACKAGE this package.
-MIRROR_PORT=18252
+# linuxinit's PACKAGE names this package.
 PACKAGE=tree
 NET_PACKAGES="git curl"
-# linuxinit's HELLO_URL names FIXTURE_PORT; its SERVE listens on
-# GUEST_SERVE_PORT, which QEMU forwards from SERVE_PORT.
-FIXTURE_PORT=18253
-SERVE_PORT=18254
+# linuxinit's SERVE listens on GUEST_SERVE_PORT, which QEMU forwards from
+# SERVE_PORT.
 GUEST_SERVE_PORT=8080
 
 EXIT_SETUP=3
@@ -84,6 +82,17 @@ else
     done
     [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
 fi
+
+# MIRROR_PORT FIXTURE_PORT SERVE_PORT: three distinct free TCP ports on
+# 127.0.0.1, held together while they are picked.
+read -r MIRROR_PORT FIXTURE_PORT SERVE_PORT < <(python3 -I -c 'import socket
+held = []
+for _ in range(3):
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    held.append(s)
+print(" ".join(str(s.getsockname()[1]) for s in held))')
+[ -n "${SERVE_PORT:-}" ] || setup_error "no free ports on 127.0.0.1"
 
 . "$SCRIPT_DIR/accel.sh"
 # qemu64 does not advertise RDRAND; apk's libcrypto asks getrandom for it.
@@ -217,7 +226,7 @@ boot() {
     local name="$1" stage="$2"
     local log="$LOGDIR/lx_linux_$name.log"
     : > "$log"
-    printf 'home-mount -- stage=%s\n' "$stage" > "$ESP/harland/cmdline"
+    printf 'home-mount -- stage=%s mirror=%s fixture=%s\n' "$stage" "$MIRROR_PORT" "$FIXTURE_PORT" > "$ESP/harland/cmdline"
     start_mirror "$name"
     local netdev="user,id=net0"
     if [ "$stage" = net ]; then

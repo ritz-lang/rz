@@ -1,6 +1,9 @@
 # linuxinit: drive /bin/linux as a user would, from a terminal in their home.
 #
-# Two stages, chosen by init's `stage=` word on the boot command line:
+# Three stages, chosen by init's `stage=` word on the boot command line.
+# Its `mirror=` and `fixture=` words are the host ports of
+# tools/alpine_mirror.py and tools/lx_net_fixture.py, which QEMU's user
+# network shows the guest at 10.0.2.2:
 #
 #   stage=install (the default) the first `linux` makes the Alpine root
 #     from the image's minirootfs. Then: a one-shot `uname -a`; a shell that
@@ -23,9 +26,11 @@
 import ritzlib.command { Child, Command, command }
 import ritzlib.fd { Fd, Pipe, pipe }
 import ritzlib.fs { chdir, mkdir_all, read_file, rename, write_file }
+import ritzlib.int_ops { parse_int }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.term { Pty }
 
@@ -56,19 +61,16 @@ const NO_LX: StrView = "lx is not installed (/bin/lx is missing)"
 
 const CMDLINE: StrView = "/sys/boot/cmdline"
 const STAGE_KEY: StrView = "stage"
-# The mirror tools/alpine_mirror.py serves on the host's 127.0.0.1:18252,
-# which QEMU's user network shows the guest at 10.0.2.2.
-const SET_REPOSITORY: StrView = "echo http://10.0.2.2:18252/alpine/main > /etc/apk/repositories; echo repository-set"
+const MIRROR_KEY: StrView = "mirror"
+const FIXTURE_KEY: StrView = "fixture"
 const PACKAGE: StrView = "tree"
 const INSTALLING: StrView = "Installing tree"
 # apk's last line once the world is installed: `OK: 8 MiB in 16 packages`.
 const APK_DONE: StrView = "OK: "
 # The summary `tree /etc/apk` prints last: `3 directories, 6 files`.
 const PACKAGE_RAN: StrView = " directories, "
-# tools/lx_net_fixture.py, on the host's 127.0.0.1:18253, and what it serves.
-const HELLO_URL: StrView = "https://10.0.2.2:18253/hello.txt"
+# What the fixture's hello.txt and its repository's hello.txt say.
 const HELLO_TEXT: StrView = "lx-https-ok"
-const CLONE: StrView = "rm -rf /tmp/clone; git -c http.sslVerify=false clone -q https://10.0.2.2:18253/repo.git /tmp/clone && echo cloned-$(cat /tmp/clone/hello.txt)"
 const CLONED_TEXT: StrView = "cloned-lx-https-ok"
 # The guest's server: QEMU forwards the fixture's probe to this port.
 const SERVE: StrView = "echo lx-served > /tmp/msg; nc -l -p 8080 < /tmp/msg; echo served-done"
@@ -89,21 +91,40 @@ impl Stage
             return Some(Stage.Net)
         None
 
-enum StageError
+enum ArgsError
     NoCmdline           # /sys/boot/cmdline could not be read
     Unknown             # `stage=` names no stage
+    NoPort(StrView)     # this port word is missing, 0 or not a port
 
-impl StageError
-    fn reason(self: @StageError) -> StrView
+impl ArgsError
+    fn report(self: @ArgsError) -> i32
         match *self
-            NoCmdline => "the boot command line can't be read"
-            Unknown => "init's stage= word names no stage"
+            NoCmdline => fail("the boot command line can't be read")
+            Unknown => fail("init's stage= word names no stage")
+            NoPort(key) => fail_word(key, "names no port")
 
-# The stage init's `stage=` word names; Install when there is none.
-fn boot_stage() -> Result<Stage, StageError>
+# What init's words on the boot command line ask for.
+struct BootArgs
+    stage: Stage
+    mirror: u16             # alpine_mirror.py's port on the host
+    fixture: u16            # lx_net_fixture.py's port on the host
+
+fn port_of(value: StrView, key: StrView) -> Result<u16, ArgsError>
+    match parse_int<u16>(value, 10)
+        Ok(port) =>
+            if port == 0
+                return Err(ArgsError.NoPort(key))
+            Ok(port)
+        Err(_) => Err(ArgsError.NoPort(key))
+
+# init's words: its stage (Install when it names none) and both ports.
+fn boot_args() -> Result<BootArgs, ArgsError>
     let line = match read_file(CMDLINE)
         Ok(t) => t
-        Err(_) => return Err(StageError.NoCmdline)
+        Err(_) => return Err(ArgsError.NoCmdline)
+    var stage: Stage = Stage.Install
+    var mirror: Option<u16> = None
+    var fixture: Option<u16> = None
     var words: CmdlineWords = cmdline_init_words(line.as_view())
     loop
         let word: StrView = match words.next()
@@ -111,14 +132,52 @@ fn boot_stage() -> Result<Stage, StageError>
             None => break
         match word_value(word, STAGE_KEY)
             Some(name) =>
-                match Stage.named(name)
-                    Some(stage) => return Ok(stage)
-                    None => return Err(StageError.Unknown)
+                stage = match Stage.named(name)
+                    Some(st) => st
+                    None => return Err(ArgsError.Unknown)
             None => pass
-    Ok(Stage.Install)
+        match word_value(word, MIRROR_KEY)
+            Some(v) => mirror = Some(port_of(v, MIRROR_KEY)?)
+            None => pass
+        match word_value(word, FIXTURE_KEY)
+            Some(v) => fixture = Some(port_of(v, FIXTURE_KEY)?)
+            None => pass
+    let mirror_port: u16 = match mirror
+        Some(p) => p
+        None => return Err(ArgsError.NoPort(MIRROR_KEY))
+    let fixture_port: u16 = match fixture
+        Some(p) => p
+        None => return Err(ArgsError.NoPort(FIXTURE_KEY))
+    Ok(BootArgs { stage: stage, mirror: mirror_port, fixture: fixture_port })
+
+# apk's repository: the mirror on the host's `port`.
+fn set_repository(port: u16) -> String
+    var line: String = string_new()
+    format_into(@&line, "echo http://10.0.2.2:{port}/alpine/main > /etc/apk/repositories")
+    format_into(@&line, "; echo repository-set")
+    line
+
+# The fixture's hello.txt over HTTPS on the host's `port`.
+fn hello_url(port: u16) -> String
+    var url: String = string_new()
+    format_into(@&url, "https://10.0.2.2:{port}/hello.txt")
+    url
+
+# A clone of the fixture's repository on the host's `port`, then what its
+# hello.txt says.
+fn clone_line(port: u16) -> String
+    var line: String = string_new()
+    format_into(@&line, "rm -rf /tmp/clone; git -c http.sslVerify=false clone -q ")
+    format_into(@&line, "https://10.0.2.2:{port}/repo.git /tmp/clone")
+    format_into(@&line, " && echo cloned-$(cat /tmp/clone/hello.txt)")
+    line
 
 fn fail(what: StrView) -> i32
     eprint("\nlinuxinit: {what}\n")
+    1
+
+fn fail_word(key: StrView, what: StrView) -> i32
+    eprint("\nlinuxinit: init's {key}= word {what}\n")
     1
 
 # A guest started on a fresh pty: its stdin is the pty too when
@@ -256,9 +315,10 @@ enum InitError
     Step(StrView)           # this step failed; main prints it
     Reported                # an earlier check failed and printed why
 
-fn install_package() -> Result<(), InitError>
+fn install_package(mirror: u16) -> Result<(), InitError>
     var seen: Transcript = Transcript.new()
-    var repo: [4]StrView = ["linux", "sh", "-c", SET_REPOSITORY]
+    let line: String = set_repository(mirror)
+    var repo: [4]StrView = ["linux", "sh", "-c", line.as_view()]
     if not exited_with(one_shot(@repo, "repository-set", POLLS, @&seen), 0)
         return Err(InitError.Step("set the repository"))
     var add: [5]StrView = ["linux", "apk", "add", "--no-progress", PACKAGE]
@@ -275,10 +335,10 @@ fn package_runs() -> bool
     var words: [3]StrView = ["linux", PACKAGE, "/etc/apk"]
     exited_with(one_shot(@words, PACKAGE_RAN, POLLS, @&seen), 0)
 
-fn first_boot() -> Result<(), InitError>
+fn first_boot(mirror: u16) -> Result<(), InitError>
     if uname() != 0 or write_note() != 0 or shell() != 0
         return Err(InitError.Reported)
-    install_package()?
+    install_package(mirror)?
     if not package_runs()
         return Err(InitError.Step("the package did not run"))
     eprint("\nlinuxinit: pkg ran\n")
@@ -385,25 +445,29 @@ fn install_net_tools() -> Result<(), InitError>
     eprint("\nlinuxinit: net tools ok\n")
     Ok(())
 
-fn curl_https() -> Result<(), InitError>
+fn curl_https(fixture: u16) -> Result<(), InitError>
     var seen: Transcript = Transcript.new()
-    var words: [4]StrView = ["linux", "curl", "-sk", HELLO_URL]
+    let url: String = hello_url(fixture)
+    var words: [4]StrView = ["linux", "curl", "-sk", url.as_view()]
     if not exited_with(one_shot(@words, HELLO_TEXT, FIRST_POLLS, @&seen), 0)
         return Err(InitError.Step("curl over HTTPS"))
     eprint("\nlinuxinit: curl ok\n")
     Ok(())
 
-fn wget_https() -> Result<(), InitError>
+fn wget_https(fixture: u16) -> Result<(), InitError>
     var seen: Transcript = Transcript.new()
-    var words: [7]StrView = ["linux", "wget", "-q", "--no-check-certificate", "-O", "-", HELLO_URL]
+    let url: String = hello_url(fixture)
+    let insecure: StrView = "--no-check-certificate"
+    var words: [7]StrView = ["linux", "wget", "-q", insecure, "-O", "-", url.as_view()]
     if not exited_with(one_shot(@words, HELLO_TEXT, FIRST_POLLS, @&seen), 0)
         return Err(InitError.Step("wget over HTTPS"))
     eprint("\nlinuxinit: wget ok\n")
     Ok(())
 
-fn git_clone_https() -> Result<(), InitError>
+fn git_clone_https(fixture: u16) -> Result<(), InitError>
     var seen: Transcript = Transcript.new()
-    var words: [4]StrView = ["linux", "sh", "-c", CLONE]
+    let line: String = clone_line(fixture)
+    var words: [4]StrView = ["linux", "sh", "-c", line.as_view()]
     if not exited_with(one_shot(@words, CLONED_TEXT, FIRST_POLLS, @&seen), 0)
         return Err(InitError.Step("git clone over HTTPS"))
     eprint("\nlinuxinit: git clone ok\n")
@@ -417,28 +481,28 @@ fn serve_one() -> Result<(), InitError>
     eprint("\nlinuxinit: served ok\n")
     Ok(())
 
-fn net_boot() -> Result<(), InitError>
+fn net_boot(fixture: u16) -> Result<(), InitError>
     install_net_tools()?
-    curl_https()?
-    wget_https()?
-    git_clone_https()?
+    curl_https(fixture)?
+    wget_https(fixture)?
+    git_clone_https(fixture)?
     serve_one()
 
 pub fn main() -> i32
     eprint("linuxinit: start\n")
-    let stage: Stage = match boot_stage()
-        Ok(st) => st
-        Err(e) => return fail(e.reason())
+    let args: BootArgs = match boot_args()
+        Ok(a) => a
+        Err(e) => return e.report()
     match mkdir_all(HOME)
         Ok(_) => pass
         Err(_) => return fail("mkdir home")
     match chdir(HOME)
         Ok(_) => pass
         Err(_) => return fail("chdir home")
-    let finished: Result<(), InitError> = match stage
-        Install => first_boot()
+    let finished: Result<(), InitError> = match args.stage
+        Install => first_boot(args.mirror)
         Persisted => after_reboot()
-        Net => net_boot()
+        Net => net_boot(args.fixture)
     match finished
         Ok(_) => pass
         Err(e) =>

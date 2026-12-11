@@ -338,7 +338,7 @@ pub fn net_ring1_spawn(spin: bool)
     else
         klog("[net-ring1] /bin/netd pid ")
         klog_dec(spawned as i64)
-        klog(" did not park with its link published: the NIC has no owner on this boot\n")
+        klog(" missed its first park: the seat handoff waits for its link\n")
 
 # Steps 2 and 3: the device object, netd's spawn and grants, and netd's run
 # to its first park. Its pid, or None when there is no netd (logged).
@@ -440,6 +440,13 @@ fn ring1_aim(g: NicGrant, home: i32)
 # syscalls before it, with no network wait (the link is already published).
 const NETD_READY_US: u64 = 2000000
 
+# How long pid 1 waits, at the handoff, for a live netd that missed its
+# first park to publish its link. Its forwarded bring-up syscalls are
+# served only at pid 1's yields, which the diagnostics do not make, so a
+# slow CPU (TCG on a loaded host) leaves it short of publishing. A boot
+# whose netd published by its first park does not wait.
+const NETD_PUBLISH_US: u64 = 120000000
+
 fn seat_kept(why: StrView)
     klog("[net] seat stays with the kernel: ")
     klog(why)
@@ -490,13 +497,21 @@ fn seat_release()
         Send.BadLength => klog("[net] DHCPRELEASE not sent: a bad frame length\n")
 
 # Step 6, as pid 1 after the diagnostics: a no-op unless this boot's NIC
-# went to netd and its link is published (D7: an untranslated boot has no
-# netd). Logs "[net] seat -> netd pid P" once netd's stack owns the seat:
-# the pid of step 2, since nothing is spawned here.
+# went to netd (D7: an untranslated boot has no netd). Waits for its link's
+# publish while netd lives; "[net] seat stays with the kernel: netd did not
+# publish its link" when it never comes. Logs "[net] seat -> netd pid P"
+# once netd's stack owns the seat: the pid of step 2, since nothing is
+# spawned here.
 pub fn net_seat_handoff()
-    if ring1_pid == 0 or not ring_driver_published()
+    if ring1_pid == 0
         return
     let pid: u64 = ring1_pid
+    let published: u64 = deadline_after_us(NETD_PUBLISH_US)
+    while not ring_driver_published() and netd_alive(pid) and not deadline_passed(published)
+        sched_yield()
+    if not ring_driver_published()
+        seat_kept("netd did not publish its link")
+        return
     match ring_seat_object()
         Some(_) => pass
         None =>
