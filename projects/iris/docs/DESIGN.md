@@ -401,8 +401,10 @@ the keys that are its job: a field edits text, moves the caret and selects;
 a button takes Space and Enter; a `list` moves its active option with
 Up/Down/Home/End/PageUp/PageDown and reports the change as a message. Keys
 it doesn't use bubble up to `.on_key`. `.autofocus()` says where focus starts
-when the surface maps. The focus ring is drawn by Iris from the theme, so no
-app forgets it.
+when the surface maps. A button marked `.unfocusable()` is clicked but never
+focused, so keys after a click go where they went before it: a calculator's
+Enter stays =. The focus ring is drawn by Iris from the theme, so no app
+forgets it.
 
 ### 7.3 The accessibility tree
 

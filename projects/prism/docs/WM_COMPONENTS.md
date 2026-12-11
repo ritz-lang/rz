@@ -261,7 +261,7 @@ calc | Calculator | /bin/calc | | toplevel | direct
 1. Alt+` opens the launcher; `calc` ranks Calculator first; Enter sends
    a `LaunchRequest` naming `calc`.
 2. prism-session spawns `/bin/calc` with a display channel and a
-   `toplevel` grant. `main` is `iris.ui.run(Calc.new())`.
+   `toplevel` grant. `main` is `iris.ui.run(Calculator.new())`.
 3. The runner builds the first `view`: a display row over a 4×5 `grid` of
    buttons, sized by theme tokens. It measures the root at, say, 320×480
    logical px, sees `resize()` return `Resize.Fixed`, and sends
