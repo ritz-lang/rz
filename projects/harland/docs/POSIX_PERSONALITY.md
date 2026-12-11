@@ -236,7 +236,7 @@ pub enum SyscallGroup: u64
 `Was` is the discriminant this value replaced. `Value` is the live
 number, `(group << 8) | index`.
 
-File (group 1), 24 calls:
+File (group 1), 28 calls:
 
 | Call | Was | Index | Value |
 |---|---:|---:|---:|
@@ -264,6 +264,10 @@ File (group 1), 24 calls:
 | Pipe | 29 | 22 | 0x116 |
 | Getcwd | 26 | 23 | 0x117 |
 | Chdir | 27 | 24 | 0x118 |
+| Symlink | — | 25 | 0x119 |
+| Readlink | — | 26 | 0x11A |
+| Lstat | — | 27 | 0x11B |
+| Fsync | — | 28 | 0x11C |
 
 Process (group 2), 15 calls:
 

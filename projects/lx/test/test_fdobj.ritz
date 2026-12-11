@@ -1,0 +1,236 @@
+# The objects behind lxk's own descriptors: eventfd, timerfd, signalfd.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.fd { FD_CAP }
+import lib.fdobj {
+    EventFd, EventMode, Obj, ObjError, ObjTable, OBJ_CAP, SIGINFO_BYTES, TimerArm, TimerFd, TimerSetting,
+    signal_to_take, write_siginfo,
+}
+
+const MS: u64 = 1000000
+
+[[test_helper]]
+fn taken(ev: @&EventFd) -> u64
+    match ev.take()
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the counter has a value"
+            0
+
+fn would_block(r: Result<u64, ObjError>) -> bool
+    match r
+        Err(e) =>
+            match e
+                WouldBlock => true
+                Invalid => false
+        Ok(_) => false
+
+[[test]]
+fn test_eventfd_read_takes_the_whole_count() -> i32
+    var ev: EventFd = EventFd.new(3, EventMode.Counter)
+    assert ev.readable(), "a non-zero count reads"
+    match ev.add(4)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "room to add"
+    assert taken(@&ev) == 7, "the sum, all at once"
+    assert not ev.readable(), "zero after the read"
+    assert would_block(ev.take()), "an empty counter would block"
+    0
+
+[[test]]
+fn test_eventfd_semaphore_takes_one_at_a_time() -> i32
+    var ev: EventFd = EventFd.new(2, EventMode.Semaphore)
+    assert taken(@&ev) == 1, "one"
+    assert taken(@&ev) == 1, "and one more"
+    assert would_block(ev.take()), "then empty"
+    0
+
+[[test]]
+fn test_eventfd_add_refuses_the_maximum_and_overflow() -> i32
+    var ev: EventFd = EventFd.new(0, EventMode.Counter)
+    match ev.add(0xFFFFFFFFFFFFFFFF)
+        Err(e) =>
+            match e
+                Invalid => pass
+                WouldBlock =>
+                    assert false, "all ones is EINVAL"
+        Ok(_) =>
+            assert false, "all ones is refused"
+    match ev.add(0xFFFFFFFFFFFFFFFE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the largest count fits"
+    assert not ev.writable(), "a full counter takes nothing"
+    match ev.add(1)
+        Err(e) =>
+            match e
+                WouldBlock => pass
+                Invalid =>
+                    assert false, "a full counter would block"
+        Ok(_) =>
+            assert false, "past the largest count"
+    0
+
+fn setting(value_ms: u64, interval_ms: u64) -> TimerSetting
+    TimerSetting { value_ns: value_ms * MS, interval_ns: interval_ms * MS }
+
+[[test]]
+fn test_timerfd_one_shot_expires_once() -> i32
+    var t: TimerFd = TimerFd.new()
+    assert t.expire(5 * MS) == 0, "a new timer is disarmed"
+    let old: TimerSetting = t.arm(10 * MS, setting(20, 0), TimerArm.Relative)
+    assert old.value_ns == 0, "it was disarmed"
+    assert not t.due(29 * MS), "not before its deadline"
+    match t.wait_ns(25 * MS)
+        Some(ns) =>
+            assert ns == 5 * MS, "five ms to go"
+        None =>
+            assert false, "an armed timer has a deadline"
+    assert t.due(30 * MS), "due at the deadline"
+    assert t.expire(31 * MS) == 1, "one expiration"
+    assert t.expire(100 * MS) == 0, "a one-shot timer disarms"
+    assert t.wait_ns(100 * MS).is_none(), "and has no deadline"
+    0
+
+[[test]]
+fn test_timerfd_interval_counts_every_period_missed() -> i32
+    var t: TimerFd = TimerFd.new()
+    let _old: TimerSetting = t.arm(0, setting(10, 10), TimerArm.Relative)
+    assert t.expire(35 * MS) == 3, "10, 20 and 30"
+    assert not t.due(39 * MS), "the next is at 40"
+    let now: TimerSetting = t.current(35 * MS)
+    assert now.value_ns == 5 * MS, "five ms left"
+    assert now.interval_ns == 10 * MS, "the period"
+    assert t.expire(40 * MS) == 1, "40"
+    0
+
+[[test]]
+fn test_timerfd_absolute_and_disarm() -> i32
+    var t: TimerFd = TimerFd.new()
+    let _first: TimerSetting = t.arm(50 * MS, setting(70, 0), TimerArm.Absolute)
+    assert not t.due(69 * MS), "the deadline is the time given"
+    assert t.due(70 * MS), "due at 70"
+    let old: TimerSetting = t.arm(60 * MS, setting(0, 0), TimerArm.Relative)
+    assert old.value_ns == 10 * MS, "the old setting's time left"
+    assert not t.due(1000 * MS), "a zero value disarms"
+    let past: TimerSetting = t.arm(80 * MS, setting(70, 0), TimerArm.Absolute)
+    assert past.value_ns == 0, "it was disarmed"
+    assert t.expire(80 * MS) == 1, "a deadline already past is due at once"
+    0
+
+[[test]]
+fn test_timerfd_keeps_its_clock() -> i32
+    assert TimerFd.new().clock == 1, "monotonic unless asked"
+    assert TimerFd.on(0).clock == 0, "the realtime clock"
+    0
+
+[[test]]
+fn test_timerfd_saturates_a_far_deadline() -> i32
+    var t: TimerFd = TimerFd.new()
+    let _old: TimerSetting = t.arm(0xFFFFFFFFFFFFFF00, TimerSetting { value_ns: 0x1000, interval_ns: 0 }, TimerArm.Relative)
+    assert not t.due(0xFFFFFFFFFFFFFFF0), "the deadline did not wrap"
+    0
+
+[[test]]
+fn test_signal_to_take_is_the_lowest_pending_in_the_mask() -> i32
+    let bit_int: u64 = 1 << 1
+    let bit_term: u64 = 1 << 14
+    let bit_chld: u64 = 1 << 16
+    match signal_to_take(bit_term | bit_chld, bit_chld | bit_int)
+        Some(sig) =>
+            assert sig == 17, "SIGCHLD"
+        None =>
+            assert false, "SIGCHLD is pending and watched"
+    assert signal_to_take(bit_term, bit_chld).is_none(), "a pending signal the mask leaves out"
+    assert signal_to_take(0, 0xFFFFFFFFFFFFFFFF).is_none(), "nothing pending"
+    0
+
+[[test]]
+fn test_write_siginfo_puts_the_signal_first() -> i32
+    var buf: [128]u8 = [0xAA; 128]
+    assert write_siginfo(@buf, 17, 42), "128 bytes fit"
+    assert buf[0] == 17 and buf[1] == 0, "ssi_signo"
+    assert buf[12] == 42, "ssi_pid"
+    assert buf[127] == 0, "the rest is zero"
+    var short: [64]u8 = [0; 64]
+    assert not write_siginfo(@short, 17, 42), "a short buffer"
+    assert SIGINFO_BYTES == 128, "struct signalfd_siginfo"
+    0
+
+[[test]]
+fn test_obj_table_shares_an_object_until_the_last_release() -> i32
+    var table: ObjTable = ObjTable.new()
+    let id: i64 = match table.create(Obj.Event(EventFd.new(0, EventMode.Counter)), false)
+        Ok(n) => n
+        Err(_) => return 1
+    table.hold(id)
+    match table.get(id)
+        Some(obj) =>
+            match obj
+                Event(ev) =>
+                    var bumped: EventFd = ev
+                    match bumped.add(5)
+                        Ok(_) => pass
+                        Err(_) =>
+                            assert false, "room"
+                    table.set(id, Obj.Event(bumped))
+                Timer | Signal =>
+                    assert false, "an eventfd"
+        None =>
+            assert false, "a live object"
+    assert not table.release(id), "a holder is left"
+    match table.get(id)
+        Some(obj) =>
+            match obj
+                Event(ev) =>
+                    assert ev.readable(), "the change is kept"
+                Timer | Signal =>
+                    assert false, "an eventfd"
+        None =>
+            assert false, "one holder is left"
+    assert table.release(id), "the last release frees it"
+    assert table.get(id).is_none(), "and it is gone"
+    assert not table.release(id), "a freed id frees nothing"
+    assert table.get(-1).is_none(), "an id outside the table"
+    0
+
+[[test]]
+fn test_obj_table_keeps_the_nonblocking_flag() -> i32
+    var table: ObjTable = ObjTable.new()
+    let id: i64 = match table.create(Obj.Signal(4), true)
+        Ok(n) => n
+        Err(_) => return 1
+    assert table.nonblocking(id), "created non-blocking"
+    table.set_nonblocking(id, false)
+    assert not table.nonblocking(id), "fcntl clears it"
+    0
+
+# Linux bounds eventfds only by the descriptor table, so one process may
+# fill all of it with objects.
+[[test]]
+fn test_obj_table_holds_one_object_per_descriptor() -> i32
+    var table: ObjTable = ObjTable.new()
+    for _ in 0..FD_CAP
+        match table.create(Obj.Event(EventFd.new(0, EventMode.Counter)), false)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "an object for every descriptor"
+    0
+
+[[test]]
+fn test_obj_table_refuses_past_its_cap() -> i32
+    var table: ObjTable = ObjTable.new()
+    for _ in 0..OBJ_CAP
+        match table.create(Obj.Timer(TimerFd.new()), false)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "room for each"
+    match table.create(Obj.Timer(TimerFd.new()), false)
+        Err(e) =>
+            match e
+                Full => pass
+        Ok(_) =>
+            assert false, "past the cap"
+    0

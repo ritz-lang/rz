@@ -1,0 +1,129 @@
+# creds: a task's user and group ids and the setuid family's rules.
+#
+# Inside an island the ids are the island's own: uid 0 is the island's
+# root, which may take any id, and anyone else may move only among the ids
+# it already holds, as on Linux.
+
+import ritzlib.result { Result }
+
+# The id that leaves a field unchanged: -1 as the guest's u32.
+pub const ID_KEEP: u32 = 0xFFFFFFFF
+# Supplementary groups kept per task.
+pub const NGROUPS_CAP: i64 = 32
+
+# Why a change of ids is refused.
+pub enum CredError
+    NotPermitted            # EPERM
+    Invalid                 # EINVAL
+
+pub struct Creds
+    ruid: u32
+    euid: u32
+    suid: u32
+    rgid: u32
+    egid: u32
+    sgid: u32
+    ngroups: i64
+    groups: [NGROUPS_CAP]u32
+
+fn one_of(id: u32, a: u32, b: u32, c: u32) -> bool
+    id == a or id == b or id == c
+
+fn pick(asked: u32, old: u32) -> u32
+    if asked == ID_KEEP then old else asked
+
+impl Creds
+    # Every id `uid` or `gid`, and no supplementary group.
+    pub fn of(uid: u32, gid: u32) -> Creds
+        Creds { ruid: uid, euid: uid, suid: uid, rgid: gid, egid: gid, sgid: gid, ngroups: 0, groups: [0; NGROUPS_CAP] }
+
+    # Whether this task is the island's root, and may take any id.
+    pub fn privileged(self: @Creds) -> bool
+        self.euid == 0
+
+    fn may_take_uid(self: @Creds, id: u32) -> bool
+        id == ID_KEEP or self.privileged() or one_of(id, self.ruid, self.euid, self.suid)
+
+    fn may_take_gid(self: @Creds, id: u32) -> bool
+        id == ID_KEEP or self.privileged() or one_of(id, self.rgid, self.egid, self.sgid)
+
+    # setuid: root sets all three ids; anyone else only the effective one,
+    # to its real or saved id. ID_KEEP is not an id: Err(Invalid).
+    pub fn set_uid(self: @&Creds, id: u32) -> Result<(), CredError>
+        if id == ID_KEEP
+            return Err(CredError.Invalid)
+        if self.privileged()
+            self.ruid = id
+            self.euid = id
+            self.suid = id
+            return Ok(())
+        if id != self.ruid and id != self.suid
+            return Err(CredError.NotPermitted)
+        self.euid = id
+        Ok(())
+
+    # setgid, as setuid for the group ids.
+    pub fn set_gid(self: @&Creds, id: u32) -> Result<(), CredError>
+        if id == ID_KEEP
+            return Err(CredError.Invalid)
+        if self.privileged()
+            self.rgid = id
+            self.egid = id
+            self.sgid = id
+            return Ok(())
+        if id != self.rgid and id != self.sgid
+            return Err(CredError.NotPermitted)
+        self.egid = id
+        Ok(())
+
+    # setresuid: each id ID_KEEP or one the task holds, unless root.
+    pub fn set_resuid(self: @&Creds, r: u32, e: u32, s: u32) -> Result<(), CredError>
+        if not self.may_take_uid(r) or not self.may_take_uid(e) or not self.may_take_uid(s)
+            return Err(CredError.NotPermitted)
+        self.ruid = pick(r, self.ruid)
+        self.euid = pick(e, self.euid)
+        self.suid = pick(s, self.suid)
+        Ok(())
+
+    # setresgid, as setresuid for the group ids.
+    pub fn set_resgid(self: @&Creds, r: u32, e: u32, s: u32) -> Result<(), CredError>
+        if not self.may_take_gid(r) or not self.may_take_gid(e) or not self.may_take_gid(s)
+            return Err(CredError.NotPermitted)
+        self.rgid = pick(r, self.rgid)
+        self.egid = pick(e, self.egid)
+        self.sgid = pick(s, self.sgid)
+        Ok(())
+
+    # setreuid: as setresuid, except that an unprivileged task sets its
+    # real id only to its real or effective one. The saved id follows the
+    # new effective one when the real id is set or the effective one leaves
+    # the real.
+    pub fn set_reuid(self: @&Creds, r: u32, e: u32) -> Result<(), CredError>
+        if not self.privileged() and r != ID_KEEP and r != self.ruid and r != self.euid
+            return Err(CredError.NotPermitted)
+        let old_ruid: u32 = self.ruid
+        self.set_resuid(r, e, ID_KEEP)?
+        if r != ID_KEEP or (e != ID_KEEP and e != old_ruid)
+            self.suid = self.euid
+        Ok(())
+
+    # setregid, as setreuid for the group ids.
+    pub fn set_regid(self: @&Creds, r: u32, e: u32) -> Result<(), CredError>
+        if not self.privileged() and r != ID_KEEP and r != self.rgid and r != self.egid
+            return Err(CredError.NotPermitted)
+        let old_rgid: u32 = self.rgid
+        self.set_resgid(r, e, ID_KEEP)?
+        if r != ID_KEEP or (e != ID_KEEP and e != old_rgid)
+            self.sgid = self.egid
+        Ok(())
+
+    # setgroups: root only, at most NGROUPS_CAP groups (Err(Invalid)).
+    pub fn set_groups(self: @&Creds, list: [u32]) -> Result<(), CredError>
+        if not self.privileged()
+            return Err(CredError.NotPermitted)
+        if list.len > NGROUPS_CAP
+            return Err(CredError.Invalid)
+        for i in 0..list.len
+            self.groups[i] = list[i]
+        self.ngroups = list.len
+        Ok(())

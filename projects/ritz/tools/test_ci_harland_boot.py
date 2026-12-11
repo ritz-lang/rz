@@ -41,6 +41,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import ci_local  # noqa: E402
+from case_table import assert_rows  # noqa: E402
 
 REPO = ci_local.REPO_ROOT
 BOOT_SCRIPT = "projects/harland/tools/test_tier1_boot.sh"
@@ -85,7 +86,7 @@ def test_build_all_boots_harland_after_building_the_workspace():
     assert builds and builds[0] < boot
 
 
-def test_boot_step_is_a_real_gate():
+def test_build_all_boot_step_is_a_real_gate():
     """No continue-on-error, no `|| true`, from the repo root, and the
     10-minute bound the ticket asks for (two boots take ~1 min locally)."""
     step = _raw_build_all()[_boot_index(_raw_build_all())]
@@ -241,6 +242,8 @@ NET_NODEV = "".join(
 WRITE_EMPTY_OK = r"[test] write_empty_test ... [write_empty_test] PASS: /tmp and /var\nPASS (exit=0)\n"
 # indium's stat_test checked /var as well as /tmp (AGAST #4832).
 STAT_OK = r"[test] stat_test ... [stat_test] PASS: /tmp and /var\nPASS (exit=0)\n"
+# indium's fsync_test checked /var as well as /tmp.
+FSYNC_OK = r"[test] fsync_test ... [fsync_test] PASS: /tmp and /var\nPASS (exit=0)\n"
 # indium's dir_test listed /var as well as /tmp (AGAST #4947).
 DIR_OK = r"[test] dir_test ... [dir_test] PASS: /tmp and /var\nPASS (exit=0)\n"
 # indium's tmp_test: TMPDIR, the 01777 RAM-only /tmp, write/read/list/remove/rename
@@ -336,7 +339,7 @@ RING_DUMP_END = r"\n=== END RING BUFFER ===\n"
 # dump repeating it.
 RING_OK = (KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_START
            + KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_END)
-PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + DIR_OK + TMP_OK + SYS_OK + SPREAD_OK + SUITE_PASSED + INIT_EXIT
+PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + TMP_OK + SYS_OK + SPREAD_OK + SUITE_PASSED + INIT_EXIT
 
 
 @pytest.fixture
@@ -622,7 +625,7 @@ def test_busy_children_coarsely_paired_by_load_pass(tree):
     serial = (RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + TIMER_OK
               + BUSY_PAIRED_9
               + SCHED_OK
-              + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + DIR_OK + TMP_OK + SYS_OK + SPREAD_OK
+              + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + TMP_OK + SYS_OK + SPREAD_OK
               + SUITE_PASSED + INIT_EXIT)
     r = _run(tree, serial)
     assert r.returncode == 0, r.stdout + r.stderr
@@ -965,33 +968,22 @@ def test_net_tool_that_did_not_answer_nodev_fails(tree, tool):
 
 
 @pytest.mark.integration
-def test_write_empty_on_tmp_alone_fails(tree):
-    """write_empty_test passes with only /tmp when /var/boots is missing; a
-    boot whose storage disk came up must not pass that way (AGAST #4830)."""
-    tmp_only = r"[test] write_empty_test ... [write_empty_test] PASS: /tmp (no storage disk, /var skipped)\nPASS (exit=0)\n"
-    r = _run(tree, PASSED.replace(WRITE_EMPTY_OK, tmp_only))
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL (native): write_empty_test did not pass on both /tmp and /var" in r.stdout
+def test_var_tests_on_tmp_alone_fail(tree):
+    """Each /tmp-and-/var test passes with only /tmp when /var/boots is
+    missing; a boot whose storage disk came up must not pass that way
+    (write_empty AGAST #4830, stat #4832, dir #4947)."""
+    def check(name, ok):
+        tmp_only = rf"[test] {name} ... [{name}] PASS: /tmp (no storage disk, /var skipped)\nPASS (exit=0)\n"
+        r = _run(tree, PASSED.replace(ok, tmp_only))
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert f"FAIL (native): {name} did not pass on both /tmp and /var" in r.stdout
 
-
-@pytest.mark.integration
-def test_stat_on_tmp_alone_fails(tree):
-    """stat_test passes with only /tmp when /var/boots is missing; a boot
-    whose storage disk came up must not pass that way (AGAST #4832)."""
-    tmp_only = r"[test] stat_test ... [stat_test] PASS: /tmp (no storage disk, /var skipped)\nPASS (exit=0)\n"
-    r = _run(tree, PASSED.replace(STAT_OK, tmp_only))
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL (native): stat_test did not pass on both /tmp and /var" in r.stdout
-
-
-@pytest.mark.integration
-def test_dir_on_tmp_alone_fails(tree):
-    """dir_test passes with only /tmp when /var/boots is missing; a boot
-    whose storage disk came up must not pass that way (AGAST #4947)."""
-    tmp_only = r"[test] dir_test ... [dir_test] PASS: /tmp (no storage disk, /var skipped)\nPASS (exit=0)\n"
-    r = _run(tree, PASSED.replace(DIR_OK, tmp_only))
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL (native): dir_test did not pass on both /tmp and /var" in r.stdout
+    assert_rows(check, [(name, (name, ok)) for name, ok in (
+        ("write_empty_test", WRITE_EMPTY_OK),
+        ("stat_test", STAT_OK),
+        ("fsync_test", FSYNC_OK),
+        ("dir_test", DIR_OK),
+    )])
 
 
 @pytest.mark.integration

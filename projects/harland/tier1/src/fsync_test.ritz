@@ -1,0 +1,193 @@
+# fsync_test: Harland's fsync through ritzlib's portable Fd.fsync.
+#
+# A write fd buffers its writes and its last close commits them
+# (kernel/src/fs/syscall.ritz). fsync commits them with the fd still open:
+# a second open of the path, or a hard link to it, reads the bytes at once,
+# and the close afterwards neither loses later writes nor truncates or
+# creates the file a second time. Under /var with storage the commit is
+# saved to the device before fsync returns.
+#
+# Each step runs on a RAM path (/tmp) and, when the boot has a storage disk,
+# on /var, which goes through the persistent subtree as well. Each exit code
+# names the step that failed: 10 + step for /tmp, 30 + step for /var, 50 +
+# step for the pipe. tools/test_tier1_boot.sh requires the final PASS line
+# to name /var, so the /var leg cannot skip unnoticed on a boot that has the
+# disk.
+
+import ritzlib.fs { read_file, unlink, hard_link }
+import ritzlib.fd {
+    Fd, Pipe, fd_open, pipe, O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_SYNC,
+}
+import ritzlib.errno { Errno }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+const MODE_0644: i32 = 420
+
+fn fail(step: i32, what: StrView) -> i32
+    print("[fsync_test] FAIL step {step}: {what}\n")
+    step
+
+# Does `path` read back exactly `want`?
+fn reads_back(path: StrView, want: StrView) -> bool
+    match read_file(path)
+        Ok(s) => s.eq(want)
+        Err(_) => false
+
+fn wrote(f: @&Fd, text: StrView) -> bool
+    match f.write_all(span_from_strview(text))
+        Ok(_) => true
+        Err(_) => false
+
+fn synced(f: @&Fd) -> bool
+    match f.fsync()
+        Ok(_) => true
+        Err(_) => false
+
+fn closed(f: @&Fd) -> bool
+    match f.close()
+        Ok(_) => true
+        Err(_) => false
+
+# `name` under directory `dir`, as an owned path.
+fn path_in(dir: StrView, name: StrView) -> String
+    var p: String = String.from(dir)
+    p.push_str(name)
+    p
+
+# 1-3: an O_TRUNC fd written and fsynced reads back before close, and a
+# write after the fsync joins it without a second truncate.
+fn commit_steps(path: StrView) -> i32
+    var f: Fd = match fd_open(path, O_RDWR | O_CREAT | O_TRUNC, MODE_0644)
+        Ok(fd) => fd
+        Err(_) => return fail(1, "open for writing failed")
+    if not wrote(@&f, "durable")
+        return fail(1, "write failed")
+    if not synced(@&f)
+        return fail(1, "fsync of a written fd failed")
+    if not reads_back(path, "durable")
+        return fail(2, "the fsynced bytes did not read back before close")
+    if not wrote(@&f, " too")
+        return fail(3, "write after fsync failed")
+    if not closed(@&f)
+        return fail(3, "close after fsync failed")
+    if not reads_back(path, "durable too")
+        return fail(3, "close lost the bytes or truncated the fsynced file")
+    0
+
+# 4: an O_TRUNC fd fsynced and closed with nothing more keeps its bytes.
+fn truncate_step(path: StrView) -> i32
+    var g: Fd = match fd_open(path, O_WRONLY | O_TRUNC, 0)
+        Ok(fd) => fd
+        Err(_) => return fail(4, "O_WRONLY | O_TRUNC open failed")
+    if not wrote(@&g, "x") or not synced(@&g) or not closed(@&g)
+        return fail(4, "write, fsync and close failed")
+    if not reads_back(path, "x")
+        return fail(4, "close after fsync truncated the file again")
+    0
+
+# 5: a read-only fd fsyncs too.
+fn read_only_step(path: StrView) -> i32
+    var r: Fd = match fd_open(path, O_RDONLY, 0)
+        Ok(fd) => fd
+        Err(_) => return fail(5, "read-only open failed")
+    let ok: bool = synced(@&r)
+    r.close()
+    if not ok
+        return fail(5, "fsync of a read-only fd failed")
+    0
+
+# 6: a hard link made after fsync names the bytes before the fd closes: a
+# temporary written, fsynced, linked into place, then closed.
+fn link_step(path: StrView, linked: StrView) -> i32
+    unlink(linked)
+    var t: Fd = match fd_open(path, O_RDWR | O_TRUNC, 0)
+        Ok(fd) => fd
+        Err(_) => return fail(6, "open of the temporary failed")
+    if not wrote(@&t, "index") or not synced(@&t)
+        return fail(6, "write and fsync of the temporary failed")
+    match hard_link(path, linked)
+        Ok(_) => pass
+        Err(_) => return fail(6, "link of the fsynced file failed")
+    if not reads_back(linked, "index")
+        return fail(6, "the link made after fsync read no bytes")
+    if not closed(@&t)
+        return fail(6, "close of the linked temporary failed")
+    unlink(linked)
+    0
+
+# 7: an exclusive O_SYNC create. fsync commits the create, and the close's
+# commit after it is not refused as a second create.
+fn exclusive_step(excl: StrView) -> i32
+    unlink(excl)
+    var e: Fd = match fd_open(excl, O_WRONLY | O_CREAT | O_EXCL | O_SYNC, MODE_0644)
+        Ok(fd) => fd
+        Err(_) => return fail(7, "O_SYNC | O_CREAT | O_EXCL open failed")
+    if not wrote(@&e, "a") or not synced(@&e)
+        return fail(7, "write and fsync of the exclusive create failed")
+    if not reads_back(excl, "a")
+        return fail(7, "fsync did not create the file")
+    if not wrote(@&e, "b") or not closed(@&e)
+        return fail(7, "close after fsync of the exclusive create failed")
+    if not reads_back(excl, "ab")
+        return fail(7, "the exclusive create lost its second write")
+    unlink(excl)
+    0
+
+# The steps under `dir` ("/tmp/" or "/var/"); 0, or the failing step.
+fn run_steps(dir: StrView) -> i32
+    let main_p: String = path_in(dir, "fsync_main")
+    let link_p: String = path_in(dir, "fsync_link")
+    let excl_p: String = path_in(dir, "fsync_excl")
+    let path: StrView = main_p.as_view()
+    var step: i32 = commit_steps(path)
+    if step == 0
+        step = truncate_step(path)
+    if step == 0
+        step = read_only_step(path)
+    if step == 0
+        step = link_step(path, link_p.as_view())
+    if step == 0
+        step = exclusive_step(excl_p.as_view())
+    unlink(path)
+    step
+
+# 1. fsync of a pipe end is Inval, as Linux's.
+fn pipe_steps() -> i32
+    var p: Pipe = match pipe()
+        Ok(pp) => pp
+        Err(_) => return fail(1, "pipe failed")
+    let rc: i32 = match p.write.fsync()
+        Ok(_) => fail(1, "fsync of a pipe succeeded")
+        Err(e) =>
+            match e
+                Errno.Inval => 0
+                _ => fail(1, "fsync of a pipe was not Inval")
+    p.read.close()
+    p.write.close()
+    rc
+
+# Whether this boot has a storage disk: the kernel counts boots in /var/boots.
+fn has_var() -> bool
+    match read_file("/var/boots")
+        Ok(_) => true
+        Err(_) => false
+
+pub fn main() -> i32
+    let ram: i32 = run_steps("/tmp/")
+    if ram != 0
+        return 10 + ram
+    let piped: i32 = pipe_steps()
+    if piped != 0
+        return 50 + piped
+
+    if not has_var()
+        print("[fsync_test] PASS: /tmp (no storage disk, /var skipped)\n")
+        return 0
+    let var_step: i32 = run_steps("/var/")
+    if var_step != 0
+        return 30 + var_step
+
+    print("[fsync_test] PASS: /tmp and /var\n")
+    0

@@ -1,0 +1,78 @@
+# c6init: lx runs c6test, the container-call checks, on a pty.
+#
+# The guest's stdout is the pty, so /dev/tty has a terminal to open; its
+# stdin is a pipe. Everything the guest prints is copied to the serial
+# line, where test_lx_c6_boot.sh reads one line per check.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.fd { Fd, Pipe, fd_borrow, pipe }
+import ritzlib.result
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.term { Pty }
+import ritzlib.timedread { wait_readable }
+
+import lib.hostpty { guest_pty }
+
+const WAIT_MS: i64 = 20
+const QUIET_LIMIT: i64 = 3000
+
+fn fail(what: StrView) -> i32
+    eprint("c6init: {what}\n")
+    1
+
+# One read of the pty, copied to the serial line. False at its end.
+fn relay(master: @Fd) -> bool
+    var buf: [256]u8
+    let all: [u8] = @buf
+    match master.read(all)
+        Ok(n) =>
+            if n <= 0
+                return false
+            let err: Fd = fd_borrow(2)
+            match err.write_all(all.to(n))
+                Ok(_) => true
+                Err(_) => true
+        Err(_) => false
+
+fn drive() -> i32
+    var pty: Pty = match guest_pty()
+        Ok(p) => p
+        Err(_) => return fail("pty")
+    var ends: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return fail("pipe")
+    var argv: [2]StrView = ["/bin/lx", "/bin/c6test"]
+    var cmd: Command = command("/bin/lx", @argv)
+    cmd.stdin_from(@ends.read)
+    cmd.stdout_to(pty.slave_fd())
+    cmd.stderr_to(pty.slave_fd())
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return fail("spawn")
+    match pty.close_slave()
+        Ok(_) => pass
+        Err(_) => return fail("slave")
+    let master: @Fd = pty.master_fd()
+    var quiet: i64 = 0
+    while quiet < QUIET_LIMIT
+        match wait_readable(master.raw(), WAIT_MS)
+            Ok(ready) =>
+                if ready
+                    if not relay(master)
+                        break
+                    quiet = 0
+                else
+                    quiet += 1
+            Err(_) => break
+    match child.wait()
+        Ok(code) =>
+            eprint("c6init: lx exited {code}\n")
+            if code != 0
+                return 1
+        Err(_) => return fail("wait")
+    0
+
+pub fn main(args: Span<StrView>) -> i32
+    let _args: Span<StrView> = args
+    drive()

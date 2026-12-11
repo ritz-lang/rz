@@ -117,6 +117,7 @@ itself.
    - [ascii](#ascii) - ASCII byte classes, case mapping and digit values
    - [path_norm](#path_norm) - Lexical path normalisation into a buffer
    - [fmt.digits](#fmtdigits) - Integer-to-text digit routines
+   - [fmt.fill](#fmtfill) - `format_into` a caller's buffer, no heap
    - [fmt](#fmt) - Writer, Display / Debug, format specs
    - [ct](#ct) - Constant-time comparison of secrets
    - [buf](#buf) - Buffer and parsing utilities
@@ -2508,6 +2509,37 @@ fn fmt_example() -> i64
 
 ---
 
+### fmt.fill
+
+**Module**: `ritzlib.fmt.fill` (core)
+
+`Fill` is a `format_into` sink over a `[u8]` the caller owns, for code with
+no allocator, such as a freestanding kernel building a file's text. Bytes past
+the buffer's end are dropped and remembered: `done` is `None` when the text
+did not fit, and `view` holds the part that did. A `Fill` must not outlive
+its buffer.
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `fill_into` | `fn(out: [u8]) -> Fill` | A Fill writing from `out`'s start |
+| `Fill.push_bytes` | `fn(self: @&Fill, data: Span<u8>)` | The sink: as much of `data` as still fits |
+| `Fill.view` | `fn(self: @Fill) -> StrView` | The text written so far, a view into the buffer |
+| `Fill.done` | `fn(self: @Fill) -> Option<i64>` | The byte count; `None` when some text did not fit |
+
+```ritz
+import ritzlib.fmt.fill
+import ritzlib.option
+
+fn fill_example() -> i64
+    var buf: [32]u8
+    var out: Fill = fill_into(@buf)
+    let kb: i64 = 65536
+    format_into(@&out, "MemTotal: {kb} kB\n")
+    out.done().unwrap_or(-1)   # 19
+```
+
+---
+
 ### fmt
 
 **Module**: `ritzlib.fmt` (hosted)
@@ -4182,8 +4214,8 @@ creates `<path>.lock` with `O_CREAT|O_EXCL`; `commit` fsyncs the lock, renames
 it over the target and fsyncs the target's directory, so a crash leaves either
 the old file or the new one, never a torn one. Dropping a `LockFile` without
 committing unlinks the lock and leaves the target as it was. `write_atomic` is
-the whole sequence on Linux. `LockFile` is Linux-only (`O_EXCL`, `fsync`); on
-Harland, whose kernel commits a written file whole at its close,
+the whole sequence on Linux. `LockFile` is Linux-only; on Harland, whose
+kernel commits a written file whole at its close,
 `write_atomic` is a plain write with the same old-or-new guarantee.
 
 | Item | Signature | Description |

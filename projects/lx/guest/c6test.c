@@ -1,0 +1,667 @@
+/* c6test: the container calls lxk answers itself, one check per line.
+ *
+ * No libc: every call is a raw syscall, so the numbers and structs are
+ * exactly what nginx's and python's musl send. Each check prints
+ * "c6: <name> ok" or "c6: <name> FAIL <detail>"; the last line is
+ * "c6: done <passed>/<checks>" and the exit status is 0 only when all pass.
+ *
+ * gcc -static -nostdlib -fno-pie -no-pie -O2 -fno-stack-protector \
+ *     -ffreestanding -o c6test c6test.c
+ */
+
+typedef unsigned long u64;
+typedef long i64;
+typedef unsigned int u32;
+
+#define SYS_read 0
+#define SYS_write 1
+#define SYS_open 2
+#define SYS_close 3
+#define SYS_stat 4
+#define SYS_poll 7
+#define SYS_mmap 9
+#define SYS_munmap 11
+#define SYS_rt_sigaction 13
+#define SYS_rt_sigprocmask 14
+#define SYS_pread64 17
+#define SYS_pwrite64 18
+#define SYS_readv 19
+#define SYS_mremap 25
+#define SYS_madvise 28
+#define SYS_nanosleep 35
+#define SYS_getpid 39
+#define SYS_exit 60
+#define SYS_kill 62
+#define SYS_readlink 89
+#define SYS_fcntl 72
+#define SYS_pipe 22
+#define SYS_ioctl 16
+#define SYS_getrlimit 97
+#define SYS_getuid 102
+#define SYS_setuid 105
+#define SYS_getgroups 115
+#define SYS_setgroups 116
+#define SYS_getresuid 118
+#define SYS_rt_sigsuspend 130
+#define SYS_prctl 157
+#define SYS_gettid 186
+#define SYS_futex 202
+#define SYS_sched_getaffinity 204
+#define SYS_getdents64 217
+#define SYS_clock_gettime 228
+#define SYS_tgkill 234
+#define SYS_timerfd_create 283
+#define SYS_timerfd_settime 286
+#define SYS_timerfd_gettime 287
+#define SYS_signalfd4 289
+#define SYS_eventfd2 290
+#define SYS_epoll_wait 232
+#define SYS_select 23
+#define SYS_fork 57
+#define SYS_wait4 61
+#define SYS_epoll_ctl 233
+#define SYS_epoll_pwait 281
+#define SYS_epoll_create1 291
+#define SYS_prlimit64 302
+#define SYS_preadv 295
+#define SYS_pwritev2 328
+#define SYS_io_setup 206
+#define SYS_pidfd_open 434
+
+#define EAGAIN 11
+#define EPERM 1
+#define ENOENT 2
+#define ENOSPC 28
+#define EEXIST 17
+#define ETIMEDOUT 110
+#define EINTR 4
+#define ESPIPE 29
+#define ENOSYS 38
+
+static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
+    i64 ret;
+    register i64 r10 __asm__("r10") = d;
+    register i64 r8 __asm__("r8") = e;
+    register i64 r9 __asm__("r9") = f;
+    __asm__ __volatile__("syscall"
+                         : "=a"(ret)
+                         : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                         : "rcx", "r11", "memory");
+    return ret;
+}
+#define sys0(n) sys6(n, 0, 0, 0, 0, 0, 0)
+#define sys1(n, a) sys6(n, (i64)(a), 0, 0, 0, 0, 0)
+#define sys2(n, a, b) sys6(n, (i64)(a), (i64)(b), 0, 0, 0, 0)
+#define sys3(n, a, b, c) sys6(n, (i64)(a), (i64)(b), (i64)(c), 0, 0, 0)
+#define sys4(n, a, b, c, d) sys6(n, (i64)(a), (i64)(b), (i64)(c), (i64)(d), 0, 0)
+
+static int checks;
+static int passed;
+
+static u64 len(const char *s) {
+    u64 n = 0;
+    while (s[n] != 0) {
+        n++;
+    }
+    return n;
+}
+
+static void out(const char *s) {
+    sys3(SYS_write, 1, s, len(s));
+}
+
+static void out_num(i64 v) {
+    char tmp[24];
+    int n = 0;
+    u64 u = v < 0 ? (u64)(-v) : (u64)v;
+    if (v < 0) {
+        out("-");
+    }
+    do {
+        tmp[n++] = (char)('0' + u % 10);
+        u /= 10;
+    } while (u != 0 && n < 24);
+    while (n > 0) {
+        n--;
+        sys3(SYS_write, 1, &tmp[n], 1);
+    }
+}
+
+/* One check: `name` passes when `ok`; `got` explains a failure. */
+static void check(const char *name, int ok, i64 got) {
+    checks++;
+    out("c6: ");
+    out(name);
+    if (ok) {
+        passed++;
+        out(" ok\n");
+        return;
+    }
+    out(" FAIL ");
+    out_num(got);
+    out("\n");
+}
+
+static int has(const char *hay, i64 n, const char *needle) {
+    u64 m = len(needle);
+    for (i64 i = 0; i + (i64)m <= n; i++) {
+        u64 j = 0;
+        while (j < m && hay[i + j] == needle[j]) {
+            j++;
+        }
+        if (j == m) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static char buf[4096];
+
+/* The first read of `path` into buf: the byte count, or an errno. */
+static i64 slurp(const char *path) {
+    i64 fd = sys2(SYS_open, path, 0);
+    if (fd < 0) {
+        return fd;
+    }
+    i64 n = sys3(SYS_read, fd, buf, sizeof(buf) - 1);
+    sys1(SYS_close, fd);
+    return n;
+}
+
+struct timespec64 {
+    i64 sec;
+    i64 nsec;
+};
+
+struct itimerspec64 {
+    struct timespec64 interval;
+    struct timespec64 value;
+};
+
+static void sleep_ms(i64 ms) {
+    struct timespec64 t = {ms / 1000, (ms % 1000) * 1000000};
+    sys2(SYS_nanosleep, &t, 0);
+}
+
+static void test_eventfd(void) {
+    i64 fd = sys2(SYS_eventfd2, 3, 0x800);
+    check("eventfd create", fd >= 0, fd);
+    u64 v = 4;
+    i64 w = sys3(SYS_write, fd, &v, 8);
+    check("eventfd write", w == 8, w);
+    struct {
+        int fd;
+        short events;
+        short revents;
+    } p = {(int)fd, 1, 0};
+    i64 ready = sys3(SYS_poll, &p, 1, 0);
+    check("eventfd poll readable", ready == 1 && (p.revents & 1) != 0, ready);
+    v = 0;
+    i64 r = sys3(SYS_read, fd, &v, 8);
+    check("eventfd read sum", r == 8 && v == 7, (i64)v);
+    r = sys3(SYS_read, fd, &v, 8);
+    check("eventfd empty would block", r == -EAGAIN, r);
+    sys1(SYS_close, fd);
+    i64 sem = sys2(SYS_eventfd2, 2, 0x800 | 1);
+    r = sys3(SYS_read, sem, &v, 8);
+    check("eventfd semaphore", r == 8 && v == 1, (i64)v);
+    sys1(SYS_close, sem);
+}
+
+static void test_timerfd(void) {
+    i64 fd = sys2(SYS_timerfd_create, 1, 0);
+    check("timerfd create", fd >= 0, fd);
+    struct itimerspec64 set = {{0, 0}, {0, 20000000}};
+    i64 s = sys4(SYS_timerfd_settime, fd, 0, &set, 0);
+    check("timerfd settime", s == 0, s);
+    struct itimerspec64 cur;
+    s = sys2(SYS_timerfd_gettime, fd, &cur);
+    check("timerfd gettime", s == 0 && cur.value.sec == 0 && cur.value.nsec > 0, cur.value.nsec);
+    u64 fired = 0;
+    i64 r = sys3(SYS_read, fd, &fired, 8);
+    check("timerfd blocking read", r == 8 && fired == 1, (i64)fired);
+    sys1(SYS_close, fd);
+    i64 nb = sys2(SYS_timerfd_create, 1, 0x800);
+    struct itimerspec64 every = {{0, 10000000}, {0, 10000000}};
+    sys4(SYS_timerfd_settime, nb, 0, &every, 0);
+    r = sys3(SYS_read, nb, &fired, 8);
+    check("timerfd not due would block", r == -EAGAIN, r);
+    sleep_ms(120);
+    r = sys3(SYS_read, nb, &fired, 8);
+    check("timerfd interval counts", r == 8 && fired >= 3, (i64)fired);
+    sys1(SYS_close, nb);
+}
+
+struct epoll_event64 {
+    u32 events;
+    u64 data;
+} __attribute__((packed));
+
+#define EPOLLIN 1u
+#define EPOLLONESHOT (1u << 30)
+
+static i64 epoll_add(i64 ep, int op, i64 fd, u32 events, u64 data) {
+    struct epoll_event64 ev = {events, data};
+    return sys4(SYS_epoll_ctl, ep, op, fd, &ev);
+}
+
+static void test_epoll(void) {
+    i64 ep = sys1(SYS_epoll_create1, 0x80000);
+    check("epoll create1", ep >= 0, ep);
+    i64 efd = sys2(SYS_eventfd2, 0, 0x800);
+    i64 a = epoll_add(ep, 1, efd, EPOLLIN, 0x1234);
+    check("epoll add eventfd", a == 0, a);
+    a = epoll_add(ep, 1, efd, EPOLLIN, 0x1234);
+    check("epoll add twice", a == -EEXIST, a);
+    struct epoll_event64 got[4];
+    i64 n = sys4(SYS_epoll_wait, ep, got, 4, 0);
+    check("epoll nothing ready", n == 0, n);
+    u64 v = 1;
+    sys3(SYS_write, efd, &v, 8);
+    n = sys4(SYS_epoll_wait, ep, got, 4, 0);
+    check("epoll eventfd ready", n == 1 && (got[0].events & EPOLLIN) != 0 && got[0].data == 0x1234, n);
+    sys3(SYS_read, efd, &v, 8);
+
+    i64 tfd = sys2(SYS_timerfd_create, 1, 0x800);
+    struct itimerspec64 soon = {{0, 0}, {0, 30000000}};
+    sys4(SYS_timerfd_settime, tfd, 0, &soon, 0);
+    epoll_add(ep, 1, tfd, EPOLLIN, 2);
+    n = sys4(SYS_epoll_wait, ep, got, 4, -1);
+    check("epoll waits for a timerfd", n == 1 && got[0].data == 2, n);
+    u64 fired = 0;
+    sys3(SYS_read, tfd, &fired, 8);
+    a = epoll_add(ep, 2, tfd, 0, 0);
+    check("epoll del", a == 0, a);
+    a = epoll_add(ep, 2, tfd, 0, 0);
+    check("epoll del unwatched", a == -ENOENT, a);
+    sys1(SYS_close, tfd);
+
+    a = epoll_add(ep, 3, efd, EPOLLIN | EPOLLONESHOT, 7);
+    check("epoll mod oneshot", a == 0, a);
+    sys3(SYS_write, efd, &v, 8);
+    n = sys4(SYS_epoll_wait, ep, got, 4, 0);
+    check("epoll oneshot reports", n == 1 && got[0].data == 7, n);
+    n = sys4(SYS_epoll_wait, ep, got, 4, 0);
+    check("epoll oneshot then quiet", n == 0, n);
+    epoll_add(ep, 3, efd, EPOLLIN, 8);
+    n = sys6(SYS_epoll_pwait, ep, (i64)got, 4, 0, 0, 8);
+    check("epoll pwait after rearm", n == 1 && got[0].data == 8, n);
+    sys1(SYS_close, efd);
+    sys1(SYS_close, ep);
+}
+
+static i64 now_ms(void) {
+    struct timespec64 t;
+    sys2(SYS_clock_gettime, 1, &t);
+    return t.sec * 1000 + t.nsec / 1000000;
+}
+
+/* A one-shot timer reported once is asked for nothing: a later timed wait
+   runs out rather than waking for it again and again. */
+static void test_epoll_oneshot_timer_quiet(void) {
+    i64 ep = sys1(SYS_epoll_create1, 0);
+    i64 tfd = sys2(SYS_timerfd_create, 1, 0x800);
+    struct itimerspec64 now = {{0, 0}, {0, 1000000}};
+    sys4(SYS_timerfd_settime, tfd, 0, &now, 0);
+    epoll_add(ep, 1, tfd, EPOLLIN | EPOLLONESHOT, 3);
+    struct epoll_event64 got[2];
+    i64 n = sys4(SYS_epoll_wait, ep, got, 2, -1);
+    check("epoll oneshot timer reports", n == 1 && got[0].data == 3, n);
+    n = sys4(SYS_epoll_wait, ep, got, 2, 50);
+    check("epoll oneshot timer then times out", n == 0, n);
+    sys1(SYS_close, tfd);
+    sys1(SYS_close, ep);
+}
+
+/* A wait that sleeps toward a far timer still wakes for an eventfd another
+   process writes. */
+static void test_epoll_wakes_before_its_timer(void) {
+    i64 ep = sys1(SYS_epoll_create1, 0);
+    i64 efd = sys2(SYS_eventfd2, 0, 0);
+    i64 tfd = sys2(SYS_timerfd_create, 1, 0);
+    struct itimerspec64 far = {{0, 0}, {5, 0}};
+    sys4(SYS_timerfd_settime, tfd, 0, &far, 0);
+    epoll_add(ep, 1, efd, EPOLLIN, 1);
+    epoll_add(ep, 1, tfd, EPOLLIN, 2);
+    i64 start = now_ms();
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sleep_ms(50);
+        u64 one = 1;
+        sys3(SYS_write, efd, &one, 8);
+        sys1(SYS_exit, 0);
+    }
+    struct epoll_event64 got[2];
+    i64 n = sys4(SYS_epoll_wait, ep, got, 2, -1);
+    i64 took = now_ms() - start;
+    check("epoll woken by eventfd, not timer", n == 1 && got[0].data == 1 && took < 2000, took);
+    int status = 0;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    sys1(SYS_close, tfd);
+    sys1(SYS_close, efd);
+    sys1(SYS_close, ep);
+}
+
+/* select with no limit wakes when a timerfd in its read set falls due. */
+static void test_select_timerfd(void) {
+    i64 tfd = sys2(SYS_timerfd_create, 1, 0);
+    struct itimerspec64 soon = {{0, 0}, {0, 30000000}};
+    sys4(SYS_timerfd_settime, tfd, 0, &soon, 0);
+    u64 rd[16] = {0};
+    rd[tfd / 64] |= 1UL << (tfd % 64);
+    i64 n = sys6(SYS_select, tfd + 1, (i64)rd, 0, 0, 0, 0);
+    check("select wakes for a timerfd", n == 1 && (rd[tfd / 64] & (1UL << (tfd % 64))) != 0, n);
+    sys1(SYS_close, tfd);
+}
+
+static void test_signalfd(void) {
+    u64 mask = 1UL << (10 - 1);
+    i64 m = sys4(SYS_rt_sigprocmask, 0, &mask, 0, 8);
+    check("sigprocmask block", m == 0, m);
+    i64 fd = sys4(SYS_signalfd4, -1, &mask, 8, 0x800);
+    check("signalfd create", fd >= 0, fd);
+    char info[128];
+    i64 r = sys3(SYS_read, fd, info, 128);
+    check("signalfd empty would block", r == -EAGAIN, r);
+    i64 k = sys2(SYS_kill, sys0(SYS_getpid), 10);
+    check("kill to self", k == 0, k);
+    r = sys3(SYS_read, fd, info, 128);
+    check("signalfd read SIGUSR1", r == 128 && *(u32 *)info == 10, r);
+    sys1(SYS_close, fd);
+}
+
+static void test_prctl(void) {
+    i64 r = sys2(SYS_prctl, 15, "c6worker");
+    check("prctl set name", r == 0, r);
+    char name[16];
+    r = sys2(SYS_prctl, 16, name);
+    check("prctl get name", r == 0 && has(name, 8, "c6worker"), r);
+    i64 n = slurp("/proc/self/status");
+    check("status shows the name", n > 0 && has(buf, n, "Name:\tc6worker\n"), n);
+    r = sys2(SYS_prctl, 1, 9);
+    int sig = 0;
+    i64 g = sys2(SYS_prctl, 2, &sig);
+    check("prctl pdeathsig", r == 0 && g == 0 && sig == 9, sig);
+    check("prctl dumpable", sys2(SYS_prctl, 3, 0) == 1, sys2(SYS_prctl, 3, 0));
+    sys2(SYS_prctl, 4, 0);
+    check("prctl clear dumpable", sys2(SYS_prctl, 3, 0) == 0, sys2(SYS_prctl, 3, 0));
+    r = sys2(SYS_prctl, 9999, 0);
+    check("prctl unknown is EINVAL", r == -22, r);
+}
+
+static void test_creds(void) {
+    i64 uid = sys0(SYS_getuid);
+    check("setuid to own id", sys1(SYS_setuid, uid) == 0, uid);
+    i64 r = sys1(SYS_setuid, 0);
+    check("setuid to root refused", uid == 0 || r == -EPERM, r);
+    u32 ids[3] = {7, 7, 7};
+    r = sys3(SYS_getresuid, &ids[0], &ids[1], &ids[2]);
+    check("getresuid", r == 0 && ids[0] == uid && ids[2] == uid, ids[0]);
+    check("getgroups none", sys2(SYS_getgroups, 0, 0) == 0, sys2(SYS_getgroups, 0, 0));
+    u32 one = 1;
+    r = sys2(SYS_setgroups, 1, &one);
+    check("setgroups needs root", uid == 0 ? r == 0 : r == -EPERM, r);
+}
+
+static void test_signals(void) {
+    i64 r = sys3(SYS_tgkill, sys0(SYS_getpid), sys0(SYS_gettid), 0);
+    check("tgkill probe", r == 0, r);
+}
+
+static int word;
+
+static void test_futex(void) {
+    struct timespec64 t = {0, 30000000};
+    i64 r = sys6(SYS_futex, (i64)&word, 128, 0, (i64)&t, 0, 0);
+    check("futex wait times out", r == -ETIMEDOUT, r);
+    struct timespec64 now;
+    sys2(SYS_clock_gettime, 1, &now);
+    now.nsec += 20000000;
+    if (now.nsec >= 1000000000) {
+        now.nsec -= 1000000000;
+        now.sec += 1;
+    }
+    r = sys6(SYS_futex, (i64)&word, 9 | 128, 0, (i64)&now, 0, -1);
+    check("futex bitset deadline", r == -ETIMEDOUT, r);
+}
+
+struct stat64 {
+    u64 dev;
+    u64 ino;
+    u64 nlink;
+    u32 mode;
+    u32 uid;
+    u32 gid;
+    u32 pad;
+    u64 rdev;
+    i64 size;
+    i64 blksize;
+    i64 blocks;
+    u64 times[6];
+    i64 unused[3];
+};
+
+static int mode_is(const char *path, u32 type) {
+    struct stat64 st;
+    if (sys2(SYS_stat, path, &st) != 0) {
+        return 0;
+    }
+    return (st.mode & 0170000) == type;
+}
+
+/* Whether directory `path` lists `name`. */
+static int lists(const char *path, const char *name) {
+    i64 fd = sys2(SYS_open, path, 0x10000);
+    if (fd < 0) {
+        return 0;
+    }
+    i64 n = sys3(SYS_getdents64, fd, buf, sizeof(buf));
+    sys1(SYS_close, fd);
+    for (i64 at = 0; at + 19 < n;) {
+        unsigned short reclen = *(unsigned short *)(buf + at + 16);
+        if (reclen == 0) {
+            return 0;
+        }
+        if (has(buf + at + 19, len(buf + at + 19), name) && len(buf + at + 19) == len(name)) {
+            return 1;
+        }
+        at += reclen;
+    }
+    return 0;
+}
+
+static void test_dev(void) {
+    i64 null = sys2(SYS_open, "/dev/null", 2);
+    check("open /dev/null", null >= 0, null);
+    check("write /dev/null", sys3(SYS_write, null, "hello", 5) == 5, 0);
+    check("read /dev/null", sys3(SYS_read, null, buf, 8) == 0, 0);
+    char link[64];
+    char path[32] = "/proc/self/fd/";
+    path[14] = (char)('0' + null / 10);
+    path[15] = (char)('0' + null % 10);
+    path[16] = 0;
+    if (null < 10) {
+        path[14] = (char)('0' + null);
+        path[15] = 0;
+    }
+    i64 ln = sys3(SYS_readlink, path, link, sizeof(link));
+    check("readlink /proc/self/fd", ln == 9 && has(link, ln, "/dev/null"), ln);
+    check("/proc/self/fd lists it", lists("/proc/self/fd", path + 14), 0);
+    sys1(SYS_close, null);
+    i64 zero = sys2(SYS_open, "/dev/zero", 0);
+    buf[0] = 1;
+    buf[15] = 1;
+    i64 r = sys3(SYS_read, zero, buf, 16);
+    check("read /dev/zero", r == 16 && buf[0] == 0 && buf[15] == 0, r);
+    sys1(SYS_close, zero);
+    i64 full = sys2(SYS_open, "/dev/full", 1);
+    r = sys3(SYS_write, full, "x", 1);
+    check("write /dev/full", r == -ENOSPC, r);
+    sys1(SYS_close, full);
+    i64 rnd = sys2(SYS_open, "/dev/urandom", 0);
+    r = sys3(SYS_read, rnd, buf, 16);
+    check("read /dev/urandom", r == 16, r);
+    sys1(SYS_close, rnd);
+    check("stat /dev/null is a device", mode_is("/dev/null", 0020000), 0);
+    check("stat /dev/pts is a directory", mode_is("/dev/pts", 0040000), 0);
+    check("/dev lists null", lists("/dev", "null"), 0);
+    i64 tty = sys2(SYS_open, "/dev/tty", 2);
+    check("open /dev/tty", tty >= 0, tty);
+    if (tty >= 0) {
+        check("write /dev/tty", sys3(SYS_write, tty, "", 0) == 0, 0);
+        sys1(SYS_close, tty);
+    }
+}
+
+static void test_proc(void) {
+    i64 n = slurp("/proc/self/status");
+    check("/proc/self/status", n > 0 && has(buf, n, "\nPid:\t"), n);
+    n = slurp("/proc/self/stat");
+    check("/proc/self/stat", n > 0 && has(buf, n, " (c6worker) R "), n);
+    n = slurp("/proc/meminfo");
+    check("/proc/meminfo", n > 0 && has(buf, n, "MemTotal:"), n);
+    n = slurp("/proc/cpuinfo");
+    check("/proc/cpuinfo", n > 0 && has(buf, n, "processor\t: 0"), n);
+    n = slurp("/proc/mounts");
+    check("/proc/mounts", n > 0 && has(buf, n, "proc /proc proc"), n);
+    n = slurp("/proc/uptime");
+    check("/proc/uptime", n > 0 && has(buf, n, "."), n);
+    n = slurp("/proc/self/maps");
+    check("/proc/self/maps", n > 0 && has(buf, n, "[stack]"), n);
+    check("/sys/fs/cgroup is a directory", mode_is("/sys/fs/cgroup", 0040000), 0);
+    i64 r = sys2(SYS_open, "/sys/fs/cgroup/cpu.max", 0);
+    check("/sys/fs/cgroup is empty", r == -ENOENT, r);
+}
+
+static void test_limits(void) {
+    u64 lim[2] = {0, 0};
+    i64 r = sys2(SYS_getrlimit, 7, lim);
+    check("getrlimit nofile", r == 0 && lim[0] > 0, (i64)lim[0]);
+    r = sys4(SYS_prlimit64, 0, 3, 0, lim);
+    check("prlimit64 stack", r == 0 && lim[0] > 0, r);
+    u64 cpus = 0;
+    r = sys3(SYS_sched_getaffinity, 0, 8, &cpus);
+    check("sched_getaffinity", r == 8 && cpus == 1, r);
+}
+
+struct iovec64 {
+    void *base;
+    u64 len;
+};
+
+struct ksigaction {
+    void (*handler)(int);
+    u64 flags;
+    void (*restorer)(void);
+    u64 mask;
+};
+
+#define SA_RESTORER 0x04000000
+
+/* The return path of a signal handler: rt_sigreturn. */
+void c6_restore(void);
+__asm__(".text\n.globl c6_restore\nc6_restore:\n mov $15, %eax\n syscall\n");
+
+static int usr2_seen;
+
+static void on_usr2(int sig) {
+    (void)sig;
+    usr2_seen = 1;
+}
+
+/* What nginx and python do at startup beyond the container calls. */
+static void test_startup(void) {
+    i64 fd = sys2(SYS_open, "/proc/self/exe", 0);
+    check("open own binary", fd >= 0, fd);
+    char got[4] = {0, 0, 0, 0};
+    i64 r = sys6(SYS_pread64, fd, (i64)got, 3, 1, 0, 0);
+    check("pread64 at an offset", r == 3 && has(got, 3, "ELF"), r);
+    r = sys3(SYS_read, fd, got, 1);
+    check("pread64 keeps the position", r == 1 && got[0] == 0x7f, got[0]);
+    char a[2], b[1];
+    struct iovec64 two[2] = {{a, 2}, {b, 1}};
+    r = sys4(SYS_preadv, fd, two, 2, 1);
+    check("preadv", r == 3 && a[0] == 'E' && a[1] == 'L' && b[0] == 'F', r);
+    r = sys3(SYS_readv, fd, two, 2);
+    check("readv at the position", r == 3 && a[0] == 'E' && b[0] == 'F', r);
+    sys1(SYS_close, fd);
+    i64 ev = sys2(SYS_eventfd2, 0, 0);
+    u64 one = 1;
+    r = sys4(SYS_pwrite64, ev, &one, 8, 0);
+    check("pwrite64 on an eventfd is ESPIPE", r == -ESPIPE, r);
+    struct iovec64 v = {&one, 8};
+    r = sys6(SYS_pwritev2, ev, (i64)&v, 1, -1, 0, 0);
+    check("pwritev2 at the position", r == 8, r);
+    check("fcntl F_SETOWN", sys3(SYS_fcntl, ev, 8, sys0(SYS_getpid)) == 0, 0);
+    sys1(SYS_close, ev);
+    int ends[2];
+    sys1(SYS_pipe, ends);
+    int on = 1;
+    r = sys3(SYS_ioctl, ends[0], 0x5452, &on);
+    check("ioctl FIOASYNC", r == 0, r);
+    sys1(SYS_close, ends[0]);
+    sys1(SYS_close, ends[1]);
+
+    i64 m = sys6(SYS_mmap, 0, 8192, 3, 0x22, -1, 0);
+    check("mmap two pages", m > 0, m);
+    char *p = (char *)m;
+    p[0] = 0x55;
+    p[4096] = 0x55;
+    check("madvise hugepage", sys3(SYS_madvise, m, 8192, 14) == 0, 0);
+    r = sys3(SYS_madvise, m, 4096, 4);
+    check("madvise dontneed zeroes", r == 0 && p[0] == 0 && p[4096] == 0x55, r);
+    r = sys4(SYS_mremap, m, 8192, 4096, 0);
+    check("mremap shrinks in place", r == m, r);
+    sys2(SYS_munmap, m, 4096);
+
+    u64 ctx = 0;
+    r = sys2(SYS_io_setup, 32, &ctx);
+    check("io_setup probe answers", r == -ENOSYS || r == 0, r);
+    r = sys2(SYS_pidfd_open, sys0(SYS_getpid), 0);
+    check("pidfd_open probe answers", r == -ENOSYS || r >= 0, r);
+
+    struct ksigaction act = {on_usr2, SA_RESTORER, c6_restore, 0};
+    r = sys4(SYS_rt_sigaction, 12, &act, 0, 8);
+    check("sigaction SIGUSR2", r == 0, r);
+    u64 block = 1UL << (12 - 1);
+    sys4(SYS_rt_sigprocmask, 0, &block, 0, 8);
+    sys2(SYS_kill, sys0(SYS_getpid), 12);
+    u64 none = 0;
+    r = sys2(SYS_rt_sigsuspend, &none, 8);
+    check("rt_sigsuspend takes the pending signal", r == -EINTR, r);
+    u64 still = 0;
+    sys4(SYS_rt_sigprocmask, 0, 0, &still, 8);
+    check("rt_sigsuspend restores the mask", (still & block) != 0, (i64)still);
+    i64 n = slurp("/proc/sys/vm/overcommit_memory");
+    check("/proc/sys/vm/overcommit_memory", n == 2 && buf[0] == '0', n);
+}
+
+int main(void) {
+    test_eventfd();
+    test_timerfd();
+    test_epoll();
+    test_epoll_oneshot_timer_quiet();
+    test_epoll_wakes_before_its_timer();
+    test_select_timerfd();
+    test_signalfd();
+    test_prctl();
+    test_creds();
+    test_signals();
+    test_futex();
+    test_dev();
+    test_proc();
+    test_limits();
+    test_startup();
+    out("c6: done ");
+    out_num(passed);
+    out("/");
+    out_num(checks);
+    out("\n");
+    return passed == checks ? 0 : 1;
+}
+
+void _start(void) {
+    __asm__ __volatile__("and $-16, %rsp");
+    sys1(SYS_exit, main());
+}

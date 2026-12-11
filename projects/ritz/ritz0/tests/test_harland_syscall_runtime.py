@@ -60,7 +60,7 @@ AREAS = {
     ],
     "file": [
         "sys_readdir_impl",
-        "sys_close_handler", "sys_stat_handler", "sys_fstat_handler",
+        "sys_close_handler", "sys_fsync_handler", "sys_stat_handler", "sys_fstat_handler",
         "sys_lseek_handler", "sys_mkdir_handler", "sys_unlink_handler",
         "sys_rmdir_handler", "sys_write_handler",
         "sys_read_handler", "sys_readdir_handler", "tty_fd_ok",
@@ -337,8 +337,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # with ProcessAncestry (0x20F); 112 with Symlink, Readlink and Lstat; 113
     # with NsNarrow (0x406, a NAMESPACE narrowed to a subtree); 114 with
     # BootProgress (0xB11, init raising /sys/boot/progress); 115 with
-    # CapClose (0x407, drop the caller's entry, not its copies).
-    assert len(regs) == 115, regs
+    # CapClose (0x407, drop the caller's entry, not its copies); 116 with
+    # Fsync (0x11C).
+    assert len(regs) == 116, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

@@ -16,3 +16,5 @@ cd "$(dirname "$0")"
 musl-gcc -static -no-pie -O2 -s -o hello-musl hello.c
 gcc -static -nostdlib -no-pie -fno-pic -fno-stack-protector -fno-asynchronous-unwind-tables \
     -fno-builtin -ffreestanding -O2 -s -Wall -Wextra -o captest captest.c
+# c6test needs no libc: its calls are raw syscalls.
+gcc -static -nostdlib -fno-pie -no-pie -O2 -fno-stack-protector -ffreestanding -o c6test c6test.c

@@ -21,7 +21,7 @@ import tty.pty {
 import tty.ldisc { TTY_FG_NONE, TTY_FG_CHILDREN, TTY_FG_PID }
 import ritzlib.span { Span }
 import syscall.errno { Errno }
-import fs.kfs { KFS_OK, kfs_get, kfs_ns_for, kfs_local, kfs_is_persist, kfs_is_durable, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_space, KfsSpace, kfs_has_storage, kfs_mount_dir, kfs_resolve }
+import fs.kfs { KFS_OK, kfs_get, kfs_persist_get, kfs_ns_for, kfs_local, kfs_is_persist, kfs_is_durable, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_space, KfsSpace, kfs_has_storage, kfs_mount_dir, kfs_resolve }
 import fs.links { Follow }
 import fs.open_plan { WriteMode, OpenPlan, open_plan }
 import fs.wcommit { commit_size, commit_merge }
@@ -998,16 +998,16 @@ fn fs_commit_bytes(old: Span<u8>, pending: Span<u8>, wpos: u64) -> Result<Commit
 
 # Write `bytes` back through the path routing: the runtime tree always, and
 # the persistent subtree too when the path is at or below /var (which is the
-# namespace the blob was held in). 0, or an Errno.
-fn fs_commit_to_path(f: *FsFile, bytes: Span<u8>) -> i32
+# namespace the blob was held in).
+fn fs_commit_to_path(f: *FsFile, bytes: Span<u8>) -> Result<(), Errno>
     let path: StrView = StrView { ptr: (*f).path, len: (*f).path_len as i64 }
     if fs_is_sync((*f).flags)
-        let excl: bool = ((*f).flags & O_EXCL) != 0
-        match kfs_commit_durable(path, bytes, (*f).create, excl)
-            Ok(_) => 0
-            Err(e) => e as i32
+        # O_EXCL guards the create the open deferred to here; an open that
+        # created the file has met it, and a later commit is no create.
+        let excl: bool = ((*f).flags & O_EXCL) != 0 and fs_deferred(f)
+        kfs_commit_durable(path, bytes, (*f).create, excl)
     else
-        kfs_persist_write(path, bytes.ptr, bytes.len as u64)
+        fs_unit(kfs_persist_write(path, bytes.ptr, bytes.len as u64))
 
 # Commit f's write buffer to the namespace if fs_close_commits says so, and
 # free it: 0, or an Errno that sys_close returns.
@@ -1036,7 +1036,9 @@ fn fs_flush_write_buffer(f: *FsFile, by: CloseBy) -> i32
                 var bytes: Span<u8> = c.bytes
                 if bytes.len == 0
                     bytes = span_from_ptr<u8>(@empty, 0)
-                result = fs_commit_to_path(f, bytes)
+                result = match fs_commit_to_path(f, bytes)
+                    Ok(_) => 0
+                    Err(e) => e as i32
                 if c.owned != 0 as *u8
                     kfree(c.owned)
     if wbuf != 0 as *u8
@@ -1255,47 +1257,101 @@ pub fn sys_ftruncate(fd: i32, length: i64) -> i64
         grown = buf
         target = span_from_ptr<u8>(buf, length)
 
-    let rc: i64 = fs_commit_to_path(f, target) as i64
+    let committed: Result<(), Errno> = fs_commit_open(f, target)
     if merged != 0 as *u8
         kfree(merged)
     if grown != 0 as *u8
         kfree(grown)
-    if rc != 0
-        return rc
+    match committed
+        Ok(_) => pass
+        Err(e) => return e as i64
+    let path: StrView = StrView { ptr: (*f).path, len: (*f).path_len as i64 }
+    if kfs_is_persist(path) and not fs_is_sync(flags)
+        kfs_save_later()
+    0
 
-    # The fd refers to the new blob now. Holding it before releasing the old
-    # one keeps the bytes data_ptr points at alive either side.
+# A kfs call's i32 result (0, or an Errno's value) as a Result.
+fn fs_unit(rc: i32) -> Result<(), Errno>
+    if rc == 0
+        return Ok(())
+    match Errno.from(rc as i64)
+        Some(e) => Err(e)
+        None => Err(Errno.Io)
+
+# Commit `bytes` as the whole file of f, a writable fd that stays open,
+# through its path; then f refers to the new blob. Its pending write run is
+# part of that blob, so close owes the file neither those bytes nor a
+# truncate nor a create. Err from the commit or, if the path vanished at
+# once, NoEnt; on Err f is unchanged.
+fn fs_commit_open(f: *FsFile, bytes: Span<u8>) -> Result<(), Errno>
+    fs_commit_to_path(f, bytes)?
+    # Holding the new blob before releasing the old one keeps the bytes
+    # data_ptr points at alive either side.
     let ns: *Namespace = (*f).ns
     let path: StrView = StrView { ptr: (*f).path, len: (*f).path_len as i64 }
     let local: StrView = kfs_local(path)
     let new_id: BlobId = namespace_resolve(ns, local)
     if blob_id_is_zero(@new_id)
-        return Errno.NoEnt as i64
+        return Err(Errno.NoEnt)
     if not namespace_hold(ns, @new_id)
-        return Errno.NoEnt as i64
+        return Err(Errno.NoEnt)
     let old_id: BlobId = blob_id_copy(@(*f).blob_id)
     let store: *MemoryBlobStore = namespace_store(ns)
     (*f).blob_id = blob_id_copy(@new_id)
     (*f).data_ptr = memory_store_get(store, @new_id)
-    (*f).size = want
+    (*f).size = bytes.len as u64
     (*f).meta = fs_open_meta(ns, local)
     if not blob_id_is_zero(@old_id)
         namespace_unhold(ns, @old_id)
 
-    # The path is at `length` now: close must neither truncate it again nor
-    # create it again, and its pending writes are part of the new blob.
     if (*f).wbuf != 0 as *u8
         kfree((*f).wbuf)
     (*f).wbuf = 0 as *u8
     (*f).wbuf_pos = 0
     (*f).wbuf_size = 0
     (*f).wbuf_cap = 0
-    if (flags & O_TRUNC) != 0
-        (*f).flags = flags ^ O_TRUNC
+    if ((*f).flags & O_TRUNC) != 0
+        (*f).flags = (*f).flags ^ O_TRUNC
     (*f).create = WriteMode.Keep
-    if kfs_is_persist(path) and not fs_is_sync(flags)
-        kfs_save_later()
-    0
+    Ok(())
+
+# ============================================================================
+# sys_fsync - Commit an open file's writes now
+# ============================================================================
+#
+# What the fd's last close would commit (fs_close_commits), committed with
+# the fd still open, as fs_commit_open: a second open of the path, a link to
+# it or a rename of it sees the bytes, and the later close adds only what
+# was written after. A file in the persistent subtree is then saved to the
+# storage device, unless the fd is O_SYNC, whose commit saved itself. A
+# directory or read-only fd commits nothing, but its subtree is saved too.
+
+# fsync(2) of `fd`: Ok, or BadF for no open fd, Inval for a pipe, pty or
+# console fd (nothing to commit, as Linux), or the commit's or the save's
+# Errno.
+pub fn sys_fsync(fd: i32) -> Result<(), Errno>
+    let p: *FsProc = fs_current_proc()
+    if p == 0 as *FsProc
+        return Err(Errno.Srch)
+    let f: *FsFile = fs_file(p, fd)
+    if f == 0 as *FsFile
+        if fs_is_pipe(p, fd) or fs_is_pty(p, fd) or (fd >= 0 and fd <= 2)
+            return Err(Errno.Inval)
+        return Err(Errno.BadF)
+    if fs_close_commits(f, CloseBy.Close)
+        if (*f).path == 0 as *u8
+            return Err(Errno.Io)
+        let old: Span<u8> = span_from_ptr<u8>((*f).data_ptr, (*f).size as i64)
+        let pending: Span<u8> = span_from_ptr<u8>((*f).wbuf, (*f).wbuf_size as i64)
+        let c: CommitBytes = fs_commit_bytes(old, pending, (*f).wbuf_pos)?
+        let committed: Result<(), Errno> = fs_commit_open(f, c.bytes)
+        if c.owned != 0 as *u8
+            kfree(c.owned)
+        committed?
+    let persist: *Namespace = kfs_persist_get()
+    if persist == 0 as *Namespace or (*f).ns != persist or not kfs_has_storage() or fs_is_sync((*f).flags)
+        return Ok(())
+    fs_unit(kfs_save())
 
 # ============================================================================
 # sys_link - A second name for a file

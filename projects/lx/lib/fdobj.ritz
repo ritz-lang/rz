@@ -1,0 +1,259 @@
+# fdobj: the objects behind lxk's own descriptors: eventfd counters,
+# timerfds and signalfds. lxk keeps them in one table shared by every task,
+# since dup and fork copy a descriptor and the object goes with its last
+# one. Times are nanoseconds on the monotonic clock lxk reads.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.fd { FD_CAP }
+
+# Why a read or a write of an object is refused.
+pub enum ObjError
+    WouldBlock              # EAGAIN: nothing to read, or no room to add
+    Invalid                 # EINVAL
+
+# Why a new object has no slot.
+pub enum TableError
+    Full                    # every object slot is in use
+
+# What an eventfd's read takes.
+pub enum EventMode
+    Counter                 # the whole count
+    Semaphore               # one (EFD_SEMAPHORE)
+
+# Objects the guest holds open at once: one per descriptor, the only bound
+# Linux puts on them.
+pub const OBJ_CAP: i64 = FD_CAP
+
+# The largest count an eventfd holds: one below all ones, which is refused.
+const EVENT_MAX: u64 = 0xFFFFFFFFFFFFFFFE
+const U64_MAX: u64 = 0xFFFFFFFFFFFFFFFF
+
+# An eventfd's counter.
+pub struct EventFd
+    count: u64
+    mode: EventMode
+
+impl EventFd
+    # A counter starting at `count`.
+    pub fn new(count: u64, mode: EventMode) -> EventFd
+        EventFd { count: count, mode: mode }
+
+    # Whether a read would return now.
+    pub fn readable(self: @EventFd) -> bool
+        self.count > 0
+
+    # Whether adding one would fit now.
+    pub fn writable(self: @EventFd) -> bool
+        self.count < EVENT_MAX
+
+    # The value a read returns, taken from the counter. Err(WouldBlock)
+    # when it is zero.
+    pub fn take(self: @&EventFd) -> Result<u64, ObjError>
+        if self.count == 0
+            return Err(ObjError.WouldBlock)
+        match self.mode
+            Semaphore =>
+                self.count -= 1
+                Ok(1)
+            Counter =>
+                let all: u64 = self.count
+                self.count = 0
+                Ok(all)
+
+    # `n` added to the counter. Err(Invalid) for all ones; Err(WouldBlock)
+    # when the sum would pass the largest count.
+    pub fn add(self: @&EventFd, n: u64) -> Result<(), ObjError>
+        if n == U64_MAX
+            return Err(ObjError.Invalid)
+        if n > EVENT_MAX - self.count
+            return Err(ObjError.WouldBlock)
+        self.count += n
+        Ok(())
+
+# A timer's setting as timerfd_settime and timerfd_gettime carry it: the
+# time to the next expiration (zero: disarmed) and the period after it
+# (zero: once).
+pub struct TimerSetting
+    value_ns: u64
+    interval_ns: u64
+
+# How timerfd_settime reads a setting's value.
+pub enum TimerArm
+    Relative                # from now
+    Absolute                # a time on the clock (TFD_TIMER_ABSTIME)
+
+fn saturating_add(a: u64, b: u64) -> u64
+    if b > U64_MAX - a
+        return U64_MAX
+    a + b
+
+# The clock a timer reads unless created on another.
+const CLOCK_MONOTONIC: i64 = 1
+
+# A timerfd. `deadline_ns` is the next expiration on `clock`, None while
+# disarmed. Expirations are counted when read, so those missed accumulate.
+pub struct TimerFd
+    clock: i64              # a Linux clock id
+    deadline_ns: Option<u64>
+    interval_ns: u64
+
+impl TimerFd
+    # A disarmed timer on the monotonic clock.
+    pub fn new() -> TimerFd
+        TimerFd.on(CLOCK_MONOTONIC)
+
+    # A disarmed timer on Linux clock `clock`.
+    pub fn on(clock: i64) -> TimerFd
+        TimerFd { clock: clock, deadline_ns: None, interval_ns: 0 }
+
+    # The setting at `now`: the time left, and the period.
+    pub fn current(self: @TimerFd, now: u64) -> TimerSetting
+        let left: u64 = match self.deadline_ns
+            Some(deadline) => if deadline > now then deadline - now else 0
+            None => 0
+        TimerSetting { value_ns: left, interval_ns: self.interval_ns }
+
+    # Arm (or, for a zero value, disarm) at `now`. The setting it replaces.
+    # A deadline already past is due at once.
+    pub fn arm(self: @&TimerFd, now: u64, setting: TimerSetting, how: TimerArm) -> TimerSetting
+        let old: TimerSetting = self.current(now)
+        self.interval_ns = setting.interval_ns
+        if setting.value_ns == 0
+            self.deadline_ns = None
+            return old
+        self.deadline_ns = match how
+            Relative => Some(saturating_add(now, setting.value_ns))
+            Absolute => Some(setting.value_ns)
+        old
+
+    # Whether a read at `now` would return.
+    pub fn due(self: @TimerFd, now: u64) -> bool
+        match self.deadline_ns
+            Some(deadline) => now >= deadline
+            None => false
+
+    # Nanoseconds from `now` to the next expiration, zero when due. None
+    # while disarmed.
+    pub fn wait_ns(self: @TimerFd, now: u64) -> Option<u64>
+        let deadline: u64 = self.deadline_ns?
+        Some(if now >= deadline then 0 else deadline - now)
+
+    # The expirations up to `now` since the last read, and the timer moved
+    # past them. A one-shot timer disarms; a periodic one moves to its next
+    # deadline after `now`.
+    pub fn expire(self: @&TimerFd, now: u64) -> u64
+        let deadline: u64 = match self.deadline_ns
+            Some(d) => d
+            None => return 0
+        if now < deadline
+            return 0
+        if self.interval_ns == 0
+            self.deadline_ns = None
+            return 1
+        let periods: u64 = (now - deadline) / self.interval_ns + 1
+        if periods > U64_MAX / self.interval_ns
+            self.deadline_ns = None
+            return periods
+        self.deadline_ns = Some(saturating_add(deadline, periods * self.interval_ns))
+        periods
+
+# One object a descriptor names. A signalfd is the mask of signals it reads.
+pub enum Obj
+    Event(EventFd)
+    Timer(TimerFd)
+    Signal(u64)
+
+# struct signalfd_siginfo: 128 bytes, the signal number first.
+pub const SIGINFO_BYTES: i64 = 128
+const SIGINFO_PID: i64 = 12
+
+# The lowest signal both pending and in `mask` (bit n-1 is signal n), or
+# None.
+pub fn signal_to_take(pending: u64, mask: u64) -> Option<i64>
+    let both: u64 = pending & mask
+    if both == 0
+        return None
+    for bit in 0..64
+        if (both & ((1 as u64) << (bit as u64))) != 0
+            return Some(bit + 1)
+    None
+
+fn put_u32(out: [u8], at: i64, v: u64)
+    for i in 0..4
+        out[at + i] = ((v >> ((i * 8) as u64)) & 0xFF) as u8
+
+# The signalfd_siginfo a read of `sig`, sent by `pid`, returns. False when
+# `out` is shorter than 128 bytes.
+pub fn write_siginfo(out: [u8], sig: i64, pid: i64) -> bool
+    if out.len < SIGINFO_BYTES
+        return false
+    for i in 0..SIGINFO_BYTES
+        out[i] = 0
+    put_u32(out, 0, sig as u64)
+    put_u32(out, SIGINFO_PID, pid as u64)
+    true
+
+struct Slot
+    live: bool
+    refs: i32
+    nonblocking: bool       # O_NONBLOCK, which dup shares
+    obj: Obj
+
+# Every object the guest holds open.
+pub struct ObjTable
+    slots: [OBJ_CAP]Slot
+
+impl ObjTable
+    # A table with nothing open.
+    pub fn new() -> ObjTable
+        var table: ObjTable = ObjTable {}
+        for id in 0..OBJ_CAP
+            table.slots[id].live = false
+        table
+
+    fn is_live(self: @ObjTable, id: i64) -> bool
+        id >= 0 and id < OBJ_CAP and self.slots[id].live
+
+    # A new object with one holder. Err(Full) when no slot is free.
+    pub fn create(self: @&ObjTable, obj: Obj, nonblocking: bool) -> Result<i64, TableError>
+        for id in 0..OBJ_CAP
+            if not self.slots[id].live
+                self.slots[id] = Slot { live: true, refs: 1, nonblocking: nonblocking, obj: obj }
+                return Ok(id)
+        Err(TableError.Full)
+
+    # A copy of object `id`, or None when it is not open.
+    pub fn get(self: @ObjTable, id: i64) -> Option<Obj>
+        if not self.is_live(id)
+            return None
+        Some(self.slots[id].obj)
+
+    # Object `id` replaced by `obj`, after a read or a write changed it.
+    pub fn set(self: @&ObjTable, id: i64, obj: Obj)
+        if self.is_live(id)
+            self.slots[id].obj = obj
+
+    pub fn nonblocking(self: @ObjTable, id: i64) -> bool
+        self.is_live(id) and self.slots[id].nonblocking
+
+    pub fn set_nonblocking(self: @&ObjTable, id: i64, on: bool)
+        if self.is_live(id)
+            self.slots[id].nonblocking = on
+
+    # One more descriptor names `id`.
+    pub fn hold(self: @&ObjTable, id: i64)
+        if self.is_live(id)
+            self.slots[id].refs += 1
+
+    # One descriptor fewer names `id`; the last frees it. True when this
+    # release freed it.
+    pub fn release(self: @&ObjTable, id: i64) -> bool
+        if not self.is_live(id)
+            return false
+        self.slots[id].refs -= 1
+        if self.slots[id].refs > 0
+            return false
+        self.slots[id].live = false
+        true

@@ -1,0 +1,373 @@
+# synth: the files lxk makes up itself, under /proc, /dev and /sys. The
+# host never sees these paths. A fixed file's bytes are here; a file whose
+# bytes come from lxk's state is written by a function here from the plain
+# values lxk passes, so each is tested without a guest.
+
+import ritzlib.fmt.digits { FMT_DEC_MAX, FMT_HEX_MAX, fmt_i64_into, fmt_u64_hex_into }
+import ritzlib.fmt.fill { Fill }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.linux { DT_DIR, DT_REG, FitError, LinkError, write_dirent }
+
+pub const DT_CHR: u8 = 2
+pub const DT_LNK: u8 = 10
+
+# One synthesized file or directory. Stored in a descriptor as its byte.
+pub enum Node: u8
+    ProcRoot = 1
+    ProcSelf = 2
+    ProcStatus = 3
+    ProcStat = 4
+    ProcExe = 5
+    ProcFd = 6
+    ProcMaps = 7
+    ProcCpuinfo = 8
+    ProcMeminfo = 9
+    ProcMounts = 10
+    ProcUptime = 11
+    Dev = 12
+    DevPts = 13
+    DevNull = 14
+    DevZero = 15
+    DevFull = 16
+    DevRandom = 17
+    DevUrandom = 18
+    DevTty = 19
+    DevPtmx = 20
+    DevStdin = 21
+    DevStdout = 22
+    DevStderr = 23
+    Sys = 24
+    SysFs = 25
+    SysCgroup = 26
+    EtcPasswd = 27          # opened by its /etc path, made from authd's accounts
+    EtcGroup = 28
+    ProcSys = 29
+    ProcSysVm = 30
+    ProcOvercommit = 31
+
+# What stat reports a node as.
+pub enum NodeClass
+    File
+    Dir
+    Chr
+    Link
+
+# Where a path sits relative to the synthesized trees.
+pub enum SynthHit
+    NotSynth                # outside them: the host's path
+    Missing                 # inside one, and not a node
+    Found(Node)
+
+struct Entry
+    path: StrView
+    name: StrView           # the last part, as a listing shows it
+    node: Node
+    parent: Node            # a tree's root names itself
+    class: NodeClass
+
+const TREES: [3]StrView = ["/proc", "/dev", "/sys"]
+
+# Each directory's children in the order a listing gives them.
+const ENTRIES: [31]Entry = [
+    Entry { path: "/proc", name: "proc", node: Node.ProcRoot, parent: Node.ProcRoot, class: NodeClass.Dir },
+    Entry { path: "/proc/self", name: "self", node: Node.ProcSelf, parent: Node.ProcRoot, class: NodeClass.Dir },
+    Entry { path: "/proc/cpuinfo", name: "cpuinfo", node: Node.ProcCpuinfo, parent: Node.ProcRoot, class: NodeClass.File },
+    Entry { path: "/proc/meminfo", name: "meminfo", node: Node.ProcMeminfo, parent: Node.ProcRoot, class: NodeClass.File },
+    Entry { path: "/proc/mounts", name: "mounts", node: Node.ProcMounts, parent: Node.ProcRoot, class: NodeClass.File },
+    Entry { path: "/proc/uptime", name: "uptime", node: Node.ProcUptime, parent: Node.ProcRoot, class: NodeClass.File },
+    Entry { path: "/proc/self/status", name: "status", node: Node.ProcStatus, parent: Node.ProcSelf, class: NodeClass.File },
+    Entry { path: "/proc/self/stat", name: "stat", node: Node.ProcStat, parent: Node.ProcSelf, class: NodeClass.File },
+    Entry { path: "/proc/self/exe", name: "exe", node: Node.ProcExe, parent: Node.ProcSelf, class: NodeClass.Link },
+    Entry { path: "/proc/self/fd", name: "fd", node: Node.ProcFd, parent: Node.ProcSelf, class: NodeClass.Dir },
+    Entry { path: "/proc/self/maps", name: "maps", node: Node.ProcMaps, parent: Node.ProcSelf, class: NodeClass.File },
+    Entry { path: "/proc/sys", name: "sys", node: Node.ProcSys, parent: Node.ProcRoot, class: NodeClass.Dir },
+    Entry { path: "/proc/sys/vm", name: "vm", node: Node.ProcSysVm, parent: Node.ProcSys, class: NodeClass.Dir },
+    Entry { path: "/proc/sys/vm/overcommit_memory", name: "overcommit_memory", node: Node.ProcOvercommit, parent: Node.ProcSysVm, class: NodeClass.File },
+    Entry { path: "/dev", name: "dev", node: Node.Dev, parent: Node.Dev, class: NodeClass.Dir },
+    Entry { path: "/dev/null", name: "null", node: Node.DevNull, parent: Node.Dev, class: NodeClass.Chr },
+    Entry { path: "/dev/zero", name: "zero", node: Node.DevZero, parent: Node.Dev, class: NodeClass.Chr },
+    Entry { path: "/dev/full", name: "full", node: Node.DevFull, parent: Node.Dev, class: NodeClass.Chr },
+    Entry { path: "/dev/random", name: "random", node: Node.DevRandom, parent: Node.Dev, class: NodeClass.Chr },
+    Entry { path: "/dev/urandom", name: "urandom", node: Node.DevUrandom, parent: Node.Dev, class: NodeClass.Chr },
+    Entry { path: "/dev/tty", name: "tty", node: Node.DevTty, parent: Node.Dev, class: NodeClass.Chr },
+    Entry { path: "/dev/ptmx", name: "ptmx", node: Node.DevPtmx, parent: Node.Dev, class: NodeClass.Chr },
+    Entry { path: "/dev/stdin", name: "stdin", node: Node.DevStdin, parent: Node.Dev, class: NodeClass.Link },
+    Entry { path: "/dev/stdout", name: "stdout", node: Node.DevStdout, parent: Node.Dev, class: NodeClass.Link },
+    Entry { path: "/dev/stderr", name: "stderr", node: Node.DevStderr, parent: Node.Dev, class: NodeClass.Link },
+    Entry { path: "/dev/pts", name: "pts", node: Node.DevPts, parent: Node.Dev, class: NodeClass.Dir },
+    Entry { path: "/sys", name: "sys", node: Node.Sys, parent: Node.Sys, class: NodeClass.Dir },
+    Entry { path: "/sys/fs", name: "fs", node: Node.SysFs, parent: Node.Sys, class: NodeClass.Dir },
+    Entry { path: "/sys/fs/cgroup", name: "cgroup", node: Node.SysCgroup, parent: Node.SysFs, class: NodeClass.Dir },
+    Entry { path: "/etc/passwd", name: "passwd", node: Node.EtcPasswd, parent: Node.EtcPasswd, class: NodeClass.File },
+    Entry { path: "/etc/group", name: "group", node: Node.EtcGroup, parent: Node.EtcGroup, class: NodeClass.File }
+]
+
+# One x86-64 processor, as /proc/cpuinfo shows it.
+const CPUINFO: StrView = "processor\t: 0\nvendor_id\t: AuthenticAMD\ncpu family\t: 15\nmodel\t\t: 6\nmodel name\t: QEMU Virtual CPU\nstepping\t: 3\ncpu MHz\t\t: 2000.000\ncache size\t: 512 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: 13\nwp\t\t: yes\nflags\t\t: fpu de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm nopl pni cx16 popcnt hypervisor lahf_lm svm\nbogomips\t: 4000.00\nclflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: 40 bits physical, 48 bits virtual\n\n"
+
+const MOUNTS: StrView = "rootfs / rootfs rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec 0 0\ndevtmpfs /dev devtmpfs rw,nosuid 0 0\ndevpts /dev/pts devpts rw,nosuid,noexec 0 0\nsysfs /sys sysfs ro,nosuid,nodev,noexec 0 0\ncgroup2 /sys/fs/cgroup cgroup2 ro,nosuid,nodev,noexec 0 0\n"
+
+# Heuristic overcommit, Linux's default: what an allocator sizing its
+# arenas expects to read.
+const OVERCOMMIT: StrView = "0\n"
+
+const PAGE: u64 = 4096
+const KIB: u64 = 1024
+const MS_PER_SEC: i64 = 1000
+const MS_PER_HUNDREDTH: i64 = 10
+# meminfo's label column and number column, as Linux pads them.
+const MEMINFO_LABEL: i64 = 16
+const MEMINFO_NUMBER: i64 = 8
+# maps prints an address as eight hex digits at least.
+const MAPS_ADDR: i64 = 8
+
+fn entry_of(node: Node) -> Option<Entry>
+    for e in ENTRIES
+        if (e.node as u8) == (node as u8)
+            return Some(e)
+    None
+
+impl Node
+    # The file class stat reports.
+    pub fn class(self: Node) -> NodeClass
+        match entry_of(self)
+            Some(e) => e.class
+            None => unreachable("every node has an entry")
+
+    # The inode stat reports: small, and never a host path's (path_ino sets
+    # the high bit).
+    pub fn ino(self: Node) -> u64
+        (self as u8) as u64 + 1
+
+    # The node's path.
+    pub fn path(self: Node) -> StrView
+        match entry_of(self)
+            Some(e) => e.path
+            None => unreachable("every node has an entry")
+
+fn trim_slash(path: StrView) -> StrView
+    if path.len > 1 and path.ends_with("/")
+        return path.take(path.len - 1)
+    path
+
+fn under(path: StrView, root: StrView) -> bool
+    path.starts_with(root) and (path.len == root.len or path.get(root.len) == '/')
+
+# What `path`, absolute and normalised, is in the synthesized trees. A
+# trailing slash names the same node.
+pub fn synth_lookup(path: StrView) -> SynthHit
+    let bare: StrView = trim_slash(path)
+    for e in ENTRIES
+        if e.path.eq(bare)
+            return SynthHit.Found(e.node)
+    for root in TREES
+        if under(bare, root)
+            return SynthHit.Missing
+    SynthHit.NotSynth
+
+fn dirent_type(class: NodeClass) -> u8
+    match class
+        File => DT_REG
+        Dir => DT_DIR
+        Chr => DT_CHR
+        Link => DT_LNK
+
+# The directory records of `dir`'s children. Err(Tight) when the first
+# does not fit `out`; a later one that does not fit ends the fill.
+pub fn synth_dirents(dir: Node, out: [u8]) -> Result<i64, FitError>
+    var at: i64 = 0
+    var index: i64 = 0
+    for e in ENTRIES
+        if (e.parent as u8) == (dir as u8) and (e.node as u8) != (dir as u8)
+            index += 1
+            match write_dirent(out, at, e.node.ino(), index, dirent_type(e.class), e.name)
+                Some(n) =>
+                    at += n
+                None =>
+                    if at == 0
+                        return Err(FitError.Tight)
+                    return Ok(at)
+    Ok(at)
+
+# The records of /proc/self/fd: one link per open descriptor, named by its
+# number. `open[fd]` says whether `fd` is open.
+pub fn fd_dirents(open: [bool], out: [u8]) -> Result<i64, FitError>
+    var at: i64 = 0
+    var digits: [FMT_DEC_MAX]u8
+    for fd in 0..open.len
+        if open[fd]
+            let name: StrView = fmt_i64_into(@digits, fd)
+            match write_dirent(out, at, Node.ProcFd.ino() + 1 + fd as u64, fd + 1, DT_LNK, name)
+                Some(n) =>
+                    at += n
+                None =>
+                    if at == 0
+                        return Err(FitError.Tight)
+                    return Ok(at)
+    Ok(at)
+
+# The bytes of a node whose content never changes; None for one lxk makes
+# per read, and for a directory or a device.
+pub fn synth_text(node: Node) -> Option<StrView>
+    match node
+        ProcCpuinfo => Some(CPUINFO)
+        ProcMounts => Some(MOUNTS)
+        ProcOvercommit => Some(OVERCOMMIT)
+        _ => None
+
+# What /proc/self/status and /proc/self/stat say about a task.
+pub struct TaskView
+    name: StrView
+    pid: i64
+    ppid: i64
+    pgid: i64
+    sid: i64
+    uid: i64
+    gid: i64
+    threads: i64
+
+# /proc/self/status: the lines programs read, in Linux's order.
+pub fn write_status(out: @&Fill, task: @TaskView)
+    let name: StrView = task.name
+    let pid: i64 = task.pid
+    let ppid: i64 = task.ppid
+    let uid: i64 = task.uid
+    let gid: i64 = task.gid
+    let threads: i64 = task.threads
+    format_into(out, "Name:\t{name}\nUmask:\t0022\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{ppid}\nTracerPid:\t0\n")
+    format_into(out, "Uid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\nThreads:\t{threads}\n")
+
+# /proc/self/stat: pid, (comm), state, ppid, pgrp, session, then the
+# counters, all zero.
+pub fn write_stat(out: @&Fill, task: @TaskView)
+    let name: StrView = task.name
+    let pid: i64 = task.pid
+    let ppid: i64 = task.ppid
+    let pgid: i64 = task.pgid
+    let sid: i64 = task.sid
+    let threads: i64 = task.threads
+    format_into(out, "{pid} ({name}) R {ppid} {pgid} {sid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 0 0 0\n")
+
+fn pad(out: @&Fill, n: i64)
+    for _ in 0..n
+        format_into(out, " ")
+
+fn meminfo_line(out: @&Fill, label: StrView, bytes: u64)
+    var digits: [FMT_DEC_MAX]u8
+    let kb: StrView = fmt_i64_into(@digits, (bytes / KIB) as i64)
+    format_into(out, "{label}")
+    pad(out, MEMINFO_LABEL - label.len + MEMINFO_NUMBER - kb.len)
+    format_into(out, "{kb} kB\n")
+
+# /proc/meminfo from the guest's memory: `total` and `free` in bytes.
+pub fn write_meminfo(out: @&Fill, total: u64, free: u64)
+    meminfo_line(out, "MemTotal:", total)
+    meminfo_line(out, "MemFree:", free)
+    meminfo_line(out, "MemAvailable:", free)
+    meminfo_line(out, "Buffers:", 0)
+    meminfo_line(out, "Cached:", 0)
+    meminfo_line(out, "SwapTotal:", 0)
+    meminfo_line(out, "SwapFree:", 0)
+
+fn seconds(out: @&Fill, ms: i64)
+    let whole: i64 = ms / MS_PER_SEC
+    let hundredths: i64 = (ms % MS_PER_SEC) / MS_PER_HUNDREDTH
+    if hundredths < 10
+        format_into(out, "{whole}.0{hundredths}")
+    else
+        format_into(out, "{whole}.{hundredths}")
+
+# /proc/uptime: `ms` since boot, and the same again as idle time.
+pub fn write_uptime(out: @&Fill, ms: i64)
+    seconds(out, ms)
+    format_into(out, " ")
+    seconds(out, ms)
+    format_into(out, "\n")
+
+# One mapping of /proc/self/maps: [lo, hi), its protection, and what it
+# maps (a path, a bracketed name like `[stack]`, or empty).
+pub struct MapRow
+    lo: u64
+    hi: u64
+    read: bool
+    write: bool
+    exec: bool
+    name: StrView
+
+fn hex_addr(out: @&Fill, addr: u64)
+    var digits: [FMT_HEX_MAX]u8
+    let text: StrView = fmt_u64_hex_into(@digits, addr)
+    for _ in text.len..MAPS_ADDR
+        format_into(out, "0")
+    format_into(out, "{text}")
+
+fn flag(out: @&Fill, on: bool, letter: StrView)
+    if on
+        format_into(out, "{letter}")
+    else
+        format_into(out, "-")
+
+# /proc/self/maps: one line per row, every mapping private.
+pub fn write_maps(out: @&Fill, rows: [MapRow])
+    for row in rows
+        hex_addr(out, row.lo)
+        format_into(out, "-")
+        hex_addr(out, row.hi)
+        format_into(out, " ")
+        flag(out, row.read, "r")
+        flag(out, row.write, "w")
+        flag(out, row.exec, "x")
+        let name: StrView = row.name
+        format_into(out, "p 00000000 00:00 0 {name}\n")
+
+# The fd number named by `/proc/self/fd/N`. None when `path` is not that
+# form, or the text after the prefix is not a whole decimal.
+pub fn proc_self_fd(path: StrView) -> Option<i64>
+    let prefix: StrView = "/proc/self/fd/"
+    if not path.starts_with(prefix)
+        return None
+    let rest: StrView = path.skip(prefix.len)
+    if rest.len == 0
+        return None
+    match rest.parse_i64()
+        Some(n) =>
+            if n < 0
+                return None
+            Some(n)
+        None => None
+
+fn copy_prefix(text: StrView, out: [u8]) -> i64
+    var n: i64 = text.len
+    if n > out.len
+        n = out.len
+    for i in 0..n
+        out[i] = text.get(i)
+    n
+
+# The bytes `readlink` writes for `path` when this process was launched as
+# `exe`, truncated to what fits `out`. Empty when `out` has no room.
+# NotLink when a synthesized node is no link. Missing when a synthesized
+# tree has no such path, or /proc/self/exe has no launched path. Host
+# when the path is outside the trees: only the kernel knows whether it is
+# a link.
+pub fn readlink_bytes(path: StrView, exe: StrView, out: [u8]) -> Result<i64, LinkError>
+    if out.len == 0
+        return Err(LinkError.Empty)
+    if path.len == 0
+        return Err(LinkError.Missing)
+    match synth_lookup(path)
+        NotSynth => Err(LinkError.Host)
+        Missing => Err(LinkError.Missing)
+        Found(node) =>
+            match node
+                ProcExe =>
+                    if exe.len == 0
+                        return Err(LinkError.Missing)
+                    Ok(copy_prefix(exe, out))
+                DevStdin => Ok(copy_prefix("/proc/self/fd/0", out))
+                DevStdout => Ok(copy_prefix("/proc/self/fd/1", out))
+                DevStderr => Ok(copy_prefix("/proc/self/fd/2", out))
+                _ => Err(LinkError.NotLink)

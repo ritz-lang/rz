@@ -763,6 +763,19 @@ stat_ok() {
     return 1
 }
 
+# fsync_ok NAME: pass only if indium's fsync_test checked /var as well as
+# /tmp: fsync commits a write fd's bytes with it open, and under /var saves
+# them. As stat_ok: the /tmp leg alone doesn't pass a boot with storage.
+fsync_ok() {
+    if grep -aq "\[fsync_test\] PASS: /tmp and /var" "$WORK/$1.log"; then
+        echo "PASS ($1): fsync committed an open fd's writes on /tmp and /var"
+        return 0
+    fi
+    grep -a "\[fsync_test\]" "$WORK/$1.log" | head -3
+    echo "FAIL ($1): fsync_test did not pass on both /tmp and /var"
+    return 1
+}
+
 # dir_ok NAME: pass only if indium's dir_test listed /var as well as /tmp
 # (AGAST #4947): ritzlib.fs dir_open / DirIter over O_DIRECTORY and
 # getdents64. As stat_ok: the /tmp leg alone doesn't pass a boot with storage.
@@ -1106,6 +1119,7 @@ if [ "$MODE" != grub ]; then
     net_nodev native || rc=1
     write_empty native || rc=1
     stat_ok native || rc=1
+    fsync_ok native || rc=1
     dir_ok native || rc=1
     tmp_ok native || rc=1
     sys_ok native || rc=1
@@ -1155,6 +1169,7 @@ EOF
     net_nodev grub || rc=1
     write_empty grub || rc=1
     stat_ok grub || rc=1
+    fsync_ok grub || rc=1
     dir_ok grub || rc=1
     tmp_ok grub || rc=1
     sys_ok grub || rc=1

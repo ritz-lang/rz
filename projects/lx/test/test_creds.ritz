@@ -1,0 +1,158 @@
+# A task's ids and the setuid family's rules, and the prctl subset.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import lib.creds { CredError, Creds, ID_KEEP, NGROUPS_CAP }
+import lib.prctl { Persona, PrctlOp, TASK_NAME_BYTES, decode_prctl }
+
+fn refused(r: Result<(), CredError>) -> bool
+    match r
+        Err(e) =>
+            match e
+                NotPermitted => true
+                Invalid => false
+        Ok(_) => false
+
+[[test]]
+fn test_root_setuid_sets_all_three() -> i32
+    var c: Creds = Creds.of(0, 0)
+    assert c.set_uid(101).is_ok(), "root may become anyone"
+    assert c.ruid == 101 and c.euid == 101 and c.suid == 101, "real, effective and saved"
+    assert refused(c.set_uid(0)), "and cannot come back"
+    0
+
+[[test]]
+fn test_user_setuid_only_to_its_own_ids() -> i32
+    var c: Creds = Creds.of(1000, 1000)
+    assert c.set_uid(1000).is_ok(), "its own id"
+    assert refused(c.set_uid(0)), "not root"
+    0
+
+[[test]]
+fn test_setresuid_keeps_minus_one_and_lets_root_split_ids() -> i32
+    var c: Creds = Creds.of(0, 0)
+    assert c.set_resuid(ID_KEEP, 101, ID_KEEP).is_ok(), "root drops only the effective id"
+    assert c.ruid == 0 and c.euid == 101 and c.suid == 0, "real and saved stay"
+    assert c.set_resuid(ID_KEEP, 0, ID_KEEP).is_ok(), "back to the saved id"
+    assert c.euid == 0, "root again"
+    assert c.set_resuid(7, 7, 7).is_ok(), "all three"
+    assert refused(c.set_resuid(ID_KEEP, 0, ID_KEEP)), "no id of the three is 0"
+    0
+
+[[test]]
+fn test_setreuid_saves_the_new_effective_id() -> i32
+    var c: Creds = Creds.of(0, 0)
+    assert c.set_reuid(101, 101).is_ok(), "root sets both"
+    assert c.suid == 101, "the saved id follows a set real id"
+    var d: Creds = Creds.of(1000, 1000)
+    assert refused(d.set_reuid(ID_KEEP, 0)), "a user cannot take root"
+    0
+
+fn invalid(r: Result<(), CredError>) -> bool
+    match r
+        Err(e) =>
+            match e
+                Invalid => true
+                NotPermitted => false
+        Ok(_) => false
+
+[[test]]
+fn test_setuid_refuses_minus_one_even_for_root() -> i32
+    var c: Creds = Creds.of(0, 0)
+    assert invalid(c.set_uid(ID_KEEP)), "setuid(-1)"
+    assert invalid(c.set_gid(ID_KEEP)), "setgid(-1)"
+    assert c.ruid == 0 and c.rgid == 0, "unchanged"
+    0
+
+[[test]]
+fn test_user_setreuid_sets_real_only_to_real_or_effective() -> i32
+    var c: Creds = Creds.of(0, 0)
+    assert c.set_resuid(1000, 1001, 1002).is_ok(), "root splits the ids"
+    assert refused(c.set_reuid(1002, ID_KEEP)), "not the saved id as the real one"
+    assert c.set_reuid(1001, ID_KEEP).is_ok(), "the effective id as the real one"
+    assert c.ruid == 1001, "real id set"
+    var g: Creds = Creds.of(0, 0)
+    assert g.set_resgid(2000, 2001, 2002).is_ok(), "root splits the group ids"
+    assert g.set_resuid(1000, 1000, 1000).is_ok(), "and drops root"
+    assert refused(g.set_regid(2002, ID_KEEP)), "not the saved group as the real one"
+    assert g.set_regid(2001, ID_KEEP).is_ok(), "the effective group as the real one"
+    0
+
+[[test]]
+fn test_gid_calls_follow_the_effective_uid() -> i32
+    var c: Creds = Creds.of(0, 0)
+    assert c.set_gid(101).is_ok(), "root sets any group"
+    assert c.rgid == 101 and c.egid == 101 and c.sgid == 101, "all three"
+    assert c.set_resgid(ID_KEEP, 5, ID_KEEP).is_ok(), "root splits them"
+    assert c.egid == 5 and c.rgid == 101, "only the effective"
+    assert c.set_regid(5, ID_KEEP).is_ok(), "and the real"
+    assert c.rgid == 5, "set"
+    var d: Creds = Creds.of(1000, 1000)
+    assert refused(d.set_gid(0)), "a user keeps its group"
+    0
+
+[[test]]
+fn test_setgroups_needs_root_and_fits_the_cap() -> i32
+    var c: Creds = Creds.of(0, 0)
+    var list: [3]u32 = [101, 102, 103]
+    assert c.set_groups(@list).is_ok(), "root"
+    assert c.ngroups == 3 and c.groups[2] == 103, "kept"
+    var many: [33]u32 = [1; 33]
+    match c.set_groups(@many)
+        Err(e) =>
+            match e
+                Invalid => pass
+                NotPermitted =>
+                    assert false, "too many is EINVAL"
+        Ok(_) =>
+            assert false, "past the cap"
+    assert NGROUPS_CAP == 32, "the cap"
+    var d: Creds = Creds.of(1000, 1000)
+    assert refused(d.set_groups(@list)), "a user cannot"
+    0
+
+[[test]]
+fn test_decode_prctl_reads_the_subset() -> i32
+    match decode_prctl(15, 0)
+        Some(op) =>
+            match op
+                SetName => pass
+                GetName | SetPdeathsig | GetPdeathsig | SetDumpable | GetDumpable | SetNoNewPrivs | GetNoNewPrivs | SetKeepCaps | GetKeepCaps | SetSubreaper | GetSubreaper | CapBoundRead =>
+                    assert false, "PR_SET_NAME"
+        None =>
+            assert false, "a known option"
+    match decode_prctl(1, 9)
+        Some(op) =>
+            match op
+                SetPdeathsig(sig) =>
+                    assert sig == 9, "the signal"
+                SetName | GetName | GetPdeathsig | SetDumpable | GetDumpable | SetNoNewPrivs | GetNoNewPrivs | SetKeepCaps | GetKeepCaps | SetSubreaper | GetSubreaper | CapBoundRead =>
+                    assert false, "PR_SET_PDEATHSIG"
+        None =>
+            assert false, "a known option"
+    assert decode_prctl(1, 65).is_none(), "no signal 65"
+    assert decode_prctl(4, 2).is_none(), "dumpable is 0 or 1"
+    assert decode_prctl(9999, 0).is_none(), "an unknown option"
+    0
+
+[[test]]
+fn test_persona_name_is_fifteen_bytes_at_most() -> i32
+    var p: Persona = Persona.new()
+    p.name_from_path("/usr/sbin/nginx")
+    assert p.name().eq("nginx"), "the last part of the path"
+    p.set_name("a-very-long-worker-name")
+    assert p.name().eq("a-very-long-wor"), "cut to fifteen"
+    assert TASK_NAME_BYTES == 16, "with the NUL, sixteen"
+    0
+
+[[test]]
+fn test_persona_name_ends_at_the_guest_nul() -> i32
+    var p: Persona = Persona.new()
+    var raw: [16]u8 = [0; 16]
+    raw[0] = 'w'
+    raw[1] = 'k'
+    raw[3] = 'x'
+    p.set_name(strview_from_bytes(@raw))
+    assert p.name().eq("wk"), "the bytes before the NUL"
+    0

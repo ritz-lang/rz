@@ -1,0 +1,325 @@
+# The synthesized tree: /proc, /dev and /sys, and what their files hold.
+import ritzlib.fmt.fill { Fill, fill_into }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import lib.linux { DT_DIR, DT_REG, LinkError }
+import lib.synth {
+    DT_CHR, DT_LNK, MapRow, Node, NodeClass, SynthHit, TaskView,
+    fd_dirents, proc_self_fd, readlink_bytes, synth_dirents, synth_lookup, synth_text,
+    write_maps, write_meminfo, write_stat, write_status, write_uptime,
+}
+
+[[test_helper]]
+fn found(path: StrView) -> Node
+    match synth_lookup(path)
+        Found(node) => node
+        NotSynth | Missing =>
+            assert false, "a synthesized path"
+            Node.ProcRoot
+
+fn is_missing(path: StrView) -> bool
+    match synth_lookup(path)
+        Missing => true
+        NotSynth | Found => false
+
+fn is_host(path: StrView) -> bool
+    match synth_lookup(path)
+        NotSynth => true
+        Missing | Found => false
+
+fn bytes_text(buf: [u8], n: i64) -> StrView
+    strview_from_bytes(buf.to(n))
+
+# The name of the dirent at `at` in `buf`.
+fn dirent_name(buf: [u8], at: i64) -> StrView
+    var n: i64 = 0
+    while buf[at + 19 + n] != 0
+        n += 1
+    strview_from_bytes(buf[at + 19..at + 19 + n])
+
+fn reclen_at(buf: [u8], at: i64) -> i64
+    (buf[at + 16] as i64) | ((buf[at + 17] as i64) << 8)
+
+fn web() -> TaskView
+    TaskView { name: "nginx", pid: 7, ppid: 1, pgid: 7, sid: 1, uid: 101, gid: 101, threads: 1 }
+
+[[test]]
+fn test_synth_lookup_names_each_tree() -> i32
+    assert found("/proc") == Node.ProcRoot, "/proc"
+    assert found("/proc/") == Node.ProcRoot, "a trailing slash"
+    assert found("/proc/self") == Node.ProcSelf, "self"
+    assert found("/proc/self/status") == Node.ProcStatus, "status"
+    assert found("/proc/self/fd") == Node.ProcFd, "the fd directory"
+    assert found("/proc/self/maps") == Node.ProcMaps, "maps"
+    assert found("/proc/cpuinfo") == Node.ProcCpuinfo, "cpuinfo"
+    assert found("/proc/meminfo") == Node.ProcMeminfo, "meminfo"
+    assert found("/proc/mounts") == Node.ProcMounts, "mounts"
+    assert found("/proc/uptime") == Node.ProcUptime, "uptime"
+    assert found("/dev") == Node.Dev, "/dev"
+    assert found("/dev/null") == Node.DevNull, "null"
+    assert found("/dev/zero") == Node.DevZero, "zero"
+    assert found("/dev/full") == Node.DevFull, "full"
+    assert found("/dev/random") == Node.DevRandom, "random"
+    assert found("/dev/urandom") == Node.DevUrandom, "urandom"
+    assert found("/dev/tty") == Node.DevTty, "tty"
+    assert found("/dev/ptmx") == Node.DevPtmx, "ptmx"
+    assert found("/dev/pts") == Node.DevPts, "pts"
+    assert found("/dev/stdout") == Node.DevStdout, "stdout"
+    assert found("/sys/fs/cgroup") == Node.SysCgroup, "the cgroup mount point"
+    0
+
+[[test]]
+fn test_synth_lookup_leaves_host_paths_and_misses_the_rest() -> i32
+    assert is_missing("/proc/version"), "an unknown /proc file"
+    assert is_missing("/dev/sda"), "an unknown device"
+    assert is_missing("/sys/fs/cgroup/cpu.max"), "the cgroup tree is empty"
+    assert is_host("/procX"), "a sibling of /proc"
+    assert is_host("/devices"), "a sibling of /dev"
+    assert is_host("/etc/hostname"), "a file of the root"
+    assert found("/etc/passwd") == Node.EtcPasswd, "the accounts lxk writes"
+    assert is_host("/"), "the root"
+    0
+
+[[test]]
+fn test_node_class_says_file_dir_or_device() -> i32
+    match Node.DevNull.class()
+        Chr => pass
+        File | Dir | Link =>
+            assert false, "null is a device"
+    match Node.DevPts.class()
+        Dir => pass
+        File | Chr | Link =>
+            assert false, "pts is a directory"
+    match Node.ProcMeminfo.class()
+        File => pass
+        Dir | Chr | Link =>
+            assert false, "meminfo is a file"
+    match Node.DevStdout.class()
+        Link => pass
+        File | Dir | Chr =>
+            assert false, "stdout is a link"
+    assert Node.DevNull.ino() != Node.DevZero.ino(), "each node its own inode"
+    0
+
+[[test]]
+fn test_node_from_its_byte_round_trips() -> i32
+    match Node.from(Node.ProcUptime as u8)
+        Some(node) =>
+            assert node == Node.ProcUptime, "the same node"
+        None =>
+            assert false, "a node's own byte"
+    assert Node.from(0).is_none(), "zero is no node"
+    0
+
+[[test]]
+fn test_synth_dirents_list_a_directory_children() -> i32
+    var buf: [512]u8 = [0; 512]
+    match synth_dirents(Node.Dev, @buf)
+        Ok(n) =>
+            assert n > 0, "/dev lists its nodes"
+            assert dirent_name(@buf, 0).eq("null"), "the first node"
+            assert buf[18] == DT_CHR, "a character device"
+        Err(_) =>
+            assert false, "/dev fits"
+    match synth_dirents(Node.ProcRoot, @buf)
+        Ok(n) =>
+            assert dirent_name(@buf, 0).eq("self"), "self first"
+            assert buf[18] == DT_DIR, "a directory"
+            let second: i64 = reclen_at(@buf, 0)
+            assert second < n, "more than self"
+            assert dirent_name(@buf, second).eq("cpuinfo"), "then the files"
+            assert buf[second + 18] == DT_REG, "a file"
+        Err(_) =>
+            assert false, "/proc fits"
+    match synth_dirents(Node.SysCgroup, @buf)
+        Ok(n) =>
+            assert n == 0, "the cgroup directory is empty"
+        Err(_) =>
+            assert false, "nothing fits"
+    var tiny: [8]u8 = [0; 8]
+    match synth_dirents(Node.Dev, @tiny)
+        Err(_) => pass
+        Ok(_) =>
+            assert false, "no record fits eight bytes"
+    0
+
+[[test]]
+fn test_fd_dirents_name_each_open_descriptor() -> i32
+    var open: [5]bool = [true, true, false, true, false]
+    var buf: [256]u8 = [0; 256]
+    match fd_dirents(@open, @buf)
+        Ok(n) =>
+            assert dirent_name(@buf, 0).eq("0"), "fd 0"
+            assert buf[18] == DT_LNK, "a link"
+            let one: i64 = reclen_at(@buf, 0)
+            assert dirent_name(@buf, one).eq("1"), "fd 1"
+            let three: i64 = one + reclen_at(@buf, one)
+            assert dirent_name(@buf, three).eq("3"), "fd 2 is closed"
+            assert three + reclen_at(@buf, three) == n, "three records"
+        Err(_) =>
+            assert false, "three records fit"
+    0
+
+[[test]]
+fn test_synth_text_of_fixed_files() -> i32
+    match synth_text(Node.ProcCpuinfo)
+        Some(text) =>
+            assert text.starts_with("processor\t: 0\n"), "one processor"
+            assert text.find("flags\t\t: ") < text.len, "a flags line"
+        None =>
+            assert false, "cpuinfo is fixed"
+    match synth_text(Node.ProcMounts)
+        Some(text) =>
+            assert text.find("proc /proc proc") < text.len, "/proc is mounted"
+            assert text.find("cgroup2 /sys/fs/cgroup") < text.len, "so is the cgroup mount point"
+        None =>
+            assert false, "mounts is fixed"
+    assert synth_text(Node.ProcMeminfo).is_none(), "meminfo is made per read"
+    0
+
+[[test]]
+fn test_synth_overcommit_reads_heuristic_mode() -> i32
+    assert found("/proc/sys/vm") == Node.ProcSysVm, "vm"
+    let node: Node = found("/proc/sys/vm/overcommit_memory")
+    assert node == Node.ProcOvercommit, "overcommit_memory"
+    match synth_text(node)
+        Some(text) =>
+            assert text.eq("0\n"), "heuristic overcommit"
+        None =>
+            assert false, "overcommit_memory is fixed"
+    assert is_missing("/proc/sys/kernel/pid_max"), "the rest of /proc/sys is absent"
+    0
+
+[[test]]
+fn test_write_status_reports_the_task() -> i32
+    var buf: [512]u8 = [0; 512]
+    var out: Fill = fill_into(@buf)
+    write_status(@&out, @web())
+    let text: StrView = out.view()
+    assert text.starts_with("Name:\tnginx\n"), "the name"
+    assert text.find("\nPid:\t7\n") < text.len, "the pid"
+    assert text.find("\nPPid:\t1\n") < text.len, "the parent"
+    assert text.find("\nUid:\t101\t101\t101\t101\n") < text.len, "the uid"
+    assert text.find("\nThreads:\t1\n") < text.len, "the thread count"
+    assert out.done().is_some(), "it fits"
+    0
+
+[[test]]
+fn test_write_stat_puts_the_name_in_parentheses() -> i32
+    var buf: [512]u8 = [0; 512]
+    var out: Fill = fill_into(@buf)
+    write_stat(@&out, @web())
+    assert out.view().starts_with("7 (nginx) R 1 7 1 "), "pid, comm, state, ppid, pgrp, session"
+    0
+
+[[test]]
+fn test_write_meminfo_and_uptime() -> i32
+    var buf: [512]u8 = [0; 512]
+    var out: Fill = fill_into(@buf)
+    write_meminfo(@&out, 67108864, 33554432)
+    let text: StrView = out.view()
+    assert text.starts_with("MemTotal:          65536 kB\n"), "total in kB"
+    assert text.find("\nMemFree:           32768 kB\n") < text.len, "free in kB"
+    assert text.find("\nMemAvailable:      32768 kB\n") < text.len, "available"
+    var tbuf: [64]u8 = [0; 64]
+    var up: Fill = fill_into(@tbuf)
+    write_uptime(@&up, 12345)
+    assert up.view().eq("12.34 12.34\n"), "seconds with hundredths, idle the same"
+    var zbuf: [64]u8 = [0; 64]
+    var zero: Fill = fill_into(@zbuf)
+    write_uptime(@&zero, 7)
+    assert zero.view().eq("0.00 0.00\n"), "two digits of hundredths"
+    0
+
+[[test]]
+fn test_write_maps_one_line_per_row() -> i32
+    var rows: [2]MapRow = [
+        MapRow { lo: 0x400000, hi: 0x401000, read: true, write: false, exec: true, name: "/bin/sh" },
+        MapRow { lo: 0x7ffff000, hi: 0x80000000, read: true, write: true, exec: false, name: "[stack]" }
+    ]
+    var buf: [512]u8 = [0; 512]
+    var out: Fill = fill_into(@buf)
+    write_maps(@&out, @rows)
+    assert out.view().eq("00400000-00401000 r-xp 00000000 00:00 0 /bin/sh\n7ffff000-80000000 rw-p 00000000 00:00 0 [stack]\n"), "two rows"
+    0
+
+[[test]]
+fn test_readlink_of_proc_exe_is_the_launched_path() -> i32
+    var out: [64]u8 = [0; 64]
+    match readlink_bytes("/proc/self/exe", "/usr/bin/python3.14", @out)
+        Ok(n) =>
+            assert bytes_text(@out, n).eq("/usr/bin/python3.14"), "the launched path"
+        Err(_) =>
+            assert false, "exe is a link"
+    var tiny: [4]u8 = [0; 4]
+    match readlink_bytes("/proc/self/exe", "/usr/bin/python3.14", @tiny)
+        Ok(n) =>
+            assert bytes_text(@tiny, n).eq("/usr"), "a short buffer truncates"
+        Err(_) =>
+            assert false, "truncation still returns"
+    match readlink_bytes("/dev/stdout", "/bin/busybox", @out)
+        Ok(n) =>
+            assert bytes_text(@out, n).eq("/proc/self/fd/1"), "stdout is fd 1"
+        Err(_) =>
+            assert false, "stdout is a link"
+    0
+
+[[test_helper]]
+fn link_fails(path: StrView, exe: StrView, out: [u8]) -> LinkError
+    match readlink_bytes(path, exe, out)
+        Err(fail) => fail
+        Ok(_) =>
+            assert false, "no link here"
+            LinkError.Empty
+
+[[test]]
+fn test_readlink_refusals_name_why() -> i32
+    var out: [64]u8 = [0; 64]
+    match link_fails("/proc/self/exe", "", @out)
+        Missing => pass
+        NotLink | Empty | Host =>
+            assert false, "no launched path"
+    match link_fails("/proc/self/status", "/bin/busybox", @out)
+        NotLink => pass
+        Missing | Empty | Host =>
+            assert false, "status is not a link"
+    match link_fails("/proc/self", "/bin/busybox", @out)
+        NotLink => pass
+        Missing | Empty | Host =>
+            assert false, "a directory is not a link"
+    match link_fails("/proc/version", "/bin/busybox", @out)
+        Missing => pass
+        NotLink | Empty | Host =>
+            assert false, "an unknown proc path"
+    match link_fails("/bin/busybox", "/bin/busybox", @out)
+        Host => pass
+        NotLink | Missing | Empty =>
+            assert false, "a host path is the kernel's to answer"
+    let empty: Span<u8> = span_from_ptr<u8>(@out[0] as *u8, 0)
+    match link_fails("/proc/self/exe", "/bin/busybox", empty)
+        Empty => pass
+        NotLink | Missing | Host =>
+            assert false, "a zero buffer"
+    0
+
+[[test]]
+fn test_proc_self_fd_reads_the_number() -> i32
+    match proc_self_fd("/proc/self/fd/13")
+        Some(n) =>
+            assert n == 13, "thirteen"
+        None =>
+            assert false, "a numbered fd"
+    match proc_self_fd("/proc/self/fd/0")
+        Some(n) =>
+            assert n == 0, "stdin"
+        None =>
+            assert false, "zero"
+    assert proc_self_fd("/proc/self/fd/").is_none(), "no number"
+    assert proc_self_fd("/proc/self/fd/13a").is_none(), "trailing text"
+    assert proc_self_fd("/proc/self/fd/-1").is_none(), "a negative fd"
+    assert proc_self_fd("/proc/self/exe").is_none(), "exe is not an fd"
+    assert proc_self_fd("/etc/apk/world").is_none(), "a file path"
+    0
+

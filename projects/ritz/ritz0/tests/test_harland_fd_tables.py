@@ -336,6 +336,10 @@ pub fn kfs_local(path: StrView) -> StrView
 pub fn kfs_has_storage() -> bool
     false
 
+# No persistent namespace: fsync never saves here.
+pub fn kfs_persist_get() -> *Namespace
+    0 as *Namespace
+
 pub fn kfs_is_persist(path: StrView) -> bool
     false
 
