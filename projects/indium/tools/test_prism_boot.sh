@@ -224,7 +224,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial virtio-gpu vkcube doom dash panda m1 home-write home-read; do
+        for b in no-serial ps2 serial virtio-gpu resize vkcube doom dash panda m1 home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -235,6 +235,9 @@ cleanup() {
         fi
         if [ -e "$WORK/virtio-gpu-serial.log" ]; then
             cp "$WORK/virtio-gpu-serial.log" "$KEEP_WORK/prism-virtio-gpu-serial.log"
+        fi
+        if [ -e "$WORK/resize/serial.log" ]; then
+            cp "$WORK/resize/serial.log" "$KEEP_WORK/prism-resize-serial.log"
         fi
         if [ -e "$WORK/m1-serial.log" ]; then
             cp "$WORK/m1-serial.log" "$KEEP_WORK/prism-m1-serial.log"
