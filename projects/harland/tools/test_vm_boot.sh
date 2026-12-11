@@ -1,5 +1,6 @@
 #!/bin/bash
-# V1 guest under TCG with SVM and nested paging (POSIX_PERSONALITY.md §3).
+# V1 guest on either hypervisor backend (POSIX_PERSONALITY.md §3): SVM with
+# nested paging under TCG, or VMX with EPT under KVM.
 #
 # The kernel's boot-test mode runs a one-page guest: it prints through a
 # Write hypercall, sleeps on the one-shot timer, halts, tries a hypercall
@@ -8,13 +9,16 @@
 # a destroyed VM's capabilities are refused once its slot is reused; after
 # it, vm-grant sees a process without HYPERVISOR refused, and vm-exit sees
 # a process's exit free the VMs it held. A CPU without SVM
-# logs no vm line; this boot forces TCG's qemu64 with svm and npt, because
-# KVM on this host is the host CPU and that CPU has no SVM.
+# logs no vm line. The svm backend forces TCG's qemu64 with svm and npt,
+# because KVM on an Intel host is the host CPU and that CPU has no SVM. The
+# vmx backend needs KVM, since TCG does not implement VMX, and a host CPU
+# with VMX (nested, when this host is itself a VM); without them it prints
+# SKIP and exits 0.
 #
 # The tier-1 list does not name vm. Haswell, which that boot uses, would
 # fail a required vm line.
 #
-# Usage: tools/test_vm_boot.sh
+# Usage: tools/test_vm_boot.sh [svm|vmx]    (default svm)
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
 #        BOOT_TIMEOUT=N seconds the boot may take (default 600; TCG: x4)
 #        KEEP_WORK=DIR  copy the serial log there
@@ -44,10 +48,29 @@ else
     [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
 fi
 
+BACKEND="${1:-svm}"
+case "$BACKEND" in
+    svm|vmx) ;;
+    *) echo "usage: $0 [svm|vmx] (got '$BACKEND')" >&2; exit 2 ;;
+esac
+
 . "$SCRIPT_DIR/accel.sh"
-# KVM would pass -cpu host. This machine has no SVM, so the guest would
-# never run and the boot would log nothing about it.
-accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU"
+if [ "$BACKEND" = svm ]; then
+    # KVM would pass -cpu host. An Intel host has no SVM, so the guest would
+    # never run and the boot would log nothing about it.
+    accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU"
+else
+    detect_accel
+    if [ "$ACCEL" != kvm ]; then
+        echo "SKIP: the vmx backend needs KVM ($ACCEL_WHY)"
+        exit 0
+    fi
+    if ! grep -qw vmx /proc/cpuinfo; then
+        echo "SKIP: the vmx backend needs a host CPU with VMX"
+        exit 0
+    fi
+    accel_setup
+fi
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
@@ -58,7 +81,8 @@ for f in "$KERNEL_ELF" "$LOADER_EFI"; do
 done
 
 WORK="$(mktemp -d)"
-LOG="$WORK/vm_boot.log"
+if [ "$BACKEND" = svm ]; then LOG_NAME=vm_boot.log; else LOG_NAME="vm_boot_$BACKEND.log"; fi
+LOG="$WORK/$LOG_NAME"
 cleanup() {
     if [ -n "${qpid:-}" ] && kill -0 "$qpid" 2>/dev/null; then
         kill "$qpid" 2>/dev/null || true
@@ -66,7 +90,7 @@ cleanup() {
     fi
     if [ -n "${KEEP_WORK:-}" ]; then
         mkdir -p "$KEEP_WORK"
-        cp "$LOG" "$KEEP_WORK/vm_boot.log" 2>/dev/null || true
+        cp "$LOG" "$KEEP_WORK/${LOG_NAME}" 2>/dev/null || true
     fi
     rm -rf "$WORK"
 }
@@ -90,7 +114,7 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 
-echo "--- boot: vm guest (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
+echo "--- boot: vm guest on $BACKEND (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
 qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 1 -m 2G \
     -display none -no-reboot -monitor none -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
@@ -161,6 +185,6 @@ if grep -aqF "KERNEL PANIC" "$LOG"; then
     fail "kernel panic on the serial console"
 fi
 if [ "$rc" -eq 0 ]; then
-    echo "PASS: vm guest printed, woke, the owner survived, and VM caps, grant and exit held"
+    echo "PASS: $BACKEND vm guest printed, woke, the owner survived, and VM caps, grant and exit held"
 fi
 exit "$rc"

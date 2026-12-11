@@ -27,12 +27,12 @@ import syscall.errno { Errno }
 import syscall.numbers { Syscall }
 import vm.hcall { HyperArgs, HyperDeny, hypercall_allowed, ud_event, vmx_ss_cpl }
 import vm.ids { slot_id, id_slot }
-import vm.guest { GUEST_GDT_AT, GUEST_GDT_LIMIT, GUEST_IDT_AT, GUEST_IDT_LIMIT, GUEST_STACK_AT }
+import vm.guest { GUEST_GDT_AT, GUEST_GDT_LIMIT, GUEST_IDT_AT, GUEST_IDT_LIMIT, GUEST_STACK_AT, guest_hyper_op }
 import vm.map { VmMap, VmMapError, NptPages, NptError, VM_PAGE, NPT_LEAF, NPT_TABLE, leaf_bits }
 import vm.vmx {
     VmxGuest, VmxStep, vm_vmx_present, vmx_host_on, vmx_prepare, vmx_current,
     vmx_controls, vmx_launch, vmx_set_rip, vmx_set_intr, vmx_set_event, vmx_skip,
-    vmx_guest_ss_ar,
+    vmx_guest_ss_ar, vmx_set_cpl3,
 }
 import vm.vmx_ctl {
     vmx_eptp, VMX_EPT_LEAF, VMX_EPT_TABLE, VMX_EXIT_HLT, VMX_EXIT_VMCALL,
@@ -163,6 +163,7 @@ struct VcpuObj
     inject: bool
     inject_vector: u32
     raise_ud: bool                  # a #UD goes in before any pending interrupt
+    launched: bool                  # VMX: the VMCS has run, so the next entry is VMRESUME
 
 var g_vm: [8]VmObj
 var g_vcpu: [8]VcpuObj
@@ -218,6 +219,16 @@ pub fn vm_svm_present() -> bool
     if (cpuid(CPUID_SVM_REV).edx & CPUID_EDX_NPT) == 0
         return false
     (rdmsr(MSR_VM_CR) & VM_CR_SVMDIS) == 0
+
+# True when either backend can run a guest: SVM with nested paging, or VMX
+# with EPT. Silent when neither can.
+pub fn vm_present() -> bool
+    vm_svm_present() or vm_vmx_present()
+
+# The hypercall instruction this backend's guests make, by its last opcode
+# byte: VMMCALL on SVM, VMCALL on VMX.
+pub fn vm_hyper_op() -> u8
+    guest_hyper_op(on_vmx())
 
 # True while a guest hypercall is inside the owner's syscall.
 pub fn vm_in_guest() -> bool
@@ -633,6 +644,7 @@ pub fn vcpu_alloc(vm_id: i64) -> Option<i64>
             g_vcpu[i].timer_armed = false
             g_vcpu[i].inject = false
             g_vcpu[i].raise_ud = false
+            g_vcpu[i].launched = false
             g_vcpu[i].timer_vector = 0
             g_vcpu[i].inject_vector = 0
             g_vcpu[i].timer_deadline = 0
@@ -660,8 +672,10 @@ pub fn vcpu_drop(id: i64)
 # Probe only: run the vCPU's next entry at CPL 3, its segments at DPL 3.
 pub fn vcpu_probe_cpl3(id: i64) -> bool
     let vi: i64 = vcpu_index(id)
-    if vi < 0 or on_vmx()
+    if vi < 0
         return false
+    if on_vmx()
+        return vmx_current(g_vcpu[vi].vmcb_phys) and vmx_set_cpl3()
     let base: u64 = g_vcpu[vi].vmcb_virt
     set_seg(base, VMCB_ES, SEG_DATA | 3, SEG_DATA_ATTR | 0x60)
     set_seg(base, VMCB_CS, SEG_CODE | 3, SEG_CODE_ATTR | 0x60)
@@ -1051,8 +1065,10 @@ fn vmx_run_loop(vi: i64) -> i64
                 g_vcpu[vi].inject = false
             if not vmx_set_intr(info)
                 return vmx_end(vm, 0, false)
-        let step: VmxStep = vmx_launch(@g_vcpu[vi].gpr[0])
+        let step: VmxStep = vmx_launch(@g_vcpu[vi].gpr[0], g_vcpu[vi].launched)
         compiler_barrier()
+        if step.entered
+            g_vcpu[vi].launched = true
         let failed: bool = (step.reason & VMX_EXIT_ENTRY_FAIL) != 0
         if not step.entered or failed
             return vmx_end(vm, step.reason, false)
