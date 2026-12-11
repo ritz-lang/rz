@@ -152,8 +152,10 @@ line discipline and a foreground process for Ctrl-C
 ptys.
 
 The kernel is also a hypervisor (`Vm*` calls,
-[`K/vm/`](../kernel/src/vm/)). The SVM (AMD) backend runs guests. The VMX
-(Intel) backend is written but has never launched a guest. A guest's
+[`K/vm/`](../kernel/src/vm/)). The SVM (AMD) and VMX
+(Intel) backends run the same guest, chosen by CPUID at the first vCPU (SVM
+wins when both exist); the boot test passes on each
+(`tools/test_vm_boot.sh [svm|vmx]`: TCG for SVM, KVM for VMX). A guest's
 hypercalls run as syscalls of the process that owns it.
 
 ## 2. Isolation and capabilities

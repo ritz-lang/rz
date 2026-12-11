@@ -1,9 +1,8 @@
-# VMX runner for one vCPU. SVM remains the backend this host executes.
+# VMX runner for one vCPU.
 #
 # The guest is the same 32-bit, paging-off guest as SVM. EPT is a 4-level
 # table because the host is in long mode, and the exit controls ask for a
-# 64-bit host. The probe did not: it ran in protected mode. VMLAUNCH has
-# not been executed here, so this file records no cycle count.
+# 64-bit host. The probe did not: it ran in protected mode.
 
 import ritzlib.span { span_from_ptr }
 
@@ -14,7 +13,7 @@ import vm.map { VM_PAGE }
 import vm.vmx_ctl {
     vmx_feature, vmx_adjust, vmx_basic_revision, vmx_guest_cr0,
     vmx_guest_cr4, vmx_entry_intr, vmx_tss_base,
-    VMX_FEATURE_ARM, VMX_CR4_VMXE, VMX_RFLAGS_1, VMX_CPUID_ECX,
+    VMX_FEATURE_ARM, VMX_CR4_VMXE, VMX_RFLAGS_1, VMX_RFLAGS_IF, VMX_CPUID_ECX,
     VMX_MSR_FEATURE, VMX_MSR_BASIC, VMX_MSR_PIN, VMX_MSR_PROC, VMX_MSR_EXIT,
     VMX_MSR_ENTRY, VMX_MSR_PROC2, VMX_MSR_CR0_FIXED0, VMX_MSR_CR0_FIXED1,
     VMX_MSR_CR4_FIXED0, VMX_MSR_CR4_FIXED1, VMX_MSR_EFER, VMX_MSR_FS_BASE,
@@ -35,7 +34,7 @@ import vm.vmx_ctl {
     VMX_F_GUEST_ES_BASE, VMX_F_GUEST_CS_BASE, VMX_F_GUEST_SS_BASE,
     VMX_F_GUEST_DS_BASE, VMX_F_GUEST_FS_BASE, VMX_F_GUEST_GS_BASE,
     VMX_F_GUEST_GDTR, VMX_F_GUEST_IDTR, VMX_F_GUEST_GDTR_LIM, VMX_F_GUEST_IDTR_LIM,
-    VMX_F_GUEST_TR_BASE, VMX_AR_CODE, VMX_AR_DATA, VMX_AR_UNUSABLE, VMX_SEG_LIMIT,
+    VMX_F_GUEST_TR_BASE, VMX_AR_CODE, VMX_AR_DATA, VMX_AR_UNUSABLE, VMX_AR_TSS, VMX_TR_LIMIT, VMX_SEG_LIMIT,
     VMX_GUEST_CODE, VMX_GUEST_DATA, VMX_F_HOST_CS, VMX_F_HOST_SS, VMX_F_HOST_DS,
     VMX_F_HOST_ES, VMX_F_HOST_FS, VMX_F_HOST_GS, VMX_F_HOST_TR, VMX_F_HOST_CR0,
     VMX_F_HOST_CR3, VMX_F_HOST_CR4, VMX_F_HOST_FS_BASE, VMX_F_HOST_GS_BASE,
@@ -83,6 +82,7 @@ struct LaunchIo
     reason: *u32
     length: *u32
     entered: *u32
+    resume: u64
 
 var g_on: bool = false
 var g_revision: u32 = 0
@@ -349,7 +349,7 @@ impl VmxGuest
             return false
         if not guest_seg(
             VMX_F_GUEST_TR, VMX_F_GUEST_TR_LIM, VMX_F_GUEST_TR_AR, VMX_F_GUEST_TR_BASE,
-            0, 0, unused, 0
+            0, VMX_TR_LIMIT as u64, VMX_AR_TSS as u64, 0
         )
             return false
         if not wr(VMX_F_GUEST_GDTR_LIM, self.gdt_limit as u64)
@@ -423,7 +423,12 @@ fn vmx_enter(io: *LaunchIo)
         movq 16(%r11), %rsi
         movq 24(%r11), %rdx
         movq 32(%r11), %r10
+        cmpq $0, 32(%r12)
+        jne 4f
         vmlaunch
+        jmp 2f
+        4:
+        vmresume
         2:
         popq %r12
         movq 24(%r12), %r11
@@ -454,10 +459,12 @@ fn vmx_enter(io: *LaunchIo)
         popq %rbp
         popq %rbx
 
-# One VMLAUNCH. `regs` points at rax, rdi, rsi, rdx and r10: the launch
+# One VM entry: VMLAUNCH, or VMRESUME once `resume` says the VMCS has run
+# (VMLAUNCH on a launched VMCS fails with VM-instruction error 4).
+# `regs` points at rax, rdi, rsi, rdx and r10: the launch
 # loads those itself, and the VMCS does not hold them. `entered` is false
 # when the instruction itself fails; `reason` is then the VM-instruction error.
-pub fn vmx_launch(regs: *u64) -> VmxStep
+pub fn vmx_launch(regs: *u64, resume: bool) -> VmxStep
     var step: VmxStep = VmxStep { reason: 0, length: 0, entered: false }
     if not vmx_host_state()
         return step
@@ -469,6 +476,7 @@ pub fn vmx_launch(regs: *u64) -> VmxStep
         reason: @reason,
         length: @length,
         entered: @entered,
+        resume: if resume then 1 else 0,
     }
     var io_ptr: *LaunchIo = @io
     vmx_enter(io_ptr)
@@ -489,6 +497,12 @@ pub fn vmx_set_rip(rip: u64) -> bool
 pub fn vmx_set_intr(info: u32) -> bool
     if info == 0
         return wr(VMX_F_ENTRY_INTR, 0)
+    # VM entry fails its guest-state checks (exit 33) when an external
+    # interrupt goes in with RFLAGS.IF clear. The gate clears IF again before
+    # the handler's first instruction, so the guest never runs with IF set.
+    let flags: u64 = vmread(VMX_F_GUEST_RFLAGS as u64)
+    if not wr(VMX_F_GUEST_RFLAGS, flags | VMX_RFLAGS_IF)
+        return false
     wr(VMX_F_ENTRY_INTR, vmx_entry_intr(info) as u64)
 
 # Inject `event`, already in the VM-entry interruption layout with its
@@ -499,6 +513,24 @@ pub fn vmx_set_event(event: u32) -> bool
 # The guest SS access rights, whose DPL is the guest's CPL.
 pub fn vmx_guest_ss_ar() -> u64
     vmread(VMX_F_GUEST_SS_AR as u64)
+
+# Probe only: the next entry runs at CPL 3, with every selector's RPL and
+# access-rights DPL 3 (the guest CPL is SS's DPL).
+pub fn vmx_set_cpl3() -> bool
+    let dpl: u64 = 0x60
+    let code: u64 = VMX_AR_CODE as u64
+    let data: u64 = VMX_AR_DATA as u64
+    let cs: u64 = (VMX_GUEST_CODE as u64) | 3
+    let ds: u64 = (VMX_GUEST_DATA as u64) | 3
+    if not wr(VMX_F_GUEST_CS, cs) or not wr(VMX_F_GUEST_CS_AR, code | dpl)
+        return false
+    if not wr(VMX_F_GUEST_SS, ds) or not wr(VMX_F_GUEST_SS_AR, data | dpl)
+        return false
+    if not wr(VMX_F_GUEST_DS, ds) or not wr(VMX_F_GUEST_DS_AR, data | dpl)
+        return false
+    if not wr(VMX_F_GUEST_ES, ds)
+        return false
+    wr(VMX_F_GUEST_ES_AR, data | dpl)
 
 # Move RIP past the exiting instruction. A zero length is not a real skip.
 pub fn vmx_skip(len: u32) -> bool
