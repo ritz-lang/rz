@@ -20,7 +20,9 @@ import pytest
 REPO = Path(__file__).resolve().parents[3]
 METRICS_PY = REPO / "projects" / "larb" / "tools" / "ritz-metrics" / "ritz_metrics.py"
 LEXIS = REPO / "projects" / "lexis"
-TOKENIZER = LEXIS / "lib" / "html" / "tokenizer.ritz"
+# #5975 split the tokenizer into lib/html/tokenizer*.ritz; `State` lives in
+# tokenizer_state.ritz, which the machine imports without a cycle.
+STATE_MODULE = LEXIS / "lib" / "html" / "tokenizer_state.ritz"
 # Sources only: build output and fetched deps are not lexis's code.
 SOURCE_DIRS = ("lib", "src", "test")
 
@@ -54,7 +56,7 @@ def test_the_guard_sees_all_of_lexis():
     # A path typo would make the guard below pass on nothing.
     files = {p.relative_to(LEXIS).as_posix() for p in _lexis_sources()}
     assert {"lib/html/tokenizer.ritz", "lib/html/tree_builder.ritz",
-            "lib/dom/tag.ritz"} <= files, sorted(files)
+            "lib/html/tokenizer_state.ritz", "lib/dom/tag.ritz"} <= files, sorted(files)
 
 
 @pytest.mark.unit
@@ -66,7 +68,11 @@ def test_no_lexis_function_over_the_limit():
 
 @pytest.mark.unit
 def test_state_is_an_enum_not_i32_consts():
-    src = TOKENIZER.read_text()
-    assert re.search(r"^pub enum State$", src, re.M), "no `pub enum State`"
-    assert not re.search(r"\bSTATE_[A-Z_]+\b", src), "STATE_* i32 consts remain"
-    assert not re.search(r"\bt\.state ==", src), "state compared in an if-chain"
+    assert re.search(r"^pub enum State$", STATE_MODULE.read_text(), re.M), \
+        "no `pub enum State`"
+    modules = sorted((LEXIS / "lib" / "html").glob("tokenizer*.ritz"))
+    assert len(modules) > 1, modules
+    for path in modules:
+        src = path.read_text()
+        assert not re.search(r"\bSTATE_[A-Z_]+\b", src), f"{path.name}: STATE_* i32 consts"
+        assert not re.search(r"\bt\.state ==", src), f"{path.name}: state compared in an if-chain"
