@@ -28,6 +28,9 @@
 # no byte; a USB keyboard posts them as events once a reader has looked. The
 # session drops those events while it owns the frame, and leaves them for
 # a client that has taken the frame.
+#
+# The kernel also posts a display change on the input stream. The session
+# then opens the new frame and lays the login or the desktop out on it.
 
 import ritzlib.errno { Errno }
 import ritzlib.frame { fb_epoch }
@@ -51,6 +54,7 @@ import auth.account { BUILTIN_ACCOUNT }
 import backend.gop { Gop }
 import backend.harland_fb { gop_open }
 import input.deliver { is_pointer_event }
+import input.display_follow { DisplayFollower }
 import input.key_event {
     InputEvent, InputPoll, KeyBytes, key_bytes, keycode,
 }
@@ -107,6 +111,49 @@ fn load_wallpaper(width: i64, height: i64) -> Picture
     let art: Picture = picture_or(WALLPAPER_ART, CANVAS)
     wallpaper_for(@art, width, height)
 
+# The art every login draws from, fitted to the screen once and again
+# after the display changes size.
+struct Art
+    splash: Picture         # as decoded
+    scenery: Scenery        # the splash fitted to the screen
+    wallpaper: Picture      # the wallpaper fitted to the screen
+    faces: ScreenFaces      # the type every login and desktop draws in
+
+impl Art
+    # The splash on `gop`'s screen, its bar empty.
+    fn splash_screen(self: @Art, gop: @Gop) -> Session
+        Session.with_scenery(
+            gop.mode.width, gop.mode.height, self.splash.clone(), self.scenery.clone(), self.faces
+        )
+
+    # A login on `gop`'s screen.
+    fn login(self: @Art, gop: @Gop) -> Session
+        Session.relogin(
+            gop.mode.width, gop.mode.height, self.splash.clone(), self.scenery.clone(), self.faces
+        )
+
+    fn refit(self: @&Art, width: i64, height: i64)
+        self.scenery = scenery_for(@self.splash, width, height, self.faces)
+        self.wallpaper = load_wallpaper(width, height)
+
+# Act on `event` when it completes a display change: paint the kernel's new
+# frame from now on and fit `art` to it. True when the screen changed. When
+# the frame cannot be opened the old mapping stays, off the screen.
+fn follow_display(display: @&DisplayFollower, event: InputEvent, gop: @&Gop, art: @&Art) -> bool
+    match display.feed(event)
+        Some(_) => pass
+        None => return false
+    match gop_open()
+        Ok(g) => *gop = g
+        Err(e) =>
+            print("prism: the display changed: {e.describe().as_view()}\n")
+            return false
+    let width: i64 = gop.mode.width
+    let height: i64 = gop.mode.height
+    print("prism: the display is {width}x{height}\n")
+    art.refit(width, height)
+    true
+
 # The boot's progress now; a boot that does not serve it has none to wait
 # for, so it counts as done.
 fn current_progress() -> BootProgress
@@ -116,11 +163,14 @@ fn current_progress() -> BootProgress
 
 # Keep the splash up while the boot progresses: its bar is the boot's step
 # over its total, repainted when that changes. Returns SPLASH_FADE_MS after
-# the bar is full, or at SPLASH_BACKSTOP_MS after `shown`.
-fn follow_boot(s: @&Session, gop: @&Gop, shown: Instant)
+# the bar is full, or at SPLASH_BACKSTOP_MS after `shown`. Keys pressed
+# meanwhile are dropped; a display change puts the splash on the new screen.
+fn follow_boot(s: @&Session, gop: @&Gop, art: @&Art, shown: Instant)
     var full_at: i64 = -1
     var logged: i64 = -1
     loop
+        if discard_keys(gop, art)
+            *s = art.splash_screen(gop)
         var progress: BootProgress = current_progress()
         let age: i64 = shown.elapsed().as_millis()
         if progress.step != logged
@@ -170,30 +220,40 @@ fn login_key(s: @&Session, kbd: @&KeyboardState, event: InputEvent, gop: @&Gop) 
             false
         None => false
 
-# The login from key events. True once it opened the terminal.
-fn run_login_keys(s: @&Session, gop: @&Gop) -> bool
+# The login from key events. True once it opened the terminal. A display
+# change starts the login over on the new screen.
+fn run_login_keys(s: @&Session, gop: @&Gop, art: @&Art) -> bool
     var kbd: KeyboardState = KeyboardState.new()
+    var display: DisplayFollower = DisplayFollower.new()
     loop
         var any: bool = false
         loop
             match input_poll()
                 InputPoll.Event(event) =>
                     any = true
-                    if login_key(s, @&kbd, event, gop)
+                    if follow_display(@&display, event, gop, art)
+                        *s = art.login(gop)
+                        paint(s, gop)
+                    else if login_key(s, @&kbd, event, gop)
                         return true
                 InputPoll.Empty => break
                 InputPoll.NoDevice => break
         if not any
             sleep_ms(IDLE_MS)
 
-# Drop key events already queued. A press during the splash is not a
-# password byte.
-fn discard_keys()
+# Drop key events already queued: a press during the splash is not a
+# password byte. A display change among them is followed; true when the
+# screen changed.
+fn discard_keys(gop: @&Gop, art: @&Art) -> bool
+    var display: DisplayFollower = DisplayFollower.new()
+    var changed: bool = false
     loop
         match input_poll()
-            InputPoll.Event(_) => pass
-            InputPoll.Empty => return
-            InputPoll.NoDevice => return
+            InputPoll.Event(event) =>
+                if follow_display(@&display, event, gop, art)
+                    changed = true
+            InputPoll.Empty => return changed
+            InputPoll.NoDevice => return changed
 
 # Drop bytes already queued. Keys pressed during the splash, and whatever
 # the line held when raw mode flushed it, are not the password.
@@ -215,12 +275,14 @@ fn discard_queued(input: Fd)
 # The login from the console's byte stream (no input device). True when it
 # opened the terminal; false when input ended first. The line discipline is
 # in raw mode, so each byte arrives at once.
-fn run_login_bytes(s: @&Session, gop: @&Gop) -> Result<bool, Errno>
+fn run_login_bytes(s: @&Session, gop: @&Gop, art: @&Art) -> Result<bool, Errno>
     let input: Fd = fd_stdin()
     var buf: [READ_CHUNK]u8
     let chunk: Span<u8> = @buf
     loop
-        discard_keys()
+        if discard_keys(gop, art)
+            *s = art.login(gop)
+            paint(s, gop)
         let n: i64 = input.read(chunk)?
         if n == 0
             return Ok(false)
@@ -250,8 +312,9 @@ fn epoch_word() -> u64
 # pane's shell is pumped and reaped, a guest tile turns while it is up, and
 # the frame is repainted when something changed. A client that maps the
 # frame keeps it, keys included, until that client exits.
-fn run_workspace(ws: @&Workspace, gop: @&Gop, keys: bool) -> Result<DesktopEnd, Errno>
+fn run_workspace(ws: @&Workspace, gop: @&Gop, art: @&Art, keys: bool) -> Result<DesktopEnd, Errno>
     let input: Fd = fd_stdin()
+    var display: DisplayFollower = DisplayFollower.new()
     var buf: [READ_CHUNK]u8
     let chunk: Span<u8> = @buf
     var clock: FrameClock = FrameClock.new()
@@ -275,7 +338,9 @@ fn run_workspace(ws: @&Workspace, gop: @&Gop, keys: bool) -> Result<DesktopEnd, 
             loop
                 match input_poll()
                     InputPoll.Event(event) =>
-                        if is_pointer_event(event)
+                        if follow_display(@&display, event, gop, art)
+                            ws.resize(art.wallpaper.clone(), gop.mode.width, gop.mode.height)
+                        else if is_pointer_event(event)
                             ws.pointer_event(event)
                         else
                             ws.key_event(event)
@@ -286,8 +351,9 @@ fn run_workspace(ws: @&Workspace, gop: @&Gop, keys: bool) -> Result<DesktopEnd, 
             # Modifier events are for the client that holds the frame. While
             # the session owns it, drop them so a later client does not
             # replay a shift that was held in the shell.
-            if not clock.holds()
-                discard_keys()
+            if not clock.holds() and discard_keys(gop, art)
+                ws.resize(art.wallpaper.clone(), gop.mode.width, gop.mode.height)
+                changed = true
             match wait_readable(input.raw(), 0)
                 Ok(ready) =>
                     if ready
@@ -390,22 +456,26 @@ pub fn main() -> i32
         print("prism: stdin is not a terminal; input stays line-buffered\n")
     paint(@&session, @&gop)
     let shown: Instant = Instant.now()
-    let wallpaper: Picture = load_wallpaper(width, height)
+    var art: Art = Art {
+        splash: splash, scenery: scenery, wallpaper: load_wallpaper(width, height), faces: faces
+    }
     # Decoding and fitting both pictures is what a logout would cost
     # without the copies: the transcript keeps the number.
     let art_ms: i64 = splash_ms + shown.elapsed().as_millis()
     print("prism: art loaded in {art_ms}ms\n")
-    follow_boot(@&session, @&gop, shown)
+    follow_boot(@&session, @&gop, @&art, shown)
+    session.finish_startup()
     loop
-        session.finish_startup()
         paint(@&session, @&gop)
-        discard_keys()
+        if discard_keys(@&gop, @&art)
+            session = art.login(@gop)
+            paint(@&session, @&gop)
         discard_queued(fd_stdin())
         print("prism: login up, pid {sys_getpid()}\n")
-        if not run_session(session, wallpaper.clone(), @&gop, keys)
+        if not run_session(session, @&art, @&gop, keys)
             break
         print("prism: logged out\n")
-        session = Session.relogin(width, height, splash.clone(), scenery.clone(), faces)
+        session = art.login(@gop)
     # Exiting would hand the frame back to the kernel console.
     loop
         sleep_ms(1000)
@@ -430,16 +500,16 @@ fn ensure_home_dir()
                 Exist => pass
                 _ => print("prism: {path.as_view()}: {e.message()}\n")
 
-# One login and the desktop it opens on `wallpaper`. True when the user
-# logged out, so the login comes back; false when input ended and nothing
-# more can be typed.
-fn run_session(session: Session, wallpaper: Picture, gop: @&Gop, keys: bool) -> bool
+# One login and the desktop it opens on `art`'s wallpaper. True when the
+# user logged out, so the login comes back; false when input ended and
+# nothing more can be typed.
+fn run_session(session: Session, art: @&Art, gop: @&Gop, keys: bool) -> bool
     var login: Session = session
     var logged_in: bool = false
     if keys
-        logged_in = run_login_keys(@&login, gop)
+        logged_in = run_login_keys(@&login, gop, art)
     else
-        match run_login_bytes(@&login, gop)
+        match run_login_bytes(@&login, gop, art)
             Ok(opened) =>
                 logged_in = opened
             Err(e) =>
@@ -447,8 +517,9 @@ fn run_session(session: Session, wallpaper: Picture, gop: @&Gop, keys: bool) -> 
     if not logged_in
         return false
     ensure_home_dir()
+    let wallpaper: Picture = art.wallpaper.clone()
     var ws: Workspace = Workspace.new(wallpaper, gop.mode.width, gop.mode.height, login.faces())
-    match run_workspace(@&ws, gop, keys)
+    match run_workspace(@&ws, gop, art, keys)
         Ok(end) =>
             match end
                 DesktopEnd.LoggedOut => true

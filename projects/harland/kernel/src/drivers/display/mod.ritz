@@ -30,17 +30,38 @@ pub import drivers.display.boot_fb {
     mb2_find_fb_tag
 }
 
+pub import drivers.display.change { EV_DISPLAY, NoticeRecord, FrameRun }
+
+import ritzlib.option { Option }
+import drivers.display.change { DisplayNotice, RetiredFrames }
+import drivers.display.framebuffer { fb_change }
+import drivers.display.textgrid { GridCell }
 import drivers.display.fbcon {
-    fbcon_init, fbcon_init_quiet, fbcon_write, fbcon_yield, fbcon_reclaim, fbcon_epoch_word
+    FBCON_MAX_CELLS, fbcon_store, fbcon_init, fbcon_init_quiet, fbcon_write, fbcon_yield,
+    fbcon_reclaim, fbcon_epoch_word, fbcon_owners, fbcon_resize,
 }
 import klog { klog, klog_dec, klog_console_start }
 import boot_options { boot_quiet }
+import mm.pmm { pmm_alloc_contig, pmm_free_page, PAGE_SIZE }
+import mm.vmm { phys_to_virt }
+import sync.spin { SpinLock, SpinGuard, spin_lock, spin_unlock }
 
 # Global display state
 var g_framebuffer: *SimpleFramebuffer = 0 as *SimpleFramebuffer
 # A `quiet` boot: every text console started here leaves the screen alone
 # until a panic.
 var g_display_quiet: bool = false
+# The text console's cells have been allocated and stored.
+var g_console_cells_stored: bool = false
+
+# The display owner's notice of the latest mode change, and the frames
+# earlier modes used, under g_change_lock: a change is made by the owner's
+# input read, on any CPU, and the frames are freed by a process's exit.
+var g_notice: DisplayNotice
+var g_retired: RetiredFrames
+var g_change_lock: SpinLock = SpinLock {
+    next: 0, serving: 0, irqsave: true, _pad: [0, 0, 0, 0, 0, 0, 0]
+}
 
 # Initialize display subsystem from boot info
 pub fn display_init(fb_addr: u64, width: u32, height: u32, pitch: u32, bpp: u8, format: u8) -> i32
@@ -89,6 +110,9 @@ pub fn display_console_start()
     let fb: *SimpleFramebuffer = g_framebuffer
     if fb == 0 as *SimpleFramebuffer
         return
+    if not store_console_cells()
+        klog("      Console: no pages for a text console\n")
+        return
     var started: bool = false
     if g_display_quiet
         started = fbcon_init_quiet(fb.base, fb.width, fb.height, fb.pitch, fb.bpp, fb.format)
@@ -103,6 +127,26 @@ pub fn display_console_start()
     else
         klog("      Console: framebuffer text console on\n")
 
+# The text console's cells: its grid, and the cell each screen cell shows.
+struct ConsoleCells
+    grid: [FBCON_MAX_CELLS]GridCell
+    shown: [FBCON_MAX_CELLS]GridCell
+
+# The console's ConsoleCells, in pages from the PMM rather than .bss, which
+# must end below physical 8 MiB (linker.ld). Allocated once and kept for
+# the kernel's life; false when no run of pages is free.
+fn store_console_cells() -> bool
+    if g_console_cells_stored
+        return true
+    let pages: u64 = (sizeof(ConsoleCells) as u64 + PAGE_SIZE - 1) / PAGE_SIZE
+    let phys: u64 = pmm_alloc_contig(pages)
+    if phys == 0
+        return false
+    let cells: *ConsoleCells = phys_to_virt(phys) as *ConsoleCells
+    fbcon_store(@cells.grid, @cells.shown)
+    g_console_cells_stored = true
+    true
+
 # Process `pid` has mapped the frame and owns its pixels over any process
 # below it. Console text is kept but not drawn until it exits; a panic
 # still draws.
@@ -110,9 +154,82 @@ pub fn display_console_yield(pid: u64)
     fbcon_yield(pid)
 
 # Process `pid` is exiting: the frame goes back to the process below it, or
-# to the console when none is left, and the console redraws it.
+# to the console when none is left, and the console redraws it. With no
+# process left that mapped a frame, the frames earlier modes used are freed.
 pub fn display_process_end(pid: u64)
     fbcon_reclaim(pid)
+    if fbcon_owners() == 0
+        free_retired()
+
+fn free_retired()
+    loop
+        let g: SpinGuard = spin_lock(@g_change_lock)
+        let next: Option<FrameRun> = g_retired.take()
+        spin_unlock(@g_change_lock, g)
+        match next
+            Some(run) =>
+                for i in 0..run.pages
+                    pmm_free_page(run.phys + i * PAGE_SIZE)
+            None => return
+
+# True when a change may replace the frame with a larger one: there is room
+# to hold the old frame until no process has it mapped.
+pub fn display_can_retire() -> bool
+    let g: SpinGuard = spin_lock(@g_change_lock)
+    let room: bool = g_retired.has_room()
+    spin_unlock(@g_change_lock, g)
+    room
+
+# The display changed mode to `frame`, B8G8R8X8 at `width` x `height`,
+# `pitch` bytes a row: the same run of pages as before, or a new one with
+# `retired` the run it replaces (held until display_process_end finds no
+# owner; display_can_retire said there was room). The console follows,
+# and the display owner's next input read gets the change. False, the
+# display unchanged, when the new frame can't be mapped.
+pub fn display_change(frame: FrameRun, width: u32, height: u32, pitch: u32,
+                      retired: Option<FrameRun>) -> bool
+    let fb: *SimpleFramebuffer = g_framebuffer
+    if fb == 0 as *SimpleFramebuffer
+        return false
+    if not fb_change(fb, frame.phys, frame.pages * PAGE_SIZE, width, height, pitch)
+        return false
+    fbcon_resize(fb.base, width, height, pitch, fb.bpp, fb.format)
+    let g: SpinGuard = spin_lock(@g_change_lock)
+    let held: bool = match retired
+        Some(run) => g_retired.retire(run)
+        None => true
+    g_notice.post(width, height)
+    spin_unlock(@g_change_lock, g)
+    if not held
+        klog("[display] no room to hold the replaced frame: its pages stay allocated\n")
+    true
+
+# The next record of the display owner's change notice, or None when it
+# has read the latest change whole.
+pub fn display_notice_take() -> Option<NoticeRecord>
+    let g: SpinGuard = spin_lock(@g_change_lock)
+    let record: Option<NoticeRecord> = g_notice.take()
+    let width: u32 = g_notice.width
+    let height: u32 = g_notice.height
+    let whole: bool = not g_notice.pending()
+    spin_unlock(@g_change_lock, g)
+    match record
+        Some(_) =>
+            if whole
+                klog("[display] the display owner read ")
+                klog_dec(width as i64)
+                klog("x")
+                klog_dec(height as i64)
+                klog("\n")
+        None => pass
+    record
+
+# True while the display owner has a change record to read.
+pub fn display_notice_pending() -> bool
+    let g: SpinGuard = spin_lock(@g_change_lock)
+    let pending: bool = g_notice.pending()
+    spin_unlock(@g_change_lock, g)
+    pending
 
 # Owners in the high half and maps in the low half, for a session deciding
 # whether a client it ran still holds the frame.
