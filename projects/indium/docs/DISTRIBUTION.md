@@ -708,13 +708,13 @@ Exceptions are declared where the binary is declared:
 ```toml
 [indium]                       # package level, optional
 dir = "/test"                  # default directory for this package's bins
-compiler = "ritz1_bootstrap"   # initramfs.pkgs' compiler=; only while ritz0 can build an image
+compiler = "ritz1"             # initramfs.pkgs' compiler=; only while ritz0 can build an image
 
 [bin.ritzgrep.indium]          # per bin, optional
 aliases = ["rg"]               # extra names for the same ELF
 
 [bin."ritz1.harland".indium]
-install = "/bin/ritz1_bootstrap"   # a path other than the default
+install = "/bin/ritz1"         # a path other than the default
 
 [bin.cat.indium]
 ship = false                   # not packaged; a reason is required
@@ -1069,7 +1069,7 @@ home-mount -- mode=prism                       # make prism: the v1 desktop, /ho
 -- mode=shell                                  # make shell
 boot-test klog-dump smp-user -- mode=test suite=tier1
 -- run=/test/tcp_test
--- run=/bin/ritz1_bootstrap /src/rz/projects/indium/test/fixtures/hello.ritz -o /tmp/hello.ll
+-- run=/bin/ritz1 /src/rz/projects/indium/test/fixtures/hello.ritz -o /tmp/hello.ll
 ```
 
 `run=` replaces every image whose only difference is its init: `--init`
@@ -1135,7 +1135,7 @@ at once: it touches the loader and the kernel, not the build. M4 blocks
 nothing.
 
 Tests that pin today's wiring and change with it:
-`test_indium_initramfs_pkgs.py` (it pins `ritz1_bootstrap` as the image
+`test_indium_initramfs_pkgs.py` (it pins `ritz1` as the image
 compiler), `test_harland_userland.py`, `test_os_build.py`,
 `test_ci_shell_boot.py`, `test_ci_indium_prism.py`, `test_selfhost_src.py`,
 `test_repo_cleanup.py` (it pins indium's `cat`), harland's
