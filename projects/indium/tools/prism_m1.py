@@ -32,7 +32,25 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
   CLEAR   `clear` leaves the screen blank but for one fresh prompt.
   COLOUR  `printf '\033[31mRED\033[0m\n'` draws RED in a red ink: the gate
           samples the glyph pixels of that row and requires red ones.
-  SECOND  a second client (`/bin/prismterm` from the shell) is either
+  DOOM    `printf "\033]5466;$PRISM_CONTROL_TOKEN;launch doom\007"` in the
+          shell, quoting the token prismterm gave it: prismterm relays
+          `launch doom` to prism-session, which starts /bin/doom on a display
+          connection of its own. The serial log must show prism-session's
+          `launched doom` line, prismd's `connection N for pid P` for a new
+          N (the pid the launched line names, when it names one), and DOOM's
+          `doom: a Prism client` line.
+  NEWGAME once DOOM's menu is up (not the terminal, not the solid frame it
+          shows while loading), Enter picks NEW GAME and the frame changes
+          from the menu to the game.
+  WALK    Up goes down once through QMP input-send-event and comes up
+          DOOM_WALK_S later, no press in between; the view must change.
+  QUIT    Escape, Down, Enter: the menu's QUIT. DOOM's `doom: played ...`
+          line must show 35 tics a second of play and a vanilla walk's
+          distance for the tics it walked, each within 10%, and its
+          `doom: showed N frames, F fps` line is printed.
+  BACK    with DOOM gone the terminal's prompt is on screen again and
+          `echo back` typed there prints `back`: focus returned to it.
+  SECONDa second client (`/bin/prismterm` from the shell) is either
           refused or queued. prismd logs a client it refuses or queues; a
           client that was never granted an endpoint cannot reach prismd at
           all, and its own "no display:" line on the terminal is the
@@ -47,8 +65,8 @@ The boot ends with prism_session.py's `TIMELINE` line: each wait is a
 phase, named as its failure would name it.
 
 `prism_m1.py selftest` exercises the ready-line parser, the PPM
-readback/decoder, the text and colour assertions, the second-client verdict
-and the key encoder without a guest; test_prism_boot.sh runs it before the
+readback/decoder, the text and colour assertions, the second-client verdict,
+the launch and connection parsers and the key encoder without a guest; test_prism_boot.sh runs it before the
 live boot.
 
 Exit: 0 pass (watch or selftest); 1 a phase failed or QEMU exited; 3 a
@@ -58,6 +76,7 @@ required tool could not be started (a SETUP ERROR, as the boot scripts).
 from __future__ import annotations
 
 import argparse
+import math
 import re
 import string
 import subprocess
@@ -78,6 +97,10 @@ import prism_session  # noqa: E402  (font faces and the text decoder)
 from prism_session import (  # noqa: E402  (the login's key-to-frame budget)
     KEY_BUDGET_KVM_MS, KEY_BUDGET_TCG_MS, KEY_SHOW_TIMEOUT_S,
     FieldProbe, key_budget_ms, key_tokens, keylag_verdict, uses_kvm,
+)
+from prism_session import (  # noqa: E402  (the DOOM scenario's keys and verdict)
+    DOOM_FPS, DOOM_MENU_SETTLE_S, DOOM_NEW_GAME, DOOM_REPORT, DOOM_WALK, DOOM_WALK_S,
+    doom_walk_verdict, frame_is_solid, frame_signature, hold_key,
 )
 
 EXIT_FAIL = 1
@@ -141,6 +164,78 @@ def second_verdict(serial_text: str, lines: list[str]) -> str | None:
     return None
 
 
+# The shell's request to prism-session, through prismterm's private OSC.
+DOOM_APP = "doom"
+# rzsh expands $PRISM_CONTROL_TOKEN inside double quotes and leaves `\0`
+# for printf.
+DOOM_LAUNCH = 'printf "\\033]5466;$PRISM_CONTROL_TOKEN;launch doom\\007"'
+# DOOM's own line once prismd took its fullscreen surface.
+DOOM_CLIENT_LINE = "doom: a Prism client"
+# The menu's QUIT from play: Escape brings the menu up on NEW GAME, Down
+# moves to QUIT, Enter picks it.
+DOOM_QUIT_MENU = "esc down ret"
+# How long DOOM may take to print its report after the menu's QUIT.
+DOOM_QUIT_TIMEOUT_S = 15.0
+# How long a released walk takes to coast to a stop: friction keeps
+# DOOM_FRICTION of the momentum each tic, so after this many seconds less
+# than one part in a thousand is left, well inside DOOM_WALK_TOLERANCE.
+DOOM_COAST_S = math.log(0.001) / math.log(prism_session.DOOM_FRICTION) / prism_session.DOOM_TICRATE
+BACK_COMMAND = "echo back"
+BACK_TEXT = "back"
+
+# prism-session's line for a program it started: `prism-session: launched
+# doom, pid 42`. The name may be the registry id or the binary's path; the
+# pid is optional.
+_LAUNCHED = re.compile(r"prism-session: launched ([\w./-]+)")
+_PID = re.compile(r"\bpid (\d+)")
+# prismd's line for each connection it attaches.
+_CONNECTION = re.compile(r"prismd: connection (\d+) for pid (\d+)")
+
+
+@dataclass(frozen=True)
+class Connection:
+    """One `prismd: connection N for pid P` line."""
+
+    id: int
+    pid: int
+
+
+@dataclass(frozen=True)
+class Launched:
+    """prism-session's launched line: the line, and the pid it names."""
+
+    line: str
+    pid: int | None
+
+
+def parse_launched(text: str, app: str) -> Launched | None:
+    """prism-session's launched line for `app` (its id or a path ending in
+    it), or None."""
+    for line in text.splitlines():
+        m = _LAUNCHED.search(line)
+        if m is None or m.group(1).rstrip(".,:").rsplit("/", 1)[-1] != app:
+            continue
+        pid = _PID.search(line, m.end())
+        return Launched(line.strip(), int(pid.group(1)) if pid else None)
+    return None
+
+
+def prismd_connections(text: str) -> list[Connection]:
+    """Every connection prismd attached, in order."""
+    return [Connection(int(m.group(1)), int(m.group(2))) for m in _CONNECTION.finditer(text)]
+
+
+def new_connection(conns: list[Connection], before: int, pid: int | None) -> Connection | None:
+    """The first connection after the first `before`, whose id is not the
+    last one before them (the terminal's) and, when `pid` is given, is for
+    that pid; None until there is one."""
+    held = conns[before - 1].id if 0 < before <= len(conns) else None
+    for conn in conns[before:]:
+        if conn.id != held and (pid is None or conn.pid == pid):
+            return conn
+    return None
+
+
 # Typing for commands the high-level key strings do not spell out: the
 # colour probe is a printf format, so it needs quotes and a backslash.
 _TEXT_KEYS = {
@@ -148,6 +243,7 @@ _TEXT_KEYS = {
     "\\": "backslash",
     "'": "apostrophe",
     '"': "shift-apostrophe",
+    "$": "shift-4",
     "[": "bracket_left",
     "]": "bracket_right",
     "-": "minus",
@@ -377,6 +473,50 @@ def selftest() -> int:
         print("FAIL: selftest second client verdict before it answered")
         return EXIT_FAIL
 
+    launched_cases = [
+        ("prism-session: launched doom, pid 42\n", Launched("prism-session: launched doom, pid 42", 42)),
+        ("x\nprism-session: launched /bin/doom (pid 9)\n", Launched("prism-session: launched /bin/doom (pid 9)", 9)),
+        ("prism-session: launched doom\n", Launched("prism-session: launched doom", None)),
+        ("prism-session: launched doomed, pid 3\n", None),
+        ("prism-session: launched prismterm, pid 5\n", None),
+        ("prism-session: cannot launch doom\n", None),
+    ]
+    for text, want in launched_cases:
+        got = parse_launched(text, DOOM_APP)
+        if got != want:
+            print(f"FAIL: selftest launched {text!r}: got {got}, want {want}")
+            return EXIT_FAIL
+
+    log = ("prismd: connection 1 for pid 7\n"
+           "prismd: connection 2 for pid 11\n")
+    conns = prismd_connections(log)
+    if conns != [Connection(1, 7), Connection(2, 11)]:
+        print(f"FAIL: selftest connections: {conns}")
+        return EXIT_FAIL
+    doom_log = log + "prismd: connection 3 for pid 42\n"
+    connection_cases = [
+        (log, None),                                 # no connection since the terminal's
+        (doom_log, 42),                              # DOOM's, by the launched pid
+        (doom_log + "prismd: connection 4 for pid 50\n", 42),
+        (log + "prismd: connection 2 for pid 42\n", None),   # the terminal's id again
+        (log + "prismd: connection 3 for pid 43\n", None),   # someone else's
+    ]
+    for text, want_pid in connection_cases:
+        got_conn = new_connection(prismd_connections(text), len(conns), 42)
+        if (got_conn.pid if got_conn else None) != want_pid:
+            print(f"FAIL: selftest new connection {text!r}: got {got_conn}, want pid {want_pid}")
+            return EXIT_FAIL
+    if new_connection(prismd_connections(doom_log), len(conns), None) != Connection(3, 42):
+        print("FAIL: selftest new connection without a launched pid")
+        return EXIT_FAIL
+
+    launch_keys = type_keys(DOOM_LAUNCH)
+    if "shift-4" not in launch_keys or "shift-apostrophe" not in launch_keys:
+        print(f"FAIL: selftest DOOM launch keys: {launch_keys}")
+        return EXIT_FAIL
+    for keys in (launch_keys, DOOM_QUIT_MENU, type_keys(BACK_COMMAND)):
+        fbcon_screen.parse_keys(keys)  # raises if the sequence is malformed
+
     kvm_cases = [
         (["-cpu", "Haswell-v1"], False),
         (["-enable-kvm"], True),
@@ -448,7 +588,7 @@ def selftest() -> int:
         print("FAIL: selftest dark row read as red")
         return EXIT_FAIL
 
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, second connection, key budget)")
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, doom launch and connection, second connection, key budget)")
     return 0
 
 
@@ -640,6 +780,129 @@ def _to_prompt(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return True
 
 
+def _signature(frame: Frame) -> int:
+    return frame_signature(frame.width, frame.height, frame.rgb)
+
+
+def _doom_launched(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """DOOM: the shell asks prism-session for DOOM, which comes up on a
+    display connection of its own."""
+    serial = state.serial_path
+    before = len(prismd_connections(_serial(serial)))
+    state.send(qmp, type_keys(DOOM_LAUNCH) + " ret")
+    launched = state.wait(
+        qmp, "prism-session to launch doom",
+        lambda _q: parse_launched(_serial(serial), DOOM_APP),
+    )
+    if launched is None:
+        return False
+    print(f"DOOM {launched.line}")
+    conn = state.wait(
+        qmp, "prismd's connection for doom",
+        lambda _q: new_connection(prismd_connections(_serial(serial)), before, launched.pid),
+    )
+    if conn is None:
+        return False
+    print(f"DOOM prismd connection {conn.id} for pid {conn.pid}, beside the terminal's")
+    if state.wait(
+        qmp, "doom's Prism client line",
+        lambda _q: DOOM_CLIENT_LINE in _serial(serial),
+    ) is None:
+        return False
+    print(f"DOOM {DOOM_CLIENT_LINE}")
+    return True
+
+
+def _doom_menu(state: Watch, qmp: fbcon_screen.Qmp) -> int | None:
+    """The signature of DOOM's menu once it has stayed up for
+    DOOM_MENU_SETTLE_S: neither the terminal's prompt nor the solid frame
+    DOOM shows while it loads. None when it never does."""
+    up_since: list[float] = []
+
+    def check(_qmp) -> int | None:
+        frame = state.shot(qmp)
+        if frame is None:
+            return None
+        if frame_is_solid(frame.width, frame.height, frame.rgb) or frame.screen().prompt_ready():
+            up_since.clear()
+            return None
+        if not up_since:
+            up_since.append(time.monotonic())
+        if time.monotonic() - up_since[0] < DOOM_MENU_SETTLE_S:
+            return None
+        return _signature(frame)
+
+    return state.wait(qmp, "doom's menu", check)
+
+
+def _doom(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """DOOM, NEWGAME, WALK, QUIT and BACK: DOOM launched from the shell
+    through the session takes the screen and the keyboard, plays, quits from
+    its menu, and gives both back to the terminal."""
+    if not _doom_launched(state, qmp):
+        return False
+
+    menu = _doom_menu(state, qmp)
+    if menu is None:
+        return False
+    state.send(qmp, DOOM_NEW_GAME)
+    game = state.wait_frame(
+        qmp, "doom's game after NEW GAME",
+        lambda f: _signature(f) != menu and not frame_is_solid(f.width, f.height, f.rgb),
+    )
+    if game is None:
+        return False
+    standing = _signature(game)
+    print("NEWGAME Enter on the menu's NEW GAME: the frame changed from the menu to the game")
+
+    state.timeline.enter("doom's walk, Up held")
+    held_s = hold_key(qmp, DOOM_WALK, DOOM_WALK_S)
+    if state.wait_frame(
+        qmp, "doom's view to move after the walk",
+        lambda f: _signature(f) not in (menu, standing),
+    ) is None:
+        return False
+    print(f"WALK held {DOOM_WALK} down for {held_s:.2f} s, one press and one release; the view moved")
+
+    # The menu pauses the game, so the player must have coasted to a stop
+    # before it opens: doom_walk_verdict counts a settled walk's distance.
+    time.sleep(DOOM_COAST_S)
+    serial = state.serial_path
+    state.send(qmp, DOOM_QUIT_MENU)
+    give_up = state.deadline
+    state.deadline = min(give_up, time.monotonic() + DOOM_QUIT_TIMEOUT_S)
+    reported = state.wait(
+        qmp, "doom's played and fps lines after QUIT",
+        lambda _q: DOOM_REPORT.search(_serial(serial)) and DOOM_FPS.search(_serial(serial)),
+    )
+    state.deadline = give_up
+    if reported is None:
+        return False
+    lines = _serial(serial).splitlines()
+    verdict = doom_walk_verdict(lines, held_s)
+    if verdict is None:
+        print("FAIL: DOOM printed no `doom: played` line on quit")
+        return False
+    ok, detail = verdict
+    if not ok:
+        print(f"FAIL: DOOM PACE {detail}")
+        return False
+    print(f"QUIT the menu's QUIT ended DOOM: {detail}")
+    fps = next(m for m in map(DOOM_FPS.search, lines) if m)
+    print(f"QUIT doom showed {fps.group(1)} frames, {fps.group(2)} fps")
+
+    if state.wait_screen(qmp, "the terminal's prompt after doom", lambda s: s.prompt_ready()) is None:
+        return False
+    state.send(qmp, type_keys(BACK_COMMAND) + " ret")
+    if state.wait_screen(
+        qmp, "echo back typed into the terminal after doom",
+        lambda s: s.has(BACK_TEXT) and s.prompt_ready(),
+    ) is None:
+        return False
+    print("BACK the terminal's prompt is back and takes keys: focus returned to it")
+    return True
+
+
 def watch(args: argparse.Namespace) -> int:
     state = _start(args)
     if state is None:
@@ -681,6 +944,9 @@ def watch(args: argparse.Namespace) -> int:
             return EXIT_FAIL
         print("COLOUR printed RED in red ink")
 
+        if not _doom(state, qmp):
+            return EXIT_FAIL
+
         state.send(qmp, type_keys("/bin/prismterm") + " ret")
         second = state.wait_screen(
             qmp, "a second connection to be refused or queued",
@@ -704,7 +970,8 @@ def watch(args: argparse.Namespace) -> int:
             return EXIT_FAIL
         print("RELOGIN the right password opened a new terminal")
 
-        print("PASS: make prism boots splash, greeter, a live shell in a prismterm surface, and back to the greeter")
+        print("PASS: make prism boots splash, greeter, a live shell in a prismterm surface, "
+              "DOOM launched beside it and back, and back to the greeter")
         return 0
     except (OSError, ConnectionError) as e:
         print(f"FAIL: QMP: {e}")

@@ -7,8 +7,12 @@
 # hands prismd its endpoint (prismd/handles). A child whose bundle holds an
 # auth channel (the greeter) gets its end next, on the same pipe; this
 # process keeps the other end and answers it (`auth_request`,
-# `auth_reply`). The pipe closes after the grant, so a child waiting on it
-# never waits for a handle that is not coming.
+# `auth_reply`). A child whose bundle holds `control` gets the end of a
+# session-control line there instead (`protocol.control`); this process
+# keeps the other end and reads its requests (`control_message`). The pipe
+# closes after the grant, so a child waiting on it never waits for a handle
+# that is not coming. The lines a child holds go when its display
+# connection is revoked or it is reaped.
 #
 # Without a broker channel (`ProcessIo.new()`, a host test) the display
 # half fails NoSys and the session fails closed: a child whose grant failed
@@ -25,6 +29,7 @@ import ritzlib.ipc { Message, MSG_MAX_PAYLOAD, Received, recv, send }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec, span_of_bytes }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 
@@ -32,6 +37,7 @@ import broker.bundle { DisplayAccess }
 import broker.session { BrokerIo }
 import protocol.auth { MSG_AUTH }
 import protocol.broker { BrokerMessage, Connection, MSG_BROKER, put_broker, read_broker }
+import protocol.control { ControlError, read_control }
 
 const ENDPOINT_RIGHTS: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
 const READY_POLL_MS: i64 = 10
@@ -61,6 +67,34 @@ struct AuthLine
     endpoint: CapHandle
     connection: i64
 
+# A child's session-control line: the child, this process's end, and the
+# display connection it was granted with, which takes it away again.
+struct ControlLine
+    pid: i32
+    endpoint: CapHandle
+    connection: i64
+
+# Why a message on a control line is not a request.
+pub enum ControlRefusal
+    Malformed(ControlError)
+    NotOwner(u32)           # the pid that sent it, not the line's child
+
+impl ControlRefusal
+    # One line for the console.
+    pub fn describe(self: ControlRefusal) -> String
+        var out: String = string_new()
+        match self
+            Malformed(e) => out.push_str(e.describe())
+            NotOwner(pid) => format_into(@&out, "sent by pid {pid}, which does not hold the line")
+        out
+
+# One message read from a control line: the child the line was granted to,
+# and its request text, a view into the caller's message, or why it is not
+# a request.
+pub struct ControlMessage
+    pid: i32
+    request: Result<StrView, ControlRefusal>
+
 # One auth request: who sent it and how many bytes of the caller's frame
 # it filled.
 pub struct AuthFrame
@@ -73,7 +107,9 @@ pub struct ProcessIo
     children: Vec<Spawned>
     display: Option<DisplayPeer>
     next_connection: u32
+    next_control: i64           # the control line the next look starts at
     auth: Option<AuthLine>
+    control: Vec<ControlLine>
 
 impl ProcessIo
     # An io with no children and no display: every display grant fails NoSys.
@@ -85,7 +121,14 @@ impl ProcessIo
         ProcessIo.over(Some(display))
 
     fn over(display: Option<DisplayPeer>) -> ProcessIo
-        ProcessIo { children: vec_new<Spawned>(), display: display, next_connection: 0, auth: None }
+        ProcessIo {
+            children: vec_new<Spawned>(),
+            display: display,
+            next_connection: 0,
+            next_control: 0,
+            auth: None,
+            control: vec_new<ControlLine>(),
+        }
 
     # The next auth request the greeter sent, copied into `frame`; None when
     # there is none, or no greeter holds a channel.
@@ -103,6 +146,25 @@ impl ProcessIo
         for i in 0..n
             frame[i] = msg.payload[i]
         Some(AuthFrame { sender: got.sender() as i32, len: n })
+
+    # The next message any child sent on its control line, received into
+    # `msg`; None when every line is empty, or no child holds one. Never
+    # blocks. Each look starts at the line after the one that last
+    # answered, so a child that keeps its line full cannot starve the rest.
+    pub fn control_message(self: @&ProcessIo, msg: @&Message) -> Option<ControlMessage>
+        let n: i64 = self.control.len()
+        for k in 0..n
+            let i: i64 = (self.next_control + k) % n
+            let line: ControlLine = self.control[i]
+            match recv(@line.endpoint, msg)
+                Ok(got) =>
+                    self.next_control = (i + 1) % n
+                    let owner: i32 = line.pid
+                    let request: Result<StrView, ControlRefusal> = accept_control(owner, msg, got)
+                    return Some(ControlMessage { pid: owner, request: request })
+                # Empty (Again), or a peer gone until its child is reaped.
+                Err(_) => pass
+        None
 
     # Send `reply` to the greeter on its auth channel.
     pub fn auth_reply(self: @&ProcessIo, reply: [u8]) -> Result<(), Errno>
@@ -133,19 +195,26 @@ impl ProcessIo
             Err(_) => Err(Errno.Inval)
 
     # Everything `access` grants the child `pid` on `feed`, as connection
-    # `id`: the display connection, then the auth channel if it holds one.
-    # A failed auth grant withdraws the display connection too.
+    # `id`: the display connection, then the auth channel and the control
+    # line for whichever it holds. A failed line grant withdraws everything
+    # granted with the connection.
     fn grant_bundle(
         self: @&ProcessIo, display: @DisplayPeer, grant: @Grant, access: @DisplayAccess
     ) -> Result<(), Errno>
         self.grant_display(display, grant, access)?
-        if not access.auth
-            return Ok(())
-        match self.grant_auth(grant)
+        match self.grant_lines(grant, access)
             Ok(_) => Ok(())
             Err(e) =>
+                self.withdraw_lines(grant.id as i64)
                 let _ = self.tell(display, BrokerMessage.Revoke(grant.id))
                 Err(e)
+
+    fn grant_lines(self: @&ProcessIo, grant: @Grant, access: @DisplayAccess) -> Result<(), Errno>
+        if access.auth
+            self.grant_auth(grant)?
+        if access.control
+            self.grant_control(grant)?
+        Ok(())
 
     # Give `display` and the child one end each of a new channel, register
     # it with prismd, and send the child its handle. This process keeps no
@@ -184,18 +253,52 @@ impl ProcessIo
     # Give the child an auth channel and keep this process's end, tied to
     # the child's display connection.
     fn grant_auth(self: @&ProcessIo, grant: @Grant) -> Result<(), Errno>
-        let pair: ChannelPair = channel_create()?
-        let sent: Result<(), Errno> = hand_end(@pair.endpoint_b, grant)
-        let _ = pair.endpoint_b.revoke()
-        match sent
-            Ok(_) =>
-                self.drop_auth()
-                let connection: i64 = grant.id as i64
-                self.auth = Some(AuthLine { endpoint: pair.endpoint_a, connection: connection })
-                Ok(())
-            Err(e) =>
-                let _ = pair.endpoint_a.revoke()
-                Err(e)
+        let endpoint: CapHandle = open_line(grant)?
+        self.drop_auth()
+        self.auth = Some(AuthLine { endpoint: endpoint, connection: grant.id as i64 })
+        Ok(())
+
+    # Give the child a session-control line and keep this process's end,
+    # tied to the child's display connection.
+    fn grant_control(self: @&ProcessIo, grant: @Grant) -> Result<(), Errno>
+        let endpoint: CapHandle = open_line(grant)?
+        let line: ControlLine = ControlLine {
+            pid: grant.pid,
+            endpoint: endpoint,
+            connection: grant.id as i64,
+        }
+        if not self.control.push(line)
+            let _ = endpoint.revoke()
+            return Err(Errno.NoMem)
+        Ok(())
+
+    # Drop the lines granted with display connection `connection`.
+    fn withdraw_lines(self: @&ProcessIo, connection: i64)
+        match self.auth
+            Some(line) =>
+                if line.connection == connection
+                    self.drop_auth()
+            None => pass
+        var i: i64 = 0
+        while i < self.control.len()
+            if self.control[i].connection == connection
+                self.drop_control(i)
+            else
+                i += 1
+
+    # Drop the control lines the child `pid` holds.
+    fn withdraw_control_of(self: @&ProcessIo, pid: i32)
+        var i: i64 = 0
+        while i < self.control.len()
+            if self.control[i].pid == pid
+                self.drop_control(i)
+            else
+                i += 1
+
+    fn drop_control(self: @&ProcessIo, at: i64)
+        let line: ControlLine = self.control[at]
+        let _ = line.endpoint.revoke()
+        self.control.remove_at(at)
 
     fn drop_auth(self: @&ProcessIo)
         match self.auth
@@ -259,11 +362,7 @@ impl BrokerIo for ProcessIo
         let display: DisplayPeer = match self.display
             Some(d) => d
             None => return Err(Errno.NoSys)
-        match self.auth
-            Some(line) =>
-                if line.connection == connection
-                    self.drop_auth()
-            None => pass
+        self.withdraw_lines(connection)
         self.tell(@display, BrokerMessage.Revoke(connection as u32))
 
     fn kill(self: @&ProcessIo, pid: i32) -> Result<(), Errno>
@@ -278,6 +377,7 @@ impl BrokerIo for ProcessIo
             Some(slot) => slot
             None => return Err(Errno.Srch)
         self.close_feed(i)
+        self.withdraw_control_of(pid)
         let p: *Spawned = self.children.get_ptr(i)
         let spawned: @&Spawned = @&*p
         let waited: Result<i32, Errno> = spawned.child.wait()
@@ -298,6 +398,30 @@ impl BrokerIo for ProcessIo
                 # Not readable yet: the next poll asks again.
                 Err(_) => pass
         None
+
+# The request `msg` carries, when `got` says the line's child `owner` sent
+# it. The line is the channel's identity; a message from any other pid is
+# refused.
+pub fn accept_control(
+    owner: i32, msg: @Message, got: Received
+) -> Result<StrView, ControlRefusal>
+    if got.sender() != owner as u32
+        return Err(ControlRefusal.NotOwner(got.sender()))
+    match read_control(msg, got.len())
+        Ok(text) => Ok(text)
+        Err(e) => Err(ControlRefusal.Malformed(e))
+
+# A new channel whose other end the child holds, its handle sent down the
+# child's pipe: this process's end.
+fn open_line(grant: @Grant) -> Result<CapHandle, Errno>
+    let pair: ChannelPair = channel_create()?
+    let sent: Result<(), Errno> = hand_end(@pair.endpoint_b, grant)
+    let _ = pair.endpoint_b.revoke()
+    match sent
+        Ok(_) => Ok(pair.endpoint_a)
+        Err(e) =>
+            let _ = pair.endpoint_a.revoke()
+            Err(e)
 
 # Grant `end` to the child and send it the handle it landed at.
 fn hand_end(end: @CapHandle, grant: @Grant) -> Result<(), Errno>

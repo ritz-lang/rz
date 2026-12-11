@@ -1,0 +1,115 @@
+# prismd/conns: the display connections prismd serves at once.
+#
+# A connection is the channel prism-session handed over (or the one init
+# granted, in direct mode), the messages its client's queue had no room
+# for, and the pid that said Connect on it. Each is named by the broker's
+# id for it; the table keeps them oldest first.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+import api.display_protocol { ServerMessage }
+import prismd.outbox { Flush, Outbox, flush }
+import prismd.peers { ClientEnd }
+
+# One connection being served.
+struct Conn
+    end: ClientEnd
+    outbox: Outbox
+    peer: Option<u32>           # the pid that said Connect; None until it does
+
+# Every connection being served, oldest first.
+pub struct Conns
+    list: Vec<Conn>
+
+impl Conns
+    # A table serving no connection.
+    pub fn new() -> Conns
+        Conns { list: vec_new<Conn>() }
+
+    # Serve `end`. False when its id is already served: the first grant
+    # stands.
+    pub fn add(self: @&Conns, end: ClientEnd) -> bool
+        if self.index(end.connection).is_some()
+            return false
+        self.list.push(Conn { end: end, outbox: Outbox.new(), peer: None })
+        true
+
+    # How many connections are served.
+    pub fn len(self: @Conns) -> i64
+        self.list.len()
+
+    # The ids served, oldest first: a copy, so the caller may drop one
+    # while it walks them.
+    pub fn ids(self: @Conns) -> Vec<u32>
+        var ids: Vec<u32> = vec_new<u32>()
+        for i in 0..self.list.len()
+            ids.push(self.list[i].end.connection)
+        ids
+
+    # What the broker said about connection `id`; None when it is not served.
+    pub fn end(self: @Conns, id: u32) -> Option<ClientEnd>
+        match self.index(id)
+            Some(i) => Some(self.list[i].end)
+            None => None
+
+    # The pid that said Connect on `id`; None before it did, or when `id` is
+    # not served.
+    pub fn peer(self: @Conns, id: u32) -> Option<u32>
+        match self.index(id)
+            Some(i) => self.list[i].peer
+            None => None
+
+    # Record that `pid` said Connect on `id`. False when `id` is not served.
+    pub fn set_peer(self: @&Conns, id: u32, pid: u32) -> bool
+        match self.index(id)
+            Some(i) =>
+                let c: @&Conn = @&self.list[i]
+                c.peer = Some(pid)
+                true
+            None => false
+
+    # Queue `message` for `id`'s client; the next flush sends it. False when
+    # `id` is not served, or its full outbox dropped the message.
+    pub fn queue(self: @&Conns, id: u32, message: ServerMessage) -> bool
+        match self.index(id)
+            Some(i) =>
+                let c: @&Conn = @&self.list[i]
+                c.outbox.push(message)
+            None => false
+
+    # True when some client is owed a message its queue had no room for.
+    pub fn queued(self: @Conns) -> bool
+        for i in 0..self.list.len()
+            if self.list[i].outbox.len() > 0
+                return true
+        false
+
+    # Send what each client's queue has room for; a full queue keeps the
+    # rest for the next flush. The ids whose client cannot be reached, for
+    # the caller to drop.
+    pub fn flush_all(self: @&Conns) -> Vec<u32>
+        var gone: Vec<u32> = vec_new<u32>()
+        for i in 0..self.list.len()
+            let c: @&Conn = @&self.list[i]
+            match flush(@&c.outbox, @&c.end)
+                Flush.Drained => pass
+                Flush.Pending => pass
+                Flush.Gone => gone.push(c.end.connection)
+        gone
+
+    # Stop serving `id`: its end, for the caller to close, and what was
+    # queued for it is dropped. None when `id` was not served.
+    pub fn remove(self: @&Conns, id: u32) -> Option<ClientEnd>
+        let i: i64 = match self.index(id)
+            Some(found) => found
+            None => return None
+        let end: ClientEnd = self.list[i].end
+        self.list.remove_at(i)
+        Some(end)
+
+    fn index(self: @Conns, id: u32) -> Option<i64>
+        for i in 0..self.list.len()
+            if self.list[i].end.connection == id
+                return Some(i)
+        None

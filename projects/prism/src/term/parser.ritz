@@ -1,20 +1,27 @@
 # A VT/ANSI byte parser: bytes in, actions out.
 #
 # The parser knows nothing of a screen. It turns the byte stream into the
-# printable characters, C0 controls, two-byte escapes and CSI commands a
-# screen applies (term/screen.ritz). UTF-8 is decoded here, so a character
+# printable characters, C0 controls, two-byte escapes, CSI commands and OSC
+# strings a screen applies (term/screen.ritz). UTF-8 is decoded here, so a character
 # arrives as one codepoint whatever its length, and a malformed sequence or
 # a C1 control as one REPLACEMENT; the face decides how a codepoint draws.
 # Unknown or malformed escape sequences produce no action: their bytes are
-# never shown as text.
+# never shown as text. An OSC's text is kept, up to OSC_MAX bytes, for the
+# screen to read when its terminator arrives; DCS, SOS, PM and APC strings,
+# and an OSC too long or holding a control byte, are skipped whole.
 
 import ritzlib.option { Option }
+import ritzlib.strview { StrView, strview_from_bytes }
 
 const ESC: u8 = 27
 const BEL: u8 = 7
 const MAX_PARAMS: i64 = 16
 # A digit run longer than this cannot be a useful parameter; stop growing.
 const PARAM_CAP: i64 = 1000000
+
+# The longest OSC text kept, between `ESC ]` and its terminator. Room for a
+# session-control request opening the broker's longest path.
+pub const OSC_MAX: i64 = 1280
 
 # What a malformed UTF-8 sequence prints as: U+FFFD.
 pub const REPLACEMENT: u32 = 0xFFFD
@@ -33,6 +40,7 @@ pub enum Action
     Control(u8)
     Esc(u8)
     Csi(Csi)
+    Osc                 # an OSC ended; its text is Parser.osc_text
 
 enum State
     Ground
@@ -54,6 +62,9 @@ pub struct Parser
     codepoint: u32
     need: i64
     min_codepoint: u32
+    osc: [OSC_MAX]u8        # the open OSC's text
+    osc_len: i64
+    osc_kept: bool          # false for a string that is skipped, not kept
 
 # A parser at the start of the stream.
 pub fn parser_new() -> Parser
@@ -66,7 +77,10 @@ pub fn parser_new() -> Parser
         private_marker: 0,
         codepoint: 0,
         need: 0,
-        min_codepoint: 0
+        min_codepoint: 0,
+        osc: [0; OSC_MAX],
+        osc_len: 0,
+        osc_kept: false
     }
 
 impl Parser
@@ -77,6 +91,12 @@ impl Parser
         match self.state
             State.Ground => true
             _ => false
+
+    # The text of the OSC the last Action.Osc ended, without its `ESC ]` or
+    # terminator. It borrows the parser and is valid until the next feed.
+    pub fn osc_text(self: @Parser) -> StrView
+        let kept: [u8] = @self.osc
+        strview_from_bytes(kept[0..self.osc_len])
 
     # Feed one byte: the action it completes, or None while a sequence is open.
     pub fn feed(self: @&Parser, b: u8) -> Option<Action>
@@ -141,6 +161,8 @@ impl Parser
             return None
         if b == ']' or b == 'P' or b == 'X' or b == '^' or b == '_'
             self.state = State.Osc
+            self.osc_len = 0
+            self.osc_kept = b == ']'
             return None
         if b == '(' or b == ')' or b == '*' or b == '+'
             self.state = State.Charset
@@ -156,17 +178,29 @@ impl Parser
 
     fn osc(self: @&Parser, b: u8) -> Option<Action>
         if b == BEL
-            self.state = State.Ground
-        else if b == ESC
+            return self.end_osc()
+        if b == ESC
             self.state = State.OscEsc
+            return None
+        if b < 0x20 or self.osc_len >= OSC_MAX
+            self.osc_kept = false
+            return None
+        self.osc[self.osc_len] = b
+        self.osc_len += 1
         None
 
+    # An ESC inside the string: ST's first byte, or a stray one that spoils
+    # an OSC without ending it.
     fn osc_esc(self: @&Parser, b: u8) -> Option<Action>
         if b == '\\'
-            self.state = State.Ground
-        else
-            self.state = State.Osc
+            return self.end_osc()
+        self.state = State.Osc
+        self.osc_kept = false
         None
+
+    fn end_osc(self: @&Parser) -> Option<Action>
+        self.state = State.Ground
+        if self.osc_kept then Some(Action.Osc) else None
 
     fn begin_csi(self: @&Parser)
         self.state = State.Csi

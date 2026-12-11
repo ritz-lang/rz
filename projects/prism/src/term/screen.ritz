@@ -4,11 +4,17 @@
 # Bytes in, screen state out: no I/O. A VT parser (term/parser.ritz) turns
 # the stream into actions and this applies them, so `write` is the terminal,
 # not a byte dump. Unknown sequences change nothing. A query (DSR, DA) puts
-# its reply in take_reply for the caller to write back. The kitty keyboard
+# its reply in take_reply for the caller to write back. A session-control
+# request a program prints as `ESC ] 5466 ; <token> ; <request>` (ended by
+# BEL or ST) waits in take_request for the caller to relay, once the caller
+# has given the grid its token (accept_requests) and only when the request
+# quotes it. Nothing of it is drawn, and every other OSC, or one without
+# the token, is dropped. The kitty keyboard
 # flags a program pushes (`CSI > flags u`) are kept here for the key encoder
 # (input/key_event.ritz) to read through key_flags.
 
-import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.ct { ct_eq }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.span { span_from_strview }
@@ -31,6 +37,12 @@ const KEY_FLAGS_DEPTH: i64 = 8
 const KEY_FLAGS_REPLACE: i64 = 1
 const KEY_FLAGS_SET: i64 = 2
 const KEY_FLAGS_CLEAR: i64 = 3
+
+# The OSC a session-control request travels in, up to its token.
+const CONTROL_OSC: StrView = "5466;"
+# Requests held for take_request; more arriving before the caller takes
+# them are dropped, so a program cannot make the grid allocate without bound.
+const MAX_PENDING_REQUESTS: i64 = 16
 
 # Rows lo..hi changed since the last take_dirty; lo == hi for none.
 pub struct RowRange
@@ -96,6 +108,8 @@ pub struct Cells
     wrap_pending: bool      # a character at the last column waits to wrap
     parser: Parser
     reply: String           # query replies not yet taken
+    requests: Vec<String>   # session-control requests not yet taken, oldest first
+    control_token: Option<String>   # the secret a request must quote; None takes none
     dirty: RowRange
     scrolled: i64           # full-screen rows the viewport moved up since the last paint
     view_top: i64           # absolute line shown at the viewport's top row
@@ -131,6 +145,8 @@ impl Cells
             wrap_pending: false,
             parser: parser_new(),
             reply: string_new(),
+            requests: vec_new<String>(),
+            control_token: None,
             dirty: RowRange { lo: 0, hi: r },
             scrolled: 0,
             view_top: 0,
@@ -355,6 +371,20 @@ impl Cells
         self.reply.clear()
         text
 
+    # Keep the session-control requests that quote `token` from now on. Until
+    # this is called, or when `token` is empty, the grid keeps none.
+    pub fn accept_requests(self: @&Cells, token: StrView)
+        if token.is_empty()
+            return
+        self.control_token = Some(string_from(token))
+
+    # The oldest session-control request not yet taken, verbatim, then the
+    # next; None when every one has been taken.
+    pub fn take_request(self: @&Cells) -> Option<String>
+        if self.requests.is_empty()
+            return None
+        Some(self.requests.remove(0))
+
     # The rows changed since the last call, none are marked afterwards.
     # After a full-screen scroll, which this range cannot express as a
     # shift, every row. This is for a painter that repaints whole rows: the
@@ -418,6 +448,27 @@ impl Cells
             Action.Control(b) => self.control(b)
             Action.Esc(b) => self.escape(b)
             Action.Csi(c) => self.do_csi(@c)
+            Action.Osc => self.osc()
+
+    # Keep the OSC just ended when it is a non-empty session-control request
+    # quoting the grid's token.
+    fn osc(self: @&Cells)
+        let text: StrView = self.parser.osc_text()
+        if not text.starts_with(CONTROL_OSC)
+            return
+        let token: StrView = match @self.control_token
+            Some(t) => t.as_view()
+            None => return
+        let fields: StrView = text.skip(CONTROL_OSC.len())
+        let split: i64 = fields.find_byte(';')
+        if split >= fields.len()
+            return
+        let request: StrView = fields.skip(split + 1)
+        if not ct_eq(fields.take(split), token) or request.is_empty()
+            return
+        if self.requests.len() >= MAX_PENDING_REQUESTS
+            return
+        self.requests.push(string_from(request))
 
     # --- drawing ---------------------------------------------------------
 

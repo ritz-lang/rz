@@ -1,12 +1,14 @@
 # prismd: Harland's display server skeleton.
 #
-# prismd owns the GOP mapping and the input device, serves one client at a
-# time, keeps a scene of surfaces with a 4x4 transform each, and composites
+# prismd owns the GOP mapping and the input device, serves every display
+# connection it is handed side by side, keeps a scene of surfaces with a
+# 4x4 transform each, owned by the connection that made them, and composites
 # the damaged regions a commit names as soon as it arrives. Between turns
 # it parks on its client's and broker's endpoints and the input device, so
 # a key or a commit is served when it lands, not at the next tick; only a
 # desktop switch's animation runs on the 60 Hz frame period. Keys go to the
-# focused surface; the pointer enters, leaves and is delivered to the
+# client of the focused surface, and when that surface goes the topmost one
+# left takes the focus; the pointer enters, leaves and is delivered to the
 # surface under it (prismd/pointer_focus), in that surface's own
 # coordinates, and a client holding the WM authority is told of each enter.
 # The client speaks the display protocol
@@ -17,8 +19,9 @@
 # init sends one endpoint's handle on stdin (prismd/handles). Without flags
 # that endpoint is the client's, and prismd stops when the client leaves
 # (mode=prismd). With `--broker` it is the broker channel to prism-session
-# (protocol/broker): prismd says Ready, serves whichever connection
-# prism-session hands it, and outlives every client; it stops only when the
+# (protocol/broker): prismd says Ready, serves every connection
+# prism-session hands it until it is revoked or its client leaves, and
+# outlives every client; it stops only when the
 # broker is gone. Spawn inherits no display, so the frame comes only from
 # the handle init granted.
 
@@ -54,7 +57,7 @@ import prismd.damage_stage { DamageStage }
 import prismd.frame { open_frame }
 import prismd.gpu_composite { BootQueue, composite_gpu }
 import prismd.handles { GrantError, Mode, parse_mode, read_granted }
-import prismd.outbox { Flush, Outbox, flush }
+import prismd.conns { Conns }
 import prismd.peers { BrokerLink, BrokerPoll, ClientEnd }
 import prismd.pointer_focus { PointerFocus, PointerStep }
 import prismd.pointer_sprite { PointerSprite }
@@ -82,11 +85,14 @@ const SEAT: StrView = "seat0"
 # release only).
 const KEY_REPEAT: i32 = 2
 
-# A surface the server holds: the client's id for it, its scene node, the
-# block it occupies on the screen, the buffer granted for it, and the shared
-# object that buffer's pixels live in. The scene's SurfaceView is a view of
-# that object, so the Shm outlives every composite.
+# A surface the server holds: the connection that made it, the client's id
+# for it, its scene node, the block it occupies on the screen, the buffer
+# granted for it, and the shared object that buffer's pixels live in. The
+# scene's SurfaceView is a view of that object, so the Shm outlives every
+# composite. Surface ids are the client's, so they are unique only within
+# a connection; the buffer id is the server's, unique across all of them.
 struct HeldSurface
+    conn: u32                   # the connection that created it
     id: u32                     # the client-chosen surface id
     node: u64
     x: i64
@@ -98,16 +104,19 @@ struct HeldSurface
     attached: Option<u32>       # the serial of the last Attach, until Commit
     modal_over: Option<u32>     # the surface this one is modal over
 
-# The server's state: what it paints into, what it paints, the client it
-# answers, and the broker that names that client.
+# A commit waiting for the next composite, and the connection it answers.
+struct Committed
+    conn: u32
+    done: FrameCallback
+
+# The server's state: what it paints into, what it paints, the clients it
+# answers, and the broker that names them.
 struct Server
     gop: Gop
     scene: Scene
     broker: Option<BrokerLink>      # prism-session's channel, in --broker mode
-    client: Option<ClientEnd>       # None between a broker's connections
-    outbox: Outbox                  # messages the client's queue had no room for
+    conns: Conns                    # every client being served
     held: Vec<HeldSurface>
-    peer: u32
     mods: Modifiers
     pointer_x: i64
     pointer_y: i64
@@ -120,8 +129,8 @@ struct Server
     frame: u32
     next_buffer: u32
     next_serial: u32
-    pending: Vec<FrameCallback>     # commits waiting for the next composite
-    staged: DamageStage             # what each Attach changed, until its Commit
+    pending: Vec<Committed>         # commits waiting for the next composite
+    staged: DamageStage             # what each Attach changed, by buffer, until its Commit
     redraw: bool                    # the scene changed with no commit behind it
     switch: Switch
     running: bool
@@ -132,23 +141,23 @@ impl Server
     # A server for the one client on `endpoint`; it stops when that client
     # leaves.
     fn direct(gop: Gop, endpoint: CapHandle) -> Server
-        Server.new(gop, None, Some(ClientEnd.direct(endpoint)))
+        var server: Server = Server.new(gop, None)
+        let _ = server.conns.add(ClientEnd.direct(endpoint))
+        server
 
     # A server whose clients prism-session hands it on `broker`.
     fn brokered(gop: Gop, broker: CapHandle) -> Server
-        Server.new(gop, Some(BrokerLink.new(broker)), None)
+        Server.new(gop, Some(BrokerLink.new(broker)))
 
-    fn new(gop: Gop, broker: Option<BrokerLink>, client: Option<ClientEnd>) -> Server
+    fn new(gop: Gop, broker: Option<BrokerLink>) -> Server
         let width: i64 = gop.width()
         let height: i64 = gop.height()
         Server {
             gop: gop,
             scene: Scene.new(width, height),
             broker: broker,
-            client: client,
-            outbox: Outbox.new(),
+            conns: Conns.new(),
             held: vec_new<HeldSurface>(),
-            peer: 0,
             mods: Modifiers.new(),
             pointer_x: width / 2,
             pointer_y: height / 2,
@@ -161,7 +170,7 @@ impl Server
             frame: 0,
             next_buffer: 1,
             next_serial: 1,
-            pending: vec_new<FrameCallback>(),
+            pending: vec_new<Committed>(),
             staged: DamageStage.new(),
             redraw: false,
             switch: Switch.idle(),
@@ -188,7 +197,7 @@ impl Server
                 self.idle()
         print("prismd: stopped after {self.frame} frame(s)\n")
 
-    # Park until the broker or the client sends or closes, or a key or
+    # Park until the broker or a client sends or closes, or a key or
     # pointer record arrives; a running switch or a queue still to flush
     # wakes it a frame later. Where the kernel refuses the wait it sleeps
     # one frame, as a poll loop.
@@ -198,12 +207,13 @@ impl Server
             Some(link) =>
                 let _ = watch.add_endpoint(@link.endpoint)
             None => pass
-        match self.client
-            Some(c) =>
-                let _ = watch.add_endpoint(@c.endpoint)
-            None => pass
+        for id in self.conns.ids()
+            match self.conns.end(id)
+                Some(end) =>
+                    let _ = watch.add_endpoint(@end.endpoint)
+                None => pass
         watch.add_input()
-        let busy: bool = self.switch.running() or self.outbox.len() > 0
+        let busy: bool = self.switch.running() or self.conns.queued()
         let timeout: i64 = if busy then FRAME_PERIOD_MS else IDLE_BACKSTOP_MS
         match watch.wait(duration_ms(timeout))
             Ok(_) => pass
@@ -232,83 +242,85 @@ impl Server
                 BrokerPoll.Empty => return
                 BrokerPoll.Closed(e) =>
                     print("prismd: the broker channel closed (errno {e.code()})\n")
-                    self.drop_client()
+                    for id in self.conns.ids()
+                        self.drop_connection(id)
                     self.running = false
                     return
 
-    # Serve the connection prism-session handed over. prismd serves one
-    # client at a time, so one still held is dropped first.
+    # Serve the connection prism-session handed over, beside the ones held.
     fn attach_connection(self: @&Server, c: @Connection)
-        match self.client
-            Some(old) =>
-                print("prismd: connection {old.connection} replaced by {c.id}\n")
-                self.drop_client()
-            None => pass
-        self.client = Some(ClientEnd {
+        let end: ClientEnd = ClientEnd {
             endpoint: CapHandle.from_packed(c.endpoint),
             connection: c.id,
             owner: c.client,
             fullscreen: c.fullscreen,
             wm: c.wm,
-        })
+        }
+        if not self.conns.add(end)
+            print("prismd: connection {c.id} is already served\n")
+            return
         print("prismd: connection {c.id} for pid {c.client}\n")
 
-    # prism-session withdrew connection `id`: drop it if it is the one held.
+    # prism-session withdrew connection `id`.
     fn revoke_connection(self: @&Server, id: u32)
-        match self.client
-            Some(c) =>
-                if c.connection == id
-                    print("prismd: connection {id} revoked\n")
-                    self.drop_client()
-            None => pass
+        if self.conns.end(id).is_some()
+            print("prismd: connection {id} revoked\n")
+            self.drop_connection(id)
 
-    # Read every message waiting on the client's endpoint. Any failure but
-    # an empty queue (a closed peer is Pipe) means the client is gone.
+    # Read every message waiting on each client's endpoint.
     fn pump(self: @&Server)
-        let endpoint: CapHandle = match self.client
-            Some(c) => c.endpoint
+        for id in self.conns.ids()
+            self.pump_connection(id)
+
+    # Read every message waiting on connection `id`. Any failure but an
+    # empty queue (a closed peer is Pipe) means its client is gone.
+    fn pump_connection(self: @&Server, id: u32)
+        let endpoint: CapHandle = match self.conns.end(id)
+            Some(end) => end.endpoint
             None => return
         var msg: Message = Message.new(MSG_DISPLAY)
         loop
             match recv(@endpoint, @&msg)
-                Ok(got) => self.dispatch(got.sender(), @msg, got.len())
+                Ok(got) => self.dispatch(id, got.sender(), @msg, got.len())
                 Err(e) =>
                     if drained(e)
                         break
-                    print("prismd: the channel failed (errno {e.code()})\n")
-                    self.disconnect()
+                    print("prismd: the channel of connection {id} failed (errno {e.code()})\n")
+                    self.disconnect(id)
                     break
-            if self.client.is_none()
+            if self.conns.end(id).is_none()
                 break
 
-    fn dispatch(self: @&Server, sender: u32, msg: @Message, len: i64)
-        if self.peer != 0 and sender != self.peer
-            print("prismd: second client {sender} refused\n")
-            return
-        match self.client
-            Some(c) =>
-                if c.owner != 0 and sender != c.owner
-                    let owner: u32 = c.owner
-                    print("prismd: client {sender} refused: the connection is pid {owner}'s\n")
-                    return
+    fn dispatch(self: @&Server, conn: u32, sender: u32, msg: @Message, len: i64)
+        let owner: u32 = match self.conns.end(conn)
+            Some(end) => end.owner
             None => return
+        match self.conns.peer(conn)
+            Some(peer) =>
+                if sender != peer
+                    print("prismd: second client {sender} refused\n")
+                    return
+            None => pass
+        if owner != 0 and sender != owner
+            print("prismd: client {sender} refused: the connection is pid {owner}'s\n")
+            return
         match read_client(msg, len)
-            Ok(m) => self.handle(sender, m)
+            Ok(m) => self.handle(conn, sender, m)
             Err(e) =>
                 match e
                     WireError.NotDisplay(t) =>
                         print("prismd: a message of type {t} is not a display frame\n")
                     WireError.Malformed(_) => print("prismd: a malformed display frame\n")
 
-    fn handle(self: @&Server, sender: u32, msg: ClientMessage)
+    fn handle(self: @&Server, conn: u32, sender: u32, msg: ClientMessage)
         match msg
-            ClientMessage.Connect(_) => self.connect(sender)
-            ClientMessage.CreateSurface(c) => self.create_surface(@c)
-            ClientMessage.DestroySurface(id) => self.destroy_surface(id)
-            ClientMessage.Attach(a) => self.attach(@a)
-            ClientMessage.Commit(id) => self.commit(id)
+            ClientMessage.Connect(_) => self.connect(conn, sender)
+            ClientMessage.CreateSurface(c) => self.create_surface(conn, @c)
+            ClientMessage.DestroySurface(id) => self.destroy_surface(conn, id)
+            ClientMessage.Attach(a) => self.attach(conn, @a)
+            ClientMessage.Commit(id) => self.commit(conn, id)
             ClientMessage.SwitchTo(s) => self.switch_to(@s)
-            ClientMessage.SetDesktop(d) => self.set_desktop(@d)
+            ClientMessage.SetDesktop(d) => self.set_desktop(conn, @d)
             ClientMessage.AckConfigure(_) => pass
             ClientMessage.SetTitle(_) => pass
             ClientMessage.SetAppId(_) => pass
@@ -316,33 +328,37 @@ impl Server
             ClientMessage.LaunchReply(_) => pass
             ClientMessage.SetSizeHint(_) => pass
 
-    fn connect(self: @&Server, sender: u32)
-        self.peer = sender
+    fn connect(self: @&Server, conn: u32, sender: u32)
+        if not self.conns.set_peer(conn, sender)
+            return
         print("prismd: client connected (pid {sender})\n")
-        self.send(ServerMessage.Welcome(Welcome { client_id: sender, seat: SEAT }))
+        self.send(conn, ServerMessage.Welcome(Welcome { client_id: sender, seat: SEAT }))
 
-    # The index of the held surface the client calls `id`, or None.
-    fn find(self: @Server, id: u32) -> Option<i64>
+    # The index of the held surface connection `conn` calls `id`, or None.
+    fn find(self: @Server, conn: u32, id: u32) -> Option<i64>
         for i in 0..self.held.len()
-            if self.held.get(i).id == id
+            let held: HeldSurface = self.held.get(i)
+            if held.conn == conn and held.id == id
                 return Some(i)
         None
 
     # Make a shared buffer for the client's surface, grant it, and tell the
     # client the buffer's handle and layout, then the surface's size. A
     # fullscreen surface takes the whole screen whatever size it asked for.
-    fn create_surface(self: @&Server, c: @CreateSurface)
-        if self.peer == 0
-            print("prismd: a surface before Connect\n")
-            return
-        match self.find(c.surface)
+    fn create_surface(self: @&Server, conn: u32, c: @CreateSurface)
+        let peer: u32 = match self.conns.peer(conn)
+            Some(pid) => pid
+            None =>
+                print("prismd: a surface before Connect\n")
+                return
+        match self.find(conn, c.surface)
             Some(_) =>
                 print("prismd: surface {c.surface} already exists\n")
                 return
             None => pass
         let parent: Option<HeldSurface> = match c.modal_over
             Some(id) =>
-                match self.find(id)
+                match self.find(conn, id)
                     Some(i) => Some(self.held.get(i))
                     None =>
                         print("prismd: surface {c.surface} is modal over unknown surface {id}\n")
@@ -350,7 +366,7 @@ impl Server
             None => None
         let fullscreen: bool = match c.role
             Role.Fullscreen => true
-            Role.Layer => self.client_fullscreen()
+            Role.Layer => self.conn_fullscreen(conn)
             _ => false
         let asked_w: i64 = if fullscreen then self.gop.width() else c.width as i64
         let asked_h: i64 = if fullscreen then self.gop.height() else c.height as i64
@@ -396,22 +412,23 @@ impl Server
                     Err(_) => print("prismd: surface {c.surface} cannot be modal over {p.id}\n")
             None => pass
         let _ = self.scene.set_focus(node)
-        let granted: i64 = match shm.grant_to(self.peer as i32, SHM_RIGHT_READ | SHM_RIGHT_WRITE)
+        let granted: i64 = match shm.grant_to(peer as i32, SHM_RIGHT_READ | SHM_RIGHT_WRITE)
             Ok(h) => h
             Err(e) =>
                 print("prismd: cannot grant the surface buffer (errno {e.code()})\n")
                 let _ = self.scene.remove_surface(node)
                 let _ = shm.revoke()
+                self.refocus()
                 return
         let buffer: u32 = self.next_buffer
         self.next_buffer += 1
         let object_bytes: i64 = shm.size()
         self.held.push(HeldSurface {
-            id: c.surface, node: node, x: x, y: y, width: width, height: height,
+            conn: conn, id: c.surface, node: node, x: x, y: y, width: width, height: height,
             buffer: buffer, shm: shm, attached: None, modal_over: c.modal_over,
         })
         print("prismd: surface {c.surface} {width}x{height} role {role} stride {stride}\n")
-        self.send(ServerMessage.CreateBuffer(CreateBuffer {
+        self.send(conn, ServerMessage.CreateBuffer(CreateBuffer {
             buffer: buffer,
             width: width as u32,
             height: height as u32,
@@ -421,7 +438,7 @@ impl Server
         }))
         let serial: u32 = self.next_serial
         self.next_serial += 1
-        self.send(ServerMessage.Configure(Configure {
+        self.send(conn, ServerMessage.Configure(Configure {
             surface: c.surface,
             width: width as u32,
             height: height as u32,
@@ -431,29 +448,43 @@ impl Server
 
     # Take a surface off the screen and give its buffer back. The modals
     # over it close first, and the client is told each one is gone.
-    fn destroy_surface(self: @&Server, id: u32)
+    fn destroy_surface(self: @&Server, conn: u32, id: u32)
         while true
-            match self.first_modal_over(id)
+            match self.first_modal_over(conn, id)
                 Some(modal) =>
-                    self.send(ServerMessage.Close(modal))
-                    self.destroy_surface(modal)
+                    self.send(conn, ServerMessage.Close(modal))
+                    self.destroy_surface(conn, modal)
                 None => break
-        match self.find(id)
+        match self.find(conn, id)
             Some(i) =>
-                var held: HeldSurface = self.held.remove(i)
-                let _ = self.scene.remove_surface(held.node)
-                self.focus.forget(held.node)
-                let _ = held.shm.revoke()
-                self.staged.forget(id)
-                self.redraw = true
+                self.release_held(i)
+                self.refocus()
             None => print("prismd: destroy for unknown surface {id}\n")
 
-    fn first_modal_over(self: @Server, parent: u32) -> Option<u32>
+    # Take held surface `i` out of the scene and give its buffer back.
+    fn release_held(self: @&Server, i: i64)
+        var held: HeldSurface = self.held.remove(i)
+        let _ = self.scene.remove_surface(held.node)
+        self.focus.forget(held.node)
+        let _ = held.shm.revoke()
+        self.staged.forget(held.buffer)
+        self.redraw = true
+
+    # With the focused surface gone, keys go to the topmost one left: the
+    # terminal under a fullscreen game that quit.
+    fn refocus(self: @&Server)
+        if self.scene.focus().is_none()
+            let _ = self.scene.focus_topmost()
+
+    fn first_modal_over(self: @Server, conn: u32, parent: u32) -> Option<u32>
         for i in 0..self.held.len()
-            match self.held.get(i).modal_over
+            let held: HeldSurface = self.held.get(i)
+            if held.conn != conn
+                continue
+            match held.modal_over
                 Some(p) =>
                     if p == parent
-                        return Some(self.held.get(i).id)
+                        return Some(held.id)
                 None => pass
         None
 
@@ -469,13 +500,13 @@ impl Server
                 print("prismd: refused SwitchTo desktop {wire.desktop} transition {kind}\n")
 
     # Put a surface on a desktop.
-    fn set_desktop(self: @&Server, wire: @SurfaceDesktop)
+    fn set_desktop(self: @&Server, conn: u32, wire: @SurfaceDesktop)
         let message: SetDesktop = match SetDesktop.from_wire(wire)
             Some(m) => m
             None =>
                 print("prismd: refused SetDesktop desktop {wire.desktop}\n")
                 return
-        match self.find(message.surface())
+        match self.find(conn, message.surface())
             Some(i) =>
                 if self.scene.set_desktop(self.held.get(i).node, message.desktop())
                     self.redraw = true
@@ -483,22 +514,22 @@ impl Server
 
     # Remember the serial the next Commit's FrameCallback echoes and the
     # areas it changed, replacing an earlier Attach's.
-    fn attach(self: @&Server, a: @Attach)
-        match self.find(a.surface)
+    fn attach(self: @&Server, conn: u32, a: @Attach)
+        match self.find(conn, a.surface)
             Some(i) =>
                 let held: *HeldSurface = self.held.get_ptr(i)
                 if a.buffer != held.buffer
                     print("prismd: surface {a.surface} attached buffer {a.buffer}, not its own\n")
                     return
                 held.attached = Some(a.serial)
-                self.staged.stage(a.surface, a.damage[0..a.damage.len()])
+                self.staged.stage(held.buffer, a.damage[0..a.damage.len()])
             None => print("prismd: attach for unknown surface {a.surface}\n")
 
     # The client drew a new frame into its buffer: repaint what its Attach
     # said changed (all of it when it named nothing) and answer with that
     # frame.
-    fn commit(self: @&Server, id: u32)
-        let i: i64 = match self.find(id)
+    fn commit(self: @&Server, conn: u32, id: u32)
+        let i: i64 = match self.find(conn, id)
             Some(i) => i
             None =>
                 print("prismd: commit for unknown surface {id}\n")
@@ -510,48 +541,45 @@ impl Server
                 print("prismd: commit with nothing attached on surface {id}\n")
                 return
         held.attached = None
-        let areas: Vec<Rect> = self.staged.take(id)
+        let areas: Vec<Rect> = self.staged.take(held.buffer)
         if self.scene.damage_surface_areas(held.node, areas[0..areas.len()])
-            self.pending.push(FrameCallback { surface: id, serial: serial })
+            let done: FrameCallback = FrameCallback { surface: id, serial: serial }
+            self.pending.push(Committed { conn: conn, done: done })
 
-    # True when the client's connection lets a layer surface cover the
-    # output (the greeter's).
-    fn client_fullscreen(self: @Server) -> bool
-        match self.client
-            Some(c) => c.fullscreen
+    # True when connection `conn` lets a layer surface cover the output (the
+    # greeter's).
+    fn conn_fullscreen(self: @Server, conn: u32) -> bool
+        match self.conns.end(conn)
+            Some(end) => end.fullscreen
             None => false
 
-    # True when the client holds the WM authority prism-session granted.
-    fn client_is_wm(self: @Server) -> bool
-        match self.client
-            Some(c) => c.wm
-            None => false
-
-    # The client is gone. A direct client was the whole session, so the
-    # server stops; under a broker it waits for the next connection.
-    fn disconnect(self: @&Server)
-        self.drop_client()
+    # A client is gone. A direct client was the whole session, so the
+    # server stops; under a broker it serves the others and waits for more.
+    fn disconnect(self: @&Server, conn: u32)
+        self.drop_connection(conn)
         print("prismd: client disconnected\n")
         if self.broker.is_none()
             self.running = false
 
-    # Forget the client: its surfaces leave the scene and give their buffers
-    # back, what was queued for it is dropped, and its endpoint is closed.
-    fn drop_client(self: @&Server)
-        while self.held.len() > 0
-            var held: HeldSurface = self.held.pop()
-            let _ = self.scene.remove_surface(held.node)
-            self.focus.forget(held.node)
-            let _ = held.shm.revoke()
-        self.pending.clear()
-        self.staged.clear()
-        self.outbox = Outbox.new()
-        self.peer = 0
-        match self.client
-            Some(c) =>
-                let _ = c.endpoint.revoke()
+    # Forget connection `conn`: its surfaces leave the scene and give their
+    # buffers back, what was queued for it is dropped, its endpoint is
+    # closed, and keys go to the topmost surface left.
+    fn drop_connection(self: @&Server, conn: u32)
+        var i: i64 = self.held.len()
+        while i > 0
+            i -= 1
+            if self.held.get(i).conn == conn
+                self.release_held(i)
+        var p: i64 = self.pending.len()
+        while p > 0
+            p -= 1
+            if self.pending.get(p).conn == conn
+                self.pending.remove_at(p)
+        match self.conns.remove(conn)
+            Some(end) =>
+                let _ = end.endpoint.revoke()
             None => pass
-        self.client = None
+        self.refocus()
         self.redraw = true
 
     # Read every key and pointer record the device has.
@@ -609,22 +637,31 @@ impl Server
                     let _focused: bool = self.scene.set_focus(node)
                 None => pass
 
-    # Tell the client its surface on `node` lost the pointer.
+    # Tell the owner of the surface on `node` that it lost the pointer.
     fn send_leave(self: @&Server, node: u64)
         match self.held_on(node)
-            Some(i) => self.send(ServerMessage.SurfaceLeave(self.held.get(i).id))
+            Some(i) =>
+                let held: HeldSurface = self.held.get(i)
+                self.send(held.conn, ServerMessage.SurfaceLeave(held.id))
             None => pass
 
-    # Tell the client its surface on `node` has the pointer; a client with
-    # the WM authority hears of it as an enter too.
+    # Tell the owner of the surface on `node` that it has the pointer; each
+    # client with the WM authority hears of it as an enter too.
     fn send_enter(self: @&Server, node: u64)
-        let surface: u32 = match self.held_on(node)
-            Some(i) => self.held.get(i).id
+        let held: HeldSurface = match self.held_on(node)
+            Some(i) => self.held.get(i)
             None => return
-        self.send(ServerMessage.SurfaceEnter(surface))
-        if self.client_is_wm()
-            let entered: PointerEntered = PointerEntered { client: self.peer, surface: surface }
-            self.send(ServerMessage.PointerEntered(entered))
+        self.send(held.conn, ServerMessage.SurfaceEnter(held.id))
+        let client: u32 = match self.conns.peer(held.conn)
+            Some(pid) => pid
+            None => return
+        let entered: PointerEntered = PointerEntered { client: client, surface: held.id }
+        for id in self.conns.ids()
+            match self.conns.end(id)
+                Some(end) =>
+                    if end.wm
+                        self.send(id, ServerMessage.PointerEntered(entered))
+                None => pass
 
     # The sample, in the coordinates of the surface on `node`: negative or
     # past its edge while a grab holds it with the pointer outside.
@@ -632,9 +669,10 @@ impl Server
         let i: i64 = match self.held_on(node)
             Some(found) => found
             None => return
-        let x: i64 = self.pointer_x - self.held.get(i).x
-        let y: i64 = self.pointer_y - self.held.get(i).y
-        self.send(ServerMessage.Pointer(Pointer {
+        let held: HeldSurface = self.held.get(i)
+        let x: i64 = self.pointer_x - held.x
+        let y: i64 = self.pointer_y - held.y
+        self.send(held.conn, ServerMessage.Pointer(Pointer {
             x: x as i32,
             y: y as i32,
             buttons: self.buttons,
@@ -648,13 +686,17 @@ impl Server
                 return Some(i)
         None
 
-    # Track the modifiers, then send the key with the mask held after it.
+    # Track the modifiers, then send the key, with the mask held after it,
+    # to the client whose surface has the focus.
     fn send_key(self: @&Server, event: InputEvent)
         let pressed: bool = event.value != KEY_RELEASE
         self.mods.apply(event.code as u32, pressed)
-        match self.scene.focus()
-            Some(_) =>
-                self.send(ServerMessage.Key(Key {
+        let node: u64 = match self.scene.focus()
+            Some(n) => n
+            None => return
+        match self.held_on(node)
+            Some(i) =>
+                self.send(self.held.get(i).conn, ServerMessage.Key(Key {
                     code: event.code as u32,
                     mods: self.mods.mask(),
                     pressed: pressed,
@@ -680,10 +722,11 @@ impl Server
         print("prismd: frame {self.frame} composite {micros}us regions {regions}\n")
         self.sample()
         while self.pending.len() > 0
-            let done: FrameCallback = self.pending.remove(0)
-            self.send(ServerMessage.FrameCallback(done))
-            match self.find(done.surface)
-                Some(i) => self.send(ServerMessage.BufferRelease(self.held.get(i).buffer))
+            let committed: Committed = self.pending.remove(0)
+            let conn: u32 = committed.conn
+            self.send(conn, ServerMessage.FrameCallback(committed.done))
+            match self.find(conn, committed.done.surface)
+                Some(i) => self.send(conn, ServerMessage.BufferRelease(self.held.get(i).buffer))
                 None => pass
 
     # Paint. A queue that answers the Venus capset uploads the damage and
@@ -704,20 +747,15 @@ impl Server
         let b: u32 = px & 0xFF
         print("prismd: sample at {slot.x},{slot.y} rgb {r} {g} {b}\n")
 
-    # Queue `message` for the client; the tick's flush sends it.
-    fn send(self: @&Server, message: ServerMessage)
-        let _ = self.outbox.push(message)
+    # Queue `message` for connection `conn`; the tick's flush sends it.
+    fn send(self: @&Server, conn: u32, message: ServerMessage)
+        let _ = self.conns.queue(conn, message)
 
-    # Send what the client's queue has room for. A full queue keeps the
-    # rest for the next tick; a closed one means the client is gone.
+    # Send what each client's queue has room for. A full queue keeps the
+    # rest for the next tick; a closed one means that client is gone.
     fn send_queued(self: @&Server)
-        var client: ClientEnd = match self.client
-            Some(c) => c
-            None => return
-        match flush(@&self.outbox, @&client)
-            Flush.Drained => pass
-            Flush.Pending => pass
-            Flush.Gone => self.disconnect()
+        for id in self.conns.flush_all()
+            self.disconnect(id)
 
 # True when `e` is the empty-queue answer a poll always sees.
 fn drained(e: Errno) -> bool

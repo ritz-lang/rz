@@ -17,7 +17,7 @@ import term.cell {
     ATTR_BOLD, ATTR_REVERSE, ATTR_UNDERLINE, Cell, ColorSpec, color_palette, color_rgb,
 }
 import term.grid { HISTORY_CAP }
-import term.parser { Parser, REPLACEMENT, parser_new }
+import term.parser { OSC_MAX, Parser, REPLACEMENT, parser_new }
 import term.screen { Cells, PaintPlan, RowRange }
 
 fn feed(c: @&Cells, text: StrView)
@@ -357,6 +357,142 @@ fn test_unknown_and_malformed_sequences_are_swallowed() -> i32
     assert c.shows_line(""), "an unfinished CSI prints nothing"
     feed(@&c, "\eZok")
     assert c.shows_line("ok"), "the sequence's own bytes are not text"
+    0
+
+# ============================================================================
+# Session-control requests (OSC 5466)
+# ============================================================================
+
+# The secret the tests' terminal accepts requests under.
+const TOKEN: StrView = "5ec7e7"
+
+# A grid that accepts session-control requests carrying TOKEN.
+fn listening(cols: i64, rows: i64) -> Cells
+    var c: Cells = Cells.new(cols, rows)
+    c.accept_requests(TOKEN)
+    c
+
+# The next pending session-control request, or "" when none is pending.
+fn next_request(c: @&Cells) -> String
+    match c.take_request()
+        Some(request) => request
+        None => string_new()
+
+[[test]]
+fn test_osc_5466_ended_by_bel_is_a_request() -> i32
+    var c: Cells = listening(20, 2)
+    feed(@&c, "\e]5466;5ec7e7;launch doom\x07")
+    assert next_request(@&c).eq("launch doom"), "the request text, verbatim"
+    assert c.take_request().is_none(), "a request is taken once"
+    assert c.shows_line(""), "nothing of it is drawn"
+    0
+
+[[test]]
+fn test_osc_5466_ended_by_st_is_a_request() -> i32
+    var c: Cells = listening(20, 2)
+    feed(@&c, "\e]5466;5ec7e7;open /home/a.txt\e\\ok")
+    assert next_request(@&c).eq("open /home/a.txt"), "ST ends the request"
+    assert c.shows_line("ok"), "the text after it is drawn, the request is not"
+    0
+
+[[test]]
+fn test_osc_5466_split_across_writes_is_one_request() -> i32
+    var c: Cells = listening(20, 2)
+    c.write("\e]54")
+    assert c.take_request().is_none(), "no request before the terminator"
+    c.write("66;5ec")
+    c.write("7e7;launch d")
+    c.write("oom\e")
+    c.write("\\")
+    assert next_request(@&c).eq("launch doom"), "the halves join"
+    assert c.shows_line(""), "nothing of it is drawn"
+    0
+
+[[test]]
+fn test_requests_are_taken_in_the_order_they_arrived() -> i32
+    var c: Cells = listening(20, 2)
+    feed(@&c, "\e]5466;5ec7e7;launch a\x07\e]5466;5ec7e7;launch b\x07")
+    assert next_request(@&c).eq("launch a"), "the first"
+    assert next_request(@&c).eq("launch b"), "then the second"
+    assert c.take_request().is_none(), "then none"
+    0
+
+[[test]]
+fn test_requests_past_the_pending_limit_are_dropped() -> i32
+    var c: Cells = listening(20, 2)
+    for _i in 0..17
+        feed(@&c, "\e]5466;5ec7e7;launch a\x07")
+    var taken: i64 = 0
+    loop
+        match c.take_request()
+            Some(_) =>
+                taken += 1
+            None => break
+    assert taken == 16, "sixteen wait; the seventeenth is dropped"
+    0
+
+[[test]]
+fn test_an_over_long_osc_5466_is_dropped_whole() -> i32
+    var c: Cells = listening(20, 2)
+    c.write("\e]5466;5ec7e7;launch ")
+    for _i in 0..OSC_MAX
+        c.write_byte('x')
+    c.write("\x07ok")
+    assert c.take_request().is_none(), "an over-long request is dropped, not cut short"
+    assert c.shows_line("ok"), "the stream goes on after it"
+    feed(@&c, "\e]5466;5ec7e7;launch doom\x07")
+    assert next_request(@&c).eq("launch doom"), "the next request is whole"
+    0
+
+[[test]]
+fn test_other_oscs_are_not_requests() -> i32
+    var c: Cells = listening(20, 2)
+    feed(@&c, "\e]0;5ec7e7;launch doom\x07")
+    feed(@&c, "\e]54661;5ec7e7;launch doom\x07")
+    feed(@&c, "\e]5466\x07")
+    feed(@&c, "\e]5466;5ec7e7;\x07")
+    feed(@&c, "\eP5466;5ec7e7;launch doom\e\\")
+    assert c.take_request().is_none(), "a title, another number, no request, a DCS"
+    assert c.shows_line(""), "and none of them is drawn"
+    0
+
+[[test]]
+fn test_an_osc_5466_holding_a_control_byte_is_dropped() -> i32
+    var c: Cells = listening(20, 2)
+    feed(@&c, "\e]5466;5ec7e7;launch\ndoom\x07")
+    feed(@&c, "\e]5466;5ec7e7;launch\e[doom\x07")
+    assert c.take_request().is_none(), "a control byte or a stray ESC spoils the request"
+    0
+
+[[test]]
+fn test_a_grid_given_no_token_accepts_no_request() -> i32
+    var c: Cells = Cells.new(20, 2)
+    feed(@&c, "\e]5466;5ec7e7;launch doom\x07")
+    feed(@&c, "\e]5466;;launch doom\x07")
+    feed(@&c, "\e]5466;launch doom\x07")
+    assert c.take_request().is_none(), "no token set, no request is kept"
+    0
+
+[[test]]
+fn test_an_empty_token_accepts_no_request() -> i32
+    var c: Cells = Cells.new(20, 2)
+    c.accept_requests("")
+    feed(@&c, "\e]5466;;launch doom\x07")
+    assert c.take_request().is_none(), "an empty token is no secret"
+    0
+
+[[test]]
+fn test_a_request_without_the_right_token_is_dropped() -> i32
+    var c: Cells = listening(20, 2)
+    feed(@&c, "\e]5466;launch doom\x07")
+    feed(@&c, "\e]5466;;launch doom\x07")
+    feed(@&c, "\e]5466;5ec7e8;launch doom\x07")
+    feed(@&c, "\e]5466;5ec7e;launch doom\x07")
+    feed(@&c, "\e]5466;5ec7e70;launch doom\x07")
+    feed(@&c, "\e]5466;5ec7e7 launch doom\x07")
+    assert c.take_request().is_none(), "missing, empty, wrong, prefix, extension, no separator"
+    feed(@&c, "\e]5466;5ec7e7;launch doom\x07")
+    assert next_request(@&c).eq("launch doom"), "the right token still works"
     0
 
 # ============================================================================

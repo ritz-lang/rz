@@ -5,10 +5,12 @@
 # turns the display's Key events into the bytes a terminal expects or a
 # move of its scrollback, resizes the grid and the pty when Configure
 # arrives, and rasterises the rows the grid says changed into the buffer
-# prismd grants. The display trait is the only wire-facing part
-# (term/display.ritz), so this loop runs against a mock in tests and against
-# the client library in the process. The display is a type parameter; Ritz
-# has no generic methods, so these steps are free functions.
+# prismd grants. It relays the session-control requests the program prints
+# to the session. The display and the control channel are the only
+# wire-facing parts (term/display.ritz, term/control.ritz), so this loop runs
+# against mocks in tests and against the client library in the process.
+# Each port is a type parameter; Ritz has no generic methods, so these steps
+# are free functions.
 
 import ritzlib.keyflags { KeyTransition }
 import ritzlib.option { Option }
@@ -19,6 +21,7 @@ import ritzlib.time { sleep_ms }
 
 import input.key_event { KeyBytes, encode_key }
 import input.keyboard { ScrollKey, scroll_key }
+import term.control { ControlPort, RelayError }
 import term.display {
     Buffer, DisplayPort, DisplayEvent, KeyInput,
 }
@@ -48,6 +51,7 @@ pub struct TermApp
     renderer: Renderer
     painted: Option<u32>    # the buffer the last frame went into; None before the first
     running: bool
+    told_no_channel: bool   # a request found no control channel and was logged
 
 impl TermApp
     # A terminal for `terminal`, its grid `cols` by `rows`, painted with
@@ -59,6 +63,7 @@ impl TermApp
             renderer: Renderer.new(face, Theme.translucent()),
             painted: None,
             running: true,
+            told_no_channel: false,
         }
 
     # The shell on the pty.
@@ -68,6 +73,11 @@ impl TermApp
     # The visible grid.
     pub fn cells(self: @&TermApp) -> @Cells
         @self.cells
+
+    # Relay the session-control requests that quote `token` from now on
+    # (Cells.accept_requests); until then none is kept.
+    pub fn accept_requests(self: @&TermApp, token: StrView)
+        self.cells.accept_requests(token)
 
     # Whether the loop should keep going.
     pub fn running(self: @TermApp) -> bool
@@ -155,6 +165,33 @@ impl TermApp
         let bytes: Span<u8> = Span<u8> { ptr: @typed.bytes[0], len: typed.len }
         self.terminal.write(bytes)
 
+    # Log a request `control` refused. That there is no channel at all is
+    # said once, not once per request.
+    fn report_unsent(self: @&TermApp, request: StrView, e: RelayError)
+        match e
+            RelayError.NoChannel =>
+                if self.told_no_channel
+                    return
+                self.told_no_channel = true
+            _ => pass
+        eprint("prismterm: cannot relay {request}: {e.describe()}\n")
+
+# Send each session-control request the program printed since the last call
+# to `control`, oldest first, and log what became of it. The number sent.
+pub fn relay<C: ControlPort>(app: @&TermApp, control: @&C) -> i64
+    var sent: i64 = 0
+    loop
+        let request: String = match app.cells.take_request()
+            Some(r) => r
+            None => break
+        let text: StrView = request.as_view()
+        match control.send(text)
+            Ok(_) =>
+                print("prismterm: relayed {text}\n")
+                sent += 1
+            Err(e) => app.report_unsent(text, e)
+    sent
+
 # What happened to the key: a release, the device's repeat, or a press.
 fn key_action(key: @KeyInput) -> KeyTransition
     if not key.pressed
@@ -233,14 +270,17 @@ pub fn step<D: DisplayPort>(app: @&TermApp, display: @&D) -> bool
         changed = true
     changed
 
-# Run the terminal until Close or the shell exits, then release the pty.
-# The caller has already created the surface at `size`.
-pub fn run<D: DisplayPort>(app: @&TermApp, display: @&D)
+# Run the terminal until Close or the shell exits, relaying the program's
+# session-control requests to `control`, then release the pty. The caller
+# has already created the surface at `size`.
+pub fn run<D: DisplayPort, C: ControlPort>(app: @&TermApp, display: @&D, control: @&C)
     display.set_title("prismterm")
     let size: Size = display.size()
     app.configure(size.width, size.height, 1)
     while app.running
-        let changed: bool = step(app, display)
+        var changed: bool = step(app, display)
+        if relay(app, control) > 0
+            changed = true
         if not changed
             sleep_ms(IDLE_MS)
     # A shell still running when the server closed the surface would make

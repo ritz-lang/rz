@@ -4,6 +4,9 @@
 # owns the screen, routes this surface's keys and tells it its size. `-e
 # CMD` runs one command instead of an interactive shell, the way a
 # terminal's `-e` does, so a TUI can be the first thing on the surface.
+# A session process also gets a session-control channel. Its shell then
+# gets a fresh token in its environment, and the requests a program prints
+# quoting it (OSC 5466) are relayed there (term/control.ritz).
 
 import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.option { Option }
@@ -13,6 +16,7 @@ import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
 import term.app { TermApp, run }
+import term.control { ControlChannel, TokenEnv, make_token }
 import term.display_link { DisplayLink }
 import term.endpoint { EndpointChannel, GrantedMemory, open_display }
 import term.font { MONO_FONT_PATH, Face, MonoFont }
@@ -59,15 +63,38 @@ fn parse_args(args: Span<StrView>) -> Result<Command, ArgError>
         i += 1
     Ok(Command.Run(Options { shell: shell, line: line }))
 
-# `options` on a new pty sized to the grid the surface holds.
-fn start(options: Options, cols: i64, rows: i64) -> Result<Terminal, TerminalError>
+# `options` on a new pty sized to the grid the surface holds, given `token`
+# in its environment when there is one.
+fn start(
+    options: Options, cols: i64, rows: i64, token: Option<StrView>
+) -> Result<Terminal, TerminalError>
+    match token
+        Some(t) =>
+            let env: TokenEnv = TokenEnv.with_token(t)
+            start_with(options, cols, rows, Some(env.entries()))
+        None => start_with(options, cols, rows, None)
+
+fn start_with(
+    options: Options, cols: i64, rows: i64, env: Option<Span<StrView>>
+) -> Result<Terminal, TerminalError>
     match options.line
         Some(line) =>
             let argv: [3]StrView = [options.shell, "-c", line]
-            spawn(options.shell, @argv, cols, rows)
+            spawn(options.shell, @argv, cols, rows, env)
         None =>
             let argv: [1]StrView = [options.shell]
-            spawn(options.shell, @argv, cols, rows)
+            spawn(options.shell, @argv, cols, rows, env)
+
+# The secret the shell's requests must quote: none without a channel to
+# relay them on, or when the kernel has no random bytes to make one.
+fn control_token(control: @ControlChannel) -> Option<String>
+    if not control.is_connected()
+        return None
+    match make_token()
+        Ok(token) => Some(token)
+        Err(e) =>
+            eprint("prismterm: no session-control token, requests are refused: {e.message()}\n")
+            None
 
 fn show_usage()
     print("Usage: prismterm [-e CMD] [--shell PATH]\n")
@@ -91,6 +118,7 @@ fn run_terminal(options: Options) -> i32
         Err(e) =>
             eprint("{e.message()}\n")
             return 1
+    var control: ControlChannel = ControlChannel.granted(@stdin)
     var font: MonoFont = match MonoFont.load(MONO_FONT_PATH)
         Ok(f) => f
         Err(e) =>
@@ -103,13 +131,20 @@ fn run_terminal(options: Options) -> i32
     let face: Face = font.face_for(width)
     let cols: i64 = at_least_one(width / face.cell_w())
     let rows: i64 = at_least_one(size.height as i64 / face.cell_h())
-    let terminal: Terminal = match start(options, cols, rows)
+    let token: Option<String> = control_token(@control)
+    let quoted: Option<StrView> = match @token
+        Some(t) => Some(t.as_view())
+        None => None
+    let terminal: Terminal = match start(options, cols, rows, quoted)
         Ok(t) => t
         Err(e) =>
             eprint("{e.describe().as_view()}\n")
             return 1
     var app: TermApp = TermApp.new(terminal, cols, rows, face)
-    run(@&app, @&display)
+    match quoted
+        Some(t) => app.accept_requests(t)
+        None => pass
+    run(@&app, @&display, @&control)
     0
 
 pub fn main(args: Span<StrView>) -> i32

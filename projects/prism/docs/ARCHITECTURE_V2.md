@@ -147,9 +147,11 @@ neither end:
    on the broker channel, grants the other end to the child, and sends the
    child its handle down the child's stdin pipe. The greeter's auth channel
    follows on the same pipe. `Revoke { connection }` withdraws one.
-4. `prismd` serves one connection at a time and outlives every client: a
-   client that leaves takes its surfaces with it, and `prismd` waits for
-   the next `Connect`. It stops only when the broker channel closes.
+4. `prismd` serves every connection it is handed, side by side, and
+   outlives every client: each surface belongs to the connection that made
+   it, keys go to the client of the focused surface, and a client that
+   leaves takes its surfaces with it, the focus passing to the topmost
+   surface left. It stops only when the broker channel closes.
 5. `init` supervises the pair. If either binary, a grant or a start-up
    window is missing, or either process exits, `init` stops the other and
    runs the v1 single-process `/bin/prism_session` instead.

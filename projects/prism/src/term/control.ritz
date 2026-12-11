@@ -1,0 +1,147 @@
+# term/control: prismterm's end of the session-control channel.
+#
+# A program in the pane asks the session for something (`launch doom`) by
+# printing OSC 5466 (term/screen.ritz); prismterm relays the request's text,
+# unparsed, as one MSG_CONTROL message (protocol/control.ritz). The session
+# grants the channel to the processes it starts and sends its handle down
+# stdin after the display handle; a prismterm started any other way has
+# none, and its requests have nowhere to go. Off Harland a send reports
+# the channel closed.
+#
+# Any bytes that reach the pty can print the OSC (a `cat` of a hostile
+# file, a remote host's output), so a request carries a per-terminal
+# secret: prismterm makes a token, hands it to its shell in
+# CONTROL_TOKEN_VAR, and accepts only the requests that quote it.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hex { hex_encode }
+import ritzlib.ipc { Message, send }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_iter }
+import ritzlib.random { random_fill }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import prismd.handles { read_granted }
+import protocol.control { MSG_CONTROL, put_control }
+
+# The variable that carries the token to the shell and what it runs.
+pub const CONTROL_TOKEN_VAR: StrView = "PRISM_CONTROL_TOKEN"
+# Random bytes in a token; it is twice as many hex digits.
+const TOKEN_BYTES: i64 = 16
+
+# A fresh token: TOKEN_BYTES from the OS's CSPRNG as lower-case hex. Err
+# when the kernel has no random bytes to give.
+pub fn make_token() -> Result<String, Errno>
+    var bytes: [TOKEN_BYTES]u8 = [0; TOKEN_BYTES]
+    let raw: [u8] = @&bytes
+    random_fill(raw)?
+    Ok(hex_encode(raw))
+
+# A child's environment: the entries it inherits, with CONTROL_TOKEN_VAR set
+# to the token in place of any value it had.
+pub struct TokenEnv
+    lines: Vec<String>
+    views: Vec<StrView>     # one per line, viewing its heap text, which a move keeps
+
+impl TokenEnv
+    # This process's environment carrying `token`.
+    pub fn with_token(token: StrView) -> TokenEnv
+        TokenEnv.from(env_iter(), token)
+
+    # `parent` ("KEY=VALUE" entries) carrying `token`.
+    pub fn from(parent: Span<StrView>, token: StrView) -> TokenEnv
+        var lines: Vec<String> = vec_new<String>()
+        for i in 0..parent.len
+            if not is_token_entry(parent[i])
+                lines.push(string_from(parent[i]))
+        var line: String = string_from(CONTROL_TOKEN_VAR)
+        line.push('=')
+        line.push_str(token)
+        lines.push(line)
+        var views: Vec<StrView> = vec_new<StrView>()
+        for i in 0..lines.len()
+            views.push(lines[i].as_view())
+        TokenEnv { lines: lines, views: views }
+
+    # The entries, for Command.environment; valid while this lives.
+    pub fn entries(self: @TokenEnv) -> Span<StrView>
+        span_from_vec(@self.views)
+
+# Whether `entry` sets CONTROL_TOKEN_VAR.
+fn is_token_entry(entry: StrView) -> bool
+    entry.take(entry.find_byte('=')).eq(CONTROL_TOKEN_VAR)
+
+# Why a request did not reach the session.
+pub enum RelayError
+    NoChannel       # this prismterm was not given a control channel
+    TooLong         # more than one message holds
+    Full            # the session's queue is full
+    Closed          # the session is gone
+
+impl RelayError
+    # One line for the console.
+    pub fn describe(self: RelayError) -> StrView
+        match self
+            NoChannel => "no session-control channel"
+            TooLong => "the request is too long for a control message"
+            Full => "the session's queue is full"
+            Closed => "the session-control channel is closed"
+
+# Where a session-control request goes. The process's is ControlChannel; a
+# test's records what it was given.
+pub trait ControlPort
+    fn send(self: @&Self, request: StrView) -> Result<(), RelayError>
+
+# The session-control channel, when prismterm was granted one.
+pub struct ControlChannel
+    endpoint: Option<CapHandle>
+
+impl ControlChannel
+    # The channel on `endpoint`.
+    pub fn new(endpoint: CapHandle) -> ControlChannel
+        ControlChannel { endpoint: Some(endpoint) }
+
+    # No channel: every send is Err(NoChannel).
+    pub fn none() -> ControlChannel
+        ControlChannel { endpoint: None }
+
+    # The channel whose handle the session sends on `from` after the display
+    # handle; none when `from` is a terminal or closes without sending one.
+    pub fn granted(from: @Fd) -> ControlChannel
+        match read_granted(from)
+            Ok(endpoint) => ControlChannel.new(endpoint)
+            Err(_) => ControlChannel.none()
+
+    # Whether a send has somewhere to go.
+    pub fn is_connected(self: @ControlChannel) -> bool
+        self.endpoint.is_some()
+
+    # The endpoint sends go to; None for no channel.
+    pub fn endpoint(self: @ControlChannel) -> Option<CapHandle>
+        self.endpoint
+
+impl ControlPort for ControlChannel
+    fn send(self: @&ControlChannel, request: StrView) -> Result<(), RelayError>
+        let endpoint: CapHandle = match self.endpoint
+            Some(h) => h
+            None => return Err(RelayError.NoChannel)
+        var out: Message = Message.new(MSG_CONTROL)
+        match put_control(@&out, request)
+            Ok(_) => pass
+            Err(_) => return Err(RelayError.TooLong)
+        match send(@endpoint, @out)
+            Ok(_) => Ok(())
+            Err(e) => Err(send_error(e))
+
+# A send failure as a RelayError: a full queue may drain, anything else
+# means the session is gone.
+fn send_error(e: Errno) -> RelayError
+    match e
+        Again => RelayError.Full
+        _ => RelayError.Closed

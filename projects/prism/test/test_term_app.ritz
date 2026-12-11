@@ -6,17 +6,21 @@
 # a shell echoes, `clear` works, a full-screen program owns the screen,
 # Ctrl-C reaches the pty, and a Configure resizes both the grid and the pty.
 
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_millis }
 
 import protocol.event { KeyCode, Modifiers }
-import term.app { TermApp, frame, handle, run, step }
+import term.app { TermApp, frame, handle, relay, run, step }
+import term.control { ControlChannel, ControlPort, RelayError, TokenEnv }
 import term.display { DisplayEvent, KeyInput, SurfaceConfigure }
 import term.font { SMALL_PX, Face, MonoFont }
 import term.screen { Cells }
-import term.terminal { spawn }
+import term.terminal { Terminal, spawn }
 
 import test.support.faces { repo_font }
 import test.support.term_display { MockDisplay }
@@ -31,7 +35,7 @@ const BG_WORD: u32 = 0xFF221F1E
 # or None where this host cannot open a pty (the test then skips).
 fn shell_app(face: Face, line: StrView, cols: i64, rows: i64) -> Option<TermApp>
     let argv: [3]StrView = ["sh", "-c", line]
-    match spawn("/bin/sh", @argv, cols, rows)
+    match spawn("/bin/sh", @argv, cols, rows, None)
         Ok(terminal) => Some(TermApp.new(terminal, cols, rows, face))
         Err(_) => None
 
@@ -61,6 +65,22 @@ fn wait_for_end(app: @&TermApp) -> bool
             return true
         sleep_ms(POLL_MS)
     false
+
+# A control channel that keeps what it is sent.
+struct Recorded
+    requests: Vec<String>
+
+impl Recorded
+    fn new() -> Recorded
+        Recorded { requests: vec_new<String>() }
+
+    fn sent(self: @&Recorded, i: i64) -> StrView
+        self.requests[i].as_view()
+
+impl ControlPort for Recorded
+    fn send(self: @&Recorded, request: StrView) -> Result<(), RelayError>
+        self.requests.push(string_from(request))
+        Ok(())
 
 # How many pixels of the granted buffer inside the first cell are not the
 # theme background.
@@ -316,7 +336,8 @@ fn test_run_stops_the_shell_when_the_server_closes_the_surface() -> i32
         None => return 0
     var display: MockDisplay = MockDisplay.new(220, 46)
     display.push(DisplayEvent.Close)
-    run(@&app, @&display)
+    var control: Recorded = Recorded.new()
+    run(@&app, @&display, @&control)
     assert app.exited(), "the shell was stopped and reaped"
     0
 
@@ -327,7 +348,8 @@ fn test_run_returns_when_the_shell_exits() -> i32
         Some(a) => a
         None => return 0
     var display: MockDisplay = MockDisplay.new(220, 46)
-    run(@&app, @&display)
+    var control: Recorded = Recorded.new()
+    run(@&app, @&display, @&control)
     assert app.exited(), "the shell exited and was reaped"
     0
 
@@ -439,4 +461,95 @@ fn test_a_typed_key_returns_the_viewport_to_the_live_bottom() -> i32
     assert app.key(press(KeyCode.A)), "A types"
     assert app.cells().view_offset() == 0, "typing shows the line the key lands on"
     app.stop()
+    0
+
+# The token the tests' terminals accept requests under.
+const TOKEN: StrView = "5ec7e7"
+
+# shell_app, accepting the requests that quote TOKEN.
+fn listening_app(face: Face, line: StrView, cols: i64, rows: i64) -> Option<TermApp>
+    match shell_app(face, line, cols, rows)
+        Some(app) =>
+            var listening: TermApp = app
+            listening.accept_requests(TOKEN)
+            Some(listening)
+        None => None
+
+[[test]]
+fn test_run_relays_a_request_the_program_prints() -> i32
+    var font: MonoFont = repo_font()
+    let program: StrView = "printf 'a\\033]5466;5ec7e7;launch doom\\007b'"
+    var app: TermApp = match listening_app(font.face(SMALL_PX), program, 30, 2)
+        Some(a) => a
+        None => return 0
+    var display: MockDisplay = MockDisplay.new(330, 46)
+    var control: Recorded = Recorded.new()
+    run(@&app, @&display, @&control)
+    assert control.requests.len() == 1, "one request reached the session"
+    assert control.sent(0).eq("launch doom"), "verbatim"
+    assert app.cells().shows_line("ab"), "the request is not drawn"
+    0
+
+# Two requests, one ended by BEL and one by ST.
+const BOTH: StrView = "o='\\033]5466;5ec7e7;'; printf \"${o}launch a\\007${o}open /b\\033\\\\\\\\\""
+
+[[test]]
+fn test_relay_sends_each_request_once_in_order() -> i32
+    var font: MonoFont = repo_font()
+    var app: TermApp = match listening_app(font.face(SMALL_PX), BOTH, 30, 2)
+        Some(a) => a
+        None => return 0
+    assert wait_for_end(@&app), "the program exits"
+    var control: Recorded = Recorded.new()
+    assert relay(@&app, @&control) == 2, "both requests"
+    assert control.sent(0).eq("launch a"), "the first printed goes first"
+    assert control.sent(1).eq("open /b"), "then the ST-ended one"
+    assert relay(@&app, @&control) == 0, "a request is relayed once"
+    app.close()
+    0
+
+[[test]]
+fn test_a_request_with_no_channel_is_dropped() -> i32
+    var font: MonoFont = repo_font()
+    let program: StrView = "printf '\\033]5466;5ec7e7;launch doom\\007'"
+    var app: TermApp = match listening_app(font.face(SMALL_PX), program, 30, 2)
+        Some(a) => a
+        None => return 0
+    assert wait_for_end(@&app), "the program exits"
+    var none: ControlChannel = ControlChannel.none()
+    assert relay(@&app, @&none) == 0, "nothing is sent without a channel"
+    var control: Recorded = Recorded.new()
+    assert relay(@&app, @&control) == 0, "and the request is not kept for later"
+    app.close()
+    0
+
+[[test]]
+fn test_a_terminal_given_no_token_relays_nothing() -> i32
+    var font: MonoFont = repo_font()
+    let program: StrView = "printf '\\033]5466;5ec7e7;launch doom\\007'"
+    var app: TermApp = match shell_app(font.face(SMALL_PX), program, 30, 2)
+        Some(a) => a
+        None => return 0
+    assert wait_for_end(@&app), "the program exits"
+    var control: Recorded = Recorded.new()
+    assert relay(@&app, @&control) == 0, "output cannot launch without a token"
+    app.close()
+    0
+
+[[test]]
+fn test_the_shell_quotes_the_token_from_its_environment() -> i32
+    var font: MonoFont = repo_font()
+    let env: TokenEnv = TokenEnv.with_token("f00d")
+    let line: StrView = "printf '\\033]5466;%s;launch doom\\007' \"$PRISM_CONTROL_TOKEN\""
+    let argv: [3]StrView = ["sh", "-c", line]
+    let terminal: Terminal = match spawn("/bin/sh", @argv, 30, 2, Some(env.entries()))
+        Ok(t) => t
+        Err(_) => return 0
+    var app: TermApp = TermApp.new(terminal, 30, 2, font.face(SMALL_PX))
+    app.accept_requests("f00d")
+    assert wait_for_end(@&app), "the program exits"
+    var control: Recorded = Recorded.new()
+    assert relay(@&app, @&control) == 1, "the request quoting the env's token"
+    assert control.sent(0).eq("launch doom"), "verbatim"
+    app.close()
     0

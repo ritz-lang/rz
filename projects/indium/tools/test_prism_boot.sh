@@ -688,7 +688,7 @@ run_split_stage() {
     printf '%s\n' "$out_m1"
     if [ "$m1_rc" -eq 0 ]; then
         for marker in "READY " "SPLASH " "GREETER " "KEYLAG greeter" "DENIED greeter" "TERM " "TAB " "ECHO " \
-                      "CLEAR " "COLOUR " "SECOND " "LOGOUT " "KEYLAG logout" "DENIED logout" "SAMEPID " "RELOGIN " \
+                      "CLEAR " "COLOUR " "DOOM " "NEWGAME " "WALK " "QUIT " "BACK " "SECOND " "LOGOUT " "KEYLAG logout" "DENIED logout" "SAMEPID " "RELOGIN " \
                       "PASS: make prism boots splash, greeter, a live shell"; do
             if ! printf '%s\n' "$out_m1" | grep -qF "$marker"; then
                 echo "FAIL: the split Prism boot did not report '$marker' (AGAST #5717)" >&2

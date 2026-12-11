@@ -1,0 +1,135 @@
+# prismterm's end of the session-control channel: how it finds the handle
+# on stdin, the token it hands its shell, and what a send reports when there
+# is nowhere to go. Off Harland the kernel's send is refused, so a granted
+# channel reports itself closed.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.fd { Pipe, pipe }
+import ritzlib.ipc { MSG_MAX_PAYLOAD }
+import ritzlib.span { Span, span_of_bytes }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import prismd.handles { read_granted }
+import term.control {
+    CONTROL_TOKEN_VAR, ControlChannel, ControlPort, RelayError, TokenEnv, make_token,
+}
+
+const DISPLAY_HANDLE: u64 = (9 << 32) | 4
+const CONTROL_HANDLE: u64 = (3 << 32) | 5
+
+# What `channel` reports for `request`: "sent", or the error's variant name.
+fn outcome(channel: @&ControlChannel, request: StrView) -> StrView
+    match channel.send(request)
+        Ok(_) => "sent"
+        Err(e) =>
+            match e
+                RelayError.NoChannel => "NoChannel"
+                RelayError.TooLong => "TooLong"
+                RelayError.Full => "Full"
+                RelayError.Closed => "Closed"
+
+# A pipe holding the packed `handle`.
+[[test_helper]]
+fn send_handle(p: @Pipe, handle: u64)
+    var packed: u64 = handle
+    assert p.write.write_all(span_of_bytes<u64>(@&packed)).is_ok(), "write"
+
+[[test]]
+fn test_the_handle_after_the_display_handle_is_the_channel() -> i32
+    var p: Pipe = match pipe()
+        Ok(made) => made
+        Err(_) =>
+            assert false, "pipe"
+            return 1
+    send_handle(@p, DISPLAY_HANDLE)
+    send_handle(@p, CONTROL_HANDLE)
+    match read_granted(@p.read)
+        Ok(display) =>
+            assert display.packed() == DISPLAY_HANDLE, "the display handle comes first"
+        Err(_) =>
+            assert false, "the display handle was sent"
+    let channel: ControlChannel = ControlChannel.granted(@p.read)
+    match channel.endpoint()
+        Some(h) =>
+            assert h.packed() == CONTROL_HANDLE, "the second handle is the channel"
+        None =>
+            assert false, "a whole second handle is a channel"
+    assert channel.is_connected(), "connected"
+    0
+
+[[test]]
+fn test_no_handle_on_stdin_is_no_channel() -> i32
+    var p: Pipe = match pipe()
+        Ok(made) => made
+        Err(_) =>
+            assert false, "pipe"
+            return 1
+    let _ = p.write.close()
+    var channel: ControlChannel = ControlChannel.granted(@p.read)
+    assert not channel.is_connected(), "a pipe closed before a handle"
+    assert channel.endpoint().is_none(), "no endpoint"
+    assert outcome(@&channel, "launch doom").eq("NoChannel"), "a send has nowhere to go"
+    0
+
+[[test]]
+fn test_a_send_reports_why_it_did_not_arrive() -> i32
+    var none: ControlChannel = ControlChannel.none()
+    assert outcome(@&none, "launch doom").eq("NoChannel"), "no channel"
+    var granted: ControlChannel = ControlChannel.new(CapHandle.from_packed(7))
+    assert outcome(@&granted, "launch doom").eq("Closed"), "the kernel refused the send"
+    var long: String = string_new()
+    for _i in 0..(MSG_MAX_PAYLOAD + 1)
+        long.push('x')
+    assert outcome(@&granted, long.as_view()).eq("TooLong"), "more than a message holds"
+    0
+
+[[test]]
+fn test_every_relay_error_is_described() -> i32
+    assert not RelayError.NoChannel.describe().is_empty(), "NoChannel"
+    assert not RelayError.TooLong.describe().is_empty(), "TooLong"
+    assert not RelayError.Full.describe().is_empty(), "Full"
+    assert not RelayError.Closed.describe().is_empty(), "Closed"
+    0
+
+[[test]]
+fn test_a_token_is_32_fresh_hex_digits() -> i32
+    let first: String = match make_token()
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the host has random bytes"
+            return 1
+    let second: String = match make_token()
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the host has random bytes"
+            return 1
+    assert first.len() == 32, "sixteen bytes in hex"
+    for b in first.as_view()
+        assert (b >= '0' and b <= '9') or (b >= 'a' and b <= 'f'), "lower-case hex"
+    assert not first.as_view().eq(second.as_view()), "each token is new"
+    0
+
+[[test]]
+fn test_the_token_env_replaces_an_inherited_token() -> i32
+    let parent: [3]StrView = ["HOME=/home/u", "PRISM_CONTROL_TOKEN=old", "PRISM_CONTROL_TOKENS=x"]
+    let env: TokenEnv = TokenEnv.from(@parent, "abc123")
+    let entries: Span<StrView> = env.entries()
+    assert entries.len == 3, "one token entry in place of the old one"
+    assert entries[0].eq("HOME=/home/u"), "the rest is inherited, in order"
+    assert entries[1].eq("PRISM_CONTROL_TOKENS=x"), "a longer name is another variable"
+    assert entries[2].eq("PRISM_CONTROL_TOKEN=abc123"), "the token last"
+    assert CONTROL_TOKEN_VAR.eq("PRISM_CONTROL_TOKEN"), "the name the shell reads"
+    0
+
+[[test]]
+fn test_the_process_env_carries_the_token() -> i32
+    let env: TokenEnv = TokenEnv.with_token("feed")
+    let entries: Span<StrView> = env.entries()
+    var found: i64 = 0
+    for i in 0..entries.len
+        if entries[i].starts_with("PRISM_CONTROL_TOKEN=")
+            assert entries[i].eq("PRISM_CONTROL_TOKEN=feed"), "the new token"
+            found += 1
+    assert found == 1, "exactly one token entry"
+    0
