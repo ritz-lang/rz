@@ -787,6 +787,24 @@ stage_session() {
 # The same session with COM1 on a file: COM1 is where a program init ran at
 # boot would write, so its transcript proves init runs none, and it carries
 # what the session logs about the logout and the focus changes.
+# The splash followed /sys/boot/progress: the steps the session read only
+# rise, and the last is the total.
+boot_progress_reached_total() {
+    local steps last
+    steps="$(grep -aoE 'prism: boot step [0-9]+ of [0-9]+' "$1" | head -n 200)"
+    if [ -z "$steps" ]; then
+        echo "FAIL: the session logged no boot progress" >&2
+        return 1
+    fi
+    if ! printf '%s\n' "$steps" | awk '{ if ($4 + 0 < prev) bad = 1; prev = $4 + 0; last = $4 + 0; total = $6 + 0 }
+            END { exit (bad || last != total) }'; then
+        echo "FAIL: boot progress fell or did not reach its total:" >&2
+        printf '%s\n' "$steps" | sed 's/^/  /' >&2
+        return 1
+    fi
+    echo "PASS: /sys/boot/progress rose to its total ($(printf '%s\n' "$steps" | tail -n 1 | cut -d' ' -f3-))"
+}
+
 stage_serial() {
     local rc=0 out log="$WORK/serial.log" pids rims px screen_px
     out="$(boot serial "file:$WORK/serial.log")" || rc=1
@@ -816,6 +834,7 @@ stage_serial() {
             fi
         done
         frame_large_enough "serial file" "$out" || rc=1
+        boot_progress_reached_total "$log" || rc=1
     fi
     # init starts the session and nothing else: no tool's version or usage
     # line, and no line of init's about running one, is on COM1.

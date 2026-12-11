@@ -63,6 +63,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/irq/<n>/count` | File | IrqVectorCount | interrupts delivered on that vector |
 | `/sys/boot` | Dir | Dir | what this boot was started with |
 | `/sys/boot/cmdline` | File | BootCmdline | the boot command line, empty when there was none |
+| `/sys/boot/progress` | File | BootProgress | step and total, how far the boot has got: the kernel's stages, one step per service init starts, the session ready |
 | `/sys/storage` | Dir | Dir | the saves of the persistent subtree to the storage device |
 | `/sys/storage/saves` | File | StorageSaves | saves that returned Ok since boot, the mount's own included |
 | `/sys/storage/last_save_ns` | File | StorageLastSaveNs | ns the last of them took, 0 before the first |
@@ -104,6 +105,13 @@ delivery of IDT vector `n` at dispatch, so it moves on the timer vector
 (`boot_options.ritz`'s `boot_cmdline`), verbatim, so a value of just `\n`
 means the boot had none. `/bin/init` reads its own arguments from it: the
 words after `--`.
+
+`/sys/boot/progress` is `step total` and a newline. The kernel raises the
+step through its stages (loader, core, drivers, filesystems, `boot_stage.ritz`);
+init raises it once per service it starts and to the total when the session
+is ready, with the `BootProgress` syscall (0xB11), which needs init's POWER
+capability. The step only rises and never passes the total.
+`ritzlib.boot_progress` holds the accounting both sides share.
 
 `/sys/storage` counts the saves of the persistent subtree (`/var`, or
 `/home` under the `home-mount` boot option) to the storage device: every

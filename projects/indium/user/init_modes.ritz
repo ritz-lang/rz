@@ -9,6 +9,8 @@
 # when the image carries them and falls back to prism_session when either is
 # absent.
 
+import ritzlib.boot_progress { BootProgress, KERNEL_STEPS }
+import ritzlib.boot_progress_sys { boot_progress_set }
 import ritzlib.cap {
     CapHandle, ChannelPair, channel_create, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_SEND,
     CAP_RIGHT_RECV,
@@ -163,6 +165,33 @@ fn start_display_server(path: StrView) -> Result<Child, Errno>
     cmd.seed_cap(@input)?
     cmd.spawn()
 
+# The boot's progress as init reports it: the services it will start, then
+# one step per service started, and the session ready after the last. A
+# refused call only costs the splash its bar, so it is logged, not fatal.
+const PRISM_SERVICES: i64 = 2
+const PRISM_V2_SERVICES: i64 = 3
+
+struct BootSteps
+    started: i64
+    services: i64
+
+impl BootSteps
+    fn plan(services: i64) -> BootSteps
+        report(0, KERNEL_STEPS + services + 1)
+        BootSteps { started: 0, services: services }
+
+    fn service_started(self: @&BootSteps)
+        self.started += 1
+        report(BootProgress.service_step(self.started), 0)
+
+    fn session_ready(self: @BootSteps)
+        report(KERNEL_STEPS + self.services + 1, 0)
+
+fn report(step: i64, total: i64)
+    match boot_progress_set(step, total)
+        Ok(_) => pass
+        Err(e) => print("[init] boot progress refused (errno {e.code()})\n")
+
 # Start the name service every mode a user works in needs: without it, each
 # lookup through the process's resolver capability fails. resolvd waits for
 # netd itself and supervises its own restarts, so init does not wait for it.
@@ -207,11 +236,13 @@ pub fn shell_mode() -> i32
 # Start the v1 single-process session (prism_session: splash, login,
 # terminal) and wait for it. init keeps the frame's last contents when the
 # session exits; it does not power off.
-fn run_session()
+fn run_session(steps: @&BootSteps)
     print("\n[init_prism] starting Indium...\n")
     match start_display_server("/bin/prism_session")
         Ok(started) =>
             var child: Child = started
+            steps.service_started()
+            steps.session_ready()
             match child.wait()
                 Ok(code) => print("[init_prism] the Indium session exited with {code}\n")
                 Err(e) => print("[init_prism] lost /bin/prism_session (errno {e.code()})\n")
@@ -230,7 +261,7 @@ fn drop_pair(pair: @ChannelPair)
 # broker channel between them and keeps neither. Returns when a binary, a
 # grant or a start-up window is missing, or when either process exits;
 # every child started here is stopped, and the channel dropped, by then.
-fn run_split_session()
+fn run_split_session(steps: @&BootSteps)
     let pair: ChannelPair = match channel_create()
         Ok(p) => p
         Err(e) =>
@@ -257,6 +288,7 @@ fn run_split_session()
         stop(@&server.child)
         drop_pair(@pair)
         return
+    steps.service_started()
 
     var broker: Fed = match start_fed("/bin/prism-session")
         Ok(f) => f
@@ -280,7 +312,10 @@ fn run_split_session()
             print("[init_prism] prism-session exited {code} before the greeter was up\n")
             stop(@&server.child)
             return
-        None => print("[init_prism] the split session is up\n")
+        None =>
+            print("[init_prism] the split session is up\n")
+            steps.service_started()
+            steps.session_ready()
     supervise(@&server.child, @&broker.child)
 
 # Wait until prismd or prism-session exits, then stop the other. Neither
@@ -308,18 +343,22 @@ fn supervise(server: @&Child, broker: @&Child)
 # manager (prism ARCHITECTURE_V2.md, M3). init stays PID 1 after the session
 # exits: its exit would power the machine off.
 pub fn prism_mode() -> i32
+    var steps: BootSteps = BootSteps.plan(PRISM_SERVICES)
     start_resolvd()
-    run_session()
+    steps.service_started()
+    run_session(@&steps)
     stay_alive()
 
 # mode=prism-v2: resolvd, then the split session, with the v1 desktop as the
 # fallback whenever the split one fails or ends: prismd or prism-session
 # missing from the image, a refused grant, or either process exiting.
 pub fn prism_v2_mode() -> i32
+    var steps: BootSteps = BootSteps.plan(PRISM_V2_SERVICES)
     start_resolvd()
-    run_split_session()
+    steps.service_started()
+    run_split_session(@&steps)
     print("[init_prism] the split session failed; running the v1 session\n")
-    run_session()
+    run_session(@&steps)
     stay_alive()
 
 # A grant lands wherever the child's table has room, and a running child

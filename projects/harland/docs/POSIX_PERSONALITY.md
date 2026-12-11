@@ -335,6 +335,7 @@ System (group 11), 16 calls:
 | PcmWrite | — | 14 | 0xB0E |
 | PcmStatus | — | 15 | 0xB0F |
 | PcmClose | — | 16 | 0xB10 |
+| BootProgress | — | 17 | 0xB11 |
 
 Vm (group 12), eight calls. Dispatch stores `group * 32 + index`, so
 `0xC01` is slot 385 of the 512-entry table.

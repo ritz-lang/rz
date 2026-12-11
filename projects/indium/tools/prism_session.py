@@ -805,6 +805,9 @@ def luma(rgb: bytes, width: int, x: int, y: int) -> int:
     return (299 * r + 587 * g + 114 * b) // 1000
 
 
+BLACK = (0, 0, 0)
+
+
 def pixel(rgb: bytes, width: int, x: int, y: int) -> tuple[int, int, int]:
     i = (y * width + x) * 3
     return rgb[i], rgb[i + 1], rgb[i + 2]
@@ -1102,9 +1105,8 @@ class Art:
         return (self.art_shown(width, height, rgb, stage, [stage.bar])
                 and self.bar_problem(width, height, rgb, stage, False) is None)
 
-    def bar_partly_filled(self, width: int, height: int, rgb: bytes, face) -> bool:
-        """The splash with its bar part way: the left end filled, the right
-        end still track."""
+    def bar_reached_total(self, width: int, height: int, rgb: bytes, face) -> bool:
+        """The splash with its bar at the boot's total: both ends filled."""
         k = self.k
         stage = self.stage(width, height, face)
         bx, by, bw, _ = stage.bar
@@ -1112,7 +1114,7 @@ class Art:
         under_l = stage.cover.sample(self.splash, left, by)
         under_r = stage.cover.sample(self.splash, right, by)
         return (pixel(rgb, width, left, by) == prism_art.mix(under_l, k.accent, k.bar_alpha)
-                and pixel(rgb, width, right, by) == prism_art.mix(under_r, k.track, k.track_alpha))
+                and pixel(rgb, width, right, by) == prism_art.mix(under_r, k.accent, k.bar_alpha))
 
     def login_frame(self, width: int, height: int, rgb: bytes, face) -> bool:
         """The login surface: the art, the full bar, and one field."""
@@ -2332,6 +2334,7 @@ def watch(args: argparse.Namespace) -> int:
     desktop_seen = False
     empty_since = 0.0
     login_settle_at = 0.0
+    splash_keys_sent = False
     progress_saved = False
     lowest_live = 0
     nested_at = 0.0
@@ -2393,6 +2396,17 @@ def watch(args: argparse.Namespace) -> int:
             note = sample_text(width, height, rgb)
             face = faces["LARGE" if width > large_at else "SMALL"]
             if phase == "splash":
+                # The session's splash lasts only until the boot is done, so
+                # the keys that must be dropped are typed as soon as the
+                # loader's splash is up at the final size, while the kernel
+                # and init still boot. Firmware's own screen has
+                # a black corner; the loader's splash fills it.
+                if (not splash_keys_sent and screen_is_large_enough(width, height)
+                        and pixel(rgb, width, 0, 0) != BLACK
+                        and pixel(rgb, width, width // 2, height // 2) != BLACK):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(SPLASH_KEYS))
+                    splash_keys_sent = True
+                    print(f"SPLASH-KEYS typed at {time.monotonic() - start:.2f}, {note}")
                 if art.splash_frame(width, height, rgb, face):
                     if not screen_is_large_enough(width, height):
                         why = (f"the Prism frame is {width}x{height}, under "
@@ -2402,14 +2416,15 @@ def watch(args: argparse.Namespace) -> int:
                     print(f"FRAME {time.monotonic() - start:.2f}")
                     print(f"SPLASH art with a translucent bar, {note}")
                     print(f"RESOLUTION {width}x{height}")
-                    # Type while nothing owns the console's input (#5463).
-                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(SPLASH_KEYS))
+                    if not splash_keys_sent:
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(SPLASH_KEYS))
+                        splash_keys_sent = True
                     phase = "login"
                 time.sleep(0.1)
                 continue
             if phase == "login":
-                # The bar filling, kept as a screenshot of the progress.
-                if not progress_saved and art.bar_partly_filled(width, height, rgb, face) \
+                # The bar at the boot's total, kept as a screenshot of the progress.
+                if not progress_saved and art.bar_reached_total(width, height, rgb, face) \
                         and art.splash_frame(width, height, rgb, face):
                     save(shots, "splash-progress", shot, note)
                     progress_saved = True

@@ -74,6 +74,8 @@ pub fn main() -> i32
 | `bigint.ritz` | `ritzlib.bigint` | arbitrary-precision signed integers, Python semantics |
 | `bitset.ritz` | `ritzlib.bitset` | Word-packed growable bit set with rank and set iteration |
 | `block.ritz` | `ritzlib.block` | the storage volume's cipher key (Harland) |
+| `boot_progress.ritz` | `ritzlib.boot_progress` | how far the boot has got, as the kernel counts it. |
+| `boot_progress_sys.ritz` | `ritzlib.boot_progress_sys` | read the boot's progress, or raise it as init |
 | `box.ritz` | `ritzlib.box` | Owned heap allocation |
 | `btree.ritz` | `ritzlib.btree` | ordered map and set: BTreeMap<K: Ord, V>, BTreeSet<K> |
 | `buf.ritz` | `ritzlib.buf` | Buffer and reader utilities for parsing |

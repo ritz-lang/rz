@@ -37,6 +37,8 @@ import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
+import ritzlib.boot_progress { BootProgress }
+import ritzlib.boot_progress_sys { boot_progress_read }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import ritzlib.sys { sys_getpid }
@@ -62,10 +64,12 @@ import session.workspace { Workspace, workspace_paint }
 import term.font { MONO_FONT_PATH, MonoFont, ScreenFaces }
 import types.picture { Picture }
 
-# How long the splash stays up, so a poller sees it before the login, and
-# how many steps its bar fills in over that time.
-const SPLASH_HOLD_MS: i64 = 5000
-const SPLASH_STEPS: i64 = 25
+# The splash follows the boot's progress. Once the bar is full it stays
+# SPLASH_FADE_MS, then the login replaces it; if the boot never gets there
+# the login comes at SPLASH_BACKSTOP_MS.
+const SPLASH_FADE_MS: i64 = 250
+const SPLASH_BACKSTOP_MS: i64 = 60000
+const SPLASH_POLL_MS: i64 = 20
 # The pause between checks once there is nothing to do.
 const IDLE_MS: i64 = 10
 const READ_CHUNK: i64 = 256
@@ -103,16 +107,35 @@ fn load_wallpaper(width: i64, height: i64) -> Picture
     let art: Picture = picture_or(WALLPAPER_ART, CANVAS)
     wallpaper_for(@art, width, height)
 
-# Hold the splash until SPLASH_HOLD_MS after `shown`, its bar filling in
-# SPLASH_STEPS even steps over that time.
-fn hold_splash(s: @&Session, gop: @&Gop, shown: Instant)
-    for step in 1..=SPLASH_STEPS
-        let due: i64 = SPLASH_HOLD_MS * step / SPLASH_STEPS
-        let waited: i64 = shown.elapsed().as_millis()
-        if waited < due
-            sleep_ms(due - waited)
-        s.set_progress(step, SPLASH_STEPS)
+# The boot's progress now; a boot that does not serve it has none to wait
+# for, so it counts as done.
+fn current_progress() -> BootProgress
+    match boot_progress_read()
+        Ok(p) => p
+        Err(_) => BootProgress { step: 1, total: 1 }
+
+# Keep the splash up while the boot progresses: its bar is the boot's step
+# over its total, repainted when that changes. Returns SPLASH_FADE_MS after
+# the bar is full, or at SPLASH_BACKSTOP_MS after `shown`.
+fn follow_boot(s: @&Session, gop: @&Gop, shown: Instant)
+    var full_at: i64 = -1
+    var logged: i64 = -1
+    loop
+        var progress: BootProgress = current_progress()
+        let age: i64 = shown.elapsed().as_millis()
+        if progress.step != logged
+            logged = progress.step
+            print("prism: boot step {progress.step} of {progress.total}\n")
+        if age >= SPLASH_BACKSTOP_MS
+            progress.finish()
+        s.set_progress(progress.step, progress.total)
         paint(s, gop)
+        if progress.is_ready()
+            if full_at < 0
+                full_at = age
+            if age - full_at >= SPLASH_FADE_MS
+                return
+        sleep_ms(SPLASH_POLL_MS)
 
 # Whether the input device can deliver key events. A device with nothing
 # queued answers Empty; no device answers NoDevice. Called before any typing,
@@ -372,7 +395,7 @@ pub fn main() -> i32
     # without the copies: the transcript keeps the number.
     let art_ms: i64 = splash_ms + shown.elapsed().as_millis()
     print("prism: art loaded in {art_ms}ms\n")
-    hold_splash(@&session, @&gop, shown)
+    follow_boot(@&session, @&gop, shown)
     loop
         session.finish_startup()
         paint(@&session, @&gop)

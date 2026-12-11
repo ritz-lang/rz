@@ -113,8 +113,10 @@ MAIN_SLOC_BEFORE = 595
 # SIMD bring-up adds its two (the simd import and the boot call after the
 # virtual memory is up, before SMP); #5898: the fault-nvme boot option adds
 # its two (the nvme import and the arm call before the block devices come
-# up); the cap holds the rest of main.ritz at 381.
-MAIN_SLOC_AFTER_MAX = 395
+# up); the boot stages add five (the import and a call after each of the
+# loader, core, driver and filesystem phases); the cap holds the rest of
+# main.ritz at 381.
+MAIN_SLOC_AFTER_MAX = 400
 
 
 def _code(path):
