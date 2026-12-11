@@ -5,40 +5,44 @@
 # reads the file again. A private copy is not a second line.
 
 import ritzlib.option { Option }
+import ritzlib.strview { StrView }
 
 import lib.layout { U64_MAX }
 
 pub const LINE_CAP: i64 = 512
-const PATH_CAP: i64 = 128
 const FNV_OFFSET: u64 = 14695981039346656037
 const FNV_PRIME: u64 = 1099511628211
 
+# What msync does with a line.
+pub enum LineSync
+    Keep                # a private page, or a shared map that may not write
+    WriteTo(i64)        # a shared writable map: the host descriptor it holds
+
 # One cached page. `gpa` holds the bytes. `va` is a guest address that
-# names them. `shared` is a mapping that writes back.
+# names them.
 pub struct CacheLine
     used: bool
-    shared: bool
+    sync: LineSync
     key: u64
     gpa: u64
     va: u64
     off: u64
-    path_len: i64
-    path: [128]u8
+
+# A line `drop_next` removed. The search resumes at `next`; a `WriteTo`
+# descriptor is the caller's to release.
+pub struct Dropped
+    next: i64
+    sync: LineSync
 
 # `LINE_CAP` lines. A zero value is an empty cache.
 pub struct FileCache
     lines: [512]CacheLine
 
 # The key of `path`'s page at file offset `off`.
-pub fn cache_key(path: [u8], path_len: i64, off: u64) -> u64
-    var n: i64 = path_len
-    if n > path.len
-        n = path.len
-    if n < 0
-        n = 0
+pub fn cache_key(path: StrView, off: u64) -> u64
     var h: u64 = FNV_OFFSET
-    for i in 0..n
-        h = (h ^ (path[i] as u64)) *% FNV_PRIME
+    for b in path
+        h = (h ^ (b as u64)) *% FNV_PRIME
     for step in 0..8
         let byte: u64 = (off >> ((step as u64) * 8)) & 0xFF
         h = (h ^ byte) *% FNV_PRIME
@@ -71,49 +75,35 @@ impl FileCache
             return 0
         self.lines[index].off
 
-    # True when the line writes back to the file.
-    pub fn is_shared(self: @FileCache, index: i64) -> bool
-        if index < 0 or index >= LINE_CAP
-            return false
-        self.lines[index].used and self.lines[index].shared
-
-    # Copy the path stored for a live line. None when `index` is not one
-    # or `out` is shorter than the path.
-    pub fn path_of(self: @FileCache, index: i64, out: [u8]) -> Option<i64>
+    # What syncing the line does. Keep when `index` is not a live line.
+    pub fn sync_of(self: @FileCache, index: i64) -> LineSync
         if index < 0 or index >= LINE_CAP or not self.lines[index].used
-            return None
-        let n: i64 = self.lines[index].path_len
-        if n < 0 or n > out.len or n > PATH_CAP
-            return None
-        for i in 0..n
-            out[i] = self.lines[index].path[i]
-        Some(n)
+            return LineSync.Keep
+        self.lines[index].sync
 
-    # Remember a page. False when the table is full or the path does not fit.
-    pub fn insert(self: @&FileCache, key: u64, gpa: u64, va: u64, off: u64, shared: bool, path: [u8], path_len: i64) -> bool
-        if path_len < 0 or path_len > PATH_CAP or path_len > path.len
-            return false
+    # Remember a page. False when the table is full.
+    pub fn insert(self: @&FileCache, key: u64, gpa: u64, va: u64, off: u64, sync: LineSync) -> bool
         for i in 0..LINE_CAP
             if not self.lines[i].used
                 self.lines[i].used = true
-                self.lines[i].shared = shared
+                self.lines[i].sync = sync
                 self.lines[i].key = key
                 self.lines[i].gpa = gpa
                 self.lines[i].va = va
                 self.lines[i].off = off
-                self.lines[i].path_len = path_len
-                for j in 0..path_len
-                    self.lines[i].path[j] = path[j]
                 return true
         false
 
-    # Drop lines whose guest address lies in `[addr, addr + len)`.
-    pub fn forget(self: @&FileCache, addr: u64, len: u64)
-        if len == 0 or len > U64_MAX - addr
-            return
+    # Drop the first line from index `from` on whose guest address lies in
+    # `[addr, addr + len)`. None when no such line is left.
+    pub fn drop_next(self: @&FileCache, addr: u64, len: u64, from: i64) -> Option<Dropped>
+        if len == 0 or len > U64_MAX - addr or from < 0
+            return None
         let end: u64 = addr + len
-        for i in 0..LINE_CAP
+        for i in from..LINE_CAP
             if self.lines[i].used
                 let va: u64 = self.lines[i].va
                 if va >= addr and va < end
                     self.lines[i].used = false
+                    return Some(Dropped { next: i + 1, sync: self.lines[i].sync })
+        None
