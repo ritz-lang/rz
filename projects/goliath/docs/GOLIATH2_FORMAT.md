@@ -267,12 +267,20 @@ its chunk's item; writes the table; and commits txg 1 through the ring.
 A device past 11 chunks is refused (`TooBig`) until the chunk tree lifts
 the table's limit.
 
-`check` (`pool_check`) verifies every label and ring slot, walks the tree
-from the chosen uberblock verifying each node against its parent's Ref and
-level, opens the chunk table, loads each chunk's bitmap and compares it
-with the runs the tree and the table hold (`ChunkBitmap.check`). Each
-fault is a `Finding` with a `message()`; the hosted `goliath2` tool exits
-1 when there is any. `dump` prints the labels, the valid ring slots and
+`check` (`pool_check`) verifies every label and ring slot and, on each
+device of the set, walks the tree of the chosen state and of the held
+states before it (section 8), verifying each node against its parent's
+Ref and level and each file record against its Extent item's Ref. It
+opens the chunk table, loads each chunk's bitmap and compares it with the
+runs those trees, their records and their tables hold
+(`ChunkBitmap.check`). Each fault is a `Finding` naming its device, with
+a `message()`; the hosted `goliath2` tool exits 1 when there is any.
+
+**Mirror(2).** `format` takes one device or two. On two, each device gets
+its own labels (device ids 1 and 2) and every other block is the same on
+both, at the same address: the chunks are laid out for the smaller
+device, each chunk item is `Mirror` with `mirror_n` 2 and a stripe per
+device, and the uberblock names both devices. `dump` prints the labels, the valid ring slots and
 the tree in a stable text form (`test/snapshots/test_pool_dump_*`).
 
 ## 4. Pointers: Ref and Place
@@ -539,18 +547,21 @@ work.
   syncing group N                              open group N+1 takes new work
     1  write data records not yet on disk    \
     2  write dirty tree nodes                 |  any order, any queue depth
-    3  write changed bitmap pages             /
+    3  release the frees of N-2; write the     /
+       changed bitmap pages and a new table
     4  FLUSH                                  <- everything N reaches is durable
     5  write uberblock N to slot N mod 32 of every label
     6  FLUSH                                  <- N is the committed state
-    7  wake sync waiters; queue N's frees; apply the frees of N-3
+    7  wake sync waiters; queue N's frees
 ```
 
 Three invariants make this safe at every instant:
 
 - **I1.** No block reachable from the last three committed roots is
-  overwritten. Allocation takes only blocks free in all three, and a free
-  is applied three groups after it was made.
+  overwritten. Allocation takes only blocks free in all three: a free made
+  in group N names blocks root N-1 reaches, and group N+2 releases it in
+  step 3, after its last allocation, so group N+3 is the first that can
+  hand it out again.
 - **I2.** An uberblock is written only after everything it reaches is
   behind a completed flush.
 - **I3.** An uberblock is valid or ignored, and writing slot N mod 32
@@ -567,9 +578,27 @@ The engine's cycle is `src/txg.ritz` over the tree in `src/tree.ritz`.
 the next group to a frozen or clean node copies it, and the copy's path up
 to the root, so the closed group's tree is unchanged while it syncs. A
 node replaced in group N is freed in N, and its block returns to the
-space map when N+3 commits. A sync that fails leaves the last committed
-state on the device and refuses further work until the volume is opened
-again.
+space map as N+2 seals. The space map group N commits therefore holds
+exactly the blocks roots N, N-1 and N-2 reach (`HELD_STATES`), and all
+three are whole on the device while N is its newest state: the next
+group's allocations take only blocks none of them reaches. A sync that
+fails leaves the last committed state on the device and refuses further
+work until the volume is opened again.
+
+**A pool opened** (`src/pool_mount.ritz`). `pool_open` imports the rings
+of one device or a Mirror(2), takes the newest state, loads its chunk
+table and bitmaps, and opens its tree as a Groups over two halves: the
+device set (nodes and records read from the first device that answers,
+written to every device; a commit flushes them all and writes the
+uberblock through `ring_commit`), and the space map (sealing a group
+writes each changed bitmap page to its other slot and the table to a new
+block the uberblock's bootstrap entry names; the old table is freed like
+any block the group stopped reaching). It walks the newest state and the
+held states before it, restores the frees still pending from the blocks
+each stopped reaching, and refuses a state whose tree does not verify
+(`MountError.Damaged`). A state only some labels hold, the trace of a
+commit cut part way through step 5, is first written to every label
+(`ring_rewrite`).
 
 ### The durability contract
 
@@ -698,6 +727,24 @@ what it has been shown not to do.
   state after a power loss, a rotted node, a misdirected Place and a node
   of the wrong tree refused, and the model's files committed as items and
   read back from the device byte for byte.
+- **Crash enumeration.** `test/test_crash_enum.ritz` runs a scripted
+  workload (create two inline files, grow one past the inline limit into
+  4 KiB records, cut it inside a record and grow the other, unlink one,
+  rewrite every record and unlink again, committing five groups) on a
+  pool of one simulated device and on a Mirror(2), and cuts it after
+  each write the faulting device takes: that device drops that write and
+  every later one, the engine stops at its first failure, and the power
+  goes, losing every unflushed write or keeping all of them. On the
+  mirror each device takes its turn as the faulting one. Every crash
+  state mounts (`pool_open`), passes `pool_check`, and holds exactly the
+  files of the group the last acknowledged commit made or of the one
+  after it, compared byte for byte with the model of each group.
+  `test/test_pool_mount.ritz` opens a pool on one device and on a mirror,
+  reopens it with frees pending and ends with the space map of a pool
+  that never closed, finishes a commit cut after some labels' copies,
+  refuses a damaged newest tree, and names the mirror device holding a
+  damaged record.
+
 - **Inline files over the groups.** `test/test_file_data.ritz` creates,
   writes, reads and truncates inline files through the groups and reads
   each result back from a copy of the device opened at its newest

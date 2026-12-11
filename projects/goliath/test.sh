@@ -143,10 +143,22 @@ expect g2_no_image   nonzero 'image file'       -- "$G2" check "$TMP/no-such.img
 # One flipped byte in the root node (block 147, the body length): exit 1.
 printf '\x01' | dd of="$TMP/pool.img" bs=1 seek=$((147 * 4096 + 8)) conv=notrunc status=none
 "$G2" check "$TMP/pool.img" > "$TMP/g2.out" 2>&1; rc=$?
-if [ $rc -eq 1 ] && grep -q '^node 147: hash mismatch$' "$TMP/g2.out"; then
+if [ $rc -eq 1 ] && grep -q '^device 0: node 147: hash mismatch$' "$TMP/g2.out"; then
     echo "ok: g2_check_finds"
 else
     fail "g2_check_finds: exit $rc, want 1: $(cat "$TMP/g2.out")"
+fi
+# A Mirror(2) pool of two images: clean, then one flipped byte in the second
+# image's root node is named on device 1.
+expect g2_mirror_format 0    ''                 -- "$G2" format "$TMP/m0.img" "$TMP/m1.img" --size 20M
+expect g2_mirror_check  0    ''                 -- "$G2" check "$TMP/m0.img" "$TMP/m1.img"
+expect g2_mirror_dump   0    '^  node 147 level 0' -- "$G2" dump "$TMP/m0.img" "$TMP/m1.img" --tree
+printf '\x01' | dd of="$TMP/m1.img" bs=1 seek=$((147 * 4096 + 8)) conv=notrunc status=none
+"$G2" check "$TMP/m0.img" "$TMP/m1.img" > "$TMP/g2m.out" 2>&1; rc=$?
+if [ $rc -eq 1 ] && grep -q '^device 1: node 147: hash mismatch$' "$TMP/g2m.out"; then
+    echo "ok: g2_mirror_check_finds"
+else
+    fail "g2_mirror_check_finds: exit $rc, want 1: $(cat "$TMP/g2m.out")"
 fi
 
 # Freestanding core (AGAST #1881): the kernel builds goliath, so only the

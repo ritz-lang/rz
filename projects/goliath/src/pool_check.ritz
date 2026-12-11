@@ -1,19 +1,29 @@
 # pool_check: every fault on a Goliath 2 pool, each named
-# (docs/GOLIATH2_FORMAT.md sections 2, 3 and 5)
+# (docs/GOLIATH2_FORMAT.md sections 2, 3, 5 and 7)
 #
 # Reads everything a mount would and more: every label, every ring slot,
-# every node of the tree (each against its parent's Ref and level), the
-# chunk table and every bitmap, and compares each bitmap with the blocks the
-# tree and the table hold. Each fault is a Finding; a device set that cannot
-# be read at all is a PoolError.
+# and on each device of the set every node and file record of the states
+# the space map holds (each node against its parent's Ref and level, each
+# record against its Extent item's Ref), the chunk table and every bitmap,
+# and compares each bitmap with the blocks those states hold. Each fault is
+# a Finding; a device set that cannot be read at all is a PoolError.
+#
+# The space map the newest state commits holds the blocks of that state and
+# of the HELD_STATES - 1 before it (txg.ritz), so those are the states the
+# check walks, and a mount restores its deferred frees from the same walk
+# (`state_runs`).
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.hashmap { HashMapI64, hashmap_i64_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_with_cap }
-import goliath.format { BLOCK_SIZE, NODE_SIZE, LABEL_COUNT }
-import goliath.ref { Edge, Laddr }
+import goliath.format { FormatError, BLOCK_SIZE, NODE_SIZE, LABEL_COUNT }
+import goliath.ref { Edge, Laddr, EDGE_SIZE, edge_decode }
 import goliath.label { PoolLabel, label_verify }
+import goliath.record {
+    MAX_RECORD_SIZE, is_extent_key, record_check, record_blocks, record_matches
+}
 import goliath.uberblock { Uberblock }
 import goliath.uberblock_ring { DeviceError, LabelDevice, RingError, label_byte, ring_import }
 import goliath.chunk { ChunkItem }
@@ -21,30 +31,35 @@ import goliath.chunk_bitmap { ChunkBitmap, BlockRun, SpaceError, bitmap_header_b
 import goliath.chunk_table { ChunkTable, TableError, chunk_table_open }
 import goliath.tree { NodeStore, StoreError, NODE_BLOCKS }
 import goliath.tree_block { BlockFault }
-import goliath.tree_body { BodyError, decode_leaf_body, decode_branch_body }
+import goliath.tree_body { BodyError, LeafEntry, decode_leaf_body, decode_branch_body }
+import goliath.txg { HELD_STATES }
 import goliath.pool {
-    PoolError, NodeFault, pool_single, pool_io, node_verified, block_byte, device_error_name,
+    PoolError, NodeFault, pool_devices, pool_io, node_verified, block_byte, device_error_name,
     store_error_name, ring_error_text, block_fault_text, body_error_text, table_error_text,
     space_error_text
 }
 
-# One fault `pool_check` found, named with where it is.
+# One fault `pool_check` found, named with where it is. The first field of
+# every per-device fault is the device's index in the set.
 pub enum Finding
     Label(i64, i64)             # device, label: blank, torn or rotted
     NoLabel(i64)                # device: none of its labels verifies
     NoState(RingError)          # no uberblock could be chosen
     Copies(i64, i64)            # copies of the chosen uberblock found, written
-    Unreadable(Laddr, StoreError)
-    Node(Laddr, BlockFault)     # the node there is not the one its parent names
-    Body(Laddr, BodyError)      # the node there verifies but its items do not
-    Level(Laddr, u8)            # the node there has this level, not its parent's less one
-    Revisits(i64)               # the tree reaches more nodes than a device of this many holds
+    Unreadable(i64, Laddr, StoreError)
+    Node(i64, Laddr, BlockFault)    # the node there is not the one its parent names
+    Body(i64, Laddr, BodyError)     # the node there verifies but its items do not
+    Level(i64, Laddr, u8)       # the node there has this level, not its parent's less one
+    Revisits(i64, i64)          # the tree reaches more nodes than the device holds
+    Extent(i64, Laddr, FormatError) # an Extent item of the node there names no record
+    RecordUnreadable(i64, Laddr, DeviceError)
+    Record(i64, Laddr)          # the record there does not hash to its Ref
     NoTable                     # the uberblock names no chunk table
-    TableUnreadable(DeviceError)
-    Table(TableError)
-    BitmapUnreadable(i64, DeviceError)  # chunk, why its bitmap could not be read
-    Bitmap(i64, SpaceError)     # chunk, why its bitmap is wrong
-    Stray(u64)                  # a block the pool holds that lies in no chunk
+    TableUnreadable(i64, DeviceError)
+    Table(i64, TableError)
+    BitmapUnreadable(i64, i64, DeviceError) # device, chunk, why its bitmap could not be read
+    Bitmap(i64, i64, SpaceError)    # device, chunk, why its bitmap is wrong
+    Stray(i64, u64)             # a block the pool holds that lies in no chunk
 
 impl Finding
     # One line naming the fault and where it is.
@@ -59,35 +74,66 @@ impl Finding
                 format_into(@&out, "uberblock: {ring_error_text(why).as_view()}")
             Finding.Copies(found, written) =>
                 format_into(@&out, "uberblock: {found} of {written} copies verify")
-            Finding.Unreadable(at, why) =>
-                format_into(@&out, "node {at.block}: {store_error_name(why)}")
-            Finding.Node(at, why) =>
-                format_into(@&out, "node {at.block}: {block_fault_text(why).as_view()}")
-            Finding.Body(at, why) =>
-                format_into(@&out, "node {at.block}: {body_error_text(why).as_view()}")
-            Finding.Level(at, level) =>
-                format_into(@&out, "node {at.block}: level {level} under the wrong parent")
-            Finding.Revisits(nodes) =>
-                format_into(@&out, "tree: reaches more than the {nodes} nodes a device holds")
+            Finding.Unreadable(d, at, why) =>
+                format_into(@&out, "device {d}: node {at.block}: {store_error_name(why)}")
+            Finding.Node(d, at, why) =>
+                format_into(@&out, "device {d}: node {at.block}: {block_fault_text(why).as_view()}")
+            Finding.Body(d, at, why) =>
+                format_into(@&out, "device {d}: node {at.block}: {body_error_text(why).as_view()}")
+            Finding.Level(d, at, level) =>
+                let b: u64 = at.block
+                format_into(@&out, "device {d}: node {b}: level {level} under the wrong parent")
+            Finding.Revisits(d, nodes) =>
+                format_into(@&out, "device {d}: tree: reaches more than the {nodes} nodes it holds")
+            Finding.Extent(d, at, _) =>
+                format_into(@&out, "device {d}: node {at.block}: an Extent item names no record")
+            Finding.RecordUnreadable(d, at, why) =>
+                format_into(@&out, "device {d}: record {at.block}: {device_error_name(why)}")
+            Finding.Record(d, at) =>
+                format_into(@&out, "device {d}: record {at.block}: hash mismatch")
             Finding.NoTable =>
                 format_into(@&out, "chunk table: the uberblock names none")
-            Finding.TableUnreadable(why) =>
-                format_into(@&out, "chunk table: {device_error_name(why)}")
-            Finding.Table(why) =>
-                format_into(@&out, "chunk table: {table_error_text(why).as_view()}")
-            Finding.BitmapUnreadable(c, why) =>
-                format_into(@&out, "bitmap: chunk {c}: {device_error_name(why)}")
-            Finding.Bitmap(c, why) =>
-                format_into(@&out, "bitmap: chunk {c}: {space_error_text(why).as_view()}")
-            Finding.Stray(b) =>
-                format_into(@&out, "space: block {b} lies in no chunk")
+            Finding.TableUnreadable(d, why) =>
+                format_into(@&out, "device {d}: chunk table: {device_error_name(why)}")
+            Finding.Table(d, why) =>
+                format_into(@&out, "device {d}: chunk table: {table_error_text(why).as_view()}")
+            Finding.BitmapUnreadable(d, c, why) =>
+                format_into(@&out, "device {d}: bitmap: chunk {c}: {device_error_name(why)}")
+            Finding.Bitmap(d, c, why) =>
+                let text: String = space_error_text(why)
+                format_into(@&out, "device {d}: bitmap: chunk {c}: {text.as_view()}")
+            Finding.Stray(d, b) =>
+                format_into(@&out, "device {d}: space: block {b} lies in no chunk")
         out
+
+# The runs some states hold on one device, each once. A node already in
+# the set is not walked again: a state shares most of its tree with the one
+# before it.
+pub struct Held
+    runs: Vec<BlockRun>
+    starts: HashMapI64          # first block of each run, to its length
+
+impl Held
+    pub fn new() -> Held
+        Held { runs: vec_new<BlockRun>(), starts: hashmap_i64_new() }
+
+    # True when a run starting at `block` is in the set.
+    pub fn has(self: @Held, block: i64) -> bool
+        self.starts.contains(block)
+
+    # Add the run; false when one starting there was already held.
+    fn add(self: @&Held, start: i64, count: i64) -> bool
+        if self.starts.contains(start)
+            return false
+        self.starts.insert(start, count)
+        self.runs.push(BlockRun { start: start, count: count })
+        true
 
 # Every fault on the pool, in the order a mount meets them; none for a
 # clean pool. Err only when a device cannot be read or the set is not one
-# this stage supports.
+# a pool can be.
 pub fn pool_check<D: LabelDevice + NodeStore>(devs: [D]) -> Result<Vec<Finding>, PoolError>
-    pool_single<D>(devs)?
+    pool_devices<D>(devs)?
     var findings: Vec<Finding> = vec_new<Finding>()
     var first: Option<PoolLabel> = None
     for d in 0..devs.len
@@ -110,11 +156,35 @@ pub fn pool_check<D: LabelDevice + NodeStore>(devs: [D]) -> Result<Vec<Finding>,
     let written: i64 = LABEL_COUNT * devs.len
     if scan.copies() < written
         findings.push(Finding.Copies(scan.copies(), written))
-    let bytes: i64 = devs[0].byte_count()
-    var held: Vec<BlockRun> = vec_new<BlockRun>()
-    walk_tree<D>(@&devs[0], bytes, uber.root, @&findings, @&held)
-    check_space<D>(@&devs[0], @uber, @label, @&held, @&findings)
+    if uber.bootstrap_count == 0
+        findings.push(Finding.NoTable)
+    let states: Vec<Uberblock> = held_states<D>(devs, @uber)
+    for d in 0..devs.len
+        var held: Held = Held.new()
+        for s in 0..states.len()
+            state_runs<D>(@&devs[d], d, @states[s], @&findings, @&held)
+        check_space<D>(@&devs[d], d, @uber, @label, @&held, @&findings)
     Ok(findings)
+
+# `newest` and the states before it whose blocks its space map holds,
+# newest first: as many of the HELD_STATES groups up to `newest` as the
+# rings still hold.
+pub fn held_states<D: LabelDevice>(devs: [D], newest: @Uberblock) -> Vec<Uberblock>
+    var out: Vec<Uberblock> = vec_new<Uberblock>()
+    out.push(*newest)
+    var below: u64 = newest.txg
+    while (out.len() as u64) < HELD_STATES
+        let scan = match ring_import<D>(devs, Some(below))
+            Ok(s) => s
+            Err(_) => return out
+        let older: Uberblock = match scan.choice()
+            Ok(u) => u
+            Err(_) => return out
+        if newest.txg - older.txg >= HELD_STATES
+            return out
+        out.push(older)
+        below = older.txg
+    out
 
 # The first of the device's labels that verifies; a Finding for each that
 # does not, and for a device with none.
@@ -145,113 +215,167 @@ struct Visit
     edge: Edge
     level: Option<u8>
 
-# Verify every node `root` reaches against the Ref that names it, adding the
-# run of each node visited to `held`. A node that does not verify is
-# reported and not descended: nothing it names can be believed. A tree that
-# names more nodes than the device of `bytes` holds revisits some, and the
-# walk stops there.
-fn walk_tree<D: NodeStore>(
+# Add to `held` every run state `uber` holds on device `d`: its chunk table,
+# and each node and file record its tree reaches, each verified against
+# the Ref that names it. A node that does not verify is reported and not
+# descended: nothing it names can be believed. A tree that names more nodes
+# than the device holds revisits some, and the walk stops there.
+pub fn state_runs<D: LabelDevice + NodeStore>(
     dev: @&D,
-    bytes: i64,
-    root: Edge,
+    d: i64,
+    uber: @Uberblock,
     findings: @&Vec<Finding>,
-    held: @&Vec<BlockRun>,
+    held: @&Held,
 )
+    let bytes: i64 = dev.byte_count()
+    if uber.bootstrap_count > 0
+        held.add(uber.bootstrap[0].block as i64, 1)
     let max_nodes: i64 = bytes / (NODE_BLOCKS as i64 * BLOCK_SIZE)
+    var visited: i64 = 0
     var block: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
     var todo: Vec<Visit> = vec_new<Visit>()
-    todo.push(Visit { edge: root, level: None })
+    todo.push(Visit { edge: uber.root, level: None })
     while todo.len() > 0
-        if held.len() >= max_nodes
-            findings.push(Finding.Revisits(max_nodes))
+        if visited >= max_nodes
+            findings.push(Finding.Revisits(d, max_nodes))
             return
         let visit: Visit = todo.pop()
         let at: Laddr = visit.edge.hint.at
-        held.push(BlockRun { start: at.block as i64, count: NODE_BLOCKS as i64 })
+        if not held.add(at.block as i64, NODE_BLOCKS as i64)
+            continue
+        visited += 1
         let view = match node_verified<D>(dev, @visit.edge, block[0..NODE_SIZE])
             Ok(v) => v
             Err(fault) =>
                 match fault
-                    NodeFault.Unreadable(why) => findings.push(Finding.Unreadable(at, why))
-                    NodeFault.Damaged(why) => findings.push(Finding.Node(at, why))
+                    NodeFault.Unreadable(why) => findings.push(Finding.Unreadable(d, at, why))
+                    NodeFault.Damaged(why) => findings.push(Finding.Node(d, at, why))
                 continue
         let level: u8 = view.header.level
         let expected: u8 = visit.level.unwrap_or(level)
         if level != expected
-            findings.push(Finding.Level(at, level))
+            findings.push(Finding.Level(d, at, level))
             continue
         let count: i64 = view.header.count as i64
         if level == 0
             match decode_leaf_body(view.body, view.places, count)
-                Ok(_) => pass
-                Err(why) => findings.push(Finding.Body(at, why))
+                Ok(items) =>
+                    for i in 0..items.len()
+                        leaf_record<D>(dev, d, at, @items[i], findings, held)
+                Err(why) => findings.push(Finding.Body(d, at, why))
             continue
         match decode_branch_body(view.body, view.places, count)
             Ok(children) =>
                 for i in 0..children.len()
                     let child: Edge = Edge { want: children[i].want, hint: children[i].hint }
                     todo.push(Visit { edge: child, level: Some(level - 1) })
-            Err(why) => findings.push(Finding.Body(at, why))
+            Err(why) => findings.push(Finding.Body(d, at, why))
 
-# Load the chunk table and every chunk's bitmap, and compare each bitmap
-# with the runs the pool holds: the tree's nodes and the table's block.
+# Hold and verify the record a leaf item names, when it is an Extent item.
+fn leaf_record<D: LabelDevice>(
+    dev: @&D,
+    d: i64,
+    node: Laddr,
+    item: @LeafEntry,
+    findings: @&Vec<Finding>,
+    held: @&Held,
+)
+    if not is_extent_key(item.key)
+        return
+    if item.value.len != EDGE_SIZE
+        findings.push(Finding.Extent(d, node, FormatError.BadLength(item.value.len as u32)))
+        return
+    let edge: Edge = match edge_decode(item.value)
+        Ok(e) => e
+        Err(why) =>
+            findings.push(Finding.Extent(d, node, why))
+            return
+    let stored: i64 = edge.want.stored_len as i64
+    match record_check(@edge.want, stored, MAX_RECORD_SIZE)
+        Ok(_) => pass
+        Err(why) =>
+            findings.push(Finding.Extent(d, node, why))
+            return
+    let at: Laddr = edge.hint.at
+    let blocks: i64 = record_blocks(@edge.want) as i64
+    if not held.add(at.block as i64, blocks)
+        return
+    let byte: i64 = match block_byte(at.block, blocks, dev.byte_count())
+        Some(b) => b
+        None =>
+            findings.push(Finding.RecordUnreadable(d, at, DeviceError.OutOfRange))
+            return
+    var buf: Vec<u8> = vec_zeroed<u8>(blocks * BLOCK_SIZE)
+    match dev.read_at(byte, buf[0..buf.len()])
+        Ok(_) => pass
+        Err(why) =>
+            findings.push(Finding.RecordUnreadable(d, at, why))
+            return
+    match record_matches(buf[0..stored], @edge.want)
+        Ok(same) =>
+            if not same
+                findings.push(Finding.Record(d, at))
+        Err(why) => findings.push(Finding.Extent(d, node, why))
+
+# Load the chunk table and every chunk's bitmap from device `d`, and
+# compare each bitmap with the runs the held states hold.
 fn check_space<D: LabelDevice>(
     dev: @&D,
+    d: i64,
     uber: @Uberblock,
     label: @PoolLabel,
-    held: @&Vec<BlockRun>,
+    held: @&Held,
     findings: @&Vec<Finding>,
 )
     if uber.bootstrap_count == 0
-        findings.push(Finding.NoTable)
         return
     let bytes: i64 = dev.byte_count()
     let table_at: i64 = match block_byte(uber.bootstrap[0].block, 1, bytes)
         Some(b) => b
         None =>
-            findings.push(Finding.TableUnreadable(DeviceError.OutOfRange))
+            findings.push(Finding.TableUnreadable(d, DeviceError.OutOfRange))
             return
-    held.push(BlockRun { start: table_at / BLOCK_SIZE, count: 1 })
     var block: [4096]u8 = [0; 4096]
     match dev.read_at(table_at, @block)
         Ok(_) => pass
         Err(why) =>
-            findings.push(Finding.TableUnreadable(why))
+            findings.push(Finding.TableUnreadable(d, why))
             return
     let table: ChunkTable = match chunk_table_open(@block, uber.txg)
         Ok(t) => t
         Err(why) =>
-            findings.push(Finding.Table(why))
+            findings.push(Finding.Table(d, why))
             return
     let chunk_blocks: i64 = label.chunk_blocks as i64
     let header_len: i64 = bitmap_header_blocks(chunk_blocks) * BLOCK_SIZE
     var header: Vec<u8> = vec_zeroed<u8>(header_len)
-    var placed: Vec<bool> = vec_zeroed<bool>(held.len())
+    let runs_held: @Vec<BlockRun> = @held.runs
+    var placed: Vec<bool> = vec_zeroed<bool>(runs_held.len())
     for c in 0..table.items.len()
         let item: ChunkItem = table.items[c]
         let at: i64 = match block_byte(item.stripes[0].block, chunk_blocks, bytes)
             Some(b) => b
             None =>
-                findings.push(Finding.BitmapUnreadable(c, DeviceError.OutOfRange))
+                findings.push(Finding.BitmapUnreadable(d, c, DeviceError.OutOfRange))
                 continue
         let start: i64 = at / BLOCK_SIZE
         var runs: Vec<BlockRun> = vec_new<BlockRun>()
-        for r in 0..held.len()
-            let run_start: i64 = held[r].start
+        for r in 0..runs_held.len()
+            let run_start: i64 = runs_held[r].start
             if run_start >= start and run_start < start + chunk_blocks
-                runs.push(BlockRun { start: run_start - start, count: held[r].count })
+                runs.push(BlockRun { start: run_start - start, count: runs_held[r].count })
                 placed.set(r, true)
         match dev.read_at(at, header[0..header_len])
             Ok(_) => pass
             Err(why) =>
-                findings.push(Finding.BitmapUnreadable(c, why))
+                findings.push(Finding.BitmapUnreadable(d, c, why))
                 continue
         match ChunkBitmap.load(chunk_blocks, @item, header[0..header_len])
             Ok(bm) =>
                 match bm.check(runs[0..runs.len()])
                     Ok(_) => pass
-                    Err(why) => findings.push(Finding.Bitmap(c, why))
-            Err(why) => findings.push(Finding.Bitmap(c, why))
-    for r in 0..held.len()
+                    Err(why) => findings.push(Finding.Bitmap(d, c, why))
+            Err(why) => findings.push(Finding.Bitmap(d, c, why))
+    for r in 0..runs_held.len()
         if not placed.get(r)
-            findings.push(Finding.Stray(held[r].start as u64))
+            findings.push(Finding.Stray(d, runs_held[r].start as u64))

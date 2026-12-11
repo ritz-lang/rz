@@ -168,11 +168,11 @@ superseded root directory and grows.
 goliath2 format pool.img --size 64M    # four labels, an empty tree, txg 1
 goliath2 check pool.img                # one line per fault; exit 1 if any
 goliath2 dump pool.img --tree          # or --labels, --uberblocks; all by default
+goliath2 format a.img b.img --size 64M # a Mirror(2) pool; check and dump take both
 ```
 
-`check` and `dump` open the image read-only. `check` exits 0 for a clean
-pool, 1 when it finds a fault and 2 when it cannot run at all. One device
-for now; a `Mirror(2)` pool will take two image paths.
+`check` and `dump` open the images read-only. `check` exits 0 for a clean
+pool, 1 when it finds a fault and 2 when it cannot run at all.
 
 ## License
 
