@@ -1,13 +1,14 @@
 # test/test_convert.ritz - a decoded WAV, whole, in the output format.
 
 import ritzlib.endian { endian_read_u16_le }
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.result { Result }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
-import audio.convert { decode_to_output }
+import audio.convert { ConvertError, OutputReader, decode_to_output }
 import audio.decoder { AudioFormat, Decoder, DecodeError }
+import audio.probe { AnyDecoder, open_decoder }
 import audio.sample { SampleEncoding }
 import audio.wav { WavDecoder }
 import test.support.fixture { fixture }
@@ -108,4 +109,194 @@ fn test_convert_passes_on_the_decoders_error() -> i32
 [[test]]
 fn test_convert_passes_on_the_resamplers_error() -> i32
     fails_with(0, "a rate of 0 Hz is not supported")
+    0
+
+
+# The decoder `open_decoder` picks for `file`.
+[[test_helper]]
+fn opened(file: [u8]) -> AnyDecoder
+    match open_decoder(file)
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the fixture opens"
+            unreachable("the assert stops the test")
+
+
+# A reader over the decoder for `file`.
+[[test_helper]]
+fn reader_of(file: [u8]) -> OutputReader<AnyDecoder>
+    match OutputReader.new(opened(file))
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the stream's rate and channels resample"
+            unreachable("the assert stops the test")
+
+
+# All of `reader`'s output, read `chunk` samples at a time.
+[[test_helper]]
+fn read_all(reader: @&OutputReader<AnyDecoder>, chunk: i64) -> Vec<i16>
+    var out: Vec<i16> = vec_new<i16>()
+    var buf: Vec<i16> = vec_zeroed<i16>(chunk)
+    let window: [i16] = @buf
+    loop
+        match reader.read(window)
+            Ok(n) =>
+                if n == 0
+                    break
+                assert n % 2 == 0, "whole stereo frames"
+                out.push_span(window[0..n])
+            Err(_) =>
+                assert false, "every read succeeds"
+                break
+    out
+
+
+# Fixture `name` read through an OutputReader `chunk` samples at a time
+# gives what `decode_to_output` gives for the whole stream, sample for sample.
+[[test_helper]]
+fn streams_like_whole(name: StrView, chunk: i64)
+    let file: String = fixture(name)
+    let bytes: [u8] = file.as_view().as_bytes()
+    var dec: AnyDecoder = opened(bytes)
+    let whole: Vec<i16> = match decode_to_output(@&dec)
+        Ok(out) => out
+        Err(_) =>
+            assert false, "the whole stream converts"
+            return
+    var reader = reader_of(bytes)
+    let got: Vec<i16> = read_all(@&reader, chunk)
+    assert got.len() == whole.len(), "as many samples as the whole conversion"
+    assert reader.frames() * 2 == whole.len(), "frames() is the output's length"
+    for i in 0..whole.len()
+        assert got[i] == whole[i], "each sample as the whole conversion has it"
+
+
+[[test]]
+fn test_output_reader_streams_48k_wav_unchanged() -> i32
+    streams_like_whole("pcm16_stereo.wav", 6)
+    0
+
+
+[[test]]
+fn test_output_reader_streams_resampled_mp3_like_whole() -> i32
+    streams_like_whole("l3_44k_joint.mp3", 4096)
+    streams_like_whole("l3_44k_joint.mp3", 2)
+    0
+
+
+[[test]]
+fn test_output_reader_streams_resampled_flac_like_whole() -> i32
+    # 96 kHz mono: downsampled and mixed to stereo, in odd-sized reads.
+    streams_like_whole("flac_l5_mono24.flac", 333)
+    0
+
+
+[[test]]
+fn test_output_reader_reads_whole_frames_only() -> i32
+    let file: String = fixture("pcm16_stereo.wav")
+    var reader = reader_of(file.as_view().as_bytes())
+    var buf: [3]i16 = [0; 3]
+    let three: [i16] = @buf
+    match reader.read(three)
+        Ok(n) =>
+            assert n == 2, "one frame of the three samples' room"
+        Err(_) =>
+            assert false, "the read succeeds"
+    match reader.read(three[0..1])
+        Ok(_) =>
+            assert false, "one sample holds no frame"
+        Err(e) =>
+            match e
+                Decode(d) =>
+                    match d
+                        BufferTooSmall(len) =>
+                            assert len == 1, "the buffer's length"
+                        _ =>
+                            assert false, "BufferTooSmall"
+                Resample(_) =>
+                    assert false, "a decode error"
+    0
+
+
+[[test]]
+fn test_output_reader_seek_plays_from_the_frame() -> i32
+    let file: String = fixture("pcm16_stereo.wav")
+    var reader = reader_of(file.as_view().as_bytes())
+    let whole: Vec<i16> = read_all(@&reader, 64)
+    match reader.seek(2)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "frame 2 is in range"
+    let rest: Vec<i16> = read_all(@&reader, 64)
+    assert rest.len() == whole.len() - 4, "from frame 2 to the end"
+    for i in 0..rest.len()
+        assert rest[i] == whole[i + 4], "the stream from frame 2"
+    0
+
+
+[[test]]
+fn test_output_reader_seek_to_zero_replays_a_resampled_stream() -> i32
+    let file: String = fixture("l3_44k_joint.mp3")
+    var reader = reader_of(file.as_view().as_bytes())
+    let first: Vec<i16> = read_all(@&reader, 1000)
+    match reader.seek(0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "frame 0 is in range"
+    let again: Vec<i16> = read_all(@&reader, 1000)
+    assert again.len() == first.len(), "the whole stream again"
+    for i in 0..first.len()
+        assert again[i] == first[i], "the same samples"
+    0
+
+
+[[test]]
+fn test_output_reader_seek_refuses_past_the_end() -> i32
+    let file: String = fixture("pcm16_stereo.wav")
+    var reader = reader_of(file.as_view().as_bytes())
+    match reader.seek(reader.frames() + 1)
+        Ok(_) =>
+            assert false, "past the end"
+        Err(e) =>
+            match e
+                Decode(d) =>
+                    match d
+                        SeekPastEnd(f) =>
+                            assert f == reader.frames() + 1, "the frame asked for"
+                        _ =>
+                            assert false, "SeekPastEnd"
+                Resample(_) =>
+                    assert false, "a decode error"
+    match reader.seek(-1)
+        Ok(_) =>
+            assert false, "before the start"
+        Err(_) => pass
+    0
+
+
+[[test]]
+fn test_output_reader_refuses_a_rate_it_cannot_resample() -> i32
+    match OutputReader.new(FailingDecoder { rate: 0 })
+        Ok(_) =>
+            assert false, "a rate of 0 does not resample"
+        Err(e) =>
+            let words: String = e.describe()
+            assert words.as_view().eq("a rate of 0 Hz is not supported"), "the resampler's words"
+    0
+
+
+[[test]]
+fn test_output_reader_passes_on_the_decoders_error() -> i32
+    let dec = FailingDecoder { rate: 44100 }
+    var reader: OutputReader<FailingDecoder> = match OutputReader.new(dec)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "44.1 kHz resamples"
+            return 1
+    var buf: [8]i16 = [0; 8]
+    match reader.read(@buf)
+        Ok(_) =>
+            assert false, "the decoder's failure reaches the reader"
+        Err(e) =>
+            assert e.describe().as_view().eq("the file ends inside a chunk"), "the decoder's words"
     0

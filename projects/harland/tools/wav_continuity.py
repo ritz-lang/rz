@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""wav_continuity.py: is a captured tone continuous, with no gap or repeat?
+"""wav_continuity.py: is a captured stream continuous, with no gap or repeat?
 
 QEMU's `-audiodev wav` writes what the HD Audio codec handed it. A stutter
 is a run of silence inside the tone (a gap), or a jump in the waveform
@@ -15,11 +15,17 @@ Two signals, one per mode:
          Any other step is a drop or a repeat, found to the frame; a
          capture that does not begin at 1 lost the stream's start.
 
+  match  the capture holds --reference, raw s16le stereo PCM (what jamz
+         played, decoded on the host), each sample within --max-diff
+         steps: after however much silence the codec began with, every
+         frame, once and in order.
+
 In tone mode the active region runs from the first sample louder than
 SILENCE to the last; in ramp mode from the first non-zero frame to the
 last. Findings name the frame's index in the file. Silence inside it longer than GAP_FRAMES frames is a gap.
 
     wav_continuity.py tone|ramp WAV [--frames N] [--tolerance PCT]
+    wav_continuity.py match WAV --reference S16 [--max-diff N]
 
 Prints one line per finding and a verdict; exits 0 when continuous (and,
 with --frames, within PCT percent of N frames long), 1 when not, 2 when the
@@ -44,6 +50,9 @@ SILENCE = 64
 GAP_FRAMES = 4
 RAMP_MOD = 65536
 MAX_FINDINGS = 20
+# A sample this loud or louder starts a stream: the codec's silence is 0,
+# and a decode within --max-diff of the reference may differ by a step.
+START_LEVEL = 3
 
 
 @dataclass
@@ -154,13 +163,59 @@ def check_ramp(cap: Capture, v: Verdict) -> None:
                    f"at frame {i} ({i / cap.rate:.4f} s)")
 
 
+def read_s16_stereo(data: bytes) -> tuple[list[int], list[int]]:
+    """Raw s16le stereo PCM, split into left and right."""
+    frames = len(data) // 4
+    samples = struct.unpack_from(f"<{frames * 2}h", data, 0)
+    return list(samples[0::2]), list(samples[1::2])
+
+
+def first_loud(left: list[int], right: list[int]) -> int:
+    """The first frame with a sample of START_LEVEL or louder; -1 if none."""
+    for i, (a, b) in enumerate(zip(left, right)):
+        if abs(a) >= START_LEVEL or abs(b) >= START_LEVEL:
+            return i
+    return -1
+
+
+def check_match(cap: Capture, ref_left: list[int], ref_right: list[int], max_diff: int,
+                v: Verdict) -> None:
+    ref_lo = first_loud(ref_left, ref_right)
+    cap_lo = first_loud(cap.left, cap.right)
+    if ref_lo < 0:
+        v.note("the reference is silent")
+        return
+    if cap_lo < 0:
+        v.note("no stream: the capture is silent")
+        return
+    start = cap_lo - ref_lo
+    if start < 0:
+        v.note(f"start: the capture's sound begins {-start} frames before the reference's could")
+        return
+    v.first = start
+    for i in range(len(ref_left)):
+        at = start + i
+        if at >= len(cap.left):
+            v.note(f"short: the capture ends at reference frame {i} of {len(ref_left)}")
+            return
+        dl = cap.left[at] - ref_left[i]
+        dr = cap.right[at] - ref_right[i]
+        if abs(dl) > max_diff or abs(dr) > max_diff:
+            v.note(f"differs: reference frame {i} (file frame {at}) is off by {dl}, {dr}")
+        v.frames += 1
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("mode", choices=("tone", "ramp"))
+    ap.add_argument("mode", choices=("tone", "ramp", "match"))
     ap.add_argument("wav")
     ap.add_argument("--frames", type=int, default=0, help="the frames the tone should last")
     ap.add_argument("--tolerance", type=float, default=1.0, help="percent of --frames")
+    ap.add_argument("--reference", help="match: the raw s16le stereo PCM the capture must hold")
+    ap.add_argument("--max-diff", type=int, default=0, help="match: steps a sample may differ by")
     args = ap.parse_args(argv)
+    if args.mode == "match" and not args.reference:
+        ap.error("match needs --reference")
     try:
         with open(args.wav, "rb") as f:
             cap = read_wav(f.read())
@@ -168,7 +223,16 @@ def main(argv: list[str]) -> int:
         print(f"FAIL: {args.wav}: {e}")
         return 2
     v = Verdict()
-    (check_tone if args.mode == "tone" else check_ramp)(cap, v)
+    if args.mode == "match":
+        try:
+            with open(args.reference, "rb") as f:
+                ref_left, ref_right = read_s16_stereo(f.read())
+        except OSError as e:
+            print(f"FAIL: {args.reference}: {e}")
+            return 2
+        check_match(cap, ref_left, ref_right, args.max_diff, v)
+    else:
+        (check_tone if args.mode == "tone" else check_ramp)(cap, v)
     for msg in v.findings:
         print(msg)
     if v.breaks > len(v.findings):

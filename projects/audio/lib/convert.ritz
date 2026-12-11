@@ -1,12 +1,13 @@
-# lib/convert.ritz - a whole decoded stream in the output format, 48 kHz
-# stereo s16, ready for `pcm_play` once it is bytes.
+# lib/convert.ritz - a decoded stream in the output format, 48 kHz stereo
+# s16: whole, ready for `pcm_play` once it is bytes, or a buffer at a time
+# for a player that streams it.
 
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.result { Result }
 import ritzlib.string { String }
 
 import decoder { AudioFormat, Decoder, DecodeError }
-import resample { Resampler, ResampleError }
+import resample { OUTPUT_CHANNELS, OUTPUT_RATE, Resampler, ResampleError }
 
 # Samples decoded per push to the resampler.
 const READ_SAMPLES: i64 = 4096
@@ -48,3 +49,119 @@ pub fn decode_to_output<D: Decoder>(dec: @&D) -> Result<Vec<i16>, ConvertError>
     match resampler.finish(@&out)
         Ok(_) => Ok(out)
         Err(e) => Err(ConvertError.Resample(e))
+
+
+# A decoder's stream in the output format, read a buffer at a time: from
+# the start, sample for sample what `decode_to_output` gives. Owns the
+# decoder.
+pub struct OutputReader<D>
+    dec: D
+    rate: i64                   # the decoder's frames per second
+    frames: i64                 # the whole stream's length in output frames
+    resampler: Resampler
+    flushed: bool               # the decoder has ended and its last outputs are made
+    made: Vec<i16>              # output samples made and not yet all read
+    taken: i64                  # how many of `made` have been read
+    input: Vec<i16>             # one read's worth from the decoder
+
+impl<D: Decoder> OutputReader<D>
+    # A reader at `dec`'s read position. Err is the resampler's when it
+    # cannot take the stream's rate or channels.
+    pub fn new(dec: D) -> Result<OutputReader<D>, ConvertError>
+        let info: AudioFormat = dec.format()
+        let resampler: Resampler = resampler_for(info)?
+        Ok(OutputReader {
+            dec: dec,
+            rate: info.rate,
+            frames: output_frames(info),
+            resampler: resampler,
+            flushed: false,
+            made: vec_new<i16>(),
+            taken: 0,
+            input: vec_zeroed<i16>(READ_SAMPLES),
+        })
+
+    # The decoder, to ask what it is decoding.
+    pub fn decoder(self: @OutputReader<D>) -> @D
+        @self.dec
+
+    # The whole stream's length in 48 kHz frames.
+    pub fn frames(self: @OutputReader<D>) -> i64
+        self.frames
+
+    # Fills the front of `out` with whole stereo frames: Ok(samples
+    # written), short only at the end of the stream and 0 after it.
+    # Decode(BufferTooSmall) when `out` holds no whole frame; otherwise Err
+    # is the decoder's or the resampler's error.
+    pub fn read(self: @&OutputReader<D>, out: [i16]) -> Result<i64, ConvertError>
+        let room: i64 = out.len - out.len % OUTPUT_CHANNELS
+        if room == 0
+            return Err(ConvertError.Decode(DecodeError.BufferTooSmall(out.len)))
+        var written: i64 = 0
+        while written < room
+            if self.taken == self.made.len()
+                if not self.make_more()?
+                    break
+            var n: i64 = self.made.len() - self.taken
+            if n > room - written
+                n = room - written
+            for i in 0..n
+                out[written + i] = self.made[self.taken + i]
+            self.taken += n
+            written += n
+        Ok(written)
+
+    # Makes `frame` the next 48 kHz frame `read` gives: exactly, for a
+    # stream at 48 kHz, else the output frame at the input frame at or
+    # before its instant, the filter started afresh there.
+    # Decode(SeekPastEnd) when `frame` is negative or past the end.
+    pub fn seek(self: @&OutputReader<D>, frame: i64) -> Result<(), ConvertError>
+        if frame < 0 or frame > self.frames
+            return Err(ConvertError.Decode(DecodeError.SeekPastEnd(frame)))
+        let input_frame: i64 = frame * self.rate / OUTPUT_RATE
+        match self.dec.seek(input_frame)
+            Ok(_) => pass
+            Err(e) => return Err(ConvertError.Decode(e))
+        self.resampler = resampler_for(self.dec.format())?
+        self.flushed = false
+        self.made.clear()
+        self.taken = 0
+        Ok(())
+
+    # Refills `made` from the decoder: true, or false once every output
+    # has been made and read.
+    fn make_more(self: @&OutputReader<D>) -> Result<bool, ConvertError>
+        self.made.clear()
+        self.taken = 0
+        let window: [i16] = @self.input
+        while self.made.len() == 0
+            if self.flushed
+                return Ok(false)
+            let n: i64 = match self.dec.read(window)
+                Ok(n) => n
+                Err(e) => return Err(ConvertError.Decode(e))
+            var pushed: Result<(), ResampleError> = Ok(())
+            if n == 0
+                pushed = self.flush()
+            else
+                pushed = self.resampler.push(window[0..n], @&self.made)
+            match pushed
+                Ok(_) => pass
+                Err(e) => return Err(ConvertError.Resample(e))
+        Ok(true)
+
+    fn flush(self: @&OutputReader<D>) -> Result<(), ResampleError>
+        self.flushed = true
+        self.resampler.flush(@&self.made)
+
+
+fn resampler_for(info: AudioFormat) -> Result<Resampler, ConvertError>
+    match Resampler.new(info.rate, info.channels)
+        Ok(r) => Ok(r)
+        Err(e) => Err(ConvertError.Resample(e))
+
+
+# The frames `info`'s stream makes at 48 kHz: what `finish` brings the
+# resampler's output to.
+fn output_frames(info: AudioFormat) -> i64
+    (info.frames * OUTPUT_RATE + info.rate - 1) / info.rate

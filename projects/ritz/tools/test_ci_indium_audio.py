@@ -17,8 +17,8 @@ What these pin:
     same HDA devices on a `none` audiodev, so the Prism window is still the
     machine the gate boots (test_ci_indium_prism.py compares the two);
   * the gate's dev-box boot of the shell machine
-    (projects/indium/tools/devbox_smoke.sh) runs jamz and checks its stream
-    completes and the machine is still up after it, so the driver is
+    (projects/indium/tools/devbox_smoke.sh) runs jamz on an MP3 and checks it
+    plays to its end and the machine is still up after it, so the driver is
     proved on the machine a person boots;
   * every one of those machines, and harland's HDA boot test, takes its
     HD Audio devices from projects/harland/tools/hda_qemu.sh: one
@@ -127,8 +127,8 @@ def test_the_gate_boots_the_same_hda_silently():
 
     session = DEVBOX_SCRIPT.read_text()
     session = session[session.index("DEVBOX_SESSION = ["):]
-    assert '("jamz", ' in session, "devbox_smoke.sh's session no longer runs jamz"
-    assert 'contains("jamz: 1000 Hz 200 ms")' in session
+    assert '(f"jamz {JAMZ_SONG}", ' in session, "devbox_smoke.sh's session no longer runs jamz"
+    assert 'contains("[1/1] l3_48k_320  0:00")' in session, "jamz names the track it plays"
     assert 'only("jamz-left-it-up")' in session, "jamz must leave the machine up"
 
     # One HD Audio definition serves every machine, the HDA boot test's too.

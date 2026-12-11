@@ -1,0 +1,187 @@
+# Tests for jamz.play: the loop from files to an output stream. Each case
+# plays in a child (testlib.capture) with raw PCM on stdout and the status
+# on stderr, as `jamz --raw` does; keys come from a pipe standing in for the
+# terminal.
+import ritzlib.endian { endian_read_u16_le }
+import ritzlib.fd { Pipe, fd_stderr, fd_stdout, pipe }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Bytes }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.termsession { KeyReader, key_reader }
+import ritzlib.testlib { Captured, capture }
+
+import audio.convert { decode_to_output }
+import audio.probe { AnyDecoder, open_decoder }
+import jamz.device { RawOut }
+import jamz.play { Console, PlayError, play }
+import test.support.fake_out { fake_out }
+
+const WAV_48K: StrView = "test/fixtures/pcm16_stereo.wav"
+const MP3_44K: StrView = "test/fixtures/l3_44k_joint.mp3"
+const MP3_48K: StrView = "test/fixtures/l3_48k_320.mp3"
+const NOT_AUDIO: StrView = "test/test_play.ritz"
+const MISSING: StrView = "test/fixtures/no_such_file.flac"
+
+const PLAYED: i32 = 0
+const FAILED: i32 = 1
+
+# What a body's run of `play` came to, as its exit status; the error's
+# words go to stderr.
+fn outcome(r: Result<(), PlayError>) -> i32
+    match r
+        Ok(_) => PLAYED
+        Err(e) =>
+            let words: String = e.describe()
+            eprint("error: {words.as_view()}\n")
+            FAILED
+
+# A console with no keys writing to stderr, as when nothing is a terminal.
+fn quiet_console() -> Console
+    Console.new(None, fd_stderr(), false)
+
+# A key reader over a pipe that holds `typed`, already written and closed.
+fn typed_keys(typed: StrView) -> KeyReader
+    match pipe()
+        Ok(p) =>
+            var keys: Pipe = p
+            match keys.write.write_str(typed)
+                Ok(_) => pass
+                Err(_) => pass
+            keys.write.close()
+            key_reader(keys.read.raw())
+        Err(_) => key_reader(-1)
+
+fn play_wav_then_mp3() -> i32
+    var console = quiet_console()
+    var files: [2]StrView = [WAV_48K, MP3_44K]
+    outcome(play(@files, RawOut.new(fd_stdout()), @&console))
+
+fn play_mp3_then_not_audio() -> i32
+    var console = quiet_console()
+    var files: [2]StrView = [MP3_48K, NOT_AUDIO]
+    outcome(play(@files, RawOut.new(fd_stdout()), @&console))
+
+fn play_two_mp3s() -> i32
+    var console = quiet_console()
+    var files: [2]StrView = [MP3_48K, MP3_44K]
+    outcome(play(@files, RawOut.new(fd_stdout()), @&console))
+
+fn play_missing() -> i32
+    var console = quiet_console()
+    var files: [1]StrView = [MISSING]
+    outcome(play(@files, RawOut.new(fd_stdout()), @&console))
+
+fn play_into_a_failing_output() -> i32
+    var console = quiet_console()
+    var files: [1]StrView = [WAV_48K]
+    outcome(play(@files, fake_out(true), @&console))
+
+fn play_then_q() -> i32
+    var console = Console.new(Some(typed_keys("q")), fd_stderr(), false)
+    var files: [1]StrView = [MP3_44K]
+    outcome(play(@files, RawOut.new(fd_stdout()), @&console))
+
+fn play_then_space_then_q() -> i32
+    var console = Console.new(Some(typed_keys(" q")), fd_stderr(), true)
+    var files: [1]StrView = [MP3_44K]
+    outcome(play(@files, RawOut.new(fd_stdout()), @&console))
+
+# `body` run in a child; fails the calling test when it does not run.
+[[test_helper]]
+fn ran(body: fn() -> i32) -> Captured
+    match capture(body)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the child runs"
+            unreachable("the assert stops the test")
+
+# `path` decoded whole and resampled: the s16 samples jamz must play.
+[[test_helper]]
+fn converted(path: StrView) -> Vec<i16>
+    let file: String = match read_file(path)
+        Ok(b) => b
+        Err(_) =>
+            assert false, "the fixture reads"
+            return vec_new<i16>()
+    var dec: AnyDecoder = match open_decoder(file.as_view().as_bytes())
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the fixture opens"
+            return vec_new<i16>()
+    match decode_to_output(@&dec)
+        Ok(out) => out
+        Err(_) =>
+            assert false, "the fixture converts"
+            vec_new<i16>()
+
+# `pcm` from byte `from` holds `want`'s samples, little-endian.
+[[test_helper]]
+fn pcm_holds(pcm: [u8], from: i64, want: @Vec<i16>)
+    assert pcm.len >= from + want.len() * 2, "room for every sample"
+    for i in 0..want.len()
+        assert endian_read_u16_le(pcm, from + i * 2) as i16 == want[i], "each sample in order"
+
+[[test]]
+fn test_play_streams_every_file_in_order_as_raw_pcm() -> i32
+    let c: Captured = ran(play_wav_then_mp3)
+    assert c.status.exit_code == PLAYED, "both files play"
+    let wav: Vec<i16> = converted(WAV_48K)
+    let mp3: Vec<i16> = converted(MP3_44K)
+    let pcm: [u8] = c.output()
+    assert pcm.len == (wav.len() + mp3.len()) * 2, "every sample of both, nothing between"
+    pcm_holds(pcm, 0, @wav)
+    pcm_holds(pcm, wav.len() * 2, @mp3)
+    0
+
+[[test]]
+fn test_play_names_each_track_once_without_a_terminal() -> i32
+    let c: Captured = ran(play_two_mp3s)
+    let log: StrView = c.err_output().as_strview()
+    assert log.eq("[1/2] l3_48k_320  0:00\n[2/2] l3_44k_joint  0:00\n"), "a line per track"
+    0
+
+[[test]]
+fn test_play_bad_file_names_the_file_and_the_error() -> i32
+    let c: Captured = ran(play_mp3_then_not_audio)
+    assert c.status.exit_code == FAILED, "Ritz source does not play"
+    let log: StrView = c.err_output().as_strview()
+    assert log.ends_with("error: test/test_play.ritz: not WAV, FLAC or MP3\n"), "the file and why"
+    assert c.output().len > 0, "the good file before it played"
+    0
+
+[[test]]
+fn test_play_missing_file_names_the_file() -> i32
+    let c: Captured = ran(play_missing)
+    assert c.status.exit_code == FAILED, "no such file"
+    let log: StrView = c.err_output().as_strview()
+    assert log.starts_with("error: test/fixtures/no_such_file.flac: "), "the file named"
+    0
+
+[[test]]
+fn test_play_output_failure_is_reported() -> i32
+    let c: Captured = ran(play_into_a_failing_output)
+    assert c.status.exit_code == FAILED, "the stream refuses"
+    let log: StrView = c.err_output().as_strview()
+    assert log.contains("error: the audio output failed: "), "the output named"
+    0
+
+[[test]]
+fn test_play_q_quits_before_the_end() -> i32
+    let c: Captured = ran(play_then_q)
+    assert c.status.exit_code == PLAYED, "q quits cleanly"
+    assert c.output().len < converted(MP3_44K).len() * 2, "the rest is not played"
+    0
+
+[[test]]
+fn test_play_space_pauses_and_the_live_line_says_so() -> i32
+    let c: Captured = ran(play_then_space_then_q)
+    assert c.status.exit_code == PLAYED, "space, then q"
+    let screen: StrView = c.err_output().as_strview()
+    let paused: StrView = "\r\x1b[K[1/1] l3_44k_joint  0:00 / 0:00  paused"
+    assert screen.contains(paused), "the paused line, redrawn in place"
+    assert screen.ends_with("\n"), "the line ended on quit"
+    0

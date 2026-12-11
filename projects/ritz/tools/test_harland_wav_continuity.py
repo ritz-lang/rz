@@ -95,3 +95,37 @@ def test_each_break_is_found_where_it_was_made(wc, tmp_path, capsys):
     path = tmp_path / "x.wav"
     path.write_bytes(b"nope")
     assert wc.main(["tone", str(path)]) == 2, "not a wav"
+
+
+def _s16(left: list[int], right: list[int]) -> bytes:
+    return b"".join(struct.pack("<hh", a, b) for a, b in zip(left, right))
+
+
+def _match_cases():
+    """(name, capture left, capture right, max diff, exit status). The
+    reference is a sine on the left and a ramp on the right, 4800 frames."""
+    ref_l, ref_r = _sine(4800), _ramp(4800, 100)
+    near_l = [x - (1 if x > 0 else -1) if i % 3 == 0 else x for i, x in enumerate(ref_l)]
+    off_by_2 = ref_l[:1000] + [ref_l[1000] - 2] + ref_l[1001:]
+    dropped = ref_l[:2000] + ref_l[2001:] + [0]
+    return [
+        # jamz play's boot test: the decoded file after the codec's silence,
+        # each sample within 1 step.
+        ("found after leading silence", [0] * 777 + near_l + [0] * 300,
+         [0] * 777 + ref_r + [0] * 300, 1, 0),
+        ("a sample off by 2", [0] * 50 + off_by_2, [0] * 50 + ref_r, 1, 1),
+        ("a dropped frame", [0] * 50 + dropped, [0] * 50 + ref_r, 1, 1),
+        ("the end cut off", [0] * 50 + ref_l[:4000], [0] * 50 + ref_r[:4000], 1, 1),
+        ("a silent capture", [0] * 1000, [0] * 1000, 1, 1),
+    ]
+
+
+def test_match_finds_the_reference_or_says_where_it_differs(wc, tmp_path, capsys):
+    ref = tmp_path / "ref.s16"
+    ref.write_bytes(_s16(_sine(4800), _ramp(4800, 100)))
+    for name, left, right, max_diff, want in _match_cases():
+        got = _run(wc, tmp_path, "match", left, right, "--reference", str(ref),
+                   "--max-diff", str(max_diff))
+        out = capsys.readouterr().out
+        assert got == want, (name, out)
+        assert ("PASS" in out) == (want == 0), (name, out)
