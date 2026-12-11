@@ -139,6 +139,7 @@ SOURCES = \
 	slot_narrowing \
 	struct_cast \
 	float_compare \
+	array_compare \
 	tail_value \
 	trait_bound \
 	wrapping \

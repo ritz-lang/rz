@@ -603,6 +603,23 @@ class TypeQueriesMixin:
             return rast.NamedType(t1.span, 'f64', [])
         return t2 if isinstance(t1, FloatLitType) else t1
 
+    def _check_comparison(self, expr: rast.BinOp, left: rast.Type, right: rast.Type):
+        """The operands of `==` `!=` `<` `<=` `>` `>=`.  A whole array is none,
+        whatever spells it (a call's result, an arm's value, a row of a 2-D
+        array): refused at the first such operand.  Compare `[u8]` views of
+        them (`a.eq(@b)`) or their elements.  An f32 against an f64 asks for
+        `as` (§7.2), on every compile, not just --check-types."""
+        for side, ty in ((expr.left, left), (expr.right, right)):
+            if isinstance(self._resolve_alias(ty), rast.ArrayType):
+                self._slot_error(array_rules.WHOLE_ARRAY_NOT_A_VALUE, side.span)
+                return
+        mixed = self._mixed_float_widths(left, right)
+        if mixed:
+            self._slot_error(float_rules.mixed_float_compare(*mixed), expr.span)
+        elif not self._types_compatible(left, right):
+            self._error(f"cannot compare {self._type_str(left)} "
+                        f"with {self._type_str(right)}", expr.span)
+
     def _mixed_float_widths(self, t1: rast.Type, t2: rast.Type):
         """(`t1`'s name, `t2`'s) when one is f32 and the other f64, neither a
         literal (a literal takes the other side's type), else None."""

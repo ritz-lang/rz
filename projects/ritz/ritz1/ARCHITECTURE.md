@@ -193,6 +193,8 @@ still run mid-lowering on `*EmitterState`; the emitter-side ones are all
 moved (#1816), and `tools/test_ritz1_emitter_check_freeze.py` holds the grep
 empty. A note that belongs to a move goes on that check's own entry.
 
+- `array_compare` — a whole array is no `==` / `<` operand.
+
 - `binder_check` — a local can't take a module value's name, nor a name
   already in scope in its fn. Run by main over the whole module before
   monomorphisation.
