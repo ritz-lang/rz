@@ -1,0 +1,149 @@
+# webm_types: what a WebM or Matroska file demuxes to (its tracks and
+# frames) and why one is refused. `media.webm` re-exports all of it; the
+# parsing lives in webm_tracks and webm_blocks.
+import ritzlib.int_ops { checked_mul }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+
+import media.ebml { EbmlError }
+import media.source { SourceError }
+
+const NANOS_PER_MICRO: i64 = 1000
+
+# An element a file must have.
+pub enum Required
+    Segment
+    Tracks                      # before the first Cluster
+    TrackNumber                 # in each TrackEntry
+
+# Why a file was refused, or a frame did not read.
+pub enum WebmError
+    Io(SourceError)             # the source failed or refused a read
+    NotEbml                     # the bytes do not start with an EBML header
+    NotWebm                     # an EBML file of another DocType
+    BadVersion(i64)             # a reader of this DocType version or element width is needed
+    BadId(i64)                  # the element at this offset has a malformed ID
+    BadSize(i64)                # the element at this offset has a malformed size
+    Oversized(i64)              # the element at this offset runs past its parent
+    BadValue(i64)               # the element at this offset holds a number of the wrong length
+    Missing(Required)           # a required element is absent
+    BadTimestampScale           # the segment's timestamp scale is 0
+    BadTrack(i64)               # the TrackEntry at this offset has a track number of 0
+    DuplicateTrack(i64)         # two TrackEntries claim this track number
+    Encoded(i64)                # this track's frames are compressed or encrypted (ContentEncodings)
+    UnknownTrack(i64)           # a block at this offset names a track the header lacks
+    BadBlock(i64)               # the block at this offset is shorter than its header or its lacing
+    TooManyTracks               # more than MAX_TRACKS
+    TooManyFrames              # more than MAX_FRAMES
+    OutOfMemory                 # the track or frame table could not grow
+    BufferTooSmall(i64)         # the frame's size, larger than the buffer given
+
+impl WebmError
+    # The failure in words, for a message: "element at 4520 is larger than its parent".
+    pub fn describe(self: WebmError) -> String
+        var out: String = string_new()
+        match self
+            Io(e) =>
+                match e
+                    SourceError.Io(errno) => format_into(@&out, "read failed: {errno.message()}")
+                    SourceError.OutOfRange(at) => format_into(@&out, "read at {at} is past the end")
+            NotEbml => out.push_str("not an EBML file")
+            NotWebm => out.push_str("an EBML file, not WebM or Matroska")
+            BadVersion(v) => format_into(@&out, "needs a reader of version {v}")
+            BadId(at) => format_into(@&out, "element at {at} has a malformed ID")
+            BadSize(at) => format_into(@&out, "element at {at} has a malformed size")
+            Oversized(at) => format_into(@&out, "element at {at} is larger than its parent")
+            BadValue(at) => format_into(@&out, "element at {at} holds a number of the wrong length")
+            Missing(what) =>
+                match what
+                    Required.Segment => out.push_str("no Segment")
+                    Required.Tracks => out.push_str("no Tracks before the first Cluster")
+                    Required.TrackNumber => out.push_str("a TrackEntry without a TrackNumber")
+            BadTimestampScale => out.push_str("the timestamp scale is 0")
+            BadTrack(at) => format_into(@&out, "the track at {at} has number 0")
+            DuplicateTrack(n) => format_into(@&out, "two tracks numbered {n}")
+            Encoded(n) => format_into(@&out, "track {n} is compressed or encrypted")
+            UnknownTrack(at) => format_into(@&out, "the block at {at} names an undeclared track")
+            BadBlock(at) => format_into(@&out, "the block at {at} is malformed")
+            TooManyTracks => out.push_str("too many tracks")
+            TooManyFrames => out.push_str("too many frames")
+            OutOfMemory => out.push_str("out of memory")
+            BufferTooSmall(n) => format_into(@&out, "the frame needs a {n}-byte buffer")
+        out
+
+
+# An EbmlError as the WebmError it means.
+pub fn webm_error_of(e: EbmlError) -> WebmError
+    match e
+        EbmlError.Io(io) => WebmError.Io(io)
+        EbmlError.BadId(at) => WebmError.BadId(at)
+        EbmlError.BadSize(at) => WebmError.BadSize(at)
+        EbmlError.Oversized(at) => WebmError.Oversized(at)
+        EbmlError.BadValue(at) => WebmError.BadValue(at)
+
+
+# Which family of DocType the EBML header names.
+pub enum DocType
+    WebM                        # "webm": VP8, VP9, AV1, Vorbis and Opus only
+    Matroska                    # "matroska": any codec
+
+# The codecs this stack names; any other CodecID is Other.
+pub enum Codec
+    Vp8                         # V_VP8
+    Vp9                         # V_VP9
+    Av1                         # V_AV1
+    Mjpeg                       # V_MJPEG
+    Vorbis                      # A_VORBIS
+    Opus                        # A_OPUS
+    PcmLe                       # A_PCM/INT/LIT
+    Other
+
+# A video track's frame size (Video).
+pub struct VideoTrack
+    width: i64
+    height: i64
+
+# An audio track's format (Audio).
+pub struct AudioTrack
+    sample_rate: f64            # Hz; 8000.0 when the file leaves it out
+    channels: i64               # 1 when the file leaves it out
+    bit_depth: i64              # 0 when the file leaves it out
+
+# What a track carries.
+pub enum TrackKind
+    Video(VideoTrack)
+    Audio(AudioTrack)
+    Other(i64)                  # the TrackType: 17 subtitles, 33 metadata, ...
+
+# Where a run of bytes lies in the source.
+pub struct Extent
+    offset: i64
+    size: i64                   # 0 when there are none
+
+# One track (a TrackEntry). Its frames carry its index in the track list.
+pub struct Track
+    number: i64                 # the TrackNumber that blocks name, never 0
+    kind: TrackKind
+    codec: Codec
+    codec_private: Extent       # the decoder's setup bytes (Vorbis headers, ...), read on demand
+    default_duration_ns: i64    # each frame's duration; 0 when the file leaves it out
+    codec_delay_ns: i64         # the decoder delay to drop at the start (Opus); 0 when none
+
+# One frame of one track: where its payload is, and when.
+pub struct Frame
+    track: i64                  # the track's index in Webm.tracks
+    keyframe: bool
+    pts: i64                    # segment ticks, less the track's CodecDelay; may be negative
+    offset: i64                 # of the payload in the source
+    size: i64
+
+# The segment's clock: one tick is `timestamp_scale_ns` nanoseconds.
+pub struct Timescale
+    timestamp_scale_ns: i64     # never 0; 1000000 (a millisecond) unless the file says
+
+impl Timescale
+    # Tick `pts` in microseconds, rounded toward zero. None when that does
+    # not fit an i64, which only a lying scale can ask for.
+    pub fn time_us(self: @Timescale, pts: i64) -> Option<i64>
+        let nanos: i64 = checked_mul(pts, self.timestamp_scale_ns)?
+        Some(nanos / NANOS_PER_MICRO)

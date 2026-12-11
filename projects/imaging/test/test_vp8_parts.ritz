@@ -1,0 +1,169 @@
+# test/test_vp8_parts.ritz - the VP8 decoder's pieces on known answers from
+# RFC 6386: the transforms, the predictors, the loop filter and the motion
+# filters, on hand-made blocks and planes.
+
+import imaging.vp8_bool { BoolDecoder }
+import imaging.vp8_inter { InterFilter, predict_inter }
+import imaging.vp8_loopfilter {
+    EdgeKind, EdgeLimits, edge_limits, filter_horizontal, filter_vertical,
+}
+import imaging.vp8_plane { Plane, clamp_pixel, clamp_range, inverse_dct, inverse_wht }
+import imaging.vp8_tables { MbMode, SubMode, mb_mode, sub_mode }
+import imaging.vp8_tokens { Probs, Quant, default_probs, quant_for }
+
+const SIDE: i64 = 16
+
+
+# A SIDE x SIDE plane with every sample `v`.
+[[test_helper]]
+fn flat(v: i64) -> Plane
+    var p: Plane = Plane.new(SIDE, SIDE).unwrap()
+    for y in 0..SIDE
+        for x in 0..SIDE
+            p.put(x, y, v)
+    p
+
+
+[[test]]
+fn test_clamps() -> i32
+    assert clamp_pixel(-5) == 0, "below black"
+    assert clamp_pixel(300) == 255, "above white"
+    assert clamp_pixel(77) == 77, "inside"
+    assert clamp_range(9, 0, 7) == 7, "above the range"
+    0
+
+[[test]]
+fn test_inverse_dct_of_a_dc_only_block_is_flat() -> i32
+    var c: [16]i64 = [0; 16]
+    c[0] = 100
+    let out: [16]i64 = inverse_dct(@c, 0)
+    for v in out
+        assert v == (100 + 4) >> 3, "(dc + 4) >> 3 everywhere"
+    c[0] = -20
+    let neg: [16]i64 = inverse_dct(@c, 0)
+    assert neg[15] == -2, "rounds toward minus infinity"
+    0
+
+[[test]]
+fn test_inverse_wht_of_a_dc_only_block_is_flat() -> i32
+    var c: [16]i64 = [0; 16]
+    c[0] = 80
+    let out: [16]i64 = inverse_wht(@c, 0)
+    for v in out
+        assert v == (80 + 3) >> 3, "(dc + 3) >> 3 to every subblock"
+    0
+
+[[test]]
+fn test_add_idct_adds_and_clamps() -> i32
+    var p: Plane = flat(50)
+    var c: [16]i64 = [0; 16]
+    c[0] = 100
+    p.add_idct(@c, 0, 4, 4)
+    assert p.get(4, 4) == 63 and p.get(7, 7) == 63, "50 + 13 inside the block"
+    assert p.get(8, 8) == 50, "outside the block"
+    c[0] = 4000
+    p.add_idct(@c, 0, 0, 0)
+    assert p.get(0, 0) == 255, "clamped to white"
+    0
+
+[[test]]
+fn test_whole_block_predictors_at_the_frame_corner() -> i32
+    var p: Plane = flat(9)
+    p.predict_block(MbMode.Dc, 0, 0, SIDE, false, false)
+    assert p.get(5, 5) == 128, "DC with no neighbours is 128"
+    p.predict_block(MbMode.V, 0, 0, SIDE, false, false)
+    assert p.get(3, 15) == 127, "above the frame is 127"
+    p.predict_block(MbMode.H, 0, 0, SIDE, false, false)
+    assert p.get(15, 3) == 129, "left of the frame is 129"
+    0
+
+[[test]]
+fn test_subblock_dc_averages_its_edges() -> i32
+    var p: Plane = flat(0)
+    let above: [8]i64 = [10, 10, 10, 10, 99, 99, 99, 99]
+    let left: [4]i64 = [20, 20, 20, 20]
+    p.predict_subblock(SubMode.Dc, 4, 4, above, left, 0)
+    assert p.get(5, 6) == (4 + 40 + 80) >> 3, "the 8 edge samples, rounded"
+    0
+
+[[test]]
+fn test_edge_limits_follow_level_and_sharpness() -> i32
+    let lim: EdgeLimits = edge_limits(32, 0, true)
+    assert lim.interior == 32 and lim.mb_limit == 100 and lim.sub_limit == 96, "level 32"
+    assert lim.hev == 1, "a key frame at level 20..39"
+    assert edge_limits(32, 0, false).hev == 2, "an inter frame at level 20..39"
+    assert edge_limits(32, 5, true).interior == 4, "sharpness 5 caps the interior at 9 - 5"
+    0
+
+[[test]]
+fn test_subblock_filter_softens_a_step() -> i32
+    var p: Plane = flat(100)
+    for y in 0..SIDE
+        for x in 8..SIDE
+            p.put(x, y, 110)
+    let lim: EdgeLimits = edge_limits(32, 0, true)
+    filter_vertical(@&p, 8, 0, SIDE, EdgeKind.Subblock, @lim)
+    assert p.get(5, 0) == 100 and p.get(6, 0) == 102 and p.get(7, 0) == 104, "p2 p1 p0"
+    assert p.get(8, 3) == 106 and p.get(9, 3) == 108 and p.get(10, 3) == 110, "q0 q1 q2"
+    var flat_plane: Plane = flat(60)
+    filter_horizontal(@&flat_plane, 0, 8, SIDE, EdgeKind.Macroblock, @lim)
+    assert flat_plane.get(3, 7) == 60, "a flat plane stays flat"
+    0
+
+[[test]]
+fn test_inter_prediction_moves_and_extends() -> i32
+    var refp: Plane = flat(0)
+    for y in 0..SIDE
+        for x in 0..SIDE
+            refp.put(x, y, x + 10 * y)
+    var dst: Plane = flat(0)
+    predict_inter(@&dst, @refp, 0, 0, 4, 4, 16, 8, InterFilter.SixTap)
+    assert dst.get(0, 0) == 1 + 10 * 2, "a whole-sample vector copies (1, 2) away"
+    predict_inter(@&dst, @refp, 0, 0, 4, 4, -800, -800, InterFilter.SixTap)
+    assert dst.get(3, 3) == 0, "far past the corner reads the corner"
+    var even: Plane = flat(77)
+    predict_inter(@&dst, @even, 4, 4, 4, 4, 3, 5, InterFilter.SixTap)
+    assert dst.get(5, 5) == 77, "the six-tap filter keeps a flat plane"
+    predict_inter(@&dst, @even, 4, 4, 4, 4, 3, 5, InterFilter.Bilinear)
+    assert dst.get(6, 6) == 77, "so does the bilinear one"
+    0
+
+[[test]]
+fn test_tree_at_reads_probabilities_from_its_base() -> i32
+    let tree: [2]i64 = [-4, -5]
+    let probs: [3]u8 = [0, 0, 255]
+    let ones: [4]u8 = [0xFF, 0xFF, 0xFF, 0xFF]
+    var d: BoolDecoder = BoolDecoder.new(@ones)
+    assert d.tree_at(@tree, @probs, 2) == 5, "node 0 reads probs[2]"
+    0
+
+[[test]]
+fn test_tree_leaves_name_their_modes() -> i32
+    assert mb_mode(0) == MbMode.Dc and mb_mode(4) == MbMode.BPred, "intra leaves"
+    assert mb_mode(9) == MbMode.Split, "the last inter mode"
+    assert mb_mode(10) == MbMode.Dc, "a leaf no tree has falls back to Dc"
+    assert sub_mode(2) == SubMode.Ve and sub_mode(9) == SubMode.Hu, "subblock leaves"
+    assert sub_mode(99) == SubMode.Dc, "out of range"
+    0
+
+[[test]]
+fn test_quant_factors_at_the_ends_of_the_index() -> i32
+    let none: [5]i64 = [0; 5]
+    let top: Quant = quant_for(127, @none)
+    assert top.y_dc == 157 and top.y_ac == 284, "RFC 6386 14.1's last entries"
+    assert top.y2_dc == 314 and top.y2_ac == 440, "Y2: DC doubled, AC * 155 / 100"
+    assert top.uv_dc == 132 and top.uv_ac == 284, "the chroma DC is capped at 132"
+    let bottom: Quant = quant_for(0, @none)
+    assert bottom.y_dc == 4 and bottom.y2_ac == 8, "the Y2 AC is at least 8"
+    let deltas: [5]i64 = [-15, 0, 0, 0, 0]
+    assert quant_for(0, @deltas).y_dc == 4, "a delta below index 0 clamps"
+    0
+
+[[test]]
+fn test_default_token_probabilities() -> i32
+    let p: Probs = default_probs()
+    assert p.coef[0] == 128, "block type 0's band 0 is never read: 128"
+    assert p.coef[33] == 253 and p.coef[34] == 136, "type 0, band 1, context 0 (RFC 13.5)"
+    assert p.ymode[0] == 112 and p.uv_mode[0] == 162, "the inter frame mode probabilities"
+    0
+

@@ -1,0 +1,112 @@
+# lib/vp8_bool.ritz - VP8's boolean entropy decoder (RFC 6386, section 7).
+#
+# Every header field, mode and coefficient of a VP8 frame is a run of
+# booleans, each coded with the probability, out of 256, that it is false.
+# `BoolDecoder` reads them from one partition. Its window runs two bytes
+# ahead of the booleans it has read, so at the end of a whole partition it
+# loads up to two bytes that are not there; it loads them as zeros, as
+# libvpx does. `ran_out` says when it has needed more than that: the
+# partition is cut short.
+
+const RANGE_START: i64 = 255
+const HALF_RANGE: i64 = 128
+const BITS_PER_BYTE: i64 = 8
+# The bytes past the end the window may load for a partition that is whole.
+const LOOKAHEAD_BYTES: i64 = 2
+# An even probability: a literal bit or a sign.
+const EVEN: i64 = 128
+
+
+# A boolean decoder over one partition's bytes.
+pub struct BoolDecoder
+    data: [u8]
+    pos: i64                    # the next byte to shift in
+    value: i64                  # the window: 2 bytes and the bits shifted in so far
+    range: i64                  # 128..255 between reads
+    bit_count: i64              # bits shifted since the last byte was loaded
+    missing: i64                # zero bytes loaded past the end of `data`
+
+
+impl BoolDecoder
+    # A decoder over `data`, which it borrows.
+    pub fn new(data: [u8]) -> BoolDecoder
+        var d: BoolDecoder = BoolDecoder {
+            data: data,
+            pos: 0,
+            value: 0,
+            range: RANGE_START,
+            bit_count: 0,
+            missing: 0,
+        }
+        d.value = (d.next_byte() << BITS_PER_BYTE) | d.next_byte()
+        d
+
+    fn next_byte(self: @&BoolDecoder) -> i64
+        if self.pos >= self.data.len
+            if self.missing <= LOOKAHEAD_BYTES
+                self.missing += 1
+            return 0
+        let b: i64 = self.data[self.pos] as i64
+        self.pos += 1
+        b
+
+    # One boolean that is false with probability `prob` / 256.
+    pub fn read(self: @&BoolDecoder, prob: i64) -> bool
+        let split: i64 = 1 + (((self.range - 1) * prob) >> BITS_PER_BYTE)
+        let big_split: i64 = split << BITS_PER_BYTE
+        var bit: bool = false
+        if self.value >= big_split
+            bit = true
+            self.range = self.range - split
+            self.value = self.value - big_split
+        else
+            self.range = split
+        while self.range < HALF_RANGE
+            self.value = self.value << 1
+            self.range = self.range << 1
+            self.bit_count += 1
+            if self.bit_count == BITS_PER_BYTE
+                self.bit_count = 0
+                self.value = self.value | self.next_byte()
+        bit
+
+    # One boolean as 0 or 1.
+    pub fn bit(self: @&BoolDecoder, prob: i64) -> i64
+        if self.read(prob) then 1 else 0
+
+    # An unsigned `bits`-bit literal, most significant bit first.
+    pub fn literal(self: @&BoolDecoder, bits: i64) -> i64
+        var v: i64 = 0
+        for _ in 0..bits
+            v = (v << 1) | self.bit(EVEN)
+        v
+
+    # A header flag.
+    pub fn flag(self: @&BoolDecoder) -> bool
+        self.read(EVEN)
+
+    # A `bits`-bit magnitude and then its sign, as the header codes a delta.
+    pub fn signed(self: @&BoolDecoder, bits: i64) -> i64
+        let magnitude: i64 = self.literal(bits)
+        if self.flag() then 0 - magnitude else magnitude
+
+    # A flag, and when it is set a signed `bits`-bit value; 0 when it is clear.
+    pub fn optional_signed(self: @&BoolDecoder, bits: i64) -> i64
+        if self.flag() then self.signed(bits) else 0
+
+    # The leaf a tree walk reaches (RFC 6386 section 8.1): `tree` holds pairs
+    # of next nodes, a leaf stored negated; node i reads `probs[i / 2]`.
+    pub fn tree(self: @&BoolDecoder, tree: [i64], probs: [u8]) -> i64
+        self.tree_at(tree, probs, 0)
+
+    # `tree` with its probabilities at `probs[base..]`.
+    pub fn tree_at(self: @&BoolDecoder, tree: [i64], probs: [u8], base: i64) -> i64
+        var i: i64 = 0
+        loop
+            i = tree[i + self.bit(probs[base + (i >> 1)] as i64)]
+            if i <= 0
+                return 0 - i
+
+    # True when the booleans read so far needed bytes past the partition's.
+    pub fn ran_out(self: @BoolDecoder) -> bool
+        self.missing > LOOKAHEAD_BYTES

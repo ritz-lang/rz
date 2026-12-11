@@ -1,0 +1,198 @@
+# lib/vp8_tokens.ritz - a VP8 macroblock's residual (RFC 6386, sections 13
+# and 14.1): the probabilities that code it, its tokens through their
+# entropy contexts, and the dequantization factors that scale them.
+
+import ritzlib.gvec { Vec }
+
+import vp8_bool { BoolDecoder }
+import vp8_plane { BLOCK_COEFFS, clamp_range }
+import vp8_tables {
+    AC_QUANT, BANDS, CAT3_PROBS, CAT4_PROBS, CAT5_PROBS, CAT6_PROBS, DC_QUANT,
+    DEFAULT_COEF_PROBS, DEFAULT_MV_PROBS, UV_MODE_PROBS, YMODE_PROBS, ZIGZAG,
+}
+
+pub const MAX_QINDEX: i64 = 127
+pub const COEF_PROB_COUNT: i64 = 1056
+# The slot of the Y2 block among a macroblock's 25 blocks of 16
+# coefficients (400 in all).
+pub const Y2_BLOCK: i64 = 24
+# The entropy contexts of one macroblock edge: 4 Y, 2 U, 2 V and the Y2.
+const CTX_U: i64 = 4
+const CTX_V: i64 = 6
+pub const CTX_Y2: i64 = 8
+pub const CONTEXTS: i64 = 9
+# Token block types (RFC 6386 13.3).
+const TYPE_Y_AFTER_Y2: i64 = 0
+const TYPE_Y2: i64 = 1
+const TYPE_CHROMA: i64 = 2
+const TYPE_Y_WITH_DC: i64 = 3
+# A uv DC factor is capped here (RFC 6386 14.1).
+const MAX_UV_DC: i64 = 132
+const MIN_Y2_AC: i64 = 8
+
+
+# The probabilities a frame may keep for the next (RFC 6386 9.7).
+pub struct Probs
+    coef: [1056]u8
+    ymode: [4]u8
+    uv_mode: [3]u8
+    mv: [38]u8
+
+
+pub fn default_probs() -> Probs
+    Probs {
+        coef: DEFAULT_COEF_PROBS,
+        ymode: YMODE_PROBS,
+        uv_mode: UV_MODE_PROBS,
+        mv: DEFAULT_MV_PROBS,
+    }
+
+
+# Dequantization factors of one segment.
+pub struct Quant
+    y_dc: i64
+    y_ac: i64
+    y2_dc: i64
+    y2_ac: i64
+    uv_dc: i64
+    uv_ac: i64
+
+
+pub fn quant_for(q: i64, deltas: @[5]i64) -> Quant
+    let y2_ac: i64 = AC_QUANT[clamp_range(q + deltas[2], 0, MAX_QINDEX)] * 155 / 100
+    let uv_dc: i64 = DC_QUANT[clamp_range(q + deltas[3], 0, MAX_QINDEX)]
+    Quant {
+        y_dc: DC_QUANT[clamp_range(q + deltas[0], 0, MAX_QINDEX)],
+        y_ac: AC_QUANT[q],
+        y2_dc: DC_QUANT[clamp_range(q + deltas[1], 0, MAX_QINDEX)] * 2,
+        y2_ac: if y2_ac < MIN_Y2_AC then MIN_Y2_AC else y2_ac,
+        uv_dc: if uv_dc > MAX_UV_DC then MAX_UV_DC else uv_dc,
+        uv_ac: AC_QUANT[clamp_range(q + deltas[4], 0, MAX_QINDEX)],
+    }
+
+
+fn coef_index(btype: i64, band: i64, ctx: i64) -> i64
+    ((btype * 8 + band) * 3 + ctx) * 11
+
+
+# The extra bits of DCT_CAT3..DCT_CAT6 read with `probs`, up to its 0.
+fn read_extra(d: @&BoolDecoder, probs: [u8]) -> i64
+    var v: i64 = 0
+    var i: i64 = 0
+    while probs[i] != 0
+        v = v + v + d.bit(probs[i] as i64)
+        i += 1
+    v
+
+
+# RFC 6386 13.2: one block's tokens, from position `first`, dequantized by
+# `dc` and `ac` into `coeffs[at..at + 16]`. Returns the position after the
+# last token, 0 when the block has none.
+fn read_block(
+    d: @&BoolDecoder,
+    probs: @Probs,
+    btype: i64,
+    ctx: i64,
+    first: i64,
+    coeffs: @&[400]i64,
+    at: i64,
+    dc: i64,
+    ac: i64
+) -> i64
+    var n: i64 = first
+    var p: i64 = coef_index(btype, BANDS[n], ctx)
+    if not d.read(probs.coef[p] as i64)
+        return 0
+    loop
+        n += 1
+        if not d.read(probs.coef[p + 1] as i64)
+            p = coef_index(btype, BANDS[n], 0)
+        else
+            var v: i64 = 1
+            var next_ctx: i64 = 2
+            if not d.read(probs.coef[p + 2] as i64)
+                next_ctx = 1
+            else if not d.read(probs.coef[p + 3] as i64)
+                if not d.read(probs.coef[p + 4] as i64)
+                    v = 2
+                else
+                    v = 3 + d.bit(probs.coef[p + 5] as i64)
+            else if not d.read(probs.coef[p + 6] as i64)
+                if not d.read(probs.coef[p + 7] as i64)
+                    v = 5 + d.bit(159)
+                else
+                    v = 7 + 2 * d.bit(165)
+                    v += d.bit(145)
+            else
+                let bit1: i64 = d.bit(probs.coef[p + 8] as i64)
+                let bit0: i64 = d.bit(probs.coef[p + 9 + bit1] as i64)
+                let cat: i64 = 2 * bit1 + bit0
+                if cat == 0
+                    v = read_extra(d, @CAT3_PROBS)
+                else if cat == 1
+                    v = read_extra(d, @CAT4_PROBS)
+                else if cat == 2
+                    v = read_extra(d, @CAT5_PROBS)
+                else
+                    v = read_extra(d, @CAT6_PROBS)
+                v += 3 + (8 << cat)
+            p = coef_index(btype, BANDS[n], next_ctx)
+            let j: i64 = ZIGZAG[n - 1]
+            if d.flag()
+                v = 0 - v
+            coeffs[at + j] = v * (if j == 0 then dc else ac)
+            if n == BLOCK_COEFFS or not d.read(probs.coef[p] as i64)
+                return n
+        if n == BLOCK_COEFFS
+            return BLOCK_COEFFS
+
+
+# RFC 6386 13: a macroblock's tokens, dequantized into `coeffs` (block b at
+# b * 16, the Y2 block last), updating the entropy contexts `above[at..]` and
+# `left`. True when any coefficient is not zero.
+pub fn read_residual(
+    d: @&BoolDecoder,
+    probs: @Probs,
+    has_y2: bool,
+    q: @Quant,
+    above: @&Vec<u8>,
+    at: i64,
+    left: @&[9]u8,
+    coeffs: @&[400]i64
+) -> bool
+    var any: bool = false
+    var y_type: i64 = TYPE_Y_WITH_DC
+    var first: i64 = 0
+    if has_y2
+        let ctx: i64 = (above[at + CTX_Y2] as i64) + (left[CTX_Y2] as i64)
+        let at_y2: i64 = Y2_BLOCK * BLOCK_COEFFS
+        let n: i64 = read_block(d, probs, TYPE_Y2, ctx, 0, coeffs, at_y2, q.y2_dc, q.y2_ac)
+        let flag: u8 = if n > 0 then 1 else 0
+        above[at + CTX_Y2] = flag
+        left[CTX_Y2] = flag
+        any = n > 0
+        y_type = TYPE_Y_AFTER_Y2
+        first = 1
+    for b in 0..16
+        let ax: i64 = at + (b & 3)
+        let ly: i64 = b >> 2
+        let ctx: i64 = (above[ax] as i64) + (left[ly] as i64)
+        let at_b: i64 = b * BLOCK_COEFFS
+        let n: i64 = read_block(d, probs, y_type, ctx, first, coeffs, at_b, q.y_dc, q.y_ac)
+        let flag: u8 = if n > 0 then 1 else 0
+        above[ax] = flag
+        left[ly] = flag
+        any = any or n > 0
+    for b in 16..24
+        let plane: i64 = if b < 20 then CTX_U else CTX_V
+        let i: i64 = (b - 16) & 3
+        let ax: i64 = at + plane + (i & 1)
+        let ly: i64 = plane + (i >> 1)
+        let ctx: i64 = (above[ax] as i64) + (left[ly] as i64)
+        let at_b: i64 = b * BLOCK_COEFFS
+        let n: i64 = read_block(d, probs, TYPE_CHROMA, ctx, 0, coeffs, at_b, q.uv_dc, q.uv_ac)
+        let flag: u8 = if n > 0 then 1 else 0
+        above[ax] = flag
+        left[ly] = flag
+        any = any or n > 0
+    any

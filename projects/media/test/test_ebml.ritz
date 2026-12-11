@@ -1,0 +1,214 @@
+# test/test_ebml.ritz - the EBML element reader on bytes laid out by hand
+# from RFC 8794: IDs and sizes of each width, the unknown size, numbers,
+# floats and strings, and each way a header is refused.
+
+import ritzlib.errno { errno_from_raw }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+import media.ebml {
+    EbmlError, Element, read_count, read_element, read_float, read_uint, string_is
+}
+import media.source { ByteSource, MemSource, SourceError }
+
+const EIO: i32 = -5
+
+# A source whose reads fail with EIO, as a failing disk does.
+struct FailingSource
+    size: i64
+
+impl ByteSource for FailingSource
+    fn size(self: @FailingSource) -> i64
+        self.size
+
+    fn read_at(self: @&FailingSource, offset: i64, buf: Span<u8>) -> Result<(), SourceError>
+        Err(SourceError.Io(errno_from_raw(EIO)))
+
+
+# The name of `e`'s variant: an enum with payloads has no `==`.
+fn kind_of(e: EbmlError) -> StrView
+    match e
+        EbmlError.Io(_) => "Io"
+        EbmlError.BadId(_) => "BadId"
+        EbmlError.BadSize(_) => "BadSize"
+        EbmlError.Oversized(_) => "Oversized"
+        EbmlError.BadValue(_) => "BadValue"
+
+# The offset `e` names; -1 for Io.
+fn at_of(e: EbmlError) -> i64
+    match e
+        EbmlError.Io(_) => -1
+        EbmlError.BadId(at) => at
+        EbmlError.BadSize(at) => at
+        EbmlError.Oversized(at) => at
+        EbmlError.BadValue(at) => at
+
+
+# `e` is the `kind` variant naming offset `at`.
+[[test_helper]]
+fn is_error(e: EbmlError, kind: StrView, at: i64)
+    assert kind_of(e).eq(kind), "the variant"
+    assert at_of(e) == at, "the offset it names"
+
+
+# The element at the start of `bytes`. Fails the calling test on Err.
+[[test_helper]]
+fn element_of(bytes: [u8]) -> Element
+    var src = MemSource.new(bytes)
+    match read_element(@&src, 0, bytes.len)
+        Ok(e) => e
+        Err(_) =>
+            assert false, "the element reads"
+            Element { id: 0, at: 0, data_at: 0, size: 0, unknown_size: false }
+
+
+# Why the element at the start of `bytes` is refused. Fails the calling
+# test when it reads.
+[[test_helper]]
+fn refusal_of(bytes: [u8]) -> EbmlError
+    var src = MemSource.new(bytes)
+    match read_element(@&src, 0, bytes.len)
+        Ok(_) =>
+            assert false, "the element is refused"
+            EbmlError.BadId(-1)
+        Err(e) => e
+
+
+[[test]]
+fn test_read_element_ids_and_sizes_of_each_width() -> i32
+    var one: [3]u8 = [0xEC, 0x81, 0x00]
+    let void: Element = element_of(@one)
+    assert void.id == 0xEC, "a 1-byte ID keeps its marker"
+    assert void.data_at == 2 and void.size == 1, "a 1-byte size"
+    var four: [14]u8 = [0x1A, 0x45, 0xDF, 0xA3, 0x01, 0, 0, 0, 0, 0, 0, 0x02, 0xAA, 0xBB]
+    let ebml: Element = element_of(@four)
+    assert ebml.id == 0x1A45DFA3, "a 4-byte ID"
+    assert ebml.data_at == 12 and ebml.size == 2, "an 8-byte size"
+    assert not ebml.unknown_size, "a size that is not all ones is known"
+    var two: [5]u8 = [0x42, 0x86, 0x40, 0x01, 0x07]
+    let version: Element = element_of(@two)
+    assert version.id == 0x4286 and version.size == 1 and version.data_end() == 5, "a 2-byte size"
+    0
+
+[[test]]
+fn test_read_element_unknown_size_runs_to_the_parent() -> i32
+    var live: [6]u8 = [0x1F, 0x43, 0xB6, 0x75, 0xFF, 0xE7]
+    let cluster: Element = element_of(@live)
+    assert cluster.unknown_size, "a 1-byte size of all ones is unknown"
+    assert cluster.size == 1 and cluster.data_end() == 6, "it runs to the parent's end"
+    0
+
+[[test]]
+fn test_read_element_refuses_malformed_headers() -> i32
+    var zero_id: [3]u8 = [0x00, 0x81, 0x00]
+    is_error(refusal_of(@zero_id), "BadId", 0)
+    var wide_id: [7]u8 = [0x08, 0, 0, 0, 0, 0x81, 0]
+    is_error(refusal_of(@wide_id), "BadId", 0)
+    var zero_size: [3]u8 = [0xEC, 0x00, 0x00]
+    is_error(refusal_of(@zero_size), "BadSize", 0)
+    var long_data: [3]u8 = [0xEC, 0x85, 0x00]
+    is_error(refusal_of(@long_data), "Oversized", 0)
+    var cut_size: [2]u8 = [0xEC, 0x40]
+    is_error(refusal_of(@cut_size), "Oversized", 0)
+    var cut_id: [1]u8 = [0x42]
+    is_error(refusal_of(@cut_id), "Oversized", 0)
+    0
+
+[[test]]
+fn test_read_element_stays_inside_the_parent() -> i32
+    var bytes: [6]u8 = [0xEC, 0x81, 0x00, 0xEC, 0x82, 0x00]
+    var src = MemSource.new(@bytes)
+    match read_element(@&src, 3, 5)
+        Ok(_) =>
+            assert false, "2 bytes of data past a parent ending at 5"
+        Err(e) =>
+            is_error(e, "Oversized", 3)
+    match read_element(@&src, 5, 5)
+        Ok(_) =>
+            assert false, "nothing starts at the parent's end"
+        Err(e) =>
+            is_error(e, "Oversized", 5)
+    0
+
+[[test]]
+fn test_read_element_passes_on_a_failed_read() -> i32
+    var src = FailingSource { size: 16 }
+    match read_element(@&src, 0, 16)
+        Ok(_) =>
+            assert false, "the read fails"
+        Err(e) =>
+            match e
+                EbmlError.Io(_) => pass
+                _ =>
+                    assert false, "Io"
+    0
+
+[[test]]
+fn test_read_uint_and_count() -> i32
+    var bytes: [12]u8 = [0x2A, 0xD7, 0xB1, 0x83, 0x0F, 0x42, 0x40, 0xD7, 0x80, 0xD7, 0x81, 0x05]
+    var src = MemSource.new(@bytes)
+    let scale: Element = read_element(@&src, 0, 12).unwrap()
+    assert read_uint(@&src, @scale).unwrap() == 1000000, "big-endian, 3 bytes"
+    let empty: Element = read_element(@&src, 7, 12).unwrap()
+    assert read_uint(@&src, @empty).unwrap() == 0, "no bytes is 0"
+    let five: Element = read_element(@&src, 9, 12).unwrap()
+    assert read_count(@&src, @five).unwrap() == 5, "as an i64"
+    0
+
+[[test]]
+fn test_read_uint_refuses_more_than_8_bytes_and_count_past_i64() -> i32
+    var nine: [11]u8 = [0xD7, 0x89, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    var src = MemSource.new(@nine)
+    let e: Element = read_element(@&src, 0, 11).unwrap()
+    match read_uint(@&src, @e)
+        Ok(_) =>
+            assert false, "9 bytes do not fit a u64"
+        Err(err) =>
+            is_error(err, "BadValue", 0)
+    var huge: [10]u8 = [0xD7, 0x88, 0x80, 0, 0, 0, 0, 0, 0, 0]
+    var huge_src = MemSource.new(@huge)
+    let h: Element = read_element(@&huge_src, 0, 10).unwrap()
+    assert read_uint(@&huge_src, @h).unwrap() == 0x8000000000000000, "a u64 reads"
+    match read_count(@&huge_src, @h)
+        Ok(_) =>
+            assert false, "2^63 does not fit an i64"
+        Err(err) =>
+            is_error(err, "BadValue", 0)
+    0
+
+[[test]]
+fn test_read_float_of_each_width() -> i32
+    var bytes: [19]u8 = [
+        0xB5, 0x84, 0x45, 0xFA, 0x00, 0x00,
+        0x44, 0x89, 0x88, 0x40, 0x72, 0xC0, 0, 0, 0, 0, 0,
+        0xB5, 0x80
+    ]
+    var src = MemSource.new(@bytes)
+    let f32_el: Element = read_element(@&src, 0, 19).unwrap()
+    assert read_float(@&src, @f32_el).unwrap() == 8000.0, "binary32"
+    let f64_el: Element = read_element(@&src, 6, 19).unwrap()
+    assert read_float(@&src, @f64_el).unwrap() == 300.0, "binary64"
+    let empty: Element = read_element(@&src, 17, 19).unwrap()
+    assert read_float(@&src, @empty).unwrap() == 0.0, "no bytes is 0.0"
+    var three: [5]u8 = [0xB5, 0x83, 1, 2, 3]
+    var bad_src = MemSource.new(@three)
+    let bad: Element = read_element(@&bad_src, 0, 5).unwrap()
+    match read_float(@&bad_src, @bad)
+        Ok(_) =>
+            assert false, "3 bytes are no float"
+        Err(err) =>
+            is_error(err, "BadValue", 0)
+    0
+
+[[test]]
+fn test_string_is_ignores_nul_padding_only() -> i32
+    var bytes: [14]u8 = [0x42, 0x82, 0x86, 'w', 'e', 'b', 'm', 0, 0, 0x42, 0x82, 0x82, 'w', 'e']
+    var src = MemSource.new(@bytes)
+    let padded: Element = read_element(@&src, 0, 14).unwrap()
+    assert string_is(@&src, @padded, "webm").unwrap(), "NUL padding after the text"
+    assert not string_is(@&src, @padded, "web").unwrap(), "a prefix is not the text"
+    assert not string_is(@&src, @padded, "webmx").unwrap(), "longer than the element"
+    let short: Element = read_element(@&src, 9, 14).unwrap()
+    assert not string_is(@&src, @short, "webm").unwrap(), "shorter than the text"
+    0

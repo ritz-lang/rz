@@ -1,0 +1,348 @@
+# lib/vp8_modes.ritz - a VP8 macroblock's modes (RFC 6386, sections 11, 16
+# and 17): its segment, its skip flag, its intra modes or its reference and
+# motion vectors, read from the first partition. `ModeState` keeps what
+# the reading of one macroblock needs from the ones before it.
+
+import ritzlib.gvec { Vec }
+
+import vp8_bool { BoolDecoder }
+import vp8_plane { clamp_range }
+import vp8_tables {
+    BMODE_PROBS, BMODE_TREE, B_MODES, KF_BMODE_PROBS, KF_UV_MODE_PROBS, KF_YMODE_PROBS,
+    KF_YMODE_TREE, MODE_CONTEXTS, MbMode, SMALL_MV_TREE, SUB_MV_REF_PROBS, SubMode, UV_MODE_TREE,
+    YMODE_TREE, mb_mode, sub_mode,
+}
+import vp8_tokens { Probs }
+
+const MB_SIZE: i64 = 16
+
+
+# The header fields the modes are read with (RFC 6386 9.3, 9.10, 9.11).
+pub struct ModeHeader
+    key_frame: bool
+    update_map: bool            # every macroblock sends its segment
+    skip_enabled: bool          # every macroblock sends a skip flag
+    prob_skip: i64
+    prob_intra: i64
+    prob_last: i64
+    prob_golden: i64
+
+
+# What reading a macroblock's modes needs from the frame so far and from
+# the frames before it.
+pub struct ModeState
+    mb_cols: i64
+    mb_rows: i64
+    mbs: Vec<MbInfo>            # this frame's macroblocks so far, raster order
+    segments: Vec<u8>           # each macroblock's segment, kept between frames
+    segment_probs: [3]u8
+    sign_bias: [4]bool          # by reference frame
+
+
+pub const MV_PROB_COUNT: i64 = 19
+const MV_LONG_BITS: i64 = 10
+# Where the probabilities of one motion vector component sit (RFC 6386 17.2).
+const MVP_IS_SHORT: i64 = 0
+const MVP_SIGN: i64 = 1
+const MVP_SHORT: i64 = 2
+const MVP_BITS: i64 = 9
+# The bound a near motion vector is clamped to beyond the frame, in eighths.
+const MV_MARGIN: i64 = 128
+# Reference frames.
+pub const INTRA_FRAME: i64 = 0
+const LAST_FRAME: i64 = 1
+pub const GOLDEN_FRAME: i64 = 2
+pub const ALTREF_FRAME: i64 = 3
+
+# Which partition each block of a split macroblock belongs to, per split.
+const SPLIT_LABELS: [64]i64 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+    0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1,
+    0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+]
+const SPLIT_COUNTS: [4]i64 = [2, 2, 4, 16]
+
+
+# A motion vector in eighths of a luma sample.
+pub struct Mv
+    row: i64
+    col: i64
+
+
+impl Mv
+    fn is_zero(self: @Mv) -> bool
+        self.row == 0 and self.col == 0
+
+    fn same(self: @Mv, other: @Mv) -> bool
+        self.row == other.row and self.col == other.col
+
+
+fn zero_mv() -> Mv
+    Mv { row: 0, col: 0 }
+
+
+# What a macroblock's modes say, kept for its neighbours and the loop filter.
+pub struct MbInfo
+    ymode: MbMode
+    uv_mode: MbMode               # intra only: Dc, V, H or Tm
+    ref_frame: i64
+    mv: Mv
+    bmodes: [16]SubMode         # subblock intra modes, implied ones too
+    mvs: [16]Mv                 # subblock motion vectors of a split macroblock
+    segment: i64
+    coeff_skip: bool            # no residual: the loop filter skips its inner edges
+
+
+fn outside_mb() -> MbInfo
+    MbInfo {
+        ymode: MbMode.Dc,
+        uv_mode: MbMode.Dc,
+        ref_frame: INTRA_FRAME,
+        mv: zero_mv(),
+        bmodes: [SubMode.Dc, SubMode.Dc, SubMode.Dc, SubMode.Dc, SubMode.Dc, SubMode.Dc,
+            SubMode.Dc, SubMode.Dc, SubMode.Dc, SubMode.Dc, SubMode.Dc, SubMode.Dc, SubMode.Dc,
+            SubMode.Dc, SubMode.Dc, SubMode.Dc],
+        mvs: [zero_mv(); 16],
+        segment: 0,
+        coeff_skip: false,
+    }
+
+
+# One motion vector component (RFC 6386 17.2), its probabilities at `base`.
+fn read_mv_component(d: @&BoolDecoder, probs: @Probs, base: i64) -> i64
+    var x: i64 = 0
+    if d.read(probs.mv[base + MVP_IS_SHORT] as i64)
+        for i in 0..3
+            x += d.bit(probs.mv[base + MVP_BITS + i] as i64) << i
+        var i: i64 = MV_LONG_BITS - 1
+        while i > 3
+            x += d.bit(probs.mv[base + MVP_BITS + i] as i64) << i
+            i -= 1
+        if (x & 0xFFF0) == 0 or d.read(probs.mv[base + MVP_BITS + 3] as i64)
+            x += 8
+    else
+        x = d.tree_at(@SMALL_MV_TREE, @probs.mv, base + MVP_SHORT)
+    if x != 0 and d.read(probs.mv[base + MVP_SIGN] as i64)
+        x = 0 - x
+    x
+
+
+fn read_mv(d: @&BoolDecoder, probs: @Probs) -> Mv
+    let row: i64 = read_mv_component(d, probs, 0) * 2
+    let col: i64 = read_mv_component(d, probs, MV_PROB_COUNT) * 2
+    Mv { row: row, col: col }
+
+
+# The luma subblock mode a whole-macroblock mode implies for its neighbours.
+fn implied_bmode(ymode: MbMode) -> SubMode
+    match ymode
+        V => SubMode.Ve
+        H => SubMode.He
+        Tm => SubMode.Tm
+        _ => SubMode.Dc
+
+
+fn split_count(n: @MbInfo) -> i64
+    if n.ymode == MbMode.Split then 1 else 0
+
+
+impl ModeState
+    # The modes of the neighbour at (mbx, mby), or an intra DC macroblock
+    # with no motion outside the frame.
+    pub fn neighbour(self: @ModeState, mbx: i64, mby: i64) -> MbInfo
+        if mbx < 0 or mby < 0 or mbx >= self.mb_cols
+            return outside_mb()
+        self.mbs[mby * self.mb_cols + mbx]
+
+    # One macroblock's segment, skip flag and modes (RFC 6386 19.3).
+    pub fn read_modes(
+        self: @&ModeState,
+        d: @&BoolDecoder,
+        hdr: @ModeHeader,
+        probs: @Probs,
+        mbx: i64,
+        mby: i64
+    ) -> MbInfo
+        let index: i64 = mby * self.mb_cols + mbx
+        if hdr.update_map
+            let p: [3]u8 = self.segment_probs
+            let high: bool = d.read(p[0] as i64)
+            let s: i64 = if high then 2 + d.bit(p[2] as i64) else d.bit(p[1] as i64)
+            self.segments[index] = s as u8
+        else if hdr.key_frame
+            self.segments[index] = 0
+        var info: MbInfo = outside_mb()
+        info.segment = self.segments[index] as i64
+        info.coeff_skip = hdr.skip_enabled and d.read(hdr.prob_skip)
+        let above: MbInfo = self.neighbour(mbx, mby - 1)
+        let left: MbInfo = self.neighbour(mbx - 1, mby)
+        if hdr.key_frame
+            info.ymode = mb_mode(d.tree(@KF_YMODE_TREE, @KF_YMODE_PROBS))
+            if info.ymode == MbMode.BPred
+                for b in 0..16
+                    var a_mode: SubMode = above.bmodes[(b + 12) & 15]
+                    if b >= 4
+                        a_mode = info.bmodes[b - 4]
+                    var l_mode: SubMode = left.bmodes[b | 3]
+                    if (b & 3) != 0
+                        l_mode = info.bmodes[b - 1]
+                    let a: i64 = (a_mode as u8) as i64
+                    let l: i64 = (l_mode as u8) as i64
+                    let at: i64 = (a * B_MODES + l) * (B_MODES - 1)
+                    info.bmodes[b] = sub_mode(d.tree_at(@BMODE_TREE, @KF_BMODE_PROBS, at))
+            else
+                for b in 0..16
+                    info.bmodes[b] = implied_bmode(info.ymode)
+            info.uv_mode = mb_mode(d.tree(@UV_MODE_TREE, @KF_UV_MODE_PROBS))
+            return info
+        if not d.read(hdr.prob_intra)
+            info.ymode = mb_mode(d.tree(@YMODE_TREE, @probs.ymode))
+            if info.ymode == MbMode.BPred
+                for b in 0..16
+                    info.bmodes[b] = sub_mode(d.tree(@BMODE_TREE, @BMODE_PROBS))
+            info.uv_mode = mb_mode(d.tree(@UV_MODE_TREE, @probs.uv_mode))
+            return info
+        info.ref_frame = LAST_FRAME
+        if d.read(hdr.prob_last)
+            info.ref_frame = GOLDEN_FRAME + d.bit(hdr.prob_golden)
+        self.read_motion(d, probs, @&info, @above, @left, mbx, mby)
+        info
+
+    # An inter macroblock's mode and motion vectors (RFC 6386 16.3 and 17),
+    # with libvpx's choice and clamping of the near vectors.
+    fn read_motion(
+        self: @ModeState,
+        d: @&BoolDecoder,
+        probs: @Probs,
+        info: @&MbInfo,
+        above: @MbInfo,
+        left: @MbInfo,
+        mbx: i64,
+        mby: i64
+    )
+        let above_left: MbInfo = self.neighbour(mbx - 1, mby - 1)
+        var near: [4]Mv = [zero_mv(); 4]
+        var cnt: [4]i64 = [0; 4]
+        var top: i64 = 0                # the last vector added to `near`
+        if above.ref_frame != INTRA_FRAME
+            if not above.mv.is_zero()
+                top += 1
+                near[top] = self.biased(above, info.ref_frame)
+            cnt[top] += 2
+        if left.ref_frame != INTRA_FRAME
+            if not left.mv.is_zero()
+                let m: Mv = self.biased(left, info.ref_frame)
+                if not m.same(@near[top])
+                    top += 1
+                    near[top] = m
+                cnt[top] += 2
+            else
+                cnt[0] += 2
+        if above_left.ref_frame != INTRA_FRAME
+            if not above_left.mv.is_zero()
+                let m: Mv = self.biased(@above_left, info.ref_frame)
+                if not m.same(@near[top])
+                    top += 1
+                    near[top] = m
+                cnt[top] += 1
+            else
+                cnt[0] += 1
+        if not d.read(MODE_CONTEXTS[cnt[0] * 4] as i64)
+            info.ymode = MbMode.Zero
+            info.mv = zero_mv()
+            return
+        if cnt[3] > 0 and near[top].same(@near[1])
+            cnt[1] += 1
+        if cnt[2] > cnt[1]
+            let c: i64 = cnt[1]
+            cnt[1] = cnt[2]
+            cnt[2] = c
+            let m: Mv = near[1]
+            near[1] = near[2]
+            near[2] = m
+        if not d.read(MODE_CONTEXTS[cnt[1] * 4 + 1] as i64)
+            info.ymode = MbMode.Nearest
+            info.mv = self.clamped(@near[1], mbx, mby)
+            return
+        if not d.read(MODE_CONTEXTS[cnt[2] * 4 + 2] as i64)
+            info.ymode = MbMode.Near
+            info.mv = self.clamped(@near[2], mbx, mby)
+            return
+        let best: Mv = self.clamped(@near[if cnt[1] >= cnt[0] then 1 else 0], mbx, mby)
+        let splits: i64 = (split_count(above) + split_count(left)) * 2 + split_count(@above_left)
+        if not d.read(MODE_CONTEXTS[splits * 4 + 3] as i64)
+            let delta: Mv = read_mv(d, probs)
+            info.ymode = MbMode.New
+            info.mv = Mv { row: best.row + delta.row, col: best.col + delta.col }
+            return
+        info.ymode = MbMode.Split
+        self.read_split(d, probs, info, above, left, @best)
+        info.mv = info.mvs[15]
+
+    # A split macroblock's partition and its vectors (RFC 6386 17.3).
+    fn read_split(
+        self: @ModeState,
+        d: @&BoolDecoder,
+        probs: @Probs,
+        info: @&MbInfo,
+        above: @MbInfo,
+        left: @MbInfo,
+        best: @Mv
+    )
+        var split: i64 = 3
+        if d.read(110)
+            split = 2
+            if d.read(111)
+                split = d.bit(150)
+        for part in 0..SPLIT_COUNTS[split]
+            var k: i64 = 0
+            while SPLIT_LABELS[split * 16 + k] != part
+                k += 1
+            var left_mv: Mv = left.mv
+            if (k & 3) != 0
+                left_mv = info.mvs[k - 1]
+            else if left.ymode == MbMode.Split
+                left_mv = left.mvs[k + 3]
+            var above_mv: Mv = above.mv
+            if k >= 4
+                above_mv = info.mvs[k - 4]
+            else if above.ymode == MbMode.Split
+                above_mv = above.mvs[k + 12]
+            var ctx: i64 = 0
+            if above_mv.is_zero()
+                ctx += 4
+            if left_mv.is_zero()
+                ctx += 2
+            if left_mv.same(@above_mv)
+                ctx += 1
+            let p: i64 = ctx * 3
+            var m: Mv = left_mv
+            if d.read(SUB_MV_REF_PROBS[p] as i64)
+                m = above_mv
+                if d.read(SUB_MV_REF_PROBS[p + 1] as i64)
+                    m = zero_mv()
+                    if d.read(SUB_MV_REF_PROBS[p + 2] as i64)
+                        let delta: Mv = read_mv(d, probs)
+                        m = Mv { row: best.row + delta.row, col: best.col + delta.col }
+            for b in 0..16
+                if SPLIT_LABELS[split * 16 + b] == part
+                    info.mvs[b] = m
+
+    # `n`'s vector as seen from a macroblock predicting from `ref_frame`:
+    # negated when the two references' sign biases differ.
+    fn biased(self: @ModeState, n: @MbInfo, ref_frame: i64) -> Mv
+        if self.sign_bias[n.ref_frame] != self.sign_bias[ref_frame]
+            return Mv { row: 0 - n.mv.row, col: 0 - n.mv.col }
+        n.mv
+
+    # `m` clamped to at most a macroblock beyond the frame's edges.
+    fn clamped(self: @ModeState, m: @Mv, mbx: i64, mby: i64) -> Mv
+        let to_left: i64 = 0 - mbx * MB_SIZE * 8 - MV_MARGIN
+        let to_right: i64 = (self.mb_cols - 1 - mbx) * MB_SIZE * 8 + MV_MARGIN
+        let to_top: i64 = 0 - mby * MB_SIZE * 8 - MV_MARGIN
+        let to_bottom: i64 = (self.mb_rows - 1 - mby) * MB_SIZE * 8 + MV_MARGIN
+        Mv {
+            row: clamp_range(m.row, to_top, to_bottom),
+            col: clamp_range(m.col, to_left, to_right),
+        }

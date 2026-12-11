@@ -1,0 +1,89 @@
+# test/test_webm_demux.ritz - frame iteration over a WebM file: open, walk
+# every frame, seek and read on, without reading the file into memory.
+
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import media.source { FileSource }
+import media.webm { Frame, Track, WebmError }
+import media.webm_demux { WebmDemuxer, webm_demuxer_open }
+import test.support.fixture { fixture_path }
+
+
+# The demuxer of fixture `name`, read from the file. Fails the calling test
+# when it does not open.
+[[test_helper]]
+fn demux_file(name: StrView) -> WebmDemuxer<FileSource>
+    let path: String = fixture_path(name)
+    let src: FileSource = match FileSource.open(path.as_view())
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the fixture opens"
+            FileSource.open(path.as_view()).unwrap()
+    match webm_demuxer_open<FileSource>(src)
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the fixture demuxes"
+            webm_demuxer_open<FileSource>(FileSource.open(path.as_view()).unwrap()).unwrap()
+
+
+[[test]]
+fn test_webm_demuxer_walks_every_frame_once() -> i32
+    var d = demux_file("vp8_vorbis.webm")
+    var video: i64 = 0
+    var last_video_pts: i64 = -1
+    var buf: [4096]u8 = [0; 4096]
+    loop
+        let f: Frame = match d.next_frame()
+            Some(found) => found
+            None => break
+        if f.track == 0
+            assert f.pts > last_video_pts, "video frames in order"
+            last_video_pts = f.pts
+            video += 1
+        match d.read(@f, @buf)
+            Ok(data) =>
+                assert data.len == f.size, "each payload reads whole"
+            Err(_) =>
+                assert false, "each payload reads"
+    assert video == 20, "2 s of video at 10 fps"
+    assert d.webm().frame_count() > video, "and the audio"
+    0
+
+[[test]]
+fn test_webm_demuxer_seeks_then_reads_on() -> i32
+    var d = demux_file("vp8_vorbis.webm")
+    let key: Frame = d.seek(0, 1500000).unwrap()
+    assert key.track == 0 and key.keyframe, "a video keyframe"
+    assert key.pts == 1200, "the last at or before 1.5 s"
+    let next: Frame = d.next_frame().unwrap()
+    assert next.offset == key.offset, "the walk resumes at the keyframe"
+    assert d.seek(5, 0).is_none(), "no such track"
+    let after: Frame = d.next_frame().unwrap()
+    assert after.offset > key.offset, "a failed seek leaves the position"
+    0
+
+[[test]]
+fn test_webm_demuxer_reads_codec_private() -> i32
+    var d = demux_file("vp8_vorbis.webm")
+    let vorbis: Track = d.webm().track(1).unwrap()
+    var buf: [4096]u8 = [0; 4096]
+    match d.read_private(@vorbis, @buf)
+        Ok(data) =>
+            assert data.len == vorbis.codec_private.size, "the whole CodecPrivate"
+            assert data[0] == 2, "Xiph-laced Vorbis headers: 3 packets"
+            assert data[3] == 1 and data[4] == 'v', "the identification header first"
+        Err(_) =>
+            assert false, "CodecPrivate reads"
+    0
+
+[[test]]
+fn test_webm_demuxer_refuses_an_avi() -> i32
+    let path: String = fixture_path("tiny.avi")
+    let src: FileSource = FileSource.open(path.as_view()).unwrap()
+    match webm_demuxer_open<FileSource>(src)
+        Ok(_) =>
+            assert false, "an AVI is not WebM"
+        Err(e) =>
+            assert e.describe().as_view().eq("not an EBML file"), "NotEbml"
+    0

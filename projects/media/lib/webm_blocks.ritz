@@ -1,0 +1,321 @@
+# webm_blocks: a Cluster's blocks as frames.
+#
+#     Cluster
+#         Timestamp       the cluster's time, in ticks
+#         SimpleBlock     a block whose flags carry the keyframe bit
+#         BlockGroup
+#             Block       a block; a keyframe unless a ReferenceBlock is beside it
+#             ReferenceBlock
+#
+# A block is a track number (a variable-length integer), a signed 16-bit
+# time relative to the cluster's, a flags byte and the frame data: one
+# frame, or several laced (Xiph, EBML or fixed-size lacing), each its own
+# frame. A cluster of unknown size ends where a segment-level element
+# starts. Only block headers and lace sizes are read; payloads stay in the
+# source.
+import ritzlib.gvec { Vec }
+import ritzlib.int_ops { checked_add, checked_mul, checked_sub }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+
+import media.ebml { Element }
+import media.source { ByteSource }
+import media.webm_tracks { ID_INFO, ID_TRACKS, count_of, element_at }
+import media.webm_types { Frame, Track, WebmError }
+
+pub const ID_CLUSTER: u32 = 0x1F43B675
+pub const ID_CUES: u32 = 0x1C53BB6B
+pub const ID_SEEK_HEAD: u32 = 0x114D9B74
+pub const ID_TAGS: u32 = 0x1254C367
+pub const ID_CHAPTERS: u32 = 0x1043A770
+pub const ID_ATTACHMENTS: u32 = 0x1941A469
+
+const ID_TIMESTAMP: u32 = 0xE7
+const ID_SIMPLE_BLOCK: u32 = 0xA3
+const ID_BLOCK_GROUP: u32 = 0xA0
+const ID_BLOCK: u32 = 0xA1
+const ID_REFERENCE_BLOCK: u32 = 0xFB
+
+const FLAG_KEYFRAME: u8 = 0x80
+const LACING_MASK: u8 = 0x06
+const LACING_NONE: u8 = 0x00
+const LACING_XIPH: u8 = 0x02
+const LACING_FIXED: u8 = 0x04
+const LACING_EBML: u8 = 0x06
+const MAX_VINT_LEN: i64 = 8
+const XIPH_RUN: i64 = 255
+const LACE_BUF_LEN: i64 = 256
+
+pub const MAX_FRAMES: i64 = 1048576
+
+
+# True for an element that lives directly in a Segment, which ends a
+# cluster of unknown size.
+pub fn is_segment_child(id: u32) -> bool
+    (id == ID_CLUSTER or id == ID_CUES or id == ID_SEEK_HEAD or id == ID_TAGS
+        or id == ID_CHAPTERS or id == ID_ATTACHMENTS or id == ID_INFO or id == ID_TRACKS)
+
+
+# The bytes of a block from its start, read a buffer at a time: the block
+# header and its lace sizes, which may run longer than any fixed read.
+struct BlockReader
+    block_at: i64               # where the block's data starts, for errors
+    next: i64                   # the source offset of the next byte to hand out
+    end: i64                    # the end of the block's data
+    buf: [256]u8
+    buf_at: i64                 # the source offset of buf[0]
+    buf_len: i64
+
+impl BlockReader
+    fn new(block: @Element) -> BlockReader
+        BlockReader {
+            block_at: block.at, next: block.data_at, end: block.data_end(),
+            buf: [0; 256], buf_at: block.data_at, buf_len: 0
+        }
+
+
+# The next byte of the block. Err(BadBlock) past its end.
+fn block_byte<S: ByteSource>(src: @&S, r: @&BlockReader) -> Result<u8, WebmError>
+    if r.next >= r.end
+        return Err(WebmError.BadBlock(r.block_at))
+    if r.next >= r.buf_at + r.buf_len
+        let want: i64 = if r.end - r.next < LACE_BUF_LEN then r.end - r.next else LACE_BUF_LEN
+        let whole: Span<u8> = @r.buf
+        match src.read_at(r.next, whole.slice(0, want))
+            Ok(_) => pass
+            Err(e) => return Err(WebmError.Io(e))
+        r.buf_at = r.next
+        r.buf_len = want
+    let b: u8 = r.buf[r.next - r.buf_at]
+    r.next += 1
+    Ok(b)
+
+# A variable-length integer: its value with the length marker stripped,
+# and its length in bytes. Err(BadBlock) for a zero first byte.
+fn block_vint<S: ByteSource>(src: @&S, r: @&BlockReader) -> Result<(u64, i64), WebmError>
+    let first: u8 = block_byte(src, r)?
+    var len: i64 = 1
+    var marker: u8 = 0x80
+    while len <= MAX_VINT_LEN and (first & marker) == 0
+        marker = marker >> 1
+        len += 1
+    if len > MAX_VINT_LEN
+        return Err(WebmError.BadBlock(r.block_at))
+    var value: u64 = (first & (marker - 1)) as u64
+    for _ in 1..len
+        value = (value << 8) | (block_byte(src, r)? as u64)
+    Ok((value, len))
+
+
+# Where a block's keyframe flag comes from.
+enum BlockKind
+    Simple                      # a SimpleBlock: its own flags byte
+    GroupedKey                  # a BlockGroup's Block with no ReferenceBlock
+    GroupedDelta                # a BlockGroup's Block that references another
+
+
+# What every frame of one block shares.
+struct BlockFrames
+    block_at: i64               # the block's offset, for errors
+    track: i64                  # index in the track list
+    keyframe: bool
+    pts: i64                    # the first frame's
+    step: i64                   # ticks between laced frames; 0 when unknown
+
+
+# The frame table being built, bounded by MAX_FRAMES, and the segment's
+# clock its times are in.
+pub struct FrameSink
+    frames: Vec<Frame>
+    timestamp_scale_ns: i64     # never 0
+
+impl FrameSink
+    fn push(self: @&FrameSink, p: Frame) -> Result<(), WebmError>
+        if self.frames.len() >= MAX_FRAMES
+            return Err(WebmError.TooManyFrames)
+        if not self.frames.push(p)
+            return Err(WebmError.OutOfMemory)
+        Ok(())
+
+    # Laced frame `n` of the block `f` describes, at `offset`. Err(BadValue)
+    # when its time does not fit an i64.
+    fn frame(
+        self: @&FrameSink, f: @BlockFrames, n: i64, offset: i64, size: i64
+    ) -> Result<(), WebmError>
+        let pts: i64 = match lace_time(f, n)
+            Some(t) => t
+            None => return Err(WebmError.BadValue(f.block_at))
+        self.push(Frame {
+            track: f.track, keyframe: f.keyframe, pts: pts, offset: offset, size: size
+        })
+
+
+# The time of laced frame `n`: `n` DefaultDurations after the first.
+fn lace_time(f: @BlockFrames, n: i64) -> Option<i64>
+    let later: i64 = checked_mul(f.step, n)?
+    checked_add(f.pts, later)
+
+
+# `ns` nanoseconds in ticks of `scale_ns`, rounded to the nearest (half
+# away from zero). Both are at least 0 and `scale_ns` is not 0.
+fn ticks_nearest(ns: i64, scale_ns: i64) -> i64
+    let rem: i64 = ns % scale_ns
+    let up: i64 = if rem >= scale_ns - rem then 1 else 0
+    ns / scale_ns + up
+
+
+# A block's time: its cluster's, plus its own relative time, less its
+# track's delay. None when that does not fit an i64.
+fn block_time(cluster_pts: i64, relative: i64, delay: i64) -> Option<i64>
+    let shifted: i64 = checked_add(cluster_pts, relative)?
+    checked_sub(shifted, delay)
+
+
+# The index of the track numbered `number`, or Err(UnknownTrack(at)).
+fn track_index(tracks: @Vec<Track>, number: u64, at: i64) -> Result<i64, WebmError>
+    for i in 0..tracks.len()
+        if (tracks[i].number as u64) == number
+            return Ok(i)
+    Err(WebmError.UnknownTrack(at))
+
+
+# The sizes of `count` laced frames in `r`'s block, `count - 1` of them
+# coded, the last taking what remains. Xiph codes each as a run of 255s and
+# a final byte; EBML codes the first as a vint and each next as a signed
+# vint difference from the one before; fixed splits what remains evenly.
+fn lace_sizes<S: ByteSource>(
+    src: @&S, r: @&BlockReader, lacing: u8, count: i64, sizes: Span<i64>
+) -> Result<(), WebmError>
+    var coded: i64 = 0
+    if lacing == LACING_XIPH
+        for i in 0..(count - 1)
+            var size: i64 = 0
+            loop
+                let b: u8 = block_byte(src, r)?
+                size += b as i64
+                if (b as i64) != XIPH_RUN
+                    break
+                if size > r.end - r.block_at
+                    return Err(WebmError.BadBlock(r.block_at))
+            sizes[i] = size
+            coded += size
+    else if lacing == LACING_EBML and count > 1
+        let (first, _) = block_vint(src, r)?
+        if first > ((r.end - r.block_at) as u64)
+            return Err(WebmError.BadBlock(r.block_at))
+        var size: i64 = first as i64
+        sizes[0] = size
+        coded = size
+        for i in 1..(count - 1)
+            let (raw, len) = block_vint(src, r)?
+            let bias: i64 = (1 << (7 * len - 1)) - 1
+            size = size + (raw as i64) - bias
+            if size < 0 or size > r.end - r.block_at
+                return Err(WebmError.BadBlock(r.block_at))
+            sizes[i] = size
+            coded += size
+    let remaining: i64 = r.end - r.next
+    if lacing == LACING_FIXED
+        if remaining % count != 0
+            return Err(WebmError.BadBlock(r.block_at))
+        for i in 0..count
+            sizes[i] = remaining / count
+        return Ok(())
+    if coded > remaining
+        return Err(WebmError.BadBlock(r.block_at))
+    sizes[count - 1] = remaining - coded
+    Ok(())
+
+
+# The frames of the block `block` (a SimpleBlock, or a BlockGroup's Block)
+# in a cluster at `cluster_pts`, onto `sink`, each at the block's time less
+# its track's CodecDelay, as the Matroska spec has a reader do. A
+# SimpleBlock's keyframe flag is its own; a Block's comes from its group.
+# Err(UnknownTrack) for a track the header lacks, Err(BadBlock) for a
+# header or lacing that does not fit.
+fn read_block<S: ByteSource>(
+    src: @&S, block: @Element, kind: BlockKind, cluster_pts: i64, tracks: @Vec<Track>,
+    sink: @&FrameSink
+) -> Result<(), WebmError>
+    if block.unknown_size
+        return Err(WebmError.BadBlock(block.at))
+    var r = BlockReader.new(block)
+    let (number, _) = block_vint(src, @&r)?
+    let track: i64 = track_index(tracks, number, block.at)?
+    let hi: u8 = block_byte(src, @&r)?
+    let lo: u8 = block_byte(src, @&r)?
+    let relative: i64 = ((((hi as u16) << 8) | (lo as u16)) as i16) as i64
+    let flags: u8 = block_byte(src, @&r)?
+    let delay: i64 = ticks_nearest(tracks[track].codec_delay_ns, sink.timestamp_scale_ns)
+    let pts: i64 = match block_time(cluster_pts, relative, delay)
+        Some(t) => t
+        None => return Err(WebmError.BadValue(block.at))
+    let keyframe: bool = match kind
+        BlockKind.Simple => (flags & FLAG_KEYFRAME) != 0
+        BlockKind.GroupedKey => true
+        BlockKind.GroupedDelta => false
+    let step: i64 = tracks[track].default_duration_ns / sink.timestamp_scale_ns
+    let f = BlockFrames {
+        block_at: block.at, track: track, keyframe: keyframe, pts: pts, step: step
+    }
+    let lacing: u8 = flags & LACING_MASK
+    if lacing == LACING_NONE
+        return sink.frame(@f, 0, r.next, r.end - r.next)
+    let count: i64 = (block_byte(src, @&r)? as i64) + 1
+    var sizes: [256]i64 = [0; 256]
+    lace_sizes(src, @&r, lacing, count, @sizes)?
+    var offset: i64 = r.next
+    for i in 0..count
+        sink.frame(@f, i, offset, sizes[i])?
+        offset += sizes[i]
+    Ok(())
+
+
+# The BlockGroup `group`: its Block, a keyframe when no ReferenceBlock is
+# beside it. A group without a Block adds nothing.
+fn read_block_group<S: ByteSource>(
+    src: @&S, group: @Element, cluster_pts: i64, tracks: @Vec<Track>, sink: @&FrameSink
+) -> Result<(), WebmError>
+    var block: Option<Element> = None
+    var referenced: bool = false
+    var at: i64 = group.data_at
+    while at < group.data_end()
+        let e: Element = element_at(src, at, group.data_end())?
+        if e.id == ID_BLOCK and block.is_none()
+            block = Some(e)
+        else if e.id == ID_REFERENCE_BLOCK
+            referenced = true
+        at = e.data_end()
+    match block
+        Some(b) =>
+            let kind: BlockKind = if referenced
+                BlockKind.GroupedDelta
+            else
+                BlockKind.GroupedKey
+            read_block(src, @b, kind, cluster_pts, tracks, sink)
+        None => Ok(())
+
+
+# The blocks of the Cluster `cluster` onto `sink`, and the offset where the
+# cluster ends: its size's end, or for an unknown size the first
+# segment-level element after it (or `cluster.data_end()` when none comes).
+pub fn read_cluster<S: ByteSource>(
+    src: @&S, cluster: @Element, tracks: @Vec<Track>, sink: @&FrameSink
+) -> Result<i64, WebmError>
+    var cluster_pts: i64 = 0
+    var at: i64 = cluster.data_at
+    while at < cluster.data_end()
+        let e: Element = element_at(src, at, cluster.data_end())?
+        if cluster.unknown_size and is_segment_child(e.id)
+            return Ok(at)
+        if e.id == ID_TIMESTAMP
+            cluster_pts = count_of(src, @e)?
+        else if e.id == ID_SIMPLE_BLOCK
+            read_block(src, @e, BlockKind.Simple, cluster_pts, tracks, sink)?
+        else if e.id == ID_BLOCK_GROUP
+            read_block_group(src, @e, cluster_pts, tracks, sink)?
+        else if e.unknown_size
+            return Err(WebmError.BadSize(e.at))
+        at = e.data_end()
+    Ok(cluster.data_end())

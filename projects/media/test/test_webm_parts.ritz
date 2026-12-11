@@ -1,0 +1,133 @@
+# test/test_webm_parts.ritz - the steps webm_open is made of, each on
+# tiny.webm: the EBML header, Info, Tracks, one Cluster at a time, and
+# where a cluster of unknown size ends.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String }
+
+import media.ebml { Element, read_element }
+import media.source { MemSource }
+import media.webm { DocType, Frame, Track, WebmError }
+import media.webm_blocks {
+    FrameSink, ID_CLUSTER, ID_CUES, is_segment_child, read_cluster
+}
+import media.webm_tracks { Info, default_info, read_ebml_header, read_info, read_tracks }
+import test.support.fixture { fixture }
+
+# tiny.webm's layout (tools/make_webm_fixtures.py): the EBML header, then
+# the Segment holding Info, Tracks, two Clusters and Cues.
+const SEGMENT_AT: i64 = 36
+const INFO_AT: i64 = 42
+const TRACKS_AT: i64 = 65
+const CLUSTER_AT: i64 = 154
+const CLUSTER2_AT: i64 = 531
+const LIVE_SHIFT: i64 = 6       # tiny_live.webm's Segment size takes 8 bytes, not 2
+
+
+# The element at `at` of `src`. Fails the calling test on Err.
+[[test_helper]]
+fn element(src: @&MemSource, at: i64) -> Element
+    match read_element(src, at, 667)
+        Ok(e) => e
+        Err(_) =>
+            assert false, "the element reads"
+            Element { id: 0, at: 0, data_at: 0, size: 0, unknown_size: false }
+
+
+[[test]]
+fn test_read_ebml_header_names_the_doc_type_and_its_end() -> i32
+    let bytes: String = fixture("tiny.webm")
+    var src = MemSource.new(bytes.as_view().as_bytes())
+    match read_ebml_header(@&src)
+        Ok(found) =>
+            let (doc, end) = found
+            assert doc == DocType.WebM, "webm"
+            assert end == SEGMENT_AT, "the Segment follows"
+        Err(_) =>
+            assert false, "the header reads"
+    0
+
+[[test]]
+fn test_read_info_and_its_default() -> i32
+    let bytes: String = fixture("tiny.webm")
+    var src = MemSource.new(bytes.as_view().as_bytes())
+    let e: Element = element(@&src, INFO_AT)
+    let info: Info = read_info(@&src, @e).unwrap()
+    assert info.timestamp_scale_ns == 1000000, "a millisecond"
+    assert info.duration.unwrap() == 300.0, "300 ticks"
+    let none: Info = default_info()
+    assert none.timestamp_scale_ns == 1000000 and none.duration.is_none(), "the spec's defaults"
+    0
+
+[[test]]
+fn test_read_tracks_in_file_order() -> i32
+    let bytes: String = fixture("tiny.webm")
+    var src = MemSource.new(bytes.as_view().as_bytes())
+    let e: Element = element(@&src, TRACKS_AT)
+    let tracks: Vec<Track> = read_tracks(@&src, @e).unwrap()
+    assert tracks.len() == 2, "two TrackEntries"
+    assert tracks[0].number == 1 and tracks[1].number == 2, "in file order"
+    assert tracks[1].codec_private.size == 6, "the CodecPrivate's extent"
+    0
+
+[[test]]
+fn test_read_cluster_adds_its_frames_and_ends_at_its_size() -> i32
+    let bytes: String = fixture("tiny.webm")
+    var src = MemSource.new(bytes.as_view().as_bytes())
+    let tracks_el: Element = element(@&src, TRACKS_AT)
+    let tracks: Vec<Track> = read_tracks(@&src, @tracks_el).unwrap()
+    let cluster: Element = element(@&src, CLUSTER2_AT)
+    var sink = FrameSink { frames: vec_new<Frame>(), timestamp_scale_ns: 1000000 }
+    let end: i64 = read_cluster(@&src, @cluster, @tracks, @&sink).unwrap()
+    assert end == cluster.data_end(), "a sized cluster ends at its size"
+    assert sink.frames.len() == 6, "two grouped blocks and four laced frames"
+    assert sink.frames[0].pts == 200, "at the cluster's Timestamp"
+    0
+
+[[test]]
+fn test_read_cluster_of_unknown_size_ends_at_the_next_cluster() -> i32
+    let bytes: String = fixture("tiny_live.webm")
+    var src = MemSource.new(bytes.as_view().as_bytes())
+    let tracks_el: Element = element(@&src, TRACKS_AT + LIVE_SHIFT)
+    let tracks: Vec<Track> = read_tracks(@&src, @tracks_el).unwrap()
+    let cluster: Element = match read_element(@&src, CLUSTER_AT + LIVE_SHIFT, bytes.len())
+        Ok(e) => e
+        Err(_) =>
+            assert false, "the live cluster reads"
+            return 1
+    assert cluster.unknown_size, "the live cluster has no size"
+    var sink = FrameSink { frames: vec_new<Frame>(), timestamp_scale_ns: 1000000 }
+    let end: i64 = read_cluster(@&src, @cluster, @tracks, @&sink).unwrap()
+    let next: Element = match read_element(@&src, end, bytes.len())
+        Ok(e) => e
+        Err(_) =>
+            assert false, "an element starts where the cluster ends"
+            return 1
+    assert next.id == ID_CLUSTER, "the second cluster"
+    assert sink.frames.len() == 7, "only the first cluster's frames"
+    0
+
+[[test]]
+fn test_is_segment_child_names_the_top_level() -> i32
+    assert is_segment_child(ID_CLUSTER), "Cluster"
+    assert is_segment_child(ID_CUES), "Cues"
+    assert not is_segment_child(0xA3), "a SimpleBlock is inside a Cluster"
+    assert not is_segment_child(0xE7), "a Timestamp is inside a Cluster"
+    0
+
+[[test]]
+fn test_read_cluster_refuses_a_cluster_before_tracks_are_known() -> i32
+    let bytes: String = fixture("tiny.webm")
+    var src = MemSource.new(bytes.as_view().as_bytes())
+    let cluster: Element = element(@&src, CLUSTER_AT)
+    let none: Vec<Track> = vec_new<Track>()
+    var sink = FrameSink { frames: vec_new<Frame>(), timestamp_scale_ns: 1000000 }
+    match read_cluster(@&src, @cluster, @none, @&sink)
+        Ok(_) =>
+            assert false, "its blocks name tracks nobody declared"
+        Err(e) =>
+            match e
+                WebmError.UnknownTrack(_) => pass
+                _ =>
+                    assert false, "UnknownTrack"
+    0

@@ -1,0 +1,347 @@
+# lib/vp8_plane.ritz - one plane of a VP8 frame, and the pixel arithmetic
+# every stage shares: the inverse transforms (RFC 6386 section 14) and the
+# intra predictors (section 12).
+#
+# A plane is padded to whole macroblocks. Intra prediction reads outside it
+# by the RFC's rule: 127 above the top row (and above-left of it), 129 left
+# of the left column. Inter prediction reads it as if its edge pixels went on
+# for ever.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.result { Result }
+
+import image { ImageError }
+import vp8_tables { MbMode, SubMode }
+
+const ABOVE_EDGE: i64 = 127
+const LEFT_EDGE: i64 = 129
+const MAX_PIXEL: i64 = 255
+# RFC 6386 14.3: sqrt(2) * cos(pi / 8) - 1 and sqrt(2) * sin(pi / 8), in 1/65536.
+const COS_PI8_SQRT2_MINUS1: i64 = 20091
+const SIN_PI8_SQRT2: i64 = 35468
+pub const BLOCK_COEFFS: i64 = 16
+
+
+# A plane of 8-bit samples whose sides are whole macroblocks.
+pub struct Plane
+    width: i64
+    height: i64
+    data: Vec<u8>
+
+
+# `v` clamped to lo..hi.
+pub fn clamp_range(v: i64, lo: i64, hi: i64) -> i64
+    if v < lo
+        return lo
+    if v > hi
+        return hi
+    v
+
+
+# `v` clamped to a sample.
+pub fn clamp_pixel(v: i64) -> i64
+    if v < 0
+        return 0
+    if v > MAX_PIXEL
+        return MAX_PIXEL
+    v
+
+
+impl Plane
+    # A black plane of `width` x `height`. OutOfMemory when it cannot be
+    # allocated.
+    pub fn new(width: i64, height: i64) -> Result<Plane, ImageError>
+        let data: Vec<u8> = vec_zeroed<u8>(width * height)
+        if data.len() != width * height
+            return Err(ImageError.OutOfMemory)
+        Ok(Plane { width: width, height: height, data: data })
+
+    # A plane of no samples, before the first key frame sizes it.
+    pub fn empty() -> Plane
+        Plane { width: 0, height: 0, data: vec_new<u8>() }
+
+    # A copy of this plane. OutOfMemory when it cannot be allocated.
+    pub fn copy(self: @Plane) -> Result<Plane, ImageError>
+        let data: Vec<u8> = self.data.clone()
+        if data.len() != self.data.len()
+            return Err(ImageError.OutOfMemory)
+        Ok(Plane { width: self.width, height: self.height, data: data })
+
+    # The sample at (x, y), which must lie inside.
+    pub fn get(self: @Plane, x: i64, y: i64) -> i64
+        self.data[y * self.width + x] as i64
+
+    # Stores `v`, clamped to a sample, at (x, y), which must lie inside.
+    pub fn put(self: @&Plane, x: i64, y: i64, v: i64)
+        self.data[y * self.width + x] = clamp_pixel(v) as u8
+
+    # The sample at (x, y) with the edges extended without end.
+    pub fn extended(self: @Plane, x: i64, y: i64) -> i64
+        var cx: i64 = x
+        var cy: i64 = y
+        if cx < 0
+            cx = 0
+        if cx >= self.width
+            cx = self.width - 1
+        if cy < 0
+            cy = 0
+        if cy >= self.height
+            cy = self.height - 1
+        self.data[cy * self.width + cx] as i64
+
+    # The sample at (x, y) as intra prediction sees it: 127 above the plane,
+    # 129 left of it. `x` must be below the width.
+    pub fn edge(self: @Plane, x: i64, y: i64) -> i64
+        if y < 0
+            return ABOVE_EDGE
+        if x < 0
+            return LEFT_EDGE
+        self.data[y * self.width + x] as i64
+
+    # Adds the inverse DCT of `coeffs[at..at + 16]` to the 4x4 block at (x, y).
+    pub fn add_idct(self: @&Plane, coeffs: [i64], at: i64, x: i64, y: i64)
+        let out: [16]i64 = inverse_dct(coeffs, at)
+        for r in 0..4
+            for c in 0..4
+                self.put(x + c, y + r, self.get(x + c, y + r) + out[r * 4 + c])
+
+    # Predicts the `size` x `size` block at (x, y) by whole-block `mode`
+    # (Dc, V, H or Tm). `up` and `left` say whether the neighbours are
+    # inside the frame, which only Dc asks.
+    pub fn predict_block(
+        self: @&Plane,
+        mode: MbMode,
+        x: i64,
+        y: i64,
+        size: i64,
+        up: bool,
+        left: bool
+    )
+        var above: [16]i64 = [0; 16]
+        var side: [16]i64 = [0; 16]
+        for i in 0..size
+            above[i] = self.edge(x + i, y - 1)
+            side[i] = self.edge(x - 1, y + i)
+        let corner: i64 = self.edge(x - 1, y - 1)
+        match mode
+            Dc =>
+                var shift: i64 = if size == 16 then 3 else 2
+                var sum: i64 = 0
+                if up
+                    shift += 1
+                    for i in 0..size
+                        sum += above[i]
+                if left
+                    shift += 1
+                    for i in 0..size
+                        sum += side[i]
+                var dc: i64 = 128
+                if up or left
+                    dc = (sum + (1 << (shift - 1))) >> shift
+                for r in 0..size
+                    for c in 0..size
+                        self.put(x + c, y + r, dc)
+            V =>
+                for r in 0..size
+                    for c in 0..size
+                        self.put(x + c, y + r, above[c])
+            H =>
+                for r in 0..size
+                    for c in 0..size
+                        self.put(x + c, y + r, side[r])
+            Tm =>
+                for r in 0..size
+                    for c in 0..size
+                        self.put(x + c, y + r, side[r] + above[c] - corner)
+            BPred | Nearest | Near | Zero | New | Split => pass
+
+    # Predicts the 4x4 subblock at (x, y) by subblock `mode`. `above` holds
+    # the 8 samples above it and above-right, `left` the 4 to its left and
+    # `corner` the one above-left.
+    pub fn predict_subblock(
+        self: @&Plane,
+        mode: SubMode,
+        x: i64,
+        y: i64,
+        above: [8]i64,
+        left: [4]i64,
+        corner: i64
+    )
+        let pred: [16]i64 = subblock_prediction(mode, above, left, corner)
+        for r in 0..4
+            for c in 0..4
+                self.put(x + c, y + r, pred[r * 4 + c])
+
+
+fn avg2(a: i64, b: i64) -> i64
+    (a + b + 1) >> 1
+
+
+fn avg3(a: i64, b: i64, c: i64) -> i64
+    (a + 2 * b + c + 2) >> 2
+
+
+# RFC 6386 12.3: the 16 samples, rows first, subblock `mode` predicts.
+fn subblock_prediction(mode: SubMode, a: [8]i64, l: [4]i64, p: i64) -> [16]i64
+    var b: [16]i64 = [0; 16]
+    # The edge in one line, bottom-left to top-right: L[3] .. L[0], P, A[0] .. A[7].
+    let e: [13]i64 = [l[3], l[2], l[1], l[0], p, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]
+    match mode
+        Dc =>
+            var sum: i64 = 4
+            for i in 0..4
+                sum += a[i] + l[i]
+            for i in 0..16
+                b[i] = sum >> 3
+        Tm =>
+            for r in 0..4
+                for c in 0..4
+                    b[r * 4 + c] = clamp_pixel(l[r] + a[c] - p)
+        Ve =>
+            for c in 0..4
+                let v: i64 = avg3(e[4 + c], e[5 + c], e[6 + c])
+                for r in 0..4
+                    b[r * 4 + c] = v
+        He =>
+            let rows: [4]i64 = [
+                avg3(p, l[0], l[1]), avg3(l[0], l[1], l[2]),
+                avg3(l[1], l[2], l[3]), avg3(l[2], l[3], l[3]),
+            ]
+            for r in 0..4
+                for c in 0..4
+                    b[r * 4 + c] = rows[r]
+        Ld =>
+            for r in 0..4
+                for c in 0..4
+                    let i: i64 = r + c
+                    let last: i64 = if i < 6 then a[i + 2] else a[7]
+                    b[r * 4 + c] = avg3(a[i], a[i + 1], last)
+        Rd =>
+            for r in 0..4
+                for c in 0..4
+                    let i: i64 = 4 - r + c
+                    b[r * 4 + c] = avg3(e[i - 1], e[i], e[i + 1])
+        Vr =>
+            b[12] = avg3(e[1], e[2], e[3])
+            b[8] = avg3(e[2], e[3], e[4])
+            b[13] = avg3(e[3], e[4], e[5])
+            b[4] = b[13]
+            b[9] = avg2(e[4], e[5])
+            b[0] = b[9]
+            b[14] = avg3(e[4], e[5], e[6])
+            b[5] = b[14]
+            b[10] = avg2(e[5], e[6])
+            b[1] = b[10]
+            b[15] = avg3(e[5], e[6], e[7])
+            b[6] = b[15]
+            b[11] = avg2(e[6], e[7])
+            b[2] = b[11]
+            b[7] = avg3(e[6], e[7], e[8])
+            b[3] = avg2(e[7], e[8])
+        Vl =>
+            b[0] = avg2(a[0], a[1])
+            b[4] = avg3(a[0], a[1], a[2])
+            b[8] = avg2(a[1], a[2])
+            b[1] = b[8]
+            b[5] = avg3(a[1], a[2], a[3])
+            b[12] = b[5]
+            b[9] = avg2(a[2], a[3])
+            b[2] = b[9]
+            b[13] = avg3(a[2], a[3], a[4])
+            b[6] = b[13]
+            b[10] = avg2(a[3], a[4])
+            b[3] = b[10]
+            b[14] = avg3(a[3], a[4], a[5])
+            b[7] = b[14]
+            b[11] = avg3(a[4], a[5], a[6])
+            b[15] = avg3(a[5], a[6], a[7])
+        Hd =>
+            b[12] = avg2(e[0], e[1])
+            b[13] = avg3(e[0], e[1], e[2])
+            b[8] = avg2(e[1], e[2])
+            b[14] = b[8]
+            b[9] = avg3(e[1], e[2], e[3])
+            b[15] = b[9]
+            b[10] = avg2(e[2], e[3])
+            b[4] = b[10]
+            b[11] = avg3(e[2], e[3], e[4])
+            b[5] = b[11]
+            b[6] = avg2(e[3], e[4])
+            b[0] = b[6]
+            b[7] = avg3(e[3], e[4], e[5])
+            b[1] = b[7]
+            b[2] = avg3(e[4], e[5], e[6])
+            b[3] = avg3(e[5], e[6], e[7])
+        Hu =>
+            b[0] = avg2(l[0], l[1])
+            b[1] = avg3(l[0], l[1], l[2])
+            b[2] = avg2(l[1], l[2])
+            b[4] = b[2]
+            b[3] = avg3(l[1], l[2], l[3])
+            b[5] = b[3]
+            b[6] = avg2(l[2], l[3])
+            b[8] = b[6]
+            b[7] = avg3(l[2], l[3], l[3])
+            b[9] = b[7]
+            for i in 10..16
+                b[i] = l[3]
+    b
+
+
+# RFC 6386 14.3: the inverse DCT of the 16 coefficients at `coeffs[at..]`.
+pub fn inverse_dct(coeffs: [i64], at: i64) -> [16]i64
+    var tmp: [16]i64 = [0; 16]
+    for i in 0..4
+        let c0: i64 = coeffs[at + i]
+        let c4: i64 = coeffs[at + 4 + i]
+        let c8: i64 = coeffs[at + 8 + i]
+        let c12: i64 = coeffs[at + 12 + i]
+        let a1: i64 = c0 + c8
+        let b1: i64 = c0 - c8
+        let c1: i64 = ((c4 * SIN_PI8_SQRT2) >> 16) - (c12 + ((c12 * COS_PI8_SQRT2_MINUS1) >> 16))
+        let d1: i64 = (c4 + ((c4 * COS_PI8_SQRT2_MINUS1) >> 16)) + ((c12 * SIN_PI8_SQRT2) >> 16)
+        tmp[i] = a1 + d1
+        tmp[12 + i] = a1 - d1
+        tmp[4 + i] = b1 + c1
+        tmp[8 + i] = b1 - c1
+    var out: [16]i64 = [0; 16]
+    for i in 0..4
+        let r: i64 = i * 4
+        let a1: i64 = tmp[r] + tmp[r + 2]
+        let b1: i64 = tmp[r] - tmp[r + 2]
+        let c1: i64 = ((tmp[r + 1] * SIN_PI8_SQRT2) >> 16) -
+            (tmp[r + 3] + ((tmp[r + 3] * COS_PI8_SQRT2_MINUS1) >> 16))
+        let d1: i64 = (tmp[r + 1] + ((tmp[r + 1] * COS_PI8_SQRT2_MINUS1) >> 16)) +
+            ((tmp[r + 3] * SIN_PI8_SQRT2) >> 16)
+        out[r] = (a1 + d1 + 4) >> 3
+        out[r + 3] = (a1 - d1 + 4) >> 3
+        out[r + 1] = (b1 + c1 + 4) >> 3
+        out[r + 2] = (b1 - c1 + 4) >> 3
+    out
+
+
+# RFC 6386 14.3: the inverse Walsh-Hadamard transform of the Y2 block's 16
+# coefficients, the DC of each luma subblock in raster order.
+pub fn inverse_wht(coeffs: [i64], at: i64) -> [16]i64
+    var tmp: [16]i64 = [0; 16]
+    for i in 0..4
+        let a1: i64 = coeffs[at + i] + coeffs[at + 12 + i]
+        let b1: i64 = coeffs[at + 4 + i] + coeffs[at + 8 + i]
+        let c1: i64 = coeffs[at + 4 + i] - coeffs[at + 8 + i]
+        let d1: i64 = coeffs[at + i] - coeffs[at + 12 + i]
+        tmp[i] = a1 + b1
+        tmp[4 + i] = c1 + d1
+        tmp[8 + i] = a1 - b1
+        tmp[12 + i] = d1 - c1
+    var out: [16]i64 = [0; 16]
+    for i in 0..4
+        let r: i64 = i * 4
+        let a1: i64 = tmp[r] + tmp[r + 3]
+        let b1: i64 = tmp[r + 1] + tmp[r + 2]
+        let c1: i64 = tmp[r + 1] - tmp[r + 2]
+        let d1: i64 = tmp[r] - tmp[r + 3]
+        out[r] = (a1 + b1 + 3) >> 3
+        out[r + 1] = (c1 + d1 + 3) >> 3
+        out[r + 2] = (a1 - b1 + 3) >> 3
+        out[r + 3] = (d1 - c1 + 3) >> 3
+    out

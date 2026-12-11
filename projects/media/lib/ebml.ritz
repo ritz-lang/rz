@@ -1,0 +1,157 @@
+# ebml: the elements of an EBML file (Matroska, WebM), read one header at
+# a time.
+#
+# An element is a variable-length ID (1 to 4 bytes, its length marker
+# kept), a variable-length size (1 to 8 bytes, its marker stripped) and that
+# many bytes of data. A size of all ones is "unknown": the element runs on
+# until its parent ends or a sibling-level element starts, which only the
+# caller can tell. Every size comes from the file, so an element is
+# accepted only when it lies inside its parent.
+import ritzlib.endian { endian_read_f32_be, endian_read_f64_be }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+import media.source { ByteSource, SourceError }
+
+const MAX_ID_LEN: i64 = 4
+const MAX_SIZE_LEN: i64 = 8
+const MAX_HEADER_LEN: i64 = 12
+const MAX_UINT_LEN: i64 = 8
+
+# Why an element was refused.
+pub enum EbmlError
+    Io(SourceError)             # the source failed or refused a read
+    BadId(i64)                  # the ID at this offset has no length marker in 4 bytes
+    BadSize(i64)                # the size of the element at this offset has no length marker
+    Oversized(i64)              # the element at this offset runs past its parent
+    BadValue(i64)               # the element at this offset is too long for its number type
+
+# One element's header: where it is and what it claims to hold.
+pub struct Element
+    id: u32                     # with its length marker, as the spec writes IDs: 0x1A45DFA3
+    at: i64                     # the offset of the ID
+    data_at: i64                # the offset of the data
+    size: i64                   # the data's length; for an unknown size, up to the parent's end
+    unknown_size: bool          # the size was all ones
+
+impl Element
+    # The offset just past the data.
+    pub fn data_end(self: @Element) -> i64
+        self.data_at + self.size
+
+
+# The number of bytes a variable-length integer whose first byte is `first`
+# takes: the position of its highest set bit, 1 to 8. 0 for a zero byte.
+fn vint_len(first: u8) -> i64
+    var len: i64 = 1
+    var marker: u8 = 0x80
+    while len <= MAX_SIZE_LEN
+        if (first & marker) != 0
+            return len
+        marker = marker >> 1
+        len += 1
+    0
+
+
+# The header of the element at `at`, which must lie wholly before
+# `parent_end`. Err(BadId) or Err(BadSize) for a malformed header,
+# Err(Oversized(at)) when the header or the data it declares does not fit,
+# Err(Io) when the header does not read.
+pub fn read_element<S: ByteSource>(src: @&S, at: i64, parent_end: i64) -> Result<Element, EbmlError>
+    if at < 0 or at >= parent_end
+        return Err(EbmlError.Oversized(at))
+    var header: [12]u8 = [0; 12]
+    let avail: i64 = if parent_end - at < MAX_HEADER_LEN then parent_end - at else MAX_HEADER_LEN
+    let whole: Span<u8> = @header
+    let bytes: Span<u8> = whole.slice(0, avail)
+    match src.read_at(at, bytes)
+        Ok(_) => pass
+        Err(e) => return Err(EbmlError.Io(e))
+    let id_len: i64 = vint_len(header[0])
+    if id_len == 0 or id_len > MAX_ID_LEN
+        return Err(EbmlError.BadId(at))
+    if id_len >= avail
+        return Err(EbmlError.Oversized(at))
+    var id: u32 = 0
+    for i in 0..id_len
+        id = (id << 8) | (header[i] as u32)
+    let size_len: i64 = vint_len(header[id_len])
+    if size_len == 0
+        return Err(EbmlError.BadSize(at))
+    if id_len + size_len > avail
+        return Err(EbmlError.Oversized(at))
+    var size: u64 = (header[id_len] as u64) & ((0xFF >> (size_len as u64)) as u64)
+    var all_ones: bool = size == ((0xFF >> (size_len as u64)) as u64)
+    for i in 1..size_len
+        let b: u8 = header[id_len + i]
+        size = (size << 8) | (b as u64)
+        all_ones = all_ones and b == 0xFF
+    let data_at: i64 = at + id_len + size_len
+    if all_ones
+        return Ok(Element {
+            id: id, at: at, data_at: data_at, size: parent_end - data_at, unknown_size: true
+        })
+    if size > ((parent_end - data_at) as u64)
+        return Err(EbmlError.Oversized(at))
+    Ok(Element { id: id, at: at, data_at: data_at, size: size as i64, unknown_size: false })
+
+
+# The data of `e` read into the front of `buf`, which must hold it.
+fn read_data<S: ByteSource>(src: @&S, e: @Element, buf: Span<u8>) -> Result<Span<u8>, EbmlError>
+    let data: Span<u8> = buf.slice(0, e.size)
+    match src.read_at(e.data_at, data)
+        Ok(_) => Ok(data)
+        Err(err) => Err(EbmlError.Io(err))
+
+
+# The unsigned integer `e` holds, big-endian in 0 to 8 bytes (0 bytes is 0).
+# Err(BadValue) when it is longer, Err(Io) when it does not read.
+pub fn read_uint<S: ByteSource>(src: @&S, e: @Element) -> Result<u64, EbmlError>
+    if e.size > MAX_UINT_LEN or e.unknown_size
+        return Err(EbmlError.BadValue(e.at))
+    var buf: [8]u8 = [0; 8]
+    let data: Span<u8> = read_data(src, e, @buf)?
+    var value: u64 = 0
+    for b in data
+        value = (value << 8) | (b as u64)
+    Ok(value)
+
+
+# The unsigned integer `e` holds, when it fits an i64. Err(BadValue) when
+# it does not, or as read_uint.
+pub fn read_count<S: ByteSource>(src: @&S, e: @Element) -> Result<i64, EbmlError>
+    let value: u64 = read_uint(src, e)?
+    if value > 0x7FFFFFFFFFFFFFFF
+        return Err(EbmlError.BadValue(e.at))
+    Ok(value as i64)
+
+
+# The float `e` holds: 0 bytes (0.0), or a big-endian IEEE-754 binary32 or
+# binary64. Err(BadValue) for any other length, Err(Io) when it does not read.
+pub fn read_float<S: ByteSource>(src: @&S, e: @Element) -> Result<f64, EbmlError>
+    if e.size == 0
+        return Ok(0.0)
+    if e.size != 4 and e.size != 8
+        return Err(EbmlError.BadValue(e.at))
+    var buf: [8]u8 = [0; 8]
+    let data: Span<u8> = read_data(src, e, @buf)?
+    if e.size == 4
+        return Ok(endian_read_f32_be(data, 0) as f64)
+    Ok(endian_read_f64_be(data, 0))
+
+
+# True when the ASCII string `e` holds is `want`, ignoring the NUL padding
+# a writer may leave after it. Err(Io) when it does not read.
+pub fn string_is<S: ByteSource>(src: @&S, e: @Element, want: StrView) -> Result<bool, EbmlError>
+    if e.size < want.len or e.unknown_size
+        return Ok(false)
+    var buf: [64]u8 = [0; 64]
+    if e.size > buf.len
+        return Ok(false)
+    let data: Span<u8> = read_data(src, e, @buf)?
+    for i in 0..data.len
+        let expected: u8 = if i < want.len then want.get(i) else 0
+        if data[i] != expected
+            return Ok(false)
+    Ok(true)
