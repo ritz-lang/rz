@@ -67,8 +67,7 @@ def test_an_empty_or_missing_directory_has_no_entries(tmp_path):
     assert kf.load(tmp_path) == []
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("name, text, needle", [
+MALFORMED = [
     # The AGAST-id rule, formerly in test_rz_cli.py, test_run_regression_
     # matrix_gate.py and test-regression-xpass.sh: no entry without a ticket.
     ("7.toml", entry().replace("agast = 7\n", ""), "agast"),
@@ -92,13 +91,23 @@ def test_an_empty_or_missing_directory_has_no_entries(tmp_path):
     # test sweep is the reference and has no excuse at all.
     ("7.toml", entry(gate="parity", compiler="ritz0"), "ritz0"),
     ("7.toml", entry(gate="parity", compiler="any"), "any"),
-])
-def test_load_refuses_a_malformed_entry_naming_its_file(tmp_path, name, text, needle):
-    write(tmp_path, name, text)
-    with pytest.raises(kf.KnownFailuresError) as e:
-        kf.load(tmp_path)
-    assert needle in str(e.value)
-    assert name in str(e.value)
+]
+
+
+@pytest.mark.unit
+def test_load_refuses_a_malformed_entry_naming_its_file(tmp_path):
+    def check(d, name, text, needle):
+        write(d, name, text)
+        try:
+            kf.load(d)
+        except kf.KnownFailuresError as e:
+            assert needle in str(e), f"{needle!r} not in {e}"
+            assert name in str(e), f"{name!r} not in {e}"
+        else:
+            raise AssertionError("loaded without complaint")
+
+    assert_rows(check, [(f"{i}-{needle}", (tmp_path / str(i), name, text, needle))
+                        for i, (name, text, needle) in enumerate(MALFORMED)])
 
 
 @pytest.mark.unit
