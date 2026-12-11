@@ -3101,11 +3101,12 @@ whenever a register or a message field carries it. `CapHandle` and
 
 A channel endpoint is a `CapHandle` to a `CAP_TYPE_CHANNEL` entry. Sending
 needs `CAP_RIGHT_SEND` on the entry, receiving `CAP_RIGHT_RECV`, and copying
-the handle to another process `CAP_RIGHT_GRANT`; revoking a copy withdraws
-only that copy. The channel closes when no handle names either endpoint.
+the handle to another process `CAP_RIGHT_GRANT`; closing a handle drops
+only the caller's entry, and revoking it withdraws every copy granted or
+seeded from it too. The channel closes when no handle names either endpoint.
 
 **Targets**: Linux has no capability table, so `channel_create`, `grant`,
-`revoke`, `narrow`, `resolver_narrow`, `sysfs_register`, `serve_resolver` and
+`revoke`, `close`, `narrow`, `resolver_narrow`, `sysfs_register`, `serve_resolver` and
 `ResolverAttach.exchange` are `Err(NoSys)` there. `resolver_narrow` of a
 profile above `0xFFFF`, and `sysfs_register` of a prefix the kernel would
 refuse as `Inval`, are `Err(Inval)` on either target. `serve_resolver` and
@@ -3144,7 +3145,8 @@ about are `CAP_TYPE_CHANNEL` (2), `CAP_TYPE_NAMESPACE` (7),
 | `h.packed()` | `fn() -> u64` | The packed form to pass to a syscall: index in the low half, generation in the high half |
 | `h.is_valid()` | `fn() -> bool` | False for the kernel's invalid handle |
 | `h.grant(target_pid, rights)` | `fn(u32, u32) -> Result<CapHandle, Errno>` | Give `target_pid` a copy intersected with `rights`; `Err(Perm)` without `CAP_RIGHT_GRANT` or when the target has no table, `Err(NoMem)` when it is full |
-| `h.revoke()` | `fn() -> Result<(), Errno>` | Drop this handle; other processes' copies stay. `Err(Perm)` when the caller no longer holds it |
+| `h.revoke()` | `fn() -> Result<(), Errno>` | Drop this handle and every copy granted or seeded from it, transitively. `Err(BadF)` when the caller does not hold it |
+| `h.close()` | `fn() -> Result<(), Errno>` | Drop this handle only; the copies granted or seeded from it stay. `Err(BadF)` when the caller does not hold it |
 | `h.is_type(cap_type)` | `fn(u8) -> bool` | True when the caller holds this handle and it is of that type |
 | `h.object_id()` | `fn() -> Option<u64>` | The kernel object the handle names (a job's id); `None` when the caller does not hold it, and on Linux |
 | `h.cap_type()` | `fn() -> Option<u8>` | The handle's capability type; `None` when the caller does not hold it, and on Linux |

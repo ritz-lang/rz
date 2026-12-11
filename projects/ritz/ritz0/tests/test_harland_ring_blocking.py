@@ -75,6 +75,8 @@ BLOCKING = {"netd": "DrvNotifyWait"}
 NON_BLOCKING = {
     "Yield", "ShmNotify", "ShmMap", "ShmCreate", "DrvMmioMap", "DrvDmaAlloc", "DrvDmaFree",
     "Mmap", "Munmap", "NetPublish", "NetInfo", "CapRevoke", "CapGrant", "Exit", "Write",
+    # CapClose (0x407) drops the caller's entry, as CapRevoke does, and never parks.
+    "CapClose",
     # NetPublishAsync (236, AGAST #6076): SYS_LOCAL and fire-and-forget — it
     # posts a mailbox message and returns without touching the BSP at all,
     # so it can't block netd's data plane the way the forwarded NetPublish
