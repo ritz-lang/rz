@@ -122,6 +122,29 @@ and the borrow rules have nothing shared to argue about.
 `Effect` keeps `update` testable as a pure function: a test feeds messages and
 checks the state and the effects, with no display.
 
+An app also answers three questions about its window, each a method of
+`App<M>`:
+
+- `fn resize(self: @Self) -> Resize`: `Resize.Free`, or `Resize.Fixed` for an
+  app drawn at one size (a calculator).
+- `fn preferred(self: @Self) -> Option<Preferred>`: for a text-heavy app, the
+  size it likes in **theme units**, `Preferred { columns, lines }` of body
+  text. Never pixels. `None` takes the max-content size of the layout.
+- `fn on_close(self: @Self) -> Option<M>`: offered a close request after the
+  host has acknowledged it. `None` closes; `Some(msg)` goes to `update` and
+  the app keeps running, typically with an "unsaved changes" prompt.
+
+Ritz traits have no default methods yet, so every impl writes the defaults
+out: `Resize.Free`, `None`, `None`. They become real defaults when traits
+gain them.
+
+The host turns these into the window manager's size hint
+(`iris.ui.size.window_sizes`): min is the root's min-content size, preferred
+is its max-content size (`Ui.content_size`), or `Preferred` converted with
+the theme (a column is 0.6 of the body size wide, a line is the body size
+times the line-height factor, plus one `Space.M` on each side), never below
+min. `Fixed` sets min and max to the preferred size.
+
 ### 4.2 Nodes are values
 
 ```ritz

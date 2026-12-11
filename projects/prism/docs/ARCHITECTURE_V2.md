@@ -420,7 +420,8 @@ Results update asynchronously; the field never blocks on a search.
 
 Apps and programs are ranked by a fuzzy subsequence score: a prefix, a run
 and a word start score higher, a gap lower (`src/launcher/rank.ritz`). The
-registry and its built-ins are `src/launcher/registry.ritz`; the `/bin`
+registry and its built-ins are `src/broker/registry.ritz`, the one parser
+prism-session spawns from and the launcher ranks; the `/bin`
 listing is `src/launcher/executables.ritz`.
 
 ### File search
@@ -451,7 +452,7 @@ extension first, then every registered app.
 `prism-open PATH` is the single entry point for "open this file":
 
 1. read the handler registry (`/etc/prism/apps.conf`, line-oriented:
-   `id | name | exec | accepts | role`; `broker/registry.ritz`);
+   `id | name | exec | accepts | role [| launch]`; `broker/registry.ritz`);
 2. match the path's extension to a handler: the first app registered for
    the exact extension, else the first that takes any file (`*`), else
    ask: nothing is sent and the caller shows the chooser

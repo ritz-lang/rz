@@ -1,0 +1,94 @@
+# wm/closing: which windows the user asked to close, and which of those the
+# window manager should offer a force-quit for (docs/WM_COMPONENTS.md §5.1).
+#
+# A close request is `Close(surface)`; a live app answers `CloseAck` at once,
+# before its own code runs. No ack within CLOSE_ACK_TIMEOUT_MS means the app
+# is hung. An app waiting at a prompt has acked: it is never expired, and a
+# second close click on it offers the force-quit instead.
+#
+# This is bookkeeping only. It never ends a process: only prism-session
+# does, and only when the user accepts the offer. Time is the caller's: every
+# method that needs it takes `now_ms`, so tests inject a clock.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+# How long a close request may go unanswered before the app counts as hung.
+pub const CLOSE_ACK_TIMEOUT_MS: i64 = 2000
+
+# What a close click should offer the user.
+pub enum CloseOffer
+    Nothing                 # wait: the request is sent and the app has a say
+    ForceQuit               # the app is already at its prompt: offer to end it
+
+# One surface with a close request outstanding.
+struct Pending
+    surface: u32
+    requested_ms: i64
+    acked: bool
+    reported: bool          # already returned by `expired`
+
+# The close requests in flight, by surface.
+pub struct Closing
+    pending: Vec<Pending>
+
+impl Closing
+    # No close requested.
+    pub fn new() -> Closing
+        Closing { pending: vec_new<Pending>() }
+
+    # The user asked to close `surface` at `now_ms`. The first request starts
+    # the clock and offers nothing; a request on a surface that has already
+    # acked means its prompt is showing, so it offers the force-quit.
+    pub fn request(self: @&Closing, surface: u32, now_ms: i64) -> CloseOffer
+        match self.find(surface)
+            Some(i) =>
+                if self.pending.get(i).acked
+                    CloseOffer.ForceQuit
+                else
+                    CloseOffer.Nothing
+            None =>
+                self.pending.push(Pending {
+                    surface: surface, requested_ms: now_ms, acked: false, reported: false
+                })
+                CloseOffer.Nothing
+
+    # `surface` answered its close request: its process is alive. An ack for
+    # a surface with no request is ignored.
+    pub fn acked(self: @&Closing, surface: u32)
+        match self.find(surface)
+            Some(i) =>
+                var p: Pending = self.pending.get(i)
+                p.acked = true
+                self.pending.set(i, p)
+            None => pass
+
+    # The surfaces whose request is older than CLOSE_ACK_TIMEOUT_MS at
+    # `now_ms` with no ack: the ones to offer a force-quit for. Each surface
+    # is reported once.
+    pub fn expired(self: @&Closing, now_ms: i64) -> Vec<u32>
+        var out: Vec<u32> = vec_new<u32>()
+        for i in 0..self.pending.len()
+            var p: Pending = self.pending.get(i)
+            if not p.acked and not p.reported and now_ms - p.requested_ms >= CLOSE_ACK_TIMEOUT_MS
+                p.reported = true
+                self.pending.set(i, p)
+                out.push(p.surface)
+        out
+
+    # `surface` is gone (destroyed, or its client disconnected): forget it.
+    pub fn gone(self: @&Closing, surface: u32)
+        match self.find(surface)
+            Some(i) =>
+                let _ = self.pending.remove(i)
+            None => pass
+
+    # Whether a close request for `surface` is outstanding.
+    pub fn is_pending(self: @Closing, surface: u32) -> bool
+        self.find(surface).is_some()
+
+    fn find(self: @Closing, surface: u32) -> Option<i64>
+        for i in 0..self.pending.len()
+            if self.pending.get(i).surface == surface
+                return Some(i)
+        None

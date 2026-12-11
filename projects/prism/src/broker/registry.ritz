@@ -2,7 +2,7 @@
 #
 # `/etc/prism/apps.conf` is line-oriented; a line is
 #
-#     id | name | exec | accepts | role
+#     id | name | exec | accepts | role [| launch]
 #
 # `accepts` is a comma-separated list of file extensions, with or without
 # the dot, or `*` for any; it is empty for an app that opens no files.
@@ -15,6 +15,14 @@
 #     toplevel, fullscreen, popup, layer, cursor
 #                 an ordinary display client with that compositor role
 #
+# `launch` says how the program gets its window:
+#
+#     pane        `exec` runs in a new terminal pane, which owns the pty
+#     direct      `exec` is spawned as its own display client, with `role`
+#
+# It may be left out: a `terminal` role runs in a pane and every other role
+# is spawned directly. The launcher reads these same entries to rank apps.
+#
 # Blank lines and `#` comments are skipped. The registry owns the entries'
 # text: it copies what it keeps, so the caller's file buffer can go away.
 
@@ -25,6 +33,9 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
+
+# Where prism-session reads the registry from.
+pub const APPS_CONF: StrView = "/etc/prism/apps.conf"
 
 # The compositor role a display client may claim, as the protocol names it.
 pub enum DisplayRole
@@ -62,6 +73,19 @@ impl AppRole
             "cursor" => Some(AppRole.Cursor)
             _ => None
 
+    # How an entry with this role and no `launch` field gets its window.
+    pub fn default_launch(self: AppRole) -> LaunchMode
+        match self
+            Terminal => LaunchMode.Pane
+            Wm | Greeter | Launcher | Toplevel | Fullscreen | Popup | Layer | Cursor =>
+                LaunchMode.Direct
+
+    # True for a role a user starts: the session's own processes are not.
+    pub fn is_user_app(self: AppRole) -> bool
+        match self
+            Wm | Greeter | Launcher => false
+            Terminal | Toplevel | Fullscreen | Popup | Layer | Cursor => true
+
     # The word the registry writes for this role.
     pub fn name(self: AppRole) -> StrView
         match self
@@ -75,6 +99,26 @@ impl AppRole
             Layer => "layer"
             Cursor => "cursor"
 
+# How an app gets its window.
+pub enum LaunchMode
+    Pane        # `exec` runs in a new terminal pane
+    Direct      # `exec` is its own display client
+
+impl LaunchMode
+    # The mode a `launch` field names, or None for a word the registry does
+    # not define.
+    pub fn parse(text: StrView) -> Option<LaunchMode>
+        match text
+            "pane" => Some(LaunchMode.Pane)
+            "direct" => Some(LaunchMode.Direct)
+            _ => None
+
+    # The word the registry writes for this mode.
+    pub fn name(self: LaunchMode) -> StrView
+        match self
+            Pane => "pane"
+            Direct => "direct"
+
 # Why the registry did not parse or could not be read.
 pub enum RegistryError
     Unreadable(Errno)               # the file could not be read
@@ -82,6 +126,10 @@ pub enum RegistryError
     FieldCount
         line: i64
         fields: i64
+
+    UnknownLaunch
+        line: i64
+        launch: String
 
     EmptyId(i64)
     EmptyName(i64)
@@ -103,7 +151,9 @@ impl RegistryError
             Unreadable(e) =>
                 format_into(@&out, "cannot read the app registry: {e.name()}")
             FieldCount { line, fields } =>
-                format_into(@&out, "line {line}: expected 5 fields, found {fields}")
+                format_into(@&out, "line {line}: expected 5 or 6 fields, found {fields}")
+            UnknownLaunch { line, launch } =>
+                format_into(@&out, "line {line}: `{launch.as_view()}` is not a launch mode")
             EmptyId(line) =>
                 format_into(@&out, "line {line}: the id is empty")
             EmptyName(line) =>
@@ -123,6 +173,7 @@ pub struct AppEntry
     exec: String
     accepts: String
     role: AppRole
+    launch: LaunchMode
 
 # How well an app suits a path.
 pub enum Fit
@@ -148,6 +199,11 @@ impl Fit
 const FIT_RANKS: i64 = 3
 
 impl AppEntry
+    # True when the launcher offers the app: the session's own processes are
+    # started by prism-session, never by the user.
+    pub fn listed(self: @AppEntry) -> bool
+        self.role.is_user_app()
+
     # How the app suits `path`: an extension in its accepts list (with or
     # without the dot) is Exact, `*` is Wildcard. A path whose name has no
     # extension suits no app, not even `*`.
@@ -197,7 +253,7 @@ fn extension_of(path: StrView) -> StrView
 # The apps a boot has before `/etc/prism/apps.conf` exists: the programs
 # the image ships, so no window manager or launcher process yet. The last
 # entry wins no files: an unknown extension asks rather than guessing.
-const BUILTIN_APPS: StrView = "prism-greeter | Greeter | /bin/prism-greeter | | greeter\nprismterm | Terminal | /bin/prismterm | | terminal\nbuddhafinger | Buddhafinger | /bin/buddhafinger | .rz,.txt,.md,.toml,.c,.h | terminal\ndoom | DOOM | /bin/doom | .wad | fullscreen\n"
+const BUILTIN_APPS: StrView = "prism-greeter | Greeter | /bin/prism-greeter | | greeter\nprismterm | Terminal | /bin/prismterm | | toplevel | direct\nbuddhafinger | Buddhafinger | /bin/buddhafinger | .rz,.txt,.md,.toml,.c,.h | terminal\ndoom | DOOM | /bin/doom | .wad | fullscreen\nbrowser | Browser | /bin/tempest | .html,.htm | toplevel | direct\n"
 
 # The apps a boot has when the image ships no registry.
 pub fn builtin_registry() -> Result<Registry, RegistryError>
@@ -233,13 +289,14 @@ pub fn parse_registry(text: StrView) -> Result<Registry, RegistryError>
         line_no += 1
     Ok(Registry { entries: entries })
 
-# The five fields of one registry line.
+# The fields of one registry line.
 struct Fields
     id: StrView
     name: StrView
     exec: StrView
     accepts: StrView
     role: StrView
+    launch: Option<StrView>     # None when the line has five fields
 
 fn parse_line(line: StrView, line_no: i64) -> Result<AppEntry, RegistryError>
     let fields: Fields = match split_fields(line)
@@ -258,16 +315,27 @@ fn parse_line(line: StrView, line_no: i64) -> Result<AppEntry, RegistryError>
                 line: line_no,
                 role: String.from(fields.role),
             })
+    let launch: LaunchMode = match fields.launch
+        Some(word) =>
+            match LaunchMode.parse(word)
+                Some(m) => m
+                None =>
+                    return Err(RegistryError.UnknownLaunch {
+                        line: line_no,
+                        launch: String.from(word),
+                    })
+        None => role.default_launch()
     Ok(AppEntry {
         id: String.from(fields.id),
         name: String.from(fields.name),
         exec: String.from(fields.exec),
         accepts: String.from(fields.accepts),
         role: role,
+        launch: launch,
     })
 
-# `id | name | exec | accepts | role`, each field trimmed. None when the
-# line has fewer than five fields.
+# `id | name | exec | accepts | role [| launch]`, each field trimmed. None
+# when the line has fewer than five fields or more than six.
 fn split_fields(line: StrView) -> Option<Fields>
     let p1 = match line.split_once('|')
         Some(p) => p
@@ -281,13 +349,27 @@ fn split_fields(line: StrView) -> Option<Fields>
     let p4 = match p3.after.split_once('|')
         Some(p) => p
         None => return None
-    Some(Fields {
-        id: p1.before.trim(),
-        name: p2.before.trim(),
-        exec: p3.before.trim(),
-        accepts: p4.before.trim(),
-        role: p4.after.trim(),
-    })
+    match p4.after.split_once('|')
+        Some(p5) =>
+            if p5.after.find_byte('|') < p5.after.len
+                return None
+            Some(Fields {
+                id: p1.before.trim(),
+                name: p2.before.trim(),
+                exec: p3.before.trim(),
+                accepts: p4.before.trim(),
+                role: p5.before.trim(),
+                launch: Some(p5.after.trim()),
+            })
+        None =>
+            Some(Fields {
+                id: p1.before.trim(),
+                name: p2.before.trim(),
+                exec: p3.before.trim(),
+                accepts: p4.before.trim(),
+                role: p4.after.trim(),
+                launch: None,
+            })
 
 # How many `|`-separated fields a short line has, for the error message.
 fn field_count(line: StrView) -> i64
@@ -312,6 +394,12 @@ impl Registry
     # How many apps the registry holds.
     pub fn len(self: @Registry) -> i64
         self.entries.len()
+
+    # The i-th app in file order, or None past the end.
+    pub fn entry(self: @Registry, i: i64) -> Option<@AppEntry>
+        if i < 0 or i >= self.entries.len()
+            return None
+        Some(@self.entries[i])
 
     # The app named `id`, or None.
     pub fn find(self: @Registry, id: StrView) -> Option<@AppEntry>
