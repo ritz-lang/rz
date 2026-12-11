@@ -5,6 +5,7 @@
 # next guest. A host file stores the host's number beside the guest's slot.
 # A /proc file stores no host number.
 
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 
@@ -19,6 +20,7 @@ pub enum FdKind
     ProcFile
     ProcDir
     Pipe
+    Socket
 
 # Why a slot was not installed or closed.
 pub enum FdFail
@@ -31,6 +33,7 @@ pub enum ClosePlan
     Local
     Host(i64)
     Pipe(i64, i64)
+    Socket(i64)
 
 # dup2 of a live descriptor onto itself does nothing. Anything else
 # replaces the destination and hands back what the caller must release.
@@ -45,6 +48,7 @@ struct FdSlot
     pos: i64
     pipe_id: i64
     pipe_end: i64
+    sock: i64
     cloexec: bool
     path_len: i64
     path: [128]u8
@@ -79,7 +83,7 @@ impl FdTable
             return -1
         match self.slots[fd].kind
             Host | Stdio => self.slots[fd].host
-            Empty | ProcFile | ProcDir | Pipe => -1
+            Empty | ProcFile | ProcDir | Pipe | Socket => -1
 
     # The synthesized id, or 0 when this slot is not /proc.
     pub fn proc_of(self: @FdTable, fd: i64) -> i64
@@ -87,7 +91,7 @@ impl FdTable
             return 0
         match self.slots[fd].kind
             ProcFile | ProcDir => self.slots[fd].proc
-            Empty | Stdio | Host | Pipe => 0
+            Empty | Stdio | Host | Pipe | Socket => 0
 
     pub fn pos_of(self: @FdTable, fd: i64) -> i64
         if not in_table(fd)
@@ -103,7 +107,7 @@ impl FdTable
         while i < FD_CAP
             match self.slots[i].kind
                 Empty => return i
-                Stdio | Host | ProcFile | ProcDir | Pipe => pass
+                Stdio | Host | ProcFile | ProcDir | Pipe | Socket => pass
             i += 1
         -1
 
@@ -124,6 +128,7 @@ impl FdTable
         self.slots[fd].pos = 0
         self.slots[fd].pipe_id = 0
         self.slots[fd].pipe_end = 0
+        self.slots[fd].sock = 0
         self.slots[fd].cloexec = false
         self.slots[fd].path_len = 0
 
@@ -132,6 +137,7 @@ impl FdTable
             Empty | Stdio | ProcFile | ProcDir => ClosePlan.Local
             Host => ClosePlan.Host(self.slots[fd].host)
             Pipe => ClosePlan.Pipe(self.slots[fd].pipe_id, self.slots[fd].pipe_end)
+            Socket => ClosePlan.Socket(self.slots[fd].sock)
 
     fn copy_slot(self: @&FdTable, from: i64, to: i64)
         self.slots[to] = self.slots[from]
@@ -180,13 +186,33 @@ impl FdTable
         self.slots[fd].pipe_end = end
         Ok(fd)
 
+    # The lowest free slot for guest socket `id`. Err(Full) when every
+    # slot is live.
+    pub fn install_socket(self: @&FdTable, id: i64) -> Result<i64, FdFail>
+        let fd: i64 = self.take_free()
+        if fd < 0
+            return Err(FdFail.Full)
+        self.clear(fd)
+        self.slots[fd].kind = FdKind.Socket
+        self.slots[fd].host = -1
+        self.slots[fd].sock = id
+        Ok(fd)
+
+    # The socket id of `fd`, or None when the slot is not a socket.
+    pub fn sock_of(self: @FdTable, fd: i64) -> Option<i64>
+        if not in_table(fd)
+            return None
+        match self.slots[fd].kind
+            Socket => Some(self.slots[fd].sock)
+            Empty | Stdio | Host | ProcFile | ProcDir | Pipe => None
+
     # The pipe id of `fd`, or -1 when the slot is not a pipe.
     pub fn pipe_id(self: @FdTable, fd: i64) -> i64
         if not in_table(fd)
             return -1
         match self.slots[fd].kind
             Pipe => self.slots[fd].pipe_id
-            Empty | Stdio | Host | ProcFile | ProcDir => -1
+            Empty | Stdio | Host | ProcFile | ProcDir | Socket => -1
 
     # The pipe end of `fd`, or -1 when the slot is not a pipe.
     pub fn pipe_end(self: @FdTable, fd: i64) -> i64
@@ -194,7 +220,7 @@ impl FdTable
             return -1
         match self.slots[fd].kind
             Pipe => self.slots[fd].pipe_end
-            Empty | Stdio | Host | ProcFile | ProcDir => -1
+            Empty | Stdio | Host | ProcFile | ProcDir | Socket => -1
 
     pub fn cloexec_of(self: @FdTable, fd: i64) -> bool
         if not in_table(fd)
@@ -213,14 +239,14 @@ impl FdTable
             return Err(FdFail.Bad)
         match self.slots[from].kind
             Empty => return Err(FdFail.Bad)
-            Stdio | Host | ProcFile | ProcDir | Pipe => pass
+            Stdio | Host | ProcFile | ProcDir | Pipe | Socket => pass
         var i: i64 = min
         while i < FD_CAP
             match self.slots[i].kind
                 Empty =>
                     self.copy_slot(from, i)
                     return Ok(i)
-                Stdio | Host | ProcFile | ProcDir | Pipe => pass
+                Stdio | Host | ProcFile | ProcDir | Pipe | Socket => pass
             i += 1
         Err(FdFail.Full)
 
@@ -232,7 +258,7 @@ impl FdTable
             return Err(FdFail.Bad)
         match self.slots[from].kind
             Empty => return Err(FdFail.Bad)
-            Stdio | Host | ProcFile | ProcDir | Pipe => pass
+            Stdio | Host | ProcFile | ProcDir | Pipe | Socket => pass
         let fd: i64 = self.take_free()
         if fd < 0
             return Err(FdFail.Full)
@@ -246,7 +272,7 @@ impl FdTable
             return Err(FdFail.Bad)
         match self.slots[from].kind
             Empty => return Err(FdFail.Bad)
-            Stdio | Host | ProcFile | ProcDir | Pipe => pass
+            Stdio | Host | ProcFile | ProcDir | Pipe | Socket => pass
         if from == to
             return Ok(DupResult.Same)
         let old: ClosePlan = self.plan_of(to)
@@ -275,6 +301,10 @@ impl FdTable
                 let end: i64 = self.slots[fd].pipe_end
                 self.clear(fd)
                 Ok(ClosePlan.Pipe(id, end))
+            Socket =>
+                let sock: i64 = self.slots[fd].sock
+                self.clear(fd)
+                Ok(ClosePlan.Socket(sock))
 
     # Copy the path stored for `fd`. Err(Bad) when the slot is empty.
     # Err(Long) when `out` is shorter than the path.
@@ -283,7 +313,7 @@ impl FdTable
             return Err(FdFail.Bad)
         match self.slots[fd].kind
             Empty => return Err(FdFail.Bad)
-            Stdio | Host | ProcFile | ProcDir | Pipe => pass
+            Stdio | Host | ProcFile | ProcDir | Pipe | Socket => pass
         let n: i64 = self.slots[fd].path_len
         if n > out.len
             return Err(FdFail.Long)
@@ -328,5 +358,5 @@ impl HostRefs
         for fd in 0..FD_CAP
             match table.kind_of(fd)
                 FdKind.Host => self.hold(table.host_of(fd))
-                FdKind.Empty | FdKind.Stdio | FdKind.ProcFile | FdKind.ProcDir | FdKind.Pipe => pass
+                FdKind.Empty | FdKind.Stdio | FdKind.ProcFile | FdKind.ProcDir | FdKind.Pipe | FdKind.Socket => pass
 

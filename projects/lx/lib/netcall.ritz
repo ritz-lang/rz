@@ -1,0 +1,431 @@
+# netcall: the guest's sockets as lxk keeps them, and the staged record a
+# socket call hands the host through the hypercall ring.
+#
+# lxk owns the socket ids. A call the host must answer writes a StageHead
+# (and any payload after it) into the calling task's stage, posts OP_NET
+# with the stage's address, and parks the task to run the call again. The
+# host (/bin/linux, lib.netsvc) answers in the same record; the call's next
+# run finishes from it. The host opens a socket's libnet handle on its first
+# connect or send, so `socket` itself needs no host.
+
+import ritzlib.endian { endian_read_u16_be, endian_read_u64_le, endian_write_u16_be, endian_write_u64_le }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import libnet.error { NetError }
+
+pub const AF_UNIX: u64 = 1
+pub const AF_INET: u64 = 2
+pub const AF_INET6: u64 = 10
+pub const SOCK_STREAM: u64 = 1
+pub const SOCK_DGRAM: u64 = 2
+const SOCK_TYPE_MASK: u64 = 0xF
+pub const SOCK_NONBLOCK: u64 = 0x800
+pub const SOCK_CLOEXEC: u64 = 0x80000
+pub const SOCKADDR_IN_BYTES: i64 = 16
+const SIN_PORT: i64 = 2
+const SIN_ADDR: i64 = 4
+
+pub const LINUX_SOCKET: u64 = 41
+pub const LINUX_CONNECT: u64 = 42
+pub const LINUX_ACCEPT: u64 = 43
+pub const LINUX_SENDTO: u64 = 44
+pub const LINUX_RECVFROM: u64 = 45
+pub const LINUX_SENDMSG: u64 = 46
+pub const LINUX_RECVMSG: u64 = 47
+pub const LINUX_SHUTDOWN: u64 = 48
+pub const LINUX_BIND: u64 = 49
+pub const LINUX_LISTEN: u64 = 50
+pub const LINUX_GETSOCKNAME: u64 = 51
+pub const LINUX_GETPEERNAME: u64 = 52
+pub const LINUX_SOCKETPAIR: u64 = 53
+pub const LINUX_SETSOCKOPT: u64 = 54
+pub const LINUX_GETSOCKOPT: u64 = 55
+pub const LINUX_ACCEPT4: u64 = 288
+
+pub const SOL_SOCKET: u64 = 1
+pub const SO_TYPE: u64 = 3
+
+pub const EAGAIN: i64 = -11
+pub const EIO: i64 = -5
+pub const EBADF: i64 = -9
+pub const EINVAL: i64 = -22
+pub const EMFILE: i64 = -24
+pub const ENOTSOCK: i64 = -88
+pub const EDESTADDRREQ: i64 = -89
+pub const EMSGSIZE: i64 = -90
+pub const EPROTONOSUPPORT: i64 = -93
+pub const EOPNOTSUPP: i64 = -95
+pub const EAFNOSUPPORT: i64 = -97
+pub const ENETDOWN: i64 = -100
+pub const ECONNRESET: i64 = -104
+pub const EISCONN: i64 = -106
+pub const ENOTCONN: i64 = -107
+pub const ETIMEDOUT: i64 = -110
+pub const ECONNREFUSED: i64 = -111
+pub const EHOSTUNREACH: i64 = -113
+
+# The host's answer to a Wait: what the socket has for the guest.
+pub const READY_IN: i64 = 1
+pub const READY_HUP: i64 = 2
+pub const READY_ERR: i64 = 4
+
+# A Wait's `arg` with no limit.
+pub const WAIT_NO_LIMIT: u64 = 18446744073709551615
+
+# Sockets one guest holds open at once, across every task.
+pub const SOCK_CAP: i64 = 16
+
+# The head of a stage, then up to STAGE_DATA payload bytes.
+pub const STAGE_HEAD_BYTES: i64 = 64
+pub const STAGE_DATA: i64 = 8192
+pub const STAGE_BYTES: i64 = 8256              # STAGE_HEAD_BYTES + STAGE_DATA
+# StageHead.flags: answer at once (EAGAIN) rather than wait for data.
+pub const STAGE_NONBLOCK: u64 = 1
+
+const DNS_PORT: u16 = 53
+const LOOPBACK_NET: u8 = 127
+
+# Why a socket call fails before the host is asked.
+pub enum SockError
+    BadAddr                 # not a sockaddr_in
+    Family                  # a family other than AF_INET
+    Type                    # neither SOCK_STREAM nor SOCK_DGRAM
+    Full                    # SOCK_CAP sockets are open or closing
+
+impl SockError
+    # The negative Linux errno the guest sees.
+    pub fn errno(self: SockError) -> i64
+        match self
+            BadAddr => EINVAL
+            Family => EAFNOSUPPORT
+            Type => EPROTONOSUPPORT
+            Full => EMFILE
+
+# A guest socket's kind, as the stage stores it.
+pub enum SockKind: u8
+    Stream = 1
+    Dgram = 2
+
+# What a stage asks the host to do.
+pub enum NetVerb: u8
+    Connect = 1             # open a stream's handle and connect it to `addr`
+    Send = 2                # `data_len` payload bytes, to `addr` for a datagram socket
+    Recv = 3                # at most `arg` bytes into the payload; never waits; `addr` is the sender
+    Wait = 4                # until one of the payload's `data_len` sockets has input, or `arg` ms pass
+    Shutdown = 5            # no more sends on a stream
+
+# An IPv4 address and port, in host order.
+pub struct Inet4
+    ip: [4]u8
+    port: u16
+
+impl Inet4
+    # 0.0.0.0:0, the address of no peer.
+    pub fn any() -> Inet4
+        Inet4 { ip: [0, 0, 0, 0], port: 0 }
+
+    # True when both the address and the port are the same.
+    pub fn eq(self: @Inet4, other: Inet4) -> bool
+        if self.port != other.port
+            return false
+        for i in 0..4
+            if self.ip[i] != other.ip[i]
+                return false
+        true
+
+    # A Linux sockaddr_in in the first sixteen bytes of `out`. False when
+    # `out` is shorter.
+    pub fn write(self: @Inet4, out: [u8]) -> bool
+        if out.len < SOCKADDR_IN_BYTES
+            return false
+        for i in 0..SOCKADDR_IN_BYTES
+            out[i] = 0
+        out[0] = AF_INET as u8
+        endian_write_u16_be(out, SIN_PORT, self.port)
+        for j in 0..4
+            out[SIN_ADDR + j] = self.ip[j]
+        true
+
+    # Where a datagram to this address goes. With no /etc/resolv.conf musl
+    # asks 127.0.0.1:53, and the guest has no resolver of its own: that goes
+    # to the lease's first server.
+    pub fn routed_dns(self: Inet4, lease: Option<[4]u8>) -> Inet4
+        if self.port != DNS_PORT or self.ip[0] != LOOPBACK_NET
+            return self
+        match lease
+            Some(ip) => Inet4 { ip: ip, port: DNS_PORT }
+            None => self
+
+# Where a datagram socket last sent, and where that went.
+pub struct DnsRoute
+    asked: Inet4
+    routed: Inet4
+
+impl DnsRoute
+    # The sender a reply reports: the server the guest asked when the reply
+    # came from the one its datagram was routed to. musl takes a reply only
+    # from the server it asked.
+    pub fn source_of(self: @DnsRoute, from: Inet4) -> Inet4
+        if from.eq(self.routed)
+            return self.asked
+        from
+
+# The address in a Linux sockaddr_in. Err(BadAddr) when `raw` is too short
+# for one, Err(Family) when it is not AF_INET.
+pub fn inet4_parse(raw: [u8]) -> Result<Inet4, SockError>
+    if raw.len < SOCKADDR_IN_BYTES
+        return Err(SockError.BadAddr)
+    let family: u64 = (raw[0] as u64) | ((raw[1] as u64) << 8)
+    if family != AF_INET
+        return Err(SockError.Family)
+    let ip: [4]u8 = [raw[SIN_ADDR], raw[SIN_ADDR + 1], raw[SIN_ADDR + 2], raw[SIN_ADDR + 3]]
+    Ok(Inet4 { ip: ip, port: endian_read_u16_be(raw, SIN_PORT) })
+
+# The kind `socket(domain, type, ...)` opens. SOCK_NONBLOCK and
+# SOCK_CLOEXEC in `type` are the caller's to read.
+pub fn open_kind(domain: u64, kind: u64) -> Result<SockKind, SockError>
+    if domain != AF_INET
+        return Err(SockError.Family)
+    let base: u64 = kind & SOCK_TYPE_MASK
+    if base == SOCK_STREAM
+        return Ok(SockKind.Stream)
+    if base == SOCK_DGRAM
+        return Ok(SockKind.Dgram)
+    Err(SockError.Type)
+
+# The negative Linux errno for a libnet failure.
+pub fn errno_of(e: NetError) -> i64
+    match e
+        NoDev => ENETDOWN
+        Refused => ECONNREFUSED
+        Reset => ECONNRESET
+        TimedOut => ETIMEDOUT
+        Unreachable => EHOSTUNREACH
+        Closed => ECONNRESET
+        ServiceGone => ENETDOWN
+        Io => EIO
+
+# One staged call. The host answers in `result` (a count, or a negative
+# errno), `addr` (a Recv's sender), `data_len` (a Recv's payload) and `arg`
+# (a Wait's milliseconds still to wait). A Wait's payload is its socket ids,
+# one byte each, and its answer each one's READY_* bits after them.
+pub struct StageHead
+    verb: NetVerb
+    sock: i64
+    kind: SockKind
+    arg: u64
+    result: i64
+    addr: Inet4
+    data_len: i64
+    flags: u64
+
+impl StageHead
+    # A call of `verb` on socket `id` with every other field empty.
+    pub fn ask(verb: NetVerb, id: i64, kind: SockKind) -> StageHead
+        StageHead { verb: verb, sock: id, kind: kind, arg: 0, result: 0, addr: Inet4.any(), data_len: 0, flags: 0 }
+
+# The host's answer to a stage.
+pub struct Answer
+    result: i64
+    from: Inet4
+    data_len: i64
+    left_ms: u64
+
+const OFF_VERB: i64 = 0
+const OFF_KIND: i64 = 1
+const OFF_SOCK: i64 = 8
+const OFF_ARG: i64 = 16
+const OFF_RESULT: i64 = 24
+const OFF_ADDR: i64 = 32
+const OFF_DATA_LEN: i64 = 48
+const OFF_FLAGS: i64 = 56
+
+# Write `head` at the start of `buf`. False when `buf` is shorter than a head.
+pub fn stage_store(buf: [u8], head: StageHead) -> bool
+    if buf.len < STAGE_HEAD_BYTES
+        return false
+    for i in 0..STAGE_HEAD_BYTES
+        buf[i] = 0
+    buf[OFF_VERB] = head.verb as u8
+    buf[OFF_KIND] = head.kind as u8
+    endian_write_u64_le(buf, OFF_SOCK, head.sock as u64)
+    endian_write_u64_le(buf, OFF_ARG, head.arg)
+    endian_write_u64_le(buf, OFF_RESULT, head.result as u64)
+    head.addr.write(buf[OFF_ADDR..OFF_ADDR + SOCKADDR_IN_BYTES])
+    endian_write_u64_le(buf, OFF_DATA_LEN, head.data_len as u64)
+    endian_write_u64_le(buf, OFF_FLAGS, head.flags)
+    true
+
+# The head at the start of `buf`. None when `buf` is short or names no verb
+# or kind.
+pub fn stage_load(buf: [u8]) -> Option<StageHead>
+    if buf.len < STAGE_HEAD_BYTES
+        return None
+    let verb: NetVerb = match NetVerb.from(buf[OFF_VERB])
+        Some(v) => v
+        None => return None
+    let kind: SockKind = match SockKind.from(buf[OFF_KIND])
+        Some(k) => k
+        None => return None
+    let addr: Inet4 = match inet4_parse(buf[OFF_ADDR..OFF_ADDR + SOCKADDR_IN_BYTES])
+        Ok(a) => a
+        Err(_) => return None
+    Some(StageHead {
+        verb: verb,
+        sock: endian_read_u64_le(buf, OFF_SOCK) as i64,
+        kind: kind,
+        arg: endian_read_u64_le(buf, OFF_ARG),
+        result: endian_read_u64_le(buf, OFF_RESULT) as i64,
+        addr: addr,
+        data_len: endian_read_u64_le(buf, OFF_DATA_LEN) as i64,
+        flags: endian_read_u64_le(buf, OFF_FLAGS),
+    })
+
+# Write the host's `answer` over a stored head, the call's own fields kept.
+# False when `buf` is shorter than a head.
+pub fn stage_answer(buf: [u8], answer: Answer) -> bool
+    if buf.len < STAGE_HEAD_BYTES
+        return false
+    endian_write_u64_le(buf, OFF_RESULT, answer.result as u64)
+    answer.from.write(buf[OFF_ADDR..OFF_ADDR + SOCKADDR_IN_BYTES])
+    endian_write_u64_le(buf, OFF_DATA_LEN, answer.data_len as u64)
+    endian_write_u64_le(buf, OFF_ARG, answer.left_ms)
+    true
+
+struct GuestSock
+    kind: SockKind
+    nonblock: bool
+    refs: i32
+    peer: Option<Inet4>
+
+# A socket id's place in the table. A Closing id stays taken until the host
+# has released its handle, so a new socket never meets an old one's.
+enum SockSlot
+    Free
+    Open(GuestSock)
+    Closing(bool)           # true once the host's close is on the ring
+
+# What dropping a reference left.
+pub enum Release
+    Kept                    # another descriptor still names the socket
+    Close                   # the last went: post the host's close (close_posted), then `closed`
+    NotOpen
+
+# Every socket the guest holds, shared by every task: dup and fork copy a
+# descriptor, and the socket goes with its last one.
+pub struct SockTable
+    slots: [SOCK_CAP]SockSlot
+
+impl SockTable
+    # A table with every id free.
+    pub fn new() -> SockTable
+        var table: SockTable = SockTable {}
+        for id in 0..SOCK_CAP
+            table.slots[id] = SockSlot.Free
+        table
+
+    fn open_at(self: @SockTable, id: i64) -> Option<GuestSock>
+        if id < 0 or id >= SOCK_CAP
+            return None
+        match self.slots[id]
+            SockSlot.Open(s) => Some(s)
+            SockSlot.Free => None
+            SockSlot.Closing(_) => None
+
+    # A new socket with one reference. Err(Full) when no id is free.
+    pub fn open(self: @&SockTable, kind: SockKind, nonblock: bool) -> Result<i64, SockError>
+        for id in 0..SOCK_CAP
+            match self.slots[id]
+                SockSlot.Free =>
+                    self.slots[id] = SockSlot.Open(GuestSock { kind: kind, nonblock: nonblock, refs: 1, peer: None })
+                    return Ok(id)
+                SockSlot.Open(_) => pass
+                SockSlot.Closing(_) => pass
+        Err(SockError.Full)
+
+    # One more descriptor names `id`.
+    pub fn hold(self: @&SockTable, id: i64)
+        match self.open_at(id)
+            Some(s) =>
+                var held: GuestSock = s
+                held.refs += 1
+                self.slots[id] = SockSlot.Open(held)
+            None => pass
+
+    # One descriptor fewer names `id`.
+    pub fn release(self: @&SockTable, id: i64) -> Release
+        match self.open_at(id)
+            Some(s) =>
+                if s.refs > 1
+                    var kept: GuestSock = s
+                    kept.refs -= 1
+                    self.slots[id] = SockSlot.Open(kept)
+                    return Release.Kept
+                self.slots[id] = SockSlot.Closing(false)
+                Release.Close
+            None => Release.NotOpen
+
+    # True while `id` waits for its host close to be posted or done.
+    pub fn is_closing(self: @SockTable, id: i64) -> bool
+        if id < 0 or id >= SOCK_CAP
+            return false
+        match self.slots[id]
+            SockSlot.Closing(_) => true
+            SockSlot.Free => false
+            SockSlot.Open(_) => false
+
+    # True when `id`'s host close still has to be posted.
+    pub fn close_unposted(self: @SockTable, id: i64) -> bool
+        if id < 0 or id >= SOCK_CAP
+            return false
+        match self.slots[id]
+            SockSlot.Closing(posted) => not posted
+            SockSlot.Free => false
+            SockSlot.Open(_) => false
+
+    # `id`'s host close is on the ring.
+    pub fn close_posted(self: @&SockTable, id: i64)
+        if self.is_closing(id)
+            self.slots[id] = SockSlot.Closing(true)
+
+    # The host released `id`'s handle: the id is free again.
+    pub fn closed(self: @&SockTable, id: i64)
+        if self.is_closing(id)
+            self.slots[id] = SockSlot.Free
+
+    # The kind of open socket `id`, or None.
+    pub fn kind_of(self: @SockTable, id: i64) -> Option<SockKind>
+        match self.open_at(id)
+            Some(s) => Some(s.kind)
+            None => None
+
+    # True when calls on `id` answer at once rather than wait.
+    pub fn nonblock_of(self: @SockTable, id: i64) -> bool
+        match self.open_at(id)
+            Some(s) => s.nonblock
+            None => false
+
+    # Set O_NONBLOCK on `id`.
+    pub fn set_nonblock(self: @&SockTable, id: i64, on: bool)
+        match self.open_at(id)
+            Some(s) =>
+                var changed: GuestSock = s
+                changed.nonblock = on
+                self.slots[id] = SockSlot.Open(changed)
+            None => pass
+
+    # The address `id` is connected to, or None.
+    pub fn peer_of(self: @SockTable, id: i64) -> Option<Inet4>
+        match self.open_at(id)
+            Some(s) => s.peer
+            None => None
+
+    # Connect `id` to `peer`.
+    pub fn set_peer(self: @&SockTable, id: i64, peer: Inet4)
+        match self.open_at(id)
+            Some(s) =>
+                var changed: GuestSock = s
+                changed.peer = Some(peer)
+                self.slots[id] = SockSlot.Open(changed)
+            None => pass

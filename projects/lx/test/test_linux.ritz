@@ -18,7 +18,7 @@ import lib.linux {
     readlink_bytes, write_dirent, write_linux_stat, write_sysinfo, write_uname,
 }
 import lib.load { plan_image, Image }
-import lib.space { anon_bytes, AnonSpace, GuestBreak, SLOT_CAP }
+import lib.space { anon_bytes, AnonError, AnonSpace, GuestBreak, SLOT_CAP }
 import lib.stack { write_linux_argv }
 
 fn word_at(buf: [u8], at: i64) -> u64
@@ -137,6 +137,8 @@ fn test_linux_stat_lays_out_the_x86_64_record() -> i32
     assert u32_at(@buf, 24) == (8630 as u64), "char mode"
     assert write_linux_stat(@buf, StatClass.Fifo, 0, 1, 0, 0, 0), "a pipe"
     assert u32_at(@buf, 24) == (4534 as u64), "fifo mode"
+    assert write_linux_stat(@buf, StatClass.Sock, 0, 1, 0, 0, 0), "a socket"
+    assert u32_at(@buf, 24) == (49663 as u64), "socket mode: 0140777"
     assert write_linux_stat(@buf, StatClass.File, 493, 7, 6, 9, 3), "an executable"
     assert u32_at(@buf, 24) == (33261 as u64), "a file's own bits: 0100755"
     assert write_linux_stat(@buf, StatClass.Dir, 448, 4, 0, 1, 0), "a private directory"
@@ -430,6 +432,8 @@ fn test_fd_table_reuses_the_lowest_slot() -> i32
                             assert false, "a host file names its descriptor"
                         Pipe(_, _) =>
                             assert false, "a host file names its descriptor"
+                        Socket(_) =>
+                            assert false, "a host file names its descriptor"
                 Err(_) =>
                     assert false, "the slot is live"
         Err(_) =>
@@ -439,7 +443,7 @@ fn test_fd_table_reuses_the_lowest_slot() -> i32
             assert fd == 3, "the slot is free again"
             match table.kind_of(fd)
                 ProcFile => pass
-                Empty | Stdio | Host | ProcDir | Pipe =>
+                Empty | Stdio | Host | ProcDir | Pipe | Socket =>
                     assert false, "a synthesized file"
             assert table.host_of(fd) == -1, "no host descriptor"
             match table.close(fd)
@@ -449,6 +453,8 @@ fn test_fd_table_reuses_the_lowest_slot() -> i32
                         Host(_) =>
                             assert false, "a synthesized file stays local"
                         Pipe(_, _) =>
+                            assert false, "a synthesized file stays local"
+                        Socket(_) =>
                             assert false, "a synthesized file stays local"
                 Err(_) =>
                     assert false, "the slot closes"
@@ -462,11 +468,13 @@ fn test_fd_table_reuses_the_lowest_slot() -> i32
                     assert false, "stdio stays local"
                 Pipe(_, _) =>
                     assert false, "stdio stays local"
+                Socket(_) =>
+                    assert false, "stdio stays local"
         Err(_) =>
             assert false, "stdout is open"
     match table.kind_of(1)
         Empty => pass
-        Stdio | Host | ProcFile | ProcDir | Pipe =>
+        Stdio | Host | ProcFile | ProcDir | Pipe | Socket =>
             assert false, "stdout is closed"
     match table.close(1)
         Err(_) => pass
@@ -503,6 +511,8 @@ fn test_fd_dup2_moves_a_pipe_and_keeps_the_same_slot() -> i32
                                         Host(_) =>
                                             assert false, "stdout has no host close"
                                         Pipe(_, _) =>
+                                            assert false, "stdout is not a pipe"
+                                        Socket(_) =>
                                             assert false, "stdout is not a pipe"
                                 Same =>
                                     assert false, "stdout was not the write end"
@@ -649,19 +659,90 @@ fn test_anon_map_bumps_and_splits() -> i32
                     assert false, "the page is fresh"
         Err(_) =>
             assert false, "the bump has room"
-    let pages: u64 = (SLOT_CAP as u64) + 1
+    let pages: u64 = 2 * (SLOT_CAP as u64) + 2
     var wide: AnonSpace = AnonSpace.start(0x100000, 0x100000 + pages * 4096)
     var n: i64 = 0
     while n < SLOT_CAP
-        match wide.place(0, 4096, false, 0, 0)
-            Ok(_) => pass
+        match wide.place(0, 8192, false, 0, 0)
+            Ok(placed) =>
+                match placed
+                    Fresh(addr) =>
+                        match wide.release(addr + 4096, 4096)
+                            Ok(_) => pass
+                            Err(_) =>
+                                assert false, "the upper page goes"
+                    Kept(_) =>
+                        assert false, "each map is fresh"
             Err(_) =>
                 assert false, "every slot fills"
         n += 1
     match wide.place(0, 4096, false, 0, 0)
-        Err(_) => pass
+        Err(e) =>
+            match e
+                AnonError.Full => pass
+                AnonError.NoMem | AnonError.Inval =>
+                    assert false, "the table, not the pool, is out"
         Ok(_) =>
             assert false, "the slot table is full"
+    0
+
+[[test]]
+fn test_anon_unmap_that_must_split_a_slot_in_a_full_table_is_full() -> i32
+    let pages: u64 = 2 * (SLOT_CAP as u64) + 4
+    var pool: AnonSpace = AnonSpace.start(0x100000, 0x100000 + pages * 4096)
+    match pool.place(0, 16384, false, 0, 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "four pages"
+    match pool.release(0x100000 + 12288, 4096)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the fourth goes, so the next map does not meet it"
+    var n: i64 = 1
+    while n < SLOT_CAP
+        match pool.place(0, 8192, false, 0, 0)
+            Ok(placed) =>
+                match placed
+                    Fresh(addr) =>
+                        match pool.release(addr + 4096, 4096)
+                            Ok(_) => pass
+                            Err(_) =>
+                                assert false, "the upper page goes"
+                    Kept(_) =>
+                        assert false, "each map is fresh"
+            Err(_) =>
+                assert false, "every slot fills"
+        n += 1
+    match pool.release(0x100000 + 4096, 4096)
+        Ok(_) =>
+            assert false, "a split needs a slot the table does not have"
+        Err(e) =>
+            match e
+                AnonError.Full => pass
+                AnonError.NoMem | AnonError.Inval =>
+                    assert false, "Full, which munmap reports as ENOMEM"
+    assert pool.contains(0x100000, 12288), "nothing was unmapped"
+    0
+
+[[test]]
+fn test_anon_maps_that_meet_share_a_slot() -> i32
+    let pages: u64 = 2 * (SLOT_CAP as u64)
+    var pool: AnonSpace = AnonSpace.start(0x100000, 0x100000 + pages * 4096)
+    var n: u64 = 0
+    while n < pages
+        match pool.place(0, 4096, false, 0, 0)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "an allocator's run of pages is one mapping"
+        n += 1
+    assert pool.contains(0x100000, pages * 4096), "all of it resident"
+    match pool.release(0x100000 + 4096, 4096)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a page out of the middle"
+    assert pool.contains(0x100000, 4096), "the head stays"
+    assert not pool.contains(0x100000 + 4096, 4096), "the page is gone"
+    assert pool.contains(0x100000 + 8192, 4096), "the tail stays"
     0
 
 [[test]]

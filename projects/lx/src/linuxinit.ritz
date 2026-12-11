@@ -1,19 +1,27 @@
 # linuxinit: drive /bin/linux as a user would, from a terminal in their home.
 #
-# The first `linux` makes the Alpine root from the image's minirootfs.
-# Then: a one-shot `uname -a`; a shell that writes ~/x, which is read back
-# natively; an interactive shell that runs two dynamic programs, loses a
-# `sleep` to Ctrl-C and exits; and an `apk add` that needs the network
-# and must say so. Every transcript is copied to the serial line.
+# Two stages, chosen by init's `stage=` word on the boot command line:
+#
+#   stage=install (the default) the first `linux` makes the Alpine root
+#     from the image's minirootfs. Then: a one-shot `uname -a`; a shell that
+#     writes ~/x, which is read back natively; an interactive shell that
+#     runs two dynamic programs, loses a `sleep` to Ctrl-C and exits; and
+#     `apk add` of a package from the test's mirror, which then runs.
+#   stage=persisted a reboot of the same /home: the package installed by
+#     the install stage runs without being fetched again.
+#
+# Every transcript is copied to the serial line.
 
 import ritzlib.command { Child, Command, command }
 import ritzlib.fd { Fd, Pipe, pipe }
 import ritzlib.fs { chdir, mkdir_all, read_file }
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.strview { StrView }
 import ritzlib.term { Pty }
 
+import boot_abi.cmdline { CmdlineWords, cmdline_init_words, word_value }
 import lib.hostpty { guest_pty }
 import lib.transcript { Transcript }
 
@@ -25,7 +33,59 @@ const PROMPT: StrView = "alpine:~$ "
 const FIRST_POLLS: i64 = 30000
 const POLLS: i64 = 6000
 const CTRL_C: u8 = 3
-const NOT_STARTED: i32 = 125
+
+const CMDLINE: StrView = "/sys/boot/cmdline"
+const STAGE_KEY: StrView = "stage"
+# The mirror tools/alpine_mirror.py serves on the host's 127.0.0.1:18252,
+# which QEMU's user network shows the guest at 10.0.2.2.
+const SET_REPOSITORY: StrView = "echo http://10.0.2.2:18252/alpine/main > /etc/apk/repositories; echo repository-set"
+const PACKAGE: StrView = "tree"
+const INSTALLING: StrView = "Installing tree"
+# apk's last line once the world is installed: `OK: 8 MiB in 16 packages`.
+const APK_DONE: StrView = "OK: "
+# The summary `tree /etc/apk` prints last: `3 directories, 6 files`.
+const PACKAGE_RAN: StrView = " directories, "
+
+enum Stage
+    Install
+    Persisted
+
+impl Stage
+    # The stage `name` names, if any.
+    fn named(name: StrView) -> Option<Stage>
+        if name.eq("install")
+            return Some(Stage.Install)
+        if name.eq("persisted")
+            return Some(Stage.Persisted)
+        None
+
+enum StageError
+    NoCmdline           # /sys/boot/cmdline could not be read
+    Unknown             # `stage=` names no stage
+
+impl StageError
+    fn reason(self: @StageError) -> StrView
+        match *self
+            NoCmdline => "the boot command line can't be read"
+            Unknown => "init's stage= word names no stage"
+
+# The stage init's `stage=` word names; Install when there is none.
+fn boot_stage() -> Result<Stage, StageError>
+    let line = match read_file(CMDLINE)
+        Ok(t) => t
+        Err(_) => return Err(StageError.NoCmdline)
+    var words: CmdlineWords = cmdline_init_words(line.as_view())
+    loop
+        let word: StrView = match words.next()
+            Some(w) => w
+            None => break
+        match word_value(word, STAGE_KEY)
+            Some(name) =>
+                match Stage.named(name)
+                    Some(stage) => return Ok(stage)
+                    None => return Err(StageError.Unknown)
+            None => pass
+    Ok(Stage.Install)
 
 fn fail(what: StrView) -> i32
     eprint("\nlinuxinit: {what}\n")
@@ -161,25 +221,64 @@ fn shell() -> i32
     eprint("\nlinuxinit: shell ok\n")
     0
 
-fn fetch_refused() -> i32
+# Why a stage did not finish.
+enum InitError
+    Step(StrView)           # this step failed; main prints it
+    Reported                # an earlier check failed and printed why
+
+fn install_package() -> Result<(), InitError>
     var seen: Transcript = Transcript.new()
-    var words: [4]StrView = ["linux", "apk", "add", "htop"]
-    if not exited_with(one_shot(@words, "package fetch failed", POLLS, @&seen), NOT_STARTED)
-        return fail("apk add")
-    if not seen.has_text("fix: ")
-        return fail("apk add names no fix")
-    eprint("\nlinuxinit: fetch ok\n")
-    0
+    var repo: [4]StrView = ["linux", "sh", "-c", SET_REPOSITORY]
+    if not exited_with(one_shot(@repo, "repository-set", POLLS, @&seen), 0)
+        return Err(InitError.Step("set the repository"))
+    var add: [5]StrView = ["linux", "apk", "add", "--no-progress", PACKAGE]
+    if not exited_with(one_shot(@add, APK_DONE, FIRST_POLLS, @&seen), 0)
+        return Err(InitError.Step("apk add"))
+    if not seen.has_text(INSTALLING)
+        return Err(InitError.Step("apk installed nothing"))
+    eprint("\nlinuxinit: apk ok\n")
+    Ok(())
+
+# True when the installed package runs and prints what it should.
+fn package_runs() -> bool
+    var seen: Transcript = Transcript.new()
+    var words: [3]StrView = ["linux", PACKAGE, "/etc/apk"]
+    exited_with(one_shot(@words, PACKAGE_RAN, POLLS, @&seen), 0)
+
+fn first_boot() -> Result<(), InitError>
+    if uname() != 0 or write_note() != 0 or shell() != 0
+        return Err(InitError.Reported)
+    install_package()?
+    if not package_runs()
+        return Err(InitError.Step("the package did not run"))
+    eprint("\nlinuxinit: pkg ran\n")
+    Ok(())
+
+fn after_reboot() -> Result<(), InitError>
+    if not package_runs()
+        return Err(InitError.Step("the package did not survive the reboot"))
+    eprint("\nlinuxinit: pkg persisted\n")
+    Ok(())
 
 pub fn main() -> i32
     eprint("linuxinit: start\n")
+    let stage: Stage = match boot_stage()
+        Ok(st) => st
+        Err(e) => return fail(e.reason())
     match mkdir_all(HOME)
         Ok(_) => pass
         Err(_) => return fail("mkdir home")
     match chdir(HOME)
         Ok(_) => pass
         Err(_) => return fail("chdir home")
-    if uname() != 0 or write_note() != 0 or shell() != 0 or fetch_refused() != 0
-        return 1
+    let finished: Result<(), InitError> = match stage
+        Install => first_boot()
+        Persisted => after_reboot()
+    match finished
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                InitError.Step(what) => return fail(what)
+                InitError.Reported => return 1
     eprint("linuxinit: done\n")
     0
