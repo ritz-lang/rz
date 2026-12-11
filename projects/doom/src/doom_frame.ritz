@@ -5,7 +5,8 @@
 #
 # Starts a new game on the map and walks it for RUN_MS of wall time on a
 # fixed script of held keys, doing what doom.harland does each frame: one
-# tic, the view drawn at 320 by 200, and the view presented on the frame.
+# tic, the view drawn at 320 by 200, and the view presented on the frame
+# through the GPU present on a MockGpu, or the letterbox when that fails.
 # The frame is the firmware's, mapped as doom.harland maps it; with none
 # (a boot without a GOP) it is a 1600 by 900 buffer in memory. No sleep
 # between frames: the run is what the CPU can do. It prints the frames, the
@@ -25,6 +26,8 @@ import lib.gpu_blit { GpuFrame, GpuPresent, GpuSize, GpuView }
 import lib.input { Held, held_none }
 import lib.letterbox { Letterbox }
 import lib.play { Game, GameKey, Phase, game_from_file }
+
+import src.gpu_mock { GpuMock }
 
 const VIEW_W: i64 = 320
 const VIEW_H: i64 = 200
@@ -83,10 +86,9 @@ struct Split
     present: i64
     wall: i64
 
-fn run(game: @&Game, frame: @Frame, screen: @&Letterbox) -> Split
+fn run(game: @&Game, frame: @Frame, screen: @&Letterbox, gpu: @&GpuPresent<GpuMock>) -> Split
     var color: Vec<u8> = vec_zeroed<u8>(VIEW_W * VIEW_H * 4)
     let view: Span<u8> = span_from_vec<u8>(@color)
-    var gpu: GpuPresent = GpuPresent.open(frame.mode.width, frame.mode.height)
     var split: Split = Split { frames: 0, tic: 0, draw: 0, present: 0, wall: 0 }
     let start: Instant = Instant.now()
     while split.frames == 0 or start.elapsed().as_millis() < RUN_MS
@@ -98,20 +100,23 @@ fn run(game: @&Game, frame: @Frame, screen: @&Letterbox) -> Split
         let shown: Instant = Instant.now()
         split.draw += drawn.elapsed().as_micros()
         if drew
-            let posted: bool = gpu.ready() and gpu.present(
-                GpuView { pixels: view, size: GpuSize { width: VIEW_W, height: VIEW_H } },
-                GpuFrame {
-                    pixels: frame.pixels,
-                    size: GpuSize { width: frame.mode.width, height: frame.mode.height },
-                    stride: frame.mode.stride,
-                    order: frame.mode.order,
-                }).is_some()
-            if not posted
+            if not present_on(gpu, view, frame)
                 let _ = screen.present(view, frame.pixels)
         split.present += shown.elapsed().as_micros()
         split.frames += 1
     split.wall = start.elapsed().as_micros()
     split
+
+# Present `view` through `gpu`; false when it did not.
+fn present_on(gpu: @&GpuPresent<GpuMock>, view: Span<u8>, frame: @Frame) -> bool
+    gpu.ready() and gpu.present(
+        GpuView { pixels: view, size: GpuSize { width: VIEW_W, height: VIEW_H } },
+        GpuFrame {
+            pixels: frame.pixels,
+            size: GpuSize { width: frame.mode.width, height: frame.mode.height },
+            stride: frame.mode.stride,
+            order: frame.mode.order,
+        }).is_some()
 
 pub fn main(args: Span<StrView>) -> i32
     let path: StrView = if args.len >= 2 then args[1] else "/share/doom/e1m1.wad"
@@ -134,7 +139,15 @@ pub fn main(args: Span<StrView>) -> i32
             let h: i64 = frame.mode.height
             eprint("doom_frame: the {w}x{h} frame cannot hold the view\n")
             return EXIT_FAILED
-    let split: Split = run(@&game, @frame, @&screen)
+    let mock: GpuMock = match GpuMock.venus(frame.mode.width, frame.mode.height)
+        Some(made) => made
+        None =>
+            let w: i64 = frame.mode.width
+            let h: i64 = frame.mode.height
+            eprint("doom_frame: the {w}x{h} frame is past the GPU blit's edge\n")
+            return EXIT_FAILED
+    var gpu: GpuPresent<GpuMock> = GpuPresent.open(mock)
+    let split: Split = run(@&game, @frame, @&screen, @&gpu)
     let n: i64 = split.frames
     let w: i64 = frame.mode.width
     let h: i64 = frame.mode.height

@@ -1,41 +1,17 @@
-# gpu_blit: nearest-neighbour scale of a view on the GPU present path.
+# gpu_blit: the 320 by 200 view nearest-scaled onto the frame by a GPU.
 #
-# The 320 by 200 view is uploaded into a HOST3D texture. A quad draw asks
-# the device to nearest-sample it (`x * sw / dw`, `y * sh / dh`) into a
-# scanout blob, and the present copies that blob into the caller's frame.
-# The CPU present (`present_nearest`) is the oracle a test compares
-# against; this file does not call it. Letterbox stays the allocation-free
-# CPU path.
+# A GpuPresent opens on a device only when it answers with the Venus
+# capset; on any other it stays closed and the caller presents on the CPU
+# (Letterbox). How the device uploads and scales the view is its own
+# (GpuScaler): no command here is specific to one device. The CPU present
+# (`present_nearest`) is the oracle a test compares against.
 
-import ritzlib.endian { endian_read_u32_le, endian_write_u32_le }
-import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.option { Option }
-import ritzlib.span { span_from_vec }
 
 import prism.backend.gop { PixelOrder }
-import prism.backend.virtio_gpu { DmaRegion, GpuTransport }
-import prism.backend.virtio_gpu_mock { MockGpu }
-import prism.gpu.venus_cs { Cs, encode_vk_cmd_draw }
-import virtio_abi.gpu {
-    CtrlHeader, GpuFormat, GpuRect, GpuResponse, MemEntries, MemEntry, header_code,
-}
-import virtio_abi.gpu3d {
-    Gpu3dCall, Gpu3dReply, Gpu3dRequest,
-    VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE, VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_CAPSET_VENUS,
-    map_blob_offset, read_capset_info,
-}
-
-import lib.screen { VIEW_H, VIEW_W }
-
-# The device maps resource N at N pages. The texture is resource 1; the
-# scanout resource is the first page that starts at or past the texture.
-const MAP_PAGE: i64 = 4096
-pub const VIEW_TEXTURE: u32 = 1
-const MAX_EDGE: i64 = 4096
-const DRAW_BYTES: i64 = 32
-const BLIT_BYTES: i64 = 60
-const CTX_ID: u32 = 1
-const DRAW_BUFFER: u64 = 1
+import prism.backend.virtio_gpu { GpuTransport }
+import virtio_abi.gpu { CtrlHeader }
+import virtio_abi.gpu3d { Gpu3dCall, Gpu3dRequest, VIRTIO_GPU_CAPSET_VENUS, read_capset_info }
 
 # What one GPU present uploaded: the unscaled view, in bytes.
 pub struct GpuBlit
@@ -76,186 +52,42 @@ pub struct GpuFrame
     stride: i64
     order: PixelOrder
 
-# The view and the frame a present scales between.
-pub struct GpuExtents
-    view: GpuSize
-    frame: GpuSize
+# A device that uploads the view and nearest-scales it onto the frame.
+pub trait GpuScaler
+    # Present `view` on `frame`; None when the device could not.
+    fn scale(self: @&Self, view: GpuView, frame: GpuFrame) -> Option<GpuBlit>
 
-impl GpuExtents
-    # Guest bytes a present needs, so the texture and the scanout blob both
-    # fit. 0 when an edge is out of range.
-    pub fn guest_bytes(self: @GpuExtents) -> i64
-        match windows(self.view, self.frame)
-            Some(place) => place.bytes
-            None => 0
-
-# The device a frame presents through. `ok` is false when the mode cannot
-# hold a GPU blit; present then does nothing.
-pub struct GpuPresent
-    ram: Vec<u8>
-    dev: MockGpu
+# The device a frame presents through. Closed unless the device answered
+# with the Venus capset when it was opened; a closed present does nothing.
+pub struct GpuPresent<T: GpuTransport + GpuScaler>
+    gpu: T
     ok: bool
 
-impl GpuPresent
-    # A Venus device and the guest mapping for a `width` by `height` frame.
-    # The view uploaded each present is 320 by 200. A mode past MAX_EDGE
-    # cannot be blitted here.
-    pub fn open(width: i64, height: i64) -> GpuPresent
-        let extents: GpuExtents = GpuExtents {
-            view: GpuSize { width: VIEW_W, height: VIEW_H },
-            frame: GpuSize { width: width, height: height },
-        }
-        let need: i64 = extents.guest_bytes()
-        if need < 1 or width > 0xFFFF or height > 0xFFFF
-            return GpuPresent.closed()
-        var ram: Vec<u8> = vec_zeroed<u8>(need)
-        let dev: MockGpu = MockGpu.with_venus(
-            width as u32, height as u32,
-            DmaRegion { phys: 0, bytes: span_from_vec(@ram) })
-        GpuPresent { ram: ram, dev: dev, ok: true }
+impl<T: GpuTransport + GpuScaler> GpuPresent<T>
+    # A present on `gpu`, which it owns. Asks for the device's first capset
+    # once, here.
+    pub fn open(gpu: T) -> GpuPresent<T>
+        var dev: T = gpu
+        let venus: bool = capset_is_venus(@&dev)
+        GpuPresent<T> { gpu: dev, ok: venus }
 
-    # True when `open` built a device the present can use.
-    pub fn ready(self: @GpuPresent) -> bool
+    # True when the device answered with the Venus capset.
+    pub fn ready(self: @GpuPresent<T>) -> bool
         self.ok
 
-    # Upload the 320 by 200 view and nearest-scale it onto `frame`.
-    pub fn present(self: @&GpuPresent, view: GpuView, frame: GpuFrame) -> Option<GpuBlit>
+    # Upload the view and nearest-scale it onto `frame`. None when closed.
+    pub fn present(self: @&GpuPresent<T>, view: GpuView, frame: GpuFrame) -> Option<GpuBlit>
         if not self.ok
             return None
-        present_on_gpu(@&self.dev, span_from_vec(@self.ram), view, frame)
-
-    fn closed() -> GpuPresent
-        var ram: Vec<u8> = vec_zeroed<u8>(1)
-        let dev: MockGpu = MockGpu.new(1, 1, DmaRegion { phys: 0, bytes: span_from_vec(@ram) })
-        GpuPresent { ram: ram, dev: dev, ok: false }
-
-# Upload `view` as a texture and nearest-scale it on `gpu` into `frame`.
-# The upload is `width * height * 4` bytes of the view, written into the
-# mapped texture blob. None when a dimension is out of range, a buffer is
-# short, or the device has no Venus capset.
-pub fn present_on_gpu<T: GpuTransport>(
-    gpu: @&T, guest: [u8], view: GpuView, frame: GpuFrame
-) -> Option<GpuBlit>
-    let place: Windows = match windows(view.size, frame.size)
-        Some(found) => found
-        None => return None
-    let sw: i64 = view.size.width
-    let sh: i64 = view.size.height
-    let dw: i64 = frame.size.width
-    let dh: i64 = frame.size.height
-    let upload: i64 = sw * sh * 4
-    if frame.stride < dw or view.pixels.len < upload or frame.pixels.len / frame.stride < dh
-        return None
-    if guest.len() < place.bytes
-        return None
-    if not capset_is_venus(gpu)
-        return None
-    let ctx: CtrlHeader = CtrlHeader { flags: 0u32, fence_id: 0u64, ctx_id: CTX_ID, ring_idx: 0u8 }
-    if not create_context(gpu, ctx)
-        return None
-    var scratch: [8]u8 = [0; 8]
-    let entries: MemEntries = match no_entries(@scratch)
-        Some(mem) => mem
-        None => return None
-    if not create_blob(gpu, ctx, place.texture, upload as u64, entries)
-        return None
-    let tex_at: u64 = match map_resource(gpu, ctx, place.texture)
-        Some(off) => off
-        None => return None
-    if not write_guest(guest, tex_at, view.pixels[0..upload])
-        return None
-    let dest: i64 = dw * dh * 4
-    if not create_blob(gpu, ctx, place.scan, dest as u64, entries)
-        return None
-    let scan_at: u64 = match map_resource(gpu, ctx, place.scan)
-        Some(scan_off) => scan_off
-        None => return None
-    if not blit(gpu, ctx, sw, sh, dw, dh, frame.order, place.texture, place.scan)
-        return None
-    if not copy_scanout(guest, scan_at, frame.pixels, dw, dh, frame.stride)
-        return None
-    if not scan_out(gpu, ctx, place.scan, dw, dh)
-        return None
-    Some(GpuBlit { upload_len: upload })
-
-struct Windows
-    texture: u32
-    scan: u32
-    bytes: i64
-
-fn windows(view: GpuSize, frame: GpuSize) -> Option<Windows>
-    let sw: i64 = view.width
-    let sh: i64 = view.height
-    let dw: i64 = frame.width
-    let dh: i64 = frame.height
-    if sw < 1 or sh < 1 or dw < 1 or dh < 1
-        return None
-    if sw > MAX_EDGE or sh > MAX_EDGE or dw > MAX_EDGE or dh > MAX_EDGE
-        return None
-    let upload: i64 = sw * sh * 4
-    let dest: i64 = dw * dh * 4
-    let tex_off: i64 = (VIEW_TEXTURE as i64) * MAP_PAGE
-    let tex_end: i64 = tex_off + upload
-    let scan_id: i64 = (tex_end + MAP_PAGE - 1) / MAP_PAGE
-    let scan_off: i64 = scan_id * MAP_PAGE
-    if scan_off < tex_end
-        return None
-    Some(Windows {
-        texture: VIEW_TEXTURE,
-        scan: scan_id as u32,
-        bytes: scan_off + dest,
-    })
-
-fn blit<T: GpuTransport>(
-    gpu: @&T, header: CtrlHeader, sw: i64, sh: i64, dw: i64, dh: i64,
-    order: PixelOrder, texture: u32, scan: u32
-) -> bool
-    var raw: [60]u8 = [0; 60]
-    let all: [u8] = @raw
-    var cs: Cs = Cs.new(all[0..DRAW_BYTES])
-    encode_vk_cmd_draw(@&cs, DRAW_BUFFER, 6u32, 1u32, 0u32, 0u32)
-    if cs.failed() or cs.written() != DRAW_BYTES
-        return false
-    endian_write_u32_le(all, 32, sw as u32)
-    endian_write_u32_le(all, 36, sh as u32)
-    endian_write_u32_le(all, 40, dw as u32)
-    endian_write_u32_le(all, 44, dh as u32)
-    endian_write_u32_le(all, 48, order as u32)
-    endian_write_u32_le(all, 52, texture)
-    endian_write_u32_le(all, 56, scan)
-    submit_call(gpu, header, Gpu3dRequest.Submit3d { bytes: all[0..BLIT_BYTES] })
-
-fn copy_scanout(guest: [u8], offset: u64, dst: [u32], dw: i64, dh: i64, stride: i64) -> bool
-    if offset > 9223372036854775807u64
-        return false
-    let at: i64 = offset as i64
-    let bytes: i64 = dw * dh * 4
-    if at > guest.len() or bytes > guest.len() - at
-        return false
-    var y: i64 = 0
-    while y < dh
-        var x: i64 = 0
-        while x < dw
-            dst[y * stride + x] = endian_read_u32_le(guest, at + (y * dw + x) * 4)
-            x += 1
-        y += 1
-    true
-
-fn write_guest(guest: [u8], offset: u64, src: [u8]) -> bool
-    if offset > 9223372036854775807u64
-        return false
-    let at: i64 = offset as i64
-    if at > guest.len() or src.len() > guest.len() - at
-        return false
-    let dst: [u8] = guest[at..at + src.len()]
-    let _ = dst.copy_from(src)
-    true
+        self.gpu.scale(view, frame)
 
 fn pack_channel(r: u8, g: u8, b: u8, order: PixelOrder) -> u32
     match order
         PixelOrder.Bgrx => ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
         PixelOrder.Rgbx => ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
 
+# Whether the device's first capset is Venus. A device that answers with
+# an error, or not at all, is not.
 fn capset_is_venus<T: GpuTransport>(gpu: @&T) -> bool
     var cmd: [64]u8 = [0; 64]
     var resp: [64]u8 = [0; 64]
@@ -266,79 +98,4 @@ fn capset_is_venus<T: GpuTransport>(gpu: @&T) -> bool
         None => return false
     match read_capset_info(@resp)
         Some(info) => info.id == VIRTIO_GPU_CAPSET_VENUS
-        None => false
-
-fn create_context<T: GpuTransport>(gpu: @&T, header: CtrlHeader) -> bool
-    var name_buf: [1]u8 = [0; 1]
-    let name_all: [u8] = @name_buf
-    submit_call(gpu, header, Gpu3dRequest.CtxCreate {
-        nlen: 0u32,
-        context_init: VIRTIO_GPU_CAPSET_VENUS,
-        name: name_all[0..0],
-    })
-
-fn create_blob<T: GpuTransport>(
-    gpu: @&T, header: CtrlHeader, resource: u32, size: u64, entries: MemEntries
-) -> bool
-    submit_call(gpu, header, Gpu3dRequest.ResourceCreateBlob {
-        resource: resource,
-        mem: VIRTIO_GPU_BLOB_MEM_HOST3D,
-        flags: VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE,
-        blob_id: 0u64,
-        size: size,
-        entries: entries,
-    })
-
-fn scan_out<T: GpuTransport>(gpu: @&T, header: CtrlHeader, resource: u32, dw: i64, dh: i64) -> bool
-    let stride: u32 = (dw * 4) as u32
-    let plane_strides: [4]u32 = [stride, 0, 0, 0]
-    let plane_offsets: [4]u32 = [0, 0, 0, 0]
-    submit_call(gpu, header, Gpu3dRequest.SetScanoutBlob {
-        rect: GpuRect.new(0u32, 0u32, dw as u32, dh as u32),
-        scanout: 0u32,
-        resource: resource,
-        width: dw as u32,
-        height: dh as u32,
-        format: GpuFormat.R8G8B8A8 as u32,
-        strides: plane_strides,
-        offsets: plane_offsets,
-    })
-
-fn no_entries(scratch: [u8]) -> Option<MemEntries>
-    var dummy: [1]MemEntry = [MemEntry { addr: 0u64, length: 0u32 }]
-    let runs: [MemEntry] = @dummy
-    MemEntries.write(scratch, runs[0..0])
-
-fn map_resource<T: GpuTransport>(gpu: @&T, header: CtrlHeader, resource: u32) -> Option<u64>
-    let request: Gpu3dRequest = Gpu3dRequest.ResourceMapBlob(resource)
-    let n: i64 = request.wire_len()
-    var cmd: Vec<u8> = vec_zeroed<u8>(n)
-    var resp: Vec<u8> = vec_zeroed<u8>(64)
-    let call: Gpu3dCall = Gpu3dCall.new(header, request)
-    match call.encode(span_from_vec(@cmd))
-        Some(bytes) =>
-            gpu.submit(bytes, span_from_vec(@resp))
-            if not accepted(span_from_vec(@resp))
-                return None
-            map_blob_offset(span_from_vec(@cmd))
-        None => None
-
-fn submit_call<T: GpuTransport>(gpu: @&T, header: CtrlHeader, request: Gpu3dRequest) -> bool
-    let n: i64 = request.wire_len()
-    var cmd: Vec<u8> = vec_zeroed<u8>(n)
-    var resp: Vec<u8> = vec_zeroed<u8>(64)
-    let call: Gpu3dCall = Gpu3dCall.new(header, request)
-    match call.encode(span_from_vec(@cmd))
-        Some(bytes) =>
-            gpu.submit(bytes, span_from_vec(@resp))
-            accepted(span_from_vec(@resp))
-        None => false
-
-fn accepted(resp: [u8]) -> bool
-    match header_code(resp)
-        Some(code) =>
-            code == GpuResponse.OkNodata as u32 or
-                code == Gpu3dReply.OkCapsetInfo as u32 or
-                code == Gpu3dReply.OkCapset as u32 or
-                code == Gpu3dReply.OkMapInfo as u32
         None => false
