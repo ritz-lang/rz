@@ -1,0 +1,195 @@
+# test/test_keys.ritz - an account's key material: sealing it under a
+# secret, opening it again, and the stored form of a sealed copy.
+
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import cryptosec.argon2 { Argon2Params }
+import cryptosec.x25519 { X25519PublicKey }
+
+import lib.account { AccountId }
+import lib.keys { KeyError, KeyFormatError, KeyRecord, KeySlot, SealNonces, SealedKeys }
+import lib.keys { UserKeys, encode_public_key, parse_public_key, parse_sealed_keys }
+
+const ACCOUNT: u32 = 1000
+const SECRET: StrView = "correct horse"
+
+# 64 KiB, one pass, one lane: microseconds per derivation.
+fn cheap() -> Argon2Params
+    Argon2Params.new().with_memory_kib(64).with_passes(1).with_lanes(1)
+
+fn account(id: u32) -> AccountId
+    AccountId { value: id }
+
+# Keys whose private scalar is all `private` and home key all `home`.
+fn keys_of(private: u8, home: u8) -> UserKeys
+    UserKeys.from_bytes([private; 32], [home; 32])
+
+[[test_helper]]
+fn sealed(keys: @UserKeys, secret: StrView, slot: KeySlot) -> SealedKeys
+    let fresh = SealNonces { salt: [7; 16], nonce: [9; 12] }
+    match keys.seal(secret.as_bytes(), slot, account(ACCOUNT), fresh, @cheap())
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the keys seal"
+            SealedKeys.empty()
+
+# Whether two public keys are the same 32 bytes.
+fn same_public(a: X25519PublicKey, b: X25519PublicKey) -> bool
+    let a_bytes: [32]u8 = a.to_bytes()
+    let b_bytes: [32]u8 = b.to_bytes()
+    strview_from_bytes(@a_bytes).eq(strview_from_bytes(@b_bytes))
+
+# Whether `keys` and `other` hold the same private and home keys.
+fn same_keys(keys: @UserKeys, other: @UserKeys) -> bool
+    let a: StrView = strview_from_bytes(keys.home().bytes())
+    let b: StrView = strview_from_bytes(other.home().bytes())
+    a.eq(b) and same_public(keys.public(), other.public())
+
+[[test]]
+fn test_keys_open_with_the_secret_that_sealed_them() -> i32
+    let keys = keys_of(1, 2)
+    let copy = sealed(@keys, SECRET, KeySlot.Password)
+    match copy.open(SECRET.as_bytes(), KeySlot.Password, account(ACCOUNT))
+        Ok(opened) =>
+            assert same_keys(@keys, @opened), "the same keys come back"
+        Err(_) =>
+            assert false, "the secret opens its copy"
+    0
+
+[[test]]
+fn test_keys_refuse_a_wrong_secret() -> i32
+    let keys = keys_of(1, 2)
+    let copy = sealed(@keys, SECRET, KeySlot.Password)
+    match copy.open("Correct horse".as_bytes(), KeySlot.Password, account(ACCOUNT))
+        Ok(_) =>
+            assert false, "another secret opens nothing"
+        Err(e) =>
+            match e
+                WrongSecret => pass
+                Derivation(_) =>
+                    assert false, "the derivation runs"
+                Cipher(_) =>
+                    assert false, "the cipher runs"
+                NotThePublicHalf =>
+                    assert false, "a sealed copy has no public half"
+    0
+
+[[test]]
+fn test_keys_copy_is_bound_to_its_account_and_slot() -> i32
+    let keys = keys_of(1, 2)
+    let copy = sealed(@keys, SECRET, KeySlot.Password)
+    let elsewhere = copy.open(SECRET.as_bytes(), KeySlot.Password, account(ACCOUNT + 1))
+    assert elsewhere.is_err(), "another account's copy does not open"
+    let other_slot = copy.open(SECRET.as_bytes(), KeySlot.Recovery, account(ACCOUNT))
+    assert other_slot.is_err(), "a password copy does not open as a recovery copy"
+    0
+
+[[test]]
+fn test_keys_public_half_comes_from_the_private_half() -> i32
+    let a = keys_of(1, 2)
+    let b = keys_of(1, 3)
+    let c = keys_of(4, 2)
+    assert same_public(a.public(), b.public()), "the home key is not in it"
+    assert not same_public(a.public(), c.public()), "another private key"
+    0
+
+[[test]]
+fn test_sealed_keys_stored_form_round_trips() -> i32
+    let keys = keys_of(5, 6)
+    let copy = sealed(@keys, SECRET, KeySlot.Recovery)
+    let text: String = copy.encode()
+    assert text.as_view().starts_with("m=64,t=1,p=1$"), "the cost comes first"
+    match parse_sealed_keys(text.as_view())
+        Ok(back) =>
+            let again: String = back.encode()
+            assert again.as_view().eq(text.as_view()), "the same text"
+            match back.open(SECRET.as_bytes(), KeySlot.Recovery, account(ACCOUNT))
+                Ok(opened) =>
+                    assert same_keys(@keys, @opened), "and it opens"
+                Err(_) =>
+                    assert false, "the parsed copy opens"
+        Err(_) =>
+            assert false, "the stored form parses"
+    0
+
+# Whether `text` is refused as `want`.
+fn refused_as(text: StrView, want: KeyFormatError) -> bool
+    match parse_sealed_keys(text)
+        Ok(_) => false
+        Err(e) => e == want
+
+[[test]]
+fn test_sealed_keys_parse_refuses_each_bad_field() -> i32
+    let copy = sealed(@keys_of(1, 2), SECRET, KeySlot.Password)
+    let good: String = copy.encode()
+    let parts: StrView = good.as_view().skip("m=64,t=1,p=1$".len)
+    var no_cost = string_from("m=64,t=1$")
+    no_cost.push_str(parts)
+    assert refused_as(no_cost.as_view(), KeyFormatError.BadParams), "no p="
+    var dear = string_from("m=99999999,t=1,p=1$")
+    dear.push_str(parts)
+    assert refused_as(dear.as_view(), KeyFormatError.CostTooHigh), "a cost past the limit"
+    assert refused_as("m=64,t=1,p=1$AAAA", KeyFormatError.BadSalt), "a short salt"
+    let cut: StrView = good.as_view().take(good.len() - 4)
+    assert refused_as(cut, KeyFormatError.BadSealed), "a short sealed copy"
+    var extra = string_from(good.as_view())
+    extra.push_str("$AAAA")
+    assert refused_as(extra.as_view(), KeyFormatError.BadSealed), "a field too many"
+    0
+
+[[test]]
+fn test_key_record_opens_either_copy_and_checks_the_public_half() -> i32
+    let keys = keys_of(1, 2)
+    var record = KeyRecord {
+        public: keys.public(),
+        by_password: sealed(@keys, SECRET, KeySlot.Password),
+        by_recovery: sealed(@keys, "the code", KeySlot.Recovery),
+    }
+    match record.open("the code".as_bytes(), KeySlot.Recovery, account(ACCOUNT))
+        Ok(opened) =>
+            assert same_keys(@keys, @opened), "the recovery copy"
+        Err(_) =>
+            assert false, "the code opens its copy"
+    let crossed = record.open("the code".as_bytes(), KeySlot.Password, account(ACCOUNT))
+    assert crossed.is_err(), "not the password copy"
+    record.public = keys_of(3, 2).public()
+    match record.open(SECRET.as_bytes(), KeySlot.Password, account(ACCOUNT))
+        Ok(_) =>
+            assert false, "a swapped public key is caught"
+        Err(e) =>
+            match e
+                NotThePublicHalf => pass
+                _ =>
+                    assert false, "NotThePublicHalf"
+    0
+
+[[test]]
+fn test_user_keys_buffers_are_the_keys_halves() -> i32
+    var keys = UserKeys.zeroed()
+    let ones: [32]u8 = [1; 32]
+    let twos: [32]u8 = [2; 32]
+    keys.private_bytes().copy_from(@ones)
+    keys.home_bytes().copy_from(@twos)
+    let expected = keys_of(1, 2)
+    assert same_keys(@keys, @expected), "the private scalar, then the home key"
+    assert same_public(keys.private().public(), expected.public()), "private() is the scalar"
+    0
+
+[[test]]
+fn test_public_key_stored_form_round_trips() -> i32
+    let key = keys_of(1, 2).public()
+    let text: String = encode_public_key(@key)
+    assert text.len() == 43, "32 bytes of unpadded base64"
+    match parse_public_key(text.as_view())
+        Ok(back) =>
+            assert same_public(back, key), "the same key"
+        Err(_) =>
+            assert false, "the stored form parses"
+    let short: StrView = text.as_view().take(42)
+    match parse_public_key(short)
+        Ok(_) =>
+            assert false, "a key a byte short"
+        Err(e) =>
+            assert e == KeyFormatError.BadPublicKey, "is BadPublicKey"
+    0

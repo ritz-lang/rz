@@ -1,0 +1,115 @@
+# test/test_sec_authd.ritz - the recovery code and the key requests against
+# a caller with no account: authd's channel before any login.
+
+import ritzlib.fs.temp { TempDir }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.authd { Authd, AuthError, REJECT_DELAY_MS }
+import lib.serve { serve }
+import lib.throttle { MAX_FAILURES }
+import lib.wire { MAX_TEXT, Refusal, Request, decode_reply }
+
+import support.fake_host { FakeHost, as_admin, plain_account, staffed_authd }
+
+# The recovery code adduser printed for `name`.
+[[test_helper]]
+fn code_of(authd: @&Authd<FakeHost>, name: StrView, password: StrView) -> String
+    match authd.add_user(as_admin(), plain_account(name, password))
+        Ok(a) =>
+            let text = a.recovery.text()
+            string_from(text.as_view())
+        Err(_) =>
+            assert false, "the account is added"
+            string_new()
+
+[[test_helper]]
+fn refusal(r: Result<(), AuthError>) -> String
+    match r
+        Ok(_) =>
+            assert false, "expected a refusal"
+            string_new()
+        Err(e) => e.describe()
+
+# A user holding their own, valid recovery code offers it for another name.
+[[test]]
+fn test_recover_refuses_one_accounts_code_for_another() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    let mallory = code_of(@&authd, "mallory", "m-pw")
+    code_of(@&authd, "aaron", "hunter2")
+    let taken = refusal(authd.recover("aaron", mallory.as_view(), "owned"))
+    assert taken.eq("wrong name or password"), "mallory's code does not open aaron"
+    match authd.verify("aaron", "hunter2")
+        Accepted(_) => pass
+        Rejected =>
+            assert false, "aaron's password is unchanged"
+        Throttled =>
+            assert false, "one failure throttles nothing"
+    0
+
+# A well-formed code for a name nobody has: the same delay and the same
+# failure count as a real name's wrong code, so neither tells which exists.
+[[test]]
+fn test_recover_refuses_to_tell_an_unknown_name_apart() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    let code = code_of(@&authd, "aaron", "hunter2")
+    let before: i64 = authd.host().slept_ms
+    let ghost = refusal(authd.recover("ghost", code.as_view(), "new"))
+    assert ghost.eq("wrong name or password"), "the same answer"
+    assert authd.host().slept_ms == before + REJECT_DELAY_MS, "after the same delay"
+    for _ in 1..MAX_FAILURES
+        authd.recover("ghost", code.as_view(), "new")
+    let locked = refusal(authd.recover("ghost", code.as_view(), "new"))
+    assert locked.eq("too many failures; try again later"), "and throttled like a real name"
+    0
+
+# The refusal serve answers `request` with.
+[[test_helper]]
+fn served_refusal(authd: @&Authd<FakeHost>, request: Request) -> Refusal
+    let bytes: Vec<u8> = match request.encode()
+        Ok(b) => b
+        Err(_) =>
+            assert false, "the request encodes"
+            vec_new<u8>()
+    let reply: Vec<u8> = serve(authd, @bytes)
+    match decode_reply(@reply)
+        Ok(r) =>
+            match r
+                Refused(why) => why
+                _ =>
+                    assert false, "a Refused"
+                    Refusal.Unavailable
+        Err(_) =>
+            assert false, "serve's reply decodes"
+            Refusal.Unavailable
+
+# A Recover frame whose code is the longest text the wire carries, and one
+# that is no code at all: answered, never a stop.
+[[test]]
+fn test_serve_survives_a_recovery_code_of_any_shape() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    code_of(@&authd, "aaron", "hunter2")
+    var long = string_new()
+    for _ in 0..MAX_TEXT
+        long.push_str("Z")
+    let longest = served_refusal(@&authd, Request.Recover("aaron", long.as_view(), "new"))
+    assert longest == Refusal.BadRecoveryCode, "too many symbols"
+    let junk = served_refusal(@&authd, Request.Recover("aaron", "I-L-O-U ! ?", "new"))
+    assert junk == Refusal.BadRecoveryCode, "bytes outside the alphabet"
+    var frame: [5]u8 = [1, 7, 0, 9, 'a']
+    let truncated: Vec<u8> = serve(@&authd, @frame)
+    match decode_reply(@truncated)
+        Ok(r) =>
+            match r
+                Refused(why) =>
+                    assert why == Refusal.Malformed, "a truncated Recover"
+                _ =>
+                    assert false, "a Refused"
+        Err(_) =>
+            assert false, "serve's reply decodes"
+    0

@@ -12,13 +12,16 @@ import lib.wire { Refusal, Reply, Request, decode_request }
 
 # The reply to `message`, encoded.
 pub fn serve<H: Host>(authd: @&Authd<H>, message: [u8]) -> Vec<u8>
-    let reply: Reply = match decode_request(message)
+    match decode_request(message)
         Ok(request) => answer(authd, request)
-        Err(_) => Reply.Refused(Refusal.Malformed)
+        Err(_) => reply_bytes(Reply.Refused(Refusal.Malformed))
+
+# `reply`, encoded. Only Owner and Added replies carry text: the store's
+# names and display names and a printed recovery code are all shorter than
+# MAX_TEXT.
+fn reply_bytes(reply: Reply) -> Vec<u8>
     match reply.encode()
         Ok(bytes) => bytes
-        # Only an Owner reply carries text, and the store's names and
-        # display names are shorter than MAX_TEXT.
         Err(_) => refused_bytes(Refusal.Unavailable)
 
 fn refused_bytes(why: Refusal) -> Vec<u8>
@@ -26,29 +29,43 @@ fn refused_bytes(why: Refusal) -> Vec<u8>
         Ok(bytes) => bytes
         Err(_) => vec_new<u8>()
 
-fn answer<H: Host>(authd: @&Authd<H>, request: Request) -> Reply
+# The encoded reply to `request`. An Added reply is encoded in its arm,
+# while the recovery code it views is alive; the code is wiped as the arm
+# ends.
+fn answer<H: Host>(authd: @&Authd<H>, request: Request) -> Vec<u8>
     match request
         Verify(name, password) =>
-            match authd.verify(name, password)
+            let verdict: Reply = match authd.verify(name, password)
                 Accepted(id) => Reply.Accepted(id)
                 Rejected => Reply.Rejected
                 Throttled => Reply.Throttled
+            reply_bytes(verdict)
         Login(name, password) =>
             match authd.login(name, password)
-                Ok(job) => Reply.LoggedIn(job)
-                Err(e) => refusal_reply(e)
+                Ok(job) => reply_bytes(Reply.LoggedIn(job))
+                Err(e) => reply_bytes(refusal_reply(e))
         OwnerOf(job) =>
             match authd.owner_of(job)
-                Some(a) => Reply.Owner(a.id, a.name.as_view(), a.display.as_view())
-                None => Reply.NoOwner
+                Some(a) => reply_bytes(Reply.Owner(a.id, a.name.as_view(), a.display.as_view()))
+                None => reply_bytes(Reply.NoOwner)
         AddUser(admin, account) =>
             match authd.add_user(admin, account)
-                Ok(id) => Reply.Added(id)
-                Err(e) => refusal_reply(e)
+                Ok(added) =>
+                    let code = added.recovery.text()
+                    reply_bytes(Reply.Added(added.id, code.as_view()))
+                Err(e) => reply_bytes(refusal_reply(e))
         Passwd(name, old, new) =>
             match authd.change_password(name, old, new)
-                Ok(_) => Reply.Changed
-                Err(e) => refusal_reply(e)
+                Ok(_) => reply_bytes(Reply.Changed)
+                Err(e) => reply_bytes(refusal_reply(e))
+        PublicKey(name) =>
+            match authd.public_key(name)
+                Some(key) => reply_bytes(Reply.PublicKey(key))
+                None => reply_bytes(Reply.NoAccount)
+        Recover(name, code, new) =>
+            match authd.recover(name, code, new)
+                Ok(_) => reply_bytes(Reply.Changed)
+                Err(e) => reply_bytes(refusal_reply(e))
 
 # The reply that reports `e` to a client.
 fn refusal_reply(e: AuthError) -> Reply
@@ -58,9 +75,12 @@ fn refusal_reply(e: AuthError) -> Reply
         NameTaken => Reply.Refused(Refusal.NameTaken)
         EmptyPassword => Reply.Refused(Refusal.EmptyPassword)
         NotPermitted => Reply.Refused(Refusal.NotPermitted)
+        NoSession => Reply.Refused(Refusal.NotPermitted)
+        BadRecoveryCode(_) => Reply.Refused(Refusal.BadRecoveryCode)
         Rejected => Reply.Rejected
         Throttled => Reply.Throttled
         Store(_) => Reply.Refused(Refusal.Unavailable)
         Hash(_) => Reply.Refused(Refusal.Unavailable)
         Entropy(_) => Reply.Refused(Refusal.Unavailable)
         Job(_) => Reply.Refused(Refusal.Unavailable)
+        Keys(_) => Reply.Refused(Refusal.Unavailable)

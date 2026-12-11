@@ -3,11 +3,13 @@
 # `<dir>/accounts` is a version line, the next id to hand out, and one line
 # per account, its fields separated by tabs:
 #
-#     authd-accounts 1
+#     authd-accounts 2
 #     next-id 1002
-#     <name> <id> <home> <bundle> <password hash> <display name>
+#     <name> <id> <home> <bundle> <password hash> <public key> <keys sealed
+#         by the password> <keys sealed by the recovery code> <display name>
 #
-# The display name is last, so it may hold spaces. Ids are never reused: the
+# in lib/password.ritz's and lib/keys.ritz's stored forms. The display name
+# is last, so it may hold spaces. Ids are never reused: the
 # next id is stored, not derived from the accounts that are left. A save
 # writes `accounts.new`, makes it readable by its owner only and renames it
 # over `accounts`, so a crash leaves the old store or the new one, never
@@ -23,25 +25,27 @@ import ritzlib.strview { StrView }
 
 import lib.account { Account, AccountId, Bundle, FIRST_ACCOUNT_ID }
 import lib.account { check_display_name, check_name, parse_bundle }
+import lib.keys { KeyRecord, encode_public_key, parse_public_key, parse_sealed_keys }
 import lib.password { parse_password_hash }
 
 const STORE_FILE: StrView = "accounts"
 const STORE_TEMP: StrView = "accounts.new"
-const VERSION_LINE: StrView = "authd-accounts 1"
+const VERSION_LINE: StrView = "authd-accounts 2"
 const NEXT_ID_KEY: StrView = "next-id "
 const OWNER_READ_WRITE: i32 = 384        # 0600
-const FIELDS: i64 = 6
 
 # What is wrong with a line of the store.
 pub enum Corruption
     NoVersion                   # the first line is not VERSION_LINE
     NoNextId                    # the second line is not `next-id N`
-    MissingField                # fewer than six tab-separated fields
+    MissingField                # fewer than nine tab-separated fields
     BadName
     BadId                       # not a u32, below FIRST_ACCOUNT_ID, not yet handed out, or repeated
     DuplicateName
     BadBundle
     BadHash
+    BadPublicKey
+    BadSealedKeys
     BadDisplayName
 
 impl Corruption
@@ -55,6 +59,8 @@ impl Corruption
             DuplicateName => "a name used twice"
             BadBundle => "a bad login bundle"
             BadHash => "a bad password hash"
+            BadPublicKey => "a bad public key"
+            BadSealedKeys => "bad sealed keys"
             BadDisplayName => "a bad display name"
 
 # Why the store could not be read or written.
@@ -146,8 +152,13 @@ impl AccountStore
             let a: @Account = @self.accounts[i]
             let bundle = a.bundle.render()
             let hash = a.hash.encode()
+            let public = encode_public_key(@a.keys.public)
+            let by_password = a.keys.by_password.encode()
+            let by_recovery = a.keys.by_recovery.encode()
             format_into(@&out, "{a.name.as_view()}\t{a.id.value}\t{a.home.as_view()}\t")
-            format_into(@&out, "{bundle.as_view()}\t{hash.as_view()}\t{a.display.as_view()}\n")
+            format_into(@&out, "{bundle.as_view()}\t{hash.as_view()}\t{public.as_view()}\t")
+            format_into(@&out, "{by_password.as_view()}\t{by_recovery.as_view()}\t")
+            format_into(@&out, "{a.display.as_view()}\n")
         out
 
     # Write the store to its directory, replacing the saved one whole.
@@ -234,6 +245,9 @@ fn parse_account(line: StrView, line_no: i64, store: @AccountStore) -> Result<Ac
     let home: StrView = fields.next()?
     let bundle_text: StrView = fields.next()?
     let hash_text: StrView = fields.next()?
+    let public_text: StrView = fields.next()?
+    let by_password_text: StrView = fields.next()?
+    let by_recovery_text: StrView = fields.next()?
     let display: StrView = fields.rest
     match check_name(name)
         Ok(_) => pass
@@ -252,6 +266,15 @@ fn parse_account(line: StrView, line_no: i64, store: @AccountStore) -> Result<Ac
     let hash = match parse_password_hash(hash_text)
         Ok(h) => h
         Err(_) => return corrupt(line_no, Corruption.BadHash)
+    let public = match parse_public_key(public_text)
+        Ok(k) => k
+        Err(_) => return corrupt(line_no, Corruption.BadPublicKey)
+    let by_password = match parse_sealed_keys(by_password_text)
+        Ok(k) => k
+        Err(_) => return corrupt(line_no, Corruption.BadSealedKeys)
+    let by_recovery = match parse_sealed_keys(by_recovery_text)
+        Ok(k) => k
+        Err(_) => return corrupt(line_no, Corruption.BadSealedKeys)
     match check_display_name(display)
         Ok(_) => pass
         Err(_) => return corrupt(line_no, Corruption.BadDisplayName)
@@ -262,6 +285,7 @@ fn parse_account(line: StrView, line_no: i64, store: @AccountStore) -> Result<Ac
         home: string_from(home),
         bundle: bundle,
         hash: hash,
+        keys: KeyRecord { public: public, by_password: by_password, by_recovery: by_recovery },
     })
 
 # The error for line `line_no` of the store.
