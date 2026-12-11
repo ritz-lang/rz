@@ -4,11 +4,13 @@
 # A workspace is one tree over its tiled toplevels. A split divides its rect
 # among its children in proportion to their weights, giving each child at
 # least its min size where the split's length allows; a leaf is one client
-# surface. The four presets name the tree Alt+Space cycles through, and
-# `places` turns the workspace into the rect each live surface must be
-# configured to. `configure_all` delivers those rects through a
-# `SurfaceSink`, so the protocol side (which sends Configure) and a test's
-# mock are the same caller.
+# surface. The five presets name the trees Alt+Space cycles through: `tiled`
+# lays out the workspace's own `wm.splits` tree, edited pane by pane, and the
+# other four build theirs from the window order. `places` turns the
+# workspace into the rect each live surface must be configured to.
+# `configure_all` delivers those rects through a `SurfaceSink`, so the
+# protocol side (which sends Configure) and a test's mock are the same
+# caller.
 #
 # A toplevel floats instead of tiling when its size hints fix its size, or
 # when its min size does not fit the tile the tree gives it. A floating
@@ -29,6 +31,7 @@ import ritzlib.strview { StrView }
 import types.hints { SizeHints }
 import types.id { SurfaceId }
 import types.rect { Rect, Size }
+import wm.splits { Cell, SplitDir, Splits }
 
 # Screen space between two neighbouring panes.
 pub const GAP: i64 = 8
@@ -44,13 +47,9 @@ const EQUAL_WEIGHT: f32 = 1.0
 # The master pane's share beside one equal column: two thirds.
 const MASTER_WEIGHT: f32 = 2.0
 
-# The direction a split lays its children out.
-enum SplitDir
-    Columns     # left to right
-    Rows        # top to bottom
-
 # The workspace layouts Alt+Space cycles through, in chord order.
 pub enum Preset
+    Tiled       # the workspace's own split tree; a new desktop's layout
     Vsplit      # N equal columns
     Hsplit      # N equal rows
     Bento       # a master pane and a grid for the rest
@@ -60,15 +59,17 @@ impl Preset
     # The next preset in the Alt+Space cycle.
     pub fn cycled(self: Preset) -> Preset
         match self
+            Tiled => Vsplit
             Vsplit => Hsplit
             Hsplit => Bento
             Bento => Full
-            Full => Vsplit
+            Full => Tiled
 
     # The name the session shows for the preset, on the console and over
     # the tiles.
     pub fn name(self: Preset) -> StrView
         match self
+            Tiled => "tiled"
             Vsplit => "columns"
             Hsplit => "rows"
             Bento => "bento"
@@ -143,6 +144,7 @@ pub trait SurfaceSink
 pub struct Tree
     windows: Vec<Toplevel>      # insertion order, the caller's window list
     preset: Preset
+    splits: Splits              # the `tiled` preset's tree
     focus: i64                  # an index into windows
 
 impl Tree
@@ -155,11 +157,25 @@ impl Tree
         Tree.arrange(preset, span_from_vec<Toplevel>(@windows), focused)
 
     # The workspace for `preset` over `windows`, focused on index `focused`.
+    # Its `tiled` tree is equal columns in the order given.
     pub fn arrange(preset: Preset, windows: [Toplevel], focused: i64) -> Tree
+        var surfaces: Vec<SurfaceId> = vec_new<SurfaceId>()
+        for i in 0..windows.len()
+            surfaces.push(windows.get(i).surface)
+        let splits: Splits = Splits.columns(span_from_vec<SurfaceId>(@surfaces))
+        Tree.build(preset, splits, windows, focused)
+
+    # The `tiled` workspace that lays `windows` out by `splits`, focused on
+    # index `focused`. A window the tree lacks gets a column of its own
+    # beside it; a leaf with no window is skipped.
+    pub fn edited(splits: @Splits, windows: [Toplevel], focused: i64) -> Tree
+        Tree.build(Preset.Tiled, splits.clone(), windows, focused)
+
+    fn build(preset: Preset, splits: Splits, windows: [Toplevel], focused: i64) -> Tree
         var stored: Vec<Toplevel> = vec_new<Toplevel>()
         for i in 0..windows.len()
             stored.push(windows.get(i))
-        var tree: Tree = Tree { windows: stored, preset: preset, focus: 0 }
+        var tree: Tree = Tree { windows: stored, preset: preset, splits: splits, focus: 0 }
         tree.set_focus(focused)
         tree
 
@@ -210,6 +226,7 @@ impl Tree
             return out
         var arena: Arena = Arena.empty()
         let root: i64 = match self.preset
+            Preset.Tiled => arena.edited(@self.splits, @tiled)
             Preset.Vsplit => arena.uniform(SplitDir.Columns, @tiled)
             Preset.Hsplit => arena.uniform(SplitDir.Rows, @tiled)
             Preset.Bento => arena.bento(@tiled)
@@ -257,6 +274,46 @@ impl Arena
             self.branches.push(parts.get(i))
         self.nodes.push(NodeKind.Split(dir, first, parts.len()))
         self.nodes.len() - 1
+
+    # The tree `splits` gives `tiled`, with a column added for each window
+    # it lacks. `tiled` is not empty.
+    fn edited(self: @&Arena, splits: @Splits, tiled: @Vec<Toplevel>) -> i64
+        var parts: Vec<Branch> = vec_new<Branch>()
+        if splits.len() > 0
+            match self.grow(splits, tiled, 0)
+                Some(node) => parts.push(Branch { node: node, weight: EQUAL_WEIGHT })
+                None => pass
+        for i in 0..tiled.len()
+            let w: Toplevel = tiled.get(i)
+            if not splits.holds(w.surface)
+                parts.push(Branch { node: self.leaf(w), weight: EQUAL_WEIGHT })
+        if parts.len() == 1
+            return parts.get(0).node
+        self.split(SplitDir.Columns, span_from_vec<Branch>(@parts))
+
+    # The subtree of `splits` that starts at cell `at`, over the windows in
+    # `tiled`. A split keeps the children that hold a window and gives its
+    # place to its only one; None when none does.
+    fn grow(self: @&Arena, splits: @Splits, tiled: @Vec<Toplevel>, at: i64) -> Option<i64>
+        match splits.cell(at)
+            Cell.Leaf(surface) =>
+                for i in 0..tiled.len()
+                    let w: Toplevel = tiled.get(i)
+                    if w.surface.raw() == surface.raw()
+                        return Some(self.leaf(w))
+                None
+            Cell.Split(dir, count) =>
+                var parts: Vec<Branch> = vec_new<Branch>()
+                var child: i64 = at + 1
+                for _ in 0..count
+                    match self.grow(splits, tiled, child)
+                        Some(node) => parts.push(Branch { node: node, weight: EQUAL_WEIGHT })
+                        None => pass
+                    child = splits.subtree_end(child)
+                match parts.len()
+                    0 => None
+                    1 => Some(parts.get(0).node)
+                    _ => Some(self.split(dir, span_from_vec<Branch>(@parts)))
 
     # A one-weight split over every window in `order`.
     fn uniform(self: @&Arena, dir: SplitDir, order: @Vec<Toplevel>) -> i64

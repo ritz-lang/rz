@@ -3,7 +3,10 @@
 #
 # A pane is named by the SurfaceId `open` hands out; the workspace keeps the
 # pane's grid and shell beside that id. Each desktop has its own preset
-# (Alt+Space cycles it) and its own focus. Only the shown desktop is laid
+# (Alt+Space cycles it), its own focus and its own tiled tree: a new pane
+# splits the focused one (Alt+Enter beside it, Alt+Shift+Enter below it),
+# whichever preset is shown, so the tree is whole when Alt+Space comes back
+# round to `tiled`. Only the shown desktop is laid
 # out on screen: the panes of the others keep running, unseen, until their
 # desktop is shown again. A desktop whose last pane closed is empty, and
 # still a place to switch to. A pane whose size hint fixes its size, or
@@ -20,6 +23,7 @@ import types.hints { SizeHints }
 import types.id { SurfaceId }
 import types.rect { Rect }
 import wm.layout { Place, Preset, Toplevel, Tree }
+import wm.splits { SplitDir, Splits }
 
 # The most panes one desktop tiles. Eight columns of a 1600-pixel screen are
 # still a usable grid; more would not be.
@@ -44,6 +48,7 @@ struct Tiled
 struct Desk
     preset: Preset
     focus: Option<SurfaceId>
+    splits: Splits          # the `tiled` preset's tree over the desktop's panes
 
 # Every pane of the ten desktops, in the order they opened.
 pub struct Tiling
@@ -58,7 +63,7 @@ impl Tiling
     pub fn new(area: Rect) -> Tiling
         var desks: Vec<Desk> = vec_new<Desk>()
         for i in 0..DESKTOP_COUNT
-            desks.push(Desk { preset: Preset.Vsplit, focus: None })
+            desks.push(Desk { preset: Preset.Tiled, focus: None, splits: Splits.new() })
         Tiling { area: area, panes: vec_new<Tiled>(), desks: desks, active: 0, next: 1 }
 
     # Lay the panes out in `area` from now on: the display changed size.
@@ -89,21 +94,24 @@ impl Tiling
 
     # The pane that takes typed keys, or None when the shown desktop is empty.
     pub fn focused(self: @Tiling) -> Option<SurfaceId>
-        self.desks.get(self.active).focus
+        self.desks[self.active].focus
 
     # The shown desktop's layout.
     pub fn preset(self: @Tiling) -> Preset
-        self.desks.get(self.active).preset
+        self.desks[self.active].preset
 
-    # Open a pane on the shown desktop and focus it. None when the desktop
-    # already tiles MAX_DESKTOP_PANES.
-    pub fn open(self: @&Tiling) -> Option<SurfaceId>
+    # Open a pane on the shown desktop by splitting the focused one in
+    # `dir`, and focus it. None when the desktop already tiles
+    # MAX_DESKTOP_PANES.
+    pub fn open(self: @&Tiling, dir: SplitDir) -> Option<SurfaceId>
         if self.count_on(self.active) >= MAX_DESKTOP_PANES
             return None
         let surface: SurfaceId = SurfaceId.new(self.next)
         self.next += 1
         self.panes.push(Tiled { surface: surface, desktop: self.active, hints: SizeHints.none() })
-        self.set_focus(self.active, Some(surface))
+        let desk: @&Desk = @&self.desks[self.active]
+        let _added: bool = desk.splits.split(desk.focus, surface, dir)
+        desk.focus = Some(surface)
         Some(surface)
 
     # The sizes `surface`'s client can draw at, from its SetSizeHint; the
@@ -116,19 +124,22 @@ impl Tiling
                 true
             None => false
 
-    # Close `surface`'s pane. Its desktop's focus, if it was there, moves to
-    # the pane that took its place in the order, or the one before; the
-    # desktop is empty when it was the last. False when no pane has it.
+    # Close `surface`'s pane and collapse its split in the desktop's tree.
+    # Its desktop's focus, if it was there, moves to the pane that took its
+    # place in the desktop's layout order, or the one before; the desktop is
+    # empty when it was the last. False when no pane has it.
     pub fn close(self: @&Tiling, surface: SurfaceId) -> bool
         let i: i64 = match index_of(self, surface)
             Some(found) => found
             None => return false
+        let successor: Option<SurfaceId> = heir(self, surface)
         let gone: Tiled = self.panes.remove(i)
-        let desk: Desk = self.desks.get(gone.desktop)
+        let desk: @&Desk = @&self.desks[gone.desktop]
+        let _removed: bool = desk.splits.remove(surface)
         match desk.focus
             Some(f) =>
                 if f.raw() == surface.raw()
-                    self.set_focus(gone.desktop, heir(self, gone.desktop, i))
+                    desk.focus = successor
             None => pass
         true
 
@@ -142,10 +153,9 @@ impl Tiling
 
     # Switch the shown desktop to the next layout preset, and return it.
     pub fn cycle_layout(self: @&Tiling) -> Preset
-        let desk: Desk = self.desks.get(self.active)
-        let next: Preset = desk.preset.cycled()
-        self.desks.set(self.active, Desk { preset: next, focus: desk.focus })
-        next
+        let desk: @&Desk = @&self.desks[self.active]
+        desk.preset = desk.preset.cycled()
+        desk.preset
 
     # Move the focus to the shown desktop's next pane, wrapping. False when
     # the desktop has no pane to move to.
@@ -157,18 +167,24 @@ impl Tiling
     pub fn focus_previous(self: @&Tiling) -> bool
         self.focus_by(-1)
 
-    # Move the shown desktop's focused pane one place later in its order,
-    # keeping the focus on it. False when it is already last (the order does
-    # not wrap) or the desktop is empty.
+    # Move the shown desktop's focused pane one place later in its layout's
+    # order, keeping the focus on it. In `tiled` it trades places with the
+    # next pane of the tree; in a preset, with the next in the panes' order.
+    # False when it is already last (the order does not wrap) or the desktop
+    # is empty.
     pub fn move_later(self: @&Tiling) -> bool
+        if self.preset() == Preset.Tiled
+            return self.swap_in_tree(1)
         match self.focused_index()
             Some(from) => self.swap_on_desktop(from, next_on(self, from))
             None => false
 
-    # Move the shown desktop's focused pane one place earlier, keeping the
-    # focus on it; first is bento's master. False when it is already first
-    # or the desktop is empty.
+    # Move the shown desktop's focused pane one place earlier, as
+    # `move_later` does; first is bento's master. False when it is already
+    # first or the desktop is empty.
     pub fn move_earlier(self: @&Tiling) -> bool
+        if self.preset() == Preset.Tiled
+            return self.swap_in_tree(-1)
         match self.focused_index()
             Some(from) => self.swap_on_desktop(from, previous_on(self, from))
             None => false
@@ -183,19 +199,20 @@ impl Tiling
             let p: Tiled = self.panes.get(i)
             if p.desktop == self.active
                 windows.push(Toplevel.new(p.surface, p.hints))
-        let tree: Tree = Tree.arrange(
-            self.preset(), span_from_vec<Toplevel>(@windows), focus_index(self, @shown)
-        )
+        let focus: i64 = focus_index(self, @shown)
+        let preset: Preset = self.preset()
+        let tree: Tree = if preset == Preset.Tiled
+            Tree.edited(@self.desks[self.active].splits, span_from_vec<Toplevel>(@windows), focus)
+        else
+            Tree.arrange(preset, span_from_vec<Toplevel>(@windows), focus)
         tree.places(self.area)
 
     # Apply a chord the grab table took. Opening a pane only names it: the
     # caller starts its terminal.
     pub fn apply(self: @&Tiling, action: ChordAction) -> TileChange
         match action
-            ChordAction.NewTerminal =>
-                match self.open()
-                    Some(surface) => TileChange.Opened(surface)
-                    None => TileChange.Full
+            ChordAction.NewTerminal => self.open_change(SplitDir.Columns)
+            ChordAction.NewTerminalBelow => self.open_change(SplitDir.Rows)
             ChordAction.CycleLayout => TileChange.Cycled(self.cycle_layout())
             ChordAction.NextPane => focus_change(self.focus_next())
             ChordAction.PrevPane => focus_change(self.focus_previous())
@@ -206,6 +223,11 @@ impl Tiling
                 match action.desktop()
                     Some(desktop) => self.switch_change(desktop)
                     None => TileChange.Unchanged
+
+    fn open_change(self: @&Tiling, dir: SplitDir) -> TileChange
+        match self.open(dir)
+            Some(surface) => TileChange.Opened(surface)
+            None => TileChange.Full
 
     fn switch_change(self: @&Tiling, desktop: i64) -> TileChange
         if self.switch_to(desktop) then TileChange.Switched(desktop) else TileChange.Unchanged
@@ -241,9 +263,24 @@ impl Tiling
             Some(j) => self.panes.swap(from, j)
             None => false
 
+    # Trade the focused pane's place in the shown desktop's tree with the
+    # pane `delta` places along the tree's order. False at either end.
+    fn swap_in_tree(self: @&Tiling, delta: i64) -> bool
+        let focus: SurfaceId = match self.focused()
+            Some(f) => f
+            None => return false
+        let desk: @&Desk = @&self.desks[self.active]
+        let order: Vec<SurfaceId> = desk.splits.leaves()
+        let at: i64 = match position(@order, focus)
+            Some(i) => i
+            None => return false
+        let to: i64 = at + delta
+        if to < 0 or to >= order.len()
+            return false
+        desk.splits.swap(focus, order.get(to))
+
     fn set_focus(self: @&Tiling, desktop: i64, focus: Option<SurfaceId>)
-        let desk: Desk = self.desks.get(desktop)
-        self.desks.set(desktop, Desk { preset: desk.preset, focus: focus })
+        self.desks[desktop].focus = focus
 
 fn focus_change(moved: bool) -> TileChange
     if moved then TileChange.Focused else TileChange.Unchanged
@@ -293,16 +330,31 @@ fn focus_index(t: @Tiling, shown: @Vec<SurfaceId>) -> i64
             0
         None => 0
 
-# The pane on `desktop` that inherits the focus from the one removed at
-# `removed` in the order: the next one on that desktop, else the last before.
-fn heir(t: @Tiling, desktop: i64, removed: i64) -> Option<SurfaceId>
-    for i in removed..t.panes.len()
-        let p: Tiled = t.panes.get(i)
-        if p.desktop == desktop
-            return Some(p.surface)
-    var before: Option<SurfaceId> = None
-    for i in 0..removed
-        let p: Tiled = t.panes.get(i)
-        if p.desktop == desktop
-            before = Some(p.surface)
-    before
+# The pane that inherits the focus when `surface` closes: the one after it
+# in its desktop's layout order (the tree's in `tiled`, else the panes'),
+# else the one before it.
+fn heir(t: @Tiling, surface: SurfaceId) -> Option<SurfaceId>
+    let desktop: i64 = match t.desktop_holding(surface)
+        Some(d) => d
+        None => return None
+    let desk: @Desk = @t.desks[desktop]
+    let order: Vec<SurfaceId> = if desk.preset == Preset.Tiled
+        desk.splits.leaves()
+    else
+        surfaces_on(t, desktop)
+    match position(@order, surface)
+        Some(i) =>
+            if i + 1 < order.len()
+                Some(order.get(i + 1))
+            else if i > 0
+                Some(order.get(i - 1))
+            else
+                None
+        None => None
+
+# Where `surface` is in `order`.
+fn position(order: @Vec<SurfaceId>, surface: SurfaceId) -> Option<i64>
+    for i in 0..order.len()
+        if order.get(i).raw() == surface.raw()
+            return Some(i)
+    None

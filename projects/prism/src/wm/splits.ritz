@@ -1,0 +1,163 @@
+# A workspace's free-form tiling: a tree of splits over its panes that is
+# edited pane by pane rather than rebuilt from a preset.
+#
+# Opening a pane replaces the selected leaf with a two-way split of the old
+# pane and the new one; closing a pane takes its leaf out of its split, and a
+# split left with one child gives its place to that child. The `tiled`
+# preset of `wm.layout` lays the tree out; the tree outlives a trip through
+# the other presets because the workspace keeps it, not the layout.
+#
+# The tree is stored in preorder: a split's cell is followed by its
+# children's subtrees, one after another. Cells are copy values, so an edit
+# is a few inserts and removes in one Vec.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+
+import types.id { SurfaceId }
+
+# The direction a split lays its children out.
+pub enum SplitDir
+    Columns     # left to right: a vertical split, Alt+Enter
+    Rows        # top to bottom: a horizontal split, Alt+Shift+Enter
+
+# One cell of the preorder tree.
+pub enum Cell
+    Split(SplitDir, i64)    # a split, and how many child subtrees follow it
+    Leaf(SurfaceId)         # one pane
+
+# The tree of one workspace's panes. Every leaf names a different surface.
+pub struct Splits
+    cells: Vec<Cell>        # preorder; empty for a workspace with no pane
+
+impl Splits
+    # A tree with no pane.
+    pub fn new() -> Splits
+        Splits { cells: vec_new<Cell>() }
+
+    # Equal columns over `surfaces`, in their order: the tree of a workspace
+    # whose panes were never split by hand.
+    pub fn columns(surfaces: [SurfaceId]) -> Splits
+        var cells: Vec<Cell> = vec_new<Cell>()
+        if surfaces.len() > 1
+            cells.push(Cell.Split(SplitDir.Columns, surfaces.len()))
+        for i in 0..surfaces.len()
+            cells.push(Cell.Leaf(surfaces.get(i)))
+        Splits { cells: cells }
+
+    # An independent copy of the tree.
+    pub fn clone(self: @Splits) -> Splits
+        Splits { cells: self.cells.clone() }
+
+    # How many cells the tree has, splits and leaves.
+    pub fn len(self: @Splits) -> i64
+        self.cells.len()
+
+    # The cell at preorder position `index`, which must be below `len`.
+    pub fn cell(self: @Splits, index: i64) -> Cell
+        self.cells.get(index)
+
+    # The position just past the subtree that starts at cell `start`.
+    pub fn subtree_end(self: @Splits, start: i64) -> i64
+        var at: i64 = start
+        var owed: i64 = 1
+        while owed > 0 and at < self.cells.len()
+            match self.cells.get(at)
+                Cell.Split(_, count) =>
+                    owed += count
+                Cell.Leaf(_) => pass
+            owed -= 1
+            at += 1
+        at
+
+    # True when `surface` is one of the tree's panes.
+    pub fn holds(self: @Splits, surface: SurfaceId) -> bool
+        self.leaf_index(surface).is_some()
+
+    # The panes in the order the tree lays them out: left to right and top
+    # to bottom within each split, depth first.
+    pub fn leaves(self: @Splits) -> Vec<SurfaceId>
+        var out: Vec<SurfaceId> = vec_new<SurfaceId>()
+        for i in 0..self.cells.len()
+            match self.cells.get(i)
+                Cell.Leaf(surface) => out.push(surface)
+                Cell.Split(_, _) => pass
+        out
+
+    # Add `surface` by splitting `selected`'s leaf in `dir`: the old pane
+    # first, the new one after it. An empty tree becomes the one leaf; a
+    # `selected` the tree does not hold splits the whole tree instead.
+    # False, changing nothing, when the tree already holds `surface`.
+    pub fn split(
+        self: @&Splits, selected: Option<SurfaceId>, surface: SurfaceId, dir: SplitDir
+    ) -> bool
+        if self.holds(surface)
+            return false
+        if self.cells.is_empty()
+            self.cells.push(Cell.Leaf(surface))
+            return true
+        let at: Option<i64> = match selected
+            Some(s) => self.leaf_index(s)
+            None => None
+        match at
+            Some(i) =>
+                let _split: bool = self.cells.insert(i, Cell.Split(dir, 2))
+                let _leaf: bool = self.cells.insert(i + 2, Cell.Leaf(surface))
+            None =>
+                let _root: bool = self.cells.insert(0, Cell.Split(dir, 2))
+                self.cells.push(Cell.Leaf(surface))
+        true
+
+    # Take `surface`'s pane out of the tree. A split left with one child is
+    # replaced by that child. False when the tree does not hold it.
+    pub fn remove(self: @&Splits, surface: SurfaceId) -> bool
+        let at: i64 = match self.leaf_index(surface)
+            Some(i) => i
+            None => return false
+        let parent: Option<i64> = self.parent_of(at)
+        let _gone: Cell = self.cells.remove(at)
+        match parent
+            Some(p) =>
+                match self.cells.get(p)
+                    Cell.Split(dir, count) =>
+                        if count > 2
+                            self.cells.set(p, Cell.Split(dir, count - 1))
+                        else
+                            let _collapsed: Cell = self.cells.remove(p)
+                    Cell.Leaf(_) => pass
+            None => pass
+        true
+
+    # Exchange the places of two panes. False when the tree lacks either.
+    pub fn swap(self: @&Splits, a: SurfaceId, b: SurfaceId) -> bool
+        match self.leaf_index(a)
+            Some(i) =>
+                match self.leaf_index(b)
+                    Some(j) => self.cells.swap(i, j)
+                    None => false
+            None => false
+
+    # The preorder position of `surface`'s leaf.
+    fn leaf_index(self: @Splits, surface: SurfaceId) -> Option<i64>
+        for i in 0..self.cells.len()
+            match self.cells.get(i)
+                Cell.Leaf(s) =>
+                    if s.raw() == surface.raw()
+                        return Some(i)
+                Cell.Split(_, _) => pass
+        None
+
+    # The preorder position of the split whose child starts at `child`, or
+    # None for the root.
+    fn parent_of(self: @Splits, child: i64) -> Option<i64>
+        for p in 0..child
+            match self.cells.get(p)
+                Cell.Split(_, count) =>
+                    var at: i64 = p + 1
+                    for _ in 0..count
+                        if at == child
+                            return Some(p)
+                        at = self.subtree_end(at)
+                Cell.Leaf(_) => pass
+        None
