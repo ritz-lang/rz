@@ -43,6 +43,9 @@ STANDARD_REPORT = ROOT / "projects/ritz/tools/standard_report.py"
 _spec = importlib.util.spec_from_file_location("ticket_refs", ROOT / "projects/ritz/tools/ticket_refs.py")
 ticket_refs = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ticket_refs)
+_dup_spec = importlib.util.spec_from_file_location("check_duplicates", ROOT / "projects/ritz/tools/check_duplicates.py")
+check_duplicates = importlib.util.module_from_spec(_dup_spec)
+_dup_spec.loader.exec_module(check_duplicates)
 RITZ_METRICS = ROOT / "projects/larb/tools/ritz-metrics/ritz_metrics.py"
 
 BOOK = ".claude/skills/ritz/"
@@ -528,6 +531,24 @@ def untested_pub_fns(repo: Path, change: Change, files: list) -> list:
     return leads
 
 
+def duplicate_leads(repo: Path, change: Change, files: list) -> list:
+    """E4 leads: a fn of the diff that ritzlib already has, or a raw syscall or asm
+    block outside the places that may hold one. Only the lines the diff shows."""
+    leads, library = [], None
+    for f in files:
+        if not f.is_ritz or is_test_path(f.path) or is_ritzlib(f.path):
+            continue
+        text = content(repo, change.head, f.path)
+        if text is None:
+            continue
+        library = library or check_duplicates.library_sources(repo)
+        shown = {no for no, _t in f.added}
+        for no, kind, what in check_duplicates.file_findings(f.path, text, library):
+            if no in shown:
+                leads.append(("E4", f.path, no, f"{kind}: `{what}` is already in ritzlib or must go through it", ""))
+    return leads
+
+
 def process_checks(files: list) -> list:
     """B2/B3 leads from exemptions, known failures and pins."""
     out = []
@@ -579,6 +600,7 @@ def triage(repo: Path, change: Change) -> dict:
             c_added += sum(len(_C_LITERAL.findall(_strip_comment(t))) for _n, t in f.added)
             c_removed += sum(len(_C_LITERAL.findall(_strip_comment(t))) for _n, t in f.removed)
     leads += process_checks(files)
+    leads += duplicate_leads(repo, change, files)
     leads += untested_pub_fns(repo, change, files)
 
     report, measured = [], []
@@ -598,7 +620,7 @@ def triage(repo: Path, change: Change) -> dict:
     pages = set()
     signal_pages = {item: page for item, page, *_ in CODE_SIGNALS}
     signal_pages.update({"A1": "text", "A11": "types", "B5": "design", "C13": "syntax", "B1": "tests", "B2": "design",
-                         "B3": "design", "D5": "design", "E8": "design", "E9": "design"})
+                         "B3": "design", "E4": "design", "D5": "design", "E8": "design", "E9": "design"})
     signal_pages.update({item: page for item, page in REPORT_ITEMS.values()})
     for item, *_ in leads:
         if item in signal_pages:
