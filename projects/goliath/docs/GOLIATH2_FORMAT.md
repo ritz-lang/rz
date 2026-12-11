@@ -431,9 +431,24 @@ the proposal (5.7):
 | Intent | a truncate or clone in progress |
 | Usage | per-project or per-user usage, when enabled |
 
-`Inode` is kind 1 and `Extent` is kind 5. The other kinds take their
-numbers when the dataset tree first encodes them, and that change adds them
-to this table; no structure in this revision depends on them.
+`Inode` is kind 1, `Parent` kind 2, `Dirent` kind 4 and `Extent` kind 5.
+The other kinds take their numbers when the dataset tree first encodes
+them, and that change adds them to this table.
+
+A Dirent item is keyed (directory, 4, name hash) and a Parent item
+(child, 2, offset), the offset being the name hash plus the parent
+directory's inode number times `0x9E3779B97F4A7C15`, wrapping. Both values
+are a bucket: one or more entries, each `name_len u8, name, ino u64 LE,
+kind u8` (`src/bucket.ritz`), so names whose hashes collide share an item
+and are told apart by their bytes. A Dirent entry's ino and kind are the
+child's; a Parent entry's are the directory's, with kind `Directory`. A
+bucket fits one tree item; an add that would pass it is refused (`Full`).
+`readdir` lists a directory by key order, which is hash order, whole items
+at a time, and its cursor is a name hash. A directory has link count 1 and
+its parent inode in its header (the root's is zero). `rename` replaces a
+target of the same kind (a directory only when empty), refuses to move a
+directory below itself, and changes nothing when both names are the same
+inode (`src/directory.ritz`).
 
 An Inode item's key is (ino, 1, 0): its offset is zero, and a non-zero
 offset is refused (`Reserved`). Its value is a 96-byte header, integers

@@ -1,0 +1,541 @@
+# directory: the namespace over the dataset tree (docs/GOLIATH2_FORMAT.md 6)
+#
+# A directory is an inode of kind Directory. Its entries are Dirent items
+# keyed (directory, Dirent, name hash); each link to an inode also has a
+# Parent item keyed (inode, Parent, offset) naming the directory and the
+# name it is linked under. Both hold a bucket (bucket.ritz): the entries
+# whose names collide share an item.
+#
+# Every operation changes the open group only, so the next commit makes it
+# durable whole and a crash before that loses it whole. An operation checks
+# everything that can refuse it before its first change; an operation's
+# first change is the one that can still fail on a record, so a refusal
+# changes nothing.
+
+import ritzlib.endian { endian_read_u64_be }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.strview { StrView }
+import goliath.bucket {
+    Entry, bucket_entries, bucket_find, bucket_find_link, bucket_with, bucket_without, bucket_max,
+    entry_name, entry_size
+}
+import goliath.file_data {
+    Owner, Stamp, inode_create, inode_replace, inode_remove, file_stat, file_unlink
+}
+import goliath.file_records { FileError }
+import goliath.format { FormatError }
+import goliath.inode { Inode, InodeKind }
+import goliath.names { NameError, NameHash, name_check }
+import goliath.record { KIND_DIRENT, KIND_PARENT, LINK_KEY_SIZE, link_key }
+import goliath.tree { NodeStore, Item }
+import goliath.txg { Groups, Space, RootSink, TxgError }
+
+# The root directory's inode number.
+pub const ROOT_INO: u64 = 1
+
+# A directory is at most this many levels below the root.
+const DEPTH_MAX: i64 = 65536
+
+# Spreads a parent's inode number across a Parent item's offsets.
+const PARENT_SPREAD: u64 = 0x9E3779B97F4A7C15
+
+# Why a namespace operation did not complete.
+pub enum DirError
+    Name(NameError)
+    NotFound                # no entry of this name
+    Exists                  # the name is taken
+    NotEmpty                # rmdir or a replacing rename of a directory with entries
+    NotADirectory(u64)
+    IsADirectory(u64)       # unlink or link of a directory, or a file replacing one
+    Loop                    # rename of a directory into itself
+    Full                    # too many names share one hash for one item
+    TooManyLinks
+    File(FileError)
+
+# What a name in a directory is.
+pub struct Child
+    ino: u64
+    kind: InodeKind
+
+# One entry of a directory, with the hash that placed it.
+pub struct DirEntry
+    hash: u64
+    name: Vec<u8>
+    ino: u64
+    kind: InodeKind
+
+# Entries from one cursor, and the cursor to continue from: None at the end.
+pub struct DirPage
+    entries: Vec<DirEntry>
+    next: Option<u64>
+
+# One link to an inode: the directory and the name in it.
+pub struct Link
+    dir: u64
+    name: Vec<u8>
+
+fn via_file<T>(r: Result<T, FileError>) -> Result<T, DirError>
+    match r
+        Ok(v) => Ok(v)
+        Err(e) => Err(DirError.File(e))
+
+fn via_txg<T>(r: Result<T, TxgError>) -> Result<T, DirError>
+    match r
+        Ok(v) => Ok(v)
+        Err(e) => Err(DirError.File(FileError.Txg(e)))
+
+fn via_format<T>(r: Result<T, FormatError>) -> Result<T, DirError>
+    match r
+        Ok(v) => Ok(v)
+        Err(e) => Err(DirError.File(FileError.Format(e)))
+
+fn checked(name: StrView) -> Result<(), DirError>
+    match name_check(name)
+        Ok(_) => Ok(())
+        Err(e) => Err(DirError.Name(e))
+
+fn stat<D: NodeStore + RootSink, A: Space>(g: @&Groups<D, A>, ino: u64) -> Result<Inode, DirError>
+    via_file<Inode>(file_stat(g, ino))
+
+# Directory `ino`'s inode, refused unless it is a directory.
+fn directory<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+) -> Result<Inode, DirError>
+    let node: Inode = stat(g, ino)?
+    match node.kind
+        Directory => Ok(node)
+        File | Symlink => Err(DirError.NotADirectory(ino))
+
+# Record a change to inode `ino` at `at`.
+fn touch<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+    at: Stamp,
+) -> Result<(), DirError>
+    var node: Inode = stat(g, ino)?
+    node.mtime_ns = at.time_ns
+    node.ctime_ns = at.time_ns
+    node.change = at.change
+    via_file<()>(inode_replace(g, ino, @node))
+
+# --- Items ------------------------------------------------------------------
+
+# Where an item's bucket is and what it holds; empty when the item is not
+# there.
+struct Slot
+    key: [17]u8
+    bucket: Vec<u8>
+
+impl Slot
+    fn view(self: @Slot) -> [u8]
+        self.bucket[0..self.bucket.len()]
+
+fn slot_at<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    key: [17]u8,
+) -> Result<Slot, DirError>
+    let found: Option<Vec<u8>> = via_txg(g.get(@key))?
+    let bucket: Vec<u8> = match found
+        Some(v) => v
+        None => vec_zeroed<u8>(0)
+    Ok(Slot { key: key, bucket: bucket })
+
+fn dirent_slot<D: NodeStore + RootSink, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    dir: u64,
+    name: StrView,
+) -> Result<Slot, DirError>
+    slot_at(g, link_key(dir, KIND_DIRENT, h.hash(name)))
+
+# The Parent item that places the link of `child` from `dir` under `name`.
+fn parent_slot<D: NodeStore + RootSink, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    child: u64,
+    dir: u64,
+    name: StrView,
+) -> Result<Slot, DirError>
+    slot_at(g, link_key(child, KIND_PARENT, h.hash(name) +% dir *% PARENT_SPREAD))
+
+fn room(slot: @Slot, name: StrView) -> Result<(), DirError>
+    if slot.bucket.len() + entry_size(name) > bucket_max()
+        return Err(DirError.Full)
+    Ok(())
+
+# Refuse with Full, before anything changes, when adding the link of `child`
+# from `dir` under `name` would pass an item's size.
+fn check_room<D: NodeStore + RootSink, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    dir: u64,
+    name: StrView,
+    child: u64,
+) -> Result<(), DirError>
+    room(@dirent_slot(g, h, dir, name)?, name)?
+    room(@parent_slot(g, h, child, dir, name)?, name)
+
+fn slot_put<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    slot: @Slot,
+    name: StrView,
+    ino: u64,
+    kind: InodeKind,
+) -> Result<(), DirError>
+    match bucket_with(slot.view(), name, ino, kind)
+        Some(b) => via_txg(g.insert(@slot.key, b[0..b.len()]))
+        None => Err(DirError.Full)
+
+fn slot_drop<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    slot: @Slot,
+    e: @Entry,
+) -> Result<(), DirError>
+    let rest: Vec<u8> = bucket_without(slot.view(), e)
+    if rest.len() == 0
+        via_txg(g.remove(@slot.key))?
+        return Ok(())
+    via_txg(g.insert(@slot.key, rest[0..rest.len()]))
+
+# Name `child` as `name` in `dir`.
+fn add_link<D: NodeStore + RootSink, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    dir: u64,
+    name: StrView,
+    child: u64,
+    kind: InodeKind,
+) -> Result<(), DirError>
+    slot_put(g, @dirent_slot(g, h, dir, name)?, name, child, kind)?
+    slot_put(g, @parent_slot(g, h, child, dir, name)?, name, dir, InodeKind.Directory)
+
+# Remove the name `name` of `child` from `dir`.
+fn drop_link<D: NodeStore + RootSink, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    dir: u64,
+    name: StrView,
+    child: u64,
+) -> Result<(), DirError>
+    let slot: Slot = dirent_slot(g, h, dir, name)?
+    match via_format(bucket_find(slot.view(), name))?
+        Some(e) => slot_drop(g, @slot, @e)?
+        None => pass
+    let parent: Slot = parent_slot(g, h, child, dir, name)?
+    match via_format(bucket_find_link(parent.view(), name, dir))?
+        Some(e) => slot_drop(g, @parent, @e)
+        None => Ok(())
+
+# What `dir` calls `name`.
+fn entry_of<D: NodeStore + RootSink, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    dir: u64,
+    name: StrView,
+) -> Result<Option<Entry>, DirError>
+    let slot: Slot = dirent_slot(g, h, dir, name)?
+    via_format(bucket_find(slot.view(), name))
+
+fn present(found: Option<Entry>) -> Result<Entry, DirError>
+    match found
+        Some(e) => Ok(e)
+        None => Err(DirError.NotFound)
+
+fn in_item(key: [u8], object: u64, kind: u8) -> bool
+    key.len == LINK_KEY_SIZE and endian_read_u64_be(key, 0) == object and key[8] == kind
+
+# True when directory `dir` has no entries.
+fn is_empty<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    dir: u64,
+) -> Result<bool, DirError>
+    let from: [17]u8 = link_key(dir, KIND_DIRENT, 0)
+    let found: Option<Item> = via_txg(g.seek(@from))?
+    match found
+        Some(it) =>
+            let item: Item = it
+            Ok(not in_item(item.key[0..item.key.len()], dir, KIND_DIRENT))
+        None => Ok(true)
+
+# --- Operations -------------------------------------------------------------
+
+# Create the root directory, inode ROOT_INO, in an empty dataset.
+pub fn root_create<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    owner: @Owner,
+    at: Stamp,
+) -> Result<(), DirError>
+    via_file<Inode>(inode_create(g, ROOT_INO, InodeKind.Directory, 0, owner, at))?
+    Ok(())
+
+fn make<D: NodeStore + RootSink, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    dir: u64,
+    name: StrView,
+    kind: InodeKind,
+    ino: u64,
+    owner: @Owner,
+    at: Stamp,
+) -> Result<(), DirError>
+    checked(name)?
+    directory(g, dir)?
+    if entry_of(g, h, dir, name)?.is_some()
+        return Err(DirError.Exists)
+    check_room(g, h, dir, name, ino)?
+    let parent: u64 = match kind
+        Directory => dir
+        File | Symlink => 0
+    via_file<Inode>(inode_create(g, ino, kind, parent, owner, at))?
+    add_link(g, h, dir, name, ino, kind)?
+    touch(g, dir, at)
+
+# Create directory `ino` named `name` in `dir`.
+pub fn mkdir<D: NodeStore + RootSink, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    dir: u64,
+    name: StrView,
+    ino: u64,
+    owner: @Owner,
+    at: Stamp,
+) -> Result<(), DirError>
+    make(g, h, dir, name, InodeKind.Directory, ino, owner, at)
+
+# Create the empty regular file `ino` named `name` in `dir`.
+pub fn create<D: NodeStore + RootSink, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    dir: u64,
+    name: StrView,
+    ino: u64,
+    owner: @Owner,
+    at: Stamp,
+) -> Result<(), DirError>
+    make(g, h, dir, name, InodeKind.File, ino, owner, at)
+
+# The inode `dir` calls `name`.
+pub fn lookup<D: NodeStore + RootSink, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    dir: u64,
+    name: StrView,
+) -> Result<Child, DirError>
+    checked(name)?
+    directory(g, dir)?
+    let e: Entry = present(entry_of(g, h, dir, name)?)?
+    Ok(Child { ino: e.ino, kind: e.kind })
+
+# The entries of `dir` whose name hash is `from` or above, in hash order,
+# whole items at a time: at least `limit` unless the directory ends first.
+# `next` continues the listing.
+pub fn readdir<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    dir: u64,
+    from: u64,
+    limit: i64,
+) -> Result<DirPage, DirError>
+    directory(g, dir)?
+    var page: DirPage = DirPage { entries: vec_new<DirEntry>(), next: None }
+    var at: u64 = from
+    loop
+        let key: [17]u8 = link_key(dir, KIND_DIRENT, at)
+        let item: Item = match via_txg(g.seek(@key))?
+            Some(it) => it
+            None => break
+        let k: [u8] = item.key[0..item.key.len()]
+        if not in_item(k, dir, KIND_DIRENT)
+            break
+        let hash: u64 = endian_read_u64_be(k, 9)
+        if page.entries.len() > 0 and page.entries.len() >= limit
+            page.next = Some(hash)
+            break
+        let bucket: [u8] = item.value[0..item.value.len()]
+        let all: Vec<Entry> = via_format(bucket_entries(bucket))?
+        for i in 0..all.len()
+            let e: Entry = all.get(i)
+            let name: [u8] = entry_name(bucket, @e)
+            var copy: Vec<u8> = vec_zeroed<u8>(name.len)
+            for j in 0..name.len
+                copy.set(j, name[j])
+            page.entries.push(DirEntry { hash: hash, name: copy, ino: e.ino, kind: e.kind })
+        if hash == 0xFFFFFFFFFFFFFFFF
+            break
+        at = hash + 1
+    Ok(page)
+
+# Every link to inode `ino`: the directory and name of each.
+pub fn links_of<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+) -> Result<Vec<Link>, DirError>
+    var out: Vec<Link> = vec_new<Link>()
+    var at: u64 = 0
+    loop
+        let key: [17]u8 = link_key(ino, KIND_PARENT, at)
+        let item: Item = match via_txg(g.seek(@key))?
+            Some(it) => it
+            None => break
+        let k: [u8] = item.key[0..item.key.len()]
+        if not in_item(k, ino, KIND_PARENT)
+            break
+        let bucket: [u8] = item.value[0..item.value.len()]
+        let all: Vec<Entry> = via_format(bucket_entries(bucket))?
+        for i in 0..all.len()
+            let e: Entry = all.get(i)
+            let name: [u8] = entry_name(bucket, @e)
+            var copy: Vec<u8> = vec_zeroed<u8>(name.len)
+            for j in 0..name.len
+                copy.set(j, name[j])
+            out.push(Link { dir: e.ino, name: copy })
+        let offset: u64 = endian_read_u64_be(k, 9)
+        if offset == 0xFFFFFFFFFFFFFFFF
+            break
+        at = offset + 1
+    Ok(out)
+
+# Add the name `name` in `dir` for the existing non-directory inode `target`.
+pub fn link<D: NodeStore + RootSink, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    dir: u64,
+    name: StrView,
+    target: u64,
+    at: Stamp,
+) -> Result<(), DirError>
+    checked(name)?
+    directory(g, dir)?
+    var node: Inode = stat(g, target)?
+    match node.kind
+        Directory => return Err(DirError.IsADirectory(target))
+        File | Symlink => pass
+    if entry_of(g, h, dir, name)?.is_some()
+        return Err(DirError.Exists)
+    if node.links == 0xFFFFFFFF
+        return Err(DirError.TooManyLinks)
+    check_room(g, h, dir, name, target)?
+    add_link(g, h, dir, name, target, node.kind)?
+    node.links += 1
+    node.ctime_ns = at.time_ns
+    node.change = at.change
+    via_file<()>(inode_replace(g, target, @node))?
+    touch(g, dir, at)
+
+# Remove the name `name` from `dir`; the inode goes with its last link.
+pub fn unlink<D: NodeStore + RootSink, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    dir: u64,
+    name: StrView,
+    at: Stamp,
+) -> Result<(), DirError>
+    checked(name)?
+    directory(g, dir)?
+    let e: Entry = present(entry_of(g, h, dir, name)?)?
+    match e.kind
+        Directory => return Err(DirError.IsADirectory(e.ino))
+        File | Symlink => pass
+    via_file<()>(file_unlink(g, e.ino, at))?
+    drop_link(g, h, dir, name, e.ino)?
+    touch(g, dir, at)
+
+# Remove the empty directory `name` from `dir`.
+pub fn rmdir<D: NodeStore + RootSink, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    dir: u64,
+    name: StrView,
+    at: Stamp,
+) -> Result<(), DirError>
+    checked(name)?
+    directory(g, dir)?
+    let e: Entry = present(entry_of(g, h, dir, name)?)?
+    match e.kind
+        Directory => pass
+        File | Symlink => return Err(DirError.NotADirectory(e.ino))
+    if not is_empty(g, e.ino)?
+        return Err(DirError.NotEmpty)
+    via_file<()>(inode_remove(g, e.ino))?
+    drop_link(g, h, dir, name, e.ino)?
+    touch(g, dir, at)
+
+# True when `start` is `ancestor` or below it.
+fn within<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    ancestor: u64,
+    start: u64,
+) -> Result<bool, DirError>
+    var cur: u64 = start
+    for _ in 0..DEPTH_MAX
+        if cur == ancestor
+            return Ok(true)
+        if cur == 0
+            return Ok(false)
+        cur = stat(g, cur)?.parent
+    Err(DirError.Loop)
+
+# Move the entry `from_name` of `from_dir` to `to_name` in `to_dir`,
+# replacing an entry of that name: a file replaces a file, an empty
+# directory an empty directory. Renaming an inode onto another name of
+# itself changes nothing.
+pub fn rename<D: NodeStore + RootSink, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    from_dir: u64,
+    from_name: StrView,
+    to_dir: u64,
+    to_name: StrView,
+    at: Stamp,
+) -> Result<(), DirError>
+    checked(from_name)?
+    checked(to_name)?
+    directory(g, from_dir)?
+    directory(g, to_dir)?
+    let moving: Entry = present(entry_of(g, h, from_dir, from_name)?)?
+    let victim: Option<Entry> = entry_of(g, h, to_dir, to_name)?
+    match victim
+        Some(v) =>
+            if v.ino == moving.ino
+                return Ok(())
+            match moving.kind
+                Directory =>
+                    match v.kind
+                        Directory =>
+                            if not is_empty(g, v.ino)?
+                                return Err(DirError.NotEmpty)
+                        File | Symlink => return Err(DirError.NotADirectory(v.ino))
+                File | Symlink =>
+                    match v.kind
+                        Directory => return Err(DirError.IsADirectory(v.ino))
+                        File | Symlink => pass
+        None => pass
+    match moving.kind
+        Directory =>
+            if from_dir != to_dir and within(g, moving.ino, to_dir)?
+                return Err(DirError.Loop)
+        File | Symlink => pass
+    check_room(g, h, to_dir, to_name, moving.ino)?
+    match victim
+        Some(v) =>
+            match v.kind
+                Directory => via_file<()>(inode_remove(g, v.ino))?
+                File | Symlink => via_file<()>(file_unlink(g, v.ino, at))?
+            drop_link(g, h, to_dir, to_name, v.ino)?
+        None => pass
+    drop_link(g, h, from_dir, from_name, moving.ino)?
+    add_link(g, h, to_dir, to_name, moving.ino, moving.kind)?
+    var node: Inode = stat(g, moving.ino)?
+    node.ctime_ns = at.time_ns
+    node.change = at.change
+    match moving.kind
+        Directory => node.parent = to_dir
+        File | Symlink => pass
+    via_file<()>(inode_replace(g, moving.ino, @node))?
+    touch(g, from_dir, at)?
+    if to_dir != from_dir
+        touch(g, to_dir, at)?
+    Ok(())
