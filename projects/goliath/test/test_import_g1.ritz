@@ -1,0 +1,261 @@
+# A Goliath 1 namespace imported into a Goliath 2 volume: every name, size,
+# mode, time and byte comes across, and the pool checks clean afterwards.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_with_cap, string_from }
+import goliath.dir_entry { NsEntry, ENTRY_DIRECTORY, dir_entry_name }
+import goliath.namespace { namespace_root, namespace_dir_entry }
+import goliath.blob_id { BlobId, blob_id_to_hex }
+import goliath.hosted { memory_store_new }
+import goliath.blob_store { MemoryBlobStore }
+import goliath.namespace {
+    Namespace, namespace_new, namespace_write_mode, namespace_mkdir_mode, namespace_symlink
+}
+import goliath.error { ErrorCode }
+import goliath.inode { InodeKind }
+import goliath.import_g1 { ImportError, import_namespace, load_namespace, replace_from_namespace }
+import goliath.pool_mount { PoolDevices, PoolSpace }
+import goliath.volume { Volume }
+import test.support.file_volume { bytes_of, same }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { formatted_set, opened, checks_clean }
+
+type Vol = Volume<PoolDevices<SimLabels>, PoolSpace>
+
+const INLINE_LEN: i64 = 100
+const RECORD_LEN: i64 = 300000
+const MTIME: u64 = 5000000000
+
+[[test_helper]]
+fn ok(code: ErrorCode, note: StrView)
+    if code != ErrorCode.Ok
+        eprintln("import: {note}")
+    assert code == ErrorCode.Ok, "the Goliath 1 namespace builds"
+
+[[test_helper]]
+fn put(ns: *Namespace, path: StrView, data: @Vec<u8>, mode: u32, modified: u64)
+    let bytes: Span<u8> = span_from_vec<u8>(data)
+    ok(namespace_write_mode(ns, path, @bytes, mode, modified), path)
+
+[[test_helper]]
+fn g1_tree(store: *MemoryBlobStore) -> Namespace
+    var ns: Namespace = namespace_new(store)
+    ok(namespace_mkdir_mode(@ns, "/etc", 0x1ED), "etc")
+    ok(namespace_mkdir_mode(@ns, "/etc/deep", 0x1C0), "deep")
+    ok(namespace_mkdir_mode(@ns, "/data", 0x1ED), "data")
+    put(@ns, "/etc/small", @bytes_of(INLINE_LEN, 1), 0x1A4, MTIME)
+    put(@ns, "/etc/deep/secret", @bytes_of(2000, 2), 0x180, MTIME + 1)
+    put(@ns, "/data/big", @bytes_of(RECORD_LEN, 3), 0x1B4, MTIME + 2)
+    put(@ns, "/data/empty", @bytes_of(0, 0), 0x1A4, MTIME + 3)
+    put(@ns, "/top", @bytes_of(4000, 4), 0x1ED, MTIME + 4)
+    ok(namespace_symlink(@ns, "/etc/link", "deep/secret", MTIME + 5), "link")
+    ns
+
+[[test_helper]]
+fn imported_volume(ns: *Namespace) -> Vol
+    var v: Vol = match Volume.open(opened(formatted_set(1)), 1)
+        Ok(vol) => vol
+        Err(_) =>
+            assert false, "the volume opens"
+            unreachable("the assert stops the test")
+    match import_namespace(ns, @&v)
+        Ok(done) =>
+            assert done.files == 5, "files"
+            assert done.dirs == 3, "directories"
+            assert done.links == 1, "links"
+            assert done.bytes == (INLINE_LEN + 2000 + RECORD_LEN + 4000) as u64, "bytes"
+        Err(_) =>
+            assert false, "the import runs"
+    v
+
+[[test_helper]]
+fn has_file(v: @&Vol, path: StrView, want: @Vec<u8>, mode: u32, mtime: u64)
+    match v.read(path)
+        Ok(got) => same(@got, want)
+        Err(_) =>
+            assert false, "the file reads"
+    match v.stat(path)
+        Ok(st) =>
+            assert st.kind == InodeKind.File, "a file"
+            assert st.size == want.len() as u64, "size"
+            assert st.mode == mode, "mode"
+            assert st.mtime_ns == mtime as i64, "mtime"
+        Err(_) =>
+            assert false, "stat"
+
+[[test]]
+fn test_import_g1_keeps_names_sizes_modes_times_and_contents() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = g1_tree(@store)
+    var v: Vol = imported_volume(@ns)
+    has_file(@&v, "/etc/small", @bytes_of(INLINE_LEN, 1), 0x1A4, MTIME)
+    has_file(@&v, "/etc/deep/secret", @bytes_of(2000, 2), 0x180, MTIME + 1)
+    has_file(@&v, "/data/big", @bytes_of(RECORD_LEN, 3), 0x1B4, MTIME + 2)
+    has_file(@&v, "/data/empty", @bytes_of(0, 0), 0x1A4, MTIME + 3)
+    has_file(@&v, "/top", @bytes_of(4000, 4), 0x1ED, MTIME + 4)
+    match v.stat("/etc/deep")
+        Ok(st) =>
+            assert st.kind == InodeKind.Directory, "a directory"
+            assert st.mode == 0x1C0, "its mode"
+        Err(_) =>
+            assert false, "stat deep"
+    match v.read_link("/etc/link")
+        Ok(t) =>
+            assert t.len() == 11, "the target's length"
+            assert t[0] == 'd', "the target's first byte"
+        Err(_) =>
+            assert false, "readlink"
+    match v.entries("/etc")
+        Ok(list) =>
+            assert list.len() == 3, "small, deep and link"
+        Err(_) =>
+            assert false, "list"
+    0
+
+[[test]]
+fn test_import_g1_directories_keep_their_own_times() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = g1_tree(@store)
+    var v: Vol = imported_volume(@ns)
+    match v.stat("/etc/deep")
+        Ok(st) =>
+            assert st.mtime_ns == 0, "the time Goliath 1 kept for it"
+        Err(_) =>
+            assert false, "stat"
+    0
+
+[[test]]
+fn test_import_g1_survives_a_commit_and_checks_clean() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = g1_tree(@store)
+    var v: Vol = imported_volume(@ns)
+    checks_clean(v.groups().device().all())
+    0
+
+[[test]]
+fn test_import_g1_refuses_a_volume_that_holds_entries() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = g1_tree(@store)
+    var v: Vol = imported_volume(@ns)
+    match import_namespace(@ns, @&v)
+        Ok(_) =>
+            assert false, "a second import is refused"
+        Err(why) =>
+            match why
+                ImportError.NotEmpty => pass
+                _ =>
+                    assert false, "NotEmpty"
+    0
+
+# One line a path and what Goliath 1 keeps of it: its kind, size, mode and
+# time, and the id of its content.
+fn describe(entry: @NsEntry, path: StrView) -> String
+    var line: String = string_from(path)
+    let kind: u8 = entry.kind
+    let size: u64 = entry.metadata.size
+    let mode: u32 = entry.metadata.mode
+    let mtime: u64 = entry.metadata.modified
+    format_into(@&line, " kind={kind} size={size} mode={mode} mtime={mtime} id=")
+    if entry.kind == ENTRY_DIRECTORY
+        return line
+    var hex: [65]u8 = [0; 65]
+    blob_id_to_hex(@entry.blob_id, @hex[0])
+    for i in 0..64
+        line.push(hex[i])
+    line
+
+[[test_helper]]
+fn tree_lines(ns: *Namespace, dir: BlobId, path: @&String, out: @&Vec<String>)
+    var i: i32 = 0
+    loop
+        var entry: NsEntry = match namespace_dir_entry(ns, @dir, i)
+            Some(e) => e
+            None => break
+        i += 1
+        let base: i64 = path.len()
+        path.push('/')
+        path.push_str(dir_entry_name(@entry))
+        out.push(describe(@entry, path.as_view()))
+        if entry.kind == ENTRY_DIRECTORY
+            tree_lines(ns, entry.blob_id, path, out)
+        path.remove_range(base, path.len())
+
+[[test_helper]]
+fn lines_of(ns: *Namespace) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    var path: String = string_with_cap(64)
+    tree_lines(ns, namespace_root(ns), @&path, @&out)
+    out
+
+[[test_helper]]
+fn report(why: ImportError)
+    match why
+        ImportError.Namespace(_) =>
+            let what: StrView = "the namespace refused an entry"
+            eprintln("load: {what}")
+        ImportError.Volume(_) =>
+            let what: StrView = "the volume refused an entry"
+            eprintln("load: {what}")
+        _ =>
+            let what: StrView = "another refusal"
+            eprintln("load: {what}")
+
+[[test]]
+fn test_load_namespace_gives_back_the_tree_that_import_took() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var original: Namespace = g1_tree(@store)
+    var v: Vol = imported_volume(@original)
+    var store2: MemoryBlobStore = memory_store_new()
+    var loaded: Namespace = namespace_new(@store2)
+    match load_namespace(@&v, @loaded)
+        Ok(done) =>
+            assert done.files == 5, "files"
+            assert done.dirs == 3, "directories"
+            assert done.links == 1, "links"
+        Err(why) =>
+            report(why)
+            assert false, "the load runs"
+    let want: Vec<String> = lines_of(@original)
+    let got: Vec<String> = lines_of(@loaded)
+    assert want.len() == 9, "the tree has nine entries"
+    assert got.len() == want.len(), "as many entries"
+    for i in 0..want.len()
+        var found: bool = false
+        for j in 0..got.len()
+            if got[j].eq_string(@want[i])
+                found = true
+        if not found
+            eprintln("tree: missing {want[i].as_view()}")
+        assert found, "the entry"
+    0
+
+[[test]]
+fn test_replace_from_namespace_leaves_only_the_namespace() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var first: Namespace = g1_tree(@store)
+    var v: Vol = imported_volume(@first)
+    var store2: MemoryBlobStore = memory_store_new()
+    var second: Namespace = namespace_new(@store2)
+    ok(namespace_mkdir_mode(@second, "/etc", 0x1ED), "etc")
+    put(@second, "/etc/small", @bytes_of(7, 9), 0x1A4, MTIME)
+    put(@second, "/new", @bytes_of(3000, 5), 0x1A4, MTIME + 1)
+    match replace_from_namespace(@second, @&v)
+        Ok(done) =>
+            assert done.files == 2, "two files"
+        Err(_) =>
+            assert false, "the replace runs"
+    var store3: MemoryBlobStore = memory_store_new()
+    var loaded: Namespace = namespace_new(@store3)
+    assert load_namespace(@&v, @loaded).is_ok(), "the volume loads"
+    let want: Vec<String> = lines_of(@second)
+    let got: Vec<String> = lines_of(@loaded)
+    assert got.len() == want.len(), "nothing of the old tree is left"
+    for i in 0..want.len()
+        var found: bool = false
+        for j in 0..got.len()
+            if got[j].eq_string(@want[i])
+                found = true
+        assert found, "the entry"
+    0

@@ -140,6 +140,19 @@ expect g2_format     0       ''                 -- "$G2" format "$TMP/pool.img" 
 expect g2_check      0       ''                 -- "$G2" check "$TMP/pool.img"
 expect g2_dump       0       '^  node 147 level 0' -- "$G2" dump "$TMP/pool.img" --tree
 expect g2_no_image   nonzero 'image file'       -- "$G2" check "$TMP/no-such.img"
+# ls, cat, export-g1 and import on an empty pool: it lists nothing, has no
+# file to cat, exports as an empty Goliath 1 image, and imports that into
+# another new pool (which then checks clean).
+expect g2_ls_empty   0       '^$'               -- "$G2" ls "$TMP/pool.img"
+expect g2_cat_none   nonzero 'not found|NotFound|directory tree' -- "$G2" cat "$TMP/pool.img" /nothing
+expect g2_export_g1  0       'exported 0 files' -- "$G2" export-g1 "$TMP/pool.img" "$TMP/g1.img" --size 1M
+expect g2_new_pool   0       ''                 -- "$G2" format "$TMP/pool2.img" --size 20M
+expect g2_import     0       'imported 0 files' -- "$G2" import "$TMP/g1.img" "$TMP/pool2.img"
+expect g2_import_chk 0       ''                 -- "$G2" check "$TMP/pool2.img"
+expect g2_import_bad nonzero 'image file'       -- "$G2" import "$TMP/no-such.g1" "$TMP/pool2.img"
+expect g2_import_use nonzero 'import takes'     -- "$G2" import "$TMP/g1.img"
+expect g2_cat_use    nonzero 'cat takes'        -- "$G2" cat "$TMP/pool.img"
+expect g2_export_use nonzero 'export-g1 takes'  -- "$G2" export-g1 "$TMP/pool.img" "$TMP/g1.img"
 # One flipped byte in the root node (block 147, the body length): exit 1.
 printf '\x01' | dd of="$TMP/pool.img" bs=1 seek=$((147 * 4096 + 8)) conv=notrunc status=none
 "$G2" check "$TMP/pool.img" > "$TMP/g2.out" 2>&1; rc=$?
@@ -162,13 +175,13 @@ else
 fi
 
 # Freestanding core (AGAST #1881): the kernel builds goliath, so only the
-# hosted glue (hosted.ritz: the default allocator; file_store.ritz and
-# image_device.ritz: a host file; pool_image.ritz: the pool tools over
+# hosted glue (hosted.ritz: the default allocator; file_store.ritz,
+# image_device.ritz and g1_disk.ritz: a host file; pool_image.ritz: the pool tools over
 # images; main.ritz and goliath2_main.ritz: the CLIs) may use the hosted
 # ritzlib. The rest takes its
 # memory from an Allocator (ritzlib.memory's type, imported alone) and its disk
 # from a BlockDevice.
-HOSTED_OK="main.ritz hosted.ritz file_store.ritz image_device.ritz pool_image.ritz goliath2_main.ritz"
+HOSTED_OK="main.ritz hosted.ritz file_store.ritz image_device.ritz g1_disk.ritz pool_image.ritz goliath2_main.ritz"
 core=0
 declare -A seen=() via=()
 # closure_walk MODULE IMPORTER marks MODULE and everything it imports as

@@ -32,8 +32,8 @@
 # /var/BIN and syncs /var. kfs saves /var to
 # virtio-blk device 1, a blank raw disk here (device 0 is an empty
 # placeholder: the initramfs comes from the ESP). After power-off
-# tools/selfbuild_copyout.py takes the file out of the disk's goliath image
-# with the host goliath CLI and refuses a copy whose size or sha256 is not
+# tools/selfbuild_copyout.py takes the file out of the disk's Goliath 2 pool
+# with the host goliath2 tool and refuses a copy whose size or sha256 is not
 # the guest's. COM1 carries the log only: 12 MB over a 16550 cost one VM
 # exit per byte, 414 s of a 739 s boot.
 #
@@ -124,10 +124,10 @@ for name in rz ritz1_bootstrap rllvm rld; do
 done
 [ -f "$INITRAMFS_TEST/selfbuild_check.elf" ] \
     || { echo "FAIL: not in the packaged image: /test/selfbuild_check"; exit 1; }
-# The host CLI that reads the data disk's goliath image, built with the OS
+# The host tool that reads the data disk's Goliath 2 pool, built with the OS
 # by build_os.sh.
-GOLIATH="$PROJECTS_DIR/goliath/build/debug/goliath"
-[ -x "$GOLIATH" ] || setup_error "goliath CLI not built: $GOLIATH (indium/tools/build_os.sh builds it)"
+GOLIATH2="$PROJECTS_DIR/goliath/build/debug/goliath2"
+[ -x "$GOLIATH2" ] || setup_error "goliath2 not built: $GOLIATH2 (indium/tools/build_os.sh builds it)"
 SHIM="$PROJECTS_DIR/ritz/runtime/ritz_start.harland.x86_64.o"
 LINK_SCRIPT="$PROJECTS_DIR/ritz/runtime/harland/linker_pie.ld"
 [ -f "$SHIM" ] || setup_error "runtime shim not built: $SHIM (build the ritz1_bootstrap Harland ELF first)"
@@ -251,7 +251,7 @@ grep -aqF "[init] run /test/selfbuild_check exited 0" "$LOG" \
     || { echo "FAIL: init's run mode did not report selfbuild_check's exit 0"; rc=1; }
 GUEST_ELF="$WORK/$BIN"
 python3 "$SCRIPT_DIR/selfbuild_copyout.py" "$LOG" "$WORK/data.img" "$GUEST_ELF" \
-    --goliath "$GOLIATH" --name "$BIN" || rc=1
+    --goliath2 "$GOLIATH2" --name "$BIN" || rc=1
 if [ "$rc" -eq 0 ] && [ "$(head -c 4 "$GUEST_ELF" | od -An -tx1 | tr -d ' ')" != "7f454c46" ]; then
     echo "FAIL: the copied $BIN is not an ELF"
     rc=1

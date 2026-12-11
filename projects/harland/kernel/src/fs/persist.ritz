@@ -4,6 +4,14 @@
 # subtree's namespace (kfs's g_kfs_pns), and this module is everything that
 # changes it or writes it to the storage device:
 #
+#   * the volume: every change to the subtree's RAM namespace is made to the
+#     Goliath 2 volume on the storage device too (fs/g2.ritz), in the
+#     volume's open group; a save is that group's commit. A change the volume
+#     refuses after the namespace took it leaves the two apart: the subtree is
+#     then `diverged`: it serves from RAM, mirrors nothing, and the next save
+#     opens the pool again at its last committed state and rewrites it from
+#     the namespace, so the disk holds that state or the new one, never a
+#     mixture.
 #   * the save gate: one caller at a time changes the subtree or saves it.
 #     A storage driver that parks its caller mid-request lets another
 #     process run, and that one must not write the slot being written or
@@ -14,9 +22,10 @@
 #     it: a burst of commits costs one save per window.
 #   * removes (unlink, rmdir): a plain commit of the entry's absence.
 #   * durable commits, an O_SYNC fd's last close: prepare (fork the tree and
-#     commit the file into the fork), persist (save the fork), publish
-#     (adopt the fork). A failure before the publish drops the fork: the
-#     file is old in RAM and on disk. After it, new in both.
+#     commit the file into the fork), persist (write the file to the volume
+#     and commit it), publish (adopt the fork). A failure before the publish
+#     drops the fork: the file is old in RAM and on disk. After it, new in
+#     both.
 #
 # What an open decides (when O_CREAT creates, the mode a deferred create
 # gives) is fs/open_plan.ritz.
@@ -31,9 +40,13 @@ import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno }
 import fs.open_plan { WriteMode }
-import goliath.namespace { Namespace, NsStat, namespace_exists, namespace_stat, namespace_read, namespace_write_at, namespace_write_mode, namespace_mkdir, namespace_mkdir_mode, namespace_delete, namespace_fork, namespace_adopt, namespace_drop, namespace_link, namespace_copy_entry, namespace_symlink }
-import goliath.block_store { BlockDevice, SaveReport, block_store_save }
+import goliath.namespace { Namespace, NsStat, namespace_readlink, namespace_exists, namespace_stat, namespace_read, namespace_write_at, namespace_write_mode, namespace_mkdir, namespace_mkdir_mode, namespace_delete, namespace_fork, namespace_adopt, namespace_drop, namespace_link, namespace_copy_entry, namespace_symlink }
 import goliath.error { ErrorCode }
+import goliath.volume { VolumeError }
+import fs.g2 { KernelVolume, g2_open, g2_bytes_written }
+import goliath.block_store { BlockDevice }
+import goliath.import_g1 { replace_from_namespace }
+import goliath.txg { Committed }
 
 # The ErrorCode as a Result (kfs's runtime-tree writes use it too)
 pub fn persist_checked(code: ErrorCode) -> Result<(), Errno>
@@ -104,7 +117,9 @@ pub struct SaveStats
 
 pub struct Persist
     ns: *Namespace              # the persistent subtree: its root is /var
-    dev: Option<*BlockDevice>   # the storage device, if there is one
+    vol: *KernelVolume          # its volume on the storage device; null without one
+    dev: *BlockDevice           # the device the volume is on, to open it again
+    diverged: bool              # the volume refused a change the namespace took
     gate: SaveGate
     pending: bool               # a commit is published but not yet saved
     saved_at: Option<u64>       # when the last save ended, Ok or not
@@ -116,11 +131,13 @@ pub struct Persist
     fault_persist: bool
     fault_sync: bool
 
-pub fn persist_new(ns: *Namespace, dev: Option<*BlockDevice>, gate: SaveGate,
+pub fn persist_new(ns: *Namespace, vol: *KernelVolume, dev: *BlockDevice, gate: SaveGate,
                    clock: fn() -> u64) -> Persist
     Persist {
         ns: ns,
+        vol: vol,
         dev: dev,
+        diverged: false,
         gate: gate,
         pending: false,
         saved_at: None,
@@ -147,33 +164,145 @@ fn write_file(ns: *Namespace, c: @FileCommit) -> Result<(), Errno>
         Keep => persist_checked(namespace_write_at(ns, c.path, @c.data, c.mtime))
         Set(mode) => persist_checked(namespace_write_mode(ns, c.path, @c.data, mode, c.mtime))
 
-# Save `ns` (the live tree or a fork of it), under the gate.
-fn save_held(p: *Persist, ns: *Namespace) -> Result<(), Errno>
-    match (*p).dev
-        Some(dev) =>
-            if (*p).fault_sync
-                return Err(Errno.Io)
-            let clock: fn() -> u64 = p.clock
-            let began: u64 = clock()
-            let saved: Result<SaveReport, ErrorCode> = block_store_save(dev, ns)
-            let ended: u64 = clock()
-            p.saved_at = Some(ended)
-            let report: SaveReport = match saved
-                Ok(r) => r
-                Err(code) => return persist_checked(code)
-            p.stats = SaveStats {
-                saves: p.stats.saves + 1,
-                last_ns: elapsed(ended, began),
-                last_bytes: report.bytes
-            }
+# Commit the volume's open group, under the gate.
+fn save_held(p: *Persist) -> Result<(), Errno>
+    let vol: *KernelVolume = (*p).vol
+    if vol == 0 as *KernelVolume
+        return Err(Errno.NoDev)
+    if (*p).fault_sync
+        return Err(Errno.Io)
+    recover(p)?
+    let clock: fn() -> u64 = p.clock
+    let began: u64 = clock()
+    let before: u64 = g2_bytes_written()
+    let saved: Result<Committed, VolumeError> = (*vol).v.commit()
+    let ended: u64 = clock()
+    p.saved_at = Some(ended)
+    match saved
+        Ok(_) => pass
+        Err(why) =>
+            p.diverged = true
+            return Err(volume_errno(why))
+    p.stats = SaveStats {
+        saves: p.stats.saves + 1,
+        last_ns: elapsed(ended, began),
+        last_bytes: g2_bytes_written() - before
+    }
+    Ok(())
+
+# Bring a diverged subtree's volume back in step with the namespace: the pool
+# opened again at its last committed state, then made to hold exactly the
+# namespace and committed. Err leaves the subtree diverged for the next try.
+fn recover(p: *Persist) -> Result<(), Errno>
+    if not (*p).diverged
+        return Ok(())
+    let vol: *KernelVolume = (*p).vol
+    match g2_open((*p).dev, stamp(p))
+        Ok(fresh) => *vol = fresh
+        Err(_) => return Err(Errno.Io)
+    match replace_from_namespace((*p).ns, @&(*vol).v)
+        Ok(_) =>
+            (*p).diverged = false
             Ok(())
-        None => Err(Errno.NoDev)
+        Err(_) => Err(Errno.Io)
+
+# The Errno a refused volume operation reports.
+fn volume_errno(why: VolumeError) -> Errno
+    match why
+        VolumeError.NoSpace => Errno.NoSpc
+        VolumeError.TooLarge => Errno.NoSpc
+        _ => Errno.Io
+
+# What a change did to the volume, as the caller's result. A refusal leaves
+# the subtree diverged.
+fn mirrored(p: *Persist, r: Result<(), VolumeError>) -> Result<(), Errno>
+    match r
+        Ok(_) => Ok(())
+        Err(why) =>
+            p.diverged = true
+            Err(volume_errno(why))
+
+# The volume a change is mirrored to: null without a storage device, or once
+# the subtree has diverged.
+fn volume_of(p: *Persist) -> *KernelVolume
+    if (*p).diverged
+        return 0 as *KernelVolume
+    (*p).vol
+
+# The time a volume change is stamped with, in ns.
+fn stamp(p: *Persist) -> i64
+    let clock: fn() -> u64 = p.clock
+    clock() as i64
+
+fn mirror_file(p: *Persist, c: @FileCommit) -> Result<(), Errno>
+    let vol: *KernelVolume = volume_of(p)
+    if vol == 0 as *KernelVolume
+        return Ok(())
+    let mode: Option<u32> = match c.mode
+        Keep => None
+        Set(m) => Some(m)
+    mirrored(p, (*vol).v.write(c.path, c.data[0..c.data.len], mode, false, c.mtime as i64))
+
+fn mirror_mkdir(p: *Persist, path: StrView, mode: u32) -> Result<(), Errno>
+    let vol: *KernelVolume = volume_of(p)
+    if vol == 0 as *KernelVolume
+        return Ok(())
+    match (*vol).v.make_dir(path, mode, stamp(p))
+        Ok(_) => Ok(())
+        Err(why) =>
+            match why
+                VolumeError.Exists => Ok(())
+                _ => mirrored(p, Err(why))
+
+fn mirror_remove(p: *Persist, path: StrView, kind: RemoveKind) -> Result<(), Errno>
+    let vol: *KernelVolume = volume_of(p)
+    if vol == 0 as *KernelVolume
+        return Ok(())
+    match kind
+        RemoveKind.File => mirrored(p, (*vol).v.remove(path, stamp(p)))
+        RemoveKind.Dir => mirrored(p, (*vol).v.remove_dir(path, stamp(p)))
+
+fn mirror_rename(p: *Persist, from: StrView, to: StrView) -> Result<(), Errno>
+    let vol: *KernelVolume = volume_of(p)
+    if vol == 0 as *KernelVolume
+        return Ok(())
+    mirrored(p, (*vol).v.move_to(from, to, stamp(p)))
+
+# `to`, which the namespace has just made a second name of a file or link, as
+# a copy in the volume: a name in the namespace owns its own bytes, so a later
+# write to one must not reach the other.
+fn mirror_link(p: *Persist, to: StrView) -> Result<(), Errno>
+    let vol: *KernelVolume = volume_of(p)
+    if vol == 0 as *KernelVolume
+        return Ok(())
+    let st: NsStat = match namespace_stat((*p).ns, to)
+        Ok(found) => found
+        Err(_) => return mirrored(p, Err(VolumeError.Io))
+    if st.is_link
+        let target: StrView = match namespace_readlink((*p).ns, to)
+            Ok(t) => t
+            Err(_) => return mirrored(p, Err(VolumeError.Io))
+        return mirrored(p, (*vol).v.make_symlink(to, target, st.modified as i64))
+    let data: Span<u8> = namespace_read((*p).ns, to)
+    mirrored(p, (*vol).v.write(to, data[0..data.len], Some(st.mode), true, st.modified as i64))
+
+fn mirror_symlink(p: *Persist, path: StrView, target: StrView, modified: u64) -> Result<(), Errno>
+    let vol: *KernelVolume = volume_of(p)
+    if vol == 0 as *KernelVolume
+        return Ok(())
+    mirrored(p, (*vol).v.make_symlink(path, target, modified as i64))
+
+fn mirror_modified(p: *Persist, path: StrView, modified: u64) -> Result<(), Errno>
+    let vol: *KernelVolume = volume_of(p)
+    if vol == 0 as *KernelVolume
+        return Ok(())
+    mirrored(p, (*vol).v.set_mtime(path, modified as i64))
 
 # Save the subtree. A failed save leaves `pending` as it was: every later
 # save writes what this one didn't.
 pub fn persist_save(p: *Persist) -> Result<(), Errno>
     gate_enter(@(*p).gate)?
-    let r = save_held(p, (*p).ns)
+    let r = save_held(p)
     if r.is_ok()
         (*p).pending = false
     gate_leave(@(*p).gate)
@@ -210,7 +339,7 @@ impl Persist
         var r: Result<(), Errno> = Ok(())
         # A save the gate's holder made may have paid what was owed
         if self.save_due(window_ns)
-            r = save_held(self, self.ns)
+            r = save_held(self)
             if r.is_ok()
                 self.pending = false
         gate_leave(@self.gate)
@@ -225,7 +354,7 @@ pub fn persist_flush_pending(p: *Persist) -> Result<(), Errno>
     gate_enter(@(*p).gate)?
     var r: Result<(), Errno> = Ok(())
     if (*p).pending
-        r = save_held(p, (*p).ns)
+        r = save_held(p)
         if r.is_ok()
             (*p).pending = false
     gate_leave(@(*p).gate)
@@ -237,6 +366,8 @@ pub fn persist_commit(p: *Persist, c: @FileCommit) -> Result<(), Errno>
     var r: Result<(), Errno> = Err(Errno.Io)
     if not (*p).fault_persist
         r = write_file((*p).ns, c)
+        if r.is_ok()
+            r = mirror_file(p, c)
     if r.is_ok()
         (*p).pending = true
     gate_leave(@(*p).gate)
@@ -251,6 +382,8 @@ pub fn persist_mkdir(p: *Persist, path: StrView) -> Result<(), Errno>
         r = Ok(())
         if code != ErrorCode.AlreadyExists
             r = persist_checked(code)
+            if r.is_ok()
+                r = mirror_mkdir(p, path, MKDIR_MODE)
         if r.is_ok()
             (*p).pending = true
     gate_leave(@(*p).gate)
@@ -266,6 +399,8 @@ pub fn persist_mkdir_mode(p: *Persist, path: StrView, mode: u32) -> Result<(), E
         r = Ok(())
         if code != ErrorCode.AlreadyExists
             r = persist_checked(code)
+            if r.is_ok()
+                r = mirror_mkdir(p, path, mode)
         if r.is_ok()
             (*p).pending = true
     gate_leave(@(*p).gate)
@@ -319,6 +454,8 @@ pub fn persist_rename(p: *Persist, from: StrView, to: StrView) -> Result<(), Err
     var r: Result<(), Errno> = Err(Errno.Io)
     if not (*p).fault_persist
         r = rename_entry((*p).ns, from, to)
+        if r.is_ok() and not from.eq(to)
+            r = mirror_rename(p, from, to)
     if r.is_ok()
         (*p).pending = true
     gate_leave(@(*p).gate)
@@ -339,6 +476,8 @@ pub fn persist_link(p: *Persist, from: StrView, to: StrView) -> Result<(), Errno
     var r: Result<(), Errno> = Err(Errno.Io)
     if not (*p).fault_persist
         r = link_entry((*p).ns, from, to)
+        if r.is_ok()
+            r = mirror_link(p, to)
     if r.is_ok()
         (*p).pending = true
     gate_leave(@(*p).gate)
@@ -356,6 +495,8 @@ pub fn persist_symlink(p: *Persist, path: StrView, target: StrView, modified: u6
     var r: Result<(), Errno> = Err(Errno.Io)
     if not (*p).fault_persist
         r = symlink_entry((*p).ns, path, target, modified)
+        if r.is_ok()
+            r = mirror_symlink(p, path, target, modified)
     if r.is_ok()
         (*p).pending = true
     gate_leave(@(*p).gate)
@@ -381,10 +522,15 @@ pub fn persist_set_modified(p: *Persist, path: StrView, modified: u64) -> Result
     var r: Result<(), Errno> = Err(Errno.Io)
     if not (*p).fault_persist
         r = set_modified_entry((*p).ns, path, modified)
+        if r.is_ok()
+            r = mirror_modified(p, path, modified)
     if r.is_ok()
         (*p).pending = true
     gate_leave(@(*p).gate)
     r
+
+# mkdir's permission bits when the caller gives none.
+const MKDIR_MODE: u32 = 493
 
 # Remove `path` from the subtree, gone now and owed a save. Nothing is owed
 # when the remove is refused.
@@ -393,6 +539,8 @@ pub fn persist_remove(p: *Persist, path: StrView, kind: RemoveKind) -> Result<()
     var r: Result<(), Errno> = Err(Errno.Io)
     if not (*p).fault_persist
         r = remove_entry((*p).ns, path, kind)
+        if r.is_ok()
+            r = mirror_remove(p, path, kind)
     if r.is_ok()
         (*p).pending = true
     gate_leave(@(*p).gate)
@@ -400,20 +548,25 @@ pub fn persist_remove(p: *Persist, path: StrView, kind: RemoveKind) -> Result<()
 
 # The durable commit (an O_SYNC fd's last close): prepare, persist,
 # publish, all under the gate so the fork is the live tree plus exactly
-# this file. On Err nothing changed, in RAM or on the device. On Ok the
+# this file. On Err nothing changed in RAM, and nothing more reaches the
+# device (a refused volume change diverges the subtree). On Ok the
 # file is live and saved, along with every plain commit that was pending.
 # Without a storage device there is nothing to make it durable on: a plain
 # commit.
 pub fn persist_commit_durable(p: *Persist, c: @FileCommit) -> Result<(), Errno>
-    if (*p).dev.is_none()
+    if (*p).vol == 0 as *KernelVolume
         return persist_commit(p, c)
     gate_enter(@(*p).gate)?
     var r: Result<(), Errno> = Err(Errno.Io)
     if not (*p).fault_persist
+        r = recover(p)
+    if r.is_ok() and not (*p).fault_persist
         var cand: Namespace = namespace_fork((*p).ns)
         r = write_file(@cand, c)
         if r.is_ok()
-            r = save_held(p, @cand)
+            r = mirror_file(p, c)
+        if r.is_ok()
+            r = save_held(p)
         if r.is_ok()
             namespace_adopt((*p).ns, @cand)
             (*p).pending = false

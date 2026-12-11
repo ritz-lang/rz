@@ -8,7 +8,9 @@
 #
 # Assembled with: as --32 (generates ELF32 with mixed 32/64 code)
 
-.set KERNEL_STACK_SIZE, 16384
+# The boot stack kernel_main runs on: the Goliath 2 pool opens and formats on it
+# (fs/g2.ritz), and its frames nest past 64 KiB.
+.set KERNEL_STACK_SIZE, 262144
 
 # Higher-half kernel virtual base address
 # Kernel is loaded at 1MB physical, mapped to this virtual address

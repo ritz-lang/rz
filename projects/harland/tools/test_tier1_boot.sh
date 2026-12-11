@@ -686,19 +686,56 @@ persisted() {
     fi
 }
 
-# image_entries: print the paths of the goliath tree the storage disk holds.
-# The kernel saves only the persistent subtree (/var, #4321), so the tree's
-# root is that subtree's contents: no /bin, /etc or any other initramfs file.
-# goliath_disk.py is the one host-side decoder of the disk format (a chain of
-# images since #6090); its exit status is this function's.
+# The host tool that reads the storage disk's Goliath 2 pool, built with the
+# OS by build_os.sh.
+GOLIATH2="$PROJECTS_DIR/goliath/build/debug/goliath2"
+
+# image_entries [DISK]: print the paths of the pool the storage disk (default
+# the grub boots' $WORK/storage.qcow2) holds. The kernel keeps only the
+# persistent subtree (/var, #4321) there, so the tree's root is that
+# subtree's contents: no /bin, /etc or any other initramfs file. goliath2 is
+# the one host-side reader of the pool; its exit status is this function's.
 image_entries() {
-    local raw rc
+    local raw rc disk="${1:-$WORK/storage.qcow2}"
+    [ -x "$GOLIATH2" ] || setup_error "goliath2 not built: $GOLIATH2 (indium/tools/build_os.sh builds it)"
     raw="$(mktemp)" || return 1
-    qemu-img convert -f qcow2 -O raw "$WORK/storage.qcow2" "$raw" || { rm -f "$raw"; return 1; }
-    python3 -I "$SCRIPT_DIR/goliath_disk.py" entries "$raw"
+    qemu-img convert -f qcow2 -O raw "$disk" "$raw" || { rm -f "$raw"; return 1; }
+    "$GOLIATH2" ls "$raw"
     rc=$?
     rm -f "$raw"
     return $rc
+}
+
+# pool_clean NAME [DISK]: pass only if goliath2 check finds nothing wrong on
+# the storage disk: every state the boot committed verifies.
+pool_clean() {
+    local raw out rc disk="${2:-$WORK/storage.qcow2}"
+    raw="$(mktemp)" || return 1
+    qemu-img convert -f qcow2 -O raw "$disk" "$raw" || { rm -f "$raw"; return 1; }
+    out="$("$GOLIATH2" check "$raw" 2>&1)"
+    rc=$?
+    rm -f "$raw"
+    if [ "$rc" -eq 0 ]; then
+        echo "PASS ($1): the storage disk is a Goliath 2 pool that checks clean"
+    else
+        echo "$out" | sed "s/^/  ($1) /"
+        echo "FAIL ($1): goliath2 check of the storage disk exited $rc"
+        return 1
+    fi
+}
+
+# converted NAME WANT: pass only if boot NAME did (WANT=yes) or did not
+# (WANT=no) convert a Goliath 1 image on the storage disk into a pool.
+converted() {
+    local did=no
+    grep -aq "converted it to a goliath 2 pool" "$WORK/$1.log" && did=yes
+    if [ "$did" = "$2" ]; then
+        echo "PASS ($1): Goliath 1 conversion at mount: $did"
+    else
+        grep -aE "Persistent storage|kfs:" "$WORK/$1.log" | head -5
+        echo "FAIL ($1): want conversion=$2, got $did"
+        return 1
+    fi
 }
 
 # saved_subtree NAME: pass only if the image the boot saved holds the
@@ -706,7 +743,7 @@ image_entries() {
 # /var/x, so the subtree's keys must be /boots and /x — no /bin.
 saved_subtree() {
     local out
-    if ! out="$(image_entries)"; then
+    if ! out="$(image_entries "${2:-}")"; then
         echo "$out" | sed "s/^/  ($1) /"
         echo "FAIL ($1): no readable goliath image on the storage disk"
         return 1
@@ -1171,7 +1208,9 @@ EOF
     preempted grub || rc=1
     powered_off grub || rc=1
     persisted grub 1 || rc=1
+    converted grub no || rc=1
     saved_subtree grub || rc=1
+    pool_clean grub || rc=1
     [ "$HIGH_MEM" = 1 ] && { high_memory grub || rc=1; }
     # The same storage disk, booted again: the image survives the reboot
     boot grub-reboot "$WORK/esp-grub" "" "${STORAGE[@]}" || rc=1
@@ -1186,7 +1225,31 @@ EOF
     sys_ok grub-reboot || rc=1
     spread_ok grub-reboot || rc=1
     saved_subtree grub-reboot || rc=1
+    pool_clean grub-reboot || rc=1
     wall_clock grub-reboot || rc=1
+    # A machine whose /var is still a Goliath 1 image: the pool above taken
+    # back to one (goliath2 export-g1) boots once through the conversion, and
+    # the boot after finds a pool.
+    g1raw="$WORK/storage-g1.raw"
+    qemu-img convert -f qcow2 -O raw "$WORK/storage.qcow2" "$WORK/storage-pool.raw" \
+        || { echo "FAIL: qemu-img convert failed"; exit 1; }
+    "$GOLIATH2" export-g1 "$WORK/storage-pool.raw" "$g1raw" --size 64M \
+        || { echo "FAIL (grub-g1): goliath2 export-g1 failed"; rc=1; }
+    qemu-img convert -f raw -O qcow2 "$g1raw" "$WORK/storage-g1.qcow2" \
+        || { echo "FAIL: qemu-img convert failed"; exit 1; }
+    STORAGE_G1=(-drive "file=$WORK/storage-g1.qcow2,format=qcow2,if=none,id=storage"
+                -device "virtio-blk-pci,drive=storage")
+    boot grub-g1 "$WORK/esp-grub" "" "${STORAGE_G1[@]}" || rc=1
+    all_passed grub-g1 || rc=1
+    converted grub-g1 yes || rc=1
+    persisted grub-g1 3 || rc=1
+    saved_subtree grub-g1 "$WORK/storage-g1.qcow2" || rc=1
+    pool_clean grub-g1 "$WORK/storage-g1.qcow2" || rc=1
+    boot grub-g1-reboot "$WORK/esp-grub" "" "${STORAGE_G1[@]}" || rc=1
+    all_passed grub-g1-reboot || rc=1
+    converted grub-g1-reboot no || rc=1
+    persisted grub-g1-reboot 4 || rc=1
+    saved_subtree grub-g1-reboot "$WORK/storage-g1.qcow2" || rc=1
 fi
 
 exit $rc
