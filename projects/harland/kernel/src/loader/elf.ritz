@@ -25,7 +25,10 @@
 
 import klog { klog, klog_hex, klog_dec }
 import mm.pmm { pmm_alloc_page, pmm_free_page, PAGE_SIZE }
-import mm.vmm { vmm_map_page, vmm_virt_to_phys, vmm_flush_tlb_all, phys_to_virt, PTE_USER, PTE_WRITABLE }
+import mm.vmm {
+    vmm_map_page, vmm_virt_to_phys, vmm_flush_tlb_all, phys_to_virt, PTE_USER, PTE_WRITABLE,
+    vmm_reserve_demand_page, vmm_is_demand_page, vmm_fault_in,
+}
 # ELF structures, constants and the pure image gate (AGAST #1888).
 # pub: loader.elf is still the module callers (and test_harland_errno.py)
 # import for ElfStatus, so re-export what moved to loader.image.
@@ -116,11 +119,24 @@ fn elf_load_page(page_vaddr: u64, seg_vaddr: u64, src: *u8, filesz: u64, pte_fla
     # if the physical address differs from the virtual address.
     # Identity mapping has phys == virt, our allocations have phys > 32MB
     # (where PMM allocates from available RAM)
+    # A page an earlier segment left as a demand page gets its frame now:
+    # this segment writes file bytes or permissions into it.
+    if vmm_is_demand_page(page_vaddr)
+        match vmm_fault_in(page_vaddr)
+            Ok(_) => pass
+            Err(_) => return ElfStatus.AllocFailed
     let existing_phys: u64 = vmm_virt_to_phys(page_vaddr)
     # If physical != virtual, we already mapped it (not identity mapped).
     # Also check it's a reasonable physical address (our allocations
     # come from PMM which allocates from free RAM, typically above kernel)
     let already_mapped: bool = existing_phys != page_vaddr and existing_phys >= 0x200000
+
+    # A page holding none of the file's bytes is .bss: a demand page, so a
+    # large zeroed table costs a frame only where the program touches it.
+    if not already_mapped and page_vaddr >= seg_vaddr + filesz
+        match vmm_reserve_demand_page(page_vaddr, pte_flags)
+            Ok(_) => return ElfStatus.Ok
+            Err(_) => return ElfStatus.AllocFailed
 
     var page_phys: u64 = existing_phys
     if not already_mapped

@@ -78,7 +78,10 @@ import ritzlib.timer { clock_gettime, clock_set_realtime, CLOCK_REALTIME }
 import driver_abi.boot { NETD_POLL_SPIN, DriverBoot, DriverWindow, ServiceBoot, DRV_RING_BASE, SERVICE_BOOT_MAGIC, SERVICE_BOOT_TSC_MIN_HZ, driver_boot_at, service_boot_at }
 import driver_abi.dma { DmaAlloc }
 import driver_abi.link { NetInfo, link_publish }
-import driver_abi.wait { WaitRequest, WaitSource, WaitEvent, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE, EVENT_ATTACH, EVENT_SYS, WAIT_OUT_CAP, WAIT_NOTIFY_CAP, DEVICE_WAIT_MS }
+import driver_abi.wait {
+    WaitRequest, WaitSource, WaitEvent, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE,
+    EVENT_ATTACH, EVENT_SYS, WAIT_SOURCE_CAP, WAIT_OUT_CAP, WAIT_NOTIFY_CAP, DEVICE_WAIT_MS,
+}
 import nic.nic { Nic, DmaRun }
 import nic.virtio { VirtioNic, VirtioRegs, VirtioDma, VirtioMsix, VirtioUp, BootWindows, VirtioUpError, POOL_RUN_BUFFERS, POOL_RUNS, COMMON_LEN, NOTIFY_LEN, NET_CFG_LEN, ring_run_bytes, virtio_pool_bytes }
 import nic.e1000e {
@@ -86,7 +89,7 @@ import nic.e1000e {
     E1000ePart, e1000e_part, up_error_name, PhyPath
 }
 import system.nicboot { NicChoice, BootRefused, nic_choice }
-import system.netsvc { NetSvc, AppNotify, SNTP_CONFIGURED_SERVER, g_app_ping }
+import system.netsvc { NetSvc, AppNotify, SNTP_CONFIGURED_SERVER, g_app_ping, tcp_hold_map }
 import system.netpoll { Poller, PollStep, POLL_CHECK_US, poll_ticks }
 import system.seat { FrameSeat, SeatPass, SeatDrain, seat_pump, seat_hand_over }
 import system.tsc { ns_from_ticks }
@@ -222,9 +225,11 @@ var g_link_up: bool
 # The address page's handle and mapping once its ATTACH came; 0 before.
 var g_addr: u64 = 0
 var g_addr_va: u64 = 0
-var g_sources: [8]WaitSource         # WAIT_SOURCE_CAP: the frame object, or APP_ATTACH_CAP exchanges
-var g_events: [8]WaitEvent
-var g_notes: [8]WaitEvent            # WAIT_NOTIFY_CAP: the notifies the next wait posts
+# The frame object, or every live app exchange.
+var g_sources: [WAIT_SOURCE_CAP]WaitSource
+var g_events: [WAIT_OUT_CAP]WaitEvent
+# The notifies the next wait posts.
+var g_notes: [WAIT_NOTIFY_CAP]WaitEvent
 # An app's ATTACH that came before the service ran: its handle and pid.
 struct EarlyAttach
     handle: u64
@@ -248,6 +253,7 @@ enum InitError
     Up(VirtioUpError)                # 16: the virtio-net would not come up
     E1000eUp(UpError)                # 17: the e1000e would not come up
     E1000ePart                       # 18: the record names an e1000e part or interrupt mode netd does not know
+    Hold(Errno)                      # 19: the TCP holds would not map
 
 fn init_status(e: InitError) -> i32
     match e
@@ -260,6 +266,7 @@ fn init_status(e: InitError) -> i32
         InitError.Up(_) => 16
         InitError.E1000eUp(_) => 17
         InitError.E1000ePart => 18
+        InitError.Hold(_) => 19
 
 # ============================================================================
 # Bring-up: the NIC
@@ -347,6 +354,9 @@ fn bring_up() -> Result<NicChoice, InitError>
         match shm_map(g_boot.frame)
             Ok(va) => g_seat.open(g_boot.frame, va)
             Err(e) => return Err(InitError.Frame(e))
+    match tcp_hold_map()
+        Ok(_) => pass
+        Err(e) => return Err(InitError.Hold(e))
     Ok(choice)
 
 # Step 3 on a virtio-net: the common, notify and device-config windows, the
