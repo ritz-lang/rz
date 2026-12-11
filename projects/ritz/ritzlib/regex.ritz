@@ -58,10 +58,19 @@
 #     nothing before it is one (E64).
 #   - inside [...], a backslash escape works (POSIX takes it literally).
 #
-# Not supported: counted repeats \{n,m}, lazy repeats, \v \V \m \M, \c \C,
-# `~`, back-references, groups past the ninth reporting what they matched
-# (they only group), and folding the case of non-ASCII letters or of the
-# \l \u classes. A `\{` is a literal `{`.
+# Extended also reads what grep -E and ripgrep users write:
+#   {n} {n,} {n,m}  a counted repeat, n and m at most REGEX_MAX_COUNT; a `{`
+#                   that doesn't start one is a literal
+#   \b \B           a word edge, and anywhere else
+#   \s \S           whitespace (space, \t \n \v \f \r), and the rest
+#
+# Not supported: Vim's counted repeats \{n,m}, lazy repeats, \v \V \m \M,
+# \c \C, `~`, back-references, groups past the ninth reporting what they
+# matched (they only group), and folding the case of non-ASCII letters or of
+# the \l \u classes. In Vim a `\{` is a literal `{`.
+#
+# regex_compile_words(pattern, syntax, case) matches only where no word
+# character is just before the match or just after it (grep -w, rg -w).
 #
 # Gnu is what GNU's re_compile_pattern reads by default (RE_SYNTAX_EMACS,
 # the syntax of `tac -r`), matched as its re_search matches it:
@@ -93,6 +102,13 @@ pub const REGEX_MAX_DEPTH: i64 = 200
 
 # The most groups captures_from reports: Vim's \1 .. \9.
 pub const REGEX_MAX_GROUPS: i64 = 9
+
+# The largest count {n,m} takes: POSIX's RE_DUP_MAX.
+pub const REGEX_MAX_COUNT: i64 = 255
+
+# The most instructions a program may have: counts copy what they repeat,
+# so nested ones multiply.
+const REGEX_MAX_PROGRAM: i64 = 65536
 
 # =============================================================================
 # Types
@@ -146,6 +162,9 @@ pub enum RegexErrorKind
     TooDeep             # groups nested more than REGEX_MAX_DEPTH deep
     UnmatchedBracket    # a `[` with no `]` (Gnu only)
     TrailingBackslash   # a `\` ending the pattern (Gnu only)
+    BadCount            # {n,m} with m below n
+    TooBig              # a count past REGEX_MAX_COUNT, or too long a program
+    NestedCount         # {n,m} straight after a repeat
 
 pub struct RegexError
     kind: RegexErrorKind
@@ -168,9 +187,11 @@ impl RegexError
             UnmatchedBracket => "Unmatched [, [^, [:, [., or [="
             TrailingBackslash => "Trailing backslash"
             ReverseRange => "Invalid range end"
-            TooDeep => "Regular expression too big"
+            TooDeep | TooBig => "Regular expression too big"
+            BadCount => "Invalid content of \\{\\}"
             PlusFollowsNothing | QuestFollowsNothing => "Invalid preceding regular expression"
-            NestedStar | NestedPlus | NestedQuest => "Invalid preceding regular expression"
+            NestedStar | NestedPlus | NestedQuest | NestedCount =>
+                "Invalid preceding regular expression"
 
     fn vim_message(self: @RegexError) -> StrView
         let vim = self.syntax == RegexSyntax.Vim
@@ -183,7 +204,9 @@ impl RegexError
             NestedPlus => if vim then "E62: Nested \\+" else "E62: Nested +"
             NestedQuest => if vim then "E62: Nested \\?" else "E62: Nested ?"
             ReverseRange => "E944: Reverse range in character class"
-            TooDeep => "E339: Pattern too long"
+            TooDeep | TooBig => "E339: Pattern too long"
+            BadCount => "E554: Syntax error in {...}"
+            NestedCount => "E62: Nested {"
             UnmatchedBracket => "E769: Missing ] after ["
             TrailingBackslash => "E10: \\ should be followed by /, ? or &"
 
@@ -197,6 +220,8 @@ enum RegexLook
     WordEnd         # \>
     WordEdge        # Gnu's \b
     NotWordEdge     # Gnu's \B
+    NoWordBefore    # no word character just before (a whole-word match's start)
+    NoWordAfter     # no word character just after (its end)
 
 # One VM instruction. Jumps are relative to the instruction's own index, so
 # a piece of program means the same wherever it sits: the compiler inserts
@@ -318,6 +343,7 @@ enum RegexTok
     Bracket
     Look            # \< \> and Gnu's \b \B \` \': `look` is which
     Short           # \d \s \w ...: `cp` is the letter
+    Count           # Extended's {n,m}: `min` and `max`
     Lit             # a literal code point: `cp`
 
 # What a repeat does to the atom before it.
@@ -325,26 +351,57 @@ enum RegexRepeat
     Star            # zero or more
     Plus            # one or more
     Quest           # zero or one
+    Count           # Extended's {min,max}
+
+# Which matches a Regex reports.
+enum RegexEdges
+    Anywhere
+    Words           # only those with no word character just outside them
+
+const REGEX_NO_MAX: i64 = -1
 
 struct RegexToken
     tok: RegexTok
     len: i64
     cp: u32
     look: RegexLook     # RegexTok.Look's test
+    min: i64            # RegexTok.Count's bounds; max REGEX_NO_MAX for {n,}
+    max: i64
 
 fn regex_token(tok: RegexTok, len: i64) -> RegexToken
-    RegexToken { tok: tok, len: len, cp: 0, look: RegexLook.TextStart }
+    RegexToken { tok: tok, len: len, cp: 0, look: RegexLook.TextStart, min: 0, max: 0 }
 
 fn regex_literal(cp: u32, len: i64) -> RegexToken
-    RegexToken { tok: RegexTok.Lit, len: len, cp: cp, look: RegexLook.TextStart }
+    RegexToken { tok: RegexTok.Lit, len: len, cp: cp, look: RegexLook.TextStart, min: 0, max: 0 }
 
 # The escape for the zero-width test `look`.
 fn regex_look(look: RegexLook) -> RegexToken
-    RegexToken { tok: RegexTok.Look, len: 2, cp: 0, look: look }
+    RegexToken { tok: RegexTok.Look, len: 2, cp: 0, look: look, min: 0, max: 0 }
 
 # The escape for the class letter `e` (\d \w ...).
 fn regex_shorthand(e: u8) -> RegexToken
-    RegexToken { tok: RegexTok.Short, len: 2, cp: e as u32, look: RegexLook.TextStart }
+    let any = RegexLook.TextStart
+    RegexToken { tok: RegexTok.Short, len: 2, cp: e as u32, look: any, min: 0, max: 0 }
+
+# The count {min,max} spelled in `len` bytes.
+fn regex_count(min: i64, max: i64, len: i64) -> RegexToken
+    let any = RegexLook.TextStart
+    RegexToken { tok: RegexTok.Count, len: len, cp: 0, look: any, min: min, max: max }
+
+# The decimal number at `at` in `src`: its value, capped just past
+# REGEX_MAX_COUNT so a long one can't overflow, and its length in bytes.
+struct RegexNumber
+    value: i64
+    len: i64
+
+fn regex_number_at(src: [u8], at: i64) -> RegexNumber
+    var value: i64 = 0
+    var i = at
+    while i < src.len and src[i] >= '0' and src[i] <= '9'
+        if value <= REGEX_MAX_COUNT
+            value = value * 10 + (src[i] - '0') as i64
+        i += 1
+    RegexNumber { value: value, len: i - at }
 
 struct RegexCompiler
     src: [u8]
@@ -364,11 +421,29 @@ pub fn regex_compile(pattern: StrView, syntax: RegexSyntax) -> Result<Regex, Reg
 
 # Compile `pattern`, its letters matching as `case` says.
 pub fn regex_compile_with(pattern: StrView, syntax: RegexSyntax, case: RegexCase) -> Result<Regex, RegexError>
+    regex_build(pattern, syntax, case, RegexEdges.Anywhere)
+
+# Compile `pattern` to match whole words only, as grep -w and rg -w do: a
+# match is one with no word character (ASCII letter, digit, `_`, or any
+# non-ASCII code point) just before it or just after it. The pattern's own
+# ends needn't be word characters: `-x` matches in `a -x`, not in `a-x`.
+pub fn regex_compile_words(
+    pattern: StrView, syntax: RegexSyntax, case: RegexCase
+) -> Result<Regex, RegexError>
+    regex_build(pattern, syntax, case, RegexEdges.Words)
+
+fn regex_build(
+    pattern: StrView, syntax: RegexSyntax, case: RegexCase, edges: RegexEdges
+) -> Result<Regex, RegexError>
     var c = RegexCompiler { src: span_from_strview(pattern), pos: 0, syntax: syntax, depth: 0, groups: 0, fold: case == RegexCase.Ignore, prog: vec_new<RegexInst>(), classes: vec_new<RegexClass>(), ranges: vec_new<RegexRange>() }
+    if edges == RegexEdges.Words
+        c.prog.push(RegexInst.Assert(RegexLook.NoWordBefore))
     c.alternation()?
     if c.pos < c.src.len
         # alternation() stops early only at a closing paren.
         return Err(c.error(RegexErrorKind.UnmatchedClose))
+    if edges == RegexEdges.Words
+        c.prog.push(RegexInst.Assert(RegexLook.NoWordAfter))
     c.prog.push(RegexInst.Found)
     # A group's Save in front takes no text: look past it.
     var first: i64 = 0
@@ -431,6 +506,8 @@ impl RegexCompiler
     fn escape(self: @RegexCompiler, e: u8) -> Option<RegexToken>
         if self.syntax == RegexSyntax.Gnu
             return self.gnu_escape(e)
+        if self.syntax == RegexSyntax.Extended and (e == 'b' or e == 'B')
+            return Some(regex_look(if e == 'b' then RegexLook.WordEdge else RegexLook.NotWordEdge))
         match e
             '<' => Some(regex_look(RegexLook.WordStart))
             '>' => Some(regex_look(RegexLook.WordEnd))
@@ -472,6 +549,10 @@ impl RegexCompiler
                 None => pass
             let u = utf8_unit_at(self.src, at + 1)
             return regex_literal(u.cp, 1 + u.len)
+        if b == '{' and self.syntax == RegexSyntax.Extended
+            match self.count_at(at)
+                Some(t) => return t
+                None => pass
         let plain: Option<RegexTok> = match b
             '.' => Some(RegexTok.Dot)
             '*' => Some(RegexTok.Star)
@@ -484,6 +565,22 @@ impl RegexCompiler
             None =>
                 let u = utf8_unit_at(self.src, at)
                 regex_literal(u.cp, u.len)
+
+    # The count {n}, {n,} or {n,m} at `at`; None when the `{` there doesn't
+    # start one.
+    fn count_at(self: @RegexCompiler, at: i64) -> Option<RegexToken>
+        let min = regex_number_at(self.src, at + 1)
+        if min.len == 0
+            return None
+        var i = at + 1 + min.len
+        var max: i64 = min.value
+        if i < self.src.len and self.src[i] == ','
+            let upper = regex_number_at(self.src, i + 1)
+            max = if upper.len == 0 then REGEX_NO_MAX else upper.value
+            i += 1 + upper.len
+        if i >= self.src.len or self.src[i] != '}'
+            return None
+        Some(regex_count(min.value, max, i + 1 - at))
 
     fn peek(self: @RegexCompiler) -> RegexToken
         self.token_at(self.pos)
@@ -529,31 +626,10 @@ impl RegexCompiler
             let t = self.peek()
             match t.tok
                 RegexTok.End | RegexTok.Alt | RegexTok.Close => return Ok(self.prog.len())
-                RegexTok.Star =>
-                    if atom < 0
-                        # Nothing to repeat: a literal `*`.
-                        atom = self.prog.len()
-                        self.prog.push(RegexInst.Char('*' as u32))
-                        self.pos += 1
-                    else
-                        self.repeat(atom, RegexRepeat.Star, t.len)?
-                        atom = self.after_repeat(atom)
-                RegexTok.Plus =>
-                    if atom < 0
-                        if self.syntax != RegexSyntax.Gnu
-                            return Err(self.error(RegexErrorKind.PlusFollowsNothing))
-                        atom = self.literal_operator('+')
-                    else
-                        self.repeat(atom, RegexRepeat.Plus, t.len)?
-                        atom = self.after_repeat(atom)
-                RegexTok.Quest =>
-                    if atom < 0
-                        if self.syntax != RegexSyntax.Gnu
-                            return Err(self.error(RegexErrorKind.QuestFollowsNothing))
-                        atom = self.literal_operator('?')
-                    else
-                        self.repeat(atom, RegexRepeat.Quest, t.len)?
-                        atom = self.after_repeat(atom)
+                RegexTok.Star => atom = self.postfix(atom, RegexRepeat.Star, t)?
+                RegexTok.Plus => atom = self.postfix(atom, RegexRepeat.Plus, t)?
+                RegexTok.Quest => atom = self.postfix(atom, RegexRepeat.Quest, t)?
+                RegexTok.Count => atom = self.postfix(atom, RegexRepeat.Count, t)?
                 RegexTok.Caret =>
                     let at_start = self.prog.len() == branch_start
                     self.pos += 1
@@ -648,12 +724,40 @@ impl RegexCompiler
         let k = self.close_class(first, true)
         self.prog.push(RegexInst.Class(k))
 
-    # The repeat `t` over the atom whose code starts at `atom`; a second
-    # repeat straight after it is an error but in Gnu, as in Vim.
-    fn repeat(self: @&RegexCompiler, atom: i64, r: RegexRepeat, len: i64) -> Result<i64, RegexError>
-        self.pos += len
+    # The repeat token `t`, a repeat `r`, after the atom at `atom` (-1 for
+    # none): where the piece the next repeat may apply to starts.
+    fn postfix(
+        self: @&RegexCompiler, atom: i64, r: RegexRepeat, t: RegexToken
+    ) -> Result<i64, RegexError>
+        if atom < 0
+            return self.postfix_alone(r)
+        self.repeat(atom, r, t)?
+        Ok(self.after_repeat(atom))
+
+    # A repeat with nothing before it: a literal `*` or `{`, and `+` or `?`
+    # too in Gnu; else an error.
+    fn postfix_alone(self: @&RegexCompiler, r: RegexRepeat) -> Result<i64, RegexError>
+        let gnu = self.syntax == RegexSyntax.Gnu
+        match r
+            RegexRepeat.Star => Ok(self.literal_operator('*'))
+            RegexRepeat.Count => Ok(self.literal_operator('{'))
+            RegexRepeat.Plus =>
+                if not gnu
+                    return Err(self.error(RegexErrorKind.PlusFollowsNothing))
+                Ok(self.literal_operator('+'))
+            RegexRepeat.Quest =>
+                if not gnu
+                    return Err(self.error(RegexErrorKind.QuestFollowsNothing))
+                Ok(self.literal_operator('?'))
+
+    # The repeat `r` (token `t`) over the atom whose code starts at `atom`;
+    # a second repeat straight after it is an error but in Gnu, as in Vim.
+    fn repeat(
+        self: @&RegexCompiler, atom: i64, r: RegexRepeat, t: RegexToken
+    ) -> Result<i64, RegexError>
         let n = self.prog.len() - atom
         match r
+            RegexRepeat.Count => return self.counted(atom, t)
             RegexRepeat.Star =>
                 # L: Split(body, out); body; Jmp(L)
                 self.insert(atom, RegexInst.Split(1, n + 2))
@@ -664,13 +768,60 @@ impl RegexCompiler
             RegexRepeat.Quest =>
                 # Split(body, out); body
                 self.insert(atom, RegexInst.Split(1, n + 1))
+        self.pos += t.len
         if self.syntax == RegexSyntax.Gnu
             return Ok(self.prog.len())
+        self.no_second_repeat()
+
+    # An error for a repeat straight after the one just compiled.
+    fn no_second_repeat(self: @RegexCompiler) -> Result<i64, RegexError>
         match self.peek().tok
             RegexTok.Star => Err(self.error(RegexErrorKind.NestedStar))
             RegexTok.Plus => Err(self.error(RegexErrorKind.NestedPlus))
             RegexTok.Quest => Err(self.error(RegexErrorKind.NestedQuest))
+            RegexTok.Count => Err(self.error(RegexErrorKind.NestedCount))
             _ => Ok(self.prog.len())
+
+    # The count `t` ({min,max}) over the atom whose code starts at `atom`:
+    # the body `min` times, then a star, or `max - min` optional bodies.
+    fn counted(self: @&RegexCompiler, atom: i64, t: RegexToken) -> Result<i64, RegexError>
+        if t.min > REGEX_MAX_COUNT or t.max > REGEX_MAX_COUNT
+            return Err(self.error(RegexErrorKind.TooBig))
+        if t.max != REGEX_NO_MAX and t.max < t.min
+            return Err(self.error(RegexErrorKind.BadCount))
+        let n = self.prog.len() - atom
+        let copies = if t.max == REGEX_NO_MAX then t.min + 1 else t.max
+        # Each copy past the first may take a Split, a star a Jmp too.
+        if atom + copies * (n + 2) > REGEX_MAX_PROGRAM
+            return Err(self.error(RegexErrorKind.TooBig))
+        self.pos += t.len
+        var body: Vec<RegexInst> = vec_new<RegexInst>()
+        for k in atom..self.prog.len()
+            body.push(self.prog.get(k))
+        while self.prog.len() > atom
+            self.prog.pop()
+        for k in 0..t.min
+            self.append_all(@body)
+        if t.max == REGEX_NO_MAX
+            if t.min == 0
+                # L: Split(body, out); body; Jmp(L)
+                self.prog.push(RegexInst.Split(1, n + 2))
+                self.append_all(@body)
+                self.prog.push(RegexInst.Jmp(0 - (n + 1)))
+            else
+                # The last body again: Split(body, out)
+                self.prog.push(RegexInst.Split(0 - n, 1))
+        else
+            for k in t.min..t.max
+                self.prog.push(RegexInst.Split(1, n + 1))
+                self.append_all(@body)
+        self.no_second_repeat()
+
+    # A copy of `piece` at the end of the program; its jumps are relative,
+    # so it means there what it meant where it was.
+    fn append_all(self: @&RegexCompiler, piece: @Vec<RegexInst>)
+        for k in 0..piece.len()
+            self.prog.push(piece.get(k))
 
     # A literal code point; folding case, an ASCII letter is a class of
     # it and its other case.
@@ -737,8 +888,8 @@ impl RegexCompiler
     fn shorthand(self: @&RegexCompiler, letter: u8) -> i64
         let first = self.ranges.len()
         let lower = if letter >= 'A' and letter <= 'Z' then letter + 32 else letter
-        if self.syntax == RegexSyntax.Gnu and lower == 's'
-            # GNU's \s is every whitespace byte, a newline too.
+        if self.syntax != RegexSyntax.Vim and lower == 's'
+            # GNU's and ripgrep's \s is every whitespace byte, a newline too.
             self.add_named("space")
             return self.close_class(first, letter != lower)
         for sh in REGEX_SHORTHANDS
@@ -918,6 +1069,8 @@ impl Regex
             RegexLook.WordEnd => before and not after
             RegexLook.WordEdge => before != after
             RegexLook.NotWordEdge => before == after
+            RegexLook.NoWordBefore => not before
+            RegexLook.NoWordAfter => not after
 
     fn in_class(self: @Regex, k: i64, cp: u32) -> bool
         let c = self.classes.get(k)

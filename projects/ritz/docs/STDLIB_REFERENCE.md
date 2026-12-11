@@ -6557,6 +6557,9 @@ Two dialects, differing in which operators take a backslash: `RegexSyntax.Vim`
 `re_compile_pattern` reads by default (`\( \) \|` and bare `+ ?`; what
 `tac -r` takes), matched as GNU matches it: leftmost-longest, `.` not a
 newline, `^` and `$` at each line's ends, errors with glibc's messages.
+Extended also takes what `grep -E` and ripgrep users write: counted repeats
+`{n}` `{n,}` `{n,m}` (up to `REGEX_MAX_COUNT`, 255), `\b` `\B` word edges,
+and `\s` `\S` as any whitespace, a newline included.
 Text is `[u8]` and read as UTF-8, a malformed byte being a unit of its own;
 the module's header comment has the full syntax and where it follows Vim
 rather than ERE.
@@ -6581,6 +6584,7 @@ fn first_number(line: StrView) -> i64
 |---|---|---|
 | `regex_compile` | `fn(pattern: StrView, syntax: RegexSyntax) -> Result<Regex, RegexError>` | Compile; an error carries Vim's message (`E54: Unmatched \(`) and its byte offset |
 | `regex_compile_with` | `fn(pattern: StrView, syntax: RegexSyntax, case: RegexCase) -> Result<Regex, RegexError>` | Compile with `RegexCase.Ignore` (ASCII letters in either case, in literals and `[...]`; Vim's `'ignorecase'`) or `RegexCase.Respect` (`regex_compile`'s) |
+| `regex_compile_words` | `fn(pattern: StrView, syntax: RegexSyntax, case: RegexCase) -> Result<Regex, RegexError>` | As `regex_compile_with`, matching only where no word character is just before or just after the match (`grep -w`, `rg -w`) |
 
 | Method | Signature | Description |
 |---|---|---|

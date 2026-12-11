@@ -1,11 +1,13 @@
-# ritzgrep: literal lines, exit 0 on a hit and 1 on a miss.
+# ritzgrep: regular expressions and ripgrep's flags, the walk, binary
+# files, and the exit status: 0 on a hit, 1 on a miss, 2 on an error.
 
-import ritzlib.fs { mkdir, path_join, remove_dir_all, write_file }
+import ritzlib.fs { mkdir, path_join, remove_dir_all, write_file, write_file_bytes }
 import ritzlib.result
-import ritzlib.string { String }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
-import coreutils.ritzgrep { matching_lines, ritzgrep_run }
+import coreutils.ritzgrep { Terminals, ritzgrep_run, ritzgrep_with }
 import coreutils.tool { ToolOutput }
 import test.support.output { tagged }
 
@@ -13,58 +15,271 @@ const PLAIN: StrView = "test/fixtures/cat/plain.txt"
 
 const DIR_MODE: i32 = 493
 
+const NOTES: StrView = "gold\nsilver\nGold rush\ngolden\n2026-12-11 gold\nfool's gold.\n"
+
+# A sandbox tree for the test named `tag`:
+#   notes        NOTES
+#   a.ritz       gold        b.txt  gold        .hidden.ritz  gold
+#   bin.dat      x NUL gold
+#   sub/c.ritz   gold        sub/d.ritz  lead   (no newline at the end)
+[[test_helper]]
+fn make_tree(tag: StrView) -> String
+    let dir: String = sandbox_path("rg", tag)
+    remove_dir_all(dir.as_view())
+    assert mkdir(dir.as_view(), DIR_MODE).is_ok(), "mkdir"
+    put(dir.as_view(), "notes", NOTES)
+    put(dir.as_view(), "a.ritz", "gold\n")
+    put(dir.as_view(), "b.txt", "gold\n")
+    put(dir.as_view(), ".hidden.ritz", "gold\n")
+    let bin: String = path_join(dir.as_view(), "bin.dat")
+    let bytes: [7]u8 = ['x', 0, 'g', 'o', 'l', 'd', '\n']
+    assert write_file_bytes(bin.as_view(), @bytes).is_ok(), "write bin.dat"
+    let sub: String = path_join(dir.as_view(), "sub")
+    assert mkdir(sub.as_view(), DIR_MODE).is_ok(), "mkdir sub"
+    put(sub.as_view(), "c.ritz", "gold\n")
+    put(sub.as_view(), "d.ritz", "lead")
+    dir
+
+[[test_helper]]
+fn put(dir: StrView, name: StrView, text: StrView)
+    let path: String = path_join(dir, name)
+    assert write_file(path.as_view(), text).is_ok(), "write"
+
+# `rg ARGS... <tree>/notes`: the output of one search of NOTES.
+[[test_helper]]
+fn on_notes(tag: StrView, args: [StrView]) -> ToolOutput
+    let dir: String = make_tree(tag)
+    let notes: String = path_join(dir.as_view(), "notes")
+    var argv: [8]StrView = ["rg", "", "", "", "", "", "", ""]
+    for i in 0..args.len
+        argv[i + 1] = args[i]
+    argv[args.len + 1] = notes.as_view()
+    let span: Span<StrView> = @argv
+    let got: ToolOutput = ritzgrep_run(span.to(args.len + 2))
+    remove_dir_all(dir.as_view())
+    got
+
+# The lines of NOTES `args` select; the run must not fail.
+[[test_helper]]
+fn notes_out(tag: StrView, args: [StrView]) -> String
+    let got: ToolOutput = on_notes(tag, args)
+    assert got.status == 0 or got.status == 1, "the run worked"
+    got.out
+
 [[test]]
-fn test_matching_lines_keeps_the_newline_it_found() -> i32
-    let hits: String = matching_lines("gold\nsilver\ngold rush", "gold")
-    assert hits.as_view().eq("gold\ngold rush"), "the partial last line has no added newline"
-    let miss: String = matching_lines("gold\n", "zzz")
-    assert miss.len() == 0, "no hit is empty"
-    let blank: String = matching_lines("\n", "")
-    assert blank.as_view().eq("\n"), "an empty line matches an empty pattern"
+fn test_the_pattern_is_a_regular_expression() -> i32
+    let args: [1]StrView = ["^g.ld$"]
+    assert notes_out("regex", @args).as_view().eq("gold\n"), "anchors and a dot"
     0
 
 [[test]]
-fn test_ritzgrep_run_exits_zero_on_a_hit() -> i32
-    let dir: String = sandbox_path("rg", "hit")
+fn test_a_regex_corpus() -> i32
+    # pattern, the NOTES lines it selects
+    let rows: [10][2]StrView = [
+        ["^gold|silver$", "gold\nsilver\ngolden\n"],
+        ["gold(en)?$", "gold\ngolden\n2026-12-11 gold\n"],
+        ["[A-Z]old", "Gold rush\n"],
+        ["^\\d{4}-\\d{2}-\\d{2}\\s", "2026-12-11 gold\n"],
+        ["\\bgold\\b", "gold\n2026-12-11 gold\nfool's gold.\n"],
+        ["o{2}", "fool's gold.\n"],
+        ["[[:digit:]]+ g", "2026-12-11 gold\n"],
+        ["^\\w+$", "gold\nsilver\ngolden\n"],
+        ["l+.* ", "Gold rush\nfool's gold.\n"],
+        ["\\.$", "fool's gold.\n"]
+    ]
+    for row in rows
+        let args: [1]StrView = [row[0]]
+        let got: String = notes_out("corpus", @args)
+        assert got.as_view().eq(row[1]), "the NOTES lines the pattern selects"
+    0
+
+[[test]]
+fn test_fixed_strings_match_literally() -> i32
+    let regex: [1]StrView = ["d."]
+    let fixed: [2]StrView = ["-F", "d."]
+    let want: StrView = "Gold rush\ngolden\nfool's gold.\n"
+    assert notes_out("fixed", @regex).as_view().eq(want), "d. is a regex"
+    assert notes_out("fixed", @fixed).as_view().eq("fool's gold.\n"), "-F: d. is d and ."
+    let brackets: [2]StrView = ["-F", "(["]
+    assert on_notes("fixed", @brackets).status == 1, "-F takes ([ without a parse error"
+    0
+
+[[test]]
+fn test_ignore_case_and_smart_case() -> i32
+    let exact: [1]StrView = ["^gold"]
+    let ignore: [2]StrView = ["-i", "^gold"]
+    let smart_lower: [2]StrView = ["-S", "^gold"]
+    let smart_upper: [2]StrView = ["-S", "^Gold"]
+    let smart_escape: [2]StrView = ["-S", "gold\\S*\\srush"]
+    let last_wins: [3]StrView = ["-i", "-s", "^gold "]
+    assert notes_out("case", @exact).as_view().eq("gold\ngolden\n"), "case matters"
+    assert notes_out("case", @ignore).as_view().eq("gold\nGold rush\ngolden\n"), "-i"
+    let want: StrView = "gold\nGold rush\ngolden\n"
+    assert notes_out("case", @smart_lower).as_view().eq(want), "-S lowercase ignores case"
+    assert notes_out("case", @smart_upper).as_view().eq("Gold rush\n"), "-S uppercase respects it"
+    let want2: StrView = "Gold rush\n"
+    assert notes_out("case", @smart_escape).as_view().eq(want2), "\\S is not an uppercase letter"
+    assert on_notes("case", @last_wins).status == 1, "-s after -i respects case"
+    0
+
+[[test]]
+fn test_word_regexp_needs_word_edges() -> i32
+    let words: [2]StrView = ["-w", "gold"]
+    let punct: [2]StrView = ["-w", "gold."]
+    let want: StrView = "gold\n2026-12-11 gold\nfool's gold.\n"
+    assert notes_out("word", @words).as_view().eq(want), "not golden"
+    let want2: StrView = "fool's gold.\n"
+    assert notes_out("word", @punct).as_view().eq(want2), "a match may end on punctuation"
+    0
+
+[[test]]
+fn test_invert_count_and_files() -> i32
+    let invert: [2]StrView = ["-v", "gold"]
+    let count: [2]StrView = ["-c", "gold"]
+    let files: [2]StrView = ["-l", "rush"]
+    assert notes_out("ivcl", @invert).as_view().eq("silver\nGold rush\n"), "-v"
+    assert notes_out("ivcl", @count).as_view().eq("4\n"), "-c counts lines"
+    assert notes_out("ivcl", @files).as_view().ends_with("/notes\n"), "-l prints the path"
+    let miss: [2]StrView = ["-c", "zinc"]
+    let got: ToolOutput = on_notes("ivcl", @miss)
+    assert got.status == 1 and got.out.len() == 0, "-c prints nothing for a file without a match"
+    0
+
+[[test]]
+fn test_line_numbers() -> i32
+    let numbered: [2]StrView = ["-n", "^gold"]
+    let unnumbered: [3]StrView = ["-n", "-N", "^gold"]
+    assert notes_out("num", @numbered).as_view().eq("1:gold\n4:golden\n"), "-n"
+    assert notes_out("num", @unnumbered).as_view().eq("gold\ngolden\n"), "-N after -n"
+    0
+
+[[test]]
+fn test_line_numbers_are_on_for_a_terminal() -> i32
+    let dir: String = make_tree("tty")
+    let notes: String = path_join(dir.as_view(), "notes")
+    let argv: [3]StrView = ["rg", "^gold$", notes.as_view()]
+    let terms: Terminals = Terminals { stdin: false, stdout: true }
+    let got: ToolOutput = ritzgrep_with(@argv, terms, false)
     remove_dir_all(dir.as_view())
-    assert mkdir(dir.as_view(), DIR_MODE).is_ok(), "mkdir"
-    let path: String = path_join(dir.as_view(), "notes")
-    assert write_file(path.as_view(), "gold\nsilver\ngold rush\n").is_ok(), "write"
-    let argv: [3]StrView = ["ritzgrep", "gold", path.as_view()]
+    assert got.out.as_view().eq("1:gold\n"), "numbered on a terminal"
+    0
+
+[[test]]
+fn test_terminals_detect_sees_the_harness_pipe() -> i32
+    # The test harness captures standard output through a pipe.
+    assert not Terminals.detect().stdout, "stdout is not a terminal"
+    0
+
+[[test]]
+fn test_only_matching_prints_each_match() -> i32
+    let digits: [2]StrView = ["-o", "\\d+"]
+    let empty: [2]StrView = ["-o", "x*"]
+    assert notes_out("only", @digits).as_view().eq("2026\n12\n11\n"), "each run of digits"
+    assert notes_out("only", @empty).as_view().is_empty(), "empty matches print nothing"
+    0
+
+[[test]]
+fn test_every_regexp_pattern_counts() -> i32
+    let two: [4]StrView = ["-e", "silver", "-e", "^gold$"]
+    assert notes_out("multi", @two).as_view().eq("gold\nsilver\n"), "either pattern, in line order"
+    let only: [5]StrView = ["-o", "-e", "go", "-e", "gold"]
+    assert notes_out("multi", @only).as_view().starts_with("gold\n"), "the longest match at a start"
+    0
+
+[[test]]
+fn test_double_dash_ends_the_flags() -> i32
+    let dash: [2]StrView = ["--", "-12-"]
+    assert notes_out("dash", @dash).as_view().eq("2026-12-11 gold\n"), "-12- is the pattern"
+    0
+
+[[test]]
+fn test_a_bad_pattern_is_a_usage_error() -> i32
+    let open: [1]StrView = ["(gold"]
+    let got: ToolOutput = on_notes("bad", @open)
+    assert got.status == 2, "exit 2"
+    assert got.out.len() == 0, "no lines"
+    let want: StrView = "rg: regex parse error in '(gold' at byte 0: E54: Unmatched (\n"
+    assert got.err.as_view().eq(want), "the regex's message"
+    0
+
+[[test]]
+fn test_an_unknown_flag_is_a_usage_error() -> i32
+    let flag: [2]StrView = ["--frobnicate", "gold"]
+    let got: ToolOutput = on_notes("flag", @flag)
+    assert got.status == 2, "exit 2"
+    assert got.err.as_view().starts_with("rg: unrecognized option '--frobnicate'"), "named"
+    0
+
+[[test]]
+fn test_a_walk_names_its_files_and_skips_hidden_and_binary() -> i32
+    let dir: String = make_tree("walk")
+    let argv: [4]StrView = ["rg", "-c", "gold", dir.as_view()]
     let got: ToolOutput = ritzgrep_run(@argv)
+    let want: String = expected_walk(dir.as_view())
     remove_dir_all(dir.as_view())
     assert got.status == 0, "a hit"
-    assert got.out.as_view().eq("gold\ngold rush\n"), "the matching lines"
+    assert got.out.as_view().eq(want.as_view()), "a.ritz, b.txt, notes, sub/c.ritz by name"
+    0
+
+[[test_helper]]
+fn expected_walk(dir: StrView) -> String
+    var want: String = string_new()
+    format_into(@&want, "{dir}/a.ritz:1\n{dir}/b.txt:1\n{dir}/notes:4\n{dir}/sub/c.ritz:1\n")
+    want
+
+[[test]]
+fn test_globs_choose_the_walked_files() -> i32
+    let dir: String = make_tree("glob")
+    let ritz: [6]StrView = ["rg", "-l", "-g", "*.ritz", "gold", dir.as_view()]
+    let no_sub: [8]StrView = ["rg", "-l", "-g", "*.ritz", "-g", "!sub", "gold", dir.as_view()]
+    let hidden: [7]StrView = ["rg", "-l", "--hidden", "-g", "*.ritz", "gold", dir.as_view()]
+    let got_ritz: ToolOutput = ritzgrep_run(@ritz)
+    let got_no_sub: ToolOutput = ritzgrep_run(@no_sub)
+    let got_hidden: ToolOutput = ritzgrep_run(@hidden)
+    var want_ritz: String = string_new()
+    format_into(@&want_ritz, "{dir.as_view()}/a.ritz\n{dir.as_view()}/sub/c.ritz\n")
+    var want_no_sub: String = string_new()
+    format_into(@&want_no_sub, "{dir.as_view()}/a.ritz\n")
+    var want_hidden: String = string_new()
+    format_into(@&want_hidden, "{dir.as_view()}/.hidden.ritz\n")
+    format_into(@&want_hidden, "{dir.as_view()}/a.ritz\n{dir.as_view()}/sub/c.ritz\n")
+    remove_dir_all(dir.as_view())
+    assert got_ritz.out.as_view().eq(want_ritz.as_view()), "-g *.ritz"
+    assert got_no_sub.out.as_view().eq(want_no_sub.as_view()), "-g !sub drops the directory"
+    assert got_hidden.out.as_view().eq(want_hidden.as_view()), "--hidden"
+    0
+
+[[test]]
+fn test_a_named_binary_file_reports_a_match() -> i32
+    let dir: String = make_tree("binary")
+    let bin: String = path_join(dir.as_view(), "bin.dat")
+    let argv: [3]StrView = ["rg", "gold", bin.as_view()]
+    let got: ToolOutput = ritzgrep_run(@argv)
+    let miss: [3]StrView = ["rg", "zinc", bin.as_view()]
+    let missed: ToolOutput = ritzgrep_run(@miss)
+    remove_dir_all(dir.as_view())
+    assert got.status == 0, "a hit"
+    let want: StrView = "binary file matches (found \"\\0\" byte around offset 1)\n"
+    assert got.out.as_view().eq(want), "no lines of a binary file"
+    assert missed.status == 1 and missed.out.len() == 0, "a miss is silent"
+    0
+
+[[test]]
+fn test_a_last_line_without_a_newline_gets_one() -> i32
+    let dir: String = make_tree("tail")
+    let path: String = path_join(dir.as_view(), "sub/d.ritz")
+    let argv: [3]StrView = ["rg", "lead", path.as_view()]
+    let got: ToolOutput = ritzgrep_run(@argv)
+    remove_dir_all(dir.as_view())
+    assert got.out.as_view().eq("lead\n"), "newline added"
     0
 
 [[test]]
 fn test_ritzgrep_run_exits_one_on_a_miss() -> i32
-    let dir: String = sandbox_path("rg", "miss")
-    remove_dir_all(dir.as_view())
-    assert mkdir(dir.as_view(), DIR_MODE).is_ok(), "mkdir"
-    let path: String = path_join(dir.as_view(), "notes")
-    assert write_file(path.as_view(), "silver\n").is_ok(), "write"
-    let argv: [3]StrView = ["rg", "gold", path.as_view()]
-    let got: ToolOutput = ritzgrep_run(@argv)
-    remove_dir_all(dir.as_view())
+    let zinc: [1]StrView = ["zinc"]
+    let got: ToolOutput = on_notes("miss", @zinc)
     assert got.status == 1, "no hit"
     assert got.out.len() == 0, "no lines"
-    0
-
-[[test]]
-fn test_ritzgrep_run_searches_every_file() -> i32
-    let dir: String = sandbox_path("rg", "two")
-    remove_dir_all(dir.as_view())
-    assert mkdir(dir.as_view(), DIR_MODE).is_ok(), "mkdir"
-    let first: String = path_join(dir.as_view(), "a")
-    let second: String = path_join(dir.as_view(), "b")
-    assert write_file(first.as_view(), "no\ngold\n").is_ok(), "write a"
-    assert write_file(second.as_view(), "gold leaf\nno\n").is_ok(), "write b"
-    let argv: [4]StrView = ["rg", "gold", first.as_view(), second.as_view()]
-    let got: ToolOutput = ritzgrep_run(@argv)
-    remove_dir_all(dir.as_view())
-    assert got.status == 0, "a hit"
-    assert got.out.as_view().eq("gold\ngold leaf\n"), "both files"
     0
 
 [[test]]
@@ -73,27 +288,29 @@ fn test_ritzgrep_run_needs_a_pattern() -> i32
     let got: ToolOutput = ritzgrep_run(@argv)
     assert got.status == 2, "usage"
     assert got.out.len() == 0, "no lines"
+    assert got.err.as_view().starts_with("ritzgrep: no pattern given"), "why"
     0
 
 [[test]]
 fn test_ritzgrep_run_answers_help_on_stdout() -> i32
     let long: [2]StrView = ["ritzgrep", "--help"]
-    let short: [2]StrView = ["ritzgrep", "-h"]
+    let short: [3]StrView = ["ritzgrep", "gold", "-h"]
     let got: ToolOutput = ritzgrep_run(@long)
     let also: ToolOutput = ritzgrep_run(@short)
     assert got.status == 0, "--help exits 0"
     assert got.out.as_view().contains("usage: ritzgrep "), "usage on stdout"
     assert got.err.len() == 0, "nothing on stderr"
-    assert also.status == 0, "-h exits 0"
-    assert also.out.as_view().contains("usage: ritzgrep "), "-h is the same help"
+    assert also.status == 0, "-h anywhere is the same help"
+    assert also.out.as_view().contains("usage: ritzgrep "), "-h usage"
     0
 
 [[test]]
 fn test_ritzgrep_run_keeps_an_error_between_its_matches() -> i32
     let argv: [5]StrView = ["ritzgrep", "one", PLAIN, "nope", PLAIN]
     let got: ToolOutput = ritzgrep_run(@argv)
+    assert got.status == 2, "an unreadable path is an error"
     let order: String = tagged(@got)
     assert order.as_view().starts_with("o:"), "the first match leads"
-    let between: StrView = "one\ne:ritzgrep: nope: No such file or directory\no:"
+    let between: StrView = "one\ne:ritzgrep: nope: No such file or directory\no:test/fixtures/"
     assert order.as_view().contains(between), "the error between the matches"
     0

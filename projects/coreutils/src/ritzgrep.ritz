@@ -1,79 +1,526 @@
-# ritzgrep: print the lines that contain a literal pattern.
+# ritzgrep: search files for a regular expression, as ripgrep does.
 #
-# The pattern is a substring, not a regular expression, and the search is
-# not recursive. A line is the logical line `head` counts, and the match is
-# against the line without its newline. Each match is printed with the
-# newline it had. No file arguments, or `-`, read standard input.
+# The pattern is a POSIX extended regular expression (ritzlib.regex's
+# Extended syntax, with \d \w \s \b and {n,m}), matched against each line
+# without its newline; -F makes it a literal string. Several -e patterns
+# match a line when any one does. Text is UTF-8 as ritzlib.regex reads it.
 #
-# Exit 0 when a line matched, 1 when none did, 2 on a usage or read error.
-# `/bin/rg` is this same program.
+# A directory is searched recursively, its entries in name order, leaving
+# out hidden names (a leading `.`) unless --hidden and symbolic links
+# always. -g GLOB keeps the files of the walk whose name (a glob with no
+# `/`) or path (one with a `/`) it matches; `-g '!GLOB'` drops them, and the
+# directories, too. A path given on the command line is always searched.
+# No path searches standard input when it isn't a terminal, and the working
+# directory when it is.
+#
+# Each line printed ends in a newline. Lines carry their path when more
+# than one file may be searched (-H, -I override) and their number when
+# standard output is a terminal (-n, -N override). A file with a NUL byte is
+# binary: a walk skips it, and a named one reports that it matched instead
+# of printing its lines.
+#
+# Exit 0 when a line matched, 1 when none did, 2 on a usage error, a bad
+# pattern or a file that couldn't be read. `/bin/rg` is this same program.
 
-import ritzlib.errno { Errno }
-import ritzlib.gvec { Vec }
+import ritzlib.fs { is_dir, is_file, path_basename, path_join }
+import ritzlib.glob { Glob, glob_compile }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.regex {
+    Regex, RegexCase, RegexError, RegexMatch, RegexSyntax, regex_compile_with, regex_compile_words
+}
 import ritzlib.result { Result }
-import ritzlib.span { Span }
-import ritzlib.string { String, string_new }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.tty { is_terminal }
+import coreutils.dirnames { DirNames, dir_names }
+import coreutils.gnu_args { CommandLine, FlagDef, FlagHit, gnu_usage_error, read_flags }
 import coreutils.tool {
-    EXIT_FAIL, EXIT_OK, EXIT_USAGE, ToolOutput,
-    help_output, input_paths, read_input, wants_help
+    EXIT_FAIL, EXIT_OK, EXIT_USAGE, ToolOutput, help_output, read_input
 }
 
-const FIRST_FILE: i64 = 2
+const STDIN_PATH: StrView = "-"
+const STDIN_NAME: StrView = "<stdin>"
+const STDIN_FD: i32 = 0
+const STDOUT_FD: i32 = 1
 
-const USAGE: StrView = "ritzgrep: print the lines that contain a literal pattern\nusage: ritzgrep PATTERN [FILE]...\n"
+const USAGE: StrView = "ritzgrep: search files for a regular expression, as ripgrep does\nusage: ritzgrep [OPTION]... PATTERN [PATH]...\n       ritzgrep [OPTION]... -e PATTERN... [PATH]...\n\n  -e, --regexp=PATTERN     a pattern; may be given more than once\n  -F, --fixed-strings      the patterns are literal strings\n  -i, --ignore-case        letters match in either case\n  -S, --smart-case         ignore case unless a pattern has an uppercase letter\n  -s, --case-sensitive     letters match in their own case (the default)\n  -w, --word-regexp        match whole words only\n  -v, --invert-match       print the lines that don't match\n  -c, --count              print each file's count of matching lines\n  -l, --files-with-matches print only the paths of files that match\n  -o, --only-matching      print each match on a line of its own\n  -q, --quiet              print nothing; exit 0 on a match\n  -n, --line-number        number each line (the default on a terminal)\n  -N, --no-line-number     don't number lines\n  -H, --with-filename      give each line its path\n  -I, --no-filename        don't give lines their path\n  -g, --glob=GLOB          search only the walked files GLOB matches; !GLOB drops them\n      --hidden             walk hidden files and directories too\n  -h, --help               print this help\n"
 
-# The logical lines of `text` whose contents contain `pattern`, each with
-# the newline it had. Empty when nothing matches. An empty pattern matches
-# every line, and a matching empty line is a newline.
-pub fn matching_lines(text: StrView, pattern: StrView) -> String
+const FLAG_REGEXP: i64 = 0
+const FLAG_FIXED: i64 = 1
+const FLAG_IGNORE_CASE: i64 = 2
+const FLAG_SMART_CASE: i64 = 3
+const FLAG_CASE_SENSITIVE: i64 = 4
+const FLAG_WORD: i64 = 5
+const FLAG_INVERT: i64 = 6
+const FLAG_COUNT: i64 = 7
+const FLAG_FILES: i64 = 8
+const FLAG_ONLY: i64 = 9
+const FLAG_QUIET: i64 = 10
+const FLAG_NUMBER: i64 = 11
+const FLAG_NO_NUMBER: i64 = 12
+const FLAG_WITH_NAME: i64 = 13
+const FLAG_NO_NAME: i64 = 14
+const FLAG_GLOB: i64 = 15
+const FLAG_HIDDEN: i64 = 16
+const FLAG_HELP: i64 = 17
+
+const RG_FLAGS: [18]FlagDef = [
+    FlagDef { short: 'e', long: "regexp", takes_value: true },
+    FlagDef { short: 'F', long: "fixed-strings", takes_value: false },
+    FlagDef { short: 'i', long: "ignore-case", takes_value: false },
+    FlagDef { short: 'S', long: "smart-case", takes_value: false },
+    FlagDef { short: 's', long: "case-sensitive", takes_value: false },
+    FlagDef { short: 'w', long: "word-regexp", takes_value: false },
+    FlagDef { short: 'v', long: "invert-match", takes_value: false },
+    FlagDef { short: 'c', long: "count", takes_value: false },
+    FlagDef { short: 'l', long: "files-with-matches", takes_value: false },
+    FlagDef { short: 'o', long: "only-matching", takes_value: false },
+    FlagDef { short: 'q', long: "quiet", takes_value: false },
+    FlagDef { short: 'n', long: "line-number", takes_value: false },
+    FlagDef { short: 'N', long: "no-line-number", takes_value: false },
+    FlagDef { short: 'H', long: "with-filename", takes_value: false },
+    FlagDef { short: 'I', long: "no-filename", takes_value: false },
+    FlagDef { short: 'g', long: "glob", takes_value: true },
+    FlagDef { short: 0, long: "hidden", takes_value: false },
+    FlagDef { short: 'h', long: "help", takes_value: false }
+]
+
+# The characters a literal pattern escapes to stay literal in Extended.
+const REGEX_SPECIALS: StrView = "\\.[]()|*+?^${"
+
+# Which of a program's standard streams are terminals: the defaults that
+# depend on them (what no path means, numbering lines) follow ripgrep's.
+pub struct Terminals
+    stdin: bool
+    stdout: bool
+
+impl Terminals
+    # The process's own streams.
+    pub fn detect() -> Terminals
+        Terminals { stdin: is_terminal(STDIN_FD), stdout: is_terminal(STDOUT_FD) }
+
+    # Neither stream a terminal: a pipe in and out, as in a script.
+    pub fn piped() -> Terminals
+        Terminals { stdin: false, stdout: false }
+
+# How a pattern's text is read.
+enum PatternKind
+    Regex               # an Extended regular expression
+    Fixed               # -F: a literal string
+
+# How letters match.
+enum CaseMode
+    Sensitive
+    Insensitive
+    Smart               # insensitive unless the pattern has an uppercase letter
+
+# How each pattern on a command line is compiled.
+struct PatternSpec
+    kind: PatternKind
+    case: CaseMode
+    words: bool         # -w: whole words only
+
+# What is printed for a file.
+enum Report
+    Lines               # each selected line
+    Matches             # -o: each match, on a line of its own
+    Counts              # -c: the number of selected lines
+    Files               # -l: the path, once
+    Quiet               # -q: nothing
+
+# Where a file came from: named on the command line, or met in a walk.
+enum Origin
+    Named
+    Walked
+
+# One -g filter.
+struct PathGlob
+    glob: Glob
+    exclude: bool       # `!GLOB`: drop what it matches
+    whole_path: bool    # the glob has a `/`: it matches the path, not the name
+
+# A search the command line asked for. `patterns` are compiled; a line is
+# selected when any matches it (or, with `invert`, none does).
+struct Search
+    which: StrView              # the program's name, for its messages: a view of argv
+    patterns: Vec<Regex>
+    invert: bool
+    report: Report
+    numbers: bool
+    names: bool
+    hidden: bool
+    globs: Vec<PathGlob>
+
+# Why a command line is refused.
+enum RgError
+    Flags(String)               # the flag parser's message
+    NoPattern
+    BadPattern(StrView, RegexError)   # the pattern as given, and why
+
+impl RgError
+    # The message for the program named `which`.
+    fn describe(self: RgError, which: StrView) -> String
+        match self
+            Flags(text) => text
+            NoPattern => gnu_usage_error(which, "no pattern given")
+            BadPattern(pattern, e) =>
+                let why: StrView = e.message()
+                let at: i64 = e.pos
+                var out: String = string_new()
+                format_into(@&out, "{which}: regex parse error in '{pattern}' at byte {at}: ")
+                format_into(@&out, "{why}\n")
+                out
+
+# A command line read: the search and the paths to search.
+struct Request
+    search: Search
+    paths: Vec<StrView>         # views of argv
+    implicit_root: bool         # no path, standard input a terminal: walk "."
+
+# ---------------------------------------------------------------------------
+# Patterns
+# ---------------------------------------------------------------------------
+
+# True when `pattern` has an uppercase letter that is not part of an escape
+# (\W \S \B \D name classes, not letters): ripgrep's smart case test.
+fn has_uppercase(pattern: StrView, kind: PatternKind) -> bool
+    var i: i64 = 0
+    while i < pattern.len
+        let b: u8 = pattern.get(i)
+        if b == '\\' and kind == PatternKind.Regex
+            i += 2
+            continue
+        if b >= 'A' and b <= 'Z'
+            return true
+        i += 1
+    false
+
+# `text` as an Extended pattern matching exactly it.
+fn escape_literal(text: StrView) -> String
     var out: String = string_new()
-    var start: i64 = 0
-    for i in 0..text.len
-        if text.get(i) == '\n'
-            if text.slice(start, i).contains(pattern)
-                out.push_str(text.slice(start, i + 1))
-            start = i + 1
-    if start < text.len
-        let tail: StrView = text.skip(start)
-        if tail.contains(pattern)
-            out.push_str(tail)
+    for b in text
+        if REGEX_SPECIALS.find_byte(b) < REGEX_SPECIALS.len
+            out.push('\\')
+        out.push(b)
     out
 
-fn usage(which: StrView) -> ToolOutput
-    var err: String = string_new()
-    format_into(@&err, "usage: {which} PATTERN [FILE]...\n")
-    ToolOutput.new(EXIT_USAGE, string_new(), err)
+fn compile_pattern(pattern: StrView, spec: @PatternSpec) -> Result<Regex, RegexError>
+    let upper: bool = has_uppercase(pattern, spec.kind)
+    let case: RegexCase = match spec.case
+        CaseMode.Sensitive => RegexCase.Respect
+        CaseMode.Insensitive => RegexCase.Ignore
+        CaseMode.Smart => if upper then RegexCase.Respect else RegexCase.Ignore
+    match spec.kind
+        PatternKind.Regex => compile_source(pattern, case, spec.words)
+        PatternKind.Fixed =>
+            let escaped: String = escape_literal(pattern)
+            compile_source(escaped.as_view(), case, spec.words)
 
-fn search_one(path: StrView, pattern: StrView) -> Result<String, Errno>
-    let text: String = read_input(path)?
-    Ok(matching_lines(text.as_view(), pattern))
+# `source`, an Extended pattern, compiled; to whole words only with -w.
+fn compile_source(source: StrView, case: RegexCase, words: bool) -> Result<Regex, RegexError>
+    if words
+        return regex_compile_words(source, RegexSyntax.Extended, case)
+    regex_compile_with(source, RegexSyntax.Extended, case)
 
-# `ritzgrep`'s output for `args` (argv, including the program name).
-pub fn ritzgrep_run(args: Span<StrView>) -> ToolOutput
-    if wants_help(args)
-        return help_output(USAGE)
-    if args.len < FIRST_FILE
-        return usage("ritzgrep")
-    let which: StrView = args[0]
-    let pattern: StrView = args[1]
-    var result: ToolOutput = ToolOutput.empty()
-    var hit: bool = false
-    var failed: bool = false
-    let paths: Vec<StrView> = input_paths(args, FIRST_FILE)
+# The case mode the last of -i, -S and -s asked for.
+fn case_mode(line: @CommandLine) -> CaseMode
+    var mode: CaseMode = CaseMode.Sensitive
+    for i in 0..line.hits.len()
+        let flag: i64 = line.hits.get(i).flag
+        if flag == FLAG_IGNORE_CASE
+            mode = CaseMode.Insensitive
+        else if flag == FLAG_SMART_CASE
+            mode = CaseMode.Smart
+        else if flag == FLAG_CASE_SENSITIVE
+            mode = CaseMode.Sensitive
+    mode
+
+# Whichever of `on` and `off` was given last; `default` when neither was.
+fn last_switch(line: @CommandLine, on: i64, off: i64, default: bool) -> bool
+    var value: bool = default
+    for i in 0..line.hits.len()
+        let flag: i64 = line.hits.get(i).flag
+        if flag == on
+            value = true
+        else if flag == off
+            value = false
+    value
+
+fn report_of(line: @CommandLine) -> Report
+    if line.has(FLAG_QUIET)
+        return Report.Quiet
+    if line.has(FLAG_FILES)
+        return Report.Files
+    if line.has(FLAG_COUNT)
+        return Report.Counts
+    if line.has(FLAG_ONLY)
+        return Report.Matches
+    Report.Lines
+
+fn path_glob(text: StrView) -> PathGlob
+    let exclude: bool = text.starts_with("!")
+    let body: StrView = if exclude then text.skip(1) else text
+    let whole_path: bool = body.find_byte('/') < body.len
+    PathGlob { glob: glob_compile(body), exclude: exclude, whole_path: whole_path }
+
+# The search and paths the command line `line` asks for.
+fn read_request(line: @CommandLine, which: StrView, terms: Terminals) -> Result<Request, RgError>
+    var texts: Vec<StrView> = vec_new<StrView>()
+    var globs: Vec<PathGlob> = vec_new<PathGlob>()
+    for i in 0..line.hits.len()
+        let hit: FlagHit = line.hits.get(i)
+        if hit.flag == FLAG_REGEXP
+            texts.push(hit.value)
+        else if hit.flag == FLAG_GLOB
+            globs.push(path_glob(hit.value))
+    var first_path: i64 = 0
+    if texts.is_empty()
+        if line.operands.is_empty()
+            return Err(RgError.NoPattern)
+        texts.push(line.operands.get(0))
+        first_path = 1
+    let spec: PatternSpec = PatternSpec {
+        kind: if line.has(FLAG_FIXED) then PatternKind.Fixed else PatternKind.Regex,
+        case: case_mode(line),
+        words: line.has(FLAG_WORD)
+    }
+    var patterns: Vec<Regex> = vec_new<Regex>()
+    for i in 0..texts.len()
+        let text: StrView = texts.get(i)
+        match compile_pattern(text, @spec)
+            Ok(re) => patterns.push(re)
+            Err(e) => return Err(RgError.BadPattern(text, e))
+    var paths: Vec<StrView> = vec_new<StrView>()
+    for i in first_path..line.operands.len()
+        paths.push(line.operands.get(i))
+    let implicit_root: bool = paths.is_empty() and terms.stdin
+    if paths.is_empty() and not terms.stdin
+        paths.push(STDIN_PATH)
+    var many: bool = implicit_root or paths.len() > 1
     for i in 0..paths.len()
-        let path: StrView = paths.get(i)
-        match search_one(path, pattern)
-            Ok(matched) =>
-                if matched.len() > 0
-                    hit = true
-                result.out.push_string(@matched)
+        if is_dir(paths.get(i))
+            many = true
+    let search: Search = Search {
+        which: which,
+        patterns: patterns,
+        invert: line.has(FLAG_INVERT),
+        report: report_of(line),
+        numbers: last_switch(line, FLAG_NUMBER, FLAG_NO_NUMBER, terms.stdout),
+        names: last_switch(line, FLAG_WITH_NAME, FLAG_NO_NAME, many),
+        hidden: line.has(FLAG_HIDDEN),
+        globs: globs
+    }
+    Ok(Request { search: search, paths: paths, implicit_root: implicit_root })
+
+# ---------------------------------------------------------------------------
+# Matching
+# ---------------------------------------------------------------------------
+
+impl Search
+    # The leftmost match of any pattern in `line` at or after `from`, the
+    # longest of those starting there.
+    fn first_match(self: @Search, line: [u8], from: i64) -> Option<RegexMatch>
+        var best: Option<RegexMatch> = None
+        for k in 0..self.patterns.len()
+            match self.patterns[k].find_from(line, from)
+                Some(m) =>
+                    let better: bool = match best
+                        Some(b) => m.start < b.start or (m.start == b.start and m.end > b.end)
+                        None => true
+                    if better
+                        best = Some(m)
+                None => pass
+        best
+
+    fn selects(self: @Search, line: StrView) -> bool
+        self.first_match(span_from_strview(line), 0).is_some() != self.invert
+
+    # Whether a walk searches the file `path`, named `name`: what the
+    # include globs keep (all, when there are none) and no exclude drops.
+    fn keeps_file(self: @Search, path: StrView, name: StrView) -> bool
+        var included: bool = true
+        for k in 0..self.globs.len()
+            if not self.globs[k].exclude
+                included = false
+        for k in 0..self.globs.len()
+            let subject: StrView = if self.globs[k].whole_path then path else name
+            if self.globs[k].glob.matches(subject)
+                if self.globs[k].exclude
+                    return false
+                included = true
+        included
+
+    # Whether a walk enters the directory `path`, named `name`.
+    fn enters(self: @Search, path: StrView, name: StrView) -> bool
+        if name.starts_with(".") and not self.hidden
+            return false
+        for k in 0..self.globs.len()
+            let subject: StrView = if self.globs[k].whole_path then path else name
+            if self.globs[k].exclude and self.globs[k].glob.matches(subject)
+                return false
+        true
+
+    # The `path:` and `number:` a line starts with.
+    fn prefix(self: @Search, out: @&String, path: StrView, number: i64)
+        if self.names
+            out.push_str(path)
+            out.push(':')
+        if self.numbers
+            out.push_i64(number)
+            out.push(':')
+
+    # `line`, its prefix and a newline.
+    fn push_line(self: @Search, out: @&String, path: StrView, number: i64, line: StrView)
+        self.prefix(out, path, number)
+        out.push_str(line)
+        out.push('\n')
+
+    # Each match of `line` on a line of its own; an empty match prints
+    # nothing.
+    fn push_matches(self: @Search, out: @&String, path: StrView, number: i64, line: StrView)
+        let bytes: [u8] = span_from_strview(line)
+        var from: i64 = 0
+        while from <= line.len
+            match self.first_match(bytes, from)
+                Some(m) =>
+                    if m.end > m.start
+                        self.prefix(out, path, number)
+                        out.push_str(line.slice(m.start, m.end))
+                        out.push('\n')
+                        from = m.end
+                    else
+                        from = m.end + 1
+                None => break
+
+    # The report on `text`, the contents of the file shown as `path`, in
+    # `out`. The number of lines selected.
+    fn search_text(self: @Search, out: @&String, path: StrView, text: StrView) -> i64
+        var selected: i64 = 0
+        var start: i64 = 0
+        var number: i64 = 0
+        while start < text.len
+            let nl: i64 = start + text.skip(start).find_byte('\n')
+            let line: StrView = text.slice(start, nl)
+            start = nl + 1
+            number += 1
+            if not self.selects(line)
+                continue
+            selected += 1
+            match self.report
+                Report.Lines => self.push_line(out, path, number, line)
+                Report.Matches =>
+                    if self.invert
+                        self.push_line(out, path, number, line)
+                    else
+                        self.push_matches(out, path, number, line)
+                Report.Counts => pass
+                # One selected line settles these.
+                Report.Files | Report.Quiet => return selected
+        selected
+
+    # Search the file at `path`, adding its report to `result`. True when a
+    # line was selected.
+    fn search_file(self: @Search, path: StrView, origin: Origin, result: @&ToolOutput) -> bool
+        let text: String = match read_input(path)
+            Ok(t) => t
             Err(e) =>
-                result.read_error(which, path, e)
-                failed = true
-    result.status = EXIT_FAIL
-    if failed
-        result.status = EXIT_USAGE
-    else if hit
-        result.status = EXIT_OK
+                result.read_error(self.which, path, e)
+                result.status = EXIT_USAGE
+                return false
+        let shown: StrView = if path.eq(STDIN_PATH) then STDIN_NAME else path
+        let nul: i64 = text.as_view().find_byte(0)
+        let binary: bool = nul < text.len()
+        if binary and origin == Origin.Walked
+            return false
+        var out: String = string_new()
+        let selected: i64 = self.search_text(@&out, shown, text.as_view())
+        if selected == 0
+            return false
+        if binary
+            out.clear()
+        match self.report
+            Report.Lines | Report.Matches =>
+                if binary
+                    if self.names
+                        format_into(@&out, "{shown}: ")
+                    out.push_str("binary file matches ")
+                    format_into(@&out, "(found \"\\0\" byte around offset {nul})\n")
+            Report.Counts =>
+                if self.names
+                    format_into(@&out, "{shown}:")
+                out.push_i64(selected)
+                out.push('\n')
+            Report.Files =>
+                format_into(@&out, "{shown}\n")
+            Report.Quiet => pass
+        result.emit(out.as_view())
+        true
+
+    # Search the tree at `dir` ("" for the working directory, its paths
+    # shown without a `./`). True when a line was selected.
+    fn search_dir(self: @Search, dir: StrView, result: @&ToolOutput) -> bool
+        let opened: StrView = if dir.is_empty() then "." else dir
+        let names: DirNames = match dir_names(opened)
+            Ok(listing) => listing
+            Err(e) =>
+                result.read_error(self.which, opened, e)
+                result.status = EXIT_USAGE
+                return false
+        var hit: bool = false
+        for i in 0..names.len()
+            let name: StrView = names.name(i)
+            let child: String = if dir.is_empty() then string_from(name) else path_join(dir, name)
+            if self.search_walked(child.as_view(), name, result)
+                hit = true
+        hit
+
+    # A path a walk met: a directory to enter or a file to search.
+    fn search_walked(self: @Search, path: StrView, name: StrView, result: @&ToolOutput) -> bool
+        if is_dir(path)
+            if not self.enters(path, name)
+                return false
+            return self.search_dir(path, result)
+        if name.starts_with(".") and not self.hidden
+            return false
+        # Links, devices, sockets and fifos are left alone.
+        if not is_file(path) or not self.keeps_file(path, name)
+            return false
+        self.search_file(path, Origin.Walked, result)
+
+fn search_named(search: @Search, path: StrView, result: @&ToolOutput) -> bool
+    if not path.eq(STDIN_PATH) and is_dir(path)
+        return search.search_dir(path, result)
+    search.search_file(path, Origin.Named, result)
+
+fn refused(error: RgError, which: StrView) -> ToolOutput
+    ToolOutput.new(EXIT_USAGE, string_new(), error.describe(which))
+
+# `ritzgrep`'s run over `args` (argv, the program name first), its
+# defaults set by `terms`. A live run writes as it goes; else the output is
+# collected for the caller.
+pub fn ritzgrep_with(args: Span<StrView>, terms: Terminals, live: bool) -> ToolOutput
+    let which: StrView = if args.len > 0 then path_basename(args[0]) else "ritzgrep"
+    let line: CommandLine = match read_flags(args.from(1), @RG_FLAGS)
+        Ok(l) => l
+        Err(e) => return refused(RgError.Flags(e.describe(which)), which)
+    if line.has(FLAG_HELP)
+        return help_output(USAGE)
+    let request: Request = match read_request(@line, which, terms)
+        Ok(r) => r
+        Err(e) => return refused(e, which)
+    var result: ToolOutput = if live then ToolOutput.live() else ToolOutput.empty()
+    var hit: bool = false
+    if request.implicit_root
+        hit = request.search.search_dir("", @&result)
+    for i in 0..request.paths.len()
+        if search_named(@request.search, request.paths.get(i), @&result)
+            hit = true
+    if result.status != EXIT_USAGE
+        result.status = if hit then EXIT_OK else EXIT_FAIL
     result
+
+# `ritzgrep`'s output for `args`, as a script piping in and out sees it.
+pub fn ritzgrep_run(args: Span<StrView>) -> ToolOutput
+    ritzgrep_with(args, Terminals.piped(), false)
