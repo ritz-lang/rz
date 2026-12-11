@@ -1,0 +1,145 @@
+# classes: the grammar's actions for classes, `super`, and async functions.
+# Each takes the parse handles its alternative read and returns the handle of
+# the node it adds (lib/js/handles.ritz).
+#
+# A class's constructor is always its first member: the one it writes, or the
+# one the language gives it (an empty body, or in a derived class a `super`
+# call passing every argument on). A class declaration is a `let` binding of
+# the class. An async function's body throws a TypeError before its first
+# statement: settling its promise needs a job queue the engine lacks.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import lib.ast { FunctionKind, Node, NodeId, PropertyKind, VarKind }
+import ast { Parser }
+import handles {
+    add_node, fail_parse, keep_parsed, name_text, node_of, optional_node, parsed_function_node,
+    run_from, run_of,
+}
+import tokens_gen
+
+const CONSTRUCTOR: StrView = "constructor"
+const ASYNC_UNSUPPORTED: StrView = "async functions need a job queue, which z8 does not have yet"
+
+# `class Name extends Base { members }`, bound as `let Name`.
+pub fn build_class_declaration(p: *Parser, name: JsToken, heritage: i32, members: Vec<i32>) -> i32
+    let text: StrView = match name_text(p, name)
+        Some(found) => found
+        None => return fail_parse(p, name, "invalid escape in a class name")
+    let class: i32 = class_node(p, Some(text), heritage, members)
+    let target: i32 = add_node(p, Node.Identifier(text))
+    let declarator: i32 = add_node(p, Node.VariableDeclarator(node_of(p, target), Some(node_of(p, class))))
+    var one: Vec<i32> = vec_new<i32>()
+    one.push(declarator)
+    add_node(p, Node.VariableDeclaration(VarKind.Let, run_from(p, @one)))
+
+# `class Name? extends Base? { members }`; `name` is the next token when the
+# class has none.
+pub fn build_class_expression(p: *Parser, name: JsToken, heritage: i32, members: Vec<i32>) -> i32
+    if name.kind != TOK_IDENT
+        return class_node(p, None, heritage, members)
+    match name_text(p, name)
+        Some(text) => class_node(p, Some(text), heritage, members)
+        None => fail_parse(p, name, "invalid escape in a class name")
+
+pub fn build_static_member(p: *Parser, member: i32) -> i32
+    add_node(p, Node.StaticMember(node_of(p, member)))
+
+pub fn build_super_call(p: *Parser, args: i32) -> i32
+    add_node(p, Node.SuperCall(run_of(p, args)))
+
+pub fn build_super_member(p: *Parser, name: JsToken) -> i32
+    match name_text(p, name)
+        Some(text) => add_node(p, Node.SuperMember(text))
+        None => fail_parse(p, name, "invalid escape in a property name")
+
+pub fn build_await(p: *Parser, operand: i32) -> i32
+    add_node(p, Node.Await(node_of(p, operand)))
+
+pub fn build_async_function_declaration(p: *Parser, name: JsToken, params: i32, body: i32) -> i32
+    match name_text(p, name)
+        Some(text) =>
+            parsed_function_node(p, FunctionKind.Declaration, Some(text), params, async_body(p, body))
+        None => fail_parse(p, name, "invalid escape in a function name")
+
+# `async function name? (params) { body }`; `name` is the `(` when there is none.
+pub fn build_async_function_expression(p: *Parser, name: JsToken, params: i32, body: i32) -> i32
+    if name.kind != TOK_IDENT
+        return parsed_function_node(p, FunctionKind.Expression, None, params, async_body(p, body))
+    match name_text(p, name)
+        Some(text) =>
+            parsed_function_node(p, FunctionKind.Expression, Some(text), params, async_body(p, body))
+        None => fail_parse(p, name, "invalid escape in a function name")
+
+# The Class node: the constructor the source writes, or the default one,
+# followed by every other member in source order.
+fn class_node(p: *Parser, name: Option<StrView>, heritage: i32, members: Vec<i32>) -> i32
+    var ordered: Vec<i32> = vec_new<i32>()
+    var constructor: i32 = 0
+    for i in 0..members.len
+        let member: i32 = members.get(i)
+        if constructor == 0 and is_constructor(p, node_of(p, member))
+            constructor = member
+        else
+            ordered.push(member)
+    if constructor == 0
+        constructor = default_constructor(p, heritage != 0)
+    var all: Vec<i32> = vec_new<i32>()
+    all.push(constructor)
+    for i in 0..ordered.len
+        all.push(ordered.get(i))
+    add_node(p, Node.Class(name, optional_node(p, heritage), run_from(p, @all)))
+
+# True for a method keyed `constructor` (not a static one, nor an accessor).
+fn is_constructor(p: *Parser, member: NodeId) -> bool
+    match p.tree.node(member)
+        Some(node) =>
+            match node
+                Property(kind, key, _) =>
+                    if kind != PropertyKind.Init
+                        return false
+                    match p.tree.node(key)
+                        Some(key_node) =>
+                            match key_node
+                                Identifier(text) => text.eq(CONSTRUCTOR)
+                                StringLiteral(text) => text.eq(CONSTRUCTOR)
+                                _ => false
+                        None => false
+                _ => false
+        None => false
+
+# `constructor() {}`, or `constructor(...args) { super(...args) }` when the
+# class extends another.
+fn default_constructor(p: *Parser, derived: bool) -> i32
+    var statements: Vec<i32> = vec_new<i32>()
+    if derived
+        let forwarded: i32 = add_node(p, Node.ForwardArguments)
+        let spread: i32 = add_node(p, Node.Spread(node_of(p, forwarded)))
+        var args: Vec<i32> = vec_new<i32>()
+        args.push(spread)
+        let call: i32 = add_node(p, Node.SuperCall(run_from(p, @args)))
+        statements.push(add_node(p, Node.ExpressionStatement(node_of(p, call))))
+    let body: i32 = add_node(p, Node.Block(run_from(p, @statements)))
+    let function: i32 = parsed_function_node(p, FunctionKind.Expression, None, 0, body)
+    let key: i32 = add_node(p, Node.Identifier(CONSTRUCTOR))
+    add_node(p, Node.Property(PropertyKind.Init, node_of(p, key), node_of(p, function)))
+
+# `body` with `throw new TypeError(...)` before its first statement.
+fn async_body(p: *Parser, body: i32) -> i32
+    let class: i32 = add_node(p, Node.Identifier("TypeError"))
+    let message: i32 = add_node(p, Node.StringLiteral(ASYNC_UNSUPPORTED))
+    var args: Vec<i32> = vec_new<i32>()
+    args.push(message)
+    let error: i32 = add_node(p, Node.New(node_of(p, class), run_from(p, @args)))
+    let throw: i32 = add_node(p, Node.Throw(node_of(p, error)))
+    var statements: Vec<NodeId> = vec_new<NodeId>()
+    statements.push(node_of(p, throw))
+    let block: NodeId = node_of(p, body)
+    let count: i64 = p.tree.child_count(block)
+    for at in 0..count
+        match p.tree.child(block, at)
+            Some(statement) => statements.push(statement)
+            None => pass
+    add_node(p, Node.Block(p.tree.add_children(@statements)))

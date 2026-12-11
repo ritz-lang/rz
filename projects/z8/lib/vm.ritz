@@ -672,6 +672,12 @@ fn family_of(op: Opcode) -> Family
         Opcode.ForOfPrepare => Family.Enumerate
         Opcode.ForOfNext => Family.Enumerate
         Opcode.DeleteGlobal => Family.Binding
+        Opcode.DefineMethodConst => Family.Property
+        Opcode.SetPrototype => Family.Property
+        Opcode.GetPrototype => Family.Property
+        Opcode.ArgumentsArray => Family.Load
+        Opcode.MakeMethod => Family.Load
+        Opcode.LoadHomeObject => Family.Load
 
 # Call, CallMethod or Construct: callee in `a`, `c` arguments from `b`, the
 # result back into `a`; a method's receiver is the register before `b`. The
@@ -763,8 +769,28 @@ fn load_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> R
         Opcode.LoadCallee => s.stack[f].callee
         Opcode.MakeClosure => make_closure_at(s, f, code_index, insn.b as i64)?
         Opcode.CreateArguments => arguments_object(s, f)?
+        Opcode.ArgumentsArray => arguments_array(s, f)?
+        Opcode.MakeMethod =>
+            let home: HeapHandle = object_handle(get_reg(s, f, insn.c as i64)?)?
+            make_function_at(s, f, code_index, insn.b as i64, Some(home))?
+        Opcode.LoadHomeObject =>
+            match s.functions.resolve(s.stack[f].callee)
+                Some(info) =>
+                    match info.home_object
+                        Some(home) => Value.from_object(home)
+                        None => Value.from_undefined()
+                None => Value.from_undefined()
         _ => return Err(internal("a load step was handed another opcode"))
     set_reg(s, f, a, v)
+
+# The arguments of frame `f` as a new array.
+fn arguments_array<H: Host>(s: @&VmState<H>, f: i64) -> Result<Value, Abrupt>
+    let array: HeapHandle = realm_try(s, s.realm.new_array())?
+    let count: i64 = s.stack[f].args.len
+    for i in 0..count
+        let arg: Value = s.stack[f].args[i]
+        realm_try(s, s.realm.object_set_element(array, i, arg))?
+    Ok(Value.from_object(array))
 
 # The `arguments` of frame `f`: an ordinary object holding each argument
 # under its index, with a hidden `length` and `callee`. Changing it does not
@@ -939,6 +965,26 @@ fn property_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64,
             let key: PropertyKey = text_key(s, code_index, insn.c)?
             let v: Value = get_reg(s, f, b)?
             realm_try(s, s.realm.object_define(object, key, v, attributes_data()))
+        Opcode.DefineMethodConst =>
+            let object: HeapHandle = object_handle(get_reg(s, f, a)?)?
+            let key: PropertyKey = text_key(s, code_index, insn.c)?
+            let v: Value = get_reg(s, f, b)?
+            realm_try(s, s.realm.object_define(object, key, v, attributes_hidden()))
+        Opcode.SetPrototype =>
+            let object: HeapHandle = object_handle(get_reg(s, f, a)?)?
+            let prototype: Value = get_reg(s, f, b)?
+            match prototype.tag
+                ValueTag.Object =>
+                    realm_try(s, s.realm.object_set_prototype(object, Some(prototype.payload)))
+                ValueTag.Null =>
+                    realm_try(s, s.realm.object_set_prototype(object, None))
+                _ =>
+                    Err(raise(s, ErrorClass.TypeError, "Class extends value is not a constructor or null"))
+        Opcode.GetPrototype =>
+            let object: HeapHandle = object_handle(get_reg(s, f, b)?)?
+            match realm_try(s, s.realm.object_prototype_of(object))?
+                Some(prototype) => set_reg(s, f, a, Value.from_object(prototype))
+                None => set_reg(s, f, a, Value.from_null())
         Opcode.DefinePropertyComputed =>
             let object: HeapHandle = object_handle(get_reg(s, f, a)?)?
             let key: PropertyKey = to_property_key(s, get_reg(s, f, b)?)?
@@ -1542,6 +1588,13 @@ fn new_function_value<H: Host>(s: @&VmState<H>, bound: BoundCode) -> Result<Valu
 # enclosing function's binding, so its closure captures no `this` of its own.
 fn make_closure_at<H: Host>(s: @&VmState<H>, f: i64, code_index: i64,
                             index: i64) -> Result<Value, Abrupt>
+    make_function_at(s, f, code_index, index, None)
+
+# The function value for function `index` of the frame's program, closed
+# over the frame's scope; a method's `home` is the object `super` reads
+# through.
+fn make_function_at<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, index: i64,
+                             home: Option<HeapHandle>) -> Result<Value, Abrupt>
     if code_index < 0 or code_index >= s.program_base.len
         return Err(internal("the frame's code has no program"))
     let code: i64 = s.program_base[code_index] + index
@@ -1557,7 +1610,7 @@ fn make_closure_at<H: Host>(s: @&VmState<H>, f: i64, code_index: i64,
     new_function_value(s, BoundCode {
         code: code,
         env: s.stack[f].scope,
-        home_object: None,
+        home_object: home,
         kind: kind,
         strict: s.stack[f].strict,
         this: Value.from_undefined()

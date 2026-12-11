@@ -580,6 +580,8 @@ impl Compiler
                 match node
                     Identifier(name) =>
                         return name.eq("arguments")
+                    ForwardArguments =>
+                        return true
                     Function(kind, _, _, _) =>
                         if kind != FunctionKind.Arrow
                             return false
@@ -982,6 +984,18 @@ impl Compiler
                 self.compile_expression_statement(id, depth)
 
             TemplateLiteral(_) =>
+                self.compile_expression_statement(id, depth)
+            Class(_, _, _) =>
+                self.compile_expression_statement(id, depth)
+            StaticMember(_) =>
+                self.compile_expression_statement(id, depth)
+            SuperCall(_) =>
+                self.compile_expression_statement(id, depth)
+            SuperMember(_) =>
+                self.compile_expression_statement(id, depth)
+            Await(_) =>
+                self.compile_expression_statement(id, depth)
+            ForwardArguments =>
                 self.compile_expression_statement(id, depth)
 
     # Compile an expression for its value and discard it.
@@ -1707,6 +1721,20 @@ impl Compiler
                 self.compile_sequence(id, depth)
             TemplateLiteral(_) =>
                 self.compile_template(id, depth)
+            Class(name, heritage, _) =>
+                self.compile_class(id, name, heritage, depth)
+            StaticMember(_) =>
+                Err(CompileError.UnsupportedNode("a static member outside a class"))
+            SuperCall(_) =>
+                self.compile_super_call(id, depth)
+            SuperMember(name) =>
+                self.compile_super_member(name)
+            Await(operand) =>
+                self.compile_expression(operand, depth + 1)
+            ForwardArguments =>
+                let dst: i64 = self.alloc(1)?
+                self.emit1(Opcode.ArgumentsArray, dst)?
+                Ok(dst)
             RegExpLiteral(pattern, flags) =>
                 let dst: i64 = self.alloc(1)?
                 let pattern_index: i64 = self.intern_text(pattern)?
@@ -2266,6 +2294,8 @@ impl Compiler
                 match callee_node
                     Member(object, name) =>
                         self.compile_method_call(node_id, target, object, name, depth)
+                    SuperMember(name) =>
+                        self.compile_super_method_call(node_id, name, depth)
                     Index(object, key) =>
                         self.compile_computed_call(node_id, target.link, object, key, depth)
                     _ =>
@@ -2558,6 +2588,218 @@ impl Compiler
                     return Err(CompileError.MissingBinding("an array element"))
             self.release(dst + 1)
         Ok(())
+
+    # Compile a class: its constructor function, linked to `heritage`'s
+    # constructor and prototype when it extends one, then each method and
+    # accessor on the prototype, or with `static` on the constructor.
+    fn compile_class(self: @&Compiler, id: NodeId, name: Option<StrView>,
+                     heritage: Option<NodeId>, depth: i64) -> Result<i64, CompileError>
+        let dst: i64 = self.alloc(1)?
+        let parent_reg: i64 = self.alloc(1)?
+        let proto_reg: i64 = self.alloc(1)?
+        var first_member: i64 = 0
+        match heritage
+            Some(base) =>
+                let base_reg: i64 = self.compile_expression(base, depth + 1)?
+                self.emit2(Opcode.Move, parent_reg, base_reg)?
+                self.release(proto_reg + 1)
+                first_member = 1
+            None => pass
+        let constructor: NodeId = self.class_member_value(id, first_member)?
+        let function_index: i64 = self.compile_class_constructor(constructor, name, depth)?
+        self.emit2(Opcode.MakeClosure, dst, function_index)?
+        let prototype_key: i64 = self.intern_text("prototype")?
+        let get_slot: u32 = self.reserve_feedback()
+        self.emit_aux(Opcode.GetProperty, proto_reg, dst, prototype_key, get_slot)?
+        match heritage
+            Some(_) =>
+                let parent_proto: i64 = self.alloc(1)?
+                let parent_slot: u32 = self.reserve_feedback()
+                self.emit_aux(Opcode.GetProperty, parent_proto, parent_reg, prototype_key, parent_slot)?
+                self.emit2(Opcode.SetPrototype, proto_reg, parent_proto)?
+                self.emit2(Opcode.SetPrototype, dst, parent_reg)?
+                self.release(proto_reg + 1)
+            None => pass
+        let count: i64 = self.ast.child_count(id)
+        for at in (first_member + 1)..count
+            let member: NodeId = match self.ast.child(id, at)
+                Some(found) => found
+                None => return Err(CompileError.MissingBinding("a class member"))
+            match self.ast.node(member)
+                Some(member_node) =>
+                    match member_node
+                        Property(kind, key_id, value_id) =>
+                            self.compile_class_member(proto_reg, kind, key_id, value_id, depth)?
+                        StaticMember(inner) =>
+                            self.compile_static_member(dst, inner, depth)?
+                        EmptyStatement => pass
+                        _ => return Err(CompileError.UnsupportedNode("a class member that is not a method"))
+                None => return Err(CompileError.MissingBinding("a class member"))
+            self.release(proto_reg + 1)
+        self.release(dst + 1)
+        Ok(dst)
+
+    # Define the `static` member `inner` on the class constructor in `target`.
+    fn compile_static_member(self: @&Compiler, target: i64, inner: NodeId,
+                             depth: i64) -> Result<(), CompileError>
+        match self.ast.node(inner)
+            Some(inner_node) =>
+                match inner_node
+                    Property(kind, key_id, value_id) =>
+                        self.compile_class_member(target, kind, key_id, value_id, depth)
+                    _ => Err(CompileError.UnsupportedNode("a static member that is not a method"))
+            None => Err(CompileError.MissingBinding("a static member"))
+
+    # The Function node of the class `id`'s member at child `at`.
+    fn class_member_value(self: @Compiler, id: NodeId, at: i64) -> Result<NodeId, CompileError>
+        let member: NodeId = match self.ast.child(id, at)
+            Some(found) => found
+            None => return Err(CompileError.MissingBinding("a class constructor"))
+        match self.ast.node(member)
+            Some(node) =>
+                match node
+                    Property(_, _, value) => Ok(value)
+                    _ => Err(CompileError.UnsupportedNode("a class constructor that is not a method"))
+            None => Err(CompileError.MissingBinding("a class constructor"))
+
+    # Compile a class's constructor function; a named class is its name, and
+    # its body sees that name bound to the class.
+    fn compile_class_constructor(self: @&Compiler, function: NodeId, name: Option<StrView>,
+                                 depth: i64) -> Result<i64, CompileError>
+        match self.ast.node(function)
+            Some(node) =>
+                match node
+                    Function(kind, _, params, body) =>
+                        let index: i64 = self.compile_function_node(function, kind, name, params,
+                                                                    body, depth + 1)?
+                        match name
+                            Some(text) => self.functions[index].set_name(text)
+                            None => pass
+                        Ok(index)
+                    _ => Err(CompileError.UnsupportedNode("a class constructor that is not a function"))
+            None => Err(CompileError.MissingBinding("a class constructor"))
+
+    # Define one class member on `target`: a method, hidden from enumeration,
+    # or a getter or setter.
+    fn compile_class_member(self: @&Compiler, target: i64, kind: PropertyKind, key_id: NodeId,
+                            value_id: NodeId, depth: i64) -> Result<(), CompileError>
+        match kind
+            PropertyKind.Get | PropertyKind.Set =>
+                return self.compile_property(target, kind, key_id, value_id, depth)
+            PropertyKind.Init => pass
+        self.require_function(value_id, "a class method that is not a function")?
+        let key_name: Option<StrView> = match self.ast.node(key_id)
+            Some(key_node) =>
+                match key_node
+                    Identifier(text) => Some(text)
+                    StringLiteral(text) => Some(text)
+                    _ => None
+            None => return Err(CompileError.MissingBinding("a method key"))
+        match key_name
+            Some(text) =>
+                let key: i64 = self.intern_text(text)?
+                let value_reg: i64 = self.compile_method_value(value_id, target, depth)?
+                self.emit3(Opcode.DefineMethodConst, target, value_reg, key)?
+            None =>
+                let key_reg: i64 = self.compile_expression(key_id, depth + 1)?
+                let value_reg: i64 = self.compile_method_value(value_id, target, depth)?
+                self.emit3(Opcode.DefinePropertyComputed, target, key_reg, value_reg)?
+        Ok(())
+
+    # A method's closure, which does not bind its key as its own name and
+    # reads `super` through `home`.
+    fn compile_method_value(self: @&Compiler, value_id: NodeId, home: i64,
+                            depth: i64) -> Result<i64, CompileError>
+        let function_index: i64 = self.compile_closure(value_id, OwnName.Unbound, depth + 2)?
+        let value_reg: i64 = self.alloc(1)?
+        self.emit3(Opcode.MakeMethod, value_reg, function_index, home)?
+        Ok(value_reg)
+
+    # `super.name`: the property of the running method's home object's
+    # prototype.
+    fn compile_super_member(self: @&Compiler, name: StrView) -> Result<i64, CompileError>
+        let dst: i64 = self.alloc(1)?
+        self.emit1(Opcode.LoadHomeObject, dst)?
+        self.emit2(Opcode.GetPrototype, dst, dst)?
+        let key: i64 = self.intern_text(name)?
+        let slot: u32 = self.reserve_feedback()
+        self.emit_aux(Opcode.GetProperty, dst, dst, key, slot)?
+        Ok(dst)
+
+    # `super.name(args)`: the parent's method, called with this method's `this`.
+    fn compile_super_method_call(self: @&Compiler, node_id: NodeId, name: StrView,
+                                 depth: i64) -> Result<i64, CompileError>
+        let argc: i64 = self.ast.child_count(node_id) - 1
+        let dst: i64 = self.alloc(1)?
+        let this_reg: i64 = self.alloc(1)?
+        let method_reg: i64 = self.compile_super_member(name)?
+        self.emit2(Opcode.Move, dst, method_reg)?
+        self.load_this(this_reg)?
+        self.release(this_reg + 1)
+        let arg_base: i64 = self.alloc(argc)?
+        for i in 0..argc
+            let arg_id: NodeId = match self.ast.child(node_id, i + 1)
+                Some(found) => found
+                None => return Err(CompileError.MissingBinding("an argument"))
+            let arg_reg: i64 = self.compile_expression(arg_id, depth + 1)?
+            self.emit2(Opcode.Move, arg_base + i, arg_reg)?
+        let slot: u32 = self.reserve_feedback()
+        self.emit_aux(Opcode.CallMethod, dst, arg_base, argc, slot)?
+        self.release(dst + 1)
+        Ok(dst)
+
+    # Load the running function's `this` into `dst`.
+    fn load_this(self: @&Compiler, dst: i64) -> Result<(), CompileError>
+        match self.resolve("this")
+            Some(found) =>
+                self.emit3(Opcode.LoadBinding, dst, found.depth, found.slot)?
+            None =>
+                self.emit1(Opcode.LoadThis, dst)?
+        Ok(())
+
+    # Compile `super(args)` in a derived constructor: the parent constructor
+    # (the running constructor's prototype) called with this constructor's
+    # `this`, which the call's value is.
+    fn compile_super_call(self: @&Compiler, id: NodeId, depth: i64) -> Result<i64, CompileError>
+        let dst: i64 = self.alloc(1)?
+        let this_reg: i64 = self.alloc(1)?
+        self.emit1(Opcode.LoadCallee, dst)?
+        self.emit2(Opcode.GetPrototype, dst, dst)?
+        self.load_this(this_reg)?
+        let argc: i64 = self.ast.child_count(id)
+        let slot: u32 = self.reserve_feedback()
+        if self.has_spread_child(id)
+            let args_reg: i64 = self.alloc(1)?
+            self.emit1(Opcode.NewArray, args_reg)?
+            self.push_elements(args_reg, id, 0, depth)?
+            self.emit_aux(Opcode.CallSpread, dst, args_reg, 0, slot)?
+        else
+            let arg_base: i64 = self.alloc(argc)?
+            for i in 0..argc
+                let arg_id: NodeId = match self.ast.child(id, i)
+                    Some(found) => found
+                    None => return Err(CompileError.MissingBinding("an argument"))
+                let arg_reg: i64 = self.compile_expression(arg_id, depth + 1)?
+                self.emit2(Opcode.Move, arg_base + i, arg_reg)?
+            self.emit_aux(Opcode.CallMethod, dst, arg_base, argc, slot)?
+        self.emit2(Opcode.Move, dst, this_reg)?
+        self.release(dst + 1)
+        Ok(dst)
+
+    # True when one of `id`'s children is a `...spread`.
+    fn has_spread_child(self: @Compiler, id: NodeId) -> bool
+        let count: i64 = self.ast.child_count(id)
+        for at in 0..count
+            match self.ast.child(id, at)
+                Some(child) =>
+                    match self.ast.node(child)
+                        Some(child_node) =>
+                            match child_node
+                                Spread(_) => return true
+                                _ => pass
+                        None => pass
+                None => pass
+        false
 
     # Compile an object literal, including spreads.
     fn compile_object(self: @&Compiler, node_id: NodeId, depth: i64) -> Result<i64, CompileError>
