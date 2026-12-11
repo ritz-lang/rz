@@ -1,0 +1,85 @@
+# projects/ssh/lib/input.ritz - local input onto a session channel
+#
+# What both binaries do with the bytes they read from stdin: pass them
+# through the `~` escapes when the terminal is raw, write them to the
+# channel, and send EOF when the input ends. Reading pauses while bytes
+# already written wait for the peer's window, so a pipe larger than the
+# window waits in the pipe, not in memory.
+
+import ritzlib.fd { fd_stderr }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+
+import ssh.connection { ChannelId, Connection, ConnectionError }
+import ssh.escape { ESCAPE_CHAR, ESCAPE_HELP, EscapeFilter, EscapeStep }
+
+# What forwarding one read asked for.
+pub enum Forwarded
+    Sent                        # what it held went to the channel
+    Disconnect                  # `~.`: the user asked to close the connection
+
+# The local input of one session channel.
+pub struct ChannelInput
+    open: bool                  # false once EOF was sent
+    escapes: bool               # read `~` escapes from what is typed
+    escape: EscapeFilter
+
+impl ChannelInput
+    # Open input, sent byte for byte until use_escapes.
+    pub fn new() -> ChannelInput
+        ChannelInput { open: true, escapes: false, escape: EscapeFilter.new() }
+
+    # Read `~` escapes from here on: the local terminal is raw.
+    pub fn use_escapes(self: @&ChannelInput)
+        self.escapes = true
+
+    # True while the input is open and nothing written to `channel` waits
+    # for the peer's window: the next read has somewhere to go.
+    pub fn wants_more(self: @ChannelInput, channels: @Connection, channel: ChannelId) -> bool
+        if not self.open
+            return false
+        channels.unsent(channel).unwrap_or(0) == 0
+
+    # Send what one read of the input held to `channel`, through the escapes
+    # when they apply. Disconnect on `~.`; the bytes before it are sent first.
+    pub fn forward(self: @&ChannelInput, channels: @&Connection, channel: ChannelId,
+                   read: [u8]) -> Forwarded
+        if not self.escapes
+            ignore_closed(channels.write(channel, read))
+            return Forwarded.Sent
+        var out: Vec<u8> = vec_new<u8>()
+        var asked: Forwarded = Forwarded.Sent
+        for b in read
+            match self.escape.step(b)
+                Pass => out.push(b)
+                PassWithEscape =>
+                    out.push(ESCAPE_CHAR)
+                    out.push(b)
+                Hold => pass
+                Help => show_help()
+                Disconnect =>
+                    asked = Forwarded.Disconnect
+                    break
+        if out.len() > 0
+            ignore_closed(channels.write(channel, span_from_vec<u8>(@out)))
+        asked
+
+    # The input ended: EOF on `channel`, once.
+    pub fn end(self: @&ChannelInput, channels: @&Connection, channel: ChannelId)
+        if not self.open
+            return
+        self.open = false
+        ignore_closed(channels.send_eof(channel))
+
+fn show_help()
+    match fd_stderr().write_all(ESCAPE_HELP.as_bytes())
+        Ok(_) => pass
+        Err(_) => pass
+
+# A channel the server already closed takes nothing; its Closed event ends
+# the session, so the refusal itself ends nothing.
+fn ignore_closed(sent: Result<(), ConnectionError>)
+    match sent
+        Ok(_) => pass
+        Err(_) => pass
