@@ -804,6 +804,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # self.constants drops signedness, so without this a `const M: u8 =
         # 200` was widened with sext (200 -> -56) at its use sites (#2170).
         self.const_ritz_types: Dict[str, rast.Type] = {}
+        # The evaluator over those two maps, built on first use and dropped
+        # by `_define_const` whenever either changes (AGAST #6265).
+        self._const_eval: Optional[ConstEvaluator] = None
         self.globals: Dict[str, Tuple[ir.GlobalVariable, ir.Type]] = {}  # name -> (gvar, type)
         self.extern_fns: Dict[str, ir.Function] = {}
         # AGAST #1736: IR function -> struct type it returns via sret, and
@@ -1877,8 +1880,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 return self._const_str_ptr(expr.value)
             if isinstance(expr, rast.Cast):
                 # `4096 as *u8`: the address (AGAST #1539); 0 is null.
-                addr = ConstEvaluator(self._known_int_consts(),
-                                      self._u64_const_names()).try_evaluate(expr.expr)
+                addr = self._const_evaluator().try_evaluate(expr.expr)
                 if addr is not None:
                     if addr == 0:
                         return ir.Constant(llvm_type, None)
@@ -1906,8 +1908,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if isinstance(expr, rast.BoolLit):
             raise EmitError(bool_rules.bool_into_slot(bool_rules.INTEGER), expr.span)
         try:
-            value = ConstEvaluator(self._known_int_consts(),
-                                   self._u64_const_names()).evaluate(expr)
+            value = self._const_evaluator().evaluate(expr)
         except ConstEvalError:
             if self._fold_float_init(expr) is not None:
                 refuse("is not a float type but has a float initializer")
@@ -2196,7 +2197,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         to truncate one."""
         const_name, index, field_name = field_of
         try:
-            value = ConstEvaluator(self._known_int_consts(), self._u64_const_names()).evaluate(expr)
+            value = self._const_evaluator().evaluate(expr)
         except ConstEvalError:
             raise EmitError(
                 f"const '{const_name}' element {index} field '{field_name}' "
@@ -2383,7 +2384,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         element that does not fold is a located error, never a silent value.
         """
         try:
-            value = ConstEvaluator(self._known_int_consts(), self._u64_const_names()).evaluate(expr)
+            value = self._const_evaluator().evaluate(expr)
         except ConstEvalError as e:
             raise EmitError(
                 f"const '{name}': element {index} is not a constant integer "
@@ -2395,6 +2396,25 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             # and keep the signed form llvmlite prints.
             value = self._wrap_to_int_type(value, elem_type)
         return value
+
+    def _const_evaluator(self) -> ConstEvaluator:
+        """The const evaluator over every folded integer const and the `u64`
+        names, shared by every fold until `_define_const` changes them."""
+        if self._const_eval is None:
+            self._const_eval = ConstEvaluator(self._known_int_consts(),
+                                              self._u64_const_names())
+        return self._const_eval
+
+    def _define_const(self, name: str, folded: Optional[Tuple[int, ir.Type]] = None,
+                      ritz_type: Optional[rast.Type] = None) -> None:
+        """Record a scalar const's folded value or declared type; the only
+        writer of `constants` and `const_ritz_types`, so the shared evaluator
+        never answers from stale maps."""
+        if folded is not None:
+            self.constants[name] = folded
+        if ritz_type is not None:
+            self.const_ritz_types[name] = ritz_type
+        self._const_eval = None
 
     def _known_int_consts(self) -> Dict[str, int]:
         """Every folded integer const, by name, for the const evaluator."""
@@ -2431,34 +2451,32 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         (unknown name, a cycle, a call, division by zero, a non-numeric type)
         is a located error for the first such const in source order.
         """
+        u64_names = self._u64_const_names()
         while pending:
-            known = {
-                cname: cval for cname, (cval, cty) in self.constants.items()
-                if isinstance(cval, int) and isinstance(cty, ir.IntType)
-            }
+            evaluator = ConstEvaluator(self._known_int_consts(), u64_names)
             stuck = []
             for item, ty in pending:
                 try:
-                    value = ConstEvaluator(known, self._u64_const_names()).evaluate(item.value)
+                    value = evaluator.evaluate(item.value)
                 except ConstEvalError:
                     stuck.append((item, ty))
                     continue
                 if isinstance(ty, ir.IntType):
                     value = self._wrap_to_int_type(value, ty)
-                    known[item.name] = value
+                    evaluator.add_constant(item.name, value)
                 elif not isinstance(ty, (ir.FloatType, ir.DoubleType)):
                     stuck.append((item, ty))
                     continue
                 # A float const keeps the integer, as `const F: f64 = 2`
                 # does; it is not an operand for other integer consts.
-                self.constants[item.name] = (value, ty)
+                self._define_const(item.name, (value, ty))
             if len(stuck) == len(pending):
                 item, ty = stuck[0]
                 if not isinstance(ty, (ir.IntType, ir.FloatType, ir.DoubleType)):
                     reason = "only numeric consts may have a computed value"
                 else:
                     try:
-                        ConstEvaluator(known).evaluate(item.value)
+                        ConstEvaluator(evaluator.constants).evaluate(item.value)
                         reason = "circular definition"
                     except ConstEvalError as e:
                         reason = str(e)
@@ -2878,18 +2896,18 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 self._refuse_drop_const(item)
             if isinstance(item, rast.ConstDef):
                 ty = self._ritz_type_to_llvm(item.type)
-                self.const_ritz_types[item.name] = item.type
+                self._define_const(item.name, ritz_type=item.type)
                 self._literal_into_slot(item.type, item.value)
                 if isinstance(item.value, rast.IntLit):
                     if ty == self.i1:
                         raise EmitError(bool_rules.value_into_bool(bool_rules.INTEGER),
                                         item.value.span)
-                    self.constants[item.name] = (item.value.value, ty)
+                    self._define_const(item.name, (item.value.value, ty))
                 elif isinstance(item.value, rast.FloatLit):
-                    self.constants[item.name] = (item.value.value, ty)
+                    self._define_const(item.name, (item.value.value, ty))
                 elif (isinstance(item.value, rast.UnaryOp) and item.value.op == '-'
                         and isinstance(item.value.operand, rast.FloatLit)):
-                    self.constants[item.name] = (-item.value.operand.value, ty)
+                    self._define_const(item.name, (-item.value.operand.value, ty))
                 elif isinstance(item.value, (rast.ArrayLit, rast.ArrayFill)):
                     # Array constants - emitted once every scalar const is
                     # known, so an element may name a const declared later.
