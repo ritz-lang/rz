@@ -214,6 +214,10 @@
 #   mode 51 (SIMD_TRAP): executes INT3; the armed boot-test handler poisons
 #                   the live vector registers and resumes, so only the exit
 #                   path's restore can pass the check.
+#   mode 60 (VM_CREATE): one VmCreate; exits with its errno negated, or
+#                   0xFF when it made a VM.
+#   mode 61 (VM_HOLD): VmCreate until refused (at most 16), then exits
+#                   holding them: (errno negated) << 8 | the count made.
 # Report: Getpid, the CPL from CS, and arg1, packed into the exit status
 #   (arg1 & 0x7FFF) << 16 | cpl << 8 | (pid & 0xFF)
 # which the kernel decodes and logs as "[driver] pid N cpl C arg1 K".
@@ -235,6 +239,7 @@
 .equ SYS_DRV_MMIO_MAP,  0x802
 .equ SYS_DRV_DMA_ALLOC, 0x803
 .equ SYS_DRV_DMA_FREE,  0x804
+.equ SYS_VM_CREATE, 0xC01
 
 # Modes (postinit.ritz DRIVER_STUB_*)
 .equ DRIVER_STUB_FAULT, 1
@@ -264,6 +269,8 @@
 .equ DRIVER_STUB_QUIESCE_REVOKE, 42
 .equ DRIVER_STUB_SIMD_SPIN, 50
 .equ DRIVER_STUB_SIMD_TRAP, 51
+.equ DRIVER_STUB_VM_CREATE, 60
+.equ DRIVER_STUB_VM_HOLD, 61
 
 # DrvMmioMap and DrvDmaAlloc (mm/vmm.ritz, driver_abi/src/dma.ritz,
 # postinit.ritz MMIO_TEST_*)
@@ -443,6 +450,10 @@ driver_stub_start:
     je .Ldriver_stub_simd_spin
     cmpq $DRIVER_STUB_SIMD_TRAP, %r12
     je .Ldriver_stub_simd_trap
+    cmpq $DRIVER_STUB_VM_CREATE, %r12
+    je .Ldriver_stub_vm_create
+    cmpq $DRIVER_STUB_VM_HOLD, %r12
+    je .Ldriver_stub_vm_hold
     cmpq $DRIVER_STUB_TAIL, %r12
     je driver_stub_tail
     cmpq $DRIVER_STUB_ADDR, %r12
@@ -1657,6 +1668,46 @@ driver_stub_start:
     xorl %r15d, %r15d
 .Lquiesce_fail:
     movl %r15d, %edi
+    movq $SYS_EXIT, %rax
+    syscall
+    ud2
+
+# Mode 60. One VmCreate; the exit status is its errno negated (1 for Perm),
+# or 0xFF when it made a VM.
+.Ldriver_stub_vm_create:
+    movq $SYS_VM_CREATE, %rax
+    syscall
+    testq %rax, %rax
+    js .Ldriver_stub_vm_refused
+    movl $0xFF, %edi
+    jmp .Ldriver_stub_vm_exit
+.Ldriver_stub_vm_refused:
+    xorl %edi, %edi
+    subq %rax, %rdi
+.Ldriver_stub_vm_exit:
+    movq $SYS_EXIT, %rax
+    syscall
+    ud2
+
+# Mode 61. VmCreate until one is refused, at most 16 tries, then exit
+# holding every VM it made: the status is the refusal's errno negated,
+# shifted left 8, or'd with how many it made.
+.Ldriver_stub_vm_hold:
+    xorl %r14d, %r14d
+.Ldriver_stub_vm_hold_next:
+    movq $SYS_VM_CREATE, %rax
+    syscall
+    testq %rax, %rax
+    js .Ldriver_stub_vm_hold_done
+    incq %r14
+    cmpq $16, %r14
+    jb .Ldriver_stub_vm_hold_next
+    xorl %eax, %eax
+.Ldriver_stub_vm_hold_done:
+    xorl %edi, %edi
+    subq %rax, %rdi
+    shlq $8, %rdi
+    orq %r14, %rdi
     movq $SYS_EXIT, %rax
     syscall
     ud2
