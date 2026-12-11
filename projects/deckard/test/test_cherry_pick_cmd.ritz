@@ -1,0 +1,225 @@
+# test/test_cherry_pick_cmd.ritz - `deckard cherry-pick` checked against
+# real git.
+#
+# Each case builds the same history in a deckard repository and a git
+# control, picks with each, and compares what git reads back: the branch and
+# its reflogs byte for byte (so a picked commit has git's ID), the index as
+# `git ls-files -s` lists it, the worktree as `git status` sees it, and the
+# state a stopped pick leaves for `--continue`, `--skip` and `--abort`.
+
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured }
+
+import test.support.twin {
+    Twin,
+    branch_both,
+    checkout_both,
+    commit_both,
+    deckard_ok,
+    deckard_try,
+    git_both,
+    git_file_absent,
+    git_ok,
+    git_try,
+    same_git_file,
+    same_result,
+    same_streams,
+    same_worktree_file,
+    twin_with_history,
+    write_both,
+}
+
+# n.txt changed on both sides of a fork: `side` changes its middle line and
+# then adds s.txt; `main`, checked out, changes the same line.
+[[test_helper]]
+fn twin_with_fork(prefix: StrView) -> Twin
+    let twin: Twin = twin_with_history(prefix)
+    commit_both(@twin, "n.txt", "1\n2\n3\n", "numbers")
+    branch_both(@twin, "side")
+    commit_both(@twin, "n.txt", "1\nside\n3\n", "side changes two")
+    commit_both(@twin, "s.txt", "s\n", "side adds s")
+    checkout_both(@twin, "main")
+    commit_both(@twin, "n.txt", "1\nmain\n3\n", "main changes two")
+    twin
+
+# `cherry-pick <args>` by deckard in ours and by git in theirs; both must
+# exit 0.
+[[test_helper]]
+fn pick_each(twin: @Twin, args: [StrView])
+    deckard_ok(twin.ours(), args)
+    git_ok(twin.theirs(), args)
+
+# `cherry-pick <args>` by deckard and by git, each expected to exit `code`
+# with the same report.
+[[test_helper]]
+fn refused_each(twin: @Twin, args: [StrView], code: i32)
+    let ours: Captured = deckard_try(twin.ours(), args)
+    let theirs: Captured = git_try(twin.theirs(), args)
+    assert theirs.status.exit_code == code, "git exits as expected"
+    assert ours.status.exit_code == code, "deckard exits as git does"
+    assert same_streams(@ours, @theirs), "the report is git's"
+
+# Pick `side~1` onto main in both: each stops on n.txt.
+[[test_helper]]
+fn conflict_each(twin: @Twin)
+    let args: [2]StrView = ["cherry-pick", "side~1"]
+    refused_each(twin, @args, 1)
+
+# True when neither repository holds a pick's state files.
+[[test_helper]]
+fn no_pick_state(twin: @Twin) -> bool
+    let ours_head: bool = git_file_absent(twin.ours(), "CHERRY_PICK_HEAD")
+    let ours_msg: bool = git_file_absent(twin.ours(), "MERGE_MSG")
+    let theirs_head: bool = git_file_absent(twin.theirs(), "CHERRY_PICK_HEAD")
+    let theirs_msg: bool = git_file_absent(twin.theirs(), "MERGE_MSG")
+    ours_head and ours_msg and theirs_head and theirs_msg
+
+[[test]]
+fn test_cherry_pick_commits_a_clean_pick_with_the_original_author() -> i32
+    let twin: Twin = twin_with_fork("5773pick-clean")
+    let args: [2]StrView = ["cherry-pick", "side"]
+    pick_each(@twin, @args)
+    assert same_result(@twin, "main"), "s.txt is added onto main"
+    assert same_git_file(@twin, "refs/heads/main"), "the picked commit has git's ID"
+    assert same_git_file(@twin, "logs/refs/heads/main"), "the reflog says cherry-pick"
+    assert no_pick_state(@twin), "a clean pick leaves no state"
+    twin.remove()
+    0
+
+[[test]]
+fn test_cherry_pick_moves_a_detached_head() -> i32
+    let twin: Twin = twin_with_fork("5773pick-detached")
+    checkout_both(@twin, "main^0")
+    let args: [2]StrView = ["cherry-pick", "side"]
+    pick_each(@twin, @args)
+    assert same_result(@twin, "HEAD"), "HEAD moves to the picked commit"
+    assert same_git_file(@twin, "HEAD"), "HEAD stays detached, at git's ID"
+    assert same_git_file(@twin, "refs/heads/main"), "main does not move"
+    twin.remove()
+    0
+
+[[test]]
+fn test_cherry_pick_of_a_root_commit_merges_against_an_empty_base() -> i32
+    let twin: Twin = twin_with_fork("5773pick-root")
+    let rm: [3]StrView = ["rm", "-q", "a.txt"]
+    git_both(@twin, @rm)
+    let commit: [4]StrView = ["commit", "-q", "-m", "drop a"]
+    git_both(@twin, @commit)
+    let args: [2]StrView = ["cherry-pick", "main~4"]
+    pick_each(@twin, @args)
+    assert same_result(@twin, "main"), "the root's a.txt comes back"
+    assert same_git_file(@twin, "refs/heads/main"), "the picked root has git's ID"
+    twin.remove()
+    0
+
+[[test]]
+fn test_cherry_pick_of_a_change_already_made_stops_as_empty() -> i32
+    let twin: Twin = twin_with_fork("5773pick-empty")
+    let args: [2]StrView = ["cherry-pick", "main~3"]
+    let ours: Captured = deckard_try(twin.ours(), @args)
+    let theirs: Captured = git_try(twin.theirs(), @args)
+    assert theirs.status.exit_code == 1, "git stops on the empty pick"
+    assert ours.status.exit_code == 1, "deckard stops on it too"
+    assert same_result(@twin, "main"), "nothing is committed"
+    assert same_git_file(@twin, "CHERRY_PICK_HEAD"), "the empty pick waits for --skip"
+    let skip: [2]StrView = ["cherry-pick", "--skip"]
+    pick_each(@twin, @skip)
+    assert same_result(@twin, "main"), "skipping it logs git's reset"
+    assert no_pick_state(@twin), "the pick is over"
+    twin.remove()
+    0
+
+[[test]]
+fn test_cherry_pick_stops_on_a_conflict_with_git_state() -> i32
+    let twin: Twin = twin_with_fork("5773pick-conflict")
+    conflict_each(@twin)
+    assert same_result(@twin, "main"), "stages 1-3 and an unmoved HEAD"
+    assert same_worktree_file(@twin, "n.txt"), "n.txt holds git's markers and labels"
+    assert same_git_file(@twin, "CHERRY_PICK_HEAD"), "CHERRY_PICK_HEAD names the pick"
+    assert same_git_file(@twin, "MERGE_MSG"), "MERGE_MSG lists the conflicts"
+    assert same_git_file(@twin, "AUTO_MERGE"), "AUTO_MERGE is git's tree"
+    assert git_file_absent(twin.ours(), "ORIG_HEAD"), "a pick records no ORIG_HEAD"
+    twin.remove()
+    0
+
+[[test]]
+fn test_cherry_pick_continue_commits_the_resolution() -> i32
+    let twin: Twin = twin_with_fork("5773pick-continue")
+    conflict_each(@twin)
+    write_both(@twin, "n.txt", "1\nboth\n3\n")
+    let add: [2]StrView = ["add", "n.txt"]
+    git_both(@twin, @add)
+    let args: [2]StrView = ["cherry-pick", "--continue"]
+    pick_each(@twin, @args)
+    assert same_result(@twin, "main"), "the resolution is committed"
+    assert same_git_file(@twin, "refs/heads/main"), "with the original author and message"
+    assert same_git_file(@twin, "logs/refs/heads/main"), "logged as commit (cherry-pick)"
+    assert no_pick_state(@twin), "the pick is over"
+    twin.remove()
+    0
+
+[[test]]
+fn test_cherry_pick_continue_refuses_an_unresolved_index() -> i32
+    let twin: Twin = twin_with_fork("5773pick-unresolved")
+    conflict_each(@twin)
+    let args: [2]StrView = ["cherry-pick", "--continue"]
+    let ours: Captured = deckard_try(twin.ours(), @args)
+    assert ours.status.exit_code == 128, "unmerged paths cannot be committed"
+    assert same_git_file(@twin, "CHERRY_PICK_HEAD"), "the pick is still in progress"
+    assert same_result(@twin, "main"), "nothing moved"
+    twin.remove()
+    0
+
+[[test]]
+fn test_cherry_pick_abort_returns_to_head() -> i32
+    let twin: Twin = twin_with_fork("5773pick-abort")
+    conflict_each(@twin)
+    let args: [2]StrView = ["cherry-pick", "--abort"]
+    pick_each(@twin, @args)
+    assert same_result(@twin, "main"), "the index, worktree and reflog are git's"
+    assert same_worktree_file(@twin, "n.txt"), "n.txt lost its markers"
+    assert same_git_file(@twin, "ORIG_HEAD"), "ORIG_HEAD is the old HEAD"
+    assert git_file_absent(twin.ours(), "AUTO_MERGE"), "AUTO_MERGE is gone"
+    assert no_pick_state(@twin), "the pick is over"
+    twin.remove()
+    0
+
+[[test]]
+fn test_cherry_pick_skip_drops_the_commit() -> i32
+    let twin: Twin = twin_with_fork("5773pick-skip")
+    conflict_each(@twin)
+    let args: [2]StrView = ["cherry-pick", "--skip"]
+    pick_each(@twin, @args)
+    assert same_result(@twin, "main"), "the index, worktree and reflog are git's"
+    assert same_git_file(@twin, "refs/heads/main"), "main did not move"
+    assert no_pick_state(@twin), "the pick is over"
+    twin.remove()
+    0
+
+[[test]]
+fn test_cherry_pick_refuses_a_merge_commit() -> i32
+    let twin: Twin = twin_with_fork("5773pick-merge")
+    let with_side: [6]StrView = ["merge", "-q", "--no-edit", "-s", "ours", "side"]
+    git_both(@twin, @with_side)
+    let back: [3]StrView = ["checkout", "-q", "HEAD~1"]
+    git_both(@twin, @back)
+    let args: [2]StrView = ["cherry-pick", "main"]
+    refused_each(@twin, @args, 128)
+    assert same_result(@twin, "HEAD"), "nothing moved"
+    twin.remove()
+    0
+
+[[test]]
+fn test_cherry_pick_without_a_pick_in_progress_is_fatal() -> i32
+    let twin: Twin = twin_with_fork("5773pick-none")
+    let cont: [2]StrView = ["cherry-pick", "--continue"]
+    refused_each(@twin, @cont, 128)
+    let abort: [2]StrView = ["cherry-pick", "--abort"]
+    refused_each(@twin, @abort, 128)
+    let skip: [2]StrView = ["cherry-pick", "--skip"]
+    refused_each(@twin, @skip, 128)
+    let usage: [1]StrView = ["cherry-pick"]
+    let ours: Captured = deckard_try(twin.ours(), @usage)
+    assert ours.status.exit_code == 129, "a pick names a commit"
+    twin.remove()
+    0

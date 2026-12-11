@@ -1,0 +1,525 @@
+# cmd_pick: `deckard cherry-pick <rev>` and its `--continue`, `--skip` and
+# `--abort`, and the replay of one commit that `rebase` repeats.
+#
+# A pick is a three-way merge (lib.merge.commits.merge_change) whose base is
+# the picked commit's parent, whose ours is HEAD and whose theirs is the
+# commit. A clean result is committed on HEAD with the commit's author and
+# message; a conflicted one stops as `merge` stops (src.cmd_merge): markers
+# in the worktree, stages 1-3 in the index, MERGE_MSG and AUTO_MERGE, and
+# CHERRY_PICK_HEAD naming the commit. A pick that changes nothing stops too,
+# as git's does. The lines printed, the state files and the reflogs are
+# git's.
+
+import ritzlib.datetime { GitDate }
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprints, prints }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.index { Index }
+import lib.merge.commits { CommitMergeError, merge_change }
+import lib.merge.content { Labels, ResolvedMerge }
+import lib.object.commit { CommitFields, CommitObject, SignatureInput }
+import lib.object.id { ObjectId }
+import lib.odb.store { ObjectBuf }
+import lib.refs { HeadValue, ReflogEntry }
+import lib.refs.error { RefError }
+import lib.tree_build { TreeError, build_tree, create_commit }
+import lib.worktree_stat { join }
+
+import src.cmd_checkout { CheckoutCmdError, move_to, reset_merge }
+import src.cmd_output { fatal, usage_error }
+import src.cmd_merge {
+    MergeCmdError,
+    Tip,
+    conflict_message,
+    head_tip,
+    identity,
+    reflog_entry,
+    remove_state,
+    report_outcomes,
+    state_exists,
+    write_conflicts,
+    write_state,
+    write_state_id,
+}
+import src.cmd_repo { CtxError, RepoContext, abbreviate, open_context }
+import src.ident { IdentError, IdentRole, Identity, signature_date }
+import src.message { Cleanup, cleanup_message }
+import src.objects { DbError, Repo, open_repo }
+
+const HEAD_NAME: StrView = "HEAD"
+const CHERRY_PICK_HEAD_FILE: StrView = "CHERRY_PICK_HEAD"
+const MERGE_MSG_FILE: StrView = "MERGE_MSG"
+const AUTO_MERGE_FILE: StrView = "AUTO_MERGE"
+const ORIG_HEAD_FILE: StrView = "ORIG_HEAD"
+const DETACHED_LABEL: StrView = "detached HEAD"
+const NEWLINE: u8 = 10
+const EXIT_STOPPED: i32 = 1
+const EXIT_FATAL: i32 = 128
+const PICK_USAGE: StrView = "deckard cherry-pick (<rev> | --continue | --skip | --abort)"
+const PICK_FAILED: StrView = "fatal: cherry-pick failed\n"
+
+const UNMERGED_HINTS: [2]StrView = [
+    "hint: Fix them up in the work tree, and then use 'git add/rm <file>'\n",
+    "hint: as appropriate to mark resolution and make a commit.\n",
+]
+
+const PICK_HINTS: [7]StrView = [
+    "hint: After resolving the conflicts, mark them with\n",
+    "hint: \"git add/rm <pathspec>\", then run\n",
+    "hint: \"git cherry-pick --continue\".\n",
+    "hint: You can instead skip this commit with \"git cherry-pick --skip\".\n",
+    "hint: To abort and get back to the state before \"git cherry-pick\",\n",
+    "hint: run \"git cherry-pick --abort\".\n",
+    "hint: Disable this message with \"git config set advice.mergeConflict false\"\n",
+]
+const EMPTY_PICK: [6]StrView = [
+    "The previous cherry-pick is now empty, possibly due to conflict resolution.\n",
+    "If you wish to commit it anyway, use:\n",
+    "\n",
+    "    git commit --allow-empty\n",
+    "\n",
+    "Otherwise, please use 'git cherry-pick --skip'\n",
+]
+
+# Why a cherry-pick or a rebase did not go on.
+pub enum PickError
+    Ctx(CtxError)                   # the repository could not be opened
+    Db(DbError)                     # an object or revision could not be read
+    Ref(RefError)                   # a ref could not be read or moved
+    Merge(MergeCmdError)            # the merge machinery failed
+    Content(CommitMergeError)       # the commit could not be merged
+    Commit(TreeError)               # a tree or commit could not be written
+    Ident(IdentError)               # an author or committer is unusable
+    Move(CheckoutCmdError)          # the worktree could not move
+    State(String, Errno)            # a `.git` state file could not be read
+    BadState(String)                # a state file holds something unexpected
+    BadRevision(String)             # the revision names no commit
+    IsMerge(ObjectId)               # the commit has several parents
+    UnmergedIndex                   # a new pick with conflicts still staged
+    Unresolved(Vec<String>)         # `--continue` with these paths unmerged
+    NoPick                          # `--continue`/`--abort` with no pick
+    NoPickToSkip                    # `--skip` with no pick
+    PickInProgress                  # CHERRY_PICK_HEAD exists already
+    NoRebase                        # `--continue`/`--skip`/`--abort` with no rebase
+    RebaseInProgress                # `.git/rebase-merge` exists already
+    BadUpstream(String)             # the upstream names no commit
+
+impl PickError
+    # One sentence naming the failure, for a command's fatal message.
+    pub fn describe(self: PickError) -> String
+        var out: String = string_new()
+        match self
+            Ctx(e) => out.push_str(e.describe().as_view())
+            Db(e) => out.push_str(e.describe().as_view())
+            Ref(e) => out.push_str(e.describe().as_view())
+            Merge(e) => out.push_str(e.describe().as_view())
+            Content(e) => out.push_str(e.describe().as_view())
+            Commit(e) => out.push_str(e.describe().as_view())
+            Ident(e) => out.push_str(e.describe().as_view())
+            Move(e) => out.push_str(e.describe().as_view())
+            State(name, e) =>
+                format_into(@&out, "cannot read {name.as_view()}: {e.message()}")
+            BadState(name) =>
+                format_into(@&out, "{name.as_view()} does not hold what a pick or rebase wrote")
+            BadRevision(rev) =>
+                format_into(@&out, "bad revision '{rev.as_view()}'")
+            IsMerge(id) =>
+                let hex: String = id.to_hex()
+                format_into(@&out, "commit {hex.as_view()} is a merge but no -m option was given.")
+            UnmergedIndex =>
+                out.push_str("Cherry-picking is not possible because you have unmerged files.")
+            Unresolved(_) =>
+                format_into(@&out, "Committing is not possible because you have unmerged files.")
+            NoPick =>
+                format_into(@&out, "no cherry-pick or revert in progress")
+            NoPickToSkip =>
+                format_into(@&out, "no cherry-pick in progress")
+            PickInProgress =>
+                format_into(@&out, "cherry-pick is already in progress")
+            NoRebase =>
+                format_into(@&out, "no rebase in progress")
+            RebaseInProgress =>
+                format_into(@&out, "It seems that there is already a rebase-merge directory")
+            BadUpstream(rev) =>
+                format_into(@&out, "invalid upstream '{rev.as_view()}'")
+        out
+
+# How a pick or rebase that did not fail ended.
+pub enum Ending
+    Done                            # everything asked for is committed
+    Stopped                         # stopped for the user: a conflict or an empty pick
+
+impl Ending
+    # The exit status git gives a command that ended this way.
+    pub fn exit_code(self: Ending) -> i32
+        match self
+            Done => 0
+            Stopped => EXIT_STOPPED
+
+# The error the merge machinery's `r` is, as a PickError.
+pub fn merged<T>(r: Result<T, MergeCmdError>) -> Result<T, PickError>
+    match r
+        Ok(value) => Ok(value)
+        Err(e) => Err(PickError.Merge(e))
+
+# A commit to replay, read once: what the merge, the new commit and the
+# lines printed need from it.
+pub struct PickCommit
+    id: ObjectId
+    parent: Option<ObjectId>        # None for a root commit
+    message: String
+    author_name: String
+    author_email: String
+    author_date: GitDate
+    short: String                   # the abbreviated ID git prints
+
+impl PickCommit
+    # The message's first line.
+    pub fn subject(self: @PickCommit) -> StrView
+        let text: StrView = self.message.as_view()
+        text.take(text.find_byte(NEWLINE))
+
+    # The label git gives the commit's side of a conflict: `<short> (<subject>)`.
+    pub fn label(self: @PickCommit) -> String
+        var out: String = string_new()
+        format_into(@&out, "{self.short.as_view()} ({self.subject()})")
+        out
+
+    # The author the replayed commit keeps. Borrows this commit.
+    pub fn author(self: @PickCommit) -> SignatureInput
+        let name: StrView = self.author_name.as_view()
+        SignatureInput.new(name, self.author_email.as_view(), self.author_date)
+
+# Read commit `id` for replay. Err(IsMerge) for a merge commit.
+pub fn load_pick(repo: @&Repo, id: ObjectId) -> Result<PickCommit, PickError>
+    var buf: ObjectBuf = ObjectBuf.new()
+    let commit: CommitObject = match repo.commit(id, @&buf)
+        Ok(value) => value
+        Err(e) => return Err(PickError.Db(e))
+    let parents: @Vec<ObjectId> = commit.parents()
+    if parents.len() > 1
+        return Err(PickError.IsMerge(id))
+    let parent: Option<ObjectId> = if parents.len() == 1 then Some(parents.get(0)) else None
+    let date: GitDate = match signature_date(commit.author())
+        Ok(value) => value
+        Err(e) => return Err(PickError.Ident(e))
+    Ok(PickCommit {
+        id: id,
+        parent: parent,
+        message: string_from(commit.message()),
+        author_name: string_from(commit.author().name()),
+        author_email: string_from(commit.author().email()),
+        author_date: date,
+        short: abbreviate(id, repo.abbrev()),
+    })
+
+# The tree commit `id` records.
+pub fn commit_tree(repo: @&Repo, id: ObjectId) -> Result<ObjectId, PickError>
+    var buf: ObjectBuf = ObjectBuf.new()
+    match repo.commit(id, @&buf)
+        Ok(commit) => Ok(commit.tree())
+        Err(e) => Err(PickError.Db(e))
+
+# What replaying one commit onto HEAD did.
+pub enum Replay
+    Committed(ObjectId)             # the new commit; the worktree and index are at it
+    Empty                           # the change is already there: nothing moved
+    Stopped(String)                 # conflicts, with git's report of each path
+
+# Write the commit with `pick`'s author and `message` whose tree `index`
+# records, on top of `parent`.
+fn commit_index(ctx: @RepoContext, repo: @&Repo, index: @Index, parent: ObjectId,
+                pick: @PickCommit, message: StrView) -> Result<ObjectId, PickError>
+    let who: Identity = merged(identity(ctx, IdentRole.Committer))?
+    var parents: Vec<ObjectId> = vec_new<ObjectId>()
+    parents.push(parent)
+    let fields: CommitFields = CommitFields.new(span_from_vec<ObjectId>(@parents),
+        pick.author(), who.signature(), message.as_bytes())
+    match create_commit(index, @repo.objects.loose, @fields)
+        Ok(ids) => Ok(ids.commit())
+        Err(e) => Err(PickError.Commit(e))
+
+# The root tree `index` records, written to the object store.
+fn index_tree(repo: @&Repo, index: @Index) -> Result<ObjectId, PickError>
+    match build_tree(index, @repo.objects.loose)
+        Ok(ids) => Ok(ids.root())
+        Err(e) => Err(PickError.Commit(e))
+
+# Replay `pick` onto commit `onto`, which HEAD holds. A clean change is
+# committed and the worktree and index moved to it; HEAD is the caller's to
+# move. A conflicted one leaves the worktree, index, MERGE_MSG and
+# AUTO_MERGE as git leaves them.
+pub fn replay(ctx: @RepoContext, repo: @&Repo, onto: ObjectId,
+              pick: @PickCommit) -> Result<Replay, PickError>
+    let theirs: String = pick.label()
+    let labels: Labels = Labels { ours: HEAD_NAME, theirs: theirs.as_view() }
+    let resolved: ResolvedMerge = match merge_change(@repo.objects, @repo.objects.loose,
+                                                     pick.parent, onto, pick.id, @labels)
+        Ok(value) => value
+        Err(e) => return Err(PickError.Content(e))
+    if not resolved.is_clean()
+        let report: String = report_outcomes(@resolved, theirs.as_view())
+        let auto_merge: ObjectId = merged(write_conflicts(ctx, repo, onto, @resolved))?
+        let message: String = conflict_message(pick.message.as_view(), @resolved)
+        merged(write_state(ctx, MERGE_MSG_FILE, message.as_view()))?
+        merged(write_state_id(ctx, AUTO_MERGE_FILE, auto_merge))?
+        return Ok(Replay.Stopped(report))
+    let tree: ObjectId = index_tree(repo, resolved.index())?
+    if tree.same(commit_tree(repo, onto)?)
+        return Ok(Replay.Empty)
+    let commit: ObjectId = commit_index(ctx, repo, resolved.index(), onto, pick,
+                                        pick.message.as_view())?
+    match move_to(ctx, repo, Some(onto), commit)
+        Ok(_) => Ok(Replay.Committed(commit))
+        Err(e) => Err(PickError.Move(e))
+
+# The paths `index` holds unmerged, each once, in index order.
+pub fn unmerged_paths(index: @Index) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    for i in 0..index.entry_count()
+        match index.entry(i)
+            Some(entry) =>
+                if entry.stage != 0
+                    let path: StrView = entry.path.as_view()
+                    let seen: bool = out.len() > 0 and out[out.len() - 1].as_view().eq(path)
+                    if not seen
+                        out.push(string_from(path))
+            None => pass
+    out
+
+# Commit the index a stopped pick of `pick` was resolved in, on top of
+# `onto`, with the message MERGE_MSG holds once its comments are stripped.
+# None when the resolution changes nothing. Err(Unresolved) while any path
+# is unmerged.
+pub fn commit_resolution(ctx: @RepoContext, repo: @&Repo, onto: ObjectId,
+                         pick: @PickCommit) -> Result<Option<ObjectId>, PickError>
+    let unmerged: Vec<String> = unmerged_paths(repo.index())
+    if unmerged.len() > 0
+        return Err(PickError.Unresolved(unmerged))
+    let tree: ObjectId = index_tree(repo, repo.index())?
+    if tree.same(commit_tree(repo, onto)?)
+        return Ok(None)
+    let path: String = join(ctx.git_dir(), MERGE_MSG_FILE)
+    let raw: String = match read_file(path.as_view())
+        Ok(text) => text
+        Err(_) => string_from(pick.message.as_view())
+    let message: String = cleanup_message(raw.as_view(), Cleanup.Strip)
+    let commit: ObjectId = commit_index(ctx, repo, repo.index(), onto, pick, message.as_view())?
+    Ok(Some(commit))
+
+# The ID a pseudo-ref file such as CHERRY_PICK_HEAD holds.
+pub fn read_state_id(ctx: @RepoContext, name: StrView) -> Result<ObjectId, PickError>
+    let path: String = join(ctx.git_dir(), name)
+    let text: String = match read_file(path.as_view())
+        Ok(value) => value
+        Err(e) => return Err(PickError.State(string_from(name), e))
+    match ObjectId.parse(text.as_view().trim())
+        Ok(id) => Ok(id)
+        Err(_) => Err(PickError.BadState(string_from(name)))
+
+# Point HEAD's ref at `to`, logging `message` in its reflog and, for a
+# branch, in HEAD's as well.
+pub fn advance_head(ctx: @RepoContext, repo: @&Repo, tip: @Tip, to: ObjectId,
+                    message: StrView) -> Result<(), PickError>
+    let who: Identity = merged(identity(ctx, IdentRole.Committer))?
+    let ident: String = who.ident_line()
+    let entry: ReflogEntry = reflog_entry(@ident, @who, message)
+    match tip.branch
+        Some(_) =>
+            match repo.refs.update(tip.ref_name.as_view(), to, Some(tip.commit), Some(entry))
+                Ok(_) => pass
+                Err(e) => return Err(PickError.Ref(e))
+        None =>
+            let detached: HeadValue = HeadValue.Detached(to)
+            match repo.head.write_head(@detached)
+                Ok(_) => pass
+                Err(e) => return Err(PickError.Ref(e))
+    let head_entry: ReflogEntry = reflog_entry(@ident, @who, message)
+    match repo.refs.append_reflog(HEAD_NAME, Some(tip.commit), to, @head_entry)
+        Ok(_) => Ok(())
+        Err(e) => Err(PickError.Ref(e))
+
+# git's `[<branch> <short>] <subject>` line for a new commit on `tip`.
+pub fn summary_line(repo: @&Repo, tip: @Tip, commit: ObjectId, subject: StrView) -> String
+    let short: String = abbreviate(commit, repo.abbrev())
+    let label: StrView = match tip.branch
+        Some(name) => name.as_view()
+        None => DETACHED_LABEL
+    var out: String = string_new()
+    format_into(@&out, "[{label} {short.as_view()}] {subject}\n")
+    out
+
+# Put the worktree and index back to `to` after a stopped pick, as
+# `git reset --merge` does, logging git's reset line and recording ORIG_HEAD.
+pub fn reset_to(ctx: @RepoContext, repo: @&Repo, to: ObjectId) -> Result<(), PickError>
+    match reset_merge(ctx, repo, to)
+        Ok(_) => pass
+        Err(e) => return Err(PickError.Move(e))
+    merged(write_state_id(ctx, ORIG_HEAD_FILE, to))?
+    let who: Identity = merged(identity(ctx, IdentRole.Committer))?
+    let ident: String = who.ident_line()
+    let hex: String = to.to_hex()
+    var message: String = string_new()
+    format_into(@&message, "reset: moving to {hex.as_view()}")
+    let entry: ReflogEntry = reflog_entry(@ident, @who, message.as_view())
+    match repo.refs.append_reflog(HEAD_NAME, Some(to), to, @entry)
+        Ok(_) => Ok(())
+        Err(e) => Err(PickError.Ref(e))
+
+# The repository's paths and config, as a pick or rebase failure.
+pub fn open_pick_context() -> Result<RepoContext, PickError>
+    match open_context()
+        Ok(value) => Ok(value)
+        Err(e) => Err(PickError.Ctx(e))
+
+# The repository with its index as it is on disk now.
+pub fn open_pick_repo() -> Result<Repo, PickError>
+    match open_repo()
+        Ok(value) => Ok(value)
+        Err(e) => Err(PickError.Db(e))
+
+# The commit `rev` names.
+fn pick_target(repo: @&Repo, rev: StrView) -> Result<ObjectId, PickError>
+    let id: ObjectId = match repo.resolve_rev(rev)
+        Ok(value) => value
+        Err(_) => return Err(PickError.BadRevision(string_from(rev)))
+    match repo.peel_commit(id)
+        Ok(commit) => Ok(commit)
+        Err(_) => Err(PickError.BadRevision(string_from(rev)))
+
+# Write each of `lines` to stderr.
+pub fn print_all(lines: [StrView])
+    for i in 0..lines.len
+        eprints(lines[i])
+
+# Remove the files a stopped pick leaves.
+fn clear_pick_state(ctx: @RepoContext) -> Result<(), PickError>
+    merged(remove_state(ctx, CHERRY_PICK_HEAD_FILE))?
+    merged(remove_state(ctx, MERGE_MSG_FILE))?
+    merged(remove_state(ctx, AUTO_MERGE_FILE))
+
+# Apply the change commit `rev` makes onto HEAD. Prints git's lines: the
+# summary of the new commit, or each path's merge lines and the
+# instructions for resolving a conflict.
+pub fn run_cherry_pick(rev: StrView) -> Result<Ending, PickError>
+    let ctx: RepoContext = open_pick_context()?
+    var repo: Repo = open_pick_repo()?
+    if unmerged_paths(repo.index()).len() > 0
+        return Err(PickError.UnmergedIndex)
+    if state_exists(@ctx, CHERRY_PICK_HEAD_FILE)
+        return Err(PickError.PickInProgress)
+    let tip: Tip = merged(head_tip(@&repo))?
+    let target: ObjectId = pick_target(@&repo, rev)?
+    let pick: PickCommit = load_pick(@&repo, target)?
+    match replay(@ctx, @&repo, tip.commit, @pick)?
+        Replay.Committed(commit) =>
+            var message: String = string_new()
+            format_into(@&message, "cherry-pick: {pick.subject()}")
+            advance_head(@ctx, @&repo, @tip, commit, message.as_view())?
+            prints(summary_line(@&repo, @tip, commit, pick.subject()).as_view())
+            Ok(Ending.Done)
+        Replay.Empty =>
+            merged(write_state_id(@ctx, CHERRY_PICK_HEAD_FILE, target))?
+            print_all(@EMPTY_PICK)
+            Ok(Ending.Stopped)
+        Replay.Stopped(report) =>
+            merged(write_state_id(@ctx, CHERRY_PICK_HEAD_FILE, target))?
+            prints(report.as_view())
+            eprint("error: could not apply {pick.short.as_view()}... {pick.subject()}\n")
+            print_all(@PICK_HINTS)
+            Ok(Ending.Stopped)
+
+# Commit the resolution of a stopped pick with the picked commit's author
+# and message, and end the pick.
+pub fn continue_cherry_pick() -> Result<Ending, PickError>
+    let ctx: RepoContext = open_pick_context()?
+    var repo: Repo = open_pick_repo()?
+    if not state_exists(@ctx, CHERRY_PICK_HEAD_FILE)
+        return Err(PickError.NoPick)
+    let pick: PickCommit = load_pick(@&repo, read_state_id(@ctx, CHERRY_PICK_HEAD_FILE)?)?
+    let tip: Tip = merged(head_tip(@&repo))?
+    let commit: ObjectId = match commit_resolution(@ctx, @&repo, tip.commit, @pick)?
+        Some(id) => id
+        None =>
+            print_all(@EMPTY_PICK)
+            return Ok(Ending.Stopped)
+    var message: String = string_new()
+    format_into(@&message, "commit (cherry-pick): {pick.subject()}")
+    advance_head(@ctx, @&repo, @tip, commit, message.as_view())?
+    clear_pick_state(@ctx)?
+    prints(summary_line(@&repo, @tip, commit, pick.subject()).as_view())
+    Ok(Ending.Done)
+
+# End a stopped pick without committing it: the worktree and index go back
+# to HEAD. `--skip` and `--abort` of a single pick do the same; only the
+# refusal when no pick is stopped differs.
+pub fn drop_cherry_pick(skip: bool) -> Result<Ending, PickError>
+    let ctx: RepoContext = open_pick_context()?
+    var repo: Repo = open_pick_repo()?
+    if not state_exists(@ctx, CHERRY_PICK_HEAD_FILE)
+        return Err(if skip then PickError.NoPickToSkip else PickError.NoPick)
+    let tip: Tip = merged(head_tip(@&repo))?
+    reset_to(@ctx, @&repo, tip.commit)?
+    clear_pick_state(@ctx)?
+    Ok(Ending.Done)
+
+# A failed cherry-pick, reported as git reports it; the exit status.
+fn pick_failed(e: PickError) -> i32
+    match e
+        PickError.Unresolved(paths) =>
+            eprint("error: Committing is not possible because you have unmerged files.\n")
+            print_all(@UNMERGED_HINTS)
+            eprint("fatal: Exiting because of an unresolved conflict.\n")
+            for i in 0..paths.len()
+                print("U\t{paths[i].as_view()}\n")
+            EXIT_FATAL
+        PickError.BadRevision(rev) =>
+            eprint("fatal: bad revision '{rev.as_view()}'\n")
+            EXIT_FATAL
+        PickError.UnmergedIndex =>
+            let text: String = PickError.UnmergedIndex.describe()
+            eprint("error: {text.as_view()}\n")
+            print_all(@UNMERGED_HINTS)
+            eprints(PICK_FAILED)
+            EXIT_FATAL
+        PickError.IsMerge(id) => refused(PickError.IsMerge(id))
+        PickError.NoPick => refused(PickError.NoPick)
+        PickError.NoPickToSkip => refused(PickError.NoPickToSkip)
+        PickError.PickInProgress => refused(PickError.PickInProgress)
+        other =>
+            let text: String = other.describe()
+            fatal(text.as_view())
+
+# git's two lines for a pick it refuses: the reason, then that it failed.
+fn refused(e: PickError) -> i32
+    let text: String = e.describe()
+    eprint("error: {text.as_view()}\n")
+    eprints(PICK_FAILED)
+    EXIT_FATAL
+
+# `cherry-pick <rev>`, or `--continue`, `--skip` or `--abort` of a stopped
+# pick, from argv[start]. Returns the exit status: 1 when the pick stops.
+pub fn run_cherry_pick_command(args: Span<StrView>, start: i64) -> i32
+    if start + 1 != args.len
+        return usage_error(PICK_USAGE)
+    let arg: StrView = args.get(start)
+    let ended: Result<Ending, PickError> = if arg.eq("--continue")
+        continue_cherry_pick()
+    else if arg.eq("--skip")
+        drop_cherry_pick(true)
+    else if arg.eq("--abort")
+        drop_cherry_pick(false)
+    else if arg.starts_with("-")
+        return usage_error(PICK_USAGE)
+    else
+        run_cherry_pick(arg)
+    match ended
+        Ok(ending) => ending.exit_code()
+        Err(e) => pick_failed(e)

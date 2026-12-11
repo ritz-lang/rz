@@ -1,0 +1,450 @@
+# cmd_rebase: `deckard rebase <upstream>` and its `--continue`, `--skip`
+# and `--abort`, git's non-interactive merge backend.
+#
+# The commits HEAD has and the upstream lacks, merges left out, are listed
+# oldest first in `.git/rebase-merge/git-rebase-todo`. HEAD is detached at
+# the upstream and each commit is replayed onto it as a cherry-pick
+# (src.cmd_pick.replay); one whose change the upstream already has is
+# dropped. A conflict stops the rebase with REBASE_HEAD and the pick's
+# conflict state; `--continue` commits the resolution and goes on, `--skip`
+# drops the commit and goes on, `--abort` returns to where the rebase
+# started. When the list is done the branch moves to the last commit and
+# HEAD is attached to it again. The state files, reflogs and lines printed
+# are git's.
+
+import ritzlib.fs { is_dir, mkdir_all, read_file, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { prints }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.merge.base { merge_bases }
+import lib.object.commit { CommitObject }
+import lib.object.id { ObjectId }
+import lib.odb.store { ObjectBuf }
+import lib.refs { HeadValue, ReflogEntry }
+import lib.worktree_stat { join }
+
+import src.cmd_checkout { move_to, reset_merge }
+import src.cmd_merge {
+    MergeCmdError,
+    Tip,
+    head_tip,
+    holds_id,
+    identity,
+    reflog_entry,
+    remove_state,
+    state_exists,
+    write_state,
+    write_state_id,
+}
+import src.cmd_output { fatal, usage_error }
+import src.cmd_pick {
+    Ending,
+    PickCommit,
+    PickError,
+    Replay,
+    advance_head,
+    commit_resolution,
+    load_pick,
+    merged,
+    open_pick_context,
+    open_pick_repo,
+    print_all,
+    read_state_id,
+    replay,
+    summary_line,
+}
+import src.cmd_repo { RepoContext }
+import src.ident { IdentRole, Identity }
+import src.objects { Repo }
+
+const HEAD_NAME: StrView = "HEAD"
+const STATE_DIR: StrView = "rebase-merge"
+const HEAD_NAME_FILE: StrView = "rebase-merge/head-name"
+const ONTO_FILE: StrView = "rebase-merge/onto"
+const ORIG_FILE: StrView = "rebase-merge/orig-head"
+const TODO_FILE: StrView = "rebase-merge/git-rebase-todo"
+const DONE_FILE: StrView = "rebase-merge/done"
+const MSGNUM_FILE: StrView = "rebase-merge/msgnum"
+const END_FILE: StrView = "rebase-merge/end"
+const STOPPED_FILE: StrView = "rebase-merge/stopped-sha"
+const MESSAGE_FILE: StrView = "rebase-merge/message"
+const REBASE_HEAD_FILE: StrView = "REBASE_HEAD"
+const MERGE_MSG_FILE: StrView = "MERGE_MSG"
+const AUTO_MERGE_FILE: StrView = "AUTO_MERGE"
+const ORIG_HEAD_FILE: StrView = "ORIG_HEAD"
+const DETACHED_NAME: StrView = "detached HEAD"
+const PICK_WORD: StrView = "pick "
+const EXIT_STOPPED: i32 = 1
+const EXIT_FATAL: i32 = 128
+const REBASE_USAGE: StrView = "deckard rebase (<upstream> | --continue | --skip | --abort)"
+const NEWLINE: u8 = 10
+const SPACE: u8 = 32
+
+const RESOLVE_LINES: [2]StrView = [
+    "You must edit all merge conflicts and then\n",
+    "mark them as resolved using git add\n",
+]
+const REBASE_RUNNING: [9]StrView = [
+    "fatal: It seems that there is already a rebase-merge directory, and\n",
+    "I wonder if you are in the middle of another rebase.  If that is the\n",
+    "case, please try\n",
+    "\tgit rebase (--continue | --abort | --skip)\n",
+    "If that is not the case, please\n",
+    "\trm -fr \".git/rebase-merge\"\n",
+    "and run me again.  I am stopping in case you still have something\n",
+    "valuable there.\n",
+    "\n",
+]
+const REBASE_HINTS: [5]StrView = [
+    "hint: Resolve all conflicts manually, mark them as resolved with\n",
+    "hint: \"git add/rm <conflicted_files>\", then run \"git rebase --continue\".\n",
+    "hint: You can instead skip this commit: run \"git rebase --skip\".\n",
+    "hint: To abort and get back to the state before \"git rebase\", run \"git rebase --abort\".\n",
+    "hint: Disable this message with \"git config set advice.mergeConflict false\"\n",
+]
+
+# The text of `.git/<name>`.
+fn read_text(ctx: @RepoContext, name: StrView) -> Result<String, PickError>
+    let path: String = join(ctx.git_dir(), name)
+    match read_file(path.as_view())
+        Ok(text) => Ok(text)
+        Err(e) => Err(PickError.State(string_from(name), e))
+
+# `text` cut into lines, each without its newline.
+fn lines_of(text: StrView) -> Vec<StrView>
+    var out: Vec<StrView> = vec_new<StrView>()
+    var rest: StrView = text
+    while rest.len > 0
+        let nl: i64 = rest.find_byte(NEWLINE)
+        out.push(rest.take(nl))
+        rest = if nl < rest.len then rest.skip(nl + 1) else rest.skip(rest.len)
+    out
+
+# The commit a todo line `pick <hex> # <subject>` names.
+fn line_commit(line: StrView) -> Result<ObjectId, PickError>
+    if not line.starts_with(PICK_WORD)
+        return Err(PickError.BadState(string_from(TODO_FILE)))
+    let rest: StrView = line.skip(PICK_WORD.len)
+    match ObjectId.parse(rest.take(rest.find_byte(SPACE)))
+        Ok(id) => Ok(id)
+        Err(_) => Err(PickError.BadState(string_from(TODO_FILE)))
+
+# The todo line for `pick`.
+fn todo_line(pick: @PickCommit) -> String
+    let hex: String = pick.id.to_hex()
+    var out: String = string_new()
+    format_into(@&out, "pick {hex.as_view()} # {pick.subject()}\n")
+    out
+
+# One step of the walk in commits_to_replay: a commit to expand, or one
+# whose parents have all been listed.
+struct Visit
+    id: ObjectId
+    expanded: bool
+
+# The commits reachable from `head` and not from the merge `bases`, merges
+# left out, each after its parents.
+fn commits_to_replay(repo: @&Repo, head: ObjectId,
+                     bases: @Vec<ObjectId>) -> Result<Vec<ObjectId>, PickError>
+    var out: Vec<ObjectId> = vec_new<ObjectId>()
+    var seen: Vec<ObjectId> = vec_new<ObjectId>()
+    var stack: Vec<Visit> = vec_new<Visit>()
+    stack.push(Visit { id: head, expanded: false })
+    var buf: ObjectBuf = ObjectBuf.new()
+    while stack.len() > 0
+        let visit: Visit = stack.pop()
+        let commit: CommitObject = match repo.commit(visit.id, @&buf)
+            Ok(value) => value
+            Err(e) => return Err(PickError.Db(e))
+        let parents: @Vec<ObjectId> = commit.parents()
+        if visit.expanded
+            if parents.len() < 2
+                out.push(visit.id)
+            continue
+        if holds_id(@seen, visit.id) or holds_id(bases, visit.id)
+            continue
+        seen.push(visit.id)
+        stack.push(Visit { id: visit.id, expanded: true })
+        var at: i64 = parents.len()
+        while at > 0
+            at -= 1
+            stack.push(Visit { id: parents.get(at), expanded: false })
+    Ok(out)
+
+fn rebase_running(ctx: @RepoContext) -> bool
+    let path: String = join(ctx.git_dir(), STATE_DIR)
+    is_dir(path.as_view())
+
+# Detach HEAD at `to`, logging `message` against `from`.
+fn detach_head(ctx: @RepoContext, repo: @&Repo, from: ObjectId, to: ObjectId,
+               message: StrView) -> Result<(), PickError>
+    let tip: Tip = Tip { ref_name: string_from(HEAD_NAME), branch: None, commit: from }
+    advance_head(ctx, repo, @tip, to, message)
+
+# Log `message` in HEAD's reflog for a move from `from` to `to`.
+fn log_head(ctx: @RepoContext, repo: @&Repo, from: ObjectId, to: ObjectId,
+            message: StrView) -> Result<(), PickError>
+    let who: Identity = merged(identity(ctx, IdentRole.Committer))?
+    let ident: String = who.ident_line()
+    let entry: ReflogEntry = reflog_entry(@ident, @who, message)
+    match repo.refs.append_reflog(HEAD_NAME, Some(from), to, @entry)
+        Ok(_) => Ok(())
+        Err(e) => Err(PickError.Ref(e))
+
+fn write_head(repo: @&Repo, value: HeadValue) -> Result<(), PickError>
+    match repo.head.write_head(@value)
+        Ok(_) => Ok(())
+        Err(e) => Err(PickError.Ref(e))
+
+# Remove the files a stopped pick leaves.
+fn clear_stop(ctx: @RepoContext) -> Result<(), PickError>
+    merged(remove_state(ctx, REBASE_HEAD_FILE))?
+    merged(remove_state(ctx, MERGE_MSG_FILE))?
+    merged(remove_state(ctx, AUTO_MERGE_FILE))?
+    merged(remove_state(ctx, STOPPED_FILE))?
+    merged(remove_state(ctx, MESSAGE_FILE))
+
+fn remove_rebase_dir(ctx: @RepoContext) -> Result<(), PickError>
+    let path: String = join(ctx.git_dir(), STATE_DIR)
+    match remove_dir_all(path.as_view())
+        Ok(_) => Ok(())
+        Err(e) => Err(PickError.State(string_from(STATE_DIR), e))
+
+# Record that the rebase stopped on `pick`, printing git's report of it.
+fn stop_on(ctx: @RepoContext, pick: @PickCommit, report: StrView) -> Result<Ending, PickError>
+    merged(write_state_id(ctx, REBASE_HEAD_FILE, pick.id))?
+    merged(write_state_id(ctx, STOPPED_FILE, pick.id))?
+    let message: String = read_text(ctx, MERGE_MSG_FILE)?
+    merged(write_state(ctx, MESSAGE_FILE, message.as_view()))?
+    prints(report)
+    eprint("error: could not apply {pick.short.as_view()}... {pick.subject()}\n")
+    print_all(@REBASE_HINTS)
+    eprint("Could not apply {pick.short.as_view()}... # {pick.subject()}\n")
+    Ok(Ending.Stopped)
+
+# Move the branch the rebase started on to HEAD and attach HEAD to it; a
+# rebase of a detached HEAD leaves it detached. Then remove the state.
+fn finish(ctx: @RepoContext, repo: @&Repo) -> Result<Ending, PickError>
+    let name_text: String = read_text(ctx, HEAD_NAME_FILE)?
+    let head_name: StrView = name_text.as_view().trim()
+    if head_name.eq(DETACHED_NAME)
+        remove_rebase_dir(ctx)?
+        eprint("Successfully rebased and updated detached HEAD.\n")
+        return Ok(Ending.Done)
+    let tip: Tip = merged(head_tip(repo))?
+    let orig: ObjectId = read_state_id(ctx, ORIG_FILE)?
+    let onto: ObjectId = read_state_id(ctx, ONTO_FILE)?
+    let onto_hex: String = onto.to_hex()
+    let who: Identity = merged(identity(ctx, IdentRole.Committer))?
+    let ident: String = who.ident_line()
+    var message: String = string_new()
+    format_into(@&message, "rebase (finish): {head_name} onto {onto_hex.as_view()}")
+    let entry: ReflogEntry = reflog_entry(@ident, @who, message.as_view())
+    match repo.refs.update(head_name, tip.commit, Some(orig), Some(entry))
+        Ok(_) => pass
+        Err(e) => return Err(PickError.Ref(e))
+    write_head(repo, HeadValue.Symbolic(string_from(head_name)))?
+    var returning: String = string_new()
+    format_into(@&returning, "rebase (finish): returning to {head_name}")
+    log_head(ctx, repo, tip.commit, tip.commit, returning.as_view())?
+    remove_rebase_dir(ctx)?
+    eprint("Successfully rebased and updated {head_name}.\n")
+    Ok(Ending.Done)
+
+# Replay each commit the todo list still names, moving it to the done list
+# as it starts, until the list is empty or a pick stops.
+fn run_todo(ctx: @RepoContext) -> Result<Ending, PickError>
+    let end_text: String = read_text(ctx, END_FILE)?
+    let end: StrView = end_text.as_view().trim()
+    loop
+        var repo: Repo = open_pick_repo()?
+        let todo_text: String = read_text(ctx, TODO_FILE)?
+        let todo: Vec<StrView> = lines_of(todo_text.as_view())
+        if todo.len() == 0
+            return finish(ctx, @&repo)
+        var done: String = read_text(ctx, DONE_FILE)?
+        done.push_str(todo[0])
+        done.push_str("\n")
+        var rest: String = string_new()
+        for i in 1..todo.len()
+            rest.push_str(todo[i])
+            rest.push_str("\n")
+        let count: i64 = lines_of(done.as_view()).len()
+        var msgnum: String = string_new()
+        format_into(@&msgnum, "{count}\n")
+        merged(write_state(ctx, TODO_FILE, rest.as_view()))?
+        merged(write_state(ctx, DONE_FILE, done.as_view()))?
+        merged(write_state(ctx, MSGNUM_FILE, msgnum.as_view()))?
+        eprint("Rebasing ({count}/{end})\r")
+
+        let pick: PickCommit = load_pick(@&repo, line_commit(todo[0])?)?
+        let tip: Tip = merged(head_tip(@&repo))?
+        match replay(ctx, @&repo, tip.commit, @pick)?
+            Replay.Committed(commit) =>
+                var message: String = string_new()
+                format_into(@&message, "rebase (pick): {pick.subject()}")
+                advance_head(ctx, @&repo, @tip, commit, message.as_view())?
+            Replay.Empty => pass
+            Replay.Stopped(report) => return stop_on(ctx, @pick, report.as_view())
+
+# Write `.git/rebase-merge` for a rebase of `tip` onto `onto` whose todo
+# list is `todo`, `count` picks long, and record `tip` in ORIG_HEAD.
+fn write_start_state(ctx: @RepoContext, tip: @Tip, onto: ObjectId, todo: StrView,
+                     count: i64) -> Result<(), PickError>
+    let state_dir: String = join(ctx.git_dir(), STATE_DIR)
+    match mkdir_all(state_dir.as_view())
+        Ok(_) => pass
+        Err(e) => return Err(PickError.State(string_from(STATE_DIR), e))
+    var head_name: String = match tip.branch
+        Some(_) => string_from(tip.ref_name.as_view())
+        None => string_from(DETACHED_NAME)
+    head_name.push_str("\n")
+    var end: String = string_new()
+    format_into(@&end, "{count}\n")
+    merged(write_state(ctx, HEAD_NAME_FILE, head_name.as_view()))?
+    merged(write_state_id(ctx, ONTO_FILE, onto))?
+    merged(write_state_id(ctx, ORIG_FILE, tip.commit))?
+    merged(write_state(ctx, TODO_FILE, todo))?
+    merged(write_state(ctx, DONE_FILE, ""))?
+    merged(write_state(ctx, END_FILE, end.as_view()))?
+    merged(write_state_id(ctx, ORIG_HEAD_FILE, tip.commit))
+
+# Rebase HEAD onto `upstream`. Prints git's lines: that the branch is up to
+# date, each `Rebasing (n/m)` step and the closing line, or a stopped
+# pick's report and instructions.
+pub fn run_rebase(upstream: StrView) -> Result<Ending, PickError>
+    let ctx: RepoContext = open_pick_context()?
+    var repo: Repo = open_pick_repo()?
+    if rebase_running(@ctx)
+        return Err(PickError.RebaseInProgress)
+    let tip: Tip = merged(head_tip(@&repo))?
+    let onto: ObjectId = match repo.resolve_rev(upstream)
+        Ok(id) =>
+            match repo.peel_commit(id)
+                Ok(commit) => commit
+                Err(_) => return Err(PickError.BadUpstream(string_from(upstream)))
+        Err(_) => return Err(PickError.BadUpstream(string_from(upstream)))
+    let bases: Vec<ObjectId> = match merge_bases(@repo.objects, tip.commit, onto)
+        Ok(value) => value
+        Err(e) => return Err(PickError.Merge(MergeCmdError.Base(e)))
+    if holds_id(@bases, onto)
+        match tip.branch
+            Some(name) => print("Current branch {name.as_view()} is up to date.\n")
+            None => print("HEAD is up to date.\n")
+        return Ok(Ending.Done)
+
+    let picks: Vec<ObjectId> = commits_to_replay(@&repo, tip.commit, @bases)?
+    var todo: String = string_new()
+    for i in 0..picks.len()
+        let pick: PickCommit = load_pick(@&repo, picks.get(i))?
+        todo.push_str(todo_line(@pick).as_view())
+    match move_to(@ctx, @&repo, Some(tip.commit), onto)
+        Ok(_) => pass
+        Err(e) => return Err(PickError.Move(e))
+    write_start_state(@ctx, @tip, onto, todo.as_view(), picks.len())?
+
+    var message: String = string_new()
+    format_into(@&message, "rebase (start): checkout {upstream}")
+    detach_head(@ctx, @&repo, tip.commit, onto, message.as_view())?
+    run_todo(@ctx)
+
+# Commit the resolution of the stopped pick, with its author and message,
+# and go on with the rest of the list.
+pub fn continue_rebase() -> Result<Ending, PickError>
+    let ctx: RepoContext = open_pick_context()?
+    if not rebase_running(@ctx)
+        return Err(PickError.NoRebase)
+    var repo: Repo = open_pick_repo()?
+    if state_exists(@ctx, REBASE_HEAD_FILE)
+        let pick: PickCommit = load_pick(@&repo, read_state_id(@ctx, REBASE_HEAD_FILE)?)?
+        let tip: Tip = merged(head_tip(@&repo))?
+        match commit_resolution(@ctx, @&repo, tip.commit, @pick)?
+            Some(commit) =>
+                var message: String = string_new()
+                format_into(@&message, "rebase (continue): {pick.subject()}")
+                advance_head(@ctx, @&repo, @tip, commit, message.as_view())?
+                prints(summary_line(@&repo, @tip, commit, pick.subject()).as_view())
+            None => pass
+        clear_stop(@ctx)?
+    run_todo(@ctx)
+
+# Drop the stopped pick, putting the worktree and index back to HEAD, and
+# go on with the rest of the list.
+pub fn skip_rebase() -> Result<Ending, PickError>
+    let ctx: RepoContext = open_pick_context()?
+    if not rebase_running(@ctx)
+        return Err(PickError.NoRebase)
+    var repo: Repo = open_pick_repo()?
+    let tip: Tip = merged(head_tip(@&repo))?
+    match reset_merge(@ctx, @&repo, tip.commit)
+        Ok(_) => pass
+        Err(e) => return Err(PickError.Move(e))
+    clear_stop(@ctx)?
+    run_todo(@ctx)
+
+# Return to where the rebase started: the worktree and index to the
+# original commit, HEAD to the branch, and the rebase's state removed.
+pub fn abort_rebase() -> Result<Ending, PickError>
+    let ctx: RepoContext = open_pick_context()?
+    if not rebase_running(@ctx)
+        return Err(PickError.NoRebase)
+    var repo: Repo = open_pick_repo()?
+    let tip: Tip = merged(head_tip(@&repo))?
+    let orig: ObjectId = read_state_id(@ctx, ORIG_FILE)?
+    let name_text: String = read_text(@ctx, HEAD_NAME_FILE)?
+    let head_name: StrView = name_text.as_view().trim()
+    match reset_merge(@ctx, @&repo, orig)
+        Ok(_) => pass
+        Err(e) => return Err(PickError.Move(e))
+    var message: String = string_new()
+    if head_name.eq(DETACHED_NAME)
+        write_head(@&repo, HeadValue.Detached(orig))?
+        let hex: String = orig.to_hex()
+        format_into(@&message, "rebase (abort): returning to {hex.as_view()}")
+    else
+        write_head(@&repo, HeadValue.Symbolic(string_from(head_name)))?
+        format_into(@&message, "rebase (abort): returning to {head_name}")
+    log_head(@ctx, @&repo, tip.commit, orig, message.as_view())?
+    clear_stop(@ctx)?
+    remove_rebase_dir(@ctx)?
+    Ok(Ending.Done)
+
+# A failed rebase, reported as git reports it; the exit status.
+fn rebase_failed(e: PickError) -> i32
+    match e
+        PickError.Unresolved(paths) =>
+            for i in 0..paths.len()
+                print("{paths[i].as_view()}: needs merge\n")
+            for i in 0..RESOLVE_LINES.len
+                prints(RESOLVE_LINES[i])
+            EXIT_STOPPED
+        PickError.RebaseInProgress =>
+            print_all(@REBASE_RUNNING)
+            EXIT_FATAL
+        other =>
+            let text: String = other.describe()
+            fatal(text.as_view())
+
+# `rebase <upstream>`, or `--continue`, `--skip` or `--abort` of a stopped
+# rebase, from argv[start]. Returns the exit status: 1 when a pick stops.
+pub fn run_rebase_command(args: Span<StrView>, start: i64) -> i32
+    if start + 1 != args.len
+        return usage_error(REBASE_USAGE)
+    let arg: StrView = args.get(start)
+    let ended: Result<Ending, PickError> = if arg.eq("--continue")
+        continue_rebase()
+    else if arg.eq("--skip")
+        skip_rebase()
+    else if arg.eq("--abort")
+        abort_rebase()
+    else if arg.starts_with("-")
+        return usage_error(REBASE_USAGE)
+    else
+        run_rebase(arg)
+    match ended
+        Ok(ending) => ending.exit_code()
+        Err(e) => rebase_failed(e)

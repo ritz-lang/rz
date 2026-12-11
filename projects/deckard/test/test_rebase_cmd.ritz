@@ -1,0 +1,241 @@
+# test/test_rebase_cmd.ritz - `deckard rebase` checked against real git.
+#
+# Each case builds the same history in a deckard repository and a git
+# control, rebases with each, and compares what git reads back: the branch,
+# HEAD and their reflogs byte for byte (so every replayed commit has git's
+# ID), the index and worktree, and the `.git/rebase-merge` state a stopped
+# rebase leaves for `--continue`, `--skip` and `--abort`.
+
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured }
+
+import test.support.twin {
+    Twin,
+    branch_both,
+    checkout_both,
+    commit_both,
+    deckard_ok,
+    deckard_try,
+    git_both,
+    git_file_absent,
+    git_ok,
+    git_try,
+    same_git_file,
+    same_result,
+    same_streams,
+    same_worktree_file,
+    twin_with_history,
+    write_both,
+}
+
+# A fork at `numbers`: `side` changes n.txt's middle line and adds s.txt;
+# `main` changes the same line and adds m.txt; `topic` adds u.txt and v.txt.
+# `main` is checked out.
+[[test_helper]]
+fn twin_with_fork(prefix: StrView) -> Twin
+    let twin: Twin = twin_with_history(prefix)
+    commit_both(@twin, "n.txt", "1\n2\n3\n", "numbers")
+    branch_both(@twin, "side")
+    commit_both(@twin, "n.txt", "1\nside\n3\n", "side changes two")
+    commit_both(@twin, "s.txt", "s\n", "side adds s")
+    checkout_both(@twin, "main")
+    branch_both(@twin, "topic")
+    commit_both(@twin, "u.txt", "u\n", "topic adds u")
+    commit_both(@twin, "v.txt", "v\n", "topic adds v")
+    checkout_both(@twin, "main")
+    commit_both(@twin, "n.txt", "1\nmain\n3\n", "main changes two")
+    commit_both(@twin, "m.txt", "m\n", "main adds m")
+    twin
+
+# `rebase <args>` by deckard and by git, each expected to exit `code` with
+# the same report.
+[[test_helper]]
+fn rebase_each(twin: @Twin, args: [StrView], code: i32)
+    let ours: Captured = deckard_try(twin.ours(), args)
+    let theirs: Captured = git_try(twin.theirs(), args)
+    assert theirs.status.exit_code == code, "git exits as expected"
+    assert ours.status.exit_code == code, "deckard exits as git does"
+    assert same_streams(@ours, @theirs), "the report is git's"
+
+# `rebase <args>` by deckard in ours and by git in theirs; both must exit 0.
+[[test_helper]]
+fn rebase_ok_each(twin: @Twin, args: [StrView])
+    deckard_ok(twin.ours(), args)
+    git_ok(twin.theirs(), args)
+
+# Rebase `side` onto main in both: each stops on side's n.txt change.
+[[test_helper]]
+fn conflict_each(twin: @Twin)
+    checkout_both(twin, "side")
+    let args: [2]StrView = ["rebase", "main"]
+    rebase_each(twin, @args, 1)
+
+# True when `branch`, HEAD and both reflogs read the same in both
+# repositories, and neither holds a rebase's state.
+[[test_helper]]
+fn same_finish(twin: @Twin, branch: StrView) -> bool
+    var name: String = string_from("refs/heads/")
+    name.push_str(branch)
+    var log: String = string_from("logs/")
+    log.push_str(name.as_view())
+    let refs: bool = same_git_file(twin, name.as_view()) and same_git_file(twin, log.as_view())
+    let head: bool = same_git_file(twin, "HEAD") and same_result(twin, branch)
+    let no_state: bool = git_file_absent(twin.ours(), "rebase-merge/onto")
+    let no_stop: bool = git_file_absent(twin.ours(), "REBASE_HEAD")
+    refs and head and no_state and no_stop
+
+[[test]]
+fn test_rebase_replays_each_commit_onto_upstream() -> i32
+    let twin: Twin = twin_with_fork("5773rebase-clean")
+    checkout_both(@twin, "topic")
+    let args: [2]StrView = ["rebase", "main"]
+    rebase_each(@twin, @args, 0)
+    assert same_finish(@twin, "topic"), "topic holds git's replayed commits"
+    assert same_git_file(@twin, "ORIG_HEAD"), "ORIG_HEAD is topic's old tip"
+    twin.remove()
+    0
+
+[[test]]
+fn test_rebase_onto_an_ancestor_is_up_to_date() -> i32
+    let twin: Twin = twin_with_fork("5773rebase-uptodate")
+    let args: [2]StrView = ["rebase", "main~1"]
+    rebase_each(@twin, @args, 0)
+    assert same_finish(@twin, "main"), "nothing moves"
+    twin.remove()
+    0
+
+[[test]]
+fn test_rebase_of_an_ancestor_fast_forwards() -> i32
+    let twin: Twin = twin_with_fork("5773rebase-ff")
+    checkout_both(@twin, "main~1")
+    branch_both(@twin, "behind")
+    let args: [2]StrView = ["rebase", "main"]
+    rebase_each(@twin, @args, 0)
+    assert same_finish(@twin, "behind"), "behind moves to main, logged as git logs it"
+    twin.remove()
+    0
+
+[[test]]
+fn test_rebase_of_a_detached_head_leaves_it_detached() -> i32
+    let twin: Twin = twin_with_fork("5773rebase-detached")
+    checkout_both(@twin, "topic^0")
+    let args: [2]StrView = ["rebase", "main"]
+    rebase_each(@twin, @args, 0)
+    assert same_result(@twin, "HEAD"), "HEAD's reflog is git's"
+    assert same_git_file(@twin, "HEAD"), "HEAD is detached at git's ID"
+    assert same_git_file(@twin, "refs/heads/topic"), "topic does not move"
+    twin.remove()
+    0
+
+[[test]]
+fn test_rebase_drops_a_commit_upstream_already_has() -> i32
+    let twin: Twin = twin_with_fork("5773rebase-dup")
+    checkout_both(@twin, "topic")
+    commit_both(@twin, "m.txt", "m\n", "topic adds m too")
+    commit_both(@twin, "w.txt", "w\n", "topic adds w")
+    let args: [2]StrView = ["rebase", "main"]
+    rebase_ok_each(@twin, @args)
+    assert same_finish(@twin, "topic"), "the duplicate is gone; the rest is git's"
+    twin.remove()
+    0
+
+[[test]]
+fn test_rebase_stops_on_a_conflict_with_git_state() -> i32
+    let twin: Twin = twin_with_fork("5773rebase-conflict")
+    conflict_each(@twin)
+    assert same_result(@twin, "HEAD"), "stages 1-3; HEAD detached at main"
+    assert same_git_file(@twin, "HEAD"), "HEAD is detached at the onto commit"
+    assert same_worktree_file(@twin, "n.txt"), "n.txt holds git's markers and labels"
+    assert same_git_file(@twin, "REBASE_HEAD"), "REBASE_HEAD names the stopped commit"
+    assert same_git_file(@twin, "MERGE_MSG"), "MERGE_MSG lists the conflicts"
+    assert same_git_file(@twin, "AUTO_MERGE"), "AUTO_MERGE is git's tree"
+    assert same_git_file(@twin, "ORIG_HEAD"), "ORIG_HEAD is side's tip"
+    let state: [9]StrView = [
+        "rebase-merge/head-name",
+        "rebase-merge/onto",
+        "rebase-merge/orig-head",
+        "rebase-merge/git-rebase-todo",
+        "rebase-merge/done",
+        "rebase-merge/msgnum",
+        "rebase-merge/end",
+        "rebase-merge/stopped-sha",
+        "rebase-merge/message",
+    ]
+    for i in 0..9
+        assert same_git_file(@twin, state[i]), "each rebase-merge file is git's"
+    twin.remove()
+    0
+
+[[test]]
+fn test_rebase_continue_commits_the_resolution_and_finishes() -> i32
+    let twin: Twin = twin_with_fork("5773rebase-continue")
+    conflict_each(@twin)
+    write_both(@twin, "n.txt", "1\nboth\n3\n")
+    let add: [2]StrView = ["add", "n.txt"]
+    git_both(@twin, @add)
+    let args: [2]StrView = ["rebase", "--continue"]
+    deckard_ok(twin.ours(), @args)
+    let keep_message: [4]StrView = ["-c", "core.editor=true", "rebase", "--continue"]
+    git_ok(twin.theirs(), @keep_message)
+    assert same_finish(@twin, "side"), "side holds the resolution and its last commit"
+    twin.remove()
+    0
+
+[[test]]
+fn test_rebase_continue_refuses_an_unresolved_index() -> i32
+    let twin: Twin = twin_with_fork("5773rebase-unresolved")
+    conflict_each(@twin)
+    let args: [2]StrView = ["rebase", "--continue"]
+    rebase_each(@twin, @args, 1)
+    assert same_git_file(@twin, "rebase-merge/msgnum"), "the rebase is still stopped"
+    assert same_result(@twin, "HEAD"), "nothing moved"
+    twin.remove()
+    0
+
+[[test]]
+fn test_rebase_skip_drops_the_stopped_commit() -> i32
+    let twin: Twin = twin_with_fork("5773rebase-skip")
+    conflict_each(@twin)
+    let args: [2]StrView = ["rebase", "--skip"]
+    rebase_each(@twin, @args, 0)
+    assert same_finish(@twin, "side"), "side is main plus s.txt"
+    twin.remove()
+    0
+
+[[test]]
+fn test_rebase_abort_returns_to_the_branch() -> i32
+    let twin: Twin = twin_with_fork("5773rebase-abort")
+    conflict_each(@twin)
+    let args: [2]StrView = ["rebase", "--abort"]
+    rebase_each(@twin, @args, 0)
+    assert same_finish(@twin, "side"), "side and its files are as they were"
+    assert same_worktree_file(@twin, "n.txt"), "n.txt lost its markers"
+    assert git_file_absent(twin.ours(), "AUTO_MERGE"), "AUTO_MERGE is gone"
+    twin.remove()
+    0
+
+[[test]]
+fn test_rebase_refuses_to_start_while_one_is_stopped() -> i32
+    let twin: Twin = twin_with_fork("5773rebase-twice")
+    conflict_each(@twin)
+    let args: [2]StrView = ["rebase", "main"]
+    rebase_each(@twin, @args, 128)
+    assert same_git_file(@twin, "rebase-merge/msgnum"), "the stopped rebase is kept"
+    twin.remove()
+    0
+
+[[test]]
+fn test_rebase_without_one_in_progress_is_fatal() -> i32
+    let twin: Twin = twin_with_fork("5773rebase-none")
+    let cont: [2]StrView = ["rebase", "--continue"]
+    rebase_each(@twin, @cont, 128)
+    let abort: [2]StrView = ["rebase", "--abort"]
+    rebase_each(@twin, @abort, 128)
+    let skip: [2]StrView = ["rebase", "--skip"]
+    rebase_each(@twin, @skip, 128)
+    let usage: [1]StrView = ["rebase"]
+    let ours: Captured = deckard_try(twin.ours(), @usage)
+    assert ours.status.exit_code == 129, "a rebase names its upstream"
+    twin.remove()
+    0
