@@ -1,0 +1,147 @@
+# test/test_remote_config.ritz - remotes and upstreams read from config
+# (lib/remote/remote), and the URL forms git reports.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigLevel, ConfigSet, config_parse, config_set_new }
+import lib.remote.remote {
+    Remote,
+    RemoteError,
+    Upstream,
+    branch_upstream,
+    check_remote_name,
+    default_fetch_refspec,
+    display_url,
+    fetch_head_url,
+    is_url,
+    read_remote,
+    remote_names,
+    url_remote,
+}
+
+const CLONED: StrView = "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://example.com/r.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n\tfetch = refs/tags/v1:refs/tags/v1\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n[remote \"nourl\"]\n\tfetch = +refs/heads/*:refs/remotes/nourl/*\n[remote \"bad\"]\n\turl = x\n\tfetch = refs/heads/*:refs/remotes/bad/x\n[branch \"half\"]\n\tremote = origin\n"
+
+[[test_helper]]
+fn config_of(text: StrView) -> ConfigSet
+    var set: ConfigSet = config_set_new()
+    match config_parse(ConfigLevel.Repo, "config", text)
+        Ok(file) => set.add_file(file)
+        Err(_) =>
+            assert false, "the config parses"
+    set
+
+# Why reading remote `name` failed, by variant name; "none" or "ok".
+fn read_outcome(config: @ConfigSet, name: StrView) -> StrView
+    match read_remote(config, name)
+        Ok(found) =>
+            match found
+                Some(_) => "ok"
+                None => "none"
+        Err(e) =>
+            match e
+                BadName(_) => "BadName"
+                NoUrl(_) => "NoUrl"
+                BadRefspec(_, _) => "BadRefspec"
+
+[[test]]
+fn test_read_remote_gives_url_and_refspecs() -> i32
+    let config: ConfigSet = config_of(CLONED)
+    match read_remote(@config, "origin")
+        Ok(found) =>
+            match found
+                Some(remote) =>
+                    assert remote.name().eq("origin"), "the name"
+                    assert remote.url().eq("https://example.com/r.git"), "the url"
+                    assert remote.fetch_specs().len() == 2, "both fetch lines"
+                    match remote.tracking_ref("refs/heads/main")
+                        Some(local) =>
+                            assert local.as_view().eq("refs/remotes/origin/main"), "the glob maps main"
+                        None =>
+                            assert false, "main has a tracking ref"
+                    match remote.tracking_ref("refs/tags/v1")
+                        Some(local) =>
+                            assert local.as_view().eq("refs/tags/v1"), "the second line maps the tag"
+                        None =>
+                            assert false, "v1 is mapped"
+                    assert remote.tracking_ref("refs/tags/v2").is_none(), "nothing maps v2"
+                None =>
+                    assert false, "origin is configured"
+        Err(_) =>
+            assert false, "origin reads"
+    0
+
+[[test]]
+fn test_read_remote_refuses_what_it_cannot_use() -> i32
+    let config: ConfigSet = config_of(CLONED)
+    assert read_outcome(@config, "absent").eq("none"), "an unknown remote is absent"
+    assert read_outcome(@config, "nourl").eq("NoUrl"), "a remote with no url"
+    assert read_outcome(@config, "bad").eq("BadRefspec"), "a pattern into a name"
+    assert read_outcome(@config, "a..b").eq("BadName"), "'..' cannot be a remote"
+    assert read_outcome(@config, "").eq("BadName"), "nor can nothing"
+    0
+
+[[test]]
+fn test_remote_names_lists_config_order() -> i32
+    let config: ConfigSet = config_of(CLONED)
+    let names: Vec<String> = remote_names(@config)
+    assert names.len() == 3, "origin, nourl and bad"
+    assert names[0].as_view().eq("origin"), "origin first"
+    assert names[2].as_view().eq("bad"), "bad last"
+    0
+
+[[test]]
+fn test_check_remote_name_follows_valid_remote_name() -> i32
+    assert check_remote_name("origin").is_ok(), "origin"
+    assert check_remote_name("team/upstream").is_ok(), "a slash makes a deeper ref"
+    assert check_remote_name("a b").is_err(), "a space"
+    assert check_remote_name(".hidden").is_err(), "a leading dot"
+    assert check_remote_name("x.lock").is_err(), "a .lock component"
+    0
+
+[[test]]
+fn test_branch_upstream_needs_remote_and_merge() -> i32
+    let config: ConfigSet = config_of(CLONED)
+    match branch_upstream(@config, "main")
+        Some(up) =>
+            assert up.remote().eq("origin"), "the remote"
+            assert up.merge().eq("refs/heads/main"), "the merge ref"
+        None =>
+            assert false, "main has an upstream"
+    assert branch_upstream(@config, "half").is_none(), "a remote without merge"
+    assert branch_upstream(@config, "side").is_none(), "no section"
+    0
+
+[[test]]
+fn test_default_fetch_refspec_is_git_remote_adds() -> i32
+    assert default_fetch_refspec("up").as_view().eq("+refs/heads/*:refs/remotes/up/*"), "the glob"
+    0
+
+[[test]]
+fn test_display_url_drops_the_userinfo() -> i32
+    assert display_url("https://user:pw@host/r.git").as_view().eq("https://host/r.git"), "user and password"
+    assert display_url("https://token@host:8443/r").as_view().eq("https://host:8443/r"), "a token"
+    assert display_url("https://https@https/x").as_view().eq("https://https/x"), "a userinfo equal to the scheme"
+    assert display_url("http://127.0.0.1:80/r.git").as_view().eq("http://127.0.0.1:80/r.git"), "nothing to drop"
+    assert display_url("not a url").as_view().eq("not a url"), "unparsed text as it is"
+    0
+
+[[test]]
+fn test_fetch_head_url_strips_slashes_then_dot_git() -> i32
+    assert fetch_head_url("http://h/repo.git").as_view().eq("http://h/repo"), "the suffix"
+    assert fetch_head_url("http://h/repo.git//").as_view().eq("http://h/repo"), "slashes first"
+    assert fetch_head_url("http://h/repo").as_view().eq("http://h/repo"), "no suffix"
+    assert fetch_head_url("https://u:p@h/r.git").as_view().eq("https://h/r"), "no password"
+    0
+
+[[test]]
+fn test_url_remote_has_no_refspecs() -> i32
+    let remote: Remote = url_remote("https://h/r.git")
+    assert remote.name().eq("https://h/r.git"), "named by its URL"
+    assert remote.url().eq("https://h/r.git"), "the URL"
+    assert remote.fetch_specs().len() == 0, "no refspec"
+    assert is_url("https://h/r.git"), "a URL"
+    assert not is_url("origin"), "a name"
+    0

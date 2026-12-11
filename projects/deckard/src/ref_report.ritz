@@ -1,0 +1,201 @@
+# ref_report: what a fetch did to each ref, and how git tells it: the
+# report on stderr (`From <url>` and a line per ref) and FETCH_HEAD's lines.
+# A push's report shares the columns and the names (src.cmd_push).
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.object.id { ObjectId }
+
+const HEADS_PREFIX: StrView = "refs/heads/"
+const TAGS_PREFIX: StrView = "refs/tags/"
+const REMOTES_PREFIX: StrView = "refs/remotes/"
+const HEAD_NAME: StrView = "HEAD"
+const FETCH_HEAD_NAME: StrView = "FETCH_HEAD"
+const MIN_REFCOL: i64 = 10
+
+# Why a ref was not moved.
+pub enum Refusal
+    NonFastForward                  # the new tip does not descend from the old
+    WouldClobberTag                 # a tag that exists already, unforced
+    NoRemoteRef                     # a push deleting a ref the remote lacks
+
+impl Refusal
+    # git's words for it, which its report puts in parentheses.
+    pub fn reason(self: Refusal) -> StrView
+        match self
+            NonFastForward => "non-fast-forward"
+            WouldClobberTag => "would clobber existing tag"
+            NoRemoteRef => "remote ref does not exist"
+
+# How one ref moved.
+pub enum Change
+    UpToDate
+    Created                         # a new ref
+    FastForward(ObjectId)           # from this id
+    Forced(ObjectId)                # from this id, not a descendant
+    Rejected(Refusal)
+    FetchHeadOnly                   # no destination: FETCH_HEAD alone
+
+# One ref a fetch brought: the remote's name for it, its id, where it is
+# stored, and how FETCH_HEAD lists it.
+pub struct Fetched
+    name: String
+    id: ObjectId
+    local: Option<String>
+    force: bool                     # it may move without fast-forwarding
+    listed: bool                    # FETCH_HEAD lists it; an opportunistic update is not
+    merge: bool                     # FETCH_HEAD marks it for a merge
+    change: Change
+
+impl Fetched
+    # A ref the fetch takes, stored in `local` when there is one, which
+    # FETCH_HEAD lists.
+    pub fn listed(name: StrView, id: ObjectId, local: Option<String>, force: bool) -> Fetched
+        Fetched {
+            name: string_from(name), id: id, local: local, force: force, listed: true,
+            merge: false, change: Change.UpToDate,
+        }
+
+    # A remote-tracking ref a command-line fetch also moves, as git's
+    # opportunistic update does; FETCH_HEAD does not list it.
+    pub fn opportunistic(name: StrView, id: ObjectId, local: String, force: bool) -> Fetched
+        Fetched {
+            name: string_from(name), id: id, local: Some(local), force: force, listed: false,
+            merge: false, change: Change.UpToDate,
+        }
+
+# FETCH_HEAD's text: one line per listed ref, those for a merge first, each
+# `<id>\t[not-for-merge]\t<what> '<name>' of <url>`.
+pub fn fetch_head_text(fetched: @Vec<Fetched>, url: StrView) -> String
+    var text: String = string_new()
+    for round in 0..2
+        let merges: bool = round == 0
+        for i in 0..fetched.len()
+            let item: @Fetched = @fetched[i]
+            if not item.listed or item.merge != merges
+                continue
+            let marker: StrView = if item.merge then "" else "not-for-merge"
+            format_into(@&text, "{item.id.to_hex().as_view()}\t{marker}\t")
+            describe_ref(@&text, item.name.as_view(), url)
+            text.push('\n')
+    text
+
+# `branch 'main' of <url>`, as git's fetch names a ref in FETCH_HEAD and
+# in a pull's merge message.
+pub fn describe_ref(out: @&String, name: StrView, url: StrView)
+    if name.eq(HEAD_NAME)
+        out.push_str(url)
+    else if name.starts_with(HEADS_PREFIX)
+        format_into(out, "branch '{name.skip(HEADS_PREFIX.len)}' of {url}")
+    else if name.starts_with(TAGS_PREFIX)
+        format_into(out, "tag '{name.skip(TAGS_PREFIX.len)}' of {url}")
+    else if name.starts_with(REMOTES_PREFIX)
+        format_into(out, "remote-tracking branch '{name.skip(REMOTES_PREFIX.len)}' of {url}")
+    else
+        format_into(out, "'{name}' of {url}")
+
+# git's fetch report: `From <url>`, then one line per ref that changed,
+# ` <flag> <summary> <remote> -> <local>[  (<reason>)]`, the summary padded
+# to `2 * abbrev + 3` and the remote name to the widest shown, at least 10.
+pub fn fetch_report(fetched: @Vec<Fetched>, url: StrView, abbrev: i64) -> String
+    var out: String = string_new()
+    var refcol: i64 = MIN_REFCOL
+    for i in 0..fetched.len()
+        if shows(@fetched[i].change)
+            let width: i64 = display_name(fetched[i].name.as_view()).len
+            if width > refcol
+                refcol = width
+    for i in 0..fetched.len()
+        let item: @Fetched = @fetched[i]
+        if not shows(@item.change)
+            continue
+        if out.is_empty()
+            format_into(@&out, "From {url}\n")
+        report_line(@&out, item, abbrev, refcol)
+    out
+
+fn report_line(out: @&String, item: @Fetched, abbrev: i64, refcol: i64)
+    var summary: String = string_new()
+    var flag: u8 = ' '
+    var reason: String = string_new()
+    match item.change
+        Created =>
+            flag = '*'
+            summary.push_str(new_kind(item))
+        FastForward(old) => range_into(@&summary, old, item.id, "..", abbrev)
+        Forced(old) =>
+            flag = '+'
+            range_into(@&summary, old, item.id, "...", abbrev)
+            reason.push_str("  (forced update)")
+        Rejected(why) =>
+            flag = '!'
+            summary.push_str("[rejected]")
+            format_into(@&reason, "  ({why.reason()})")
+        FetchHeadOnly =>
+            flag = '*'
+            summary.push_str(fetch_head_kind(item.name.as_view()))
+        UpToDate => pass
+    let local: StrView = match @item.local
+        Some(dst) => display_name(dst.as_view())
+        None => FETCH_HEAD_NAME
+    out.push(' ')
+    out.push(flag)
+    out.push(' ')
+    pad_into(out, summary.as_view(), summary_width(abbrev))
+    out.push(' ')
+    pad_into(out, display_name(item.name.as_view()), refcol)
+    format_into(out, " -> {local}{reason.as_view()}\n")
+
+fn shows(change: @Change) -> bool
+    match *change
+        UpToDate => false
+        _ => true
+
+fn new_kind(item: @Fetched) -> StrView
+    let local: StrView = match @item.local
+        Some(dst) => dst.as_view()
+        None => return "[new ref]"
+    if local.starts_with(TAGS_PREFIX)
+        "[new tag]"
+    else if local.starts_with(HEADS_PREFIX) or local.starts_with(REMOTES_PREFIX)
+        "[new branch]"
+    else
+        "[new ref]"
+
+fn fetch_head_kind(name: StrView) -> StrView
+    if name.starts_with(TAGS_PREFIX)
+        "tag"
+    else if name.starts_with(HEADS_PREFIX)
+        "branch"
+    else
+        ""
+
+# The width git pads a report's summary column to.
+pub fn summary_width(abbrev: i64) -> i64
+    2 * abbrev + 3
+
+# `<old><dots><new>`, each id abbreviated to `abbrev` hex digits.
+pub fn range_into(out: @&String, old: ObjectId, new: ObjectId, dots: StrView, abbrev: i64)
+    let from: String = old.to_hex()
+    let to: String = new.to_hex()
+    format_into(out, "{from.as_view().take(abbrev)}{dots}{to.as_view().take(abbrev)}")
+
+# A ref's name as git's report shows it: without refs/heads/, refs/tags/
+# or refs/remotes/.
+pub fn display_name(name: StrView) -> StrView
+    if name.starts_with(HEADS_PREFIX)
+        return name.skip(HEADS_PREFIX.len)
+    if name.starts_with(TAGS_PREFIX)
+        return name.skip(TAGS_PREFIX.len)
+    if name.starts_with(REMOTES_PREFIX)
+        return name.skip(REMOTES_PREFIX.len)
+    name
+
+# Append `text`, then spaces to `width`.
+pub fn pad_into(out: @&String, text: StrView, width: i64)
+    out.push_str(text)
+    for column in text.len..width
+        out.push(' ')

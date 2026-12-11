@@ -1,0 +1,490 @@
+# remote_fetch: fetch from a remote into this repository, the engine of
+# `fetch`, `pull` and `clone`.
+#
+# A fetch reads the server's capabilities and the refs its refspecs can
+# name, wants every object it lacks, offers the commits it has, receives the
+# pack and checks it whole (lib.pack.receive) before anything is installed.
+# Only after the pack is in place does a ref move: a fast-forward, a forced
+# update when the refspec allows it, else a rejection. Annotated and
+# lightweight tags that point into what the fetch brought are followed, as
+# git follows them. FETCH_HEAD, the reflogs and the report on stderr
+# (src.ref_report) are git's.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_join, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.url { Url }
+
+import http.stream { Stream }
+
+import lib.config { ConfigError, ConfigSet }
+import lib.merge.base { MergeBaseError, merge_bases }
+import lib.object.commit { CommitObject }
+import lib.object.id { ObjectId }
+import lib.odb.db { ObjectDb }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.pack.receive { PackReceiver, ReceiveError, receive_pack }
+import lib.proto.fetch { FetchOptions, Negotiation }
+import lib.proto.v2 { Capabilities, LsRefsRequest, Ref, RequestCaps }
+import lib.refs { RefRecord, ReflogEntry }
+import lib.refs.error { RefError }
+import lib.remote.refspec { Refspec }
+import lib.remote.remote { Remote, fetch_head_url }
+import lib.transport.credential { CredentialError, find_credential }
+import lib.transport.dial { Connector, Verify }
+import lib.transport.http { HttpRemote, RemoteOptions, TransportError, fetch_pack, http_remote }
+
+import src.cmd_merge { holds_id }
+import src.cmd_repo { RepoContext, load_user_config }
+import src.ident { IdentError, IdentRole, Identity }
+import src.objects { DbError, Repo, open_repo }
+import src.ref_map { map_refs, mark_listed_for_merge, mark_upstream_for_merge, push_fetched }
+import src.ref_report { Change, Fetched, Refusal, fetch_head_text, fetch_report }
+
+pub const AGENT: StrView = "deckard/0.1"
+const FETCH_HEAD_FILE: StrView = "FETCH_HEAD"
+const PACK_DIR: StrView = "objects/pack"
+const HEADS_PREFIX: StrView = "refs/heads/"
+const TAGS_PREFIX: StrView = "refs/tags/"
+const REMOTES_PREFIX: StrView = "refs/remotes/"
+const NOTES_PREFIX: StrView = "refs/notes/"
+const HEAD_NAME: StrView = "HEAD"
+const MAX_HAVES: i64 = 4096
+
+# Why a fetch failed. Nothing names the credential.
+pub enum FetchCmdError
+    Db(DbError)                         # the repository could not be read
+    Config(ConfigError)                 # the config could not be read
+    Credential(CredentialError)         # the credential helper failed
+    Transport(TransportError)           # the exchange with the server failed
+    WrongHash                           # the server's object format is not this repository's
+    Receive(ReceiveError)               # the pack failed its checks or could not be installed
+    Odb(OdbError)                       # the object store could not be read
+    Incomplete(ObjectId)                # the pack lacks an object the fetch wanted
+    Missing(String)                     # a refspec's source names no remote ref
+    Ref(RefError)                       # a ref could not be read or moved
+    Base(MergeBaseError)                # the fast-forward check could not walk history
+    Ident(IdentError)                   # the reflog's identity is unknown
+    State(Errno)                        # FETCH_HEAD could not be written
+
+impl FetchCmdError
+    # One sentence naming the failure, for `fatal:`.
+    pub fn describe(self: FetchCmdError) -> String
+        var out: String = string_new()
+        match self
+            Db(e) => out = e.describe()
+            Config(e) => out = e.describe()
+            Credential(e) => out = e.describe()
+            Transport(e) => out = e.describe()
+            WrongHash => format_into(@&out, "the remote's object format is not this repository's")
+            Receive(e) => out = e.describe()
+            Odb(e) => out = e.describe()
+            Incomplete(id) =>
+                let hex: String = id.to_hex()
+                format_into(@&out, "remote did not send all necessary objects ({hex.as_view()})")
+            Missing(src) => format_into(@&out, "couldn't find remote ref {src.as_view()}")
+            Ref(e) => out = e.describe()
+            Base(e) => out = e.describe()
+            Ident(e) => out = e.describe()
+            State(e) => format_into(@&out, "cannot write FETCH_HEAD: {e.message()}")
+        out
+
+# Which command a fetch serves.
+pub enum FetchMode
+    Update      # fetch or pull: FETCH_HEAD is written and each move is logged
+    Clone       # the remote's HEAD is read too; the clone writes HEAD's logs itself
+
+# What a fetch is asked to do.
+pub struct FetchRequest
+    remote: Remote
+    specs: Vec<Refspec>             # the command line's, or the remote's own
+    explicit: bool                  # the specs came from the command line
+    follow_tags: bool               # store tags that point into what is fetched
+    action: String                  # what reflog messages open with: `fetch origin`
+    mode: FetchMode
+
+# What a fetch did.
+pub struct FetchOutcome
+    report: String                  # the lines for stderr: `From <url>` and one per change
+    rejected: bool                  # a ref was refused: exit 1
+    fetched: Vec<Fetched>           # every ref, in FETCH_HEAD's order
+    head_target: Option<String>     # the branch the remote's HEAD names
+    head_id: Option<ObjectId>       # the commit the remote's HEAD holds
+    url: String                     # the URL as FETCH_HEAD names it
+
+# A server ready for requests: the transport, what it advertised, and what
+# each request says of this client.
+struct Session<S: Stream>
+    remote: HttpRemote<S>
+    server: Capabilities
+    caps: RequestCaps
+
+# Fetch `request` into the repository `ctx` opens, over `connector`.
+pub fn fetch_into<S: Stream>(
+    ctx: @RepoContext,
+    request: @FetchRequest,
+    connector: Connector<S>
+) -> Result<FetchOutcome, FetchCmdError>
+    let config: ConfigSet = match load_user_config(ctx.git_dir())
+        Ok(value) => value
+        Err(e) => return Err(FetchCmdError.Config(e))
+    let session: Session<S> = open_session<S>(ctx, @config, request.remote.url(), connector)?
+    let refs: Vec<Ref> = list_refs<S>(@session, request)?
+    let specs: @Vec<Refspec> = @request.specs
+    var fetched: Vec<Fetched> = match map_refs(@refs, specs, @request.remote, request.explicit)
+        Ok(found) => found
+        Err(src) => return Err(FetchCmdError.Missing(src))
+    if request.explicit
+        mark_listed_for_merge(@&fetched)
+    else
+        mark_upstream_for_merge(@&fetched, @config, @request.remote)
+    var repo: Repo = bring_objects<S>(ctx, @session, @refs, request, @&fetched)?
+    let who: Identity = match Identity.for_reflog(@config, IdentRole.Committer)
+        Ok(value) => value
+        Err(e) => return Err(FetchCmdError.Ident(e))
+    var rejected: bool = false
+    for i in 0..fetched.len()
+        let change: Change = update_ref(@&repo, @fetched[i], request, @who)?
+        match change
+            Rejected(_) => rejected = true
+            _ => pass
+        fetched[i].change = change
+    let url: String = fetch_head_url(request.remote.url())
+    match request.mode
+        Update => write_fetch_head(ctx, @fetched, url.as_view())?
+        Clone => pass
+    var outcome = FetchOutcome {
+        report: fetch_report(@fetched, url.as_view(), repo.abbrev()),
+        rejected: rejected,
+        fetched: fetched,
+        head_target: None,
+        head_id: None,
+        url: url,
+    }
+    for i in 0..refs.len()
+        if refs[i].name.as_view().eq(HEAD_NAME)
+            outcome.head_id = refs[i].id
+            match @refs[i].symref_target
+                Some(target) => outcome.head_target = Some(target.clone())
+                None => pass
+    Ok(outcome)
+
+# Connect to `url` and read what the server offers. Err(WrongHash) when
+# its object format is not this repository's.
+fn open_session<S: Stream>(
+    ctx: @RepoContext,
+    config: @ConfigSet,
+    url: StrView,
+    connector: Connector<S>
+) -> Result<Session<S>, FetchCmdError>
+    let options: RemoteOptions = remote_options(config, url)?
+    let remote: HttpRemote<S> = match http_remote<S>(url, options, connector)
+        Ok(value) => value
+        Err(e) => return Err(FetchCmdError.Transport(e))
+    let server: Capabilities = transport<Capabilities>(remote.advertise())?
+    let caps: RequestCaps = match RequestCaps.for_server(@server, AGENT)
+        Ok(value) => value
+        Err(e) => return Err(FetchCmdError.Transport(TransportError.Proto(e)))
+    if caps.hash != ctx.kind()
+        return Err(FetchCmdError.WrongHash)
+    Ok(Session<S> { remote: remote, server: server, caps: caps })
+
+# Receive what the fetched refs, and the tags that follow them, need; Ok
+# is the repository with the new pack open, every fetched object in it.
+fn bring_objects<S: Stream>(
+    ctx: @RepoContext,
+    session: @Session<S>,
+    refs: @Vec<Ref>,
+    request: @FetchRequest,
+    fetched: @&Vec<Fetched>
+) -> Result<Repo, FetchCmdError>
+    var repo: Repo = open_db()?
+    var wants: Vec<ObjectId> = vec_new<ObjectId>()
+    for i in 0..fetched.len()
+        want_missing(@repo.objects, fetched[i].id, @&wants)?
+    if wants.len() > 0
+        receive<S>(ctx, session, @&repo, @wants)?
+        repo = open_db()?
+    if request.follow_tags
+        follow_tags<S>(ctx, session, @&repo, refs, fetched)?
+        repo = open_db()?
+    for i in 0..fetched.len()
+        let present: bool = match repo.objects.contains(fetched[i].id)
+            Ok(found) => found
+            Err(e) => return Err(FetchCmdError.Odb(e))
+        if not present
+            return Err(FetchCmdError.Incomplete(fetched[i].id))
+    Ok(repo)
+
+# The credential and certificate check git's config gives `url`:
+# `http.extraHeader` or the credential helper, `http.sslVerify` and
+# `http.sslCAInfo`.
+pub fn remote_options(config: @ConfigSet, url: StrView) -> Result<RemoteOptions, FetchCmdError>
+    var options: RemoteOptions = RemoteOptions.new()
+    match Url.parse(url)
+        Ok(parsed) =>
+            let scheme: StrView = parsed.scheme().unwrap_or("")
+            let host: StrView = parsed.host_name().unwrap_or("")
+            match find_credential(config, scheme, host, parsed.path().skip(1))
+                Ok(found) => options.credential = found
+                Err(e) => return Err(FetchCmdError.Credential(e))
+        Err(_) => pass
+    options.verify = configured_verify(config)?
+    Ok(options)
+
+# `http.sslVerify = false` turns the check off; else `http.sslCAInfo`'s
+# roots, else the system's.
+fn configured_verify(config: @ConfigSet) -> Result<Verify, FetchCmdError>
+    let verify: bool = match config.get_bool("http.sslVerify")
+        Ok(found) => found.unwrap_or(true)
+        Err(e) => return Err(FetchCmdError.Config(e))
+    if not verify
+        return Ok(Verify.Insecure)
+    match config.get_string("http.sslCAInfo")
+        Some(path) => Ok(Verify.Bundle(string_from(path)))
+        None => Ok(Verify.System)
+
+fn transport<T>(got: Result<T, TransportError>) -> Result<T, FetchCmdError>
+    match got
+        Ok(value) => Ok(value)
+        Err(e) => Err(FetchCmdError.Transport(e))
+
+fn open_db() -> Result<Repo, FetchCmdError>
+    match open_repo()
+        Ok(value) => Ok(value)
+        Err(e) => Err(FetchCmdError.Db(e))
+
+# The refs the server lists under every prefix the request can name.
+fn list_refs<S: Stream>(
+    session: @Session<S>,
+    request: @FetchRequest
+) -> Result<Vec<Ref>, FetchCmdError>
+    var prefixes: Vec<String> = vec_new<String>()
+    for i in 0..request.specs.len()
+        request.specs[i].request_prefixes(@&prefixes)
+    if request.explicit
+        let configured: @Vec<Refspec> = request.remote.fetch_specs()
+        for i in 0..configured.len()
+            configured[i].request_prefixes(@&prefixes)
+    if request.follow_tags
+        prefixes.push(string_from(TAGS_PREFIX))
+    let want_head: bool = match request.mode
+        Update => false
+        Clone => true
+    if want_head
+        prefixes.push(string_from(HEAD_NAME))
+    var views: Vec<StrView> = vec_new<StrView>()
+    for i in 0..prefixes.len()
+        views.push(prefixes[i].as_view())
+    let req = LsRefsRequest {
+        peel: true,
+        symrefs: true,
+        unborn: want_head and session.server.supports("ls-refs", "unborn"),
+        prefixes: span_from_vec<StrView>(@views),
+    }
+    transport<Vec<Ref>>(session.remote.ls_refs(@session.server, @session.caps, @req))
+
+fn want_missing(store: @ObjectDb, id: ObjectId, wants: @&Vec<ObjectId>) -> Result<(), FetchCmdError>
+    match store.contains(id)
+        Ok(present) =>
+            if present
+                return Ok(())
+        Err(e) => return Err(FetchCmdError.Odb(e))
+    if not holds_id(wants, id)
+        wants.push(id)
+    Ok(())
+
+# Negotiate `wants` against this repository's history, then receive the
+# pack, check it whole and install it.
+fn receive<S: Stream>(
+    ctx: @RepoContext,
+    session: @Session<S>,
+    repo: @&Repo,
+    wants: @Vec<ObjectId>
+) -> Result<(), FetchCmdError>
+    var negotiation: Negotiation = Negotiation.new(span_from_vec<ObjectId>(wants))
+    offer_history(repo, @&negotiation)?
+    let options = FetchOptions {
+        thin_pack: true, no_progress: true, include_tag: true, ofs_delta: true
+    }
+    let sink: PackReceiver = PackReceiver.new(ctx.kind())
+    let received: PackReceiver = transport<PackReceiver>(fetch_pack<S, PackReceiver>(
+        @session.remote, @session.server, @session.caps, @&negotiation, @options, sink
+    ))?
+    let pack_dir: String = path_join(ctx.git_dir(), PACK_DIR)
+    match receive_pack(@received, pack_dir.as_view(), @repo.objects)
+        Ok(_) => Ok(())
+        Err(e) => Err(FetchCmdError.Receive(e))
+
+# Offer the commits this repository has, from every ref's tip back, as the
+# walk meets them, up to MAX_HAVES.
+fn offer_history(repo: @&Repo, negotiation: @&Negotiation) -> Result<(), FetchCmdError>
+    let records: Vec<RefRecord> = match repo.refs.list()
+        Ok(found) => found
+        Err(e) => return Err(FetchCmdError.Ref(e))
+    var seen: HashMap<ObjectId, bool> = hashmap_new<ObjectId, bool>()
+    var queue: Vec<ObjectId> = vec_new<ObjectId>()
+    for i in 0..records.len()
+        match repo.peel_commit(records[i].id)
+            Ok(commit) => queue_unseen(@&seen, @&queue, commit)
+            Err(_) => pass
+    var buf: ObjectBuf = ObjectBuf.new()
+    var at: i64 = 0
+    while at < queue.len() and at < MAX_HAVES
+        let id: ObjectId = queue[at]
+        at += 1
+        negotiation.offer(id)
+        let commit: CommitObject = match repo.commit(id, @&buf)
+            Ok(value) => value
+            Err(_) => continue
+        let parents: @Vec<ObjectId> = commit.parents()
+        for p in 0..parents.len()
+            queue_unseen(@&seen, @&queue, parents[p])
+    Ok(())
+
+fn queue_unseen(seen: @&HashMap<ObjectId, bool>, queue: @&Vec<ObjectId>, id: ObjectId)
+    if not seen.contains(id)
+        seen.insert(id, true)
+        queue.push(id)
+
+# Store the tags that point at what this repository now holds: each tag
+# the server lists that no refspec took and that is not here yet. A tag
+# object the pack did not carry is fetched on its own.
+fn follow_tags<S: Stream>(
+    ctx: @RepoContext,
+    session: @Session<S>,
+    repo: @&Repo,
+    refs: @Vec<Ref>,
+    fetched: @&Vec<Fetched>
+) -> Result<(), FetchCmdError>
+    var follow: Vec<i64> = vec_new<i64>()
+    var wants: Vec<ObjectId> = vec_new<ObjectId>()
+    for r in 0..refs.len()
+        match follows(repo, @refs[r], fetched)?
+            Some(id) =>
+                want_missing(@repo.objects, id, @&wants)?
+                follow.push(r)
+            None => pass
+    if wants.len() > 0
+        receive<S>(ctx, session, repo, @wants)?
+    for i in 0..follow.len()
+        let tag: @Ref = @refs[follow[i]]
+        match tag.id
+            Some(id) =>
+                let name: StrView = tag.name.as_view()
+                push_fetched(fetched, Fetched.listed(name, id, Some(string_from(name)), false))
+            None => pass
+    Ok(())
+
+# The id of `tag` when it is one to follow: a tag no refspec took, not here
+# yet, that points at an object this repository holds; else None.
+fn follows(
+    repo: @&Repo,
+    tag: @Ref,
+    fetched: @Vec<Fetched>
+) -> Result<Option<ObjectId>, FetchCmdError>
+    let name: StrView = tag.name.as_view()
+    if not name.starts_with(TAGS_PREFIX) or names_fetched(fetched, name)
+        return Ok(None)
+    let id: ObjectId = match tag.id
+        Some(found) => found
+        None => return Ok(None)
+    match repo.refs.resolve(name)
+        Ok(found) =>
+            if found.is_some()
+                return Ok(None)
+        Err(e) => return Err(FetchCmdError.Ref(e))
+    match repo.objects.contains(tag.peeled.unwrap_or(id))
+        Ok(present) => Ok(if present then Some(id) else None)
+        Err(e) => Err(FetchCmdError.Odb(e))
+
+fn names_fetched(fetched: @Vec<Fetched>, name: StrView) -> bool
+    for i in 0..fetched.len()
+        if fetched[i].name.as_view().eq(name)
+            return true
+    false
+
+# Move `item`'s destination to its id, or say why not. A new ref is created;
+# a tag that exists is never moved unless forced; anything else moves when
+# it fast-forwards, or when forced.
+fn update_ref(
+    repo: @&Repo,
+    item: @Fetched,
+    request: @FetchRequest,
+    who: @Identity
+) -> Result<Change, FetchCmdError>
+    let local: StrView = match @item.local
+        Some(dst) => dst.as_view()
+        None => return Ok(Change.FetchHeadOnly)
+    let current: Option<ObjectId> = match repo.refs.resolve(local)
+        Ok(found) => found
+        Err(e) => return Err(FetchCmdError.Ref(e))
+    let change: Change = match current
+        None => Change.Created
+        Some(old) => move_of(repo, item, local, old)?
+    var message: String = string_from(request.action.as_view())
+    match change
+        Created =>
+            let tag: bool = local.starts_with(TAGS_PREFIX)
+            message.push_str(if tag then ": storing tag" else ": storing head")
+        FastForward(_) => message.push_str(": fast-forward")
+        Forced(_) => message.push_str(": forced-update")
+        _ => return Ok(change)
+    let ident: String = who.ident_line()
+    let entry = ReflogEntry { ident: ident.as_view(), date: who.date, message: message.as_view() }
+    let logged: bool = match request.mode
+        Update => logs_ref(repo, local)
+        Clone => false
+    let log: Option<ReflogEntry> = if logged then Some(entry) else None
+    match repo.refs.update(local, item.id, current, log)
+        Ok(_) => Ok(change)
+        Err(e) => Err(FetchCmdError.Ref(e))
+
+# How `local`, at `old`, may move to `item`'s id.
+fn move_of(
+    repo: @&Repo,
+    item: @Fetched,
+    local: StrView,
+    old: ObjectId
+) -> Result<Change, FetchCmdError>
+    if old.same(item.id)
+        return Ok(Change.UpToDate)
+    if local.starts_with(TAGS_PREFIX) and not item.force
+        return Ok(Change.Rejected(Refusal.WouldClobberTag))
+    let bases: Vec<ObjectId> = match merge_bases(@repo.objects, old, item.id)
+        Ok(found) => found
+        Err(e) => return Err(FetchCmdError.Base(e))
+    if holds_id(@bases, old)
+        return Ok(Change.FastForward(old))
+    if item.force
+        return Ok(Change.Forced(old))
+    Ok(Change.Rejected(Refusal.NonFastForward))
+
+# Whether a move of `name` is logged: core.logAllRefUpdates' default for a
+# repository with a worktree logs branches, remote-tracking refs and notes,
+# and any ref that already has a log.
+fn logs_ref(repo: @&Repo, name: StrView) -> bool
+    if name.starts_with(HEADS_PREFIX) or name.starts_with(REMOTES_PREFIX)
+        return true
+    if name.starts_with(NOTES_PREFIX)
+        return true
+    match repo.refs.read_reflog(name)
+        Ok(found) => found.is_some()
+        Err(_) => false
+
+fn write_fetch_head(
+    ctx: @RepoContext,
+    fetched: @Vec<Fetched>,
+    url: StrView
+) -> Result<(), FetchCmdError>
+    let text: String = fetch_head_text(fetched, url)
+    let path: String = path_join(ctx.git_dir(), FETCH_HEAD_FILE)
+    match write_file(path.as_view(), text.as_view())
+        Ok(_) => Ok(())
+        Err(e) => Err(FetchCmdError.State(e))

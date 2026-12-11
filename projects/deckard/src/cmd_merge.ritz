@@ -118,6 +118,14 @@ pub struct MergeReport
     text: String                    # git's stdout for the merge
     clean: bool                     # false when the merge stopped on conflicts
 
+# What a merge brings in, as it is named: the label of its side in
+# conflict markers and reports, what each reflog message opens with
+# (`merge <rev>`, or `pull`), and the merge commit's message.
+pub struct MergeSource
+    label: String
+    reflog: String
+    message: String
+
 # Where HEAD points: the ref a merge moves (a branch, or HEAD itself when
 # detached) and the commit it holds.
 pub struct Tip
@@ -170,11 +178,17 @@ fn is_branch(repo: @&Repo, rev: StrView) -> bool
 # git's merge message: `Merge branch 'side'` or `Merge commit '<rev>'`, with
 # ` into <branch>` unless the branch is `main` or `master`.
 fn merge_message(repo: @&Repo, rev: StrView, tip: @Tip) -> String
-    var out: String = string_new()
+    var subject: String = string_new()
     if is_branch(repo, rev)
-        format_into(@&out, "Merge branch '{rev}'")
+        format_into(@&subject, "Merge branch '{rev}'")
     else
-        format_into(@&out, "Merge commit '{rev}'")
+        format_into(@&subject, "Merge commit '{rev}'")
+    merge_message_into(subject.as_view(), tip)
+
+# A merge commit's message: `subject`, then ` into <branch>` unless the
+# branch is `main` or `master`, as git's fmt-merge-msg ends it.
+pub fn merge_message_into(subject: StrView, tip: @Tip) -> String
+    var out: String = string_from(subject)
     match tip.branch
         Some(branch) =>
             let name: StrView = branch.as_view()
@@ -228,8 +242,8 @@ pub fn reflog_entry(ident: @String, who: @Identity, message: StrView) -> ReflogE
 # Move the worktree and index from `tip` to `to`, then the ref and HEAD's
 # reflog, recording `tip` in ORIG_HEAD. `action` follows `merge <rev>: ` in
 # the reflog.
-fn advance_to_merge(ctx: @RepoContext, repo: @&Repo, tip: @Tip, to: ObjectId, rev: StrView,
-                    action: StrView) -> Result<(), MergeCmdError>
+fn advance_to_merge(ctx: @RepoContext, repo: @&Repo, tip: @Tip, to: ObjectId,
+                    source: @MergeSource, action: StrView) -> Result<(), MergeCmdError>
     match move_to(ctx, repo, Some(tip.commit), to)
         Ok(_) => pass
         Err(e) => return Err(MergeCmdError.Move(e))
@@ -237,7 +251,7 @@ fn advance_to_merge(ctx: @RepoContext, repo: @&Repo, tip: @Tip, to: ObjectId, re
     let who: Identity = identity(ctx, IdentRole.Committer)?
     let ident: String = who.ident_line()
     var message: String = string_new()
-    format_into(@&message, "merge {rev}: {action}")
+    format_into(@&message, "{source.reflog.as_view()}: {action}")
     let entry: ReflogEntry = reflog_entry(@ident, @who, message.as_view())
     match repo.refs.update(tip.ref_name.as_view(), to, Some(tip.commit), Some(entry))
         Ok(_) => pass
@@ -410,10 +424,9 @@ pub fn write_conflicts(ctx: @RepoContext, repo: @&Repo, from: ObjectId,
 # Stop a merge on its conflicts: the worktree and index get the merge's
 # files and stages, and the state files record it. HEAD does not move.
 fn stop_on_conflicts(ctx: @RepoContext, repo: @&Repo, tip: @Tip, theirs: ObjectId,
-                     rev: StrView, resolved: @ResolvedMerge) -> Result<(), MergeCmdError>
+                     source: @MergeSource, resolved: @ResolvedMerge) -> Result<(), MergeCmdError>
     let auto_merge: ObjectId = write_conflicts(ctx, repo, tip.commit, resolved)?
-    let message: String = merge_message(repo, rev, tip)
-    let merge_msg: String = conflict_message(message.as_view(), resolved)
+    let merge_msg: String = conflict_message(source.message.as_view(), resolved)
     write_state_id(ctx, ORIG_HEAD_FILE, tip.commit)?
     write_state_id(ctx, MERGE_HEAD_FILE, theirs)?
     write_state(ctx, MERGE_MSG_FILE, merge_msg.as_view())?
@@ -423,30 +436,29 @@ fn stop_on_conflicts(ctx: @RepoContext, repo: @&Repo, tip: @Tip, theirs: ObjectI
 # Merge `theirs` into `tip` three ways: commit a clean result, or stop on
 # the conflicts.
 fn merge_three_way(ctx: @RepoContext, repo: @&Repo, tip: @Tip, theirs: ObjectId,
-                   rev: StrView) -> Result<MergeReport, MergeCmdError>
-    let labels: Labels = Labels { ours: HEAD_NAME, theirs: rev }
+                   source: @MergeSource) -> Result<MergeReport, MergeCmdError>
+    let labels: Labels = Labels { ours: HEAD_NAME, theirs: source.label.as_view() }
     let resolved: ResolvedMerge = match merge_commits(@repo.objects, @repo.objects.loose,
                                                       tip.commit, theirs, @labels)
         Ok(value) => value
         Err(e) => return Err(MergeCmdError.Merge(e))
-    var text: String = report_outcomes(@resolved, rev)
+    var text: String = report_outcomes(@resolved, source.label.as_view())
     if not resolved.is_clean()
-        stop_on_conflicts(ctx, repo, tip, theirs, rev, @resolved)?
+        stop_on_conflicts(ctx, repo, tip, theirs, source, @resolved)?
         text.push_str(FAILED_LINE)
         return Ok(MergeReport { text: text, clean: false })
 
     let author: Identity = identity(ctx, IdentRole.Author)?
     let who: Identity = identity(ctx, IdentRole.Committer)?
-    let message: String = merge_message(repo, rev, tip)
     var parents: Vec<ObjectId> = vec_new<ObjectId>()
     parents.push(tip.commit)
     parents.push(theirs)
     let fields: CommitFields = CommitFields.new(span_from_vec<ObjectId>(@parents),
-        author.signature(), who.signature(), message.as_view().as_bytes())
+        author.signature(), who.signature(), source.message.as_view().as_bytes())
     let ids: CommitIds = match create_commit(resolved.index(), @repo.objects.loose, @fields)
         Ok(value) => value
         Err(e) => return Err(MergeCmdError.Commit(e))
-    advance_to_merge(ctx, repo, tip, ids.commit(), rev, STRATEGY_LINE)?
+    advance_to_merge(ctx, repo, tip, ids.commit(), source, STRATEGY_LINE)?
     text.push_str(STRATEGY_LINE)
     text.push_str("\n")
     Ok(MergeReport { text: text, clean: true })
@@ -467,15 +479,30 @@ pub fn run_merge(rev: StrView) -> Result<MergeReport, MergeCmdError>
         return Err(MergeCmdError.MergeInProgress)
     let tip: Tip = head_tip(@&repo)?
     let theirs: ObjectId = merge_target(@&repo, rev)?
+    var reflog: String = string_new()
+    format_into(@&reflog, "merge {rev}")
+    let source = MergeSource {
+        label: string_from(rev),
+        reflog: reflog,
+        message: merge_message(@&repo, rev, @tip),
+    }
+    merge_commit(@ctx, @&repo, @tip, theirs, @source)
+
+# Merge the commit `theirs` into `tip`, which HEAD names: up to date when
+# `tip` holds it, a fast-forward when it holds `tip`, else three ways.
+# `source` names the merge in reflogs, conflict markers and the commit.
+# The report and errors are run_merge's.
+pub fn merge_commit(ctx: @RepoContext, repo: @&Repo, tip: @Tip, theirs: ObjectId,
+                    source: @MergeSource) -> Result<MergeReport, MergeCmdError>
     let bases: Vec<ObjectId> = match merge_bases(@repo.objects, tip.commit, theirs)
         Ok(value) => value
         Err(e) => return Err(MergeCmdError.Base(e))
     if holds_id(@bases, theirs)
         return Ok(MergeReport { text: string_from(UP_TO_DATE), clean: true })
     if not holds_id(@bases, tip.commit)
-        return merge_three_way(@ctx, @&repo, @tip, theirs, rev)
+        return merge_three_way(ctx, repo, tip, theirs, source)
 
-    advance_to_merge(@ctx, @&repo, @tip, theirs, rev, "Fast-forward")?
+    advance_to_merge(ctx, repo, tip, theirs, source, "Fast-forward")?
     let from: String = abbreviate(tip.commit, SUMMARY_ABBREV)
     let to: String = abbreviate(theirs, SUMMARY_ABBREV)
     var text: String = string_new()

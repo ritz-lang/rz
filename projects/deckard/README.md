@@ -40,5 +40,10 @@
 #     deckard checkout|switch ...       move HEAD and the worktree, through
 #                                       lib/checkout's confined writes
 #     deckard -C <dir> ...              run as if started in <dir>
+#     deckard remote [-v|add|rm|get-url|set-url]  the configured remotes
+#     deckard clone <url> [<dir>]       copy a remote over http or https
+#     deckard fetch [<remote>] [<refspec>...]     download refs and objects
+#     deckard pull [--rebase] [<remote> ...]      fetch, then merge or rebase
+#     deckard push [-f] [-u] [<remote> [<refspec>...]]  update a remote
 #
 # Packed objects, the index and refs are later milestones (DM2, DM3).

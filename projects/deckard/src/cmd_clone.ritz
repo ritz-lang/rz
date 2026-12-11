@@ -1,0 +1,299 @@
+# cmd_clone: `deckard clone <url> [<directory>]`.
+#
+# A clone is an init, a remote named `origin` with git's fetch refspec, a
+# fetch of every branch and tag (src.remote_fetch), and a checkout of the
+# branch the remote's HEAD names, which tracks its remote twin. The refs,
+# reflogs (`clone: from <url>`), config and messages are git's. A clone
+# that fails removes the directory it made.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { chdir, cwd, is_dir, list_dir, path_join, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprints }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.url { Url }
+
+import http.stream { Stream }
+
+import lib.config { ConfigError }
+import lib.object.id { ObjectId }
+import lib.refs { HeadValue, ReflogEntry }
+import lib.refs.error { RefError }
+import lib.remote.refspec { Refspec, parse_refspec }
+import lib.remote.remote { Remote, default_fetch_refspec, display_url, read_remote }
+import lib.repo { InitError, init_repository }
+import lib.transport.dial { Connector }
+
+import src.cmd_checkout { CheckoutCmdError, move_to }
+import src.cmd_remote { RemoteCmdError, add_local_config, set_local_config }
+import src.cmd_repo { CtxError, RepoContext, load_user_config, open_context }
+import src.ident { IdentError, IdentRole, Identity }
+import src.objects { DbError, Repo, open_repo }
+import src.remote_fetch { FetchCmdError, FetchMode, FetchOutcome, FetchRequest, fetch_into }
+
+const EXIT_FATAL: i32 = 128
+const EXIT_USAGE: i32 = 129
+const ORIGIN: StrView = "origin"
+const INITIAL_BRANCH: StrView = "main"
+const HEADS_PREFIX: StrView = "refs/heads/"
+const ALL_TAGS: StrView = "+refs/tags/*:refs/tags/*"
+const GIT_SUFFIX: StrView = ".git"
+const CLONE_USAGE: StrView = "usage: deckard clone <url> [<directory>]\n"
+const EMPTY_WARNING: StrView = "warning: You appear to have cloned an empty repository.\n"
+
+# Why a clone failed.
+pub enum CloneError
+    Exists(String)                  # the destination holds files already
+    NoDirectory                     # no directory name can be made from the URL
+    Init(InitError)
+    Io(Errno)
+    Remote(RemoteCmdError)          # origin could not be configured
+    Ctx(CtxError)
+    Db(DbError)
+    Config(ConfigError)
+    Fetch(FetchCmdError)
+    Ref(RefError)
+    Ident(IdentError)
+    Checkout(CheckoutCmdError)
+
+impl CloneError
+    # One sentence naming the failure, for `fatal:`.
+    pub fn describe(self: CloneError) -> String
+        var out: String = string_new()
+        match self
+            Exists(dir) =>
+                let path: StrView = dir.as_view()
+                format_into(@&out, "destination path '{path}' already exists and is not an empty ")
+                out.push_str("directory.")
+            NoDirectory => format_into(@&out, "cannot make a directory name from the URL; name one")
+            Init(e) => out = e.describe()
+            Io(e) => format_into(@&out, "{e.message()}")
+            Remote(e) => out = e.describe()
+            Ctx(e) => out = e.describe()
+            Db(e) => out = e.describe()
+            Config(e) => out = e.describe()
+            Fetch(e) => out = e.describe()
+            Ref(e) => out = e.describe()
+            Ident(e) => out = e.describe()
+            Checkout(e) => out = e.describe()
+        out
+
+# The directory git clones `url` into: the last path component, without a
+# `.git` suffix or trailing slashes, or the host when there is no path.
+pub fn clone_directory(url: StrView) -> Option<String>
+    var text: StrView = url
+    while text.ends_with("/")
+        text = text.take(text.len - 1)
+    if text.ends_with(GIT_SUFFIX)
+        text = text.take(text.len - GIT_SUFFIX.len)
+    while text.ends_with("/")
+        text = text.take(text.len - 1)
+    let slash: i64 = text.rfind("/")
+    let last: StrView = if slash < text.len then text.skip(slash + 1) else text
+    let colon: i64 = last.rfind(":")
+    let name: StrView = if colon < last.len then last.skip(colon + 1) else last
+    if name.is_empty() or name.eq(".") or name.eq("..")
+        return None
+    Some(string_from(name))
+
+# `clone <url> [<directory>]`.
+pub fn run_clone_command<S: Stream>(args: Span<StrView>, start: i64, connector: Connector<S>) -> i32
+    let count: i64 = args.len - start
+    if count < 1 or count > 2 or args.get(start).starts_with("-")
+        eprints(CLONE_USAGE)
+        return EXIT_USAGE
+    let url: StrView = args.get(start)
+    var dir: String = string_new()
+    if count == 2
+        dir = string_from(args.get(start + 1))
+    else
+        match clone_directory(url)
+            Some(found) => dir = found
+            None => return fatal_clone(CloneError.NoDirectory)
+    if is_dir(dir.as_view()) and not is_empty_dir(dir.as_view())
+        return fatal_clone(CloneError.Exists(dir))
+    let made: bool = not is_dir(dir.as_view())
+    let home: String = match cwd()
+        Ok(value) => value
+        Err(e) => return fatal_clone(CloneError.Io(e))
+    eprint("Cloning into '{dir.as_view()}'...\n")
+    match clone_into<S>(url, dir.as_view(), connector)
+        Ok(_) => 0
+        Err(e) =>
+            discard(home.as_view(), dir.as_view(), made)
+            fatal_clone(e)
+
+# Undo a failed clone from `home`, where it started: the directory it made,
+# or the `.git` it put in an empty one.
+fn discard(home: StrView, dir: StrView, made: bool)
+    match chdir(home)
+        Ok(_) => pass
+        Err(_) => return
+    if made
+        remove_tree(dir)
+        return
+    let git_dir: String = path_join(dir, ".git")
+    remove_tree(git_dir.as_view())
+
+fn fatal_clone(e: CloneError) -> i32
+    eprint("fatal: {e.describe().as_view()}\n")
+    EXIT_FATAL
+
+fn is_empty_dir(path: StrView) -> bool
+    match list_dir(path)
+        Ok(names) => names.len() == 0
+        Err(_) => false
+
+fn remove_tree(path: StrView)
+    match remove_dir_all(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+# Make the repository in `dir`, fetch `url` into it, and check out the
+# remote's HEAD. The process's directory is `dir` afterwards.
+fn clone_into<S: Stream>(
+    url: StrView,
+    dir: StrView,
+    connector: Connector<S>
+) -> Result<(), CloneError>
+    match init_repository(dir, INITIAL_BRANCH)
+        Ok(_) => pass
+        Err(e) => return Err(CloneError.Init(e))
+    match chdir(dir)
+        Ok(_) => pass
+        Err(e) => return Err(CloneError.Io(e))
+    var url_key: String = string_new()
+    format_into(@&url_key, "remote.{ORIGIN}.url")
+    remote_step(set_local_config(url_key.as_view(), url))?
+    var fetch_key: String = string_new()
+    format_into(@&fetch_key, "remote.{ORIGIN}.fetch")
+    let refspec: String = default_fetch_refspec(ORIGIN)
+    remote_step(add_local_config(fetch_key.as_view(), refspec.as_view()))?
+
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return Err(CloneError.Ctx(e))
+    let remote: Remote = configured_origin(@ctx)?
+    var specs: Vec<Refspec> = vec_new<Refspec>()
+    let own: @Vec<Refspec> = remote.fetch_specs()
+    for i in 0..own.len()
+        specs.push(own[i].clone())
+    match parse_refspec(ALL_TAGS)
+        Ok(tags) => specs.push(tags)
+        Err(_) => unreachable("ALL_TAGS is a refspec")
+    var action: String = string_new()
+    format_into(@&action, "clone: from {display_url(url).as_view()}")
+    let request = FetchRequest {
+        remote: remote,
+        specs: specs,
+        explicit: false,
+        follow_tags: false,
+        action: action.clone(),
+        mode: FetchMode.Clone,
+    }
+    let outcome: FetchOutcome = match fetch_into<S>(@ctx, @request, connector)
+        Ok(value) => value
+        Err(e) => return Err(CloneError.Fetch(e))
+    check_out_head(@ctx, @outcome, action.as_view())
+
+fn remote_step(done: Result<(), RemoteCmdError>) -> Result<(), CloneError>
+    match done
+        Ok(_) => Ok(())
+        Err(e) => Err(CloneError.Remote(e))
+
+fn configured_origin(ctx: @RepoContext) -> Result<Remote, CloneError>
+    let config = match load_user_config(ctx.git_dir())
+        Ok(value) => value
+        Err(e) => return Err(CloneError.Config(e))
+    match read_remote(@config, ORIGIN)
+        Ok(found) =>
+            match found
+                Some(remote) => Ok(remote)
+                None =>
+                    let absent = RemoteCmdError.NoSuchRemote(string_from(ORIGIN))
+                    Err(CloneError.Remote(absent))
+        Err(e) => Err(CloneError.Remote(RemoteCmdError.Remote(e)))
+
+# Point HEAD where the remote's HEAD points: the branch of that name,
+# tracking its remote twin, checked out; or, for a remote with no commits,
+# HEAD on its unborn branch. refs/remotes/origin/HEAD names the remote's
+# branch. Each move is logged `clone: from <url>`.
+fn check_out_head(
+    ctx: @RepoContext,
+    outcome: @FetchOutcome,
+    action: StrView
+) -> Result<(), CloneError>
+    var repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) => return Err(CloneError.Db(e))
+    let target: Option<StrView> = match @outcome.head_target
+        Some(name) =>
+            if name.as_view().starts_with(HEADS_PREFIX) then Some(name.as_view()) else None
+        None => None
+    let id: ObjectId = match outcome.head_id
+        Some(found) => found
+        None =>
+            match target
+                Some(branch_ref) => write_head(@&repo, HeadValue.Symbolic(string_from(branch_ref)))?
+                None => pass
+            eprints(EMPTY_WARNING)
+            return Ok(())
+    let config = match load_user_config(ctx.git_dir())
+        Ok(value) => value
+        Err(e) => return Err(CloneError.Config(e))
+    let who: Identity = match Identity.for_reflog(@config, IdentRole.Committer)
+        Ok(value) => value
+        Err(e) => return Err(CloneError.Ident(e))
+    let ident: String = who.ident_line()
+    let entry = ReflogEntry { ident: ident.as_view(), date: who.date, message: action }
+    match target
+        Some(branch_ref) =>
+            ref_step(repo.refs.update(branch_ref, id, None, Some(entry)))?
+            write_head(@&repo, HeadValue.Symbolic(string_from(branch_ref)))?
+            track_remote_head(@&repo, branch_ref, id, @entry)?
+        None =>
+            write_head(@&repo, HeadValue.Detached(id))?
+    ref_step(repo.refs.append_reflog("HEAD", None, id, @entry))?
+    var fresh: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) => return Err(CloneError.Db(e))
+    let reopened: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return Err(CloneError.Ctx(e))
+    match move_to(@reopened, @&fresh, None, id)
+        Ok(_) => Ok(())
+        Err(e) => Err(CloneError.Checkout(e))
+
+# refs/remotes/origin/HEAD naming the remote's branch `branch_ref`, logged
+# with `entry`, and the local branch tracking it.
+fn track_remote_head(
+    repo: @&Repo,
+    branch_ref: StrView,
+    id: ObjectId,
+    entry: @ReflogEntry
+) -> Result<(), CloneError>
+    let branch: StrView = branch_ref.skip(HEADS_PREFIX.len)
+    var tracking: String = string_new()
+    format_into(@&tracking, "refs/remotes/{ORIGIN}/{branch}")
+    var origin_head: String = string_new()
+    format_into(@&origin_head, "refs/remotes/{ORIGIN}/HEAD")
+    ref_step(repo.refs.write_symbolic(origin_head.as_view(), tracking.as_view()))?
+    ref_step(repo.refs.append_reflog(origin_head.as_view(), None, id, entry))?
+    var remote_key: String = string_new()
+    format_into(@&remote_key, "branch.{branch}.remote")
+    remote_step(set_local_config(remote_key.as_view(), ORIGIN))?
+    var merge_key: String = string_new()
+    format_into(@&merge_key, "branch.{branch}.merge")
+    remote_step(set_local_config(merge_key.as_view(), branch_ref))
+
+fn write_head(repo: @&Repo, value: HeadValue) -> Result<(), CloneError>
+    ref_step(repo.head.write_head(@value))
+
+fn ref_step(done: Result<(), RefError>) -> Result<(), CloneError>
+    match done
+        Ok(_) => Ok(())
+        Err(e) => Err(CloneError.Ref(e))

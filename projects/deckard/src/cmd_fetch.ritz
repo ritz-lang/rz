@@ -1,0 +1,271 @@
+# cmd_fetch: `deckard fetch [<remote>] [<refspec>...]` and `deckard pull
+# [--rebase | --no-rebase] [<remote> [<refspec>...]]`.
+#
+# fetch stores what the remote's refspecs map, or the command line's, and
+# writes FETCH_HEAD (src.remote_fetch). pull fetches, then merges the ref
+# FETCH_HEAD marks for a merge (src.cmd_merge), or rebases onto it with
+# --rebase, `branch.<b>.rebase` or `pull.rebase` (src.cmd_rebase). The
+# remote is the one named, else the current branch's upstream's, else
+# `origin`. Messages, reflogs and exit codes are git's.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprints, prints }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import http.stream { Stream }
+
+import lib.config { ConfigError, ConfigSet }
+import lib.object.id { ObjectId }
+import lib.remote.refspec { Refspec, parse_refspec }
+import lib.remote.remote { Remote, branch_upstream, is_url, read_remote, url_remote }
+import lib.transport.dial { Connector }
+
+import src.cmd_merge { MergeCmdError, MergeReport, MergeSource, Tip, head_tip, merge_commit }
+import src.cmd_merge { merge_message_into, state_exists }
+import src.cmd_rebase { rebase_exit, run_rebase }
+import src.cmd_repo { RepoContext, load_user_config, open_context }
+import src.objects { Repo, open_repo }
+import src.ref_report { Fetched, describe_ref }
+import src.ref_map { current_branch }
+import src.remote_fetch { FetchMode, FetchOutcome, FetchRequest, fetch_into }
+
+const EXIT_REJECTED: i32 = 1
+const EXIT_FATAL: i32 = 128
+const EXIT_USAGE: i32 = 129
+const DEFAULT_REMOTE: StrView = "origin"
+const MERGE_HEAD_FILE: StrView = "MERGE_HEAD"
+
+const FETCH_USAGE: StrView = "usage: deckard fetch [<remote>] [<refspec>...]\n"
+const PULL_USAGE: StrView = "usage: deckard pull [--[no-]rebase] [<remote> [<refspec>...]]\n"
+const NO_TRACKING: [5]StrView = [
+    "There is no tracking information for the current branch.\n",
+    "Please specify which branch you want to merge with.\n",
+    "See git-pull(1) for details.\n",
+    "\n",
+    "    git pull <remote> <branch>\n",
+]
+
+# Print `text` after `fatal: ` and give git's fatal status.
+fn fatal(text: StrView) -> i32
+    eprint("fatal: {text}\n")
+    EXIT_FATAL
+
+# The remote `name` names, a configured one or a URL; None once git's
+# message for a name that is neither is printed.
+pub fn named_remote(config: @ConfigSet, name: StrView) -> Option<Remote>
+    if is_url(name)
+        return Some(url_remote(name))
+    match read_remote(config, name)
+        Ok(found) =>
+            match found
+                Some(remote) => return Some(remote)
+                None => pass
+        Err(e) =>
+            eprint("fatal: {e.describe().as_view()}\n")
+            return None
+    eprint("fatal: '{name}' does not appear to be a git repository\n")
+    eprint("fatal: Could not read from remote repository.\n\n")
+    eprint("Please make sure you have the correct access rights\nand the repository exists.\n")
+    None
+
+# The remote a command with no remote argument uses: the current branch's
+# upstream's, else `origin`.
+pub fn default_remote(config: @ConfigSet) -> String
+    match current_branch()
+        Some(branch) =>
+            match branch_upstream(config, branch.as_view())
+                Some(up) => return string_from(up.remote())
+                None => pass
+        None => pass
+    string_from(DEFAULT_REMOTE)
+
+# `<command> <arg>...`, what git's reflog messages open with.
+fn reflog_action(command: StrView, args: Span<StrView>, start: i64) -> String
+    var out: String = string_from(command)
+    for i in start..args.len
+        format_into(@&out, " {args.get(i)}")
+    out
+
+# The refspecs `texts` hold, or the failure printed.
+fn parse_specs(texts: Span<StrView>, start: i64) -> Option<Vec<Refspec>>
+    var out: Vec<Refspec> = vec_new<Refspec>()
+    for i in start..texts.len
+        let text: StrView = texts.get(i)
+        match parse_refspec(text)
+            Ok(spec) => out.push(spec)
+            Err(e) =>
+                eprint("fatal: invalid refspec '{text}': {e.describe().as_view()}\n")
+                return None
+    Some(out)
+
+# The request for a fetch from `remote` of `specs` (the remote's own when
+# empty), logged as `action`. Tags are followed, as git follows them, unless
+# every command-line refspec only fills FETCH_HEAD.
+fn fetch_request(remote: Remote, specs: Vec<Refspec>, action: String) -> FetchRequest
+    let explicit: bool = specs.len() > 0
+    var stores: bool = not explicit
+    for i in 0..specs.len()
+        if specs[i].dst().is_some()
+            stores = true
+    var chosen: Vec<Refspec> = specs
+    if not explicit
+        let own: @Vec<Refspec> = remote.fetch_specs()
+        for i in 0..own.len()
+            chosen.push(own[i].clone())
+    FetchRequest {
+        remote: remote,
+        specs: chosen,
+        explicit: explicit,
+        follow_tags: stores,
+        action: action,
+        mode: FetchMode.Update,
+    }
+
+# Fetch as `fetch` or `pull` runs it: the outcome, its report already on
+# stderr, or the exit status once the failure is printed.
+fn run_fetch_step<S: Stream>(
+    command: StrView,
+    args: Span<StrView>,
+    start: i64,
+    connector: Connector<S>
+) -> Result<FetchOutcome, i32>
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return Err(fatal(e.describe().as_view()))
+    let config: ConfigSet = match load_user_config(ctx.git_dir())
+        Ok(value) => value
+        Err(e) => return Err(fatal(e.describe().as_view()))
+    var remote_name: String = default_remote(@config)
+    var spec_start: i64 = args.len
+    if start < args.len
+        remote_name = string_from(args.get(start))
+        spec_start = start + 1
+    let remote: Remote = match named_remote(@config, remote_name.as_view())
+        Some(found) => found
+        None => return Err(EXIT_FATAL)
+    let specs: Vec<Refspec> = match parse_specs(args, spec_start)
+        Some(found) => found
+        None => return Err(EXIT_FATAL)
+    let request: FetchRequest = fetch_request(remote, specs, reflog_action(command, args, start))
+    match fetch_into<S>(@ctx, @request, connector)
+        Ok(outcome) =>
+            eprints(outcome.report.as_view())
+            Ok(outcome)
+        Err(e) => Err(fatal(e.describe().as_view()))
+
+# `fetch [<remote>] [<refspec>...]`. Exit 1 when a ref was rejected.
+pub fn run_fetch_command<S: Stream>(args: Span<StrView>, start: i64, connector: Connector<S>) -> i32
+    for i in start..args.len
+        if args.get(i).starts_with("-")
+            eprints(FETCH_USAGE)
+            return EXIT_USAGE
+    match run_fetch_step<S>("fetch", args, start, connector)
+        Ok(outcome) => if outcome.rejected then EXIT_REJECTED else 0
+        Err(status) => status
+
+# How a pull integrates what it fetched.
+enum Integrate
+    Merge
+    Rebase
+
+# `pull [--rebase | --no-rebase] [<remote> [<refspec>...]]`.
+pub fn run_pull_command<S: Stream>(args: Span<StrView>, start: i64, connector: Connector<S>) -> i32
+    var chosen: Option<Integrate> = None
+    var at: i64 = start
+    while at < args.len and args.get(at).starts_with("-")
+        let flag: StrView = args.get(at)
+        if flag.eq("--rebase") or flag.eq("-r")
+            chosen = Some(Integrate.Rebase)
+        else if flag.eq("--no-rebase")
+            chosen = Some(Integrate.Merge)
+        else
+            eprints(PULL_USAGE)
+            return EXIT_USAGE
+        at += 1
+    let integrate: Integrate = match chosen
+        Some(found) => found
+        None => configured_integration()
+    let action: String = reflog_action("pull", args, start)
+    let outcome: FetchOutcome = match run_fetch_step<S>("pull", args, at, connector)
+        Ok(found) => found
+        Err(status) => return status
+    if outcome.rejected
+        return EXIT_REJECTED
+    let target: @Fetched = match merge_head(@outcome.fetched)
+        Some(found) => found
+        None =>
+            for i in 0..NO_TRACKING.len
+                eprints(NO_TRACKING[i])
+            return EXIT_REJECTED
+    match integrate
+        Merge => pull_merge(target, outcome.url.as_view(), action.as_view())
+        Rebase => pull_rebase(target, action.as_view())
+
+# What a pull does without --rebase or --no-rebase: `branch.<b>.rebase`,
+# else `pull.rebase`, else a merge.
+fn configured_integration() -> Integrate
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(_) => return Integrate.Merge
+    let config: ConfigSet = match load_user_config(ctx.git_dir())
+        Ok(value) => value
+        Err(_) => return Integrate.Merge
+    var keys: Vec<String> = vec_new<String>()
+    match current_branch()
+        Some(branch) =>
+            var key: String = string_new()
+            format_into(@&key, "branch.{branch.as_view()}.rebase")
+            keys.push(key)
+        None => pass
+    keys.push(string_from("pull.rebase"))
+    for i in 0..keys.len()
+        match config.get_bool(keys[i].as_view())
+            Ok(found) =>
+                match found
+                    Some(rebase) => return if rebase then Integrate.Rebase else Integrate.Merge
+                    None => pass
+            Err(_) => pass
+    Integrate.Merge
+
+# The first ref FETCH_HEAD marks for a merge.
+fn merge_head(fetched: @Vec<Fetched>) -> Option<@Fetched>
+    for i in 0..fetched.len()
+        if fetched[i].merge
+            return Some(@fetched[i])
+    None
+
+# Merge the fetched `target`, named in the commit as git's pull names it.
+fn pull_merge(target: @Fetched, url: StrView, action: StrView) -> i32
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return fatal(e.describe().as_view())
+    var repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) => return fatal(e.describe().as_view())
+    if state_exists(@ctx, MERGE_HEAD_FILE)
+        let refusal: MergeCmdError = MergeCmdError.MergeInProgress
+        return fatal(refusal.describe().as_view())
+    let tip: Tip = match head_tip(@&repo)
+        Ok(value) => value
+        Err(e) => return fatal(e.describe().as_view())
+    var subject: String = string_from("Merge ")
+    describe_ref(@&subject, target.name.as_view(), url)
+    let source = MergeSource {
+        label: target.id.to_hex(),
+        reflog: string_from(action),
+        message: merge_message_into(subject.as_view(), @tip),
+    }
+    match merge_commit(@ctx, @&repo, @tip, target.id, @source)
+        Ok(report) =>
+            prints(report.text.as_view())
+            if report.clean then 0 else EXIT_REJECTED
+        Err(e) => fatal(e.describe().as_view())
+
+# Rebase the current branch onto the fetched `target`.
+fn pull_rebase(target: @Fetched, action: StrView) -> i32
+    let hex: String = target.id.to_hex()
+    rebase_exit(run_rebase(hex.as_view(), action))

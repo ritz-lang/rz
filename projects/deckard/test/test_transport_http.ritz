@@ -10,48 +10,30 @@
 import ritzlib.fs { mkdir, path_join, read_file, remove_dir_all }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
-import ritzlib.process { Process, spawn }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { Captured, exec_capture, sandbox_path }
 
-import http.tcp { TcpStream }
 
 import lib.object.id { HashKind, ObjectId }
 import lib.proto.fetch { FetchOptions, Negotiation }
 import lib.proto.v2 { Capabilities, LsRefsRequest, Ref, RequestCaps }
 import lib.transport.credential { Credential }
-import lib.transport.http { HttpRemote, TransportError, dial_tcp, fetch_pack, http_remote }
+import lib.transport.connect { GitConn, linux_connector }
+import lib.transport.dial { ConnectError, Connector, Endpoint }
+import lib.transport.http { HttpRemote, RemoteOptions, TransportError, fetch_pack, http_remote }
 import lib.transport.sink { PackSink, SinkError }
 import http.stream { Stream, StreamError }
-import ritzlib.net_addr { SocketAddr }
+import ritzlib.net_addr { IpAddr, Ipv4Addr }
+import dns.lookup { LookupError }
+import test.support.served { Served, serve }
 import test.support.twin { git_ok, twin_env }
 
-const SERVER: StrView = "test/http_backend_server.py"
 const AGENT: StrView = "deckard/test"
 const TOKEN: StrView = "s3cret-token-5766"
 const DIR_MODE: i32 = 493          # 0755
-
-# A served bare repository: its sandbox root and the server's process.
-struct Served
-    root: String
-    server: Process
-    base: String                # http://127.0.0.1:<port>
-
-impl Served
-    fn url(self: @Served, repo: StrView) -> String
-        var out: String = self.base.clone()
-        out.push('/')
-        out.push_str(repo)
-        out
-
-    fn stop(self: @&Served)
-        self.server.kill()
-        match remove_dir_all(self.root.as_view())
-            Ok(_) => pass
-            Err(_) => pass
 
 # A bare repository `repo.git` under a new sandbox, with two commits on main,
 # a side branch and an annotated tag, and HEAD on main.
@@ -73,44 +55,25 @@ fn bare_repo() -> String
     git_ok(root.as_view(), span_from_ptr<StrView>(@clone[0], 5))
     root
 
-# Serve `root`'s repositories, requiring `token` when there is one.
-[[test_helper]]
-fn serve(root: String, token: Option<StrView>) -> Served
-    var argv: Vec<StrView> = vec_new<StrView>()
-    argv.push(SERVER)
-    argv.push(root.as_view())
-    match token
-        Some(secret) => argv.push(secret)
-        None => pass
-    var child: Process = match spawn("python3", span_from_vec<StrView>(@argv))
-        Ok(process) => process
-        Err(_) =>
-            assert false, "python3 runs the CGI host"
-            spawn("true", span_from_vec<StrView>(@argv)).unwrap()
-    let port_line: Vec<u8> = child.read_line()
-    let port: i64 = port_line.as_view().trim().parse_i64().unwrap_or(0)
-    assert port > 0, "the CGI host prints its port"
-    var base: String = string_from("http://127.0.0.1:")
-    base.push_i64(port)
-    Served { root: root, server: child, base: base }
-
 # The remote for `repo` on `served`.
 [[test_helper]]
 fn remote_of(
     served: @Served,
     repo: StrView,
     credential: Option<Credential>
-) -> HttpRemote<TcpStream>
+) -> HttpRemote<GitConn>
     let url: String = served.url(repo)
-    match http_remote<TcpStream>(url.as_view(), credential, dial_tcp)
+    var options: RemoteOptions = RemoteOptions.new()
+    options.credential = credential
+    match http_remote<GitConn>(url.as_view(), options, linux_connector())
         Ok(remote) => remote
         Err(_) =>
             assert false, "the served URL parses"
-            http_remote<TcpStream>("http://127.0.0.1:1/x", None, dial_tcp).unwrap()
+            http_remote<GitConn>("http://127.0.0.1:1/x", RemoteOptions.new(), linux_connector()).unwrap()
 
 # The advertisement `remote` serves, failing the test when there is none.
 [[test_helper]]
-fn advert_of(remote: @HttpRemote<TcpStream>) -> Capabilities
+fn advert_of(remote: @HttpRemote<GitConn>) -> Capabilities
     match remote.advertise()
         Ok(caps) => caps
         Err(_) =>
@@ -138,13 +101,13 @@ fn no_prefixes() -> [StrView]
 [[test]]
 fn test_http_ls_refs_matches_git_ls_remote() -> i32
     var served: Served = serve(bare_repo(), None)
-    let remote: HttpRemote<TcpStream> = remote_of(@served, "repo.git", None)
+    let remote: HttpRemote<GitConn> = remote_of(@served, "repo.git", None)
     let server: Capabilities = advert_of(@remote)
     assert server.has("ls-refs"), "git advertises ls-refs"
     let caps: RequestCaps = RequestCaps.for_server(@server, AGENT).unwrap()
     let req = LsRefsRequest { peel: true, symrefs: true, unborn: false, prefixes: no_prefixes() }
     let got: Result<Vec<Ref>, TransportError> = remote.ls_refs(@server, @caps, @req)
-    let repo: String = path_join(served.root.as_view(), "repo.git")
+    let repo: String = path_join(served.root(), "repo.git")
     let args: [2]StrView = ["ls-remote", "."]
     let theirs: Captured = git_ok(repo.as_view(), span_from_ptr<StrView>(@args[0], 2))
     served.stop()
@@ -166,15 +129,15 @@ fn test_http_ls_refs_matches_git_ls_remote() -> i32
 [[test]]
 fn test_http_credential_is_sent_and_never_described() -> i32
     var served: Served = serve(bare_repo(), Some(TOKEN))
-    let anonymous: HttpRemote<TcpStream> = remote_of(@served, "repo.git", None)
+    let anonymous: HttpRemote<GitConn> = remote_of(@served, "repo.git", None)
     let refused: Result<Capabilities, TransportError> = anonymous.advertise()
     let wrong_token: Option<Credential> = Some(Credential.bearer("wrong-token"))
-    let wrong: HttpRemote<TcpStream> = remote_of(@served, "repo.git", wrong_token)
+    let wrong: HttpRemote<GitConn> = remote_of(@served, "repo.git", wrong_token)
     let denied: Result<Capabilities, TransportError> = wrong.advertise()
     let token: Option<Credential> = Some(Credential.bearer(TOKEN))
-    let remote: HttpRemote<TcpStream> = remote_of(@served, "repo.git", token)
+    let remote: HttpRemote<GitConn> = remote_of(@served, "repo.git", token)
     let allowed: Result<Capabilities, TransportError> = remote.advertise()
-    let log_path: String = path_join(served.root.as_view(), "seen-authorization")
+    let log_path: String = path_join(served.root(), "seen-authorization")
     let seen: String = match read_file(log_path.as_view())
         Ok(text) => text
         Err(_) => string_new()
@@ -206,7 +169,7 @@ fn test_http_credential_is_sent_and_never_described() -> i32
 [[test]]
 fn test_http_missing_repository_is_a_status_error() -> i32
     var served: Served = serve(bare_repo(), None)
-    let remote: HttpRemote<TcpStream> = remote_of(@served, "absent.git", None)
+    let remote: HttpRemote<GitConn> = remote_of(@served, "absent.git", None)
     let got: Result<Capabilities, TransportError> = remote.advertise()
     served.stop()
     match got
@@ -220,26 +183,40 @@ fn test_http_missing_repository_is_a_status_error() -> i32
                     assert false, "the failure is the HTTP status"
     0
 
+# A lookup with no network: `git.test` is 127.0.0.1, any other name has no
+# address.
+fn test_lookup(name: StrView) -> Result<Vec<IpAddr>, LookupError>
+    if not name.eq("git.test")
+        return Err(LookupError.NotFound)
+    var found: Vec<IpAddr> = vec_new<IpAddr>()
+    found.push(IpAddr.V4(Ipv4Addr.from_octets([127, 0, 0, 1])))
+    Ok(found)
+
+# A dial that never connects: these tests only parse.
+fn no_dial(at: @Endpoint) -> Result<CannedStream, ConnectError>
+    Err(ConnectError.Unsupported)
+
 # Why `url` is not a remote, by variant name, or "ok".
 fn parse_refusal(url: StrView) -> StrView
-    match http_remote<TcpStream>(url, None, dial_tcp)
+    let connector = Connector<CannedStream> { lookup: test_lookup, dial: no_dial }
+    match http_remote<CannedStream>(url, RemoteOptions.new(), connector)
         Ok(_) => "ok"
         Err(e) =>
             match e
                 BadUrl(_) => "BadUrl"
                 UnsupportedScheme(_) => "UnsupportedScheme"
                 NoHost => "NoHost"
-                Unresolved(_) => "Unresolved"
-                UnsupportedAddress => "UnsupportedAddress"
+                Unresolved(_, _) => "Unresolved"
                 _ => "other"
 
 [[test]]
 fn test_http_remote_parse_refuses_what_it_cannot_reach() -> i32
     assert parse_refusal("http://127.0.0.1:8080/repo.git/").eq("ok"), "an IPv4 http URL"
-    assert parse_refusal("https://127.0.0.1/repo.git").eq("UnsupportedScheme"), "no TLS yet"
+    assert parse_refusal("https://127.0.0.1/repo.git").eq("ok"), "https"
+    assert parse_refusal("http://[::1]/repo.git").eq("ok"), "an IPv6 literal"
+    assert parse_refusal("https://git.test/repo.git").eq("ok"), "a name the lookup knows"
     assert parse_refusal("ssh://127.0.0.1/repo.git").eq("UnsupportedScheme"), "not http"
-    assert parse_refusal("http://example.com/repo.git").eq("Unresolved"), "no resolver yet"
-    assert parse_refusal("http://[::1]/repo.git").eq("UnsupportedAddress"), "IPv4 only"
+    assert parse_refusal("https://example.invalid/repo.git").eq("Unresolved"), "a name with no address"
     assert parse_refusal("repo.git").eq("NoHost"), "a relative path names no host"
     0
 
@@ -260,7 +237,7 @@ impl PackSink for CollectSink
 [[test]]
 fn test_http_fetch_pack_is_a_pack_git_indexes() -> i32
     var served: Served = serve(bare_repo(), None)
-    let remote: HttpRemote<TcpStream> = remote_of(@served, "repo.git", None)
+    let remote: HttpRemote<GitConn> = remote_of(@served, "repo.git", None)
     let server: Capabilities = advert_of(@remote)
     let caps: RequestCaps = RequestCaps.for_server(@server, AGENT).unwrap()
     let prefix: [1]StrView = ["refs/heads/main"]
@@ -280,12 +257,12 @@ fn test_http_fetch_pack_is_a_pack_git_indexes() -> i32
         thin_pack: false, no_progress: true, include_tag: false, ofs_delta: true
     }
     let sink = CollectSink { bytes: vec_new<u8>(), closed: false }
-    let got: Result<CollectSink, TransportError> = fetch_pack<TcpStream, CollectSink>(
+    let got: Result<CollectSink, TransportError> = fetch_pack<GitConn, CollectSink>(
         @remote, @server, @caps, @&negotiation, @options, sink
     )
-    let into: String = path_join(served.root.as_view(), "into.git")
+    let into: String = path_join(served.root(), "into.git")
     let init: [4]StrView = ["init", "-q", "--bare", "into.git"]
-    git_ok(served.root.as_view(), span_from_ptr<StrView>(@init[0], 4))
+    git_ok(served.root(), span_from_ptr<StrView>(@init[0], 4))
     match got
         Ok(pack) =>
             assert pack.closed, "the sink is closed at the pack's end"
@@ -334,35 +311,36 @@ const CUT_INSIDE: StrView = "000eversion 2\n0013ls-re"
 const BARE_ADVERT: StrView = "000eversion 2\n0000"
 
 # A 200 reply of `content_type` carrying `body`, until the stream closes.
-fn canned(content_type: StrView, body: StrView) -> Result<CannedStream, StreamError>
+fn canned(content_type: StrView, body: StrView) -> Result<CannedStream, ConnectError>
     var input: String = string_new()
     format_into(@&input, "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n\r\n{body}")
     Ok(CannedStream { input: input, pos: 0 })
 
-fn dial_service_advert(addr: @SocketAddr) -> Result<CannedStream, StreamError>
+fn dial_service_advert(at: @Endpoint) -> Result<CannedStream, ConnectError>
     var body: String = string_new()
     format_into(@&body, "{SERVICE_SECTION}{LS_REFS_ADVERT}")
     canned("Application/X-Git-Upload-Pack-Advertisement; charset=x", body.as_view())
 
-fn dial_plain_text(addr: @SocketAddr) -> Result<CannedStream, StreamError>
+fn dial_plain_text(at: @Endpoint) -> Result<CannedStream, ConnectError>
     canned("text/plain", BARE_ADVERT)
 
-fn dial_ends_between(addr: @SocketAddr) -> Result<CannedStream, StreamError>
+fn dial_ends_between(at: @Endpoint) -> Result<CannedStream, ConnectError>
     canned(ADVERT_TYPE, VERSION_ONLY)
 
-fn dial_ends_inside(addr: @SocketAddr) -> Result<CannedStream, StreamError>
+fn dial_ends_inside(at: @Endpoint) -> Result<CannedStream, ConnectError>
     canned(ADVERT_TYPE, CUT_INSIDE)
 
-fn dial_no_ls_refs(addr: @SocketAddr) -> Result<CannedStream, StreamError>
+fn dial_no_ls_refs(at: @Endpoint) -> Result<CannedStream, ConnectError>
     canned(ADVERT_TYPE, BARE_ADVERT)
 
 fn canned_remote(
-    dial: fn(@SocketAddr) -> Result<CannedStream, StreamError>
+    dial: fn(@Endpoint) -> Result<CannedStream, ConnectError>
 ) -> HttpRemote<CannedStream>
-    http_remote<CannedStream>("http://127.0.0.1/repo.git", None, dial).unwrap()
+    let connector = Connector<CannedStream> { lookup: test_lookup, dial: dial }
+    http_remote<CannedStream>("http://127.0.0.1/repo.git", RemoteOptions.new(), connector).unwrap()
 
 # Why advertising over `dial` failed, by variant name, or "ok".
-fn advert_refusal(dial: fn(@SocketAddr) -> Result<CannedStream, StreamError>) -> StrView
+fn advert_refusal(dial: fn(@Endpoint) -> Result<CannedStream, ConnectError>) -> StrView
     let remote: HttpRemote<CannedStream> = canned_remote(dial)
     match remote.advertise()
         Ok(_) => "ok"

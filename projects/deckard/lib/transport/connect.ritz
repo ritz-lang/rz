@@ -1,0 +1,64 @@
+# transport/connect: the Linux connection a remote's exchanges run over.
+#
+# The connect is ritzlib's Happy Eyeballs race over the endpoint's
+# addresses, IPv6 and IPv4 alike; an https endpoint then runs TLS 1.3 over
+# the socket (http.tls). Host names resolve with dns.system: /etc/hosts,
+# then the servers /etc/resolv.conf names. This module uses Linux sockets,
+# so only the Linux binary and the tests link it.
+
+import ritzlib.errno { Errno }
+import ritzlib.happy_eyeballs { DialError, HappyEyeballs }
+import ritzlib.net { Socket }
+import ritzlib.result { Result }
+
+import dns.system { lookup_host }
+import http.stream { Stream, StreamError }
+import http.tcp { TcpStream }
+import http.tls { TlsConn, Trust, secure_conn }
+
+import lib.transport.dial { ConnectError, Connector, Endpoint }
+
+# One connection: the socket itself for http, TLS over it for https.
+pub enum GitConn
+    Plain(TcpStream)
+    Secure(TlsConn<TcpStream>)
+
+impl Stream for GitConn
+    fn read(self: @&GitConn, buf: [u8]) -> Result<i64, StreamError>
+        match @&*self
+            Plain(tcp) => tcp.read(buf)
+            Secure(tls) => tls.read(buf)
+
+    fn write_all(self: @&GitConn, data: [u8]) -> Result<(), StreamError>
+        match @&*self
+            Plain(tcp) => tcp.write_all(data)
+            Secure(tls) => tls.write_all(data)
+
+# The Linux lookup and connect.
+pub fn linux_connector() -> Connector<GitConn>
+    Connector<GitConn> { lookup: lookup_host, dial: dial_linux }
+
+# A connection to the first of `at`'s addresses to answer, wrapped in TLS
+# when `at` is https.
+pub fn dial_linux(at: @Endpoint) -> Result<GitConn, ConnectError>
+    let sock: Socket = match HappyEyeballs.new().connect(at.addrs())
+        Ok(connected) => connected
+        Err(e) => return Err(ConnectError.Connect(StreamError.Failed(race_errno(e))))
+    let tcp: TcpStream = TcpStream.from_socket(sock)
+    let trust: Trust = match at.trust()
+        Some(found) => found
+        None => return Ok(GitConn.Plain(tcp))
+    match secure_conn(tcp, at.host(), trust)
+        Ok(conn) => Ok(GitConn.Secure(conn))
+        Err(e) =>
+            match e
+                CertificateStore(why) => Err(ConnectError.CertificateStore(why))
+                Handshake(why) => Err(ConnectError.Handshake(why))
+
+# The errno a failed race reports.
+fn race_errno(e: DialError) -> Errno
+    match e
+        NoAddresses => Errno.Inval
+        TimedOut => Errno.TimedOut
+        Failed(errno) => errno
+        Poll(errno) => errno

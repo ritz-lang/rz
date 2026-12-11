@@ -1,0 +1,115 @@
+# test/test_refspec.ritz - refspec parsing and matching (lib/remote/refspec),
+# against the forms git's own refspec.c accepts and refuses.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.remote.refspec { Refspec, RefspecError, dwim_rank, parse_refspec }
+
+# The refspec `text` parses to, failing the test when it does not.
+[[test_helper]]
+fn parsed(text: StrView) -> Refspec
+    match parse_refspec(text)
+        Ok(spec) => spec
+        Err(_) =>
+            assert false, "the refspec parses"
+            parse_refspec("refs/heads/x").unwrap()
+
+# Why `text` does not parse, by variant name, or "ok".
+fn refusal(text: StrView) -> StrView
+    match parse_refspec(text)
+        Ok(_) => "ok"
+        Err(e) =>
+            match e
+                Empty => "Empty"
+                Negative => "Negative"
+                BadPattern => "BadPattern"
+                BadName(_) => "BadName"
+
+# What `spec` maps `name` to, or "" when it does not match.
+fn mapped(spec: @Refspec, name: StrView) -> String
+    match spec.map(name)
+        Some(dst) => dst
+        None => String.from("")
+
+[[test]]
+fn test_refspec_reads_force_source_and_destination() -> i32
+    let spec: Refspec = parsed("+refs/heads/*:refs/remotes/origin/*")
+    assert spec.force(), "a leading + forces"
+    assert spec.src().eq("refs/heads/*"), "the source"
+    match spec.dst()
+        Some(dst) =>
+            assert dst.eq("refs/remotes/origin/*"), "the destination"
+        None =>
+            assert false, "a destination is given"
+    assert spec.is_glob(), "both sides are patterns"
+    let plain: Refspec = parsed("refs/heads/main")
+    assert not plain.force(), "no + is no force"
+    assert plain.dst().is_none(), "no colon is no destination"
+    assert not plain.is_glob(), "no star is no pattern"
+    let empty_dst: Refspec = parsed("main:")
+    assert empty_dst.dst().is_none(), "an empty destination is none"
+    0
+
+[[test]]
+fn test_refspec_glob_maps_the_matched_part() -> i32
+    let spec: Refspec = parsed("+refs/heads/*:refs/remotes/origin/*")
+    assert mapped(@spec, "refs/heads/main").as_view().eq("refs/remotes/origin/main"), "main"
+    assert mapped(@spec, "refs/heads/a/b").as_view().eq("refs/remotes/origin/a/b"), "a star spans '/'"
+    assert mapped(@spec, "refs/tags/v1").as_view().eq(""), "a tag is not a head"
+    assert mapped(@spec, "refs/heads").as_view().eq(""), "the prefix alone does not match"
+    let mid: Refspec = parsed("refs/heads/feat-*-x:refs/remotes/o/f/*")
+    assert mapped(@mid, "refs/heads/feat-1-x").as_view().eq("refs/remotes/o/f/1"), "a star mid-component"
+    assert mapped(@mid, "refs/heads/feat-1-y").as_view().eq(""), "the suffix must match"
+    assert mapped(@mid, "refs/heads/feat-x").as_view().eq(""), "prefix and suffix cannot overlap"
+    assert mapped(@mid, "refs/heads/feat--x").as_view().eq("refs/remotes/o/f/"), "the star may match nothing, as git's does"
+    0
+
+[[test]]
+fn test_refspec_exact_source_maps_only_itself() -> i32
+    let spec: Refspec = parsed("refs/heads/side:refs/remotes/origin/x")
+    assert mapped(@spec, "refs/heads/side").as_view().eq("refs/remotes/origin/x"), "the named ref"
+    assert mapped(@spec, "refs/heads/sides").as_view().eq(""), "not a prefix match"
+    assert spec.matches("refs/heads/side"), "it matches its source"
+    assert not spec.matches("refs/heads/other"), "and nothing else"
+    0
+
+[[test]]
+fn test_refspec_refuses_what_git_refuses() -> i32
+    assert refusal("").eq("Empty"), "nothing"
+    assert refusal("+").eq("Empty"), "a lone +"
+    assert refusal("^refs/heads/x").eq("Negative"), "a negative refspec"
+    assert refusal("refs/heads/*:refs/remotes/o/x").eq("BadPattern"), "a pattern into a name"
+    assert refusal("refs/heads/x:refs/remotes/o/*").eq("BadPattern"), "a name into a pattern"
+    assert refusal("refs/*/a/*:refs/b/*").eq("BadPattern"), "two stars"
+    assert refusal("refs/heads/a..b:refs/x/y").eq("BadName"), "'..' in the source"
+    assert refusal("refs/heads/x:refs/x/a b").eq("BadName"), "a space in the destination"
+    assert refusal("refs/heads/x:refs/x/y:z").eq("BadName"), "a second colon"
+    assert refusal("main:refs/remotes/o/main").eq("ok"), "a short source"
+    assert refusal("HEAD:refs/heads/x").eq("ok"), "HEAD"
+    assert refusal(":refs/heads/gone").eq("ok"), "a delete"
+    0
+
+[[test]]
+fn test_refspec_request_prefixes_cover_every_match() -> i32
+    var prefixes: Vec<String> = vec_new<String>()
+    parsed("+refs/heads/*:refs/remotes/origin/*").request_prefixes(@&prefixes)
+    assert prefixes.len() == 1, "one prefix for a glob"
+    assert prefixes[0].as_view().eq("refs/heads/"), "the text before the star"
+    var short: Vec<String> = vec_new<String>()
+    parsed("side:refs/remotes/o/side").request_prefixes(@&short)
+    assert short.len() == 6, "a short name asks for each place it may live"
+    assert short[3].as_view().eq("refs/heads/side"), "a branch among them"
+    0
+
+[[test]]
+fn test_dwim_rank_orders_git_rev_parse_rules() -> i32
+    assert dwim_rank("main", "main").unwrap_or(99) == 0, "the name itself first"
+    assert dwim_rank("main", "refs/tags/main").unwrap_or(99) == 2, "a tag before a branch"
+    assert dwim_rank("main", "refs/heads/main").unwrap_or(99) == 3, "a branch"
+    assert dwim_rank("origin", "refs/remotes/origin/HEAD").unwrap_or(99) == 5, "a remote's HEAD"
+    assert dwim_rank("main", "refs/heads/mainline").is_none(), "no partial match"
+    assert dwim_rank("refs/heads/main", "refs/heads/main").unwrap_or(99) == 0, "a full name"
+    0

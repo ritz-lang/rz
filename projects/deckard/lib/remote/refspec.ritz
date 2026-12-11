@@ -1,0 +1,217 @@
+# remote/refspec: git's refspecs, `[+]<src>[:<dst>]`, parsed and matched.
+#
+# A fetch refspec maps the remote's refs to local ones; a push refspec maps
+# local revisions to the remote's refs. A pattern has one `*` on each side
+# and maps what the star matched, `/` included. A refspec may come from a
+# repository's config, so it is untrusted: each side must be a name
+# check-ref-format accepts once its star is filled in. The grammar is
+# gitrevisions(7) and git-fetch(1)'s <refspec>.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.refs.name { RefNameError, check_ref_name }
+
+const FORCE: u8 = 43                # '+'
+const NEGATIVE: u8 = 94             # '^'
+const COLON: u8 = 58                # ':'
+const STAR: u8 = 42                 # '*'
+const HEAD_NAME: StrView = "HEAD"
+const REFS_PREFIX: StrView = "refs/"
+
+# Where git's rev-parse looks for a short name, in the order it looks
+# (`ref_rev_parse_rules`): the rank `dwim_rank` returns is an index here.
+const DWIM_PREFIXES: [6]StrView = [
+    "", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/", "refs/remotes/"
+]
+const DWIM_SUFFIXES: [6]StrView = ["", "", "", "", "", "/HEAD"]
+
+# Why a refspec does not parse.
+pub enum RefspecError
+    Empty                           # no source and no destination
+    Negative                        # `^<ref>`: negative refspecs are not supported
+    BadPattern                      # a `*` on one side only, or more than one
+    BadName(RefNameError)           # a side check-ref-format refuses
+
+impl RefspecError
+    # One sentence naming the failure; the refspec is the caller's to quote.
+    pub fn describe(self: RefspecError) -> String
+        var out: String = string_new()
+        match self
+            Empty => format_into(@&out, "an empty refspec")
+            Negative => format_into(@&out, "negative refspecs are not supported")
+            BadPattern => format_into(@&out, "a pattern needs exactly one '*' on each side")
+            BadName(e) => out = e.describe()
+        out
+
+# One refspec.
+pub struct Refspec
+    force: bool
+    src: String                     # empty for a push that deletes `dst`
+    dst: Option<String>             # None: no colon, or nothing after it
+
+impl Refspec
+    # True for `+`: the destination moves even when it does not fast-forward.
+    pub fn force(self: @Refspec) -> bool
+        self.force
+
+    # The source side, as written.
+    pub fn src(self: @Refspec) -> StrView
+        self.src.as_view()
+
+    # The destination side, as written; None when there is none.
+    pub fn dst(self: @Refspec) -> Option<StrView>
+        match self.dst
+            Some(name) => Some(name.as_view())
+            None => None
+
+    # A copy, owning its own text.
+    pub fn clone(self: @Refspec) -> Refspec
+        let dst: Option<String> = match @self.dst
+            Some(name) => Some(name.clone())
+            None => None
+        Refspec { force: self.force, src: self.src.clone(), dst: dst }
+
+    # True when the source is a pattern (and so is the destination).
+    pub fn is_glob(self: @Refspec) -> bool
+        has_star(self.src.as_view())
+
+    # True when `name`, a full ref name, is what the source names: the
+    # pattern matches it, or it is the source itself.
+    pub fn matches(self: @Refspec, name: StrView) -> bool
+        let src: StrView = self.src.as_view()
+        if not has_star(src)
+            return name.eq(src)
+        glob_capture(src, name).is_some()
+
+    # The destination `name` maps to: the destination pattern with the
+    # source's star filled in, or the destination itself when `name` is the
+    # source. None when `name` does not match or there is no destination.
+    pub fn map(self: @Refspec, name: StrView) -> Option<String>
+        let dst: StrView = match self.dst()
+            Some(found) => found
+            None => return None
+        let src: StrView = self.src.as_view()
+        if not has_star(src)
+            return if name.eq(src) then Some(string_from(dst)) else None
+        let middle: StrView = match glob_capture(src, name)
+            Some(found) => found
+            None => return None
+        let star: i64 = dst.find_byte(STAR)
+        var out: String = string_from(dst.take(star))
+        out.push_str(middle)
+        out.push_str(dst.skip(star + 1))
+        Some(out)
+
+    # Append the ls-refs prefixes that list every ref this source can name:
+    # the text before a pattern's star, the full name, or each place
+    # rev-parse looks for a short name.
+    pub fn request_prefixes(self: @Refspec, out: @&Vec<String>)
+        let src: StrView = self.src.as_view()
+        if has_star(src)
+            out.push(string_from(src.take(src.find_byte(STAR))))
+            return
+        if src.starts_with(REFS_PREFIX)
+            out.push(string_from(src))
+            return
+        for i in 0..DWIM_PREFIXES.len
+            var name: String = string_from(DWIM_PREFIXES[i])
+            name.push_str(src)
+            name.push_str(DWIM_SUFFIXES[i])
+            out.push(name)
+
+# The refspec `text` holds: `[+]<src>[:<dst>]`. Err(Empty) for nothing,
+# Err(Negative) for `^...`, Err(BadPattern) unless both sides are patterns
+# with one star or neither is, Err(BadName) for a side check-ref-format
+# refuses.
+pub fn parse_refspec(text: StrView) -> Result<Refspec, RefspecError>
+    var rest: StrView = text
+    var force: bool = false
+    if not rest.is_empty() and rest.get(0) == FORCE
+        force = true
+        rest = rest.skip(1)
+    if rest.is_empty()
+        return Err(RefspecError.Empty)
+    if rest.get(0) == NEGATIVE
+        return Err(RefspecError.Negative)
+    var src: StrView = rest
+    var dst: StrView = ""
+    match rest.split_once(COLON)
+        Some(pair) =>
+            src = pair.before
+            dst = pair.after
+        None => pass
+    if src.is_empty() and dst.is_empty()
+        return Err(RefspecError.Empty)
+    check_pattern(src, dst)?
+    check_side(src)?
+    check_side(dst)?
+    let target: Option<String> = if dst.is_empty() then None else Some(string_from(dst))
+    Ok(Refspec { force: force, src: string_from(src), dst: target })
+
+# The rank of the rule by which the short name `short` names the full ref
+# `name` (lower wins, as rev-parse prefers it), or None when no rule does.
+pub fn dwim_rank(short: StrView, name: StrView) -> Option<i64>
+    for i in 0..DWIM_PREFIXES.len
+        let prefix: StrView = DWIM_PREFIXES[i]
+        let suffix: StrView = DWIM_SUFFIXES[i]
+        if name.len != prefix.len + short.len + suffix.len
+            continue
+        let middle: StrView = name.slice(prefix.len, prefix.len + short.len)
+        if name.starts_with(prefix) and name.ends_with(suffix) and middle.eq(short)
+            return Some(i)
+    None
+
+fn has_star(side: StrView) -> bool
+    side.find_byte(STAR) < side.len
+
+fn star_count(side: StrView) -> i64
+    var count: i64 = 0
+    for b in side
+        if b == STAR
+            count += 1
+    count
+
+# A pattern on one side needs a pattern on the other, when there is one;
+# neither side may have two stars.
+fn check_pattern(src: StrView, dst: StrView) -> Result<(), RefspecError>
+    let src_stars: i64 = star_count(src)
+    let dst_stars: i64 = star_count(dst)
+    if src_stars > 1 or dst_stars > 1
+        return Err(RefspecError.BadPattern)
+    if not dst.is_empty() and not src.is_empty() and src_stars != dst_stars
+        return Err(RefspecError.BadPattern)
+    Ok(())
+
+# One side as check-ref-format sees it: its star filled in, and a short
+# name taken as a branch, which is the strictest place it may live.
+fn check_side(side: StrView) -> Result<(), RefspecError>
+    if side.is_empty() or side.eq(HEAD_NAME)
+        return Ok(())
+    var name: String = string_new()
+    if not side.starts_with(REFS_PREFIX)
+        name.push_str("refs/heads/")
+    let star: i64 = side.find_byte(STAR)
+    name.push_str(side.take(star))
+    if star < side.len
+        name.push('x')
+        name.push_str(side.skip(star + 1))
+    match check_ref_name(name.as_view())
+        Ok(_) => Ok(())
+        Err(e) => Err(RefspecError.BadName(e))
+
+# What the star of `pattern` matched in `name`, or None when `name` does
+# not match. The star may match nothing, as git's does, but the prefix and
+# suffix never overlap.
+fn glob_capture(pattern: StrView, name: StrView) -> Option<StrView>
+    let star: i64 = pattern.find_byte(STAR)
+    let prefix: StrView = pattern.take(star)
+    let suffix: StrView = pattern.skip(star + 1)
+    if name.len < prefix.len + suffix.len
+        return None
+    if not name.starts_with(prefix) or not name.ends_with(suffix)
+        return None
+    Some(name.slice(prefix.len, name.len - suffix.len))

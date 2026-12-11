@@ -30,8 +30,9 @@ and exit codes are under `src/`. A package that already does a job keeps it.
 | proto | `lib/proto/pktline.ritz`, `v2.ritz`, `fetch.ritz`, `push.ritz` | pkt-line and protocol v2 as a sans-IO state machine | `lib/object`, `lib/pack` |
 | worktree | `lib/checkout.ritz`, `lib/checkout_plan.ritz`, `lib/pathsafe.ritz`, `lib/ignore.ritz` | checkout, `.gitignore` layering, path confinement | ritzlib P2 #5199, D1 #5198 |
 | repo | `lib/repo.ritz` | open/discover a repository and own its stores | every layer above |
-| transport | `lib/transport/http.ritz`, `credential.ritz`, `sink.ritz` | smart-HTTP protocol v2 round trips, the Authorization a request carries, the pack's receiver | `lib/proto`, `projects/http` (grab's client) |
-| commands | `src/main.ritz`, `src/cmd_*.ritz`, `src/transport/*.ritz` | argv, wiring, exit codes; the SSH driver | `lib/*`, ssh #5136 |
+| remote | `lib/remote/refspec.ritz`, `remote.ritz` | refspecs (`+`, globs), `[remote]` and `[branch]` config, the URL forms git reports | `lib/config`, `lib/refs` |
+| transport | `lib/transport/http.ritz`, `dial.ritz`, `connect.ritz`, `credential.ritz`, `sink.ritz` | smart-HTTP round trips over http or https (upload-pack v2, receive-pack v0); the platform's lookup and connect; the Authorization a request carries; the pack's receiver | `lib/proto`, `projects/http` (grab's client, `http.tls`), `projects/dns` |
+| commands | `src/cli.ritz`, `src/main.ritz`, `src/main_harland.ritz`, `src/cmd_*.ritz`, `src/remote_fetch.ritz` | argv, wiring, exit codes; each platform's entry hands the network commands its connections | `lib/*`, ssh #5136 |
 
 A file that outgrows one job splits along a named seam (S-ORG-3); the table's
 directories are the seams chosen up front.
@@ -349,8 +350,9 @@ missing frame is. `v2.ritz` speaks protocol v2: the capability
 advertisement, the request header every command shares, and `ls-refs`.
 `fetch.ritz` holds the `fetch` command (`want`/`have`/`done`, `thin-pack`,
 `ofs-delta`, `include-tag`): a `Negotiation` that writes each round's request
-as git's fetch-pack does, and a `FetchReader` for the answer. `push.ritz` will
-hold `push` (`update`/`delete`, `report-status-v2`). Each reader takes one
+as git's fetch-pack does, and a `FetchReader` for the answer. `push.ritz`
+holds `push` (`update`/`delete`, `report-status-v2`) over receive-pack's
+protocol v0. Each reader takes one
 decoded packet at a time and caps every count the server controls. The
 side-band demultiplexer routes channel 1 to pack data, 2 to progress and 3 to
 a fatal error. The tests replay real git-upload-pack sessions captured under
@@ -358,15 +360,24 @@ a fatal error. The tests replay real git-upload-pack sessions captured under
 `http` package's client that grab is built on) and the SSH driver
 (`git-upload-pack` over `projects/ssh`) only move bytes. The HTTP driver
 streams each response body into a `PktReader` and hands a fetch's pack frames
-to a `PackSink`; its tests run against `git http-backend` on 127.0.0.1.
+to a `PackSink`; its tests run against `git http-backend` on 127.0.0.1. It
+speaks http or https to an IP literal or a host name: the caller's
+`Connector` (`dial.ritz`) resolves the name and opens the connection, TLS
+included, so `connect.ritz` is Linux's (Happy Eyeballs over ritzlib sockets,
+`dns.system`, `http.tls`) and Harland can bring its own.
 
 ### Commands
 
-`src/main.ritz` parses argv and dispatches; one file per command group. The
+`src/cli.ritz` parses argv and dispatches; one file per command group. The
 first milestones need `init`, `add`, `rm`, `status`, `commit`,
 `checkout`/`switch`, `branch`, `tag`, `log`, `diff`/`show`, `hash-object`,
 `cat-file`, `fsck`, `gc`, `merge-base`, `merge`, `rebase`, `cherry-pick`,
-`clone`, `fetch`, `push`.
+`remote`, `clone`, `fetch`, `pull`, `push`. The network commands run through
+the function each platform's entry gives `run_cli`: `src/main.ritz` runs them
+over Linux's connections, and `src/main_harland.ritz` refuses them until
+DM6 wires Harland's. `clone`, `fetch` and `pull` share one engine
+(`src/remote_fetch.ritz`): no ref moves until the pack is verified and
+installed, then each moves only by fast-forward unless its refspec forces it.
 
 ## 2. Ownership and memory
 

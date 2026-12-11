@@ -1875,7 +1875,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                     (self._is_unknown(result_type) or result_leaves)
                     and not self._is_unknown(arm_type) and not leaves):
                 result_type, result_body, result_leaves = arm_type, arm.body, leaves
-            elif self._value_fits(arm.body, arm_type, result_type):
+            elif leaves or self._value_fits(arm.body, arm_type, result_type):
                 pass
             elif self._value_fits(result_body, result_type, arm_type):
                 result_type, result_body = arm_type, arm.body

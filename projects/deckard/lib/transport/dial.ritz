@@ -1,0 +1,79 @@
+# transport/dial: where a smart-HTTP exchange connects, and the platform
+# functions that resolve a host and open the connection.
+#
+# The transport is the same on every platform; only the lookup and the
+# connect differ. A command hands `http_remote` a Connector of the
+# platform's two functions, and the transport calls `dial` once per
+# exchange with the remote's Endpoint. An https Endpoint names how its
+# server's certificate is checked; the dial does the TLS handshake.
+
+import ritzlib.gvec { Vec }
+import ritzlib.net_addr { IpAddr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import cryptosec.tls13_stream { TlsError }
+import dns.lookup { LookupError }
+import http.stream { StreamError }
+import http.tls { Trust }
+
+# How an https server's certificate is checked; git's `http.sslVerify` and
+# `http.sslCAInfo`.
+pub enum Verify
+    System                      # the system trust store
+    Bundle(String)              # a PEM file of roots, in place of the system store
+    Insecure                    # no check: `http.sslVerify = false`
+
+# One remote host: the name its certificate must carry, the addresses to
+# try in order (never empty), and TLS when the URL is https.
+pub struct Endpoint
+    host: String
+    addrs: Vec<SocketAddr>
+    tls: Option<Verify>
+
+impl Endpoint
+    # The host name or address the URL gives: the TLS server name.
+    pub fn host(self: @Endpoint) -> StrView
+        self.host.as_view()
+
+    # The addresses to connect to, in the order to try them.
+    pub fn addrs(self: @Endpoint) -> [SocketAddr]
+        span_from_vec<SocketAddr>(@self.addrs)
+
+    # How the certificate is checked, as the TLS layer takes it; None for
+    # plain http. Borrows the endpoint.
+    pub fn trust(self: @Endpoint) -> Option<Trust>
+        match self.tls
+            Some(verify) =>
+                match verify
+                    System => Some(Trust.System)
+                    Bundle(path) => Some(Trust.Bundle(path.as_view()))
+                    Insecure => Some(Trust.Insecure)
+            None => None
+
+# Why a connection could not be opened.
+pub enum ConnectError
+    Connect(StreamError)        # no address answered
+    CertificateStore(String)    # the trust store could not load; its reason
+    Handshake(TlsError)         # the TLS handshake or the certificate check failed
+    Unsupported                 # this platform has no connection for remotes yet
+
+impl ConnectError
+    # One sentence naming the failure.
+    pub fn describe(self: @ConnectError) -> String
+        var out: String = string_new()
+        match *self
+            Connect(e) => format_into(@&out, "cannot connect: {e.describe().as_view()}")
+            CertificateStore(why) =>
+                format_into(@&out, "cannot load the CA certificates: {why.as_view()}")
+            Handshake(e) => format_into(@&out, "TLS: {e.describe().as_view()}")
+            Unsupported => format_into(@&out, "remotes are not supported on this platform yet")
+        out
+
+# The platform's host lookup and connect, which the transport calls.
+pub struct Connector<S>
+    lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError>
+    dial: fn(@Endpoint) -> Result<S, ConnectError>

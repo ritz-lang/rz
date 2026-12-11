@@ -1,0 +1,174 @@
+# ref_map: which remote refs a fetch takes and where it stores each, and
+# which of them FETCH_HEAD offers for a merge.
+#
+# Refspecs are applied in order, then the server's ref order; a pattern
+# takes every ref it matches, a name the one ref rev-parse's rules give it.
+# Each local destination is stored once, by the first refspec that names
+# it. A command-line fetch also moves the remote-tracking ref the remote's
+# own refspecs map, as git's opportunistic update does.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigSet }
+import lib.object.id { ObjectId }
+import lib.proto.v2 { Ref }
+import lib.refs { HeadValue }
+import lib.remote.refspec { Refspec, dwim_rank }
+import lib.remote.remote { Remote, branch_upstream }
+
+import src.cmd_repo { short_ref_name }
+import src.objects { Repo, open_repo }
+import src.ref_report { Fetched }
+
+const HEADS_PREFIX: StrView = "refs/heads/"
+const TAGS_PREFIX: StrView = "refs/tags/"
+const HEAD_NAME: StrView = "HEAD"
+
+# The refs each refspec names, in refspec order and then the server's,
+# each local destination once. A command-line fetch also stores what the
+# remote's own refspecs map, as git's opportunistic update does.
+# `explicit` says the specs came from the command line. Err is the source
+# of a name refspec that names no remote ref.
+pub fn map_refs(
+    refs: @Vec<Ref>,
+    specs: @Vec<Refspec>,
+    remote: @Remote,
+    explicit: bool
+) -> Result<Vec<Fetched>, String>
+    let tracking: @Vec<Refspec> = remote.fetch_specs()
+    var opportunistic: [Refspec] = span_empty<Refspec>()
+    if explicit
+        opportunistic = span_from_vec<Refspec>(tracking)
+    var out: Vec<Fetched> = vec_new<Fetched>()
+    for s in 0..specs.len()
+        let spec: @Refspec = @specs[s]
+        if spec.is_glob()
+            map_glob(@&out, refs, spec, opportunistic)
+        else
+            map_named(@&out, refs, spec, opportunistic)?
+    Ok(out)
+
+# Every listed ref a pattern refspec matches.
+fn map_glob(out: @&Vec<Fetched>, refs: @Vec<Ref>, spec: @Refspec, opportunistic: [Refspec])
+    for r in 0..refs.len()
+        let name: StrView = refs[r].name.as_view()
+        if not spec.matches(name)
+            continue
+        match refs[r].id
+            Some(id) =>
+                push_fetched(out, Fetched.listed(name, id, spec.map(name), spec.force()))
+                track_opportunistically(out, opportunistic, name, id)
+            None => pass
+
+# The one ref a name refspec's source names. Err is the source when none
+# does.
+fn map_named(
+    out: @&Vec<Fetched>,
+    refs: @Vec<Ref>,
+    spec: @Refspec,
+    opportunistic: [Refspec]
+) -> Result<(), String>
+    let at: i64 = match best_match(refs, spec.src())
+        Some(found) => found
+        None => return Err(string_from(spec.src()))
+    let name: StrView = refs[at].name.as_view()
+    let id: ObjectId = match refs[at].id
+        Some(found) => found
+        None => return Err(string_from(spec.src()))
+    let local: Option<String> = match spec.dst()
+        Some(dst) => Some(full_destination(dst, name))
+        None => None
+    push_fetched(out, Fetched.listed(name, id, local, spec.force()))
+    track_opportunistically(out, opportunistic, name, id)
+    Ok(())
+
+# The update of the remote-tracking ref the first of `specs`, the remote's
+# own refspecs, maps `name` to, forced when that refspec is. It is not a
+# FETCH_HEAD line.
+fn track_opportunistically(out: @&Vec<Fetched>, specs: [Refspec], name: StrView, id: ObjectId)
+    for i in 0..specs.len
+        match specs[i].map(name)
+            Some(tracking) =>
+                push_fetched(out, Fetched.opportunistic(name, id, tracking, specs[i].force()))
+                return
+            None => pass
+
+# The remote ref a non-pattern source names: the full name itself, or the
+# short name by rev-parse's rules, the earliest rule winning.
+fn best_match(refs: @Vec<Ref>, src: StrView) -> Option<i64>
+    var best: Option<i64> = None
+    var best_rank: i64 = 0
+    for r in 0..refs.len()
+        match dwim_rank(src, refs[r].name.as_view())
+            Some(rank) =>
+                if best.is_none() or rank < best_rank
+                    best = Some(r)
+                    best_rank = rank
+            None => pass
+    best
+
+# A destination as a full ref name: `refs/...` as written, else a branch,
+# or a tag when the source is a tag.
+fn full_destination(dst: StrView, src: StrView) -> String
+    if dst.starts_with("refs/") or dst.eq(HEAD_NAME)
+        return string_from(dst)
+    let kind: StrView = if src.starts_with(TAGS_PREFIX) then TAGS_PREFIX else HEADS_PREFIX
+    var out: String = string_from(kind)
+    out.push_str(dst)
+    out
+
+# Add `item` unless an earlier ref already stores into its destination.
+pub fn push_fetched(out: @&Vec<Fetched>, item: Fetched)
+    match @item.local
+        Some(dst) =>
+            if stores_into(out, dst.as_view())
+                return
+        None => pass
+    out.push(item)
+
+fn stores_into(fetched: @Vec<Fetched>, dst: StrView) -> bool
+    for i in 0..fetched.len()
+        match @fetched[i].local
+            Some(taken) =>
+                if taken.as_view().eq(dst)
+                    return true
+            None => pass
+    false
+
+# A command-line fetch offers FETCH_HEAD's every listed ref for a merge.
+pub fn mark_listed_for_merge(fetched: @&Vec<Fetched>)
+    for i in 0..fetched.len()
+        fetched[i].merge = fetched[i].listed
+
+# A fetch by the remote's own refspecs offers the remote ref the current
+# branch's upstream names, when the upstream is `remote`.
+pub fn mark_upstream_for_merge(fetched: @&Vec<Fetched>, config: @ConfigSet, remote: @Remote)
+    let branch: String = match current_branch()
+        Some(found) => found
+        None => return
+    let up = match branch_upstream(config, branch.as_view())
+        Some(found) => found
+        None => return
+    if not up.remote().eq(remote.name())
+        return
+    for i in 0..fetched.len()
+        if fetched[i].name.as_view().eq(up.merge())
+            fetched[i].merge = true
+
+# The short name of the branch HEAD names; None when detached or unreadable.
+pub fn current_branch() -> Option<String>
+    let repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(_) => return None
+    match repo.head.read_head()
+        Ok(head) =>
+            match head
+                HeadValue.Symbolic(name) => Some(string_from(short_ref_name(name.as_view())))
+                HeadValue.Detached(_) => None
+        Err(_) => None
+

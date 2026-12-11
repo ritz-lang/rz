@@ -1,0 +1,608 @@
+# test/test_remote_cmd.ritz - `deckard remote`, `clone`, `fetch`, `pull` and
+# `push` against git's own smart-HTTP server, twin tests as DM4's are.
+#
+# Each test serves bare repositories with `git http-backend` behind
+# test/http_backend_server.py on 127.0.0.1, runs one command with deckard
+# and the same command with git against twins of the same history, and
+# compares what they leave: refs, reflogs, FETCH_HEAD, config, the
+# worktree, what they print and how they exit. `git fsck --strict` must
+# accept every repository deckard wrote to. Identity and dates are fixed,
+# so the commits both make are the same objects.
+
+import ritzlib.fs { mkdir, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.process { find_command }
+import ritzlib.span { Span, span_empty, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { Captured, buf_eq, exec_capture, sandbox_path }
+
+import test.support.served { Served, TlsFiles, serve, serve_tls }
+import test.support.twin {
+    Twin,
+    deckard_ok,
+    deckard_try,
+    git_file,
+    git_file_absent,
+    git_ok,
+    git_try,
+    same_git_answer,
+    same_git_file,
+    same_streams,
+    same_worktree_file,
+    twin_env,
+}
+
+const DIR_MODE: i32 = 493          # 0755
+const DECKARD: StrView = "./deckard"
+const GIT: StrView = "/usr/bin/git"
+const TOKEN: StrView = "t0ken-6305"
+
+# ============================================================================
+# Building the served history
+# ============================================================================
+
+# A new sandbox root holding `src`, a working repository on `main` with the
+# commits one and two, a branch `side` at one, an annotated tag `v1` and a
+# lightweight tag `light`, and `repo.git`, a bare clone of it that accepts
+# pushes.
+[[test_helper]]
+fn served_history(prefix: StrView) -> String
+    let root: String = sandbox_path(prefix, "")
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    assert mkdir(root.as_view(), DIR_MODE).is_ok(), "the sandbox is created"
+    let init: [5]StrView = ["init", "-q", "-b", "main", "src"]
+    git_ok(root.as_view(), @init)
+    let src: String = path_join(root.as_view(), "src")
+    commit_file(src.as_view(), "a.txt", "a\n", "one")
+    let side: [2]StrView = ["branch", "side"]
+    git_ok(src.as_view(), @side)
+    commit_file(src.as_view(), "b.txt", "b\n", "two")
+    let tag: [6]StrView = ["tag", "-a", "v1", "-m", "release", "HEAD~1"]
+    git_ok(src.as_view(), @tag)
+    let light: [2]StrView = ["tag", "light"]
+    git_ok(src.as_view(), @light)
+    let bare: [5]StrView = ["clone", "-q", "--bare", "src", "repo.git"]
+    git_ok(root.as_view(), @bare)
+    let receive: [5]StrView = ["-C", "repo.git", "config", "http.receivepack", "true"]
+    git_ok(root.as_view(), @receive)
+    root
+
+# Write `file` holding `text` in the repository at `dir` and commit it.
+[[test_helper]]
+fn commit_file(dir: StrView, file: StrView, text: StrView, message: StrView)
+    let path: String = path_join(dir, file)
+    assert write_file(path.as_view(), text).is_ok(), "the file writes"
+    let add: [2]StrView = ["add", file]
+    git_ok(dir, @add)
+    let commit: [4]StrView = ["commit", "-q", "-m", message]
+    git_ok(dir, @commit)
+
+# Upstream moves on: `three` on main, `sidework` on side and a tag `v2` at
+# main, pushed into repo.git.
+[[test_helper]]
+fn advance_upstream(root: StrView)
+    let src: String = path_join(root, "src")
+    commit_file(src.as_view(), "c.txt", "c\n", "three")
+    let to_side: [3]StrView = ["checkout", "-q", "side"]
+    git_ok(src.as_view(), @to_side)
+    commit_file(src.as_view(), "s.txt", "s\n", "sidework")
+    let to_main: [3]StrView = ["checkout", "-q", "main"]
+    git_ok(src.as_view(), @to_main)
+    let tag: [2]StrView = ["tag", "v2"]
+    git_ok(src.as_view(), @tag)
+    let push: [7]StrView = ["push", "-q", "-f", "../repo.git", "main", "side", "v2"]
+    git_ok(src.as_view(), @push)
+
+# Upstream rewrites main: one commit back, then a different third commit.
+[[test_helper]]
+fn rewrite_upstream(root: StrView)
+    let src: String = path_join(root, "src")
+    let reset: [4]StrView = ["reset", "-q", "--hard", "HEAD~1"]
+    git_ok(src.as_view(), @reset)
+    commit_file(src.as_view(), "r.txt", "r\n", "rewritten")
+    let push: [5]StrView = ["push", "-q", "-f", "../repo.git", "main"]
+    git_ok(src.as_view(), @push)
+
+# `d` cloned by deckard and `g` cloned by git, from `url`, under `root`.
+[[test_helper]]
+fn clone_twins(root: StrView, url: StrView) -> Twin
+    let ours: [3]StrView = ["clone", url, "d"]
+    deckard_ok(root, @ours)
+    let theirs: [4]StrView = ["clone", "-q", url, "g"]
+    git_ok(root, @theirs)
+    Twin { ours: path_join(root, "d"), theirs: path_join(root, "g") }
+
+# `bytes` as text.
+fn text_of(bytes: [u8]) -> StrView
+    strview_from_bytes(bytes)
+
+# `text` with every `from` replaced by `to`.
+fn replaced(text: [u8], from: StrView, to: StrView) -> String
+    var out: String = string_new()
+    let view: StrView = text_of(text)
+    var at: i64 = 0
+    while at < view.len
+        let rest: StrView = view.skip(at)
+        let next: i64 = rest.find(from)
+        if next >= rest.len
+            out.push_str(rest)
+            break
+        out.push_str(rest.take(next))
+        out.push_str(to)
+        at += next + from.len
+    out
+
+# True when `git fsck --strict` accepts the repository at `dir`.
+[[test_helper]]
+fn fsck_clean(dir: StrView) -> bool
+    let args: [2]StrView = ["fsck", "--strict"]
+    git_try(dir, @args).status.exit_code == 0
+
+[[test_helper]]
+fn same_refs(twin: @Twin) -> bool
+    let args: [1]StrView = ["for-each-ref"]
+    same_git_answer(twin, @args)
+
+# ============================================================================
+# clone
+# ============================================================================
+
+[[test]]
+fn test_clone_matches_git_clone() -> i32
+    var served: Served = serve(served_history("deckard-clone"), None)
+    let url: String = served.url("repo.git")
+    let ours: [3]StrView = ["clone", url.as_view(), "d"]
+    let said: Captured = deckard_ok(served.root(), @ours)
+    let theirs: [4]StrView = ["clone", "-q", url.as_view(), "g"]
+    git_ok(served.root(), @theirs)
+    let twin = Twin { ours: path_join(served.root(), "d"), theirs: path_join(served.root(), "g") }
+    assert buf_eq(said.output(), "Cloning into 'd'...\n"), "git's one line"
+    assert same_refs(@twin), "every branch, tag and remote-tracking ref"
+    assert same_git_file(@twin, "HEAD"), "HEAD on main"
+    assert same_git_file(@twin, "refs/remotes/origin/HEAD"), "origin/HEAD names origin/main"
+    assert same_git_file(@twin, "logs/HEAD"), "HEAD's reflog says clone: from <url>"
+    assert same_git_file(@twin, "logs/refs/heads/main"), "main's reflog"
+    assert same_git_file(@twin, "logs/refs/remotes/origin/HEAD"), "origin/HEAD's reflog"
+    assert git_file_absent(twin.ours(), "logs/refs/remotes/origin/main"), "no reflog for a cloned tracking ref"
+    assert git_file_absent(twin.ours(), "FETCH_HEAD"), "a clone writes no FETCH_HEAD"
+    let config_args: [3]StrView = ["config", "--get-regexp", "^(remote|branch)[.]"]
+    assert same_git_answer(@twin, @config_args), "origin and main's upstream"
+    let stages: [2]StrView = ["ls-files", "-s"]
+    assert same_git_answer(@twin, @stages), "the index"
+    assert same_worktree_file(@twin, "a.txt"), "a.txt byte for byte"
+    assert same_worktree_file(@twin, "b.txt"), "b.txt byte for byte"
+    let status: [2]StrView = ["status", "--porcelain"]
+    assert buf_eq(git_ok(twin.ours(), @status).output(), ""), "the worktree is clean"
+    assert fsck_clean(twin.ours()), "git fsck --strict accepts the clone"
+    served.stop()
+    0
+
+[[test]]
+fn test_clone_refuses_a_directory_with_files_and_cleans_up_a_failure() -> i32
+    var served: Served = serve(served_history("deckard-clone-refuse"), None)
+    let url: String = served.url("repo.git")
+    let into_src: [3]StrView = ["clone", url.as_view(), "src"]
+    let busy: Captured = deckard_try(served.root(), @into_src)
+    let missing_url: String = served.url("absent.git")
+    let absent: [3]StrView = ["clone", missing_url.as_view(), "gone"]
+    let failed: Captured = deckard_try(served.root(), @absent)
+    let gone: String = path_join(served.root(), "gone")
+    let left: bool = read_file(path_join(gone.as_view(), ".git/HEAD").as_view()).is_ok()
+    served.stop()
+    assert busy.status.exit_code == 128, "a directory with files is refused"
+    assert buf_eq(busy.output(), "fatal: destination path 'src' already exists and is not an empty directory.\n"), "git's message"
+    assert failed.status.exit_code == 128, "a missing repository is fatal"
+    assert not left, "the failed clone's directory is removed"
+    0
+
+# ============================================================================
+# fetch
+# ============================================================================
+
+[[test]]
+fn test_fetch_matches_git_fetch() -> i32
+    var served: Served = serve(served_history("deckard-fetch"), None)
+    let url: String = served.url("repo.git")
+    let twin: Twin = clone_twins(served.root(), url.as_view())
+    advance_upstream(served.root())
+    let fetch: [1]StrView = ["fetch"]
+    let ours: Captured = deckard_ok(twin.ours(), @fetch)
+    let theirs: Captured = git_ok(twin.theirs(), @fetch)
+    assert same_streams(@ours, @theirs), "the From line and one line per ref, as git prints them"
+    assert same_git_file(@twin, "FETCH_HEAD"), "FETCH_HEAD: main for merge, the rest not"
+    assert same_git_file(@twin, "logs/refs/remotes/origin/main"), "fetch: fast-forward"
+    assert same_git_file(@twin, "logs/refs/remotes/origin/side"), "side's reflog"
+    assert same_refs(@twin), "the tracking refs and the followed tag v2"
+    let again_ours: Captured = deckard_ok(twin.ours(), @fetch)
+    let again_theirs: Captured = git_ok(twin.theirs(), @fetch)
+    assert same_streams(@again_ours, @again_theirs), "an up-to-date fetch prints nothing"
+    assert fsck_clean(twin.ours()), "git fsck --strict accepts the fetched objects"
+    served.stop()
+    0
+
+[[test]]
+fn test_fetch_glob_and_exact_refspecs_match_git() -> i32
+    var served: Served = serve(served_history("deckard-fetch-glob"), None)
+    let url: String = served.url("repo.git")
+    let twin: Twin = clone_twins(served.root(), url.as_view())
+    advance_upstream(served.root())
+    let glob: [3]StrView = ["fetch", "origin", "+refs/heads/s*:refs/remotes/mirror/s*"]
+    let ours: Captured = deckard_ok(twin.ours(), @glob)
+    let theirs: Captured = git_ok(twin.theirs(), @glob)
+    assert same_streams(@ours, @theirs), "the glob's line and origin/side's opportunistic update"
+    assert same_git_file(@twin, "FETCH_HEAD"), "a command-line refspec's refs are for merge"
+    assert same_refs(@twin), "mirror/side and origin/side"
+    let exact: [3]StrView = ["fetch", "origin", "main"]
+    let ours_exact: Captured = deckard_ok(twin.ours(), @exact)
+    let theirs_exact: Captured = git_ok(twin.theirs(), @exact)
+    assert same_streams(@ours_exact, @theirs_exact), "main -> FETCH_HEAD and origin/main moved"
+    assert same_git_file(@twin, "FETCH_HEAD"), "main alone, for merge"
+    assert same_refs(@twin), "the opportunistic update"
+    let missing: [3]StrView = ["fetch", "origin", "nosuch"]
+    let refused: Captured = deckard_try(twin.ours(), @missing)
+    assert refused.status.exit_code == 128, "a source that names nothing is fatal"
+    assert buf_eq(refused.output(), "fatal: couldn't find remote ref nosuch\n"), "git's message"
+    served.stop()
+    0
+
+[[test]]
+fn test_fetch_refuses_a_non_fast_forward_without_force() -> i32
+    var served: Served = serve(served_history("deckard-fetch-nonff"), None)
+    let url: String = served.url("repo.git")
+    let twin: Twin = clone_twins(served.root(), url.as_view())
+    rewrite_upstream(served.root())
+    let strict: [3]StrView = ["fetch", "origin", "refs/heads/main:refs/remotes/origin/main"]
+    let ours: Captured = deckard_try(twin.ours(), @strict)
+    let theirs: Captured = git_try(twin.theirs(), @strict)
+    assert ours.status.exit_code == theirs.status.exit_code, "both exit 1"
+    assert ours.status.exit_code == 1, "a rejection is exit 1"
+    assert same_streams(@ours, @theirs), "the [rejected] line"
+    assert same_refs(@twin), "origin/main did not move"
+    let forced: [1]StrView = ["fetch"]
+    let ours_forced: Captured = deckard_ok(twin.ours(), @forced)
+    let theirs_forced: Captured = git_ok(twin.theirs(), @forced)
+    assert same_streams(@ours_forced, @theirs_forced), "+ moves it: the forced update line"
+    assert same_git_file(@twin, "logs/refs/remotes/origin/main"), "fetch: forced-update"
+    assert same_refs(@twin), "origin/main is the rewritten main"
+    served.stop()
+    0
+
+# ============================================================================
+# pull
+# ============================================================================
+
+[[test]]
+fn test_pull_fast_forwards_and_merges_as_git_does() -> i32
+    var served: Served = serve(served_history("deckard-pull"), None)
+    let url: String = served.url("repo.git")
+    let twin: Twin = clone_twins(served.root(), url.as_view())
+    advance_upstream(served.root())
+    let pull: [1]StrView = ["pull"]
+    deckard_ok(twin.ours(), @pull)
+    git_ok(twin.theirs(), @pull)
+    assert same_git_file(@twin, "logs/HEAD"), "pull: Fast-forward"
+    assert same_git_file(@twin, "logs/refs/heads/main"), "main's reflog"
+    assert same_worktree_file(@twin, "c.txt"), "the fetched file"
+    commit_file(twin.ours(), "l.txt", "local\n", "local")
+    commit_file(twin.theirs(), "l.txt", "local\n", "local")
+    let src: String = path_join(served.root(), "src")
+    commit_file(src.as_view(), "u.txt", "upstream\n", "upstream")
+    let push: [4]StrView = ["push", "-q", "../repo.git", "main"]
+    git_ok(src.as_view(), @push)
+    let merge: [2]StrView = ["pull", "--no-rebase"]
+    let ours: Captured = deckard_try(twin.ours(), @merge)
+    let theirs: Captured = git_try(twin.theirs(), @merge)
+    assert ours.status.exit_code == 0, "deckard merges"
+    assert theirs.status.exit_code == 0, "git merges"
+    let head: [2]StrView = ["rev-parse", "HEAD"]
+    assert same_git_answer(@twin, @head), "the same merge commit: message, parents and tree"
+    assert same_git_file(@twin, "logs/HEAD"), "pull: Merge made by the 'ort' strategy."
+    assert fsck_clean(twin.ours()), "git fsck --strict accepts the merge"
+    served.stop()
+    0
+
+[[test]]
+fn test_pull_rebase_replays_as_git_does() -> i32
+    var served: Served = serve(served_history("deckard-pull-rebase"), None)
+    let url: String = served.url("repo.git")
+    let twin: Twin = clone_twins(served.root(), url.as_view())
+    commit_file(twin.ours(), "l.txt", "local\n", "local")
+    commit_file(twin.theirs(), "l.txt", "local\n", "local")
+    advance_upstream(served.root())
+    let pull: [2]StrView = ["pull", "--rebase"]
+    deckard_ok(twin.ours(), @pull)
+    git_ok(twin.theirs(), @pull)
+    let head: [2]StrView = ["rev-parse", "HEAD"]
+    assert same_git_answer(@twin, @head), "the local commit replayed onto upstream"
+    assert same_git_file(@twin, "logs/refs/heads/main"), "pull --rebase (finish)"
+    assert same_git_file(@twin, "logs/HEAD"), "pull --rebase's start, pick and finish"
+    served.stop()
+    0
+
+# ============================================================================
+# push
+# ============================================================================
+
+# Bare twins `d.git` and `g.git` of repo.git, and clones `d` and `g` of
+# them made by git, so a push from each lands on its own server repository.
+[[test_helper]]
+fn push_twins(served: @Served) -> Twin
+    let root: StrView = served.root()
+    let bare_d: [5]StrView = ["clone", "-q", "--bare", "repo.git", "d.git"]
+    git_ok(root, @bare_d)
+    let bare_g: [5]StrView = ["clone", "-q", "--bare", "repo.git", "g.git"]
+    git_ok(root, @bare_g)
+    let receive_d: [5]StrView = ["-C", "d.git", "config", "http.receivepack", "true"]
+    git_ok(root, @receive_d)
+    let receive_g: [5]StrView = ["-C", "g.git", "config", "http.receivepack", "true"]
+    git_ok(root, @receive_g)
+    let url_d: String = served.url("d.git")
+    let url_g: String = served.url("g.git")
+    let clone_d: [4]StrView = ["clone", "-q", url_d.as_view(), "d"]
+    git_ok(root, @clone_d)
+    let clone_g: [4]StrView = ["clone", "-q", url_g.as_view(), "g"]
+    git_ok(root, @clone_g)
+    Twin { ours: path_join(root, "d"), theirs: path_join(root, "g") }
+
+# True when `args` prints the same under deckard in `twin.ours` and git in
+# `twin.theirs`, but for the URL, and exits the same.
+[[test_helper]]
+fn same_push(twin: @Twin, served: @Served, args: Span<StrView>) -> bool
+    let ours: Captured = deckard_try(twin.ours(), args)
+    let theirs: Captured = git_try(twin.theirs(), args)
+    let url_d: String = served.url("d.git")
+    let url_g: String = served.url("g.git")
+    let expected: String = replaced(theirs.output(), url_g.as_view(), url_d.as_view())
+    let printed: bool = buf_eq(ours.output(), expected.as_view().as_bytes())
+    if not printed
+        eprint("deckard printed:\n{text_of(ours.output())}git printed:\n{expected.as_view()}")
+    printed and ours.status.exit_code == theirs.status.exit_code
+
+# True when the two server repositories hold the same refs.
+[[test_helper]]
+fn same_server_refs(served: @Served) -> bool
+    let args: [1]StrView = ["for-each-ref"]
+    let d: String = path_join(served.root(), "d.git")
+    let g: String = path_join(served.root(), "g.git")
+    buf_eq(git_ok(d.as_view(), @args).output(), git_ok(g.as_view(), @args).output())
+
+[[test]]
+fn test_push_round_trips_and_refuses_a_non_fast_forward() -> i32
+    var served: Served = serve(served_history("deckard-push"), None)
+    let twin: Twin = push_twins(@served)
+    commit_file(twin.ours(), "d.txt", "d\n", "four")
+    commit_file(twin.theirs(), "d.txt", "d\n", "four")
+    let push: [1]StrView = ["push"]
+    assert same_push(@twin, @served, @push), "a fast-forward of main"
+    assert same_server_refs(@served), "the server's main moved"
+    assert same_git_file(@twin, "logs/refs/remotes/origin/main"), "update by push"
+    let new_branch: [3]StrView = ["push", "origin", "main:refs/heads/newb"]
+    assert same_push(@twin, @served, @new_branch), "a new branch"
+    let reset: [4]StrView = ["reset", "-q", "--hard", "HEAD~1"]
+    git_ok(twin.ours(), @reset)
+    git_ok(twin.theirs(), @reset)
+    commit_file(twin.ours(), "e.txt", "e\n", "five")
+    commit_file(twin.theirs(), "e.txt", "e\n", "five")
+    assert same_push(@twin, @served, @push), "the rejection, its error and hints, exit 1"
+    assert same_server_refs(@served), "nothing moved on the server"
+    let force: [2]StrView = ["push", "--force"]
+    assert same_push(@twin, @served, @force), "the forced update line"
+    assert same_server_refs(@served), "main is the local five"
+    let topic: [4]StrView = ["checkout", "-q", "-b", "topic"]
+    git_ok(twin.ours(), @topic)
+    git_ok(twin.theirs(), @topic)
+    let upstream: [4]StrView = ["push", "-u", "origin", "topic"]
+    assert same_push(@twin, @served, @upstream), "the new branch and its tracking line"
+    let config: [3]StrView = ["config", "--get-regexp", "^branch[.]topic[.]"]
+    assert same_git_answer(@twin, @config), "topic tracks origin/topic"
+    assert same_push(@twin, @served, @push), "Everything up-to-date"
+    let delete: [3]StrView = ["push", "origin", ":newb"]
+    assert same_push(@twin, @served, @delete), "the [deleted] line"
+    assert same_server_refs(@served), "newb is gone from the server"
+    let server_d: String = path_join(served.root(), "d.git")
+    assert fsck_clean(server_d.as_view()), "git fsck --strict accepts what deckard pushed"
+    served.stop()
+    0
+
+# ============================================================================
+# remote
+# ============================================================================
+
+# True when `args` prints the same and exits the same under deckard and git.
+[[test_helper]]
+fn same_command(twin: @Twin, args: Span<StrView>) -> bool
+    let ours: Captured = deckard_try(twin.ours(), args)
+    let theirs: Captured = git_try(twin.theirs(), args)
+    same_streams(@ours, @theirs) and ours.status.exit_code == theirs.status.exit_code
+
+[[test]]
+fn test_remote_subcommands_match_git() -> i32
+    let root: String = sandbox_path("deckard-remote", "")
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    assert mkdir(root.as_view(), DIR_MODE).is_ok(), "the sandbox is created"
+    let init_d: [3]StrView = ["init", "-q", "d"]
+    git_ok(root.as_view(), @init_d)
+    let init_g: [3]StrView = ["init", "-q", "g"]
+    git_ok(root.as_view(), @init_g)
+    let twin = Twin { ours: path_join(root.as_view(), "d"), theirs: path_join(root.as_view(), "g") }
+    let list: [1]StrView = ["remote"]
+    assert same_command(@twin, @list), "no remotes"
+    let add: [4]StrView = ["remote", "add", "origin", "http://h/r.git"]
+    assert same_command(@twin, @add), "add"
+    assert same_command(@twin, @add), "add again: error: remote origin already exists., exit 3"
+    let bad: [4]StrView = ["remote", "add", "a..b", "http://x"]
+    assert same_command(@twin, @bad), "an invalid name, exit 128"
+    let up: [4]StrView = ["remote", "add", "up", "http://u/u.git"]
+    assert same_command(@twin, @up), "a second remote"
+    let verbose: [2]StrView = ["remote", "-v"]
+    assert same_command(@twin, @verbose), "names with fetch and push URLs"
+    let get: [3]StrView = ["remote", "get-url", "origin"]
+    assert same_command(@twin, @get), "get-url"
+    let get_missing: [3]StrView = ["remote", "get-url", "nope"]
+    assert same_command(@twin, @get_missing), "get-url of nothing, exit 2"
+    let set: [4]StrView = ["remote", "set-url", "origin", "http://z/2.git"]
+    assert same_command(@twin, @set), "set-url"
+    let set_missing: [4]StrView = ["remote", "set-url", "nope", "http://z"]
+    assert same_command(@twin, @set_missing), "set-url of nothing, exit 2"
+    let rm: [3]StrView = ["remote", "rm", "up"]
+    assert same_command(@twin, @rm), "rm"
+    let rm_missing: [3]StrView = ["remote", "remove", "nope"]
+    assert same_command(@twin, @rm_missing), "remove of nothing, exit 2"
+    assert same_command(@twin, @list), "origin alone"
+    assert same_git_file(@twin, "config"), "the config file byte for byte"
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    0
+
+[[test]]
+fn test_remote_remove_drops_tracking_refs_and_upstreams() -> i32
+    var served: Served = serve(served_history("deckard-remote-rm"), None)
+    let url: String = served.url("repo.git")
+    let twin: Twin = clone_twins(served.root(), url.as_view())
+    let rm: [3]StrView = ["remote", "rm", "origin"]
+    assert same_command(@twin, @rm), "rm prints nothing"
+    assert same_refs(@twin), "refs/remotes/origin/* are gone"
+    assert git_file_absent(twin.ours(), "refs/remotes/origin/HEAD"), "origin/HEAD too"
+    let config: [3]StrView = ["config", "--get-regexp", "^(remote|branch)[.]"]
+    let ours: Captured = git_try(twin.ours(), @config)
+    let theirs: Captured = git_try(twin.theirs(), @config)
+    assert same_streams(@ours, @theirs), "main's upstream is unset"
+    served.stop()
+    0
+
+# ============================================================================
+# credentials and https
+# ============================================================================
+
+[[test]]
+fn test_fetch_sends_the_configured_token_and_never_prints_it() -> i32
+    var served: Served = serve(served_history("deckard-token"), Some(TOKEN))
+    let url: String = served.url("repo.git")
+    let init: [3]StrView = ["init", "-q", "d"]
+    git_ok(served.root(), @init)
+    let d: String = path_join(served.root(), "d")
+    let add: [4]StrView = ["remote", "add", "origin", url.as_view()]
+    git_ok(d.as_view(), @add)
+    let fetch: [1]StrView = ["fetch"]
+    let refused: Captured = deckard_try(d.as_view(), @fetch)
+    let set_header: [3]StrView = ["config", "http.extraHeader", "Authorization: Bearer t0ken-6305"]
+    git_ok(d.as_view(), @set_header)
+    let allowed: Captured = deckard_try(d.as_view(), @fetch)
+    let refs: [1]StrView = ["for-each-ref"]
+    let listed: Captured = git_ok(d.as_view(), @refs)
+    served.stop()
+    assert refused.status.exit_code == 128, "no token: fatal"
+    assert buf_eq(refused.output(), "fatal: authentication failed (HTTP 401)\n"), "the status, no token"
+    assert allowed.status.exit_code == 0, "the token opens the fetch"
+    assert not text_of(allowed.output()).contains(TOKEN), "the token is never printed"
+    assert text_of(listed.output()).contains("refs/remotes/origin/main"), "main fetched"
+    0
+
+# openssl, which this test cannot run without.
+[[test_helper]]
+fn openssl() -> String
+    match find_command("openssl")
+        Some(path) => path
+        None =>
+            assert false, "openssl is on PATH"
+            string_new()
+
+[[test_helper]]
+fn run_openssl(bin: StrView, args: Span<StrView>)
+    match exec_capture(bin, args, span_empty<StrView>(), span_empty<u8>())
+        Ok(c) =>
+            assert c.status.exit_code == 0, "the openssl command succeeds"
+        Err(_) =>
+            assert false, "openssl runs"
+
+# A throwaway CA under `root`, and a leaf for `localhost` it signed.
+[[test_helper]]
+fn test_certificates(root: StrView) -> TlsFiles
+    let bin: String = openssl()
+    let ca_key: String = path_join(root, "ca.key")
+    let ca_pem: String = path_join(root, "ca.pem")
+    let key: String = path_join(root, "leaf.key")
+    let csr: String = path_join(root, "leaf.csr")
+    let pem: String = path_join(root, "leaf.pem")
+    let ca_key_args: [5]StrView = ["genpkey", "-algorithm", "ed25519", "-out", ca_key.as_view()]
+    run_openssl(bin.as_view(), @ca_key_args)
+    let ca_args: [11]StrView = [
+        "req", "-new", "-x509", "-key", ca_key.as_view(), "-out", ca_pem.as_view(),
+        "-days", "2", "-subj", "/CN=Deckard Test CA",
+    ]
+    run_openssl(bin.as_view(), @ca_args)
+    let key_args: [5]StrView = ["genpkey", "-algorithm", "ed25519", "-out", key.as_view()]
+    run_openssl(bin.as_view(), @key_args)
+    let csr_args: [8]StrView = ["req", "-new", "-key", key.as_view(), "-out", csr.as_view(), "-subj", "/CN=localhost"]
+    run_openssl(bin.as_view(), @csr_args)
+    let sign_args: [14]StrView = [
+        "x509", "-req", "-in", csr.as_view(), "-CA", ca_pem.as_view(),
+        "-CAkey", ca_key.as_view(), "-set_serial", "7", "-out", pem.as_view(), "-days", "2",
+    ]
+    run_openssl(bin.as_view(), @sign_args)
+    TlsFiles { cert: pem, key: key }
+
+# `./deckard -C root args` with `global` as the global config.
+[[test_helper]]
+fn deckard_with_global(root: StrView, global: StrView, args: Span<StrView>) -> Captured
+    var env: Vec<StrView> = vec_new<StrView>()
+    let base: [9]StrView = twin_env()
+    for i in 0..base.len
+        if not base[i].starts_with("GIT_CONFIG_GLOBAL=")
+            env.push(base[i])
+    var global_var: String = string_from("GIT_CONFIG_GLOBAL=")
+    global_var.push_str(global)
+    env.push(global_var.as_view())
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push("-C")
+    argv.push(root)
+    for i in 0..args.len
+        argv.push(args.get(i))
+    match exec_capture(DECKARD, span_from_vec<StrView>(@argv), span_from_vec<StrView>(@env), span_empty<u8>())
+        Ok(c) => c
+        Err(_) =>
+            assert false, "deckard runs"
+            deckard_try(root, args)
+
+[[test]]
+fn test_clone_over_https_checks_the_certificate() -> i32
+    let root: String = served_history("deckard-https")
+    let tls: TlsFiles = test_certificates(root.as_view())
+    var served: Served = serve_tls(root, @tls)
+    let url: String = served.url("repo.git")
+    let untrusted: [3]StrView = ["clone", url.as_view(), "bad"]
+    let refused: Captured = deckard_try(served.root(), @untrusted)
+    let bad: String = path_join(served.root(), "bad")
+    let left: bool = read_file(path_join(bad.as_view(), ".git/HEAD").as_view()).is_ok()
+    let global: String = path_join(served.root(), "global.cfg")
+    let ca: String = path_join(served.root(), "ca.pem")
+    var config: String = string_from("[http]\n\tsslCAInfo = ")
+    config.push_str(ca.as_view())
+    config.push('\n')
+    assert write_file(global.as_view(), config.as_view()).is_ok(), "the global config writes"
+    let trusted: [3]StrView = ["clone", url.as_view(), "d"]
+    let cloned: Captured = deckard_with_global(served.root(), global.as_view(), @trusted)
+    let local: [4]StrView = ["clone", "-q", "repo.git", "g"]
+    git_ok(served.root(), @local)
+    let twin = Twin { ours: path_join(served.root(), "d"), theirs: path_join(served.root(), "g") }
+    let stages: [2]StrView = ["ls-files", "-s"]
+    let same_index: bool = same_git_answer(@twin, @stages)
+    let same_a: bool = same_worktree_file(@twin, "a.txt")
+    let same_b: bool = same_worktree_file(@twin, "b.txt")
+    let clean: bool = fsck_clean(twin.ours())
+    served.stop()
+    assert refused.status.exit_code == 128, "an unknown issuer is refused"
+    assert text_of(refused.output()).contains("fatal: TLS: "), "the TLS failure is named"
+    assert not left, "the refused clone leaves no directory"
+    assert cloned.status.exit_code == 0, "http.sslCAInfo trusts the test CA"
+    assert same_index, "the index git's clone has"
+    assert same_a and same_b, "the worktree byte for byte"
+    assert clean, "git fsck --strict accepts the clone"
+    0

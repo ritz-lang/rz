@@ -1,0 +1,546 @@
+# cmd_push: `deckard push [-f | --force] [-u | --set-upstream] [<remote>
+# [<refspec>...]]`.
+#
+# Each refspec names a local revision and the remote ref to point at it
+# (`main`, `main:refs/heads/x`, `+side`, `:gone` to delete); with none, the
+# current branch goes to its upstream, git's `push.default=simple`. Every
+# ref is planned on its own (lib.proto.push): one that does not
+# fast-forward is rejected unless forced, and the rest are pushed in one
+# request with the objects the server lacks. Each ref the server accepts
+# moves its remote-tracking ref (`update by push`); --set-upstream records
+# the pushed branch's upstream. The report on stderr and the exit status
+# are git's.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprints, prints }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import http.stream { Stream }
+
+import lib.config { ConfigSet }
+import lib.merge.base { merge_bases }
+import lib.object.id { ObjectId }
+import lib.odb.db { ObjectDb }
+import lib.odb.store { ObjectStore }
+import lib.pack.writer { WrittenPack }
+import lib.proto.push { Advertisement, PushCaps, PushError, PushSpec, RefUpdate }
+import lib.proto.push { plan_updates, write_push_request }
+import lib.proto.push_objects { build_pack, objects_to_send }
+import lib.proto.push_report { RefOutcome, RefStatus, Report }
+import lib.refs { ReflogEntry }
+import lib.refs.error { RefError }
+import lib.remote.refspec { Refspec, parse_refspec }
+import lib.remote.remote { Remote, branch_upstream, display_url, is_url, read_remote, url_remote }
+import lib.transport.dial { Connector }
+import lib.transport.http { HttpRemote, RemoteOptions, TransportError, http_remote }
+
+import src.cmd_fetch { default_remote, named_remote }
+import src.cmd_remote { set_local_config }
+import src.cmd_repo { RepoContext, load_user_config, open_context }
+import src.ident { IdentRole, Identity }
+import src.objects { Repo, open_repo }
+import src.ref_report { Refusal, display_name, pad_into, range_into, summary_width }
+import src.ref_map { current_branch }
+import src.remote_fetch { remote_options }
+
+const EXIT_REJECTED: i32 = 1
+const EXIT_FATAL: i32 = 128
+const EXIT_USAGE: i32 = 129
+const HEADS_PREFIX: StrView = "refs/heads/"
+const TAGS_PREFIX: StrView = "refs/tags/"
+const PUSH_REFLOG: StrView = "update by push"
+const PUSH_USAGE: StrView = "usage: deckard push [-f] [-u] [<remote> [<refspec>...]]\n"
+const NON_FF_HINTS: [4]StrView = [
+    "hint: Updates were rejected because the tip of your current branch is behind\n",
+    "hint: its remote counterpart. If you want to integrate the remote changes,\n",
+    "hint: use 'git pull' before pushing again.\n",
+    "hint: See the 'Note about fast-forwards' in 'git push --help' for details.\n",
+]
+
+# What one refspec asks: the local name shown, the remote ref, the object
+# (None to delete), and whether it may move without fast-forwarding.
+struct Wanted
+    src: String
+    dst: String
+    id: Option<ObjectId>
+    force: bool
+
+# How one ref fared.
+enum Fate
+    UpToDate
+    Rejected(Refusal)
+    Pushed(RefUpdate, bool)         # sent, and whether it was forced past a non-ancestor
+
+struct Line
+    wanted: Wanted
+    fate: Fate
+    refusal: Option<String>         # the server's reason when it refused the update
+
+fn fatal(text: StrView) -> i32
+    eprint("fatal: {text}\n")
+    EXIT_FATAL
+
+# What a push's options asked for, and where its operands start.
+struct PushArgs
+    force: bool                     # -f: every ref may move without fast-forwarding
+    set_upstream: bool              # -u: each pushed branch tracks where it went
+    operands: i64                   # argv index of the remote, when there is one
+
+# The options from argv[start]; None for one push does not know.
+fn parse_push_args(args: Span<StrView>, start: i64) -> Option<PushArgs>
+    var parsed = PushArgs { force: false, set_upstream: false, operands: start }
+    while parsed.operands < args.len and args.get(parsed.operands).starts_with("-")
+        let flag: StrView = args.get(parsed.operands)
+        if flag.eq("-f") or flag.eq("--force")
+            parsed.force = true
+        else if flag.eq("-u") or flag.eq("--set-upstream")
+            parsed.set_upstream = true
+        else
+            return None
+        parsed.operands += 1
+    Some(parsed)
+
+# `push [-f] [-u] [<remote> [<refspec>...]]`.
+pub fn run_push_command<S: Stream>(args: Span<StrView>, start: i64, connector: Connector<S>) -> i32
+    let parsed: PushArgs = match parse_push_args(args, start)
+        Some(found) => found
+        None =>
+            eprints(PUSH_USAGE)
+            return EXIT_USAGE
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return fatal(e.describe().as_view())
+    let config: ConfigSet = match load_user_config(ctx.git_dir())
+        Ok(value) => value
+        Err(e) => return fatal(e.describe().as_view())
+    var at: i64 = parsed.operands
+    var remote_name: String = default_remote(@config)
+    if at < args.len
+        remote_name = string_from(args.get(at))
+        at += 1
+    let remote: Remote = match named_remote(@config, remote_name.as_view())
+        Some(found) => found
+        None => return EXIT_FATAL
+    var specs: Vec<Refspec> = vec_new<Refspec>()
+    for i in at..args.len
+        match parse_refspec(args.get(i))
+            Ok(spec) => specs.push(spec)
+            Err(e) => return fatal(e.describe().as_view())
+    if specs.len() == 0
+        match default_spec(@config, @remote)
+            Some(spec) => specs.push(spec)
+            None => return EXIT_FATAL
+    push_specs<S>(@ctx, @config, @remote, @specs, @parsed, connector)
+
+# Push `specs` to `remote`, report it as git does, then move the tracking
+# refs and record upstreams. The exit status.
+fn push_specs<S: Stream>(
+    ctx: @RepoContext,
+    config: @ConfigSet,
+    remote: @Remote,
+    specs: @Vec<Refspec>,
+    parsed: @PushArgs,
+    connector: Connector<S>
+) -> i32
+    var repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) => return fatal(e.describe().as_view())
+    let options: RemoteOptions = match remote_options(config, remote.url())
+        Ok(value) => value
+        Err(e) => return fatal(e.describe().as_view())
+    let server: HttpRemote<S> = match http_remote<S>(remote.url(), options, connector)
+        Ok(value) => value
+        Err(e) => return fatal(e.describe().as_view())
+    let advert: Advertisement = match server.push_advertise(ctx.kind())
+        Ok(value) => value
+        Err(e) => return fatal(e.describe().as_view())
+    let url: String = display_url(remote.url())
+    var lines: Vec<Line> = match plan_lines(@&repo, @advert, specs, parsed.force)
+        Ok(found) => found
+        Err(failure) => return plan_failed(failure, url.as_view())
+    let updates: Vec<RefUpdate> = updates_of(@lines)
+    if updates.len() > 0
+        match send<S>(@server, @repo, @advert, @updates)
+            Ok(got) =>
+                for i in 0..lines.len()
+                    lines[i].refusal = remote_refusal(@lines[i], @got)
+            Err(text) => return fatal(text.as_view())
+    let status: i32 = print_report(@lines, url.as_view())
+    move_tracking(@&repo, config, remote, @lines)
+    if parsed.set_upstream
+        record_upstreams(remote, @lines)
+    status
+
+# Why a push could not be planned.
+enum PlanFailure
+    Unmatched(String)               # a source names nothing: git's text
+    Plan(PushError)                 # an object could not be read, or a name is malformed
+
+# The failure as git reports it; the exit status.
+fn plan_failed(failure: PlanFailure, url: StrView) -> i32
+    match failure
+        Unmatched(text) =>
+            eprint("error: {text.as_view()}\n")
+            eprint("error: failed to push some refs to '{url}'\n")
+            EXIT_REJECTED
+        Plan(e) => fatal(e.describe().as_view())
+
+# Each refspec planned on its own.
+fn plan_lines(
+    repo: @&Repo,
+    advert: @Advertisement,
+    specs: @Vec<Refspec>,
+    force: bool
+) -> Result<Vec<Line>, PlanFailure>
+    var lines: Vec<Line> = vec_new<Line>()
+    for i in 0..specs.len()
+        let wanted: Wanted = match wanted_of(repo, advert, @specs[i], force)
+            Ok(found) => found
+            Err(text) => return Err(PlanFailure.Unmatched(text))
+        match plan_line(@repo.objects, advert, wanted)
+            Ok(line) => lines.push(line)
+            Err(e) => return Err(PlanFailure.Plan(e))
+    Ok(lines)
+
+# The commands the request carries: one per line that has one.
+fn updates_of(lines: @Vec<Line>) -> Vec<RefUpdate>
+    var updates: Vec<RefUpdate> = vec_new<RefUpdate>()
+    for i in 0..lines.len()
+        match @lines[i].fate
+            Pushed(update, _) => updates.push(copy_update(@update))
+            _ => pass
+    updates
+
+# git's push.default=simple: the current branch to its upstream, which
+# must be on this remote and have the branch's name.
+fn default_spec(config: @ConfigSet, remote: @Remote) -> Option<Refspec>
+    let branch: String = match current_branch()
+        Some(found) => found
+        None =>
+            eprint("fatal: You are not currently on a branch.\n")
+            return None
+    let name: StrView = branch.as_view()
+    var own: String = string_from(HEADS_PREFIX)
+    own.push_str(name)
+    match branch_upstream(config, name)
+        Some(up) =>
+            if up.remote().eq(remote.name()) and up.merge().eq(own.as_view())
+                match parse_refspec(own.as_view())
+                    Ok(spec) => return Some(spec)
+                    Err(_) => unreachable("a checked branch ref is a refspec")
+        None => pass
+    eprint("fatal: The current branch {name} has no upstream branch.\n")
+    eprint("To push the current branch and set the remote as upstream, use\n\n")
+    eprint("    git push --set-upstream {remote.name()} {name}\n\n")
+    None
+
+# The local object and remote ref `spec` names. Err with git's text when
+# its source names nothing.
+fn wanted_of(
+    repo: @&Repo,
+    advert: @Advertisement,
+    spec: @Refspec,
+    force: bool
+) -> Result<Wanted, String>
+    let src: StrView = spec.src()
+    let dst_text: StrView = match spec.dst()
+        Some(found) => found
+        None => src
+    if src.is_empty()
+        let dst: String = remote_ref(advert, dst_text, HEADS_PREFIX)
+        return Ok(Wanted { src: string_new(), dst: dst, id: None, force: true })
+    let id: ObjectId = match repo.resolve_rev(src)
+        Ok(found) => found
+        Err(_) =>
+            var text: String = string_new()
+            format_into(@&text, "src refspec {src} does not match any")
+            return Err(text)
+    let branch: bool = local_exists(repo, HEADS_PREFIX, src)
+    let tag: bool = local_exists(repo, TAGS_PREFIX, src) and not branch
+    let kind: StrView = if tag then TAGS_PREFIX else HEADS_PREFIX
+    Ok(Wanted {
+        src: string_from(src),
+        dst: remote_ref(advert, dst_text, kind),
+        id: Some(id),
+        force: force or spec.force(),
+    })
+
+fn local_exists(repo: @&Repo, prefix: StrView, name: StrView) -> bool
+    if name.starts_with("refs/")
+        return name.starts_with(prefix)
+    var full: String = string_from(prefix)
+    full.push_str(name)
+    match repo.refs.resolve(full.as_view())
+        Ok(found) => found.is_some()
+        Err(_) => false
+
+# The remote ref `name` means: itself when it is a full name, the ref of
+# that short name the server has, else one under `kind`.
+fn remote_ref(advert: @Advertisement, name: StrView, kind: StrView) -> String
+    if name.starts_with("refs/")
+        return string_from(name)
+    let prefixes: [2]StrView = [HEADS_PREFIX, TAGS_PREFIX]
+    for i in 0..prefixes.len
+        var full: String = string_from(prefixes[i])
+        full.push_str(name)
+        if advert.find(full.as_view()).is_some()
+            return full
+    var out: String = string_from(kind)
+    out.push_str(name)
+    out
+
+# Plan `wanted` alone, so one refusal does not hold the others back. Err
+# for a failure that is not a refusal: an object that cannot be read, a
+# name that is not a ref.
+fn plan_line<T: ObjectStore>(
+    store: @T,
+    advert: @Advertisement,
+    wanted: Wanted
+) -> Result<Line, PushError>
+    let spec: PushSpec = match wanted.id
+        Some(id) => PushSpec.update(id, wanted.dst.as_view(), wanted.force)
+        None => PushSpec.delete(wanted.dst.as_view())
+    let specs: [1]PushSpec = [spec]
+    let fate: Fate = match plan_updates(store, advert, @specs)
+        Ok(updates) =>
+            if updates.len() == 0
+                Fate.UpToDate
+            else
+                let update: RefUpdate = copy_update(@updates[0])
+                let forced: bool = wanted.force and was_forced(store, @update)
+                Fate.Pushed(update, forced)
+        Err(e) =>
+            match refusal_of(@e)
+                Some(refusal) => Fate.Rejected(refusal)
+                None => return Err(e)
+    Ok(Line { wanted: wanted, fate: fate, refusal: None })
+
+# The refusal a planning failure is, as git reports one; None for a
+# failure that ends the push.
+fn refusal_of(e: @PushError) -> Option<Refusal>
+    match *e
+        NonFastForward(_) => Some(Refusal.NonFastForward)
+        NoSuchRef(_) => Some(Refusal.NoRemoteRef)
+        _ => None
+
+# True when `update` moves an existing ref to a commit that does not
+# descend from it: git's forced update.
+fn was_forced<T: ObjectStore>(store: @T, update: @RefUpdate) -> bool
+    if update.old().is_zero() or update.is_delete()
+        return false
+    not descends(store, update.old(), update.new_id())
+
+fn copy_update(update: @RefUpdate) -> RefUpdate
+    RefUpdate { old: update.old(), new: update.new_id(), name: string_from(update.name()) }
+
+# Pack what the server lacks for `updates`, send the request, and read
+# the report. Err with the failure's text.
+fn send<S: Stream>(
+    server: @HttpRemote<S>,
+    repo: @Repo,
+    advert: @Advertisement,
+    updates: @Vec<RefUpdate>
+) -> Result<Report, String>
+    let caps: PushCaps = PushCaps.negotiate(advert, false)
+    let list: [RefUpdate] = span_from_vec<RefUpdate>(updates)
+    let ids: Vec<ObjectId> = match objects_to_send(@repo.objects, advert, list)
+        Ok(found) => found
+        Err(e) => return Err(e.describe())
+    let objects: [ObjectId] = span_from_vec<ObjectId>(@ids)
+    let pack: WrittenPack = match build_pack(@repo.objects, objects, repo.kind)
+        Ok(found) => found
+        Err(e) => return Err(e.describe())
+    var body: Vec<u8> = vec_new<u8>()
+    match write_push_request(@&body, list, @caps, pack.pack())
+        Ok(_) => pass
+        Err(e) => return Err(e.describe())
+    match server.push(repo.kind, @caps, list, span_from_vec<u8>(@body))
+        Ok(report) => Ok(report)
+        Err(e) => Err(e.describe())
+
+# The server's verdict on `line`'s ref: None when it was not sent or was
+# accepted, else the reason it gave.
+fn remote_refusal(line: @Line, got: @Report) -> Option<String>
+    match @line.fate
+        Pushed(_, _) => pass
+        _ => return None
+    match got.unpack_error()
+        Some(why) =>
+            var text: String = string_new()
+            format_into(@&text, "unpacker error: {why}")
+            return Some(text)
+        None => pass
+    match got.find(line.wanted.dst.as_view())
+        Some(status) =>
+            match status.reason()
+                Some(why) => Some(string_from(why))
+                None => None
+        None => Some(string_from("no report"))
+
+# git's report: `To <url>`, one line per ref, then the failure and its
+# hints. The exit status: 1 when any ref was refused.
+fn print_report(lines: @Vec<Line>, url: StrView) -> i32
+    var out: String = string_new()
+    var rejected: bool = false
+    var non_ff: bool = false
+    for i in 0..lines.len()
+        let line: @Line = @lines[i]
+        match shown_line(line)
+            Some(text) => out.push_str(text.as_view())
+            None => continue
+        if line.refusal.is_some()
+            rejected = true
+        match @line.fate
+            Rejected(why) =>
+                rejected = true
+                match why
+                    NonFastForward => non_ff = true
+                    WouldClobberTag | NoRemoteRef => pass
+            UpToDate => pass
+            Pushed(_, _) => pass
+    if out.is_empty()
+        eprint("Everything up-to-date\n")
+        return 0
+    eprint("To {url}\n")
+    eprints(out.as_view())
+    if not rejected
+        return 0
+    eprint("error: failed to push some refs to '{url}'\n")
+    if non_ff
+        for i in 0..NON_FF_HINTS.len
+            eprints(NON_FF_HINTS[i])
+    EXIT_REJECTED
+
+# `line`'s report line; None for a ref already where it was asked to be.
+fn shown_line(line: @Line) -> Option<String>
+    match @line.fate
+        UpToDate => None
+        Rejected(why) =>
+            var tail: String = string_new()
+            format_into(@&tail, " ({why.reason()})")
+            Some(line_text(line, '!', "[rejected]", tail.as_view()))
+        Pushed(update, forced) => Some(pushed_line(line, @update, forced))
+
+# The line for an update the request carried: the server's refusal, or
+# what moved.
+fn pushed_line(line: @Line, update: @RefUpdate, forced: bool) -> String
+    match @line.refusal
+        Some(why) =>
+            var tail: String = string_new()
+            format_into(@&tail, " ({why.as_view()})")
+            return line_text(line, '!', "[remote rejected]", tail.as_view())
+        None => pass
+    if update.is_delete()
+        return line_text(line, '-', "[deleted]", "")
+    if update.old().is_zero()
+        let tag: bool = line.wanted.dst.as_view().starts_with(TAGS_PREFIX)
+        return line_text(line, '*', if tag then "[new tag]" else "[new branch]", "")
+    var summary: String = string_new()
+    if forced
+        range_into(@&summary, update.old(), update.new_id(), "...", ABBREV)
+        return line_text(line, '+', summary.as_view(), " (forced update)")
+    range_into(@&summary, update.old(), update.new_id(), "..", ABBREV)
+    line_text(line, ' ', summary.as_view(), "")
+
+# ` <flag> <summary> <src> -> <dst><tail>`, or the remote ref alone for a
+# delete, the summary padded as git pads it.
+fn line_text(line: @Line, flag: u8, summary: StrView, tail: StrView) -> String
+    var out: String = string_new()
+    out.push(' ')
+    out.push(flag)
+    out.push(' ')
+    pad_into(@&out, summary, summary_width(ABBREV))
+    let dst: StrView = display_name(line.wanted.dst.as_view())
+    if line.wanted.id.is_none()
+        format_into(@&out, " {dst}{tail}\n")
+    else
+        let src: StrView = display_name(line.wanted.src.as_view())
+        format_into(@&out, " {src} -> {dst}{tail}\n")
+    out
+
+const ABBREV: i64 = 7
+
+# True when `old` is `new` or an ancestor of it; false when the store
+# cannot show it.
+fn descends<T: ObjectStore>(store: @T, old: ObjectId, new: ObjectId) -> bool
+    match store.contains(old)
+        Ok(present) =>
+            if not present
+                return false
+        Err(_) => return false
+    match merge_bases(store, old, new)
+        Ok(bases) =>
+            for i in 0..bases.len()
+                if bases[i].same(old)
+                    return true
+            false
+        Err(_) => false
+
+# True when the server took `line`'s update.
+fn accepted(line: @Line) -> bool
+    match @line.fate
+        Pushed(_, _) => line.refusal.is_none()
+        _ => false
+
+# Move each accepted ref's remote-tracking ref, as git does after a push.
+fn move_tracking(repo: @&Repo, config: @ConfigSet, remote: @Remote, lines: @Vec<Line>)
+    let who: Identity = match Identity.for_reflog(config, IdentRole.Committer)
+        Ok(value) => value
+        Err(_) => return
+    let ident: String = who.ident_line()
+    for i in 0..lines.len()
+        let line: @Line = @lines[i]
+        if not accepted(line)
+            continue
+        let tracking: String = match remote.tracking_ref(line.wanted.dst.as_view())
+            Some(found) => found
+            None => continue
+        match line.wanted.id
+            Some(id) =>
+                let entry = ReflogEntry {
+                    ident: ident.as_view(), date: who.date, message: PUSH_REFLOG
+                }
+                match repo.refs.update(tracking.as_view(), id, None, Some(entry))
+                    Ok(_) => pass
+                    Err(e) => tracking_failed("update", tracking.as_view(), e)
+            None =>
+                match repo.refs.delete(tracking.as_view(), None)
+                    Ok(_) => pass
+                    Err(e) => tracking_failed("delete", tracking.as_view(), e)
+
+fn tracking_failed(verb: StrView, tracking: StrView, e: RefError)
+    eprint("error: cannot {verb} {tracking}: {e.describe().as_view()}\n")
+
+# --set-upstream: each pushed local branch now tracks the remote ref it went to.
+fn record_upstreams(remote: @Remote, lines: @Vec<Line>)
+    for i in 0..lines.len()
+        let line: @Line = @lines[i]
+        if not accepted(line) and not is_up_to_date(line)
+            continue
+        let src: StrView = line.wanted.src.as_view()
+        let full: bool = src.starts_with(HEADS_PREFIX)
+        let branch: StrView = if full then src.skip(HEADS_PREFIX.len) else src
+        if branch.is_empty() or branch.starts_with("refs/")
+            continue
+        if not line.wanted.dst.as_view().starts_with(HEADS_PREFIX)
+            continue
+        var remote_key: String = string_new()
+        format_into(@&remote_key, "branch.{branch}.remote")
+        var merge_key: String = string_new()
+        format_into(@&merge_key, "branch.{branch}.merge")
+        let set_remote = set_local_config(remote_key.as_view(), remote.name())
+        let set_merge = set_local_config(merge_key.as_view(), line.wanted.dst.as_view())
+        if set_remote.is_err() or set_merge.is_err()
+            eprint("error: cannot set the upstream of {branch}\n")
+            continue
+        let dst_short: StrView = line.wanted.dst.as_view().skip(HEADS_PREFIX.len)
+        print("branch '{branch}' set up to track '{remote.name()}/{dst_short}'.\n")
+
+fn is_up_to_date(line: @Line) -> bool
+    match @line.fate
+        UpToDate => true
+        _ => false

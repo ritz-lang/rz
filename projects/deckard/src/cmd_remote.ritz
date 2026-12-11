@@ -1,0 +1,288 @@
+# cmd_remote: `deckard remote` and the config writes the remote commands
+# share.
+#
+#   remote [-v]                      list the remotes, with their URLs
+#   remote add <name> <url>          add a remote with git's fetch refspec
+#   remote remove|rm <name>          remove it, its tracking refs and upstreams
+#   remote get-url <name>            print its URL
+#   remote set-url <name> <url>      change its URL
+#
+# The messages and exit codes are git's. A write goes to the repository's
+# own config, through src.config_write, which edits the file in place.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprints, prints }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigError, ConfigSet }
+import lib.refs { RefRecord }
+import lib.refs.error { RefError }
+import lib.remote.remote { RemoteError, check_remote_name, default_fetch_refspec, remote_names }
+
+import src.cmd_config { config_sources_from_env }
+import src.cmd_repo { CtxError, RepoContext, load_user_config, open_context }
+import src.config_types { Action, ConfigFail, ConfigSources, Scope }
+import src.config_write { write_action }
+import src.objects { DbError, Repo, open_repo }
+
+const EXIT_NO_SUCH_REMOTE: i32 = 2
+const EXIT_EXISTS: i32 = 3
+const EXIT_FATAL: i32 = 128
+const EXIT_USAGE: i32 = 129
+const REMOTES_PREFIX: StrView = "refs/remotes/"
+
+const REMOTE_USAGE: StrView = "usage: deckard remote [-v | add | rm | get-url | set-url] ...\n"
+
+# Why a remote command failed.
+pub enum RemoteCmdError
+    Ctx(CtxError)                   # the repository could not be opened
+    Db(DbError)                     # the repository's refs could not be opened
+    Config(ConfigError)             # a config file could not be read
+    Write(ConfigFail)               # the config could not be written
+    Ref(RefError)                   # a tracking ref could not be removed
+    Remote(RemoteError)             # the name is not a remote name
+    Exists(String)                  # `add` of a remote that is configured
+    NoSuchRemote(String)            # get-url or set-url of an unknown remote
+    NoSuchRemoteToRemove(String)    # remove of an unknown remote
+    Usage
+
+impl RemoteCmdError
+    # One sentence naming the failure.
+    pub fn describe(self: RemoteCmdError) -> String
+        var out: String = string_new()
+        match self
+            Ctx(e) => out = e.describe()
+            Db(e) => out = e.describe()
+            Config(e) => out = e.describe()
+            Write(e) => out = string_from(e.render().as_view().trim_end())
+            Ref(e) => out = e.describe()
+            Remote(e) => out = e.describe()
+            Exists(name) => format_into(@&out, "remote {name.as_view()} already exists.")
+            NoSuchRemote(name) => format_into(@&out, "No such remote '{name.as_view()}'")
+            NoSuchRemoteToRemove(name) => format_into(@&out, "No such remote: '{name.as_view()}'")
+            Usage => out = string_from(REMOTE_USAGE.trim_end())
+        out
+
+    # What git writes to stderr for the failure.
+    pub fn stderr_text(self: RemoteCmdError) -> String
+        let code: i32 = self.exit_code()
+        let own_prefix: bool = self.has_own_prefix()
+        let reason: String = self.describe()
+        var out: String = string_new()
+        if own_prefix
+            format_into(@&out, "{reason.as_view()}\n")
+        else if code == EXIT_FATAL
+            format_into(@&out, "fatal: {reason.as_view()}\n")
+        else
+            format_into(@&out, "error: {reason.as_view()}\n")
+        out
+
+    # True when the text names its own kind: a config failure's lines, the
+    # usage.
+    fn has_own_prefix(self: @RemoteCmdError) -> bool
+        match *self
+            Write(_) => true
+            Usage => true
+            _ => false
+
+    # git's exit status for the failure.
+    pub fn exit_code(self: @RemoteCmdError) -> i32
+        match *self
+            Exists(_) => EXIT_EXISTS
+            NoSuchRemote(_) => EXIT_NO_SUCH_REMOTE
+            NoSuchRemoteToRemove(_) => EXIT_NO_SUCH_REMOTE
+            Usage => EXIT_USAGE
+            _ => EXIT_FATAL
+
+# `remote ...` from argv[start]: what it prints on stdout, or the failure.
+pub fn run_remote(args: Span<StrView>, start: i64) -> Result<String, RemoteCmdError>
+    if start >= args.len
+        return list_remotes(false)
+    let sub: StrView = args.get(start)
+    let rest: i64 = args.len - start - 1
+    if sub.eq("-v") or sub.eq("--verbose")
+        if rest != 0
+            return Err(RemoteCmdError.Usage)
+        return list_remotes(true)
+    if sub.eq("add") and rest == 2
+        add_remote(args.get(start + 1), args.get(start + 2))?
+        return Ok(string_new())
+    if (sub.eq("remove") or sub.eq("rm")) and rest == 1
+        remove_remote(args.get(start + 1))?
+        return Ok(string_new())
+    if sub.eq("get-url") and rest == 1
+        let url: String = remote_url(args.get(start + 1))?
+        var out: String = url
+        out.push('\n')
+        return Ok(out)
+    if sub.eq("set-url") and rest == 2
+        set_remote_url(args.get(start + 1), args.get(start + 2))?
+        return Ok(string_new())
+    Err(RemoteCmdError.Usage)
+
+# Set `name` to `value` in the repository's config, replacing its one value.
+pub fn set_local_config(name: StrView, value: StrView) -> Result<(), RemoteCmdError>
+    write_local(Action.Set(name, value))
+
+# Add a value for `name` to the repository's config.
+pub fn add_local_config(name: StrView, value: StrView) -> Result<(), RemoteCmdError>
+    write_local(Action.Add(name, value))
+
+fn write_local(action: Action) -> Result<(), RemoteCmdError>
+    let sources: ConfigSources = config_sources_from_env()
+    match write_action(action, Scope.Local, @sources)
+        Ok(_) => Ok(())
+        Err(e) => Err(RemoteCmdError.Write(e))
+
+# The config a remote is read from: global, then the repository's.
+fn user_config() -> Result<ConfigSet, RemoteCmdError>
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return Err(RemoteCmdError.Ctx(e))
+    match load_user_config(ctx.git_dir())
+        Ok(config) => Ok(config)
+        Err(e) => Err(RemoteCmdError.Config(e))
+
+# Whether `config` configures remote `name`.
+fn is_remote(config: @ConfigSet, name: StrView) -> bool
+    let names: Vec<String> = remote_names(config)
+    for i in 0..names.len()
+        if names[i].as_view().eq(name)
+            return true
+    false
+
+# `remote`: each name on its line. `remote -v`: each name with its fetch
+# and push URL.
+fn list_remotes(verbose: bool) -> Result<String, RemoteCmdError>
+    let config: ConfigSet = user_config()?
+    let names: Vec<String> = remote_names(@config)
+    var out: String = string_new()
+    for i in 0..names.len()
+        let name: StrView = names[i].as_view()
+        if not verbose
+            format_into(@&out, "{name}\n")
+            continue
+        let url: StrView = config_url(@config, name, "url").unwrap_or("")
+        let push: StrView = config_url(@config, name, "pushurl").unwrap_or(url)
+        format_into(@&out, "{name}\t{url} (fetch)\n{name}\t{push} (push)\n")
+    Ok(out)
+
+fn config_url(config: @ConfigSet, name: StrView, key: StrView) -> Option<StrView>
+    var full: String = string_new()
+    format_into(@&full, "remote.{name}.{key}")
+    config.get_string(full.as_view())
+
+# `remote add <name> <url>`: the url and git's default fetch refspec.
+fn add_remote(name: StrView, url: StrView) -> Result<(), RemoteCmdError>
+    match check_remote_name(name)
+        Ok(_) => pass
+        Err(e) => return Err(RemoteCmdError.Remote(e))
+    let config: ConfigSet = user_config()?
+    if is_remote(@config, name)
+        return Err(RemoteCmdError.Exists(string_from(name)))
+    var url_key: String = string_new()
+    format_into(@&url_key, "remote.{name}.url")
+    set_local_config(url_key.as_view(), url)?
+    var fetch_key: String = string_new()
+    format_into(@&fetch_key, "remote.{name}.fetch")
+    let refspec: String = default_fetch_refspec(name)
+    add_local_config(fetch_key.as_view(), refspec.as_view())
+
+# `remote remove <name>`: its section, its remote-tracking refs, and the
+# upstream of every branch that tracks it.
+fn remove_remote(name: StrView) -> Result<(), RemoteCmdError>
+    let config: ConfigSet = user_config()?
+    if not is_remote(@config, name)
+        return Err(RemoteCmdError.NoSuchRemoteToRemove(string_from(name)))
+    let branches: Vec<String> = config.subsections("branch")
+    for i in 0..branches.len()
+        drop_upstream(@config, branches[i].as_view(), name)?
+    var section: String = string_new()
+    format_into(@&section, "remote.{name}")
+    write_local(Action.RemoveSection(section.as_view()))?
+    remove_tracking_refs(name)
+
+# Unset `branch`'s upstream when it is on `remote`.
+fn drop_upstream(config: @ConfigSet, branch: StrView, remote: StrView) -> Result<(), RemoteCmdError>
+    var remote_key: String = string_new()
+    format_into(@&remote_key, "branch.{branch}.remote")
+    let current: StrView = match config.get_string(remote_key.as_view())
+        Some(found) => found
+        None => return Ok(())
+    if not current.eq(remote)
+        return Ok(())
+    write_local(Action.UnsetAll(remote_key.as_view()))?
+    var merge_key: String = string_new()
+    format_into(@&merge_key, "branch.{branch}.merge")
+    if config.get_string(merge_key.as_view()).is_none()
+        return Ok(())
+    write_local(Action.UnsetAll(merge_key.as_view()))
+
+# Delete every ref under refs/remotes/<name>/.
+fn remove_tracking_refs(name: StrView) -> Result<(), RemoteCmdError>
+    let repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) => return Err(RemoteCmdError.Db(e))
+    var prefix: String = string_from(REMOTES_PREFIX)
+    format_into(@&prefix, "{name}/")
+    let records: Vec<RefRecord> = match repo.refs.list()
+        Ok(found) => found
+        Err(e) => return Err(RemoteCmdError.Ref(e))
+    var doomed: Vec<String> = vec_new<String>()
+    for i in 0..records.len()
+        if records[i].name.as_view().starts_with(prefix.as_view())
+            doomed.push(records[i].name.clone())
+    var symbolic: String = prefix.clone()
+    symbolic.push_str("HEAD")
+    for i in 0..doomed.len()
+        if doomed[i].as_view().eq(symbolic.as_view())
+            continue
+        match repo.refs.delete(doomed[i].as_view(), None)
+            Ok(_) => pass
+            Err(e) => return Err(RemoteCmdError.Ref(e))
+    remove_remote_head(@repo, symbolic.as_view())
+
+# Remove refs/remotes/<name>/HEAD, which is symbolic as clone writes it, a
+# direct ref when something else wrote it, or absent.
+fn remove_remote_head(repo: @Repo, name: StrView) -> Result<(), RemoteCmdError>
+    let failure: RefError = match repo.refs.delete_symbolic(name)
+        Ok(_) => return Ok(())
+        Err(e) => e
+    match failure
+        Missing => Ok(())
+        NotARef =>
+            match repo.refs.delete(name, None)
+                Ok(_) => Ok(())
+                Err(e) => Err(RemoteCmdError.Ref(e))
+        _ => Err(RemoteCmdError.Ref(failure))
+
+# The URL remote `name` fetches from.
+fn remote_url(name: StrView) -> Result<String, RemoteCmdError>
+    let config: ConfigSet = user_config()?
+    if not is_remote(@config, name)
+        return Err(RemoteCmdError.NoSuchRemote(string_from(name)))
+    Ok(string_from(config_url(@config, name, "url").unwrap_or("")))
+
+# Point remote `name` at `url`.
+fn set_remote_url(name: StrView, url: StrView) -> Result<(), RemoteCmdError>
+    let config: ConfigSet = user_config()?
+    if not is_remote(@config, name)
+        return Err(RemoteCmdError.NoSuchRemote(string_from(name)))
+    var url_key: String = string_new()
+    format_into(@&url_key, "remote.{name}.url")
+    set_local_config(url_key.as_view(), url)
+
+# `remote ...` as the command line runs it: stdout, stderr and the status.
+pub fn run_remote_command(args: Span<StrView>, start: i64) -> i32
+    match run_remote(args, start)
+        Ok(out) =>
+            prints(out.as_view())
+            0
+        Err(e) =>
+            let code: i32 = e.exit_code()
+            eprints(e.stderr_text().as_view())
+            code

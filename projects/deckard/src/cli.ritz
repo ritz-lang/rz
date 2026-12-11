@@ -1,0 +1,672 @@
+# cli: deckard's command line. Commands live in src/cmd_*.ritz; this file
+# parses argv and is the one place that decides an exit code. The commands
+# that reach a remote over the network run through the platform's entry
+# (src/main.ritz on Linux, src/main_harland.ritz on Harland), which hands
+# `run_cli` the function that runs them.
+
+import ritzlib.fs { chdir }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprints, prints }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.deckard { version_line }
+import lib.object.id { ObjectId }
+
+import src.cmd_add { StageMode, run_add }
+import src.cmd_branch { run_branch_command }
+import src.cmd_cat_file { BatchMode, CatFileError, CatMode, run_cat_file }
+import src.cmd_checkout { SwitchTarget, restore_paths }
+import src.cmd_commit { CommitCmdError, CommitRequest }
+import src.cmd_config { ConfigRun, run_config }
+import src.cmd_diff { run_diff_command }
+import src.cmd_fsck { DanglingLines, check_here, print_report }
+import src.cmd_gc { run_gc }
+import src.cmd_hash_object { HashObjectError, run_hash_object }
+import src.cmd_hash_object { run_hash_object_stdin, run_hash_object_stdin_paths }
+import src.cmd_log { run_log_command }
+import src.cmd_merge { MergeCmdError, MergeReport, abort_merge, run_merge }
+import src.cmd_pick { run_cherry_pick_command }
+import src.cmd_rebase { run_rebase_command }
+import src.cmd_remote { run_remote_command }
+import src.cmd_show { run_show_command }
+import src.cmd_status { run_status }
+import src.cmd_tag { run_tag_command }
+import src.cmd_init { InitRequest }
+import src.cmd_rm { RmError, RmRequest }
+
+const EXIT_ABSENT: i32 = 1
+const EXIT_FATAL: i32 = 128
+const EXIT_USAGE: i32 = 129
+
+const USAGE_HEAD: StrView = "usage: deckard [-C <dir>] <command> [<args>]\n"
+const USAGE_COMMANDS: StrView = "\ncommands:\n"
+const USAGE_ADD: StrView = "  add [-N] <path>...                stage working-tree changes\n"
+const USAGE_STATUS: StrView = "  status [--short]                 show changes as git status does\n"
+const USAGE_COMMIT: StrView = "  commit [-m <msg> | -F <file>|-] [--allow-empty] [--amend]\n"
+const USAGE_HASH: StrView = "  hash-object [-w] [--stdin|--stdin-paths] [<file>...]\n"
+const USAGE_CAT: StrView = "  cat-file (-t|-s|-e|-p) <obj>      show one object\n"
+const USAGE_CAT_BATCH: StrView = "  cat-file (--batch|--batch-check) [--batch-all-objects]\n"
+const USAGE_CONFIG: StrView = "  config <options> <action> read or edit git configuration\n"
+const USAGE_GC: StrView = "  gc                                pack reachable loose objects\n"
+const USAGE_FSCK: StrView = "  fsck [--[no-]dangling]           verify objects and connectivity\n"
+const USAGE_LOG: StrView = "  log [--oneline] [--max-count=N] [<rev>] [-- <path>]\n"
+const USAGE_SHOW: StrView = "  show [--stat] [<rev>] [-- <path>]  show a commit and its diff\n"
+const USAGE_DIFF: StrView = "  diff [--cached|--stat] [<rev> [<rev>]] [-- <path>]\n"
+const USAGE_BRANCH: StrView = "  branch [<name> [<start>] | -d|-D <name>... | -m [<old>] <new>]\n"
+const USAGE_TAG: StrView = "  tag [[-a] [-m <msg>] <name> [<object>] | -d <name>... | -l]\n"
+const USAGE_CHECKOUT: StrView = "  checkout (<branch>|<commit>|-b <new> [<start>]|-- <path>...)\n"
+const USAGE_SWITCH: StrView = "  switch (<branch>|-c <new> [<start>]|--detach <commit>)\n"
+const USAGE_INIT: StrView = "  init [-q] [-b <branch>] [<dir>]  create an empty repository\n"
+const USAGE_MERGE: StrView = "  merge (<rev>|--abort)            merge a commit into HEAD\n"
+const USAGE_PICK: StrView = "  cherry-pick (<rev>|--continue|--skip|--abort)\n"
+const USAGE_REBASE: StrView = "  rebase (<upstream>|--continue|--skip|--abort)\n"
+const USAGE_RM: StrView = "  rm [-r] [--cached] [-f] [-q] <path>...  remove from the index\n"
+const USAGE_REMOTE: StrView = "  remote [-v | add | rm | get-url | set-url]  list or edit remotes\n"
+const USAGE_CLONE: StrView = "  clone <url> [<dir>]               copy a remote repository\n"
+const USAGE_FETCH: StrView = "  fetch [<remote>] [<refspec>...]   download refs and objects\n"
+const USAGE_PULL: StrView = "  pull [--rebase] [<remote> [<refspec>...]]  fetch, then integrate\n"
+const USAGE_PUSH: StrView = "  push [-f] [-u] [<remote> [<refspec>...]]   update a remote's refs\n"
+
+fn usage() -> i32
+    eprints(USAGE_HEAD)
+    eprints(USAGE_COMMANDS)
+    eprints(USAGE_ADD)
+    eprints(USAGE_STATUS)
+    eprints(USAGE_COMMIT)
+    eprints(USAGE_HASH)
+    eprints(USAGE_CAT)
+    eprints(USAGE_CAT_BATCH)
+    eprints(USAGE_CONFIG)
+    eprints(USAGE_GC)
+    eprints(USAGE_FSCK)
+    eprints(USAGE_LOG)
+    eprints(USAGE_SHOW)
+    eprints(USAGE_DIFF)
+    eprints(USAGE_BRANCH)
+    eprints(USAGE_TAG)
+    eprints(USAGE_CHECKOUT)
+    eprints(USAGE_SWITCH)
+    eprints(USAGE_MERGE)
+    eprints(USAGE_PICK)
+    eprints(USAGE_REBASE)
+    eprints(USAGE_INIT)
+    eprints(USAGE_RM)
+    eprints(USAGE_REMOTE)
+    eprints(USAGE_CLONE)
+    eprints(USAGE_FETCH)
+    eprints(USAGE_PULL)
+    eprints(USAGE_PUSH)
+    EXIT_USAGE
+
+fn help() -> i32
+    prints(USAGE_HEAD)
+    prints(USAGE_COMMANDS)
+    prints(USAGE_ADD)
+    prints(USAGE_STATUS)
+    prints(USAGE_COMMIT)
+    prints(USAGE_HASH)
+    prints(USAGE_CAT)
+    prints(USAGE_CAT_BATCH)
+    prints(USAGE_CONFIG)
+    prints(USAGE_GC)
+    prints(USAGE_FSCK)
+    prints(USAGE_LOG)
+    prints(USAGE_SHOW)
+    prints(USAGE_DIFF)
+    prints(USAGE_BRANCH)
+    prints(USAGE_TAG)
+    prints(USAGE_CHECKOUT)
+    prints(USAGE_SWITCH)
+    prints(USAGE_MERGE)
+    prints(USAGE_PICK)
+    prints(USAGE_REBASE)
+    prints(USAGE_INIT)
+    prints(USAGE_RM)
+    prints(USAGE_REMOTE)
+    prints(USAGE_CLONE)
+    prints(USAGE_FETCH)
+    prints(USAGE_PULL)
+    prints(USAGE_PUSH)
+    0
+
+fn fatal_text(message: String) -> i32
+    let view: StrView = message.as_view()
+    eprint("fatal: {view}\n")
+    EXIT_FATAL
+
+fn fatal_name(name: StrView) -> i32
+    eprint("fatal: Not a valid object name {name}\n")
+    EXIT_FATAL
+
+fn print_id(hex: String)
+    let view: StrView = hex.as_view()
+    print("{view}\n")
+
+# What `hash-object`'s argv asked for; None from the parser is a usage error.
+struct HashRequest
+    write: bool
+    from_stdin: bool
+    stdin_paths: bool
+    literally: bool
+    paths: Vec<StrView>
+
+fn parse_hash_request(args: Span<StrView>, start: i64) -> Option<HashRequest>
+    var write: bool = false
+    var from_stdin: bool = false
+    var stdin_paths: bool = false
+    var literally: bool = false
+    var paths: Vec<StrView> = vec_new<StrView>()
+    var options_done: bool = false
+    var at: i64 = start
+    while at < args.len
+        let arg: StrView = args.get(at)
+        if options_done
+            paths.push(arg)
+        else if arg.eq("-w")
+            write = true
+        else if arg.eq("--stdin")
+            from_stdin = true
+        else if arg.eq("--stdin-paths")
+            stdin_paths = true
+        else if arg.eq("--literally")
+            literally = true
+        else if arg.starts_with("--path=")
+            pass                    # no filters, so the hint changes nothing
+        else if arg.eq("--")
+            options_done = true
+        else if arg.starts_with("-")
+            return None
+        else
+            paths.push(arg)
+        at += 1
+
+    if from_stdin and stdin_paths
+        return None
+    if stdin_paths and paths.len() > 0
+        return None
+    if not from_stdin and not stdin_paths and paths.len() == 0
+        return None
+    Some(HashRequest {
+        write: write,
+        from_stdin: from_stdin,
+        stdin_paths: stdin_paths,
+        literally: literally,
+        paths: paths
+    })
+
+fn run_hash_object_command(args: Span<StrView>, start: i64) -> i32
+    let request: HashRequest = match parse_hash_request(args, start)
+        Some(value) => value
+        None => return usage()
+
+    if request.literally
+        let refusal: HashObjectError = HashObjectError.Literal
+        return fatal_text(refusal.describe())
+    if request.from_stdin
+        match run_hash_object_stdin(request.write)
+            Ok(hex) => print_id(hex)
+            Err(e) => return fatal_text(e.describe())
+    if request.stdin_paths
+        match run_hash_object_stdin_paths(request.write)
+            Ok(_) => return 0
+            Err(e) => return fatal_text(e.describe())
+
+    for i in 0..request.paths.len()
+        match run_hash_object(request.write, request.paths.get(i))
+            Ok(hex) => print_id(hex)
+            Err(e) => return fatal_text(e.describe())
+    0
+
+# Map a cat-file failure to git's message and exit code.
+fn report_cat_error(e: CatFileError) -> i32
+    match e
+        InvalidName(text) => fatal_name(text)
+        NotFound(text) => fatal_name(text)
+        Repo(err) => fatal_text(err.describe())
+        Odb(err) => fatal_text(err.describe())
+        Stream(err) => fatal_text(err.describe())
+
+# What `cat-file`'s argv asked for; None from the parser is a usage error.
+struct CatRequest
+    mode: Option<CatMode>
+    batch: Option<BatchMode>
+    all_objects: bool
+    name: Option<StrView>
+
+fn parse_cat_request(args: Span<StrView>, start: i64) -> Option<CatRequest>
+    var mode: Option<CatMode> = None
+    var batch: bool = false
+    var batch_check: bool = false
+    var all_objects: bool = false
+    var name: Option<StrView> = None
+    var options_done: bool = false
+    var at: i64 = start
+    while at < args.len
+        let arg: StrView = args.get(at)
+        if options_done
+            match name
+                Some(_) => return None
+                None => name = Some(arg)
+        else if arg.eq("-t")
+            mode = Some(CatMode.Type)
+        else if arg.eq("-s")
+            mode = Some(CatMode.Size)
+        else if arg.eq("-e")
+            mode = Some(CatMode.Exists)
+        else if arg.eq("-p")
+            mode = Some(CatMode.Pretty)
+        else if arg.eq("--batch")
+            batch = true
+        else if arg.eq("--batch-check")
+            batch_check = true
+        else if arg.eq("--batch-all-objects")
+            all_objects = true
+        else if arg.eq("--")
+            options_done = true
+        else if arg.starts_with("-")
+            return None
+        else
+            match name
+                Some(_) => return None
+                None => name = Some(arg)
+        at += 1
+
+    let streaming: bool = batch or batch_check
+    if batch and batch_check
+        return None
+    if streaming and mode.is_some()
+        return None
+    if streaming and name.is_some()
+        return None
+    if not streaming and all_objects
+        return None
+    if streaming
+        let kind: BatchMode = if batch then BatchMode.Contents else BatchMode.Check
+        return Some(CatRequest {
+            mode: None,
+            batch: Some(kind),
+            all_objects: all_objects,
+            name: None
+        })
+    if mode.is_none()
+        return None
+    Some(CatRequest {
+        mode: mode,
+        batch: None,
+        all_objects: false,
+        name: name
+    })
+
+# The exit code one `cat-file` failure gets. `-e` answers a missing object
+# with EXIT_ABSENT rather than a fatal line.
+fn cat_one_failed(chosen: CatMode, e: CatFileError) -> i32
+    match e
+        NotFound(text) =>
+            if chosen == CatMode.Exists
+                EXIT_ABSENT
+            else
+                fatal_name(text)
+        InvalidName(text) => fatal_name(text)
+        Repo(err) => fatal_text(err.describe())
+        Odb(err) => fatal_text(err.describe())
+        Stream(err) => fatal_text(err.describe())
+
+# Run the one-object forms and map their failures to git's codes.
+fn run_cat_one(chosen: CatMode, object_name: StrView) -> i32
+    match run_cat_file(chosen, object_name)
+        Ok(out) =>
+            prints(out.as_view())
+            0
+        Err(e) => cat_one_failed(chosen, e)
+
+# Run a batch form, over stdin or over every object in the store.
+fn run_cat_batch(kind: BatchMode, all_objects: bool) -> i32
+    if all_objects
+        match kind.run_all()
+            Ok(_) => return 0
+            Err(e) => return report_cat_error(e)
+    match kind.run_stdin()
+        Ok(_) => 0
+        Err(e) => report_cat_error(e)
+
+fn run_cat_file_command(args: Span<StrView>, start: i64) -> i32
+    let request: CatRequest = match parse_cat_request(args, start)
+        Some(value) => value
+        None => return usage()
+
+    match request.batch
+        Some(kind) =>
+            run_cat_batch(kind, request.all_objects)
+        None =>
+            let chosen: CatMode = match request.mode
+                Some(value) => value
+                None => return usage()
+            let object_name: StrView = match request.name
+                Some(value) => value
+                None => return usage()
+            run_cat_one(chosen, object_name)
+
+fn run_config_command(args: Span<StrView>, start: i64) -> i32
+    let run: ConfigRun = run_config(args.from(start))
+    eprints(run.error())
+    prints(run.output())
+    run.status()
+
+# `gc` reports what it packed and names every loose object it left alone.
+fn run_gc_command() -> i32
+    match run_gc()
+        Ok(report) =>
+            let packed: i64 = report.packed_objects()
+            if packed > 0
+                eprint("packed {packed} objects\n")
+            let unreachable: [ObjectId] = report.unreachable()
+            for i in 0..unreachable.len
+                let hex: String = unreachable.get(i).to_hex()
+                let text: StrView = hex.as_view()
+                eprint("unreachable {text}\n")
+            0
+        Err(e) => fatal_text(e.describe())
+
+# `fsck [--dangling|--no-dangling]`: dangling objects are shown by default,
+# as git shows them.
+fn run_fsck_command(args: Span<StrView>, start: i64) -> i32
+    var dangling: DanglingLines = DanglingLines.Show
+    for at in start..args.len
+        let arg: StrView = args.get(at)
+        if arg.eq("--no-dangling")
+            dangling = DanglingLines.Hide
+        else if arg.eq("--dangling")
+            dangling = DanglingLines.Show
+        else
+            return usage()
+    match check_here()
+        Ok(report) => print_report(@report, dangling)
+        Err(e) => fatal_text(e.describe())
+
+# `add [-N|--intent-to-add] <path>...`.
+fn run_add_command(args: Span<StrView>, start: i64) -> i32
+    var mode: StageMode = StageMode.Content
+    var paths: Vec<StrView> = vec_new<StrView>()
+    var options_done: bool = false
+    var at: i64 = start
+    while at < args.len
+        let arg: StrView = args.get(at)
+        if options_done
+            paths.push(arg)
+        else if arg.eq("--")
+            options_done = true
+        else if arg.eq("-N") or arg.eq("--intent-to-add")
+            mode = StageMode.IntentToAdd
+        else if arg.starts_with("-")
+            return usage()
+        else
+            paths.push(arg)
+        at += 1
+    match run_add(span_from_vec<StrView>(@paths), mode)
+        Ok(_) => 0
+        Err(e) => fatal_text(e.describe())
+
+# `status [--short]`.
+fn run_status_command(args: Span<StrView>, start: i64) -> i32
+    var short: bool = false
+    var at: i64 = start
+    while at < args.len
+        let arg: StrView = args.get(at)
+        if arg.eq("--short") or arg.eq("-s") or arg.eq("--porcelain")
+            short = true
+        else
+            return usage()
+        at += 1
+    match run_status(short)
+        Ok(text) =>
+            prints(text.as_view())
+            0
+        Err(e) => fatal_text(e.describe())
+
+# `commit [-m <msg>... | -F <file>|-] [--allow-empty] [--amend]`; with no
+# message the editor writes one.
+fn run_commit_command(args: Span<StrView>, start: i64) -> i32
+    let request: CommitRequest = match CommitRequest.parse(args.from(start))
+        Some(value) => value
+        None => return usage()
+    match request.run()
+        Ok(out) =>
+            prints(out.line())
+            0
+        Err(e) =>
+            match e
+                CommitCmdError.NothingToCommit =>
+                    prints("nothing to commit, working tree clean\n")
+                    EXIT_ABSENT
+                CommitCmdError.EmptyMessage =>
+                    eprint("Aborting commit due to empty commit message.\n")
+                    EXIT_ABSENT
+                CommitCmdError.Editor(failure) =>
+                    eprints(failure.describe().as_view())
+                    eprint("Please supply the message using either -m or -F option.\n")
+                    EXIT_ABSENT
+                other => fatal_text(other.describe())
+
+# `init [-q] [-b <branch> | --initial-branch=<branch>] [<directory>]`.
+fn run_init_command(args: Span<StrView>, start: i64) -> i32
+    let request: InitRequest = match InitRequest.parse(args.from(start))
+        Some(value) => value
+        None => return usage()
+    match request.run()
+        Ok(done) =>
+            if not request.quiet
+                prints(done.line().as_view())
+            0
+        Err(e) => fatal_text(e.describe())
+
+# `rm [-r] [--cached] [-f] [-q] [--] <path>...`. A refusal is git's
+# `error:` lines and exit 1; anything else is fatal.
+fn run_rm_command(args: Span<StrView>, start: i64) -> i32
+    let request: RmRequest = match RmRequest.parse(args.from(start))
+        Some(value) => value
+        None => return usage()
+    match request.run()
+        Ok(lines) =>
+            prints(lines.as_view())
+            0
+        Err(e) =>
+            match e
+                RmError.Refused(refusal) =>
+                    eprints(refusal.describe().as_view())
+                    EXIT_ABSENT
+                other => fatal_text(other.describe())
+
+# Move to `target`, printing git's line for the move on stderr.
+fn run_switch_target(target: SwitchTarget) -> i32
+    match target.run()
+        Ok(line) =>
+            eprints(line.as_view())
+            0
+        Err(e) => fatal_text(e.describe())
+
+# `checkout -b <new> [<start>]` / `switch -c <new> [<start>]`, from `at`.
+fn new_branch_target(args: Span<StrView>, at: i64) -> Option<SwitchTarget>
+    if at + 1 >= args.len or at + 3 < args.len
+        return None
+    var start: Option<StrView> = None
+    if at + 2 < args.len
+        start = Some(args.get(at + 2))
+    Some(SwitchTarget.NewBranch(args.get(at + 1), start))
+
+# `--detach <commit>`, from `at`.
+fn detach_target(args: Span<StrView>, at: i64) -> Option<SwitchTarget>
+    if at + 2 != args.len
+        return None
+    Some(SwitchTarget.Detach(args.get(at + 1)))
+
+fn run_checkout_command(args: Span<StrView>, start: i64) -> i32
+    if start >= args.len
+        return usage()
+    let first: StrView = args.get(start)
+    if first.eq("--")
+        if start + 1 >= args.len
+            return usage()
+        var paths: Vec<StrView> = vec_new<StrView>()
+        for i in (start + 1)..args.len
+            paths.push(args.get(i))
+        return match restore_paths(span_from_vec<StrView>(@paths))
+            Ok(count) =>
+                let noun: StrView = if count == 1 then "path" else "paths"
+                eprint("Updated {count} {noun} from the index\n")
+                0
+            Err(e) => fatal_text(e.describe())
+    let target: Option<SwitchTarget> = if first.eq("-b")
+        new_branch_target(args, start)
+    else if first.eq("--detach")
+        detach_target(args, start)
+    else if first.starts_with("-") or start + 1 != args.len
+        None
+    else
+        Some(SwitchTarget.BranchOrCommit(first))
+    match target
+        Some(value) => run_switch_target(value)
+        None => usage()
+
+fn run_switch_command(args: Span<StrView>, start: i64) -> i32
+    if start >= args.len
+        return usage()
+    let first: StrView = args.get(start)
+    let target: Option<SwitchTarget> = if first.eq("-c") or first.eq("--create")
+        new_branch_target(args, start)
+    else if first.eq("--detach")
+        detach_target(args, start)
+    else if first.starts_with("-") or start + 1 != args.len
+        None
+    else
+        Some(SwitchTarget.Branch(first))
+    match target
+        Some(value) => run_switch_target(value)
+        None => usage()
+
+# `merge [--no-edit] <rev>` or `merge --abort`. A merge that stops on
+# conflicts prints git's report and exits 1, as does a revision that names
+# no commit; anything else that fails is fatal.
+fn run_merge_command(args: Span<StrView>, start: i64) -> i32
+    var rev: Option<StrView> = None
+    var abort: bool = false
+    for i in start..args.len
+        let arg: StrView = args.get(i)
+        if arg.eq("--no-edit")
+            continue
+        if arg.eq("--abort")
+            abort = true
+            continue
+        if rev.is_some() or arg.starts_with("-")
+            return usage()
+        rev = Some(arg)
+    if abort
+        if rev.is_some()
+            return usage()
+        return match abort_merge()
+            Ok(_) => 0
+            Err(e) => fatal_text(e.describe())
+    let chosen: StrView = match rev
+        Some(value) => value
+        None => return usage()
+    match run_merge(chosen)
+        Ok(report) =>
+            prints(report.text.as_view())
+            if report.clean then 0 else EXIT_ABSENT
+        Err(e) =>
+            match e
+                MergeCmdError.NotMergeable(name) =>
+                    eprint("merge: {name.as_view()} - not something we can merge\n")
+                    EXIT_ABSENT
+                other => fatal_text(other.describe())
+
+# The commands that talk to a remote over the network.
+pub enum NetCommand
+    Clone
+    Fetch
+    Pull
+    Push
+
+# Run `args`, a whole argv, and give the exit status. `remotes` runs a
+# network command over the platform's connections.
+pub fn run_cli(args: Span<StrView>, remotes: fn(NetCommand, Span<StrView>, i64) -> i32) -> i32
+    var at: i64 = 1
+    while at < args.len
+        let arg: StrView = args.get(at)
+        if arg.eq("-C")
+            if at + 1 >= args.len
+                return usage()
+            let dir: StrView = args.get(at + 1)
+            match chdir(dir)
+                Ok(_) => pass
+                Err(e) =>
+                    let text: StrView = e.message()
+                    eprint("fatal: cannot change to `{dir}`: {text}\n")
+                    return EXIT_FATAL
+            at += 2
+        else
+            break
+
+    if at >= args.len
+        return usage()
+    let command: StrView = args.get(at)
+    if command.eq("--version") or command.eq("-V")
+        let line = version_line()
+        let view: StrView = line.as_view()
+        print("{view}\n")
+        return 0
+    if command.eq("--help") or command.eq("-h") or command.eq("help")
+        return help()
+    if command.eq("add")
+        return run_add_command(args, at + 1)
+    if command.eq("status")
+        return run_status_command(args, at + 1)
+    if command.eq("commit")
+        return run_commit_command(args, at + 1)
+    if command.eq("hash-object")
+        return run_hash_object_command(args, at + 1)
+    if command.eq("cat-file")
+        return run_cat_file_command(args, at + 1)
+    if command.eq("config")
+        return run_config_command(args, at + 1)
+    if command.eq("gc")
+        return run_gc_command()
+    if command.eq("fsck")
+        return run_fsck_command(args, at + 1)
+    if command.eq("log")
+        return run_log_command(args, at + 1)
+    if command.eq("show")
+        return run_show_command(args, at + 1)
+    if command.eq("diff")
+        return run_diff_command(args, at + 1)
+    if command.eq("branch")
+        return run_branch_command(args, at + 1)
+    if command.eq("tag")
+        return run_tag_command(args, at + 1)
+    if command.eq("checkout")
+        return run_checkout_command(args, at + 1)
+    if command.eq("switch")
+        return run_switch_command(args, at + 1)
+    if command.eq("init")
+        return run_init_command(args, at + 1)
+    if command.eq("rm")
+        return run_rm_command(args, at + 1)
+    if command.eq("merge")
+        return run_merge_command(args, at + 1)
+    if command.eq("cherry-pick")
+        return run_cherry_pick_command(args, at + 1)
+    if command.eq("rebase")
+        return run_rebase_command(args, at + 1)
+    if command.eq("remote")
+        return run_remote_command(args, at + 1)
+    if command.eq("clone")
+        return remotes(NetCommand.Clone, args, at + 1)
+    if command.eq("fetch")
+        return remotes(NetCommand.Fetch, args, at + 1)
+    if command.eq("pull")
+        return remotes(NetCommand.Pull, args, at + 1)
+    if command.eq("push")
+        return remotes(NetCommand.Push, args, at + 1)
+    usage()

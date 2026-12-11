@@ -1,0 +1,190 @@
+# remote/remote: a configured remote and a branch's upstream, as git's
+# config describes them.
+#
+#   [remote "origin"]
+#       url = https://example.com/repo.git
+#       fetch = +refs/heads/*:refs/remotes/origin/*
+#   [branch "main"]
+#       remote = origin
+#       merge = refs/heads/main
+#
+# The config may belong to whoever wrote the repository, so a remote's name
+# must make a valid ref under refs/remotes/ and each refspec must parse
+# before anything uses them.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.url { Url }
+
+import lib.config { ConfigSet, ConfigValue }
+import lib.refs.name { check_ref_name }
+import lib.remote.refspec { Refspec, RefspecError, parse_refspec }
+
+const GIT_SUFFIX: StrView = ".git"
+const AT: u8 = 64
+const SCHEME_SEPARATOR: StrView = "://"
+
+# Why a remote cannot be used.
+pub enum RemoteError
+    BadName(String)                     # the name makes no valid refs/remotes/<name>/ ref
+    NoUrl(String)                       # the remote has no `url`
+    BadRefspec(String, RefspecError)    # a `fetch` line, and why it does not parse
+
+impl RemoteError
+    # One sentence naming the failure, as git words it where it has words.
+    pub fn describe(self: RemoteError) -> String
+        var out: String = string_new()
+        match self
+            BadName(name) => format_into(@&out, "'{name.as_view()}' is not a valid remote name")
+            NoUrl(name) => format_into(@&out, "remote '{name.as_view()}' has no url configured")
+            BadRefspec(text, e) =>
+                format_into(@&out, "invalid refspec '{text.as_view()}': {e.describe().as_view()}")
+        out
+
+# One remote: its name, where it is, and what a fetch from it stores.
+pub struct Remote
+    name: String
+    url: String
+    fetch: Vec<Refspec>
+
+impl Remote
+    # The remote's name.
+    pub fn name(self: @Remote) -> StrView
+        self.name.as_view()
+
+    # The URL its fetches and pushes go to.
+    pub fn url(self: @Remote) -> StrView
+        self.url.as_view()
+
+    # Its `fetch` refspecs, in config order.
+    pub fn fetch_specs(self: @Remote) -> @Vec<Refspec>
+        @self.fetch
+
+    # The local ref a fetch stores the remote's `name` in, by the first
+    # refspec that maps it; None when none does.
+    pub fn tracking_ref(self: @Remote, name: StrView) -> Option<String>
+        for i in 0..self.fetch.len()
+            match self.fetch[i].map(name)
+                Some(found) => return Some(found)
+                None => pass
+        None
+
+# A branch's upstream: the remote it pulls from and the ref there it merges.
+pub struct Upstream
+    remote: String
+    merge: String                       # a ref name on the remote, `refs/heads/main`
+
+impl Upstream
+    # The remote's name; `.` for a local upstream.
+    pub fn remote(self: @Upstream) -> StrView
+        self.remote.as_view()
+
+    # The ref on the remote the branch merges.
+    pub fn merge(self: @Upstream) -> StrView
+        self.merge.as_view()
+
+# The fetch refspec `git remote add` and `git clone` write for `name`.
+pub fn default_fetch_refspec(name: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "+refs/heads/*:refs/remotes/{name}/*")
+    out
+
+# Ok when `name` can name a remote: `refs/remotes/<name>/x` is a valid ref,
+# as git's valid_remote_name requires.
+pub fn check_remote_name(name: StrView) -> Result<(), RemoteError>
+    var probe: String = string_new()
+    format_into(@&probe, "refs/remotes/{name}/x")
+    if name.is_empty()
+        return Err(RemoteError.BadName(string_from(name)))
+    match check_ref_name(probe.as_view())
+        Ok(_) => Ok(())
+        Err(_) => Err(RemoteError.BadName(string_from(name)))
+
+# The remote a command names by its URL alone, as `git fetch <url>` does:
+# no refspecs, so only the command line's refs are fetched.
+pub fn url_remote(url: StrView) -> Remote
+    Remote { name: string_from(url), url: string_from(url), fetch: vec_new<Refspec>() }
+
+# True when `text` names a remote by URL rather than by config name.
+pub fn is_url(text: StrView) -> bool
+    text.contains(SCHEME_SEPARATOR)
+
+# Every remote `config` names a key for, in the order git lists them.
+pub fn remote_names(config: @ConfigSet) -> Vec<String>
+    config.subsections("remote")
+
+# The remote `name`, or None when the config has no `[remote "<name>"]`.
+# Err when the name is not a remote name, when it has keys but no url, or
+# when a `fetch` line does not parse.
+pub fn read_remote(config: @ConfigSet, name: StrView) -> Result<Option<Remote>, RemoteError>
+    check_remote_name(name)?
+    let names: Vec<String> = remote_names(config)
+    if not holds(@names, name)
+        return Ok(None)
+    let url: StrView = match config.get_string(key(name, "url").as_view())
+        Some(found) => found
+        None => return Err(RemoteError.NoUrl(string_from(name)))
+    var specs: Vec<Refspec> = vec_new<Refspec>()
+    let lines: Vec<ConfigValue> = config.get_all(key(name, "fetch").as_view())
+    for i in 0..lines.len()
+        let text: StrView = lines[i].as_view()
+        match parse_refspec(text)
+            Ok(spec) => specs.push(spec)
+            Err(e) => return Err(RemoteError.BadRefspec(string_from(text), e))
+    Ok(Some(Remote { name: string_from(name), url: string_from(url), fetch: specs }))
+
+# The upstream of branch `branch` (its short name): `branch.<b>.remote` and
+# `branch.<b>.merge`, or None unless both are set.
+pub fn branch_upstream(config: @ConfigSet, branch: StrView) -> Option<Upstream>
+    var remote_key: String = string_new()
+    format_into(@&remote_key, "branch.{branch}.remote")
+    var merge_key: String = string_new()
+    format_into(@&merge_key, "branch.{branch}.merge")
+    let remote: StrView = config.get_string(remote_key.as_view())?
+    let merge: StrView = config.get_string(merge_key.as_view())?
+    if remote.is_empty() or merge.is_empty()
+        return None
+    Some(Upstream { remote: string_from(remote), merge: string_from(merge) })
+
+# `url` without its userinfo, as git shows a URL it reports: a password in
+# the URL never reaches a message. Text that is not a URL with an
+# authority comes back as it is.
+pub fn display_url(url: StrView) -> String
+    let parsed: Url = match Url.parse(url)
+        Ok(found) => found
+        Err(_) => return string_from(url)
+    let info: StrView = match parsed.userinfo()
+        Some(found) => found
+        None => return string_from(url)
+    let start: i64 = url.find(SCHEME_SEPARATOR) + SCHEME_SEPARATOR.len
+    let rest: StrView = url.skip(start)
+    if not rest.starts_with(info) or rest.len <= info.len or rest.get(info.len) != AT
+        return string_from(url)
+    var out: String = string_from(url.take(start))
+    out.push_str(rest.skip(info.len + 1))
+    out
+
+# The URL as `FETCH_HEAD` and fetch's `From` line name it: displayed, with
+# trailing slashes and then a `.git` suffix removed.
+pub fn fetch_head_url(url: StrView) -> String
+    let shown: String = display_url(url)
+    var text: StrView = shown.as_view()
+    while text.ends_with("/")
+        text = text.take(text.len - 1)
+    if text.ends_with(GIT_SUFFIX)
+        text = text.take(text.len - GIT_SUFFIX.len)
+    string_from(text)
+
+fn key(remote: StrView, name: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "remote.{remote}.{name}")
+    out
+
+fn holds(names: @Vec<String>, name: StrView) -> bool
+    for i in 0..names.len()
+        if names[i].as_view().eq(name)
+            return true
+    false

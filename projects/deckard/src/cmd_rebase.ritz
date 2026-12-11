@@ -62,6 +62,8 @@ import src.ident { IdentRole, Identity }
 import src.objects { Repo }
 
 const HEAD_NAME: StrView = "HEAD"
+# What a rebase's reflog messages open with when `rebase` runs it.
+const REBASE_ACTION: StrView = "rebase"
 const STATE_DIR: StrView = "rebase-merge"
 const HEAD_NAME_FILE: StrView = "rebase-merge/head-name"
 const ONTO_FILE: StrView = "rebase-merge/onto"
@@ -228,7 +230,7 @@ fn stop_on(ctx: @RepoContext, pick: @PickCommit, report: StrView) -> Result<Endi
 
 # Move the branch the rebase started on to HEAD and attach HEAD to it; a
 # rebase of a detached HEAD leaves it detached. Then remove the state.
-fn finish(ctx: @RepoContext, repo: @&Repo) -> Result<Ending, PickError>
+fn finish(ctx: @RepoContext, repo: @&Repo, action: StrView) -> Result<Ending, PickError>
     let name_text: String = read_text(ctx, HEAD_NAME_FILE)?
     let head_name: StrView = name_text.as_view().trim()
     if head_name.eq(DETACHED_NAME)
@@ -242,22 +244,23 @@ fn finish(ctx: @RepoContext, repo: @&Repo) -> Result<Ending, PickError>
     let who: Identity = merged(identity(ctx, IdentRole.Committer))?
     let ident: String = who.ident_line()
     var message: String = string_new()
-    format_into(@&message, "rebase (finish): {head_name} onto {onto_hex.as_view()}")
+    format_into(@&message, "{action} (finish): {head_name} onto {onto_hex.as_view()}")
     let entry: ReflogEntry = reflog_entry(@ident, @who, message.as_view())
     match repo.refs.update(head_name, tip.commit, Some(orig), Some(entry))
         Ok(_) => pass
         Err(e) => return Err(PickError.Ref(e))
     write_head(repo, HeadValue.Symbolic(string_from(head_name)))?
     var returning: String = string_new()
-    format_into(@&returning, "rebase (finish): returning to {head_name}")
+    format_into(@&returning, "{action} (finish): returning to {head_name}")
     log_head(ctx, repo, tip.commit, tip.commit, returning.as_view())?
     remove_rebase_dir(ctx)?
     eprint("Successfully rebased and updated {head_name}.\n")
     Ok(Ending.Done)
 
 # Replay each commit the todo list still names, moving it to the done list
-# as it starts, until the list is empty or a pick stops.
-fn run_todo(ctx: @RepoContext) -> Result<Ending, PickError>
+# as it starts, until the list is empty or a pick stops. `action` opens each
+# reflog message: `rebase`, or the command that runs the rebase.
+fn run_todo(ctx: @RepoContext, action: StrView) -> Result<Ending, PickError>
     let end_text: String = read_text(ctx, END_FILE)?
     let end: StrView = end_text.as_view().trim()
     loop
@@ -265,7 +268,7 @@ fn run_todo(ctx: @RepoContext) -> Result<Ending, PickError>
         let todo_text: String = read_text(ctx, TODO_FILE)?
         let todo: Vec<StrView> = lines_of(todo_text.as_view())
         if todo.len() == 0
-            return finish(ctx, @&repo)
+            return finish(ctx, @&repo, action)
         var done: String = read_text(ctx, DONE_FILE)?
         done.push_str(todo[0])
         done.push_str("\n")
@@ -286,7 +289,7 @@ fn run_todo(ctx: @RepoContext) -> Result<Ending, PickError>
         match replay(ctx, @&repo, tip.commit, @pick)?
             Replay.Committed(commit) =>
                 var message: String = string_new()
-                format_into(@&message, "rebase (pick): {pick.subject()}")
+                format_into(@&message, "{action} (pick): {pick.subject()}")
                 advance_head(ctx, @&repo, @tip, commit, message.as_view())?
             Replay.Empty => pass
             Replay.Stopped(report) => return stop_on(ctx, @pick, report.as_view())
@@ -315,8 +318,9 @@ fn write_start_state(ctx: @RepoContext, tip: @Tip, onto: ObjectId, todo: StrView
 
 # Rebase HEAD onto `upstream`. Prints git's lines: that the branch is up to
 # date, each `Rebasing (n/m)` step and the closing line, or a stopped
-# pick's report and instructions.
-pub fn run_rebase(upstream: StrView) -> Result<Ending, PickError>
+# pick's report and instructions. `action` opens the reflog messages of
+# this run: `rebase`, or `pull --rebase` when a pull runs it.
+pub fn run_rebase(upstream: StrView, action: StrView) -> Result<Ending, PickError>
     let ctx: RepoContext = open_pick_context()?
     var repo: Repo = open_pick_repo()?
     if rebase_running(@ctx)
@@ -348,9 +352,9 @@ pub fn run_rebase(upstream: StrView) -> Result<Ending, PickError>
     write_start_state(@ctx, @tip, onto, todo.as_view(), picks.len())?
 
     var message: String = string_new()
-    format_into(@&message, "rebase (start): checkout {upstream}")
+    format_into(@&message, "{action} (start): checkout {upstream}")
     detach_head(@ctx, @&repo, tip.commit, onto, message.as_view())?
-    run_todo(@ctx)
+    run_todo(@ctx, action)
 
 # Commit the resolution of the stopped pick, with its author and message,
 # and go on with the rest of the list.
@@ -370,7 +374,7 @@ pub fn continue_rebase() -> Result<Ending, PickError>
                 prints(summary_line(@&repo, @tip, commit, pick.subject()).as_view())
             None => pass
         clear_stop(@ctx)?
-    run_todo(@ctx)
+    run_todo(@ctx, REBASE_ACTION)
 
 # Drop the stopped pick, putting the worktree and index back to HEAD, and
 # go on with the rest of the list.
@@ -384,7 +388,7 @@ pub fn skip_rebase() -> Result<Ending, PickError>
         Ok(_) => pass
         Err(e) => return Err(PickError.Move(e))
     clear_stop(@ctx)?
-    run_todo(@ctx)
+    run_todo(@ctx, REBASE_ACTION)
 
 # Return to where the rebase started: the worktree and index to the
 # original commit, HEAD to the branch, and the rebase's state removed.
@@ -412,6 +416,13 @@ pub fn abort_rebase() -> Result<Ending, PickError>
     clear_stop(@ctx)?
     remove_rebase_dir(@ctx)?
     Ok(Ending.Done)
+
+# The exit status of a rebase step that `ended` so, its failure reported
+# as git reports it.
+pub fn rebase_exit(ended: Result<Ending, PickError>) -> i32
+    match ended
+        Ok(ending) => ending.exit_code()
+        Err(e) => rebase_failed(e)
 
 # A failed rebase, reported as git reports it; the exit status.
 fn rebase_failed(e: PickError) -> i32
@@ -444,7 +455,5 @@ pub fn run_rebase_command(args: Span<StrView>, start: i64) -> i32
     else if arg.starts_with("-")
         return usage_error(REBASE_USAGE)
     else
-        run_rebase(arg)
-    match ended
-        Ok(ending) => ending.exit_code()
-        Err(e) => rebase_failed(e)
+        run_rebase(arg, REBASE_ACTION)
+    rebase_exit(ended)

@@ -168,6 +168,26 @@ PROGRAMS = {
 """,
         21,
     ),
+    # A reference from the first arm, then a block arm that leaves: the
+    # arm that leaves says nothing of the match's type, wherever it is.
+    "reference_then_leaving_block_arm": (
+        HOST
+        + """fn pick(h: @Host, ok: bool) -> Option<@Host>
+    if not ok
+        return None
+    Some(h)
+
+pub fn main() -> i32
+    let base: Host = host_of(22)
+    let chosen: @Host = match pick(@base, true)
+        Some(found) => found
+        None =>
+            let code: i32 = 2
+            return code
+    chosen.n as i32 + 1
+""",
+        23,
+    ),
     # The Err arm reached: the match leaves main with its code.
     "err_leaves": (
         HOST
