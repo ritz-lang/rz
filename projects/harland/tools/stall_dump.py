@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Dump a hung Harland guest's interrupt and scheduler state.
+
+A boot test calls this when its guest stalls, while QEMU is still up, so a
+rare hang names its cause from one occurrence. It reads the kernel's globals
+out of guest memory through the QEMU monitor (HMP ``x``) at the addresses the
+kernel ELF's symbol table gives, and prints two readings ``--gap`` seconds
+apart:
+
+* interrupts: each CPU's IRQ count (``irq_cpu_counts``), every vector that
+  has fired (``irq_vector_counts``) with its change between the readings,
+  and each CPU's ``info lapic``. A count that climbs on a CPU spinning with
+  IF=0 is an interrupt storm.
+* scheduling: every live process slot (pid, state, block, home, on, name),
+  and per CPU ``proc_cur_by_cpu``, ``mbox_draining``, ``pc_kick_pending``
+  and ``sched_move_slot``. A runnable slot that nothing runs is a lost wake.
+
+The image has no type information, so PROC_LAYOUT pins where proc/table.ritz's
+Proc fields are; test/test_proc_layout.ritz fails when the struct moves.
+
+Usage: stall_dump.py KERNEL_ELF MONITOR_SOCKET [--cpus N] [--gap SECONDS]
+Exit 0 after a dump, 1 when the monitor or the symbols could not be read.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+
+# proc/table.ritz's Proc: byte offsets of the fields read here, and the
+# stride between slots. Checked by test/test_proc_layout.ritz.
+PROC_LAYOUT = {
+    "pid": 0,
+    "word": 8,
+    "block": 20,
+    "home": 64,
+    "on": 68,
+    "name": 76,
+    "name_len": 108,
+    "stride": 688,
+}
+PROC_NAME_MAX = 32
+
+# proc/table.ritz's PROC_* states and BLOCK_* reasons.
+STATES = {0: "free", 1: "running", 2: "blocked", 3: "zombie"}
+BLOCKS = {0: "none", 1: "child", 2: "tty", 3: "irq", 4: "wait", 5: "pipe", 6: "pty", 7: "job"}
+
+# The kernel globals read, by their unmangled name.
+SYMBOLS = (
+    "procs",
+    "proc_cur_by_cpu",
+    "irq_cpu_counts",
+    "irq_vector_counts",
+    "mbox_draining",
+    "pc_kick_pending",
+    "sched_move_slot",
+)
+
+PROMPT = b"(qemu) "
+MANGLE = re.compile(r"__[0-9a-f]{8}$")
+# The `info lapic` lines that say what interrupts a CPU takes: its timer, and
+# what is in service, requested and its priority.
+LAPIC_KEEP = re.compile(r"^(LVTT|Timer|ISR|IRR|APR)\b")
+X_LINE = re.compile(r"^([0-9a-f]+):((?:\s+0x[0-9a-f]+)+)\s*$")
+
+
+@dataclass(frozen=True)
+class Symbol:
+    addr: int
+    size: int
+
+
+def parse_symbols(nm_text: str) -> dict[str, Symbol]:
+    """The SYMBOLS in `nm -S` output, keyed by name without the Ritz hash."""
+    found: dict[str, Symbol] = {}
+    for line in nm_text.splitlines():
+        parts = line.split()
+        if len(parts) != 4:
+            continue
+        addr, size, _kind, name = parts
+        base = MANGLE.sub("", name)
+        if base in SYMBOLS:
+            found[base] = Symbol(int(addr, 16), int(size, 16))
+    return found
+
+
+def parse_x(text: str) -> bytes:
+    """The bytes an HMP `x /Nxg` answer shows, in address order."""
+    out = bytearray()
+    for line in text.replace("\r", "").splitlines():
+        m = X_LINE.match(line.strip())
+        if m:
+            for word in m.group(2).split():
+                out += int(word, 16).to_bytes(8, "little")
+    return bytes(out)
+
+
+def ints(buf: bytes, width: int, count: int, signed: bool = False) -> list[int]:
+    return [
+        int.from_bytes(buf[i * width:(i + 1) * width], "little", signed=signed)
+        for i in range(min(count, len(buf) // width))
+    ]
+
+
+@dataclass(frozen=True)
+class Slot:
+    index: int
+    pid: int
+    state: int
+    generation: int
+    block: int
+    home: int
+    on: int
+    name: str
+
+
+def decode_procs(buf: bytes) -> list[Slot]:
+    """Every slot in `buf` (the procs array) whose state is not free."""
+    lay = PROC_LAYOUT
+    slots = []
+    for i in range(len(buf) // lay["stride"]):
+        p = buf[i * lay["stride"]:(i + 1) * lay["stride"]]
+        word = int.from_bytes(p[lay["word"]:lay["word"] + 8], "little")
+        state = word & 0xFFFFFFFF
+        if state == 0:
+            continue
+        name_len = min(p[lay["name_len"]], PROC_NAME_MAX)
+        name = p[lay["name"]:lay["name"] + name_len].decode(errors="replace")
+        slots.append(Slot(
+            index=i,
+            pid=int.from_bytes(p[lay["pid"]:lay["pid"] + 8], "little"),
+            state=state,
+            generation=word >> 32,
+            block=p[lay["block"]],
+            home=int.from_bytes(p[lay["home"]:lay["home"] + 4], "little", signed=True),
+            on=int.from_bytes(p[lay["on"]:lay["on"] + 4], "little"),
+            name=name,
+        ))
+    return slots
+
+
+def format_slots(slots: list[Slot]) -> list[str]:
+    lines = []
+    for s in slots:
+        block = BLOCKS.get(s.block, str(s.block)) if s.state == 2 else "-"
+        lines.append(
+            f"slot {s.index:3} pid {s.pid:4} {STATES.get(s.state, str(s.state)):8} "
+            f"block {block:5} home {s.home:2} on {s.on:2} gen {s.generation} {s.name}"
+        )
+    return lines
+
+
+def format_per_cpu(cpus: int, cur: list[int], draining: list[int], kick: list[int],
+                   move: list[int]) -> list[str]:
+    """One line per CPU. proc_cur_by_cpu and sched_move_slot hold slot + 1."""
+    lines = []
+    for c in range(cpus):
+        lines.append(
+            f"cpu {c}: cur slot {cur[c] - 1:3} draining {draining[c]} kick_pending {kick[c]} "
+            f"move slot {move[c] - 1:3}"
+        )
+    return lines
+
+
+def format_irqs(cpus: int, first: tuple[list[int], list[int]],
+                second: tuple[list[int], list[int]], gap: float) -> list[str]:
+    """IRQ counts per CPU and per fired vector, with the change over `gap` s."""
+    (cpu_a, vec_a), (cpu_b, vec_b) = first, second
+    lines = [
+        f"cpu {c}: irqs {cpu_b[c]} (+{cpu_b[c] - cpu_a[c]} in {gap:g}s)" for c in range(cpus)
+    ]
+    for v, count in enumerate(vec_b):
+        if count:
+            lines.append(f"vector {v:3}: {count} (+{count - vec_a[v]})")
+    return lines
+
+
+class Monitor:
+    """An HMP session on a QEMU monitor socket."""
+
+    def __init__(self, path: str, timeout: float = 10.0):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(timeout)
+        self.sock.connect(path)
+        self._until_prompt()
+
+    def _until_prompt(self) -> str:
+        out = b""
+        while not out.endswith(PROMPT):
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                break
+            out += chunk
+        return out.decode(errors="replace")
+
+    def run(self, cmd: str) -> str:
+        self.sock.sendall((cmd + "\n").encode())
+        return self._until_prompt()
+
+    def read(self, sym: Symbol, size: int | None = None) -> bytes:
+        n = size if size is not None else sym.size
+        words = max(1, (n + 7) // 8)
+        return parse_x(self.run(f"x /{words}xg {sym.addr:#x}"))[:n]
+
+
+def nm_text(elf: str) -> str:
+    nm = shutil.which("nm") or shutil.which("llvm-nm")
+    if nm is None:
+        raise RuntimeError("no nm or llvm-nm on PATH")
+    return subprocess.run([nm, "-S", elf], check=True, capture_output=True, text=True).stdout
+
+
+def irq_reading(mon: Monitor, syms: dict[str, Symbol], cpus: int) -> tuple[list[int], list[int]]:
+    return (ints(mon.read(syms["irq_cpu_counts"]), 8, cpus),
+            ints(mon.read(syms["irq_vector_counts"]), 8, 256))
+
+
+def lapic_state(answer: str) -> list[str]:
+    """The timer and interrupt-state lines of an HMP `info lapic` answer."""
+    return [
+        " ".join(line.split())
+        for line in answer.replace("\r", "").splitlines()
+        if LAPIC_KEEP.match(line)
+    ]
+
+
+def lapic_lines(mon: Monitor, cpus: int) -> list[str]:
+    lines = []
+    for c in range(cpus):
+        mon.run(f"cpu {c}")
+        lines.append(f"cpu {c}:")
+        lines += ["  " + line for line in lapic_state(mon.run("info lapic"))]
+    mon.run("cpu 0")
+    return lines
+
+
+def dump(elf: str, sock: str, cpus: int, gap: float) -> int:
+    syms = parse_symbols(nm_text(elf))
+    missing = [s for s in SYMBOLS if s not in syms]
+    if missing:
+        print(f"stall dump: no symbol for {', '.join(missing)} in {elf}")
+        return 1
+    mon = Monitor(sock)
+    first = irq_reading(mon, syms, cpus)
+    lapic_first = lapic_lines(mon, cpus)
+    time.sleep(gap)
+    second = irq_reading(mon, syms, cpus)
+    lapic_second = lapic_lines(mon, cpus)
+    out = ["interrupts (H1):"]
+    out += ["  " + line for line in format_irqs(cpus, first, second, gap)]
+    out += ["  info lapic, first reading:"] + ["    " + line for line in lapic_first]
+    out += [f"  info lapic, {gap:g}s later:"] + ["    " + line for line in lapic_second]
+    out.append("scheduling (H3):")
+    out += ["  " + line for line in format_slots(decode_procs(mon.read(syms["procs"])))]
+    per_cpu = format_per_cpu(
+        cpus,
+        ints(mon.read(syms["proc_cur_by_cpu"]), 4, cpus, signed=True),
+        ints(mon.read(syms["mbox_draining"]), 1, cpus),
+        ints(mon.read(syms["pc_kick_pending"]), 4, cpus),
+        ints(mon.read(syms["sched_move_slot"]), 4, cpus, signed=True),
+    )
+    out += ["  " + line for line in per_cpu]
+    print("\n".join(out))
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("elf")
+    ap.add_argument("socket")
+    ap.add_argument("--cpus", type=int, default=4)
+    ap.add_argument("--gap", type=float, default=3.0)
+    args = ap.parse_args(argv)
+    try:
+        return dump(args.elf, args.socket, args.cpus, args.gap)
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as e:
+        print(f"stall dump: {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

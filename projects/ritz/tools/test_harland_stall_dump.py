@@ -1,0 +1,168 @@
+"""projects/harland/tools/stall_dump.py: what a hung boot prints.
+
+A rare TCG hang (AGAST #6296) did not recur in ~200 boots, so the boot
+watcher reads the kernel's interrupt and scheduler state while the guest is
+still up. These tests pin the decoding against synthetic `nm` and HMP output,
+that the Proc offsets the tool reads are the ones test/test_proc_layout.ritz
+checks against the real struct, and that the tier1 watcher runs it on a stall.
+
+Run with:
+    python3 -m pytest projects/ritz/tools/test_harland_stall_dump.py -q
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[3]
+HARLAND = REPO / "projects" / "harland"
+TOOL = HARLAND / "tools" / "stall_dump.py"
+
+pytestmark = pytest.mark.unit
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("stall_dump", TOOL)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["stall_dump"] = mod     # dataclasses look their module up
+    spec.loader.exec_module(mod)
+    return mod
+
+
+sd = _load()
+
+
+def _slot(pid: int, state: int, gen: int, block: int, home: int, on: int, name: bytes) -> bytes:
+    lay = sd.PROC_LAYOUT
+    p = bytearray(lay["stride"])
+    p[lay["pid"]:lay["pid"] + 8] = pid.to_bytes(8, "little")
+    p[lay["word"]:lay["word"] + 8] = ((gen << 32) | state).to_bytes(8, "little")
+    p[lay["block"]] = block
+    p[lay["home"]:lay["home"] + 4] = home.to_bytes(4, "little", signed=True)
+    p[lay["on"]:lay["on"] + 4] = on.to_bytes(4, "little")
+    p[lay["name"]:lay["name"] + len(name)] = name
+    p[lay["name_len"]] = len(name)
+    return bytes(p)
+
+
+def test_the_dump_decodes_what_the_monitor_answers():
+    """Symbols, HMP `x` bytes, process slots, per-CPU lines, IRQ climbs and `info lapic`."""
+    # symbols are found under their mangled names
+    nm = (
+        "ffffffff8066b710 0000000000015800 B procs__52b33cea\n"
+        "ffffffff80542418 0000000000000200 B irq_cpu_counts__a5d006f2\n"
+        "ffffffff80100000 0000000000000010 T procs_helper__11111111\n"
+        "                 U undefined_thing\n"
+    )
+    syms = sd.parse_symbols(nm)
+    assert syms == {
+        "procs": sd.Symbol(0xFFFFFFFF8066B710, 0x15800),
+        "irq_cpu_counts": sd.Symbol(0xFFFFFFFF80542418, 0x200),
+    }
+
+    # hmp x output becomes little endian bytes
+    text = (
+        "x /3xg 0xffffffff80542418\r\n"
+        "ffffffff80542418: 0x0000000000000102 0x0000000000000003\r\n"
+        "ffffffff80542428: 0xffffffffffffffff\r\n"
+        "(qemu) "
+    )
+    buf = sd.parse_x(text)
+    assert sd.ints(buf, 8, 3) == [0x102, 3, 2**64 - 1]
+    assert sd.ints(buf, 4, 2) == [0x102, 0]
+    assert sd.ints(buf[16:], 4, 1, signed=True) == [-1]
+
+
+def _slot(pid: int, state: int, gen: int, block: int, home: int, on: int, name: bytes) -> bytes:
+    lay = sd.PROC_LAYOUT
+    p = bytearray(lay["stride"])
+    p[lay["pid"]:lay["pid"] + 8] = pid.to_bytes(8, "little")
+    p[lay["word"]:lay["word"] + 8] = ((gen << 32) | state).to_bytes(8, "little")
+    p[lay["block"]] = block
+    p[lay["home"]:lay["home"] + 4] = home.to_bytes(4, "little", signed=True)
+    p[lay["on"]:lay["on"] + 4] = on.to_bytes(4, "little")
+    p[lay["name"]:lay["name"] + len(name)] = name
+    p[lay["name_len"]] = len(name)
+    return bytes(p)
+
+    # live slots decode and free ones are skipped
+    buf = (
+        _slot(1, 2, 5, 3, 0, 0, b"init")
+        + _slot(0, 0, 9, 0, 0, 0, b"")
+        + _slot(7, 1, 1, 0, 3, 0, b"netd")
+    )
+    slots = sd.decode_procs(buf)
+    assert slots == [
+        sd.Slot(index=0, pid=1, state=2, generation=5, block=3, home=0, on=0, name="init"),
+        sd.Slot(index=2, pid=7, state=1, generation=1, block=0, home=3, on=0, name="netd"),
+    ]
+    lines = sd.format_slots(slots)
+    assert "pid    1 blocked  block irq" in lines[0]
+    assert "pid    7 running  block -     home  3 on  0" in lines[1]
+
+    # per cpu lines show slots not slot plus one
+    lines = sd.format_per_cpu(2, [1, 0], [0, 1], [1, 0], [0, 4])
+    assert lines == [
+        "cpu 0: cur slot   0 draining 0 kick_pending 1 move slot  -1",
+        "cpu 1: cur slot  -1 draining 1 kick_pending 0 move slot   3",
+    ]
+
+    # irq lines show the climb between readings
+    vec_a = [0] * 256
+    vec_b = [0] * 256
+    vec_a[32], vec_b[32] = 10, 10
+    vec_a[0x41], vec_b[0x41] = 100, 90100
+    lines = sd.format_irqs(2, ([5, 100], vec_a), ([5, 90100], vec_b), 3.0)
+    assert lines == [
+        "cpu 0: irqs 5 (+0 in 3s)",
+        "cpu 1: irqs 90100 (+90000 in 3s)",
+        "vector  32: 10 (+0)",
+        "vector  65: 90100 (+90000)",
+    ]
+
+    # info lapic keeps the timer and interrupt state
+    answer = (
+        "info lapic\r\n"
+        "dumping local APIC state for CPU 3\r\n"
+        "\r\n"
+        "LVT0\t 0x00010000 active-hi edge  masked     Fixed  (vec 0)\r\n"
+        "LVTT\t 0x00020020 active-hi edge     periodic     Fixed  (vec 32)\r\n"
+        "Timer\t DCR=0x3 (divide by 16) initial_count = 626356 current_count = 624895\r\n"
+        "ISR\t 32\r\n"
+        "IRR\t (none)\r\n"
+        "APR 0x00 TPR 0x00 DFR 0x0f LDR 0x00 PPR 0x20\r\n"
+        "(qemu) "
+    )
+    assert sd.lapic_state(answer) == [
+        "LVTT 0x00020020 active-hi edge periodic Fixed (vec 32)",
+        "Timer DCR=0x3 (divide by 16) initial_count = 626356 current_count = 624895",
+        "ISR 32",
+        "IRR (none)",
+        "APR 0x00 TPR 0x00 DFR 0x0f LDR 0x00 PPR 0x20",
+    ]
+
+
+def test_the_dump_reads_the_checked_layout_and_runs_on_a_stall():
+    """PROC_LAYOUT is what test_proc_layout.ritz checks; the tier1 watcher runs the dump."""
+    # proc layout is the one the ritz layout test checks
+    text = (HARLAND / "test" / "test_proc_layout.ritz").read_text()
+    pinned = {
+        m.group(2): int(m.group(1))
+        for m in re.finditer(r'== (\d+), "([a-z_]+)"', text)
+    }
+    stride = int(re.search(r'== (\d+), "the stride between slots"', text).group(1))
+    expected = {k: v for k, v in sd.PROC_LAYOUT.items() if k != "stride"}
+    assert {k: pinned[k] for k in expected} == expected
+    assert stride == sd.PROC_LAYOUT["stride"]
+
+    # the tier1 watcher dumps kernel state on a stall
+    script = (HARLAND / "tools" / "test_tier1_boot.sh").read_text()
+    m = re.search(r'if \[ "\$stalled" = 1 \]; then\n(.*?)\n        fi', script, re.S)
+    assert m, "the no-verdict branch checks for a stall"
+    assert 'tools/stall_dump.py" --cpus "$SMP_NCPUS"' in m.group(1)
+    assert '"$KERNEL_ELF" "$SOCK_DIR/$name-mon.sock"' in m.group(1)

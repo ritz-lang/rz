@@ -149,16 +149,18 @@ def test_timer_is_calibrated_against_the_tsc_not_a_second_pit_gate():
     assert "lapic_timer_calibrate()" in start and "lapic_timer_initial(" in start
     # the rate is logged, and the tick is periodic on vector 32
     assert "[timer] LAPIC timer " in APIC.read_text()
-    resume = _body(apic, "lapic_timer_resume")
-    assert "LAPIC_TIMER_VECTOR | LAPIC_TIMER_PERIODIC" in resume
+    program = _body(apic, "lapic_timer_program")
+    assert "LAPIC_TIMER_VECTOR | LAPIC_TIMER_PERIODIC" in program
     assert re.search(r"LAPIC_TIMER_PERIODIC: u32 = 0x20000\b", apic)
-    # The NVMe watchdog no longer owns vector 32 (AGAST #4220): it is a
-    # one-shot on its own vector before the tick runs, and rides the tick
-    # (counting periods) once it does. Stopping a one-shot gives the tick back.
+    # The driver watchdog does not own vector 32 (AGAST #4220): its one-shot
+    # is on its own vector. When it rides the tick instead, and how it hands
+    # the timer back, is harland's test/test_lapic_timer.ritz; here, only
+    # that apic.ritz programs what each CPU's CpuTimer asks for.
     assert re.search(r"LAPIC_WATCHDOG_VECTOR: u32 = 96\b", apic)
-    arm = _body(apic, "lapic_watchdog_arm")
-    assert "lapic_tick_initial != 0" in arm and "lapic_watchdog_ticks_left" in arm
-    assert "lapic_timer_resume()" in _body(apic, "lapic_watchdog_stop")
+    assert "LAPIC_WATCHDOG_VECTOR" in program
+    assert ".watchdog_arm(ticks)" in _body(apic, "lapic_watchdog_arm")
+    assert ".watchdog_stop()" in _body(apic, "lapic_watchdog_stop")
+    assert ".tick_start(initial)" in start
 
 
 def test_one_lapic_write_signature():

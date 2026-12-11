@@ -55,8 +55,10 @@
 #
 # A boot fails as a hang when its serial log stops growing for BOOT_STALL
 # seconds, not after a fixed time: on a host at load ~100 a TCG boot ran 10x
-# slower and overran a fixed 60 s, though it was still making progress
-# (AGAST #4078). A hung boot prints the vCPUs' state from the QEMU monitor.
+# slower and overran a fixed 60 s, though it was still making progress.
+# A hung boot prints the vCPUs' state from the QEMU monitor,
+# then tools/stall_dump.py's reading of the kernel's IRQ counts, each CPU's
+# LAPIC and the process slots and per-CPU scheduler state.
 #
 # Each ESP is a QEMU vvfat directory, so the only tools needed are
 # qemu-system-x86_64, OVMF, grub-mkstandalone (x86_64-efi) and python3.
@@ -290,6 +292,13 @@ boot() {
         echo "----- $name boot: no verdict; vCPU state from the QEMU monitor -----"
         monitor "$SOCK_DIR/$name-mon.sock" "info registers -a" 2>&1 \
             | grep -aE '^CPU#|IP=' | paste -d' ' - - | sed 's/^/      /'
+        # A hang: the kernel's interrupt counts and scheduler state, read
+        # twice from guest memory, so one occurrence names its cause.
+        if [ "$stalled" = 1 ]; then
+            echo "----- $name boot: kernel state at the stall (tools/stall_dump.py) -----"
+            python3 "$HARLAND_DIR/tools/stall_dump.py" --cpus "$SMP_NCPUS" \
+                "$KERNEL_ELF" "$SOCK_DIR/$name-mon.sock" 2>&1 | sed 's/^/      /'
+        fi
     fi
     kill "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null

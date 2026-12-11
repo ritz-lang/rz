@@ -145,6 +145,10 @@ var mbox_moves_in: [64]u64
 # message kind and sender, and the clear line its count.
 var mbox_full_episode: [64]u32
 var mbox_full_waits: [64]u64
+# A NET_PUBLISH a reply wait took, kept for this CPU's next drain (the owner
+# alone). One per CPU is enough: its sender (net.ritz) keeps at most one in
+# flight across the machine.
+var mbox_kept_publish: [64]Option<MboxMsg>
 
 # A message of `kind` from this CPU, arguments zero.
 pub fn mbox_msg(kind: u32) -> MboxMsg
@@ -179,6 +183,7 @@ pub fn mbox_init()
         mbox_moves_in[cpu] = 0
         mbox_full_episode[cpu] = 0
         mbox_full_waits[cpu] = 0
+        mbox_kept_publish[cpu] = None
         var i: u64 = 0
         while i < MBOX_SLOTS
             (*slot_of(cpu, i)).seq = i
@@ -268,12 +273,12 @@ pub fn mbox_take(cpu: i32) -> Option<MboxMsg>
     mbox_head[cpu] = head + 1
     Some(msg)
 
-# Work for CPU `cpu`'s safe point: a published message at the head, or a
-# kick not drained since.
+# Work for CPU `cpu`'s safe point: a published message at the head, a kick
+# not drained since, or a NET_PUBLISH a reply wait kept.
 pub fn mbox_has_work(cpu: i32) -> bool
     if not valid_cpu(cpu)
         return false
-    if atomic_load(@pc_kick_pending[cpu]) != 0
+    if atomic_load(@pc_kick_pending[cpu]) != 0 or mbox_kept_publish[cpu].is_some()
         return true
     atomic_load(@(*slot_of(cpu, mbox_head[cpu])).seq) == mbox_head[cpu] + 1
 
@@ -328,11 +333,17 @@ fn count_move()
     mbox_moves_in[me] = mbox_moves_in[me] + 1
 
 # A message a reply wait took that is not its reply: a FORWARD or RETURN is
-# the move it is (a process forwarded to this CPU while it waited), anything
-# else a stray.
+# the move it is (a process forwarded to this CPU while it waited); a
+# NET_PUBLISH is kept for the next drain, as the wait runs inside kernel code
+# that is no safe point to serve it, and dropping it would leave its
+# sender's gate shut; anything else is a stray.
 pub fn mbox_set_aside(msg: MboxMsg)
     if msg.kind == MBOX_FORWARD or msg.kind == MBOX_RETURN
         count_move()
+    else if msg.kind == MBOX_NET_PUBLISH
+        let me: i32 = cpu_index()
+        if valid_cpu(me)
+            mbox_kept_publish[me] = Some(msg)
     else
         mbox_drop_stray(msg)
 
@@ -405,16 +416,21 @@ fn mbox_handle(msg: MboxMsg)
         # drain came after its waiter gave up.
         mbox_drop_stray(msg)
 
-# Drain this CPU's mailbox at a safe point: clear the pending kick, then
-# take and handle every message. The kick is cleared first, so one that
-# lands after the last take stays pending for the next safe point. A drain
-# reached from inside a handler returns at once.
+# Drain this CPU's mailbox at a safe point: clear the pending kick, serve a
+# kept NET_PUBLISH, then take and handle every message. The kick is cleared
+# first, so one that lands after the last take stays pending for the next
+# safe point. A drain reached from inside a handler returns at once.
 pub fn mbox_drain()
     let me: i32 = cpu_index()
     if not valid_cpu(me) or mbox_draining[me]
         return
     mbox_draining[me] = true
     atomic_store(@pc_kick_pending[me], 0)
+    let kept: Option<MboxMsg> = mbox_kept_publish[me]
+    mbox_kept_publish[me] = None
+    match kept
+        Some(msg) => mbox_handle(msg)
+        None => pass
     while true
         match mbox_take(me)
             Some(msg) => mbox_handle(msg)

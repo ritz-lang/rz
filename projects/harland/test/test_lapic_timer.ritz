@@ -1,0 +1,187 @@
+# One CPU's LAPIC tick and watchdog (kernel/src/arch/x86_64/lapic_timer.ritz):
+# the timer programming each change asks for, applied to a fake timer.
+
+import arch.x86_64.lapic_timer { TimerOp, Watchdog, CpuTimer }
+
+const TICK: u32 = 1000                      # bus/16 counts per tick period
+
+# How the fake timer was last programmed.
+enum Mode
+    Masked
+    Periodic
+    OneShot
+
+struct FakeTimer
+    mode: Mode
+    count: u32                              # the initial count last written
+    current: u32
+    writes: i32
+
+impl FakeTimer
+    # Program `op`, as apic.ritz does the real timer.
+    fn apply(self: @&FakeTimer, op: TimerOp)
+        match op
+            Keep => pass
+            Periodic(initial) =>
+                self.mode = Mode.Periodic
+                self.count = initial
+                self.current = initial
+                self.writes = self.writes + 1
+            OneShot(ticks) =>
+                self.mode = Mode.OneShot
+                self.count = ticks
+                self.current = ticks
+                self.writes = self.writes + 1
+            Mask =>
+                self.mode = Mode.Masked
+                self.count = 0
+                self.current = 0
+                self.writes = self.writes + 1
+
+fn fake() -> FakeTimer
+    FakeTimer { mode: Mode.Masked, count: 0, current: 0, writes: 0 }
+
+fn idle_cpu() -> CpuTimer
+    CpuTimer { tick_initial: 0, watchdog: Watchdog.Off }
+
+fn is_periodic(hw: @FakeTimer, initial: u32) -> bool
+    match hw.mode
+        Periodic => hw.count == initial
+        Masked | OneShot => false
+
+fn is_one_shot(hw: @FakeTimer, ticks: u32) -> bool
+    match hw.mode
+        OneShot => hw.count == ticks
+        Masked | Periodic => false
+
+fn is_masked(hw: @FakeTimer) -> bool
+    match hw.mode
+        Masked => true
+        Periodic | OneShot => false
+
+# The kernel keeps one CpuTimer per CPU in a zeroed global array.
+var g_zeroed: [2]CpuTimer
+
+[[test]]
+fn test_a_zeroed_cpu_timer_has_no_tick_and_no_watchdog() -> i32
+    assert g_zeroed[1].tick_initial == 0, "no tick"
+    assert not g_zeroed[1].watchdog_expired(0), "nothing armed"
+    match g_zeroed[1].watchdog
+        Off => pass
+        Riding | OneShot =>
+            assert false, "zero is Off"
+    0
+
+# The defect behind the per-CPU state: a CPU whose own tick runs (an AP's
+# included) rides it, and its tick survives the arm and the stop.
+[[test]]
+fn test_a_watchdog_rides_a_running_tick_and_leaves_it_running() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.tick_start(TICK))
+    assert is_periodic(@hw, TICK), "the tick runs"
+    let writes: i32 = hw.writes
+    hw.apply(cpu.watchdog_arm(2500))
+    assert hw.writes == writes, "riding the tick reprograms nothing"
+    for i in 0..2
+        cpu.watchdog_tick()
+        assert not cpu.watchdog_expired(hw.current), "2500 counts are 3 periods"
+    cpu.watchdog_tick()
+    assert cpu.watchdog_expired(hw.current), "expired after the third tick"
+    hw.apply(cpu.watchdog_stop())
+    assert is_periodic(@hw, TICK), "the tick still runs after the stop"
+    assert not cpu.watchdog_expired(hw.current), "disarmed"
+    0
+
+[[test]]
+fn test_a_short_watchdog_rides_one_whole_tick() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.tick_start(TICK))
+    hw.apply(cpu.watchdog_arm(1))
+    assert not cpu.watchdog_expired(hw.current), "not before a tick"
+    cpu.watchdog_tick()
+    assert cpu.watchdog_expired(hw.current), "one tick"
+    0
+
+# With no tick the watchdog is a one-shot, and stopping it masks the timer.
+[[test]]
+fn test_a_watchdog_without_a_tick_is_a_one_shot() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.watchdog_arm(5000))
+    assert is_one_shot(@hw, 5000), "one-shot of 5000"
+    assert not cpu.watchdog_expired(hw.current), "still counting"
+    cpu.watchdog_tick()
+    assert not cpu.watchdog_expired(hw.current), "a tick does not count against a one-shot"
+    hw.current = 0
+    assert cpu.watchdog_expired(hw.current), "fired"
+    hw.apply(cpu.watchdog_stop())
+    assert is_masked(@hw), "masked again"
+    0
+
+# A tick started under a one-shot does not take the timer from it: the
+# one-shot still expires, and its stop hands the timer to the tick.
+[[test]]
+fn test_a_tick_started_under_a_one_shot_waits_for_its_stop() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.watchdog_arm(5000))
+    hw.apply(cpu.tick_start(TICK))
+    assert is_one_shot(@hw, 5000), "the one-shot keeps the timer"
+    hw.apply(cpu.watchdog_stop())
+    assert is_periodic(@hw, TICK), "the tick runs after the stop"
+    0
+
+# Re-arming once the tick runs gives the timer back to the tick and rides it.
+[[test]]
+fn test_a_rearm_after_the_tick_starts_rides_it() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.watchdog_arm(5000))
+    hw.apply(cpu.tick_start(TICK))
+    hw.apply(cpu.watchdog_arm(1000))
+    assert is_periodic(@hw, TICK), "the tick has the timer"
+    cpu.watchdog_tick()
+    assert cpu.watchdog_expired(hw.current), "one period"
+    0
+
+# A tick stopped under a watchdog riding it hands the ticks left to a
+# one-shot, so the watchdog still expires.
+[[test]]
+fn test_a_tick_stopped_under_a_riding_watchdog_leaves_a_one_shot() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.tick_start(TICK))
+    hw.apply(cpu.watchdog_arm(3000))
+    cpu.watchdog_tick()
+    hw.apply(cpu.tick_stop())
+    assert is_one_shot(@hw, 2 * TICK), "two periods left"
+    hw.current = 0
+    assert cpu.watchdog_expired(hw.current), "the one-shot fired"
+    hw.apply(cpu.watchdog_stop())
+    assert is_masked(@hw), "no tick to hand back to"
+    0
+
+[[test]]
+fn test_a_tick_stopped_with_no_watchdog_is_masked() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.tick_start(TICK))
+    hw.apply(cpu.tick_stop())
+    assert is_masked(@hw), "masked"
+    assert cpu.tick_initial == 0, "no tick"
+    0
+
+# A tick stopped under a one-shot leaves the timer to it.
+[[test]]
+fn test_a_tick_stopped_under_a_one_shot_leaves_it_armed() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.watchdog_arm(5000))
+    hw.apply(cpu.tick_start(TICK))
+    hw.apply(cpu.tick_stop())
+    assert is_one_shot(@hw, 5000), "still armed"
+    hw.apply(cpu.watchdog_stop())
+    assert is_masked(@hw), "masked: the tick is gone"
+    0

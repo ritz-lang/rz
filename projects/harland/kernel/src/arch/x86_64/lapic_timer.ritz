@@ -1,0 +1,102 @@
+# Harland - one CPU's LAPIC timer: its periodic scheduler tick and the
+# watchdog that bounds a sleep waiting on a device interrupt
+#
+# Every CPU has its own LAPIC timer, so every CPU has its own CpuTimer, and
+# only that CPU reads or writes it. The watchdog (drivers/irq_wait.ritz)
+# rides the tick when this CPU's tick runs: it counts tick periods down and
+# never reprograms the timer, so preemption goes on. With no tick it owns
+# the timer as a one-shot, and the tick is put back when it stops. A tick
+# started or stopped under an armed watchdog keeps the watchdog's interval.
+#
+# Nothing here touches hardware: each change returns the TimerOp to program,
+# arch/x86_64/apic.ritz programs it, and test/test_lapic_timer.ritz checks
+# the ops.
+
+const U32_MAX: u64 = 0xFFFFFFFF
+
+# What to program into the LAPIC timer. Counts are in bus clock / 16.
+pub enum TimerOp
+    Keep                        # leave the timer as it is
+    Periodic(u32)               # periodic on the tick's vector, reloading this count
+    OneShot(u32)                # one-shot on the watchdog's vector, firing after this count
+    Mask                        # masked and not counting
+
+# What the watchdog is doing on one CPU.
+pub enum Watchdog
+    Off
+    Riding(u32)                 # this many more of the CPU's ticks to wait
+    OneShot                     # owns the timer, armed one-shot
+
+# One CPU's timer. All zero is a CPU with no tick and no watchdog.
+pub struct CpuTimer
+    tick_initial: u32           # the periodic tick's count; 0 while it has none
+    watchdog: Watchdog
+
+fn clamp_u32(n: u64) -> u32
+    if n > U32_MAX then U32_MAX as u32 else n as u32
+
+impl CpuTimer
+    # Start the periodic tick with count `initial`. A one-shot watchdog keeps
+    # the timer until it stops, and then hands it to the tick. Keep for a
+    # zero count.
+    pub fn tick_start(self: @&CpuTimer, initial: u32) -> TimerOp
+        if initial == 0
+            return TimerOp.Keep
+        self.tick_initial = initial
+        match self.watchdog
+            OneShot => TimerOp.Keep
+            Off | Riding => TimerOp.Periodic(initial)
+
+    # Stop the periodic tick. A watchdog riding it becomes a one-shot for the
+    # ticks it had left, so it still expires; a one-shot is left alone.
+    pub fn tick_stop(self: @&CpuTimer) -> TimerOp
+        let initial: u32 = self.tick_initial
+        if initial == 0
+            return TimerOp.Keep
+        self.tick_initial = 0
+        match self.watchdog
+            Riding(left) =>
+                self.watchdog = Watchdog.OneShot
+                TimerOp.OneShot(clamp_u32((left as u64) * (initial as u64)))
+            OneShot => TimerOp.Keep
+            Off => TimerOp.Mask
+
+    # Arm the watchdog for `ticks`: the whole tick periods covering them
+    # (at least one) when the tick runs, else a one-shot.
+    pub fn watchdog_arm(self: @&CpuTimer, ticks: u32) -> TimerOp
+        let initial: u32 = self.tick_initial
+        if initial == 0
+            self.watchdog = Watchdog.OneShot
+            return TimerOp.OneShot(ticks)
+        let op: TimerOp = match self.watchdog
+            OneShot => TimerOp.Periodic(initial)
+            Off | Riding => TimerOp.Keep
+        let periods: u64 = ((ticks as u64) + (initial as u64) - 1) / (initial as u64)
+        self.watchdog = Watchdog.Riding(clamp_u32(if periods == 0 then 1 else periods))
+        op
+
+    # One of this CPU's ticks passed: count it against a watchdog riding it.
+    pub fn watchdog_tick(self: @&CpuTimer)
+        match self.watchdog
+            Riding(left) =>
+                if left > 0
+                    self.watchdog = Watchdog.Riding(left - 1)
+            Off | OneShot => pass
+
+    # True once the armed interval has passed, `current` being the timer's
+    # current count (0 once a one-shot fired); false when nothing is armed.
+    pub fn watchdog_expired(self: @CpuTimer, current: u32) -> bool
+        match self.watchdog
+            Off => false
+            Riding(left) => left == 0
+            OneShot => current == 0
+
+    # Disarm the watchdog. A one-shot hands the timer back: to the tick if
+    # this CPU has one, else masked.
+    pub fn watchdog_stop(self: @&CpuTimer) -> TimerOp
+        let initial: u32 = self.tick_initial
+        let op: TimerOp = match self.watchdog
+            OneShot => if initial != 0 then TimerOp.Periodic(initial) else TimerOp.Mask
+            Off | Riding => TimerOp.Keep
+        self.watchdog = Watchdog.Off
+        op

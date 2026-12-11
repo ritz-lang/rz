@@ -30,8 +30,9 @@ import arch.x86_64.cpu_map {
     cpu_map_isolated
 }
 import arch.x86_64.idt { idt_load_current }
-import arch.x86_64.percpu { cpu_bringup, cpu_boot_stack_top, cpu_stack_alloc }
+import arch.x86_64.percpu { cpu_index, cpu_bringup, cpu_boot_stack_top, cpu_stack_alloc }
 import arch.x86_64.cpu_smp { smp_ap_run, smp_ap_idle }
+import arch.x86_64.lapic_timer { TimerOp, CpuTimer }
 import arch.x86_64.irq_dest {
     irq_dest_pick, irq_ext_dest_from_cpuid, ioapic_rte_hi, ioapic_rte_dest, msi_addr_lo, IRQ_DEST_NONE,
     IOAPIC_RTE_LEVEL, ioapic_rte_mode, ioapic_has_eoi_reg, ioapic_needs_directed_eoi, ioapic_eoi_value
@@ -313,24 +314,37 @@ pub fn lapic_perf_mask()
 pub fn lapic_eoi()
     lapic_write(LAPIC_EOI, 0)
 
-# One-shot LAPIC timer, used as a watchdog for a sleep that waits on a device
-# interrupt (drivers/nvme, AGAST #4212): if the interrupt never comes, the
-# timer still wakes the CPU.
-#
-# Vector 32 belongs to the scheduler tick (#3629). Before the tick starts (and
-# always on an AP) the watchdog is a one-shot on vector 96, whose IDT gate has
-# no IST, so an AP without a TSS can use it. Once lapic_timer_start has armed
-# the periodic tick, the watchdog instead rides that tick: it counts tick
-# periods down and never reprograms the timer, so it shares vector 32 without
-# suspending preemption. (AGAST #4220.)
+# Each CPU's LAPIC timer: its periodic scheduler tick on vector 32
+# and the watchdog that bounds a sleep waiting on a device interrupt
+# (drivers/irq_wait.ritz). arch/x86_64/lapic_timer.ritz holds the rules,
+# one CpuTimer per CPU, each written only by its own CPU; the functions
+# below act on the calling CPU's. The watchdog's one-shot uses vector 96,
+# whose IDT gate has no IST, so an AP without a TSS can use it.
 const LAPIC_WATCHDOG_VECTOR: u32 = 96
 const LAPIC_TIMER_VECTOR: u32 = 32
 const LAPIC_TIMER_MASKED: u32 = 0x10000
 const LAPIC_TIMER_DIV16: u32 = 0x3
+const LAPIC_TIMER_PERIODIC: u32 = 0x20000    # LVT timer mode bits 18:17 = 01
+const LAPIC_COUNT_MAX: u32 = 0xFFFFFFFF
 
-var lapic_watchdog_active: bool = false
-var lapic_watchdog_oneshot: bool = false
-var lapic_watchdog_ticks_left: u32 = 0
+# Program the calling CPU's LAPIC timer as `op` says.
+fn lapic_timer_program(op: TimerOp)
+    match op
+        Keep => pass
+        Periodic(initial) =>
+            lapic_write(LAPIC_TIMER_DIVIDE, LAPIC_TIMER_DIV16)
+            lapic_write(LAPIC_TIMER, LAPIC_TIMER_VECTOR | LAPIC_TIMER_PERIODIC)
+            lapic_write(LAPIC_TIMER_INITIAL, initial)
+        OneShot(ticks) =>
+            lapic_write(LAPIC_TIMER_DIVIDE, LAPIC_TIMER_DIV16)
+            lapic_write(LAPIC_TIMER, LAPIC_WATCHDOG_VECTOR)
+            lapic_write(LAPIC_TIMER_INITIAL, ticks)
+        Mask =>
+            lapic_write(LAPIC_TIMER_INITIAL, 0)
+            lapic_write(LAPIC_TIMER, LAPIC_TIMER_MASKED)
+
+# Every CPU's timer, indexed by cpu_map index; zero is no tick, no watchdog.
+var lapic_cpu_timers: [64]CpuTimer
 
 # Is this the bootstrap processor? Before ap_boot_all records the BSP's APIC
 # ID every CPU is treated as the BSP (there are no APs yet).
@@ -339,73 +353,33 @@ pub fn lapic_is_bsp() -> bool
         return true
     return lapic_id() == bsp_apic_id
 
-# Arm the watchdog for `ticks` (bus clock / 16) or, when the periodic tick is
-# running on this CPU, for the same interval in scheduler ticks.
+# Arm this CPU's watchdog for `ticks` (bus clock / 16): ridden on this
+# CPU's tick when it runs, else a one-shot.
 pub fn lapic_watchdog_arm(ticks: u32)
-    lapic_watchdog_active = true
-    if lapic_tick_initial != 0 and lapic_is_bsp()
-        # Ride the periodic tick: convert bus-clock ticks to tick periods.
-        var periods: u64 = 1
-        if lapic_timer_rate_hz != 0 and lapic_tick_hz != 0
-            periods = ((ticks as u64) * lapic_tick_hz + lapic_timer_rate_hz - 1) / lapic_timer_rate_hz
-            if periods == 0
-                periods = 1
-        lapic_watchdog_oneshot = false
-        if periods > 0xFFFFFFFF
-            lapic_watchdog_ticks_left = 0xFFFFFFFF
-        else
-            lapic_watchdog_ticks_left = periods as u32
-        return
-    lapic_watchdog_oneshot = true
-    lapic_watchdog_ticks_left = 0
-    lapic_write(LAPIC_TIMER_DIVIDE, LAPIC_TIMER_DIV16)
-    lapic_write(LAPIC_TIMER, LAPIC_WATCHDOG_VECTOR)
-    lapic_write(LAPIC_TIMER_INITIAL, ticks)
+    lapic_timer_program(lapic_cpu_timers[cpu_index()].watchdog_arm(ticks))
 
-# True once the armed interval has passed: the tick countdown reached 0
-# (riding the tick), or the one-shot counted down to zero (it fired).
+# True once this CPU's armed interval has passed.
 pub fn lapic_watchdog_expired() -> bool
-    if not lapic_watchdog_active
-        return false
-    if lapic_watchdog_oneshot
-        return lapic_read(LAPIC_TIMER_CURRENT) == 0
-    return lapic_watchdog_ticks_left == 0
+    lapic_cpu_timers[cpu_index()].watchdog_expired(lapic_read(LAPIC_TIMER_CURRENT))
 
-# One scheduler tick passed on this CPU: count it against the watchdog.
+# One tick passed on this CPU: count it against this CPU's watchdog.
 pub fn lapic_tick_advance()
-    if lapic_watchdog_active and not lapic_watchdog_oneshot and lapic_watchdog_ticks_left > 0
-        lapic_watchdog_ticks_left = lapic_watchdog_ticks_left - 1
+    lapic_cpu_timers[cpu_index()].watchdog_tick()
 
-# Stop the watchdog: a one-shot is masked, and the periodic tick is restored
-# if this BSP had one (riding the tick never touched the timer).
+# Disarm this CPU's watchdog; a one-shot gives the timer back to this CPU's
+# tick, or masks it.
 pub fn lapic_watchdog_stop()
-    if lapic_watchdog_oneshot
-        lapic_write(LAPIC_TIMER_INITIAL, 0)
-        lapic_write(LAPIC_TIMER, LAPIC_TIMER_MASKED)
-        if lapic_is_bsp()
-            lapic_timer_resume()
-    lapic_watchdog_active = false
-    lapic_watchdog_oneshot = false
-    lapic_watchdog_ticks_left = 0
+    lapic_timer_program(lapic_cpu_timers[cpu_index()].watchdog_stop())
 
-# ============================================================================
-# Periodic scheduler tick (AGAST #3629)
-# ============================================================================
-#
 # The LAPIC timer's rate is the bus clock's, which nothing enumerates: count
 # it down (masked, divide by 16) over LAPIC_CAL_WINDOW_US timed by the TSC
 # (tsc.ritz, #4181), then run it periodic on vector 32 at the tick rate
 # asked for. irq_handler hands each tick to the scheduler (proc/sched.ritz).
-# The NVMe watchdog borrows the same timer one-shot; lapic_watchdog_stop
-# gives the tick back.
 
-const LAPIC_TIMER_PERIODIC: u32 = 0x20000    # LVT timer mode bits 18:17 = 01
-const LAPIC_COUNT_MAX: u32 = 0xFFFFFFFF
-
-# The periodic tick's initial count; 0 while there is no tick.
-var lapic_tick_initial: u32 = 0
-var lapic_tick_hz: u64 = 0
 var lapic_timer_rate_hz: u64 = 0
+# The BSP's calibrated count for one tick period, which every CPU's tick
+# uses; 0 until lapic_timer_start calibrates.
+var lapic_tick_count: u32 = 0
 
 fn lapic_present() -> bool
     return x2apic_mode != 0 or local_apic_addr != 0
@@ -432,9 +406,7 @@ pub fn lapic_timer_start(tick_hz: u64) -> i32
         klog("[timer] LAPIC timer did not count: no scheduler tick\n")
         return -1
     lapic_timer_rate_hz = hz
-    lapic_tick_initial = initial
-    lapic_local_tick_initial = initial
-    lapic_tick_hz = tick_hz
+    lapic_tick_count = initial
     klog("[timer] LAPIC timer ")
     klog_dec(hz)
     klog(" Hz (bus/16, TSC-calibrated), periodic ")
@@ -442,51 +414,22 @@ pub fn lapic_timer_start(tick_hz: u64) -> i32
     klog(" Hz tick, initial count ")
     klog_dec(initial as i64)
     klog("\n")
-    lapic_timer_resume()
+    lapic_timer_program(lapic_cpu_timers[cpu_index()].tick_start(initial))
     return 0
 
-# An AP's own tick (AGAST #4881, SMP_USER.md §4): the BSP's calibrated
-# count, kept when the BSP's tick stops, so an AP that has two or more
-# homed processes can preempt between them. Each AP programs only its own
-# LAPIC and writes none of the BSP's tick or watchdog state. False when the
-# BSP never calibrated a tick.
-var lapic_local_tick_initial: u32 = 0
-
+# An AP's own tick (AGAST #4881, SMP_USER.md §4), at the BSP's calibrated
+# count, so an AP that has two or more homed processes can preempt between
+# them. False when the BSP never calibrated a tick.
 pub fn lapic_local_tick_start() -> bool
-    let initial: u32 = lapic_local_tick_initial
-    if initial == 0
+    if lapic_tick_count == 0
         return false
-    lapic_write(LAPIC_TIMER_DIVIDE, LAPIC_TIMER_DIV16)
-    lapic_write(LAPIC_TIMER, LAPIC_TIMER_VECTOR | LAPIC_TIMER_PERIODIC)
-    lapic_write(LAPIC_TIMER_INITIAL, initial)
+    lapic_timer_program(lapic_cpu_timers[cpu_index()].tick_start(lapic_tick_count))
     true
 
-# Stop an AP's own tick: its timer masked again, as ap_entry left it.
-pub fn lapic_local_tick_stop()
-    lapic_write(LAPIC_TIMER_INITIAL, 0)
-    lapic_write(LAPIC_TIMER, LAPIC_TIMER_MASKED)
-
-# (Re)arm the periodic tick, if lapic_timer_start set one up.
-pub fn lapic_timer_resume()
-    if lapic_tick_initial == 0
-        return
-    lapic_write(LAPIC_TIMER_DIVIDE, LAPIC_TIMER_DIV16)
-    lapic_write(LAPIC_TIMER, LAPIC_TIMER_VECTOR | LAPIC_TIMER_PERIODIC)
-    lapic_write(LAPIC_TIMER_INITIAL, lapic_tick_initial)
-
-# Stop this CPU's periodic tick (sched_stop): mask the timer and forget the
-# tick, so lapic_timer_resume and a watchdog arm no longer ride it. A
-# one-shot watchdog armed meanwhile owns the timer: left alone. Not while a
-# watchdog rides the tick: its countdown would never reach 0.
+# Stop this CPU's periodic tick (sched_stop, or an AP's own). A watchdog
+# armed meanwhile still expires (lapic_timer.ritz).
 pub fn lapic_timer_stop()
-    if lapic_tick_initial == 0
-        return
-    lapic_tick_initial = 0
-    lapic_tick_hz = 0
-    if lapic_watchdog_active and lapic_watchdog_oneshot
-        return
-    lapic_write(LAPIC_TIMER_INITIAL, 0)
-    lapic_write(LAPIC_TIMER, LAPIC_TIMER_MASKED)
+    lapic_timer_program(lapic_cpu_timers[cpu_index()].tick_stop())
 
 # The calibrated LAPIC timer rate (divide by 16) in Hz; 0 before
 # lapic_timer_start.
