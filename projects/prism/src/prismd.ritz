@@ -5,8 +5,11 @@
 # the damaged regions a commit names as soon as it arrives. Between turns
 # it parks on its client's and broker's endpoints and the input device, so
 # a key or a commit is served when it lands, not at the next tick; only a
-# desktop switch's animation runs on the 60 Hz frame period. Key and pointer events go to the
-# focused surface. The client speaks the display protocol
+# desktop switch's animation runs on the 60 Hz frame period. Keys go to the
+# focused surface; the pointer enters, leaves and is delivered to the
+# surface under it (prismd/pointer_focus), in that surface's own
+# coordinates, and a client holding the WM authority is told of each enter.
+# The client speaks the display protocol
 # (api/display_protocol, framed by prismd/wire): it creates a surface, is
 # granted a shared buffer to draw into, attaches and commits it, and
 # receives FrameCallback and BufferRelease once it is on screen.
@@ -40,19 +43,20 @@ import ritzlib.time { duration_ms, sleep_ms }
 import api.display_buffer { BYTES_PER_PIXEL, buffer_size, stride_for }
 import api.display_protocol {
     Attach, ClientMessage, Configure, CreateBuffer, CreateSurface,
-    DesktopSwitch, FrameCallback, SurfaceDesktop, Key, MSG_DISPLAY, Pointer, Role, ServerMessage,
-    Welcome,
+    DesktopSwitch, FrameCallback, SurfaceDesktop, Key, MSG_DISPLAY, Pointer, PointerEntered, Role,
+    ServerMessage, Welcome,
 }
 import backend.gop { Gop }
 import backend.scanout { Scanout }
 import input.axes { read_axis }
-import input.deliver { Box, Delivery, axis_pixel, deliver_at, is_pointer_button }
+import input.deliver { axis_pixel, is_pointer_button }
 import prismd.damage_stage { DamageStage }
 import prismd.frame { open_frame }
 import prismd.gpu_composite { BootQueue, composite_gpu }
 import prismd.handles { GrantError, Mode, parse_mode, read_granted }
 import prismd.outbox { Flush, Outbox, flush }
 import prismd.peers { BrokerLink, BrokerPoll, ClientEnd }
+import prismd.pointer_focus { PointerFocus, PointerStep }
 import prismd.pointer_sprite { PointerSprite }
 import prismd.scene {
     Scene, SurfaceView, ROLE_TOPLEVEL, ROLE_FULLSCREEN, ROLE_POPUP, ROLE_LAYER, ROLE_CURSOR,
@@ -109,7 +113,7 @@ struct Server
     axis_x: AxisRange
     axis_y: AxisRange
     buttons: u32
-    grab: Option<u64>           # the scene node a button press grabbed
+    focus: PointerFocus             # the surface under the pointer, or grabbed by it
     sprite: PointerSprite           # the arrow, in the scene from the first motion
     frame: u32
     next_buffer: u32
@@ -150,7 +154,7 @@ impl Server
             axis_x: read_axis(ABS_X),
             axis_y: read_axis(ABS_Y),
             buttons: 0,
-            grab: None,
+            focus: PointerFocus.new(),
             sprite: PointerSprite.new(),
             frame: 0,
             next_buffer: 1,
@@ -243,6 +247,7 @@ impl Server
             connection: c.id,
             owner: c.client,
             fullscreen: c.fullscreen,
+            wm: c.wm,
         })
         print("prismd: connection {c.id} for pid {c.client}\n")
 
@@ -410,6 +415,7 @@ impl Server
             Some(i) =>
                 var held: HeldSurface = self.held.remove(i)
                 let _ = self.scene.remove_surface(held.node)
+                self.focus.forget(held.node)
                 let _ = held.shm.revoke()
                 self.staged.forget(id)
                 self.redraw = true
@@ -479,6 +485,12 @@ impl Server
             Some(c) => c.fullscreen
             None => false
 
+    # True when the client holds the WM authority prism-session granted.
+    fn client_is_wm(self: @Server) -> bool
+        match self.client
+            Some(c) => c.wm
+            None => false
+
     # The client is gone. A direct client was the whole session, so the
     # server stops; under a broker it waits for the next connection.
     fn disconnect(self: @&Server)
@@ -493,6 +505,7 @@ impl Server
         while self.held.len() > 0
             var held: HeldSurface = self.held.pop()
             let _ = self.scene.remove_surface(held.node)
+            self.focus.forget(held.node)
             let _ = held.shm.revoke()
         self.pending.clear()
         self.staged.clear()
@@ -543,43 +556,60 @@ impl Server
         self.sprite.move_to(@&self.scene, self.pointer_x, self.pointer_y)
         self.redraw = true
 
-    # The surface under the pointer, or the one a button still holds.
+    # Send what one pointer sample does: the leave and enter of a crossing
+    # and the sample itself, each to the surface it names, in the order
+    # PointerFocus gives. A press focuses the surface it grabbed.
     fn deliver_pointer(self: @&Server, axis: i32)
-        let target: Option<u64> = match self.grab
-            Some(id) => Some(id)
-            None => self.scene.hit_test(self.pointer_x, self.pointer_y)
-        let id: u64 = match target
-            Some(found) => found
-            None =>
-                self.grab = None
-                return
-        let box: Box = match self.box_of(id)
+        let hit: Option<u64> = self.scene.hit_test(self.pointer_x, self.pointer_y)
+        let steps: Vec<PointerStep> = self.focus.route(hit, self.buttons)
+        for i in 0..steps.len()
+            match steps.get(i)
+                Leave(node) => self.send_leave(node)
+                Enter(node) => self.send_enter(node)
+                Deliver(node) => self.send_pointer(node, axis)
+        if self.focus.is_grabbed()
+            match self.focus.over()
+                Some(node) =>
+                    let _focused: bool = self.scene.set_focus(node)
+                None => pass
+
+    # Tell the client its surface on `node` lost the pointer.
+    fn send_leave(self: @&Server, node: u64)
+        match self.held_on(node)
+            Some(i) => self.send(ServerMessage.SurfaceLeave(self.held.get(i).id))
+            None => pass
+
+    # Tell the client its surface on `node` has the pointer; a client with
+    # the WM authority hears of it as an enter too.
+    fn send_enter(self: @&Server, node: u64)
+        let surface: u32 = match self.held_on(node)
+            Some(i) => self.held.get(i).id
+            None => return
+        self.send(ServerMessage.SurfaceEnter(surface))
+        if self.client_is_wm()
+            let entered: PointerEntered = PointerEntered { client: self.peer, surface: surface }
+            self.send(ServerMessage.PointerEntered(entered))
+
+    # The sample, in the coordinates of the surface on `node`: negative or
+    # past its edge while a grab holds it with the pointer outside.
+    fn send_pointer(self: @&Server, node: u64, axis: i32)
+        let i: i64 = match self.held_on(node)
             Some(found) => found
             None => return
-        let held: bool = match self.grab
-            Some(_) => true
-            None => false
-        let where: Delivery = deliver_at(held, self.buttons, self.pointer_x, self.pointer_y, @box)
-        if where.grabbed
-            self.grab = Some(id)
-            let _focused: bool = self.scene.set_focus(id)
-        else
-            self.grab = None
-        if where.send
-            self.send(ServerMessage.Pointer(Pointer {
-                x: where.x as i32,
-                y: where.y as i32,
-                buttons: self.buttons,
-                axis: axis,
-            }))
+        let x: i64 = self.pointer_x - self.held.get(i).x
+        let y: i64 = self.pointer_y - self.held.get(i).y
+        self.send(ServerMessage.Pointer(Pointer {
+            x: x as i32,
+            y: y as i32,
+            buttons: self.buttons,
+            axis: axis,
+        }))
 
-    fn box_of(self: @Server, node: u64) -> Option<Box>
-        var i: i64 = 0
-        while i < self.held.len()
-            let held: HeldSurface = self.held.get(i)
-            if held.node == node
-                return Some(Box { x: held.x, y: held.y, width: held.width, height: held.height })
-            i = i + 1
+    # The index of the held surface the scene shows as `node`, or None.
+    fn held_on(self: @Server, node: u64) -> Option<i64>
+        for i in 0..self.held.len()
+            if self.held.get(i).node == node
+                return Some(i)
         None
 
     # Track the modifiers, then send the key with the mask held after it.

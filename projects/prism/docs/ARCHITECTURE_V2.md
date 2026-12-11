@@ -210,6 +210,7 @@ Key { code, mods, pressed, repeat }
 Pointer { x, y, buttons, axis }
 SurfaceEnter / SurfaceLeave
 GrabChord { action, mods }          # to the WM only
+PointerEntered { client, surface }  # to the WM only
 SessionState { attached: bool }     # to displays that care
 ```
 

@@ -1,10 +1,15 @@
 # prism_client: the one client mode=prismd boots.
 #
-# It connects to prismd, creates a 64x48 surface, maps the shared buffer the
-# server grants, fills it with a 16-pixel red and blue checker, attaches and
-# commits it, and waits for the server's FrameCallback before closing its
-# end of the channel. That round trip is what the boot gate checks: a client
-# surface composited by the server, over the display protocol.
+# It connects to prismd and creates two surfaces: a 320x192 backdrop, then
+# the 64x48 checker the server centres over it. It maps each shared buffer
+# the server grants, fills it with a 16-pixel red and blue checker, attaches
+# and commits it, and waits for both FrameCallbacks. Then it waits for the
+# pointer: the boot gate moves the tablet onto the backdrop, onto the
+# checker, drags from the checker back onto the backdrop and lets go, then
+# leaves both; the client logs each enter, leave and pointer sample and
+# leaves after the six crossings that walk makes. That is what the boot gate
+# checks: client surfaces composited by the server, and the pointer crossing
+# them in surface-local coordinates, over the display protocol.
 #
 # The endpoint handle is the one init grants (indium/user/init_modes.ritz,
 # mode=prismd) and sends on stdin (prismd/handles). Display access is the
@@ -29,11 +34,22 @@ import prismd.handles { GrantError, read_granted }
 import prismd.wire { put_client, read_server }
 import types.rect { Rect }
 
-const SURFACE_ID: u32 = 1
-const SURFACE_WIDTH: i64 = 64
-const SURFACE_HEIGHT: i64 = 48
+# One surface the client draws: its id and size.
+struct Panel
+    id: u32
+    width: i64
+    height: i64
+
+# In the order they are created, which is the order prismd answers with a
+# CreateBuffer each and the order it stacks them, the first lowest.
+const BACKDROP: Panel = Panel { id: 2, width: 320, height: 192 }
+const CHECKER: Panel = Panel { id: 1, width: 64, height: 48 }
+const PANEL_COUNT: i64 = 2
 const CHECKER_EDGE: i64 = 16
 const COMMIT_SERIAL: u32 = 1
+# Enter backdrop, leave it for the checker, leave the checker for the
+# backdrop at the drag's release, and leave the backdrop.
+const CROSSINGS: i64 = 6
 
 # Premultiplied RGBA8888, red in the low byte and alpha in the high: fully
 # opaque red and blue.
@@ -43,7 +59,23 @@ const BLUE: u32 = 0xFFFF0000
 # How many 2 ms polls to wait for the server, roughly four seconds: enough
 # for the grant and the first frames, short enough to fail a stuck boot.
 const RETRIES: i64 = 2000
+# How many polls to wait for the boot gate's pointer walk, roughly a minute
+# of a loaded host.
+const POINTER_RETRIES: i64 = 30000
 const POLL_MS: i64 = 2
+
+# What the client has seen so far.
+struct Progress
+    buffers: i64        # CreateBuffers adopted, one per panel in creation order
+    frames: i64         # FrameCallbacks received
+    crossings: i64      # SurfaceEnters and SurfaceLeaves received
+
+impl Progress
+    fn drawn(self: @Progress) -> bool
+        self.frames >= PANEL_COUNT
+
+    fn walked(self: @Progress) -> bool
+        self.crossings >= CROSSINGS
 
 # What the client does after one server message.
 enum Reply
@@ -74,21 +106,23 @@ fn connect_until(to: @CapHandle) -> bool
         sleep_ms(1)
     false
 
-# Paint the checker into `pixels`, whose rows are `stride` pixels wide.
-fn fill_checker(pixels: Span<u32>, stride: i64)
-    for y in 0..SURFACE_HEIGHT
-        for x in 0..SURFACE_WIDTH
+# Paint the checker over `panel` into `pixels`, whose rows are `stride`
+# pixels wide.
+fn fill_checker(pixels: Span<u32>, stride: i64, panel: @Panel)
+    for y in 0..panel.height
+        for x in 0..panel.width
             let odd: bool = ((x / CHECKER_EDGE) + (y / CHECKER_EDGE)) % 2 == 1
             let colour: u32 = if odd then BLUE else RED
             *(pixels.get_ptr(y * stride + x)) = colour
 
-# Map the buffer the server granted, fill it, attach and commit it. A buffer
-# smaller than the surface would put the checker past its mapping, so the
-# geometry the server states is checked before anything is written.
-fn adopt_buffer(endpoint: @CapHandle, b: @CreateBuffer) -> bool
+# Map the buffer the server granted for `panel`, fill it, attach and commit
+# it. A buffer smaller than the panel would put the checker past its
+# mapping, so the geometry the server states is checked before anything is
+# written.
+fn adopt_buffer(endpoint: @CapHandle, b: @CreateBuffer, panel: @Panel) -> bool
     let stride_px: i64 = b.stride as i64 / 4
-    if (b.width as i64) < SURFACE_WIDTH or (b.height as i64) < SURFACE_HEIGHT or
-       stride_px < SURFACE_WIDTH or (b.bytes as i64) < b.stride as i64 * SURFACE_HEIGHT
+    if (b.width as i64) < panel.width or (b.height as i64) < panel.height or
+       stride_px < panel.width or (b.bytes as i64) < b.stride as i64 * panel.height
         print("prism_client: buffer {b.width}x{b.height} of {b.bytes} bytes is too small\n")
         return false
     let shm: Shm = match Shm.from_handle(b.handle as i64, b.bytes as i64)
@@ -102,42 +136,65 @@ fn adopt_buffer(endpoint: @CapHandle, b: @CreateBuffer) -> bool
             print("prism_client: cannot map the buffer (errno {e.code()})\n")
             return false
     let pixels: Span<u32> = span_from_ptr<u32>(bytes.as_ptr() as *u32, bytes.len() / 4)
-    fill_checker(pixels, stride_px)
+    fill_checker(pixels, stride_px, panel)
     let first: u32 = pixels.get(0)
-    print("prism_client: filled {SURFACE_WIDTH}x{SURFACE_HEIGHT} first pixel {first}\n")
+    print("prism_client: filled {panel.width}x{panel.height} first pixel {first}\n")
     var damage: Vec<Rect> = vec_new<Rect>()
-    damage.push(Rect.new(0, 0, SURFACE_WIDTH as u32, SURFACE_HEIGHT as u32))
+    damage.push(Rect.new(0, 0, panel.width as u32, panel.height as u32))
     let attach: Attach = Attach {
-        surface: SURFACE_ID, buffer: b.buffer, damage: damage, serial: COMMIT_SERIAL,
+        surface: panel.id, buffer: b.buffer, damage: damage, serial: COMMIT_SERIAL,
     }
     match send_message(endpoint, ClientMessage.Attach(attach))
         Ok(_) => pass
         Err(e) =>
             print("prism_client: attach failed (errno {e.code()})\n")
             return false
-    match send_message(endpoint, ClientMessage.Commit(SURFACE_ID))
+    match send_message(endpoint, ClientMessage.Commit(panel.id))
         Ok(_) => true
         Err(e) =>
             print("prism_client: commit failed (errno {e.code()})\n")
             false
 
+# The panel the `n`th CreateBuffer is for, or None past the last.
+fn panel_at(n: i64) -> Option<Panel>
+    match n
+        0 => Some(BACKDROP)
+        1 => Some(CHECKER)
+        _ => None
+
 # Act on one server message, and say whether the client is done.
-fn handle_reply(endpoint: @CapHandle, message: ServerMessage) -> Reply
+fn handle_reply(endpoint: @CapHandle, message: ServerMessage, seen: @&Progress) -> Reply
     match message
         ServerMessage.Welcome(w) =>
             print("prism_client: welcome client {w.client_id} seat {w.seat}\n")
         ServerMessage.Configure(c) =>
             print("prism_client: surface {c.surface} {c.width}x{c.height}\n")
         ServerMessage.CreateBuffer(b) =>
-            if not adopt_buffer(endpoint, @b)
+            let panel: Panel = match panel_at(seen.buffers)
+                Some(p) => p
+                None =>
+                    print("prism_client: a buffer for no surface it made\n")
+                    return Reply.Stop(1)
+            seen.buffers += 1
+            if not adopt_buffer(endpoint, @b, @panel)
                 return Reply.Stop(1)
         ServerMessage.FrameCallback(f) =>
             print("prism_client: frame {f.serial} for surface {f.surface}\n")
-            return Reply.Stop(0)
+            seen.frames += 1
+            if seen.drawn()
+                print("prism_client: ready for the pointer\n")
         ServerMessage.Key(k) =>
             print("prism_client: key {k.code} down {k.pressed}\n")
         ServerMessage.Pointer(p) =>
             print("prism_client: pointer {p.x},{p.y} buttons {p.buttons}\n")
+        ServerMessage.SurfaceEnter(surface) =>
+            print("prism_client: enter {surface}\n")
+            seen.crossings += 1
+        ServerMessage.SurfaceLeave(surface) =>
+            print("prism_client: leave {surface}\n")
+            seen.crossings += 1
+            if seen.walked()
+                return Reply.Stop(0)
         _ => pass
     Reply.Wait
 
@@ -149,12 +206,12 @@ fn channel_open(e: Errno) -> bool
 
 # Poll once for the server's next message. Some(status) when the client
 # should leave with it; None while the channel is open and nothing arrived.
-fn poll_once(endpoint: @CapHandle, msg: @&Message) -> Option<i32>
+fn poll_once(endpoint: @CapHandle, msg: @&Message, seen: @&Progress) -> Option<i32>
     match recv(endpoint, msg)
         Ok(got) =>
             match read_server(msg, got.len())
                 Ok(message) =>
-                    match handle_reply(endpoint, message)
+                    match handle_reply(endpoint, message, seen)
                         Wait => None
                         Stop(code) => Some(code)
                 Err(_) =>
@@ -166,24 +223,43 @@ fn poll_once(endpoint: @CapHandle, msg: @&Message) -> Option<i32>
             print("prism_client: channel failed (errno {e.code()})\n")
             Some(1)
 
-# Run the round trip on `endpoint`: the status main returns.
-fn round_trip(endpoint: @CapHandle) -> i32
-    let create: CreateSurface = CreateSurface {
-        surface: SURFACE_ID, app_id: "prism_client", title: "checker",
-        role: Role.Toplevel, width: SURFACE_WIDTH as u32, height: SURFACE_HEIGHT as u32,
+fn create(endpoint: @CapHandle, panel: @Panel) -> Result<(), Errno>
+    let surface: CreateSurface = CreateSurface {
+        surface: panel.id, app_id: "prism_client", title: "checker",
+        role: Role.Toplevel, width: panel.width as u32, height: panel.height as u32,
     }
-    match send_message(endpoint, ClientMessage.CreateSurface(create))
-        Ok(_) => pass
-        Err(e) =>
-            print("prism_client: create surface failed (errno {e.code()})\n")
-            return 1
+    send_message(endpoint, ClientMessage.CreateSurface(surface))
+
+# Run the round trip and the pointer walk on `endpoint`: the status main
+# returns.
+fn round_trip(endpoint: @CapHandle) -> i32
+    for n in 0..PANEL_COUNT
+        let panel: Panel = match panel_at(n)
+            Some(p) => p
+            None => return 1
+        match create(endpoint, @panel)
+            Ok(_) => pass
+            Err(e) =>
+                print("prism_client: create surface failed (errno {e.code()})\n")
+                return 1
     var msg: Message = Message.new(MSG_DISPLAY)
+    var seen: Progress = Progress { buffers: 0, frames: 0, crossings: 0 }
     for _ in 0..RETRIES
-        match poll_once(endpoint, @&msg)
+        match poll_once(endpoint, @&msg, @&seen)
+            Some(code) => return code
+            None => pass
+        if seen.drawn()
+            break
+        sleep_ms(POLL_MS)
+    if not seen.drawn()
+        print("prism_client: no frame from the server\n")
+        return 1
+    for _ in 0..POINTER_RETRIES
+        match poll_once(endpoint, @&msg, @&seen)
             Some(code) => return code
             None => pass
         sleep_ms(POLL_MS)
-    print("prism_client: no frame from the server\n")
+    print("prism_client: the pointer crossed {seen.crossings} time(s), not {CROSSINGS}\n")
     1
 
 [[target_os = "harland"]]

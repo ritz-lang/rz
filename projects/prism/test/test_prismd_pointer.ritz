@@ -1,0 +1,148 @@
+# test_prismd_pointer.ritz - pointer enter, leave, grab and cursor damage
+#
+# A scene of two side-by-side tiles stands in for the server's: the hit test
+# names the node under the pointer, PointerFocus turns each sample into the
+# leave, enter and delivery the server sends, and the arrow's moves damage
+# only where it was and where it goes.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import backend.scanout { RamFrame }
+import compositor.cursor { CURSOR_HEIGHT, CURSOR_WIDTH }
+import prismd.pointer_focus { PointerFocus, PointerStep }
+import prismd.pointer_sprite { PointerSprite }
+import prismd.scene { ROLE_TOPLEVEL, Scene, SurfaceView, composite }
+
+const SCREEN_W: i64 = 200
+const SCREEN_H: i64 = 100
+const TILE_W: i64 = 80
+const TILE_H: i64 = 60
+const LEFT_X: i64 = 10
+const RIGHT_X: i64 = 110
+const TILE_Y: i64 = 20
+const OPAQUE_GREY: u32 = 0xFF808080
+const HELD: u32 = 1
+
+fn solid(w: i64, h: i64, px: u32) -> Vec<u32>
+    var v: Vec<u32> = vec_new<u32>()
+    for i in 0..(w * h)
+        v.push(px)
+    v
+
+fn tile_view(pixels: @Vec<u32>) -> SurfaceView
+    SurfaceView.new(TILE_W, TILE_H, TILE_W, span_from_vec(pixels), ROLE_TOPLEVEL, true)
+
+# A step as text, so a whole run compares in one assert: `L1 E2 D2`.
+fn spell(steps: @Vec<PointerStep>) -> String
+    var out: String = String.new()
+    for i in 0..steps.len()
+        if i > 0
+            out.push_str(" ")
+        match steps.get(i)
+            Leave(id) => format_into(@&out, "L{id}")
+            Enter(id) => format_into(@&out, "E{id}")
+            Deliver(id) => format_into(@&out, "D{id}")
+    out
+
+# True when the sample at (x, y) with `buttons` held, routed through
+# `scene`'s hit test, does `want`.
+fn routes(focus: @&PointerFocus, scene: @Scene, x: i64, y: i64, buttons: u32, want: StrView) -> bool
+    let steps: Vec<PointerStep> = focus.route(scene.hit_test(x, y), buttons)
+    spell(@steps).as_view().eq(want)
+
+[[test]]
+fn test_pointer_crossing_two_tiles_leaves_one_before_entering_the_next() -> i32
+    var scene = Scene.new(SCREEN_W, SCREEN_H)
+    let left_px = solid(TILE_W, TILE_H, OPAQUE_GREY)
+    let right_px = solid(TILE_W, TILE_H, OPAQUE_GREY)
+    let left = scene.add_surface(tile_view(@left_px), LEFT_X, TILE_Y, 0)
+    let right = scene.add_surface(tile_view(@right_px), RIGHT_X, TILE_Y, 0)
+    assert left == 1, "the left tile is node 1"
+    assert right == 2, "the right tile is node 2"
+    var focus = PointerFocus.new()
+    assert routes(@&focus, @scene, 2, 2, 0, ""), "the background takes nothing"
+    assert routes(@&focus, @scene, 20, 30, 0, "E1 D1"), "onto the left tile"
+    assert routes(@&focus, @scene, 40, 40, 0, "D1"), "motion inside it"
+    assert routes(@&focus, @scene, 150, 40, 0, "L1 E2 D2"), "across to the right"
+    assert routes(@&focus, @scene, 195, 95, 0, "L2"), "off onto the background"
+    0
+
+[[test]]
+fn test_pointer_press_grabs_the_tile_until_the_release() -> i32
+    var scene = Scene.new(SCREEN_W, SCREEN_H)
+    let left_px = solid(TILE_W, TILE_H, OPAQUE_GREY)
+    let right_px = solid(TILE_W, TILE_H, OPAQUE_GREY)
+    let _left = scene.add_surface(tile_view(@left_px), LEFT_X, TILE_Y, 0)
+    let _right = scene.add_surface(tile_view(@right_px), RIGHT_X, TILE_Y, 0)
+    var focus = PointerFocus.new()
+    assert routes(@&focus, @scene, 20, 30, 0, "E1 D1"), "onto the left tile"
+    assert routes(@&focus, @scene, 20, 30, HELD, "D1"), "the press"
+    assert focus.is_grabbed(), "a press over a tile grabs it"
+    assert routes(@&focus, @scene, 150, 40, HELD, "D1"), "dragged over the right: the left's"
+    assert routes(@&focus, @scene, 2, 2, HELD, "D1"), "dragged off both: the left's"
+    assert routes(@&focus, @scene, 150, 40, 0, "D1 L1 E2 D2"), "the release, then the crossing"
+    assert not focus.is_grabbed(), "the release ends the grab"
+    0
+
+[[test]]
+fn test_pointer_release_over_the_grabbing_tile_crosses_nowhere() -> i32
+    var scene = Scene.new(SCREEN_W, SCREEN_H)
+    let left_px = solid(TILE_W, TILE_H, OPAQUE_GREY)
+    let _left = scene.add_surface(tile_view(@left_px), LEFT_X, TILE_Y, 0)
+    var focus = PointerFocus.new()
+    let _entered = routes(@&focus, @scene, 20, 30, HELD, "")
+    assert routes(@&focus, @scene, 30, 30, 0, "D1"), "one release, no crossing"
+    0
+
+[[test]]
+fn test_pointer_drag_from_the_background_grabs_nothing() -> i32
+    var scene = Scene.new(SCREEN_W, SCREEN_H)
+    let left_px = solid(TILE_W, TILE_H, OPAQUE_GREY)
+    let right_px = solid(TILE_W, TILE_H, OPAQUE_GREY)
+    let _left = scene.add_surface(tile_view(@left_px), LEFT_X, TILE_Y, 0)
+    let _right = scene.add_surface(tile_view(@right_px), RIGHT_X, TILE_Y, 0)
+    var focus = PointerFocus.new()
+    assert routes(@&focus, @scene, 2, 2, HELD, ""), "a press on the background"
+    assert routes(@&focus, @scene, 20, 30, HELD, "E1 D1"), "dragged onto the left tile"
+    assert not focus.is_grabbed(), "a drag that started on nothing holds nothing"
+    assert routes(@&focus, @scene, 150, 40, HELD, "L1 E2 D2"), "and crosses freely"
+    0
+
+[[test]]
+fn test_pointer_forgets_a_removed_tile_without_a_leave() -> i32
+    var scene = Scene.new(SCREEN_W, SCREEN_H)
+    let left_px = solid(TILE_W, TILE_H, OPAQUE_GREY)
+    let left = scene.add_surface(tile_view(@left_px), LEFT_X, TILE_Y, 0)
+    var focus = PointerFocus.new()
+    let _entered = routes(@&focus, @scene, 20, 30, HELD, "")
+    let _gone = scene.remove_surface(left)
+    focus.forget(left)
+    assert focus.over().is_none(), "over nothing"
+    assert not focus.is_grabbed(), "the grab went with the tile"
+    assert routes(@&focus, @scene, 20, 30, 0, ""), "nothing to leave, nothing to enter"
+    0
+
+[[test]]
+fn test_pointer_sprite_move_damages_only_its_two_rects() -> i32
+    var scene = Scene.new(SCREEN_W, SCREEN_H)
+    let left_px = solid(TILE_W, TILE_H, OPAQUE_GREY)
+    let _left = scene.add_surface(tile_view(@left_px), LEFT_X, TILE_Y, 0)
+    var sprite = PointerSprite.new()
+    var out = RamFrame.new(SCREEN_W, SCREEN_H)
+    sprite.move_to(@&scene, 20, 30)
+    composite(@&scene, @&out)
+    assert not scene.has_damage(), "the frame is clean"
+    sprite.move_to(@&scene, 150, 60)
+    var area: i64 = 0
+    for i in 0..(scene.region_count() as i64)
+        match scene.damage_at(i)
+            Some(r) =>
+                area += (r.width as i64) * (r.height as i64)
+            None =>
+                assert false, "a region inside the count"
+    assert area > 0, "the move damaged something"
+    assert area <= 2 * CURSOR_WIDTH * CURSOR_HEIGHT, "no more than the old and new arrow"
+    0
