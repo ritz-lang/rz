@@ -721,6 +721,7 @@ this table lists exactly its variants (checked by
 | -36 | ENAMETOOLONG | NameTooLong | Name too long |
 | -38 | ENOSYS | NoSys | Syscall not implemented |
 | -39 | ENOTEMPTY | NotEmpty | Directory not empty |
+| -40 | ELOOP | Loop | Too many symbolic links in a path |
 | -256 | ENOTNATIVE | NotNative | ELF has no Harland ABI note, or a note of another version |
 
 The ELF loader's failures are not errnos: `loader/image.ritz` returns an
@@ -929,7 +930,7 @@ A binary with no `.note.harland` note is not ABI version 1.
   `Getdents64` keeps Linux's `linux_dirent64` until the
   Readdir/Getdents64 follow-up.
 - **`Errno` keeps its discriminants**, the negated Linux numbers in the
-  table above (`Perm = -1` through `NotEmpty = -39`), and
+  table above (`Perm = -1` through `Loop = -40`), and
   `NotNative = -256` for an ELF with no `.note.harland` note, or a note
   of another version. `-256` is not a Linux errno.
   `ritz0/test_harland_errno.py` checks it with the others.

@@ -27,6 +27,7 @@ import fs.syscall {
     fs_pty_winsize, fs_pty_set_winsize, fs_sync, sys_ftruncate, sys_link,
     sys_set_modified, SetModified, sys_statfs, Statfs
 }
+import fs.kfs { kfs_symlink, kfs_readlink }
 import syscall.runtime.pipe { pipe_read_wait, pipe_write_wait, pipe_changed }
 import syscall.runtime.pty { pty_read_wait, pty_write_wait, pty_changed }
 import tty.pty { PtyWinsize }
@@ -36,7 +37,8 @@ import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno, errno_rc }
 import goliath.path { GOLIATH_PATH_MAX }
-import syscall.runtime.upath { user_path, user_cstr }
+import syscall.runtime.upath { user_path, user_path_following, user_cstr }
+import fs.links { Follow }
 import syscall.runtime.process { current_pid }
 import proc.table { IoDir, proc_count_io, proc_current_slot, proc_cwd }
 import cap.table { cap_process_has, cap_process_has_any }
@@ -102,12 +104,21 @@ pub fn sys_close_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
 # stat(path, path_len, *Stat): fs/stat.ritz. Looking a path up needs READ in
 # the namespace, as open does (AGAST #4832).
 pub fn sys_stat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    stat_path(rdi, rsi, rdx, Follow.Last)
+
+# lstat(path, path_len, *Stat): stat of a symbolic link at the last name
+# itself, not of what it leads to.
+pub fn sys_lstat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    stat_path(rdi, rsi, rdx, Follow.Parents)
+
+# stat and lstat: the path's record into the caller's `out`.
+fn stat_path(rdi: u64, rsi: u64, rdx: u64, follow: Follow) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)
         klog("[syscall] stat denied (no namespace capability)\n")
         return Errno.Perm as i64
     # The path, resolved against this process's cwd, and the record.
     var path_buf: [GOLIATH_PATH_MAX]u8
-    let path: StrView = match user_path(rdi, rsi, @path_buf)
+    let path: StrView = match user_path_following(rdi, rsi, follow, @path_buf)
         Ok(p) => p
         Err(e) => return e as i64
     if uptr_check_write(rdx as *u8, sizeof(Stat) as u64) != 0
@@ -162,7 +173,7 @@ pub fn sys_mkdir_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         klog("[syscall] mkdir denied (no namespace capability)\n")
         return Errno.Perm as i64
     var path_buf: [GOLIATH_PATH_MAX]u8
-    match user_path(rdi, rsi, @path_buf)
+    match user_path_following(rdi, rsi, Follow.Parents, @path_buf)
         Ok(path) => sys_mkdir(path)
         Err(e) => e as i64
 
@@ -175,8 +186,7 @@ fn at_fdcwd() -> i32
 # leave it as it is.
 const UTIME_NOW: i64 = 1073741823      # (1 << 30) - 1
 const UTIME_OMIT: i64 = 1073741822     # (1 << 30) - 2
-# AT_SYMLINK_NOFOLLOW: accepted, though the namespace has no symlinks to
-# refuse it, as open accepts O_NOFOLLOW.
+# AT_SYMLINK_NOFOLLOW: act on a symbolic link at the last name itself.
 const AT_SYMLINK_NOFOLLOW: i32 = 256
 
 # The absolute path openat/mkdirat's dirfd names: the caller's cwd for
@@ -192,7 +202,6 @@ fn at_base(dirfd: i32) -> Result<StrView, Errno>
 # openat(dirfd, path, flags, mode): as open, with the path relative to the
 # directory fd `dirfd` (or the cwd, AT_FDCWD); an absolute path ignores the
 # base, as openat(2)'s does. The path is NUL-terminated, a syscall path.
-# Harland's namespace has no symlink, so O_NOFOLLOW has nothing to refuse.
 pub fn sys_openat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let pid: u32 = current_pid()
     if not cap_process_has(pid, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)
@@ -236,7 +245,7 @@ pub fn sys_unlink_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         klog("[syscall] unlink denied (no namespace capability)\n")
         return Errno.Perm as i64
     var path_buf: [GOLIATH_PATH_MAX]u8
-    match user_path(rdi, rsi, @path_buf)
+    match user_path_following(rdi, rsi, Follow.Parents, @path_buf)
         Ok(path) => errno_rc(sys_unlink(path))
         Err(e) => e as i64
 
@@ -245,7 +254,7 @@ pub fn sys_rmdir_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         klog("[syscall] rmdir denied (no namespace capability)\n")
         return Errno.Perm as i64
     var path_buf: [GOLIATH_PATH_MAX]u8
-    match user_path(rdi, rsi, @path_buf)
+    match user_path_following(rdi, rsi, Follow.Parents, @path_buf)
         Ok(path) => errno_rc(sys_rmdir(path))
         Err(e) => e as i64
 
@@ -259,12 +268,56 @@ pub fn sys_rename_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         return Errno.Perm as i64
     var from_buf: [GOLIATH_PATH_MAX]u8
     var to_buf: [GOLIATH_PATH_MAX]u8
-    let from: StrView = match user_path(rdi, rsi, @from_buf)
+    let from: StrView = match user_path_following(rdi, rsi, Follow.Parents, @from_buf)
         Ok(p) => p
         Err(e) => return e as i64
-    match user_path(rdx, r10, @to_buf)
+    match user_path_following(rdx, r10, Follow.Parents, @to_buf)
         Ok(to) => errno_rc(sys_rename(from, to))
         Err(e) => e as i64
+
+# symlink(target, target_len, path, path_len): make `path` a symbolic link
+# to `target`, stored as given. A new name, so it needs CAP_RIGHT_CREATE. A
+# link at `path` is not followed: Exist, as for any taken name.
+pub fn sys_symlink_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_CREATE)
+        klog("[syscall] symlink denied (no namespace capability)\n")
+        return Errno.Perm as i64
+    if rsi == 0
+        return Errno.NoEnt as i64
+    if rsi >= GOLIATH_PATH_MAX as u64
+        return Errno.NameTooLong as i64
+    if uptr_check_read(rdi as *u8, rsi) != 0
+        return Errno.Fault as i64
+    let target: StrView = StrView { ptr: rdi as *u8, len: rsi as i64 }
+    var path_buf: [GOLIATH_PATH_MAX]u8
+    let path: StrView = match user_path_following(rdx, r10, Follow.Parents, @path_buf)
+        Ok(p) => p
+        Err(e) => return e as i64
+    if route_is_sys(path)
+        return Errno.Perm as i64
+    errno_rc(kfs_symlink(path, target))
+
+# readlink(path, path_len, buf, buf_len): the target of the link at `path`
+# into `buf`, cut to `buf_len` as readlink(2)'s, with no NUL: the bytes
+# written. Inval when `path` is not a link. Reading needs READ.
+pub fn sys_readlink_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)
+        klog("[syscall] readlink denied (no namespace capability)\n")
+        return Errno.Perm as i64
+    var path_buf: [GOLIATH_PATH_MAX]u8
+    let path: StrView = match user_path_following(rdi, rsi, Follow.Parents, @path_buf)
+        Ok(p) => p
+        Err(e) => return e as i64
+    if uptr_check_write(rdx as *u8, r10) != 0
+        return Errno.Fault as i64
+    let target: StrView = match kfs_readlink(path)
+        Ok(t) => t
+        Err(e) => return e as i64
+    let n: i64 = if (target.len as u64) < r10 then target.len else r10 as i64
+    let out: Span<u8> = span_from_ptr<u8>(rdx as *u8, n)
+    for i in 0..n
+        out[i] = target.get(i)
+    n
 
 # ftruncate(fd, length): Linux's number and ABI. The resize writes
 # the namespace, so it needs CAP_RIGHT_WRITE.
@@ -282,16 +335,16 @@ pub fn sys_link_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         return Errno.Perm as i64
     var from_buf: [GOLIATH_PATH_MAX]u8
     var to_buf: [GOLIATH_PATH_MAX]u8
-    let from: StrView = match user_path(rdi, rsi, @from_buf)
+    let from: StrView = match user_path_following(rdi, rsi, Follow.Parents, @from_buf)
         Ok(p) => p
         Err(e) => return e as i64
-    match user_path(rdx, r10, @to_buf)
+    match user_path_following(rdx, r10, Follow.Parents, @to_buf)
         Ok(to) => errno_rc(sys_link(from, to))
         Err(e) => e as i64
 
 # utimensat(dirfd, path, times, flags): Linux's number and ABI. Only
-# AT_FDCWD is accepted, since a path here is the caller's own, and a
-# namespace with no symlinks has nothing for AT_SYMLINK_NOFOLLOW to refuse.
+# AT_FDCWD is accepted, since a path here is the caller's own;
+# AT_SYMLINK_NOFOLLOW sets the time of a link itself.
 # `times` is two struct timespec (seconds, then nanoseconds); only the
 # modification time is stored. A null `times` is now.
 pub fn sys_utimensat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
@@ -304,7 +357,8 @@ pub fn sys_utimensat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if flags != 0 and flags != AT_SYMLINK_NOFOLLOW
         return Errno.Inval as i64
     var path_buf: [GOLIATH_PATH_MAX]u8
-    let path: StrView = match user_cstr(rsi, @path_buf)
+    let follow: Follow = if flags == AT_SYMLINK_NOFOLLOW then Follow.Parents else Follow.Last
+    let path: StrView = match user_cstr(rsi, follow, @path_buf)
         Ok(p) => p
         Err(e) => return e as i64
     var when: SetModified = SetModified.Now
@@ -439,7 +493,7 @@ pub fn sys_readdir_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         return Errno.Perm as i64
     # The path, resolved against this process's cwd, and the output buffer.
     var path_buf: [GOLIATH_PATH_MAX]u8
-    let path: StrView = match user_cstr(rdi, @path_buf)
+    let path: StrView = match user_cstr(rdi, Follow.Last, @path_buf)
         Ok(p) => p
         Err(e) => return e as i64
     if rdx > 0

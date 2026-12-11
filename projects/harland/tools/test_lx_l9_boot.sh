@@ -76,7 +76,7 @@ if [ -n "${ALPINE_ROOT:-}" ] && [ -f "${ALPINE_ROOT}/bin/busybox" ] && [ -f "${A
 else
     SRC="$(python3 "$SCRIPT_DIR/alpine_tree.py" packages "$WORK/alpine" busybox musl)" || { echo "FAIL: alpine fetch failed"; exit 1; }
 fi
-TREE="$(python3 "$SCRIPT_DIR/alpine_tree.py" flatten "$SRC" "$WORK/flat")" || { echo "FAIL: alpine tree not usable"; exit 1; }
+TREE="$SRC"
 for f in bin/busybox lib/ld-musl-x86_64.so.1; do
     [ -f "$TREE/$f" ] || { echo "FAIL: no $f in the Alpine tree"; exit 1; }
 done

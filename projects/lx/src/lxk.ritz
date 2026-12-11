@@ -32,11 +32,11 @@ import lib.layout {
     LINUX_RT_SIGPROCMASK, LINUX_SCHED_SETSCHEDULER, LINUX_SCHED_YIELD, LINUX_SET_ROBUST,
     LINUX_SET_TID, LINUX_SETPGID, LINUX_SETSID, LINUX_STAT,
     LINUX_UNAME, LINUX_WAIT4, LINUX_WRITE, LINUX_WRITEV, LINUX_CLONE, LINUX_MSYNC,
-    LINUX_GETCWD, LINUX_LSEEK, LINUX_MKDIR, LINUX_MKDIRAT, LINUX_READLINK, LINUX_RENAME, LINUX_RENAMEAT, LINUX_SYSINFO, LINUX_UNLINK, LINUX_UNLINKAT, LINUX_CLOCK_GETTIME, LINUX_GETRANDOM, LINUX_ACCESS, LINUX_FACCESSAT, LINUX_FSTATFS, LINUX_LINKAT, LINUX_UMASK, LINUX_UTIMENSAT, LOG_GPA, MAIL_GPA,
+    LINUX_GETCWD, LINUX_LSEEK, LINUX_MKDIR, LINUX_MKDIRAT, LINUX_READLINK, LINUX_READLINKAT, LINUX_SYMLINK, LINUX_SYMLINKAT, LINUX_RENAME, LINUX_RENAMEAT, LINUX_SYSINFO, LINUX_UNLINK, LINUX_UNLINKAT, LINUX_CLOCK_GETTIME, LINUX_GETRANDOM, LINUX_ACCESS, LINUX_FACCESSAT, LINUX_FSTATFS, LINUX_LINKAT, LINUX_UMASK, LINUX_UTIMENSAT, LOG_GPA, MAIL_GPA,
     MAIL_LEN, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MSR_FS_BASE, MSR_LSTAR, MSR_SFMASK,
     MSR_STAR, NATIVE_CLOSE, NATIVE_CLOCK, NATIVE_EXIT, NATIVE_FSTAT, NATIVE_GETCWD,
     NATIVE_GETDENTS, NATIVE_GETRANDOM,
-    NATIVE_LINK, NATIVE_LSEEK, NATIVE_MKDIR, NATIVE_OPEN, NATIVE_POLL, NATIVE_READ, NATIVE_RENAME, NATIVE_RMDIR, NATIVE_STAT, NATIVE_STATFS, NATIVE_UNLINK, NATIVE_UTIMENSAT, NATIVE_WRITE, O_CLOEXEC, STATFS_BYTES,
+    NATIVE_LINK, NATIVE_LSEEK, NATIVE_LSTAT, NATIVE_READLINK, NATIVE_SYMLINK, NATIVE_MKDIR, NATIVE_OPEN, NATIVE_POLL, NATIVE_READ, NATIVE_RENAME, NATIVE_RMDIR, NATIVE_STAT, NATIVE_STATFS, NATIVE_UNLINK, NATIVE_UTIMENSAT, NATIVE_WRITE, O_CLOEXEC, STATFS_BYTES,
     PAGE, CPU_GPA, GDT_GPA, PARK_GPA, PF_CR2_GPA, PF_ERR_GPA, PF_RIP_GPA, PT_ARENA, PT_ARENA_PAGES, PT_GPA,
     PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
     SAVE_GPA, SAVE_NR, SAVE_R10, SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX,
@@ -46,7 +46,7 @@ import lib.layout {
 }
 import lib.linux {
     LINUX_STAT_BYTES, PROC_ROOT, PROC_SELF, SYSINFO_BYTES, UNAME_BYTES, LinkError, ProcHit, StatClass,
-    bytes_view, join_path, path_ino, proc_dirents, proc_file, proc_lookup, proc_self_fd, readlink_bytes,
+    bytes_view, join_path, path_ino, proc_dirents, proc_file, proc_lookup, proc_self_fd, readlink_bytes, stat_class,
     FlockResult, FlockTable,
     write_linux_stat, write_sysinfo, write_uname,
 }
@@ -700,14 +700,6 @@ fn linux_read(fd: u64, va: u64, count: u64) -> i64
                 linux_read_host(slot, va, count)
         FdKind.Host => linux_read_host(slot, va, count)
 
-fn class_of(kind: FileKind) -> StatClass
-    match kind
-        FileKind.File => StatClass.File
-        FileKind.Dir => StatClass.Dir
-        FileKind.Console | FileKind.Pty => StatClass.Chr
-        FileKind.Pipe => StatClass.Fifo
-        FileKind.None => StatClass.Empty
-
 fn stat_to_user(statbuf: u64) -> i64
     let kind: FileKind = g_stat.kind
     let size: u64 = g_stat.size
@@ -715,7 +707,7 @@ fn stat_to_user(statbuf: u64) -> i64
     let sec: i64 = g_stat.modified.tv_sec
     let nsec: i64 = g_stat.modified.tv_nsec
     var raw: [144]u8 = [0; 144]
-    if not write_linux_stat(@raw, class_of(kind), ino, size, sec, nsec)
+    if not write_linux_stat(@raw, stat_class(kind), ino, size, sec, nsec)
         return EFAULT
     copy_to_user_at(statbuf, @raw, 0, LINUX_STAT_BYTES)
 
@@ -738,8 +730,9 @@ fn synth_stat(id: i64, statbuf: u64) -> i64
         return EFAULT
     copy_to_user_at(statbuf, @raw, 0, LINUX_STAT_BYTES)
 
-fn host_stat(n: i64, statbuf: u64) -> i64
-    let got: i64 = hypercall(NATIVE_STAT, @g_path[0] as i64, n, @g_stat as i64, 0)
+# `nr` is NATIVE_STAT, which follows a final link, or NATIVE_LSTAT.
+fn host_stat(nr: i64, n: i64, statbuf: u64) -> i64
+    let got: i64 = hypercall(nr, @g_path[0] as i64, n, @g_stat as i64, 0)
     if got < 0
         return got
     if g_stat.ino == 0
@@ -771,20 +764,20 @@ fn fstat_fd(fd: u64, statbuf: u64) -> i64
                 Err(_) => 0
             host_fstat(g_fds.host_of(slot), statbuf, @remembered, remembered_n)
 
-fn stat_copied(n: i64, statbuf: u64) -> i64
+fn stat_copied(nr: i64, n: i64, statbuf: u64) -> i64
     match proc_lookup(bytes_view(@g_path, n))
         ProcHit.Missing => ENOENT
-        ProcHit.NotProc => host_stat(n, statbuf)
+        ProcHit.NotProc => host_stat(nr, n, statbuf)
         ProcHit.File(id) => synth_stat(id, statbuf)
         ProcHit.Dir(id) => synth_stat(id, statbuf)
 
-fn stat_user(va: u64, statbuf: u64) -> i64
+fn stat_user(nr: i64, va: u64, statbuf: u64) -> i64
     let n: i64 = copy_user_cstr(va, @g_path)
     if n < 0
         return n
     if n == 0
         return ENOENT
-    stat_copied(n, statbuf)
+    stat_copied(nr, n, statbuf)
 
 # The path of an openat or newfstatat, copied into g_path. A negative
 # result is an errno. Zero is an empty path.
@@ -851,7 +844,7 @@ fn adjusted_flags(n: i64, flags: u64) -> Option<u64>
             if (flags & O_CLOEXEC) != 0
                 keep = keep | O_CLOEXEC
             Some(keep)
-        FileKind.None | FileKind.File | FileKind.Console | FileKind.Pipe | FileKind.Pty =>
+        FileKind.None | FileKind.File | FileKind.Console | FileKind.Pipe | FileKind.Pty | FileKind.Symlink =>
             Some(plain_flags(flags))
 
 # `.lx<n>` into `dest`. -1 when it does not fit.
@@ -962,7 +955,8 @@ fn stat_at(dirfd: u64, va: u64, statbuf: u64, flags: u64) -> i64
         if (flags & AT_EMPTY_PATH) != 0
             return fstat_fd(dirfd, statbuf)
         return ENOENT
-    stat_copied(n, statbuf)
+    let nr: i64 = if (flags & AT_SYMLINK_NOFOLLOW) != 0 then NATIVE_LSTAT else NATIVE_STAT
+    stat_copied(nr, n, statbuf)
 
 fn linux_close(fd: u64) -> i64
     let slot: i64 = fd_slot(fd)
@@ -1329,12 +1323,14 @@ fn linux_getrandom(va: u64, len: u64, flags: u64) -> i64
                 at += wrote
     done as i64
 
-# `/proc/self/exe` is the path this process was launched as. Nothing else
-# in the namespace is a symlink. The target has no trailing NUL.
-fn linux_readlink(path_va: u64, buf_va: u64, bufsiz: u64) -> i64
+# readlink of a path relative to `dirfd`. `/proc/self/exe` is the path
+# this process was launched as and no other /proc path is a link; every
+# other path is the kernel's. The target has no trailing NUL and is
+# truncated to `bufsiz`.
+fn readlink_at(dirfd: u64, path_va: u64, buf_va: u64, bufsiz: u64) -> i64
     if bufsiz == 0
         return EINVAL
-    let n: i64 = copy_user_cstr(path_va, @g_path)
+    let n: i64 = resolve_user(dirfd, path_va)
     if n < 0
         return n
     if n == 0
@@ -1346,18 +1342,43 @@ fn linux_readlink(path_va: u64, buf_va: u64, bufsiz: u64) -> i64
     let path: StrView = bytes_view(@g_path, n)
     let exe: StrView = bytes_view(@g_exe, g_exe_len)
     let dest: Span<u8> = span_from_ptr<u8>(@raw[0] as *u8, cap)
-    match readlink_bytes(path, exe, dest)
-        Ok(wrote) =>
-            if wrote < 0 or wrote > raw.len
-                return EFAULT
-            let copied: i64 = copy_to_user_at(buf_va, @raw, 0, wrote)
-            if copied < 0
-                return copied
-            wrote
+    let wrote: i64 = match readlink_bytes(path, exe, dest)
+        Ok(k) => k
         Err(fail) =>
             match fail
+                LinkError.Host => hypercall(NATIVE_READLINK, @g_path[0] as i64, n, @raw[0] as i64, cap)
                 LinkError.NotLink | LinkError.Empty => EINVAL
                 LinkError.Missing => ENOENT
+    if wrote < 0
+        return wrote
+    if wrote > cap
+        return EFAULT
+    let copied: i64 = copy_to_user_at(buf_va, @raw, 0, wrote)
+    if copied < 0
+        return copied
+    wrote
+
+fn linux_readlink(path_va: u64, buf_va: u64, bufsiz: u64) -> i64
+    readlink_at(cwd_fd(), path_va, buf_va, bufsiz)
+
+# A link at `link_va`, relative to `dirfd`, holding `target_va` as given:
+# the target is not resolved, so a relative one is read from the link's
+# directory when the link is followed.
+fn symlink_at(target_va: u64, dirfd: u64, link_va: u64) -> i64
+    let target_n: i64 = copy_user_cstr(target_va, @g_dest)
+    if target_n < 0
+        return target_n
+    if target_n == 0
+        return ENOENT
+    let n: i64 = resolve_user(dirfd, link_va)
+    if n < 0
+        return n
+    if n == 0
+        return ENOENT
+    hypercall(NATIVE_SYMLINK, @g_dest[0] as i64, target_n, @g_path[0] as i64, n)
+
+fn linux_symlink(target_va: u64, link_va: u64) -> i64
+    symlink_at(target_va, cwd_fd(), link_va)
 
 # The anonymous pool, reported as both total and free. mem_unit is one byte.
 fn linux_sysinfo(va: u64) -> i64
@@ -2817,7 +2838,7 @@ fn host_tty(host: i64) -> bool
         return false
     match g_stat.kind
         FileKind.Console | FileKind.Pty => true
-        FileKind.None | FileKind.File | FileKind.Dir | FileKind.Pipe => false
+        FileKind.None | FileKind.File | FileKind.Dir | FileKind.Pipe | FileKind.Symlink => false
 
 fn slot_is_tty(slot: i64) -> bool
     match g_fds.kind_of(slot)
@@ -4009,8 +4030,10 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return open_user(a1, a2, a3)
     if nr == LINUX_CLOSE
         return linux_close(a1)
-    if nr == LINUX_STAT or nr == LINUX_LSTAT
-        return stat_user(a1, a2)
+    if nr == LINUX_STAT
+        return stat_user(NATIVE_STAT, a1, a2)
+    if nr == LINUX_LSTAT
+        return stat_user(NATIVE_LSTAT, a1, a2)
     if nr == LINUX_FSTAT
         return fstat_fd(a1, a2)
     if nr == LINUX_MMAP
@@ -4117,6 +4140,12 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_getrandom(a1, a2, a3)
     if nr == LINUX_READLINK
         return linux_readlink(a1, a2, a3)
+    if nr == LINUX_READLINKAT
+        return readlink_at(a1, a2, a3, a4)
+    if nr == LINUX_SYMLINK
+        return linux_symlink(a1, a2)
+    if nr == LINUX_SYMLINKAT
+        return symlink_at(a1, a2, a3)
     if nr == LINUX_SYSINFO
         return linux_sysinfo(a1)
     if nr == LINUX_LSEEK

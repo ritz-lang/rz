@@ -9,7 +9,7 @@
 
 import klog { klog }
 import serial { StrView }
-import fs.vfs { O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_APPEND, O_SYNC, O_DIRECTORY }
+import fs.vfs { O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_APPEND, O_SYNC, O_DIRECTORY, O_NOFOLLOW }
 import fs.fd { FdTable, FileDescriptor, MAX_FDS, FD_KIND_PIPE, FD_KIND_PTY, FD_KIND_STDIO, fd_table_init, fd_alloc, fd_free, fd_dup, fd_get, fd_owner, fd_refs, fd_heir }
 import fs.pipe { PipeEnd, PipeSide, pipe_create, pipe_reader, pipe_writer, pipe_hold, pipe_release, pipe_read, pipe_write }
 import tty.pty {
@@ -21,7 +21,8 @@ import tty.pty {
 import tty.ldisc { TTY_FG_NONE, TTY_FG_CHILDREN, TTY_FG_PID }
 import ritzlib.span { Span }
 import syscall.errno { Errno }
-import fs.kfs { KFS_OK, kfs_get, kfs_ns_for, kfs_local, kfs_is_persist, kfs_is_durable, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_space, KfsSpace, kfs_has_storage, kfs_mount_dir }
+import fs.kfs { KFS_OK, kfs_get, kfs_ns_for, kfs_local, kfs_is_persist, kfs_is_durable, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_space, KfsSpace, kfs_has_storage, kfs_mount_dir, kfs_resolve }
+import fs.links { Follow }
 import fs.open_plan { WriteMode, OpenPlan, open_plan }
 import fs.wcommit { commit_size, commit_merge }
 import fs.stat { Stat, stat_of_entry, stat_console, stat_pipe, stat_pty }
@@ -342,7 +343,7 @@ fn sys_open_sys(p: *FsProc, path: StrView, flags: i32) -> i64
         (*f).size = 0
         (*f).path = copy
         (*f).path_len = path.len as u64
-        (*f).meta = NsStat { is_dir: true, size: 0, modified: 0, mode: 493 }
+        (*f).meta = NsStat { is_dir: true, is_link: false, size: 0, modified: 0, mode: 493 }
         (*f).dir = true
         (*f).sysdir = true
         return fd as i64
@@ -356,7 +357,7 @@ fn sys_open_sys(p: *FsProc, path: StrView, flags: i32) -> i64
     (*f).size = snap.len
     (*f).path = 0 as *u8
     (*f).path_len = 0
-    (*f).meta = NsStat { is_dir: false, size: snap.len, modified: 0, mode: 292 }
+    (*f).meta = NsStat { is_dir: false, is_link: false, size: snap.len, modified: 0, mode: 292 }
     (*f).dir = false
     (*f).sys = true
     fd as i64
@@ -381,10 +382,15 @@ pub fn sys_open(path_ptr: *u8, path_len: u64, flags: i32, mode: u32) -> i64
 
 # sys_open of a path already converted from the caller's registers; openat's
 # composed path arrives here too.
-fn sys_open_view(path: StrView, flags: i32, mode: u32) -> i64
+fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
     let p: *FsProc = fs_current_proc()
     if p == 0 as *FsProc
         return Errno.Srch as i64
+    var link_buf: [4096]u8
+    let link_span: Span<u8> = span_from_ptr<u8>(@link_buf[0], AT_PATH_MAX)
+    let path: StrView = match open_target(named, flags, link_span)
+        Ok(target) => target
+        Err(e) => return e as i64
 
     # /sys is the kernel's own view (fs/sysdata.ritz, #5096): generated on
     # read, never stored, and never written.
@@ -461,7 +467,7 @@ fn sys_open_view(path: StrView, flags: i32, mode: u32) -> i64
     (*f).sysdir = false
     if deferred
         # What the close will create: an empty regular file of this mode
-        (*f).meta = NsStat { is_dir: false, size: 0, modified: 0, mode: mode }
+        (*f).meta = NsStat { is_dir: false, is_link: false, size: 0, modified: 0, mode: mode }
     else
         (*f).meta = fs_open_meta(ns, local)
 
@@ -555,6 +561,29 @@ pub fn fs_dir_abs_path(fd: i32) -> Option<StrView>
         return None
     Some(StrView { ptr: (*f).path, len: (*f).path_len as i64 })
 
+# The path open acts on: `named` with its symbolic links followed, into
+# `buf`. A link at the last name is followed too, unless the flags say to
+# open that name itself: O_NOFOLLOW, which refuses a link there with Loop,
+# and O_CREAT | O_EXCL, whose name must be new (a link there is Exist).
+fn open_target(named: StrView, flags: i32, buf: [u8]) -> Result<StrView, Errno>
+    let nofollow: bool = (flags & O_NOFOLLOW) != 0
+    let exclusive: bool = (flags & O_CREAT) != 0 and (flags & O_EXCL) != 0
+    if not nofollow and not exclusive
+        return kfs_resolve(named, Follow.Last, buf)
+    let path: StrView = kfs_resolve(named, Follow.Parents, buf)?
+    if nofollow and is_link_at(path)
+        return Err(Errno.Loop)
+    Ok(path)
+
+# Whether a symbolic link is at `path` (absolute): false when nothing is.
+fn is_link_at(path: StrView) -> bool
+    let ns: *Namespace = kfs_ns_for(path)
+    if ns == 0 as *Namespace
+        return false
+    match namespace_stat(ns, kfs_local(path))
+        Ok(st) => st.is_link
+        Err(_) => false
+
 # The longest path openat/mkdirat compose, with its NUL: PATH_MAX, the limit
 # an absolute namespace path has (goliath path_validate).
 const AT_PATH_MAX: i64 = 4096
@@ -616,7 +645,7 @@ pub fn sys_open_at(base: StrView, path: StrView, flags: i32, mode: u32) -> i64
 fn fs_open_meta(ns: *Namespace, local: StrView) -> NsStat
     match namespace_stat(ns, local)
         Ok(st) => st
-        Err(_) => NsStat { is_dir: false, size: 0, modified: 0, mode: 420 }
+        Err(_) => NsStat { is_dir: false, is_link: false, size: 0, modified: 0, mode: 420 }
 
 # ============================================================================
 # sys_fstat - The status of an open fd (AGAST #4832)
@@ -1095,7 +1124,11 @@ pub fn sys_mkdir_at(base: StrView, path: StrView, mode: u32) -> i64
     let n: i64 = match at_compose(base, path, span_from_ptr<u8>(@buf[0], AT_PATH_MAX))
         Ok(len) => len
         Err(e) => return e as i64
-    sys_mkdir_mode(StrView { ptr: @buf[0], len: n }, mode)
+    var link_buf: [4096]u8
+    let composed: StrView = StrView { ptr: @buf[0], len: n }
+    match kfs_resolve(composed, Follow.Parents, span_from_ptr<u8>(@link_buf[0], AT_PATH_MAX))
+        Ok(resolved) => sys_mkdir_mode(resolved, mode)
+        Err(e) => e as i64
 
 # ============================================================================
 # sys_unlink / sys_rmdir - Remove a file or an empty directory (AGAST #4957)

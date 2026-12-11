@@ -222,13 +222,12 @@ REPLIES = {
     "cat /tmp/sortb": "b\n",
     "sort /tmp/sorta /tmp/sortb": "a\nb\n",
     "cat /tmp/sorted": "a\n",
-    # ftruncate, utimensat, link and statfs through their coreutils: the
+    # ftruncate, utimensat, link, symlink and statfs through their coreutils: the
     # writes pass on the absence of an error, the reads and df have answers.
     "cat /tmp/trunc-check": "ab\n",
     "wc /tmp/trunc-check": "0 1 5 /tmp/trunc-check\n",
     "cat /tmp/link-dst": "linked\n",
-    "/bin/ln -s /tmp/link-src /tmp/link-sym":
-        "ln: /tmp/link-sym: Function not implemented\n",
+    "cat /tmp/link-sym": "linked\n",
     "/bin/df": "Filesystem 1K-blocks Used Available Use% Mounted on\n"
                "goliath 1024 0 1024 0% /\n",
     # `rz` on Harland (AGAST #5110, #5126). The fixture workspace is staged

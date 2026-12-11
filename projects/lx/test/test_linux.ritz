@@ -1,6 +1,6 @@
 # Linux records, the guest fd table, the break and the argument block.
 import ritzlib.fs { read_file }
-import ritzlib.harland.abi { Syscall }
+import ritzlib.harland.abi { FileKind, Syscall }
 import ritzlib.span { Span, span_from_ptr, span_from_strview }
 import ritzlib.strview { StrView }
 
@@ -8,14 +8,14 @@ import lib.args { read_arg, read_arg_count, read_launch_path, write_arg_block, w
 import lib.fd { ClosePlan, DupResult, FdTable }
 import lib.layout {
     ANON_LO, ELF_FILE_MAX, LINUX_FLOCK, NATIVE_CLOSE, NATIVE_EXIT, NATIVE_FSTAT, NATIVE_GETDENTS,
-    NATIVE_LINK, NATIVE_LSEEK, NATIVE_MKDIR, NATIVE_OPEN, NATIVE_READ, NATIVE_RENAME, NATIVE_RMDIR, NATIVE_STAT, NATIVE_STATFS, NATIVE_UNLINK, NATIVE_UTIMENSAT, NATIVE_WRITE, STACK_LO, STATFS_BYTES, USER_HI, USER_LO,
+    NATIVE_LINK, NATIVE_LSEEK, NATIVE_LSTAT, NATIVE_READLINK, NATIVE_SYMLINK, NATIVE_MKDIR, NATIVE_OPEN, NATIVE_READ, NATIVE_RENAME, NATIVE_RMDIR, NATIVE_STAT, NATIVE_STATFS, NATIVE_UNLINK, NATIVE_UTIMENSAT, NATIVE_WRITE, STACK_LO, STATFS_BYTES, USER_HI, USER_LO,
 }
 import lib.linux {
     DT_DIR, DT_REG, LINUX_STAT_BYTES, PROC_EXE, PROC_ROOT, PROC_SELF, PROC_STATUS,
     SYSINFO_BYTES, bytes_view, LinkError,
     UNAME_BYTES, UNAME_FIELD, proc_dirents, proc_file, proc_lookup, proc_self_fd, path_ino, join_path,
     FlockOp, FlockResult, FlockTable, FLOCK_EX, FLOCK_NB, FLOCK_SH, FLOCK_UN, flock_op,
-    readlink_bytes, write_dirent, write_linux_stat, write_sysinfo, write_uname,
+    readlink_bytes, stat_class, StatClass, write_dirent, write_linux_stat, write_sysinfo, write_uname,
 }
 import lib.load { plan_image, Image }
 import lib.space { anon_bytes, AnonSpace, GuestBreak, SLOT_CAP }
@@ -71,6 +71,9 @@ fn test_native_numbers_match_the_abi() -> i32
     assert STATFS_BYTES == 120, "statfs is fifteen i64 fields"
     assert NATIVE_GETDENTS == (Syscall.Getdents64 as i64), "getdents"
     assert NATIVE_EXIT == (Syscall.Exit as i64), "exit"
+    assert NATIVE_SYMLINK == (Syscall.Symlink as i64), "symlink"
+    assert NATIVE_READLINK == (Syscall.Readlink as i64), "readlink"
+    assert NATIVE_LSTAT == (Syscall.Lstat as i64), "lstat"
     0
 
 [[test]]
@@ -137,6 +140,10 @@ fn test_linux_stat_lays_out_the_x86_64_record() -> i32
     assert u32_at(@buf, 24) == (8630 as u64), "char mode"
     assert write_linux_stat(@buf, StatClass.Fifo, 1, 0, 0, 0), "a pipe"
     assert u32_at(@buf, 24) == (4534 as u64), "fifo mode"
+    assert write_linux_stat(@buf, StatClass.Link, 5, 11, 0, 0), "a symlink"
+    assert u32_at(@buf, 24) == (41471 as u64), "S_IFLNK | 0777"
+    assert word_at(@buf, 16) == (1 as u64), "symlink nlink"
+    assert word_at(@buf, 48) == (11 as u64), "symlink size is the target length"
     var short: [8]u8 = [0; 8]
     assert not write_linux_stat(@short, StatClass.File, 0, 0, 0, 0), "a short buffer"
     assert LINUX_STAT_BYTES == 144, "the record is 144 bytes"
@@ -840,7 +847,7 @@ fn test_readlink_of_proc_exe_is_the_launched_path() -> i32
         Err(fail) =>
             match fail
                 LinkError.Missing => pass
-                LinkError.NotLink | LinkError.Empty =>
+                LinkError.NotLink | LinkError.Empty | LinkError.Host =>
                     assert false, "no launched path"
         Ok(_) =>
             assert false, "no launched path"
@@ -848,7 +855,7 @@ fn test_readlink_of_proc_exe_is_the_launched_path() -> i32
         Err(fail) =>
             match fail
                 LinkError.NotLink => pass
-                LinkError.Missing | LinkError.Empty =>
+                LinkError.Missing | LinkError.Empty | LinkError.Host =>
                     assert false, "status is not a link"
         Ok(_) =>
             assert false, "status is not a link"
@@ -856,7 +863,7 @@ fn test_readlink_of_proc_exe_is_the_launched_path() -> i32
         Err(fail) =>
             match fail
                 LinkError.NotLink => pass
-                LinkError.Missing | LinkError.Empty =>
+                LinkError.Missing | LinkError.Empty | LinkError.Host =>
                     assert false, "a directory is not a link"
         Ok(_) =>
             assert false, "a directory is not a link"
@@ -864,24 +871,24 @@ fn test_readlink_of_proc_exe_is_the_launched_path() -> i32
         Err(fail) =>
             match fail
                 LinkError.Missing => pass
-                LinkError.NotLink | LinkError.Empty =>
+                LinkError.NotLink | LinkError.Empty | LinkError.Host =>
                     assert false, "an unknown proc path"
         Ok(_) =>
             assert false, "an unknown proc path"
     match readlink_bytes("/bin/busybox", "/bin/busybox", @out)
         Err(fail) =>
             match fail
-                LinkError.NotLink => pass
-                LinkError.Missing | LinkError.Empty =>
-                    assert false, "a host file is not a link"
+                LinkError.Host => pass
+                LinkError.NotLink | LinkError.Missing | LinkError.Empty =>
+                    assert false, "a host path is the kernel's to answer"
         Ok(_) =>
-            assert false, "a host file is not a link"
+            assert false, "a host path is the kernel's to answer"
     let empty: Span<u8> = span_from_ptr<u8>(@out[0] as *u8, 0)
     match readlink_bytes("/proc/self/exe", "/bin/busybox", empty)
         Err(fail) =>
             match fail
                 LinkError.Empty => pass
-                LinkError.NotLink | LinkError.Missing =>
+                LinkError.NotLink | LinkError.Missing | LinkError.Host =>
                     assert false, "a zero buffer"
         Ok(_) =>
             assert false, "a zero buffer"
@@ -915,4 +922,23 @@ fn test_linux_argv_points_at_the_arguments() -> i32
         Err(_) => pass
         Ok(_) =>
             assert false, "a misaligned top"
+    0
+
+[[test]]
+fn test_stat_class_maps_every_harland_kind() -> i32
+    var buf: [144]u8 = [0; 144]
+    assert write_linux_stat(@buf, stat_class(FileKind.Symlink), 1, 0, 0, 0), "a symlink"
+    assert (u32_at(@buf, 24) & 0xF000) == (0xA000 as u64), "a symlink is S_IFLNK"
+    assert write_linux_stat(@buf, stat_class(FileKind.File), 1, 0, 0, 0), "a file"
+    assert (u32_at(@buf, 24) & 0xF000) == (0x8000 as u64), "a file is S_IFREG"
+    assert write_linux_stat(@buf, stat_class(FileKind.Dir), 1, 0, 0, 0), "a directory"
+    assert (u32_at(@buf, 24) & 0xF000) == (0x4000 as u64), "a directory is S_IFDIR"
+    assert write_linux_stat(@buf, stat_class(FileKind.Console), 1, 0, 0, 0), "a console"
+    assert (u32_at(@buf, 24) & 0xF000) == (0x2000 as u64), "a console is S_IFCHR"
+    assert write_linux_stat(@buf, stat_class(FileKind.Pty), 1, 0, 0, 0), "a pty"
+    assert (u32_at(@buf, 24) & 0xF000) == (0x2000 as u64), "a pty is S_IFCHR"
+    assert write_linux_stat(@buf, stat_class(FileKind.Pipe), 1, 0, 0, 0), "a pipe"
+    assert (u32_at(@buf, 24) & 0xF000) == (0x1000 as u64), "a pipe is S_IFIFO"
+    assert write_linux_stat(@buf, stat_class(FileKind.None), 1, 0, 0, 0), "nothing"
+    assert u32_at(@buf, 24) == 0, "no kind has no mode"
     0

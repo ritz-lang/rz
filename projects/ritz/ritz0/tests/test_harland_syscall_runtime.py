@@ -75,7 +75,8 @@ AREAS = {
         "at_base",
         # Ftruncate (77), Link (86), Utimensat (280) and Statfs (137): the
         # coreutils truncate/touch/ln/df syscalls.
-        "sys_ftruncate_handler", "sys_link_handler",
+        "sys_ftruncate_handler", "sys_link_handler", "sys_symlink_handler",
+        "sys_readlink_handler", "sys_lstat_handler",
         "sys_utimensat_handler", "sys_statfs_handler",
     ],
     "ipc": [
@@ -322,8 +323,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # 95 with NetPublishAsync (236, #6076, NetPublish's fire-and-forget twin);
     # 96 with IvshmemMap (213, the panda demo's shared request); 104 with
     # lx's hypervisor calls, VmCreate, VcpuCreate, VmMap, VmDestroy,
-    # VcpuRun, VcpuRegs, VcpuInject and VmTimer, from the vm area.
-    assert len(regs) == 104, regs
+    # VcpuRun, VcpuRegs, VcpuInject and VmTimer, from the vm area; 107 with
+    # Symlink, Readlink and Lstat (the file area).
+    assert len(regs) == 107, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:
@@ -353,7 +355,7 @@ def test_sys_open_handler_calls_sys_open_without_the_old_workaround():
     code = _code(_area("process"))
     body = _body(code, "sys_open_handler")
     assert "cap_process_has(pid, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)" in body, body
-    assert "user_path(rdi, rsi, @path_buf)" in body, body
+    assert "user_path_following(rdi, rsi, Follow.Parents, @path_buf)" in body, body
     assert re.search(r"return sys_open\(path\.ptr, path\.len as u64, flags, r10 as u32\)", body), body
     assert "saved_child_pid" not in body and "saved_has_parent" not in body, body
     assert "WORKAROUND" not in _area("process").read_text()

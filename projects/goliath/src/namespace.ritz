@@ -28,7 +28,7 @@ import ritzlib.option
 import goliath.alloc { allocator_alloc, allocator_free }
 import goliath.blob_id { BlobId, blob_id_zero, blob_id_is_zero, blob_id_copy }
 import goliath.blob_store { MemoryBlobStore, memory_store_get, memory_store_get_size, memory_store_get_span, memory_store_put, memory_store_put_borrowed, memory_store_refs, memory_store_retain, memory_store_release, memory_store_allocator, memory_store_mark_begin, memory_store_mark, memory_store_sweep, memory_store_hold_children, memory_store_holds_children }
-import goliath.dir_entry { NsEntry, Metadata, dir_entry_file, dir_entry_dir, dir_entry_is_dir, dir_entry_name_eq, dir_entry_serialize, dir_entry_deserialize, dir_serialized_size, dir_entry_at, dir_entry_disk_size, DIR_HEADER_SIZE }
+import goliath.dir_entry { NsEntry, Metadata, EntryKind, ENTRY_FILE, ENTRY_DIRECTORY, ENTRY_SYMLINK, dir_entry_file, dir_entry_dir, dir_entry_symlink, dir_entry_is_dir, dir_entry_name_eq, dir_entry_serialize, dir_entry_deserialize, dir_serialized_size, dir_entry_at, dir_entry_disk_size, DIR_HEADER_SIZE }
 import goliath.path { path_is_absolute, path_is_root, path_validate, PathIter, path_iter_new, path_iter_next }
 import goliath.error { ErrorCode }
 
@@ -258,7 +258,7 @@ pub fn namespace_drop(fork: *Namespace)
 # A copy of directory `dir` with entry `name` set to `child` with metadata
 # `meta` (or removed, when `child` is null), stored, with one reference for
 # the caller. Zero and *err set on failure.
-fn dir_with(ns: *Namespace, dir: *BlobId, name: StrView, child: *BlobId, child_is_dir: bool, meta: *Metadata, err: *ErrorCode) -> BlobId
+fn dir_with(ns: *Namespace, dir: *BlobId, name: StrView, child: *BlobId, child_kind: EntryKind, meta: *Metadata, err: *ErrorCode) -> BlobId
     let old_count: i32 = read_dir_count(ns, dir)
     if old_count < 0
         *err = ErrorCode.NotFound
@@ -293,7 +293,7 @@ fn dir_with(ns: *Namespace, dir: *BlobId, name: StrView, child: *BlobId, child_i
     while i < old_count
         if i == idx
             if child != null
-                write_entry(buf, out, name, child, child_is_dir, meta)
+                write_entry(buf, out, name, child, child_kind, meta)
                 out = out + 1
         else
             let src: *u8 = dir_entry_at(old, i)
@@ -305,7 +305,7 @@ fn dir_with(ns: *Namespace, dir: *BlobId, name: StrView, child: *BlobId, child_i
             out = out + 1
         i = i + 1
     if child != null and idx < 0
-        write_entry(buf, out, name, child, child_is_dir, meta)
+        write_entry(buf, out, name, child, child_kind, meta)
 
     var id: BlobId = put_dir(ns, buf, new_size)
     allocator_free(alloc, buf, new_size as i64)
@@ -313,10 +313,12 @@ fn dir_with(ns: *Namespace, dir: *BlobId, name: StrView, child: *BlobId, child_i
         *err = ErrorCode.OutOfSpace
     id
 
-fn write_entry(buf: *u8, index: i32, name: StrView, child: *BlobId, is_dir: bool, meta: *Metadata)
+fn write_entry(buf: *u8, index: i32, name: StrView, child: *BlobId, kind: EntryKind, meta: *Metadata)
     var entry: NsEntry
-    if is_dir
+    if kind == ENTRY_DIRECTORY
         entry = dir_entry_dir(name, child)
+    else if kind == ENTRY_SYMLINK
+        entry = dir_entry_symlink(name, child, (*meta).size)
     else
         entry = dir_entry_file(name, child, (*meta).size)
     entry.metadata = *meta
@@ -338,10 +340,12 @@ const OP_DELETE: i32 = 2
 const MODE_PERM_MASK: u32 = 4095   # 07777
 const MODE_FILE_DEFAULT: u32 = 420 # 0644
 const MODE_DIR_DEFAULT: u32 = 493  # 0755
+const MODE_LINK: u32 = 511         # 0777: a link's own bits mean nothing
 
 # What to do to the last component of a path
 struct Change
     op: i32
+    kind: EntryKind # OP_WRITE / OP_MKDIR: the kind of entry `id` becomes
     id: BlobId      # OP_WRITE / OP_MKDIR: the blob to link (caller holds a ref)
     size: u64
     modified: u64   # The entry's modified time (the caller's clock; 0 = unset)
@@ -373,7 +377,7 @@ fn rewrite(ns: *Namespace, dir: *BlobId, iter: *PathIter, change: *Change, err: 
         if blob_id_is_zero(@sub)
             return sub
         # The directory keeps its own metadata: only its contents changed
-        var id: BlobId = dir_with(ns, dir, name, @sub, true, @entry.metadata, err)
+        var id: BlobId = dir_with(ns, dir, name, @sub, ENTRY_DIRECTORY, @entry.metadata, err)
         release(ns, @sub)
         return id
 
@@ -386,7 +390,7 @@ fn rewrite(ns: *Namespace, dir: *BlobId, iter: *PathIter, change: *Change, err: 
             *err = ErrorCode.DirectoryNotEmpty
             return blob_id_zero()
         var none: Metadata = new_meta(0, 0, 0)
-        return dir_with(ns, dir, name, null, false, @none, err)
+        return dir_with(ns, dir, name, null, ENTRY_FILE, @none, err)
 
     var meta: Metadata = new_meta((*change).size, (*change).modified, (*change).mode)
     if idx >= 0
@@ -400,7 +404,7 @@ fn rewrite(ns: *Namespace, dir: *BlobId, iter: *PathIter, change: *Change, err: 
         if (*change).keep_mode
             meta.mode = existing.metadata.mode
         meta.created = existing.metadata.created
-    dir_with(ns, dir, name, @(*change).id, (*change).op == OP_MKDIR, @meta, err)
+    dir_with(ns, dir, name, @(*change).id, (*change).kind, @meta, err)
 
 # Apply `change` at `path` and repoint the root at the result
 fn commit(ns: *Namespace, path: StrView, change: *Change) -> ErrorCode
@@ -485,14 +489,14 @@ pub fn namespace_write(ns: *Namespace, path: StrView, data: @Span<u8>) -> ErrorC
 # caller's clock: goliath keeps none). An existing file keeps its mode; a
 # new one gets 0644.
 pub fn namespace_write_at(ns: *Namespace, path: StrView, data: @Span<u8>, modified: u64) -> ErrorCode
-    var change: Change = Change { op: OP_WRITE, id: blob_id_zero(), size: data.len as u64, modified: modified, mode: MODE_FILE_DEFAULT, keep_mode: true }
+    var change: Change = Change { op: OP_WRITE, kind: ENTRY_FILE, id: blob_id_zero(), size: data.len as u64, modified: modified, mode: MODE_FILE_DEFAULT, keep_mode: true }
     write_change(ns, path, data, @change, WriteStorage.Content)
 
 # namespace_write_at that also sets the file's permission bits to `mode`
 # (only its 07777 bits: the type is the entry's kind), whether the file is
 # new or not. What a create with an explicit mode writes.
 pub fn namespace_write_mode(ns: *Namespace, path: StrView, data: @Span<u8>, mode: u32, modified: u64) -> ErrorCode
-    var change: Change = Change { op: OP_WRITE, id: blob_id_zero(), size: data.len as u64, modified: modified, mode: mode & MODE_PERM_MASK, keep_mode: false }
+    var change: Change = Change { op: OP_WRITE, kind: ENTRY_FILE, id: blob_id_zero(), size: data.len as u64, modified: modified, mode: mode & MODE_PERM_MASK, keep_mode: false }
     write_change(ns, path, data, @change, WriteStorage.Content)
 
 # Write/create a file whose bytes are adopted where they lie: `data` stays
@@ -500,7 +504,7 @@ pub fn namespace_write_mode(ns: *Namespace, path: StrView, data: @Span<u8>, mode
 # blob is a borrowed one (memory_store_put_borrowed), so `data` must outlive
 # the file. Same path rules as namespace_write.
 pub fn namespace_write_borrowed(ns: *Namespace, path: StrView, data: @Span<u8>) -> ErrorCode
-    var change: Change = Change { op: OP_WRITE, id: blob_id_zero(), size: data.len as u64, modified: 0, mode: MODE_FILE_DEFAULT, keep_mode: true }
+    var change: Change = Change { op: OP_WRITE, kind: ENTRY_FILE, id: blob_id_zero(), size: data.len as u64, modified: 0, mode: MODE_FILE_DEFAULT, keep_mode: true }
     write_change(ns, path, data, @change, WriteStorage.Borrowed)
 
 # Store `data` and link it at `path` as `change` says. `storage` says whether
@@ -534,7 +538,7 @@ pub fn namespace_mkdir_mode(ns: *Namespace, path: StrView, mode: u32) -> ErrorCo
         return rc
     if path_is_root(path)
         return ErrorCode.AlreadyExists
-    var change: Change = Change { op: OP_MKDIR, id: put_empty_dir(ns), size: 0, modified: 0, mode: mode & MODE_PERM_MASK, keep_mode: false }
+    var change: Change = Change { op: OP_MKDIR, kind: ENTRY_DIRECTORY, id: put_empty_dir(ns), size: 0, modified: 0, mode: mode & MODE_PERM_MASK, keep_mode: false }
     if blob_id_is_zero(@change.id)
         return ErrorCode.OutOfSpace
     let result: ErrorCode = commit(ns, path, @change)
@@ -550,7 +554,7 @@ pub fn namespace_delete(ns: *Namespace, path: StrView) -> ErrorCode
         return rc
     if path_is_root(path)
         return ErrorCode.PermissionDenied
-    var change: Change = Change { op: OP_DELETE, id: blob_id_zero(), size: 0, modified: 0, mode: 0, keep_mode: false }
+    var change: Change = Change { op: OP_DELETE, kind: ENTRY_FILE, id: blob_id_zero(), size: 0, modified: 0, mode: 0, keep_mode: false }
     commit(ns, path, @change)
 
 # Give the file at `from` a second name at `to` (link(2)): both entries name
@@ -569,8 +573,25 @@ pub fn namespace_link(ns: *Namespace, from: StrView, to: StrView) -> Result<(), 
         return Err(ErrorCode.PermissionDenied)
     if namespace_exists(ns, to)
         return Err(ErrorCode.AlreadyExists)
-    let data: Span<u8> = namespace_read(ns, from)
-    let code: ErrorCode = namespace_write_mode(ns, to, @data, st.mode, st.modified)
+    namespace_copy_entry(ns, from, to)
+
+# Name the entry at `from` at `to` as well: the same blob, kind (a file or a
+# symbolic link) and metadata, replacing a file or link already at `to`.
+# What rename and link build on. NotAFile for a directory at either end,
+# NotFound for a missing `from` or `to`'s directory.
+pub fn namespace_copy_entry(ns: *Namespace, from: StrView, to: StrView) -> Result<(), ErrorCode>
+    if check_path(from) != ErrorCode.Ok or check_path(to) != ErrorCode.Ok
+        return Err(ErrorCode.InvalidPath)
+    if path_is_root(from) or path_is_root(to)
+        return Err(ErrorCode.NotAFile)
+    let entry: NsEntry = find_entry(ns, from)?
+    if dir_entry_is_dir(@entry)
+        return Err(ErrorCode.NotAFile)
+    var change: Change = Change {
+        op: OP_WRITE, kind: entry.kind, id: blob_id_copy(@entry.blob_id), size: entry.metadata.size,
+        modified: entry.metadata.modified, mode: entry.metadata.mode, keep_mode: false
+    }
+    let code: ErrorCode = commit(ns, to, @change)
     if code != ErrorCode.Ok
         return Err(code)
     Ok(())
@@ -595,6 +616,97 @@ pub fn namespace_list(ns: *Namespace, path: StrView, entries: *NsEntry, max_entr
     count
 
 # ============================================================================
+# Symbolic links
+# ============================================================================
+#
+# A link is an entry of kind ENTRY_SYMLINK whose blob is its target's text,
+# relative or absolute, stored as given. The namespace never follows one:
+# stat, read and list see the link, and a link inside a path is not a
+# directory (NotADirectory). Following is the caller's, with
+# namespace_first_link, so the caller decides where a target may lead.
+
+# The entry `path` names. NotFound when a component is missing, and
+# NotADirectory when one before the last is not a directory.
+fn find_entry(ns: *Namespace, path: StrView) -> Result<NsEntry, ErrorCode>
+    var current: BlobId = blob_id_copy(@(*ns).root)
+    var found: Option<NsEntry> = None
+    var iter: PathIter = path_iter_new(path)
+    var name: StrView = strview_empty()
+    while path_iter_next(@iter, @name)
+        match found
+            Some(e) =>
+                if not dir_entry_is_dir(@e)
+                    return Err(ErrorCode.NotADirectory)
+            None => pass
+        let idx: i32 = find_entry_in_dir(ns, @current, name)
+        if idx < 0
+            return Err(ErrorCode.NotFound)
+        var entry: NsEntry = read_dir_entry(ns, @current, idx)
+        current = blob_id_copy(@entry.blob_id)
+        found = Some(entry)
+    match found
+        Some(e) => Ok(e)
+        None => Err(ErrorCode.InvalidPath)
+
+# Make `path` a symbolic link to `target`, with modified time `modified`.
+# AlreadyExists when anything is at `path` (the root too), NotFound for an
+# empty target or a missing directory, InvalidPath for a malformed path.
+pub fn namespace_symlink(ns: *Namespace, path: StrView, target: StrView, modified: u64) -> ErrorCode
+    let rc: ErrorCode = check_path(path)
+    if rc != ErrorCode.Ok
+        return rc
+    if path_is_root(path) or namespace_exists(ns, path)
+        return ErrorCode.AlreadyExists
+    if target.is_empty()
+        return ErrorCode.NotFound
+    var change: Change = Change { op: OP_WRITE, kind: ENTRY_SYMLINK, id: blob_id_zero(), size: target.len as u64, modified: modified, mode: MODE_LINK, keep_mode: false }
+    let data: Span<u8> = Span { ptr: target.ptr, len: target.len }
+    write_change(ns, path, @data, @change, WriteStorage.Content)
+
+# The target of the link at `path`: a view of its blob, valid until the tree
+# changes. NotALink for a file or directory, else find_entry's error.
+pub fn namespace_readlink(ns: *Namespace, path: StrView) -> Result<StrView, ErrorCode>
+    if check_path(path) != ErrorCode.Ok
+        return Err(ErrorCode.InvalidPath)
+    if path_is_root(path)
+        return Err(ErrorCode.NotALink)
+    let entry: NsEntry = find_entry(ns, path)?
+    if entry.kind != ENTRY_SYMLINK
+        return Err(ErrorCode.NotALink)
+    let bytes: Span<u8> = memory_store_get_span((*ns).store, @entry.blob_id)
+    Ok(StrView { ptr: bytes.ptr, len: bytes.len })
+
+# The first symbolic link walking `path` passes through.
+pub struct LinkHit
+    end: i64            # the byte offset in `path` just past the link's name
+    target: StrView     # its target: a view of its blob, valid until the tree changes
+
+# The first link among `path`'s components: those before the last, and the
+# last too when `follow_last`. None when there is none, or when the walk
+# stops first at a missing name or a file.
+pub fn namespace_first_link(ns: *Namespace, path: StrView, follow_last: bool) -> Option<LinkHit>
+    if not path_is_absolute(path)
+        return None
+    var current: BlobId = blob_id_copy(@(*ns).root)
+    var iter: PathIter = path_iter_new(path)
+    var name: StrView = strview_empty()
+    while path_iter_next(@iter, @name)
+        let idx: i32 = find_entry_in_dir(ns, @current, name)
+        if idx < 0
+            return None
+        var entry: NsEntry = read_dir_entry(ns, @current, idx)
+        if entry.kind == ENTRY_SYMLINK
+            let end: i64 = (name.ptr as u64 - path.ptr as u64) as i64 + name.len
+            if end < path.len or follow_last
+                let bytes: Span<u8> = memory_store_get_span((*ns).store, @entry.blob_id)
+                return Some(LinkHit { end: end, target: StrView { ptr: bytes.ptr, len: bytes.len } })
+            return None
+        if not dir_entry_is_dir(@entry)
+            return None
+        current = blob_id_copy(@entry.blob_id)
+    None
+
+# ============================================================================
 # Metadata (AGAST #4832)
 # ============================================================================
 
@@ -604,6 +716,7 @@ pub fn namespace_list(ns: *Namespace, path: StrView, entries: *NsEntry, max_entr
 # directory with mode 0755 and modified 0.
 pub struct NsStat
     is_dir: bool
+    is_link: bool       # a symbolic link: size is its target's length
     size: u64           # File size in bytes (0 for directories)
     modified: u64
     mode: u32
@@ -614,7 +727,7 @@ pub struct NsStat
 pub fn namespace_stat(ns: *Namespace, path: StrView) -> Result<NsStat, ErrorCode>
     if not path_is_absolute(path) or check_path(path) != ErrorCode.Ok
         return Err(ErrorCode.InvalidPath)
-    var st: NsStat = NsStat { is_dir: true, size: 0, modified: 0, mode: MODE_DIR_DEFAULT }
+    var st: NsStat = NsStat { is_dir: true, is_link: false, size: 0, modified: 0, mode: MODE_DIR_DEFAULT }
     var current: BlobId = blob_id_copy(@(*ns).root)
     var iter: PathIter = path_iter_new(path)
     var name: StrView = strview_empty()
@@ -626,7 +739,7 @@ pub fn namespace_stat(ns: *Namespace, path: StrView) -> Result<NsStat, ErrorCode
             return Err(ErrorCode.NotFound)
         var entry: NsEntry = read_dir_entry(ns, @current, idx)
         current = blob_id_copy(@entry.blob_id)
-        st = NsStat { is_dir: dir_entry_is_dir(@entry), size: entry.metadata.size, modified: entry.metadata.modified, mode: entry.metadata.mode }
+        st = NsStat { is_dir: dir_entry_is_dir(@entry), is_link: entry.kind == ENTRY_SYMLINK, size: entry.metadata.size, modified: entry.metadata.modified, mode: entry.metadata.mode }
     Ok(st)
 
 # The newest modified time of any entry in the tree (0 for an empty or

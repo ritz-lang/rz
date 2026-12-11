@@ -31,7 +31,12 @@ import ritzlib.span { Span, span_from_ptr }
 import ritzlib.fmt.digits { fmt_u64_into }
 import ritzlib.memory { Allocator }
 import goliath.blob_store { MemoryBlobStore, memory_store_new_in, memory_store_count, memory_store_total_size, memory_store_capacity }
-import goliath.namespace { Namespace, namespace_new, namespace_exists, namespace_read, namespace_write, namespace_write_at, namespace_write_mode, namespace_write_borrowed, namespace_mkdir, namespace_mkdir_mode, namespace_list, namespace_max_modified, namespace_store }
+import goliath.namespace {
+    Namespace, namespace_new, namespace_exists, namespace_read, namespace_write,
+    namespace_write_at, namespace_write_mode, namespace_write_borrowed, namespace_mkdir,
+    namespace_mkdir_mode, namespace_list, namespace_max_modified, namespace_store,
+    namespace_stat, namespace_first_link, namespace_readlink, LinkHit
+}
 import goliath.block_store { BlockDevice }
 import ritzlib.result
 import ritzlib.option
@@ -41,9 +46,10 @@ import fs.persist {
     persist_checked, Persist, SaveGate, SaveStats, FileCommit, RemoveKind, persist_new,
     persist_save, persist_flush_pending, persist_commit, persist_commit_durable, persist_mkdir,
     persist_mkdir_mode, persist_remove, remove_entry, persist_rename, rename_entry, link_entry,
-    persist_link, set_modified_entry, persist_set_modified
+    persist_link, set_modified_entry, persist_set_modified, symlink_entry, persist_symlink
 }
-import fs.route { Tree, route, route_is_dir, VAR_DIR, HOME_DIR, TMP_DIR, TMP_MODE }
+import fs.links { LinkTable, Follow, resolve_links }
+import fs.route { Tree, Route, route, route_is_dir, VAR_DIR, HOME_DIR, TMP_DIR, TMP_MODE }
 import fs.storage_claim { StorageClaim, storage_claim, storage_claimed }
 import goliath.dir_entry { NsEntry }
 
@@ -612,6 +618,72 @@ pub fn kfs_check(path: StrView) -> Result<(), Errno>
     match namespace_stat(ns, kfs_local(path))
         Ok(_) => Ok(())
         Err(code) => persist_checked(code)
+
+# ============================================================================
+# Symbolic links
+# ============================================================================
+#
+# A link is stored in whichever tree its path routes to, as any entry is.
+# Following one is fs/links.ritz's: a path is resolved against both trees,
+# so a link under /var may lead out of it and back.
+
+# The trees userspace sees, as a LinkTable: each path is looked up in the
+# tree it routes to, the persistent subtree at `mount_dir` when mounted.
+struct KfsLinks
+    mount_dir: StrView
+    mounted: bool
+
+impl LinkTable for KfsLinks
+    fn first_link(self: @KfsLinks, path: StrView, follow_last: bool) -> Option<LinkHit>
+        let where: Route = route(path, self.mounted, self.mount_dir)
+        let ns: *Namespace = match where.tree
+            Persist => @g_kfs_pns
+            Runtime => kfs_get()
+            Sys => return None
+        if ns == 0 as *Namespace
+            return None
+        # The local path is a suffix of `path`: its offsets shift by the
+        # mount directory's length.
+        let local: StrView = where.local
+        match namespace_first_link(ns, local, follow_last)
+            Some(hit) => Some(LinkHit { end: hit.end + path.len - local.len, target: hit.target })
+            None => None
+
+# `path` (absolute and normal) with its links followed as `follow` says,
+# into `buf`; the view is `buf`'s. Loop past LINKS_MAX links, NameTooLong
+# when a spliced path does not fit.
+pub fn kfs_resolve(path: StrView, follow: Follow, buf: [u8]) -> Result<StrView, Errno>
+    let links: KfsLinks = KfsLinks { mount_dir: g_kfs_mount_dir, mounted: kfs_has_storage() }
+    match resolve_links(@links, path, follow, buf)
+        Ok(resolved) => Ok(resolved)
+        Err(e) =>
+            match e
+                Loop => Err(Errno.Loop)
+                TooLong => Err(Errno.NameTooLong)
+
+# Make `path` a symbolic link to `target` (symlink(2)), in the tree `path`
+# routes to: Exist when anything is there, NoEnt for an empty target or a
+# missing directory. Under /var the save is owed.
+pub fn kfs_symlink(path: StrView, target: StrView) -> Result<(), Errno>
+    if not kfs_is_durable(path)
+        let ns: *Namespace = kfs_get()
+        if ns == 0 as *Namespace
+            return Err(Errno.Inval)
+        return symlink_entry(ns, path, target, kfs_clock())
+    persist_symlink(@g_kfs_persist, kfs_local(path), target, kfs_clock())
+
+# The target of the link at `path` (readlink(2)): a view of its blob, valid
+# until the tree changes. Inval for a file or directory, NoEnt when nothing
+# is there.
+pub fn kfs_readlink(path: StrView) -> Result<StrView, Errno>
+    let ns: *Namespace = kfs_ns_for(path)
+    if ns == 0 as *Namespace
+        return Err(Errno.Inval)
+    match namespace_readlink(ns, kfs_local(path))
+        Ok(target) => Ok(target)
+        Err(code) =>
+            persist_checked(code)?
+            Err(Errno.Io)
 
 # The space of a file system, as statfs(2) reports it. Counts are in units
 # of `fragment_size` bytes.

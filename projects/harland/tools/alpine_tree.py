@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""An Alpine tree for the lx boot tests, with no symlinks.
+"""An Alpine tree for the lx boot tests, symlinks and all.
 
-Harland's namespace has no symlinks, so every link in the tree becomes a
-copy of the file it names. Packages and the minirootfs are cached under
+Packages and the minirootfs are cached under
 $XDG_CACHE_HOME/ritz/alpine (default ~/.cache/ritz/alpine), so a second
 run fetches nothing.
 
   alpine_tree.py packages DEST PKG...   unpack PKG and its dependencies
   alpine_tree.py minirootfs DEST.tar.gz copy the release minirootfs there
-  alpine_tree.py flatten SRC DEST       copy SRC to DEST, links as files
 
-`packages` and `flatten` print the tree they leave. Exit 1 on any failure.
+`packages` prints the tree it leaves. Exit 1 on any failure.
 """
 
 import gzip
@@ -136,59 +134,12 @@ def minirootfs(dest):
     return dest
 
 
-def under(root, path):
-    root = os.path.abspath(root)
-    path = os.path.abspath(path)
-    return path == root or path.startswith(root + os.sep)
-
-
-def links_in(root):
-    found = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        for name in dirnames + filenames:
-            path = os.path.join(dirpath, name)
-            if os.path.islink(path):
-                found.append(path)
-    return found
-
-
-def flatten(src, dest):
-    if os.path.exists(dest):
-        shutil.rmtree(dest)
-    shutil.copytree(src, dest, symlinks=True)
-    for _pass in range(8):
-        links = links_in(dest)
-        if not links:
-            return dest
-        for link in links:
-            raw = os.readlink(link)
-            if os.path.isabs(raw):
-                target = os.path.normpath(os.path.join(dest, raw.lstrip("/")))
-            else:
-                target = os.path.normpath(os.path.join(os.path.dirname(link), raw))
-            if not under(dest, target):
-                raise SystemExit("link escapes the tree: " + link)
-            if not os.path.isfile(target) or os.path.islink(target):
-                if not os.path.exists(target):
-                    os.remove(link)
-                continue
-            os.remove(link)
-            shutil.copyfile(target, link)
-            os.chmod(link, os.stat(target).st_mode & 0o777)
-    if links_in(dest):
-        raise SystemExit("symlinks remain")
-    return dest
-
-
 def main(argv):
     if len(argv) >= 4 and argv[1] == "packages":
         print(unpack_packages(argv[2], argv[3:]))
         return 0
     if len(argv) == 3 and argv[1] == "minirootfs":
         print(minirootfs(argv[2]))
-        return 0
-    if len(argv) == 4 and argv[1] == "flatten":
-        print(flatten(argv[2], argv[3]))
         return 0
     print(__doc__, file=sys.stderr)
     return 1

@@ -21,8 +21,7 @@ southern-DST and half-hour offsets.
 | `Asia/Kathmandu` | fixed `+05:45` |
 | `Australia/Lord_Howe` | southern DST with a 30-minute shift |
 
-`UTC` is a copy rather than IANA's symlink to `Etc/UTC` because Harland has
-no symbolic links.
+`UTC` is a copy of `Etc/UTC`, where IANA ships a symlink.
 
 `tools/mkinitramfs.py` installs the tree at `/usr/share/zoneinfo` and
 `zoneinfo/UTC` at `/etc/localtime` in every image it builds, unless

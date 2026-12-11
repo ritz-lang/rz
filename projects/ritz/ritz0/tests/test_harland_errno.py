@@ -35,7 +35,7 @@ LINUX = {
     "BadF": 9, "Child": 10, "Again": 11, "NoMem": 12, "Acces": 13, "Fault": 14,
     "Exist": 17, "Xdev": 18, "NoDev": 19, "NotDir": 20, "IsDir": 21, "Inval": 22,
     "NFile": 23, "NotTy": 25, "NoSpc": 28, "Pipe": 32, "Range": 34, "NameTooLong": 36,
-    "NoSys": 38, "NotEmpty": 39,
+    "NoSys": 38, "NotEmpty": 39, "Loop": 40,
     # Not a Linux errno. An ELF with no Harland ABI note, or another version.
     "NotNative": 256,
 }

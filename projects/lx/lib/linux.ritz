@@ -2,9 +2,11 @@
 #
 # struct stat is the x86_64 144-byte record. uname is six 65-byte fields.
 # sysinfo is the 112-byte x86_64 record. /proc/self is synthesized: the
-# host never sees those paths. readlink answers for /proc/self/exe only.
+# host never sees those paths. readlink answers /proc/self/exe here and
+# leaves every other path to the kernel.
 # A directory entry is Linux's linux_dirent64.
 
+import ritzlib.harland.abi { FileKind }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
@@ -36,6 +38,8 @@ const MODE_FILE: u32 = 33188
 const MODE_DIR: u32 = 16877
 const MODE_CHR: u32 = 8630
 const MODE_FIFO: u32 = 4534
+# S_IFLNK | 0777: a link's own permission bits are never checked.
+const MODE_LINK: u32 = 41471
 const BLKSIZE: i64 = 4096
 const I64_MAX_U: u64 = 9223372036854775807
 
@@ -45,6 +49,7 @@ pub enum StatClass
     Dir
     Chr
     Fifo
+    Link
     Empty
 
 # Where a path sits relative to the synthesized /proc tree.
@@ -59,11 +64,12 @@ pub enum FitError
     Long
     Tight
 
-# Why readlink has no target.
+# Why readlink has no target here.
 pub enum LinkError
     NotLink
     Missing
     Empty
+    Host        # outside the synthesized tree: the kernel holds the answer
 
 fn put_bytes(out: [u8], at: i64, v: u64, n: i64)
     var i: i64 = 0
@@ -290,12 +296,23 @@ fn class_mode(kind: StatClass) -> u32
         Dir => MODE_DIR
         Chr => MODE_CHR
         Fifo => MODE_FIFO
+        Link => MODE_LINK
         Empty => 0
 
 fn class_nlink(kind: StatClass) -> u64
     match kind
         Dir => 2
-        File | Chr | Fifo | Empty => 1
+        File | Chr | Fifo | Link | Empty => 1
+
+# The Linux file class of a Harland file kind.
+pub fn stat_class(kind: FileKind) -> StatClass
+    match kind
+        FileKind.File => StatClass.File
+        FileKind.Dir => StatClass.Dir
+        FileKind.Console | FileKind.Pty => StatClass.Chr
+        FileKind.Pipe => StatClass.Fifo
+        FileKind.Symlink => StatClass.Link
+        FileKind.None => StatClass.Empty
 
 # Linux `struct stat` for `kind`. False when `out` is shorter than 144
 # bytes or `size` does not fit a signed length. The three clocks are the
@@ -311,7 +328,7 @@ pub fn write_linux_stat(out: [u8], kind: StatClass, ino: u64, size: u64, sec: i6
         i += 1
     let dev: u64 = match kind
         Empty => 0
-        File | Dir | Chr | Fifo => 1
+        File | Dir | Chr | Fifo | Link => 1
     put_bytes(out, 0, dev, 8)
     put_bytes(out, 8, ino, 8)
     put_bytes(out, 16, class_nlink(kind), 8)
@@ -449,10 +466,10 @@ fn copy_prefix(text: StrView, out: [u8]) -> i64
 
 # The bytes `readlink` writes for `path` when this process was launched as
 # `exe`. The count is how many bytes landed in `out`, truncated to what
-# fits. Empty when `out` has no room. NotLink when the path exists and is
-# not a symlink, including every host path: this namespace has none.
-# Missing when the path is not in the synthesized tree, or `/proc/self/exe`
-# has no launched path.
+# fits. Empty when `out` has no room. NotLink when a synthesized path is
+# not a link. Missing when a /proc path is not in the synthesized tree, or
+# `/proc/self/exe` has no launched path. Host when the path is outside the
+# synthesized tree, so only the kernel knows whether it is a link.
 pub fn readlink_bytes(path: StrView, exe: StrView, out: [u8]) -> Result<i64, LinkError>
     if out.len == 0
         return Err(LinkError.Empty)
@@ -467,7 +484,7 @@ pub fn readlink_bytes(path: StrView, exe: StrView, out: [u8]) -> Result<i64, Lin
             Ok(copy_prefix(exe, out))
         Dir(_) => Err(LinkError.NotLink)
         Missing => Err(LinkError.Missing)
-        NotProc => Err(LinkError.NotLink)
+        NotProc => Err(LinkError.Host)
 
 # A view of `bytes[0..len]` while `bytes` lives, never past its end: a
 # `len` beyond `bytes.len` views all of it, a negative one views nothing.

@@ -198,6 +198,7 @@ pub struct Namespace
 # goliath's stat record (AGAST #4832): every stub file is a 0644 regular file.
 pub struct NsStat
     is_dir: bool
+    is_link: bool
     size: u64
     modified: u64
     mode: u32
@@ -281,10 +282,10 @@ pub fn ns_stub_write(path: StrView, data: *u8, size: u64) -> i32
 
 pub fn namespace_stat(ns: *Namespace, path: StrView) -> Result<NsStat, ErrorCode>
     if is_stub_dir(path)
-        return Ok(NsStat { is_dir: true, size: 0, modified: 0, mode: 493 })
+        return Ok(NsStat { is_dir: true, is_link: false, size: 0, modified: 0, mode: 493 })
     if find(path) == 0
         return Err(ErrorCode.NotFound)
-    Ok(NsStat { is_dir: false, size: 0, modified: 0, mode: 420 })
+    Ok(NsStat { is_dir: false, is_link: false, size: 0, modified: 0, mode: 420 })
 
 # Writes that carried data, whether `path` now holds `want`, and blob holds
 # not yet dropped.
@@ -315,6 +316,7 @@ import ritzlib.result
 import syscall.errno { Errno }
 import fs.open_plan { WriteMode }
 import goliath.namespace { Namespace, ns_stub_get, ns_stub_write }
+import fs.links { Follow }
 
 pub const KFS_OK: i32 = 0
 
@@ -323,6 +325,10 @@ pub fn kfs_get() -> *Namespace
 
 pub fn kfs_ns_for(path: StrView) -> *Namespace
     ns_stub_get()
+
+# The stub tree holds no symbolic links: every path resolves to itself.
+pub fn kfs_resolve(path: StrView, follow: Follow, buf: [u8]) -> Result<StrView, Errno>
+    Ok(path)
 
 pub fn kfs_local(path: StrView) -> StrView
     path
@@ -498,8 +504,17 @@ pub enum ErrorCode: i32
     NotFound = 1
 """
 
+# fs/links.ritz's Follow, the one name fs/syscall.ritz and the kfs stub take
+# from it: the resolver itself has its own host tests (harland/test/test_links.ritz).
+LINKS_STUB = """\
+pub enum Follow
+    Last
+    Parents
+"""
+
 STUBS = {
     "serial.ritz": SERIAL_STUB,
+    "fs/links.ritz": LINKS_STUB,
     "klog.ritz": KLOG_STUB,
     "mm/heap.ritz": HEAP_STUB,
     "goliath/blob_id.ritz": BLOB_ID_STUB,
@@ -550,7 +565,7 @@ def _run(compiler, tmp_path, src, modules):
 
 FD_MODULES = ["fs/fd.ritz", "syscall/errno.ritz"]
 FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz", "goliath/blob_store.ritz",
-              "goliath/error.ritz", "goliath/namespace.ritz", "fs/kfs.ritz", "fs/dirent.ritz", "fs/fd.ritz",
+              "goliath/error.ritz", "goliath/namespace.ritz", "fs/kfs.ritz", "fs/links.ritz", "fs/dirent.ritz", "fs/fd.ritz",
               "fs/pipe.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz",
               "fs/open_plan.ritz",
               "fs/route.ritz", "fs/sysdata.ritz", "syscall/errno.ritz",

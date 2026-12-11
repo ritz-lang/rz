@@ -1,8 +1,8 @@
 #!/bin/bash
 # L8 compiler slice: Alpine's musl tcc compiles one C file inside the guest,
 # then that static program runs. gcc's cc1 is larger than the guest's one
-# exec image, and tcc writes the ELF itself. The namespace has no symlinks,
-# so the image contains only regular files. hello.c is the only source; the
+# exec image, and tcc writes the ELF itself. Alpine's symlinks go into the
+# image as symlinks. hello.c is the only source; the
 # binary is not in the image until tcc writes it.
 #
 # l8init is init. Each guest's stdin is a pipe with no writer and its
@@ -239,62 +239,11 @@ PY
     TREE="$WORK/alpine/root"
 fi
 
-PACKED="$(python3 - "$TREE" "$WORK/flat" <<'PY'
+PACKED="$(python3 - "$TREE" <<'PY'
 import os
-import shutil
 import sys
 
-src = sys.argv[1]
-dest = sys.argv[2]
-
-def under(root, path):
-    root = os.path.abspath(root)
-    path = os.path.abspath(path)
-    return path == root or path.startswith(root + os.sep)
-
-def has_link(root):
-    for dirpath, dirnames, filenames in os.walk(root):
-        for name in dirnames + filenames:
-            if os.path.islink(os.path.join(dirpath, name)):
-                return True
-    return False
-
-def replace_links(root):
-    for _pass in range(8):
-        links = []
-        for dirpath, dirnames, filenames in os.walk(root):
-            for name in dirnames + filenames:
-                path = os.path.join(dirpath, name)
-                if os.path.islink(path):
-                    links.append(path)
-        if not links:
-            return
-        progressed = False
-        for link in links:
-            raw = os.readlink(link)
-            if os.path.isabs(raw):
-                target = os.path.normpath(os.path.join(root, raw.lstrip("/")))
-            else:
-                target = os.path.normpath(os.path.join(os.path.dirname(link), raw))
-            if not under(root, target) or not os.path.isfile(target) or os.path.islink(target):
-                continue
-            os.remove(link)
-            shutil.copyfile(target, link)
-            os.chmod(link, os.stat(target).st_mode & 0o777)
-            progressed = True
-        if not progressed:
-            break
-    if has_link(root):
-        raise SystemExit("symlinks remain")
-
-if has_link(src):
-    if os.path.exists(dest):
-        shutil.rmtree(dest)
-    shutil.copytree(src, dest, symlinks=True)
-    replace_links(dest)
-    packed = dest
-else:
-    packed = src
+packed = sys.argv[1]
 
 hello_c = os.path.join(packed, "src", "hello.c")
 os.makedirs(os.path.dirname(hello_c), exist_ok=True)

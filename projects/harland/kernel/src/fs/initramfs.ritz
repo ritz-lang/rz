@@ -33,7 +33,7 @@ import ritzlib.result { Result }
 import ritzlib.option { Option }
 import fs.tar {
     TarEntry, TarWalker, TarImageError, TAR_TYPE_FILE, TAR_TYPE_FILE_ALT,
-    TAR_TYPE_DIRECTORY, TAR_TYPE_HARDLINK, tar_parse_header, tar_data_blocks,
+    TAR_TYPE_DIRECTORY, TAR_TYPE_HARDLINK, TAR_TYPE_SYMLINK, tar_parse_header, tar_data_blocks,
     tar_walker_new,
 }
 import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_get_device, virtio_blk_read }
@@ -172,6 +172,8 @@ fn load_image_entry(build: @&TreeBuild, entry: *TarEntry) -> i32
         return 0
     if entry.entry_type == TAR_TYPE_HARDLINK
         return stored_count(store_link(build, entry))
+    if entry.entry_type == TAR_TYPE_SYMLINK
+        return stored_count(store_symlink(build, entry))
     if (*entry).entry_type != TAR_TYPE_FILE and (*entry).entry_type != TAR_TYPE_FILE_ALT
         return 0
     if (*entry).size > MAX_FILE_SIZE
@@ -228,6 +230,8 @@ fn load_from_disk(build: @&TreeBuild, dev: *VirtioBlkDevice) -> Result<i32, Load
                 log_oversize(@entry)
         else if entry.entry_type == TAR_TYPE_HARDLINK
             entries_loaded += stored_count(store_link(build, @entry))
+        else if entry.entry_type == TAR_TYPE_SYMLINK
+            entries_loaded += stored_count(store_symlink(build, @entry))
 
         sector = sector + 1 + data_blocks
 
@@ -313,6 +317,39 @@ fn store_link(build: @&TreeBuild, entry: *TarEntry) -> Result<(), Errno>
             klog("\n" as StrView)
             return Err(Errno.NoEnt)
     store_file(build, entry.path(), bytes)
+
+# Store a symbolic-link entry: its target as the archive wrote it, never
+# rewritten, so a relative target stays relative to the link's directory.
+# The tree borrows the bytes and the header holding them is the loader's,
+# so they are copied to the kernel heap first, kept for the kernel's
+# lifetime as the runtime tree's other bytes are. A failure is logged here.
+fn store_symlink(build: @&TreeBuild, entry: *TarEntry) -> Result<(), Errno>
+    var abs_path_buf: [256]u8
+    let tar_path: StrView = entry.path()
+    let abs_len: i64 = tar_to_absolute_path(@tar_path, @abs_path_buf[0], 256)
+    if abs_len == 0
+        return Err(Errno.Exist)     # the root is a directory
+    let abs_bytes: [u8] = @abs_path_buf
+    let abs_path: StrView = abs_bytes[0..abs_len].as_strview()
+    let link: StrView = entry.link_path()
+    if link.is_empty()
+        return Err(Errno.NoEnt)
+    let copy: *u8 = kalloc(link.len as u64) as *u8
+    if copy == 0 as *u8
+        return Err(Errno.NoMem)
+    let target: Span<u8> = span_from_ptr<u8>(copy, link.len)
+    for i in 0..link.len
+        target[i] = link.get(i)
+    match build.add_symlink(abs_path, target)
+        Ok(_) => Ok(())
+        Err(e) =>
+            kfree(copy)
+            klog("[initramfs] link not loaded: " as StrView)
+            klog(abs_path)
+            klog(" error=" as StrView)
+            klog_dec(e as i64)
+            klog("\n" as StrView)
+            persist_checked(e)
 
 # Read a file's data from the disk TAR into a buffer the namespace adopts.
 fn load_file_from_disk(dev: *VirtioBlkDevice, build: @&TreeBuild, entry: *TarEntry,
