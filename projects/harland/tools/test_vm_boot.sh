@@ -47,7 +47,7 @@ fi
 . "$SCRIPT_DIR/accel.sh"
 # KVM would pass -cpu host. This machine has no SVM, so the guest would
 # never run and the boot would log nothing about it.
-accel_tcg "the guest runs under SVM and this host CPU has none" "qemu64,+svm,+npt"
+accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU"
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
 . "$HARLAND_DIR/tools/os_out.sh"

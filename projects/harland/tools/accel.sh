@@ -14,10 +14,20 @@
 # accel_timeout scales a boot cap for the chosen mode. Sourcing it also
 # sources qemu_epoll.sh: QEMU's main loop runs on epoll, not io_uring.
 #
+# HARLAND_SVM_CPU is the TCG CPU of a boot whose guest runs under SVM: TCG
+# has no host CPU with SVM to lend, so it is qemu64 with svm and npt, plus
+# every feature of the x86-64-v2 baseline harland binaries compile for
+# (build_pipeline.HARLAND_MARCH). TCG raises #UD on an instruction whose
+# CPUID bit the vCPU lacks, so a CPU short of the baseline stops the guest
+# at its first SSE4.1 instruction. Pass it as `accel_tcg REASON
+# "$HARLAND_SVM_CPU"`, with `,+extra` flags after it when a test needs more.
+#
 # tools/test_harland_accel_probe.py (projects/ritz/tools) holds every boot
 # script to this.
 
 . "$(dirname "${BASH_SOURCE[0]}")/qemu_epoll.sh"
+
+HARLAND_SVM_CPU="qemu64,+svm,+npt,+cx16,+lahf-lm,+popcnt,+pni,+ssse3,+sse4.1,+sse4.2"
 
 # detect_accel: ACCEL=kvm if QEMU really starts under KVM, else ACCEL=tcg
 # and ACCEL_WHY saying what stopped it.

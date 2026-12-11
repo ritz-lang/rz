@@ -6,7 +6,7 @@
 # so exit 0 powers the machine off.
 #
 # KVM on this host is the host CPU and that CPU has no SVM, so this forces
-# TCG's qemu64 with svm and npt. The tier-1 list does not name lx.
+# TCG on HARLAND_SVM_CPU (accel.sh). The tier-1 list does not name lx.
 #
 # Usage: tools/test_lx_l2_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
@@ -40,7 +40,7 @@ fi
 
 . "$SCRIPT_DIR/accel.sh"
 # KVM would pass -cpu host. This machine has no SVM.
-accel_tcg "the guest runs under SVM and this host CPU has none" "qemu64,+svm,+npt"
+accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU"
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
@@ -112,26 +112,30 @@ if [ ! -f "$LOG" ]; then
 fi
 
 python3 - "$LOG" <<'PY'
+import re
 import sys
 log = open(sys.argv[1], "rb").read()
 fail = False
-for bad in (b"KERNEL PANIC", b"EXCEPTION", b"[vm] exit"):
+# "lx: guest halted" follows lxk's report of a guest fault (`ud <rip>`).
+for bad in (b"KERNEL PANIC", b"EXCEPTION", b"[vm] exit", b"lx: guest halted"):
     if bad in log:
         print("FAIL: found", bad.decode())
         fail = True
-# Ordered markers. "a" and "b" are whole lines between cat's alpha and the
-# missing-file error, so a stray letter earlier in the boot does not count.
-# One marker: the newline between the lines is shared, so searching for
-# "\na\n" and then "\nb\n" misses the second.
-marks = [b"msg\n", b"alpha\n", b"/test/msg", b"\na\nb\n", b"can't open", b"No such file", b"Pid:", b"lx: done", b"[exit] init exited with code 0"]
+# Ordered markers. ls lists msg and busybox one per line, or in columns when
+# the console answers as a tty. "a" and "b" are whole lines between cat's
+# alpha and the missing-file error, so a stray letter earlier in the boot does
+# not count. One marker: the newline between the lines is shared, so
+# searching for "\na\n" and then "\nb\n" misses the second.
+marks = [rb"\nmsg\s+busybox\n", rb"alpha\n", rb"/test/msg", rb"\na\nb\n", rb"can't open",
+         rb"No such file", rb"Pid:", rb"lx: done", rb"\[exit\] init exited with code 0"]
 pos = 0
 for mark in marks:
-    at = log.find(mark, pos)
-    if at < 0:
+    found = re.compile(mark).search(log, pos)
+    if found is None:
         print("FAIL: missing", mark.decode())
         fail = True
         break
-    pos = at + len(mark)
+    pos = found.end()
 if fail:
     sys.exit(1)
 print("PASS: ls, cat, wc, sh -c, missing path, proc, init exit 0")

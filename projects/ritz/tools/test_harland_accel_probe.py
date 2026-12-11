@@ -16,6 +16,7 @@ script, naming the offenders, not one case per script (docs/TESTING.md).
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -25,9 +26,9 @@ HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parents[1] / "harland" / "tools"
 ACCEL_SH = TOOLS / "accel.sh"
 
-SOURCES = re.compile(r'^\s*\. "\$SCRIPT_DIR/accel\.sh"\s*$', re.M)
-SETUP = re.compile(r"^\s*accel_setup\b", re.M)
-TCG = re.compile(r'^\s*accel_tcg\s+"([^"]+)"', re.M)
+SOURCES = re.compile(r'^\s*\. "\$SCRIPT_DIR/accel\.sh"\s*$', re.MULTILINE)
+SETUP = re.compile(r"^\s*accel_setup\b", re.MULTILINE)
+TCG = re.compile(r'^\s*accel_tcg\s+"([^"]+)"', re.MULTILINE)
 CAP_USE = re.compile(r"\$\{BOOT_TIMEOUT\b")
 WEAK_PROBE = re.compile(r"\[\s*-r\s+/dev/kvm\s*\]")
 # The accelerator and CPU come from ACCEL_ARGS alone.
@@ -140,6 +141,60 @@ def test_accel_sh_chooses_and_announces_the_mode(tmp_path):
         if r.returncode != 0 or got != want:
             failures.append(f"{snippet} {env}: rc={r.returncode} {got!r} {r.stderr}")
     assert not failures, "\n".join(failures)
+
+
+# The SVM guest CPU.  TCG has no host CPU with SVM to borrow, so an SVM boot
+# runs qemu64 plus svm and npt.  Every harland binary, lxk the guest kernel
+# included, compiles for build_pipeline.HARLAND_MARCH, and TCG raises #UD on
+# an instruction whose CPUID bit the vCPU lacks: lxk's `pinsrb` (SSE4.1) in
+# stat_user stopped test_lx_l2 at its first guest.  So the SVM CPU names
+# each feature the march compiles for, defined once in accel.sh.
+QEMU_FLAG_OF_V2 = {
+    # x86-64-v2 feature: the QEMU -cpu flag that turns it on.
+    "cx16": "cx16", "lahf_lm": "lahf-lm", "popcnt": "popcnt", "sse3": "pni",
+    "ssse3": "ssse3", "sse4.1": "sse4.1", "sse4.2": "sse4.2",
+}
+SVM_CPU_VAR = "$HARLAND_SVM_CPU"
+
+
+def _svm_cpu() -> str:
+    (cpu,) = re.findall(r'^HARLAND_SVM_CPU="([^"$]*)"$', ACCEL_SH.read_text(), re.MULTILINE)
+    return cpu
+
+
+def test_harland_march_is_the_one_the_svm_cpu_covers():
+    # A new HARLAND_MARCH must bring its features to HARLAND_SVM_CPU.
+    build_pipeline = (HERE.parent / "build_pipeline.py").read_text()
+    assert re.search(r'^HARLAND_MARCH = "x86-64-v2"$', build_pipeline, re.MULTILINE)
+
+
+def test_svm_cpu_has_every_feature_harland_compiles_for():
+    model, *flags = _svm_cpu().split(",")
+    assert model == "qemu64"
+    missing = [f"+{flag}" for flag in ("svm", "npt", *QEMU_FLAG_OF_V2.values())
+               if f"+{flag}" not in flags]
+    assert not missing, f"HARLAND_SVM_CPU lacks {missing}"
+
+
+def test_every_svm_boot_uses_the_shared_cpu():
+    # A script that hand-writes qemu64 drifts from the march; l2 did.
+    offenders = []
+    for p in _boot_scripts():
+        for cpu in re.findall(r'^\s*accel_\w+\s+"[^"]*"\s+"([^"]*)"', _code(p), re.MULTILINE):
+            if "qemu64" in cpu or ("svm" in cpu and not cpu.startswith(SVM_CPU_VAR)):
+                offenders.append(f"{p.name}: {cpu!r} is not {SVM_CPU_VAR}[,+extra]")
+    assert not offenders, "\n".join(offenders)
+
+
+@pytest.mark.integration
+def test_qemu_knows_every_svm_cpu_flag():
+    qemu = shutil.which("qemu-system-x86_64")
+    if qemu is None:
+        pytest.skip("qemu-system-x86_64 not installed")
+    r = subprocess.run([qemu, "-accel", "tcg", "-machine", "pc", "-S", "-display", "none",
+                        "-nodefaults", "-monitor", "stdio", "-cpu", _svm_cpu() + ",+rdrand"],
+                       input="quit\n", capture_output=True, text=True, timeout=60, check=False)
+    assert r.returncode == 0 and "warning" not in r.stderr.lower(), r.stderr
 
 
 @pytest.mark.integration

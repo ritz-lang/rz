@@ -46,11 +46,9 @@ fi
 
 . "$SCRIPT_DIR/accel.sh"
 # KVM would pass -cpu host. This machine has no SVM.
-# qemu64 has SSE2. lx is compiled for x86-64-v2, whose copy loops use
-# SSE4.1. Without these flags that instruction shuts the guest down.
 # qemu64 does not advertise RDRAND. libcrypto's startup asks GetRandom,
 # and the kernel answers only when the CPU has it.
-accel_tcg "the guest runs under SVM and this host CPU has none" "qemu64,+svm,+npt,+ssse3,+sse4.1,+sse4.2,+popcnt,+rdrand"
+accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU,+rdrand"
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
 # ritz1 is the self-hosted compiler. ritz1_bootstrap only builds ritz1.

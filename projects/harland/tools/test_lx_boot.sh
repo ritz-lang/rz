@@ -6,7 +6,7 @@
 # pid 1, so exit 0 powers the machine off.
 #
 # KVM on this host is the host CPU and that CPU has no SVM, so this forces
-# TCG's qemu64 with svm and npt. The tier-1 list does not name lx.
+# TCG on HARLAND_SVM_CPU (accel.sh). The tier-1 list does not name lx.
 #
 # Usage: tools/test_lx_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
@@ -40,7 +40,7 @@ fi
 
 . "$SCRIPT_DIR/accel.sh"
 # KVM would pass -cpu host. This machine has no SVM.
-accel_tcg "the guest runs under SVM and this host CPU has none" "qemu64,+svm,+npt"
+accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU"
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
 . "$HARLAND_DIR/tools/os_out.sh"

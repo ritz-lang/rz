@@ -43,9 +43,7 @@ else
 fi
 
 . "$SCRIPT_DIR/accel.sh"
-# qemu64 has SSE2. lx is compiled for x86-64-v2, whose copy loops use
-# SSE4.1. Without these flags that instruction shuts the guest down.
-accel_tcg "the guest runs under SVM and this host CPU has none" "qemu64,+svm,+npt,+ssse3,+sse4.1,+sse4.2,+popcnt"
+accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU"
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
