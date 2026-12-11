@@ -11,12 +11,23 @@ well on a small frame and on a desktop monitor.
 
 | Frame width | Size | Cell | Grid at the size |
 |---|---|---|---|
-| 1280 or under | `SMALL_PX`, 16px | 11x23 | — |
-| above 1280 | `LARGE_PX`, 18px | 12x26 | 129x32 at 1600x900, 156x39 at 1920x1080 |
+| 1280 or under | `SMALL_PX`, 14px | 10x21 | — |
+| above 1280 | `LARGE_PX`, 16px | 11x23 | 145x39 at 1600x900, 174x46 at 1920x1080 |
 
 `LARGE_AT` in angelo's `src/mono.ritz` is the switch, `px_for` the choice
 and `MonoFont.face_for` the face it names. Any other size is one
 `MonoFont.face(px)` away (clamped to `MIN_PX..MAX_PX`).
+
+## Zoom
+
+A terminal pane zooms its text with Ctrl+`=` (or `+`, or the keypad's +) to
+grow it a pixel, Ctrl+`-` (or the keypad's -) to shrink it, and Ctrl+0 to
+return to the size its width picks. Shift is ignored. The size stays within
+`ZOOM_MIN_PX..ZOOM_MAX_PX` (10..32, `src/term/zoom.ritz`); `ScreenFaces`
+holds a face for every size in that range, so a zoom is a lookup. The grid
+and the shell's pty are re-laid at the new cell, and a size the user chose
+survives a resize of the surface. `prismterm` and the session's panes both
+zoom; the keys never reach the shell.
 
 ## The cell
 

@@ -25,10 +25,11 @@ import term.control { ControlPort, RelayError }
 import term.display {
     Buffer, DisplayPort, DisplayEvent, KeyInput,
 }
-import term.font { Face }
+import term.font { Face, ScreenFaces, px_for }
 import term.render { Renderer, Surface, Theme }
 import term.screen { Cells }
 import term.terminal { Terminal, TerminalRead }
+import term.zoom { Zoom, ZoomStep, zoom_step }
 import types.rect { Rect, Size }
 
 # One read from the shell's terminal; a burst is several up to DRAIN_BUDGET.
@@ -52,19 +53,32 @@ pub struct TermApp
     painted: Option<u32>    # the buffer the last frame went into; None before the first
     running: bool
     told_no_channel: bool   # a request found no control channel and was logged
+    faces: ScreenFaces      # every size a zoom can reach
+    zoom: Zoom
+    width: u32              # the surface's last size, for re-laying the grid on a zoom
+    height: u32
 
 impl TermApp
-    # A terminal for `terminal`, its grid `cols` by `rows`, painted with
-    # `face` in the translucent theme.
-    pub fn new(terminal: Terminal, cols: i64, rows: i64, face: Face) -> TermApp
+    # A terminal for `terminal`, its grid `cols` by `rows` on a surface
+    # `width` pixels wide, painted in the translucent theme with the face
+    # `faces` gives that width. The MonoFont behind `faces` must outlive it.
+    pub fn new(terminal: Terminal, cols: i64, rows: i64, faces: ScreenFaces, width: u32) -> TermApp
         TermApp {
             terminal: terminal,
             cells: Cells.new(cols, rows),
-            renderer: Renderer.new(face, Theme.translucent()),
+            renderer: Renderer.new(faces.for_width(width as i64), Theme.translucent()),
             painted: None,
             running: true,
             told_no_channel: false,
+            faces: faces,
+            zoom: Zoom.new(),
+            width: width,
+            height: 0,
         }
+
+    # The face the terminal draws with.
+    pub fn face(self: @TermApp) -> Face
+        self.renderer.face()
 
     # The shell on the pty.
     pub fn terminal(self: @&TermApp) -> @Terminal
@@ -96,13 +110,24 @@ impl TermApp
     pub fn stop(self: @&TermApp)
         self.terminal.stop()
 
-    # Take a new surface size from Configure: the grid is the number of whole
-    # cells that fit at `scale`, and the shell's pty follows it so it wraps
-    # where it draws. The grid marks every row dirty.
-    pub fn configure(self: @&TermApp, width: u32, height: u32, scale: u32)
-        let s: i64 = if scale < 1 then 1 else scale as i64
-        let cell_w: i64 = self.renderer.face().cell_w() * s
-        let cell_h: i64 = self.renderer.face().cell_h() * s
+    # Take a new surface size from Configure: the face is the zoom's size for
+    # that width, the grid is the number of whole cells that fit, and the
+    # shell's pty follows it so it wraps where it draws. The grid marks
+    # every row dirty.
+    pub fn configure(self: @&TermApp, width: u32, height: u32)
+        self.width = width
+        self.height = height
+        self.layout()
+
+    # Draw at the zoom's size for the surface's width and fit the grid and
+    # the pty to the surface.
+    fn layout(self: @&TermApp)
+        let face: Face = self.faces.at_px(self.zoom.px(px_for(self.width as i64)))
+        self.renderer.set_face(face)
+        let cell_w: i64 = face.cell_w()
+        let cell_h: i64 = face.cell_h()
+        let width: u32 = self.width
+        let height: u32 = self.height
         var c: i64 = if width == 0 then MIN_COLS else (width as i64 / cell_w)
         var r: i64 = if height == 0 then MIN_ROWS else (height as i64 / cell_h)
         if c < MIN_COLS
@@ -115,6 +140,7 @@ impl TermApp
             r = MAX_ROWS
         let changed: bool = c != self.cells.cols() or r != self.cells.rows()
         self.cells.resize(c, r)
+        self.cells.repaint_all()
         if changed
             self.terminal.resize(c, r)
 
@@ -156,6 +182,12 @@ impl TermApp
                 self.cells.scroll(request)
                 return true
             None => pass
+        match zoom_step(key.code, key.mods)
+            Some(step) =>
+                if not key.pressed
+                    return false
+                return self.zoom_by(step)
+            None => pass
         let flags: u32 = self.cells.key_flags()
         let typed: KeyBytes = encode_key(key.code, key.mods, key_action(@key), flags)
         if typed.len == 0
@@ -175,6 +207,15 @@ impl TermApp
                 self.told_no_channel = true
             _ => pass
         eprint("prismterm: cannot relay {request}: {e.describe()}\n")
+
+    # Resize the text one `step`, reflowing the grid and the pty. True when
+    # the size changed. A zoom key is the terminal's own and never reaches
+    # the shell.
+    fn zoom_by(self: @&TermApp, step: ZoomStep) -> bool
+        if not self.zoom.apply(step, px_for(self.width as i64))
+            return false
+        self.layout()
+        true
 
 # Send each session-control request the program printed since the last call
 # to `control`, oldest first, and log what became of it. The number sent.
@@ -243,7 +284,7 @@ fn same_buffer(painted: Option<u32>, id: u32) -> bool
 pub fn handle<D: DisplayPort>(app: @&TermApp, display: @&D, event: DisplayEvent) -> bool
     match event
         DisplayEvent.Configure(c) =>
-            app.configure(c.width, c.height, c.scale)
+            app.configure(c.width, c.height)
             display.ack_configure(c.serial)
             true
         DisplayEvent.Key(k) => app.key(k)
@@ -276,7 +317,7 @@ pub fn step<D: DisplayPort>(app: @&TermApp, display: @&D) -> bool
 pub fn run<D: DisplayPort, C: ControlPort>(app: @&TermApp, display: @&D, control: @&C)
     display.set_title("prismterm")
     let size: Size = display.size()
-    app.configure(size.width, size.height, 1)
+    app.configure(size.width, size.height)
     while app.running
         var changed: bool = step(app, display)
         if relay(app, control) > 0
