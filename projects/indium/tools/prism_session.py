@@ -125,6 +125,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 FBCON_TOOLS = HERE.parents[1] / "harland" / "tools"
 FONT_SRC = ROOT / "projects" / "angelo" / "src" / "mono.ritz"
+# The faces' cell sizes (FONT_CELL_W_LARGE, ...).
+FONT_DATA_SRC = ROOT / "projects" / "angelo" / "src" / "mono_data.ritz"
 # The face prism rasterizes, and angelo's tool that rasterizes it the same way.
 MONO_TTF = ROOT / "projects" / "angelo" / "fonts" / "JetBrainsMonoNL-Regular.ttf"
 MONO_FACE_BIN = ROOT / "projects" / "angelo" / "build" / "debug" / "mono-face"
