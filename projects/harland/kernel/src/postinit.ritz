@@ -18,9 +18,14 @@ import mm.pmm {
     pmm_range_has_free, pmm_kernel_phys_end, pmm_fail_allocs_after,
     pmm_fail_allocs_off
 }
-import mm.vmm { PTE_PRESENT, PTE_ACCESSED, PTE_DIRTY, PTE_ADDR_MASK, PTE_WRITABLE, DRV_MMIO_BASE, DRV_DMA_BASE, vmm_map_page, vmm_unmap_page, vmm_virt_to_phys, phys_to_virt, vmm_create_user_pml4, vmm_free_pml4, vmm_pte_in }
+import mm.vmm {
+    PTE_PRESENT, PTE_USER, PTE_ACCESSED, PTE_DIRTY, PTE_ADDR_MASK, PTE_WRITABLE,
+    DRV_MMIO_BASE, DRV_DMA_BASE, vmm_map_page, vmm_unmap_page, vmm_virt_to_phys,
+    phys_to_virt, vmm_create_user_pml4, vmm_free_pml4, vmm_pte_in,
+    vmm_read_pml4_entry, vmm_kernel_pml4, vmm_pml4_index
+}
 import mm.heap {
-    KERNEL_VIRT_BASE, HEAP_END, HEAP_MAX_SIZE, kalloc, kfree, heap_get_free,
+    KERNEL_VIRT_BASE, HEAP_START, HEAP_END, HEAP_MAX_SIZE, kalloc, kfree, heap_get_free,
     heap_check, heap_grown_pages
 }
 import ipc.message { Message, MSG_FLAG_NONE }
@@ -252,11 +257,27 @@ fn heap_growth_self_test() -> bool
     klog("\n")
     window.kept() == 0
 
-# Requests the heap's window can't hold are refused with null, and the heap
-# takes no page for them and still serves after.
+# The heap's window holds every frame the PMM has, so RAM, not the window,
+# is what bounds the kernel heap; and its PML4 slot is not user-reachable.
+fn heap_window_self_test() -> bool
+    let window_pages: u64 = HEAP_MAX_SIZE / PAGE_SIZE
+    let ram_pages: u64 = pmm_get_total_pages()
+    let slot: u64 = vmm_read_pml4_entry(vmm_kernel_pml4(), vmm_pml4_index(HEAP_START))
+    let kernel_only: bool = (slot & PTE_PRESENT) != 0 and (slot & PTE_USER) == 0
+    klog("  window: ")
+    klog_dec(window_pages as i64)
+    klog(" pages for ")
+    klog_dec(ram_pages as i64)
+    klog(" pages of RAM, PML4 entry ")
+    klog_hex(slot)
+    klog("\n")
+    window_pages >= ram_pages and kernel_only
+
+# Requests more than the free RAM, or than a u64 can size, are refused with
+# null, and the heap takes no page for them and still serves after.
 fn heap_ceiling_self_test() -> bool
     let before: PageMark = page_mark()
-    let past_window: *u8 = kalloc(HEAP_MAX_SIZE - PAGE_SIZE)
+    let past_ram: *u8 = kalloc(pmm_get_free_pages() * PAGE_SIZE + HEAP_GROWTH_TEST_BYTES)
     let unrepresentable: *u8 = kalloc(HEAP_UNREPRESENTABLE_BYTES)
     let window = PageWindow { before: before, after: page_mark() }
     let after: *u8 = kalloc(HEAP_GROWTH_TEST_BYTES)
@@ -267,7 +288,7 @@ fn heap_ceiling_self_test() -> bool
         klog("  kalloc after the refusals failed\n")
         return false
     kfree(after)
-    let refused: bool = past_window == null and unrepresentable == null
+    let refused: bool = past_ram == null and unrepresentable == null
     refused and window.heap_grew() == 0 and window.kept() == 0
 
 # A growth the PMM cuts short fails, and the frames it did take are free
@@ -314,11 +335,12 @@ fn heap_self_test() -> bool
     kfree(alloc3)
     if alloc4 != 0 as *u8
         kfree(alloc4)
+    let window: bool = heap_window_self_test()
     let grown: bool = heap_growth_self_test()
     let ceiling: bool = heap_ceiling_self_test()
     let short_growth: bool = heap_short_growth_self_test()
     let intact: bool = alloc4 != 0 as *u8 and read_back == HEAP_TEST_PATTERN and heap_check() == 0
-    return intact and grown and ceiling and short_growth
+    return intact and window and grown and ceiling and short_growth
 
 # One message from endpoint A to endpoint B: type, sender and payload arrive.
 fn ipc_self_test(pair: ChannelPair) -> bool

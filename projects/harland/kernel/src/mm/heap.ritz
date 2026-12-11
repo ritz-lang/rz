@@ -5,24 +5,25 @@
 #
 # Depends on PMM for physical pages and VMM for mapping them.
 
+import ritzlib.result { Result }
 import klog { klog, klog_hex, klog_dec }
 import serial { StrView }
-import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page }
-import mm.vmm { PTE_WRITABLE, vmm_map_page }
+import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page, pmm_get_free_pages }
+import mm.vmm { PTE_WRITABLE, vmm_map_page, vmm_init_kernel_slot }
 
 # ============================================================================
 # Heap Configuration
 # ============================================================================
 
-# boot.s maps the kernel's 1 GiB at KERNEL_VIRT_BASE with 2 MiB pages
-# (PDPT[510] of PML4[511]). The heap owns the 1 GiB above it, PDPT[511],
-# mapped 4 KiB at a time as it grows, except that span's last 2 MiB:
-# HEAP_END is the first address past the heap, so heap_end + PAGE_SIZE
-# never wraps 2^64, and the page there is free for the VMM self-test.
+# The heap owns PML4[258], 512 GiB, as much as the physmap reaches: RAM
+# bounds the heap, never its window. It is mapped 4 KiB at a time as it
+# grows, except the slot's last 2 MiB, past HEAP_END, which the VMM
+# self-test maps. kheap_init gives the slot its PDPT before any process
+# PML4 copies the kernel half, so every process sees the heap's growth.
 
 pub const KERNEL_VIRT_BASE: u64 = 0xFFFFFFFF80000000
-pub const HEAP_START: u64 = 0xFFFFFFFFC0000000
-pub const HEAP_MAX_SIZE: u64 = 0x3FE00000  # 1 GiB less 2 MiB
+pub const HEAP_START: u64 = 0xFFFF810000000000
+pub const HEAP_MAX_SIZE: u64 = 0x7FFFE00000  # 512 GiB less 2 MiB
 pub const HEAP_END: u64 = HEAP_START + HEAP_MAX_SIZE
 const HEAP_BLOCK_MAGIC: u64 = 0x4845415042434B21
 
@@ -48,10 +49,10 @@ var heap_initialized: bool = false
 # PMM pages heap_expand has taken since kheap_init (heap_grown_pages).
 var heap_grown: u64 = 0
 
-# The span one page table maps. The heap's range is 1 GiB aligned and
-# nothing else maps in it, so past kheap_init the only table its growth
-# allocates is a page table, one each time it reaches a new span.
+# The spans one page table and one page directory map. Past kheap_init the
+# heap's growth allocates a table each time it enters a new span of either.
 const PAGE_TABLE_SPAN: u64 = 0x200000
+const PAGE_DIRECTORY_SPAN: u64 = 0x40000000
 
 # Minimum block size (header + some data)
 # NOTE: Using larger minimum to avoid tight splits that may cause issues
@@ -65,48 +66,52 @@ const FREE_LIST_WALK_LIMIT: i32 = 10000
 # Heap Initialization
 # ============================================================================
 
-# Initialize the heap with an initial size
-pub fn kheap_init(initial_pages: u64) -> i32
-    if heap_initialized
-        return -1
+# Why kheap_init could not set the heap up.
+pub enum HeapInitError
+    AlreadyInitialized
+    NoSlot                      # no frame for the slot's PDPT
+    NoFrame                     # the PMM ran out before `initial_pages`
+    NoMapping                   # the VMM could not map an initial page
 
+# Set the heap up with `initial_pages` mapped as one free block.
+pub fn kheap_init(initial_pages: u64) -> Result<(), HeapInitError>
+    if heap_initialized
+        return Err(HeapInitError.AlreadyInitialized)
+    if not vmm_init_kernel_slot(HEAP_START)
+        return Err(HeapInitError.NoSlot)
     heap_start = HEAP_START
     heap_end = heap_start
 
-    # Map initial pages
     var i: u64 = 0
     while i < initial_pages
         let phys: u64 = pmm_alloc_page()
         if phys == 0
-            return -1
-        let virt: u64 = heap_end
-        let result: i32 = vmm_map_page(virt, phys, PTE_WRITABLE)
-        if result != 0
+            return Err(HeapInitError.NoFrame)
+        if vmm_map_page(heap_end, phys, PTE_WRITABLE) != 0
             pmm_free_page(phys)
-            return -1
+            return Err(HeapInitError.NoMapping)
         heap_end = heap_end + PAGE_SIZE
         i = i + 1
 
-    # Create initial free block
     let block: *HeapBlock = heap_start as *HeapBlock
-    (*block).next = 0
-    (*block).size = heap_end - heap_start
-    (*block).magic = HEAP_BLOCK_MAGIC
-    (*block).flags = 1
+    block.next = 0
+    block.size = heap_end - heap_start
+    block.magic = HEAP_BLOCK_MAGIC
+    block.flags = 1
 
     heap_free_list = heap_start
     heap_initialized = true
-
-    return 0
+    Ok(())
 
 # Pages the heap's window still has room for past heap_end.
 fn heap_window_pages_left() -> u64
     (HEAP_END - heap_end) / PAGE_SIZE
 
 # Map up to `pages` new pages at heap_end; the count actually mapped. None
-# past the window, and fewer when the PMM or the VMM runs out.
+# past the window or past the PMM's free frames, so a request RAM can't hold
+# takes nothing from it; fewer when the PMM or the VMM runs out part way.
 fn heap_expand(pages: u64) -> u64
-    if pages > heap_window_pages_left()
+    if pages > heap_window_pages_left() or pages > pmm_get_free_pages()
         return 0
     var i: u64 = 0
     while i < pages
@@ -120,6 +125,8 @@ fn heap_expand(pages: u64) -> u64
         heap_end = heap_end + PAGE_SIZE
         heap_grown = heap_grown + 1
         if (virt - HEAP_START) % PAGE_TABLE_SPAN == 0
+            heap_grown = heap_grown + 1
+        if (virt - HEAP_START) % PAGE_DIRECTORY_SPAN == 0
             heap_grown = heap_grown + 1
         i = i + 1
     pages
