@@ -1333,16 +1333,19 @@ def test_wallpaper_check_skips_the_desktop_indicator():
 def test_v1_login_times_each_key_of_both_wrong_passwords():
     """The session boots (`make prism`'s mode) type each wrong password one
     key at a time, timed send-key to frame, at the first login and at the
-    login after the logout; the gate requires both KEYLAG lines, and
-    PRISM_ACCEL=kvm boots them on KVM too. The budget is 250 ms under TCG,
-    50 ms under KVM; prism_m1.py shares the helpers."""
+    login after the logout; the gate requires both KEYLAG lines, on KVM
+    where the host has it (accel.sh). The budget is 250 ms under TCG,
+    100 ms under KVM; prism_m1.py shares the helpers. Read from guest
+    memory, KVM keys took 1-45 ms on a quiet host and up to 66 ms beside a
+    gate's unit tests, so the KVM budget holds a loaded gate and is still
+    well inside TCG's."""
     ps = _prism_session()
     for argv, kvm in ((["-cpu", "Haswell-v1"], False), (["-enable-kvm"], True),
                       (["-accel", "kvm"], True), (["-accel", "tcg"], False),
                       (["-machine", "q35,accel=kvm"], True),
                       (["-machine", "q35,kernel-irqchip=split"], False)):
         assert ps.uses_kvm(argv) == kvm, argv
-    assert ps.key_budget_ms(["-enable-kvm"], None) == 50.0
+    assert ps.key_budget_ms(["-enable-kvm"], None) == 100.0
     assert ps.key_budget_ms([], None) == 250.0
     assert ps.key_budget_ms([], 75.0) == 75.0
     assert ps.key_tokens("n o p e ret") == ["n", "o", "p", "e"]
@@ -1373,7 +1376,8 @@ def test_v1_login_times_each_key_of_both_wrong_passwords():
 
     source = (INDIUM / "tools" / "prism_session.py").read_text()
     for tag in ("login", "relogin"):
-        call = f'type_timed(qmp, shots, art, face, WRONG, "{tag}", key_budget, deadline)'
+        call = (f'type_timed(qmp, shots, art, face, WRONG, "{tag}", key_budget, deadline, '
+                f'serial_log)')
         assert source.count(call) == 1, tag
         # Each login's keys are timed after the same settle (AGAST #6106):
         # the relogin's first key right after the logout is not the login's.
@@ -1384,11 +1388,196 @@ def test_v1_login_times_each_key_of_both_wrong_passwords():
     assert "fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(WRONG))" not in source
     text = BOOT_SCRIPT.read_text()
     assert '"KEYLAG login" "KEYLAG relogin"' in text, text
-    boot = text[text.index("boot() {"):text.index("# M1.5: the split session")]
-    assert "accel" in boot, boot
+    assert '"${ACCEL_ARGS[@]}" -smp 4' in text, "the session machine boots on accel.sh's choice"
     m1 = (INDIUM / "tools" / "prism_m1.py").read_text()
     for name in ("def uses_kvm", "def key_budget_ms", "def key_tokens", "KEY_BUDGET_TCG_MS = "):
         assert name not in m1, f"prism_m1.py duplicates {name}"
+
+
+# --------------------------------------------------------------------------
+# The key timings' field probe
+# --------------------------------------------------------------------------
+
+# QEMU's std VGA as query-pci reports it, BAR 0 its linear framebuffer.
+_LFB = 0x80000000
+
+
+def _pci_device(vendor: int, device: int, cls: int, bar0: int, bridge=None) -> dict:
+    dev = {"class_info": {"class": cls}, "id": {"vendor": vendor, "device": device},
+           "regions": [{"bar": 0, "type": "memory", "address": bar0, "size": 16 << 20}]}
+    if bridge is not None:
+        dev["pci_bridge"] = {"devices": bridge}
+    return dev
+
+
+class _FakeVga:
+    """A machine's screen as QMP sees it: `query-pci`, `pmemsave` of the
+    32-bpp XRGB framebuffer at `lfb` (rows `stride` bytes apart), and
+    `screendump` of the same pixels as a PPM. `pci` is query-pci's devices;
+    `skew` makes the screendump show other pixels than the framebuffer, as
+    a display that is not the VGA's would."""
+
+    def __init__(self, width: int, height: int, pci: list[dict], stride: int | None = None,
+                 skew: bool = False):
+        self.width, self.height = width, height
+        self.stride = stride or width * 4
+        self.fb = bytearray(self.stride * height)
+        for i in range(0, len(self.fb), 4):
+            self.fb[i:i + 4] = bytes((i // 4 % 251, i // 4 % 241, i // 4 % 239, 0))
+        self.pci, self.skew = pci, skew
+        self.calls: list[str] = []
+
+    def put(self, x: int, y: int, rgb: tuple[int, int, int]) -> None:
+        r, g, b = rgb
+        self.fb[y * self.stride + x * 4:y * self.stride + x * 4 + 4] = bytes((b, g, r, 0))
+
+    def call(self, cmd: str, **args) -> dict:
+        self.calls.append(cmd)
+        if cmd == "query-pci":
+            return {"return": [{"bus": 0, "devices": self.pci}]}
+        if cmd == "pmemsave":
+            off = args["val"] - _LFB
+            if off < 0 or off + args["size"] > len(self.fb):
+                return {"error": {"desc": "out of range"}}
+            Path(args["filename"]).write_bytes(bytes(self.fb[off:off + args["size"]]))
+            return {"return": {}}
+        if cmd == "screendump":
+            rgb = bytearray()
+            for y in range(self.height):
+                for x in range(self.width):
+                    b, g, r, _ = self.fb[y * self.stride + x * 4:y * self.stride + x * 4 + 4]
+                    rgb += bytes((r ^ 0xFF, g, b) if self.skew else (r, g, b))
+            Path(args["filename"]).write_bytes(
+                f"P6\n{self.width} {self.height}\n255\n".encode() + bytes(rgb))
+            return {"return": {}}
+        raise AssertionError(cmd)
+
+
+_STD_VGA = _pci_device(0x1234, 0x1111, 0x0300, _LFB)
+
+
+@pytest.mark.unit
+def test_field_probe_reads_the_field_straight_from_the_vga_framebuffer(tmp_path):
+    """Under KVM a key reaches the screen well inside 50 ms, but a 1600x900
+    screendump costs 25-45 ms and a 1920x1080 one more, so a probe that
+    screendumps measures itself. The key timings read the field's rows out
+    of QEMU's std VGA framebuffer with pmemsave instead, once its bytes are
+    proved to be the screendump's: the same pixels, a fraction of the cost.
+    The VGA is found by query-pci, behind a bridge too."""
+    ps = _prism_session()
+    assert ps.vga_lfb_address(_FakeVga(8, 6, [_STD_VGA])) == _LFB
+    behind = [_pci_device(0x8086, 0x29c0, 0x0604, 0, bridge=[_STD_VGA])]
+    assert ps.vga_lfb_address(_FakeVga(8, 6, behind)) == _LFB
+    vgpu = _pci_device(0x1af4, 0x1050, 0x0380, 0xc0000000)
+    assert ps.vga_lfb_address(_FakeVga(8, 6, [vgpu])) is None
+
+    vga = _FakeVga(16, 10, [_STD_VGA])
+    rect = (3, 2, 5, 4)
+    probe = ps.FieldProbe(vga, tmp_path / "key.ppm", rect)
+    assert probe.how == "framebuffer", probe.how
+    w, h, rgb = ps.screendump(vga, tmp_path / "check.ppm")
+    assert probe.read() == ps.rect_rgb(w, rgb, rect)
+    vga.calls.clear()
+    before = probe.read()
+    assert vga.calls == ["pmemsave"], vga.calls
+    vga.put(0, 0, (1, 2, 3))  # outside the field: not a key
+    assert probe.read() == before
+    vga.put(5, 4, (1, 2, 3))  # inside it
+    after = probe.read()
+    assert after != before
+    w, h, rgb = ps.screendump(vga, tmp_path / "check.ppm")
+    assert after == ps.rect_rgb(w, rgb, rect)
+
+
+@pytest.mark.unit
+def test_field_probe_screendumps_what_it_cannot_prove_from_the_framebuffer(tmp_path):
+    """A machine with no std VGA (the virtio-gpu boot), or one whose
+    framebuffer bytes are not the screendump's (another stride, another
+    display), is read from the screendump, as before: the probe never
+    times a key on pixels it has not checked are the screen's."""
+    ps = _prism_session()
+    rect = (1, 1, 4, 3)
+    vgpu = _pci_device(0x1af4, 0x1050, 0x0380, 0xc0000000)
+    for vga in (_FakeVga(12, 8, [vgpu]), _FakeVga(12, 8, [_STD_VGA], stride=64),
+                _FakeVga(12, 8, [_STD_VGA], skew=True)):
+        probe = ps.FieldProbe(vga, tmp_path / "key.ppm", rect)
+        assert probe.how == "screendump", probe.how
+        w, h, rgb = ps.screendump(vga, tmp_path / "check.ppm")
+        assert probe.read() == ps.rect_rgb(w, rgb, rect)
+        vga.calls.clear()
+        probe.read()
+        assert vga.calls == ["screendump"], vga.calls
+
+
+@pytest.mark.unit
+def test_field_probe_reads_a_virtio_gpu_field_from_the_guest_frame(tmp_path):
+    """A virtio-gpu has no framebuffer BAR: the device presents a guest
+    frame, which the kernel logs on COM1 (`Frame: 0x<phys>, <pitch> bytes a
+    row`) beside its scanout. Given that, the probe reads the field out of
+    the guest frame, proved against a screendump as on VGA; a pitch that
+    is not the frame's falls back to the screendump."""
+    ps = _prism_session()
+    log = ("  [OK] VirtIO GPU\n      Scanout 0: 1920x1080, 1 scanouts, 0 capsets\n"
+           "      Frame: 0x80000000, 64 bytes a row\n      Features: ...\n")
+    assert ps.guest_frame(log) == (_LFB, 64)
+    assert ps.guest_frame("  [OK] VirtIO GPU\n") is None
+    serial = tmp_path / "serial.log"
+    serial.write_text(log)
+    argv = ["-vga", "none", "-serial", f"file:{serial}", "-display", "none"]
+    assert ps.serial_file(argv) == serial
+    assert ps.serial_file(["-serial", "none"]) is None
+
+    vgpu = _pci_device(0x1af4, 0x1050, 0x0380, 0xc0000000)
+    rect = (2, 1, 5, 3)
+    machine = _FakeVga(16, 8, [vgpu], stride=64)
+    probe = ps.FieldProbe(machine, tmp_path / "key.ppm", rect, frame=(_LFB, 64))
+    assert probe.how == "guest frame", probe.how
+    w, h, rgb = ps.screendump(machine, tmp_path / "check.ppm")
+    assert probe.read() == ps.rect_rgb(w, rgb, rect)
+    machine.put(3, 2, (9, 9, 9))
+    w, h, rgb = ps.screendump(machine, tmp_path / "check.ppm")
+    assert probe.read() == ps.rect_rgb(w, rgb, rect)
+    probe = ps.FieldProbe(machine, tmp_path / "key.ppm", rect, frame=(_LFB, 48))
+    assert probe.how == "screendump", probe.how
+
+    # The line the probe reads is the kernel's, after the scanout line.
+    gpu = (PROJECTS / "harland" / "kernel" / "src" / "drivers" / "virtio" / "gpu.ritz").read_text()
+    boot = gpu[gpu.index("pub fn virtio_gpu_boot()"):]
+    assert 'klog("      Frame: 0x")' in boot and 'klog(" bytes a row\\n")' in boot, boot[:1500]
+
+
+@pytest.mark.unit
+def test_every_key_timing_reads_the_field_through_the_probe():
+    """The v1 login (login, relogin) and the M1.5 greeter time their keys on
+    FieldProbe reads, and say which read they timed on."""
+    ps_src = (INDIUM / "tools" / "prism_session.py").read_text()
+    m1_src = (INDIUM / "tools" / "prism_m1.py").read_text()
+    for name, src, fn in (("prism_session.py", ps_src, "def type_timed("),
+                          ("prism_m1.py", m1_src, "def key_to_frame(")):
+        body = src[src.index(fn):]
+        body = body[:body.index("\ndef ", 1) if "\ndef " in body[1:] else len(body)]
+        assert "FieldProbe(" in body, name
+        assert ".read()" in body, name
+        assert "probe.how" in src, name
+
+
+@pytest.mark.unit
+def test_gate_overlaps_the_prism_stages_as_pooled_boot_steps():
+    """The Prism stages run as several `Boot ...` steps, so the boot pool
+    overlaps them beside the gate's other boots instead of ~10 minutes in
+    one step. Each step names its stages, so a stage added to
+    ALL_STAGES must be placed in a step, and no step runs more than a third
+    of them."""
+    steps = _steps()
+    prism = [steps[i] for i in _indices(steps, BOOT_SCRIPT_PATH)]
+    assert len(prism) >= 4, [s["name"] for s in prism]
+    assert len({s["name"] for s in prism}) == len(prism)
+    for step in prism:
+        assert step["name"].startswith("Boot "), step["name"]
+        assert re.search(r"PRISM_STAGES=", step["run"]), step["run"]
+        assert len(_step_stages(step["run"])) <= len(_all_stages()) // 3, step["name"]
+    text = BOOT_SCRIPT.read_text()
+    assert "PRISM_ACCEL" not in text, "the accelerator is accel.sh's choice"
 
 
 def _decode_by_pixel(width, height, rgb, face, origin, cols, rows):
