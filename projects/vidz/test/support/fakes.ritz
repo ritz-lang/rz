@@ -1,0 +1,135 @@
+# The player tests' fakes: an audio output whose clock moves only when the
+# player waits, a screen and a log that record, and the clip's frames as
+# tools/vidz_clip.py draws them.
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import imaging.image { Image, Rgba }
+import media.clock { Clock }
+
+import vidz.frame { frame_sum }
+import vidz.player { AudioOut, PlayLog, Screen }
+
+pub const RATE: i64 = 48000
+pub const CLIP_FRAMES: i64 = 4
+pub const CLIP_WIDTH: i64 = 160
+pub const CLIP_HEIGHT: i64 = 120
+pub const FRAME_SAMPLES: i64 = 1920         # output frames a video frame lasts at 25 fps
+const MICROS_PER_SECOND: i64 = 1000000
+const BLOCK: i64 = 8
+const STAMP_ROWS: i64 = 2
+const STAMP_CELL: i64 = 2
+const STAMP_BITS: i64 = 10
+const STAMP_ON: u8 = 224
+const STAMP_OFF: u8 = 32
+
+# An output that plays only when waited on: at least `min_step` frames a
+# wait, as a machine too slow to wake on time would.
+pub struct FakeOut
+    queued_total: i64
+    played: i64
+    min_step: i64
+
+impl FakeOut
+    pub fn new(min_step: i64) -> FakeOut
+        FakeOut { queued_total: 0, played: 0, min_step: min_step }
+
+impl Clock for FakeOut
+    fn played(self: @FakeOut) -> i64
+        self.played
+
+    fn rate(self: @FakeOut) -> i64
+        RATE
+
+impl AudioOut for FakeOut
+    fn queue(self: @&FakeOut, pcm: [i16]) -> Result<(), Errno>
+        self.queued_total += pcm.len / 2
+        Ok(())
+
+    fn queued(self: @&FakeOut) -> Result<i64, Errno>
+        Ok(self.queued_total - self.played)
+
+    fn wait(self: @&FakeOut, us: i64)
+        var frames: i64 = us * RATE / MICROS_PER_SECOND
+        if frames < self.min_step
+            frames = self.min_step
+        let left: i64 = self.queued_total - self.played
+        self.played += if frames < left then frames else left
+
+    fn finish(self: @&FakeOut) -> Result<(), Errno>
+        self.played = self.queued_total
+        Ok(())
+
+# A screen that counts what it is shown.
+pub struct FakeScreen
+    shown: i64
+    width: i64
+    height: i64
+
+impl Screen for FakeScreen
+    fn show(self: @&FakeScreen, frame: @Image) -> Result<(), Errno>
+        self.shown += 1
+        self.width = frame.width
+        self.height = frame.height
+        Ok(())
+
+# One frame the log was told was shown.
+pub struct Shown
+    number: i64
+    played: i64
+    sum: u32
+
+# A log that keeps what it is told.
+pub struct FakeLog
+    shown: Vec<Shown>
+    dropped: i64
+
+impl FakeLog
+    pub fn new() -> FakeLog
+        FakeLog { shown: vec_new<Shown>(), dropped: 0 }
+
+impl PlayLog for FakeLog
+    fn shown(self: @&FakeLog, number: i64, played: i64, sum: u32)
+        self.shown.push(Shown { number: number, played: played, sum: sum })
+
+    fn dropped(self: @&FakeLog, number: i64)
+        self.dropped += 1
+
+# The grey level of block (bx, by) of frame `frame`: the frame number in
+# binary across the top, a pattern that moves with the frame below.
+fn block_level(frame: i64, bx: i64, by: i64) -> u8
+    if by < STAMP_ROWS
+        let bit: i64 = bx / STAMP_CELL
+        if bit < STAMP_BITS and ((frame >> (STAMP_BITS - 1 - bit)) & 1) == 1
+            return STAMP_ON
+        return STAMP_OFF
+    (28 + (bx * 13 + by * 7 + frame * 5) % 200) as u8
+
+# frame_sum of clip frame `frame` as drawn, before any codec.
+[[test_helper]]
+pub fn clip_frame_sum(frame: i64) -> u32
+    var image: Image = match Image.blank(CLIP_WIDTH, CLIP_HEIGHT)
+        Ok(i) => i
+        Err(_) =>
+            assert false, "a clip-sized image"
+            return 0
+    for y in 0..CLIP_HEIGHT
+        for x in 0..CLIP_WIDTH
+            let v: u8 = block_level(frame, x / BLOCK, y / BLOCK)
+            image.set_pixel(x, y, Rgba { r: v, g: v, b: v, a: 255 })
+    frame_sum(@image)
+
+# The bytes of test/fixtures/`name`. Fails the calling test when it does not read.
+[[test_helper]]
+pub fn fixture(name: StrView) -> String
+    var path: String = string_new()
+    format_into(@&path, "test/fixtures/{name}")
+    match read_file(path.as_view())
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the fixture reads"
+            string_new()

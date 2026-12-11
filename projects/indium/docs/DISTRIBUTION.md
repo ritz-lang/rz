@@ -1051,8 +1051,10 @@ Init arguments (after `--`), read by indium's `init`:
 | `mode=prism-v2` | start the split session, `/bin/prismd --broker` + `/bin/prism-session` (which runs `/bin/prism-greeter`, then one fullscreen `/bin/prismterm` after a login, and the greeter again when it exits), falling back to `/bin/prism_session` when the v2 binaries or a grant are missing or either process exits; stay alive |
 | `mode=test suite=NAME` | run the suite (`tier1`, or `all`); print the summary; power off |
 | `run=PATH [ARG...]` | spawn `PATH` with the remaining arguments, print `[init] run PATH exited N`, power off |
+| `mode=prismd` | `/bin/prismd` with `/bin/prism_client` as its one client, granted the display endpoint on stdin; power off when the client exits (the prism boot test's prismd stage) |
+| `client=PATH [ARG...]` | the same, with `PATH` and the remaining arguments as the client (the vidz boot test: `client=/bin/vidz /test/vidz/clip.avi`) |
 
-A word init does not read, an unknown mode or suite, or `run=` with no
+A word init does not read, an unknown mode or suite, or `run=` or `client=` with no
 path is printed (`[init] boot cmdline: WORD: REASON`) and init exits 1,
 which powers off: a typo never boots the wrong mode. `init_interactive`
 and `init_prism` remain as one-line entries calling the same modes

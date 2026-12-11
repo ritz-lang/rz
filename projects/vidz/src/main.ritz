@@ -1,0 +1,264 @@
+# vidz: play an MJPEG AVI with PCM audio on Prism.
+#
+#     vidz FILE.avi
+#
+# A direct client of prismd: init grants the display endpoint and sends its
+# handle on stdin (prism's prismd/handles), as for prism_client. vidz makes
+# one surface the video's size, draws each frame into the buffer prismd
+# grants, and commits it; the audio goes to the HD Audio output stream,
+# whose play position paces the frames (vidz.player). Each frame shown is
+# logged as `vidz: show frame=N played=P sum=S`, the line the boot gate
+# reads (tools/test_vidz_boot.sh).
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { Message, recv }
+import ritzlib.pcm { PcmStream, pcm_open }
+import ritzlib.result { Result }
+import ritzlib.shm { Shm }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+
+import imaging.image { Image }
+import media.clock { Clock }
+import media.source { FileSource }
+import prism.api.display_protocol {
+    Attach, ClientMessage, Connect, CreateBuffer, CreateSurface, MSG_DISPLAY,
+    PROTOCOL_VERSION, Role, ServerMessage,
+}
+import prism.prismd.handles { GrantError, read_granted }
+import prism.prismd.wire { read_server, send_client }
+import prism.types.rect { Rect }
+
+import vidz.frame { blit }
+import vidz.player { AudioOut, PlayLog, Player, Screen, Summary, play, player_open }
+
+const SURFACE: u32 = 1
+const OUTPUT_RATE: i64 = 48000
+const BYTES_PER_SAMPLE: i64 = 2
+const MICROS_PER_MILLI: i64 = 1000
+const POLL_MS: i64 = 1
+# How many 1 ms polls to wait for the server: the connect, the buffer, a
+# frame's callback. Seconds of a loaded host, short enough to fail a stuck boot.
+const RETRIES: i64 = 4000
+const EXIT_FAILED: i32 = 1
+const EXIT_USAGE: i32 = 2
+
+
+# ============================================================================
+# The audio output: the HD Audio stream
+# ============================================================================
+
+# The output stream, and its play position as last read.
+struct StreamOut
+    stream: PcmStream
+    played: i64
+
+impl StreamOut
+    fn refresh(self: @&StreamOut) -> Result<i64, Errno>
+        let st = self.stream.status()?
+        self.played = st.played
+        Ok(st.queued)
+
+impl Clock for StreamOut
+    # The frames the device has played; the last position read when the
+    # status call fails.
+    fn played(self: @StreamOut) -> i64
+        match self.stream.status()
+            Ok(st) => st.played
+            Err(_) => self.played
+
+    fn rate(self: @StreamOut) -> i64
+        OUTPUT_RATE
+
+impl AudioOut for StreamOut
+    fn queue(self: @&StreamOut, pcm: [i16]) -> Result<(), Errno>
+        let bytes: [u8] = pcm.as_bytes()
+        let taken: i64 = self.stream.write_all(bytes)?
+        if taken != bytes.len
+            return Err(Errno.Intr)
+        Ok(())
+
+    fn queued(self: @&StreamOut) -> Result<i64, Errno>
+        self.refresh()
+
+    # Rounded up to whole milliseconds: the scheduler's tick is coarser.
+    fn wait(self: @&StreamOut, us: i64)
+        sleep_ms((us + MICROS_PER_MILLI - 1) / MICROS_PER_MILLI)
+
+    fn finish(self: @&StreamOut) -> Result<(), Errno>
+        self.stream.drain()
+
+
+# ============================================================================
+# The screen: a Prism surface
+# ============================================================================
+
+# The server's next message, waiting up to RETRIES polls. TimedOut when
+# none comes; the channel's errno when it fails.
+fn next_message(from: @CapHandle, msg: @&Message) -> Result<ServerMessage, Errno>
+    for _ in 0..RETRIES
+        match recv(from, msg)
+            Ok(got) =>
+                match read_server(msg, got.len())
+                    Ok(message) => return Ok(message)
+                    Err(_) => print("vidz: a message that is not a display frame\n")
+            Err(e) =>
+                match e
+                    Again => sleep_ms(POLL_MS)
+                    _ => return Err(e)
+    Err(Errno.TimedOut)
+
+# Send Connect until the granted endpoint answers: init's grant follows the
+# spawn, so the first sends may be refused with Perm.
+fn connect(to: @CapHandle) -> Result<(), Errno>
+    for _ in 0..RETRIES
+        match send_client(to, ClientMessage.Connect(Connect { version: PROTOCOL_VERSION }))
+            Ok(_) => return Ok(())
+            Err(e) =>
+                match e
+                    Perm => sleep_ms(POLL_MS)
+                    _ => return Err(e)
+    Err(Errno.TimedOut)
+
+# A surface on prismd and the buffer it granted for it.
+struct PrismScreen
+    endpoint: CapHandle
+    msg: Message
+    shm: Shm
+    pixels: Span<u8>
+    buffer: u32
+    stride: i64
+    width: u32
+    height: u32
+    serial: u32
+
+# A `width` x `height` surface on the server at `endpoint`, which vidz has
+# connected to, its buffer mapped.
+fn open_screen(endpoint: CapHandle, width: i64, height: i64) -> Result<PrismScreen, Errno>
+    let surface: CreateSurface = CreateSurface {
+        surface: SURFACE, app_id: "vidz", title: "vidz", role: Role.Toplevel,
+        width: width as u32, height: height as u32, modal_over: None,
+    }
+    send_client(@endpoint, ClientMessage.CreateSurface(surface))?
+    var msg: Message = Message.new(MSG_DISPLAY)
+    loop
+        match next_message(@endpoint, @&msg)?
+            ServerMessage.CreateBuffer(b) => return adopt(endpoint, msg, @b, width, height)
+            _ => pass
+
+# The screen over the buffer `b` the server granted. Inval when it is
+# smaller than the video.
+fn adopt(
+    endpoint: CapHandle, msg: Message, b: @CreateBuffer, width: i64, height: i64
+) -> Result<PrismScreen, Errno>
+    let stride: i64 = b.stride as i64
+    if (b.width as i64) < width or (b.height as i64) < height or (b.bytes as i64) < stride * height
+        print("vidz: buffer {b.width}x{b.height} of {b.bytes} bytes is smaller than the video\n")
+        return Err(Errno.Inval)
+    let shm: Shm = Shm.from_handle(b.handle as i64, b.bytes as i64)?
+    let pixels: Span<u8> = shm.map()?
+    Ok(PrismScreen {
+        endpoint: endpoint, msg: msg, shm: shm, pixels: pixels, buffer: b.buffer,
+        stride: stride, width: width as u32, height: height as u32, serial: 0
+    })
+
+impl Screen for PrismScreen
+    # Draw `frame`, attach and commit it, and wait for the server's frame
+    # callback: it is composited.
+    fn show(self: @&PrismScreen, frame: @Image) -> Result<(), Errno>
+        match blit(frame, self.pixels, self.stride)
+            Ok(_) => pass
+            Err(_) => return Err(Errno.Inval)
+        self.serial += 1
+        var damage: Vec<Rect> = vec_new<Rect>()
+        damage.push(Rect.new(0, 0, self.width, self.height))
+        let attach: Attach = Attach {
+            surface: SURFACE, buffer: self.buffer, damage: damage, serial: self.serial,
+        }
+        send_client(@self.endpoint, ClientMessage.Attach(attach))?
+        send_client(@self.endpoint, ClientMessage.Commit(SURFACE))?
+        loop
+            match next_message(@self.endpoint, @&self.msg)?
+                ServerMessage.FrameCallback(f) =>
+                    if f.serial == self.serial
+                        return Ok(())
+                _ => pass
+
+
+# ============================================================================
+# The log: the serial console
+# ============================================================================
+
+struct ConsoleLog
+    dropped: i64
+
+impl PlayLog for ConsoleLog
+    fn shown(self: @&ConsoleLog, number: i64, played: i64, sum: u32)
+        print("vidz: show frame={number} played={played} sum={sum}\n")
+
+    fn dropped(self: @&ConsoleLog, number: i64)
+        self.dropped += 1
+        print("vidz: drop frame={number}\n")
+
+
+# Play `path` on the server at `endpoint`, connected, and the output stream:
+# 0, or EXIT_FAILED with the reason printed.
+fn play_file(path: StrView, endpoint: CapHandle) -> i32
+    let src: FileSource = match FileSource.open(path)
+        Ok(f) => f
+        Err(e) =>
+            print("vidz: {path}: {e.message()}\n")
+            return EXIT_FAILED
+    let stream: PcmStream = match pcm_open()
+        Ok(s) => s
+        Err(e) =>
+            print("vidz: no audio output: {e.message()}\n")
+            return EXIT_FAILED
+    let out: StreamOut = StreamOut { stream: stream, played: 0 }
+    var player: Player<FileSource, StreamOut> = match player_open(src, out)
+        Ok(p) => p
+        Err(e) =>
+            print("vidz: {path}: {e.describe()}\n")
+            return EXIT_FAILED
+    let (width, height) = player.video_size()
+    var screen: PrismScreen = match open_screen(endpoint, width, height)
+        Ok(s) => s
+        Err(e) =>
+            print("vidz: no surface from the display server: {e.message()}\n")
+            return EXIT_FAILED
+    print("vidz: playing {path}, {width}x{height}\n")
+    var log = ConsoleLog { dropped: 0 }
+    match play(@&player, @&screen, @&log)
+        Ok(s) =>
+            let frames: i64 = s.audio_frames
+            print("vidz: done, {s.shown} shown, {s.dropped} dropped, {frames} audio frames\n")
+            0
+        Err(e) =>
+            print("vidz: {path}: playback failed: {e.describe()}\n")
+            EXIT_FAILED
+
+[[target_os = "harland"]]
+pub fn main(args: Span<StrView>) -> i32
+    if args.len != 2
+        print("usage: vidz FILE.avi\n")
+        return EXIT_USAGE
+    let stdin: Fd = fd_stdin()
+    let endpoint: CapHandle = match read_granted(@stdin)
+        Ok(h) => h
+        Err(e) =>
+            match e
+                GrantError.NotGranted =>
+                    print("vidz: stdin is a terminal; init grants the display\n")
+                GrantError.Read(errno) =>
+                    print("vidz: no display endpoint: {errno.message()}\n")
+            return EXIT_FAILED
+    # Connect before anything slower: prismd drops a connection whose
+    # client has said nothing by its first turn.
+    match connect(@endpoint)
+        Ok(_) => play_file(args[1], endpoint)
+        Err(e) =>
+            print("vidz: no display server on the granted endpoint: {e.message()}\n")
+            EXIT_FAILED
