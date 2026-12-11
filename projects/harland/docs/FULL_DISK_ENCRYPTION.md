@@ -296,7 +296,11 @@ context, with no allocation and a 16 KiB stack.
   cipher path is caught. Measure both 512-byte and 4 KiB sectors. A CI
   runner is rarely the laptop, so `tools/check_fde_bench.py` translates
   both targets to the runner's CPU by a one-copy calibration, less 20%
-  for how loosely that tracks a cipher. On the
+  for how loosely that tracks a cipher. Each bench run is calibrated
+  before and after and judged against the slower reading, and a run that
+  misses is measured again (three attempts), so load that starts beside
+  the check does not fail it, but a slower cipher path misses every
+  attempt. On the
   reference x86-64 host AES-256-XTS encrypts a 512-byte sector in about
   0.9 µs against ChaCha20's 2.1 µs (the bench reports both medians), which
   is the second reason it is the default where AES-NI exists.

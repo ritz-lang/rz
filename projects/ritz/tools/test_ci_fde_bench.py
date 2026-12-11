@@ -17,8 +17,10 @@ These tests pin:
 
   * the wiring: the CI step runs the check, and the check asks `rz bench`
     for the CPU clock on both its runs;
-  * the verdicts: a figure under the floor still fails, one over it passes,
-    and a bench that reports nothing is MISSING;
+  * the verdicts: a figure under the floor fails on every attempt, one over
+    it passes, and a bench that reports nothing is MISSING, not retried;
+  * the load: each run is judged against the slower of the readings before
+    and after it, and a miss is measured again with fresh readings;
   * the host scale: calibrated on one copy, a slower runner's floor falls
     and a faster one's rises, and the runners measured for #6100 pass.
 
@@ -57,12 +59,15 @@ PLAIN_RAND_NS = 2_000
 CRYPT_RAND_NS = 7_000
 
 
-def _report(seq_ns: int) -> str:
-    """`rz bench harland` output for every bench the check reads."""
+def _report(seq_ns: int, write_seq_ns: int | None = None) -> str:
+    """`rz bench harland` output for every bench the check reads; the
+    sequential writes take `write_seq_ns` if given."""
     lines = []
     for sector in check.SECTORS:
         for op in ("read", "write"):
-            for name, ns in ((f"seq_{op}_{sector}_crypt", seq_ns),
+            crypt_ns = (write_seq_ns if op == "write" and write_seq_ns
+                        else seq_ns)
+            for name, ns in ((f"seq_{op}_{sector}_crypt", crypt_ns),
                              (f"seq_{op}_{sector}_plain", seq_ns // 2),
                              (f"rand_{op}_{sector}_crypt", CRYPT_RAND_NS),
                              (f"rand_{op}_{sector}_plain", PLAIN_RAND_NS)):
@@ -71,37 +76,46 @@ def _report(seq_ns: int) -> str:
     return "\n".join(lines) + "\n"
 
 
-class _FakeRz:
-    """Stands in for `./rz bench`: records each argv, prints a report."""
+def _then_last(values, index):
+    """values[index], or the last value once they run out."""
+    return values[min(index, len(values) - 1)]
 
-    def __init__(self, stdout: str):
-        self.stdout = stdout
+
+class _FakeRz:
+    """Stands in for `./rz bench`: records each argv and prints a report,
+    the next of `stdout` if it is a list (the last one once they run out)."""
+
+    def __init__(self, stdout):
+        self.stdouts = stdout if isinstance(stdout, list) else [stdout]
         self.argvs = []
 
     def __call__(self, argv, **_kw):
+        stdout = _then_last(self.stdouts, len(self.argvs))
         self.argvs.append(argv)
-        return type("Done", (), {"returncode": 0, "stdout": self.stdout,
+        return type("Done", (), {"returncode": 0, "stdout": stdout,
                                  "stderr": ""})
 
 
 class _FakeCalibration:
-    """Stands in for cpu_calibrate.measure: records each call, returns cpu_s."""
+    """Stands in for cpu_calibrate.measure: records each call and returns
+    cpu_s, the next of it if it is a list (the last once they run out)."""
 
-    def __init__(self, cpu_s: float):
-        self.cpu_s = cpu_s
+    def __init__(self, cpu_s):
+        self.readings = cpu_s if isinstance(cpu_s, list) else [cpu_s]
         self.calls = []
 
     def __call__(self, jobs, rounds, scratch=None):
+        cpu_s = _then_last(self.readings, len(self.calls))
         self.calls.append(jobs)
-        return {"cpu_s": self.cpu_s, "jobs": jobs, "rounds": rounds,
-                "samples": [self.cpu_s] * rounds}
+        return {"cpu_s": cpu_s, "jobs": jobs, "rounds": rounds,
+                "samples": [cpu_s] * rounds}
 
 
 @pytest.fixture
 def fake_rz(monkeypatch):
     """Install a stub `rz bench` on a host as fast as the reference laptop;
-    `cpu_s=` sets the host's calibration reading instead."""
-    def install(stdout: str, cpu_s: float = check.REFERENCE_CPU_S) -> _FakeRz:
+    `cpu_s=` sets the host's calibration reading (or readings) instead."""
+    def install(stdout, cpu_s=check.REFERENCE_CPU_S) -> _FakeRz:
         fake = _FakeRz(stdout)
         monkeypatch.setattr(check.subprocess, "run", fake)
         monkeypatch.setattr(check.cpu_calibrate, "measure",
@@ -114,6 +128,10 @@ def fake_rz(monkeypatch):
 def _ns_for(mbps: float) -> int:
     """The median ns/op of one 64 MiB sequential call at `mbps`."""
     return round(check.SEQ_BYTES * 1000.0 / mbps)
+
+
+# The sequential floor on a host calibrated exactly as fast as the laptop.
+_FLOOR_ON_THE_LAPTOP = check.SEQ_MBPS_FLOOR * (1.0 - check.TOLERANCE)
 
 
 def test_ci_runs_the_check():
@@ -130,21 +148,52 @@ def test_both_runs_time_on_the_cpu_clock_against_one_copy(fake_rz):
         assert argv[argv.index("--clock") + 1] == "cpu", argv
     # The bench runs on one thread, so the calibration must too: four copies
     # on a 2-core SMT runner measure hyperthread contention the bench never
-    # sees.
-    assert check.cpu_calibrate.measure.calls == [1]
+    # sees. One reading before and one after each run.
+    assert check.cpu_calibrate.measure.calls == [1, 1, 1, 1]
 
 
-def test_a_figure_under_the_floor_still_fails(fake_rz, capsys):
-    # 64 MiB in 300 ms is 224 MB/s.
-    fake_rz(_report(300_000_000))
+def test_load_that_rises_after_calibrating_does_not_fail(fake_rz, capsys):
+    # The gate's flake: calibrated at 0.35 CPU-s on a quiet host, the crypt
+    # layer then ran at 270 MB/s beside a test-all, under its 391 floor.
+    # The reading after the run saw the load too, and the slower one counts.
+    fake_rz(_report(_ns_for(270.0)), cpu_s=[0.35, 0.56])
+    assert check.main() == 0
+    assert "FAIL" not in capsys.readouterr().out
+
+
+
+
+def test_a_miss_is_measured_again_and_each_row_keeps_its_pass(fake_rz,
+                                                             capsys):
+    # A burst of load in each of the first two runs, gone by the reading
+    # after it: writes miss on the first, reads on the second. Each row met
+    # its floor once, so the check passes on both runs' verdicts.
+    slow = 300_000_000
+    fake = fake_rz([_report(PASSING_SEQ_NS, write_seq_ns=slow),
+                    _report(slow, write_seq_ns=PASSING_SEQ_NS)])
+    assert check.main() == 0
+    assert [argv[3] for argv in fake.argvs] == ["seq", "seq", "rand"]
+    assert len(check.cpu_calibrate.measure.calls) == 6
+    assert "measuring again" in capsys.readouterr().out
+
+
+def test_a_real_slowdown_fails_every_attempt(fake_rz, capsys):
+    fake = fake_rz(_report(_ns_for(_FLOOR_ON_THE_LAPTOP * 0.9)))
     assert check.main() == 1
+    assert [argv[3] for argv in fake.argvs] == ["seq"] * check.ATTEMPTS + [
+        "rand"]
     assert "FAIL" in capsys.readouterr().out
 
 
-def test_a_bench_that_reports_nothing_is_missing(fake_rz, capsys):
-    fake_rz(_report(0))
+def test_a_missing_bench_fails_and_is_not_measured_again(fake_rz, capsys):
+    fake = fake_rz(_report(0))
     assert check.main() == 1
+    assert [argv[3] for argv in fake.argvs] == ["seq", "rand"]
     assert "MISSING" in capsys.readouterr().out
+
+
+
+
 
 
 def test_the_measured_runners_pass(fake_rz, capsys):

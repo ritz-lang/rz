@@ -32,6 +32,18 @@ scheduler slices; on a shared runner every slice another process takes would
 be counted against the cipher, and the floor would measure the runner's load
 rather than the crypt layer.
 
+CPU time is not immune to load, though: a busy hyperthread sibling and a
+contended cache and memory bus make every instruction cost more of it. That
+slows the calibration as much as the cipher -- 16 busy processes took this
+crypt layer from 408 to 270 MB/s and the reading from 0.35 to 0.56 CPU-s --
+so a reading taken under the same load as the bench cancels it out. A reading
+taken before the load arrived does not: one quiet 0.46 CPU-s reading, then a
+test-all and a Prism boot pool starting beside the bench, failed a gate at
+235 MB/s against a 297 floor. So each run is calibrated before and after and
+judged against the slower reading, and a run whose figure misses is measured
+again with fresh readings, up to ATTEMPTS times. A row passes if any attempt
+meets its bound; a crypt path that is really slower misses on every one.
+
 Run from the workspace root, or from anywhere: the script finds it from its
 own path and invokes `./rz` there.
 """
@@ -73,6 +85,12 @@ TOLERANCE = 0.20
 # Calibration rounds, after the warm-up: about half a second each.
 CALIBRATION_ROUNDS = 5
 
+# Runs of a bench filter, each between two fresh calibrations, before a
+# figure that misses its bound fails the check.
+ATTEMPTS = 3
+
+OPERATIONS = ("read", "write")
+
 
 @dataclass(frozen=True)
 class HostScale:
@@ -104,6 +122,15 @@ def calibrate() -> HostScale:
     """Time the calibration workload on one copy, as the bench runs."""
     measured = cpu_calibrate.measure(1, CALIBRATION_ROUNDS)
     return HostScale.from_cpu_s(measured["cpu_s"])
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """One crypt bench's figure against its bound on one attempt."""
+
+    line: str
+    ok: bool
+    measured: bool
 
 
 def workspace_root() -> Path:
@@ -142,51 +169,111 @@ def mb_per_second(bytes_moved: int, median_ns: int) -> float:
     return bytes_moved * 1000.0 / median_ns
 
 
-def report(medians: dict[str, int], host: HostScale) -> bool:
-    """Print the measured figures and their verdict against the budgets
-    translated to `host`; True if all pass."""
-    print(f"host: {host.cpu_s:.3f} CPU-s calibration, {host.speed:.2f}x the "
-          f"laptop's speed; floor {host.seq_floor:.0f} MB/s, ceiling "
-          f"{host.random_ceiling:.1f} us (laptop budgets {SEQ_MBPS_FLOOR:.0f} "
-          f"MB/s, {RANDOM_ADDED_US_CEILING:.0f} us, less {TOLERANCE:.0%})")
-    passed = True
+def seq_verdict(medians: dict[str, int], host: HostScale, name: str,
+                plain_name: str) -> Verdict:
+    ns = median(medians, name)
+    if ns is None or ns <= 0:
+        # A bench whose state failed to attach reports 0 ns/op with no
+        # samples; it has measured nothing, not run infinitely fast.
+        return Verdict(f"  {name:24} MISSING", ok=False, measured=False)
+    mbps = mb_per_second(SEQ_BYTES, ns)
+    ok = mbps >= host.seq_floor
+    plain = median(medians, plain_name)
+    baseline = (f", plain {mb_per_second(SEQ_BYTES, plain):7.1f} MB/s"
+                if plain else "")
+    return Verdict(f"  {name:24} {mbps:7.1f} MB/s (floor "
+                   f"{host.seq_floor:.0f}){baseline}  "
+                   f"{'ok' if ok else 'FAIL'}", ok=ok, measured=True)
+
+
+def rand_verdict(medians: dict[str, int], host: HostScale, name: str,
+                 plain_name: str) -> Verdict:
+    crypt_ns = median(medians, name)
+    plain_ns = median(medians, plain_name)
+    if (crypt_ns is None or crypt_ns <= 0
+            or plain_ns is None or plain_ns <= 0):
+        return Verdict(f"  {name:24} MISSING", ok=False, measured=False)
+    added_us = (crypt_ns - plain_ns) / 1000.0
+    ok = added_us <= host.random_ceiling
+    return Verdict(f"  {name:24} {added_us:7.1f} us added per 4 KiB I/O "
+                   f"(ceiling {host.random_ceiling:.1f})  "
+                   f"{'ok' if ok else 'FAIL'}", ok=ok, measured=True)
+
+
+JUDGES = {"seq": seq_verdict, "rand": rand_verdict}
+
+
+def judge(kind: str, medians: dict[str, int],
+          host: HostScale) -> dict[str, Verdict]:
+    """Every `kind` crypt bench's verdict against `host`'s bounds."""
+    verdicts = {}
+    for sector in SECTORS:
+        for operation in OPERATIONS:
+            name = f"{kind}_{operation}_{sector}_crypt"
+            verdicts[name] = JUDGES[kind](
+                medians, host, name, f"{kind}_{operation}_{sector}_plain")
+    return verdicts
+
+
+def describe(host: HostScale) -> str:
+    return (f"host: {host.cpu_s:.3f} CPU-s calibration, {host.speed:.2f}x the "
+            f"laptop's speed; floor {host.seq_floor:.0f} MB/s, ceiling "
+            f"{host.random_ceiling:.1f} us (laptop budgets "
+            f"{SEQ_MBPS_FLOOR:.0f} MB/s, {RANDOM_ADDED_US_CEILING:.0f} us, "
+            f"less {TOLERANCE:.0%})")
+
+
+def print_verdicts(verdicts: dict[str, Verdict]) -> bool:
+    """Print the verdicts sector by sector; True if all pass."""
     for sector in SECTORS:
         print(f"\n{sector}-byte sectors")
-        for operation in ("read", "write"):
-            name = f"seq_{operation}_{sector}_crypt"
-            ns = median(medians, name)
-            if ns is None or ns <= 0:
-                # A bench whose state failed to attach reports 0 ns/op with
-                # no samples; it has measured nothing, not run infinitely fast.
-                print(f"  {name:24} MISSING")
-                passed = False
-                continue
-            mbps = mb_per_second(SEQ_BYTES, ns)
-            ok = mbps >= host.seq_floor
-            passed = passed and ok
-            plain = median(medians, f"seq_{operation}_{sector}_plain")
-            baseline = (f", plain {mb_per_second(SEQ_BYTES, plain):7.1f} MB/s"
-                        if plain else "")
-            verdict = "ok" if ok else "FAIL"
-            print(f"  {name:24} {mbps:7.1f} MB/s (floor "
-                  f"{host.seq_floor:.0f}){baseline}  {verdict}")
+        for name, verdict in verdicts.items():
+            if f"_{sector}_" in name:
+                print(verdict.line)
+    return all(verdict.ok for verdict in verdicts.values())
 
-        for operation in ("read", "write"):
-            name = f"rand_{operation}_{sector}_crypt"
-            crypt_ns = median(medians, name)
-            plain_ns = median(medians, f"rand_{operation}_{sector}_plain")
-            if (crypt_ns is None or crypt_ns <= 0
-                    or plain_ns is None or plain_ns <= 0):
-                print(f"  {name:24} MISSING")
-                passed = False
-                continue
-            added_us = (crypt_ns - plain_ns) / 1000.0
-            ok = added_us <= host.random_ceiling
-            passed = passed and ok
-            verdict = "ok" if ok else "FAIL"
-            print(f"  {name:24} {added_us:7.1f} us added per 4 KiB I/O "
-                  f"(ceiling {host.random_ceiling:.1f})  {verdict}")
-    return passed
+
+def report(medians: dict[str, int], host: HostScale) -> bool:
+    """Print one run's figures and their verdict against the budgets
+    translated to `host`; True if all pass."""
+    print(describe(host))
+    verdicts = {}
+    for kind in JUDGES:
+        verdicts.update(judge(kind, medians, host))
+    return print_verdicts(verdicts)
+
+
+def calibrated_run(root: Path, kind: str, budget_ms: int,
+                   fixed: HostScale | None) -> tuple[dict[str, int], HostScale]:
+    """Run one bench filter between two calibrations, and judge it against
+    the slower: a reading the load arrived after is not this run's host."""
+    if fixed is not None:
+        return run_benches(root, kind, budget_ms), fixed
+    before = calibrate()
+    medians = run_benches(root, kind, budget_ms)
+    after = calibrate()
+    return medians, HostScale.from_cpu_s(max(before.cpu_s, after.cpu_s))
+
+
+def measure(root: Path, kind: str, budget_ms: int,
+            fixed: HostScale | None) -> dict[str, Verdict]:
+    """Every `kind` crypt bench's best verdict over up to ATTEMPTS runs."""
+    best: dict[str, Verdict] = {}
+    for attempt in range(1, ATTEMPTS + 1):
+        medians, host = calibrated_run(root, kind, budget_ms, fixed)
+        print(f"{kind} attempt {attempt}: {describe(host)}", flush=True)
+        for name, verdict in judge(kind, medians, host).items():
+            if name not in best or not best[name].ok:
+                best[name] = verdict
+        missed = [name for name, verdict in best.items()
+                  if verdict.measured and not verdict.ok]
+        if not missed or attempt == ATTEMPTS:
+            break
+        for name in missed:
+            print(best[name].line)
+        print(f"{kind}: {len(missed)} missed; measuring again with a fresh "
+              f"calibration", flush=True)
+    return best
 
 
 def main() -> int:
@@ -202,14 +289,13 @@ def main() -> int:
                              "instead of measuring it")
     args = parser.parse_args()
 
-    host = (HostScale.from_cpu_s(args.cpu_s) if args.cpu_s is not None
-            else calibrate())
+    fixed = (HostScale.from_cpu_s(args.cpu_s) if args.cpu_s is not None
+             else None)
     root = workspace_root()
-    medians = run_benches(root, "seq", args.time_seq)
-    medians.update(run_benches(root, "rand", args.time_rand))
+    verdicts = measure(root, "seq", args.time_seq, fixed)
+    verdicts.update(measure(root, "rand", args.time_rand, fixed))
 
-    print()
-    if report(medians, host):
+    if print_verdicts(verdicts):
         print("\nfde bench: performance floor met")
         return 0
     print("\nfde bench: performance floor MISSED", file=sys.stderr)
