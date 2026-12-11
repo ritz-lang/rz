@@ -65,6 +65,7 @@ pub struct CapTable
     pid: u32                        # Owning process ID
     entries: [CAP_ENTRIES]CapEntry
     next_generation: u32            # For handle generation
+    serial: u64                     # Unique per allocation; names the table in CapEntry.src_serial
     active_count: u32               # Number of active capabilities
     in_use: bool                    # Whether this table is allocated
     _padding: [3]u8
@@ -80,6 +81,10 @@ pub struct CapTable
 # the image past 8 MiB.
 var cap_tables: *CapTable = null
 var cap_tables_count: i32 = 0
+
+# The last CapTable.serial handed out. A slot reused by a new process gets a
+# new serial, so an entry copied from the old occupant never matches it.
+var cap_table_serials: u64 = 0
 
 # Bytes cap_table_install's memory holds.
 pub fn cap_table_storage_bytes() -> u64
@@ -134,6 +139,8 @@ pub fn cap_table_alloc(pid: u32) -> *CapTable
         if table.in_use
             continue
         table.pid = pid
+        cap_table_serials = cap_table_serials + 1
+        table.serial = cap_table_serials
         table.next_generation = 1
         table.active_count = 0
         table.in_use = true
@@ -151,6 +158,12 @@ pub fn cap_table_free(table: *CapTable) -> i32
     if not (*table).in_use
         return -1
 
+    # Everything copied from this table goes with it, transitively
+    for i in 0..CAP_ENTRIES
+        let held: *CapEntry = @table.entries[i]
+        if held.cap_type != CAP_TYPE_NONE
+            revoke_copies(table.serial, i as u32, held.generation)
+    table.serial = 0
     irq_owner_release_pid((*table).pid)
     # An anonymous object no other table holds goes with the last holder
     # here, so a spawn undone before it ran (cap_retire_held_shm not called)
@@ -252,6 +265,7 @@ fn table_put(table: *CapTable, cap_type: u8, rights: u32, object_id: u64) -> Cap
             (*table).entries[i].object_id = object_id
             (*table).entries[i].generation = (*table).next_generation
             (*table).entries[i].flags = 0
+            table.entries[i].src_serial = 0
 
             let gen: u32 = (*table).next_generation
             (*table).next_generation = (*table).next_generation + 1
@@ -382,7 +396,7 @@ pub fn cap_table_derive(table: *CapTable, handle: CapHandle, new_rights: u32) ->
         return cap_handle_invalid()
 
     # Create new capability with restricted rights
-    return cap_table_insert(table, (*entry).cap_type, effective_rights, (*entry).object_id)
+    return cap_table_insert(table, entry.cap_type, effective_rights, entry.object_id)
 
 # ============================================================================
 # Capability Grant (between processes)
@@ -412,7 +426,22 @@ pub fn cap_grant(from_table: *CapTable, handle: CapHandle, to_table: *CapTable, 
     let effective_rights: u32 = cap_rights_with_seed((*entry).rights) & new_rights
 
     # Insert into recipient's table
-    return cap_table_insert(to_table, (*entry).cap_type, effective_rights, (*entry).object_id)
+    let copy: CapHandle = cap_table_insert(
+        to_table, entry.cap_type, effective_rights, entry.object_id)
+    note_source(to_table, copy, from_table, handle)
+    return copy
+
+# Record in `copy`'s entry of `to` that it was copied from `source` of `from`,
+# so revoking `source` (or freeing `from`) revokes it. No-op for a refused insert.
+fn note_source(to: *CapTable, copy: CapHandle, from: *CapTable, source: CapHandle)
+    if is_invalid(copy)
+        return
+    let entry: *CapEntry = cap_table_lookup(to, copy)
+    if entry == null
+        return
+    entry.src_serial = from.serial
+    entry.src_index = source.index
+    entry.src_generation = source.generation
 
 # `rights` with SEED added when it holds GRANT: GRANT includes SEED.
 fn cap_rights_with_seed(rights: u32) -> u32
@@ -444,7 +473,9 @@ pub fn cap_seed(from_table: *CapTable, handle: CapHandle, to_table: *CapTable) -
     if not cap_may_seed(entry.cap_type, entry.rights)
         return cap_handle_invalid()
     let rights: u32 = entry.rights & ~CAP_RIGHT_SEED
-    return cap_table_insert(to_table, entry.cap_type, rights, entry.object_id)
+    let copy: CapHandle = cap_table_insert(to_table, entry.cap_type, rights, entry.object_id)
+    note_source(to_table, copy, from_table, handle)
+    return copy
 
 # ============================================================================
 # Query Operations
@@ -878,10 +909,9 @@ fn cap_last_handle_dropped(table: *CapTable, cap_type: u8, object_id: u64)
         shm_unmap((*table).pid, object_id)
         shm_latch_drop(object_id, (*table).pid as u64)
 
-# CapRevoke: remove `handle` from `table` (only the caller's copy) and, when
-# the caller holds no other handle for the same object, run the hook. False
-# for a handle the caller does not hold.
-pub fn cap_revoke(table: *CapTable, handle: CapHandle) -> bool
+# Remove `handle` from `table` and, when the process holds no other handle
+# for the same object, run the hook. False for a handle it does not hold.
+fn drop_entry(table: *CapTable, handle: CapHandle) -> bool
     let idx: u32 = handle.index
     let gen: u32 = handle.generation
     let entry: *CapEntry = cap_table_lookup(table, cap_handle_init(idx, gen))
@@ -893,4 +923,33 @@ pub fn cap_revoke(table: *CapTable, handle: CapHandle) -> bool
         return false
     if cap_type_is_kernel_granted(cap_type) and not cap_table_holds_object(table, cap_type, object_id)
         cap_last_handle_dropped(table, cap_type, object_id)
+    return true
+
+# Revoke every entry, in any table, copied from entry (`serial`, `index`,
+# `generation`), and the copies of those. Copies are always younger than their
+# source, so the chain ends; each level removes one entry per scan hit before
+# descending, so an entry is never visited twice.
+fn revoke_copies(serial: u64, index: u32, generation: u32)
+    for t in 0..MAX_CAP_TABLES
+        let table: *CapTable = live_table(t)
+        if table == null
+            continue
+        for i in 0..CAP_ENTRIES
+            let entry: *CapEntry = @table.entries[i]
+            if entry.cap_type == CAP_TYPE_NONE or entry.src_serial != serial
+                continue
+            if entry.src_index != index or entry.src_generation != generation
+                continue
+            let copy: CapHandle = cap_handle_init(i as u32, entry.generation)
+            if drop_entry(table, copy)
+                revoke_copies(table.serial, i as u32, copy.generation)
+
+# CapRevoke: remove `handle` from `table` and, when the caller holds no other
+# handle for the same object, run the hook. Every copy of the entry (grant
+# or seed), and every copy of those, goes too, from whichever table
+# holds it. False for a handle the caller does not hold.
+pub fn cap_revoke(table: *CapTable, handle: CapHandle) -> bool
+    if not drop_entry(table, handle)
+        return false
+    revoke_copies(table.serial, handle.index, handle.generation)
     return true

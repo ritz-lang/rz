@@ -19,7 +19,7 @@ import cap.table {
     CapTable, cap_table_install, cap_table_alloc, cap_table_get, cap_table_insert, cap_process_has,
     cap_process_has_any, cap_process_object, cap_init_bootstrap, cap_inherit_ambient,
     cap_insert_serve, cap_inserts_served_count, cap_resolver_narrow, cap_seed,
-    cap_grant,
+    cap_grant, cap_revoke, cap_table_derive, cap_table_free, cap_table_lookup,
 }
 import cap.types {
     CapHandle, CapEntry, CAP_TYPE_POWER, CAP_TYPE_DISPLAY, CAP_TYPE_CLOCK, CAP_TYPE_CHANNEL,
@@ -27,7 +27,7 @@ import cap.types {
     CAP_RIGHT_READ, CAP_RIGHT_GRANT, CAP_RIGHT_SEED,
     CAP_RIGHT_WRITE, CAP_RIGHT_EXECUTE, CAP_RIGHT_SEND, CAP_RIGHT_RECV, CAP_RIGHT_CREATE,
     CAP_RIGHT_LIST, CAP_RIGHT_ALL, CAP_TYPE_JOB, CAP_RIGHT_SPAWN, CAP_RIGHT_KILL,
-    CAP_RIGHT_INSPECT, cap_type_name, cap_handle_init, cap_handle_pack,
+    CAP_RIGHT_INSPECT, CAP_RIGHT_DERIVE, cap_type_name, cap_handle_init, cap_handle_pack,
 }
 
 # The tables the kernel takes from its heap.
@@ -647,4 +647,129 @@ fn test_child_inherits_no_job_right_its_parent_lacks() -> i32
     assert cap_table_alloc(94) != 0 as *CapTable, "child 94"
     assert cap_inherit_ambient(92, 94, 8) == 0, "inherits in job 8"
     assert not cap_process_has_any(94, CAP_TYPE_JOB, CAP_RIGHT_ALL), "no handle on job 8"
+    0
+
+# ============================================================================
+# Grantor revocation (ELEVATION.md §7.2, P1)
+# ============================================================================
+
+# A DISPLAY entry in `table` that can be granted, derived and seeded.
+fn grantable(table: *CapTable) -> CapHandle
+    let rights: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_GRANT | CAP_RIGHT_DERIVE
+    cap_table_insert(table, CAP_TYPE_DISPLAY, rights, 0)
+
+fn held(pid: u32) -> bool
+    cap_process_has(pid, CAP_TYPE_DISPLAY, CAP_RIGHT_WRITE)
+
+# Grant A->B, then B seeds C: revoking A's entry removes B's copy and C's.
+[[test]]
+fn test_revoking_the_source_revokes_grants_and_seeds_transitively() -> i32
+    install_cap_tables()
+    let a: *CapTable = cap_table_alloc(101)
+    let b: *CapTable = cap_table_alloc(102)
+    let c: *CapTable = cap_table_alloc(103)
+    assert a != null and b != null and c != null, "tables"
+    let source: CapHandle = grantable(a)
+    let to_b: CapHandle = cap_grant(a, source, b, CAP_RIGHT_WRITE | CAP_RIGHT_GRANT)
+    assert to_b.index != 0xFFFFFFFF, "A grants B"
+    let to_c: CapHandle = cap_seed(b, to_b, c)
+    assert to_c.index != 0xFFFFFFFF, "B seeds C"
+    assert held(102) and held(103), "both hold it"
+    assert cap_revoke(a, source), "A revokes"
+    assert not held(101), "A's own copy goes"
+    assert not held(102), "B loses it"
+    assert not held(103), "C loses it"
+    assert cap_table_lookup(b, to_b) == 0 as *CapEntry, "B's handle is stale"
+    0
+
+# Revoking a copy takes its own copies, never its source's other copies.
+[[test]]
+fn test_revoking_a_copy_leaves_the_source_and_its_siblings() -> i32
+    install_cap_tables()
+    let a: *CapTable = cap_table_alloc(104)
+    let b: *CapTable = cap_table_alloc(105)
+    let c: *CapTable = cap_table_alloc(106)
+    let d: *CapTable = cap_table_alloc(107)
+    assert a != null and b != null and c != null and d != null, "tables"
+    let source: CapHandle = grantable(a)
+    let to_b: CapHandle = cap_grant(a, source, b, CAP_RIGHT_WRITE | CAP_RIGHT_GRANT)
+    let to_d: CapHandle = cap_grant(a, source, d, CAP_RIGHT_WRITE)
+    assert cap_grant(b, to_b, c, CAP_RIGHT_WRITE).index != 0xFFFFFFFF, "B grants C"
+    assert to_d.index != 0xFFFFFFFF, "A grants D"
+    assert cap_revoke(b, to_b), "B revokes"
+    assert not held(105) and not held(106), "B and C lose it"
+    assert held(104), "A keeps its entry"
+    assert held(107), "D keeps its sibling copy"
+    0
+
+# A derived entry is not a copy: Job.narrow derives a handle and revokes the
+# original, and the narrowed handle must stay.
+[[test]]
+fn test_revoking_the_original_keeps_a_derived_entry() -> i32
+    install_cap_tables()
+    let a: *CapTable = cap_table_alloc(108)
+    assert a != null, "table"
+    let source: CapHandle = grantable(a)
+    let narrowed: CapHandle = cap_table_derive(a, source, CAP_RIGHT_WRITE)
+    assert narrowed.index != 0xFFFFFFFF, "derive"
+    assert cap_revoke(a, source), "revoke the original"
+    assert cap_table_lookup(a, narrowed) != 0 as *CapEntry, "the narrowed entry stays"
+    0
+
+# Freeing a table (the process exited) revokes everything copied from it,
+# transitively.
+[[test]]
+fn test_freeing_a_table_revokes_its_copies() -> i32
+    install_cap_tables()
+    let a: *CapTable = cap_table_alloc(110)
+    let b: *CapTable = cap_table_alloc(111)
+    let c: *CapTable = cap_table_alloc(112)
+    assert a != null and b != null and c != null, "tables"
+    let source: CapHandle = grantable(a)
+    let to_b: CapHandle = cap_grant(a, source, b, CAP_RIGHT_WRITE | CAP_RIGHT_GRANT)
+    assert cap_seed(b, to_b, c).index != 0xFFFFFFFF, "B seeds C"
+    assert cap_table_free(a) == 0, "A exits"
+    assert not held(111), "B loses it"
+    assert not held(112), "C loses it"
+    # the slot reused by a new process names nothing the old one granted
+    let again: *CapTable = cap_table_alloc(113)
+    assert again != 0 as *CapTable, "reuse"
+    assert not held(113), "nothing carried over"
+    0
+
+# A grant into a process that then exits only loses that copy.
+[[test]]
+fn test_a_grantee_exiting_leaves_the_grantor() -> i32
+    install_cap_tables()
+    let a: *CapTable = cap_table_alloc(114)
+    let b: *CapTable = cap_table_alloc(115)
+    assert a != 0 as *CapTable and b != 0 as *CapTable, "tables"
+    let source: CapHandle = grantable(a)
+    assert cap_grant(a, source, b, CAP_RIGHT_WRITE).index != 0xFFFFFFFF, "grant"
+    assert cap_table_free(b) == 0, "B exits"
+    assert held(114), "A keeps it"
+    0
+
+# A table slot reused by a new process does not inherit the revocation
+# link: a stale source naming the old table's entry matches nothing.
+[[test]]
+fn test_a_reused_table_slot_is_not_the_old_source() -> i32
+    install_cap_tables()
+    let a: *CapTable = cap_table_alloc(116)
+    let b: *CapTable = cap_table_alloc(117)
+    assert a != 0 as *CapTable and b != 0 as *CapTable, "tables"
+    let source: CapHandle = grantable(a)
+    let to_b: CapHandle = cap_grant(a, source, b, CAP_RIGHT_WRITE | CAP_RIGHT_GRANT)
+    assert to_b.index != 0xFFFFFFFF, "grant"
+    # B hands its copy to the new process 118, then A exits and 119 takes
+    # A's slot with an entry at the same index and generation
+    let c: *CapTable = cap_table_alloc(118)
+    assert cap_grant(b, to_b, c, CAP_RIGHT_WRITE).index != 0xFFFFFFFF, "B grants C"
+    assert cap_table_free(a) == 0, "A exits"
+    let fresh: *CapTable = cap_table_alloc(119)
+    assert fresh != 0 as *CapTable, "slot reuse"
+    let own: CapHandle = grantable(fresh)
+    assert own.index != 0xFFFFFFFF, "fresh entry"
+    assert not held(117) and not held(118), "the old chain is gone"
+    assert held(119), "the new entry is untouched"
     0

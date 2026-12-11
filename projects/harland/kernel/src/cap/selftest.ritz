@@ -8,10 +8,14 @@
 # frees them. It logs nothing, so test/test_cap_device.ritz runs it hosted.
 
 import syscall.errno { Errno }
-import cap.types { CapHandle, CapEntry, CAP_TYPE_IRQ, CAP_TYPE_MMIO, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_ALL }
+import cap.types {
+    CapHandle, CapEntry, CAP_TYPE_IRQ, CAP_TYPE_MMIO, CAP_TYPE_SHM, CAP_TYPE_DISPLAY,
+    CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_GRANT, CAP_RIGHT_DERIVE, CAP_RIGHT_ALL,
+    cap_handle_pack, cap_handle_unpack,
+}
 import cap.table {
     CapTable, CAP_TABLE_SIZE, cap_table_alloc, cap_table_get, cap_table_free_pid, cap_kernel_grant,
-    cap_irq_owner,
+    cap_irq_owner, cap_table_insert, cap_seed,
 }
 import cap.syscall { sys_cap_grant, sys_cap_revoke }
 
@@ -101,3 +105,79 @@ pub fn cap_device_selftest() -> i32
     if step == 0 and cap_irq_owner(TEST_IRQ) != 0
         return 18
     return step
+
+
+# ============================================================================
+# "cap-revoke" boot self-test: grantor revocation (ELEVATION.md
+# §7.2). A entry's copies - grants and seeds, transitively - go when
+# it is revoked, and when the table it lives in is freed.
+# ============================================================================
+
+const GRANTOR_PID: u32 = 0xFFFFFF20
+const MIDDLE_PID: u32 = 0xFFFFFF21
+const LEAF_PID: u32 = 0xFFFFFF22
+
+fn holds_display(pid: u32) -> bool
+    holds(pid, CAP_TYPE_DISPLAY, 0)
+
+# A grants `source` to B through the syscall and B seeds C. Zero when the
+# chain stands.
+fn display_chain(source: CapHandle) -> i32
+    let middle: *CapTable = cap_table_get(MIDDLE_PID)
+    let leaf: *CapTable = cap_table_get(LEAF_PID)
+    let to_b: i64 = sys_cap_grant(
+        GRANTOR_PID, cap_handle_pack(source), MIDDLE_PID, CAP_RIGHT_WRITE | CAP_RIGHT_GRANT)
+    if to_b < 0
+        return 1
+    let b_handle: CapHandle = cap_handle_unpack(to_b as u64)
+    if cap_seed(middle, b_handle, leaf).index == 0xFFFFFFFF
+        return 2
+    if not holds_display(MIDDLE_PID) or not holds_display(LEAF_PID)
+        return 3
+    return 0
+
+fn cap_revoke_steps() -> i32
+    let grantor: *CapTable = cap_table_get(GRANTOR_PID)
+    let rights: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_GRANT | CAP_RIGHT_DERIVE
+
+    # grant A->B, seed C, revoke at A: C loses it
+    let source: CapHandle = cap_table_insert(grantor, CAP_TYPE_DISPLAY, rights, 0)
+    if source.index == 0xFFFFFFFF
+        return 4
+    if display_chain(source) != 0
+        return 5
+    if sys_cap_revoke(GRANTOR_PID, cap_handle_pack(source)) != 0
+        return 6
+    if holds_display(GRANTOR_PID) or holds_display(MIDDLE_PID) or holds_display(LEAF_PID)
+        return 7
+
+    # A exits: B and C lose it
+    let again: CapHandle = cap_table_insert(grantor, CAP_TYPE_DISPLAY, rights, 0)
+    if again.index == 0xFFFFFFFF
+        return 8
+    if display_chain(again) != 0
+        return 9
+    cap_table_free_pid(GRANTOR_PID)
+    if holds_display(MIDDLE_PID) or holds_display(LEAF_PID)
+        return 10
+    if cap_table_alloc(GRANTOR_PID) == 0 as *CapTable
+        return 11
+
+    return 0
+
+# 0 on pass, else the failing step.
+pub fn cap_revoke_selftest() -> i32
+    if cap_table_alloc(GRANTOR_PID) == 0 as *CapTable
+        return 1
+    if cap_table_alloc(MIDDLE_PID) == 0 as *CapTable
+        cap_table_free_pid(GRANTOR_PID)
+        return 2
+    if cap_table_alloc(LEAF_PID) == 0 as *CapTable
+        cap_table_free_pid(GRANTOR_PID)
+        cap_table_free_pid(MIDDLE_PID)
+        return 3
+    let step: i32 = cap_revoke_steps()
+    cap_table_free_pid(GRANTOR_PID)
+    cap_table_free_pid(MIDDLE_PID)
+    cap_table_free_pid(LEAF_PID)
+    step
