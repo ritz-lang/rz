@@ -32,7 +32,7 @@ page.
 |---|---|---|---|
 | tempest | `projects/tempest/build/debug/tempest https://example.com` | prints that it opened a tab and exits 0 | everything else: it ignores the URL, and its network, document, lexis, iris and sage bridges are stubs (`lib/*.ritz` TODOs) |
 | lexis HTML | `projects/lexis/build/debug/lexis --tree FILE` on [`fixtures/`](fixtures/) | doctype, head/body insertion, nesting of inline elements, attributes (quoted, unquoted, boolean), comments, void elements, `<p>` closed by a block start tag, `</p>` `</h1>` `</b>` `</a>`; the plain-HTTP body of example.com parses to the right tree | see [lexis HTML](#lexis-html) |
-| lexis CSS | `./rz test lexis` (`test_cascade`, `test_style_engine`) and the cascade code | stylesheet parse, the UA stylesheet's `display`, selector matching, specificity (`#id` beats `.class` beats `p`), inheritance of `color` and `font-size` | `!important` never wins; shorthands are not expanded (see [lexis CSS](#lexis-css)) |
+| lexis CSS | `./rz test lexis` (`test_cascade`, `test_style_engine`, `test_cascade_declarations`); `tempest-dump --dump-styles FILE` | stylesheet parse, the UA stylesheet's `display`, selector matching, specificity, inheritance, `!important`, the style attribute, shorthand expansion (see [lexis CSS](#lexis-css)) | attribute selectors (`ElementInfo` has no element to read attributes from); `font` and `background` shorthands; a `font-family` list keeps its first name |
 | iris (old render tree) | `./rz test iris`, `projects/iris/build/debug/iris --test` | block layout: auto width, padding/border/margin, collapsing margins, `display: none` | inline boxes are empty (`test_inline_child_is_empty_for_now`); paint has no text (`lib/paint/mod.ritz` TODO); nothing feeds it lexis output |
 | iris.core (new) | `./rz test iris` (`test_core_*`) | flex rows and columns, grow/shrink, wrap, grid tracks, stack, measure protocol, keyed diff | no CSS lowering yet (I9 #5759); paint is I2 #5752, in flight |
 | grab, HTTP | `grab -H 'Host: example.com' -o out.html http://<example.com's IPv4>/` | exit 0, 577-byte page | |
@@ -84,13 +84,12 @@ line. On the fixtures:
 Cascading `body { color: black; font-size: 20px }`, `p { color: red;
 margin: 1px 2px }`, `.a { color: green }`, `#main { color: blue;
 border-left-width: 9px }` and `p.a { border-left-width: 5px !important }`
-over `<body><p id=main class=a>` gives `color` blue (specificity right),
-`font-size` 20px (inherited), `display` block (UA sheet), but
-`border-left-width` 9px: the parser records `!important` on the
-declaration, while `cascade_compare` sorts whole rules by
-`MatchedRule.important`, which `matched_rule_new` always sets to 0
-(`lib/style/cascade.ritz`). `margin: 1px 2px` stays one `margin`
-declaration holding 1px: no longhands. B2 (#5883) owns both, with tests.
+over `<body><p id=main class=a>` measured `border-left-width` 9px (the
+cascade sorted whole rules by an importance flag nothing set) and `margin`
+as one declaration holding 1px. B2 (#5883) made `!important` per
+declaration and expands `margin`, `padding`, `border*` and `flex` into
+longhands; `tempest-dump --dump-styles test/fixtures/styles/cascade.html`
+in `projects/tempest` prints that page's styles.
 
 ## 2. Milestones
 

@@ -1,0 +1,503 @@
+# computed: an element's computed style, the values the cascade's winning
+# declarations resolve to once lengths are in pixels, colours are RGBA and
+# inherited properties have taken their parent's values.
+
+import ritzlib.float { FLOAT_TEXT_MAX, format_f64_into }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lexis.css.rule { DeclarationBlock, declaration_block_get }
+import lexis.css.value { CssValue, CSS_VALUE_KEYWORD, CSS_VALUE_LENGTH, CSS_VALUE_NUMBER }
+import lexis.css.value { CSS_VALUE_COLOR, UNIT_PX, UNIT_EM, UNIT_REM, UNIT_PERCENT }
+import lexis.css.value { UNIT_EX, UNIT_CH, UNIT_CM, UNIT_MM, UNIT_IN, UNIT_PT, UNIT_PC }
+import lexis.css.value { css_value_get_string, css_named_color }
+
+# The root font size, `medium`, in pixels; `rem` is relative to it.
+pub const MEDIUM_FONT_PX: f64 = 16.0
+const PX_PER_IN: f64 = 96.0
+const PX_PER_PT: f64 = 96.0 / 72.0
+const PX_PER_CM: f64 = 96.0 / 2.54
+# `smaller` and `larger` step the parent's font size by this factor.
+const FONT_SIZE_STEP: f64 = 1.2
+const NORMAL_WEIGHT: i64 = 400
+const BOLD_WEIGHT: i64 = 700
+const BORDER_THIN_PX: f64 = 1.0
+const BORDER_MEDIUM_PX: f64 = 3.0
+const BORDER_THICK_PX: f64 = 5.0
+const SIDES: i64 = 4
+const INITIAL_DISPLAY: StrView = "inline"
+const INITIAL_FONT_FAMILY: StrView = "serif"
+const INITIAL_FONT_STYLE: StrView = "normal"
+const INITIAL_FLEX_DIRECTION: StrView = "row"
+const INITIAL_FLEX_WRAP: StrView = "nowrap"
+
+# A colour, each channel 0..255.
+pub struct Rgba
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+
+impl Rgba
+    pub fn eq(self: @Rgba, other: @Rgba) -> bool
+        self.r == other.r and self.g == other.g and self.b == other.b and self.a == other.a
+
+const BLACK: Rgba = Rgba { r: 0, g: 0, b: 0, a: 255 }
+
+# A box dimension: `auto`, pixels, or a percentage of the containing block,
+# which only layout knows.
+pub enum Size
+    Auto
+    Px(f64)
+    Percent(f64)
+
+# A side's border style. `none` and `hidden` draw nothing and make the
+# side's computed width 0.
+pub enum BorderStyle
+    None
+    Hidden
+    Dotted
+    Dashed
+    Solid
+    Double
+    Groove
+    Ridge
+    Inset
+    Outset
+
+impl BorderStyle
+    pub fn name(self: BorderStyle) -> StrView
+        match self
+            None => "none"
+            Hidden => "hidden"
+            Dotted => "dotted"
+            Dashed => "dashed"
+            Solid => "solid"
+            Double => "double"
+            Groove => "groove"
+            Ridge => "ridge"
+            Inset => "inset"
+            Outset => "outset"
+
+    pub fn draws(self: BorderStyle) -> bool
+        match self
+            None => false
+            Hidden => false
+            _ => true
+
+fn border_style_of(word: StrView) -> Option<BorderStyle>
+    match word
+        "none" => Some(BorderStyle.None)
+        "hidden" => Some(BorderStyle.Hidden)
+        "dotted" => Some(BorderStyle.Dotted)
+        "dashed" => Some(BorderStyle.Dashed)
+        "solid" => Some(BorderStyle.Solid)
+        "double" => Some(BorderStyle.Double)
+        "groove" => Some(BorderStyle.Groove)
+        "ridge" => Some(BorderStyle.Ridge)
+        "inset" => Some(BorderStyle.Inset)
+        "outset" => Some(BorderStyle.Outset)
+        _ => None
+
+# The computed values of the properties layout reads. Sides are in the
+# order top, right, bottom, left.
+pub struct ComputedStyle
+    display: String
+    color: Rgba
+    font_family: String
+    font_size: f64              # px
+    font_weight: i64            # 100..900
+    font_style: String
+    width: Size
+    height: Size
+    margin: [4]Size
+    padding: [4]Size
+    border_width: [4]f64        # px
+    border_style: [4]BorderStyle
+    border_color: [4]Rgba
+    flex_direction: String
+    flex_wrap: String
+    flex_grow: f64
+    flex_shrink: f64
+    flex_basis: Size
+
+impl ComputedStyle
+    # Every property at its initial value: the root element's parent.
+    pub fn initial() -> ComputedStyle
+        ComputedStyle {
+            display: string_from(INITIAL_DISPLAY),
+            color: BLACK,
+            font_family: string_from(INITIAL_FONT_FAMILY),
+            font_size: MEDIUM_FONT_PX,
+            font_weight: NORMAL_WEIGHT,
+            font_style: string_from(INITIAL_FONT_STYLE),
+            width: Size.Auto,
+            height: Size.Auto,
+            margin: [Size.Px(0.0), Size.Px(0.0), Size.Px(0.0), Size.Px(0.0)],
+            padding: [Size.Px(0.0), Size.Px(0.0), Size.Px(0.0), Size.Px(0.0)],
+            border_width: [0.0, 0.0, 0.0, 0.0],
+            border_style: [BorderStyle.None, BorderStyle.None, BorderStyle.None, BorderStyle.None],
+            border_color: [BLACK, BLACK, BLACK, BLACK],
+            flex_direction: string_from(INITIAL_FLEX_DIRECTION),
+            flex_wrap: string_from(INITIAL_FLEX_WRAP),
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: Size.Auto
+        }
+
+# What the cascade left for one property.
+enum Specified
+    Unset               # no declaration, or `unset`
+    Inherit
+    Initial
+    Value(CssValue)
+
+fn specified(cascaded: @DeclarationBlock, property: StrView) -> Specified
+    let idx = declaration_block_get(cascaded, property)
+    if idx < 0
+        return Specified.Unset
+    let value: CssValue = cascaded.declarations[idx].value
+    if value.kind != CSS_VALUE_KEYWORD
+        return Specified.Value(value)
+    match css_value_get_string(value)
+        "inherit" => Specified.Inherit
+        "initial" => Specified.Initial
+        "unset" => Specified.Unset
+        _ => Specified.Value(value)
+
+fn keyword_of(value: @CssValue) -> Option<StrView>
+    if value.kind == CSS_VALUE_KEYWORD
+        return Some(css_value_get_string(*value))
+    None
+
+# `value` in pixels, with `em` against `font_size`; None for a percentage,
+# a viewport unit or anything that is not a length. A bare 0 is 0px.
+fn absolute_px(value: @CssValue, font_size: f64) -> Option<f64>
+    if value.kind == CSS_VALUE_NUMBER and value.number == 0.0
+        return Some(0.0)
+    if value.kind != CSS_VALUE_LENGTH
+        return None
+    let n = value.number
+    let unit = value.unit
+    if unit == UNIT_PX
+        return Some(n)
+    if unit == UNIT_EM
+        return Some(n * font_size)
+    if unit == UNIT_REM
+        return Some(n * MEDIUM_FONT_PX)
+    if unit == UNIT_EX or unit == UNIT_CH
+        return Some(n * font_size / 2.0)
+    if unit == UNIT_IN
+        return Some(n * PX_PER_IN)
+    if unit == UNIT_CM
+        return Some(n * PX_PER_CM)
+    if unit == UNIT_MM
+        return Some(n * PX_PER_CM / 10.0)
+    if unit == UNIT_PT
+        return Some(n * PX_PER_PT)
+    if unit == UNIT_PC
+        return Some(n * PX_PER_PT * 12.0)
+    None
+
+# A width, height, margin, padding or flex basis; `fallback` when the value
+# is none of `auto`, a length or a percentage.
+fn size_of(value: @CssValue, font_size: f64, fallback: Size) -> Size
+    if value.kind == CSS_VALUE_LENGTH and value.unit == UNIT_PERCENT
+        return Size.Percent(value.number)
+    match absolute_px(value, font_size)
+        Some(px) => return Size.Px(px)
+        None => pass
+    match keyword_of(value)
+        Some(word) => if word.eq("auto") then Size.Auto else fallback
+        None => fallback
+
+fn rgba_of(colour: @CssValue) -> Rgba
+    Rgba { r: colour.color_r, g: colour.color_g, b: colour.color_b, a: colour.color_a }
+
+fn colour_of(value: @CssValue, current: Rgba) -> Option<Rgba>
+    if value.kind == CSS_VALUE_COLOR
+        return Some(rgba_of(value))
+    match keyword_of(value)
+        Some(word) =>
+            if word.eq("currentcolor")
+                return Some(current)
+            match css_named_color(word)
+                Some(named) => Some(rgba_of(@named))
+                None => None
+        None => None
+
+fn font_size_keyword(word: StrView, parent: f64) -> Option<f64>
+    match word
+        "xx-small" => Some(9.0)
+        "x-small" => Some(10.0)
+        "small" => Some(13.0)
+        "medium" => Some(MEDIUM_FONT_PX)
+        "large" => Some(18.0)
+        "x-large" => Some(24.0)
+        "xx-large" => Some(32.0)
+        "smaller" => Some(parent / FONT_SIZE_STEP)
+        "larger" => Some(parent * FONT_SIZE_STEP)
+        _ => None
+
+fn font_size_of(value: @CssValue, parent: f64) -> f64
+    if value.kind == CSS_VALUE_LENGTH and value.unit == UNIT_PERCENT
+        return parent * value.number / 100.0
+    match absolute_px(value, parent)
+        Some(px) => return px
+        None => pass
+    match keyword_of(value)
+        Some(word) => font_size_keyword(word, parent).unwrap_or(parent)
+        None => parent
+
+fn font_weight_of(value: @CssValue, parent: i64) -> i64
+    if value.kind == CSS_VALUE_NUMBER
+        return value.number as i64
+    match keyword_of(value)
+        Some(word) =>
+            match word
+                "normal" => NORMAL_WEIGHT
+                "bold" => BOLD_WEIGHT
+                "bolder" => if parent < 400 then 400 else if parent < 600 then 700 else 900
+                "lighter" => if parent < 600 then 100 else if parent < 800 then 400 else 700
+                _ => parent
+        None => parent
+
+fn border_width_of(value: @CssValue, font_size: f64, fallback: f64) -> f64
+    match absolute_px(value, font_size)
+        Some(px) => return px
+        None => pass
+    match keyword_of(value)
+        Some(word) =>
+            match word
+                "thin" => BORDER_THIN_PX
+                "medium" => BORDER_MEDIUM_PX
+                "thick" => BORDER_THICK_PX
+                _ => fallback
+        None => fallback
+
+# Whether a property takes its parent's value when nothing sets it.
+enum Inheritance
+    Inherited
+    NotInherited
+
+# A keyword property's computed value: the specified keyword; when unset,
+# the parent's if it is inherited, else the initial one.
+fn keyword_property(cascaded: @DeclarationBlock, property: StrView, inheritance: Inheritance,
+        initial: StrView, parent: StrView) -> String
+    let unset: StrView = match inheritance
+        Inherited => parent
+        NotInherited => initial
+    match specified(cascaded, property)
+        Value(v) => string_from(keyword_of(@v).unwrap_or(unset))
+        Inherit => string_from(parent)
+        Initial => string_from(initial)
+        Unset => string_from(unset)
+
+fn size_property(cascaded: @DeclarationBlock, property: StrView, font_size: f64,
+        initial: Size, parent: Size) -> Size
+    match specified(cascaded, property)
+        Value(v) => size_of(@v, font_size, initial)
+        Inherit => parent
+        _ => initial
+
+fn number_property(cascaded: @DeclarationBlock, property: StrView, initial: f64, parent: f64) -> f64
+    match specified(cascaded, property)
+        Value(v) => if v.kind == CSS_VALUE_NUMBER and v.number >= 0.0 then v.number else initial
+        Inherit => parent
+        _ => initial
+
+# A side's border style, width and colour. A border colour left unset is
+# the element's own `colour`.
+fn border_style_property(cascaded: @DeclarationBlock, property: StrView,
+        parent: BorderStyle) -> BorderStyle
+    match specified(cascaded, property)
+        Value(v) =>
+            match keyword_of(@v)
+                Some(word) => border_style_of(word).unwrap_or(BorderStyle.None)
+                None => BorderStyle.None
+        Inherit => parent
+        _ => BorderStyle.None
+
+fn border_width_property(cascaded: @DeclarationBlock, property: StrView, em: f64,
+        parent: f64) -> f64
+    match specified(cascaded, property)
+        Value(v) => border_width_of(@v, em, BORDER_MEDIUM_PX)
+        Inherit => parent
+        _ => BORDER_MEDIUM_PX
+
+fn border_colour_property(cascaded: @DeclarationBlock, property: StrView,
+        colour: Rgba, parent: Rgba) -> Rgba
+    match specified(cascaded, property)
+        Value(v) => colour_of(@v, colour).unwrap_or(colour)
+        Inherit => parent
+        _ => colour
+
+impl ComputedStyle
+    # The computed style of an element whose winning declarations are
+    # `cascaded` (lexis's style_engine_cascade) and whose parent's computed
+    # style is `parent` (ComputedStyle.initial() for the root).
+    pub fn compute(cascaded: @DeclarationBlock, parent: @ComputedStyle) -> ComputedStyle
+        let margins: [4]StrView = ["margin-top", "margin-right", "margin-bottom",
+                "margin-left"]
+        let paddings: [4]StrView = ["padding-top", "padding-right", "padding-bottom",
+                "padding-left"]
+        let widths: [4]StrView = ["border-top-width", "border-right-width", "border-bottom-width",
+                "border-left-width"]
+        let styles: [4]StrView = ["border-top-style", "border-right-style", "border-bottom-style",
+                "border-left-style"]
+        let colours: [4]StrView = ["border-top-color", "border-right-color", "border-bottom-color",
+                "border-left-color"]
+
+        var style = ComputedStyle.initial()
+
+        style.font_size = match specified(cascaded, "font-size")
+            Value(v) => font_size_of(@v, parent.font_size)
+            Initial => MEDIUM_FONT_PX
+            _ => parent.font_size
+        let em = style.font_size
+
+        style.color = match specified(cascaded, "color")
+            Value(v) => colour_of(@v, parent.color).unwrap_or(parent.color)
+            Initial => BLACK
+            _ => parent.color
+
+        style.display = keyword_property(cascaded, "display", Inheritance.NotInherited,
+                INITIAL_DISPLAY, parent.display.as_view())
+        style.font_family = keyword_property(cascaded, "font-family", Inheritance.Inherited,
+                INITIAL_FONT_FAMILY, parent.font_family.as_view())
+        style.font_style = keyword_property(cascaded, "font-style", Inheritance.Inherited,
+                INITIAL_FONT_STYLE, parent.font_style.as_view())
+        style.font_weight = match specified(cascaded, "font-weight")
+            Value(v) => font_weight_of(@v, parent.font_weight)
+            Initial => NORMAL_WEIGHT
+            _ => parent.font_weight
+
+        style.width = size_property(cascaded, "width", em, Size.Auto, parent.width)
+        style.height = size_property(cascaded, "height", em, Size.Auto, parent.height)
+
+        for side in 0..SIDES
+            style.margin[side] = size_property(cascaded, margins[side], em, Size.Px(0.0),
+                    parent.margin[side])
+            style.padding[side] = size_property(cascaded, paddings[side], em, Size.Px(0.0),
+                    parent.padding[side])
+            let line_style: BorderStyle = border_style_property(cascaded, styles[side],
+                    parent.border_style[side])
+            style.border_style[side] = line_style
+            let width: f64 = border_width_property(cascaded, widths[side], em,
+                    parent.border_width[side])
+            style.border_width[side] = if line_style.draws() then width else 0.0
+            style.border_color[side] = border_colour_property(cascaded, colours[side], style.color,
+                    parent.border_color[side])
+
+        style.flex_direction = keyword_property(cascaded, "flex-direction",
+                Inheritance.NotInherited, INITIAL_FLEX_DIRECTION,
+                parent.flex_direction.as_view())
+        style.flex_wrap = keyword_property(cascaded, "flex-wrap", Inheritance.NotInherited,
+                INITIAL_FLEX_WRAP, parent.flex_wrap.as_view())
+        style.flex_grow = number_property(cascaded, "flex-grow", 0.0, parent.flex_grow)
+        style.flex_shrink = number_property(cascaded, "flex-shrink", 1.0, parent.flex_shrink)
+        style.flex_basis = size_property(cascaded, "flex-basis", em, Size.Auto, parent.flex_basis)
+        style
+
+# =============================================================================
+# Writing a computed style
+# =============================================================================
+
+# `n` rounded to hundredths, as the shortest decimal that reads back to it:
+# 21.44, 0.5, 16.
+pub fn push_number(out: @&String, n: f64)
+    let hundredths: f64 = n * 100.0
+    let half: f64 = if hundredths < 0.0 then -0.5 else 0.5
+    let rounded: i64 = (hundredths + half) as i64
+    var buf: [FLOAT_TEXT_MAX]u8
+    out.push_str(format_f64_into(@buf, rounded as f64 / 100.0))
+
+fn push_px(out: @&String, px: f64)
+    push_number(out, px)
+    out.push_str("px")
+
+fn push_size(out: @&String, size: Size)
+    match size
+        Auto => out.push_str("auto")
+        Px(px) => push_px(out, px)
+        Percent(p) =>
+            push_number(out, p)
+            out.push_str("%")
+
+fn push_colour(out: @&String, c: Rgba)
+    if c.a == 255
+        format_into(out, "rgb({c.r}, {c.g}, {c.b})")
+        return
+    format_into(out, "rgba({c.r}, {c.g}, {c.b}, ")
+    push_number(out, c.a as f64 / 255.0)
+    out.push_str(")")
+
+impl ComputedStyle
+    # One `name: value` line per property, in a fixed order, the four sides
+    # of a box property on one line (top right bottom left).
+    pub fn lines(self: @ComputedStyle) -> Vec<String>
+        var lines = vec_new<String>()
+
+        lines.push(keyword_line("display", self.display.as_view()))
+
+        var color: String = string_from("color: ")
+        push_colour(@&color, self.color)
+        lines.push(color)
+
+        lines.push(keyword_line("font-family", self.font_family.as_view()))
+        var font_size: String = string_from("font-size: ")
+        push_px(@&font_size, self.font_size)
+        lines.push(font_size)
+        var font_weight: String = string_new()
+        format_into(@&font_weight, "font-weight: {self.font_weight}")
+        lines.push(font_weight)
+        lines.push(keyword_line("font-style", self.font_style.as_view()))
+
+        var width: String = string_from("width: ")
+        push_size(@&width, self.width)
+        lines.push(width)
+        var height: String = string_from("height: ")
+        push_size(@&height, self.height)
+        lines.push(height)
+
+        var margin: String = string_from("margin:")
+        var padding: String = string_from("padding:")
+        var border_width: String = string_from("border-width:")
+        var border_style: String = string_from("border-style:")
+        var border_color: String = string_from("border-color:")
+        for side in 0..SIDES
+            margin.push_str(" ")
+            push_size(@&margin, self.margin[side])
+            padding.push_str(" ")
+            push_size(@&padding, self.padding[side])
+            border_width.push_str(" ")
+            push_px(@&border_width, self.border_width[side])
+            let line_style: BorderStyle = self.border_style[side]
+            border_style.push_str(" ")
+            border_style.push_str(line_style.name())
+            let line_color: Rgba = self.border_color[side]
+            border_color.push_str(" ")
+            push_colour(@&border_color, line_color)
+        lines.push(margin)
+        lines.push(padding)
+        lines.push(border_width)
+        lines.push(border_style)
+        lines.push(border_color)
+
+        lines.push(keyword_line("flex-direction", self.flex_direction.as_view()))
+        lines.push(keyword_line("flex-wrap", self.flex_wrap.as_view()))
+        var flex: String = string_from("flex: ")
+        push_number(@&flex, self.flex_grow)
+        flex.push_str(" ")
+        push_number(@&flex, self.flex_shrink)
+        flex.push_str(" ")
+        push_size(@&flex, self.flex_basis)
+        lines.push(flex)
+        lines
+
+fn keyword_line(name: StrView, value: StrView) -> String
+    var line: String = string_new()
+    format_into(@&line, "{name}: {value}")
+    line

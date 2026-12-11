@@ -4,11 +4,14 @@
 
 import ritzlib.strview
 import ritzlib.gvec
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from }
 import lib.css.token
 import lib.css.tokenizer { CssTokenizer, css_tokenizer_new, css_tokenizer_next }
 import lib.css.selector
 import lib.css.value
 import lib.css.rule
+import lib.css.shorthand { ValueComponents, expand_declaration }
 
 # =============================================================================
 # Parser State
@@ -327,7 +330,10 @@ fn parse_attribute_selector(p:& CssParser) -> SimpleSelector
 # Declaration Block Parsing
 # =============================================================================
 
-fn parse_declaration_block(p:& CssParser) -> DeclarationBlock
+# The declarations up to the block's `}` or the end of the input, each
+# shorthand as its longhands. Without a `{` before it this parses a style
+# attribute's text.
+pub fn parse_declaration_block(p:& CssParser) -> DeclarationBlock
     var block = declaration_block_new()
 
     loop
@@ -336,9 +342,7 @@ fn parse_declaration_block(p:& CssParser) -> DeclarationBlock
         if p.current.kind == CSS_TOKEN_CLOSE_CURLY or p.current.kind == CSS_TOKEN_EOF
             break
 
-        let decl = parse_declaration(p)
-        if decl.property_len > 0
-            declaration_block_add(block, decl)
+        parse_declaration_into(p, @&block)
 
         skip_whitespace(p)
 
@@ -348,142 +352,104 @@ fn parse_declaration_block(p:& CssParser) -> DeclarationBlock
 
     block
 
-fn parse_declaration(p:& CssParser) -> Declaration
-    var decl: Declaration
-    decl.property_len = 0
-    decl.important = 0
-
+# One `property: value` into `block`; a unit with no name or no colon adds
+# nothing and is skipped to its end.
+fn parse_declaration_into(p:& CssParser, block: @&DeclarationBlock)
     skip_whitespace(p)
 
-    # Property name
     if p.current.kind != CSS_TOKEN_IDENT
-        # Skip to next semicolon or close curly
         skip_invalid_declaration(p)
-        return decl
+        return
 
-    let prop = css_token_value_str(p.current)
-    copy_property_to_decl(decl, prop)
+    # The token's text is overwritten by the next advance.
+    let property: String = string_from(css_token_value_str(p.current))
     advance(p)
-
     skip_whitespace(p)
 
-    # Colon
     if p.current.kind != CSS_TOKEN_COLON
-        # The property name was copied, but there is no value: leave
-        # property_len at 0 so parse_declaration_block drops this unit
-        # instead of storing a declaration with an uninitialised value.
-        decl.property_len = 0
         skip_invalid_declaration(p)
-        return decl
+        return
     advance(p)
 
+    let values = parse_value_components(p)
+    expand_declaration(block, property.as_view(), @values)
+
+# True at an IDENT followed by ':', the start of the next declaration when
+# the semicolon before it is missing (test_recover_missing_semicolon).
+fn at_next_declaration(p:& CssParser) -> bool
+    if p.current.kind != CSS_TOKEN_IDENT
+        return false
+    let save_t = p.tokenizer
+    let save_c = p.current
+    advance(p)
     skip_whitespace(p)
+    let next_is_colon = p.current.kind == CSS_TOKEN_COLON
+    p.tokenizer = save_t
+    p.current = save_c
+    next_is_colon
 
-    # Value
-    decl.value = parse_value(p)
+fn at_value_end(p:& CssParser) -> bool
+    let kind = p.current.kind
+    if kind == CSS_TOKEN_DELIM
+        return p.current.delim == '!'
+    kind == CSS_TOKEN_EOF or kind == CSS_TOKEN_SEMICOLON or kind == CSS_TOKEN_CLOSE_CURLY
 
-    # Check for !important
-    if decl.value.important == 1
-        decl.important = 1
-
-    decl
-
-# Consume the components of a multi-component value after the first one.
-# CssValue has no component-list storage (AGAST #4400), so the extra
-# components are discarded rather than re-parsed as declarations. Stop before
-# an IDENT followed by ':' so a missing semicolon does not swallow the next
-# declaration (test_recover_missing_semicolon), and always stop at a value
-# terminator or '!important'.
-fn skip_extra_value_components(p:& CssParser)
+# A value's components up to its end, then its `!important`. A token that is
+# no component (a comma between font names) is passed over.
+fn parse_value_components(p:& CssParser) -> ValueComponents
+    var values = ValueComponents.new()
     loop
         skip_whitespace(p)
-
-        if p.current.kind == CSS_TOKEN_EOF
+        if at_value_end(p)
             break
-        if p.current.kind == CSS_TOKEN_SEMICOLON
+        if values.count > 0 and at_next_declaration(p)
             break
-        if p.current.kind == CSS_TOKEN_CLOSE_CURLY
-            break
-        if p.current.kind == CSS_TOKEN_DELIM and p.current.delim == '!'
-            break
+        match parse_component(p)
+            Some(value) => values.push(value)
+            None => advance(p)
 
-        # Peek one token past an IDENT: IDENT ':' starts the next declaration.
-        if p.current.kind == CSS_TOKEN_IDENT
-            let save_t = p.tokenizer
-            let save_c = p.current
-            advance(p)
-            skip_whitespace(p)
-            var next_is_colon = 0
-            if p.current.kind == CSS_TOKEN_COLON
-                next_is_colon = 1
-            p.tokenizer = save_t
-            p.current = save_c
-            if next_is_colon == 1
-                break
-
-        advance(p)
-
-fn parse_value(p:& CssParser) -> CssValue
-    skip_whitespace(p)
-
-    var val: CssValue
-    val.kind = CSS_VALUE_KEYWORD
-    val.string_len = 0
-    val.number = 0.0
-    val.unit = UNIT_PX
-    val.color_r = 0
-    val.color_g = 0
-    val.color_b = 0
-    val.color_a = 255
-    val.important = 0
-
-    if p.current.kind == CSS_TOKEN_IDENT
-        val = css_value_keyword(css_token_value_str(p.current))
-        advance(p)
-
-    else if p.current.kind == CSS_TOKEN_NUMBER
-        val = css_value_number(p.current.number)
-        advance(p)
-
-    else if p.current.kind == CSS_TOKEN_DIMENSION
-        let unit = parse_length_unit(css_token_value_str(p.current))
-        val = css_value_length(p.current.number, unit)
-        advance(p)
-
-    else if p.current.kind == CSS_TOKEN_PERCENTAGE
-        val = css_value_length(p.current.number, UNIT_PERCENT)
-        advance(p)
-
-    else if p.current.kind == CSS_TOKEN_HASH
-        # Color
-        val = parse_hex_color(p)
-
-    else if p.current.kind == CSS_TOKEN_FUNCTION
-        val = parse_function_value(p)
-
-    else if p.current.kind == CSS_TOKEN_STRING
-        val = css_value_string(css_token_value_str(p.current))
-        advance(p)
-
-    else if p.current.kind == CSS_TOKEN_URL
-        val = css_value_url(css_token_value_str(p.current))
-        advance(p)
-
-    # Keep only the first component, but consume the rest of the value.
-    skip_extra_value_components(p)
-
-    # Check for !important
-    skip_whitespace(p)
     if p.current.kind == CSS_TOKEN_DELIM and p.current.delim == '!'
         advance(p)
         skip_whitespace(p)
-        if p.current.kind == CSS_TOKEN_IDENT
-            let s = css_token_value_str(p.current)
-            if s.eq("important")
-                val.important = 1
-                advance(p)
+        if p.current.kind == CSS_TOKEN_IDENT and css_token_value_str(p.current).eq("important")
+            values.important = true
+            advance(p)
+    values
 
-    val
+# The component at the current token, consumed; None, consuming nothing, at
+# a token that starts none.
+fn parse_component(p:& CssParser) -> Option<CssValue>
+    let kind = p.current.kind
+    if kind == CSS_TOKEN_IDENT
+        let value = css_value_keyword(css_token_value_str(p.current))
+        advance(p)
+        return Some(value)
+    if kind == CSS_TOKEN_NUMBER
+        let value = css_value_number(p.current.number)
+        advance(p)
+        return Some(value)
+    if kind == CSS_TOKEN_DIMENSION
+        let unit = parse_length_unit(css_token_value_str(p.current))
+        let value = css_value_length(p.current.number, unit)
+        advance(p)
+        return Some(value)
+    if kind == CSS_TOKEN_PERCENTAGE
+        let value = css_value_length(p.current.number, UNIT_PERCENT)
+        advance(p)
+        return Some(value)
+    if kind == CSS_TOKEN_HASH
+        return Some(parse_hex_color(p))
+    if kind == CSS_TOKEN_FUNCTION
+        return Some(parse_function_value(p))
+    if kind == CSS_TOKEN_STRING
+        let value = css_value_string(css_token_value_str(p.current))
+        advance(p)
+        return Some(value)
+    if kind == CSS_TOKEN_URL
+        let value = css_value_url(css_token_value_str(p.current))
+        advance(p)
+        return Some(value)
+    None
 
 fn parse_hex_color(p:& CssParser) -> CssValue
     let hex = css_token_value_str(p.current)
@@ -691,10 +657,3 @@ fn copy_token_to_attr_value(simple:& SimpleSelector, tok: CssToken)
         simple.attr_value[i] = tok.value[i]
         i = i + 1
     simple.attr_value_len = i
-
-fn copy_property_to_decl(decl:& Declaration, prop: StrView)
-    var i: u64 = 0
-    while i < prop.len and i < MAX_PROPERTY_NAME_LEN as u64
-        decl.property[i] = prop.ptr[i]
-        i = i + 1
-    decl.property_len = i as u32
