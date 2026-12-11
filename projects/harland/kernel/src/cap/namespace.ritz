@@ -1,0 +1,178 @@
+# A NAMESPACE capability names a subtree of the filesystem, and a path
+# outside every subtree a process holds is refused (docs/USERS.md U5).
+#
+# A NAMESPACE entry's object id names its root: NS_ROOT_WHOLE is "/", the
+# whole tree, and any other id is a directory path this module keeps. A
+# process's view is the set of its NAMESPACE entries, each a plain mount at
+# its own path: an operation on a path needs one entry whose root holds the
+# path and which carries every right the operation needs. There is no union
+# of two entries' rights and no overlay.
+#
+# A root narrowed from the whole tree is a mount: a dataset at its own path,
+# such as /etc/authd or /home/alice. A narrowed capability reaches its own
+# subtree but not into a mount below its root, so a read-only /etc does not
+# reach /etc/authd. Only the whole tree reaches every mount, and only its
+# holder makes one: narrowing a narrowed capability hides nothing from
+# anyone.
+#
+# Paths reach the gate absolute and normal with their links followed
+# (syscall/runtime/upath.ritz), so a `..` was folded before the check and a
+# link that leads out of a root is judged by where it leads.
+#
+# Narrowing only shrinks: a subdirectory of the source's root, a subset of
+# its rights, as Goliath 2's directory capabilities (GOLIATH2_PROPOSAL.md
+# §7.4). Roots are interned, so one path has one id for the whole boot and
+# the table grows only by distinct paths.
+
+import serial { StrView }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import syscall.errno { Errno }
+import fs.route { route_is_dir }
+import cap.table { CapTable, CAP_TABLE_SIZE, cap_table_get, cap_table_lookup, cap_table_insert }
+import cap.types { CapHandle, CapEntry, CAP_TYPE_NAMESPACE, CAP_RIGHT_DERIVE }
+
+# The object id of a NAMESPACE capability over the whole tree.
+pub const NS_ROOT_WHOLE: u64 = 0
+# The longest root path the kernel keeps.
+pub const NS_ROOT_PATH_MAX: i64 = 128
+# Distinct roots per boot.
+pub const NS_ROOTS_MAX: i64 = 64
+
+const WHOLE_TREE: StrView = "/"
+
+struct NsRoot
+    len: i64
+    bytes: [128]u8
+    mount: bool         # narrowed from the whole tree at least once
+
+# Root k (id k + 1) is ns_roots[k], for k < ns_roots_count. Only NsNarrow
+# writes them, and it is not SYS_LOCAL, so every write runs on the BSP. A
+# slot is written in full, then fenced, before the count that publishes it,
+# so a reader on another CPU never sees a counted slot half-written.
+var ns_roots: [64]NsRoot
+var ns_roots_count: i64 = 0
+
+# Why a NAMESPACE capability was not narrowed.
+pub enum NsNarrowError
+    NotHeld         # no such handle, or not a NAMESPACE capability
+    NoDerive        # the handle lacks CAP_RIGHT_DERIVE
+    Outside         # the path is not at or below the handle's root
+    TooLong         # the path is longer than NS_ROOT_PATH_MAX
+    Full            # no root slot, or no entry in the caller's table
+
+impl NsNarrowError
+    # The errno the NsNarrow syscall answers.
+    pub fn errno(self: NsNarrowError) -> Errno
+        match self
+            NotHeld => Errno.BadF
+            NoDerive => Errno.Perm
+            Outside => Errno.Perm
+            TooLong => Errno.NameTooLong
+            Full => Errno.NoMem
+
+# Whether the subtree at `root` holds the absolute, normal `path`.
+pub fn ns_root_holds(root: StrView, path: StrView) -> bool
+    if root.eq(WHOLE_TREE)
+        return true
+    route_is_dir(path, root)
+
+# The root path of NAMESPACE object `id`, or None for an id no root has.
+pub fn ns_root_path(id: u64) -> Option<StrView>
+    if id == NS_ROOT_WHOLE
+        return Some(WHOLE_TREE)
+    if id > ns_roots_count as u64
+        return None
+    let k: i64 = (id - 1) as i64
+    Some(StrView { ptr: @ns_roots[k].bytes[0], len: ns_roots[k].len })
+
+fn ns_root_at(k: i64) -> StrView
+    StrView { ptr: @ns_roots[k].bytes[0], len: ns_roots[k].len }
+
+# The id of root `path` (absolute and normal), added when new; a mount from
+# here on when `mount`.
+fn ns_root_intern(path: StrView, mount: bool) -> Result<u64, NsNarrowError>
+    if path.eq(WHOLE_TREE)
+        return Ok(NS_ROOT_WHOLE)
+    if path.len > NS_ROOT_PATH_MAX
+        return Err(NsNarrowError.TooLong)
+    for k in 0..ns_roots_count
+        if ns_root_at(k).eq(path)
+            if mount
+                ns_roots[k].mount = true
+            return Ok((k + 1) as u64)
+    if ns_roots_count >= NS_ROOTS_MAX
+        return Err(NsNarrowError.Full)
+    let slot: i64 = ns_roots_count
+    for i in 0..path.len
+        ns_roots[slot].bytes[i] = path.get(i)
+    ns_roots[slot].len = path.len
+    ns_roots[slot].mount = mount
+    fence()
+    ns_roots_count = slot + 1
+    Ok((slot + 1) as u64)
+
+# Whether mount k lies strictly between `root` and `path`.
+fn ns_mount_between(k: i64, root: StrView, path: StrView) -> bool
+    let mount: StrView = ns_root_at(k)
+    if not ns_roots[k].mount or mount.eq(root)
+        return false
+    ns_root_holds(root, mount) and ns_root_holds(mount, path)
+
+# Whether a capability rooted at `root` reaches `path`: `root` holds it,
+# and unless `root` is the whole tree, no other mount between them does.
+fn ns_root_reaches(root: StrView, path: StrView) -> bool
+    if not ns_root_holds(root, path)
+        return false
+    if root.eq(WHOLE_TREE)
+        return true
+    for k in 0..ns_roots_count
+        if ns_mount_between(k, root, path)
+            return false
+    true
+
+# Whether NAMESPACE entry `entry` reaches `path` with every one of `rights`.
+fn ns_entry_allows(entry: @CapEntry, path: StrView, rights: u32) -> bool
+    if entry.cap_type != CAP_TYPE_NAMESPACE or (entry.rights & rights) != rights
+        return false
+    match ns_root_path(entry.object_id)
+        Some(root) => ns_root_reaches(root, path)
+        None => false
+
+# Whether process `pid` holds one NAMESPACE capability that reaches `path`
+# (absolute and normal) and carries every one of `rights`.
+pub fn cap_ns_allows(pid: u32, path: StrView, rights: u32) -> bool
+    let table: *CapTable = cap_table_get(pid)
+    if table == null
+        return false
+    for i in 0..CAP_TABLE_SIZE as i64
+        if ns_entry_allows(@table.entries[i], path, rights)
+            return true
+    false
+
+# A new NAMESPACE capability in `pid`'s table rooted at `path` (absolute
+# and normal), with `rights` as far as `handle` holds them. `handle` must
+# be a NAMESPACE capability with CAP_RIGHT_DERIVE that reaches `path`. A
+# root narrowed from the whole tree becomes a mount.
+pub fn cap_ns_narrow(
+    pid: u32, handle: CapHandle, path: StrView, rights: u32
+) -> Result<CapHandle, NsNarrowError>
+    let table: *CapTable = cap_table_get(pid)
+    if table == null
+        return Err(NsNarrowError.NotHeld)
+    let entry: *CapEntry = cap_table_lookup(table, handle)
+    if entry == null or entry.cap_type != CAP_TYPE_NAMESPACE
+        return Err(NsNarrowError.NotHeld)
+    if (entry.rights & CAP_RIGHT_DERIVE) == 0
+        return Err(NsNarrowError.NoDerive)
+    let root: StrView = match ns_root_path(entry.object_id)
+        Some(r) => r
+        None => return Err(NsNarrowError.NotHeld)
+    if not ns_root_reaches(root, path)
+        return Err(NsNarrowError.Outside)
+    let held: u32 = entry.rights
+    let id: u64 = ns_root_intern(path, entry.object_id == NS_ROOT_WHOLE)?
+    let narrowed: CapHandle = cap_table_insert(table, CAP_TYPE_NAMESPACE, held & rights, id)
+    if narrowed.index == 0xFFFFFFFF
+        return Err(NsNarrowError.Full)
+    Ok(narrowed)

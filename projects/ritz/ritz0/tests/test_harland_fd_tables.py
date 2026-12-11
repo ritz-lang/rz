@@ -512,8 +512,19 @@ pub enum Follow
     Parents
 """
 
+# cap/namespace.ritz's subtree gate, open to every path: these tests are
+# about fd tables, and the gate has its own host tests
+# (harland/test/test_ns_narrow.ritz).
+CAP_NAMESPACE_STUB = """\
+import ritzlib.strview { StrView }
+
+pub fn cap_ns_allows(pid: u32, path: StrView, rights: u32) -> bool
+    true
+"""
+
 STUBS = {
     "serial.ritz": SERIAL_STUB,
+    "cap/namespace.ritz": CAP_NAMESPACE_STUB,
     "fs/links.ritz": LINKS_STUB,
     "klog.ritz": KLOG_STUB,
     "mm/heap.ritz": HEAP_STUB,
@@ -525,7 +536,7 @@ STUBS = {
     "fs/dirent.ritz": DIRENT_STUB,
     "fs/sysdata.ritz": SYSDATA_STUB,
 }
-REAL = ["fs/fd.ritz", "fs/pipe.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz"]
+REAL = ["cap/types.ritz", "fs/fd.ritz", "fs/pipe.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz"]
 
 
 def _compile(compiler, tmp_path, path, name, extra=()):
@@ -569,6 +580,8 @@ FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz"
               "fs/pipe.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz",
               "fs/open_plan.ritz",
               "fs/route.ritz", "fs/sysdata.ritz", "syscall/errno.ritz",
+              # fs/syscall.ritz's open and mkdirat ask the subtree gate.
+              "cap/namespace.ritz", "cap/types.ritz",
               # fs/syscall.ritz binds pty ends (AGAST #5300).
               "tty/ldisc.ritz", "tty/pty.ritz",
               # fs/pipe.ritz's Span.copy_from calls memmove, ritzlib/str.ritz's (AGAST #4955)

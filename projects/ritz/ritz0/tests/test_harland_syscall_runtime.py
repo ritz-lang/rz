@@ -85,6 +85,7 @@ AREAS = {
         "sys_cap_derive_handler", "sys_cap_info_handler", "sys_cap_check_handler",
         "sys_shm_map_handler",  # ShmMap (227), #4717
         "sys_shm_create_handler",  # ShmCreate (235), #5549
+        "sys_ns_narrow_handler",  # NsNarrow (0x406): a NAMESPACE narrowed to a subtree
     ],
     # SysfsRegister (233): a service registers a /sys prefix.
     "sysfs": ["sys_sysfs_register_handler"],
@@ -331,8 +332,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # lx's hypervisor calls, VmCreate, VcpuCreate, VmMap, VmDestroy,
     # VcpuRun, VcpuRegs, VcpuInject and VmTimer, from the vm area; 108 with
     # PcmOpen, PcmWrite, PcmStatus and PcmClose, the HDA output stream; 109
-    # with ProcessAncestry (0x20F); 112 with Symlink, Readlink and Lstat.
-    assert len(regs) == 112, regs
+    # with ProcessAncestry (0x20F); 112 with Symlink, Readlink and Lstat; 113
+    # with NsNarrow (0x406, a NAMESPACE narrowed to a subtree).
+    assert len(regs) == 113, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

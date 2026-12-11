@@ -189,6 +189,15 @@ ever passed explicitly.
 - **Narrowed NAMESPACE:** a NAMESPACE entry names a subtree root plus
   rights, and lookups can't leave it. This is the kernel side of Goliath 2's
   per-directory capabilities (#5624) and should share its shape.
+
+The narrowed NAMESPACE (U5) is `NsNarrow`: a subdirectory of the source's
+subtree, a subset of its rights. Every path syscall checks the resolved
+path (`..` folded, links followed) against the caller's NAMESPACE entries,
+and needs one entry that reaches it with every right the call needs. A root
+narrowed from the whole tree is a mount, and a narrower capability above it
+does not reach into it: a read-only `/etc` does not reach `/etc/authd`.
+authd's `session_view` (`authd/lib/view.ritz`) makes the five mounts a
+session is spawned with, exact-caps.
 - **Revoke:** ending a job covers the session case. A general cascading
   revoke, for grants to processes outside the job, can come later.
 

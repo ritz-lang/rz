@@ -42,6 +42,7 @@ import fs.links { Follow }
 import syscall.runtime.process { current_pid }
 import proc.table { IoDir, proc_count_io, proc_current_slot, proc_cwd }
 import cap.table { cap_process_has, cap_process_has_any }
+import cap.namespace { cap_ns_allows }
 import cap.types { CAP_TYPE_NAMESPACE, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_CREATE, CAP_RIGHT_DELETE, CAP_RIGHT_LIST }
 
 # The blob of directory `path`: Errno.NotDir for a file, Errno.NoEnt when
@@ -121,6 +122,8 @@ fn stat_path(rdi: u64, rsi: u64, rdx: u64, follow: Follow) -> i64
     let path: StrView = match user_path_following(rdi, rsi, follow, @path_buf)
         Ok(p) => p
         Err(e) => return e as i64
+    if not cap_ns_allows(current_pid(), path, CAP_RIGHT_READ)
+        return Errno.Perm as i64
     if uptr_check_write(rdx as *u8, sizeof(Stat) as u64) != 0
         return Errno.Fault as i64
     # /sys is the kernel's view (#5096); its files and dirs have no namespace.
@@ -174,7 +177,10 @@ pub fn sys_mkdir_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         return Errno.Perm as i64
     var path_buf: [GOLIATH_PATH_MAX]u8
     match user_path_following(rdi, rsi, Follow.Parents, @path_buf)
-        Ok(path) => sys_mkdir(path)
+        Ok(path) =>
+            if not cap_ns_allows(current_pid(), path, CAP_RIGHT_CREATE)
+                return Errno.Perm as i64
+            sys_mkdir(path)
         Err(e) => e as i64
 
 # AT_FDCWD: the dirfd openat/mkdirat read as the caller's working directory,
@@ -246,7 +252,10 @@ pub fn sys_unlink_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         return Errno.Perm as i64
     var path_buf: [GOLIATH_PATH_MAX]u8
     match user_path_following(rdi, rsi, Follow.Parents, @path_buf)
-        Ok(path) => errno_rc(sys_unlink(path))
+        Ok(path) =>
+            if not cap_ns_allows(current_pid(), path, CAP_RIGHT_DELETE)
+                return Errno.Perm as i64
+            errno_rc(sys_unlink(path))
         Err(e) => e as i64
 
 pub fn sys_rmdir_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
@@ -255,7 +264,10 @@ pub fn sys_rmdir_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         return Errno.Perm as i64
     var path_buf: [GOLIATH_PATH_MAX]u8
     match user_path_following(rdi, rsi, Follow.Parents, @path_buf)
-        Ok(path) => errno_rc(sys_rmdir(path))
+        Ok(path) =>
+            if not cap_ns_allows(current_pid(), path, CAP_RIGHT_DELETE)
+                return Errno.Perm as i64
+            errno_rc(sys_rmdir(path))
         Err(e) => e as i64
 
 # rename(from, from_len, to, to_len) (AGAST #4959): Linux's number, each
@@ -272,7 +284,11 @@ pub fn sys_rename_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         Ok(p) => p
         Err(e) => return e as i64
     match user_path_following(rdx, r10, Follow.Parents, @to_buf)
-        Ok(to) => errno_rc(sys_rename(from, to))
+        Ok(to) =>
+            let moves: bool = cap_ns_allows(pid, from, CAP_RIGHT_DELETE)
+            if not moves or not cap_ns_allows(pid, to, CAP_RIGHT_CREATE)
+                return Errno.Perm as i64
+            errno_rc(sys_rename(from, to))
         Err(e) => e as i64
 
 # symlink(target, target_len, path, path_len): make `path` a symbolic link
@@ -293,7 +309,7 @@ pub fn sys_symlink_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let path: StrView = match user_path_following(rdx, r10, Follow.Parents, @path_buf)
         Ok(p) => p
         Err(e) => return e as i64
-    if route_is_sys(path)
+    if route_is_sys(path) or not cap_ns_allows(current_pid(), path, CAP_RIGHT_CREATE)
         return Errno.Perm as i64
     errno_rc(kfs_symlink(path, target))
 
@@ -308,6 +324,8 @@ pub fn sys_readlink_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let path: StrView = match user_path_following(rdi, rsi, Follow.Parents, @path_buf)
         Ok(p) => p
         Err(e) => return e as i64
+    if not cap_ns_allows(current_pid(), path, CAP_RIGHT_READ)
+        return Errno.Perm as i64
     if uptr_check_write(rdx as *u8, r10) != 0
         return Errno.Fault as i64
     let target: StrView = match kfs_readlink(path)
@@ -339,7 +357,12 @@ pub fn sys_link_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         Ok(p) => p
         Err(e) => return e as i64
     match user_path_following(rdx, r10, Follow.Parents, @to_buf)
-        Ok(to) => errno_rc(sys_link(from, to))
+        Ok(to) =>
+            let pid: u32 = current_pid()
+            let writes: bool = cap_ns_allows(pid, from, CAP_RIGHT_WRITE)
+            if not writes or not cap_ns_allows(pid, to, CAP_RIGHT_CREATE)
+                return Errno.Perm as i64
+            errno_rc(sys_link(from, to))
         Err(e) => e as i64
 
 # utimensat(dirfd, path, times, flags): Linux's number and ABI. Only
@@ -361,6 +384,8 @@ pub fn sys_utimensat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let path: StrView = match user_cstr(rsi, follow, @path_buf)
         Ok(p) => p
         Err(e) => return e as i64
+    if not cap_ns_allows(current_pid(), path, CAP_RIGHT_WRITE)
+        return Errno.Perm as i64
     var when: SetModified = SetModified.Now
     if rdx != 0
         if uptr_check_read(rdx as *u8, 32) != 0
@@ -387,6 +412,8 @@ pub fn sys_statfs_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let path: StrView = match user_path(rdi, rsi, @path_buf)
         Ok(p) => p
         Err(e) => return e as i64
+    if not cap_ns_allows(current_pid(), path, CAP_RIGHT_READ)
+        return Errno.Perm as i64
     if uptr_check_write(rdx as *u8, sizeof(Statfs) as u64) != 0
         return Errno.Fault as i64
     match sys_statfs(path)
@@ -496,6 +523,8 @@ pub fn sys_readdir_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let path: StrView = match user_cstr(rdi, Follow.Last, @path_buf)
         Ok(p) => p
         Err(e) => return e as i64
+    if not cap_ns_allows(current_pid(), path, CAP_RIGHT_LIST)
+        return Errno.Perm as i64
     if rdx > 0
         let buf_result: i64 = uptr_check_write(rsi as *u8, rdx as u64)
         if buf_result != 0

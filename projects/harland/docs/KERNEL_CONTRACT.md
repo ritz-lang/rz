@@ -798,7 +798,7 @@ refused with `-EPERM`; the operation never reaches the subsystem.
 | SYS_IPC_RECV | CAP_CHANNEL | RECV |
 | SYS_IPC_CLOSE | CAP_CHANNEL | SEND or RECV |
 | SYS_CHANNEL_CREATE | CAP_CHANNEL | SEND or RECV |
-| SYS_OPEN | CAP_NAMESPACE | READ; CREATE too for O_CREAT |
+| SYS_OPEN, SYS_OPENAT | CAP_NAMESPACE | READ; WRITE too for O_WRONLY, O_RDWR, O_TRUNC or O_APPEND; CREATE too for O_CREAT |
 | SYS_READ (filesystem fd) | CAP_NAMESPACE | READ |
 | SYS_WRITE (filesystem fd) | CAP_NAMESPACE | WRITE |
 | SYS_STAT | CAP_NAMESPACE | READ |
@@ -817,6 +817,26 @@ refused with `-EPERM`; the operation never reaches the subsystem.
 
 Console fds 0-2 stay ungated: a process denied the filesystem must still be
 able to report why.
+
+**Subtrees.** A NAMESPACE capability's object id names its root: 0 is the
+whole tree, any other id a directory the kernel keeps (`cap/namespace.ritz`).
+A call that takes a path checks the path once it is resolved (absolute,
+`..` folded, links followed) and needs one NAMESPACE entry that reaches it
+with every right in the table above: open and openat, stat, lstat, statfs,
+readlink, readdir, chdir and the spawned program need READ (LIST for
+readdir); mkdir, mkdirat, symlink and the new name of link and rename need
+CREATE; unlink, rmdir and rename's old name need DELETE; utimensat and
+link's existing name need WRITE. A call on an open fd checks only that some
+NAMESPACE entry carries the right: the fd was checked when it was opened.
+
+`NsNarrow` (0x406: handle, path, path_len, rights) adds an entry rooted at
+`path` (resolved against the cwd) with the rights the source holds of
+`rights`. The source must be a NAMESPACE entry with DERIVE (BadF for
+another type, Perm without DERIVE) that reaches `path` (Perm otherwise); a
+root is at most 128 bytes (NameTooLong) and the kernel keeps 64 distinct
+roots (NoMem). A root narrowed from the whole tree is a mount: an entry
+rooted above it does not reach into it, so a read-only `/etc` does not reach
+`/etc/authd`. Only the whole tree reaches every mount.
 
 **Seeding and inheritance.** Init (pid 1) is seeded with POWER, DISPLAY,
 CHANNEL, NAMESPACE and RESOLVER with CAP_RIGHT_ALL, and INPUT with READ and
