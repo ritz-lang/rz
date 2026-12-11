@@ -1,0 +1,270 @@
+# app: jamz's main window, an Iris app laid out after Winamp's: a display
+# with the clock, the visualiser and the scrolling title; the seek bar; the
+# transport buttons beside the volume bar; then the playlist.
+#
+# The app owns the Player and the Deck. A control's message goes through
+# the deck to the Player, so the audio follows it at once. The host sends
+# Tick once a frame: it pumps one block and scrolls the title. The deck
+# plays into a ScopeSink in front of the host's sink, and the visualiser
+# shows its bars.
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import hda_abi.pcm { PCM_RATE }
+import iris.core.geom { Length }
+import iris.core.style { Align }
+import iris.core.theme { Space, Surface, Tone, TypeRole }
+import iris.ui.app { App, Effect }
+import iris.ui.key { Key }
+import iris.ui.node { Node, Role, button, column, row, spacer, text }
+import iris.ui.window { Window, rows_around }
+import jamz.deck { Deck, DeckError }
+import jamz.face { clock, marquee, remaining }
+import jamz.player { Msg, Player }
+import jamz.scope { ScopeSink, SCOPE_LEVELS }
+import jamz.sink { PcmSink }
+import jamz.source { SourceError, TrackOpener, TrackSource }
+import jamz.transport { VOLUME_MAX }
+
+# The seek bar's clickable steps across the track.
+pub const SEEK_STEPS: i64 = 20
+# How far Left and Right seek.
+pub const SEEK_STEP_SECONDS: i64 = 5
+# Percent per volume bar segment, and per Up or Down.
+pub const VOLUME_STEP: i64 = 10
+
+const SCOPE_BARS: i64 = 16
+const BAR_WIDTH: f32 = 4.0
+const BAR_STEP_HEIGHT: f32 = 3.0
+const SLIDER_HEIGHT: f32 = 8.0
+const MARQUEE_CHARS: i64 = 24
+const PLAYLIST_ROWS: i64 = 8
+
+# Winamp's transport keys, along the bottom row of a QWERTY board.
+const KEY_PREV: u8 = 'z'
+const KEY_PLAY: u8 = 'x'
+const KEY_PAUSE: u8 = 'c'
+const KEY_STOP: u8 = 'v'
+const KEY_NEXT: u8 = 'b'
+
+# What the window's controls and its host ask of it.
+pub enum Action
+    Control(Msg)                # a message the Player takes as it is
+    SeekTo(i64)                 # a seek bar step, 0 until SEEK_STEPS
+    SeekBy(i64)                 # seconds on, or back when negative
+    VolumeBy(i64)               # percent up, or down when negative
+    Tick                        # a frame went by: pump a block, scroll
+    Close
+
+# The window over a Player whose tracks `O` opens as `S`, played into `K`.
+pub struct JamzApp<S, O, K>
+    player: Player
+    deck: Deck<S, O, ScopeSink<K>>
+    scrolled: i64               # characters the title has scrolled
+    fault: Option<String>       # why the last control or pump failed
+
+impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> JamzApp<S, O, K>
+    # A window on `player`, stopped, playing through `opener` into `sink`
+    # a block of `block_frames` frames a Tick.
+    pub fn new(player: Player, opener: O, sink: K, block_frames: i64) -> JamzApp<S, O, K>
+        JamzApp {
+            player: player,
+            deck: Deck.new(opener, ScopeSink.new(sink, SCOPE_BARS), block_frames),
+            scrolled: 0,
+            fault: None,
+        }
+
+    # The playlist, transport and volume the window shows.
+    pub fn player(self: @JamzApp<S, O, K>) -> @Player
+        @self.player
+
+    # The sink the audio goes to.
+    pub fn sink(self: @JamzApp<S, O, K>) -> @K
+        self.deck.sink().inner()
+
+    # True while the visualiser shows sound: playing, with a bar lit.
+    pub fn visualiser_lit(self: @JamzApp<S, O, K>) -> bool
+        self.player.transport.is_playing() and self.deck.sink().scope().is_lit()
+
+    # The part of the current title the display shows now.
+    pub fn marquee_text(self: @JamzApp<S, O, K>) -> String
+        marquee(self.current_title(), self.scrolled, MARQUEE_CHARS)
+
+    # The current track's title, or an empty view with none.
+    fn current_title(self: @JamzApp<S, O, K>) -> StrView
+        let index: i64 = match self.player.playlist.current()
+            Some(i) => i
+            None => return ""
+        match self.player.playlist.track(index)
+            Some(track) => track.title()
+            None => ""
+
+    fn control(self: @&JamzApp<S, O, K>, msg: Msg)
+        match self.deck.send(@&self.player, msg)
+            Ok(_) => self.fault = None
+            Err(e) => self.fault = Some(fault_text(self.current_title(), e))
+
+    fn tick(self: @&JamzApp<S, O, K>)
+        self.scrolled += 1
+        match self.deck.pump(@&self.player)
+            Ok(_) => pass
+            Err(e) => self.fault = Some(fault_text(self.current_title(), e))
+
+    # The clock, the visualiser and the scrolling title on the dark well.
+    fn display(self: @JamzApp<S, O, K>) -> Node<Action>
+        let position: i64 = self.player.transport.position
+        let duration: i64 = self.player.transport.duration
+        let shown: String = self.marquee_text()
+        row<Action>().surface(Surface.Sunken).pad(Space.S).gap(Space.M)
+            column<Action>()
+                text<Action>(clock(position).as_view())
+                    .role(Role.Status)
+                    .type_role(TypeRole.Title)
+                    .tone(Tone.Strong)
+                text<Action>(remaining(position, duration).as_view())
+                    .type_role(TypeRole.Small)
+                    .tone(Tone.Muted)
+            column<Action>().grow(1.0).gap(Space.S)
+                text<Action>(shown.as_view())
+                    .role(Role.Heading)
+                    .label(self.current_title())
+                    .tone(Tone.Strong)
+                self.visualiser()
+
+    # A bar per slice of the last block played, standing on the well's floor.
+    fn visualiser(self: @JamzApp<S, O, K>) -> Node<Action>
+        let playing: bool = self.player.transport.is_playing()
+        let max_height: f32 = (SCOPE_LEVELS as f32) * BAR_STEP_HEIGHT
+        row<Action>()
+            .role(Role.Image)
+            .label("Visualiser")
+            .height(Length.Px(max_height))
+            .align(Align.End)
+            .gap(Space.S)
+            for bar in 0..SCOPE_BARS
+                let level: i64 = if playing then self.deck.sink().scope().level(bar) else 0
+                spacer<Action>(0.0)
+                    .width(Length.Px(BAR_WIDTH))
+                    .height(Length.Px((level as f32) * BAR_STEP_HEIGHT))
+                    .surface(Surface.Selected)
+
+    # The track as SEEK_STEPS segments, lit up to the position.
+    fn seek_bar(self: @JamzApp<S, O, K>) -> Node<Action>
+        let duration: i64 = self.player.transport.duration
+        let position: i64 = self.player.transport.position
+        let lit: i64 = if duration > 0 then position * SEEK_STEPS / duration else 0
+        row<Action>().role(Role.Slider).label("Seek")
+            for step in 0..SEEK_STEPS
+                segment(step < lit, Action.SeekTo(step))
+
+    # The volume as segments of VOLUME_STEP percent, lit up to the volume.
+    fn volume_bar(self: @JamzApp<S, O, K>) -> Node<Action>
+        let percent: i64 = self.player.volume.percent()
+        row<Action>().role(Role.Slider).label("Volume").grow(1.0)
+            for step in 0..(VOLUME_MAX / VOLUME_STEP)
+                let level: i64 = (step + 1) * VOLUME_STEP
+                segment(level <= percent, Action.Control(Msg.SetVolume(level)))
+
+    # The tracks around the current one, it highlighted.
+    fn playlist_pane(self: @JamzApp<S, O, K>) -> Node<Action>
+        let current: i64 = self.player.playlist.current().unwrap_or(-1)
+        let shown: Window = rows_around(self.player.playlist.len(), current, PLAYLIST_ROWS)
+        column<Action>().surface(Surface.Sunken).pad(Space.S).grow(1.0)
+            for i in shown.first..(shown.first + shown.count)
+                match self.player.playlist.track(i)
+                    Some(track) => playlist_row(track.title(), i, i == current)
+                    None => unreachable("rows_around keeps inside the playlist")
+
+impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> App<Action> for JamzApp<S, O, K>
+    fn view(self: @JamzApp<S, O, K>) -> Node<Action>
+        column<Action>()
+            .surface(Surface.Plain)
+            .pad(Space.S)
+            .gap(Space.S)
+            .label("jamz")
+            .on_key(window_keys)
+            row<Action>().gap(Space.S)
+                text<Action>("jamz").tone(Tone.Muted).grow(1.0)
+                button<Action>("x", Action.Close).label("Close")
+            self.display()
+            self.seek_bar()
+            row<Action>().gap(Space.S).align(Align.Center)
+                button<Action>("|<", Action.Control(Msg.Prev)).label("Previous")
+                button<Action>(">", Action.Control(Msg.Play)).label("Play")
+                button<Action>("||", Action.Control(Msg.Pause)).label("Pause")
+                button<Action>("[]", Action.Control(Msg.Stop)).label("Stop")
+                button<Action>(">|", Action.Control(Msg.Next)).label("Next")
+                self.volume_bar()
+            self.playlist_pane()
+            match self.fault
+                Some(why) => text<Action>(why.as_view()).role(Role.Status).tone(Tone.Danger)
+                None => spacer<Action>(0.0)
+
+    fn update(self: @&JamzApp<S, O, K>, action: Action) -> Effect
+        let transport = self.player.transport
+        match action
+            Control(msg) => self.control(msg)
+            SeekTo(step) => self.control(Msg.Seek(transport.duration * step / SEEK_STEPS))
+            SeekBy(seconds) => self.control(Msg.Seek(transport.position + seconds * PCM_RATE))
+            VolumeBy(change) => self.control(Msg.SetVolume(self.player.volume.percent() + change))
+            Tick => self.tick()
+            Close => return Effect.Close
+        Effect.None
+
+# One clickable segment of a slider, filled when `lit`.
+fn segment(lit: bool, pressed: Action) -> Node<Action>
+    spacer<Action>(1.0)
+        .height(Length.Px(SLIDER_HEIGHT))
+        .surface(if lit then Surface.Selected else Surface.Raised)
+        .on_click(pressed)
+
+# Playlist row `index`, numbered from 1 as Winamp numbers it.
+fn playlist_row(title: StrView, index: i64, current: bool) -> Node<Action>
+    var name: String = string_new()
+    format_into(@&name, "{index + 1}. {title}")
+    row<Action>()
+        .key(index)
+        .role(Role.Choice)
+        .label(name.as_view())
+        .selected(current)
+        .on_click(Action.Control(Msg.Select(index)))
+        text<Action>(name.as_view()).tone(if current then Tone.Strong else Tone.Normal)
+
+# The arrows seek and set the volume, Escape closes, and Winamp's z x c v b
+# are previous, play, pause, stop and next.
+fn window_keys(key: Key) -> Option<Action>
+    match key
+        Left => Some(Action.SeekBy(-SEEK_STEP_SECONDS))
+        Right => Some(Action.SeekBy(SEEK_STEP_SECONDS))
+        Up => Some(Action.VolumeBy(VOLUME_STEP))
+        Down => Some(Action.VolumeBy(-VOLUME_STEP))
+        Escape => Some(Action.Close)
+        Char(c) => transport_key(c)
+        _ => None
+
+fn transport_key(c: u32) -> Option<Action>
+    if c == KEY_PREV as u32
+        return Some(Action.Control(Msg.Prev))
+    if c == KEY_PLAY as u32
+        return Some(Action.Control(Msg.Play))
+    if c == KEY_PAUSE as u32
+        return Some(Action.Control(Msg.Pause))
+    if c == KEY_STOP as u32
+        return Some(Action.Control(Msg.Stop))
+    if c == KEY_NEXT as u32
+        return Some(Action.Control(Msg.Next))
+    None
+
+# What the window says when the deck fails on the track titled `title`.
+fn fault_text(title: StrView, error: DeckError) -> String
+    var out: String = string_new()
+    match error
+        Source(why) =>
+            match why
+                Unreadable(_) => format_into(@&out, "{title} would not open")
+                Corrupt(_) => format_into(@&out, "{title} is damaged")
+                PastEnd(_) => format_into(@&out, "{title} ends before there")
+        Sink(_) => out.push_str("The output refused the audio")
+        NoSuchTrack(_) => out.push_str("That track has left the playlist")
+    out

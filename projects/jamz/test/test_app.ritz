@@ -1,0 +1,292 @@
+# jamz's main window driven through TestUi: the transport buttons, the seek
+# and volume bars, the playlist, the visualiser, the clock, the scrolling
+# title and the keys, played from ramps into a fake sink.
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import hda_abi.pcm { PCM_RATE }
+import iris.core.geom { Rect, Size }
+import iris.ui.app { Effect }
+import iris.ui.key { Key }
+import iris.ui.node { Role }
+import iris.ui.testui { TestUi }
+import iris.ui.ui { UiNode }
+import jamz.app { Action, JamzApp, SEEK_STEPS, SEEK_STEP_SECONDS, VOLUME_STEP }
+import jamz.player { Player }
+import jamz.sink { FakeSink }
+import jamz.track { Track }
+import jamz.transport { PlayState, VOLUME_MAX, VOLUME_UNITY }
+import test.support.ramp { Ramp, RampShelf, ramp_left }
+
+type App = JamzApp<Ramp, RampShelf, FakeSink>
+type Window = TestUi<App, Action>
+
+const SCREEN_W: f32 = 400.0
+const SCREEN_H: f32 = 480.0
+const BLOCK_FRAMES: i64 = 480
+const A_FIRST: i64 = 1000
+const A_FRAMES: i64 = 60 * PCM_RATE
+const B_FIRST: i64 = 5000
+const B_FRAMES: i64 = 2 * PCM_RATE
+const LONG_TITLE: StrView = "A Title Far Too Long For The Little Display"
+
+# The window on a player with "Alpha" and "Beta" queued, stopped.
+fn window() -> Window
+    var shelf = RampShelf.new()
+    shelf.put("/music/alpha.flac", A_FIRST, A_FRAMES)
+    shelf.put("/music/beta.flac", B_FIRST, B_FRAMES)
+    var player = Player.new()
+    player.add(Track.new("/music/alpha.flac", Some("Alpha")))
+    player.add(Track.new("/music/beta.flac", Some("Beta")))
+    TestUi.sized(
+        JamzApp.new(player, shelf, FakeSink.new(), BLOCK_FRAMES),
+        Size { width: SCREEN_W, height: SCREEN_H }
+    )
+
+# Clicks the button named `name`; the test fails when there is none.
+[[test_helper]]
+fn press_button(ui: @&Window, name: StrView)
+    match ui.click_on(Role.Button, name)
+        Some(_) => pass
+        None =>
+            assert false, "the window has the button"
+
+# The slider named `name`; the test fails when there is none.
+[[test_helper]]
+fn slider(ui: @Window, name: StrView) -> UiNode
+    match ui.find(Role.Slider, name)
+        Some(node) => node
+        None =>
+            assert false, "the window has the slider"
+            UiNode { index: 0 }
+
+# Taps segment `step` of `count` of the slider named `name`.
+[[test_helper]]
+fn tap_segment(ui: @&Window, name: StrView, step: i64, count: i64)
+    let r: Rect = ui.ui().bounds(slider(ui, name))
+    let segment: f32 = r.width / (count as f32)
+    ui.tap(r.x + segment * (step as f32) + segment / 2.0, r.y + r.height / 2.0)
+
+fn tick(ui: @&Window, times: i64)
+    for _ in 0..times
+        ui.ui_send(Action.Tick)
+
+fn state(ui: @Window) -> PlayState
+    ui.app().player().transport.state
+
+fn position(ui: @Window) -> i64
+    ui.app().player().transport.position
+
+# The current track's index, or -1 with none.
+fn current(ui: @Window) -> i64
+    let player: @Player = ui.app().player()
+    match player.playlist.current()
+        Some(i) => i
+        None => -1
+
+[[test]]
+fn test_the_window_has_every_control() -> i32
+    let ui = window()
+    assert ui.find(Role.Button, "Previous").is_some(), "previous"
+    assert ui.find(Role.Button, "Play").is_some(), "play"
+    assert ui.find(Role.Button, "Pause").is_some(), "pause"
+    assert ui.find(Role.Button, "Stop").is_some(), "stop"
+    assert ui.find(Role.Button, "Next").is_some(), "next"
+    assert ui.find(Role.Slider, "Seek").is_some(), "the seek bar"
+    assert ui.find(Role.Slider, "Volume").is_some(), "the volume bar"
+    assert ui.find(Role.Image, "Visualiser").is_some(), "the visualiser"
+    assert ui.find(Role.Heading, "Alpha").is_some(), "the current title"
+    assert ui.count(Role.Choice) == 2, "a playlist row per track"
+    assert ui.find(Role.Status, "0:00").is_some(), "the clock at the start"
+    0
+
+[[test]]
+fn test_play_loads_the_current_track_and_ticks_pump_it() -> i32
+    var ui = window()
+    press_button(@&ui, "Play")
+    assert state(@ui) == PlayState.Playing, "playing"
+    assert ui.app().player().transport.duration == A_FRAMES, "the track loaded"
+    tick(@&ui, 3)
+    assert position(@ui) == 3 * BLOCK_FRAMES, "a block a tick"
+    let played = ui.app().sink().samples()
+    assert played.len == 3 * BLOCK_FRAMES * 2, "the sink took every block"
+    assert played[0] == ramp_left(A_FIRST, 0), "from Alpha's first frame"
+    0
+
+[[test]]
+fn test_pause_stops_the_pump_and_play_resumes_where_it_was() -> i32
+    var ui = window()
+    press_button(@&ui, "Play")
+    tick(@&ui, 2)
+    press_button(@&ui, "Pause")
+    assert state(@ui) == PlayState.Paused, "paused"
+    tick(@&ui, 5)
+    assert position(@ui) == 2 * BLOCK_FRAMES, "nothing pumps while paused"
+    press_button(@&ui, "Play")
+    assert state(@ui) == PlayState.Playing, "resumed"
+    tick(@&ui, 1)
+    assert position(@ui) == 3 * BLOCK_FRAMES, "on from where it paused"
+    0
+
+[[test]]
+fn test_stop_rewinds_and_empties_the_clock() -> i32
+    var ui = window()
+    press_button(@&ui, "Play")
+    tick(@&ui, 2)
+    press_button(@&ui, "Stop")
+    assert state(@ui) == PlayState.Stopped, "stopped"
+    assert position(@ui) == 0, "rewound"
+    assert ui.find(Role.Status, "0:00").is_some(), "the clock is back at the start"
+    0
+
+[[test]]
+fn test_a_click_on_the_seek_bar_jumps_to_that_part_of_the_track() -> i32
+    var ui = window()
+    press_button(@&ui, "Play")
+    let half: i64 = SEEK_STEPS / 2
+    tap_segment(@&ui, "Seek", half, SEEK_STEPS)
+    let target: i64 = A_FRAMES * half / SEEK_STEPS
+    assert position(@ui) == target, "the clicked step"
+    assert ui.find(Role.Status, "0:30").is_some(), "the clock follows"
+    tick(@&ui, 1)
+    let played = ui.app().sink().samples()
+    assert played[0] == ramp_left(A_FIRST, target), "the audio jumped too"
+    0
+
+[[test]]
+fn test_the_seek_bar_does_nothing_while_stopped() -> i32
+    var ui = window()
+    tap_segment(@&ui, "Seek", SEEK_STEPS - 1, SEEK_STEPS)
+    assert position(@ui) == 0, "nothing loaded to seek in"
+    assert state(@ui) == PlayState.Stopped, "still stopped"
+    0
+
+[[test]]
+fn test_left_and_right_seek_by_a_step_and_hold_inside_the_track() -> i32
+    var ui = window()
+    press_button(@&ui, "Play")
+    ui.press(Key.Right)
+    assert position(@ui) == SEEK_STEP_SECONDS * PCM_RATE, "a step on"
+    ui.press(Key.Left)
+    ui.press(Key.Left)
+    assert position(@ui) == 0, "never before the start"
+    0
+
+[[test]]
+fn test_next_and_previous_move_through_the_playlist() -> i32
+    var ui = window()
+    press_button(@&ui, "Play")
+    press_button(@&ui, "Next")
+    assert current(@ui) == 1, "Beta is current"
+    assert ui.app().player().transport.duration == B_FRAMES, "and loaded"
+    assert ui.find(Role.Heading, "Beta").is_some(), "its title shows"
+    tick(@&ui, 1)
+    assert ui.app().sink().samples()[0] == ramp_left(B_FIRST, 0), "Beta plays"
+    press_button(@&ui, "Previous")
+    assert current(@ui) == 0, "Alpha again"
+    0
+
+[[test]]
+fn test_a_click_on_a_playlist_row_selects_it_and_highlights_it() -> i32
+    var ui = window()
+    match ui.click_on(Role.Choice, "2. Beta")
+        Some(_) => pass
+        None =>
+            assert false, "Beta is listed second"
+    assert current(@ui) == 1, "Beta is current"
+    assert state(@ui) == PlayState.Stopped, "a click while stopped only selects"
+    press_button(@&ui, "Play")
+    assert ui.app().player().transport.duration == B_FRAMES, "Play starts the selected track"
+    0
+
+[[test]]
+fn test_the_volume_bar_and_keys_set_the_volume() -> i32
+    var ui = window()
+    assert ui.app().player().volume.percent() == VOLUME_UNITY, "unity to start"
+    ui.press(Key.Up)
+    assert ui.app().player().volume.percent() == VOLUME_UNITY + VOLUME_STEP, "Up raises it"
+    ui.press(Key.Down)
+    ui.press(Key.Down)
+    assert ui.app().player().volume.percent() == VOLUME_UNITY - VOLUME_STEP, "Down lowers it"
+    let steps: i64 = VOLUME_MAX / VOLUME_STEP
+    tap_segment(@&ui, "Volume", steps - 1, steps)
+    assert ui.app().player().volume.percent() == VOLUME_MAX, "the last segment is the loudest"
+    tap_segment(@&ui, "Volume", 0, steps)
+    assert ui.app().player().volume.percent() == VOLUME_STEP, "the first is the quietest heard"
+    0
+
+[[test]]
+fn test_winamps_keys_drive_the_transport() -> i32
+    var ui = window()
+    ui.press(Key.Char('x' as u32))
+    assert state(@ui) == PlayState.Playing, "x plays"
+    ui.press(Key.Char('c' as u32))
+    assert state(@ui) == PlayState.Paused, "c pauses"
+    ui.press(Key.Char('b' as u32))
+    assert current(@ui) == 1, "b skips on"
+    ui.press(Key.Char('z' as u32))
+    assert current(@ui) == 0, "z goes back"
+    ui.press(Key.Char('v' as u32))
+    assert state(@ui) == PlayState.Stopped, "v stops"
+    0
+
+[[test]]
+fn test_the_visualiser_shows_the_audio_only_while_it_plays() -> i32
+    var ui = window()
+    press_button(@&ui, "Play")
+    assert not ui.app().visualiser_lit(), "dark before any audio"
+    tick(@&ui, 1)
+    assert ui.app().visualiser_lit(), "the pumped block lights it"
+    press_button(@&ui, "Pause")
+    assert not ui.app().visualiser_lit(), "dark while paused"
+    0
+
+[[test]]
+fn test_the_clock_shows_elapsed_and_remaining_time() -> i32
+    var ui = window()
+    press_button(@&ui, "Play")
+    tap_segment(@&ui, "Seek", SEEK_STEPS / 4, SEEK_STEPS)
+    assert ui.find(Role.Status, "0:15").is_some(), "a quarter in"
+    assert ui.find(Role.Text, "-0:45").is_some(), "three quarters left"
+    0
+
+[[test]]
+fn test_a_long_title_scrolls_on_each_tick() -> i32
+    var shelf = RampShelf.new()
+    shelf.put("long", A_FIRST, A_FRAMES)
+    var player = Player.new()
+    player.add(Track.new("long", Some(LONG_TITLE)))
+    var ui: Window = TestUi.sized(
+        JamzApp.new(player, shelf, FakeSink.new(), BLOCK_FRAMES),
+        Size { width: SCREEN_W, height: SCREEN_H }
+    )
+    let before = ui.app().marquee_text()
+    assert before.as_view().starts_with("A Title"), "from the start"
+    tick(@&ui, 2)
+    assert ui.app().marquee_text().as_view().starts_with("Title"), "two characters on"
+    assert ui.find(Role.Heading, LONG_TITLE).is_some(), "named in full"
+    0
+
+[[test]]
+fn test_a_track_that_will_not_open_shows_why_and_stops() -> i32
+    var player = Player.new()
+    player.add(Track.new("/music/missing.flac", Some("Missing")))
+    var ui: Window = TestUi.sized(
+        JamzApp.new(player, RampShelf.new(), FakeSink.new(), BLOCK_FRAMES),
+        Size { width: SCREEN_W, height: SCREEN_H }
+    )
+    press_button(@&ui, "Play")
+    assert state(@ui) == PlayState.Stopped, "nothing to play"
+    assert ui.find(Role.Status, "Missing would not open").is_some(), "the window says why"
+    0
+
+[[test]]
+fn test_the_close_button_and_escape_close_the_window() -> i32
+    var ui = window()
+    match ui.click_on(Role.Button, "Close")
+        Some(effect) =>
+            assert effect.closes(), "the close button"
+        None =>
+            assert false, "the window has a close button"
+    assert ui.press(Key.Escape).closes(), "Escape"
+    0
