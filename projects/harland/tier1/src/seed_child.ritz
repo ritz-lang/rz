@@ -1,0 +1,83 @@
+# seed_child: the processes seed_test starts, one mode each.
+#
+#   holder   reads a packed handle from stdin: held with SEND and SEED, not
+#            GRANT. CapGrant of it is refused; seeding it into a
+#            `leaf` works and the leaf exits 0.
+#   leaf     seeded that handle at index 0: holds SEND and neither SEED nor
+#            GRANT. Seeding it on is refused (Perm), and so is a CapGrant.
+#   noop     exit 0
+#
+# Exit 0 when the mode's checks hold; else the failing check's number.
+
+import ritzlib.cap { CAP_RIGHT_GRANT, CAP_RIGHT_SEED, CAP_RIGHT_SEND, CapHandle, seeded_handle }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.os.pid { process_id }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_of_bytes }
+import ritzlib.strview { StrView }
+
+const SELF: StrView = "/test/seed_child"
+
+# Start `seed_child <mode>` with `handle` seeded into it, and collect its
+# exit.
+fn spawn_seeded(mode: StrView, handle: @CapHandle) -> Result<i32, Errno>
+    let args: [2]StrView = [SELF, mode]
+    var cmd: Command = command(SELF, @args)
+    cmd.seed_cap(handle)?
+    var child: Child = cmd.spawn()?
+    child.wait()
+
+# True when `handle` is held with `has` and without `lacks`.
+fn holds(handle: @CapHandle, has: u32, lacks: u32) -> bool
+    match handle.rights()
+        Some(r) => (r & has) == has and (r & lacks) == 0
+        None => false
+
+# A CapGrant of `handle` to this process is refused (the syscall answers
+# BadF for any handle it will not copy).
+fn grant_refused(handle: @CapHandle) -> bool
+    match handle.grant(process_id() as u32, CAP_RIGHT_SEND)
+        Ok(_) => false
+        Err(_) => true
+
+fn holder() -> i32
+    var input: Fd = fd_stdin()
+    var packed: u64 = 0
+    match input.read_exact(span_of_bytes<u64>(@&packed))
+        Ok(_) => pass
+        Err(_) => return 1
+    let handle: CapHandle = CapHandle.from_packed(packed)
+    if not holds(@handle, CAP_RIGHT_SEND | CAP_RIGHT_SEED, CAP_RIGHT_GRANT)
+        return 2
+    if not grant_refused(@handle)
+        return 3
+    match spawn_seeded("leaf", @handle)
+        Ok(status) => if status == 0 then 0 else 4
+        Err(_) => 5
+
+fn leaf() -> i32
+    let handle: CapHandle = seeded_handle(0)
+    if not holds(@handle, CAP_RIGHT_SEND, CAP_RIGHT_SEED | CAP_RIGHT_GRANT)
+        return 1
+    match spawn_seeded("noop", @handle)
+        Ok(_) => return 2
+        Err(e) =>
+            if e.code() != Errno.Perm.code()
+                return 3
+    if not grant_refused(@handle)
+        return 4
+    0
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len() < 2
+        return 100
+    let mode: StrView = args[1]
+    if mode.eq("holder")
+        return holder()
+    if mode.eq("leaf")
+        return leaf()
+    if mode.eq("noop")
+        return 0
+    100
