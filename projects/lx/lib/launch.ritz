@@ -1,0 +1,111 @@
+# launch: what `lx` and `linux` share to run a Linux program in this
+# terminal: where it runs (root, working directory, its guest path), the
+# environment it starts with, and the terminal handed to it while it runs.
+#
+# A native shell runs a Linux ELF as `lx PATH ARGS...`: in the Alpine root
+# once `linux` has made it, else in the host's own tree.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_borrow }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.termsession { TermSession, term_enter_raw }
+import ritzlib.tty { is_terminal }
+
+import lib.args { GuestSetup }
+import lib.linuxcmd { LinuxError, GUEST_PATH, PROMPT, ROOT_DIR, SHELL, guest_cwd }
+import lib.vmrun { GuestReport, RunError, run }
+
+# prismterm's private OSC (session/guest_osc.ritz): Linux holds the
+# foreground, and then the native shell has it back.
+const OSC_LINUX: StrView = "\e]5465;linux\x07"
+const OSC_NATIVE: StrView = "\e]5465;native\x07"
+const STDIN: i32 = 0
+const STDOUT: i32 = 1
+
+# Where a launched program runs. The views are the caller's or constants.
+pub struct Launch
+    root: StrView           # the host directory that is the guest's `/`; "" for the host's own
+    cwd: StrView            # the guest's working directory
+    exe: StrView            # the guest path of the program
+
+# The guest path of the host file `host_elf`: inside the Alpine root, its
+# path there; anywhere else, the path as named (/home is the host's own).
+pub fn guest_exe(host_elf: StrView) -> StrView
+    if host_elf.len <= ROOT_DIR.len or not host_elf.starts_with(ROOT_DIR)
+        return host_elf
+    if host_elf.get(ROOT_DIR.len) != '/'
+        return host_elf
+    host_elf.skip(ROOT_DIR.len)
+
+# Where `host_elf` runs for a caller in `host_cwd`: the Alpine root when
+# `root_ready`, starting in the caller's directory when the guest sees it;
+# else the host's own tree, in the caller's directory.
+pub fn plan_launch(host_elf: StrView, host_cwd: StrView, root_ready: bool) -> Launch
+    if root_ready
+        return Launch { root: ROOT_DIR, cwd: guest_cwd(host_cwd), exe: guest_exe(host_elf) }
+    Launch { root: "", cwd: host_cwd, exe: host_elf }
+
+# The environment a guest starts with, owned for as long as it runs.
+pub struct GuestEnv
+    home: String
+    path: String
+    term: String
+    prompt: String
+    shell: String
+
+impl GuestEnv
+    # The strings as the guest's NAME=value views.
+    pub fn views(self: @GuestEnv) -> [5]StrView
+        [
+            self.home.as_view(), self.path.as_view(), self.term.as_view(),
+            self.prompt.as_view(), self.shell.as_view(),
+        ]
+
+# HOME is `home`; PATH, PS1 and SHELL are Alpine's; TERM is the host's.
+pub fn guest_env(home: StrView) -> GuestEnv
+    var env = GuestEnv {
+        home: string_new(), path: string_new(), term: string_new(),
+        prompt: string_new(), shell: string_new(),
+    }
+    let term: StrView = env_get("TERM").unwrap_or("xterm")
+    format_into(@&env.home, "HOME={home}")
+    format_into(@&env.path, "PATH={GUEST_PATH}")
+    format_into(@&env.term, "TERM={term}")
+    format_into(@&env.prompt, "PS1={PROMPT}")
+    format_into(@&env.shell, "SHELL={SHELL}")
+    env
+
+# Run the guest with the terminal raw and the foreground marked Linux: lxk
+# is the line discipline, so Ctrl-C reaches the guest. The value is the
+# guest's exit code (128 + the signal that killed it).
+pub fn run_in_terminal(
+    lxk: StrView, elf: StrView, words: [StrView], exe: StrView, setup: @GuestSetup
+) -> Result<i32, LinuxError>
+    # Held to the end of this fn, which restores the terminal. An Err is a
+    # stdin that is no terminal (a pipe): it needs no raw mode.
+    let _raw: Result<TermSession, Errno> = term_enter_raw(STDIN)
+    let marked: bool = is_terminal(STDOUT)
+    if marked
+        say(OSC_LINUX)
+    let ran: Result<i32, RunError> = run(
+        span_from_strview(lxk), span_from_strview(elf), words, exe, setup, GuestReport.Quiet)
+    if marked
+        say(OSC_NATIVE)
+    match ran
+        Ok(code) => Ok(code)
+        Err(e) =>
+            match e
+                RunError.NoVirt(why) => Err(LinuxError.NoVirt(why))
+                RunError.Guest(_) => Err(LinuxError.Run(e))
+                RunError.Host(_, _) => Err(LinuxError.Run(e))
+
+# Write `text` to the terminal; a lost marker only loses the tint.
+fn say(text: StrView)
+    let out: Fd = fd_borrow(STDOUT)
+    match out.write_all(span_from_strview(text))
+        Ok(_) => pass
+        Err(_) => pass

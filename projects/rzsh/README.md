@@ -21,6 +21,17 @@ The shell provides basic interactive use: a prompt, command history, line editin
 - External command execution via spawn-and-wait, searched in `$PATH`
   (default `/usr/local/bin:/usr/bin:/bin` on Linux, `/bin` on harland);
   exported variables and the inherited environment reach children
+- An interactive rzsh runs each line of `~/.rzshrc` before its first prompt
+- Linux programs on Harland: a command the kernel refuses as not native
+  (a Linux ELF) runs through `/bin/lx`, in the Alpine root `linux` made,
+  in rzsh's working directory with its fds; its exit code (130 after
+  Ctrl-C) is `$?`. With no `/bin/lx` the error says so (status 126).
+  Alpine's programs are on PATH only if you opt in, after the native
+  `/bin` so native names win, in `~/.rzshrc`:
+
+  ```
+  export PATH=/bin:/home/.linux/alpine/usr/bin:/home/.linux/alpine/bin
+  ```
 - Not supported: `&&`, `||`, `&`, globbing, `$(...)`, here-docs
 - Directory listing via OS abstraction layer
 - Cross-platform: compiles for both Harland and Linux

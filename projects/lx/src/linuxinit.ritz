@@ -7,6 +7,9 @@
 #     writes ~/x, which is read back natively; an interactive shell that
 #     runs two dynamic programs, loses a `sleep` to Ctrl-C and exits; and
 #     `apk add` of a package from the test's mirror, which then runs.
+#     Last, rzsh runs Linux programs by name, opted in by ~/.rzshrc: a
+#     native echo piped into Linux wc, an exit code and a Ctrl-C'd sleep
+#     back in `$?`, and the named error when /bin/lx is missing.
 #   stage=persisted a reboot of the same /home: the package installed by
 #     the install stage runs without being fetched again.
 #   stage=net the same /home again: apk adds git and curl (fourteen
@@ -19,7 +22,7 @@
 
 import ritzlib.command { Child, Command, command }
 import ritzlib.fd { Fd, Pipe, pipe }
-import ritzlib.fs { chdir, mkdir_all, read_file }
+import ritzlib.fs { chdir, mkdir_all, read_file, rename, write_file }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
@@ -38,6 +41,18 @@ const PROMPT: StrView = "alpine:~$ "
 const FIRST_POLLS: i64 = 30000
 const POLLS: i64 = 6000
 const CTRL_C: u8 = 3
+
+const RZSH: StrView = "/bin/rzsh"
+const RZSH_PROMPT: StrView = "rzsh> "
+# The opt-in: Alpine's programs on PATH after the native /bin.
+const RZSHRC: StrView = "/home/harland/.rzshrc"
+const RZSHRC_TEXT: StrView = "export PATH=/bin:/home/.linux/alpine/usr/bin:/home/.linux/alpine/bin"
+const WC_OUT: StrView = "/home/harland/wc.out"
+# What lx writes to a terminal stdout once the terminal is the guest's.
+const LINUX_MARK: StrView = "\e]5465;linux\x07"
+const LX: StrView = "/bin/lx"
+const LX_AWAY: StrView = "/bin/lx.away"
+const NO_LX: StrView = "lx is not installed (/bin/lx is missing)"
 
 const CMDLINE: StrView = "/sys/boot/cmdline"
 const STAGE_KEY: StrView = "stage"
@@ -267,6 +282,92 @@ fn first_boot() -> Result<(), InitError>
     if not package_runs()
         return Err(InitError.Step("the package did not run"))
     eprint("\nlinuxinit: pkg ran\n")
+    rzsh_runs_linux()
+
+# An interactive rzsh on a fresh pty, in HOME, which runs ~/.rzshrc.
+fn spawn_rzsh() -> Option<Guest>
+    var pty: Pty = match guest_pty()
+        Ok(p) => p
+        Err(_) => return None
+    var argv: [1]StrView = ["rzsh"]
+    var cmd: Command = command(RZSH, @argv)
+    var env: [2]StrView = ["HOME=/home/harland", "TERM=xterm"]
+    cmd.environment(@env)
+    cmd.stdin_from(pty.slave_fd())
+    cmd.stdout_to(pty.slave_fd())
+    cmd.stderr_to(pty.slave_fd())
+    let child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return None
+    match pty.close_slave()
+        Ok(_) => pass
+        Err(_) => return None
+    Some(Guest { pty: pty, child: child })
+
+# Type `line` at rzsh and wait for its next prompt.
+fn rzsh_line(sh: @Guest, seen: @&Transcript, line: StrView) -> bool
+    let prompts: i64 = seen.count(RZSH_PROMPT)
+    if not send(@sh.pty, line)
+        return false
+    seen.wait_count(sh.pty.master_fd(), RZSH_PROMPT, prompts + 1, POLLS)
+
+# rzsh, opted in by ~/.rzshrc, runs Alpine's programs by name: a native
+# pipe into Linux wc writing in the caller's directory, exit codes and
+# Ctrl-C in `$?`, and a named error with no /bin/lx.
+fn rzsh_runs_linux() -> Result<(), InitError>
+    match write_file(RZSHRC, RZSHRC_TEXT)
+        Ok(_) => pass
+        Err(_) => return Err(InitError.Step("write ~/.rzshrc"))
+    var sh: Guest = match spawn_rzsh()
+        Some(g) => g
+        None => return Err(InitError.Step("spawn rzsh"))
+    var seen: Transcript = Transcript.new()
+    let master: @Fd = sh.pty.master_fd()
+    if not seen.wait_text(master, RZSH_PROMPT, POLLS)
+        return Err(InitError.Step("rzsh prompt"))
+    if not rzsh_line(@sh, @&seen, "echo one two three four five six seven | wc -w > wc.out\n")
+        return Err(InitError.Step("rzsh pipe into wc"))
+    let counted = match read_file(WC_OUT)
+        Ok(t) => t
+        Err(_) => return Err(InitError.Step("wc wrote no wc.out in the caller's directory"))
+    if not counted.as_view().eq("7\n")
+        return Err(InitError.Step("wc did not count the native pipe's seven words"))
+    eprint("\nlinuxinit: rzsh wc ok\n")
+    let exited: bool = rzsh_line(@sh, @&seen, "sh -c 'exit 7' ; echo status-$?\n")
+    if not exited or not seen.has_text("status-7")
+        return Err(InitError.Step("rzsh: a Linux exit code"))
+    eprint("\nlinuxinit: rzsh exit code ok\n")
+    let marks: i64 = seen.count(LINUX_MARK)
+    if not send(@sh.pty, "sleep 30\n")
+        return Err(InitError.Step("type sleep"))
+    if not seen.wait_count(master, LINUX_MARK, marks + 1, POLLS)
+        return Err(InitError.Step("sleep never took the terminal"))
+    let prompts: i64 = seen.count(RZSH_PROMPT)
+    if not send_byte(@sh.pty, CTRL_C)
+        return Err(InitError.Step("Ctrl-C"))
+    if not seen.wait_count(master, RZSH_PROMPT, prompts + 1, POLLS)
+        return Err(InitError.Step("sleep outlived Ctrl-C"))
+    if not rzsh_line(@sh, @&seen, "echo status-$?\n") or not seen.has_text("status-130")
+        return Err(InitError.Step("rzsh: Ctrl-C's status"))
+    eprint("\nlinuxinit: rzsh ctrl-c ok\n")
+    match rename(LX, LX_AWAY)
+        Ok(_) => pass
+        Err(_) => return Err(InitError.Step("move /bin/lx away"))
+    let typed: bool = rzsh_line(@sh, @&seen, "wc -w ; echo status-$?\n")
+    match rename(LX_AWAY, LX)
+        Ok(_) => pass
+        Err(_) => return Err(InitError.Step("put /bin/lx back"))
+    let named: bool = seen.has_text(NO_LX)
+    if not typed or not named or not seen.has_text("status-126")
+        return Err(InitError.Step("rzsh: no named error without lx"))
+    eprint("\nlinuxinit: rzsh no-lx ok\n")
+    if not send(@sh.pty, "exit\n")
+        return Err(InitError.Step("type exit"))
+    match sh.child.wait()
+        Ok(code) =>
+            if code != 0
+                return Err(InitError.Step("rzsh status"))
+        Err(_) => return Err(InitError.Step("rzsh wait"))
     Ok(())
 
 fn after_reboot() -> Result<(), InitError>
