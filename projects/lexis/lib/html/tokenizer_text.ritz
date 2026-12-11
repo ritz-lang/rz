@@ -1,0 +1,228 @@
+# lib/html/tokenizer_text.ritz - the tokenizer's text states: data, RCDATA,
+# RAWTEXT, script data with its escaped states, PLAINTEXT and CDATA.
+#
+# A `<` that may open an end tag is remembered; when no appropriate end tag
+# follows, the `<` is emitted and what came after it is read again as text.
+
+import ritzlib.ascii { ascii_is_alpha }
+import ritzlib.option { Option }
+import ritzlib.span
+
+import lib.html.token { Token }
+import lib.html.tokenizer_machine { EOF, Machine, REPLACEMENT_CHAR, emit_character }
+import lib.html.tokenizer_state { State, is_html_whitespace }
+
+pub fn state_data(t: @&Machine, c: i32) -> Option<Token>
+    if c == EOF
+        return Some(token_eof())
+    if c == '&'
+        return t.begin_char_ref(State.Data)
+    if c == '<'
+        return t.advance(State.TagOpen)
+    if c == 0
+        return t.skip_emitting(0)
+    t.emit_input_char()
+
+# The text states that end only at their element's end tag. Each has its
+# own `</` and end tag name states.
+pub enum TextKind
+    Rcdata
+    Rawtext
+    ScriptData
+    ScriptDataEscaped
+
+impl TextKind
+    fn text_state(self) -> State
+        match self
+            Rcdata => State.Rcdata
+            Rawtext => State.Rawtext
+            ScriptData => State.ScriptData
+            ScriptDataEscaped => State.ScriptDataEscaped
+
+    fn end_tag_open_state(self) -> State
+        match self
+            Rcdata => State.RcdataEndTagOpen
+            Rawtext => State.RawtextEndTagOpen
+            ScriptData => State.ScriptDataEndTagOpen
+            ScriptDataEscaped => State.ScriptDataEscapedEndTagOpen
+
+    fn end_tag_name_state(self) -> State
+        match self
+            Rcdata => State.RcdataEndTagName
+            Rawtext => State.RawtextEndTagName
+            ScriptData => State.ScriptDataEndTagName
+            ScriptDataEscaped => State.ScriptDataEscapedEndTagName
+
+# Consume the `<` that may open an end tag, remembering where it was.
+fn advance_past_less_than(t: @&Machine, next: State) -> Option<Token>
+    t.consume_char()
+    t.raw_lt_mark = t.mark()
+    t.state = next
+    None
+
+pub fn state_rcdata(t: @&Machine, c: i32) -> Option<Token>
+    if c == '&'
+        return t.begin_char_ref(State.Rcdata)
+    if c == '<'
+        return advance_past_less_than(t, State.RcdataLessThanSign)
+    text_char(t, c)
+
+pub fn state_rawtext(t: @&Machine, c: i32) -> Option<Token>
+    if c == '<'
+        return advance_past_less_than(t, State.RawtextLessThanSign)
+    text_char(t, c)
+
+pub fn state_script_data(t: @&Machine, c: i32) -> Option<Token>
+    if c == '<'
+        return advance_past_less_than(t, State.ScriptDataLessThanSign)
+    text_char(t, c)
+
+pub fn state_plaintext(t: @&Machine, c: i32) -> Option<Token>
+    text_char(t, c)
+
+# One character of text in a state that ends only at EOF or a `<`.
+fn text_char(t: @&Machine, c: i32) -> Option<Token>
+    if c == EOF
+        return Some(token_eof())
+    t.emit_input_char()
+
+# After `<` in RCDATA or RAWTEXT: `/` may begin an end tag.
+pub fn text_less_than_sign(t: @&Machine, c: i32, kind: TextKind) -> Option<Token>
+    if c == '/'
+        return t.advance(kind.end_tag_open_state())
+    t.state = kind.text_state()
+    Some(emit_character('<'))
+
+pub fn text_end_tag_open(t: @&Machine, c: i32, kind: TextKind) -> Option<Token>
+    if ascii_is_alpha(c as u8)
+        t.start_tag_token(true)
+        return t.reconsume_in(kind.end_tag_name_state())
+    not_an_end_tag(t, kind)
+
+# An end tag name in a text state ends the text only when it closes the
+# element the text belongs to and is followed by whitespace, `/` or `>`.
+pub fn text_end_tag_name(t: @&Machine, c: i32, kind: TextKind) -> Option<Token>
+    if ascii_is_alpha(c as u8)
+        t.append_to_tag_name(c)
+        return t.skip()
+    if t.is_appropriate_end_tag()
+        if is_html_whitespace(c)
+            return t.advance(State.BeforeAttributeName)
+        if c == '/'
+            return t.advance(State.SelfClosingStartTag)
+        if c == '>'
+            return t.close_tag()
+    not_an_end_tag(t, kind)
+
+# The `<` was text after all: emit it, and read what followed it again as
+# text.
+fn not_an_end_tag(t: @&Machine, kind: TextKind) -> Option<Token>
+    t.rewind(t.raw_lt_mark)
+    t.state = kind.text_state()
+    Some(emit_character('<'))
+
+pub fn state_script_data_less_than_sign(t: @&Machine, c: i32) -> Option<Token>
+    if c == '/'
+        return t.advance(State.ScriptDataEndTagOpen)
+    if c == '!'
+        t.consume_char()
+        t.state = State.ScriptDataEscapeStart
+        return t.emit_two('<', '!')
+    t.state = State.ScriptData
+    Some(emit_character('<'))
+
+# After `<!` (`dash` false) or `<!-` (true) in script data.
+pub fn state_script_data_escape_start(t: @&Machine, c: i32, dash: bool) -> Option<Token>
+    if c == '-'
+        let next = if dash then State.ScriptDataEscapedDashDash else State.ScriptDataEscapeStartDash
+        return t.advance_emitting(next, '-')
+    t.reconsume_in(State.ScriptData)
+
+# Escaped script data (inside `<!--`) after no dash, one or two.
+pub fn state_script_data_escaped(t: @&Machine, c: i32, dashes: i32) -> Option<Token>
+    if c == '-'
+        if dashes == 0
+            return t.advance_emitting(State.ScriptDataEscapedDash, '-')
+        return t.advance_emitting(State.ScriptDataEscapedDashDash, '-')
+    if c == '<'
+        return advance_past_less_than(t, State.ScriptDataEscapedLessThanSign)
+    if c == '>' and dashes == 2
+        return t.advance_emitting(State.ScriptData, '>')
+    if c == EOF
+        # Parse error: eof-in-script-html-comment-like-text
+        return Some(token_eof())
+    t.state = State.ScriptDataEscaped
+    if c == 0
+        return t.skip_emitting(REPLACEMENT_CHAR)
+    t.emit_input_char()
+
+pub fn state_script_data_escaped_less_than_sign(t: @&Machine, c: i32) -> Option<Token>
+    if c == '/'
+        return t.advance(State.ScriptDataEscapedEndTagOpen)
+    if ascii_is_alpha(c as u8)
+        t.clear_temp_buffer()
+        t.state = State.ScriptDataDoubleEscapeStart
+        return Some(emit_character('<'))
+    t.state = State.ScriptDataEscaped
+    Some(emit_character('<'))
+
+# The letters after `<` (`ending` false) or `</` (true) in escaped script
+# data: `script` enters or leaves the double-escaped state.
+pub fn state_script_data_double_escape_edge(t: @&Machine, c: i32, ending: bool) -> Option<Token>
+    let inside = if ending then State.ScriptDataDoubleEscaped else State.ScriptDataEscaped
+    if is_html_whitespace(c) or c == '/' or c == '>'
+        let double = t.temp_buffer_is_script() != ending
+        let next = if double then State.ScriptDataDoubleEscaped else State.ScriptDataEscaped
+        return t.advance_emitting(next, c as u32)
+    if ascii_is_alpha(c as u8)
+        t.append_to_temp_buffer(c)
+        return t.skip_emitting(c as u32)
+    t.reconsume_in(inside)
+
+# Double-escaped script data (inside `<!--<script>`) after no dash, one or
+# two.
+pub fn state_script_data_double_escaped(t: @&Machine, c: i32, dashes: i32) -> Option<Token>
+    if c == '-'
+        if dashes == 0
+            return t.advance_emitting(State.ScriptDataDoubleEscapedDash, '-')
+        return t.advance_emitting(State.ScriptDataDoubleEscapedDashDash, '-')
+    if c == '<'
+        return t.advance_emitting(State.ScriptDataDoubleEscapedLessThanSign, '<')
+    if c == '>' and dashes == 2
+        return t.advance_emitting(State.ScriptData, '>')
+    if c == EOF
+        # Parse error: eof-in-script-html-comment-like-text
+        return Some(token_eof())
+    t.state = State.ScriptDataDoubleEscaped
+    if c == 0
+        return t.skip_emitting(REPLACEMENT_CHAR)
+    t.emit_input_char()
+
+pub fn state_script_data_double_escaped_less_than_sign(t: @&Machine, c: i32) -> Option<Token>
+    if c == '/'
+        t.clear_temp_buffer()
+        return t.advance_emitting(State.ScriptDataDoubleEscapeEnd, '/')
+    t.reconsume_in(State.ScriptDataDoubleEscaped)
+
+pub fn state_cdata_section(t: @&Machine, c: i32) -> Option<Token>
+    if c == ']'
+        return t.advance(State.CdataSectionBracket)
+    if c == EOF
+        return Some(token_eof())
+    if c == 0
+        return t.skip_emitting(0)
+    t.emit_input_char()
+
+pub fn state_cdata_section_bracket(t: @&Machine, c: i32) -> Option<Token>
+    if c == ']'
+        return t.advance(State.CdataSectionEnd)
+    t.state = State.CdataSection
+    Some(emit_character(']'))
+
+pub fn state_cdata_section_end(t: @&Machine, c: i32) -> Option<Token>
+    if c == ']'
+        return t.skip_emitting(']')
+    if c == '>'
+        return t.advance(State.Data)
+    t.state = State.CdataSection
+    t.emit_two(']', ']')

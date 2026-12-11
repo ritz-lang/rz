@@ -1,0 +1,252 @@
+# The html5lib-tests tokenizer suites, vendored in test/fixtures/html5lib,
+# run through lexis's tokenizer. A case passes when its tokens, in the
+# suites' JSON form with adjacent characters merged, equal its "output".
+# Parse errors are not compared.
+
+import ritzlib.fs { path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, JsonMember, json_parse }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.html.token { Token, TOKEN_CHARACTER, TOKEN_COMMENT, TOKEN_DOCTYPE, TOKEN_END_TAG,
+    TOKEN_EOF, TOKEN_START_TAG }
+import lib.html.tokenizer { State, tokenizer_new }
+
+const FIXTURES: StrView = "test/fixtures/html5lib"
+# More tokens than any case's input has bytes: past it the tokenizer is stuck.
+const MAX_TOKENS: i64 = 100000
+# Failing cases a suite prints before it only counts them.
+const MAX_REPORTED: i64 = 40
+
+struct Tally
+    passed: i64
+    failed: i64
+
+# The tokenizer state an "initialStates" entry names.
+fn initial_state(name: StrView) -> Option<State>
+    match name
+        "Data state" => Some(State.Data)
+        "PLAINTEXT state" => Some(State.Plaintext)
+        "RCDATA state" => Some(State.Rcdata)
+        "RAWTEXT state" => Some(State.Rawtext)
+        "Script data state" => Some(State.ScriptData)
+        "CDATA section state" => Some(State.CdataSection)
+        _ => None
+
+fn json_str(s: StrView) -> Json
+    Json.Str(String.from(s))
+
+fn json_optional_str(s: Option<StrView>) -> Json
+    match s
+        Some(v) => json_str(v)
+        None => Json.Null
+
+fn character_json(text: @String) -> Json
+    var parts = vec_new<Json>()
+    parts.push(json_str("Character"))
+    parts.push(json_str(text.as_view()))
+    Json.Array(parts)
+
+# A token other than a character, as the suites write it.
+fn token_json(tok: @Token) -> Json
+    var parts = vec_new<Json>()
+    if tok.kind == TOKEN_START_TAG
+        parts.push(json_str("StartTag"))
+        parts.push(json_str(tok.start_tag.name))
+        var attrs = vec_new<JsonMember>()
+        for i in 0..tok.start_tag.attr_count as i64
+            let a = tok.start_tag.attrs[i]
+            attrs.push(JsonMember { key: String.from(a.name), value: json_str(a.value) })
+        parts.push(Json.Object(attrs))
+        if tok.start_tag.self_closing == 1
+            parts.push(Json.Bool(true))
+    else if tok.kind == TOKEN_END_TAG
+        parts.push(json_str("EndTag"))
+        parts.push(json_str(tok.end_tag.name))
+    else if tok.kind == TOKEN_COMMENT
+        parts.push(json_str("Comment"))
+        parts.push(json_str(tok.comment.data))
+    else
+        parts.push(json_str("DOCTYPE"))
+        let name = tok.doctype.name
+        parts.push(if name.len == 0 then Json.Null else json_str(name))
+        parts.push(json_optional_str(tok.doctype.public_id))
+        parts.push(json_optional_str(tok.doctype.system_id))
+        parts.push(Json.Bool(tok.doctype.force_quirks == 0))
+    Json.Array(parts)
+
+# Writes `item` after the `[` or `,` the list so far needs.
+fn emit_item(out: @&Vec<u8>, item: @Json)
+    out.push(if out.len() == 0 then '[' else ',')
+    item.emit(out)
+
+fn emit_text(out: @&Vec<u8>, text: @&String)
+    if text.len() == 0
+        return
+    let chars = character_json(text)
+    emit_item(out, @chars)
+    text.clear()
+
+fn close_list(out: @&Vec<u8>)
+    if out.len() == 0
+        out.push('[')
+    out.push(']')
+
+# The tokens of `input`, read from `state`, as the suites' JSON list text.
+fn tokenize(input: StrView, state: State, last_start_tag: Option<StrView>) -> Vec<u8>
+    var t = tokenizer_new(input)
+    t.set_state(state)
+    match last_start_tag
+        Some(name) => t.set_last_start_tag(name)
+        None => pass
+    var out = vec_new<u8>()
+    var text = String.new()
+    for _ in 0..MAX_TOKENS
+        let tok = t.next_token()
+        if tok.kind == TOKEN_EOF
+            emit_text(@&out, @&text)
+            close_list(@&out)
+            return out
+        if tok.kind == TOKEN_CHARACTER
+            text.push_char(tok.character.char)
+        else
+            emit_text(@&out, @&text)
+            let item = token_json(@tok)
+            emit_item(@&out, @item)
+    out.clear()
+    out.push_view("stuck")
+    out
+
+# A case's "output" list text, adjacent "Character" entries merged.
+fn expected(output: @Json) -> Vec<u8>
+    var out = vec_new<u8>()
+    var text = String.new()
+    for i in 0..output.array_len()
+        let item: @Json = match output.get_index(i)
+            Some(it) => it
+            None => continue
+        let is_text = match item.get_index(0)
+            Some(kind) => kind.get_string().unwrap_or("").eq("Character")
+            None => false
+        if is_text
+            match item.get_index(1)
+                Some(data) => text.push_str(data.get_string().unwrap_or(""))
+                None => pass
+        else
+            emit_text(@&out, @&text)
+            emit_item(@&out, item)
+    emit_text(@&out, @&text)
+    close_list(@&out)
+    out
+
+fn field_string(case: @Json, key: StrView) -> Option<StrView>
+    match case.get_field(key)
+        Some(v) => v.get_string()
+        None => None
+
+# Runs one case from one initial state, printing it when it fails.
+fn run_case(case: @Json, state_name: StrView, tally: @&Tally)
+    let input = field_string(case, "input").unwrap_or("")
+    let description = field_string(case, "description").unwrap_or("")
+    let want = match case.get_field("output")
+        Some(output) => expected(output)
+        None => vec_new<u8>()
+    let got = match initial_state(state_name)
+        Some(state) => tokenize(input, state, field_string(case, "lastStartTag"))
+        None => vec_new<u8>()
+    if got.as_view().eq(want.as_view())
+        tally.passed += 1
+        return
+    tally.failed += 1
+    if tally.failed <= MAX_REPORTED
+        print("  FAIL {description} ({state_name})\n")
+        print("    want {want.as_view()}\n    got  {got.as_view()}\n")
+
+# Runs one case from each of its initial states, Data when it names none.
+fn run_case_states(case: @Json, tally: @&Tally)
+    match case.get_field("initialStates")
+        Some(states) =>
+            for i in 0..states.array_len()
+                match states.get_index(i)
+                    Some(s) => run_case(case, s.get_string().unwrap_or(""), tally)
+                    None => pass
+        None => run_case(case, "Data state", tally)
+
+# The tally of suite `name`.test; a suite that does not read or parse is
+# one failure.
+fn run_suite(name: StrView) -> Tally
+    var tally = Tally { passed: 0, failed: 0 }
+    var file = String.from(name)
+    file.push_str(".test")
+    let path = path_join(FIXTURES, file.as_view())
+    let text: String = match read_file(path.as_view())
+        Ok(s) => s
+        Err(_) =>
+            tally.failed = 1
+            return tally
+    let root: Json = match json_parse(text.as_view())
+        Ok(j) => j
+        Err(_) =>
+            tally.failed = 1
+            return tally
+    let cases: @Json = match root.get_field("tests")
+        Some(c) => c
+        None =>
+            tally.failed = 1
+            return tally
+    for i in 0..cases.array_len()
+        match cases.get_index(i)
+            Some(case) => run_case_states(case, @&tally)
+            None => pass
+    print("{name}: {tally.passed} passed, {tally.failed} failed\n")
+    tally
+
+# Fails unless suite `name` passes at least `floor` of its cases. A floor
+# only rises. The cases test2 and test3 fail expect ProcessingInstruction
+# tokens, which the HTML standard's tokenizer does not produce.
+[[test_helper]]
+fn suite_passes(name: StrView, floor: i64)
+    let tally = run_suite(name)
+    assert tally.passed >= floor
+
+[[test]]
+fn test_html5lib_test1() -> i32
+    suite_passes("test1", 69)
+    0
+
+[[test]]
+fn test_html5lib_test2() -> i32
+    suite_passes("test2", 43)
+    0
+
+[[test]]
+fn test_html5lib_test3() -> i32
+    suite_passes("test3", 1777)
+    0
+
+[[test]]
+fn test_html5lib_test4() -> i32
+    suite_passes("test4", 85)
+    0
+
+[[test]]
+fn test_html5lib_entities() -> i32
+    suite_passes("entities", 80)
+    0
+
+[[test]]
+fn test_html5lib_named_entities() -> i32
+    suite_passes("namedEntities", 4210)
+    0
+
+[[test]]
+fn test_html5lib_numeric_entities() -> i32
+    suite_passes("numericEntities", 336)
+    0
+
+[[test]]
+fn test_html5lib_escape_flag() -> i32
+    suite_passes("escapeFlag", 9)
+    0

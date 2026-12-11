@@ -1,0 +1,494 @@
+# lib/html/tokenizer_machine.ritz - the HTML tokenizer's state: its input,
+# the token being built, and the moves every state is made of.
+#
+# A Machine reads its input a byte at a time; a CR or a CR LF pair reads as
+# one LF, as the spec's input stream preprocessing makes it. Tokens view the
+# machine's buffers and are good until the next token is asked for. No heap.
+
+import ritzlib.ascii { ascii_to_lower }
+import ritzlib.int_ops { int_min }
+import ritzlib.option { Option }
+import ritzlib.span
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { utf8_encode_cp, utf8_unit_at }
+
+import lib.dom.attribute { Attribute, attribute_new }
+import lib.html.token
+import lib.html.tokenizer_state { State, content_state }
+
+# Maximum sizes for buffers
+pub const MAX_TAG_NAME_LEN: u32 = 256
+const MAX_ATTR_NAME_LEN: u32 = 256
+const MAX_ATTR_VALUE_LEN: u32 = 4096
+const MAX_ATTRS: u32 = 64
+
+# Bytes shared by one tag's attribute names and values. Holds at least
+# seven attributes of maximal name+value length; past that, a name that no
+# longer fits drops its attribute and a value is truncated.
+const MAX_ATTR_BYTES: u32 = 32768
+const MAX_COMMENT_LEN: u32 = 65536
+
+pub const REPLACEMENT_CHAR: u32 = 0xFFFD
+pub const LAST_CODE_POINT: u32 = 0x10FFFF
+pub const SURROGATE_FIRST: u32 = 0xD800
+pub const SURROGATE_LAST: u32 = 0xDFFF
+pub const EOF: i32 = -1             # what a state reads past the end of the input
+
+# A place in the input to go back to.
+pub struct InputMark
+    pos: u64
+    col: u32
+
+# A DOCTYPE's public or system identifier: missing until its opening quote.
+pub struct DoctypeId
+    bytes: [MAX_ATTR_VALUE_LEN]u8
+    len: u32
+    present: bool
+
+impl DoctypeId
+    fn view(self: @DoctypeId) -> Option<StrView>
+        if not self.present
+            return None
+        let bytes: [u8] = @self.bytes
+        Some(bytes[0..self.len as i64].as_strview())
+
+    pub fn start(self: @&DoctypeId)
+        self.len = 0
+        self.present = true
+
+    # Appends input char `c`, NUL as U+FFFD.
+    pub fn push(self: @&DoctypeId, c: i32)
+        push_input_char(@&self.bytes, @&self.len, c)
+
+pub struct Machine
+    # Input
+    input: StrView
+    pos: u64
+    line: u32
+    col: u32
+
+    # State machine
+    state: State
+    return_state: State      # State to return to after character reference
+
+    # Current token being built
+    # Tag name buffer
+    tag_name: [MAX_TAG_NAME_LEN]u8
+    tag_name_len: u32
+    is_end_tag: i32
+
+    # The attribute being read, if any, and its buffers
+    attr_open: bool
+    attr_name: [MAX_ATTR_NAME_LEN]u8
+    attr_name_len: u32
+    attr_value: [MAX_ATTR_VALUE_LEN]u8
+    attr_value_len: u32
+
+    # Attribute storage. Each finished attribute's name and value are
+    # copied into attr_bytes, so attrs[i] stays intact when the next
+    # attribute reuses attr_name/attr_value. Like tag_name, the bytes live
+    # until the next tag starts (clear_tag); no heap, no free.
+    attrs: [MAX_ATTRS]Attribute
+    attr_count: u32
+    attr_bytes: [MAX_ATTR_BYTES]u8
+    attr_bytes_len: u32
+
+    # Self-closing flag
+    self_closing: i32
+
+    # Comment buffer
+    comment_data: [MAX_COMMENT_LEN]u8
+    comment_len: u32
+
+    # DOCTYPE data
+    doctype_name: [MAX_TAG_NAME_LEN]u8
+    doctype_name_len: u32
+    doctype_public_id: DoctypeId
+    doctype_system_id: DoctypeId
+    doctype_force_quirks: i32
+
+    # The letters after `<` in escaped script data, to spot `script`
+    temp_buffer: [MAX_TAG_NAME_LEN]u8
+    temp_buffer_len: u32
+
+    # Character reference decoding
+    char_ref_code: u32
+    char_ref_mark: InputMark        # just after the reference's `&`
+    queued_char: Option<u32>        # a second character to emit next
+
+    # Just after the `<` that may open an end tag in RCDATA, RAWTEXT or
+    # script data: where reading resumes when it doesn't.
+    raw_lt_mark: InputMark
+
+    # Last emitted start tag name (for end tag matching in raw text)
+    last_start_tag: [MAX_TAG_NAME_LEN]u8
+    last_start_tag_len: u32
+
+# Appends `b` to `dst[0..*len]` when there is room.
+fn push_byte(dst: [u8], len: @&u32, b: u8)
+    if (*len as i64) < dst.len
+        dst[*len as i64] = b
+        *len = *len + 1
+
+# Appends `cp` to `dst[0..*len]` as UTF-8, whole or not at all.
+fn push_code_point(dst: [u8], len: @&u32, cp: u32)
+    let e = utf8_encode_cp(cp)
+    if (*len as i64) + e.len > dst.len
+        return
+    for k in 0..e.len
+        push_byte(dst, len, e.bytes[k])
+
+# Appends input char `c`; NUL, a parse error, becomes U+FFFD.
+fn push_input_char(dst: [u8], len: @&u32, c: i32)
+    if c == 0
+        push_code_point(dst, len, REPLACEMENT_CHAR)
+    else
+        push_byte(dst, len, c as u8)
+
+# As `push_input_char`, with ASCII upper case lowered, for names.
+fn push_name_char(dst: [u8], len: @&u32, c: i32)
+    if c == 0
+        push_code_point(dst, len, REPLACEMENT_CHAR)
+    else
+        push_byte(dst, len, ascii_to_lower(c as u8))
+
+pub fn emit_character(c: u32) -> Token
+    var tok = token_eof()
+    tok.kind = TOKEN_CHARACTER
+    tok.character = character_token_new(c)
+    tok
+
+impl Machine
+    # A machine at the start of `input`, in the Data state.
+    pub fn new(input: StrView) -> Machine
+        var t: Machine
+
+        t.input = input
+        t.pos = 0
+        t.line = 1
+        t.col = 1
+
+        t.state = State.Data
+        t.return_state = State.Data
+
+        t.clear_tag()
+        t.attr_name_len = 0
+        t.attr_value_len = 0
+        t.start_comment()
+        t.start_doctype()
+
+        t.temp_buffer_len = 0
+        t.char_ref_code = 0
+        t.char_ref_mark = InputMark { pos: 0, col: 1 }
+        t.queued_char = None
+        t.raw_lt_mark = InputMark { pos: 0, col: 1 }
+        t.last_start_tag_len = 0
+
+        t
+
+    fn byte_at(self: @Machine, pos: u64) -> i32
+        if pos >= self.input.len
+            return EOF
+        self.input.get(pos as i64) as i32
+
+    pub fn peek_char(self: @Machine) -> i32
+        let c = self.byte_at(self.pos)
+        if c == '\r'
+            return '\n'
+        c
+
+    pub fn consume_char(self: @&Machine) -> i32
+        let c = self.peek_char()
+        if c == EOF
+            return EOF
+        if self.byte_at(self.pos) == '\r' and self.byte_at(self.pos + 1) == '\n'
+            self.pos = self.pos + 1
+        self.pos = self.pos + 1
+        if c == '\n'
+            self.line = self.line + 1
+            self.col = 1
+        else
+            self.col = self.col + 1
+        c
+
+    pub fn mark(self: @Machine) -> InputMark
+        InputMark { pos: self.pos, col: self.col }
+
+    # Back to `at`, a mark on the current line.
+    pub fn rewind(self: @&Machine, at: InputMark)
+        self.pos = at.pos
+        self.col = at.col
+
+    # The input from the current position on.
+    pub fn rest_of_input(self: @Machine) -> [u8]
+        self.input.skip(self.pos as i64).as_bytes()
+
+    # True when the input goes on with `word`, ASCII case ignored; consumes it
+    # when it does.
+    pub fn consume_word_ignoring_case(self: @&Machine, word: StrView) -> bool
+        let rest = self.rest_of_input().as_strview()
+        if rest.len < word.len or not rest.take(word.len).eq_ignore_ascii_case(word)
+            return false
+        for _ in 0..word.len
+            self.consume_char()
+        true
+
+    fn clear_tag(self: @&Machine)
+        self.tag_name_len = 0
+        self.is_end_tag = 0
+        self.attr_open = false
+        self.attr_count = 0
+        self.attr_bytes_len = 0
+        self.self_closing = 0
+
+    pub fn start_tag_token(self: @&Machine, is_end: bool)
+        self.clear_tag()
+        self.is_end_tag = if is_end then 1 else 0
+
+    pub fn append_to_tag_name(self: @&Machine, c: i32)
+        push_name_char(@&self.tag_name, @&self.tag_name_len, c)
+
+    fn attr_name_view(self: @Machine) -> StrView
+        let name: [u8] = @self.attr_name
+        name[0..self.attr_name_len as i64].as_strview()
+
+    # True when the tag already has an attribute named as the one being read.
+    fn is_duplicate_attr(self: @Machine) -> bool
+        let name = self.attr_name_view()
+        for i in 0..self.attr_count as i64
+            if self.attrs[i].name.eq(name)
+                return true
+        false
+
+    # Adds the attribute being read to the tag. A duplicate (a parse error) is
+    # dropped, as is one whose name no longer fits; a value that doesn't fit is
+    # truncated.
+    fn finish_attr(self: @&Machine)
+        if not self.attr_open
+            return
+        self.attr_open = false
+        if self.attr_count >= MAX_ATTRS or self.is_duplicate_attr()
+            return
+        if self.attr_name_len > MAX_ATTR_BYTES - self.attr_bytes_len
+            return
+        let name_start = self.attr_bytes_len
+        for i in 0..self.attr_name_len
+            self.attr_bytes[name_start + i] = self.attr_name[i]
+        self.attr_bytes_len = name_start + self.attr_name_len
+
+        let value_len = int_min(self.attr_value_len, MAX_ATTR_BYTES - self.attr_bytes_len)
+        let value_start = self.attr_bytes_len
+        for i in 0..value_len
+            self.attr_bytes[value_start + i] = self.attr_value[i]
+        self.attr_bytes_len = value_start + value_len
+
+        let name = StrView { ptr: @self.attr_bytes[name_start], len: self.attr_name_len as u64 }
+        let value = StrView { ptr: @self.attr_bytes[value_start], len: value_len as u64 }
+        self.attrs[self.attr_count] = attribute_new(name, value)
+        self.attr_count = self.attr_count + 1
+
+    # Starts a new attribute, finishing the one before it.
+    pub fn start_attr(self: @&Machine)
+        self.finish_attr()
+        self.attr_open = true
+        self.attr_name_len = 0
+        self.attr_value_len = 0
+
+    pub fn append_to_attr_name(self: @&Machine, c: i32)
+        push_name_char(@&self.attr_name, @&self.attr_name_len, c)
+
+    pub fn append_to_attr_value(self: @&Machine, c: i32)
+        push_input_char(@&self.attr_value, @&self.attr_value_len, c)
+
+    pub fn start_comment(self: @&Machine)
+        self.comment_len = 0
+
+    pub fn append_to_comment(self: @&Machine, c: i32)
+        push_input_char(@&self.comment_data, @&self.comment_len, c)
+
+    pub fn append_text_to_comment(self: @&Machine, text: StrView)
+        for b in text
+            push_byte(@&self.comment_data, @&self.comment_len, b)
+
+    pub fn start_doctype(self: @&Machine)
+        self.doctype_name_len = 0
+        self.doctype_public_id.len = 0
+        self.doctype_public_id.present = false
+        self.doctype_system_id.len = 0
+        self.doctype_system_id.present = false
+        self.doctype_force_quirks = 0
+
+    pub fn append_to_doctype_name(self: @&Machine, c: i32)
+        push_name_char(@&self.doctype_name, @&self.doctype_name_len, c)
+
+    pub fn clear_temp_buffer(self: @&Machine)
+        self.temp_buffer_len = 0
+
+    pub fn append_to_temp_buffer(self: @&Machine, c: i32)
+        push_name_char(@&self.temp_buffer, @&self.temp_buffer_len, c)
+
+    pub fn temp_buffer_is_script(self: @Machine) -> bool
+        let buf: [u8] = @self.temp_buffer
+        buf[0..self.temp_buffer_len as i64].as_strview().eq("script")
+
+    # `first` now and `second` on the next call.
+    pub fn emit_two(self: @&Machine, first: u32, second: u32) -> Option<Token>
+        self.queued_char = Some(second)
+        Some(emit_character(first))
+
+    fn emit_start_tag(self: @&Machine) -> Token
+        var tok = token_eof()
+        tok.kind = TOKEN_START_TAG
+        tok.start_tag.name = self.tag_name_view()
+        tok.start_tag.attrs = @self.attrs[0]
+        tok.start_tag.attr_count = self.attr_count
+        tok.start_tag.self_closing = self.self_closing
+
+        for i in 0..self.tag_name_len
+            self.last_start_tag[i] = self.tag_name[i]
+        self.last_start_tag_len = self.tag_name_len
+        tok
+
+    fn emit_end_tag(self: @Machine) -> Token
+        var tok = token_eof()
+        tok.kind = TOKEN_END_TAG
+        tok.end_tag.name = self.tag_name_view()
+        tok
+
+    fn comment_token(self: @Machine) -> Token
+        var tok = token_eof()
+        tok.kind = TOKEN_COMMENT
+        let data: [u8] = @self.comment_data
+        tok.comment.data = data[0..self.comment_len as i64].as_strview()
+        tok
+
+    pub fn doctype_token(self: @Machine) -> Token
+        var tok = token_eof()
+        tok.kind = TOKEN_DOCTYPE
+        let name: [u8] = @self.doctype_name
+        tok.doctype.name = name[0..self.doctype_name_len as i64].as_strview()
+        tok.doctype.public_id = self.doctype_public_id.view()
+        tok.doctype.system_id = self.doctype_system_id.view()
+        tok.doctype.force_quirks = self.doctype_force_quirks
+        tok
+
+    # Switch to `next` and consume the current char.
+    pub fn advance(self: @&Machine, next: State) -> Option<Token>
+        self.state = next
+        self.consume_char()
+        None
+
+    # Switch to `next` without consuming: it reconsumes the current char.
+    pub fn reconsume_in(self: @&Machine, next: State) -> Option<Token>
+        self.state = next
+        None
+
+    # Consume the current char and stay in this state.
+    pub fn skip(self: @&Machine) -> Option<Token>
+        self.consume_char()
+        None
+
+    # Consume the current char, switch to `next` and emit `c`.
+    pub fn advance_emitting(self: @&Machine, next: State, c: u32) -> Option<Token>
+        self.state = next
+        self.consume_char()
+        Some(emit_character(c))
+
+    # `>` ends the current tag: emit it and go back to Data, or, after the start
+    # tag of an element whose contents are text, to that element's text state.
+    pub fn close_tag(self: @&Machine) -> Option<Token>
+        self.consume_char()
+        self.finish_attr()
+        if self.is_end_tag == 1
+            self.state = State.Data
+            return Some(self.emit_end_tag())
+        self.state = content_state(self.tag_name_view())
+        Some(self.emit_start_tag())
+
+    fn tag_name_view(self: @Machine) -> StrView
+        let name: [u8] = @self.tag_name
+        name[0..self.tag_name_len as i64].as_strview()
+
+    # True when the end tag being read closes the last start tag emitted.
+    pub fn is_appropriate_end_tag(self: @Machine) -> bool
+        let last: [u8] = @self.last_start_tag
+        self.tag_name_view().eq(last[0..self.last_start_tag_len as i64].as_strview())
+
+    pub fn close_comment(self: @&Machine) -> Option<Token>
+        self.state = State.Data
+        self.consume_char()
+        Some(self.comment_token())
+
+    # The input ended inside a comment: emit it, then EOF.
+    pub fn eof_in_comment(self: @&Machine) -> Option<Token>
+        self.state = State.Data
+        Some(self.comment_token())
+
+    pub fn close_doctype(self: @&Machine) -> Option<Token>
+        self.state = State.Data
+        self.consume_char()
+        Some(self.doctype_token())
+
+    # `>` too early in a DOCTYPE: emit it with force-quirks set.
+    pub fn close_doctype_early(self: @&Machine) -> Option<Token>
+        self.doctype_force_quirks = 1
+        self.close_doctype()
+
+    # EOF inside a DOCTYPE: emit it with force-quirks set, then EOF.
+    pub fn eof_in_doctype(self: @&Machine) -> Option<Token>
+        self.doctype_force_quirks = 1
+        self.state = State.Data
+        Some(self.doctype_token())
+
+    # Not a DOCTYPE identifier where one should be: the rest is bogus.
+    pub fn bogus_doctype(self: @&Machine) -> Option<Token>
+        self.doctype_force_quirks = 1
+        self.reconsume_in(State.BogusDoctype)
+
+    # What a character reference stands for: appended to the attribute value
+    # being built, or emitted as characters, by where the reference began.
+    pub fn char_ref_result(self: @&Machine, first: u32, second: Option<u32>) -> Option<Token>
+        self.state = self.return_state
+        if self.return_state.is_attribute_value()
+            push_code_point(@&self.attr_value, @&self.attr_value_len, first)
+            match second
+                Some(cp) => push_code_point(@&self.attr_value, @&self.attr_value_len, cp)
+                None => pass
+            return None
+        self.queued_char = second
+        Some(emit_character(first))
+
+    # Not a character reference after all: the `&` is literal, and what came
+    # after it is read again in the state the reference began in. That is also
+    # what the ambiguous-ampersand state would make of it.
+    pub fn abandon_char_ref(self: @&Machine) -> Option<Token>
+        self.rewind(self.char_ref_mark)
+        self.char_ref_result('&' as u32, None)
+
+    # Start a character reference from `from`, which it returns to.
+    pub fn begin_char_ref(self: @&Machine, from: State) -> Option<Token>
+        self.return_state = from
+        self.state = State.CharacterReference
+        self.consume_char()
+        self.char_ref_mark = self.mark()
+        None
+
+    # Consume the current char and emit `c`, staying in this state.
+    pub fn skip_emitting(self: @&Machine, c: u32) -> Option<Token>
+        self.consume_char()
+        Some(emit_character(c))
+
+    # Consume the code point at the input position and emit it. NUL (a parse
+    # error) and a byte that does not start well-formed UTF-8 become U+FFFD, as
+    # the spec's decoder would make it; CR is LF. The input position must be
+    # before the end.
+    pub fn emit_input_char(self: @&Machine) -> Option<Token>
+        if self.peek_char() == '\n'
+            return self.skip_emitting('\n')
+        let unit = utf8_unit_at(self.rest_of_input(), 0)
+        for _ in 0..unit.len
+            self.consume_char()
+        var cp = unit.cp
+        if cp == 0 or (cp >= SURROGATE_FIRST and cp <= SURROGATE_LAST)
+            cp = REPLACEMENT_CHAR
+        Some(emit_character(cp))

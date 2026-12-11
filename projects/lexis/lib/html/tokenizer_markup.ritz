@@ -1,0 +1,267 @@
+# lib/html/tokenizer_markup.ritz - the tokenizer's markup declaration,
+# comment and DOCTYPE states.
+
+import ritzlib.option { Option }
+import ritzlib.span
+
+import lib.html.token { Token }
+import lib.html.tokenizer_machine { EOF, Machine }
+import lib.html.tokenizer_state { State, is_html_whitespace }
+
+# After `<!`: `--` opens a comment, `DOCTYPE` a doctype; anything else,
+# `[CDATA[` included outside foreign content, is a bogus comment.
+pub fn state_markup_declaration_open(t: @&Machine) -> Option<Token>
+    t.start_comment()
+    if t.consume_word_ignoring_case("--")
+        t.state = State.CommentStart
+        return None
+    if t.consume_word_ignoring_case("doctype")
+        t.state = State.Doctype
+        return None
+    if t.rest_of_input().as_strview().starts_with("[CDATA[")
+        # Parse error: cdata-in-html-content
+        t.consume_word_ignoring_case("[CDATA[")
+        t.append_text_to_comment("[CDATA[")
+    # Parse error: incorrectly-opened-comment
+    t.reconsume_in(State.BogusComment)
+
+pub fn state_comment_start(t: @&Machine, c: i32) -> Option<Token>
+    if c == '-'
+        return t.advance(State.CommentStartDash)
+    if c == '>'
+        # Parse error: abrupt-closing-of-empty-comment
+        return t.close_comment()
+    t.reconsume_in(State.Comment)
+
+pub fn state_comment_start_dash(t: @&Machine, c: i32) -> Option<Token>
+    if c == '-'
+        return t.advance(State.CommentEnd)
+    if c == '>'
+        return t.close_comment()  # Parse error
+    if c == EOF
+        return t.eof_in_comment()
+    t.append_to_comment('-')
+    t.reconsume_in(State.Comment)
+
+pub fn state_comment(t: @&Machine, c: i32) -> Option<Token>
+    if c == '<'
+        t.append_to_comment(c)
+        return t.advance(State.CommentLessThanSign)
+    if c == '-'
+        return t.advance(State.CommentEndDash)
+    if c == EOF
+        return t.eof_in_comment()
+    t.append_to_comment(c)
+    t.skip()
+
+pub fn state_comment_less_than_sign(t: @&Machine, c: i32) -> Option<Token>
+    if c == '!'
+        t.append_to_comment(c)
+        return t.advance(State.CommentLessThanSignBang)
+    if c == '<'
+        t.append_to_comment(c)
+        return t.skip()
+    t.reconsume_in(State.Comment)
+
+pub fn state_comment_less_than_sign_bang(t: @&Machine, c: i32) -> Option<Token>
+    if c == '-'
+        return t.advance(State.CommentLessThanSignBangDash)
+    t.reconsume_in(State.Comment)
+
+pub fn state_comment_less_than_sign_bang_dash(t: @&Machine, c: i32) -> Option<Token>
+    if c == '-'
+        return t.advance(State.CommentLessThanSignBangDashDash)
+    t.reconsume_in(State.CommentEndDash)
+
+# `<!--` inside a comment: a parse error (nested-comment) unless `>` or EOF
+# follows; the comment end state reads it either way.
+pub fn state_comment_less_than_sign_bang_dash_dash(t: @&Machine) -> Option<Token>
+    t.reconsume_in(State.CommentEnd)
+
+pub fn state_comment_end_dash(t: @&Machine, c: i32) -> Option<Token>
+    if c == '-'
+        return t.advance(State.CommentEnd)
+    if c == EOF
+        return t.eof_in_comment()
+    t.append_to_comment('-')
+    t.reconsume_in(State.Comment)
+
+pub fn state_comment_end(t: @&Machine, c: i32) -> Option<Token>
+    if c == '>'
+        return t.close_comment()
+    if c == '!'
+        return t.advance(State.CommentEndBang)
+    if c == '-'
+        t.append_to_comment('-')
+        return t.skip()
+    if c == EOF
+        return t.eof_in_comment()
+    t.append_text_to_comment("--")
+    t.reconsume_in(State.Comment)
+
+pub fn state_comment_end_bang(t: @&Machine, c: i32) -> Option<Token>
+    if c == '-'
+        t.append_text_to_comment("--!")
+        return t.advance(State.CommentEndDash)
+    if c == '>'
+        # Parse error: incorrectly-closed-comment
+        return t.close_comment()
+    if c == EOF
+        return t.eof_in_comment()
+    t.append_text_to_comment("--!")
+    t.reconsume_in(State.Comment)
+
+pub fn state_bogus_comment(t: @&Machine, c: i32) -> Option<Token>
+    if c == '>'
+        return t.close_comment()
+    if c == EOF
+        return t.eof_in_comment()
+    t.append_to_comment(c)
+    t.skip()
+
+pub fn state_doctype(t: @&Machine, c: i32) -> Option<Token>
+    t.start_doctype()
+    if is_html_whitespace(c)
+        return t.advance(State.BeforeDoctypeName)
+    if c == EOF
+        return t.eof_in_doctype()
+    # `>` and anything else (missing-whitespace-before-doctype-name) are
+    # read again in the next state.
+    t.reconsume_in(State.BeforeDoctypeName)
+
+pub fn state_before_doctype_name(t: @&Machine, c: i32) -> Option<Token>
+    if is_html_whitespace(c)
+        return t.skip()
+    if c == '>'
+        # Parse error: missing-doctype-name
+        return t.close_doctype_early()
+    if c == EOF
+        return t.eof_in_doctype()
+    t.append_to_doctype_name(c)
+    t.advance(State.DoctypeName)
+
+pub fn state_doctype_name(t: @&Machine, c: i32) -> Option<Token>
+    if is_html_whitespace(c)
+        return t.advance(State.AfterDoctypeName)
+    if c == '>'
+        return t.close_doctype()
+    if c == EOF
+        return t.eof_in_doctype()
+    t.append_to_doctype_name(c)
+    t.skip()
+
+pub fn state_after_doctype_name(t: @&Machine, c: i32) -> Option<Token>
+    if is_html_whitespace(c)
+        return t.skip()
+    if c == '>'
+        return t.close_doctype()
+    if c == EOF
+        return t.eof_in_doctype()
+    if t.consume_word_ignoring_case("public")
+        return t.reconsume_in(State.AfterDoctypePublicKeyword)
+    if t.consume_word_ignoring_case("system")
+        return t.reconsume_in(State.AfterDoctypeSystemKeyword)
+    # Parse error: invalid-character-sequence-after-doctype-name
+    t.bogus_doctype()
+
+# Which DOCTYPE identifier a state reads.
+pub enum DoctypeIdKind
+    Public
+    System
+
+impl DoctypeIdKind
+    fn quoted_state(self, quote: i32) -> State
+        match self
+            Public =>
+                if quote == '"'
+                    return State.DoctypePublicIdDoubleQuoted
+                State.DoctypePublicIdSingleQuoted
+            System =>
+                if quote == '"'
+                    return State.DoctypeSystemIdDoubleQuoted
+                State.DoctypeSystemIdSingleQuoted
+
+    fn after_keyword_state(self) -> State
+        match self
+            Public => State.BeforeDoctypePublicId
+            System => State.BeforeDoctypeSystemId
+
+    fn after_id_state(self) -> State
+        match self
+            Public => State.AfterDoctypePublicId
+            System => State.AfterDoctypeSystemId
+
+# Opens identifier `kind` at quote `c`.
+fn open_doctype_id(t: @&Machine, kind: DoctypeIdKind, c: i32) -> Option<Token>
+    match kind
+        Public => t.doctype_public_id.start()
+        System => t.doctype_system_id.start()
+    t.advance(kind.quoted_state(c))
+
+fn append_to_doctype_id(t: @&Machine, kind: DoctypeIdKind, c: i32)
+    match kind
+        Public => t.doctype_public_id.push(c)
+        System => t.doctype_system_id.push(c)
+
+# After the PUBLIC or SYSTEM keyword (`keyword` true: whitespace may come
+# first) or the whitespace after it.
+pub fn state_before_doctype_id(t: @&Machine, c: i32, kind: DoctypeIdKind,
+        keyword: bool) -> Option<Token>
+    if is_html_whitespace(c)
+        if keyword
+            return t.advance(kind.after_keyword_state())
+        return t.skip()
+    if c == '"' or c == '\''
+        return open_doctype_id(t, kind, c)
+    if c == '>'
+        # Parse error: missing-doctype-public/system-identifier
+        return t.close_doctype_early()
+    if c == EOF
+        return t.eof_in_doctype()
+    t.bogus_doctype()
+
+pub fn state_doctype_id_quoted(t: @&Machine, c: i32, kind: DoctypeIdKind,
+        quote: i32) -> Option<Token>
+    if c == quote
+        return t.advance(kind.after_id_state())
+    if c == '>'
+        # Parse error: abrupt-doctype-public/system-identifier
+        return t.close_doctype_early()
+    if c == EOF
+        return t.eof_in_doctype()
+    append_to_doctype_id(t, kind, c)
+    t.skip()
+
+# After the public identifier (`between` false) or the whitespace after it
+# (true): a system identifier may follow.
+pub fn state_after_doctype_public_id(t: @&Machine, c: i32, between: bool) -> Option<Token>
+    if is_html_whitespace(c)
+        if between
+            return t.skip()
+        return t.advance(State.BetweenDoctypePublicAndSystem)
+    if c == '>'
+        return t.close_doctype()
+    if c == '"' or c == '\''
+        return open_doctype_id(t, DoctypeIdKind.System, c)
+    if c == EOF
+        return t.eof_in_doctype()
+    t.bogus_doctype()
+
+pub fn state_after_doctype_system_id(t: @&Machine, c: i32) -> Option<Token>
+    if is_html_whitespace(c)
+        return t.skip()
+    if c == '>'
+        return t.close_doctype()
+    if c == EOF
+        return t.eof_in_doctype()
+    # Parse error: unexpected-character-after-doctype-system-identifier;
+    # this one does not set force-quirks.
+    t.reconsume_in(State.BogusDoctype)
+
+pub fn state_bogus_doctype(t: @&Machine, c: i32) -> Option<Token>
+    if c == '>'
+        return t.close_doctype()
+    if c == EOF
+        t.state = State.Data
+        return Some(t.doctype_token())
+    t.skip()

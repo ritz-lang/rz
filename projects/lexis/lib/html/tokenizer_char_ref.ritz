@@ -1,0 +1,93 @@
+# lib/html/tokenizer_char_ref.ritz - the tokenizer's character reference
+# states: named references from the WHATWG table, numeric ones with the
+# spec's replacements.
+
+import ritzlib.ascii { ascii_digit_value, ascii_is_alnum }
+import ritzlib.span
+
+import lib.html.entities { longest_named_ref }
+import lib.html.token { Token }
+import lib.html.tokenizer_machine { LAST_CODE_POINT, Machine, REPLACEMENT_CHAR, SURROGATE_FIRST,
+    SURROGATE_LAST }
+import lib.html.tokenizer_state { State }
+
+pub fn state_character_reference(t: @&Machine, c: i32) -> Option<Token>
+    if c == '#'
+        return t.advance(State.NumericCharacterReference)
+    if ascii_is_alnum(c as u8)
+        return t.reconsume_in(State.NamedCharacterReference)
+    t.abandon_char_ref()
+
+# The longest name in the table that the input starts with. In an attribute
+# value, a match without `;` followed by `=` or an ASCII alphanumeric is
+# left as text (`?a&ampx=1`), as it is in a URL query.
+pub fn state_named_character_reference(t: @&Machine) -> Option<Token>
+    let rest = t.rest_of_input()
+    match longest_named_ref(rest)
+        Some(r) =>
+            let n = r.name.len
+            if t.return_state.is_attribute_value() and not r.name.ends_with(";") and n < rest.len
+                let next = rest[n]
+                if next == '=' or ascii_is_alnum(next)
+                    return t.abandon_char_ref()
+            for _ in 0..n
+                t.consume_char()
+            t.char_ref_result(r.first, r.second)
+        None => t.abandon_char_ref()
+
+pub fn state_numeric_character_reference(t: @&Machine, c: i32) -> Option<Token>
+    t.char_ref_code = 0
+    if c == 'x' or c == 'X'
+        return t.advance(State.HexadecimalCharacterReferenceStart)
+    t.reconsume_in(State.DecimalCharacterReferenceStart)
+
+# The first digit of a numeric reference in `base`; none abandons it.
+pub fn state_numeric_character_reference_start(t: @&Machine, c: i32, base: i64) -> Option<Token>
+    match ascii_digit_value(c as u8, base)
+        Some(_) =>
+            if base == 16
+                return t.reconsume_in(State.HexadecimalCharacterReference)
+            t.reconsume_in(State.DecimalCharacterReference)
+        None => t.abandon_char_ref()  # Parse error
+
+# A digit of a numeric reference in `base`, or its end. The value saturates
+# just past the Unicode range: anything above 0x10FFFF becomes U+FFFD at the
+# end state, so further digits cannot change the outcome.
+pub fn state_numeric_character_reference_digits(t: @&Machine, c: i32, base: i64) -> Option<Token>
+    match ascii_digit_value(c as u8, base)
+        Some(d) =>
+            if t.char_ref_code <= LAST_CODE_POINT
+                t.char_ref_code = t.char_ref_code * base as u32 + d as u32
+            t.skip()
+        None =>
+            if c == ';'
+                return t.advance(State.NumericCharacterReferenceEnd)
+            # Parse error: missing-semicolon-after-character-reference
+            t.reconsume_in(State.NumericCharacterReferenceEnd)
+
+const C1_FIRST: u32 = 0x80
+
+const C1_LAST: u32 = 0x9F
+
+# What a numeric reference to 0x80 + i stands for: the Windows-1252
+# character at that byte (HTML 13.2.5.80). The five bytes Windows-1252
+# leaves undefined map to themselves.
+const C1_REPLACEMENTS: [32]u32 = [
+    0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178
+]
+
+# The code point a numeric reference to `code` stands for: U+FFFD for NUL,
+# a surrogate or a value past U+10FFFF, the Windows-1252 reading of a C1
+# control, else `code` itself.
+fn numeric_ref_code_point(code: u32) -> u32
+    if code == 0 or code > LAST_CODE_POINT or (code >= SURROGATE_FIRST and code <= SURROGATE_LAST)
+        return REPLACEMENT_CHAR
+    if code >= C1_FIRST and code <= C1_LAST
+        return C1_REPLACEMENTS[(code - C1_FIRST) as i64]
+    code
+
+pub fn state_numeric_character_reference_end(t: @&Machine) -> Option<Token>
+    t.char_ref_result(numeric_ref_code_point(t.char_ref_code), None)

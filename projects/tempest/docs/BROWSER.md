@@ -70,12 +70,12 @@ line. On the fixtures:
   implied `<tbody>`, no foster parenting.
 - **No adoption agency.** `<b>bold <i>both</b> italic</i>` leaves
   " italic" inside `<b>`; the spec moves it into a new `<i>`.
-- **Character references.** Named references are not decoded (`&amp;`,
-  `&lt;`, `&copy;`, `&nbsp;` come out verbatim: there is no entity table).
-  A numeric reference above 0x7F is one byte, not UTF-8. In an attribute,
-  `alt="&quot;q&quot;"` becomes `alt="quot;qquot;"` and leaks a text node
-  `&&` into the parent.
-- **Script data.** `var x = "<p>";` comes out as `var x = "";`.
+- **The tokenizer** follows the standard's state machine (character
+  references, escaped script data, DOCTYPE identifiers, CDATA) and passes
+  the vendored html5lib-tests tokenizer suites
+  (`projects/lexis/test/test_html5lib_tokenizer.ritz`) but for their
+  ProcessingInstruction cases. It still switches to RCDATA, RAWTEXT and
+  script data by tag name itself, not on the tree builder's word.
 - After `</script></body></html>` (example.com) the builder emits a stray
   `<head>`-close and a second `<body>`.
 
