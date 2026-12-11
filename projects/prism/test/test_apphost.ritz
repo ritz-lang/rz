@@ -1,0 +1,134 @@
+# test/test_apphost.ritz - the component-app host against a mock display:
+# what it sends, and in which order, as the app maps, resizes and closes.
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from_i64 }
+
+import apphost.run { Host, HostStep }
+import iris.core.theme { Space, Theme }
+import iris.ui.app { App, Effect, Preferred, Resize }
+import iris.ui.node { Node, button, column, text }
+import iris.ui.testui { BlockGlyphs }
+import term.display { DisplayEvent, SurfaceConfigure }
+import test.support.host_display { HostDisplay, Sent }
+
+enum Msg
+    Bump
+    Prompt                  # on_close's answer: ask the user
+    Discard                 # the user chose to leave
+
+# A counter. `dirty` makes closing ask first; `pinned` makes it fixed size.
+struct Hello
+    count: i64
+    dirty: bool
+    pinned: bool
+    asking: bool
+
+fn hello(dirty: bool, pinned: bool) -> Hello
+    Hello { count: 0, dirty: dirty, pinned: pinned, asking: false }
+
+impl App<Msg> for Hello
+    fn view(self: @Hello) -> Node<Msg>
+        column<Msg>().pad(Space.M)
+            text<Msg>(string_from_i64(self.count).as_view())
+            button("+", Msg.Bump)
+            text<Msg>(if self.asking then "Discard changes?" else "")
+
+    fn update(self: @&Hello, msg: Msg) -> Effect
+        match msg
+            Bump =>
+                self.count += 1
+                self.dirty = true
+                Effect.None
+            Prompt =>
+                self.asking = true
+                Effect.None
+            Discard => Effect.Close
+
+    fn resize(self: @Hello) -> Resize
+        if self.pinned then Resize.Fixed else Resize.Free
+
+    fn preferred(self: @Hello) -> Option<Preferred>
+        None
+
+    fn on_close(self: @Hello) -> Option<Msg>
+        if self.asking
+            Some(Msg.Discard)
+        else if self.dirty
+            Some(Msg.Prompt)
+        else
+            None
+
+fn mapped(app: Hello) -> Host<Hello, Msg, HostDisplay, BlockGlyphs>
+    let display: HostDisplay = HostDisplay.new(200, 120)
+    var host: Host<Hello, Msg, HostDisplay, BlockGlyphs> = Host.new(app, display, BlockGlyphs.new(), Theme.default())
+    let _ = host.start()
+    host
+
+[[test_helper]]
+fn is_exit(step: HostStep) -> bool
+    match step
+        HostStep.Exit => true
+        HostStep.Continue => false
+
+type Hosted = Host<Hello, Msg, HostDisplay, BlockGlyphs>
+
+[[test]]
+fn test_apphost_maps_with_the_hint_before_the_first_commit() -> i32
+    let host: Hosted = mapped(hello(false, false))
+    assert host.display().count() == 2, "a hint and a commit"
+    match host.display().hint_at(0)
+        Some(h) =>
+            assert not h.is_fixed(), "a free app sends a free hint"
+            assert h.min().width > 0 and h.preferred().width >= h.min().width, "sized from content"
+        None =>
+            assert false, "the hint is sent first"
+    assert host.display().is_commit(1), "then the first frame"
+    0
+
+[[test]]
+fn test_apphost_fixed_app_sends_min_equal_to_max() -> i32
+    let host: Hosted = mapped(hello(false, true))
+    match host.display().hint_at(0)
+        Some(h) =>
+            assert h.is_fixed(), "min == max"
+            assert h.max_width().unwrap_or(0) == h.min().width, "width pinned"
+            assert h.max_height().unwrap_or(0) == h.preferred().height, "height pinned to preferred"
+        None =>
+            assert false, "the hint is sent first"
+    0
+
+[[test]]
+fn test_apphost_close_acks_then_destroys_when_the_app_agrees() -> i32
+    var host: Hosted = mapped(hello(false, false))
+    assert is_exit(host.handle(DisplayEvent.Close)), "no on_close message: the host exits"
+    assert host.display().count() == 4, "hint, commit, ack, destroy"
+    assert host.display().is_ack_close(2), "the ack goes first"
+    assert host.display().is_destroy(3), "then the surface goes"
+    0
+
+[[test]]
+fn test_apphost_close_with_a_prompt_keeps_the_app_alive() -> i32
+    var host: Hosted = mapped(hello(true, false))
+    assert not is_exit(host.handle(DisplayEvent.Close)), "the app asked to stay"
+    assert host.display().is_ack_close(2), "the ack still went first"
+    assert host.app().asking, "on_close's message reached update"
+    assert host.display().is_commit(3), "the prompt is shown"
+    assert host.display().count() == 4, "and the surface was not destroyed"
+    0
+
+[[test]]
+fn test_apphost_effect_close_from_update_exits() -> i32
+    var host: Hosted = mapped(hello(true, false))
+    let _ = host.handle(DisplayEvent.Close)
+    assert is_exit(host.handle(DisplayEvent.Close)), "closing at the prompt discards: Effect.Close ends the app"
+    assert host.display().is_destroy(host.display().count() - 1), "and destroys the surface"
+    0
+
+[[test]]
+fn test_apphost_configure_resizes_and_acks() -> i32
+    var host: Hosted = mapped(hello(false, false))
+    let c: SurfaceConfigure = SurfaceConfigure { width: 320, height: 240, scale: 2, serial: 7 }
+    assert not is_exit(host.handle(DisplayEvent.Configure(c))), "a Configure is no reason to leave"
+    assert host.display().ack_configure_at(2).unwrap_or(0) == 7, "acked by serial"
+    assert host.display().is_commit(3), "redrawn at the new size"
+    0

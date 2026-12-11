@@ -52,9 +52,10 @@ apps.conf ─► launcher ─► prism-session ─► app process ─► prismd 
 ```
 
 1. **Registry entry.** An app is one line of `/etc/prism/apps.conf`:
-   `id | name | exec | accepts | role`, with role `toplevel`
-   ([`broker/registry.ritz`](../src/broker/registry.ritz) already parses it).
-   T3 adds a `launch` field beside the role: `pane` runs `exec` in a new
+   `id | name | exec | accepts | role | launch`, with role `toplevel`
+   ([`broker/registry.ritz`](../src/broker/registry.ritz) parses it; the
+   launcher ranks the same entries). `launch` may be left out (a `terminal`
+   role defaults to `pane`, every other role to `direct`): `pane` runs `exec` in a new
    terminal pane, `direct` spawns it as its own client (§8 D7).
 2. **Launch.** The launcher sends a `LaunchRequest` and nothing else; it
    has no spawn authority ([`wm/launcher.ritz`](../src/wm/launcher.ritz)).
@@ -244,7 +245,10 @@ agreed":
 5. The WM never kills an app on its own. An app waiting at a prompt has
    acked; it is not hung, however long the user leaves it.
 
-T3 (#5843) builds the runner's side; T2's close button sends the `Close`.
+T3 (#5843) builds the runner's side (`src/apphost/run.ritz`) and the WM's
+timer (`src/wm/closing.ritz`); T2's close button sends the `Close`. The ack
+is client op 15, `CloseAck u32 surface`; prismd forwards it to the WM
+connection as server op 16, `CloseAcked`.
 
 ## 6. Worked example: the calculator
 

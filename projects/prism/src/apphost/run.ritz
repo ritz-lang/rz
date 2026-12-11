@@ -1,0 +1,224 @@
+# apphost/run: the process loop of an Iris component app (docs/WM_COMPONENTS.md
+# §1, §5.1).
+#
+# `Host` owns an `App`, its `Ui` and one display surface, and turns what the
+# display sends into what the app sees: a Configure into a layout at that
+# size, a key into a message, a Close into the acknowledgement and then
+# `on_close`. App code sees none of the protocol. `Host.handle` is one event
+# and is what a test drives; `run` is the loop around it.
+#
+# Close (D4): the host answers `ack_close` at once, before the app's code
+# runs, so the ack proves only that the process is alive and reading. Then
+# `on_close` decides: None ends the app and gives the surface back; Some(msg)
+# is an ordinary message, typically one that shows a prompt, and the app
+# keeps running.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import ritzlib.time { duration_ms }
+
+import apphost.surface { Area, copy_into, draw, logical_size }
+import iris.core.raster { GlyphSource }
+import iris.core.theme { Theme }
+import iris.ui.app { App, Effect }
+import iris.ui.key { Key }
+import iris.ui.size { WindowSizes, window_sizes }
+import iris.ui.ui { Ui }
+import term.display {
+    Buffer, DisplayError, DisplayEvent, DisplayPort, KeyInput, SurfaceConfigure,
+}
+import types.hints { SizeHints }
+import types.rect { Rect, Size }
+import wm.iris_panel { iris_key }
+
+# Bytes of one premultiplied RGBA8888 pixel.
+const TIGHT_BYTES_PER_PIXEL: i64 = 4
+
+# How long a loop with nothing to do parks on the display.
+const IDLE_MS: i64 = 10
+
+# What the loop does after an event.
+pub enum HostStep
+    Continue
+    Exit                    # the app is done and its surface is destroyed
+
+# An app `A` with messages `M` on the surface of display `D`, drawn with
+# the glyphs `G`.
+pub struct Host<A, M, D, G>
+    app: A
+    display: D
+    ui: Ui<M, G>
+    theme: Theme
+    pixels: Vec<u8>             # the frame, tight rows of premultiplied RGBA
+    width: i64                  # physical pixels
+    height: i64
+    scale: u32
+    dirty: bool                 # a frame is waiting for a buffer
+
+impl<A: App<M>, M, D: DisplayPort, G: GlyphSource> Host<A, M, D, G>
+    # `app` on the surface `display` holds, laid out at its current size.
+    # Nothing is sent until `start`.
+    pub fn new(app: A, display: D, glyphs: G, theme: Theme) -> Host<A, M, D, G>
+        let size: Size = display.size()
+        let width: i64 = size.width as i64
+        let height: i64 = size.height as i64
+        var ui: Ui<M, G> = Ui.new(glyphs, theme, logical_size(width, height, 1), 1.0)
+        ui.show(app.view())
+        Host {
+            app: app,
+            display: display,
+            ui: ui,
+            theme: theme,
+            pixels: vec_zeroed<u8>(width * height * TIGHT_BYTES_PER_PIXEL),
+            width: width,
+            height: height,
+            scale: 1,
+            dirty: true
+        }
+
+    # The display, as the app's turns have left it.
+    pub fn display(self: @Host<A, M, D, G>) -> @D
+        @self.display
+
+    # The app, as its updates have left it.
+    pub fn app(self: @Host<A, M, D, G>) -> @A
+        @self.app
+
+    # Maps the app: sends its size hint, then the first frame. The surface
+    # appears at that commit, by which time the window manager has the hint.
+    pub fn start(self: @&Host<A, M, D, G>) -> HostStep
+        match self.ui.content_size()
+            Some(content) =>
+                let sizes: WindowSizes = window_sizes(
+                    self.app.resize(), self.app.preferred(), content, self.theme)
+                self.display.set_size_hint(hints_from(sizes))
+            None => pass
+        self.present()
+
+    # Applies one display event, then commits a frame if the app has one.
+    pub fn handle(self: @&Host<A, M, D, G>, event: DisplayEvent) -> HostStep
+        let step: HostStep = match event
+            DisplayEvent.Configure(c) =>
+                self.configure(c)
+                HostStep.Continue
+            DisplayEvent.Key(k) => self.key(k)
+            DisplayEvent.Close => self.close()
+            DisplayEvent.Focus(_) => HostStep.Continue
+            DisplayEvent.FrameCallback(_) => HostStep.Continue
+            DisplayEvent.BufferRelease(_) => HostStep.Continue
+        match step
+            HostStep.Exit => HostStep.Exit
+            HostStep.Continue => self.present()
+
+    # One turn: every event the display has, then a frame if one waits.
+    pub fn step(self: @&Host<A, M, D, G>) -> HostStep
+        loop
+            match self.display.poll()
+                Some(event) =>
+                    match self.handle(event)
+                        HostStep.Exit => return HostStep.Exit
+                        HostStep.Continue => pass
+                None => break
+        self.present()
+
+    # Parks until the display may have an event.
+    pub fn park(self: @&Host<A, M, D, G>)
+        self.display.wait(duration_ms(IDLE_MS))
+
+    # The surface took the size the compositor chose: lay out at it, then
+    # acknowledge it.
+    fn configure(self: @&Host<A, M, D, G>, c: SurfaceConfigure)
+        if c.width == 0 or c.height == 0 or c.scale == 0
+            return
+        self.width = c.width as i64
+        self.height = c.height as i64
+        self.scale = c.scale
+        self.pixels = vec_zeroed<u8>(self.width * self.height * TIGHT_BYTES_PER_PIXEL)
+        self.ui.resize(logical_size(self.width, self.height, c.scale), c.scale as f32)
+        self.ui.show(self.app.view())
+        self.dirty = true
+        self.display.ack_configure(c.serial)
+
+    # A key press: the message it makes, if any, goes to the app.
+    fn key(self: @&Host<A, M, D, G>, input: KeyInput) -> HostStep
+        if not input.pressed
+            return HostStep.Continue
+        let key: Key = match iris_key(input.code, input.mods)
+            Some(k) => k
+            None => return HostStep.Continue
+        match self.ui.key(key)
+            Some(msg) => self.send(msg)
+            None => HostStep.Continue
+
+    # The compositor asks the app to close: acknowledge, then ask the app.
+    fn close(self: @&Host<A, M, D, G>) -> HostStep
+        self.display.ack_close()
+        match self.app.on_close()
+            Some(msg) => self.send(msg)
+            None => self.finish()
+
+    # Gives the app `msg`, shows what its view is now, and ends the app if
+    # it asked to close.
+    fn send(self: @&Host<A, M, D, G>, msg: M) -> HostStep
+        let effect: Effect = self.app.update(msg)
+        if effect.closes()
+            return self.finish()
+        self.ui.show(self.app.view())
+        self.dirty = true
+        HostStep.Continue
+
+    fn finish(self: @&Host<A, M, D, G>) -> HostStep
+        self.display.destroy_surface()
+        HostStep.Exit
+
+    # Draws the frame into an idle buffer and commits it. It stays waiting
+    # while the display has no buffer; a display that is gone ends the app.
+    fn present(self: @&Host<A, M, D, G>) -> HostStep
+        if not self.dirty
+            return HostStep.Continue
+        let buffer: Buffer = match self.display.acquire()
+            Some(b) => b
+            None => return HostStep.Continue
+        let drawn: Vec<Area> = match draw(
+            @&self.ui, span_from_vec(@self.pixels), self.width, self.height, self.scale)
+            Some(areas) => areas
+            None => return HostStep.Continue
+        if not copy_into(span_from_vec(@self.pixels), self.width, self.height, @buffer)
+            return HostStep.Continue
+        var areas: Vec<Rect> = vec_new<Rect>()
+        for i in 0..drawn.len()
+            let a: Area = drawn.get(i)
+            areas.push(Rect.new(a.x as i32, a.y as i32, a.width as u32, a.height as u32))
+        match self.display.commit(buffer.id(), span_from_vec(@areas))
+            Ok(_) =>
+                self.dirty = false
+                HostStep.Continue
+            Err(e) =>
+                match e
+                    DisplayError.Busy | DisplayError.NoBuffer => HostStep.Continue
+                    DisplayError.NoDisplay | DisplayError.Closed => HostStep.Exit
+
+# The size hint the window manager is sent for `sizes`.
+fn hints_from(sizes: WindowSizes) -> SizeHints
+    let min: Size = Size.new(sizes.min_width as u32, sizes.min_height as u32)
+    let preferred: Size = Size.new(sizes.preferred_width as u32, sizes.preferred_height as u32)
+    let max_width: Option<u32> = if sizes.max_width == 0 then None else Some(sizes.max_width as u32)
+    let max_height: Option<u32> = if sizes.max_height == 0 then None else Some(sizes.max_height as u32)
+    match SizeHints.new(min, preferred, max_width, max_height)
+        Ok(h) => h
+        Err(_) => SizeHints.none()
+
+# Runs `app` on `display` until it closes: maps it, then handles events as
+# they arrive. The caller has already created the surface.
+pub fn run<A: App<M>, M, D: DisplayPort, G: GlyphSource>(
+    app: A, display: D, glyphs: G, theme: Theme
+)
+    var host: Host<A, M, D, G> = Host.new(app, display, glyphs, theme)
+    match host.start()
+        HostStep.Exit => return
+        HostStep.Continue => pass
+    loop
+        match host.step()
+            HostStep.Exit => break
+            HostStep.Continue => host.park()
