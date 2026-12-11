@@ -1028,6 +1028,16 @@ else
 fi
 }
 
+# --- part guest-image: the guest's build of an app importing the image's libraries undeclared
+part_guest_image() {
+python3 "$PWD/test/test_guest_image.py" "$BIN"
+case $? in
+    0) echo "ok: guest-image" ;;
+    77) echo "skip: guest-image (the image's host tools are not built)" ;;
+    *) echo "FAIL: guest-image"; fails=$((fails+1)) ;;
+esac
+}
+
 # --- part closure-ref: tools/closure_reference.py on a cold interface store
 part_closure_ref() {
 if python3 "$PWD/test/test_closure_reference.py"; then
@@ -1099,7 +1109,7 @@ fi
 
 # --- the runner -------------------------------------------------------------
 # Longest first, so the parts that bound the wall time start at once.
-ALL_PARTS=(parity real jobs new plan closure-ref test-runner run dispatch clean cli)
+ALL_PARTS=(parity real jobs new plan guest-image closure-ref test-runner run dispatch clean cli)
 
 usage() {
     echo "usage: bash test.sh [PART...]   parts: ${ALL_PARTS[*]}" >&2

@@ -8,8 +8,8 @@
 
 import ritzlib.fmt
 import ritzlib.fs {
-    FileTime, chmod, is_dir, is_file, mkdir, mkdir_all, path_join, read_file, remove_dir_all,
-    set_times, write_file
+    FileTime, chmod, is_dir, is_file, mkdir, mkdir_all, path_dirname, path_join, read_file,
+    remove_dir_all, set_times, write_file
 }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -189,6 +189,7 @@ fn test_harland_toolchain_is_the_running_images() -> i32
     assert tools.start_object.as_view().eq("/lib/ritz_start.o"), "the start object"
     assert tools.linker_script.as_view().eq("/lib/linker_pie.ld"), "the PIE script"
     assert tools.ritz_path.as_view().eq("/share"), "ritzlib under /share"
+    assert tools.system_workspace.as_view().eq("/src/rz"), "the image's libraries under /src/rz"
     0
 
 [[test]]
@@ -200,6 +201,7 @@ fn test_image_toolchain_finds_each_tool_below_the_root() -> i32
     assert tools.start_object.as_view().eq("/opt/img/lib/ritz_start.o"), "the start object"
     assert tools.linker_script.as_view().eq("/opt/img/lib/linker_pie.ld"), "the PIE script"
     assert tools.ritz_path.as_view().eq("/opt/img/share"), "ritzlib under share"
+    assert tools.system_workspace.as_view().eq("/opt/img/src/rz"), "the libraries under src/rz"
     let slashed: Toolchain = image_toolchain("/opt/img/")
     assert slashed.compiler.as_view().eq("/opt/img/bin/ritz1_bootstrap"), "one slash"
     0
@@ -572,6 +574,125 @@ fn test_plan_build_hands_the_compiler_each_dependency_and_compiles_its_modules()
     assert lines.len == 6, "main and greet.hello compiled and assembled, one link, the program"
     assert lines[0].as_view().eq(want_main.as_view()), "each namespace, then the package's own"
     assert lines[2].as_view().contains(greet_ll.as_view()), "a dependency's module, by its root"
+    0
+
+# `dir/<rel>` holding `text`, its directories made first.
+fn put(dir: StrView, rel: StrView, text: StrView)
+    let path: String = path_join(dir, rel)
+    mkdir_all(path_dirname(path.as_view()))
+    write_file(path.as_view(), text)
+
+# An image root under `root`: a stub ritzlib in share/, and in src/rz a
+# workspace whose members are http (its modules in lib/, needing squeeze and
+# ritzlib), squeeze, libnet (nested under harland/) and ritzlib's own sources.
+fn system_image(root: StrView) -> String
+    let img: String = path_join(root, "img")
+    let i: StrView = img.as_view()
+    put(i, "share/ritzlib/fmt.ritz", "# fmt\n")
+    put(i, "src/rz/rz.toml", "[workspace]\nmembers = [\"projects/**\"]\n")
+    put(i, "src/rz/projects/ritz/ritzlib/ritz.toml",
+        "[package]\nname = \"ritzlib\"\nsources = [\".\"]\n")
+    put(i, "src/rz/projects/ritz/ritzlib/fmt.ritz", "# the source tree's fmt\n")
+    var http: String = string_from("[package]\nname = \"http\"\nsources = [\"lib\"]\n")
+    http.push_str("[dependencies]\nritzlib = { path = \"../ritz/ritzlib\" }\n")
+    http.push_str("squeeze = { path = \"../squeeze\", sources = [\"lib\"] }\n")
+    put(i, "src/rz/projects/http/ritz.toml", http.as_view())
+    put(i, "src/rz/projects/http/lib/client.ritz", "import ritzlib.fmt\nimport squeeze.gzip\n")
+    put(i, "src/rz/projects/squeeze/ritz.toml",
+        "[package]\nname = \"squeeze\"\nsources = [\"lib\"]\n")
+    put(i, "src/rz/projects/squeeze/lib/gzip.ritz", "# gzip\n")
+    put(i, "src/rz/projects/harland/libnet/ritz.toml", "[package]\nname = \"libnet\"\n")
+    put(i, "src/rz/projects/harland/libnet/src/resolve_client.ritz", "# resolve\n")
+    img
+
+# `root/weather`: a Harland bin whose main imports `imports` and whose
+# manifest ends with `deps`, a [dependencies] table or "".
+fn weather_app(root: StrView, imports: StrView, deps: StrView) -> String
+    let dir: String = path_join(root, "weather")
+    var toml: String = string_from("[package]\nname = \"weather\"\nsources = [\"src\"]\n")
+    toml.push_str("[[bin]]\nname = \"weather\"\nentry = \"main::main\"\n")
+    toml.push_str("target_os = \"harland\"\n")
+    toml.push_str(deps)
+    put(dir.as_view(), "ritz.toml", toml.as_view())
+    put(dir.as_view(), "src/main.ritz", imports)
+    dir
+
+# True when one of `lines` holds `want`.
+fn any_holds(lines: @Vec<String>, want: StrView) -> bool
+    for i in 0..lines.len
+        if lines[i].as_view().contains(want)
+            return true
+    false
+
+# `--dep <name>=<dir>`.
+fn dep_flag(name: StrView, dir: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "--dep {name}={dir}")
+    out
+
+[[test]]
+fn test_plan_build_takes_an_undeclared_namespace_from_the_system_workspace() -> i32
+    let root: String = fresh_root("syslibs")
+    let img: String = system_image(root.as_view())
+    let ws: String = path_join(img.as_view(), "src/rz/projects")
+    let dir: String = weather_app(root.as_view(),
+        "import ritzlib.fmt\nimport http.client\nimport libnet.resolve_client\n", "")
+    let tools: Toolchain = image_toolchain(img.as_view())
+    let lines: Vec<String> = planned(dir.as_view(), @tools)
+    remove_dir_all(root.as_view())
+
+    let w: StrView = ws.as_view()
+    let http: String = dep_flag("http", path_join(w, "http/lib").as_view())
+    let squeeze: String = dep_flag("squeeze", path_join(w, "squeeze/lib").as_view())
+    let libnet: String = dep_flag("libnet", path_join(w, "harland/libnet/src").as_view())
+    assert lines.len > 0, "the package plans"
+    assert lines[0].as_view().contains(http.as_view()), "http, found by name, at its sources"
+    assert lines[0].as_view().contains(squeeze.as_view()), "with what http depends on"
+    assert lines[0].as_view().contains(libnet.as_view()), "a member below projects/harland"
+    assert not lines[0].as_view().contains("--dep ritzlib="), "ritzlib stays the toolchain's"
+    let client: String = path_join(w, "http/lib/client.ritz")
+    let gzip: String = path_join(w, "squeeze/lib/gzip.ritz")
+    let resolve: String = path_join(w, "harland/libnet/src/resolve_client.ritz")
+    assert any_holds(@lines, client.as_view()), "http's module is compiled"
+    assert any_holds(@lines, gzip.as_view()), "and the one it imports from squeeze"
+    assert any_holds(@lines, resolve.as_view()), "and libnet's"
+    let tree_fmt: String = path_join(w, "ritz/ritzlib/fmt.ritz")
+    assert not any_holds(@lines, tree_fmt.as_view()), "ritzlib from share, not the tree"
+    0
+
+[[test]]
+fn test_plan_build_prefers_a_declared_dependency_to_the_system_package() -> i32
+    let root: String = fresh_root("syslibs_declared")
+    let img: String = system_image(root.as_view())
+    put(root.as_view(), "mylibnet/ritz.toml", "[package]\nname = \"libnet\"\n")
+    put(root.as_view(), "mylibnet/src/resolve_client.ritz", "# mine\n")
+    let dir: String = weather_app(root.as_view(), "import libnet.resolve_client\n",
+                                  "[dependencies]\nlibnet = { path = \"../mylibnet\" }\n")
+    let tools: Toolchain = image_toolchain(img.as_view())
+    let lines: Vec<String> = planned(dir.as_view(), @tools)
+    let mine: String = path_join(root.as_view(), "mylibnet/src/resolve_client.ritz")
+    let system: String = path_join(img.as_view(), "src/rz/projects/harland/libnet")
+    remove_dir_all(root.as_view())
+
+    assert any_holds(@lines, mine.as_view()), "the declared libnet is compiled"
+    assert not any_holds(@lines, system.as_view()), "the system's is not even searched"
+    0
+
+[[test]]
+fn test_plan_build_names_a_namespace_no_package_has() -> i32
+    let root: String = fresh_root("syslibs_unknown")
+    let img: String = system_image(root.as_view())
+    let dir: String = weather_app(root.as_view(), "import forecast.daily { Day }\n", "")
+    let tools: Toolchain = image_toolchain(img.as_view())
+    let lines: Vec<String> = planned(dir.as_view(), @tools)
+    let ws: String = path_join(img.as_view(), "src/rz")
+    remove_dir_all(root.as_view())
+
+    var want: String = string_new()
+    format_into(@&want, "import forecast.daily: no [dependencies] entry or package of ")
+    format_into(@&want, "{ws.as_view()} is named forecast")
+    assert lines.len == 1, "the plan is refused"
+    assert lines[0].eq(want.as_view()), "naming the import and the namespace"
     0
 
 # Progress that prints its lines without stamps.

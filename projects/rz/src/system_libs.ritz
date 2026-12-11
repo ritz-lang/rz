@@ -1,0 +1,140 @@
+# system_libs.ritz - the libraries an image carries as source: the packages
+# of its system workspace, found by name.
+#
+# The Harland dev box ships the monorepo at /src/rz. A package built there
+# may import `http.x` or `libnet.y` without a [dependencies] entry: a
+# namespace the package does not declare is looked up among that
+# workspace's members (its rz.toml's, as `rz list` sweeps them) by
+# [package].name, and the package found joins the build's namespaces with
+# its own [dependencies], transitively. A declared namespace is never looked
+# up, and ritzlib is the toolchain's, so it is never taken from the
+# workspace.
+
+import ritzlib.fmt
+import ritzlib.fs { path_basename, path_join }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.path { path_absolute }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import src.deps { Dependencies, Dependency, DepsError, package_namespace, transitive_dependencies }
+import src.workspace { discover_projects_at }
+
+const TOOLCHAIN_LIBRARY: StrView = "ritzlib"
+
+# Why an import's namespace did not resolve.
+pub enum LibraryError
+    Unknown(String, String)     # the import, and the workspace with no package for it
+    Dependencies(DepsError)     # the package found has [dependencies] that do not resolve
+
+impl LibraryError
+    # The failure as one line the caller prints.
+    pub fn message(self: @LibraryError) -> String
+        match self
+            Unknown(module, workspace) =>
+                let ns: StrView = namespace_of(module.as_view())
+                var out: String = string_new()
+                format_into(@&out, "import {module.as_view()}: no [dependencies] entry or ")
+                format_into(@&out, "package of {workspace.as_view()} is named {ns}")
+                out
+            Dependencies(e) => e.message()
+
+# The packages of one workspace, by name. Its members are swept on the
+# first lookup, so a build that declares everything never walks it.
+pub struct SystemLibraries
+    root: String
+    swept: bool
+    members: Vec<String>    # each member's absolute directory, in `rz list` order
+
+impl SystemLibraries
+    # The libraries of the workspace whose root is `root`. A root with no
+    # workspace has none.
+    pub fn at(root: StrView) -> SystemLibraries
+        SystemLibraries { root: string_from(root), swept: false, members: vec_new<String>() }
+
+    # The member package named `name`, as an import namespace. A package's
+    # directory is named after it nearly always, so those members are read
+    # first and the rest only when none of them is the one.
+    pub fn find(self: @&SystemLibraries, name: StrView) -> Option<Dependency>
+        self.sweep()
+        for i in 0..self.members.len
+            let dir: StrView = self.members[i].as_view()
+            if path_basename(dir).eq(name)
+                match named(dir, name)
+                    Some(found) => return Some(found)
+                    None => pass
+        for i in 0..self.members.len
+            let dir: StrView = self.members[i].as_view()
+            if not path_basename(dir).eq(name)
+                match named(dir, name)
+                    Some(found) => return Some(found)
+                    None => pass
+        None
+
+    # Add to `namespaces` the package each import of `missing` needs and
+    # `namespaces` lacks, with the packages it depends on. True when one was
+    # added: the imports resolve differently now, so the caller looks again.
+    # An import of the importing package's own (`src.x`, `lib.x`), of
+    # ritzlib, or of a namespace `namespaces` has is not looked up: compiling
+    # it reports what is wrong.
+    pub fn adopt(self: @&SystemLibraries, missing: @Vec<String>,
+                 namespaces: @&Dependencies) -> Result<bool, LibraryError>
+        var added: bool = false
+        for i in 0..missing.len
+            let module: StrView = missing[i].as_view()
+            let ns: StrView = namespace_of(module)
+            if ns.len == module.len or is_local(ns) or namespaces.find(ns).is_some()
+                continue
+            let package: Dependency = match self.find(ns)
+                Some(found) => found
+                None =>
+                    let workspace: String = string_from(self.root.as_view())
+                    return Err(LibraryError.Unknown(string_from(module), workspace))
+            add_package(namespaces, package)?
+            added = true
+        Ok(added)
+
+    fn sweep(self: @&SystemLibraries)
+        if self.swept
+            return
+        self.swept = true
+        let ids: Vec<String> = match discover_projects_at(self.root.as_view())
+            Ok(found) => found
+            Err(_) => return
+        let projects: String = path_join(self.root.as_view(), "projects")
+        for i in 0..ids.len
+            let dir: String = path_join(projects.as_view(), ids[i].as_view())
+            match path_absolute(dir.as_view())
+                Ok(clean) => self.members.push(clean)
+                Err(_) => self.members.push(dir)
+
+# The package at `dir` as a namespace, when its manifest names it `name`.
+fn named(dir: StrView, name: StrView) -> Option<Dependency>
+    let package: Dependency = match package_namespace(dir)
+        Ok(found) => found?
+        Err(_) => return None
+    if package.name.eq(name) then Some(package) else None
+
+# `package`, then each package it depends on, directly or not, that
+# `namespaces` has no entry for yet. Not ritzlib: the toolchain has it.
+fn add_package(namespaces: @&Dependencies, package: Dependency) -> Result<(), LibraryError>
+    let needs: Dependencies = match transitive_dependencies(package.path.as_view())
+        Ok(found) => found
+        Err(e) => return Err(LibraryError.Dependencies(e))
+    namespaces.deps.push(package)
+    for i in 0..needs.deps.len
+        let dep: @Dependency = @needs.deps[i]
+        if dep.name.eq(TOOLCHAIN_LIBRARY) or namespaces.find(dep.name.as_view()).is_some()
+            continue
+        namespaces.deps.push(dep.copy())
+    Ok(())
+
+# The namespaces an import resolves without a package: the importing
+# package's own directories and the toolchain's library.
+fn is_local(ns: StrView) -> bool
+    ns.eq("src") or ns.eq("lib") or ns.eq(TOOLCHAIN_LIBRARY)
+
+# `a` of `a.b.c`; all of a name with no dot.
+fn namespace_of(module: StrView) -> StrView
+    module.take(module.find_byte('.'))

@@ -13,7 +13,10 @@
 # per source root of each of the package's import namespaces (src.deps), and
 # an `-I` search path of the ritz path (/share, for `ritzlib.x`), then the
 # parent of each namespace named after its directory, where ritz1's
-# `<root>/<pkg>/{lib,src}` probe finds the workspace's other packages.
+# `<root>/<pkg>/{lib,src}` probe finds the workspace's other packages. An
+# import no namespace resolves names a library of the image's system
+# workspace (/src/rz, src.system_libs): the package of that name joins the
+# namespaces, and the plan is made again until every import resolves.
 #
 # The plan is data (plan_build), so a host test pins every argv. Each step
 # names the file it writes, the files it reads and the steps that make them:
@@ -49,6 +52,7 @@ import src.archive { ArchiveError, write_archive }
 import src.guest_progress { Progress }
 import src.deps { Dependencies, DepsError, import_namespaces }
 import src.imports { ImportGraph, ImportSearch }
+import src.system_libs { LibraryError, SystemLibraries }
 
 const GUEST_TRIPLE: StrView = "x86_64-unknown-none"
 # The system every program the guest builds runs on.
@@ -63,9 +67,10 @@ pub struct Toolchain
     start_object: String    # the runtime's _start, linked first
     linker_script: String
     ritz_path: String       # the directory that holds ritzlib/
+    system_workspace: String    # the workspace whose packages a build imports undeclared
 
-# The toolchain of an image whose root is `root`: its /bin, /lib and /share
-# below `root`. "/" is the running image's own.
+# The toolchain of an image whose root is `root`: its /bin, /lib, /share and
+# /src/rz below `root`. "/" is the running image's own.
 pub fn image_toolchain(root: StrView) -> Toolchain
     Toolchain {
         compiler: path_join(root, "bin/ritz1_bootstrap"),
@@ -74,6 +79,7 @@ pub fn image_toolchain(root: StrView) -> Toolchain
         start_object: path_join(root, "lib/ritz_start.o"),
         linker_script: path_join(root, "lib/linker_pie.ld"),
         ritz_path: path_join(root, "share"),
+        system_workspace: path_join(root, "src/rz"),
     }
 
 # The dev-box image's toolchain, the one the guest builds with.
@@ -127,6 +133,7 @@ pub enum PlanError
     NoSuchBin(StrView)      # the name --bin gave, which no [[bin]] has
     NotForHarland(StrView, StrView)  # the [[bin]] --bin named, and its system
     Dependencies(DepsError) # the [dependencies] do not resolve
+    Unresolved(LibraryError)    # an import no namespace or system library has
 
 impl PlanError
     # The failure as one line the caller prints.
@@ -146,6 +153,8 @@ impl PlanError
                 format_into(@&out, "[[bin]] {name} is for {os_name}, not {GUEST_OS}")
             Dependencies(e) =>
                 out.push_str("[dependencies]: ")
+                out.push_str(e.message().as_view())
+            Unresolved(e) =>
                 out.push_str(e.message().as_view())
                 pass
         out
@@ -176,38 +185,68 @@ impl RunError
                 format_into(@&out, "cannot write {path}: {error.message().as_view()}")
         out
 
+# Which targets a plan builds.
+enum Targets
+    Every
+    OneBin(i64)             # the [[bin]] `--bin` named, by index
+
 # The steps that build the package `manifest` describes (loaded from its
 # directory) with `tools`.
 pub fn plan_build(manifest: @Manifest, tools: @Toolchain) -> Result<Plan, PlanError>
     let pkg: @Package = manifest.package()
-    let bins: Span<Bin> = pkg.bins()
-    let libs: Span<Lib> = pkg.libs()
-    if bins.len == 0 and libs.len == 0
+    if pkg.bins().len == 0 and pkg.libs().len == 0
         return Err(PlanError.NoTargets)
-    var plan: Plan = empty_plan(pkg)
-    var graph: ImportGraph = import_graph(manifest, tools)?
-    for i in 0..bins.len
-        plan_bin(@&plan, @&graph, span_at<Bin>(@bins, i), pkg.dir(), tools)?
-    if plan.programs.len == 0 and libs.len == 0
-        return Err(PlanError.NoneForHarland)
-    for i in 0..libs.len
-        plan_lib(@&plan, @&graph, span_at<Lib>(@libs, i), pkg.dir(), tools)
-    Ok(plan)
+    plan_resolved(manifest, tools, Targets.Every)
 
 # The steps that build only the [[bin]] named `name` of the package
 # `manifest` describes, with `tools`: `rz build --bin NAME`.
 pub fn plan_one_bin(manifest: @Manifest, tools: @Toolchain,
                     name: StrView) -> Result<Plan, PlanError>
-    let pkg: @Package = manifest.package()
-    let bins: Span<Bin> = pkg.bins()
-    let bin: @Bin = match bin_named(bins, name)
-        Some(i) => span_at<Bin>(@bins, i)
+    let bins: Span<Bin> = manifest.package().bins()
+    let index: i64 = match bin_named(bins, name)
+        Some(i) => i
         None => return Err(PlanError.NoSuchBin(name))
+    let bin: @Bin = span_at<Bin>(@bins, index)
     if not bin.target_os().eq(GUEST_OS)
         return Err(PlanError.NotForHarland(bin.name(), bin.target_os()))
+    plan_resolved(manifest, tools, Targets.OneBin(index))
+
+# The plan of `targets` once every import it reaches resolves: each import
+# no namespace has adds the system library of its name, and the targets are
+# planned again with it.
+fn plan_resolved(manifest: @Manifest, tools: @Toolchain,
+                 targets: Targets) -> Result<Plan, PlanError>
+    let pkg_dir: StrView = manifest.package().dir()
+    var namespaces: Dependencies = match import_namespaces(manifest.document(), pkg_dir)
+        Ok(found) => found
+        Err(e) => return Err(PlanError.Dependencies(e))
+    var system: SystemLibraries = SystemLibraries.at(tools.system_workspace.as_view())
+    loop
+        let search: ImportSearch = ImportSearch.for_package(@namespaces, tools.ritz_path.as_view())
+        var graph: ImportGraph = ImportGraph.with_search(search)
+        let plan: Plan = plan_targets(manifest.package(), @&graph, tools, targets)?
+        match system.adopt(@graph.missing, @&namespaces)
+            Ok(added) =>
+                if not added
+                    return Ok(plan)
+            Err(e) => return Err(PlanError.Unresolved(e))
+
+# The steps that build `targets` of `pkg`, resolving imports with `graph`.
+fn plan_targets(pkg: @Package, graph: @&ImportGraph, tools: @Toolchain,
+                targets: Targets) -> Result<Plan, PlanError>
+    let bins: Span<Bin> = pkg.bins()
     var plan: Plan = empty_plan(pkg)
-    var graph: ImportGraph = import_graph(manifest, tools)?
-    plan_bin(@&plan, @&graph, bin, pkg.dir(), tools)?
+    match targets
+        Every =>
+            for i in 0..bins.len
+                plan_bin(@&plan, graph, span_at<Bin>(@bins, i), pkg.dir(), tools)?
+            let libs: Span<Lib> = pkg.libs()
+            if plan.programs.len == 0 and libs.len == 0
+                return Err(PlanError.NoneForHarland)
+            for i in 0..libs.len
+                plan_lib(@&plan, graph, span_at<Lib>(@libs, i), pkg.dir(), tools)
+        OneBin(index) =>
+            plan_bin(@&plan, graph, span_at<Bin>(@bins, index), pkg.dir(), tools)?
     Ok(plan)
 
 # The index of the [[bin]] named `name`, if there is one.
@@ -228,16 +267,6 @@ fn empty_plan(pkg: @Package) -> Plan
         modules: vec_new<ModuleSteps>(),
         skipped: vec_new<SkippedBin>(),
     }
-
-# The import graph of `manifest`'s package: ritzlib at the toolchain's
-# path, and each of its [dependencies].
-fn import_graph(manifest: @Manifest, tools: @Toolchain) -> Result<ImportGraph, PlanError>
-    let pkg_dir: StrView = manifest.package().dir()
-    let namespaces: Dependencies = match import_namespaces(manifest.document(), pkg_dir)
-        Ok(found) => found
-        Err(e) => return Err(PlanError.Dependencies(e))
-    let search: ImportSearch = ImportSearch.for_package(@namespaces, tools.ritz_path.as_view())
-    Ok(ImportGraph.with_search(search))
 
 # Compile and assemble each module of one [[bin]]'s import closure, then
 # link the objects. A module another target already planned is not planned
