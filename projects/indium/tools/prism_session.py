@@ -360,6 +360,17 @@ DOOM_WALK_TOLERANCE = 0.10
 DOOM_REPORT = re.compile(
     r"doom: played (\d+) ms, (\d+) tics, dropped (\d+), walked (\d+) tics, moved (-?\d+) (-?\d+)")
 DOOM_FPS = re.compile(r"doom: showed (\d+) frames, (\d+) fps")
+# The status bar: a game frame must show STBAR from the wad DOOM boots with
+# along the bottom 32 of its 320 by 200 rows, scaled and centred as
+# doom/lib/screen.ritz fits the view. The probes are the AMMO and HEALTH
+# labels, which no number, face, key or arms panel covers; most must match.
+DOOM_WAD = ROOT / "projects" / "doom" / "test" / "fixtures" / "e1m1.wad"
+DOOM_VIEW_W = 320
+DOOM_VIEW_H = 200
+DOOM_BAR_TOP = 168
+DOOM_BAR_PROBES = [(x, y) for x in range(2, 102, 4) for y in range(26, 32)]
+DOOM_BAR_MATCH = 0.9
+DOOM_BAR_TOLERANCE = 4
 # How long to wait after Enter before the first Ctrl-C, so the command is
 # running on its pty rather than still queued for the shell.
 CTRL_C_DELAY_S = 0.7
@@ -761,6 +772,53 @@ def luma(rgb: bytes, width: int, x: int, y: int) -> int:
 def pixel(rgb: bytes, width: int, x: int, y: int) -> tuple[int, int, int]:
     i = (y * width + x) * 3
     return rgb[i], rgb[i + 1], rgb[i + 2]
+
+
+def wad_lumps(path: Path) -> dict[str, bytes]:
+    """Each lump of the wad at `path` by name, the last of a name winning."""
+    data = Path(path).read_bytes()
+    count, diroff = struct.unpack_from("<ii", data, 4)
+    lumps = {}
+    for i in range(count):
+        pos, size = struct.unpack_from("<ii", data, diroff + 16 * i)
+        name = data[diroff + 16 * i + 8:diroff + 16 * i + 16].split(b"\0")[0].decode("latin1")
+        lumps[name] = data[pos:pos + size]
+    return lumps
+
+
+def patch_texels(blob: bytes) -> dict[tuple[int, int], int]:
+    """A column-format patch's opaque texels: (x, y) to palette index."""
+    width = struct.unpack_from("<h", blob, 0)[0]
+    texels = {}
+    for col in range(width):
+        at = struct.unpack_from("<i", blob, 8 + 4 * col)[0]
+        while blob[at] != 255:
+            top, length = blob[at], blob[at + 1]
+            for k in range(length):
+                texels[(col, top + k)] = blob[at + 3 + k]
+            at += length + 4
+    return texels
+
+
+def doom_bar_shown(width: int, height: int, rgb: bytes) -> bool:
+    """True when the screen shows DOOM's view over STBAR: most of
+    DOOM_BAR_PROBES match the wad's picture through its palette."""
+    scale = min(width // DOOM_VIEW_W, height // DOOM_VIEW_H)
+    if scale < 1:
+        return False
+    left = (width - DOOM_VIEW_W * scale) // 2
+    top = (height - DOOM_VIEW_H * scale) // 2
+    lumps = wad_lumps(DOOM_WAD)
+    texels = patch_texels(lumps["STBAR"])
+    palette = lumps["PLAYPAL"]
+    matched = 0
+    for x, y in DOOM_BAR_PROBES:
+        want = palette[texels[(x, y)] * 3:texels[(x, y)] * 3 + 3]
+        got = pixel(rgb, width, left + x * scale + scale // 2,
+                    top + (DOOM_BAR_TOP + y) * scale + scale // 2)
+        if all(abs(g - w) <= DOOM_BAR_TOLERANCE for g, w in zip(got, want)):
+            matched += 1
+    return matched >= DOOM_BAR_MATCH * len(DOOM_BAR_PROBES)
 
 
 def pane_rect(layout: str, index: int, width: int, height: int) -> tuple[int, int, int, int]:
@@ -2099,6 +2157,7 @@ def watch(args: argparse.Namespace) -> int:
     phase_at = 0.0
     doom_sigs: set[int] = set()
     walk_held_s = DOOM_WALK_S
+    doom_bar_seen = False
     # The chord phases: the desktops Alt+2..Alt+9 still to step through.
     chord_desktops: list[int] = []
     # The vkcube scenario's recorded cube, and the turn it must still show.
@@ -2904,9 +2963,16 @@ def watch(args: argparse.Namespace) -> int:
                 if sig not in doom_sigs:
                     doom_sigs.add(sig)
                     save(shots, f"doom-frame-{len(doom_sigs) - 1}", shot, text)
+                    if not doom_bar_seen and doom_bar_shown(width, height, rgb):
+                        doom_bar_seen = True
+                        print("DOOM BAR STBAR under the view")
                 # The menu's own picture does not count: only a game frame
                 # that keys turned is evidence the keys arrived.
                 if len(doom_sigs) - 1 >= DOOM_FRAMES:
+                    if not doom_bar_seen:
+                        why = (f"no DOOM game frame of {len(doom_sigs) - 1} showed "
+                               "the status bar under the view")
+                        break
                     print(f"DOOM FRAMES {len(doom_sigs) - 1} distinct after NEW GAME")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CTRL_C))
                     phase_at = time.monotonic()

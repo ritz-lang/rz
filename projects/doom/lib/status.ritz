@@ -1,0 +1,298 @@
+# status: vanilla DOOM's status bar under the view, drawn from the wad's
+# own pictures at st_stuff.c's places, and the face that looks around,
+# winces, grins and dies with the player.
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.int_ops { int_clamp }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+
+import lib.patch { Canvas, Patch }
+import lib.rng { rng_at }
+import lib.sim { MAX_BULLETS, MAX_CELLS, MAX_ROCKETS, MAX_SHELLS, World }
+import lib.vitals { Bearing, Vitals }
+
+# The screen the bar was drawn for, and the bar's rows at its bottom.
+pub const STATUS_H: i64 = 32
+const SCREEN_W: i64 = 320
+const SCREEN_H: i64 = 200
+const ST_Y: i64 = 168               # the bar's top row on that screen
+
+# st_stuff.c's places, in screen coordinates. A number's x is its right edge.
+const AMMO_X: i64 = 44
+const NUMBERS_Y: i64 = 171
+const HEALTH_X: i64 = 90
+const ARMOR_X: i64 = 221
+const ARMS_BG_X: i64 = 104
+const ARMS_X: i64 = 111
+const ARMS_Y: i64 = 172
+const ARMS_DX: i64 = 12
+const ARMS_DY: i64 = 10
+const ARMS_SLOTS: i64 = 6           # weapons 2 to 7
+const ARMS_PER_ROW: i64 = 3
+const FIRST_ARM: i64 = 2            # the digit of arms slot 0
+const PISTOL_SLOT: i64 = 0
+const SHOTGUN_SLOT: i64 = 1
+const KEYS: i64 = 3
+const AMMO_KINDS: i64 = 4
+const DECIMAL: i64 = 10
+const FACE_X: i64 = 143
+const KEY_X: i64 = 239
+const KEY_Y: [3]i64 = [171, 181, 191]               # blue, yellow, red
+const SMALL_AMMO_X: i64 = 288
+const SMALL_MAX_X: i64 = 314
+const SMALL_AMMO_Y: [4]i64 = [173, 179, 191, 185]   # bullets, shells, cells, rockets
+const BIG_DIGITS: i64 = 3
+
+# The face: five rows of eight by pain, then god mode and dead.
+const FACE_STRIDE: i64 = 8
+const PAIN_ROWS: i64 = 5
+const STRAIGHT_FACES: i64 = 3
+const TURN_RIGHT: i64 = 3
+const TURN_LEFT: i64 = 4
+const OUCH: i64 = 5
+const EVIL_GRIN: i64 = 6
+const RAMPAGE: i64 = 7
+const DEAD_FACE: i64 = 41
+const STRAIGHT_TICS: i64 = 17       # TICRATE / 2
+const TURN_TICS: i64 = 35
+const EVIL_GRIN_TICS: i64 = 70
+const RAMPAGE_DELAY: i64 = 70       # tics of held fire before the rampage face
+const MUCH_PAIN: i64 = 20           # more health than this lost in a tic is "ouch"
+const FULL_HEALTH: i64 = 100
+const RNG_MASK: i64 = 255
+
+# What put a face up: one replaces it only from a higher priority.
+const BY_DEATH: i64 = 9
+const BY_NEW_WEAPON: i64 = 8
+const BY_BIG_HIT: i64 = 7           # and any monster's hit
+const BY_OWN_HIT: i64 = 6
+const BY_HELD_FIRE: i64 = 5
+const BY_LOOKING: i64 = 0
+const ABOVE_ALL: i64 = 10
+
+# Each picture the bar draws, by slot. Slots run in this table's order.
+const SLOT_BAR: i64 = 0
+const SLOT_ARMS: i64 = 1
+const SLOT_PERCENT: i64 = 2
+const SLOT_BIG: i64 = 3             # ten digits
+const SLOT_YELLOW: i64 = 13         # ten small digits: ammo, an owned weapon
+const SLOT_GREY: i64 = 23           # ten small digits: a weapon not owned
+const SLOT_KEYS: i64 = 33           # blue, yellow, red
+const SLOT_FACES: i64 = 36          # vanilla's face order
+const SLOTS: i64 = 78
+const NAMES: [78]StrView = [
+    "STBAR", "STARMS", "STTPRCNT",
+    "STTNUM0", "STTNUM1", "STTNUM2", "STTNUM3", "STTNUM4",
+    "STTNUM5", "STTNUM6", "STTNUM7", "STTNUM8", "STTNUM9",
+    "STYSNUM0", "STYSNUM1", "STYSNUM2", "STYSNUM3", "STYSNUM4",
+    "STYSNUM5", "STYSNUM6", "STYSNUM7", "STYSNUM8", "STYSNUM9",
+    "STGNUM0", "STGNUM1", "STGNUM2", "STGNUM3", "STGNUM4",
+    "STGNUM5", "STGNUM6", "STGNUM7", "STGNUM8", "STGNUM9",
+    "STKEYS0", "STKEYS1", "STKEYS2",
+    "STFST00", "STFST01", "STFST02", "STFTR00", "STFTL00", "STFOUCH0", "STFEVL0", "STFKILL0",
+    "STFST10", "STFST11", "STFST12", "STFTR10", "STFTL10", "STFOUCH1", "STFEVL1", "STFKILL1",
+    "STFST20", "STFST21", "STFST22", "STFTR20", "STFTL20", "STFOUCH2", "STFEVL2", "STFKILL2",
+    "STFST30", "STFST31", "STFST32", "STFTR30", "STFTL30", "STFOUCH3", "STFEVL3", "STFKILL3",
+    "STFST40", "STFST41", "STFST42", "STFTR40", "STFTL40", "STFOUCH4", "STFEVL4", "STFKILL4",
+    "STFGOD0", "STFDEAD0",
+]
+
+# The rows above the status bar on a `width` by `height` frame: the bar
+# takes the bottom 32 of any frame that holds vanilla's 320 by 200 screen,
+# and a smaller frame is all view.
+pub fn view_height(width: i64, height: i64) -> i64
+    if width < SCREEN_W or height < SCREEN_H
+        return height
+    height - STATUS_H
+
+# Which of the face's five pain rows `health` shows: ST_calcPainOffset.
+pub fn pain_bucket(health: i64) -> i64
+    (FULL_HEALTH - int_clamp<i64>(health, 0, FULL_HEALTH)) * PAIN_ROWS / (FULL_HEALTH + 1)
+
+# Where each of the bar's pictures is among a world's `hud` patches.
+pub struct StatusArt
+    slots: Vec<Option<i64>>
+
+impl StatusArt
+    # The bar's pictures in `world`; a picture the wad lacks is not drawn.
+    # None when there is no memory for the table.
+    pub fn new(world: @World) -> Option<StatusArt>
+        var slots: Vec<Option<i64>> = vec_with_cap<Option<i64>>(SLOTS)
+        for name in NAMES
+            if not slots.push(world.hud_patch(name))
+                return None
+        Some(StatusArt { slots: slots })
+
+# The face's state between tics: ST_updateFaceWidget's statics.
+pub struct Face
+    index: i64                  # vanilla's face number, 0 to 41
+    count: i64                  # tics the face is held
+    priority: i64               # what put it there; only a higher one replaces it
+    fire_tics: Option<i64>      # held fire's countdown to the rampage face
+    last_health: i64            # the health the last tic saw
+    had_shotgun: bool           # the weapons the last grin saw
+    rng_i: i64                  # M_Random's index
+
+impl Face
+    # A face that has seen no tic: the first one picks where it looks.
+    pub fn new() -> Face
+        Face {
+            index: 0,
+            count: 0,
+            priority: 0,
+            fire_tics: None,
+            last_health: FULL_HEALTH,
+            had_shotgun: false,
+            rng_i: 0,
+        }
+
+    # Vanilla's face number to draw, 0 to 41.
+    pub fn index(self: @Face) -> i64
+        self.index
+
+    # One 35 Hz step from the player's `v`. Being dead outranks a new
+    # weapon, which outranks a hit, then held fire, then looking around.
+    pub fn tic(self: @&Face, v: @Vitals)
+        self.rng_i = (self.rng_i + 1) & RNG_MASK
+        let roll: i64 = rng_at(self.rng_i)
+        let row: i64 = pain_bucket(v.health) * FACE_STRIDE
+        # Vanilla tests health gained, not lost, so its ouch face never
+        # shows; this is the test it meant.
+        let much_pain: bool = self.last_health - v.health > MUCH_PAIN
+        if self.priority < ABOVE_ALL and v.health <= 0
+            self.show(BY_DEATH, DEAD_FACE, 1)
+        if self.priority < BY_DEATH and v.bonus_count > 0 and v.shotgun != self.had_shotgun
+            self.had_shotgun = v.shotgun
+            self.show(BY_NEW_WEAPON, row + EVIL_GRIN, EVIL_GRIN_TICS)
+        if self.priority < BY_NEW_WEAPON and v.damage_count > 0
+            match v.attacker
+                Some(bearing) =>
+                    if much_pain
+                        self.show(BY_BIG_HIT, row + OUCH, TURN_TICS)
+                    else
+                        self.show(BY_BIG_HIT, row + turn_of(bearing), TURN_TICS)
+                None => pass
+        if self.priority < BY_BIG_HIT and v.damage_count > 0
+            if much_pain
+                self.show(BY_BIG_HIT, row + OUCH, TURN_TICS)
+            else
+                self.show(BY_OWN_HIT, row + RAMPAGE, TURN_TICS)
+        if self.priority < BY_OWN_HIT
+            self.hold_fire(v.firing, row)
+        if self.count == 0
+            self.show(BY_LOOKING, row + roll % STRAIGHT_FACES, STRAIGHT_TICS)
+        self.count -= 1
+        self.last_health = v.health
+
+    fn show(self: @&Face, priority: i64, index: i64, tics: i64)
+        self.priority = priority
+        self.index = index
+        self.count = tics
+
+    fn hold_fire(self: @&Face, firing: bool, row: i64)
+        if not firing
+            self.fire_tics = None
+            return
+        match self.fire_tics
+            None => self.fire_tics = Some(RAMPAGE_DELAY)
+            Some(left) =>
+                if left > 1
+                    self.fire_tics = Some(left - 1)
+                else
+                    self.show(BY_HELD_FIRE, row + RAMPAGE, 1)
+                    self.fire_tics = Some(1)
+
+fn turn_of(bearing: Bearing) -> i64
+    match bearing
+        Bearing.Ahead => RAMPAGE
+        Bearing.Left => TURN_LEFT
+        Bearing.Right => TURN_RIGHT
+
+# The bar's pictures on a frame, at screen coordinates moved to the frame's
+# bottom middle.
+struct Board
+    canvas: Canvas
+    patches: [Patch]
+    slots: Span<Option<i64>>
+    x0: i64
+    y0: i64
+
+impl Board
+    fn put(self: @&Board, slot: i64, x: i64, y: i64)
+        match self.slots[slot]
+            Some(i) => self.canvas.draw(@self.patches[i], self.x0 + x, self.y0 + y - ST_Y)
+            None => pass
+
+    fn digit_width(self: @Board, digits: i64) -> i64
+        match self.slots[digits]
+            Some(i) => self.patches[i].width
+            None => 0
+
+    # `value` right-aligned to `x` in at most `places` digits: STlib_drawNum.
+    fn number(self: @&Board, digits: i64, value: i64, places: i64, x: i64, y: i64)
+        let w: i64 = self.digit_width(digits)
+        if value <= 0
+            self.put(digits, x - w, y)
+            return
+        var left: i64 = value
+        var at: i64 = x
+        var shown: i64 = 0
+        while left > 0 and shown < places
+            at -= w
+            self.put(digits + left % DECIMAL, at, y)
+            left = left / DECIMAL
+            shown += 1
+
+    # Black under the bar, for a frame wider than it and art the wad lacks.
+    fn clear(self: @&Board)
+        let first: i64 = self.y0 * self.canvas.width * 4
+        let bar: [u8] = self.canvas.color.slice(first, self.canvas.color.len)
+        for px in 0..(bar.len / 4)
+            let at: i64 = px * 4
+            bar[at] = self.canvas.palette[0]
+            bar[at + 1] = self.canvas.palette[1]
+            bar[at + 2] = self.canvas.palette[2]
+            bar[at + 3] = 255
+
+impl StatusArt
+    # The status bar for `v`, with face number `face`, over the bottom 32
+    # rows of `canvas`, centred; the rows above are left as they were. The
+    # art must be `world`'s. False, drawing nothing, when the canvas has no
+    # room for a bar (`view_height`) or `face` is no face.
+    pub fn draw(self: @StatusArt, world: @World, v: @Vitals, face: i64, canvas: @&Canvas) -> bool
+        let width: i64 = canvas.width
+        let height: i64 = canvas.height
+        if view_height(width, height) == height or face < 0 or face > DEAD_FACE
+            return false
+        var board = Board {
+            canvas: *canvas,
+            patches: span_from_vec<Patch>(@world.hud),
+            slots: span_from_vec<Option<i64>>(@self.slots),
+            x0: (width - SCREEN_W) / 2,
+            y0: height - STATUS_H,
+        }
+        board.clear()
+        board.put(SLOT_BAR, 0, ST_Y)
+        board.put(SLOT_ARMS, ARMS_BG_X, ST_Y)
+        board.number(SLOT_BIG, v.bullets, BIG_DIGITS, AMMO_X, NUMBERS_Y)
+        board.number(SLOT_BIG, v.health, BIG_DIGITS, HEALTH_X, NUMBERS_Y)
+        board.put(SLOT_PERCENT, HEALTH_X, NUMBERS_Y)
+        board.number(SLOT_BIG, v.armor, BIG_DIGITS, ARMOR_X, NUMBERS_Y)
+        board.put(SLOT_PERCENT, ARMOR_X, NUMBERS_Y)
+        for slot in 0..ARMS_SLOTS
+            let owned: bool = slot == PISTOL_SLOT or (slot == SHOTGUN_SLOT and v.shotgun)
+            let digits: i64 = if owned then SLOT_YELLOW else SLOT_GREY
+            board.put(digits + FIRST_ARM + slot, ARMS_X + (slot % ARMS_PER_ROW) * ARMS_DX,
+                      ARMS_Y + (slot / ARMS_PER_ROW) * ARMS_DY)
+        board.put(SLOT_FACES + face, FACE_X, ST_Y)
+        let keys: [3]bool = [v.blue, v.yellow, v.red]
+        for k in 0..KEYS
+            if keys[k]
+                board.put(SLOT_KEYS + k, KEY_X, KEY_Y[k])
+        let ammo: [4]i64 = [v.bullets, v.shells, 0, 0]
+        let limits: [4]i64 = [MAX_BULLETS, MAX_SHELLS, MAX_CELLS, MAX_ROCKETS]
+        for kind in 0..AMMO_KINDS
+            board.number(SLOT_YELLOW, ammo[kind], BIG_DIGITS, SMALL_AMMO_X, SMALL_AMMO_Y[kind])
+            board.number(SLOT_YELLOW, limits[kind], BIG_DIGITS, SMALL_MAX_X, SMALL_AMMO_Y[kind])
+        true

@@ -1,7 +1,8 @@
 # Build test/fixtures/e1m1.wad from a Freedoom Phase 1 IWAD.
 #
 # The committed wad is E1M1 plus the palette, the textures and flats that
-# map uses, and the standing frame of each actor sprite. Freedoom is
+# map uses, the standing frame of each actor sprite, and the status bar's
+# pictures. Freedoom is
 # 3-clause BSD; FREEDOOM-COPYING.txt sits next to the wad. id's doom1.wad
 # is never written here.
 #
@@ -19,6 +20,13 @@ SPRITE_PREFIXES = (
     "POSS", "SPOS", "TROO", "SARG", "CLIP", "SHEL", "SHOT",
     "BON1", "BON2", "STIM", "MEDI", "BKEY", "YKEY", "RKEY",
     "BSKU", "YSKU", "RSKU",
+)
+
+# The status bar: its background, the arms panel, the numbers, the keys and
+# every face.
+STATUS_PREFIXES = (
+    "STBAR", "STARMS", "STTNUM", "STTPRCNT", "STTMINUS", "STYSNUM", "STGNUM",
+    "STKEYS", "STF",
 )
 
 
@@ -163,6 +171,11 @@ def build(data: bytes) -> bytes:
         if frame not in ("A", "\0"):
             continue
         if name in seen:
+            continue
+        out_lumps.append((name, blob))
+        seen.add(name)
+    for name, blob in by_name.items():
+        if name in seen or not name.startswith(STATUS_PREFIXES):
             continue
         out_lumps.append((name, blob))
         seen.add(name)

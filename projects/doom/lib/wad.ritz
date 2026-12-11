@@ -9,6 +9,8 @@ import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.strview { StrView }
 
+import lib.patch { Patch, PatchError }
+
 # A Freedoom Phase 1 IWAD is about 28 MB. Shareware doom1.wad is just over 4 MB.
 const MAX_FILE: i64 = 41943040
 const MAX_LUMPS: i64 = 32768
@@ -20,6 +22,10 @@ const MAX_THINGS: i64 = 4096
 const MAX_TEX: i64 = 1024
 const MAX_PIXELS: i64 = 262144
 const MAX_IMAGES: i64 = 512
+# The status bar's lumps: its background, the arms panel, the numbers, the
+# keys and the faces.
+const HUD_PREFIXES: [9]StrView = ["STBAR", "STARMS", "STTNUM", "STTPRCNT", "STTMINUS", "STYSNUM",
+                                  "STGNUM", "STKEYS", "STF"]
 
 const THING_PLAYER: i64 = 1
 const THING_ZOMBIE: i64 = 3004
@@ -132,6 +138,7 @@ pub struct Loaded
     monsters: Vec<Actor>
     items: Vec<Item>
     images: Vec<Image>
+    hud: Vec<Patch>             # the status bar's pictures, by lump name
     pistol: Vec<u8>
     palette: Vec<u8>
     player_x: i64
@@ -443,55 +450,24 @@ fn decode_flat(buf: [u8], lump: Lump) -> Result<Image, WadError>
     let pixels: Vec<u8> = copy_bytes(buf, lump.pos, 4096)?
     Ok(Image { name: lump.name, width: 64, height: 64, pixels: pixels })
 
-fn decode_patch(buf: [u8], lump: Lump) -> Result<Option<Image>, WadError>
-    if lump.size < 8
-        return Ok(None)
-    let w: i64 = read_i16(buf, lump.pos)?
-    let h: i64 = read_i16(buf, lump.pos + 2)?
-    if w < 1 or h < 1 or w > MAX_TEX or h > MAX_TEX
-        return Ok(None)
-    let header: i64 = 8 + w * 4
-    if header > lump.size
-        return Ok(None)
-    var pixels: Vec<u8> = vec_zeroed<u8>(w * h)
-    if pixels.len != w * h
+# A lump that is not a patch is no picture; running out of memory ends the load.
+fn lost_patch(e: PatchError) -> Result<Option<Image>, WadError>
+    if e == PatchError.NoMem
         return Err(WadError.NoMem)
-    var col: i64 = 0
-    while col < w
-        let ofs: i64 = read_i32(buf, lump.pos + 8 + col * 4)?
-        if ofs < 0 or ofs >= lump.size
-            return Ok(None)
-        var cursor: i64 = lump.pos + ofs
-        let end: i64 = lump.pos + lump.size
-        var posts: i64 = 0
-        var ended: bool = false
-        while posts < 64
-            if cursor >= end
-                return Ok(None)
-            let top: i64 = buf[cursor] as i64
-            if top == 255
-                ended = true
-                break
-            if cursor > end - 2
-                return Ok(None)
-            let length: i64 = buf[cursor + 1] as i64
-            let data_at: i64 = cursor + 3
-            if data_at > end or length > end - data_at
-                return Ok(None)
-            var row: i64 = 0
-            while row < length
-                let y: i64 = top + row
-                if y >= 0 and y < h
-                    pixels.set(y * w + col, buf[data_at + row])
-                row += 1
-            if length > end - data_at - 1
-                return Ok(None)
-            cursor = data_at + length + 1
-            posts += 1
-        if not ended
-            return Ok(None)
-        col += 1
-    Ok(Some(Image { name: lump.name, width: w, height: h, pixels: pixels }))
+    Ok(None)
+
+# The patch in `lump`, as palette indices with 0 where it is transparent.
+# None when the lump is not a patch.
+fn decode_patch(buf: [u8], lump: Lump) -> Result<Option<Image>, WadError>
+    let patch: Patch = match Patch.decode(lump.name, buf.slice(lump.pos, lump.pos + lump.size))
+        Ok(p) => p
+        Err(e) => return lost_patch(e)
+    match patch.rows()
+        Ok(pixels) =>
+            let image = Image { name: lump.name, width: patch.width, height: patch.height,
+                                pixels: pixels }
+            Ok(Some(image))
+        Err(_) => Err(WadError.NoMem)
 
 fn name_starts(n: [8]u8, text: StrView) -> bool
     if text.len > 8
@@ -766,6 +742,25 @@ fn load_pictures(buf: [u8], lumps: @Vec<Lump>, start: i64, end: i64, images: @&V
             None => pass
     Ok(())
 
+fn is_hud_lump(name: [8]u8) -> bool
+    for prefix in HUD_PREFIXES
+        if name_starts(name, prefix)
+            return true
+    false
+
+# Every status bar lump that is a patch, the last of each name.
+fn load_hud(buf: [u8], lumps: @Vec<Lump>, hud: @&Vec<Patch>) -> Result<(), WadError>
+    for i in 0..lumps.len
+        let lump = lumps.get(i)
+        if not is_hud_lump(lump.name) or last_named_bytes(lumps, lump.name) != i
+            continue
+        match Patch.decode(lump.name, buf.slice(lump.pos, lump.pos + lump.size))
+            Ok(patch) =>
+                if not hud.push(patch)
+                    return Err(WadError.NoMem)
+            Err(e) => lost_patch(e)?
+    Ok(())
+
 fn require_lump(lumps: @Vec<Lump>, text: StrView, from: i64, until: i64) -> Result<Lump, WadError>
     let index: i64 = find_named(lumps, text, from, until)
     if index < 0
@@ -787,6 +782,7 @@ pub fn load_from_bytes(buf: [u8]) -> Result<Loaded, WadError>
         monsters: vec_new<Actor>(),
         items: vec_new<Item>(),
         images: vec_new<Image>(),
+        hud: vec_new<Patch>(),
         pistol: vec_new<u8>(),
         palette: vec_new<u8>(),
         player_x: 0,
@@ -802,6 +798,7 @@ pub fn load_from_bytes(buf: [u8]) -> Result<Loaded, WadError>
     if loaded.verts.len == 0 or loaded.lines.len == 0 or not loaded.player_found
         return Err(WadError.BadLump)
     load_pictures(buf, @lumps, start, end, @&loaded.images)?
+    load_hud(buf, @lumps, @&loaded.hud)?
     let pal: i64 = find_named(@lumps, "PLAYPAL", 0, lumps.len)
     if pal >= 0
         let lump = lumps.get(pal)

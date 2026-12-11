@@ -662,7 +662,7 @@ run_doom_boot() {
     local doom_rc=0 out_doom marker
     out_doom="$(boot doom none doom)" || doom_rc=1
     printf '%s\n' "$out_doom"
-    for marker in "DOOM MENU" "DOOM WALK" "DOOM FRAMES" "DOOM EXIT" "DOOM PACE"; do
+    for marker in "DOOM MENU" "DOOM WALK" "DOOM BAR" "DOOM FRAMES" "DOOM EXIT" "DOOM PACE"; do
         if ! printf '%s\n' "$out_doom" | grep -qF "$marker"; then
             echo "FAIL: the DOOM boot did not report '$marker' (AGAST #5661, #5818)" >&2
             doom_rc=1

@@ -1,0 +1,175 @@
+# patch: DOOM's column-format picture, checked once as it is decoded and
+# drawn onto an RGBA frame through the palette. A patch is a run of posts per
+# column; what no post covers is transparent, so index 0 is a real colour.
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+const HEADER: i64 = 8                   # width, height, left and top offsets
+const COLUMN_ENTRY: i64 = 4
+const POST_HEAD: i64 = 3                # top row, length, an unused byte
+const POST_END: u8 = 255
+const MAX_SIDE: i64 = 1024
+const MAX_POSTS: i64 = 64               # in one column
+const PALETTE_BYTES: i64 = 768
+
+# Why bytes are not a patch.
+pub enum PatchError
+    Short                       # fewer bytes than the header and column table
+    BadSize                     # a side under 1 or over 1024
+    BadColumn                   # a column starts outside the lump
+    BadPost                     # a post runs past the lump, or a column never ends
+    NoMem
+
+# One opaque run of a column: `len` rows from row `y` of column `x`, whose
+# palette indices start at `at` in the patch's texels.
+pub struct Post
+    x: i64
+    y: i64
+    len: i64
+    at: i64
+
+# A decoded patch. `left` and `top` are how far its origin is right of and
+# below its top-left corner: drawn at (x, y), the corner lands at
+# (x - left, y - top). Posts are clipped to `height`.
+pub struct Patch
+    name: [8]u8
+    width: i64
+    height: i64
+    left: i64
+    top: i64
+    posts: Vec<Post>
+    texels: Vec<u8>
+
+fn read_i16(bytes: [u8], at: i64) -> i64
+    let u: i64 = endian_read_u16_le(bytes, at) as i64
+    if u >= 32768
+        return u - 65536
+    u
+
+# The post starting at `cursor` of `bytes`, clipped to `height`, onto
+# `patch`; the cursor of the next post.
+fn push_post(patch: @&Patch, bytes: [u8], x: i64, cursor: i64) -> Result<i64, PatchError>
+    if cursor > bytes.len - POST_HEAD
+        return Err(PatchError.BadPost)
+    let top: i64 = bytes[cursor] as i64
+    let length: i64 = bytes[cursor + 1] as i64
+    let data_at: i64 = cursor + POST_HEAD
+    if length > bytes.len - data_at
+        return Err(PatchError.BadPost)
+    var shown: i64 = length
+    if top + shown > patch.height
+        shown = patch.height - top
+    if shown > 0
+        let post = Post { x: x, y: top, len: shown, at: patch.texels.len }
+        if not patch.posts.push(post)
+            return Err(PatchError.NoMem)
+        for row in 0..shown
+            if not patch.texels.push(bytes[data_at + row])
+                return Err(PatchError.NoMem)
+    Ok(data_at + length + 1)
+
+impl Patch
+    # The patch in `bytes`, a whole lump, named `name`.
+    pub fn decode(name: [8]u8, bytes: [u8]) -> Result<Patch, PatchError>
+        if bytes.len < HEADER
+            return Err(PatchError.Short)
+        let width: i64 = read_i16(bytes, 0)
+        let height: i64 = read_i16(bytes, 2)
+        if width < 1 or height < 1 or width > MAX_SIDE or height > MAX_SIDE
+            return Err(PatchError.BadSize)
+        if HEADER + width * COLUMN_ENTRY > bytes.len
+            return Err(PatchError.Short)
+        var patch = Patch {
+            name: name,
+            width: width,
+            height: height,
+            left: read_i16(bytes, 4),
+            top: read_i16(bytes, 6),
+            posts: vec_new<Post>(),
+            texels: vec_new<u8>(),
+        }
+        for x in 0..width
+            let start: i64 = endian_read_u32_le(bytes, HEADER + x * COLUMN_ENTRY) as i64
+            if start >= bytes.len
+                return Err(PatchError.BadColumn)
+            var cursor: i64 = start
+            var posts: i64 = 0
+            loop
+                if cursor >= bytes.len or posts == MAX_POSTS
+                    return Err(PatchError.BadPost)
+                if bytes[cursor] == POST_END
+                    break
+                cursor = push_post(@&patch, bytes, x, cursor)?
+                posts += 1
+        Ok(patch)
+
+    # The palette index at column `x`, row `y`, or None where it is transparent.
+    pub fn index_at(self: @Patch, x: i64, y: i64) -> Option<u8>
+        for post in self.posts
+            if post.x == x and y >= post.y and y < post.y + post.len
+                return Some(self.texels[post.at + y - post.y])
+        None
+
+    # The patch as `width` by `height` palette indices, row-major, with 0
+    # where it is transparent.
+    pub fn rows(self: @Patch) -> Result<Vec<u8>, PatchError>
+        var pixels: Vec<u8> = vec_zeroed<u8>(self.width * self.height)
+        if pixels.len != self.width * self.height
+            return Err(PatchError.NoMem)
+        for post in self.posts
+            for row in 0..post.len
+                pixels.set((post.y + row) * self.width + post.x, self.texels[post.at + row])
+        Ok(pixels)
+
+    # True when the patch's lump name is `text`.
+    pub fn is_named(self: @Patch, text: StrView) -> bool
+        if text.len > 8
+            return false
+        for i in 0..8
+            let want: u8 = if i < text.len then text.get(i) else 0
+            if self.name[i] != want
+                return false
+        true
+
+# An RGBA frame, `width` by `height`, and the 256-colour palette its
+# patches are drawn through. It must not outlive either buffer.
+pub struct Canvas
+    color: [u8]
+    width: i64
+    height: i64
+    palette: [u8]
+
+impl Canvas
+    # None when `color` is not `width` by `height` RGBA or `palette` is short.
+    pub fn new(color: [u8], width: i64, height: i64, palette: [u8]) -> Option<Canvas>
+        if width < 1 or height < 1 or color.len != width * height * 4
+            return None
+        if palette.len < PALETTE_BYTES
+            return None
+        Some(Canvas { color: color, width: width, height: height, palette: palette })
+
+    # `patch` with its origin at (`x`, `y`): every opaque texel inside the
+    # frame becomes its palette colour, opaque. Transparent texels and any
+    # outside the frame leave the frame as it was.
+    pub fn draw(self: @&Canvas, patch: @Patch, x: i64, y: i64)
+        let x0: i64 = x - patch.left
+        let y0: i64 = y - patch.top
+        for post in patch.posts
+            let px: i64 = x0 + post.x
+            if px < 0 or px >= self.width
+                continue
+            for row in 0..post.len
+                let py: i64 = y0 + post.y + row
+                if py >= 0 and py < self.height
+                    self.put(px, py, patch.texels[post.at + row])
+
+    fn put(self: @&Canvas, x: i64, y: i64, index: u8)
+        let at: i64 = (y * self.width + x) * 4
+        let pal: i64 = (index as i64) * 3
+        self.color[at] = self.palette[pal]
+        self.color[at + 1] = self.palette[pal + 1]
+        self.color[at + 2] = self.palette[pal + 2]
+        self.color[at + 3] = 255
