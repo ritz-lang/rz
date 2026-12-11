@@ -860,8 +860,16 @@ def tiled_rects(axis: str, count: int, width: int, height: int) -> list[tuple[in
     """The rects of `count` panes in equal columns or rows of the tile area,
     as session/tiling.ritz lays them out through wm/layout.ritz's Tree."""
     margin = min(MARGIN, min(width, height) // 4)
-    area_w = max(width - 2 * margin, 1)
-    area_h = max(height - 2 * margin, 1)
+    area = (margin, margin, max(width - 2 * margin, 1), max(height - 2 * margin, 1))
+    return split_rects(axis, count, area)
+
+
+def split_rects(
+    axis: str, count: int, area: tuple[int, int, int, int],
+) -> list[tuple[int, int, int, int]]:
+    """The rects of `count` equal children of one split over `area`, as
+    wm/layout.ritz's child_rects divides it."""
+    x0, y0, area_w, area_h = area
     columns = axis == "columns"
     length = area_w if columns else area_h
     gaps = count - 1
@@ -874,11 +882,19 @@ def tiled_rects(axis: str, count: int, width: int, height: int) -> list[tuple[in
         start = used + gap * i
         size = end - used
         if columns:
-            rects.append((margin + start, margin, size, area_h))
+            rects.append((x0 + start, y0, size, area_h))
         else:
-            rects.append((margin, margin + start, area_w, size))
+            rects.append((x0, y0 + start, area_w, size))
         used = end
     return rects
+
+
+def split_right_rects(width: int, height: int) -> list[tuple[int, int, int, int]]:
+    """The `tiled` tree two Alt+Enters make from one pane: the first split
+    gives two columns, the second splits the selected right column again,
+    [A | [B | C]], as wm/splits.ritz edits it."""
+    left, right = tiled_rects("columns", 2, width, height)
+    return [left] + split_rects("columns", 2, right)
 
 
 def tiles_problem(
@@ -2609,13 +2625,24 @@ def watch(args: argparse.Namespace) -> int:
                     phase = "chord-three"
                 time.sleep(0.1)
                 continue
+            # A new desktop is `tiled`: the second Alt+Enter splits the
+            # selected right pane, not the whole screen (AGAST #5930).
             if phase == "chord-three":
-                rects = tiled_rects("columns", 3, width, height)
+                rects = split_right_rects(width, height)
                 new = decode_pane_rect(width, height, rgb, pane_face(faces, large_at, rects[2]), rects[2])
                 if tiles_problem(width, height, rgb, "columns", rects, 2) is None \
                         and terminal_ready(new) and shown_desktop(width, height, rgb) == 1:
                     save(shots, "chord-three", shot, text)
-                    print(f"CHORD Alt+Enter three tiled columns {describe_rects(rects)}")
+                    print(f"CHORD Alt+Enter split the right pane {describe_rects(rects)}")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_SPACE))
+                    phase = "chord-columns"
+                time.sleep(0.1)
+                continue
+            if phase == "chord-columns":
+                rects = tiled_rects("columns", 3, width, height)
+                if tiles_problem(width, height, rgb, "columns", rects, 2) is None:
+                    save(shots, "chord-columns", shot, text)
+                    print(f"CHORD Alt+Space three columns {describe_rects(rects)}")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_SPACE))
                     phase = "chord-rows"
                 time.sleep(0.1)

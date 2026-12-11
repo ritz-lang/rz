@@ -546,7 +546,8 @@ same_session_pid() {
 
 # What the chord phases print, in order (AGAST #5674).
 CHORD_MARKERS=(
-    "CHORD Alt+Enter three tiled columns"
+    "CHORD Alt+Enter split the right pane"
+    "CHORD Alt+Space three columns"
     "CHORD Alt+Space three rows"
     "CHORD Alt+2..Alt+9, Alt+0 each showed its empty desktop"
     "CHORD Alt+Enter on desktop 10, one pane fills it"
