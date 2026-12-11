@@ -1,5 +1,5 @@
-# test/test_tool.ritz - the built adduser and passwd binaries on a store
-# directory: exit statuses, messages and the saved store.
+# test/test_tool.ritz - adduser and passwd on a store directory: exit
+# statuses, messages, the saved store, and the cost the binaries ship.
 
 import ritzlib.fs { path_exists, path_join, read_file }
 import ritzlib.fs.temp { TempDir }
@@ -8,13 +8,19 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { exec_capture }
 
+import lib.password { render_cost }
+
+import support.fake_host { FakeHost, fake_host, test_params }
+import tool { Outcome, Tool, tool_host }
+
 const EXIT_OK: i32 = 0
 const EXIT_REFUSED: i32 = 1
 const EXIT_USAGE: i32 = 2
 
+# What a built binary did.
 struct Run
     code: i32
-    out: String
+    out: String                 # stdout and stderr, merged
 
 # exec_capture passes the path as argv[0]. The package's convenience link
 # first, then the build directory.
@@ -36,6 +42,10 @@ fn run(name: StrView, args: [StrView], stdin: StrView) -> Run
             assert false, "the binary runs"
             Run { code: -1, out: string_new() }
 
+# `tool` served in this process, on a fake host, at the test cost.
+fn served(tool: Tool, args: [StrView], input: StrView) -> Outcome
+    tool_host<FakeHost>(fake_host(), test_params()).serve(tool, args, input)
+
 # The code on adduser's `recovery code: ` line.
 fn recovery_code(out: StrView) -> StrView
     let label: StrView = "recovery code: "
@@ -50,51 +60,67 @@ fn recovery_code(out: StrView) -> StrView
         None => ""
 
 [[test]]
+fn test_tool_params_are_the_default_cost() -> i32
+    let params = Tool.params()
+    let cost = render_cost(@params)
+    assert cost.as_view().eq("m=65536,t=3,p=4"), "the binaries hash at the default cost"
+    0
+
+[[test]]
 fn test_tool_adduser_and_passwd_save_the_store() -> i32
     let dir = TempDir.new().unwrap()
     let add: [4]StrView = ["--store", dir.path(), "--admin", "aaron"]
-    let added = run("adduser", @add, "hunter2\n")
+    let added = served(Tool.AddUser, @add, "hunter2\n")
     assert added.code == EXIT_OK, "added"
     let header: StrView = "added account 1000\nrecovery code: "
     assert added.out.as_view().starts_with(header), "the new id and its code"
-    let again = run("adduser", @add, "x\n")
+    let again = served(Tool.AddUser, @add, "x\n")
     assert again.code == EXIT_REFUSED, "a second account needs an administrator"
     let as_aaron: [5]StrView = ["--store", dir.path(), "--as", "aaron", "jimmy"]
-    let jimmy = run("adduser", @as_aaron, "swordfish\nhunter2\n")
+    let jimmy = served(Tool.AddUser, @as_aaron, "swordfish\nhunter2\n")
     assert jimmy.code == EXIT_OK, "aaron, an administrator, adds jimmy"
     assert jimmy.out.as_view().starts_with("added account 1001\n"), "jimmy's id"
     let pw: [3]StrView = ["--store", dir.path(), "aaron"]
-    let changed = run("passwd", @pw, "hunter2\nswordfish\n")
+    let changed = served(Tool.Passwd, @pw, "hunter2\nswordfish\n")
     assert changed.code == EXIT_OK, "changed"
-    let wrong = run("passwd", @pw, "hunter2\nagain\n")
+    assert changed.out.as_view().eq("password changed\n"), "and says so"
+    let wrong = served(Tool.Passwd, @pw, "hunter2\nagain\n")
     assert wrong.code == EXIT_REFUSED, "the old password is gone"
-    assert wrong.out.eq("wrong name or password\n"), "and says so"
+    assert wrong.err.as_view().eq("wrong name or password\n"), "and says so"
     let store_path = path_join(dir.path(), "accounts")
     let text: String = read_file(store_path.as_view()).unwrap()
     let saved: StrView = text.as_view()
     assert saved.starts_with("authd-accounts 2\nnext-id 1002\n"), "the header"
     assert saved.contains("\naaron\t1000\t/home/aaron\tpower,clock\t"), "the account"
-    assert saved.contains("\t$argon2id$v=19$m=65536,t=3,p=4$"), "hashed at the default cost"
-    assert saved.contains("\tm=65536,t=3,p=4$"), "keys sealed at the default cost"
+    assert saved.contains("\t$argon2id$v=19$m=64,t=1,p=1$"), "hashed at the given cost"
+    assert saved.contains("\tm=64,t=1,p=1$"), "keys sealed at the given cost"
     let code: StrView = recovery_code(added.out.as_view())
     var recovery_input = string_from(code)
     recovery_input.push_str("\nremembered\n")
     let recover: [4]StrView = ["--store", dir.path(), "--recover", "aaron"]
-    let recovered = run("passwd", @recover, recovery_input.as_view())
+    let recovered = served(Tool.Passwd, @recover, recovery_input.as_view())
     assert recovered.code == EXIT_OK, "the printed code recovers the account"
-    let back = run("passwd", @pw, "remembered\nhunter2\n")
+    let back = served(Tool.Passwd, @pw, "remembered\nhunter2\n")
     assert back.code == EXIT_OK, "and the new password works"
     0
 
 [[test]]
 fn test_tool_refuses_a_bad_command_line() -> i32
     let none: [0]StrView = []
-    assert run("adduser", @none, "").code == EXIT_USAGE, "no --store"
+    assert served(Tool.AddUser, @none, "").code == EXIT_USAGE, "no --store"
     let dir = TempDir.new().unwrap()
     let no_name: [2]StrView = ["--store", dir.path()]
-    assert run("passwd", @no_name, "a\nb\n").code == EXIT_USAGE, "no user"
+    assert served(Tool.Passwd, @no_name, "a\nb\n").code == EXIT_USAGE, "no user"
     let no_password: [3]StrView = ["--store", dir.path(), "aaron"]
-    assert run("adduser", @no_password, "").code == EXIT_USAGE, "no password on stdin"
+    assert served(Tool.AddUser, @no_password, "").code == EXIT_USAGE, "no password on stdin"
+    0
+
+[[test]]
+fn test_tool_binaries_exit_with_the_status_served() -> i32
+    let none: [0]StrView = []
+    let bare = run("adduser", @none, "")
+    assert bare.code == EXIT_USAGE, "adduser with no --store"
+    assert bare.out.as_view().starts_with("usage: "), "says how to call it"
     0
 
 [[test]]

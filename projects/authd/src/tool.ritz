@@ -4,17 +4,19 @@
 #     passwd --store DIR [--recover] USER
 #
 # Each serves its one request in-process (lib/local.ritz), so an image's
-# first account can be made before it boots.
+# first account can be made before it boots. ToolHost.serve is the whole
+# tool but for the process around it, so a test runs it on any host and cost.
 
-import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.io { prints, vec_read_all_fd }
+import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import cryptosec.argon2 { Argon2Params }
 
-import lib.authd { authd_new }
+import lib.authd { Added, Host, authd_new }
 import lib.cli { CliError, run_adduser, run_passwd }
 import lib.client { auth_client }
 import lib.local { LocalChannel, local_channel }
@@ -31,7 +33,40 @@ pub enum Tool
     AddUser
     Passwd
 
+# What one run printed, and the status it exits with. `out` can hold a
+# recovery code, so it is wiped when the outcome drops.
+pub struct Outcome
+    code: i32
+    out: String                 # for standard output
+    err: String                 # for standard error
+
+impl Drop for Outcome
+    fn drop(self: @&Outcome)
+        self.out.secure_clear()
+
+impl Outcome
+    # Exit with `code` having said `message` on standard error.
+    fn refusal(code: i32, message: StrView) -> Outcome
+        var err: String = string_new()
+        format_into(@&err, "{message}\n")
+        Outcome { code: code, out: string_new(), err: err }
+
+    # Exit with the usage status: the command line names no store.
+    fn no_store() -> Outcome
+        let usage: StrView = CliError.Usage.message()
+        var err: String = string_new()
+        format_into(@&err, "{usage}, after --store DIR\n")
+        Outcome { code: EXIT_USAGE, out: string_new(), err: err }
+
+    # Exit 0 having said `text` on standard output.
+    fn success(text: String) -> Outcome
+        Outcome { code: EXIT_OK, out: text, err: string_new() }
+
 impl Tool
+    # The Argon2id cost the binaries make new hashes and sealed keys at.
+    pub fn params() -> Argon2Params
+        Argon2Params.new()
+
     # The usage line this tool answers `--help` with.
     fn usage(self: Tool) -> StrView
         match self
@@ -43,11 +78,6 @@ impl Tool
         if args.len >= 2 and args[1].eq("--help")
             prints(self.usage())
             return EXIT_OK
-        if args.len < 3 or not args[1].eq("--store")
-            eprint("{CliError.Usage.message()}, after --store DIR\n")
-            return EXIT_USAGE
-        let dir: StrView = args[2]
-        let rest: Span<StrView> = args.slice(3, args.len)
         var input: Vec<u8> = vec_new<u8>()
         defer span_from_vec(@input).secure_zero()
         match vec_read_all_fd(STDIN, @&input)
@@ -55,40 +85,61 @@ impl Tool
             Err(e) =>
                 eprint("cannot read standard input: {e.message()}\n")
                 return EXIT_REFUSED
-        let store: AccountStore = match AccountStore.open(dir)
-            Ok(s) => s
-            Err(e) =>
-                eprint("{e.describe().as_view()}\n")
-                return EXIT_REFUSED
-        let authd = match authd_new<SystemHost>(system_host(), store, Argon2Params.new())
-            Ok(a) => a
-            Err(e) =>
-                eprint("{e.describe().as_view()}\n")
-                return EXIT_REFUSED
-        let channel = local_channel<SystemHost>(authd)
-        var client = auth_client<LocalChannel<SystemHost>>(channel)
-        let text: StrView = input.as_view()
-        match self
-            AddUser =>
-                match run_adduser(@&client, rest, text)
-                    Ok(added) =>
-                        let code = added.recovery.text()
-                        print("added account {added.id.value}\n")
-                        print("recovery code: {code.as_view()}\n")
-                        print("keep it somewhere safe: it is shown only now\n")
-                        0
-                    Err(e) => report(e)
-            Passwd =>
-                match run_passwd(@&client, rest, text)
-                    Ok(_) =>
-                        print("password changed\n")
-                        0
-                    Err(e) => report(e)
+        let host = tool_host<SystemHost>(system_host(), Tool.params())
+        let outcome = host.serve(self, args.slice(1, args.len), input.as_view())
+        prints(outcome.out.as_view())
+        eprint("{outcome.err.as_view()}")
+        outcome.code
 
-# Print `e`: its exit status.
-fn report(e: CliError) -> i32
-    eprint("{e.message()}\n")
-    match e
+# The machine a tool runs on, and the cost it makes new hashes and sealed
+# keys at.
+pub struct ToolHost<H: Host>
+    host: H
+    params: Argon2Params
+
+pub fn tool_host<H: Host>(host: H, params: Argon2Params) -> ToolHost<H>
+    ToolHost { host: host, params: params }
+
+impl<H: Host> ToolHost<H>
+    # `tool` on `args` (without the program name) with `input` as its
+    # standard input.
+    pub fn serve(self: ToolHost<H>, tool: Tool, args: [StrView], input: StrView) -> Outcome
+        if args.len < 2 or not args[0].eq("--store")
+            return Outcome.no_store()
+        let rest: [StrView] = args.slice(2, args.len)
+        let store: AccountStore = match AccountStore.open(args[1])
+            Ok(s) => s
+            Err(e) => return Outcome.refusal(EXIT_REFUSED, e.describe().as_view())
+        let authd = match authd_new<H>(self.host, store, self.params)
+            Ok(a) => a
+            Err(e) => return Outcome.refusal(EXIT_REFUSED, e.describe().as_view())
+        var client = auth_client<LocalChannel<H>>(local_channel<H>(authd))
+        match tool
+            AddUser => adduser_outcome(run_adduser(@&client, rest, input))
+            Passwd => passwd_outcome(run_passwd(@&client, rest, input))
+
+# What adduser says for `result`: the new id and its recovery code.
+fn adduser_outcome(result: Result<Added, CliError>) -> Outcome
+    match result
+        Ok(added) =>
+            let id: u32 = added.id.value
+            let code = added.recovery.text()
+            var out: String = string_new()
+            format_into(@&out, "added account {id}\nrecovery code: {code.as_view()}\n")
+            format_into(@&out, "keep it somewhere safe: it is shown only now\n")
+            Outcome.success(out)
+        Err(e) => refused(e)
+
+# What passwd says for `result`.
+fn passwd_outcome(result: Result<(), CliError>) -> Outcome
+    match result
+        Ok(_) => Outcome.success(string_from("password changed\n"))
+        Err(e) => refused(e)
+
+# `e` said, with its exit status.
+fn refused(e: CliError) -> Outcome
+    let code: i32 = match e
         Usage => EXIT_USAGE
         MissingPassword => EXIT_USAGE
         Call(_) => EXIT_REFUSED
+    Outcome.refusal(code, e.message())
