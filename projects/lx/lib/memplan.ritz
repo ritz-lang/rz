@@ -1,0 +1,152 @@
+# How lxk divides guest memory above the user stack, for a configured size.
+#
+# Everything from POOL_GPA to the end of guest memory is lxk's: the network
+# stage, the task table, the page counts, the page-table arena and the copy
+# pool, each sized from the guest's memory. The host and lxk compute the
+# same plan from the same size, so the host knows where the stage is.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.layout { PAGE, STACK_HI, WINDOW_GPA }
+import lib.netcall { STAGE_BYTES }
+
+# The supervisor map covers the pool in 2 MiB pages: the boot table pool
+# cannot hold the 4 KiB leaves of a gibibyte.
+pub const LARGE_PAGE: u64 = 0x200000
+pub const POOL_GPA: u64 = STACK_HI
+
+# Guest memory from WINDOW_GPA, in bytes. The largest is the host's
+# VM_GUEST_BYTES_MAX.
+pub const GUEST_BYTES_DEFAULT: u64 = 0x8000000
+pub const GUEST_BYTES_MAX: u64 = 0x40000000
+
+const MIB: u64 = 0x100000
+
+# Tasks the plan may give lxk. Each task is one slot of the task table.
+pub const TASK_CAP: i64 = 128
+# The most one task's slot may take: lxk refuses to start when its Task is
+# larger.
+pub const TASK_SLOT_BYTES: u64 = 0x40000
+# Pool memory per task: its slot, its tables and its private pages.
+const TASK_SHARE_BYTES: u64 = 0x200000
+# The fewest tasks a guest is planned with: a shell and one command.
+const TASK_MIN: i64 = 2
+
+# Page tables for each task's private address space.
+const TABLES_PER_TASK: i64 = 16
+const ARENA_MIN_PAGES: i64 = 512
+# The smallest copy pool a guest is planned with.
+const COW_MIN_PAGES: i64 = 4096
+# One i64 reference count per guest page.
+pub const REF_BYTES: u64 = 8
+
+# Why a size has no plan.
+pub enum PlanError
+    TooSmall            # not enough above the user stack for TASK_MIN tasks and the pool
+    TooLarge            # above GUEST_BYTES_MAX
+
+# The pool of one guest. Every region is page aligned; they follow one
+# another in field order and the copy pool runs to `end`.
+pub struct GuestPlan
+    end: u64                # the first guest-physical address past guest memory
+    tasks: i64              # task slots
+    stage_gpa: u64          # tasks * STAGE_BYTES of network stage
+    task_gpa: u64           # tasks * TASK_SLOT_BYTES of task table
+    refs_gpa: u64           # ref_pages i64 counts, one per page from WINDOW_GPA
+    ref_pages: i64
+    arena_map_gpa: u64      # arena_pages bytes: 1 when the table is taken
+    cow_map_gpa: u64        # cow_pages bytes: 1 when the copy is taken
+    arena_gpa: u64          # arena_pages page tables
+    arena_pages: i64
+    cow_gpa: u64            # cow_pages private pages, to `end`
+    cow_pages: i64
+
+# Whole pages that hold `bytes`.
+fn pages_for(bytes: u64) -> u64
+    (bytes + PAGE - 1) / PAGE
+
+# The slot of `gpa` in a run of `pages` pages from `base`, or None when it
+# is not the start of one of them.
+fn page_slot(gpa: u64, base: u64, pages: i64) -> Option<i64>
+    if gpa < base or (gpa & (PAGE - 1)) != 0
+        return None
+    let idx: u64 = (gpa - base) / PAGE
+    if idx >= (pages as u64)
+        return None
+    Some(idx as i64)
+
+# The plan for `bytes` of guest memory from WINDOW_GPA. The end is rounded
+# down to a large page, so the guest never gets more than it asked for.
+pub fn guest_plan(bytes: u64) -> Result<GuestPlan, PlanError>
+    if bytes > GUEST_BYTES_MAX
+        return Err(PlanError.TooLarge)
+    let end: u64 = (WINDOW_GPA + bytes) & ~(LARGE_PAGE - 1)
+    if end <= POOL_GPA
+        return Err(PlanError.TooSmall)
+    let fit: i64 = ((end - POOL_GPA) / TASK_SHARE_BYTES) as i64
+    let tasks: i64 = if fit < TASK_CAP then fit else TASK_CAP
+    if tasks < TASK_MIN
+        return Err(PlanError.TooSmall)
+    let ref_pages: i64 = ((end - WINDOW_GPA) / PAGE) as i64
+    let wanted: i64 = tasks * TABLES_PER_TASK
+    let arena_pages: i64 = if wanted > ARENA_MIN_PAGES then wanted else ARENA_MIN_PAGES
+    let stage_gpa: u64 = POOL_GPA
+    let task_gpa: u64 = stage_gpa + pages_for((tasks * STAGE_BYTES) as u64) * PAGE
+    let refs_gpa: u64 = task_gpa + (tasks as u64) * TASK_SLOT_BYTES
+    let arena_map_gpa: u64 = refs_gpa + pages_for((ref_pages as u64) * REF_BYTES) * PAGE
+    # The copy pool is smaller than guest memory, so ref_pages bytes hold its map.
+    let cow_map_gpa: u64 = arena_map_gpa + pages_for(arena_pages as u64) * PAGE
+    let arena_gpa: u64 = cow_map_gpa + pages_for(ref_pages as u64) * PAGE
+    let cow_gpa: u64 = arena_gpa + (arena_pages as u64) * PAGE
+    if cow_gpa >= end
+        return Err(PlanError.TooSmall)
+    let cow_pages: i64 = ((end - cow_gpa) / PAGE) as i64
+    if cow_pages < COW_MIN_PAGES
+        return Err(PlanError.TooSmall)
+    Ok(GuestPlan {
+        end: end, tasks: tasks, stage_gpa: stage_gpa, task_gpa: task_gpa,
+        refs_gpa: refs_gpa, ref_pages: ref_pages, arena_map_gpa: arena_map_gpa,
+        cow_map_gpa: cow_map_gpa, arena_gpa: arena_gpa, arena_pages: arena_pages,
+        cow_gpa: cow_gpa, cow_pages: cow_pages,
+    })
+
+# `text`, a whole number of mebibytes, as guest bytes. None when it is not
+# a number from 1 to GUEST_BYTES_MAX in MiB.
+pub fn memory_of_mib(text: StrView) -> Option<u64>
+    let mib: i64 = match text.parse_i64()
+        Some(n) => n
+        None => return None
+    if mib < 1 or (mib as u64) > GUEST_BYTES_MAX / MIB
+        return None
+    Some((mib as u64) * MIB)
+
+impl GuestPlan
+    # Bytes of guest memory from WINDOW_GPA: the length of the host's window.
+    pub fn window_bytes(self: @GuestPlan) -> u64
+        self.end - WINDOW_GPA
+
+    # The count slot of guest page `gpa`, or None outside guest memory.
+    pub fn ref_slot(self: @GuestPlan, gpa: u64) -> Option<i64>
+        page_slot(gpa, WINDOW_GPA, self.ref_pages)
+
+    # The pool index of copy page `gpa`, or None when it is no copy.
+    pub fn cow_slot(self: @GuestPlan, gpa: u64) -> Option<i64>
+        page_slot(gpa, self.cow_gpa, self.cow_pages)
+
+    # The address of copy `idx`, which is below cow_pages.
+    pub fn cow_page(self: @GuestPlan, idx: i64) -> u64
+        self.cow_gpa + (idx as u64) * PAGE
+
+    # The arena index of table page `gpa`, or None for a boot table.
+    pub fn arena_slot(self: @GuestPlan, gpa: u64) -> Option<i64>
+        page_slot(gpa, self.arena_gpa, self.arena_pages)
+
+    # The address of table `idx`, which is below arena_pages.
+    pub fn arena_page(self: @GuestPlan, idx: i64) -> u64
+        self.arena_gpa + (idx as u64) * PAGE
+
+    # The stage of task `slot`, which is below tasks.
+    pub fn stage_of(self: @GuestPlan, slot: i64) -> u64
+        self.stage_gpa + ((slot * STAGE_BYTES) as u64)

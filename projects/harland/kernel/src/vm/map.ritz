@@ -13,7 +13,7 @@ const U64_MAX: u64 = 18446744073709551615
 # One host page. Lengths and addresses in a span are multiples of this.
 pub const VM_PAGE: u64 = 4096
 
-# Spans one VM records. A larger map is a later card.
+# Spans one VM records.
 pub const VM_SPAN_MAX: i64 = 8
 
 # 4 KiB NPT leaf: present, writable, user, accessed, dirty. No PS bit.
@@ -33,6 +33,10 @@ const NPT_HUGE: u64 = 128
 const NPT_WORDS: i64 = 512
 # Table levels above a leaf: PML4, PDPT and PD.
 const NPT_LEVELS: i64 = 3
+# Bits 39, 30 and 21 index the PML4, the PDPT and the PD; bit 12 the leaf.
+const NPT_SHIFTS: [3]u64 = [39, 30, 21]
+const NPT_LEAF_SHIFT: u64 = 12
+const NPT_SLOT_MASK: u64 = 511
 
 # Why a span does not go into the map.
 pub enum VmMapError
@@ -63,22 +67,33 @@ pub enum NptError
     Full
     Missing
 
+# How a walk turns the physical address in a table entry back into the
+# table's kernel address.
+pub enum NptLookup
+    Scan            # search the pool's physical addresses: works for any pool
+    Offset(u64)     # each table's kernel address is its physical address plus this
+
 # The caller's table pages. `virt[i]` is the kernel address of page i and
 # `phys[i]` its host physical address. Page 0 is the PML4. The arrays
-# outlive every walk: the VM owns them.
+# outlive every walk: the VM owns them. Under NptLookup.Offset every
+# present entry was written by this module from a pool page, so the
+# offset alone finds the child.
 pub struct NptPages
     virt: *u64
     phys: *u64
     count: i64
+    lookup: NptLookup
 
+# One level of a walk: the kernel address of the table reached (0 when the
+# walk cannot continue) and the next free pool page.
 struct NptStep
-    page: i64
+    base: u64
     next: i64
 
 # How far a read-only walk got: `levels` present table entries, ending at
-# table page `page`. A full walk reaches the page that holds the leaf.
+# the table at kernel address `base`. A full walk reaches the leaf table.
 struct NptReach
-    page: i64
+    base: u64
     levels: i64
 
 fn range_end(start: u64, bytes: u64) -> Option<u64>
@@ -91,6 +106,10 @@ fn page_aligned(n: u64) -> bool
 
 fn ranges_overlap(a: u64, a_end: u64, b: u64, b_end: u64) -> bool
     a < b_end and b < a_end
+
+# The entry index for `gpa` in a table whose slots start at bit `shift`.
+fn npt_slot(gpa: u64, shift: u64) -> i64
+    ((gpa >> shift) & NPT_SLOT_MASK) as i64
 
 # `leaf` with its write bit kept only for a page the owner can write.
 pub fn leaf_bits(leaf: u64, writable: bool) -> u64
@@ -167,6 +186,14 @@ impl VmMap
                 return true
         false
 
+    # The guest bytes all spans cover. The spans do not overlap and none
+    # wraps, so the sum fits.
+    pub fn mapped_bytes(self: @VmMap) -> u64
+        var total: u64 = 0
+        for i in 0..self.count
+            total += self.spans[i].bytes
+        total
+
     # Guest physical base of the first span, for a vCPU that has not been
     # pointed at an entry yet.
     pub fn first_gpa(self: @VmMap) -> Option<u64>
@@ -175,8 +202,14 @@ impl VmMap
         Some(self.spans[0].gpa)
 
 impl NptPages
+    # A pool whose child tables are found by searching `phys`.
     pub fn new(virt: *u64, phys: *u64, count: i64) -> NptPages
-        NptPages { virt: virt, phys: phys, count: count }
+        NptPages { virt: virt, phys: phys, count: count, lookup: NptLookup.Scan }
+
+    # A pool whose every table sits at its physical address plus `offset`
+    # in the kernel's address space: a child is found without a search.
+    pub fn with_offset(virt: *u64, phys: *u64, count: i64, offset: u64) -> NptPages
+        NptPages { virt: virt, phys: phys, count: count, lookup: NptLookup.Offset(offset) }
 
     fn addr_at(self: @NptPages, page: i64) -> u64
         if page < 0 or page >= self.count
@@ -188,13 +221,21 @@ impl NptPages
             return 0
         *(self.phys + page)
 
-    fn find(self: @NptPages, pa: u64) -> i64
-        var i: i64 = 0
-        while i < self.count
+    fn find(self: @NptPages, pa: u64) -> Option<i64>
+        for i in 0..self.count
             if (*(self.phys + i) & NPT_ADDR) == pa
-                return i
-            i += 1
-        -1
+                return Some(i)
+        None
+
+    # The kernel address of the pool table at physical `pa`, or 0 when no
+    # pool page is there.
+    fn child_addr(self: @NptPages, pa: u64) -> u64
+        match self.lookup
+            NptLookup.Offset(offset) => pa + offset
+            NptLookup.Scan =>
+                match self.find(pa)
+                    Some(page) => self.addr_at(page)
+                    None => 0
 
     fn word(base: u64, slot: i64) -> u64
         if slot < 0 or slot >= NPT_WORDS
@@ -212,32 +253,26 @@ impl NptPages
             NptPages.set_word(base, i, 0)
             i += 1
 
-    # The table page `parent[slot]` already names, or a fresh zero page
-    # taken from `next`. `table_bits` is stored with the child's address.
-    # `page` is -1 when the walk cannot continue.
-    fn ensure(self: @NptPages, parent: i64, slot: i64, next: i64, table_bits: u64) -> NptStep
-        let base: u64 = self.addr_at(parent)
-        if base == 0
-            return NptStep { page: -1, next: -1 }
-        let entry: u64 = NptPages.word(base, slot)
+    # The table `parent[slot]` already names, or a fresh zero page taken
+    # from `next`. `table_bits` is stored with the child's address.
+    fn ensure(self: @NptPages, parent: u64, slot: i64, next: i64, table_bits: u64) -> NptStep
+        let stuck: NptStep = NptStep { base: 0, next: -1 }
+        let entry: u64 = NptPages.word(parent, slot)
         if (entry & NPT_PRESENT) != 0
             if (entry & NPT_HUGE) != 0
-                return NptStep { page: -1, next: -1 }
-            let found: i64 = self.find(entry & NPT_ADDR)
-            if found < 0
-                return NptStep { page: -1, next: -1 }
-            return NptStep { page: found, next: next }
+                return stuck
+            return NptStep { base: self.child_addr(entry & NPT_ADDR), next: next }
         if next < 1 or next >= self.count
-            return NptStep { page: -1, next: -1 }
+            return stuck
         let child_phys: u64 = self.phys_at(next)
         if child_phys == 0 or (child_phys & NPT_ADDR) != child_phys
-            return NptStep { page: -1, next: -1 }
+            return stuck
         let child: u64 = self.addr_at(next)
         if child == 0
-            return NptStep { page: -1, next: -1 }
+            return stuck
         NptPages.zero_page(child)
-        NptPages.set_word(base, slot, child_phys | table_bits)
-        NptStep { page: next, next: next + 1 }
+        NptPages.set_word(parent, slot, child_phys | table_bits)
+        NptStep { base: child, next: next + 1 }
 
     # Map one guest page at `gpa` to host page `hpa`. `next` is the first
     # free table page (page 0 is the PML4). The new `next`, or an error
@@ -248,27 +283,21 @@ impl NptPages
     # Follow the present table entries toward `gpa` without writing. None
     # when an entry is huge or names a page outside the pool.
     fn reach(self: @NptPages, gpa: u64) -> Option<NptReach>
-        if self.count < 1
+        var base: u64 = self.addr_at(0)
+        if base == 0
             return None
-        let shifts: [3]i64 = [39, 30, 21]
-        var page: i64 = 0
         var levels: i64 = 0
-        for shift in shifts
-            let base: u64 = self.addr_at(page)
-            if base == 0
-                return None
-            let slot: i64 = ((gpa >> (shift as u64)) & 511) as i64
-            let entry: u64 = NptPages.word(base, slot)
+        for shift in NPT_SHIFTS
+            let entry: u64 = NptPages.word(base, npt_slot(gpa, shift))
             if (entry & NPT_PRESENT) == 0
-                return Some(NptReach { page: page, levels: levels })
+                return Some(NptReach { base: base, levels: levels })
             if (entry & NPT_HUGE) != 0
                 return None
-            let found: i64 = self.find(entry & NPT_ADDR)
-            if found < 0
+            base = self.child_addr(entry & NPT_ADDR)
+            if base == 0
                 return None
-            page = found
             levels += 1
-        Some(NptReach { page: page, levels: levels })
+        Some(NptReach { base: base, levels: levels })
 
     # Map one 4KB page. `leaf` and `table` are the flags stored beside the
     # host address. Nested pages use NPT_LEAF and NPT_TABLE. EPT uses
@@ -286,23 +315,17 @@ impl NptPages
             None => return Err(NptError.Missing)
         if NPT_LEVELS - reached.levels > self.count - next
             return Err(NptError.Full)
-        let shifts: [3]i64 = [39, 30, 21]
-        var page: i64 = 0
+        var base: u64 = self.addr_at(0)
         var n: i64 = next
-        for shift in shifts
-            let slot: i64 = ((gpa >> (shift as u64)) & 511) as i64
-            let step: NptStep = self.ensure(page, slot, n, table)
-            if step.page < 0
+        for shift in NPT_SHIFTS
+            let step: NptStep = self.ensure(base, npt_slot(gpa, shift), n, table)
+            if step.base == 0
                 if n >= self.count
                     return Err(NptError.Full)
                 return Err(NptError.Missing)
-            page = step.page
+            base = step.base
             n = step.next
-        let leaf_page: u64 = self.addr_at(page)
-        if leaf_page == 0
-            return Err(NptError.Missing)
-        let slot: i64 = ((gpa >> 12) & 511) as i64
-        NptPages.set_word(leaf_page, slot, hpa | leaf)
+        NptPages.set_word(base, npt_slot(gpa, NPT_LEAF_SHIFT), hpa | leaf)
         Ok(n)
 
     # The leaf entry for `gpa`, or 0 when a level is absent.
@@ -312,8 +335,4 @@ impl NptPages
             None => return 0
         if reached.levels < NPT_LEVELS
             return 0
-        let leaf: u64 = self.addr_at(reached.page)
-        if leaf == 0
-            return 0
-        let slot: i64 = ((gpa >> 12) & 511) as i64
-        NptPages.word(leaf, slot)
+        NptPages.word(reached.base, npt_slot(gpa, NPT_LEAF_SHIFT))

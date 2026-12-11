@@ -17,7 +17,7 @@ import io {
     interrupts_enabled, compiler_barrier, cpu_pause,
 }
 import klog { klog, klog_hex, klog_serial_drain }
-import mm.pmm { pmm_alloc_page, pmm_alloc_contig, pmm_free_page }
+import mm.pmm { pmm_alloc_page, pmm_alloc_contig, pmm_free_page, pmm_get_total_pages }
 import mm.uptr { uptr_check_read }
 import mm.vmm { PTE_PRESENT, PTE_WRITABLE, PTE_ADDR_MASK, vmm_pml4_phys, vmm_pte_in, phys_to_virt }
 import fs.stat { Stat, Timespec }
@@ -25,10 +25,15 @@ import proc.table { proc_current_pid }
 import syscall.dispatch { syscall_dispatch }
 import syscall.errno { Errno }
 import syscall.numbers { Syscall }
+import vm.error { VmError }
 import vm.hcall { HyperArgs, HyperDeny, hypercall_allowed, ud_event, vmx_ss_cpl }
 import vm.ids { slot_id, id_slot }
 import vm.guest { GUEST_GDT_AT, GUEST_GDT_LIMIT, GUEST_IDT_AT, GUEST_IDT_LIMIT, GUEST_STACK_AT, guest_hyper_op }
-import vm.map { VmMap, VmMapError, NptPages, NptError, VM_PAGE, NPT_LEAF, NPT_TABLE, leaf_bits }
+import vm.limits {
+    VM_GUEST_BYTES_MAX, NPT_PER_VM, NPT_INDEX_PAGES, MSRPM_PAGES, VM_CAP, VCPU_CAP,
+    vm_limit_for, vcpu_limit_for,
+}
+import vm.map { VmMap, NptPages, NptError, VM_PAGE, NPT_LEAF, NPT_TABLE, leaf_bits }
 import vm.vmx {
     VmxGuest, VmxStep, vm_vmx_present, vmx_host_on, vmx_prepare, vmx_current,
     vmx_controls, vmx_launch, vmx_set_rip, vmx_set_intr, vmx_set_event, vmx_skip,
@@ -39,16 +44,13 @@ import vm.vmx_ctl {
     VMX_EXIT_EPT, VMX_EXIT_BASIC, VMX_EXIT_ENTRY_FAIL,
 }
 
-pub const VM_MAX: i64 = 8
 # How many VMs one process may hold at once, so no process takes them all.
 pub const VM_PER_OWNER: i64 = 2
-const VCPU_MAX: i64 = 8
-const NPT_PER_VM: i64 = 64
-# lx maps 97 MiB of the owner's anonymous pages in two windows, each page
-# its own host frame. 4 KiB nested pages need a table per 2 MiB plus the
-# upper levels: 53 tables, so 64 leaves spare. 512 is VM_MAX times that.
-const MAP_PAGES_MAX: u64 = 16384
-const MSRPM_PAGES: u64 = 2
+# lx maps up to VM_GUEST_BYTES_MAX of the owner's anonymous pages, each
+# page its own host frame, so the nested tables use 4 KiB leaves: a table
+# per 2 MiB plus the upper levels. Each VM draws them from its own pool of
+# NPT_PER_VM pages (vm/limits.ritz), indexed by pages taken from pmm when
+# the VM is made, and the VM limit follows the host's RAM.
 const HYPER_BYTES_MAX: u64 = 65536
 # poll's record is fd, events, revents: eight bytes. Sixty-four is the
 # handler's cap, so a larger count is rejected before it is translated.
@@ -142,6 +144,7 @@ struct VmObj
     dead: bool
     generation: u64         # vm/ids.ritz: bumped when the slot is freed
     has_guest: bool
+    npt_index: u64          # physical: NPT_PER_VM kernel addresses, then NPT_PER_VM physical ones
     npt_count: i64
     npt_next: i64
     nested_cr3: u64
@@ -165,10 +168,8 @@ struct VcpuObj
     raise_ud: bool                  # a #UD goes in before any pending interrupt
     launched: bool                  # VMX: the VMCS has run, so the next entry is VMRESUME
 
-var g_vm: [8]VmObj
-var g_vcpu: [8]VcpuObj
-var g_npt_virt: [512]u64
-var g_npt_phys: [512]u64
+var g_vm: [VM_CAP]VmObj
+var g_vcpu: [VCPU_CAP]VcpuObj
 var g_host_ready: bool = false
 # Physical page VMLOAD/VMSAVE use to hold the host's syscall MSRs and
 # FS/GS/TR/LDTR while a guest runs. VMRUN does not switch those.
@@ -242,8 +243,15 @@ pub fn vm_guest_writes() -> i64
 pub fn vm_writes_reset()
     g_write_bytes = 0
 
+# How many VMs this host may hold at once: vm/limits.ritz, from its RAM.
+pub fn vm_limit() -> i64
+    vm_limit_for(pmm_get_total_pages())
+
+fn vcpu_limit() -> i64
+    vcpu_limit_for(pmm_get_total_pages())
+
 fn vm_index(id: i64) -> i64
-    let i: i64 = match id_slot(id, VM_MAX)
+    let i: i64 = match id_slot(id, VM_CAP)
         Some(n) => n
         None => return -1
     if not g_vm[i].used or slot_id(i, g_vm[i].generation) != id
@@ -251,7 +259,7 @@ fn vm_index(id: i64) -> i64
     i
 
 fn vcpu_index(id: i64) -> i64
-    let i: i64 = match id_slot(id, VCPU_MAX)
+    let i: i64 = match id_slot(id, VCPU_CAP)
         Some(n) => n
         None => return -1
     if not g_vcpu[i].used or slot_id(i, g_vcpu[i].generation) != id
@@ -268,9 +276,6 @@ fn vcpu_release(vi: i64)
     g_vcpu[vi].used = false
     g_vcpu[vi].vmcb_phys = 0
     g_vcpu[vi].generation = g_vcpu[vi].generation +% 1
-
-fn npt_at(vm: i64) -> i64
-    vm * NPT_PER_VM
 
 fn st8(base: u64, off: i64, v: u8)
     *((base + (off as u64)) as *u8) = v
@@ -323,34 +328,46 @@ fn svm_host_on() -> bool
     g_host_ready = true
     true
 
-fn alloc_npt(vm: i64) -> bool
-    if g_vm[vm].npt_count >= NPT_PER_VM
-        return false
+# Free `pages` pages from physical `first`, one by one, as pmm wants.
+fn free_run(first: u64, pages: u64)
+    for p in 0..pages
+        pmm_free_page(first + p * VM_PAGE)
+
+fn npt_virt(vm: i64) -> *u64
+    phys_to_virt(g_vm[vm].npt_index) as *u64
+
+fn npt_phys(vm: i64) -> *u64
+    npt_virt(vm) + NPT_PER_VM
+
+fn alloc_npt(vm: i64) -> Result<(), VmError>
+    let n: i64 = g_vm[vm].npt_count
+    if n >= NPT_PER_VM
+        return Err(VmError.NptPoolFull)
     let phys: u64 = pmm_alloc_page()
     if phys == 0
-        return false
+        return Err(VmError.OutOfPages)
     let virt: u64 = phys_to_virt(phys)
     zero_pages(virt, 1)
-    let slot: i64 = npt_at(vm) + g_vm[vm].npt_count
-    g_npt_phys[slot] = phys
-    g_npt_virt[slot] = virt
-    g_vm[vm].npt_count += 1
-    true
+    *(npt_virt(vm) + n) = virt
+    *(npt_phys(vm) + n) = phys
+    g_vm[vm].npt_count = n + 1
+    Ok(())
 
+# Free the VM's tables and the index that names them.
 fn free_npt(vm: i64)
-    var p: i64 = 0
-    while p < g_vm[vm].npt_count
-        let slot: i64 = npt_at(vm) + p
-        pmm_free_page(g_npt_phys[slot])
-        g_npt_phys[slot] = 0
-        g_npt_virt[slot] = 0
-        p += 1
+    if g_vm[vm].npt_index == 0
+        return
+    for p in 0..g_vm[vm].npt_count
+        pmm_free_page(*(npt_phys(vm) + p))
+    free_run(g_vm[vm].npt_index, NPT_INDEX_PAGES)
+    g_vm[vm].npt_index = 0
     g_vm[vm].npt_count = 0
     g_vm[vm].npt_next = 0
 
+# Every table is a pmm page, so its kernel address is its physical one
+# plus the physmap offset: the walk finds a child without a search.
 fn pages_of(vm: i64) -> NptPages
-    let base: i64 = npt_at(vm)
-    NptPages.new(@g_npt_virt[base], @g_npt_phys[base], g_vm[vm].npt_count)
+    NptPages.with_offset(npt_virt(vm), npt_phys(vm), g_vm[vm].npt_count, phys_to_virt(0))
 
 # One guest page, writable only when the owner's page is. SVM stores
 # nested-page bits. VMX stores EPT bits.
@@ -361,25 +378,24 @@ fn nested_map(
         return pages.map_4k_bits(next, gpa, hpa, leaf_bits(VMX_EPT_LEAF, writable), VMX_EPT_TABLE)
     pages.map_4k_bits(next, gpa, hpa, leaf_bits(NPT_LEAF, writable), NPT_TABLE)
 
-# One guest page. Full means the caller should add a table page and retry.
-fn map_one(vm: i64, gpa: u64, hpa: u64, writable: bool) -> Result<(), Errno>
-    var tries: i64 = 0
-    while tries < 4
-        tries += 1
+# A walk builds at most three tables and each Full retry adds one, so
+# the fourth try maps the page.
+const MAP_TRIES: i64 = 4
+
+# One guest page. Full means the pool needs another table page; the map
+# writes nothing then, so it is retried with one more.
+fn map_one(vm: i64, gpa: u64, hpa: u64, writable: bool) -> Result<(), VmError>
+    for _ in 0..MAP_TRIES
         let pages: NptPages = pages_of(vm)
-        let next: i64 = g_vm[vm].npt_next
-        match nested_map(@pages, next, gpa, hpa, writable)
+        match nested_map(@pages, g_vm[vm].npt_next, gpa, hpa, writable)
             Ok(n) =>
                 g_vm[vm].npt_next = n
                 return Ok(())
             Err(e) =>
                 match e
-                    Full =>
-                        if not alloc_npt(vm)
-                            return Err(Errno.NoMem)
-                    Align => return Err(Errno.Inval)
-                    Missing => return Err(Errno.Fault)
-    Err(Errno.NoMem)
+                    NptError.Full => alloc_npt(vm)?
+                    NptError.Align | NptError.Missing => return Err(VmError.Nested(e))
+    Err(VmError.Nested(NptError.Full))
 
 fn program_vmx(vi: i64) -> bool
     if not vmx_current(g_vcpu[vi].vmcb_phys)
@@ -448,50 +464,60 @@ fn fill_vmcb(vi: i64)
 
 fn owned_by(owner: u64) -> i64
     var n: i64 = 0
-    for i in 0..VM_MAX
+    for i in 0..VM_CAP
         if g_vm[i].used and g_vm[i].owner == owner
             n += 1
     n
 
-# The id of a new VM for process `owner`: Err(Again) when it already holds
-# VM_PER_OWNER, Err(NoMem) when the table or the pages for it are short.
-pub fn vm_alloc(owner: u64) -> Result<i64, Errno>
-    if owned_by(owner) >= VM_PER_OWNER
-        return Err(Errno.Again)
-    var i: i64 = 0
-    while i < VM_MAX
+fn free_vm_slot() -> Option<i64>
+    for i in 0..vm_limit()
         if not g_vm[i].used
-            g_vm[i].used = true
-            g_vm[i].owner = owner
-            g_vm[i].dead = false
-            g_vm[i].has_guest = false
-            g_vm[i].map = VmMap.new()
-            g_vm[i].guest_base = 0
+            return Some(i)
+    None
+
+# The id of a new VM for process `owner`. OwnerQuota when it already holds
+# VM_PER_OWNER, NoVmSlot at the host's limit, OutOfPages when pmm cannot
+# give the MSRPM, the table index or the PML4.
+pub fn vm_alloc(owner: u64) -> Result<i64, VmError>
+    if owned_by(owner) >= VM_PER_OWNER
+        return Err(VmError.OwnerQuota)
+    let i: i64 = match free_vm_slot()
+        Some(n) => n
+        None => return Err(VmError.NoVmSlot)
+    let msrpm: u64 = pmm_alloc_contig(MSRPM_PAGES)
+    if msrpm == 0
+        return Err(VmError.OutOfPages)
+    let index: u64 = pmm_alloc_contig(NPT_INDEX_PAGES)
+    if index == 0
+        free_run(msrpm, MSRPM_PAGES)
+        return Err(VmError.OutOfPages)
+    zero_pages(phys_to_virt(msrpm), MSRPM_PAGES)
+    g_vm[i].used = true
+    g_vm[i].owner = owner
+    g_vm[i].dead = false
+    g_vm[i].has_guest = false
+    g_vm[i].map = VmMap.new()
+    g_vm[i].guest_base = 0
+    g_vm[i].msrpm = msrpm
+    g_vm[i].npt_index = index
+    g_vm[i].npt_count = 0
+    g_vm[i].npt_next = 0
+    g_vm[i].nested_cr3 = 0
+    match alloc_npt(i)
+        Ok(_) => pass
+        Err(e) =>
+            free_npt(i)
+            free_run(msrpm, MSRPM_PAGES)
             g_vm[i].msrpm = 0
-            g_vm[i].npt_count = 0
-            g_vm[i].npt_next = 0
-            g_vm[i].nested_cr3 = 0
-            let msrpm: u64 = pmm_alloc_contig(MSRPM_PAGES)
-            if msrpm == 0
-                g_vm[i].used = false
-                return Err(Errno.NoMem)
-            zero_pages(phys_to_virt(msrpm), MSRPM_PAGES)
-            g_vm[i].msrpm = msrpm
-            if not alloc_npt(i)
-                pmm_free_page(msrpm)
-                pmm_free_page(msrpm + VM_PAGE)
-                g_vm[i].msrpm = 0
-                g_vm[i].used = false
-                return Err(Errno.NoMem)
-            g_vm[i].npt_next = 1
-            let pml4: u64 = g_npt_phys[npt_at(i)]
-            if on_vmx()
-                g_vm[i].nested_cr3 = vmx_eptp(pml4)
-            else
-                g_vm[i].nested_cr3 = pml4
-            return Ok(slot_id(i, g_vm[i].generation))
-        i += 1
-    Err(Errno.NoMem)
+            g_vm[i].used = false
+            return Err(e)
+    g_vm[i].npt_next = 1
+    let pml4: u64 = *npt_phys(i)
+    if on_vmx()
+        g_vm[i].nested_cr3 = vmx_eptp(pml4)
+    else
+        g_vm[i].nested_cr3 = pml4
+    Ok(slot_id(i, g_vm[i].generation))
 
 # Release `id`, its vCPUs and their VMCB pages, and its nested-page pool.
 # Its id and its vCPUs' ids die with it. False when `id` is not a live VM.
@@ -499,15 +525,12 @@ pub fn vm_free(id: i64) -> bool
     let vm: i64 = vm_index(id)
     if vm < 0
         return false
-    var c: i64 = 0
-    while c < VCPU_MAX
+    for c in 0..VCPU_CAP
         if g_vcpu[c].used and g_vcpu[c].vm == id
             vcpu_release(c)
-        c += 1
     free_npt(vm)
     if g_vm[vm].msrpm != 0
-        pmm_free_page(g_vm[vm].msrpm)
-        pmm_free_page(g_vm[vm].msrpm + VM_PAGE)
+        free_run(g_vm[vm].msrpm, MSRPM_PAGES)
         g_vm[vm].msrpm = 0
     g_vm[vm].used = false
     g_vm[vm].dead = true
@@ -518,22 +541,17 @@ pub fn vm_free(id: i64) -> bool
 # Process `owner` is exiting: free every VM it made, while its pages are
 # still its own (nested tables point at them).
 pub fn vm_process_end(owner: u64)
-    for i in 0..VM_MAX
+    for i in 0..VM_CAP
         if g_vm[i].used and g_vm[i].owner == owner
             vm_free(slot_id(i, g_vm[i].generation))
 
 # How many VMs could be made now, all owners together.
 pub fn vm_free_slots() -> i64
     var n: i64 = 0
-    for i in 0..VM_MAX
+    for i in 0..vm_limit()
         if not g_vm[i].used
             n += 1
     n
-
-fn map_errno(e: VmMapError) -> Errno
-    match e
-        Empty | Align | Overflow | Overlap => Errno.Inval
-        Full => Errno.NoMem
 
 fn aligned_page(n: u64) -> bool
     (n & (VM_PAGE - 1)) == 0
@@ -552,7 +570,7 @@ fn host_pte(user: u64, page: u64) -> Option<u64>
 # `user`. Those frames are named by nested leaves, so the owner may not
 # free them while the VM lives.
 pub fn vm_lends_user(owner: u64, user: u64, bytes: u64) -> bool
-    for i in 0..VM_MAX
+    for i in 0..VM_CAP
         if g_vm[i].used and g_vm[i].owner == owner and g_vm[i].map.lends(user, bytes)
             return true
     false
@@ -561,52 +579,45 @@ pub fn vm_lends_user(owner: u64, user: u64, bytes: u64) -> bool
 # its own host frame: anonymous memory is not one physical run. The user
 # range has to be readable and the caller the VM's creator; a page the
 # owner cannot write is read-only to the guest too. munmap refuses the
-# range while the VM lives, a failed map's included. Err(Inval) when `id`
-# is no live VM, Err(Fault) when the VM has ended, Err(Perm) when the
-# caller did not make it.
-pub fn vm_map_user(id: i64, gpa: u64, user: u64, len: u64) -> Result<(), Errno>
+# range while the VM lives, a failed map's included. NoSuchVm when `id`
+# is no live VM, Ended when the VM has stopped, NotOwner when the caller
+# did not make it, GuestTooLarge when the VM's spans would pass
+# VM_GUEST_BYTES_MAX.
+pub fn vm_map_user(id: i64, gpa: u64, user: u64, len: u64) -> Result<(), VmError>
     let vm: i64 = vm_index(id)
     if vm < 0
-        return Err(Errno.Inval)
+        return Err(VmError.NoSuchVm)
     if g_vm[vm].dead
-        return Err(Errno.Fault)
+        return Err(VmError.Ended)
     if proc_current_pid() != g_vm[vm].owner
-        return Err(Errno.Perm)
+        return Err(VmError.NotOwner)
     if len == 0 or not aligned_page(gpa) or not aligned_page(user) or not aligned_page(len)
-        return Err(Errno.Inval)
-    if len / VM_PAGE > MAP_PAGES_MAX
-        return Err(Errno.Inval)
+        return Err(VmError.BadRange)
+    if len > VM_GUEST_BYTES_MAX - g_vm[vm].map.mapped_bytes()
+        return Err(VmError.GuestTooLarge)
     if uptr_check_read(user as *u8, len) != 0
-        return Err(Errno.Fault)
+        return Err(VmError.Unreadable)
     let pages: u64 = len / VM_PAGE
     let host0: u64 = match host_pte(user, 0)
         Some(pte) => pte & PTE_ADDR_MASK
-        None => return Err(Errno.Fault)
+        None => return Err(VmError.Unreadable)
     # The span goes in before any leaf: munmap reads it, so no leaf ever
     # names a frame the map does not record.
     match g_vm[vm].map.add(gpa, user, host0, len)
         Ok(_) => pass
-        Err(e) => return Err(map_errno(e))
-    var p: u64 = 0
-    while p < pages
+        Err(e) => return Err(VmError.Span(e))
+    for p in 0..pages
         let pte: u64 = match host_pte(user, p)
             Some(e) => e
-            None => return Err(Errno.Fault)
+            None => return Err(VmError.Unreadable)
         let writable: bool = (pte & PTE_WRITABLE) != 0
-        let hpa: u64 = pte & PTE_ADDR_MASK
-        let mapped: Result<(), Errno> = map_one(vm, gpa + p * VM_PAGE, hpa, writable)
-        match mapped
-            Ok(_) => pass
-            Err(e) => return Err(e)
-        p += 1
+        map_one(vm, gpa + p * VM_PAGE, pte & PTE_ADDR_MASK, writable)?
     if not g_vm[vm].has_guest
         g_vm[vm].has_guest = true
         g_vm[vm].guest_base = gpa
-        var c: i64 = 0
-        while c < VCPU_MAX
+        for c in 0..VCPU_CAP
             if g_vcpu[c].used and g_vcpu[c].vm == id
                 program_vcpu(c)
-            c += 1
     Ok(())
 
 # VMXON, then the VMCS: revision, controls, and the EPT pointer. The guest
@@ -621,46 +632,50 @@ fn arm_vmx_vcpu(vi: i64) -> bool
         return false
     program_vmx(vi)
 
-# The id of a new vCPU of `vm_id`, or None when the VMCB page is unavailable.
-pub fn vcpu_alloc(vm_id: i64) -> Option<i64>
+fn free_vcpu_slot() -> Option<i64>
+    for i in 0..vcpu_limit()
+        if not g_vcpu[i].used
+            return Some(i)
+    None
+
+# The id of a new vCPU of `vm_id`. NoSuchVm when the VM is gone,
+# NoBackend when SVM or VMX cannot be switched on or the VMCS set up,
+# NoVcpuSlot at the host's limit, OutOfPages without a VMCB page.
+pub fn vcpu_alloc(vm_id: i64) -> Result<i64, VmError>
     if vm_index(vm_id) < 0
-        return None
+        return Err(VmError.NoSuchVm)
     if on_vmx()
         if not vmx_host_on()
-            return None
+            return Err(VmError.NoBackend)
     else if not svm_host_on()
-        return None
-    var i: i64 = 0
-    while i < VCPU_MAX
-        if not g_vcpu[i].used
-            let page: u64 = pmm_alloc_page()
-            if page == 0
-                return None
-            g_vcpu[i].used = true
-            g_vcpu[i].vm = vm_id
-            g_vcpu[i].vmcb_phys = page
-            g_vcpu[i].vmcb_virt = phys_to_virt(page)
-            g_vcpu[i].rip_pinned = false
-            g_vcpu[i].timer_armed = false
-            g_vcpu[i].inject = false
-            g_vcpu[i].raise_ud = false
-            g_vcpu[i].launched = false
-            g_vcpu[i].timer_vector = 0
-            g_vcpu[i].inject_vector = 0
-            g_vcpu[i].timer_deadline = 0
-            var g: i64 = 0
-            while g < GPR_COUNT
-                g_vcpu[i].gpr[g] = 0
-                g += 1
-            if on_vmx()
-                if not arm_vmx_vcpu(i)
-                    vcpu_release(i)
-                    return None
-            else
-                fill_vmcb(i)
-            return Some(slot_id(i, g_vcpu[i].generation))
-        i += 1
-    None
+        return Err(VmError.NoBackend)
+    let i: i64 = match free_vcpu_slot()
+        Some(n) => n
+        None => return Err(VmError.NoVcpuSlot)
+    let page: u64 = pmm_alloc_page()
+    if page == 0
+        return Err(VmError.OutOfPages)
+    g_vcpu[i].used = true
+    g_vcpu[i].vm = vm_id
+    g_vcpu[i].vmcb_phys = page
+    g_vcpu[i].vmcb_virt = phys_to_virt(page)
+    g_vcpu[i].rip_pinned = false
+    g_vcpu[i].timer_armed = false
+    g_vcpu[i].inject = false
+    g_vcpu[i].raise_ud = false
+    g_vcpu[i].launched = false
+    g_vcpu[i].timer_vector = 0
+    g_vcpu[i].inject_vector = 0
+    g_vcpu[i].timer_deadline = 0
+    for g in 0..GPR_COUNT
+        g_vcpu[i].gpr[g] = 0
+    if on_vmx()
+        if not arm_vmx_vcpu(i)
+            vcpu_release(i)
+            return Err(VmError.NoBackend)
+    else
+        fill_vmcb(i)
+    Ok(slot_id(i, g_vcpu[i].generation))
 
 # Release one vCPU and its VMCB page. The VM stays.
 pub fn vcpu_drop(id: i64)
@@ -733,7 +748,7 @@ pub fn vm_timer_arm(vector: u64, cycles: u64) -> i64
     if vector < 1 or vector > 255 or cycles == 0
         return Errno.Inval as i64
     let vi: i64 = g_run_vcpu
-    if vi < 0 or vi >= VCPU_MAX or not g_vcpu[vi].used
+    if vi < 0 or vi >= VCPU_CAP or not g_vcpu[vi].used
         return Errno.Inval as i64
     var wait: u64 = cycles
     if wait > TIMER_CAP
