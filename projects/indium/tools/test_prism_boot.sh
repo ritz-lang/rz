@@ -549,9 +549,11 @@ run_home_persist_stage() {
 
 # The Makefile side of AGAST #6083's TESTS requirement: `make prism-image`
 # must never touch PRISM_STORAGE. A separate script (it needs its own
-# `make` invocations, not QEMU) that this gate runs too.
+# `make` invocations, not QEMU) that this gate runs too. It builds with the
+# OS layer's compiler, so its first build reuses the objects build_os.sh left
+# in the tree instead of recompiling the kernel and every package.
 run_home_rebuild_check() {
-    bash "$SCRIPT_DIR/test_prism_home_rebuild.sh"
+    COMPILER="$OS_COMPILER" bash "$SCRIPT_DIR/test_prism_home_rebuild.sh"
 }
 
 # M1.5: the split session (prismd + one fullscreen prismterm). prism_m1.py
