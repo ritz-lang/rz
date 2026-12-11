@@ -390,6 +390,27 @@ pub fn main() -> i32
         return 3
     return 1
 """,
+    # Float operator initializers fold at f64: ritz0 refused
+    # `96.0 / 72.0` with "Expression type 'FloatLit' cannot be evaluated".
+    "float_division": """\
+const PX_PER_PT: f64 = 96.0 / 72.0
+
+pub fn main() -> i32
+    if PX_PER_PT > 1.333 and PX_PER_PT < 1.334
+        return 3
+    return 1
+""",
+    # ritz0 alone folds a float const naming another const, mixing in an
+    # integer literal or negating a group (test_const_eval.py): ritz1 emits
+    # those operands with the wrong LLVM type.
+    "f32_float_product": """\
+const G: f32 = 1.25 * 2.0
+
+pub fn main() -> i32
+    if G == 2.5
+        return 3
+    return 1
+""",
 }
 
 # A const in the main file built from an imported one: resolvable only once the

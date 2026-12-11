@@ -2423,6 +2423,14 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if isinstance(cval, int) and isinstance(cty, ir.IntType)
         }
 
+    def _known_float_consts(self) -> Dict[str, float]:
+        """Every float const known so far, by name, for evaluate_float."""
+        return {
+            cname: cval for cname, (cval, cty) in self.constants.items()
+            if isinstance(cval, (int, float))
+            and isinstance(cty, (ir.FloatType, ir.DoubleType))
+        }
+
     def _u64_const_names(self) -> List[str]:
         """The consts declared `u64`, which a fold must not read as signed."""
         return [n for n, t in self.const_ritz_types.items()
@@ -2453,14 +2461,22 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         """
         u64_names = self._u64_const_names()
         while pending:
-            evaluator = ConstEvaluator(self._known_int_consts(), u64_names)
+            evaluator = ConstEvaluator(self._known_int_consts(), u64_names,
+                                       self._known_float_consts())
             stuck = []
             for item, ty in pending:
                 try:
                     value = evaluator.evaluate(item.value)
                 except ConstEvalError:
-                    stuck.append((item, ty))
-                    continue
+                    # `96.0 / 72.0`, `PX_PER_IN / 2.54`: folded at f64.
+                    if not isinstance(ty, (ir.FloatType, ir.DoubleType)):
+                        stuck.append((item, ty))
+                        continue
+                    try:
+                        value = evaluator.evaluate_float(item.value)
+                    except ConstEvalError:
+                        stuck.append((item, ty))
+                        continue
                 if isinstance(ty, ir.IntType):
                     value = self._wrap_to_int_type(value, ty)
                     evaluator.add_constant(item.name, value)
@@ -2469,14 +2485,21 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     continue
                 # A float const keeps the integer, as `const F: f64 = 2`
                 # does; it is not an operand for other integer consts.
+                if not isinstance(ty, ir.IntType):
+                    evaluator.float_constants[item.name] = value
                 self._define_const(item.name, (value, ty))
             if len(stuck) == len(pending):
                 item, ty = stuck[0]
                 if not isinstance(ty, (ir.IntType, ir.FloatType, ir.DoubleType)):
                     reason = "only numeric consts may have a computed value"
                 else:
+                    probe = ConstEvaluator(evaluator.constants,
+                                           float_constants=evaluator.float_constants)
                     try:
-                        ConstEvaluator(evaluator.constants).evaluate(item.value)
+                        if isinstance(ty, ir.IntType):
+                            probe.evaluate(item.value)
+                        else:
+                            probe.evaluate_float(item.value)
                         reason = "circular definition"
                     except ConstEvalError as e:
                         reason = str(e)
