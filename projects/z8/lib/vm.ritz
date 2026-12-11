@@ -92,6 +92,7 @@ struct Frame
     strict: bool
     handlers: Vec<Handler>      # innermost last
     args: Vec<Value>            # every argument, kept only for an `arguments` object
+    generator: i64              # the generator record this frame runs, or -1
 
 # An open `try`: where a throw resumes, the register the thrown value lands
 # in, and the scope record that was current when the `try` began.
@@ -125,6 +126,8 @@ struct Keys
     prototype: PropertyKey
     constructor: PropertyKey
     name: PropertyKey
+    value: PropertyKey
+    done: PropertyKey
     message: PropertyKey
     value_of: PropertyKey
     to_string: PropertyKey
@@ -142,6 +145,7 @@ struct VmState<H: Host>
     host: H
     keys: Keys
     forwarders: Forwarders
+    generators: Generators
     functions: FunctionTable
     program_base: Vec<i64>      # per code index: the code index of its program's function 0
     scopes: ScopeArena
@@ -168,6 +172,9 @@ pub fn vm_new<H: Host>(host: H, max_depth: i64, max_heap_bytes: i64) -> Result<V
     let forwarders: Forwarders = match install_forwarders(@&realm)
         Ok(found) => found
         Err(cause) => return Err(realm_fault(cause))
+    let generators: Generators = match install_generators(@&realm)
+        Ok(found) => found
+        Err(cause) => return Err(realm_fault(cause))
     Ok(Vm<H> {
         state: VmState<H> {
             realm: realm,
@@ -176,6 +183,7 @@ pub fn vm_new<H: Host>(host: H, max_depth: i64, max_heap_bytes: i64) -> Result<V
             host: host,
             keys: keys,
             forwarders: forwarders,
+            generators: generators,
             functions: FunctionTable.new(),
             program_base: vec_new<i64>(),
             scopes: ScopeArena.new(),
@@ -216,6 +224,48 @@ fn forwarder(realm: @&Intrinsics, holder: HeapHandle, name: StrView,
     realm.define(holder, name, Value.from_object(function))?
     Ok(function)
 
+# The generators the machine has made: the prototype every generator object
+# links to and its `next`, a record per generator (by its object's handle
+# index), the frames of the suspended ones, and whether the last nested run
+# ended at a `yield` rather than a return.
+struct Generators
+    prototype: HeapHandle
+    next: HeapHandle
+    records: Vec<GeneratorRecord>
+    by_object: HashMap<i64, i64>
+    parked: Vec<Frame>
+    yielded: bool
+
+# Where one generator is: its state, the slot in `parked` holding its frame
+# while it is suspended, and the register the value `next` sends lands in.
+struct GeneratorRecord
+    status: GeneratorStatus
+    parked_at: i64
+    resume_reg: i64
+
+enum GeneratorStatus
+    SuspendedStart              # made, its body not yet begun
+    SuspendedYield              # stopped at a `yield`
+    Running
+    Completed
+
+const NO_GENERATOR: i64 = -1
+const NO_RESUME_REG: i64 = -1
+
+# Make the generator prototype and its `next`.
+fn install_generators(realm: @&Intrinsics) -> Result<Generators, BuiltinError>
+    let prototype: HeapHandle = realm.new_object_with(realm.object_prototype())?
+    let next: HeapHandle = realm.define_function("next", 1, false)?
+    realm.define(prototype, "next", Value.from_object(next))?
+    Ok(Generators {
+        prototype: prototype,
+        next: next,
+        records: vec_new<GeneratorRecord>(),
+        by_object: hashmap_new<i64, i64>(),
+        parked: vec_new<Frame>(),
+        yielded: false
+    })
+
 fn realm_fault(cause: BuiltinError) -> Fault
     match builtin_failure(cause)
         NativeFailure.OutOfMemory => Fault.OutOfMemory
@@ -227,6 +277,8 @@ fn machine_keys(realm: @&Intrinsics) -> Result<Keys, BuiltinError>
         prototype: PropertyKey.string(realm.name_id("prototype")?),
         constructor: PropertyKey.string(realm.name_id("constructor")?),
         name: PropertyKey.string(realm.name_id("name")?),
+        value: PropertyKey.string(realm.name_id("value")?),
+        done: PropertyKey.string(realm.name_id("done")?),
         message: PropertyKey.string(realm.name_id("message")?),
         value_of: PropertyKey.string(realm.name_id("valueOf")?),
         to_string: PropertyKey.string(realm.name_id("toString")?)
@@ -506,7 +558,7 @@ fn step<H: Host>(s: @&VmState<H>, f: i64, base: i64) -> Result<Flow, Abrupt>
         Family.Return =>
             let v: Value = get_reg(s, f, insn.a as i64)?
             return finish_frame(s, base, v)
-        Family.Suspend => return Err(internal("suspend outside a generator"))
+        Family.Suspend => return suspend_frame(s, f, base, insn)
         Family.Load => load_step(s, f, code_index, insn)?
         Family.Jump => jump_step(s, f, code_len, insn)?
         Family.Operator => operator_step(s, f, insn)?
@@ -656,7 +708,7 @@ fn call_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> R
 
 # True when `value` is a function a call can run.
 fn is_callable<H: Host>(s: @VmState<H>, value: Value) -> bool
-    if forward_of(s, value).is_some()
+    if forward_of(s, value).is_some() or is_generator_next(s, value)
         return true
     s.natives.find(value).is_some() or s.functions.resolve(value).is_some()
 
@@ -1086,6 +1138,8 @@ fn push_call<H: Host>(s: @&VmState<H>, spec: CallSpec) -> Result<CallOutcome, Ab
     match forward_of(s, spec.callee)
         Some(forward) => return push_forwarded(s, spec, forward)
         None => pass
+    if is_generator_next(s, spec.callee)
+        return Ok(CallOutcome.Done(generator_next(s, spec.this, spec.args)?))
     match s.natives.find(spec.callee)
         Some(native) =>
             let v: Value = run_native(s, native, spec.this, spec.args)?
@@ -1098,7 +1152,7 @@ fn push_call<H: Host>(s: @&VmState<H>, spec: CallSpec) -> Result<CallOutcome, Ab
         Normal => pass
         Method => pass
         Arrow => pass
-        Generator => return Err(internal("a generator needs the state machine"))
+        Generator => pass
         Async => return Err(internal("an async function needs the job queue"))
         AsyncGenerator => return Err(internal("an async generator needs the job queue"))
         Native => return Err(internal("no host function is bound"))
@@ -1145,9 +1199,105 @@ fn push_call<H: Host>(s: @&VmState<H>, spec: CallSpec) -> Result<CallOutcome, Ab
         constructing: constructing,
         strict: info.strict,
         handlers: vec_new<Handler>(),
-        args: all_args
+        args: all_args,
+        generator: NO_GENERATOR
     })
+    if info.kind == FunctionKind.Generator
+        return start_generator(s)
     Ok(CallOutcome.Pushed)
+
+# The generator function whose frame is on top has been called: park the
+# frame and hand back the generator object that will run it.
+fn start_generator<H: Host>(s: @&VmState<H>) -> Result<CallOutcome, Abrupt>
+    var frame: Frame = s.stack.pop()
+    let record: i64 = s.generators.records.len
+    frame.generator = record
+    let object: HeapHandle = realm_try(s, s.realm.new_object_with(Some(s.generators.prototype)))?
+    s.generators.records.push(GeneratorRecord {
+        status: GeneratorStatus.SuspendedStart,
+        parked_at: s.generators.parked.len,
+        resume_reg: NO_RESUME_REG
+    })
+    s.generators.parked.push(frame)
+    s.generators.by_object.insert(object.index(), record)
+    Ok(CallOutcome.Done(Value.from_object(object)))
+
+fn is_generator_next<H: Host>(s: @VmState<H>, value: Value) -> bool
+    value.tag == ValueTag.Object and same_handle(value.payload, s.generators.next)
+
+# The generator record of the generator object `value`, if it is one.
+fn generator_record<H: Host>(s: @VmState<H>, value: Value) -> Option<i64>
+    if value.tag != ValueTag.Object
+        return None
+    s.generators.by_object.get(value.payload.index())
+
+# Take generator `record`'s parked frame out of `parked`.
+fn unpark<H: Host>(s: @&VmState<H>, record: i64) -> Frame
+    let at: i64 = s.generators.records[record].parked_at
+    let last: i64 = s.generators.parked.len - 1
+    if at != last
+        s.generators.parked.swap(at, last)
+        let moved: i64 = s.generators.parked[at].generator
+        s.generators.records[moved].parked_at = at
+    s.generators.parked.pop()
+
+# Generator.prototype.next(value): run the generator to its next `yield` or
+# its end, with `value` as the result of the `yield` it stopped at.
+fn generator_next<H: Host>(s: @&VmState<H>, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let record: i64 = match generator_record(s, this)
+        Some(found) => found
+        None => return Err(raise(s, ErrorClass.TypeError,
+                                 "next method called on incompatible receiver"))
+    match s.generators.records[record].status
+        GeneratorStatus.Running =>
+            return Err(raise(s, ErrorClass.TypeError, "Generator is already running"))
+        GeneratorStatus.Completed =>
+            return iteration_result(s, Value.from_undefined(), true)
+        GeneratorStatus.SuspendedStart => pass
+        GeneratorStatus.SuspendedYield => pass
+    if s.stack.len >= s.max_depth
+        return Err(raise(s, ErrorClass.RangeError, "Maximum call stack size exceeded"))
+    let resume_reg: i64 = s.generators.records[record].resume_reg
+    let base: i64 = s.stack.len
+    s.stack.push(unpark(s, record))
+    s.generators.records[record].status = GeneratorStatus.Running
+    if resume_reg != NO_RESUME_REG
+        set_reg(s, base, resume_reg, if args.len > 0 then args[0] else Value.from_undefined())?
+    s.generators.yielded = false
+    let outcome: Result<Value, Abrupt> = run_nested(s, base)
+    let yielded: bool = s.generators.yielded
+    s.generators.yielded = false
+    match outcome
+        Ok(v) =>
+            if yielded
+                return iteration_result(s, v, false)
+            s.generators.records[record].status = GeneratorStatus.Completed
+            iteration_result(s, v, true)
+        Err(abrupt) =>
+            s.generators.records[record].status = GeneratorStatus.Completed
+            Err(abrupt)
+
+# `yield` at frame `f`, the generator frame `next` pushed at `base`: park the
+# frame and end the nested run with the yielded value.
+fn suspend_frame<H: Host>(s: @&VmState<H>, f: i64, base: i64, insn: Insn) -> Result<Flow, Abrupt>
+    if f != base or s.stack[f].generator == NO_GENERATOR
+        return Err(internal("suspend outside a generator"))
+    let value: Value = get_reg(s, f, insn.a as i64)?
+    let frame: Frame = s.stack.pop()
+    let record: i64 = frame.generator
+    s.generators.records[record].status = GeneratorStatus.SuspendedYield
+    s.generators.records[record].resume_reg = insn.b as i64
+    s.generators.records[record].parked_at = s.generators.parked.len
+    s.generators.parked.push(frame)
+    s.generators.yielded = true
+    Ok(Flow.Finished(Completion.Normal(value)))
+
+# An iterator result object: `{ value, done }`.
+fn iteration_result<H: Host>(s: @&VmState<H>, value: Value, done: bool) -> Result<Value, Abrupt>
+    let object: HeapHandle = realm_try(s, s.realm.new_object_with(s.realm.object_prototype()))?
+    realm_try(s, s.realm.object_set(object, s.keys.value, value))?
+    realm_try(s, s.realm.object_set(object, s.keys.done, Value.from_bool(done)))?
+    Ok(Value.from_object(object))
 
 # Call `callee` with `this` and `args` and run it to its value: the path a
 # conversion, a getter or a setter takes back into JavaScript.
@@ -1398,7 +1548,12 @@ fn make_closure_at<H: Host>(s: @&VmState<H>, f: i64, code_index: i64,
     let lexical: bool = match s.functions.code_at(code)
         Some(found) => found.has_lexical_this()
         None => return Err(internal("MakeClosure names no function"))
-    let kind: FunctionKind = if lexical then FunctionKind.Arrow else FunctionKind.Normal
+    let generator: bool = match s.functions.code_at(code)
+        Some(found) => found.is_generator()
+        None => false
+    var kind: FunctionKind = if lexical then FunctionKind.Arrow else FunctionKind.Normal
+    if generator
+        kind = FunctionKind.Generator
     new_function_value(s, BoundCode {
         code: code,
         env: s.stack[f].scope,
