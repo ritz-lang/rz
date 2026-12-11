@@ -1,0 +1,295 @@
+# Paths over the pool: the whole-file and namespace operations of Volume on a
+# pool formatted on simulated devices, what survives a commit and a remount,
+# and each refusal.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import goliath.inode { InodeKind }
+import goliath.pool_mount { PoolDevices, PoolSpace }
+import goliath.txg { Groups }
+import goliath.volume { Volume, VolumeError, VolumeStat, MODE_DIR, MODE_FILE, MODE_LINK }
+import test.support.file_volume { bytes_of, same }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { formatted_set, opened, checks_clean }
+
+type Vol = Volume<PoolDevices<SimLabels>, PoolSpace>
+
+const T1: i64 = 1000
+const T2: i64 = 2000
+
+[[test_helper]]
+fn fresh() -> Vol
+    match Volume.open(opened(formatted_set(1)), T1)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "the volume opens"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn reopened(v: Vol) -> Vol
+    var g: Groups<PoolDevices<SimLabels>, PoolSpace> = v.into_groups()
+    match g.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
+    let devs: Vec<SimLabels> = g.close().close()
+    match Volume.open(opened(devs), T2)
+        Ok(again) => again
+        Err(_) =>
+            assert false, "the volume opens again"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn wrote(v: @&Vol, path: StrView, data: @Vec<u8>)
+    match v.write(path, data[0..data.len()], None, false, T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+
+[[test_helper]]
+fn made(v: @&Vol, path: StrView)
+    match v.make_dir(path, MODE_DIR, T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "mkdir"
+
+fn label(e: VolumeError) -> StrView
+    match e
+        VolumeError.BadPath => "BadPath"
+        VolumeError.Name(_) => "Name"
+        VolumeError.NotFound => "NotFound"
+        VolumeError.Exists => "Exists"
+        VolumeError.NotEmpty => "NotEmpty"
+        VolumeError.NotADirectory => "NotADirectory"
+        VolumeError.IsADirectory => "IsADirectory"
+        VolumeError.NotAFile => "NotAFile"
+        VolumeError.NotALink => "NotALink"
+        VolumeError.Loop => "Loop"
+        VolumeError.Full => "Full"
+        VolumeError.TooManyLinks => "TooManyLinks"
+        VolumeError.TooLarge => "TooLarge"
+        VolumeError.NoSpace => "NoSpace"
+        VolumeError.Io => "Io"
+
+[[test_helper]]
+fn refused<T>(r: Result<T, VolumeError>, want: VolumeError, note: StrView)
+    match r
+        Ok(_) =>
+            eprintln("volume: {note}")
+            assert false, "the operation is refused"
+        Err(got) =>
+            let same_label: bool = label(got).eq(label(want))
+            if not same_label
+                eprintln("volume: {note}: got {label(got)}, want {label(want)}")
+            assert same_label, "the refusal"
+
+[[test_helper]]
+fn read_back(v: @&Vol, path: StrView) -> Vec<u8>
+    match v.read(path)
+        Ok(d) => d
+        Err(_) =>
+            assert false, "read"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn stat_at(v: @&Vol, path: StrView) -> VolumeStat
+    match v.stat(path)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "stat"
+            unreachable("the assert stops the test")
+
+[[test]]
+fn test_volume_empty_pool_has_a_root_directory() -> i32
+    var v: Vol = fresh()
+    let st: VolumeStat = stat_at(@&v, "/")
+    assert st.kind == InodeKind.Directory, "the root is a directory"
+    assert st.mode == MODE_DIR, "mode 0755"
+    match v.entries("/")
+        Ok(list) =>
+            assert list.len() == 0, "nothing in it"
+        Err(_) =>
+            assert false, "list the root"
+    0
+
+[[test]]
+fn test_volume_inline_and_record_files_read_back_and_survive_a_remount() -> i32
+    var v: Vol = fresh()
+    let small: Vec<u8> = bytes_of(100, 1)
+    let large: Vec<u8> = bytes_of(50000, 2)
+    wrote(@&v, "/small", @small)
+    wrote(@&v, "/large", @large)
+    same(@read_back(@&v, "/small"), @small)
+    same(@read_back(@&v, "/large"), @large)
+    var again: Vol = reopened(v)
+    same(@read_back(@&again, "/small"), @small)
+    same(@read_back(@&again, "/large"), @large)
+    assert stat_at(@&again, "/large").size == 50000, "size"
+    assert stat_at(@&again, "/small").mode == MODE_FILE, "default mode"
+    checks_clean(again.groups().device().all())
+    0
+
+[[test]]
+fn test_volume_rewrite_replaces_contents_and_sets_mode() -> i32
+    var v: Vol = fresh()
+    wrote(@&v, "/f", @bytes_of(20000, 3))
+    let shorter: Vec<u8> = bytes_of(10, 4)
+    match v.write("/f", shorter[0..10], Some(0x180), false, T2)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "rewrite"
+    same(@read_back(@&v, "/f"), @shorter)
+    let st: VolumeStat = stat_at(@&v, "/f")
+    assert st.mode == 0x180, "mode 0600"
+    assert st.mtime_ns == T2, "mtime moves"
+    refused(v.write("/f", shorter[0..10], None, true, T2), VolumeError.Exists, "excl")
+    0
+
+[[test]]
+fn test_volume_nested_directories_list_and_remove() -> i32
+    var v: Vol = fresh()
+    made(@&v, "/a")
+    made(@&v, "/a/b")
+    made(@&v, "/a/b/c")
+    wrote(@&v, "/a/b/c/leaf", @bytes_of(10, 1))
+    wrote(@&v, "/a/b/other", @bytes_of(5000, 1))
+    match v.entries("/a/b")
+        Ok(list) =>
+            assert list.len() == 2, "c and other"
+        Err(_) =>
+            assert false, "list"
+    refused(v.remove_dir("/a/b/c", T1), VolumeError.NotEmpty, "rmdir with a file")
+    refused(v.remove_dir("/a/b/c/leaf", T1), VolumeError.NotADirectory, "rmdir of a file")
+    refused(v.remove("/a/b/c", T1), VolumeError.IsADirectory, "unlink of a directory")
+    match v.remove("/a/b/c/leaf", T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "unlink"
+    match v.remove_dir("/a/b/c", T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "rmdir"
+    refused(v.stat("/a/b/c"), VolumeError.NotFound, "removed")
+    0
+
+[[test]]
+fn test_volume_rename_and_hard_link_keep_one_inode() -> i32
+    var v: Vol = fresh()
+    let data: Vec<u8> = bytes_of(9000, 5)
+    wrote(@&v, "/x", @data)
+    match v.make_dir("/d", 0x1ED, T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "mkdir"
+    match v.move_to("/x", "/d/y", T2)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "rename"
+    refused(v.stat("/x"), VolumeError.NotFound, "moved away")
+    match v.hard_link("/d/y", "/z", T2)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "link"
+    assert stat_at(@&v, "/z").ino == stat_at(@&v, "/d/y").ino, "one inode"
+    assert stat_at(@&v, "/z").links == 2, "two links"
+    match v.remove("/d/y", T2)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "unlink one name"
+    same(@read_back(@&v, "/z"), @data)
+    refused(v.hard_link("/d", "/dd", T2), VolumeError.IsADirectory, "link of a directory")
+    0
+
+[[test]]
+fn test_volume_symlink_reads_back_and_is_found_by_first_link() -> i32
+    var v: Vol = fresh()
+    match v.make_dir("/real", 0x1ED, T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "mkdir"
+    match v.make_symlink("/real/l", "../elsewhere/target", T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "symlink"
+    let st: VolumeStat = stat_at(@&v, "/real/l")
+    assert st.kind == InodeKind.Symlink, "a link"
+    assert st.size == 19, "its target's length"
+    assert st.mode == MODE_LINK, "mode 0777"
+    match v.read_link("/real/l")
+        Ok(t) =>
+            assert t.len() == 19, "the target"
+            assert t[0] == '.', "starts with a dot"
+        Err(_) =>
+            assert false, "readlink"
+    match v.first_link("/real/l/more", false)
+        Ok(hit) =>
+            match hit
+                Some(h) =>
+                    assert h.end == 7, "through the link's name"
+                None =>
+                    assert false, "a link on the path"
+        Err(_) =>
+            assert false, "first_link"
+    match v.first_link("/real/l", false)
+        Ok(hit) =>
+            assert hit.is_none(), "the last name is not followed"
+        Err(_) =>
+            assert false, "first_link"
+    match v.first_link("/real/l", true)
+        Ok(hit) =>
+            assert hit.is_some(), "the last name is followed on request"
+        Err(_) =>
+            assert false, "first_link"
+    refused(v.read_link("/real"), VolumeError.NotALink, "readlink of a directory")
+    refused(v.read("/real/l"), VolumeError.NotAFile, "read of a link")
+    match v.remove("/real/l", T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a link unlinks"
+    var again: Vol = reopened(v)
+    refused(again.stat("/real/l"), VolumeError.NotFound, "gone after a remount")
+    0
+
+[[test]]
+fn test_volume_refuses_what_it_cannot_do() -> i32
+    var v: Vol = fresh()
+    wrote(@&v, "/f", @bytes_of(10, 1))
+    refused(v.stat("relative"), VolumeError.BadPath, "relative path")
+    let one: Vec<u8> = bytes_of(1, 1)
+    refused(v.write("/", one[0..1], None, false, T1), VolumeError.BadPath, "the root is no file")
+    refused(v.read("/missing"), VolumeError.NotFound, "missing")
+    refused(v.read("/f/under"), VolumeError.NotADirectory, "a file is no directory")
+    refused(v.read("/"), VolumeError.IsADirectory, "a directory has no bytes")
+    refused(v.make_dir("/f", 0x1ED, T1), VolumeError.Exists, "name taken")
+    refused(v.make_dir("/nope/sub", 0x1ED, T1), VolumeError.NotFound, "no parent")
+    refused(v.move_to("/missing", "/g", T1), VolumeError.NotFound, "rename of nothing")
+    0
+
+[[test]]
+fn test_volume_numbers_inodes_past_those_it_holds_after_a_remount() -> i32
+    var v: Vol = fresh()
+    wrote(@&v, "/one", @bytes_of(10, 1))
+    wrote(@&v, "/two", @bytes_of(10, 2))
+    var again: Vol = reopened(v)
+    wrote(@&again, "/three", @bytes_of(10, 3))
+    let a: u64 = stat_at(@&again, "/one").ino
+    let b: u64 = stat_at(@&again, "/two").ino
+    let c: u64 = stat_at(@&again, "/three").ino
+    assert c > a and c > b, "a new inode is above every old one"
+    assert again.newest_ns() == T1, "the newest mtime at open"
+    0
+
+[[test]]
+fn test_volume_set_mtime_changes_only_the_time() -> i32
+    var v: Vol = fresh()
+    wrote(@&v, "/f", @bytes_of(10, 1))
+    match v.set_mtime("/f", 777)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "set mtime"
+    let st: VolumeStat = stat_at(@&v, "/f")
+    assert st.mtime_ns == 777, "the time"
+    assert st.size == 10, "the size"
+    0

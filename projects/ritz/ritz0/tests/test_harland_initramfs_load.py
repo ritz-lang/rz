@@ -202,7 +202,7 @@ STUBS = {
     "drivers/virtio/blk.ritz": BLK_STUB,
     "arch/x86_64/tsc.ritz": TSC_STUB,
 }
-REAL = ["fs/kfs.ritz", "fs/persist.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "syscall/errno.ritz"]
+REAL = ["fs/kfs.ritz", "fs/persist.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/g2.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "syscall/errno.ritz"]
 
 
 # Each scenario is a module whose `run_<name>` is the scenario's program; `t`
@@ -465,9 +465,11 @@ import goliath.block_store { BlockDevice, block_store_save, block_store_load }
 import ritzlib.result
 import goliath.namespace { Namespace, namespace_new, namespace_write, namespace_mkdir }
 import goliath.error { ErrorCode }
+import goliath.import_g1 { load_namespace }
+import fs.g2 { KernelVolume, g2_open }
 import syscall.errno { Errno }
 
-var g_store_disk: [1048576]u8
+var g_store_disk: [25165824]u8
 var g_boot_tar: [65536]u8
 var g_boot_tar_len: u64 = 0
 
@@ -496,7 +498,7 @@ fn write_image() -> i32
         return 41
     if namespace_write(@ns, "/boots", @one_bytes) != ErrorCode.Ok
         return 42
-    let dev: BlockDevice = BlockDevice { dev: 0 as *u8, sectors: 2048, read: disk_read, write: disk_write, flush: disk_flush }
+    let dev: BlockDevice = BlockDevice { dev: 0 as *u8, sectors: 49152, read: disk_read, write: disk_write, flush: disk_flush }
     if block_store_save(@dev, @ns).is_err()
         return 43
     0
@@ -529,7 +531,7 @@ pub fn run_two_phase() -> i32
         return 95
 
     blk_stub_inject(false)
-    blk_stub_set(@g_store_disk[0], 1048576)
+    blk_stub_set(@g_store_disk[0], 25165824)
     let built: i32 = write_image()
     if built != 0
         return built
@@ -562,12 +564,17 @@ pub fn run_two_phase() -> i32
         return 8
     if not file_is(kfs_persist_get(), "/boots", "2")
         return 9
-    # The save left the same image the next boot would load.
+    # The save left the same pool the next boot would load.
     let store: MemoryBlobStore = memory_store_new()
     var ns: Namespace = namespace_new(@store)
-    let dev: BlockDevice = BlockDevice { dev: 0 as *u8, sectors: 2048, read: disk_read, write: disk_write, flush: disk_flush }
-    if block_store_load(@dev, @store, @ns) != ErrorCode.Ok
-        return 10
+    let dev: BlockDevice = BlockDevice { dev: 0 as *u8, sectors: 49152, read: disk_read, write: disk_write, flush: disk_flush }
+    match g2_open(@dev, 1)
+        Ok(opened) =>
+            var again: KernelVolume = opened
+            if load_namespace(@&again.v, @ns).is_err()
+                return 10
+        Err(_) =>
+            return 10
     if not file_is(@ns, "/boots", "2")
         return 11
     0

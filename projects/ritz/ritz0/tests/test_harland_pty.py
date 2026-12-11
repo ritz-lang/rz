@@ -34,6 +34,15 @@ LDISC = KERNEL_SRC / "tty" / "ldisc.ritz"
 PTY = KERNEL_SRC / "tty" / "pty.ritz"
 ERRNO = KERNEL_SRC / "syscall" / "errno.ritz"
 
+HEAP_STUB = """\
+var g_arena: [2097152]u8
+
+pub fn kalloc(size: u64) -> *u8
+    if size > 2097152
+        return 0 as *u8
+    @g_arena[0]
+"""
+
 PROGRAM = """\
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr, span_from_strview }
@@ -283,6 +292,10 @@ def test_pty_pair(tmp_path):
     for src, rel in [(ERRNO, "syscall/errno.ritz"), (LDISC, "tty/ldisc.ritz"), (PTY, "tty/pty.ritz")]:
         (tree / rel).parent.mkdir(parents=True, exist_ok=True)
         (tree / rel).write_text(src.read_text())
+    # The pty table is allocated at its first use (kalloc); the host has no
+    # kernel heap, so a zeroed static arena stands in for it.
+    (tree / "mm").mkdir(parents=True, exist_ok=True)
+    (tree / "mm" / "heap.ritz").write_text(HEAP_STUB)
     (tmp_path / "t.ritz").write_text(PROGRAM)
     env = dict(os.environ, RITZ_PATH=f"{tree}:{RITZ_ROOT}:{tmp_path}")
     # Span.copy_from's memmove is ritzlib/str.ritz's, and the tests' StrView
@@ -290,6 +303,7 @@ def test_pty_pair(tmp_path):
     units = [(tmp_path / "t.ritz", "t", ())] + [
         (tree / rel, Path(rel).stem, ("--no-runtime",)) for _, rel in
         [(ERRNO, "syscall/errno.ritz"), (LDISC, "tty/ldisc.ritz"), (PTY, "tty/pty.ritz")]] + [
+        (tree / "mm" / "heap.ritz", "heap", ("--no-runtime",))] + [
         (RITZ_ROOT / "ritzlib" / name, name[:-5], ("--no-runtime",))
         for name in ("str.ritz", "span.ritz", "ascii.ritz", "strview.ritz")]
     objs = []
@@ -431,7 +445,7 @@ def test_the_pty_table_is_sized_for_a_desktop():
     allocator that scans it."""
     pty = PTY.read_text()
     assert re.search(r"^pub const PTY_MAX: i32 = 64$", pty, re.M)
-    assert re.search(r"^var g_ptys: \[PTY_MAX\]Pty$", pty, re.M), \
-        "one Pty per pair, indexed by the number pty_create returns"
+    assert re.search(r"^var g_ptys: \*Pty = ", pty, re.M), \
+        "one Pty per pair, allocated at first use so the table is not kernel BSS"
     create = _fn(PTY, "pty_create")
     assert "while i < PTY_MAX" in create and "Err(Errno.NFile)" in create
