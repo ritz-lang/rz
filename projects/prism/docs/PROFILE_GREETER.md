@@ -52,6 +52,16 @@ top 10 under KVM has no inflate, PNG or `memset` function in it:
 `cover_picture` (one call) leads the program's own time at 18%, then
 `copy_area`'s per-pixel `Rect.right` and `put_opaque`.
 
+### Quiet-host relogin under TCG (#5816)
+
+The greeter's art decode+fit without a cache (the `prism: art loaded in`
+line of the v1 session, `ACCEL=tcg PRISM_STAGES=serial
+tools/test_prism_boot.sh`) with #5728 and #5775 landed, five boots on an
+idle 16-core host (load 0.8-1.6): 1287, 1292, 1281, 1262, 1271 ms.
+Median 1281 ms, spread 1262-1292 ms (30 ms). Under the 2 s target, so
+#5728's criterion 1 is met. The earlier 2.0-4.3 s figures were taken at
+host load 18-76.
+
 The KVM first frame is the number to watch: TCG time is wall-clock
 emulation and moves with the host's load.
 
