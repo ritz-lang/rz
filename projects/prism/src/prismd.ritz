@@ -46,14 +46,16 @@ import ritzlib.time { duration_ms, sleep_ms }
 import api.display_buffer { BYTES_PER_PIXEL, buffer_size, stride_for }
 import api.display_protocol {
     Attach, ClientMessage, Configure, CreateBuffer, CreateSurface,
-    DesktopSwitch, FrameCallback, SurfaceDesktop, Key, MSG_DISPLAY, Pointer, PointerEntered, Role,
-    ServerMessage, Welcome,
+    DesktopSwitch, DisplayChanged, FrameCallback, SurfaceDesktop, Key, MSG_DISPLAY, Pointer,
+    PointerEntered, Role, ServerMessage, Welcome,
 }
 import backend.gop { Gop }
 import backend.scanout { Scanout }
 import input.axes { read_axis }
 import input.deliver { axis_pixel, is_pointer_button }
+import input.display_follow { DisplayFollower, is_display_event }
 import prismd.damage_stage { DamageStage }
+import prismd.display { resize_scene }
 import prismd.frame { open_frame }
 import prismd.gpu_composite { BootQueue, composite_gpu }
 import prismd.handles { GrantError, Mode, parse_mode, read_granted }
@@ -124,6 +126,7 @@ struct Server
     axis_x: AxisRange
     axis_y: AxisRange
     buttons: u32
+    display: DisplayFollower        # a display change's width, until its height
     focus: PointerFocus             # the surface under the pointer, or grabbed by it
     sprite: PointerSprite           # the arrow, in the scene from the first motion
     frame: u32
@@ -165,6 +168,7 @@ impl Server
             axis_x: read_axis(ABS_X),
             axis_y: read_axis(ABS_Y),
             buttons: 0,
+            display: DisplayFollower.new(),
             focus: PointerFocus.new(),
             sprite: PointerSprite.new(),
             frame: 0,
@@ -582,7 +586,7 @@ impl Server
         self.refocus()
         self.redraw = true
 
-    # Read every key and pointer record the device has.
+    # Read every key, pointer and display record the device has.
     fn route_input(self: @&Server)
         loop
             match input_poll()
@@ -591,12 +595,43 @@ impl Server
                 InputPoll.NoDevice => break
 
     fn route_event(self: @&Server, event: InputEvent)
+        if is_display_event(event)
+            match self.display.feed(event)
+                Some(_) => self.follow_frame()
+                None => pass
+            return
         if event.kind == EV_KEY and not is_pointer_button(event.code)
             self.send_key(event)
             return
         match self.pointer.feed(event)
             Some(update) => self.apply_update(update)
             None => pass
+
+    # The kernel put a new frame on the scanout: paint into it from now on,
+    # resize the scene to its mode, and tell the WM clients. When it cannot be
+    # opened prismd keeps painting the old mapping, which is off the screen.
+    fn follow_frame(self: @&Server)
+        match open_frame()
+            Ok(gop) =>
+                self.gop = gop
+                let width: i64 = self.gop.width()
+                let height: i64 = self.gop.height()
+                print("prismd: the display is {width}x{height}\n")
+                let change: ServerMessage = resize_scene(@&self.scene, DisplayChanged.new(width as u32, height as u32))
+                self.send_wm(change)
+                self.pointer_x = clamp(self.pointer_x, 0, width - 1)
+                self.pointer_y = clamp(self.pointer_y, 0, height - 1)
+                self.redraw = true
+            Err(e) => print("prismd: the display changed: {e.describe().as_view()}\n")
+
+    # Queue `message` for each client with the WM authority.
+    fn send_wm(self: @&Server, message: ServerMessage)
+        for id in self.conns.ids()
+            match self.conns.end(id)
+                Some(end) =>
+                    if end.wm
+                        self.send(id, message)
+                None => pass
 
     fn apply_update(self: @&Server, update: PointerUpdate)
         var axis: i32 = 0

@@ -36,7 +36,10 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = REPO_ROOT / ".github" / "scripts" / "install_boot_tools.sh"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "main.yml"
-PACKAGES = ("qemu-system-x86", "qemu-utils", "ovmf", "grub-efi-amd64-bin")
+PACKAGES = (
+    "qemu-system-x86", "qemu-utils", "ovmf", "grub-efi-amd64-bin",
+    "qemu-system-modules-opengl", "dbus-daemon", "libglib2.0-bin",
+)
 
 # apt-get stub. Every call's argv goes to $STUB_DIR/<verb>-args, one line
 # per call, where <verb> is fetch (install --download-only), install,

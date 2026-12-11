@@ -7,6 +7,11 @@
 #   ovmf                /usr/share/OVMF/OVMF_CODE_4M.fd + VARS
 #   grub-efi-amd64-bin  /usr/lib/grub/x86_64-efi (+ grub-mkstandalone via
 #                       its grub-common dependency)
+#   qemu-system-modules-opengl, dbus-daemon, libglib2.0-bin
+#                       QEMU's D-Bus display (ui-dbus.so), a private bus
+#                       and gdbus: the Prism boot's resize stage resizes
+#                       the virtio-gpu window headless (indium/tools/
+#                       vgpu_resize.py)
 #
 # --no-install-recommends (AGAST #4222): Recommends pulled 86 packages /
 # 46.6 MB onto the ubuntu-26.04 runner (gstreamer, pipewire, sdl2, spice,
@@ -33,7 +38,7 @@
 # paths for the self-tests only.
 set -uo pipefail
 
-PACKAGES=(qemu-system-x86 qemu-utils ovmf grub-efi-amd64-bin)
+PACKAGES=(qemu-system-x86 qemu-utils ovmf grub-efi-amd64-bin qemu-system-modules-opengl dbus-daemon libglib2.0-bin)
 attempts=${BOOT_TOOLS_INSTALL_ATTEMPTS:-3}
 backoff=${BOOT_TOOLS_INSTALL_BACKOFF:-10}
 fetch_timeout=${BOOT_TOOLS_FETCH_TIMEOUT:-150}
