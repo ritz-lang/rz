@@ -65,7 +65,7 @@ LAYERS = {
     # authd: the account service (USERS.md). lx: the Linux personality,
     # the lx launcher and the lxk guest kernel (POSIX_PERSONALITY.md).
     "3 · OS / userland": ["indium", "rzsh", "ls", "coreutils", "dash", "rperf",
-                          "authd", "lx"],
+                          "authd", "lx", "oci"],
     # imaging: the PNG/JPEG codecs that feed Indium's splash and Prism's
     # compositor, so one RGBA image format across the desktop.
     # doom: the DOOM port, a fullscreen Prism client and the desktop's
