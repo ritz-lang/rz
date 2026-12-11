@@ -4,23 +4,25 @@
 # Until the handoff the kernel's stack is the NIC's user: pid 1 consumes RX
 # and produces TX on the frame object, and netd runs the other halves, the
 # loop /bin/virtio-net ran before D9. seat_pump moves every received frame
-# onto the RX ring (header already stripped by the Nic) and every TX slot
-# to the device, validated on one private copy. A full RX ring keeps the
-# frame on the NIC (held_rx, not released) and the caller yields; a TX slot
-# with no free device buffer stays on the ring until a completion.
+# onto the RX ring (header already stripped by the NIC) in bursts, and every
+# TX slot to the device, validated on one private copy. A full RX ring
+# keeps the rest of the burst on the NIC (held, not released) and the
+# caller yields; a TX slot with no free device buffer stays on the ring
+# until a completion.
 #
 # At the handoff netd's stack takes over (seat_hand_over): it sends every
 # TX slot the kernel published, the DHCPRELEASE included, and passes every
 # RX slot the kernel did not consume through the stack. Then netd revokes
-# the frame object, and from then on the stack calls the Nic directly.
+# the frame object, and from then on the stack calls the NIC directly.
 #
 # Nothing here is a syscall: netd adds the DATA notify, the Yield and the
-# CapRevoke, and test/test_seat.ritz drives this file on a loopback Nic.
+# CapRevoke, and test/test_seat.ritz drives this file on a loopback NIC.
 
 import driver_abi.link { ETH_HEADER_LEN }
 import driver_abi.spsc { SpscProducer, SpscConsumer, SpscClose, Publish, Poll, Take, FrameBytes, spsc_rx_ring, spsc_tx_ring }
-import nic.nic { Nic, IrqOn, RxFrame, TxFrame }
-import system.netsvc { NetSvc }
+import netstack.clock { NetClock }
+import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, BURST_MAX }
+import system.netsvc { NetSvc, AppWake }
 import ritzlib.span
 
 # The frame object netd's seat half runs on: RX producer, TX consumer.
@@ -29,9 +31,15 @@ pub struct FrameSeat
     handle: u64
     rx: SpscProducer
     tx: SpscConsumer
-    # A received frame the full RX ring did not take: still the NIC's
-    # buffer, published first on the next pass.
-    held_rx: Option<RxFrame>
+    # The last RX burst. Frames rx_at..rx_len are the ones a full RX ring
+    # did not take: still the NIC's buffers, published first on the next
+    # pass.
+    rx_frames: [BURST_MAX]RxFrame
+    rx_at: i64
+    rx_len: i64
+    # TX slots copied into device buffers, for the pass's tx_burst.
+    tx_frames: [BURST_MAX]TxFrame
+    tx_count: i64
     # A device buffer no valid TX slot filled yet.
     held_tx: Option<TxFrame>
     scratch: FrameBytes              # the private copy of one TX slot
@@ -44,8 +52,15 @@ impl FrameSeat
         self.handle = handle
         self.rx = SpscProducer.new(spsc_rx_ring(region))
         self.tx = SpscConsumer.new(spsc_tx_ring(region))
-        self.held_rx = None
+        self.rx_at = 0
+        self.rx_len = 0
+        self.tx_count = 0
         self.held_tx = None
+
+    # The received frames a full RX ring left on the NIC.
+    pub fn held_rx(self: @FrameSeat) -> [RxFrame]
+        let all: [RxFrame] = @self.rx_frames
+        all[self.rx_at..self.rx_len]
 
 # What one seat_pump pass did.
 pub struct SeatPass
@@ -59,50 +74,64 @@ pub struct SeatPass
 fn pass_none() -> SeatPass
     SeatPass { published: 0, dropped: 0, sent: 0, rejected: 0, full: false, closed: None }
 
-# The frame the full ring left, else the NIC's next.
-fn next_rx<N: Nic>(seat: @&FrameSeat, nic: @&N) -> Option<RxFrame>
-    match seat.held_rx
-        Some(f) =>
-            seat.held_rx = None
-            Some(f)
-        None => nic.rx_poll()
+# The frames left from the last burst, else a new burst from the NIC.
+# Returns how many there are to publish: 0 when the NIC has none.
+fn rx_refill<N: Queue>(seat: @&FrameSeat, nic: @&N) -> i64
+    if seat.rx_at == seat.rx_len
+        seat.rx_at = 0
+        seat.rx_len = nic.rx_burst(@seat.rx_frames)
+    seat.rx_len - seat.rx_at
 
 # The device buffer a rejected slot left, else a new one.
-fn next_tx<N: Nic>(seat: @&FrameSeat, nic: @&N) -> Option<TxFrame>
+fn next_tx<N: Queue>(seat: @&FrameSeat, nic: @&N) -> Option<TxFrame>
     match seat.held_tx
         Some(t) =>
             seat.held_tx = None
             Some(t)
         None => nic.tx_buffer()
 
-# One pass over both directions, then one doorbell and the interrupt armed.
-# With no seat attached a received frame has nowhere to go and is released,
-# so the device keeps receiving.
-pub fn seat_pump<N: Nic>(seat: @&FrameSeat, nic: @&N) -> SeatPass
-    var out: SeatPass = pass_none()
-    while true
-        let f: RxFrame = match next_rx(seat, nic)
-            Some(x) => x
-            None => break
-        if not seat.attached
-            out.dropped = out.dropped + 1
-            nic.rx_release(f)
-            continue
-        match seat.rx.publish(f.bytes)
-            Publish.Done =>
-                out.published = out.published + 1
-                nic.rx_release(f)
-            Publish.Full =>
-                seat.held_rx = Some(f)
-                out.full = true
-                break
-            Publish.BadLength =>
+# The burst's frames from rx_at onto the RX ring, each released with the
+# rest of the burst once taken; one the full ring refuses stops the burst
+# with it and the rest held. With no seat attached a frame has nowhere to
+# go and is released, so the device keeps receiving.
+fn seat_rx<N: Queue>(seat: @&FrameSeat, nic: @&N, out: @&SeatPass)
+    while rx_refill(seat, nic) > 0
+        let start: i64 = seat.rx_at
+        while seat.rx_at < seat.rx_len
+            let f: RxFrame = seat.rx_frames[seat.rx_at]
+            if not seat.attached
                 out.dropped = out.dropped + 1
-                nic.rx_release(f)
-            Publish.Close(why) =>
-                nic.rx_release(f)
-                out.closed = Some(why)
-                seat.attached = false
+                seat.rx_at += 1
+                continue
+            match seat.rx.publish(f.bytes)
+                Publish.Done =>
+                    out.published = out.published + 1
+                    seat.rx_at += 1
+                Publish.Full =>
+                    out.full = true
+                    break
+                Publish.BadLength =>
+                    out.dropped = out.dropped + 1
+                    seat.rx_at += 1
+                Publish.Close(why) =>
+                    seat.rx_at += 1
+                    out.closed = Some(why)
+                    seat.attached = false
+        let all: [RxFrame] = @seat.rx_frames
+        nic.rx_release(all[start..seat.rx_at])
+        if out.full
+            return
+
+# The TX slots staged since the last call, to the device in one burst.
+fn seat_tx_flush<N: Queue>(seat: @&FrameSeat, nic: @&N)
+    let all: [TxFrame] = @seat.tx_frames
+    nic.tx_burst(all[0..seat.tx_count])
+    seat.tx_count = 0
+
+# One pass over both directions, then one doorbell and the interrupt armed.
+pub fn seat_pump<N: Queue>(seat: @&FrameSeat, nic: @&N) -> SeatPass
+    var out: SeatPass = pass_none()
+    seat_rx(seat, nic, @&out)
     while seat.attached
         let desc = match seat.tx.poll(0, 1)
             Poll.Ready(c) => c
@@ -122,8 +151,13 @@ pub fn seat_pump<N: Nic>(seat: @&FrameSeat, nic: @&N) -> SeatPass
                     seat.held_tx = Some(t)
                     continue
                 let frame: [u8] = span_from_ptr<u8>(@seat.scratch[0], n as i64)
-                t.bytes.slice(0, n as i64).copy_from(frame)
-                nic.tx_submit(t, n)
+                let sent: [u8] = t.bytes.slice(0, n as i64)
+                sent.copy_from(frame)
+                let staged = TxFrame { bytes: sent, token: t.token, csum_start: 0, csum_off: 0 }
+                seat.tx_frames[seat.tx_count] = staged
+                seat.tx_count += 1
+                if seat.tx_count == BURST_MAX
+                    seat_tx_flush(seat, nic)
                 out.sent = out.sent + 1
             Take.Rejected(_) =>
                 out.rejected = out.rejected + 1
@@ -135,7 +169,8 @@ pub fn seat_pump<N: Nic>(seat: @&FrameSeat, nic: @&N) -> SeatPass
             _ =>
                 seat.held_tx = Some(t)
                 break
-    nic.tx_kick()
+    seat_tx_flush(seat, nic)
+    nic.kick()
     nic.irq_arm(IrqOn.RxAndTx)
     out
 
@@ -148,11 +183,15 @@ pub struct SeatDrain
 # The frame-seat handoff, netd's side, after its ready NetPublish returned:
 # the kernel stopped at RX read index `rx_read` (its TX slots are on the
 # ring, up to the write index it stored). Every TX slot it published goes
-# out through `svc`'s send, and every RX slot it did not consume, and a
-# frame a full ring left on the NIC, through `svc`'s stack. A device buffer
-# the seat held goes to `svc`. The seat is detached after: netd revokes
-# the frame object.
-pub fn seat_hand_over<N: Nic>(seat: @&FrameSeat, svc: @&NetSvc<N>, rx_read: u64, now: u64) -> SeatDrain
+# out through `svc`'s send, and every RX slot it did not consume, and the
+# frames a full ring left on the NIC, through `svc`'s stack. A device
+# buffer the seat held goes to `svc`. The seat is detached after: netd
+# revokes the frame object.
+pub fn seat_hand_over<N: Queue + NicControl, C: NetClock, W: AppWake>(
+    seat: @&FrameSeat,
+    svc: @&NetSvc<N, C, W>,
+    rx_read: u64
+) -> SeatDrain
     var out = SeatDrain { tx_sent: 0, rx_frames: 0, rejects: 0 }
     while seat.attached
         match seat.tx.next(@&seat.scratch, 0, 1)
@@ -168,16 +207,15 @@ pub fn seat_hand_over<N: Nic>(seat: @&FrameSeat, svc: @&NetSvc<N>, rx_read: u64,
             match kernel_rx.next(@&seat.scratch, 0, 1)
                 Take.Frame(n) =>
                     let frame: [u8] = span_from_ptr<u8>(@seat.scratch[0], n as i64)
-                    svc.rx_frame(frame, now)
+                    svc.rx_frame(frame)
                     out.rx_frames = out.rx_frames + 1
                 Take.Rejected(_) => out.rejects = out.rejects + 1
                 _ => break
-    match seat.held_rx
-        Some(f) =>
-            seat.held_rx = None
-            svc.adopt_rx(f, now)
-            out.rx_frames = out.rx_frames + 1
-        None => pass
+    let held: [RxFrame] = seat.held_rx()
+    if held.len > 0
+        svc.adopt_rx(held)
+        out.rx_frames = out.rx_frames + held.len as u32
+        seat.rx_at = seat.rx_len
     match seat.held_tx
         Some(t) =>
             seat.held_tx = None

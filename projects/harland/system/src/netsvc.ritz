@@ -5,16 +5,19 @@
 # syscall: RX through netstack (Ethernet demux, ARP, IPv4, ICMP echo, UDP,
 # the DHCP client), the send side with its pending-TX queue, the protocol
 # timers, and the address page's seqlock writes. Under D9 the NIC is in
-# this process: NetSvc is generic over `trait Nic` (nic.nic) and holds the
-# NIC itself, and frames move by direct calls with no copy. The address page
-# is plain memory here, so test/test_netsvc.ritz drives this file on a
-# loopback Nic (nic.loopback) and a fake clock; netd.ritz adds the
-# DrvIrqWait, the notifies, NetPublish and the clock.
+# this process. NetSvc is generic over the NIC's Queue and NicControl
+# (nic.nic), the clock (netstack.clock's NetClock) and how a parked app is
+# woken (AppWake), and holds all three: every call on the packet path is
+# direct, and frames move with no copy (docs/NETWORK_FASTPATH.md section
+# 2). The address page is plain memory here, so test/test_netsvc.ritz drives
+# this file on a loopback NIC (nic.loopback) and a ManualClock; netd.ritz
+# adds the DrvIrqWait, the notifies, NetPublish, the TSC clock and the
+# ShmNotify wake.
 #
-# RX: rx_poll hands a frame out where the device wrote it; the stack parses
-# it there and rx_release reposts the buffer. Anything kept past that is
-# copied: a datagram into the app's event arena, an ARP entry, a ping's
-# echoed bytes.
+# RX: rx_burst hands out up to BURST_MAX frames where the device wrote
+# them; the stack parses each there and one rx_release reposts the burst's
+# buffers. Anything kept past that is copied: a datagram into the app's
+# event arena, an ARP entry, a ping's echoed bytes.
 #
 # The send side (RING2_NET.md "Ethernet demux"): a frame is built in the
 # TX buffer the NIC handed out (out_buf) and submitted in place while
@@ -26,16 +29,16 @@
 # object: the wait needs no SPACE.
 #
 # The drain loop (AGAST #4876, RING2_NET.md "Drivers inside netd (D9)"): a
-# pass masks the NIC's interrupt and takes RX frames until the NIC has none.
+# pass masks the NIC's interrupt and takes RX bursts until the NIC has none.
 # Every RX_BUDGET frames is a flush point, not a stop: the replies so far
-# leave with one tx_kick and the drain goes on, so the first frame's reply
+# leave with one kick and the drain goes on, so the first frame's reply
 # is not held behind a burst. At the RX_FLUSHES-th flush point the pass
 # stops with the interrupt still masked (yield_due), so a flood cannot
 # starve other processes: netd checks its wait once, yields, and the next
 # pass drains on. Otherwise the pass runs the timers and the app exchanges
 # and rings one doorbell when TX_KICK_BATCH frames have been submitted
 # or RX_REPOST_BATCH buffers released since the last one. The re-arm rings
-# a shorter tail of either, then arms the interrupt and polls RX once more,
+# a shorter tail of either, then arms the interrupt and looks at RX once more,
 # so a frame that landed during the re-arm is taken now, not stranded
 # until the next interrupt. TX completions are armed only while a send
 # waits in the pending-TX queue: a reply that went out needs no wake-up,
@@ -90,7 +93,7 @@ import driver_abi.frame_ring { FRAME_MAX }
 import driver_abi.link { NetInfo, NetAddr, ADDR_SEARCH_MAX, addr_publish }
 import driver_abi.spsc { FrameBytes }
 import driver_abi.wait { WaitEvent, WaitSource, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE }
-import nic.nic { Nic, IrqOn, RxFrame, TxFrame }
+import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, BURST_MAX }
 import netstack.bytes { be16_get, be32_get }
 import netstack.ethernet {
     MacAddr, EtherType, EthRx, SendError, ETH_PAYLOAD_OFF, eth_demux,
@@ -109,6 +112,7 @@ import netstack.ipv6 {
     Ipv6Chain, Ipv6Packet, Ipv6Error, FragmentHeader, NextHeader, IPV6_HEADER_LEN,
     IPV6_DEFAULT_HOP_LIMIT, ipv6_chain, ipv6_header_write,
 }
+import netstack.clock { NetClock, NS_PER_MS, clock_ms }
 import netstack.ipv6_frag {
     FragClock, FragmentTable, FragmentKey, Fragment, FragResult, FragDrop, frag_insert, frag_poll,
 }
@@ -217,15 +221,12 @@ pub const RX_FLUSHES: i64 = 4
 # The pass still notifies at its end for whatever was posted since.
 pub const STREAM_NOTIFY: i64 = 16
 
-# A receive burst wakes the app through this. netd points it at its ShmNotify
-# post, which drops the result: the hook returns nothing.
-# Null does nothing, so a host test that never sets it is unchanged.
-pub var g_app_ping: fn(u64, u32) = null
-
-# The hook netd installed. A free function, so the call is not a match arm.
-fn fire_app_ping(handle: u64, bits: u32)
-    let ping: fn(u64, u32) = g_app_ping
-    ping(handle, bits)
+# How a receive burst wakes an app parked on another CPU, from inside the
+# pass: netd posts a ShmNotify and drops the result.
+pub trait AppWake
+    # Wake the attachment whose notify handle is `handle` with `bits`
+    # (EVENT_DATA, EVENT_SPACE).
+    fn wake(self: @&Self, handle: u64, bits: u32)
 
 # Submitted frames a poll pass announces with one doorbell. Fewer than this
 # stay on the avail ring until a later pass fills the batch, a flush point,
@@ -758,9 +759,17 @@ impl Rng for OneShotRng
     fn next_u64(self: @&OneShotRng) -> u64
         self.value
 
-pub struct NetSvc<N: Nic>
-    # The NIC, in this process (D9). netd brings it up before init.
+pub struct NetSvc<N: Queue + NicControl, C: NetClock, W: AppWake>
+    # The NIC, in this process (D9), the clock and the app wake. Their
+    # owner sets all three before init; netd brings the NIC up first.
     nic: N
+    clock: C
+    wake: W
+    # The RX burst being taken: rx_burst fills it, the stack parses each
+    # frame in place, and rx_release gives the run back.
+    rx_frames: [BURST_MAX]RxFrame
+    # The pending-TX queue's frames on their way out in one tx_burst.
+    tx_frames: [BURST_MAX]TxFrame
     # A TX buffer the NIC handed out and no frame was submitted in yet: the
     # next frame is built in it (out_buf).
     tx_held: Option<TxFrame>
@@ -785,10 +794,10 @@ pub struct NetSvc<N: Nic>
     sntp_at: Option<u64>
     sntp_timeout: Option<u64>
     clock_step: Option<u64>
-    # The local clock, set by netd each pass: monotonic ns, and the last
+    # The clock at the start of the pass: monotonic ns, and the last
     # wall-clock reading (None until the RTC or a step has set it) as an
-    # anchor, so a later pass derives the wall clock from the TSC instead of
-    # asking the kernel again.
+    # anchor, so a later pass derives the wall clock from the monotonic one
+    # instead of reading it again.
     now_ns: u64
     wall_anchor: Option<WallAnchor>
     # The server a lease's option 42 does not override.
@@ -897,22 +906,22 @@ pub struct NetSvc<N: Nic>
 # the SNTP client's port. A host's active TCP opens
 # draw from the ephemeral range, which lies above the NAT range, and its
 # echo identifiers skip the NAT range (next_ping_ident).
-impl<N: Nic> PortInUse for NetSvc<N>
-    fn in_use(self: @NetSvc<N>, proto: NatProto, port: u16) -> bool
+impl<N: Queue + NicControl, C: NetClock, W: AppWake> PortInUse for NetSvc<N, C, W>
+    fn in_use(self: @NetSvc<N, C, W>, proto: NatProto, port: u16) -> bool
         match proto
             Icmp => false
             Tcp => self.host_holds(proto, port) or self.tcp_port_live(proto, port)
             Udp => host_client_port(port) or self.host_holds(proto, port)
 
-impl<N: Nic> NetSvc<N>
+impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
     # A host socket or a -p rule holds `port` of `proto`.
-    fn host_holds(self: @NetSvc<N>, proto: NatProto, port: u16) -> bool
+    fn host_holds(self: @NetSvc<N, C, W>, proto: NatProto, port: u16) -> bool
         self.ports.owner(port).is_some() or self.dnat.holds(proto, port)
 
     # The service over the address page at `addr_page`, nothing published,
     # on the NIC already in `nic` (netd brought it up). `seed` (any non-zero
     # value) seeds the DHCP jitter and transaction ids.
-    pub fn init(self: @&NetSvc<N>, addr_page: u64, seed: u32)
+    pub fn init(self: @&NetSvc<N, C, W>, addr_page: u64, seed: u32)
         self.tx_held = None
         self.tx_csum_start = 0
         self.tx_csum_off = 0
@@ -995,14 +1004,14 @@ impl<N: Nic> NetSvc<N>
 
     # Run lx0 on `cfg` rather than 10.88.0.0/16. PortsOpen, changing
     # nothing, while any attachment holds a port.
-    pub fn set_lx0(self: @&NetSvc<N>, cfg: BridgeConfig) -> Result<(), Lx0ConfigError>
+    pub fn set_lx0(self: @&NetSvc<N, C, W>, cfg: BridgeConfig) -> Result<(), Lx0ConfigError>
         if self.lx0.has_ports()
             return Err(Lx0ConfigError.PortsOpen)
         self.lx0 = Bridge.new(cfg)
         Ok(())
 
     # Attachment `a`'s lx0 port, None for a host attachment.
-    pub fn lx0_port(self: @NetSvc<N>, a: i64) -> Option<BridgePort>
+    pub fn lx0_port(self: @NetSvc<N, C, W>, a: i64) -> Option<BridgePort>
         self.lx0.port_of(a)
 
     # The ready state (RING2_NET.md "Frame seat"): the rings are mapped and
@@ -1010,96 +1019,97 @@ impl<N: Nic> NetSvc<N>
     # generation 2 on a fresh page, configured 0, before DHCP starts. The
     # NIC's MAC from the first link snapshot is DHCP's client hardware
     # address. Returns the generation; netd's next call is NetPublish.
-    pub fn ready(self: @&NetSvc<N>, link: NetInfo) -> u64
+    pub fn ready(self: @&NetSvc<N, C, W>, link: NetInfo) -> u64
         self.link = link
         self.dhcp = DhcpClient.new(link.mac, self.next_rand())
         self.publish(None)
         self.generation
 
-    # One frame that did not come from rx_poll: at the frame-seat handoff
+    # One frame that did not come from rx_burst: at the frame-seat handoff
     # (RING2_NET.md "Frame seat", AGAST #4744), an RX frame netd's seat half
     # published and the kernel did not consume. It goes through the stack
     # as an RX frame does.
-    pub fn rx_frame(self: @&NetSvc<N>, frame: [u8], now: u64)
+    pub fn rx_frame(self: @&NetSvc<N, C, W>, frame: [u8])
+        let now: u64 = clock_ms(@self.clock)
+        self.rx_seat_frame(frame, now)
+
+    fn rx_seat_frame(self: @&NetSvc<N, C, W>, frame: [u8], now: u64)
         self.counters.rx_frames += 1
         self.counters.rx_bytes += frame.len as u64
         # A seat frame has no virtio header, so the stack verifies it.
         self.on_frame(frame, false, now)
 
-    # An RX frame netd's seat half took from the NIC and the kernel never
-    # saw (a full ring held it): through the stack, then its buffer back to
-    # the NIC, reposted at the next doorbell.
-    pub fn adopt_rx(self: @&NetSvc<N>, f: RxFrame, now: u64)
-        self.rx_frame(f.bytes, now)
-        self.nic.rx_release(f)
-        self.rx_since_kick += 1
+    # RX frames netd's seat half took from the NIC and the kernel never saw
+    # (a full ring held them): through the stack, then their buffers back
+    # to the NIC, reposted at the next doorbell.
+    pub fn adopt_rx(self: @&NetSvc<N, C, W>, frames: [RxFrame])
+        let now: u64 = clock_ms(@self.clock)
+        for f in frames
+            self.rx_seat_frame(f.bytes, now)
+        self.nic.rx_release(frames)
+        self.rx_since_kick += frames.len
 
     # A TX buffer the NIC handed out before the handoff (netd's seat half
     # held it): the next frame is built in it, or it goes back unsent.
-    pub fn adopt_tx(self: @&NetSvc<N>, t: TxFrame)
+    pub fn adopt_tx(self: @&NetSvc<N, C, W>, t: TxFrame)
         if self.tx_held.is_none()
             self.tx_held = Some(t)
         else
-            self.nic.tx_submit(t, 0)
+            self.tx_unsent(t)
 
     # The leased address, the one netd's last record carries as
     # configured; None once DHCP has cleared the lease (link down, NAK,
     # expiry).
-    pub fn address(self: @NetSvc<N>) -> Option<u32>
+    pub fn address(self: @NetSvc<N, C, W>) -> Option<u32>
         match self.dhcp.lease
             Some(l) => Some(l.addr)
             None => None
 
-    # The local clock for the next pass: monotonic nanoseconds and, when
-    # this pass read it, the wall clock (None until the kernel's RTC read or
-    # a step has set it). A pass with no reading keeps the last one as an
-    # anchor; `wall_at` derives the wall clock from it. netd calls this
-    # before service or poll.
-    pub fn set_now(self: @&NetSvc<N>, mono_ns: u64, wall_ns: Option<u64>)
-        self.now_ns = mono_ns
-        match wall_ns
-            Some(w) => self.wall_anchor = Some(WallAnchor { wall_ns: w, mono_ns: mono_ns })
+    # The clock at the start of a pass, in ms, from one reading whose
+    # nanoseconds are kept for the SNTP client.
+    fn read_clock(self: @&NetSvc<N, C, W>) -> u64
+        self.now_ns = self.clock.mono_ns()
+        self.now_ns / NS_PER_MS
+
+    # Read the wall clock and the monotonic one together, as the anchor.
+    # Only an SNTP query does: on netd's AP the wall read is a forwarded
+    # gettime, and every pass between a query and its reply stays free of
+    # it, the reply dated from this anchor by `wall_at`. No reading keeps
+    # the last anchor.
+    fn anchor_wall(self: @&NetSvc<N, C, W>)
+        self.now_ns = self.clock.mono_ns()
+        match self.clock.wall_ns()
+            Some(w) => self.wall_anchor = Some(WallAnchor { wall_ns: w, mono_ns: self.now_ns })
             None => pass
 
     # The wall clock at monotonic `mono_ns`, from the anchor and the elapsed
     # monotonic time. The kernel's wall clock is its RTC base plus the same
     # TSC, so this is exact and needs no forwarded gettime syscall.
-    fn wall_at(self: @NetSvc<N>, mono_ns: u64) -> Option<u64>
+    fn wall_at(self: @NetSvc<N, C, W>, mono_ns: u64) -> Option<u64>
         match self.wall_anchor
             Some(a) => Some(a.wall_ns + (mono_ns - a.mono_ns))
             None => None
 
     # The instant netd must set CLOCK_REALTIME to, once; None when the last
     # sample was within the step threshold.
-    pub fn take_clock_step(self: @&NetSvc<N>) -> Option<u64>
+    pub fn take_clock_step(self: @&NetSvc<N, C, W>) -> Option<u64>
         let step = self.clock_step
         self.clock_step = None
         step
-
-    # Whether this pass needs the wall clock: a query is due. An outstanding
-    # reply does not, because `wall_at` dates it from the query's anchor.
-    # netd reads CLOCK_REALTIME only when this is true, so every pass between
-    # a query and its reply stays free of the forwarded gettime syscall.
-    pub fn clock_due(self: @NetSvc<N>, now: u64) -> bool
-        if self.dhcp.config().addr.is_none()
-            return false
-        match self.sntp_at
-            Some(at) => now >= at
-            None => false
 
     # Whether link up configures IPv6 (RFC 4862): a link-local address,
     # router solicitations and an address per advertised prefix. Off (the
     # state init leaves), the link has no IPv6 address and every IPv6 send
     # fails. Takes effect at the next link up.
-    pub fn set_ipv6(self: @&NetSvc<N>, on: bool)
+    pub fn set_ipv6(self: @&NetSvc<N, C, W>, on: bool)
         self.ipv6 = on
 
     # The server a lease's option 42 does not name, or None for no fallback.
-    pub fn set_ntp_server(self: @&NetSvc<N>, ip: Option<u32>)
+    pub fn set_ntp_server(self: @&NetSvc<N, C, W>, ip: Option<u32>)
         self.configured_ntp = ip
 
     # The NTP server the lease names, else the configured one.
-    fn ntp_server(self: @NetSvc<N>) -> Option<u32>
+    fn ntp_server(self: @NetSvc<N, C, W>) -> Option<u32>
         match self.dhcp.lease
             Some(l) =>
                 if l.ntp.count > 0
@@ -1109,7 +1119,8 @@ impl<N: Nic> NetSvc<N>
 
     # A new link snapshot. Link up starts DHCP from Idle; link down clears
     # the record and leaves DHCP in Idle (RING2_NET.md "UDP and DHCP").
-    pub fn set_link(self: @&NetSvc<N>, link: NetInfo, now: u64)
+    pub fn set_link(self: @&NetSvc<N, C, W>, link: NetInfo)
+        let now: u64 = clock_ms(@self.clock)
         let mac = self.link.mac
         self.link = NetInfo { mac: mac, link_up: link.link_up, device_type: link.device_type, mtu: link.mtu }
         let want = link.link_up != 0
@@ -1136,7 +1147,8 @@ impl<N: Nic> NetSvc<N>
     # batch is full; the re-arm rings a shorter tail. Unless the drain
     # stopped at its last flush point, arm the interrupt and check RX
     # once more before netd parks.
-    pub fn service(self: @&NetSvc<N>, now: u64)
+    pub fn service(self: @&NetSvc<N, C, W>)
+        let now: u64 = self.read_clock()
         self.nic.irq_mask()
         self.masked = true
         self.drain_pass(now)
@@ -1150,7 +1162,8 @@ impl<N: Nic> NetSvc<N>
     # that found nothing wrote no register, and a short burst does not
     # either: the doorbell waits for TX_KICK_BATCH or the re-arm. netd
     # on its own AP can spin on a quiet pass.
-    pub fn poll(self: @&NetSvc<N>, now: u64) -> bool
+    pub fn poll(self: @&NetSvc<N, C, W>) -> bool
+        let now: u64 = self.read_clock()
         let before: u64 = self.progress()
         if not self.masked
             self.nic.irq_mask()
@@ -1158,18 +1171,19 @@ impl<N: Nic> NetSvc<N>
         self.drain_pass(now)
         self.progress() != before
 
-    # `poll`, adding each section's cycles to `phases`. `mark` is the
-    # caller's cycle counter, read on the boundaries. The work matches
-    # `drain_pass`, including a receive poll that finds nothing.
-    pub fn poll_phased(self: @&NetSvc<N>, now: u64, phases: @&PassPhases, mark: fn() -> u64) -> bool
+    # `poll`, adding each section's cycles to `phases`, read from the
+    # clock's cycle counter on the boundaries. The work matches
+    # `drain_pass`, including a receive burst that finds nothing.
+    pub fn poll_phased(self: @&NetSvc<N, C, W>, phases: @&PassPhases) -> bool
+        let now: u64 = self.read_clock()
         let before: u64 = self.progress()
         if not self.masked
             self.nic.irq_mask()
             self.masked = true
-        let t0: u64 = mark()
+        let t0: u64 = self.clock.cycles()
         self.v6_now = now
         self.cap_windows(now)
-        let t1: u64 = mark()
+        let t1: u64 = self.clock.cycles()
         phases.cap +%= (t1 -% t0)
         self.rx_more = false
         self.rx_batch = 0
@@ -1177,22 +1191,22 @@ impl<N: Nic> NetSvc<N>
         self.flush()
         self.tcp_credit(now)
         self.flush_holds()
-        let t2: u64 = mark()
+        let t2: u64 = self.clock.cycles()
         phases.credit +%= (t2 -% t1)
-        let t3: u64 = self.rx_drain_phased(now, phases, mark, t2)
+        let t3: u64 = self.rx_drain_phased(now, phases, t2)
         self.tick(now)
-        let t4: u64 = mark()
+        let t4: u64 = self.clock.cycles()
         phases.tick +%= (t4 -% t3)
         self.apps_pass(now)
-        let t5: u64 = mark()
+        let t5: u64 = self.clock.cycles()
         phases.apps +%= (t5 -% t4)
         self.tcp_pump(now)
         self.lx0_drain(now)
-        let t6: u64 = mark()
+        let t6: u64 = self.clock.cycles()
         phases.pump +%= (t6 -% t5)
         self.flush()
         self.kick_batch()
-        let t7: u64 = mark()
+        let t7: u64 = self.clock.cycles()
         phases.tail +%= (t7 -% t6)
         phases.polls +%= 1
         self.progress() != before
@@ -1201,7 +1215,7 @@ impl<N: Nic> NetSvc<N>
     # flush points, the timers and the app exchanges, queued frames out
     # again, and a doorbell when the batch is full. A shorter burst stays
     # unannounced until the re-arm or a later pass fills the batch.
-    fn drain_pass(self: @&NetSvc<N>, now: u64)
+    fn drain_pass(self: @&NetSvc<N, C, W>, now: u64)
         self.v6_now = now
         self.cap_windows(now)
         self.rx_more = false
@@ -1220,13 +1234,13 @@ impl<N: Nic> NetSvc<N>
 
     # A count that grows with every frame received, sent or queued and
     # every app request taken or event posted.
-    fn progress(self: @NetSvc<N>) -> u64
+    fn progress(self: @NetSvc<N, C, W>) -> u64
         self.counters.rx_frames + self.counters.tx_frames + self.counters.tx_queued + self.app_moves + self.lx0_moves
 
     # Whether the last pass stopped at its last flush point: netd yields
     # after its wait (which checks once, deadline 0) so others run before
     # the next pass drains on.
-    pub fn yield_due(self: @NetSvc<N>) -> bool
+    pub fn yield_due(self: @NetSvc<N, C, W>) -> bool
         self.rx_more
 
     # The TCP side's nearest deadline: now, while a synchronized connection
@@ -1235,7 +1249,7 @@ impl<N: Nic> NetSvc<N>
     # connection, like a listen, keeps only its timers: an open session that
     # sends nothing lets netd park. Unread events still retry at
     # TCP_CREDIT_RETRY_MS.
-    fn tcp_deadline(self: @&NetSvc<N>, now: u64) -> Option<u64>
+    fn tcp_deadline(self: @&NetSvc<N, C, W>, now: u64) -> Option<u64>
         for i in 0..MAX_CONN
             if g_tcp.is_used(i) and g_tcp.conn(i).is_synchronized() and g_tcp.conn(i).is_busy()
                 return Some(now)
@@ -1248,7 +1262,8 @@ impl<N: Nic> NetSvc<N>
     # The DrvIrqWait deadline, in ms from `now`: 0 when a timer is due or the
     # last RX pass left frames, else the nearest DHCP or ARP timer, at most
     # WAIT_IDLE_MS.
-    pub fn deadline(self: @&NetSvc<N>, now: u64) -> u64
+    pub fn deadline(self: @&NetSvc<N, C, W>) -> u64
+        let now: u64 = clock_ms(@self.clock)
         if self.rx_more or self.app_more or self.lx0_count > 0
             return 0
         var at: u64 = now + WAIT_IDLE_MS
@@ -1300,12 +1315,12 @@ impl<N: Nic> NetSvc<N>
     # Whether the address page has a generation the kernel has not
     # sampled; clears it (netd's after_pass posts the fire-and-forget
     # NetPublishAsync, AGAST #6076, which carries no errno to retry on).
-    pub fn take_publish_due(self: @&NetSvc<N>) -> bool
+    pub fn take_publish_due(self: @&NetSvc<N, C, W>) -> bool
         let due = self.publish_due
         self.publish_due = false
         due
 
-    pub fn pending_count(self: @&NetSvc<N>) -> i64
+    pub fn pending_count(self: @&NetSvc<N, C, W>) -> i64
         self.pend_count
 
     # Send one whole Ethernet frame: to the NIC when a TX buffer is free and
@@ -1313,16 +1328,14 @@ impl<N: Nic> NetSvc<N>
     # else onto the pending-TX queue, else it fails. A frame larger than a
     # pending slot only goes out in place, from the device buffer it was
     # built in; the queue's slots are frame slots and cannot hold it.
-    pub fn send_frame(self: @&NetSvc<N>, frame: [u8]) -> Sent
+    pub fn send_frame(self: @&NetSvc<N, C, W>, frame: [u8]) -> Sent
         if frame.len == 0
             self.counters.send_fails += 1
             return Sent.Failed
         if frame.len as u64 <= FRAME_MAX
             if self.pend_count == 0
                 match self.tx_take()
-                    Some(t) =>
-                        self.submit(t, frame)
-                        return Sent.Published
+                    Some(t) => return self.submit(t, frame)
                     None => pass
             return self.enqueue(frame)
         if self.pend_count != 0
@@ -1331,9 +1344,8 @@ impl<N: Nic> NetSvc<N>
         match self.tx_take()
             Some(t) =>
                 if frame.ptr == t.bytes.ptr and frame.len <= t.bytes.len
-                    self.submit(t, frame)
-                    return Sent.Published
-                self.nic.tx_submit(t, 0)
+                    return self.submit(t, frame)
+                self.tx_unsent(t)
                 self.counters.send_fails += 1
                 Sent.Failed
             None =>
@@ -1343,7 +1355,7 @@ impl<N: Nic> NetSvc<N>
     # Where the next frame is built: the NIC's TX buffer, so it goes out
     # with no copy, while nothing is queued and one is free; else the
     # private `out`, and the send copies it. The caller builds from 0.
-    fn out_buf(self: @&NetSvc<N>) -> [u8]
+    fn out_buf(self: @&NetSvc<N, C, W>) -> [u8]
         if self.tx_held.is_none() and self.pend_count == 0
             self.tx_held = self.nic.tx_buffer()
         match self.tx_held
@@ -1352,7 +1364,7 @@ impl<N: Nic> NetSvc<N>
         self.cur
 
     # A TX buffer for a send: the held one, else a new one from the NIC.
-    fn tx_take(self: @&NetSvc<N>) -> Option<TxFrame>
+    fn tx_take(self: @&NetSvc<N, C, W>) -> Option<TxFrame>
         match self.tx_held
             Some(t) =>
                 self.tx_held = None
@@ -1360,30 +1372,53 @@ impl<N: Nic> NetSvc<N>
             None => self.nic.tx_buffer()
 
     # Hand `frame` to the NIC in `t`: in place when it was built there,
-    # else copied in first.
-    fn submit(self: @&NetSvc<N>, t: TxFrame, frame: [u8])
+    # else copied in first. It goes out at once, a burst of one, so the NIC
+    # holds it in the order it was sent; flush moves the pending-TX queue
+    # out in whole bursts. A frame longer than the buffer is not sent.
+    fn submit(self: @&NetSvc<N, C, W>, t: TxFrame, frame: [u8]) -> Sent
+        if frame.len > t.bytes.len
+            self.tx_unsent(t)
+            self.counters.send_fails += 1
+            return Sent.Failed
+        var one: [1]TxFrame = [self.tx_frame(t, frame)]
+        self.nic.tx_burst(@one)
+        Sent.Published
+
+    # `t` narrowed to `frame`, which fits it, and carrying the checksum
+    # hint, which it takes: the next frame does not inherit it. Counted as
+    # sent.
+    fn tx_frame(self: @&NetSvc<N, C, W>, t: TxFrame, frame: [u8]) -> TxFrame
+        let bytes: [u8] = t.bytes.slice(0, frame.len)
         if frame.ptr != t.bytes.ptr
-            t.bytes.slice(0, frame.len).copy_from(frame)
+            bytes.copy_from(frame)
             self.counters.tx_copies += 1
-        t.csum_start = self.tx_csum_start
-        t.csum_off = self.tx_csum_off
+        let out = TxFrame {
+            bytes: bytes,
+            token: t.token,
+            csum_start: self.tx_csum_start,
+            csum_off: self.tx_csum_off
+        }
         self.tx_csum_start = 0
         self.tx_csum_off = 0
-        self.nic.tx_submit(t, frame.len as u32)
         self.counters.tx_frames += 1
         self.counters.tx_bytes += frame.len as u64
         self.tx_since_kick += 1
+        out
+
+    # A TX buffer that carries no frame goes back to the NIC unsent.
+    fn tx_unsent(self: @&NetSvc<N, C, W>, t: TxFrame)
+        self.nic.tx_return(t)
 
     # One doorbell. The NIC writes a register only when a queue has
     # something new, and both batch counts start over either way.
-    fn ring_doorbell(self: @&NetSvc<N>)
-        self.nic.tx_kick()
+    fn ring_doorbell(self: @&NetSvc<N, C, W>)
+        self.nic.kick()
         self.tx_since_kick = 0
         self.rx_since_kick = 0
         self.doorbells += 1
 
     # The NIC totals for the bulk account. Zeros until a frame moves.
-    pub fn xfer_account(self: @&NetSvc<N>) -> XferAccount
+    pub fn xfer_account(self: @&NetSvc<N, C, W>) -> XferAccount
         XferAccount {
             rx_frames: self.counters.rx_frames,
             rx_bytes: self.counters.rx_bytes,
@@ -1394,25 +1429,25 @@ impl<N: Nic> NetSvc<N>
         }
 
     # Ring when this burst has filled either batch. A shorter one waits.
-    fn kick_batch(self: @&NetSvc<N>)
+    fn kick_batch(self: @&NetSvc<N, C, W>)
         if self.tx_since_kick >= TX_KICK_BATCH or self.rx_since_kick >= RX_REPOST_BATCH
             self.ring_doorbell()
 
     # Ring what the batches have not filled: frames to send, and RX buffers
     # the device can't fill until it is told. Quiet when neither waits.
-    fn kick_tail(self: @&NetSvc<N>)
+    fn kick_tail(self: @&NetSvc<N, C, W>)
         if self.tx_since_kick > 0 or self.rx_since_kick > 0
             self.ring_doorbell()
 
     # Announce a short burst a poll is about to hold across a wait.
-    pub fn flush_doorbell(self: @&NetSvc<N>)
+    pub fn flush_doorbell(self: @&NetSvc<N, C, W>)
         self.kick_tail()
 
     # ------------------------------------------------------------------
     # The send side
     # ------------------------------------------------------------------
 
-    fn enqueue(self: @&NetSvc<N>, frame: [u8]) -> Sent
+    fn enqueue(self: @&NetSvc<N, C, W>, frame: [u8]) -> Sent
         if self.pend_count >= PENDING_TX_CAP
             self.counters.send_fails += 1
             return Sent.Failed
@@ -1424,25 +1459,47 @@ impl<N: Nic> NetSvc<N>
         self.counters.tx_queued += 1
         Sent.Queued
 
-    # Send queued frames, oldest first, into every free TX buffer.
-    fn flush(self: @&NetSvc<N>)
+    # Send queued frames, oldest first, into every free TX buffer, a burst
+    # of up to BURST_MAX at a time.
+    fn flush(self: @&NetSvc<N, C, W>)
         while self.pend_count > 0
+            let n: i64 = self.flush_burst()
+            if n == 0
+                return
+            let all: [TxFrame] = @self.tx_frames
+            self.nic.tx_burst(all[0..n])
+            # Short of a full burst: the TX buffers ran out.
+            if n < BURST_MAX
+                return
+
+    # Queued frames copied into free TX buffers and staged in tx_frames, up
+    # to BURST_MAX or the first send with no buffer. Returns how many. A
+    # frame longer than its buffer is dropped, a send failure.
+    fn flush_burst(self: @&NetSvc<N, C, W>) -> i64
+        var n: i64 = 0
+        while self.pend_count > 0 and n < BURST_MAX
             let t = match self.tx_take()
                 Some(x) => x
-                None => return
+                None => return n
             let slot = self.pend_head
             let len = self.pend_lens[slot] as i64
             # span_from_ptr, not `@self.pend_frames[slot]`: ritz1 stores
             # the element's address where the span belongs.
             let frame: [u8] = span_from_ptr<u8>(@self.pend_frames[slot][0], len)
-            self.submit(t, frame)
+            if frame.len > t.bytes.len
+                self.tx_unsent(t)
+                self.counters.send_fails += 1
+            else
+                self.tx_frames[n] = self.tx_frame(t, frame)
+                n += 1
             self.pend_head = (self.pend_head + 1) % PENDING_TX_CAP
             self.pend_count -= 1
+        n
 
     # Send the IPv4 frame of `len` bytes built in out_buf(), whose destination
     # MAC is not yet written, to next hop `hop`: the broadcast MAC for the
     # limited broadcast, the cached MAC, or a wait for ARP.
-    fn send_ip(self: @&NetSvc<N>, hop: u32, len: i64, now: u64) -> Sent
+    fn send_ip(self: @&NetSvc<N, C, W>, hop: u32, len: i64, now: u64) -> Sent
         match self.lx0_route(len, now)
             Some(sent) => return sent
             None => pass
@@ -1462,16 +1519,16 @@ impl<N: Nic> NetSvc<N>
                 self.counters.send_fails += 1
                 Sent.Failed
 
-    fn set_out_mac(self: @&NetSvc<N>, mac: MacAddr)
+    fn set_out_mac(self: @&NetSvc<N, C, W>, mac: MacAddr)
         for i in 0..6
             self.cur[i] = mac[i]
 
-    fn send_out(self: @&NetSvc<N>, len: i64) -> Sent
+    fn send_out(self: @&NetSvc<N, C, W>, len: i64) -> Sent
         let out: [u8] = self.cur
         self.send_frame(out[0..len])
 
     # Keep a copy of the frame being built until ARP resolves `hop`.
-    fn park(self: @&NetSvc<N>, hop: u32, len: i64) -> Sent
+    fn park(self: @&NetSvc<N, C, W>, hop: u32, len: i64) -> Sent
         for w in 0..ARP_WAIT_CAP
             if not self.waits[w].live
                 for i in 0..len
@@ -1489,7 +1546,7 @@ impl<N: Nic> NetSvc<N>
         Sent.Failed
 
     # ARP resolved `hop` to `mac` at `now`: send every frame waiting on it.
-    fn release_waits(self: @&NetSvc<N>, hop: u32, mac: MacAddr, now: u64)
+    fn release_waits(self: @&NetSvc<N, C, W>, hop: u32, mac: MacAddr, now: u64)
         for w in 0..ARP_WAIT_CAP
             if self.waits[w].live and self.waits[w].hop == hop
                 self.waits[w].live = false
@@ -1503,7 +1560,7 @@ impl<N: Nic> NetSvc<N>
                         None => pass
 
     # ARP gave up on `hop`: drop what waits on it.
-    fn drop_waits(self: @&NetSvc<N>, hop: u32)
+    fn drop_waits(self: @&NetSvc<N, C, W>, hop: u32)
         for w in 0..ARP_WAIT_CAP
             if self.waits[w].live and self.waits[w].hop == hop
                 self.waits[w].live = false
@@ -1522,7 +1579,7 @@ impl<N: Nic> NetSvc<N>
 
     # The attachment whose ping echo wait `w` holds, while that attachment
     # is the one that parked it and its ping still waits for ARP.
-    fn ping_of_wait(self: @NetSvc<N>, w: i64) -> Option<i64>
+    fn ping_of_wait(self: @NetSvc<N, C, W>, w: i64) -> Option<i64>
         match self.waits[w].app
             Some(a) =>
                 if self.apps[a].live and self.apps[a].serial == self.waits[w].serial and self.apps[a].ping == PingState.Arp
@@ -1530,10 +1587,10 @@ impl<N: Nic> NetSvc<N>
                 None
             None => None
 
-    fn our_ip(self: @&NetSvc<N>) -> Option<u32>
+    fn our_ip(self: @&NetSvc<N, C, W>) -> Option<u32>
         self.dhcp.config().addr
 
-    fn send_arp_request(self: @&NetSvc<N>, target: u32)
+    fn send_arp_request(self: @&NetSvc<N, C, W>, target: u32)
         let ours = match self.our_ip()
             Some(a) => a
             None => 0
@@ -1546,75 +1603,81 @@ impl<N: Nic> NetSvc<N>
     # Receive
     # ------------------------------------------------------------------
 
-    # RX frames until the NIC has none, with a flush point every RX_BUDGET
+    # RX bursts until the NIC has none, with a flush point every RX_BUDGET
     # frames, or until the pass's RX_FLUSHES-th flush point (rx_more).
-    fn rx_drain(self: @&NetSvc<N>, now: u64)
+    fn rx_drain(self: @&NetSvc<N, C, W>, now: u64)
         while true
-            match self.nic.rx_poll()
-                Some(f) => self.rx_take(f, now)
-                None => return
-            # The app is parked on another CPU until a notify. The first
-            # frame wakes it, then every STREAM_NOTIFY frames, so the read
-            # overlaps the rest of this burst.
-            if self.rx_batch == 1 or self.rx_batch % STREAM_NOTIFY == 0
-                self.ping_posted()
-            if self.rx_batch == RX_BUDGET
-                self.flush_point()
-                if self.rx_flushes == RX_FLUSHES
-                    self.rx_more = true
-                    return
+            let n: i64 = self.nic.rx_burst(self.rx_room())
+            if n == 0
+                return
+            self.rx_take(n, now)
+            if self.rx_more
+                return
+
+    # The part of rx_frames the next burst may fill: up to the next flush
+    # point.
+    fn rx_room(self: @&NetSvc<N, C, W>) -> [RxFrame]
+        var room: i64 = RX_BUDGET - self.rx_batch
+        if room > BURST_MAX
+            room = BURST_MAX
+        let all: [RxFrame] = @self.rx_frames
+        all[0..room]
 
     # Wake the app for events posted since the previous wake. A missing
     # notify is bits 0: take_notify sets EVENT_DATA or EVENT_SPACE, both
     # nonzero, and clears them, so the pass-end notify still sees the tail.
-    fn ping_posted(self: @&NetSvc<N>)
-        if g_app_ping == null
-            return
+    fn ping_posted(self: @&NetSvc<N, C, W>)
         let note: AppNotify = self.take_notify().unwrap_or(AppNotify { handle: 0, bits: 0 })
         if note.bits == 0
             return
-        fire_app_ping(note.handle, note.bits)
+        self.wake.wake(note.handle, note.bits)
 
-    # `rx_drain`, timed. A poll that finds nothing is `rx_empty`. Taking a
-    # frame, including the poll that found it, is `rx_frame`. A flush point
-    # between budgets is `tail`. Returns the cycle count after the last read.
-    fn rx_drain_phased(self: @&NetSvc<N>, now: u64, phases: @&PassPhases, mark: fn() -> u64, start: u64) -> u64
+    # `rx_drain`, timed. A burst that finds nothing is `rx_empty`. Taking
+    # a burst, including the call that found it, is `rx_frame`. Returns
+    # the cycle count after the last burst.
+    fn rx_drain_phased(self: @&NetSvc<N, C, W>, now: u64, phases: @&PassPhases, start: u64) -> u64
         var t: u64 = start
         while true
-            match self.nic.rx_poll()
-                Some(f) =>
-                    self.rx_take(f, now)
-                    let done: u64 = mark()
-                    phases.rx_frame +%= (done -% t)
-                    phases.frames +%= 1
-                    t = done
-                None =>
-                    let done: u64 = mark()
-                    phases.rx_empty +%= (done -% t)
-                    phases.empty_peeks +%= 1
-                    return done
-            if self.rx_batch == RX_BUDGET
-                self.flush_point()
-                let flushed: u64 = mark()
-                phases.tail +%= (flushed -% t)
-                t = flushed
-                if self.rx_flushes == RX_FLUSHES
-                    self.rx_more = true
-                    return t
+            let n: i64 = self.nic.rx_burst(self.rx_room())
+            if n == 0
+                let done: u64 = self.clock.cycles()
+                phases.rx_empty +%= (done -% t)
+                phases.empty_peeks +%= 1
+                return done
+            self.rx_take(n, now)
+            let done: u64 = self.clock.cycles()
+            phases.rx_frame +%= (done -% t)
+            phases.frames +%= n as u64
+            t = done
+            if self.rx_more
+                return t
 
-    # One frame, parsed where the device wrote it and its buffer released
-    # after.
-    fn rx_take(self: @&NetSvc<N>, f: RxFrame, now: u64)
-        self.counters.rx_frames += 1
-        self.counters.rx_bytes += f.bytes.len as u64
-        self.on_frame(f.bytes, f.csum_ok, now)
-        self.nic.rx_release(f)
-        self.rx_since_kick += 1
-        self.rx_batch += 1
+    # The first `n` frames of rx_frames, each parsed where the device wrote
+    # it, then all their buffers released at once. The app is parked on
+    # another CPU until a notify: the first frame after a flush point
+    # wakes it, then every STREAM_NOTIFY frames, so its read overlaps the rest of the
+    # burst. At RX_BUDGET frames it is a flush point, and at the pass's
+    # RX_FLUSHES-th the drain stops (rx_more).
+    fn rx_take(self: @&NetSvc<N, C, W>, n: i64, now: u64)
+        for i in 0..n
+            let f: RxFrame = self.rx_frames[i]
+            self.counters.rx_frames += 1
+            self.counters.rx_bytes += f.bytes.len as u64
+            self.on_frame(f.bytes, f.csum_ok, now)
+            self.rx_batch += 1
+            if self.rx_batch == 1 or self.rx_batch % STREAM_NOTIFY == 0
+                self.ping_posted()
+        let all: [RxFrame] = @self.rx_frames
+        self.nic.rx_release(all[0..n])
+        self.rx_since_kick += n
+        if self.rx_batch == RX_BUDGET
+            self.flush_point()
+            if self.rx_flushes == RX_FLUSHES
+                self.rx_more = true
 
     # The replies so far leave: queued frames into free buffers, one
     # doorbell, and the batch starts over so the tail is not rung twice.
-    fn flush_point(self: @&NetSvc<N>)
+    fn flush_point(self: @&NetSvc<N, C, W>)
         self.flush()
         self.ring_doorbell()
         self.rx_batch = 0
@@ -1627,7 +1690,7 @@ impl<N: Nic> NetSvc<N>
     # sends overflow it. Then RX: a frame that landed masks the interrupt
     # again and the drain goes on from it, until a poll after an arm finds
     # nothing or the pass reaches its last flush point.
-    fn rearm(self: @&NetSvc<N>, now: u64)
+    fn rearm(self: @&NetSvc<N, C, W>, now: u64)
         # A poll holds a short burst. This is the park, so the tail leaves
         # before the interrupt is armed and netd waits.
         self.kick_tail()
@@ -1640,13 +1703,15 @@ impl<N: Nic> NetSvc<N>
                 if self.pend_count < waiting
                     self.ring_doorbell()
                     continue
-            let f: RxFrame = match self.nic.rx_poll()
-                Some(x) => x
-                None => return
+            # One frame: the look after the arm, before the mask.
+            let look: [RxFrame] = self.rx_room()
+            if self.nic.rx_burst(look[0..1]) == 0
+                return
             self.nic.irq_mask()
             self.masked = true
-            self.rx_take(f, now)
-            self.rx_drain(now)
+            self.rx_take(1, now)
+            if not self.rx_more
+                self.rx_drain(now)
             self.flush()
             self.ring_doorbell()
             if self.rx_more
@@ -1654,12 +1719,12 @@ impl<N: Nic> NetSvc<N>
 
     # What the interrupt is armed for: TX completions too while a send
     # waits in the pending-TX queue for a buffer.
-    fn irq_on(self: @NetSvc<N>) -> IrqOn
+    fn irq_on(self: @NetSvc<N, C, W>) -> IrqOn
         if self.pend_count > 0
             return IrqOn.RxAndTx
         IrqOn.Rx
 
-    fn on_frame(self: @&NetSvc<N>, frame: [u8], csum_ok: bool, now: u64)
+    fn on_frame(self: @&NetSvc<N, C, W>, frame: [u8], csum_ok: bool, now: u64)
         match eth_demux(frame, self.link.mac)
             Err(_) =>
                 self.counters.rx_drops += 1
@@ -1669,7 +1734,7 @@ impl<N: Nic> NetSvc<N>
                     EtherType.Ipv4 => self.on_ipv4(eth, csum_ok, now)
                     EtherType.Ipv6 => self.on_ipv6(eth, now)
 
-    fn on_arp(self: @&NetSvc<N>, payload: [u8], now: u64)
+    fn on_arp(self: @&NetSvc<N, C, W>, payload: [u8], now: u64)
         let rx = match arp_parse(payload)
             Ok(r) => r
             Err(_) =>
@@ -1691,7 +1756,7 @@ impl<N: Nic> NetSvc<N>
                 Ok(len) => self.send_frame(out[0..len])
                 Err(_) => pass
 
-    fn on_ipv4(self: @&NetSvc<N>, eth: EthRx, csum_ok: bool, now: u64)
+    fn on_ipv4(self: @&NetSvc<N, C, W>, eth: EthRx, csum_ok: bool, now: u64)
         let cfg = self.dhcp.config()
         let ip = match ipv4_parse(eth.payload, cfg)
             Ok(p) => p
@@ -1709,7 +1774,7 @@ impl<N: Nic> NetSvc<N>
             IpProto.Icmp => self.on_icmp(ip, eth.dst, cfg, now)
             IpProto.Tcp => self.on_tcp(ip, csum_ok, now)
 
-    fn on_udp(self: @&NetSvc<N>, ip: Ipv4Rx, now: u64)
+    fn on_udp(self: @&NetSvc<N, C, W>, ip: Ipv4Rx, now: u64)
         let udp = match udp_parse(ip.body, ip.src, ip.dst)
             Ok(u) => u
             Err(_) =>
@@ -1729,7 +1794,7 @@ impl<N: Nic> NetSvc<N>
 
     # A datagram for the socket bound to its destination port, in the scope
     # of its destination address.
-    fn udp_to_socket(self: @&NetSvc<N>, ip: Ipv4Rx, udp: UdpRx)
+    fn udp_to_socket(self: @&NetSvc<N, C, W>, ip: Ipv4Rx, udp: UdpRx)
         match self.ports.owner_in(self.scope_at(ip.dst), udp.dst_port)
             Some(o) => self.deliver(o, app_addr_v4(ip_bytes(ip.src)), udp.src_port, udp.payload)
             None =>
@@ -1740,7 +1805,7 @@ impl<N: Nic> NetSvc<N>
     # the errors this host reads (Packet Too Big). A fragment joins its
     # datagram's reassembly. A chain RFC 8200 rejects is answered with a
     # Parameter Problem where it names one; the rest is dropped and counted.
-    fn on_ipv6(self: @&NetSvc<N>, eth: EthRx, now: u64)
+    fn on_ipv6(self: @&NetSvc<N, C, W>, eth: EthRx, now: u64)
         let pkt = match ipv6_chain(eth.payload)
             Ok(p) => p
             Err(e) =>
@@ -1762,7 +1827,7 @@ impl<N: Nic> NetSvc<N>
 
     # One upper-layer payload of `pkt`; `packet` is the whole IPv6 packet.
     fn on_upper6(
-        self: @&NetSvc<N>,
+        self: @&NetSvc<N, C, W>,
         next: NextHeader,
         pkt: @Ipv6Packet,
         upper: [u8],
@@ -1781,7 +1846,7 @@ impl<N: Nic> NetSvc<N>
     # fixed header) and walked again, so headers after the fragment header
     # are honoured. A fragment inside a reassembled packet is dropped.
     fn on_fragment6(
-        self: @&NetSvc<N>,
+        self: @&NetSvc<N, C, W>,
         pkt: @Ipv6Packet,
         header: FragmentHeader,
         body: [u8],
@@ -1826,7 +1891,7 @@ impl<N: Nic> NetSvc<N>
 
     # A Parameter Problem with `code` at `pointer` for `invoking`.
     fn send_parameter_problem(
-        self: @&NetSvc<N>,
+        self: @&NetSvc<N, C, W>,
         invoking: [u8],
         code: ParameterProblemCode,
         pointer: u32,
@@ -1846,7 +1911,7 @@ impl<N: Nic> NetSvc<N>
     # there); or ICMPV6_ERROR_RATE errors have gone out this window. Sent
     # from the address the packet reached when that is ours, else from the
     # source RFC 6724 picks.
-    fn send_icmpv6_error(self: @&NetSvc<N>, invoking: [u8], msg: Icmpv6Message, now: u64)
+    fn send_icmpv6_error(self: @&NetSvc<N, C, W>, invoking: [u8], msg: Icmpv6Message, now: u64)
         if invoking.len < IPV6_HEADER_LEN
             return
         let src: Ipv6Addr = v6_addr_at(invoking, IPV6_SRC_OFF)
@@ -1886,7 +1951,7 @@ impl<N: Nic> NetSvc<N>
     # packet's destination carries at most `mtu` bytes (never below
     # IPV6_MIN_MTU) for PMTU_AGE_MS. One naming no less than what is known
     # already, or about a packet that was not ours, changes nothing.
-    fn on_packet_too_big(self: @&NetSvc<N>, mtu: u32, invoking: [u8], now: u64)
+    fn on_packet_too_big(self: @&NetSvc<N, C, W>, mtu: u32, invoking: [u8], now: u64)
         if invoking.len < IPV6_HEADER_LEN
             return
         let sender: Ipv6Addr = v6_addr_at(invoking, IPV6_SRC_OFF)
@@ -1895,7 +1960,7 @@ impl<N: Nic> NetSvc<N>
             return
         let dst: Ipv6Addr = v6_addr_at(invoking, IPV6_DST_OFF)
         let size: u32 = if mtu < IPV6_MIN_MTU then IPV6_MIN_MTU else mtu
-        if size >= self.path_mtu_v6(@dst, now)
+        if size >= self.path_mtu_at(@dst, now)
             return
         var slot: i64 = 0
         var oldest: u64 = SLAAC_INFINITE_MS
@@ -1909,9 +1974,13 @@ impl<N: Nic> NetSvc<N>
         self.pmtu[slot] = PathMtu { live: true, dst: dst, mtu: size, until: now + PMTU_AGE_MS }
         self.tcp_packet_too_big_v6(dst, size, now)
 
-    # The most bytes one IPv6 packet to `dst` may carry: what a Packet Too
-    # Big taught within PMTU_AGE_MS, else the link's MTU.
-    pub fn path_mtu_v6(self: @NetSvc<N>, dst: @Ipv6Addr, now: u64) -> u32
+    # The most bytes one IPv6 packet to `dst` may carry now: what a Packet
+    # Too Big taught within PMTU_AGE_MS, else the link's MTU.
+    pub fn path_mtu_v6(self: @NetSvc<N, C, W>, dst: @Ipv6Addr) -> u32
+        self.path_mtu_at(dst, clock_ms(@self.clock))
+
+    # `path_mtu_v6` at `now`.
+    fn path_mtu_at(self: @NetSvc<N, C, W>, dst: @Ipv6Addr, now: u64) -> u32
         for i in 0..PMTU_CACHE
             if self.pmtu[i].live and now < self.pmtu[i].until and self.pmtu[i].dst.equals(dst)
                 return self.pmtu[i].mtu
@@ -1922,7 +1991,7 @@ impl<N: Nic> NetSvc<N>
     # matched to an APP_PING. `packet` is the whole received IPv6 packet
     # (header included), which a matched echo reply returns to its app.
     fn on_icmpv6(
-        self: @&NetSvc<N>,
+        self: @&NetSvc<N, C, W>,
         hop_limit: u8,
         src: Ipv6Addr,
         dst: Ipv6Addr,
@@ -1956,7 +2025,7 @@ impl<N: Nic> NetSvc<N>
 
     # A router advertisement: its prefixes form addresses and its RDNSS and
     # DNSSL options become the record's IPv6 DNS lease.
-    fn on_router_advertisement(self: @&NetSvc<N>, ra: @NdpMessage, now: u64)
+    fn on_router_advertisement(self: @&NetSvc<N, C, W>, ra: @NdpMessage, now: u64)
         self.ra_dns.arrived(now)
         match slaac_accept_ra(@&self.slaac, ra, now, @&self.ra_dns)
             Ok(_) => pass
@@ -1967,7 +2036,7 @@ impl<N: Nic> NetSvc<N>
     # Answer a Neighbor Solicitation for one of this host's usable
     # addresses with the advertisement na_reply decides on. A tentative
     # address is not answered for: DAD owns it until it finishes.
-    fn advertise_v6(self: @&NetSvc<N>, src: Ipv6Addr, target: Ipv6Addr, options: @NdpOptions)
+    fn advertise_v6(self: @&NetSvc<N, C, W>, src: Ipv6Addr, target: Ipv6Addr, options: @NdpOptions)
         if not self.is_our_v6(@target)
             return
         let ours: Ipv6Addr = target
@@ -1995,7 +2064,7 @@ impl<N: Nic> NetSvc<N>
     # addressed to this host is answered from that address; a reply
     # completes the APP_PING whose peer, identifier and sequence it echoes.
     fn on_icmpv6_echo(
-        self: @&NetSvc<N>,
+        self: @&NetSvc<N, C, W>,
         src: Ipv6Addr,
         dst: Ipv6Addr,
         message: [u8],
@@ -2027,7 +2096,7 @@ impl<N: Nic> NetSvc<N>
     # (addresses swapped, checksum over the reply's pseudo-header), then
     # wrapped in its IPv6 and Ethernet headers and sent to the requester's
     # next hop.
-    fn reply_echo_v6(self: @&NetSvc<N>, src: Ipv6Addr, dst: Ipv6Addr, request: Icmpv6Message)
+    fn reply_echo_v6(self: @&NetSvc<N, C, W>, src: Ipv6Addr, dst: Ipv6Addr, request: Icmpv6Message)
         if dst.is_multicast()
             self.counters.rx_drops += 1
             return
@@ -2056,7 +2125,14 @@ impl<N: Nic> NetSvc<N>
     # payload is the whole received IPv6 packet, so the app can rebuild the
     # reply's pseudo-header and verify the checksum itself (ping_cli's
     # match_packet_reply). A late, duplicate or foreign reply is dropped.
-    fn on_echo_reply_v6(self: @&NetSvc<N>, src: Ipv6Addr, id: u16, seq: u16, packet: [u8], now: u64)
+    fn on_echo_reply_v6(
+        self: @&NetSvc<N, C, W>,
+        src: Ipv6Addr,
+        id: u16,
+        seq: u16,
+        packet: [u8],
+        now: u64
+    )
         for a in 0..APP_ATTACH_CAP
             if self.ping_answers_v6(a, src, id, seq, now)
                 var n = packet.len
@@ -2074,7 +2150,7 @@ impl<N: Nic> NetSvc<N>
     # Whether `id`/`seq` from `src` at `now` answers attachment `a`'s
     # IPv6 echo: that peer, identifier and sequence, before the deadline.
     fn ping_answers_v6(
-        self: @&NetSvc<N>,
+        self: @&NetSvc<N, C, W>,
         a: i64,
         src: Ipv6Addr,
         id: u16,
@@ -2103,18 +2179,18 @@ impl<N: Nic> NetSvc<N>
     # This host's source for `dst` (RFC 6724 over SLAAC's usable
     # addresses), or None while none is usable: DAD has not finished, or no
     # router has advertised a prefix and `dst` is not link-local.
-    fn our_v6(self: @NetSvc<N>, dst: @Ipv6Addr) -> Option<Ipv6Addr>
+    fn our_v6(self: @NetSvc<N, C, W>, dst: @Ipv6Addr) -> Option<Ipv6Addr>
         self.slaac.pick_source(dst, self.v6_now)
 
     # True when `addr` is one of this host's usable IPv6 addresses.
-    fn is_our_v6(self: @NetSvc<N>, addr: @Ipv6Addr) -> bool
+    fn is_our_v6(self: @NetSvc<N, C, W>, addr: @Ipv6Addr) -> bool
         self.slaac.is_usable(addr, self.v6_now)
 
     # Link up: a fresh table with the link-local address (DAD starts at
     # once) and the first router solicitation after its random delay. The
     # RFC 7217 secret comes from the service's seed, so the identifiers are
     # stable for this boot; netd has no store to keep one across boots.
-    fn v6_start(self: @&NetSvc<N>, now: u64)
+    fn v6_start(self: @&NetSvc<N, C, W>, now: u64)
         var secret: [16]u8 = [0; 16]
         for i in 0..2
             let word: u64 = self.next_rand64()
@@ -2130,7 +2206,7 @@ impl<N: Nic> NetSvc<N>
         self.v6_tick(now)
 
     # IPv6 configuration's nearest timer: SLAAC's or the DNS lease's.
-    fn v6_deadline(self: @NetSvc<N>) -> Option<u64>
+    fn v6_deadline(self: @NetSvc<N, C, W>) -> Option<u64>
         if not self.up or not self.ipv6
             return None
         let router_ends: Option<u64> = match self.neighbors.default_router(self.v6_now)
@@ -2139,7 +2215,7 @@ impl<N: Nic> NetSvc<N>
         earlier(earlier(self.slaac.next_deadline(), self.ra_dns.next_deadline()), router_ends)
 
     # Link down: every address and the DNS lease go.
-    fn v6_stop(self: @&NetSvc<N>)
+    fn v6_stop(self: @&NetSvc<N, C, W>)
         self.slaac = Slaac.new(self.slaac.config)
         self.ra_dns.clear()
         self.v6_global = None
@@ -2149,7 +2225,7 @@ impl<N: Nic> NetSvc<N>
     # SLAAC's clock: lifetimes and DAD move on, due DAD probes and router
     # solicitations go out, RDNSS/DNSSL lifetimes end, and a change the
     # address record carries is published.
-    fn v6_tick(self: @&NetSvc<N>, now: u64)
+    fn v6_tick(self: @&NetSvc<N, C, W>, now: u64)
         self.v6_now = now
         self.slaac.tick(now)
         loop
@@ -2170,7 +2246,7 @@ impl<N: Nic> NetSvc<N>
     # link-local address, the default router or the advertised DNS lease
     # moved. A router is published only beside a usable link-local
     # address, the source a host reaches it from.
-    fn v6_publish(self: @&NetSvc<N>, now: u64)
+    fn v6_publish(self: @&NetSvc<N, C, W>, now: u64)
         let global: Option<Ipv6Addr> = self.slaac.global(now)
         let link_local: Option<Ipv6Addr> = self.usable_link_local(now)
         var router: Option<Ipv6Addr> = None
@@ -2189,7 +2265,7 @@ impl<N: Nic> NetSvc<N>
         self.publish(self.dhcp.lease)
 
     # SLAAC's link-local address once its DAD has finished; None before.
-    fn usable_link_local(self: @NetSvc<N>, now: u64) -> Option<Ipv6Addr>
+    fn usable_link_local(self: @NetSvc<N, C, W>, now: u64) -> Option<Ipv6Addr>
         for i in 0..self.slaac.len()
             match self.slaac.get(i)
                 Some(a) =>
@@ -2204,7 +2280,7 @@ impl<N: Nic> NetSvc<N>
     # the address solicits that group, and a NIC with a multicast filter
     # drops it otherwise. A group is never left: an expired address leaves
     # at most a filter bit set, and the frames it admits are dropped by NDP.
-    fn send_dad_probe(self: @&NetSvc<N>, probe: SlaacProbe)
+    fn send_dad_probe(self: @&NetSvc<N, C, W>, probe: SlaacProbe)
         match multicast_mac(@probe.destination)
             Some(group) => self.nic.join_multicast(group)
             None => pass
@@ -2214,7 +2290,7 @@ impl<N: Nic> NetSvc<N>
     # One router solicitation to all-routers: from the link-local address
     # with this host's link-layer address once DAD has finished, else from
     # the unspecified address with no option (RFC 4861 section 4.1).
-    fn send_router_solicitation(self: @&NetSvc<N>)
+    fn send_router_solicitation(self: @&NetSvc<N, C, W>)
         var options = NdpOptions.new()
         let src: Ipv6Addr = match self.our_v6(@ALL_ROUTERS)
             Some(a) => a
@@ -2233,7 +2309,7 @@ impl<N: Nic> NetSvc<N>
 
     # Wrap the NDP message of `n` bytes already in out_buf() at its message
     # offset, sent `src` to the multicast group `group`, and send it.
-    fn send_ndp_out(self: @&NetSvc<N>, src: Ipv6Addr, group: Ipv6Addr, n: i64)
+    fn send_ndp_out(self: @&NetSvc<N, C, W>, src: Ipv6Addr, group: Ipv6Addr, n: i64)
         let dst_mac: MacAddr = match multicast_mac(@group)
             Some(mac) => mac
             None => return
@@ -2248,7 +2324,7 @@ impl<N: Nic> NetSvc<N>
         self.send_frame(out[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + n])
 
     # A Neighbor Solicitation for `target` from `src` to `group`.
-    fn send_ns(self: @&NetSvc<N>, src: Ipv6Addr, target: Ipv6Addr, group: Ipv6Addr)
+    fn send_ns(self: @&NetSvc<N, C, W>, src: Ipv6Addr, target: Ipv6Addr, group: Ipv6Addr)
         let out: [u8] = self.out_buf()
         let msg_at = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
         let n = match ns_write(@src, self.link.mac, target, @group, out[msg_at..out.len])
@@ -2258,14 +2334,21 @@ impl<N: Nic> NetSvc<N>
 
     # The next hop's MAC for `dst`: its resolved neighbour entry, or the
     # slirp gateway when no advertisement has reached us.
-    fn next_hop_mac(self: @&NetSvc<N>, dst: Ipv6Addr) -> MacAddr
+    fn next_hop_mac(self: @&NetSvc<N, C, W>, dst: Ipv6Addr) -> MacAddr
         match self.neighbors.mac_of(dst)
             Some(mac) => mac
             None => SLIRP_GATEWAY_MAC
 
     # One UDP datagram over IPv6: to its port's attachment, or a Port
     # Unreachable to the sender when no one serves it.
-    fn on_udp6(self: @&NetSvc<N>, src: Ipv6Addr, dst: Ipv6Addr, body: [u8], packet: [u8], now: u64)
+    fn on_udp6(
+        self: @&NetSvc<N, C, W>,
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        body: [u8],
+        packet: [u8],
+        now: u64
+    )
         let udp = match udp6_parse(body, src, dst)
             Ok(u) => u
             Err(_) =>
@@ -2287,13 +2370,13 @@ impl<N: Nic> NetSvc<N>
 
     # One received TCP segment over IPv4. ipv4_parse has already checked
     # that it is addressed to us.
-    fn on_tcp(self: @&NetSvc<N>, ip: Ipv4Rx, csum_ok: bool, now: u64)
+    fn on_tcp(self: @&NetSvc<N, C, W>, ip: Ipv4Rx, csum_ok: bool, now: u64)
         let parsed = if csum_ok then parse_trusted(ip.body) else parse(ip.body, ip.src, ip.dst)
         self.on_tcp_segment(parsed, ip_from_v4(ip.src), ip_from_v4(ip.dst), now)
 
     # One received TCP segment over IPv6: dropped unless it is for one of
     # our addresses, which may be any of them, link-local or global.
-    fn on_tcp6(self: @&NetSvc<N>, src: Ipv6Addr, dst: Ipv6Addr, body: [u8], now: u64)
+    fn on_tcp6(self: @&NetSvc<N, C, W>, src: Ipv6Addr, dst: Ipv6Addr, body: [u8], now: u64)
         if not self.is_our_v6(@dst)
             self.counters.rx_drops += 1
             return
@@ -2304,7 +2387,7 @@ impl<N: Nic> NetSvc<N>
     # and posted; a SYN to a live listener opens a passive connection;
     # anything else is answered with RFC 9293's RST.
     fn on_tcp_segment(
-        self: @&NetSvc<N>,
+        self: @&NetSvc<N, C, W>,
         parsed: Result<Segment, SegError>,
         src: IpAddr, dst: IpAddr,
         now: u64
@@ -2352,7 +2435,13 @@ impl<N: Nic> NetSvc<N>
     # attachment. True when the segment was consumed (a connection was
     # inserted, or the backlog refused it); false for no listener, or an
     # IPv4 SYN to a listener with no IPv4 address.
-    fn tcp_passive_open(self: @&NetSvc<N>, src: IpAddr, dst: IpAddr, seg: Segment, now: u64) -> bool
+    fn tcp_passive_open(
+        self: @&NetSvc<N, C, W>,
+        src: IpAddr,
+        dst: IpAddr,
+        seg: Segment,
+        now: u64
+    ) -> bool
         var l: i64 = -1
         for i in 0..MAX_LISTENERS
             if self.listeners[i].live and self.listeners[i].port == seg.dst_port and self.listener_hears(i, @dst)
@@ -2422,7 +2511,12 @@ impl<N: Nic> NetSvc<N>
     # The RST for a segment no connection and no listener owns, sent from
     # `local` (where it arrived) back to `remote`.
     fn tcp_unmatched(
-        self: @&NetSvc<N>, local: IpAddr, remote: IpAddr, seg: Segment, acts: Actions, now: u64
+        self: @&NetSvc<N, C, W>,
+        local: IpAddr,
+        remote: IpAddr,
+        seg: Segment,
+        acts: Actions,
+        now: u64
     )
         let empty: [0]u8 = []
         for i in 0..acts.reply_count
@@ -2434,7 +2528,7 @@ impl<N: Nic> NetSvc<N>
     # Serialise and send a connection's replies, then post its events. The
     # reply payload stays in the connection's send ring, so it is read
     # here before the next entry-point call.
-    fn tcp_actions(self: @&NetSvc<N>, slot: i64, acts: Actions, now: u64)
+    fn tcp_actions(self: @&NetSvc<N, C, W>, slot: i64, acts: Actions, now: u64)
         for i in 0..acts.reply_count
             let r: Reply = acts.replies[i]
             if (r.flags & TCP_RST) != 0
@@ -2451,7 +2545,7 @@ impl<N: Nic> NetSvc<N>
     # The source a connection bound to `local` sends from now: over IPv4
     # the current lease's address (None without one) or its lx0 address,
     # over IPv6 the address the connection was opened on.
-    fn tcp_source(self: @NetSvc<N>, local: @IpAddr) -> Option<IpAddr>
+    fn tcp_source(self: @NetSvc<N, C, W>, local: @IpAddr) -> Option<IpAddr>
         match *local
             V4(v) =>
                 if self.lx0.config().contains(v.to_u32())
@@ -2464,7 +2558,7 @@ impl<N: Nic> NetSvc<N>
     # One TCP segment from `local` to `remote`, on the family's send path.
     # The two addresses are one family; a mixed pair is a counted failure.
     fn tcp_send(
-        self: @&NetSvc<N>,
+        self: @&NetSvc<N, C, W>,
         local: IpAddr, local_port: u16,
         remote: IpAddr, remote_port: u16,
         r: Reply, payload: [u8], now: u64
@@ -2492,7 +2586,7 @@ impl<N: Nic> NetSvc<N>
     # One TCP segment on the IPv4/ARP send path. The destination MAC is
     # filled by send_ip once the next hop resolves; until then the frame
     # waits.
-    fn tcp_send_v4(self: @&NetSvc<N>, local_ip: u32, remote_ip: u32, seg: @Segment, now: u64)
+    fn tcp_send_v4(self: @&NetSvc<N, C, W>, local_ip: u32, remote_ip: u32, seg: @Segment, now: u64)
         let hop = match self.next_hop_v4(remote_ip)
             Ok(h) => h
             Err(_) =>
@@ -2533,7 +2627,7 @@ impl<N: Nic> NetSvc<N>
     # One TCP segment over IPv6, to the next hop next_hop_mac names. The
     # MAC is known when the frame is built, so nothing waits; a jumbo frame
     # leaves the pseudo-header sum for a device that offers to finish it.
-    fn tcp_send_v6(self: @&NetSvc<N>, local: Ipv6Addr, remote: Ipv6Addr, seg: @Segment)
+    fn tcp_send_v6(self: @&NetSvc<N, C, W>, local: Ipv6Addr, remote: Ipv6Addr, seg: @Segment)
         let mac: MacAddr = self.next_hop_mac(remote)
         let frame: [u8] = self.out_buf()
         let frame_len: i64 = TCP6_CSUM_START as i64 + seg.header_len() + seg.payload.len
@@ -2558,7 +2652,7 @@ impl<N: Nic> NetSvc<N>
     # An ICMPv6 Packet Too Big from the path to `dst`: every connection to
     # `dst` lowers its segment size to fit `mtu` and resends what the
     # router dropped.
-    fn tcp_packet_too_big_v6(self: @&NetSvc<N>, dst: Ipv6Addr, mtu: u32, now: u64)
+    fn tcp_packet_too_big_v6(self: @&NetSvc<N, C, W>, dst: Ipv6Addr, mtu: u32, now: u64)
         let peer = IpAddr.V6(dst)
         for i in 0..MAX_CONN
             if g_tcp.is_used(i) and g_tcp.conn(i).remote_ip.equals(@peer)
@@ -2569,18 +2663,18 @@ impl<N: Nic> NetSvc<N>
     # and TCP headers. A link MTU under the family's minimum is not one we
     # trust: IPv4 then offers OUR_MSS (docs/TCP.md section 3), IPv6 the
     # minimum its 1280-byte links carry.
-    fn tcp_mss(self: @&NetSvc<N>, remote: @IpAddr) -> u16
+    fn tcp_mss(self: @&NetSvc<N, C, W>, remote: @IpAddr) -> u16
         let mtu: i64 = self.link.mtu as i64
         match *remote
             V4(_) => mss_within(mtu - TCP_V4_OVERHEAD, TCP_V4_MIN_MSS, OUR_MSS)
             V6(a) =>
-                let path: i64 = self.path_mtu_v6(@a, self.v6_now) as i64
+                let path: i64 = self.path_mtu_at(@a, self.v6_now) as i64
                 mss_within(path - TCP_V6_OVERHEAD, TCP_V6_MIN_MSS, TCP_V6_MIN_MSS as u16)
 
     # One event from a connection's actions, posted to the owning
     # attachment. EV_CONNECTED on a passive connection becomes an
     # APP_ACCEPT's answer instead of an unsolicited event.
-    fn tcp_event(self: @&NetSvc<N>, slot: i64, e: Event, now: u64)
+    fn tcp_event(self: @&NetSvc<N, C, W>, slot: i64, e: Event, now: u64)
         let a: i64 = self.tcp_slots[slot].att
         if a < 0 or not self.apps[a].live
             return
@@ -2621,7 +2715,7 @@ impl<N: Nic> NetSvc<N>
 
     # A passive connection finished its handshake: satisfy a waiting
     # APP_ACCEPT, or mark it ready for the next one.
-    fn tcp_established_passive(self: @&NetSvc<N>, slot: i64, now: u64)
+    fn tcp_established_passive(self: @&NetSvc<N, C, W>, slot: i64, now: u64)
         let a: i64 = self.tcp_slots[slot].att
         let c = g_tcp.conn(slot)
         let port: u16 = c.local_port
@@ -2651,7 +2745,7 @@ impl<N: Nic> NetSvc<N>
     # EV_CONNECTED is owed, and its first bytes must not reach the app
     # before the handle they belong to.
     fn publish_stream(
-        self: @&NetSvc<N>,
+        self: @&NetSvc<N, C, W>,
         a: i64, kind: u16, id: u32, handle: u32,
         status: i16, addr: AppAddr, port: u16, body: [u8]
     )
@@ -2675,7 +2769,7 @@ impl<N: Nic> NetSvc<N>
     # Stage one stream event. The peer does not see it until commit_events:
     # a burst of pieces is one write_idx store, not one per slot.
     fn stage_stream(
-        self: @&NetSvc<N>,
+        self: @&NetSvc<N, C, W>,
         a: i64, kind: u16, id: u32, handle: u32,
         status: i16, addr: AppAddr, port: u16, body: [u8]
     ) -> bool
@@ -2696,7 +2790,7 @@ impl<N: Nic> NetSvc<N>
                 true
 
     # Store write_idx for the slots stage_stream wrote since the last commit.
-    fn commit_events(self: @&NetSvc<N>, a: i64)
+    fn commit_events(self: @&NetSvc<N, C, W>, a: i64)
         if a < 0 or not self.apps[a].live
             return
         var ev = self.apps[a].ev
@@ -2704,14 +2798,14 @@ impl<N: Nic> NetSvc<N>
         self.apps[a].ev = ev
 
     # The connection slot attachment `a` holds for stream `handle`.
-    fn tcp_slot(self: @NetSvc<N>, a: i64, handle: u32) -> Option<i64>
+    fn tcp_slot(self: @NetSvc<N, C, W>, a: i64, handle: u32) -> Option<i64>
         for i in 0..MAX_CONN
             if g_tcp.is_used(i) and self.tcp_slots[i].att == a and g_tcp.conn(i).handle == handle
                 return Some(i)
         None
 
     # The listener slot attachment `a` holds for `handle`.
-    fn listener_index(self: @NetSvc<N>, a: i64, handle: u32) -> Option<i64>
+    fn listener_index(self: @NetSvc<N, C, W>, a: i64, handle: u32) -> Option<i64>
         for i in 0..MAX_LISTENERS
             let ls = self.listeners[i]
             if ls.live and ls.att == a and ls.handle == handle
@@ -2720,14 +2814,14 @@ impl<N: Nic> NetSvc<N>
 
     # The live connection slots, for the boot test's "the table is empty
     # afterwards" check and host tests.
-    pub fn tcp_live_connections(self: @NetSvc<N>) -> i64
+    pub fn tcp_live_connections(self: @NetSvc<N, C, W>) -> i64
         g_tcp.count()
 
     # True when connection `slot` can store one received segment of
     # `nbytes` (0 is a bare FIN): the ring has room for a jumbo delivery,
     # or the hold can take this segment. A smaller reserve would acknowledge
     # a jumbo run and then drop its tail.
-    fn stream_room(self: @NetSvc<N>, slot: i64, nbytes: i64) -> bool
+    fn stream_room(self: @NetSvc<N, C, W>, slot: i64, nbytes: i64) -> bool
         let a: i64 = self.tcp_slots[slot].att
         if a < 0 or not self.apps[a].live
             return true                  # no app to post to: nothing can overflow
@@ -2742,7 +2836,7 @@ impl<N: Nic> NetSvc<N>
 
     # Copy `bytes` onto connection `slot`'s hold. The caller has already
     # checked that they fit.
-    fn hold_append(self: @&NetSvc<N>, slot: i64, bytes: [u8])
+    fn hold_append(self: @&NetSvc<N, C, W>, slot: i64, bytes: [u8])
         let n = bytes.len
         if n <= 0 or n > TCP_HOLD - g_hold_len[slot]
             return
@@ -2761,7 +2855,7 @@ impl<N: Nic> NetSvc<N>
 
     # Post one stream piece. False when the ring cannot take it; the
     # caller keeps those bytes in the hold.
-    fn post_stream_piece(self: @&NetSvc<N>, slot: i64, handle: u32, piece: [u8]) -> bool
+    fn post_stream_piece(self: @&NetSvc<N, C, W>, slot: i64, handle: u32, piece: [u8]) -> bool
         let a: i64 = self.tcp_slots[slot].att
         if a < 0 or not self.apps[a].live
             return true
@@ -2791,7 +2885,7 @@ impl<N: Nic> NetSvc<N>
 
     # Give `bytes` to the app, holding whatever the ring does not take,
     # then post any held prefix that now fits.
-    fn deliver_stream(self: @&NetSvc<N>, slot: i64, handle: u32, bytes: [u8])
+    fn deliver_stream(self: @&NetSvc<N, C, W>, slot: i64, handle: u32, bytes: [u8])
         if g_hold_len[slot] > 0
             self.hold_append(slot, bytes)
         else
@@ -2809,7 +2903,14 @@ impl<N: Nic> NetSvc<N>
         self.flush_hold(slot, handle)
 
     # A wrapped hold is not one span. Copy that one piece, then post it.
-    fn post_wrapped_hold(self: @&NetSvc<N>, slot: i64, handle: u32, base: i64, off: i64, n: i64) -> bool
+    fn post_wrapped_hold(
+        self: @&NetSvc<N, C, W>,
+        slot: i64,
+        handle: u32,
+        base: i64,
+        off: i64,
+        n: i64
+    ) -> bool
         var chunk: [32768]u8 = [0; 32768]   # one APP_SLOT, for a hold that wraps
         let stored: [u8] = @chunk
         let hold: [u8] = g_hold_buf
@@ -2820,7 +2921,7 @@ impl<N: Nic> NetSvc<N>
 
     # Move held bytes onto the ring, oldest first, while a slot is free.
     # A contiguous piece is posted from the hold; only a wrap is staged aside.
-    fn flush_hold(self: @&NetSvc<N>, slot: i64, handle: u32)
+    fn flush_hold(self: @&NetSvc<N, C, W>, slot: i64, handle: u32)
         let a = self.tcp_slots[slot].att
         while g_hold_len[slot] > 0
             var n = g_hold_len[slot]
@@ -2847,7 +2948,7 @@ impl<N: Nic> NetSvc<N>
         self.release_eof(slot, handle)
 
     # Post a deferred peer FIN once its bytes are on the ring ahead of it.
-    fn release_eof(self: @&NetSvc<N>, slot: i64, handle: u32)
+    fn release_eof(self: @&NetSvc<N, C, W>, slot: i64, handle: u32)
         if not self.tcp_slots[slot].eof_due
             return
         if g_hold_len[slot] > 0
@@ -2869,7 +2970,7 @@ impl<N: Nic> NetSvc<N>
 
     # Every connection that is holding stream bytes the ring can now take,
     # and every deferred FIN whose bytes are already posted.
-    fn flush_holds(self: @&NetSvc<N>)
+    fn flush_holds(self: @&NetSvc<N, C, W>)
         for i in 0..MAX_CONN
             if not g_tcp.is_used(i)
                 continue
@@ -2881,7 +2982,7 @@ impl<N: Nic> NetSvc<N>
 
     # Remember that the stream event at ring `index` carried `bytes` of
     # connection `slot`.
-    fn note_posted(self: @&NetSvc<N>, slot: i64, index: u64, bytes: i64)
+    fn note_posted(self: @&NetSvc<N, C, W>, slot: i64, index: u64, bytes: i64)
         let count = self.tcp_slots[slot].posted_count
         if count >= TCP_POSTED_ROW
             return                       # the ring holds no more unread events
@@ -2891,7 +2992,7 @@ impl<N: Nic> NetSvc<N>
 
     # Return to each connection's window the bytes of the stream events
     # its app has read since the last pass, announcing a reopened window.
-    fn tcp_credit(self: @&NetSvc<N>, now: u64)
+    fn tcp_credit(self: @&NetSvc<N, C, W>, now: u64)
         for slot in 0..MAX_CONN
             if self.tcp_slots[slot].posted_count == 0 or not g_tcp.is_used(slot)
                 continue
@@ -2916,7 +3017,7 @@ impl<N: Nic> NetSvc<N>
                 self.tcp_actions(slot, acts, now)
 
     # Free a closed connection's slot.
-    fn tcp_reap(self: @&NetSvc<N>, slot: i64)
+    fn tcp_reap(self: @&NetSvc<N, C, W>, slot: i64)
         if slot < 0 or slot >= MAX_CONN or not g_tcp.is_used(slot)
             return
         if not g_tcp.conn(slot).is_closed()
@@ -2941,14 +3042,14 @@ impl<N: Nic> NetSvc<N>
     # can still accept, once per pass: a posted EV_STREAM takes one slot
     # for up to APP_SLOT received bytes, so a window that ignored the ring
     # would let the peer send data we then have to drop.
-    fn cap_windows(self: @&NetSvc<N>, now: u64)
+    fn cap_windows(self: @&NetSvc<N, C, W>, now: u64)
         for i in 0..MAX_CONN
             if g_tcp.is_used(i)
                 self.cap_window(i, now)
 
     # One stream's cap, from its attachment's ring free space now; a cap
     # that reopens a shut window sends the update.
-    fn cap_window(self: @&NetSvc<N>, slot: i64, now: u64)
+    fn cap_window(self: @&NetSvc<N, C, W>, slot: i64, now: u64)
         let a: i64 = self.tcp_slots[slot].att
         if a >= 0 and self.apps[a].live
             let acts: Actions = g_tcp.conn(slot).set_rx_window_cap(self.tcp_rx_cap(a), now)
@@ -2957,14 +3058,14 @@ impl<N: Nic> NetSvc<N>
     # The receive cap negotiated for this attachment's streams. The hold
     # stores what the ring cannot, so the cap is not the ring's free space.
     # A dead attachment advertises nothing.
-    fn tcp_rx_cap(self: @&NetSvc<N>, a: i64) -> i64
+    fn tcp_rx_cap(self: @&NetSvc<N, C, W>, a: i64) -> i64
         if a < 0 or not self.apps[a].live
             return 0
         TCP_RCV_CAP
 
     # Every connection's due timers, a pending write's retry, and the
     # reset of an attachment that went away.
-    fn tcp_tick(self: @&NetSvc<N>, now: u64)
+    fn tcp_tick(self: @&NetSvc<N, C, W>, now: u64)
         for i in 0..MAX_CONN
             if self.tcp_slots[i].abort
                 if g_tcp.is_used(i)
@@ -2999,20 +3100,20 @@ impl<N: Nic> NetSvc<N>
     # the burst. A segment is not committed once no buffer remains: the
     # pending queue cannot hold a jumbo frame, and a failed send is silent
     # until the retransmission timeout.
-    fn tcp_pump(self: @&NetSvc<N>, now: u64)
+    fn tcp_pump(self: @&NetSvc<N, C, W>, now: u64)
         for i in 0..MAX_CONN
             if g_tcp.is_used(i) and g_tcp.conn(i).is_synchronized()
                 self.pump_one(i, now)
 
     # Transmit buffers a segment can be built into: free ones, plus a buffer
     # already held for the frame being built.
-    fn tx_room(self: @&NetSvc<N>) -> i64
+    fn tx_room(self: @&NetSvc<N, C, W>) -> i64
         var room = self.nic.tx_free()
         if self.tx_held.is_some()
             room += 1
         room
 
-    fn pump_one(self: @&NetSvc<N>, slot: i64, now: u64)
+    fn pump_one(self: @&NetSvc<N, C, W>, slot: i64, now: u64)
         var passes: i64 = 0
         while passes < PUMP_PASSES
             # Nothing queued: do not ask the NIC. tx_free reclaims and
@@ -3033,7 +3134,7 @@ impl<N: Nic> NetSvc<N>
 
     # Feed a connection's unaccepted APP_WRITE tail while its send buffer
     # has room; the remainder stays for the next ACK or timer.
-    fn tcp_flush_pending(self: @&NetSvc<N>, slot: i64, now: u64)
+    fn tcp_flush_pending(self: @&NetSvc<N, C, W>, slot: i64, now: u64)
         let n: i64 = self.tcp_slots[slot].pend_len as i64
         if n <= 0 or not g_tcp.is_used(slot)
             return
@@ -3055,7 +3156,7 @@ impl<N: Nic> NetSvc<N>
     # TCP app commands (docs/TCP.md section 2)
     # ------------------------------------------------------------------
 
-    fn tcp_connect(self: @&NetSvc<N>, a: i64, id: u32, d: AppDesc, now: u64)
+    fn tcp_connect(self: @&NetSvc<N, C, W>, a: i64, id: u32, d: AppDesc, now: u64)
         let ends = match self.connect_ends(a, id, d)
             Some(e) => e
             None => return
@@ -3090,7 +3191,7 @@ impl<N: Nic> NetSvc<N>
     # app is owed the EV_ERROR that says why not: EIO with no address of
     # the family to send from (or an unknown family), EHOSTUNREACH for a
     # destination no route or no unicast host answers.
-    fn connect_ends(self: @&NetSvc<N>, a: i64, id: u32, d: AppDesc) -> Option<TcpEnds>
+    fn connect_ends(self: @&NetSvc<N, C, W>, a: i64, id: u32, d: AppDesc) -> Option<TcpEnds>
         match d.family
             APP_ADDR_V4 =>
                 let remote: u32 = ip_of(desc_v4(d))
@@ -3122,7 +3223,7 @@ impl<N: Nic> NetSvc<N>
                 self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
                 None
 
-    fn tcp_write(self: @&NetSvc<N>, a: i64, id: u32, handle: u32, len: u32, now: u64)
+    fn tcp_write(self: @&NetSvc<N, C, W>, a: i64, id: u32, handle: u32, len: u32, now: u64)
         let slot = match self.tcp_slot(a, handle)
             Some(s) => s
             None =>
@@ -3140,7 +3241,7 @@ impl<N: Nic> NetSvc<N>
     # until the send buffer can take all of it: false tells the caller not
     # to release the slot. True when the slot may be released, including a
     # bad handle. The caller has already checked that the tail was empty.
-    fn tcp_accept_write(self: @&NetSvc<N>, a: i64, id: u32, handle: u32, bytes: [u8]) -> bool
+    fn tcp_accept_write(self: @&NetSvc<N, C, W>, a: i64, id: u32, handle: u32, bytes: [u8]) -> bool
         let slot = match self.tcp_slot(a, handle)
             Some(s) => s
             None =>
@@ -3167,7 +3268,7 @@ impl<N: Nic> NetSvc<N>
         self.tcp_reap(slot)
         true
 
-    fn tcp_shutdown(self: @&NetSvc<N>, a: i64, id: u32, handle: u32, now: u64)
+    fn tcp_shutdown(self: @&NetSvc<N, C, W>, a: i64, id: u32, handle: u32, now: u64)
         let slot = match self.tcp_slot(a, handle)
             Some(s) => s
             None =>
@@ -3181,7 +3282,7 @@ impl<N: Nic> NetSvc<N>
 
     # APP_KEEPALIVE: its `len` payload bytes in req_buf turn keepalive on
     # or off for the stream. No reply unless the handle or payload is bad.
-    fn tcp_keepalive(self: @&NetSvc<N>, a: i64, id: u32, handle: u32, len: u32, now: u64)
+    fn tcp_keepalive(self: @&NetSvc<N, C, W>, a: i64, id: u32, handle: u32, len: u32, now: u64)
         let slot = match self.tcp_slot(a, handle)
             Some(s) => s
             None =>
@@ -3194,7 +3295,7 @@ impl<N: Nic> NetSvc<N>
 
     # APP_LISTEN on `port`. The listener takes both families (ListenState);
     # one whose request named an IPv4 address, or none, needs the lease.
-    fn tcp_listen(self: @&NetSvc<N>, a: i64, id: u32, port: u16, family: u8, now: u64)
+    fn tcp_listen(self: @&NetSvc<N, C, W>, a: i64, id: u32, port: u16, family: u8, now: u64)
         let local_v4: Option<u32> = match self.lx0.port_of(a)
             Some(p) =>
                 if family == APP_ADDR_V6
@@ -3225,7 +3326,7 @@ impl<N: Nic> NetSvc<N>
         self.ports.close(a, b.handle)
         self.owe(a, EV_ERROR, id, 0, 0, APP_ENFILE)
 
-    fn tcp_accept(self: @&NetSvc<N>, a: i64, id: u32, listener: u32, now: u64)
+    fn tcp_accept(self: @&NetSvc<N, C, W>, a: i64, id: u32, listener: u32, now: u64)
         let l = match self.listener_index(a, listener)
             Some(l) => l
             None =>
@@ -3256,7 +3357,7 @@ impl<N: Nic> NetSvc<N>
     # listener is unbound, a UDP endpoint is closed. Each answers one
     # EV_CLOSED (or EBADF). The stream's slot outlives the app's handle
     # until its FIN handshake completes; tcp_tick reaps it then.
-    fn tcp_close(self: @&NetSvc<N>, a: i64, id: u32, handle: u32, now: u64)
+    fn tcp_close(self: @&NetSvc<N, C, W>, a: i64, id: u32, handle: u32, now: u64)
         match self.tcp_slot(a, handle)
             Some(slot) =>
                 let c = g_tcp.conn(slot)
@@ -3302,7 +3403,7 @@ impl<N: Nic> NetSvc<N>
             Some(port) => self.owe(a, EV_CLOSED, id, handle, port, 0)
             None => self.owe(a, EV_ERROR, id, 0, 0, APP_EBADF)
 
-    fn on_icmp(self: @&NetSvc<N>, ip: Ipv4Rx, eth_dst: MacAddr, cfg: Ipv4Config, now: u64)
+    fn on_icmp(self: @&NetSvc<N, C, W>, ip: Ipv4Rx, eth_dst: MacAddr, cfg: Ipv4Config, now: u64)
         let msg = match icmp_parse(ip.body)
             Ok(m) => m
             Err(_) =>
@@ -3330,7 +3431,7 @@ impl<N: Nic> NetSvc<N>
     # An echo reply from `src`: the EV_PING_REPLY of the attachment whose
     # echo it answers, before that echo's deadline; else dropped (no echo
     # of ours, or a late or duplicate reply).
-    fn on_echo_reply(self: @&NetSvc<N>, src: u32, msg: IcmpRx, now: u64)
+    fn on_echo_reply(self: @&NetSvc<N, C, W>, src: u32, msg: IcmpRx, now: u64)
         for a in 0..APP_ATTACH_CAP
             if self.ping_answers(a, src, msg, now)
                 var n = msg.body.len
@@ -3347,7 +3448,7 @@ impl<N: Nic> NetSvc<N>
     # Whether `msg` from `src` at `now` answers attachment `a`'s echo:
     # that peer (the IPv4 family), that identifier and sequence, before
     # the deadline.
-    fn ping_answers(self: @NetSvc<N>, a: i64, src: u32, msg: IcmpRx, now: u64) -> bool
+    fn ping_answers(self: @NetSvc<N, C, W>, a: i64, src: u32, msg: IcmpRx, now: u64) -> bool
         if not self.apps[a].live or self.apps[a].ping != PingState.Echo
             return false
         if not self.apps[a].ping_peer.is_v4()
@@ -3366,7 +3467,7 @@ impl<N: Nic> NetSvc<N>
     # The address attachment `a` sends to IPv4 `dst` from: its lx0 port's;
     # for a host socket, netd's lx0 address toward lx0, else the lease
     # (None without one).
-    fn source_v4(self: @NetSvc<N>, a: i64, dst: u32) -> Option<u32>
+    fn source_v4(self: @NetSvc<N, C, W>, a: i64, dst: u32) -> Option<u32>
         match self.lx0.port_of(a)
             Some(p) => return Some(p.addr)
             None => pass
@@ -3377,7 +3478,7 @@ impl<N: Nic> NetSvc<N>
 
     # The next hop to IPv4 `dst`: itself on lx0 (lx0_route delivers it),
     # else the lease's route.
-    fn next_hop_v4(self: @NetSvc<N>, dst: u32) -> Result<u32, SendError>
+    fn next_hop_v4(self: @NetSvc<N, C, W>, dst: u32) -> Result<u32, SendError>
         let lx0: BridgeConfig = self.lx0.config()
         if lx0.contains(dst)
             return Ok(dst)
@@ -3385,13 +3486,13 @@ impl<N: Nic> NetSvc<N>
 
     # The next hop of an ICMP reply to `requester`: itself on lx0, else
     # icmp_reply_next_hop's on `cfg`.
-    fn reply_hop(self: @NetSvc<N>, cfg: Ipv4Config, requester: u32) -> Result<u32, SendError>
+    fn reply_hop(self: @NetSvc<N, C, W>, cfg: Ipv4Config, requester: u32) -> Result<u32, SendError>
         let lx0: BridgeConfig = self.lx0.config()
         if lx0.contains(requester)
             return Ok(requester)
         icmp_reply_next_hop(cfg, requester)
 
-    fn on_lx0(self: @NetSvc<N>, ip: @IpAddr) -> bool
+    fn on_lx0(self: @NetSvc<N, C, W>, ip: @IpAddr) -> bool
         let lx0: BridgeConfig = self.lx0.config()
         match *ip
             V4(v) => lx0.contains(v.to_u32())
@@ -3399,14 +3500,14 @@ impl<N: Nic> NetSvc<N>
 
     # The AppPorts scope a packet to `dst` reaches: a port's address, or the
     # host's (0) for the lease and netd's lx0 address.
-    fn scope_at(self: @NetSvc<N>, dst: u32) -> u32
+    fn scope_at(self: @NetSvc<N, C, W>, dst: u32) -> u32
         match self.lx0.port_at(dst)
             Some(p) => p.addr
             None => 0
 
     # Whether listener `l` hears a SYN to `dst`: a port's listener its
     # port's address alone; a host listener any of ours but a port's.
-    fn listener_hears(self: @NetSvc<N>, l: i64, dst: @IpAddr) -> bool
+    fn listener_hears(self: @NetSvc<N, C, W>, l: i64, dst: @IpAddr) -> bool
         let mine: Option<BridgePort> = self.lx0.port_of(self.listeners[l].att)
         match *dst
             V4(v) =>
@@ -3421,7 +3522,7 @@ impl<N: Nic> NetSvc<N>
     # Exist, and an ephemeral draw that lands on a published port is given
     # back and drawn again.
     fn bind_in_scope(
-        self: @&NetSvc<N>, a: i64, port: u16, proto: NatProto, now: u64
+        self: @&NetSvc<N, C, W>, a: i64, port: u16, proto: NatProto, now: u64
     ) -> Result<AppBound, BindError>
         if self.ports.scope_of(a) != 0
             return self.ports.bind(a, port)
@@ -3440,7 +3541,7 @@ impl<N: Nic> NetSvc<N>
 
     # A live TCP connection has local `port`: one a listener accepted
     # outlives the listener, and a rule on its port would take its segments.
-    fn tcp_port_live(self: @NetSvc<N>, proto: NatProto, port: u16) -> bool
+    fn tcp_port_live(self: @NetSvc<N, C, W>, proto: NatProto, port: u16) -> bool
         if proto != NatProto.Tcp
             return false
         for i in 0..MAX_CONN
@@ -3449,7 +3550,7 @@ impl<N: Nic> NetSvc<N>
         false
 
     # Attachment `a` holds a socket or a -p rule.
-    fn has_sockets(self: @NetSvc<N>, a: i64) -> bool
+    fn has_sockets(self: @NetSvc<N, C, W>, a: i64) -> bool
         if self.ports.live_count(a) > 0 or self.dnat.owned_by(a)
             return true
         for i in 0..MAX_CONN
@@ -3460,7 +3561,7 @@ impl<N: Nic> NetSvc<N>
     # APP_PORT: attachment `a` becomes an lx0 port; EV_PORT names its
     # address. EEXIST when it is one already, EBUSY while it holds a host
     # socket or rule, ENFILE when no port or address is free.
-    fn lx0_open(self: @&NetSvc<N>, a: i64, id: u32)
+    fn lx0_open(self: @&NetSvc<N, C, W>, a: i64, id: u32)
         if self.lx0.port_of(a).is_some()
             self.owe(a, EV_ERROR, id, 0, 0, APP_EEXIST)
             return
@@ -3485,7 +3586,7 @@ impl<N: Nic> NetSvc<N>
     # ephemeral range is EINVAL: the host's own connections draw their
     # ports from it, and a rule there would take their segments.
     fn lx0_publish(
-        self: @&NetSvc<N>, a: i64, id: u32, d: AppDesc, host_port: u16, len: u32, now: u64
+        self: @&NetSvc<N, C, W>, a: i64, id: u32, d: AppDesc, host_port: u16, len: u32, now: u64
     )
         if self.lx0.port_of(a).is_some()
             self.owe(a, EV_ERROR, id, 0, 0, APP_EPERM)
@@ -3535,7 +3636,7 @@ impl<N: Nic> NetSvc<N>
     # lease. Some: lx0 took it, queued for lx0_drain (a destination on lx0,
     # or a port's frame to the lease), or dropped (a port's frame no
     # translation could send, or its broadcast, which stays off the uplink).
-    fn lx0_route(self: @&NetSvc<N>, len: i64, now: u64) -> Option<Sent>
+    fn lx0_route(self: @&NetSvc<N, C, W>, len: i64, now: u64) -> Option<Sent>
         if len < ETH_PAYLOAD_OFF + IPV4_HEADER_MIN
             return None
         let frame: [u8] = self.cur[0..len]
@@ -3562,7 +3663,7 @@ impl<N: Nic> NetSvc<N>
     # Make a port's outbound `packet` leave from the lease: from its -p
     # rule's host port, else its masquerade mapping's. False with no lease,
     # nothing translatable, or no mapping to be had.
-    fn lx0_translate_out(self: @&NetSvc<N>, packet: [u8], now: u64) -> bool
+    fn lx0_translate_out(self: @&NetSvc<N, C, W>, packet: [u8], now: u64) -> bool
         let lease: u32 = match self.dhcp.config().addr
             Some(x) => x
             None => return false
@@ -3585,7 +3686,7 @@ impl<N: Nic> NetSvc<N>
     # owns: rewritten in place to the port endpoint it reaches, true.
     # Anything else is the host's: false. An echo request to the lease is
     # always the host's to answer.
-    fn lx0_inbound(self: @&NetSvc<N>, packet: [u8], dst: u32, now: u64) -> bool
+    fn lx0_inbound(self: @&NetSvc<N, C, W>, packet: [u8], dst: u32, now: u64) -> bool
         match self.dhcp.config().addr
             Some(lease) =>
                 if dst != lease
@@ -3608,7 +3709,7 @@ impl<N: Nic> NetSvc<N>
             Ok(_) => true
             Err(_) => false
 
-    fn lx0_drop(self: @&NetSvc<N>) -> Sent
+    fn lx0_drop(self: @&NetSvc<N, C, W>) -> Sent
         self.counters.lx0_drops += 1
         self.counters.send_fails += 1
         Sent.Failed
@@ -3617,7 +3718,7 @@ impl<N: Nic> NetSvc<N>
     # the destination's (a port's, or netd's own for its lx0 address and the
     # lease) and the source's. Failed for an address no port holds, a frame
     # over FRAME_MAX, or a full queue.
-    fn lx0_enqueue(self: @&NetSvc<N>, frame: [u8], src: u32, dst: u32) -> Sent
+    fn lx0_enqueue(self: @&NetSvc<N, C, W>, frame: [u8], src: u32, dst: u32) -> Sent
         let to: MacAddr = match self.lx0.dest(dst)
             Lx0Dest.Port(p) => p.mac()
             Lx0Dest.Gateway => self.lx0.gateway_mac()
@@ -3642,7 +3743,7 @@ impl<N: Nic> NetSvc<N>
 
     # Deliver the lx0 queue oldest first, at most LX0_DRAIN_MAX frames. A
     # delivery's own sends join the queue behind it.
-    fn lx0_drain(self: @&NetSvc<N>, now: u64)
+    fn lx0_drain(self: @&NetSvc<N, C, W>, now: u64)
         var n: i64 = 0
         while self.lx0_count > 0 and n < LX0_DRAIN_MAX
             let slot: i64 = self.lx0_head
@@ -3655,7 +3756,7 @@ impl<N: Nic> NetSvc<N>
             n += 1
 
     # One frame off the lx0 queue, to netd's lx0 MAC or a port's.
-    fn on_lx0_frame(self: @&NetSvc<N>, frame: [u8], now: u64)
+    fn on_lx0_frame(self: @&NetSvc<N, C, W>, frame: [u8], now: u64)
         if frame.len < ETH_PAYLOAD_OFF
             self.counters.lx0_drops += 1
             return
@@ -3678,7 +3779,7 @@ impl<N: Nic> NetSvc<N>
     # port) the lease. Parsed as addressed to that one address and taken up
     # the stack to its sockets; the DHCP and SNTP clients never hear lx0.
     # `csum_ok` vouches for the transport checksum.
-    fn on_lx0_ipv4(self: @&NetSvc<N>, packet: [u8], eth_dst: MacAddr, csum_ok: bool, now: u64)
+    fn on_lx0_ipv4(self: @&NetSvc<N, C, W>, packet: [u8], eth_dst: MacAddr, csum_ok: bool, now: u64)
         if packet.len < IPV4_HEADER_MIN
             self.counters.lx0_drops += 1
             return
@@ -3708,7 +3809,7 @@ impl<N: Nic> NetSvc<N>
     # vouches. The next pass drains its requests before netd parks. False
     # when APP_ATTACH_CAP attachments are live: netd revokes the handle. A
     # handle already attached is true and changes nothing.
-    pub fn attach(self: @&NetSvc<N>, handle: u64, region: u64, pid: u32) -> bool
+    pub fn attach(self: @&NetSvc<N, C, W>, handle: u64, region: u64, pid: u32) -> bool
         if self.app_slot(handle).is_some()
             return true
         for a in 0..APP_ATTACH_CAP
@@ -3734,13 +3835,13 @@ impl<N: Nic> NetSvc<N>
         false
 
     # The live attachment for `handle`.
-    pub fn app_slot(self: @NetSvc<N>, handle: u64) -> Option<i64>
+    pub fn app_slot(self: @NetSvc<N, C, W>, handle: u64) -> Option<i64>
         for a in 0..APP_ATTACH_CAP
             if self.apps[a].live and self.apps[a].handle == handle
                 return Some(a)
         None
 
-    pub fn app_count(self: @NetSvc<N>) -> i64
+    pub fn app_count(self: @NetSvc<N, C, W>) -> i64
         var n: i64 = 0
         for a in 0..APP_ATTACH_CAP
             if self.apps[a].live
@@ -3749,7 +3850,7 @@ impl<N: Nic> NetSvc<N>
 
     # A wait's events for the exchanges: PEER_CLOSE (the app exited or
     # revoked) or DRIVER_GONE on one detaches it, without a slot ack.
-    pub fn app_wake(self: @&NetSvc<N>, events: [WaitEvent])
+    pub fn app_wake(self: @&NetSvc<N, C, W>, events: [WaitEvent])
         for i in 0..events.len
             if (events[i].bits & (EVENT_PEER_CLOSE | EVENT_DRIVER_GONE)) != 0
                 match self.app_slot(events[i].handle)
@@ -3758,7 +3859,7 @@ impl<N: Nic> NetSvc<N>
 
     # The wait sources for the live attachments, written to `out` from 0;
     # their count. DATA is a request; SPACE joins while a reply is owed.
-    pub fn app_sources(self: @NetSvc<N>, out: [WaitSource]) -> i64
+    pub fn app_sources(self: @NetSvc<N, C, W>, out: [WaitSource]) -> i64
         var n: i64 = 0
         for a in 0..APP_ATTACH_CAP
             if self.apps[a].live and n < out.len
@@ -3770,7 +3871,7 @@ impl<N: Nic> NetSvc<N>
         n
 
     # The next notify netd owes an attachment, cleared as it is taken.
-    pub fn take_notify(self: @&NetSvc<N>) -> Option<AppNotify>
+    pub fn take_notify(self: @&NetSvc<N, C, W>) -> Option<AppNotify>
         for a in 0..APP_ATTACH_CAP
             if self.apps[a].live and (self.apps[a].posted > 0 or self.apps[a].taken > 0)
                 var bits: u32 = 0
@@ -3785,7 +3886,7 @@ impl<N: Nic> NetSvc<N>
 
     # The next handle of an attachment this service closed or detached:
     # netd CapRevokes it, which frees the slot.
-    pub fn take_revoke(self: @&NetSvc<N>) -> Option<u64>
+    pub fn take_revoke(self: @&NetSvc<N, C, W>) -> Option<u64>
         for a in 0..APP_ATTACH_CAP
             if self.apps[a].revoke
                 self.apps[a].revoke = false
@@ -3794,7 +3895,7 @@ impl<N: Nic> NetSvc<N>
 
     # Stop serving attachment `a`: its ports are free, its owed replies
     # and unread requests are discarded, and netd revokes its handle.
-    fn close_app(self: @&NetSvc<N>, a: i64)
+    fn close_app(self: @&NetSvc<N, C, W>, a: i64)
         if not self.apps[a].live
             return
         self.apps[a].live = false
@@ -3818,7 +3919,7 @@ impl<N: Nic> NetSvc<N>
                 self.dnat.drop_inside(p.addr)
             None => pass
 
-    fn apps_pass(self: @&NetSvc<N>, now: u64)
+    fn apps_pass(self: @&NetSvc<N, C, W>, now: u64)
         self.app_more = false
         for a in 0..APP_ATTACH_CAP
             if self.apps[a].live
@@ -3828,7 +3929,7 @@ impl<N: Nic> NetSvc<N>
 
     # Replies attachment `a` owes or will owe: the FIFO, and the terminal
     # event of a ping still in flight.
-    fn owed_load(self: @NetSvc<N>, a: i64) -> i64
+    fn owed_load(self: @NetSvc<N, C, W>, a: i64) -> i64
         match self.apps[a].ping
             PingState.Arp => self.apps[a].owed_count + 1
             PingState.Echo => self.apps[a].owed_count + 1
@@ -3843,7 +3944,7 @@ impl<N: Nic> NetSvc<N>
     # until an ACK makes room. read_idx is stored every READ_IDX_BATCH
     # slots and once more for a short tail, against the write_idx loaded
     # at the start of the pass.
-    fn drain(self: @&NetSvc<N>, a: i64, now: u64)
+    fn drain(self: @&NetSvc<N, C, W>, a: i64, now: u64)
         if not self.apps[a].live
             return
         var req = self.apps[a].req
@@ -3852,7 +3953,7 @@ impl<N: Nic> NetSvc<N>
         req.flush_read()
         self.apps[a].req = req
 
-    fn drain_seen(self: @&NetSvc<N>, a: i64, now: u64, req: @&AppConsumer, write: u64)
+    fn drain_seen(self: @&NetSvc<N, C, W>, a: i64, now: u64, req: @&AppConsumer, write: u64)
         var n: u64 = 0
         while n < APP_REQ_DEPTH
             if not self.apps[a].live or self.owed_load(a) >= OWED_CAP
@@ -3905,7 +4006,7 @@ impl<N: Nic> NetSvc<N>
 
     # True when `d` is an APP_WRITE for a stream still holding an earlier
     # write's tail that does not fit its send buffer yet.
-    fn write_waits(self: @&NetSvc<N>, a: i64, d: AppDesc, now: u64) -> bool
+    fn write_waits(self: @&NetSvc<N, C, W>, a: i64, d: AppDesc, now: u64) -> bool
         if d.kind != APP_WRITE
             return false
         let slot = match self.tcp_slot(a, d.handle)
@@ -3917,7 +4018,7 @@ impl<N: Nic> NetSvc<N>
 
     # One validated request of attachment `a`, its payload `len` bytes of
     # req_buf.
-    fn dispatch(self: @&NetSvc<N>, a: i64, d: AppDesc, len: u32, now: u64)
+    fn dispatch(self: @&NetSvc<N, C, W>, a: i64, d: AppDesc, len: u32, now: u64)
         self.apps[a].counters.requests += 1
         match app_request(d)
             AppReq.Bind(id, port) =>
@@ -3948,10 +4049,19 @@ impl<N: Nic> NetSvc<N>
             AppReq.Bad =>
                 self.apps[a].counters.rejects += 1
 
-    fn owe(self: @&NetSvc<N>, a: i64, kind: u16, id: u32, handle: u32, port: u16, status: i16)
+    fn owe(self: @&NetSvc<N, C, W>, a: i64, kind: u16, id: u32, handle: u32, port: u16, status: i16)
         self.owe_at(a, kind, id, handle, port, status, app_addr_none())
 
-    fn owe_at(self: @&NetSvc<N>, a: i64, kind: u16, id: u32, handle: u32, port: u16, status: i16, addr: AppAddr)
+    fn owe_at(
+        self: @&NetSvc<N, C, W>,
+        a: i64,
+        kind: u16,
+        id: u32,
+        handle: u32,
+        port: u16,
+        status: i16,
+        addr: AppAddr
+    )
         let slot = (self.apps[a].owed_head + self.apps[a].owed_count) % OWED_CAP
         self.apps[a].owed[slot] = Owed { kind: kind, id: id, handle: handle, port: port, status: status, addr: addr }
         self.apps[a].owed_count += 1
@@ -3959,7 +4069,7 @@ impl<N: Nic> NetSvc<N>
     # Attachment `a`'s APP_PING `id`, by the family in d.addr. A second one
     # while one is not Idle is Inval (the library keeps one reply
     # outstanding); an unknown family is Inval.
-    fn ping_start(self: @&NetSvc<N>, a: i64, id: u32, d: AppDesc, len: u32, now: u64)
+    fn ping_start(self: @&NetSvc<N, C, W>, a: i64, id: u32, d: AppDesc, len: u32, now: u64)
         if self.apps[a].ping != PingState.Idle
             self.owe(a, EV_ERROR, id, 0, 0, APP_EINVAL)
             return
@@ -3971,7 +4081,7 @@ impl<N: Nic> NetSvc<N>
     # An IPv4 APP_PING: its payload is the echo data, the service builds
     # the ICMP message with a fresh identifier and PING_SEQ, and ARP
     # resolves the next hop before the echo is published.
-    fn ping_start_v4(self: @&NetSvc<N>, a: i64, id: u32, d: AppDesc, len: u32, now: u64)
+    fn ping_start_v4(self: @&NetSvc<N, C, W>, a: i64, id: u32, d: AppDesc, len: u32, now: u64)
         let dst = ip_of(desc_v4(d))
         let src = match self.source_v4(a, dst)
             Some(s) => s
@@ -4008,7 +4118,7 @@ impl<N: Nic> NetSvc<N>
     # source and rebuilds the checksum, then sends it to the peer's next
     # hop without ARP (the neighbour cache, or slirp's one host MAC). The
     # identifier and sequence it carries are what the reply must echo.
-    fn ping_start_v6(self: @&NetSvc<N>, a: i64, id: u32, d: AppDesc, len: u32, now: u64)
+    fn ping_start_v6(self: @&NetSvc<N, C, W>, a: i64, id: u32, d: AppDesc, len: u32, now: u64)
         if self.lx0.port_of(a).is_some()
             self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
             return
@@ -4044,31 +4154,31 @@ impl<N: Nic> NetSvc<N>
 
     # Where attachment `a`'s echo went at `now`: out (the deadline starts,
     # once), waiting for ARP (still Arp), or failed (EV_ERROR Io).
-    fn ping_sent(self: @&NetSvc<N>, a: i64, sent: Sent, now: u64)
+    fn ping_sent(self: @&NetSvc<N, C, W>, a: i64, sent: Sent, now: u64)
         match sent
             Sent.Published => self.ping_echo_out(a, now)
             Sent.Queued => self.ping_echo_out(a, now)
             Sent.Waiting => pass
             Sent.Failed => self.ping_fail(a)
 
-    fn ping_echo_out(self: @&NetSvc<N>, a: i64, now: u64)
+    fn ping_echo_out(self: @&NetSvc<N, C, W>, a: i64, now: u64)
         self.apps[a].ping = PingState.Echo
         self.apps[a].ping_deadline = now + PING_DEADLINE_MS
 
     # Attachment `a`'s ping ends in its one EV_ERROR, Errno.Io.
-    fn ping_fail(self: @&NetSvc<N>, a: i64)
+    fn ping_fail(self: @&NetSvc<N, C, W>, a: i64)
         self.owe(a, EV_ERROR, self.apps[a].ping_id, 0, 0, APP_EIO)
         self.apps[a].ping = PingState.Idle
 
     # Every echo whose deadline has passed: EV_ERROR Io.
-    fn ping_tick(self: @&NetSvc<N>, now: u64)
+    fn ping_tick(self: @&NetSvc<N, C, W>, now: u64)
         for a in 0..APP_ATTACH_CAP
             if self.apps[a].live and self.apps[a].ping == PingState.Echo and now >= self.apps[a].ping_deadline
                 self.ping_fail(a)
 
     # Post attachment `a`'s owed replies, oldest first, while the event
     # ring has a slot.
-    fn post_owed(self: @&NetSvc<N>, a: i64)
+    fn post_owed(self: @&NetSvc<N, C, W>, a: i64)
         let none: [u8] = @self.req_buf
         while self.apps[a].live and self.apps[a].owed_count > 0
             let o = self.apps[a].owed[self.apps[a].owed_head]
@@ -4097,7 +4207,7 @@ impl<N: Nic> NetSvc<N>
     # A UDP datagram for `o`'s port from `peer`:`src_port`. Posted as
     # EV_DATAGRAM only while one event slot stays free for a reply. `o` is
     # live: AppPorts holds only live attachments' ports.
-    fn deliver(self: @&NetSvc<N>, o: AppOwner, peer: AppAddr, src_port: u16, payload: [u8])
+    fn deliver(self: @&NetSvc<N, C, W>, o: AppOwner, peer: AppAddr, src_port: u16, payload: [u8])
         let a = o.att
         self.post_owed(a)
         var ev = self.apps[a].ev
@@ -4129,7 +4239,7 @@ impl<N: Nic> NetSvc<N>
     # IPv4 and Ethernet. False when it cannot reach the wire: no live
     # handle, no address, unroutable, over the MTU (udp_frame_write's
     # check: IPv4 + UDP + payload), or no room.
-    fn app_send(self: @&NetSvc<N>, a: i64, d: AppDesc, len: u32, now: u64) -> bool
+    fn app_send(self: @&NetSvc<N, C, W>, a: i64, d: AppDesc, len: u32, now: u64) -> bool
         let port = match self.ports.port_of(a, d.handle)
             Some(p) => p
             None => return false
@@ -4145,7 +4255,7 @@ impl<N: Nic> NetSvc<N>
                     None => return false
                 # Nothing here fragments: a datagram over the path's MTU
                 # fails to its sender.
-                let path_mtu: i64 = self.path_mtu_v6(@dst, now) as i64
+                let path_mtu: i64 = self.path_mtu_at(@dst, now) as i64
                 if IPV6_HEADER_LEN + UDP_HEADER_LEN + payload.len > path_mtu
                     return false
                 let out: [u8] = self.out_buf()
@@ -4183,7 +4293,7 @@ impl<N: Nic> NetSvc<N>
     # DHCP, timers and the address record
     # ------------------------------------------------------------------
 
-    fn dhcp_apply(self: @&NetSvc<N>, step: DhcpStep, now: u64)
+    fn dhcp_apply(self: @&NetSvc<N, C, W>, step: DhcpStep, now: u64)
         match step.record
             DhcpRecord.Write =>
                 self.publish(self.dhcp.lease)
@@ -4203,7 +4313,7 @@ impl<N: Nic> NetSvc<N>
 
     # Write and send one DHCP message: UDP 68 to 67, broadcast or (a
     # renew) unicast to the selected server through ARP.
-    fn dhcp_send(self: @&NetSvc<N>, kind: DhcpSend, now: u64) -> Sent
+    fn dhcp_send(self: @&NetSvc<N, C, W>, kind: DhcpSend, now: u64) -> Sent
         let buf: [u8] = @self.dhcp_buf
         let msg = match self.dhcp.payload_write(buf, kind)
             Ok(t) => t
@@ -4224,7 +4334,7 @@ impl<N: Nic> NetSvc<N>
 
     # DHCP retransmits and lease timers, ARP retries and give-ups, then
     # ping deadlines.
-    fn tick(self: @&NetSvc<N>, now: u64)
+    fn tick(self: @&NetSvc<N, C, W>, now: u64)
         let r = self.next_rand()
         let step = self.dhcp.tick(now, r)
         self.dhcp_apply(step, now)
@@ -4246,7 +4356,7 @@ impl<N: Nic> NetSvc<N>
     # The wall clock's timers: a query when it is due, and the outstanding
     # request's timeout. The first query is armed by the lease, so this does
     # nothing while the address is unconfigured.
-    fn sntp_tick(self: @&NetSvc<N>, now: u64)
+    fn sntp_tick(self: @&NetSvc<N, C, W>, now: u64)
         if self.sntp.outstanding()
             match self.sntp_timeout
                 Some(d) =>
@@ -4269,7 +4379,7 @@ impl<N: Nic> NetSvc<N>
 
     # One SNTP request to the lease's server (or the configured one), from
     # the service's client port. It goes through ARP like any UDP send.
-    fn sntp_send(self: @&NetSvc<N>, now: u64) -> Sent
+    fn sntp_send(self: @&NetSvc<N, C, W>, now: u64) -> Sent
         let server = match self.ntp_server()
             Some(s) => s
             None =>
@@ -4286,6 +4396,7 @@ impl<N: Nic> NetSvc<N>
             Err(_) =>
                 self.counters.send_fails += 1
                 return Sent.Failed
+        self.anchor_wall()
         let clock = SvcClock { wall: self.wall_at(self.now_ns), mono: self.now_ns }
         var rng = OneShotRng { value: self.next_rand64() }
         var request: [SNTP_PACKET_LEN]u8
@@ -4304,7 +4415,7 @@ impl<N: Nic> NetSvc<N>
 
     # One reply from the selected server: a valid sample arms the next poll
     # and (past the threshold, or with no wall clock) asks netd to step.
-    fn on_sntp(self: @&NetSvc<N>, payload: [u8], src: u32, now: u64)
+    fn on_sntp(self: @&NetSvc<N, C, W>, payload: [u8], src: u32, now: u64)
         let server = match self.ntp_server()
             Some(s) => s
             None => return
@@ -4324,14 +4435,14 @@ impl<N: Nic> NetSvc<N>
                 self.counters.rx_drops += 1
 
     # Two xorshift32 draws as one u64, for the SNTP nonce.
-    fn next_rand64(self: @&NetSvc<N>) -> u64
+    fn next_rand64(self: @&NetSvc<N, C, W>) -> u64
         let hi: u64 = self.next_rand() as u64
         let lo: u64 = self.next_rand() as u64
         ((hi << 32) | lo) | 1
 
     # Writer steps 1-4 of the address page (the T36 seqlock) for `lease`,
     # or the cleared record; NetPublish is netd's.
-    fn publish(self: @&NetSvc<N>, lease: Option<DhcpLease>)
+    fn publish(self: @&NetSvc<N, C, W>, lease: Option<DhcpLease>)
         var rec = addr_record(lease)
         self.v6_record(@&rec)
         self.generation = addr_publish(self.addr_page, @rec)
@@ -4339,7 +4450,7 @@ impl<N: Nic> NetSvc<N>
 
     # SLAAC's half of the record: the preferred global address, the RDNSS
     # servers, and the DNSSL list where DHCP gave no search list.
-    fn v6_record(self: @NetSvc<N>, rec: @&NetAddr)
+    fn v6_record(self: @NetSvc<N, C, W>, rec: @&NetAddr)
         match self.v6_global
             Some(g) =>
                 rec.address6 = g.to_bytes()
@@ -4368,7 +4479,7 @@ impl<N: Nic> NetSvc<N>
                 rec.search[i] = search[i]
 
     # xorshift32: the DHCP jitter and transaction ids. Not a secret.
-    fn next_rand(self: @&NetSvc<N>) -> u32
+    fn next_rand(self: @&NetSvc<N, C, W>) -> u32
         var x = self.rand
         x = x ^ (x << 13)
         x = x ^ (x >> 17)
@@ -4384,7 +4495,8 @@ impl<N: Nic> NetSvc<N>
 
     # What `path` names under /sys/net. Root and If are directories; the
     # rest are one-value files.
-    pub fn sys_get(self: @&NetSvc<N>, path: StrView, out: [u8], now: u64) -> SysLookup
+    pub fn sys_get(self: @&NetSvc<N, C, W>, path: StrView, out: [u8]) -> SysLookup
+        let now: u64 = clock_ms(@self.clock)
         match sys_node(path)
             SysNode.Root => SysLookup.Dir
             SysNode.If => SysLookup.Dir
@@ -4398,7 +4510,7 @@ impl<N: Nic> NetSvc<N>
 
     # The one-level listing of the directory `path` (a trailing '/' marks a
     # child directory), or NotDir for a file and Missing for no object.
-    pub fn sys_list(self: @&NetSvc<N>, path: StrView, out: [u8], now: u64) -> SysLookup
+    pub fn sys_list(self: @&NetSvc<N, C, W>, path: StrView, out: [u8]) -> SysLookup
         match sys_node(path)
             SysNode.Root => SysLookup.Listing(sys_put_str(out, 0, SYS_NET_ROOT))
             SysNode.If => SysLookup.Listing(sys_put_str(out, 0, IF_FILES))
@@ -4410,7 +4522,7 @@ impl<N: Nic> NetSvc<N>
             SysNode.Field(_) => SysLookup.NotDir
             SysNode.Missing => SysLookup.Missing
 
-    fn sys_fmt_field(self: @&NetSvc<N>, f: IfField, out: [u8]) -> i64
+    fn sys_fmt_field(self: @&NetSvc<N, C, W>, f: IfField, out: [u8]) -> i64
         match f
             IfField.Addr =>
                 let addr: u32 = match self.address()
@@ -4432,7 +4544,7 @@ impl<N: Nic> NetSvc<N>
                 sys_put_u64_line(out, drops)
 
     # One line per usable IPv6 address.
-    fn sys_fmt_addr6(self: @NetSvc<N>, out: [u8]) -> i64
+    fn sys_fmt_addr6(self: @NetSvc<N, C, W>, out: [u8]) -> i64
         var at: i64 = 0
         for i in 0..self.slaac.len()
             let a = match self.slaac.get(i)
@@ -4444,7 +4556,7 @@ impl<N: Nic> NetSvc<N>
         at
 
     # One line per RDNSS server.
-    fn sys_fmt_dns6(self: @NetSvc<N>, out: [u8]) -> i64
+    fn sys_fmt_dns6(self: @NetSvc<N, C, W>, out: [u8]) -> i64
         var at: i64 = 0
         for i in 0..self.ra_dns.len()
             let server = match self.ra_dns.server(i)
@@ -4457,7 +4569,7 @@ impl<N: Nic> NetSvc<N>
     # "addr mac STATE\n" per IPv6 neighbour, with " router" before the
     # newline for one that said it is a router. An incomplete entry's MAC
     # is all zeros.
-    fn sys_fmt_ndp(self: @NetSvc<N>, out: [u8]) -> i64
+    fn sys_fmt_ndp(self: @NetSvc<N, C, W>, out: [u8]) -> i64
         var views: [NEIGHBOR_CACHE_CAP]NeighborView
         let n: i64 = self.neighbors.entries(@views)
         var at: i64 = 0
@@ -4477,7 +4589,7 @@ impl<N: Nic> NetSvc<N>
         at
 
     # "ip mac\n" per learned, unexpired neighbour.
-    fn sys_fmt_arp(self: @&NetSvc<N>, out: [u8], now: u64) -> i64
+    fn sys_fmt_arp(self: @&NetSvc<N, C, W>, out: [u8], now: u64) -> i64
         var views: [64]ArpEntryView          # ARP_CACHE_CAP
         let n: i64 = self.arp.entries(@views, now)
         var at: i64 = 0
@@ -4490,7 +4602,7 @@ impl<N: Nic> NetSvc<N>
 
     # Attachment `a`'s process moved `n` payload bytes `way`. Wraps at 2^64
     # rather than stop netd.
-    fn count_moved(self: @&NetSvc<N>, a: i64, way: Moved, n: i64)
+    fn count_moved(self: @&NetSvc<N, C, W>, a: i64, way: Moved, n: i64)
         if n <= 0
             return
         match way
@@ -4499,7 +4611,7 @@ impl<N: Nic> NetSvc<N>
 
     # "pid rx_bytes tx_bytes\n" per live attachment: the payload bytes each
     # process received and sent since it attached.
-    fn sys_fmt_procs(self: @NetSvc<N>, out: [u8]) -> i64
+    fn sys_fmt_procs(self: @NetSvc<N, C, W>, out: [u8]) -> i64
         var at: i64 = 0
         for a in 0..APP_ATTACH_CAP
             if self.apps[a].live
@@ -4512,7 +4624,7 @@ impl<N: Nic> NetSvc<N>
         at
 
     # "port handle att\n" per live UDP endpoint.
-    fn sys_fmt_sockets(self: @&NetSvc<N>, out: [u8]) -> i64
+    fn sys_fmt_sockets(self: @&NetSvc<N, C, W>, out: [u8]) -> i64
         var at: i64 = 0
         var nth: i64 = 0
         loop
@@ -4531,7 +4643,7 @@ impl<N: Nic> NetSvc<N>
     # "key value\n" per TCP counter, in a stable order (docs/TCP.md section
     # 8), then `time_wait`, counted from the table: one read of
     # /sys/net/tcp, generated when it is read.
-    fn sys_fmt_tcp(self: @NetSvc<N>, out: [u8]) -> i64
+    fn sys_fmt_tcp(self: @NetSvc<N, C, W>, out: [u8]) -> i64
         var at: i64 = 0
         at = sys_put_key_line(out, at, "active_opens", self.tcp.active_opens)
         at = sys_put_key_line(out, at, "passive_opens", self.tcp.passive_opens)
@@ -4557,31 +4669,31 @@ impl<N: Nic> NetSvc<N>
     # Answer one forwarded /sys/net request, the page mapped at `page`
     # (sys_abi.serve): the reply goes in the same page, which the kernel
     # copies out and revokes, so netd does not.
-    pub fn sys_serve(self: @&NetSvc<N>, page: u64, now: u64)
+    pub fn sys_serve(self: @&NetSvc<N, C, W>, page: u64)
         match sys_request(page)
             SysPage.Request(req) =>
-                sys_reply(page, self.sys_answer(req.op, req.path, sys_reply_region(page), now))
+                sys_reply(page, self.sys_answer(req.op, req.path, sys_reply_region(page)))
             SysPage.Malformed => sys_reply(page, SysAnswer.failed(SYS_E_INVAL))
             SysPage.Idle => pass
 
-    fn sys_answer(self: @&NetSvc<N>, op: SysOp, path: StrView, out: [u8], now: u64) -> SysAnswer
+    fn sys_answer(self: @&NetSvc<N, C, W>, op: SysOp, path: StrView, out: [u8]) -> SysAnswer
         match op
             SysOp.Open =>
-                match self.sys_get(path, out, now)
+                match self.sys_get(path, out)
                     SysLookup.File(n) => SysAnswer.file(n)
                     SysLookup.Dir => SysAnswer.failed(SYS_E_ISDIR)
                     SysLookup.Missing => SysAnswer.failed(SYS_E_NOENT)
                     SysLookup.NotDir => SysAnswer.failed(SYS_E_NOTDIR)
                     SysLookup.Listing(_) => SysAnswer.failed(SYS_E_INVAL)
             SysOp.Stat =>
-                match self.sys_get(path, out, now)
+                match self.sys_get(path, out)
                     SysLookup.File(n) => SysAnswer.file_stat(n)
                     SysLookup.Dir => SysAnswer.dir()
                     SysLookup.Missing => SysAnswer.failed(SYS_E_NOENT)
                     SysLookup.NotDir => SysAnswer.failed(SYS_E_NOTDIR)
                     SysLookup.Listing(_) => SysAnswer.failed(SYS_E_INVAL)
             SysOp.List =>
-                match self.sys_list(path, out, now)
+                match self.sys_list(path, out)
                     SysLookup.Listing(n) => SysAnswer.listing(n)
                     SysLookup.NotDir => SysAnswer.failed(SYS_E_NOTDIR)
                     SysLookup.Missing => SysAnswer.failed(SYS_E_NOENT)

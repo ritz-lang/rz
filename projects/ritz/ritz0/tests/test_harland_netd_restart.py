@@ -44,7 +44,7 @@ def _code(path):
 
 
 def _fn_body(src, name):
-    m = re.search(rf"^(?:pub )?fn {name}(?:<[^>]*>)?\(.*?(?=^\S)", src + "\nEND", re.M | re.S)
+    m = re.search(rf"^(?:pub )?fn {name}(?:<[^>]*>)?\(.*?(?=^[^\s)])", src + "\nEND", re.M | re.S)
     assert m, f"no fn {name}"
     return m.group(0)
 
@@ -163,7 +163,7 @@ def test_netd_logs_its_lease_after_the_publish_and_before_it_parks():
     after = _fn_body(_code(NETD), "after_pass")
     _in_order(after, "net_publish_async(g_addr)", "log_address(svc)")
     park = _fn_body(_code(NETD), "park")
-    _in_order(park, "svc.service(now)", "after_pass(svc)", "wait_and_take(")
+    _in_order(park, "svc.service()", "after_pass(svc)", "wait_and_take(")
     _in_order(_fn_body(_code(NETD), "wait_and_take"), "wait_once(")
 
 
@@ -225,7 +225,7 @@ D9_RESTART_ROWS = (
      ("process_spawn_program",)),
     ("the handoff is the frame object's last use: netd drains it through its stack and drops it",
      HARLAND / "system" / "src" / "netd.ritz", "take_over",
-     ("net_publish(g_addr)", "seat_hand_over<N>(", "cap_revoke(g_seat.handle)", "svc.set_link("), ()),
+     ("net_publish(g_addr)", "seat_hand_over(", "cap_revoke(g_seat.handle)", "svc.set_link("), ()),
 )
 
 

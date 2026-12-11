@@ -1,4 +1,4 @@
-# Host tests of the virtio-net Nic (AGAST #4734, #4875; harland
+# Host tests of the virtio-net NIC (AGAST #4734, #4875; harland
 # docs/RING1_DRIVER.md sections 6-8, docs/RING2_NET.md "Drivers inside netd
 # (D9)")
 #
@@ -14,7 +14,8 @@ import driver_abi.dma { DMA_ALLOC_MAX }
 import driver_abi.frame_ring { FRAME_MAX }
 import driver_abi.link { NetInfo, NETDEV_TYPE_VIRTIO, ETH_HEADER_LEN }
 import virtio_abi.virtq { Virtqueue, VringDesc, VringUsed, VringAvail, vq_get_desc }
-import nic.nic { Nic, IrqOn, RxFrame, TxFrame, DmaRun }
+import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, DmaRun }
+import test.support.one { recv_one, release_one, send_one }
 import nic.virtio { VirtioNic, VirtioDma, Pool, RxBad, BootBad, BootWindows, VNET_HDR_LEGACY, VNET_HDR_V1, VNET_BUF_SIZE, RX_BUFFERS, TX_BUFFERS, POOL_RUN_BUFFERS, POOL_RUNS, vnet_hdr_len, rx_frame, net_info, boot_windows, pool_index_of, pool_buf_iova, pool_cpu, virtio_pool_bytes, VIRTIO_NET_F_CSUM, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_F_DATA_VALID }
 
 # ---------------------------------------------------------------------------
@@ -103,7 +104,7 @@ fn avail_idx(vq: *Virtqueue) -> u16
 const NONE: u32 = 0xFFFFFFFF
 
 fn must_rx(n: @&VirtioNic) -> RxFrame
-    match n.rx_poll()
+    match recv_one(n)
         Some(f) => f
         None =>
             let none: [u8] = @g_empty
@@ -287,7 +288,7 @@ fn test_a_jumbo_frame_is_queued_whole() -> i32
     let t = must_tx(n)
     let len: u32 = 9000
     assert t.bytes.len >= len as i64, "the buffer holds a jumbo frame"
-    n.tx_submit(t, len)
+    send_one(n, t, len as i64)
     assert avail_idx(@n.q.tx) == 1, "the frame was queued"
     let d: u16 = last_avail(@n.q.tx)
     let desc: *VringDesc = vq_get_desc(@n.q.tx, d)
@@ -354,7 +355,7 @@ fn test_boot_windows_refuses_bad_records() -> i32
     0
 
 # ---------------------------------------------------------------------------
-# RX: rx_poll and rx_release
+# RX: rx_burst and rx_release
 # ---------------------------------------------------------------------------
 
 [[test]]
@@ -367,24 +368,47 @@ fn test_layout_posts_every_rx_buffer() -> i32
         assert desc.addr == pool_buf_iova(n.q.rx_pool, d)
         assert desc.len as u64 == VNET_BUF_SIZE and desc.flags == 2
     # Posted, so the first kick notifies the RX queue.
-    n.tx_kick()
+    n.kick()
     assert n.rx_kicks == 1 and n.tx_kicks == 0
     0
 
 [[test]]
-fn test_rx_poll_hands_out_the_frame_in_the_device_buffer() -> i32
+fn test_rx_burst_hands_out_the_frame_in_the_device_buffer() -> i32
     let n = fresh()
     let frame: [60]u8 = frame_of(42, 0x30)
     device_receive(n, 5, head(@frame, 42))
-    let f: RxFrame = match n.rx_poll()
+    let f: RxFrame = match recv_one(n)
         Some(x) => x
         None => return 1
     assert f.bytes.len == 42 and f.bytes[0] == 0x30 and f.bytes[41] == 0x30 + 41
     # No copy: the bytes are the RX buffer's, past the header.
     assert f.bytes.ptr as u64 == pool_cpu(n.q.rx_pool, pool_buf_iova(n.q.rx_pool, 5)) + VNET_HDR_V1 as u64
     # Nothing more.
-    assert n.rx_poll().is_none()
-    n.rx_release(f)
+    assert recv_one(n).is_none()
+    release_one(n, f)
+    0
+
+# A burst takes the used buffers in the order the device returned them, up
+# to the span it is given, and one rx_release reposts the whole burst.
+[[test]]
+fn test_rx_burst_takes_used_buffers_in_order_up_to_its_span() -> i32
+    let n = fresh()
+    n.kick()
+    let descs: [3]u16 = [7, 2, 5]
+    for i in 0..3
+        let frame: [60]u8 = frame_of(42, (0x10 * (i + 1)) as u8)
+        device_receive(n, descs[i], head(@frame, 42))
+    var got: [2]RxFrame
+    assert n.rx_burst(@got) == 2, "the span's worth"
+    assert got[0].bytes[0] == 0x10 and got[1].bytes[0] == 0x20, "in used order"
+    var rest: [4]RxFrame
+    assert n.rx_burst(@rest) == 1, "the one left"
+    assert rest[0].bytes[0] == 0x30
+    assert n.rx_burst(@rest) == 0
+    n.rx_release(@got)
+    assert avail_idx(@n.q.rx) == RX_BUFFERS as u16 + 2, "both reposted"
+    n.kick()
+    assert n.rx_kicks == 2, "at one doorbell"
     0
 
 # RING2_NET.md (D9): the device does not write a used buffer again until
@@ -393,22 +417,22 @@ fn test_rx_poll_hands_out_the_frame_in_the_device_buffer() -> i32
 [[test]]
 fn test_a_buffer_is_not_reposted_before_its_release() -> i32
     let n = fresh()
-    n.tx_kick()
+    n.kick()
     let frame: [60]u8 = frame_of(42, 0x30)
     device_receive(n, 5, head(@frame, 42))
-    let f: RxFrame = match n.rx_poll()
+    let f: RxFrame = match recv_one(n)
         Some(x) => x
         None => return 1
     assert avail_idx(@n.q.rx) == RX_BUFFERS as u16
-    n.tx_kick()
+    n.kick()
     assert n.rx_kicks == 1
-    n.rx_release(f)
+    release_one(n, f)
     assert avail_idx(@n.q.rx) == RX_BUFFERS as u16 + 1 and last_avail(@n.q.rx) == 5
     let desc: *VringDesc = vq_get_desc(@n.q.rx, 5)
     assert desc.addr == pool_buf_iova(n.q.rx_pool, 5) and desc.len as u64 == VNET_BUF_SIZE
     # The repost is kicked once, with the next pass's doorbell.
-    n.tx_kick()
-    n.tx_kick()
+    n.kick()
+    n.kick()
     assert n.rx_kicks == 2
     0
 
@@ -423,9 +447,9 @@ fn test_frames_are_released_independently() -> i32
     let fa: RxFrame = must_rx(n)
     let fb: RxFrame = must_rx(n)
     assert fa.bytes.len == 20 and fb.bytes.len == 30 and fb.bytes[0] == 2
-    n.rx_release(fb)
+    release_one(n, fb)
     assert last_avail(@n.q.rx) == 9
-    n.rx_release(fa)
+    release_one(n, fa)
     assert last_avail(@n.q.rx) == 7 and avail_idx(@n.q.rx) == RX_BUFFERS as u16 + 2
     0
 
@@ -443,8 +467,8 @@ fn test_the_first_frame_names_its_iova() -> i32
     let fa: RxFrame = must_rx(n)
     let fb: RxFrame = must_rx(n)
     assert n.first_rx_iova == pool_buf_iova(n.q.rx_pool, 7) and n.first_rx_len == 42
-    n.rx_release(fa)
-    n.rx_release(fb)
+    release_one(n, fa)
+    release_one(n, fb)
     0
 
 [[test]]
@@ -456,13 +480,13 @@ fn test_bad_completions_are_dropped_and_reposted() -> i32
     device_return(@n.q.rx, QNUM as u32 + 1, 100)
     vq_get_desc(@n.q.rx, 4).addr = RX_POOL_IOVA + 1
     device_return(@n.q.rx, 4, 100)
-    assert n.rx_poll().is_none()
+    assert recv_one(n).is_none()
     assert n.rx_dropped == 3
     assert avail_idx(@n.q.rx) == RX_BUFFERS as u16 + 1 and last_avail(@n.q.rx) == 3
     0
 
 # ---------------------------------------------------------------------------
-# TX: tx_buffer, tx_submit, tx_kick
+# TX: tx_buffer, tx_burst, kick
 # ---------------------------------------------------------------------------
 
 fn tx_desc_bytes(n: @&VirtioNic, d: u16) -> u64
@@ -470,7 +494,7 @@ fn tx_desc_bytes(n: @&VirtioNic, d: u16) -> u64
     pool_cpu(n.q.tx_pool, desc.addr)
 
 [[test]]
-fn test_tx_submit_queues_the_frame_behind_a_zero_header() -> i32
+fn test_tx_burst_queues_the_frame_behind_a_zero_header() -> i32
     let n = fresh()
     let t: TxFrame = match n.tx_buffer()
         Some(x) => x
@@ -480,10 +504,10 @@ fn test_tx_submit_queues_the_frame_behind_a_zero_header() -> i32
     for i in 0..60
         t.bytes[i] = 0x40 +% (i as u8)
     let start: u64 = t.bytes.ptr as u64
-    # A dirty header: tx_submit writes it.
+    # A dirty header: tx_burst writes it.
     for i in 1..VNET_HDR_V1 as u64 + 1
         *((start - i) as *u8) = 0xAA
-    n.tx_submit(t, 60)
+    send_one(n, t, 60)
     assert avail_idx(@n.q.tx) == 1
     let d: u16 = last_avail(@n.q.tx)
     let desc: *VringDesc = vq_get_desc(@n.q.tx, d)
@@ -498,9 +522,9 @@ fn test_tx_submit_queues_the_frame_behind_a_zero_header() -> i32
     assert not n.tx_csum_offload()
     # One doorbell for everything submitted: the RX queue's first post and
     # this send, then nothing until the next submit.
-    n.tx_kick()
+    n.kick()
     assert n.tx_kicks == 1
-    n.tx_kick()
+    n.kick()
     assert n.tx_kicks == 1
     0
 
@@ -508,7 +532,7 @@ fn test_tx_submit_queues_the_frame_behind_a_zero_header() -> i32
 # 16, and the rest of the header zero. A frame with no hint stays a zero
 # header, which is what UDP, ARP and a fully checksummed segment send.
 [[test]]
-fn test_tx_submit_marks_a_tcp_checksum_for_the_device() -> i32
+fn test_tx_burst_marks_a_tcp_checksum_for_the_device() -> i32
     let n = fresh()
     n.features = VIRTIO_NET_F_CSUM
     assert n.tx_csum_offload()
@@ -520,7 +544,7 @@ fn test_tx_submit_marks_a_tcp_checksum_for_the_device() -> i32
     for i in 0..60
         t.bytes[i] = 0x11
     let start: u64 = t.bytes.ptr as u64
-    n.tx_submit(t, 60)
+    send_one(n, t, 60)
     let virt: u64 = start - VNET_HDR_V1 as u64
     assert *((virt + 0) as *u8) == VIRTIO_NET_HDR_F_NEEDS_CSUM
     for i in 1..6 as u64
@@ -542,31 +566,31 @@ fn test_rx_finishes_a_partial_checksum_and_trusts_a_valid_one() -> i32
     let n = fresh()
     var body: [4]u8 = [0x00, 0x01, 0x02, 0x03]
     device_receive_csum(n, 5, VIRTIO_NET_HDR_F_NEEDS_CSUM, 0, 0, @body)
-    let done: RxFrame = match n.rx_poll()
+    let done: RxFrame = match recv_one(n)
         Some(f) => f
         None => return 1
     assert done.csum_ok, "a finished partial checksum is trusted"
     assert done.bytes.len == 4
     assert done.bytes[0] == 0xFD and done.bytes[1] == 0xFB, "the field is the complemented sum"
     assert done.bytes[2] == 0x02 and done.bytes[3] == 0x03, "the rest of the frame stays"
-    n.rx_release(done)
+    release_one(n, done)
     var kept: [4]u8 = [0x10, 0x20, 0x30, 0x40]
     device_receive_csum(n, 5, VIRTIO_NET_HDR_F_DATA_VALID, 0, 0, @kept)
-    let valid: RxFrame = match n.rx_poll()
+    let valid: RxFrame = match recv_one(n)
         Some(f) => f
         None => return 2
     assert valid.csum_ok, "DATA_VALID is trusted"
     assert valid.bytes[0] == 0x10 and valid.bytes[3] == 0x40, "DATA_VALID does not rewrite the frame"
-    n.rx_release(valid)
+    release_one(n, valid)
     device_receive_csum(n, 5, 0, 0, 0, @kept)
-    let plain: RxFrame = match n.rx_poll()
+    let plain: RxFrame = match recv_one(n)
         Some(f) => f
         None => return 3
     assert not plain.csum_ok, "a zero header is verified by the stack"
     assert plain.bytes[0] == 0x10 and plain.bytes[3] == 0x40, "a zero header leaves the frame"
-    n.rx_release(plain)
+    release_one(n, plain)
     device_receive_csum(n, 5, VIRTIO_NET_HDR_F_NEEDS_CSUM, 80, 0, @kept)
-    let bad: RxFrame = match n.rx_poll()
+    let bad: RxFrame = match recv_one(n)
         Some(f) => f
         None => return 4
     assert not bad.csum_ok, "a checksum start past the frame is not trusted"
@@ -577,13 +601,41 @@ fn test_rx_finishes_a_partial_checksum_and_trusts_a_valid_one() -> i32
 fn test_a_runt_or_overlong_submit_gives_the_buffer_back() -> i32
     let n = fresh()
     let t: TxFrame = must_tx(n)
-    n.tx_submit(t, ETH_HEADER_LEN - 1)
+    send_one(n, t, (ETH_HEADER_LEN - 1) as i64)
     let u: TxFrame = must_tx(n)
-    n.tx_submit(u, u.bytes.len as u32 + 1)
+    send_one(n, u, u.bytes.len + 1)
     assert avail_idx(@n.q.tx) == 0 and n.tx_refused == 2
     # Both buffers and descriptors are free again.
     assert n.q.tx.free_count == QNUM
-    n.tx_kick()
+    n.kick()
+    assert n.tx_kicks == 0
+    0
+
+# A frame must be a prefix of its buffer: one that starts past it would
+# be sent from the wrong bytes.
+[[test]]
+fn test_a_frame_off_its_buffer_start_is_refused() -> i32
+    let n = fresh()
+    let t: TxFrame = must_tx(n)
+    let past: [u8] = t.bytes.slice(1, 61)
+    var off: [1]TxFrame = [TxFrame { bytes: past, token: t.token, csum_start: 0, csum_off: 0 }]
+    n.tx_burst(@off)
+    assert avail_idx(@n.q.tx) == 0 and n.tx_refused == 1
+    assert n.q.tx.free_count == QNUM, "the descriptor is free again"
+    0
+
+[[test]]
+fn test_tx_return_gives_the_buffer_back_uncounted() -> i32
+    let n = fresh()
+    let t: TxFrame = must_tx(n)
+    n.tx_return(t)
+    assert n.tx_refused == 0 and avail_idx(@n.q.tx) == 0
+    assert n.q.tx.free_count == QNUM
+    # A second return of the same buffer is ignored: its descriptor is
+    # not freed twice.
+    n.tx_return(t)
+    assert n.q.tx.free_count == QNUM
+    n.kick()
     assert n.tx_kicks == 0
     0
 
@@ -596,7 +648,7 @@ fn test_tx_buffer_is_none_with_every_buffer_in_flight() -> i32
         let t: TxFrame = match n.tx_buffer()
             Some(x) => x
             None => return 1
-        n.tx_submit(t, 60)
+        send_one(n, t, 60)
     assert n.tx_buffer().is_none()
     assert avail_idx(@n.q.tx) == TX_BUFFERS as u16
     # The device returns the first descriptor: one buffer is free again.
@@ -606,7 +658,7 @@ fn test_tx_buffer_is_none_with_every_buffer_in_flight() -> i32
         Some(x) => x
         None => return 2
     assert n.tx_buffer().is_none()
-    n.tx_submit(again, 60)
+    send_one(n, again, 60)
     0
 
 # A buffer handed out and not yet submitted is not handed out again.

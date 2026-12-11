@@ -1,8 +1,8 @@
-# The e1000e Nic for the 82574L and the I218-V (AGAST #4892, #4894; harland
+# The e1000e NIC for the 82574L and the I218-V (AGAST #4892, #4894; harland
 # docs/E1000E.md "Shape", "What the two parts share", "The Nic calls on
 # e1000e", "Where the 82574L and the I218-V differ")
 #
-# The second implementation of trait Nic, linked into /bin/netd beside the
+# The second implementation of Queue and NicControl, linked into /bin/netd beside the
 # virtio-net one (D9). It makes no syscalls: netd maps BAR0 and allocates
 # the DMA runs, and E1000eNic.up resets the MAC, reads its address, brings
 # the PHY up over MDIC, lays both rings over the runs and routes the
@@ -28,14 +28,14 @@
 # Both rings use legacy 16-byte descriptors, 32 of them, one 2 KiB buffer
 # each, and no offloads. The device owns an RX slot from the RDT write that
 # posts it until it sets DD, and a TX slot from the TDT write until DD: the
-# ownership rule that lets rx_poll hand out a frame in place, and the
+# ownership rule that lets rx_burst hand out a frame in place, and the
 # AGAST #4073 rule for TX reclaim. A ring of N descriptors holds at most
 # N - 1 (RDT == RDH and TDT == TDH both mean empty), so 31 are the device's
 # at once in each direction.
 
 import driver_abi.boot { DriverBoot, DRIVER_IRQ_MSIX, DRIVER_IRQ_MSI }
 import driver_abi.link { NetInfo, NETDEV_TYPE_E1000E, ETH_HEADER_LEN }
-import nic.nic { Nic, IrqOn, RxFrame, TxFrame, DmaRun, MacAddr, ipv6_all_nodes_mac }
+import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, DmaRun, MacAddr, ipv6_all_nodes_mac }
 import ritzlib.span
 import ritzlib.strview { StrView }
 
@@ -710,14 +710,14 @@ pub struct E1000eNic<R: Regs>
     rx_out: [32]bool
     # TX: slots tx_clean.. up to tx_next are submitted and not reclaimed;
     # tx_slot is the buffer at each. tx_held marks a buffer tx_buffer
-    # handed out and tx_submit has not taken.
+    # handed out and tx_burst has not taken.
     tx_slot: [32]u32
     tx_next: u32
     tx_clean: u32
     tx_spare: FreeBufs
     tx_held: [32]bool
     tx_busy: u32                     # held + submitted, at most E1000E_RING_USABLE
-    # A buffer was posted or a frame submitted since the last tx_kick.
+    # A buffer was posted or a frame submitted since the last kick.
     rx_due: bool
     tx_due: bool
     # Frames the device delivered with errors or split, and submits of a
@@ -734,7 +734,7 @@ impl<R: Regs> E1000eNic<R>
     # errata bits, both rings over `dma` with every RX slot it can hold
     # posted, the 82574L's IVAR routing when it is on MSI-X, then the link
     # (SLU and an autonegotiation restart). The interrupt stays masked until
-    # the first irq_arm, and the first tx_kick writes RDT. Returns the link
+    # the first irq_arm, and the first kick writes RDT. Returns the link
     # record.
     pub fn up(self: @&E1000eNic<R>, regs: R, part: E1000ePart, dma: E1000eDma) -> Result<NetInfo, UpError>
         self.regs = regs
@@ -1137,18 +1137,17 @@ impl<R: Regs> E1000eNic<R>
     fn link_is_up(self: @E1000eNic<R>) -> bool
         (self.regs.rd(REG_STATUS) & STATUS_LU) != 0
 
-impl<R: Regs> Nic for E1000eNic<R>
     # The frame in the slot at rx_next once the device has set DD: its
     # bytes in place (no NIC header), its token the buffer id. A frame with
-    # errors or without EOP is counted and its buffer reposted.
-    fn rx_poll(self: @&E1000eNic<R>) -> Option<RxFrame>
-        # DD is read before the rest of the descriptor and the buffer.
-        fence()
+    # errors or without EOP is counted and its buffer reposted. The caller
+    # has fenced since the device wrote the descriptors.
+    fn rx_one(self: @&E1000eNic<R>) -> Option<RxFrame>
         while self.rx_next != self.rx_tail
             let s: u32 = self.rx_next
             let d: RxDesc = self.rx_desc[s as i64]
             if (d.status & RXD_STAT_DD) == 0
                 return None
+            # DD is read before the rest of the descriptor and the buffer.
             fence()
             self.rx_next = next_slot(s)
             let b: u32 = self.rx_slot[s]
@@ -1164,17 +1163,68 @@ impl<R: Regs> Nic for E1000eNic<R>
         None
 
     # The buffer goes back to the free stack and the free stack into the
-    # slots at RDT; the next tx_kick tells the device. A token netd does
-    # not hold is ignored.
-    fn rx_release(self: @&E1000eNic<R>, f: RxFrame)
+    # slots at RDT; the next kick tells the device. A token netd does not
+    # hold is ignored.
+    fn rx_give_back(self: @&E1000eNic<R>, f: RxFrame)
         if f.token >= E1000E_RING or not self.rx_out[f.token]
             return
         self.rx_out[f.token] = false
         self.rx_free.push(f.token)
         self.rx_refill()
 
+    # A held TX buffer back on the free stack, unsent.
+    fn tx_give_back(self: @&E1000eNic<R>, b: u32)
+        self.tx_held[b] = false
+        self.tx_spare.push(b)
+        self.tx_busy = self.tx_busy - 1
+
+    # The descriptor at tx_next: the buffer, the frame's length, EOP | IFCS
+    # | RS. There is no NIC header; TCTL.PSP pads a frame under 60 bytes. A
+    # frame not at the buffer's start, a runt or a frame past the buffer is
+    # not sent and the buffer goes back.
+    fn tx_post(self: @&E1000eNic<R>, f: TxFrame)
+        if f.token >= E1000E_RING or not self.tx_held[f.token]
+            return
+        let b: u32 = f.token
+        let len: i64 = f.bytes.len
+        let start: u64 = buf(self.tx_pool, b).ptr as u64
+        let runt: bool = len < ETH_HEADER_LEN as i64
+        if f.bytes.ptr as u64 != start or runt or len as u64 > E1000E_BUF_SIZE
+            self.tx_refused = self.tx_refused + 1
+            self.tx_give_back(b)
+            return
+        self.tx_held[b] = false
+        let s: u32 = self.tx_next
+        self.tx_slot[s] = b
+        self.tx_desc[s as i64] = TxDesc {
+            addr: buf_iova(self.tx_pool, b),
+            length: len as u16,
+            cso: 0,
+            cmd: TXD_CMD_EOP | TXD_CMD_IFCS | TXD_CMD_RS,
+            status: 0,
+            css: 0,
+            special: 0
+        }
+        self.tx_next = next_slot(s)
+        self.tx_due = true
+
+impl<R: Regs> Queue for E1000eNic<R>
+    # Up to frames.len received frames, after one fence: the descriptors
+    # are read after the device wrote them.
+    fn rx_burst(self: @&E1000eNic<R>, frames: [RxFrame]) -> i64
+        fence()
+        for i in 0..frames.len
+            match self.rx_one()
+                Some(f) => frames[i] = f
+                None => return i
+        frames.len
+
+    fn rx_release(self: @&E1000eNic<R>, frames: [RxFrame])
+        for f in frames
+            self.rx_give_back(f)
+
     # Reclaim first, then a free buffer, or None with the ring's share of
-    # buffers held or in flight. The buffer is held until tx_submit.
+    # buffers held or in flight. The buffer is held until tx_burst.
     fn tx_buffer(self: @&E1000eNic<R>) -> Option<TxFrame>
         fence()
         self.tx_reclaim()
@@ -1194,24 +1244,13 @@ impl<R: Regs> Nic for E1000eNic<R>
             return 0
         (E1000E_RING_USABLE - self.tx_busy) as i64
 
-    # The descriptor at tx_next: the buffer, `len`, EOP | IFCS | RS. There
-    # is no NIC header; TCTL.PSP pads a frame under 60 bytes. A runt or a
-    # frame past the buffer is not sent and the buffer goes back.
-    fn tx_submit(self: @&E1000eNic<R>, f: TxFrame, len: u32)
-        if f.token >= E1000E_RING or not self.tx_held[f.token]
-            return
-        let b: u32 = f.token
-        self.tx_held[b] = false
-        if len < ETH_HEADER_LEN or len as u64 > E1000E_BUF_SIZE
-            self.tx_refused = self.tx_refused + 1
-            self.tx_spare.push(b)
-            self.tx_busy = self.tx_busy - 1
-            return
-        let s: u32 = self.tx_next
-        self.tx_slot[s] = b
-        self.tx_desc[s as i64] = TxDesc { addr: buf_iova(self.tx_pool, b), length: len as u16, cso: 0, cmd: TXD_CMD_EOP | TXD_CMD_IFCS | TXD_CMD_RS, status: 0, css: 0, special: 0 }
-        self.tx_next = next_slot(s)
-        self.tx_due = true
+    fn tx_return(self: @&E1000eNic<R>, frame: TxFrame)
+        if frame.token < E1000E_RING and self.tx_held[frame.token]
+            self.tx_give_back(frame.token)
+
+    fn tx_burst(self: @&E1000eNic<R>, frames: [TxFrame])
+        for f in frames
+            self.tx_post(f)
 
     # The 82574L checksum offload is not programmed. Frames carry a full
     # checksum, and a received one is verified by the stack.
@@ -1220,7 +1259,7 @@ impl<R: Regs> Nic for E1000eNic<R>
 
     # One RDT write for the buffers posted and one TDT write for the frames
     # submitted since the last kick. The descriptors are visible first.
-    fn tx_kick(self: @&E1000eNic<R>)
+    fn kick(self: @&E1000eNic<R>)
         if not self.rx_due and not self.tx_due
             return
         fence()
@@ -1245,7 +1284,7 @@ impl<R: Regs> Nic for E1000eNic<R>
     # PCH, the 82574L on MSI: legacy_causes) the legacy RXT0, TXDW and LSC
     # on one MSI message. With IrqOn.Rx the transmit cause (TXQ0, TXDW)
     # stays clear. The acknowledged causes are gone: the caller's next
-    # rx_poll finds a frame whose RXQ0 this cleared.
+    # rx_burst finds a frame whose RXQ0 this cleared.
     fn irq_arm(self: @&E1000eNic<R>, on: IrqOn)
         self.ack_icr()
         var causes: u32 = IMS_CAUSES
@@ -1258,6 +1297,7 @@ impl<R: Regs> Nic for E1000eNic<R>
             causes = causes & (0xFFFFFFFF ^ tx)
         self.regs.wr(REG_IMS, causes)
 
+impl<R: Regs> NicControl for E1000eNic<R>
     # The MAC up read, STATUS.LU now, MTU 1500, NETDEV_TYPE_E1000E.
     fn link(self: @E1000eNic<R>) -> NetInfo
         var up: u8 = 0
