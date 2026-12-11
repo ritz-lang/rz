@@ -1,0 +1,381 @@
+# pool_mount: a pool opened for reading and writing, its transaction groups
+# committing through the chunk bitmaps, the chunk table and the uberblock
+# ring (docs/GOLIATH2_FORMAT.md sections 2, 3 and 8)
+#
+# `pool_open` imports the rings, takes the newest state and opens its tree
+# as a Groups over two halves of the pool:
+#
+#   PoolDevices  the device set: nodes and records read from the first
+#                device that answers and written to every device; a group
+#                commits by flushing them all and writing its uberblock to
+#                every label of every device (ring_commit).
+#   PoolSpace    the chunk bitmaps and the chunk table. Sealing a group
+#                writes each changed bitmap page to its other slot and the
+#                table to a newly allocated block the uberblock names; the
+#                table it replaces is freed like any block the group stops
+#                reaching.
+#
+# The space map a state commits holds the blocks of that state and the
+# states before it whose frees are still pending (txg.ritz), so the mount
+# walks those states (`state_runs`) and restores the pending frees from the
+# blocks each state stopped reaching. A commit cut after some copies of its
+# uberblock landed is finished: the state is written to every label again.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import cryptosec.hash { HashId }
+import goliath.format { BLOCK_SIZE, LABEL_COUNT }
+import goliath.ref { Edge, Laddr }
+import goliath.label { PoolLabel, label_verify }
+import goliath.uberblock { Uberblock, BootstrapEntry }
+import goliath.uberblock_ring {
+    DeviceError, LabelDevice, RingError, Ring, RingScan, label_byte, ring_import, ring_commit,
+    ring_rewrite
+}
+import goliath.chunk_bitmap { ChunkBitmap, SpaceError, bitmap_header_blocks }
+import goliath.chunk { ChunkItem }
+import goliath.chunk_table { ChunkTable, chunk_table_open }
+import goliath.tree { NodeStore, StoreError }
+import goliath.tree_block { VerifiedNode }
+import goliath.ref { Ref }
+import goliath.txg {
+    Groups, Committed, Space, SpaceSeal, SpaceBlock, FreeRun, RootSink, RecordStore, TxgError,
+    groups_open
+}
+import ritzlib.string { String, string_with_cap }
+import goliath.pool { PoolError, FIRST_DEVICE, POOL_TREE, pool_devices, pool_io, block_byte }
+import goliath.pool_check { Finding, Held, held_states, state_runs }
+
+# Why a pool could not be opened.
+pub enum MountError
+    Pool(PoolError)
+    NoLabel                     # no label of any device verifies
+    Damaged(Finding)            # a state the mount reads does not verify
+    Txg(TxgError)
+
+impl MountError
+    # One line naming why the pool did not open.
+    pub fn message(self: @MountError) -> String
+        var out: String = string_with_cap(64)
+        match *self
+            MountError.Pool(why) =>
+                let text: String = why.message()
+                format_into(@&out, "{text.as_view()}")
+            MountError.NoLabel =>
+                format_into(@&out, "no label of any device verifies")
+            MountError.Damaged(fault) =>
+                let text: String = fault.message()
+                format_into(@&out, "damaged: {text.as_view()}")
+            MountError.Txg(_) =>
+                format_into(@&out, "the newest tree does not open")
+        out
+
+fn ring_step<T>(r: Result<T, RingError>) -> Result<T, MountError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(MountError.Pool(PoolError.Ring(why)))
+
+fn store_io(r: Result<(), DeviceError>) -> Result<(), StoreError>
+    match r
+        Ok(_) => Ok(())
+        Err(why) =>
+            match why
+                DeviceError.OutOfRange => Err(StoreError.OutOfRange)
+                _ => Err(StoreError.Io)
+
+# The devices of an open pool and the ring its next commit continues.
+pub struct PoolDevices<D>
+    devs: Vec<D>
+    ring: Ring
+    next: Uberblock             # the newest state: what the next commit's uberblock keeps
+
+impl<D: LabelDevice> PoolDevices<D>
+    pub fn count(self: @PoolDevices<D>) -> i64
+        self.devs.len()
+
+    # Device `i`, below count(), as it stands.
+    pub fn device(self: @&PoolDevices<D>, i: i64) -> @&D
+        @&self.devs[i]
+
+    # The devices, so a check can read them.
+    pub fn all(self: @PoolDevices<D>) -> [D]
+        span_from_vec<D>(@self.devs)
+
+    # Give the devices back.
+    pub fn close(self: PoolDevices<D>) -> Vec<D>
+        self.devs
+
+    # Read `into` at block `at` from the first device that answers.
+    fn read_first(self: @&PoolDevices<D>, at: Laddr, into: [u8]) -> Result<(), StoreError>
+        let byte: i64 = match block_byte(at.block, into.len / BLOCK_SIZE, self.devs[0].byte_count())
+            Some(b) => b
+            None => return Err(StoreError.OutOfRange)
+        var failure: StoreError = StoreError.Io
+        for i in 0..self.devs.len()
+            match store_io(self.devs[i].read_at(byte, into))
+                Ok(_) => return Ok(())
+                Err(why) => failure = why
+        Err(failure)
+
+    # Write `from` at block `at` to every device.
+    fn write_every(self: @&PoolDevices<D>, at: Laddr, from: [u8]) -> Result<(), StoreError>
+        let byte: i64 = match block_byte(at.block, from.len / BLOCK_SIZE, self.devs[0].byte_count())
+            Some(b) => b
+            None => return Err(StoreError.OutOfRange)
+        for i in 0..self.devs.len()
+            store_io(self.devs[i].write_at(byte, from))?
+        Ok(())
+
+impl<D: LabelDevice> NodeStore for PoolDevices<D>
+    fn read_node(self: @&PoolDevices<D>, at: Laddr, into: [u8]) -> Result<(), StoreError>
+        self.read_first(at, into)
+
+    fn write_node(self: @&PoolDevices<D>, at: Laddr, from: [u8]) -> Result<(), StoreError>
+        self.write_every(at, from)
+
+    # The pool keeps no node: the tree's reads verify every time.
+    fn cached_node(self: @&PoolDevices<D>, at: Laddr, want: @Ref) -> Option<VerifiedNode>
+        None
+
+    fn keep_node(self: @&PoolDevices<D>, node: VerifiedNode)
+        pass
+
+impl<D: LabelDevice> RecordStore for PoolDevices<D>
+    fn read_blocks(self: @&PoolDevices<D>, at: Laddr, into: [u8]) -> Result<(), StoreError>
+        self.read_first(at, into)
+
+    fn write_blocks(self: @&PoolDevices<D>, at: Laddr, from: [u8]) -> Result<(), StoreError>
+        self.write_every(at, from)
+
+impl<D: LabelDevice> RootSink for PoolDevices<D>
+    fn flush(self: @&PoolDevices<D>) -> Result<(), StoreError>
+        for i in 0..self.devs.len()
+            store_io(self.devs[i].flush())?
+        Ok(())
+
+    fn write_block(self: @&PoolDevices<D>, at: Laddr, from: [u8]) -> Result<(), StoreError>
+        self.write_every(at, from)
+
+    # The uberblock of `txg`, naming `root` and the chunk table at `table`,
+    # to every label of every device: flush, write, flush.
+    fn commit_root(
+        self: @&PoolDevices<D>,
+        txg: u64,
+        root: @Edge,
+        table: Option<Laddr>,
+    ) -> Result<(), StoreError>
+        var u: Uberblock = self.next
+        u.txg = txg
+        u.root = *root
+        match table
+            Some(at) =>
+                u.bootstrap[0] = BootstrapEntry { device: FIRST_DEVICE, block: at.block }
+                u.bootstrap_count = 1
+            None => pass
+        match ring_commit<D>(@&self.ring, span_from_vec<D>(@self.devs), @u)
+            Ok(_) => pass
+            Err(why) =>
+                match why
+                    RingError.Io(e) => return store_io(Err(e))
+                    _ => return Err(StoreError.Io)
+        self.next = u
+        Ok(())
+
+# The allocation state of an open pool: each chunk's bitmap, the table that
+# records them, and where the newest table is.
+pub struct PoolSpace
+    chunk_blocks: i64
+    bitmaps: Vec<ChunkBitmap>
+    table: ChunkTable
+    table_at: Laddr
+    fault: Option<SpaceError>   # a release the bitmaps refused; the next seal fails with it
+
+impl PoolSpace
+    # The pool block chunk `c` starts at.
+    fn chunk_start(self: @PoolSpace, c: i64) -> i64
+        self.table.items[c].stripes[0].block as i64
+
+    # The chunk holding block `b`, if any.
+    fn chunk_of(self: @PoolSpace, b: i64) -> Option<i64>
+        for c in 0..self.bitmaps.len()
+            let start: i64 = self.chunk_start(c)
+            if b >= start and b < start + self.chunk_blocks
+                return Some(c)
+        None
+
+    # Free blocks across every chunk.
+    pub fn free_blocks(self: @PoolSpace) -> i64
+        var n: i64 = 0
+        for c in 0..self.bitmaps.len()
+            n += self.bitmaps[c].free_blocks()
+        n
+
+impl Space for PoolSpace
+    # A run from the lowest chunk with room.
+    fn alloc(self: @&PoolSpace, blocks: u64) -> Option<Laddr>
+        for c in 0..self.bitmaps.len()
+            match self.bitmaps[c].alloc(blocks as i64)
+                Ok(rel) => return Some(Laddr { block: (self.chunk_start(c) + rel) as u64 })
+                Err(_) => pass
+        None
+
+    fn release(self: @&PoolSpace, at: Laddr, blocks: u64)
+        let b: i64 = at.block as i64
+        let refused: Option<SpaceError> = match self.chunk_of(b)
+            Some(c) =>
+                match self.bitmaps[c].free(b - self.chunk_start(c), blocks as i64)
+                    Ok(_) => None
+                    Err(why) => Some(why)
+            None => Some(SpaceError.OutOfRange(b))
+        if self.fault.is_none()
+            self.fault = refused
+
+    # A block for the new table, then `due` released, then each changed
+    # bitmap page into its other slot and the table, sealed at `txg`.
+    fn seal(self: @&PoolSpace, txg: u64, due: [FreeRun]) -> Result<SpaceSeal, TxgError>
+        let table_at: Laddr = match self.alloc(1)
+            Some(at) => at
+            None => return Err(TxgError.NoSpace)
+        for run in due
+            self.release(run.at, run.blocks)
+        match self.fault
+            Some(why) => return Err(TxgError.Space(why))
+            None => pass
+        var blocks: Vec<SpaceBlock> = vec_new<SpaceBlock>()
+        for c in 0..self.bitmaps.len()
+            let start: i64 = self.chunk_start(c)
+            for p in 0..self.bitmaps[c].page_count()
+                if not self.bitmaps[c].is_dirty(p)
+                    continue
+                var page: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+                let item: @&ChunkItem = @&self.table.items[c]
+                let rel: i64 = match self.bitmaps[c].commit_page(p, txg, item, page[0..BLOCK_SIZE])
+                    Ok(r) => r
+                    Err(why) => return Err(TxgError.Space(why))
+                blocks.push(SpaceBlock { at: Laddr { block: (start + rel) as u64 }, bytes: page })
+        self.table.txg = txg
+        var encoded: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+        match self.table.seal(encoded[0..BLOCK_SIZE])
+            Ok(_) => pass
+            Err(why) => return Err(TxgError.Table(why))
+        blocks.push(SpaceBlock { at: table_at, bytes: encoded })
+        let retired: Laddr = self.table_at
+        self.table_at = table_at
+        Ok(SpaceSeal { blocks: blocks, table: Some(table_at), retired: Some(retired) })
+
+# The first of the device's labels that reads and verifies.
+fn device_label<D: LabelDevice>(dev: @&D) -> Result<Option<PoolLabel>, MountError>
+    let bytes: i64 = dev.byte_count()
+    var block: [4096]u8 = [0; 4096]
+    for l in 0..LABEL_COUNT
+        let at: i64 = match label_byte(bytes, l)
+            Some(b) => b
+            None => return Err(MountError.Pool(PoolError.TooSmall(bytes)))
+        if dev.read_at(at, @block).is_err()
+            continue
+        match label_verify(@block)
+            Some(found) => return Ok(Some(found))
+            None => pass
+    Ok(None)
+
+# The first of any device's labels that verifies.
+fn pool_label<D: LabelDevice>(devs: [D]) -> Result<PoolLabel, MountError>
+    for d in 0..devs.len
+        match device_label<D>(@&devs[d])?
+            Some(found) => return Ok(found)
+            None => pass
+    Err(MountError.NoLabel)
+
+# Read `into` at `byte` from the first device that answers.
+fn read_any<D: LabelDevice>(devs: [D], byte: i64, into: [u8]) -> Result<(), MountError>
+    var failure: DeviceError = DeviceError.Offline
+    for d in 0..devs.len
+        match devs[d].read_at(byte, into)
+            Ok(_) => return Ok(())
+            Err(why) => failure = why
+    Err(MountError.Pool(PoolError.Io(failure)))
+
+# The space map state `uber` committed: its chunk table and each chunk's
+# bitmap.
+fn load_space<D: LabelDevice>(
+    devs: [D],
+    uber: @Uberblock,
+    label: @PoolLabel,
+) -> Result<PoolSpace, MountError>
+    let bytes: i64 = devs[0].byte_count()
+    if uber.bootstrap_count == 0
+        return Err(MountError.Damaged(Finding.NoTable))
+    let table_block: u64 = uber.bootstrap[0].block
+    let table_byte: i64 = match block_byte(table_block, 1, bytes)
+        Some(b) => b
+        None => return Err(MountError.Pool(PoolError.Io(DeviceError.OutOfRange)))
+    var block: [4096]u8 = [0; 4096]
+    read_any<D>(devs, table_byte, @block)?
+    let table: ChunkTable = match chunk_table_open(@block, uber.txg)
+        Ok(t) => t
+        Err(why) => return Err(MountError.Pool(PoolError.Table(why)))
+    let chunk_blocks: i64 = label.chunk_blocks as i64
+    let header_len: i64 = bitmap_header_blocks(chunk_blocks) * BLOCK_SIZE
+    var header: Vec<u8> = vec_zeroed<u8>(header_len)
+    var bitmaps: Vec<ChunkBitmap> = vec_new<ChunkBitmap>()
+    for c in 0..table.items.len()
+        let at: i64 = match block_byte(table.items[c].stripes[0].block, chunk_blocks, bytes)
+            Some(b) => b
+            None => return Err(MountError.Pool(PoolError.Io(DeviceError.OutOfRange)))
+        read_any<D>(devs, at, header[0..header_len])?
+        match ChunkBitmap.load(chunk_blocks, @table.items[c], header[0..header_len])
+            Ok(bm) => bitmaps.push(bm)
+            Err(why) => return Err(MountError.Pool(PoolError.Space(why)))
+    Ok(PoolSpace {
+        chunk_blocks: chunk_blocks,
+        bitmaps: bitmaps,
+        table: table,
+        table_at: Laddr { block: table_block },
+        fault: None,
+    })
+
+# The runs `uber` holds, from the first device; Damaged at the first fault.
+fn runs_of<D: LabelDevice + NodeStore>(devs: [D], uber: @Uberblock) -> Result<Held, MountError>
+    var findings: Vec<Finding> = vec_new<Finding>()
+    var held: Held = Held.new()
+    state_runs<D>(@&devs[0], 0, uber, @&findings, @&held)
+    if findings.len() > 0
+        return Err(MountError.Damaged(findings[0]))
+    Ok(held)
+
+# Open the pool on `devs` at its newest state, for reading and writing.
+# Its next group is the one after that state. A state whose copies only
+# some labels hold is first written to every label.
+pub fn pool_open<D: LabelDevice + NodeStore>(
+    devs: Vec<D>,
+) -> Result<Groups<PoolDevices<D>, PoolSpace>, MountError>
+    let set: [D] = span_from_vec<D>(@devs)
+    match pool_devices<D>(set)
+        Ok(_) => pass
+        Err(why) => return Err(MountError.Pool(why))
+    let label: PoolLabel = pool_label<D>(set)?
+    let scan: RingScan = ring_step(ring_import<D>(set, None))?
+    let uber: Uberblock = ring_step(scan.choice())?
+    if scan.copies() < LABEL_COUNT * set.len
+        ring_step(ring_rewrite<D>(set, @uber))?
+    let states: Vec<Uberblock> = held_states<D>(set, @uber)
+    var reach: Vec<Held> = vec_new<Held>()
+    for s in 0..states.len()
+        reach.push(runs_of<D>(set, @states[s])?)
+    let space: PoolSpace = load_space<D>(set, @uber, @label)?
+    let pool: PoolDevices<D> = PoolDevices { devs: devs, ring: scan.ring(), next: uber }
+    let last: Committed = Committed { txg: uber.txg, root: uber.root }
+    let opening = groups_open(pool, space, POOL_TREE, HashId.Blake3, last)
+    var g: Groups<PoolDevices<D>, PoolSpace> = match opening
+        Ok(opened) => opened
+        Err(why) => return Err(MountError.Txg(why))
+    for s in 0..states.len() - 1
+        let newer: @Held = @reach[s]
+        let older: @Held = @reach[s + 1]
+        for r in 0..older.runs.len()
+            let run = older.runs[r]
+            if not newer.has(run.start)
+                g.free_made_in(states[s].txg, Laddr { block: run.start as u64 }, run.count as u64)
+    Ok(g)

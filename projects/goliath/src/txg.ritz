@@ -4,24 +4,36 @@
 # frozen as it stands and the next group opens, so new work carries on while
 # the closed group is written. `sync` writes the closed group:
 #
-#   1-2  give every dirty node an address, then write them children first
+#   1-2  give every dirty node an address, then write them children first;
+#        queue the frees of the nodes the group replaced
+#   3    seal the space map         release the frees of two groups back,
+#                                   write its pages and table
 #   4    FLUSH                      everything the group reaches is durable
 #   5    commit the root            the uberblock, through the RootSink
 #   6    FLUSH                      the group is the committed state
-#   7    queue the group's frees; apply the frees of three groups back
 #
-# Step 3 (bitmap pages) and the uberblock ring itself belong to the space
-# map and the label code; this module drives the order. A free is applied
-# FREE_DELAY groups after the group that made it, so no block the last three
-# committed roots reach is ever handed out again (I1). A failed sync leaves
-# the volume's last committed state on the device and poisons the Groups:
-# nothing more is written until the volume is opened again from the device.
+# Step 3 is the space map's: `seal` gives the bitmap pages and chunk table
+# that record the group, and the sink writes them with the nodes. The
+# uberblock ring itself belongs to the sink.
+#
+# A free made in group N names blocks root N - 1 reaches. Group N + 2
+# releases it as it seals, after its last allocation, so the block is first
+# handed out again by group N + FREE_DELAY, when the three newest committed
+# roots are N + 2, N + 1 and N (I1). The space map group N commits therefore
+# holds exactly the blocks roots N, N - 1 and N - 2 reach, and those three
+# are whole on the device whenever N is its newest state.
+#
+# A failed sync leaves the volume's last committed state on the device and
+# poisons the Groups: nothing more is written until the volume is opened
+# again from the device.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import cryptosec.hash { HashId }
 import goliath.ref { Edge, Laddr }
+import goliath.chunk_bitmap { SpaceError }
+import goliath.chunk_table { TableError }
 import goliath.node { TreeKind }
 import goliath.tree {
     Tree, NodeId, Item, NodeStore, StoreError, TreeError, NODE_BLOCKS, tree_new, tree_open,
@@ -31,17 +43,48 @@ import goliath.tree {
 # Groups between a free and the reuse of the block.
 pub const FREE_DELAY: u64 = 3
 
+# The newest committed states whose blocks a committed space map holds.
+pub const HELD_STATES: u64 = FREE_DELAY
+
 # A group closes after this long with anything dirty (decision 12).
 pub const GROUP_INTERVAL_NS: i64 = 5000000000
 
 # A group closes once this many bytes of keys and values have changed.
 pub const DIRTY_LIMIT: i64 = 64 * 1024 * 1024
 
+# The length of the run a SpaceSeal retires: the table it replaces.
+pub const SEAL_RETIRED_BLOCKS: u64 = 1
+
+# A run of blocks to give back.
+pub struct FreeRun
+    at: Laddr
+    blocks: u64
+
+# One block the space map writes with a group: a bitmap page or its table.
+pub struct SpaceBlock
+    at: Laddr
+    bytes: Vec<u8>              # BLOCK_SIZE bytes
+
+# What makes a space map's state durable with a group (step 3).
+pub struct SpaceSeal
+    blocks: Vec<SpaceBlock>
+    table: Option<Laddr>        # the block the group's uberblock names, if any
+    retired: Option<Laddr>      # a block (SEAL_RETIRED_BLOCKS) the group stops reaching
+
+impl SpaceSeal
+    # A seal that writes nothing: a space map kept only in memory.
+    pub fn nothing() -> SpaceSeal
+        SpaceSeal { blocks: vec_new<SpaceBlock>(), table: None, retired: None }
+
 # Where node blocks come from and go back to: the chunk bitmaps, or a
 # test's table. `alloc` gives `blocks` contiguous free blocks or None.
+# `seal` allocates whatever its own record of group `txg` needs, then
+# releases `due`, then returns the blocks to write before the group's flush:
+# the record shows `due` free and holds the group's last allocation.
 pub trait Space
     fn alloc(self: @&Self, blocks: u64) -> Option<Laddr>
     fn release(self: @&Self, at: Laddr, blocks: u64)
+    fn seal(self: @&Self, txg: u64, due: [FreeRun]) -> Result<SpaceSeal, TxgError>
 
 # Where file-data records live: whole blocks, `at` the first. A record is
 # written to blocks no committed tree reaches, before any item names it, so
@@ -50,17 +93,26 @@ pub trait RecordStore
     fn read_blocks(self: @&Self, at: Laddr, into: [u8]) -> Result<(), StoreError>
     fn write_blocks(self: @&Self, at: Laddr, from: [u8]) -> Result<(), StoreError>
 
-# What makes a group durable: a flush, and the write of the uberblock that
-# names the group's root.
+# What makes a group durable: a flush, the space map's blocks, and the
+# write of the uberblock that names the group's root and, when the space map
+# keeps one, its table.
 pub trait RootSink
     fn flush(self: @&Self) -> Result<(), StoreError>
-    fn commit_root(self: @&Self, txg: u64, root: @Edge) -> Result<(), StoreError>
+    fn write_block(self: @&Self, at: Laddr, from: [u8]) -> Result<(), StoreError>
+    fn commit_root(
+        self: @&Self,
+        txg: u64,
+        root: @Edge,
+        table: Option<Laddr>,
+    ) -> Result<(), StoreError>
 
 # Why a group operation did not complete.
 pub enum TxgError
     Tree(TreeError)
     Store(StoreError)       # a flush or the root commit failed
-    NoSpace                 # no free run for a dirty node
+    NoSpace                 # no free run for a dirty node or the space map's table
+    Space(SpaceError)       # the space map could not record the group
+    Table(TableError)       # nor encode its chunk table
     Busy                    # a quiesced group has not synced yet
     Idle                    # no group is quiesced
     Poisoned                # an earlier sync failed; open the volume again
@@ -154,6 +206,11 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     pub fn device(self: @&Groups<D, A>) -> @&D
         @&self.dev
 
+    # Give the device back, dropping all that no commit made durable: an
+    # unmount without a sync.
+    pub fn close(self: Groups<D, A>) -> D
+        self.dev
+
     pub fn space(self: @&Groups<D, A>) -> @&A
         @&self.space
 
@@ -164,11 +221,16 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     pub fn hash_id(self: @Groups<D, A>) -> HashId
         self.tree.hash
 
-    # Free `blocks` at `at`, which the open group stopped reaching, once the
-    # open group is FREE_DELAY groups old: a committed or quiesced tree may
-    # still reach them until then.
+    # Free `blocks` at `at`, which the open group stopped reaching, once no
+    # tree among the three newest committed can reach them.
     pub fn free_later(self: @&Groups<D, A>, at: Laddr, blocks: u64)
-        self.frees.push(DeferredFree { txg: self.tree.open_txg(), at: at, blocks: blocks })
+        self.free_made_in(self.tree.open_txg(), at, blocks)
+
+    # Free `blocks` at `at`, which group `txg` stopped reaching, as group
+    # `txg` + FREE_DELAY - 1 seals: how a mount restores the frees the groups
+    # before it left pending.
+    pub fn free_made_in(self: @&Groups<D, A>, txg: u64, at: Laddr, blocks: u64)
+        self.frees.push(DeferredFree { txg: txg, at: at, blocks: blocks })
 
     # True when the open group should close: it holds a change and is
     # `age_ns` old past the interval, or its changes passed the limit.
@@ -262,15 +324,24 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         let root: Edge = match self.tree.edge_of(frozen.root)
             Some(e) => e
             None => return Err(TxgError.Tree(TreeError.Unwritten))
+        let freed: Vec<Laddr> = self.tree.take_retired(frozen.txg)
+        for i in 0..freed.len()
+            self.free_made_in(frozen.txg, freed[i], NODE_BLOCKS)
+        let due: Vec<FreeRun> = self.take_due(frozen.txg)
+        let sealed: SpaceSeal = self.space.seal(frozen.txg, due[0..due.len()])?
+        for i in 0..sealed.blocks.len()
+            let block: @SpaceBlock = @sealed.blocks[i]
+            match self.dev.write_block(block.at, block.bytes[0..block.bytes.len()])
+                Ok(_) => pass
+                Err(e) => return Err(TxgError.Store(e))
+        match sealed.retired
+            Some(at) => self.free_made_in(frozen.txg, at, SEAL_RETIRED_BLOCKS)
+            None => pass
         self.flushed()?
-        match self.dev.commit_root(frozen.txg, @root)
+        match self.dev.commit_root(frozen.txg, @root, sealed.table)
             Ok(_) => pass
             Err(e) => return Err(TxgError.Store(e))
         self.flushed()?
-        let freed: Vec<Laddr> = self.tree.take_retired(frozen.txg)
-        for i in 0..freed.len()
-            self.frees.push(DeferredFree { txg: frozen.txg, at: freed[i], blocks: NODE_BLOCKS })
-        self.apply_frees(frozen.txg)
         Ok(Committed { txg: frozen.txg, root: root })
 
     fn flushed(self: @&Groups<D, A>) -> Result<(), TxgError>
@@ -278,13 +349,16 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
             Ok(_) => Ok(())
             Err(e) => Err(TxgError.Store(e))
 
-    # Release every free made FREE_DELAY or more groups before `txg`.
-    fn apply_frees(self: @&Groups<D, A>, txg: u64)
+    # Take every free group `txg` releases as it seals: those made
+    # FREE_DELAY - 1 or more groups before it.
+    fn take_due(self: @&Groups<D, A>, txg: u64) -> Vec<FreeRun>
+        var due: Vec<FreeRun> = vec_new<FreeRun>()
         var i: i64 = 0
         while i < self.frees.len()
             let f: DeferredFree = self.frees[i]
-            if f.txg + FREE_DELAY <= txg
-                self.space.release(f.at, f.blocks)
+            if f.txg + FREE_DELAY <= txg + 1
+                due.push(FreeRun { at: f.at, blocks: f.blocks })
                 self.frees.remove_at(i)
             else
                 i += 1
+        due

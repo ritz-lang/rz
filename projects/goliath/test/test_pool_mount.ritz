@@ -1,0 +1,303 @@
+# The engine on a pool: open a formatted pool on one simulated device or a
+# Mirror(2) of two, commit files through the chunk bitmaps, the chunk table
+# and the ring, and find every committed state whole under `pool_check`.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_from_vec }
+import goliath.format { BLOCK_SIZE, LABEL_COUNT }
+import goliath.ref { Laddr }
+import goliath.pool { PoolError, FIRST_TXG, pool_devices }
+import goliath.pool_check { Finding, Held, held_states, state_runs }
+import goliath.pool_mount { PoolDevices, PoolSpace, MountError, pool_open }
+import goliath.txg { Groups }
+import goliath.tree_block { BlockFault }
+import goliath.uberblock_ring { LabelDevice, ring_slot_byte }
+import goliath.uberblock { Uberblock, uberblock_slot }
+import goliath.uberblock_ring { ring_import }
+import goliath.file_data { file_create, file_write, file_unlink }
+import goliath.file_records { FileError, extent_of }
+import test.support.sim_device { SIM_SECTOR_SIZE }
+import test.support.sim_labels { SimLabels, sim_labels }
+import test.support.file_volume { owner, at, bytes_of, same }
+import test.support.sim_pool {
+    POOL_SECTORS, formatted_set, opened, findings, checks_clean, contents, small_records
+}
+
+# A file `len` bytes long as inode `ino`, written in the open group.
+[[test_helper]]
+fn file_of(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>, ino: u64, len: i64, seed: i64)
+    match file_create(g, ino, @owner(), at(1))
+        Ok(_) => pass
+        Err(why) =>
+            match why
+                FileError.Exists(_) => pass
+                _ =>
+                    assert false, "create"
+    let data: Vec<u8> = bytes_of(len, seed)
+    match file_write(g, ino, 0, data[0..len], at(2), small_records())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+
+[[test_helper]]
+fn commit(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> u64
+    match g.commit()
+        Ok(c) => c.txg
+        Err(_) =>
+            assert false, "commit"
+            0
+
+[[test]]
+fn test_pool_open_takes_a_fresh_pool_at_its_first_group() -> i32
+    for devices in 1..3
+        var g = opened(formatted_set(devices))
+        match g.last_committed()
+            Some(c) =>
+                assert c.txg == FIRST_TXG, "the state format committed"
+            None =>
+                assert false, "a committed state"
+        assert g.open_txg() == FIRST_TXG + 1, "changes go to the next group"
+        assert g.device().count() == devices, "every device of the set"
+    0
+
+[[test]]
+fn test_pool_commit_reopens_with_its_files_and_checks_clean() -> i32
+    for devices in 1..3
+        var g = opened(formatted_set(devices))
+        file_of(@&g, 2, 100, 1)
+        file_of(@&g, 3, 5000, 2)
+        let txg: u64 = commit(@&g)
+        checks_clean(g.device().all())
+        let devs: Vec<SimLabels> = g.close().close()
+        var again = opened(devs)
+        match again.last_committed()
+            Some(c) =>
+                assert c.txg == txg, "the newest state"
+            None =>
+                assert false, "a committed state"
+        let small: Vec<u8> = bytes_of(100, 1)
+        let large: Vec<u8> = bytes_of(5000, 2)
+        same(@contents(@&again, 2), @small)
+        same(@contents(@&again, 3), @large)
+    0
+
+# One group of the workload below: rewrite a file of records, add a file
+# and unlink the one before, so every commit frees blocks the states before
+# it held.
+[[test_helper]]
+fn churn(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>, round: i64)
+    file_of(g, 2, 9000, round)
+    file_of(g, 10 + round as u64, 5000, round)
+    if round > 0
+        match file_unlink(g, 10 + (round - 1) as u64, at(3))
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "unlink"
+    commit(g)
+    checks_clean(g.device().all())
+
+# A pool reopened in the middle of the workload, with frees still pending,
+# ends with the space map of one that never closed.
+[[test]]
+fn test_pool_check_holds_the_blocks_of_the_newest_states_across_reopen() -> i32
+    for devices in 1..3
+        var g = opened(formatted_set(devices))
+        var kept = opened(formatted_set(devices))
+        for round in 0..4
+            churn(@&g, round)
+            churn(@&kept, round)
+        var again = opened(g.close().close())
+        assert again.space().free_blocks() == kept.space().free_blocks(), "the map as committed"
+        for round in 4..9
+            churn(@&again, round)
+            churn(@&kept, round)
+        let free: i64 = again.space().free_blocks()
+        assert free == kept.space().free_blocks(), "the pending frees came back"
+        let want: Vec<u8> = bytes_of(9000, 8)
+        same(@contents(@&again, 2), @want)
+    0
+
+[[test]]
+fn test_pool_open_writes_a_state_some_labels_lack_to_every_label() -> i32
+    for devices in 1..3
+        var g = opened(formatted_set(devices))
+        file_of(@&g, 2, 100, 1)
+        let txg: u64 = commit(@&g)
+        var devs: Vec<SimLabels> = g.close().close()
+        let blank: [4096]u8 = [0; 4096]
+        let slot: i64 = uberblock_slot(txg) as i64
+        for d in 0..devices
+            let bytes: i64 = devs[d].byte_count()
+            for label in 2..LABEL_COUNT
+                match ring_slot_byte(bytes, label, slot)
+                    Some(b) =>
+                        assert devs[d].write_at(b, @blank).is_ok(), "the copy is cut"
+                    None =>
+                        assert false, "a ring slot"
+        let cut: Vec<Finding> = findings(span_from_vec<SimLabels>(@devs))
+        assert cut.len() == 1, "one finding"
+        match cut[0]
+            Finding.Copies(found, written) =>
+                assert found == 2 * devices, "the copies that landed"
+                assert written == LABEL_COUNT * devices, "of every label"
+            _ =>
+                assert false, "a copies finding"
+        var again = opened(devs)
+        checks_clean(again.device().all())
+        match again.last_committed()
+            Some(c) =>
+                assert c.txg == txg, "the state the cut commit made"
+            None =>
+                assert false, "a committed state"
+    0
+
+[[test]]
+fn test_pool_mirror_check_names_the_device_with_a_damaged_record() -> i32
+    var g = opened(formatted_set(2))
+    file_of(@&g, 2, 5000, 1)
+    commit(@&g)
+    let record: Laddr = match extent_of(@&g, 2, 0)
+        Ok(found) =>
+            match found
+                Some(e) => e.hint.at
+                None =>
+                    assert false, "record 0"
+                    Laddr { block: 0 }
+        Err(_) =>
+            assert false, "extent"
+            Laddr { block: 0 }
+    var devs: Vec<SimLabels> = g.close().close()
+    devs[1].sim.rot_byte(record.block as i64 * BLOCK_SIZE + 7, 0x10)
+    let found: Vec<Finding> = findings(span_from_vec<SimLabels>(@devs))
+    assert found.len() == 1, "one finding"
+    match found[0]
+        Finding.Record(d, at) =>
+            assert d == 1, "the second device"
+            assert at.block == record.block, "the record"
+        _ =>
+            assert false, "a record finding"
+    assert found[0].message().len() > 0, "named"
+    0
+
+[[test]]
+fn test_pool_open_refuses_a_damaged_newest_tree() -> i32
+    var g = opened(formatted_set(1))
+    file_of(@&g, 2, 100, 1)
+    commit(@&g)
+    let root: Laddr = match g.last_committed()
+        Some(c) => c.root.hint.at
+        None =>
+            assert false, "a committed state"
+            Laddr { block: 0 }
+    var devs: Vec<SimLabels> = g.close().close()
+    devs[0].sim.rot_byte(root.block as i64 * BLOCK_SIZE + 40, 0x01)
+    match pool_open<SimLabels>(devs)
+        Ok(_) =>
+            assert false, "a damaged tree does not mount"
+        Err(why) =>
+            match why
+                MountError.Damaged(finding) =>
+                    match finding
+                        Finding.Node(d, at, fault) =>
+                            assert d == 0, "device 0"
+                            assert at.block == root.block, "the root"
+                            match fault
+                                BlockFault.Hash => pass
+                                _ =>
+                                    assert false, "a hash mismatch"
+                        _ =>
+                            assert false, "a node finding"
+                _ =>
+                    assert false, "Damaged"
+    0
+
+[[test]]
+fn test_pool_open_refuses_more_devices_than_a_mirror() -> i32
+    var devs: Vec<SimLabels> = formatted_set(2)
+    var extra: Vec<SimLabels> = formatted_set(1)
+    devs.push(extra.pop())
+    match pool_open<SimLabels>(devs)
+        Ok(_) =>
+            assert false, "three devices are no pool"
+        Err(why) =>
+            match why
+                MountError.Pool(refused) =>
+                    match refused
+                        PoolError.Unsupported(n) =>
+                            assert n == 3, "names the count"
+                        _ =>
+                            assert false, "Unsupported"
+                _ =>
+                    assert false, "a pool error"
+    0
+
+[[test]]
+fn test_pool_held_states_are_the_newest_and_the_two_before_it() -> i32
+    var g = opened(formatted_set(1))
+    let first: Uberblock = newest(@&g)
+    let fresh: Vec<Uberblock> = held_states<SimLabels>(g.device().all(), @first)
+    assert fresh.len() == 1, "a fresh pool has one state"
+    file_of(@&g, 3, 5000, 9)
+    var txg: u64 = 0
+    for round in 0..4
+        file_of(@&g, 2, 5000, round)
+        txg = commit(@&g)
+    let last: Uberblock = newest(@&g)
+    let states: Vec<Uberblock> = held_states<SimLabels>(g.device().all(), @last)
+    assert states.len() == 3, "three states"
+    for i in 0..3
+        assert states[i].txg == txg - i as u64, "newest first, one group apart"
+    var findings: Vec<Finding> = vec_new<Finding>()
+    var newer: Held = Held.new()
+    var older: Held = Held.new()
+    state_runs<SimLabels>(g.device().device(0), 0, @states[0], @&findings, @&newer)
+    state_runs<SimLabels>(g.device().device(0), 0, @states[1], @&findings, @&older)
+    assert findings.len() == 0, "both states verify"
+    assert newer.runs.len() > 0, "a state holds its tree, records and table"
+    assert newer.has(states[0].bootstrap[0].block as i64), "including its table"
+    assert not newer.has(states[1].bootstrap[0].block as i64), "but not the one before"
+    var shared: i64 = 0
+    for r in 0..older.runs.len()
+        if newer.has(older.runs[r].start)
+            shared += 1
+    assert shared > 0, "a state shares the records of the file it left alone"
+    assert shared < older.runs.len(), "and not the blocks it rewrote"
+    0
+
+# The newest state on the pool's devices.
+[[test_helper]]
+fn newest(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> Uberblock
+    match ring_import<SimLabels>(g.device().all(), None)
+        Ok(scan) =>
+            match scan.choice()
+                Ok(u) => u
+                Err(_) =>
+                    assert false, "a state"
+                    unreachable("the assert stops the test")
+        Err(_) =>
+            assert false, "import"
+            unreachable("the assert stops the test")
+
+[[test]]
+fn test_pool_open_refuses_an_empty_set_and_devices_with_no_label() -> i32
+    let none: Vec<SimLabels> = vec_new<SimLabels>()
+    match pool_devices<SimLabels>(span_from_vec<SimLabels>(@none))
+        Ok(_) =>
+            assert false, "no device is no pool"
+        Err(why) =>
+            match why
+                PoolError.NoDevice => pass
+                _ =>
+                    assert false, "NoDevice"
+    var blank: Vec<SimLabels> = vec_new<SimLabels>()
+    blank.push(sim_labels(POOL_SECTORS))
+    match pool_open<SimLabels>(blank)
+        Ok(_) =>
+            assert false, "a blank device is no pool"
+        Err(why) =>
+            match why
+                MountError.NoLabel => pass
+                _ =>
+                    assert false, "NoLabel"
+            assert why.message().eq("no label of any device verifies"), "named"
+    0

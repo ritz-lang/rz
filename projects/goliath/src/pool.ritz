@@ -3,9 +3,9 @@
 #
 # The engine behind the hosted `goliath2` tool, over any device that is both
 # a LabelDevice (labels and the uberblock ring) and a NodeStore (the tree).
-# The device set is a span so a Mirror(2) pool is an addition; this stage
-# formats and reads a single device and refuses more as Unsupported.
-# pool_check and pool_dump read what pool_format writes.
+# A pool is one device, or a Mirror(2) of two: each device a whole copy at
+# the same addresses, its chunks laid out for the smaller of the two.
+# pool_check, pool_dump and pool_open read what pool_format writes.
 #
 # A pool's blocks are laid out as the format names them: four labels, and
 # between the front and end labels whole chunks of the size the label
@@ -40,8 +40,11 @@ import goliath.tree_body { BodyError }
 # The group format commits: the pool's first state.
 pub const FIRST_TXG: u64 = 1
 
-# The id of a pool's first device.
+# The id of a pool's first device; the others follow it.
 pub const FIRST_DEVICE: u64 = 1
+
+# The devices of a Mirror(2) pool.
+pub const MIRROR_DEVICES: i64 = 2
 
 # The first block past the front labels, where chunk 0 starts.
 pub const DATA_START: i64 = (LABEL_GAP + FRONT_LABELS * LABEL_SIZE) / BLOCK_SIZE
@@ -59,7 +62,7 @@ pub const POOL_TREE: TreeKind = TreeKind.Root
 # Why the pool could not be formatted, checked or dumped at all.
 pub enum PoolError
     NoDevice                    # the device set is empty
-    Unsupported(i64)            # a set of this many devices; one is supported
+    Unsupported(i64)            # a set of this many devices: one, or two for Mirror(2)
     TooSmall(i64)               # a device of this many bytes holds no whole chunk
     TooBig(i64)                 # this many chunks: more than the chunk table holds
     Io(DeviceError)
@@ -106,12 +109,31 @@ fn table_step<T>(r: Result<T, TableError>) -> Result<T, PoolError>
         Ok(v) => Ok(v)
         Err(why) => Err(PoolError.Table(why))
 
-# Ok for a device set this stage formats and reads: exactly one device.
-pub fn pool_single<D>(devs: [D]) -> Result<(), PoolError>
+# Ok for a device set a pool can be: one device, or MIRROR_DEVICES.
+pub fn pool_devices<D>(devs: [D]) -> Result<(), PoolError>
     if devs.len == 0
         return Err(PoolError.NoDevice)
-    if devs.len > 1
+    if devs.len > MIRROR_DEVICES
         return Err(PoolError.Unsupported(devs.len))
+    Ok(())
+
+# The bytes every device of the set holds: the smallest device's.
+pub fn pool_bytes<D: LabelDevice>(devs: [D]) -> i64
+    var bytes: i64 = devs[0].byte_count()
+    for i in 1..devs.len
+        let b: i64 = devs[i].byte_count()
+        if b < bytes
+            bytes = b
+    bytes
+
+# The id device `index` of a set takes.
+pub fn device_id(index: i64) -> u64
+    FIRST_DEVICE + index as u64
+
+# Write `block` at `byte` on every device of the set.
+fn write_every<D: LabelDevice>(devs: [D], byte: i64, block: [u8]) -> Result<(), PoolError>
+    for d in 0..devs.len
+        pool_io(devs[d].write_at(byte, block))?
     Ok(())
 
 # The chunks between the front and end labels of a device of `bytes`.
@@ -132,18 +154,20 @@ fn geometry(bytes: i64) -> Result<Geometry, PoolError>
 fn chunk_start(chunk_blocks: i64, chunk: i64) -> i64
     DATA_START + chunk * chunk_blocks
 
-# The item of a single-device chunk at `start`, before its bitmap is
-# committed into it.
-fn chunk_item_at(start: i64, purpose: ChunkUse) -> ChunkItem
+# The item of a chunk at `start` on each of `devices` devices, before its
+# bitmap is committed into it: Single on one, Mirror on more.
+fn chunk_item_at(start: i64, purpose: ChunkUse, devices: i64) -> ChunkItem
     let none: Stripe = Stripe { device: 0, block: 0 }
     let blank: BitmapPage = BitmapPage.plain(0, hash256_zero())
     var stripes: [4]Stripe = [none, none, none, none]
-    stripes[0] = Stripe { device: FIRST_DEVICE, block: start as u64 }
+    for d in 0..devices
+        stripes[d] = Stripe { device: device_id(d), block: start as u64 }
+    let mirrored: bool = devices > 1
     ChunkItem {
         purpose: purpose,
-        profile: ProfileKind.Single,
-        mirror_n: 0,
-        stripe_count: 1,
+        profile: if mirrored then ProfileKind.Mirror else ProfileKind.Single,
+        mirror_n: if mirrored then devices as u16 else 0,
+        stripe_count: devices as u16,
         bitmap_page_count: 0,
         free_blocks: 0,
         largest_free_run: 0,
@@ -168,9 +192,10 @@ fn alloc_blocks(
                     _ => return Err(PoolError.Space(why))
     Err(PoolError.Space(SpaceError.NoSpace))
 
-fn pool_uberblock(opts: @FormatOptions, root: Edge, table_block: u64) -> Uberblock
+fn pool_uberblock(opts: @FormatOptions, root: Edge, table_block: u64, count: i64) -> Uberblock
     var devices: [16]u64 = [0; 16]
-    devices[0] = FIRST_DEVICE
+    for d in 0..count
+        devices[d] = device_id(d)
     let none: BootstrapEntry = BootstrapEntry { device: 0, block: 0 }
     var bootstrap: [8]BootstrapEntry
     for i in 0..MAX_BOOTSTRAP
@@ -183,7 +208,7 @@ fn pool_uberblock(opts: @FormatOptions, root: Edge, table_block: u64) -> Uberblo
         txg: FIRST_TXG,
         lineage: 0,
         config_gen: 1,
-        device_count: 1,
+        device_count: count as u16,
         bootstrap_count: 1,
         writer_version: 1,
         time_ns: opts.time_ns,
@@ -194,24 +219,21 @@ fn pool_uberblock(opts: @FormatOptions, root: Edge, table_block: u64) -> Uberblo
         signature: signature,
     }
 
-# Make the device a new, empty pool: four labels, an empty tree, the chunk
-# bitmaps and table, and the first uberblock in every label's ring. Ok
-# once the whole state is durable.
-pub fn pool_format<D: LabelDevice + NodeStore>(
-    devs: [D],
+# Write device `d`'s four labels.
+fn write_labels<D: LabelDevice>(
+    dev: @&D,
+    d: i64,
     opts: @FormatOptions,
+    geo: @Geometry,
 ) -> Result<(), PoolError>
-    pool_single<D>(devs)?
-    let bytes: i64 = devs[0].byte_count()
-    let geo: Geometry = geometry(bytes)?
-
+    let bytes: i64 = dev.byte_count()
     let label: PoolLabel = PoolLabel {
         hash_alg: HASH_ALG_DEFAULT,
         compat: 0,
         ro_compat: 0,
         incompat: 0,
         pool_id: opts.pool_id,
-        device_id: FIRST_DEVICE,
+        device_id: device_id(d),
         device_bytes: bytes as u64,
         chunk_blocks: geo.chunk_blocks as u64,
         hash: [0; 32],
@@ -224,7 +246,23 @@ pub fn pool_format<D: LabelDevice + NodeStore>(
         let at: i64 = match label_byte(bytes, l)
             Some(b) => b
             None => return Err(PoolError.TooSmall(bytes))
-        pool_io(devs[0].write_at(at, @block))?
+        pool_io(dev.write_at(at, @block))?
+    Ok(())
+
+# Make the devices a new, empty pool: four labels on each, an empty tree,
+# the chunk bitmaps and table, and the first uberblock in every label's
+# ring, every block but the labels the same on each device. Ok once the
+# whole state is durable.
+pub fn pool_format<D: LabelDevice + NodeStore>(
+    devs: [D],
+    opts: @FormatOptions,
+) -> Result<(), PoolError>
+    pool_devices<D>(devs)?
+    let bytes: i64 = pool_bytes<D>(devs)
+    let geo: Geometry = geometry(bytes)?
+    for d in 0..devs.len
+        write_labels<D>(@&devs[d], d, opts, @geo)?
+    var block: [4096]u8 = [0; 4096]
 
     var bitmaps: Vec<ChunkBitmap> = vec_new<ChunkBitmap>()
     for _ in 0..geo.chunks
@@ -236,8 +274,9 @@ pub fn pool_format<D: LabelDevice + NodeStore>(
     for i in 0..dirty.len()
         let at: u64 = alloc_blocks(@&bitmaps, @geo, NODE_BLOCKS as i64)?
         tree.set_address(dirty[i], Laddr { block: at })
-    for i in 0..dirty.len()
-        tree_step(tree_write_node(@&tree, @&devs[0], dirty[i], FIRST_TXG))?
+    for d in 0..devs.len
+        for i in 0..dirty.len()
+            tree_step(tree_write_node(@&tree, @&devs[d], dirty[i], FIRST_TXG))?
     let root: Edge = match tree.edge_of(tree.root())
         Some(e) => e
         None => return Err(PoolError.Tree(TreeError.Unwritten))
@@ -246,15 +285,15 @@ pub fn pool_format<D: LabelDevice + NodeStore>(
     for c in 0..geo.chunks
         let start: i64 = chunk_start(geo.chunk_blocks, c)
         let purpose: ChunkUse = if c == 0 then ChunkUse.Meta else ChunkUse.Data
-        var item: ChunkItem = chunk_item_at(start, purpose)
+        var item: ChunkItem = chunk_item_at(start, purpose, devs.len)
         for p in 0..bitmaps[c].page_count()
             let rel: i64 = space(bitmaps[c].commit_page(p, FIRST_TXG, @&item, @block))?
-            pool_io(devs[0].write_at((start + rel) * BLOCK_SIZE, @block))?
+            write_every<D>(devs, (start + rel) * BLOCK_SIZE, @block)?
         table.items.push(item)
     table_step(table.seal(@block))?
-    pool_io(devs[0].write_at(table_block as i64 * BLOCK_SIZE, @block))?
+    write_every<D>(devs, table_block as i64 * BLOCK_SIZE, @block)?
 
-    let uber: Uberblock = pool_uberblock(opts, root, table_block)
+    let uber: Uberblock = pool_uberblock(opts, root, table_block, devs.len)
     var ring: Ring = Ring.new()
     ring_step(ring_commit<D>(@&ring, devs, @uber))
 
@@ -389,7 +428,8 @@ impl PoolError
         var out: String = string_with_cap(64)
         match *self
             PoolError.NoDevice => format_into(@&out, "no device")
-            PoolError.Unsupported(n) => format_into(@&out, "{n} devices: only one is supported")
+            PoolError.Unsupported(n) =>
+                format_into(@&out, "{n} devices: one, or two for Mirror(2), are supported")
             PoolError.TooSmall(n) =>
                 format_into(@&out, "a device of {n} bytes holds no whole chunk")
             PoolError.TooBig(n) => format_into(@&out, "{n} chunks: more than the chunk table holds")

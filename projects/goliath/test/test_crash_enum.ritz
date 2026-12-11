@@ -1,0 +1,271 @@
+# Crash enumeration: a scripted workload on a pool, cut after every write
+# the engine issues, on one simulated device and on a Mirror(2) of two with
+# each device in turn dropping the write (docs/GOLIATH2_FORMAT.md 8, 10).
+#
+# The workload creates files, grows one past the inline limit, cuts and
+# grows records, unlinks and commits. Run k stops the faulting device
+# after its k-th write: that write and every later one on it fail, the
+# engine stops at the first failure it sees, and the power goes, either
+# losing every unflushed write or keeping them all; the device comes back
+# taking writes. Each crash state must
+# mount, pass `pool_check`, and hold exactly the files of the last group a
+# commit acknowledged or of the one after it, never a mix.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import goliath.inode { inode_key_decode }
+import goliath.pool { FIRST_TXG }
+import goliath.pool_mount { PoolDevices, PoolSpace, pool_open }
+import goliath.txg { Groups }
+import goliath.tree { Item }
+import goliath.file_data { file_create, file_write, file_truncate, file_unlink }
+import test.support.sim_device { SIM_UNLIMITED }
+import test.support.sim_labels { SimLabels }
+import test.support.file_volume { owner, at, bytes_of, same }
+import test.support.sim_pool { formatted_set, opened, checks_clean, contents, small_records }
+
+# What the power cut does with the writes since the last flush.
+enum Cut
+    LosesUnflushed
+    KeepsEverything
+
+enum Act
+    Create
+    Write           # `len` bytes of pattern `seed` at offset 0
+    Truncate        # to `len` bytes
+    Unlink
+    Commit
+
+struct Op
+    act: Act
+    ino: u64
+    len: i64
+    seed: i64
+
+fn op(act: Act, ino: u64, len: i64, seed: i64) -> Op
+    Op { act: act, ino: ino, len: len, seed: seed }
+
+# Five groups: create two inline files; grow one past the inline limit;
+# cut it inside its records and grow the other; unlink one and create a
+# third; rewrite every record of the first and unlink the third.
+fn script() -> Vec<Op>
+    var s: Vec<Op> = vec_new<Op>()
+    s.push(op(Act.Create, 2, 0, 0))
+    s.push(op(Act.Write, 2, 100, 1))
+    s.push(op(Act.Create, 3, 0, 0))
+    s.push(op(Act.Write, 3, 500, 2))
+    s.push(op(Act.Commit, 0, 0, 0))
+    s.push(op(Act.Write, 2, 9000, 3))
+    s.push(op(Act.Commit, 0, 0, 0))
+    s.push(op(Act.Truncate, 2, 5000, 0))
+    s.push(op(Act.Write, 3, 6000, 4))
+    s.push(op(Act.Commit, 0, 0, 0))
+    s.push(op(Act.Unlink, 3, 0, 0))
+    s.push(op(Act.Create, 4, 0, 0))
+    s.push(op(Act.Write, 4, 200, 5))
+    s.push(op(Act.Commit, 0, 0, 0))
+    s.push(op(Act.Write, 2, 9000, 6))
+    s.push(op(Act.Unlink, 4, 0, 0))
+    s.push(op(Act.Commit, 0, 0, 0))
+    s
+
+# --- The model: each file's bytes, by inode ----------------------------------
+
+# The model keeps its files in inode order.
+struct ModelFile
+    ino: u64
+    data: Vec<u8>
+
+# Where file `ino` is in `files`; the script only names files it made.
+[[test_helper]]
+fn model_slot(files: @Vec<ModelFile>, ino: u64) -> i64
+    for i in 0..files.len()
+        if files[i].ino == ino
+            return i
+    assert false, "the script names a file it made"
+    0
+
+[[test_helper]]
+fn model_apply(files: @&Vec<ModelFile>, o: @Op)
+    match o.act
+        Act.Create =>
+            var at: i64 = 0
+            while at < files.len() and files[at].ino < o.ino
+                at += 1
+            let placed: bool = files.insert(at, ModelFile { ino: o.ino, data: vec_zeroed<u8>(0) })
+            assert placed, "the model takes the file"
+        Act.Write =>
+            let i: i64 = model_slot(@*files, o.ino)
+            while files[i].data.len() < o.len
+                files[i].data.push(0)
+            let bytes: Vec<u8> = bytes_of(o.len, o.seed)
+            for b in 0..o.len
+                files[i].data.set(b, bytes.get(b))
+        Act.Truncate =>
+            let i: i64 = model_slot(@*files, o.ino)
+            while files[i].data.len() > o.len
+                files[i].data.pop()
+            while files[i].data.len() < o.len
+                files[i].data.push(0)
+        Act.Unlink =>
+            let i: i64 = model_slot(@*files, o.ino)
+            files.remove_at(i)
+        Act.Commit =>
+            pass
+
+fn put_u64(out: @&Vec<u8>, v: u64)
+    for i in 0..8
+        out.push(((v >> ((i * 8) as u64)) & 255) as u8)
+
+# A state as bytes: each file's inode, length and bytes, in the order of
+# `files`, which both the model and a mount keep by inode.
+fn serialize(files: @Vec<ModelFile>) -> Vec<u8>
+    var out: Vec<u8> = vec_zeroed<u8>(0)
+    for i in 0..files.len()
+        put_u64(@&out, files[i].ino)
+        put_u64(@&out, files[i].data.len() as u64)
+        for b in 0..files[i].data.len()
+            out.push(files[i].data.get(b))
+    out
+
+# The state of every committed group, by group: the format's empty pool,
+# then one per Commit of the script.
+[[test_helper]]
+fn expected_states() -> Vec<Vec<u8>>
+    var files: Vec<ModelFile> = vec_new<ModelFile>()
+    var states: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    states.push(serialize(@files))
+    let ops: Vec<Op> = script()
+    for i in 0..ops.len()
+        model_apply(@&files, @ops[i])
+        match ops[i].act
+            Act.Commit => states.push(serialize(@files))
+            _ => pass
+    states
+
+# The state of txg `txg`.
+fn state_at(states: @Vec<Vec<u8>>, txg: u64) -> @Vec<u8>
+    @states[(txg - FIRST_TXG) as i64]
+
+# --- The engine --------------------------------------------------------------
+
+# Run the script until an operation fails: the last group a commit
+# acknowledged.
+fn run_script(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> u64
+    var acked: u64 = FIRST_TXG
+    let ops: Vec<Op> = script()
+    for i in 0..ops.len()
+        let o: @Op = @ops[i]
+        let ok: bool = match o.act
+            Act.Create => file_create(g, o.ino, @owner(), at(i)).is_ok()
+            Act.Write =>
+                let data: Vec<u8> = bytes_of(o.len, o.seed)
+                file_write(g, o.ino, 0, data[0..o.len], at(i), small_records()).is_ok()
+            Act.Truncate => file_truncate(g, o.ino, o.len as u64, at(i), small_records()).is_ok()
+            Act.Unlink => file_unlink(g, o.ino, at(i)).is_ok()
+            Act.Commit =>
+                match g.commit()
+                    Ok(c) =>
+                        acked = c.txg
+                        true
+                    Err(_) => false
+        if not ok
+            return acked
+    acked
+
+# The mounted pool's files as `serialize` writes a state: every Inode item
+# in key order, which is inode order.
+[[test_helper]]
+fn mounted_state(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> Vec<u8>
+    var files: Vec<ModelFile> = vec_new<ModelFile>()
+    var from: Vec<u8> = vec_zeroed<u8>(0)
+    loop
+        let item: Item = match g.seek(from[0..from.len()])
+            Ok(found) =>
+                match found
+                    Some(it) => it
+                    None => break
+            Err(_) =>
+                assert false, "the tree reads"
+                break
+        match inode_key_decode(item.key[0..item.key.len()])
+            Ok(ino) => files.push(ModelFile { ino: ino, data: contents(g, ino) })
+            Err(_) => pass
+        from = item.key
+        from.push(0)
+    serialize(@files)
+
+# Writes the device at `side` takes from the open pool to the end of the
+# script, with no fault.
+[[test_helper]]
+fn writes_of_script(devices: i64, side: i64) -> i64
+    var g = opened(formatted_set(devices))
+    let before: i64 = g.device().device(side).sim.write_count()
+    let acked: u64 = run_script(@&g)
+    assert acked == FIRST_TXG + 5, "the script commits five groups"
+    g.device().device(side).sim.write_count() - before
+
+# Cut the script after each write of the device at `side`, then the power,
+# and check every state the cut leaves.
+[[test_helper]]
+fn enumerate(devices: i64, side: i64, cut: Cut)
+    let states: Vec<Vec<u8>> = expected_states()
+    let total: i64 = writes_of_script(devices, side)
+    assert total > 20, "the script writes nodes, records, bitmaps, tables and rings"
+    for k in 0..total + 1
+        var g = opened(formatted_set(devices))
+        g.device().device(side).sim.set_write_calls(k)
+        let acked: u64 = run_script(@&g)
+        var devs: Vec<SimLabels> = g.close().close()
+        for d in 0..devs.len()
+            match cut
+                Cut.LosesUnflushed => devs[d].sim.power_loss()
+                Cut.KeepsEverything => devs[d].sim.power_loss_keeping_all()
+            devs[d].sim.set_write_calls(SIM_UNLIMITED)
+        var mounted = match pool_open<SimLabels>(devs)
+            Ok(m) => m
+            Err(why) =>
+                let text = why.message()
+                eprint("cut after write {k} of {total}: {text.as_view()}\n")
+                assert false, "every crash state mounts"
+                return
+        let txg: u64 = match mounted.last_committed()
+            Some(c) => c.txg
+            None => 0
+        if txg != acked and txg != acked + 1
+            eprintln("cut after write {k}: mounted txg {txg}, acknowledged {acked}")
+        assert txg == acked or txg == acked + 1, "the acknowledged group or the one after"
+        let found: Vec<u8> = mounted_state(@&mounted)
+        same(@found, state_at(@states, txg))
+        if k == total
+            assert txg == FIRST_TXG + 5, "with no fault the last group is mounted"
+        checks_clean(mounted.device().all())
+
+[[test]]
+fn test_crash_enum_single_device_losing_unflushed_writes() -> i32
+    enumerate(1, 0, Cut.LosesUnflushed)
+    0
+
+[[test]]
+fn test_crash_enum_single_device_keeping_every_write() -> i32
+    enumerate(1, 0, Cut.KeepsEverything)
+    0
+
+[[test]]
+fn test_crash_enum_mirror_first_device_dropping_writes_losing_unflushed() -> i32
+    enumerate(2, 0, Cut.LosesUnflushed)
+    0
+
+[[test]]
+fn test_crash_enum_mirror_first_device_dropping_writes_keeping_the_rest() -> i32
+    enumerate(2, 0, Cut.KeepsEverything)
+    0
+
+[[test]]
+fn test_crash_enum_mirror_second_device_dropping_writes_losing_unflushed() -> i32
+    enumerate(2, 1, Cut.LosesUnflushed)
+    0
+
+[[test]]
+fn test_crash_enum_mirror_second_device_dropping_writes_keeping_the_rest() -> i32
+    enumerate(2, 1, Cut.KeepsEverything)
+    0

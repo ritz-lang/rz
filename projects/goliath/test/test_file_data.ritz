@@ -9,12 +9,14 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import goliath.txg { Groups }
 import goliath.record { RecordSize }
-import goliath.inode { Inode, InodeKind, INLINE_MAX, inode_key_encode }
-import goliath.file_records { FileError }
-import goliath.file_data { Owner, file_create, file_stat, file_read, file_write, file_truncate }
+import goliath.inode { Inode, InodeKind, INLINE_MAX, inode_item_size, inode_key_encode }
+import goliath.file_records { FileError, extent_of }
+import goliath.file_data {
+    Owner, file_create, file_stat, file_read, file_write, file_truncate, file_unlink
+}
 import test.support.tree_disk { TreeDisk, TableSpace }
 import test.support.file_volume {
-    volume, owner, at, bytes_of, created, committed, size_of, same, remounted
+    volume, owner, at, bytes_of, created, committed, size_of, same, remounted, stat_of
 }
 
 const INO: u64 = 7
@@ -287,6 +289,7 @@ fn test_file_data_refuses_file_operations_on_a_directory() -> i32
     let one_vec: Vec<u8> = bytes_of(1, 1)
     not_a_file(file_write(@&g, INO, 0, one_vec[0..1], at(2), RecordSize.standard()))
     not_a_file(file_truncate(@&g, INO, 0, at(2), RecordSize.standard()))
+    not_a_file(file_unlink(@&g, INO, at(2)))
     var buf: [4]u8 = [0; 4]
     match file_read(@&g, INO, 0, @buf)
         Ok(_) =>
@@ -351,4 +354,98 @@ fn test_file_data_create_refuses_a_mode_outside_the_permission_bits() -> i32
         Ok(_) =>
             assert false, "nothing was created"
         Err(_) => pass
+    0
+
+[[test_helper]]
+fn unlinked(g: @&Groups<TreeDisk, TableSpace>, ino: u64)
+    match file_unlink(g, ino, at(9))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "unlink"
+
+[[test_helper]]
+fn gone(g: @&Groups<TreeDisk, TableSpace>, ino: u64)
+    match file_stat(g, ino)
+        Ok(_) =>
+            assert false, "the file is gone"
+        Err(e) =>
+            match e
+                NotFound(n) =>
+                    assert n == ino, "names the inode"
+                _ =>
+                    assert false, "NotFound"
+
+[[test]]
+fn test_file_data_unlink_removes_an_inline_file_at_the_commit() -> i32
+    var g = volume()
+    created(@&g, INO)
+    wrote(@&g, 0, @bytes_of(100, 3), 2)
+    committed(@&g)
+    unlinked(@&g, INO)
+    gone(@&g, INO)
+    var before = remounted(@&g)
+    assert size_of(@&before, INO) == 100, "the commit before still holds it"
+    committed(@&g)
+    var after = remounted(@&g)
+    gone(@&after, INO)
+    gone(@&g, 99)
+    match file_unlink(@&g, 99, at(10))
+        Ok(_) =>
+            assert false, "nothing to unlink"
+        Err(e) =>
+            match e
+                NotFound(n) =>
+                    assert n == 99, "names the inode"
+                _ =>
+                    assert false, "NotFound"
+    0
+
+[[test]]
+fn test_file_data_unlink_drops_every_record_and_frees_its_blocks_later() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(3 * 131072 + 10, 4)
+    wrote(@&g, 0, @data, 2)
+    committed(@&g)
+    let pending: i64 = g.pending_frees()
+    unlinked(@&g, INO)
+    assert g.pending_frees() == pending + 4, "each of the four records waits to be freed"
+    committed(@&g)
+    var after = remounted(@&g)
+    gone(@&after, INO)
+    for index in 0..5
+        match extent_of(@&after, INO, index as u64)
+            Ok(found) =>
+                assert found.is_none(), "no Extent item is left"
+            Err(_) =>
+                assert false, "extent"
+    0
+
+[[test]]
+fn test_file_data_unlink_of_one_of_several_links_keeps_the_file() -> i32
+    var g = volume()
+    created(@&g, INO)
+    wrote(@&g, 0, @bytes_of(10, 5), 2)
+    var node: Inode = stat_of(@&g, INO)
+    node.links = 2
+    let data: Vec<u8> = bytes_of(10, 5)
+    var item: Vec<u8> = vec_zeroed<u8>(inode_item_size(10))
+    match node.encode(data[0..10], item[0..item.len()])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "encode"
+    var key: [17]u8 = [0; 17]
+    match inode_key_encode(INO, @key)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "key"
+    match g.insert(@key, item[0..item.len()])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "insert"
+    unlinked(@&g, INO)
+    let left: Inode = stat_of(@&g, INO)
+    assert left.links == 1, "one link is left"
+    assert left.ctime_ns == at(9).time_ns, "the change is stamped"
+    same(@contents(@&g, INO), @data)
     0
