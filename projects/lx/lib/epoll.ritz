@@ -1,0 +1,192 @@
+# epoll: the guest's epoll instances as lxk keeps them. An instance is a
+# set of watched descriptors; epoll_wait polls them the way poll does, so
+# an instance holds only what was asked for. Edge-triggered watches are
+# reported as level-triggered: a caller that drains to EAGAIN, as an
+# EPOLLET caller must, sees the same events.
+
+import ritzlib.endian { endian_write_u32_le, endian_write_u64_le }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+pub const LINUX_EPOLL_CREATE: u64 = 213
+pub const LINUX_EPOLL_WAIT: u64 = 232
+pub const LINUX_EPOLL_CTL: u64 = 233
+pub const LINUX_EPOLL_PWAIT: u64 = 281
+pub const LINUX_EPOLL_CREATE1: u64 = 291
+
+pub const EPOLL_CTL_ADD: u64 = 1
+pub const EPOLL_CTL_DEL: u64 = 2
+pub const EPOLL_CTL_MOD: u64 = 3
+
+pub const EPOLLIN: u32 = 0x1
+pub const EPOLLOUT: u32 = 0x4
+pub const EPOLLERR: u32 = 0x8
+pub const EPOLLHUP: u32 = 0x10
+pub const EPOLLONESHOT: u32 = 0x40000000
+pub const EPOLL_CLOEXEC: u64 = 0x80000
+# The bits a watch asks poll for; the rest are flags of the watch.
+const EPOLL_POLL_BITS: u32 = 0xFFFF
+
+# A struct epoll_event as x86-64 Linux lays it out: packed, 12 bytes.
+pub const EPOLL_EVENT_BYTES: i64 = 12
+const EVENT_DATA: i64 = 4
+
+# Instances one guest holds open at once, and descriptors one watches.
+pub const EPOLL_CAP: i64 = 8
+pub const EPOLL_WATCH: i64 = 16
+
+const EEXIST: i64 = -17
+const ENOENT: i64 = -2
+const ENOSPC: i64 = -28
+const EINVAL: i64 = -22
+const EMFILE: i64 = -24
+
+# Why an epoll call is refused.
+pub enum EpollError
+    Exists                  # EPOLL_CTL_ADD of a watched descriptor
+    Missing                 # EPOLL_CTL_MOD or DEL of an unwatched one
+    WatchFull               # EPOLL_WATCH descriptors are watched
+    Full                    # EPOLL_CAP instances are open
+    BadOp                   # no such EPOLL_CTL_* op
+
+impl EpollError
+    # The negative Linux errno the guest sees.
+    pub fn errno(self: EpollError) -> i64
+        match self
+            Exists => EEXIST
+            Missing => ENOENT
+            WatchFull => ENOSPC
+            Full => EMFILE
+            BadOp => EINVAL
+
+# One watched descriptor: what it asks for, and the caller's data.
+pub struct Watch
+    fd: i64
+    events: u32
+    data: u64
+
+impl Watch
+    # The poll events this watch asks for. A one-shot watch already
+    # reported asks for none.
+    pub fn poll_events(self: @Watch) -> u32
+        self.events & EPOLL_POLL_BITS
+
+    # The epoll_event for `revents` into the first twelve bytes of `out`.
+    # False when `out` is shorter.
+    pub fn write_event(self: @Watch, revents: u32, out: [u8]) -> bool
+        if out.len < EPOLL_EVENT_BYTES
+            return false
+        endian_write_u32_le(out, 0, revents)
+        endian_write_u64_le(out, EVENT_DATA, self.data)
+        true
+
+struct Instance
+    refs: i32
+    used: [EPOLL_WATCH]bool
+    watches: [EPOLL_WATCH]Watch
+
+# Every epoll instance the guest holds, shared by every task: dup and fork
+# copy a descriptor, and the instance goes with its last one.
+pub struct EpollTable
+    open: [EPOLL_CAP]bool
+    instances: [EPOLL_CAP]Instance
+
+fn no_watch() -> Watch
+    Watch { fd: -1, events: 0, data: 0 }
+
+impl EpollTable
+    # A table with no instance open.
+    pub fn new() -> EpollTable
+        var table: EpollTable = EpollTable {}
+        for id in 0..EPOLL_CAP
+            table.open[id] = false
+        table
+
+    fn is_open(self: @EpollTable, id: i64) -> bool
+        id >= 0 and id < EPOLL_CAP and self.open[id]
+
+    # A new, empty instance with one reference. Err(Full) when none is free.
+    pub fn create(self: @&EpollTable) -> Result<i64, EpollError>
+        for id in 0..EPOLL_CAP
+            if not self.open[id]
+                self.open[id] = true
+                self.instances[id].refs = 1
+                for w in 0..EPOLL_WATCH
+                    self.instances[id].used[w] = false
+                    self.instances[id].watches[w] = no_watch()
+                return Ok(id)
+        Err(EpollError.Full)
+
+    # One more descriptor names instance `id`.
+    pub fn hold(self: @&EpollTable, id: i64)
+        if self.is_open(id)
+            self.instances[id].refs += 1
+
+    # One descriptor fewer names instance `id`; the last frees it.
+    pub fn release(self: @&EpollTable, id: i64)
+        if not self.is_open(id)
+            return
+        self.instances[id].refs -= 1
+        if self.instances[id].refs <= 0
+            self.open[id] = false
+
+    fn slot_of(self: @EpollTable, id: i64, fd: i64) -> Option<i64>
+        for w in 0..EPOLL_WATCH
+            if self.instances[id].used[w] and self.instances[id].watches[w].fd == fd
+                return Some(w)
+        None
+
+    fn add(self: @&EpollTable, id: i64, watch: Watch) -> Result<(), EpollError>
+        match self.slot_of(id, watch.fd)
+            Some(_) => return Err(EpollError.Exists)
+            None => pass
+        for w in 0..EPOLL_WATCH
+            if not self.instances[id].used[w]
+                self.instances[id].used[w] = true
+                self.instances[id].watches[w] = watch
+                return Ok(())
+        Err(EpollError.WatchFull)
+
+    # epoll_ctl's `op` on instance `id` for `watch.fd`.
+    pub fn control(self: @&EpollTable, id: i64, op: u64, watch: Watch) -> Result<(), EpollError>
+        if not self.is_open(id)
+            return Err(EpollError.BadOp)
+        if op == EPOLL_CTL_ADD
+            return self.add(id, watch)
+        if op != EPOLL_CTL_MOD and op != EPOLL_CTL_DEL
+            return Err(EpollError.BadOp)
+        let w: i64 = match self.slot_of(id, watch.fd)
+            Some(n) => n
+            None => return Err(EpollError.Missing)
+        if op == EPOLL_CTL_MOD
+            self.instances[id].watches[w] = watch
+        else
+            self.instances[id].used[w] = false
+        Ok(())
+
+    # Watch `n` of instance `id`, for n in 0..EPOLL_WATCH; None when that
+    # place is empty.
+    pub fn watch_at(self: @EpollTable, id: i64, n: i64) -> Option<Watch>
+        if not self.is_open(id) or n < 0 or n >= EPOLL_WATCH
+            return None
+        if not self.instances[id].used[n]
+            return None
+        Some(self.instances[id].watches[n])
+
+    # A one-shot watch on `fd` reported: it asks for nothing until a MOD.
+    pub fn reported(self: @&EpollTable, id: i64, fd: i64)
+        if not self.is_open(id)
+            return
+        match self.slot_of(id, fd)
+            Some(w) =>
+                if (self.instances[id].watches[w].events & EPOLLONESHOT) != 0
+                    self.instances[id].watches[w].events = EPOLLONESHOT
+            None => pass
+
+    # `fd` closed: no instance watches it any more.
+    pub fn forget(self: @&EpollTable, fd: i64)
+        for id in 0..EPOLL_CAP
+            if self.open[id]
+                match self.slot_of(id, fd)
+                    Some(w) => self.instances[id].used[w] = false
+                    None => pass

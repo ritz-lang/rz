@@ -68,6 +68,11 @@ import lib.futex {
     decode_futex, park_waiter, plan_requeue, plan_wake, word_matches, FutexCmd,
     MoveCount, Waiter, FUTEX_BITSET_ANY,
 }
+import lib.eventfd { EventError, EventTable, EFD_CLOEXEC, EVENT_BYTES, LINUX_EVENTFD, LINUX_EVENTFD2 }
+import lib.epoll {
+    EpollTable, Watch, EPOLL_CLOEXEC, EPOLL_CTL_DEL, EPOLL_EVENT_BYTES, EPOLL_WATCH,
+    LINUX_EPOLL_CREATE, LINUX_EPOLL_CREATE1, LINUX_EPOLL_CTL, LINUX_EPOLL_PWAIT, LINUX_EPOLL_WAIT,
+}
 import lib.hyring { ring_pending, ring_submit, ring_take_done, OP_NET, OP_NET_CLOSE, OP_READ, OP_WAIT, WAIT_FOREVER }
 import lib.netcall {
     Inet4, NetVerb, Release, SockKind, SockTable, StageHead, inet4_parse, open_kind, stage_load, stage_store,
@@ -161,7 +166,7 @@ var g_tmp: i64
 var g_exe: [128]u8
 var g_exe_len: i64
 var g_argc: i64
-var g_pipes: [4]PipeBuf
+var g_pipes: [PIPE_SLOTS]PipeBuf
 var g_elf_len: u64
 var g_cur: i64
 var g_next_pid: i64
@@ -197,14 +202,14 @@ var g_group: [1024]u8
 var g_passwd_len: i64
 var g_group_len: i64
 
-const FD_SLOTS: u64 = 16
+const FD_SLOTS: u64 = 32                 # lib.fd's FD_CAP
 
 var g_flock: FlockTable
 const SEEK_SET: i64 = 0
 const SEEK_CUR: i64 = 1
 const SEEK_END: i64 = 2
 const O_WRONLY: u64 = 1
-const PIPE_SLOTS: i64 = 4
+const PIPE_SLOTS: i64 = 8
 const TASK_CAP: i64 = 8
 const RING_BYTES: i64 = 224
 const POLL_MAX: i64 = 16
@@ -582,6 +587,13 @@ fn apply_close(plan: ClosePlan) -> i64
         ClosePlan.Socket(id) =>
             drop_sock(id)
             0
+        ClosePlan.Epoll(id) =>
+            g_epolls.release(id)
+            0
+        ClosePlan.Event(id) =>
+            g_events.release(id)
+            wake_retry()
+            0
         ClosePlan.Pipe(id, end) =>
             release_pipe(id, end)
             wake_retry()
@@ -653,6 +665,8 @@ fn linux_write(fd: u64, va: u64, count: u64) -> i64
             match sock_id(fd)
                 Ok(id) => sock_send(id, UserBuf.Flat(va, count), None)
                 Err(e) => e
+        FdKind.Epoll => EINVAL
+        FdKind.Event => event_write(slot, va, count)
         FdKind.Stdio | FdKind.Host =>
             let host: i64 = g_fds.host_of(slot)
             if host < 0
@@ -776,6 +790,8 @@ fn linux_read(fd: u64, va: u64, count: u64) -> i64
             match sock_id(fd)
                 Ok(id) => sock_recv(id, UserBuf.Flat(va, count), 0, 0, 0)
                 Err(e) => e
+        FdKind.Epoll => EINVAL
+        FdKind.Event => event_read(slot, va, count)
 
 fn stat_to_user(statbuf: u64) -> i64
     let kind: FileKind = g_stat.kind
@@ -836,7 +852,7 @@ fn fstat_fd(fd: u64, statbuf: u64) -> i64
             if not write_linux_stat(@raw, StatClass.Fifo, 0, 1, 0, 0, 0)
                 return EFAULT
             copy_to_user_at(statbuf, @raw, 0, LINUX_STAT_BYTES)
-        FdKind.Socket =>
+        FdKind.Socket | FdKind.Epoll | FdKind.Event =>
             var raw: [144]u8 = [0; 144]
             if not write_linux_stat(@raw, StatClass.Sock, 0, 1, 0, 0, 0)
                 return EFAULT
@@ -881,7 +897,7 @@ fn resolve_user(dirfd: u64, va: u64) -> i64
     let slot: i64 = fd_slot(dirfd)
     match g_fds.kind_of(slot)
         FdKind.Empty => EBADF
-        FdKind.ProcFile | FdKind.Stdio | FdKind.Pipe | FdKind.Socket => ENOTDIR
+        FdKind.ProcFile | FdKind.Stdio | FdKind.Pipe | FdKind.Socket | FdKind.Epoll | FdKind.Event => ENOTDIR
         FdKind.ProcDir | FdKind.Host =>
             var dirbuf: [128]u8 = [0; 128]
             let dn: i64 = match g_fds.copy_path(slot, @dirbuf)
@@ -1058,6 +1074,7 @@ fn linux_close(fd: u64) -> i64
     match g_fds.close(slot)
         Ok(plan) =>
             g_flock.clear(slot)
+            g_epolls.forget(slot)
             apply_close(plan)
         Err(_) => EBADF
 
@@ -1109,7 +1126,7 @@ fn linux_getdents(fd: u64, va: u64, count: u64) -> i64
     let slot: i64 = fd_slot(fd)
     match g_fds.kind_of(slot)
         FdKind.Empty => EBADF
-        FdKind.ProcFile | FdKind.Stdio | FdKind.Pipe | FdKind.Socket => ENOTDIR
+        FdKind.ProcFile | FdKind.Stdio | FdKind.Pipe | FdKind.Socket | FdKind.Epoll | FdKind.Event => ENOTDIR
         FdKind.ProcDir => dents_proc(slot, va, count)
         FdKind.Host => dents_host(slot, va, count)
 
@@ -1273,7 +1290,7 @@ fn mmap_file(
     match g_fds.kind_of(slot)
         FdKind.Empty => return EBADF
         FdKind.Host => pass
-        FdKind.Stdio | FdKind.Pipe | FdKind.ProcFile | FdKind.ProcDir | FdKind.Socket => return ENODEV
+        FdKind.Stdio | FdKind.Pipe | FdKind.ProcFile | FdKind.ProcDir | FdKind.Socket | FdKind.Epoll | FdKind.Event => return ENODEV
     let host: i64 = g_fds.host_of(slot)
     if host < 0
         return ENODEV
@@ -1550,7 +1567,7 @@ fn linux_lseek(fd: u64, offset: u64, whence: u64) -> i64
     let slot: i64 = fd_slot(fd)
     match g_fds.kind_of(slot)
         FdKind.Empty => EBADF
-        FdKind.Stdio | FdKind.Pipe | FdKind.ProcFile | FdKind.ProcDir | FdKind.Socket => ESPIPE
+        FdKind.Stdio | FdKind.Pipe | FdKind.ProcFile | FdKind.ProcDir | FdKind.Socket | FdKind.Epoll | FdKind.Event => ESPIPE
         FdKind.Host =>
             if whence > 2
                 return EINVAL
@@ -1600,8 +1617,9 @@ fn path_of_fd(fd: i64, dest: [u8]) -> i64
         Err(_) => EBADF
 
 # 0 when the path names something, else the stat errno. Permission bits
-# are not checked: this namespace has none.
-fn access_copied(n: i64) -> i64
+# are not checked: this namespace has none. `flags` AT_SYMLINK_NOFOLLOW
+# asks about a final link itself, not what it names.
+fn access_copied(n: i64, flags: u64) -> i64
     if n <= 0
         return ENOENT
     match proc_lookup(bytes_view(@g_path, n))
@@ -1612,7 +1630,8 @@ fn access_copied(n: i64) -> i64
             let host: PathBuf = match host_of(n)
                 Ok(hp) => hp
                 Err(e) => return e
-            let got: i64 = hypercall(NATIVE_STAT, @host.bytes[0] as i64, host.len, @g_stat as i64, 0)
+            let nr: i64 = if (flags & AT_SYMLINK_NOFOLLOW) != 0 then NATIVE_LSTAT else NATIVE_STAT
+            let got: i64 = hypercall(nr, @host.bytes[0] as i64, host.len, @g_stat as i64, 0)
             if got < 0
                 return got
             0
@@ -1627,9 +1646,9 @@ fn linux_faccessat(dirfd: u64, path_va: u64, mode: u64, flags: u64) -> i64
             let slot: i64 = fd_slot(dirfd)
             match g_fds.kind_of(slot)
                 FdKind.Empty => return EBADF
-                FdKind.Stdio | FdKind.Pipe | FdKind.ProcFile | FdKind.ProcDir | FdKind.Host | FdKind.Socket => return 0
+                FdKind.Stdio | FdKind.Pipe | FdKind.ProcFile | FdKind.ProcDir | FdKind.Host | FdKind.Socket | FdKind.Epoll | FdKind.Event => return 0
         return ENOENT
-    access_copied(n)
+    access_copied(n, flags)
 
 fn linux_access(path_va: u64, mode: u64) -> i64
     linux_faccessat(cwd_fd(), path_va, mode, 0)
@@ -1754,12 +1773,12 @@ fn linux_chown_at(dirfd: u64, path_va: u64, flags: u64) -> i64
         if (flags & AT_EMPTY_PATH) != 0
             return linux_fchown(dirfd)
         return ENOENT
-    access_copied(n)
+    access_copied(n, flags)
 
 fn linux_fchown(fd: u64) -> i64
     match g_fds.kind_of(fd_slot(fd))
         FdKind.Empty => EBADF
-        FdKind.Stdio | FdKind.Host | FdKind.ProcFile | FdKind.ProcDir | FdKind.Pipe | FdKind.Socket => 0
+        FdKind.Stdio | FdKind.Host | FdKind.ProcFile | FdKind.ProcDir | FdKind.Pipe | FdKind.Socket | FdKind.Epoll | FdKind.Event => 0
 
 fn linux_umask(mask: u64) -> i64
     let _mask: u64 = mask
@@ -1770,7 +1789,7 @@ fn linux_fstatfs(fd: u64, va: u64) -> i64
     let slot: i64 = fd_slot(fd)
     match g_fds.kind_of(slot)
         FdKind.Empty => return EBADF
-        FdKind.Stdio | FdKind.Pipe | FdKind.ProcFile | FdKind.ProcDir | FdKind.Host | FdKind.Socket => pass
+        FdKind.Stdio | FdKind.Pipe | FdKind.ProcFile | FdKind.ProcDir | FdKind.Host | FdKind.Socket | FdKind.Epoll | FdKind.Event => pass
     let n: i64 = match g_fds.copy_path(slot, @g_path)
         Ok(k) => k
         Err(_) => return EFAULT
@@ -1836,7 +1855,7 @@ fn linux_fchdir(fd: u64) -> i64
     let slot: i64 = fd_slot(fd)
     match g_fds.kind_of(slot)
         FdKind.Empty => return EBADF
-        FdKind.Stdio | FdKind.Pipe | FdKind.ProcFile | FdKind.Socket => return ENOTDIR
+        FdKind.Stdio | FdKind.Pipe | FdKind.ProcFile | FdKind.Socket | FdKind.Epoll | FdKind.Event => return ENOTDIR
         FdKind.ProcDir | FdKind.Host => pass
     let n: i64 = match g_fds.copy_path(slot, @g_path)
         Ok(k) => k
@@ -1869,7 +1888,7 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64
     let slot: i64 = fd_slot(fd)
     match g_fds.kind_of(slot)
         FdKind.Empty => return EBADF
-        FdKind.Stdio | FdKind.Socket | FdKind.ProcFile | FdKind.ProcDir | FdKind.Host | FdKind.Pipe => pass
+        FdKind.Stdio | FdKind.Socket | FdKind.ProcFile | FdKind.ProcDir | FdKind.Host | FdKind.Pipe | FdKind.Epoll | FdKind.Event => pass
     if request == FIOCLEX or request == FIONCLEX
         g_fds.set_cloexec(slot, request == FIOCLEX)
         return 0
@@ -1885,7 +1904,7 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64
             match sock_id(fd)
                 Ok(id) => sock_ioctl(id, request, arg)
                 Err(e) => e
-        FdKind.ProcFile | FdKind.ProcDir | FdKind.Host | FdKind.Pipe =>
+        FdKind.ProcFile | FdKind.ProcDir | FdKind.Host | FdKind.Pipe | FdKind.Epoll | FdKind.Event =>
             if request == TIOCGWINSZ
                 return ENOTTY
             EINVAL
@@ -1918,7 +1937,7 @@ fn linux_fcntl(fd: u64, cmd: u64, arg: u64) -> i64
             match shared
                 Some(r) => r
                 None => fd_fcntl(slot, cmd, arg)
-        FdKind.ProcFile | FdKind.ProcDir | FdKind.Stdio | FdKind.Host | FdKind.Pipe => fd_fcntl(slot, cmd, arg)
+        FdKind.ProcFile | FdKind.ProcDir | FdKind.Stdio | FdKind.Host | FdKind.Pipe | FdKind.Epoll | FdKind.Event => fd_fcntl(slot, cmd, arg)
 
 # The fcntl commands every descriptor kind shares.
 fn fd_fcntl(slot: i64, cmd: u64, arg: u64) -> i64
@@ -1941,7 +1960,7 @@ fn linux_flock(fd: u64, bits: u64) -> i64
     let slot: i64 = fd_slot(fd)
     match g_fds.kind_of(slot)
         FdKind.Empty => return EBADF
-        FdKind.ProcFile | FdKind.ProcDir | FdKind.Stdio | FdKind.Host | FdKind.Pipe | FdKind.Socket => pass
+        FdKind.ProcFile | FdKind.ProcDir | FdKind.Stdio | FdKind.Host | FdKind.Pipe | FdKind.Socket | FdKind.Epoll | FdKind.Event => pass
     var path: [128]u8 = [0; 128]
     let path_n: i64 = match g_fds.copy_path(slot, @path)
         Ok(n) => n
@@ -2040,15 +2059,13 @@ fn linux_writev(fd: u64, iov: u64, count: u64) -> i64
     total
 
 fn close_all()
-    var fd: i64 = 0
-    while fd < 16
+    for fd in 0..(FD_SLOTS as i64)
         match g_fds.kind_of(fd)
             FdKind.Empty => pass
-            FdKind.Stdio | FdKind.Host | FdKind.ProcFile | FdKind.ProcDir | FdKind.Pipe | FdKind.Socket =>
+            FdKind.Stdio | FdKind.Host | FdKind.ProcFile | FdKind.ProcDir | FdKind.Pipe | FdKind.Socket | FdKind.Epoll | FdKind.Event =>
                 let closed: i64 = linux_close(fd as u64)
                 if closed < 0
                     pass
-        fd += 1
 
 fn store_user_i32(va: u64, value: i64) -> i64
     if va == 0
@@ -3108,7 +3125,7 @@ fn slot_is_tty(slot: i64) -> bool
         FdKind.Stdio =>
             let host: i64 = g_fds.host_of(slot)
             host >= 0 and host_tty(host)
-        FdKind.Empty | FdKind.Host | FdKind.ProcFile | FdKind.ProcDir | FdKind.Pipe | FdKind.Socket => false
+        FdKind.Empty | FdKind.Host | FdKind.ProcFile | FdKind.ProcDir | FdKind.Pipe | FdKind.Socket | FdKind.Epoll | FdKind.Event => false
 
 fn linux_read_tty(va: u64, count: u64) -> i64
     if count == 0
@@ -3357,15 +3374,21 @@ fn hold_host_of(slot: i64)
             match g_fds.sock_of(slot)
                 Some(id) => g_socks.hold(id)
                 None => pass
+        FdKind.Epoll =>
+            match g_fds.epoll_of(slot)
+                Some(id) => g_epolls.hold(id)
+                None => pass
+        FdKind.Event =>
+            match g_fds.event_of(slot)
+                Some(id) => g_events.hold(id)
+                None => pass
         FdKind.Empty | FdKind.Stdio | FdKind.ProcFile | FdKind.ProcDir | FdKind.Pipe => pass
 
 fn bump_pipes(table: @FdTable)
-    var fd: i64 = 0
-    while fd < 16
+    for fd in 0..(FD_SLOTS as i64)
         let end: i64 = table.pipe_end(fd)
         if end >= 0
             hold_pipe(table.pipe_id(fd), end)
-        fd += 1
 
 fn copy_handlers(dst: i64, src: i64)
     var s: i64 = 0
@@ -3605,13 +3628,11 @@ fn map_stack_top(cr3: u64) -> u64
         p += PAGE
 
 fn close_cloexec()
-    var fd: i64 = 0
-    while fd < 16
+    for fd in 0..(FD_SLOTS as i64)
         if g_fds.cloexec_of(fd)
             let closed: i64 = linux_close(fd as u64)
             if closed < 0
                 pass
-        fd += 1
 
 fn clear_handlers()
     if not task_ok(g_cur)
@@ -4260,9 +4281,9 @@ fn tty_readable() -> bool
 
 # Ready descriptors, as Linux counts them. With none ready, a negative
 # `timeout_ms` retries the call until one is: terminal input or another
-# task wakes it. A finite one is answered at once, as if it had run out:
-# the idle loop waits on the terminal, so a timed sleep here would end only
-# as keys arrived. The guest terminal is read through lxk's line buffer,
+# task wakes it. A finite one is answered at once, as if it had run out,
+# and the CPU goes to the other tasks (nothing_ready): the idle loop waits
+# on the terminal, so a timed sleep here would end only as keys arrived. The guest terminal is read through lxk's line buffer,
 # never polled on the host, which may already be drained.
 fn linux_poll(fds_va: u64, nfds_u: u64, timeout_ms: i64) -> i64
     let nfds: i64 = nfds_u as i64
@@ -4294,9 +4315,103 @@ fn linux_poll(fds_va: u64, nfds_u: u64, timeout_ms: i64) -> i64
         if wrote < 0
             return wrote
         k += 1
-    if ready == 0 and timeout_ms < 0
-        g_yield = true
+    if ready == 0
+        nothing_ready(timeout_ms)
     ready
+
+# A poll found nothing ready. With no limit the call runs again when another
+# task wakes it; with one it ends now but hands the CPU on, as sched_yield
+# does: a caller that polls in a loop must not starve the task it waits for.
+fn nothing_ready(timeout_ms: i64)
+    if timeout_ms < 0
+        g_yield = true
+    else
+        let _handed: i64 = linux_yield()
+
+# poll's revents for guest event descriptor `fd`, which asked for `events`:
+# readable while its count is not zero, always writable.
+fn event_revents(fd: i64, events: u8) -> u8
+    let id: i64 = g_fds.event_of(fd).unwrap_or(-1)
+    var revents: u8 = events & POLLOUT_BIT
+    if g_events.readable(id)
+        revents = revents | (events & POLLIN_BIT)
+    revents
+
+const LINUX_SETITIMER: u64 = 38
+const ITIMERVAL_BYTES: i64 = 32
+const IT_VALUE: i64 = 16
+
+# setitimer that disarms (an it_value of zero), as alarm(0) does: no timer
+# is ever armed here, so the old value reads zero. Arming one is ENOSYS.
+fn linux_setitimer(new_va: u64, old_va: u64) -> i64
+    var raw: [32]u8 = [0; 32]
+    if new_va != 0
+        let got: i64 = copy_from_user(new_va, @raw, ITIMERVAL_BYTES)
+        if got < 0
+            return got
+        if u64_at(@raw, IT_VALUE) != 0 or u64_at(@raw, IT_VALUE + 8) != 0
+            let _logged: i64 = log_enosys(LINUX_SETITIMER)
+            return ENOSYS
+    if old_va != 0
+        let zero: [32]u8 = [0; 32]
+        let wrote: i64 = copy_to_user_at(old_va, @zero, 0, ITIMERVAL_BYTES)
+        if wrote < 0
+            return wrote
+    0
+
+fn linux_eventfd(initial: u64, flags: u64) -> i64
+    let id: i64 = match g_events.create(initial & 0xFFFFFFFF, flags)
+        Ok(n) => n
+        Err(_) => return EMFILE
+    match g_fds.install_event(id)
+        Ok(fd) =>
+            g_fds.set_cloexec(fd, (flags & EFD_CLOEXEC) != 0)
+            fd
+        Err(_) =>
+            g_events.release(id)
+            EMFILE
+
+# A read takes the count into the caller's u64; an empty counter waits.
+fn event_read(slot: i64, va: u64, count: u64) -> i64
+    let id: i64 = g_fds.event_of(slot).unwrap_or(-1)
+    if count < (EVENT_BYTES as u64)
+        return EINVAL
+    match g_events.take(id)
+        Ok(n) =>
+            var raw: [8]u8 = [0; 8]
+            put_u64_bytes(@raw, n)
+            let copied: i64 = copy_to_user_at(va, @raw, 0, EVENT_BYTES)
+            if copied < 0
+                return copied
+            wake_retry()
+            EVENT_BYTES
+        Err(_) =>
+            if g_events.nonblock_of(id)
+                return EAGAIN
+            g_yield = true
+            0
+
+# A write adds the caller's u64 to the count.
+fn event_write(slot: i64, va: u64, count: u64) -> i64
+    let id: i64 = g_fds.event_of(slot).unwrap_or(-1)
+    if count < (EVENT_BYTES as u64)
+        return EINVAL
+    var raw: [8]u8 = [0; 8]
+    let got: i64 = copy_from_user(va, @raw, EVENT_BYTES)
+    if got < 0
+        return got
+    match g_events.add(id, u64_at(@raw, 0))
+        Ok(_) =>
+            wake_retry()
+            EVENT_BYTES
+        Err(e) =>
+            match e
+                EventError.BadValue | EventError.Full | EventError.Empty => EINVAL
+                EventError.Overflow =>
+                    if g_events.nonblock_of(id)
+                        return EAGAIN
+                    g_yield = true
+                    0
 
 # Answer the first `nfds` entries of g_pfds in place: their revents, and
 # how many are ready. None while the call waits on a socket.
@@ -4312,7 +4427,9 @@ fn poll_entries(nfds: i64, timeout_ms: i64) -> Option<i64>
         let sock: Option<i64> = g_fds.sock_of(guest_fd)
         g_pfds[at + 6] = 0
         g_pfds[at + 7] = 0
-        if sock.is_some()
+        if guest_fd < 0
+            pass
+        else if sock.is_some()
             g_pfds[at + 6] = g_pfds[at + 4] & POLLOUT_BIT
             if (g_pfds[at + 4] & POLLIN_BIT) != 0 and nwant < POLL_MAX
                 match sock
@@ -4320,6 +4437,8 @@ fn poll_entries(nfds: i64, timeout_ms: i64) -> Option<i64>
                         wants[nwant] = PollSock { sock: id, at: at }
                         nwant += 1
                     None => pass
+        else if g_fds.event_of(guest_fd).is_some()
+            g_pfds[at + 6] = event_revents(guest_fd, g_pfds[at + 4])
         else if host < 0
             g_pfds[at + 6] = POLL_NVAL
         else if slot_is_tty(guest_fd)
@@ -4362,6 +4481,111 @@ fn poll_entries(nfds: i64, timeout_ms: i64) -> Option<i64>
         if g_pfds[at + 6] != 0 or g_pfds[at + 7] != 0
             ready += 1
     Some(ready)
+
+# epoll. An instance is the set of descriptors it watches; epoll_wait
+# polls them as poll does (poll_entries), so it waits as poll waits.
+
+# Where each g_pfds entry of an epoll_wait came from: its watch's place.
+var g_epoll_at: [POLL_MAX]i64
+
+fn linux_epoll_create(flags: u64) -> i64
+    let id: i64 = match g_epolls.create()
+        Ok(n) => n
+        Err(e) => return e.errno()
+    match g_fds.install_epoll(id)
+        Ok(fd) =>
+            g_fds.set_cloexec(fd, (flags & EPOLL_CLOEXEC) != 0)
+            fd
+        Err(_) =>
+            g_epolls.release(id)
+            EMFILE
+
+# The epoll instance behind guest `fd`: its id, or EBADF / EINVAL.
+fn epoll_id(fd: u64) -> Result<i64, i64>
+    let slot: i64 = fd_slot(fd)
+    match g_fds.epoll_of(slot)
+        Some(id) => Ok(id)
+        None =>
+            match g_fds.kind_of(slot)
+                FdKind.Empty => Err(EBADF)
+                FdKind.Stdio | FdKind.Host | FdKind.ProcFile | FdKind.ProcDir | FdKind.Pipe | FdKind.Socket | FdKind.Epoll | FdKind.Event => Err(EINVAL)
+
+fn linux_epoll_ctl(epfd: u64, op: u64, fd: u64, event_va: u64) -> i64
+    let ep: i64 = match epoll_id(epfd)
+        Ok(n) => n
+        Err(e) => return e
+    let target: i64 = fd_slot(fd)
+    match g_fds.kind_of(target)
+        FdKind.Empty => return EBADF
+        FdKind.Stdio | FdKind.Host | FdKind.ProcFile | FdKind.ProcDir | FdKind.Pipe | FdKind.Socket | FdKind.Epoll | FdKind.Event => pass
+    if fd == epfd
+        return EINVAL
+    var watch: Watch = Watch { fd: target, events: 0, data: 0 }
+    if op != EPOLL_CTL_DEL
+        var raw: [12]u8 = [0; 12]
+        let got: i64 = copy_from_user(event_va, @raw, EPOLL_EVENT_BYTES)
+        if got < 0
+            return got
+        watch.events = (i32_at(@raw, 0) as u64 & 0xFFFFFFFF) as u32
+        watch.data = u64_at(@raw, 4)
+    match g_epolls.control(ep, op, watch)
+        Ok(_) => 0
+        Err(e) => e.errno()
+
+# Ready watches of instance `epfd` into the caller's epoll_event array, at
+# most `max` of them. With none ready a negative `timeout_ms` retries the
+# call until one is, as poll does.
+fn linux_epoll_wait(epfd: u64, events_va: u64, max_u: u64, timeout_ms: i64) -> i64
+    let ep: i64 = match epoll_id(epfd)
+        Ok(n) => n
+        Err(e) => return e
+    let max: i64 = (max_u & 0xFFFFFFFF) as i64
+    if max <= 0 or max >= 0x80000000
+        return EINVAL
+    var n: i64 = 0
+    for w in 0..EPOLL_WATCH
+        match g_epolls.watch_at(ep, w)
+            Some(watch) =>
+                if n < POLL_MAX
+                    let at: i64 = n * POLL_FD
+                    let events: u32 = watch.poll_events()
+                    put_i32(@g_pfds, at, watch.fd)
+                    g_pfds[at + 4] = (events & 0xFF) as u8
+                    g_pfds[at + 5] = ((events >> 8) & 0xFF) as u8
+                    g_epoll_at[n] = w
+                    n += 1
+            None => pass
+    if n == 0
+        if timeout_ms > 0
+            g_sleep_ms = timeout_ms
+        if timeout_ms < 0
+            g_yield = true
+        return 0
+    match poll_entries(n, timeout_ms)
+        Some(_) => pass
+        None => return 0
+    var out: i64 = 0
+    for k in 0..n
+        let at: i64 = k * POLL_FD
+        let revents: u32 = (g_pfds[at + 6] as u32) | ((g_pfds[at + 7] as u32) << 8)
+        if revents != 0 and out < max
+            match g_epolls.watch_at(ep, g_epoll_at[k])
+                Some(watch) =>
+                    var raw: [12]u8 = [0; 12]
+                    if not watch.write_event(revents, @raw)
+                        return EFAULT
+                    let off: u64 = (out * EPOLL_EVENT_BYTES) as u64
+                    if events_va > U64_MAX - off
+                        return EFAULT
+                    let wrote: i64 = copy_to_user_at(events_va + off, @raw, 0, EPOLL_EVENT_BYTES)
+                    if wrote < 0
+                        return wrote
+                    g_epolls.reported(ep, watch.fd)
+                    out += 1
+                None => pass
+    if out == 0
+        nothing_ready(timeout_ms)
+    out
 
 # An fd_set: 1024 bits. The guest's descriptors are the first FD_SLOTS.
 const FD_SET_BYTES: i64 = 128
@@ -4451,9 +4675,10 @@ fn linux_select(nfds_u: u64, rd_va: u64, wr_va: u64, ex_va: u64, tv_va: u64) -> 
         if (g_pfds[at + 4] & POLLOUT_BIT) != 0 and (revents & (POLLOUT_BIT | POLLERR_BIT)) != 0
             fd_set_put(@&wr_out, fd)
             total += 1
-    if total == 0 and timeout_ms < 0
-        g_yield = true
-        return 0
+    if total == 0
+        nothing_ready(timeout_ms)
+        if timeout_ms < 0
+            return 0
     let none: [FD_SET_BYTES]u8 = [0; FD_SET_BYTES]
     let wrote_rd: i64 = fd_set_write(rd_va, @rd_out, bytes)
     if wrote_rd < 0
@@ -4581,6 +4806,8 @@ const MSG_FLAGS: i64 = 48
 const NAMELEN_MASK: u64 = 0xFFFFFFFF
 
 var g_socks: SockTable
+var g_epolls: EpollTable
+var g_events: EventTable
 var g_stage: [STAGE_ALL]u8
 
 fn stage_of(task: i64) -> [u8]
@@ -4614,6 +4841,15 @@ fn answer_for(id: i64) -> Option<StageHead>
                 return Some(head)
             None
         None => None
+
+# The host's answer to this task's `verb` call on socket `id`, taken: the
+# call finishes from it. None when no such answer waits.
+fn take_answer(id: i64, verb: NetVerb) -> Option<StageHead>
+    let head: StageHead = answer_for(id)?
+    if head.verb != verb
+        return None
+    taken()
+    Some(head)
 
 # The task's answer has been used.
 fn taken()
@@ -4672,13 +4908,19 @@ fn hold_socks(table: @FdTable)
         match table.sock_of(fd as i64)
             Some(id) => g_socks.hold(id)
             None => pass
+        match table.epoll_of(fd as i64)
+            Some(id) => g_epolls.hold(id)
+            None => pass
+        match table.event_of(fd as i64)
+            Some(id) => g_events.hold(id)
+            None => pass
 
 # The socket behind guest `fd`: its id, or EBADF / ENOTSOCK.
 fn sock_id(fd: u64) -> Result<i64, i64>
     let slot: i64 = fd_slot(fd)
     match g_fds.kind_of(slot)
         FdKind.Empty => return Err(EBADF)
-        FdKind.Stdio | FdKind.Host | FdKind.ProcFile | FdKind.ProcDir | FdKind.Pipe => return Err(ENOTSOCK)
+        FdKind.Stdio | FdKind.Host | FdKind.ProcFile | FdKind.ProcDir | FdKind.Pipe | FdKind.Epoll | FdKind.Event => return Err(ENOTSOCK)
         FdKind.Socket => pass
     match g_fds.sock_of(slot)
         Some(id) => Ok(id)
@@ -4844,7 +5086,7 @@ fn linux_connect(fd: u64, va: u64, len: u64) -> i64
                     if head.result == 0
                         g_socks.set_peer(id, head.addr)
                     return head.result
-                NetVerb.Send | NetVerb.Recv | NetVerb.Wait | NetVerb.Shutdown => pass
+                NetVerb.Send | NetVerb.Recv | NetVerb.Wait | NetVerb.Shutdown | NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => pass
         None => pass
     if still_posted()
         return 0
@@ -4875,7 +5117,7 @@ fn sock_send(id: i64, src: UserBuf, dest: Option<Inet4>) -> i64
                 NetVerb.Send =>
                     taken()
                     return head.result
-                NetVerb.Connect | NetVerb.Recv | NetVerb.Wait | NetVerb.Shutdown => pass
+                NetVerb.Connect | NetVerb.Recv | NetVerb.Wait | NetVerb.Shutdown | NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => pass
         None => pass
     if still_posted()
         return 0
@@ -4961,7 +5203,7 @@ fn sock_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: u
                     if head.result == 0
                         return stage_wait(id, kind, WAIT_NO_LIMIT)
                     return stage_recv(id, kind, max)
-                NetVerb.Connect | NetVerb.Send | NetVerb.Shutdown => pass
+                NetVerb.Connect | NetVerb.Send | NetVerb.Shutdown | NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => pass
         None => pass
     if still_posted()
         return 0
@@ -5032,7 +5274,7 @@ fn linux_shutdown(fd: u64, how: u64) -> i64
                 NetVerb.Shutdown =>
                     taken()
                     return head.result
-                NetVerb.Connect | NetVerb.Send | NetVerb.Recv | NetVerb.Wait => pass
+                NetVerb.Connect | NetVerb.Send | NetVerb.Recv | NetVerb.Wait | NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => pass
         None => pass
     if still_posted()
         return 0
@@ -5048,19 +5290,138 @@ fn linux_shutdown(fd: u64, how: u64) -> i64
             head.arg = how
             stage_call(head)
 
-# The host binds a datagram socket's port on its first send, so any bind
-# is taken as it is.
-fn linux_bind(fd: u64) -> i64
-    match sock_id(fd)
-        Ok(_) => 0
-        Err(e) => e
+# A stream keeps its address for listen. A datagram socket's port is bound
+# on the host now; with port 0 the host binds one on its first send.
+fn linux_bind(fd: u64, va: u64, len: u64) -> i64
+    let id: i64 = match sock_id(fd)
+        Ok(n) => n
+        Err(e) => return e
+    match take_answer(id, NetVerb.Bind)
+        Some(head) =>
+            if head.result == 0
+                g_socks.set_local(id, head.addr)
+            return head.result
+        None => pass
+    if still_posted()
+        return 0
+    let addr: Inet4 = match read_sockaddr(va, len)
+        Ok(a) => a
+        Err(e) => return e
+    if g_socks.local_of(id).is_some()
+        return EINVAL
+    let kind: SockKind = match sock_kind(id)
+        Ok(k) => k
+        Err(e) => return e
+    match kind
+        SockKind.Stream =>
+            g_socks.set_local(id, addr)
+            0
+        SockKind.Dgram =>
+            if addr.port == 0
+                g_socks.set_local(id, addr)
+                return 0
+            var head: StageHead = StageHead.ask(NetVerb.Bind, id, kind)
+            head.addr = addr
+            stage_call(head)
+
+# The host listens on the stream's bound address, or any port.
+fn linux_listen(fd: u64) -> i64
+    let id: i64 = match sock_id(fd)
+        Ok(n) => n
+        Err(e) => return e
+    match take_answer(id, NetVerb.Listen)
+        Some(head) =>
+            if head.result == 0
+                g_socks.set_listening(id)
+                g_socks.set_local(id, head.addr)
+            return head.result
+        None => pass
+    if still_posted()
+        return 0
+    let kind: SockKind = match sock_kind(id)
+        Ok(k) => k
+        Err(e) => return e
+    match kind
+        SockKind.Dgram => EOPNOTSUPP
+        SockKind.Stream =>
+            if g_socks.is_listening(id)
+                return 0
+            if g_socks.peer_of(id).is_some()
+                return EINVAL
+            var head: StageHead = StageHead.ask(NetVerb.Listen, id, kind)
+            head.addr = g_socks.local_of(id).unwrap_or(Inet4.any())
+            stage_call(head)
+
+# Ask the host for listener `id`'s next connection, into a new socket.
+fn stage_accept(id: i64, flags: u64) -> i64
+    post_closes()
+    let into: i64 = match g_socks.open(SockKind.Stream, (flags & SOCK_NONBLOCK) != 0)
+        Ok(n) => n
+        Err(e) => return e.errno()
+    var head: StageHead = StageHead.ask(NetVerb.Accept, id, SockKind.Stream)
+    head.arg = into as u64
+    let staged: i64 = stage_call(head)
+    if not task_ok(g_cur) or not stage_posted(g_cur)
+        g_socks.discard(into)
+    staged
+
+# Socket `into` has listener `id`'s connection from `peer`: its descriptor.
+fn accepted(id: i64, into: i64, peer: Inet4, addr_va: u64, len_va: u64, flags: u64) -> i64
+    if into == id or g_socks.kind_of(into).is_none() or g_socks.peer_of(into).is_some()
+        return EIO
+    g_socks.set_peer(into, peer)
+    match g_socks.local_of(id)
+        Some(local) => g_socks.set_local(into, local)
+        None => pass
+    let fd: i64 = match g_fds.install_socket(into)
+        Ok(n) => n
+        Err(_) =>
+            drop_sock(into)
+            return EMFILE
+    g_fds.set_cloexec(fd, (flags & SOCK_CLOEXEC) != 0)
+    let named: i64 = write_sockaddr(addr_va, len_va, peer)
+    if named < 0
+        return named
+    fd
+
+# A blocking listener waits (Wait) until a connection is there, then takes
+# it (Accept), which never waits.
+fn linux_accept(fd: u64, addr_va: u64, len_va: u64, flags: u64) -> i64
+    let id: i64 = match sock_id(fd)
+        Ok(n) => n
+        Err(e) => return e
+    if not g_socks.is_listening(id)
+        return EINVAL
+    let blocking: bool = not g_socks.nonblock_of(id)
+    match take_answer(id, NetVerb.Accept)
+        Some(head) =>
+            let into: i64 = head.arg as i64
+            if head.result == 0
+                return accepted(id, into, head.addr, addr_va, len_va, flags)
+            if into != id and g_socks.peer_of(into).is_none()
+                g_socks.discard(into)
+            if head.result == EAGAIN and blocking
+                return stage_wait(id, SockKind.Stream, WAIT_NO_LIMIT)
+            return head.result
+        None => pass
+    match take_answer(id, NetVerb.Wait)
+        Some(head) =>
+            if head.result == 0
+                return stage_wait(id, SockKind.Stream, WAIT_NO_LIMIT)
+            return stage_accept(id, flags)
+        None => pass
+    if still_posted()
+        return 0
+    if blocking
+        return stage_wait(id, SockKind.Stream, WAIT_NO_LIMIT)
+    stage_accept(id, flags)
 
 fn linux_sockname(fd: u64, va: u64, len_va: u64, peer: bool) -> i64
     let id: i64 = match sock_id(fd)
         Ok(n) => n
         Err(e) => return e
     if not peer
-        return write_sockaddr(va, len_va, Inet4.any())
+        return write_sockaddr(va, len_va, g_socks.local_of(id).unwrap_or(Inet4.any()))
     match g_socks.peer_of(id)
         Some(p) => write_sockaddr(va, len_va, p)
         None => ENOTCONN
@@ -5166,7 +5527,7 @@ fn sock_poll_wait(wants: @[POLL_MAX]PollSock, n: i64, timeout_ms: i64) -> bool
                             return true
                         post_poll_wait(wants, n, head.arg)
                         return false
-                NetVerb.Connect | NetVerb.Send | NetVerb.Recv | NetVerb.Shutdown => pass
+                NetVerb.Connect | NetVerb.Send | NetVerb.Recv | NetVerb.Shutdown | NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => pass
         None => pass
     if still_posted()
         return false
@@ -5190,7 +5551,13 @@ fn net_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) ->
     if nr == LINUX_SHUTDOWN
         return Some(linux_shutdown(a1, a2))
     if nr == LINUX_BIND
-        return Some(linux_bind(a1))
+        return Some(linux_bind(a1, a2, a3))
+    if nr == LINUX_LISTEN
+        return Some(linux_listen(a1))
+    if nr == LINUX_ACCEPT
+        return Some(linux_accept(a1, a2, a3, 0))
+    if nr == LINUX_ACCEPT4
+        return Some(linux_accept(a1, a2, a3, a4))
     if nr == LINUX_GETSOCKNAME
         return Some(linux_sockname(a1, a2, a3, false))
     if nr == LINUX_GETPEERNAME
@@ -5199,7 +5566,7 @@ fn net_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) ->
         return Some(linux_setsockopt(a1))
     if nr == LINUX_GETSOCKOPT
         return Some(linux_getsockopt(a1, a2, a3, a4, a5))
-    if nr == LINUX_LISTEN or nr == LINUX_ACCEPT or nr == LINUX_ACCEPT4 or nr == LINUX_SOCKETPAIR
+    if nr == LINUX_SOCKETPAIR
         return Some(EOPNOTSUPP)
     None
 
@@ -5276,8 +5643,24 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_poll(a1, a2, poll_timeout_ms(a3))
     if nr == LINUX_SELECT
         return linux_select(a1, a2, a3, a4, a5)
-    if nr == LINUX_CHOWN or nr == LINUX_LCHOWN
+    if nr == LINUX_EVENTFD
+        return linux_eventfd(a1, 0)
+    if nr == LINUX_EVENTFD2
+        return linux_eventfd(a1, a2)
+    if nr == LINUX_SETITIMER
+        return linux_setitimer(a2, a3)
+    if nr == LINUX_EPOLL_CREATE
+        return linux_epoll_create(0)
+    if nr == LINUX_EPOLL_CREATE1
+        return linux_epoll_create(a1)
+    if nr == LINUX_EPOLL_CTL
+        return linux_epoll_ctl(a1, a2, a3, a4)
+    if nr == LINUX_EPOLL_WAIT or nr == LINUX_EPOLL_PWAIT
+        return linux_epoll_wait(a1, a2, a3, poll_timeout_ms(a4))
+    if nr == LINUX_CHOWN
         return linux_chown_at(cwd_fd(), a1, 0)
+    if nr == LINUX_LCHOWN
+        return linux_chown_at(cwd_fd(), a1, AT_SYMLINK_NOFOLLOW)
     if nr == LINUX_FCHOWNAT
         return linux_chown_at(a1, a2, a5)
     if nr == LINUX_FCHOWN

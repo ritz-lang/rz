@@ -10,9 +10,9 @@ from, and the .apk files of the packages named, at
 so a guest behind QEMU's user network adds `http://10.0.2.2:PORT/alpine/main`
 to /etc/apk/repositories. The index and the packages are fetched from
 dl-cdn once and cached beside alpine_tree.py's (alpine_tree.cache_dir), so
-the index and every .apk served always agree. Each package's dependencies
-must all be provided by what the minirootfs already has installed: `apk
-add` then fetches only the packages named.
+the index and every .apk served always agree. A package's dependencies the
+minirootfs does not already provide are served too, so `apk add` fetches
+the packages named and what they need, and nothing else.
 
   alpine_mirror.py serve --port PORT --log FILE --minirootfs TAR [--lifetime S] PKG...
 
@@ -94,23 +94,56 @@ def dep_name(dep):
     return dep
 
 
+def closure(entries, provided, names):
+    """`names`, every package they need that `provided` lacks, and every
+    package whose install_if they satisfy (`git-init-template` with `git`),
+    in order: what `apk add` of `names` fetches."""
+    by_name = {e["P"][0]: e for e in entries}
+    provider = {}
+    for e in entries:
+        for item in e.get("p", []):
+            for prov in item.split():
+                provider.setdefault(dep_name(prov), e["P"][0])
+    wanted = []
+
+    def needs(name):
+        entry = by_name.get(name)
+        if entry is None:
+            raise SystemExit(name + " is not in " + REPO)
+        for item in entry.get("D", []):
+            for dep in item.split():
+                need = dep_name(dep)
+                if dep.startswith("!") or need in provided:
+                    continue
+                source = need if need in by_name else provider.get(need)
+                if source is None:
+                    raise SystemExit(name + " needs " + dep + ", which no package provides")
+                yield source
+
+    todo = list(names)
+    while todo:
+        while todo:
+            name = todo.pop(0)
+            if name not in wanted:
+                wanted.append(name)
+                todo.extend(needs(name))
+        have = provided | set(wanted)
+        for e in entries:
+            conds = [dep_name(c) for item in e.get("i", []) for c in item.split()]
+            if conds and e["P"][0] not in have and all(c in have for c in conds):
+                todo.append(e["P"][0])
+    return [by_name[n] for n in wanted]
+
+
 def prepare(branch, provided, names):
     """The files to serve: {served name: cached path}."""
     upstream = CDN + branch + "/" + REPO + "/" + ARCH + "/"
     cache = cache_dir()
     index_path = fetch(upstream + "APKINDEX.tar.gz",
                        os.path.join(cache, "APKINDEX-" + branch + "-" + REPO + ".tar.gz"))
-    by_name = {e["P"][0]: e for e in read_index(index_path)}
     files = {"APKINDEX.tar.gz": index_path}
-    for name in names:
-        entry = by_name.get(name)
-        if entry is None:
-            raise SystemExit(name + " is not in " + branch + "/" + REPO)
-        for item in entry.get("D", []):
-            for dep in item.split():
-                if not dep.startswith("!") and dep_name(dep) not in provided:
-                    raise SystemExit(name + " needs " + dep + ", which the minirootfs does not have")
-        apk = name + "-" + entry["V"][0] + ".apk"
+    for entry in closure(read_index(index_path), provided, names):
+        apk = entry["P"][0] + "-" + entry["V"][0] + ".apk"
         files[apk] = fetch(upstream + apk, os.path.join(cache, apk))
     return files
 

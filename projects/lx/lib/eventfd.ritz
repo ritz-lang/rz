@@ -1,0 +1,97 @@
+# eventfd: the guest's event counters as lxk keeps them. A write adds to a
+# counter; a read takes it whole (or one, for a semaphore) and waits while
+# it is zero. curl's multi handle wakes itself through one.
+
+import ritzlib.result { Result }
+
+pub const LINUX_EVENTFD: u64 = 284
+pub const LINUX_EVENTFD2: u64 = 290
+pub const EFD_SEMAPHORE: u64 = 0x1
+pub const EFD_NONBLOCK: u64 = 0x800
+pub const EFD_CLOEXEC: u64 = 0x80000
+# A read and a write move one u64.
+pub const EVENT_BYTES: i64 = 8
+
+# Counters one guest holds open at once.
+pub const EVENT_CAP: i64 = 8
+# The largest count: a write that would pass it waits, as on Linux.
+const COUNT_MAX: u64 = 0xFFFFFFFFFFFFFFFE
+
+# Why an event call is refused.
+pub enum EventError
+    Full                    # EVENT_CAP counters are open
+    Empty                   # a read of zero: wait, or EAGAIN when non-blocking
+    Overflow                # a write past COUNT_MAX: wait, or EAGAIN
+    BadValue                # a write of all ones
+
+struct Counter
+    count: u64
+    refs: i32
+    semaphore: bool
+    nonblock: bool
+
+# Every counter the guest holds, shared by every task.
+pub struct EventTable
+    open: [EVENT_CAP]bool
+    counters: [EVENT_CAP]Counter
+
+impl EventTable
+    fn is_open(self: @EventTable, id: i64) -> bool
+        id >= 0 and id < EVENT_CAP and self.open[id]
+
+    # A new counter holding `initial`, with one reference.
+    pub fn create(self: @&EventTable, initial: u64, flags: u64) -> Result<i64, EventError>
+        for id in 0..EVENT_CAP
+            if not self.open[id]
+                self.open[id] = true
+                self.counters[id] = Counter {
+                    count: initial, refs: 1,
+                    semaphore: (flags & EFD_SEMAPHORE) != 0, nonblock: (flags & EFD_NONBLOCK) != 0,
+                }
+                return Ok(id)
+        Err(EventError.Full)
+
+    pub fn hold(self: @&EventTable, id: i64)
+        if self.is_open(id)
+            self.counters[id].refs += 1
+
+    # One descriptor fewer names `id`; the last frees it.
+    pub fn release(self: @&EventTable, id: i64)
+        if not self.is_open(id)
+            return
+        self.counters[id].refs -= 1
+        if self.counters[id].refs <= 0
+            self.open[id] = false
+
+    # True when a read of `id` returns without waiting.
+    pub fn readable(self: @EventTable, id: i64) -> bool
+        self.is_open(id) and self.counters[id].count > 0
+
+    # True when calls on `id` answer EAGAIN rather than wait.
+    pub fn nonblock_of(self: @EventTable, id: i64) -> bool
+        self.is_open(id) and self.counters[id].nonblock
+
+    # Set O_NONBLOCK on `id`.
+    pub fn set_nonblock(self: @&EventTable, id: i64, on: bool)
+        if self.is_open(id)
+            self.counters[id].nonblock = on
+
+    # The value a read returns: the whole count, or one for a semaphore.
+    pub fn take(self: @&EventTable, id: i64) -> Result<u64, EventError>
+        if not self.is_open(id) or self.counters[id].count == 0
+            return Err(EventError.Empty)
+        if self.counters[id].semaphore
+            self.counters[id].count -= 1
+            return Ok(1)
+        let n: u64 = self.counters[id].count
+        self.counters[id].count = 0
+        Ok(n)
+
+    # Add `n` to the count.
+    pub fn add(self: @&EventTable, id: i64, n: u64) -> Result<(), EventError>
+        if n > COUNT_MAX
+            return Err(EventError.BadValue)
+        if not self.is_open(id) or self.counters[id].count > COUNT_MAX - n
+            return Err(EventError.Overflow)
+        self.counters[id].count += n
+        Ok(())
