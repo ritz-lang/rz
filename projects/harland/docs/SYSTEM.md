@@ -1,0 +1,481 @@
+# Harland and Indium: the system in a few pages
+
+A quick reference to how the OS works, for a person or an agent who has not
+read the kernel. Harland is the kernel and its loader (`projects/harland`);
+Indium is the distribution built on it (`projects/indium`); Prism is the
+desktop (`projects/prism`). Every claim here was checked against the code at
+the time of writing and links to the source or to the normative document.
+When this page and the code disagree, the code wins and this page is fixed.
+The last section lists the older documents that disagree with the code.
+
+Paths are relative to this file. `K/` stands for `../kernel/src/`.
+
+## 1. The kernel's shape
+
+**One x86-64 kernel, two privilege levels.** The kernel runs at CPL 0. Every
+other process runs at CPL 3, in its own address space; that includes the
+drivers and services. The "ring 1" (driver) and "ring 2" (service) of the
+older documents are *tiers*: a tier is the set of capabilities a process is
+granted at spawn, not a CPU ring (decision D8, [`RING1_DRIVER.md`](RING1_DRIVER.md);
+[`ARCHITECTURE.md`](ARCHITECTURE.md), "Ring Model"). It is not a strict
+microkernel. Storage, audio, USB, display, the filesystem and a fallback
+network stack live in ring 0; the network driver and the TCP/IP stack do not
+(section 4).
+
+### Boot
+
+1. **The loader.** `BOOTX64.EFI` is a UEFI application written in Ritz
+   ([`../boot/src/main.ritz`](../boot/src/main.ritz)). It reads
+   `\harland\kernel.elf`, `\harland\initramfs.tar` and the optional command
+   line `\harland\cmdline` from its boot volume. It then hands the kernel a
+   `HarlandBootInfo` ([`../boot_abi/src/handoff.ritz`](../boot_abi/src/handoff.ritz)).
+   A Multiboot2/GRUB entry also exists ([`../kernel/boot.s`](../kernel/boot.s)).
+   The kernel is linked at `0xFFFFFFFF80000000`.
+2. **`kernel_main`** ([`K/main.ritz`](../kernel/src/main.ritz)) initialises
+   the following, in order:
+   - CPU tables, physical and virtual memory, the TSC, the display and the
+     devices;
+   - the namespace: kfs, then the initramfs, then the persistent subtree;
+   - SMP, USB, HDA, IPC and capabilities.
+
+   It then enters `syscall_init`. In a `boot-test` boot it runs the
+   self-tests first.
+3. **PID 1** is `/bin/init`, or the program named by `init=PATH` on the
+   command line ([`K/boot_line.ritz`](../kernel/src/boot_line.ritz)). It is
+   ELF-loaded from the initramfs at `0x100000000`.
+
+The command line has the form `kernel words -- init words`. The kernel words
+are the boot flags (`boot-test`, `klog-dump`, `home-mount`, ...;
+[`K/boot_options.ritz`](../kernel/src/boot_options.ritz)). One splitter,
+[`../boot_abi/src/cmdline.ritz`](../boot_abi/src/cmdline.ritz), serves both
+the kernel and init. Userland reads the whole line at `/sys/boot/cmdline`.
+The grammar is in [DISTRIBUTION.md §7.4](../../indium/docs/DISTRIBUTION.md).
+
+### Processes
+
+| | |
+|---|---|
+| Table | `MAX_PROCS = 128`, one shared table ([`K/proc/table.ritz`](../kernel/src/proc/table.ritz)) |
+| States | NEW, RUNNING, BLOCKED (child, tty, irq, wait, pipe, pty, job), ZOMBIE, FREE |
+| Threads | none; a process is one thread |
+| Creation | **spawn only, no `fork`/`exec`**: `Spawn`, `SpawnArgs`, `SpawnBg`, `SpawnIo` (with chosen fds), `SpawnTraced` ([`K/syscall/runtime/process.ritz`](../kernel/src/syscall/runtime/process.ritz)) |
+| Waiting | `Wait`, `WaitNohang`; an orphan is detached and leaves no zombie |
+| Killing | **no signals**: `Kill(child)` makes the child exit with status 137 at its next return to user |
+| Jobs | nested process groups, `MAX_JOBS = 64`. Init owns the root job. `JobCreate`, `JobKill` and `JobList` need the job capability's CREATE, KILL and INSPECT rights. There are no resource limits ([`K/proc/job.ritz`](../kernel/src/proc/job.ritz)) |
+| Native check | a program must carry a `.note.harland` ELF note, or spawn fails with `NotNative` ([`K/loader/image.ritz`](../kernel/src/loader/image.ritz)) |
+
+### Address spaces
+
+Each process has its own PML4. Entries 0-255 are the process's own; 256-511
+are copies of the kernel half with the user bit clear
+([`K/mm/vmm.ritz`](../kernel/src/mm/vmm.ritz)). PCIDs are used.
+
+| Region | Where |
+|---|---|
+| Program image (PIE, `R_X86_64_RELATIVE` only) | from 4 GiB |
+| `mmap` (anonymous, private, demand-paged) | from `0x80_0000_0000` up ([`K/syscall/runtime/memory.ritz`](../kernel/src/syscall/runtime/memory.ritz)) |
+| User stack | 2 MiB, top at `0x7FFF_FFFF_E000` |
+| Driver and shared-memory windows | PML4 slots 251-253 |
+| Kernel physmap, MMIO window | PML4 256, 257 |
+| Kernel heap | 1 GiB at `0xFFFF_FFFF_C000_0000` ([`K/mm/heap.ritz`](../kernel/src/mm/heap.ritz)) |
+
+Every user pointer a syscall takes is checked: canonical lower half, no
+wraparound, user (and, for writes, writable) on every page
+([`K/mm/uptr.ritz`](../kernel/src/mm/uptr.ritz)). SMEP and SMAP are not
+enabled. Physical memory is a 4 KiB bitmap allocator with per-CPU caches
+([`K/mm/pmm.ritz`](../kernel/src/mm/pmm.ritz)).
+
+### Scheduling and SMP
+
+The scheduler is preemptive round robin with no priorities, at
+`SCHED_HZ = 100`, a 10 ms LAPIC tick
+([`K/proc/sched.ritz`](../kernel/src/proc/sched.ritz)). Only ring 3 is
+preempted. The kernel is never preempted, and a syscall leaves the CPU only
+by blocking.
+
+- **CPUs:** up to 64. A process is placed at spawn on the least-loaded CPU
+  and never migrates ([`K/proc/place.ritz`](../kernel/src/proc/place.ritz)).
+  There are no per-CPU run queues; each CPU scans the shared table for its
+  own processes.
+- **Syscalls on an AP:** those not marked local are forwarded to the BSP
+  ([`K/syscall/dispatch.ritz`](../kernel/src/syscall/dispatch.ritz)).
+- **Design:** [`SMP_USER.md`](SMP_USER.md).
+
+### The syscall ABI
+
+| | |
+|---|---|
+| Entry | `syscall`; return by `sysretq` (`iretq` for a non-canonical return address) ([`../kernel/syscall_entry.s`](../kernel/syscall_entry.s)) |
+| Registers | number in `rax`; arguments in `rdi`, `rsi`, `rdx`, `r10`. **Four arguments**: `r8`/`r9` are not passed to handlers |
+| Result | `rax`; an error is a negated Linux errno ([`K/syscall/errno.ritz`](../kernel/src/syscall/errno.ritz)), plus `NotNative = -256`; an unknown number is `-ENOSYS` |
+| Numbering | Harland's own, **not Linux's**: `group << 8 \| index`, index from 1. 105 calls in 13 groups |
+| One definition | [`ritzlib/harland/abi.ritz`](../../ritz/ritzlib/harland/abi.ritz) (`Syscall`, `SyscallGroup`); the kernel imports it |
+
+| Group | Number | Examples |
+|---|---|---|
+| File | `0x1xx` | `Read` 0x101, `Write` 0x102, `Open` 0x103, `Getdents64` 0x10A, `Pipe` 0x116, `Chdir` 0x118 |
+| Process | `0x2xx` | `Exit` 0x201, `Spawn` 0x202, `Wait` 0x203, `Kill` 0x20B, `JobCreate` 0x20C |
+| Ipc | `0x3xx` | `IpcSend` 0x301, `IpcRecv` 0x302, `ChannelCreate` 0x304 |
+| Cap | `0x4xx` | `CapGrant` 0x401, `CapRevoke` 0x402, `CapDerive` 0x403 |
+| Time | `0x5xx` | `Nanosleep` 0x501, `ClockGettime` 0x502 |
+| Tty | `0x6xx` | `TtySetfg` 0x601, `PtyOpen` 0x604, `TtyAttach` 0x607 |
+| Display | `0x7xx` | `FbInfo` 0x701, `FbMap` 0x702 |
+| Driver | `0x8xx` | `DrvIrqWait` 0x801, `DrvMmioMap` 0x802, `DrvDmaAlloc` 0x803, `InputPoll` 0x806 |
+| Net | `0x9xx` | `NetAttach` 0x904, `ResolverServe` 0x906 |
+| Shm | `0xAxx` | `ShmMap` 0xA01, `ShmWait` 0xA02, `ShmCreate` 0xA04 |
+| System | `0xBxx` | `Mmap` 0xB01, `AcpiPoweroff` 0xB03, `GetRandom` 0xB05, `SysfsRegister` 0xB06, `PcmPlay` 0xB07 |
+| Vm | `0xCxx` | `VmCreate` 0xC01, `VcpuRun` 0xC05 |
+| Debug | `0xFxx` | `DebugPrint` 0xF01 |
+
+Programs do not issue syscalls by hand. They call ritzlib (section 6).
+
+### IPC and waiting
+
+- **Channels** come in pairs of endpoints. Each endpoint queues 16 messages
+  of up to 4080 bytes (plus a 16-byte header), and there are 256 channels
+  ([`K/ipc/channel.ritz`](../kernel/src/ipc/channel.ritz)). Send and receive
+  never block; an empty receive is `-EAGAIN`. Capability handles do not
+  travel in messages.
+- **Bulk data** goes through shared memory: `ShmCreate`/`ShmMap`, with at
+  most 16 objects ([`K/mm/shm.ritz`](../kernel/src/mm/shm.ritz)). Its
+  latches are `ShmWait`/`ShmNotify`. Driver and service rings are SPSC rings
+  in such regions ([`RING1_DRIVER.md`](RING1_DRIVER.md)).
+- **One wait:** a process blocks on a set of IRQ latches, a deadline, pipes,
+  the console, shm latches and channels
+  ([`K/proc/waitset.ritz`](../kernel/src/proc/waitset.ritz)).
+
+### Terminals and VMs
+
+The console is COM1 plus a framebuffer console. Each terminal has its own
+line discipline and a foreground process for Ctrl-C
+([`K/tty/`](../kernel/src/tty/), [`TTY.md`](TTY.md)). There are up to 64
+ptys.
+
+The kernel is also a hypervisor (`Vm*` calls,
+[`K/vm/`](../kernel/src/vm/)). The SVM (AMD) backend runs guests. The VMX
+(Intel) backend is written but has never launched a guest. A guest's
+hypercalls run as syscalls of the process that owns it.
+
+## 2. Isolation and capabilities
+
+Authority is a per-process table of 64 capabilities
+([`K/cap/table.ritz`](../kernel/src/cap/table.ritz)). A handle is an index
+and a generation, so a stale handle is refused.
+
+**Types** ([`K/cap/types.ritz`](../kernel/src/cap/types.ritz)):
+
+| Group | Types |
+|---|---|
+| Resources | MEMORY, CHANNEL, NAMESPACE (the filesystem), FILE, SHM, SERVICE, JOB, RESOLVER, CLOCK |
+| Devices | IRQ, IOPORT, MMIO, BLOCK |
+| The machine | POWER (power off, reboot), DISPLAY (map the framebuffer), INPUT (read keyboard and pointer) |
+| Virtualisation | VM, VCPU |
+
+**Rights:** READ, WRITE, EXECUTE, GRANT, DERIVE, SEND, RECV, SPAWN, KILL,
+CREATE, DELETE, LIST, PUBLISH and INSPECT.
+
+### Who gets what
+
+- **Init** is bootstrapped with POWER, DISPLAY, CHANNEL, NAMESPACE, RESOLVER,
+  INPUT (READ and GRANT) and the root JOB.
+- **A spawned child** gets:
+  - the handles its parent seeds: at most 8, each held with GRANT, none a
+    device type;
+  - CHANNEL (create only), NAMESPACE and RESOLVER, inherited.
+
+  POWER, DISPLAY and INPUT are **never inherited**; a parent must seed them
+  explicitly. Init seeds POWER to the console shell and DISPLAY and INPUT to
+  the display server
+  ([`../../indium/user/init_modes.ritz`](../../indium/user/init_modes.ritz)).
+- **Device capabilities** (IRQ, MMIO, BLOCK) and SHM/CLOCK objects are made
+  only by the kernel. Device capabilities cannot be passed on. That is how
+  `/bin/netd` alone owns the NIC.
+- **Delegation:** `CapGrant` copies a handle to another pid with the
+  intersection of the rights, and needs GRANT. `CapDerive` narrows a handle.
+  `CapRevoke` drops the caller's own copy only; it does not cascade.
+
+### What a process can reach
+
+- **Its memory, fds and capabilities are its own:**
+  - a private page table, with every user pointer checked;
+  - its own fd table (256 entries);
+  - its own capability table.
+
+  Each one is pinned by a Tier-1 test
+  ([`../tier1/src/`](../tier1/src/) `fd_isolation_child`, `cap_*_child`,
+  `spawn_caps_*`).
+- **Gated by capability type:**
+  - files: NAMESPACE;
+  - power: POWER;
+  - `FbMap`: DISPLAY;
+  - input: INPUT;
+  - setting the clock: CLOCK;
+  - IPC: CHANNEL.
+
+  The check is by type and right, not object
+  (`cap_process_has`), so a NAMESPACE cannot yet be narrowed to a subtree.
+- **Not gated today:** spawning any binary in the namespace, `FbInfo`, and
+  `VmCreate`.
+- **No users.** A process has no uid or gid. Mode bits are stored and shown
+  by `stat` but not enforced.
+  - [`USERS.md`](USERS.md) is the plan for accounts on top of capabilities.
+  - [`../../authd`](../../authd) (accounts, Argon2id) is built but not
+    started.
+  - Prism's login is one built-in account, `harland`.
+- **Sandboxes:** a sandbox is a process spawned with fewer capabilities;
+  there is no separate jail mechanism. The following are designs, not code:
+  - containers ([`OCI.md`](OCI.md));
+  - service supervision ([`SUPERVISOR.md`](SUPERVISOR.md));
+  - namespace narrowing ([`design/NAMESPACE_AND_STORAGE.md`](design/NAMESPACE_AND_STORAGE.md)).
+
+## 3. Filesystems
+
+Userspace sees one tree. The kernel's kfs routes each path to one of three
+trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
+
+| Tree | Paths | Backing | Survives reboot |
+|---|---|---|---|
+| Runtime | `/` and everything not below | RAM: the initramfs, plus what processes write. `/tmp` (mode 01777, `TMPDIR` for every process) lives here | no |
+| Persist | `/var`, or `/home` with the `home-mount` boot flag (one or the other, never both) | a goliath block store on block device 1 | yes |
+| Sys | `/sys` | generated on read by the kernel and by registered services | n/a |
+
+- **kfs is goliath**, the content-addressed store
+  ([`../../goliath`](../../goliath)), bound to the kernel
+  ([`K/fs/kfs.ritz`](../kernel/src/fs/kfs.ritz),
+  [`GOLIATH_INTEGRATION.md`](GOLIATH_INTEGRATION.md)). The block device is the
+  second disk, whichever driver serves it (virtio first, then NVMe, then
+  AHCI).
+- **Claiming a disk:** kfs adopts a disk that already holds a goliath image
+  or is blank; any other disk is used only with `storage-format`
+  ([`K/fs/storage_claim.ritz`](../kernel/src/fs/storage_claim.ritz)).
+- **Saving** ([`K/fs/persist.ritz`](../kernel/src/fs/persist.ritz)):
+  - an ordinary write is published at once and saved, debounced, 200 ms
+    later;
+  - closing an `O_SYNC` file is a durable commit;
+  - power-off and reboot save;
+  - a save writes only what changed.
+- **Encryption:** a full-disk-encryption layer
+  ([`FULL_DISK_ENCRYPTION.md`](FULL_DISK_ENCRYPTION.md),
+  `crypt_block.ritz`, `BlockKeyInstall`) is implemented and self-tested. The
+  shipped kernel does not mount through it (`STORAGE_ENCRYPTED = false`).
+- **The initramfs** is a USTAR archive, committed into the runtime tree at
+  boot ([`K/fs/initramfs.ritz`](../kernel/src/fs/initramfs.ritz),
+  [`../tools/mkinitramfs.py`](../tools/mkinitramfs.py)).
+- **`/sys`** ([`SYS.md`](SYS.md), [`K/fs/sys.ritz`](../kernel/src/fs/sys.ritz)):
+  - it is read-only: write, create, unlink and rename are refused;
+  - opening a file snapshots its value;
+  - the kernel serves `klog`, `proc/<pid>/*`, `cpu`, `mem`, `pci`, `irq`,
+    `boot/cmdline` and `storage/*`;
+  - a ring-3 service can serve a prefix with `SysfsRegister`: netd serves
+    `/sys/net` and resolvd `/sys/net/dns`. The request/reply page is
+    [`../sys_abi`](../sys_abi).
+- **Not present:** `/dev` and `/proc` (devices are capabilities, process
+  data is `/sys/proc`), and a mount table. `fs/vfs.ritz` is a stub that
+  supplies only flags.
+- **Pipes** buffer 4 KiB each, with at most 64 system-wide
+  ([`K/fs/pipe.ritz`](../kernel/src/fs/pipe.ritz)). [`VFS.md`](VFS.md) has
+  the layering.
+
+## 4. Devices, drivers and the network
+
+**In the kernel** ([`K/drivers/`](../kernel/src/drivers/)):
+
+| Area | Drivers |
+|---|---|
+| Buses and platform | PCI (port I/O and ECAM), MSI/MSI-X, the IOMMU (VT-d and AMD-Vi, interrupt remapping and DMA domains), ACPI (MADT, FADT, S5 power-off), CMOS RTC |
+| Storage | virtio-blk, AHCI ([`AHCI.md`](AHCI.md)), NVMe |
+| Audio | HDA, one output stream, `PcmPlay` ([`HDA.md`](HDA.md)) |
+| USB | xHCI, hubs, the HID boot keyboard, and mass storage for the crash file only ([`USB.md`](USB.md), [`CRASH_EXPORT.md`](CRASH_EXPORT.md)) |
+| Input | i8042 keyboard, virtio-input |
+| Display | the UEFI GOP framebuffer and console, virtio-gpu scanout, the NVIDIA display claim ([`NVIDIA.md`](NVIDIA.md)) |
+| Network | virtio-net and ENA, for the in-kernel stack only |
+
+**In ring 3: the network.** On a boot whose IOMMU translates DMA, the kernel
+hands the one NIC (virtio-net, else e1000e) to `/bin/netd`, which it spawns
+itself ([`K/drivers/nic.ritz`](../kernel/src/drivers/nic.ritz),
+[`K/net/ring1.ritz`](../kernel/src/net/ring1.ritz)). netd holds the NIC's MMIO,
+IRQ and DMA capabilities. The driver is a library linked into it
+([`../nic/src/`](../nic/src/)), and netd runs the TCP/IP stack
+([`../netstack/src/`](../netstack/src/): IPv4/IPv6, ARP/NDP, DHCP, SLAAC,
+ICMP, UDP, TCP). Applications reach it through
+[`../libnet`](../libnet) (`NetAttach`, shared rings). DNS is its own service,
+`resolvd` ([`DNS.md`](DNS.md)). Design: [`RING2_NET.md`](RING2_NET.md),
+[`TCP.md`](TCP.md), [`E1000E.md`](E1000E.md).
+
+**Without DMA translation** (a legacy BIOS boot, or ENA), the kernel keeps its
+own small stack instead: eth, ARP, IP, ICMP, UDP and DHCP, with no TCP
+([`K/net/`](../kernel/src/net/)). That stack also carries crash export.
+`ping` then fails with `NetAttach: NoDev`.
+
+## 5. How POSIX fits
+
+Harland is POSIX-*shaped*, not POSIX. The strategy is
+[`POSIX_STRATEGY.md`](POSIX_STRATEGY.md); the Linux personality is
+[`POSIX_PERSONALITY.md`](POSIX_PERSONALITY.md).
+
+| POSIX-shaped | Deliberately not |
+|---|---|
+| small-integer fds; `open`/`read`/`write`/`lseek`/`poll`/`getdents64`/`openat`; pipes; a cwd | no `fork`/`exec`: `spawn`, with the parent choosing each child's fds and capabilities |
+| ttys and ptys with termios-like attributes and a foreground process | no signals: `Kill` is SIGKILL's effect (status 137) and Ctrl-C is the tty's |
+| `mmap`/`munmap` (anonymous) | no uid/gid/root: capabilities instead |
+| errno values are Linux's numbers | syscall numbers are not Linux's |
+| a `stat` with POSIX mode bits | the bits are not enforced |
+| | no `/dev` or `/proc`; no shared libraries or dynamic linker; every program is a static PIE |
+
+- **The ritzlib layer.** A program calls ritzlib (`ritzlib.fs`,
+  `ritzlib.process`, `ritzlib.tty`, `ritzlib.cap`, `ritzlib.ipc`, ...).
+  - The OS split is by attribute, in the same files: each definition carries
+    `[[target_os = "linux"]]` or `[[target_os = "harland"]]`. For example,
+    [`ritzlib/sys.ritz`](../../ritz/ritzlib/sys.ritz) holds both syscall
+    tables.
+  - Application code never issues a raw syscall; a ratchet,
+    `projects/ritz/tools/test_raw_syscall.py`, enforces it.
+  - ritzlib has no POSIX shim on Harland.
+- **The Linux target.** Most programs build for both OSes. A package's
+  `[[bin]]` names its `target_os`, e.g. `rzsh` for Harland and `rzsh.linux`
+  for Linux. The compiler toolchain (ritz1, rllvm, razm, rld, rz) is built
+  for Linux too, to bootstrap.
+- **Running Linux programs on Harland.** [`../../lx`](../../lx) is the
+  personality:
+  - `lx` is a native program that creates a VM and runs `lxk`, a small
+    Linux-ABI guest kernel written in Ritz (not Linux), with the Linux
+    binaries at guest ring 3;
+  - `linux` opens an Alpine shell; `linux CMD...` runs one command;
+  - the Alpine root is `/home/.linux/alpine`, and the host's `/home` is
+    visible at the same path.
+
+## 6. Indium, the distribution
+
+[`DISTRIBUTION.md`](../../indium/docs/DISTRIBUTION.md) is the design. Its
+section 2 records the state before the work, not today's. Indium owns the
+image, `/bin/init`, `/etc` and the layout. Other projects own the programs.
+
+- **What ships.** Every `[[bin]]` with `target_os = "harland"` in a
+  workspace package ships at `/bin/<name>`. Exceptions sit next to the
+  binary, in `[indium]` and `[bin.X.indium]` tables (`install`, `aliases`,
+  `ship = false`). `projects/indium/tools/indium_build.py plan` prints the
+  result.
+- **One image** boots every mode: `initramfs.tar`, one kernel and one
+  loader. The test image adds a `/test` layer.
+- **Build:**
+  - `make -C projects/indium shell` / `prism` build the image and boot it
+    in QEMU;
+  - `projects/indium/tools/build_os.sh` is the CI build;
+  - [`IMAGE_SIZE.md`](../../indium/docs/IMAGE_SIZE.md) covers the image's
+    size.
+
+| Path | Holds |
+|---|---|
+| `/bin` | every shipped program, all static PIE: `init`, `rzsh`, coreutils, `netd`, `resolvd`, `prismd`, `ritz1_bootstrap`, `rz`, `lx`, ... |
+| `/test` | Tier-1 fixtures and boot checks (test image only) |
+| `/etc` | `hostname`, `motd`, the CA bundle, `localtime` |
+| `/usr/share` | `zoneinfo`, fonts, `indium` art, the Alpine rootfs for `linux` (once `make alpine-rootfs` has fetched it) |
+| `/lib`, `/share/ritzlib`, `/src/rz` | the dev-box layer: runtime objects and linker scripts, ritzlib, and the monorepo, so the system can rebuild itself |
+| `/tmp` | RAM scratch |
+| `/var` or `/home` | the persistent subtree (section 3) |
+
+**Libraries** are Ritz modules compiled into each binary; there is no
+`/lib/*.so`. The `/lib` objects are inputs for building programs on the box.
+
+**The boot disk** is a FAT32 EFI System Partition holding:
+- `/EFI/BOOT/BOOTX64.EFI`;
+- `/harland/kernel.elf`;
+- `/harland/initramfs.tar`;
+- `/harland/cmdline`.
+
+For QEMU it is a directory per mode; for EC2 it is a GPT disk
+([`../../indium/tools/mkec2disk.py`](../../indium/tools/mkec2disk.py)).
+
+**Init** ([`../../indium/user/init.ritz`](../../indium/user/init.ritz),
+[`boot_mode.ritz`](../../indium/user/boot_mode.ritz)) reads its words after
+`--` and becomes one of these:
+
+| Words | What runs |
+|---|---|
+| `mode=shell` | resolvd, then `rzsh` on the console, seeded POWER |
+| `mode=prism` / `prism-session` | the v1 desktop |
+| `mode=prism-v2` | the split session |
+| `mode=test [suite=NAME]` (the default) | the Tier-1 suite, then power-off |
+| `run=PATH ARGS...` | one program, then power-off |
+
+An unknown word powers off rather than boot the wrong mode. Init restarts
+nothing. The kernel starts netd itself, and `resolvd` restarts itself
+([`SUPERVISOR.md`](SUPERVISOR.md) has the plan).
+
+## 7. Prism: display and session
+
+[`ARCHITECTURE_V2.md`](../../prism/docs/ARCHITECTURE_V2.md) is the design.
+
+- **The framebuffer.** The kernel owns the scanout (GOP or virtio-gpu).
+  `FbMap` maps it into a process that holds DISPLAY (WRITE). Ownership is a
+  stack: when the last holder exits, the kernel console takes the screen
+  back ([`K/drivers/display/`](../kernel/src/drivers/display/)). Input
+  (`InputPoll`/`InputRead`) needs INPUT. Only init holds either at boot, and
+  it seeds them to exactly one process.
+- **v1** (`mode=prism`, today's default desktop) is one process,
+  `/bin/prism_session`. It draws the splash, the login, the wallpaper, tiled
+  terminals and the ALT chords, holding DISPLAY and INPUT itself.
+- **v2** (`mode=prism-v2`) separates the parts by capability:
+  - `/bin/prismd`, the display server, gets DISPLAY and INPUT;
+  - `/bin/prism-session` gets the other end of a broker channel
+    (`Ready`, `Connect`, `Revoke`);
+  - the session runs `/bin/prism-greeter`, then one fullscreen
+    `/bin/prismterm` after login.
+
+  Each client talks to prismd over its own IPC channel (`MSG_DISPLAY`
+  messages: surfaces with roles Toplevel, Fullscreen, Popup, Layer and
+  Cursor). Pixels go through shared-memory buffers that prismd creates and
+  grants. If a v2 binary or grant is missing, init falls back to v1. The
+  window manager, launcher and opener processes are designed and not yet
+  built.
+- **Login** is checked against one built-in account (`harland`/`harland`,
+  `projects/prism/src/auth/account.ritz`) until authd is wired in.
+
+## 8. Where older documents disagree with the code
+
+These were found while writing this page and are left for the owning tickets.
+The code is right in each case.
+
+- **Old flat syscall numbers.** These documents predate the `group << 8 |
+  index` renumbering: [`KERNEL_CONTRACT.md`](KERNEL_CONTRACT.md) (its
+  section numbers, e.g. CapGrant 40, InputPoll 50), [`SMP_USER.md`](SMP_USER.md),
+  [`VFS.md`](VFS.md) (233), [`TTY.md`](TTY.md) (110),
+  [`RING2_NET.md`](RING2_NET.md) and [`NETWORK_DESIGN.md`](NETWORK_DESIGN.md)
+  (224-228), and prism's `ARCHITECTURE_V2.md` (InputPoll 50). Some kernel
+  comments do too: `mm/shm.ritz`, `fs/block_key.ritz`.
+- **[`KERNEL_CONTRACT.md`](KERNEL_CONTRACT.md):**
+  - it says `r8`/`r9` carry arguments 5-6; they do not;
+  - it says IPC blocks; it does not;
+  - it says revoke cascades; it does not;
+  - it gives the process limit as 32; it is 128;
+  - it documents `SYS_IPC_CALL`, `SYS_SERVICE_*` and `sys_version`, which do
+    not exist.
+- **[`../DESIGN.md`](../DESIGN.md) and [`../README.md`](../README.md):** they
+  describe copy-on-write `fork`, a priority O(1) scheduler with per-CPU run
+  queues, and synchronous L4-style IPC. None of these is the code.
+- **[`ARCHITECTURE.md`](ARCHITECTURE.md):** it says the return path is
+  `iretq` (it is `sysretq`) and that `SMP_USER.md` designs a big kernel lock
+  (it rejects one).
+- **[`GOLIATH_INTEGRATION.md`](GOLIATH_INTEGRATION.md):** it says nothing
+  saves after boot and that a save writes the whole subtree; neither is
+  true.
+- **[`VFS.md`](VFS.md):** it does not know about `home-mount`.
+- **Stale status lines.** These still read "design" or "draft" for built
+  code: [`RING2_NET.md`](RING2_NET.md), [`TCP.md`](TCP.md),
+  [`AHCI.md`](AHCI.md) and [`DNS.md`](DNS.md).
+  [`NETWORK_DESIGN.md`](NETWORK_DESIGN.md) draws a separate NIC driver
+  process and an in-kernel TCP.
+- **The device list in `/sys`.** [`SYS.md`](SYS.md) and the code that fills
+  it both list virtio-console, virtio-rng and e1000e as kernel drivers. No
+  such kernel drivers exist.
+- **[`USERS.md`](USERS.md) and [`SUPERVISOR.md`](SUPERVISOR.md):** they
+  predate jobs (JOB has replaced PROCESS, and SPAWN and KILL are checked).
+- **[`POSIX_STRATEGY.md`](POSIX_STRATEGY.md):** its stage table and open
+  decisions predate lx, `NotNative` and the decisions recorded in
+  [`POSIX_PERSONALITY.md`](POSIX_PERSONALITY.md).
+- **Prism:**
+  - `ARCHITECTURE_V2.md`'s prerequisites table predates channel
+    capabilities, `ShmCreate`, 128 processes and 64 ptys;
+  - its protocol list omits `CreateBuffer` and `DisplayChanged`;
+  - prism's `README.md` describes an API that does not exist and says
+    there is no display server.

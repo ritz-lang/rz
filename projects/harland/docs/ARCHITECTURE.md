@@ -1,5 +1,7 @@
 # Harland Microkernel Architecture
 
+> The system as built, in a few pages: [`SYSTEM.md`](SYSTEM.md).
+
 ## Design Philosophy
 
 **Ultra-thin kernel, maximum delegation.**
