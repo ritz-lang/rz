@@ -6,11 +6,13 @@
 # here with no kernel, no netd and no NetAttach.
 
 import ritzlib.option
-import ritzlib.string { String }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.net_addr { Ipv6Addr }
 import driver_abi.link { NetInfo, NetAddr, NETDEV_TYPE_VIRTIO, NETDEV_TYPE_E1000E }
 import net_show {
-    ipv4_text, mac_text, device_type_text,
-    ifconfig_text, ip_link_text, ip_addr_text, ip_route_text,
+    Family, ipv4_text, mac_text, device_type_text,
+    ifconfig_text, ip_link_text, ip_addr_text, ip_route_text, ip_neigh_text,
 }
 
 # The link this subnet runs on: QEMU's virtio-net with its usual MAC.
@@ -36,7 +38,33 @@ fn lease() -> NetAddr
     record.ntp[0] = [10, 0, 2, 4]
     record.configured = 1
     record.generation = 2
+    record.dns6_count = 0
+    record.address6 = [0; 16]
+    record.prefix6_len = 0
+    record.link_local6 = [0; 16]
+    record.router6 = [0; 16]
     record
+
+# slirp's IPv6 on top of `record`: SLAAC's fec0::/64 address from the
+# EUI-64 of link()'s MAC, the link-local address, and the router fe80::2
+# that advertised.
+fn with_v6(record: NetAddr) -> NetAddr
+    var out: NetAddr = record
+    let global = Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0x5054, 0x00FF, 0xFE12, 0x3456])
+    let link_local = Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0x5054, 0x00FF, 0xFE12, 0x3456])
+    out.address6 = global.to_bytes()
+    out.prefix6_len = 64
+    out.link_local6 = link_local.to_bytes()
+    out.router6 = Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0, 0, 0, 2]).to_bytes()
+    out
+
+# Only the link-local address: DAD is done, no advertisement yet.
+fn link_local_only(record: NetAddr) -> NetAddr
+    var out: NetAddr = with_v6(record)
+    out.address6 = [0; 16]
+    out.prefix6_len = 0
+    out.router6 = [0; 16]
+    out
 
 # The record a NAK, expiry or link loss publishes: configured 0, no lease.
 fn no_lease() -> NetAddr
@@ -99,24 +127,151 @@ fn test_ip_link_lists_the_nic() -> i32
 
 [[test]]
 fn test_ip_addr_lists_the_lease_with_its_prefix() -> i32
-    let out: String = ip_addr_text(link(), lease())
+    let out: String = ip_addr_text(link(), lease(), Family.All)
     assert out.eq("1: eth0: <UP> mtu 1500\n    link/ether 52:54:00:12:34:56\n    inet 10.0.2.15/24 brd 10.0.2.255 scope global eth0\n")
     0
 
 [[test]]
 fn test_ip_addr_says_when_dhcp_has_no_lease() -> i32
-    let out: String = ip_addr_text(link(), no_lease())
+    let out: String = ip_addr_text(link(), no_lease(), Family.All)
     assert out.eq("1: eth0: <UP> mtu 1500\n    link/ether 52:54:00:12:34:56\n    inet not configured (no DHCP lease)\n")
     0
 
 [[test]]
 fn test_ip_route_lists_the_default_route() -> i32
-    let out: String = ip_route_text(lease())
+    let out: String = ip_route_text(lease(), Family.All)
     assert out.eq("default via 10.0.2.2 dev eth0\n10.0.2.0/24 dev eth0\n")
     0
 
 [[test]]
 fn test_ip_route_says_when_dhcp_has_no_lease() -> i32
-    let out: String = ip_route_text(no_lease())
-    assert out.eq("no route (no DHCP lease)\n")
+    let out: String = ip_route_text(no_lease(), Family.All)
+    assert out.eq("no IPv4 route (no DHCP lease)\n")
+    0
+
+# The two lines every `ip addr` starts with.
+const ADDR_HEAD: StrView = "1: eth0: <UP> mtu 1500\n    link/ether 52:54:00:12:34:56\n"
+const INET: StrView = "    inet 10.0.2.15/24 brd 10.0.2.255 scope global eth0\n"
+const INET6_GLOBAL: StrView = "    inet6 fec0::5054:ff:fe12:3456/64 scope global\n"
+const INET6_LINK: StrView = "    inet6 fe80::5054:ff:fe12:3456/64 scope link\n"
+
+# Both IPv6 lines, global first, as one String.
+fn inet6() -> String
+    var out: String = string_from(INET6_GLOBAL)
+    format_into(@&out, "{INET6_LINK}")
+    out
+
+# `ADDR_HEAD` then `rest`, as one String to compare with.
+fn addr_report(rest: StrView) -> String
+    var want: String = string_from(ADDR_HEAD)
+    format_into(@&want, "{rest}")
+    want
+
+[[test]]
+fn test_ip_addr_lists_both_families_like_iproute2() -> i32
+    let both: NetAddr = with_v6(lease())
+    let v6: String = inet6()
+    var rest: String = string_from(INET)
+    format_into(@&rest, "{v6.as_view()}")
+    let all: String = ip_addr_text(link(), both, Family.All)
+    assert all.eq(addr_report(rest.as_view()).as_view()), "v4 then v6"
+    let only4: String = ip_addr_text(link(), both, Family.Inet)
+    assert only4.eq(addr_report(INET).as_view()), "-4: only inet"
+    let only6: String = ip_addr_text(link(), both, Family.Inet6)
+    assert only6.eq(addr_report(v6.as_view()).as_view()), "-6: only inet6"
+    0
+
+[[test]]
+fn test_ip_addr_lists_ipv6_without_a_dhcp_lease() -> i32
+    let record: NetAddr = with_v6(no_lease())
+    let v6: String = inet6()
+    var rest: String = string_from("    inet not configured (no DHCP lease)\n")
+    format_into(@&rest, "{v6.as_view()}")
+    let all: String = ip_addr_text(link(), record, Family.All)
+    assert all.eq(addr_report(rest.as_view()).as_view()), "both, v4 unset"
+    let only6: String = ip_addr_text(link(), record, Family.Inet6)
+    assert only6.eq(addr_report(v6.as_view()).as_view()), "-6 says nothing of v4"
+    0
+
+[[test]]
+fn test_ip_addr_lists_the_link_local_alone_before_a_global_address() -> i32
+    let early: NetAddr = link_local_only(lease())
+    let only6: String = ip_addr_text(link(), early, Family.Inet6)
+    assert only6.eq(addr_report(INET6_LINK).as_view()), "scope link only"
+    assert ip_addr_text(link(), lease(), Family.Inet6).eq(addr_report("").as_view()), "no IPv6: the link alone"
+    0
+
+[[test]]
+fn test_ip_addr_clamps_a_prefix_length_past_128() -> i32
+    var odd: NetAddr = with_v6(lease())
+    odd.prefix6_len = 200
+    odd.link_local6 = [0; 16]
+    let out: String = ip_addr_text(link(), odd, Family.Inet6)
+    assert out.eq(addr_report("    inet6 fec0::5054:ff:fe12:3456/128 scope global\n").as_view()), "/128"
+    0
+
+const ROUTE4: StrView = "default via 10.0.2.2 dev eth0\n10.0.2.0/24 dev eth0\n"
+const ROUTE6: StrView = "fec0::/64 dev eth0\nfe80::/64 dev eth0\ndefault via fe80::2 dev eth0\n"
+
+[[test]]
+fn test_ip_route_lists_both_families() -> i32
+    let both: NetAddr = with_v6(lease())
+    var want: String = string_from(ROUTE4)
+    format_into(@&want, "{ROUTE6}")
+    assert ip_route_text(both, Family.All).eq(want.as_view()), "v4 then v6"
+    assert ip_route_text(both, Family.Inet).eq(ROUTE4), "-4"
+    assert ip_route_text(both, Family.Inet6).eq(ROUTE6), "-6"
+    0
+
+[[test]]
+fn test_ip_route_lists_ipv6_without_a_dhcp_lease() -> i32
+    let v6: NetAddr = with_v6(no_lease())
+    var want: String = string_from("no IPv4 route (no DHCP lease)\n")
+    format_into(@&want, "{ROUTE6}")
+    assert ip_route_text(v6, Family.All).eq(want.as_view()), "v4 says why it has none"
+    assert ip_route_text(v6, Family.Inet6).eq(ROUTE6), "-6"
+    0
+
+[[test]]
+fn test_ip_route_says_when_ipv6_has_no_route() -> i32
+    assert ip_route_text(lease(), Family.Inet6).eq("no IPv6 route (no router advertisement)\n"), "-6, nothing"
+    assert ip_route_text(lease(), Family.All).eq(ROUTE4), "both: v4 alone, no v6 remark"
+    let early: NetAddr = link_local_only(no_lease())
+    assert ip_route_text(early, Family.Inet6).eq("fe80::/64 dev eth0\n"), "the link route alone"
+    0
+
+# The prefix route is the address with its host bits cleared.
+[[test]]
+fn test_ip_route_masks_the_prefix_to_its_length() -> i32
+    var odd: NetAddr = link_local_only(lease())
+    odd.link_local6 = [0; 16]
+    odd.address6 = Ipv6Addr.from_segments([0xFEC0, 0, 0, 0x12AB, 1, 2, 3, 4]).to_bytes()
+    odd.prefix6_len = 60
+    assert ip_route_text(odd, Family.Inet6).eq("fec0:0:0:12a0::/60 dev eth0\n"), "/60"
+    odd.prefix6_len = 0
+    assert ip_route_text(odd, Family.Inet6).eq("::/0 dev eth0\n"), "/0"
+    0
+
+const ARP: StrView = "10.0.2.2 52:55:0a:00:02:02\n"
+const NDP: StrView = "fe80::2 52:56:00:00:00:02 REACHABLE router\nfec0::7 00:00:00:00:00:00 INCOMPLETE\nfec0::9 52:54:00:aa:bb:cc STALE\n"
+const NEIGH4: StrView = "10.0.2.2 dev eth0 lladdr 52:55:0a:00:02:02 REACHABLE\n"
+const NEIGH6: StrView = "fe80::2 dev eth0 lladdr 52:56:00:00:00:02 router REACHABLE\nfec0::7 dev eth0 INCOMPLETE\nfec0::9 dev eth0 lladdr 52:54:00:aa:bb:cc STALE\n"
+
+[[test]]
+fn test_ip_neigh_lists_arp_then_ndp_like_iproute2() -> i32
+    var want: String = string_from(NEIGH4)
+    format_into(@&want, "{NEIGH6}")
+    assert ip_neigh_text(ARP, NDP, Family.All).eq(want.as_view()), "both caches"
+    assert ip_neigh_text(ARP, NDP, Family.Inet).eq(NEIGH4), "-4: ARP"
+    assert ip_neigh_text(ARP, NDP, Family.Inet6).eq(NEIGH6), "-6: NDP"
+    assert ip_neigh_text("", "", Family.All).eq(""), "empty caches list nothing"
+    0
+
+# A line that is not the listing's shape is skipped, and a last line
+# without its newline still counts.
+[[test]]
+fn test_ip_neigh_skips_malformed_lines() -> i32
+    let arp: StrView = "garbage\n\n10.0.2.2 52:55:0a:00:02:02"
+    let ndp: StrView = "fe80::2\nfe80::3 52:56:00:00:00:03\n"
+    assert ip_neigh_text(arp, ndp, Family.All).eq(NEIGH4), "only the whole ARP line"
     0

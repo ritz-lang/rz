@@ -75,7 +75,7 @@ The frame path is a direct call between netd's stack and its NIC library (D9). T
 
 The service binary is `/bin/netd`. Its source is `projects/harland/system/src/netd.ritz`, the `[[bin]] netd` target of the Harland system package below. The kernel spawns it on the same path as the driver: `proc_new_child`, `sched_prepare_user` with the ordinary CPL-3 frame (CS `0x23`, SS `0x1B`) and entry arguments the kernel chose, and `proc_start`. It grants the frame object and the address page as `CAP_TYPE_SHM`, and passes those initial handles in the entry arguments.
 
-The kernel writes netd's handles beside its address record, because the frame region's advisory span already holds the driver's `DriverBoot`. Before netd first runs, the kernel maps the address page into it at `DRV_RING_BASE` and writes one `ServiceBoot` (`driver_abi/src/boot.ritz`, magic `NSB1`) at `ADDR_BOOT_OFF` (0x1C0), past the record and its seqlock word, which are the only bytes `NetPublish` samples. The record holds the frame handle, the address handle and the kernel's TSC rate, `tsc_hz`. Harland has no user clock, and `ShmWait`'s deadline is relative for that reason, so netd times DHCP and ARP with the TSC (CR4.TSD is clear) divided by `tsc_hz / 1000`. netd copies the record once and checks it: the magic, `tsc_hz` of at least 1 MHz, and the address handle's `ShmMap` returning `DRV_RING_BASE`. Then it maps the frame object. Its host-tested loop body is `system/src/netsvc.ritz`.
+The kernel writes netd's handles beside its address record, because the frame region's advisory span already holds the driver's `DriverBoot`. Before netd first runs, the kernel maps the address page into it at `DRV_RING_BASE` and writes one `ServiceBoot` (`driver_abi/src/boot.ritz`, magic `NSB1`) at `ADDR_BOOT_OFF` (0x200), past the record and its seqlock word, which are the only bytes `NetPublish` samples. The record holds the frame handle, the address handle and the kernel's TSC rate, `tsc_hz`. Harland has no user clock, and `ShmWait`'s deadline is relative for that reason, so netd times DHCP and ARP with the TSC (CR4.TSD is clear) divided by `tsc_hz / 1000`. netd copies the record once and checks it: the magic, `tsc_hz` of at least 1 MHz, and the address handle's `ShmMap` returning `DRV_RING_BASE`. Then it maps the frame object. Its host-tested loop body is `system/src/netsvc.ritz`.
 
 The kernel restarts `netd` when it exits or faults. Each death first runs the exit-or-fault path in the frame-seat section. That path invalidates the snapshot, closes every attachment, and retires the frame object. The kernel allows three restarts per boot, one after each of the first three deaths, with a doubling backoff before each restart: 250 ms after the first death, 500 ms after the second, and 1 s after the third. Each restart gets a new frame object, a new address page, and an empty attachment list, the same as a first spawn. The fourth death starts no process. The kernel logs that the restart budget is spent, `NetAddr` keeps returning `Errno.NoDev`, and networking stays down until reboot. The count is per boot and does not reset after a long healthy run. A boot that is still within its budget is down only for the backoff and the new process's start.
 
@@ -470,10 +470,17 @@ its source by RFC 6724 among the usable addresses
 
 The advertisement's RDNSS and DNSSL options (RFC 8106) are netd's IPv6
 DNS lease, kept until their lifetimes end. The address record carries it
-beside the DHCP lease: `address6` (the preferred global address),
-`dns6_count` servers of `dns6`, and the DNSSL names in `search` when
-DHCP named none. `/sys/net/eth0/addr6` lists the usable addresses and
-`/sys/net/eth0/dns6` the RDNSS servers, one per line in RFC 5952 form.
+beside the DHCP lease: `address6` (the preferred global address) and
+its `prefix6_len`, `link_local6` once its DAD has finished, `router6`
+(the most preferred default router whose advertised lifetime has not
+ended, published only beside the link-local address), `dns6_count`
+servers of `dns6`, and the DNSSL names in `search` when DHCP named none.
+`/sys/net/eth0/addr6` lists the usable addresses and `/sys/net/eth0/dns6`
+the RDNSS servers, one per line in RFC 5952 form; `/sys/net/ndp` lists
+the neighbour cache. `ip addr`, `ip route` and `ip neigh` print both
+families in iproute2's shapes, and `ip -4` / `ip -6` keep one. Under QEMU
+slirp the router is `fe80::2`, the advertisement's link-local source;
+`fec0::2` is slirp's host address, not a router.
 
 ## ICMPv6 echo over the app exchange
 

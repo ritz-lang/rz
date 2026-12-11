@@ -28,6 +28,7 @@ import netstack.mcast { ALL_NODES, multicast_mac }
 import ritzlib.net_addr { Ipv6Addr }
 import ritzlib.option { Option }
 import ritzlib.rand { SplitMix64 }
+import ritzlib.strview { StrView }
 
 # RFC 4861 section 10. Three solicitations resolve an entry; a probe sends
 # at most three unicast solicitations; a delayed entry probes after five
@@ -53,6 +54,16 @@ pub enum NeighborState
     Stale
     Delay
     Probe
+
+impl NeighborState
+    # The state as iproute2 and /sys/net/ndp spell it.
+    pub fn text(self: @NeighborState) -> StrView
+        match *self
+            NeighborState.Incomplete => "INCOMPLETE"
+            NeighborState.Reachable => "REACHABLE"
+            NeighborState.Stale => "STALE"
+            NeighborState.Delay => "DELAY"
+            NeighborState.Probe => "PROBE"
 
 # What the caller should do with the packet it offered `resolve`.
 pub enum Lookup
@@ -152,6 +163,29 @@ struct RouterEntry
     preference: RouterPreference
     deadline: u64
     live: bool
+
+# One cache entry as /sys/net/ndp lists it. `mac` is meaningless while
+# `state` is Incomplete.
+pub struct NeighborView
+    addr: Ipv6Addr
+    mac: MacAddr
+    state: NeighborState
+    router: bool
+
+# The router a host sends off-link traffic through, and when its advertised
+# lifetime ends (ms).
+pub struct DefaultRouter
+    addr: Ipv6Addr
+    deadline: u64
+
+# RFC 4191 section 2.1's order, highest first; a Reserved preference is
+# treated as Medium.
+fn preference_rank(p: RouterPreference) -> i32
+    match p
+        RouterPreference.High => 3
+        RouterPreference.Medium => 2
+        RouterPreference.Reserved => 2
+        RouterPreference.Low => 1
 
 # The Router Advertisement fields the cache uses (RFC 4861 section 4.2).
 struct RouterAdv
@@ -502,6 +536,34 @@ impl NeighborTable
         match self.router_find(addr)
             Some(idx) => Some(self.routers[idx].preference)
             None => None
+
+    # The live router with the highest preference whose lifetime has not
+    # ended at `now`; the earliest-recorded on a tie. None when no router
+    # has advertised, or every advertised lifetime is over.
+    pub fn default_router(self: @NeighborTable, now: u64) -> Option<DefaultRouter>
+        var best: i64 = -1
+        for i in 0..NEIGHBOR_ROUTER_CAP
+            let r: RouterEntry = self.routers[i]
+            if r.live and now < r.deadline
+                let rank: i32 = preference_rank(r.preference)
+                if best < 0 or rank > preference_rank(self.routers[best].preference)
+                    best = i
+        if best < 0
+            return None
+        Some(DefaultRouter { addr: self.routers[best].addr, deadline: self.routers[best].deadline })
+
+    # Fill `out` with the live cache entries, in slot order, and return how
+    # many: at most out.len. /sys/net/ndp's listing is this walk.
+    pub fn entries(self: @NeighborTable, out: [NeighborView]) -> i64
+        var n: i64 = 0
+        for i in 0..NEIGHBOR_CACHE_CAP
+            if n >= out.len
+                return n
+            let e: NeighborEntry = self.entries[i]
+            if e.live
+                out[n] = NeighborView { addr: e.addr, mac: e.mac, state: e.state, router: e.router }
+                n += 1
+        n
 
     # The earliest deadline in either table, ms, or None when nothing is
     # pending: when the caller's next `on_timer` has work to do. A STALE

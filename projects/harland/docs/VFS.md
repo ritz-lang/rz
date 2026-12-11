@@ -97,7 +97,7 @@ the live stack state. The one NIC a boot is named `eth0`.
 
 | Path | Kind | Format |
 |------|------|--------|
-| `/sys/net` | Dir | `eth0/`, `arp`, `sockets` |
+| `/sys/net` | Dir | `eth0/`, `arp`, `ndp`, `sockets`, `tcp`, `procs` |
 | `/sys/net/eth0` | Dir | the interface's files |
 | `/sys/net/eth0/addr` | File | the bound IPv4 address, dotted decimal; `0.0.0.0` before a lease |
 | `/sys/net/eth0/mac` | File | the link MAC, `aa:bb:cc:dd:ee:ff` |
@@ -107,6 +107,7 @@ the live stack state. The one NIC a boot is named `eth0`.
 | `/sys/net/eth0/tx_bytes` | File | Ethernet-frame bytes sent |
 | `/sys/net/eth0/drops` | File | frames dropped by the stack, plus failed sends |
 | `/sys/net/arp` | File | one `A.B.C.D aa:bb:cc:dd:ee:ff` line per live neighbour |
+| `/sys/net/ndp` | File | one `addr aa:bb:cc:dd:ee:ff STATE` line per IPv6 neighbour (RFC 5952 address; iproute2's state names; ` router` at the end for a router; an `INCOMPLETE` entry's MAC is all zeros) |
 | `/sys/net/sockets` | File | one `port handle attachment` line per bound UDP endpoint |
 
 Each value ends in one newline; an empty listing is zero bytes. The

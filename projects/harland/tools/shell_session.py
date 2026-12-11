@@ -114,6 +114,15 @@ PING_LOSS = "3 packets transmitted, 3 received, 0% packet loss"
 # How many times the net session reads /sys/net/eth0/addr6, a second apart,
 # waiting for SLAAC's global address.
 ADDR6_POLLS = 15
+# `ip -6 addr`'s address lines (nettools/src/net_show.ritz, iproute2's
+# shape): SLAAC's fec0::/64 address and the link-local one.
+IP6_GLOBAL_RE = re.compile(r"^inet6 fec0::[0-9a-f:]+/64 scope global$")
+IP6_LINK_RE = re.compile(r"^inet6 fe80::[0-9a-f:]+/64 scope link$")
+# `ip -6 route`: the advertised prefix, the link-local prefix, and slirp's
+# router, fe80::2: its advertisement's link-local source.
+IP6_ROUTES = ["fec0::/64 dev eth0", "fe80::/64 dev eth0", "default via fe80::2 dev eth0"]
+# `ip -4 neigh`: the gateway, learned by ARP for the pings above.
+IP_NEIGH_RE = re.compile(r"^10\.0\.2\.2 dev eth0 lladdr ([0-9a-f]{2}:){5}[0-9a-f]{2} REACHABLE$")
 PING_RTT_RE = re.compile(r"^rtt min/avg/max = \d+\.\d{3}/\d+\.\d{3}/\d+\.\d{3} ms$")
 # A MAC as /sys/net/eth0/mac prints it.
 MAC_RE = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
@@ -773,6 +782,30 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
                  "`ping -6 -c 3 fec0::2`: three ICMPv6 echoes through netd, "
                  "the 3/3/0%-loss and rtt lines, and exit 0", out)
 
+    # `ip` prints the address record netd publishes, IPv6 half included:
+    # -6 keeps only that family.
+    con.type_line("ip -6 addr ; echo $?")
+    out = con.expect(PROMPT, timeout)
+    ip6 = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    fails += _ok(any(IP6_GLOBAL_RE.match(line) for line in ip6)
+                 and any(IP6_LINK_RE.match(line) for line in ip6)
+                 and not any(line.startswith("inet ") for line in ip6)
+                 and ip6[-1:] == ["0"],
+                 "`ip -6 addr`: the fec0::/64 address with scope global and the "
+                 "fe80:: one with scope link, no IPv4, and exit 0", out)
+    con.type_line("ip -6 route ; echo $?")
+    out = con.expect(PROMPT, timeout)
+    route6 = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    fails += _ok(route6 == IP6_ROUTES + ["0"],
+                 "`ip -6 route`: fec0::/64, fe80::/64 and `default via fe80::2`, "
+                 "and exit 0", out)
+    con.type_line("ip -4 neigh ; echo $?")
+    out = con.expect(PROMPT, timeout)
+    neigh = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    fails += _ok(any(IP_NEIGH_RE.match(line) for line in neigh) and neigh[-1:] == ["0"],
+                 "`ip -4 neigh`: the gateway 10.0.2.2 with its MAC, REACHABLE, "
+                 "and exit 0", out)
+
     # /sys/net is netd's prefix, served through the kernel's service mount
     # (AGAST #5097): each cat is one forwarded read, and a ping moves the
     # counter. Read before, ping once, read again.
@@ -823,8 +856,8 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     entries = _entries(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
     # resolvd's /sys/net/dns is a mount nested in netd's (AGAST #5134): it is
     # listed once resolvd is up, and the resolvd boot checks it.
-    fails += _ok(entries - {"dns"} == {"eth0", "arp", "sockets", "tcp", "procs"},
-                 "`ls -1 /sys/net` lists eth0, arp, sockets, tcp and procs", out)
+    fails += _ok(entries - {"dns"} == {"eth0", "arp", "ndp", "sockets", "tcp", "procs"},
+                 "`ls -1 /sys/net` lists eth0, arp, ndp, sockets, tcp and procs", out)
     con.type_line("ls -1 /sys/net/eth0")
     out = con.expect(PROMPT, timeout)
     entries = _entries(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()

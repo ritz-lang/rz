@@ -2111,7 +2111,7 @@ fn is_missing(l: SysLookup) -> bool
 fn test_sys_net_lists_the_interface_the_arp_table_sockets_and_tcp() -> i32
     let svc = started(0)
     let out = sys_out()
-    if not is_listing(svc.sys_list("/sys/net", out, 0), "eth0/\narp\nsockets\ntcp\nprocs\n")
+    if not is_listing(svc.sys_list("/sys/net", out, 0), "eth0/\narp\nndp\nsockets\ntcp\nprocs\n")
         return 1
     let files: StrView = "addr\naddr6\ndns6\nmac\nrx_packets\ntx_packets\nrx_bytes\ntx_bytes\ndrops\n"
     if not is_listing(svc.sys_list("/sys/net/eth0", out, 0), files)
@@ -2447,6 +2447,66 @@ fn test_router_advertisement_configures_address_and_dns() -> i32
         assert rec.dns6[0][i] == dns[i], "the RDNSS server is fec0::3"
     0
 
+# True when `got` is `want`'s wire bytes.
+fn is_v6(got: [16]u8, want: Ipv6Addr) -> bool
+    let b: [16]u8 = want.to_bytes()
+    for i in 0..16
+        if got[i] != b[i]
+            return false
+    true
+
+fn is_unset_v6(got: [16]u8) -> bool
+    for i in 0..16
+        if got[i] != 0
+            return false
+    true
+
+# The record carries what `ip -6 addr` and `ip -6 route` print: the global
+# address's prefix length, the usable link-local address and the router
+# that advertised.
+[[test]]
+fn test_router_advertisement_publishes_link_local_prefix_and_router() -> i32
+    let svc = bound_v6()
+    let rec = sample().addr
+    assert rec.prefix6_len == 64, "the advertised /64"
+    assert not is_unset_v6(rec.link_local6), "a link-local address"
+    let ll = Ipv6Addr.from_bytes(rec.link_local6)
+    assert ll.is_link_local(), "in fe80::/64"
+    assert svc.slaac.is_usable(@ll, V6_AT), "the one SLAAC formed"
+    assert is_v6(rec.router6, router_v6()), "the RA's source is the default router"
+    0
+
+# Before any advertisement the link-local address is published alone.
+[[test]]
+fn test_link_local_is_published_before_any_router_advertisement() -> i32
+    let svc = fresh()
+    svc.set_ipv6(true)
+    svc.ready(link_info(1))
+    svc.set_link(link_info(1), 0)
+    svc.service(1000)
+    svc.service(2000)
+    let rec = sample().addr
+    assert not is_unset_v6(rec.link_local6), "DAD done: published"
+    assert is_unset_v6(rec.address6), "no global address"
+    assert rec.prefix6_len == 0, "so no prefix"
+    assert is_unset_v6(rec.router6), "and no router"
+    0
+
+# The router's advertised lifetime (drv_ra's 1800 s) ends before the
+# prefix's: the record drops the router and keeps the address.
+[[test]]
+fn test_router_lifetime_end_drops_the_default_router() -> i32
+    let svc = bound_v6()
+    let gone: u64 = RA_AT + 1800 * 1000
+    svc.service(gone - 1)
+    assert is_v6(sample().addr.router6, router_v6()), "still the router"
+    assert svc.deadline(gone - 1) == 1, "the park wakes when its lifetime ends"
+    svc.service(gone)
+    let rec = sample().addr
+    assert is_unset_v6(rec.router6), "the router expired"
+    assert not is_unset_v6(rec.address6), "the address outlives it"
+    0
+
 # The global address is probed before it is used: until its DAD timer runs
 # out nothing is sent from it, and a send to a v6 peer fails.
 [[test]]
@@ -2551,6 +2611,9 @@ fn test_link_down_clears_the_ipv6_configuration() -> i32
     assert rec.dns6_count == 0, "no RDNSS server"
     assert svc.v6_global.is_none(), "no global address"
     assert svc.slaac.len() == 0, "no link-local address"
+    assert is_unset_v6(rec.link_local6), "none published"
+    assert is_unset_v6(rec.router6), "no default router"
+    assert rec.prefix6_len == 0, "no prefix"
     0
 
 # /sys/net/eth0/addr6 lists the usable IPv6 addresses, dns6 the RDNSS
@@ -2566,6 +2629,46 @@ fn test_sys_net_lists_ipv6_addresses_and_dns() -> i32
     assert text.contains("\nfec0::"), "then the global address"
     let out2 = sys_out()
     assert is_file(svc.sys_get("/sys/net/eth0/dns6", out2, V6_AT), "fec0::3\n"), "the RDNSS server"
+    0
+
+# Link down and up again: the router stays in the neighbour table, but the
+# record names it only once the new link-local address has passed DAD.
+[[test]]
+fn test_router_waits_for_the_link_local_address_after_link_up() -> i32
+    let svc = bound_v6()
+    svc.set_link(link_info(0), V6_AT)
+    svc.set_link(link_info(1), V6_AT + 1)
+    svc.service(V6_AT + 2)
+    let rec = sample().addr
+    assert is_unset_v6(rec.link_local6), "DAD is still running"
+    assert is_unset_v6(rec.router6), "so no router yet"
+    0
+
+# /sys/net/ndp lists the neighbour cache: address, MAC, state, and
+# `router` for a neighbour that said it is one.
+[[test]]
+fn test_sys_net_ndp_lists_the_neighbour_cache() -> i32
+    let svc = bound_v6()
+    let peer = Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0, 0, 0, 9])
+    let waiting = Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 7])
+    let packet: [u8] = @g_frame
+    let _first = svc.neighbors.resolve(peer, V6_AT, packet[0..2])
+    var options = NdpOptions.new()
+    match options.push(NdpOption.TargetLinkLayerAddress(server_mac()))
+        Ok(_) => pass
+        Err(_) => return 1
+    let na = NdpMessage.NeighborAdvertisement {
+        router: true,
+        solicited: true,
+        override: true,
+        target: peer,
+        options: options,
+    }
+    let _seen = svc.neighbors.observe(na, peer, V6_AT)
+    let _second = svc.neighbors.resolve(waiting, V6_AT, packet[2..4])
+    let out = sys_out()
+    let want: StrView = "fe80::9 52:55:0a:00:02:02 REACHABLE router\nfec0::7 00:00:00:00:00:00 INCOMPLETE\n"
+    assert is_file(svc.sys_get("/sys/net/ndp", out, V6_AT), want), "both entries"
     0
 
 # ---------------------------------------------------------------------------
