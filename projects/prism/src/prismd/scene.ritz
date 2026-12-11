@@ -15,16 +15,26 @@
 # shown, through the desktop's own transform and alpha: a desktop is a
 # subtree a switch moves as one. A surface on no desktop (a layer, the
 # cursor) is drawn on every desktop and never moves with one.
+#
+# A surface can be modal over a parent. It is drawn right above the parent,
+# with the parent's z and desktop, and the parent is dimmed by a black scrim
+# at the theme's opacity and takes no input. A system-modal surface dims
+# everything drawn before it, the bare screen included, and nothing else
+# takes input while it is up.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.math.f32 { floor_f32, ceil_f32, min_f32, max_f32 }
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.span { Span }
-import api.display_buffer { div255 }
 import types.rect { Rect }
 import compositor.damage { DamageTracker }
 import backend.scanout { Scanout }
 import api.display_protocol { DESKTOP_COUNT }
+import prismd.blend {
+    OPAQUE_ALPHA, blend_faded, blend_over, copy_opaque, dimmed, faded, over, rgb_of,
+}
+import prismd.theme { WmTheme }
 import prismd.transform { Mat4, PixelShift, Point2 }
 
 # What a damaged region is repainted with before the surfaces in it.
@@ -81,6 +91,15 @@ pub struct SceneNode
     z: i64
     visible: bool
     desktop: Option<i64>
+    modal_over: Option<u64>     # the parent this surface blocks
+    has_modal: bool             # a modal is over it: dimmed, and no input
+
+# Why set_modal refused a pair.
+pub enum ModalError
+    UnknownSurface
+    OwnParent                   # a surface cannot be modal over itself
+    AlreadyModal                # the surface is already modal over a parent
+    Cycle                       # the parent is itself modal over the surface
 
 # How one desktop's subtree is drawn: the transform applied after each of
 # its surfaces' own, its alpha, and whether it is drawn at all.
@@ -99,9 +118,15 @@ struct Placement
     transform: Mat4
     alpha: f32
 
-# A visible surface clipped to one damage region, ready to draw by rows.
+# What a layer puts on the screen.
+enum Paint
+    Surface(SurfaceView)
+    Scrim(u32)                  # black at this alpha out of 255
+
+# A visible surface or scrim clipped to one damage region, ready to draw by
+# rows.
 struct Layer
-    surface: SurfaceView
+    paint: Paint
     clip: Rect
     inv: Mat4
     shift: Option<PixelShift>   # rows are read straight from the surface
@@ -119,6 +144,8 @@ pub struct Scene
     active: i64
     line: Vec<u32>          # one scanline being composed, 0x00RRGGBB
     layers: Vec<Layer>      # the surfaces in the region being composed
+    theme: WmTheme
+    system_modal: Option<u64>
 
 impl Scene
     # An empty screen. The first composite repaints all of it.
@@ -141,6 +168,8 @@ impl Scene
             active: 0,
             line: vec_zeroed<u32>(w),
             layers: vec_new<Layer>(),
+            theme: WmTheme.default(),
+            system_modal: None,
         }
 
     pub fn width(self: @Scene) -> i64
@@ -179,6 +208,8 @@ impl Scene
             z: z,
             visible: true,
             desktop: None,
+            modal_over: None,
+            has_modal: false,
         }
         var i: i64 = 0
         while i < self.nodes.len() and self.nodes.get(i).z <= z
@@ -223,7 +254,8 @@ impl Scene
             None => false
 
     # Restack `id` at `z`. Restacking repaints the whole screen, because a
-    # node may now sit under any surface it did not before.
+    # node may now sit under any surface it did not before. A modal keeps
+    # its parent's z: restacking the parent moves its modals with it.
     pub fn set_z(self: @&Scene, id: u64, z: i64) -> bool
         match self.index_of(id)
             Some(i) =>
@@ -235,23 +267,42 @@ impl Scene
                 while at < self.nodes.len() and self.nodes.get(at).z <= z
                     at += 1
                 self.nodes.insert(at, moved)
+                self.seat_modals()
                 self.damage.damage_all()
                 true
             None => false
 
-    # Remove `id`, damaging its area and dropping the focus if it held it.
+    # Remove `id` and, first, every modal over it, damaging their areas.
+    # A removed modal hands the focus back to its parent (or the parent's
+    # front modal); any other removed focus is dropped.
     pub fn remove_surface(self: @&Scene, id: u64) -> bool
-        match self.index_of(id)
-            Some(i) =>
-                let node: SceneNode = self.nodes.get(i)
-                self.add_damage(node_bounds(@node.surface, @node.transform))
-                self.nodes.remove_at(i)
-                if self.focused() == id
-                    self.focus = None
-                true
+        if self.index_of(id).is_none()
+            return false
+        while true
+            match self.first_modal_over(id)
+                Some(modal) =>
+                    let _ = self.remove_surface(modal)
+                None => break
+        let i: i64 = match self.index_of(id)
+            Some(found) => found
+            None => return false
+        let node: SceneNode = self.nodes.get(i)
+        self.add_damage(node_bounds(@node.surface, @node.transform))
+        self.nodes.remove_at(i)
+        let was_system_modal: bool = match self.system_modal
+            Some(s) => s == id
             None => false
+        if was_system_modal
+            self.clear_system_modal()
+        self.seat_modals()
+        if self.focused() == id
+            self.focus = match node.modal_over
+                Some(parent) => Some(self.front_of(parent))
+                None => None
+        true
 
-    # The topmost visible surface at screen pixel (x, y), or None.
+    # The topmost visible surface at screen pixel (x, y), or None. A blocked
+    # surface there swallows the point: it is None, not the surface below.
     pub fn hit_test(self: @Scene, x: i64, y: i64) -> Option<u64>
         var i: i64 = self.nodes.len()
         while i > 0
@@ -265,16 +316,78 @@ impl Scene
             let b: Rect = node_bounds(@node.surface, @placed.transform)
             if x >= b.x as i64 and y >= b.y as i64 and
                x < b.right() as i64 and y < b.bottom() as i64
+                if self.is_blocked(node.id)
+                    return None
                 return Some(node.id)
         None
 
-    # Make `id` the focused surface. False when it is not in the scene.
+    # Focus `id`, or, when a modal blocks it, the modal in front of it.
+    # False when `id` is not in the scene.
     pub fn set_focus(self: @&Scene, id: u64) -> bool
         match self.index_of(id)
             Some(_) =>
-                self.focus = Some(id)
+                self.focus = Some(self.front_of(id))
                 true
             None => false
+
+    # Make `modal` modal over `parent`: it is drawn right above the parent,
+    # on the parent's desktop, the parent is dimmed and takes no input, and
+    # a focus on the parent moves to the modal. The caller places the modal
+    # (see centred_in). Err names a refused pair.
+    pub fn set_modal(self: @&Scene, modal: u64, parent: u64) -> Result<(), ModalError>
+        let at: i64 = match self.index_of(modal)
+            Some(i) => i
+            None => return Err(ModalError.UnknownSurface)
+        if self.index_of(parent).is_none()
+            return Err(ModalError.UnknownSurface)
+        if modal == parent
+            return Err(ModalError.OwnParent)
+        if self.nodes.get(at).modal_over.is_some()
+            return Err(ModalError.AlreadyModal)
+        if self.is_over(parent, modal)
+            return Err(ModalError.Cycle)
+        let node: *SceneNode = self.nodes.get_ptr(at)
+        node.modal_over = Some(parent)
+        self.seat_modals()
+        match self.focus
+            Some(focused) => self.focus = Some(self.front_of(focused))
+            None => pass
+        self.damage.damage_all()
+        Ok(())
+
+    # True when `id` takes no input: a modal is over it, or a system-modal
+    # surface other than it is up. False for a surface not in the scene.
+    pub fn is_blocked(self: @Scene, id: u64) -> bool
+        let i: i64 = match self.index_of(id)
+            Some(found) => found
+            None => return false
+        match self.system_modal
+            Some(s) =>
+                if s != id
+                    return true
+            None => pass
+        self.nodes.get(i).has_modal
+
+    # Make `id` system-modal: everything drawn before it, the bare screen
+    # included, is dimmed, and only it takes input or focus. The caller
+    # stacks it on top. False when `id` is not in the scene.
+    pub fn set_system_modal(self: @&Scene, id: u64) -> bool
+        if self.index_of(id).is_none()
+            return false
+        self.system_modal = Some(id)
+        self.focus = Some(id)
+        self.damage.damage_all()
+        true
+
+    # End the system-modal mode, if one is up.
+    pub fn clear_system_modal(self: @&Scene)
+        self.system_modal = None
+        self.damage.damage_all()
+
+    # Draw the window manager's layers with `theme` from the next frame.
+    pub fn set_theme(self: @&Scene, theme: WmTheme)
+        self.theme = theme
+        self.damage.damage_all()
 
     # The focused surface's id, if one is focused.
     pub fn focus(self: @Scene) -> Option<u64>
@@ -327,20 +440,15 @@ impl Scene
         self.damage.clear()
 
     fn sample(self: @Scene, x: i64, y: i64) -> u32
+        let scrim: u32 = self.theme.scrim_alpha()
         var color: u32 = BACKGROUND
-        var i: i64 = 0
-        while i < self.nodes.len()
+        for i in 0..self.nodes.len()
             let node: SceneNode = self.nodes.get(i)
-            if node.visible
-                match node.transform.pixel_shift()
-                    Some(shift) =>
-                        let sx: i64 = x - shift.dx
-                        let sy: i64 = y - shift.dy
-                        match node.surface.pixel(sx, sy)
-                            Some(px) => color = px
-                            None => pass
-                    None => pass
-            i += 1
+            if self.is_system_modal(node.id)
+                color = dimmed(color, scrim)
+            match shifted_pixel(@node, x, y)
+                Some(px) => color = if node.has_modal then dimmed(px, scrim) else px
+                None => pass
         color
 
     # Damage `id`'s area: the client changed its pixels or its visibility.
@@ -380,8 +488,8 @@ impl Scene
         true
 
     # Put `id` on `desktop`, so it is drawn only while that desktop is
-    # shown. False when no such surface is in the scene or `desktop` is not
-    # one of 0..DESKTOP_COUNT.
+    # shown. A modal keeps its parent's desktop. False when no such
+    # surface is in the scene or `desktop` is not one of 0..DESKTOP_COUNT.
     pub fn set_desktop(self: @&Scene, id: u64, desktop: i64) -> bool
         if desktop < 0 or desktop >= DESKTOP_COUNT
             return false
@@ -389,6 +497,7 @@ impl Scene
             Some(i) =>
                 let node: *SceneNode = self.nodes.get_ptr(i)
                 node.desktop = Some(desktop)
+                self.seat_modals()
                 self.damage.damage_all()
                 true
             None => false
@@ -463,6 +572,70 @@ impl Scene
             Some(id) => id
             None => 0
 
+    fn is_system_modal(self: @Scene, id: u64) -> bool
+        match self.system_modal
+            Some(s) => s == id
+            None => false
+
+    fn first_modal_over(self: @Scene, parent: u64) -> Option<u64>
+        for i in 0..self.nodes.len()
+            match self.nodes.get(i).modal_over
+                Some(p) =>
+                    if p == parent
+                        return Some(self.nodes.get(i).id)
+                None => pass
+        None
+
+    # True when `id` is modal over `ancestor`, directly or through other
+    # modals. set_modal refuses cycles, so the walk ends.
+    fn is_over(self: @Scene, id: u64, ancestor: u64) -> bool
+        match self.parent_of(id)
+            Some(parent) => parent == ancestor or self.is_over(parent, ancestor)
+            None => false
+
+    fn parent_of(self: @Scene, id: u64) -> Option<u64>
+        match self.index_of(id)
+            Some(i) => self.nodes.get(i).modal_over
+            None => None
+
+    # The surface that takes `id`'s input: the system-modal surface while
+    # one is up, else the modal drawn last over `id`, else `id`. That modal
+    # has none of its own, because a modal is drawn after its parent.
+    fn front_of(self: @Scene, id: u64) -> u64
+        match self.system_modal
+            Some(s) => return s
+            None => pass
+        var front: u64 = id
+        for i in 0..self.nodes.len()
+            let other: u64 = self.nodes.get(i).id
+            if self.is_over(other, id)
+                front = other
+        front
+
+    # Put each modal right after its parent and the parent's earlier modals,
+    # at its root window's z and desktop, and mark which surfaces have one.
+    fn seat_modals(self: @&Scene)
+        var seated: Vec<SceneNode> = vec_new<SceneNode>()
+        for i in 0..self.nodes.len()
+            let node: SceneNode = self.nodes.get(i)
+            if node.modal_over.is_none()
+                self.seat_with_modals(@&seated, node, @node)
+        self.nodes = seated
+
+    fn seat_with_modals(self: @Scene, out: @&Vec<SceneNode>, node: SceneNode, root: @SceneNode)
+        var placed: SceneNode = node
+        placed.z = root.z
+        placed.desktop = root.desktop
+        placed.has_modal = self.first_modal_over(node.id).is_some()
+        out.push(placed)
+        for i in 0..self.nodes.len()
+            let other: SceneNode = self.nodes.get(i)
+            match other.modal_over
+                Some(parent) =>
+                    if parent == node.id
+                        self.seat_with_modals(out, other, root)
+                None => pass
+
 # Repaint the damaged regions of `scene` into `out`, then clear the damage.
 # A region is filled with BACKGROUND and each visible surface is drawn in
 # z order, clipped to it, so pixels outside the damage are never written.
@@ -497,11 +670,16 @@ fn composite_region<S: Scanout>(scene: @&Scene, out: @&S, rect: Rect)
             draw_row(line, x0, y, layer)
         out.write_row(x0, y, line)
 
-# Each visible surface that reaches `area`, bottom to top, clipped to it.
+# Each visible surface that reaches `area`, bottom to top, clipped to it,
+# with a scrim over each one a modal blocks and, under a system-modal
+# surface, one over all of `area`.
 fn collect_layers(scene: @&Scene, area: Rect)
     scene.layers.clear()
+    let scrim: u32 = scene.theme.scrim_alpha()
     for i in 0..scene.nodes.len()
         let node: @SceneNode = @scene.nodes[i]
+        if scene.is_system_modal(node.id)
+            push_scrim(scene, area, scrim)
         let placed: Placement = match scene.placement(node)
             Some(p) => p
             None => continue
@@ -510,16 +688,31 @@ fn collect_layers(scene: @&Scene, area: Rect)
         let clip: Rect = area.intersection(node_bounds(@node.surface, @placed.transform))
         if clip.is_empty()
             continue
+        let fade: u32 = fade_of(placed.alpha)
         match placed.transform.invert_2d()
             Some(inv) =>
                 scene.layers.push(Layer {
-                    surface: node.surface,
+                    paint: Paint.Surface(node.surface),
                     clip: clip,
                     inv: inv,
                     shift: placed.transform.pixel_shift(),
-                    fade: fade_of(placed.alpha),
+                    fade: fade,
                 })
             None => continue
+        if node.has_modal
+            push_scrim(scene, clip, scrim * fade / OPAQUE_ALPHA)
+
+# A black scrim at `alpha` over `clip`; nothing when it would not show.
+fn push_scrim(scene: @&Scene, clip: Rect, alpha: u32)
+    if alpha == 0 or clip.is_empty()
+        return
+    scene.layers.push(Layer {
+        paint: Paint.Scrim(alpha),
+        clip: clip,
+        inv: Mat4.identity(),
+        shift: None,
+        fade: OPAQUE_ALPHA,
+    })
 
 # A desktop's alpha as the 0..255 strength its surfaces are drawn at.
 fn fade_of(alpha: f32) -> u32
@@ -533,7 +726,17 @@ fn draw_row(line: [u32], x0: i64, y: i64, layer: @Layer)
     let from: i64 = clip.x as i64 - x0
     let n: i64 = clip.width as i64
     let dst: [u32] = line[from..from + n]
-    let surface: @SurfaceView = @layer.surface
+    match layer.paint
+        Paint.Scrim(alpha) =>
+            for i in 0..dst.len()
+                dst[i] = dimmed(dst[i], alpha)
+        Paint.Surface(surface) => draw_surface_row(dst, y, @surface, layer)
+
+# `surface`'s pixels on screen row `y` into `dst`, the part of the row
+# under `layer`'s clip.
+fn draw_surface_row(dst: [u32], y: i64, surface: @SurfaceView, layer: @Layer)
+    let clip: Rect = layer.clip
+    let n: i64 = clip.width as i64
     match layer.shift
         Some(shift) =>
             let start: i64 = (y - shift.dy) * surface.stride + (clip.x as i64 - shift.dx)
@@ -546,12 +749,11 @@ fn draw_row(line: [u32], x0: i64, y: i64, layer: @Layer)
                 copy_opaque(dst, src)
             else
                 blend_over(dst, src)
-        None => sample_row(dst, clip.x as i64, y, layer)
+        None => sample_row(dst, clip.x as i64, y, surface, layer)
 
 # A scaled or rotated layer on one screen row: each pixel centre mapped
 # back through the layer's inverse to the surface pixel under it.
-fn sample_row(dst: [u32], x: i64, y: i64, layer: @Layer)
-    let surface: @SurfaceView = @layer.surface
+fn sample_row(dst: [u32], x: i64, y: i64, surface: @SurfaceView, layer: @Layer)
     let width: f32 = surface.width as f32
     let height: f32 = surface.height as f32
     let copy: bool = surface.opaque and layer.fade >= OPAQUE_ALPHA
@@ -564,63 +766,21 @@ fn sample_row(dst: [u32], x: i64, y: i64, layer: @Layer)
                 dst[i] = if copy then rgb_of(src) else over(dst[i], faded(src, layer.fade))
             None => continue
 
-# Premultiplied RGBA8888 `src` over the 0x00RRGGBB scanline `dst`, pixel for
-# pixel: each channel becomes src + dst * (255 - alpha) / 255, rounded and
-# held at 255 for a word whose colour exceeds its alpha.
-pub fn blend_over(dst: [u32], src: [u32])
-    let n: i64 = if src.len() < dst.len() then src.len() else dst.len()
-    for i in 0..n
-        dst[i] = over(dst[i], src[i])
+# `node`'s pixel at screen (x, y) when it is shown and moved by whole
+# pixels only; None otherwise.
+fn shifted_pixel(node: @SceneNode, x: i64, y: i64) -> Option<u32>
+    if not node.visible
+        return None
+    match node.transform.pixel_shift()
+        Some(shift) => node.surface.pixel(x - shift.dx, y - shift.dy)
+        None => None
 
-# `src` at `fade` out of 255 of its strength over `dst`: a desktop
-# fading in or out during a switch.
-fn blend_faded(dst: [u32], src: [u32], fade: u32)
-    let n: i64 = if src.len() < dst.len() then src.len() else dst.len()
-    for i in 0..n
-        dst[i] = over(dst[i], faded(src[i], fade))
-
-# An opaque surface's colours onto `dst`, alpha ignored: a straight copy.
-pub fn copy_opaque(dst: [u32], src: [u32])
-    let n: i64 = if src.len() < dst.len() then src.len() else dst.len()
-    for i in 0..n
-        dst[i] = rgb_of(src[i])
-
-# One premultiplied RGBA8888 word over a 0x00RRGGBB pixel.
-fn over(under: u32, src: u32) -> u32
-    let alpha: u32 = src >> 24
-    if alpha == 0
-        return under
-    if alpha == 255
-        return rgb_of(src)
-    let keep: u32 = 255 - alpha
-    let r: u32 = min_u32((src & 0xFF) + div255(((under >> 16) & 0xFF) * keep))
-    let g: u32 = min_u32(((src >> 8) & 0xFF) + div255(((under >> 8) & 0xFF) * keep))
-    let b: u32 = min_u32(((src >> 16) & 0xFF) + div255((under & 0xFF) * keep))
-    (r << 16) | (g << 8) | b
-
-# The alpha of an opaque pixel, and of a desktop not fading.
-const OPAQUE_ALPHA: u32 = 255
-
-# Premultiplied `px` at `alpha` out of 255 of its strength: every channel
-# scales, because premultiplied colour already carries the pixel's alpha.
-fn faded(px: u32, alpha: u32) -> u32
-    if alpha >= OPAQUE_ALPHA
-        return px
-    scaled_channel(px, 0, alpha) | scaled_channel(px, 8, alpha) |
-        scaled_channel(px, 16, alpha) | scaled_channel(px, 24, alpha)
-
-# The 8-bit channel of `px` at `shift`, scaled to `alpha` out of 255 and
-# left in place.
-fn scaled_channel(px: u32, shift: u32, alpha: u32) -> u32
-    let channel: u32 = (px >> shift) & 0xFF
-    (channel * alpha / OPAQUE_ALPHA) << shift
-
-# Premultiplied RGBA8888 to the scanout's 0x00RRGGBB.
-fn rgb_of(px: u32) -> u32
-    ((px & 0xFF) << 16) | (px & 0xFF00) | ((px >> 16) & 0xFF)
-
-fn min_u32(n: u32) -> u32
-    if n > 255 then 255 else n
+# A `width` by `height` rectangle centred in `outer`; it overhangs both
+# sides evenly when it is the larger.
+pub fn centred_in(outer: Rect, width: u32, height: u32) -> Rect
+    let x: i64 = outer.x as i64 + (outer.width as i64 - width as i64) / 2
+    let y: i64 = outer.y as i64 + (outer.height as i64 - height as i64) / 2
+    Rect.new(x as i32, y as i32, width, height)
 
 # The screen rectangle a surface's transformed corners cover.
 fn node_bounds(surface: @SurfaceView, transform: @Mat4) -> Rect

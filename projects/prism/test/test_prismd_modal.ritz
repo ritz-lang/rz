@@ -1,0 +1,382 @@
+# test_prismd_modal.ritz - modal windows in the display server's scene
+#
+# A window modal over a parent dims the parent with a black scrim at the
+# theme's opacity and takes its input; every other window stays usable. A
+# system-modal surface dims the whole screen and takes all input.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import backend.scanout { RamFrame }
+import types.rect { Rect }
+import prismd.scene {
+    BACKGROUND, ModalError, ROLE_TOPLEVEL, Scene, SurfaceView, centred_in, composite,
+}
+import prismd.theme { WmTheme }
+
+# Surfaces hold premultiplied RGBA8888 with R in the low byte; the scanout
+# holds 0x00RRGGBB.
+const RED: u32 = 0xFF0000FF
+const GREEN: u32 = 0xFF00FF00
+const BLUE: u32 = 0xFFFF0000
+const RED_RGB: u32 = 0x00FF0000
+const GREEN_RGB: u32 = 0x0000FF00
+const BLUE_RGB: u32 = 0x000000FF
+
+# Full red and blue under black at 20%: 255 * 0.8 = 204.
+const RED_UNDER_20: u32 = 0x00CC0000
+const BLUE_UNDER_20: u32 = 0x000000CC
+# Full red under 20% twice: 204 * 0.8 = 163.
+const RED_UNDER_20_TWICE: u32 = 0x00A30000
+# Full red under black at 50% (alpha 128): 255 * 127 / 255 = 127.
+const RED_UNDER_50: u32 = 0x007F0000
+# The surface word of RED under 20%: the colour dims, the alpha byte stays.
+const RED_WORD_UNDER_20: u32 = 0xFF0000CC
+
+fn solid(w: i64, h: i64, px: u32) -> Vec<u32>
+    var v: Vec<u32> = vec_new<u32>()
+    for i in 0..(w * h)
+        v.push(px)
+    v
+
+fn surface_of(pixels: @Vec<u32>, w: i64, h: i64) -> SurfaceView
+    SurfaceView.new(w, h, w, span_from_vec(pixels), ROLE_TOPLEVEL, true)
+
+[[test_helper]]
+fn assert_modal_ok(result: Result<(), ModalError>)
+    match result
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "set_modal accepts the pair"
+
+[[test_helper]]
+fn assert_refused(result: Result<(), ModalError>, want: ModalError)
+    match result
+        Ok(_) =>
+            assert false, "set_modal refuses the pair"
+        Err(e) =>
+            assert e == want, "the named refusal"
+
+[[test_helper]]
+fn assert_focus(scene: @Scene, want: u64)
+    match scene.focus()
+        Some(id) =>
+            assert id == want, "the focused surface"
+        None =>
+            assert false, "a surface is focused"
+
+[[test]]
+fn test_theme_scrim_defaults_to_twenty_percent_black() -> i32
+    let theme = WmTheme.default()
+    assert theme.scrim_percent() == 20
+    assert theme.scrim_alpha() == 51, "20% of 255"
+    assert WmTheme.with_scrim_percent(50).scrim_alpha() == 128, "50% rounds up"
+    assert WmTheme.with_scrim_percent(0).scrim_alpha() == 0
+    assert WmTheme.with_scrim_percent(150).scrim_percent() == 100, "held at 100%"
+    assert WmTheme.with_scrim_percent(150).scrim_alpha() == 255
+    0
+
+[[test]]
+fn test_centred_in_puts_a_modal_in_the_middle_of_its_parent() -> i32
+    let r = centred_in(Rect.new(10, 20, 8, 6), 2, 2)
+    assert r.x == 13
+    assert r.y == 22
+    assert r.width == 2
+    assert r.height == 2
+    let wide = centred_in(Rect.new(0, 0, 4, 4), 8, 2)
+    assert wide.x == -2, "a modal wider than its parent overhangs both sides"
+    assert wide.y == 1
+    0
+
+[[test]]
+fn test_a_modal_dims_its_parent_only_at_the_theme_opacity() -> i32
+    var frame = RamFrame.new(16, 8)
+    var scene = Scene.new(16, 8)
+    let red = solid(8, 8, RED)
+    let green = solid(4, 4, GREEN)
+    let blue = solid(2, 2, BLUE)
+    let parent = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let _other = scene.add_surface(surface_of(@green, 4, 4), 12, 0, 0)
+    let modal = scene.add_surface(surface_of(@blue, 2, 2), 3, 3, 0)
+    assert_modal_ok(scene.set_modal(modal, parent))
+    composite(@&scene, @&frame)
+    assert frame.pixel(0, 0) == RED_UNDER_20, "the parent's corner is dimmed"
+    assert frame.pixel(7, 7) == RED_UNDER_20, "to the parent's far edge"
+    assert frame.pixel(3, 3) == BLUE_RGB, "the modal is above the scrim"
+    assert frame.pixel(12, 0) == GREEN_RGB, "another window is not dimmed"
+    assert frame.pixel(9, 7) == BACKGROUND, "nor is the screen outside the parent"
+    0
+
+[[test]]
+fn test_the_scrim_opacity_comes_from_the_theme() -> i32
+    var frame = RamFrame.new(8, 8)
+    var scene = Scene.new(8, 8)
+    let red = solid(8, 8, RED)
+    let blue = solid(2, 2, BLUE)
+    let parent = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let modal = scene.add_surface(surface_of(@blue, 2, 2), 3, 3, 0)
+    assert_modal_ok(scene.set_modal(modal, parent))
+    composite(@&scene, @&frame)
+    scene.set_theme(WmTheme.with_scrim_percent(50))
+    assert scene.has_damage(), "a new theme repaints"
+    composite(@&scene, @&frame)
+    assert frame.pixel(0, 0) == RED_UNDER_50, "half black"
+    scene.set_theme(WmTheme.with_scrim_percent(0))
+    composite(@&scene, @&frame)
+    assert frame.pixel(0, 0) == RED_RGB, "a 0% scrim leaves the parent as it is"
+    0
+
+[[test]]
+fn test_the_scrim_reaches_the_gpu_upload_path() -> i32
+    var scene = Scene.new(8, 8)
+    let red = solid(8, 8, RED)
+    let blue = solid(2, 2, BLUE)
+    let parent = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let modal = scene.add_surface(surface_of(@blue, 2, 2), 3, 3, 0)
+    assert_modal_ok(scene.set_modal(modal, parent))
+    var words: [64]u32
+    match scene.copy_damage(0, @words)
+        Some(n) =>
+            assert n == 64, "the whole screen is damaged"
+        None =>
+            assert false, "the first frame has damage"
+    assert words[0] == RED_WORD_UNDER_20, "the parent is dimmed in the upload"
+    assert words[3 * 8 + 3] == BLUE, "the modal is not"
+    0
+
+[[test]]
+fn test_a_parent_under_a_modal_takes_no_pointer_input() -> i32
+    var scene = Scene.new(16, 8)
+    let red = solid(8, 8, RED)
+    let green = solid(4, 4, GREEN)
+    let blue = solid(2, 2, BLUE)
+    let under = solid(16, 8, GREEN)
+    let below = scene.add_surface(surface_of(@under, 16, 8), 0, 0, -1)
+    let parent = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let other = scene.add_surface(surface_of(@green, 4, 4), 12, 0, 0)
+    let modal = scene.add_surface(surface_of(@blue, 2, 2), 3, 3, 0)
+    match scene.hit_test(0, 0)
+        Some(id) =>
+            assert id == parent, "before the modal, the parent takes the pointer"
+        None =>
+            assert false, "the parent is at (0, 0)"
+    assert_modal_ok(scene.set_modal(modal, parent))
+    assert scene.is_blocked(parent)
+    assert not scene.is_blocked(modal)
+    assert not scene.is_blocked(below)
+    assert scene.hit_test(0, 0).is_none(), "the parent swallows the pointer, not the window below"
+    match scene.hit_test(3, 3)
+        Some(id) =>
+            assert id == modal, "the modal takes the pointer"
+        None =>
+            assert false, "the modal is at (3, 3)"
+    match scene.hit_test(12, 0)
+        Some(id) =>
+            assert id == other, "another window stays usable"
+        None =>
+            assert false, "the other window is at (12, 0)"
+    0
+
+[[test]]
+fn test_focus_cannot_leave_a_modal_for_its_parent() -> i32
+    var scene = Scene.new(16, 8)
+    let red = solid(8, 8, RED)
+    let green = solid(4, 4, GREEN)
+    let blue = solid(2, 2, BLUE)
+    let parent = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let other = scene.add_surface(surface_of(@green, 4, 4), 12, 0, 0)
+    let modal = scene.add_surface(surface_of(@blue, 2, 2), 3, 3, 0)
+    scene.set_focus(parent)
+    assert_modal_ok(scene.set_modal(modal, parent))
+    assert_focus(@scene, modal)
+    assert scene.set_focus(parent), "focusing a blocked parent is not refused"
+    assert_focus(@scene, modal)
+    scene.set_focus(other)
+    assert_focus(@scene, other)
+    0
+
+[[test]]
+fn test_two_nested_modals_dim_each_parent_once_and_only_the_top_takes_input() -> i32
+    var frame = RamFrame.new(8, 8)
+    var scene = Scene.new(8, 8)
+    let red = solid(8, 8, RED)
+    let blue = solid(4, 4, BLUE)
+    let green = solid(2, 2, GREEN)
+    let parent = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let first = scene.add_surface(surface_of(@blue, 4, 4), 2, 2, 0)
+    let second = scene.add_surface(surface_of(@green, 2, 2), 3, 3, 0)
+    assert_modal_ok(scene.set_modal(first, parent))
+    assert_modal_ok(scene.set_modal(second, first))
+    composite(@&scene, @&frame)
+    assert frame.pixel(0, 0) == RED_UNDER_20, "the parent is dimmed once"
+    assert frame.pixel(2, 2) == BLUE_UNDER_20, "the first modal is dimmed by the second"
+    assert frame.pixel(3, 3) == GREEN_RGB, "the second is on top, undimmed"
+    assert scene.hit_test(2, 2).is_none(), "the first modal is blocked"
+    assert scene.set_focus(parent)
+    assert_focus(@scene, second)
+    0
+
+[[test]]
+fn test_two_modals_over_one_parent_dim_it_once_and_both_take_input() -> i32
+    var frame = RamFrame.new(8, 8)
+    var scene = Scene.new(8, 8)
+    let red = solid(8, 8, RED)
+    let blue = solid(2, 2, BLUE)
+    let green = solid(2, 2, GREEN)
+    let parent = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let left = scene.add_surface(surface_of(@blue, 2, 2), 0, 0, 0)
+    let right = scene.add_surface(surface_of(@green, 2, 2), 6, 6, 0)
+    assert_modal_ok(scene.set_modal(left, parent))
+    assert_modal_ok(scene.set_modal(right, parent))
+    composite(@&scene, @&frame)
+    assert frame.pixel(4, 4) == RED_UNDER_20, "one scrim, not two"
+    assert frame.pixel(4, 4) != RED_UNDER_20_TWICE
+    assert frame.pixel(0, 0) == BLUE_RGB
+    assert frame.pixel(6, 6) == GREEN_RGB
+    assert scene.hit_test(0, 0).is_some(), "the first modal takes the pointer"
+    assert scene.hit_test(6, 6).is_some(), "so does the second"
+    assert scene.set_focus(parent)
+    assert_focus(@scene, right)
+    0
+
+[[test]]
+fn test_a_modal_stays_above_its_parent_when_the_parent_is_raised() -> i32
+    var frame = RamFrame.new(8, 8)
+    var scene = Scene.new(8, 8)
+    let red = solid(8, 8, RED)
+    let blue = solid(2, 2, BLUE)
+    let parent = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let modal = scene.add_surface(surface_of(@blue, 2, 2), 3, 3, 0)
+    assert_modal_ok(scene.set_modal(modal, parent))
+    scene.set_z(parent, 100)
+    composite(@&scene, @&frame)
+    assert frame.pixel(3, 3) == BLUE_RGB, "the modal is still drawn over its parent"
+    assert frame.pixel(0, 0) == RED_UNDER_20
+    0
+
+[[test]]
+fn test_a_modal_moves_to_its_parents_desktop() -> i32
+    var frame = RamFrame.new(8, 8)
+    var scene = Scene.new(8, 8)
+    let red = solid(8, 8, RED)
+    let blue = solid(2, 2, BLUE)
+    let parent = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let modal = scene.add_surface(surface_of(@blue, 2, 2), 3, 3, 0)
+    scene.set_desktop(parent, 1)
+    assert_modal_ok(scene.set_modal(modal, parent))
+    composite(@&scene, @&frame)
+    assert frame.pixel(3, 3) == BACKGROUND, "desktop 2 is not shown, and the modal is on it"
+    scene.show_desktop(1)
+    composite(@&scene, @&frame)
+    assert frame.pixel(3, 3) == BLUE_RGB
+    0
+
+[[test]]
+fn test_removing_a_parent_removes_its_modals_first() -> i32
+    var scene = Scene.new(8, 8)
+    let red = solid(8, 8, RED)
+    let blue = solid(4, 4, BLUE)
+    let green = solid(2, 2, GREEN)
+    let parent = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let first = scene.add_surface(surface_of(@blue, 4, 4), 2, 2, 0)
+    let second = scene.add_surface(surface_of(@green, 2, 2), 3, 3, 0)
+    assert_modal_ok(scene.set_modal(first, parent))
+    assert_modal_ok(scene.set_modal(second, first))
+    assert scene.remove_surface(parent)
+    assert scene.node_count() == 0, "the parent and both modals are gone"
+    assert not scene.set_focus(first)
+    assert not scene.set_focus(second)
+    assert scene.focus().is_none()
+    0
+
+[[test]]
+fn test_removing_a_parent_repaints_where_its_modals_were() -> i32
+    var frame = RamFrame.new(8, 8)
+    var scene = Scene.new(8, 8)
+    let red = solid(4, 4, RED)
+    let blue = solid(2, 2, BLUE)
+    let parent = scene.add_surface(surface_of(@red, 4, 4), 0, 0, 0)
+    let modal = scene.add_surface(surface_of(@blue, 2, 2), 3, 3, 0)
+    assert_modal_ok(scene.set_modal(modal, parent))
+    composite(@&scene, @&frame)
+    assert frame.pixel(4, 4) == BLUE_RGB, "the modal overhangs its parent"
+    scene.remove_surface(parent)
+    composite(@&scene, @&frame)
+    assert frame.pixel(4, 4) == BACKGROUND, "the overhang is repainted"
+    0
+
+[[test]]
+fn test_closing_a_modal_gives_its_parent_back_input_and_focus() -> i32
+    var frame = RamFrame.new(8, 8)
+    var scene = Scene.new(8, 8)
+    let red = solid(8, 8, RED)
+    let blue = solid(2, 2, BLUE)
+    let parent = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let modal = scene.add_surface(surface_of(@blue, 2, 2), 3, 3, 0)
+    assert_modal_ok(scene.set_modal(modal, parent))
+    scene.set_focus(modal)
+    assert scene.remove_surface(modal)
+    assert not scene.is_blocked(parent)
+    assert_focus(@scene, parent)
+    composite(@&scene, @&frame)
+    assert frame.pixel(0, 0) == RED_RGB, "the scrim is gone"
+    0
+
+[[test]]
+fn test_set_modal_refuses_unknown_self_repeated_and_cyclic_pairs() -> i32
+    var scene = Scene.new(8, 8)
+    let red = solid(8, 8, RED)
+    let blue = solid(2, 2, BLUE)
+    let green = solid(2, 2, GREEN)
+    let parent = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let modal = scene.add_surface(surface_of(@blue, 2, 2), 3, 3, 0)
+    let other = scene.add_surface(surface_of(@green, 2, 2), 0, 0, 0)
+    assert_refused(scene.set_modal(99, parent), ModalError.UnknownSurface)
+    assert_refused(scene.set_modal(modal, 99), ModalError.UnknownSurface)
+    assert_refused(scene.set_modal(modal, modal), ModalError.OwnParent)
+    assert_modal_ok(scene.set_modal(modal, parent))
+    assert_refused(scene.set_modal(modal, other), ModalError.AlreadyModal)
+    assert_refused(scene.set_modal(parent, modal), ModalError.Cycle)
+    0
+
+[[test]]
+fn test_a_system_modal_dims_the_whole_screen_and_takes_all_input() -> i32
+    var frame = RamFrame.new(16, 8)
+    var scene = Scene.new(16, 8)
+    let red = solid(8, 8, RED)
+    let blue = solid(2, 2, BLUE)
+    let window = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let prompt = scene.add_surface(surface_of(@blue, 2, 2), 12, 3, 10)
+    assert scene.set_system_modal(prompt)
+    assert not scene.set_system_modal(99), "an unknown surface"
+    composite(@&scene, @&frame)
+    assert frame.pixel(0, 0) == RED_UNDER_20, "every window is dimmed"
+    assert frame.pixel(10, 0) != BACKGROUND, "so is the bare screen"
+    assert frame.pixel(12, 3) == BLUE_RGB, "the prompt is not"
+    assert scene.is_blocked(window)
+    assert scene.hit_test(0, 0).is_none(), "nothing else takes the pointer"
+    scene.set_focus(window)
+    assert_focus(@scene, prompt)
+    scene.clear_system_modal()
+    assert not scene.is_blocked(window)
+    composite(@&scene, @&frame)
+    assert frame.pixel(0, 0) == RED_RGB, "the scrim is gone"
+    assert frame.pixel(10, 0) == BACKGROUND
+    0
+
+[[test]]
+fn test_removing_the_system_modal_surface_ends_it() -> i32
+    var scene = Scene.new(8, 8)
+    let red = solid(8, 8, RED)
+    let blue = solid(2, 2, BLUE)
+    let window = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let prompt = scene.add_surface(surface_of(@blue, 2, 2), 3, 3, 10)
+    assert scene.set_system_modal(prompt)
+    assert scene.remove_surface(prompt)
+    assert not scene.is_blocked(window)
+    match scene.hit_test(0, 0)
+        Some(id) =>
+            assert id == window
+        None =>
+            assert false, "the window takes the pointer again"
+    0

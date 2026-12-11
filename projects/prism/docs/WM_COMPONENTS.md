@@ -69,9 +69,9 @@ apps.conf ─► launcher ─► prism-session ─► app process ─► prismd 
    ([`prismd/wm.ritz`](../src/prismd/wm.ritz)), which refuses any other role.
 4. **Create.** The runner sends `Connect`, `CreateSurface(app_id, title,
    Toplevel, width, height, flags)` with its preferred size, then
-   `SetSizeHint` (§4). The surface exists but isn't shown. `flags` is
-   reserved and 0 for now: it will carry the chrome opt-out (§8 D2) and the
-   modal flag (#5895).
+   `SetSizeHint` (§4). The surface exists but isn't shown. `flags` has
+   one bit so far, `SURFACE_MODAL`, sent with the `parent` surface it is
+   modal over (§9); the chrome opt-out (§8 D2) will be the next.
 5. **Map.** A surface maps at its **first `Commit`**, not at
    `CreateSurface`. By then the WM has the hint, so it places the window
    once: a fixed-size app never flashes as a tile before it floats.
@@ -321,9 +321,13 @@ Decided by Aaron on 2026-12-05.
 
 Work these decisions opened, outside T1-T3:
 
-- **Modal windows (#5895).** A window created modal over a parent: the WM
-  dims the parent with a theme-opacity scrim and blocks its input. It uses
-  the `flags` field D2 reserves.
+- **Modal windows (#5895), landed in prismd.** A surface created with
+  `SURFACE_MODAL` and a parent floats centred on the parent, which a black
+  scrim at the theme's opacity (`WmTheme`, 20% by default) dims and which
+  takes no pointer or focus until its modals close; other windows stay
+  usable. Closing the parent closes its modals first, and prismd sends
+  each a `Close`. The scene also has the system-modal scrim over the whole
+  screen that the trusted prompt (#5896) opens.
 - **Pointer (#5889, milestone M8).** A mouse from the kernel to prismd's
   cursor and hit-testing, then focus follows the mouse in prism-wm. Until
   it lands, the close button and title strip are reachable only in tests.
