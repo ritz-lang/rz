@@ -496,16 +496,19 @@ def test_dash_verdict_reads_each_command_at_the_command_column():
     COMMAND column. A second state word, a shifted command or a blank one
     fails; a screen with no table yet is no verdict."""
     ps = _prism_session()
-    head = "PID STATE   COMMAND"
-    good = [head, "  1 BLOCKED init", "  4 BLOCKED resolvd --serve", " 10 RUNNING dash", "",
-            "network"]
+    head = "PID USER   STATE   COMMAND"
+    good = [head, "  1 system BLOCKED init", "  4 system BLOCKED resolvd --serve",
+            " 10 2      RUNNING dash", "", "network"]
     cases = [
         (good, True, "3 processes"),
-        ([head, "  1 BLOCKED BLOCKED init"], False, "covers the command"),
-        ([head, "  1 BLOCKEDBLOCKED"], False, "not one state word"),
-        ([head, "  1 BLOCKED  init"], False, "no command"),
-        ([head, "  1 BLOCKED"], False, "no command"),
-        ([head, "  1 BLOCKBLOCKED init"], False, "not one state word"),
+        ([head, "  1 system BLOCKED BLOCKED init"], False, "covers the command"),
+        ([head, "  1 system BLOCKEDBLOCKED"], False, "not one state word"),
+        ([head, "  1 system BLOCKED  init"], False, "no command"),
+        ([head, "  1 system BLOCKED"], False, "no command"),
+        ([head, "  1 system BLOCKBLOCKED init"], False, "not one state word"),
+        ([head, "  1 root   BLOCKED init"], False, "not system or a job number"),
+        ([head, "  1        BLOCKED init"], False, "not system or a job number"),
+        ([head, "  1 systemxBLOCKED init"], False, "not system or a job number"),
     ]
     for lines, ok, word in cases:
         got = ps.dash_table_verdict(lines)
@@ -516,13 +519,13 @@ def test_dash_verdict_reads_each_command_at_the_command_column():
 
 # dash's heading with all four measured columns: each is
 # right-aligned in its width (CPU 4, MEM GB 6, I/O 9, NET 9) and one space.
-DASH_HEAD4 = "PID STATE    CPU MEM GB  I/O GB/s  NET GB/s COMMAND"
+DASH_HEAD4 = "PID USER   STATE    CPU MEM GB  I/O GB/s  NET GB/s COMMAND"
 
 
-def _dash_row(pid: str, state: str, cells: list[str], command: str) -> str:
+def _dash_row(pid: str, state: str, cells: list[str], command: str, user: str = "system") -> str:
     widths = (4, 6, 9, 9)
     shown = "".join(c.rjust(w) + " " for c, w in zip(cells, widths))
-    return f"{pid:>3} {state:<7} {shown}{command}"
+    return f"{pid:>3} {user:<6} {state:<7} {shown}{command}"
 
 
 @pytest.mark.unit
@@ -539,7 +542,7 @@ def test_dash_verdict_reads_the_measured_columns():
     assert got is not None and got[0], got
     later = [DASH_HEAD4,
              _dash_row("1", "BLOCKED", ["0%", "0.01", "0.00/0.00", "-"], "init"),
-             _dash_row("7", "RUNNING", ["25%", "12.3", "1.50/-", "0.02/0.01"], "/test/spin"),
+             _dash_row("7", "RUNNING", ["25%", "12.3", "1.50/-", "0.02/0.01"], "/test/spin", "3"),
              _dash_row("12", "RUNNING", ["100%", "123", "-/0.00", "9999/9999"], "dash --x")]
     got = ps.dash_table_verdict(later)
     assert got is not None and got[0] and "3 processes" in got[1], got
@@ -548,7 +551,7 @@ def test_dash_verdict_reads_the_measured_columns():
     for n in (1, 2, 3):
         widths = (4, 6, 9, 9)[:n]
         names = ("CPU", "MEM GB", "I/O GB/s", "NET GB/s")[:n]
-        head = "PID STATE   " + "".join(h.rjust(w) + " " for h, w in zip(names, widths)) + "COMMAND"
+        head = "PID USER   STATE   " + "".join(h.rjust(w) + " " for h, w in zip(names, widths)) + "COMMAND"
         cells = ["3%", "0.12", "0.00/0.00"][:n]
         got = ps.dash_table_verdict([head, _dash_row("1", "BLOCKED", cells, "init")])
         assert got is not None and got[0], (n, head, got)
@@ -608,8 +611,8 @@ def test_dash_usage_row_finds_measured_use_by_command():
     table[3] = _dash_row("9", "BLOCKED", ["0%", "<.01", "-", "<.01/0.00"], "rperf -c 10.0.2.2")
     assert ps.dash_usage_row(table, "rperf", "NET GB/s") == table[3]
     # A table without the column (too narrow) never shows the use.
-    head = "PID STATE    CPU COMMAND"
-    narrow = [head, "  7 RUNNING  25% /test/spin"]
+    head = "PID USER   STATE    CPU COMMAND"
+    narrow = [head, "  7 3      RUNNING  25% /test/spin"]
     assert ps.dash_usage_row(narrow, "spin", "CPU") == narrow[1]
     assert ps.dash_usage_row(narrow, "spin", "NET GB/s") is None
     # A malformed table shows nothing.

@@ -1,4 +1,5 @@
 # counters: busyness and deltas from two reads of monotonic counters.
+import ritzlib.int_ops { checked_add }
 import ritzlib.string { String, string_from }
 
 # Bytes in one page. `/proc/<pid>/stat` and `/sys/mem` count memory in pages.
@@ -30,13 +31,13 @@ impl CpuTimes
     pub fn zero() -> CpuTimes
         CpuTimes { user: 0, nice: 0, system: 0, idle: 0, iowait: 0, irq: 0, softirq: 0, steal: 0 }
 
-    # Jiffies the CPU was not idle.
-    pub fn busy(self: @CpuTimes) -> i64
-        self.user + self.nice + self.system + self.irq + self.softirq + self.steal
-
-    # Jiffies of every counter this type stores.
-    pub fn total(self: @CpuTimes) -> i64
-        self.busy() + self.idle + self.iowait
+    # A CPU that counts only busy and idle time, as Harland's
+    # /sys/cpu/<n>/busy_ns and idle_ns do.
+    pub fn busy_idle(busy: i64, idle: i64) -> CpuTimes
+        var times = CpuTimes.zero()
+        times.user = busy
+        times.idle = idle
+        times
 
     # Each counter of both reads summed: the aggregate of two CPUs.
     pub fn plus(self: @CpuTimes, other: @CpuTimes) -> CpuTimes
@@ -51,18 +52,40 @@ impl CpuTimes
             steal: self.steal + other.steal,
         }
 
-    # Jiffies of CPU time from `prev` to this read. 0 when a counter reset.
+    # Jiffies of CPU time from `prev` to this read. 0 when a counter reset;
+    # I64_MAX for an interval past it.
     pub fn total_since(self: @CpuTimes, prev: @CpuTimes) -> i64
         if self.went_back_from(prev)
             return 0
-        self.total() - prev.total()
+        sum_or_max(self.busy_since(prev), self.idle_since(prev))
 
     # Busyness from `prev` to this read, in thousandths: all idle is 0, all
-    # user time is 1000, half and half is 500. 0 when a counter reset.
+    # user time is 1000, half and half is 500. 0 when a counter reset. An
+    # interval too long for an i64 is measured in halves, so a counter near
+    # the top of i64 cannot stop the monitor.
     pub fn busy_milli_since(self: @CpuTimes, prev: @CpuTimes) -> i64
         if self.went_back_from(prev)
             return 0
-        thousandths(self.busy() - prev.busy(), self.total() - prev.total())
+        let busy = self.busy_since(prev)
+        let idle = self.idle_since(prev)
+        match checked_add(busy, idle)
+            Some(total) => thousandths(busy, total)
+            None =>
+                let half_busy = busy / 2
+                thousandths(half_busy, half_busy + idle / 2)
+
+    # Busy jiffies since `prev`, whose counters are none of them ahead;
+    # I64_MAX past it.
+    fn busy_since(self: @CpuTimes, prev: @CpuTimes) -> i64
+        var sum = sum_or_max(self.user - prev.user, self.nice - prev.nice)
+        sum = sum_or_max(sum, self.system - prev.system)
+        sum = sum_or_max(sum, self.irq - prev.irq)
+        sum = sum_or_max(sum, self.softirq - prev.softirq)
+        sum_or_max(sum, self.steal - prev.steal)
+
+    # Idle jiffies from `prev`, iowait included; I64_MAX past it.
+    fn idle_since(self: @CpuTimes, prev: @CpuTimes) -> i64
+        sum_or_max(self.idle - prev.idle, self.iowait - prev.iowait)
 
     fn went_back_from(self: @CpuTimes, prev: @CpuTimes) -> bool
         self.user < prev.user or self.nice < prev.nice or self.system < prev.system or
@@ -156,6 +179,10 @@ pub fn per_second(count: i64, ms: i64) -> i64
         return I64_MAX
     let r = count % ms
     q * MILLI + (r * MILLI) / ms
+
+# `a + b`, or I64_MAX when the sum would pass it.
+fn sum_or_max(a: i64, b: i64) -> i64
+    checked_add(a, b).unwrap_or(I64_MAX)
 
 # How far a monotonic counter moved. A step backwards is a reset, reported as 0.
 pub fn counter_delta(prev: i64, next: i64) -> i64

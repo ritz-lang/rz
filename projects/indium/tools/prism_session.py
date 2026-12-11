@@ -267,17 +267,20 @@ DASH = "d a s h ret"
 DASH_QUIT = "q"
 DASH_HOLD_S = 2.0
 # The table's heading, and the state words /sys/proc/<pid>/state holds
-# (harland kernel/src/fs/sys.ritz state_name). Between STATE and COMMAND sit
+# (harland kernel/src/fs/sys.ritz state_name). USER, between PID and STATE,
+# is `system` for the root job and the job's number for any other (dash
+# lib/console.ritz job_user). Between STATE and COMMAND sit
 # the measured columns (dash lib/proc_usage.ritz UsageColumn),
 # each right-aligned in its width and one space; a narrow table drops them
 # from the last, so the heading holds a prefix of the four.
 DASH_HEADING = re.compile(
-    r"^ *PID STATE +"
+    r"^ *PID USER +STATE +"
     r"(?:(?P<cpu>CPU) +(?:(?P<mem>MEM GB) +(?:(?P<io>I/O GB/s) +"
     r"(?:(?P<net>NET GB/s) +)?)?)?)?"
     r"COMMAND"
 )
 DASH_STATES = ("RUNNING", "BLOCKED", "ZOMBIE", "NEW", "FREE")
+DASH_USER = re.compile(r"system|\d+")
 # Each measured column: its heading group, its heading, its width, and the
 # forms of its cells (`-` is no reading yet).
 # A GB amount: a number, or `<.01` for a non-zero amount under a hundredth.
@@ -1403,19 +1406,24 @@ def dash_table(lines: list[str]) -> tuple[str, list[str]] | None:
 
 
 def dash_cells(heading: str, row: str) -> tuple[dict[str, str] | None, str]:
-    """One row's measured cells by heading, or (None, why) when the STATE
-    cell is not one state word, a measured cell is not right-aligned under
+    """One row's measured cells by heading, or (None, why) when the USER
+    cell is not `system` or a job number, the STATE cell is not one state
+    word, a measured cell is not right-aligned under
     its heading in its column's form, or COMMAND does not start, readable,
     at the heading's COMMAND column. The why is "" for a good row."""
     m = DASH_HEADING.match(heading)
+    user_col = heading.index("USER")
     state_col = heading.index("STATE")
+    user = row[user_col:state_col]
+    if not DASH_USER.fullmatch(user.rstrip()) or row[user_col - 1:user_col] != " ":
+        return None, f"USER is {user!r}, not system or a job number: {row!r}"
     command_col = m.end() - len("COMMAND")
     shown = [c for c in DASH_COLUMNS if m.group(c[0]) is not None]
     state_end = m.end(shown[0][0]) - shown[0][2] if shown else command_col
     state = row[state_col:state_end].rstrip()
     if state not in DASH_STATES:
         return None, f"STATE is {state!r}, not one state word: {row!r}"
-    cells: dict[str, str] = {}
+    cells: dict[str, str] = {"USER": user.strip()}
     for group, name, width, form, says in shown:
         end = m.end(group)
         cell = row[end - width:end]

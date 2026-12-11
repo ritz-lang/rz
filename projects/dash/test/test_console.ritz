@@ -18,7 +18,7 @@ import test.support.frames
 
 # A process's /sys/proc file texts.
 fn files(pid: StrView, name: StrView, state: StrView, cmdline: Option<StrView>) -> ProcFiles
-    ProcFiles { pid: pid, name: name, state: state, cmdline: cmdline }
+    ProcFiles { pid: pid, name: name, state: state, job: "1\n", cmdline: cmdline }
 
 # The serial console's screen.
 const SERIAL: Size = Size { cols: 80, rows: 24 }
@@ -106,21 +106,19 @@ fn test_set_memory_is_total_pages_minus_free_bytes() -> i32
             assert full == width / 2, "half the bytes fills half the bar"
     0
 
-# Two samples per CPU: idle, half, and full draw that much of the bar. A
-# CPU that has not started is text, even when its counters say it was busy.
+# Idle, half and full CPUs draw that much of the bar. Only a `started`
+# file reading 0 makes a CPU text, even when its counters say it was busy;
+# one that cannot be read is drawn.
 [[test]]
 fn test_cpu_bar_is_the_interval() -> i32
-    assert ns_busyness(0, 0, 0, 100) == 0, "an idle interval"
-    assert ns_busyness(0, 0, 100, 0) == 1000, "a fully busy interval"
-    assert ns_busyness(0, 0, 50, 50) == 500, "half busy"
-    assert ns_busyness(10, 10, 5, 100) == 0, "a counter that went backwards"
-    assert ns_busyness(5, 5, 5, 5) == 0, "an empty interval"
-    assert ns_busyness(0, 0, 9223372036854775807, 9223372036854775807) == 500, "a sum past i64"
+    assert cpu_started("1\n"), "started"
+    assert not cpu_started("0\n"), "not started"
+    assert cpu_started(""), "an unreadable file is not a stopped CPU"
     var view = ConsoleView.new()
-    view.add_cpu(0, "1\n", ns_busyness(0, 0, 0, 100))
-    view.add_cpu(1, "1\n", ns_busyness(0, 0, 50, 50))
-    view.add_cpu(2, "1\n", ns_busyness(10, 10, 90, 10))
-    view.add_cpu(3, "0\n", ns_busyness(0, 0, 100, 0))
+    view.add_cpu(0, "1\n", 0)
+    view.add_cpu(1, "\n", 500)
+    view.add_cpu(2, "1\n", 1000)
+    view.add_cpu(3, "0\n", 1000)
     assert view.cpus[0].milli == 0, "idle stored"
     assert view.cpus[1].milli == 500, "half stored"
     assert view.cpus[2].milli == 1000, "full stored"
@@ -188,7 +186,7 @@ fn test_procs_show_each_pid_state_and_command() -> i32
     0
 
 # The PID column is as wide as the widest live pid, never under three
-# digits, and one space; STATE follows it and COMMAND follows STATE.
+# digits, and one space; USER follows it, then STATE, then COMMAND.
 [[test]]
 fn test_pid_column_fits_the_widest_pid() -> i32
     var widths: [5]i64 = [3, 3, 3, 4, 5]
@@ -201,8 +199,10 @@ fn test_pid_column_fits_the_widest_pid() -> i32
         view.add_proc(files(text.as_view(), "sh\n", "RUNNING\n", None), ProcUsage.unknown())
         let cols = proc_table_columns(@view, SERIAL.cols)
         let want = widths[digits - 1] + 1
-        assert cols.state_col == want, "STATE after the pid and a space"
-        assert cols.usage_col == want + STATE_WIDTH + 1, "measured columns after STATE and a space"
+        assert cols.user_col == want, "USER after the pid and a space"
+        assert cols.state_col == want + USER_WIDTH + 1, "STATE after USER and a space"
+        let usage_col = want + USER_WIDTH + 1 + STATE_WIDTH + 1
+        assert cols.usage_col == usage_col, "measured columns after STATE and a space"
         let frame = render_console(@view, SERIAL)
         match command_row_at(@frame, cols.command_col, "sh")
             None =>
@@ -212,6 +212,38 @@ fn test_pid_column_fits_the_widest_pid() -> i32
                 assert frame.cell(row, want - 2).cp == last_digit, "right-aligned"
                 assert frame.cell(row, want - 1).cp == SPACE, "a space after the pid"
         pid = pid * 10 + 1
+    0
+
+# USER is `system` for the root job and the job's number for any other; a
+# job file that is not a number shows `-`. A long user widens the column.
+[[test]]
+fn test_user_is_the_job() -> i32
+    assert job_user("1\n").as_view().eq(SYSTEM_USER), "the root job"
+    assert job_user("12\n").as_view().eq("12"), "another job is its number"
+    assert job_user("").as_view().eq("-"), "no job file"
+    assert job_user("x\n").as_view().eq("-"), "not a number"
+    assert job_user("-3\n").as_view().eq("-"), "not a job id"
+    var view = ConsoleView.new()
+    view.add_proc(files("1\n", "init\n", "RUNNING\n", None), ProcUsage.unknown())
+    let shell = ProcFiles {
+        pid: "7\n", name: "sh\n", state: "RUNNING\n", job: "1234567\n", cmdline: None
+    }
+    view.add_proc(shell, ProcUsage.unknown())
+    let cols = proc_table_columns(@view, SERIAL.cols)
+    assert cols.state_col == cols.user_col + 8, "USER fits the widest user and a space"
+    let frame = render_console(@view, SERIAL)
+    match command_row_at(@frame, cols.command_col, "init")
+        None =>
+            assert false, "init's row"
+        Some(row) =>
+            assert row_has(@frame, row, "system"), "init runs as system"
+    match command_row_at(@frame, cols.command_col, "sh")
+        None =>
+            assert false, "the shell's row"
+        Some(row) =>
+            assert frame.cell(row, cols.user_col).cp == '1' as u32, "the job under USER"
+            assert row_has(@frame, row, "1234567"), "the job number"
+    assert seen(@frame, "USER"), "the heading"
     0
 
 # COMMAND is the cmdline with its NULs as spaces when there is one, else the
@@ -525,7 +557,7 @@ fn command_clear_of(frame: @Frame, view: @ConsoleView, command: StrView, token: 
 fn desk() -> ConsoleView
     var view = ConsoleView.new()
     view.set_memory("5242880\n", "2560\n")
-    view.add_cpu(0, "1\n", ns_busyness(0, 0, 50, 50))
+    view.add_cpu(0, "1\n", 500)
     view.add_cpu(1, "0\n", 0)
     view.add_proc(files("1\n", "init\n", "BLOCKED\n", None), ProcUsage.unknown())
     view.add_proc(files("2\n", "netd\n", "BLOCKED\n", None), ProcUsage.unknown())
@@ -639,7 +671,7 @@ fn clip_end(frame: @Frame, row: i64, stop: i64) -> i64
 fn test_screen_reflows_when_the_size_changes() -> i32
     var view = ConsoleView.new()
     view.set_memory("5242880\n", "2560\n")
-    view.add_cpu(0, "1\n", ns_busyness(0, 0, 50, 50))
+    view.add_cpu(0, "1\n", 500)
     view.add_cpu(1, "0\n", 0)
     view.add_proc(files("1\n", "init\n", "BLOCKED\n", None), ProcUsage.unknown())
     var line = string_from("cc")
@@ -786,16 +818,17 @@ fn test_narrow_table_drops_measured_columns_from_the_last() -> i32
         last_shown = cols.usage_shown
         stop -= 1
     assert proc_columns(@view.procs, 79).usage_shown == 4, "80 columns: all"
-    assert proc_columns(@view.procs, 50).usage_shown == 3, "a 100-column screen's half: no NET"
-    assert proc_columns(@view.procs, 40).usage_shown == 2, "CPU and MEM"
-    assert proc_columns(@view.procs, 30).usage_shown == 1, "CPU only"
-    assert proc_columns(@view.procs, 20).usage_shown == 0, "none"
+    assert proc_columns(@view.procs, 57).usage_shown == 3, "no NET"
+    assert proc_columns(@view.procs, 47).usage_shown == 2, "CPU and MEM"
+    assert proc_columns(@view.procs, 37).usage_shown == 1, "CPU only"
+    assert proc_columns(@view.procs, 27).usage_shown == 0, "none"
     let wide = render_console(@view, Size { cols: 100, rows: 24 })
     assert not seen(@wide, "NET GB/s"), "NET dropped beside the network block"
-    assert seen(@wide, "I/O GB/s"), "I/O kept"
+    assert not seen(@wide, "I/O GB/s"), "I/O dropped beside the network block"
+    assert seen(@wide, "MEM GB"), "MEM kept beside the network block"
     assert last_column_blank(@wide), "the row ends inside the screen"
-    let narrow = render_console(@view, Size { cols: 40, rows: 24 })
-    assert seen(@narrow, "MEM GB"), "MEM at 40"
-    assert not seen(@narrow, "I/O"), "no I/O at 40"
-    assert last_column_blank(@narrow), "40 columns end inside the row"
+    let narrow = render_console(@view, Size { cols: 50, rows: 24 })
+    assert seen(@narrow, "MEM GB"), "MEM at 50"
+    assert not seen(@narrow, "I/O"), "no I/O at 50"
+    assert last_column_blank(@narrow), "50 columns end inside the row"
     0
