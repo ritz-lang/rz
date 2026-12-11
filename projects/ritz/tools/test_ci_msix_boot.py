@@ -180,7 +180,7 @@ def run(cmd):
             "time_wait 0", "bytes_in 0", "bytes_out 0",
         ], 0
     if argv == ["ls", "-1", "/sys/net"]:
-        return ["arp", "eth0", "sockets", "tcp"], 0
+        return ["arp", "eth0", "procs", "sockets", "tcp"], 0
     if argv == ["ls", "-1", "/sys"]:
         # The parent lists netd's prefix (AGAST #5439): every child that
         # opens, net included.

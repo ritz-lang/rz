@@ -297,6 +297,8 @@ DASH_BUSY = "/test/spin &"
 DASH_BUSY_COMMAND = "spin"
 DASH_BUSY_STARTED = "spin: running"
 DASH_USAGE_WAIT_S = 30.0
+# dash's first table, a settled frame of it, within this of typing `dash`.
+DASH_DRAW_WAIT_S = 30.0
 # The NET check (`--dash-net HOST_RPERF`, which test_prism_boot.sh passes
 # unless PRISM_DASH_NET=0): the guest's rperf sends to a host rperf server
 # for long enough to outlast the stage, and its row must show a non-zero NET
@@ -1478,6 +1480,20 @@ def dash_use_shown(column: str, cell: str) -> bool:
                for side in cell.split("/"))
 
 
+def busy_started(lines: list[str]) -> bool:
+    """Whether /test/spin has said it runs. Its line races the shell's next
+    prompt, so it may follow `rzsh> ` on the prompt's line."""
+    return any(DASH_BUSY_STARTED in line for line in lines)
+
+
+def job_prompt_back(lines: list[str], typed: str) -> bool:
+    """Whether the shell is back at an empty prompt after the last line that
+    shows `typed`: the background job it started is running and the next
+    line typed is read by the shell, not raced with the job's start."""
+    at = max((i for i, line in enumerate(lines) if typed in line), default=None)
+    return at is not None and any(line.rstrip() == "rzsh>" for line in lines[at + 1:])
+
+
 def dash_usage_row(lines: list[str], command: str, column: str) -> str | None:
     """The first row of dash's table whose command is `command` (its first
     word's last path part) and whose `column` cell shows use, or None while
@@ -2084,6 +2100,8 @@ def watch(args: argparse.Namespace) -> int:
     dash_cpu_row: str | None = None
     dash_net_row: str | None = None
     rperf_server: subprocess.Popen | None = None
+    sender = ""
+    dash_typed_at = 0.0
     renderer = None
     if args.panda is not None:
         renderer = FakeRenderer(args.panda)
@@ -2741,7 +2759,7 @@ def watch(args: argparse.Namespace) -> int:
             if phase == "dash-busy":
                 # The busy process has started before dash does; with
                 # --dash-net, rperf sends to the host through dash's life.
-                if any(line.startswith(DASH_BUSY_STARTED) for line in lines):
+                if busy_started(lines):
                     save(shots, "dash-busy", shot, text)
                     print(f"DASH BUSY {DASH_BUSY}")
                     if args.dash_net is not None:
@@ -2753,10 +2771,21 @@ def watch(args: argparse.Namespace) -> int:
                         sender = f"rperf -c 10.0.2.2 -p {port} -t {DASH_NET_SECONDS} &"
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(sender)))
                         print(f"DASH SENDING {sender}")
-                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(DASH))
-                    phase_at = 0.0
-                    phase = "dash-table"
+                        phase = "dash-sending"
+                    else:
+                        phase = "dash-start"
                 time.sleep(0.1)
+                continue
+            if phase == "dash-sending":
+                if job_prompt_back(lines, sender):
+                    phase = "dash-start"
+                time.sleep(0.1)
+                continue
+            if phase == "dash-start":
+                fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(DASH))
+                dash_typed_at = time.monotonic()
+                phase_at = 0.0
+                phase = "dash-table"
                 continue
             if phase == "dash-table":
                 # Each refresh clears the screen and draws it again, so only
@@ -2765,6 +2794,12 @@ def watch(args: argparse.Namespace) -> int:
                 # busy process must show CPU (and, with --dash-net, rperf
                 # NET): dash's first frame has no rates.
                 verdict = dash_table_verdict(lines) if settled else None
+                if phase_at == 0.0 and time.monotonic() - dash_typed_at >= DASH_DRAW_WAIT_S:
+                    save(shots, "dash-table", shot, text)
+                    shown = [line for line in lines if line.strip()][-6:]
+                    why = (f"dash drew no process table within {DASH_DRAW_WAIT_S:.0f} s "
+                           f"of `dash`; the screen ends {shown}")
+                    break
                 if verdict is not None:
                     ok, what = verdict
                     if not ok:

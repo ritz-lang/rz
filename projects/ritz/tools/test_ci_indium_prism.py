@@ -617,6 +617,23 @@ def test_dash_usage_row_finds_measured_use_by_command():
 
 
 @pytest.mark.unit
+def test_dash_background_jobs_are_read_wherever_the_shell_put_them():
+    """A background job's output races the shell's next prompt: under load
+    spin's first line lands after `rzsh> `, and it has still started. dash
+    is typed only once the prompt is back after the rperf job's line, so
+    no key of it is typed while the shell is still starting the job."""
+    ps = _prism_session()
+    assert ps.busy_started(["rzsh> /test/spin &", "[1] 7", "spin: running, Ctrl-C stops me"])
+    assert ps.busy_started(["rzsh> /test/spin &", "[1] 7", "rzsh> spin: running, Ctrl-C stops me"])
+    assert not ps.busy_started(["rzsh> /test/spin &", "[1] 7", "rzsh>"])
+    sender = "rperf -c 10.0.2.2 -p 4000 -t 120 &"
+    assert not ps.job_prompt_back(["rzsh> spin: running", f"rzsh> {sender}"], sender)
+    assert not ps.job_prompt_back(["rzsh> spin: running", "rzsh>"], sender)
+    assert ps.job_prompt_back([f"rzsh> {sender}", "[2] 8", "rzsh>"], sender)
+    assert ps.job_prompt_back(["rzsh> spin: running", f"rzsh> {sender}", "[2] 8", "rzsh>", ""], sender)
+
+
+@pytest.mark.unit
 def test_init_prism_starts_the_session_and_runs_no_tool():
     """init starts the session and nothing else: no boot-time run of a
     shipped tool, whose output would land on COM1 or delay the first frame."""
