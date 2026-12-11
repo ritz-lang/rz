@@ -9,17 +9,15 @@ import lib.layout {
     LXK_LIMIT, MAIL_GPA, MAIL_LEN, PAGE, PT_GPA, PT_PAGES, SAVE_GPA, SAVE_NR, U64_MAX,
     SAVE_R10, SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX, SAVE_RDX, SAVE_RDI,
     SAVE_RSI, SAVE_RSP, SFMASK, STACK_HI, STACK_LO, EXEC_STACK_LO, STAR, STUB_GPA, STUB_LEN,
-    USER_CS, USER_HI, USER_LO, USER_RFLAGS, USER_SS, VCPU_STUB_GPA, WINDOW_BYTES, WINDOW_GPA,
+    USER_CS, USER_HI, USER_LO, USER_RFLAGS, USER_SS, VCPU_STUB_GPA, WINDOW_GPA,
     ANON_LO, ARG_BYTES, ARG_GPA, EXIT_BYTES, EXIT_GPA,
-    PT_ARENA, PT_ARENA_PAGES, COW_GPA, COW_PAGES, IDT_GPA, IDT_BYTES,
+    IDT_GPA, IDT_BYTES,
     TSS_GPA, TSS_BYTES, IDTR_GPA, TSS_SEL, USER_SAVE, PF_ERR_GPA, PF_CR2_GPA, PF_RIP_GPA,
-    EXTRA_GPA, EXTRA_BYTES,
 }
-import lib.cow { ref_index, REF_PAGES }
 import lib.load { plan_image, plan_with, load_bias, copy_bytes, Segment }
 import lib.pt { tables_new, tables_at, or_user, Tables }
 import lib.stack { write_linux_stack }
-import lib.stub { write_gdt, write_gdtr, write_stub, mail_write, mail_read }
+import lib.stub { write_gdt, write_gdtr, write_stub, mail_write, mail_read, Mail }
 
 fn put_u16(buf: [u8], at: i64, v: i64)
     buf[at] = (v & 0xFF) as u8
@@ -163,17 +161,6 @@ fn test_layout_matches_the_machine_code() -> i32
     assert STACK_HI - EXEC_STACK_LO == (0x10000 as u64), "exec copies the top 64 KiB"
     assert EXEC_STACK_LO > STACK_LO, "the exec stack sits inside the initial one"
     assert STACK_HI == (0x4000000 as u64), "stack top"
-    assert COW_GPA == STACK_HI, "private copies start at the stack top"
-    assert COW_GPA < WINDOW_GPA + WINDOW_BYTES, "the copy pool starts inside the window"
-    assert STACK_HI <= WINDOW_GPA + WINDOW_BYTES, "the stack is inside the window"
-    assert WINDOW_BYTES / PAGE == (16384 as u64), "the window is the map cap"
-    assert EXTRA_GPA == WINDOW_GPA + WINDOW_BYTES, "the second window follows the first"
-    assert EXTRA_BYTES / PAGE <= (16384 as u64), "the second window is within the map cap"
-    assert COW_PAGES >= 8192, "the copy pool holds 32 MiB of private pages"
-    assert COW_GPA + (COW_PAGES as u64) * PAGE == PT_ARENA, "the table arena follows the copy pool"
-    assert PT_ARENA_PAGES >= 512, "the table arena holds 512 tables"
-    assert PT_ARENA + (PT_ARENA_PAGES as u64) * PAGE == EXTRA_GPA + EXTRA_BYTES, "the arena ends the second window"
-    assert ref_index(COW_GPA + ((COW_PAGES - 1) as u64) * PAGE) == REF_PAGES - 1, "every copy has a count"
     assert WINDOW_GPA == STUB_GPA, "the stub is the window base"
     0
 
@@ -224,8 +211,9 @@ fn test_stub_enters_long_mode_at_the_patched_entry() -> i32
             assert false, "the gdtr fits"
     assert gdtr[0] == 71 and gdtr[1] == 0, "limit"
     assert u32_at(@gdtr, 2) == GDT_GPA, "base"
-    var slot: [24]u8 = [0; 24]
-    match mail_write(@slot, ELF_FILE_GPA, 13384, 6)
+    var slot: [32]u8 = [0; 32]
+    let sent = Mail { elf_gpa: ELF_FILE_GPA, elf_len: 13384, pt_next: 6, guest_bytes: 0x40000000 }
+    match mail_write(@slot, @sent)
         Ok(_) => pass
         Err(_) =>
             assert false, "the mail fits"
@@ -234,8 +222,12 @@ fn test_stub_enters_long_mode_at_the_patched_entry() -> i32
             assert m.elf_gpa == ELF_FILE_GPA, "elf"
             assert m.elf_len == (13384 as u64), "length"
             assert m.pt_next == (6 as u64), "next table"
+            assert m.guest_bytes == (0x40000000 as u64), "guest memory"
         Err(_) =>
             assert false, "the mail reads back"
+    var old_slot: [24]u8 = [0; 24]
+    assert mail_write(@old_slot, @sent).is_err(), "the guest size does not fit"
+    assert mail_read(@old_slot).is_err(), "a short slot has no guest size"
     0
 
 [[test]]
@@ -643,4 +635,34 @@ fn test_load_bias_places_a_pie_at_the_floor() -> i32
         None => pass
         Some(_) =>
             assert false, "a short file has no bias"
+    0
+
+[[test]]
+fn test_large_span_maps_the_pool_in_two_mebibyte_pages() -> i32
+    var mem: [24576]u8 = [0; 24576]
+    let raw_addr: u64 = @mem[0] as u64
+    let virt: u64 = (raw_addr + PAGE - 1) & (U64_MAX - (PAGE - 1))
+    var tables: Tables = tables_new(virt, virt, 5)
+    match tables.map_large_span(0x4000000, 0x40000000 - 0x4000000)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the pool maps"
+    assert tables.pages_used() == 3, "pml4, pdpt and one pd: no leaf tables"
+    assert tables.leaf(0x4000000) == ((0x4000000 as u64) | (0x63 as u64)), "the first page, as a 4 KiB leaf"
+    assert tables.leaf(0x3FFFF000) == ((0x3FFFF000 as u64) | (0x63 as u64)), "the last page"
+    assert tables.leaf(0x40000000) == 0, "past the span"
+    match tables.translate(0x4123456)
+        Some(gpa) =>
+            assert gpa == (0x4123456 as u64), "identity inside a large page"
+        None =>
+            assert false, "a pool byte translates"
+    assert tables.translate_user(0x4000000, 1).is_none(), "ring 3 cannot read the pool"
+    match tables.map_large_span(0x4100000, 0x200000)
+        Ok(_) =>
+            assert false, "a start off a large page"
+        Err(_) => pass
+    match tables.map_large_span(0x4000000, 0x100000)
+        Ok(_) =>
+            assert false, "a length off a large page"
+        Err(_) => pass
     0

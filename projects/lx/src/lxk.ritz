@@ -16,10 +16,11 @@ import ritzlib.span { Span, span_from_ptr }
 import ritzlib.strview { StrView, strview_from_bytes }
 
 import lib.args { read_arg, read_arg_count, read_cwd, read_env, read_env_count, read_launch_path, read_root, ENV_CAP }
-import lib.fd { ClosePlan, DupResult, FdFail, FdKind, FdTable, HostRefs, access_of_flags }
+import lib.fd { ClosePlan, DupResult, FdFail, FdKind, FdTable, HostRefs, access_of_flags, FD_CAP }
 import lib.layout {
     ANON_LO, ARCH_GET_FS, ARCH_SET_FS, ARG_BYTES, ARG_GPA, AT_EMPTY_PATH,
-    AT_FDCWD, AT_SYMLINK_NOFOLLOW, COW_GPA, E2BIG, ERANGE, LINUX_CHDIR, LINUX_FCHDIR, COW_PAGES, EAGAIN, EBADF, ECHILD, EFAULT, EPERM,
+    AT_FDCWD, AT_SYMLINK_NOFOLLOW, E2BIG, ERANGE, LINUX_CHDIR, LINUX_FCHDIR, EAGAIN, EBADF, ECHILD,
+    EFAULT, EPERM,
     EPIPE, EINVAL, EISDIR, ELF_FILE_GPA, ELF_FILE_MAX, EACCES, EMFILE, ENFILE, ENAMETOOLONG,
     ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTDIR, ENOTTY, ESPIPE, ESRCH, EXIT_GPA, EXIT_MAGIC,
     F_DUPFD, F_DUPFD_CLOEXEC, FIOCLEX, FIONCLEX, F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA,
@@ -40,7 +41,7 @@ import lib.layout {
     MSR_STAR, NATIVE_CLOSE, NATIVE_CLOCK, NATIVE_EXIT, NATIVE_FSTAT,
     NATIVE_GETDENTS, NATIVE_GETRANDOM,
     NATIVE_LINK, NATIVE_LSEEK, NATIVE_LSTAT, NATIVE_READLINK, NATIVE_SYMLINK, NATIVE_MKDIR, NATIVE_OPEN, NATIVE_POLL, NATIVE_READ, NATIVE_RENAME, NATIVE_RMDIR, NATIVE_STAT, NATIVE_STATFS, NATIVE_UNLINK, NATIVE_UTIMENSAT, NATIVE_WRITE, O_CLOEXEC, STATFS_BYTES,
-    PAGE, PROT_WRITE, CPU_GPA, GDT_GPA, PARK_GPA, PF_CR2_GPA, PF_ERR_GPA, PF_RIP_GPA, PT_ARENA, PT_ARENA_PAGES, PT_GPA,
+    PAGE, PROT_WRITE, CPU_GPA, GDT_GPA, PARK_GPA, PF_CR2_GPA, PF_ERR_GPA, PF_RIP_GPA, PT_GPA,
     PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
     SAVE_GPA, SAVE_NR, SAVE_R10, SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX,
     SAVE_RDI, SAVE_RDX, SAVE_RSI, SAVE_RSP, SESSION_UID, SFMASK, STACK_HI,
@@ -54,7 +55,8 @@ import lib.linux {
     write_linux_stat, write_sysinfo, write_uname,
 }
 import lib.guestpath {
-    PathBuf, PATH_BUF_CAP, guest_absolute, guest_link_target, host_link_target, host_path,
+    PathBuf, PathError, PATH_BUF_CAP, guest_absolute, guest_link_target, host_link_target,
+    host_path,
 }
 import lib.load { plan_with, load_bias, Image }
 import lib.fcache { Dropped, FileCache, LineSync, cache_key }
@@ -63,7 +65,8 @@ import lib.space { AnonPlace, anon_bytes, AnonError, AnonSpace, GuestBreak }
 import lib.shebang { Shebang, SHEBANG_LINE_MAX, parse_shebang }
 import lib.stack { write_linux_argv, write_linux_stack }
 import lib.pipebuf { PipeBuf, Xfer, PIPE_BOTH, PIPE_NULL, PIPE_READ, PIPE_WRITE }
-import lib.cow { fault_plan, pte_private, pte_share, ref_index, FaultPlan, PTE_COW, PTE_LEAF, REF_PAGES }
+import lib.cow { fault_plan, pte_private, pte_share, FaultPlan, PTE_COW, PTE_LEAF }
+import lib.memplan { guest_plan, GuestPlan, TASK_CAP, TASK_SLOT_BYTES }
 import lib.cloneask { decode_clone }
 import lib.futex {
     decode_futex, park_waiter, plan_requeue, plan_wake, word_matches, FutexCmd,
@@ -151,7 +154,8 @@ struct LeafRef
 
 var g_tables: Tables
 var g_handler: u64
-var g_fds: FdTable
+# The running task's file table: its files owner's, in the task table.
+var g_fds: *FdTable
 var g_host_refs: HostRefs
 var g_break: GuestBreak
 var g_anon: AnonSpace
@@ -174,15 +178,20 @@ var g_next_pid: i64
 var g_yield: bool
 var g_sleep_ms: i64
 var g_fg: i64
-var g_arena_used: [PT_ARENA_PAGES]u8
-var g_refs: [REF_PAGES]i64
+# lxk's share of guest memory, from the plan: one byte per arena table and
+# per copy (1 when taken), and one count per guest page.
+var g_plan: GuestPlan
+var g_arena_used: *u8
+var g_refs: *i64
 var g_cache: FileCache
 var g_hdr: [8192]u8
-var g_cow_used: [COW_PAGES]u8
+var g_cow_used: *u8
 var g_cow_hint: i64
-var g_tasks: [8]Task
-var g_fwait: [8]Waiter
-var g_wake_ids: [8]i64
+# g_task_cap slots of the plan's task table.
+var g_tasks: *Task
+var g_task_cap: i64
+var g_fwait: [TASK_CAP]Waiter
+var g_wake_ids: [TASK_CAP]i64
 var g_cpu: i64
 var g_handed: bool
 var g_pfds: [128]u8
@@ -203,7 +212,7 @@ var g_group: [1024]u8
 var g_passwd_len: i64
 var g_group_len: i64
 
-const FD_SLOTS: u64 = 32                 # lib.fd's FD_CAP
+const FD_SLOTS: u64 = FD_CAP as u64
 
 var g_flock: FlockTable
 const SEEK_SET: i64 = 0
@@ -211,7 +220,6 @@ const SEEK_CUR: i64 = 1
 const SEEK_END: i64 = 2
 const O_WRONLY: u64 = 1
 const PIPE_SLOTS: i64 = 8
-const TASK_CAP: i64 = 8
 const RING_BYTES: i64 = 224
 const POLL_MAX: i64 = 16
 const POLL_FD: i64 = 8
@@ -224,6 +232,8 @@ const TTY_CAP: i64 = 1024
 const TERM_BYTES: i64 = 60
 const PTE_P: u64 = 1
 const PTE_U: u64 = 4
+# A page-directory entry that is a 2 MiB page, not a table.
+const PTE_PS: u64 = 0x80
 const PTE_ADDR: u64 = 0x000FFFFFFFFFF000
 const TABLE_FLAGS: u64 = 0x27
 const LEAF_SUP: u64 = 0x63
@@ -1865,7 +1875,7 @@ fn enter_dir(n: i64) -> i64
         FileKind.Dir => pass
         FileKind.None | FileKind.File | FileKind.Console | FileKind.Pipe => return ENOTDIR
         FileKind.Pty | FileKind.Symlink => return ENOTDIR
-    match g_tasks[g_cur].cwd.set(bytes_view(@g_path, n))
+    match set_cwd(g_cur, bytes_view(@g_path, n))
         Ok(_) => 0
         Err(_) => ENAMETOOLONG
 
@@ -1947,7 +1957,7 @@ fn fcntl_dup(slot: i64, min: u64, cloexec: bool) -> i64
     match g_fds.dup_from(slot, min as i64)
         Ok(n) =>
             g_fds.set_cloexec(n, cloexec)
-            hold_fd_pipes(@g_fds, slot)
+            hold_fd_pipes(g_fds, slot)
             hold_host_of(slot)
             n
         Err(fail) =>
@@ -2140,7 +2150,7 @@ fn wake_listed(n: i64)
     while i < n and i < g_wake_ids.len
         let slot: i64 = g_wake_ids[i]
         if task_ok(slot)
-            match g_tasks[slot].kind
+            match kind_of_task(slot)
                 RunKind.Waiting =>
                     if g_tasks[slot].retry or g_tasks[slot].sleep_left != 0 or g_tasks[slot].stopped
                         pass
@@ -2207,9 +2217,9 @@ fn end_other_threads()
     if not task_ok(g_cur)
         return
     let group: i64 = g_tasks[g_cur].tgid
-    for i in 0..TASK_CAP
+    for i in 0..g_task_cap
         if i != g_cur and g_tasks[i].thread and g_tasks[i].tgid == group
-            match g_tasks[i].kind
+            match kind_of_task(i)
                 RunKind.Ready | RunKind.Waiting => free_thread(i)
                 RunKind.Running =>
                     g_tasks[i].kind = RunKind.Zombie
@@ -2318,9 +2328,12 @@ fn linux_socketpair(domain: u64, kind: u64, protocol: u64, sv_va: u64) -> i64
 fn linux_dup(fd: u64) -> i64
     let slot: i64 = fd_slot(fd)
     match g_fds.dup(slot)
-        Err(_) => EBADF
+        Err(fail) =>
+            match fail
+                FdFail.Full => EMFILE
+                FdFail.Bad | FdFail.Long => EBADF
         Ok(n) =>
-            hold_fd_pipes(@g_fds, slot)
+            hold_fd_pipes(g_fds, slot)
             hold_host_of(slot)
             n
 
@@ -2337,7 +2350,7 @@ fn linux_dup2(from: u64, to: u64) -> i64
                     let closed: i64 = apply_close(plan)
                     if closed < 0
                         return closed
-                    hold_fd_pipes(@g_fds, src)
+                    hold_fd_pipes(g_fds, src)
                     dest
 
 fn pte_load(table: u64, slot: i64) -> u64
@@ -2386,29 +2399,20 @@ fn copy_page(dst: u64, src: u64)
 
 fn alloc_table() -> u64
     var i: i64 = 0
-    while i < PT_ARENA_PAGES
+    while i < g_plan.arena_pages
         if g_arena_used[i] == 0
             g_arena_used[i] = 1
-            let gpa: u64 = PT_ARENA + (i as u64) * PAGE
+            let gpa: u64 = g_plan.arena_page(i)
             zero_page(gpa)
             return gpa
         i += 1
     0
 
-# The arena slot of a table page; None for a boot table.
-fn arena_slot(gpa: u64) -> Option<i64>
-    if gpa < PT_ARENA or (gpa & (PAGE - 1)) != 0
-        return None
-    let idx: u64 = (gpa - PT_ARENA) / PAGE
-    if idx >= (PT_ARENA_PAGES as u64)
-        return None
-    Some(idx as i64)
-
 fn in_arena(gpa: u64) -> bool
-    arena_slot(gpa).is_some()
+    g_plan.arena_slot(gpa).is_some()
 
 fn free_table(gpa: u64)
-    match arena_slot(gpa)
+    match g_plan.arena_slot(gpa)
         Some(idx) => g_arena_used[idx] = 0
         None => pass
 
@@ -2417,13 +2421,13 @@ fn free_table(gpa: u64)
 fn alloc_cow() -> u64
     var n: i64 = 0
     var i: i64 = g_cow_hint
-    while n < COW_PAGES
-        if i < 0 or i >= COW_PAGES
+    while n < g_plan.cow_pages
+        if i < 0 or i >= g_plan.cow_pages
             i = 0
         if g_cow_used[i] == 0
             g_cow_used[i] = 1
             g_cow_hint = i + 1
-            let gpa: u64 = COW_GPA + (i as u64) * PAGE
+            let gpa: u64 = g_plan.cow_page(i)
             zero_page(gpa)
             return gpa
         i += 1
@@ -2431,15 +2435,9 @@ fn alloc_cow() -> u64
     0
 
 fn free_cow(gpa: u64)
-    if gpa < COW_GPA
-        return
-    let off: u64 = gpa - COW_GPA
-    if (off & (PAGE - 1)) != 0
-        return
-    let idx: u64 = off / PAGE
-    if idx >= (COW_PAGES as u64)
-        return
-    g_cow_used[idx as i64] = 0
+    match g_plan.cow_slot(gpa)
+        Some(idx) => g_cow_used[idx] = 0
+        None => pass
 
 fn find_leaf(cr3: u64, va: u64) -> Option<LeafRef>
     var table: u64 = cr3 & PTE_ADDR
@@ -2447,7 +2445,7 @@ fn find_leaf(cr3: u64, va: u64) -> Option<LeafRef>
     var s: i64 = 0
     while s < 3
         let raw: u64 = pte_load(table, va_slot(va, shifts[s]))
-        if (raw & PTE_P) == 0
+        if (raw & PTE_P) == 0 or (raw & PTE_PS) != 0
             return None
         table = raw & PTE_ADDR
         s += 1
@@ -2468,10 +2466,7 @@ fn guest_translate(va: u64, len: u64) -> Option<u64>
             Some((leaf.raw & PTE_ADDR) | off)
 
 fn ref_slot(gpa: u64) -> i64
-    let idx: i64 = ref_index(gpa)
-    if idx < 0 or idx >= REF_PAGES
-        return -1
-    idx
+    g_plan.ref_slot(gpa).unwrap_or(-1)
 
 fn fix_fault(va: u64) -> bool
     match find_leaf(read_cr3(), va)
@@ -2508,6 +2503,8 @@ fn break_cow(va: u64) -> bool
 
 fn ensure_table(parent: u64, slot: i64) -> u64
     let raw: u64 = pte_load(parent, slot)
+    if (raw & PTE_PS) != 0
+        return 0
     if (raw & PTE_P) != 0
         return raw & PTE_ADDR
     let child: u64 = alloc_table()
@@ -2644,7 +2641,9 @@ fn clone_level(src: u64, depth: i64) -> u64
     while slot < 512
         let raw: u64 = pte_load(src, slot)
         if (raw & PTE_P) != 0
-            if depth < 3
+            if (raw & PTE_PS) != 0
+                pte_store(dst, slot, raw)
+            else if depth < 3
                 let below: u64 = raw & PTE_ADDR
                 if depth == 2 and not in_arena(below) and not table_empty(below) and supervisor_only(below)
                     pte_store(dst, slot, raw)
@@ -2680,6 +2679,19 @@ fn seat_gap(dst: u64, va: u64, raw: u64)
         None =>
             let _seated: bool = map_raw(dst, va, raw)
 
+# A 2 MiB supervisor page `raw` at `va`, in `dst`'s page directory when
+# that slot is empty.
+fn seat_large(dst: u64, va: u64, raw: u64)
+    var table: u64 = dst & PTE_ADDR
+    let shifts: [2]u64 = [39, 30]
+    for shift in shifts
+        table = ensure_table(table, va_slot(va, shift))
+        if table == 0
+            return
+    let slot: i64 = va_slot(va, 21)
+    if (pte_load(table, slot) & PTE_P) == 0
+        pte_store(table, slot, raw)
+
 # Copy supervisor leaves that `dst` is missing. A cloned or rebuilt task
 # still takes page faults through the one IDT and the one kernel stack.
 fn seat_level(src: u64, dst: u64, base: u64, depth: i64)
@@ -2691,7 +2703,9 @@ fn seat_level(src: u64, dst: u64, base: u64, depth: i64)
             let add: u64 = (slot as u64) << shift
             if base <= U64_MAX - add
                 let va: u64 = base + add
-                if depth < 3
+                if (raw & PTE_PS) != 0
+                    seat_large(dst, va, raw)
+                else if depth < 3
                     seat_level(raw & PTE_ADDR, dst, va, depth + 1)
                 else if (raw & PTE_U) == 0
                     seat_gap(dst, va, raw)
@@ -2717,7 +2731,7 @@ fn drop_level(table: u64, depth: i64)
     var slot: i64 = 0
     while slot < 512
         let raw: u64 = pte_load(table, slot)
-        if (raw & PTE_P) != 0
+        if (raw & PTE_P) != 0 and (raw & PTE_PS) == 0
             if depth < 3
                 let below: u64 = raw & PTE_ADDR
                 drop_level(below, depth + 1)
@@ -2741,13 +2755,23 @@ fn free_tree(table: u64, depth: i64)
         var slot: i64 = 0
         while slot < 512
             let raw: u64 = pte_load(table, slot)
-            if (raw & PTE_P) != 0 and in_arena(raw & PTE_ADDR)
+            if (raw & PTE_P) != 0 and (raw & PTE_PS) == 0 and in_arena(raw & PTE_ADDR)
                 free_tree(raw & PTE_ADDR, depth + 1)
             slot += 1
     free_table(table)
 
+# The run state of task `slot`, which task_ok accepts.
+fn kind_of_task(slot: i64) -> RunKind
+    g_tasks[slot].kind
+
+fn stage_of_task(slot: i64) -> StageState
+    g_tasks[slot].stage
+
+fn set_cwd(slot: i64, path: StrView) -> Result<(), PathError>
+    g_tasks[slot].cwd.set(path)
+
 fn task_ok(slot: i64) -> bool
-    slot >= 0 and slot < TASK_CAP
+    slot >= 0 and slot < g_task_cap
 
 fn self_pid() -> i64
     if not task_ok(g_cur)
@@ -2781,9 +2805,9 @@ fn vm_owner(slot: i64) -> i64
 # A free slot that another live task still uses as its file or address owner.
 fn slot_owned(slot: i64) -> bool
     var i: i64 = 0
-    while i < TASK_CAP
+    while i < g_task_cap
         if i != slot
-            match g_tasks[i].kind
+            match kind_of_task(i)
                 RunKind.Ready | RunKind.Running | RunKind.Waiting =>
                     if g_tasks[i].files == slot or g_tasks[i].vm == slot
                         return true
@@ -2798,9 +2822,9 @@ fn kind_on_cpu(slot: i64) -> RunKind
 
 fn host_waiter() -> bool
     var i: i64 = 0
-    while i < TASK_CAP
+    while i < g_task_cap
         if g_tasks[i].vcpu == g_cpu
-            match g_tasks[i].kind
+            match kind_of_task(i)
                 RunKind.Waiting =>
                     if g_tasks[i].retry or g_tasks[i].sleep_left > 0 or g_tasks[i].stopped
                         return true
@@ -2810,9 +2834,9 @@ fn host_waiter() -> bool
 
 fn other_cpu_ready() -> bool
     var i: i64 = 0
-    while i < TASK_CAP
+    while i < g_task_cap
         if g_tasks[i].vcpu != g_cpu
-            match g_tasks[i].kind
+            match kind_of_task(i)
                 RunKind.Ready | RunKind.Running => return true
                 RunKind.Free | RunKind.Waiting | RunKind.Zombie => pass
         i += 1
@@ -2823,9 +2847,9 @@ fn same_group_live() -> bool
         return false
     let group: i64 = g_tasks[g_cur].tgid
     var i: i64 = 0
-    while i < TASK_CAP
+    while i < g_task_cap
         if i != g_cur
-            match g_tasks[i].kind
+            match kind_of_task(i)
                 RunKind.Ready | RunKind.Running | RunKind.Waiting =>
                     if g_tasks[i].tgid == group
                         return true
@@ -2835,8 +2859,8 @@ fn same_group_live() -> bool
 
 fn find_pid(pid: i64) -> i64
     var i: i64 = 0
-    while i < TASK_CAP
-        match g_tasks[i].kind
+    while i < g_task_cap
+        match kind_of_task(i)
             RunKind.Free => pass
             RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie =>
                 if g_tasks[i].pid == pid
@@ -2897,22 +2921,20 @@ fn plant(slot: i64)
 fn snapshot()
     if not task_ok(g_cur)
         return
-    match g_tasks[g_cur].kind
+    match kind_of_task(g_cur)
         RunKind.Free => return
         RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie => pass
     let files: i64 = files_owner(g_cur)
     let vm: i64 = vm_owner(g_cur)
-    let fds: FdTable = g_fds
     let brk: GuestBreak = g_break
     let anon: AnonSpace = g_anon
-    g_tasks[files].fds = fds
     g_tasks[vm].brk = brk
     g_tasks[vm].anon = anon
 
 fn park_current()
     if not task_ok(g_cur)
         return
-    match g_tasks[g_cur].kind
+    match kind_of_task(g_cur)
         RunKind.Running => g_tasks[g_cur].kind = RunKind.Ready
         RunKind.Free | RunKind.Ready | RunKind.Waiting | RunKind.Zombie => pass
 
@@ -2921,10 +2943,9 @@ fn adopt(slot: i64)
         return
     let files: i64 = files_owner(slot)
     let vm: i64 = vm_owner(slot)
-    let fds: FdTable = g_tasks[files].fds
     let brk: GuestBreak = g_tasks[vm].brk
     let anon: AnonSpace = g_tasks[vm].anon
-    g_fds = fds
+    g_fds = @g_tasks[files].fds
     g_break = brk
     g_anon = anon
     g_cur = slot
@@ -2933,8 +2954,8 @@ fn adopt(slot: i64)
 
 fn anyone_waiting() -> bool
     var i: i64 = 0
-    while i < TASK_CAP
-        match g_tasks[i].kind
+    while i < g_task_cap
+        match kind_of_task(i)
             RunKind.Waiting => return true
             RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
         i += 1
@@ -2942,8 +2963,8 @@ fn anyone_waiting() -> bool
 
 fn anyone_ready() -> bool
     var i: i64 = 0
-    while i < TASK_CAP
-        match g_tasks[i].kind
+    while i < g_task_cap
+        match kind_of_task(i)
             RunKind.Ready => return true
             RunKind.Free | RunKind.Running | RunKind.Waiting | RunKind.Zombie => pass
         i += 1
@@ -2951,9 +2972,9 @@ fn anyone_ready() -> bool
 
 fn other_live() -> bool
     var i: i64 = 0
-    while i < TASK_CAP
+    while i < g_task_cap
         if i != g_cur
-            match g_tasks[i].kind
+            match kind_of_task(i)
                 RunKind.Ready | RunKind.Running | RunKind.Waiting => return true
                 RunKind.Free | RunKind.Zombie => pass
         i += 1
@@ -2961,8 +2982,8 @@ fn other_live() -> bool
 
 fn wake_retry()
     var i: i64 = 0
-    while i < TASK_CAP
-        match g_tasks[i].kind
+    while i < g_task_cap
+        match kind_of_task(i)
             RunKind.Waiting =>
                 if g_tasks[i].retry
                     g_tasks[i].kind = RunKind.Ready
@@ -2975,7 +2996,7 @@ fn wake_parent(slot: i64)
     let parent: i64 = find_pid(g_tasks[slot].ppid)
     if not task_ok(parent)
         return
-    match g_tasks[parent].kind
+    match kind_of_task(parent)
         RunKind.Waiting =>
             if g_tasks[parent].retry
                 g_tasks[parent].kind = RunKind.Ready
@@ -2991,12 +3012,14 @@ fn schedule()
     var yield_once: bool = g_handed
     g_handed = false
     loop
-        var kinds: [8]RunKind
+        var kinds: [TASK_CAP]RunKind
         var i: i64 = 0
-        while i < TASK_CAP
+        while i < g_task_cap
             kinds[i] = kind_on_cpu(i)
             i += 1
-        let choice: NextRun = if yield_once then next_after(@kinds, g_cur) else next_run(@kinds, g_cur)
+        let all: [RunKind] = @kinds
+        let live: [RunKind] = all[0..g_task_cap]
+        let choice: NextRun = if yield_once then next_after(live, g_cur) else next_run(live, g_cur)
         yield_once = false
         match choice
             NextRun.Same =>
@@ -3025,7 +3048,7 @@ fn finish(result: i64)
     if g_handed
         schedule()
         return
-    match g_tasks[g_cur].kind
+    match kind_of_task(g_cur)
         RunKind.Zombie =>
             if g_tasks[g_cur].thread
                 snapshot()
@@ -3172,8 +3195,8 @@ fn tty_wait_done()
 
 # True when a task waits out a sleep.
 fn anyone_sleeping() -> bool
-    for i in 0..TASK_CAP
-        match g_tasks[i].kind
+    for i in 0..g_task_cap
+        match kind_of_task(i)
             RunKind.Waiting =>
                 if g_tasks[i].sleep_left > 0 and not g_tasks[i].retry
                     return true
@@ -3186,8 +3209,8 @@ fn note_line()
 
 fn host_progress()
     var i: i64 = 0
-    while i < TASK_CAP
-        match g_tasks[i].kind
+    while i < g_task_cap
+        match kind_of_task(i)
             RunKind.Waiting =>
                 if not g_tasks[i].stopped and not g_tasks[i].retry and g_tasks[i].sleep_left > 0
                     var left: i64 = g_tasks[i].sleep_left - SLICE_MS
@@ -3282,7 +3305,7 @@ fn cont_task(slot: i64)
 fn apply_sig(slot: i64, sig: i64)
     if not task_ok(slot) or sig <= 0 or sig >= SIG_CAP
         return
-    match g_tasks[slot].kind
+    match kind_of_task(slot)
         RunKind.Free | RunKind.Zombie => return
         RunKind.Ready | RunKind.Running | RunKind.Waiting => pass
     if masked_on(slot, sig)
@@ -3303,8 +3326,8 @@ fn signal_pgrp(pgid: i64, sig: i64) -> i64
         return 0
     var n: i64 = 0
     var i: i64 = 0
-    while i < TASK_CAP
-        match g_tasks[i].kind
+    while i < g_task_cap
+        match kind_of_task(i)
             RunKind.Free | RunKind.Zombie => pass
             RunKind.Ready | RunKind.Running | RunKind.Waiting =>
                 if g_tasks[i].pgid == pgid
@@ -3336,9 +3359,9 @@ fn linux_kill(pid_u: u64, sig_u: u64) -> i64
     if pid == -1
         var n: i64 = 0
         var i: i64 = 0
-        while i < TASK_CAP
+        while i < g_task_cap
             if i != g_cur
-                match g_tasks[i].kind
+                match kind_of_task(i)
                     RunKind.Free | RunKind.Zombie => pass
                     RunKind.Ready | RunKind.Running | RunKind.Waiting =>
                         if sig != 0
@@ -3443,7 +3466,7 @@ fn linux_nanosleep(req: u64, rem: u64) -> i64
 
 fn drop_waiter(task: i64)
     var i: i64 = 0
-    while i < TASK_CAP
+    while i < g_task_cap
         if g_fwait[i].live and g_fwait[i].task == task
             g_fwait[i].live = false
         i += 1
@@ -3464,8 +3487,8 @@ fn free_thread(slot: i64)
 
 fn alloc_task() -> i64
     var i: i64 = 0
-    while i < TASK_CAP
-        match g_tasks[i].kind
+    while i < g_task_cap
+        match kind_of_task(i)
             RunKind.Free =>
                 if not slot_owned(i) and not stage_posted(i)
                     g_tasks[i].stage = StageState.Idle
@@ -3510,7 +3533,7 @@ fn linux_fork() -> i64
         return ENOMEM
     let child: i64 = alloc_task()
     if child < 0
-        return ENOMEM
+        return EAGAIN
     let old: u64 = read_cr3()
     let fresh: u64 = clone_level(old & PTE_ADDR, 0)
     write_cr3(old)
@@ -3521,10 +3544,10 @@ fn linux_fork() -> i64
     g_next_pid += 1
     var regs: TaskRegs = g_tasks[g_cur].regs
     regs.rax = 0
-    let fds: FdTable = g_fds
-    bump_pipes(@fds)
-    g_host_refs.hold_table(@fds)
-    hold_socks(@fds)
+    g_tasks[child].fds.copy_from(g_fds)
+    bump_pipes(g_fds)
+    g_host_refs.hold_table(g_fds)
+    hold_socks(g_fds)
     let brk: GuestBreak = g_break
     let anon: AnonSpace = g_anon
     let parent: i64 = self_pid()
@@ -3546,7 +3569,6 @@ fn linux_fork() -> i64
     g_tasks[child].sleep_left = 0
     g_tasks[child].cr3 = fresh
     g_tasks[child].fs_base = fs
-    g_tasks[child].fds = fds
     g_tasks[child].brk = brk
     g_tasks[child].anon = anon
     g_tasks[child].regs = regs
@@ -3589,18 +3611,19 @@ fn reap(idx: i64, status_ptr: u64) -> i64
 
 fn linux_wait4(which_u: u64, status_ptr: u64, options: u64) -> i64
     let which: i64 = which_u as i64
-    var rows: [8]WaitRow
+    var rows: [TASK_CAP]WaitRow
     var i: i64 = 0
-    while i < TASK_CAP
+    while i < g_task_cap
         var dead: bool = false
-        match g_tasks[i].kind
+        match kind_of_task(i)
             RunKind.Zombie => dead = true
             RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Waiting => dead = false
         rows[i] = WaitRow { pid: g_tasks[i].pid, ppid: g_tasks[i].ppid, pgid: g_tasks[i].pgid, zombie: dead }
         i += 1
     if not task_ok(g_cur)
         return ECHILD
-    let pick: WaitPick = pick_wait(@rows, self_pid(), g_tasks[g_cur].pgid, which)
+    let all_rows: [WaitRow] = @rows
+    let pick: WaitPick = pick_wait(all_rows[0..g_task_cap], self_pid(), g_tasks[g_cur].pgid, which)
     match pick
         WaitPick.Ready(idx) => reap(idx, status_ptr)
         WaitPick.Sleep =>
@@ -4133,8 +4156,6 @@ fn boot_task(elf_len: u64)
     g_tasks[0].vm = 0
     g_tasks[0].vcpu = 0
     g_tasks[0].cr3 = PT_GPA
-    let fds: FdTable = g_fds
-    g_tasks[0].fds = fds
     let brk: GuestBreak = g_break
     g_tasks[0].brk = brk
     let anon: AnonSpace = g_anon
@@ -4284,7 +4305,7 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
                 return ENOMEM
             let child: i64 = alloc_task()
             if child < 0
-                return ENOMEM
+                return EAGAIN
             let pid: i64 = g_next_pid
             g_next_pid += 1
             var regs: TaskRegs = g_tasks[g_cur].regs
@@ -4294,13 +4315,13 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             if ask.settls
                 fs = ask.tls
             var files: i64 = child
-            let fds: FdTable = g_fds
             if ask.share_files
-                files = g_tasks[g_cur].files
+                files = files_owner(g_cur)
             else
-                bump_pipes(@fds)
-                g_host_refs.hold_table(@fds)
-                hold_socks(@fds)
+                g_tasks[child].fds.copy_from(g_fds)
+                bump_pipes(g_fds)
+                g_host_refs.hold_table(g_fds)
+                hold_socks(g_fds)
             let clear: u64 = if ask.child_cleartid then ask.child_tid else 0
             g_tasks[child].pid = pid
             g_tasks[child].ppid = g_tasks[g_cur].ppid
@@ -4318,7 +4339,6 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             g_tasks[child].status = 0
             g_tasks[child].cr3 = g_tasks[g_cur].cr3
             g_tasks[child].fs_base = fs
-            g_tasks[child].fds = fds
             g_tasks[child].brk = g_break
             g_tasks[child].anon = g_anon
             g_tasks[child].regs = regs
@@ -4832,7 +4852,7 @@ fn apply_ring()
                     continue
                 let task: i64 = slot.task as i64
                 if task_ok(task)
-                    match g_tasks[task].kind
+                    match kind_of_task(task)
                         RunKind.Waiting =>
                             g_tasks[task].regs.rax = slot.result as u64
                             g_tasks[task].retry = false
@@ -4872,7 +4892,7 @@ pub fn lxk_on_resume() -> i64
 
 # Sockets. lxk keeps the guest's sockets (g_socks) and /bin/linux holds
 # their libnet handles. A call the host must answer is staged in the task's
-# record of g_stage and posted as OP_NET; the task waits to run the call
+# stage record and posted as OP_NET; the task waits to run the call
 # again, and its next run finishes from the answer (take_answer). A
 # blocking read is a Wait, which the host gives up after a slice, then a
 # Recv that never waits: no host call holds the guest stopped for long.
@@ -4906,7 +4926,6 @@ struct PollSock
     sock: i64
     at: i64                 # the entry's offset in g_pfds
 
-const STAGE_ALL: i64 = TASK_CAP * STAGE_BYTES
 const NET_NOBODY: u64 = 0xFFFE          # the ring task of a close nobody waits for
 const IOVEC_BYTES: u64 = 16
 const INT_BYTES: i64 = 4
@@ -4930,21 +4949,17 @@ const NAMELEN_MASK: u64 = 0xFFFFFFFF
 var g_socks: SockTable
 var g_epolls: EpollTable
 var g_events: EventTable
-var g_stage: [STAGE_ALL]u8
-
 fn stage_of(task: i64) -> [u8]
-    let all: [u8] = @g_stage
-    all[task * STAGE_BYTES..(task + 1) * STAGE_BYTES]
+    span_at(stage_gpa(task), STAGE_BYTES)
 
 fn stage_data(task: i64) -> [u8]
-    let all: [u8] = @g_stage
-    all[task * STAGE_BYTES + STAGE_HEAD_BYTES..(task + 1) * STAGE_BYTES]
+    span_at(stage_gpa(task) + (STAGE_HEAD_BYTES as u64), STAGE_BYTES - STAGE_HEAD_BYTES)
 
 fn stage_gpa(task: i64) -> u64
-    (@g_stage[0] as u64) + ((task * STAGE_BYTES) as u64)
+    g_plan.stage_of(task)
 
 fn stage_posted(task: i64) -> bool
-    match g_tasks[task].stage
+    match stage_of_task(task)
         StageState.Posted => true
         StageState.Idle | StageState.Done => false
 
@@ -4954,7 +4969,7 @@ fn stage_posted(task: i64) -> bool
 fn answer_for(id: i64) -> Option<StageHead>
     if not task_ok(g_cur)
         return None
-    match g_tasks[g_cur].stage
+    match stage_of_task(g_cur)
         StageState.Idle | StageState.Posted => return None
         StageState.Done => pass
     match stage_load(stage_of(g_cur))
@@ -6094,11 +6109,29 @@ fn plant_interp_fd(tables: @&Tables, fd: i64, floor: u64) -> Option<Planted>
         s += 1
     Some(plan.planted())
 
+# Point lxk's tables at the plan for `guest_bytes`, the one the host
+# mapped. False when there is none, or a Task does not fit its slot.
+fn adopt_plan(guest_bytes: u64) -> bool
+    let plan: GuestPlan = match guest_plan(guest_bytes)
+        Ok(p) => p
+        Err(_) => return false
+    if (sizeof(Task) as u64) > TASK_SLOT_BYTES
+        return false
+    g_plan = plan
+    g_task_cap = plan.tasks
+    g_tasks = plan.task_gpa as *Task
+    g_refs = plan.refs_gpa as *i64
+    g_arena_used = plan.arena_map_gpa as *u8
+    g_cow_used = plan.cow_map_gpa as *u8
+    true
+
 fn boot_guest() -> i64
     let mail = match mail_read(span_at(MAIL_GPA, MAIL_LEN))
         Ok(m) => m
         Err(_) => return stop()
     if mail.elf_len > ELF_FILE_MAX
+        return stop()
+    if not adopt_plan(mail.guest_bytes)
         return stop()
     var tables: Tables = tables_at(PT_GPA, PT_GPA, PT_PAGES, mail.pt_next as i64)
     let setup_page: Span<u8> = span_at(ARG_GPA, ARG_BYTES)
@@ -6155,7 +6188,8 @@ fn boot_guest() -> i64
         Err(_) => return stop()
     g_break = GuestBreak.start(pair_brk, USER_HI)
     g_anon = AnonSpace.start(ANON_LO, STACK_LO)
-    g_fds = FdTable.with_stdio()
+    g_fds = @g_tasks[0].fds
+    g_fds.reset_stdio()
     g_argc = match read_arg_count(span_at(ARG_GPA, ARG_BYTES))
         Ok(n) => n
         Err(_) => return stop()
@@ -6182,7 +6216,7 @@ fn boot_guest() -> i64
     match read_cwd(setup_page)
         Ok(cwd) =>
             if cwd.len > 0
-                match g_tasks[0].cwd.set(cwd)
+                match set_cwd(0, cwd)
                     Ok(_) => pass
                     Err(_) => return stop()
         Err(_) => return stop()

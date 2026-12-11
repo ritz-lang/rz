@@ -15,16 +15,22 @@ import ritzlib.string { String, string_from }
 import lib.args { GuestSetup }
 import lib.launch { GuestEnv, Launch, guest_env, plan_launch, run_in_terminal }
 import lib.linuxcmd { LinuxError, ARGV_CAP, EXIT_NOT_STARTED, LXK_PATH, ROOT_MARK, guest_home }
+import lib.memplan { memory_of_mib, GUEST_BYTES_DEFAULT }
 
 import lib.vmrun { GuestReport, run }
 
+const MEMORY_FLAG: StrView = "--memory"
+
 # The host's own tree, from `/`, with no environment.
-fn plain_setup() -> GuestSetup
-    GuestSetup { root: "", cwd: "", env: span_empty<StrView>() }
+fn plain_setup(memory: u64) -> GuestSetup
+    GuestSetup { root: "", cwd: "", env: span_empty<StrView>(), memory: memory }
 
 # The guest's exit code, or 1 after naming why it did not run.
 fn run_reported(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrView, report: GuestReport) -> i32
-    let setup: GuestSetup = plain_setup()
+    run_sized(lxk_bytes, elf_bytes, args, exe, report, GUEST_BYTES_DEFAULT)
+
+fn run_sized(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrView, report: GuestReport, memory: u64) -> i32
+    let setup: GuestSetup = plain_setup(memory)
     match run(lxk_bytes, elf_bytes, args, exe, @setup, report)
         Ok(code) => code
         Err(e) =>
@@ -87,23 +93,23 @@ fn boot() -> i32
         Ok(busy) => run_busybox(lxk_text, busy)
         Err(_) => run_hello(lxk_text)
 
-# One Linux ELF, named by an absolute host path in args[1], as a native
+# One Linux ELF, named by an absolute host path in args[0], as a native
 # shell starts a program the kernel refuses as not native. Later words are
-# its argv; with none, the path is argv[0]. It runs in the Alpine root once
-# `linux` has made it, in the caller's directory, with the caller's fds and
-# the terminal handed to it. Its exit code is ours; a failure to start is
-# named, with its fix, and exits 125.
-fn run_file(args: Span<StrView>) -> i32
-    match launch_file(args)
+# its argv; with none, the path is argv[0]. It runs in `memory` bytes of
+# guest, in the Alpine root once `linux` has made it, in the caller's
+# directory, with the caller's fds and the terminal handed to it. Its exit
+# code is ours; a failure to start is named, with its fix, and exits 125.
+fn run_file(args: Span<StrView>, memory: u64) -> i32
+    match launch_file(args, memory)
         Ok(code) => code
         Err(e) =>
             eprint("lx: {e.describe().as_view()}\n{e.fix()}\n")
             EXIT_NOT_STARTED
 
-fn launch_file(args: Span<StrView>) -> Result<i32, LinuxError>
-    let path: StrView = args[1]
+fn launch_file(args: Span<StrView>, memory: u64) -> Result<i32, LinuxError>
+    let path: StrView = args[0]
     var only: [1]StrView = [path]
-    let words: Span<StrView> = if args.len > 2 then args.slice(2, args.len) else @only
+    let words: Span<StrView> = if args.len > 1 then args.slice(1, args.len) else @only
     if words.len > ARGV_CAP
         return Err(LinuxError.TooManyArgs(words.len))
     let lxk: String = match read_file(LXK_PATH)
@@ -118,10 +124,19 @@ fn launch_file(args: Span<StrView>) -> Result<i32, LinuxError>
     let plan: Launch = plan_launch(path, host_cwd.as_view(), is_file(ROOT_MARK))
     let env: GuestEnv = guest_env(guest_home(env_get("HOME"), host_cwd.as_view()))
     var env_views: [5]StrView = env.views()
-    let setup = GuestSetup { root: plan.root, cwd: plan.cwd, env: @env_views }
+    let setup = GuestSetup { root: plan.root, cwd: plan.cwd, env: @env_views, memory: memory }
     run_in_terminal(lxk.as_view(), elf.as_view(), words, plan.exe, @setup)
 
+fn is_path(word: StrView) -> bool
+    word.len > 0 and word.get(0) == '/'
+
 pub fn main(args: Span<StrView>) -> i32
-    if args.len >= 2 and args[1].len > 0 and args[1].get(0) == '/'
-        return run_file(args)
+    if args.len >= 2 and is_path(args[1])
+        return run_file(args.slice(1, args.len), GUEST_BYTES_DEFAULT)
+    if args.len >= 4 and args[1].eq(MEMORY_FLAG) and is_path(args[3])
+        match memory_of_mib(args[2])
+            Some(bytes) => return run_file(args.slice(3, args.len), bytes)
+            None =>
+                eprint("lx: --memory takes whole MiB, 1 to 1024: {args[2]}\n")
+                return EXIT_NOT_STARTED
     boot()

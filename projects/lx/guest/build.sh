@@ -9,6 +9,10 @@
 # FEATURE_SH_NOFORK, ECHO, LS, CAT, WC and UNAME. ASH_JOB_CONTROL and
 # FEATURE_SH_STANDALONE stay off: the shell must not fork and must not
 # re-exec /proc/self/exe. `make -j8 CC='musl-gcc' HOSTCC='gcc'`.
+#
+# captest uses no libc: plain gcc builds it with the command below.
 set -eu
 cd "$(dirname "$0")"
 musl-gcc -static -no-pie -O2 -s -o hello-musl hello.c
+gcc -static -nostdlib -no-pie -fno-pic -fno-stack-protector -fno-asynchronous-unwind-tables \
+    -fno-builtin -ffreestanding -O2 -s -Wall -Wextra -o captest captest.c

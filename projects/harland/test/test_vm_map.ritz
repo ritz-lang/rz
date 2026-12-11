@@ -11,7 +11,8 @@ import vm.guest {
     GUEST_TEXT_AT, GUEST_WOKE_AT, GUEST_IRQ_AT, GUEST_PERM_AT, GUEST_IDT_AT,
     GUEST_VECTOR, GUEST_TEXT_LEN, GUEST_WOKE_LEN,
 }
-import vm.map { VmMap, NptPages, NPT_LEAF, NPT_TABLE, VM_PAGE, LEAF_WRITE, leaf_bits }
+import vm.limits { NPT_PER_VM }
+import vm.map { VmMap, NptPages, NptError, NPT_LEAF, NPT_TABLE, VM_PAGE, LEAF_WRITE, leaf_bits }
 import vm.vmx_ctl { VMX_EPT_LEAF, VMX_EPT_TABLE }
 
 const GUEST_GPA: u64 = 0x100000
@@ -297,4 +298,94 @@ fn test_vm_map_lends_only_the_owner_bytes_in_a_span() -> i32
     assert not map.lends(USER_VA - VM_PAGE, VM_PAGE), "the page below"
     assert not map.lends(USER_VA + 2 * VM_PAGE, VM_PAGE), "the page above"
     assert not VmMap.new().lends(USER_VA, VM_PAGE), "an empty map lends nothing"
+    0
+
+[[test]]
+fn test_vm_map_mapped_bytes_sums_every_span() -> i32
+    var map: VmMap = VmMap.new()
+    assert map.mapped_bytes() == 0, "an empty map"
+    added(@&map, GUEST_GPA, USER_VA, HOST_PA, 2 * VM_PAGE)
+    added(@&map, GUEST_GPA + 16 * VM_PAGE, USER_VA + 16 * VM_PAGE, HOST_PA, 3 * VM_PAGE)
+    assert map.mapped_bytes() == 5 * VM_PAGE, "two spans"
+    0
+
+# A pool as big as one VM's, its pages one after another in memory. Under
+# NptLookup.Offset the fake physical address of each page is its address
+# rounded down to a page, so kernel address minus offset is the same.
+const POOL_WORDS: i64 = NPT_PER_VM * 512
+const TWO_MIB: u64 = 0x200000
+var g_pool: [POOL_WORDS]u64
+var g_pool_virt: [NPT_PER_VM]u64
+var g_pool_phys: [NPT_PER_VM]u64
+
+# The offset of every pool page's kernel address from its fake physical one.
+fn reset_pool() -> u64
+    for w in 0..POOL_WORDS
+        g_pool[w] = 0
+    let first: u64 = @g_pool[0] as u64
+    let offset: u64 = first & (VM_PAGE - 1)
+    for p in 0..NPT_PER_VM
+        g_pool_virt[p] = @g_pool[p * 512] as u64
+        g_pool_phys[p] = g_pool_virt[p] - offset
+    offset
+
+[[test_helper]]
+fn mapped(tables: @NptPages, next: i64, gpa: u64, hpa: u64) -> i64
+    match tables.map_4k(next, gpa, hpa)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the page fits the pool"
+            next
+
+# One page in each of 520 two-MiB regions, across a 1 GiB boundary: 520
+# page tables, two directories, a PDPT and the PML4. The offset walk and
+# the search walk read the same leaves.
+[[test]]
+fn test_npt_offset_lookup_maps_past_512_tables() -> i32
+    let offset: u64 = reset_pool()
+    let fast: NptPages = NptPages.with_offset(@g_pool_virt[0], @g_pool_phys[0], NPT_PER_VM, offset)
+    let regions: u64 = 520
+    var next: i64 = 1
+    for r in 0..regions
+        next = mapped(@fast, next, GUEST_GPA + r * TWO_MIB, HOST_PA + r * VM_PAGE)
+    assert next == 524, "a table per region, two directories, a PDPT and the PML4"
+    let scan: NptPages = NptPages.new(@g_pool_virt[0], @g_pool_phys[0], NPT_PER_VM)
+    for r in 0..regions
+        let gpa: u64 = GUEST_GPA + r * TWO_MIB
+        let want: u64 = (HOST_PA + r * VM_PAGE) | NPT_LEAF
+        assert fast.leaf(gpa) == want, "the offset walk finds the leaf"
+        assert scan.leaf(gpa) == want, "the search walk finds the same leaf"
+    assert fast.leaf(GUEST_GPA + VM_PAGE) == 0, "a page not mapped"
+    0
+
+# The largest guest lx makes: 64 MiB at 1 MiB and the rest of 1 GiB after
+# it, neither on a 2 MiB boundary, every page its own. One VM's pool holds
+# its tables, and the pool full refuses one more region.
+[[test]]
+fn test_npt_pool_holds_a_one_gib_guest_in_two_spans() -> i32
+    let offset: u64 = reset_pool()
+    let pool: i64 = NPT_PER_VM
+    let tables: NptPages = NptPages.with_offset(@g_pool_virt[0], @g_pool_phys[0], pool, offset)
+    let low_gpa: u64 = 0x100000
+    let low_pages: u64 = 0x4000000 / VM_PAGE
+    let high_gpa: u64 = 0x4100000
+    let high_pages: u64 = 0x3C000000 / VM_PAGE
+    var next: i64 = 1
+    for p in 0..low_pages
+        next = mapped(@tables, next, low_gpa + p * VM_PAGE, HOST_PA + p * VM_PAGE)
+    for p in 0..high_pages
+        next = mapped(@tables, next, high_gpa + p * VM_PAGE, HOST_PA + p * VM_PAGE)
+    assert next <= NPT_PER_VM, "the tables fit the pool"
+    let last: u64 = high_gpa + (high_pages - 1) * VM_PAGE
+    assert tables.leaf(last) == ((HOST_PA + (high_pages - 1) * VM_PAGE) | NPT_LEAF), "the last page"
+    assert tables.leaf(low_gpa) == (HOST_PA | NPT_LEAF), "the first page"
+    let spent: NptPages = NptPages.with_offset(@g_pool_virt[0], @g_pool_phys[0], next, offset)
+    match spent.map_4k(next, 0x8000000000, HOST_PA)
+        Err(e) =>
+            match e
+                Full => pass
+                Align | Missing =>
+                    assert false, "a spent pool is full"
+        Ok(_) =>
+            assert false, "a spent pool maps no new region"
     0

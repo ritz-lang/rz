@@ -1,0 +1,130 @@
+# How the guest's memory above the user stack is divided, at each size.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.layout { PAGE, STACK_HI, WINDOW_GPA }
+import lib.memplan {
+    guest_plan, memory_of_mib, GuestPlan, PlanError, GUEST_BYTES_DEFAULT, GUEST_BYTES_MAX, LARGE_PAGE,
+    POOL_GPA, REF_BYTES, TASK_CAP, TASK_SLOT_BYTES,
+}
+import lib.netcall { STAGE_BYTES }
+
+const MIB: u64 = 0x100000
+
+[[test_helper]]
+fn planned(bytes: u64) -> GuestPlan
+    match guest_plan(bytes)
+        Ok(plan) => plan
+        Err(_) =>
+            assert false, "the size plans"
+            guest_plan(GUEST_BYTES_DEFAULT).unwrap()
+
+[[test_helper]]
+fn refused(bytes: u64) -> PlanError
+    match guest_plan(bytes)
+        Ok(_) =>
+            assert false, "the size is refused"
+            PlanError.TooSmall
+        Err(e) => e
+
+# Every region starts where the one before it ends, in this order, and the
+# copy pool runs to the end of guest memory.
+[[test_helper]]
+fn assert_regions_tile(plan: @GuestPlan)
+    assert plan.stage_gpa == POOL_GPA, "the stage opens the pool"
+    assert plan.task_gpa >= plan.stage_gpa + ((plan.tasks * STAGE_BYTES) as u64), "a stage slot per task"
+    assert plan.refs_gpa >= plan.task_gpa + (plan.tasks as u64) * TASK_SLOT_BYTES, "a task slot per task"
+    assert plan.arena_map_gpa >= plan.refs_gpa + (plan.ref_pages as u64) * REF_BYTES, "a count per page"
+    assert plan.cow_map_gpa >= plan.arena_map_gpa + (plan.arena_pages as u64), "a byte per table"
+    assert plan.arena_gpa >= plan.cow_map_gpa + (plan.cow_pages as u64), "a byte per copy"
+    assert plan.cow_gpa == plan.arena_gpa + (plan.arena_pages as u64) * PAGE, "copies follow tables"
+    assert plan.cow_gpa + (plan.cow_pages as u64) * PAGE == plan.end, "copies end the guest"
+    assert (plan.arena_gpa & (PAGE - 1)) == 0, "tables are pages"
+    assert (plan.task_gpa & (PAGE - 1)) == 0, "task slots start on a page"
+
+[[test]]
+fn test_pool_starts_above_the_stack_on_a_large_page() -> i32
+    assert POOL_GPA == STACK_HI, "the pool is above every user address"
+    assert (POOL_GPA & (LARGE_PAGE - 1)) == 0, "the pool is mapped in large pages"
+    0
+
+[[test]]
+fn test_default_guest_keeps_the_old_pool_and_some_tasks() -> i32
+    let plan: GuestPlan = planned(GUEST_BYTES_DEFAULT)
+    assert_regions_tile(@plan)
+    assert plan.cow_pages >= 8192, "at least the 32 MiB copy pool of the fixed layout"
+    assert plan.arena_pages >= 512, "at least the 512 tables of the fixed layout"
+    assert plan.tasks >= 8 and plan.tasks < TASK_CAP, "tasks follow memory"
+    assert plan.end <= WINDOW_GPA + GUEST_BYTES_DEFAULT, "no more than asked"
+    assert plan.window_bytes() == plan.end - WINDOW_GPA, "the host maps from the window base to the end"
+    assert plan.stage_of(0) == plan.stage_gpa, "the first task's stage"
+    assert plan.stage_of(plan.tasks - 1) + (STAGE_BYTES as u64) <= plan.task_gpa, "the last stage ends before the tasks"
+    assert (plan.end & (LARGE_PAGE - 1)) == 0, "the end is a large page"
+    0
+
+[[test]]
+fn test_one_gibibyte_guest_holds_every_task() -> i32
+    let plan: GuestPlan = planned(GUEST_BYTES_MAX)
+    assert_regions_tile(@plan)
+    assert plan.tasks == TASK_CAP, "128 tasks"
+    assert plan.end <= WINDOW_GPA + GUEST_BYTES_MAX, "the host's cap holds"
+    assert plan.end > WINDOW_GPA + GUEST_BYTES_MAX - LARGE_PAGE, "all but the rounding is used"
+    assert (plan.cow_pages as u64) * PAGE >= 768 * MIB, "most of it is the copy pool"
+    assert plan.arena_pages >= TASK_CAP * 16, "tables for every task"
+    0
+
+[[test]]
+fn test_more_memory_never_means_fewer_tasks() -> i32
+    var bytes: u64 = 128 * MIB
+    var last: i64 = 0
+    while bytes <= GUEST_BYTES_MAX
+        let plan: GuestPlan = planned(bytes)
+        assert plan.tasks >= last, "tasks grow with memory"
+        last = plan.tasks
+        bytes += 64 * MIB
+    0
+
+[[test]]
+fn test_sizes_outside_the_caps_are_refused() -> i32
+    match refused(GUEST_BYTES_MAX + LARGE_PAGE)
+        TooLarge => pass
+        TooSmall =>
+            assert false, "too large"
+    match refused(64 * MIB)
+        TooSmall => pass
+        TooLarge =>
+            assert false, "too small: no pool above the stack"
+    0
+
+[[test]]
+fn test_ref_slots_cover_every_page_and_nothing_else() -> i32
+    let plan: GuestPlan = planned(GUEST_BYTES_MAX)
+    assert plan.ref_slot(WINDOW_GPA).unwrap_or(-1) == 0, "the first page"
+    assert plan.ref_slot(plan.end - PAGE).unwrap_or(-1) == plan.ref_pages - 1, "the last page"
+    assert plan.ref_slot(plan.end).is_none(), "past the end"
+    assert plan.ref_slot(WINDOW_GPA - PAGE).is_none(), "below the window"
+    assert plan.ref_slot(WINDOW_GPA + 8).is_none(), "not a page"
+    0
+
+[[test]]
+fn test_copy_and_table_slots_round_trip() -> i32
+    let plan: GuestPlan = planned(GUEST_BYTES_DEFAULT)
+    let last_copy: u64 = plan.cow_page(plan.cow_pages - 1)
+    assert plan.cow_slot(last_copy).unwrap_or(-1) == plan.cow_pages - 1, "the last copy"
+    assert plan.cow_slot(plan.cow_gpa - PAGE).is_none(), "a table is no copy"
+    let first_table: u64 = plan.arena_page(0)
+    assert plan.arena_slot(first_table).unwrap_or(-1) == 0, "the first table"
+    assert plan.arena_slot(plan.cow_gpa).is_none(), "a copy is no table"
+    0
+
+[[test]]
+fn test_memory_of_mib_reads_whole_mebibytes_up_to_the_cap() -> i32
+    assert memory_of_mib("1024").unwrap_or(0) == GUEST_BYTES_MAX, "one gibibyte"
+    assert memory_of_mib("128").unwrap_or(0) == GUEST_BYTES_DEFAULT, "the default"
+    assert memory_of_mib("1025").is_none(), "above the cap"
+    assert memory_of_mib("0").is_none(), "nothing"
+    assert memory_of_mib("-5").is_none(), "negative"
+    assert memory_of_mib("12x").is_none(), "not a number"
+    assert memory_of_mib("").is_none(), "empty"
+    assert memory_of_mib("99999999999999999999").is_none(), "past i64"
+    0

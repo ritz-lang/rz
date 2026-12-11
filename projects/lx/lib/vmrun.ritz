@@ -14,22 +14,24 @@ import ritzlib.vm { vm_create, vcpu_create, vm_destroy, vm_map, vcpu_set_rip, vc
 import lib.args { GuestSetup, write_arg_block, write_launch_path, write_no_args, write_setup }
 import lib.hyring { OP_NET, OP_NET_CLOSE, OP_READ, OP_WAIT, STATE_DONE, STATE_SUBMITTED, WAIT_FOREVER }
 import lib.layout {
-    ARG_BYTES, ARG_GPA, COW_GPA, COW_PAGES, CPU_GPA, EFAULT, ELF_FILE_GPA,
-    ELF_FILE_MAX, EXIT_GPA, EXIT_MAGIC, EXTRA_BYTES, EXTRA_GPA, GDT_GPA, GDT_LEN, GDTR_GPA, KSTACK_GPA,
-    LXK_GPA, LXK_LIMIT, MAIL_GPA, MAIL_LEN, PAGE, PARK_GPA, PT_ARENA,
-    PT_ARENA_PAGES, PT_GPA, PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
-    STUB_GPA, STUB_LEN, USER_LO, VCPU1_GPA, VCPU_STUB_GPA, WINDOW_BYTES, WINDOW_GPA,
+    ARG_BYTES, ARG_GPA, CPU_GPA, EFAULT, ELF_FILE_GPA,
+    ELF_FILE_MAX, EXIT_GPA, EXIT_MAGIC, GDT_GPA, GDT_LEN, GDTR_GPA, KSTACK_GPA,
+    LXK_GPA, LXK_LIMIT, MAIL_GPA, MAIL_LEN, PAGE, PARK_GPA,
+    PT_GPA, PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
+    STUB_GPA, STUB_LEN, USER_LO, VCPU1_GPA, VCPU_STUB_GPA, WINDOW_GPA,
 }
 import lib.load { plan_image, copy_bytes, Image }
+import lib.memplan { guest_plan, GuestPlan, PlanError, POOL_GPA }
 import lib.netcall { STAGE_BYTES }
 import lib.netlink { HarlandLink }
 import lib.netsvc { NetService, net_close, net_close_all, net_serve }
 import lib.pt { tables_new, Tables }
-import lib.stub { write_gdt, write_gdtr, write_stub, mail_write }
+import lib.stub { write_gdt, write_gdtr, write_stub, mail_write, Mail }
 
 # Why a guest did not run to an exit code.
 pub enum RunError
     NoVirt(Errno)           # the host refused a VM: no SVM or VMX, or it is off
+    Memory(u64, PlanError)  # the guest memory asked for, in bytes, has no plan
     Guest(StrView)          # the guest could not be built, or stopped without an exit word
     Host(StrView, Errno)    # a host call failed: which one, and why
 
@@ -38,6 +40,12 @@ impl RunError
         var out: String = string_new()
         match self
             NoVirt(e) => format_into(@&out, "no virtual machine: {e.message()}")
+            Memory(bytes, e) =>
+                match e
+                    TooSmall =>
+                        format_into(@&out, "guest memory of {bytes} bytes is too small for lxk's pool")
+                    TooLarge =>
+                        format_into(@&out, "guest memory of {bytes} bytes is above the host's cap")
             Guest(what) => out.push_str(what)
             Host(what, e) => format_into(@&out, "{what} failed: {e.message()}")
         out
@@ -280,18 +288,15 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
     match lxk.within(LXK_GPA, LXK_LIMIT)
         Ok(_) => pass
         Err(_) => return Err(RunError.Guest("lxk is not a guest"))
-    let mapped: Span<u8> = match mmap_anon(WINDOW_BYTES as i64)
+    let plan: GuestPlan = match guest_plan(setup.memory)
+        Ok(p) => p
+        Err(e) => return Err(RunError.Memory(setup.memory, e))
+    let mapped: Span<u8> = match mmap_anon(plan.window_bytes() as i64)
         Ok(m) => m
         Err(e) =>
             return Err(RunError.Host("the guest window", e))
     if mapped.ptr == 0 as *u8 or ((mapped.ptr as u64) & (PAGE - 1)) != 0
         return Err(RunError.Guest("window is not a page"))
-    let extra: Span<u8> = match mmap_anon(EXTRA_BYTES as i64)
-        Ok(m) => m
-        Err(e) =>
-            return Err(RunError.Host("the second guest window", e))
-    if extra.ptr == 0 as *u8 or ((extra.ptr as u64) & (PAGE - 1)) != 0
-        return Err(RunError.Guest("second window is not a page"))
     let pt_virt: u64 = (mapped.ptr as u64) + (PT_GPA - WINDOW_GPA)
     var tables: Tables = tables_new(pt_virt, PT_GPA, PT_PAGES)
     let low: u64 = (PT_GPA + (PT_PAGES as u64) * PAGE) - WINDOW_GPA
@@ -302,10 +307,7 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
     match tables.map_span(KSTACK_GPA, USER_LO - KSTACK_GPA, false)
         Ok(_) => pass
         Err(_) => return Err(RunError.Guest("guest map failed"))
-    match tables.map_span(PT_ARENA, (PT_ARENA_PAGES as u64) * PAGE, false)
-        Ok(_) => pass
-        Err(_) => return Err(RunError.Guest("guest map failed"))
-    match tables.map_span(COW_GPA, (COW_PAGES as u64) * PAGE, false)
+    match tables.map_large_span(POOL_GPA, plan.end - POOL_GPA)
         Ok(_) => pass
         Err(_) => return Err(RunError.Guest("guest map failed"))
     # An exec stages any image up to ELF_FILE_MAX there, not only this one.
@@ -328,7 +330,11 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
         Ok(_) => pass
         Err(_) => return Err(RunError.Guest("stub does not fit"))
     let mail: Span<u8> = at_gpa(mapped, MAIL_GPA, MAIL_LEN)
-    match mail_write(mail, ELF_FILE_GPA, elf_bytes.len as u64, tables.pages_used() as u64)
+    let note = Mail {
+        elf_gpa: ELF_FILE_GPA, elf_len: elf_bytes.len as u64,
+        pt_next: tables.pages_used() as u64, guest_bytes: setup.memory,
+    }
+    match mail_write(mail, @note)
         Ok(_) => pass
         Err(_) => return Err(RunError.Guest("mail does not fit"))
     let arg_page: Span<u8> = at_gpa(mapped, ARG_GPA, ARG_BYTES)
@@ -361,11 +367,7 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
         Ok(id) => id
         Err(e) =>
             return Err(RunError.Host("vcpu create", e))
-    match vm_map(vm, WINDOW_GPA, mapped.ptr as u64, WINDOW_BYTES)
-        Ok(_) => pass
-        Err(e) =>
-            return Err(RunError.Host("vm map", e))
-    match vm_map(vm, EXTRA_GPA, extra.ptr as u64, EXTRA_BYTES)
+    match vm_map(vm, WINDOW_GPA, mapped.ptr as u64, plan.window_bytes())
         Ok(_) => pass
         Err(e) =>
             return Err(RunError.Host("vm map", e))
