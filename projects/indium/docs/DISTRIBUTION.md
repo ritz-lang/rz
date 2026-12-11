@@ -5,7 +5,9 @@ Plan for epic AGAST #5507. Child tickets: C2 #5509 (build pipeline), C3 #5510
 size; its analysis is [`IMAGE_SIZE.md`](IMAGE_SIZE.md) and is referenced
 here, not repeated), C6 #5513 (one image selected by boot parameters).
 
-Line references are to commit `ef8784504`.
+Line references are to commit `ef8784504`. The system as built, image layout
+included, is summarised in Harland's
+[`SYSTEM.md`](../../harland/docs/SYSTEM.md).
 
 ## 1. Summary
 

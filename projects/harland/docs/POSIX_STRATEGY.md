@@ -7,6 +7,7 @@
 | Audience | Harland kernel, ritzlib, lx |
 | Design | [`POSIX_PERSONALITY.md`](POSIX_PERSONALITY.md): the hypervisor, lxk, the native ABI and the stages |
 | Tracking | AGAST epic #6037 (§5) |
+| Summary | [`SYSTEM.md`](SYSTEM.md) §5: where POSIX fits in the system as built |
 
 Harland has two worlds, and they don't mix.
 

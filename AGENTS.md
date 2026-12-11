@@ -67,6 +67,9 @@ parser, a protocol or an authentication path, run `/ritz-sec <project>`.
   lets any project import any other (`import lib.gzip` resolves to
   `projects/squeeze/lib/gzip.ritz`). `projects/larb/` holds ecosystem
   standards and design docs, not buildable code.
+- **The OS** (Harland kernel, Indium distribution, Prism desktop): start at
+  [`projects/harland/docs/SYSTEM.md`](projects/harland/docs/SYSTEM.md), the
+  system's quick reference, before reading the kernel.
 - Test with `./rz test <project>`. **Do not use `make -C projects/<project>
   test`** outside `projects/ritz`: in most project directories `make`
   matches the `test/` directory as an up-to-date target and exits 0 having

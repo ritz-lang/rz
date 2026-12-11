@@ -4,6 +4,8 @@ A microkernel operating system written in Ritz, designed for portability and cle
 
 **Part of the [Ritz Ecosystem](../ritz/docs/ECOSYSTEM.md)**
 
+**How the system works, in a few pages: [`docs/SYSTEM.md`](docs/SYSTEM.md).**
+
 ## Overview
 
 Harland is a microkernel written entirely in Ritz, designed to demonstrate the language's suitability for the most demanding systems programming tasks: bare metal x86-64 kernel development. The kernel handles virtual memory management, process scheduling, IPC message passing, interrupt handling, and syscall dispatch.

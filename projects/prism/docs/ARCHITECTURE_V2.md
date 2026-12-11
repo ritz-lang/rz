@@ -10,7 +10,8 @@ This document is the target architecture. It splits the boot session into
 five processes with disjoint authority, defines the display protocol
 between them, and sets the order of work. [DESIGN.md](../DESIGN.md) remains
 the protocol sketch it always was; where the two disagree, this document
-wins.
+wins. How the display, input and session fit the rest of the OS is
+summarised in Harland's [`SYSTEM.md`](../../harland/docs/SYSTEM.md) §7.
 
 ## Decisions
 
