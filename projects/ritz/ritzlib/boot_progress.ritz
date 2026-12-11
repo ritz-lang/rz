@@ -1,0 +1,114 @@
+# ritzlib/boot_progress.ritz - how far the boot has got, as the kernel counts it.
+#
+# The boot is a run of steps: the loader, the kernel's core, its drivers, its
+# filesystems, then one step for each service init starts, and the last step,
+# the session ready. The kernel serves `step total` at /sys/boot/progress;
+# init raises it with `boot_progress_set` (ritzlib.boot_progress_sys), which
+# only a holder of the power capability may call. The kernel's splash bar and
+# the session's are drawn from the same two numbers, so they agree.
+
+import ritzlib.fmt.digits { fmt_i64_into }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+# The steps before init's services: the loader has handed over, the kernel's
+# core is up, its drivers are, its filesystems are.
+pub const STEP_LOADER: i64 = 1
+pub const STEP_KERNEL_CORE: i64 = 2
+pub const STEP_DRIVERS: i64 = 3
+pub const STEP_FILESYSTEMS: i64 = 4
+pub const KERNEL_STEPS: i64 = 4
+
+# Where the kernel serves the pair.
+pub const BOOT_PROGRESS_PATH: StrView = "/sys/boot/progress"
+
+# The longest the served line can be: two 20-digit numbers, a space and the
+# newline.
+pub const BOOT_PROGRESS_LINE_MAX: i64 = 48
+
+# Steps done out of steps in all. `step` only rises and never passes `total`.
+pub struct BootProgress
+    step: i64
+    total: i64
+
+impl BootProgress
+    # The kernel's own steps and the session ready, before init has said how
+    # many services it will start.
+    pub fn new() -> BootProgress
+        BootProgress { step: 0, total: KERNEL_STEPS + 1 }
+
+    # The total once init starts `services` services: the kernel's steps, one
+    # per service and the session ready. Never below the step reached.
+    pub fn plan_services(self: @&BootProgress, services: i64)
+        var total: i64 = KERNEL_STEPS + services + 1
+        if services < 0
+            total = KERNEL_STEPS + 1
+        if total < self.step
+            total = self.step
+        self.total = total
+
+    # The step init is on when it has started `started` services.
+    pub fn service_step(started: i64) -> i64
+        KERNEL_STEPS + started
+
+    # Rise to `step`; a step at or below the current one, or negative, does
+    # nothing, and one past the total stops at the total.
+    pub fn advance_to(self: @&BootProgress, step: i64)
+        if step <= self.step
+            return
+        self.step = if step > self.total then self.total else step
+
+    # The last step: the session is ready.
+    pub fn finish(self: @&BootProgress)
+        self.step = self.total
+
+    pub fn is_ready(self: @BootProgress) -> bool
+        self.step >= self.total
+
+    # How many of `width` pixels the bar fills at this step.
+    pub fn filled(self: @BootProgress, width: i64) -> i64
+        if self.total <= 0 or width <= 0
+            return 0
+        self.step * width / self.total
+
+    # `step total` and a newline into `out`; the bytes written, or None when
+    # `out` is too short.
+    pub fn write_line(self: @BootProgress, out: Span<u8>) -> Option<i64>
+        let after_step: i64 = put_number(out, 0, self.step)?
+        let after_space: i64 = put_byte(out, after_step, ' ')?
+        let after_total: i64 = put_number(out, after_space, self.total)?
+        put_byte(out, after_total, '\n')
+
+fn put_byte(out: Span<u8>, at: i64, b: u8) -> Option<i64>
+    if at >= out.len
+        return None
+    out.ptr[at] = b
+    Some(at + 1)
+
+# `n`'s decimal digits at `at`; the next offset, or None when they don't fit.
+fn put_number(out: Span<u8>, at: i64, n: i64) -> Option<i64>
+    var buf: [20]u8
+    let digits: StrView = fmt_i64_into(@buf, n)
+    if at + digits.len > out.len
+        return None
+    for i in 0..digits.len
+        out.ptr[at + i] = digits.get(i)
+    Some(at + digits.len)
+
+# The pair in `text`, `step total` with an optional trailing newline; None
+# for anything else, including a step past the total.
+pub fn parse_boot_progress(text: StrView) -> Option<BootProgress>
+    let line: StrView = text.trim()
+    let space: i64 = line.find_byte(' ')
+    if space >= line.len
+        return None
+    match line.take(space).parse_i64()
+        Some(step) =>
+            match line.skip(space + 1).parse_i64()
+                Some(total) =>
+                    if step < 0 or total < 1 or step > total
+                        return None
+                    Some(BootProgress { step: step, total: total })
+                None => None
+        None => None

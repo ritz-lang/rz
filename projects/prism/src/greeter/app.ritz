@@ -15,6 +15,8 @@ import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 import ritzlib.time { Duration, duration_ms }
 
+import ritzlib.boot_progress { BootProgress }
+import ritzlib.boot_progress_sys { boot_progress_read }
 import greeter.core { Greeter, KeyOutcome, copy_area }
 import input.key_event { KeyBytes, key_bytes }
 import session.desk { LoginOutcome, Phase }
@@ -22,9 +24,14 @@ import term.display { Buffer, DisplayEvent, DisplayPort, KeyInput }
 import term.render { Surface }
 import types.rect { Rect }
 
-# How long the splash stays up, and how many steps its bar fills in over
-# that time: the single-process session's timing, which the boot gate reads.
-pub const SPLASH_HOLD_MS: i64 = 5000
+# The splash follows the boot's progress. Once the bar is full it stays
+# SPLASH_FADE_MS, so the full bar is seen, then the login replaces it. If the
+# boot never gets there the login comes at SPLASH_BACKSTOP_MS anyway.
+pub const SPLASH_FADE_MS: i64 = 250
+pub const SPLASH_BACKSTOP_MS: i64 = 60000
+# How often the splash looks at the boot's progress.
+pub const SPLASH_POLL_MS: i64 = 20
+# The bar's width before the boot has said how many steps it has.
 pub const SPLASH_STEPS: i64 = 25
 # The longest the login parks with nothing from prismd: a backstop, since
 # a key or a frame callback wakes it.
@@ -64,33 +71,38 @@ pub struct GreeterApp
     greeter: Greeter
     unshown: Rect           # the canvas's area no buffer has carried yet
     holder: Option<u32>     # the buffer that carries the rest of the canvas
+    full_at: i64            # the splash's age when the bar filled; -1 until it has
 
 impl GreeterApp
     pub fn new(greeter: Greeter) -> GreeterApp
-        GreeterApp { greeter: greeter, unshown: Rect.zero(), holder: None }
+        GreeterApp { greeter: greeter, unshown: Rect.zero(), holder: None, full_at: -1 }
 
     pub fn greeter(self: @&GreeterApp) -> @&Greeter
         @&self.greeter
 
-    # Move the splash on to `elapsed_ms` since it was first shown: the bar
-    # fills in SPLASH_STEPS steps, and the login replaces it at
-    # SPLASH_HOLD_MS. Does nothing once the login is up.
-    pub fn splash_at(self: @&GreeterApp, elapsed_ms: i64)
-        if elapsed_ms >= SPLASH_HOLD_MS
-            self.greeter.set_progress(SPLASH_STEPS, SPLASH_STEPS)
-            self.greeter.show_login()
+    # Move the splash on to the boot's `progress`, `elapsed_ms` after it was
+    # first shown. The bar is the boot's step over its total; SPLASH_FADE_MS
+    # after it is full, or at SPLASH_BACKSTOP_MS, the login replaces it. Does
+    # nothing once the login is up.
+    pub fn splash_at(self: @&GreeterApp, progress: BootProgress, elapsed_ms: i64)
+        if self.greeter.phase() != Phase.Splash
             return
-        self.greeter.set_progress(elapsed_ms * SPLASH_STEPS / SPLASH_HOLD_MS, SPLASH_STEPS)
+        var shown: BootProgress = progress
+        if elapsed_ms >= SPLASH_BACKSTOP_MS
+            shown.finish()
+        self.greeter.set_progress(shown.step, shown.total)
+        if not shown.is_ready()
+            return
+        if self.full_at < 0
+            self.full_at = elapsed_ms
+        if elapsed_ms - self.full_at >= SPLASH_FADE_MS
+            self.greeter.show_login()
 
-    # How long to park after a turn `elapsed_ms` after the splash was first
-    # shown: until the splash's bar is due its next step, and once the
-    # login is up, until prismd sends something.
-    pub fn idle_timeout(self: @GreeterApp, elapsed_ms: i64) -> Duration
+    # How long to park after a turn: the splash looks at the boot's progress
+    # every SPLASH_POLL_MS; the login waits until prismd sends something.
+    pub fn idle_timeout(self: @GreeterApp) -> Duration
         match self.greeter.phase()
-            Phase.Splash =>
-                let step: i64 = SPLASH_HOLD_MS / SPLASH_STEPS
-                let into: i64 = if elapsed_ms < 0 then 0 else elapsed_ms % step
-                duration_ms(step - into)
+            Phase.Splash => duration_ms(SPLASH_POLL_MS)
             Phase.Login => duration_ms(IDLE_BACKSTOP_MS)
             Phase.Terminal => duration_ms(IDLE_BACKSTOP_MS)
 
@@ -198,8 +210,15 @@ pub fn greet_step<D: DisplayPort, S: SessionPort>(
     let _ = greet_frame(app, display)
     Ok(Greeting.Running)
 
+# The boot's progress now. A boot that does not serve it (no /sys) has none
+# to wait for, so it counts as done.
+fn current_progress() -> BootProgress
+    match boot_progress_read()
+        Ok(p) => p
+        Err(_) => BootProgress { step: 1, total: 1 }
+
 # Run the greeter on a surface already created at the configured size:
-# the splash for SPLASH_HOLD_MS, then the login, until it hands off or
+# the splash while the boot progresses, then the login, until it hands off or
 # prismd closes the surface. Between turns it parks on the display.
 pub fn greet<D: DisplayPort, S: SessionPort>(
     app: @&GreeterApp, display: @&D, session: @&S
@@ -207,8 +226,8 @@ pub fn greet<D: DisplayPort, S: SessionPort>(
     display.set_title("prism-greeter")
     let shown: Instant = Instant.now()
     loop
-        app.splash_at(shown.elapsed().as_millis())
+        app.splash_at(current_progress(), shown.elapsed().as_millis())
         match greet_step(app, display, session)?
-            Greeting.Running => display.wait(app.idle_timeout(shown.elapsed().as_millis()))
+            Greeting.Running => display.wait(app.idle_timeout())
             Greeting.HandedOff => return Ok(Greeting.HandedOff)
             Greeting.Closed => return Ok(Greeting.Closed)

@@ -56,6 +56,7 @@ AREAS = {
         "spawn_child_begin", "process_spawn_image", "process_wait",
         "sys_wait_handler", "sys_wait_nohang_handler", "sys_kill_handler", "sys_getpid_handler", "sys_yield_handler", "sys_acpi_poweroff_handler",
         "sys_reboot_handler",
+        "sys_boot_progress_handler",
     ],
     "file": [
         "sys_readdir_impl",
@@ -333,8 +334,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # VcpuRun, VcpuRegs, VcpuInject and VmTimer, from the vm area; 108 with
     # PcmOpen, PcmWrite, PcmStatus and PcmClose, the HDA output stream; 109
     # with ProcessAncestry (0x20F); 112 with Symlink, Readlink and Lstat; 113
-    # with NsNarrow (0x406, a NAMESPACE narrowed to a subtree).
-    assert len(regs) == 113, regs
+    # with NsNarrow (0x406, a NAMESPACE narrowed to a subtree); 114 with
+    # BootProgress (0xB11, init raising /sys/boot/progress).
+    assert len(regs) == 114, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

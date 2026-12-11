@@ -15,9 +15,10 @@ import ritzlib.strview { StrView }
 import backend.scanout { RamFrame, Scanout }
 import broker.auth { AuthGate, AuthStep }
 import greeter.app {
-    GreeterApp, Greeting, IDLE_BACKSTOP_MS, PortError, SessionPort, SPLASH_HOLD_MS, SPLASH_STEPS,
+    GreeterApp, Greeting, IDLE_BACKSTOP_MS, PortError, SessionPort, SPLASH_BACKSTOP_MS, SPLASH_FADE_MS, SPLASH_POLL_MS,
     greet, greet_frame, greet_step,
 }
+import ritzlib.boot_progress { BootProgress, KERNEL_STEPS }
 import greeter.core { Greeter, KeyOutcome, copy_area }
 import protocol.auth {
     MESSAGE_SIZE, Reply, Request, decode_reply, encode_request,
@@ -162,13 +163,24 @@ fn turn(a: @&GreeterApp, d: @&MockDisplay, s: @&WireSession) -> Greeting
             assert false, "the turn ran"
             Greeting.Running
 
+# The boot at its last step.
+[[test_helper]]
+fn ready() -> BootProgress
+    BootProgress { step: KERNEL_STEPS + 3, total: KERNEL_STEPS + 3 }
+
+# Take the splash through a full bar and its fade to the login.
+[[test_helper]]
+fn to_login(a: @&GreeterApp)
+    a.splash_at(ready(), 0)
+    a.splash_at(ready(), SPLASH_FADE_MS)
+
 # A greeter configured to the native size, on its login form, its first
 # frame committed and released.
 [[test_helper]]
 fn at_login(d: @&MockDisplay, s: @&WireSession, faces: ScreenFaces) -> GreeterApp
     var a: GreeterApp = app(faces)
     d.push(configure(1))
-    a.splash_at(SPLASH_HOLD_MS)
+    to_login(@&a)
     assert turn(@&a, d, s) == Greeting.Running, "the login is up"
     d.push(DisplayEvent.BufferRelease(1))
     a
@@ -235,13 +247,15 @@ fn test_greeter_splash_fills_its_bar_then_shows_the_login() -> i32
     assert turn(@&a, @&d, @&s) == Greeting.Running, "the splash is up"
     let empty: u32 = a.greeter().canvas().digest()
     d.push(DisplayEvent.BufferRelease(1))
-    a.splash_at(SPLASH_HOLD_MS / 2)
+    a.splash_at(BootProgress { step: 3, total: 6 }, 100)
     assert turn(@&a, @&d, @&s) == Greeting.Running, "still the splash"
     assert a.greeter().phase() == Phase.Splash, "half way is the splash"
     assert a.greeter().canvas().digest() != empty, "the bar filled"
     assert d.commits() == 2, "the bar was committed"
-    a.splash_at(SPLASH_HOLD_MS)
-    assert a.greeter().phase() == Phase.Login, "the hold is over"
+    a.splash_at(ready(), 100)
+    assert a.greeter().phase() == Phase.Splash, "the full bar is seen first"
+    a.splash_at(ready(), 100 + SPLASH_FADE_MS)
+    assert a.greeter().phase() == Phase.Login, "the fade is over"
     0
 
 [[test]]
@@ -256,7 +270,7 @@ fn test_greeter_drops_keys_typed_during_the_splash() -> i32
     d.push(press(KeyCode.Enter))
     assert turn(@&a, @&d, @&s) == Greeting.Running, "nothing is submitted"
     assert s.asked.len() == 0, "prism-session was not asked"
-    a.splash_at(SPLASH_HOLD_MS)
+    to_login(@&a)
     assert a.greeter().password().len() == 0, "the field is empty"
     0
 
@@ -372,7 +386,7 @@ fn test_greeter_waits_for_an_idle_buffer() -> i32
     d.push(configure(1))
     assert turn(@&a, @&d, @&s) == Greeting.Running, "the splash"
     assert d.commits() == 1, "the first frame"
-    a.splash_at(SPLASH_HOLD_MS)
+    to_login(@&a)
     assert turn(@&a, @&d, @&s) == Greeting.Running, "the login, no buffer"
     assert d.commits() == 1, "the compositor still holds the buffer"
     assert not greet_frame(@&a, @&d), "nothing to write into"
@@ -445,14 +459,37 @@ fn test_greeter_another_buffer_gets_the_whole_frame() -> i32
     0
 
 [[test]]
-fn test_greeter_idles_until_the_splash_bars_next_step() -> i32
+fn test_greeter_polls_the_boot_while_the_splash_is_up() -> i32
     var font: MonoFont = repo_font()
     let faces: ScreenFaces = ScreenFaces.from_font(@&font)
     var a: GreeterApp = app(faces)
-    let step: i64 = SPLASH_HOLD_MS / SPLASH_STEPS
-    assert a.idle_timeout(0).as_millis() == step, "a whole step from the start"
-    assert a.idle_timeout(step + 30).as_millis() == step - 30, "the rest of a step"
-    assert a.idle_timeout(SPLASH_HOLD_MS - 10).as_millis() == 10, "the login is due"
+    assert a.idle_timeout().as_millis() == SPLASH_POLL_MS, "the next look at the boot"
+    0
+
+[[test]]
+fn test_greeter_waits_for_the_boot_not_for_a_fixed_time() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    var a: GreeterApp = app(faces)
+    let early: BootProgress = BootProgress { step: 2, total: 8 }
+    a.splash_at(early, SPLASH_BACKSTOP_MS - 1)
+    assert a.greeter().phase() == Phase.Splash, "an unfinished boot holds the splash"
+    a.splash_at(early, SPLASH_BACKSTOP_MS)
+    a.splash_at(early, SPLASH_BACKSTOP_MS + SPLASH_FADE_MS)
+    assert a.greeter().phase() == Phase.Login, "the backstop shows the login"
+    0
+
+[[test]]
+fn test_greeter_the_login_follows_the_full_bar_by_the_fade() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    var a: GreeterApp = app(faces)
+    a.splash_at(ready(), 40)
+    a.splash_at(ready(), 40 + SPLASH_FADE_MS - 1)
+    assert a.greeter().phase() == Phase.Splash, "the full bar is held"
+    a.splash_at(ready(), 40 + SPLASH_FADE_MS)
+    assert a.greeter().phase() == Phase.Login, "then the login"
+    assert SPLASH_FADE_MS <= 300, "a short fade"
     0
 
 [[test]]
@@ -462,7 +499,7 @@ fn test_greeter_at_the_login_idles_until_prismd_sends_something() -> i32
     var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
     var s: WireSession = WireSession.new()
     var a: GreeterApp = at_login(@&d, @&s, faces)
-    assert a.idle_timeout(SPLASH_HOLD_MS + 1).as_millis() == IDLE_BACKSTOP_MS, "no timer to keep"
+    assert a.idle_timeout().as_millis() == IDLE_BACKSTOP_MS, "no timer to keep"
     0
 
 [[test]]
@@ -480,9 +517,7 @@ fn test_greeter_run_parks_on_the_display_between_turns() -> i32
         Err(_) =>
             assert false, "the auth channel was never used"
     assert d.waits() == 1, "one turn, then it parked on the display"
-    let step: i64 = SPLASH_HOLD_MS / SPLASH_STEPS
-    assert d.last_wait_ms() > 0, "a splash wait is never zero"
-    assert d.last_wait_ms() <= step, "and no longer than the bar's step"
+    assert d.last_wait_ms() == SPLASH_POLL_MS, "a splash wait is the poll"
     0
 
 [[test]]
