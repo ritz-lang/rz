@@ -9,10 +9,10 @@ import ritzlib.span { Span, span_from_ptr }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.timedread { wait_readable }
-import ritzlib.vm { vm_create, vcpu_create, vm_map, vcpu_set_rip, vcpu_run }
+import ritzlib.vm { vm_create, vcpu_create, vm_destroy, vm_map, vcpu_set_rip, vcpu_run }
 
 import lib.args { GuestSetup, write_arg_block, write_launch_path, write_no_args, write_setup }
-import lib.hyring { OP_READ, OP_WAIT, STATE_DONE, STATE_SUBMITTED, WAIT_FOREVER }
+import lib.hyring { OP_NET, OP_NET_CLOSE, OP_READ, OP_WAIT, STATE_DONE, STATE_SUBMITTED, WAIT_FOREVER }
 import lib.layout {
     ARG_BYTES, ARG_GPA, COW_GPA, COW_PAGES, CPU_GPA, EFAULT, ELF_FILE_GPA,
     ELF_FILE_MAX, EXIT_GPA, EXIT_MAGIC, EXTRA_BYTES, EXTRA_GPA, GDT_GPA, GDT_LEN, GDTR_GPA, KSTACK_GPA,
@@ -21,6 +21,9 @@ import lib.layout {
     STUB_GPA, STUB_LEN, USER_LO, VCPU1_GPA, VCPU_STUB_GPA, WINDOW_BYTES, WINDOW_GPA,
 }
 import lib.load { plan_image, copy_bytes, Image }
+import lib.netcall { STAGE_BYTES }
+import lib.netlink { HarlandLink }
+import lib.netsvc { NetService, net_close, net_close_all, net_serve }
 import lib.pt { tables_new, Tables }
 import lib.stub { write_gdt, write_gdtr, write_stub, mail_write }
 
@@ -79,6 +82,12 @@ fn u64_at(window: Span<u8>, gpa: u64) -> u64
         v = v | ((window[off + i] as u64) << ((i as u64) * 8))
         i += 1
     v
+
+# The guest's sockets and the link to netd that serves them. Both are
+# large (the link's exchange is over 1 MiB) and valid all zero, so they are
+# static rather than on the stack; only run reaches them.
+var g_net: NetService
+var g_link: HarlandLink
 
 const HOST_READ_MAX: i64 = 256
 const SPIN_CAP: i64 = 10000
@@ -167,17 +176,41 @@ fn finish_wait(window: Span<u8>, base: u64)
     put_u64_at(window, base + 48, 0)
     put_u64_at(window, base, STATE_DONE)
 
+# Answer the socket call staged at the slot's address, in the stage.
+fn finish_net(window: Span<u8>, base: u64)
+    let gpa: u64 = u64_at(window, base + 24)
+    let end: u64 = WINDOW_GPA + (window.len as u64)
+    let inside: bool = gpa >= WINDOW_GPA and gpa <= end - (STAGE_BYTES as u64)
+    let result: i64 = if inside then net_serve(@&g_net, @&g_link, at_gpa(window, gpa, STAGE_BYTES)) else EFAULT
+    put_u64_at(window, base + 48, result as u64)
+    put_u64_at(window, base, STATE_DONE)
+
+fn finish_net_close(window: Span<u8>, base: u64)
+    net_close(@&g_net, @&g_link, u64_at(window, base + 16) as i64)
+    put_u64_at(window, base + 48, 0)
+    put_u64_at(window, base, STATE_DONE)
+
+# Socket calls first: a terminal wait may last until a key, and a guest
+# that posted a socket call is waiting on it, not on the terminal.
 fn service_ring(window: Span<u8>)
-    var i: i64 = 0
-    while i < RING_COUNT
+    var served_net: bool = false
+    for i in 0..RING_COUNT
         let base: u64 = RING_GPA + (i as u64) * RING_STRIDE
+        if u64_at(window, base) == STATE_SUBMITTED
+            let op: u64 = u64_at(window, base + 8)
+            if op == OP_NET
+                finish_net(window, base)
+                served_net = true
+            else if op == OP_NET_CLOSE
+                finish_net_close(window, base)
+    for j in 0..RING_COUNT
+        let base: u64 = RING_GPA + (j as u64) * RING_STRIDE
         let state: u64 = u64_at(window, base)
         let op: u64 = u64_at(window, base + 8)
         if state == STATE_SUBMITTED and op == OP_READ
             finish_read(window, base)
-        else if state == STATE_SUBMITTED and op == OP_WAIT
+        else if state == STATE_SUBMITTED and op == OP_WAIT and not served_net
             finish_wait(window, base)
-        i += 1
 
 fn guest_code(window: Span<u8>) -> i32
     let magic: u64 = u64_at(window, EXIT_GPA)
@@ -275,8 +308,8 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
     match tables.map_span(COW_GPA, (COW_PAGES as u64) * PAGE, false)
         Ok(_) => pass
         Err(_) => return Err(RunError.Guest("guest map failed"))
-    let elf_pages: u64 = (((elf_bytes.len as u64) + PAGE - 1) / PAGE) * PAGE
-    match tables.map_span(ELF_FILE_GPA, elf_pages, false)
+    # An exec stages any image up to ELF_FILE_MAX there, not only this one.
+    match tables.map_span(ELF_FILE_GPA, ELF_FILE_MAX, false)
         Ok(_) => pass
         Err(_) => return Err(RunError.Guest("guest map failed"))
     let elf_at: i64 = (ELF_FILE_GPA - WINDOW_GPA) as i64
@@ -319,6 +352,7 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
         Ok(id) => id
         Err(e) =>
             return Err(RunError.NoVirt(e))
+    defer release_vm(vm)
     let vcpu: i64 = match vcpu_create(vm)
         Ok(id) => id
         Err(e) =>
@@ -342,9 +376,18 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
     match report
         GuestReport.Talk => print("lx: guest\n")
         GuestReport.Quiet => pass
-    match vcpu_run(vcpu)
+    let ran: Result<i32, RunError> = match vcpu_run(vcpu)
         Ok(_) => resumed(mapped, args, vcpu, vcpu1)
         Err(e) => Err(RunError.Host("run", e))
+    net_close_all(@&g_net, @&g_link)
+    ran
+
+# Give the guest's VM and its vCPUs back: the kernel has few. A refusal
+# leaves them to the kernel.
+fn release_vm(vm: i64)
+    match vm_destroy(vm)
+        Ok(_) => pass
+        Err(_) => pass
 
 # The launch path and the setup after the argument block at `at`.
 fn write_guest_text(page: Span<u8>, at: i64, exe: StrView, setup: @GuestSetup) -> Result<(), RunError>

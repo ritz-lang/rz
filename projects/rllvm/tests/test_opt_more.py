@@ -161,6 +161,44 @@ entry:
     assert "label %dead" not in ir_text(rllvm_ir_bin, src, "-O1")
 
 
+def test_masked_compare_with_the_constant_first_swaps_the_predicate(rllvm_bin, rllvm_ir_bin, tmp_path):
+    # `4096 u< (%x & 4095)` is never true: the checked `4096 - (%x & 4095)`
+    # expands to it, and folding it as `(%x & 4095) u< 4096` made every
+    # page round-up trap. `8 u> (%x & 7)` is always true, so -O1 still
+    # drops that edge. The wrong returns are 123456 (0x1e240) and 654321.
+    body = PRINTF + """
+define i64 @f(i64 %x) {
+entry:
+  %m = and i64 %x, 4095
+  %c = icmp ult i64 4096, %m
+  br i1 %c, label %wrong, label %next
+next:
+  %n = and i64 %x, 7
+  %d = icmp ugt i64 8, %n
+  br i1 %d, label %live, label %dead
+live:
+  ret i64 %x
+wrong:
+  ret i64 123456
+dead:
+  ret i64 654321
+}
+define i32 @main() {
+entry:
+  %r = call i64 @f(i64 4097)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  %t = trunc i64 %r to i32
+  ret i32 %t
+}
+"""
+    got = optimize(rllvm_bin, tmp_path, "maskleft", body)
+    assert got["o2"]["stdout"] == printed(4097)
+    src = tmp_path / "maskleft.ll"
+    folded = ir_text(rllvm_ir_bin, src, "-O1")
+    assert "label %wrong" not in folded
+    assert "label %dead" not in folded
+
+
 def test_phi_with_identical_inputs_becomes_that_value(rllvm_bin, rllvm_ir_bin, tmp_path):
     body = PRINTF + """
 define i64 @f(i1 %c, i64 %v, ptr %p) {

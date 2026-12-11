@@ -3683,7 +3683,7 @@ fn read_if_present(path: StrView) -> i32
 **Module**: `ritzlib.vm`
 
 A virtual machine and its vCPU, as a `Result`. Harland's VmCreate (262),
-VcpuCreate (263), VmMap (264), VcpuRegs (267) and VcpuRun (266). Linux has
+VcpuCreate (263), VmMap (264), VmDestroy (265), VcpuRegs (267) and VcpuRun (266). Linux has
 no such calls and answers ENOSYS.
 
 ```ritz
@@ -3702,6 +3702,7 @@ fn open_vm() -> i32
 | `vm_create` | `fn() -> Result<i64, Errno>` | A new VM. Ok is its capability. Err is the kernel errno, and `NoSys` on Linux |
 | `vcpu_create` | `fn(vm: i64) -> Result<i64, Errno>` | A vCPU of `vm`. Ok is its capability. Err is the kernel errno, and `NoSys` on Linux |
 | `vm_map` | `fn(vm: i64, gpa: u64, user: u64, len: u64) -> Result<(), Errno>` | Map `len` bytes of the caller's memory at `user` into the guest at `gpa`. `NoSys` on Linux |
+| `vm_destroy` | `fn(vm: i64) -> Result<(), Errno>` | Release the VM, its vCPUs and its guest page tables. `NoSys` on Linux |
 | `vcpu_set_rip` | `fn(vcpu: i64, rip: u64) -> Result<(), Errno>` | Set the vCPU's instruction pointer. `NoSys` on Linux |
 | `vcpu_run` | `fn(vcpu: i64) -> Result<(), Errno>` | Run until a clean halt. Err is a fault or an unexpected exit. `NoSys` on Linux |
 

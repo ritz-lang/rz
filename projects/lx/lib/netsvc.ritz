@@ -1,0 +1,437 @@
+# netsvc: /bin/linux's side of the guest's sockets. It answers a socket call
+# lxk staged (lib.netcall) over a NetLink, which is libnet on netd in
+# /bin/linux (lib.netlink) and a fake in the tests: a TCP stream for a guest
+# stream, a bound UDP handle for a guest datagram socket.
+#
+# The guest's vCPU is stopped while a call is answered, so no call waits
+# long: a Recv never waits, and a Wait gives up after WAIT_SLICE_MS and says
+# how much of its limit is left, for lxk to ask again. A Wait's payload is
+# the ids of the sockets it waits on, one byte each; the answer puts each
+# one's READY_* bits after them. Connect and Send wait
+# for netd, each within its own bound.
+#
+# A socket has its handle from its first connect or send. Input a Wait
+# found is kept per socket until the guest reads it.
+
+import ritzlib.option { Option }
+
+import lib.netcall {
+    Answer, DnsRoute, Inet4, NetVerb, SockKind, StageHead, stage_answer, stage_load,
+    EAGAIN, EINVAL, EIO, EISCONN, ENETDOWN, ENOTCONN, ETIMEDOUT,
+    READY_ERR, READY_HUP, READY_IN, SOCK_CAP, STAGE_HEAD_BYTES, WAIT_NO_LIMIT,
+}
+
+# One wait on netd lasts at most this long.
+const PARK_MS: i64 = 200
+const CONNECT_MS: i64 = 30000
+const SEND_MS: i64 = 30000
+const CLOSE_MS: i64 = 1000
+# The longest one Wait holds the guest stopped.
+pub const WAIT_SLICE_MS: i64 = 1000
+# How long a first call waits for netd's lease.
+const SERVICE_MS: i64 = 15000
+# Input a Wait read ahead, per socket.
+pub const PEND_CAP: i64 = 8192
+const PEND_ALL: i64 = SOCK_CAP * PEND_CAP
+
+# A request netd answers in its own time.
+pub enum Step
+    Done(i64)               # the answer: a handle, or a count
+    Later                   # not yet: wait for netd and ask again
+    Failed(i64)             # the negative errno
+
+# What one look at a socket's input found.
+pub enum ReadOnce
+    Got(Got)                # bytes; a count of 0 is the end of a stream
+    Nothing                 # nothing has arrived
+    Failed(i64)             # the negative errno
+
+# Bytes read, and who sent them.
+pub struct Got
+    n: i64
+    from: Inet4
+
+# What /bin/linux needs of netd. Every call returns at once except `attach`
+# and `wait`.
+pub trait NetLink
+    # True once netd holds a lease and this process is attached; waits at
+    # most `wait_ms` for the lease.
+    fn attach(self: @&Self, wait_ms: i64) -> bool
+    # The lease's first DNS server.
+    fn lease_dns(self: @Self) -> Option<[4]u8>
+    fn now_ms(self: @Self) -> i64
+    # Wake netd for the requests made so far, then wait at most `ms` for it
+    # to answer (`writer`: or to take requests). False when netd is gone.
+    fn wait(self: @&Self, ms: i64, writer: bool) -> bool
+    fn tcp_connect(self: @&Self, peer: Inet4) -> Step
+    fn tcp_read(self: @&Self, handle: u32, out: [u8]) -> ReadOnce
+    fn tcp_write(self: @&Self, handle: u32, bytes: [u8]) -> Step
+    fn tcp_shutdown(self: @&Self, handle: u32) -> Step
+    fn tcp_release(self: @&Self, handle: u32)
+    fn udp_bind(self: @&Self) -> Step
+    fn udp_send(self: @&Self, handle: u32, bytes: [u8], to: Inet4) -> Step
+    fn udp_recv(self: @&Self, handle: u32, out: [u8]) -> ReadOnce
+    fn udp_close(self: @&Self, handle: u32) -> Step
+    # Let netd's lease and exchange go.
+    fn detach(self: @&Self)
+
+# What a guest socket holds on the host.
+enum HostState
+    Fresh                   # no handle yet
+    Tcp(u32)
+    Udp(u32)
+
+# Whether a stream can still deliver.
+enum Health
+    Fine
+    Ended                   # the peer closed
+    Failed(i64)             # the negative errno
+
+struct HostSock
+    state: HostState
+    health: Health
+    pend_at: i64
+    pend_len: i64
+    pend_from: Inet4
+    route: DnsRoute
+
+# How a Wait ended: how many of its sockets have input, and the
+# milliseconds of its limit still to wait.
+struct WaitEnd
+    ready: i64
+    left_ms: u64
+
+# Every guest socket's host state. All zero is a service with no socket
+# open, so /bin/linux keeps one in static memory: it is over 128 KiB.
+pub struct NetService
+    socks: [SOCK_CAP]HostSock
+    pend: [PEND_ALL]u8
+    attached: bool
+
+fn fresh_sock() -> HostSock
+    HostSock {
+        state: HostState.Fresh,
+        health: Health.Fine,
+        pend_at: 0,
+        pend_len: 0,
+        pend_from: Inet4.any(),
+        route: DnsRoute { asked: Inet4.any(), routed: Inet4.any() },
+    }
+
+fn attach<L: NetLink>(svc: @&NetService, link: @&L) -> bool
+    if not svc.attached
+        svc.attached = link.attach(SERVICE_MS)
+    svc.attached
+
+# Wait for netd until `deadline`. False once it has passed or netd is gone.
+fn park<L: NetLink>(link: @&L, deadline: i64, writer: bool) -> bool
+    let left: i64 = deadline - link.now_ms()
+    if left <= 0
+        return false
+    link.wait(if left < PARK_MS then left else PARK_MS, writer)
+
+# Wake netd for requests just made, without waiting.
+fn kick<L: NetLink>(link: @&L)
+    if not link.wait(0, false)
+        pass                    # netd's absence shows on the next call
+
+fn connect<L: NetLink>(svc: @&NetService, link: @&L, id: i64, addr: Inet4) -> i64
+    match svc.socks[id].state
+        HostState.Fresh => pass
+        HostState.Tcp(_) => return EISCONN
+        HostState.Udp(_) => return EISCONN
+    if not attach(svc, link)
+        return ENETDOWN
+    let deadline: i64 = link.now_ms() + CONNECT_MS
+    loop
+        match link.tcp_connect(addr)
+            Step.Done(h) =>
+                svc.socks[id] = fresh_sock()
+                svc.socks[id].state = HostState.Tcp(h as u32)
+                return 0
+            Step.Later => pass
+            Step.Failed(e) => return e
+        if not park(link, deadline, false)
+            return ETIMEDOUT
+
+# A datagram socket's handle, bound on its first use.
+fn udp_handle<L: NetLink>(svc: @&NetService, link: @&L, id: i64) -> Step
+    match svc.socks[id].state
+        HostState.Udp(h) => return Step.Done(h as i64)
+        HostState.Tcp(_) => return Step.Failed(EINVAL)
+        HostState.Fresh => pass
+    if not attach(svc, link)
+        return Step.Failed(ENETDOWN)
+    let deadline: i64 = link.now_ms() + CONNECT_MS
+    loop
+        match link.udp_bind()
+            Step.Done(h) =>
+                svc.socks[id] = fresh_sock()
+                svc.socks[id].state = HostState.Udp(h as u32)
+                return Step.Done(h)
+            Step.Later => pass
+            Step.Failed(e) => return Step.Failed(e)
+        if not park(link, deadline, false)
+            return Step.Failed(ETIMEDOUT)
+
+fn send_tcp<L: NetLink>(link: @&L, h: u32, bytes: [u8]) -> i64
+    var sent: i64 = 0
+    let deadline: i64 = link.now_ms() + SEND_MS
+    while sent < bytes.len
+        match link.tcp_write(h, bytes[sent..bytes.len])
+            Step.Done(n) =>
+                sent += n
+                if n == 0 and not park(link, deadline, true)
+                    break
+            Step.Later =>
+                if not park(link, deadline, true)
+                    break
+            Step.Failed(e) =>
+                if sent > 0
+                    return sent
+                return e
+    if sent == 0 and bytes.len > 0
+        return ETIMEDOUT
+    kick(link)
+    sent
+
+fn send_udp<L: NetLink>(svc: @&NetService, link: @&L, id: i64, bytes: [u8], dst: Inet4) -> i64
+    let h: u32 = match udp_handle(svc, link, id)
+        Step.Done(n) => n as u32
+        Step.Later => return ETIMEDOUT
+        Step.Failed(e) => return e
+    let to: Inet4 = dst.routed_dns(link.lease_dns())
+    svc.socks[id].route = DnsRoute { asked: dst, routed: to }
+    let deadline: i64 = link.now_ms() + SEND_MS
+    loop
+        match link.udp_send(h, bytes, to)
+            Step.Done(_) =>
+                kick(link)
+                return bytes.len
+            Step.Later => pass
+            Step.Failed(e) => return e
+        if not park(link, deadline, true)
+            return ETIMEDOUT
+
+fn send<L: NetLink>(svc: @&NetService, link: @&L, id: i64, kind: SockKind, bytes: [u8], dst: Inet4) -> i64
+    match kind
+        SockKind.Dgram => send_udp(svc, link, id, bytes, dst)
+        SockKind.Stream =>
+            match svc.socks[id].state
+                HostState.Tcp(h) => send_tcp(link, h, bytes)
+                HostState.Fresh => ENOTCONN
+                HostState.Udp(_) => ENOTCONN
+
+fn pend_of(svc: @&NetService, id: i64) -> [u8]
+    let all: [u8] = @svc.pend
+    all[id * PEND_CAP..(id + 1) * PEND_CAP]
+
+# Take what a Wait read ahead. A datagram goes whole: what does not fit
+# `out` is dropped, as Linux drops it.
+fn take_pending(svc: @&NetService, id: i64, out: [u8]) -> Got
+    let have: i64 = svc.socks[id].pend_len
+    let n: i64 = if out.len < have then out.len else have
+    let at: i64 = svc.socks[id].pend_at
+    let pend: [u8] = pend_of(svc, id)
+    for i in 0..n
+        out[i] = pend[at + i]
+    match svc.socks[id].state
+        HostState.Udp(_) => svc.socks[id].pend_len = 0
+        HostState.Tcp(_) =>
+            svc.socks[id].pend_at = at + n
+            svc.socks[id].pend_len = have - n
+        HostState.Fresh => svc.socks[id].pend_len = 0
+    Got { n: n, from: svc.socks[id].pend_from }
+
+# One look at the socket's input, into `out`.
+fn read_once<L: NetLink>(svc: @&NetService, link: @&L, id: i64, out: [u8]) -> ReadOnce
+    match svc.socks[id].state
+        HostState.Fresh => ReadOnce.Nothing
+        HostState.Tcp(h) =>
+            let got: ReadOnce = link.tcp_read(h, out)
+            match got
+                ReadOnce.Got(g) =>
+                    if g.n == 0
+                        svc.socks[id].health = Health.Ended
+                ReadOnce.Failed(e) => svc.socks[id].health = Health.Failed(e)
+                ReadOnce.Nothing => pass
+            got
+        HostState.Udp(h) =>
+            match link.udp_recv(h, out)
+                ReadOnce.Got(g) =>
+                    ReadOnce.Got(Got { n: g.n, from: svc.socks[id].route.source_of(g.from) })
+                ReadOnce.Nothing => ReadOnce.Nothing
+                ReadOnce.Failed(e) => ReadOnce.Failed(e)
+
+# What the socket has now, without waiting.
+fn recv<L: NetLink>(svc: @&NetService, link: @&L, id: i64, out: [u8]) -> ReadOnce
+    if svc.socks[id].pend_len > 0
+        return ReadOnce.Got(take_pending(svc, id, out))
+    match svc.socks[id].health
+        Health.Ended => return ReadOnce.Got(Got { n: 0, from: Inet4.any() })
+        Health.Failed(e) => return ReadOnce.Failed(e)
+        Health.Fine => pass
+    match svc.socks[id].state
+        HostState.Fresh => return ReadOnce.Failed(ENOTCONN)
+        HostState.Tcp(_) => pass
+        HostState.Udp(_) => pass
+    if out.len == 0
+        return ReadOnce.Got(Got { n: 0, from: Inet4.any() })
+    read_once(svc, link, id, out)
+
+fn ready_bits(svc: @&NetService, id: i64) -> i64
+    if svc.socks[id].pend_len > 0
+        return READY_IN
+    match svc.socks[id].health
+        Health.Ended => READY_IN | READY_HUP
+        Health.Failed(_) => READY_ERR
+        Health.Fine => 0
+
+# Read the socket's next input into its read-ahead, if it has none yet.
+fn read_ahead<L: NetLink>(svc: @&NetService, link: @&L, id: i64)
+    if ready_bits(svc, id) != 0
+        return
+    let pend: [u8] = pend_of(svc, id)
+    match read_once(svc, link, id, pend)
+        ReadOnce.Got(g) =>
+            svc.socks[id].pend_at = 0
+            svc.socks[id].pend_len = g.n
+            svc.socks[id].pend_from = g.from
+        ReadOnce.Failed(e) => svc.socks[id].health = Health.Failed(e)
+        ReadOnce.Nothing => pass
+
+# Each listed socket's READY_* bits into `bits`, in order: how many have
+# any. An id out of range reads READY_ERR.
+fn ready_of(svc: @&NetService, ids: [u8], bits: [u8]) -> i64
+    var ready: i64 = 0
+    for i in 0..ids.len
+        let id: i64 = ids[i] as i64
+        let b: i64 = if id < SOCK_CAP then ready_bits(svc, id) else READY_ERR
+        bits[i] = b as u8
+        if b != 0
+            ready += 1
+    ready
+
+fn any_open(svc: @&NetService, ids: [u8]) -> bool
+    for i in 0..ids.len
+        let id: i64 = ids[i] as i64
+        if id < SOCK_CAP
+            match svc.socks[id].state
+                HostState.Fresh => pass
+                HostState.Tcp(_) => return true
+                HostState.Udp(_) => return true
+    false
+
+# Read ahead on the listed sockets until one has input or WAIT_SLICE_MS,
+# or `limit` milliseconds, pass. `bits` gets each one's READY_* bits;
+# `ready` is how many have any.
+fn wait<L: NetLink>(svc: @&NetService, link: @&L, ids: [u8], bits: [u8], limit: u64) -> WaitEnd
+    let span: i64 = if limit > (WAIT_SLICE_MS as u64) then WAIT_SLICE_MS else limit as i64
+    let start: i64 = link.now_ms()
+    let deadline: i64 = start + span
+    loop
+        if ready_of(svc, ids, bits) > 0
+            break
+        if not any_open(svc, ids)
+            if not link.wait(span, false)
+                pass                # nothing to read either way
+            break
+        for i in 0..ids.len
+            let id: i64 = ids[i] as i64
+            if id < SOCK_CAP
+                read_ahead(svc, link, id)
+        if ready_of(svc, ids, bits) == 0 and not park(link, deadline, false)
+            break
+    let ready: i64 = ready_of(svc, ids, bits)
+    if ready != 0
+        return WaitEnd { ready: ready, left_ms: 0 }
+    if limit == WAIT_NO_LIMIT
+        return WaitEnd { ready: 0, left_ms: WAIT_NO_LIMIT }
+    let spent: i64 = link.now_ms() - start
+    let left: u64 = if spent < 0 or (spent as u64) >= limit then 0 else limit - (spent as u64)
+    WaitEnd { ready: 0, left_ms: left }
+
+fn shutdown<L: NetLink>(svc: @&NetService, link: @&L, id: i64) -> i64
+    let h: u32 = match svc.socks[id].state
+        HostState.Tcp(handle) => handle
+        HostState.Fresh => return ENOTCONN
+        HostState.Udp(_) => return ENOTCONN
+    let deadline: i64 = link.now_ms() + CLOSE_MS
+    loop
+        match link.tcp_shutdown(h)
+            Step.Done(_) =>
+                kick(link)
+                return 0
+            Step.Later => pass
+            Step.Failed(e) => return e
+        if not park(link, deadline, true)
+            return ETIMEDOUT
+
+# Release socket `id`'s handle; the id has no host state after.
+pub fn net_close<L: NetLink>(svc: @&NetService, link: @&L, id: i64)
+    if id < 0 or id >= SOCK_CAP
+        return
+    match svc.socks[id].state
+        HostState.Fresh => pass
+        HostState.Tcp(h) =>
+            link.tcp_release(h)
+            kick(link)
+        HostState.Udp(h) =>
+            let deadline: i64 = link.now_ms() + CLOSE_MS
+            loop
+                match link.udp_close(h)
+                    Step.Done(_) => break
+                    Step.Failed(_) => break
+                    Step.Later => pass
+                if not park(link, deadline, false)
+                    break
+    svc.socks[id] = fresh_sock()
+
+# Release every handle the guest left open, and the link.
+pub fn net_close_all<L: NetLink>(svc: @&NetService, link: @&L)
+    for id in 0..SOCK_CAP
+        net_close(svc, link, id)
+    if svc.attached
+        link.detach()
+        svc.attached = false
+
+# Answer the call staged in `stage`, in the stage. The value is the call's
+# result, which the guest's ring slot also carries.
+pub fn net_serve<L: NetLink>(svc: @&NetService, link: @&L, stage: [u8]) -> i64
+    let head: StageHead = match stage_load(stage)
+        Some(h) => h
+        None => return EINVAL
+    let id: i64 = head.sock
+    if id < 0 or id >= SOCK_CAP
+        return EINVAL
+    let data: [u8] = stage[STAGE_HEAD_BYTES..stage.len]
+    var answer: Answer = Answer { result: 0, from: head.addr, data_len: 0, left_ms: 0 }
+    match head.verb
+        NetVerb.Connect => answer.result = connect(svc, link, id, head.addr)
+        NetVerb.Send =>
+            if head.data_len < 0 or head.data_len > data.len
+                answer.result = EINVAL
+            else
+                answer.result = send(svc, link, id, head.kind, data[0..head.data_len], head.addr)
+        NetVerb.Recv =>
+            let max: i64 = if head.arg > (data.len as u64) then data.len else head.arg as i64
+            match recv(svc, link, id, data[0..max])
+                ReadOnce.Got(g) =>
+                    answer.result = g.n
+                    answer.data_len = g.n
+                    answer.from = g.from
+                ReadOnce.Nothing => answer.result = EAGAIN
+                ReadOnce.Failed(e) => answer.result = e
+        NetVerb.Wait =>
+            if head.data_len < 1 or head.data_len > data.len / 2
+                answer.result = EINVAL
+            else
+                let n: i64 = head.data_len
+                let end: WaitEnd = wait(svc, link, data[0..n], data[n..2 * n], head.arg)
+                answer.result = end.ready
+                answer.data_len = n
+                answer.left_ms = end.left_ms
+        NetVerb.Shutdown => answer.result = shutdown(svc, link, id)
+    if not stage_answer(stage, answer)
+        return EIO
+    answer.result
