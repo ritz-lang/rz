@@ -51,6 +51,11 @@ tempest-dump https://example.com/              # fetch and dump a page
 tempest-dump page.html                         # dump a local file
 ```
 
+Indium ships it as `/bin/tempest-dump` (the `tempest-dump.harland` bin): the
+same program, dialling through netd with grab's Harland dial and resolving
+names through resolvd. `tools/test_indium_boot.sh` boots it against
+`test/page_server.py` on the host.
+
 Today `tempest` accepts only `--help`. Run with no arguments, it starts the
 browser event loop, reports opening one tab and shuts down. It does not fetch
 or render anything.

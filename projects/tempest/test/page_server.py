@@ -4,6 +4,8 @@
 # Binds 127.0.0.1 on an ephemeral port, prints that port as its first line,
 # then serves until killed or 60 seconds pass, so a failed test cannot leave
 # a server behind. Every endpoint is a fixed response; no network.
+# `--lifetime SECONDS` serves longer, for tools/test_indium_boot.sh, whose
+# guest reaches it through QEMU's user network.
 #
 #   /page      a page, gzip-encoded, declared UTF-8 in Content-Type
 #   /moved     302 to /page
@@ -55,10 +57,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    lifetime = LIFETIME
+    if len(sys.argv) == 3 and sys.argv[1] == "--lifetime":
+        lifetime = int(sys.argv[2])
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     print(server.server_address[1], flush=True)
-    threading.Timer(LIFETIME, lambda: os._exit(0)).start()
+    threading.Timer(lifetime, lambda: os._exit(0)).start()
     server.serve_forever()
 
 

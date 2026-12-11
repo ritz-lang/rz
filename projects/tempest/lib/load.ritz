@@ -1,8 +1,11 @@
 # load: the source of a page, fetched over HTTP(S) through grab (redirects
-# followed, gzip and deflate undone) or read from a local file.
+# followed, gzip and deflate undone) or read from a local file. The caller
+# hands in its platform's dial and lookup, grab's pair on Linux or Harland.
 
 import ritzlib.errno { Errno }
 import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec }
+import ritzlib.net_addr { IpAddr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
@@ -10,12 +13,13 @@ import ritzlib.string { String, string_from_bytes, string_new, strview_to_lower 
 import ritzlib.strview { StrView }
 import ritzlib.url { Url }
 
+import http.stream { Stream, StreamError }
+
+import dns.lookup { LookupError }
+
+import grab.dial { Endpoint }
 import grab.fetch { FetchError, Fetched, fetch }
 import grab.options { Options }
-import grab.tcp_dial { dial_tcp }
-import http.tcp { TcpStream }
-
-import dns.system { lookup_host }
 
 # The lowest HTTP status that answers with an error rather than the page.
 const FIRST_ERROR_STATUS: u16 = 400
@@ -68,11 +72,16 @@ pub fn is_web_address(target: StrView) -> bool
     let scheme = strview_to_lower(target.take(HTTPS_PREFIX.len))
     scheme.starts_with("http://") or scheme.starts_with(HTTPS_PREFIX)
 
-# The page `target` names: fetched when it is a web address, read from the
-# file system otherwise.
-pub fn load(target: StrView) -> Result<Source, LoadError>
+# The page `target` names: fetched when it is a web address, connecting
+# with `dial` and resolving its host with `lookup`; read from the file
+# system otherwise.
+pub fn load<S: Stream>(
+    target: StrView,
+    dial: fn(@Endpoint) -> Result<S, StreamError>,
+    lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError>
+) -> Result<Source, LoadError>
     if is_web_address(target)
-        return fetch_page(target)
+        return fetch_page<S>(target, dial, lookup)
     read_page(target)
 
 fn read_page(path: StrView) -> Result<Source, LoadError>
@@ -80,11 +89,15 @@ fn read_page(path: StrView) -> Result<Source, LoadError>
         Ok(html) => Ok(Source { html: html, content_type: None, url: None })
         Err(errno) => Err(LoadError.Read(errno))
 
-fn fetch_page(url: StrView) -> Result<Source, LoadError>
+fn fetch_page<S: Stream>(
+    url: StrView,
+    dial: fn(@Endpoint) -> Result<S, StreamError>,
+    lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError>
+) -> Result<Source, LoadError>
     var opts: Options = Options.for_url(url)
     opts.silent = true
     opts.compressed = true
-    let fetched: Fetched = match fetch<TcpStream>(url, @opts, dial_tcp, lookup_host)
+    let fetched: Fetched = match fetch<S>(url, @opts, dial, lookup)
         Ok(reply) => reply
         Err(why) => return Err(LoadError.Fetch(why))
     if fetched.status >= FIRST_ERROR_STATUS
