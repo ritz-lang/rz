@@ -35,6 +35,9 @@ import manifest  # noqa: E402
 import packages  # noqa: E402
 import resolve  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from case_table import assert_rows  # noqa: E402
+
 
 def _write(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -549,9 +552,14 @@ def test_an_archive_holds_every_module_its_modules_import(tmp_path):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("profile", packages.PROFILES)
-def test_ritzlib_archives_hold_every_module_their_modules_import(profile):
+def test_ritzlib_archives_hold_every_module_their_modules_import():
     """ritzlib's `only_for` is import-closed for every profile the builder
     image packs: buddhafinger's Harland binary links the packed archive."""
-    lib = packages.archive_modules(RITZ / "ritzlib", profile)
-    assert lib.modules
+    def check(profile):
+        try:
+            lib = packages.archive_modules(RITZ / "ritzlib", profile)
+        except packages.PackageError as e:
+            raise AssertionError(str(e)) from e
+        assert lib.modules, "an empty archive"
+
+    assert_rows(check, [(profile, (profile,)) for profile in packages.PROFILES])

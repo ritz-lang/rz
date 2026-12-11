@@ -25,6 +25,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import ci_local  # noqa: E402
+from case_table import assert_rows  # noqa: E402
 
 REPO = ci_local.REPO_ROOT
 SPLASH_SCRIPT = "projects/harland/tools/test_splash_boot.sh"
@@ -37,8 +38,7 @@ import splash_screen  # noqa: E402
 from prism_art import Picture  # noqa: E402
 
 
-@pytest.mark.unit
-def test_the_table_and_the_file_format_are_the_loaders():
+def table_and_file_format_are_the_loaders(tmp_path, monkeypatch):
     files = splash_screen.splash_files()
     heights = [h for h, _ in files]
     assert heights == sorted(heights, reverse=True) and len(set(heights)) == len(heights), "tallest first"
@@ -53,8 +53,7 @@ def test_the_table_and_the_file_format_are_the_loaders():
         splash_screen.read_xrgb(data[:-1])
 
 
-@pytest.mark.unit
-def test_the_scaler_averages_areas_at_each_size(tmp_path, monkeypatch):
+def scaler_averages_areas_at_each_size(tmp_path, monkeypatch):
     for src, dst in [(4, 2), (3, 2), (1254, 1080), (1254, 480), (7, 7)]:
         taps = splash_art.box_taps(src, dst)
         assert len(taps) == dst, (src, dst)
@@ -81,8 +80,7 @@ def test_the_scaler_averages_areas_at_each_size(tmp_path, monkeypatch):
     assert (small.width, small.height) == (6, 4), "half size keeps the aspect"
 
 
-@pytest.mark.unit
-def test_the_screen_check_chooses_and_places_as_the_loader(tmp_path, monkeypatch):
+def screen_check_chooses_and_places_as_the_loader(tmp_path, monkeypatch):
     monkeypatch.setattr(splash_screen, "splash_files", lambda: [(6, "a.xrgb"), (4, "b.xrgb"), (2, "c.xrgb")])
     for h, name in [(6, "a.xrgb"), (4, "b.xrgb"), (2, "c.xrgb")]:
         (tmp_path / name).write_bytes(splash_screen.xrgb_bytes(splash_screen.pattern(h)))
@@ -100,6 +98,25 @@ def test_the_screen_check_chooses_and_places_as_the_loader(tmp_path, monkeypatch
     p6, p4 = splash_screen.pattern(6), splash_screen.pattern(4)
     assert p6.rgb[:3] != p6.rgb[3:6] and p6.rgb[:3] != p6.rgb[18:21], "pixels differ"
     assert p6.rgb[:3] != p4.rgb[:3], "sizes differ"
+
+
+HOST_TOOL_CHECKS = [
+    table_and_file_format_are_the_loaders,
+    scaler_averages_areas_at_each_size,
+    screen_check_chooses_and_places_as_the_loader,
+]
+
+
+@pytest.mark.unit
+def test_the_host_tools_agree_with_the_loader(tmp_path, monkeypatch):
+    """Each check runs in its own directory under its own patches."""
+    def check(fn):
+        d = tmp_path / fn.__name__
+        d.mkdir()
+        with monkeypatch.context() as mp:
+            fn(d, mp)
+
+    assert_rows(check, [(fn.__name__, (fn,)) for fn in HOST_TOOL_CHECKS])
 
 
 def _build_all() -> list[dict]:

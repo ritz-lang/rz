@@ -37,6 +37,7 @@ sys.path.insert(0, str(HERE))
 
 import check_test_budget  # noqa: E402
 import ci_local  # noqa: E402
+from case_table import assert_rows  # noqa: E402
 
 # main.yml's build-all step: the gate's -j when run-gate.sh sets RZ_GATE_JOBS
 # (AGAST #4971), else rz.toml's [build] max_jobs.
@@ -2581,27 +2582,34 @@ jobs:
 """
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("path, ran", [
+PARITY_ROWS = [
     ("projects/rz/src/cli.ritz", ["sweep", "parity"]),
     ("rz0", ["sweep", "parity"]),
     ("tools/rz-routes", ["sweep", "parity"]),
     ("projects/harland/kernel/a.ritz", ["sweep"]),
-])
+]
+
+
+@pytest.mark.integration
 def test_rz_parity_runs_on_an_unchanged_closure_only_when_rz_or_rz0_changed(
-        closure, monkeypatch, tmp_path, capsys, path, ran):
+        closure, monkeypatch, tmp_path, capsys):
     log = tmp_path / "log"
     (tmp_path / "main.yml").write_text(PARITY_WF.format(log=log))
-    monkeypatch.setattr(ci_local.ritz0_scope, "changes",
-                        lambda repo, base: [("M", path)])
-    assert ci_local.main(["--job", "test-all", "--diff-base", BASE]) == 0
-    assert closure["ran"]() == ran
-    out = capsys.readouterr().out
-    step = ci_local.RZ_PARITY_STEP
-    if len(ran) == 2:
-        assert f"running {step}: {path} is one of its own inputs" in out, out
-    else:
-        assert f"SKIPPED {step}: the compiler closure is unchanged" in out, out
+
+    def check(path, ran):
+        log.unlink(missing_ok=True)
+        monkeypatch.setattr(ci_local.ritz0_scope, "changes",
+                            lambda repo, base: [("M", path)])
+        assert ci_local.main(["--job", "test-all", "--diff-base", BASE]) == 0
+        assert closure["ran"]() == ran, closure["ran"]()
+        out = capsys.readouterr().out
+        step = ci_local.RZ_PARITY_STEP
+        if len(ran) == 2:
+            assert f"running {step}: {path} is one of its own inputs" in out, out
+        else:
+            assert f"SKIPPED {step}: the compiler closure is unchanged" in out, out
+
+    assert_rows(check, [(path, (path, ran)) for path, ran in PARITY_ROWS])
 
 
 @pytest.mark.integration

@@ -108,7 +108,11 @@ def test_mem_headroom_falls_back_to_meminfo(tmp_path):
 # --------------------------------------------------------------------------
 
 def test_independent_boots_overlap(tmp_path):
-    """Two 0.25 s boots at width 2 cost ~one boot's wall time, not two."""
+    """Two 0.25 s boots at width 2 cost ~one boot's wall time, not two.
+
+    Jobs that share a lane never overlap one another, but the lane
+    overlaps the jobs outside it, and a free worker takes an outside job
+    instead of idling behind a busy lane."""
     starts: list[float] = []
     import time
 
@@ -127,18 +131,12 @@ def test_independent_boots_overlap(tmp_path):
     assert wall < 0.45, f"boots did not overlap: {wall:.2f}s for two 0.25s boots"
     assert max(starts) - min(starts) < 0.2, "one boot waited for the other"
 
-
-def test_a_lane_runs_one_job_at_a_time_beside_the_others():
-    """Jobs that share a lane never overlap one another, but the
-    lane overlaps the jobs outside it, and a free worker takes an outside job
-    instead of idling behind a busy lane."""
-    import time
     lock = threading.Lock()
     live: dict[str, int] = {"prism": 0}
     peak: dict[str, int] = {"prism": 0}
     spans: dict[str, tuple[float, float]] = {}
 
-    def job(name, lane, delay):
+    def lane_job(name, lane, delay):
         def run():
             t = time.monotonic()
             with lock:
@@ -153,10 +151,10 @@ def test_a_lane_runs_one_job_at_a_time_beside_the_others():
             return 0
         return run
 
-    jobs = [boot_pool.BootJob("p1", job("p1", "prism", 0.2), lane="prism"),
-            boot_pool.BootJob("p2", job("p2", "prism", 0.2), lane="prism"),
-            boot_pool.BootJob("p3", job("p3", "prism", 0.2), lane="prism"),
-            boot_pool.BootJob("other", job("other", None, 0.2))]
+    jobs = [boot_pool.BootJob("p1", lane_job("p1", "prism", 0.2), lane="prism"),
+            boot_pool.BootJob("p2", lane_job("p2", "prism", 0.2), lane="prism"),
+            boot_pool.BootJob("p3", lane_job("p3", "prism", 0.2), lane="prism"),
+            boot_pool.BootJob("other", lane_job("other", None, 0.2))]
     results = boot_pool.run_pool(jobs, 3)
     assert [r.rc for r in results] == [0, 0, 0, 0]
     assert peak["prism"] == 1, "two jobs of one lane ran at once"

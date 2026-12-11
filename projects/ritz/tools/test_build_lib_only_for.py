@@ -17,6 +17,9 @@ import pytest
 PKG_DIR = Path(__file__).resolve().parents[1]
 if str(PKG_DIR) not in sys.path:
     sys.path.insert(0, str(PKG_DIR))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from case_table import assert_rows  # noqa: E402
 
 
 @pytest.fixture
@@ -39,22 +42,24 @@ def two_modules(buildpy, tmp_path, only_for):
     return buildpy.LibraryConfig("libx", [host, other], only_for), host, other
 
 
-@pytest.mark.unit
-def test_a_module_given_to_another_os_is_not_in_the_hosted_archive(buildpy, tmp_path):
-    lib, host, _other = two_modules(buildpy, tmp_path, {"harland": ["src/other.ritz"]})
-    kept = buildpy.modules_for_target(lib, tmp_path, buildpy.HOSTED)
-    assert kept == [host], "the Harland module is left out"
+# (name, only_for's OS, target OS, kept modules): None is the hosted target.
+ONLY_FOR = [
+    ("a module given to another OS is not in the hosted archive",
+     "harland", None, ["host"]),
+    ("the named OS keeps its module", "harland", "harland", ["host", "other"]),
+    ("a Linux-only module is left out of a Harland build",
+     "linux", "harland", ["host"]),
+]
 
 
 @pytest.mark.unit
-def test_the_named_os_keeps_its_module(buildpy, tmp_path):
-    lib, host, other = two_modules(buildpy, tmp_path, {"harland": ["src/other.ritz"]})
-    kept = buildpy.modules_for_target(lib, tmp_path, buildpy.Target(target_os="harland"))
-    assert kept == [host, other], "a Harland build compiles both"
+def test_only_for_decides_each_targets_modules(buildpy, tmp_path):
+    def check(d, os_name, target_os, want):
+        d.mkdir()
+        lib, host, other = two_modules(buildpy, d, {os_name: ["src/other.ritz"]})
+        target = buildpy.HOSTED if target_os is None else buildpy.Target(target_os=target_os)
+        kept = buildpy.modules_for_target(lib, d, target)
+        assert kept == [{"host": host, "other": other}[m] for m in want], kept
 
-
-@pytest.mark.unit
-def test_a_linux_only_module_is_left_out_of_a_harland_build(buildpy, tmp_path):
-    lib, host, other = two_modules(buildpy, tmp_path, {"linux": ["src/other.ritz"]})
-    kept = buildpy.modules_for_target(lib, tmp_path, buildpy.Target(target_os="harland"))
-    assert kept == [host], "the Linux module is left out"
+    assert_rows(check, [(name, (tmp_path / str(i), os_name, target_os, want))
+                        for i, (name, os_name, target_os, want) in enumerate(ONLY_FOR)])
