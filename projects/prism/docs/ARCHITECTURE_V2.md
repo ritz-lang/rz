@@ -292,8 +292,9 @@ so it must be rebindable and the serial path needs either a prefix key
 
 | Chord | Action |
 |---|---|
-| **Alt+Enter** | `prism-session` launches a terminal; the pane joins the focused workspace and takes focus |
-| **Alt+Space** | cycle the workspace layout: `vsplit → hsplit → bento → full → vsplit`; the new layout's name shows over the tiles for 800 ms |
+| **Alt+Enter** | `prism-session` launches a terminal; the pane splits the selected one in the workspace's tiled tree, the new pane beside it, and takes focus |
+| **Alt+Shift+Enter** | as `Alt+Enter`, the new pane below the selected one |
+| **Alt+Space** | cycle the workspace layout: `tiled → vsplit → hsplit → bento → full → tiled`; the new layout's name shows over the tiles for 800 ms. A new desktop is `tiled`, and coming back to it restores its tree |
 | **Alt+\\** | an alias of `Alt+Space`, for a host that keeps `Alt+Space` for its own system menu (Windows) |
 | **Alt+Shift+Space** | *(reserved, not yet bound)* cycle the layout backwards; Shift reverses, as with `Alt+Tab` |
 | **Alt+Shift+C** | re-centre the focused floating window (WM_COMPONENTS.md §8 D5; bound by T1) |
@@ -329,7 +330,12 @@ pub enum NodeKind
     Leaf(SurfaceId)             # one client surface
 ```
 
-`vsplit` and `hsplit` are root presets; `bento` is a fixed tree (1 fills,
+`tiled` is the workspace's own tree (`wm/splits.ritz`), edited rather
+than rebuilt: a new pane replaces the selected leaf with a split of the
+old pane and the new one, and a closed pane's split collapses into its
+sibling. The workspace keeps it through the other presets, and every new
+pane joins it whichever preset is shown. `vsplit` and `hsplit` are root
+presets; `bento` is a fixed tree (1 fills,
 2 side-by-side, 3 = master left with two stacked right, 4 = 2×2, 5+ =
 two balanced rows) over the panes in their order, so the first pane is
 the master and only `Alt+Shift+[`/`]` changes which; `full` is a flag that
