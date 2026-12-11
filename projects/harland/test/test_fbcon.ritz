@@ -16,163 +16,290 @@
 # And the COM1 probe's verdict (serial.ritz): the Acer's absent UART reads
 # 0xFF everywhere, which hung the first console read.
 
-import drivers.display.textgrid { TextGrid, GridGeometry, DirtyRows, GRID_BLANK, grid_scale_for, grid_geometry, grid_init, grid_put, grid_at, grid_take_dirty, grid_rows_left }
+import drivers.display.textgrid { TextGrid, GridCell, GridGeometry, DirtyRows, Ink, CP_REPLACEMENT, grid_scale_for, grid_geometry }
 import drivers.display.fbcon {
     FBCON_MAX_CELLS,
     fbcon_irqsave, fbcon_init, fbcon_draw, fbcon_cell, fbcon_active, fbcon_stop,
     fbcon_geometry, fbcon_rows_left, fbcon_panic_begin, fbcon_write,
     fbcon_yield, fbcon_reclaim, fbcon_epoch, fbcon_epoch_word, fbcon_owners
 }
-import drivers.display.font8x16 { FONT_W, FONT_H, font_row }
+import drivers.display.font8x16 { FONT_W, FONT_H, font_row, glyph_row }
 import boot_abi.handoff { FB_FORMAT_RGBX, FB_FORMAT_BGRX, FB_FORMAT_OTHER }
 import arch.x86_64.pat { pat_with_wc }
 import serial { COM1_PROBE_A, COM1_PROBE_B, com1_probe_verdict }
 import klog { klog, klog_serial, ring_clear, klog_mark, klog_console, klog_console_start, klog_console_tail }
 import ritzlib.strview { StrView }
+import ritzlib.term_palette { TERM_ANSI_16, TERM_BACKGROUND, TERM_FOREGROUND }
 
 # ============================================================================
 # Text grid
 # ============================================================================
 
-var g_cells: [64]u8
-var g_grid: TextGrid
+var g_cells: [64]GridCell
 
 # An 8 x 4 grid.
-fn grid8x4() -> *TextGrid
-    grid_init(@g_grid, @g_cells[0], 8, 4)
-    @g_grid
-
-fn put_all(g: *TextGrid, s: StrView)
-    var i: i64 = 0
-    while i < s.len
-        grid_put(g, *(s.ptr + i))
-        i = i + 1
+fn grid8x4() -> TextGrid
+    TextGrid.new(@g_cells[0], 8, 4)
 
 # Row `row` of the grid is exactly `want`, then blanks.
-fn row_is(g: *TextGrid, row: u32, want: StrView) -> bool
-    var c: u32 = 0
-    while c < (*g).cols
-        var expect: u8 = GRID_BLANK
+fn row_is(g: @TextGrid, row: u32, want: StrView) -> bool
+    for c in 0..g.cols
+        var expect: u32 = 32
         if (c as i64) < want.len
-            expect = *(want.ptr + c as i64)
-        if grid_at(g, row, c) != expect
+            expect = want.get(c as i64) as u32
+        if g.at(row, c).cp != expect
             return false
-        c = c + 1
     true
 
 [[test]]
 fn test_grid_writes_and_newline() -> i32
-    let g: *TextGrid = grid8x4()
-    put_all(g, "ab\ncd")
-    assert row_is(g, 0, "ab")
-    assert row_is(g, 1, "cd")
-    assert (*g).row == 1 and (*g).col == 2
+    var g = grid8x4()
+    g.write("ab\ncd")
+    assert row_is(@g, 0, "ab")
+    assert row_is(@g, 1, "cd")
+    assert g.row == 1 and g.col == 2
     0
 
 [[test]]
 fn test_grid_wraps_long_lines() -> i32
-    let g: *TextGrid = grid8x4()
-    put_all(g, "0123456789")
-    assert row_is(g, 0, "01234567")
-    assert row_is(g, 1, "89")
-    assert (*g).row == 1 and (*g).col == 2
+    var g = grid8x4()
+    g.write("0123456789")
+    assert row_is(@g, 0, "01234567")
+    assert row_is(@g, 1, "89")
+    assert g.row == 1 and g.col == 2
     0
 
 # A wrap on the last row scrolls, as a newline there does.
 [[test]]
 fn test_grid_wrap_on_the_last_row_scrolls() -> i32
-    let g: *TextGrid = grid8x4()
-    put_all(g, "a\nb\nc\n0123456789")
-    assert row_is(g, 0, "b")
-    assert row_is(g, 2, "01234567")
-    assert row_is(g, 3, "89")
+    var g = grid8x4()
+    g.write("a\nb\nc\n0123456789")
+    assert row_is(@g, 0, "b")
+    assert row_is(@g, 2, "01234567")
+    assert row_is(@g, 3, "89")
     0
 
 # A line exactly as wide as the grid, then '\n', takes one row: the wrap
 # waits for the next drawn byte (a VT100's deferred wrap).
 [[test]]
 fn test_grid_full_line_then_newline_is_one_row() -> i32
-    let g: *TextGrid = grid8x4()
-    put_all(g, "01234567\nx")
-    assert row_is(g, 0, "01234567")
-    assert row_is(g, 1, "x")
+    var g = grid8x4()
+    g.write("01234567\nx")
+    assert row_is(@g, 0, "01234567")
+    assert row_is(@g, 1, "x")
     0
 
 [[test]]
 fn test_grid_scrolls_at_the_bottom() -> i32
-    let g: *TextGrid = grid8x4()
-    put_all(g, "a\nb\nc\nd")
-    let d0: DirtyRows = grid_take_dirty(g)
-    assert grid_rows_left(g) == 0
-    put_all(g, "\ne")
-    assert row_is(g, 0, "b")
-    assert row_is(g, 1, "c")
-    assert row_is(g, 2, "d")
-    assert row_is(g, 3, "e")
-    assert (*g).row == 3
+    var g = grid8x4()
+    g.write("a\nb\nc\nd")
+    let d0: DirtyRows = g.take_dirty()
+    assert g.rows_left() == 0
+    g.write("\ne")
+    assert row_is(@g, 0, "b")
+    assert row_is(@g, 1, "c")
+    assert row_is(@g, 2, "d")
+    assert row_is(@g, 3, "e")
+    assert g.row == 3
     # A scroll moved every row.
-    let d: DirtyRows = grid_take_dirty(g)
+    let d: DirtyRows = g.take_dirty()
     assert d.lo == 0 and d.hi == 4
     0
 
 [[test]]
 fn test_grid_dirty_rows_are_the_changed_ones() -> i32
-    let g: *TextGrid = grid8x4()
-    let d0: DirtyRows = grid_take_dirty(g)
-    assert d0.lo == 0 and d0.hi == 4    # grid_init dirties all
-    put_all(g, "\n\nx")
-    let d: DirtyRows = grid_take_dirty(g)
+    var g = grid8x4()
+    let d0: DirtyRows = g.take_dirty()
+    assert d0.lo == 0 and d0.hi == 4    # a new grid is all dirty
+    g.write("\n\nx")
+    let d: DirtyRows = g.take_dirty()
     assert d.lo == 2 and d.hi == 3
-    let none: DirtyRows = grid_take_dirty(g)
+    let none: DirtyRows = g.take_dirty()
     assert none.lo == none.hi
     0
 
 # The ldisc's rubout echo is BS, space, BS; '\r' returns to column 0.
 [[test]]
 fn test_grid_backspace_and_carriage_return() -> i32
-    let g: *TextGrid = grid8x4()
-    put_all(g, "abc\x08 \x08")
-    assert row_is(g, 0, "ab")
-    assert (*g).col == 2
-    put_all(g, "\rZ")
-    assert row_is(g, 0, "Zb")
+    var g = grid8x4()
+    g.write("abc\x08 \x08")
+    assert row_is(@g, 0, "ab")
+    assert g.col == 2
+    g.write("\rZ")
+    assert row_is(@g, 0, "Zb")
     # Rubout of a byte in the last column (the cursor past it).
-    put_all(g, "\n01234567\x08 \x08")
-    assert row_is(g, 1, "0123456")
+    g.write("\n01234567\x08 \x08")
+    assert row_is(@g, 1, "0123456")
     0
 
 [[test]]
 fn test_grid_tab_stops_at_eight() -> i32
-    var cells: [64]u8
-    var g: TextGrid
-    grid_init(@g, @cells[0], 16, 4)
-    put_all(@g, "ab\tc")
-    assert grid_at(@g, 0, 8) == 99      # 'c'
-    assert grid_at(@g, 0, 5) == GRID_BLANK
+    var cells: [64]GridCell
+    var g = TextGrid.new(@cells[0], 16, 4)
+    g.write("ab\tc")
+    assert g.at(0, 8).cp == 0x63
+    assert g.at(0, 5).cp == 32
     0
 
-# rzsh's `clear` writes "\e[2J\e[H"; colours and other CSIs draw nothing.
+# rzsh's `clear` writes "\e[2J\e[H"; colours draw nothing.
 [[test]]
 fn test_grid_csi_clear_home_and_erase() -> i32
-    let g: *TextGrid = grid8x4()
-    put_all(g, "abc\ndef")
-    put_all(g, "\x1b[2J\x1b[H")
-    assert row_is(g, 0, "")
-    assert row_is(g, 1, "")
-    assert (*g).row == 0 and (*g).col == 0
-    put_all(g, "\x1b[1;31mhi\x1b[0m")
-    assert row_is(g, 0, "hi")
-    put_all(g, "\x1b[2;3Hq")
-    assert grid_at(g, 1, 2) == 113      # 'q'
-    put_all(g, "\x1b[1;2H\x1b[K")
-    assert row_is(g, 0, "h")
+    var g = grid8x4()
+    g.write("abc\ndef")
+    g.write("\x1b[2J\x1b[H")
+    assert row_is(@g, 0, "")
+    assert row_is(@g, 1, "")
+    assert g.row == 0 and g.col == 0
+    g.write("\x1b[1;31mhi\x1b[0m")
+    assert row_is(@g, 0, "hi")
+    g.write("\x1b[2;3Hq")
+    assert g.at(1, 2).cp == 0x71
+    g.write("\x1b[1;2H\x1b[K")
+    assert row_is(@g, 0, "h")
+    0
+
+# A CSI with a private marker (`\e[?25l`, `\e[?2J`) is swallowed whole:
+# `?2J` is not a clear.
+[[test]]
+fn test_grid_swallows_private_csi_sequences() -> i32
+    var g = grid8x4()
+    g.write("ab\x1b[?25l\x1b[?2J\x1b[>0cc")
+    assert row_is(@g, 0, "abc")
     0
 
 [[test]]
 fn test_grid_ignores_other_control_bytes() -> i32
-    let g: *TextGrid = grid8x4()
-    put_all(g, "a\x07\x00\x7fb")
-    assert row_is(g, 0, "ab")
+    var g = grid8x4()
+    g.write("a\x07\x00\x7fb")
+    assert row_is(@g, 0, "ab")
+    0
+
+# ----------------------------------------------------------------------------
+# SGR colours
+# ----------------------------------------------------------------------------
+
+[[test_helper]]
+fn ink_is(g: @TextGrid, row: u32, col: u32, fg: Ink, bg: Ink)
+    let c: GridCell = g.at(row, col)
+    assert c.fg == fg, "foreground"
+    assert c.bg == bg, "background"
+
+[[test]]
+fn test_grid_sgr_sets_each_cells_colours() -> i32
+    var g = grid8x4()
+    g.write("\x1b[31ma\x1b[42mb\x1b[0mc")
+    ink_is(@g, 0, 0, Ink.Red, Ink.Default)
+    ink_is(@g, 0, 1, Ink.Red, Ink.Green)
+    ink_is(@g, 0, 2, Ink.Default, Ink.Default)
+    0
+
+[[test]]
+fn test_grid_sgr_bright_colours() -> i32
+    var g = grid8x4()
+    g.write("\x1b[97;100mx\x1b[90;107my")
+    ink_is(@g, 0, 0, Ink.BrightWhite, Ink.BrightBlack)
+    ink_is(@g, 0, 1, Ink.BrightBlack, Ink.BrightWhite)
+    0
+
+# 39 and 49 put back one side each; an empty SGR is a reset.
+[[test]]
+fn test_grid_sgr_default_colours_and_reset() -> i32
+    var g = grid8x4()
+    g.write("\x1b[33;44m\x1b[39ma\x1b[33;49mb\x1b[44m\x1b[mc")
+    ink_is(@g, 0, 0, Ink.Default, Ink.Blue)
+    ink_is(@g, 0, 1, Ink.Yellow, Ink.Default)
+    ink_is(@g, 0, 2, Ink.Default, Ink.Default)
+    0
+
+# Bold draws 30..37 as their bright pair (`ls --color`'s directories are
+# `01;34`); a bright or default ink stays, and 0 ends it.
+[[test]]
+fn test_grid_sgr_bold_lifts_the_ansi_eight_to_bright() -> i32
+    var g = grid8x4()
+    g.write("\x1b[01;34ma\x1b[94mb\x1b[39mc\x1b[0;34md")
+    ink_is(@g, 0, 0, Ink.BrightBlue, Ink.Default)
+    ink_is(@g, 0, 1, Ink.BrightBlue, Ink.Default)
+    ink_is(@g, 0, 2, Ink.Default, Ink.Default)
+    ink_is(@g, 0, 3, Ink.Blue, Ink.Default)
+    0
+
+# Every parameter counts, however many there are.
+[[test]]
+fn test_grid_sgr_reads_every_parameter() -> i32
+    var g = grid8x4()
+    g.write("\x1b[0;0;0;0;0;0;0;0;32;45mx")
+    ink_is(@g, 0, 0, Ink.Green, Ink.Magenta)
+    0
+
+# 256-colour and RGB inks are not drawn, and their arguments are not read
+# as SGRs of their own (the 1 of `38;5;1` is not bold, the 31 after
+# `38;2;r;g;b` is still red).
+[[test]]
+fn test_grid_sgr_skips_extended_colour_arguments() -> i32
+    var g = grid8x4()
+    g.write("\x1b[38;5;1;34ma\x1b[0;48;2;1;2;3;31mb")
+    ink_is(@g, 0, 0, Ink.Blue, Ink.Default)
+    ink_is(@g, 0, 1, Ink.Red, Ink.Default)
+    0
+
+# An erase paints the pen's background, as a VT220 with BCE does.
+[[test]]
+fn test_grid_erase_takes_the_pens_background() -> i32
+    var g = grid8x4()
+    g.write("\x1b[44m\x1b[2J")
+    ink_is(@g, 3, 7, Ink.Default, Ink.Blue)
+    0
+
+# ----------------------------------------------------------------------------
+# UTF-8
+# ----------------------------------------------------------------------------
+
+# One cell per code point, whatever its length in bytes.
+[[test]]
+fn test_grid_one_cell_per_code_point() -> i32
+    var g = grid8x4()
+    g.write("a\u2588\u2591\u20acb")
+    assert g.at(0, 0).cp == 0x61
+    assert g.at(0, 1).cp == 0x2588
+    assert g.at(0, 2).cp == 0x2591
+    assert g.at(0, 3).cp == 0x20AC
+    assert g.at(0, 4).cp == 0x62
+    assert g.col == 5
+    0
+
+# A character split between two writes is one cell.
+[[test]]
+fn test_grid_utf8_spans_writes() -> i32
+    var g = grid8x4()
+    g.put(0xE2)
+    g.put(0x96)
+    assert g.col == 0
+    g.put(0x88)
+    assert g.at(0, 0).cp == 0x2588
+    assert g.col == 1
+    0
+
+# Each malformed sequence is one replacement cell; the byte that cut a
+# sequence short is read on its own, an ESC included.
+[[test]]
+fn test_grid_malformed_utf8_is_one_replacement_each() -> i32
+    var g = grid8x4()
+    g.write("\xe2\x82A\x80\xe2\x1b[31mx")
+    assert g.at(0, 0).cp == CP_REPLACEMENT
+    assert g.at(0, 1).cp == 0x41
+    assert g.at(0, 2).cp == CP_REPLACEMENT
+    assert g.at(0, 3).cp == CP_REPLACEMENT
+    assert g.at(0, 4).cp == 0x78
+    ink_is(@g, 0, 4, Ink.Red, Ink.Default)
+    assert g.col == 5
+    0
+
+# C1 controls (U+0080..U+009F) take no cell.
+[[test]]
+fn test_grid_ignores_c1_controls() -> i32
+    var g = grid8x4()
+    g.write("a\xc2\x85b")
+    assert row_is(@g, 0, "ab")
     0
 
 # x1 up to 2000 px wide, x2 above (the X99 and the ThinkPad at 4K).

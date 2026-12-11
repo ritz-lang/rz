@@ -35,11 +35,12 @@ CORE = frozenset({
     "arena", "ascii", "btree", "cmp", "crc32", "crc32_tables", "deque", "drop", "fmt.digits",
     "gvec", "hash", "hashmap", "indexmap", "int_ops", "memory", "net_addr", "option",
     "path_norm", "ptr", "result", "sha256", "siphash", "span", "str", "string", "strview",
+    "term_palette", "utf8",
 })
 
 # The heap-free core: none imports ritzlib.memory, even transitively.
 BARE = frozenset({"ascii", "cmp", "fmt.digits", "int_ops", "option", "path_norm", "result",
-                  "strview"})
+                  "strview", "term_palette"})
 
 IMPORT = re.compile(r"\s*(?:pub\s+)?import\s+ritzlib\.([A-Za-z_][\w.]*)")
 

@@ -4,6 +4,7 @@
 #     u.cp                              # the code point (u32)
 #     u.len                             # its length in bytes: 1 to 4
 #     let e = utf8_encode_cp(cp)        # the other way: e.bytes[0..e.len]
+#     var d = Utf8Decoder.new()         # a byte at a time: d.push(b) is a Utf8Step
 #
 # Well-formed is RFC 3629's: no overlong forms, no surrogates, nothing above
 # U+10FFFF. A byte that doesn't start a well-formed sequence is a unit of
@@ -12,6 +13,7 @@
 # text still steps forward byte by byte, and a malformed byte matches only
 # the same byte. ritzlib.regex and ritzlib.glob read their text through it.
 
+import ritzlib.option { Option }
 import ritzlib.span
 
 const REPLACEMENT_CHAR: u32 = 0xFFFD
@@ -22,45 +24,97 @@ pub struct Utf8Unit
     cp: u32
     len: i64
 
+# A lead byte's sequence: its length, the range its second byte must fall
+# in (RFC 3629: no overlongs, no surrogates, nothing above U+10FFFF) and the
+# code point bits it carries.
+struct Lead
+    len: i64
+    lo: u8
+    hi: u8
+    cp: u32
+
+# The sequence `b` starts, or None for a byte no sequence starts with (a
+# continuation byte, 0xC0, 0xC1, 0xF5..0xFF). `b` is 0x80 or above.
+fn lead_of(b: u8) -> Option<Lead>
+    if b >= 0xC2 and b <= 0xDF
+        return Some(Lead { len: 2, lo: 0x80, hi: 0xBF, cp: (b & 0x1F) as u32 })
+    if b >= 0xE0 and b <= 0xEF
+        let lo: u8 = if b == 0xE0 then 0xA0 else 0x80
+        let hi: u8 = if b == 0xED then 0x9F else 0xBF
+        return Some(Lead { len: 3, lo: lo, hi: hi, cp: (b & 0x0F) as u32 })
+    if b >= 0xF0 and b <= 0xF4
+        let lo: u8 = if b == 0xF0 then 0x90 else 0x80
+        let hi: u8 = if b == 0xF4 then 0x8F else 0xBF
+        return Some(Lead { len: 4, lo: lo, hi: hi, cp: (b & 0x07) as u32 })
+    None
+
 # The unit starting at s[i]; i must be below s.len.
 pub fn utf8_unit_at(s: [u8], i: i64) -> Utf8Unit
     let b = s[i]
     if b < 0x80
         return Utf8Unit { cp: b as u32, len: 1 }
     let bad = Utf8Unit { cp: 0xDC00 + b as u32, len: 1 }
-    # The sequence length, the range its second byte must fall in (no
-    # overlongs, no surrogates, nothing above U+10FFFF) and the lead's bits.
-    var n: i64 = 0
-    var lo: u8 = 0x80
-    var hi: u8 = 0xBF
-    var cp: u32 = 0
-    if b >= 0xC2 and b <= 0xDF
-        n = 2
-        cp = (b & 0x1F) as u32
-    else if b >= 0xE0 and b <= 0xEF
-        n = 3
-        cp = (b & 0x0F) as u32
-        if b == 0xE0
-            lo = 0xA0
-        else if b == 0xED
-            hi = 0x9F
-    else if b >= 0xF0 and b <= 0xF4
-        n = 4
-        cp = (b & 0x07) as u32
-        if b == 0xF0
-            lo = 0x90
-        else if b == 0xF4
-            hi = 0x8F
-    else
+    var lead: Lead = Lead { len: 0, lo: 0, hi: 0, cp: 0 }
+    match lead_of(b)
+        Some(l) => lead = l
+        None => return bad
+    let n: i64 = lead.len
+    if i + n > s.len or s[i + 1] < lead.lo or s[i + 1] > lead.hi
         return bad
-    if i + n > s.len or s[i + 1] < lo or s[i + 1] > hi
-        return bad
+    var cp: u32 = lead.cp
     for k in 1..n
         let c = s[i + k]
         if c < 0x80 or c > 0xBF
             return bad
         cp = (cp << 6) | (c & 0x3F) as u32
     Utf8Unit { cp: cp, len: n }
+
+# What one byte fed to a Utf8Decoder makes.
+pub enum Utf8Step
+    Pending             # part of a sequence: more bytes to come
+    Char(u32)           # the code point this byte completes
+    Invalid             # a byte no sequence starts with: one U+FFFD
+    Cut                 # it can't continue the sequence before it: one
+                        # U+FFFD for that sequence, then push this byte again
+
+# UTF-8 fed a byte at a time, for text that arrives in pieces: a sequence
+# split between two writes is completed by the second. Each malformed
+# sequence is one Invalid or Cut, as the WHATWG decoder gives one U+FFFD.
+pub struct Utf8Decoder
+    cp: u32             # the bits gathered so far
+    need: i64           # continuation bytes still to come; 0 between characters
+    lo: u8              # the range the next continuation byte must fall in
+    hi: u8
+
+impl Utf8Decoder
+    # A decoder between characters.
+    pub fn new() -> Utf8Decoder
+        Utf8Decoder { cp: 0, need: 0, lo: 0x80, hi: 0xBF }
+
+    # Feed `b`. After Cut the decoder is between characters, so pushing
+    # the same byte again decodes it on its own.
+    pub fn push(self: @&Utf8Decoder, b: u8) -> Utf8Step
+        if self.need == 0
+            if b < 0x80
+                return Utf8Step.Char(b as u32)
+            match lead_of(b)
+                Some(l) =>
+                    self.cp = l.cp
+                    self.need = l.len - 1
+                    self.lo = l.lo
+                    self.hi = l.hi
+                    return Utf8Step.Pending
+                None => return Utf8Step.Invalid
+        if b < self.lo or b > self.hi
+            self.need = 0
+            return Utf8Step.Cut
+        self.cp = (self.cp << 6) | (b & 0x3F) as u32
+        self.need -= 1
+        self.lo = 0x80
+        self.hi = 0xBF
+        if self.need == 0
+            return Utf8Step.Char(self.cp)
+        Utf8Step.Pending
 
 # The UTF-8 bytes of one code point: the first `len` of `bytes` are theirs.
 pub struct Utf8Bytes
