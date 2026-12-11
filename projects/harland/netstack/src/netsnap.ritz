@@ -1,0 +1,820 @@
+# Harland netstack: the snapshot of the stack's small tables
+# (docs/NETD_LIVE_SWAP.md section 2)
+#
+# The ARP cache and its pending hops, the datagram endpoints and port
+# allocations, the DHCP client with its lease, the IPv6 neighbour cache and
+# router list, and the SLAAC addresses, each as records in ritzlib's
+# snapshot format. A table writes with `<table>_snapshot` and reads with
+# `<table>_restore_record`, which takes one record and says whether it was
+# the table's own, so one pass over a snapshot feeds every table
+# (netsvc's restore). `<table>_restore` is that pass for one table alone.
+#
+# Timers and ages are offsets from the snapshot instant (snap.ritz). What
+# does not travel: packets queued behind an unresolved neighbour (they are
+# views into the sender's memory, and their senders retry), and the SLAAC
+# secret and DHCP hardware address configuration the successor already has.
+# A restore checks its table's invariants and refuses by name; each
+# `<table>_restore` leaves the table freshly initialised on a refusal.
+
+import ritzlib.net_addr { IpAddr, Ipv6Addr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.snapshot { SnapError, SnapWriter, snap_reader }
+import ritzlib.strview { StrView }
+import net_abi.app { MAX_ENDPOINTS }
+import netstack.app { AppPorts, APP_ATTACH_CAP, APP_ENDPOINT_CAP }
+import netstack.arp { ArpTable, ARP_CACHE_CAP, ARP_HOP_CAP, ARP_PENDING_CAP, ARP_RETRY_LIMIT }
+import netstack.dhcp {
+    DhcpClient, DhcpLease, DhcpState, DHCP_NEVER, ADDR_LIST_MAX, DNS_SEARCH_MAX
+}
+import netstack.ethernet { MacAddr }
+import netstack.ndp { RouterPreference }
+import netstack.neighbor {
+    NeighborTable, NeighborState, NEIGHBOR_CACHE_CAP, NEIGHBOR_ROUTER_CAP
+}
+import netstack.slaac {
+    Slaac, SlaacSource, SlaacState, SLAAC_MAX_ADDRESSES, SLAAC_INFINITE_MS
+}
+import netstack.snap {
+    Fields, RestoreError, deadline_from, moment_from, next_record, put_flag, put_ip, put_opt,
+    put_u64, read_ip, since, snap_refused, until
+}
+
+pub const TAG_ARP_ENTRY: u16 = 0x20
+pub const TAG_ARP_HOP: u16 = 0x21
+pub const TAG_ARP_STATE: u16 = 0x22
+pub const TAG_PORT: u16 = 0x30
+pub const TAG_PORT_ATT: u16 = 0x31
+pub const TAG_PORT_STATE: u16 = 0x32
+pub const TAG_DHCP: u16 = 0x40
+pub const TAG_NEIGHBOR: u16 = 0x50
+pub const TAG_ROUTER: u16 = 0x51
+pub const TAG_NEIGHBOR_STATE: u16 = 0x52
+pub const TAG_SLAAC_ADDR: u16 = 0x60
+pub const TAG_SLAAC_STATE: u16 = 0x61
+
+const MAC_LEN: i64 = 6
+const BYTES_PER_ADDR: i64 = 4
+
+fn mac_to_num(m: MacAddr) -> u64
+    var n: u64 = 0
+    for i in 0..MAC_LEN
+        n = (n << 8) | (m[i] as u64)
+    n
+
+fn mac_from_num(n: u64) -> MacAddr
+    var m: MacAddr = [0; 6]
+    for i in 0..MAC_LEN
+        m[i] = ((n >> ((MAC_LEN - 1 - i) * 8)) & 0xFF) as u8
+    m
+
+fn rel_opt(at: u64, now_ms: u64, never: u64) -> Option<u64>
+    if at == never
+        return None
+    Some(until(at, now_ms))
+
+fn abs_or(offset: Option<u64>, now_ms: u64, never: u64) -> u64
+    match offset
+        Some(d) => now_ms + d
+        None => never
+
+fn ip6_field(f: @Fields, tag: i64, body: [u8]) -> Result<Ipv6Addr, RestoreError>
+    match f.bytes(tag, body)
+        Some(raw) =>
+            match read_ip(raw)
+                Some(ip) =>
+                    match ip
+                        V6(a) => Ok(a)
+                        V4(_) => Err(RestoreError.BadAddress)
+                None => Err(RestoreError.BadAddress)
+        None => Err(RestoreError.BadAddress)
+
+fn put_ip6(w: @&SnapWriter, tag: i64, a: Ipv6Addr) -> Result<(), SnapError>
+    put_ip(w, tag as u16, @IpAddr.V6(a))
+
+# ---------------------------------------------------------------------------
+# ARP
+
+const AE_IP: i64 = 1
+const AE_MAC: i64 = 2
+const AE_AGE: i64 = 3
+const ARP_ENTRY_FIELDS: [3]StrView = ["ip", "mac", "age"]
+
+const AH_IP: i64 = 1
+const AH_PENDING: i64 = 2
+const AH_RETRIES: i64 = 3
+const AH_RETRY_IN: i64 = 4
+const ARP_HOP_FIELDS: [4]StrView = ["ip", "pending", "retries", "retry_in"]
+
+const AS_DROPS: i64 = 1
+const ARP_STATE_FIELDS: [1]StrView = ["send_drops"]
+
+# Write the live cache entries, the in-flight hops and the drop counter.
+pub fn arp_snapshot(t: @ArpTable, now_ms: u64, w: @&SnapWriter) -> Result<(), SnapError>
+    for i in 0..ARP_CACHE_CAP
+        if t.cache[i].live
+            w.begin(TAG_ARP_ENTRY)?
+            put_u64(w, AE_IP, t.cache[i].ip as u64)?
+            put_u64(w, AE_MAC, mac_to_num(t.cache[i].mac))?
+            put_u64(w, AE_AGE, since(t.cache[i].last_used, now_ms))?
+            w.end()?
+    for i in 0..ARP_HOP_CAP
+        if t.hops[i].live
+            w.begin(TAG_ARP_HOP)?
+            put_u64(w, AH_IP, t.hops[i].ip as u64)?
+            put_u64(w, AH_PENDING, t.hops[i].pending as u64)?
+            put_u64(w, AH_RETRIES, t.hops[i].retries as u64)?
+            put_u64(w, AH_RETRY_IN, until(t.hops[i].next_retry, now_ms))?
+            w.end()?
+    w.begin(TAG_ARP_STATE)?
+    put_u64(w, AS_DROPS, t.send_drops)?
+    w.end()
+
+fn arp_has(t: @ArpTable, ip: u32) -> bool
+    for i in 0..ARP_CACHE_CAP
+        if t.cache[i].live and t.cache[i].ip == ip
+            return true
+    false
+
+fn arp_has_hop(t: @ArpTable, ip: u32) -> bool
+    for i in 0..ARP_HOP_CAP
+        if t.hops[i].live and t.hops[i].ip == ip
+            return true
+    false
+
+# Take `body` if `tag` is an ARP record. True when it was.
+pub fn arp_restore_record(
+    t: @&ArpTable, tag: u16, body: [u8], now_ms: u64
+) -> Result<bool, RestoreError>
+    var f: Fields
+    if tag == TAG_ARP_ENTRY
+        let names: [StrView] = @ARP_ENTRY_FIELDS
+        snap_refused(f.load(body, names, 2))?
+        let ip = f.num(AE_IP, 0) as u32
+        if arp_has(t, ip)
+            return Err(RestoreError.DuplicateTuple)
+        for i in 0..ARP_CACHE_CAP
+            if not t.cache[i].live
+                t.cache[i].ip = ip
+                t.cache[i].mac = mac_from_num(f.num(AE_MAC, 0))
+                t.cache[i].last_used = moment_from(f.num(AE_AGE, 0), now_ms)
+                t.cache[i].live = true
+                return Ok(true)
+        return Err(RestoreError.TableFull)
+    if tag == TAG_ARP_HOP
+        let names: [StrView] = @ARP_HOP_FIELDS
+        snap_refused(f.load(body, names, 1))?
+        let ip = f.num(AH_IP, 0) as u32
+        let pending = f.num(AH_PENDING, 0)
+        let retries = f.num(AH_RETRIES, 0)
+        if pending > ARP_PENDING_CAP as u64 or retries > ARP_RETRY_LIMIT as u64
+            return Err(RestoreError.BufferBounds)
+        if arp_has_hop(t, ip)
+            return Err(RestoreError.DuplicateTuple)
+        for i in 0..ARP_HOP_CAP
+            if not t.hops[i].live
+                t.hops[i].ip = ip
+                t.hops[i].pending = pending as i64
+                t.hops[i].retries = retries as i64
+                t.hops[i].next_retry = now_ms + f.num(AH_RETRY_IN, 0)
+                t.hops[i].live = true
+                return Ok(true)
+        return Err(RestoreError.TableFull)
+    if tag == TAG_ARP_STATE
+        let names: [StrView] = @ARP_STATE_FIELDS
+        snap_refused(f.load(body, names, 0))?
+        t.send_drops = f.num(AS_DROPS, 0)
+        return Ok(true)
+    Ok(false)
+
+# Restore every ARP record of `snap` into `t`, which is reset first.
+pub fn arp_restore(t: @&ArpTable, snap: [u8], now_ms: u64) -> Result<(), RestoreError>
+    t.init()
+    let r = restore_each_arp(t, snap, now_ms)
+    match r
+        Ok(_) => pass
+        Err(_) => t.init()
+    r
+
+fn restore_each_arp(t: @&ArpTable, snap: [u8], now_ms: u64) -> Result<(), RestoreError>
+    var reader = match snap_reader(snap)
+        Ok(r) => r
+        Err(e) => return Err(RestoreError.Snap(e))
+    loop
+        let rec = match next_record(@&reader)?
+            Some(r) => r
+            None => break
+        arp_restore_record(t, rec.type_tag, rec.body, now_ms)?
+    Ok(())
+
+# ---------------------------------------------------------------------------
+# Datagram endpoints and port allocations
+
+const PE_ATT: i64 = 1
+const PE_HANDLE: i64 = 2
+const PE_PORT: i64 = 3
+const PORT_FIELDS: [3]StrView = ["att", "handle", "port"]
+
+const PA_ATT: i64 = 1
+const PA_NEXT_HANDLE: i64 = 2
+const PORT_ATT_FIELDS: [2]StrView = ["att", "next_handle"]
+
+const PS_RNG: i64 = 1
+const PORT_STATE_FIELDS: [1]StrView = ["rng"]
+
+# Write every live endpoint, each attachment's next handle and the port
+# generator.
+pub fn ports_snapshot(p: @AppPorts, w: @&SnapWriter) -> Result<(), SnapError>
+    for a in 0..APP_ATTACH_CAP
+        w.begin(TAG_PORT_ATT)?
+        put_u64(w, PA_ATT, a as u64)?
+        put_u64(w, PA_NEXT_HANDLE, p.next_handle[a] as u64)?
+        w.end()?
+    for i in 0..APP_ENDPOINT_CAP
+        if p.eps[i].live
+            w.begin(TAG_PORT)?
+            put_u64(w, PE_ATT, p.eps[i].att as u64)?
+            put_u64(w, PE_HANDLE, p.eps[i].handle as u64)?
+            put_u64(w, PE_PORT, p.eps[i].port as u64)?
+            w.end()?
+    w.begin(TAG_PORT_STATE)?
+    put_u64(w, PS_RNG, p.rng as u64)?
+    w.end()
+
+# Take `body` if `tag` is a port record. True when it was.
+pub fn ports_restore_record(p: @&AppPorts, tag: u16, body: [u8]) -> Result<bool, RestoreError>
+    var f: Fields
+    if tag == TAG_PORT_ATT
+        let names: [StrView] = @PORT_ATT_FIELDS
+        snap_refused(f.load(body, names, 2))?
+        let att = f.num(PA_ATT, 0)
+        let next = f.num(PA_NEXT_HANDLE, 0)
+        if att >= APP_ATTACH_CAP as u64 or next == 0 or next > 0xFFFF_FFFF
+            return Err(RestoreError.BufferBounds)
+        p.next_handle[att as i64] = next as u32
+        return Ok(true)
+    if tag == TAG_PORT
+        let names: [StrView] = @PORT_FIELDS
+        snap_refused(f.load(body, names, 3))?
+        let att = f.num(PE_ATT, 0)
+        let port = f.num(PE_PORT, 0)
+        if att >= APP_ATTACH_CAP as u64 or port == 0 or port > 0xFFFF
+            return Err(RestoreError.BufferBounds)
+        if p.live_count(att as i64) >= MAX_ENDPOINTS
+            return Err(RestoreError.TableFull)
+        for i in 0..APP_ENDPOINT_CAP
+            if p.eps[i].live and p.eps[i].port == port as u16
+                return Err(RestoreError.DuplicateTuple)
+        for i in 0..APP_ENDPOINT_CAP
+            if not p.eps[i].live
+                p.eps[i].att = att as i64
+                p.eps[i].handle = f.num(PE_HANDLE, 0) as u32
+                p.eps[i].port = port as u16
+                p.eps[i].live = true
+                return Ok(true)
+        return Err(RestoreError.TableFull)
+    if tag == TAG_PORT_STATE
+        let names: [StrView] = @PORT_STATE_FIELDS
+        snap_refused(f.load(body, names, 0))?
+        p.rng = f.num(PS_RNG, 0) as u32
+        return Ok(true)
+    Ok(false)
+
+# After every record: no endpoint holds a handle its attachment will hand
+# out again.
+pub fn ports_check(p: @AppPorts) -> Result<(), RestoreError>
+    for i in 0..APP_ENDPOINT_CAP
+        if p.eps[i].live and p.eps[i].handle >= p.next_handle[p.eps[i].att]
+            return Err(RestoreError.BufferBounds)
+    Ok(())
+
+# Restore every port record of `snap` into `p`, which is reset first (its
+# generator keeps `seed` unless the snapshot carries one).
+pub fn ports_restore(p: @&AppPorts, snap: [u8], seed: u32) -> Result<(), RestoreError>
+    p.init(seed)
+    let r = restore_each_ports(p, snap)
+    match r
+        Ok(_) => pass
+        Err(_) => p.init(seed)
+    r
+
+fn restore_each_ports(p: @&AppPorts, snap: [u8]) -> Result<(), RestoreError>
+    var reader = match snap_reader(snap)
+        Ok(r) => r
+        Err(e) => return Err(RestoreError.Snap(e))
+    loop
+        let rec = match next_record(@&reader)?
+            Some(r) => r
+            None => break
+        ports_restore_record(p, rec.type_tag, rec.body)?
+    ports_check(p)
+
+# ---------------------------------------------------------------------------
+# DHCP
+
+const D_STATE: i64 = 1
+const D_XID: i64 = 2
+const D_CHADDR: i64 = 3
+const D_OFFERED: i64 = 4
+const D_SERVER: i64 = 5
+const D_RTO: i64 = 6
+const D_DEADLINE_IN: i64 = 7
+const D_SENT_AGE: i64 = 8
+const D_T1_IN: i64 = 9
+const D_T2_IN: i64 = 10
+const D_EXPIRES_IN: i64 = 11
+const D_L_ADDR: i64 = 12
+const D_L_SERVER: i64 = 13
+const D_L_NETMASK: i64 = 14
+const D_L_ROUTER: i64 = 15
+const D_L_SECS: i64 = 16
+const D_L_DNS: i64 = 17
+const D_L_NTP: i64 = 18
+const D_L_SEARCH: i64 = 19
+const D_REQUIRED: i64 = 2
+const DHCP_FIELDS: [19]StrView = [
+    "state", "xid", "chaddr", "offered", "server", "rto", "deadline_in", "sent_age",
+    "t1_in", "t2_in", "expires_in", "lease_addr", "lease_server", "lease_netmask",
+    "lease_router", "lease_secs", "lease_dns", "lease_ntp", "lease_search",
+]
+
+fn dhcp_state_code(s: DhcpState) -> u64
+    match s
+        Idle => 0
+        Selecting => 1
+        Requesting => 2
+        Bound => 3
+        Renewing => 4
+        Rebinding => 5
+
+fn dhcp_state_from(n: u64) -> Option<DhcpState>
+    match n
+        0 => Some(DhcpState.Idle)
+        1 => Some(DhcpState.Selecting)
+        2 => Some(DhcpState.Requesting)
+        3 => Some(DhcpState.Bound)
+        4 => Some(DhcpState.Renewing)
+        5 => Some(DhcpState.Rebinding)
+        _ => None
+
+fn put_u32_list(
+    w: @&SnapWriter, tag: i64, addrs: [ADDR_LIST_MAX]u32, count: i64
+) -> Result<(), SnapError>
+    if count == 0
+        return Ok(())
+    var raw: [ADDR_LIST_MAX * BYTES_PER_ADDR]u8 = [0; ADDR_LIST_MAX * BYTES_PER_ADDR]
+    for i in 0..count
+        for b in 0..BYTES_PER_ADDR
+            raw[i * BYTES_PER_ADDR + b] = ((addrs[i] >> ((3 - b) * 8)) & 0xFF) as u8
+    let all: [u8] = @raw
+    w.put_bytes(tag as u16, all[0..count * BYTES_PER_ADDR])
+
+# Write the client's state machine, its timers and its lease.
+pub fn dhcp_snapshot(c: @DhcpClient, now_ms: u64, w: @&SnapWriter) -> Result<(), SnapError>
+    w.begin(TAG_DHCP)?
+    put_u64(w, D_STATE, dhcp_state_code(c.state))?
+    put_u64(w, D_XID, c.xid as u64)?
+    put_u64(w, D_CHADDR, mac_to_num(c.chaddr))?
+    put_u64(w, D_OFFERED, c.offered as u64)?
+    match c.server
+        Some(s) => put_u64(w, D_SERVER, s as u64)?
+        None => pass
+    put_u64(w, D_RTO, c.rto_ms)?
+    match c.deadline
+        Some(d) => put_u64(w, D_DEADLINE_IN, until(d, now_ms))?
+        None => pass
+    put_u64(w, D_SENT_AGE, since(c.sent_at, now_ms))?
+    put_opt(w, D_T1_IN as u16, rel_opt(c.t1_at, now_ms, DHCP_NEVER))?
+    put_opt(w, D_T2_IN as u16, rel_opt(c.t2_at, now_ms, DHCP_NEVER))?
+    put_opt(w, D_EXPIRES_IN as u16, rel_opt(c.expires_at, now_ms, DHCP_NEVER))?
+    match c.lease
+        Some(l) =>
+            put_u64(w, D_L_ADDR, l.addr as u64)?
+            put_u64(w, D_L_SERVER, l.server as u64)?
+            match l.netmask
+                Some(m) => put_u64(w, D_L_NETMASK, m as u64)?
+                None => pass
+            match l.router
+                Some(r) => put_u64(w, D_L_ROUTER, r as u64)?
+                None => pass
+            put_u64(w, D_L_SECS, l.lease_secs as u64)?
+            put_u32_list(w, D_L_DNS, l.dns.addrs, l.dns.count)?
+            put_u32_list(w, D_L_NTP, l.ntp.addrs, l.ntp.count)?
+            if l.search.len > 0
+                let all: [u8] = @l.search.bytes
+                w.put_bytes(D_L_SEARCH as u16, all[0..l.search.len])?
+        None => pass
+    w.end()
+
+fn opt_u32(o: Option<u64>) -> Option<u32>
+    match o
+        Some(v) => Some(v as u32)
+        None => None
+
+fn read_u32_list(raw: Option<[u8]>, addrs: @&[ADDR_LIST_MAX]u32) -> Result<i64, RestoreError>
+    let bytes = match raw
+        Some(b) => b
+        None => return Ok(0)
+    if bytes.len % BYTES_PER_ADDR != 0 or bytes.len > ADDR_LIST_MAX * BYTES_PER_ADDR
+        return Err(RestoreError.BufferBounds)
+    let n = bytes.len / BYTES_PER_ADDR
+    for i in 0..n
+        var v: u32 = 0
+        for b in 0..BYTES_PER_ADDR
+            v = (v << 8) | (bytes[i * BYTES_PER_ADDR + b] as u32)
+        addrs[i] = v
+    Ok(n)
+
+# Take `body` if `tag` is the DHCP record. True when it was. The client keeps
+# nothing it was built with but what the record names.
+pub fn dhcp_restore_record(
+    c: @&DhcpClient, tag: u16, body: [u8], now_ms: u64
+) -> Result<bool, RestoreError>
+    if tag != TAG_DHCP
+        return Ok(false)
+    var f: Fields
+    let names: [StrView] = @DHCP_FIELDS
+    snap_refused(f.load(body, names, D_REQUIRED))?
+    let state = match dhcp_state_from(f.num(D_STATE, 0))
+        Some(s) => s
+        None => return Err(RestoreError.BadState)
+    let has_lease = f.opt(D_L_ADDR).is_some()
+    let needs_lease = match state
+        Bound | Renewing | Rebinding => true
+        Idle | Selecting | Requesting => false
+    if needs_lease and not has_lease
+        return Err(RestoreError.BadState)
+    c.state = state
+    c.xid = f.num(D_XID, 0) as u32
+    c.chaddr = mac_from_num(f.num(D_CHADDR, 0))
+    c.offered = f.num(D_OFFERED, 0) as u32
+    c.server = opt_u32(f.opt(D_SERVER))
+    c.rto_ms = f.num(D_RTO, c.rto_ms)
+    c.deadline = deadline_from(f.opt(D_DEADLINE_IN), now_ms)
+    c.sent_at = moment_from(f.num(D_SENT_AGE, 0), now_ms)
+    c.t1_at = abs_or(f.opt(D_T1_IN), now_ms, DHCP_NEVER)
+    c.t2_at = abs_or(f.opt(D_T2_IN), now_ms, DHCP_NEVER)
+    c.expires_at = abs_or(f.opt(D_EXPIRES_IN), now_ms, DHCP_NEVER)
+    c.lease = None
+    if has_lease
+        var l: DhcpLease
+        l.addr = f.num(D_L_ADDR, 0) as u32
+        l.server = f.num(D_L_SERVER, 0) as u32
+        l.netmask = opt_u32(f.opt(D_L_NETMASK))
+        l.router = opt_u32(f.opt(D_L_ROUTER))
+        l.lease_secs = f.num(D_L_SECS, 0) as u32
+        l.dns.count = read_u32_list(f.bytes(D_L_DNS, body), @&l.dns.addrs)?
+        l.ntp.count = read_u32_list(f.bytes(D_L_NTP, body), @&l.ntp.addrs)?
+        l.search.len = 0
+        match f.bytes(D_L_SEARCH, body)
+            Some(s) =>
+                if s.len > DNS_SEARCH_MAX
+                    return Err(RestoreError.BufferBounds)
+                let dst: [u8] = @l.search.bytes
+                dst[0..s.len].copy_from(s)
+                l.search.len = s.len
+            None => pass
+        c.lease = Some(l)
+    Ok(true)
+
+# Restore the DHCP record of `snap` into `c`. A snapshot with none leaves
+# `c` as it was.
+pub fn dhcp_restore(c: @&DhcpClient, snap: [u8], now_ms: u64) -> Result<(), RestoreError>
+    var reader = match snap_reader(snap)
+        Ok(r) => r
+        Err(e) => return Err(RestoreError.Snap(e))
+    loop
+        let rec = match next_record(@&reader)?
+            Some(r) => r
+            None => break
+        dhcp_restore_record(c, rec.type_tag, rec.body, now_ms)?
+    Ok(())
+
+# ---------------------------------------------------------------------------
+# IPv6 neighbour cache and routers
+
+const N_ADDR: i64 = 1
+const N_MAC: i64 = 2
+const N_STATE: i64 = 3
+const N_ROUTER: i64 = 4
+const N_DEADLINE_IN: i64 = 5
+const N_SOLICIT: i64 = 6
+const N_REACHABLE: i64 = 7
+const N_RETRANS: i64 = 8
+const N_AGE: i64 = 9
+const NEIGHBOR_FIELDS: [9]StrView = [
+    "addr", "mac", "state", "router", "deadline_in", "solicit", "reachable_time",
+    "retrans_timer", "age",
+]
+
+const R_ADDR: i64 = 1
+const R_PREFERENCE: i64 = 2
+const R_DEADLINE_IN: i64 = 3
+const ROUTER_FIELDS: [3]StrView = ["addr", "preference", "deadline_in"]
+
+const NS_RNG: i64 = 1
+const NS_REACHABLE: i64 = 2
+const NS_RETRANS: i64 = 3
+const NS_QUEUE_DROPS: i64 = 4
+const NS_SEND_DROPS: i64 = 5
+const NEIGHBOR_STATE_FIELDS: [5]StrView = [
+    "rng", "reachable_time", "retrans_timer", "queue_drops", "send_drops",
+]
+
+fn neighbor_state_code(s: NeighborState) -> u64
+    match s
+        Incomplete => 0
+        Reachable => 1
+        Stale => 2
+        Delay => 3
+        Probe => 4
+
+fn neighbor_state_from(n: u64) -> Option<NeighborState>
+    match n
+        0 => Some(NeighborState.Incomplete)
+        1 => Some(NeighborState.Reachable)
+        2 => Some(NeighborState.Stale)
+        3 => Some(NeighborState.Delay)
+        4 => Some(NeighborState.Probe)
+        _ => None
+
+fn preference_code(p: RouterPreference) -> u64
+    match p
+        Medium => 0
+        High => 1
+        Low => 2
+        Reserved => 3
+
+fn preference_from(n: u64) -> Option<RouterPreference>
+    match n
+        0 => Some(RouterPreference.Medium)
+        1 => Some(RouterPreference.High)
+        2 => Some(RouterPreference.Low)
+        3 => Some(RouterPreference.Reserved)
+        _ => None
+
+# Write every live neighbour and router and the table's timing and counters.
+# Packets queued behind an unresolved neighbour are not written.
+pub fn neighbor_snapshot(t: @NeighborTable, now_ms: u64, w: @&SnapWriter) -> Result<(), SnapError>
+    for i in 0..NEIGHBOR_CACHE_CAP
+        if t.entries[i].live
+            w.begin(TAG_NEIGHBOR)?
+            put_ip6(w, N_ADDR, t.entries[i].addr)?
+            put_u64(w, N_MAC, mac_to_num(t.entries[i].mac))?
+            put_u64(w, N_STATE, neighbor_state_code(t.entries[i].state))?
+            put_flag(w, N_ROUTER, t.entries[i].router)?
+            put_u64(w, N_DEADLINE_IN, until(t.entries[i].deadline, now_ms))?
+            put_u64(w, N_SOLICIT, t.entries[i].solicit as u64)?
+            put_u64(w, N_REACHABLE, t.entries[i].reachable_time as u64)?
+            put_u64(w, N_RETRANS, t.entries[i].retrans_timer as u64)?
+            put_u64(w, N_AGE, since(t.entries[i].last_used, now_ms))?
+            w.end()?
+    for i in 0..NEIGHBOR_ROUTER_CAP
+        if t.routers[i].live
+            w.begin(TAG_ROUTER)?
+            put_ip6(w, R_ADDR, t.routers[i].addr)?
+            put_u64(w, R_PREFERENCE, preference_code(t.routers[i].preference))?
+            put_u64(w, R_DEADLINE_IN, until(t.routers[i].deadline, now_ms))?
+            w.end()?
+    w.begin(TAG_NEIGHBOR_STATE)?
+    put_u64(w, NS_RNG, t.rng.state)?
+    put_u64(w, NS_REACHABLE, t.reachable_time as u64)?
+    put_u64(w, NS_RETRANS, t.retrans_timer as u64)?
+    put_u64(w, NS_QUEUE_DROPS, t.queue_drops as u64)?
+    put_u64(w, NS_SEND_DROPS, t.send_drops as u64)?
+    w.end()
+
+fn neighbor_has(t: @NeighborTable, a: @Ipv6Addr) -> bool
+    for i in 0..NEIGHBOR_CACHE_CAP
+        if t.entries[i].live and t.entries[i].addr.equals(a)
+            return true
+    false
+
+fn router_has(t: @NeighborTable, a: @Ipv6Addr) -> bool
+    for i in 0..NEIGHBOR_ROUTER_CAP
+        if t.routers[i].live and t.routers[i].addr.equals(a)
+            return true
+    false
+
+# Take `body` if `tag` is a neighbour record. True when it was. `t` must be
+# a table whose slots are all free.
+pub fn neighbor_restore_record(
+    t: @&NeighborTable, tag: u16, body: [u8], now_ms: u64
+) -> Result<bool, RestoreError>
+    var f: Fields
+    if tag == TAG_NEIGHBOR
+        let names: [StrView] = @NEIGHBOR_FIELDS
+        snap_refused(f.load(body, names, 3))?
+        let addr = ip6_field(@f, N_ADDR, body)?
+        let state = match neighbor_state_from(f.num(N_STATE, 0))
+            Some(s) => s
+            None => return Err(RestoreError.BadState)
+        if neighbor_has(t, @addr)
+            return Err(RestoreError.DuplicateTuple)
+        for i in 0..NEIGHBOR_CACHE_CAP
+            if not t.entries[i].live
+                t.entries[i].addr = addr
+                t.entries[i].mac = mac_from_num(f.num(N_MAC, 0))
+                t.entries[i].state = state
+                t.entries[i].router = f.num(N_ROUTER, 0) != 0
+                t.entries[i].deadline = now_ms + f.num(N_DEADLINE_IN, 0)
+                t.entries[i].solicit = f.num(N_SOLICIT, 0) as i64
+                t.entries[i].reachable_time = f.num(N_REACHABLE, t.reachable_time as u64) as u32
+                t.entries[i].retrans_timer = f.num(N_RETRANS, t.retrans_timer as u64) as u32
+                t.entries[i].last_used = moment_from(f.num(N_AGE, 0), now_ms)
+                t.entries[i].pending_head = 0
+                t.entries[i].pending_count = 0
+                t.entries[i].live = true
+                return Ok(true)
+        return Err(RestoreError.TableFull)
+    if tag == TAG_ROUTER
+        let names: [StrView] = @ROUTER_FIELDS
+        snap_refused(f.load(body, names, 1))?
+        let addr = ip6_field(@f, R_ADDR, body)?
+        let pref = match preference_from(f.num(R_PREFERENCE, 0))
+            Some(p) => p
+            None => return Err(RestoreError.BadState)
+        if router_has(t, @addr)
+            return Err(RestoreError.DuplicateTuple)
+        for i in 0..NEIGHBOR_ROUTER_CAP
+            if not t.routers[i].live
+                t.routers[i].addr = addr
+                t.routers[i].preference = pref
+                t.routers[i].deadline = now_ms + f.num(R_DEADLINE_IN, 0)
+                t.routers[i].live = true
+                return Ok(true)
+        return Err(RestoreError.TableFull)
+    if tag == TAG_NEIGHBOR_STATE
+        let names: [StrView] = @NEIGHBOR_STATE_FIELDS
+        snap_refused(f.load(body, names, 0))?
+        t.rng.state = f.num(NS_RNG, t.rng.state)
+        t.reachable_time = f.num(NS_REACHABLE, t.reachable_time as u64) as u32
+        t.retrans_timer = f.num(NS_RETRANS, t.retrans_timer as u64) as u32
+        t.queue_drops = f.num(NS_QUEUE_DROPS, 0) as i64
+        t.send_drops = f.num(NS_SEND_DROPS, 0) as i64
+        return Ok(true)
+    Ok(false)
+
+fn neighbor_clear(t: @&NeighborTable)
+    for i in 0..NEIGHBOR_CACHE_CAP
+        t.entries[i].live = false
+    for i in 0..NEIGHBOR_ROUTER_CAP
+        t.routers[i].live = false
+
+# Restore every neighbour record of `snap` into `t`, which is emptied first.
+pub fn neighbor_restore(t: @&NeighborTable, snap: [u8], now_ms: u64) -> Result<(), RestoreError>
+    neighbor_clear(t)
+    let r = restore_each_neighbor(t, snap, now_ms)
+    match r
+        Ok(_) => pass
+        Err(_) => neighbor_clear(t)
+    r
+
+fn restore_each_neighbor(t: @&NeighborTable, snap: [u8], now_ms: u64) -> Result<(), RestoreError>
+    var reader = match snap_reader(snap)
+        Ok(r) => r
+        Err(e) => return Err(RestoreError.Snap(e))
+    loop
+        let rec = match next_record(@&reader)?
+            Some(r) => r
+            None => break
+        neighbor_restore_record(t, rec.type_tag, rec.body, now_ms)?
+    Ok(())
+
+# ---------------------------------------------------------------------------
+# SLAAC addresses
+
+const S_ADDR: i64 = 1
+const S_PREFIX_LEN: i64 = 2
+const S_SOURCE: i64 = 3
+const S_ON_LINK: i64 = 4
+const S_STATE: i64 = 5
+const S_PREFERRED_IN: i64 = 6
+const S_VALID_IN: i64 = 7
+const S_DAD_LEFT: i64 = 8
+const S_DAD_DUE_IN: i64 = 9
+const S_DAD_DONE_IN: i64 = 10
+const SLAAC_ADDR_FIELDS: [10]StrView = [
+    "addr", "prefix_len", "source", "on_link", "state", "preferred_in", "valid_in",
+    "dad_sends_left", "dad_due_in", "dad_done_in",
+]
+
+const SS_RS_DUE_IN: i64 = 1
+const SS_RS_LEFT: i64 = 2
+const SS_DROPPED: i64 = 3
+const SLAAC_STATE_FIELDS: [3]StrView = ["rs_due_in", "rs_left", "dropped"]
+
+fn slaac_state_code(s: SlaacState) -> u64
+    match s
+        Tentative => 0
+        Preferred => 1
+        Deprecated => 2
+        Duplicate => 3
+
+fn slaac_state_from(n: u64) -> Option<SlaacState>
+    match n
+        0 => Some(SlaacState.Tentative)
+        1 => Some(SlaacState.Preferred)
+        2 => Some(SlaacState.Deprecated)
+        3 => Some(SlaacState.Duplicate)
+        _ => None
+
+fn slaac_source_code(s: SlaacSource) -> u64
+    match s
+        LinkLocal => 0
+        RouterAdvertisement => 1
+
+fn slaac_source_from(n: u64) -> Option<SlaacSource>
+    match n
+        0 => Some(SlaacSource.LinkLocal)
+        1 => Some(SlaacSource.RouterAdvertisement)
+        _ => None
+
+# Write the address table and the router-solicitation schedule. The secret
+# and identifier settings in `Slaac.config` are the successor's own.
+pub fn slaac_snapshot(s: @Slaac, now_ms: u64, w: @&SnapWriter) -> Result<(), SnapError>
+    for i in 0..s.count
+        let a = @s.addresses[i]
+        w.begin(TAG_SLAAC_ADDR)?
+        put_ip6(w, S_ADDR, a.addr)?
+        put_u64(w, S_PREFIX_LEN, a.prefix_len as u64)?
+        put_u64(w, S_SOURCE, slaac_source_code(a.source))?
+        put_flag(w, S_ON_LINK, a.on_link)?
+        put_u64(w, S_STATE, slaac_state_code(a.state))?
+        put_opt(w, S_PREFERRED_IN as u16, rel_opt(a.preferred_until, now_ms, SLAAC_INFINITE_MS))?
+        put_opt(w, S_VALID_IN as u16, rel_opt(a.valid_until, now_ms, SLAAC_INFINITE_MS))?
+        put_u64(w, S_DAD_LEFT, a.dad_sends_left as u64)?
+        put_u64(w, S_DAD_DUE_IN, until(a.dad_due, now_ms))?
+        put_u64(w, S_DAD_DONE_IN, until(a.dad_done, now_ms))?
+        w.end()?
+    w.begin(TAG_SLAAC_STATE)?
+    put_u64(w, SS_RS_DUE_IN, until(s.rs_due, now_ms))?
+    put_u64(w, SS_RS_LEFT, s.rs_left as u64)?
+    put_u64(w, SS_DROPPED, s.dropped as u64)?
+    w.end()
+
+# Take `body` if `tag` is a SLAAC record. True when it was.
+pub fn slaac_restore_record(
+    s: @&Slaac, tag: u16, body: [u8], now_ms: u64
+) -> Result<bool, RestoreError>
+    var f: Fields
+    if tag == TAG_SLAAC_ADDR
+        let names: [StrView] = @SLAAC_ADDR_FIELDS
+        snap_refused(f.load(body, names, 5))?
+        let addr = ip6_field(@f, S_ADDR, body)?
+        let state = match slaac_state_from(f.num(S_STATE, 0))
+            Some(v) => v
+            None => return Err(RestoreError.BadState)
+        let source = match slaac_source_from(f.num(S_SOURCE, 0))
+            Some(v) => v
+            None => return Err(RestoreError.BadState)
+        let prefix_len = f.num(S_PREFIX_LEN, 0)
+        if prefix_len > 128
+            return Err(RestoreError.BufferBounds)
+        if s.count >= SLAAC_MAX_ADDRESSES
+            return Err(RestoreError.TableFull)
+        for i in 0..s.count
+            if s.addresses[i].addr.equals(@addr)
+                return Err(RestoreError.DuplicateTuple)
+        let at = s.count
+        s.addresses[at].addr = addr
+        s.addresses[at].prefix_len = prefix_len as u8
+        s.addresses[at].source = source
+        s.addresses[at].on_link = f.num(S_ON_LINK, 0) != 0
+        s.addresses[at].state = state
+        s.addresses[at].preferred_until = abs_or(f.opt(S_PREFERRED_IN), now_ms, SLAAC_INFINITE_MS)
+        s.addresses[at].valid_until = abs_or(f.opt(S_VALID_IN), now_ms, SLAAC_INFINITE_MS)
+        s.addresses[at].dad_sends_left = f.num(S_DAD_LEFT, 0) as u8
+        s.addresses[at].dad_due = now_ms + f.num(S_DAD_DUE_IN, 0)
+        s.addresses[at].dad_done = now_ms + f.num(S_DAD_DONE_IN, 0)
+        s.count += 1
+        return Ok(true)
+    if tag == TAG_SLAAC_STATE
+        let names: [StrView] = @SLAAC_STATE_FIELDS
+        snap_refused(f.load(body, names, 0))?
+        s.rs_due = now_ms + f.num(SS_RS_DUE_IN, 0)
+        s.rs_left = f.num(SS_RS_LEFT, 0) as i32
+        s.dropped = f.num(SS_DROPPED, 0) as i64
+        return Ok(true)
+    Ok(false)
+
+# Restore every SLAAC record of `snap` into `s`, whose address table is
+# emptied first and whose configuration is kept.
+pub fn slaac_restore(s: @&Slaac, snap: [u8], now_ms: u64) -> Result<(), RestoreError>
+    s.count = 0
+    let r = restore_each_slaac(s, snap, now_ms)
+    match r
+        Ok(_) => pass
+        Err(_) => s.count = 0
+    r
+
+fn restore_each_slaac(s: @&Slaac, snap: [u8], now_ms: u64) -> Result<(), RestoreError>
+    var reader = match snap_reader(snap)
+        Ok(r) => r
+        Err(e) => return Err(RestoreError.Snap(e))
+    loop
+        let rec = match next_record(@&reader)?
+            Some(r) => r
+            None => break
+        slaac_restore_record(s, rec.type_tag, rec.body, now_ms)?
+    Ok(())

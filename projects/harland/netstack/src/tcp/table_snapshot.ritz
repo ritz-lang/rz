@@ -1,0 +1,135 @@
+# Harland netstack: the TCP connection table's snapshot and restore
+# (docs/NETD_LIVE_SWAP.md section 2)
+#
+# Every live connection of a ConnTable as the records tcp/snapshot.ritz
+# writes, then its listeners. A restore fills the slots the snapshot names,
+# checks each connection once all its records are in, and on any refusal
+# removes what it inserted, so the table is as it was. A caller that has
+# other records to read in the same pass (netsvc) feeds each record to
+# `table_restore_record` and ends with `table_restore_finish`.
+
+import ritzlib.net_addr { IpAddr }
+import ritzlib.result { Result }
+import ritzlib.snapshot { SnapError, SnapWriter, snap_reader }
+import ritzlib.strview { StrView }
+import netstack.snap { Fields, RestoreError, put_ip, put_u64, snap_refused }
+import netstack.tcp.conn { Conn }
+import netstack.tcp.snapshot {
+    conn_snapshot, conn_restore, conn_restore_send, conn_restore_ooo, conn_check, data_slot,
+    ip_field, TAG_CONN, TAG_SEND, TAG_OOO,
+}
+import netstack.tcp.table { ConnTable, MAX_CONN, MAX_LISTENERS }
+
+pub const TAG_LISTENER: u16 = 0x13
+
+# The slots a restore filled so far and the send bytes each declared.
+pub struct Pending
+    inserted: [MAX_CONN]bool
+    declared: [MAX_CONN]i64
+
+# TAG_LISTENER fields.
+const L_IP: i64 = 1
+const L_PORT: i64 = 2
+const L_BACKLOG: i64 = 3
+const LISTENER_FIELDS: [3]StrView = ["ip", "port", "backlog"]
+
+# Write every live connection and listener of `t` at time `now_ms`.
+pub fn table_snapshot(t: @ConnTable, now_ms: u64, w: @&SnapWriter) -> Result<(), SnapError>
+    for i in 0..MAX_CONN
+        if t.used[i]
+            conn_snapshot(@t.conns[i], i, now_ms, w)?
+    for i in 0..MAX_LISTENERS
+        if t.listeners[i].used
+            w.begin(TAG_LISTENER)?
+            put_ip(w, L_IP as u16, @t.listeners[i].local_ip)?
+            put_u64(w, L_PORT, t.listeners[i].port as u64)?
+            put_u64(w, L_BACKLOG, t.listeners[i].backlog as u64)?
+            w.end()?
+    Ok(())
+
+# Take `body` if `tag` is a TCP record. True when it was. `pend` follows the
+# slots filled; `table_restore_finish` checks them once every record is in.
+pub fn table_restore_record(
+    t: @&ConnTable, tag: u16, body: [u8], now_ms: u64,
+    pend: @&Pending
+) -> Result<bool, RestoreError>
+    if tag == TAG_CONN
+        var scratch: Conn
+        let r = conn_restore(@&scratch, body, now_ms)?
+        if r.slot < 0 or r.slot >= MAX_CONN
+            return Err(RestoreError.TableFull)
+        if t.used[r.slot]
+            return Err(RestoreError.SlotTaken)
+        let local_port = scratch.local_port
+        match t.lookup(@scratch.local_ip, local_port, @scratch.remote_ip, scratch.remote_port)
+            Some(_) =>
+                return Err(RestoreError.DuplicateTuple)
+            None => pass
+        t.conns[r.slot] = scratch
+        t.used[r.slot] = true
+        pend.inserted[r.slot] = true
+        pend.declared[r.slot] = r.send_len
+        return Ok(true)
+    else if tag == TAG_SEND or tag == TAG_OOO
+        let slot = data_slot(body)?
+        if slot < 0 or slot >= MAX_CONN or not pend.inserted[slot]
+            return Err(RestoreError.Orphan)
+        if tag == TAG_SEND
+            conn_restore_send(@&t.conns[slot], body)?
+        else
+            conn_restore_ooo(@&t.conns[slot], body)?
+        return Ok(true)
+    else if tag == TAG_LISTENER
+        let names: [StrView] = @LISTENER_FIELDS
+        var f: Fields
+        snap_refused(f.load(body, names, 3))?
+        let ip = ip_field(@f, L_IP, body)?
+        if not t.listen(ip, f.num(L_PORT, 0) as u16, f.num(L_BACKLOG, 0) as i64)
+            return Err(RestoreError.DuplicateTuple)
+        return Ok(true)
+    Ok(false)
+
+# The last word on every connection a restore filled.
+pub fn table_restore_finish(t: @ConnTable, pend: @Pending) -> Result<(), RestoreError>
+    for i in 0..MAX_CONN
+        if pend.inserted[i]
+            conn_check(@t.conns[i], pend.declared[i])?
+    Ok(())
+
+# Give back every connection a refused restore filled.
+pub fn table_rollback(t: @&ConnTable, pend: @Pending)
+    for i in 0..MAX_CONN
+        if pend.inserted[i]
+            t.remove(i)
+
+# An empty record of what a restore has filled.
+pub fn pending_new() -> Pending
+    Pending { inserted: [false; MAX_CONN], declared: [0; MAX_CONN] }
+
+# Restore the connections and listeners in `snap` into `t`, which must hold
+# no connection in the slots the snapshot names. On any refusal `t` is left as
+# it was: every connection this call inserted is removed again and its send
+# slot returned. Record types this build does not know are skipped.
+pub fn table_restore(t: @&ConnTable, snap: [u8], now_ms: u64) -> Result<(), RestoreError>
+    var pend = pending_new()
+    let result = table_restore_all(t, snap, now_ms, @&pend)
+    match result
+        Ok(_) => pass
+        Err(_) => table_rollback(t, @pend)
+    result
+
+fn table_restore_all(
+    t: @&ConnTable, snap: [u8], now_ms: u64, pend: @&Pending
+) -> Result<(), RestoreError>
+    var reader = match snap_reader(snap)
+        Ok(r) => r
+        Err(e) => return Err(RestoreError.Snap(e))
+    loop
+        let next = match reader.next()
+            Ok(n) => n
+            Err(e) => return Err(RestoreError.Snap(e))
+        let rec = match next
+            Some(rec) => rec
+            None => break
+        table_restore_record(t, rec.type_tag, rec.body, now_ms, pend)?
+    table_restore_finish(t, pend)

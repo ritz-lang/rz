@@ -1,0 +1,197 @@
+# The service's snapshot (src/netsvc_snapshot.ritz): a service restored from
+# another's snapshot has the same attachments, ring indices, owed replies,
+# listeners, connections and held bytes, and a snapshot whose tables
+# disagree is refused and leaves the service reset.
+
+import driver_abi.link { NetInfo }
+import nic.loopback { LoopNic }
+import netstack.dhcp { DhcpState }
+import netstack.ipv4 { ip_from_v4 }
+import netstack.tcp.conn { Conn, TcpState }
+import net_abi.app { APP_REGION_SIZE, APP_REQ_ARENA_OFF }
+import system.netsvc {
+    NetSvc, PingState, TCP_HOLD, g_tcp, g_hold_buf, g_hold_off, g_hold_len, tcp_hold_map,
+}
+import system.netsvc_snapshot { svc_snapshot, svc_restore }
+
+
+const TX_LIMIT: u32 = 32
+const APP_H: u64 = 21
+const APP_PID: u32 = 77
+const BUILD: u64 = 3
+const SNAP_NOW: u64 = 40000
+const RESTORE_NOW: u64 = 90000
+const SNAP_BUF: i64 = 16777216
+const LOCAL: u32 = 0x0A00020F
+const PEER: u32 = 0x0A000202
+const HELD: i64 = 100
+
+var g_page: [512]u64
+var g_svc: NetSvc<LoopNic>
+var g_app: [APP_REGION_SIZE / 8]u64
+var g_snap: [SNAP_BUF]u8
+
+fn link_info() -> NetInfo
+    NetInfo { mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], link_up: 1, device_type: 1, mtu: 1500 }
+
+[[test_helper]]
+fn fresh() -> @&NetSvc<LoopNic>
+    for i in 0..512
+        g_page[i] = 0
+    g_svc.nic.init(link_info(), TX_LIMIT)
+    match tcp_hold_map()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the holds map"
+    g_svc.init(@g_page as u64, 0x1234)
+    @&g_svc
+
+fn zero_app(r: u64)
+    let words = r as *u64
+    let n = (APP_REQ_ARENA_OFF / 8) as i64
+    for i in 0..n
+        *(words + i) = 0
+
+# An attached app whose request and event indices are mid-run, with a
+# reply owed across the FIFO's wrap, a connection holding unacked bytes,
+# held stream bytes across the hold ring's wrap and a listener.
+[[test_helper]]
+fn populated() -> @&NetSvc<LoopNic>
+    let svc = fresh()
+    let r = @g_app as u64
+    zero_app(r)
+    assert svc.attach(APP_H, r, APP_PID), "the app attaches"
+    let a = svc.app_slot(APP_H).unwrap()
+    svc.apps[a].req.read = 7
+    svc.apps[a].ev.write = 12
+    svc.apps[a].owed_head = 31
+    svc.apps[a].owed_count = 2
+    svc.apps[a].owed[31].kind = 5
+    svc.apps[a].owed[31].id = 900
+    svc.apps[a].owed[31].status = -22
+    svc.apps[a].owed[0].kind = 6
+    svc.apps[a].owed[0].id = 901
+    svc.apps[a].ping = PingState.Echo
+    svc.apps[a].ping_id = 4242
+    svc.apps[a].ping_deadline = SNAP_NOW + 800
+    assert svc.ports.bind(a, 5353).is_ok(), "an endpoint binds"
+    svc.dhcp.state = DhcpState.Idle
+    var c = Conn.new_active(ip_from_v4(LOCAL), 40000, ip_from_v4(PEER), 22, 1000, 3)
+    c.state = TcpState.Established
+    var data: [3000]u8 = [9; 3000]
+    let bytes: [u8] = @data
+    assert c.restore_send(bytes) == 3000, "unacknowledged bytes"
+    c.snd_nxt = 1000 +% 3000
+    c.snd_max = c.snd_nxt
+    let slot = g_tcp.insert(c).unwrap()
+    svc.tcp_slots[slot].att = a
+    svc.tcp_slots[slot].req = 77
+    svc.tcp_slots[slot].accepted = true
+    g_hold_off[slot] = TCP_HOLD - 10
+    g_hold_len[slot] = HELD
+    let hold: [u8] = g_hold_buf
+    for i in 0..HELD
+        var at = TCP_HOLD - 10 + i
+        if at >= TCP_HOLD
+            at = at - TCP_HOLD
+        hold[slot * TCP_HOLD + at] = (i + 1) as u8
+    svc.listeners[2].live = true
+    svc.listeners[2].att = a
+    svc.listeners[2].handle = 8
+    svc.listeners[2].port = 2222
+    svc.listeners[2].backlog = 20
+    svc.listeners[2].local_v4 = Some(LOCAL)
+    svc
+
+[[test_helper]]
+fn freeze(svc: @NetSvc<LoopNic>) -> i64
+    let out: [u8] = @g_snap
+    match svc_snapshot(svc, SNAP_NOW, out, BUILD)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the service snapshots"
+            0
+
+[[test]]
+fn test_restore_brings_back_attachments_rings_owed_listeners_and_holds() -> i32
+    let before = populated()
+    let a = before.app_slot(APP_H).unwrap()
+    let n = freeze(before)
+    let snap: [u8] = @g_snap
+    let svc = fresh()
+    match svc_restore(svc, snap[0..n], RESTORE_NOW)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the snapshot restores"
+    assert svc.app_slot(APP_H).unwrap_or(-1) == a, "the attachment is in its slot"
+    assert svc.apps[a].pid == APP_PID, "its process"
+    assert svc.apps[a].req.read == 7 and svc.apps[a].ev.write == 12, "its ring indices"
+    assert svc.apps[a].owed_count == 2 and svc.apps[a].owed_head == 31, "owed replies"
+    assert svc.apps[a].owed[31].id == 900 and svc.apps[a].owed[31].status == -22, "the first"
+    assert svc.apps[a].owed[0].id == 901, "the second, past the wrap"
+    assert svc.apps[a].ping_id == 4242, "the ping"
+    assert svc.apps[a].ping_deadline == RESTORE_NOW + 800, "its deadline re-arms"
+    assert svc.ports.owner(5353).is_some(), "the endpoint"
+    assert svc.listeners[2].live and svc.listeners[2].port == 2222, "the listener"
+    assert svc.listeners[2].local_v4.unwrap_or(0) == LOCAL, "its address"
+    assert g_tcp.count() == 1, "the connection"
+    assert g_tcp.conn(0).send_unacked().len == 3000, "its unacknowledged bytes"
+    assert svc.tcp_slots[0].att == a and svc.tcp_slots[0].req == 77, "its attachment"
+    assert svc.tcp_slots[0].accepted, "its flags"
+    assert g_hold_len[0] == HELD, "held bytes"
+    let hold: [u8] = g_hold_buf
+    assert hold[g_hold_off[0]] == 1 and hold[g_hold_off[0] + HELD - 1] == HELD as u8, "in order"
+    0
+
+[[test]]
+fn test_restore_refuses_a_connection_whose_attachment_is_gone() -> i32
+    let before = populated()
+    before.tcp_slots[0].att = 5
+    let n = freeze(before)
+    let snap: [u8] = @g_snap
+    let svc = fresh()
+    match svc_restore(svc, snap[0..n], RESTORE_NOW)
+        Err(e) =>
+            match e
+                Orphan => pass
+                _ =>
+                    assert false, "Orphan"
+        Ok(_) =>
+            assert false, "refused"
+    assert not svc.apps[before.app_slot(APP_H).unwrap_or(0)].live, "the service is reset"
+    assert g_tcp.count() == 0, "no connection is kept"
+    0
+
+[[test]]
+fn test_restore_refuses_a_listener_for_an_unknown_attachment() -> i32
+    let before = populated()
+    before.listeners[2].att = 9
+    let n = freeze(before)
+    let snap: [u8] = @g_snap
+    let svc = fresh()
+    match svc_restore(svc, snap[0..n], RESTORE_NOW)
+        Err(e) =>
+            match e
+                Orphan => pass
+                _ =>
+                    assert false, "Orphan"
+        Ok(_) =>
+            assert false, "refused"
+    assert not svc.listeners[2].live, "no listener is kept"
+    0
+
+[[test]]
+fn test_restore_refuses_a_truncated_snapshot() -> i32
+    let before = populated()
+    let n = freeze(before)
+    let snap: [u8] = @g_snap
+    let svc = fresh()
+    match svc_restore(svc, snap[0..n - 5], RESTORE_NOW)
+        Err(e) =>
+            match e
+                Snap(_) => pass
+                _ =>
+                    assert false, "Snap"
+        Ok(_) =>
+            assert false, "refused"
+    0
