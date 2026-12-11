@@ -7,7 +7,10 @@ host`, else TCG at four times the boot cap; `accel_tcg REASON` is TCG on
 purpose, for a test that needs what KVM does not give it.  Either prints the
 mode up front (`boot: KVM`, `boot: TCG (<why>)`).
 
-These tests hold every `tools/test_*boot*.sh` to it: none may run under TCG
+These tests hold every `tools/test_*boot*.sh` to it, and Indium's Prism boot
+(`projects/indium/tools/test_prism_boot.sh`: on TCG alone its
+stages could neither overlap in the boot pool nor finish in a gate's time):
+none may run under TCG
 unconditionally without saying why, carry its own copy of the probe, or
 size its boot cap for one mode only.  Each rule is one test over every
 script, naming the offenders, not one case per script (docs/TESTING.md).
@@ -24,8 +27,11 @@ import pytest
 HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parents[1] / "harland" / "tools"
 ACCEL_SH = TOOLS / "accel.sh"
+# Boot scripts outside harland/tools held to the same rules.
+OTHER_BOOTS = (HERE.parents[1] / "indium" / "tools" / "test_prism_boot.sh",)
 
-SOURCES = re.compile(r'^\s*\. "\$SCRIPT_DIR/accel\.sh"\s*$', re.M)
+SOURCES = re.compile(
+    r'^\s*\. "\$(SCRIPT_DIR|PROJECTS_DIR/harland/tools)/accel\.sh"\s*$', re.M)
 SETUP = re.compile(r"^\s*accel_setup\b", re.M)
 TCG = re.compile(r'^\s*accel_tcg\s+"([^"]+)"', re.M)
 CAP_USE = re.compile(r"\$\{BOOT_TIMEOUT\b")
@@ -38,7 +44,7 @@ TCG_FACTOR = 4
 def _boot_scripts() -> list[Path]:
     scripts = sorted(TOOLS.glob("test_*boot*.sh"))
     assert len(scripts) >= 28, "expected harland's boot scripts"
-    return scripts
+    return scripts + list(OTHER_BOOTS)
 
 
 def _code(path: Path) -> str:

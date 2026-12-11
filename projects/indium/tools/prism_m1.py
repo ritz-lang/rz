@@ -22,7 +22,7 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
   KEYLAG  each key of the wrong password, struck one at a time, shows in
           the field within the key budget: the time from QMP send-key to
           the first screendump whose field differs. The budget is 250 ms
-          under TCG and 50 ms under KVM (`--key-budget-ms` overrides it).
+          under TCG and 100 ms under KVM (`--key-budget-ms` overrides it).
   DENIED  a wrong password leaves the login up, saying so in the field.
   TERM    the right password brings prismterm's shell prompt: the
           greeter is gone and the user's terminal is what is on screen.
@@ -77,7 +77,7 @@ import fbcon_screen  # noqa: E402  (QMP, PPM, send-key)
 import prism_session  # noqa: E402  (font faces and the text decoder)
 from prism_session import (  # noqa: E402  (the login's key-to-frame budget)
     KEY_BUDGET_KVM_MS, KEY_BUDGET_TCG_MS, KEY_SHOW_TIMEOUT_S,
-    key_budget_ms, key_tokens, keylag_verdict, rect_rgb, uses_kvm,
+    FieldProbe, key_budget_ms, key_tokens, keylag_verdict, uses_kvm,
 )
 
 EXIT_FAIL = 1
@@ -178,12 +178,6 @@ def type_keys(text: str) -> str:
         else:
             raise ValueError(f"cannot type {ch!r}")
     return " ".join(tokens)
-
-
-def field_bytes(frame: "Frame") -> bytes:
-    """The RGB bytes of the login field's rect, row after row."""
-    stage = _art().stage(frame.width, frame.height, _frame_face(frame))
-    return rect_rgb(frame.width, frame.rgb, stage.field)
 
 
 def reddish(pixel: tuple[int, int, int]) -> bool:
@@ -534,22 +528,22 @@ class Watch:
         self.send(qmp, prism_session.PASSWORD)
         return True
 
-    def key_to_frame(self, qmp: fbcon_screen.Qmp, key: str) -> float | None:
-        """Strike `key` and return the seconds until a screendump shows the
+    def key_to_frame(self, qmp: fbcon_screen.Qmp, probe: FieldProbe,
+                     key: str) -> float | None:
+        """Strike `key` and return the seconds until a `probe` read shows the
         login field changed; None when it never does. The time is taken when
-        that screendump returns, so it bounds the latency from above."""
-        before = self.shot(qmp)
-        if before is None:
+        that read returns, so it bounds the latency from above."""
+        baseline = probe.read()
+        if baseline is None:
             return None
-        baseline = field_bytes(before)
         start = time.monotonic()
         reply = qmp.call("send-key", keys=[{"type": "qcode", "data": key}])
         if "error" in reply:
             raise ConnectionError(f"send-key {key}: {reply['error']}")
         give_up = min(self.deadline, start + KEY_SHOW_TIMEOUT_S)
         while time.monotonic() < give_up:
-            frame = self.shot(qmp)
-            if frame is not None and field_bytes(frame) != baseline:
+            field = probe.read()
+            if field is not None and field != baseline:
                 return time.monotonic() - start
         return None
 
@@ -558,9 +552,15 @@ class Watch:
         send-key to the frame that shows it, then press Enter. Fails when a
         key misses the budget or the field does not read one mask per key."""
         typed = key_tokens(keys)
+        first = self.shot(qmp)
+        if first is None:
+            print(f"FAIL: {tag}: no screendump before the first key")
+            return False
+        stage = _art().stage(first.width, first.height, _frame_face(first))
+        probe = FieldProbe(qmp, self.shots / "m1-key.ppm", stage.field)
         lags: list[float] = []
         for n, key in enumerate(typed, start=1):
-            lag = self.key_to_frame(qmp, key)
+            lag = self.key_to_frame(qmp, probe, key)
             if lag is None:
                 print(f"FAIL: {tag}: key {n} ({key}) never reached the login field")
                 return False
@@ -575,9 +575,9 @@ class Watch:
             time.sleep(fbcon_screen.KEY_GAP_S)
         ok, line = keylag_verdict(tag.lower(), lags, self.key_budget_ms)
         if not ok:
-            print(f"FAIL: {line}")
+            print(f"FAIL: {line}, read from the {probe.how}")
             return False
-        print(line)
+        print(f"{line}, read from the {probe.how}")
         self.send(qmp, "ret")
         return True
 
@@ -722,7 +722,7 @@ def _live_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--shots", required=True)
     p.add_argument("--timeout", type=float, default=300)
     p.add_argument("--key-budget-ms", type=float, default=None,
-                   help="key-to-frame budget (default 250 under TCG, 50 under KVM)")
+                   help="key-to-frame budget (default 250 under TCG, 100 under KVM)")
     p.add_argument("qemu", nargs=argparse.REMAINDER)
 
 

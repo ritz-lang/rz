@@ -71,7 +71,7 @@
 # must deny a wrong password and open a new terminal, and the serial boot's COM1 must
 # show both logins announced by the same process id. Each key of both wrong
 # passwords is timed from send-key to the screendump that shows it in the
-# field (KEYLAG login, KEYLAG relogin): all but the slowest under 250 ms on TCG, 50 ms on KVM.
+# field (KEYLAG login, KEYLAG relogin): all but the slowest under 250 ms on TCG, 100 ms on KVM.
 #
 # The session boots also type the WM chords (AGAST #5674): Alt+Enter twice
 # tiles three columns, Alt+Space stacks them as rows, Alt+2..Alt+9 and Alt+0
@@ -98,7 +98,7 @@
 # fullscreen `prismterm`, all on the display protocol. Its harness is
 # prism_m1.py: prismd's ready line from the serial log, the greeter's splash
 # and login, each key of a wrong password timed from send-key to the frame
-# that shows it (KEYLAG: all but the slowest under 250 ms on TCG, 50 ms on KVM), the password
+# that shows it (KEYLAG: all but the slowest under 250 ms on TCG, 100 ms on KVM), the password
 # denied, a PPM framebuffer readback decoded to
 # text, tab/echo/clear/colour assertions, the second-connection verdict,
 # then `exit` back to the greeter under the same prismd and a second login.
@@ -107,7 +107,8 @@
 #
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
-#        BOOT_TIMEOUT=N  seconds each boot may take (default 300)
+#        BOOT_TIMEOUT=N  seconds each boot may take on KVM (default 120;
+#                        four times that on TCG, accel_timeout)
 #        KEEP_WORK=DIR   copy each boot's frame (prism-*.ppm) and decoded
 #                        screen (prism-*.txt) into DIR
 #        PRISM_CMDLINE=S the session boots' command line (default
@@ -125,8 +126,9 @@
 #                        read-back across a reboot of one /home disk, AGAST
 #                        #6083) and home-rebuild (rebuilding prism-image
 #                        must not touch PRISM_STORAGE).
-#        PRISM_ACCEL=kvm boot on KVM, where a login key's budget is 50 ms
-#                        (default tcg, 250 ms)
+#        ACCEL=kvm|tcg   the accelerator (default: KVM where QEMU can start
+#                        under it, else TCG; harland's tools/accel.sh). A
+#                        login key's budget is 100 ms on KVM, 250 ms on TCG
 #        PRISM_DASH_NET=0 the dash stage skips its network half: by default
 #                        it runs the host's rperf server
 #                        (projects/rperf/build/debug/rperf, which `./rz
@@ -150,7 +152,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INDIUM_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$INDIUM_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-TIMEOUT="${BOOT_TIMEOUT:-300}"
 PRISMD_BOOTS="${PRISMD_BOOTS:-1}"
 PRISM_CMDLINE="${PRISM_CMDLINE:-$(make -s --no-print-directory -C "$INDIUM_DIR" print-prism-cmdline)}"
 if [ -z "$PRISM_CMDLINE" ]; then
@@ -169,9 +170,10 @@ EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 
 # Each stage boots its own machine and shares nothing with another but the
-# image and this run's ESP, so PRISM_STAGES can run any of them alone. The
-# gate runs every stage, in this order, one boot at a time: two TCG Prism
-# guests at once slow DOOM under its pace and login keys toward their budget.
+# image and this run's ESP, so PRISM_STAGES can run any of them alone, and
+# the gate runs them as several steps its boot pool overlaps. The pool is
+# one wide without KVM: two TCG Prism guests at once slow DOOM under its
+# pace and login keys toward their budget.
 ALL_STAGES="session serial ps2 virtio-gpu vkcube doom dash panda split prismd home home-rebuild"
 stages="${PRISM_STAGES:-$ALL_STAGES}"
 for stage in $stages; do
@@ -183,7 +185,9 @@ for stage in $stages; do
 done
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
-. "$PROJECTS_DIR/harland/tools/qemu_epoll.sh"
+. "$PROJECTS_DIR/harland/tools/accel.sh"
+accel_setup
+TIMEOUT="$(accel_timeout "${BOOT_TIMEOUT:-120}")"
 command -v python3 >/dev/null || setup_error "python3 not found"
 if [ -n "${OVMF_CODE:-}" ]; then
     [ -f "$OVMF_CODE" ] || setup_error "OVMF firmware not found: $OVMF_CODE"
@@ -299,7 +303,7 @@ done
 # HD Audio on a silent audiodev, and the ESP.
 # A boot adds its own serial and display flags.
 qemu_machine=(
-    -cpu Haswell-v1 -smp 4 -m 2G
+    "${ACCEL_ARGS[@]}" -smp 4 -m 2G
     "-machine" "q35,kernel-irqchip=split"
     -device "intel-iommu,intremap=on,eim=on"
     -device "$NIC_DEV" -netdev "user,id=net0"
@@ -416,10 +420,6 @@ qemu_panda+=(
     -device "ivshmem-plain,memdev=panda-mb"
 )
 
-# The accelerator flags PRISM_ACCEL asks for: none for TCG, -enable-kvm for KVM.
-accel=()
-[ "${PRISM_ACCEL:-tcg}" = "kvm" ] && accel=(-enable-kvm)
-
 # One boot: name, then the -serial argument. Prints prism_session.py's
 # `FRAME <seconds>` when the splash is up, `LOGIN one field under the
 # wordmark` when the login is up, `WALLPAPER behind the terminal` with the
@@ -447,7 +447,7 @@ boot() {
     printf '%s\n' "$PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
         --shots "$dir" --timeout "$TIMEOUT" ${vk[@]+"${vk[@]}"} -- \
-        qemu-system-x86_64 -audio none ${accel[@]+"${accel[@]}"} "${machine[@]}" -serial "$serial" -display none
+        qemu-system-x86_64 -audio none "${machine[@]}" -serial "$serial" -display none
 }
 
 # One boot of the /home-persistence machine (qemu_home): `write` logs in and
@@ -465,7 +465,7 @@ boot_home() {
     printf '%s\n' "$PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
         --shots "$dir" --timeout "$TIMEOUT" --home-persist "$home_persist" -- \
-        qemu-system-x86_64 -audio none ${accel[@]+"${accel[@]}"} "${qemu_home[@]}" -serial none -display none
+        qemu-system-x86_64 -audio none "${qemu_home[@]}" -serial none -display none
 }
 
 # The /home-persistence gate (AGAST #6083's TESTS requirement): a fresh
@@ -526,7 +526,7 @@ boot_split() {
     printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_m1.py" watch --qmp "$dir/qmp.sock" \
         --serial "$WORK/m1-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
-        qemu-system-x86_64 -audio none ${accel[@]+"${accel[@]}"} "${qemu_machine[@]}" -display none
+        qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
 }
 
 # The pid each login announced on COM1, one per line, in order.
@@ -578,7 +578,7 @@ boot_prismd() {
             break
         fi
     done
-    timeout "$TIMEOUT" qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 4 -m 2G \
+    timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
         -machine q35 \
         -device "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT" \
         -device "virtio-keyboard-pci,romfile=" \

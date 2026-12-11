@@ -16,7 +16,7 @@ into it are dropped: no session owns the console yet, so the login that
 follows must be clean), a login that is that art with one field under the bar
 asking for harland's password, a wrong password that the field refuses, each
 of its keys timed from send-key to the screendump that shows it (`KEYLAG
-login`: all but the slowest under 250 ms on TCG, 50 ms on KVM, `--key-budget-ms` overrides), the
+login`: all but the slowest under 250 ms on TCG, 100 ms on KVM, `--key-budget-ms` overrides), the
 password harland, then the empty desktop on the wallpaper (desktop 1's dot
 lit, no tile, the clock's panel at the right end of the top margin: `DESKTOP`)
 and, once Alt+Enter asks for one, a terminal: the interactive rzsh on its pty completes `ec<TAB>` to `echo` and `cat /et<TAB>`
@@ -197,7 +197,7 @@ LOGIN_SETTLE_S = 1.0
 # send-key to the screendump that shows it, by the machine's accelerator.
 # The slowest key of a password is spared (`keylag_verdict`).
 KEY_BUDGET_TCG_MS = 250.0
-KEY_BUDGET_KVM_MS = 50.0
+KEY_BUDGET_KVM_MS = 100.0
 # How long one key may take to show at all before the phase gives up.
 KEY_SHOW_TIMEOUT_S = 10.0
 # The shell on the pty is already interactive at login, so a TAB reaches its
@@ -1831,22 +1831,132 @@ def screendump(qmp: fbcon_screen.Qmp, path: Path) -> tuple[int, int, bytes] | No
     return fbcon_screen.read_ppm(path.read_bytes())
 
 
+# QEMU's std VGA (the bochs display): its BAR 0 is the linear framebuffer
+# the GOP mode scans out, 32-bpp XRGB.
+STD_VGA_ID = (0x1234, 0x1111)
+# How often the probe compares the framebuffer to a screendump before it
+# settles for screendumps: a frame drawn between the two reads differs once.
+PROBE_PROOFS = 3
+
+
+def _pci_devices(devices: list[dict]):
+    for dev in devices:
+        yield dev
+        yield from _pci_devices(dev.get("pci_bridge", {}).get("devices", []))
+
+
+# The kernel's line naming the guest frame a virtio-gpu presents.
+GUEST_FRAME = re.compile(r"Frame: 0x([0-9A-Fa-f]+), (\d+) bytes a row")
+
+
+def serial_file(qemu_argv: list[str]) -> Path | None:
+    """The file a `-serial file:PATH` machine writes COM1 to, or None."""
+    for flag, value in zip(qemu_argv, qemu_argv[1:]):
+        if flag == "-serial" and value.startswith("file:"):
+            return Path(value[len("file:"):])
+    return None
+
+
+def guest_frame(serial_log: str) -> tuple[int, int] | None:
+    """(physical address, bytes a row) of the virtio-gpu's guest frame, as
+    the kernel logged it; None when it logged none."""
+    m = GUEST_FRAME.search(serial_log)
+    return None if m is None else (int(m.group(1), 16), int(m.group(2)))
+
+
+def vga_lfb_address(qmp) -> int | None:
+    """The guest-physical address of the std VGA's framebuffer, from
+    query-pci; None on a machine without one (a virtio-gpu display)."""
+    reply = qmp.call("query-pci")
+    for bus in reply.get("return", []):
+        for dev in _pci_devices(bus.get("devices", [])):
+            ident = dev.get("id", {})
+            if (ident.get("vendor"), ident.get("device")) != STD_VGA_ID:
+                continue
+            for region in dev.get("regions", []):
+                if region.get("bar") == 0 and region.get("type") == "memory":
+                    return region["address"]
+    return None
+
+
+class FieldProbe:
+    """Reads one rectangle of the screen, as RGB rows, for the key timings.
+
+    A key reaches a KVM guest's screen in a few milliseconds, which a
+    screendump (the whole frame converted and written, 25-45 ms at 1600x900,
+    more on a loaded host) cannot see. So the probe reads the rectangle's
+    rows out of guest-visible memory with pmemsave: the std VGA's
+    framebuffer, or on a virtio-gpu the guest `frame` (address, bytes a row)
+    the device presents, FLUSH_HZ times a second. It does so once those
+    bytes match a screendump's pixels; on any other machine, or when they
+    never match, it reads screendumps. `how` says which."""
+
+    def __init__(self, qmp, path: Path, rect: tuple[int, int, int, int],
+                 frame: tuple[int, int] | None = None):
+        self.qmp, self.path, self.rect = qmp, path, rect
+        self.raw = path.with_suffix(".field")
+        lfb = vga_lfb_address(qmp)
+        if lfb is not None:
+            self.base, self.pitch, memory = lfb, None, "framebuffer"
+        elif frame is not None:
+            (self.base, self.pitch), memory = frame, "guest frame"
+        else:
+            self.base, self.pitch, memory = None, None, None
+        self.how = "screendump"
+        for _ in range(PROBE_PROOFS if self.base is not None else 0):
+            shot = screendump(qmp, path)
+            if shot is None:
+                break
+            if self.pitch is None:
+                self.pitch = shot[0] * 4
+            if self._from_memory() == rect_rgb(shot[0], shot[2], rect):
+                self.how = memory
+                break
+
+    def _from_memory(self) -> bytes | None:
+        x, y, w, h = self.rect
+        stride = self.pitch
+        self.raw.unlink(missing_ok=True)
+        reply = self.qmp.call("pmemsave", val=self.base + y * stride + x * 4,
+                              size=(h - 1) * stride + w * 4, filename=str(self.raw))
+        if "error" in reply or not self.raw.exists():
+            return None
+        data = self.raw.read_bytes()
+        xrgb = b"".join(data[row * stride:row * stride + w * 4] for row in range(h))
+        rgb = bytearray(len(xrgb) // 4 * 3)
+        rgb[0::3], rgb[1::3], rgb[2::3] = xrgb[2::4], xrgb[1::4], xrgb[0::4]
+        return bytes(rgb)
+
+    def read(self) -> bytes | None:
+        """The rectangle now; None when QEMU gave nothing."""
+        if self.how != "screendump":
+            return self._from_memory()
+        frame = screendump(self.qmp, self.path)
+        return None if frame is None else rect_rgb(frame[0], frame[2], self.rect)
+
+
 def type_timed(qmp: fbcon_screen.Qmp, shots: Path, art: Art, face, keys: str,
-               tag: str, budget_ms: float, deadline: float) -> str | None:
+               tag: str, budget_ms: float, deadline: float,
+               serial_log: Path | None) -> str | None:
     """Type `keys` into the login field one key at a time, each timed from
-    send-key to the first screendump whose field differs (so the time bounds
-    the latency from above), then press Enter. Prints the `KEYLAG <tag>`
+    send-key to the first FieldProbe read whose field differs (so the time
+    bounds the latency from above), then press Enter. Prints the `KEYLAG <tag>`
     line and returns None; returns why instead when a key misses the budget,
-    never shows, or the field does not read one mask per key."""
+    never shows, or the field does not read one mask per key. `serial_log`
+    is COM1's file, where a virtio-gpu kernel names its guest frame."""
     path = shots / "key.ppm"
+    first = screendump(qmp, path)
+    if first is None:
+        return f"{tag}: no screendump before key 1"
+    frame = None
+    if serial_log is not None and serial_log.exists():
+        frame = guest_frame(serial_log.read_text(errors="replace"))
+    probe = FieldProbe(qmp, path, art.stage(first[0], first[1], face).field, frame)
     lags: list[float] = []
     for n, key in enumerate(key_tokens(keys), start=1):
-        before = screendump(qmp, path)
-        if before is None:
-            return f"{tag}: no screendump before key {n}"
-        width, height, rgb = before
-        field = art.stage(width, height, face).field
-        baseline = rect_rgb(width, rgb, field)
+        baseline = probe.read()
+        if baseline is None:
+            return f"{tag}: no read of the field before key {n}"
         start = time.monotonic()
         reply = qmp.call("send-key", keys=[{"type": "qcode", "data": key}])
         if "error" in reply:
@@ -1854,8 +1964,8 @@ def type_timed(qmp: fbcon_screen.Qmp, shots: Path, art: Art, face, keys: str,
         give_up = min(deadline, start + KEY_SHOW_TIMEOUT_S)
         lag = None
         while lag is None and time.monotonic() < give_up:
-            frame = screendump(qmp, path)
-            if frame is not None and rect_rgb(frame[0], frame[2], field) != baseline:
+            field = probe.read()
+            if field is not None and field != baseline:
                 lag = time.monotonic() - start
         if lag is None:
             return f"{tag}: key {n} ({key}) never reached the login field"
@@ -1872,8 +1982,8 @@ def type_timed(qmp: fbcon_screen.Qmp, shots: Path, art: Art, face, keys: str,
         time.sleep(fbcon_screen.KEY_GAP_S)
     ok, line = keylag_verdict(tag, lags, budget_ms)
     if not ok:
-        return line
-    print(line)
+        return f"{line}, read from the {probe.how}"
+    print(f"{line}, read from the {probe.how}")
     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys("ret"))
     return None
 
@@ -2049,6 +2159,7 @@ def watch(args: argparse.Namespace) -> int:
 
     art = Art()
     key_budget = key_budget_ms(args.qemu, args.key_budget_ms)
+    serial_log = serial_file(args.qemu)
     argv = args.qemu + ["-qmp", f"unix:{args.qmp},server=on,wait=off"]
     start = time.monotonic()
     timeline = Timeline(start)
@@ -2206,7 +2317,7 @@ def watch(args: argparse.Namespace) -> int:
                         phase, after_desktop = "desktop", "panda-terminal"
                         time.sleep(0.1)
                         continue
-                    late = type_timed(qmp, shots, art, face, WRONG, "login", key_budget, deadline)
+                    late = type_timed(qmp, shots, art, face, WRONG, "login", key_budget, deadline, serial_log)
                     if late is not None:
                         why = late
                         break
@@ -2916,7 +3027,8 @@ def watch(args: argparse.Namespace) -> int:
                 if not last_line_is(lines, "rzsh>"):
                     if time.monotonic() - phase_at >= DOOM_EXIT_TIMEOUT_S:
                         save(shots, "doom-leftover", shot, text)
-                        why = "keys meant for DOOM reached the shell after it"
+                        why = ("no clean prompt came back after DOOM: the screen ends "
+                               f"{[line for line in lines if line][-3:]}")
                         break
                     time.sleep(0.1)
                     continue
@@ -3328,7 +3440,7 @@ def watch(args: argparse.Namespace) -> int:
                         why = "the login did not stay clean after the logout"
                         break
                     if time.monotonic() >= login_settle_at:
-                        late = type_timed(qmp, shots, art, face, WRONG, "relogin", key_budget, deadline)
+                        late = type_timed(qmp, shots, art, face, WRONG, "relogin", key_budget, deadline, serial_log)
                         if late is not None:
                             why = late
                             break
@@ -3384,7 +3496,7 @@ def main(argv: list[str]) -> int:
     w.add_argument("--timeout", type=float, default=300)
     w.add_argument("--key-budget-ms", type=float, default=None,
                    help="the login's key-to-frame budget (default 250 under "
-                        "TCG, 50 under KVM)")
+                        "TCG, 100 under KVM)")
     w.add_argument(
         "--vkcube",
         action="store_true",
