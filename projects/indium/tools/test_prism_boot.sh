@@ -54,9 +54,11 @@
 # lines are not echoed), and `q` must take the window down, the region as it
 # was before panda, after panda counted the drag's pointer lines (AGAST
 # #6141). Another boot runs `-- mode=prismd`:
-# init starts /bin/prismd and /bin/prism_client, the client creates a surface
-# on a buffer prismd grants, prismd composites it and logs a frame time, the
-# client disconnects, and init's exit powers the machine off. Its transcript
+# init starts /bin/prismd and /bin/prism_client, the client creates two
+# surfaces on buffers prismd grants, prismd composites them and logs a frame
+# time, a virtio tablet walks the pointer across both (each entered and left
+# in turn, a drag held by the surface it pressed, AGAST #5892), the client
+# disconnects, and init's exit powers the machine off. Its transcript
 # is the prismd serial log. Two more boots prove /home persists across a
 # reboot (AGAST #6083): on a fresh qcow2 disk attached as the home-mount
 # machine's second virtio-blk-pci drive, one boot logs in and redirects a
@@ -563,8 +565,10 @@ resolution() { printf '%s\n' "$1" | awk '/^RESOLUTION /{print $2; exit}'; }
 
 # One boot of `-- mode=prismd`: no screen reader, because init's exit powers
 # the machine off and the serial log carries what prismd and its client
-# printed. It needs no NIC: init starts no network service in this mode. The
-# cmdline is rewritten in the shared ESP; a later boot writes its own.
+# printed. It needs no NIC: init starts no network service in this mode. A
+# virtio tablet on QMP walks the pointer across the client's two surfaces
+# (prismd_pointer.py walk) while the machine runs. The cmdline is rewritten
+# in the shared ESP; a later boot writes its own.
 boot_prismd() {
     local dir="$WORK/prismd"
     local serial="$dir/serial.log"
@@ -578,13 +582,21 @@ boot_prismd() {
             break
         fi
     done
+    rm -f "$dir/qmp.sock"
+    python3 "$SCRIPT_DIR/prismd_pointer.py" walk --serial "$serial" \
+        --qmp "$dir/qmp.sock" --timeout "$TIMEOUT" 2>"$dir/walk.log" &
+    local walker=$! rc=0
     timeout "$TIMEOUT" qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 4 -m 2G \
         -machine q35 \
         -device "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT" \
         -device "virtio-keyboard-pci,romfile=" \
+        -device "virtio-tablet-pci" \
+        -qmp "unix:$dir/qmp.sock,server=on,wait=off" \
         -serial "file:$serial" -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${pvars[@]}" \
-        -drive "format=raw,file=fat:rw:$WORK/esp" >/dev/null 2>&1
+        -drive "format=raw,file=fat:rw:$WORK/esp" >/dev/null 2>&1 || rc=$?
+    wait "$walker" || cat "$dir/walk.log" >&2
+    return "$rc"
 }
 
 # PRISMD_BOOTS boots of `-- mode=prismd`, each checked in full: init hands
@@ -601,14 +613,20 @@ run_prismd_boots() {
             boot_failed=1
         fi
         for marker in "prismd: client connected" "prismd: surface 1 64x48" \
+                      "prismd: surface 2 320x192" \
                       "prismd: frame 1 composite" "prismd: sample at" "rgb 255 0 0" \
                       "prism_client: filled 64x48" "prism_client: frame 1 for surface 1" \
+                      "prism_client: filled 320x192" "prism_client: frame 1 for surface 2" \
                       "[init_prismd] client exited 0" "[init_prismd] prismd exited 0"; do
             if ! grep -aqF "$marker" "$WORK/prismd/serial.log" 2>/dev/null; then
                 echo "FAIL: mode=prismd boot $n/$PRISMD_BOOTS did not report '$marker' (AGAST #5555)" >&2
                 boot_failed=1
             fi
         done
+        if ! python3 "$SCRIPT_DIR/prismd_pointer.py" check --serial "$WORK/prismd/serial.log"; then
+            echo "FAIL: mode=prismd boot $n/$PRISMD_BOOTS: the pointer did not enter and leave each surface in its own coordinates (AGAST #5892)" >&2
+            boot_failed=1
+        fi
         if [ "$boot_failed" -ne 0 ]; then
             echo "----- mode=prismd boot $n serial log (tail) -----" >&2
             tail -40 "$WORK/prismd/serial.log" 2>/dev/null | sed 's/^/  prismd: /' >&2
@@ -616,7 +634,7 @@ run_prismd_boots() {
         fi
         n=$((n + 1))
     done
-    [ "$failed" -eq 0 ] && echo "PASS: $PRISMD_BOOTS mode=prismd boot(s): prismd took a client, composited its surface, logged a frame time, and stopped"
+    [ "$failed" -eq 0 ] && echo "PASS: $PRISMD_BOOTS mode=prismd boot(s): prismd took a client, composited its two surfaces, logged a frame time, routed the pointer's enter, leave and grab to each, and stopped"
     return "$failed"
 }
 
