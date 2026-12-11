@@ -1,0 +1,142 @@
+# job_gate_child: the processes job_gate_test starts, one mode each.
+#
+#   bare      exact caps, no seeds: holds no handle, and its spawn is
+#             refused with Perm
+#   nojob     exact caps, seeded NAMESPACE: holds that only, and its spawn
+#             is refused with Perm (no SPAWN on its job)
+#   spawner   exact caps, seeded NAMESPACE and SPAWN|GRANT on its job:
+#             holds those two only, and starts `job_gate_child noop`
+#   nofs      exact caps, seeded SPAWN|GRANT on its job: holds that only,
+#             and its spawn is refused with Perm (no filesystem)
+#   inherit   an ordinary child: holds a JOB handle on its own job that
+#             can spawn (noop runs) and grant (into itself), not end it or
+#             list it
+#   noop      exit 0
+#   wait      read stdin until it ends, then exit 0
+#
+# Exit 0 when the mode's checks hold; else the failing check's number.
+
+import ritzlib.cap { CAP_RIGHT_SEND, CapHandle, ChannelPair, channel_create, seeded_handle }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.job { Job, CAP_TYPE_JOB, job_of }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.os.pid { process_id }
+
+const SELF: StrView = "/test/job_gate_child"
+const SEED_SCAN: u32 = 16
+
+# How many of the first SEED_SCAN table slots hold a handle.
+fn held_count() -> i32
+    var n: i32 = 0
+    for i in 0..SEED_SCAN
+        match seeded_handle(i).object_id()
+            Some(_) =>
+                n += 1
+            None => pass
+    n
+
+# Start `job_gate_child noop` and collect its exit.
+fn spawn_noop() -> Result<i32, Errno>
+    let args: [2]StrView = [SELF, "noop"]
+    var cmd: Command = command(SELF, @args)
+    var child: Child = cmd.spawn()?
+    child.wait()
+
+# The spawn is refused with Errno.Perm: 0, else `code`.
+fn refused(code: i32) -> i32
+    match spawn_noop()
+        Ok(_) => code
+        Err(e) => if e.code() == Errno.Perm.code() then 0 else code + 1
+
+fn bare() -> i32
+    if held_count() != 0
+        return 1
+    refused(2)
+
+fn nojob() -> i32
+    if held_count() != 1 or seeded_handle(0).is_type(CAP_TYPE_JOB)
+        return 1
+    refused(2)
+
+fn spawner() -> i32
+    if held_count() != 2 or not seeded_handle(1).is_type(CAP_TYPE_JOB)
+        return 1
+    match spawn_noop()
+        Ok(status) => if status == 0 then 0 else 2
+        Err(_) => 3
+
+fn nofs() -> i32
+    if held_count() != 1 or not seeded_handle(0).is_type(CAP_TYPE_JOB)
+        return 1
+    refused(2)
+
+# The JOB handle on job `id` among the first SEED_SCAN slots.
+fn job_handle(id: u64) -> Option<Job>
+    for i in 0..SEED_SCAN
+        let h: CapHandle = seeded_handle(i)
+        if h.is_type(CAP_TYPE_JOB) and h.object_id().unwrap_or(0) == id
+            return Some(Job.from_handle(h))
+    None
+
+fn inherit() -> i32
+    let me: i32 = process_id()
+    let own: u64 = match job_of(me)
+        Ok(id) => id
+        Err(_) => return 1
+    let job: Job = match job_handle(own)
+        Some(j) => j
+        None => return 2
+    match spawn_noop()
+        Ok(status) =>
+            if status != 0
+                return 3
+        Err(_) => return 3
+    let pair: ChannelPair = match channel_create()
+        Ok(p) => p
+        Err(_) => return 4
+    match pair.endpoint_b.grant(me as u32, CAP_RIGHT_SEND)
+        Ok(_) => pass
+        Err(_) => return 4
+    var listed: [4]u64 = [0; 4]
+    match job.pids(@listed)
+        Ok(_) => return 5
+        Err(_) => pass
+    match job.end()
+        Ok(_) => 6
+        Err(_) => 0
+
+# Read stdin until it ends: 0, or 1 if a read fails.
+fn wait_for_eof() -> i32
+    var input: Fd = fd_stdin()
+    var buf: [16]u8 = [0; 16]
+    loop
+        match input.read(@buf)
+            Ok(n) =>
+                if n == 0
+                    return 0
+            Err(_) => return 1
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len() < 2
+        return 100
+    let mode: StrView = args[1]
+    if mode.eq("bare")
+        return bare()
+    if mode.eq("nojob")
+        return nojob()
+    if mode.eq("spawner")
+        return spawner()
+    if mode.eq("nofs")
+        return nofs()
+    if mode.eq("inherit")
+        return inherit()
+    if mode.eq("wait")
+        return wait_for_eof()
+    if mode.eq("noop")
+        return 0
+    100

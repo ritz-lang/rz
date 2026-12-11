@@ -44,6 +44,14 @@
 # into the child's table before it runs: seed i becomes the child's table
 # index i, generation i+1, ahead of the ambient capabilities it inherits.
 # Harland-only (Linux spawn is Err(NoSys) once a capability is seeded).
+# exact_caps() gives the child the seeded capabilities and nothing else: no
+# CHANNEL, NAMESPACE or RESOLVER, and no handle on its job, so it cannot
+# open a file or start a process unless a seed lets it. Harland-only too.
+#
+# On Harland a spawn needs SPAWN on the job the child starts in (its
+# caller's own unless in_job names another) and filesystem access
+# (NAMESPACE): Err(Perm) without either. A child inherits SPAWN and GRANT
+# on its own job as far as its parent holds them.
 #
 # The child gets exactly fds 0-2 as set, and no other fd of the caller's: on
 # Harland a spawned child has only those; on Linux ritzlib.fd's pipe() makes
@@ -105,14 +113,18 @@ fn spawn_caps_empty() -> SpawnCaps
 
 # Harland's spawn_io/spawn_traced record: the child's stdio, the
 # capabilities seeded into its table, the job it starts in (a packed JOB
-# handle, 0 for the caller's own) and the extra environment (envc 0 leaves
-# TMPDIR=/tmp only). The kernel's SpawnIo mirrored.
+# handle, 0 for the caller's own), the extra environment (envc 0 leaves
+# TMPDIR=/tmp only) and the SPAWN_* flags. The kernel's SpawnIo mirrored.
 struct SpawnIo
     stdio: SpawnStdio
     caps: SpawnCaps
     job: u64
     envc: i32
+    flags: u32
     envp: u64
+
+# SpawnIo.flags: the child gets exactly its seeds (Command.exact_caps).
+const SPAWN_EXACT_CAPS: u32 = 1
 
 # A program to start: Command.spawn starts it, as often as asked.
 pub struct Command
@@ -121,6 +133,7 @@ pub struct Command
     stdio: SpawnStdio
     caps: SpawnCaps            # seeded into the child before entry (Harland)
     job: u64                   # the packed JOB handle it starts in, 0: ours (Harland)
+    exact_caps: bool           # the seeds only, no ambient capabilities (Harland)
     memory_limit_bytes: i64    # 0: no limit (Linux only)
     env: Option<Span<StrView>> # None: the caller's on Linux; only TMPDIR=/tmp on Harland
     traced: bool               # under the debug stub (Harland only)
@@ -140,6 +153,7 @@ pub fn command(path: StrView, args: Span<StrView>) -> Command
         stdio: SpawnStdio { stdin: 0, stdout: 1, stderr: 2 },
         caps: spawn_caps_empty(),
         job: 0,
+        exact_caps: false,
         memory_limit_bytes: 0,
         env: None,
         traced: false,
@@ -180,6 +194,12 @@ impl Command
     # Harland only: spawn returns Err(NoSys) on Linux.
     pub fn in_job(self: @&Command, job: @Job)
         self.job = job.handle().packed()
+
+    # Give the child exactly the seeded capabilities: none of the ambient
+    # ones it would otherwise inherit (CHANNEL, NAMESPACE, RESOLVER, SPAWN
+    # and GRANT on its job). Harland only: spawn returns Err(NoSys) on Linux.
+    pub fn exact_caps(self: @&Command)
+        self.exact_caps = true
 
     # Cap the child's address space at `bytes` (RLIMIT_AS, soft and hard)
     # before it execs. A child that reaches the cap fails its next allocation;
@@ -223,7 +243,7 @@ impl Command
         if pathp == null
             return Err(Errno.NoMem)
         command_start(
-            pathp, @&argv, self.args.len, self.stdio, self.caps, self.job,
+            pathp, @&argv, self.args.len, self.stdio, self.caps, self.job, self.exact_caps,
             self.memory_limit_bytes, self.env, self.traced, self.own_terminal)
 
 impl Child
@@ -361,6 +381,7 @@ fn command_start(
     stdio: SpawnStdio,
     caps: SpawnCaps,
     job: u64,
+    exact_caps: bool,
     memory_limit_bytes: i64,
     env: Option<Span<StrView>>,
     traced: bool,
@@ -370,8 +391,8 @@ fn command_start(
         return Err(Errno.NoSys)        # no debug stub on Linux
     if caps.count != 0
         return Err(Errno.NoSys)        # no capability seeding on Linux
-    if job != 0
-        return Err(Errno.NoSys)        # no jobs on Linux
+    if job != 0 or exact_caps
+        return Err(Errno.NoSys)        # no jobs or capability tables on Linux
     let acc: i32 = sys_access(path, X_OK)
     if acc < 0
         return Err(errno_from_raw(acc))
@@ -454,6 +475,7 @@ fn command_start(
     stdio: SpawnStdio,
     caps: SpawnCaps,
     job: u64,
+    exact_caps: bool,
     memory_limit_bytes: i64,
     env: Option<Span<StrView>>,
     traced: bool,
@@ -477,7 +499,10 @@ fn command_start(
             if envc != 0
                 envp = env_vec.ptrs.as_ptr() as u64
         None => pass
-    var rec: SpawnIo = SpawnIo { stdio: stdio, caps: caps, job: job, envc: envc, envp: envp }
+    let flags: u32 = if exact_caps then SPAWN_EXACT_CAPS else 0
+    var rec: SpawnIo = SpawnIo {
+        stdio: stdio, caps: caps, job: job, envc: envc, flags: flags, envp: envp
+    }
     let call: i64 = if traced then SYS_SPAWN_TRACED else SYS_SPAWN_IO
     let rc: i64 = syscall4(call, path as i64, argv.ptrs.as_ptr() as i64, argc, @rec as i64)
     if rc < 0

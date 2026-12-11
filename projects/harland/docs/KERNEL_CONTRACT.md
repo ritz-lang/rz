@@ -116,6 +116,9 @@ struct SpawnIo
     stdio: SpawnStdio          # { stdin: i32, stdout: i32, stderr: i32 }
     caps: SpawnCaps            # { count: u32, handles: [8]u64 }
     job: u64                   # a packed JOB handle, or 0: the caller's job
+    envc: i32                  # extra NAME=VALUE entries at envp
+    flags: u32                 # SPAWN_EXACT_CAPS (1): the seeds only
+    envp: u64
 fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
 ```
 
@@ -129,12 +132,17 @@ fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
   handle i is the child's table index i with generation i+1. Each must be
   one the caller holds with CAP_RIGHT_GRANT; a device capability is the
   kernel's to grant and is refused. `count` above 8 is EINVAL.
+  With `flags` SPAWN_EXACT_CAPS the child gets those seeds and nothing
+  else: no ambient capability. Any other flag bit is EINVAL.
 - `job` names the job the child starts in (see Jobs below): a JOB handle
   the caller holds with CAP_RIGHT_SPAWN. 0 starts it in the caller's own
-  job; no handle packs to 0, since generations start at 1.
+  job, on which the caller needs a handle with SPAWN too; no handle packs
+  to 0, since generations start at 1. Every process spawn (SYS_SPAWN,
+  SYS_SPAWN_ARGS, SYS_SPAWN_BG, SYS_SPAWN_TRACED alike) needs SPAWN on the
+  child's job and a NAMESPACE capability with READ.
 - **Returns**: as SYS_SPAWN_BG, and EBADF (nothing started) for a stdio fd
-  that is not open or is a file, EPERM for a seed the caller cannot pass on
-  or a `job` handle without SPAWN, ESRCH for a job that has ended or is
+  that is not open or is a file, EPERM for a seed the caller cannot pass on,
+  no SPAWN on the child's job or no NAMESPACE, ESRCH for a job that has ended or is
   ending, ENOMEM when the child's table is full
 
 #### SYS_PTY_OPEN (96)
@@ -812,7 +820,10 @@ able to report why.
 CHANNEL, NAMESPACE and RESOLVER with CAP_RIGHT_ALL, and INPUT with READ and
 GRANT. A spawned child starts with an empty table: the spawn's `SpawnCaps`
 list is seeded first, then the child inherits CHANNEL, NAMESPACE and RESOLVER
-with its parent's rights and object id, never widened (`cap_inherit_ambient`).
+with its parent's rights and object id, never widened (`cap_inherit_ambient`),
+and last one JOB handle on its own job with whichever of SPAWN and GRANT its
+parent holds there. An exact-caps spawn (SPAWN_EXACT_CAPS) inherits none of
+these.
 NAMESPACE and RESOLVER stay ambient until a namespace service exists. POWER,
 DISPLAY and INPUT are never inherited: only init, and whom it chooses, can
 power off or reboot the machine, map the frame or read the keyboard. It
@@ -822,8 +833,9 @@ CAP_RIGHT_GRANT on the caller's entry (`cap_seed`), so a child cannot be
 given authority its parent may not pass on.
 
 **Granting.** Every other capability is granted explicitly. SYS_CAP_GRANT
-copies an entry from the caller's table when the entry carries
-CAP_RIGHT_GRANT; the recipient's rights are the source rights intersected
+needs CAP_RIGHT_GRANT on the target process's job (EPERM without, ESRCH
+for no such process), then copies an entry from the caller's table when the
+entry carries CAP_RIGHT_GRANT; the recipient's rights are the source rights intersected
 with the requested rights. SYS_CAP_DERIVE narrows a held capability, and
 SYS_CAP_REVOKE removes one. A child that revokes its inherited CHANNEL or
 NAMESPACE capability loses IPC (send, receive, close and channel creation)

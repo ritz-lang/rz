@@ -1,0 +1,178 @@
+# job_gate_test: spawn needs SPAWN on the child's job, an exact-caps child
+# holds only its seeds, and CapGrant needs GRANT on the target's job
+# (docs/USERS.md part 2, "Kernel prerequisites").
+#
+# init seeds its root JOB handle into this test (index 0). The test makes a
+# job J under the root and a job K under J, and starts /test/job_gate_child
+# in each mode below with stdin a pipe nobody writes. Then:
+#
+#   1-2   J and K are made; a channel pair to grant
+#   3     an exact-caps child with no seeds holds nothing, and its spawn is
+#         refused (Perm)
+#   4     an exact-caps child seeded NAMESPACE alone holds just that, and
+#         its spawn is refused (Perm): no SPAWN on its job
+#   5     an exact-caps child in J seeded NAMESPACE and SPAWN|GRANT on J
+#         holds exactly those two and starts a process (the gate opens)
+#   6     an exact-caps child in J seeded SPAWN|GRANT on J alone holds just
+#         that, and its spawn is refused (Perm): no filesystem
+#   7     an ordinary child holds SPAWN and GRANT on its own job, inherited
+#   8     a process in K, where this test holds no GRANT, is refused a
+#         CapGrant (Perm), though the test holds GRANT on the root job
+#   9     a process in J, where this test holds GRANT, takes one
+#   10    a CapGrant to a pid that is no process is Errno.Srch
+#   11    J ends, and every child in it and in K with it
+#
+# Exit 0 only if every step holds; a step number is the failure.
+
+import ritzlib.cap {
+    CAP_RIGHT_SEND, CAP_TYPE_NAMESPACE, CapHandle, ChannelPair, channel_create, seeded_handle,
+}
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.job { Job, CAP_TYPE_JOB, JOB_RIGHT_SPAWN, JOB_RIGHT_GRANT }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty }
+import ritzlib.strview { StrView }
+
+const CHILD: StrView = "/test/job_gate_child"
+const SEED_SCAN: u32 = 16
+const NO_PROCESS: u32 = 0x7FFFFFF0
+
+fn fail(step: StrView, e: Errno, code: i32) -> i32
+    eprint("job_gate_test: {step}: {e.message()}\n")
+    code
+
+# The first handle of `cap_type` among the test's first SEED_SCAN slots.
+fn held(cap_type: u8) -> Option<CapHandle>
+    for i in 0..SEED_SCAN
+        let h: CapHandle = seeded_handle(i)
+        if h.is_type(cap_type)
+            return Some(h)
+    None
+
+# Run `job_gate_child <mode>` to its exit: 0 when it reports what `mode`
+# expects, else `code`. `exact` children get `seeds` and nothing else.
+fn run_child(
+    mode: StrView, job: Option<@Job>, seeds: Span<CapHandle>, exact: bool, code: i32
+) -> i32
+    let args: [2]StrView = [CHILD, mode]
+    var cmd: Command = command(CHILD, @args)
+    match job
+        Some(j) => cmd.in_job(j)
+        None => pass
+    for h in seeds
+        match cmd.seed_cap(@h)
+            Ok(_) => pass
+            Err(e) => return fail("seed", e, code)
+    if exact
+        cmd.exact_caps()
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) => return fail(mode, e, code)
+    match child.wait()
+        Ok(status) =>
+            if status == 0
+                return 0
+            eprint("job_gate_test: child {mode} failed its step {status}\n")
+            code
+        Err(e) => fail(mode, e, code)
+
+# Start `job_gate_child wait` in `job`, stdin `hold`, to be granted into.
+fn start_waiter(job: @Job, hold: @Fd, code: i32) -> Result<Child, i32>
+    let args: [2]StrView = [CHILD, "wait"]
+    var cmd: Command = command(CHILD, @args)
+    cmd.stdin_from(hold)
+    cmd.in_job(job)
+    match cmd.spawn()
+        Ok(c) => Ok(c)
+        Err(e) => Err(fail("start waiter", e, code))
+
+# Steps 3-7: the spawn gate and exact-caps children.
+fn check_spawn_gate(j: @Job) -> i32
+    let namespace: CapHandle = match held(CAP_TYPE_NAMESPACE)
+        Some(h) => h
+        None =>
+            eprint("job_gate_test: no NAMESPACE handle to seed\n")
+            return 4
+    let j_spawn: Job = match j.narrow(JOB_RIGHT_SPAWN | JOB_RIGHT_GRANT)
+        Ok(job) => job
+        Err(e) => return fail("narrow J", e, 5)
+    let fs_only: [1]CapHandle = [namespace]
+    let both: [2]CapHandle = [namespace, j_spawn.handle()]
+    let job_only: [1]CapHandle = [j_spawn.handle()]
+    var step: i32 = run_child("bare", None, span_empty<CapHandle>(), true, 3)
+    if step == 0
+        step = run_child("nojob", Some(j), @fs_only, true, 4)
+    if step == 0
+        step = run_child("spawner", Some(j), @both, true, 5)
+    if step == 0
+        step = run_child("nofs", Some(j), @job_only, true, 6)
+    if step == 0
+        step = run_child("inherit", Some(j), span_empty<CapHandle>(), false, 7)
+    step
+
+# Steps 8-10: CapGrant needs GRANT on the target's job. The test holds K
+# only through a SPAWN handle: the one with every right is revoked.
+fn check_grant_gate(j: @Job, k_all: @Job, hold: @Fd) -> i32
+    let pair: ChannelPair = match channel_create()
+        Ok(p) => p
+        Err(e) => return fail("channel", e, 2)
+    let k_spawn: Job = match k_all.narrow(JOB_RIGHT_SPAWN)
+        Ok(job) => job
+        Err(e) => return fail("narrow K", e, 8)
+    match k_all.handle().revoke()
+        Ok(_) => pass
+        Err(e) => return fail("revoke K", e, 8)
+    let in_k: Child = match start_waiter(@k_spawn, hold, 8)
+        Ok(c) => c
+        Err(step) => return step
+    let in_j: Child = match start_waiter(j, hold, 9)
+        Ok(c) => c
+        Err(step) => return step
+    match pair.endpoint_b.grant(in_k.pid() as u32, CAP_RIGHT_SEND)
+        Ok(_) =>
+            eprint("job_gate_test: a CapGrant landed in K without GRANT on K\n")
+            return 8
+        Err(e) =>
+            if e.code() != Errno.Perm.code()
+                return fail("grant into K", e, 8)
+    match pair.endpoint_b.grant(in_j.pid() as u32, CAP_RIGHT_SEND)
+        Ok(_) => pass
+        Err(e) => return fail("grant into J", e, 9)
+    match pair.endpoint_b.grant(NO_PROCESS, CAP_RIGHT_SEND)
+        Ok(_) =>
+            eprint("job_gate_test: a CapGrant landed in no process\n")
+            10
+        Err(e) =>
+            if e.code() != Errno.Srch.code()
+                return fail("grant into nobody", e, 10)
+            0
+
+pub fn main() -> i32
+    let root: Job = Job.from_handle(seeded_handle(0))
+    if not root.handle().is_type(CAP_TYPE_JOB)
+        eprint("job_gate_test: init seeded no JOB handle at index 0\n")
+        return 1
+    let j: Job = match root.create_child()
+        Ok(job) => job
+        Err(e) => return fail("create J", e, 1)
+    let k: Job = match j.create_child()
+        Ok(job) => job
+        Err(e) => return fail("create K", e, 1)
+    var hold: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return fail("pipe", e, 2)
+    var step: i32 = check_spawn_gate(@j)
+    if step == 0
+        step = check_grant_gate(@j, @k, @hold.read)
+    match j.end()
+        Ok(_) => pass
+        Err(e) =>
+            if step == 0
+                step = fail("end J", e, 11)
+    if step != 0
+        return step
+    print("[job_gate_test] PASS: spawn and CapGrant need their job rights\n")
+    0
