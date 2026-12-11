@@ -9,7 +9,7 @@ Evaluates compile-time constant expressions for use in:
 
 import dataclasses
 import functools
-from typing import Dict, Any, Iterable, Optional, Union
+from typing import Dict, Iterable, Optional
 import ritz_ast as rast
 
 
@@ -37,18 +37,23 @@ class ConstEvaluator:
 
     `/` and `%` truncate toward zero, as the generated sdiv/srem do; they and
     the ordering compares are unsigned over a u64 operand (`_is_u64`).
+
+    `evaluate_float` folds a float const's initializer at f64 instead.
     """
 
     def __init__(self, constants: Optional[Dict[str, int]] = None,
-                 u64_names: Iterable[str] = ()):
+                 u64_names: Iterable[str] = (),
+                 float_constants: Optional[Dict[str, float]] = None):
         """Initialize with known constants.
 
         Args:
             constants: Dict mapping constant names to their values
             u64_names: The names among them declared `u64`
+            float_constants: The float consts, by name, for `evaluate_float`
         """
         self.constants: Dict[str, int] = constants or {}
         self.u64_names = frozenset(u64_names)
+        self.float_constants: Dict[str, float] = float_constants or {}
 
     def add_constant(self, name: str, value: int) -> None:
         """Register a constant for use in expressions."""
@@ -227,6 +232,51 @@ class ConstEvaluator:
             raise ConstEvalError(
                 f"Expression type '{type(expr).__name__}' cannot be evaluated at compile time"
             )
+
+    def evaluate_float(self, expr: rast.Expr) -> float:
+        """Evaluate a float const's initializer at f64.
+
+        `const PX_PER_PT: f64 = 96.0 / 72.0`: float and integer literals,
+        float and integer consts, unary `-`, `+ - * /`, grouping and `as`
+        casts, computed in IEEE double as the emitted `fadd`/`fdiv` would.
+        An integer operand converts to the float, as `const F: f64 = 2` does.
+        A zero divisor is refused rather than folded to an infinity or NaN,
+        and so is every other operator: no `%`, bitwise or compare on floats.
+
+        Raises:
+            ConstEvalError: If the expression cannot be evaluated at compile time
+        """
+        if isinstance(expr, (rast.FloatLit, rast.IntLit)):
+            return float(expr.value)
+        if isinstance(expr, (rast.Grouped, rast.Cast)):
+            return self.evaluate_float(expr.expr)
+        if isinstance(expr, rast.Ident):
+            if expr.name in self.float_constants:
+                return float(self.float_constants[expr.name])
+            if expr.name in self.constants:
+                return float(self.constants[expr.name])
+            raise ConstEvalError(
+                f"Unknown constant '{expr.name}' in constant expression")
+        if isinstance(expr, rast.UnaryOp) and expr.op == '-':
+            return -self.evaluate_float(expr.operand)
+        if (isinstance(expr, rast.BinOp) and not expr.wrapping
+                and expr.op in ('+', '-', '*', '/')):
+            left = self.evaluate_float(expr.left)
+            right = self.evaluate_float(expr.right)
+            if expr.op == '+':
+                return left + right
+            if expr.op == '-':
+                return left - right
+            if expr.op == '*':
+                return left * right
+            if right == 0.0:
+                raise ConstEvalError("Division by zero in constant expression")
+            return left / right
+        if isinstance(expr, (rast.UnaryOp, rast.BinOp)):
+            raise ConstEvalError(
+                f"Unsupported operator '{expr.op}' in float constant expression")
+        raise ConstEvalError(
+            f"Expression type '{type(expr).__name__}' cannot be evaluated at compile time")
 
     def try_evaluate(self, expr: rast.Expr) -> Optional[int]:
         """Try to evaluate an expression, returning None on failure."""

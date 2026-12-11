@@ -168,6 +168,42 @@ I64_MAX = (1 << 63) - 1
 U64_MAX = (1 << 64) - 1
 
 
+class TestFloatConstEvaluation:
+    """`evaluate_float` folds a float const's initializer at f64."""
+
+    @pytest.mark.parametrize("source, expected", [
+        ("96.0 / 72.0", 96.0 / 72.0),
+        ("96.0 / 2.54", 96.0 / 2.54),
+        ("1.25 * 2.0", 2.5),
+        ("-(96.0 - 2) * 0.5", -47.0),   # an integer literal converts
+        ("(0.5 + 0.25)", 0.75),
+        ("3 as f64 / 2", 1.5),          # a cast keeps the value
+    ])
+    def test_literal_operators(self, source, expected):
+        assert ConstEvaluator().evaluate_float(parse_expr(source)) == expected
+
+    def test_names_float_and_integer_consts(self):
+        evaluator = ConstEvaluator({"N": 2}, float_constants={"PX_PER_IN": 96.0})
+        assert evaluator.evaluate_float(parse_expr("PX_PER_IN / 2.54")) == 96.0 / 2.54
+        assert evaluator.evaluate_float(parse_expr("PX_PER_IN - N")) == 94.0
+
+    def test_integer_evaluate_still_refuses_floats(self):
+        """An integer const's initializer may not hold a float."""
+        with pytest.raises(ConstEvalError, match="FloatLit"):
+            ConstEvaluator().evaluate(parse_expr("96.0 / 72.0"))
+
+    @pytest.mark.parametrize("source, message", [
+        ("1.0 / 0.0", "Division by zero"),
+        ("1.0 / (2.0 - 2.0)", "Division by zero"),
+        ("5.0 % 2.0", "Unsupported"),
+        ("1.0 << 2", "Unsupported"),
+        ("UNKNOWN * 2.0", "Unknown constant"),
+    ])
+    def test_refuses(self, source, message):
+        with pytest.raises(ConstEvalError, match=message):
+            ConstEvaluator().evaluate_float(parse_expr(source))
+
+
 class TestWrappingConstEvaluation:
     """LARB R63 (#4050): `+%` `-%` `*%` in constant expressions wrap.
 
