@@ -11,16 +11,13 @@
 import ritzlib.fs { mkdir, remove_dir_all }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.span { span_empty, span_from_vec }
-import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.time { sleep_ms }
 import ritzlib.testlib { exec_capture, sandbox_path }
-import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_nanos }
 
 import ritzlib.net { Socket }
 import ritzlib.os.env { env_get }
-import ritzlib.time { sleep_ms }
 
 import ssh.agent { Agent, NoAgent, StreamAgent }
 import ssh.client { Client, ClientEvent, client_new }
@@ -30,8 +27,8 @@ import ssh.userauth { AuthIdentity, AuthOptions, agent_identities, merge_identit
 import agent_socket { UNIX_PATH_MAX, unix_agent_connect, UnixAgentSocket }
 
 import test.support.sshd {
-    MAX_ROUNDS, PRIVATE_DIR_MODE, RECV_BYTES, Sshd, SystemRng, agent_socket_dir, connect,
-    file_identity, find_tool, missing, path_in, shell, start_publickey_sshd
+    MAX_ROUNDS, PRIVATE_DIR_MODE, RECV_BYTES, SshAgent, Sshd, SystemRng, agent_socket_dir,
+    connect, file_identity, find_tool, missing, path_in, start_agent, start_publickey_sshd
 }
 
 # The agent's socket path fits sun_path however long $TMPDIR is: a room
@@ -294,48 +291,12 @@ fn test_agent_signs_the_publickey_request() -> i32
     let server: Sshd = start_publickey_sshd(dir.as_view(), sshd.as_view(), keygen.as_view(),
                                             authorized.as_view())
 
-    # Start an agent on a private socket and load the authorized key.
-    let sock_dir: String = agent_socket_dir()
-    match mkdir(sock_dir.as_view(), PRIVATE_DIR_MODE)
-        Ok(_) => pass
-        Err(_) =>
-            assert false, "the agent socket directory is creatable"
-            return 1
-    defer remove_dir_all(sock_dir.as_view())
-    let sock: String = path_in(sock_dir.as_view(), "agent.sock")
-    let agent_pid: String = path_in(dir.as_view(), "agent.pid")
-    var start_agent: String = string_with_cap(300)
-    format_into(@&start_agent,
-        "{agent_bin.as_view()} -D -a {sock.as_view()} >/dev/null 2>&1 & echo $! > {agent_pid.as_view()}")
-    if not shell(start_agent.as_view())
-        assert false, "ssh-agent starts"
-        return 1
-    var stop_agent: String = string_with_cap(agent_pid.len() + 32)
-    format_into(@&stop_agent, "kill $(cat {agent_pid.as_view()}) 2>/dev/null")
-    defer shell(stop_agent.as_view())
+    let held: SshAgent = match start_agent(agent_bin.as_view(), add_bin.as_view(),
+                                           client_key.as_view())
+        Some(value) => value
+        None => return 1
 
-    var agent_env: String = string_with_cap(sock.len() + 20)
-    format_into(@&agent_env, "SSH_AUTH_SOCK={sock.as_view()}")
-    let env: [1]StrView = [agent_env.as_view()]
-    let add_args: [1]StrView = [client_key.as_view()]
-    # ssh-agent returns before it has bound the socket; retry ssh-add until it
-    # answers, so the test does not race the agent's startup. Ten seconds: a
-    # loaded gate host (several gates sharing the CPU) can take seconds.
-    var added: bool = false
-    for _ in 0..500
-        match exec_capture(add_bin.as_view(), @add_args, @env, "")
-            Ok(captured) =>
-                if captured.status.exit_code == 0
-                    added = true
-            Err(_) => pass
-        if added
-            break
-        sleep_ms(20)
-    if not added
-        assert false, "ssh-add loads the key into the agent"
-        return 1
-
-    var socket: UnixAgentSocket = match unix_agent_connect(sock.as_view())
+    var socket: UnixAgentSocket = match unix_agent_connect(held.socket())
         Ok(value) => value
         Err(_) =>
             assert false, "the agent socket connects"

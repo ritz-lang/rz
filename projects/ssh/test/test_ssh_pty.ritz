@@ -11,16 +11,18 @@
 # refusal is the one OpenSSH reports. A non-root sshd cannot always give a
 # pty away (a pts whose group it cannot set, in a user namespace), so the
 # remote-pty test reports SKIPPED with that reason where the server closes
-# the session for it. Without sshd every test reports SKIPPED, never a pass.
+# the session for it. A first contact asks on the terminal, showing the
+# fingerprint OpenSSH's ssh-keygen gives the key, and records the key once
+# answered. Without sshd every test reports SKIPPED, never a pass.
 
 import ritzlib.fd { Fd }
-import ritzlib.fs { mkdir, remove_dir_all, write_file }
+import ritzlib.fs { mkdir, read_file, remove_dir_all, write_file }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
-import ritzlib.span { span_empty, span_from_ptr }
-import ritzlib.string { String, string_new }
+import ritzlib.span { span_empty, span_from_ptr, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.result { Result }
 import ritzlib.sys { ECHO, ICANON, Termios, Winsize }
@@ -29,9 +31,11 @@ import ritzlib.testlib { exec_capture, sandbox_path }
 import ritzlib.timedread { TimedRead, read_timeout }
 import ritzlib.timer { now_millis }
 
+import ssh.config_scan { StrictHostKeyChecking }
+
 import test.support.sshd {
-    PRIVATE_DIR_MODE, Sshd, connect, find_tool, missing, path_in, publickey_auth,
-    read_text, start_sshd
+    PRIVATE_DIR_MODE, Sshd, connect, find_tool, missing, path_in, public_key_text,
+    publickey_auth, read_text, start_sshd
 }
 
 const SKIP_STATUS: i32 = 77
@@ -98,9 +102,10 @@ fn scene_or_skip(name: StrView, permit_tty: bool) -> Option<Scene>
     assert write_file(known_hosts.as_view(), line.as_view()).is_ok(), "known_hosts is planted"
     Some(Scene { dir: dir, sshd: sshd, key: key, known_hosts: known_hosts })
 
-# Start `ssh -i key -p port 127.0.0.1`, a login shell, on a 24x80 pty.
+# Start `ssh -i key -p port 127.0.0.1`, a login shell, on a 24x80 pty,
+# checking the host key as `checking` says.
 [[test_helper]]
-fn spawn_ssh(scene: @Scene) -> Option<PtyChild>
+fn spawn_ssh(scene: @Scene, checking: StrictHostKeyChecking) -> Option<PtyChild>
     var pty: Pty = match pty_open()
         Ok(opened) => opened
         Err(_) =>
@@ -118,9 +123,11 @@ fn spawn_ssh(scene: @Scene) -> Option<PtyChild>
     format_into(@&known, "UserKnownHostsFile={scene.known_hosts.as_view()}")
     var port: String = string_new()
     format_into(@&port, "{scene.sshd.port}")
+    var check: String = string_new()
+    format_into(@&check, "StrictHostKeyChecking={checking.name()}")
     let args: [15]StrView = [
         "env", "-i", home.as_view(), user_env.as_view(), "TERM=xterm", SSH,
-        "-o", "StrictHostKeyChecking=yes", "-o", known.as_view(),
+        "-o", check.as_view(), "-o", known.as_view(),
         "-i", scene.key.as_view(), "-p", port.as_view(), "127.0.0.1"
     ]
     var slave: Fd = match pty.open_slave()
@@ -211,7 +218,7 @@ fn test_ssh_terminal_session_runs_a_typed_command_and_exits_with_its_status() ->
     let scene: Scene = match scene_or_skip("ssh_pty_shell", false)
         Some(s) => s
         None => return SKIP_STATUS
-    var child: PtyChild = match spawn_ssh(@scene)
+    var child: PtyChild = match spawn_ssh(@scene, StrictHostKeyChecking.Yes)
         Some(c) => c
         None => return 1
     assert child.expect("PTY allocation request failed"), "the refusal is reported"
@@ -231,7 +238,7 @@ fn test_ssh_pty_resize_reaches_the_remote_terminal() -> i32
     let scene: Scene = match scene_or_skip("ssh_pty_resize", true)
         Some(s) => s
         None => return SKIP_STATUS
-    var child: PtyChild = match spawn_ssh(@scene)
+    var child: PtyChild = match spawn_ssh(@scene, StrictHostKeyChecking.Yes)
         Some(c) => c
         None => return 1
     assert child.send("echo ready-$((1+1))\n"), "typing reaches ssh"
@@ -258,7 +265,7 @@ fn test_ssh_terminal_tilde_dot_disconnects_and_restores_the_terminal() -> i32
     let scene: Scene = match scene_or_skip("ssh_pty_escape", false)
         Some(s) => s
         None => return SKIP_STATUS
-    var child: PtyChild = match spawn_ssh(@scene)
+    var child: PtyChild = match spawn_ssh(@scene, StrictHostKeyChecking.Yes)
         Some(c) => c
         None => return 1
     assert child.send("echo up-$((2+2))\n"), "typing reaches ssh"
@@ -273,4 +280,63 @@ fn test_ssh_terminal_tilde_dot_disconnects_and_restores_the_terminal() -> i32
             assert false, "ssh exits"
     assert child.seen.as_view().contains("closed."), "says the connection closed"
     assert child.terminal_restored(), "the terminal is restored"
+    0
+
+# The SHA256 fingerprint OpenSSH's ssh-keygen gives the scene's host key, as
+# `SHA256:<base64>`.
+[[test_helper]]
+fn host_fingerprint(scene: @Scene) -> Option<String>
+    let keygen: String = match find_tool("ssh-keygen", "/usr/bin/ssh-keygen")
+        Some(path) => path
+        None =>
+            assert false, "ssh-keygen made the scene, so it is still there"
+            return None
+    let host_pub: String = path_in(scene.dir.as_view(), "host_ed25519.pub")
+    let args: [5]StrView = ["-l", "-E", "sha256", "-f", host_pub.as_view()]
+    match exec_capture(keygen.as_view(), @args, span_empty<StrView>(), "")
+        Ok(listed) =>
+            assert listed.status.exit_code == 0, "ssh-keygen lists the host key"
+            # `256 SHA256:<base64> <comment> (ED25519)`
+            let line: StrView = span_from_vec<u8>(@listed.out).as_strview()
+            let rest: StrView = line.skip(line.find_byte(' ') + 1)
+            Some(string_from(rest.take(rest.find_byte(' '))))
+        Err(_) =>
+            assert false, "ssh-keygen runs"
+            None
+
+[[test]]
+fn test_ssh_first_contact_asks_with_the_fingerprint_and_records_the_key() -> i32
+    let scene: Scene = match scene_or_skip("ssh_pty_first", false)
+        Some(s) => s
+        None => return SKIP_STATUS
+    let fingerprint: String = match host_fingerprint(@scene)
+        Some(f) => f
+        None => return 1
+    assert write_file(scene.known_hosts.as_view(), "").is_ok(), "nothing is known yet"
+    var child: PtyChild = match spawn_ssh(@scene, StrictHostKeyChecking.Ask)
+        Some(c) => c
+        None => return 1
+    var shown: String = string_new()
+    format_into(@&shown, "ED25519 key fingerprint is {fingerprint.as_view()}.")
+    assert child.expect(shown.as_view()), "the fingerprint OpenSSH computes"
+    assert child.expect("(yes/no/[fingerprint])? "), "the question"
+    assert child.send("yes\n"), "typing reaches ssh"
+    assert child.expect("Permanently added"), "the key is recorded"
+    assert child.send("echo in-$((3*3))\n"), "typing reaches ssh"
+    assert child.expect("in-9"), "the session goes on"
+    assert child.send("exit\n"), "typing reaches ssh"
+    match child.exit_code()
+        Some(code) =>
+            assert code == 0, "a clean exit"
+        None =>
+            assert false, "ssh exits"
+    let host_pub: String = read_text(path_in(scene.dir.as_view(), "host_ed25519.pub").as_view())
+    let host_key: StrView = public_key_text(host_pub.as_view())
+    var expected: String = string_new()
+    format_into(@&expected, "[127.0.0.1]:{scene.sshd.port} {host_key}\n")
+    match read_file(scene.known_hosts.as_view())
+        Ok(text) =>
+            assert text.as_view().eq(expected.as_view()), "one line: the host field and its key"
+        Err(_) =>
+            assert false, "known_hosts is readable"
     0
