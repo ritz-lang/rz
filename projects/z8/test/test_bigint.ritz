@@ -1,0 +1,383 @@
+# test_bigint: the realm's BigInt store, the BigInt conversions and BigInt
+# scripts run end to end, against the answers Node 22 gives.
+
+import ritzlib.bigint { BigInt, bigint_from_i64 }
+import ritzlib.cmp { Ordering }
+import ritzlib.float { float_from_bits }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.bigint {
+    BigIntStore, bigint_from_literal, bigint_store_new, compare_bigint_number,
+    number_to_bigint, string_to_bigint
+}
+import lib.compile { CompiledProgram, compile_program }
+import lib.fault { Completion }
+import lib.heap { HeapError, HeapHandle }
+import lib.host { Host, HostError, TimerId }
+import lib.parse { ParsedScript, parse_script }
+import lib.vm { Vm, vm_new }
+
+const QUIET_NAN_BITS: u64 = 0x7FF8000000000000
+const INFINITY_BITS: u64 = 0x7FF0000000000000
+const MIN_SUBNORMAL_BITS: u64 = 0x0000000000000001
+const TWO_POW_64: f64 = 18446744073709551616.0
+
+# The decimal of `found`, or "none" for None.
+fn decimal_of(found: Option<BigInt>) -> String
+    match found
+        Some(value) => value.to_decimal()
+        None => string_from("none")
+
+[[test_helper]]
+fn expect_decimal(found: Option<BigInt>, want: StrView)
+    let got: String = decimal_of(found)
+    if not got.as_view().eq(want)
+        print("got {got.as_view()}, want {want}\n")
+    assert got.as_view().eq(want), "the BigInt has the expected decimal"
+
+[[test]]
+fn test_bigint_from_literal_reads_every_radix_and_separator() -> i32
+    expect_decimal(bigint_from_literal("0"), "0")
+    expect_decimal(bigint_from_literal("123456789012345678901234567890"),
+                   "123456789012345678901234567890")
+    expect_decimal(bigint_from_literal("1_000"), "1000")
+    expect_decimal(bigint_from_literal("0x1F"), "31")
+    expect_decimal(bigint_from_literal("0o17"), "15")
+    expect_decimal(bigint_from_literal("0B101"), "5")
+    expect_decimal(bigint_from_literal("0x"), "none")
+    expect_decimal(bigint_from_literal("-1"), "none")
+    0
+
+[[test]]
+fn test_string_to_bigint_accepts_a_string_integer_literal() -> i32
+    expect_decimal(string_to_bigint(""), "0")
+    expect_decimal(string_to_bigint("  \t\n"), "0")
+    expect_decimal(string_to_bigint(" 42 "), "42")
+    expect_decimal(string_to_bigint("-7"), "-7")
+    expect_decimal(string_to_bigint("+7"), "7")
+    expect_decimal(string_to_bigint("0xff"), "255")
+    expect_decimal(string_to_bigint("9007199254740993"), "9007199254740993")
+    0
+
+[[test]]
+fn test_string_to_bigint_refuses_what_is_not_an_integer() -> i32
+    expect_decimal(string_to_bigint("1.0"), "none")
+    expect_decimal(string_to_bigint("1e3"), "none")
+    expect_decimal(string_to_bigint("1_000"), "none")
+    expect_decimal(string_to_bigint("-0x10"), "none")
+    expect_decimal(string_to_bigint("0x-1"), "none")
+    expect_decimal(string_to_bigint("Infinity"), "none")
+    expect_decimal(string_to_bigint("-"), "none")
+    expect_decimal(string_to_bigint("12n"), "none")
+    0
+
+[[test]]
+fn test_number_to_bigint_converts_integral_numbers_exactly() -> i32
+    expect_decimal(number_to_bigint(0.0), "0")
+    expect_decimal(number_to_bigint(-0.0), "0")
+    expect_decimal(number_to_bigint(1.0), "1")
+    expect_decimal(number_to_bigint(-3.0), "-3")
+    expect_decimal(number_to_bigint(9007199254740992.0), "9007199254740992")
+    expect_decimal(number_to_bigint(TWO_POW_64), "18446744073709551616")
+    expect_decimal(number_to_bigint(1e30), "1000000000000000019884624838656")
+    0
+
+[[test]]
+fn test_number_to_bigint_refuses_fractions_nan_and_infinity() -> i32
+    expect_decimal(number_to_bigint(1.5), "none")
+    expect_decimal(number_to_bigint(-0.5), "none")
+    expect_decimal(number_to_bigint(float_from_bits(MIN_SUBNORMAL_BITS)), "none")
+    expect_decimal(number_to_bigint(float_from_bits(QUIET_NAN_BITS)), "none")
+    expect_decimal(number_to_bigint(float_from_bits(INFINITY_BITS)), "none")
+    0
+
+# The order `compare_bigint_number` gives, as text for a readable failure.
+fn order_of(x: i64, n: f64) -> StrView
+    let big: BigInt = bigint_from_i64(x)
+    match compare_bigint_number(@big, n)
+        Some(order) =>
+            match order
+                Ordering.Less => "less"
+                Ordering.Equal => "equal"
+                Ordering.Greater => "greater"
+        None => "unordered"
+
+[[test]]
+fn test_compare_bigint_number_is_exact() -> i32
+    assert order_of(1, 1.0).eq("equal"), "1n == 1"
+    assert order_of(1, 1.5).eq("less"), "1n < 1.5"
+    assert order_of(1, 0.5).eq("greater"), "1n > 0.5"
+    assert order_of(0, -0.5).eq("greater"), "0n > -0.5"
+    assert order_of(-1, -0.5).eq("less"), "-1n < -0.5"
+    assert order_of(-1, -1.5).eq("greater"), "-1n > -1.5"
+    assert order_of(1, float_from_bits(INFINITY_BITS)).eq("less"), "1n < Infinity"
+    assert order_of(1, -float_from_bits(INFINITY_BITS)).eq("greater"), "1n > -Infinity"
+    assert order_of(1, float_from_bits(QUIET_NAN_BITS)).eq("unordered"), "NaN is unordered"
+    let huge: BigInt = bigint_from_i64(9007199254740993)
+    match compare_bigint_number(@huge, 9007199254740992.0)
+        Some(order) =>
+            assert order == Ordering.Greater, "2^53+1 > 2^53 exactly"
+        None =>
+            assert false, "a finite Number is ordered"
+    0
+
+[[test]]
+fn test_bigint_store_hands_back_what_it_stored() -> i32
+    var store: BigIntStore = bigint_store_new(1024)
+    let zero: HeapHandle = match store.alloc(bigint_from_i64(0))
+        Ok(h) => h
+        Err(_) =>
+            assert false, "0n fits"
+            return 1
+    let seven: HeapHandle = match store.alloc(bigint_from_i64(-7))
+        Ok(h) => h
+        Err(_) =>
+            assert false, "-7n fits"
+            return 1
+    match store.value(seven)
+        Some(found) =>
+            assert found.to_decimal().as_view().eq("-7"), "-7n reads back"
+        None =>
+            assert false, "a live handle names its BigInt"
+    match store.value(zero)
+        Some(found) =>
+            assert found.is_zero(), "0n reads back"
+        None =>
+            assert false, "a live handle names its BigInt"
+    assert store.value(HeapHandle.new(99, 0)).is_none(), "an unknown handle names nothing"
+    0
+
+[[test]]
+fn test_bigint_store_charges_its_limbs_against_the_cap() -> i32
+    var store: BigIntStore = bigint_store_new(8)
+    match store.alloc(bigint_from_i64(1))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "one limb fits eight bytes"
+    match store.alloc(bigint_from_i64(2))
+        Ok(_) =>
+            assert false, "a second limb is past the cap"
+        Err(cause) =>
+            match cause
+                HeapError.LimitExceeded { requested, limit } =>
+                    assert limit == 8, "the cap"
+                _ =>
+                    assert false, "the cap refuses it"
+    0
+
+# ============================================================================
+# BigInt in scripts, end to end: what Node 22 prints for each script.
+# ============================================================================
+
+# A host that keeps what the script writes to the console.
+struct ConsoleHost
+    console: String
+
+impl Host for ConsoleHost
+    fn write_console(self: @&ConsoleHost, text: StrView) -> Result<(), HostError>
+        self.console.push_str(text)
+        Ok(())
+
+    fn now_ms(self: @ConsoleHost) -> Result<f64, HostError>
+        Err(HostError.Clock)
+
+    fn schedule_timer(self: @&ConsoleHost, delay_ms: i64) -> Result<TimerId, HostError>
+        Err(HostError.Timer)
+
+    fn fetch_module(self: @&ConsoleHost, specifier: StrView,
+                    referrer: StrView) -> Result<String, HostError>
+        Err(HostError.Fetch)
+
+    fn random_seed(self: @&ConsoleHost) -> Result<u64, HostError>
+        Err(HostError.Random)
+
+# Run `source` as a script and check the console text it leaves is `want`.
+[[test_helper]]
+fn expect_console(source: StrView, want: StrView)
+    let parsed: ParsedScript = match parse_script(source)
+        Ok(found) => found
+        Err(_) =>
+            print("cannot parse: {source}\n")
+            assert false, "the script parses"
+            return
+    let program: CompiledProgram = match compile_program(@parsed.ast, parsed.root)
+        Ok(compiled) => compiled
+        Err(_) =>
+            assert false, "the script compiles"
+            return
+    var vm: Vm<ConsoleHost> = match vm_new(ConsoleHost { console: string_new() }, 64, 1_048_576)
+        Ok(built) => built
+        Err(_) =>
+            assert false, "the realm installs"
+            return
+    match vm.run_program(program)
+        Ok(done) =>
+            match done
+                Completion.Normal(_) => pass
+                _ =>
+                    assert false, "the script completes normally"
+        Err(_) =>
+            assert false, "the script runs without an engine fault"
+    let got: StrView = vm.host().console.as_view()
+    if not got.eq(want)
+        print("script: {source}\ngot:  {got}want: {want}\n")
+    assert got.eq(want), "the console text is Node's"
+
+# One script case: a JavaScript expression and what Node 22's console.log
+# prints for it.
+struct Case
+    js: StrView
+    node: StrView
+
+# `console.log(<case.js>)` prints `case.node` for every case.
+[[test_helper]]
+fn expect_logs(cases: [Case])
+    for c in cases
+        var source: String = string_from("console.log(")
+        source.push_str(c.js)
+        source.push_str(")")
+        var want: String = string_from(c.node)
+        want.push_str("\n")
+        expect_console(source.as_view(), want.as_view())
+
+# `<case.js>` throws an error whose name is `case.node`.
+[[test_helper]]
+fn expect_throws(cases: [Case])
+    for c in cases
+        var source: String = string_from("try { ")
+        source.push_str(c.js)
+        source.push_str(" } catch (e) { console.log(e.name) }")
+        var want: String = string_from(c.node)
+        want.push_str("\n")
+        expect_console(source.as_view(), want.as_view())
+
+[[test]]
+fn test_bigint_literals_load_with_every_radix() -> i32
+    let cases: [7]Case = [
+        Case { js: "0n", node: "0n" },
+        Case { js: "123456789012345678901234567890n", node: "123456789012345678901234567890n" },
+        Case { js: "0x1Fn", node: "31n" },
+        Case { js: "0o17n", node: "15n" },
+        Case { js: "0b101n", node: "5n" },
+        Case { js: "1_000n", node: "1000n" },
+        Case { js: "typeof 1n", node: "bigint" }
+    ]
+    expect_logs(@cases)
+    0
+
+[[test]]
+fn test_bigint_arithmetic_truncates_toward_zero() -> i32
+    let cases: [16]Case = [
+        Case { js: "10n + 5n", node: "15n" },
+        Case { js: "10n - 15n", node: "-5n" },
+        Case { js: "6n * 7n", node: "42n" },
+        Case { js: "7n / 2n", node: "3n" },
+        Case { js: "-7n / 2n", node: "-3n" },
+        Case { js: "7n % -3n", node: "1n" },
+        Case { js: "-7n % 3n", node: "-1n" },
+        Case { js: "2n ** 100n", node: "1267650600228229401496703205376n" },
+        Case { js: "0n ** 0n", node: "1n" },
+        Case { js: "-(-3n)", node: "3n" },
+        Case { js: "-0n", node: "0n" },
+        Case { js: "~5n", node: "-6n" },
+        Case { js: "~-1n", node: "0n" },
+        Case { js: "String(2n ** 64n)", node: "18446744073709551616" },
+        Case { js: "1n + '1'", node: "11" },
+        Case { js: "[1n, 2n] + ''", node: "1,2" }
+    ]
+    expect_logs(@cases)
+    0
+
+[[test]]
+fn test_bigint_bitwise_operators_use_twos_complement() -> i32
+    let cases: [12]Case = [
+        Case { js: "1n << 70n", node: "1180591620717411303424n" },
+        Case { js: "-9n >> 1n", node: "-5n" },
+        Case { js: "3n << -1n", node: "1n" },
+        Case { js: "8n >> -2n", node: "32n" },
+        Case { js: "5n & 3n", node: "1n" },
+        Case { js: "-5n & 3n", node: "3n" },
+        Case { js: "5n | -3n", node: "-3n" },
+        Case { js: "5n ^ 3n", node: "6n" },
+        Case { js: "-5n >> 100000000000000000000n", node: "-1n" },
+        Case { js: "5n >> 100000000000000000000n", node: "0n" },
+        Case { js: "0n ** 100000000000000000000n", node: "0n" },
+        Case { js: "(-1n) ** 100000000000000000001n", node: "-1n" }
+    ]
+    expect_logs(@cases)
+    0
+
+[[test]]
+fn test_bigint_compares_exactly_with_numbers_and_strings() -> i32
+    let cases: [17]Case = [
+        Case { js: "9007199254740993n > 9007199254740992", node: "true" },
+        Case { js: "2n ** 64n == 18446744073709551616", node: "true" },
+        Case { js: "1n < 1.5", node: "true" },
+        Case { js: "-1n > -1.5", node: "true" },
+        Case { js: "1n < Infinity", node: "true" },
+        Case { js: "1n < NaN", node: "false" },
+        Case { js: "1n >= NaN", node: "false" },
+        Case { js: "10n == '10'", node: "true" },
+        Case { js: "10n == ' 0xa '", node: "true" },
+        Case { js: "10n == '10.0'", node: "false" },
+        Case { js: "'3' > 2n", node: "true" },
+        Case { js: "'x' < 2n", node: "false" },
+        Case { js: "'x' >= 2n", node: "false" },
+        Case { js: "1n === 1n", node: "true" },
+        Case { js: "1n === 1", node: "false" },
+        Case { js: "0n == false", node: "true" },
+        Case { js: "1n == [1]", node: "true" }
+    ]
+    expect_logs(@cases)
+    0
+
+[[test]]
+fn test_bigint_function_converts_and_formats() -> i32
+    let cases: [15]Case = [
+        Case { js: "BigInt(42)", node: "42n" },
+        Case { js: "BigInt(-0)", node: "0n" },
+        Case { js: "BigInt(2 ** 64)", node: "18446744073709551616n" },
+        Case { js: "BigInt('0x10')", node: "16n" },
+        Case { js: "BigInt(' -12 ')", node: "-12n" },
+        Case { js: "BigInt('')", node: "0n" },
+        Case { js: "BigInt(true)", node: "1n" },
+        Case { js: "BigInt(5n)", node: "5n" },
+        Case { js: "BigInt([7])", node: "7n" },
+        Case { js: "(255n).toString(16)", node: "ff" },
+        Case { js: "(-255n).toString(2)", node: "-11111111" },
+        Case { js: "(255n).toString()", node: "255" },
+        Case { js: "(7n).valueOf()", node: "7n" },
+        Case { js: "typeof BigInt", node: "function" },
+        Case { js: "BigInt.prototype.constructor === BigInt", node: "true" }
+    ]
+    expect_logs(@cases)
+    0
+
+[[test]]
+fn test_bigint_misuse_throws_the_class_node_throws() -> i32
+    let cases: [19]Case = [
+        Case { js: "1n + 1", node: "TypeError" },
+        Case { js: "1 * 1n", node: "TypeError" },
+        Case { js: "+1n", node: "TypeError" },
+        Case { js: "Math.abs(1n)", node: "TypeError" },
+        Case { js: "1n / 0n", node: "RangeError" },
+        Case { js: "1n % 0n", node: "RangeError" },
+        Case { js: "BigInt(1.5)", node: "RangeError" },
+        Case { js: "BigInt(NaN)", node: "RangeError" },
+        Case { js: "BigInt('1.5')", node: "SyntaxError" },
+        Case { js: "BigInt('1n')", node: "SyntaxError" },
+        Case { js: "2n ** -1n", node: "RangeError" },
+        Case { js: "1n >>> 0n", node: "TypeError" },
+        Case { js: "new BigInt(1)", node: "TypeError" },
+        Case { js: "BigInt(undefined)", node: "TypeError" },
+        Case { js: "BigInt(null)", node: "TypeError" },
+        Case { js: "1n << 100000000000n", node: "RangeError" },
+        Case { js: "10n ** 100000000000n", node: "RangeError" },
+        Case { js: "(1n).toString(37)", node: "RangeError" },
+        Case { js: "BigInt.prototype.valueOf.call(1)", node: "TypeError" }
+    ]
+    expect_throws(@cases)
+    0

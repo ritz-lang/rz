@@ -11,6 +11,8 @@
 # id shape.PropertyKey.string takes. No raw pointer or heap address ever names
 # a builtin: a caller passes a HeapHandle or a Value.
 
+import ritzlib.bigint { BigInt }
+import ritzlib.cmp { Ordering }
 import ritzlib.float { float_bits, float_from_bits }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -18,6 +20,7 @@ import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_from_i64, string_new, string_with_cap }
 import ritzlib.strview { StrView }
 
+import lib.bigint { BigIntStore, bigint_store_new }
 import lib.heap { HeapError }
 import lib.host { HostError }
 import lib.object {
@@ -76,6 +79,9 @@ pub enum BuiltinError
     BadKey                      # a key id outside the interning table
     SymbolToString              # ToString(Symbol) is a TypeError
     SymbolToNumber              # ToNumber(Symbol) is a TypeError
+    BigIntToNumber              # ToNumber(BigInt) is a TypeError
+    NotABigInt                  # a BigInt operation on a non-BigInt
+    BigIntSyntax                # BigInt(text) of text that spells no integer
     Range                       # an argument is outside the operation's range
     InvalidCount(f64)           # String.prototype.repeat's count, negative or infinite
     NullishToObject             # ToObject(undefined) or ToObject(null)
@@ -120,6 +126,12 @@ impl BuiltinError
                 format_into(@&out, "a Symbol cannot become a string")
             SymbolToNumber =>
                 format_into(@&out, "a Symbol cannot become a number")
+            BigIntToNumber =>
+                format_into(@&out, "Cannot convert a BigInt value to a number")
+            NotABigInt =>
+                format_into(@&out, "the value is not a BigInt")
+            BigIntSyntax =>
+                format_into(@&out, "Cannot convert the string to a BigInt")
             Range =>
                 format_into(@&out, "an argument is outside the valid range")
             InvalidCount(count) =>
@@ -155,6 +167,7 @@ struct FunctionSlot
 pub struct Intrinsics
     objects: ObjectStore
     strings: StringStore
+    bigints: BigIntStore
     names: Vec<HeapHandle>           # names[i] is the interned String handle for id i
     functions: Vec<FunctionSlot>
     object_prototype: Option<HeapHandle>
@@ -164,12 +177,13 @@ pub struct Intrinsics
 
 # A realm with empty stores and no intrinsics installed yet. The string store
 # holds at most `max_string_heap_bytes` payload bytes and `max_interned`
-# distinct names.
+# distinct names; the BigInt store holds as many bytes of limbs.
 pub fn intrinsics_new(max_string_heap_bytes: i64,
                       max_interned: i64) -> Intrinsics
     Intrinsics {
         objects: object_store_new(),
         strings: string_store_new(max_string_heap_bytes, max_interned),
+        bigints: bigint_store_new(max_string_heap_bytes),
         names: vec_new<HeapHandle>(),
         functions: vec_new<FunctionSlot>(),
         object_prototype: None,
@@ -186,6 +200,33 @@ impl Intrinsics
     # The string store the realm's text lives in, for reading.
     pub fn strings(self: @Intrinsics) -> @StringStore
         @self.strings
+
+    # The BigInt at `handle`, lent from the realm, or None for a stale handle.
+    pub fn bigint(self: @Intrinsics, handle: HeapHandle) -> Option<@BigInt>
+        self.bigints.value(handle)
+
+    # The BigInt the BigInt value `value` holds, or NotABigInt.
+    pub fn bigint_of(self: @Intrinsics, value: Value) -> Result<@BigInt, BuiltinError>
+        if value.tag != ValueTag.BigInt
+            return Err(BuiltinError.NotABigInt)
+        match self.bigints.value(value.payload)
+            Some(found) => Ok(found)
+            None => Err(BuiltinError.NotABigInt)
+
+    # A fresh BigInt value holding `value`.
+    pub fn make_bigint(self: @&Intrinsics, value: BigInt) -> Result<Value, BuiltinError>
+        match self.bigints.alloc(value)
+            Ok(handle) => Ok(Value.from_bigint(handle))
+            Err(cause) => Err(BuiltinError.Heap(cause))
+
+    # True when the BigInt values `a` and `b` hold the same integer.
+    pub fn same_bigint(self: @Intrinsics, a: Value, b: Value) -> bool
+        match self.bigint_of(a)
+            Ok(left) =>
+                match self.bigint_of(b)
+                    Ok(right) => left.cmp(right) == Ordering.Equal
+                    Err(_) => false
+            Err(_) => false
 
     # The global object, or None before the global install runs.
     pub fn global(self: @Intrinsics) -> Option<HeapHandle>
@@ -521,11 +562,10 @@ impl Intrinsics
                             None => false
                     None => false
             ValueTag.Symbol => a.payload.index() == b.payload.index()
-            ValueTag.BigInt => a.payload.index() == b.payload.index()
+            ValueTag.BigInt => self.same_bigint(a, b)
             ValueTag.Object => a.payload.index() == b.payload.index()
 
-    # ToBoolean for the builtin surface. A BigInt reads as truthy until the
-    # heap answers whether it is 0n.
+    # ToBoolean for the builtin surface: 0n is false like 0.
     pub fn to_boolean(self: @Intrinsics, value: Value) -> bool
         match value.tag
             ValueTag.Undefined => false
@@ -538,7 +578,10 @@ impl Intrinsics
                     Some(stored) => not stored.is_empty()
                     None => false
             ValueTag.Symbol => true
-            ValueTag.BigInt => true
+            ValueTag.BigInt =>
+                match self.bigints.value(value.payload)
+                    Some(found) => not found.is_zero()
+                    None => false
             ValueTag.Object => true
 
     # ToNumber for the builtin surface. An object converts through its text,
@@ -556,7 +599,7 @@ impl Intrinsics
                         Ok(string_to_number(text.as_view()))
                     None => Err(BuiltinError.NotAString)
             ValueTag.Symbol => Err(BuiltinError.SymbolToNumber)
-            ValueTag.BigInt => Ok(float_from_bits(REG_QUIET_NAN_BITS))
+            ValueTag.BigInt => Err(BuiltinError.BigIntToNumber)
             ValueTag.Object =>
                 match self.objects.is_array(value.payload)
                     Ok(is_array) =>
@@ -588,7 +631,9 @@ impl Intrinsics
                     Some(stored) => Ok(stored.to_utf8())
                     None => Err(BuiltinError.NotAString)
             ValueTag.Symbol => Err(BuiltinError.SymbolToString)
-            ValueTag.BigInt => Ok(string_from("[bigint]"))
+            ValueTag.BigInt =>
+                let held: @BigInt = self.bigint_of(value)?
+                Ok(held.to_decimal())
             ValueTag.Object =>
                 if depth >= DISPLAY_MAX_DEPTH
                     return Ok(string_from("[object Object]"))

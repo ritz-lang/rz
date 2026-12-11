@@ -24,6 +24,7 @@
 # (Fault.BudgetExhausted, with the frames kept for the next slice). The
 # budget governs the outermost loop; a nested call runs to completion.
 
+import ritzlib.bigint { BigInt }
 import ritzlib.float { float_from_bits }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hashmap { HashMap, hashmap_new }
@@ -33,6 +34,7 @@ import ritzlib.span { span_empty, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
+import lib.bigint { bigint_from_literal }
 import lib.builtin { BuiltinError, Intrinsics, intrinsics_new }
 import lib.builtin.error { error_call }
 import lib.builtin.global { GlobalIntrinsics, install }
@@ -45,9 +47,9 @@ import lib.closure {
 }
 import lib.compile { CompiledProgram, compile_program }
 import lib.convert {
-    Machine, NumberOp, OrdinaryMethod, Relation, add_operands, compare, is_nullish,
-    loosely_equal, realm_try, strictly_equal, to_int32, to_js_string,
-    to_number_abstract, to_property_key
+    Machine, NumberOp, OrdinaryMethod, Relation, add_operands, bitwise_not, compare,
+    is_nullish, loosely_equal, negate, numeric_operation, realm_try, strictly_equal,
+    to_js_string, to_number_abstract, to_property_key
 }
 import lib.fault { Abrupt, Completion, Fault }
 import lib.host { Host }
@@ -763,7 +765,11 @@ fn load_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> R
             let text: StrView = text_of(s, code_index, insn.b)?
             interned(s, text)?
         Opcode.LoadBigInt =>
-            return Err(raise(s, ErrorClass.SyntaxError, "BigInt literals are not supported"))
+            let digits: StrView = text_of(s, code_index, insn.b)?
+            let value: BigInt = match bigint_from_literal(digits)
+                Some(parsed) => parsed
+                None => return Err(internal("a BigInt literal spells no integer"))
+            realm_try(s, s.realm.make_bigint(value))?
         Opcode.Move => get_reg(s, f, insn.b as i64)?
         Opcode.LoadThis => s.stack[f].this
         Opcode.LoadCallee => s.stack[f].callee
@@ -875,12 +881,10 @@ fn operator_step<H: Host>(s: @&VmState<H>, f: i64, insn: Insn) -> Result<(), Abr
         Opcode.GreaterEqual => relation_operation(s, f, insn, Relation.GreaterEqual)?
         Opcode.In => Value.from_bool(has_property(s, left, get_reg(s, f, c)?)?)
         Opcode.Instanceof => Value.from_bool(instance_of(s, left, get_reg(s, f, c)?)?)
-        Opcode.Negate => Value.from_number(-to_number_abstract(s, left)?)
+        Opcode.Negate => negate(s, left)?
         Opcode.UnaryPlus => Value.from_number(to_number_abstract(s, left)?)
         Opcode.Not => Value.from_bool(not s.realm.to_boolean(left))
-        Opcode.BitNot =>
-            let x: i64 = to_int32(to_number_abstract(s, left)?)
-            Value.from_number((-1 - x) as f64)
+        Opcode.BitNot => bitwise_not(s, left)?
         Opcode.Typeof => interned(s, s.realm.type_of(left))?
         Opcode.Void => Value.from_undefined()
         Opcode.ToString =>
@@ -889,12 +893,12 @@ fn operator_step<H: Host>(s: @&VmState<H>, f: i64, insn: Insn) -> Result<(), Abr
         _ => return Err(internal("an operator step was handed another opcode"))
     set_reg(s, f, insn.a as i64, v)
 
-# `b op c` for a Number operator: both operands through ToNumber.
+# `b op c` for a numeric operator: both operands through ToNumeric.
 fn number_operation<H: Host>(s: @&VmState<H>, f: i64, insn: Insn,
                              op: NumberOp) -> Result<Value, Abrupt>
-    let x: f64 = to_number_abstract(s, get_reg(s, f, insn.b as i64)?)?
-    let y: f64 = to_number_abstract(s, get_reg(s, f, insn.c as i64)?)?
-    Ok(Value.from_number(op.apply(x, y)))
+    let left: Value = get_reg(s, f, insn.b as i64)?
+    let right: Value = get_reg(s, f, insn.c as i64)?
+    numeric_operation(s, op, left, right)
 
 fn relation_operation<H: Host>(s: @&VmState<H>, f: i64, insn: Insn,
                                relation: Relation) -> Result<Value, Abrupt>
@@ -1662,7 +1666,7 @@ fn prototype_for<H: Host>(s: @VmState<H>, value: Value) -> Option<HeapHandle>
         ValueTag.Boolean => Some(s.globals.boolean().prototype())
         ValueTag.Object => Some(value.payload)
         ValueTag.Symbol => s.realm.object_prototype()
-        ValueTag.BigInt => s.realm.object_prototype()
+        ValueTag.BigInt => Some(s.globals.bigint().prototype())
         ValueTag.Undefined => None
         ValueTag.Null => None
 

@@ -1,0 +1,181 @@
+# bigint: the realm's BigInt values (ECMAScript §6.1.6.2) on ritzlib.bigint.
+#
+# A BigInt value lives in a BigIntStore, which allocates a heap handle per
+# value as StringStore does for text, and a Value names it by that handle.
+# The conversions the abstract operations need live here too: a literal's
+# digits, StringToBigInt (§7.1.14), NumberToBigInt (§21.2.1.1.1) and the
+# exact comparison of a BigInt with a Number.
+
+import ritzlib.bigint { BigInt, bigint_from_radix, bigint_from_u64, bigint_zero }
+import ritzlib.cmp { Ordering }
+import ritzlib.float { float_bits }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.math.round { trunc }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.heap { Heap, HeapError, HeapHandle, heap_new }
+import lib.value { trim_js_space }
+
+const LIMB_BITS: i64 = 64
+const LIMB_BYTES: i64 = 8
+
+const RADIX_BINARY: i64 = 2
+const RADIX_OCTAL: i64 = 8
+const RADIX_DECIMAL: i64 = 10
+const RADIX_HEX: i64 = 16
+
+# The fields of an IEEE 754 double.
+const F64_FRACTION_BITS: i64 = 52
+const F64_FRACTION_MASK: u64 = 0x000FFFFFFFFFFFFF
+const F64_IMPLICIT_BIT: u64 = 0x0010000000000000
+const F64_EXPONENT_MASK: u64 = 0x7FF
+const F64_EXPONENT_SPECIAL: u64 = 0x7FF
+const F64_SIGN_SHIFT: i64 = 63
+# The unbiased exponent of the significand's lowest bit: bias 1023 plus the
+# 52 fraction bits.
+const F64_LOW_BIT_EXPONENT: i64 = 1075
+
+# The BigInt values a realm holds, by heap handle.
+pub struct BigIntStore
+    backing: Heap
+    values: Vec<BigInt>        # values[i] is the BigInt at the handle whose index is i
+
+# A store whose heap holds at most `max_heap_bytes` of limbs.
+pub fn bigint_store_new(max_heap_bytes: i64) -> BigIntStore
+    BigIntStore { backing: heap_new(max_heap_bytes), values: vec_new<BigInt>() }
+
+impl BigIntStore
+    # Store `value` and return the handle naming it, charging its limbs
+    # against the heap cap. Errors are the heap's.
+    pub fn alloc(self: @&BigIntStore, value: BigInt) -> Result<HeapHandle, HeapError>
+        let limbs: i64 = (value.bit_length() + LIMB_BITS - 1) / LIMB_BITS
+        let handle: HeapHandle = self.backing.allocate(limbs * LIMB_BYTES)?
+        let index: i64 = handle.index()
+        if not self.values.ensure_cap(index + 1)
+            release_quietly(self, handle)
+            return Err(HeapError.OutOfMemory)
+        while self.values.len < index
+            if not self.values.push(bigint_zero())
+                release_quietly(self, handle)
+                return Err(HeapError.OutOfMemory)
+        if self.values.len == index
+            if not self.values.push(value)
+                release_quietly(self, handle)
+                return Err(HeapError.OutOfMemory)
+        else
+            self.values.set(index, value)
+        Ok(handle)
+
+    # The BigInt `handle` names, lent from this store, or None when the handle
+    # is stale or names no entry the store wrote.
+    pub fn value(self: @BigIntStore, handle: HeapHandle) -> Option<@BigInt>
+        match self.backing.deref(handle)
+            Ok(_) => pass
+            Err(_) => return None
+        let index: i64 = handle.index()
+        if index < 0 or index >= self.values.len
+            return None
+        Some(@self.values[index])
+
+# Return a just-allocated slot whose side-table entry could not be written.
+fn release_quietly(self: @&BigIntStore, handle: HeapHandle)
+    match self.backing.release(handle)
+        Ok(_) => pass
+        Err(_) => pass
+
+# The radix a `0x`/`0o`/`0b` prefix names, or None for any other text.
+fn prefix_radix(text: StrView) -> Option<i64>
+    if text.len < 2 or text.get(0) != '0'
+        return None
+    match text.get(1)
+        'x' | 'X' => Some(RADIX_HEX)
+        'o' | 'O' => Some(RADIX_OCTAL)
+        'b' | 'B' => Some(RADIX_BINARY)
+        _ => None
+
+# Unsigned digits of `radix`: no sign, at least one digit.
+fn unsigned_digits(text: StrView, radix: i64) -> Option<BigInt>
+    if text.is_empty() or text.get(0) == '+' or text.get(0) == '-'
+        return None
+    match bigint_from_radix(text, radix)
+        Ok(value) => Some(value)
+        Err(_) => None
+
+# The value of a BigInt literal's digits (the token without its `n`): decimal,
+# or `0x`/`0o`/`0b` digits, with `_` separators. None when they spell no
+# integer, which the lexer never hands over.
+pub fn bigint_from_literal(digits: StrView) -> Option<BigInt>
+    var plain: String = string_new()
+    for c in digits
+        if c != '_'
+            plain.push(c)
+    let text: StrView = plain.as_view()
+    match prefix_radix(text)
+        Some(radix) => unsigned_digits(text.skip(2), radix)
+        None => unsigned_digits(text, RADIX_DECIMAL)
+
+# StringToBigInt (§7.1.14): the StringIntegerLiteral `text` spells, or None.
+# Surrounding white space is ignored and the empty string is 0n; a sign is
+# allowed only on decimal digits, and there is no fraction, exponent,
+# separator or Infinity.
+pub fn string_to_bigint(text: StrView) -> Option<BigInt>
+    let trimmed: StrView = trim_js_space(text)
+    if trimmed.is_empty()
+        return Some(bigint_zero())
+    match prefix_radix(trimmed)
+        Some(radix) => return unsigned_digits(trimmed.skip(2), radix)
+        None => pass
+    var digits: StrView = trimmed
+    var negative: bool = false
+    if trimmed.get(0) == '+' or trimmed.get(0) == '-'
+        negative = trimmed.get(0) == '-'
+        digits = trimmed.skip(1)
+    let magnitude: BigInt = unsigned_digits(digits, RADIX_DECIMAL)?
+    if negative then Some(magnitude.neg()) else Some(magnitude)
+
+# NumberToBigInt (§21.2.1.1.1) without its RangeError: the BigInt equal to
+# `n`, or None when `n` is NaN, infinite or has a fraction.
+pub fn number_to_bigint(n: f64) -> Option<BigInt>
+    let bits: u64 = float_bits(n)
+    let exponent: u64 = (bits >> F64_FRACTION_BITS) & F64_EXPONENT_MASK
+    let fraction: u64 = bits & F64_FRACTION_MASK
+    if exponent == F64_EXPONENT_SPECIAL
+        return None
+    if exponent == 0
+        # Zero or a subnormal, whose magnitude is below 1.
+        return if fraction == 0 then Some(bigint_zero()) else None
+    let significand: u64 = fraction | F64_IMPLICIT_BIT
+    let shift: i64 = exponent as i64 - F64_LOW_BIT_EXPONENT
+    var magnitude: BigInt = bigint_zero()
+    if shift >= 0
+        magnitude = match bigint_from_u64(significand).shl(shift)
+            Ok(shifted) => shifted
+            Err(_) => return None
+    else
+        if -shift > F64_FRACTION_BITS
+            return None
+        let low_bits: u64 = (1 as u64 << (-shift)) - 1
+        if (significand & low_bits) != 0
+            return None
+        magnitude = bigint_from_u64(significand >> (-shift))
+    if (bits >> F64_SIGN_SHIFT) != 0 then Some(magnitude.neg()) else Some(magnitude)
+
+# How the BigInt `x` orders against the Number `n`, exactly; None when `n`
+# is NaN, which is unordered.
+pub fn compare_bigint_number(x: @BigInt, n: f64) -> Option<Ordering>
+    if n != n
+        return None
+    if n - n != 0.0
+        return Some(if n > 0.0 then Ordering.Less else Ordering.Greater)
+    let whole: f64 = trunc(n)
+    let truncated: BigInt = number_to_bigint(whole)?
+    match x.cmp(@truncated)
+        Ordering.Equal =>
+            if n == whole
+                return Some(Ordering.Equal)
+            if n > whole then Some(Ordering.Less) else Some(Ordering.Greater)
+        Ordering.Less => Some(Ordering.Less)
+        Ordering.Greater => Some(Ordering.Greater)
