@@ -38,6 +38,7 @@ import lib.builtin.error { error_call }
 import lib.builtin.global { GlobalIntrinsics, install }
 import lib.builtin.object { object_assign }
 import lib.builtin.regexp { RegexpFault, regexp_new }
+import lib.builtin.string_regex { string_regex_split }
 import lib.bytecode { Function, Insn, Opcode, UNPATCHED_TARGET }
 import lib.closure {
     BoundCode, ClosureInfo, FunctionDef, FunctionKind, FunctionTable
@@ -51,7 +52,8 @@ import lib.convert {
 import lib.fault { Abrupt, Completion, Fault }
 import lib.host { Host }
 import lib.native {
-    ErrorClass, Native, NativeFailure, Natives, builtin_failure, call_native, natives_bind
+    ErrorClass, Native, NativeFailure, Natives, VmNative, builtin_failure, call_native,
+    natives_bind
 }
 import lib.object { MAX_ARRAY_LENGTH, PropertyRead, PropertyWrite }
 import lib.property { PropertyDescriptor }
@@ -1253,17 +1255,85 @@ fn construct_call<H: Host>(s: @&VmState<H>, callee: Value, args: [Value],
 
 fn run_native<H: Host>(s: @&VmState<H>, native: Native, this: Value,
                        args: [Value]) -> Result<Value, Abrupt>
+    match native
+        Native.Vm(inner) => return run_vm_native(s, inner, this, args)
+        _ => pass
     match call_native(@&s.natives, @&s.realm, @&s.host, native, this, args)
         Ok(v) => Ok(v)
         Err(failure) => Err(abrupt_of(s, failure))
+
+fn run_vm_native<H: Host>(s: @&VmState<H>, native: VmNative, this: Value,
+                          args: [Value]) -> Result<Value, Abrupt>
+    match native
+        VmNative.ArrayMap => array_iterate(s, Iteration.Map, this, args)
+        VmNative.ArrayFilter => array_iterate(s, Iteration.Filter, this, args)
+        VmNative.ArrayForEach => array_iterate(s, Iteration.ForEach, this, args)
+        VmNative.StringSplit =>
+            match string_regex_split(@&s.realm, s.globals.regexp_mut(), this, args)
+                Ok(v) => Ok(v)
+                Err(fault) => Err(regexp_abrupt(s, fault))
+
+# What an Array.prototype iteration builds from its callback's answers.
+enum Iteration
+    Map             # a same-length array of the answers, holes kept
+    Filter          # the elements whose answer is truthy
+    ForEach         # nothing: undefined
+
+# Array.prototype.map, filter or forEach on the array-like `this`: the
+# callback runs with (element, index, this) for each present element, in
+# order, with `this` bound to the second argument.
+fn array_iterate<H: Host>(s: @&VmState<H>, kind: Iteration, this: Value,
+                          args: [Value]) -> Result<Value, Abrupt>
+    if is_nullish(this)
+        return Err(raise(s, ErrorClass.TypeError,
+                         "Array.prototype method called on null or undefined"))
+    let callback: Value = if args.len > 0 then args[0] else Value.from_undefined()
+    if not is_callable(s, callback)
+        return Err(not_callable(s, callback))
+    let this_arg: Value = if args.len > 1 then args[1] else Value.from_undefined()
+    let length: i64 = length_of(to_number_abstract(s, get_value(s, this, s.keys.length)?)?)
+    let out: HeapHandle = realm_try(s, s.realm.new_array())?
+    var kept: i64 = 0
+    for at in 0..length
+        let key: PropertyKey = PropertyKey.index(at)
+        if this.tag == ValueTag.Object and not realm_try(s, s.realm.object_has(this.payload, key))?
+            continue
+        let item: Value = get_value(s, this, key)?
+        var call_args: Vec<Value> = vec_new<Value>()
+        call_args.push(item)
+        call_args.push(Value.from_number(at as f64))
+        call_args.push(this)
+        let answer: Value = call_function(s, callback, this_arg, span_from_vec<Value>(@call_args))?
+        match kind
+            Iteration.Map => realm_try(s, s.realm.object_set_element(out, at, answer))?
+            Iteration.Filter =>
+                if s.realm.to_boolean(answer)
+                    realm_try(s, s.realm.object_set_element(out, kept, item))?
+                    kept += 1
+            Iteration.ForEach => pass
+    match kind
+        Iteration.Map => realm_try(s, s.realm.object_set_array_length(out, length))?
+        Iteration.Filter => pass
+        Iteration.ForEach => return Ok(Value.from_undefined())
+    Ok(Value.from_object(out))
+
+# ToLength, capped at the longest array the object store holds.
+fn length_of(n: f64) -> i64
+    if n != n or n <= 0.0
+        return 0
+    if n >= MAX_ARRAY_LENGTH as f64
+        return MAX_ARRAY_LENGTH
+    n as i64
 
 # Create the function object for `bound`: a realm function linked to
 # Function.prototype, with `length`, and a fresh `prototype` object when it
 # can be constructed.
 fn new_function_value<H: Host>(s: @&VmState<H>, bound: BoundCode) -> Result<Value, Abrupt>
-    let arity: i64 = match s.functions.code_at(bound.code)
-        Some(code) => code.frame.arity
+    let code: @Function = match s.functions.code_at(bound.code)
+        Some(found) => found
         None => return Err(internal("the closure names no compiled code"))
+    let arity: i64 = code.frame.arity
+    let name: String = string_from(code.name())
     let kind: FunctionKind = bound.kind
     let proto: Option<HeapHandle> = s.realm.function_prototype()
     let h: HeapHandle = realm_try(s, s.realm.new_function_object(proto))?
@@ -1273,6 +1343,8 @@ fn new_function_value<H: Host>(s: @&VmState<H>, bound: BoundCode) -> Result<Valu
     let function: Value = Value.from_object(h)
     realm_try(s, s.realm.object_define(h, s.keys.length,
                                        Value.from_number(arity as f64), attributes_fixed()))?
+    let name_value: Value = realm_try(s, s.realm.string_value(name.as_view()))?
+    realm_try(s, s.realm.object_define(h, s.keys.name, name_value, attributes_fixed()))?
     if kind.can_construct()
         let object_proto: Option<HeapHandle> = s.realm.object_prototype()
         let prototype: HeapHandle = realm_try(s, s.realm.new_object_with(object_proto))?
