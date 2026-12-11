@@ -411,6 +411,7 @@ For QEMU it is a directory per mode; for EC2 it is a GPT disk
 | `mode=prism-v2` | the split session |
 | `mode=test [suite=NAME]` (the default) | the Tier-1 suite, then power-off |
 | `run=PATH ARGS...` | one program, then power-off |
+| `mode=prismd` / `client=PATH ARGS...` | prismd and one client (`prism_client`, or `PATH`), then power-off |
 
 An unknown word powers off rather than boot the wrong mode. Init restarts
 nothing. The kernel starts netd itself, and `resolvd` restarts itself
