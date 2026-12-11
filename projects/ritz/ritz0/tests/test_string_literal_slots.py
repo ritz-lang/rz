@@ -451,6 +451,16 @@ REJECTED.update({
     "span_strview_field": ("struct H\n    s: StrView\n" + _fn("v: Span<u8>", "let h = H { s: v }\nh.s.len"),
                            4, 20, "field `s` of `H` is `StrView`, not `Span$u8`"),
 })
+
+# AGAST #6291: nor does an enum value fit a struct field, from a local, a call
+# or another struct's field.  ritz1 stored the `Option$StrView` as a StrView.
+_W_PICK = 'struct W\n    s: StrView\nstruct P\n    o: Option<StrView>\nfn pick() -> Option<StrView>\n    Some("ab")\n'
+_NOT_OPTION = "field `s` of `W` is `StrView`, not `Option$StrView`"
+REJECTED.update({
+    "option_field_local": (_W_PICK + _fn("", "let o = pick()\nlet w = W { s: o }\nw.s.len"), 9, 20, _NOT_OPTION),
+    "option_field_call": (_W_PICK + _fn("", "let w = W { s: pick() }\nw.s.len"), 8, 20, _NOT_OPTION),
+    "option_field_field": (_W_PICK + _fn("p: P", "let w = W { s: p.o }\nw.s.len"), 8, 20, _NOT_OPTION),
+})
 # A local bound to a `"..."` is a StrView: it fits each of those StrView slots.
 ACCEPTED["literal_local_strview_slots"] = (
     "struct H\n    s: StrView\nfn take(s: StrView) -> i64\n    s.len\n"

@@ -12586,7 +12586,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             # an aggregate into an aggregate field (AGAST #1293), or into a
             # scalar one (`S { v: T { .. } }` with `v: u8`, #3424).
             # insertvalue would refuse either with an llvmlite TypeError.
-            got = self._get_struct_name_from_type(field_val.type) or str(field_val.type)
+            got = self._named_aggregates().get(field_val.type) or str(field_val.type)
             raise EmitError(f"field `{field_name}` of `{struct_name}` is "
                             f"`{type_to_string(expected_type)}`, not `{got}`",
                             field_expr.span)
