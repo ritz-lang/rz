@@ -41,12 +41,18 @@ import lib.play { Game, GameKey, Phase, game_from_file, game_key_from }
 import lib.play_log { PlayLog }
 import lib.raster { present_nearest }
 import lib.screen { FitError }
-import lib.term_keys { TermKeys }
+import lib.term_keys { TermKeys, settle_keys }
 
 const VIEW_W: i64 = 320
 const VIEW_H: i64 = 200
 # Every key as a report with its release: Shift, Ctrl and Alt included.
 const KEY_FLAGS: u32 = KEYS_DISAMBIGUATE | KEYS_REPORT_EVENTS | KEYS_ALL_AS_ESCAPES
+
+# How the game ended: the exit code, and whether the terminal answered the
+# key flags query, so it will answer the pop's too.
+struct Quit
+    code: i32
+    answered: bool
 
 pub fn main(args: Span<StrView>) -> i32
     let path: StrView = if args.len >= 2 then args[1] else "/share/doom/e1m1.wad"
@@ -73,17 +79,22 @@ fn session(mode: GopMode, frame: Span<u32>, path: StrView) -> i32
     let raw: Result<TermSession, Errno> = term_enter_raw(fd_stdin().raw())
     if raw.is_err()
         print("doom: stdin is not a terminal; keys wait for Enter\n")
-    # Popped when this returns, so the shell gets the keys it expects.
+    # Popped before this returns, so the shell gets the keys it expects.
     var reports: Option<KeyFlagsPushed> = None
     if raw.is_ok()
         match term_push_key_flags(fd_stdout().raw(), KEY_FLAGS)
             Ok(pushed) => reports = Some(pushed)
             Err(_) => pass
-    match game_from_file(path)
+    let quit: Quit = match game_from_file(path)
         Err(_) => wait_for_quit()
         Ok(loaded) => play(loaded, mode, frame)
+    if quit.answered
+        match reports
+            Some(pushed) => settle_keys(pushed, fd_stdin())
+            None => pass
+    quit.code
 
-fn play(loaded: Game, mode: GopMode, frame: Span<u32>) -> i32
+fn play(loaded: Game, mode: GopMode, frame: Span<u32>) -> Quit
     var game: Game = loaded
     var screen: Letterbox = match Letterbox.for_mode(@mode)
         Ok(fitted) => fitted
@@ -92,7 +103,7 @@ fn play(loaded: Game, mode: GopMode, frame: Span<u32>) -> i32
                 FitError.TooSmall => "smaller than"
                 FitError.TooLarge => "too large for"
             print("doom: the {mode.width}x{mode.height} frame is {why} the 320x200 view\n")
-            return 1
+            return Quit { code: 1, answered: false }
     var color: Vec<u8> = vec_zeroed<u8>(VIEW_W * VIEW_H * 4)
     var sticky: Held = held_none()
     var keys: TermKeys = TermKeys.new()
@@ -106,13 +117,13 @@ fn play(loaded: Game, mode: GopMode, frame: Span<u32>) -> i32
         read_bytes(@&game, @&keys, input)
         if game.phase() == Phase.Quit
             report(@log, @game)
-            return 0
+            return Quit { code: 0, answered: keys.answered() }
         let now: Duration = origin.elapsed()
         let ran: i64 = keys.catch_up(@&game, @&pacer, now, sticky)
         log.frame(@game, @pacer, now, ran)
         if game.phase() == Phase.Quit
             report(@log, @game)
-            return 0
+            return Quit { code: 0, answered: keys.answered() }
         if game.draw(span_from_vec<u8>(@color), VIEW_W, VIEW_H)
             let view: [u8] = span_from_vec<u8>(@color)
             if not present_on(@&gpu, view, mode, frame)
@@ -140,7 +151,7 @@ fn report(log: @PlayLog, game: @Game)
         None => pass
 
 # The first frame is already up. Stay until Escape or Ctrl-C.
-fn wait_for_quit() -> i32
+fn wait_for_quit() -> Quit
     var decoder: KeyDecoder = key_decoder()
     let input: Fd = fd_stdin()
     var buf: [64]u8
@@ -169,7 +180,7 @@ fn wait_for_quit() -> i32
                         leave = true
                 None => pass
         if leave
-            return 0
+            return Quit { code: 0, answered: decoder.key_flags().is_some() }
 
 fn leaves(key: GameKey) -> bool
     key == GameKey.Escape or key == GameKey.Quit

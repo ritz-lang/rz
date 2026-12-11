@@ -52,6 +52,7 @@ import ritzlib.result
 import ritzlib.option
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.timedread { TimedRead, read_timeout }
+import ritzlib.instant { Instant }
 import ritzlib.strview { StrView }
 import ritzlib.string
 import ritzlib.fmt.digits { fmt_i64_into }
@@ -844,10 +845,17 @@ pub fn style_plain() -> Style
     }
 
 # The kitty key flags a program asked the terminal for. They are popped
-# when the guard is dropped, so the shell after the program gets the keys
-# it expects.
+# when the guard is dropped, or by settle, so the shell after the program
+# gets the keys it expects.
 pub struct KeyFlagsPushed
     fd: i32
+    popped: bool
+
+# How KeyFlagsPushed.settle ended.
+pub enum KeysSettled
+    Answered    # the terminal answered after the pop: no report sent under the flags is left
+    TimedOut    # no answer within the wait: a report may still arrive
+    Ended       # the input closed first
 
 # Ask the terminal on `fd` for keys with `flags` (KEYS_*), and which flags it
 # took: a terminal with the protocol answers on its input, where
@@ -858,10 +866,45 @@ pub fn term_push_key_flags(fd: i32, flags: u32) -> Result<KeyFlagsPushed, Errno>
     out.push_key_flags(flags)
     out.query_key_flags()
     out.flush(fd)?
-    Ok(KeyFlagsPushed { fd: fd })
+    Ok(KeyFlagsPushed { fd: fd, popped: false })
+
+impl KeyFlagsPushed
+    # Pop the flags now and read `input` until the terminal answers the
+    # query written after the pop, or `wait_ms` passes, or the input ends.
+    # Every byte read is discarded. The terminal answers in order, so a key
+    # report it sent under the flags (the release of the key that quit)
+    # arrives before the answer and is read here, while the program still
+    # holds the input raw, and not by the shell after it. Bytes are read one
+    # at a time, so nothing after the answer is taken. Call it only after the
+    # terminal answered the push's query (KeyDecoder.key_flags): one that
+    # never answers costs the whole wait. Err when the pop or a read fails;
+    # the guard pops nothing more when dropped.
+    pub fn settle(self: @&KeyFlagsPushed, input: i32, wait_ms: i32) -> Result<KeysSettled, Errno>
+        self.popped = true
+        var out: TermOut = term_out()
+        out.pop_key_flags()
+        out.query_key_flags()
+        out.flush(self.fd)?
+        var answer: KeyDecoder = key_decoder()
+        var byte: [1]u8
+        let started: Instant = Instant.now()
+        loop
+            let waited: i64 = started.elapsed().as_millis()
+            if waited >= wait_ms as i64
+                return Ok(KeysSettled.TimedOut)
+            match read_timeout(input, @byte, (wait_ms as i64 - waited) as i32)?
+                TimedRead.TimedOut => return Ok(KeysSettled.TimedOut)
+                TimedRead.Read(n) =>
+                    if n == 0
+                        return Ok(KeysSettled.Ended)
+            let _key: Option<KeyReport> = answer.feed_event(byte[0])
+            if answer.key_flags().is_some()
+                return Ok(KeysSettled.Answered)
 
 impl Drop for KeyFlagsPushed
     fn drop(self: @&KeyFlagsPushed)
+        if self.popped
+            return
         var out: TermOut = term_out()
         out.pop_key_flags()
         match out.flush(self.fd)

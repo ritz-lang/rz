@@ -17,6 +17,7 @@ import ritzlib.option
 import ritzlib.result
 import ritzlib.span
 import ritzlib.strview
+import ritzlib.string { String, string_new }
 
 # ============================================================================
 # Helpers
@@ -654,6 +655,106 @@ fn test_pushed_key_flags_pop_when_dropped() -> i32
     assert got == want.len
     for i in 0..want.len
         assert buf[i] == want.get(i)
+    0
+
+# How a settle ended, as a word a failed assert prints.
+fn outcome(r: Result<KeysSettled, Errno>) -> StrView
+    match r
+        Ok(s) => match s
+            KeysSettled.Answered => "answered"
+            KeysSettled.TimedOut => "timed out"
+            KeysSettled.Ended => "ended"
+        Err(_) => "failed"
+
+# Everything left on `r`, up to 64 bytes, once its writer has closed.
+fn drained(r: @Fd) -> String
+    var buf: [64]u8
+    var text: String = string_new()
+    match r.read(@buf)
+        Ok(n) =>
+            for i in 0..n
+                text.push(buf[i])
+        Err(_) => pass
+    text
+
+# A key report the terminal sent under the flags (the Ctrl-C's release)
+# comes before the answer to the pop's query: settle reads both and stops
+# there, so a key typed after the answer stays for the shell.
+[[test]]
+fn test_settle_reads_through_the_answer_to_the_pop() -> i32
+    var term_out: Pipe = match pipe()
+        Ok(pp) => pp
+        Err(_) => return 1
+    var term_in: Pipe = match pipe()
+        Ok(pp) => pp
+        Err(_) => return 1
+    assert term_in.write.write_str("\e[99;5:3u\e[?0ux").is_ok()
+    var pushed: KeyFlagsPushed = match term_push_key_flags(term_out.write.raw(), KEYS_REPORT_EVENTS)
+        Ok(g) => g
+        Err(_) => return 2
+    assert outcome(pushed.settle(term_in.read.raw(), 1000)).eq("answered"), "the answer came"
+    term_in.write.close()
+    assert drained(@term_in.read).eq("x"), "the key after the answer is left"
+    term_out.write.close()
+    0
+
+# The pop and its query are written once: by settle, not again on drop.
+[[test]]
+fn test_settle_pops_once() -> i32
+    var term_out: Pipe = match pipe()
+        Ok(pp) => pp
+        Err(_) => return 1
+    var term_in: Pipe = match pipe()
+        Ok(pp) => pp
+        Err(_) => return 1
+    assert term_in.write.write_str("\e[?0u").is_ok()
+    settle_and_drop(term_out.write.raw(), term_in.read.raw())
+    term_out.write.close()
+    assert drained(@term_out.read).eq("\e[>2u\e[?u\e[<u\e[?u"), "push, query, pop, query"
+    0
+
+fn settle_and_drop(out: i32, input: i32)
+    match term_push_key_flags(out, KEYS_REPORT_EVENTS)
+        Ok(g) =>
+            var pushed: KeyFlagsPushed = g
+            let _settled: Result<KeysSettled, Errno> = pushed.settle(input, 1000)
+        Err(_) => pass
+
+# A terminal that never answers: settle gives up after the wait, having
+# read what came.
+[[test]]
+fn test_settle_times_out_without_an_answer() -> i32
+    var term_out: Pipe = match pipe()
+        Ok(pp) => pp
+        Err(_) => return 1
+    var term_in: Pipe = match pipe()
+        Ok(pp) => pp
+        Err(_) => return 1
+    assert term_in.write.write_str("\e[99;5:3u").is_ok()
+    var pushed: KeyFlagsPushed = match term_push_key_flags(term_out.write.raw(), KEYS_REPORT_EVENTS)
+        Ok(g) => g
+        Err(_) => return 2
+    assert outcome(pushed.settle(term_in.read.raw(), 20)).eq("timed out"), "no answer in 20 ms"
+    term_out.write.close()
+    term_in.write.close()
+    0
+
+# The input closing before the answer ends the settle at once.
+[[test]]
+fn test_settle_ends_with_the_input() -> i32
+    var term_out: Pipe = match pipe()
+        Ok(pp) => pp
+        Err(_) => return 1
+    var term_in: Pipe = match pipe()
+        Ok(pp) => pp
+        Err(_) => return 1
+    assert term_in.write.write_str("\e[99;5:3u").is_ok()
+    term_in.write.close()
+    var pushed: KeyFlagsPushed = match term_push_key_flags(term_out.write.raw(), KEYS_REPORT_EVENTS)
+        Ok(g) => g
+        Err(_) => return 2
+    assert outcome(pushed.settle(term_in.read.raw(), 1000)).eq("ended"), "the input ended"
+    term_out.write.close()
     0
 
 [[test]]
