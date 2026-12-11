@@ -1,0 +1,131 @@
+# projects/ssh/test/test_input.ritz - local input onto a session channel
+#
+# A scripted server confirms a channel with a small window; each test checks
+# what ChannelInput puts on the wire and whether it asks for more input.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+
+import ssh.connection { ChannelId, Connection, ConnectionError }
+import ssh.connection.messages {
+    ConnectionMessage, encode_open_confirmation, encode_window_adjust
+}
+import ssh.input { ChannelInput, Forwarded }
+import ssh.wire { WireError }
+
+const REMOTE: u32 = 7
+const MESSAGE_DATA: u8 = 94
+const MESSAGE_EOF: u8 = 96
+
+# Hand the connection one message the server sent; it must accept it.
+[[test_helper]]
+fn deliver(connection: @&Connection, message: Result<Vec<u8>, WireError>)
+    match message
+        Ok(payload) =>
+            let body: [u8] = span_from_vec<u8>(@payload)
+            let handled: Result<(), ConnectionError> = connection.handle(body)
+            assert handled.is_ok(), "the connection accepts it"
+        Err(_) =>
+            assert false, "the scripted message encodes"
+
+# Every payload queued for the server, oldest first.
+fn sent(connection: @&Connection) -> Vec<Vec<u8>>
+    var out: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    loop
+        match connection.take_message()
+            Some(payload) => out.push(payload)
+            None => break
+    out
+
+# The bytes of a CHANNEL_DATA payload, or nothing for another message.
+fn data_of(payload: @Vec<u8>) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    match ConnectionMessage.parse(span_from_vec<u8>(payload))
+        Ok(message) => match message
+            Data(_, bytes) => out.push_span(bytes)
+            _ => pass
+        Err(_) => pass
+    out
+
+# A channel the server has confirmed with `window`.
+[[test_helper]]
+fn opened(connection: @&Connection, window: u32) -> ChannelId
+    let id: ChannelId = match connection.open_session()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "a session opens"
+            ChannelId { value: 0 }
+    sent(connection)
+    deliver(connection, encode_open_confirmation(id.number(), REMOTE, window, 100))
+    loop
+        match connection.next_event()
+            Some(_) => pass
+            None => break
+    id
+
+[[test]]
+fn test_channel_input_sends_bytes_as_they_are_without_escapes() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = opened(@&connection, 100)
+    var input: ChannelInput = ChannelInput.new()
+    match input.forward(@&connection, id, "~.ab\n")
+        Sent => pass
+        Disconnect =>
+            assert false, "a pipe has no escapes"
+    let out: Vec<Vec<u8>> = sent(@&connection)
+    assert out.len() == 1, "one data packet"
+    let data: Vec<u8> = data_of(@out[0])
+    assert span_from_vec<u8>(@data).as_strview().eq("~.ab\n"), "byte for byte"
+    0
+
+[[test]]
+fn test_channel_input_reads_escapes_once_enabled() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = opened(@&connection, 100)
+    var input: ChannelInput = ChannelInput.new()
+    input.use_escapes()
+    match input.forward(@&connection, id, "~~x")
+        Sent => pass
+        Disconnect =>
+            assert false, "~~ is a literal tilde"
+    let out: Vec<Vec<u8>> = sent(@&connection)
+    assert out.len() == 1, "one data packet"
+    let data: Vec<u8> = data_of(@out[0])
+    assert span_from_vec<u8>(@data).as_strview().eq("~x"), "the held tilde, once"
+    match input.forward(@&connection, id, "\n~.")
+        Sent =>
+            assert false, "~. after a newline disconnects"
+        Disconnect => pass
+    0
+
+[[test]]
+fn test_channel_input_end_sends_eof_once_and_stops_wanting_input() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = opened(@&connection, 100)
+    var input: ChannelInput = ChannelInput.new()
+    assert input.wants_more(@connection, id), "an open input on an idle channel"
+    input.end(@&connection, id)
+    assert not input.wants_more(@connection, id), "the input ended"
+    input.end(@&connection, id)
+    let out: Vec<Vec<u8>> = sent(@&connection)
+    assert out.len() == 1, "one EOF"
+    assert out[0].get(0) == MESSAGE_EOF, "EOF"
+    0
+
+[[test]]
+fn test_channel_input_waits_while_the_window_holds_bytes_back() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = opened(@&connection, 4)
+    var input: ChannelInput = ChannelInput.new()
+    match input.forward(@&connection, id, "abcdef")
+        Sent => pass
+        Disconnect =>
+            assert false, "sent"
+    assert not input.wants_more(@connection, id), "two bytes wait for the window"
+    deliver(@&connection, encode_window_adjust(id.number(), 2))
+    assert input.wants_more(@connection, id), "the window took them"
+    let out: Vec<Vec<u8>> = sent(@&connection)
+    assert out.len() == 2, "four bytes, then two"
+    assert out[1].get(0) == MESSAGE_DATA, "data"
+    0

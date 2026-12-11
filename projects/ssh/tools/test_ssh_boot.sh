@@ -30,8 +30,10 @@
 #          after its `[ssh_idle] PASS`.
 #
 #   prism  `-- mode=prism`, driven by indium's tools/prism_session.py --ssh:
-#          the login, then a prismterm runs the same /bin/ssh command and the
-#          screen must show the remote `uid=` line and `SSHOK=0`; the same
+#          the login, then a prismterm pipes `echo piped42` into /bin/ssh
+#          running `tr a-z A-Z; id`, and the screen must show `PIPED42` (the
+#          remote command read ssh's stdin), the remote `uid=` line and
+#          `SSHOK=0`; the same
 #          login with no command is an interactive shell on a pty: a typed
 #          `echo SHELL$((6*7)) $(tty)` must show `SHELL42 /dev/pts/N`
 #          (`SHELL42 not a tty` where the harness reports `PTY no`: a
@@ -263,7 +265,7 @@ if [ "$rc" -eq 0 ]; then
         rc=1
     fi
     if [ "$rc" -eq 0 ]; then
-        echo "PASS (prism): a prismterm ran /bin/ssh, the command round-tripped, an interactive shell (remote pty: $SSH_PTY) ran a typed line and exited, and Ctrl-C cancelled a refused login"
+        echo "PASS (prism): a prismterm ran /bin/ssh, the piped stdin and a command round-tripped, an interactive shell (remote pty: $SSH_PTY) ran a typed line and exited, and Ctrl-C cancelled a refused login"
     fi
 fi
 

@@ -31,7 +31,7 @@ import ssh.connection {
     sends_env_by_default
 }
 import ssh.connection.modes { PtyRequest, TermSize, TerminalModes }
-import ssh.escape { ESCAPE_CHAR, ESCAPE_HELP, EscapeFilter, EscapeStep }
+import ssh.input { ChannelInput, Forwarded }
 import ssh.target { Target }
 
 import connect { SystemRng }
@@ -54,8 +54,7 @@ struct SessionState
     channel: ChannelId
     exit_status: Option<i32>    # the remote command's, once exit-status came
     started: bool               # the shell or exec request was accepted
-    stdin_open: bool
-    escape: EscapeFilter
+    input: ChannelInput
     raw: Option<TermSession>    # restores the terminal when dropped
     finished: Option<i32>       # the exit code, once the channel closed
     incoming: Vec<u8>           # one socket read
@@ -104,8 +103,7 @@ pub fn run_session<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A
         channel: channel,
         exit_status: None,
         started: false,
-        stdin_open: true,
-        escape: EscapeFilter.new(),
+        input: ChannelInput.new(),
         raw: None,
         finished: None,
         incoming: vec_new<u8>(),
@@ -140,7 +138,7 @@ fn wait_and_serve<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A>
                             winch: @Option<Fd>) -> Result<(), SessionEnd>
     var fds: Vec<PollFd> = vec_new<PollFd>()
     fds.push(PollFd { fd: connection.raw(), events: POLLIN, revents: 0 })
-    if state.started and state.stdin_open
+    if state.started and state.input.wants_more(client.channels(), state.channel)
         fds.push(PollFd { fd: STDIN, events: POLLIN, revents: 0 })
     match *winch
         Some(fd) => fds.push(PollFd { fd: fd.raw(), events: POLLIN, revents: 0 })
@@ -158,7 +156,7 @@ fn wait_and_serve<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A>
         if ready.fd == connection.raw()
             serve_socket(connection, client, plan, state)?
         else if ready.fd == STDIN
-            serve_stdin(client, plan, state)?
+            serve_stdin(client, state)?
         else
             serve_window_change(client, state, winch)
     Ok(())
@@ -271,6 +269,7 @@ fn on_request_done(plan: @SessionPlan, state: @&SessionState, channel: ChannelId
                 match term_enter_raw(STDIN)
                     Ok(session) => state.raw = Some(session)
                     Err(e) => eprint("ssh: no raw mode, so no ~ escapes: {e.message()}\n")
+                state.input.use_escapes()
             Ok(())
 
 # A local stdout or stderr that stopped taking bytes (`| head`) ends
@@ -282,7 +281,7 @@ fn copy_out(out: Fd, data: [u8])
 
 # Forward what the user typed; EOF on stdin is EOF on the channel. Err when
 # `~.` asked to disconnect.
-fn serve_stdin<A: Agent>(client: @&Client<SystemRng, A>, plan: @SessionPlan,
+fn serve_stdin<A: Agent>(client: @&Client<SystemRng, A>,
                          state: @&SessionState) -> Result<(), SessionEnd>
     let read: i64 = match fd_stdin().read(span_from_vec<u8>(@state.typed))
         Ok(count) => count
@@ -291,38 +290,12 @@ fn serve_stdin<A: Agent>(client: @&Client<SystemRng, A>, plan: @SessionPlan,
                 return Ok(())
             0
     if read <= 0
-        state.stdin_open = false
-        send_input(client.channels(), state.channel, None)
+        state.input.end(client.channels(), state.channel)
         return Ok(())
     let typed: [u8] = span_from_vec<u8>(@state.typed).slice(0, read)
-    if not plan.escapes
-        send_input(client.channels(), state.channel, Some(typed))
-        return Ok(())
-    var out: Vec<u8> = vec_new<u8>()
-    for b in typed
-        match state.escape.step(b)
-            Pass => out.push(b)
-            PassWithEscape =>
-                out.push(ESCAPE_CHAR)
-                out.push(b)
-            Hold => pass
-            Help => copy_out(fd_stderr(), ESCAPE_HELP.as_bytes())
-            Disconnect => return Err(SessionEnd.EscapeDisconnect)
-    send_input(client.channels(), state.channel, Some(span_from_vec<u8>(@out)))
-    Ok(())
-
-# Write `data` to the channel, or send EOF for None. A channel the server
-# already closed takes nothing; its Closed event ends the session.
-fn send_input(channels: @&Connection, channel: ChannelId, data: Option<[u8]>)
-    let sent: Result<(), ConnectionError> = match data
-        Some(bytes) =>
-            if bytes.len == 0
-                return
-            channels.write(channel, bytes)
-        None => channels.send_eof(channel)
-    match sent
-        Ok(_) => pass
-        Err(_) => pass
+    match state.input.forward(client.channels(), state.channel, typed)
+        Sent => Ok(())
+        Disconnect => Err(SessionEnd.EscapeDisconnect)
 
 # True for a read that found nothing yet and may be tried again; any other
 # failure ends the input.

@@ -88,8 +88,9 @@ count the pointer lines it read. Prints `PANDA UP`, `PANDA QUIET <rows>`,
 `PANDA CLOSED` and `PASS`.
 
 `--ssh PORT USER` runs the ssh scenario instead: after the login, the
-terminal runs the shipped `/bin/ssh -i /keys/id_ed25519 ... id`,
-whose screen must show the remote `uid=` line and `SSHOK=0`; then the same
+terminal pipes a line into the shipped `/bin/ssh -i /keys/id_ed25519 ...
+'tr a-z A-Z; id'`, whose screen must show the line the remote `tr` read
+from ssh's stdin (`PIPED42`), the remote `uid=` line and `SSHOK=0`; then the same
 login with no command must give a remote shell on a pty that runs a typed
 line (`SHELL42`) and returns to rzsh with `SSHSHELL=0` on `exit`; a third login
 with no key is answered with two wrong passwords and Ctrl-C at the third
@@ -432,6 +433,10 @@ SSH_KEY_PATH = "/keys/id_ed25519"
 SSH_PASSWORD_TRIES = 3
 SSH_RESULT_TIMEOUT_S = 90.0
 SSH_HOST = "10.0.2.2"
+# The line piped into the remote `tr a-z A-Z`: only a remote command that
+# read ssh's stdin shows it upper-cased, which the typed line never does.
+SSH_PIPED_TEXT = "piped42"
+SSH_PIPED_MARK = "PIPED42"
 # The --ping scenario: ping's reply line (nettools net_tool.ritz
 # print_ping_reply), resolvd's line when it takes the DHCP lease's DNS
 # servers, and how long the terminal waits for that line. The session needs
@@ -451,6 +456,7 @@ QCODES = {
     ";": "semicolon", "=": "equal", "$": "shift-4", "?": "shift-slash",
     "_": "shift-minus", "(": "shift-9", ")": "shift-0", "*": "shift-8",
     ":": "shift-semicolon", ">": "shift-dot", "&": "shift-7",
+    "|": "shift-backslash", "'": "apostrophe",
 }
 # The interactive session: a line whose output only a remote shell that ran
 # it can show (the typed text is `$((6*7))`, never 42, and a remote pty
@@ -2126,8 +2132,8 @@ def watch(args: argparse.Namespace) -> int:
     if args.ssh is not None:
         port, user = args.ssh
         ssh_ok_line = typed_line(
-            f"/bin/ssh -i {SSH_KEY_PATH} -p {port} -l {user} "
-            f"{SSH_HOST} id ; echo SSHOK=$?")
+            f"echo {SSH_PIPED_TEXT} | /bin/ssh -i {SSH_KEY_PATH} -p {port} -l {user} "
+            f"{SSH_HOST} 'tr a-z A-Z; id' ; echo SSHOK=$?")
         ssh_bad_line = typed_line(
             f"/bin/ssh -p {port} -l {user} {SSH_HOST} id ; echo SSHFAIL=$?")
         ssh_shell_line = typed_line(
@@ -2388,9 +2394,10 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "ssh-ok":
-                if has_line(lines, "SSHOK=0") and any("uid=" in line for line in lines):
+                if (has_line(lines, "SSHOK=0") and has_line(lines, SSH_PIPED_MARK)
+                        and any("uid=" in line for line in lines)):
                     save(shots, "ssh-roundtrip", shot, text)
-                    print("SSH ROUNDTRIP command, uid and exit 0")
+                    print("SSH ROUNDTRIP piped stdin, command, uid and exit 0")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CLEAR))
                     phase = "ssh-shell-clear"
                 elif time.monotonic() - ssh_at >= SSH_RESULT_TIMEOUT_S:

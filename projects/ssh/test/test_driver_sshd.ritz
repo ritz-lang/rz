@@ -1,0 +1,247 @@
+# projects/ssh/test/test_driver_sshd.ritz - the driver's remote command
+# against sshd
+#
+# run_client, the loop the Harland binary runs, logs in to a throwaway
+# OpenSSH sshd on 127.0.0.1 over a loopback socket, with an in-memory
+# console standing in for a piped stdin. What the remote `cat` writes to a
+# file in the sandbox is what the pipe held. Without sshd or ssh-keygen a
+# test reports SKIPPED with the reason, never a pass.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { POLLIN, PollFd, poll }
+import ritzlib.fs { mkdir, read_file, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.net { Socket }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { exec_capture, sandbox_path }
+
+import ssh.agent { NoAgent }
+import ssh.connection.modes { TermSize }
+import ssh.console { Console, Typed }
+import ssh.driver { Remote, run_client }
+import ssh.secret { Secret }
+import ssh.socket { SocketStream, Wake }
+import ssh.terminal { Tty, TtyError }
+import ssh.userauth { AuthIdentity, AuthOptions }
+
+import test.support.sshd {
+    PRIVATE_DIR_MODE, Sshd, SystemRng, connect, file_identity, find_tool, missing,
+    path_in, start_publickey_sshd
+}
+
+const SKIP_STATUS: i32 = 77
+# More than OpenSSH's 2 MiB channel window, so the pipe outruns it.
+const PIPE_BYTES: i64 = 3_145_728
+# What one read of the fake pipe yields: a pipe's buffer.
+const PIPE_CHUNK: i64 = 65536
+
+# The loopback connection to sshd as the driver's socket.
+struct LoopbackSocket
+    socket: Socket
+
+impl SocketStream for LoopbackSocket
+    fn recv_into(self: @&LoopbackSocket, buf: @&Vec<u8>, max: i64) -> Result<i64, Errno>
+        self.socket.recv_into(buf, max)
+
+    # The fake pipe always has input until it ends, so a wait that typed
+    # input may end does not wait.
+    fn recv_within(self: @&LoopbackSocket, buf: @&Vec<u8>, max: i64, wait_ms: i32,
+                   watch: Wake) -> Result<i64, Errno>
+        let wait: i32 = match watch
+            Wake.SocketOnly => wait_ms
+            Wake.SocketOrKeyboard => 0
+        var fds: [1]PollFd = [PollFd { fd: self.socket.raw(), events: POLLIN, revents: 0 }]
+        if poll(@fds, wait)? == 0
+            return Err(Errno.Again)
+        self.socket.recv_into(buf, max)
+
+    fn send_all(self: @&LoopbackSocket, data: Span<u8>) -> Result<i64, Errno>
+        self.socket.send_all(data)
+
+    fn close(self: @&LoopbackSocket)
+        match self.socket.close()
+            Ok(_) => pass
+            Err(_) => pass
+
+# A stdin pipe holding `bytes`, read a pipe's buffer at a time.
+struct PipeConsole
+    bytes: Vec<u8>
+    read: i64                   # how far the reads have reached
+    reads: i64                  # read_typed calls
+    raw_entries: i64
+
+impl Console for PipeConsole
+    fn enter_raw(self: @&PipeConsole) -> bool
+        self.raw_entries += 1
+        false
+
+    fn restore(self: @&PipeConsole)
+        pass
+
+    fn read_typed(self: @&PipeConsole, buf: @&Vec<u8>, max: i64, _wait_ms: i32) -> Typed
+        self.reads += 1
+        let left: i64 = self.bytes.len() - self.read
+        if left == 0
+            return Typed.Ended
+        var n: i64 = if left < max then left else max
+        if n > PIPE_CHUNK
+            n = PIPE_CHUNK
+        buf.push_span(span_from_vec<u8>(@self.bytes).slice(self.read, self.read + n))
+        self.read += n
+        Typed.Bytes(n)
+
+    fn size(self: @&PipeConsole) -> TermSize
+        TermSize.chars(80, 24)
+
+    fn term(self: @&PipeConsole) -> StrView
+        "dumb"
+
+# A pipe holding `bytes`, nothing read yet.
+fn pipe_of(bytes: Vec<u8>) -> PipeConsole
+    PipeConsole { bytes: bytes, read: 0, reads: 0, raw_entries: 0 }
+
+# A user who is never asked.
+struct SilentTty
+
+impl Tty for SilentTty
+    fn show(self: @&SilentTty, _text: StrView)
+        pass
+
+    fn read_line(self: @&SilentTty, _prompt: StrView, _echo: bool) -> Result<Secret, TtyError>
+        Err(TtyError.NotATerminal)
+
+# `count` bytes no shorter period repeats in, so a dropped or doubled chunk
+# shows.
+fn patterned(count: i64) -> Vec<u8>
+    var out: Vec<u8> = vec_with_cap<u8>(count)
+    for i in 0..count
+        out.push(((i * 7 + i / 4093) % 251) as u8)
+    out
+
+# A sandbox with an sshd that authorizes a fresh client key.
+struct Scene
+    dir: String
+    client_key: String
+    sshd: Sshd
+
+impl Drop for Scene
+    fn drop(self: @&Scene)
+        remove_dir_all(self.dir.as_view())
+
+# A listening sshd in a fresh sandbox, or None after saying why the test
+# cannot run.
+[[test_helper]]
+fn scene_or_skip(name: StrView) -> Option<Scene>
+    let sshd: String = match find_tool("sshd", "/usr/sbin/sshd")
+        Some(path) => path
+        None =>
+            missing("sshd")
+            return None
+    let keygen: String = match find_tool("ssh-keygen", "/usr/bin/ssh-keygen")
+        Some(path) => path
+        None =>
+            missing("ssh-keygen")
+            return None
+    let dir: String = sandbox_path(name, "")
+    remove_dir_all(dir.as_view())
+    assert mkdir(dir.as_view(), PRIVATE_DIR_MODE).is_ok(), "the sandbox directory"
+    let client_key: String = path_in(dir.as_view(), "client_ed25519")
+    let gen: [7]StrView = ["-q", "-t", "ed25519", "-N", "", "-f", client_key.as_view()]
+    match exec_capture(keygen.as_view(), @gen, span_empty<StrView>(), "")
+        Ok(made) =>
+            assert made.status.exit_code == 0, "ssh-keygen writes the client key"
+        Err(_) =>
+            assert false, "ssh-keygen runs"
+    let authorized: String = path_in(dir.as_view(), "client_ed25519.pub")
+    let server: Sshd = start_publickey_sshd(dir.as_view(), sshd.as_view(), keygen.as_view(),
+                                            authorized.as_view())
+    Some(Scene { dir: dir, client_key: client_key, sshd: server })
+
+# Log in to the scene's sshd through run_client and run `remote` with
+# `console` as its stdin; the exit code.
+[[test_helper]]
+fn run_remote(scene: @Scene, remote: Remote, console: @&PipeConsole) -> i32
+    var identities: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    match file_identity(scene.client_key.as_view(), "")
+        Some(identity) => identities.push(identity)
+        None =>
+            assert false, "the generated private key parses"
+            return -1
+    let socket: Socket = match connect(scene.sshd.port)
+        Some(value) => value
+        None =>
+            assert false, "sshd accepts a loopback connection"
+            return -1
+    var tty: SilentTty = SilentTty {}
+    let user: StrView = env_get("USER").unwrap_or("root")
+    run_client(LoopbackSocket { socket: socket }, SystemRng{}, @&tty, console,
+               "127.0.0.1", user, remote, identities, NoAgent{}, AuthOptions.new())
+
+# `cat > <dir>/out`, the file the remote command writes.
+fn cat_into(scene: @Scene, out: @&String, status: i64) -> String
+    let path: String = path_in(scene.dir.as_view(), "out")
+    format_into(out, "cat > {path.as_view()}; exit {status}")
+    path
+
+# What the remote command left in `path`.
+[[test_helper]]
+fn written(path: @String) -> String
+    match read_file(path.as_view())
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the remote command wrote the file"
+            string_new()
+
+[[test]]
+fn test_run_client_forwards_a_pipe_larger_than_the_window() -> i32
+    let scene: Scene = match scene_or_skip("rz_ssh_driver_pipe")
+        Some(value) => value
+        None => return SKIP_STATUS
+    var command: String = string_new()
+    let path: String = cat_into(@scene, @&command, 0)
+    var console: PipeConsole = pipe_of(patterned(PIPE_BYTES))
+    let code: i32 = run_remote(@scene, Remote.Command(command.as_view()), @&console)
+    assert code == 0, "cat exits 0 once stdin ends"
+    assert console.raw_entries == 0, "a command never takes the terminal raw"
+    let got: String = written(@path)
+    assert got.len() == PIPE_BYTES, "every byte arrived"
+    let want: Vec<u8> = patterned(PIPE_BYTES)
+    var first_difference: i64 = -1
+    for i in 0..PIPE_BYTES
+        if got.get(i) != want.get(i)
+            first_difference = i
+            break
+    assert first_difference == -1, "byte-identical"
+    0
+
+[[test]]
+fn test_run_client_ends_an_empty_stdin_at_once() -> i32
+    let scene: Scene = match scene_or_skip("rz_ssh_driver_empty")
+        Some(value) => value
+        None => return SKIP_STATUS
+    var command: String = string_new()
+    let path: String = cat_into(@scene, @&command, 3)
+    var console: PipeConsole = pipe_of(vec_new<u8>())
+    let code: i32 = run_remote(@scene, Remote.Command(command.as_view()), @&console)
+    assert code == 3, "cat saw EOF and the command went on to exit 3"
+    assert written(@path).len() == 0, "nothing to copy"
+    0
+
+[[test]]
+fn test_run_client_without_input_never_reads_stdin() -> i32
+    let scene: Scene = match scene_or_skip("rz_ssh_driver_no_input")
+        Some(value) => value
+        None => return SKIP_STATUS
+    var command: String = string_new()
+    let path: String = cat_into(@scene, @&command, 0)
+    var console: PipeConsole = pipe_of(patterned(16))
+    let code: i32 = run_remote(@scene, Remote.CommandWithoutInput(command.as_view()), @&console)
+    assert code == 0, "cat exits 0"
+    assert console.reads == 0, "-n leaves stdin unread"
+    assert written(@path).len() == 0, "the command's stdin ended at once"
+    0
