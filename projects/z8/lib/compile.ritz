@@ -197,6 +197,15 @@ struct Compiler
     states: Vec<FuncState>
     functions: Vec<Function>
     controls: Vec<Control>
+    withs: Vec<WithFrame>
+
+# A `with` statement being compiled: the register holding its object, the
+# function it is in and how many scopes were open when it began, so a name
+# bound inside its body is not looked up on the object.
+struct WithFrame
+    object_reg: i64
+    state: i64
+    scope_len: i64
 
 # The result of compiling one Program or Function.
 pub struct CompiledProgram
@@ -255,7 +264,8 @@ fn compiler_new(ast: @Ast) -> Compiler
         scopes: vec_new<Scope>(),
         states: vec_new<FuncState>(),
         functions: vec_new<Function>(),
-        controls: vec_new<Control>()
+        controls: vec_new<Control>(),
+        withs: vec_new<WithFrame>()
     }
 
 fn placeholder_function(ast: @Ast) -> Function
@@ -891,8 +901,8 @@ impl Compiler
                 self.compile_throw(value, depth)
             Try(block, handler, finalizer) =>
                 self.compile_try(block, handler, finalizer, depth)
-            With(_, _) =>
-                Err(CompileError.UnsupportedNode("with"))
+            With(object, body) =>
+                self.compile_with(object, body, depth)
             Function(kind, _, _, _) =>
                 match kind
                     Declaration =>
@@ -1729,8 +1739,91 @@ impl Compiler
             Labeled(_, _) =>
                 Err(CompileError.UnsupportedNode("a statement in expression position"))
 
-    # Load `name` into `dst`, from its binding or the global environment.
+    # Compile `with (object) body`: inside the body a name the object has
+    # (own or inherited) reads and writes that property.
+    fn compile_with(self: @&Compiler, object: NodeId, body: NodeId,
+                    depth: i64) -> Result<(), CompileError>
+        let base: i64 = self.reg_base()
+        let object_reg: i64 = self.alloc(1)?
+        let value_reg: i64 = self.compile_expression(object, depth + 1)?
+        self.emit2(Opcode.Move, object_reg, value_reg)?
+        self.release(object_reg + 1)
+        self.withs.push(WithFrame {
+            object_reg: object_reg,
+            state: self.top(),
+            scope_len: self.scopes.len
+        })
+        let compiled: Result<(), CompileError> = self.compile_statement(body, depth + 1)
+        self.withs.truncate(self.withs.len - 1)
+        self.release(base)
+        compiled
+
+    # The `with` objects of the running function that `name` could name,
+    # innermost first: those entered after the scope that binds it.
+    fn with_objects(self: @Compiler, name: StrView) -> Vec<i64>
+        var out: Vec<i64> = vec_new<i64>()
+        let bound_at: i64 = match self.resolve(name)
+            Some(found) => self.scopes.len - 1 - found.depth
+            None => -1
+        var at: i64 = self.withs.len - 1
+        while at >= 0
+            let frame: WithFrame = self.withs[at]
+            if frame.state == self.top() and frame.scope_len > bound_at
+                out.push(frame.object_reg)
+            at -= 1
+        out
+
+    # Emit `name in object`, jumping past the next instruction run when the
+    # object lacks it; returns the jump to patch.
+    fn emit_with_test(self: @&Compiler, name: StrView, object_reg: i64) -> Result<i64, CompileError>
+        let key_reg: i64 = self.alloc(1)?
+        let index: i64 = self.intern_text(name)?
+        self.emit2(Opcode.LoadString, key_reg, index)?
+        self.emit3(Opcode.In, key_reg, key_reg, object_reg)?
+        let miss: i64 = self.emit_jump_if(Opcode.JumpIfFalse, key_reg)?
+        self.release(key_reg)
+        Ok(miss)
+
+    # Load `name` into `dst`: from the innermost `with` object that has it,
+    # else its binding or the global environment.
     fn load_identifier(self: @&Compiler, name: StrView, dst: i64) -> Result<(), CompileError>
+        let objects: Vec<i64> = self.with_objects(name)
+        var done: Vec<i64> = vec_new<i64>()
+        for object_reg in objects
+            let miss: i64 = self.emit_with_test(name, object_reg)?
+            let key: i64 = self.intern_text(name)?
+            let slot: u32 = self.reserve_feedback()
+            self.emit_aux(Opcode.GetProperty, dst, object_reg, key, slot)?
+            done.push(self.emit_jump(Opcode.Jump)?)
+            let next_at: i64 = self.pc()
+            self.patch(miss, next_at)?
+        self.load_binding(name, dst)?
+        let end_at: i64 = self.pc()
+        for jump in done
+            self.patch(jump, end_at)?
+        Ok(())
+
+    # Store `src` into `name`: on the innermost `with` object that has it,
+    # else its binding or the global environment.
+    fn store_identifier(self: @&Compiler, name: StrView, src: i64) -> Result<(), CompileError>
+        let objects: Vec<i64> = self.with_objects(name)
+        var done: Vec<i64> = vec_new<i64>()
+        for object_reg in objects
+            let miss: i64 = self.emit_with_test(name, object_reg)?
+            let key: i64 = self.intern_text(name)?
+            let slot: u32 = self.reserve_feedback()
+            self.emit_aux(Opcode.SetProperty, object_reg, src, key, slot)?
+            done.push(self.emit_jump(Opcode.Jump)?)
+            let next_at: i64 = self.pc()
+            self.patch(miss, next_at)?
+        self.store_binding(name, src)?
+        let end_at: i64 = self.pc()
+        for jump in done
+            self.patch(jump, end_at)?
+        Ok(())
+
+    # Load `name` into `dst`, from its binding or the global environment.
+    fn load_binding(self: @&Compiler, name: StrView, dst: i64) -> Result<(), CompileError>
         match self.resolve(name)
             Some(found) =>
                 self.emit3(Opcode.LoadBinding, dst, found.depth, found.slot)?
@@ -1740,7 +1833,7 @@ impl Compiler
         Ok(())
 
     # Store `src` into `name`, in its binding or the global environment.
-    fn store_identifier(self: @&Compiler, name: StrView, src: i64) -> Result<(), CompileError>
+    fn store_binding(self: @&Compiler, name: StrView, src: i64) -> Result<(), CompileError>
         match self.resolve(name)
             Some(found) =>
                 self.emit3(Opcode.StoreBinding, src, found.depth, found.slot)?

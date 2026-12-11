@@ -43,7 +43,7 @@ import lib.bytecode { Function, Insn, Opcode, UNPATCHED_TARGET }
 import lib.closure {
     BoundCode, ClosureInfo, FunctionDef, FunctionKind, FunctionTable
 }
-import lib.compile { CompiledProgram }
+import lib.compile { CompiledProgram, compile_program }
 import lib.convert {
     Machine, NumberOp, OrdinaryMethod, Relation, add_operands, compare, is_nullish,
     loosely_equal, realm_try, strictly_equal, to_int32, to_js_string,
@@ -56,10 +56,12 @@ import lib.native {
     natives_bind
 }
 import lib.object { MAX_ARRAY_LENGTH, PropertyRead, PropertyWrite }
+import lib.parse { ParsedScript, parse_script }
 import lib.property { PropertyDescriptor }
 import lib.scope { DeclareKind, ScopeArena, ScopeError }
 import lib.shape { PropertyKey, attributes_data, attributes_fixed, attributes_hidden }
 import lib.string { JSString }
+import lib.validate { EarlyError, Strictness, validate }
 import lib.value { HeapHandle, Value, ValueTag }
 
 # The default frame cap and string-heap cap of an embedder's Vm.
@@ -287,28 +289,7 @@ impl<H: Host> Vm<H>
     # Take every function of `program` and return its entry function, ready
     # to run, closed over no scope.
     pub fn load_program(self: @&Vm<H>, program: CompiledProgram) -> Result<Value, Fault>
-        let base: i64 = self.state.functions.code_count()
-        let entry: i64 = program.entry
-        var functions: Vec<Function> = program.functions
-        let count: i64 = functions.len
-        # Reversed once, so each pop takes the next function in program order.
-        for i in 0..count / 2
-            functions.swap(i, count - 1 - i)
-        while functions.len > 0
-            match self.state.functions.add_code(functions.pop())
-                Ok(_) => pass
-                Err(_) => return Err(Fault.OutOfMemory)
-            if not self.state.program_base.push(base)
-                return Err(Fault.OutOfMemory)
-        let bound: BoundCode = BoundCode {
-            code: base + entry,
-            env: None,
-            home_object: None,
-            kind: FunctionKind.Normal,
-            strict: false,
-            this: Value.from_undefined()
-        }
-        match new_function_value(@&self.state, bound)
+        match load_code(@&self.state, program)
             Ok(v) => Ok(v)
             Err(abrupt) => Err(fault_of(abrupt))
 
@@ -1268,6 +1249,8 @@ fn run_vm_native<H: Host>(s: @&VmState<H>, native: VmNative, this: Value,
         VmNative.ArrayMap => array_iterate(s, Iteration.Map, this, args)
         VmNative.ArrayFilter => array_iterate(s, Iteration.Filter, this, args)
         VmNative.ArrayForEach => array_iterate(s, Iteration.ForEach, this, args)
+        VmNative.Eval =>
+            global_eval(s, if args.len > 0 then args[0] else Value.from_undefined())
         VmNative.StringSplit =>
             match string_regex_split(@&s.realm, s.globals.regexp_mut(), this, args)
                 Ok(v) => Ok(v)
@@ -1324,6 +1307,56 @@ fn length_of(n: f64) -> i64
     if n >= MAX_ARRAY_LENGTH as f64
         return MAX_ARRAY_LENGTH
     n as i64
+
+# Take every function of `program` and return its entry function, closed
+# over no scope.
+fn load_code<H: Host>(s: @&VmState<H>, program: CompiledProgram) -> Result<Value, Abrupt>
+    let base: i64 = s.functions.code_count()
+    let entry: i64 = program.entry
+    var functions: Vec<Function> = program.functions
+    let count: i64 = functions.len
+    # Reversed once, so each pop takes the next function in program order.
+    for i in 0..count / 2
+        functions.swap(i, count - 1 - i)
+    while functions.len > 0
+        match s.functions.add_code(functions.pop())
+            Ok(_) => pass
+            Err(_) => return Err(out_of_memory())
+        if not s.program_base.push(base)
+            return Err(out_of_memory())
+    let bound: BoundCode = BoundCode {
+        code: base + entry,
+        env: None,
+        home_object: None,
+        kind: FunctionKind.Normal,
+        strict: false,
+        this: Value.from_undefined()
+    }
+    new_function_value(s, bound)
+
+# Indirect eval: a string is parsed, validated and run as a script with the
+# global object as `this`, and its value is eval's; any other value is
+# returned as it is. A script that does not parse is a SyntaxError.
+fn global_eval<H: Host>(s: @&VmState<H>, source: Value) -> Result<Value, Abrupt>
+    if source.tag != ValueTag.String
+        return Ok(source)
+    let text: String = realm_try(s, s.realm.display_string(source))?
+    let parsed: ParsedScript = match parse_script(text.as_view())
+        Ok(tree) => tree
+        Err(e) => return Err(raise(s, ErrorClass.SyntaxError, e.message))
+    var strictness: Strictness = Strictness.Sloppy
+    if parsed.ast.has_use_strict(parsed.root)
+        strictness = Strictness.Strict
+    let errors: Vec<EarlyError> = validate(@parsed.ast, parsed.root, strictness)
+    if errors.len > 0
+        return Err(raise(s, ErrorClass.SyntaxError, errors[0].kind().message()))
+    let program: CompiledProgram = match compile_program(@parsed.ast, parsed.root)
+        Ok(compiled) => compiled
+        Err(cause) =>
+            let message: String = cause.describe()
+            return Err(raise(s, ErrorClass.SyntaxError, message.as_view()))
+    let entry: Value = load_code(s, program)?
+    call_function(s, entry, Value.from_object(s.globals.global()), span_empty<Value>())
 
 # Create the function object for `bound`: a realm function linked to
 # Function.prototype, with `length`, and a fresh `prototype` object when it

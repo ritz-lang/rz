@@ -1,0 +1,184 @@
+# test_script: JavaScript source parsed and run by an Engine, its console
+# output and uncaught throw compared with what Node prints for the same
+# script.
+
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.api { Engine, Host, HostError, TimerId, config_default, engine_new }
+import lib.fault { EvalError }
+import lib.parse { ParsedScript, parse_script }
+
+# A host that keeps what the script writes to the console.
+struct ConsoleHost
+    console: String
+
+impl Host for ConsoleHost
+    fn write_console(self: @&ConsoleHost, text: StrView) -> Result<(), HostError>
+        self.console.push_str(text)
+        Ok(())
+
+    fn now_ms(self: @ConsoleHost) -> Result<f64, HostError>
+        Ok(0.0)
+
+    fn schedule_timer(self: @&ConsoleHost, delay_ms: i64) -> Result<TimerId, HostError>
+        Err(HostError.Timer)
+
+    fn fetch_module(self: @&ConsoleHost, specifier: StrView,
+                    referrer: StrView) -> Result<String, HostError>
+        Err(HostError.Fetch)
+
+    fn random_seed(self: @&ConsoleHost) -> Result<u64, HostError>
+        Ok(1)
+
+# Run `source` and return its console output, followed by `Uncaught ` and
+# the thrown value's description when it throws.
+[[test_helper]]
+fn run(source: StrView) -> String
+    var out: String = string_new()
+    let parsed: ParsedScript = match parse_script(source)
+        Ok(tree) => tree
+        Err(e) =>
+            print("parse error: {e.message}\n")
+            assert false, "the script parses"
+            return out
+    var engine: Engine<ConsoleHost> = match engine_new(ConsoleHost { console: string_new() },
+                                                       config_default())
+        Ok(built) => built
+        Err(_) =>
+            assert false, "the engine starts"
+            return out
+    let ran: Result<(), String> = match engine.run_script(@parsed.ast, parsed.root)
+        Ok(_) => Ok(())
+        Err(e) =>
+            match e
+                EvalError.Throw(value) => Err(engine.describe_thrown(value))
+                _ =>
+                    assert false, "the script runs without an engine failure"
+                    Ok(())
+    out.push_str(engine.host().console.as_view())
+    match ran
+        Ok(_) => pass
+        Err(thrown) =>
+            out.push_str("Uncaught ")
+            out.push_str(thrown.as_view())
+    out
+
+[[test_helper]]
+fn expect(source: StrView, want: StrView)
+    let got: String = run(source)
+    if not got.as_view().eq(want)
+        print("got:  {got.as_view()}\nwant: {want}\n")
+    assert got.as_view().eq(want), "the script's output matches Node's"
+
+# ============================================================================
+# Array.prototype
+# ============================================================================
+
+[[test]]
+fn test_array_slice_takes_a_relative_range_and_keeps_holes() -> i32
+    expect("const a = [1, 2, 3, 4]; console.log(a.slice(1, 3), a.slice(-2), a.slice(3, 1), a.slice())\n",
+           "[ 2, 3 ] [ 3, 4 ] [] [ 1, 2, 3, 4 ]\n")
+    expect("const h = [1, , 3]; console.log(h.slice(0, 2), h.slice(0, 2).length)\n",
+           "[ 1, <1 empty item> ] 2\n")
+    0
+
+[[test]]
+fn test_array_shift_removes_the_first_element() -> i32
+    expect("const a = [1, 2, 3]; console.log(a.shift(), a, a.length, [].shift())\n",
+           "1 [ 2, 3 ] 2 undefined\n")
+    0
+
+[[test]]
+fn test_array_map_filter_and_for_each_call_back_in_order() -> i32
+    expect("console.log([1, 2, 3].map((x, i) => x * 10 + i))\n", "[ 10, 21, 32 ]\n")
+    expect("console.log([1, 2, 3, 4].filter(x => x % 2 === 0))\n", "[ 2, 4 ]\n")
+    expect("let s = 0; [1, 2, 3].forEach(function (x) { s += x * this.k }, { k: 2 }); console.log(s)\n",
+           "12\n")
+    expect("console.log([1, , 3].map(x => x + 1))\n", "[ 2, <1 empty item>, 4 ]\n")
+    expect("try { [1].map(5) } catch (e) { console.log(e.name) }\n", "TypeError\n")
+    0
+
+# ============================================================================
+# String.prototype
+# ============================================================================
+
+[[test]]
+fn test_string_split_on_a_literal_separator() -> i32
+    expect("console.log('a-b-c'.split('-'), 'abc'.split(''), 'abc'.split(), 'a-b-c'.split('-', 2))\n",
+           "[ 'a', 'b', 'c' ] [ 'a', 'b', 'c' ] [ 'abc' ] [ 'a', 'b' ]\n")
+    0
+
+[[test]]
+fn test_string_starts_with_and_ends_with_clamp_the_position() -> i32
+    expect("const s = 'Hello'; console.log(s.startsWith('He'), s.startsWith('l', 2), s.startsWith('H', -3), s.startsWith('o', 99))\n",
+           "true true true false\n")
+    expect("const s = 'Hello'; console.log(s.endsWith('lo'), s.endsWith('He', 2), s.endsWith('He', -1), s.endsWith('', 0))\n",
+           "true true false true\n")
+    0
+
+[[test]]
+fn test_string_repeat_refuses_a_negative_or_infinite_count() -> i32
+    expect("'x'.repeat(-1)\n", "Uncaught RangeError: Invalid count value: -1")
+    expect("'x'.repeat(-Infinity)\n", "Uncaught RangeError: Invalid count value: -Infinity")
+    expect("console.log('ab'.repeat(2), 'x'.repeat(NaN) === '')\n", "abab true\n")
+    0
+
+# ============================================================================
+# Object
+# ============================================================================
+
+[[test]]
+fn test_object_keys_values_entries_refuse_undefined_and_null() -> i32
+    let want: StrView = "Uncaught TypeError: Cannot convert undefined or null to object"
+    expect("Object.keys(null)\n", want)
+    expect("Object.values(undefined)\n", want)
+    expect("Object.entries(null)\n", want)
+    expect("console.log(Object.keys('ab'))\n", "[ '0', '1' ]\n")
+    0
+
+# ============================================================================
+# console.log
+# ============================================================================
+
+[[test]]
+fn test_console_log_prints_runs_of_holes() -> i32
+    expect("const a = [1]; a[4] = 5; console.log(a, [, 2], [1, ,])\n",
+           "[ 1, <3 empty items>, 5 ] [ <1 empty item>, 2 ] [ 1, <1 empty item> ]\n")
+    0
+
+[[test]]
+fn test_console_log_names_compiled_functions() -> i32
+    expect("function f() {} const g = function h() {}; console.log(f, g, () => 1, f.name)\n",
+           "[Function: f] [Function: h] [Function (anonymous)] f\n")
+    0
+
+# ============================================================================
+# Statements
+# ============================================================================
+
+[[test]]
+fn test_for_let_gives_each_iteration_its_own_binding() -> i32
+    expect("const fs = []; for (let i = 0; i < 3; i++) { fs.push(() => i) } console.log(fs.map(f => f()))\n",
+           "[ 0, 1, 2 ]\n")
+    expect("const fs = []; for (let i = 0; i < 4; i++) { if (i % 2) continue; fs.push(() => i) } console.log(fs.map(f => f()))\n",
+           "[ 0, 2 ]\n")
+    expect("const fs = []; for (var i = 0; i < 2; i++) { fs.push(() => i) } console.log(fs.map(f => f()))\n",
+           "[ 2, 2 ]\n")
+    0
+
+[[test]]
+fn test_with_reads_and_writes_the_object_first() -> i32
+    expect("var o = { a: 1, b: { c: 2 } }; var a = 'outer'; let z = 0;\nwith (o) { a = a + 10; with (b) { z = c + a; c = 9; } }\nconsole.log(o.a, a, z, o.b.c)\n",
+           "11 outer 13 9\n")
+    expect("let x = 1; with ({}) { x = 2 } console.log(x)\n", "2\n")
+    expect("with ({ y: 1 }) { let y = 5; console.log(y) }\n", "5\n")
+    0
+
+[[test]]
+fn test_global_eval_parses_its_argument() -> i32
+    expect("try { eval('var import = 1') } catch (e) { console.log(e.name) }\n", "SyntaxError\n")
+    expect("console.log(eval(5), eval())\n", "5 undefined\n")
+    expect("eval('console.log(1 + 2)')\n", "3\n")
+    0
