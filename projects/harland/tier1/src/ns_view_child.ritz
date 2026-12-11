@@ -1,0 +1,146 @@
+# ns_view_child: a session of `alice`, spawned by ns_view_test with exactly
+# her view (authd lib/view.ritz): /bin, /usr and /etc read-only,
+# /home/alice and /tmp read-write, seeded at indices 0-4. It checks what
+# that view reaches:
+#
+#   1   /etc/motd reads
+#   2   /etc takes no new file, and its files do not open for writing
+#   3   her home takes a file, which reads back
+#   4   /tmp takes a file
+#   5   /home/bob/secret is refused
+#   6   /etc/authd/accounts is refused: a mount below /etc
+#   7   `..` out of her home, absolute and from a cwd inside it, is
+#       refused, and so is a cwd in bob's home
+#   8   a link in her home to bob's file is refused
+#   9   her mounts narrow to no path outside them
+#   10  `/` itself is outside the view: stat is refused
+#
+# Exit 0 only if every step holds; a step number is the failure.
+
+import ritzlib.cap { CapHandle, CAP_RIGHT_READ, seeded_handle }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_WRONLY, fd_open }
+import ritzlib.fs { chdir, read_file, stat, symlink, write_file }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+const ETC_MOUNT: u32 = 2
+const HOME_MOUNT: u32 = 3
+
+# `step` when `path` reads, else 0: what the view must refuse.
+fn refused(path: StrView, step: i32) -> i32
+    match read_file(path)
+        Ok(_) =>
+            eprint("ns_view_child: {path} was readable\n")
+            step
+        Err(e) =>
+            if e.code() != Errno.Perm.code()
+                eprint("ns_view_child: {path}: {e.message()}, not Perm\n")
+                return step
+            0
+
+# `step` unless `path` takes `text` and reads it back.
+fn writes(path: StrView, text: StrView, step: i32) -> i32
+    match write_file(path, text)
+        Ok(_) => pass
+        Err(e) =>
+            eprint("ns_view_child: write {path}: {e.message()}\n")
+            return step
+    match read_file(path)
+        Ok(back) =>
+            if not back.as_view().eq(text)
+                eprint("ns_view_child: {path} read back other bytes\n")
+                return step
+            0
+        Err(e) =>
+            eprint("ns_view_child: read {path}: {e.message()}\n")
+            step
+
+# `step` when mount `index` narrows to `path`.
+fn narrows_nowhere(index: u32, path: StrView, step: i32) -> i32
+    match seeded_handle(index).narrow_namespace(path, CAP_RIGHT_READ)
+        Ok(_) =>
+            eprint("ns_view_child: a mount narrowed to {path}\n")
+            step
+        Err(_) => 0
+
+fn check_reads_and_writes() -> i32
+    match read_file("/etc/motd")
+        Ok(_) => pass
+        Err(e) =>
+            eprint("ns_view_child: /etc/motd: {e.message()}\n")
+            return 1
+    match write_file("/etc/ns_view_child", "x")
+        Ok(_) =>
+            eprint("ns_view_child: wrote into the read-only /etc\n")
+            return 2
+        Err(_) => pass
+    match fd_open("/etc/motd", O_WRONLY, 0)
+        Ok(f) =>
+            var opened: Fd = f
+            let _ = opened.close()
+            eprint("ns_view_child: /etc/motd opened for writing\n")
+            return 2
+        Err(_) => pass
+    var step: i32 = writes("/home/alice/notes", "mine", 3)
+    if step == 0
+        step = writes("/tmp/ns_view_child", "scratch", 4)
+    step
+
+fn check_other_users() -> i32
+    var step: i32 = refused("/home/bob/secret", 5)
+    if step == 0
+        step = refused("/etc/authd/accounts", 6)
+    if step == 0
+        step = refused("/home/alice/../bob/secret", 7)
+    if step == 0
+        step = refused("/home/alice/../../etc/authd/accounts", 7)
+    if step != 0
+        return step
+    match chdir("/home/alice")
+        Ok(_) => pass
+        Err(e) =>
+            eprint("ns_view_child: chdir to her home: {e.message()}\n")
+            return 7
+    step = refused("../bob/secret", 7)
+    if step == 0
+        step = refused("../../etc/authd/accounts", 7)
+    if step != 0
+        return step
+    match chdir("/home/bob")
+        Ok(_) =>
+            eprint("ns_view_child: chdir into bob's home\n")
+            return 7
+        Err(_) => pass
+    match symlink("/home/bob/secret", "/home/alice/bobs")
+        Ok(_) => pass
+        Err(e) =>
+            eprint("ns_view_child: link in her home: {e.message()}\n")
+            return 8
+    refused("/home/alice/bobs", 8)
+
+fn check_mounts_stay_put() -> i32
+    var step: i32 = narrows_nowhere(HOME_MOUNT, "/home/bob", 9)
+    if step == 0
+        step = narrows_nowhere(HOME_MOUNT, "/home", 9)
+    if step == 0
+        step = narrows_nowhere(ETC_MOUNT, "/etc/authd", 9)
+    if step != 0
+        return step
+    match stat("/")
+        Ok(_) =>
+            eprint("ns_view_child: `/` is outside the view, yet stat answered\n")
+            10
+        Err(_) => 0
+
+pub fn main() -> i32
+    var step: i32 = check_reads_and_writes()
+    if step == 0
+        step = check_other_users()
+    if step == 0
+        step = check_mounts_stay_put()
+    if step != 0
+        return step
+    print("[ns_view_child] PASS: the session sees only its view\n")
+    0

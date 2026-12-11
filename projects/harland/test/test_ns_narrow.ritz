@@ -1,0 +1,227 @@
+# A NAMESPACE capability narrowed to a subtree (cap/namespace.ritz): a path
+# is allowed only inside a root the process holds, with every right the
+# operation needs in that one capability; narrowing only shrinks.
+#
+# The tables are the hosted copy cap/table.ritz installs; each test uses its
+# own pids, since the registry outlives each test function.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import proc.table { MAX_PROCS }
+import cap.table { CapTable, cap_table_install, cap_table_alloc, cap_table_insert, cap_table_get }
+import cap.types {
+    CapHandle, CapEntry, CAP_TYPE_NAMESPACE, CAP_TYPE_CHANNEL, CAP_RIGHT_ALL, CAP_RIGHT_READ,
+    CAP_RIGHT_WRITE, CAP_RIGHT_CREATE, CAP_RIGHT_LIST, CAP_RIGHT_DERIVE,
+}
+import cap.namespace {
+    NsNarrowError, NS_ROOT_PATH_MAX, ns_root_holds, ns_root_path, cap_ns_allows, cap_ns_narrow,
+}
+
+var g_cap_tables: [MAX_PROCS]CapTable
+
+# The kernel symbols cap/table.ritz's imports declare; on the host there is
+# one CPU, no device and no other CPU to ask (test_cap_policy.ritz's set).
+pub fn driver_quiesce_object(pid: u32, object_id: u64)
+    return
+
+pub fn net_publish_serve(pid: u64, handle: u64)
+    return
+
+pub fn cpu_index() -> i32
+    0
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    return
+
+pub fn cpu_kick(cpu: i32)
+    return
+
+pub fn lapic_send_fixed_ipi(dest_apic: u32, vector: u8)
+    return
+
+pub fn lapic_eoi()
+    return
+
+pub fn ap_call_run(kind: u32) -> i32
+    -1
+
+const RO: u32 = CAP_RIGHT_READ | CAP_RIGHT_LIST
+const RW: u32 = CAP_RIGHT_READ | CAP_RIGHT_LIST | CAP_RIGHT_WRITE | CAP_RIGHT_CREATE
+
+# A fresh table for `pid` holding one whole-tree NAMESPACE with every right.
+fn whole_tree(pid: u32) -> CapHandle
+    let table: *CapTable = cap_table_alloc(pid)
+    cap_table_insert(table, CAP_TYPE_NAMESPACE, CAP_RIGHT_ALL, 0)
+
+# `pid`'s new capability from narrowing `from` to `path` with `rights`.
+[[test_helper]]
+fn narrowed(pid: u32, from: CapHandle, path: StrView, rights: u32) -> CapHandle
+    match cap_ns_narrow(pid, from, path, rights)
+        Ok(h) => h
+        Err(_) =>
+            assert false, "the narrow is allowed"
+            from
+
+# Drop every capability of `pid` except `keep`.
+fn keep_only(pid: u32, keep: CapHandle)
+    let table: *CapTable = cap_table_get(pid)
+    for i in 0..128
+        if i as u32 != keep.index
+            table.entries[i].cap_type = 0
+
+[[test]]
+fn test_ns_root_holds_the_root_and_below_only() -> i32
+    assert ns_root_holds("/", "/etc/authd"), "the whole tree holds everything"
+    assert ns_root_holds("/home/alice", "/home/alice"), "the root itself"
+    assert ns_root_holds("/home/alice", "/home/alice/notes"), "a path below"
+    assert not ns_root_holds("/home/alice", "/home/alicex"), "a sibling sharing the prefix"
+    assert not ns_root_holds("/home/alice", "/home/bob/notes"), "another user's home"
+    assert not ns_root_holds("/home/alice", "/home"), "the parent"
+    0
+
+[[test]]
+fn test_ns_narrow_confines_a_process_to_its_subtree() -> i32
+    cap_table_install(@g_cap_tables[0])
+    let pid: u32 = 300
+    let whole: CapHandle = whole_tree(pid)
+    let home: CapHandle = narrowed(pid, whole, "/home/alice", RW)
+    keep_only(pid, home)
+    assert cap_ns_allows(pid, "/home/alice/notes", CAP_RIGHT_READ | CAP_RIGHT_WRITE), "inside"
+    assert not cap_ns_allows(pid, "/home/bob/notes", CAP_RIGHT_READ), "another home"
+    assert not cap_ns_allows(pid, "/etc/authd/accounts", CAP_RIGHT_READ), "the account store"
+    assert not cap_ns_allows(pid, "/", CAP_RIGHT_LIST), "the root above it"
+    0
+
+[[test]]
+fn test_ns_narrow_rights_come_from_one_mount() -> i32
+    cap_table_install(@g_cap_tables[0])
+    let pid: u32 = 301
+    let whole: CapHandle = whole_tree(pid)
+    let usr: CapHandle = narrowed(pid, whole, "/usr", RO)
+    let tmp: CapHandle = narrowed(pid, whole, "/scratch", RW)
+    keep_only(pid, usr)
+    let table: *CapTable = cap_table_get(pid)
+    table.entries[tmp.index as i64].cap_type = CAP_TYPE_NAMESPACE
+    assert cap_ns_allows(pid, "/usr/lib/x", CAP_RIGHT_READ), "read the read-only mount"
+    assert not cap_ns_allows(pid, "/usr/lib/x", CAP_RIGHT_WRITE), "write the read-only mount"
+    let change: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_CREATE
+    assert cap_ns_allows(pid, "/scratch/x", change), "write the scratch mount"
+    0
+
+[[test]]
+fn test_ns_narrow_only_shrinks() -> i32
+    cap_table_install(@g_cap_tables[0])
+    let pid: u32 = 302
+    let whole: CapHandle = whole_tree(pid)
+    let home: CapHandle = narrowed(pid, whole, "/home/alice", RO | CAP_RIGHT_DERIVE)
+    match cap_ns_narrow(pid, home, "/home/bob", RO)
+        Ok(_) =>
+            assert false, "a narrowed capability reaches no sibling"
+        Err(e) =>
+            assert e == NsNarrowError.Outside, "Outside"
+    match cap_ns_narrow(pid, home, "/", RO)
+        Ok(_) =>
+            assert false, "nor its parent"
+        Err(e) =>
+            assert e == NsNarrowError.Outside, "Outside"
+    let docs: CapHandle = narrowed(pid, home, "/home/alice/docs", RW)
+    keep_only(pid, docs)
+    assert cap_ns_allows(pid, "/home/alice/docs/a", CAP_RIGHT_READ), "the subdirectory reads"
+    let docs_file: StrView = "/home/alice/docs/a"
+    assert not cap_ns_allows(pid, docs_file, CAP_RIGHT_WRITE), "no right the source lacked"
+    0
+
+[[test]]
+fn test_ns_narrow_refuses_without_derive_or_namespace() -> i32
+    cap_table_install(@g_cap_tables[0])
+    let pid: u32 = 303
+    let whole: CapHandle = whole_tree(pid)
+    let plain: CapHandle = narrowed(pid, whole, "/home/alice", RO)
+    match cap_ns_narrow(pid, plain, "/home/alice/docs", RO)
+        Ok(_) =>
+            assert false, "no DERIVE, no narrowing"
+        Err(e) =>
+            assert e == NsNarrowError.NoDerive, "NoDerive"
+    let table: *CapTable = cap_table_get(pid)
+    let channel: CapHandle = cap_table_insert(table, CAP_TYPE_CHANNEL, CAP_RIGHT_ALL, 0)
+    match cap_ns_narrow(pid, channel, "/home", RO)
+        Ok(_) =>
+            assert false, "a channel is no namespace"
+        Err(e) =>
+            assert e == NsNarrowError.NotHeld, "NotHeld"
+    0
+
+[[test]]
+fn test_ns_narrow_interns_a_root_once() -> i32
+    cap_table_install(@g_cap_tables[0])
+    let pid: u32 = 304
+    let whole: CapHandle = whole_tree(pid)
+    let a: CapHandle = narrowed(pid, whole, "/home/carol", RO)
+    let b: CapHandle = narrowed(pid, whole, "/home/carol", RW)
+    let table: *CapTable = cap_table_get(pid)
+    let id: u64 = table.entries[a.index as i64].object_id
+    assert id != 0, "a subtree is not the whole tree"
+    assert id == table.entries[b.index as i64].object_id, "one id per path"
+    match ns_root_path(id)
+        Some(root) =>
+            assert root.eq("/home/carol"), "the id names the path"
+        None =>
+            assert false, "the id is known"
+    0
+
+[[test]]
+fn test_ns_narrow_refuses_a_root_longer_than_the_kernel_keeps() -> i32
+    cap_table_install(@g_cap_tables[0])
+    let pid: u32 = 305
+    let whole: CapHandle = whole_tree(pid)
+    var long: [200]u8
+    long[0] = '/'
+    for i in 1..200
+        long[i] = 'x'
+    let path: StrView = StrView { ptr: @long[0], len: NS_ROOT_PATH_MAX + 1 }
+    match cap_ns_narrow(pid, whole, path, RO)
+        Ok(_) =>
+            assert false, "too long"
+        Err(e) =>
+            assert e == NsNarrowError.TooLong, "TooLong"
+    0
+
+[[test]]
+fn test_ns_narrow_a_view_does_not_reach_a_mount_below_it() -> i32
+    cap_table_install(@g_cap_tables[0])
+    let pid: u32 = 306
+    let whole: CapHandle = whole_tree(pid)
+    let etc: CapHandle = narrowed(pid, whole, "/etc", RO | CAP_RIGHT_DERIVE)
+    narrowed(pid, whole, "/etc/authd", RW)
+    match cap_ns_narrow(pid, etc, "/etc/authd", RO)
+        Ok(_) =>
+            assert false, "the read-only /etc reaches no account store"
+        Err(e) =>
+            assert e == NsNarrowError.Outside, "Outside"
+    keep_only(pid, etc)
+    assert cap_ns_allows(pid, "/etc/hosts", CAP_RIGHT_READ), "the rest of /etc"
+    assert not cap_ns_allows(pid, "/etc/authd", CAP_RIGHT_READ), "the mount point"
+    assert not cap_ns_allows(pid, "/etc/authd/accounts", CAP_RIGHT_READ), "below it"
+    0
+
+[[test]]
+fn test_ns_narrow_the_whole_tree_reaches_every_mount() -> i32
+    cap_table_install(@g_cap_tables[0])
+    let pid: u32 = 307
+    let whole: CapHandle = whole_tree(pid)
+    narrowed(pid, whole, "/var/db", RO)
+    keep_only(pid, whole)
+    assert cap_ns_allows(pid, "/var/db/x", CAP_RIGHT_WRITE), "the whole tree"
+    0
+
+[[test]]
+fn test_ns_narrow_from_a_view_hides_nothing() -> i32
+    cap_table_install(@g_cap_tables[0])
+    let pid: u32 = 308
+    let whole: CapHandle = whole_tree(pid)
+    let home: CapHandle = narrowed(pid, whole, "/home/dave", RW | CAP_RIGHT_DERIVE)
+    narrowed(pid, home, "/home/dave/docs", RO)
+    keep_only(pid, home)
+    assert cap_ns_allows(pid, "/home/dave/docs/a", CAP_RIGHT_WRITE), "a sandbox makes no mount"
+    0

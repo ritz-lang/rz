@@ -116,7 +116,7 @@ by blocking.
 | File | `0x1xx` | `Read` 0x101, `Write` 0x102, `Open` 0x103, `Getdents64` 0x10A, `Pipe` 0x116, `Chdir` 0x118 |
 | Process | `0x2xx` | `Exit` 0x201, `Spawn` 0x202, `Wait` 0x203, `Kill` 0x20B, `JobCreate` 0x20C |
 | Ipc | `0x3xx` | `IpcSend` 0x301, `IpcRecv` 0x302, `ChannelCreate` 0x304 |
-| Cap | `0x4xx` | `CapGrant` 0x401, `CapRevoke` 0x402, `CapDerive` 0x403 |
+| Cap | `0x4xx` | `CapGrant` 0x401, `CapRevoke` 0x402, `CapDerive` 0x403, `NsNarrow` 0x406 |
 | Time | `0x5xx` | `Nanosleep` 0x501, `ClockGettime` 0x502 |
 | Tty | `0x6xx` | `TtySetfg` 0x601, `PtyOpen` 0x604, `TtyAttach` 0x607 |
 | Display | `0x7xx` | `FbInfo` 0x701, `FbMap` 0x702 |
@@ -212,8 +212,14 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   - setting the clock: CLOCK;
   - IPC: CHANNEL.
 
-  The check is by type and right, not object
-  (`cap_process_has`), so a NAMESPACE cannot yet be narrowed to a subtree.
+  The check is by type and right, not object (`cap_process_has`), except
+  for files: a NAMESPACE names a subtree, and a path syscall needs one whose
+  subtree reaches the resolved path with every right it needs
+  ([`K/cap/namespace.ritz`](../kernel/src/cap/namespace.ritz)). `NsNarrow`
+  makes a capability for a subdirectory with fewer rights; one narrowed
+  from the whole tree is a mount, which no narrower capability above it
+  reaches. A login session gets five ([`../../authd/lib/view.ritz`](../../authd/lib/view.ritz)):
+  `/bin`, `/usr`, `/etc` read-only, its home and `/tmp` read-write.
 - **Not gated today:** which binary in the namespace a spawn may start
   (spawning needs JOB SPAWN, not a per-binary right), and `FbInfo`.
   `VmCreate` needs HYPERVISOR, which init holds and spawn inherits like
@@ -229,7 +235,8 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   there is no separate jail mechanism. The following are designs, not code:
   - containers ([`OCI.md`](OCI.md));
   - service supervision ([`SUPERVISOR.md`](SUPERVISOR.md));
-  - namespace narrowing ([`design/NAMESPACE_AND_STORAGE.md`](design/NAMESPACE_AND_STORAGE.md)).
+  - per-process namespaces beyond subtree capabilities
+    ([`design/NAMESPACE_AND_STORAGE.md`](design/NAMESPACE_AND_STORAGE.md)).
 
 ## 3. Filesystems
 

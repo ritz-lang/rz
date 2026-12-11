@@ -36,6 +36,8 @@ import ritzlib.span { Span, span_from_ptr }
 import goliath.blob_id { BlobId, blob_id_zero, blob_id_is_zero, blob_id_copy }
 import goliath.blob_store { MemoryBlobStore, memory_store_get, memory_store_get_size }
 import mm.heap { kalloc, kfree }
+import cap.namespace { cap_ns_allows }
+import cap.types { CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_CREATE }
 
 # Syscall numbers are `enum Syscall` in syscall/numbers.ritz; main.ritz
 # registers this module's handlers in the dispatch table (syscall/dispatch.ritz).
@@ -380,6 +382,17 @@ fn sys_open_sys(p: *FsProc, path: StrView, flags: i32) -> i64
 pub fn sys_open(path_ptr: *u8, path_len: u64, flags: i32, mode: u32) -> i64
     sys_open_view(StrView { ptr: path_ptr, len: path_len as i64 }, flags, mode)
 
+# The namespace rights an open with `flags` needs on its target, in one
+# capability: READ always, WRITE for an fd that can change the file, CREATE
+# for O_CREAT.
+fn open_rights(flags: i32) -> u32
+    var rights: u32 = CAP_RIGHT_READ
+    if (flags & (O_WRONLY | O_RDWR | O_TRUNC | O_APPEND)) != 0
+        rights = rights | CAP_RIGHT_WRITE
+    if (flags & O_CREAT) != 0
+        rights = rights | CAP_RIGHT_CREATE
+    rights
+
 # sys_open of a path already converted from the caller's registers; openat's
 # composed path arrives here too.
 fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
@@ -391,6 +404,8 @@ fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
     let path: StrView = match open_target(named, flags, link_span)
         Ok(target) => target
         Err(e) => return e as i64
+    if not cap_ns_allows(p.pid as u32, path, open_rights(flags))
+        return Errno.Perm as i64
 
     # /sys is the kernel's own view (fs/sysdata.ritz, #5096): generated on
     # read, never stored, and never written.
@@ -1127,7 +1142,11 @@ pub fn sys_mkdir_at(base: StrView, path: StrView, mode: u32) -> i64
     var link_buf: [4096]u8
     let composed: StrView = StrView { ptr: @buf[0], len: n }
     match kfs_resolve(composed, Follow.Parents, span_from_ptr<u8>(@link_buf[0], AT_PATH_MAX))
-        Ok(resolved) => sys_mkdir_mode(resolved, mode)
+        Ok(resolved) =>
+            let p: *FsProc = fs_current_proc()
+            if p == 0 as *FsProc or not cap_ns_allows(p.pid as u32, resolved, CAP_RIGHT_CREATE)
+                return Errno.Perm as i64
+            sys_mkdir_mode(resolved, mode)
         Err(e) => e as i64
 
 # ============================================================================

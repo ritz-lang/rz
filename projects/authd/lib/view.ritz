@@ -1,0 +1,73 @@
+# view: what a session of an account sees of the filesystem
+# (projects/harland/docs/USERS.md, U5).
+#
+# A session's view is five plain mounts, each a NAMESPACE capability
+# narrowed from the caller's whole tree: /bin, /usr and /etc read-only, the
+# account's home and /tmp read-write. The session is spawned with exactly
+# these, so nothing else of the filesystem is reachable from it or from
+# anything it starts, through `..` or a link included.
+
+import ritzlib.cap { CapHandle, CAP_RIGHT_GRANT, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_DERIVE }
+import ritzlib.cap { CAP_RIGHT_CREATE, CAP_RIGHT_DELETE, CAP_RIGHT_LIST }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.account { NameError, check_name, home_of }
+
+# How many mounts a session's view has.
+pub const VIEW_MOUNTS: i64 = 5
+
+# What a session may do in a mount. Either way it may list, pass the mount
+# on to a program it starts, and narrow it further for a sandbox.
+pub enum Access
+    ReadOnly
+    ReadWrite
+
+impl Access
+    # The NAMESPACE rights of a mount with this access.
+    pub fn rights(self: Access) -> u32
+        let read: u32 = CAP_RIGHT_READ | CAP_RIGHT_LIST | CAP_RIGHT_DERIVE | CAP_RIGHT_GRANT
+        match self
+            ReadOnly => read
+            ReadWrite => read | CAP_RIGHT_WRITE | CAP_RIGHT_CREATE | CAP_RIGHT_DELETE
+
+# One mount of a session's view: a subtree and what the session may do there.
+pub struct Mount
+    root: String
+    access: Access
+
+# Why a session's view was not made.
+pub enum ViewError
+    BadName(NameError)          # not an account name, so no home path
+    Narrow(Errno)               # the kernel refused a mount (ritzlib.cap narrow_namespace)
+
+# The mounts of a session of account `name`, in a fixed order: /bin, /usr,
+# /etc, the home, /tmp.
+pub fn session_mounts(name: StrView) -> Result<Vec<Mount>, NameError>
+    check_name(name)?
+    var mounts: Vec<Mount> = vec_new<Mount>()
+    mounts.push(Mount { root: string_from("/bin"), access: Access.ReadOnly })
+    mounts.push(Mount { root: string_from("/usr"), access: Access.ReadOnly })
+    mounts.push(Mount { root: string_from("/etc"), access: Access.ReadOnly })
+    mounts.push(Mount { root: home_of(name), access: Access.ReadWrite })
+    mounts.push(Mount { root: string_from("/tmp"), access: Access.ReadWrite })
+    Ok(mounts)
+
+# The view of a session of account `name`, narrowed from `whole`, a
+# NAMESPACE capability over the whole tree with DERIVE: one handle per
+# mount, in session_mounts' order, to seed into the session's exact-caps
+# spawn. The handles stay in the caller's table until it revokes them.
+pub fn session_view(name: StrView, whole: @CapHandle) -> Result<Vec<CapHandle>, ViewError>
+    let mounts: Vec<Mount> = match session_mounts(name)
+        Ok(m) => m
+        Err(e) => return Err(ViewError.BadName(e))
+    var handles: Vec<CapHandle> = vec_new<CapHandle>()
+    for i in 0..mounts.len()
+        let mount: @Mount = @mounts[i]
+        match whole.narrow_namespace(mount.root.as_view(), mount.access.rights())
+            Ok(h) => handles.push(h)
+            Err(e) => return Err(ViewError.Narrow(e))
+    Ok(handles)

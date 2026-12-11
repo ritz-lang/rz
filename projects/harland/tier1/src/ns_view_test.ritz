@@ -1,0 +1,108 @@
+# ns_view_test: a narrowed NAMESPACE confines a session to its view
+# (docs/USERS.md U5). The test does what login does, holding the whole tree
+# as authd will:
+#
+#   1   lay out two homes, bob's with a secret, and an account store
+#   2   narrow the whole tree to /etc/authd, the account store's mount,
+#       as authd's own capability
+#   3   make alice's session view (authd lib/view.ritz)
+#   4   spawn /test/ns_view_child exact-caps with that view alone; it checks
+#       every way out (its header) and exits 0
+#   5   the whole tree still reaches every mount
+#
+# Exit 0 only if every step holds; a step number is the failure.
+
+import ritzlib.cap { CapHandle, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ, CAP_RIGHT_WRITE, seeded_handle }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fs { mkdir, read_file, write_file }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import lib.view { session_view }
+
+const CHILD: StrView = "/test/ns_view_child"
+const SEED_SCAN: u32 = 16
+const DIR_MODE: i32 = 493           # 0755
+
+fn fail(step: StrView, e: Errno, code: i32) -> i32
+    eprint("ns_view_test: {step}: {e.message()}\n")
+    code
+
+# The first NAMESPACE handle among the test's first SEED_SCAN slots: the
+# whole tree, inherited from init.
+fn whole_tree() -> Option<CapHandle>
+    for i in 0..SEED_SCAN
+        let h: CapHandle = seeded_handle(i)
+        if h.is_type(CAP_TYPE_NAMESPACE)
+            return Some(h)
+    None
+
+# A directory at `path`, new or already there.
+fn ensure_dir(path: StrView) -> i32
+    match mkdir(path, DIR_MODE)
+        Ok(_) => 0
+        Err(e) =>
+            if e.code() == Errno.Exist.code()
+                return 0
+            fail(path, e, 1)
+
+fn lay_out() -> i32
+    let dirs: [5]StrView = ["/home", "/home/alice", "/home/bob", "/etc/authd", "/tmp"]
+    for d in dirs
+        let step: i32 = ensure_dir(d)
+        if step != 0
+            return step
+    match write_file("/home/bob/secret", "bob's")
+        Ok(_) => pass
+        Err(e) => return fail("/home/bob/secret", e, 1)
+    match write_file("/etc/authd/accounts", "alice bob")
+        Ok(_) => 0
+        Err(e) => fail("/etc/authd/accounts", e, 1)
+
+# Run the session with exactly `view`, to its exit: 0 when it passed.
+fn run_session(view: @Vec<CapHandle>) -> i32
+    let args: [1]StrView = [CHILD]
+    var cmd: Command = command(CHILD, @args)
+    for i in 0..view.len()
+        match cmd.seed_cap(@view[i])
+            Ok(_) => pass
+            Err(e) => return fail("seed", e, 4)
+    cmd.exact_caps()
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) => return fail("spawn the session", e, 4)
+    match child.wait()
+        Ok(status) =>
+            if status != 0
+                eprint("ns_view_test: the session failed its step {status}\n")
+                return 4
+            0
+        Err(e) => fail("wait", e, 4)
+
+pub fn main() -> i32
+    let whole: CapHandle = match whole_tree()
+        Some(h) => h
+        None =>
+            eprint("ns_view_test: no NAMESPACE handle\n")
+            return 1
+    let laid: i32 = lay_out()
+    if laid != 0
+        return laid
+    match whole.narrow_namespace("/etc/authd", CAP_RIGHT_READ | CAP_RIGHT_WRITE)
+        Ok(_) => pass
+        Err(e) => return fail("the account store's mount", e, 2)
+    let view: Vec<CapHandle> = match session_view("alice", @whole)
+        Ok(v) => v
+        Err(_) =>
+            eprint("ns_view_test: alice's view was refused\n")
+            return 3
+    let session: i32 = run_session(@view)
+    if session != 0
+        return session
+    match read_file("/etc/authd/accounts")
+        Ok(_) => pass
+        Err(e) => return fail("the whole tree reads the account store", e, 5)
+    print("[ns_view_test] PASS: a session sees only its view\n")
+    0
