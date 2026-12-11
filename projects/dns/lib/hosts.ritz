@@ -4,11 +4,14 @@
 # The parser reads the `/etc/hosts` shape - an address followed by one or more
 # names, `#` starting a comment, blank lines ignored - and keeps IPv4 and IPv6
 # addresses apart so an A query and an AAAA query get only their own family.
+# A line it cannot read is skipped, as glibc and musl skip it, so one odd line
+# never hides the names on the others; its number is kept for a diagnostic.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net_addr { Ipv4Addr, Ipv6Addr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { SplitPair, StrView }
 
@@ -16,9 +19,9 @@ import dns.drain { drain_move }
 import dns.name { canonical_name }
 import dns.types { Ipv4, Ipv6 }
 
-# Why a hosts file did not parse.
+# Why a hosts file is refused where it must be whole.
 pub enum HostsError
-    BadLine(i64)            # the 1-based line with no address or no name
+    BadLine(i64)            # the first 1-based line with no address or no name
 
 impl HostsError
     # The failure as one line, naming the line number.
@@ -37,6 +40,7 @@ struct HostEntry
 # The parsed hosts file.
 pub struct Hosts
     entries: Vec<HostEntry>
+    skipped: Vec<i64>       # 1-based lines with no address or no name
 
 # The address text of one hosts line, parsed into the codec's types.
 enum HostAddr
@@ -45,7 +49,7 @@ enum HostAddr
 
 # An empty hosts file.
 pub fn hosts_new() -> Hosts
-    Hosts { entries: vec_new<HostEntry>() }
+    Hosts { entries: vec_new<HostEntry>(), skipped: vec_new<i64>() }
 
 impl Drop for Hosts
     fn drop(self: @&Hosts)
@@ -76,32 +80,29 @@ fn parse_host_addr(text: StrView) -> Option<HostAddr>
         Err(_) => pass
     None
 
-# One hosts line into `hosts`.  A line already stripped of its comment and
-# whitespace; `line_no` is 1-based for the error.
-fn parse_host_line(line: StrView, line_no: i64, hosts: @&Hosts) -> Result<(), HostsError>
+# One hosts line into `hosts`, already stripped of its comment and
+# whitespace. False when it has no address or no name, and adds nothing.
+fn parse_host_line(line: StrView, hosts: @&Hosts) -> bool
     let first: SplitPair = next_token(line)
     let second: SplitPair = next_token(first.after)
-    if first.before.len == 0 or second.before.len == 0
-        return Err(HostsError.BadLine(line_no))
-    match parse_host_addr(first.before)
-        Some(address) =>
-            var names: StrView = second.before
-            var after: StrView = second.after
-            loop
-                match address
-                    V4(ip) => hosts.add_v4(names, ip)
-                    V6(ip) => hosts.add_v6(names, ip)
-                let next: SplitPair = next_token(after)
-                names = next.before
-                after = next.after
-                if names.len == 0
-                    break
-            Ok(())
-        None =>
-            return Err(HostsError.BadLine(line_no))
+    if second.before.len == 0
+        return false
+    let address: HostAddr = match parse_host_addr(first.before)
+        Some(a) => a
+        None => return false
+    var names: StrView = second.before
+    var after: StrView = second.after
+    while names.len > 0
+        match address
+            V4(ip) => hosts.add_v4(names, ip)
+            V6(ip) => hosts.add_v6(names, ip)
+        let next: SplitPair = next_token(after)
+        names = next.before
+        after = next.after
+    true
 
-# A hosts file from its text.
-pub fn parse_hosts(text: StrView) -> Result<Hosts, HostsError>
+# A hosts file from its text, every line it cannot read skipped.
+pub fn parse_hosts(text: StrView) -> Hosts
     var hosts: Hosts = hosts_new()
     var pos: i64 = 0
     var line_no: i64 = 0
@@ -112,9 +113,18 @@ pub fn parse_hosts(text: StrView) -> Result<Hosts, HostsError>
         var line: StrView = rest.take(newline)
         pos += if newline < rest.len then newline + 1 else rest.len + 1
         line = line.take(line.find_byte('#')).trim()
-        if line.len > 0
-            parse_host_line(line, line_no, @&hosts)?
-    Ok(hosts)
+        if line.len > 0 and not parse_host_line(line, @&hosts)
+            hosts.skipped.push(line_no)
+    hosts
+
+# A hosts file from its text, or a description of the first line it cannot
+# read: for an admin reload, which keeps the file it has rather than install
+# one with a mistake in it.
+pub fn parse_hosts_strict(text: StrView) -> Result<Hosts, HostsError>
+    let hosts: Hosts = parse_hosts(text)
+    if hosts.skipped.len == 0
+        return Ok(hosts)
+    Err(HostsError.BadLine(hosts.skipped[0]))
 
 impl Hosts
     # Record an IPv4 address for `name`.
@@ -146,6 +156,10 @@ impl Hosts
                 }
                 entry.v6.push(ip)
                 self.entries.push(entry)
+
+    # The 1-based numbers of the lines parse_hosts skipped, first first.
+    pub fn skipped_lines(self: @Hosts) -> Span<i64>
+        span_from_vec<i64>(@self.skipped)
 
     # True when the file names `name`.
     pub fn contains_name(self: @Hosts, name: StrView) -> bool

@@ -1,12 +1,14 @@
 # test/test_hosts.ritz - the hosts file parser and lookup
 #
 # A hosts entry answers a query locally, so its shapes matter: several names
-# on one line, comments, both address families, and a bad line reported with
-# its number rather than silently ignored.
+# on one line, comments, both address families, and a line the parser cannot
+# read skipped, as the C library skips it, with its number kept.
 
+import ritzlib.span { Span }
 import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
 
-import dns.hosts { HostsError, hosts_new, parse_hosts }
+import dns.hosts { Hosts, HostsError, hosts_new, parse_hosts, parse_hosts_strict }
 import dns.types { Ipv4, Ipv6 }
 
 # A file with aliases, comments, a blank line and both families.
@@ -19,74 +21,87 @@ fn sample() -> String
 [[test]]
 fn test_parse_hosts_reads_names_aliases_and_families() -> i32
     let text: String = sample()
-    match parse_hosts(text.as_view())
-        Ok(hosts) =>
-            assert hosts.contains_name("localhost"), "the first name"
-            assert hosts.contains_name("loopback"), "an alias"
-            assert hosts.contains_name("host.example"), "another line"
-            assert hosts.contains_name("alias.example"), "its alias"
-            assert hosts.contains_name("localhost6"), "an IPv6 name"
-            assert not hosts.contains_name("missing.example"), "a name not written"
-            match hosts.lookup_v4("localhost")
-                Some(addresses) =>
-                    assert addresses.len == 1, "one address"
-                    assert addresses[0].a == 127 and addresses[0].d == 1, "127.0.0.1"
-                None =>
-                    assert false, "localhost has an IPv4 address"
-            match hosts.lookup_v4("alias.example")
-                Some(addresses) =>
-                    assert addresses.len == 1, "one address"
-                    assert addresses[0].a == 10 and addresses[0].b == 1, "10.1.2.3"
-                    assert addresses[0].c == 2 and addresses[0].d == 3, "10.1.2.3"
-                None =>
-                    assert false, "the alias has an IPv4 address"
-            match hosts.lookup_v6("localhost6")
-                Some(addresses) =>
-                    assert addresses.len == 1, "one address"
-                    assert addresses[0].bytes[15] == 1, "::1"
-                None =>
-                    assert false, "localhost6 has an IPv6 address"
-            match hosts.lookup_v6("localhost")
-                Some(addresses) =>
-                    assert addresses.len == 0, "no IPv6 for localhost"
-                None =>
-                    assert false, "the name exists, with no IPv6"
-        Err(_) =>
-            assert false, "the sample parses"
+    let hosts: Hosts = parse_hosts(text.as_view())
+    assert hosts.contains_name("localhost"), "the first name"
+    assert hosts.contains_name("loopback"), "an alias"
+    assert hosts.contains_name("host.example"), "another line"
+    assert hosts.contains_name("alias.example"), "its alias"
+    assert hosts.contains_name("localhost6"), "an IPv6 name"
+    assert not hosts.contains_name("missing.example"), "a name not written"
+    match hosts.lookup_v4("localhost")
+        Some(addresses) =>
+            assert addresses.len == 1, "one address"
+            assert addresses[0].a == 127 and addresses[0].d == 1, "127.0.0.1"
+        None =>
+            assert false, "localhost has an IPv4 address"
+    match hosts.lookup_v4("alias.example")
+        Some(addresses) =>
+            assert addresses.len == 1, "one address"
+            assert addresses[0].a == 10 and addresses[0].b == 1, "10.1.2.3"
+            assert addresses[0].c == 2 and addresses[0].d == 3, "10.1.2.3"
+        None =>
+            assert false, "the alias has an IPv4 address"
+    match hosts.lookup_v6("localhost6")
+        Some(addresses) =>
+            assert addresses.len == 1, "one address"
+            assert addresses[0].bytes[15] == 1, "::1"
+        None =>
+            assert false, "localhost6 has an IPv6 address"
+    match hosts.lookup_v6("localhost")
+        Some(addresses) =>
+            assert addresses.len == 0, "no IPv6 for localhost"
+        None =>
+            assert false, "the name exists, with no IPv6"
     0
 
 [[test]]
 fn test_hosts_lookup_is_case_and_dot_insensitive() -> i32
     let text: String = sample()
-    match parse_hosts(text.as_view())
-        Ok(hosts) =>
-            assert hosts.contains_name("HOST.Example."), "canonical lookup"
-            assert hosts.lookup_v4("HOST.Example.").is_some(), "and its address"
-        Err(_) =>
-            assert false, "the sample parses"
+    let hosts: Hosts = parse_hosts(text.as_view())
+    assert hosts.contains_name("HOST.Example."), "canonical lookup"
+    assert hosts.lookup_v4("HOST.Example.").is_some(), "and its address"
     0
 
 [[test]]
-fn test_parse_hosts_reports_a_bad_line() -> i32
-    match parse_hosts("not-an-address name\n")
+fn test_parse_hosts_skips_a_line_it_cannot_read() -> i32
+    let hosts: Hosts = parse_hosts("not-an-address name\n10.1.2.3\n10.1.2.4 kept.example\n")
+    assert not hosts.contains_name("name"), "an unknown address names nothing"
+    assert hosts.contains_name("kept.example"), "a later line still counts"
+    let skipped: Span<i64> = hosts.skipped_lines()
+    assert skipped.len == 2, "two lines skipped"
+    assert skipped[0] == 1 and skipped[1] == 2, "each by its 1-based number"
+    0
+
+[[test]]
+fn test_parse_hosts_skips_a_zone_scoped_address() -> i32
+    let hosts: Hosts = parse_hosts("fe80::1%eth0 link.example\n::1 localhost\n")
+    assert not hosts.contains_name("link.example"), "a zone-scoped address is skipped"
+    assert hosts.lookup_v6("localhost").is_some(), "the next line still counts"
+    assert hosts.skipped_lines().len == 1, "one line skipped"
+    0
+
+[[test]]
+fn test_parse_hosts_strict_names_the_first_line_it_cannot_read() -> i32
+    match parse_hosts_strict("10.1.2.4 kept.example\n10.1.2.3\nbad line\n")
+        Ok(_) =>
+            assert false, "a file with a bad line is refused"
         Err(error) =>
             match error
                 BadLine(line) =>
-                    assert line == 1, "the first line"
-        Ok(_) =>
-            assert false, "an unknown address is an error"
-    match parse_hosts("10.1.2.3\n")
-        Err(error) =>
-            match error
-                BadLine(line) =>
-                    assert line == 1, "the first line"
-        Ok(_) =>
-            assert false, "an address without a name is an error"
-    match parse_hosts("# only a comment\n\n")
+                    assert line == 2, "the first bad line"
+            assert error.describe().eq("hosts line 2 has no address or name"), "described"
+    match parse_hosts_strict("10.1.2.4 kept.example\n")
         Ok(hosts) =>
-            assert not hosts.contains_name("anything"), "comments and blanks are skipped"
+            assert hosts.contains_name("kept.example"), "a clean file loads"
         Err(_) =>
-            assert false, "nothing to parse is not an error"
+            assert false, "a clean file is not refused"
+    0
+
+[[test]]
+fn test_parse_hosts_of_only_comments_and_blanks() -> i32
+    let hosts: Hosts = parse_hosts("# only a comment\n\n")
+    assert not hosts.contains_name("anything"), "nothing named"
+    assert hosts.skipped_lines().len == 0, "and nothing skipped"
     0
 
 [[test]]
@@ -106,11 +121,48 @@ fn test_hosts_add_in_memory_entries() -> i32
             assert false, "added"
     0
 
+# A GitHub ubuntu-26.04 runner's /etc/hosts (image 20261129.15): the Debian
+# header, then line 10 as cloud-init writes it, `address fqdn hostname`.
+fn runner_hosts(address: StrView, fqdn: StrView, hostname: StrView) -> String
+    var out: String = string_from("127.0.0.1 localhost\n\n")
+    out.push_str("# The following lines are desirable for IPv6 capable hosts\n")
+    out.push_str("::1     localhost ip6-localhost ip6-loopback\n")
+    out.push_str("fe00::0 ip6-localnet\nff00::0 ip6-mcastprefix\n")
+    out.push_str("ff02::1 ip6-allnodes\nff02::2 ip6-allrouters\nff02::3 ip6-allhosts\n")
+    format_into(@&out, "{address} {fqdn} {hostname}\n")
+    out
+
 [[test]]
-fn test_hosts_error_describes_the_line() -> i32
-    match parse_hosts("bad line\n")
-        Err(error) =>
-            assert error.describe().len() > 0, "a description"
-        Ok(_) =>
-            assert false, "the line is bad"
+fn test_parse_hosts_reads_an_azure_runner_file() -> i32
+    let text: String = runner_hosts(
+        "10.1.0.176",
+        "runnervm5g69j.oxntq2pneleudbr4ohwvsaqdeg.dx.internal.cloudapp.net",
+        "runnervm5g69j",
+    )
+    let hosts: Hosts = parse_hosts(text.as_view())
+    assert hosts.lookup_v4("localhost").is_some(), "localhost, line 1"
+    assert hosts.contains_name("ip6-allhosts"), "line 9"
+    assert hosts.contains_name("runnervm5g69j"), "the VM, line 10"
+    assert hosts.skipped_lines().len == 0, "nothing skipped"
+    0
+
+# On an AWS-hosted runner cloud-init leaves the address empty, so line 10 is
+# ` ip-10-0-138-151.us-west-2.compute.internal ip-10-0-138-151`: names alone.
+[[test]]
+fn test_parse_hosts_skips_an_aws_runner_line_without_an_address() -> i32
+    let text: String = runner_hosts(
+        "",
+        "ip-10-0-138-151.us-west-2.compute.internal",
+        "ip-10-0-138-151",
+    )
+    let hosts: Hosts = parse_hosts(text.as_view())
+    match hosts.lookup_v4("localhost")
+        Some(addresses) =>
+            assert addresses.len == 1 and addresses[0].a == 127, "localhost is 127.0.0.1"
+        None =>
+            assert false, "localhost resolves past line 10"
+    assert hosts.lookup_v6("localhost").is_some(), "and is ::1"
+    assert not hosts.contains_name("ip-10-0-138-151"), "the VM line names nothing"
+    let skipped: Span<i64> = hosts.skipped_lines()
+    assert skipped.len == 1 and skipped[0] == 10, "line 10 alone is skipped"
     0
