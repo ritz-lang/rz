@@ -11,9 +11,13 @@ These read harland's source. Runs in `make tools-unit`.
 """
 
 import re
+import sys
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from case_table import assert_rows  # noqa: E402
 
 pytestmark = pytest.mark.unit
 
@@ -38,9 +42,11 @@ def hits(pattern, trees):
     return out
 
 
-@pytest.mark.parametrize("tree", TREES)
-def test_no_private_strview(tree):
-    assert hits(STRUCT, [tree]) == []
+def test_no_private_strview():
+    def check(tree):
+        assert hits(STRUCT, [tree]) == []
+
+    assert_rows(check, [(tree, (tree,)) for tree in TREES])
 
 
 def test_loader_has_no_prints_wrapper():

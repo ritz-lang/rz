@@ -19,6 +19,9 @@ from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from case_table import assert_rows  # noqa: E402
+
 REPO = Path(__file__).resolve().parents[3]
 HARLAND = REPO / "projects" / "harland"
 TOOL = HARLAND / "tools" / "stall_dump.py"
@@ -50,9 +53,8 @@ def _slot(pid: int, state: int, gen: int, block: int, home: int, on: int, name: 
     return bytes(p)
 
 
-def test_the_dump_decodes_what_the_monitor_answers():
-    """Symbols, HMP `x` bytes, process slots, per-CPU lines, IRQ climbs and `info lapic`."""
-    # symbols are found under their mangled names
+def _symbols_are_found_under_their_mangled_names():
+    """Symbols are found under their mangled names."""
     nm = (
         "ffffffff8066b710 0000000000015800 B procs__52b33cea\n"
         "ffffffff80542418 0000000000000200 B irq_cpu_counts__a5d006f2\n"
@@ -65,7 +67,9 @@ def test_the_dump_decodes_what_the_monitor_answers():
         "irq_cpu_counts": sd.Symbol(0xFFFFFFFF80542418, 0x200),
     }
 
-    # hmp x output becomes little endian bytes
+
+def _hmp_x_output_becomes_little_endian_bytes():
+    """HMP `x` output becomes little endian bytes."""
     text = (
         "x /3xg 0xffffffff80542418\r\n"
         "ffffffff80542418: 0x0000000000000102 0x0000000000000003\r\n"
@@ -78,19 +82,8 @@ def test_the_dump_decodes_what_the_monitor_answers():
     assert sd.ints(buf[16:], 4, 1, signed=True) == [-1]
 
 
-def _slot(pid: int, state: int, gen: int, block: int, home: int, on: int, name: bytes) -> bytes:
-    lay = sd.PROC_LAYOUT
-    p = bytearray(lay["stride"])
-    p[lay["pid"]:lay["pid"] + 8] = pid.to_bytes(8, "little")
-    p[lay["word"]:lay["word"] + 8] = ((gen << 32) | state).to_bytes(8, "little")
-    p[lay["block"]] = block
-    p[lay["home"]:lay["home"] + 4] = home.to_bytes(4, "little", signed=True)
-    p[lay["on"]:lay["on"] + 4] = on.to_bytes(4, "little")
-    p[lay["name"]:lay["name"] + len(name)] = name
-    p[lay["name_len"]] = len(name)
-    return bytes(p)
-
-    # live slots decode and free ones are skipped
+def _live_slots_decode_and_free_ones_are_skipped():
+    """Live slots decode and free ones are skipped."""
     buf = (
         _slot(1, 2, 5, 3, 0, 0, b"init")
         + _slot(0, 0, 9, 0, 0, 0, b"")
@@ -105,14 +98,18 @@ def _slot(pid: int, state: int, gen: int, block: int, home: int, on: int, name: 
     assert "pid    1 blocked  block irq" in lines[0]
     assert "pid    7 running  block -     home  3 on  0" in lines[1]
 
-    # per cpu lines show slots not slot plus one
+
+def _per_cpu_lines_show_slots_not_slot_plus_one():
+    """Per cpu lines show slots not slot plus one."""
     lines = sd.format_per_cpu(2, [1, 0], [0, 1], [1, 0], [0, 4])
     assert lines == [
         "cpu 0: cur slot   0 draining 0 kick_pending 1 move slot  -1",
         "cpu 1: cur slot  -1 draining 1 kick_pending 0 move slot   3",
     ]
 
-    # irq lines show the climb between readings
+
+def _irq_lines_show_the_climb_between_readings():
+    """Irq lines show the climb between readings."""
     vec_a = [0] * 256
     vec_b = [0] * 256
     vec_a[32], vec_b[32] = 10, 10
@@ -125,7 +122,9 @@ def _slot(pid: int, state: int, gen: int, block: int, home: int, on: int, name: 
         "vector  65: 90100 (+90000)",
     ]
 
-    # info lapic keeps the timer and interrupt state
+
+def _info_lapic_keeps_the_timer_and_interrupt_state():
+    """Info lapic keeps the timer and interrupt state."""
     answer = (
         "info lapic\r\n"
         "dumping local APIC state for CPU 3\r\n"
@@ -147,9 +146,8 @@ def _slot(pid: int, state: int, gen: int, block: int, home: int, on: int, name: 
     ]
 
 
-def test_the_dump_reads_the_checked_layout_and_runs_on_a_stall():
-    """PROC_LAYOUT is what test_proc_layout.ritz checks; the tier1 watcher runs the dump."""
-    # proc layout is the one the ritz layout test checks
+def _proc_layout_is_the_one_the_ritz_layout_test_checks():
+    """Proc layout is the one the ritz layout test checks."""
     text = (HARLAND / "test" / "test_proc_layout.ritz").read_text()
     pinned = {
         m.group(2): int(m.group(1))
@@ -160,9 +158,28 @@ def test_the_dump_reads_the_checked_layout_and_runs_on_a_stall():
     assert {k: pinned[k] for k in expected} == expected
     assert stride == sd.PROC_LAYOUT["stride"]
 
-    # the tier1 watcher dumps kernel state on a stall
+
+def _the_tier1_watcher_dumps_kernel_state_on_a_stall():
+    """The tier1 watcher dumps kernel state on a stall."""
     script = (HARLAND / "tools" / "test_tier1_boot.sh").read_text()
     m = re.search(r'if \[ "\$stalled" = 1 \]; then\n(.*?)\n        fi', script, re.S)
     assert m, "the no-verdict branch checks for a stall"
     assert 'tools/stall_dump.py" --cpus "$SMP_NCPUS"' in m.group(1)
     assert '"$KERNEL_ELF" "$SOCK_DIR/$name-mon.sock"' in m.group(1)
+
+
+CHECKS = [
+    ("symbols are found under their mangled names", (_symbols_are_found_under_their_mangled_names,)),
+    ("hmp x output becomes little endian bytes", (_hmp_x_output_becomes_little_endian_bytes,)),
+    ("live slots decode and free ones are skipped", (_live_slots_decode_and_free_ones_are_skipped,)),
+    ("per cpu lines show slots not slot plus one", (_per_cpu_lines_show_slots_not_slot_plus_one,)),
+    ("irq lines show the climb between readings", (_irq_lines_show_the_climb_between_readings,)),
+    ("info lapic keeps the timer and interrupt state", (_info_lapic_keeps_the_timer_and_interrupt_state,)),
+    ("proc layout is the one the ritz layout test checks", (_proc_layout_is_the_one_the_ritz_layout_test_checks,)),
+    ("the tier1 watcher dumps kernel state on a stall", (_the_tier1_watcher_dumps_kernel_state_on_a_stall,)),
+]
+
+
+def test_stall_dump():
+    """Decoding, the pinned Proc layout and the tier1 wiring, one row each."""
+    assert_rows(lambda check: check(), CHECKS)
