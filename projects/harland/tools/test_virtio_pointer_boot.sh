@@ -22,6 +22,14 @@
 # tablet and relative motion the mouse. Buttons and the wheel reach one of
 # the two; either queues the same records.
 #
+# Every step is injected before init reads any: init's input check reads
+# what is queued and returns once the queue stays empty, then the suite ends
+# and the machine powers off. So the steps go out back to back the moment the
+# driver posts its event buffers (64 a device, more than the steps queue),
+# over a QMP connection opened before then. If init's check starts before the
+# last step is sent, or QEMU closes the connection mid-injection, the run
+# fails naming that race.
+#
 # Usage: tools/test_virtio_pointer_boot.sh
 #        SKIP_BUILD=1     consume the existing out/<compiler>/<profile>/ image
 #        BOOT_TIMEOUT=N   seconds the boot may take (default 300; TCG: x4)
@@ -204,7 +212,10 @@ class Qmp:
 
     def message(self):
         while b"\n" not in self.buf:
-            d = self.sock.recv(65536)
+            try:
+                d = self.sock.recv(65536)
+            except OSError as e:
+                fail("QMP: no reply from QEMU (%s)" % e)
             if not d:
                 fail("QMP closed the connection")
             self.buf += d
@@ -215,7 +226,11 @@ class Qmp:
         msg = {"execute": cmd}
         if args is not None:
             msg["arguments"] = args
-        self.sock.sendall((json.dumps(msg) + "\n").encode())
+        try:
+            self.sock.sendall((json.dumps(msg) + "\n").encode())
+        except OSError as e:
+            fail("QMP %s: QEMU closed the connection (%s); did the guest "
+                 "power off first?" % (cmd, e))
         while True:
             reply = self.message()
             if "error" in reply:
@@ -223,6 +238,8 @@ class Qmp:
             if "return" in reply:
                 return reply["return"]
 
+
+qmp = Qmp(qmp_path)
 
 # Wait for the driver to publish its event queues before moving.
 end = time.monotonic() + timeout_s
@@ -236,7 +253,14 @@ while True:
         fail("QEMU exited before the virtio input devices came up")
     if time.monotonic() > end:
         fail("no \"[OK] VirtIO input device\" within %ds" % timeout_s)
-    time.sleep(0.25)
+    time.sleep(0.05)
+
+for _, events, _, _ in STEPS:
+    qmp.execute("input-send-event", {"events": events})
+qmp.sock.close()
+if b"[test] input ..." in serial():
+    fail("init's input check started before every step was injected")
+
 text = serial().decode(errors="replace")
 for kind in ("keyboard", "mouse"):
     if "[virtio-input] %s\n" % kind not in text.replace("\r", ""):
@@ -244,12 +268,6 @@ for kind in ("keyboard", "mouse"):
 if "[virtio-input] tablet, x 0..32767, y 0..32767" not in text:
     fail("the kernel did not report the tablet with its 0..32767 axes")
 print("PASS: q35 boot brought up a virtio keyboard, tablet and mouse")
-
-qmp = Qmp(qmp_path)
-for _, events, _, _ in STEPS:
-    qmp.execute("input-send-event", {"events": events})
-    time.sleep(0.3)
-qmp.sock.close()
 print("PASS: QEMU moved and clicked the tablet, then moved the mouse and turned its wheel")
 
 # Wait for the suite's verdict, then let init's exit power the machine off.
