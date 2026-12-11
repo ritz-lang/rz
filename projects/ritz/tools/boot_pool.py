@@ -76,7 +76,7 @@ class BootJob:
     stages ordered.
 
     `lane` names jobs that may overlap the rest of the pool but never one
-    another: the Prism steps (AGAST #6124) each keep a busy 4-vCPU guest,
+    another: the Prism steps each keep a busy 4-vCPU guest,
     so the pool carries one of them at a time, as the single step it was
     split from did.  A free worker passes over a job whose lane is busy.
     """

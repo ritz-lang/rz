@@ -1568,7 +1568,7 @@ def test_gate_overlaps_the_prism_stages_as_pooled_boot_steps():
     overlaps them beside the gate's other boots instead of ~10 minutes in
     one step. Each step names its stages, so a stage added to
     ALL_STAGES must be placed in a step, and no step runs more than a third
-    of them. They share the pool's `prism` lane (AGAST #6124), one busy
+    of them. They share the pool's `prism` lane, one busy
     Prism guest at a time, as the single step did: seven at the pool's full
     width overloaded a gate host (/home's 1 MiB save took 2.7 s, an MSI-X
     boot failed and an authd unit test timed out beside them)."""

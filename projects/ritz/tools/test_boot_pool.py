@@ -129,7 +129,7 @@ def test_independent_boots_overlap(tmp_path):
 
 
 def test_a_lane_runs_one_job_at_a_time_beside_the_others():
-    """AGAST #6124: jobs that share a lane never overlap one another, but the
+    """Jobs that share a lane never overlap one another, but the
     lane overlaps the jobs outside it, and a free worker takes an outside job
     instead of idling behind a busy lane."""
     import time
