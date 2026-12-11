@@ -113,10 +113,16 @@ pub enum Opcode: u8
     ForOfPrepare = 85
     ForOfNext = 86
     DeleteGlobal = 87
+    DefineMethodConst = 88
+    SetPrototype = 89
+    GetPrototype = 90
+    ArgumentsArray = 91
+    MakeMethod = 92
+    LoadHomeObject = 93
 
 # How many operations there are. Every code in 0..OPCODE_COUNT is an opcode
 # and the count itself is not.
-pub const OPCODE_COUNT: i64 = 88
+pub const OPCODE_COUNT: i64 = 94
 
 # How the disassembler reads one of an instruction's operand fields.
 enum OperandKind
@@ -150,7 +156,8 @@ struct OpcodeInfo
 #   CallMethod                    a = callee, b = first argument, c = count;
 #                                 the receiver is register b - 1
 #   Return                        a = value register
-#   Suspend                       a = resume point
+#   Suspend                       a = the value yielded, b = where the value
+#                                 the generator is resumed with lands
 #   GetProperty/GetIndex          a = destination, b = object, c = key
 #   SetProperty/SetIndex          a = object, b = value, c = key
 #   DeleteProperty/DeleteIndex    a = destination, b = object, c = key
@@ -195,6 +202,17 @@ struct OpcodeInfo
 #   ForOfNext                     a = destination value, b = the state's first
 #                                 register, c = target once the values run out
 #   DeleteGlobal                  a = destination, b = name text index
+#   DefineMethodConst             a = object, b = value, c = name text index;
+#                                 a class method: writable, configurable, hidden
+#   SetPrototype                  a = object, b = its new prototype (an object
+#                                 or null)
+#   GetPrototype                  a = destination, b = object
+#   ArgumentsArray                a = destination: the frame's arguments as an
+#                                 array
+#   MakeMethod                    a = destination, b = function index, c = the
+#                                 home object `super` reads through
+#   LoadHomeObject                a = destination: the running method's home
+#                                 object, or undefined
 #
 # The text index of GetProperty/SetProperty/DeleteProperty names the key too;
 # it shares the function's text table with LoadString/LoadBigInt.
@@ -215,8 +233,8 @@ const OPCODE_INFO: [OPCODE_COUNT]OpcodeInfo = [
                  b: OperandKind.Unused, c: OperandKind.Unused, jump: false },
     OpcodeInfo { name: "Jump", a: OperandKind.Unused, b: OperandKind.Unused,
                  c: OperandKind.Jump, jump: true },
-    OpcodeInfo { name: "Suspend", a: OperandKind.Immediate,
-                 b: OperandKind.Unused, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "Suspend", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Unused, jump: false },
     OpcodeInfo { name: "LoadNull", a: OperandKind.Register,
                  b: OperandKind.Unused, c: OperandKind.Unused, jump: false },
     OpcodeInfo { name: "LoadBoolean", a: OperandKind.Register,
@@ -374,7 +392,19 @@ const OPCODE_INFO: [OPCODE_COUNT]OpcodeInfo = [
     OpcodeInfo { name: "ForOfNext", a: OperandKind.Register,
                  b: OperandKind.Register, c: OperandKind.Jump, jump: true },
     OpcodeInfo { name: "DeleteGlobal", a: OperandKind.Register,
-                 b: OperandKind.Constant, c: OperandKind.Unused, jump: false }
+                 b: OperandKind.Constant, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "DefineMethodConst", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Constant, jump: false },
+    OpcodeInfo { name: "SetPrototype", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "GetPrototype", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "ArgumentsArray", a: OperandKind.Register,
+                 b: OperandKind.Unused, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "MakeMethod", a: OperandKind.Register,
+                 b: OperandKind.Immediate, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "LoadHomeObject", a: OperandKind.Register,
+                 b: OperandKind.Unused, c: OperandKind.Unused, jump: false }
 ]
 
 impl Opcode
@@ -490,6 +520,9 @@ pub struct Function
     lexical_this: bool          # an arrow: no `this` of its own, never constructed
     arguments_object: bool      # its code reads `arguments`, so a call keeps every argument
     site_names: Vec<SiteName>   # how the source spells a call site's callee
+    name: String                # the source's name for it; empty when anonymous
+    generator: bool             # written `function*`: a call makes a generator object
+    is_async: bool              # written `async function`
 
 impl Function
     # A function with no instructions, constants or text. `frame` is the
@@ -504,8 +537,35 @@ impl Function
             span: span,
             lexical_this: false,
             arguments_object: false,
-            site_names: vec_new<SiteName>()
+            site_names: vec_new<SiteName>(),
+            name: string_new(),
+            generator: false,
+            is_async: false
         }
+
+    # Mark the function a generator.
+    pub fn mark_generator(self: @&Function)
+        self.generator = true
+
+    # True for a generator function's code.
+    pub fn is_generator(self: @Function) -> bool
+        self.generator
+
+    # Mark the function async.
+    pub fn mark_async(self: @&Function)
+        self.is_async = true
+
+    # True for an async function's code.
+    pub fn is_async(self: @Function) -> bool
+        self.is_async
+
+    # Record the name the source gives the function.
+    pub fn set_name(self: @&Function, text: StrView)
+        self.name = string_from(text)
+
+    # The name the source gives the function, empty when it has none.
+    pub fn name(self: @Function) -> StrView
+        self.name.as_view()
 
     # Mark the function an arrow: it takes `this` from its scope and `new`
     # refuses it.

@@ -1,0 +1,139 @@
+# test_class: classes and async functions, from source to an Engine run; each
+# script's console output and uncaught throw is what Node prints for it.
+
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.api { Engine, Host, HostError, TimerId, config_default, engine_new }
+import lib.fault { EvalError }
+import lib.parse { ParsedScript, parse_script }
+
+# A host that keeps what the script writes to the console.
+struct ConsoleHost
+    console: String
+
+impl Host for ConsoleHost
+    fn write_console(self: @&ConsoleHost, text: StrView) -> Result<(), HostError>
+        self.console.push_str(text)
+        Ok(())
+
+    fn now_ms(self: @ConsoleHost) -> Result<f64, HostError>
+        Ok(0.0)
+
+    fn schedule_timer(self: @&ConsoleHost, delay_ms: i64) -> Result<TimerId, HostError>
+        Err(HostError.Timer)
+
+    fn fetch_module(self: @&ConsoleHost, specifier: StrView,
+                    referrer: StrView) -> Result<String, HostError>
+        Err(HostError.Fetch)
+
+    fn random_seed(self: @&ConsoleHost) -> Result<u64, HostError>
+        Ok(1)
+
+# Run `source` and return its console output, followed by `Uncaught ` and
+# the thrown value's description when it throws.
+[[test_helper]]
+fn run(source: StrView) -> String
+    var out: String = string_new()
+    let parsed: ParsedScript = match parse_script(source)
+        Ok(tree) => tree
+        Err(e) =>
+            print("parse error: {e.message}\n")
+            assert false, "the script parses"
+            return out
+    var engine: Engine<ConsoleHost> = match engine_new(ConsoleHost { console: string_new() },
+                                                       config_default())
+        Ok(built) => built
+        Err(_) =>
+            assert false, "the engine starts"
+            return out
+    let ran: Result<(), String> = match engine.run_script(@parsed.ast, parsed.root)
+        Ok(_) => Ok(())
+        Err(e) =>
+            match e
+                EvalError.Throw(value) => Err(engine.describe_thrown(value))
+                _ =>
+                    assert false, "the script runs without an engine failure"
+                    Ok(())
+    out.push_str(engine.host().console.as_view())
+    match ran
+        Ok(_) => pass
+        Err(thrown) =>
+            out.push_str("Uncaught ")
+            out.push_str(thrown.as_view())
+    out
+
+
+[[test_helper]]
+fn expect(source: StrView, want: StrView)
+    let got: String = run(source)
+    if not got.as_view().eq(want)
+        print("source: {source}got:  {got.as_view()}\nwant: {want}\n")
+    assert got.as_view().eq(want), "the script's output matches Node's"
+
+# ============================================================================
+# Classes
+# ============================================================================
+
+[[test]]
+fn test_class_constructor_and_methods() -> i32
+    expect("class A { constructor(x) { this.x = x } get2() { return this.x * 2 } }\nconst a = new A(4); console.log(a.x, a.get2(), typeof A, a instanceof A)\n",
+           "4 8 function true\n")
+    expect("class E {}\nconsole.log(typeof new E(), E.name)\n", "object E\n")
+    expect("const K = class Named { constructor() { this.n = Named.name } }; console.log(new K().n, K.name)\n",
+           "Named Named\n")
+    expect("const L = class { m() { return 1 } }; console.log(new L().m())\n", "1\n")
+    0
+
+[[test]]
+fn test_class_methods_are_not_enumerable() -> i32
+    expect("class A { m() {} }\nconst keys = []; for (const k in new A()) keys.push(k); console.log(keys.length, Object.keys(A.prototype).length)\n",
+           "0 0\n")
+    0
+
+[[test]]
+fn test_class_static_methods_and_accessors() -> i32
+    expect("class A { static make() { return 'made' } get v() { return this._v } set v(x) { this._v = x + 1 } }\nconst a = new A(); a.v = 2; console.log(A.make(), a.v, typeof a.make)\n",
+           "made 3 undefined\n")
+    expect("class A { static() { return 's' } ; get() { return 'g' } }\nconsole.log(new A().static(), new A().get())\n",
+           "s g\n")
+    0
+
+[[test]]
+fn test_class_extends_links_both_prototype_chains() -> i32
+    expect("class B { constructor() { this.x = 1 } m() { return 'b' } n() { return 'n' } static s() { return 'st' } }\nclass D extends B { constructor() { super(); this.y = 2 } m() { return 'd' } }\nconst d = new D(); console.log(d.x, d.y, d.m(), d.n(), D.s(), d instanceof B, d instanceof D)\n",
+           "1 2 d n st true true\n")
+    0
+
+[[test]]
+fn test_class_super_call_passes_arguments_and_default_constructor_forwards() -> i32
+    expect("class B { constructor(a, b) { this.sum = a + b } }\nclass D extends B { constructor(a) { super(a, 10) } }\nconsole.log(new D(5).sum)\n",
+           "15\n")
+    expect("class B { constructor(a, b) { this.sum = a + b } }\nclass D extends B {}\nconsole.log(new D(1, 2).sum)\n",
+           "3\n")
+    0
+
+[[test]]
+fn test_class_super_member_calls_the_parent_method() -> i32
+    expect("class B { m() { return 'b' + this.k } }\nclass D extends B { m() { return 'd' + super.m() } }\nconst d = new D(); d.k = 1; console.log(d.m())\n",
+           "db1\n")
+    expect("class B { static s() { return 'S' } }\nclass D extends B { static s() { return super.s() + '!' } }\nconsole.log(D.s())\n",
+           "S!\n")
+    0
+
+[[test]]
+fn test_class_declaration_is_not_hoisted_as_a_value() -> i32
+    expect("try { new A() } catch (e) { console.log(e.name) }\nclass A {}\n", "ReferenceError\n")
+    0
+
+# ============================================================================
+# Async functions
+# ============================================================================
+
+[[test]]
+fn test_async_functions_parse_and_compile() -> i32
+    expect("async function af() { return await 5 }\nconst g = async function () { await af }\nconsole.log(typeof af, typeof g)\n",
+           "function function\n")
+    expect("async function af() { return 1 }\ntry { af() } catch (e) { console.log(e.name) }\n", "TypeError\n")
+    0

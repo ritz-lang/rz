@@ -145,11 +145,16 @@ pub enum Node
     This
     Binary(BinOp, NodeId, NodeId)   # operator, left, right
     Unary(UnOp, NodeId)
+    Yield(NodeId)                   # the value yielded, UndefinedLiteral for a bare `yield`
     Update(UpdateOp, UpdateFixity, NodeId)  # operator, fixity, operand
     Assignment(AssignOp, NodeId, NodeId)   # target, value
     Call(NodeId, ChildRun)          # callee, arguments
     Member(NodeId, StrView)         # object, the property name after `.`
     Index(NodeId, NodeId)           # object, computed key
+    # `a?.b.c`: the chain whose links short-circuit to undefined, and each
+    # value before a `?.`, which ends the chain when it is null or undefined
+    OptionalChain(NodeId)
+    OptionalLink(NodeId)
     ArrayLiteral(ChildRun)          # elements
     ObjectLiteral(ChildRun)         # Property and Spread children
     Property(PropertyKind, NodeId, NodeId)  # kind, key, value
@@ -165,6 +170,14 @@ pub enum Node
     # ending with a StringLiteral part: part, expression, part, ..., part
     TemplateLiteral(ChildRun)
     Elision                         # a hole in an array literal
+    # name, `extends` expression, and members: the constructor (a Property
+    # keyed `constructor`), then Property and StaticMember children
+    Class(Option<StrView>, Option<NodeId>, ChildRun)
+    StaticMember(NodeId)            # a class member defined on the constructor
+    SuperCall(ChildRun)             # `super(arguments)`
+    SuperMember(StrView)            # `super.name`
+    Await(NodeId)
+    ForwardArguments                # every argument of the call running, as an array
 
     # Statements
     Program(ChildRun)               # the root's statements
@@ -211,6 +224,8 @@ pub struct Ast
     children: Vec<NodeId>       # the runs ChildRun names
     texts: TextPool
     source: StrView             # views in nodes point here; caller owns it
+    generators: Vec<NodeId>     # the Function nodes written `function*`
+    asyncs: Vec<NodeId>         # the Function nodes written `async function`
 
 # An empty tree over `source`.
 pub fn ast_new(source: StrView) -> Ast
@@ -219,8 +234,17 @@ pub fn ast_new(source: StrView) -> Ast
         nodes: nodes,
         children: vec_new<NodeId>(),
         texts: TextPool { texts: vec_new<String>() },
-        source: source
+        source: source,
+        generators: vec_new<NodeId>(),
+        asyncs: vec_new<NodeId>()
     }
+
+# True when `id` is one of `marked`.
+fn is_marked(marked: @Vec<NodeId>, id: NodeId) -> bool
+    for found in marked
+        if found.index == id.index and found.generation == id.generation
+            return true
+    false
 
 # The arena handle a `NodeId` names.
 fn handle_of(id: NodeId) -> Handle<Node>
@@ -246,6 +270,22 @@ impl Ast
     pub fn add(self: @&Ast, node: Node) -> NodeId
         let added: Handle<Node> = self.nodes.alloc(node)
         NodeId { index: added.index(), generation: added.generation() }
+
+    # Record that the Function node `id` is a generator.
+    pub fn mark_generator(self: @&Ast, id: NodeId)
+        self.generators.push(id)
+
+    # True when the Function node `id` was written `function*`.
+    pub fn is_generator(self: @Ast, id: NodeId) -> bool
+        is_marked(@self.generators, id)
+
+    # Record that the Function node `id` is an async function.
+    pub fn mark_async(self: @&Ast, id: NodeId)
+        self.asyncs.push(id)
+
+    # True when the Function node `id` was written `async function`.
+    pub fn is_async(self: @Ast, id: NodeId) -> bool
+        is_marked(@self.asyncs, id)
 
     # Remove the node `id` names and hand it back to the caller. None when the
     # handle was already freed or its slot reused.
@@ -297,11 +337,14 @@ impl Ast
             This => 0
             Binary(_, _, _) => 2
             Unary(_, _) => 1
+            Yield(_) => 1
             Update(_, _, _) => 1
             Assignment(_, _, _) => 2
             Call(_, args) => 1 + args.count
             Member(_, _) => 1
             Index(_, _) => 2
+            OptionalChain(_) => 1
+            OptionalLink(_) => 1
             ArrayLiteral(run) => run.count
             ObjectLiteral(run) => run.count
             Property(_, _, _) => 2
@@ -337,6 +380,12 @@ impl Ast
             RegExpLiteral(_, _) => 0
             TemplateLiteral(run) => run.count
             Elision => 0
+            Class(_, heritage, members) => present(heritage) + members.count
+            StaticMember(_) => 1
+            SuperCall(args) => args.count
+            SuperMember(_) => 0
+            Await(_) => 1
+            ForwardArguments => 0
             Switch(_, cases) => 1 + cases.count
             SwitchCase(test, body) => present(test) + body.count
             Break(_) => 0
@@ -363,6 +412,10 @@ impl Ast
             Unary(_, operand) =>
                 if at == 0
                     return Some(operand)
+                None
+            Yield(value) =>
+                if at == 0
+                    return Some(value)
                 None
             Update(_, _, operand) =>
                 if at == 0
@@ -396,6 +449,14 @@ impl Ast
             Spread(operand) =>
                 if at == 0
                     return Some(operand)
+                None
+            OptionalChain(chain) =>
+                if at == 0
+                    return Some(chain)
+                None
+            OptionalLink(base) =>
+                if at == 0
+                    return Some(base)
                 None
             Conditional(test, consequent, alternate) =>
                 match at
@@ -511,6 +572,24 @@ impl Ast
             Break(_) => None
             Continue(_) => None
             Elision | Debugger => None
+            Class(_, heritage, members) =>
+                match heritage
+                    Some(base) =>
+                        if at == 0
+                            return Some(base)
+                        self.run_child(members, at - 1)
+                    None => self.run_child(members, at)
+            StaticMember(member) =>
+                if at == 0
+                    return Some(member)
+                None
+            SuperCall(args) => self.run_child(args, at)
+            SuperMember(_) => None
+            Await(operand) =>
+                if at == 0
+                    return Some(operand)
+                None
+            ForwardArguments => None
             NumberLiteral(_) => None
             BigIntLiteral(_) => None
             StringLiteral(_) => None

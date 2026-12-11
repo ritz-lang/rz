@@ -12,7 +12,7 @@ import lib.ast { FunctionKind, Node, NodeId, PropertyKind, UpdateFixity }
 import lib.literal { Quoting, number_value }
 import ast { Parsed, Parser }
 import handles {
-    add_node, cooked_string, empty_child_run, fail_here, fail_parse, function_node, keep_parsed,
+    add_node, cooked_string, empty_child_run, fail_here, fail_parse, parsed_function_node, keep_parsed,
     last_parsed_token, literal_message, name_text, node_of, parsed_at, quoted_body, run_from,
     run_of, template_part, unknown_operator,
 }
@@ -166,6 +166,13 @@ pub fn build_fold_binary(p: *Parser, first: i32, tails: Vec<i32>) -> i32
             None => return fail_here(p, "internal parser error: not an operator")
     acc
 
+# `yield value`, or a bare `yield` (value 0), which yields undefined.
+pub fn build_yield(p: *Parser, value: i32) -> i32
+    if value == 0
+        let nothing: i32 = add_node(p, Node.UndefinedLiteral)
+        return add_node(p, Node.Yield(node_of(p, nothing)))
+    add_node(p, Node.Yield(node_of(p, value)))
+
 pub fn build_unary(p: *Parser, op: JsToken, operand: i32) -> i32
     match unary_op(op.kind)
         Some(operator) => add_node(p, Node.Unary(operator, node_of(p, operand)))
@@ -200,19 +207,39 @@ pub fn build_tail_index(p: *Parser, key: i32) -> i32
 pub fn build_tail_call(p: *Parser, args: i32) -> i32
     keep_parsed(p, Parsed.CallTail(run_of(p, args)))
 
-# `head` followed by its `.name`, `[key]` and `(args)` tails, left to right.
+pub fn build_tail_optional(p: *Parser, tail: i32) -> i32
+    keep_parsed(p, Parsed.OptionalTail(tail))
+
+# `head` followed by its `.name`, `[key]`, `(args)` and `?.` tails, left to
+# right. A run with a `?.` in it is one OptionalChain: a nullish link
+# short-circuits every tail after it.
 pub fn build_fold_tails(p: *Parser, head: i32, tails: Vec<i32>) -> i32
     var acc: i32 = head
+    var optional: bool = false
     for i in 0..tails.len
         let what: Parsed = match parsed_at(p, tails.get(i))
             Some(found) => found
             None => return fail_here(p, "internal parser error: not a member tail")
         match what
-            MemberTail(name) => acc = add_node(p, Node.Member(node_of(p, acc), name))
-            IndexTail(key) => acc = add_node(p, Node.Index(node_of(p, acc), key))
-            CallTail(args) => acc = add_node(p, Node.Call(node_of(p, acc), args))
-            _ => return fail_here(p, "internal parser error: not a member tail")
+            OptionalTail(tail) =>
+                let link: i32 = add_node(p, Node.OptionalLink(node_of(p, acc)))
+                acc = fold_tail(p, link, tail)
+                optional = true
+            _ => acc = fold_tail(p, acc, tails.get(i))
+    if optional
+        return add_node(p, Node.OptionalChain(node_of(p, acc)))
     acc
+
+# `acc` with the `.name`, `[key]` or `(args)` tail `tail` applied.
+fn fold_tail(p: *Parser, acc: i32, tail: i32) -> i32
+    let what: Parsed = match parsed_at(p, tail)
+        Some(found) => found
+        None => return fail_here(p, "internal parser error: not a member tail")
+    match what
+        MemberTail(name) => add_node(p, Node.Member(node_of(p, acc), name))
+        IndexTail(key) => add_node(p, Node.Index(node_of(p, acc), key))
+        CallTail(args) => add_node(p, Node.Call(node_of(p, acc), args))
+        _ => fail_here(p, "internal parser error: not a member tail")
 
 pub fn build_array(p: *Parser, slots: Vec<i32>) -> i32
     add_node(p, Node.ArrayLiteral(run_from(p, @slots)))
@@ -241,7 +268,7 @@ pub fn build_shorthand(p: *Parser, name: JsToken) -> i32
 
 # `key(params) { body }`.
 pub fn build_method(p: *Parser, key: i32, params: i32, body: i32) -> i32
-    let value: i32 = function_node(p, FunctionKind.Expression, None, params, body)
+    let value: i32 = parsed_function_node(p, FunctionKind.Expression, None, params, body)
     build_property(p, key, value)
 
 # `get key() { body }`, or `set key(param) { body }` when `kw` is `set`.
@@ -251,7 +278,7 @@ pub fn build_accessor(p: *Parser, kw: JsToken, key: i32, param: i32, body: i32) 
         var one: Vec<i32> = vec_new<i32>()
         one.push(param)
         params = keep_parsed(p, Parsed.Run(run_from(p, @one)))
-    let value: i32 = function_node(p, FunctionKind.Expression, None, params, body)
+    let value: i32 = parsed_function_node(p, FunctionKind.Expression, None, params, body)
     var kind: PropertyKind = PropertyKind.Get
     if kw.text.eq("set")
         kind = PropertyKind.Set
