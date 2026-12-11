@@ -52,6 +52,9 @@ RAW_OK = (LIBRARY, "projects/harland/kernel/", "projects/ritz/ritz0/", "projects
 SKIPPED = ("/archive/", "/build/")
 # Names no one should be told to take from the library.
 IGNORED_NAMES = {"main"}
+# `ritz_platform_*` outside ritzlib are link-time overrides of ritzlib's hosted
+# definitions (a kernel's page_map, random_key, fatal): not copies, so not name-family.
+PLATFORM_HOOK = "ritz_platform_"
 
 FN_RE = re.compile(r"^(pub[ \t]+)?fn[ \t]+([A-Za-z_]\w*)[ \t]*(?:<[^>]*>)?[ \t]*\(([^)]*)\)")
 SYSCALL_RE = re.compile(r"(?<![\w.])syscall[0-6]\(")
@@ -182,7 +185,7 @@ def findings(files: dict) -> dict:
         for f in l:
             if f.name in IGNORED_NAMES or f.name.startswith("test_"):
                 continue
-            if f.sig in names.get(f.name, ()):
+            if f.sig in names.get(f.name, ()) and not f.name.startswith(PLATFORM_HOOK):
                 found.append((f.line, "name-family", f.name))
             if f.size >= MIN_BODY and f.digest in lib_bodies:
                 found.append((f.line, "body-match", f.name))

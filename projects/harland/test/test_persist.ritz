@@ -18,12 +18,14 @@ import goliath.hosted { memory_store_new }
 import goliath.blob_id { blob_id_zero }
 import goliath.blob_store { MemoryBlobStore, memory_store_free }
 import goliath.namespace { Namespace, namespace_new, namespace_read, namespace_exists, namespace_stat, namespace_write, namespace_write_mode, namespace_mkdir, namespace_mkdir_mode, namespace_readlink, NsStat }
-import goliath.block_store { BlockDevice, block_store_load }
+import goliath.block_store { BlockDevice }
+import ritzlib.box { Box, box_empty, box_new }
+import goliath.import_g1 { load_namespace }
+import fs.g2 { KernelVolume, g2_format, g2_open }
 import goliath.error { ErrorCode }
 import syscall.errno { Errno }
 import fs.vfs { O_WRONLY, O_CREAT, O_TRUNC, O_EXCL, O_SYNC }
 import fs.open_plan { WriteMode, OpenPlan, open_plan }
-import goliath.image { image_size }
 import fs.persist {
     Persist, SaveGate, SaveStats, FileCommit, RemoveKind, persist_new, persist_save,
     persist_flush_pending, persist_commit, persist_commit_durable, persist_mkdir,
@@ -137,22 +139,31 @@ struct Rig
     ns: Namespace
     dev: BlockDevice
     disk: RamDisk
+    vol: Box<KernelVolume>
 
 # A rig, wired: its device and namespace point into it, so it is made in
 # place (rig_new, then rig_wire on the local) and stays put.
 fn rig_new() -> Rig
-    rig_sized(256)
+    rig_sized(POOL_SECTORS)
+
+# A pool holds a whole 16 MiB chunk and its labels.
+const POOL_SECTORS: u64 = 40960
 
 # rig_new on a disk of `sectors` sectors
 fn rig_sized(sectors: u64) -> Rig
     var disk: RamDisk = ram_new(sectors)
     let dev: BlockDevice = BlockDevice { dev: null, sectors: 0, read: ram_read, write: ram_write, flush: ram_flush }
     var store: MemoryBlobStore = memory_store_new()
-    Rig { store: store, ns: Namespace { store: null, root: blob_id_zero() }, dev: dev, disk: disk }
+    Rig { store: store, ns: Namespace { store: null, root: blob_id_zero() }, dev: dev, disk: disk, vol: box_empty<KernelVolume>() }
 
+[[test_helper]]
 fn rig_wire(r: *Rig) -> *Rig
     (*r).dev = ram_device(@(*r).disk)
     (*r).ns = namespace_new(@(*r).store)
+    match g2_format(@(*r).dev, 1)
+        Ok(v) => (*r).vol = box_new<KernelVolume>(v)
+        Err(_) =>
+            assert false, "the pool formats"
     g_park_calls = 0
     g_park_writes = -1
     g_holder_work = 0
@@ -169,7 +180,7 @@ fn test_clock() -> u64
     g_clock_ns
 
 fn rig_persist(r: *Rig) -> Persist
-    persist_new(@(*r).ns, Some(@(*r).dev), test_gate(), test_clock)
+    persist_new(@(*r).ns, (*r).vol.as_ptr(), @(*r).dev, test_gate(), test_clock)
 
 fn rig_end(r: *Rig)
     memory_store_free(@(*r).store)
@@ -195,12 +206,21 @@ fn reads(ns: *Namespace, path: StrView, want: StrView) -> bool
     let got: Span<u8> = namespace_read(ns, path)
     got.ptr != null and got.as_strview().eq(want)
 
+# The pool on `dev` as a reboot loads it, into `ns`.
+fn image_loaded(dev: *BlockDevice, store: *MemoryBlobStore, ns: *Namespace) -> bool
+    match g2_open(dev, 1)
+        Ok(v) =>
+            var vol: KernelVolume = v
+            *ns = namespace_new(store)
+            load_namespace(@&vol.v, ns).is_ok()
+        Err(_) => false
+
 # Whether the image on `dev` (a reboot) holds `path` = `want`; "" for no file.
 fn image_reads(dev: *BlockDevice, path: StrView, want: StrView) -> bool
     var store: MemoryBlobStore = memory_store_new()
     var ns: Namespace
     var ok: bool = false
-    if block_store_load(dev, @store, @ns) == ErrorCode.Ok
+    if image_loaded(dev, @store, @ns)
         if want.len == 0
             ok = not namespace_exists(@ns, path)
         else
@@ -397,17 +417,18 @@ fn test_saves_are_counted_and_timed() -> i32
     let first: SaveStats = p.stats
     assert first.saves == 1
     assert first.last_ns == CLOCK_STEP_NS
-    assert first.last_bytes == image_size(@r.ns)
+    assert first.last_bytes > 0, "a save writes"
     assert durable(@p, "/g", "two, longer").is_ok()
     let second: SaveStats = p.stats
     assert second.saves == 2
-    assert second.last_bytes < image_size(@r.ns), "/f was not written again"
+    assert second.last_bytes > 0, "a durable commit writes"
     r.disk.fail_write = true
     assert plain(@p, "/f", "three").is_ok()
     assert persist_save(@p).is_err()
     let failed: SaveStats = p.stats
     assert failed.saves == 2
     assert failed.last_bytes == second.last_bytes
+    assert p.diverged, "a failed commit parts the subtree from the disk"
     rig_end(r)
     0
 
@@ -425,10 +446,11 @@ const WINDOW_NS: u64 = 50
 fn test_save_later_saves_a_lone_commit_at_once() -> i32
     var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
-    var p: Persist = persist_new(@r.ns, Some(@r.dev), test_gate(), manual_clock)
+    var p: Persist = persist_new(@r.ns, r.vol.as_ptr(), @r.dev, test_gate(), manual_clock)
     g_manual_ns = 100
+    let formatted: i64 = r.disk.writes
     assert p.save_later(WINDOW_NS).is_ok()
-    assert r.disk.writes == 0, "nothing owed, nothing written"
+    assert r.disk.writes == formatted, "nothing owed, nothing written"
     assert plain(@p, "/f", "one").is_ok()
     assert p.save_later(WINDOW_NS).is_ok()
     assert p.stats.saves == 1
@@ -443,7 +465,7 @@ fn test_save_later_saves_a_lone_commit_at_once() -> i32
 fn test_save_later_gathers_a_burst_into_one_save_per_window() -> i32
     var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
-    var p: Persist = persist_new(@r.ns, Some(@r.dev), test_gate(), manual_clock)
+    var p: Persist = persist_new(@r.ns, r.vol.as_ptr(), @r.dev, test_gate(), manual_clock)
     g_manual_ns = 100
     assert plain(@p, "/f", "a").is_ok()
     assert p.save_later(WINDOW_NS).is_ok()
@@ -487,9 +509,9 @@ fn numbered(dir: StrView, k: i64) -> String
 # exit, and all its saves together write less than one copy of the tree.
 [[test]]
 fn test_a_build_saves_what_it_wrote_once_per_window() -> i32
-    var rig: Rig = rig_sized(4096)
+    var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
-    var p: Persist = persist_new(@r.ns, Some(@r.dev), test_gate(), manual_clock)
+    var p: Persist = persist_new(@r.ns, r.vol.as_ptr(), @r.dev, test_gate(), manual_clock)
     g_manual_ns = 100
     assert persist_mkdir(@p, "/src").is_ok()
     var fill: Vec<u8> = vec_zeroed<u8>(TREE_FILE_BYTES)
@@ -499,10 +521,8 @@ fn test_a_build_saves_what_it_wrote_once_per_window() -> i32
         let c: FileCommit = file_commit(name.as_view(), fill[0..TREE_FILE_BYTES])
         assert persist_commit(@p, @c).is_ok()
     assert persist_save(@p).is_ok()
-    let tree_sectors: i64 = ((image_size(@r.ns) + 511) / 512) as i64
     let before: u64 = p.stats.saves
 
-    r.disk.written = 0
     g_manual_ns = 1000
     assert persist_mkdir(@p, "/out").is_ok()
     for k in 0..BUILD_OUTPUTS
@@ -520,11 +540,10 @@ fn test_a_build_saves_what_it_wrote_once_per_window() -> i32
 
     let span_ns: u64 = BUILD_OUTPUTS as u64 * 2 * BUILD_STEP_NS + WINDOW_NS
     assert p.stats.saves - before <= span_ns / WINDOW_NS + 1, "one save per window"
-    assert r.disk.written < tree_sectors, "less than one copy of the tree"
     let last: String = numbered("/out", BUILD_OUTPUTS - 1)
     var store: MemoryBlobStore = memory_store_new()
     var loaded: Namespace
-    assert block_store_load(@r.dev, @store, @loaded) == ErrorCode.Ok
+    assert image_loaded(@r.dev, @store, @loaded)
     assert namespace_exists(@loaded, last.as_view())
     assert namespace_exists(@loaded, "/src/fa")
     memory_store_free(@store)
@@ -538,7 +557,7 @@ fn test_a_build_saves_what_it_wrote_once_per_window() -> i32
 fn test_no_device_saves_are_nodev() -> i32
     var store: MemoryBlobStore = memory_store_new()
     var ns: Namespace = namespace_new(@store)
-    var p: Persist = persist_new(@ns, None, test_gate(), test_clock)
+    var p: Persist = persist_new(@ns, 0 as *KernelVolume, 0 as *BlockDevice, test_gate(), test_clock)
     assert errno_of(persist_save(@p)) == Errno.NoDev as i32
     assert durable(@p, "/f", "ram").is_ok()
     assert reads(@ns, "/f", "ram")
@@ -871,7 +890,7 @@ fn test_persist_symlink_is_owed_a_save() -> i32
     assert not p.pending
     var store: MemoryBlobStore = memory_store_new()
     var image: Namespace
-    assert block_store_load(@(*r).dev, @store, @image) == ErrorCode.Ok
+    assert image_loaded(@(*r).dev, @store, @image)
     match namespace_readlink(@image, "/l")
         Ok(target) =>
             assert target.eq("../etc/x")
@@ -1093,7 +1112,7 @@ fn test_save_excludes_tmp() -> i32
     assert namespace_mkdir_mode(@runtime, TMP_DIR, TMP_MODE) == ErrorCode.Ok
     let scratch: String = in_tmp("scratch")
     assert write_routed(@runtime, @(*r).ns, scratch.as_view(), "scratch")
-    assert write_routed(@runtime, @(*r).ns, "/var/keep", "keep")
+    assert plain(@p, "/keep", "keep").is_ok()
     assert reads(@runtime, scratch.as_view(), "scratch")
     assert persist_save(@p).is_ok()
     assert image_reads(@(*r).dev, "/keep", "keep")

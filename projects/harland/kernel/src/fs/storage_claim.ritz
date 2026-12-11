@@ -1,11 +1,13 @@
 # Harland - which storage device kfs may write (AGAST #4883)
 #
-# kfs saves its goliath image to block device 1 and, on a device without
-# one, formats it with the first save. On real hardware block device 1 can be
+# kfs keeps /var in a Goliath 2 pool on block device 1 and, on a device
+# without one, formats it. A device holding a Goliath 1 image is converted:
+# its tree is loaded, the disk is formatted as a pool and the tree imported
+# (goliath.import_g1), once. On real hardware block device 1 can be
 # a disk with someone's data on it (the X99's second SATA disk in AHCI mode,
 # an Acer's or a ThinkPad's NVMe disk), so kfs claims the device only if it
-# already holds a goliath image, or is blank: its first STORAGE_CLAIM_SECTORS
-# sectors, where goliath puts its slot headers, are all zero. Any other disk
+# already holds a pool or a Goliath 1 image, or is blank: its first STORAGE_CLAIM_SECTORS
+# sectors, where Goliath 1 puts its slot headers, are all zero. Any other disk
 # is foreign and left alone unless the storage-format boot option
 # (\harland\storage-format, or the GRUB cmdline word) says to format it.
 # docs/AHCI.md, "Storage safety on real hardware".
@@ -13,25 +15,37 @@
 # Pure: reads only the BlockDevice it is handed, so
 # test/test_storage_claim.ritz runs it on the host.
 
+import ritzlib.option { Option }
 import goliath.blob_store { MemoryBlobStore }
 import goliath.namespace { Namespace }
 import goliath.block_store { BlockDevice, block_store_load, BLOCK_SECTOR_SIZE }
 import goliath.error { ErrorCode }
+import goliath.import_g1 { import_namespace, load_namespace }
+import fs.g2 { KernelVolume, G2Error, g2_open, g2_format }
 
 # The sectors that must be zero for a disk without an image to count as
 # blank: the slot-header area.
 pub const STORAGE_CLAIM_SECTORS: u64 = 64
 
 pub enum StorageClaim
-    Image         # holds a goliath image, loaded into the namespace
-    Blank         # no image, slot-header area all zero: the first save formats it
+    Pool          # holds a Goliath 2 pool, loaded into the namespace
+    Converted     # held a Goliath 1 image, now a pool holding the same tree
+    Blank         # no image, slot-header area all zero: formatted as a pool
     Format        # foreign, and storage-format asked to format it anyway
     Foreign       # holds data that is not a goliath image: not used
     Unreadable    # the image is damaged or the disk can't be read: not used
 
 # Whether kfs may save to a device with this verdict.
 pub fn storage_claimed(c: StorageClaim) -> bool
-    c == StorageClaim.Image or c == StorageClaim.Blank or c == StorageClaim.Format
+    c == StorageClaim.Pool or c == StorageClaim.Converted or c == StorageClaim.Blank or c == StorageClaim.Format
+
+# The verdict, and the volume of a claimed device.
+pub struct Claimed
+    verdict: StorageClaim
+    volume: Option<KernelVolume>
+
+fn refused(verdict: StorageClaim) -> Claimed
+    Claimed { verdict: verdict, volume: None }
 
 # What the device's first STORAGE_CLAIM_SECTORS sectors (or all of it, if
 # smaller) hold.
@@ -58,21 +72,60 @@ fn header_area(dev: *BlockDevice) -> HeaderArea
         lba = lba + 1
     HeaderArea.Zero
 
-# Decide whether kfs claims `dev`, loading its image into `store` / `ns_out`
+# A new pool on `dev` under `verdict`, or the refusal when the disk is too
+# small or will not format.
+fn formatted(dev: *BlockDevice, verdict: StorageClaim, now: i64) -> Claimed
+    match g2_format(dev, now)
+        Ok(vol) => Claimed { verdict: verdict, volume: Some(vol) }
+        Err(_) => refused(StorageClaim.Unreadable)
+
+# The Goliath 1 image `dev` holds, loaded into `ns_out`, then converted: the
+# disk is formatted as a pool and the tree imported. The tree stays in
+# `ns_out` for the kernel to serve.
+fn convert(dev: *BlockDevice, ns_out: *Namespace, now: i64) -> Claimed
+    let fresh: Claimed = formatted(dev, StorageClaim.Converted, now)
+    if fresh.verdict != StorageClaim.Converted
+        return refused(fresh.verdict)
+    var vol: KernelVolume = match fresh.volume
+        Some(v) => v
+        None => return refused(StorageClaim.Unreadable)
+    match import_namespace(ns_out, @&vol.v)
+        Ok(_) => Claimed { verdict: StorageClaim.Converted, volume: Some(vol) }
+        Err(_) => refused(StorageClaim.Unreadable)
+
+# Decide whether kfs claims `dev`, loading its tree into `store` / `ns_out`
 # when it holds one. `format` is the storage-format boot option: it claims a
 # foreign disk, never a damaged image or a disk that can't be read. On any
-# verdict but Image, `store` may hold part of a failed load.
-pub fn storage_claim(dev: *BlockDevice, store: *MemoryBlobStore, ns_out: *Namespace, format: bool) -> StorageClaim
+# verdict but Pool and Converted, `store` may hold part of a failed load.
+pub fn storage_claim(
+    dev: *BlockDevice,
+    store: *MemoryBlobStore,
+    ns_out: *Namespace,
+    format: bool,
+    now: i64,
+) -> Claimed
+    match g2_open(dev, now)
+        Ok(vol) =>
+            var opened: KernelVolume = vol
+            match load_namespace(@&opened.v, ns_out)
+                Ok(_) => return Claimed { verdict: StorageClaim.Pool, volume: Some(opened) }
+                Err(_) => return refused(StorageClaim.Unreadable)
+        Err(why) =>
+            match why
+                G2Error.NoPool => pass
+                G2Error.Io => pass
+                G2Error.TooSmall => pass
+                G2Error.Damaged => return refused(StorageClaim.Unreadable)
     let rc: ErrorCode = block_store_load(dev, store, ns_out)
     if rc == ErrorCode.Ok
-        return StorageClaim.Image
+        return convert(dev, ns_out, now)
     if rc != ErrorCode.NotFound
-        return StorageClaim.Unreadable
+        return refused(StorageClaim.Unreadable)
     let area: HeaderArea = header_area(dev)
     if area == HeaderArea.ReadFailed
-        return StorageClaim.Unreadable
+        return refused(StorageClaim.Unreadable)
     if area == HeaderArea.Zero
-        return StorageClaim.Blank
+        return formatted(dev, StorageClaim.Blank, now)
     if format
-        return StorageClaim.Format
-    StorageClaim.Foreign
+        return formatted(dev, StorageClaim.Format, now)
+    refused(StorageClaim.Foreign)

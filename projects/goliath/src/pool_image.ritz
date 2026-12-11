@@ -8,17 +8,35 @@ import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
-import ritzlib.string { String, string_with_cap }
+import ritzlib.string { String, string_with_cap, string_from }
 import ritzlib.strview { StrView }
 import goliath.image_device { ImageDevice, Access }
 import goliath.pool { PoolError, FormatOptions, pool_format }
 import goliath.pool_check { Finding, pool_check }
 import goliath.pool_dump { DumpPart, pool_dump }
+import goliath.pool_mount { PoolDevices, PoolSpace, MountError, pool_open }
+import goliath.txg { Groups, Space, RootSink, RecordStore }
+import goliath.tree { NodeStore }
+import goliath.g1_disk { G1Disk, g1_device }
+import goliath.block_store { block_store_load, block_store_save }
+import ritzlib.fd { Fd, fd_open, O_RDWR, O_CREAT, O_TRUNC, O_CLOEXEC }
+import goliath.blob_store { MemoryBlobStore }
+import goliath.error { ErrorCode }
+import goliath.hosted { memory_store_new }
+import goliath.namespace { Namespace, namespace_new }
+import goliath.import_g1 { ImportError, Imported, import_namespace, load_namespace }
+import goliath.volume { Volume, VolumeError, VolumeEntry }
+import goliath.inode { InodeKind }
 
 # Why a pool tool did not run on its images.
 pub enum ImageError
     File(Errno)                 # the host refused an image file
     Pool(PoolError)             # the pool on the images could not be used
+    Mount(MountError)           # the pool did not open
+    NotGoliath1                 # the source holds no Goliath 1 image
+    Source(ErrorCode)           # the Goliath 1 image does not load
+    Volume(VolumeError)         # the pool's directory tree did not open
+    Import(ImportError)         # the import stopped
 
 impl ImageError
     # One line naming why the tool stopped.
@@ -28,6 +46,16 @@ impl ImageError
             ImageError.File(why) =>
                 format_into(@&out, "the image file could not be used (errno {why.code()})")
             ImageError.Pool(why) => format_into(@&out, "{why.message().as_view()}")
+            ImageError.Mount(why) => format_into(@&out, "{why.message().as_view()}")
+            ImageError.NotGoliath1 => format_into(@&out, "the source is not a Goliath 1 image")
+            ImageError.Source(_) => format_into(@&out, "the Goliath 1 image is damaged")
+            ImageError.Volume(_) => format_into(@&out, "the pool's directory tree does not open")
+            ImageError.Import(why) =>
+                match why
+                    ImportError.NotEmpty => format_into(@&out, "the pool already holds files")
+                    ImportError.Volume(_) => format_into(@&out, "the pool refused an entry")
+                    ImportError.Unknown(_) => format_into(@&out, "the image holds an entry of an unknown kind")
+                    ImportError.Namespace(_) => format_into(@&out, "the namespace refused an entry")
         out
 
 fn pool_step<T>(r: Result<T, PoolError>) -> Result<T, ImageError>
@@ -64,3 +92,116 @@ pub fn image_check(paths: [StrView]) -> Result<Vec<Finding>, ImageError>
 pub fn image_dump(paths: [StrView], part: DumpPart) -> Result<String, ImageError>
     let devs: Vec<ImageDevice> = open_all(paths)?
     pool_step(pool_dump<ImageDevice>(span_from_vec<ImageDevice>(@devs), part))
+
+# Import the Goliath 1 image file at `source` into the empty, formatted pool
+# whose devices are the images at `paths`. `now` stamps the pool's root.
+pub fn image_import(source: StrView, paths: [StrView], now: i64) -> Result<Imported, ImageError>
+    var disk: G1Disk = match G1Disk.open(source)
+        Ok(d) => d
+        Err(why) => return Err(ImageError.File(why))
+    var dev = g1_device(@disk)
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    match block_store_load(@dev, @store, @ns)
+        ErrorCode.Ok => pass
+        ErrorCode.NotFound => return Err(ImageError.NotGoliath1)
+        other => return Err(ImageError.Source(other))
+    var devs: Vec<ImageDevice> = vec_new<ImageDevice>()
+    for path in paths
+        match ImageDevice.open(path, Access.ReadWrite)
+            Ok(d) => devs.push(d)
+            Err(why) => return Err(ImageError.File(why))
+    let groups: Groups<PoolDevices<ImageDevice>, PoolSpace> = match pool_open<ImageDevice>(devs)
+        Ok(g) => g
+        Err(why) => return Err(ImageError.Mount(why))
+    var volume: Volume<PoolDevices<ImageDevice>, PoolSpace> = match Volume.open(groups, now)
+        Ok(v) => v
+        Err(why) => return Err(ImageError.Volume(why))
+    match import_namespace(@ns, @&volume)
+        Ok(done) => Ok(done)
+        Err(why) => Err(ImageError.Import(why))
+
+fn list_below<D: NodeStore + RootSink + RecordStore, A: Space>(
+    v: @&Volume<D, A>,
+    dir: StrView,
+    out: @&Vec<String>,
+) -> Result<(), ImageError>
+    let found: Vec<VolumeEntry> = match v.entries(dir)
+        Ok(e) => e
+        Err(why) => return Err(ImageError.Volume(why))
+    for i in 0..found.len()
+        var path: String = string_from(dir)
+        if dir.len() > 1
+            path.push('/')
+        path.push_bytes(span_from_vec<u8>(@found[i].name))
+        let below: bool = found[i].stat.kind == InodeKind.Directory
+        if below
+            path.push('/')
+        out.push(path.clone())
+        if below
+            path.pop()
+            list_below(v, path.as_view(), out)?
+    Ok(())
+
+# Every path of the directory tree of the pool at `paths`, depth first, a
+# directory's ending in a slash. The images are opened read-only.
+pub fn image_list(paths: [StrView]) -> Result<Vec<String>, ImageError>
+    var devs: Vec<ImageDevice> = vec_new<ImageDevice>()
+    for path in paths
+        match ImageDevice.open(path, Access.ReadOnly)
+            Ok(d) => devs.push(d)
+            Err(why) => return Err(ImageError.File(why))
+    let groups: Groups<PoolDevices<ImageDevice>, PoolSpace> = match pool_open<ImageDevice>(devs)
+        Ok(g) => g
+        Err(why) => return Err(ImageError.Mount(why))
+    var volume: Volume<PoolDevices<ImageDevice>, PoolSpace> = match Volume.open(groups, 0)
+        Ok(v) => v
+        Err(why) => return Err(ImageError.Volume(why))
+    var out: Vec<String> = vec_new<String>()
+    list_below(@&volume, "/", @&out)?
+    Ok(out)
+
+fn open_volume(paths: [StrView]) -> Result<Volume<PoolDevices<ImageDevice>, PoolSpace>, ImageError>
+    var devs: Vec<ImageDevice> = vec_new<ImageDevice>()
+    for path in paths
+        match ImageDevice.open(path, Access.ReadOnly)
+            Ok(d) => devs.push(d)
+            Err(why) => return Err(ImageError.File(why))
+    let groups: Groups<PoolDevices<ImageDevice>, PoolSpace> = match pool_open<ImageDevice>(devs)
+        Ok(g) => g
+        Err(why) => return Err(ImageError.Mount(why))
+    match Volume.open(groups, 0)
+        Ok(v) => Ok(v)
+        Err(why) => Err(ImageError.Volume(why))
+
+# The bytes of the file at `path` in the pool at `paths`, opened read-only.
+pub fn image_cat(paths: [StrView], path: StrView) -> Result<Vec<u8>, ImageError>
+    var volume: Volume<PoolDevices<ImageDevice>, PoolSpace> = open_volume(paths)?
+    match volume.read(path)
+        Ok(data) => Ok(data)
+        Err(why) => Err(ImageError.Volume(why))
+
+# The pool at `paths` as a Goliath 1 image file of `bytes` bytes at `target`:
+# the way back to a kernel that has no Goliath 2. Modification times of
+# directories are not carried (Goliath 1 keeps none).
+pub fn image_export_g1(paths: [StrView], target: StrView, bytes: i64) -> Result<Imported, ImageError>
+    var volume: Volume<PoolDevices<ImageDevice>, PoolSpace> = open_volume(paths)?
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    let done: Imported = match load_namespace(@&volume, @ns)
+        Ok(d) => d
+        Err(why) => return Err(ImageError.Import(why))
+    var disk: G1Disk = G1Disk.blank(bytes / 512)
+    var dev = g1_device(@disk)
+    match block_store_save(@dev, @ns)
+        Ok(_) => pass
+        Err(code) => return Err(ImageError.Source(code))
+    var fd: Fd = match fd_open(target, O_RDWR + O_CREAT + O_TRUNC + O_CLOEXEC, 420)
+        Ok(f) => f
+        Err(why) => return Err(ImageError.File(why))
+    match fd.write_all(disk.bytes())
+        Ok(_) => pass
+        Err(why) => return Err(ImageError.File(why))
+    match fd.close()
+        Ok(_) => Ok(done)
+        Err(why) => Err(ImageError.File(why))

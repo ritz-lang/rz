@@ -1,0 +1,178 @@
+# import_g1: a Goliath 1 namespace written into a Goliath 2 volume, and a
+# Goliath 2 volume read into a Goliath 1 namespace
+#
+# The walk keeps every name, size, permission mode, modification time and
+# byte of content, and the kind of each entry: file, directory or symbolic
+# link. A Goliath 1 entry is a name for a blob of content, so two names of
+# one blob become two files, and a file's identity is its path. The root has
+# no entry in Goliath 1 and keeps the mode the volume gave it.
+#
+# The volume must be empty, and the import is one commit at the end, with
+# earlier commits only when the open group has filled: until the last
+# commit the new pool holds a prefix of the tree, never a corrupt one.
+
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_with_cap }
+import ritzlib.strview { StrView }
+import goliath.blob_store { memory_store_get_span }
+import goliath.dir_entry { NsEntry, ENTRY_FILE, ENTRY_DIRECTORY, ENTRY_SYMLINK, dir_entry_name }
+import goliath.namespace {
+    Namespace, namespace_root, namespace_dir_entry, namespace_store, namespace_write_mode,
+    namespace_mkdir_mode, namespace_symlink
+}
+import goliath.error { ErrorCode }
+import goliath.inode { InodeKind }
+import ritzlib.span { span_from_vec }
+import goliath.blob_id { BlobId }
+import goliath.txg { Committed, Space, RootSink, RecordStore }
+import goliath.tree { NodeStore }
+import goliath.volume { Volume, VolumeError, VolumeEntry, VolumeStat }
+import ritzlib.gvec { Vec }
+
+# Why an import stopped.
+pub enum ImportError
+    NotEmpty                # the volume already holds entries
+    Volume(VolumeError)     # the volume refused an entry or the commit
+    Unknown(u8)             # an entry of a kind Goliath 1 does not define
+    Namespace(ErrorCode)    # the namespace refused an entry
+
+# What an import wrote.
+pub struct Imported
+    files: i64
+    dirs: i64
+    links: i64
+    bytes: u64
+
+fn volume_step<T>(r: Result<T, VolumeError>) -> Result<T, ImportError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(ImportError.Volume(why))
+
+fn walk<D: NodeStore + RootSink + RecordStore, A: Space>(
+    ns: *Namespace,
+    v: @&Volume<D, A>,
+    path: @&String,
+    dir: BlobId,
+    out: @&Imported,
+) -> Result<(), ImportError>
+    var index: i32 = 0
+    loop
+        var entry: NsEntry = match namespace_dir_entry(ns, @dir, index)
+            Some(e) => e
+            None => break
+        index += 1
+        let base: i64 = path.len()
+        path.push('/')
+        path.push_str(dir_entry_name(@entry))
+        let modified: i64 = entry.metadata.modified as i64
+        let content: Span<u8> = memory_store_get_span(namespace_store(ns), @entry.blob_id)
+        match entry.kind
+            ENTRY_DIRECTORY =>
+                volume_step<()>(v.make_dir(path.as_view(), entry.metadata.mode, modified))?
+                out.dirs += 1
+                walk(ns, v, path, entry.blob_id, out)?
+                volume_step<()>(v.set_mtime(path.as_view(), modified))?
+            ENTRY_FILE =>
+                volume_step<()>(v.write(path.as_view(), content, Some(entry.metadata.mode), true, modified))?
+                out.files += 1
+                out.bytes += content.len as u64
+            ENTRY_SYMLINK =>
+                volume_step<()>(v.make_symlink(path.as_view(), content.as_strview(), modified))?
+                out.links += 1
+            other => return Err(ImportError.Unknown(other))
+        path.remove_range(base, path.len())
+        if v.groups().close_due(0)
+            volume_step<Committed>(v.commit())?
+    Ok(())
+
+# Write the namespace `ns` into the empty volume `v` and commit it.
+pub fn import_namespace<D: NodeStore + RootSink + RecordStore, A: Space>(
+    ns: *Namespace,
+    v: @&Volume<D, A>,
+) -> Result<Imported, ImportError>
+    if volume_step<Vec<VolumeEntry>>(v.entries("/"))?.len() > 0
+        return Err(ImportError.NotEmpty)
+    var done: Imported = Imported { files: 0, dirs: 0, links: 0, bytes: 0 }
+    var path: String = string_with_cap(256)
+    walk(ns, v, @&path, namespace_root(ns), @&done)?
+    volume_step<Committed>(v.commit())?
+    Ok(done)
+
+fn namespace_step(code: ErrorCode) -> Result<(), ImportError>
+    if code == ErrorCode.Ok
+        return Ok(())
+    Err(ImportError.Namespace(code))
+
+fn load_below<D: NodeStore + RootSink + RecordStore, A: Space>(
+    v: @&Volume<D, A>,
+    ns: *Namespace,
+    path: @&String,
+    out: @&Imported,
+) -> Result<(), ImportError>
+    let found: Vec<VolumeEntry> = volume_step<Vec<VolumeEntry>>(v.entries(if path.len() == 0 then "/" else path.as_view()))?
+    for i in 0..found.len()
+        let base: i64 = path.len()
+        path.push('/')
+        path.push_bytes(span_from_vec<u8>(@found[i].name))
+        let st: VolumeStat = found[i].stat
+        let modified: u64 = st.mtime_ns as u64
+        match st.kind
+            InodeKind.Directory =>
+                namespace_step(namespace_mkdir_mode(ns, path.as_view(), st.mode))?
+                out.dirs += 1
+                load_below(v, ns, path, out)?
+            InodeKind.File =>
+                let data: Vec<u8> = volume_step<Vec<u8>>(v.read(path.as_view()))?
+                let bytes: Span<u8> = span_from_vec<u8>(@data)
+                namespace_step(namespace_write_mode(ns, path.as_view(), @bytes, st.mode, modified))?
+                out.files += 1
+                out.bytes += st.size
+            InodeKind.Symlink =>
+                let target: Vec<u8> = volume_step<Vec<u8>>(v.read_link(path.as_view()))?
+                let text: StrView = span_from_vec<u8>(@target).as_strview()
+                namespace_step(namespace_symlink(ns, path.as_view(), text, modified))?
+                out.links += 1
+        path.remove_range(base, path.len())
+    Ok(())
+
+# Read the volume `v` into the empty namespace `ns`: every name, size, mode,
+# modification time and byte. Goliath 1 keeps no time for a directory, so
+# a directory's is not carried across.
+pub fn load_namespace<D: NodeStore + RootSink + RecordStore, A: Space>(
+    v: @&Volume<D, A>,
+    ns: *Namespace,
+) -> Result<Imported, ImportError>
+    var done: Imported = Imported { files: 0, dirs: 0, links: 0, bytes: 0 }
+    var path: String = string_with_cap(256)
+    load_below(v, ns, @&path, @&done)?
+    Ok(done)
+
+fn clear_below<D: NodeStore + RootSink + RecordStore, A: Space>(
+    v: @&Volume<D, A>,
+    path: @&String,
+) -> Result<(), ImportError>
+    let found: Vec<VolumeEntry> = volume_step<Vec<VolumeEntry>>(v.entries(if path.len() == 0 then "/" else path.as_view()))?
+    for i in 0..found.len()
+        let base: i64 = path.len()
+        path.push('/')
+        path.push_bytes(span_from_vec<u8>(@found[i].name))
+        match found[i].stat.kind
+            InodeKind.Directory =>
+                clear_below(v, path)?
+                volume_step<()>(v.remove_dir(path.as_view(), 0))?
+            InodeKind.File | InodeKind.Symlink =>
+                volume_step<()>(v.remove(path.as_view(), 0))?
+        path.remove_range(base, path.len())
+    Ok(())
+
+# Make the volume `v` hold exactly the namespace `ns`: everything it holds
+# is removed, then `ns` is imported, and the result committed. Until that
+# commit the pool's newest state is what it was.
+pub fn replace_from_namespace<D: NodeStore + RootSink + RecordStore, A: Space>(
+    ns: *Namespace,
+    v: @&Volume<D, A>,
+) -> Result<Imported, ImportError>
+    var path: String = string_with_cap(256)
+    clear_below(v, @&path)?
+    import_namespace(ns, v)
