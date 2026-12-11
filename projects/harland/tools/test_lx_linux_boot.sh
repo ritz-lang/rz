@@ -10,6 +10,9 @@
 #   linux sh -c 'echo ... > /etc/apk/repositories'
 #   linux apk add --no-progress tree   fetched from tools/alpine_mirror.py
 #   linux tree /etc/apk            the package runs
+#   rzsh, with ~/.rzshrc putting Alpine's bins on PATH: a native echo
+#     piped into Linux `wc -w > wc.out`, `sh -c 'exit 7'` and a Ctrl-C'd
+#     `sleep 30` in `$?`, and `wc` with /bin/lx moved away is named
 #
 # Boot 2 (`-- stage=persisted`) boots the same /home disk and runs
 # `linux tree /etc/apk` again: the root is not made again and the mirror
@@ -90,14 +93,15 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 
-( cd "$ROOT_DIR" && ./rz build lx --compiler "$OS_COMPILER" ) || { echo "FAIL: lx did not build"; exit 1; }
+( cd "$ROOT_DIR" && ./rz build lx --compiler "$OS_COMPILER" && ./rz build rzsh --compiler "$OS_COMPILER" ) || { echo "FAIL: lx or rzsh did not build"; exit 1; }
 
 LX_ELF="$ROOT_DIR/projects/lx/build/debug/lx.elf"
 LXK_ELF="$ROOT_DIR/projects/lx/build/debug/lxk.elf"
 LINUX_ELF="$ROOT_DIR/projects/lx/build/debug/linux.elf"
 INIT_ELF="$ROOT_DIR/projects/lx/build/debug/linuxinit.elf"
 NETD_ELF="$INITRAMFS_BIN/netd.elf"
-for f in "$KERNEL_ELF" "$LOADER_EFI" "$LX_ELF" "$LXK_ELF" "$LINUX_ELF" "$INIT_ELF" "$NETD_ELF"; do
+RZSH_ELF="$ROOT_DIR/projects/rzsh/build/debug/rzsh.elf"
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$LX_ELF" "$LXK_ELF" "$LINUX_ELF" "$INIT_ELF" "$NETD_ELF" "$RZSH_ELF"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -139,6 +143,7 @@ cp "$INIT_ELF" "$BINDIR/linuxinit.elf"
 cp "$LX_ELF" "$BINDIR/lx.elf"
 cp "$LINUX_ELF" "$BINDIR/linux.elf"
 cp "$NETD_ELF" "$BINDIR/netd.elf"
+cp "$RZSH_ELF" "$BINDIR/rzsh.elf"
 ESP="$WORK/esp"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$BINDIR" --init linuxinit \
@@ -282,6 +287,14 @@ if stage == "install":
         b"linuxinit: apk ok",
         b" directories, ",
         b"linuxinit: pkg ran",
+        b"linuxinit: rzsh wc ok",
+        b"status-7",
+        b"linuxinit: rzsh exit code ok",
+        b"status-130",
+        b"linuxinit: rzsh ctrl-c ok",
+        b"lx is not installed (/bin/lx is missing)",
+        b"status-126",
+        b"linuxinit: rzsh no-lx ok",
         b"linuxinit: done",
         b"[exit] init exited with code 0",
     ]
@@ -351,7 +364,7 @@ PY
 
 boot install install || exit 1
 check install install || exit 1
-echo "PASS (install): linux uname, a note in ~ read natively, ash with Ctrl-C, apk add $PACKAGE from the mirror, $PACKAGE ran"
+echo "PASS (install): linux uname, a note in ~ read natively, ash with Ctrl-C, apk add $PACKAGE from the mirror, $PACKAGE ran, rzsh ran Linux wc, sh and sleep by name"
 boot reboot persisted || exit 1
 check reboot persisted || exit 1
 echo "PASS (reboot): $PACKAGE ran from the persisted /home and was not fetched again"

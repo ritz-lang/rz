@@ -5,12 +5,16 @@
 # word. Each command is its own window and its own VM.
 
 import ritzlib.errno
-import ritzlib.fs { chdir, read_file }
+import ritzlib.fs { chdir, cwd, is_file, read_file }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 import ritzlib.span { Span, span_empty, span_from_strview }
-import ritzlib.string { String }
+import ritzlib.string { String, string_from }
 
 import lib.args { GuestSetup }
+import lib.launch { GuestEnv, Launch, guest_env, plan_launch, run_in_terminal }
+import lib.linuxcmd { LinuxError, ARGV_CAP, EXIT_NOT_STARTED, LXK_PATH, ROOT_MARK, guest_home }
 
 import lib.vmrun { GuestReport, run }
 
@@ -83,30 +87,39 @@ fn boot() -> i32
         Ok(busy) => run_busybox(lxk_text, busy)
         Err(_) => run_hello(lxk_text)
 
-# One Linux ELF, named by an absolute path in args[1]. Later words are its
-# argv. With no words, the path itself is argv[0].
+# One Linux ELF, named by an absolute host path in args[1], as a native
+# shell starts a program the kernel refuses as not native. Later words are
+# its argv; with none, the path is argv[0]. It runs in the Alpine root once
+# `linux` has made it, in the caller's directory, with the caller's fds and
+# the terminal handed to it. Its exit code is ours; a failure to start is
+# named, with its fix, and exits 125.
 fn run_file(args: Span<StrView>) -> i32
-    match chdir("/")
-        Ok(_) => pass
+    match launch_file(args)
+        Ok(code) => code
         Err(e) =>
-            eprint("lx: chdir failed: {e.message()}\n")
-            return 1
-    let lxk_text: String = match read_file("/bin/lxk.elf")
+            eprint("lx: {e.describe().as_view()}\n{e.fix()}\n")
+            EXIT_NOT_STARTED
+
+fn launch_file(args: Span<StrView>) -> Result<i32, LinuxError>
+    let path: StrView = args[1]
+    var only: [1]StrView = [path]
+    let words: Span<StrView> = if args.len > 2 then args.slice(2, args.len) else @only
+    if words.len > ARGV_CAP
+        return Err(LinuxError.TooManyArgs(words.len))
+    let lxk: String = match read_file(LXK_PATH)
         Ok(text) => text
-        Err(e) =>
-            eprint("lx: no lxk: {e.message()}\n")
-            return 1
-    let elf_text: String = match read_file(args[1])
+        Err(_) => return Err(LinuxError.NoLx(LXK_PATH))
+    let elf: String = match read_file(path)
         Ok(text) => text
-        Err(e) =>
-            eprint("lx: no elf: {e.message()}\n")
-            return 1
-    let lxk_bytes: Span<u8> = span_from_strview(lxk_text.as_view())
-    let elf_bytes: Span<u8> = span_from_strview(elf_text.as_view())
-    if args.len > 2
-        return run_reported(lxk_bytes, elf_bytes, args.slice(2, args.len), args[1], GuestReport.Quiet)
-    var only: [1]StrView = [args[1]]
-    run_reported(lxk_bytes, elf_bytes, @only, args[1], GuestReport.Quiet)
+        Err(e) => return Err(LinuxError.Unreadable(path, e))
+    let host_cwd: String = match cwd()
+        Ok(dir) => dir
+        Err(_) => string_from("/")
+    let plan: Launch = plan_launch(path, host_cwd.as_view(), is_file(ROOT_MARK))
+    let env: GuestEnv = guest_env(guest_home(env_get("HOME"), host_cwd.as_view()))
+    var env_views: [5]StrView = env.views()
+    let setup = GuestSetup { root: plan.root, cwd: plan.cwd, env: @env_views }
+    run_in_terminal(lxk.as_view(), elf.as_view(), words, plan.exe, @setup)
 
 pub fn main(args: Span<StrView>) -> i32
     if args.len >= 2 and args[1].len > 0 and args[1].get(0) == '/'

@@ -25,7 +25,7 @@ import ritzlib.result
 import ritzlib.gvec
 import ritzlib.option
 import ritzlib.path { path_absolute }
-import ritzlib.span { Span, span_from_ptr }
+import ritzlib.span { Span, span_from_ptr, span_from_vec }
 import ritzlib.os.env { env_iter }
 import ritzlib.string
 import ritzlib.strview { StrView }
@@ -187,12 +187,26 @@ fn not_found(cmd: StrView)
 pub enum SpawnError
     NotFound    # no candidate on the search path starts
     NotStarted  # the process couldn't be created
+    NoLauncher  # the command is a Linux program, and LX_LAUNCHER is missing
 
-# The shell exit status for a failed start: 127 not found, 126 not started.
+# The shell exit status for a failed start: 127 not found, 126 found and
+# not started.
 pub fn spawn_error_status(e: SpawnError) -> i32
     return match e
         SpawnError.NotFound => 127
         SpawnError.NotStarted => 126
+        SpawnError.NoLauncher => 126
+
+# What runs a Linux program the kernel refuses as not native: `lx PATH ARGS`.
+pub const LX_LAUNCHER: StrView = "/bin/lx"
+
+# The two lines naming a Linux program `cmd` with no LX_LAUNCHER to run it,
+# and the fix.
+pub fn no_launcher_message(cmd: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "rzsh: {cmd}: a Linux program, and lx is not installed ({LX_LAUNCHER} is missing)\n")
+    format_into(@&out, "fix: rebuild the image with projects/lx\n")
+    out
 
 # Runs `args` (args[0] names it, found on `search`) and waits for it: its
 # exit status, or spawn_error_status when it doesn't start. The child's
@@ -256,24 +270,45 @@ pub fn os_spawn_io(
     let cmd: StrView = args[0]
     let entries: [StrView] = env.entries()
     var path: String = string_new()
-    var pid: i32 = -1
+    var started: Result<i32, PathError> = Err(PathError.NotHere)
     if has_slash(cmd)
         path.push_str(cmd)
-        pid = spawn_io_path(
-            path.as_view(), args, entries, stdin_fd, stdout_fd, stderr_fd)
+        started = spawn_io_path(path.as_view(), args, entries, stdin_fd, stdout_fd, stderr_fd)
     else
         var pos: i64 = 0
-        while pos >= 0 and pid < 0
+        while pos >= 0 and not search_done(@started)
             pos = next_candidate(search, pos, cmd, @&path)
             if pos >= 0
-                pid = spawn_io_path(
+                started = spawn_io_path(
                     path.as_view(), args, entries, stdin_fd, stdout_fd, stderr_fd)
-    if pid < 0
-        not_found(cmd)
-        return Err(SpawnError.NotFound)
-    return Ok(pid)
+    match started
+        Ok(pid) => Ok(pid)
+        Err(e) =>
+            match e
+                PathError.NotHere =>
+                    not_found(cmd)
+                    Err(SpawnError.NotFound)
+                PathError.NoLauncher =>
+                    let message: String = no_launcher_message(cmd)
+                    err_str(message.as_view())
+                    Err(SpawnError.NoLauncher)
 
-# Kernel ENOTNATIVE: the file is a Linux ELF, so /bin/lx runs it.
+# Why one resolved path started nothing (Harland's search).
+enum PathError
+    NotHere     # nothing runnable at the path: the search goes on
+    NoLauncher  # a Linux program, and LX_LAUNCHER would not start
+
+# True once a candidate started, or named a Linux program lx can't run.
+[[target_os = "harland"]]
+fn search_done(started: @Result<i32, PathError>) -> bool
+    match *started
+        Ok(_) => true
+        Err(e) =>
+            match e
+                PathError.NoLauncher => true
+                PathError.NotHere => false
+
+# Kernel ENOTNATIVE: the file is a Linux ELF, so LX_LAUNCHER runs it.
 const NOT_NATIVE: i32 = 256
 
 # The spawn_io call a resolved `path` makes, or the errno it failed with.
@@ -301,41 +336,35 @@ fn spawn_configured(
         Ok(child) => Ok(child.pid())
         Err(e) => Err(e)
 
-# `/bin/lx` runs `path`, with the caller's argv after the path.
+# LX_LAUNCHER runs `path`, with the caller's argv after the path.
 [[target_os = "harland"]]
 fn launch_foreign(
     path: StrView, args: Span<StrView>, entries: [StrView],
     stdin_fd: i32, stdout_fd: i32, stderr_fd: i32
-) -> i32
-    let count: i64 = args.len
-    if count < 0 or count > 30
-        return -1
-    var argv: [32]StrView
-    argv[0] = "/bin/lx"
-    argv[1] = path
-    var i: i64 = 0
-    while i < count
-        argv[i + 2] = args[i]
-        i += 1
-    let launched: Span<StrView> = span_from_ptr<StrView>(@argv[0] as *StrView, count + 2)
-    match spawn_configured("/bin/lx", launched, entries, stdin_fd, stdout_fd, stderr_fd)
-        Ok(pid) => pid
-        Err(_) => -1
+) -> Result<i32, PathError>
+    var launched: Vec<StrView> = vec_new<StrView>()
+    launched.push(LX_LAUNCHER)
+    launched.push(path)
+    launched.push_span(args)
+    let argv: Span<StrView> = span_from_vec(@launched)
+    match spawn_configured(LX_LAUNCHER, argv, entries, stdin_fd, stdout_fd, stderr_fd)
+        Ok(pid) => Ok(pid)
+        Err(_) => Err(PathError.NoLauncher)
 
-# The spawn_io call a resolved `path` makes, or -1.
+# The spawn_io call a resolved `path` makes.
 [[target_os = "harland"]]
 fn spawn_io_path(
     path: StrView, args: Span<StrView>, entries: [StrView],
     stdin_fd: i32, stdout_fd: i32, stderr_fd: i32
-) -> i32
+) -> Result<i32, PathError>
     var absolute: String = match path_absolute(path)
         Ok(resolved) => resolved
-        Err(_) => return -1
+        Err(_) => return Err(PathError.NotHere)
     match spawn_configured(absolute.as_view(), args, entries, stdin_fd, stdout_fd, stderr_fd)
-        Ok(pid) => pid
+        Ok(pid) => Ok(pid)
         Err(e) =>
             if e.code() != NOT_NATIVE
-                return -1
+                return Err(PathError.NotHere)
             launch_foreign(absolute.as_view(), args, entries, stdin_fd, stdout_fd, stderr_fd)
 
 # ============================================================================
