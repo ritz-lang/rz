@@ -103,7 +103,7 @@ CONTRACT_ELF="$INITRAMFS_BIN/bf-save-contract.elf"
 for f in "$EDITOR_ELF" "$CONTRACT_ELF" "$INITRAMFS_BIN/rzsh.elf" "$INITRAMFS_BIN/init_interactive.elf"; do
     [ -f "$f" ] || { echo "FAIL: not in the packaged image: /bin/$(basename "$f" .elf)"; exit 1; }
 done
-# ritz0 can't build the editor (#4813): the stager hands it to ritz1_bootstrap
+# ritz0 can't build the editor (#4813): the stager hands it to ritz1
 # under ritz0, and a ritz1 compiler builds it as itself. This says so in the
 # log, and fails if buddhafinger's ritz.toml ever drops the pin.
 for f in "$EDITOR_ELF" "$CONTRACT_ELF"; do

@@ -9,7 +9,7 @@
 # shell mode), so the checks run against exactly what a person boots.
 #
 # tools/shell_session.py drives RZSH over COM1; this script's session types
-#   ls /bin                       -> ls, ritz1_bootstrap, rllvm, razm, rld, rz, rzsh;
+#   ls /bin                       -> ls, ritz1, rllvm, razm, rld, rz, rzsh;
 #                                    no link input
 #   ls /lib                       -> ritz_start.o, linker_pie.ld, isr_stubs.s, isr_stubs.linux.o
 #   jamz $SONG; echo $?           -> the track's status line, no error, 0: the
@@ -22,7 +22,7 @@
 #   cd $FIXTURES/harland-workspace; rz list -> Projects (3): alpha, beta, hello
 #   rz build hello; rz run hello -> the guest builds and runs the fixture
 #   mkdir /home/devbox; ls /home  -> /home is writable and persists for the session
-#   ritz1_bootstrap $INDIUM/test/fixtures/hello.ritz ... ; echo $? -> 0
+#   ritz1 $INDIUM/test/fixtures/hello.ritz ... ; echo $? -> 0
 #   rllvm -c /tmp/hello.ll ... ; echo $?          -> 0
 #   rld ... /lib/ritz_start.o /tmp/hello.o ; echo $? -> 0
 #   /tmp/hello                    -> Hello, world!
@@ -40,7 +40,7 @@
 #   cd /src/rz/projects/ritz/ritzlib; rz build
 #                                 -> ✓ build/debug/libritzlib.a: the guest's own
 #                                    deterministic ar writer (AGAST #5530)
-#   ritz1_bootstrap .../devbox-pkg/src/main.ritz; rllvm; rld with that archive
+#   ritz1 .../devbox-pkg/src/main.ritz; rllvm; rld with that archive
 #   /tmp/pkg                      -> package ok: 2 names, first ritz, and the
 #                                    math line, linked from libritzlib.a
 #                                    rather than the sources (sqrt, sin and
@@ -167,7 +167,7 @@ import shell_session as ss
 
 qemu = open(argv_file).read().splitlines()
 
-BIN_TOOLS = ("ls", "ritz1_bootstrap", "rllvm", "razm", "rld", "rz", "rzsh")
+BIN_TOOLS = ("ls", "ritz1", "rllvm", "razm", "rld", "rz", "rzsh")
 # What a tool reads at a fixed path: /lib's, never /bin's.
 LIB_INPUTS = ("ritz_start.o", "linker_pie.ld", "isr_stubs.s", "isr_stubs.linux.o")
 # Programs that belong to init's Tier-1 suite or the shell's tty checks: a
@@ -290,7 +290,7 @@ DEVBOX_SESSION = [
     ("mkdir /tmp/devbox", "/tmp is writable", no_error("mkdir:")),
     ("ls /home", "the directory survives to the next command",
      lambda ls: "devbox" in words(ls)),
-    (f"ritz1_bootstrap {INDIUM}/test/fixtures/hello.ritz -o /tmp/hello.ll "
+    (f"ritz1 {INDIUM}/test/fixtures/hello.ritz -o /tmp/hello.ll "
      "--target x86_64-unknown-none --target-os harland -I /share",
      "the shipped compiler compiles hello.ritz",
      lambda ls: not any("error:" in line for line in ls)),
@@ -340,7 +340,7 @@ DEVBOX_SESSION = [
     ("rz build", "the guest archives every ritzlib module",
      built("ritzlib", "build/debug/libritzlib.a")),
     ("echo $?", "the ritzlib archive build exits 0", only("0")),
-    (f"ritz1_bootstrap {INDIUM}/test/fixtures/devbox-pkg/src/main.ritz -o /tmp/pkg.ll "
+    (f"ritz1 {INDIUM}/test/fixtures/devbox-pkg/src/main.ritz -o /tmp/pkg.ll "
      "--target x86_64-unknown-none --target-os harland -I /share",
      "the shipped compiler emits the package's undefined symbols",
      lambda ls: not any("error:" in line for line in ls)),

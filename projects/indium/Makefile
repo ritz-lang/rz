@@ -114,20 +114,18 @@ DEVBOX_INITRAMFS = \
 # fetched it: no other step of an image build touches the network.
 ALPINE_MINIROOTFS = $(BUILD_DIR)/alpine-minirootfs.tar.gz
 
-# The compiler, picked once for everything this Makefile builds (AGAST
-# #5039): ritz1_bootstrap when it is built, else ritz0. `make shell-image
-# COMPILER=ritz0` overrides it. Every build gets it as `--compiler`: the
-# kernel (harland's `kernel` target), indium's userspace and each package
-# with a Harland [[bin]] (the stager's COMPILER). An `[indium] compiler` pin
-# overrides ritz0 (Buddhafinger: ritz1_bootstrap). COMPILER=ritz1 builds the
-# image the gate boots (tools/build_os.sh's default); this Makefile does not
-# bring ritz1 up to date first, as it does ritz1_bootstrap.
-RITZ1_BIN ?= ../ritz/ritz1/build/ritz1_bootstrap
-COMPILER ?= $(if $(wildcard $(RITZ1_BIN)),ritz1_bootstrap,ritz0)
-# How ritz1_bootstrap is brought up to date before it builds anything: a
-# no-op when it is current, a rebuild when its sources moved on, never a
-# stale compiler.
-RITZ1_MAKE ?= $(MAKE) -C ../ritz ritz1_bootstrap
+# The compiler, picked once for everything this Makefile builds: ritz1 when
+# it is built, else ritz0, as tools/build_os.sh builds the image the gate
+# boots. `make shell-image COMPILER=ritz0` overrides it. Every build gets it
+# as `--compiler`: the kernel (harland's `kernel` target), indium's userspace
+# and each package with a Harland [[bin]] (the stager's COMPILER). An
+# `[indium] compiler` pin overrides ritz0 (Buddhafinger, deckard: ritz1).
+RITZ1_BIN ?= ../ritz/ritz1/build/ritz1
+COMPILER ?= $(if $(wildcard $(RITZ1_BIN)),ritz1,ritz0)
+# How ritz1 (and ritz1_bootstrap, which builds it) is brought up to date
+# before it builds anything: a no-op when it is current, a rebuild when its
+# sources moved on, never a stale compiler.
+RITZ1_MAKE ?= $(MAKE) -C ../ritz ritz1-bootstrap
 
 # QEMU
 QEMU = qemu-system-x86_64 -audio none
@@ -276,7 +274,7 @@ all: iso
 # when it is the one.
 compiler:
 	@$(PHASE) "=== indium: building with $(COMPILER) (override: COMPILER=ritz0|ritz1_bootstrap|ritz1) ==="
-ifeq ($(COMPILER),ritz1_bootstrap)
+ifneq ($(filter ritz1_bootstrap ritz1,$(COMPILER)),)
 	$(RITZ1_MAKE)
 endif
 
@@ -364,7 +362,7 @@ ec2-boot:
 
 # Build every package with a Harland [[bin]] and stage its ELFs in
 # INITRAMFS_BIN and INITRAMFS_TEST, with COMPILER, or a package's
-# `[indium] compiler` pin under ritz0 (Buddhafinger: ritz1_bootstrap). A package that builds no ELF is an error, not a
+# `[indium] compiler` pin under ritz0 (Buddhafinger, deckard: ritz1). A package that builds no ELF is an error, not a
 # silently thinner initramfs.
 initramfs-bin: compiler
 	COMPILER=$(COMPILER) python3 ./tools/indium_build.py stage $(INITRAMFS_BIN) $(INITRAMFS_TEST)
@@ -778,8 +776,8 @@ help:
 	@echo "  test-uefi   - Run kernel boot test (UEFI, headless)"
 	@echo "  test-uefi-gui - Test UEFI with display (see framebuffer)"
 	@echo ""
-	@echo "Compiler: $(COMPILER), for every build above (ritz1_bootstrap when"
-	@echo "  ../ritz/ritz1/build/ritz1_bootstrap is built, else ritz0); override with"
+	@echo "Compiler: $(COMPILER), for every build above (ritz1 when"
+	@echo "  ../ritz/ritz1/build/ritz1 is built, else ritz0); override with"
 	@echo "  COMPILER=ritz0 or COMPILER=ritz1_bootstrap, e.g. make shell-image COMPILER=ritz0"
 	@echo ""
 	@echo "Other:"

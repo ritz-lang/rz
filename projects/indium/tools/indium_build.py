@@ -9,10 +9,9 @@ beside the binary in its own ritz.toml:
 
   [indium]                  package level
   dir = "/test"             default directory for this package's bins
-  compiler = "ritz1_bootstrap"
-                            the package needs a ritz1 compiler: when the
-                            image compiler is ritz0 (or unset) it is built
-                            with ritz1_bootstrap instead
+  compiler = "ritz1"         the package needs ritz1: when the image
+                            compiler is ritz0 (or unset) it is built with
+                            ritz1 instead
 
   [bin.NAME.indium]         per bin
   install = "/bin/other"    an image path other than the default
@@ -44,14 +43,15 @@ or staged.
                    package's applied `[indium] compiler`; an applied pin is
                    checked always
 
-Whenever a build uses ritz1_bootstrap it is brought up to date first, once.
+Whenever a pin applies, ritz1 is brought up to date first, once.
 
 Environment: COMPILER, the compiler for packages without an applied pin
 (unset: rz's default); INDIUM_WORKSPACE (default: the repository holding
 this file), the workspace whose rz.toml is scanned; RZ_CLI (default
 <workspace>/rz); PKGS_ROOT (default <workspace>/projects), where each
 package's build/debug is read; RITZ1_MAKE (default `make -C
-<workspace>/projects/ritz ritz1_bootstrap`); RZ_TIMING_ORIGIN and RZ_TIMING
+<workspace>/projects/ritz ritz1-bootstrap`, which builds ritz1_bootstrap and
+then ritz1 with it); RZ_TIMING_ORIGIN and RZ_TIMING
 (tools/phase.py).
 
 Exit: 0 done; 1 a plan error, a failed build, a missing ELF or a manifest
@@ -86,7 +86,8 @@ NAME_SUFFIX = ".harland"
 BIN_DIR = "/bin"
 TEST_DIR = "/test"
 IMAGE_DIRS = (BIN_DIR, TEST_DIR)
-PIN_COMPILER = "ritz1_bootstrap"
+PIN_COMPILER = "ritz1"
+PIN_MAKE_TARGET = "ritz1-bootstrap"
 EXIT_FAIL = 1
 EXIT_USAGE = 2
 EXIT_SETUP = 3
@@ -278,24 +279,28 @@ class Stager:
     def say(self, text: str) -> None:
         print(f"{phase.stamp(self.env, time.monotonic_ns())}{text}", flush=True)
 
+    def pin_applies(self, pkg: Package) -> bool:
+        """A pin stands in only for ritz0 (or no COMPILER); any ritz1
+        compiler builds the package as itself."""
+        return pkg.compiler != "" and self.env.get("COMPILER", "") in ("", "ritz0")
+
     def compiler_for(self, pkg: Package) -> tuple[str, str]:
         """The compiler `rz build` gets ("" for rz's default) and the one
         the staged manifests must name ("" when nothing is checked)."""
-        compiler = self.env.get("COMPILER", "")
-        if pkg.compiler and compiler in ("", "ritz0"):
+        if self.pin_applies(pkg):
             return pkg.compiler, pkg.compiler
-        return compiler, self.check
+        return self.env.get("COMPILER", ""), self.check
 
     def ritz1_make(self) -> list[str]:
         cmd = self.env.get("RITZ1_MAKE")
         if cmd:
             return shlex.split(cmd)
-        return ["make", "-C", str(self.root / "projects" / "ritz"), PIN_COMPILER]
+        return ["make", "-C", str(self.root / "projects" / "ritz"), PIN_MAKE_TARGET]
 
     def build_all(self) -> int:
         self.env["RZ_TIMING_ORIGIN"] = str(phase.origin(self.env, time.monotonic_ns()))
         compilers = [self.compiler_for(p)[0] for p in self.plan.packages]
-        if PIN_COMPILER in compilers:
+        if any(self.pin_applies(p) for p in self.plan.packages):
             self.say(f"=== Bringing {PIN_COMPILER} up to date ===")
             if subprocess.run(self.ritz1_make(), env=self.env).returncode != 0:
                 print(f"FAIL: {PIN_COMPILER} did not build", flush=True)

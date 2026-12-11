@@ -422,8 +422,8 @@ def plan_build_os(root: Path, checkout: Path,
         raise GateError(f"{checkout}: no ./rz (not a workspace root)")
     seeded_compiler(root, checkout)  # validate the artifact's layout
     env = gate_env(root)
-    # indium_build.py rebuilds ritz1_bootstrap with `make -C projects/ritz ritz1_bootstrap`
-    # whenever a package is pinned to it. The published tarball's compiler
+    # indium_build.py brings ritz1 up to date with `make -C projects/ritz
+    # ritz1-bootstrap` whenever a package's pin to it applies. The published tarball's compiler
     # is already that build; a rebuild would use the checkout's toolchain
     # instead of the published bytes, so the gate refuses to make one.
     env.setdefault("RITZ1_MAKE", "true")

@@ -28,7 +28,7 @@ PROJECTS = ROOT / "projects"
 
 # The image's file, and the host build product it is.
 IMAGE = {
-    "bin/ritz1_bootstrap": PROJECTS / "ritz/ritz1/build/ritz1_bootstrap",
+    "bin/ritz1": PROJECTS / "ritz/ritz1/build/ritz1",
     "bin/rllvm": PROJECTS / "rllvm/build/debug/rllvm",
     "bin/rld": PROJECTS / "rld/build/debug/rld",
     "lib/ritz_start.o": PROJECTS / "ritz/runtime/ritz_start.harland.x86_64.o",

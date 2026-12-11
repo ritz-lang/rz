@@ -333,9 +333,9 @@ PACKAGE_SCHEMA = Table(
                 "dir": Value(STRING, "The image directory its binaries go "
                              "in: `/bin` or `/test`.",
                              (f"{INDIUM}::package_rule",), default='"/bin"'),
-                "compiler": Value(STRING, "`ritz1_bootstrap`: the package "
-                                  "needs a ritz1 compiler, so an image built "
-                                  "with ritz0 builds it with ritz1_bootstrap.",
+                "compiler": Value(STRING, "`ritz1`: the package needs "
+                                  "ritz1, so an image built with ritz0 "
+                                  "builds it with ritz1.",
                                   (f"{INDIUM}::package_rule",)),
             },
             read_by=(f"{INDIUM}::package_rule", f"{INDIUM}::workspace_packages")),

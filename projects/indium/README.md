@@ -30,7 +30,7 @@ Named after Indium, a soft malleable metal - the distribution that wraps around 
 
 `make shell` and `make prism` boot the same image (`docs/DISTRIBUTION.md` section 7). Each mode's boot volume is a directory QEMU serves as a FAT disk: links to the loader, the kernel and the one image, and a `harland/cmdline` text file the loader hands the kernel. The words after `--` choose what `/bin/init` becomes: `-- mode=shell` (rzsh on the console), `-- mode=prism` (the Prism desktop: the v1 session; `-- mode=prism-session` is the same), `-- mode=prism-v2` (the split Prism session, falling back to the v1 one), `-- mode=test` or no mode (the Tier-1 suite, then power off), or `-- run=/path/to/program ARG...` (one program, then power off). Before `--` are the kernel's words: the boot flags (`boot-test`, `klog-dump`, ...) and `init=PATH`. Boot another line with `make shell CMDLINE_shell="klog-dump -- mode=shell"`; the guest reads its line at `/sys/boot/cmdline`.
 
-Both build the kernel and every package with one compiler, printed once at the start (`=== indium: building with ritz1 ... ===`): ritz1 when `projects/ritz/ritz1/build/ritz1_bootstrap` is built (`make -C projects/ritz ritz1_bootstrap`; brought up to date before it builds anything), else ritz0. Override it with `COMPILER`, as in `make -C projects/indium shell-image COMPILER=ritz0`. Buddhafinger always builds with ritz1 (its ritz.toml's `[indium] compiler` pins it). `ritz1` builds no image: it is the bootstrap's fixed-point check (AGAST #5039).
+Both build the kernel and every package with one compiler, printed once at the start (`=== indium: building with ritz1 ... ===`): ritz1 when `projects/ritz/ritz1/build/ritz1` is built (`make -C projects/ritz ritz1-bootstrap`; brought up to date before it builds anything), else ritz0. Override it with `COMPILER`, as in `make -C projects/indium shell-image COMPILER=ritz0`. Buddhafinger and deckard always build with ritz1 (their ritz.toml's `[indium] compiler` pins them).
 
 At the prompt, try `ls /bin` and `cat /etc/motd`. To test Goliath persistence, run:
 
@@ -208,7 +208,7 @@ Exceptions sit in the package's own `ritz.toml`:
 
     [indium]                        # package level
     dir = "/test"                   # default directory for its bins
-    compiler = "ritz1_bootstrap"    # needs a ritz1 compiler
+    compiler = "ritz1"              # needs ritz1
 
     [bin.NAME.indium]               # per bin
     install = "/bin/other"          # an image path other than the default
@@ -217,14 +217,13 @@ Exceptions sit in the package's own `ritz.toml`:
     reason = "why"
 
 A package under `[workspace.exclude]` is scanned only if it has an
-`[indium]` table (ritz/ritz1, which ships as `/bin/ritz1_bootstrap`).
+`[indium]` table (ritz/ritz1, which ships as `/bin/ritz1`).
 
 Buddhafinger builds with a ritz1 compiler only (#4813): its
-`[indium] compiler = "ritz1_bootstrap"` builds it with ritz1_bootstrap
-when `COMPILER` is ritz0 or unset, on this host like every other package
-(AGAST #5039); any ritz1 compiler builds it as itself. The stager brings
-ritz1_bootstrap up to date first (`make -C projects/ritz ritz1_bootstrap`,
-a no-op when it is current), and the staged ELFs' manifests must name the
+`[indium] compiler = "ritz1"` builds it with ritz1 when `COMPILER` is
+ritz0 or unset, on this host like every other package; any ritz1 compiler
+builds it as itself. The stager brings ritz1 up to date first (`make -C
+projects/ritz ritz1-bootstrap`, a no-op when it is current), and the staged ELFs' manifests must name the
 compiler that built them. Only its Harland bins ship: the editor as
 `/bin/buddhafinger` and `/bin/bf`, and its save contract (#4835) as
 `/bin/bf-save-contract`.

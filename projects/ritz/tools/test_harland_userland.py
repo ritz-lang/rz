@@ -203,8 +203,8 @@ def fake_world(tmp_path: Path):
                    if p.startswith("/bin/")]
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    # The stager brings ritz1_bootstrap up to date for the ritz1 entry: logged, not run.
-    _exe(bindir / "make-ritz1", 'echo "make ritz1_bootstrap" >> "$RZ_LOG"\n')
+    # The stager brings ritz1 up to date for the pinned entry: logged, not run.
+    _exe(bindir / "make-ritz1", 'echo "make ritz1" >> "$RZ_LOG"\n')
     log = tmp_path / "rz.log"
     rz = bindir / "rz"
     _exe(rz, f'echo "$*" >> {log}\nfor p in $FAIL_PKGS; do [ "$2" = "$p" ] && exit 1; done\nexit 0\n')
@@ -297,21 +297,21 @@ def _pinned_builds(world) -> list[str]:
             if ln.startswith("build buddhafinger")]
 
 
-def test_a_pinned_entry_builds_with_ritz1_bootstrap_under_ritz0(fake_world):
+def test_a_pinned_entry_builds_with_ritz1_under_ritz0(fake_world):
     """ritz0 can't build Buddhafinger (#4813): its pin stands in for it."""
     r = _stage(fake_world, "ritz0", "--build-only")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert _pinned_builds(fake_world) == ["build buddhafinger --compiler ritz1_bootstrap --target-os harland"]
-    assert "make ritz1_bootstrap" in fake_world["log"].read_text()
+    assert _pinned_builds(fake_world) == ["build buddhafinger --compiler ritz1 --target-os harland"]
+    assert "make ritz1" in fake_world["log"].read_text().splitlines()
 
 
 def test_a_pinned_entry_builds_with_ritz1_as_itself(fake_world):
-    """The builder image ships ritz1 alone: an OS built with it must not need
-    ritz1_bootstrap, so the pin yields to any ritz1 compiler."""
+    """The builder image ships ritz1 alone: an OS built with it builds the
+    pinned entry with ritz1 and never makes the compiler again."""
     r = _stage(fake_world, "ritz1", "--build-only")
     assert r.returncode == 0, r.stdout + r.stderr
     assert _pinned_builds(fake_world) == ["build buddhafinger --compiler ritz1 --target-os harland"]
-    assert "make ritz1_bootstrap" not in fake_world["log"].read_text()
+    assert "make ritz1" not in fake_world["log"].read_text().splitlines()
 
 
 def test_staging_under_ritz1_wants_a_pinned_entry_built_by_ritz1(fake_world, tmp_path):

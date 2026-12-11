@@ -173,7 +173,7 @@ This package's binaries in the Indium image. Every `[[bin]]` with `target_os = "
 | Key | Type | Default | Read by | Description |
 |---|---|---|---|---|
 | `dir` | string | `"/bin"` | `projects/indium/tools/indium_build.py package_rule` | The image directory its binaries go in: `/bin` or `/test`. |
-| `compiler` | string |  | `projects/indium/tools/indium_build.py package_rule` | `ritz1_bootstrap`: the package needs a ritz1 compiler, so an image built with ritz0 builds it with ritz1_bootstrap. |
+| `compiler` | string |  | `projects/indium/tools/indium_build.py package_rule` | `ritz1`: the package needs ritz1, so an image built with ritz0 builds it with ritz1. |
 
 ### `[test]`
 

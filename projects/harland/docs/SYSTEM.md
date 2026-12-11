@@ -408,7 +408,7 @@ image, `/bin/init`, `/etc` and the layout. Other projects own the programs.
 
 | Path | Holds |
 |---|---|
-| `/bin` | every shipped program, all static PIE: `init`, `rzsh`, coreutils, `netd`, `resolvd`, `prismd`, `ritz1_bootstrap`, `rz`, `lx`, ... |
+| `/bin` | every shipped program, all static PIE: `init`, `rzsh`, coreutils, `netd`, `resolvd`, `prismd`, `ritz1`, `rz`, `lx`, ... |
 | `/test` | Tier-1 fixtures and boot checks (test image only) |
 | `/etc` | `hostname`, `motd`, the CA bundle, `localtime` |
 | `/usr/share` | `zoneinfo`, fonts, `indium` art, the Alpine rootfs for `linux` (once `make alpine-rootfs` has fetched it) |
