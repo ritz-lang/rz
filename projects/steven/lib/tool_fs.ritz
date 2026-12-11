@@ -1,0 +1,291 @@
+# tool_fs: the file tools: read, write, edit and list, and the tree walk
+# list and grep share.
+#
+# A walk leaves out symlinks and never enters `build` or `.git`, so a listing
+# or a search stays on the sources. A path the model names outright is
+# checked by tool_core.locate first, so `build/debug` can still be listed.
+
+import ritzlib.confined { ConfineError, ConfinedRoot, confined_root_open }
+import ritzlib.fd { Fd }
+import ritzlib.fs { path_basename, path_dirname, path_join }
+import ritzlib.fs.walk { FileType, MAX_WALK_DEPTH, Walk, WalkEntry, WalkError }
+import ritzlib.glob { Glob, glob_compile }
+import ritzlib.json { Json }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { O_RDONLY }
+
+import lib.tool_core {
+    Located, ToolError, ToolOutcome, field_flag, field_str, locate, need, open_workspace, tool_ok,
+}
+
+# The most entries one list returns.
+pub const LIST_CAP: i64 = 500
+
+const FILE_MODE: i32 = 420        # 0644
+const DIR_MODE: i32 = 493         # 0755
+
+# The file at `rel` under `root`, or under `config` when the workspace has
+# no such name.
+pub fn run_read(root: StrView, config: StrView, input: @Json) -> ToolOutcome
+    let rel: StrView = field_str(input, "path").unwrap_or("")
+    match read_under(root, config, input)
+        Ok(text) => tool_ok(text)
+        Err(e) => e.outcome(rel)
+
+fn read_under(root: StrView, config: StrView, input: @Json) -> Result<String, ToolError>
+    let rel: StrView = need(input, "path")?
+    var file: Fd = open_for_read(root, config, rel)?
+    defer file.close()
+    var text: String = string_new()
+    match file.read_to_end(@&text)
+        Ok(_) => Ok(text)
+        Err(e) => Err(ToolError.Io(e))
+
+# The workspace file, or the same relative path under the config directory
+# when the workspace has no such name. A path that escapes is never tried
+# a second time.
+fn open_for_read(root: StrView, config: StrView, rel: StrView) -> Result<Fd, ToolError>
+    let opened: ConfinedRoot = open_workspace(root)?
+    match opened.open_file(rel, O_RDONLY)
+        Ok(fd) => Ok(fd)
+        Err(e) =>
+            let missed: bool = confine_missing(@e)
+            if missed
+                return open_in_config(config, rel, e)
+            Err(ToolError.Path(e))
+
+fn confine_missing(e: @ConfineError) -> bool
+    match *e
+        ConfineError.Io(err) =>
+            match err
+                NoEnt => true
+                _ => false
+        _ => false
+
+fn open_in_config(
+    config: StrView, rel: StrView, workspace_error: ConfineError
+) -> Result<Fd, ToolError>
+    if config.is_empty()
+        return Err(ToolError.Path(workspace_error))
+    let opened: ConfinedRoot = match confined_root_open(config)
+        Ok(dir) => dir
+        Err(_) => return Err(ToolError.Path(workspace_error))
+    match opened.open_file(rel, O_RDONLY)
+        Ok(fd) => Ok(fd)
+        Err(_) => Err(ToolError.Path(workspace_error))
+
+# Write `content` to `rel`, creating missing parent directories.
+pub fn run_write(root: StrView, input: @Json) -> ToolOutcome
+    let rel: StrView = field_str(input, "path").unwrap_or("")
+    match write_under(root, input)
+        Ok(n) => wrote(n)
+        Err(e) => e.outcome(rel)
+
+fn write_under(root: StrView, input: @Json) -> Result<i64, ToolError>
+    let rel: StrView = need(input, "path")?
+    let content: StrView = need(input, "content")?
+    let opened: ConfinedRoot = open_workspace(root)?
+    ensure_parent(@opened, rel)?
+    store(@opened, rel, content)?
+    Ok(content.len())
+
+fn ensure_parent(root: @ConfinedRoot, rel: StrView) -> Result<(), ToolError>
+    let parent: StrView = path_dirname(rel)
+    if parent.eq(".") or parent.is_empty()
+        return Ok(())
+    match root.mkdir_all(parent, DIR_MODE)
+        Ok(_) => Ok(())
+        Err(e) => Err(ToolError.Path(e))
+
+fn store(root: @ConfinedRoot, rel: StrView, content: StrView) -> Result<(), ToolError>
+    var file: Fd = match root.create(rel, FILE_MODE)
+        Ok(fd) => fd
+        Err(e) => return Err(ToolError.Path(e))
+    defer file.close()
+    match file.write_all(content.as_bytes())
+        Ok(_) => Ok(())
+        Err(e) => Err(ToolError.Io(e))
+
+fn wrote(n: i64) -> ToolOutcome
+    var text: String = string_new()
+    format_into(@&text, "wrote {n}")
+    tool_ok(text)
+
+# Replace `old` with `new` in the file at `path`: the one occurrence, or
+# every one with replace_all. Nothing is written when `old` is missing or,
+# without replace_all, occurs more than once.
+pub fn run_edit(root: StrView, input: @Json) -> ToolOutcome
+    let rel: StrView = field_str(input, "path").unwrap_or("")
+    match edit_under(root, input)
+        Ok(n) =>
+            var text: String = string_new()
+            format_into(@&text, "replaced {n} in {rel}")
+            tool_ok(text)
+        Err(e) => e.outcome(rel)
+
+fn edit_under(root: StrView, input: @Json) -> Result<i64, ToolError>
+    let rel: StrView = need(input, "path")?
+    let old: StrView = need(input, "old")?
+    let replacement: StrView = need(input, "new")?
+    if old.is_empty()
+        return Err(ToolError.EmptyOld)
+    let opened: ConfinedRoot = open_workspace(root)?
+    var file: Fd = match opened.open_file(rel, O_RDONLY)
+        Ok(fd) => fd
+        Err(e) => return Err(ToolError.Path(e))
+    defer file.close()
+    var before: String = string_new()
+    match file.read_to_end(@&before)
+        Ok(_) => pass
+        Err(e) => return Err(ToolError.Io(e))
+    let found: i64 = occurrences(before.as_view(), old)
+    if found == 0
+        return Err(ToolError.NotFound)
+    if found > 1 and not field_flag(input, "replace_all")
+        return Err(ToolError.Ambiguous(found))
+    let after: String = replaced(before.as_view(), old, replacement)
+    store(@opened, rel, after.as_view())?
+    Ok(found)
+
+# How many times `needle` occurs in `text`, without overlap.
+fn occurrences(text: StrView, needle: StrView) -> i64
+    var n: i64 = 0
+    var rest: StrView = text
+    loop
+        let at: i64 = rest.find(needle)
+        if at >= rest.len
+            return n
+        n += 1
+        rest = rest.skip(at + needle.len)
+
+fn replaced(text: StrView, old: StrView, replacement: StrView) -> String
+    var out: String = string_new()
+    var rest: StrView = text
+    loop
+        let at: i64 = rest.find(old)
+        if at >= rest.len
+            out.push_str(rest)
+            return out
+        out.push_str(rest.take(at))
+        out.push_str(replacement)
+        rest = rest.skip(at + old.len)
+
+# Which paths a walk yields: a pattern with no `/` is matched against an
+# entry's name, at any depth; one with a `/` against its whole
+# workspace-relative path.
+enum FilterKind
+    Everything
+    Name
+    Path
+
+pub struct PathFilter
+    glob: Glob
+    kind: FilterKind
+
+# The filter for the optional `pattern`.
+pub fn path_filter(pattern: Option<StrView>) -> PathFilter
+    match pattern
+        Some(text) =>
+            if text.contains("/")
+                return PathFilter { glob: glob_compile(text), kind: FilterKind.Path }
+            PathFilter { glob: glob_compile(text), kind: FilterKind.Name }
+        None => PathFilter { glob: glob_compile(""), kind: FilterKind.Everything }
+
+impl PathFilter
+    # True when the entry at workspace-relative `rel` is wanted.
+    pub fn admits(self: @PathFilter, rel: StrView) -> bool
+        match self.kind
+            FilterKind.Everything => true
+            FilterKind.Name => self.glob.matches(path_basename(rel))
+            FilterKind.Path => self.glob.matches(rel)
+
+# One entry a TreeWalk yields: its workspace-relative path and whether it
+# is a directory.
+pub struct TreeEntry
+    rel: String
+    is_dir: bool
+
+# A sorted walk below one workspace directory.
+pub struct TreeWalk
+    walk: Walk
+    prefix: String              # the walked directory, workspace-relative
+
+# Walk the directory `dir` under `root`, at most `depth` levels down.
+pub fn tree_walk(root: StrView, dir: @Located, depth: i64) -> TreeWalk
+    let start: String = path_join(root, dir.rel.as_view())
+    TreeWalk {
+        walk: Walk.new(start.as_view()).max_depth(depth),
+        prefix: string_from(dir.rel.as_view()),
+    }
+
+impl TreeWalk
+    # The next file or directory, or None at the end. A directory that
+    # cannot be read is left out, as a missing one would be: the listing is
+    # what the model can open.
+    pub fn next(self: @&TreeWalk) -> Option<TreeEntry>
+        loop
+            let step: Result<WalkEntry, WalkError> = match self.walk.next()
+                Some(r) => r
+                None => return None
+            let entry: WalkEntry = match step
+                Ok(e) => e
+                Err(_) => continue
+            let rel: String = path_join(self.prefix.as_view(), entry.rel_path.as_view())
+            match entry.kind
+                FileType.File => return Some(TreeEntry { rel: rel, is_dir: false })
+                FileType.Dir =>
+                    if is_skipped(path_basename(rel.as_view()))
+                        self.walk.skip_current_dir()
+                        continue
+                    return Some(TreeEntry { rel: rel, is_dir: true })
+                FileType.Link | FileType.Other => continue
+
+fn is_skipped(name: StrView) -> bool
+    name.eq("build") or name.eq(".git")
+
+# The entries of the directory at `path` (the root when absent), one per
+# line, directories ending in `/`. With `glob` the whole tree below it is
+# walked and only matching paths are listed.
+pub fn run_list(root: StrView, input: @Json) -> ToolOutcome
+    let rel: StrView = field_str(input, "path").unwrap_or("")
+    match list_under(root, input)
+        Ok(text) => tool_ok(text)
+        Err(e) => e.outcome(rel)
+
+fn list_under(root: StrView, input: @Json) -> Result<String, ToolError>
+    let dir: Located = locate(root, field_str(input, "path").unwrap_or(""))?
+    if not dir.is_dir
+        return Ok(string_from(dir.rel.as_view()))
+    let pattern: Option<StrView> = field_str(input, "glob")
+    let depth: i64 = match pattern
+        Some(_) => MAX_WALK_DEPTH
+        None => 1
+    let filter: PathFilter = path_filter(pattern)
+    var walk: TreeWalk = tree_walk(root, @dir, depth)
+    var out: String = string_new()
+    var shown: i64 = 0
+    loop
+        let entry: TreeEntry = match walk.next()
+            Some(e) => e
+            None => break
+        if not filter.admits(entry.rel.as_view())
+            continue
+        if shown == LIST_CAP
+            format_into(@&out, "[stopped at {LIST_CAP} entries]\n")
+            break
+        out.push_str(entry.rel.as_view())
+        if entry.is_dir
+            out.push('/')
+        out.push('\n')
+        shown += 1
+    if shown == 0
+        return Ok(string_from(empty_note(pattern)))
+    Ok(out)
+
+fn empty_note(pattern: Option<StrView>) -> StrView
+    match pattern
+        Some(_) => "no matches"
+        None => "(empty directory)"

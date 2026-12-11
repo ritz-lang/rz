@@ -1,24 +1,28 @@
 # harland: /bin/steven on Indium.
 #
 # No positional prompt starts the interactive session in the current
-# directory (or $STEVEN_WORKSPACE): tools, skills from the config directory
-# (default /home/harland/.steven), and the bearer from
-# account.env there when $STEVEN_ACCOUNT is unset. A prompt is one
+# directory (or $STEVEN_WORKSPACE): tools, the system prompt and skills from
+# the share directory (default /usr/share/steven), skills from the
+# workspace and the config directory (default /home/harland/.steven), and
+# the bearer from account.env there when $STEVEN_ACCOUNT is unset. A prompt is one
 # Messages call. Assistant text and errors are printed with the
 # bearer removed.
+import ritzlib.errno { Errno }
 import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
-import lib.account { CONFIG_VAR, WORKSPACE_VAR, account_token, config_dir_of, workspace_of }
+import lib.account {
+    CONFIG_VAR, SHARE_VAR, WORKSPACE_VAR, account_token, config_dir_of, share_dir_of, workspace_of,
+}
 import lib.api { ApiError }
 import lib.guest { guest_reply, messages_http }
 import lib.harland_https { Messages }
 import lib.redact { shown_text }
 import lib.repl {
-    INTERACTIVE_ITERS, Launch, USAGE, interactive_tokens, launch_from, run_interactive,
+    Dirs, INTERACTIVE_ITERS, Launch, USAGE, interactive_tokens, launch_from, run_interactive,
 }
 import lib.scripted { scripted_from_file }
 import lib.session { session_new }
@@ -37,6 +41,8 @@ pub fn main(args: Span<StrView>) -> i32
     if launch.help
         print("{USAGE}")
         return EXIT_OK
+    if launch.prompt.is_empty() and not launch.scripted.is_empty()
+        return scripted(@launch)
     var token: String = match account_token()
         Ok(got) => got
         Err(why) =>
@@ -69,29 +75,44 @@ fn one_shot(secret: StrView, model: StrView, prompt: StrView) -> i32
             EXIT_FAIL
 
 fn interactive(token: String, secret: StrView, launch: @Launch) -> i32
-    let config: StrView = config_dir_of(env_get(CONFIG_VAR))
     let workspace: String = match workspace_of(env_get(WORKSPACE_VAR))
         Ok(dir) => dir
-        Err(e) =>
-            print("steven: the current directory: {e.message()}\n")
-            return EXIT_FAIL
+        Err(e) => return fail_workspace(e)
+    let dirs: Dirs = dirs_for(workspace.as_view())
     let model: StrView = launch.model.as_view()
     var session = session_new(model, interactive_tokens(launch), INTERACTIVE_ITERS)
-    if launch.scripted.is_empty()
-        var live: GuestLive = GuestLive { bearer: token, http: Messages.new() }
-        defer live.bearer.secure_clear()
-        return run_interactive(
-            @&session, @&live, secret, model, workspace.as_view(), config,
-        )
-    token.secure_clear()
+    var live: GuestLive = GuestLive { bearer: token, http: Messages.new() }
+    defer live.bearer.secure_clear()
+    run_interactive(@&session, @&live, secret, model, @dirs)
+
+# The interactive session fed from the --scripted replies file. It sends
+# nothing, so it reads no account and has no bearer to redact.
+fn scripted(launch: @Launch) -> i32
+    let workspace: String = match workspace_of(env_get(WORKSPACE_VAR))
+        Ok(dir) => dir
+        Err(e) => return fail_workspace(e)
+    let dirs: Dirs = dirs_for(workspace.as_view())
+    let model: StrView = launch.model.as_view()
+    var session = session_new(model, interactive_tokens(launch), INTERACTIVE_ITERS)
     var script = match scripted_from_file(launch.scripted.as_view())
         Ok(got) => got
         Err(why) =>
             let msg: String = why.describe()
-            let shown: String = shown_text(msg.as_view(), secret)
-            print("steven: {shown.as_view()}\n")
+            print("steven: {msg.as_view()}\n")
             return EXIT_FAIL
-    run_interactive(@&session, @&script, secret, model, workspace.as_view(), config)
+    run_interactive(@&session, @&script, "", model, @dirs)
+
+# The session's directories, the workspace borrowed from the caller.
+fn dirs_for(workspace: StrView) -> Dirs
+    Dirs {
+        workspace: workspace,
+        config: config_dir_of(env_get(CONFIG_VAR)),
+        share: share_dir_of(env_get(SHARE_VAR)),
+    }
+
+fn fail_workspace(e: Errno) -> i32
+    print("steven: the current directory: {e.message()}\n")
+    EXIT_FAIL
 
 # JSON in, the HTTP request on the wire, the JSON body back. The bearer
 # stays in the header this builds; the session loop never sees it.

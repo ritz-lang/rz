@@ -51,11 +51,17 @@ REPO_ROOT = $(abspath $(HARLAND_DIR)/../..)
 SRC_LAYER_DIR = $(BUILD_DIR)/src
 SRC_LAYER_TAR = $(SRC_LAYER_DIR)/src.tar
 DEVBOX_HOME = $(BUILD_DIR)/devbox-home
-# Steven's config, packed at /home/harland/.steven: the ritz skill tree and,
-# only when the developer asks with STEVEN_PACK_ACCOUNT=1, the oauth account
-# copied from STEVEN_ACCOUNT_SRC. The token is never committed and never in
-# an image a gate, CI or anyone else builds by default. Shell mode sees it;
-# prism's home-mount hides this path until the virtio disk hang is fixed.
+# Steven's config, packed at /home/harland/.steven: only when the developer
+# asks with STEVEN_PACK_ACCOUNT=1, the oauth account copied from
+# STEVEN_ACCOUNT_SRC. The token is never committed and never in an image a
+# gate, CI or anyone else builds by default. Shell mode sees it; prism's
+# home-mount hides this path until the virtio disk hang is fixed.
+# Steven's share directory, /usr/share/steven, is what every mode sees: the
+# system prompt and the skills (projects/steven/tools/stage_share.py).
+STEVEN_SHARE = $(BUILD_DIR)/steven-share
+STEVEN_SHARE_STAMP = $(BUILD_DIR)/steven-share.stamp
+STEVEN_SHARE_SRC = $(REPO_ROOT)/projects/steven/share
+STEVEN_STAGE_SHARE = $(REPO_ROOT)/projects/steven/tools/stage_share.py
 STEVEN_HOME = $(BUILD_DIR)/steven-home
 STEVEN_HOME_STAMP = $(BUILD_DIR)/steven-home.stamp
 STEVEN_PACK_ACCOUNT ?= 0
@@ -89,6 +95,7 @@ DEVBOX_INITRAMFS = \
 	--file $(DEVBOX_ISR_O):/lib/isr_stubs.linux.o \
 	--dir $(DEVBOX_HOME):/home \
 	--dir $(STEVEN_HOME):/home/harland/.steven \
+	--dir $(STEVEN_SHARE):/usr/share/steven \
 	--file $(DOOM_WAD):/share/doom/e1m1.wad \
 	--file $(SPLASH_XRGB):/usr/share/indium/indium.xrgb \
 	--file $(INDIUM_ASSETS)/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png \
@@ -443,7 +450,7 @@ $(SPLASH_XRGB): $(INDIUM_ASSETS)/indium.png tools/prism_art.py
 # build/src/src.tar. The image is packed to a scratch file and moved in only
 # when its bytes changed (mkinitramfs.py packs reproducibly), so a mode that
 # finds the image current replaces nothing.
-$(INDIUM_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(STEVEN_HOME_STAMP) $(wildcard $(ALPINE_MINIROOTFS))
+$(INDIUM_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(STEVEN_HOME_STAMP) $(STEVEN_SHARE_STAMP) $(wildcard $(ALPINE_MINIROOTFS))
 	@$(PHASE) "=== Staging the monorepo for /src/rz ==="
 	python3 tools/src_layer.py stage --root $(REPO_ROOT) --out $(SRC_LAYER_DIR)
 	@mkdir -p $(DEVBOX_HOME)
@@ -462,16 +469,21 @@ $(STEVEN_PACK_FLAG): FORCE
 # a prerequisite (a changed token restages) and a missing one fails, naming
 # the path, never the token; otherwise the image has no account and steven
 # asks for $$STEVEN_ACCOUNT at run time.
-$(STEVEN_HOME_STAMP): $(wildcard $(RITZ_SKILL)/*.md) $(STEVEN_PACK_FLAG) $(if $(filter 1,$(STEVEN_PACK_ACCOUNT)),$(wildcard $(STEVEN_ACCOUNT_SRC)))
+$(STEVEN_HOME_STAMP): $(STEVEN_PACK_FLAG) $(if $(filter 1,$(STEVEN_PACK_ACCOUNT)),$(wildcard $(STEVEN_ACCOUNT_SRC)))
 	rm -rf $(STEVEN_HOME)
-	mkdir -p $(STEVEN_HOME)/skills/ritz
-	cp $(RITZ_SKILL)/*.md $(STEVEN_HOME)/skills/ritz/
+	mkdir -p $(STEVEN_HOME)
 	@if [ "$(STEVEN_PACK_ACCOUNT)" = 1 ]; then \
 		test -f "$(STEVEN_ACCOUNT_SRC)" || { \
 			echo "error: STEVEN_PACK_ACCOUNT=1 but $(STEVEN_ACCOUNT_SRC) is missing" >&2; exit 1; }; \
 		cp "$(STEVEN_ACCOUNT_SRC)" $(STEVEN_HOME)/account.env; \
 		chmod 600 $(STEVEN_HOME)/account.env; \
 	fi
+	touch $@
+
+# Stage /usr/share/steven: steven's system prompt, its skills and one skill
+# per page of the Ritz rule book.
+$(STEVEN_SHARE_STAMP): $(STEVEN_STAGE_SHARE) $(shell find $(STEVEN_SHARE_SRC) -type f) $(wildcard $(RITZ_SKILL)/*.md) $(REPO_ROOT)/.claude/rules/ritz.md $(REPO_ROOT)/.claude/rules/ritz-tests.md
+	python3 $(STEVEN_STAGE_SHARE) --out $(STEVEN_SHARE)
 	touch $@
 
 image: $(INDIUM_TAR)

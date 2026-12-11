@@ -450,12 +450,37 @@ PING_LEASE_WAIT_S = 60.0
 GRAB_MAX_TIME_S = 3
 GRAB_UNRESOLVED = "grab: cannot resolve"
 GRAB_RESULT_TIMEOUT_S = 30.0
+# The --steven scenario: a scripted steven session (the replies in the
+# image at STEVEN_FIXTURE, projects/steven/tools/weather_session.py) builds
+# the weather app with the guest's own rz, against the canned weather server
+# test_prism_boot.sh forwards STEVEN_SERVICE to. The session's tool cards,
+# in order, prove each step ran and the first build failed; the app, run
+# again from the shell, prints the server's line.
+STEVEN_FIXTURE = "/test/steven-weather"
+STEVEN_SERVICE = "http://10.0.2.100/"
+STEVEN_PLACE = "Ritzville"
+STEVEN_SESSION = (f"cd /tmp ; steven --scripted {STEVEN_FIXTURE}/replies.json "
+                  f"< {STEVEN_FIXTURE}/input.txt")
+STEVEN_DONE = "WEATHER_SESSION_DONE"
+STEVEN_CARDS = (
+    "tool skill harland-app",
+    "tool rz new weather",
+    "tool write weather/src/main.ritz",
+    "tool failed rz build",
+    "tool edit weather/src/main.ritz",
+    "tool rz build",
+    f"tool rz run -- {STEVEN_PLACE} {STEVEN_SERVICE}",
+)
+STEVEN_RUN = f"/tmp/weather/build/debug/weather {STEVEN_PLACE} {STEVEN_SERVICE}"
+STEVEN_WEATHER = f"{STEVEN_PLACE}: sunny +21C"
+# How long the app, run again, may take to print.
+STEVEN_RUN_TIMEOUT_S = 60.0
 # The qcodes a typed command line needs beyond a-z and 0-9.
 QCODES = {
     " ": "spc", "/": "slash", "-": "minus", ".": "dot",
     ";": "semicolon", "=": "equal", "$": "shift-4", "?": "shift-slash",
     "_": "shift-minus", "(": "shift-9", ")": "shift-0", "*": "shift-8",
-    ":": "shift-semicolon", ">": "shift-dot", "&": "shift-7",
+    ":": "shift-semicolon", ">": "shift-dot", "&": "shift-7", "<": "shift-comma",
     "|": "shift-backslash", "'": "apostrophe",
 }
 # The interactive session: a line whose output only a remote shell that ran
@@ -1422,6 +1447,20 @@ def grab_verdict(lines: list[str]) -> tuple[bool, str] | None:
     return None
 
 
+def steven_cards_problem(lines: list[str]) -> str | None:
+    """Why the screen's steven transcript is not STEVEN_CARDS in order, or
+    None when it is. A card is the whole line, so `tool rz build` is not
+    satisfied by `tool failed rz build`."""
+    at = 0
+    for want in STEVEN_CARDS:
+        while at < len(lines) and lines[at].strip() != want:
+            at += 1
+        if at == len(lines):
+            return f"no `{want}` after the cards before it"
+        at += 1
+    return None
+
+
 def last_line_is(lines: list[str], want: str) -> bool:
     shown = [line for line in lines if line]
     return bool(shown) and shown[-1] == want
@@ -2311,6 +2350,11 @@ def watch(args: argparse.Namespace) -> int:
                         phase, after_desktop = "desktop", "dash-terminal"
                         time.sleep(0.1)
                         continue
+                    if args.steven:
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
+                        phase, after_desktop = "desktop", "steven-terminal"
+                        time.sleep(0.1)
+                        continue
                     if args.panda is not None:
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
                         phase, after_desktop = "desktop", "panda-terminal"
@@ -3080,6 +3124,50 @@ def watch(args: argparse.Namespace) -> int:
                     break
                 time.sleep(0.1)
                 continue
+            if phase == "steven-terminal":
+                if terminal_ready(lines):
+                    save(shots, "steven-terminal", shot, text)
+                    print("STEVEN TERMINAL")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(STEVEN_SESSION)))
+                    phase_at = time.monotonic()
+                    phase = "steven-session"
+                time.sleep(0.1)
+                continue
+            if phase == "steven-session":
+                if any(STEVEN_DONE in line for line in lines) and last_line_is(lines, "rzsh>"):
+                    save(shots, "steven-session", shot, text)
+                    problem = steven_cards_problem(lines)
+                    if problem is not None:
+                        why = f"the steven session's tool cards: {problem}"
+                        break
+                    took = time.monotonic() - phase_at
+                    print(f"STEVEN SESSION skill, rz new, write, a failed build, edit, build, run in {took:.0f}s")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(STEVEN_RUN)))
+                    phase_at = time.monotonic()
+                    phase = "steven-run"
+                elif time.monotonic() - phase_at >= args.steven_session_s:
+                    save(shots, "steven-session", shot, text)
+                    shown = " | ".join(line for line in lines[-6:] if line.strip())
+                    why = (f"the steven session did not finish within {args.steven_session_s:.0f} s; "
+                           f"the screen ends {shown}")
+                    break
+                time.sleep(0.5)
+                continue
+            if phase == "steven-run":
+                if any(line.strip() == STEVEN_WEATHER for line in lines):
+                    save(shots, "steven-run", shot, text)
+                    print(f"STEVEN WEATHER {STEVEN_WEATHER}")
+                    print("PASS")
+                    rc = 0
+                    why = "pass"
+                    break
+                if time.monotonic() - phase_at >= STEVEN_RUN_TIMEOUT_S:
+                    save(shots, "steven-run", shot, text)
+                    shown = " | ".join(line for line in lines[-4:] if line.strip())
+                    why = f"the weather app printed no `{STEVEN_WEATHER}`; the screen ends {shown}"
+                    break
+                time.sleep(0.2)
+                continue
             if phase == "panda-terminal":
                 if terminal_ready(lines) and settled:
                     save(shots, "panda-terminal", shot, text)
@@ -3541,6 +3629,21 @@ def main(argv: list[str]) -> int:
         help="with --dash: run HOST_RPERF -s on the host, start the guest's "
              "rperf sending to it before dash, and require rperf's NET cell "
              "above 0.00 (opt-in: see DASH_NET_SECONDS)",
+    )
+    w.add_argument(
+        "--steven",
+        action="store_true",
+        help="the steven scenario: a scripted session in the terminal "
+             "fetches a skill, makes the weather app with rz new, writes it, "
+             "fails a build, fixes it, builds and runs it; the app, run "
+             "again, prints the forwarded weather server's line",
+    )
+    w.add_argument(
+        "--steven-session-s",
+        type=float,
+        default=900.0,
+        help="with --steven: how long the session may take, the guest's "
+             "first build of the app and the libraries it imports included",
     )
     w.add_argument(
         "--panda",

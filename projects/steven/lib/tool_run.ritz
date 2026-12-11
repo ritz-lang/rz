@@ -1,0 +1,414 @@
+# tool_run: the tools that start a program: command, and rz, the Ritz
+# workspace tool limited to the subcommands that touch one project.
+#
+# A run has a deadline (`timeout_s`, DEFAULT_TIMEOUT_S unless set, at most
+# MAX_TIMEOUT_S). The child's stdout and stderr are pipes polled with
+# poll(2), which Linux and Harland both give for pipe ends, so a program
+# that never exits cannot hold the turn: at the deadline it is killed and
+# the result is an error carrying the output read so far.
+#
+# The working directory is set by changing steven's own for the moment of
+# the spawn, since ritzlib.command has no per-child cwd.
+
+import ritzlib.command { Child, Command, command, find_command }
+import ritzlib.confined { ConfinedRoot }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, PollFd, POLLIN, pipe, poll }
+import ritzlib.fs { chdir, cwd, is_file, path_join }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+
+import lib.tool_core { ToolError, ToolOutcome, field_str, open_workspace }
+
+pub const DEFAULT_TIMEOUT_S: i64 = 120
+pub const MAX_TIMEOUT_S: i64 = 1800
+
+const OUTPUT_CAP: i64 = 65536
+# How long one poll waits before checking whether the child has exited.
+const POLL_SLICE_MS: i64 = 50
+const REAP_SLICE_MS: i64 = 10
+const MS_PER_S: i64 = 1000
+
+# The rz a run starts when the registry names none: Indium ships it here.
+const RZ_BIN: StrView = "/bin/rz"
+
+# Run argv in `cwd` under the workspace (the root when absent).
+pub fn run_command(root: StrView, input: @Json) -> ToolOutcome
+    match command_under(root, input)
+        Ok(ran) => ran.outcome()
+        Err(e) => e.outcome("")
+
+# Run rz with `args`. `program` is the rz to start; "" finds /bin/rz, then
+# rz on PATH.
+pub fn run_rz(root: StrView, program: StrView, input: @Json) -> ToolOutcome
+    match rz_under(root, program, input)
+        Ok(ran) => ran.outcome()
+        Err(e) => e.outcome("")
+
+fn command_under(root: StrView, input: @Json) -> Result<Ran, ToolError>
+    let argv: Vec<String> = string_list(input, "argv")?
+    let program: String = resolve_program(argv[0].as_view())?
+    run_in(root, input, program.as_view(), @argv)
+
+fn rz_under(root: StrView, configured: StrView, input: @Json) -> Result<Ran, ToolError>
+    let args: Vec<String> = string_list(input, "args")?
+    check_rz_args(@args)?
+    let program: String = rz_program(configured)?
+    var argv: Vec<String> = vec_new<String>()
+    argv.push(string_from("rz"))
+    for i in 0..args.len()
+        argv.push(string_from(args[i].as_view()))
+    run_in(root, input, program.as_view(), @argv)
+
+# Refuse a subcommand that is not one project's, and --all before any `--`
+# (after it, the arguments are the program's).
+fn check_rz_args(args: @Vec<String>) -> Result<(), ToolError>
+    let sub: StrView = args[0].as_view()
+    if not rz_allows(sub)
+        return Err(ToolError.Refused(string_from(sub)))
+    for i in 1..args.len()
+        let arg: StrView = args[i].as_view()
+        if arg.eq("--")
+            return Ok(())
+        if arg.eq("--all")
+            return Err(ToolError.Refused(string_from(arg)))
+    Ok(())
+
+fn rz_allows(sub: StrView) -> bool
+    match sub
+        "new" => true
+        "build" => true
+        "run" => true
+        "test" => true
+        "clean" => true
+        "list" => true
+        _ => false
+
+fn rz_program(configured: StrView) -> Result<String, ToolError>
+    if not configured.is_empty()
+        return Ok(string_from(configured))
+    if is_file(RZ_BIN)
+        return Ok(string_from(RZ_BIN))
+    match find_command("rz")
+        Some(path) => Ok(path)
+        None => Err(ToolError.NoRz)
+
+# The list of non-empty strings at `key`.
+fn string_list(input: @Json, key: StrView) -> Result<Vec<String>, ToolError>
+    let arr: @Json = match input.get_field(key)
+        Some(value) => value
+        None => return Err(ToolError.Missing(key))
+    if arr.array_len() < 1
+        return Err(ToolError.BadList(key))
+    var out: Vec<String> = vec_new<String>()
+    for i in 0..arr.array_len()
+        let item: @Json = match arr.get_index(i)
+            Some(found) => found
+            None => return Err(ToolError.BadList(key))
+        match item.get_string()
+            Some(text) =>
+                if text.is_empty()
+                    return Err(ToolError.BadList(key))
+                out.push(string_from(text))
+            None => return Err(ToolError.BadList(key))
+    Ok(out)
+
+fn resolve_program(name: StrView) -> Result<String, ToolError>
+    if name.contains("/")
+        return Ok(string_from(name))
+    match find_command(name)
+        Some(path) => Ok(path)
+        None => Err(ToolError.Spawn(Errno.NoEnt))
+
+# The absolute directory `cwd` names under the root; the root when absent.
+fn command_dir(root: StrView, input: @Json) -> Result<String, ToolError>
+    if root.is_empty()
+        return Err(ToolError.NoWorkspace)
+    let rel: StrView = field_str(input, "cwd").unwrap_or("")
+    if rel.is_empty()
+        return Ok(string_from(root))
+    let opened: ConfinedRoot = open_workspace(root)?
+    match opened.join(rel)
+        Ok(normal) => Ok(path_join(root, normal.as_view()))
+        Err(e) => Err(ToolError.Path(e))
+
+# `timeout_s` from the input, clamped to 1..MAX_TIMEOUT_S.
+fn timeout_of(input: @Json) -> i64
+    let asked: i64 = match input.get_field("timeout_s")
+        Some(value) => value.get_number().unwrap_or(DEFAULT_TIMEOUT_S)
+        None => DEFAULT_TIMEOUT_S
+    if asked < 1
+        return 1
+    if asked > MAX_TIMEOUT_S
+        return MAX_TIMEOUT_S
+    asked
+
+fn run_in(
+    root: StrView, input: @Json, program: StrView, argv: @Vec<String>
+) -> Result<Ran, ToolError>
+    let dir: String = command_dir(root, input)?
+    var views: Vec<StrView> = vec_new<StrView>()
+    for i in 0..argv.len()
+        views.push(argv[i].as_view())
+    capture(dir.as_view(), program, span_from_vec<StrView>(@views), timeout_of(input))
+
+# How a run ended.
+enum RunEnd
+    Exited(i32)                 # the exit code
+    TimedOut(i64)               # killed at the deadline, this many seconds in
+
+# What a run wrote, stdout then stderr, and how it ended.
+struct Ran
+    text: String
+    end: RunEnd
+
+impl Ran
+    # The tool result: the output, with `exit N` or the timeout appended
+    # when the run failed.
+    fn outcome(self: Ran) -> ToolOutcome
+        var body: String = cap_output(self.text)
+        match self.end
+            RunEnd.Exited(code) =>
+                if code == 0
+                    return ToolOutcome { text: body, is_error: false }
+                end_line(@&body)
+                format_into(@&body, "exit {code}\n")
+            RunEnd.TimedOut(secs) =>
+                end_line(@&body)
+                format_into(@&body, "timed out after {secs} s\n")
+        ToolOutcome { text: body, is_error: true }
+
+fn end_line(body: @&String)
+    if not body.as_view().is_empty() and not body.as_view().ends_with("\n")
+        body.push('\n')
+
+fn cap_output(text: String) -> String
+    if text.len() <= OUTPUT_CAP
+        return text
+    let start: i64 = text.len() - OUTPUT_CAP
+    var cut: String = string_from("[truncated]\n")
+    cut.push_str(text.as_view().skip(start))
+    cut
+
+# The pipe ends, named so a move out of pipe()'s result is explicit.
+struct PipeEnds
+    read: Fd
+    write: Fd
+
+fn open_pipe() -> Result<PipeEnds, ToolError>
+    match pipe()
+        Ok(opened) => Ok(PipeEnds { read: opened.read, write: opened.write })
+        Err(e) => Err(ToolError.Spawn(e))
+
+# Close a pipe end. A close that fails has still released the descriptor
+# (close(2)), and a pipe end has nothing to flush.
+fn shut(f: @&Fd)
+    match f.close()
+        Ok(_) => pass
+        Err(_) => pass
+
+fn close_ends(ends: @&PipeEnds)
+    shut(@&ends.read)
+    shut(@&ends.write)
+
+# The child's stdin (a pipe nobody writes), stdout and stderr.
+struct ChildPipes
+    input: PipeEnds
+    out: PipeEnds
+    err: PipeEnds
+
+# Three pipes, or none: a failure closes the ones already open.
+fn open_child_pipes() -> Result<ChildPipes, ToolError>
+    var input: PipeEnds = open_pipe()?
+    var out: PipeEnds = match open_pipe()
+        Ok(ends) => ends
+        Err(e) =>
+            close_ends(@&input)
+            return Err(e)
+    match open_pipe()
+        Ok(err) => Ok(ChildPipes { input: input, out: out, err: err })
+        Err(e) =>
+            close_ends(@&input)
+            close_ends(@&out)
+            Err(e)
+
+# Start `program` in `dir` with stdin a pipe nobody writes, read its output
+# until it exits or `limit_s` seconds pass, and kill it at the deadline.
+fn capture(
+    dir: StrView, program: StrView, args: Span<StrView>, limit_s: i64
+) -> Result<Ran, ToolError>
+    var pipes: ChildPipes = open_child_pipes()?
+    var cmd: Command = command(program, args)
+    cmd.stdin_from(@pipes.input.read)
+    cmd.stdout_to(@pipes.out.write)
+    cmd.stderr_to(@pipes.err.write)
+    let started: Result<Child, ToolError> = spawn_in(dir, @cmd)
+    close_ends(@&pipes.input)
+    shut(@&pipes.out.write)
+    shut(@&pipes.err.write)
+    var streams: Streams = Streams {
+        out: pipes.out.read,
+        err: pipes.err.read,
+        out_text: string_new(),
+        err_text: string_new(),
+    }
+    var child: Child = match started
+        Ok(c) => c
+        Err(e) =>
+            streams.close()
+            return Err(e)
+    let deadline: i64 = now_millis() + limit_s * MS_PER_S
+    let drained: Option<i32> = streams.drain(@&child, deadline)
+    streams.close()
+    let exited: Option<i32> = match drained
+        Some(code) => Some(code)
+        None => wait_until(@&child, deadline)?
+    let end: RunEnd = match exited
+        Some(code) => RunEnd.Exited(code)
+        None =>
+            stop(@&child)
+            RunEnd.TimedOut(limit_s)
+    Ok(Ran { text: join_output(streams.out_text, streams.err_text), end: end })
+
+fn spawn_in(dir: StrView, cmd: @Command) -> Result<Child, ToolError>
+    let saved: String = match cwd()
+        Ok(path) => path
+        Err(e) => return Err(ToolError.Spawn(e))
+    match chdir(dir)
+        Ok(_) => pass
+        Err(e) => return Err(ToolError.Spawn(e))
+    let started: Result<Child, Errno> = cmd.spawn()
+    # The directory steven was started in is still there: it held the
+    # process a moment ago, so going back cannot fail in a way to report.
+    match chdir(saved.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match started
+        Ok(child) => Ok(child)
+        Err(e) => Err(ToolError.Spawn(e))
+
+# The child's exit code once it exits, or None when `deadline` passes first.
+fn wait_until(child: @&Child, deadline: i64) -> Result<Option<i32>, ToolError>
+    loop
+        let state: Option<i32> = match child.try_wait()
+            Ok(found) => found
+            Err(e) => return Err(ToolError.Spawn(e))
+        match state
+            Some(code) => return Ok(Some(code))
+            None => pass
+        if now_millis() >= deadline
+            return Ok(None)
+        sleep_ms(REAP_SLICE_MS)
+
+# Kill a child past its deadline and collect it. kill fails only when the
+# child is already gone, and then the wait collects it all the same.
+fn stop(child: @&Child)
+    match child.kill()
+        Ok(_) => pass
+        Err(_) => pass
+    match child.wait()
+        Ok(_) => pass
+        Err(_) => pass
+
+# The read ends of a child's stdout and stderr, and what came through each.
+struct Streams
+    out: Fd
+    err: Fd
+    out_text: String
+    err_text: String
+
+impl Streams
+    # Read both pipes until both end, `deadline` passes, or the child exits
+    # while they are quiet: then a pipe still open is held by a program it
+    # started, which this run does not wait for. Some(the exit code) when
+    # the child was collected here.
+    fn drain(self: @&Streams, child: @&Child, deadline: i64) -> Option<i32>
+        while self.out.valid() or self.err.valid()
+            let left: i64 = deadline - now_millis()
+            if left <= 0
+                return None
+            var slice: i64 = POLL_SLICE_MS
+            if left < slice
+                slice = left
+            let read: bool = match self.read_ready(slice)
+                Ok(any) => any
+                Err(_) => return None
+            if read
+                continue
+            let state: Option<i32> = match child.try_wait()
+                Ok(found) => found
+                Err(_) => return None
+            match state
+                Some(code) =>
+                    self.read_rest()
+                    return Some(code)
+                None => pass
+        None
+
+    # Everything already in the pipes, without waiting for more.
+    fn read_rest(self: @&Streams)
+        loop
+            match self.read_ready(0)
+                Ok(any) =>
+                    if not any
+                        return
+                Err(_) => return
+
+    # Wait up to `wait_ms` for either pipe, and read once from each that is
+    # ready: Ok(true) when one was. A pipe at its end is closed.
+    fn read_ready(self: @&Streams, wait_ms: i64) -> Result<bool, Errno>
+        var fds: [2]PollFd
+        fds[0] = poll_entry(@self.out)
+        fds[1] = poll_entry(@self.err)
+        let polled: [PollFd] = @fds
+        let ready: i32 = match poll(polled, wait_ms as i32)
+            Ok(n) => n
+            Err(e) =>
+                match e
+                    Intr => return Ok(true)
+                    _ => return Err(e)
+        if ready == 0
+            return Ok(false)
+        if fds[0].revents != 0
+            read_into(@&self.out, @&self.out_text)
+        if fds[1].revents != 0
+            read_into(@&self.err, @&self.err_text)
+        Ok(true)
+
+    fn close(self: @&Streams)
+        shut(@&self.out)
+        shut(@&self.err)
+
+# The poll entry for `f`, skipped (fd -1) once it is closed.
+fn poll_entry(f: @Fd) -> PollFd
+    var fd: i32 = -1
+    if f.valid()
+        fd = f.raw()
+    PollFd { fd: fd, events: POLLIN, revents: 0 }
+
+# One read of `f` onto `text`. At its end, or on an error, `f` is closed.
+fn read_into(f: @&Fd, text: @&String)
+    var buf: [4096]u8
+    let scratch: [u8] = @buf
+    match f.read(scratch)
+        Ok(n) =>
+            if n > 0
+                text.push_span(scratch[0..n])
+                return
+        Err(_) => pass
+    shut(f)
+
+fn join_output(out_text: String, err_text: String) -> String
+    if err_text.as_view().is_empty()
+        return out_text
+    var both: String = out_text
+    end_line(@&both)
+    both.push_str(err_text.as_view())
+    both

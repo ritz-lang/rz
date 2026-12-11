@@ -121,7 +121,9 @@
 #        PRISM_STAGES=S  run only these stages, in this order (default all):
 #                        session (no serial port), serial (COM1 on a file),
 #                        ps2, virtio-gpu, vkcube, doom, dash, panda
-#                        (/bin/panda's window over ivshmem), split (`-- mode=
+#                        (/bin/panda's window over ivshmem), steven (a
+#                        scripted steven session makes, builds and runs
+#                        the weather app with the guest's rz), split (`-- mode=
 #                        prism-v2`), prismd (`-- mode=prismd`, the stress
 #                        run with PRISMD_BOOTS), home (a write and a
 #                        read-back across a reboot of one /home disk, AGAST
@@ -174,7 +176,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # image and this run's ESP, so PRISM_STAGES can run any of them alone. The
 # gate runs every stage, in this order, one boot at a time: two TCG Prism
 # guests at once slow DOOM under its pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 virtio-gpu vkcube doom dash panda split prismd home home-rebuild"
+ALL_STAGES="session serial ps2 virtio-gpu vkcube doom dash panda steven split prismd home home-rebuild"
 stages="${PRISM_STAGES:-$ALL_STAGES}"
 for stage in $stages; do
     case " $ALL_STAGES " in
@@ -186,6 +188,8 @@ done
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
 . "$PROJECTS_DIR/harland/tools/qemu_epoll.sh"
+# detect_accel, for the steven stage's choice of KVM.
+. "$PROJECTS_DIR/harland/tools/accel.sh"
 command -v python3 >/dev/null || setup_error "python3 not found"
 if [ -n "${OVMF_CODE:-}" ]; then
     [ -f "$OVMF_CODE" ] || setup_error "OVMF firmware not found: $OVMF_CODE"
@@ -224,7 +228,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial virtio-gpu vkcube doom dash panda m1 home-write home-read; do
+        for b in no-serial ps2 serial virtio-gpu vkcube doom dash panda steven m1 home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -419,6 +423,35 @@ qemu_panda+=(
     -device "ivshmem-plain,memdev=panda-mb"
 )
 
+# The steven boot: its ESP's image is the dev box's (the
+# toolchain's /lib inputs and the monorepo at /src/rz) with steven's share
+# directory and the scripted weather session, and its network forwards
+# 10.0.2.100:80 to weather_responder.py on the host, one run per connection.
+STEVEN_ESP="$WORK/steven-esp"
+STEVEN_FORWARD="guestfwd=tcp:10.0.2.100:80-cmd:python3 $SCRIPT_DIR/weather_responder.py"
+# The session compiles the app and the libraries it imports (grab, http,
+# cryptosec, libnet) on the guest: about a minute under KVM, a quarter of an
+# hour under TCG. So the steven boot runs under KVM wherever QEMU can start
+# it (harland/tools/accel.sh), and under TCG its builds and the session get
+# the budgets below. stage_steven sets them.
+STEVEN_ACCEL=()
+STEVEN_SESSION_S=0
+qemu_steven=()
+for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
+    if [ "${qemu_machine[$i]}" = "-drive" ] \
+            && [ "${qemu_machine[$((i + 1))]:-}" = "format=raw,file=fat:rw:$WORK/esp" ]; then
+        qemu_steven+=(-drive "format=raw,file=fat:rw:$STEVEN_ESP")
+        i=$((i + 1))
+        continue
+    fi
+    if [ "${qemu_machine[$i]}" = "-netdev" ] && [ "${qemu_machine[$((i + 1))]:-}" = "user,id=net0" ]; then
+        qemu_steven+=(-netdev "user,id=net0,$STEVEN_FORWARD")
+        i=$((i + 1))
+        continue
+    fi
+    qemu_steven+=("${qemu_machine[$i]}")
+done
+
 # The accelerator flags PRISM_ACCEL asks for: none for TCG, -enable-kvm for KVM.
 accel=()
 [ "${PRISM_ACCEL:-tcg}" = "kvm" ] && accel=(-enable-kvm)
@@ -446,11 +479,18 @@ boot() {
         vk=(--panda "$PANDA_SHM")
         machine=("${qemu_panda[@]}")
     fi
+    local timeout="$TIMEOUT" boot_accel=(${accel[@]+"${accel[@]}"})
+    if [ "$scenario" = "steven" ]; then
+        vk=(--steven --steven-session-s "$STEVEN_SESSION_S")
+        machine=("${qemu_steven[@]}")
+        timeout=$((TIMEOUT + STEVEN_SESSION_S))
+        boot_accel=(${STEVEN_ACCEL[@]+"${STEVEN_ACCEL[@]}"})
+    fi
     # The M1.5 and prismd stages rewrite the ESP's cmdline.
     printf '%s\n' "$PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
-        --shots "$dir" --timeout "$TIMEOUT" ${vk[@]+"${vk[@]}"} -- \
-        qemu-system-x86_64 -audio none ${accel[@]+"${accel[@]}"} "${machine[@]}" -serial "$serial" -display none
+        --shots "$dir" --timeout "$timeout" ${vk[@]+"${vk[@]}"} -- \
+        qemu-system-x86_64 -audio none ${boot_accel[@]+"${boot_accel[@]}"} "${machine[@]}" -serial "$serial" -display none
 }
 
 # One boot of the /home-persistence machine (qemu_home): `write` logs in and
@@ -933,6 +973,60 @@ stage_panda() {
     done
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: panda's window shows its frame, a drag over it leaves its terminal quiet, and q takes it down"
+}
+
+# steven from the terminal: a scripted session, fed the
+# replies projects/steven/tools/weather_session.py writes, fetches the
+# harland-app skill from /usr/share/steven, makes the weather app with
+# `rz new`, writes it with a Rust habit the compiler refuses, builds and
+# fails, fixes it with `edit`, builds it with the guest's own toolchain and
+# runs it; the app, run again from the shell, prints the forwarded server's
+# line.
+stage_steven() {
+    local rc=0 out marker
+    local build_timeout=600
+    [ -f "$INITRAMFS_BIN/steven.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/steven.elf" >&2; return 1; }
+    if [ "${PRISM_ACCEL:-tcg}" != "kvm" ]; then
+        detect_accel
+    fi
+    if [ "${PRISM_ACCEL:-tcg}" = "kvm" ] || [ "$ACCEL" = "kvm" ]; then
+        echo "steven boot: KVM"
+        STEVEN_ACCEL=(-enable-kvm)
+        STEVEN_SESSION_S=900
+    else
+        echo "steven boot: TCG ($ACCEL_WHY)"
+        STEVEN_ACCEL=()
+        STEVEN_SESSION_S=3600
+        build_timeout=1800
+    fi
+    mkdir -p "$STEVEN_ESP/EFI/BOOT" "$STEVEN_ESP/harland" "$WORK/steven-weather"
+    python3 "$PROJECTS_DIR/steven/tools/stage_share.py" --out "$WORK/steven-share" \
+        || { echo "FAIL: steven's share directory did not stage" >&2; return 1; }
+    python3 "$PROJECTS_DIR/steven/tools/weather_session.py" --out "$WORK/steven-weather" \
+            --build-timeout "$build_timeout" \
+        || { echo "FAIL: the scripted weather session was not written" >&2; return 1; }
+    python3 "$INDIUM_DIR/tools/src_layer.py" stage --root "$PROJECTS_DIR/.." --out "$WORK/steven-src" >/dev/null \
+        || { echo "FAIL: the /src/rz layer did not stage" >&2; return 1; }
+    pack_initramfs "$STEVEN_ESP/harland/initramfs.tar" \
+            --file "$PROJECTS_DIR/ritz/runtime/ritz_start.harland.x86_64.o:/lib/ritz_start.o" \
+            --file "$PROJECTS_DIR/ritz/runtime/harland/linker_pie.ld:/lib/linker_pie.ld" \
+            --dir "$WORK/steven-share:/usr/share/steven" \
+            --dir "$WORK/steven-weather:/test/steven-weather" \
+            --layer "$WORK/steven-src/src.tar" \
+        || { echo "FAIL: mkinitramfs failed for the steven image" >&2; return 1; }
+    cp "$LOADER_EFI" "$STEVEN_ESP/EFI/BOOT/BOOTX64.EFI"
+    cp "$KERNEL_ELF" "$STEVEN_ESP/harland/kernel.elf"
+    printf '%s\n' "$PRISM_CMDLINE" > "$STEVEN_ESP/harland/cmdline"
+    out="$(boot steven none steven)" || rc=1
+    printf '%s\n' "$out"
+    for marker in "STEVEN SESSION" "STEVEN WEATHER"; do
+        if ! printf '%s\n' "$out" | grep -qF "$marker"; then
+            echo "FAIL: the steven boot did not report '$marker' (AGAST #6270)" >&2
+            rc=1
+        fi
+    done
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: a scripted steven session in the Prism terminal made, built (after a failed build and an edit) and ran the weather app with the guest's toolchain, and the app printed the weather"
 }
 
 stage_split() {

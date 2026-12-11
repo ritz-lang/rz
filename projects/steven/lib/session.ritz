@@ -17,7 +17,8 @@ import lib.api {
 }
 import lib.encode { encode_messages }
 import lib.skills { SkillBook, load_skill_tree, skill_book_new }
-import lib.tools { Registry, ToolOutcome, registry_new }
+import lib.tool_core { ToolOutcome }
+import lib.tools { Registry, SKILL_TOOL, registry_new }
 import lib.transport { Transport }
 
 # The system string a turn starts from when the caller sets none.
@@ -83,6 +84,22 @@ impl Session
     pub fn add_command(self: @&Session)
         self.tools.add_command()
 
+    # Offer the `skill` tool, answered from this session's skills.
+    pub fn add_skill_tool(self: @&Session)
+        self.tools.add_skill()
+
+    pub fn add_list(self: @&Session)
+        self.tools.add_list()
+
+    pub fn add_grep(self: @&Session)
+        self.tools.add_grep()
+
+    pub fn add_edit(self: @&Session)
+        self.tools.add_edit()
+
+    pub fn add_rz(self: @&Session)
+        self.tools.add_rz()
+
     # The directory read and write are confined to.
     pub fn set_root(self: @&Session, root: StrView)
         self.tools.set_root(root)
@@ -95,9 +112,13 @@ impl Session
     pub fn load_skills(self: @&Session, dir: StrView) -> i64
         load_skill_tree(@&self.skills, dir)
 
-    # Keep `text` when it is a skill file. False when it is not.
+    # Keep `text` when it is a skill file whose name is not loaded yet.
     pub fn add_skill(self: @&Session, text: StrView) -> bool
         self.skills.add_text(text)
+
+    # One `- name: description` line per loaded skill.
+    pub fn skill_listing(self: @Session) -> String
+        self.skills.listing()
 
     # Append a user turn whose only content is `text`.
     pub fn push_user(self: @&Session, text: StrView)
@@ -166,7 +187,7 @@ pub fn run_user_turn_traced<T: Transport, R: TurnTrace>(
         let stop: StopKind = reply.stop
         let text: String = reply.text()
         let results: Vec<Block> = match stop
-            StopKind.ToolUse => execute_tools(@session.tools, @reply.blocks, trace)
+            StopKind.ToolUse => execute_tools(session, @reply.blocks, trace)
             _ => vec_new<Block>()
         let ran: bool = results.len() > 0
         session.turns.push(Turn { role: Role.Assistant, blocks: reply.blocks })
@@ -189,25 +210,25 @@ fn system_text(session: @Session, user_text: StrView) -> String
     out
 
 fn execute_tools<R: TurnTrace>(
-    tools: @Registry, blocks: @Vec<Block>, trace: @&R
+    session: @Session, blocks: @Vec<Block>, trace: @&R
 ) -> Vec<Block>
     var out: Vec<Block> = vec_new<Block>()
     for i in 0..blocks.len()
-        match one_result(tools, @blocks[i], trace)
+        match one_result(session, @blocks[i], trace)
             Some(block) => out.push(block)
             None => pass
     out
 
 # The tool_result for `block`, or None when it is not a tool_use. Input that
 # does not parse still gets an error result, so every id is answered.
-fn one_result<R: TurnTrace>(tools: @Registry, block: @Block, trace: @&R) -> Option<Block>
+fn one_result<R: TurnTrace>(session: @Session, block: @Block, trace: @&R) -> Option<Block>
     let name: StrView = match block.tool_name()
         Some(n) => n
         None => return None
     let outcome: ToolOutcome = match tool_input(block)
         Some(input) =>
             let detail: String = input_detail(name, @input)
-            let ran: ToolOutcome = tools.run(name, @input)
+            let ran: ToolOutcome = run_tool(session, name, @input)
             trace.on_tool(name, detail.as_view(), ran.is_error)
             ran
         None =>
@@ -219,34 +240,74 @@ fn one_result<R: TurnTrace>(tools: @Registry, block: @Block, trace: @&R) -> Opti
         is_error: outcome.is_error,
     })
 
-# A short label for the tool card: the path, or the program and its arguments.
-fn input_detail(name: StrView, input: @Json) -> String
-    if name.eq("command")
-        return argv_detail(input)
-    match input.get_field("path")
-        Some(value) =>
-            match value.get_string()
-                Some(text) => string_from(clip(text))
-                None => string_new()
-        None => string_new()
+# `skill` is answered from the session's book; every other name goes to
+# the registry.
+fn run_tool(session: @Session, name: StrView, input: @Json) -> ToolOutcome
+    if name.eq(SKILL_TOOL) and session.tools.has(SKILL_TOOL)
+        return skill_outcome(@session.skills, input)
+    session.tools.run(name, input)
 
-fn argv_detail(input: @Json) -> String
-    let arr: @Json = match input.get_field("argv")
+# The body of the skill `input` names, or an error result that lists the
+# skills there are.
+fn skill_outcome(book: @SkillBook, input: @Json) -> ToolOutcome
+    let name: StrView = match input.get_field("name")
+        Some(value) => value.get_string().unwrap_or("")
+        None => ""
+    match book.find(name)
+        Some(skill) => ToolOutcome { text: skill.body.clone(), is_error: false }
+        None =>
+            let known: String = book.listing()
+            var text: String = string_new()
+            format_into(@&text, "no skill named '{name}'. The skills are:\n{known.as_view()}")
+            ToolOutcome { text: text, is_error: true }
+
+# A short label for the tool card: the path, the program and its
+# arguments, or what a search looks for and where.
+fn input_detail(name: StrView, input: @Json) -> String
+    match name
+        "command" => words_detail(input, "argv")
+        "rz" => words_detail(input, "args")
+        "grep" => grep_detail(input)
+        "list" => list_detail(input)
+        "skill" => string_from(clip(input_str(input, "name")))
+        _ => string_from(clip(input_str(input, "path")))
+
+fn input_str(input: @Json, key: StrView) -> StrView
+    match input.get_field(key)
+        Some(value) => value.get_string().unwrap_or("")
+        None => ""
+
+fn grep_detail(input: @Json) -> String
+    var out: String = string_from(input_str(input, "pattern"))
+    let path: StrView = input_str(input, "path")
+    if not path.is_empty()
+        format_into(@&out, " in {path}")
+    string_from(clip(out.as_view()))
+
+fn list_detail(input: @Json) -> String
+    let path: StrView = input_str(input, "path")
+    let glob: StrView = input_str(input, "glob")
+    var out: String = string_from(path)
+    if not path.is_empty() and not glob.is_empty()
+        out.push(' ')
+    out.push_str(glob)
+    string_from(clip(out.as_view()))
+
+# The strings of the list at `key`, space-separated.
+fn words_detail(input: @Json, key: StrView) -> String
+    let arr: @Json = match input.get_field(key)
         Some(value) => value
         None => return string_new()
     var out: String = string_new()
-    var i: i64 = 0
-    while i < arr.array_len()
-        match arr.get_index(i)
-            Some(item) =>
-                match item.get_string()
-                    Some(text) =>
-                        if not out.is_empty()
-                            out.push(' ')
-                        out.push_str(text)
-                    None => pass
-            None => pass
-        i += 1
+    for i in 0..arr.array_len()
+        let word: StrView = match arr.get_index(i)
+            Some(item) => item.get_string().unwrap_or("")
+            None => ""
+        if word.is_empty()
+            continue
+        if not out.is_empty()
+            out.push(' ')
+        out.push_str(word)
     string_from(clip(out.as_view()))
 
 const DETAIL_MAX: i64 = 160

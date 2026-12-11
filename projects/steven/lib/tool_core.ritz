@@ -1,0 +1,151 @@
+# tool_core: what every tool shares: its outcome, why it failed, how it
+# reads its JSON input, and how it reaches the workspace.
+#
+# Every path a tool takes is relative to the workspace root and goes through
+# ritzlib.confined, so an absolute path, an empty or `..` component, or a
+# symlink is an error result, not a path the kernel follows.
+
+import ritzlib.confined { ConfineError, ConfinedRoot, confined_root_open }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.json { Json }
+import ritzlib.option { Option }
+import ritzlib.regex { RegexError }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { O_DIRECTORY, O_RDONLY }
+
+# What a tool returned. `is_error` is the tool_result flag.
+pub struct ToolOutcome
+    text: String
+    is_error: bool
+
+# A successful result carrying `text`.
+pub fn tool_ok(text: String) -> ToolOutcome
+    ToolOutcome { text: text, is_error: false }
+
+# Why a tool did not do its work. Its text is the tool_result.
+pub enum ToolError
+    NoWorkspace                 # set_root was never called
+    Missing(StrView)            # the input lacks this field
+    BadList(StrView)            # this field is not a non-empty list of strings
+    Workspace(Errno)            # the root directory would not open
+    Path(ConfineError)          # the path is not one under the root
+    Io(Errno)                   # the file would not read or write
+    Spawn(Errno)                # the program would not start
+    BadPattern(RegexError)      # grep's pattern does not compile
+    EmptyOld                    # edit's `old` is empty
+    NotFound                    # edit's `old` is not in the file
+    Ambiguous(i64)              # edit's `old` is in the file this many times
+    Refused(String)             # an rz argument the tool does not run
+    NoRz                        # neither /bin/rz nor rz on PATH
+
+impl ToolError
+    # The error result. `rel` is the path the input named, or "".
+    pub fn outcome(self: ToolError, rel: StrView) -> ToolOutcome
+        var text: String = string_new()
+        match self
+            ToolError.NoWorkspace => text.push_str("no workspace")
+            ToolError.Missing(field) => format_into(@&text, "missing input: {field}")
+            ToolError.BadList(field) =>
+                format_into(@&text, "{field} must be a non-empty list of strings")
+            ToolError.Workspace(e) =>
+                format_into(@&text, "cannot open the workspace: {e.message()}")
+            ToolError.Path(e) => format_into(@&text, "{rel}: {confine_text(e)}")
+            ToolError.Io(e) => format_into(@&text, "{rel}: {e.message()}")
+            ToolError.Spawn(e) => format_into(@&text, "cannot run the program: {e.message()}")
+            ToolError.BadPattern(e) => format_into(@&text, "bad pattern: {e.message()}")
+            ToolError.EmptyOld => text.push_str("old must not be empty")
+            ToolError.NotFound => format_into(@&text, "{rel}: old text not found")
+            ToolError.Ambiguous(n) =>
+                format_into(@&text, "{rel}: old text occurs {n} times; ")
+                text.push_str("add context to make it unique, or set replace_all")
+            ToolError.Refused(arg) =>
+                format_into(@&text, "rz {arg.as_view()} is not allowed here: ")
+                text.push_str("use new, build, run, test, clean or list, without --all")
+            ToolError.NoRz => text.push_str("rz is not installed: no /bin/rz and no rz on PATH")
+        ToolOutcome { text: text, is_error: true }
+
+fn confine_text(e: ConfineError) -> StrView
+    match e
+        ConfineError.Absolute => "an absolute path escapes the workspace"
+        ConfineError.Escape => "a `..` component escapes the workspace"
+        ConfineError.Empty => "an empty path component"
+        ConfineError.Nul => "a NUL byte in the path"
+        ConfineError.Denied => "a denied path component"
+        ConfineError.Symlink => "a symlink is not followed"
+        ConfineError.TooLong => "the path is too long"
+        ConfineError.NoMem => "out of memory"
+        ConfineError.Io(errno) => errno.message()
+
+# The string field `key`, or None when it is absent or not a string.
+pub fn field_str(input: @Json, key: StrView) -> Option<StrView>
+    match input.get_field(key)
+        Some(v) => v.get_string()
+        None => None
+
+# The bool field `key`; false when it is absent or not a bool.
+pub fn field_flag(input: @Json, key: StrView) -> bool
+    match input.get_field(key)
+        Some(v) => v.get_bool().unwrap_or(false)
+        None => false
+
+# The string field `key`, which the tool cannot run without.
+pub fn need(input: @Json, key: StrView) -> Result<StrView, ToolError>
+    match field_str(input, key)
+        Some(v) => Ok(v)
+        None => Err(ToolError.Missing(key))
+
+# The workspace root, opened for confined walks.
+pub fn open_workspace(root: StrView) -> Result<ConfinedRoot, ToolError>
+    if root.is_empty()
+        return Err(ToolError.NoWorkspace)
+    match confined_root_open(root)
+        Ok(opened) => Ok(opened)
+        Err(e) => Err(ToolError.Workspace(e))
+
+# A path under the root, checked: its normal relative form ("" for the root
+# itself) and whether it is a directory.
+pub struct Located
+    rel: String
+    is_dir: bool
+
+# Where `rel` is under `root`. "" and "." are the root. Every component is
+# opened without following a link, so a symlink anywhere on the path, a
+# missing name, `..` or an absolute path is an error.
+pub fn locate(root: StrView, rel: StrView) -> Result<Located, ToolError>
+    let opened: ConfinedRoot = open_workspace(root)?
+    if rel.is_empty() or rel.eq(".")
+        return Ok(Located { rel: string_new(), is_dir: true })
+    let normal: String = match opened.join(rel)
+        Ok(path) => path
+        Err(e) => return Err(ToolError.Path(e))
+    match opened.open_file(normal.as_view(), O_RDONLY | O_DIRECTORY)
+        Ok(fd) =>
+            release(fd)
+            return Ok(Located { rel: normal, is_dir: true })
+        Err(e) =>
+            if not is_not_dir(@e)
+                return Err(ToolError.Path(e))
+    match opened.open_file(normal.as_view(), O_RDONLY)
+        Ok(fd) =>
+            release(fd)
+            Ok(Located { rel: normal, is_dir: false })
+        Err(e) => Err(ToolError.Path(e))
+
+# Close a descriptor opened only to check its path. Nothing was read or
+# written through it, so a failed close loses nothing.
+fn release(fd: Fd)
+    var owned: Fd = fd
+    match owned.close()
+        Ok(_) => pass
+        Err(_) => pass
+
+fn is_not_dir(e: @ConfineError) -> bool
+    match *e
+        ConfineError.Io(err) =>
+            match err
+                NotDir => true
+                _ => false
+        _ => false

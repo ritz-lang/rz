@@ -3,8 +3,8 @@
 Stages an image root the way Indium lays one out (/bin's compiler, assembler
 and linker, /lib's start object and linker script, /share/ritzlib, and the
 monorepo at /src/rz), writes the package `rz new weather` makes on the dev
-box with a main that fetches a URL through grab and libnet, neither of
-which its manifest names, and builds it with `rz build --image-root`: the
+box with the main steven's harland-app skill teaches, which fetches a URL
+through grab and libnet, neither of which its manifest names, and builds it with `rz build --image-root`: the
 same plan the guest runs.
 
     python3 test/test_guest_image.py path/to/rz
@@ -16,6 +16,7 @@ host tool the image needs has not been built.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -36,31 +37,15 @@ IMAGE = {
     "src/rz": ROOT,
 }
 
-APP = """\
-# weather: fetch a URL with grab over Harland's TCP and print the body.
+# The program the image teaches: steven's harland-app skill, the weather app
+# a session on Indium writes. Building it here keeps the skill compiling.
+SKILL = PROJECTS / "steven/share/skills/harland-app/SKILL.md"
 
-import ritzlib.fmt
-import ritzlib.span { Span }
-import ritzlib.strview { StrView }
 
-import grab.fetch { fetch }
-import grab.harland_dial { HarlandStream, dial_harland }
-import grab.options { Options }
-import libnet.resolve_client { lookup_host }
-
-const DEFAULT_URL: StrView = "http://wttr.in/?format=3"
-
-pub fn main(args: Span<StrView>) -> i32
-    let url: StrView = if args.len > 1 then args[1] else DEFAULT_URL
-    let opts: Options = Options.for_url(url)
-    match fetch<HarlandStream>(url, @opts, dial_harland, lookup_host)
-        Ok(got) =>
-            print("{got.body.as_view()}")
-            0
-        Err(e) =>
-            eprint("weather: {e.describe().as_view()}\\n")
-            1
-"""
+def app_source() -> str | None:
+    """The skill's ritz block, or None when it has none."""
+    m = re.search(r"```ritz\n(.*?)```", SKILL.read_text(), re.S)
+    return m.group(1) if m else None
 
 
 def manifest(image: Path) -> str:
@@ -106,7 +91,11 @@ def main() -> int:
         app = Path(tmp) / "weather"
         (app / "src").mkdir(parents=True)
         (app / "ritz.toml").write_text(manifest(image))
-        (app / "src" / "main.ritz").write_text(APP)
+        source = app_source()
+        if source is None:
+            print(f"FAIL: {SKILL} has no ritz block")
+            return 1
+        (app / "src" / "main.ritz").write_text(source)
         env = {k: v for k, v in os.environ.items() if k != "RITZ_PATH"}
         run = subprocess.run(
             [str(rz), "build", "--image-root", str(image)],

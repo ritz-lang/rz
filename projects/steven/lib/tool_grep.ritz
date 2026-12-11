@@ -1,0 +1,126 @@
+# tool_grep: search workspace files for lines matching a POSIX extended
+# regular expression, as `path:line:text`.
+#
+# The pattern is matched against each line on its own, so `^` and `$` anchor
+# at the line's ends. A file with a NUL byte is binary and is skipped, and
+# so is one larger than GREP_FILE_MAX. The output stops at GREP_LINE_CAP
+# lines or GREP_BYTE_CAP bytes, whichever comes first, and says so.
+
+import ritzlib.confined { ConfinedRoot }
+import ritzlib.fd { Fd }
+import ritzlib.fs.walk { MAX_WALK_DEPTH }
+import ritzlib.json { Json }
+import ritzlib.regex { Regex, RegexCase, RegexSyntax, regex_compile_with }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { O_RDONLY }
+
+import lib.tool_core {
+    Located, ToolError, ToolOutcome, field_flag, field_str, locate, need, open_workspace, tool_ok,
+}
+import lib.tool_fs { PathFilter, TreeEntry, TreeWalk, path_filter, tree_walk }
+
+# The most matching lines one search returns.
+pub const GREP_LINE_CAP: i64 = 200
+# The most bytes of matching lines one search returns.
+pub const GREP_BYTE_CAP: i64 = 32768
+# A matched line longer than this is cut, so one minified file can't fill the cap.
+const GREP_TEXT_MAX: i64 = 240
+const GREP_FILE_MAX: i64 = 4194304
+
+# The matching lines under `path` (the root when absent), or the error.
+pub fn run_grep(root: StrView, input: @Json) -> ToolOutcome
+    let rel: StrView = field_str(input, "path").unwrap_or("")
+    match grep_under(root, input)
+        Ok(text) => tool_ok(text)
+        Err(e) => e.outcome(rel)
+
+# The lines found so far, and whether a cap cut the search short.
+struct Found
+    text: String
+    lines: i64
+    full: bool
+
+impl Found
+    # Keep one match, or mark the search full when it would pass a cap.
+    fn add(self: @&Found, rel: StrView, line_no: i64, line: StrView)
+        let shown: StrView = line.take(GREP_TEXT_MAX)
+        var entry: String = string_new()
+        format_into(@&entry, "{rel}:{line_no}:{shown}\n")
+        if self.lines == GREP_LINE_CAP or self.text.len() + entry.len() > GREP_BYTE_CAP
+            self.full = true
+            return
+        self.text.push_str(entry.as_view())
+        self.lines += 1
+
+    fn finish(self: Found) -> String
+        let lines: i64 = self.lines
+        let full: bool = self.full
+        if lines == 0
+            return string_from("no matches")
+        var out: String = self.text
+        if full
+            format_into(@&out, "[stopped at {lines} lines]\n")
+        out
+
+fn grep_under(root: StrView, input: @Json) -> Result<String, ToolError>
+    let pattern: StrView = need(input, "pattern")?
+    var case: RegexCase = RegexCase.Respect
+    if field_flag(input, "ignore_case")
+        case = RegexCase.Ignore
+    let re: Regex = match regex_compile_with(pattern, RegexSyntax.Extended, case)
+        Ok(compiled) => compiled
+        Err(e) => return Err(ToolError.BadPattern(e))
+    let target: Located = locate(root, field_str(input, "path").unwrap_or(""))?
+    let opened: ConfinedRoot = open_workspace(root)?
+    var found: Found = Found { text: string_new(), lines: 0, full: false }
+    if not target.is_dir
+        search_file(@opened, target.rel.as_view(), @re, @&found)?
+        return Ok(found.finish())
+    let filter: PathFilter = path_filter(field_str(input, "glob"))
+    var walk: TreeWalk = tree_walk(root, @target, MAX_WALK_DEPTH)
+    while not found.full
+        let entry: TreeEntry = match walk.next()
+            Some(e) => e
+            None => break
+        if entry.is_dir or not filter.admits(entry.rel.as_view())
+            continue
+        # One unreadable file in a tree does not end the search: the rest
+        # is still worth reporting.
+        match search_file(@opened, entry.rel.as_view(), @re, @&found)
+            Ok(_) => pass
+            Err(_) => pass
+    Ok(found.finish())
+
+# Add the matching lines of the text file at `rel` to `found`. A binary or
+# oversized file adds nothing.
+fn search_file(
+    root: @ConfinedRoot, rel: StrView, re: @Regex, found: @&Found
+) -> Result<(), ToolError>
+    var file: Fd = match root.open_file(rel, O_RDONLY)
+        Ok(fd) => fd
+        Err(e) => return Err(ToolError.Path(e))
+    defer file.close()
+    match file.stat()
+        Ok(st) =>
+            if st.byte_size() > GREP_FILE_MAX
+                return Ok(())
+        Err(e) => return Err(ToolError.Io(e))
+    var text: String = string_new()
+    match file.read_to_end(@&text)
+        Ok(_) => pass
+        Err(e) => return Err(ToolError.Io(e))
+    let body: StrView = text.as_view()
+    if body.find_byte(0) < body.len
+        return Ok(())
+    var rest: StrView = body
+    var line_no: i64 = 1
+    while not rest.is_empty() and not found.full
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(end)
+        if re.is_match(line.as_bytes())
+            found.add(rel, line_no, line)
+        rest = rest.skip(end + 1)
+        line_no += 1
+    Ok(())

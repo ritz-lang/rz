@@ -1,10 +1,11 @@
 # A skill file's body is instructions, and only for a turn that names it.
 import ritzlib.json { Json, json_parse }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import lib.session { Session, run_user_turn, session_new }
 import lib.scripted { Scripted, scripted_new }
-import lib.skills { parse_skill }
+import lib.skills { SkillBook, parse_skill, skill_book_new }
 
 const REVIEW: StrView = "---\nname: review\ndescription: Review a change\n---\nINSTRUCTIONS_FOR_REVIEW_SKILL\n"
 const NOTE: StrView = "This file has no frontmatter.\nINSTRUCTIONS_WITHOUT_FRONTMATTER\n"
@@ -82,3 +83,109 @@ fn test_parse_skill_reads_frontmatter_and_refuses_a_note() -> i32
             assert false, "an empty name is not a skill"
         None => pass
     0
+
+const REVIEW_AGAIN: StrView = "---\nname: review\ndescription: A later review\n---\nSHADOWED_BODY\n"
+const SKILL_CALL: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"k1\",\"name\":\"skill\",\"input\":{\"name\":\"review\"}},{\"type\":\"tool_use\",\"id\":\"k2\",\"name\":\"skill\",\"input\":{\"name\":\"nope\"}}],\"stop_reason\":\"tool_use\"}"
+
+[[test]]
+fn test_skill_book_keeps_the_first_skill_of_a_name_and_lists_each() -> i32
+    var book: SkillBook = skill_book_new()
+    assert book.add_text(REVIEW), "the first review is kept"
+    assert not book.add_text(REVIEW_AGAIN), "a later skill of the same name is not"
+    assert book.add_text(QUOTED), "another name is kept"
+    assert book.len() == 2
+    match book.find("review")
+        Some(skill) =>
+            assert skill.body.as_view().eq("INSTRUCTIONS_FOR_REVIEW_SKILL"), "the first body"
+        None =>
+            assert false, "review is in the book"
+    assert book.find("nope").is_none(), "an unknown name"
+    let listing: String = book.listing()
+    assert listing.as_view().eq("- review: Review a change\n- quoted: a quoted skill\n")
+    let empty: SkillBook = skill_book_new()
+    assert empty.listing().as_view().is_empty(), "no skills, no listing"
+    0
+
+# The model asks for a skill by name: the body comes back as the tool result,
+# and an unknown name is an error result naming what exists.
+[[test]]
+fn test_skill_tool_returns_the_body_and_refuses_an_unknown_name() -> i32
+    var session: Session = session_new("test-model", 16, 3)
+    session.add_skill_tool()
+    assert session.add_skill(REVIEW), "review is a skill"
+    assert session.skill_listing().as_view().eq("- review: Review a change\n")
+    var transport: Scripted = scripted_new()
+    transport.push_reply(SKILL_CALL)
+    transport.push_reply(END_REPLY)
+    match run_user_turn(@&session, @&transport, "how do I review?")
+        Ok(text) =>
+            assert text.as_view().eq("done"), "the turn finishes"
+        Err(_) =>
+            assert false, "the turn finishes"
+    match json_parse(transport.request(0))
+        Ok(root) =>
+            assert offers_tool(@root, "skill"), "the skill tool is offered"
+        Err(_) =>
+            assert false, "the first request is json"
+    match json_parse(transport.request(1))
+        Ok(root) =>
+            let found: ToolAnswer = answer_of(@root, "k1")
+            assert found.text.as_view().eq("INSTRUCTIONS_FOR_REVIEW_SKILL"), "the body"
+            assert not found.is_error, "a known skill is not an error"
+            let missing: ToolAnswer = answer_of(@root, "k2")
+            assert missing.is_error, "an unknown skill is an error"
+            assert missing.text.as_view().contains("nope"), "the error names the request"
+            assert missing.text.as_view().contains("review"), "and lists the skills that exist"
+        Err(_) =>
+            assert false, "the follow-up is json"
+    0
+
+# True when the request offers a tool named `name`.
+fn offers_tool(root: @Json, name: StrView) -> bool
+    let tools: @Json = match root.get_field("tools")
+        Some(found) => found
+        None => return false
+    for i in 0..tools.array_len()
+        let tool: @Json = match tools.get_index(i)
+            Some(found) => found
+            None => continue
+        match tool.get_field("name")
+            Some(value) =>
+                if value.get_string().unwrap_or("").eq(name)
+                    return true
+            None => pass
+    false
+
+struct ToolAnswer
+    text: String
+    is_error: bool
+
+# The tool_result answering `id` in the request's last message.
+fn answer_of(root: @Json, id: StrView) -> ToolAnswer
+    let none: ToolAnswer = ToolAnswer { text: string_new(), is_error: false }
+    let messages: @Json = match root.get_field("messages")
+        Some(found) => found
+        None => return none
+    let last: @Json = match messages.get_index(messages.array_len() - 1)
+        Some(found) => found
+        None => return none
+    let content: @Json = match last.get_field("content")
+        Some(found) => found
+        None => return none
+    for i in 0..content.array_len()
+        let block: @Json = match content.get_index(i)
+            Some(found) => found
+            None => continue
+        let use_id: StrView = match block.get_field("tool_use_id")
+            Some(value) => value.get_string().unwrap_or("")
+            None => ""
+        if not use_id.eq(id)
+            continue
+        let text: StrView = match block.get_field("content")
+            Some(value) => value.get_string().unwrap_or("")
+            None => ""
+        let failed: bool = match block.get_field("is_error")
+            Some(value) => value.get_bool().unwrap_or(false)
+            None => false
+        return ToolAnswer { text: string_from(text), is_error: failed }
+    none

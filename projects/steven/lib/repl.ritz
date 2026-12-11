@@ -3,9 +3,11 @@
 # No positional prompt starts this. A turn runs the tools, then prints the
 # assistant text. `exit` or `/exit` leaves without a model call. On a
 # terminal the screen is the full-screen session; on a pipe it is a framed
-# transcript. The bearer is redacted by the screen and is never printed here.
+# transcript. `/skills` lists the loaded skills without a model call. The
+# bearer is redacted by the screen and is never printed here.
 
 import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.fs { path_join, read_file }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
@@ -122,17 +124,44 @@ pub fn interactive_tokens(launch: @Launch) -> i64
         return launch.max_tokens
     INTERACTIVE_TOKENS
 
+# The directories an interactive session works with.
+pub struct Dirs
+    workspace: StrView          # where the tools read, write and run
+    config: StrView             # the account, and skills the user installed
+    share: StrView              # system.md and the skills the image ships
+
+# The system prompt when the share directory has no system.md.
+const BUILTIN_SYSTEM: StrView = "You are Steven, a coding assistant. Use the tools to read and write files and to run programs. Finish a turn by answering in plain text once the tools have done the work.\n"
+
+const SYSTEM_FILE: StrView = "system.md"
+const WORKSPACE_SKILLS: StrView = ".steven/skills"
+const SHARE_SKILLS: StrView = "skills"
+
 # Register the tools, point them at the workspace and the config directory,
-# and install the system prompt. Returns how many skills were loaded.
-pub fn arm_session(session: @&Session, workspace: StrView, config: StrView) -> i64
-    session.set_root(workspace)
-    session.set_config(config)
+# load the skills (the workspace's .steven/skills, then the config
+# directory, then the share's skills/; the first skill of a name wins) and
+# install the system prompt. Returns how many skills were loaded.
+pub fn arm_session(session: @&Session, dirs: @Dirs) -> i64
+    session.set_root(dirs.workspace)
+    session.set_config(dirs.config)
     session.add_read()
     session.add_write()
     session.add_command()
-    let prompt: String = interactive_system(workspace, config)
+    session.add_list()
+    session.add_grep()
+    session.add_edit()
+    session.add_rz()
+    session.add_skill_tool()
+    let local: String = path_join(dirs.workspace, WORKSPACE_SKILLS)
+    let shared: String = path_join(dirs.share, SHARE_SKILLS)
+    var loaded: i64 = session.load_skills(local.as_view())
+    loaded += session.load_skills(dirs.config)
+    loaded += session.load_skills(shared.as_view())
+    let listing: String = session.skill_listing()
+    let base: String = system_base(dirs.share)
+    let prompt: String = interactive_system(dirs, base.as_view(), listing.as_view())
     session.set_system(prompt.as_view())
-    session.load_skills(config)
+    loaded
 
 # Run the interactive session until the user leaves or the input ends.
 # `secret` redacts what is printed; it is not sent anywhere by this function.
@@ -141,15 +170,14 @@ pub fn run_interactive<T: Transport>(
     transport: @&T,
     secret: StrView,
     model: StrView,
-    workspace: StrView,
-    config: StrView,
+    dirs: @Dirs,
 ) -> i32
-    let loaded: i64 = arm_session(session, workspace, config)
+    let loaded: i64 = arm_session(session, dirs)
     if is_terminal(STDIN_FD) and is_terminal(STDOUT_FD)
         match term_enter_raw(STDIN_FD)
             Ok(r) =>
                 var raw = r
-                var screen: Screen = screen_new(secret, model, workspace, config, true)
+                var screen: Screen = screen_new(secret, model, dirs.workspace, dirs.config, true)
                 screen.open()
                 announce(@&screen, loaded)
                 let code: i32 = tui_loop(@&screen, session, transport)
@@ -159,7 +187,7 @@ pub fn run_interactive<T: Transport>(
                     Err(_) => pass
                 return code
             Err(_) => pass
-    var screen: Screen = screen_new(secret, model, workspace, config, false)
+    var screen: Screen = screen_new(secret, model, dirs.workspace, dirs.config, false)
     screen.open()
     announce(@&screen, loaded)
     pipe_loop(@&screen, session, transport)
@@ -171,54 +199,77 @@ fn announce(screen: @&Screen, loaded: i64)
     format_into(@&msg, "skills loaded: {loaded}")
     screen.note(msg.as_view())
 
-fn interactive_system(workspace: StrView, config: StrView) -> String
-    var out: String = string_new()
-    out.push_str("You are Steven, a coding assistant. Use the tools to read and write files and to run programs.\n")
-    out.push_str("The workspace root is ")
-    out.push_str(workspace)
-    out.push_str(". Paths for read, write and command cwd are relative to that root. write creates missing parent directories. Every path is relative. An absolute path fails.\n")
-    out.push_str("command runs a program. Its input is argv, a list of strings whose first element is the program, and an optional cwd relative to the workspace. Omit cwd to run in the workspace root. Never pass cwd \".\". The tool result is the program's output.\n")
-    out.push_str("The config directory is ")
-    out.push_str(config)
-    out.push_str(". Skill files packaged there can be read by a path relative to that directory, for example skills/ritz/syntax.md, when the file is not in the workspace.\n")
-    out.push_str("A turn that starts with /name already includes that skill's instructions here. Finish a turn by answering in plain text once the tools have done the work.\n")
-    out.push_str("On this machine the Ritz workspace tool is /bin/rz when that file exists, and otherwise rz on PATH. A project is a directory with ritz.toml and source files. Create it inside the workspace with argv [\"/bin/rz\",\"new\",\"NAME\"] or [\"rz\",\"new\",\"NAME\"] and omit cwd. Build it with argv [\"/bin/rz\",\"build\"] or [\"rz\",\"build\"] and cwd set to that project directory, then run the binary it prints. Never pass --all, and do not write a workspace rz.toml. Source files are Ritz, with indentation, StrView, print and match.\n")
+# The share's system.md, or BUILTIN_SYSTEM when it does not read.
+fn system_base(share: StrView) -> String
+    let path: String = path_join(share, SYSTEM_FILE)
+    match read_file(path.as_view())
+        Ok(text) => text
+        Err(_) => string_from(BUILTIN_SYSTEM)
+
+# `base`, then where this session's files are and the skills it can fetch.
+fn interactive_system(dirs: @Dirs, base: StrView, listing: StrView) -> String
+    var out: String = string_from(base)
+    if not out.as_view().ends_with("\n")
+        out.push('\n')
+    format_into(@&out, "\nThe workspace root is {dirs.workspace}. ")
+    out.push_str("Every tool path, and the cwd of command and rz, is relative to it; ")
+    out.push_str("an absolute path fails. write creates missing parent directories.\n")
+    format_into(@&out, "The config directory is {dirs.config}. ")
+    out.push_str("read falls back to it for a path the workspace does not have.\n")
+    if listing.is_empty()
+        return out
+    out.push_str("\nSkills. Fetch one with the skill tool before the work it describes; ")
+    out.push_str("a turn that starts with /name already includes that skill:\n")
+    out.push_str(listing)
     out
 
 fn pipe_loop<T: Transport>(screen: @&Screen, session: @&Session, transport: @&T) -> i32
     loop
         screen.ready()
-        match read_line()
+        let line: String = match read_line()
+            Some(read) => read
             None => return 0
-            Some(line) =>
-                let trimmed: StrView = line.as_view().trim()
-                if trimmed.is_empty()
-                    continue
-                if is_exit(trimmed)
-                    return 0
-                one_turn(screen, session, transport, trimmed)
+        match on_line(screen, session, transport, line.as_view())
+            Next.Leave => return 0
+            Next.Carry => pass
 
 fn tui_loop<T: Transport>(screen: @&Screen, session: @&Session, transport: @&T) -> i32
     var keys: KeyReader = key_reader(STDIN_FD)
     loop
-        match keys.read_key()
-            Ok(key) =>
-                match apply_key(screen, key)
-                    Stay => screen.paint()
-                    Submit =>
-                        let typed: String = screen.take_draft()
-                        let trimmed: StrView = typed.as_view().trim()
-                        if trimmed.is_empty()
-                            screen.paint()
-                            continue
-                        if is_exit(trimmed)
-                            return 0
-                        one_turn(screen, session, transport, trimmed)
-                    Quit => return 0
+        let key: Key = match keys.read_key()
+            Ok(read) => read
             Err(end) =>
                 match end
                     Eof => return 0
                     Failed(_) => return 1
+        match apply_key(screen, key)
+            Stay => screen.paint()
+            Submit =>
+                let typed: String = screen.take_draft()
+                match on_line(screen, session, transport, typed.as_view())
+                    Next.Leave => return 0
+                    Next.Carry => screen.paint()
+            Quit => return 0
+
+# Whether the session goes on after a line.
+enum Next
+    Carry
+    Leave
+
+# One line the user entered: nothing, a way out, /skills, or a turn.
+fn on_line<T: Transport>(
+    screen: @&Screen, session: @&Session, transport: @&T, line: StrView
+) -> Next
+    let text: StrView = line.trim()
+    if text.is_empty()
+        return Next.Carry
+    if is_exit(text)
+        return Next.Leave
+    if text.eq("/skills")
+        list_skills(screen, session)
+    else
+        one_turn(screen, session, transport, text)
+    Next.Carry
 
 enum Action
     Stay
@@ -269,6 +320,16 @@ fn ctrl_action(screen: @&Screen, letter: u8) -> Action
 
 fn is_exit(text: StrView) -> bool
     text.eq("exit") or text.eq("/exit")
+
+# The loaded skills as a note, without a model call.
+fn list_skills(screen: @&Screen, session: @Session)
+    screen.you("/skills")
+    let listing: String = session.skill_listing()
+    if listing.is_empty()
+        screen.note("no skills loaded")
+    else
+        screen.note(listing.as_view().trim_end())
+    screen.ready()
 
 fn one_turn<T: Transport>(
     screen: @&Screen, session: @&Session, transport: @&T, text: StrView

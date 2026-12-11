@@ -1,36 +1,43 @@
 # tools: the tools a turn offers the model, and how a tool_use block runs.
 #
-# read and write stay inside a workspace root: each path is walked under it
-# by ritzlib.confined, so an absolute path, an empty or `..` component, or a
-# symlink is an error result, not a path the kernel follows. ping answers "pong" and touches nothing; the disconnected fixture
-# uses it so a launch can prove the tool round without a file.
+# Each tool's work lives in its own module: the file tools in tool_fs, grep
+# in tool_grep, command and rz in tool_run. Every path they take stays
+# inside the workspace root (tool_core). ping answers "pong" and touches
+# nothing; the disconnected fixture uses it so a launch can prove the tool
+# round without a file.
 
-import ritzlib.command { command, find_command }
-import ritzlib.confined { ConfineError, ConfinedRoot, confined_root_open }
-import ritzlib.errno { Errno }
-import ritzlib.fd { Fd, pipe }
-import ritzlib.fs { chdir, cwd, path_dirname, path_join }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.json { Json }
-import ritzlib.option { Option }
-import ritzlib.result { Result }
-import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.sys { O_RDONLY }
+
+import lib.tool_core { ToolOutcome, tool_ok }
+import lib.tool_fs { run_edit, run_list, run_read, run_write }
+import lib.tool_grep { run_grep }
+import lib.tool_run { run_command, run_rz }
 
 const READ_DESC: StrView = "Read a UTF-8 file under the workspace root."
 const WRITE_DESC: StrView = "Write a UTF-8 file under the workspace root."
-const COMMAND_DESC: StrView = "Run a program. argv is the program then its arguments. cwd is optional, relative to the workspace."
-const FILE_MODE: i32 = 420        # 0644
-const DIR_MODE: i32 = 493         # 0755
+const COMMAND_DESC: StrView = "Run a program. argv is the program then its arguments. cwd is optional, relative to the workspace. timeout_s (default 120, at most 1800) kills a run that takes longer; the result then says so and keeps the output so far."
+const LIST_DESC: StrView = "List a directory under the workspace root, one path per line, relative to the root; a directory ends in /. path is optional (default the root). Without glob, one level is listed. With glob, the whole tree below path is walked and only matching paths are listed: a pattern without / (*.ritz) matches names at any depth, one with / (src/**/*.ritz) matches the whole relative path. build and .git are not entered and symlinks are left out. At most 500 entries."
+const GREP_DESC: StrView = "Search files under the workspace root for lines matching a POSIX extended regular expression: ( ) | + ? are operators, and ^ and $ anchor each line. Each match is path:line:text. path is a file or a directory (default the root); glob filters file names as list's does; ignore_case folds ASCII letters. Binary files, build and .git are skipped. At most 200 lines."
+const EDIT_DESC: StrView = "Replace text in one UTF-8 file under the workspace root. old must occur exactly once (copy it from read, whitespace included, with enough surrounding lines to be unique) and is replaced by new. Set replace_all to replace every occurrence."
+const RZ_DESC: StrView = "Run rz, the Ritz workspace tool. args are its arguments: [\"new\",\"NAME\"] creates a project, then [\"build\"], [\"run\",\"--\",ARGS...], [\"test\"], [\"clean\"] or [\"list\"] with cwd set to the project directory (relative to the workspace; default the root). Only those subcommands run, and never --all. timeout_s (default 120, at most 1800) kills a run that takes longer: a first build also compiles the libraries the project imports, so give it 600."
+const SKILL_DESC: StrView = "Fetch a skill's instructions by name. The system prompt lists the skills and what each is for."
 const PING_DESC: StrView = "Answer a fixture probe. Takes no input."
-const OUTPUT_CAP: i64 = 65536
 
 const READ_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}"
 const WRITE_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}"
-const COMMAND_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cwd\":{\"type\":\"string\"}},\"required\":[\"argv\"]}"
+const COMMAND_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cwd\":{\"type\":\"string\"},\"timeout_s\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1800}},\"required\":[\"argv\"]}"
+const LIST_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"}}}"
+const GREP_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"},\"ignore_case\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"]}"
+const EDIT_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"old\",\"new\"]}"
+const RZ_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1},\"cwd\":{\"type\":\"string\"},\"timeout_s\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1800}},\"required\":[\"args\"]}"
+const SKILL_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}"
 const PING_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{}}"
+
+# The tool the session answers from its skill book.
+pub const SKILL_TOOL: StrView = "skill"
 
 # One tool the request lists: name, description, and the input_schema object.
 pub struct ToolSpec
@@ -38,20 +45,21 @@ pub struct ToolSpec
     description: String
     schema: String
 
-# The tools registered for a session, and the directory read and write use.
+# The tools registered for a session, and the directories they work in.
 pub struct Registry
     specs: Vec<ToolSpec>
     root: String
     config: String             # a second root read may open, for packaged skills
+    rz_program: String         # the rz the rz tool starts; "" finds one
 
-# What a tool returned. `is_error` is the tool_result flag.
-pub struct ToolOutcome
-    text: String
-    is_error: bool
-
-# An empty registry. read and write refuse every path until set_root.
+# An empty registry. Every path is refused until set_root.
 pub fn registry_new() -> Registry
-    Registry { specs: vec_new<ToolSpec>(), root: string_new(), config: string_new() }
+    Registry {
+        specs: vec_new<ToolSpec>(),
+        root: string_new(),
+        config: string_new(),
+        rz_program: string_new(),
+    }
 
 impl Registry
     # How many tools a request will list.
@@ -75,7 +83,7 @@ impl Registry
                 return true
         false
 
-    # The directory read, write and command join paths onto.
+    # The directory every tool's paths are relative to.
     pub fn set_root(self: @&Registry, root: StrView)
         self.root = string_from(root)
 
@@ -83,6 +91,10 @@ impl Registry
     # Packaged skill pages live here, outside the workspace.
     pub fn set_config(self: @&Registry, config: StrView)
         self.config = string_from(config)
+
+    # The rz program the rz tool starts, instead of /bin/rz or rz on PATH.
+    pub fn set_rz_program(self: @&Registry, path: StrView)
+        self.rz_program = string_from(path)
 
     pub fn add_read(self: @&Registry)
         self.add("read", READ_DESC, READ_SCHEMA)
@@ -92,6 +104,23 @@ impl Registry
 
     pub fn add_command(self: @&Registry)
         self.add("command", COMMAND_DESC, COMMAND_SCHEMA)
+
+    pub fn add_list(self: @&Registry)
+        self.add("list", LIST_DESC, LIST_SCHEMA)
+
+    pub fn add_grep(self: @&Registry)
+        self.add("grep", GREP_DESC, GREP_SCHEMA)
+
+    pub fn add_edit(self: @&Registry)
+        self.add("edit", EDIT_DESC, EDIT_SCHEMA)
+
+    pub fn add_rz(self: @&Registry)
+        self.add("rz", RZ_DESC, RZ_SCHEMA)
+
+    # Offer `skill`. The session answers it from its skill book; run()
+    # here has no book and returns an error result.
+    pub fn add_skill(self: @&Registry)
+        self.add(SKILL_TOOL, SKILL_DESC, SKILL_SCHEMA)
 
     pub fn add_ping(self: @&Registry)
         self.add("ping", PING_DESC, PING_SCHEMA)
@@ -110,299 +139,19 @@ impl Registry
     pub fn run(self: @Registry, name: StrView, input: @Json) -> ToolOutcome
         if not self.has(name)
             return unknown(name)
-        if name.eq("read")
-            return run_read(self, input)
-        if name.eq("write")
-            return run_write(self, input)
-        if name.eq("command")
-            return run_command(self, input)
-        if name.eq("ping")
-            return ToolOutcome { text: string_from("pong"), is_error: false }
-        unknown(name)
+        let root: StrView = self.root.as_view()
+        match name
+            "read" => run_read(root, self.config.as_view(), input)
+            "write" => run_write(root, input)
+            "edit" => run_edit(root, input)
+            "list" => run_list(root, input)
+            "grep" => run_grep(root, input)
+            "command" => run_command(root, input)
+            "rz" => run_rz(root, self.rz_program.as_view(), input)
+            "ping" => tool_ok(string_from("pong"))
+            _ => unknown(name)
 
 fn unknown(name: StrView) -> ToolOutcome
     var text: String = string_new()
     format_into(@&text, "unknown tool: {name}")
     ToolOutcome { text: text, is_error: true }
-
-fn field_str(input: @Json, key: StrView) -> Option<StrView>
-    match input.get_field(key)
-        Some(v) => v.get_string()
-        None => None
-
-# Why a read or a write did not happen. Its text is the tool_result.
-enum ToolError
-    NoWorkspace                 # set_root was never called
-    Missing(StrView)            # the input lacks this field
-    BadArgv                     # argv is not a list of strings
-    Workspace(Errno)            # the root directory would not open
-    Path(ConfineError)          # the path is not one under the root
-    Io(Errno)                   # the file would not read or write
-    Spawn(Errno)                # the program would not start
-
-impl ToolError
-    fn outcome(self: ToolError, rel: StrView) -> ToolOutcome
-        var text: String = string_new()
-        match self
-            ToolError.NoWorkspace => text.push_str("no workspace")
-            ToolError.Missing(field) => format_into(@&text, "missing input: {field}")
-            ToolError.BadArgv => text.push_str("argv must be a non-empty list of strings")
-            ToolError.Workspace(e) => format_into(@&text, "cannot open the workspace: {e.message()}")
-            ToolError.Path(e) => format_into(@&text, "{rel}: {confine_text(e)}")
-            ToolError.Io(e) => format_into(@&text, "{rel}: {e.message()}")
-            ToolError.Spawn(e) => format_into(@&text, "cannot run the program: {e.message()}")
-        ToolOutcome { text: text, is_error: true }
-
-fn confine_text(e: ConfineError) -> StrView
-    match e
-        ConfineError.Absolute => "an absolute path escapes the workspace"
-        ConfineError.Escape => "a `..` component escapes the workspace"
-        ConfineError.Empty => "an empty path component"
-        ConfineError.Nul => "a NUL byte in the path"
-        ConfineError.Denied => "a denied path component"
-        ConfineError.Symlink => "a symlink is not followed"
-        ConfineError.TooLong => "the path is too long"
-        ConfineError.NoMem => "out of memory"
-        ConfineError.Io(errno) => errno.message()
-
-fn workspace(tools: @Registry) -> Result<ConfinedRoot, ToolError>
-    if tools.root.is_empty()
-        return Err(ToolError.NoWorkspace)
-    match confined_root_open(tools.root.as_view())
-        Ok(root) => Ok(root)
-        Err(e) => Err(ToolError.Workspace(e))
-
-fn need(input: @Json, key: StrView) -> Result<StrView, ToolError>
-    match field_str(input, key)
-        Some(v) => Ok(v)
-        None => Err(ToolError.Missing(key))
-
-fn run_read(tools: @Registry, input: @Json) -> ToolOutcome
-    let rel: StrView = field_str(input, "path").unwrap_or("")
-    match read_under(tools, input)
-        Ok(text) => ToolOutcome { text: text, is_error: false }
-        Err(e) => e.outcome(rel)
-
-fn read_under(tools: @Registry, input: @Json) -> Result<String, ToolError>
-    let rel: StrView = need(input, "path")?
-    let file: Fd = open_for_read(tools, rel)?
-    var text: String = string_new()
-    match file.read_to_end(@&text)
-        Ok(_) => Ok(text)
-        Err(e) => Err(ToolError.Io(e))
-
-# The workspace file, or the same relative path under the config directory
-# when the workspace has no such name. A path that escapes is never tried
-# a second time.
-fn open_for_read(tools: @Registry, rel: StrView) -> Result<Fd, ToolError>
-    let root: ConfinedRoot = workspace(tools)?
-    match root.open_file(rel, O_RDONLY)
-        Ok(fd) => Ok(fd)
-        Err(e) =>
-            let missed: bool = confine_missing(@e)
-            if missed
-                return open_in_config(tools, rel, e)
-            Err(ToolError.Path(e))
-
-fn confine_missing(e: @ConfineError) -> bool
-    match *e
-        ConfineError.Io(err) =>
-            match err
-                NoEnt => true
-                _ => false
-        _ => false
-
-fn open_in_config(tools: @Registry, rel: StrView, workspace_error: ConfineError) -> Result<Fd, ToolError>
-    if tools.config.is_empty()
-        return Err(ToolError.Path(workspace_error))
-    let root: ConfinedRoot = match confined_root_open(tools.config.as_view())
-        Ok(opened) => opened
-        Err(_) => return Err(ToolError.Path(workspace_error))
-    match root.open_file(rel, O_RDONLY)
-        Ok(fd) => Ok(fd)
-        Err(_) => Err(ToolError.Path(workspace_error))
-
-fn run_write(tools: @Registry, input: @Json) -> ToolOutcome
-    let rel: StrView = field_str(input, "path").unwrap_or("")
-    match write_under(tools, input)
-        Ok(n) => wrote(n)
-        Err(e) => e.outcome(rel)
-
-fn write_under(tools: @Registry, input: @Json) -> Result<i64, ToolError>
-    let rel: StrView = need(input, "path")?
-    let content: StrView = need(input, "content")?
-    let root: ConfinedRoot = workspace(tools)?
-    ensure_parent(@root, rel)?
-    let file: Fd = match root.create(rel, FILE_MODE)
-        Ok(fd) => fd
-        Err(e) => return Err(ToolError.Path(e))
-    match file.write_all(content.as_bytes())
-        Ok(_) => Ok(content.len())
-        Err(e) => Err(ToolError.Io(e))
-
-fn ensure_parent(root: @ConfinedRoot, rel: StrView) -> Result<(), ToolError>
-    let parent: StrView = path_dirname(rel)
-    if parent.eq(".") or parent.is_empty()
-        return Ok(())
-    match root.mkdir_all(parent, DIR_MODE)
-        Ok(_) => Ok(())
-        Err(e) => Err(ToolError.Path(e))
-
-# Run argv with its working directory inside the workspace. The result text
-# is what the program wrote. A non-zero exit is an error result that still
-# carries that output.
-fn run_command(tools: @Registry, input: @Json) -> ToolOutcome
-    match command_under(tools, input)
-        Ok(ran) => finish_command(ran.text, ran.code)
-        Err(e) => e.outcome("")
-
-struct CommandRan
-    text: String
-    code: i32
-
-fn command_under(tools: @Registry, input: @Json) -> Result<CommandRan, ToolError>
-    let argv: Vec<String> = argv_of(input)?
-    let dir: String = command_dir(tools, input)?
-    let program: String = resolve_program(argv[0].as_view())?
-    var views: Vec<StrView> = vec_new<StrView>()
-    for i in 0..argv.len()
-        views.push(argv[i].as_view())
-    let saved: String = match cwd()
-        Ok(path) => path
-        Err(e) => return Err(ToolError.Spawn(e))
-    match chdir(dir.as_view())
-        Ok(_) => pass
-        Err(e) => return Err(ToolError.Spawn(e))
-    let started: Result<CommandRan, ToolError> = capture_program(program.as_view(), span_from_vec<StrView>(@views))
-    match chdir(saved.as_view())
-        Ok(_) => pass
-        Err(_) => pass
-    started
-
-fn argv_of(input: @Json) -> Result<Vec<String>, ToolError>
-    let arr: @Json = match input.get_field("argv")
-        Some(value) => value
-        None => return Err(ToolError.Missing("argv"))
-    if arr.array_len() < 1
-        return Err(ToolError.BadArgv)
-    var argv: Vec<String> = vec_new<String>()
-    var i: i64 = 0
-    while i < arr.array_len()
-        match arr.get_index(i)
-            Some(item) =>
-                match item.get_string()
-                    Some(text) =>
-                        if text.is_empty()
-                            return Err(ToolError.BadArgv)
-                        argv.push(string_from(text))
-                    None => return Err(ToolError.BadArgv)
-            None => return Err(ToolError.BadArgv)
-        i += 1
-    Ok(argv)
-
-fn command_dir(tools: @Registry, input: @Json) -> Result<String, ToolError>
-    if tools.root.is_empty()
-        return Err(ToolError.NoWorkspace)
-    match field_str(input, "cwd")
-        Some(rel) =>
-            if rel.is_empty()
-                return Ok(string_from(tools.root.as_view()))
-            let root: ConfinedRoot = workspace(tools)?
-            let normal: String = match root.join(rel)
-                Ok(path) => path
-                Err(e) => return Err(ToolError.Path(e))
-            Ok(path_join(tools.root.as_view(), normal.as_view()))
-        None => Ok(string_from(tools.root.as_view()))
-
-fn resolve_program(name: StrView) -> Result<String, ToolError>
-    if name.contains("/")
-        return Ok(string_from(name))
-    match find_command(name)
-        Some(path) => Ok(path)
-        None => Err(ToolError.Spawn(Errno.NoEnt))
-
-fn capture_program(program: StrView, args: [StrView]) -> Result<CommandRan, ToolError>
-    var out_pipe: PipeEnds = match pipe()
-        Ok(opened) => PipeEnds { read: opened.read, write: opened.write }
-        Err(e) => return Err(ToolError.Spawn(e))
-    var err_pipe: PipeEnds = match pipe()
-        Ok(opened) => PipeEnds { read: opened.read, write: opened.write }
-        Err(e) => return Err(ToolError.Spawn(e))
-    var in_pipe: PipeEnds = match pipe()
-        Ok(opened) => PipeEnds { read: opened.read, write: opened.write }
-        Err(e) => return Err(ToolError.Spawn(e))
-    var cmd = command(program, args)
-    cmd.stdin_from(@in_pipe.read)
-    cmd.stdout_to(@out_pipe.write)
-    cmd.stderr_to(@err_pipe.write)
-    match cmd.spawn()
-        Ok(child) =>
-            var running = child
-            in_pipe.write.close()
-            in_pipe.read.close()
-            out_pipe.write.close()
-            err_pipe.write.close()
-            var out_text: String = string_new()
-            var err_text: String = string_new()
-            match out_pipe.read.read_to_end(@&out_text)
-                Ok(_) => pass
-                Err(e) => return Err(ToolError.Io(e))
-            match err_pipe.read.read_to_end(@&err_text)
-                Ok(_) => pass
-                Err(e) => return Err(ToolError.Io(e))
-            let code: i32 = match running.wait()
-                Ok(status) => status
-                Err(e) => return Err(ToolError.Spawn(e))
-            Ok(CommandRan { text: join_output(out_text, err_text), code: code })
-        Err(e) =>
-            close_ends(@&in_pipe)
-            close_ends(@&out_pipe)
-            close_ends(@&err_pipe)
-            Err(ToolError.Spawn(e))
-
-# The pipe ends, named so a move out of pipe()'s result is explicit.
-struct PipeEnds
-    read: Fd
-    write: Fd
-
-fn close_ends(ends: @&PipeEnds)
-    match ends.read.close()
-        Ok(_) => pass
-        Err(_) => pass
-    match ends.write.close()
-        Ok(_) => pass
-        Err(_) => pass
-
-fn join_output(out_text: String, err_text: String) -> String
-    if err_text.as_view().is_empty()
-        return out_text
-    var both: String = string_new()
-    both.push_str(out_text.as_view())
-    if not both.as_view().is_empty() and not both.as_view().ends_with("\n")
-        both.push('\n')
-    both.push_str(err_text.as_view())
-    both
-
-fn cap_output(text: String) -> String
-    if text.len() <= OUTPUT_CAP
-        return text
-    let start: i64 = text.len() - OUTPUT_CAP
-    var cut: String = string_from("[truncated]\n")
-    cut.push_str(text.as_view().skip(start))
-    cut
-
-fn finish_command(text: String, code: i32) -> ToolOutcome
-    var body: String = cap_output(text)
-    if code != 0
-        if not body.as_view().is_empty() and not body.as_view().ends_with("\n")
-            body.push('\n')
-        body.push_str("exit ")
-        body.push_i64(code as i64)
-        body.push('\n')
-        return ToolOutcome { text: body, is_error: true }
-    ToolOutcome { text: body, is_error: false }
-
-fn wrote(n: i64) -> ToolOutcome
-    var text: String = string_new()
-    format_into(@&text, "wrote {n}")
-    ToolOutcome { text: text, is_error: false }

@@ -1,6 +1,6 @@
 # The interactive entry: scripted model replies, real tools, skills from a
 # config directory. No network. The bearer is the fake one.
-import ritzlib.fs { is_file, mkdir_all, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.fs { is_file, mkdir_all, path_dirname, path_join, read_file, remove_dir_all, write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.json { Json, json_emit_string, json_parse }
 import ritzlib.span { span_from_strview, span_from_vec }
@@ -11,7 +11,11 @@ import ritzlib.testlib { exec_capture, sandbox_path_under }
 const FAKE_BEARER: StrView = "fake-bearer-not-a-secret"
 const SENTINEL: StrView = "RITZ_SKILL_BODY_SENTINEL"
 const SKILL: StrView = "---\nname: ritz\ndescription: The Ritz rule book\n---\nRITZ_SKILL_BODY_SENTINEL\n"
-const USER: StrView = "/ritz do the work\nlook again\n"
+const USER: StrView = "/skills\n/ritz do the work\nlook again\n"
+const SYSTEM_SENTINEL: StrView = "SHARED_SYSTEM_PROMPT_SENTINEL"
+const SHARED_SKILL: StrView = "---\nname: shared\ndescription: A skill the image ships\n---\nSHARED_BODY\n"
+const SHADOW_SKILL: StrView = "---\nname: ritz\ndescription: A shadowed copy\n---\nSHADOWED_BODY\n"
+const LOCAL_SKILL: StrView = "---\nname: local\ndescription: A workspace skill\n---\nLOCAL_BODY\n"
 
 const READ_SKILL: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"s1\",\"name\":\"read\",\"input\":{\"path\":\"skills/ritz/SKILL.md\"}}],\"stop_reason\":\"tool_use\"}"
 const WRITE_OUT: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"write\",\"input\":{\"path\":\"out.txt\",\"content\":\"WROTE_THIS\"}}],\"stop_reason\":\"tool_use\"}"
@@ -107,6 +111,25 @@ fn line_of(text: StrView, n: i64) -> StrView
     let end: i64 = rest.find_byte('\n')
     rest.take(end)
 
+# Write `text` to `rel` under `dir`, making the parent directories.
+[[test_helper]]
+fn write_under(dir: StrView, rel: StrView, text: StrView)
+    let path: String = path_join(dir, rel)
+    match mkdir_all(path_dirname(path.as_view()))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the parent directory is creatable"
+    match write_file(path.as_view(), text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the file is writable"
+
+# Where the run finds its bearer: $STEVEN_ACCOUNT, or a path that does not
+# exist.
+enum Account
+    InEnv
+    Missing
+
 struct Drive
     out: String
     log: String
@@ -114,7 +137,7 @@ struct Drive
 
 # One interactive run. `suffix` keeps two runs from sharing a directory.
 [[test_helper]]
-fn drive(suffix: StrView, account_in_env: bool) -> Drive
+fn drive(suffix: StrView, bearer: Account) -> Drive
     let ws: String = sandbox_path_under("/tmp", "steven", suffix)
     let cfg: String = sandbox_path_under("/tmp", "stevencfg", suffix)
     let skill_dir: String = path_join(cfg.as_view(), "skills")
@@ -134,6 +157,12 @@ fn drive(suffix: StrView, account_in_env: bool) -> Drive
         Ok(_) => pass
         Err(_) =>
             assert false, "the skill file is writable"
+    let share: String = sandbox_path_under("/tmp", "stevenshare", suffix)
+    defer remove_dir_all(share.as_view())
+    write_under(share.as_view(), "system.md", SYSTEM_SENTINEL)
+    write_under(share.as_view(), "skills/shared/SKILL.md", SHARED_SKILL)
+    write_under(share.as_view(), "skills/ritz/SKILL.md", SHADOW_SKILL)
+    write_under(ws.as_view(), ".steven/skills/local.md", LOCAL_SKILL)
     let account: String = path_join(cfg.as_view(), "account.env")
     var account_text: String = string_from("CLAUDE_CODE_OAUTH_TOKEN=")
     account_text.push_str(FAKE_BEARER)
@@ -149,11 +178,11 @@ fn drive(suffix: StrView, account_in_env: bool) -> Drive
     let config_kv: String = kv("STEVEN_CONFIG_DIR", cfg.as_view())
     let ws_kv: String = kv("STEVEN_WORKSPACE", ws.as_view())
     let log_kv: String = kv("STEVEN_REQUEST_LOG", log.as_view())
-    var env: [4]StrView = [config_kv.as_view(), ws_kv.as_view(), log_kv.as_view(), ""]
-    if account_in_env
-        env[3] = account_kv.as_view()
-    else
-        env[3] = "STEVEN_ACCOUNT="
+    let share_kv: String = kv("STEVEN_SHARE_DIR", share.as_view())
+    var env: [5]StrView = [config_kv.as_view(), ws_kv.as_view(), log_kv.as_view(), share_kv.as_view(), ""]
+    match bearer
+        Account.InEnv => env[4] = account_kv.as_view()
+        Account.Missing => env[4] = "STEVEN_ACCOUNT=/nonexistent/account.env"
     let args: [2]StrView = ["--scripted", replies.as_view()]
     let bin: StrView = steven_bin()
     match exec_capture(bin, @args, @env, span_from_strview(USER))
@@ -184,7 +213,7 @@ fn request_line(log: StrView, n: i64) -> StrView
 
 [[test]]
 fn test_interactive_tools_and_ritz_skill() -> i32
-    let first: Drive = drive("tools", true)
+    let first: Drive = drive("tools", Account.InEnv)
     assert first.file.as_view().eq("WROTE_THIS"), "write stored the bytes"
     assert first.out.as_view().contains("PLAIN_DONE"), "the second turn's text"
     match json_parse(request_line(first.log.as_view(), 0))
@@ -216,15 +245,34 @@ fn test_interactive_tools_and_ritz_skill() -> i32
             assert not system_of(@root).contains(SENTINEL), "a turn that does not select /ritz omits the body"
         Err(_) =>
             assert false, "the plain turn's request is json"
-    let second: Drive = drive("toolsb", true)
+    let second: Drive = drive("toolsb", Account.InEnv)
     assert second.file.as_view().eq(first.file.as_view()), "the same write"
     assert second.out.as_view().contains("ALL_DONE"), "the same final text"
     assert second.out.as_view().contains("PLAIN_DONE"), "the same second text"
     0
 
 [[test]]
-fn test_interactive_loads_the_packaged_account_when_unset() -> i32
-    let got: Drive = drive("acct", false)
-    assert got.out.as_view().contains("ALL_DONE"), "an unset STEVEN_ACCOUNT still runs"
-    assert not got.out.as_view().contains("set STEVEN_ACCOUNT"), "the default account file was used"
+fn test_interactive_loads_skills_from_three_places_and_lists_them() -> i32
+    let got: Drive = drive("share", Account.InEnv)
+    let listing: StrView = "- local: A workspace skill\n- ritz: The Ritz rule book\n- shared: A skill the image ships\n"
+    assert got.out.as_view().contains("- local: A workspace skill"), "/skills lists the workspace skill"
+    assert got.out.as_view().contains("- shared: A skill the image ships"), "/skills lists the shared skill"
+    assert not got.out.as_view().contains("A shadowed copy"), "the shadowed ritz is not listed"
+    match json_parse(request_line(got.log.as_view(), 0))
+        Ok(root) =>
+            let system: StrView = system_of(@root)
+            assert system.contains(SYSTEM_SENTINEL), "the share's system.md is the prompt"
+            assert system.contains(listing), "the prompt lists every skill by name and description"
+            assert system.contains(SENTINEL), "/ritz selects the config's ritz"
+            assert not system.contains("SHADOWED_BODY"), "not the share's later copy"
+        Err(_) =>
+            assert false, "the first request is json"
+    0
+
+# A scripted session sends nothing, so it needs no bearer.
+[[test]]
+fn test_scripted_session_runs_without_an_account() -> i32
+    let got: Drive = drive("noacct", Account.Missing)
+    assert got.out.as_view().contains("ALL_DONE"), "the scripted turns ran"
+    assert not got.out.as_view().contains("cannot read the account file"), "no account was asked for"
     0

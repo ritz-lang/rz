@@ -1,0 +1,433 @@
+# The workspace tools on their own: list, grep, edit, rz, and the command
+# timeout, each run through Registry.run against a scratch workspace.
+import ritzlib.fs { chmod, mkdir_all, path_dirname, path_exists, path_join, read_file, remove_dir_all, symlink, write_file }
+import ritzlib.json { json_parse }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import ritzlib.timer { now_millis }
+
+import lib.repl { Dirs, arm_session }
+import lib.scripted { Scripted, scripted_new }
+import lib.session { Session, TurnTrace, run_user_turn_traced, session_new }
+import lib.tool_core { ToolOutcome }
+import lib.tool_fs { LIST_CAP }
+import lib.tool_grep { GREP_LINE_CAP }
+import lib.tools { Registry, registry_new }
+
+const EXEC_MODE: i32 = 493      # 0755
+const FAKE_RZ: StrView = "#!/bin/sh\necho \"RZ $*\"\npwd\n"
+
+# A scratch workspace that exists. The caller removes it.
+[[test_helper]]
+fn scratch(suffix: StrView) -> String
+    let dir: String = sandbox_path("steventools", suffix)
+    match mkdir_all(dir.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch workspace is creatable"
+    dir
+
+# `text` at `rel` under `dir`, parents created.
+[[test_helper]]
+fn put(dir: StrView, rel: StrView, text: StrView)
+    let path: String = path_join(dir, rel)
+    match mkdir_all(path_dirname(path.as_view()))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the parent directory is creatable"
+    match write_file(path.as_view(), text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the file is writable"
+
+fn registry_at(dir: StrView) -> Registry
+    var tools: Registry = registry_new()
+    tools.set_root(dir)
+    tools.add_list()
+    tools.add_grep()
+    tools.add_edit()
+    tools.add_rz()
+    tools.add_command()
+    tools
+
+# `name` run with the JSON object `input`.
+[[test_helper]]
+fn run(tools: @Registry, name: StrView, input: StrView) -> ToolOutcome
+    match json_parse(input)
+        Ok(json) => tools.run(name, @json)
+        Err(_) =>
+            assert false, "the test input is JSON"
+            ToolOutcome { text: string_new(), is_error: true }
+
+fn file_text(dir: StrView, rel: StrView) -> String
+    let path: String = path_join(dir, rel)
+    match read_file(path.as_view())
+        Ok(text) => text
+        Err(_) => string_new()
+
+fn has_line(text: StrView, line: StrView) -> bool
+    var rest: StrView = text
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        if rest.take(end).eq(line)
+            return true
+        rest = rest.skip(end + 1)
+    false
+
+fn line_count(text: StrView) -> i64
+    var n: i64 = 0
+    for b in text
+        if b == '\n'
+            n += 1
+    n
+
+# A tree with a source file, a nested one, and the two directories the
+# walking tools never enter.
+[[test_helper]]
+fn project_tree(dir: StrView)
+    put(dir, "notes.txt", "alpha\nBeta here\n")
+    put(dir, "src/main.ritz", "fn main()\n    print(\"beta\")\n")
+    put(dir, "src/deep/util.ritz", "# util\nlet beta = 1\n")
+    put(dir, "build/debug/main.ritz", "beta in build\n")
+    put(dir, ".git/config", "beta in git\n")
+
+[[test]]
+fn test_list_shows_one_level_with_directories_marked() -> i32
+    let dir: String = scratch("list")
+    defer remove_dir_all(dir.as_view())
+    project_tree(dir.as_view())
+    let tools: Registry = registry_at(dir.as_view())
+    let top: ToolOutcome = run(@tools, "list", "{}")
+    assert not top.is_error, "list of the root succeeds"
+    assert has_line(top.text.as_view(), "notes.txt"), "a file"
+    assert has_line(top.text.as_view(), "src/"), "a directory ends in /"
+    assert not top.text.as_view().contains("main.ritz"), "no glob lists one level"
+    let sub: ToolOutcome = run(@tools, "list", "{\"path\":\"src\"}")
+    assert has_line(sub.text.as_view(), "src/main.ritz"), "paths are workspace-relative"
+    assert has_line(sub.text.as_view(), "src/deep/"), "the nested directory"
+    0
+
+[[test]]
+fn test_list_glob_walks_the_tree_by_relative_path() -> i32
+    let dir: String = scratch("glob")
+    defer remove_dir_all(dir.as_view())
+    project_tree(dir.as_view())
+    let tools: Registry = registry_at(dir.as_view())
+    let any: ToolOutcome = run(@tools, "list", "{\"glob\":\"*.ritz\"}")
+    assert not any.is_error, "a glob list succeeds"
+    assert has_line(any.text.as_view(), "src/main.ritz"), "a name pattern matches at any depth"
+    assert has_line(any.text.as_view(), "src/deep/util.ritz"), "two levels down"
+    assert not any.text.as_view().contains("notes.txt"), "a non-match is left out"
+    let rooted: ToolOutcome = run(@tools, "list", "{\"glob\":\"src/*.ritz\"}")
+    assert has_line(rooted.text.as_view(), "src/main.ritz"), "a path pattern matches the relative path"
+    assert not rooted.text.as_view().contains("util.ritz"), "* does not cross /"
+    let none: ToolOutcome = run(@tools, "list", "{\"glob\":\"*.zig\"}")
+    assert not none.is_error, "no match is not an error"
+    assert none.text.as_view().eq("no matches"), "and says so"
+    0
+
+[[test]]
+fn test_list_skips_build_and_git() -> i32
+    let dir: String = scratch("skip")
+    defer remove_dir_all(dir.as_view())
+    project_tree(dir.as_view())
+    let tools: Registry = registry_at(dir.as_view())
+    let top: ToolOutcome = run(@tools, "list", "{}")
+    assert not top.text.as_view().contains("build"), "build/ is not listed"
+    assert not top.text.as_view().contains(".git"), ".git is not listed"
+    let deep: ToolOutcome = run(@tools, "list", "{\"glob\":\"**\"}")
+    assert not deep.text.as_view().contains("build"), "nor walked"
+    assert not deep.text.as_view().contains("config"), ".git is not walked"
+    let named: ToolOutcome = run(@tools, "list", "{\"path\":\"build/debug\"}")
+    assert has_line(named.text.as_view(), "build/debug/main.ritz"), "build/ named outright still lists"
+    0
+
+[[test]]
+fn test_list_refuses_paths_outside_the_workspace() -> i32
+    let outside: String = scratch("listout")
+    defer remove_dir_all(outside.as_view())
+    let dir: String = scratch("listin")
+    defer remove_dir_all(dir.as_view())
+    put(outside.as_view(), "secret.txt", "OUTSIDE_SECRET")
+    let link: String = path_join(dir.as_view(), "out")
+    assert symlink(outside.as_view(), link.as_view()).is_ok(), "the link is creatable"
+    let tools: Registry = registry_at(dir.as_view())
+    let up: ToolOutcome = run(@tools, "list", "{\"path\":\"..\"}")
+    assert up.is_error, "a .. path is refused"
+    let abs: ToolOutcome = run(@tools, "list", "{\"path\":\"/etc\"}")
+    assert abs.is_error, "an absolute path is refused"
+    let through: ToolOutcome = run(@tools, "list", "{\"path\":\"out\"}")
+    assert through.is_error, "a symlinked directory is refused"
+    assert not through.text.as_view().contains("secret"), "its names stay out"
+    let top: ToolOutcome = run(@tools, "list", "{\"glob\":\"**\"}")
+    assert not top.text.as_view().contains("secret"), "a walk does not enter a link"
+    0
+
+[[test]]
+fn test_list_stops_at_the_entry_cap() -> i32
+    let dir: String = scratch("cap")
+    defer remove_dir_all(dir.as_view())
+    for i in 0..LIST_CAP + 3
+        var name: String = string_new()
+        format_into(@&name, "f{i}.txt")
+        put(dir.as_view(), name.as_view(), "x")
+    let tools: Registry = registry_at(dir.as_view())
+    let got: ToolOutcome = run(@tools, "list", "{}")
+    assert not got.is_error, "a long list succeeds"
+    assert line_count(got.text.as_view()) == LIST_CAP + 1, "the cap, then one note"
+    assert got.text.as_view().contains("stopped at"), "the note says the list is cut"
+    0
+
+[[test]]
+fn test_grep_reports_path_line_and_text() -> i32
+    let dir: String = scratch("grep")
+    defer remove_dir_all(dir.as_view())
+    project_tree(dir.as_view())
+    let tools: Registry = registry_at(dir.as_view())
+    let got: ToolOutcome = run(@tools, "grep", "{\"pattern\":\"be(ta)+\"}")
+    assert not got.is_error, "grep succeeds"
+    assert has_line(got.text.as_view(), "src/main.ritz:2:    print(\"beta\")"), "path:line:text"
+    assert has_line(got.text.as_view(), "src/deep/util.ritz:2:let beta = 1"), "a nested file"
+    assert not got.text.as_view().contains("Beta"), "case is respected by default"
+    let one: ToolOutcome = run(@tools, "grep", "{\"pattern\":\"^let\",\"path\":\"src/deep/util.ritz\"}")
+    assert one.text.as_view().eq("src/deep/util.ritz:2:let beta = 1\n"), "one file, ^ anchors each line"
+    let none: ToolOutcome = run(@tools, "grep", "{\"pattern\":\"gamma\"}")
+    assert not none.is_error, "no match is not an error"
+    assert none.text.as_view().eq("no matches"), "and says so"
+    0
+
+[[test]]
+fn test_grep_ignore_case_and_glob_filter() -> i32
+    let dir: String = scratch("grepci")
+    defer remove_dir_all(dir.as_view())
+    project_tree(dir.as_view())
+    let tools: Registry = registry_at(dir.as_view())
+    let folded: ToolOutcome = run(@tools, "grep", "{\"pattern\":\"beta\",\"ignore_case\":true,\"glob\":\"*.txt\"}")
+    assert has_line(folded.text.as_view(), "notes.txt:2:Beta here"), "ignore_case folds"
+    assert not folded.text.as_view().contains(".ritz"), "the glob filters files"
+    0
+
+[[test]]
+fn test_grep_skips_binary_files_and_build() -> i32
+    let dir: String = scratch("grepbin")
+    defer remove_dir_all(dir.as_view())
+    project_tree(dir.as_view())
+    put(dir.as_view(), "blob.bin", "beta\x00\x01binary\n")
+    let tools: Registry = registry_at(dir.as_view())
+    let got: ToolOutcome = run(@tools, "grep", "{\"pattern\":\"beta\"}")
+    assert not got.text.as_view().contains("blob.bin"), "a file with a NUL byte is skipped"
+    assert not got.text.as_view().contains("build"), "build/ is not searched"
+    assert not got.text.as_view().contains("git"), ".git is not searched"
+    0
+
+[[test]]
+fn test_grep_bad_pattern_is_an_error_result() -> i32
+    let dir: String = scratch("grepbad")
+    defer remove_dir_all(dir.as_view())
+    let tools: Registry = registry_at(dir.as_view())
+    let got: ToolOutcome = run(@tools, "grep", "{\"pattern\":\"(open\"}")
+    assert got.is_error, "an unclosed group is refused"
+    assert got.text.as_view().contains("E54"), "with the regex message"
+    let missing: ToolOutcome = run(@tools, "grep", "{}")
+    assert missing.is_error, "pattern is required"
+    0
+
+[[test]]
+fn test_grep_refuses_paths_outside_the_workspace() -> i32
+    let outside: String = scratch("grepout")
+    defer remove_dir_all(outside.as_view())
+    let dir: String = scratch("grepin")
+    defer remove_dir_all(dir.as_view())
+    put(outside.as_view(), "secret.txt", "OUTSIDE_SECRET")
+    let link: String = path_join(dir.as_view(), "out")
+    assert symlink(outside.as_view(), link.as_view()).is_ok(), "the link is creatable"
+    let tools: Registry = registry_at(dir.as_view())
+    let up: ToolOutcome = run(@tools, "grep", "{\"pattern\":\"SECRET\",\"path\":\"../\"}")
+    assert up.is_error, "a .. path is refused"
+    let through: ToolOutcome = run(@tools, "grep", "{\"pattern\":\"SECRET\",\"path\":\"out/secret.txt\"}")
+    assert through.is_error, "a path through a link is refused"
+    let walked: ToolOutcome = run(@tools, "grep", "{\"pattern\":\"SECRET\"}")
+    assert not walked.text.as_view().contains("OUTSIDE_SECRET"), "a walk does not follow the link"
+    0
+
+[[test]]
+fn test_grep_stops_at_the_line_cap() -> i32
+    let dir: String = scratch("grepcap")
+    defer remove_dir_all(dir.as_view())
+    var body: String = string_new()
+    for i in 0..GREP_LINE_CAP + 5
+        format_into(@&body, "hit {i}\n")
+    put(dir.as_view(), "many.txt", body.as_view())
+    let tools: Registry = registry_at(dir.as_view())
+    let got: ToolOutcome = run(@tools, "grep", "{\"pattern\":\"hit\"}")
+    assert line_count(got.text.as_view()) == GREP_LINE_CAP + 1, "the cap, then one note"
+    assert got.text.as_view().contains("stopped at"), "the note says the output is cut"
+    0
+
+[[test]]
+fn test_edit_replaces_the_one_occurrence() -> i32
+    let dir: String = scratch("edit")
+    defer remove_dir_all(dir.as_view())
+    put(dir.as_view(), "src/a.ritz", "let x = 1\nlet y = 2\n")
+    let tools: Registry = registry_at(dir.as_view())
+    let got: ToolOutcome = run(@tools, "edit", "{\"path\":\"src/a.ritz\",\"old\":\"y = 2\",\"new\":\"y = 3\"}")
+    assert not got.is_error, "a unique edit succeeds"
+    let after: String = file_text(dir.as_view(), "src/a.ritz")
+    assert after.as_view().eq("let x = 1\nlet y = 3\n"), "only the old text changed"
+    0
+
+[[test]]
+fn test_edit_refuses_missing_and_repeated_text() -> i32
+    let dir: String = scratch("editbad")
+    defer remove_dir_all(dir.as_view())
+    put(dir.as_view(), "a.txt", "one two two\n")
+    let tools: Registry = registry_at(dir.as_view())
+    let missing: ToolOutcome = run(@tools, "edit", "{\"path\":\"a.txt\",\"old\":\"three\",\"new\":\"3\"}")
+    assert missing.is_error, "text that is not there is refused"
+    assert missing.text.as_view().contains("not found"), "and named"
+    let twice: ToolOutcome = run(@tools, "edit", "{\"path\":\"a.txt\",\"old\":\"two\",\"new\":\"2\"}")
+    assert twice.is_error, "text that is there twice is refused"
+    assert twice.text.as_view().contains("2 times"), "with the count"
+    let empty: ToolOutcome = run(@tools, "edit", "{\"path\":\"a.txt\",\"old\":\"\",\"new\":\"2\"}")
+    assert empty.is_error, "empty old text is refused"
+    let after: String = file_text(dir.as_view(), "a.txt")
+    assert after.as_view().eq("one two two\n"), "a refused edit writes nothing"
+    0
+
+[[test]]
+fn test_edit_replace_all_changes_every_occurrence() -> i32
+    let dir: String = scratch("editall")
+    defer remove_dir_all(dir.as_view())
+    put(dir.as_view(), "a.txt", "one two two\n")
+    let tools: Registry = registry_at(dir.as_view())
+    let got: ToolOutcome = run(@tools, "edit", "{\"path\":\"a.txt\",\"old\":\"two\",\"new\":\"2\",\"replace_all\":true}")
+    assert not got.is_error, "replace_all succeeds"
+    assert got.text.as_view().contains("2 "), "it reports the count"
+    let after: String = file_text(dir.as_view(), "a.txt")
+    assert after.as_view().eq("one 2 2\n"), "both changed"
+    0
+
+[[test]]
+fn test_edit_refuses_paths_outside_the_workspace() -> i32
+    let outside: String = scratch("editout")
+    defer remove_dir_all(outside.as_view())
+    let dir: String = scratch("editin")
+    defer remove_dir_all(dir.as_view())
+    put(outside.as_view(), "secret.txt", "OUTSIDE_SECRET")
+    let link: String = path_join(dir.as_view(), "out")
+    assert symlink(outside.as_view(), link.as_view()).is_ok(), "the link is creatable"
+    let tools: Registry = registry_at(dir.as_view())
+    let through: ToolOutcome = run(@tools, "edit", "{\"path\":\"out/secret.txt\",\"old\":\"OUTSIDE\",\"new\":\"X\"}")
+    assert through.is_error, "a path through a link is refused"
+    let up: ToolOutcome = run(@tools, "edit", "{\"path\":\"../x\",\"old\":\"a\",\"new\":\"b\"}")
+    assert up.is_error, "a .. path is refused"
+    let secret: String = file_text(outside.as_view(), "secret.txt")
+    assert secret.as_view().eq("OUTSIDE_SECRET"), "the outside file is untouched"
+    0
+
+[[test]]
+fn test_rz_runs_an_allowed_subcommand_in_cwd() -> i32
+    let bin: String = scratch("rzbin")
+    defer remove_dir_all(bin.as_view())
+    let dir: String = scratch("rz")
+    defer remove_dir_all(dir.as_view())
+    put(bin.as_view(), "rz", FAKE_RZ)
+    let fake: String = path_join(bin.as_view(), "rz")
+    assert chmod(fake.as_view(), EXEC_MODE).is_ok(), "the fake rz is executable"
+    put(dir.as_view(), "weather/ritz.toml", "")
+    var tools: Registry = registry_at(dir.as_view())
+    tools.set_rz_program(fake.as_view())
+    let got: ToolOutcome = run(@tools, "rz", "{\"args\":[\"build\"],\"cwd\":\"weather\"}")
+    assert not got.is_error, "rz build runs"
+    assert got.text.as_view().contains("RZ build"), "with its arguments"
+    assert got.text.as_view().contains("/weather"), "in cwd"
+    let passed: ToolOutcome = run(@tools, "rz", "{\"args\":[\"run\",\"--\",\"--all\"]}")
+    assert passed.text.as_view().contains("RZ run -- --all"), "--all after -- is the program's"
+    0
+
+[[test]]
+fn test_rz_refuses_other_subcommands_and_all() -> i32
+    let dir: String = scratch("rzbad")
+    defer remove_dir_all(dir.as_view())
+    var tools: Registry = registry_at(dir.as_view())
+    tools.set_rz_program("/bin/echo")
+    let other: ToolOutcome = run(@tools, "rz", "{\"args\":[\"publish\"]}")
+    assert other.is_error, "a subcommand off the list is refused"
+    assert other.text.as_view().contains("publish"), "and named"
+    let all: ToolOutcome = run(@tools, "rz", "{\"args\":[\"build\",\"--all\"]}")
+    assert all.is_error, "--all is refused"
+    let none: ToolOutcome = run(@tools, "rz", "{\"args\":[]}")
+    assert none.is_error, "no subcommand is refused"
+    let up: ToolOutcome = run(@tools, "rz", "{\"args\":[\"build\"],\"cwd\":\"..\"}")
+    assert up.is_error, "a cwd outside the workspace is refused"
+    0
+
+[[test]]
+fn test_command_times_out_and_keeps_early_output() -> i32
+    let dir: String = scratch("timeout")
+    defer remove_dir_all(dir.as_view())
+    let tools: Registry = registry_at(dir.as_view())
+    let started: i64 = now_millis()
+    let got: ToolOutcome = run(@tools, "command", "{\"argv\":[\"/bin/sh\",\"-c\",\"echo $$ > pid; echo early; exec sleep 30\"],\"timeout_s\":1}")
+    let took: i64 = now_millis() - started
+    assert got.is_error, "a timed-out run is an error result"
+    assert got.text.as_view().contains("timed out after 1 s"), "that says so"
+    assert got.text.as_view().contains("early"), "with the output so far"
+    assert took < 10000, "the run was stopped, not waited out"
+    let pid: String = file_text(dir.as_view(), "pid")
+    let proc_dir: String = path_join("/proc", pid.as_view().trim())
+    assert not pid.as_view().trim().is_empty(), "the child wrote its pid"
+    assert not path_exists(proc_dir.as_view()), "the child was killed and collected"
+    let quick: ToolOutcome = run(@tools, "command", "{\"argv\":[\"/bin/echo\",\"fast\"],\"timeout_s\":5}")
+    assert not quick.is_error, "a run inside its timeout succeeds"
+    assert quick.text.as_view().eq("fast\n"), "with its output"
+    0
+
+[[test]]
+fn test_arm_session_registers_the_build_tools() -> i32
+    let dir: String = scratch("arm")
+    defer remove_dir_all(dir.as_view())
+    var session: Session = session_new("test-model", 64, 4)
+    let dirs: Dirs = Dirs { workspace: dir.as_view(), config: dir.as_view(), share: dir.as_view() }
+    arm_session(@&session, @dirs)
+    let names: [8]StrView = ["read", "write", "command", "list", "grep", "edit", "rz", "skill"]
+    for i in 0..8
+        assert session.tools.has(names[i]), "every interactive tool is registered"
+    0
+
+# Each tool card's label, one `name=detail` line per tool.
+struct Labels
+    seen: String
+
+impl TurnTrace for Labels
+    fn on_tool(self: @&Labels, name: StrView, detail: StrView, failed: bool)
+        format_into(@&self.seen, "{name}={detail}")
+        if failed
+            self.seen.push('!')
+        self.seen.push('\n')
+
+const LABEL_CALLS: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"g1\",\"name\":\"grep\",\"input\":{\"pattern\":\"fn main\",\"path\":\"src\"}},{\"type\":\"tool_use\",\"id\":\"l1\",\"name\":\"list\",\"input\":{\"glob\":\"*.ritz\"}},{\"type\":\"tool_use\",\"id\":\"e1\",\"name\":\"edit\",\"input\":{\"path\":\"src/main.ritz\",\"old\":\"a\",\"new\":\"b\"}},{\"type\":\"tool_use\",\"id\":\"z1\",\"name\":\"rz\",\"input\":{\"args\":[\"publish\",\"x\"]}}],\"stop_reason\":\"tool_use\"}"
+const LABEL_DONE: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"stop_reason\":\"end_turn\"}"
+
+[[test]]
+fn test_tool_cards_label_the_new_tools() -> i32
+    let dir: String = scratch("labels")
+    defer remove_dir_all(dir.as_view())
+    var session: Session = session_new("test-model", 64, 4)
+    let dirs: Dirs = Dirs { workspace: dir.as_view(), config: dir.as_view(), share: dir.as_view() }
+    arm_session(@&session, @dirs)
+    var transport: Scripted = scripted_new()
+    transport.push_reply(LABEL_CALLS)
+    transport.push_reply(LABEL_DONE)
+    var labels: Labels = Labels { seen: string_new() }
+    match run_user_turn_traced(@&session, @&transport, "label them", @&labels)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the turn finishes"
+    let seen: StrView = labels.seen.as_view()
+    assert has_line(seen, "grep=fn main in src!"), "grep shows the pattern and path"
+    assert has_line(seen, "list=*.ritz"), "list shows the glob"
+    assert has_line(seen, "edit=src/main.ritz!"), "edit shows the path"
+    assert has_line(seen, "rz=publish x!"), "rz shows its arguments, not its name again"
+    0
