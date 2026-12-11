@@ -8,8 +8,8 @@ import netstack.neighbor {
     MAX_MULTICAST_SOLICIT, MAX_UNICAST_SOLICIT, DELAY_FIRST_PROBE_TIME_MS,
     REACHABLE_TIME_MS, RETRANS_TIMER_MS, NEIGHBOR_CACHE_CAP,
     NEIGHBOR_PENDING_CAP, NeighborState, NeighborEventKind, NeighborObserved,
-    NeighborTable, NeighborTimers, Lookup, NaFlags, ns_write, na_write,
-    na_reply, neighbor_table_new,
+    NeighborTable, NeighborTimers, NeighborView, DefaultRouter, Lookup, NaFlags,
+    ns_write, na_write, na_reply, neighbor_table_new,
 }
 import netstack.ndp {
     NDP_HOP_LIMIT, NdpMessage, NdpOption, NdpOptions, NdpBuildError,
@@ -627,6 +627,100 @@ fn test_ra_updates_the_reachable_and_retrans_defaults_for_new_entries() -> i32
     let _ra = t.observe(ra_message(1800, RouterPreference.Medium, 15000, 500), router, 1000)
     assert t.reachable_time() == 15000, "the RA's reachable time becomes the default"
     assert t.retrans_timer() == 500, "the RA's retrans timer becomes the default"
+    0
+
+# The default router `t` names at `now`. Fails the calling test when
+# there is none.
+[[test_helper]]
+fn default_of(t: @NeighborTable, now: u64) -> DefaultRouter
+    match t.default_router(now)
+        Some(r) => r
+        None =>
+            assert false, "a default router"
+            DefaultRouter { addr: link_local(0), deadline: 0 }
+
+[[test]]
+fn test_default_router_is_none_before_an_advertisement() -> i32
+    let t = new_table()
+    assert t.default_router(1000).is_none(), "no RA, no default router"
+    0
+
+[[test]]
+fn test_default_router_is_the_advertising_router_until_its_lifetime_ends() -> i32
+    var t = new_table()
+    let router = link_local(0x5005)
+    let _ra = t.observe(ra_message(30, RouterPreference.Medium, 0, 0), router, 1000)
+    let got = default_of(@t, 1000)
+    assert got.addr.equals(@router), "the RA's source"
+    assert got.deadline == 31000, "its lifetime's end"
+    assert default_of(@t, 30999).addr.equals(@router), "a millisecond before the end"
+    assert t.default_router(31000).is_none(), "gone at the end of its lifetime"
+    0
+
+# RFC 4191 section 2.1: High before Medium before Low, and a Reserved
+# preference is Medium. A tie keeps the router heard first.
+[[test]]
+fn test_default_router_takes_the_most_preferred_live_router() -> i32
+    var t = new_table()
+    let low = link_local(0x5006)
+    let medium = link_local(0x5007)
+    let reserved = link_local(0x5008)
+    let high = link_local(0x5009)
+    let _l = t.observe(ra_message(1800, RouterPreference.Low, 0, 0), low, 1000)
+    assert default_of(@t, 1000).addr.equals(@low), "the only router"
+    let _m = t.observe(ra_message(1800, RouterPreference.Medium, 0, 0), medium, 1000)
+    let _r = t.observe(ra_message(1800, RouterPreference.Reserved, 0, 0), reserved, 1000)
+    assert default_of(@t, 1000).addr.equals(@medium), "Medium beats Low; Reserved ties it"
+    let _h = t.observe(ra_message(10, RouterPreference.High, 0, 0), high, 1000)
+    assert default_of(@t, 1000).addr.equals(@high), "High beats Medium"
+    assert default_of(@t, 11000).addr.equals(@medium), "the next once High expires"
+    0
+
+[[test]]
+fn test_entries_lists_each_neighbour_with_its_state_and_router_flag() -> i32
+    let host = link_local(0x6001)
+    let router = link_local(0x6002)
+    let waiting = link_local(0x6003)
+    var t = reachable(host)
+    match t.resolve(router, 1000, packet(1))
+        Lookup.Solicit => pass
+        _ =>
+            assert false, "a missing neighbour needs a solicitation"
+    let _na = t.observe(na_message(router, other_mac(), true, true, true), router, 1200)
+    let _ns = t.resolve(waiting, 1300, packet(2))
+    var views: [4]NeighborView
+    let n: i64 = t.entries(@views)
+    assert n == 3, "three neighbours"
+    assert views[0].addr.equals(@host), "slot order: the host"
+    assert views[0].state == NeighborState.Reachable, "the host is reachable"
+    assert mac_eq(views[0].mac, peer_mac()), "with its MAC"
+    assert not views[0].router, "a host"
+    assert views[1].addr.equals(@router), "then the router"
+    assert mac_eq(views[1].mac, other_mac()), "with its MAC"
+    assert views[1].router, "flagged a router"
+    assert views[2].addr.equals(@waiting), "then the unresolved one"
+    assert views[2].state == NeighborState.Incomplete, "still incomplete"
+    0
+
+[[test]]
+fn test_neighbor_state_text_is_iproute2s_name() -> i32
+    assert NeighborState.Incomplete.text().eq("INCOMPLETE"), "incomplete"
+    assert NeighborState.Reachable.text().eq("REACHABLE"), "reachable"
+    assert NeighborState.Stale.text().eq("STALE"), "stale"
+    assert NeighborState.Delay.text().eq("DELAY"), "delay"
+    assert NeighborState.Probe.text().eq("PROBE"), "probe"
+    0
+
+[[test]]
+fn test_entries_fills_no_more_than_the_callers_room() -> i32
+    var t = reachable(link_local(0x6004))
+    let _ns = t.resolve(link_local(0x6005), 1300, packet(1))
+    var one: [1]NeighborView
+    assert t.entries(@one) == 1, "one slot, one entry"
+    assert one[0].addr.equals(@link_local(0x6004)), "the first in slot order"
+    let room: [NeighborView] = @one
+    assert t.entries(room[0..0]) == 0, "no room, nothing written"
+    assert new_table().entries(@one) == 0, "an empty table lists nothing"
     0
 
 # ---------------------------------------------------------------------------

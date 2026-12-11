@@ -99,13 +99,13 @@ import netstack.ipv6_frag {
 }
 
 import netstack.neighbor {
-    NeighborTable, NeighborObserved, NaReply, neighbor_table_new, na_reply, na_write, ns_write,
-    REACHABLE_TIME_MS, RETRANS_TIMER_MS,
+    NeighborTable, NeighborObserved, NeighborState, NeighborView, NaReply, neighbor_table_new,
+    na_reply, na_write, ns_write, REACHABLE_TIME_MS, RETRANS_TIMER_MS, NEIGHBOR_CACHE_CAP,
 }
 import netstack.ndp { NDP_HOP_LIMIT, NdpMessage, NdpOption, NdpOptions, ndp_parse, ndp_write }
 import netstack.mcast { ALL_ROUTERS, solicited_node, multicast_mac }
 import netstack.slaac {
-    Slaac, SlaacConfig, SlaacProbe, SlaacRng, SLAAC_INFINITE_MS,
+    Slaac, SlaacConfig, SlaacProbe, SlaacRng, SlaacSource, SLAAC_INFINITE_MS,
     slaac_start, slaac_accept_ra,
 }
 import netstack.ra_dns { RaDnsLease, RA_DNS_MAX }
@@ -633,6 +633,9 @@ pub fn addr_record(lease: Option<DhcpLease>) -> NetAddr
     rec.generation = 0
     rec.dns6_count = 0
     rec.address6 = [0; 16]
+    rec.prefix6_len = 0
+    rec.link_local6 = [0; 16]
+    rec.router6 = [0; 16]
     for i in 0..RA_DNS_MAX
         rec.dns6[i] = [0; 16]
     match lease
@@ -724,12 +727,15 @@ pub struct NetSvc<N: Nic>
     # IPv6 address configuration (RFC 4862): the link-local address and one
     # per advertised /64, their DAD, and the router solicitations. Started
     # by link up while `ipv6` is on. `v6_now` is the last pass's clock, which source selection
-    # reads; `v6_global` the address the record last published.
+    # reads; `v6_global`, `v6_link_local` and `v6_router` what the record
+    # last published.
     ipv6: bool
     slaac: Slaac
     ra_dns: RaDnsLease
     v6_now: u64
     v6_global: Option<Ipv6Addr>
+    v6_link_local: Option<Ipv6Addr>
+    v6_router: Option<Ipv6Addr>
     # IPv6 fragment reassembly (RFC 8200 section 4.5), and the packet a
     # completed datagram is rebuilt into for the upper layer.
     frags: FragmentTable
@@ -829,6 +835,8 @@ impl<N: Nic> NetSvc<N>
         self.ra_dns = RaDnsLease.new()
         self.v6_now = 0
         self.v6_global = None
+        self.v6_link_local = None
+        self.v6_router = None
         self.frags.init()
         self.err_window = 0
         self.err_count = 0
@@ -1991,13 +1999,18 @@ impl<N: Nic> NetSvc<N>
     fn v6_deadline(self: @NetSvc<N>) -> Option<u64>
         if not self.up or not self.ipv6
             return None
-        earlier(self.slaac.next_deadline(), self.ra_dns.next_deadline())
+        let router_ends: Option<u64> = match self.neighbors.default_router(self.v6_now)
+            Some(r) => Some(r.deadline)
+            None => None
+        earlier(earlier(self.slaac.next_deadline(), self.ra_dns.next_deadline()), router_ends)
 
     # Link down: every address and the DNS lease go.
     fn v6_stop(self: @&NetSvc<N>)
         self.slaac = Slaac.new(self.slaac.config)
         self.ra_dns.clear()
         self.v6_global = None
+        self.v6_link_local = None
+        self.v6_router = None
 
     # SLAAC's clock: lifetimes and DAD move on, due DAD probes and router
     # solicitations go out, RDNSS/DNSSL lifetimes end, and a change the
@@ -2019,20 +2032,37 @@ impl<N: Nic> NetSvc<N>
         self.ra_dns.expire(now)
         self.v6_publish(now)
 
-    # Publish the record again when the preferred global address or the
-    # advertised DNS lease moved.
+    # Publish the record again when the preferred global address, the
+    # link-local address, the default router or the advertised DNS lease
+    # moved. A router is published only beside a usable link-local
+    # address, the source a host reaches it from.
     fn v6_publish(self: @&NetSvc<N>, now: u64)
         let global: Option<Ipv6Addr> = self.slaac.global(now)
-        let moved: bool = match global
-            Some(g) => match self.v6_global
-                Some(old) => not g.equals(@old)
-                None => true
-            None => self.v6_global.is_some()
+        let link_local: Option<Ipv6Addr> = self.usable_link_local(now)
+        var router: Option<Ipv6Addr> = None
+        if link_local.is_some()
+            match self.neighbors.default_router(now)
+                Some(r) => router = Some(r.addr)
+                None => pass
+        let addr_moved: bool = v6_moved(global, self.v6_global) or v6_moved(link_local, self.v6_link_local)
+        let moved: bool = addr_moved or v6_moved(router, self.v6_router)
         let dns_moved: bool = self.ra_dns.take_changed()
         if not moved and not dns_moved
             return
         self.v6_global = global
+        self.v6_link_local = link_local
+        self.v6_router = router
         self.publish(self.dhcp.lease)
+
+    # SLAAC's link-local address once its DAD has finished; None before.
+    fn usable_link_local(self: @NetSvc<N>, now: u64) -> Option<Ipv6Addr>
+        for i in 0..self.slaac.len()
+            match self.slaac.get(i)
+                Some(a) =>
+                    if a.source == SlaacSource.LinkLocal and self.slaac.is_usable(@a.addr, now)
+                        return Some(a.addr)
+                None => pass
+        None
 
     # The DAD probe for a tentative address: a Neighbor Solicitation from
     # the unspecified address to the target's solicited-node group, which
@@ -3808,7 +3838,17 @@ impl<N: Nic> NetSvc<N>
     # servers, and the DNSSL list where DHCP gave no search list.
     fn v6_record(self: @NetSvc<N>, rec: @&NetAddr)
         match self.v6_global
-            Some(g) => rec.address6 = g.to_bytes()
+            Some(g) =>
+                rec.address6 = g.to_bytes()
+                match self.slaac.find(@g)
+                    Some(a) => rec.prefix6_len = a.prefix_len
+                    None => pass
+            None => pass
+        match self.v6_link_local
+            Some(ll) => rec.link_local6 = ll.to_bytes()
+            None => pass
+        match self.v6_router
+            Some(r) => rec.router6 = r.to_bytes()
             None => pass
         var n: i64 = 0
         for i in 0..self.ra_dns.len()
@@ -3846,6 +3886,7 @@ impl<N: Nic> NetSvc<N>
             SysNode.Root => SysLookup.Dir
             SysNode.If => SysLookup.Dir
             SysNode.Arp => SysLookup.File(self.sys_fmt_arp(out, now))
+            SysNode.Ndp => SysLookup.File(self.sys_fmt_ndp(out))
             SysNode.Sockets => SysLookup.File(self.sys_fmt_sockets(out))
             SysNode.Tcp => SysLookup.File(self.sys_fmt_tcp(out))
             SysNode.Procs => SysLookup.File(self.sys_fmt_procs(out))
@@ -3859,6 +3900,7 @@ impl<N: Nic> NetSvc<N>
             SysNode.Root => SysLookup.Listing(sys_put_str(out, 0, SYS_NET_ROOT))
             SysNode.If => SysLookup.Listing(sys_put_str(out, 0, IF_FILES))
             SysNode.Arp => SysLookup.NotDir
+            SysNode.Ndp => SysLookup.NotDir
             SysNode.Sockets => SysLookup.NotDir
             SysNode.Tcp => SysLookup.NotDir
             SysNode.Procs => SysLookup.NotDir
@@ -3906,6 +3948,28 @@ impl<N: Nic> NetSvc<N>
                 Some(x) => x
                 None => break
             at = sys_put_ipv6(out, at, @server)
+            at = sys_put_byte(out, at, 10)
+        at
+
+    # "addr mac STATE\n" per IPv6 neighbour, with " router" before the
+    # newline for one that said it is a router. An incomplete entry's MAC
+    # is all zeros.
+    fn sys_fmt_ndp(self: @NetSvc<N>, out: [u8]) -> i64
+        var views: [NEIGHBOR_CACHE_CAP]NeighborView
+        let n: i64 = self.neighbors.entries(@views)
+        var at: i64 = 0
+        for i in 0..n
+            let v: NeighborView = views[i]
+            at = sys_put_ipv6(out, at, @v.addr)
+            at = sys_put_byte(out, at, ' ')
+            if v.state == NeighborState.Incomplete
+                at = sys_put_mac(out, at, [0, 0, 0, 0, 0, 0])
+            else
+                at = sys_put_mac(out, at, v.mac)
+            at = sys_put_byte(out, at, ' ')
+            at = sys_put_str(out, at, v.state.text())
+            if v.router
+                at = sys_put_str(out, at, " router")
             at = sys_put_byte(out, at, 10)
         at
 
@@ -4024,11 +4088,20 @@ impl<N: Nic> NetSvc<N>
 # The files under /sys/net/eth0, as its listing names them.
 const IF_FILES: StrView = "addr\naddr6\ndns6\nmac\nrx_packets\ntx_packets\nrx_bytes\ntx_bytes\ndrops\n"
 
+# True when the address to publish differs from the one last published.
+fn v6_moved(next: Option<Ipv6Addr>, last: Option<Ipv6Addr>) -> bool
+    match next
+        Some(a) => match last
+            Some(b) => not a.equals(@b)
+            None => true
+        None => last.is_some()
+
 # What a /sys/net path names.
 enum SysNode
     Root
     If
     Arp
+    Ndp
     Sockets
     Tcp
     Procs
@@ -4057,7 +4130,7 @@ pub enum SysLookup
     Missing
 
 # The entries of /sys/net itself.
-const SYS_NET_ROOT: StrView = "eth0/\narp\nsockets\ntcp\nprocs\n"
+const SYS_NET_ROOT: StrView = "eth0/\narp\nndp\nsockets\ntcp\nprocs\n"
 
 # What `path` names under /sys/net ("/sys/net", "/sys/net/eth0", ...).
 fn sys_node(path: StrView) -> SysNode
@@ -4075,6 +4148,8 @@ fn sys_node(path: StrView) -> SysNode
         return SysNode.If
     if rest.eq("arp")
         return SysNode.Arp
+    if rest.eq("ndp")
+        return SysNode.Ndp
     if rest.eq("sockets")
         return SysNode.Sockets
     if rest.eq("tcp")

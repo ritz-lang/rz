@@ -1,44 +1,27 @@
 # ip: report the interface's configuration.
 #
-# `ip addr`, `ip link` and `ip route` print the address record (NetAddr 225)
-# and the link record (NetInfo 224) that netd publishes. The lease is
-# netd's: this tool reports it and never sets it. `--help` prints the usage
-# before any syscall. The rendering is net_show.ritz, host-tested without a
-# kernel.
+# `ip addr`, `ip link` and `ip route` print the address record (NetAddr
+# 225) and the link record (NetInfo 224) that netd publishes; `ip neigh`
+# prints netd's ARP and NDP caches from /sys/net/arp and /sys/net/ndp.
+# `-4` and `-6` keep one family. netd owns all of it: this tool reports and
+# never sets. `--help` prints the usage before any syscall. The command
+# line is ip_cli.ritz and the rendering net_show.ritz, both host-tested
+# without a kernel.
 
-import ritzlib.option { Option }
 import ritzlib.span { Span }
 import ritzlib.strview { StrView }
+import ritzlib.string { String }
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
 import libnet.client { ERRNO_NODEV }
 import driver_abi.link { NetAddr, NetInfo }
 import libnet.attach { net_addr_snapshot, net_info_snapshot }
 import net_tool { fail, usage_error }
-import net_show { ip_addr_text, ip_link_text, ip_route_text }
+import net_show { Family, ip_addr_text, ip_link_text, ip_route_text, ip_neigh_text }
+import ip_cli { IpCommand, IpObject, IpParse, IP_USAGE, IP_HELP, parse_ip_command }
 
-const USAGE: StrView = "Usage: ip <addr|link|route> [show]\n"
-
-# What the subcommand reports.
-enum Command
-    Addr
-    Link
-    Route
-
-# The subcommand in `args`, with an optional `show`: `ip addr show`. None
-# for anything else, which the caller reports as a usage error.
-fn parse_command(args: Span<StrView>) -> Option<Command>
-    if args.len < 2 or args.len > 3
-        return None
-    let word: StrView = args.get(1)
-    var command: Option<Command> = None
-    if word.eq("addr") or word.eq("address")
-        command = Some(Command.Addr)
-    else if word.eq("link")
-        command = Some(Command.Link)
-    else if word.eq("route")
-        command = Some(Command.Route)
-    if args.len == 3 and not args.get(2).eq("show")
-        return None
-    command
+const ARP_PATH: StrView = "/sys/net/arp"
+const NDP_PATH: StrView = "/sys/net/ndp"
 
 fn report_link() -> i32
     let info: NetInfo = match net_info_snapshot()
@@ -48,35 +31,47 @@ fn report_link() -> i32
     print("{report.as_view()}")
     0
 
-fn report_addr() -> i32
+fn report_addr(family: Family) -> i32
     let info: NetInfo = match net_info_snapshot()
         Some(record) => record
         None => return fail("ip", "NetInfo", ERRNO_NODEV)
     let lease: NetAddr = match net_addr_snapshot()
         Some(record) => record
         None => return fail("ip", "NetAddr", ERRNO_NODEV)
-    let report = ip_addr_text(info, lease)
+    let report = ip_addr_text(info, lease, family)
     print("{report.as_view()}")
     0
 
-fn report_route() -> i32
+fn report_route(family: Family) -> i32
     let lease: NetAddr = match net_addr_snapshot()
         Some(record) => record
         None => return fail("ip", "NetAddr", ERRNO_NODEV)
-    let report = ip_route_text(lease)
+    let report = ip_route_text(lease, family)
+    print("{report.as_view()}")
+    0
+
+fn report_neigh(family: Family) -> i32
+    let arp: String = match read_file(ARP_PATH)
+        Ok(text) => text
+        Err(e) => return fail("ip", ARP_PATH, -e.code())
+    let ndp: String = match read_file(NDP_PATH)
+        Ok(text) => text
+        Err(e) => return fail("ip", NDP_PATH, -e.code())
+    let report = ip_neigh_text(arp.as_view(), ndp.as_view(), family)
     print("{report.as_view()}")
     0
 
 pub fn main(args: Span<StrView>) -> i32
-    if args.len == 2
-        let arg: StrView = args.get(1)
-        if arg.eq("--help") or arg.eq("-h")
-            print("{USAGE}")
+    let command: IpCommand = match parse_ip_command(args)
+        IpParse.Run(c) => c
+        IpParse.Help =>
+            print("{IP_USAGE}")
+            for line in IP_HELP
+                print("{line}")
             return 0
-    let command: Command = match parse_command(args)
-        Some(c) => c
-        None => return usage_error(USAGE)
-    match command
-        Command.Addr => report_addr()
-        Command.Link => report_link()
-        Command.Route => report_route()
+        IpParse.Usage => return usage_error(IP_USAGE)
+    match command.object
+        IpObject.Addr => report_addr(command.family)
+        IpObject.Link => report_link()
+        IpObject.Route => report_route(command.family)
+        IpObject.Neigh => report_neigh(command.family)

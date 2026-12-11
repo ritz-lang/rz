@@ -1,14 +1,17 @@
 # Rendering for the interface tools, ifconfig and ip.
 #
-# ifconfig and ip print the link record (NetInfo 224) and the DHCP lease
-# (NetAddr 225) as the text a person reads. The records are plain values and
-# this module imports only ritzlib and the ABI, so the output is tested on
-# the host (test/test_net_show.ritz) with no kernel, no netd and no
-# NetAttach. netd owns the lease; these functions only render it.
+# ifconfig and ip print the link record (NetInfo 224), the address record
+# (NetAddr 225: the DHCP lease and SLAAC's IPv6 half) and netd's neighbour
+# listings (/sys/net/arp, /sys/net/ndp) as the text a person reads, in
+# iproute2's shapes. The records are plain values and this module imports
+# only ritzlib and the ABI, so the output is tested on the host
+# (test/test_net_show.ritz) with no kernel, no netd and no NetAttach. netd
+# owns the records; these functions only render them.
 
 import ritzlib.option { Option }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.net_addr { Ipv6Addr }
 import driver_abi.link { NetInfo, NetAddr, NETDEV_TYPE_VIRTIO, NETDEV_TYPE_E1000E }
 
 # The interface's name. netd serves its state at /sys/net/eth0 (docs/SYS.md),
@@ -30,6 +33,25 @@ const HEX_DIGITS: StrView = "0123456789abcdef"
 
 const HIGH_BIT: u32 = 0x80
 const BYTE_MASK: u8 = 0xFF
+
+const ADDR6_BYTES: i64 = 16
+const ADDR6_BITS: u8 = 128
+const BYTE_BITS: u8 = 8
+# The link-local prefix, fe80::/64 (RFC 4291 section 2.5.6).
+const LINK_LOCAL_PREFIX_LEN: u8 = 64
+
+# Which address families `ip -4` / `ip -6` show; All without either.
+pub enum Family
+    All
+    Inet
+    Inet6
+
+impl Family
+    fn shows_v4(self: @Family) -> bool
+        *self != Family.Inet6
+
+    fn shows_v6(self: @Family) -> bool
+        *self != Family.Inet
 
 # `octets` as a dotted-quad IPv4 address, e.g. `10.0.2.15`.
 pub fn ipv4_text(octets: [4]u8) -> String
@@ -154,36 +176,167 @@ pub fn ip_link_text(info: NetInfo) -> String
     format_into(@&out, "    link/ether {mac.as_view()}\n")
     out
 
-# `ip addr`'s report: the link and the lease with its prefix length.
-pub fn ip_addr_text(info: NetInfo, record: NetAddr) -> String
+# `ip addr`'s report: the link, then the lease with its prefix length and
+# SLAAC's global and link-local addresses, each family only when `family`
+# shows it.
+pub fn ip_addr_text(info: NetInfo, record: NetAddr, family: Family) -> String
     var out: String = string_new()
     let name: StrView = INTERFACE_NAME
     let state: StrView = flags_text(info.link_up)
     format_into(@&out, "{INTERFACE_INDEX}: {name}: <{state}> mtu {info.mtu}\n")
     let mac: String = mac_text(info.mac)
     format_into(@&out, "    link/ether {mac.as_view()}\n")
-    if record.configured == 0
-        format_into(@&out, "    inet not configured (no DHCP lease)\n")
-    else
-        let ip: String = ipv4_text(record.address)
-        let cast: String = ipv4_text(broadcast(record.address, record.netmask))
-        let prefix: i32 = prefix_len(record.netmask)
-        format_into(@&out, "    inet {ip.as_view()}/{prefix} brd {cast.as_view()} ")
-        format_into(@&out, "scope global {name}\n")
+    if family.shows_v4()
+        append_inet(@&out, record)
+    if family.shows_v6()
+        append_inet6(@&out, record)
     out
 
-# `ip route`'s report: the default route through the gateway and the
-# subnet's own route. A record with no lease has neither.
-pub fn ip_route_text(record: NetAddr) -> String
-    var out: String = string_new()
+fn append_inet(out: @&String, record: NetAddr)
     if record.configured == 0
-        format_into(@&out, "no route (no DHCP lease)\n")
-        return out
+        format_into(out, "    inet not configured (no DHCP lease)\n")
+        return
+    let name: StrView = INTERFACE_NAME
+    let ip: String = ipv4_text(record.address)
+    let cast: String = ipv4_text(broadcast(record.address, record.netmask))
+    let prefix: i32 = prefix_len(record.netmask)
+    format_into(out, "    inet {ip.as_view()}/{prefix} brd {cast.as_view()} ")
+    format_into(out, "scope global {name}\n")
+
+fn append_inet6(out: @&String, record: NetAddr)
+    if not is_zero6(record.address6)
+        let global: String = Ipv6Addr.from_bytes(record.address6).to_string()
+        let prefix: u8 = prefix6_of(record.prefix6_len)
+        format_into(out, "    inet6 {global.as_view()}/{prefix} scope global\n")
+    if not is_zero6(record.link_local6)
+        let link: String = Ipv6Addr.from_bytes(record.link_local6).to_string()
+        format_into(out, "    inet6 {link.as_view()}/{LINK_LOCAL_PREFIX_LEN} scope link\n")
+
+# `ip route`'s report: the IPv4 default route and subnet, then the IPv6
+# prefix, link-local and default routes, each family only when `family`
+# shows it. A family with no route says so when it is the one asked for;
+# IPv4 always does, as the record's first family.
+pub fn ip_route_text(record: NetAddr, family: Family) -> String
+    var out: String = string_new()
+    if family.shows_v4()
+        append_route(@&out, record)
+    if family.shows_v6()
+        let before: i64 = out.len()
+        append_route6(@&out, record)
+        if out.len() == before and family == Family.Inet6
+            format_into(@&out, "no IPv6 route (no router advertisement)\n")
+    out
+
+fn append_route(out: @&String, record: NetAddr)
+    if record.configured == 0
+        format_into(out, "no IPv4 route (no DHCP lease)\n")
+        return
     let name: StrView = INTERFACE_NAME
     if not is_zero(record.gateway)
         let gateway: String = ipv4_text(record.gateway)
-        format_into(@&out, "default via {gateway.as_view()} dev {name}\n")
+        format_into(out, "default via {gateway.as_view()} dev {name}\n")
     let net: String = ipv4_text(network(record.address, record.netmask))
     let prefix: i32 = prefix_len(record.netmask)
-    format_into(@&out, "{net.as_view()}/{prefix} dev {name}\n")
+    format_into(out, "{net.as_view()}/{prefix} dev {name}\n")
+
+fn append_route6(out: @&String, record: NetAddr)
+    let name: StrView = INTERFACE_NAME
+    if not is_zero6(record.address6)
+        let prefix: u8 = prefix6_of(record.prefix6_len)
+        let net: String = Ipv6Addr.from_bytes(network6(record.address6, prefix)).to_string()
+        format_into(out, "{net.as_view()}/{prefix} dev {name}\n")
+    if not is_zero6(record.link_local6)
+        format_into(out, "fe80::/{LINK_LOCAL_PREFIX_LEN} dev {name}\n")
+    if not is_zero6(record.router6)
+        let router: String = Ipv6Addr.from_bytes(record.router6).to_string()
+        format_into(out, "default via {router.as_view()} dev {name}\n")
+
+fn is_zero6(address: [16]u8) -> bool
+    for i in 0..ADDR6_BYTES
+        if address[i] != 0
+            return false
+    true
+
+# The record's prefix length, at most 128: the record comes from outside.
+fn prefix6_of(len: u8) -> u8
+    if len > ADDR6_BITS
+        return ADDR6_BITS
+    len
+
+# `address` with every bit past the first `prefix` cleared.
+fn network6(address: [16]u8, prefix: u8) -> [16]u8
+    var out: [16]u8 = [0; 16]
+    var bits: u8 = prefix
+    for i in 0..ADDR6_BYTES
+        if bits >= BYTE_BITS
+            out[i] = address[i]
+            bits -= BYTE_BITS
+        else if bits > 0
+            let mask: u8 = BYTE_MASK << (BYTE_BITS - bits)
+            out[i] = address[i] & mask
+            bits = 0
     out
+
+# `ip neigh`'s report from netd's listings: `arp` holds `ip mac` lines
+# (/sys/net/arp), `ndp` holds `addr mac STATE[ router]` lines
+# (/sys/net/ndp). Each becomes iproute2's `addr dev eth0 lladdr mac
+# [router] STATE`; an INCOMPLETE entry has no lladdr. A line of any other
+# shape is skipped. An ARP entry is listed only while it is learned and
+# unexpired, so it is REACHABLE.
+pub fn ip_neigh_text(arp: StrView, ndp: StrView, family: Family) -> String
+    var out: String = string_new()
+    if family.shows_v4()
+        var rest: StrView = arp
+        while rest.len > 0
+            let line: StrView = next_line(@&rest)
+            append_neigh(@&out, line, false)
+    if family.shows_v6()
+        var rest6: StrView = ndp
+        while rest6.len > 0
+            let line6: StrView = next_line(@&rest6)
+            append_neigh(@&out, line6, true)
+    out
+
+# The text up to the next newline, which `rest` moves past.
+fn next_line(rest: @&StrView) -> StrView
+    match rest.split_once(10)
+        Some(pair) =>
+            *rest = pair.after
+            pair.before
+        None =>
+            let last: StrView = *rest
+            *rest = last.skip(last.len)
+            last
+
+# The next space-separated field, which `rest` moves past; empty at the end.
+fn next_field(rest: @&StrView) -> StrView
+    match rest.split_once(' ')
+        Some(pair) =>
+            *rest = pair.after
+            pair.before
+        None =>
+            let last: StrView = *rest
+            *rest = last.skip(last.len)
+            last
+
+# One listing line as iproute2 prints it. `ndp` lines carry a state and
+# maybe `router`; ARP lines carry neither.
+fn append_neigh(out: @&String, line: StrView, ndp: bool)
+    var rest: StrView = line
+    let addr: StrView = next_field(@&rest)
+    let mac: StrView = next_field(@&rest)
+    if addr.len == 0 or mac.len == 0
+        return
+    var state: StrView = "REACHABLE"
+    var flag: StrView = ""
+    if ndp
+        state = next_field(@&rest)
+        if state.len == 0
+            return
+        if next_field(@&rest).eq("router")
+            flag = " router"
+    let name: StrView = INTERFACE_NAME
+    if state.eq("INCOMPLETE")
+        format_into(out, "{addr} dev {name} {state}\n")
+    else
+        format_into(out, "{addr} dev {name} lladdr {mac}{flag} {state}\n")

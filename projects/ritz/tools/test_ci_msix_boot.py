@@ -179,8 +179,16 @@ def run(cmd):
             "drops_half_open_full 0", "drops_malformed 0", "connections 0",
             "time_wait 0", "bytes_in 0", "bytes_out 0",
         ], 0
+    if argv == ["ip", "-6", "addr"]:
+        return ["1: eth0: <UP> mtu 1500", "link/ether 52:54:00:12:34:56",
+                "inet6 fec0::375a:8941:c03c:4a56/64 scope global",
+                "inet6 fe80::5c3d:730a:251a:56a7/64 scope link"], 0
+    if argv == ["ip", "-6", "route"]:
+        return ["fec0::/64 dev eth0", "fe80::/64 dev eth0", "default via fe80::2 dev eth0"], 0
+    if argv == ["ip", "-4", "neigh"]:
+        return ["10.0.2.2 dev eth0 lladdr 52:55:0a:00:02:02 REACHABLE"], 0
     if argv == ["ls", "-1", "/sys/net"]:
-        return ["arp", "eth0", "procs", "sockets", "tcp"], 0
+        return ["arp", "eth0", "ndp", "procs", "sockets", "tcp"], 0
     if argv == ["ls", "-1", "/sys"]:
         # The parent lists netd's prefix (AGAST #5439): every child that
         # opens, net included.
