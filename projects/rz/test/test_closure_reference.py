@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from concurrent.futures import Future, ProcessPoolExecutor
@@ -74,8 +75,19 @@ def check(failures: list[str], ok: bool, what: str) -> None:
         failures.append(what)
 
 
+def imports_without_process_cpu_count() -> str:
+    """What importing closure_reference prints on a Python without
+    os.process_cpu_count (3.12, CI's): empty when the import succeeds."""
+    probe = ("import os, sys; os.__dict__.pop('process_cpu_count', None); "
+             f"sys.path.insert(0, {str(HERE.parent / 'tools')!r}); import closure_reference")
+    run = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
+    return run.stderr.strip().splitlines()[-1] if run.returncode else ""
+
+
 def main() -> int:
     failures: list[str] = []
+    error = imports_without_process_cpu_count()
+    check(failures, error == "", f"closure_reference imports on Python 3.12: {error}")
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch) / "tree"
         root.mkdir()

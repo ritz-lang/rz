@@ -52,7 +52,7 @@ from ritz_ast import Import  # noqa: E402
 # Enough workers to answer the corpus in a few seconds, one per CPU this
 # process may run on. Each sets RITZ_PATH per query, which a process of its
 # own makes safe.
-WORKERS = min(32, os.process_cpu_count() or 1)
+WORKERS = min(32, len(os.sched_getaffinity(0)))
 
 
 def answer(query: dict) -> dict:
