@@ -520,3 +520,38 @@ def test_only_for_names_modules_of_the_lib(tmp_path):
         f.write('only_for = { linux = ["nope.ritz"] }\n')
     with pytest.raises(packages.PackageError, match="only_for: nope.ritz is not a module of libpk"):
         packages.archive_modules(pkg, "harland-user")
+
+
+@pytest.mark.unit
+def test_an_archive_holds_every_module_its_modules_import(tmp_path):
+    """A module an archive keeps may not import one `only_for` leaves out:
+    every consumer of the kept module would reach the missing one and
+    compile the whole package from source instead."""
+    pkg = _fixture_package(tmp_path)
+    _write(pkg / "linux" / "c.ritz", """
+        pub fn c_one() -> i32
+            1
+    """)
+    _write(pkg / "uses_c.ritz", """
+        import pk.linux.c
+
+        pub fn uses() -> i32
+            c_one()
+    """)
+    with open(pkg / "ritz.toml", "a") as f:
+        f.write('only_for = { linux = ["linux/c.ritz"] }\n')
+    hosted = packages.archive_modules(pkg, "hosted")
+    assert "linux/c.ritz" in {m.relative_to(pkg).as_posix() for m in hosted.modules}
+    with pytest.raises(packages.PackageError,
+                       match=r"harland-user: uses_c\.ritz imports linux/c\.ritz, "
+                             r"which only_for keeps out"):
+        packages.archive_modules(pkg, "harland-user")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("profile", packages.PROFILES)
+def test_ritzlib_archives_hold_every_module_their_modules_import(profile):
+    """ritzlib's `only_for` is import-closed for every profile the builder
+    image packs: buddhafinger's Harland binary links the packed archive."""
+    lib = packages.archive_modules(RITZ / "ritzlib", profile)
+    assert lib.modules
