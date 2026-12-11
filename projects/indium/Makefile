@@ -119,8 +119,9 @@ ALPINE_MINIROOTFS = $(BUILD_DIR)/alpine-minirootfs.tar.gz
 # COMPILER=ritz0` overrides it. Every build gets it as `--compiler`: the
 # kernel (harland's `kernel` target), indium's userspace and each package
 # with a Harland [[bin]] (the stager's COMPILER). An `[indium] compiler` pin
-# overrides ritz0 (Buddhafinger: ritz1_bootstrap). ritz1 builds no image: it
-# is the bootstrap's stage-2 == stage-3 check and CI's sweeps.
+# overrides ritz0 (Buddhafinger: ritz1_bootstrap). COMPILER=ritz1 builds the
+# image the gate boots (tools/build_os.sh's default); this Makefile does not
+# bring ritz1 up to date first, as it does ritz1_bootstrap.
 RITZ1_BIN ?= ../ritz/ritz1/build/ritz1_bootstrap
 COMPILER ?= $(if $(wildcard $(RITZ1_BIN)),ritz1_bootstrap,ritz0)
 # How ritz1_bootstrap is brought up to date before it builds anything: a
@@ -274,7 +275,7 @@ all: iso
 # Say which compiler builds the image, once, and bring ritz1 up to date
 # when it is the one.
 compiler:
-	@$(PHASE) "=== indium: building with $(COMPILER) (override: COMPILER=ritz0|ritz1_bootstrap) ==="
+	@$(PHASE) "=== indium: building with $(COMPILER) (override: COMPILER=ritz0|ritz1_bootstrap|ritz1) ==="
 ifeq ($(COMPILER),ritz1_bootstrap)
 	$(RITZ1_MAKE)
 endif

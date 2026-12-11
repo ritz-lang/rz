@@ -11,6 +11,11 @@
 # not a no-op), and assert the disk's bytes and mtime did not move.
 #
 # Usage: tools/test_prism_home_rebuild.sh
+#        COMPILER=C  the compiler both builds use (default: the Makefile's,
+#                    ritz1_bootstrap when it is built). Name the compiler the
+#                    tree's objects were built with: test_prism_boot.sh passes
+#                    its OS layer's, so the first build relinks rather than
+#                    recompiling the kernel and every package cold.
 # Exit: 0 = unchanged; 1 = the rebuild touched the disk; 3 = a required
 #       tool is missing or the build itself failed (a SETUP ERROR).
 
@@ -37,9 +42,12 @@ STORAGE="$WORK/prism-home-rebuild.qcow2"
 TOUCH_FILE="$PROJECTS_DIR/prism/src/boot.ritz"
 [ -f "$TOUCH_FILE" ] || setup_error "not found: $TOUCH_FILE"
 
-make -C "$INDIUM_DIR" PRISM_STORAGE="$STORAGE" prism-image >/dev/null \
+MAKE_ARGS=(-C "$INDIUM_DIR" PRISM_STORAGE="$STORAGE")
+[ -n "${COMPILER:-}" ] && MAKE_ARGS+=(COMPILER="$COMPILER")
+
+make "${MAKE_ARGS[@]}" prism-image >/dev/null \
     || setup_error "the first prism-image build failed"
-make -C "$INDIUM_DIR" PRISM_STORAGE="$STORAGE" "$STORAGE" >/dev/null \
+make "${MAKE_ARGS[@]}" "$STORAGE" >/dev/null \
     || setup_error "could not create the scratch PRISM_STORAGE"
 [ -f "$STORAGE" ] || setup_error "PRISM_STORAGE was not created at $STORAGE"
 
@@ -51,7 +59,7 @@ mtime_before="$(stat -c %Y "$STORAGE")"
 sleep 1
 touch "$TOUCH_FILE"
 
-make -C "$INDIUM_DIR" PRISM_STORAGE="$STORAGE" prism-image >/dev/null \
+make "${MAKE_ARGS[@]}" prism-image >/dev/null \
     || setup_error "the second prism-image build failed"
 
 sum_after="$(sha256sum "$STORAGE" | awk '{print $1}')"
