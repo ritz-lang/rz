@@ -31,7 +31,7 @@ import types.hints { SizeHints }
 import types.id { SurfaceId }
 import types.rect { Rect, Size }
 import wm.arena { Arena, Branch, Tile }
-import wm.splits { Cell, SplitDir, Splits }
+import wm.splits { Cell, EQUAL_WEIGHT, SplitDir, Splits }
 
 # Screen space between two neighbouring panes.
 pub const GAP: i64 = 8
@@ -42,8 +42,6 @@ pub const GAP: i64 = 8
 pub const MIN_TILE_WIDTH: i64 = 64
 pub const MIN_TILE_HEIGHT: i64 = 32
 
-# The weight of an equal share in a split.
-const EQUAL_WEIGHT: f32 = 1.0
 # The master pane's share beside one equal column: two thirds.
 const MASTER_WEIGHT: f32 = 2.0
 
@@ -134,6 +132,7 @@ pub struct Tree
     windows: Vec<Toplevel>      # insertion order, the caller's window list
     preset: Preset
     splits: Splits              # the `tiled` preset's tree
+    weights: Vec<f32>           # each window's share in `vsplit` and `hsplit`
     focus: i64                  # an index into windows
 
 impl Tree
@@ -152,19 +151,34 @@ impl Tree
         for i in 0..windows.len()
             surfaces.push(windows.get(i).surface)
         let splits: Splits = Splits.columns(span_from_vec<SurfaceId>(@surfaces))
-        Tree.build(preset, splits, windows, focused)
+        Tree.build(preset, splits, vec_new<f32>(), windows, focused)
+
+    # `arrange`, with the window at index i weighing `weights[i]` in `vsplit`
+    # and `hsplit` (an equal share past the end of `weights`).
+    pub fn weighted(
+        preset: Preset, weights: @Vec<f32>, windows: [Toplevel], focused: i64
+    ) -> Tree
+        var surfaces: Vec<SurfaceId> = vec_new<SurfaceId>()
+        for i in 0..windows.len()
+            surfaces.push(windows.get(i).surface)
+        let splits: Splits = Splits.columns(span_from_vec<SurfaceId>(@surfaces))
+        Tree.build(preset, splits, weights.clone(), windows, focused)
 
     # The `tiled` workspace that lays `windows` out by `splits`, focused on
     # index `focused`. A window the tree lacks gets a column of its own
     # beside it; a leaf with no window is skipped.
     pub fn edited(splits: @Splits, windows: [Toplevel], focused: i64) -> Tree
-        Tree.build(Preset.Tiled, splits.clone(), windows, focused)
+        Tree.build(Preset.Tiled, splits.clone(), vec_new<f32>(), windows, focused)
 
-    fn build(preset: Preset, splits: Splits, windows: [Toplevel], focused: i64) -> Tree
+    fn build(
+        preset: Preset, splits: Splits, weights: Vec<f32>, windows: [Toplevel], focused: i64
+    ) -> Tree
         var stored: Vec<Toplevel> = vec_new<Toplevel>()
         for i in 0..windows.len()
             stored.push(windows.get(i))
-        var tree: Tree = Tree { windows: stored, preset: preset, splits: splits, focus: 0 }
+        var tree: Tree = Tree {
+            windows: stored, preset: preset, splits: splits, weights: weights, focus: 0
+        }
         tree.set_focus(focused)
         tree
 
@@ -207,17 +221,19 @@ impl Tree
     # The tiles of the windows `floats` leaves in the tiling.
     fn tiles(self: @Tree, floats: @Vec<bool>, area: Rect) -> Vec<Place>
         var tiled: Vec<Toplevel> = vec_new<Toplevel>()
+        var shares: Vec<f32> = vec_new<f32>()
         for i in 0..self.windows.len()
             if not floats.get(i)
                 tiled.push(self.windows.get(i))
+                shares.push(if i < self.weights.len() then self.weights.get(i) else EQUAL_WEIGHT)
         var out: Vec<Place> = vec_new<Place>()
         if tiled.len() == 0
             return out
         var arena: Arena = Arena.new(GAP)
         let root: NodeId = match self.preset
             Preset.Tiled => edited(@&arena, @self.splits, @tiled)
-            Preset.Vsplit => uniform(@&arena, SplitDir.Columns, @tiled)
-            Preset.Hsplit => uniform(@&arena, SplitDir.Rows, @tiled)
+            Preset.Vsplit => uniform(@&arena, SplitDir.Columns, @tiled, @shares)
+            Preset.Hsplit => uniform(@&arena, SplitDir.Rows, @tiled, @shares)
             Preset.Bento => bento(@&arena, @tiled)
             Preset.Full =>
                 let focused: Toplevel = self.windows.get(self.focus)
@@ -294,7 +310,7 @@ fn grow(arena: @&Arena, splits: @Splits, tiled: @Vec<Toplevel>, at: i64) -> Opti
             var child: i64 = at + 1
             for _ in 0..count
                 match grow(arena, splits, tiled, child)
-                    Some(node) => parts.push(Branch { node: node, weight: EQUAL_WEIGHT })
+                    Some(node) => parts.push(Branch { node: node, weight: splits.weight(child) })
                     None => pass
                 child = splits.subtree_end(child)
             match parts.len()
@@ -302,12 +318,21 @@ fn grow(arena: @&Arena, splits: @Splits, tiled: @Vec<Toplevel>, at: i64) -> Opti
                 1 => Some(parts.get(0).node)
                 _ => Some(arena.split(is_columns(dir), span_from_vec<Branch>(@parts)))
 
-# A one-weight split over every window in `order`.
-fn uniform(arena: @&Arena, dir: SplitDir, order: @Vec<Toplevel>) -> NodeId
+# A split over every window in `order`, the i-th weighing `shares[i]`.
+fn uniform(
+    arena: @&Arena, dir: SplitDir, order: @Vec<Toplevel>, shares: @Vec<f32>
+) -> NodeId
     var parts: Vec<Branch> = vec_new<Branch>()
     for i in 0..order.len()
-        parts.push(Branch { node: leaf(arena, order.get(i)), weight: EQUAL_WEIGHT })
+        parts.push(Branch { node: leaf(arena, order.get(i)), weight: shares.get(i) })
     arena.split(is_columns(dir), span_from_vec<Branch>(@parts))
+
+# A one-weight split over every window in `order`.
+fn equal_split(arena: @&Arena, dir: SplitDir, order: @Vec<Toplevel>) -> NodeId
+    var shares: Vec<f32> = vec_new<f32>()
+    for _ in 0..order.len()
+        shares.push(EQUAL_WEIGHT)
+    uniform(arena, dir, order, @shares)
 
 # A 1:1 split over two existing nodes.
 fn pair(arena: @&Arena, dir: SplitDir, a: NodeId, b: NodeId) -> NodeId
@@ -321,7 +346,7 @@ fn bento(arena: @&Arena, order: @Vec<Toplevel>) -> NodeId
     let count: i64 = order.len()
     match count
         1 => leaf(arena, order.get(0))
-        2 => uniform(arena, SplitDir.Columns, order)
+        2 => equal_split(arena, SplitDir.Columns, order)
         3 =>
             # Master left at two thirds, two stacked right.
             let master: NodeId = leaf(arena, order.get(0))

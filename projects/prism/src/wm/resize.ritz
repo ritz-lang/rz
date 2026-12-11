@@ -1,0 +1,264 @@
+# Keyboard resize: which border of the selected tile a resize moves, and the
+# weight maths that moves it.
+#
+# A border is the gap between two neighbouring children of one split. Moving
+# it hands length from one child to the other and leaves every other child's
+# share as it was, so only the leaves under those two children are
+# configured again. A tile's borders are named by the side of the tile they
+# lie on: bottom, top, right, left, in the order Alt+V visits them.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+
+import types.id { SurfaceId }
+import types.rect { Rect }
+import wm.layout { GAP, MIN_TILE_HEIGHT, MIN_TILE_WIDTH, Place }
+import wm.splits { Cell, SplitDir, Splits }
+
+# The side of the selected tile a border lies on.
+pub enum Side
+    Bottom
+    Top
+    Right
+    Left
+
+impl Side
+    # The side Alt+V moves on to.
+    pub fn next(self: Side) -> Side
+        match self
+            Side.Bottom => Side.Top
+            Side.Top => Side.Right
+            Side.Right => Side.Left
+            Side.Left => Side.Bottom
+
+    # The direction of the split whose border this side is.
+    pub fn dir(self: Side) -> SplitDir
+        match self
+            Side.Bottom => SplitDir.Rows
+            Side.Top => SplitDir.Rows
+            Side.Right => SplitDir.Columns
+            Side.Left => SplitDir.Columns
+
+    # True for the side after the tile along its split: bottom or right.
+    pub fn after(self: Side) -> bool
+        match self
+            Side.Bottom => true
+            Side.Top => false
+            Side.Right => true
+            Side.Left => false
+
+# The gap between child `index` and child `index + 1` of the split at cell
+# `split`.
+pub struct Border
+    split: i64
+    index: i64
+    dir: SplitDir
+
+# The area `Place`s of a cell's tiled leaves cover.
+struct Extent
+    left: i64
+    top: i64
+    right: i64
+    bottom: i64
+
+impl Extent
+    fn along_start(self: @Extent, dir: SplitDir) -> i64
+        match dir
+            SplitDir.Columns => self.left
+            SplitDir.Rows => self.top
+
+    fn along_end(self: @Extent, dir: SplitDir) -> i64
+        match dir
+            SplitDir.Columns => self.right
+            SplitDir.Rows => self.bottom
+
+    fn joined(self: @Extent, other: @Extent) -> Extent
+        Extent {
+            left: min_of(self.left, other.left),
+            top: min_of(self.top, other.top),
+            right: max_of(self.right, other.right),
+            bottom: max_of(self.bottom, other.bottom)
+        }
+
+# The border of `leaf`'s tile on `side`: the nearest border of an ancestor
+# split in that direction that the tile's edge lies on. None when the tile
+# touches the area's edge there.
+pub fn border_on(splits: @Splits, leaf: SurfaceId, side: Side) -> Option<Border>
+    var at: i64 = match splits.leaf_of(leaf)
+        Some(i) => i
+        None => return None
+    loop
+        let parent: i64 = match splits.parent(at)
+            Some(p) => p
+            None => return None
+        match border_in(splits, parent, at, side)
+            Some(border) => return Some(border)
+            None => pass
+        at = parent
+
+# The border of split `parent` that child `at` has on `side`, when `parent`
+# divides along that side's direction and `at` is not the last child there.
+fn border_in(splits: @Splits, parent: i64, at: i64, side: Side) -> Option<Border>
+    let cell: Cell = match splits.cell(parent)
+        Some(c) => c
+        None => return None
+    match cell
+        Cell.Split(dir, count) =>
+            if dir != side.dir()
+                return None
+            let k: i64 = child_number(splits, parent, at)
+            if side.after() and k < count - 1
+                return Some(Border { split: parent, index: k, dir: dir })
+            if not side.after() and k > 0
+                return Some(Border { split: parent, index: k - 1, dir: dir })
+            None
+        Cell.Leaf(_) => None
+
+# The first of `leaf`'s sides, in Alt+V's order, that has a border.
+pub fn first_side(splits: @Splits, leaf: SurfaceId) -> Option<Side>
+    side_from(splits, leaf, Side.Bottom)
+
+# The side after `from` that has a border, wrapping, and `from` itself when
+# it is the only one. None when the tile has no border at all.
+pub fn next_side(splits: @Splits, leaf: SurfaceId, from: Side) -> Option<Side>
+    side_from(splits, leaf, from.next())
+
+fn side_from(splits: @Splits, leaf: SurfaceId, start: Side) -> Option<Side>
+    var side: Side = start
+    for _ in 0..4
+        if border_on(splits, leaf, side).is_some()
+            return Some(side)
+        side = side.next()
+    None
+
+# Move `border` by `by` pixels, towards the end of the split when positive:
+# the child before it grows and the child after it shrinks, the two keeping
+# their combined weight. The move stops where either child would drop below
+# the least size its tiles need. False, changing nothing, when the border
+# cannot move that way.
+pub fn nudge(splits: @&Splits, border: Border, by: i64, places: @Vec<Place>) -> bool
+    let kids: Vec<i64> = splits.children(border.split)
+    if border.index < 0 or border.index + 1 >= kids.len()
+        return false
+    let before: i64 = kids.get(border.index)
+    let after: i64 = kids.get(border.index + 1)
+    let first: Extent = match extent(splits, before, places)
+        Some(e) => e
+        None => return false
+    let second: Extent = match extent(splits, after, places)
+        Some(e) => e
+        None => return false
+    let was: i64 = first.along_end(border.dir) - first.along_start(border.dir)
+    let other: i64 = second.along_end(border.dir) - second.along_start(border.dir)
+    let total: i64 = was + other
+    let lowest: i64 = least(splits, before, border.dir)
+    let highest: i64 = total - least(splits, after, border.dir)
+    if lowest > highest
+        return false
+    let now: i64 = max_of(lowest, min_of(highest, was + by))
+    if now == was
+        return false
+    let shares: f32 = splits.weight(before) + splits.weight(after)
+    let grown: f32 = shares * (now as f32) / (total as f32)
+    splits.set_weight(before, grown) and splits.set_weight(after, shares - grown)
+
+# The strip a border is drawn as: the gap between the two children it
+# divides, as long as they are deep. None when a side has no tiled leaf.
+pub fn border_rect(splits: @Splits, border: Border, places: @Vec<Place>) -> Option<Rect>
+    let kids: Vec<i64> = splits.children(border.split)
+    if border.index < 0 or border.index + 1 >= kids.len()
+        return None
+    let first: Extent = match extent(splits, kids.get(border.index), places)
+        Some(e) => e
+        None => return None
+    let second: Extent = match extent(splits, kids.get(border.index + 1), places)
+        Some(e) => e
+        None => return None
+    let both: Extent = first.joined(@second)
+    match border.dir
+        SplitDir.Columns =>
+            Some(strip(first.right, both.top, second.left - first.right, both.bottom - both.top))
+        SplitDir.Rows =>
+            Some(strip(both.left, first.bottom, both.right - both.left, second.top - first.bottom))
+
+fn strip(x: i64, y: i64, width: i64, height: i64) -> Rect
+    Rect.new(x as i32, y as i32, max_of(width, 1) as u32, max_of(height, 1) as u32)
+
+# Where child `cell` is among its parent's children.
+fn child_number(splits: @Splits, parent: i64, cell: i64) -> i64
+    let kids: Vec<i64> = splits.children(parent)
+    for i in 0..kids.len()
+        if kids.get(i) == cell
+            return i
+    0
+
+# The box of the tiled leaves under `cell`; floating panes lie outside the
+# tiling and don't count.
+fn extent(splits: @Splits, cell: i64, places: @Vec<Place>) -> Option<Extent>
+    var found: Option<Extent> = None
+    for i in cell..splits.subtree_end(cell)
+        match leaf_box(splits, i, places)
+            Some(box) =>
+                found = match found
+                    Some(e) => Some(e.joined(@box))
+                    None => Some(box)
+            None => pass
+    found
+
+# The box of the tile of the leaf at cell `at`; None for a split, a floating
+# pane or a pane with no place.
+fn leaf_box(splits: @Splits, at: i64, places: @Vec<Place>) -> Option<Extent>
+    let cell: Cell = match splits.cell(at)
+        Some(c) => c
+        None => return None
+    match cell
+        Cell.Leaf(surface) =>
+            match tiled_place(places, surface)
+                Some(r) =>
+                    Some(Extent {
+                        left: r.left() as i64,
+                        top: r.top() as i64,
+                        right: r.right() as i64,
+                        bottom: r.bottom() as i64
+                    })
+                None => None
+        Cell.Split(_, _) => None
+
+fn tiled_place(places: @Vec<Place>, surface: SurfaceId) -> Option<Rect>
+    for i in 0..places.len()
+        let p: Place = places.get(i)
+        if p.surface().raw() == surface.raw() and not p.floating()
+            return Some(p.rect())
+    None
+
+# The least length `cell` needs along `dir`: a pane's minimum tile, and for
+# a split the sum of its children's (with the gaps) along its own direction
+# or the greatest of them across it.
+fn least(splits: @Splits, cell: i64, dir: SplitDir) -> i64
+    let own: SplitDir = match splits.cell(cell)
+        Some(c) =>
+            match c
+                Cell.Split(d, _) => d
+                Cell.Leaf(_) => return min_tile(dir)
+        None => return min_tile(dir)
+    let kids: Vec<i64> = splits.children(cell)
+    var sum: i64 = 0
+    var widest: i64 = 0
+    for i in 0..kids.len()
+        let need: i64 = least(splits, kids.get(i), dir)
+        sum += need
+        widest = max_of(widest, need)
+    if own == dir
+        return sum + GAP * (kids.len() - 1)
+    widest
+
+fn min_tile(dir: SplitDir) -> i64
+    match dir
+        SplitDir.Columns => MIN_TILE_WIDTH
+        SplitDir.Rows => MIN_TILE_HEIGHT
+
+fn min_of(a: i64, b: i64) -> i64
+    if a < b then a else b
+
+fn max_of(a: i64, b: i64) -> i64
+    if a > b then a else b

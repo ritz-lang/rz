@@ -307,6 +307,7 @@ so it must be rebindable and the serial path needs either a prefix key
 | **Alt+Tab** | an alias of `Alt+]`; `Alt+Shift+Tab` of `Alt+[` |
 | **Alt+1..9, Alt+0** | switch to desktop 1..9, 10 |
 | **Alt+`** | toggle the launcher |
+| **Alt+V** | resize mode: select the pane's bottom border (else top, right, left); arrows move it one spacing step, Shift four; Alt+V again picks the next border; Esc or Enter leaves, and every other key is swallowed |
 | **Alt+Shift+Q** | quit: log out. Every program the session started is stopped and the greeter comes back. Shift keeps `Alt+Q` a key a program can read |
 
 Repeats of a chord are ignored; in `full`, `Alt+]` and `Alt+[` change which
