@@ -1,0 +1,283 @@
+# app: the image viewer as an iris.ui app. A toolbar over a canvas that
+# paints the part of the current picture the engine's View shows, a status
+# line, and the keys: + - 0 1 zoom and fit, r and R turn, the arrows pan a
+# picture larger than the canvas and otherwise Left and Right page through
+# the folder, Escape quits.
+#
+# The engine's Viewer owns the folder and the view; this module decodes the
+# file it asks for, through a `Loader`, and keeps the picture turned as the
+# view displays it so the canvas only scales and cuts.
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.math.round { round }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import imaging.decode { decode_image }
+import imaging.image { Image, ImageError }
+import iris.core.geom { Length, Rect, Size }
+import iris.core.pixels { PixelRect }
+import iris.core.theme { Space, Surface }
+import iris.ui.app { App, Effect, Preferred, Resize }
+import iris.ui.key { Key }
+import iris.ui.node { ImagePlacement, Node, Role, button, column, image_part, row, spacer, text }
+import imgview.folder { Folder }
+import imgview.geometry { Extent, Point, Region }
+import imgview.orientation { Orientation }
+import imgview.viewer { Msg, Then, Viewer }
+
+# The toolbar's height, in logical pixels; the canvas takes the rest.
+pub const TOOLBAR_HEIGHT: f32 = 40.0
+
+# How far one arrow key pans, in canvas pixels.
+const PAN_STEP: f64 = 40.0
+const PERCENT: f64 = 100.0
+# The window an image opens in, in body-text columns and lines.
+const PREFERRED_COLUMNS: i64 = 80
+const PREFERRED_LINES: i64 = 40
+
+# What the user did.
+pub enum Input
+    Fit
+    ActualSize
+    ZoomIn
+    ZoomOut
+    RotateCw
+    RotateCcw
+    Next
+    Prev
+    Left
+    Right
+    Up
+    Down
+    Resized(Size)               # the window's new size, logical pixels
+    Quit
+
+# Why a file shows no picture.
+pub enum LoadError
+    Read(Errno)
+    Decode(ImageError)
+
+impl LoadError
+    # A short description, for the status line.
+    pub fn describe(self: LoadError) -> StrView
+        match self
+            Read(e) => e.message()
+            Decode(e) => e.describe()
+
+# Where pictures come from: the file system, or a test's fake.
+pub trait Loader
+    # The picture at `path`, decoded.
+    fn load(self: @&Self, path: StrView) -> Result<Image, LoadError>
+
+# Reads and decodes files.
+pub struct FileLoader
+
+impl FileLoader
+    pub fn new() -> FileLoader
+        FileLoader {}
+
+impl Loader for FileLoader
+    fn load(self: @&FileLoader, path: StrView) -> Result<Image, LoadError>
+        let bytes: String = match read_file(path)
+            Ok(text) => text
+            Err(e) => return Err(LoadError.Read(e))
+        match decode_image(bytes.as_view().as_bytes())
+            Ok(img) => Ok(img)
+            Err(e) => Err(LoadError.Decode(e))
+
+# Which of `ImgView.images()` the canvas paints.
+const UPRIGHT: i64 = 0
+const TURNED: i64 = 1
+
+# The viewer app over a `Loader`.
+pub struct ImgView<L>
+    viewer: Viewer
+    loader: L
+    pictures: Vec<Image>        # the decoded file, then, when turned, it as displayed
+    turned_as: Orientation      # what pictures[TURNED] was turned for
+    revision: u64               # bumped whenever the painted pixels change
+    problem: Option<String>     # why the current file shows no picture
+
+impl<L: Loader> ImgView<L>
+    # A viewer of `folder`'s current file in a window `window` logical
+    # pixels big, loading through `loader`.
+    pub fn open(folder: Folder, window: Size, loader: L) -> ImgView<L>
+        var app: ImgView<L> = ImgView {
+            viewer: Viewer.new(folder, canvas_for(window)),
+            loader: loader,
+            pictures: vec_new<Image>(),
+            turned_as: Orientation.upright(),
+            revision: 0,
+            problem: None
+        }
+        app.load_current()
+        app
+
+    # The loader, as the loads have left it.
+    pub fn loader(self: @ImgView<L>) -> @L
+        @self.loader
+
+    # The canvas's size, in its pixels.
+    pub fn canvas(self: @ImgView<L>) -> Extent
+        self.viewer.view().viewport()
+
+    # The pictures the canvas paints from: hand them to the surface's render.
+    pub fn images(self: @ImgView<L>) -> [Image]
+        span_from_vec(@self.pictures)
+
+    # Decodes the folder's current file and shows it fitted, or says why not.
+    fn load_current(self: @&ImgView<L>)
+        let path: String = self.viewer.folder().current_path()
+        self.pictures.clear()
+        self.revision += 1
+        match self.loader.load(path.as_view())
+            Ok(img) =>
+                let size: Extent = Extent { w: img.width, h: img.height }
+                self.pictures.push(img)
+                self.problem = None
+                self.viewer.update(Msg.Loaded(size))
+            Err(e) =>
+                self.problem = Some(String.from(e.describe()))
+                self.viewer.update(Msg.Loaded(Extent { w: 0, h: 0 }))
+        self.turned_as = Orientation.upright()
+
+    # Keeps pictures[TURNED] as the view now displays the picture.
+    fn follow_orientation(self: @&ImgView<L>)
+        let now: Orientation = self.viewer.view().orientation()
+        if now.eq(self.turned_as) or self.pictures.len() == 0
+            return
+        self.pictures.truncate(1)
+        self.turned_as = now
+        self.revision += 1
+        if now.eq(Orientation.upright())
+            return
+        match now.apply_image(@self.pictures[UPRIGHT])
+            Ok(turned) => self.pictures.push(turned)
+            Err(e) =>
+                self.problem = Some(String.from(e.describe()))
+
+    # An arrow: a pan of `by` canvas pixels when the picture is larger than
+    # the canvas across, else `page`.
+    fn arrow_across(self: @ImgView<L>, by: f64, page: Msg) -> Msg
+        if self.viewer.view().wider_than_viewport()
+            return Msg.Pan(Point { x: by, y: 0.0 })
+        page
+
+    # The canvas: the picture's visible part at its place, or nothing.
+    fn canvas_node(self: @ImgView<L>) -> Node<Input>
+        let name: StrView = self.viewer.folder().current_name()
+        let index: i64 = if self.pictures.len() > TURNED then TURNED else UPRIGHT
+        if self.pictures.len() == 0 or self.problem.is_some()
+            return spacer<Input>(1.0).role(Role.Image).label(name).surface(Surface.Sunken)
+        let shown: Region = self.viewer.view().shown_rect()
+        let dest: Region = self.viewer.view().dest_rect()
+        let placement: ImagePlacement = ImagePlacement {
+            index: index,
+            source: PixelRect.new(shown.x, shown.y, shown.x + shown.w, shown.y + shown.h),
+            dest: Rect {
+                x: dest.x as f32, y: dest.y as f32, width: dest.w as f32, height: dest.h as f32
+            },
+            revision: self.revision
+        }
+        image_part<Input>(placement).grow(1.0).label(name).surface(Surface.Sunken)
+
+    # "name  2/3  50%", or "name: why it shows nothing".
+    fn status(self: @ImgView<L>) -> String
+        let files: @Folder = self.viewer.folder()
+        let name: StrView = files.current_name()
+        var out: String = String.new()
+        match self.problem
+            Some(why) =>
+                let reason: StrView = why.as_view()
+                format_into(@&out, "{name}: {reason}")
+            None =>
+                let at: i64 = files.position() + 1
+                let of: i64 = files.len()
+                let pct: i64 = round(self.viewer.view().zoom() * PERCENT) as i64
+                format_into(@&out, "{name}  {at}/{of}  {pct}%")
+        out
+
+impl<L: Loader> App<Input> for ImgView<L>
+    fn view(self: @ImgView<L>) -> Node<Input>
+        let line: String = self.status()
+        column<Input>().on_key(key_msg)
+            row<Input>().height(Length.Px(TOOLBAR_HEIGHT)).gap(Space.S).pad(Space.S)
+                button<Input>("Fit", Input.Fit)
+                button<Input>("1:1", Input.ActualSize)
+                button<Input>("Rotate", Input.RotateCw)
+                spacer<Input>(1.0)
+                text<Input>(line.as_view()).role(Role.Status)
+                spacer<Input>(1.0)
+                button<Input>("Previous", Input.Prev)
+                button<Input>("Next", Input.Next)
+            self.canvas_node()
+
+    fn resize(self: @ImgView<L>) -> Resize
+        Resize.Free
+
+    fn preferred(self: @ImgView<L>) -> Option<Preferred>
+        Some(Preferred { columns: PREFERRED_COLUMNS, lines: PREFERRED_LINES })
+
+    fn on_close(self: @ImgView<L>) -> Option<Input>
+        None
+
+    fn update(self: @&ImgView<L>, msg: Input) -> Effect
+        let step: Msg = match msg
+            Fit => Msg.Fit
+            ActualSize => Msg.ActualSize
+            ZoomIn => Msg.ZoomIn
+            ZoomOut => Msg.ZoomOut
+            RotateCw => Msg.RotateCw
+            RotateCcw => Msg.RotateCcw
+            Next => Msg.Next
+            Prev => Msg.Prev
+            Left => self.arrow_across(PAN_STEP, Msg.Prev)
+            Right => self.arrow_across(-PAN_STEP, Msg.Next)
+            Up => Msg.Pan(Point { x: 0.0, y: PAN_STEP })
+            Down => Msg.Pan(Point { x: 0.0, y: -PAN_STEP })
+            Resized(window) => Msg.Resized(canvas_for(window))
+            Quit => return Effect.Close
+        match self.viewer.update(step)
+            Then.Load => self.load_current()
+            Then.Redraw => pass
+        self.follow_orientation()
+        Effect.None
+
+# The canvas's size in a window `window` big: all of it under the toolbar.
+fn canvas_for(window: Size) -> Extent
+    let height: f32 = window.height - TOOLBAR_HEIGHT
+    Extent { w: window.width as i64, h: if height > 0.0 then height as i64 else 0 }
+
+# The characters the keys type. `=` zooms in with `+`: it is the same key
+# unshifted.
+const PLUS: u32 = 0x2B
+const EQUALS: u32 = 0x3D
+const MINUS: u32 = 0x2D
+const ZERO: u32 = 0x30
+const ONE: u32 = 0x31
+const LOWER_R: u32 = 0x72
+const UPPER_R: u32 = 0x52
+
+# What a key no widget used means to the viewer.
+fn key_msg(key: Key) -> Option<Input>
+    match key
+        Char(c) =>
+            match c
+                PLUS | EQUALS => Some(Input.ZoomIn)
+                MINUS => Some(Input.ZoomOut)
+                ZERO => Some(Input.Fit)
+                ONE => Some(Input.ActualSize)
+                LOWER_R => Some(Input.RotateCw)
+                UPPER_R => Some(Input.RotateCcw)
+                _ => None
+        Left => Some(Input.Left)
+        Right => Some(Input.Right)
+        Up => Some(Input.Up)
+        Down => Some(Input.Down)
+        Escape => Some(Input.Quit)
+        _ => None

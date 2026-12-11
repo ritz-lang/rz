@@ -1,21 +1,22 @@
 # imgview
 
-The image viewer's engine: where an image sits in its window, how large and
-which way up, and which file in its folder comes next. Nothing here draws,
-decodes or reads input; the UI does those and drives the engine with
-messages, as `calc` drives its calculator.
+The image viewer: its engine, which says where an image sits in its window,
+how large and which way up, and which file in its folder comes next; and
+`imgview.app`, the iris.ui app that decodes, draws and reads input and
+drives the engine with messages. prism-open's built-in registry names it
+the handler for every format `imaging` decodes.
 
 ## Using it
 
 ```ritz
 import imgview.folder { folder_open }
-import imgview.geometry { Size }
-import imgview.viewer { Effect, Msg, Viewer }
+import imgview.geometry { Extent }
+import imgview.viewer { Msg, Then, Viewer }
 
-fn open(path: StrView, window: Size) -> Result<Viewer, FolderError>
+fn open(path: StrView, window: Extent) -> Result<Viewer, FolderError>
     Ok(Viewer.new(folder_open(path)?, window))
 
-# Every event becomes a Msg; the Effect says what to do next.
+# Every event becomes a Msg; `Then` says what to do next.
 match viewer.update(Msg.ZoomInAt(cursor))
     Redraw => paint(viewer.view().visible_rect(), viewer.view().dest_rect())
     Load => decode_and_send_loaded(viewer.folder().current_path())
@@ -23,11 +24,12 @@ match viewer.update(Msg.ZoomInAt(cursor))
 
 | Module | API |
 |---|---|
-| `imgview.viewer` | `Viewer` (`new`, `update`, `view`, `folder`), `Msg`, `Effect` |
-| `imgview.view` | `View`: `show`, `resize`, `fit`, `actual_size`, `zoom_in[_at]`, `zoom_out[_at]`, `pan`, `rotate_cw`, `rotate_ccw`, `flip_horizontal`, `flip_vertical`, `zoom`, `to_image`, `visible_rect`, `dest_rect`; `MIN_ZOOM`, `MAX_ZOOM` |
-| `imgview.orientation` | `Orientation`: the eight turns and mirrors, `apply_size`, `to_display`, `to_source` |
+| `imgview.app` | `ImgView` (`open`, `images`, `canvas`, `loader`) as `App<Input>`, `Input`, `Loader`, `FileLoader`, `LoadError`, `TOOLBAR_HEIGHT` |
+| `imgview.viewer` | `Viewer` (`new`, `update`, `view`, `folder`), `Msg`, `Then` |
+| `imgview.view` | `View`: `show`, `resize`, `fit`, `actual_size`, `zoom_in[_at]`, `zoom_out[_at]`, `pan`, `rotate_cw`, `rotate_ccw`, `flip_horizontal`, `flip_vertical`, `zoom`, `to_image`, `visible_rect`, `shown_rect`, `dest_rect`, `viewport`, `orientation`, `wider_than_viewport`; `MIN_ZOOM`, `MAX_ZOOM` |
+| `imgview.orientation` | `Orientation`: the eight turns and mirrors, `eq`, `apply_size`, `apply_image`, `to_display`, `to_source` |
 | `imgview.folder` | `folder_open(path)`, `folder_from(dir, @&names, current)`, `Folder` (`len`, `position`, `current_name`, `current_path`, `next`, `prev`), `NameSource`, `FolderError` |
-| `imgview.geometry` | `Size`, `Point`, `Rect` |
+| `imgview.geometry` | `Extent`, `Point`, `Region` |
 
 ## The view
 
@@ -44,6 +46,27 @@ match viewer.update(Msg.ZoomInAt(cursor))
   `dest_rect` is where the painter draws them, turned by the orientation.
   It may run past the window's edge by less than one scaled pixel, so the
   painter clips.
+
+## The app
+
+A toolbar (Fit, 1:1, Rotate, the status line, Previous, Next) over a canvas
+that fills the rest of the window. The canvas is an iris.ui `image_part`:
+the app keeps the decoded file, and a copy turned as the view displays it
+when it is turned, and paints `shown_rect` of it at `dest_rect`, scaled by
+nearest pixel and cut to the canvas. Hand `images()` to the surface's
+render.
+
+| Key | Does |
+|---|---|
+| `+` `=` / `-` | zoom in / out a step, about the canvas's centre |
+| `0` / `1` | fit / 1:1 |
+| `r` / `R` | turn a quarter clockwise / anticlockwise |
+| Left, Right | pan across a picture wider than the canvas; otherwise the previous / next file |
+| Up, Down | pan |
+| Escape | quit |
+
+The status line reads `name  2/3  50%`, or `name: why` for a file that
+does not load.
 
 ## The folder
 
