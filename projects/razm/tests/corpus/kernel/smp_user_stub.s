@@ -20,6 +20,12 @@
 # MODE_SPIN (test (d)): it calls OP_SPIN until the kernel answers 1, keeping
 # its CPU busy, and exits with 0.
 #
+# MODE_JITTER (the isolated-core test): RSI is a TSC deadline. It asks how
+# many TSC cycles make a long gap (OP_JITTER_LONG), then reads the TSC back
+# to back, with no syscall, until the deadline: every gap between two
+# readings is time the CPU spent elsewhere. It reports the longest gap and
+# the number of long ones (OP_JITTER_REPORT, RSI and RDX) and exits with 0.
+#
 # syscall_entry.s restores the callee-saved registers, so rbx, rbp and
 # r12-r15 survive every syscall.
 
@@ -37,9 +43,12 @@
 .equ OP_DONE,             7
 .equ OP_PEER_DONE,        8
 .equ OP_SPIN,             9
+.equ OP_JITTER_LONG,      10
+.equ OP_JITTER_REPORT,    11
 .equ MODE_COUNT,          1
 .equ MODE_WAKE,           3
 .equ MODE_SPIN,           4
+.equ MODE_JITTER,         5
 .equ WAITS_FIRST,         0
 .equ EVENT_DATA,          1
 .equ WAKE_DEADLINE_MS,    5000
@@ -54,6 +63,8 @@ smp_user_stub_start:
     je .Lsmp_wake
     cmpq $MODE_SPIN, %r12
     je .Lsmp_spin
+    cmpq $MODE_JITTER, %r12
+    je .Lsmp_jitter
     movl $SYS_SMP_USER_LOCAL, %eax
     movl $OP_WHERE, %edi
     syscall
@@ -97,6 +108,42 @@ smp_user_stub_start:
     syscall
     testq %rax, %rax
     jz .Lsmp_spin
+    xorl %r14d, %r14d
+    jmp .Lsmp_user_exit
+
+.Lsmp_jitter:
+    movl $SYS_SMP_USER_LOCAL, %eax
+    movl $OP_JITTER_LONG, %edi
+    syscall
+    movq %rax, %r15              # a gap this many cycles long is long
+    xorl %r14d, %r14d            # the longest gap
+    xorl %ebp, %ebp              # the long gaps
+    rdtsc
+    shlq $32, %rdx
+    orq %rdx, %rax
+    movq %rax, %rbx              # the previous reading
+.Lsmp_jitter_read:
+    rdtsc
+    shlq $32, %rdx
+    orq %rdx, %rax
+    movq %rax, %rcx
+    subq %rbx, %rcx              # the gap since the previous reading
+    movq %rax, %rbx
+    cmpq %r14, %rcx
+    jbe .Lsmp_jitter_not_longest
+    movq %rcx, %r14
+.Lsmp_jitter_not_longest:
+    cmpq %r15, %rcx
+    jb .Lsmp_jitter_short
+    incq %rbp
+.Lsmp_jitter_short:
+    cmpq %r13, %rbx
+    jb .Lsmp_jitter_read
+    movl $SYS_SMP_USER_LOCAL, %eax
+    movl $OP_JITTER_REPORT, %edi
+    movq %r14, %rsi
+    movq %rbp, %rdx
+    syscall
     xorl %r14d, %r14d
     jmp .Lsmp_user_exit
 
