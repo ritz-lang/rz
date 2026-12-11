@@ -119,6 +119,13 @@ images.
   Publishing a port needs the session's right to listen on it.
 - The same bridge gives a sandboxed candidate netd its own port for a
   rehearsal (NETD_LIVE_SWAP.md section 4).
+- **In netd now.** An attachment asks to be a port with `APP_PORT` (`EV_PORT`
+  names its address) and a session publishes with `APP_PUBLISH`, which a port
+  is refused (`EPERM`). The port table is `netstack/src/bridge.ritz`; NAT, DNAT
+  and the RFC 1624 checksum rewrites are `netstack/src/nat.ritz`; routing is
+  the lx0 section of `system/src/netsvc.ritz`. Host tests:
+  `netstack/test/test_bridge.ritz`, `test_nat.ritz` and
+  `system/test/test_lx0.ritz`; boot test: `tools/test_bridge_boot.sh`.
 - **Later:** a container gets a LAN-visible MAC on an SR-IOV virtual function
   (NETWORK_FASTPATH.md tier 3g). That is Docker's `macvlan`, with the hardware
   isolating it.

@@ -70,13 +70,28 @@
 # deadline is EV_PING_REPLY, the deadline or ARP giving up is EV_ERROR
 # Errno.Io, and a reply after that is dropped. While the echo is in flight
 # it keeps one owed slot, so its terminal event always fits OWED_CAP.
+#
+# lx0, the internal bridge (docs/OCI.md section 5): an attachment that
+# sends APP_PORT becomes a bridge port, with an address on lx0's subnet and
+# the MAC that address names (netstack.bridge). Its sockets still end here,
+# bound to that address: its endpoints live in the port's own scope of
+# AppPorts, a listener of its hears only that address, and it has no IPv6
+# and no right to listen on the host. Every IPv4 frame leaves through
+# send_ip, which routes it (lx0_route): a destination on lx0, or a port's
+# frame to the uplink address, goes on the lx0 queue and is delivered in
+# the pass (lx0_drain), never from inside the send that built it; a port's
+# frame to anywhere else leaves from the uplink address, translated by its
+# -p rule's host port or a masquerade mapping (netstack.nat). A frame from
+# the uplink to a published host port or a live mapping's port is
+# translated back on the way in and delivered on lx0. APP_PUBLISH adds a -p
+# rule and needs the right to listen on the host: a port is refused.
 
 import driver_abi.frame_ring { FRAME_MAX }
 import driver_abi.link { NetInfo, NetAddr, ADDR_SEARCH_MAX, addr_publish }
 import driver_abi.spsc { FrameBytes }
 import driver_abi.wait { WaitEvent, WaitSource, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE }
 import nic.nic { Nic, IrqOn, RxFrame, TxFrame }
-import netstack.bytes { be16_get }
+import netstack.bytes { be16_get, be32_get }
 import netstack.ethernet {
     MacAddr, EtherType, EthRx, SendError, ETH_PAYLOAD_OFF, eth_demux,
     eth_header_write,
@@ -119,8 +134,9 @@ import netstack.udp { UdpRx, UDP_HEADER_LEN, udp_parse, udp_frame_write, udp6_pa
 import netstack.dhcp { DhcpClient, DhcpStep, DhcpSend, DhcpRecord, DhcpTx, DhcpLease, ADDR_LIST_MAX }
 import netstack.sntp { SntpClient, SntpSample, SntpAction, Clock, Rng, SNTP_PORT, SNTP_CLIENT_PORT, SNTP_PACKET_LEN, sntp_start, sntp_receive }
 import netstack.app {
-    AppPorts, AppOwner, AppReq, PortView, BindError,
-    APP_ATTACH_CAP, APP_EBADF, APP_EEXIST, APP_EINVAL, APP_EIO, APP_ENFILE,
+    AppPorts, AppOwner, AppBound, AppReq, PortView, BindError,
+    APP_ATTACH_CAP, APP_PORT_EPHEMERAL_MIN,
+    APP_EBADF, APP_EEXIST, APP_EINVAL, APP_EIO, APP_ENFILE, APP_EPERM, APP_EBUSY,
     app_request, app_keepalive, keepalive_from,
 }
 import netstack.tcp.stats { TcpStats }
@@ -145,10 +161,16 @@ import net_abi.app {
     APP_DEPTH, APP_SLOT, APP_REQ_DEPTH, APP_REQ_SLOT, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN,
     EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR,
     EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF,
-    PING_DEADLINE_MS,
+    PING_DEADLINE_MS, EV_PORT, AppPublishReq, app_publish_req,
+}
+import netstack.bridge { Bridge, BridgeConfig, BridgePort, BridgeError, Lx0Dest }
+import netstack.nat {
+    NatTable, NatError, NatProto, Endpoint, PortInUse, DnatTable, DnatRule, PublishError,
+    Side, Flow, nat_outbound, ipv4_flow, nat_rewrite, NAT_PORT_MIN, NAT_PORT_MAX,
 }
 import libnet.ring { AppConsumer, AppProducer, AppPoll, AppTake, AppPublish, AppBytes, app_req_ring, app_ev_ring }
 import ritzlib.span
+import ritzlib.option { Option }
 import ritzlib.errno { Errno }
 import ritzlib.mapping { mmap_anon }
 import ritzlib.strview { StrView }
@@ -166,6 +188,16 @@ pub const PENDING_TX_CAP: i64 = 32
 # (ARP_PENDING_CAP); this store is the frames themselves, sized for one
 # hop's worth so the service's private memory stays bounded.
 pub const ARP_WAIT_CAP: i64 = 16
+
+# Frames between lx0's ports and netd waiting for the pass to deliver
+# them, and the most one pass delivers: a reply to a delivered frame joins
+# the queue, so a pair of chatty ends cannot hold the pass.
+pub const LX0_QUEUE_CAP: i64 = 32
+const LX0_DRAIN_MAX: i64 = 4 * LX0_QUEUE_CAP
+
+# Tries at an ephemeral host bind before it is Exist: one a -p rule holds
+# is given back and another drawn.
+const BIND_TRIES: i64 = 8
 
 # The longest the service parks with no protocol timer armed (an infinite
 # lease, or no link): a wake that only re-arms the wait.
@@ -408,6 +440,8 @@ pub struct NetCounters
     tx_queued: u64                   # sends that waited on the pending-TX queue
     send_fails: u64                  # sends that failed to their caller
     arp_drops: u64                   # frames dropped when ARP gave up
+    lx0_drops: u64                   # lx0 frames to no port, or the queue full
+    nat_drops: u64                   # a port's frames no translation could send
 
 # One reply owed to an attachment.
 pub struct Owed
@@ -419,6 +453,10 @@ pub struct Owed
     addr: AppAddr                    # the peer of an EV_PING_REPLY, else none
 
 # Where an attachment's one APP_PING is.
+# Why set_lx0 refused a new subnet.
+pub enum Lx0ConfigError
+    PortsOpen                        # ports hold addresses on the current one
+
 pub enum PingState
     Idle                             # none in flight: the next one is served
     Arp                              # the echo waits for ARP on its next hop
@@ -601,6 +639,20 @@ impl Rng for SvcRng
 # of a struct that big loads it whole in ritz0's codegen. One service runs
 # per process, and init resets it for each host test.
 var g_tcp: ConnTable
+
+# A UDP port the host's own DHCP or SNTP client answers on, which no
+# socket, mapping or rule may take.
+fn host_client_port(port: u16) -> bool
+    port == DHCP_CLIENT_PORT or port == SNTP_CLIENT_PORT
+
+# The echo identifier after `last`: never 0, and never in the NAT range,
+# so a reply to the host's own echo is not taken for a port's mapping.
+fn next_ping_ident(last: u16) -> u16
+    if last == 0xFFFF
+        return 1
+    if last + 1 == NAT_PORT_MIN
+        return NAT_PORT_MAX + 1
+    last + 1
 
 # The IPv4 address in wire-order bytes `b` as a u32.
 fn ip_of(b: [4]u8) -> u32
@@ -828,8 +880,35 @@ pub struct NetSvc<N: Nic>
     ping_bufs: [APP_ATTACH_CAP]FrameBytes
     # The last ICMP identifier an echo used.
     ping_ident: u16
+    # lx0: its ports, its -p rules, and the frames waiting for lx0_drain
+    # (a FIFO, LX0_QUEUE_CAP deep; direct fields for pend_frames' reason).
+    lx0: Bridge
+    dnat: DnatTable
+    nat: NatTable                    # the masquerade mappings
+    lx0_frames: [32]FrameBytes       # LX0_QUEUE_CAP
+    lx0_lens: [32]u32
+    lx0_head: i64
+    lx0_count: i64
+    lx0_moves: u64                   # frames delivered on lx0, for progress()
+
+# The host's sockets hold outside ports a masquerade mapping must not take:
+# a bound UDP port or a TCP listener's (AppPorts' host scope, one port
+# space for both), a live TCP connection's, a published host port, and
+# the SNTP client's port. A host's active TCP opens
+# draw from the ephemeral range, which lies above the NAT range, and its
+# echo identifiers skip the NAT range (next_ping_ident).
+impl<N: Nic> PortInUse for NetSvc<N>
+    fn in_use(self: @NetSvc<N>, proto: NatProto, port: u16) -> bool
+        match proto
+            Icmp => false
+            Tcp => self.host_holds(proto, port) or self.tcp_port_live(proto, port)
+            Udp => host_client_port(port) or self.host_holds(proto, port)
 
 impl<N: Nic> NetSvc<N>
+    # A host socket or a -p rule holds `port` of `proto`.
+    fn host_holds(self: @NetSvc<N>, proto: NatProto, port: u16) -> bool
+        self.ports.owner(port).is_some() or self.dnat.holds(proto, port)
+
     # The service over the address page at `addr_page`, nothing published,
     # on the NIC already in `nic` (netd brought it up). `seed` (any non-zero
     # value) seeds the DHCP jitter and transaction ids.
@@ -889,7 +968,7 @@ impl<N: Nic> NetSvc<N>
         self.rand = seed
         if self.rand == 0
             self.rand = 0x6E657464           # "netd": xorshift needs a non-zero state
-        self.counters = NetCounters { rx_frames: 0, rx_bytes: 0, rx_rejects: 0, rx_drops: 0, udp_unbound: 0, tx_frames: 0, tx_bytes: 0, tx_copies: 0, tx_queued: 0, send_fails: 0, arp_drops: 0 }
+        self.counters = NetCounters { rx_frames: 0, rx_bytes: 0, rx_rejects: 0, rx_drops: 0, udp_unbound: 0, tx_frames: 0, tx_bytes: 0, tx_copies: 0, tx_queued: 0, send_fails: 0, arp_drops: 0, lx0_drops: 0, nat_drops: 0 }
         self.tcp = TcpStats.new()
         g_tcp.init()
         for i in 0..MAX_CONN
@@ -907,6 +986,24 @@ impl<N: Nic> NetSvc<N>
         self.tcp_rng = SvcRng { s: seed }
         for i in 0..MAX_LISTENERS
             self.listeners[i].live = false
+        self.lx0 = Bridge.new(BridgeConfig.default())
+        self.dnat = DnatTable.new()
+        self.nat = NatTable.new(seed ^ 0x5A5A5A5A)
+        self.lx0_head = 0
+        self.lx0_count = 0
+        self.lx0_moves = 0
+
+    # Run lx0 on `cfg` rather than 10.88.0.0/16. PortsOpen, changing
+    # nothing, while any attachment holds a port.
+    pub fn set_lx0(self: @&NetSvc<N>, cfg: BridgeConfig) -> Result<(), Lx0ConfigError>
+        if self.lx0.has_ports()
+            return Err(Lx0ConfigError.PortsOpen)
+        self.lx0 = Bridge.new(cfg)
+        Ok(())
+
+    # Attachment `a`'s lx0 port, None for a host attachment.
+    pub fn lx0_port(self: @NetSvc<N>, a: i64) -> Option<BridgePort>
+        self.lx0.port_of(a)
 
     # The ready state (RING2_NET.md "Frame seat"): the rings are mapped and
     # the wait is about to be installed; publish the cleared record,
@@ -1090,6 +1187,7 @@ impl<N: Nic> NetSvc<N>
         let t5: u64 = mark()
         phases.apps +%= (t5 -% t4)
         self.tcp_pump(now)
+        self.lx0_drain(now)
         let t6: u64 = mark()
         phases.pump +%= (t6 -% t5)
         self.flush()
@@ -1116,13 +1214,14 @@ impl<N: Nic> NetSvc<N>
         self.tick(now)
         self.apps_pass(now)
         self.tcp_pump(now)
+        self.lx0_drain(now)
         self.flush()
         self.kick_batch()
 
     # A count that grows with every frame received, sent or queued and
     # every app request taken or event posted.
     fn progress(self: @NetSvc<N>) -> u64
-        self.counters.rx_frames + self.counters.tx_frames + self.counters.tx_queued + self.app_moves
+        self.counters.rx_frames + self.counters.tx_frames + self.counters.tx_queued + self.app_moves + self.lx0_moves
 
     # Whether the last pass stopped at its last flush point: netd yields
     # after its wait (which checks once, deadline 0) so others run before
@@ -1150,7 +1249,7 @@ impl<N: Nic> NetSvc<N>
     # last RX pass left frames, else the nearest DHCP or ARP timer, at most
     # WAIT_IDLE_MS.
     pub fn deadline(self: @&NetSvc<N>, now: u64) -> u64
-        if self.rx_more or self.app_more
+        if self.rx_more or self.app_more or self.lx0_count > 0
             return 0
         var at: u64 = now + WAIT_IDLE_MS
         for a in 0..APP_ATTACH_CAP
@@ -1344,6 +1443,9 @@ impl<N: Nic> NetSvc<N>
     # MAC is not yet written, to next hop `hop`: the broadcast MAC for the
     # limited broadcast, the cached MAC, or a wait for ARP.
     fn send_ip(self: @&NetSvc<N>, hop: u32, len: i64, now: u64) -> Sent
+        match self.lx0_route(len, now)
+            Some(sent) => return sent
+            None => pass
         if hop == IPV4_BROADCAST
             self.set_out_mac(ARP_BROADCAST_MAC)
             return self.send_out(len)
@@ -1596,6 +1698,12 @@ impl<N: Nic> NetSvc<N>
             Err(_) =>
                 self.counters.rx_drops += 1
                 return
+        if self.lx0.config().contains(ip.src)
+            self.counters.rx_drops += 1      # only lx0 itself speaks from lx0's subnet
+            return
+        if self.lx0_inbound(eth.payload, ip.dst, now)
+            self.on_lx0_ipv4(eth.payload, eth.dst, csum_ok, now)
+            return
         match ip.protocol
             IpProto.Udp => self.on_udp(ip, now)
             IpProto.Icmp => self.on_icmp(ip, eth.dst, cfg, now)
@@ -1611,16 +1719,21 @@ impl<N: Nic> NetSvc<N>
             self.on_sntp(udp.payload, ip.src, now)
             return
         if udp.src_port != DHCP_SERVER_PORT or udp.dst_port != DHCP_CLIENT_PORT
-            match self.ports.owner(udp.dst_port)
-                Some(o) => self.deliver(o, app_addr_v4(ip_bytes(ip.src)), udp.src_port, udp.payload)
-                None =>
-                    self.counters.udp_unbound += 1
+            self.udp_to_socket(ip, udp)
             return
         let r = self.next_rand()
         match self.dhcp.receive(udp.payload, now, r)
             Ok(step) => self.dhcp_apply(step, now)
             Err(_) =>
                 self.counters.rx_drops += 1
+
+    # A datagram for the socket bound to its destination port, in the scope
+    # of its destination address.
+    fn udp_to_socket(self: @&NetSvc<N>, ip: Ipv4Rx, udp: UdpRx)
+        match self.ports.owner_in(self.scope_at(ip.dst), udp.dst_port)
+            Some(o) => self.deliver(o, app_addr_v4(ip_bytes(ip.src)), udp.src_port, udp.payload)
+            None =>
+                self.counters.udp_unbound += 1
 
     # An IPv6 packet: walk its extension chain and hand each upper layer
     # on. UDP is served; ICMPv6 covers Neighbor/Router Discovery, echo and
@@ -2242,7 +2355,7 @@ impl<N: Nic> NetSvc<N>
     fn tcp_passive_open(self: @&NetSvc<N>, src: IpAddr, dst: IpAddr, seg: Segment, now: u64) -> bool
         var l: i64 = -1
         for i in 0..MAX_LISTENERS
-            if self.listeners[i].live and self.listeners[i].port == seg.dst_port
+            if self.listeners[i].live and self.listeners[i].port == seg.dst_port and self.listener_hears(i, @dst)
                 l = i
                 break
         if l < 0
@@ -2250,7 +2363,7 @@ impl<N: Nic> NetSvc<N>
         let local: IpAddr = match dst
             V4(_) =>
                 match self.listeners[l].local_v4
-                    Some(a) => ip_from_v4(a)
+                    Some(a) => if self.on_lx0(@dst) then dst else ip_from_v4(a)
                     None => return false
             V6(_) => dst
         # A flood of SYNs must not take every connection slot: over the
@@ -2336,11 +2449,13 @@ impl<N: Nic> NetSvc<N>
             self.tcp_event(slot, acts.events[j], now)
 
     # The source a connection bound to `local` sends from now: over IPv4
-    # the current lease's address (None without one), over IPv6 the
-    # address the connection was opened on.
+    # the current lease's address (None without one) or its lx0 address,
+    # over IPv6 the address the connection was opened on.
     fn tcp_source(self: @NetSvc<N>, local: @IpAddr) -> Option<IpAddr>
         match *local
-            V4(_) =>
+            V4(v) =>
+                if self.lx0.config().contains(v.to_u32())
+                    return Some(*local)
                 match self.dhcp.config().addr
                     Some(x) => Some(ip_from_v4(x))
                     None => None
@@ -2378,7 +2493,7 @@ impl<N: Nic> NetSvc<N>
     # filled by send_ip once the next hop resolves; until then the frame
     # waits.
     fn tcp_send_v4(self: @&NetSvc<N>, local_ip: u32, remote_ip: u32, seg: @Segment, now: u64)
-        let hop = match ipv4_next_hop(self.dhcp.config(), remote_ip)
+        let hop = match self.next_hop_v4(remote_ip)
             Ok(h) => h
             Err(_) =>
                 self.counters.send_fails += 1
@@ -2391,8 +2506,13 @@ impl<N: Nic> NetSvc<N>
         # for the device. A short segment, and anything waiting on ARP,
         # carries the complemented checksum.
         let frame_len: i64 = TCP_CSUM_START as i64 + seg.header_len() + seg.payload.len
+        # A frame lx0 routes is translated or delivered here, so it carries
+        # the whole checksum.
         let resolved: bool = self.arp.lookup(hop, now).is_some()
-        let offload: bool = self.nic.tx_csum_offload() and frame_len > FRAME_MAX as i64 and resolved
+        let lx0: BridgeConfig = self.lx0.config()
+        let on_lx0: bool = lx0.contains(local_ip) or lx0.contains(remote_ip)
+        let big: bool = frame_len > FRAME_MAX as i64
+        let offload: bool = self.nic.tx_csum_offload() and big and resolved and not on_lx0
         let written = if offload
             tcp_frame_write_partial(frame, self.link, no_mac, local_ip, remote_ip, seg)
         else
@@ -2973,19 +3093,21 @@ impl<N: Nic> NetSvc<N>
     fn connect_ends(self: @&NetSvc<N>, a: i64, id: u32, d: AppDesc) -> Option<TcpEnds>
         match d.family
             APP_ADDR_V4 =>
-                let cfg = self.dhcp.config()
-                let local: u32 = match cfg.addr
+                let remote: u32 = ip_of(desc_v4(d))
+                let local: u32 = match self.source_v4(a, remote)
                     Some(x) => x
                     None =>
                         self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
                         return None
-                let remote: u32 = ip_of(desc_v4(d))
-                match ipv4_next_hop(cfg, remote)
+                match self.next_hop_v4(remote)
                     Ok(_) => Some(TcpEnds { local: ip_from_v4(local), remote: ip_from_v4(remote) })
                     Err(_) =>
                         self.owe(a, EV_ERROR, id, 0, 0, APP_EHOSTUNREACH)
                         None
             APP_ADDR_V6 =>
+                if self.lx0.port_of(a).is_some()
+                    self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
+                    return None
                 let remote = Ipv6Addr.from_bytes(d.addr)
                 if remote.is_multicast() or remote.is_unspecified()
                     self.owe(a, EV_ERROR, id, 0, 0, APP_EHOSTUNREACH)
@@ -3072,12 +3194,18 @@ impl<N: Nic> NetSvc<N>
 
     # APP_LISTEN on `port`. The listener takes both families (ListenState);
     # one whose request named an IPv4 address, or none, needs the lease.
-    fn tcp_listen(self: @&NetSvc<N>, a: i64, id: u32, port: u16, family: u8)
-        let local_v4: Option<u32> = self.dhcp.config().addr
+    fn tcp_listen(self: @&NetSvc<N>, a: i64, id: u32, port: u16, family: u8, now: u64)
+        let local_v4: Option<u32> = match self.lx0.port_of(a)
+            Some(p) =>
+                if family == APP_ADDR_V6
+                    self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
+                    return
+                Some(p.addr)
+            None => self.dhcp.config().addr
         if family != APP_ADDR_V6 and local_v4.is_none()
             self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
             return
-        let bound = self.ports.bind(a, port)
+        let bound = self.bind_in_scope(a, port, NatProto.Tcp, now)
         let b = match bound
             Ok(b) => b
             Err(e) =>
@@ -3165,6 +3293,11 @@ impl<N: Nic> NetSvc<N>
                     None => self.owe(a, EV_ERROR, id, 0, 0, APP_EBADF)
                 return
             None => pass
+        match self.dnat.unpublish(a, handle)
+            Some(rule) =>
+                self.owe(a, EV_CLOSED, id, handle, rule.host_port, 0)
+                return
+            None => pass
         match self.ports.close(a, handle)
             Some(port) => self.owe(a, EV_CLOSED, id, handle, port, 0)
             None => self.owe(a, EV_ERROR, id, 0, 0, APP_EBADF)
@@ -3183,7 +3316,7 @@ impl<N: Nic> NetSvc<N>
             return
         if not icmp_should_reply(msg.kind, ip.dst, eth_dst)
             return
-        let hop = match icmp_reply_next_hop(cfg, ip.src)
+        let hop = match self.reply_hop(cfg, ip.src)
             Ok(h) => h
             Err(_) =>
                 self.counters.send_fails += 1
@@ -3225,6 +3358,346 @@ impl<N: Nic> NetSvc<N>
         if self.apps[a].ping_ident != msg.id or msg.seq != self.apps[a].ping_seq
             return false
         now < self.apps[a].ping_deadline
+
+    # ------------------------------------------------------------------
+    # lx0, the internal bridge
+    # ------------------------------------------------------------------
+
+    # The address attachment `a` sends to IPv4 `dst` from: its lx0 port's;
+    # for a host socket, netd's lx0 address toward lx0, else the lease
+    # (None without one).
+    fn source_v4(self: @NetSvc<N>, a: i64, dst: u32) -> Option<u32>
+        match self.lx0.port_of(a)
+            Some(p) => return Some(p.addr)
+            None => pass
+        let lx0: BridgeConfig = self.lx0.config()
+        if lx0.contains(dst)
+            return Some(lx0.gateway())
+        self.dhcp.config().addr
+
+    # The next hop to IPv4 `dst`: itself on lx0 (lx0_route delivers it),
+    # else the lease's route.
+    fn next_hop_v4(self: @NetSvc<N>, dst: u32) -> Result<u32, SendError>
+        let lx0: BridgeConfig = self.lx0.config()
+        if lx0.contains(dst)
+            return Ok(dst)
+        ipv4_next_hop(self.dhcp.config(), dst)
+
+    # The next hop of an ICMP reply to `requester`: itself on lx0, else
+    # icmp_reply_next_hop's on `cfg`.
+    fn reply_hop(self: @NetSvc<N>, cfg: Ipv4Config, requester: u32) -> Result<u32, SendError>
+        let lx0: BridgeConfig = self.lx0.config()
+        if lx0.contains(requester)
+            return Ok(requester)
+        icmp_reply_next_hop(cfg, requester)
+
+    fn on_lx0(self: @NetSvc<N>, ip: @IpAddr) -> bool
+        let lx0: BridgeConfig = self.lx0.config()
+        match *ip
+            V4(v) => lx0.contains(v.to_u32())
+            V6(_) => false
+
+    # The AppPorts scope a packet to `dst` reaches: a port's address, or the
+    # host's (0) for the lease and netd's lx0 address.
+    fn scope_at(self: @NetSvc<N>, dst: u32) -> u32
+        match self.lx0.port_at(dst)
+            Some(p) => p.addr
+            None => 0
+
+    # Whether listener `l` hears a SYN to `dst`: a port's listener its
+    # port's address alone; a host listener any of ours but a port's.
+    fn listener_hears(self: @NetSvc<N>, l: i64, dst: @IpAddr) -> bool
+        let mine: Option<BridgePort> = self.lx0.port_of(self.listeners[l].att)
+        match *dst
+            V4(v) =>
+                let to: u32 = v.to_u32()
+                match mine
+                    Some(p) => p.addr == to
+                    None => self.lx0.port_at(to).is_none()
+            V6(_) => mine.is_none()
+
+    # Bind `port` (0: an ephemeral one) for attachment `a` in its scope. On
+    # the host, a port a -p rule or a live mapping of `proto` holds is
+    # Exist, and an ephemeral draw that lands on a published port is given
+    # back and drawn again.
+    fn bind_in_scope(
+        self: @&NetSvc<N>, a: i64, port: u16, proto: NatProto, now: u64
+    ) -> Result<AppBound, BindError>
+        if self.ports.scope_of(a) != 0
+            return self.ports.bind(a, port)
+        if port != 0
+            if self.dnat.holds(proto, port) or self.nat.holds(proto, port, now)
+                return Err(BindError.Exist)
+            return self.ports.bind(a, port)
+        var tries: i64 = 0
+        while tries < BIND_TRIES
+            let b: AppBound = self.ports.bind(a, 0)?
+            if not self.dnat.holds(proto, b.port)
+                return Ok(b)
+            self.ports.close(a, b.handle)
+            tries += 1
+        Err(BindError.Exist)
+
+    # A live TCP connection has local `port`: one a listener accepted
+    # outlives the listener, and a rule on its port would take its segments.
+    fn tcp_port_live(self: @NetSvc<N>, proto: NatProto, port: u16) -> bool
+        if proto != NatProto.Tcp
+            return false
+        for i in 0..MAX_CONN
+            if g_tcp.is_used(i) and g_tcp.conn(i).local_port == port
+                return true
+        false
+
+    # Attachment `a` holds a socket or a -p rule.
+    fn has_sockets(self: @NetSvc<N>, a: i64) -> bool
+        if self.ports.live_count(a) > 0 or self.dnat.owned_by(a)
+            return true
+        for i in 0..MAX_CONN
+            if g_tcp.is_used(i) and self.tcp_slots[i].att == a
+                return true
+        false
+
+    # APP_PORT: attachment `a` becomes an lx0 port; EV_PORT names its
+    # address. EEXIST when it is one already, EBUSY while it holds a host
+    # socket or rule, ENFILE when no port or address is free.
+    fn lx0_open(self: @&NetSvc<N>, a: i64, id: u32)
+        if self.lx0.port_of(a).is_some()
+            self.owe(a, EV_ERROR, id, 0, 0, APP_EEXIST)
+            return
+        if self.has_sockets(a)
+            self.owe(a, EV_ERROR, id, 0, 0, APP_EBUSY)
+            return
+        match self.lx0.open(a)
+            Ok(p) =>
+                self.ports.set_scope(a, p.addr)
+                self.owe_at(a, EV_PORT, id, 0, 0, 0, app_addr_v4(ip_bytes(p.addr)))
+            Err(e) =>
+                let status: i16 = match e
+                    AlreadyPort => unreachable("lx0_open answered EEXIST above")
+                    Full => APP_ENFILE
+                    Exhausted => APP_ENFILE
+                self.owe(a, EV_ERROR, id, 0, 0, status)
+
+    # APP_PUBLISH: host `host_port` forwards to the lx0 port at the desc's
+    # address, by the AppPublishReq in req_buf. Publishing listens on the
+    # host, so it needs that right, which a port does not have: EPERM.
+    # EV_BOUND names the rule; APP_CLOSE of that handle removes it. The
+    # ephemeral range is EINVAL: the host's own connections draw their
+    # ports from it, and a rule there would take their segments.
+    fn lx0_publish(
+        self: @&NetSvc<N>, a: i64, id: u32, d: AppDesc, host_port: u16, len: u32, now: u64
+    )
+        if self.lx0.port_of(a).is_some()
+            self.owe(a, EV_ERROR, id, 0, 0, APP_EPERM)
+            return
+        let buf: [u8] = @self.req_buf
+        let req: AppPublishReq = match app_publish_req(buf[0..len as i64])
+            Some(r) => r
+            None =>
+                self.owe(a, EV_ERROR, id, 0, 0, APP_EINVAL)
+                return
+        let proto: NatProto = match NatProto.from(req.protocol)
+            Some(p) => p
+            None =>
+                self.owe(a, EV_ERROR, id, 0, 0, APP_EINVAL)
+                return
+        if proto == NatProto.Icmp
+            self.owe(a, EV_ERROR, id, 0, 0, APP_EINVAL)
+            return
+        if host_port >= APP_PORT_EPHEMERAL_MIN
+            self.owe(a, EV_ERROR, id, 0, 0, APP_EINVAL)
+            return
+        let inside: u32 = ip_of(desc_v4(d))
+        if self.lx0.port_at(inside).is_none()
+            self.owe(a, EV_ERROR, id, 0, 0, APP_EADDRNOTAVAIL)
+            return
+        let listening: bool = self.ports.owner(host_port).is_some()
+        let bound: bool = listening or self.tcp_port_live(proto, host_port)
+        let taken: bool = bound or self.nat.holds(proto, host_port, now)
+        if (proto == NatProto.Udp and host_client_port(host_port)) or taken
+            self.owe(a, EV_ERROR, id, 0, 0, APP_EEXIST)
+            return
+        let handle: u32 = self.ports.alloc_handle(a)
+        let to: Endpoint = Endpoint { addr: inside, port: req.inside_port }
+        let rule = DnatRule {
+            proto: proto, host_port: host_port, inside: to, owner: a, handle: handle
+        }
+        match self.dnat.publish(rule)
+            Ok(_) => self.owe(a, EV_BOUND, id, handle, host_port, 0)
+            Err(e) =>
+                let status: i16 = match e
+                    Taken => APP_EEXIST
+                    Full => APP_ENFILE
+                self.owe(a, EV_ERROR, id, 0, 0, status)
+
+    # Route the IPv4 frame of `len` bytes in out_buf() before ARP. None:
+    # it leaves on the uplink, as built or translated to leave from the
+    # lease. Some: lx0 took it, queued for lx0_drain (a destination on lx0,
+    # or a port's frame to the lease), or dropped (a port's frame no
+    # translation could send, or its broadcast, which stays off the uplink).
+    fn lx0_route(self: @&NetSvc<N>, len: i64, now: u64) -> Option<Sent>
+        if len < ETH_PAYLOAD_OFF + IPV4_HEADER_MIN
+            return None
+        let frame: [u8] = self.cur[0..len]
+        let packet: [u8] = frame[ETH_PAYLOAD_OFF..len]
+        let src: u32 = be32_get(packet, 12)
+        let dst: u32 = be32_get(packet, 16)
+        let lx0: BridgeConfig = self.lx0.config()
+        let from_lx0: bool = lx0.contains(src)
+        let to_lease: bool = match self.dhcp.config().addr
+            Some(lease) => from_lx0 and dst == lease
+            None => false
+        if lx0.contains(dst) or to_lease
+            return Some(self.lx0_enqueue(frame, src, dst))
+        if not from_lx0
+            return None
+        if dst == IPV4_BROADCAST
+            return Some(self.lx0_drop())
+        if self.lx0_translate_out(packet, now)
+            return None
+        self.counters.nat_drops += 1
+        self.counters.send_fails += 1
+        Some(Sent.Failed)
+
+    # Make a port's outbound `packet` leave from the lease: from its -p
+    # rule's host port, else its masquerade mapping's. False with no lease,
+    # nothing translatable, or no mapping to be had.
+    fn lx0_translate_out(self: @&NetSvc<N>, packet: [u8], now: u64) -> bool
+        let lease: u32 = match self.dhcp.config().addr
+            Some(x) => x
+            None => return false
+        let flow: Flow = match ipv4_flow(packet)
+            Ok(f) => f
+            Err(_) => return false
+        let port: u16 = match self.dnat.reply_port(flow.proto, flow.src)
+            Some(p) => p
+            None =>
+                match nat_outbound(@&self.nat, flow.proto, flow.src, now, self)
+                    Ok(p) => p
+                    Err(_) => return false
+        if flow.closing()
+            self.nat.note_closing(port, now)
+        match nat_rewrite(packet, Side.Source, Endpoint { addr: lease, port: port })
+            Ok(_) => true
+            Err(_) => false
+
+    # A packet from the uplink to `dst` that a -p rule or a live mapping
+    # owns: rewritten in place to the port endpoint it reaches, true.
+    # Anything else is the host's: false. An echo request to the lease is
+    # always the host's to answer.
+    fn lx0_inbound(self: @&NetSvc<N>, packet: [u8], dst: u32, now: u64) -> bool
+        match self.dhcp.config().addr
+            Some(lease) =>
+                if dst != lease
+                    return false
+            None => return false
+        let flow: Flow = match ipv4_flow(packet)
+            Ok(f) => f
+            Err(_) => return false
+        if flow.echo_request
+            return false
+        let inside: Endpoint = match self.dnat.inbound(flow.proto, flow.dst.port)
+            Some(e) => e
+            None =>
+                match self.nat.inbound(flow.proto, flow.dst.port, now)
+                    Some(e) => e
+                    None => return false
+        if flow.closing()
+            self.nat.note_closing(flow.dst.port, now)
+        match nat_rewrite(packet, Side.Destination, inside)
+            Ok(_) => true
+            Err(_) => false
+
+    fn lx0_drop(self: @&NetSvc<N>) -> Sent
+        self.counters.lx0_drops += 1
+        self.counters.send_fails += 1
+        Sent.Failed
+
+    # Queue an lx0 frame from `src` to `dst` for lx0_drain, with lx0's MACs:
+    # the destination's (a port's, or netd's own for its lx0 address and the
+    # lease) and the source's. Failed for an address no port holds, a frame
+    # over FRAME_MAX, or a full queue.
+    fn lx0_enqueue(self: @&NetSvc<N>, frame: [u8], src: u32, dst: u32) -> Sent
+        let to: MacAddr = match self.lx0.dest(dst)
+            Lx0Dest.Port(p) => p.mac()
+            Lx0Dest.Gateway => self.lx0.gateway_mac()
+            Lx0Dest.Off => self.lx0.gateway_mac()
+            Lx0Dest.Nowhere => return self.lx0_drop()
+        if self.lx0_count >= LX0_QUEUE_CAP or frame.len as u64 > FRAME_MAX
+            return self.lx0_drop()
+        let from: MacAddr = match self.lx0.port_at(src)
+            Some(p) => p.mac()
+            None => self.lx0.gateway_mac()
+        let slot: i64 = (self.lx0_head + self.lx0_count) % LX0_QUEUE_CAP
+        let q: [u8] = span_from_ptr<u8>(@self.lx0_frames[slot][0], frame.len)
+        q.copy_from(frame)
+        for i in 0..6
+            q[i] = to[i]
+            q[6 + i] = from[i]
+        self.lx0_lens[slot] = frame.len as u32
+        self.lx0_count += 1
+        self.tx_csum_start = 0
+        self.tx_csum_off = 0
+        Sent.Queued
+
+    # Deliver the lx0 queue oldest first, at most LX0_DRAIN_MAX frames. A
+    # delivery's own sends join the queue behind it.
+    fn lx0_drain(self: @&NetSvc<N>, now: u64)
+        var n: i64 = 0
+        while self.lx0_count > 0 and n < LX0_DRAIN_MAX
+            let slot: i64 = self.lx0_head
+            let len: i64 = self.lx0_lens[slot] as i64
+            let frame: [u8] = span_from_ptr<u8>(@self.lx0_frames[slot][0], len)
+            self.on_lx0_frame(frame, now)
+            self.lx0_head = (self.lx0_head + 1) % LX0_QUEUE_CAP
+            self.lx0_count -= 1
+            self.lx0_moves += 1
+            n += 1
+
+    # One frame off the lx0 queue, to netd's lx0 MAC or a port's.
+    fn on_lx0_frame(self: @&NetSvc<N>, frame: [u8], now: u64)
+        if frame.len < ETH_PAYLOAD_OFF
+            self.counters.lx0_drops += 1
+            return
+        let to: MacAddr = [frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]]
+        match self.lx0.mac_dest(to)
+            Lx0Dest.Off =>
+                self.counters.lx0_drops += 1
+                return
+            _ => pass
+        match eth_demux(frame, to)
+            Ok(eth) =>
+                match eth.ethertype
+                    EtherType.Ipv4 => self.on_lx0_ipv4(eth.payload, eth.dst, false, now)
+                    _ =>
+                        self.counters.lx0_drops += 1
+            Err(_) =>
+                self.counters.lx0_drops += 1
+
+    # An IPv4 packet for lx0: to netd's lx0 address, a port's, or (from a
+    # port) the lease. Parsed as addressed to that one address and taken up
+    # the stack to its sockets; the DHCP and SNTP clients never hear lx0.
+    # `csum_ok` vouches for the transport checksum.
+    fn on_lx0_ipv4(self: @&NetSvc<N>, packet: [u8], eth_dst: MacAddr, csum_ok: bool, now: u64)
+        if packet.len < IPV4_HEADER_MIN
+            self.counters.lx0_drops += 1
+            return
+        let dst: u32 = be32_get(packet, 16)
+        let lx0: BridgeConfig = self.lx0.config()
+        let cfg = Ipv4Config { addr: Some(dst), netmask: Some(lx0.mask()), gateway: None }
+        let ip = match ipv4_parse(packet, cfg)
+            Ok(p) => p
+            Err(_) =>
+                self.counters.rx_drops += 1
+                return
+        match ip.protocol
+            IpProto.Udp =>
+                match udp_parse(ip.body, ip.src, ip.dst)
+                    Ok(udp) => self.udp_to_socket(ip, udp)
+                    Err(_) =>
+                        self.counters.rx_drops += 1
+            IpProto.Icmp => self.on_icmp(ip, eth_dst, cfg, now)
+            IpProto.Tcp => self.on_tcp(ip, csum_ok, now)
 
     # ------------------------------------------------------------------
     # The app exchanges
@@ -3338,6 +3811,12 @@ impl<N: Nic> NetSvc<N>
                 self.listeners[i].live = false
                 self.listeners[i].accept_id = 0
         self.ports.detach(a)
+        self.dnat.drop_owner(a)
+        match self.lx0.close(a)
+            Some(p) =>
+                self.nat.forget(p.addr)
+                self.dnat.drop_inside(p.addr)
+            None => pass
 
     fn apps_pass(self: @&NetSvc<N>, now: u64)
         self.app_more = false
@@ -3442,7 +3921,7 @@ impl<N: Nic> NetSvc<N>
         self.apps[a].counters.requests += 1
         match app_request(d)
             AppReq.Bind(id, port) =>
-                match self.ports.bind(a, port)
+                match self.bind_in_scope(a, port, NatProto.Udp, now)
                     Ok(b) => self.owe(a, EV_BOUND, id, b.handle, b.port, 0)
                     Err(e) =>
                         let status = match e
@@ -3458,10 +3937,12 @@ impl<N: Nic> NetSvc<N>
             AppReq.Ping(id) => self.ping_start(a, id, d, len, now)
             AppReq.Connect(id) => self.tcp_connect(a, id, d, now)
             AppReq.Write(id, handle) => self.tcp_write(a, id, handle, len, now)
-            AppReq.Listen(id, port) => self.tcp_listen(a, id, port, d.family)
+            AppReq.Listen(id, port) => self.tcp_listen(a, id, port, d.family, now)
             AppReq.Accept(id, listener) => self.tcp_accept(a, id, listener, now)
             AppReq.Shutdown(id, handle) => self.tcp_shutdown(a, id, handle, now)
             AppReq.Keepalive(id, handle) => self.tcp_keepalive(a, id, handle, len, now)
+            AppReq.Port(id) => self.lx0_open(a, id)
+            AppReq.Publish(id, host_port) => self.lx0_publish(a, id, d, host_port, len, now)
             AppReq.Inval(id) => self.owe(a, EV_ERROR, id, 0, 0, APP_EINVAL)
             AppReq.BadF(id) => self.owe(a, EV_ERROR, id, 0, 0, APP_EBADF)
             AppReq.Bad =>
@@ -3491,21 +3972,18 @@ impl<N: Nic> NetSvc<N>
     # the ICMP message with a fresh identifier and PING_SEQ, and ARP
     # resolves the next hop before the echo is published.
     fn ping_start_v4(self: @&NetSvc<N>, a: i64, id: u32, d: AppDesc, len: u32, now: u64)
-        let cfg = self.dhcp.config()
-        let src = match cfg.addr
+        let dst = ip_of(desc_v4(d))
+        let src = match self.source_v4(a, dst)
             Some(s) => s
             None =>
                 self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
                 return
-        let dst = ip_of(desc_v4(d))
-        let hop = match ipv4_next_hop(cfg, dst)
+        let hop = match self.next_hop_v4(dst)
             Ok(h) => h
             Err(_) =>
                 self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
                 return
-        self.ping_ident += 1
-        if self.ping_ident == 0
-            self.ping_ident = 1
+        self.ping_ident = next_ping_ident(self.ping_ident)
         let buf: [u8] = @self.req_buf
         let out: [u8] = self.out_buf()
         let n = match icmp_echo_request_frame_write(out, self.link, [0, 0, 0, 0, 0, 0], src, dst, self.ping_ident, PING_SEQ, buf[0..len as i64])
@@ -3531,6 +4009,9 @@ impl<N: Nic> NetSvc<N>
     # hop without ARP (the neighbour cache, or slirp's one host MAC). The
     # identifier and sequence it carries are what the reply must echo.
     fn ping_start_v6(self: @&NetSvc<N>, a: i64, id: u32, d: AppDesc, len: u32, now: u64)
+        if self.lx0.port_of(a).is_some()
+            self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
+            return
         let buf: [u8] = @self.req_buf
         let message: [u8] = buf[0..len as i64]
         if message.len < ICMPV6_MIN_MSG
@@ -3656,6 +4137,8 @@ impl<N: Nic> NetSvc<N>
         let payload: [u8] = buf[0..len as i64]
         match d.family
             APP_ADDR_V6 =>
+                if self.lx0.port_of(a).is_some()
+                    return false
                 let dst = Ipv6Addr.from_bytes(d.addr)
                 let src: Ipv6Addr = match self.our_v6(@dst)
                     Some(ours) => ours
@@ -3676,12 +4159,11 @@ impl<N: Nic> NetSvc<N>
                     Sent.Failed => false
                     _ => true
             APP_ADDR_V4 =>
-                let cfg = self.dhcp.config()
-                let src = match cfg.addr
+                let dst = ip_of(desc_v4(d))
+                let src = match self.source_v4(a, dst)
                     Some(s) => s
                     None => return false
-                let dst = ip_of(desc_v4(d))
-                let hop = match ipv4_next_hop(cfg, dst)
+                let hop = match self.next_hop_v4(dst)
                     Ok(h) => h
                     Err(_) => return false
                 let out: [u8] = self.out_buf()

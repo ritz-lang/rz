@@ -1,0 +1,197 @@
+# Host tests of lx0, netd's internal bridge: its subnet, the port each
+# attachment gets (an address netd assigns and the MAC that address names),
+# and where a destination on it leads (harland docs/OCI.md section 5).
+
+import net_abi.app { lx0_mac }
+import netstack.bridge { Bridge, BridgeConfig, BridgeError, BridgePort, Lx0Dest, BRIDGE_PORT_CAP, LX0_SUBNET, LX0_PREFIX }
+
+const SUBNET_10_88: u32 = 0x0A580000         # 10.88.0.0
+const GATEWAY_10_88: u32 = 0x0A580001        # 10.88.0.1
+const FIRST_PORT_10_88: u32 = 0x0A580002     # 10.88.0.2
+
+var g_bridge: Bridge
+
+fn fresh() -> @&Bridge
+    g_bridge = Bridge.new(BridgeConfig.default())
+    @&g_bridge
+
+[[test_helper]]
+fn opened(b: @&Bridge, owner: i64) -> BridgePort
+    match b.open(owner)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "the port opens"
+            BridgePort { owner: -1, addr: 0 }
+
+fn is_err(r: Result<BridgePort, BridgeError>, want: BridgeError) -> bool
+    match r
+        Ok(_) => false
+        Err(e) => e == want
+
+fn small_config(prefix: u8) -> BridgeConfig
+    match BridgeConfig.new(0xC0A80000, prefix)
+        Ok(c) => c
+        Err(_) => BridgeConfig.default()
+
+[[test]]
+fn test_default_config_is_10_88_slash_16() -> i32
+    assert LX0_SUBNET == SUBNET_10_88, "10.88.0.0"
+    assert LX0_PREFIX == 16, "a /16"
+    let cfg = BridgeConfig.default()
+    assert cfg.subnet == SUBNET_10_88, "default subnet"
+    assert cfg.mask() == 0xFFFF0000, "the /16 mask"
+    assert cfg.gateway() == GATEWAY_10_88, "netd is .1"
+    assert cfg.contains(0x0A58FFFE), "10.88.255.254 is inside"
+    assert not cfg.contains(0x0A590000), "10.89.0.0 is not"
+    0
+
+[[test]]
+fn test_config_refuses_a_misaligned_or_tiny_subnet() -> i32
+    match BridgeConfig.new(0x0A580001, 16)
+        Ok(_) =>
+            assert false, "host bits set"
+        Err(_) => pass
+    match BridgeConfig.new(0x0A580000, 31)
+        Ok(_) =>
+            assert false, "a /31 has no room for a port"
+        Err(_) => pass
+    match BridgeConfig.new(0x0A000000, 7)
+        Ok(_) =>
+            assert false, "wider than a /8"
+        Err(_) => pass
+    match BridgeConfig.new(0xC0A80000, 30)
+        Ok(c) =>
+            assert c.gateway() == 0xC0A80001, "a /30 is the gateway and one port"
+        Err(_) =>
+            assert false, "a /30 is configurable"
+    0
+
+[[test]]
+fn test_open_assigns_an_address_and_its_mac() -> i32
+    let b = fresh()
+    let p = opened(b, 3)
+    assert p.owner == 3, "the attachment"
+    assert p.addr == FIRST_PORT_10_88, "the first port is .2"
+    let mac = p.mac()
+    let want = lx0_mac([10, 88, 0, 2])
+    for i in 0..6
+        assert mac[i] == want[i], "the MAC its address names"
+    let q = opened(b, 5)
+    assert q.addr == FIRST_PORT_10_88 + 1, "the next is .3"
+    0
+
+[[test]]
+fn test_open_twice_is_refused() -> i32
+    let b = fresh()
+    opened(b, 1)
+    assert is_err(b.open(1), BridgeError.AlreadyPort), "one port per attachment"
+    0
+
+[[test]]
+fn test_open_refuses_past_the_port_cap() -> i32
+    let b = fresh()
+    for i in 0..BRIDGE_PORT_CAP
+        opened(b, i)
+    assert is_err(b.open(BRIDGE_PORT_CAP), BridgeError.Full), "every port is in use"
+    0
+
+[[test]]
+fn test_open_refuses_when_the_subnet_has_no_address_left() -> i32
+    g_bridge = Bridge.new(small_config(30))
+    let b = @&g_bridge
+    let only = opened(b, 0)
+    assert only.addr == 0xC0A80002, "the /30's one port address"
+    assert is_err(b.open(1), BridgeError.Exhausted), "no second address"
+    0
+
+[[test]]
+fn test_close_frees_the_port_and_reuses_its_address_last() -> i32
+    let b = fresh()
+    let first = opened(b, 0)
+    opened(b, 1)
+    match b.close(0)
+        Some(p) =>
+            assert p.addr == first.addr, "close names the port it freed"
+        None =>
+            assert false, "attachment 0 had a port"
+    assert b.close(0).is_none(), "a second close finds none"
+    assert b.port_at(first.addr).is_none(), "its address leads nowhere"
+    let next = opened(b, 2)
+    assert next.addr != first.addr, "a freed address waits for the cursor to wrap"
+    0
+
+[[test]]
+fn test_lookups_by_owner_address_and_mac() -> i32
+    let b = fresh()
+    let p = opened(b, 4)
+    match b.port_of(4)
+        Some(x) =>
+            assert x.addr == p.addr, "by owner"
+        None =>
+            assert false, "owner 4 has a port"
+    assert b.port_of(5).is_none(), "owner 5 has none"
+    match b.port_at(p.addr)
+        Some(x) =>
+            assert x.owner == 4, "by address"
+        None =>
+            assert false, "the address is a port"
+    match b.port_with_mac(p.mac())
+        Some(x) =>
+            assert x.owner == 4, "by MAC"
+        None =>
+            assert false, "the MAC is a port's"
+    assert b.port_with_mac(lx0_mac([10, 88, 9, 9])).is_none(), "an unassigned MAC"
+    0
+
+[[test]]
+fn test_dest_routes_the_gateway_ports_and_the_rest() -> i32
+    let b = fresh()
+    let p = opened(b, 2)
+    match b.dest(GATEWAY_10_88)
+        Lx0Dest.Gateway => pass
+        _ =>
+            assert false, ".1 is netd"
+    match b.dest(p.addr)
+        Lx0Dest.Port(x) =>
+            assert x.owner == 2, "a port's address is that port"
+        _ =>
+            assert false, "a live port"
+    match b.dest(0x0A580063)
+        Lx0Dest.Nowhere => pass
+        _ =>
+            assert false, "an unassigned address on lx0"
+    match b.dest(0x0A000202)
+        Lx0Dest.Off => pass
+        _ =>
+            assert false, "10.0.2.2 is not on lx0"
+    match b.dest(0x0A58FFFF)
+        Lx0Dest.Nowhere => pass
+        _ =>
+            assert false, "the broadcast is no port"
+    0
+
+[[test]]
+fn test_gateway_mac_is_the_gateway_address_mac() -> i32
+    let b = fresh()
+    let mac = b.gateway_mac()
+    let want = lx0_mac([10, 88, 0, 1])
+    for i in 0..6
+        assert mac[i] == want[i], "02:52:0a:58:00:01"
+    match b.mac_dest(mac)
+        Lx0Dest.Gateway => pass
+        _ =>
+            assert false, "the gateway MAC is netd"
+    0
+
+[[test]]
+fn test_has_ports_until_the_last_closes() -> i32
+    let b = fresh()
+    assert not b.has_ports(), "a new bridge"
+    opened(b, 0)
+    opened(b, 1)
+    assert b.has_ports(), "two ports"
+    b.close(0)
+    assert b.has_ports(), "one port left"
+    b.close(1)
+    assert not b.has_ports(), "none left"
+    0

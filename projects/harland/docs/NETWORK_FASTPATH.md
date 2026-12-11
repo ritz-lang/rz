@@ -124,6 +124,7 @@ The matrix, filled in as each tier lands:
 | Harland native ↔ lx guest on the same machine | 1g, 2g, 3g |
 | host Linux ↔ `iperf3` in lx (Alpine static) | 1g, 2g, 3g |
 | host Linux ↔ the `iperf3` **Docker image** via `lx run` | 1g, 2g, 3g |
+| bridge: two `lx0` ports through netd, and a port ↔ host Linux through NAT and `-p` | 1 |
 
 Each F card's DONE includes its row in this table, so the cost of every layer is
 measured, not assumed.

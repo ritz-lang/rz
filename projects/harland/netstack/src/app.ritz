@@ -4,7 +4,8 @@
 # Two pure pieces /bin/netd's loop body (system/src/netsvc.ritz) runs:
 #
 #   - AppPorts: the UDP endpoints of every attachment. A port is live in
-#     at most one endpoint across all of them; handles belong to one
+#     at most one endpoint per scope: the host's (0), or a bridge port's
+#     address, which an attachment on lx0 binds in alone; handles belong to one
 #     attachment, start at 1 and are never reused within it. Ports 67 and
 #     68 are the DHCP client's. Port 0 asks for one in 49152..=65535.
 #   - app_request: one request's validated private copy (libnet.ring has
@@ -18,16 +19,18 @@
 import net_abi.app {
     AppDesc, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE,
     APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN,
-    APP_KEEPALIVE, APP_KEEPALIVE_BYTES, AppKeepalive,
-    APP_ADDR_NONE, APP_REQ_SLOT, MAX_ENDPOINTS,
+    APP_KEEPALIVE, APP_KEEPALIVE_BYTES, AppKeepalive, APP_PORT, APP_PUBLISH, APP_PUBLISH_BYTES,
+    APP_ADDR_NONE, APP_ADDR_V4, APP_REQ_SLOT, MAX_ENDPOINTS,
 }
 import driver_abi.wait { APP_EXCHANGE_CAP }
 import netstack.ipv4 { DHCP_SERVER_PORT, DHCP_CLIENT_PORT }
 import netstack.tcp.conn { Keepalive }
 
 # AppDesc.status values of an EV_ERROR.
+pub const APP_EPERM: i16 = -1
 pub const APP_EIO: i16 = -5
 pub const APP_EBADF: i16 = -9
+pub const APP_EBUSY: i16 = -16
 pub const APP_EEXIST: i16 = -17
 pub const APP_EINVAL: i16 = -22
 pub const APP_ENFILE: i16 = -23
@@ -74,6 +77,7 @@ pub struct PortView
 pub struct AppPorts
     eps: [APP_ENDPOINT_CAP]AppEndpoint
     next_handle: [APP_ATTACH_CAP]u32     # the next handle of each attachment
+    scope: [APP_ATTACH_CAP]u32           # each attachment's port space: 0 the host's
     rng: u32                         # port-0 start points: seeded by netd
 
 impl AppPorts
@@ -82,6 +86,7 @@ impl AppPorts
             self.eps[i].live = false
         for a in 0..APP_ATTACH_CAP
             self.next_handle[a] = 1
+            self.scope[a] = 0
         self.rng = seed
 
     # A new attachment in slot `att`: no endpoints, handles from 1. A
@@ -89,6 +94,15 @@ impl AppPorts
     pub fn attach(self: @&AppPorts, att: i64)
         self.detach(att)
         self.next_handle[att] = 1
+        self.scope[att] = 0
+
+    # Attachment `att` binds in `scope` from now on: a bridge port's
+    # address. The caller moves it only while it has no endpoint.
+    pub fn set_scope(self: @&AppPorts, att: i64, scope: u32)
+        self.scope[att] = scope
+
+    pub fn scope_of(self: @AppPorts, att: i64) -> u32
+        self.scope[att]
 
     # Free every endpoint of `att`.
     pub fn detach(self: @&AppPorts, att: i64)
@@ -116,13 +130,14 @@ impl AppPorts
     pub fn bind(self: @&AppPorts, att: i64, port: u16) -> Result<AppBound, BindError>
         if port == DHCP_SERVER_PORT or port == DHCP_CLIENT_PORT
             return Err(BindError.Exist)
-        if port != 0 and self.owner(port).is_some()
+        let scope: u32 = self.scope[att]
+        if port != 0 and self.owner_in(scope, port).is_some()
             return Err(BindError.Exist)
         if self.live_count(att) >= MAX_ENDPOINTS
             return Err(BindError.NFile)
         var want = port
         if want == 0
-            match self.ephemeral()
+            match self.ephemeral(scope)
                 Some(p) => want = p
                 None => return Err(BindError.Exist)
         for i in 0..APP_ENDPOINT_CAP
@@ -149,11 +164,16 @@ impl AppPorts
                 return Some(self.eps[i].port)
         None
 
-    # The endpoint bound to `port`.
+    # The host's endpoint bound to `port`.
     pub fn owner(self: @AppPorts, port: u16) -> Option<AppOwner>
+        self.owner_in(0, port)
+
+    # The endpoint bound to `port` in `scope`.
+    pub fn owner_in(self: @AppPorts, scope: u32, port: u16) -> Option<AppOwner>
         for i in 0..APP_ENDPOINT_CAP
             if self.eps[i].live and self.eps[i].port == port
-                return Some(AppOwner { att: self.eps[i].att, handle: self.eps[i].handle })
+                if self.scope[self.eps[i].att] == scope
+                    return Some(AppOwner { att: self.eps[i].att, handle: self.eps[i].handle })
         None
 
     # The `nth` live endpoint in slot order, or None past the last. The
@@ -184,13 +204,13 @@ impl AppPorts
     # A free port in 49152..=65535, chosen from a random start and then
     # probed forward, wrapping once: the next port is not the last one plus
     # one, so a local observer cannot guess the next source port.
-    fn ephemeral(self: @&AppPorts) -> Option<u16>
+    fn ephemeral(self: @&AppPorts, scope: u32) -> Option<u16>
         let span: u32 = (APP_PORT_EPHEMERAL_MAX - APP_PORT_EPHEMERAL_MIN) as u32 + 1
         let start: u32 = self.next_random() % span
         var i: u32 = 0
         while i < span
             let p: u16 = (APP_PORT_EPHEMERAL_MIN as u32 + (start + i) % span) as u16
-            if self.owner(p).is_none()
+            if self.owner_in(scope, p).is_none()
                 return Some(p)
             i += 1
         None
@@ -215,6 +235,11 @@ pub enum AppReq
     Shutdown(u32, u32)               # id, handle
     # APP_KEEPALIVE: the stream handle; its payload is an AppKeepalive.
     Keepalive(u32, u32)              # id, handle
+    # APP_PORT: make this attachment an lx0 bridge port.
+    Port(u32)                        # id
+    # APP_PUBLISH: the desc's addr is the bridge port, its payload an
+    # AppPublishReq.
+    Publish(u32, u16)                # id, host port
     Inval(u32)                       # id: a reply kind whose fields are wrong
     BadF(u32)                        # id: a close of handle 0
     Bad                              # not dispatched: no kind, no id, or a status
@@ -269,6 +294,15 @@ pub fn app_request(d: AppDesc) -> AppReq
             if d.handle == 0 or bad_len or d.port != 0 or d.family != APP_ADDR_NONE
                 return AppReq.Inval(d.id)
             AppReq.Keepalive(d.id, d.handle)
+        APP_PORT =>
+            if d.handle != 0 or d.length != 0 or d.port != 0 or d.family != APP_ADDR_NONE
+                return AppReq.Inval(d.id)
+            AppReq.Port(d.id)
+        APP_PUBLISH =>
+            let fields_ok: bool = d.handle == 0 and d.port != 0 and d.family == APP_ADDR_V4
+            if not fields_ok or d.length != APP_PUBLISH_BYTES
+                return AppReq.Inval(d.id)
+            AppReq.Publish(d.id, d.port)
         _ => AppReq.Bad
 
 # The little-endian u32 at `at`; the caller has checked the length.

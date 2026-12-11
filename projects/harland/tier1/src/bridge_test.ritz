@@ -1,0 +1,392 @@
+# bridge_test: two native ports on netd's lx0 bridge, end to end
+#
+# projects/harland/tools/test_bridge_boot.sh installs this as /bin/init on
+# QEMU's user network. With no argument it is the host session: it spawns
+# port A, publishes host port HOST_PORT to A's SERVE_PORT (`-p 8080:80`),
+# then spawns port B. Each copy attaches to netd and asks to be a port.
+#
+#   A serves SERVE_PORT for two connections: B's, whose peer it then pings
+#     back, and the script's, through the published port, which names the
+#     host port of the script's echo server. A then reaches that server and
+#     QEMU's host through NAT.
+#   B pings A, talks to A's SERVE_PORT, pings QEMU's host through NAT, and
+#     asks to publish, which a port has no right to do.
+#
+# Every check prints one `[lx0] ... PASS` line; the script greps them.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr, span_from_strview }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_nanos, NANOS_PER_MILLI }
+import libnet.client { NetExchange, PingResult, PortOutcome, PublishOutcome, PublishProto }
+import libnet.ring { AppBytes, app_req_ring, app_ev_ring }
+import libnet.tcp { TcpStream, TcpListener }
+import libnet.error { NetError, Lx0Error }
+import libnet.session { Session }
+import libnet.attach { net_attach, wait_data, wait_round, net_addr_snapshot }
+
+const SELF: StrView = "/test/bridge_test"
+
+# netd assigns bridge addresses in order from .2, and A is the first port.
+const PORT_A: [4]u8 = [10, 88, 0, 2]
+const PORT_B: [4]u8 = [10, 88, 0, 3]
+const SERVE_PORT: u16 = 80
+const HOST_PORT: u16 = 8080
+const QEMU_HOST: [4]u8 = [10, 0, 2, 2]        # user networking's host
+
+const PARK_MS: u64 = 100
+const ROUND_CAP: i64 = 600                    # parks before a step gives up: a minute
+const ROOT_ROUNDS: i64 = 4000000
+const PING_TRIES: i64 = 5
+const PING_GRACE_MS: i64 = 200
+const LINE_MAX: i64 = 64
+
+var g_exchange: NetExchange
+var g_session: Session
+
+# Why a step failed.
+enum StepError
+    Attach(i32)
+    Net(NetError)
+    Bridge(Lx0Error)
+    Mismatch
+    NoReply
+    TimedOut
+
+fn wake()
+    g_session.wake(g_exchange.take_published())
+
+fn park()
+    wait_data(@g_session, PARK_MS)
+
+fn addr(octets: [4]u8, port: u16) -> SocketAddr
+    SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(octets)), port)
+
+fn fail(role: StrView, step: StrView, e: StepError) -> i32
+    match e
+        Attach(errno) => print("[lx0] {role} FAIL {step}: attach errno {errno}\n")
+        Net(n) =>
+            let text: StrView = n.message()
+            print("[lx0] {role} FAIL {step}: {text}\n")
+        Bridge(b) =>
+            let text: StrView = b.message()
+            print("[lx0] {role} FAIL {step}: {text}\n")
+        Mismatch => print("[lx0] {role} FAIL {step}: wrong bytes\n")
+        NoReply => print("[lx0] {role} FAIL {step}: no echo reply\n")
+        TimedOut => print("[lx0] {role} FAIL {step}: timed out\n")
+    1
+
+fn wait_service() -> bool
+    for _ in 0..ROOT_ROUNDS
+        match net_addr_snapshot()
+            Some(rec) =>
+                if rec.configured != 0
+                    return true
+            None => pass
+        wait_round()
+    false
+
+fn attach() -> Result<(), StepError>
+    match net_attach()
+        Ok(a) =>
+            g_session = a.session
+            g_exchange.init(app_req_ring(g_session.region), app_ev_ring(g_session.region))
+            Ok(())
+        Err(e) => Err(StepError.Attach(e.errno))
+
+# Make this attachment a bridge port; its address.
+fn become_port() -> Result<Ipv4Addr, StepError>
+    for _ in 0..ROUND_CAP
+        match g_exchange.lx0_port()
+            PortOutcome.Port(a) => return Ok(a)
+            PortOutcome.Pending => pass
+            PortOutcome.Failed(e) => return Err(StepError.Bridge(e))
+        wake()
+        park()
+    Err(StepError.TimedOut)
+
+# One echo to `to` answered, within PING_TRIES probes.
+fn ping(to: [4]u8) -> Result<(), StepError>
+    var reply: AppBytes = [0; 2048]
+    let payload: [u8] = span_from_strview("lx0 ping")
+    for _ in 0..PING_TRIES
+        let sent: i64 = now_nanos()
+        loop
+            let now_ms: u64 = ((now_nanos() - sent) / NANOS_PER_MILLI) as u64
+            let r = g_exchange.net_ping(to, payload, now_ms, @&reply)
+            wake()
+            match r
+                PingResult.Reply(_) => return Ok(())
+                PingResult.Err(_) => break
+                PingResult.Pending => park()
+        sleep_ms(PING_GRACE_MS)
+    Err(StepError.NoReply)
+
+fn connect(to: SocketAddr) -> Result<TcpStream, StepError>
+    for _ in 0..ROUND_CAP
+        match TcpStream.connect(@&g_exchange, to)
+            Ok(found) =>
+                match found
+                    Some(s) => return Ok(s)
+                    None => pass
+            Err(e) => return Err(StepError.Net(e))
+        wake()
+        park()
+    Err(StepError.TimedOut)
+
+fn send_all(s: @TcpStream, bytes: [u8]) -> Result<(), StepError>
+    var sent: i64 = 0
+    for _ in 0..ROUND_CAP
+        if sent == bytes.len
+            return Ok(())
+        match s.write(bytes[sent..bytes.len])
+            Ok(n) =>
+                sent += n
+            Err(e) => return Err(StepError.Net(e))
+        wake()
+        if sent < bytes.len
+            park()
+    Err(StepError.TimedOut)
+
+# Bytes from `s` into `out` up to and including a newline: that line.
+fn read_line(s: @TcpStream, out: [u8]) -> Result<[u8], StepError>
+    var got: i64 = 0
+    for _ in 0..ROUND_CAP
+        if got > 0 and out[got - 1] == '\n' as u8
+            return Ok(out[0..got])
+        if got == out.len
+            return Err(StepError.Mismatch)
+        match s.read(out[got..out.len])
+            Ok(read) =>
+                match read
+                    Some(n) =>
+                        if n == 0
+                            return Err(StepError.Mismatch)
+                        got += n
+                    None => park()
+            Err(e) => return Err(StepError.Net(e))
+    Err(StepError.TimedOut)
+
+# Send `line` and read the peer's answer line into `out`.
+fn exchange(s: @TcpStream, line: [u8], out: [u8]) -> Result<[u8], StepError>
+    send_all(s, line)?
+    read_line(s, out)
+
+fn accept(l: @TcpListener) -> Result<TcpStream, StepError>
+    for _ in 0..ROUND_CAP
+        match l.accept()
+            Ok(found) =>
+                match found
+                    Some(s) => return Ok(s)
+                    None => pass
+            Err(e) => return Err(StepError.Net(e))
+        wake()
+        park()
+    Err(StepError.TimedOut)
+
+fn listen(at: SocketAddr) -> Result<TcpListener, StepError>
+    for _ in 0..ROUND_CAP
+        match TcpListener.bind(@&g_exchange, at)
+            Ok(found) =>
+                match found
+                    Some(l) => return Ok(l)
+                    None => pass
+            Err(e) => return Err(StepError.Net(e))
+        wake()
+        park()
+    Err(StepError.TimedOut)
+
+fn on_lx0(peer: SocketAddr) -> bool
+    match peer.ip()
+        IpAddr.V4(v) =>
+            let o: [4]u8 = v.octets()
+            o[0] == 10 and o[1] == 88
+        IpAddr.V6(_) => false
+
+fn v4_of(peer: SocketAddr) -> [4]u8
+    match peer.ip()
+        IpAddr.V4(v) => v.octets()
+        IpAddr.V6(_) => [0, 0, 0, 0]
+
+# Answer one connection's line with `A:` and the line. The line it read.
+fn serve_one(s: @TcpStream, out: [u8]) -> Result<[u8], StepError>
+    let line: [u8] = read_line(s, out)?
+    send_all(s, span_from_strview("A:"))?
+    send_all(s, line)?
+    Ok(line)
+
+# The host port of the script's echo server, from the script's line.
+fn echo_port(line: [u8]) -> Result<u16, StepError>
+    match strview_from_bytes(line).trim().parse_i64()
+        Some(p) =>
+            if p < 1 or p > 65535
+                return Err(StepError.Mismatch)
+            Ok(p as u16)
+        None => Err(StepError.Mismatch)
+
+# A's echo through NAT to the script's server at `port` on QEMU's host.
+fn nat_echo(port: u16) -> Result<(), StepError>
+    let s: TcpStream = connect(addr(QEMU_HOST, port))?
+    let line: [u8] = span_from_strview("nat from a\n")
+    var got: [LINE_MAX]u8
+    let echoed: [u8] = exchange(@s, line, @got)?
+    if not echoed.eq(@line)
+        return Err(StepError.Mismatch)
+    Ok(())
+
+fn run_a() -> i32
+    match attach()
+        Ok(_) => pass
+        Err(e) => return fail("a", "attach", e)
+    let me: Ipv4Addr = match become_port()
+        Ok(a) => a
+        Err(e) => return fail("a", "port", e)
+    let mine: [4]u8 = me.octets()
+    if mine[3] != PORT_A[3] or mine[2] != PORT_A[2]
+        return fail("a", "port address", StepError.Mismatch)
+    print("[lx0] a port 10.88.0.2 PASS\n")
+    let listener: TcpListener = match listen(addr(mine, SERVE_PORT))
+        Ok(l) => l
+        Err(e) => return fail("a", "listen", e)
+    var host_port: Option<u16> = None
+    for _ in 0..2
+        let s: TcpStream = match accept(@listener)
+            Ok(s) => s
+            Err(e) => return fail("a", "accept", e)
+        var buf: [LINE_MAX]u8
+        let line: [u8] = match serve_one(@s, @buf)
+            Ok(read) => read
+            Err(e) => return fail("a", "serve", e)
+        let peer: SocketAddr = s.peer()
+        if on_lx0(peer)
+            match ping(v4_of(peer))
+                Ok(_) => print("[lx0] a pings b PASS\n")
+                Err(e) => return fail("a", "ping b", e)
+        else
+            match echo_port(line)
+                Ok(p) =>
+                    host_port = Some(p)
+                Err(e) => return fail("a", "published line", e)
+            print("[lx0] published port delivered a host connection PASS\n")
+    let port: u16 = match host_port
+        Some(p) => p
+        None => return fail("a", "published connection", StepError.TimedOut)
+    match nat_echo(port)
+        Ok(_) => print("[lx0] a reaches the host through NAT PASS\n")
+        Err(e) => return fail("a", "nat tcp", e)
+    match ping(QEMU_HOST)
+        Ok(_) => print("[lx0] a pings the host through NAT PASS\n")
+        Err(e) => return fail("a", "nat ping", e)
+    0
+
+fn run_b() -> i32
+    match attach()
+        Ok(_) => pass
+        Err(e) => return fail("b", "attach", e)
+    match become_port()
+        Ok(_) => print("[lx0] b port PASS\n")
+        Err(e) => return fail("b", "port", e)
+    match ping(PORT_A)
+        Ok(_) => print("[lx0] b pings a PASS\n")
+        Err(e) => return fail("b", "ping a", e)
+    let s: TcpStream = match connect(addr(PORT_A, SERVE_PORT))
+        Ok(s) => s
+        Err(e) => return fail("b", "connect a", e)
+    var got: [LINE_MAX]u8
+    match exchange(@s, span_from_strview("from b\n"), @got)
+        Ok(reply) =>
+            let answer: StrView = strview_from_bytes(reply)
+            if not answer.eq("A:from b\n")
+                return fail("b", "tcp to a", StepError.Mismatch)
+        Err(e) => return fail("b", "tcp to a", e)
+    print("[lx0] b talks tcp to a PASS\n")
+    match ping(QEMU_HOST)
+        Ok(_) => print("[lx0] b pings the host through NAT PASS\n")
+        Err(e) => return fail("b", "nat ping", e)
+    match publish(HOST_PORT + 1, PORT_B)
+        Ok(_) => return fail("b", "publish", StepError.Mismatch)
+        Err(e) =>
+            if not refused_for(e, Lx0Error.NoRight)
+                return fail("b", "publish", e)
+    print("[lx0] a port cannot publish PASS\n")
+    0
+
+# Whether `e` is netd refusing a bridge call for `why`.
+fn refused_for(e: StepError, why: Lx0Error) -> bool
+    match e
+        StepError.Bridge(got) => got == why
+        _ => false
+
+fn publish(host_port: u16, inside: [4]u8) -> Result<u32, StepError>
+    for _ in 0..ROUND_CAP
+        match g_exchange.lx0_publish(PublishProto.Tcp, host_port, addr(inside, SERVE_PORT))
+            PublishOutcome.Published(h) => return Ok(h)
+            PublishOutcome.Pending => pass
+            PublishOutcome.Failed(e) => return Err(StepError.Bridge(e))
+        wake()
+        park()
+    Err(StepError.TimedOut)
+
+# Publish HOST_PORT to A, retrying while A is not a port yet.
+fn publish_to_a() -> Result<u32, StepError>
+    for _ in 0..ROUND_CAP
+        match publish(HOST_PORT, PORT_A)
+            Ok(h) => return Ok(h)
+            Err(e) =>
+                if not refused_for(e, Lx0Error.NoAddress)
+                    return Err(e)
+        sleep_ms(PARK_MS as i64)
+    Err(StepError.TimedOut)
+
+fn spawn(role: StrView) -> Result<Child, StepError>
+    var args: [2]StrView
+    args[0] = "bridge_test"
+    args[1] = role
+    var cmd: Command = command(SELF, span_from_ptr<StrView>(@args[0], 2))
+    match cmd.spawn()
+        Ok(child) => Ok(child)
+        Err(_) => Err(StepError.Mismatch)
+
+fn reap(role: StrView, child: @&Child) -> bool
+    let code: i32 = match child.wait()
+        Ok(c) => c
+        Err(_) => 1
+    if code != 0
+        print("[lx0] host FAIL port {role} exited {code}\n")
+    code == 0
+
+fn drive() -> i32
+    if not wait_service()
+        print("[lx0] host FAIL no network service\n")
+        return 1
+    match attach()
+        Ok(_) => pass
+        Err(e) => return fail("host", "attach", e)
+    var a: Child = match spawn("a")
+        Ok(c) => c
+        Err(e) => return fail("host", "spawn a", e)
+    match publish_to_a()
+        Ok(_) => print("[lx0] host publishes {HOST_PORT} to a PASS\n")
+        Err(e) => return fail("host", "publish", e)
+    var b: Child = match spawn("b")
+        Ok(c) => c
+        Err(e) => return fail("host", "spawn b", e)
+    let b_ok: bool = reap("b", @&b)
+    let a_ok: bool = reap("a", @&a)
+    if not (a_ok and b_ok)
+        return 1
+    print("[lx0] ALL PASSED\n")
+    0
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len < 2
+        return drive()
+    if args[1].eq("a")
+        return run_a()
+    if args[1].eq("b")
+        return run_b()
+    print("[lx0] FAIL unknown role\n")
+    1
