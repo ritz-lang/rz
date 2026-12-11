@@ -1,14 +1,8 @@
 # harland: dash on the serial console, from /sys and the network records.
-import ritzlib.fs { DirIter, dir_open, path_join, read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.io
-import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.sort { sort }
-import ritzlib.string { String, string_from_i64, string_new }
-import ritzlib.strview { StrView }
-import ritzlib.sys { DT_DIR }
 
 import libnet.records { net_addr, net_info }
 
@@ -18,7 +12,7 @@ import lib.console_screen
 import lib.counters
 import lib.grid
 import lib.monitor
-import lib.proc_usage
+import lib.sysfs
 import lib.sysnet
 
 const STDIN: i32 = 0
@@ -27,26 +21,9 @@ const STDOUT: i32 = 1
 # NetInfo's `link_up` while the link is up.
 const LINK_UP: u8 = 1
 
-# One CPU's counters from a single read of /sys/cpu/<n>.
-struct CpuSample
-    index: i64
-    started: String
-    busy_ns: i64
-    idle_ns: i64
-
-# One read of the CPU and process counters: what an interval's rates are
-# measured between.
-struct Reading
-    cpus: Vec<CpuSample>
-    procs: Vec<ProcCounters>
-
-impl Reading
-    fn now() -> Reading
-        Reading { cpus: read_cpu_samples(), procs: read_proc_counters() }
-
-# The console's screens: a fresh /sys snapshot each refresh. It cannot fail:
-# a file that cannot be read draws as empty. Holds the last /sys/net read
-# and the last Reading, which the next interval's rates are measured from.
+# The console's screens: a fresh /sys snapshot each refresh (take_snapshot).
+# Holds the last /sys/net read and the last Reading, which the next
+# interval's rates are measured from.
 struct ConsoleMonitor
     links: Vec<LinkCounters>
     last: Reading
@@ -55,25 +32,27 @@ struct ConsoleMonitor
 impl ConsoleMonitor
     # A monitor whose first interval starts now.
     fn new() -> ConsoleMonitor
-        ConsoleMonitor { links: links_now(), last: Reading.now(), read_at: Instant.now() }
+        ConsoleMonitor { links: links_now(), last: Reading.of(SYSFS_ROOT), read_at: Instant.now() }
 
 impl Monitor for ConsoleMonitor
     # No interval has passed: every rate is 0, and every process's is '-'.
     fn opening(self: @ConsoleMonitor, size: Size) -> Frame
-        let now = Reading.now()
-        var view = take_snapshot(@self.last, @now, 0)
+        let now = Reading.of(SYSFS_ROOT)
+        var view = take_snapshot(SYSFS_ROOT, @self.last, @now, 0)
+        view.link = link_state()
         match read_links(SYS_NET)
             Some(next) => view.set_network(@self.links, @next, 0)
             None => pass
         render_console(@view, size)
 
     fn next_frame(self: @&ConsoleMonitor, size: Size) -> Result<Frame, SampleError>
-        let reading = Reading.now()
+        let reading = Reading.of(SYSFS_ROOT)
         let now = Instant.now()
         let ms = match now.duration_since(self.read_at)
             Some(took) => took.as_millis()
             None => 0
-        var view = take_snapshot(@self.last, @reading, ms)
+        var view = take_snapshot(SYSFS_ROOT, @self.last, @reading, ms)
+        view.link = link_state()
         match read_links(SYS_NET)
             Some(next) =>
                 view.set_network(@self.links, @next, ms)
@@ -89,47 +68,6 @@ fn links_now() -> Vec<LinkCounters>
         Some(links) => links
         None => vec_new<LinkCounters>()
 
-# The file's text, or empty when it cannot be read.
-fn read_text(path: StrView) -> String
-    match read_file(path)
-        Ok(text) => text
-        Err(_) => string_new()
-
-# `/sys/<dir>/<id>/<leaf>`'s text.
-fn node_text(dir: StrView, id: i64, leaf: StrView) -> String
-    match node_file(dir, id, leaf)
-        Some(text) => text
-        None => string_new()
-
-# `/sys/<dir>/<id>/<leaf>`'s text, or None when it cannot be read.
-fn node_file(dir: StrView, id: i64, leaf: StrView) -> Option<String>
-    let num = string_from_i64(id)
-    let child = path_join(dir, num.as_view())
-    let path = path_join(child.as_view(), leaf)
-    match read_file(path.as_view())
-        Ok(text) => Some(text)
-        Err(_) => None
-
-# The numeric directory names under `path`, ascending.
-fn dir_ids(path: StrView) -> Vec<i64>
-    var ids: Vec<i64> = vec_new<i64>()
-    var it: DirIter = match dir_open(path)
-        Ok(opened) => opened
-        Err(_) => return ids
-    loop
-        let entry = match it.next_entry()
-            Some(found) => found
-            None => break
-        if entry.kind == DT_DIR
-            match entry.name.parse_i64()
-                Some(n) =>
-                    if n >= 0
-                        ids.push(n)
-                None => pass
-    it.close()
-    sort(@&ids)
-    ids
-
 # The link from NetInfo and the lease from NetAddr. No driver is a link that
 # is down; no service is no lease.
 fn link_state() -> LinkState
@@ -143,106 +81,6 @@ fn link_state() -> LinkState
         Ok(record) => link.lease = lease_of(@record)
         Err(_) => pass
     link
-
-# `/sys/cpu` as one read found it.
-fn read_cpu_samples() -> Vec<CpuSample>
-    var out: Vec<CpuSample> = vec_new<CpuSample>()
-    let ids = dir_ids("/sys/cpu")
-    for i in 0..ids.len()
-        let id = ids[i]
-        let started = node_text("/sys/cpu", id, "started")
-        let busy = node_text("/sys/cpu", id, "busy_ns")
-        let idle = node_text("/sys/cpu", id, "idle_ns")
-        out.push(CpuSample {
-            index: id,
-            started: started,
-            busy_ns: file_number(busy.as_view()),
-            idle_ns: file_number(idle.as_view()),
-        })
-    out
-
-# The busyness of each CPU in `now` since the matching row of `prev`.
-# A CPU `prev` lacks has no interval yet, so its bar is empty.
-fn load_cpus(view: @&ConsoleView, prev: @Vec<CpuSample>, now: @Vec<CpuSample>)
-    for i in 0..now.len()
-        let cur = @now[i]
-        var prev_busy: i64 = 0
-        var prev_idle: i64 = 0
-        for k in 0..prev.len()
-            if prev[k].index == cur.index
-                prev_busy = prev[k].busy_ns
-                prev_idle = prev[k].idle_ns
-        let milli = ns_busyness(prev_busy, prev_idle, cur.busy_ns, cur.idle_ns)
-        view.add_cpu(cur.index, cur.started.as_view(), milli)
-
-# How many CPUs have started: what a process's CPU share is out of.
-fn started_cpus(cpus: @Vec<CpuSample>) -> i64
-    var n: i64 = 0
-    for i in 0..cpus.len()
-        if cpus[i].started.as_view().trim().eq("1")
-            n += 1
-    n
-
-# `/sys/proc/<pid>/<leaf>` as a counter, or None when it cannot be read.
-fn node_counter(pid: i64, leaf: StrView) -> Option<i64>
-    match node_file("/sys/proc", pid, leaf)
-        Some(text) => counter_value(text.as_view())
-        None => None
-
-# Each process's counters now: /sys/proc for CPU, memory and file bytes,
-# netd's /sys/net/procs for network bytes (unknown without netd).
-fn read_proc_counters() -> Vec<ProcCounters>
-    var out: Vec<ProcCounters> = vec_new<ProcCounters>()
-    let net = read_net_procs(SYS_NET)
-    let pids = dir_ids("/sys/proc")
-    for i in 0..pids.len()
-        let pid = pids[i]
-        var counters = ProcCounters {
-            pid: pid,
-            cpu_ns: node_counter(pid, "cpu_ns"),
-            mem_bytes: node_counter(pid, "mem_bytes"),
-            io_read: node_counter(pid, "io_read_bytes"),
-            io_write: node_counter(pid, "io_write_bytes"),
-            net_rx: None,
-            net_tx: None,
-        }
-        match @net
-            Some(rows) =>
-                let moved = net_bytes_of(@rows, pid)
-                counters.net_rx = Some(moved.rx)
-                counters.net_tx = Some(moved.tx)
-            None => pass
-        out.push(counters)
-    out
-
-# The screen's snapshot: memory and the link now, and each CPU's and
-# process's use from `prev` to `now`, `ms` apart.
-fn take_snapshot(prev: @Reading, now: @Reading, ms: i64) -> ConsoleView
-    var view = ConsoleView.new()
-    let free = read_text("/sys/mem/free_bytes")
-    let pages = read_text("/sys/mem/total_pages")
-    view.set_memory(free.as_view(), pages.as_view())
-    load_cpus(@&view, @prev.cpus, @now.cpus)
-    let interval = Interval { ms: ms, cpus: started_cpus(@now.cpus) }
-    for i in 0..now.procs.len()
-        let counters = @now.procs[i]
-        let pid = counters.pid
-        let pid_text = node_text("/sys/proc", pid, "pid")
-        let name_text = node_text("/sys/proc", pid, "name")
-        let state_text = node_text("/sys/proc", pid, "state")
-        let cmdline = node_file("/sys/proc", pid, "cmdline")
-        let args: Option<StrView> = match @cmdline
-            Some(text) => Some(text.as_view())
-            None => None
-        let files = ProcFiles {
-            pid: pid_text.as_view(),
-            name: name_text.as_view(),
-            state: state_text.as_view(),
-            cmdline: args,
-        }
-        view.add_proc(files, usage_since(@prev.procs, counters, interval))
-    view.link = link_state()
-    view
 
 pub fn main() -> i32
     var monitor = ConsoleMonitor.new()

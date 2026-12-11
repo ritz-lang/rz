@@ -1,10 +1,10 @@
 # console: a Harland snapshot, filled from `/sys` text and the network
 # records. Pure: harland's main reads the files and calls these.
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.int_ops { checked_add }
+import ritzlib.job { ROOT_JOB_ID }
 import ritzlib.net_addr { Ipv4Addr }
 import ritzlib.option { Option }
-import ritzlib.string { String, string_from, string_new }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
 import ritzlib.strview { StrView }
 
 import driver_abi.link { NetAddr }
@@ -18,7 +18,7 @@ const LEASE_HELD: u8 = 1
 
 # A CPU the console lists. `milli` is how full the last interval was, 0
 # when it was idle or no interval has passed. A CPU that has not started
-# is named, not drawn as a bar.
+# is named, not drawn as a bar (cpu_started).
 pub struct CpuState
     index: i64
     started: bool
@@ -30,6 +30,16 @@ pub const STATE_WIDTH: i64 = 7
 
 # The PID column is never narrower than its heading.
 const PID_MIN_DIGITS: i64 = 3
+
+# The USER column is at least this wide: SYSTEM_USER. A longer name widens
+# the column.
+pub const USER_WIDTH: i64 = 6
+
+# What USER shows for a process in the root job: init and what it started.
+pub const SYSTEM_USER: StrView = "system"
+
+# What USER shows when a process's job cannot be read.
+const UNKNOWN_USER: StrView = "-"
 
 # A measured column is dropped, the last first, rather than leave COMMAND
 # fewer cells than this.
@@ -43,22 +53,27 @@ pub struct ProcFiles
     pid: StrView
     name: StrView
     state: StrView
+    job: StrView
     cmdline: Option<StrView>    # None when there is no such file
 
-# A process the console lists: its pid, its state word, what it used over
-# the last interval and the command it runs. Owns its text.
+# A process the console lists: its pid, who it runs for, its state word,
+# what it used over the last interval and the command it runs. Owns its
+# text.
 pub struct ConsoleProc
     pid: i64
+    user: String
     state: String
     usage: ProcUsage
     command: String
 
 # Where the process table's columns start. PID is right-aligned in the
-# `pid_digits` cells before `state_col`'s space. The first `usage_shown` of
+# `pid_digits` cells before `user_col`'s space; USER and STATE follow, each
+# left-aligned and followed by a space. The first `usage_shown` of
 # USAGE_COLUMNS follow STATE from `usage_col`, each right-aligned and
 # followed by a space; COMMAND comes last.
 pub struct ProcColumns
     pid_digits: i64
+    user_col: i64
     state_col: i64
     usage_col: i64
     usage_shown: i64
@@ -131,8 +146,8 @@ impl ConsoleView
         self.mem_total_bytes = total
         self.mem_used_bytes = if free < total then total - free else 0
 
-    # One CPU. `started` is the text of `/sys/cpu/<index>/started`: `1` once
-    # it has. `milli` is that CPU's busyness for the interval, 0..1000.
+    # One CPU. `started` is the text of `/sys/cpu/<index>/started`
+    # (cpu_started). `milli` is its busyness for the interval, 0..1000.
     pub fn add_cpu(self: @&ConsoleView, index: i64, started: StrView, milli: i64)
         var shown = milli
         if shown < 0
@@ -141,7 +156,7 @@ impl ConsoleView
             shown = MILLI
         self.cpus.push(CpuState {
             index: index,
-            started: started.trim().eq("1"),
+            started: cpu_started(started),
             milli: shown,
         })
 
@@ -153,6 +168,7 @@ impl ConsoleView
                 if n >= 0
                     self.procs.push(ConsoleProc {
                         pid: n,
+                        user: job_user(files.job),
                         state: string_from(files.state.trim()),
                         usage: usage,
                         command: command_text(files.name, files.cmdline),
@@ -181,20 +197,26 @@ impl ConsoleView
 
 # The process table's columns for `procs` in a pane ending before column
 # `stop`: PID as wide as the widest pid (at least PID_MIN_DIGITS) and a
+# space, then USER as wide as the longest user (at least USER_WIDTH) and a
 # space, then STATE as wide as the longest state (at least STATE_WIDTH) and
 # a space, then as many of USAGE_COLUMNS as leave COMMAND_MIN cells, then
 # COMMAND.
 pub fn proc_columns(procs: @Vec<ConsoleProc>, stop: i64) -> ProcColumns
     var digits = PID_MIN_DIGITS
+    var user_w = USER_WIDTH
     var state_w = STATE_WIDTH
     for i in 0..procs.len()
         let d = decimal_digits(procs[i].pid)
         if d > digits
             digits = d
+        let u = procs[i].user.len()
+        if u > user_w
+            user_w = u
         let n = procs[i].state.len()
         if n > state_w
             state_w = n
-    let state_col = digits + 1
+    let user_col = digits + 1
+    let state_col = user_col + user_w + 1
     let usage_col = state_col + state_w + 1
     var shown = USAGE_COLUMN_COUNT
     var command_col = usage_col
@@ -207,27 +229,30 @@ pub fn proc_columns(procs: @Vec<ConsoleProc>, stop: i64) -> ProcColumns
         command_col = usage_col
     ProcColumns {
         pid_digits: digits,
+        user_col: user_col,
         state_col: state_col,
         usage_col: usage_col,
         usage_shown: shown,
         command_col: command_col,
     }
 
-# Busyness from `(prev_busy, prev_idle)` to `(busy, idle)`, in thousandths
-# of that interval. Idle is 0, fully busy is 1000, and half of each is 500.
-# 0 when either counter went backwards. A sum past i64 is halved first, so
-# a large counter cannot stop the monitor.
-pub fn ns_busyness(prev_busy: i64, prev_idle: i64, busy: i64, idle: i64) -> i64
-    if busy < prev_busy or idle < prev_idle
-        return 0
-    let busy_delta = busy - prev_busy
-    let idle_delta = idle - prev_idle
-    match checked_add(busy_delta, idle_delta)
-        Some(total) => thousandths(busy_delta, total)
-        None =>
-            let half_busy = busy_delta / 2
-            let half_idle = idle_delta / 2
-            thousandths(half_busy, half_busy + half_idle)
+# Whether `/sys/cpu/<n>/started`'s text says the CPU runs. Only `0` says it
+# does not: a file that could not be read leaves the CPU drawn as a bar.
+pub fn cpu_started(text: StrView) -> bool
+    not text.trim().eq("0")
+
+# What USER shows for the text of `/sys/proc/<pid>/job`: SYSTEM_USER for
+# the root job, the number of any other job, UNKNOWN_USER for text that is
+# not a job id.
+pub fn job_user(job: StrView) -> String
+    match job.trim().parse_i64()
+        Some(id) =>
+            if id == ROOT_JOB_ID as i64
+                return string_from(SYSTEM_USER)
+            if id < 0
+                return string_from(UNKNOWN_USER)
+            string_from_i64(id)
+        None => string_from(UNKNOWN_USER)
 
 # Digits in `n`'s decimal form; 1 for 0.
 fn decimal_digits(n: i64) -> i64

@@ -1,0 +1,184 @@
+# test/test_sysfs.ritz - reading Harland's /sys from a fake tree.
+import ritzlib.fs { mkdir, path_join, write_file }
+import ritzlib.fs.temp { TempDir }
+import ritzlib.string { String, string_from_i64, string_new }
+import ritzlib.strview { StrView }
+
+import lib.console
+import lib.console_screen
+import lib.grid
+import lib.sysfs
+
+import test.support.frames
+
+const DIR_MODE: i32 = 493
+
+# The serial console's screen.
+const SERIAL: Size = Size { cols: 80, rows: 24 }
+
+# Nanoseconds in one second: one interval of the fake CPUs.
+const SECOND_NS: i64 = 1000000000
+
+# The CPUs the fake tree starts with.
+const FAKE_CPUS: i64 = 4
+
+# Write `text` to `<dir>/<leaf>`.
+[[test_helper]]
+fn put_file(dir: StrView, leaf: StrView, text: StrView)
+    let path = path_join(dir, leaf)
+    match write_file(path.as_view(), text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write the fake file"
+
+# `<root>/<name>`, made as a directory.
+[[test_helper]]
+fn made_dir(root: StrView, name: StrView) -> String
+    let path = path_join(root, name)
+    match mkdir(path.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "make the fake directory"
+    path
+
+# `n` as a /sys value: decimal and a newline.
+fn value(n: i64) -> String
+    var text = string_new()
+    text.push_i64(n)
+    text.push('\n')
+    text
+
+# `<cpu_dir>/<index>`.
+fn cpu_dir_of(cpu_dir: StrView, index: i64) -> String
+    let name = string_from_i64(index)
+    path_join(cpu_dir, name.as_view())
+
+# CPU `index`'s counters under `cpu_dir`.
+[[test_helper]]
+fn put_cpu(cpu_dir: StrView, index: i64, busy_ns: i64, idle_ns: i64)
+    let dir = cpu_dir_of(cpu_dir, index)
+    let busy = value(busy_ns)
+    let idle = value(idle_ns)
+    put_file(dir.as_view(), "busy_ns", busy.as_view())
+    put_file(dir.as_view(), "idle_ns", idle.as_view())
+
+# A process directory under `proc_dir`, in job `job`.
+[[test_helper]]
+fn put_proc(proc_dir: StrView, pid: StrView, name: StrView, job: StrView, cmdline: StrView)
+    let dir = made_dir(proc_dir, pid)
+    put_file(dir.as_view(), "pid", pid)
+    put_file(dir.as_view(), "name", name)
+    put_file(dir.as_view(), "state", "RUNNING\n")
+    put_file(dir.as_view(), "job", job)
+    put_file(dir.as_view(), "cmdline", cmdline)
+
+# The kernel's tree: four started CPUs that have been idle, 64 MiB with
+# 48 MiB free, init in the root job and a shell in job 2.
+[[test_helper]]
+fn fake_sys(root: StrView) -> String
+    let cpu_dir = made_dir(root, "cpu")
+    for i in 0..FAKE_CPUS
+        let name = string_from_i64(i)
+        let dir = made_dir(cpu_dir.as_view(), name.as_view())
+        put_file(dir.as_view(), "started", "1\n")
+        put_cpu(cpu_dir.as_view(), i, 0, 0)
+    let mem = made_dir(root, "mem")
+    put_file(mem.as_view(), "free_bytes", "50331648\n")
+    put_file(mem.as_view(), "total_pages", "16384\n")
+    let proc_dir = made_dir(root, "proc")
+    put_proc(proc_dir.as_view(), "1", "init\n", "1\n", "init\n")
+    put_proc(proc_dir.as_view(), "7", "rzsh\n", "2\n", "rzsh\0-i\n")
+    cpu_dir
+
+# What a 4-CPU Harland shows on the serial console after one second in
+# which the CPUs were 0%, 25%, 75% and 100% busy.
+const GOLDEN_4_CPUS: [24]StrView = [
+    "dash",
+    "mem 16/64 MB[████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░]",
+    "cpu0  [░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░]   0.0%",
+    "cpu1  [████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░]  25.0%",
+    "cpu2  [████████████████████████████████████████████████░░░░░░░░░░░░░░░░]  75.0%",
+    "cpu3  [████████████████████████████████████████████████████████████████] 100.0%",
+    "PID USER   STATE    CPU MEM GB  I/O GB/s  NET GB/s COMMAND",
+    "  1 system RUNNING    -      -         -         - init",
+    "  7 2      RUNNING    -      -         -         - rzsh -i",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "network",
+    "not up",
+    "no network",
+    "q quit",
+]
+
+# One second's interval on four CPUs: each gets its own bar, filled to its
+# busyness and coloured by it, and each process's USER is its job.
+[[test]]
+fn test_four_cpus_one_bar_each() -> i32
+    let tmp: TempDir = match TempDir.new()
+        Ok(d) => d
+        Err(_) => return 1
+    let cpu_dir = fake_sys(tmp.path())
+    let first = Reading.of(tmp.path())
+    assert first.cpus.len() == FAKE_CPUS, "four CPUs"
+    assert first.procs.len() == 2, "two processes"
+    put_cpu(cpu_dir.as_view(), 0, 0, SECOND_NS)
+    put_cpu(cpu_dir.as_view(), 1, SECOND_NS / 4, SECOND_NS * 3 / 4)
+    put_cpu(cpu_dir.as_view(), 2, SECOND_NS * 3 / 4, SECOND_NS / 4)
+    put_cpu(cpu_dir.as_view(), 3, SECOND_NS, 0)
+    let second = Reading.of(tmp.path())
+    let view = take_snapshot(tmp.path(), @first, @second, 1000)
+    assert view.cpus.len() == FAKE_CPUS, "a row per CPU"
+    assert view.cpus[0].milli == 0, "idle"
+    assert view.cpus[1].milli == 250, "a quarter"
+    assert view.cpus[2].milli == 750, "three quarters"
+    assert view.cpus[3].milli == 1000, "full"
+    let frame = render_console(@view, SERIAL)
+    matches_golden(@frame, @GOLDEN_4_CPUS)
+    0
+
+# A CPU whose `started` reads 0 is not drawn as a bar, and the first read of
+# a CPU has no interval yet: its bar is empty.
+[[test]]
+fn test_unstarted_and_new_cpus() -> i32
+    let tmp: TempDir = match TempDir.new()
+        Ok(d) => d
+        Err(_) => return 1
+    let cpu_dir = fake_sys(tmp.path())
+    let first = Reading.of(tmp.path())
+    let late = cpu_dir_of(cpu_dir.as_view(), 3)
+    put_file(late.as_view(), "started", "0\n")
+    let fifth = made_dir(cpu_dir.as_view(), "4")
+    put_file(fifth.as_view(), "started", "1\n")
+    put_cpu(cpu_dir.as_view(), 4, SECOND_NS, 0)
+    let second = Reading.of(tmp.path())
+    let view = take_snapshot(tmp.path(), @first, @second, 1000)
+    assert view.cpus.len() == 5, "the new CPU is listed"
+    assert not view.cpus[3].started, "cpu3 has not started"
+    assert view.cpus[4].started, "cpu4 has"
+    assert view.cpus[4].milli == 0, "no interval for a CPU the last read lacked"
+    let frame = render_console(@view, SERIAL)
+    assert seen(@frame, "cpu3 stopped"), "the stopped tag"
+    0
+
+# No tree: no CPUs, no processes, no memory, and no failure.
+[[test]]
+fn test_missing_tree_is_empty() -> i32
+    let tmp: TempDir = match TempDir.new()
+        Ok(d) => d
+        Err(_) => return 1
+    let gone = path_join(tmp.path(), "sys")
+    let reading = Reading.of(gone.as_view())
+    assert reading.cpus.len() == 0, "no CPUs"
+    assert reading.procs.len() == 0, "no processes"
+    let view = take_snapshot(gone.as_view(), @reading, @reading, 1000)
+    assert view.mem_total_bytes == 0, "no memory"
+    0

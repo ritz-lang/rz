@@ -1,0 +1,179 @@
+# sysfs: the CPU, memory and process files Harland's kernel serves under
+# /sys, read into samples and a ConsoleView. Every reader takes the tree's
+# root (SYSFS_ROOT, or a test's fake tree). A file that cannot be read is
+# empty, so a reader never fails.
+import ritzlib.fs { DirIter, dir_open, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.sort { sort }
+import ritzlib.string { String, string_from_i64, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { DT_DIR }
+
+import lib.console
+import lib.counters
+import lib.proc_usage
+import lib.sysnet
+
+# Where the kernel serves its tree on Harland.
+pub const SYSFS_ROOT: StrView = "/sys"
+
+# One CPU's counters from a single read of `<root>/cpu/<n>`.
+pub struct CpuSample
+    index: i64
+    started: String
+    times: CpuTimes
+
+# One read of the CPU and process counters: what an interval's rates are
+# measured between.
+pub struct Reading
+    cpus: Vec<CpuSample>
+    procs: Vec<ProcCounters>
+
+impl Reading
+    # The tree under `root` now; its `net` directory is netd's.
+    pub fn of(root: StrView) -> Reading
+        Reading { cpus: read_cpu_samples(root), procs: read_proc_counters(root) }
+
+# `<root>/<dir>`'s CPUs or processes: the numeric directory names, ascending.
+fn dir_ids(root: StrView, dir: StrView) -> Vec<i64>
+    var ids: Vec<i64> = vec_new<i64>()
+    let path = path_join(root, dir)
+    var it: DirIter = match dir_open(path.as_view())
+        Ok(opened) => opened
+        Err(_) => return ids
+    loop
+        let entry = match it.next_entry()
+            Some(found) => found
+            None => break
+        if entry.kind != DT_DIR
+            continue
+        match entry.name.parse_i64()
+            Some(n) =>
+                if n >= 0
+                    ids.push(n)
+            None => pass
+    it.close()
+    sort(@&ids)
+    ids
+
+# `<root>/<dir>/<id>/<leaf>`'s text, or None when it cannot be read.
+fn node_file(root: StrView, dir: StrView, id: i64, leaf: StrView) -> Option<String>
+    let num = string_from_i64(id)
+    let base = path_join(root, dir)
+    let child = path_join(base.as_view(), num.as_view())
+    let path = path_join(child.as_view(), leaf)
+    match read_file(path.as_view())
+        Ok(text) => Some(text)
+        Err(_) => None
+
+# `<root>/<dir>/<id>/<leaf>`'s text, or empty when it cannot be read.
+fn node_text(root: StrView, dir: StrView, id: i64, leaf: StrView) -> String
+    match node_file(root, dir, id, leaf)
+        Some(text) => text
+        None => string_new()
+
+# `<root>/<path>`'s text, or empty when it cannot be read.
+fn root_text(root: StrView, path: StrView) -> String
+    let full = path_join(root, path)
+    match read_file(full.as_view())
+        Ok(text) => text
+        Err(_) => string_new()
+
+# `<root>/cpu` as one read found it, by index.
+fn read_cpu_samples(root: StrView) -> Vec<CpuSample>
+    var out: Vec<CpuSample> = vec_new<CpuSample>()
+    let ids = dir_ids(root, "cpu")
+    for i in 0..ids.len()
+        let id = ids[i]
+        let busy = node_text(root, "cpu", id, "busy_ns")
+        let idle = node_text(root, "cpu", id, "idle_ns")
+        out.push(CpuSample {
+            index: id,
+            started: node_text(root, "cpu", id, "started"),
+            times: CpuTimes.busy_idle(file_number(busy.as_view()), file_number(idle.as_view())),
+        })
+    out
+
+# How many CPUs have started: what a process's CPU share is out of.
+fn started_cpus(cpus: @Vec<CpuSample>) -> i64
+    var n: i64 = 0
+    for i in 0..cpus.len()
+        if cpu_started(cpus[i].started.as_view())
+            n += 1
+    n
+
+# The busyness of each CPU in `now` since the matching row of `prev`. A CPU
+# `prev` lacks has no interval yet, so its bar is empty.
+fn load_cpus(view: @&ConsoleView, prev: @Vec<CpuSample>, now: @Vec<CpuSample>)
+    for i in 0..now.len()
+        let cur = @now[i]
+        var milli: i64 = 0
+        for k in 0..prev.len()
+            if prev[k].index == cur.index
+                milli = cur.times.busy_milli_since(@prev[k].times)
+        view.add_cpu(cur.index, cur.started.as_view(), milli)
+
+# `<root>/proc/<pid>/<leaf>` as a counter, or None when it cannot be read.
+fn node_counter(root: StrView, pid: i64, leaf: StrView) -> Option<i64>
+    match node_file(root, "proc", pid, leaf)
+        Some(text) => counter_value(text.as_view())
+        None => None
+
+# Each process's counters now: `<root>/proc` for CPU, memory and file bytes,
+# netd's `<root>/net/procs` for network bytes (unknown without netd).
+fn read_proc_counters(root: StrView) -> Vec<ProcCounters>
+    var out: Vec<ProcCounters> = vec_new<ProcCounters>()
+    let net_root = path_join(root, "net")
+    let net = read_net_procs(net_root.as_view())
+    let pids = dir_ids(root, "proc")
+    for i in 0..pids.len()
+        let pid = pids[i]
+        var counters = ProcCounters {
+            pid: pid,
+            cpu_ns: node_counter(root, pid, "cpu_ns"),
+            mem_bytes: node_counter(root, pid, "mem_bytes"),
+            io_read: node_counter(root, pid, "io_read_bytes"),
+            io_write: node_counter(root, pid, "io_write_bytes"),
+            net_rx: None,
+            net_tx: None,
+        }
+        match @net
+            Some(rows) =>
+                let moved = net_bytes_of(@rows, pid)
+                counters.net_rx = Some(moved.rx)
+                counters.net_tx = Some(moved.tx)
+            None => pass
+        out.push(counters)
+    out
+
+# The screen's snapshot of the tree under `root`: memory now, and each CPU's
+# and process's use from `prev` to `now`, `ms` apart. The link and the
+# network block are the caller's to fill.
+pub fn take_snapshot(root: StrView, prev: @Reading, now: @Reading, ms: i64) -> ConsoleView
+    var view = ConsoleView.new()
+    let free = root_text(root, "mem/free_bytes")
+    let pages = root_text(root, "mem/total_pages")
+    view.set_memory(free.as_view(), pages.as_view())
+    load_cpus(@&view, @prev.cpus, @now.cpus)
+    let interval = Interval { ms: ms, cpus: started_cpus(@now.cpus) }
+    for i in 0..now.procs.len()
+        let counters = @now.procs[i]
+        let pid = counters.pid
+        let pid_text = node_text(root, "proc", pid, "pid")
+        let name_text = node_text(root, "proc", pid, "name")
+        let state_text = node_text(root, "proc", pid, "state")
+        let job_text = node_text(root, "proc", pid, "job")
+        let cmdline = node_file(root, "proc", pid, "cmdline")
+        let args: Option<StrView> = match @cmdline
+            Some(text) => Some(text.as_view())
+            None => None
+        let files = ProcFiles {
+            pid: pid_text.as_view(),
+            name: name_text.as_view(),
+            state: state_text.as_view(),
+            job: job_text.as_view(),
+            cmdline: args,
+        }
+        view.add_proc(files, usage_since(@prev.procs, counters, interval))
+    view
