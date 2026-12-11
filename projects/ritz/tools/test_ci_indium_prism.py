@@ -17,8 +17,8 @@ What the ticket asks for, and what these pin:
     proved, not QEMU's bare PS/2 keyboard.
   * the image is the one Indium image `make shell` boots too
     (docs/DISTRIBUTION.md section 7): prism's boot volume links it and says
-    `home-mount -- mode=prism` in harland/cmdline (AGAST #6083's persistent
-    /home), and indium's /bin/init, reading that at /sys/boot/cmdline, takes
+    `home-mount quiet -- mode=prism` in harland/cmdline (AGAST #6083's persistent
+    /home; `quiet` keeps the loader's splash, which only this volume carries), and indium's /bin/init, reading that at /sys/boot/cmdline, takes
     its Prism mode
     (projects/indium/user/init_modes.ritz): it starts the Prism session
     (/bin/prism_session) and does not itself start a shell. prism_demo and
@@ -272,7 +272,8 @@ def test_prism_boots_the_one_image_in_prism_mode():
     r = _make("build/boot/prism", force=True)
     assert r.returncode == 0, r.stderr
     assert "ln -sfr build/indium-initramfs.tar build/boot/prism/harland/initramfs.tar" in r.stdout, r.stdout
-    assert "'home-mount -- mode=prism' > build/boot/prism/harland/cmdline" in r.stdout, r.stdout
+    assert "'home-mount quiet -- mode=prism' > build/boot/prism/harland/cmdline" in r.stdout, r.stdout
+    assert "ln -sfr build/art/boot-splash/splash-*.xrgb build/boot/prism/harland/" in r.stdout, r.stdout
     assert "--init" not in r.stdout, r.stdout
     assert "prism-initramfs.tar" not in r.stdout, r.stdout
 
@@ -325,7 +326,7 @@ def test_make_prism_boots_the_v1_desktop_until_the_split_session_has_a_wm():
     assert "run_split_session()" not in source, source
     assert "stay_alive" in source, source
     makefile = MAKEFILE.read_text()
-    assert "CMDLINE_prism ?= home-mount -- mode=prism\n" in makefile, "make prism boots mode=prism"
+    assert "CMDLINE_prism ?= home-mount quiet -- mode=prism\n" in makefile, "make prism boots mode=prism"
     boot_mode = (INDIUM / "user" / "boot_mode.ritz").read_text()
     assert 'name.eq("prism") or name.eq("prism-session")' in boot_mode, boot_mode
     assert 'name.eq("prism-v2")' in boot_mode, boot_mode
@@ -716,7 +717,7 @@ def test_print_prism_cmdline_is_the_line_make_prism_boots():
     from this target, override included."""
     r = _make("print-prism-cmdline", dry_run=False)
     assert r.returncode == 0, r.stderr
-    assert r.stdout == "home-mount -- mode=prism\n", r.stdout
+    assert r.stdout == "home-mount quiet -- mode=prism\n", r.stdout
     r = _make("print-prism-cmdline", dry_run=False, extra=("CMDLINE_prism=-- mode=prism-v2",))
     assert r.stdout == "-- mode=prism-v2\n", r.stdout
 

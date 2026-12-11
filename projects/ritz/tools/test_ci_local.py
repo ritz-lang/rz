@@ -1096,6 +1096,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_fbcon_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_splash_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/indium/tools/test_prism_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/indium/tools/test_prism_ping_boot.sh",
@@ -1860,7 +1862,7 @@ def test_boot_steps_without_a_diff_base_all_run(boots, capsys):
 
 def test_is_boot_step_matches_the_workflows_boot_steps():
     """Every `Boot ...` step is a boot step, "Bootstrap ..." is not, and there
-    are 35 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
+    are 36 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
     #5115's Prism boot, the self-host image boot #5233, the dig boot #5123,
     the resolvd boot #5130, the two-profile resolve boot #5131, the DNS
     acceptance boot on fakelan #5133, the guest's ritz1 build #5688 and its
@@ -1869,9 +1871,9 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     /bin/grab against its HTTP(S) fixture #5167, and the virtio tablet and
     mouse through the input syscalls #5890, the SVM guest #6255,
     /bin/tempest-dump from rzsh #5977, less the second self-hosted image's
-    Tier-1 boot #6107)."""
+    Tier-1 boot #6107, plus the loader's splash under quiet #5957)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 35, names
+    assert len(names) == 36, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
