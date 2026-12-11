@@ -572,7 +572,9 @@ The headless half of I3 is in `lib/ui/`: `Node<M>` and its builders and
 modifiers (`node.ritz`), `App<M>` and `Effect` (`app.ritz`), the frame runtime
 `Ui<M, G>` with pointer capture, hit testing, focus by identity, Tab order, key
 bubbling, the accessibility tree, paint and damage (`ui.ritz`), and `TestUi`
-(`testui.ritz`). Two differences from §4 remain until the language catches up:
+(`testui.ritz`). Of §8's `image`, `image_part` is built: a rect of an image's
+pixels scaled into a rect of the node's box and cut to it (`PaintOp.ImagePart`),
+which the image viewer's canvas is; the natural-size `image` is not. Two differences from §4 remain until the language catches up:
 
 - A builder names its message type, `column<Msg>()`, `text<Msg>(..)`: a generic
   call's type parameter is not yet inferred from the expected type.
