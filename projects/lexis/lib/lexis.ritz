@@ -40,6 +40,7 @@ pub import lib.css.tokenizer
 pub import lib.css.parser
 pub import lib.css.selector
 pub import lib.css.rule
+pub import lib.css.shorthand
 pub import lib.css.value
 
 # Style engine
@@ -70,14 +71,17 @@ import lib.html.tree_builder { TreeBuilder, tree_builder_new, tree_builder_new_f
 import lib.event { EventSink }
 
 import lib.css.tokenizer { CssTokenizer, css_tokenizer_new }
-import lib.css.parser { CssParser, css_parser_new, css_parse_stylesheet }
-import lib.css.rule { Stylesheet, DeclarationBlock, RULE_STYLE }
+import lib.css.parser { CssParser, css_parser_new, css_parse_stylesheet, parse_declaration_block }
+import lib.css.rule { Stylesheet, DeclarationBlock, RULE_STYLE, declaration_block_new }
 import lib.css.selector { Specificity }
 
 import lib.style.bloom { BloomFilter, bloom_filter_new }
 import lib.style.selector_map { SelectorMap, selector_map_new, selector_map_add_rule, selector_map_get_candidates }
 import lib.style.matching { ElementInfo, selector_matches }
-import lib.style.cascade { ORIGIN_USER_AGENT, ORIGIN_USER, ORIGIN_AUTHOR, MatchedRule, matched_rule_new, matched_rule_list_new, matched_rule_list_add, matched_rule_list_sort, cascade_apply, apply_inheritance, get_initial_value }
+import lib.style.cascade { ORIGIN_USER_AGENT, ORIGIN_USER, ORIGIN_AUTHOR, ORIGIN_INLINE }
+import lib.style.cascade { MatchedRule, matched_rule_new, matched_rule_list_new }
+import lib.style.cascade { matched_rule_list_add, matched_rule_list_sort, cascade_apply }
+import lib.style.cascade { apply_inheritance, get_initial_value }
 
 # =============================================================================
 # HTML Parser (Streaming)
@@ -132,6 +136,12 @@ pub fn css_parse(input: StrView) -> Stylesheet
     var parser = css_parser_new(input)
     css_parse_stylesheet(parser)
 
+# The declarations of a style attribute's text, `color: red; margin: 0`, each
+# shorthand as its longhands.
+pub fn css_parse_declarations(input: StrView) -> DeclarationBlock
+    var parser = css_parser_new(input)
+    parse_declaration_block(parser)
+
 # =============================================================================
 # Style Engine
 # =============================================================================
@@ -149,30 +159,43 @@ pub struct StyleEngine
     ua_map: SelectorMap      # User-agent rules
     user_map: SelectorMap    # User rules
     author_map: SelectorMap  # Author rules
+    rules_added: u32         # the source order of the next rule added
 
 pub fn style_engine_new() -> StyleEngine
     StyleEngine {
         ua_map: selector_map_new(),
         user_map: selector_map_new(),
-        author_map: selector_map_new()
+        author_map: selector_map_new(),
+        rules_added: 0
     }
 
+# Adds `sheet`'s style rules after every rule added before, so of two rules
+# of one origin and specificity the later sheet's wins.
 pub fn style_engine_add_stylesheet(engine:& StyleEngine, sheet: @Stylesheet, origin: i32)
-    # Add all rules from stylesheet to appropriate map
     for i in 0..sheet.rules.len()
         # Only style rules go in a selector map; the other kinds carry no selectors
         if (@sheet.rules[i]).kind == RULE_STYLE
             let rule = @sheet.rules[i].style_rule
-            # Add to appropriate selector map based on origin
+            let order = engine.rules_added
+            engine.rules_added = engine.rules_added + 1
             if origin == ORIGIN_USER_AGENT
-                selector_map_add_rule(engine.ua_map, sheet, rule)
+                selector_map_add_rule(engine.ua_map, sheet, rule, order)
             else if origin == ORIGIN_USER
-                selector_map_add_rule(engine.user_map, sheet, rule)
+                selector_map_add_rule(engine.user_map, sheet, rule, order)
             else
-                selector_map_add_rule(engine.author_map, sheet, rule)
+                selector_map_add_rule(engine.author_map, sheet, rule, order)
 
 pub fn style_engine_compute(engine: @StyleEngine, elem: ElementInfo, parent: DeclarationBlock) -> DeclarationBlock
-    # 1. Collect matching rules from all origins
+    let no_inline = declaration_block_new()
+    var computed = style_engine_cascade(engine, elem, @no_inline)
+    apply_inheritance(computed, parent)
+    computed
+
+# The winning declaration of each property for `elem`, before inheritance:
+# its matching rules of every origin and `inline`, its style attribute's
+# declarations, which `inline` must outlive the call.
+pub fn style_engine_cascade(engine: @StyleEngine, elem: ElementInfo,
+        inline: @DeclarationBlock) -> DeclarationBlock
     var matched = matched_rule_list_new()
 
     # Get candidates from each map
@@ -204,13 +227,16 @@ pub fn style_engine_compute(engine: @StyleEngine, elem: ElementInfo, parent: Dec
             matched_rule_list_add(matched, matched_rule_new(entry, ORIGIN_AUTHOR))
         i = i + 1
 
-    # 2. Apply cascade to get computed values
-    var computed = cascade_apply(matched)
+    if inline.count > 0
+        matched_rule_list_add(matched, MatchedRule {
+            declarations: inline as *DeclarationBlock,
+            specificity: Specificity { id_count: 0, class_count: 0, type_count: 0 },
+            origin: ORIGIN_INLINE,
+            source_order: 0,
+            important: 0
+        })
 
-    # 3. Apply inheritance from parent
-    apply_inheritance(computed, parent)
-
-    computed
+    cascade_apply(matched)
 
 # =============================================================================
 # Convenience Functions

@@ -49,6 +49,7 @@ This README does not copy it.
 ```
 tempest-dump https://example.com/              # fetch and dump a page
 tempest-dump page.html                         # dump a local file
+tempest-dump --dump-styles page.html           # each element's computed style
 ```
 
 Indium ships it as `/bin/tempest-dump` (the `tempest-dump.harland` bin): the
@@ -143,6 +144,16 @@ followed, gzip and deflate undone by [squeeze](../squeeze)) and parses with
 Content-Type or a `<meta>`, is refused by name. `./rz test tempest` checks it
 against fixture pages and a local HTTP server; `tempest-dump
 https://example.com/` prints that page.
+
+`tempest-dump --dump-styles URL|FILE` prints every element, indented by
+depth, with its computed style (`lib/styles`): display, colour, font,
+width and height, margin, padding, border and flex, each line that is not
+at its initial value. The page's `<style>` elements and `<link
+rel=stylesheet>` sheets (fetched against the page's address, or read beside
+the file) cascade with lexis over its user-agent sheet, with each element's
+`style` attribute. `test/fixtures/styles/` holds the expected tables.
+Attribute selectors don't match yet: lexis's `ElementInfo` asks for
+attributes through a function with no element to read them from.
 
 The `tempest` and `tempest-tab` binaries are scaffolding: the browser and tab
 processes, the multi-process architecture and basic navigation exist in

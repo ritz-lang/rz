@@ -1,0 +1,343 @@
+# test/test_cascade_declarations.ritz - what the cascade does with each
+# declaration: `!important` per declaration, shorthands expanded into their
+# longhands, and a style attribute's declarations parsed on their own.
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import lib.lexis { StyleEngine, style_engine_new, style_engine_add_stylesheet, style_engine_compute }
+import lib.lexis { style_engine_cascade, css_parse, css_parse_declarations }
+import lib.css.rule { DeclarationBlock, declaration_block_new, declaration_block_get }
+import lib.css.value { CssValue, CSS_VALUE_LENGTH, CSS_VALUE_NUMBER, CSS_VALUE_COLOR, UNIT_PX }
+import lib.css.value { UNIT_PERCENT, css_value_is_keyword, css_value_keyword, css_value_length }
+import lib.css.value { css_named_color }
+import lib.css.shorthand { ValueComponents, expand_declaration }
+import lib.css.parser { css_parser_new, parse_declaration_block }
+import lib.style.cascade { ORIGIN_USER_AGENT, ORIGIN_AUTHOR }
+import lib.style.matching { ElementInfo }
+import lib.style.bloom { bloom_filter_new }
+
+fn no_attribute(name: StrView) -> StrView
+    StrView { ptr: null, len: 0 }
+
+fn element(tag: StrView, id: StrView, classes: StrView) -> ElementInfo
+    ElementInfo {
+        tag: tag,
+        id: id,
+        classes: classes,
+        get_attribute: no_attribute,
+        parent: null,
+        prev_sibling: null,
+        ancestor_filter: bloom_filter_new()
+    }
+
+# The value `block` gives `property`; fails the calling test when unset.
+[[test_helper]]
+fn value_of(block: @DeclarationBlock, property: StrView) -> CssValue
+    let idx = declaration_block_get(block, property)
+    assert idx >= 0, "the property is set"
+    block.declarations[idx].value
+
+[[test_helper]]
+fn is_px(block: @DeclarationBlock, property: StrView, px: f64) -> bool
+    let v = value_of(block, property)
+    if v.kind != CSS_VALUE_LENGTH or v.unit != UNIT_PX or v.number != px
+        eprint("    {property}: kind {v.kind} unit {v.unit}\n")
+        return false
+    true
+
+[[test_helper]]
+fn is_number(block: @DeclarationBlock, property: StrView, n: f64) -> bool
+    let v = value_of(block, property)
+    v.kind == CSS_VALUE_NUMBER and v.number == n
+
+[[test_helper]]
+fn is_keyword(block: @DeclarationBlock, property: StrView, kw: StrView) -> bool
+    css_value_is_keyword(value_of(block, property), kw) == 1
+
+# Every declaration of `css` cascaded onto a <p id=main class=a>.
+[[test_helper]]
+fn cascaded(ua_css: StrView, author_css: StrView) -> DeclarationBlock
+    var engine = style_engine_new()
+    var ua = css_parse(ua_css)
+    var author = css_parse(author_css)
+    style_engine_add_stylesheet(engine, @ua, ORIGIN_USER_AGENT)
+    style_engine_add_stylesheet(engine, @author, ORIGIN_AUTHOR)
+    let parent = declaration_block_new()
+    style_engine_compute(@engine, element("p", "main", "a"), parent)
+
+# =============================================================================
+# !important
+# =============================================================================
+
+[[test]]
+fn test_important_beats_a_more_specific_normal_declaration() -> i32
+    let s = cascaded("", "#main \{ border-left-width: 9px \} p.a \{ border-left-width: 5px !important \}")
+    assert is_px(@s, "border-left-width", 5.0)
+    0
+
+[[test]]
+fn test_important_applies_per_declaration_not_per_rule() -> i32
+    let s = cascaded("", "p.a \{ color: red !important; width: 1px \} #main \{ color: blue; width: 2px \}")
+    assert is_keyword(@s, "color", "red"), "the !important declaration wins"
+    assert is_px(@s, "width", 2.0), "its normal neighbour still loses to #main"
+    0
+
+[[test]]
+fn test_important_wins_over_a_later_normal_declaration_in_one_block() -> i32
+    let s = cascaded("", "p \{ color: red !important; color: blue \}")
+    assert is_keyword(@s, "color", "red")
+    0
+
+[[test]]
+fn test_user_agent_important_beats_author_important() -> i32
+    let s = cascaded("p \{ display: block !important \}", "#main \{ display: inline !important \}")
+    assert is_keyword(@s, "display", "block")
+    0
+
+[[test]]
+fn test_author_important_beats_user_agent_normal() -> i32
+    let s = cascaded("#main \{ display: block \}", "p \{ display: inline !important \}")
+    assert is_keyword(@s, "display", "inline")
+    0
+
+# =============================================================================
+# Shorthands
+# =============================================================================
+
+[[test]]
+fn test_margin_with_one_value_sets_four_sides() -> i32
+    let b = css_parse_declarations("margin: 3px")
+    assert is_px(@b, "margin-top", 3.0)
+    assert is_px(@b, "margin-right", 3.0)
+    assert is_px(@b, "margin-bottom", 3.0)
+    assert is_px(@b, "margin-left", 3.0)
+    assert declaration_block_get(@b, "margin") < 0, "the shorthand itself is not kept"
+    0
+
+[[test]]
+fn test_margin_with_two_values_is_vertical_then_horizontal() -> i32
+    let b = css_parse_declarations("margin: 1px 2px")
+    assert is_px(@b, "margin-top", 1.0)
+    assert is_px(@b, "margin-right", 2.0)
+    assert is_px(@b, "margin-bottom", 1.0)
+    assert is_px(@b, "margin-left", 2.0)
+    0
+
+[[test]]
+fn test_padding_with_three_values_mirrors_right_to_left() -> i32
+    let b = css_parse_declarations("padding: 1px 2px 3px")
+    assert is_px(@b, "padding-top", 1.0)
+    assert is_px(@b, "padding-right", 2.0)
+    assert is_px(@b, "padding-bottom", 3.0)
+    assert is_px(@b, "padding-left", 2.0)
+    0
+
+[[test]]
+fn test_margin_with_four_values_goes_clockwise_and_keeps_auto() -> i32
+    let b = css_parse_declarations("margin: 1px auto 3px 4px")
+    assert is_px(@b, "margin-top", 1.0)
+    assert is_keyword(@b, "margin-right", "auto")
+    assert is_px(@b, "margin-bottom", 3.0)
+    assert is_px(@b, "margin-left", 4.0)
+    0
+
+[[test]]
+fn test_border_sets_width_style_and_colour_of_every_side_in_any_order() -> i32
+    let b = css_parse_declarations("border: solid red 2px")
+    assert is_px(@b, "border-top-width", 2.0)
+    assert is_keyword(@b, "border-right-style", "solid")
+    assert is_keyword(@b, "border-bottom-color", "red")
+    assert is_px(@b, "border-left-width", 2.0)
+    0
+
+[[test]]
+fn test_border_resets_the_parts_it_omits() -> i32
+    let b = css_parse_declarations("border-top: 4px")
+    assert is_px(@b, "border-top-width", 4.0)
+    assert is_keyword(@b, "border-top-style", "none")
+    assert is_keyword(@b, "border-top-color", "currentcolor")
+    assert declaration_block_get(@b, "border-left-width") < 0, "one side only"
+    0
+
+[[test]]
+fn test_border_colour_takes_a_hex_colour_per_side() -> i32
+    let b = css_parse_declarations("border-color: #f00 #00ff00")
+    let top = value_of(@b, "border-top-color")
+    assert top.kind == CSS_VALUE_COLOR and top.color_r == 255 and top.color_g == 0
+    let right = value_of(@b, "border-right-color")
+    assert right.kind == CSS_VALUE_COLOR and right.color_g == 255 and right.color_r == 0
+    let bottom = value_of(@b, "border-bottom-color")
+    assert bottom.color_r == 255
+    0
+
+[[test]]
+fn test_border_width_and_style_expand_per_side() -> i32
+    let b = css_parse_declarations("border-width: 1px 2px 3px 4px; border-style: dashed")
+    assert is_px(@b, "border-left-width", 4.0)
+    assert is_keyword(@b, "border-left-style", "dashed")
+    0
+
+[[test]]
+fn test_flex_with_one_number_grows_shrinks_and_has_a_zero_basis() -> i32
+    let b = css_parse_declarations("flex: 2")
+    assert is_number(@b, "flex-grow", 2.0)
+    assert is_number(@b, "flex-shrink", 1.0)
+    let basis = value_of(@b, "flex-basis")
+    assert basis.kind == CSS_VALUE_LENGTH and basis.unit == UNIT_PERCENT and basis.number == 0.0
+    0
+
+[[test]]
+fn test_flex_keywords_none_and_auto() -> i32
+    let none = css_parse_declarations("flex: none")
+    assert is_number(@none, "flex-grow", 0.0)
+    assert is_number(@none, "flex-shrink", 0.0)
+    assert is_keyword(@none, "flex-basis", "auto")
+    let auto = css_parse_declarations("flex: auto")
+    assert is_number(@auto, "flex-grow", 1.0)
+    assert is_number(@auto, "flex-shrink", 1.0)
+    assert is_keyword(@auto, "flex-basis", "auto")
+    0
+
+[[test]]
+fn test_flex_with_grow_shrink_and_basis() -> i32
+    let b = css_parse_declarations("flex: 3 0 10px")
+    assert is_number(@b, "flex-grow", 3.0)
+    assert is_number(@b, "flex-shrink", 0.0)
+    assert is_px(@b, "flex-basis", 10.0)
+    0
+
+[[test]]
+fn test_a_shorthand_marked_important_makes_its_longhands_important() -> i32
+    let s = cascaded("", "p \{ margin: 1px !important \} #main \{ margin-left: 7px \}")
+    assert is_px(@s, "margin-left", 1.0)
+    assert is_px(@s, "margin-top", 1.0)
+    0
+
+[[test]]
+fn test_a_later_longhand_overrides_part_of_a_shorthand() -> i32
+    let s = cascaded("", "p \{ padding: 5px; padding-left: 1px \}")
+    assert is_px(@s, "padding-top", 5.0)
+    assert is_px(@s, "padding-left", 1.0)
+    0
+
+# =============================================================================
+# A style attribute's declarations
+# =============================================================================
+
+[[test]]
+fn test_declarations_parse_without_braces() -> i32
+    let b = css_parse_declarations("color: red; width: 50%")
+    assert is_keyword(@b, "color", "red")
+    let w = value_of(@b, "width")
+    assert w.kind == CSS_VALUE_LENGTH and w.unit == UNIT_PERCENT and w.number == 50.0
+    0
+
+[[test]]
+fn test_declarations_keep_a_font_family_list_first_name() -> i32
+    let b = css_parse_declarations("font-family: Georgia, serif; font-size: 12px")
+    assert is_keyword(@b, "font-family", "Georgia")
+    assert is_px(@b, "font-size", 12.0)
+    0
+
+# =============================================================================
+# The style attribute in the cascade
+# =============================================================================
+
+# `inline` and `author_css` cascaded onto a <p id=main class=a>.
+[[test_helper]]
+fn cascaded_inline(author_css: StrView, inline: StrView) -> DeclarationBlock
+    var engine = style_engine_new()
+    var author = css_parse(author_css)
+    style_engine_add_stylesheet(engine, @author, ORIGIN_AUTHOR)
+    let declarations = css_parse_declarations(inline)
+    style_engine_cascade(@engine, element("p", "main", "a"), @declarations)
+
+[[test]]
+fn test_style_attribute_beats_an_id_rule() -> i32
+    let s = cascaded_inline("#main \{ color: blue; width: 3px \}", "color: green")
+    assert is_keyword(@s, "color", "green")
+    assert is_px(@s, "width", 3.0), "what the attribute leaves out still cascades"
+    0
+
+[[test]]
+fn test_author_important_beats_a_normal_style_attribute() -> i32
+    let s = cascaded_inline("p \{ color: blue !important \}", "color: green")
+    assert is_keyword(@s, "color", "blue")
+    0
+
+[[test]]
+fn test_important_style_attribute_beats_author_important() -> i32
+    let s = cascaded_inline("#main \{ color: blue !important \}", "color: green !important")
+    assert is_keyword(@s, "color", "green")
+    0
+
+# =============================================================================
+# Several author stylesheets
+# =============================================================================
+
+[[test]]
+fn test_a_later_stylesheet_wins_a_tie_with_an_earlier_one() -> i32
+    var engine = style_engine_new()
+    var first = css_parse("p \{ height: 1px \} p \{ width: 1px \}")
+    var second = css_parse("p \{ width: 2px \}")
+    style_engine_add_stylesheet(engine, @first, ORIGIN_AUTHOR)
+    style_engine_add_stylesheet(engine, @second, ORIGIN_AUTHOR)
+    let none = declaration_block_new()
+    let s = style_engine_cascade(@engine, element("p", "", ""), @none)
+    assert is_px(@s, "width", 2.0)
+    0
+
+# =============================================================================
+# The pieces on their own
+# =============================================================================
+
+[[test]]
+fn test_named_colours_are_matched_without_regard_to_case() -> i32
+    match css_named_color("Navy")
+        Some(navy) =>
+            assert navy.kind == CSS_VALUE_COLOR
+            assert navy.color_b == 128 and navy.color_r == 0
+        None =>
+            assert false, "navy is a colour"
+    match css_named_color("transparent")
+        Some(clear) =>
+            assert clear.color_a == 0
+        None =>
+            assert false, "transparent is a colour"
+    assert css_named_color("currentcolor").is_none(), "currentcolor names no colour"
+    assert css_named_color("solid").is_none()
+    0
+
+[[test]]
+fn test_expand_declaration_drops_a_shorthand_that_does_not_parse() -> i32
+    var block = declaration_block_new()
+    var values = ValueComponents.new()
+    values.push(css_value_keyword("solid"))
+    values.push(css_value_keyword("dashed"))
+    expand_declaration(@&block, "border", @values)
+    assert block.count == 0, "two styles is no border"
+    var five = ValueComponents.new()
+    for _ in 0..5
+        five.push(css_value_length(1.0, UNIT_PX))
+    expand_declaration(@&block, "margin", @five)
+    assert block.count == 0, "a margin has at most four components"
+    0
+
+[[test]]
+fn test_expand_declaration_keeps_a_longhand_s_first_component() -> i32
+    var block = declaration_block_new()
+    var values = ValueComponents.new()
+    values.push(css_value_keyword("block"))
+    expand_declaration(@&block, "display", @values)
+    assert is_keyword(@block, "display", "block")
+    assert block.count == 1
+    0
+
+[[test]]
+fn test_parse_declaration_block_stops_at_the_closing_brace() -> i32
+    var parser = css_parser_new("color: red; margin-top: 1px } width: 2px")
+    let block = parse_declaration_block(parser)
+    assert block.count == 2
+    assert is_px(@block, "margin-top", 1.0)
+    assert declaration_block_get(@block, "width") < 0, "past the brace"
+    0
