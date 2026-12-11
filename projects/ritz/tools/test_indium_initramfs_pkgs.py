@@ -69,7 +69,7 @@ BOOT_CONSUMERS = tuple(
     for name in (
         "test_tier1_boot.sh", "test_shell_boot.sh", "test_dig_boot.sh",
         "test_grab_boot.sh",
-        "test_resolvd_boot.sh", "test_resolve_boot.sh",
+        "test_resolvd_boot.sh", "test_resolve_boot.sh", "test_svcd_boot.sh",
         "test_fbcon_boot.sh", "test_splash_boot.sh", "test_ps2_boot.sh", "test_usb_boot.sh",
         "test_hda_boot.sh", "test_msix_boot.sh",
         "test_virtio_keyboard_boot.sh", "test_virtio_pointer_boot.sh",

@@ -10,12 +10,15 @@
 # absent.
 
 import ritzlib.cap {
-    CapHandle, ChannelPair, channel_create, CAP_RIGHT_SEND, CAP_RIGHT_RECV,
+    CapHandle, ChannelPair, channel_create, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_SEND,
+    CAP_RIGHT_RECV,
 }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, Pipe, pipe }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.job { Job }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec, span_of_bytes }
@@ -23,6 +26,7 @@ import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import boot_abi.cmdline { CmdlineWords }
 import boot_mode { RunCommand }
+import svc_restart { Restarts, Verdict, restarts_new }
 
 # init's bootstrap capability handles, in cap_init_bootstrap's insertion
 # order. A handle packs index | generation << 32: POWER is the first insert
@@ -37,8 +41,14 @@ const INIT_INPUT_HANDLE: u64 = (6 << 32) | 5
 const INIT_DISPLAY_HANDLE: u64 = (2 << 32) | 1
 # The root job, every right: the seventh insert (index 6, generation 7).
 const INIT_ROOT_JOB_HANDLE: u64 = (7 << 32) | 6
-const CAP_RIGHT_READ: u32 = 1
-const CAP_RIGHT_WRITE: u32 = 2
+# CHANNEL, NAMESPACE and RESOLVER, every right: the third, fourth and fifth
+# inserts. init seeds them into svcd, which narrows each to what a
+# service's manifest grants.
+const INIT_CHANNEL_HANDLE: u64 = (3 << 32) | 2
+const INIT_NAMESPACE_HANDLE: u64 = (4 << 32) | 3
+const INIT_RESOLVER_HANDLE: u64 = (5 << 32) | 4
+
+const SVCD_PATH: StrView = "/bin/svcd"
 
 # How long prismd gets to map the frame and enter its loop before init
 # starts the terminal. prismd waits up to 500 ms for the display grant
@@ -452,6 +462,54 @@ pub fn run_mode(cmd: RunCommand) -> i32
         Err(e) =>
             print("[init] run {cmd.path} did not start (errno {e.code()})\n")
             1
+
+# mode=services: svcd, the service supervisor, in a `system` job under the
+# root (projects/harland/docs/SUPERVISOR.md section 3.1). svcd starts each
+# service from its manifest in /etc/services and restarts it on a crash;
+# init restarts svcd on the same backoff and budget. svcd can't yet adopt
+# the service jobs a dead svcd leaves, so its exit ends `system` and the
+# next svcd starts every service afresh. init stays PID 1 throughout.
+pub fn services_mode() -> i32
+    let root: Job = Job.from_handle(CapHandle.from_packed(INIT_ROOT_JOB_HANDLE))
+    let clock: Instant = Instant.now()
+    var restarts: Restarts = restarts_new()
+    loop
+        match run_svcd(@root)
+            Ok(code) => print("[init] svcd exited {code}\n")
+            Err(e) => print("[init] svcd did not start (errno {e.code()})\n")
+        match restarts.on_crash(clock.elapsed().as_millis())
+            RestartAfter(ms) =>
+                print("[init] restarting svcd in {ms} ms\n")
+                sleep_ms(ms)
+            Failed =>
+                print("[init] svcd failed five times in ten minutes; no services run\n")
+                return stay_alive()
+
+# Start svcd in a new `system` job and wait for it; then end the job, and
+# every service in it. svcd holds the job with every right and init's
+# CHANNEL, NAMESPACE and RESOLVER, and nothing else.
+fn run_svcd(root: @Job) -> Result<i32, Errno>
+    let system: Job = root.create_child()?
+    let ran: Result<i32, Errno> = spawn_svcd(@system)
+    match system.end()
+        Ok(_) => pass
+        Err(e) => print("[init] could not end the system job (errno {e.code()})\n")
+    let _ = system.handle().revoke()
+    ran
+
+fn spawn_svcd(system: @Job) -> Result<i32, Errno>
+    let args: [1]StrView = [SVCD_PATH]
+    var cmd: Command = command(SVCD_PATH, @args)
+    cmd.in_job(system)
+    cmd.exact_caps()
+    let job: CapHandle = system.handle()
+    cmd.seed_cap(@job)?
+    for packed in [INIT_CHANNEL_HANDLE, INIT_NAMESPACE_HANDLE, INIT_RESOLVER_HANDLE]
+        let handle: CapHandle = CapHandle.from_packed(packed)
+        cmd.seed_cap(@handle)?
+    var child: Child = cmd.spawn()?
+    print("[init] svcd started (pid {child.pid()})\n")
+    child.wait()
 
 # Sleep, not spin, so the CPU goes idle with the frame on screen.
 fn stay_alive() -> i32

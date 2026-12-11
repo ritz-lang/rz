@@ -1,0 +1,287 @@
+# Host tests for a service's manifest (user/svc_manifest.ritz): what svcd
+# reads from /etc/services/<name>.toml, and every way it refuses one.
+
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.cap {
+    CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_LIST, CAP_RIGHT_SEND, CAP_RIGHT_RECV,
+    CAP_RIGHT_GRANT,
+}
+import svc_manifest { CapKind, Managed, Manifest, ManifestError, RestartPolicy, parse_manifest }
+
+# `lines` joined into one manifest, each ended by a newline.
+fn manifest_text(lines: [StrView]) -> String
+    var text: String = string_new()
+    for line in lines
+        format_into(@&text, "{line}\n")
+    text
+
+# A manifest for service `a` with one [[cap]] whose keys are `body`.
+fn one_cap(body: StrView) -> String
+    var text: String = string_new()
+    format_into(@&text, "name = \"a\"\nexec = \"/bin/a\"\n[[cap]]\n{body}")
+    text
+
+# The manifest `text` gives; fails the calling test if it is refused.
+[[test_helper]]
+fn parsed(text: StrView) -> Manifest
+    match parse_manifest(text)
+        Ok(m) => m
+        Err(e) =>
+            let why = e.describe()
+            assert false, "the manifest parses"
+            print("refused: {why.as_view()}\n")
+            parse_manifest("name = \"x\"\nexec = \"/bin/x\"\n").unwrap()
+
+# The refusal `text` gives; fails the calling test if it parses.
+[[test_helper]]
+fn refusal(text: StrView) -> ManifestError
+    match parse_manifest(text)
+        Ok(_) =>
+            assert false, "the manifest is refused"
+            ManifestError.Missing("exec")
+        Err(e) => e
+
+[[test]]
+fn test_manifest_reads_every_field() -> i32
+    let lines: [15]StrView = [
+        "name = \"probe\"",
+        "exec = \"/test/svc_probe\"",
+        "args = [\"--steady\", \"x\"]",
+        "restart = \"always\"",
+        "[[cap]]",
+        "kind = \"namespace\"",
+        "path = \"/\"",
+        "rights = [\"read\", \"write\", \"list\"]",
+        "[[cap]]",
+        "kind = \"channel\"",
+        "rights = [\"send\", \"recv\"]",
+        "[[cap]]",
+        "kind = \"resolver\"",
+        "rights = [\"serve\"]",
+        "",
+    ]
+    let text: String = manifest_text(@lines)
+    let m: Manifest = parsed(text.as_view())
+    assert m.name.as_view().eq("probe"), "name"
+    assert m.exec.as_view().eq("/test/svc_probe"), "exec"
+    assert m.args.len() == 2
+    assert m.args[1].as_view().eq("x"), "args in order"
+    match m.restart
+        Always => pass
+        OnFailure | Never =>
+            assert false, "restart = always"
+    match m.managed
+        Supervisor => pass
+        Kernel =>
+            assert false, "svcd manages it"
+    assert m.caps.len() == 3
+    match m.caps.get(0).kind
+        Namespace => pass
+        Channel | Resolver =>
+            assert false, "the first cap is the namespace"
+    assert m.caps.get(0).rights == (CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_LIST)
+    assert m.caps.get(1).rights == (CAP_RIGHT_SEND | CAP_RIGHT_RECV)
+    assert m.caps.get(2).rights == CAP_RIGHT_GRANT  # serve: GRANT on RESOLVER
+    0
+
+[[test]]
+fn test_manifest_defaults_are_on_failure_no_args_no_caps() -> i32
+    let m: Manifest = parsed("name = \"quiet\"\nexec = \"/bin/quiet\"\n")
+    match m.restart
+        OnFailure => pass
+        Always | Never =>
+            assert false, "restart defaults to on-failure"
+    assert m.args.len() == 0
+    assert m.caps.len() == 0
+    0
+
+[[test]]
+fn test_manifest_kernel_managed_service_is_listed_not_started() -> i32
+    let m: Manifest = parsed("name = \"netd\"\nexec = \"/bin/netd\"\nmanaged = \"kernel\"\n")
+    match m.managed
+        Kernel => pass
+        Supervisor =>
+            assert false, "managed = kernel"
+    0
+
+[[test]]
+fn test_manifest_refuses_toml_that_does_not_parse() -> i32
+    match refusal("name = \n")
+        Syntax(_) => pass
+        _ =>
+            assert false, "a TOML error is Syntax"
+    0
+
+[[test]]
+fn test_manifest_refuses_an_unknown_key() -> i32
+    match refusal("name = \"a\"\nexec = \"/bin/a\"\nhealth_ms = 5\n")
+        UnknownKey(k) =>
+            assert k.as_view().eq("health_ms"), "names the key"
+        _ =>
+            assert false, "an unknown key is refused"
+    match refusal("name = \"a\"\nexec = \"/bin/a\"\n[[cap]]\nkind = \"channel\"\nscope = 1\n")
+        UnknownKey(k) =>
+            assert k.as_view().eq("scope"), "names the cap's key"
+        _ =>
+            assert false, "an unknown cap key is refused"
+    0
+
+[[test]]
+fn test_manifest_refuses_a_missing_name_or_exec() -> i32
+    match refusal("exec = \"/bin/a\"\n")
+        Missing(k) =>
+            assert k.eq("name"), "names name"
+        _ =>
+            assert false, "no name"
+    match refusal("name = \"a\"\n")
+        Missing(k) =>
+            assert k.eq("exec"), "names exec"
+        _ =>
+            assert false, "no exec"
+    match refusal("name = \"a\"\nexec = \"/bin/a\"\n[[cap]]\nrights = [\"send\"]\n")
+        Missing(k) =>
+            assert k.eq("kind"), "names kind"
+        _ =>
+            assert false, "a cap with no kind"
+    0
+
+[[test]]
+fn test_manifest_refuses_a_value_of_the_wrong_type() -> i32
+    match refusal("name = 3\nexec = \"/bin/a\"\n")
+        WrongType(k) =>
+            assert k.as_view().eq("name"), "names the key"
+        _ =>
+            assert false, "a number is not a name"
+    match refusal("name = \"a\"\nexec = \"/bin/a\"\nargs = [1]\n")
+        WrongType(k) =>
+            assert k.as_view().eq("args"), "names the key"
+        _ =>
+            assert false, "args are strings"
+    0
+
+[[test]]
+fn test_manifest_refuses_a_bad_service_name() -> i32
+    match refusal("name = \"a/b\"\nexec = \"/bin/a\"\n")
+        BadName(n) =>
+            assert n.as_view().eq("a/b"), "names it"
+        _ =>
+            assert false, "a slash in a name"
+    match refusal("name = \"\"\nexec = \"/bin/a\"\n")
+        BadName(_) => pass
+        _ =>
+            assert false, "an empty name"
+    0
+
+[[test]]
+fn test_manifest_refuses_an_exec_that_is_not_an_absolute_clean_path() -> i32
+    match refusal("name = \"a\"\nexec = \"bin/a\"\n")
+        BadPath(p) =>
+            assert p.as_view().eq("bin/a"), "names it"
+        _ =>
+            assert false, "a relative exec"
+    match refusal("name = \"a\"\nexec = \"/bin/../etc/a\"\n")
+        BadPath(_) => pass
+        _ =>
+            assert false, "an exec with .."
+    0
+
+[[test]]
+fn test_manifest_refuses_an_unknown_restart_or_managed() -> i32
+    match refusal("name = \"a\"\nexec = \"/bin/a\"\nrestart = \"sometimes\"\n")
+        BadValue(k, v) =>
+            assert k.eq("restart"), "names the key"
+            assert v.as_view().eq("sometimes"), "names the value"
+        _ =>
+            assert false, "restart = sometimes"
+    match refusal("name = \"a\"\nexec = \"/bin/a\"\nmanaged = \"self\"\n")
+        BadValue(k, _) =>
+            assert k.eq("managed"), "names the key"
+        _ =>
+            assert false, "managed = self"
+    0
+
+[[test]]
+fn test_manifest_refuses_a_never_grantable_kind() -> i32
+    let kinds: [6]StrView = ["irq", "mmio", "block", "shm", "ioport", "power"]
+    for kind in kinds
+        var text = string_from("name = \"a\"\nexec = \"/bin/a\"\n[[cap]]\nkind = \"")
+        let _ = text.push_str(kind)
+        let _ = text.push_str("\"\n")
+        match refusal(text.as_view())
+            NeverGrantable(k) =>
+                assert k.as_view().eq(kind), "names the kind"
+            _ =>
+                assert false, "a device or power cap is never in a manifest"
+    0
+
+[[test]]
+fn test_manifest_refuses_an_unknown_kind() -> i32
+    match refusal("name = \"a\"\nexec = \"/bin/a\"\n[[cap]]\nkind = \"wormhole\"\n")
+        UnknownKind(k) =>
+            assert k.as_view().eq("wormhole"), "names the kind"
+        _ =>
+            assert false, "an unknown kind"
+    0
+
+[[test]]
+fn test_manifest_refuses_a_right_its_kind_does_not_have() -> i32
+    let text1: String = one_cap("kind = \"channel\"\nrights = [\"write\"]\n")
+    match refusal(text1.as_view())
+        UnknownRight(k, r) =>
+            assert k.eq("channel"), "names the kind"
+            assert r.as_view().eq("write"), "names the right"
+        _ =>
+            assert false, "a channel has no write"
+    let text2: String = one_cap("kind = \"namespace\"\npath = \"/\"\nrights = [\"serve\"]\n")
+    match refusal(text2.as_view())
+        UnknownRight(k, _) =>
+            assert k.eq("namespace"), "names the kind"
+        _ =>
+            assert false, "a namespace has no serve"
+    0
+
+[[test]]
+fn test_manifest_refuses_a_cap_with_no_rights() -> i32
+    match refusal("name = \"a\"\nexec = \"/bin/a\"\n[[cap]]\nkind = \"channel\"\nrights = []\n")
+        NoRights(k) =>
+            assert k.eq("channel"), "names the kind"
+        _ =>
+            assert false, "a cap that allows nothing"
+    0
+
+[[test]]
+fn test_manifest_refuses_a_namespace_narrower_than_the_root() -> i32
+    let text3: String = one_cap("kind = \"namespace\"\npath = \"/etc/a\"\nrights = [\"read\"]\n")
+    match refusal(text3.as_view())
+        NarrowNamespace(p) =>
+            assert p.as_view().eq("/etc/a"), "names the path"
+        _ =>
+            assert false, "the kernel cannot narrow a namespace yet"
+    let text4: String = one_cap("kind = \"namespace\"\nrights = [\"read\"]\n")
+    match refusal(text4.as_view())
+        Missing(k) =>
+            assert k.eq("path"), "a namespace names its path"
+        _ =>
+            assert false, "a namespace with no path"
+    0
+
+[[test]]
+fn test_manifest_refuses_more_caps_than_a_spawn_seeds() -> i32
+    var text = string_from("name = \"a\"\nexec = \"/bin/a\"\n")
+    for _ in 0..9
+        let _ = text.push_str("[[cap]]\nkind = \"channel\"\nrights = [\"send\"]\n")
+    match refusal(text.as_view())
+        TooManyCaps(n) =>
+            assert n == 9
+        _ =>
+            assert false, "nine caps do not fit a spawn's eight seeds"
+    0
+
+[[test]]
+fn test_manifest_error_describe_names_what_is_wrong() -> i32
+    let e: ManifestError = refusal("name = \"a\"\nexec = \"/bin/a\"\n[[cap]]\nkind = \"irq\"\n")
+    let text = e.describe()
+    assert text.as_view().contains("irq"), "names the kind"
+    assert text.as_view().contains("never"), "says it is never grantable"
+    0

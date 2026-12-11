@@ -463,7 +463,10 @@ def test_spawn_io_record_is_mirrored_field_for_field():
         assert re.search(
             r"struct SpawnCaps\s*\n\s+count: u32\s*\n\s+handles: \[8\]u64\s*\n", text), name
     assert "SPAWN_CAP_MAX: i32 = 8" in kernel
-    assert "SPAWN_CAP_MAX: i32 = 8" in lib
+    # ritzlib's limit lives in ritzlib.cap, beside seeded_handle, and
+    # command.ritz checks the seed list against it.
+    assert "SPAWN_SEEDS_MAX: u32 = 8" in (RITZLIB / "cap.ritz").read_text()
+    assert "self.caps.count >= SPAWN_SEEDS_MAX" in lib
 
 
 def test_pipe_syscalls_run_on_the_bsp():

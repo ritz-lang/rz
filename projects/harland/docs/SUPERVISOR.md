@@ -666,3 +666,17 @@ The stages:
 | S2 | The package index, Ed25519 verification of the root-to-release chain, writing into a clone (a directory until G3), the DATASET capability | #6012 |
 | S3 | The swap: standby, `ServiceHandover`, `Activate`/`Drain`, the watch window and rollback; `ServiceConn` in ritzlib; authd's persisted map and request ids. Gate: authd swapped while a session stays logged in, then rolled back | #6013 |
 | S4 | `updated`, the `update` CLI, `svcd.admin`, the prompt's package and capability view; boot-dataset confirmation (§9.3) | #6014 |
+
+What runs today (`mode=services`, `tools/test_svcd_boot.sh`): init starts
+`svcd` (`indium/user/svcd.ritz`) in a `system` job, seeded with that job,
+CHANNEL, NAMESPACE and RESOLVER, and restarts it on the §5.3 backoff and
+budget. svcd parses each manifest (`indium/user/svc_manifest.ritz`: the
+`name`, `exec`, `args`, `restart` and `managed` keys and the `namespace`,
+`channel` and `resolver` kinds), starts each service with exact
+capabilities in a job of its own, each narrowed to the manifest's rights,
+and on an exit ends the job and restarts it (`indium/user/svc_restart.ritz`).
+Three things differ from the design until their prerequisites land: a seed
+carries GRANT, because the kernel copies only a handle that has it; a
+`namespace` cap must be `/`, until U5 narrows one; and without `JobOpen`
+svcd can't adopt, so init ends `system` when svcd exits and the next svcd
+starts every service afresh.

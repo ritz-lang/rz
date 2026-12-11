@@ -1,0 +1,297 @@
+# svcd: the service supervisor (projects/harland/docs/SUPERVISOR.md).
+#
+# init starts svcd in the `system` job, seeded with that job (every right)
+# and with CHANNEL, NAMESPACE and RESOLVER, and nothing else. svcd reads
+# every manifest in /etc/services (user/svc_manifest.ritz) and starts each
+# service in a job of its own under `system`, with exactly the
+# capabilities its manifest lists, each narrowed to the manifest's rights.
+# When a service exits, svcd ends its job, so no helper outlives it, and
+# restarts it under its manifest's policy after a backoff
+# (user/svc_restart.ritz), with the same capabilities in a fresh job.
+#
+# A manifest svcd can't parse, or one asking for a kind svcd holds none
+# of, is refused and named on the console; the other services start. A
+# `managed = "kernel"` service (netd) is listed and left to the kernel.
+#
+# Each line svcd prints starts `[svcd]`; tools/test_svcd_boot.sh reads them.
+
+import ritzlib.cap {
+    CapHandle, seed_of_type, CAP_RIGHT_GRANT, CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE,
+    CAP_TYPE_RESOLVER,
+}
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fs { list_dir, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.job { Job, CAP_TYPE_JOB }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import svc_manifest { CapGrant, CapKind, Managed, Manifest, parse_manifest }
+import svc_restart { Restarts, Verdict, restarts_new }
+
+const SERVICES_DIR: StrView = "/etc/services"
+const MANIFEST_SUFFIX: StrView = ".toml"
+const POLL_MS: i64 = 100
+const EXIT_NO_SYSTEM_JOB: i32 = 2
+# The exit code svcd records for a service whose exit it could not collect.
+const EXIT_LOST: i32 = -1
+
+# What svcd can give: the job it makes service jobs under, and the one
+# handle of each kind a manifest may grant.
+struct Holdings
+    system: Job
+    namespace: Option<CapHandle>
+    channel: Option<CapHandle>
+    resolver: Option<CapHandle>
+
+impl Holdings
+    # svcd's handle of `kind`, if init gave it one.
+    fn of(self: @Holdings, kind: CapKind) -> Option<CapHandle>
+        match kind
+            Namespace => self.namespace
+            Channel => self.channel
+            Resolver => self.resolver
+
+# Why a service did not start.
+enum StartError
+    NotHeld(CapKind)            # svcd holds no capability of this kind
+    Narrow(CapKind, Errno)      # the kernel would not narrow svcd's handle
+    Seed(Errno)                 # the spawn's seed list is full
+    NewJob(Errno)               # no job for it under `system`
+    Spawn(Errno)                # the program did not start
+
+impl StartError
+    # The start can't succeed on a retry: the manifest asks for too much.
+    fn is_refusal(self: @StartError) -> bool
+        match *self
+            NotHeld(_) => true
+            Narrow(_, _) => false
+            Seed(_) => false
+            NewJob(_) => false
+            Spawn(_) => false
+
+    fn describe(self: @StartError) -> String
+        var out: String = string_new()
+        match *self
+            NotHeld(k) => format_into(@&out, "svcd holds no {k.word()} capability to grant")
+            Narrow(k, e) =>
+                format_into(@&out, "could not narrow the {k.word()} capability: {e.name()}")
+            Seed(e) => format_into(@&out, "could not seed a capability: {e.name()}")
+            NewJob(e) => format_into(@&out, "no job for it: {e.name()}")
+            Spawn(e) => format_into(@&out, "did not start: {e.name()}")
+        out
+
+# A service while its program runs: the process and the job it is in.
+struct Running
+    child: Child
+    job: Job
+
+enum State
+    Up(Running)
+    Waiting(i64)                # starts again at this clock ms
+    Stopped                     # exited and not restarted
+    Failed                      # refused, or crashed past the budget
+
+struct Service
+    manifest: Manifest
+    state: State
+    restarts: Restarts
+
+impl Service
+    fn name(self: @Service) -> StrView
+        self.manifest.name.as_view()
+
+    # Move the service on: notice an exit, or start it once its wait ends.
+    fn tick(self: @&Service, holdings: @Holdings, now_ms: i64)
+        match self.state
+            Up(running) => self.poll(running, now_ms)
+            Waiting(at_ms) =>
+                if now_ms >= at_ms
+                    self.start(holdings, now_ms)
+            Stopped | Failed => pass
+
+    # Handle `running`'s exit, if its program has exited.
+    fn poll(self: @&Service, running: Running, now_ms: i64)
+        var child: Child = running.child
+        match child.try_wait()
+            Ok(exited) =>
+                match exited
+                    Some(code) => self.on_exit(running.job, code, now_ms)
+                    None => pass
+            Err(e) =>
+                print("[svcd] lost {self.name()} (errno {e.code()})\n")
+                self.on_exit(running.job, EXIT_LOST, now_ms)
+
+    fn start(self: @&Service, holdings: @Holdings, now_ms: i64)
+        match start_service(holdings, @self.manifest)
+            Ok(running) =>
+                let job_id: u64 = running.job.id().unwrap_or(0)
+                print("[svcd] started {self.name()} pid {running.child.pid()} job {job_id}\n")
+                self.state = State.Up(running)
+            Err(e) =>
+                let why: String = e.describe()
+                print("[svcd] {self.name()}: {why.as_view()}\n")
+                if e.is_refusal()
+                    self.state = State.Failed
+                else
+                    self.on_crash(now_ms)
+
+    fn on_exit(self: @&Service, job: Job, code: i32, now_ms: i64)
+        end_job(@job, self.name())
+        if not self.manifest.restart.restarts_after(code)
+            print("[svcd] {self.name()} exited {code}; not restarted\n")
+            self.state = State.Stopped
+            return
+        print("[svcd] {self.name()} exited {code}\n")
+        self.on_crash(now_ms)
+
+    fn on_crash(self: @&Service, now_ms: i64)
+        match self.restarts.on_crash(now_ms)
+            RestartAfter(ms) =>
+                print("[svcd] restarting {self.name()} in {ms} ms\n")
+                self.state = State.Waiting(now_ms + ms)
+            Failed =>
+                print("[svcd] {self.name()} failed: too many crashes in ten minutes\n")
+                self.state = State.Failed
+
+# End `job` and drop svcd's handle on it. Its program has exited; ending it
+# stops any helper the program left. A job whose last process is gone has
+# ended already, which is what this wants.
+fn end_job(job: @Job, name: StrView)
+    match job.end()
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                Srch => pass
+                _ => print("[svcd] could not end {name}'s job (errno {e.code()})\n")
+    let _ = job.handle().revoke()
+
+# One capability to seed: svcd's handle of the kind, and the rights the
+# manifest grants of it.
+struct Seed
+    source: CapHandle
+    grant: CapGrant
+
+# The manifest's caps, each matched to the handle svcd gives it from:
+# NotHeld for a kind svcd holds none of, before anything is made.
+fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, StartError>
+    var seeds: Vec<Seed> = vec_new<Seed>()
+    for i in 0..manifest.caps.len()
+        let grant: CapGrant = manifest.caps.get(i)
+        match holdings.of(grant.kind)
+            Some(source) => seeds.push(Seed { source: source, grant: grant })
+            None => return Err(StartError.NotHeld(grant.kind))
+    Ok(seeds)
+
+# Start `manifest`'s program in a new job under `system` with exactly the
+# capabilities it lists.
+fn start_service(holdings: @Holdings, manifest: @Manifest) -> Result<Running, StartError>
+    let seeds: Vec<Seed> = seeds_for(holdings, manifest)?
+    let job: Job = match holdings.system.create_child()
+        Ok(j) => j
+        Err(e) => return Err(StartError.NewJob(e))
+    var narrowed: Vec<CapHandle> = vec_new<CapHandle>()
+    let spawned: Result<Child, StartError> = spawn_into(@job, manifest, @seeds, @&narrowed)
+    # The child holds its own copies; svcd's narrowed ones go.
+    for i in 0..narrowed.len()
+        let _ = narrowed.get(i).revoke()
+    match spawned
+        Ok(child) => Ok(Running { child: child, job: job })
+        Err(e) =>
+            end_job(@job, manifest.name.as_view())
+            Err(e)
+
+# Spawn the program into `job` with exact capabilities: each seed narrowed
+# to its grant's rights, the narrowed handles left in `narrowed` for the
+# caller to drop once the child holds its copies.
+fn spawn_into(
+    job: @Job, manifest: @Manifest, seeds: @Vec<Seed>, narrowed: @&Vec<CapHandle>,
+) -> Result<Child, StartError>
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push(manifest.exec.as_view())
+    for i in 0..manifest.args.len()
+        argv.push(manifest.args[i].as_view())
+    var cmd: Command = command(manifest.exec.as_view(), span_from_vec<StrView>(@argv))
+    cmd.in_job(job)
+    cmd.exact_caps()
+    for i in 0..seeds.len()
+        let seed: Seed = seeds.get(i)
+        # A seed must carry GRANT for the kernel to copy it.
+        let handle: CapHandle = match seed.source.narrow(seed.grant.rights | CAP_RIGHT_GRANT)
+            Ok(h) => h
+            Err(e) => return Err(StartError.Narrow(seed.grant.kind, e))
+        narrowed.push(handle)
+        match cmd.seed_cap(@handle)
+            Ok(_) => pass
+            Err(e) => return Err(StartError.Seed(e))
+    match cmd.spawn()
+        Ok(child) => Ok(child)
+        Err(e) => Err(StartError.Spawn(e))
+
+# The manifests in `dir`, parsed: the services svcd supervises. A file that
+# is refused, and a kernel-managed service, are named and left out.
+fn load_services(dir: StrView) -> Vec<Service>
+    var services: Vec<Service> = vec_new<Service>()
+    let names: Vec<String> = match list_dir(dir)
+        Ok(n) => n
+        Err(e) =>
+            print("[svcd] no manifests: {dir} (errno {e.code()})\n")
+            return services
+    for i in 0..names.len()
+        let file: StrView = names[i].as_view()
+        if not file.ends_with(MANIFEST_SUFFIX)
+            continue
+        let manifest: Manifest = match load_manifest(dir, file)
+            Some(m) => m
+            None => continue
+        match manifest.managed
+            Kernel => print("[svcd] {manifest.name.as_view()}: kernel-managed, not started\n")
+            Supervisor => services.push(service_new(manifest))
+    services
+
+# The manifest in `dir`/`file`; None, with the reason on the console, when
+# it can't be read or is refused.
+fn load_manifest(dir: StrView, file: StrView) -> Option<Manifest>
+    let path: String = path_join(dir, file)
+    let text: String = match read_file(path.as_view())
+        Ok(t) => t
+        Err(e) =>
+            print("[svcd] refused {file}: unreadable (errno {e.code()})\n")
+            return None
+    match parse_manifest(text.as_view())
+        Ok(manifest) => Some(manifest)
+        Err(e) =>
+            let why: String = e.describe()
+            print("[svcd] refused {file}: {why.as_view()}\n")
+            None
+
+# A service to start on svcd's first tick.
+fn service_new(manifest: Manifest) -> Service
+    Service { manifest: manifest, state: State.Waiting(0), restarts: restarts_new() }
+
+pub fn main(args: Span<StrView>) -> i32
+    let system: CapHandle = match seed_of_type(CAP_TYPE_JOB)
+        Some(h) => h
+        None =>
+            print("[svcd] no system job to start services in\n")
+            return EXIT_NO_SYSTEM_JOB
+    let holdings: Holdings = Holdings {
+        system: Job.from_handle(system),
+        namespace: seed_of_type(CAP_TYPE_NAMESPACE),
+        channel: seed_of_type(CAP_TYPE_CHANNEL),
+        resolver: seed_of_type(CAP_TYPE_RESOLVER),
+    }
+    var services: Vec<Service> = load_services(SERVICES_DIR)
+    print("[svcd] supervising {services.len()} service(s)\n")
+    let clock: Instant = Instant.now()
+    loop
+        let now_ms: i64 = clock.elapsed().as_millis()
+        for i in 0..services.len()
+            let service: @&Service = @&services[i]
+            service.tick(@holdings, now_ms)
+        sleep_ms(POLL_MS)
