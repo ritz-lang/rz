@@ -269,14 +269,23 @@ once.
 
 ### Jamz
 
-`/bin/jamz` plays a 1 kHz tone for 200 ms and prints `jamz: 1000 Hz 200
-ms` first. The tone is a track (`jamz.tone`) that the deck pumps in 100 ms
-blocks into `jamz.device`'s `StreamSink`, a `PcmSink` over the
-`PcmStream`; jamz drains the stream and exits. It never powers the machine
-off. The tone is a 1 kHz sine from a 65-entry quarter-wave table in the
-leaf (a recurrence drifts), indexed by the frame's phase rounded to the
-nearest of 256 steps a cycle, so the peak and the zero crossings are
-exact and blocks written one after another join without a seam.
+`/bin/jamz FILE...` plays WAV, FLAC and MP3 files, picked by their
+header (`audio.probe`) and resampled to 48 kHz stereo as they are read
+(`audio.convert.OutputReader`). Each file is a track (`jamz.file`) that
+the deck pumps in 50 ms blocks into `jamz.device`'s `StreamSink`, a
+`PcmSink` over the `PcmStream`, so one track follows another with no gap;
+jamz drains the stream and exits, or names the file and the error and
+exits 1 on a file it cannot play. On a terminal, space pauses, the arrows
+seek and turn the volume, n and p skip and q quits (`jamz.controls`); the
+status line (`[1/3] Title  1:07 / 3:25`) goes to stderr. It never powers
+the machine off. `jamz --raw` writes the PCM to stdout instead, which is
+how `jamz.linux` plays on a Linux host (`| aplay -f dat`).
+
+The marked tone of the HDA boot test is a 1 kHz sine from a 65-entry
+quarter-wave table in the leaf (a recurrence drifts), indexed by the
+frame's phase rounded to the nearest of 256 steps a cycle, so the peak and
+the zero crossings are exact and blocks written one after another join
+without a seam.
 
 The HDA boot test's init is `/test/jamz_boot`. It streams ten seconds of
 the marked tone in 100 ms writes: the sine on the left and each frame's
@@ -285,6 +294,13 @@ drains, and calls `AcpiPoweroff`, which pid 1 is allowed to do, so
 QEMU's shutdown finalizes the wav header. `tools/wav_continuity.py` then
 reads the capture: every one of the 480000 frames, once and in order, and
 the left channel a continuous tone.
+
+The player's boot test (`tools/test_jamz_play_boot.sh`, `make
+test-jamz-play`) boots `/test/jamz_play_boot`, which plays the audio
+package's 48 kHz MP3 fixture through jamz's player loop and powers off.
+`wav_continuity.py match` then finds the file's decode in the capture:
+every frame, once and in order, each sample within one step of FFmpeg's
+decode, the reference the MP3 decoder is held to.
 
 ## Code layout
 

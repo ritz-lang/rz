@@ -12,8 +12,8 @@
 #   ls /bin                       -> ls, ritz1_bootstrap, rllvm, razm, rld, rz, rzsh;
 #                                    no link input
 #   ls /lib                       -> ritz_start.o, linker_pie.ld, isr_stubs.s, isr_stubs.linux.o
-#   jamz; echo $?                 -> the 1 kHz tone line, no play failure, 0: the
-#                                    HD Audio driver plays on this machine
+#   jamz $SONG; echo $?           -> the track's status line, no error, 0: the
+#                                    HD Audio driver plays an MP3 on this machine
 #   echo jamz-left-it-up          -> the machine is still up: jamz does not
 #                                    power it off
 #   rz --version                  -> rz 0.1.0
@@ -246,6 +246,8 @@ def du_nested(ls):
 
 INDIUM = "/src/rz/projects/indium"
 RZ_FIXTURE = "/src/rz/projects/rz/testdata/fixtures/harland-workspace"
+# A quarter second of LAME-encoded audio from the decoder's own fixtures.
+JAMZ_SONG = "/src/rz/projects/audio/test/fixtures/l3_48k_320.mp3"
 
 DEVBOX_SESSION = [
     ("ls /bin", "lists the toolchain, rzsh and rz, no Tier-1 fixture and no link input", ls_bin),
@@ -253,8 +255,8 @@ DEVBOX_SESSION = [
     # The machine's HD Audio (print-shell-qemu's, on a silent audiodev): the
     # kernel's driver claims the controller behind the IOMMU and the stream
     # completes, so `make shell` plays the tone on the host.
-    ("jamz", "jamz plays its tone on the shell machine's HD Audio",
-     lambda ls: contains("jamz: 1000 Hz 200 ms")(ls) and not contains("play failed")(ls)),
+    (f"jamz {JAMZ_SONG}", "jamz plays an MP3 on the shell machine's HD Audio",
+     lambda ls: contains("[1/1] l3_48k_320  0:00")(ls) and not contains("jamz:")(ls)),
     ("echo $?", "jamz exits 0", only("0")),
     # jamz never powers the machine off: only the HDA boot test's init does.
     ("echo jamz-left-it-up", "the machine is still up after jamz", only("jamz-left-it-up")),

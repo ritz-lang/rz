@@ -1,14 +1,17 @@
 # device: the PcmSink that plays on the HD Audio output stream.
 #
 # A StreamSink hands each block to a PcmOut: ritzlib's PcmStream on
-# Harland, a recording fake in the tests. The stream takes every byte,
-# waiting while its ring is full, so the deck's next block follows the last
-# with no gap.
+# Harland, a file descriptor taking raw PCM (`jamz --raw`), or a recording
+# fake in the tests. The stream takes every byte, waiting while its ring is
+# full, so the deck's next block follows the last with no gap.
 import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.pcm { PcmStream }
 import ritzlib.result { Result }
 
 import jamz.sink { PcmSink, SinkError }
+import jamz.transport { CHANNELS }
 
 const BYTES_PER_SAMPLE: i64 = 2
 
@@ -26,13 +29,42 @@ impl PcmOut for PcmStream
     fn finish(self: @&PcmStream) -> Result<(), Errno>
         self.drain()
 
-# A sink over an output stream `O`.
+# Raw PCM, 48 kHz s16le stereo, written to a file descriptor: a pipe to
+# another player, or a file. The descriptor's owner closes it.
+pub struct RawOut
+    fd: Fd
+
+impl RawOut
+    pub fn new(fd: Fd) -> RawOut
+        RawOut { fd: fd }
+
+impl PcmOut for RawOut
+    fn queue(self: @&RawOut, pcm: [u8]) -> Result<i64, Errno>
+        self.fd.write_all(pcm)?
+        Ok(pcm.len)
+
+    fn finish(self: @&RawOut) -> Result<(), Errno>
+        Ok(())
+
+# A sink over an output stream `O`. With a preroll it holds back the first
+# blocks and starts the stream with them in one write, so the audio has a
+# lead from its first frame: a stream starts playing at its first write,
+# and a slow second block (a file's opening, a cold decoder) would play as
+# a gap.
 pub struct StreamSink<O>
     out: O
+    held: Vec<u8>               # bytes held back until the stream starts
+    preroll: i64                # bytes to hold before the first write; 0 once started
 
 impl<O: PcmOut> StreamSink<O>
+    # A sink that writes every block as it comes.
     pub fn new(out: O) -> StreamSink<O>
-        StreamSink { out: out }
+        StreamSink { out: out, held: vec_new<u8>(), preroll: 0 }
+
+    # A sink that starts the stream once `frames` frames are in hand, or at
+    # the drain if the audio is shorter.
+    pub fn with_preroll(out: O, frames: i64) -> StreamSink<O>
+        StreamSink { out: out, held: vec_new<u8>(), preroll: frames * CHANNELS * BYTES_PER_SAMPLE }
 
     # The stream, for a test to read back.
     pub fn out(self: @StreamSink<O>) -> @O
@@ -40,12 +72,31 @@ impl<O: PcmOut> StreamSink<O>
 
     # Play what the deck has written to its end and close the stream.
     pub fn drain(self: @&StreamSink<O>) -> Result<(), SinkError>
+        self.start()?
         match self.out.finish()
+            Ok(_) => Ok(())
+            Err(e) => Err(SinkError.Device(e))
+
+    # Write what is held back, and everything after it as it comes.
+    fn start(self: @&StreamSink<O>) -> Result<(), SinkError>
+        self.preroll = 0
+        if self.held.len() == 0
+            return Ok(())
+        let held: [u8] = @self.held
+        let queued: Result<i64, Errno> = self.out.queue(held)
+        self.held.clear()
+        match queued
             Ok(_) => Ok(())
             Err(e) => Err(SinkError.Device(e))
 
 impl<O: PcmOut> PcmSink for StreamSink<O>
     fn write(self: @&StreamSink<O>, samples: [i16]) -> Result<i64, SinkError>
-        match self.out.queue(samples.as_bytes())
+        let bytes: [u8] = samples.as_bytes()
+        if self.preroll > 0
+            self.held.push_span(bytes)
+            if self.held.len() >= self.preroll
+                self.start()?
+            return Ok(samples.len)
+        match self.out.queue(bytes)
             Ok(n) => Ok(n / BYTES_PER_SAMPLE)
             Err(e) => Err(SinkError.Device(e))

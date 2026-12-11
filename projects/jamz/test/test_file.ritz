@@ -1,0 +1,235 @@
+# Tests for jamz.file: WAV, FLAC and MP3 tracks pumped into a FakeSink.
+import ritzlib.endian { endian_read_u16_le }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import audio.convert { decode_to_output }
+import audio.probe { AnyDecoder, open_decoder }
+import jamz.deck { Deck }
+import jamz.file { FileOpener, FileSource, open_file }
+import jamz.player { Msg, Player }
+import jamz.sink { FakeSink }
+import jamz.source { SourceError, TrackSource }
+import jamz.track { Track }
+import jamz.transport { PlayState }
+
+type FileDeck = Deck<FileSource, FileOpener, FakeSink>
+
+# The decoders' fixtures (projects/audio/test/fixtures, linked here).
+const WAV_48K: StrView = "test/fixtures/pcm16_stereo.wav"
+const WAV_48K_REF: StrView = "test/fixtures/pcm16_stereo.s16"
+const FLAC_44K: StrView = "test/fixtures/flac_l5_stereo16.flac"
+const FLAC_96K_MONO: StrView = "test/fixtures/flac_l5_mono24.flac"
+const MP3_48K: StrView = "test/fixtures/l3_48k_320.mp3"
+const MP3_48K_REF: StrView = "test/fixtures/l3_48k_320.s16"
+const MP3_44K: StrView = "test/fixtures/l3_44k_joint.mp3"
+const NOT_AUDIO: StrView = "test/test_file.ritz"
+const MISSING: StrView = "test/fixtures/no_such_file.mp3"
+
+const BLOCK_FRAMES: i64 = 1024
+const MAX_PUMPS: i64 = 10000
+# The MP3 decoder's bound against FFmpeg's decode, the fixture's reference.
+const MP3_TOLERANCE: i64 = 1
+
+# The bytes of `path`. Fails the calling test when it does not read.
+[[test_helper]]
+fn bytes_of(path: StrView) -> String
+    match read_file(path)
+        Ok(b) => b
+        Err(_) =>
+            assert false, "the fixture reads"
+            string_new()
+
+# `path` decoded whole and resampled by audio.convert: what jamz must play.
+[[test_helper]]
+fn converted(path: StrView) -> Vec<i16>
+    let file: String = bytes_of(path)
+    var dec: AnyDecoder = match open_decoder(file.as_view().as_bytes())
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the fixture opens"
+            return vec_new<i16>()
+    match decode_to_output(@&dec)
+        Ok(out) => out
+        Err(_) =>
+            assert false, "the fixture converts"
+            vec_new<i16>()
+
+# Play `paths` in order through a deck into a FakeSink; what it recorded.
+[[test_helper]]
+fn played(paths: [StrView]) -> Vec<i16>
+    var player = Player.new()
+    for p in paths
+        player.add(Track.new(p, None))
+    var deck: FileDeck = Deck.new(FileOpener.new(), FakeSink.new(), BLOCK_FRAMES)
+    match deck.send(@&player, Msg.Play)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first track opens"
+    for _n in 0..MAX_PUMPS
+        match deck.pump(@&player)
+            Ok(p) =>
+                match p
+                    Idle => break
+                    Wrote(_) => pass
+            Err(_) =>
+                assert false, "every block pumps"
+                break
+    assert player.transport.state == PlayState.Stopped, "the playlist played out"
+    var out: Vec<i16> = vec_new<i16>()
+    out.push_span(deck.sink().samples())
+    out
+
+# `got[from..]` holds `want`, every sample within `tolerance`.
+[[test_helper]]
+fn holds_at(got: @Vec<i16>, from: i64, want: @Vec<i16>, tolerance: i64)
+    assert got.len() >= from + want.len(), "room for the whole track"
+    for i in 0..want.len()
+        let d: i64 = (got[from + i] as i64) - (want[i] as i64)
+        assert d <= tolerance and d >= 0 - tolerance, "each sample as the reference"
+
+# The s16 little-endian samples of reference file `path`, as stereo: a mono
+# reference's samples each reach both channels.
+[[test_helper]]
+fn reference(path: StrView) -> Vec<i16>
+    let raw: String = bytes_of(path)
+    let b: [u8] = raw.as_view().as_bytes()
+    var out: Vec<i16> = vec_new<i16>()
+    for i in 0..(b.len / 2)
+        out.push(endian_read_u16_le(b, i * 2) as i16)
+    out
+
+[[test]]
+fn test_file_plays_48k_wav_as_its_reference() -> i32
+    var paths: [1]StrView = [WAV_48K]
+    let got: Vec<i16> = played(@paths)
+    let want: Vec<i16> = reference(WAV_48K_REF)
+    assert got.len() == want.len(), "every frame, nothing more"
+    holds_at(@got, 0, @want, 0)
+    0
+
+[[test]]
+fn test_file_plays_48k_mp3_as_its_reference() -> i32
+    var paths: [1]StrView = [MP3_48K]
+    let got: Vec<i16> = played(@paths)
+    let want: Vec<i16> = reference(MP3_48K_REF)
+    assert got.len() == want.len(), "every frame, nothing more"
+    holds_at(@got, 0, @want, MP3_TOLERANCE)
+    let exact: Vec<i16> = converted(MP3_48K)
+    holds_at(@got, 0, @exact, 0)
+    0
+
+[[test]]
+fn test_file_plays_resampled_flac_and_mp3_sample_exact() -> i32
+    var paths: [2]StrView = [FLAC_44K, MP3_44K]
+    let got: Vec<i16> = played(@paths)
+    let flac: Vec<i16> = converted(FLAC_44K)
+    let mp3: Vec<i16> = converted(MP3_44K)
+    assert got.len() == flac.len() + mp3.len(), "both tracks, nothing between"
+    holds_at(@got, 0, @flac, 0)
+    holds_at(@got, flac.len(), @mp3, 0)
+    0
+
+[[test]]
+fn test_file_plays_mono_96k_flac_on_both_channels() -> i32
+    var paths: [1]StrView = [FLAC_96K_MONO]
+    let got: Vec<i16> = played(@paths)
+    let want: Vec<i16> = converted(FLAC_96K_MONO)
+    assert got.len() == want.len(), "every frame"
+    holds_at(@got, 0, @want, 0)
+    for f in 0..(got.len() / 2)
+        assert got[f * 2] == got[f * 2 + 1], "mono on both channels"
+    0
+
+[[test]]
+fn test_file_reports_its_length_at_48k() -> i32
+    match open_file(MP3_44K)
+        Ok(src) =>
+            assert src.frames() * 2 == converted(MP3_44K).len(), "length in 48 kHz frames"
+        Err(_) =>
+            assert false, "the MP3 opens"
+    0
+
+[[test]]
+fn test_file_missing_is_unreadable() -> i32
+    match open_file(MISSING)
+        Ok(_) =>
+            assert false, "no such file"
+        Err(e) =>
+            match e
+                Unreadable(errno) =>
+                    match errno
+                        NoEnt => pass
+                        _ =>
+                            assert false, "ENOENT"
+                _ =>
+                    assert false, "Unreadable"
+    0
+
+[[test]]
+fn test_file_that_is_not_audio_is_undecodable() -> i32
+    match open_file(NOT_AUDIO)
+        Ok(_) =>
+            assert false, "Ritz source is not audio"
+        Err(e) =>
+            match e
+                Undecodable(c) =>
+                    assert c.describe().as_view().eq("not WAV, FLAC or MP3"), "the decoder's words"
+                _ =>
+                    assert false, "Undecodable"
+    0
+
+[[test]]
+fn test_file_bad_track_stops_the_deck_with_its_error() -> i32
+    var player = Player.new()
+    player.add(Track.new(NOT_AUDIO, None))
+    var deck: FileDeck = Deck.new(FileOpener.new(), FakeSink.new(), BLOCK_FRAMES)
+    match deck.send(@&player, Msg.Play)
+        Ok(_) =>
+            assert false, "the track does not open"
+        Err(e) =>
+            match e
+                Source(s) =>
+                    match s
+                        Undecodable(_) => pass
+                        _ =>
+                            assert false, "Undecodable"
+                _ =>
+                    assert false, "the source's error"
+    assert player.transport.state == PlayState.Stopped, "nothing plays"
+    0
+
+[[test]]
+fn test_file_seek_plays_from_the_frame() -> i32
+    let want: Vec<i16> = converted(MP3_48K)
+    match open_file(MP3_48K)
+        Ok(src) =>
+            var s = src
+            match s.seek(1000)
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "frame 1000 is in range"
+            var buf: Vec<i16> = vec_new<i16>()
+            for _i in 0..256
+                buf.push(0)
+            match s.read(@buf)
+                Ok(n) =>
+                    assert n == 256, "a full buffer"
+                    for i in 0..n
+                        assert buf[i] == want[2000 + i], "the stream from frame 1000"
+                Err(_) =>
+                    assert false, "the read succeeds"
+            match s.seek(s.frames() + 1)
+                Ok(_) =>
+                    assert false, "past the end"
+                Err(e) =>
+                    match e
+                        PastEnd(f) =>
+                            assert f == s.frames() + 1, "the frame asked for"
+                        _ =>
+                            assert false, "PastEnd"
+        Err(_) =>
+            assert false, "the MP3 opens"
+    0

@@ -1,58 +1,63 @@
-# jamz: play a 1 kHz tone for 200 ms on the HD Audio output.
+# jamz: play WAV, FLAC and MP3 files on the audio output, or as raw PCM.
 #
-# The tone is a track the deck pumps, a block at a time, into the output
-# stream, which plays the blocks back to back; jamz drains the stream and
-# exits. It never powers the machine off: the HDA boot test's init is
-# jamz_boot (boot.ritz).
+# `jamz FILE...` plays the files in order on the HD Audio output; `--raw`
+# writes them to stdout instead, as 48 kHz s16le stereo. When stdin is a
+# terminal its keys control the player; the status goes to stderr, one
+# line redrawn in place on a terminal, else a line per track.
 import ritzlib.errno
+import ritzlib.fd { fd_stderr, fd_stdout }
 import ritzlib.option { Option }
-import ritzlib.pcm { PcmStream, pcm_open }
-import hda_abi.pcm { SINE_HZ, pcm_frames }
-import jamz.deck { Deck, Pumped }
-import jamz.device { StreamSink }
-import jamz.player { Msg, Player }
-import jamz.tone { ToneOpener, ToneSource }
-import jamz.track { Track }
+import ritzlib.pcm { pcm_error_message, pcm_open }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.sys { STDERR, STDIN }
+import ritzlib.termsession { KeyReader, TermSession, key_reader, term_enter_raw }
+import ritzlib.tty { is_terminal }
 
-const PLAY_MS: i64 = 200
-const BLOCK_MS: i64 = 100
-const EXIT_PLAY_FAILED: i32 = 2
+import jamz.cli { Command, Options, Output, UsageError, parse_args }
+import jamz.cli { USAGE, USAGE_DETAIL, USAGE_KEYS }
+import jamz.device { RawOut }
+import jamz.play { Console, PlayError, play }
 
-# A deck that pumps PLAY_MS of the tone into `stream`, BLOCK_MS a block.
-fn tone_deck(stream: PcmStream) -> Deck<ToneSource, ToneOpener, StreamSink<PcmStream>>
-    let opener = ToneOpener { frames: pcm_frames(PLAY_MS) }
-    Deck.new(opener, StreamSink.new(stream), pcm_frames(BLOCK_MS))
+const EXIT_FAILED: i32 = 1
+const EXIT_USAGE: i32 = 2
 
-# Play the tone through the deck, then drain: 0, or the exit status that
-# names the failure.
-fn play_tone(stream: PcmStream) -> i32
-    var player = Player.new()
-    player.add(Track.new("tone", None))
-    var deck = tone_deck(stream)
-    match deck.send(@&player, Msg.Play)
-        Ok(_) => pass
-        Err(_) =>
-            print("jamz: play failed: the tone did not load\n")
-            return EXIT_PLAY_FAILED
-    loop
-        match deck.pump(@&player)
-            Ok(p) =>
-                match p
-                    Idle => break
-                    Wrote(_) => pass
-            Err(_) =>
-                print("jamz: play failed: the output stream refused a block\n")
-                return EXIT_PLAY_FAILED
-    match deck.sink_mut().drain()
-        Ok(_) => 0
-        Err(_) =>
-            print("jamz: play failed: the output stream did not drain\n")
-            EXIT_PLAY_FAILED
-
-pub fn main() -> i32
-    print("jamz: {SINE_HZ} Hz {PLAY_MS} ms\n")
-    match pcm_open()
-        Ok(stream) => play_tone(stream)
+pub fn main(args: Span<StrView>) -> i32
+    match parse_args(args)
+        Ok(command) =>
+            match command
+                Help =>
+                    print("{USAGE}{USAGE_DETAIL}{USAGE_KEYS}")
+                    0
+                Play(options) => run(@options)
         Err(e) =>
-            print("jamz: play failed: {e.message()}\n")
-            EXIT_PLAY_FAILED
+            match e
+                NoFiles => eprint("jamz: no files to play\n")
+                UnknownOption(arg) => eprint("jamz: unknown option {arg}\n")
+            eprint("{USAGE}{USAGE_DETAIL}{USAGE_KEYS}")
+            EXIT_USAGE
+
+# Play what `options` names: 0, or the exit status after the error is told.
+fn run(options: @Options) -> i32
+    # Raw mode for as long as `session` lives; without a terminal, no keys.
+    let session: Result<TermSession, Errno> = term_enter_raw(STDIN)
+    let keys: Option<KeyReader> = match @session
+        Ok(_) => Some(key_reader(STDIN))
+        Err(_) => None
+    var console = Console.new(keys, fd_stderr(), is_terminal(STDERR))
+    let files: [StrView] = @options.files
+    let played: Result<(), PlayError> = match options.output
+        Device =>
+            match pcm_open()
+                Ok(stream) => play(files, stream, @&console)
+                Err(e) =>
+                    eprint("jamz: {pcm_error_message(e)} (--raw writes the audio to stdout)\n")
+                    return EXIT_FAILED
+        Raw => play(files, RawOut.new(fd_stdout()), @&console)
+    match played
+        Ok(_) => 0
+        Err(e) =>
+            let words: String = e.describe()
+            eprint("jamz: {words.as_view()}\n")
+            EXIT_FAILED

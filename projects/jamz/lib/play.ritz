@@ -1,0 +1,182 @@
+# play: jamz's loop. Pumps a playlist of files into an output stream while
+# it reads keys and keeps the status line current.
+#
+# A pump moves at most a block (BLOCK_MS) and a full stream makes it wait,
+# so keys are looked at between blocks, without waiting for one while the
+# audio plays. Paused, the loop waits on the keys instead.
+import ritzlib.fd { Fd }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.termsession { InputEnd, Key, KeyReader }
+
+import jamz.controls { Control, control_for }
+import jamz.deck { Deck, DeckError, Pumped }
+import jamz.device { PcmOut, StreamSink }
+import jamz.file { FileOpener, FileSource }
+import jamz.player { Msg, Player }
+import jamz.sink { SinkError }
+import jamz.source { SourceError }
+import jamz.status { status_line, track_line }
+import jamz.track { Track }
+import jamz.transport { FRAME_RATE, PlayState }
+
+const BLOCK_MS: i64 = 50
+# The audio in hand before the stream starts: its lead over a slow block.
+const PREROLL_MS: i64 = 200
+const MS_PER_SECOND: i64 = 1000
+# How long a paused loop waits for a key before it looks again.
+const PAUSED_WAIT_MS: i32 = 100
+const CLEAR_LINE: StrView = "\r\x1b[K"
+
+# Why the playlist did not play to its end.
+pub enum PlayError
+    BadTrack                    # a track that would not play
+        path: String
+        why: SourceError
+    Output(SinkError)           # the output stream failed
+
+impl PlayError
+    # One line for a person, naming the file when a file is to blame.
+    pub fn describe(self: @PlayError) -> String
+        var out: String = string_new()
+        match self
+            BadTrack { path, why } =>
+                let reason: String = why.describe()
+                format_into(@&out, "{path.as_view()}: {reason.as_view()}")
+            Output(e) =>
+                let reason: String = e.describe()
+                format_into(@&out, "the audio output failed: {reason.as_view()}")
+        out
+
+# Where the status goes and the keys come from.
+pub struct Console
+    keys: Option<KeyReader>     # the terminal's keys; None without one
+    status: Fd                  # where the status line is written
+    live: bool                  # `status` is a terminal: the line redraws in place
+    shown: String               # the status line as last drawn
+    logged: Option<i64>         # without a terminal, the track last named
+
+impl Console
+    # A console that reads `keys`, when given, and writes the status to
+    # `status`: redrawn in place when `live`, else a line per track.
+    pub fn new(keys: Option<KeyReader>, status: Fd, live: bool) -> Console
+        Console { keys: keys, status: status, live: live, shown: string_new(), logged: None }
+
+    # What the key typed within `wait_ms`, if any, asks of `player`. Input
+    # that ends or fails leaves the console with no keys.
+    fn poll(self: @&Console, player: @Player, wait_ms: i32) -> Control
+        let polled: Result<Option<Key>, InputEnd> = match @&self.keys
+            Some(reader) => reader.poll_key(wait_ms)
+            None => return Control.Ignore
+        match polled
+            Ok(key) =>
+                match key
+                    Some(k) => control_for(k, player)
+                    None => Control.Ignore
+            Err(_) =>
+                self.keys = None
+                Control.Ignore
+
+    # Bring the status up to date with `player`. A status that does not
+    # write is not worth stopping the music for.
+    fn show(self: @&Console, player: @Player)
+        if self.live
+            let line: String = status_line(player)
+            if line.as_view().eq(self.shown.as_view())
+                return
+            self.write(CLEAR_LINE)
+            self.write(line.as_view())
+            self.shown = line
+            return
+        if player.transport.duration == 0
+            return
+        let current: Option<i64> = player.playlist.current()
+        if same_track(self.logged, current)
+            return
+        self.logged = current
+        let line: String = track_line(player)
+        self.write(line.as_view())
+        self.write("\n")
+
+    # End the status line, so what follows starts on a line of its own.
+    fn finish(self: @&Console)
+        if self.live and self.shown.len() > 0
+            self.write("\n")
+
+    fn write(self: @Console, text: StrView)
+        match self.status.write_str(text)
+            Ok(_) => pass
+            Err(_) => pass
+
+# Play `files` in order into `out` until the last one ends, then drain it;
+# or until the console's keys quit, which drops what is still queued.
+# BadTrack names the first file that would not play; Output, the stream's
+# failure.
+pub fn play<O: PcmOut>(files: [StrView], out: O, console: @&Console) -> Result<(), PlayError>
+    var player = Player.new()
+    for f in files
+        player.add(Track.new(f, None))
+    var deck = file_deck(out)
+    match deck.send(@&player, Msg.Play)
+        Ok(_) => pass
+        Err(e) => return Err(play_error(e, @player))
+    var wait: i32 = 0
+    loop
+        match console.poll(@player, wait)
+            Send(msg) =>
+                match deck.send(@&player, msg)
+                    Ok(_) => pass
+                    Err(e) => return Err(play_error(e, @player))
+            Quit =>
+                console.finish()
+                return Ok(())
+            Ignore => pass
+        let pumped: Pumped = match deck.pump(@&player)
+            Ok(p) => p
+            Err(e) =>
+                console.finish()
+                return Err(play_error(e, @player))
+        console.show(@player)
+        match pumped
+            Wrote(_) => wait = 0
+            Idle =>
+                match player.transport.state
+                    Stopped => break
+                    Playing | Paused => wait = PAUSED_WAIT_MS
+    console.finish()
+    match deck.sink_mut().drain()
+        Ok(_) => Ok(())
+        Err(e) => Err(PlayError.Output(e))
+
+# A deck that plays files into `out`, BLOCK_MS a pump, after PREROLL_MS.
+fn file_deck<O: PcmOut>(out: O) -> Deck<FileSource, FileOpener, StreamSink<O>>
+    let block_frames: i64 = FRAME_RATE * BLOCK_MS / MS_PER_SECOND
+    let preroll_frames: i64 = FRAME_RATE * PREROLL_MS / MS_PER_SECOND
+    Deck.new(FileOpener.new(), StreamSink.with_preroll(out, preroll_frames), block_frames)
+
+# `e` as a PlayError, naming the player's current track for a source's.
+fn play_error(e: DeckError, player: @Player) -> PlayError
+    match e
+        Source(why) => PlayError.BadTrack { path: string_from(current_path(player)), why: why }
+        Sink(why) => PlayError.Output(why)
+        NoSuchTrack(_) => unreachable("the deck opens only the playlist's own tracks")
+
+# The path of `player`'s current track; empty for an empty playlist.
+fn current_path(player: @Player) -> StrView
+    let index: i64 = match player.playlist.current()
+        Some(i) => i
+        None => return ""
+    match player.playlist.track(index)
+        Some(t) => t.path()
+        None => ""
+
+# Whether `a` and `b` name the same track, or are both no track.
+fn same_track(a: Option<i64>, b: Option<i64>) -> bool
+    match a
+        Some(x) =>
+            match b
+                Some(y) => x == y
+                None => false
+        None => b.is_none()
