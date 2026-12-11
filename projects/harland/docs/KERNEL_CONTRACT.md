@@ -728,7 +728,7 @@ this table lists exactly its variants (checked by
 | -12 | ENOMEM | NoMem | Out of memory |
 | -13 | EACCES | Acces | Access denied |
 | -14 | EFAULT | Fault | Bad address |
-| -16 | EBUSY | Busy | Busy (another process holds the device) |
+| -16 | EBUSY | Busy | Busy (another process holds the device; a range a live VM maps) |
 | -17 | EEXIST | Exist | Already exists |
 | -18 | EXDEV | Xdev | Cross-device link (a rename between /var and the rest) |
 | -19 | ENODEV | NoDev | No such device |

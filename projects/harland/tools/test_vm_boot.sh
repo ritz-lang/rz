@@ -3,7 +3,7 @@
 #
 # The kernel's boot-test mode runs a one-page guest: it prints through a
 # Write hypercall, sleeps on the one-shot timer, halts, tries a hypercall
-# the owner may not make, then touches an unmapped guest address. The
+# the hypercall table refuses, then touches an unmapped guest address. The
 # owner is still alive after that last run ends the VM. A CPU without SVM
 # logs no vm line; this boot forces TCG's qemu64 with svm and npt, because
 # KVM on this host is the host CPU and that CPU has no SVM.
