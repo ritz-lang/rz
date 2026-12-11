@@ -36,7 +36,7 @@ def _code(path):
 
 
 def _fn_body(src, name):
-    m = re.search(rf"^(?:pub )?fn {name}(?:<[^>]*>)?\(.*?(?=^\S)", src + "\nEND", re.M | re.S)
+    m = re.search(rf"^(?:pub )?fn {name}(?:<[^>]*>)?\(.*?(?=^[^\s)])", src + "\nEND", re.M | re.S)
     assert m, f"no fn {name}"
     return m.group(0)
 

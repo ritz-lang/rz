@@ -1,4 +1,4 @@
-# The virtio-net Nic (AGAST #4734, #4875; harland docs/RING1_DRIVER.md
+# The virtio-net NIC (AGAST #4734, #4875; harland docs/RING1_DRIVER.md
 # sections 6-8, docs/RING2_NET.md "Drivers inside netd (D9)")
 #
 # The virtio-net driver as a library linked into /bin/netd (D9): the
@@ -11,9 +11,9 @@
 # DRIVER_OK.
 #
 # The frames do not move through a copy (RING2_NET.md, the descriptor
-# ownership rules): rx_poll hands out the bytes where the device wrote them
+# ownership rules): rx_burst hands out the bytes where the device wrote them
 # and the buffer is reposted only on rx_release; tx_buffer hands out a
-# buffer the stack builds a frame in, and tx_submit writes the header in
+# buffer the stack builds a frame in, and tx_burst writes the header in
 # front of it. VirtioNic.layout is the bring-up without registers, so
 # test/test_virtio.ritz drives the queues against a "device" that is stores
 # to the used ring; its doorbells are counted, not written.
@@ -22,9 +22,10 @@ import driver_abi.boot { DriverBoot, DriverWindow, DRIVER_BOOT_MAGIC, DRIVER_BOO
 import driver_abi.dma { DMA_ALLOC_MAX }
 import driver_abi.link { NetInfo, NETDEV_TYPE_VIRTIO, ETH_HEADER_LEN }
 import virtio_abi.features { VIRTIO_F_VERSION_1, VIRTIO_F_ACCESS_PLATFORM, virtio_driver_features, virtio_features_lo, virtio_features_hi, virtio_features_join }
+import virtio_abi.virtq { TX_SLOTS_MAX }
 import virtio_abi.virtq { Virtqueue, VringDesc, VringAvail, VringUsedElem, TxSlots, VIRTQ_MAX_SIZE, VRING_DESC_F_WRITE, virtq_ring_bytes, virtq_init, virtq_desc_phys, virtq_avail_phys, virtq_used_phys, vq_alloc_desc, vq_free_desc, vq_get_desc, vq_submit, vq_get_used, vq_peek_used, tx_slots_init, tx_slots_take, tx_slots_post, tx_slots_release, vq_reclaim_tx }
 import netstack.checksum { inet_finish }
-import nic.nic { Nic, IrqOn, RxFrame, TxFrame, DmaRun, MacAddr, ipv6_all_nodes_mac }
+import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, DmaRun, MacAddr, ipv6_all_nodes_mac }
 import ritzlib.span
 
 # ============================================================================
@@ -397,7 +398,7 @@ pub struct VirtioNic
     # Each queue's doorbell: notify + queue_notify_off * notify_multiplier.
     rx_doorbell: u64
     tx_doorbell: u64
-    # A buffer was reposted or submitted since the last tx_kick.
+    # A buffer was reposted or submitted since the last kick.
     rx_due: bool
     tx_due: bool
     # Doorbells rung, and frames handled, since layout().
@@ -405,6 +406,8 @@ pub struct VirtioNic
     tx_kicks: u64
     rx_dropped: u64                  # completions with no frame (RxBad)
     tx_refused: u64                  # submits of a runt or overlong frame
+    # Buffer b is handed out by tx_buffer and not yet sent or returned.
+    tx_held: [TX_SLOTS_MAX]bool
     # Group joins and leaves. The device's RX filter is all-multicast (see
     # join_multicast), so these count the calls and write no register.
     mc_joins: u64
@@ -441,6 +444,8 @@ impl VirtioNic
         if (tx_num as u32) < tx_count
             tx_count = tx_num as u32
         tx_slots_init(@self.q.tx_slots, tx_count)
+        for b in 0..TX_SLOTS_MAX
+            self.tx_held[b] = false
         self.q.hdr = vnet_hdr_len(true)
         self.info = info
         self.mac = info.mac
@@ -474,7 +479,7 @@ impl VirtioNic
     # without it the device would DMA to guest-physical addresses, not
     # these IOVAs) and MAC, plus STATUS and MTU when offered; FEATURES_OK;
     # both queues laid over their runs and programmed, each signalling its
-    # MSI-X index; DRIVER_OK. Every RX buffer is posted; the first tx_kick
+    # MSI-X index; DRIVER_OK. Every RX buffer is posted; the first kick
     # notifies the RX queue.
     pub fn up(self: @&VirtioNic, r: VirtioRegs, dma: VirtioDma, msix: VirtioMsix) -> Result<VirtioUp, VirtioUpError>
         self.regs = r
@@ -513,10 +518,10 @@ impl VirtioNic
         self.rx_due = true
 
     # A TX buffer handed out and not sent goes back: its descriptor to the
-    # free list, its slot free.
+    # free list, its slot free. A descriptor no slot holds is left alone.
     fn tx_unsent(self: @&VirtioNic, d: u16)
-        tx_slots_release(@self.q.tx_slots, d)
-        vq_free_desc(@self.q.tx, d)
+        if tx_slots_release(@self.q.tx_slots, d)
+            vq_free_desc(@self.q.tx, d)
 
     fn link_up(self: @VirtioNic) -> bool
         if self.regs.device == 0
@@ -527,13 +532,11 @@ impl VirtioNic
             return true
         (rd16(self.regs.device + NET_CFG_STATUS) & NET_STATUS_LINK_UP) != 0
 
-impl Nic for VirtioNic
     # The next completed RX buffer's frame, header stripped, in the buffer.
     # A completion with no frame (RxBad) is counted and its buffer reposted
-    # at once; one whose id or address names no buffer is dropped.
-    fn rx_poll(self: @&VirtioNic) -> Option<RxFrame>
-        # The used idx the device stored is read before its elements.
-        fence()
+    # at once; one whose id or address names no buffer is dropped. The
+    # caller has fenced since the device stored the used idx.
+    fn rx_one(self: @&VirtioNic) -> Option<RxFrame>
         while true
             let elem: VringUsedElem = match vq_peek_used(@self.q.rx)
                 Some(e) => e
@@ -561,14 +564,58 @@ impl Nic for VirtioNic
                     self.rx_dropped = self.rx_dropped + 1
                     self.rx_post(d, b)
 
-    # Repost the frame's buffer on its descriptor; the next tx_kick tells
-    # the device.
-    fn rx_release(self: @&VirtioNic, f: RxFrame)
+    # Repost the frame's buffer on its descriptor; the next kick tells the
+    # device. A token that names no buffer is ignored.
+    fn rx_repost(self: @&VirtioNic, f: RxFrame)
         let d: u16 = token_desc(f.token)
         let b: u32 = token_buf(f.token)
         if d >= self.q.rx.num or b >= self.q.rx_pool.count
             return
         self.rx_post(d, b)
+
+    # Write the virtio-net header in front of the frame and make the
+    # descriptor available. A checksum hint (csum_start not zero) is
+    # NEEDS_CSUM at that offset; anything else is a zero header, which is a
+    # full checksum already in the frame. A frame not at the buffer's
+    # start, a runt (shorter than an Ethernet header) or a frame past the
+    # buffer is not sent: the buffer goes back.
+    fn tx_post(self: @&VirtioNic, f: TxFrame)
+        let d: u16 = token_desc(f.token)
+        let b: u32 = token_buf(f.token)
+        if d >= self.q.tx.num or b >= self.q.tx_slots.count or not self.tx_held[b]
+            return
+        self.tx_held[b] = false
+        let buf: [u8] = pool_buf(self.q.tx_pool, b)
+        let room: i64 = buf.len - self.q.hdr as i64
+        let start: u64 = buf.ptr as u64 + self.q.hdr as u64
+        let runt: bool = f.bytes.len < ETH_HEADER_LEN as i64
+        if f.bytes.ptr as u64 != start or runt or f.bytes.len > room
+            self.tx_refused = self.tx_refused + 1
+            self.tx_unsent(d)
+            return
+        vnet_hdr_store(buf[0..self.q.hdr as i64], f.csum_start, f.csum_off)
+        let desc: *VringDesc = vq_get_desc(@self.q.tx, d)
+        desc.addr = pool_buf_iova(self.q.tx_pool, b)
+        desc.len = self.q.hdr + f.bytes.len as u32
+        desc.flags = 0
+        desc.next = 0
+        vq_submit(@self.q.tx, d)
+        self.tx_due = true
+
+impl Queue for VirtioNic
+    # Up to frames.len completed RX frames, after one fence: the used idx
+    # the device stored is read before its elements.
+    fn rx_burst(self: @&VirtioNic, frames: [RxFrame]) -> i64
+        fence()
+        for i in 0..frames.len
+            match self.rx_one()
+                Some(f) => frames[i] = f
+                None => return i
+        frames.len
+
+    fn rx_release(self: @&VirtioNic, frames: [RxFrame])
+        for f in frames
+            self.rx_repost(f)
 
     # Reclaim what the device has sent, then a free buffer on a free
     # descriptor, or None with every buffer in flight. The buffer is
@@ -586,6 +633,7 @@ impl Nic for VirtioNic
                 vq_free_desc(@self.q.tx, d as u16)
                 return None
         tx_slots_post(@self.q.tx_slots, b, d as u16)
+        self.tx_held[b] = true
         let buf: [u8] = pool_buf(self.q.tx_pool, b)
         Some(TxFrame { bytes: buf[self.q.hdr as i64..buf.len], token: token_of(d as u16, b), csum_start: 0, csum_off: 0 })
 
@@ -606,35 +654,21 @@ impl Nic for VirtioNic
             return descs
         spare
 
-    # Write the virtio-net header in front of the frame's `len` bytes and
-    # make the descriptor available. A checksum hint (csum_start not zero)
-    # is NEEDS_CSUM at that offset; anything else is a zero header, which
-    # is a full checksum already in the frame. A runt (shorter than an
-    # Ethernet header) or a frame past the buffer is not sent: the buffer
-    # goes back.
-    fn tx_submit(self: @&VirtioNic, f: TxFrame, len: u32)
-        let d: u16 = token_desc(f.token)
-        let b: u32 = token_buf(f.token)
-        if d >= self.q.tx.num or b >= self.q.tx_slots.count
-            return
-        if len < ETH_HEADER_LEN or len as i64 > f.bytes.len
-            self.tx_refused = self.tx_refused + 1
+    fn tx_return(self: @&VirtioNic, frame: TxFrame)
+        let d: u16 = token_desc(frame.token)
+        let b: u32 = token_buf(frame.token)
+        if d < self.q.tx.num and b < self.q.tx_slots.count and self.tx_held[b]
+            self.tx_held[b] = false
             self.tx_unsent(d)
-            return
-        let buf: [u8] = pool_buf(self.q.tx_pool, b)
-        vnet_hdr_store(buf[0..self.q.hdr as i64], f.csum_start, f.csum_off)
-        let desc: *VringDesc = vq_get_desc(@self.q.tx, d)
-        desc.addr = pool_buf_iova(self.q.tx_pool, b)
-        desc.len = self.q.hdr + len
-        desc.flags = 0
-        desc.next = 0
-        vq_submit(@self.q.tx, d)
-        self.tx_due = true
+
+    fn tx_burst(self: @&VirtioNic, frames: [TxFrame])
+        for f in frames
+            self.tx_post(f)
 
     # One doorbell per queue with something new: RX buffers reposted, TX
     # frames submitted. The avail idx vq_submit stored is visible before
     # the doorbell. Without registers (host tests) it only counts.
-    fn tx_kick(self: @&VirtioNic)
+    fn kick(self: @&VirtioNic)
         if not self.rx_due and not self.tx_due
             return
         fence()
@@ -663,13 +697,14 @@ impl Nic for VirtioNic
 
     # Interrupt on the next used RX buffer, and on the next used TX buffer
     # when `on` says so. The flags are stored before the caller's next
-    # rx_poll reads the used idx (its fence): a buffer the device used
+    # rx_burst reads the used idx (its fence): a buffer the device used
     # before it saw the flag is found by that poll.
     fn irq_arm(self: @&VirtioNic, on: IrqOn)
         avail_interrupts(self.q.rx.avail, true)
         avail_interrupts(self.q.tx.avail, on == IrqOn.RxAndTx)
         fence()
 
+impl NicControl for VirtioNic
     # The link record: the MAC, link_up from the status register (a config
     # interrupt may mean it changed), the MTU.
     fn link(self: @VirtioNic) -> NetInfo

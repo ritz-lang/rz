@@ -14,7 +14,7 @@ import driver_abi.frame_ring { FRAME_MAX }
 import driver_abi.link { NetInfo, NetAddr, AddrSample, addr_sample }
 import driver_abi.spsc { FrameBytes }
 import driver_abi.wait { WaitEvent, WaitSource, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE, EVENT_ATTACH }
-import nic.nic { Nic, IrqOn, RxFrame, TxFrame }
+import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame }
 import nic.loopback { LoopNic, LOOP_CAP }
 import netstack.bytes { be16_get, be16_put, be32_get, be32_put }
 import netstack.ethernet { MacAddr, EtherType, ETH_PAYLOAD_OFF, mac_eq, mac_is_broadcast, eth_header_write }
@@ -45,10 +45,11 @@ import netstack.mcast { ALL_NODES, ALL_ROUTERS, solicited_node, multicast_mac }
 import ritzlib.net_addr { Ipv6Addr }
 import netstack.arp { ARP_RETRY_INTERVAL_MS, ARP_RETRY_LIMIT }
 import netstack.dhcp { DHCP_MAGIC, DhcpState }
+import test.support.svc { TestSvc, CountWake, at, host_reset }
 import system.netsvc {
-    NetSvc, Sent, SysLookup, PENDING_TX_CAP, WAIT_IDLE_MS, RX_BUDGET,
+    Sent, SysLookup, PENDING_TX_CAP, WAIT_IDLE_MS, RX_BUDGET,
     RX_FLUSHES, TX_KICK_BATCH, RX_REPOST_BATCH, BULK_BYTES, bulk_seen, PassPhases, pass_phases_new,
-    STREAM_NOTIFY, g_app_ping, tcp_hold_map,
+    STREAM_NOTIFY, tcp_hold_map,
     OWED_RETRY_MS, OWED_CAP, TCP_BACKLOG, TCP_RCV_CAP, addr_record,
     ICMPV6_ERROR_RATE, ICMPV6_ERROR_WINDOW_MS, PMTU_AGE_MS, IPV6_MIN_MTU,
 }
@@ -76,7 +77,7 @@ const UDP_AT: i64 = 14 + 20
 const PAYLOAD_AT: i64 = 14 + 20 + 8
 
 var g_page: [512]u64
-var g_svc: NetSvc<LoopNic>
+var g_svc: TestSvc
 var g_got: FrameBytes
 var g_frame: [2048]u8
 var g_held: [2048]u8
@@ -103,12 +104,12 @@ fn page() -> u64
 
 # A zeroed page and a service over it, on an empty loopback NIC with
 # TX_LIMIT TX buffers.
-fn fresh() -> @&NetSvc<LoopNic>
+fn fresh() -> @&TestSvc
     fresh_tx(TX_LIMIT)
 
 # The same with `tx_limit` TX buffers.
 [[test_helper]]
-fn fresh_tx(tx_limit: u32) -> @&NetSvc<LoopNic>
+fn fresh_tx(tx_limit: u32) -> @&TestSvc
     for i in 0..512
         g_page[i] = 0
     g_svc.nic.init(link_info(1), tx_limit)
@@ -116,17 +117,18 @@ fn fresh_tx(tx_limit: u32) -> @&NetSvc<LoopNic>
         Ok(_) => pass
         Err(_) =>
             assert false, "the holds map"
+    host_reset(@&g_svc)
     g_svc.init(page(), 0x1234)
     @&g_svc
 
 # ready + link up at `now`: one discover on the TX ring.
-fn started(now: u64) -> @&NetSvc<LoopNic>
+fn started(now: u64) -> @&TestSvc
     started_tx(now, TX_LIMIT)
 
-fn started_tx(now: u64, tx_limit: u32) -> @&NetSvc<LoopNic>
+fn started_tx(now: u64, tx_limit: u32) -> @&TestSvc
     let svc = fresh_tx(tx_limit)
     svc.ready(link_info(1))
-    svc.set_link(link_info(1), now)
+    at(svc, now).set_link(link_info(1))
     svc
 
 # The wire takes one sent frame into g_got (its buffer completes); its
@@ -298,22 +300,22 @@ fn filler(tag: u8) -> [u8]
     f[0..60]
 
 # The service bound: discover, offer -> request, ack. The lease is 3600 s.
-fn bound(now: u64) -> @&NetSvc<LoopNic>
+fn bound(now: u64) -> @&TestSvc
     bound_tx(now, TX_LIMIT)
 
-fn bound_tx(now: u64, tx_limit: u32) -> @&NetSvc<LoopNic>
+fn bound_tx(now: u64, tx_limit: u32) -> @&TestSvc
     let svc = started_tx(now, tx_limit)
     dhcp_bind(svc, now)
     svc
 
 # Offer, request, ack at `now`; the wire drained and the publish taken.
-fn dhcp_bind(svc: @&NetSvc<LoopNic>, now: u64)
+fn dhcp_bind(svc: @&TestSvc, now: u64)
     drv_take_all()
     drv_dhcp(2, 3600)
-    svc.service(now)
+    at(svc, now).service()
     drv_take_all()
     drv_dhcp(5, 3600)
-    svc.service(now)
+    at(svc, now).service()
     drv_take_all()
     svc.take_publish_due()
 
@@ -374,20 +376,20 @@ fn drv_sntp(originate: u64, stamp: u64) -> bool
 fn test_lease_option_42_arms_one_query_to_that_server() -> i32
     let svc = fresh()
     svc.ready(link_info(1))
-    svc.set_link(link_info(1), 0)
+    at(svc, 0).set_link(link_info(1))
     drv_take_all()
     drv_dhcp(2, 3600)
-    svc.service(1)
+    at(svc, 1).service()
     drv_take_all()
     if not drv_dhcp_ntp(3600, SERVER_IP)
         return 1
-    svc.set_now(0, None)
-    svc.service(2)
+    svc.clock.wall = None
+    at(svc, 2).service()
     # The query waits for ARP: the pass sent the request for the server.
     if drv_take() == 0
         return 2
     drv_arp(2, our_mac(), SERVER_IP, server_mac(), OUR_IP)
-    svc.service(3)
+    at(svc, 3).service()
     if drv_take() == 0 or not got_is_sntp_request()
         return 3
     if be32_get(got(), 14 + 16) != SERVER_IP
@@ -401,20 +403,20 @@ fn test_lease_option_42_arms_one_query_to_that_server() -> i32
 
 # Put `svc` in Bound with option 42 naming SERVER_IP, then resolve the
 # server's MAC and send the first query. Returns whether that worked.
-fn sntp_ready(svc: @&NetSvc<LoopNic>, wall: Option<u64>) -> bool
+fn sntp_ready(svc: @&TestSvc, wall: Option<u64>) -> bool
     svc.ready(link_info(1))
-    svc.set_link(link_info(1), 0)
+    at(svc, 0).set_link(link_info(1))
     drv_take_all()
     drv_dhcp(2, 3600)
-    svc.service(1)
+    at(svc, 1).service()
     drv_take_all()
     if not drv_dhcp_ntp(3600, SERVER_IP)
         return false
-    svc.set_now(0, wall)
-    svc.service(2)
+    svc.clock.wall = wall
+    at(svc, 2).service()
     drv_take()                       # the ARP request
     drv_arp(2, our_mac(), SERVER_IP, server_mac(), OUR_IP)
-    svc.service(3)
+    at(svc, 3).service()
     drv_take() > 0 and got_is_sntp_request()
 
 [[test]]
@@ -422,18 +424,18 @@ fn test_a_configured_server_is_used_when_option_42_is_absent() -> i32
     let svc = fresh()
     svc.set_ntp_server(Some(SERVER_IP))
     svc.ready(link_info(1))
-    svc.set_link(link_info(1), 0)
+    at(svc, 0).set_link(link_info(1))
     drv_take_all()
     drv_dhcp(2, 3600)
-    svc.service(1)
+    at(svc, 1).service()
     drv_take_all()
     # An ACK with no option 42; the configured server stands in.
     drv_dhcp(5, 3600)
-    svc.set_now(0, None)
-    svc.service(2)
+    svc.clock.wall = None
+    at(svc, 2).service()
     drv_take()                       # the ARP request
     drv_arp(2, our_mac(), SERVER_IP, server_mac(), OUR_IP)
-    svc.service(3)
+    at(svc, 3).service()
     if drv_take() == 0 or not got_is_sntp_request()
         return 1
     if be32_get(got(), 14 + 16) != SERVER_IP
@@ -448,39 +450,39 @@ fn test_a_valid_reply_steps_the_clock_without_a_wall_clock() -> i32
     let originate: u64 = got_sntp_transmit()
     if not drv_sntp(originate, NTP_2026 << 32)
         return 2
-    # An outstanding reply does not ask for the wall clock: only the next
-    # query does.
-    if svc.clock_due(3)
-        return 7
     # Ten milliseconds later (monotonic), with no wall clock: always step.
-    svc.set_now(10 * 1000000, None)
-    svc.service(4)
+    # The pass that takes the reply does not read the wall clock: only the
+    # next query does. The query left in the pass at 3 ms.
+    let reads: u64 = svc.clock.wall_reads
+    svc.clock.wall = None
+    at(svc, 3 + 10).service()
+    assert svc.clock.wall_reads == reads, "the reply's pass reads no wall clock"
     match svc.take_clock_step()
         Some(ns) =>
             let want: u64 = WALL_2026 * NS_PER_SEC
             if ns < want or ns > want + 11 * 1000000
                 return 3
         None => return 4
-    if svc.clock_due(5)
-        return 8
     # It is handed over once.
     if svc.take_clock_step().is_some()
         return 5
+    at(svc, 5).service()
+    assert svc.clock.wall_reads == reads, "no query due: no wall clock"
     0
 
 [[test]]
-fn test_an_outstanding_query_does_not_want_the_wall_clock() -> i32
+fn test_an_outstanding_query_does_not_read_the_wall_clock() -> i32
     let svc = fresh()
     if not sntp_ready(svc, Some(WALL_2026 * NS_PER_SEC))
         return 1
+    assert svc.clock.wall_reads == 1, "the query's pass read it, and only that pass"
     # The query is out and unanswered. Every pass until its reply or timeout
-    # must not ask for the wall clock: on netd's AP that read is a forwarded
+    # must not read the wall clock: on netd's AP that read is a forwarded
     # gettime, and a frame behind it waits for the BSP, which the busy-BSP
     # echo window cannot allow.
-    if svc.clock_due(3)
-        return 2
-    if svc.clock_due(1999)
-        return 3
+    at(svc, 4).service()
+    at(svc, 1999).service()
+    assert svc.clock.wall_reads == 1, "no read while the query is out"
     0
 
 [[test]]
@@ -497,8 +499,9 @@ fn test_the_reply_wall_clock_is_derived_from_the_query_anchor() -> i32
     let three_hundred_ms: u64 = 1288490189  # 0.3 s in NTP fraction
     if not drv_sntp(originate, (NTP_2026 << 32) | three_hundred_ms)
         return 2
-    svc.set_now(400 * 1000000, None)
-    svc.service(4)
+    svc.clock.wall = None
+    # The query left in the pass at 3 ms.
+    at(svc, 3 + 400).service()
     if svc.take_clock_step().is_some()
         return 3
     0
@@ -515,8 +518,8 @@ fn test_a_wall_clock_after_the_send_steps_to_the_server_instant() -> i32
     # server's: the step is to the server instant, never to a delay computed
     # across two epochs.
     let year_ns: u64 = 365 * 24 * 3600 * NS_PER_SEC
-    svc.set_now(10 * 1000000, Some(WALL_2026 * NS_PER_SEC - year_ns))
-    svc.service(4)
+    svc.clock.wall = Some(WALL_2026 * NS_PER_SEC - year_ns)
+    at(svc, 4).service()
     match svc.take_clock_step()
         Some(ns) =>
             let want: u64 = WALL_2026 * NS_PER_SEC
@@ -535,8 +538,8 @@ fn test_a_small_offset_with_a_wall_clock_is_left_alone() -> i32
     let fifty_ms: u64 = 214748365          # 0.05 s in NTP fraction
     if not drv_sntp(originate, (NTP_2026 << 32) | fifty_ms)
         return 2
-    svc.set_now(10 * 1000000, Some(WALL_2026 * NS_PER_SEC + 10 * 1000000))
-    svc.service(4)
+    svc.clock.wall = Some(WALL_2026 * NS_PER_SEC + 10 * 1000000)
+    at(svc, 3 + 10).service()
     # A ~45 ms offset is inside the 128 ms threshold: keep.
     if svc.take_clock_step().is_some()
         return 3
@@ -579,11 +582,11 @@ fn test_link_up_broadcasts_one_discover() -> i32
     # retransmit, 4 s +-1 s.
     if svc.pending_count() != 0
         return 5
-    let d = svc.deadline(100)
+    let d = at(svc, 100).deadline()
     if d < 3000 or d > 5000
         return 6
     # A second link-up snapshot starts nothing.
-    svc.set_link(link_info(1), 200)
+    at(svc, 200).set_link(link_info(1))
     if drv_take() != 0
         return 7
     0
@@ -592,13 +595,13 @@ fn test_link_up_broadcasts_one_discover() -> i32
 fn test_link_down_before_up_sends_nothing_and_waits_idle() -> i32
     let svc = fresh()
     svc.ready(link_info(0))
-    svc.set_link(link_info(0), 0)
+    at(svc, 0).set_link(link_info(0))
     if drv_take() != 0
         return 1
-    if svc.deadline(0) != WAIT_IDLE_MS
+    if at(svc, 0).deadline() != WAIT_IDLE_MS
         return 2
     # The link comes up later: discover.
-    svc.set_link(link_info(1), 500)
+    at(svc, 500).set_link(link_info(1))
     if drv_take() == 0 or not got_is_dhcp(1)
         return 3
     0
@@ -609,14 +612,14 @@ fn test_offer_and_ack_write_the_lease() -> i32
     drv_take_all()
     if not drv_dhcp(2, 3600)
         return 1
-    svc.service(10)
+    at(svc, 10).service()
     # The offer is answered with a broadcast request.
     if drv_take() == 0 or not got_is_dhcp(3) or got_ip_dst() != IPV4_BROADCAST
         return 3
     if svc.take_publish_due() and sample().generation != 2
         return 4
     drv_dhcp(5, 3600)
-    svc.service(20)
+    at(svc, 20).service()
     if svc.dhcp.state != DhcpState.Bound
         return 5
     let s = sample()
@@ -637,14 +640,14 @@ fn test_offer_and_ack_write_the_lease() -> i32
             if d != 10 + 1800000
                 return 10
         None => return 11
-    if svc.deadline(20) != WAIT_IDLE_MS
+    if at(svc, 20).deadline() != WAIT_IDLE_MS
         return 12
     0
 
 [[test]]
 fn test_link_down_publishes_a_cleared_record() -> i32
     let svc = bound(0)
-    svc.set_link(link_info(0), 50)
+    at(svc, 50).set_link(link_info(0))
     let s = sample()
     if s.generation != 6 or s.addr.configured != 0 or not bytes_are(s.addr.address, 0)
         return 1
@@ -696,7 +699,7 @@ fn test_a_tx_completion_alone_moves_the_queue_in_order() -> i32
     # The device completes one send (its interrupt); no RX frame arrives.
     drv_take()
     let rx_before = svc.counters.rx_frames
-    svc.service(0)
+    at(svc, 0).service()
     if svc.pending_count() != 1 or g_svc.nic.submitted != sent_before + 1
         return 1
     if svc.counters.rx_frames != rx_before
@@ -708,7 +711,7 @@ fn test_a_tx_completion_alone_moves_the_queue_in_order() -> i32
     # Complete the 30 fillers still ahead, then the queued ones leave in order.
     for i in 0..TX_LIMIT - 2
         drv_take()
-    svc.service(0)
+    at(svc, 0).service()
     if svc.pending_count() != 0
         return 4
     for tag in 1..4
@@ -729,7 +732,7 @@ fn test_every_buffer_busy_and_rx_full_still_fire_the_dhcp_retransmit() -> i32
     let first_deadline = match svc.dhcp.next_deadline()
         Some(d) => d
         None => 0
-    if first_deadline == 0 or svc.deadline(0) != first_deadline
+    if first_deadline == 0 or at(svc, 0).deadline() != first_deadline
         return 12
     # The wire stops completing: fill the rest of the buffers and some queue.
     for i in 0..TX_LIMIT - 1
@@ -745,13 +748,13 @@ fn test_every_buffer_busy_and_rx_full_still_fire_the_dhcp_retransmit() -> i32
         return 3
     let xid_before = svc.dhcp.xid
     # A pass before the deadline drains RX and sends nothing new.
-    svc.service(first_deadline - 1)
+    at(svc, first_deadline - 1).service()
     if svc.counters.rx_frames != LOOP_CAP as u64 or svc.pending_count() != 1
         return 4
     # RX is full again when the timer is due.
     for i in 0..LOOP_CAP
         drv_foreign(60)
-    svc.service(first_deadline)
+    at(svc, first_deadline).service()
     # The retransmit fired: a second discover, queued behind the filler,
     # and the next retransmit is armed past now.
     if svc.pending_count() != 2 or svc.dhcp.xid != xid_before
@@ -765,7 +768,7 @@ fn test_every_buffer_busy_and_rx_full_still_fire_the_dhcp_retransmit() -> i32
     # discover last.
     let rx_before = svc.counters.rx_frames
     drv_take_all()
-    svc.service(first_deadline + 1)
+    at(svc, first_deadline + 1).service()
     if svc.counters.rx_frames != rx_before or svc.pending_count() != 0
         return 9
     if drv_take() != 60 or got()[59] != 9
@@ -785,13 +788,13 @@ fn test_a_flood_stops_the_pass_at_its_last_flush_and_yields() -> i32
     drv_take_all()
     for i in 0..LOOP_CAP
         drv_foreign(60)
-    svc.service(1)
-    if svc.counters.rx_frames != (RX_BUDGET * RX_FLUSHES) as u64 or svc.deadline(1) != 0
+    at(svc, 1).service()
+    if svc.counters.rx_frames != (RX_BUDGET * RX_FLUSHES) as u64 or at(svc, 1).deadline() != 0
         return 1
     if not svc.yield_due() or not g_svc.nic.masked
         return 2
-    svc.service(2)
-    if svc.deadline(2) == 0 or svc.yield_due() or g_svc.nic.masked
+    at(svc, 2).service()
+    if at(svc, 2).deadline() == 0 or svc.yield_due() or g_svc.nic.masked
         return 3
     0
 
@@ -805,7 +808,7 @@ fn test_a_pass_drains_masked_and_arms_once_at_the_end() -> i32
     let arms: u64 = g_svc.nic.arms
     for i in 0..5
         drv_foreign(60)
-    svc.service(1)
+    at(svc, 1).service()
     if g_svc.nic.masks != masks + 1 or g_svc.nic.arms != arms + 1 or g_svc.nic.masked
         return 1
     if g_svc.nic.rx_unmasked != 0 or g_svc.nic.rx_waiting() != 0
@@ -820,20 +823,62 @@ fn test_a_pass_drains_masked_and_arms_once_at_the_end() -> i32
 fn test_the_budget_is_a_flush_point_not_a_stop() -> i32
     let svc = bound_tx(0, LOOP_CAP)
     drv_arp(1, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], PEER_IP, peer_mac(), OUR_IP)
-    svc.service(10)
+    at(svc, 10).service()
     drv_take_all()
     let kicks: u64 = g_svc.nic.kicks
     let frames: u64 = svc.counters.rx_frames
     let n: i64 = RX_BUDGET + 10
     for i in 0..n
         drv_ping(PEER_IP, peer_mac())
-    svc.service(20)
+    at(svc, 20).service()
     if svc.counters.rx_frames != frames + n as u64 or g_svc.nic.wire_count() != n as u32
         return 1
     if g_svc.nic.kicks != kicks + 2
         return 2
-    if svc.yield_due() or svc.deadline(20) == 0
+    if svc.yield_due() or at(svc, 20).deadline() == 0
         return 3
+    0
+
+# RX moves in bursts of at most a budget: the frames waiting are taken by
+# one rx_burst up to the flush point, the rest by the next, and each burst's
+# buffers go back in one rx_release.
+[[test]]
+fn test_a_pass_takes_waiting_frames_in_bursts_up_to_the_budget() -> i32
+    let svc = started(0)
+    drv_take_all()
+    let n: i64 = RX_BUDGET + 10
+    for i in 0..n
+        assert drv_foreign(60)
+    let frames: u64 = svc.counters.rx_frames
+    let bursts: u64 = g_svc.nic.rx_bursts
+    let releases: u64 = g_svc.nic.rx_releases
+    at(svc, 1).service()
+    assert svc.counters.rx_frames == frames + n as u64
+    assert g_svc.nic.rx_bursts == bursts + 2, "the budget's worth, then the rest"
+    assert g_svc.nic.rx_burst_max == RX_BUDGET
+    assert g_svc.nic.rx_releases == releases + 2, "one release per burst"
+    assert g_svc.nic.rx_waiting() == 0, "every buffer back"
+    0
+
+# The pending-TX queue leaves in one tx_burst once buffers are free, in
+# order, not a burst per frame.
+[[test]]
+fn test_queued_frames_leave_in_one_tx_burst() -> i32
+    let svc = fresh()
+    svc.ready(link_info(1))
+    for i in 0..TX_LIMIT
+        svc.send_frame(filler(0))
+    for tag in 1..6
+        assert svc.send_frame(filler(tag as u8)) == Sent.Queued
+    drv_take_all()
+    let bursts: u64 = g_svc.nic.tx_bursts
+    at(svc, 0).service()
+    assert svc.pending_count() == 0
+    assert g_svc.nic.tx_bursts == bursts + 1, "the queue's five frames in one burst"
+    assert g_svc.nic.tx_burst_max == 5
+    for tag in 1..6
+        assert drv_take() == 60
+        assert got()[59] == tag as u8, "in the order they were queued"
     0
 
 # #4876: the re-arm race. A frame that lands while the interrupt is
@@ -844,14 +889,14 @@ fn test_the_budget_is_a_flush_point_not_a_stop() -> i32
 fn test_a_frame_that_lands_in_the_rearm_is_taken_before_the_park() -> i32
     let svc = bound(0)
     drv_arp(1, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], PEER_IP, peer_mac(), OUR_IP)
-    svc.service(10)
+    at(svc, 10).service()
     drv_take_all()
     let masks: u64 = g_svc.nic.masks
     let arms: u64 = g_svc.nic.arms
     let frames: u64 = svc.counters.rx_frames
     drv_ping(PEER_IP, peer_mac())
     g_svc.nic.inject_at_arm(ping_frame(PEER_IP, peer_mac()))
-    svc.service(20)
+    at(svc, 20).service()
     if svc.counters.rx_frames != frames + 2 or g_svc.nic.wire_count() != 2
         return 1
     if g_svc.nic.masks != masks + 2 or g_svc.nic.arms != arms + 2 or g_svc.nic.masked
@@ -871,11 +916,11 @@ fn test_buffers_that_complete_in_the_rearm_take_the_waiting_sends() -> i32
     svc.ready(link_info(1))
     for i in 0..TX_LIMIT + 3
         svc.send_frame(filler(5))
-    svc.service(0)
+    at(svc, 0).service()
     if svc.pending_count() == 0
         return 1
     g_svc.nic.complete_at_arm = true
-    svc.service(1)
+    at(svc, 1).service()
     if svc.pending_count() != 0 or g_svc.nic.wire_count() == 0
         return 2
     # Nothing waits now: TX completions are not armed.
@@ -890,16 +935,16 @@ fn test_tx_completions_are_armed_only_while_a_send_waits() -> i32
     let svc = fresh()
     svc.ready(link_info(1))
     svc.send_frame(filler(1))
-    svc.service(0)
+    at(svc, 0).service()
     if g_svc.nic.tx_armed or g_svc.nic.masked
         return 1
     for i in 0..TX_LIMIT
         svc.send_frame(filler(2))
-    svc.service(1)
+    at(svc, 1).service()
     if svc.pending_count() == 0 or not g_svc.nic.tx_armed
         return 2
     drv_take_all()
-    svc.service(2)
+    at(svc, 2).service()
     if svc.pending_count() != 0 or g_svc.nic.tx_armed
         return 3
     0
@@ -913,7 +958,7 @@ fn test_rx_frames_are_released_in_the_pass_that_reads_them() -> i32
     for i in 0..3
         drv_foreign(60)
     drv_ping(PEER_IP, peer_mac())
-    svc.service(1)
+    at(svc, 1).service()
     if svc.counters.rx_frames != 4 or g_svc.nic.released != 4
         return 1
     if g_svc.nic.rx_waiting() != 0 or g_svc.nic.rx_out() != 0
@@ -928,10 +973,10 @@ fn test_a_pass_kicks_once_and_arms_the_interrupt() -> i32
     svc.ready(link_info(1))
     svc.send_frame(filler(1))
     svc.send_frame(filler(2))
-    svc.service(0)
+    at(svc, 0).service()
     if g_svc.nic.kicks != 1 or g_svc.nic.arms != 1
         return 1
-    svc.service(1)
+    at(svc, 1).service()
     if g_svc.nic.kicks != 1 or g_svc.nic.arms != 2
         return 2
     # A pass with RX and two sends: still one doorbell.
@@ -939,7 +984,7 @@ fn test_a_pass_kicks_once_and_arms_the_interrupt() -> i32
     drv_foreign(60)
     svc.send_frame(filler(3))
     svc.send_frame(filler(4))
-    svc.service(2)
+    at(svc, 2).service()
     if g_svc.nic.kicks != 2 or g_svc.nic.arms != 3
         return 3
     0
@@ -958,28 +1003,25 @@ fn test_a_pass_with_nothing_to_send_reposts_its_rx_buffers_before_the_park() -> 
     for round in 0..4
         for i in 0..RX_REPOST_BATCH - 1
             assert drv_foreign(60), "the device has a posted buffer"
-        svc.service(1 + round as u64)
+        at(svc, 1 + round as u64).service()
         assert g_svc.nic.rx_unposted() == 0, "every buffer reposted at the park"
     assert g_svc.nic.kicks == kicks, "no TX doorbell: nothing was sent"
     assert drv_ping(PEER_IP, peer_mac()), "the device still receives"
-    svc.service(10)
+    at(svc, 10).service()
     assert drv_take() > 0, "the ping is answered"
     0
 
 # A frame the seat held at the handoff goes through the stack, and its
-# buffer is reposted by the next doorbell like one rx_poll handed out.
+# buffer is reposted by the next doorbell like one rx_burst handed out.
 [[test]]
 fn test_an_adopted_rx_frame_is_read_and_reposted_at_the_doorbell() -> i32
     let svc = bound(0)
     drv_take_all()
     assert drv_ping(PEER_IP, peer_mac())
-    let f: RxFrame = match g_svc.nic.rx_poll()
-        Some(x) => x
-        None =>
-            assert false, "the injected ping"
-            return 1
+    var held: [1]RxFrame
+    assert g_svc.nic.rx_burst(@held) == 1, "the injected ping"
     let frames: u64 = svc.counters.rx_frames
-    svc.adopt_rx(f, 1)
+    at(svc, 1).adopt_rx(@held)
     assert svc.counters.rx_frames == frames + 1
     assert g_svc.nic.rx_unposted() == 1, "released, not yet reposted"
     svc.flush_doorbell()
@@ -998,12 +1040,12 @@ fn test_a_poll_pass_reposts_rx_buffers_by_the_batch() -> i32
     for round in 0..8
         for i in 0..RX_REPOST_BATCH
             assert drv_foreign(60), "the device has a posted buffer"
-        svc.poll(1 + round as u64)
+        at(svc, 1 + round as u64).poll()
         assert g_svc.nic.rx_unposted() < RX_REPOST_BATCH as u32, "a full batch is reposted"
     # Fewer than a batch wait for a later pass, or the poller's check.
     for i in 0..RX_REPOST_BATCH - 1
         assert drv_foreign(60), "the device has a posted buffer"
-    svc.poll(20)
+    at(svc, 20).poll()
     assert g_svc.nic.rx_unposted() == (RX_REPOST_BATCH - 1) as u32, "a short batch waits"
     svc.flush_doorbell()
     assert g_svc.nic.rx_unposted() == 0, "the check's flush reposts the tail"
@@ -1018,7 +1060,7 @@ fn test_a_reply_is_built_in_the_nics_buffer() -> i32
     drv_arp(1, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], PEER_IP, peer_mac(), OUR_IP)
     let before = svc.counters.tx_frames
     let copies = svc.counters.tx_copies
-    svc.service(1)
+    at(svc, 1).service()
     if svc.counters.tx_frames != before + 1 or g_svc.nic.wire_count() != 1
         return 1
     # Built where it was sent: no copy.
@@ -1042,12 +1084,12 @@ fn test_arp_request_for_us_is_answered_once_configured() -> i32
     drv_take_all()
     # Unconfigured: not answered.
     drv_arp(1, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], PEER_IP, peer_mac(), OUR_IP)
-    svc.service(1)
+    at(svc, 1).service()
     if drv_take() != 0
         return 1
     let b = bound(0)
     drv_arp(1, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], PEER_IP, peer_mac(), OUR_IP)
-    b.service(10)
+    at(b, 10).service()
     if drv_take() != 42 or be16_get(got(), 12) != 0x0806
         return 2
     if not mac_eq(got_mac(0), peer_mac()) or be16_get(got(), 14 + 6) != 2
@@ -1059,10 +1101,10 @@ fn test_echo_request_is_answered_through_a_cached_hop() -> i32
     let svc = bound(0)
     # The peer ARPs us first, so it is cached.
     drv_arp(1, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], PEER_IP, peer_mac(), OUR_IP)
-    svc.service(10)
+    at(svc, 10).service()
     drv_take_all()
     drv_ping(PEER_IP, peer_mac())
-    svc.service(20)
+    at(svc, 20).service()
     if drv_take() == 0 or be16_get(got(), 12) != 0x0800 or got()[14 + 9] != 1
         return 1
     if not mac_eq(got_mac(0), peer_mac()) or got_ip_dst() != PEER_IP
@@ -1077,14 +1119,14 @@ fn test_echo_reply_waits_for_arp_and_leaves_on_the_reply() -> i32
     let svc = bound(0)
     # An uncached requester: the reply waits and a broadcast request goes.
     drv_ping(PEER_IP, peer_mac())
-    svc.service(10)
+    at(svc, 10).service()
     if drv_take() != 42 or not mac_is_broadcast(got_mac(0)) or be16_get(got(), 14 + 6) != 1
         return 1
     if drv_take() != 0
         return 2
     # The ARP reply resolves the hop and releases the echo reply.
     drv_arp(2, our_mac(), PEER_IP, peer_mac(), OUR_IP)
-    svc.service(20)
+    at(svc, 20).service()
     if drv_take() == 0 or got()[14 + 20] != 0 or not mac_eq(got_mac(0), peer_mac())
         return 3
     0
@@ -1093,19 +1135,19 @@ fn test_echo_reply_waits_for_arp_and_leaves_on_the_reply() -> i32
 fn test_arp_give_up_drops_the_waiting_frame() -> i32
     let svc = bound(0)
     drv_ping(PEER_IP, peer_mac())
-    svc.service(10)
+    at(svc, 10).service()
     drv_take_all()
     # The ARP timer is the nearest deadline.
-    if svc.deadline(10) != ARP_RETRY_INTERVAL_MS
+    if at(svc, 10).deadline() != ARP_RETRY_INTERVAL_MS
         return 1
     var now: u64 = 10
     for i in 0..ARP_RETRY_LIMIT
         now += ARP_RETRY_INTERVAL_MS
-        svc.service(now)
+        at(svc, now).service()
         if drv_take() != 42
             return 2
     now += ARP_RETRY_INTERVAL_MS
-    svc.service(now)
+    at(svc, now).service()
     if drv_take() != 0 or svc.counters.arp_drops != 1
         return 3
     0
@@ -1119,7 +1161,7 @@ fn test_foreign_and_unbound_frames_are_dropped() -> i32
     match udp_frame_write(f, server_link(), our_mac(), SERVER_IP, OUR_IP, 4000, 5000, body)
         Ok(len) => drv_publish(f[0..len])
         Err(_) => return 1
-    svc.service(10)
+    at(svc, 10).service()
     if svc.counters.rx_drops != 1 or svc.counters.udp_unbound != 1
         return 2
     if drv_take() != 0
@@ -1154,7 +1196,7 @@ const APP_PID: u32 = 77
 
 # A fresh exchange at g_app, the app's halves over it, and the service
 # attached to it as APP_H for process APP_PID.
-fn app_attach(svc: @&NetSvc<LoopNic>) -> u64
+fn app_attach(svc: @&TestSvc) -> u64
     let r: u64 = @g_app as u64
     zero_app(r)
     g_req = AppProducer.new(app_req_ring(r))
@@ -1223,9 +1265,9 @@ fn test_attach_drains_a_request_published_before_it() -> i32
     if not svc.attach(APP_H, r, APP_PID)
         return 2
     # Attach alone asks for a pass before the park.
-    if svc.deadline(0) != 0
+    if at(svc, 0).deadline() != 0
         return 3
-    svc.service(1)
+    at(svc, 1).service()
     if not app_event() or not ev_is(EV_BOUND, 1, 0) or g_evd.handle != 1 or g_evd.port != 5000
         return 4
     # One notify: DATA for the event, SPACE for the consumed request.
@@ -1250,7 +1292,7 @@ fn test_second_bind_is_exist_and_allocates_no_handle() -> i32
     app_bind(2, 5000)
     app_bind(3, 67)
     app_bind(4, 5001)
-    svc.service(1)
+    at(svc, 1).service()
     if not app_event() or not ev_is(EV_BOUND, 1, 0) or g_evd.handle != 1
         return 1
     if not app_event() or not ev_is(EV_ERROR, 2, -17) or g_evd.handle != 0
@@ -1268,13 +1310,13 @@ fn test_repeated_close_and_rebind() -> i32
     var id: u32 = 1
     for round in 0..3
         app_bind(id, 5000)
-        svc.service(1)
+        at(svc, 1).service()
         if not app_event() or not ev_is(EV_BOUND, id, 0) or g_evd.handle != round as u32 + 1
             return 1
         let h = g_evd.handle
         app_close(id + 1, h)
         app_close(id + 2, h)
-        svc.service(1)
+        at(svc, 1).service()
         if not app_event() or not ev_is(EV_CLOSED, id + 1, 0) or g_evd.handle != h
             return 2
         # The second close of the same handle is BadF.
@@ -1283,7 +1325,7 @@ fn test_repeated_close_and_rebind() -> i32
         id += 3
     # A closed port takes no datagram.
     drv_udp(4000, 5000, "x")
-    svc.service(2)
+    at(svc, 2).service()
     if app_event() or svc.counters.udp_unbound != 1
         return 4
     0
@@ -1293,20 +1335,20 @@ fn test_datagram_is_delivered_with_its_peer() -> i32
     let svc = bound(0)
     app_attach(svc)
     app_bind(1, 5000)
-    svc.service(1)
+    at(svc, 1).service()
     app_event()
     svc.take_notify()
+    let wakes: u64 = svc.wake.wakes
     drv_udp(4000, 5000, "hello")
-    svc.service(2)
+    at(svc, 2).service()
     if not app_event() or not ev_is(EV_DATAGRAM, 0, 0) or g_evd.handle != 1 or g_evd.port != 4000 or g_evd.length != 5
         return 1
     if not bytes_are(desc_ip(g_evd), PEER_IP) or g_evbuf[0] != 'h' as u8 or g_evbuf[4] != 'o' as u8
         return 2
-    match svc.take_notify()
-        Some(n) =>
-            if n.bits != EVENT_DATA
-                return 3
-        None => return 4
+    # The burst woke the app from inside the pass, which took the notify.
+    assert svc.wake.wakes == wakes + 1, "one wake for the datagram"
+    assert svc.wake.bits == EVENT_DATA
+    assert svc.take_notify().is_none(), "nothing left for the pass end"
     0
 
 [[test]]
@@ -1314,7 +1356,7 @@ fn test_full_event_ring_still_fits_a_reply() -> i32
     let svc = bound(0)
     app_attach(svc)
     app_bind(1, 5000)
-    svc.service(1)
+    at(svc, 1).service()
     app_event()
     # The app stops reading. One service pass takes RX_BUDGET frames, so
     # the inject keeps pace with that. APP_DEPTH datagrams: the ring posts
@@ -1327,7 +1369,7 @@ fn test_full_event_ring_still_fits_a_reply() -> i32
             drv_udp(4000, 5000, "d")
             n += 1
             sent += 1
-        svc.service(2)
+        at(svc, 2).service()
     let a = match svc.app_slot(APP_H)
         Some(s) => s
         None => 0
@@ -1335,7 +1377,7 @@ fn test_full_event_ring_still_fits_a_reply() -> i32
         return 1
     # The reply still fits, in the last slot.
     app_close(2, 1)
-    svc.service(3)
+    at(svc, 3).service()
     for i in 0..APP_DEPTH - 1
         if not app_event() or g_evd.kind != EV_DATAGRAM
             return 2
@@ -1361,14 +1403,14 @@ fn test_owed_reply_waits_for_an_event_slot() -> i32
             if not app_bind(id, (6000 + id) as u16)
                 return 1
             id += 1
-        svc.service(1)
+        at(svc, 1).service()
     var extra: u32 = 0
     while extra < owed
         if not app_bind(id, (6000 + id) as u16)
             return 1
         id += 1
         extra += 1
-    svc.service(1)
+    at(svc, 1).service()
     if not app_bind(id, (6000 + id) as u16)
         return 1
     let a = match svc.app_slot(APP_H)
@@ -1379,7 +1421,7 @@ fn test_owed_reply_waits_for_an_event_slot() -> i32
     # The owed replies keep SPACE in the mask and the wait short.
     var srcs: [5]WaitSource
     svc.app_sources(@srcs)
-    if srcs[0].mask != (EVENT_DATA | EVENT_SPACE) or svc.deadline(1) != OWED_RETRY_MS
+    if srcs[0].mask != (EVENT_DATA | EVENT_SPACE) or at(svc, 1).deadline() != OWED_RETRY_MS
         return 3
     # Reading the ring posts the owed replies in order, then the 65th.
     var want: u32 = 1
@@ -1388,7 +1430,7 @@ fn test_owed_reply_waits_for_an_event_slot() -> i32
             if g_evd.id != want
                 return 4
             want += 1
-        svc.service(2)
+        at(svc, 2).service()
     if want != depth + owed + 2 or svc.apps[a].owed_count != 0
         return 5
     0
@@ -1406,7 +1448,7 @@ fn test_bad_appdesc_is_skipped() -> i32
     (*descs)[0].flags = 1
     g_req.commit()
     app_bind(2, 5001)
-    svc.service(1)
+    at(svc, 1).service()
     let a = match svc.app_slot(APP_H)
         Some(s) => s
         None => 0
@@ -1429,7 +1471,7 @@ fn test_overfull_request_ring_closes_that_attachment_only() -> i32
     # APP_H's app stores an impossible write_idx.
     let ctrl = (@g_app as u64) as *u64
     atomic_store(ctrl, APP_REQ_DEPTH + 1)
-    svc.service(1)
+    at(svc, 1).service()
     if svc.app_slot(APP_H).is_some() or svc.app_count() != 1
         return 2
     match svc.take_revoke()
@@ -1443,7 +1485,7 @@ fn test_overfull_request_ring_closes_that_attachment_only() -> i32
     g_req = AppProducer.new(app_req_ring(r2))
     g_ev = AppConsumer.new(app_ev_ring(r2))
     app_bind(1, 5000)
-    svc.service(2)
+    at(svc, 2).service()
     if not app_event() or not ev_is(EV_BOUND, 1, 0)
         return 6
     0
@@ -1453,7 +1495,7 @@ fn test_peer_close_detaches_and_frees_its_ports() -> i32
     let svc = bound(0)
     app_attach(svc)
     app_bind(1, 5000)
-    svc.service(1)
+    at(svc, 1).service()
     var evs: [1]WaitEvent
     evs[0] = WaitEvent { handle: APP_H, bits: EVENT_PEER_CLOSE, grant: 0 }
     svc.app_wake(@evs)
@@ -1467,7 +1509,7 @@ fn test_peer_close_detaches_and_frees_its_ports() -> i32
     # A new attachment can bind the port, and its handles start at 1.
     app_attach(svc)
     app_bind(1, 5000)
-    svc.service(2)
+    at(svc, 2).service()
     if not app_event() or not ev_is(EV_BOUND, 1, 0) or g_evd.handle != 1
         return 4
     0
@@ -1490,7 +1532,7 @@ fn test_malformed_stream_requests_answer_inval() -> i32
     # CONNECT with no peer, WRITE with no handle: Inval, still answered.
     app_req(APP_CONNECT, 1, 0, 80, no_addr(), none[0..0])
     app_req(APP_WRITE, 2, 0, 0, no_addr(), none[0..0])
-    svc.service(1)
+    at(svc, 1).service()
     if not app_event() or not ev_is(EV_ERROR, 1, -22)
         return 1
     if not app_event() or not ev_is(EV_ERROR, 2, -22)
@@ -1502,18 +1544,18 @@ fn test_send_to_wraps_udp_ipv4_ethernet() -> i32
     let svc = bound(0)
     app_attach(svc)
     app_bind(1, 5000)
-    svc.service(1)
+    at(svc, 1).service()
     app_event()
     let body: [u8] = "abc"
     let peer = app_addr_v4([10, 0, 2, 3])
     if not app_req(APP_SEND_TO, 0, 1, 7000, peer, body)
         return 1
-    svc.service(2)
+    at(svc, 2).service()
     # The peer is not cached: one ARP request, the datagram waits.
     if drv_take() != 14 + 28 or drv_take() != 0
         return 2
     drv_arp(2, our_mac(), PEER_IP, peer_mac(), OUR_IP)
-    svc.service(3)
+    at(svc, 3).service()
     let n = drv_take()
     if n != PAYLOAD_AT + 3
         return 3
@@ -1535,14 +1577,14 @@ fn test_send_to_failures_count_in_send_drops_with_no_event() -> i32
     let peer = app_addr_v4([10, 0, 2, 3])
     # Handle 1 is not bound yet.
     app_req(APP_SEND_TO, 0, 1, 7000, peer, body)
-    svc.service(1)
+    at(svc, 1).service()
     app_bind(1, 5000)
-    svc.service(2)
+    at(svc, 2).service()
     app_event()
     # Over the MTU (1500 - 28).
     let big: [u8] = @g_frame
     app_req(APP_SEND_TO, 0, 1, 7000, peer, big[0..1473])
-    svc.service(3)
+    at(svc, 3).service()
     let a = match svc.app_slot(APP_H)
         Some(s) => s
         None => 0
@@ -1550,12 +1592,12 @@ fn test_send_to_failures_count_in_send_drops_with_no_event() -> i32
         return 1
     # ARP gives up on an unanswered hop: the waiting datagram is a drop.
     app_req(APP_SEND_TO, 0, 1, 7000, peer, body)
-    svc.service(4)
+    at(svc, 4).service()
     drv_take_all()
     var t: u64 = 4
     for i in 0..ARP_RETRY_LIMIT + 2
         t += ARP_RETRY_INTERVAL_MS
-        svc.service(t)
+        at(svc, t).service()
     if svc.apps[a].counters.send_drops != 3 or app_event()
         return 2
     0
@@ -1572,9 +1614,9 @@ fn app_ping(id: u32, body: [u8]) -> bool
     app_req(APP_PING, id, 0, 0, peer_addr(), body)
 
 # The peer ARPs us, so its MAC is cached; our ARP reply is taken.
-fn cache_peer(svc: @&NetSvc<LoopNic>, now: u64)
+fn cache_peer(svc: @&TestSvc, now: u64)
     drv_arp(1, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], PEER_IP, peer_mac(), OUR_IP)
-    svc.service(now)
+    at(svc, now).service()
     drv_take_all()
 
 # g_got is an echo request to the peer's MAC and address.
@@ -1606,12 +1648,12 @@ fn test_ping_to_a_quiet_peer_is_one_eio_and_a_send_to_passes_it() -> i32
     cache_peer(svc, 10)
     app_attach(svc)
     app_bind(1, 5000)
-    svc.service(20)
+    at(svc, 20).service()
     app_event()
     # A ping, and a datagram behind it.
     app_ping(2, "abc")
     app_req(APP_SEND_TO, 0, 1, 7000, peer_addr(), "xyz")
-    svc.service(100)
+    at(svc, 100).service()
     if drv_take() == 0 or not got_is_echo_request()
         return 1
     let id = got_echo_id()
@@ -1622,22 +1664,22 @@ fn test_ping_to_a_quiet_peer_is_one_eio_and_a_send_to_passes_it() -> i32
     if app_event()
         return 3
     # The deadline is the wait's.
-    if svc.deadline(100) != PING_DEADLINE_MS
+    if at(svc, 100).deadline() != PING_DEADLINE_MS
         return 4
-    svc.service(100 + PING_DEADLINE_MS - 1)
+    at(svc, 100 + PING_DEADLINE_MS - 1).service()
     if app_event()
         return 5
     # A reply taken in the pass that reaches the deadline is too late.
     drv_echo_reply(PEER_IP, id, seq, "abc")
-    svc.service(100 + PING_DEADLINE_MS)
+    at(svc, 100 + PING_DEADLINE_MS).service()
     if not app_event() or not ev_is(EV_ERROR, 2, -5) or app_event()
         return 6
     # No second echo, and a late reply is dropped.
     if drv_take() != 0
         return 7
     drv_echo_reply(PEER_IP, id, seq, "abc")
-    svc.service(1200)
-    svc.service(5000)
+    at(svc, 1200).service()
+    at(svc, 5000).service()
     if app_event() or drv_take() != 0
         return 8
     0
@@ -1648,7 +1690,7 @@ fn test_ping_reply_is_one_ev_ping_reply() -> i32
     cache_peer(svc, 10)
     app_attach(svc)
     app_ping(3, "abc")
-    svc.service(100)
+    at(svc, 100).service()
     if drv_take() == 0 or not got_is_echo_request()
         return 1
     let id = got_echo_id()
@@ -1656,20 +1698,20 @@ fn test_ping_reply_is_one_ev_ping_reply() -> i32
     # Another id, or another source, is not this echo's reply.
     drv_echo_reply(PEER_IP, id + 1, seq, "abc")
     drv_echo_reply(SERVER_IP, id, seq, "abc")
-    svc.service(300)
+    at(svc, 300).service()
     if app_event()
         return 2
     drv_echo_reply(PEER_IP, id, seq, "abc")
-    svc.service(600)
+    at(svc, 600).service()
     if not app_event() or not ev_is(EV_PING_REPLY, 3, 0) or g_evd.length != 3
         return 3
     if not bytes_are(desc_ip(g_evd), PEER_IP) or g_evbuf[0] != 'a' as u8 or g_evbuf[2] != 'c' as u8
         return 4
     # A duplicate reply and the deadline post nothing more.
     drv_echo_reply(PEER_IP, id, seq, "abc")
-    svc.service(700)
-    svc.service(100 + PING_DEADLINE_MS)
-    svc.service(5000)
+    at(svc, 700).service()
+    at(svc, 100 + PING_DEADLINE_MS).service()
+    at(svc, 5000).service()
     if app_event()
         return 5
     0
@@ -1679,21 +1721,21 @@ fn test_ping_deadline_starts_when_the_echo_is_published() -> i32
     let svc = bound(0)
     app_attach(svc)
     app_ping(4, "abc")
-    svc.service(0)
+    at(svc, 0).service()
     # The peer is not cached: an ARP request and no echo.
     if drv_take() != 14 + 28 or drv_take() != 0
         return 1
     # ARP resolves at 900: the echo goes, and its deadline starts then.
     drv_arp(2, our_mac(), PEER_IP, peer_mac(), OUR_IP)
-    svc.service(900)
+    at(svc, 900).service()
     if drv_take() == 0 or not got_is_echo_request() or drv_take() != 0
         return 2
-    if svc.deadline(900) != PING_DEADLINE_MS
+    if at(svc, 900).deadline() != PING_DEADLINE_MS
         return 3
-    svc.service(900 + PING_DEADLINE_MS - 1)
+    at(svc, 900 + PING_DEADLINE_MS - 1).service()
     if app_event()
         return 4
-    svc.service(900 + PING_DEADLINE_MS)
+    at(svc, 900 + PING_DEADLINE_MS).service()
     if not app_event() or not ev_is(EV_ERROR, 4, -5) or app_event()
         return 5
     0
@@ -1703,7 +1745,7 @@ fn test_ping_arp_give_up_is_one_eio_and_no_echo() -> i32
     let svc = bound(0)
     app_attach(svc)
     app_ping(5, "abc")
-    svc.service(0)
+    at(svc, 0).service()
     var now: u64 = 0
     for i in 0..ARP_RETRY_LIMIT + 1
         # Only ARP requests go out; no event while ARP retries.
@@ -1713,7 +1755,7 @@ fn test_ping_arp_give_up_is_one_eio_and_no_echo() -> i32
         if app_event()
             return 2
         now += ARP_RETRY_INTERVAL_MS
-        svc.service(now)
+        at(svc, now).service()
     if drv_take() != 0
         return 3
     if not app_event() or not ev_is(EV_ERROR, 5, -5) or app_event()
@@ -1725,7 +1767,7 @@ fn test_ping_arp_give_up_is_one_eio_and_no_echo() -> i32
         return 5
     # ARP answering late sends no echo and posts nothing.
     drv_arp(2, our_mac(), PEER_IP, peer_mac(), OUR_IP)
-    svc.service(now + 10)
+    at(svc, now + 10).service()
     if drv_take() != 0 or app_event()
         return 6
     0
@@ -1737,18 +1779,18 @@ fn test_second_ping_in_flight_is_inval() -> i32
     app_attach(svc)
     app_ping(1, "a")
     app_ping(2, "b")
-    svc.service(100)
+    at(svc, 100).service()
     # One echo; the second ping is answered at once.
     if drv_take() == 0 or not got_is_echo_request() or drv_take() != 0
         return 1
     if not app_event() or not ev_is(EV_ERROR, 2, -22) or app_event()
         return 2
-    svc.service(100 + PING_DEADLINE_MS)
+    at(svc, 100 + PING_DEADLINE_MS).service()
     if not app_event() or not ev_is(EV_ERROR, 1, -5) or app_event()
         return 3
     # Then the next ping is served.
     app_ping(3, "c")
-    svc.service(2000)
+    at(svc, 2000).service()
     if drv_take() == 0 or not got_is_echo_request()
         return 4
     0
@@ -1759,7 +1801,7 @@ fn test_ping_with_no_address_is_eio_at_once() -> i32
     drv_take_all()
     app_attach(svc)
     app_ping(1, "a")
-    svc.service(10)
+    at(svc, 10).service()
     if not app_event() or not ev_is(EV_ERROR, 1, -5) or app_event()
         return 1
     if drv_take() != 0
@@ -1772,7 +1814,7 @@ fn test_in_flight_ping_keeps_an_owed_slot() -> i32
     cache_peer(svc, 10)
     app_attach(svc)
     app_ping(1, "a")
-    svc.service(100)
+    at(svc, 100).service()
     drv_take_all()
     # The ping keeps one owed slot, so a pass posts OWED_CAP - 1 binds.
     # A short prime makes a whole number of those passes fill the ring;
@@ -1787,7 +1829,7 @@ fn test_in_flight_ping_keeps_an_owed_slot() -> i32
         next_id += 1
         nprime += 1
     if prime > 0
-        svc.service(200)
+        at(svc, 200).service()
     let batches: i64 = ((APP_DEPTH as i64) - prime) / batch
     var b: i64 = 0
     while b < batches
@@ -1797,7 +1839,7 @@ fn test_in_flight_ping_keeps_an_owed_slot() -> i32
                 return 1
             next_id += 1
             k += 1
-        svc.service(200 + b as u64)
+        at(svc, 200 + b as u64).service()
         b += 1
     var stuck: i64 = 0
     while stuck < batch
@@ -1805,13 +1847,13 @@ fn test_in_flight_ping_keeps_an_owed_slot() -> i32
             return 1
         next_id += 1
         stuck += 1
-    svc.service(300)
+    at(svc, 300).service()
     let a = match svc.app_slot(APP_H)
         Some(s) => s
         None => 0
     if svc.apps[a].owed_count != OWED_CAP - 1
         return 1
-    svc.service(100 + PING_DEADLINE_MS)
+    at(svc, 100 + PING_DEADLINE_MS).service()
     if svc.apps[a].owed_count != OWED_CAP
         return 2
     # In order: the binds, the ping's EIO, then the binds that waited.
@@ -1828,7 +1870,7 @@ fn test_in_flight_ping_keeps_an_owed_slot() -> i32
                 if g_evd.id != want
                     return 4
                 want += 1
-        svc.service(1200 + round as u64)
+        at(svc, 1200 + round as u64).service()
     if not eio or want != next_id
         return 5
     0
@@ -1839,7 +1881,7 @@ fn test_owed_ping_reply_is_the_only_terminal_event() -> i32
     cache_peer(svc, 10)
     app_attach(svc)
     app_ping(1, "abc")
-    svc.service(100)
+    at(svc, 100).service()
     if drv_take() == 0 or not got_is_echo_request()
         return 1
     let id = got_echo_id()
@@ -1849,11 +1891,11 @@ fn test_owed_ping_reply_is_the_only_terminal_event() -> i32
     for round in 0..2
         while app_bind(next_id, (6000 + next_id) as u16)
             next_id += 1
-        svc.service(200 + round as u64)
+        at(svc, 200 + round as u64).service()
     # The reply is owed behind a full ring when the deadline passes.
     drv_echo_reply(PEER_IP, id, seq, "abc")
-    svc.service(300)
-    svc.service(100 + PING_DEADLINE_MS)
+    at(svc, 300).service()
+    at(svc, 100 + PING_DEADLINE_MS).service()
     var replies: u32 = 0
     var errors: u32 = 0
     for round in 0..8
@@ -1863,7 +1905,7 @@ fn test_owed_ping_reply_is_the_only_terminal_event() -> i32
                     replies += 1
                 else
                     errors += 1
-        svc.service(2000 + round as u64)
+        at(svc, 2000 + round as u64).service()
     if replies != 1 or errors != 0
         return 2
     0
@@ -1881,27 +1923,21 @@ fn test_address_is_the_bound_lease_only() -> i32
             if a != OUR_IP
                 return 2
         None => return 3
-    b.set_link(link_info(0), 50)
+    at(b, 50).set_link(link_info(0))
     match b.address()
         Some(_) => return 4
         None => pass
     0
 
-var g_phase_mark: u64 = 0
-
-# A test clock: ten cycles each time a phased pass asks where it is.
-fn phase_mark() -> u64
-    g_phase_mark += 10
-    g_phase_mark
-
 # An empty pass records one slice of the clock in each section, and the
-# receive poll that found nothing is its own slice.
+# receive burst that found nothing is its own slice. The test clock moves
+# ten cycles each time the pass asks where it is.
 [[test]]
 fn test_poll_phased_splits_an_empty_pass_into_seven_parts() -> i32
-    g_phase_mark = 0
     var phases: PassPhases = pass_phases_new()
     let svc = fresh()
-    let worked: bool = svc.poll_phased(0, @&phases, phase_mark)
+    svc.clock.cycle_step = 10
+    let worked: bool = svc.poll_phased(@&phases)
     assert not worked, "an empty pass finds nothing"
     assert phases.polls == 1, "one pass"
     assert phases.empty_peeks == 1, "one empty receive poll"
@@ -1946,33 +1982,33 @@ fn test_xfer_account_starts_clear_and_bulk_seen_is_the_threshold() -> i32
 fn test_a_poll_holds_a_short_burst_and_rings_a_full_batch() -> i32
     let svc = bound(0)
     drv_arp(1, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], PEER_IP, peer_mac(), OUR_IP)
-    svc.service(10)
+    at(svc, 10).service()
     drv_take_all()
     let kicks: u64 = g_svc.nic.kicks
     let short: i64 = TX_KICK_BATCH - 1
     for i in 0..short
         drv_ping(PEER_IP, peer_mac())
-    if not svc.poll(20)
+    if not at(svc, 20).poll()
         return 1
     if g_svc.nic.wire_count() != short as u32 or g_svc.nic.kicks != kicks
         return 2
-    if svc.poll(21)
+    if at(svc, 21).poll()
         return 3
     if g_svc.nic.kicks != kicks
         return 4
     # The park's re-arm announces the tail the polls held.
-    svc.service(22)
+    at(svc, 22).service()
     if g_svc.nic.kicks != kicks + 1
         return 5
     drv_take_all()
     let rung: u64 = g_svc.nic.kicks
     for i in 0..TX_KICK_BATCH
         drv_ping(PEER_IP, peer_mac())
-    if not svc.poll(30)
+    if not at(svc, 30).poll()
         return 6
     if g_svc.nic.wire_count() != TX_KICK_BATCH as u32 or g_svc.nic.kicks != rung + 1
         return 7
-    if svc.poll(31)
+    if at(svc, 31).poll()
         return 8
     if g_svc.nic.kicks != rung + 1
         return 9
@@ -1980,7 +2016,7 @@ fn test_a_poll_holds_a_short_burst_and_rings_a_full_batch() -> i32
     drv_take_all()
     let quiet: u64 = g_svc.nic.kicks
     drv_ping(PEER_IP, peer_mac())
-    if not svc.poll(40)
+    if not at(svc, 40).poll()
         return 10
     if g_svc.nic.kicks != quiet
         return 11
@@ -2000,20 +2036,20 @@ fn test_a_poll_holds_a_short_burst_and_rings_a_full_batch() -> i32
 fn test_a_poll_answers_an_echo_and_leaves_the_interrupt_masked() -> i32
     let svc = bound(0)
     drv_arp(1, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], PEER_IP, peer_mac(), OUR_IP)
-    svc.service(10)
+    at(svc, 10).service()
     drv_take_all()
     let masks: u64 = g_svc.nic.masks
     let arms: u64 = g_svc.nic.arms
     let kicks: u64 = g_svc.nic.kicks
     drv_ping(PEER_IP, peer_mac())
-    if not svc.poll(20)
+    if not at(svc, 20).poll()
         return 1
     if g_svc.nic.wire_count() != 1 or not g_svc.nic.masked
         return 2
     if g_svc.nic.masks != masks + 1 or g_svc.nic.arms != arms or g_svc.nic.kicks != kicks
         return 3
     drv_take_all()
-    if svc.poll(21)
+    if at(svc, 21).poll()
         return 4
     if g_svc.nic.masks != masks + 1 or g_svc.nic.arms != arms or g_svc.nic.kicks != kicks
         return 5
@@ -2024,15 +2060,15 @@ fn test_a_poll_answers_an_echo_and_leaves_the_interrupt_masked() -> i32
 [[test]]
 fn test_a_park_arms_and_the_next_poll_masks_once() -> i32
     let svc = bound(0)
-    svc.poll(1)
+    at(svc, 1).poll()
     let masks: u64 = g_svc.nic.masks
     let arms: u64 = g_svc.nic.arms
-    svc.service(2)
+    at(svc, 2).service()
     if g_svc.nic.masked or g_svc.nic.arms != arms + 1
         return 1
     let masks2: u64 = g_svc.nic.masks
-    svc.poll(3)
-    svc.poll(4)
+    at(svc, 3).poll()
+    at(svc, 4).poll()
     if not g_svc.nic.masked or g_svc.nic.masks != masks2 + 1 or g_svc.nic.arms != arms + 1
         return 2
     if masks2 != masks + 1
@@ -2046,14 +2082,14 @@ fn test_a_poll_takes_an_app_request_as_work() -> i32
     let svc = bound(0)
     if app_attach(svc) == 0
         return 1
-    svc.service(1)
+    at(svc, 1).service()
     while svc.take_notify().is_some()
         pass
-    if svc.poll(2)
+    if at(svc, 2).poll()
         return 2
     if not app_bind(7, 5001)
         return 3
-    if not svc.poll(3)
+    if not at(svc, 3).poll()
         return 4
     if not app_event() or not ev_is(EV_BOUND, 7, 0)
         return 5
@@ -2066,12 +2102,12 @@ fn test_a_poll_takes_an_app_request_as_work() -> i32
 fn test_a_timer_send_in_a_poll_is_work() -> i32
     let svc = started(0)
     drv_take_all()
-    let at: u64 = match svc.dhcp.next_deadline()
+    let due: u64 = match svc.dhcp.next_deadline()
         Some(d) => d
         None => return 1
-    if svc.poll(at - 1)
+    if at(svc, due - 1).poll()
         return 2
-    if not svc.poll(at)
+    if not at(svc, due).poll()
         return 3
     if drv_take() == 0 or not got_is_dhcp(1)
         return 4
@@ -2115,18 +2151,19 @@ fn is_missing(l: SysLookup) -> bool
 fn test_sys_net_lists_the_interface_the_arp_table_sockets_and_tcp() -> i32
     let svc = started(0)
     let out = sys_out()
-    if not is_listing(svc.sys_list("/sys/net", out, 0), "eth0/\narp\nndp\nsockets\ntcp\nprocs\n")
+    let top: StrView = "eth0/\narp\nndp\nsockets\ntcp\nprocs\n"
+    if not is_listing(at(svc, 0).sys_list("/sys/net", out), top)
         return 1
     let files: StrView = "addr\naddr6\ndns6\nmac\nrx_packets\ntx_packets\nrx_bytes\ntx_bytes\ndrops\n"
-    if not is_listing(svc.sys_list("/sys/net/eth0", out, 0), files)
+    if not is_listing(at(svc, 0).sys_list("/sys/net/eth0", out), files)
         return 2
-    if not is_dir(svc.sys_get("/sys/net", out, 0))
+    if not is_dir(at(svc, 0).sys_get("/sys/net", out))
         return 3
-    if not is_dir(svc.sys_get("/sys/net/eth0", out, 0))
+    if not is_dir(at(svc, 0).sys_get("/sys/net/eth0", out))
         return 4
-    if not is_missing(svc.sys_get("/sys/net/nope", out, 0))
+    if not is_missing(at(svc, 0).sys_get("/sys/net/nope", out))
         return 5
-    if not is_missing(svc.sys_get("/sys/notnet", out, 0))
+    if not is_missing(at(svc, 0).sys_get("/sys/notnet", out))
         return 6
     0
 
@@ -2157,7 +2194,7 @@ const TCP_ZERO: [19]StrView = [
 fn test_sys_net_tcp_starts_with_every_counter_at_zero() -> i32
     let svc = started(0)
     let out = sys_out()
-    match svc.sys_get("/sys/net/tcp", out, 0)
+    match at(svc, 0).sys_get("/sys/net/tcp", out)
         SysLookup.File(n) =>
             let text: StrView = out.slice(0, n).as_strview()
             for i in 0..19
@@ -2176,7 +2213,7 @@ fn test_sys_net_tcp_reports_the_counters() -> i32
     svc.tcp.note_bytes_in(42)
     svc.tcp.note_bytes_out(7)
     let out = sys_out()
-    match svc.sys_get("/sys/net/tcp", out, 0)
+    match at(svc, 0).sys_get("/sys/net/tcp", out)
         SysLookup.File(n) =>
             let text: StrView = out.slice(0, n).as_strview()
             if not text.contains("active_opens 1\n")
@@ -2205,23 +2242,23 @@ fn test_sys_net_interface_values_are_the_live_ones() -> i32
     # bytes are counted at submit).
     let svc = started(0)
     let out = sys_out()
-    if not is_file(svc.sys_get("/sys/net/eth0/addr", out, 0), "0.0.0.0\n")
+    if not is_file(at(svc, 0).sys_get("/sys/net/eth0/addr", out), "0.0.0.0\n")
         return 1
-    if not is_file(svc.sys_get("/sys/net/eth0/mac", out, 0), "52:54:00:12:34:56\n")
+    if not is_file(at(svc, 0).sys_get("/sys/net/eth0/mac", out), "52:54:00:12:34:56\n")
         return 2
-    if not is_file(svc.sys_get("/sys/net/eth0/rx_packets", out, 0), "0\n")
+    if not is_file(at(svc, 0).sys_get("/sys/net/eth0/rx_packets", out), "0\n")
         return 3
-    if not is_file(svc.sys_get("/sys/net/eth0/tx_packets", out, 0), "1\n")
+    if not is_file(at(svc, 0).sys_get("/sys/net/eth0/tx_packets", out), "1\n")
         return 4
     # A configured lease is the address.
     let b = bound(0)
     let out2 = sys_out()
-    if not is_file(b.sys_get("/sys/net/eth0/addr", out2, 0), "10.0.2.15\n")
+    if not is_file(at(b, 0).sys_get("/sys/net/eth0/addr", out2), "10.0.2.15\n")
         return 5
-    if not is_file(b.sys_get("/sys/net/eth0/mac", out2, 0), "52:54:00:12:34:56\n")
+    if not is_file(at(b, 0).sys_get("/sys/net/eth0/mac", out2), "52:54:00:12:34:56\n")
         return 6
     # The DHCP exchange moved at least one frame each way.
-    let n = match b.sys_get("/sys/net/eth0/rx_packets", out2, 0)
+    let n = match at(b, 0).sys_get("/sys/net/eth0/rx_packets", out2)
         SysLookup.File(n) => out2.slice(0, n).as_strview().trim()
         _ => return 7
     let packets: i64 = match n.parse_i64()
@@ -2235,10 +2272,10 @@ fn test_sys_net_interface_values_are_the_live_ones() -> i32
 fn test_sys_net_arp_lists_learned_neighbours() -> i32
     let svc = bound(0)
     drv_arp(1, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], PEER_IP, peer_mac(), OUR_IP)
-    svc.service(10)
+    at(svc, 10).service()
     drv_take_all()
     let out = sys_out()
-    match svc.sys_get("/sys/net/arp", out, 10)
+    match at(svc, 10).sys_get("/sys/net/arp", out)
         SysLookup.File(n) =>
             let text = out.slice(0, n).as_strview()
             if not text.contains("10.0.2.3 52:54:00:aa:bb:cc\n")
@@ -2250,12 +2287,12 @@ fn test_sys_net_arp_lists_learned_neighbours() -> i32
 fn test_sys_net_sockets_lists_bound_endpoints() -> i32
     let svc = fresh()
     svc.ready(link_info(1))
-    svc.set_link(link_info(1), 0)
+    at(svc, 0).set_link(link_info(1))
     app_attach(svc)
     app_bind(1, 5000)
-    svc.service(1)
+    at(svc, 1).service()
     let out = sys_out()
-    match svc.sys_get("/sys/net/sockets", out, 1)
+    match at(svc, 1).sys_get("/sys/net/sockets", out)
         SysLookup.File(n) =>
             let text = out.slice(0, n).as_strview()
             if not text.contains("5000 1 0\n")
@@ -2343,26 +2380,26 @@ fn drv_ra(lifetime: u32) -> bool
 # DHCP bound at 0 with IPv6 on: the link-local address's DAD and every
 # router solicitation run, then slirp's advertisement at RA_AT forms the
 # global address, whose DAD finishes before V6_AT. The wire is drained.
-fn bound_v6() -> @&NetSvc<LoopNic>
+fn bound_v6() -> @&TestSvc
     configured_v6(true)
 
 # The same, with the DHCP exchange only when `dhcp` is set.
-fn configured_v6(dhcp: bool) -> @&NetSvc<LoopNic>
+fn configured_v6(dhcp: bool) -> @&TestSvc
     let svc = fresh()
     svc.set_ipv6(true)
     svc.ready(link_info(1))
-    svc.set_link(link_info(1), 0)
+    at(svc, 0).set_link(link_info(1))
     if dhcp
         dhcp_bind(svc, 0)
     var t: u64 = 1000
     while t < RA_AT
-        svc.service(t)
+        at(svc, t).service()
         drv_take_all()
         t += 1000
     drv_ra(3600)
-    svc.service(RA_AT)
+    at(svc, RA_AT).service()
     drv_take_all()
-    svc.service(V6_AT - 1)
+    at(svc, V6_AT - 1).service()
     drv_take_all()
     svc.take_publish_due()
     svc
@@ -2410,13 +2447,13 @@ fn test_link_up_probes_link_local_then_solicits_a_router() -> i32
     let svc = fresh()
     svc.set_ipv6(true)
     svc.ready(link_info(1))
-    svc.set_link(link_info(1), 0)
+    at(svc, 0).set_link(link_info(1))
     assert drv_take_icmpv6(135) > 0, "a DAD neighbor solicitation at link up"
     assert got_v6_src().is_unspecified(), "DAD solicits from ::"
     let ll: Ipv6Addr = got_ns_target()
     assert ll.is_link_local(), "the probed address is link-local"
     assert got_v6_dst().equals(@solicited_node(@ll)), "to its solicited-node group"
-    svc.service(1000)
+    at(svc, 1000).service()
     assert drv_take_icmpv6(133) > 0, "a router solicitation by the first second"
     assert got_v6_dst().equals(@ALL_ROUTERS), "to all-routers"
     assert got_v6_src().equals(@ll), "from the link-local address once DAD is done"
@@ -2426,7 +2463,7 @@ fn test_link_up_probes_link_local_then_solicits_a_router() -> i32
 [[test]]
 fn test_link_up_without_ipv6_sends_no_ndp() -> i32
     let svc = started(0)
-    svc.service(2000)
+    at(svc, 2000).service()
     assert drv_take_icmpv6(135) == 0, "no DAD"
     0
 
@@ -2486,9 +2523,9 @@ fn test_link_local_is_published_before_any_router_advertisement() -> i32
     let svc = fresh()
     svc.set_ipv6(true)
     svc.ready(link_info(1))
-    svc.set_link(link_info(1), 0)
-    svc.service(1000)
-    svc.service(2000)
+    at(svc, 0).set_link(link_info(1))
+    at(svc, 1000).service()
+    at(svc, 2000).service()
     let rec = sample().addr
     assert not is_unset_v6(rec.link_local6), "DAD done: published"
     assert is_unset_v6(rec.address6), "no global address"
@@ -2502,10 +2539,10 @@ fn test_link_local_is_published_before_any_router_advertisement() -> i32
 fn test_router_lifetime_end_drops_the_default_router() -> i32
     let svc = bound_v6()
     let gone: u64 = RA_AT + 1800 * 1000
-    svc.service(gone - 1)
+    at(svc, gone - 1).service()
     assert is_v6(sample().addr.router6, router_v6()), "still the router"
-    assert svc.deadline(gone - 1) == 1, "the park wakes when its lifetime ends"
-    svc.service(gone)
+    assert at(svc, gone - 1).deadline() == 1, "the park wakes when its lifetime ends"
+    at(svc, gone).service()
     let rec = sample().addr
     assert is_unset_v6(rec.router6), "the router expired"
     assert not is_unset_v6(rec.address6), "the address outlives it"
@@ -2518,11 +2555,11 @@ fn test_global_address_waits_for_dad() -> i32
     let svc = fresh()
     svc.set_ipv6(true)
     svc.ready(link_info(1))
-    svc.set_link(link_info(1), 0)
+    at(svc, 0).set_link(link_info(1))
     dhcp_bind(svc, 0)
     drv_take_all()
     drv_ra(3600)
-    svc.service(5000)
+    at(svc, 5000).service()
     assert drv_take_icmpv6(135) > 0, "the global address's DAD probe"
     assert got_v6_src().is_unspecified(), "from ::"
     let target: Ipv6Addr = got_ns_target()
@@ -2533,7 +2570,7 @@ fn test_global_address_waits_for_dad() -> i32
         None =>
             assert false, "a solicited-node group has a MAC"
     assert svc.v6_global.is_none(), "tentative: not published"
-    svc.service(6000)
+    at(svc, 6000).service()
     match svc.v6_global
         Some(g) =>
             assert g.equals(@target), "preferred once DAD is done"
@@ -2548,11 +2585,11 @@ fn test_dad_conflict_disables_the_global_address() -> i32
     let svc = fresh()
     svc.set_ipv6(true)
     svc.ready(link_info(1))
-    svc.set_link(link_info(1), 0)
+    at(svc, 0).set_link(link_info(1))
     dhcp_bind(svc, 0)
     drv_take_all()
     drv_ra(3600)
-    svc.service(5000)
+    at(svc, 5000).service()
     assert drv_take_icmpv6(135) > 0, "the global address's DAD probe"
     let target: Ipv6Addr = got_ns_target()
     # Another host answers for it.
@@ -2573,8 +2610,8 @@ fn test_dad_conflict_disables_the_global_address() -> i32
         Ok(_) => pass
         Err(_) => return 4
     drv_publish(f[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + len])
-    svc.service(5100)
-    svc.service(7000)
+    at(svc, 5100).service()
+    at(svc, 7000).service()
     assert svc.v6_global.is_none(), "a duplicate is never used"
     assert not svc.slaac.is_usable(@target, 7000), "the duplicate is disabled"
     0
@@ -2585,7 +2622,7 @@ fn test_dad_conflict_disables_the_global_address() -> i32
 fn test_router_advertisement_withdraws_address_and_dns() -> i32
     let svc = bound_v6()
     drv_ra(0)
-    svc.service(V6_AT)
+    at(svc, V6_AT).service()
     assert svc.take_publish_due(), "the record moved"
     let rec = sample().addr
     assert rec.dns6_count == 0, "the RDNSS server is withdrawn"
@@ -2599,10 +2636,10 @@ fn test_router_advertisement_withdraws_address_and_dns() -> i32
 fn test_rdnss_server_expires_with_its_lifetime() -> i32
     let svc = bound_v6()
     drv_ra(30)
-    svc.service(V6_AT)
+    at(svc, V6_AT).service()
     assert sample().addr.dns6_count == 1, "refreshed"
-    assert svc.deadline(V6_AT) <= 30000, "the park wakes for the lifetime"
-    svc.service(V6_AT + 30000)
+    assert at(svc, V6_AT).deadline() <= 30000, "the park wakes for the lifetime"
+    at(svc, V6_AT + 30000).service()
     assert sample().addr.dns6_count == 0, "expired"
     0
 
@@ -2610,7 +2647,7 @@ fn test_rdnss_server_expires_with_its_lifetime() -> i32
 [[test]]
 fn test_link_down_clears_the_ipv6_configuration() -> i32
     let svc = bound_v6()
-    svc.set_link(link_info(0), V6_AT)
+    at(svc, V6_AT).set_link(link_info(0))
     let rec = sample().addr
     assert rec.dns6_count == 0, "no RDNSS server"
     assert svc.v6_global.is_none(), "no global address"
@@ -2626,13 +2663,14 @@ fn test_link_down_clears_the_ipv6_configuration() -> i32
 fn test_sys_net_lists_ipv6_addresses_and_dns() -> i32
     let svc = bound_v6()
     let out = sys_out()
-    let text: StrView = match svc.sys_get("/sys/net/eth0/addr6", out, V6_AT)
+    let text: StrView = match at(svc, V6_AT).sys_get("/sys/net/eth0/addr6", out)
         SysLookup.File(n) => out.slice(0, n).as_strview()
         _ => return 1
     assert text.starts_with("fe80::"), "the link-local address first"
     assert text.contains("\nfec0::"), "then the global address"
     let out2 = sys_out()
-    assert is_file(svc.sys_get("/sys/net/eth0/dns6", out2, V6_AT), "fec0::3\n"), "the RDNSS server"
+    let dns6: SysLookup = at(svc, V6_AT).sys_get("/sys/net/eth0/dns6", out2)
+    assert is_file(dns6, "fec0::3\n"), "the RDNSS server"
     0
 
 # Link down and up again: the router stays in the neighbour table, but the
@@ -2640,9 +2678,9 @@ fn test_sys_net_lists_ipv6_addresses_and_dns() -> i32
 [[test]]
 fn test_router_waits_for_the_link_local_address_after_link_up() -> i32
     let svc = bound_v6()
-    svc.set_link(link_info(0), V6_AT)
-    svc.set_link(link_info(1), V6_AT + 1)
-    svc.service(V6_AT + 2)
+    at(svc, V6_AT).set_link(link_info(0))
+    at(svc, V6_AT + 1).set_link(link_info(1))
+    at(svc, V6_AT + 2).service()
     let rec = sample().addr
     assert is_unset_v6(rec.link_local6), "DAD is still running"
     assert is_unset_v6(rec.router6), "so no router yet"
@@ -2672,7 +2710,7 @@ fn test_sys_net_ndp_lists_the_neighbour_cache() -> i32
     let _second = svc.neighbors.resolve(waiting, V6_AT, packet[2..4])
     let out = sys_out()
     let want: StrView = "fe80::9 52:55:0a:00:02:02 REACHABLE router\nfec0::7 00:00:00:00:00:00 INCOMPLETE\n"
-    assert is_file(svc.sys_get("/sys/net/ndp", out, V6_AT), want), "both entries"
+    assert is_file(at(svc, V6_AT).sys_get("/sys/net/ndp", out), want), "both entries"
     0
 
 # ---------------------------------------------------------------------------
@@ -2734,15 +2772,15 @@ fn test_fragmented_udp_datagram_is_reassembled_and_delivered() -> i32
     let svc = bound_v6()
     app_attach(svc)
     app_bind(1, 9999)
-    svc.service(V6_AT)
+    at(svc, V6_AT).service()
     assert app_event() and ev_is(EV_BOUND, 1, 0), "bound"
     let dgram: [u8] = udp6_datagram(9999, "0123456789abcdefghijklmnopqrstuvwxyzABCD")
     assert dgram.len == 48, "eight header bytes and forty of body"
     assert drv_fragment(0x51, 24, false, dgram[24..48]), "the last fragment"
-    svc.service(V6_AT + 1)
+    at(svc, V6_AT + 1).service()
     assert not app_event(), "half a datagram is held"
     assert drv_fragment(0x51, 0, true, dgram[0..24]), "the first fragment"
-    svc.service(V6_AT + 2)
+    at(svc, V6_AT + 2).service()
     assert app_event(), "the datagram is delivered"
     assert ev_is(EV_DATAGRAM, 0, 0) and g_evd.length == 40, "the whole body"
     assert g_evd.family == APP_ADDR_V6 and g_evd.port == 4000, "from the peer"
@@ -2757,7 +2795,7 @@ fn test_unaligned_non_final_fragment_is_a_parameter_problem() -> i32
     let svc = bound_v6()
     let dgram: [u8] = udp6_datagram(9999, "0123456789abcdefghijklmnopqrstuvwxyzABCD")
     assert drv_fragment(0x52, 0, true, dgram[0..20]), "twenty bytes, more to come"
-    svc.service(V6_AT)
+    at(svc, V6_AT).service()
     let n = drv_take_icmpv6(Icmpv6Kind.ParameterProblem as u8)
     assert n > 0, "a Parameter Problem"
     assert got_v6_dst().equals(@peer_v6()), "to the sender"
@@ -2777,7 +2815,7 @@ fn test_unaligned_non_final_fragment_is_a_parameter_problem() -> i32
 fn test_udp6_to_an_unbound_port_is_port_unreachable() -> i32
     let svc = bound_v6()
     assert drv_udp6(4000, 7777, "nobody"), "a datagram"
-    svc.service(V6_AT)
+    at(svc, V6_AT).service()
     let n = drv_take_icmpv6(Icmpv6Kind.DestinationUnreachable as u8)
     assert n > 0, "a Destination Unreachable"
     assert got_v6_dst().equals(@peer_v6()), "to the sender"
@@ -2798,13 +2836,13 @@ fn test_icmpv6_errors_are_rate_limited() -> i32
     let svc = bound_v6()
     for i in 0..ICMPV6_ERROR_RATE + 3
         drv_udp6(4000, 7777, "nobody")
-        svc.service(V6_AT)
+        at(svc, V6_AT).service()
     var errors: i64 = 0
     while drv_take_icmpv6(Icmpv6Kind.DestinationUnreachable as u8) > 0
         errors += 1
     assert errors == ICMPV6_ERROR_RATE, "the rate's worth"
     drv_udp6(4000, 7777, "nobody")
-    svc.service(V6_AT + ICMPV6_ERROR_WINDOW_MS)
+    at(svc, V6_AT + ICMPV6_ERROR_WINDOW_MS).service()
     assert drv_take_icmpv6(Icmpv6Kind.DestinationUnreachable as u8) > 0, "the next window answers"
     0
 
@@ -2823,7 +2861,7 @@ fn test_unknown_next_header_is_a_parameter_problem() -> i32
         Err(_) => return 2
     ip[6] = 253                      # RFC 3692 experimentation: unknown here
     drv_publish(f[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + 8])
-    svc.service(V6_AT)
+    at(svc, V6_AT).service()
     let n = drv_take_icmpv6(Icmpv6Kind.ParameterProblem as u8)
     assert n > 0, "a Parameter Problem"
     match got_icmpv6(n)
@@ -2840,7 +2878,7 @@ fn test_udp6_to_a_group_is_not_answered() -> i32
     let svc = bound_v6()
     let dgram: [u8] = udp6_datagram(7777, "group")
     assert drv_fragment_to(ALL_NODES, 0x53, 0, false, dgram), "an atomic fragment to all-nodes"
-    svc.service(V6_AT)
+    at(svc, V6_AT).service()
     assert drv_take_icmpv6(Icmpv6Kind.DestinationUnreachable as u8) == 0, "no error"
     0
 
@@ -2873,33 +2911,33 @@ fn drv_packet_too_big(sender: Ipv6Addr, dst: Ipv6Addr, mtu: u32) -> bool
 fn test_packet_too_big_lowers_the_path_mtu() -> i32
     let svc = bound_v6()
     let far = Ipv6Addr.from_segments([0x2001, 0x0DB8, 0, 0, 0, 0, 0, 9])
-    assert svc.path_mtu_v6(@far, V6_AT) == 1500, "the link's MTU"
+    assert at(svc, V6_AT).path_mtu_v6(@far) == 1500, "the link's MTU"
     drv_packet_too_big(peer_v6(), far, 1400)
-    svc.service(V6_AT)
-    assert svc.path_mtu_v6(@far, V6_AT) == 1500, "not our packet: ignored"
+    at(svc, V6_AT).service()
+    assert at(svc, V6_AT).path_mtu_v6(@far) == 1500, "not our packet: ignored"
     drv_packet_too_big(our_v6(), far, 1400)
-    svc.service(V6_AT)
-    assert svc.path_mtu_v6(@far, V6_AT) == 1400, "the reported MTU"
+    at(svc, V6_AT).service()
+    assert at(svc, V6_AT).path_mtu_v6(@far) == 1400, "the reported MTU"
     drv_packet_too_big(our_v6(), far, 600)
-    svc.service(V6_AT)
-    assert svc.path_mtu_v6(@far, V6_AT) == IPV6_MIN_MTU, "raised to the IPv6 minimum"
-    assert svc.path_mtu_v6(@far, V6_AT + PMTU_AGE_MS) == 1500, "forgotten after it ages"
+    at(svc, V6_AT).service()
+    assert at(svc, V6_AT).path_mtu_v6(@far) == IPV6_MIN_MTU, "raised to the IPv6 minimum"
+    assert at(svc, V6_AT + PMTU_AGE_MS).path_mtu_v6(@far) == 1500, "forgotten after it ages"
     # A send over it fails; one under it goes.
     app_attach(svc)
     app_bind(1, 5000)
-    svc.service(V6_AT + 1)
+    at(svc, V6_AT + 1).service()
     app_event()
     drv_take_all()
     let peer = app_addr_v6(far.to_bytes(), 0)
     let big: [u8] = @g_frame
     app_req(APP_SEND_TO, 0, 1, 7000, peer, big[0..1300])
-    svc.service(V6_AT + 2)
+    at(svc, V6_AT + 2).service()
     let a = match svc.app_slot(APP_H)
         Some(s) => s
         None => 0
     assert svc.apps[a].counters.send_drops == 1, "over the path MTU"
     app_req(APP_SEND_TO, 0, 1, 7000, peer, big[0..1000])
-    svc.service(V6_AT + 3)
+    at(svc, V6_AT + 3).service()
     assert svc.apps[a].counters.send_drops == 1 and drv_take() > 0, "under it"
     0
 
@@ -2931,13 +2969,13 @@ fn test_udp_v6_datagram_is_delivered() -> i32
     let svc = bound_v6()
     app_attach(svc)
     app_bind(1, 9999)
-    svc.service(V6_AT + 1)
+    at(svc, V6_AT + 1).service()
     if not app_event() or not ev_is(EV_BOUND, 1, 0)
         return 1
     svc.take_notify()
     if not drv_udp6(4000, 9999, "hello")
         return 2
-    svc.service(V6_AT + 2)
+    at(svc, V6_AT + 2).service()
     if not app_event()
         return 3
     if not ev_is(EV_DATAGRAM, 0, 0) or g_evd.handle != 1 or g_evd.port != 4000 or g_evd.length != 5
@@ -2957,7 +2995,7 @@ fn test_ipv6_extension_header_is_dispatched() -> i32
     let svc = bound_v6()
     app_attach(svc)
     app_bind(1, 9999)
-    svc.service(V6_AT + 1)
+    at(svc, V6_AT + 1).service()
     if not app_event() or not ev_is(EV_BOUND, 1, 0)
         return 1
     svc.take_notify()
@@ -2985,7 +3023,7 @@ fn test_ipv6_extension_header_is_dispatched() -> i32
     let n = udp_at + UDP_HEADER_LEN + 3
     if not drv_publish(f[0..n])
         return 5
-    svc.service(V6_AT + 2)
+    at(svc, V6_AT + 2).service()
     if not app_event()
         return 6
     if not ev_is(EV_DATAGRAM, 0, 0) or g_evd.handle != 1 or g_evd.port != 4000 or g_evd.length != 3
@@ -2999,7 +3037,7 @@ fn test_send_to_v6_builds_ipv6_udp() -> i32
     let svc = bound_v6()
     app_attach(svc)
     app_bind(1, 5000)
-    svc.service(V6_AT + 1)
+    at(svc, V6_AT + 1).service()
     if not app_event() or not ev_is(EV_BOUND, 1, 0)
         return 1
     drv_take_all()
@@ -3007,7 +3045,7 @@ fn test_send_to_v6_builds_ipv6_udp() -> i32
     let peer = app_addr_v6(peer_v6().to_bytes(), 0)
     if not app_req(APP_SEND_TO, 0, 1, 7000, peer, body)
         return 2
-    svc.service(V6_AT + 2)
+    at(svc, V6_AT + 2).service()
     let n = drv_take()
     if n == 0
         return 3
@@ -3111,7 +3149,7 @@ fn test_ping_v6_solicits_an_unresolved_peer_first() -> i32
     let peer = peer_v6()
     let group: Ipv6Addr = solicited_node(@peer)
     app_ping_v6(1, 7, "stamp123")
-    svc.service(V6_AT + 100)
+    at(svc, V6_AT + 100).service()
     let n = drv_take()
     if n == 0
         return 1
@@ -3170,7 +3208,7 @@ fn test_ping_v6_sends_echo_request_and_reports_the_reply() -> i32
     let ours = our_v6()
     let peer = peer_v6()
     app_ping_v6(1, 7, "stamp123")
-    svc.service(V6_AT + 100)
+    at(svc, V6_AT + 100).service()
     # The unresolved peer is solicited first; the echo follows it.
     if drv_take() == 0
         return 23
@@ -3200,11 +3238,11 @@ fn test_ping_v6_sends_echo_request_and_reports_the_reply() -> i32
                         _ => return 8
                 Err(_) => return 9
         _ => return 10
-    if svc.deadline(V6_AT + 100) != PING_DEADLINE_MS
+    if at(svc, V6_AT + 100).deadline() != PING_DEADLINE_MS
         return 11
     if not drv_echo_reply_v6(ECHO_ID, 7, "stamp123")
         return 12
-    svc.service(V6_AT + 200)
+    at(svc, V6_AT + 200).service()
     if not app_event()
         return 13
     if not ev_is(EV_PING_REPLY, 1, 0)
@@ -3239,15 +3277,15 @@ fn test_ping_v6_deadline_is_one_eio() -> i32
     let svc = bound_v6()
     app_attach(svc)
     app_ping_v6(1, 7, "stamp123")
-    svc.service(V6_AT + 100)
+    at(svc, V6_AT + 100).service()
     if drv_take() == 0
         return 1
     if app_event()
         return 2
-    svc.service(V6_AT + 100 + PING_DEADLINE_MS - 1)
+    at(svc, V6_AT + 100 + PING_DEADLINE_MS - 1).service()
     if app_event()
         return 3
-    svc.service(V6_AT + 100 + PING_DEADLINE_MS)
+    at(svc, V6_AT + 100 + PING_DEADLINE_MS).service()
     if not app_event() or not ev_is(EV_ERROR, 1, -5) or app_event()
         return 4
     0
@@ -3257,10 +3295,10 @@ fn test_ping_v6_reply_for_another_sequence_is_dropped() -> i32
     let svc = bound_v6()
     app_attach(svc)
     app_ping_v6(1, 7, "stamp123")
-    svc.service(V6_AT + 100)
+    at(svc, V6_AT + 100).service()
     drv_take_all()
     drv_echo_reply_v6(ECHO_ID, 6, "stamp123")
-    svc.service(V6_AT + 200)
+    at(svc, V6_AT + 200).service()
     if app_event()
         return 1
     0
@@ -3273,7 +3311,7 @@ fn test_inbound_icmpv6_echo_request_is_answered() -> i32
     let peer = peer_v6()
     if not drv_echo_request_v6(0x77, 3, "pong")
         return 1
-    svc.service(V6_AT + 10)
+    at(svc, V6_AT + 10).service()
     let n = drv_take()
     if n == 0
         return 2
@@ -3376,7 +3414,7 @@ fn test_neighbor_solicitation_for_our_address_is_advertised() -> i32
     drv_take_all()
     if not drv_neighbor_solicitation(peer_v6(), our_v6())
         return 100
-    svc.service(V6_AT + 10)
+    at(svc, V6_AT + 10).service()
     let n = drv_take()
     if n == 0
         return 101
@@ -3391,7 +3429,7 @@ fn test_dad_solicitation_for_our_address_is_advertised_to_all_nodes() -> i32
     drv_take_all()
     if not drv_neighbor_solicitation(Ipv6Addr.from_segments([0; 8]), our_v6())
         return 100
-    svc.service(V6_AT + 10)
+    at(svc, V6_AT + 10).service()
     let n = drv_take()
     if n == 0
         return 101
@@ -3408,7 +3446,7 @@ fn test_neighbor_solicitation_for_another_address_is_not_answered() -> i32
     let other = Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 0x99])
     if not drv_neighbor_solicitation(peer_v6(), other)
         return 1
-    svc.service(V6_AT + 10)
+    at(svc, V6_AT + 10).service()
     if drv_take() != 0
         return 2
     0
@@ -3492,7 +3530,7 @@ fn got_tcp(n: i64) -> Option<Segment>
         Err(_) => None
 
 # Answer the ARP request our next hop opened, so a parked TCP segment leaves.
-fn resolve_peer(svc: @&NetSvc<LoopNic>) -> bool
+fn resolve_peer(svc: @&TestSvc) -> bool
     if drv_take() != 14 + 28
         return false
     drv_arp(2, our_mac(), PEER_IP, peer_mac(), OUR_IP)
@@ -3511,13 +3549,13 @@ struct TcpTestStream
 
 # Attach, CONNECT to SERVER_IP:port, resolve ARP, take the SYN and answer
 # it with a SYN-ACK from peer ISS 0x5000.
-fn establish(svc: @&NetSvc<LoopNic>, port: u16) -> Option<TcpTestStream>
+fn establish(svc: @&TestSvc, port: u16) -> Option<TcpTestStream>
     if not app_connect(1, PEER_IP, port)
         return None
-    svc.service(10)
+    at(svc, 10).service()
     if not resolve_peer(svc)
         return None
-    svc.service(10)
+    at(svc, 10).service()
     let syn = match got_tcp(drv_take())
         Some(s) => s
         None => return None
@@ -3526,7 +3564,7 @@ fn establish(svc: @&NetSvc<LoopNic>, port: u16) -> Option<TcpTestStream>
     let peer_iss: u32 = 0x5000
     if not drv_syn_ack(port, syn.src_port, peer_iss, seq_add(syn.seq, 1), 1460)
         return None
-    svc.service(12)
+    at(svc, 12).service()
     if not app_event() or g_evd.kind != EV_CONNECTED
         return None
     let handle = g_evd.handle
@@ -3542,10 +3580,10 @@ fn test_tcp_connect_sends_a_syn_with_its_options_and_reports_connected() -> i32
     app_attach(svc)
     if not app_connect(1, PEER_IP, 80)
         return 1
-    svc.service(10)
+    at(svc, 10).service()
     if not resolve_peer(svc)
         return 2
-    svc.service(10)
+    at(svc, 10).service()
     let syn = match got_tcp(drv_take())
         Some(s) => s
         None => return 3
@@ -3563,7 +3601,7 @@ fn test_tcp_connect_sends_a_syn_with_its_options_and_reports_connected() -> i32
     assert syn.timestamps().is_some(), "the SYN offers timestamps"
     if not drv_syn_ack(80, syn.src_port, 0x5000, seq_add(syn.seq, 1), 1460)
         return 8
-    svc.service(12)
+    at(svc, 12).service()
     if not app_event() or not ev_is(EV_CONNECTED, 1, 0)
         return 9
     if g_evd.handle == 0
@@ -3580,7 +3618,7 @@ fn test_an_idle_open_stream_parks() -> i32
     match establish(svc, 80)
         Some(_) => pass
         None => return 1
-    assert svc.deadline(20) >= IDLE_STREAM_PARK_MS, "an idle stream lets the service park"
+    assert at(svc, 20).deadline() >= IDLE_STREAM_PARK_MS, "an idle stream lets the service park"
     0
 
 # While bytes are in flight the service polls: the peer's ACK is what opens
@@ -3595,17 +3633,17 @@ fn test_a_stream_with_bytes_in_flight_is_polled() -> i32
     let body: [u8] = "hello"
     if not app_write(2, st.handle, body)
         return 2
-    svc.service(20)
+    at(svc, 20).service()
     if got_tcp(drv_take()).is_none()
         return 3
-    assert svc.deadline(21) == 0, "unacknowledged bytes keep the service polling"
+    assert at(svc, 21).deadline() == 0, "unacknowledged bytes keep the service polling"
     if not drv_tcp(
         80, st.local_port, seq_add(st.peer_iss, 1), seq_add(st.our_iss, 6),
         TCP_ACK, 4096, ""
     )
         return 4
-    svc.service(22)
-    assert svc.deadline(23) >= IDLE_STREAM_PARK_MS, "acknowledged: the service parks again"
+    at(svc, 22).service()
+    assert at(svc, 23).deadline() >= IDLE_STREAM_PARK_MS, "acknowledged: the service parks again"
     0
 
 [[test]]
@@ -3618,7 +3656,7 @@ fn test_tcp_write_reaches_the_wire_and_inbound_data_the_app() -> i32
     let body: [u8] = "hello"
     if not app_write(2, st.handle, body)
         return 2
-    svc.service(20)
+    at(svc, 20).service()
     let out = match got_tcp(drv_take())
         Some(s) => s
         None => return 3
@@ -3633,7 +3671,7 @@ fn test_tcp_write_reaches_the_wire_and_inbound_data_the_app() -> i32
         TCP_ACK | TCP_PSH, 4096, "hi"
     )
         return 6
-    svc.service(21)
+    at(svc, 21).service()
     if not app_event() or g_evd.kind != EV_STREAM or g_evd.handle != st.handle
         return 7
     if g_evd.length != 2
@@ -3661,19 +3699,19 @@ fn test_tcp_keepalive_turned_on_probes_then_times_out() -> i32
         Some(s) => s
         None => return 1
     # Off by default: a long silence sends nothing.
-    svc.service(5000)
+    at(svc, 5000).service()
     assert got_tcp(drv_take()).is_none(), "no probe while keepalive is off"
     let tuned = AppKeepalive { on: true, probes: 2, idle_ms: 1000, interval_ms: 500 }
     assert app_set_keepalive(2, st.handle, tuned), "the request is on the ring"
-    svc.service(5010)
+    at(svc, 5010).service()
     assert not app_event_ready(), "a set option is not answered"
-    svc.service(6009)
+    at(svc, 6009).service()
     assert got_tcp(drv_take()).is_none(), "not a millisecond early"
-    svc.service(6010)
+    at(svc, 6010).service()
     assert took_keepalive_probe(@st), "the first probe"
-    svc.service(6510)
+    at(svc, 6510).service()
     assert took_keepalive_probe(@st), "the second probe"
-    svc.service(7010)
+    at(svc, 7010).service()
     assert app_event() and g_evd.kind == EV_ERROR, "the stream fails"
     assert g_evd.handle == st.handle and g_evd.status == -110, "ETIMEDOUT on its handle"
     0
@@ -3687,11 +3725,11 @@ fn test_tcp_keepalive_refuses_a_bad_payload_and_an_unknown_handle() -> i32
         None => return 1
     let off_tuned = AppKeepalive { on: false, probes: 3, idle_ms: 0, interval_ms: 0 }
     assert app_set_keepalive(2, st.handle, off_tuned), "the request is on the ring"
-    svc.service(20)
+    at(svc, 20).service()
     assert app_event() and ev_is(EV_ERROR, 2, -22), "a malformed setting is EINVAL"
     let on = AppKeepalive { on: true, probes: 0, idle_ms: 0, interval_ms: 0 }
     assert app_set_keepalive(3, st.handle + 40, on), "the request is on the ring"
-    svc.service(30)
+    at(svc, 30).service()
     assert app_event() and ev_is(EV_ERROR, 3, -9), "an unknown handle is EBADF"
     0
 
@@ -3721,9 +3759,9 @@ fn test_tcp_a_gap_fill_longer_than_a_slot_reaches_the_app_whole() -> i32
     # netd all five as one run, longer than an app arena slot.
     for k in 1..GAP_SEGS
         assert drv_gap_seg(@st, k), "out-of-order segment on the ring"
-        svc.service(20 + k as u64)
+        at(svc, 20 + k as u64).service()
     assert drv_gap_seg(@st, 0), "the gap on the ring"
-    svc.service(30)
+    at(svc, 30).service()
     var got: i64 = 0
     while app_event()
         if g_evd.kind != EV_STREAM
@@ -3784,7 +3822,7 @@ fn test_tcp_writes_past_the_send_ring_wait_in_the_request_ring() -> i32
     var now: u64 = 20
     let empty: [0]u8 = []
     for _ in 0..400
-        svc.service(now)
+        at(svc, now).service()
         assert wire_stream(@st, @&next, @&acked), "the stream leaves in order"
         if next == total
             break
@@ -3857,11 +3895,11 @@ fn test_tcp_unread_stream_bytes_are_held_back_never_dropped() -> i32
     var now: u64 = 20
     for k in 0..SLOW_SEGS
         assert drv_slow_seg(@st, base, k), "on the ring"
-        svc.service(now)
+        at(svc, now).service()
         drain_acks(@st, @&seen)
         now += SLOW_STEP_MS
     now += DELAYED_ACK_MS
-    svc.service(now)
+    at(svc, now).service()
     drain_acks(@st, @&seen)
     let acked = seq_diff(seen.ack, base) as i64
     assert acked + SLOW_SEG > TCP_RCV_CAP, "the window accepted a full cap of unread bytes"
@@ -3873,17 +3911,17 @@ fn test_tcp_unread_stream_bytes_are_held_back_never_dropped() -> i32
         let n = read_slow(got)
         assert n >= 0, "acknowledged bytes stay in order"
         got += n
-        svc.service(now)
+        at(svc, now).service()
         if got == acked
             break
     assert got == acked, "every acknowledged byte reaches the app"
     # With the window reopened, the peer's resend of the next segment is taken.
-    svc.service(now)
+    at(svc, now).service()
     let next = acked / SLOW_SEG
     assert drv_slow_seg(@st, base, next), "the resend on the ring"
     now += DELAYED_ACK_MS
-    svc.service(now)
-    svc.service(now + DELAYED_ACK_MS)
+    at(svc, now).service()
+    at(svc, now + DELAYED_ACK_MS).service()
     drain_acks(@st, @&seen)
     assert seq_diff(seen.ack, base) as i64 > acked, "the stream moves on"
     assert read_slow(acked) > 0, "and reaches the app"
@@ -3937,7 +3975,7 @@ fn test_tcp_fin_on_an_empty_hold_is_eof() -> i32
             return 1
     let base = seq_add(st.peer_iss, 1)
     fin_seg(@st, base, 0)
-    svc.service(20)
+    at(svc, 20).service()
     drv_take_all()
     let fin_seq = seq_add(base, FIN_SEG as u32)
     let empty: [0]u8 = []
@@ -3945,7 +3983,7 @@ fn test_tcp_fin_on_an_empty_hold_is_eof() -> i32
         80, st.local_port, fin_seq, seq_add(st.our_iss, 1),
         TCP_ACK | TCP_FIN, 8192, @empty
     ), "FIN on the ring"
-    svc.service(30)
+    at(svc, 30).service()
     let got = read_fin(0)
     assert not got.bad, "the byte is the one the peer sent"
     assert got.bytes == FIN_SEG, "the segment arrives before EOF"
@@ -3965,7 +4003,7 @@ fn test_tcp_fin_waits_until_held_bytes_are_posted() -> i32
     var now: u64 = 20
     for k in 0..FIN_SEGS
         fin_seg(@st, base, k)
-        svc.service(now)
+        at(svc, now).service()
         drv_take_all()
         now += SLOW_STEP_MS
     let fin_seq = seq_add(base, FIN_TOTAL as u32)
@@ -3974,7 +4012,7 @@ fn test_tcp_fin_waits_until_held_bytes_are_posted() -> i32
         80, st.local_port, fin_seq, seq_add(st.our_iss, 1),
         TCP_ACK | TCP_FIN, 8192, @empty
     ), "FIN on the ring"
-    svc.service(now)
+    at(svc, now).service()
     drv_take_all()
     # The ring holds a prefix. The tail is in the hold, so EOF must not
     # be readable yet: the app would stop and leave those bytes behind.
@@ -3986,7 +4024,7 @@ fn test_tcp_fin_waits_until_held_bytes_are_posted() -> i32
     var got: i64 = first.bytes
     var eof = false
     for _ in 0..8
-        svc.service(now)
+        at(svc, now).service()
         let more = read_fin(got)
         assert not more.bad, "held bytes stay in order"
         got += more.bytes
@@ -3999,21 +4037,10 @@ fn test_tcp_fin_waits_until_held_bytes_are_posted() -> i32
     assert not trailing.eof and trailing.bytes == 0, "EOF is the end of the stream"
     0
 
-var g_pings: i64 = 0
-
-fn count_ping(handle: u64, bits: u32)
-    g_pings += 1
-
-fn restore_ping()
-    g_app_ping = null
-
 # A burst wakes the app on the first posted frame and every STREAM_NOTIFY
 # frames after that, while the pass is still receiving.
 [[test]]
 fn test_a_receive_burst_wakes_the_app_before_the_pass_ends() -> i32
-    g_app_ping = count_ping
-    defer restore_ping()
-    g_pings = 0
     let svc = bound(10)
     app_attach(svc)
     let st = match establish(svc, 80)
@@ -4021,7 +4048,7 @@ fn test_a_receive_burst_wakes_the_app_before_the_pass_ends() -> i32
         None =>
             assert false, "established"
             return 1
-    g_pings = 0
+    svc.wake.wakes = 0
     let base = seq_add(st.peer_iss, 1)
     let ack = seq_add(st.our_iss, 1)
     var payload: [1]u8 = [0x61]
@@ -4029,9 +4056,9 @@ fn test_a_receive_burst_wakes_the_app_before_the_pass_ends() -> i32
     for k in 0..20
         let seq = seq_add(base, k as u32)
         assert drv_tcp(80, st.local_port, seq, ack, TCP_ACK, 8192, view), "segment queued"
-    let woke: bool = svc.poll(30)
+    let woke: bool = at(svc, 30).poll()
     assert woke, "the burst is work"
-    assert g_pings == 2, "the first frame and the 16th"
+    assert svc.wake.wakes == 2, "the first frame and the 16th"
     assert STREAM_NOTIFY == 16, "the batch the second wake uses"
     0
 
@@ -4056,13 +4083,13 @@ fn test_tcp_reading_the_stream_reopens_a_shut_window() -> i32
         let seq = seq_add(base, (k * FULL_SEG) as u32)
         let ack = seq_add(st.our_iss, 1)
         assert drv_tcp(80, st.local_port, seq, ack, TCP_ACK, 8192, @g_full), "on the ring"
-        svc.service(now)
+        at(svc, now).service()
         drain_acks(@st, @&seen)
         if k == 39
             assert seen.window != 0, "forty segments leave the window open"
         now += SLOW_STEP_MS
     now += DELAYED_ACK_MS
-    svc.service(now)
+    at(svc, now).service()
     drain_acks(@st, @&seen)
     let acked = seq_diff(seen.ack, base) as i64
     assert acked + FULL_SEG > TCP_RCV_CAP, "a full cap was accepted"
@@ -4075,7 +4102,7 @@ fn test_tcp_reading_the_stream_reopens_a_shut_window() -> i32
         while app_event()
             if g_evd.kind == EV_STREAM
                 got += g_evd.length as i64
-        svc.service(now)
+        at(svc, now).service()
         drain_acks(@st, @&seen)
         if got == acked
             break
@@ -4097,7 +4124,7 @@ fn test_tcp_reset_mid_stream_is_connection_reset() -> i32
         TCP_RST | TCP_ACK, 0, @empty
     )
         return 2
-    svc.service(20)
+    at(svc, 20).service()
     if not app_event() or g_evd.kind != EV_ERROR or g_evd.status != APP_ECONNRESET
         return 3
     0
@@ -4116,18 +4143,18 @@ fn test_tcp_close_flushes_queued_bytes_then_sends_a_fin() -> i32
         TCP_ACK, 0, @empty
     )
         return 2
-    svc.service(20)
+    at(svc, 20).service()
     let body: [u8] = "hello"
     if not app_write(2, st.handle, body)
         return 3
-    svc.service(21)
+    at(svc, 21).service()
     if drv_take() != 0
         return 4
     # Closing the stream must not reset it: the write is still queued, so
     # the FIN waits for the window.
     if not app_close(3, st.handle)
         return 5
-    svc.service(22)
+    at(svc, 22).service()
     if drv_take() != 0
         return 6
     if not app_event() or not ev_is(EV_CLOSED, 3, 0)
@@ -4139,7 +4166,7 @@ fn test_tcp_close_flushes_queued_bytes_then_sends_a_fin() -> i32
         TCP_ACK, 4096, @empty
     )
         return 8
-    svc.service(23)
+    at(svc, 23).service()
     let data = match got_tcp(drv_take())
         Some(s) => s
         None => return 9
@@ -4163,17 +4190,17 @@ fn test_tcp_rst_to_a_syn_is_refused() -> i32
     app_attach(svc)
     if not app_connect(1, PEER_IP, 81)
         return 1
-    svc.service(10)
+    at(svc, 10).service()
     if not resolve_peer(svc)
         return 2
-    svc.service(10)
+    at(svc, 10).service()
     let syn = match got_tcp(drv_take())
         Some(s) => s
         None => return 3
     let empty: [0]u8 = []
     if not drv_tcp(81, syn.src_port, 0x5000, seq_add(syn.seq, 1), TCP_RST | TCP_ACK, 0, @empty)
         return 4
-    svc.service(12)
+    at(svc, 12).service()
     if not app_event() or g_evd.kind != EV_ERROR or g_evd.status != APP_ECONNREFUSED
         return 5
     assert svc.tcp_live_connections() == 0, "a refused connect leaves no slot"
@@ -4182,9 +4209,9 @@ fn test_tcp_rst_to_a_syn_is_refused() -> i32
 
 # True when /sys/net/tcp, read at `now`, has the line `line`.
 [[test_helper]]
-fn tcp_sys_says(svc: @&NetSvc<LoopNic>, line: StrView, now: u64) -> bool
+fn tcp_sys_says(svc: @&TestSvc, line: StrView, now: u64) -> bool
     let out = sys_out()
-    match svc.sys_get("/sys/net/tcp", out, now)
+    match at(svc, now).sys_get("/sys/net/tcp", out)
         SysLookup.File(n) => text_of(out, n).contains(line)
         _ =>
             assert false, "/sys/net/tcp is a file"
@@ -4205,7 +4232,7 @@ fn test_tcp_reset_of_an_established_stream_empties_the_table() -> i32
         80, st.local_port, seq_add(st.peer_iss, 1), seq_add(st.our_iss, 1),
         TCP_RST | TCP_ACK, 0, @empty
     ), "the RST on the ring"
-    svc.service(20)
+    at(svc, 20).service()
     assert svc.tcp_live_connections() == 0, "the reset frees the slot"
     assert tcp_sys_says(svc, "connections 0\n", 20), "/sys/net/tcp counts no connection"
     0
@@ -4220,7 +4247,7 @@ fn test_tcp_active_close_holds_time_wait_then_empties_the_table() -> i32
             assert false, "established"
             return 1
     assert app_close(2, st.handle), "APP_CLOSE on the ring"
-    svc.service(20)
+    at(svc, 20).service()
     let fin = match got_tcp(drv_take())
         Some(s) => s
         None =>
@@ -4233,13 +4260,13 @@ fn test_tcp_active_close_holds_time_wait_then_empties_the_table() -> i32
         80, st.local_port, seq_add(st.peer_iss, 1), seq_add(st.our_iss, 2),
         TCP_FIN | TCP_ACK, 4096, @empty
     ), "the peer's FIN on the ring"
-    svc.service(30)
+    at(svc, 30).service()
     drv_take_all()
     assert svc.tcp_live_connections() == 1, "TIME_WAIT keeps the slot"
     assert tcp_sys_says(svc, "connections 1\n", 30), "the TIME_WAIT slot is counted"
     assert tcp_sys_says(svc, "time_wait 1\n", 30), "and reported as TIME_WAIT"
     let later: u64 = 30 + TIME_WAIT_MS
-    svc.service(later)
+    at(svc, later).service()
     assert svc.tcp_live_connections() == 0, "2 MSL later the slot is free"
     assert tcp_sys_says(svc, "connections 0\n", later), "/sys/net/tcp counts no connection"
     assert tcp_sys_says(svc, "time_wait 0\n", later), "nor any TIME_WAIT"
@@ -4259,9 +4286,9 @@ fn test_tcp_passive_close_empties_the_table() -> i32
         80, st.local_port, seq_add(st.peer_iss, 1), seq_add(st.our_iss, 1),
         TCP_FIN | TCP_ACK, 4096, @empty
     ), "the peer's FIN on the ring"
-    svc.service(20)
+    at(svc, 20).service()
     assert app_close(2, st.handle), "APP_CLOSE on the ring"
-    svc.service(21)
+    at(svc, 21).service()
     var saw_fin: bool = false
     loop
         let n = drv_take()
@@ -4278,7 +4305,7 @@ fn test_tcp_passive_close_empties_the_table() -> i32
         80, st.local_port, seq_add(st.peer_iss, 2), seq_add(st.our_iss, 2),
         TCP_ACK, 4096, @empty
     ), "the peer's last ACK on the ring"
-    svc.service(22)
+    at(svc, 22).service()
     assert svc.tcp_live_connections() == 0, "the slot is free"
     assert tcp_sys_says(svc, "connections 0\n", 22), "/sys/net/tcp counts no connection"
     assert tcp_sys_says(svc, "time_wait 0\n", 22), "nor any TIME_WAIT"
@@ -4290,17 +4317,17 @@ fn test_tcp_syn_is_retransmitted_at_the_rto() -> i32
     app_attach(svc)
     if not app_connect(1, PEER_IP, 82)
         return 1
-    svc.service(10)
+    at(svc, 10).service()
     if not resolve_peer(svc)
         return 2
-    svc.service(10)
+    at(svc, 10).service()
     let syn = match got_tcp(drv_take())
         Some(s) => s
         None => return 3
-    svc.service(10 + INITIAL_RTO_MS - 1)
+    at(svc, 10 + INITIAL_RTO_MS - 1).service()
     if drv_take() != 0
         return 4
-    svc.service(10 + INITIAL_RTO_MS)
+    at(svc, 10 + INITIAL_RTO_MS).service()
     let again = match got_tcp(drv_take())
         Some(s) => s
         None => return 5
@@ -4314,16 +4341,16 @@ fn test_attachment_close_resets_its_connections() -> i32
     app_attach(svc)
     if not app_connect(1, PEER_IP, 83)
         return 1
-    svc.service(10)
+    at(svc, 10).service()
     if not resolve_peer(svc)
         return 2
-    svc.service(10)
+    at(svc, 10).service()
     if drv_take() == 0
         return 3
     var evs: [1]WaitEvent
     evs[0] = WaitEvent { handle: APP_H, bits: EVENT_PEER_CLOSE, grant: 0 }
     svc.app_wake(@evs)
-    svc.service(20)
+    at(svc, 20).service()
     let rst = match got_tcp(drv_take())
         Some(s) => s
         None => return 4
@@ -4337,17 +4364,17 @@ fn test_tcp_listen_and_accept() -> i32
     app_attach(svc)
     if not app_listen(1, 8080)
         return 1
-    svc.service(10)
+    at(svc, 10).service()
     if not app_event() or not ev_is(EV_BOUND, 1, 0) or g_evd.port != 8080
         return 2
     let listener = g_evd.handle
     let empty: [0]u8 = []
     if not drv_tcp(40000, 8080, 0x7000, 0, TCP_SYN, 4096, @empty)
         return 3
-    svc.service(11)
+    at(svc, 11).service()
     if not resolve_peer(svc)
         return 4
-    svc.service(11)
+    at(svc, 11).service()
     let sa = match got_tcp(drv_take())
         Some(s) => s
         None => return 5
@@ -4357,10 +4384,10 @@ fn test_tcp_listen_and_accept() -> i32
         return 7
     if not drv_tcp(40000, 8080, seq_add(0x7000, 1), seq_add(sa.seq, 1), TCP_ACK, 4096, @empty)
         return 8
-    svc.service(12)
+    at(svc, 12).service()
     if not app_accept(2, listener)
         return 9
-    svc.service(13)
+    at(svc, 13).service()
     if not app_event() or not ev_is(EV_ACCEPTED, 2, 0)
         return 10
     if g_evd.handle == 0 or g_evd.port != 40000
@@ -4371,16 +4398,16 @@ fn test_tcp_listen_and_accept() -> i32
 # `client_port` with ISN `iss`: SYN, SYN-ACK (resolving ARP on the first),
 # ACK. Returns the server's SYN-ACK so the caller has its ISN.
 fn passive_handshake(
-    svc: @&NetSvc<LoopNic>, port: u16, client_port: u16, iss: u32, now: u64, resolve: bool
+    svc: @&TestSvc, port: u16, client_port: u16, iss: u32, now: u64, resolve: bool
 ) -> Option<Segment>
     let empty: [0]u8 = []
     if not drv_tcp(client_port, port, iss, 0, TCP_SYN, 4096, @empty)
         return None
-    svc.service(now)
+    at(svc, now).service()
     if resolve
         if not resolve_peer(svc)
             return None
-        svc.service(now)
+        at(svc, now).service()
     let sa = match got_tcp(drv_take())
         Some(s) => s
         None => return None
@@ -4388,7 +4415,7 @@ fn passive_handshake(
         return None
     if not drv_tcp(client_port, port, seq_add(iss, 1), seq_add(sa.seq, 1), TCP_ACK, 4096, @empty)
         return None
-    svc.service(now)
+    at(svc, now).service()
     drv_take_all()
     Some(sa)
 
@@ -4398,7 +4425,7 @@ fn test_tcp_global_half_open_cap_drops_the_syn() -> i32
     app_attach(svc)
     if not app_listen(1, 8081)
         return 1
-    svc.service(10)
+    at(svc, 10).service()
     if not app_event() or not ev_is(EV_BOUND, 1, 0)
         return 2
     let empty: [0]u8 = []
@@ -4409,24 +4436,24 @@ fn test_tcp_global_half_open_cap_drops_the_syn() -> i32
         # SYN-ACK only: the handshake deliberately never completes.
         if not drv_tcp(port, 8081, iss, 0, TCP_SYN, 4096, @empty)
             return 3
-        svc.service(11)
+        at(svc, 11).service()
         if resolve
             if not resolve_peer(svc)
                 return 4
-            svc.service(11)
+            at(svc, 11).service()
             resolve = false
         if drv_take() == 0
             return 5
     # One SYN over the cap: dropped, no frame.
     if not drv_tcp(41000, 8081, 0x9000, 0, TCP_SYN, 4096, @empty)
         return 6
-    svc.service(12)
+    at(svc, 12).service()
     if drv_take() != 0
         return 7
     if svc.tcp_live_connections() != MAX_HALF_OPEN
         return 8
     let out = sys_out()
-    match svc.sys_get("/sys/net/tcp", out, 12)
+    match at(svc, 12).sys_get("/sys/net/tcp", out)
         SysLookup.File(n) =>
             if not out.slice(0, n).as_strview().contains("drops_half_open_full 1\n")
                 return 9
@@ -4439,7 +4466,7 @@ fn test_tcp_listener_backlog_refuses_a_syn_beyond_it() -> i32
     app_attach(svc)
     if not app_listen(1, 8082)
         return 1
-    svc.service(10)
+    at(svc, 10).service()
     if not app_event() or not ev_is(EV_BOUND, 1, 0)
         return 2
     var resolve: bool = true
@@ -4455,13 +4482,13 @@ fn test_tcp_listener_backlog_refuses_a_syn_beyond_it() -> i32
     let empty: [0]u8 = []
     if not drv_tcp(42000, 8082, 0xA000, 0, TCP_SYN, 4096, @empty)
         return 4
-    svc.service(12)
+    at(svc, 12).service()
     if drv_take() != 0
         return 5
     if svc.tcp_live_connections() != TCP_BACKLOG
         return 6
     let out = sys_out()
-    match svc.sys_get("/sys/net/tcp", out, 12)
+    match at(svc, 12).sys_get("/sys/net/tcp", out)
         SysLookup.File(n) =>
             if not out.slice(0, n).as_strview().contains("drops_backlog_full 1\n")
                 return 7
@@ -4474,16 +4501,16 @@ fn test_tcp_rst_frees_a_half_open_slot() -> i32
     app_attach(svc)
     if not app_listen(1, 8083)
         return 1
-    svc.service(10)
+    at(svc, 10).service()
     if not app_event() or not ev_is(EV_BOUND, 1, 0)
         return 2
     let empty: [0]u8 = []
     if not drv_tcp(40030, 8083, 0x7100, 0, TCP_SYN, 4096, @empty)
         return 3
-    svc.service(11)
+    at(svc, 11).service()
     if not resolve_peer(svc)
         return 4
-    svc.service(11)
+    at(svc, 11).service()
     if drv_take() == 0
         return 5
     if svc.tcp_live_connections() != 1
@@ -4491,13 +4518,13 @@ fn test_tcp_rst_frees_a_half_open_slot() -> i32
     # The peer abandons the half-open connection with a RST.
     if not drv_tcp(40030, 8083, 0x7101, 0, TCP_RST, 0, @empty)
         return 7
-    svc.service(12)
+    at(svc, 12).service()
     if svc.tcp_live_connections() != 0
         return 8
     # The freed slot is available to a later normal connect.
     if not drv_tcp(40031, 8083, 0x7200, 0, TCP_SYN, 4096, @empty)
         return 9
-    svc.service(13)
+    at(svc, 13).service()
     if drv_take() == 0
         return 10
     0
@@ -4508,9 +4535,9 @@ const LOW_SLOTS: i64 = 16
 
 # Bind a TCP listener on `port` with request `id`. Its handle.
 [[test_helper]]
-fn bound_listener(svc: @&NetSvc<LoopNic>, id: u32, port: u16) -> u32
+fn bound_listener(svc: @&TestSvc, id: u32, port: u16) -> u32
     assert app_listen(id, port), "listen"
-    svc.service(10)
+    at(svc, 10).service()
     assert app_event() and ev_is(EV_BOUND, id, 0), "bound"
     g_evd.handle
 
@@ -4540,7 +4567,7 @@ fn test_tcp_a_stream_in_a_high_slot_leaves_the_listeners_working() -> i32
             return 1
     assert svc.tcp_live_connections() == LOW_SLOTS + 1, "every slot below is held"
     assert app_accept(3, high), "accept the high slot"
-    svc.service(12)
+    at(svc, 12).service()
     assert app_event() and ev_is(EV_ACCEPTED, 3, 0), "the high slot is accepted"
     drv_take_all()
     # Stream into it and let the app read, so the slot's unread-event
@@ -4548,13 +4575,13 @@ fn test_tcp_a_stream_in_a_high_slot_leaves_the_listeners_working() -> i32
     let body: [u8] = "hello"
     let our_seq = seq_add(sa.seq, 1)
     assert drv_tcp(40200, 8086, seq_add(iss, 1), our_seq, TCP_ACK | TCP_PSH, 4096, body), "data"
-    svc.service(13)
+    at(svc, 13).service()
     assert app_event() and g_evd.kind == EV_STREAM, "the bytes reach the app"
-    svc.service(14)
+    at(svc, 14).service()
     drv_take_all()
     # The other listener still hands its waiting connections to the app.
     assert app_accept(4, low), "accept a low slot"
-    svc.service(15)
+    at(svc, 15).service()
     assert app_event() and ev_is(EV_ACCEPTED, 4, 0), "the low listener still accepts"
     0
 
@@ -4564,7 +4591,7 @@ fn test_tcp_data_before_accept_waits_for_the_retransmission() -> i32
     app_attach(svc)
     if not app_listen(1, 8084)
         return 1
-    svc.service(10)
+    at(svc, 10).service()
     if not app_event() or not ev_is(EV_BOUND, 1, 0)
         return 2
     let listener = g_evd.handle
@@ -4581,7 +4608,7 @@ fn test_tcp_data_before_accept_waits_for_the_retransmission() -> i32
     let body: [u8] = "hello"
     if not drv_tcp(40040, 8084, accept_seq, our_seq, TCP_ACK | TCP_PSH, 4096, body)
         return 5
-    svc.service(12)
+    at(svc, 12).service()
     if drv_take() != 0
         return 6
     if app_event()
@@ -4589,7 +4616,7 @@ fn test_tcp_data_before_accept_waits_for_the_retransmission() -> i32
     # APP_ACCEPT hands the stream to the app and opens the zero window...
     if not app_accept(2, listener)
         return 8
-    svc.service(13)
+    at(svc, 13).service()
     if not app_event() or not ev_is(EV_ACCEPTED, 2, 0)
         return 9
     let update = match got_tcp(drv_take())
@@ -4600,7 +4627,7 @@ fn test_tcp_data_before_accept_waits_for_the_retransmission() -> i32
     # ...and the peer's retransmission is delivered this time.
     if not drv_tcp(40040, 8084, accept_seq, our_seq, TCP_ACK | TCP_PSH, 4096, body)
         return 12
-    svc.service(14)
+    at(svc, 14).service()
     if not app_event() or g_evd.kind != EV_STREAM or g_evd.length != 5
         return 13
     for i in 0..5
@@ -4618,17 +4645,17 @@ fn test_tcp_accept_reaches_the_app_before_the_first_bytes() -> i32
     let svc = bound(10)
     app_attach(svc)
     assert app_listen(1, 8085), "listen"
-    svc.service(10)
+    at(svc, 10).service()
     assert app_event() and ev_is(EV_BOUND, 1, 0), "bound"
     let listener = g_evd.handle
     assert app_accept(2, listener), "accept waits"
-    svc.service(10)
+    at(svc, 10).service()
     let empty: [0]u8 = []
     let iss: u32 = 0x7400
     assert drv_tcp(40050, 8085, iss, 0, TCP_SYN, 4096, @empty), "SYN"
-    svc.service(11)
+    at(svc, 11).service()
     assert resolve_peer(svc), "ARP"
-    svc.service(11)
+    at(svc, 11).service()
     let sa = match got_tcp(drv_take())
         Some(s) => s
         None =>
@@ -4639,7 +4666,7 @@ fn test_tcp_accept_reaches_the_app_before_the_first_bytes() -> i32
     let ack: u32 = seq_add(sa.seq, 1)
     assert drv_tcp(40050, 8085, seq, ack, TCP_ACK, 4096, @empty), "ACK"
     assert drv_tcp(40050, 8085, seq, ack, TCP_ACK | TCP_PSH, 4096, body), "request"
-    svc.service(12)
+    at(svc, 12).service()
     assert app_event() and ev_is(EV_ACCEPTED, 2, 0), "the accept comes first"
     let stream: u32 = g_evd.handle
     assert app_event() and g_evd.kind == EV_STREAM and g_evd.handle == stream, "then the request"
@@ -4657,16 +4684,16 @@ fn test_waiting_accept_previews_the_scaled_window() -> i32
     let svc = bound(10)
     app_attach(svc)
     assert app_listen(1, 8091), "listen"
-    svc.service(10)
+    at(svc, 10).service()
     assert app_event() and ev_is(EV_BOUND, 1, 0), "bound"
     let listener = g_evd.handle
     assert app_accept(2, listener), "accept waits"
-    svc.service(10)
+    at(svc, 10).service()
     let iss: u32 = 0x7600
     assert drv_syn_with_window_scale(40060, 8091, iss, PREVIEW_SHIFT as u8), "SYN offers a scale"
-    svc.service(11)
+    at(svc, 11).service()
     assert resolve_peer(svc), "ARP"
-    svc.service(11)
+    at(svc, 11).service()
     let sa = match got_tcp(drv_take())
         Some(s) => s
         None =>
@@ -4687,7 +4714,7 @@ fn test_waiting_accept_previews_the_scaled_window() -> i32
     let ack: u32 = seq_add(sa.seq, 1)
     let empty: [0]u8 = []
     assert drv_tcp(40060, 8091, seq, ack, TCP_ACK, 65535, @empty), "handshake ACK"
-    svc.service(12)
+    at(svc, 12).service()
     assert app_event() and ev_is(EV_ACCEPTED, 2, 0), "the waiting accept completes"
     var shut = false
     var saw = false
@@ -4719,13 +4746,13 @@ struct WireData
 
 # A connected stream whose peer advertised a zero window, so queued bytes
 # stay in the send buffer until a later segment opens it.
-fn establish_shut(svc: @&NetSvc<LoopNic>, port: u16) -> Option<TcpTestStream>
+fn establish_shut(svc: @&TestSvc, port: u16) -> Option<TcpTestStream>
     if not app_connect(1, PEER_IP, port)
         return None
-    svc.service(10)
+    at(svc, 10).service()
     if not resolve_peer(svc)
         return None
-    svc.service(10)
+    at(svc, 10).service()
     let syn = match got_tcp(drv_take())
         Some(s) => s
         None => return None
@@ -4734,7 +4761,7 @@ fn establish_shut(svc: @&NetSvc<LoopNic>, port: u16) -> Option<TcpTestStream>
     let peer_iss: u32 = 0x5000
     if not drv_syn_ack_window(port, syn.src_port, peer_iss, seq_add(syn.seq, 1), HELD_MSS as u16, 0)
         return None
-    svc.service(12)
+    at(svc, 12).service()
     if not app_event() or g_evd.kind != EV_CONNECTED
         return None
     let handle = g_evd.handle
@@ -4799,11 +4826,11 @@ fn test_tcp_one_service_sends_the_initial_window_when_a_shut_window_opens() -> i
             assert false, "established with a shut window"
             return 1
     assert publish_held(st.handle, HELD_BYTES), "the bytes are published"
-    svc.service(30)
+    at(svc, 30).service()
     let held = take_data()
     assert held.segs == 0, "a shut window queues the bytes"
     assert open_shut_window(8094, @st), "the window opens"
-    svc.service(40)
+    at(svc, 40).service()
     let sent = take_data()
     assert sent.segs == HELD_CWND_SEGS, "one pass sends the whole initial window"
     assert sent.bytes == HELD_BYTES, "every queued byte of that window is on the wire"
@@ -4824,11 +4851,11 @@ fn test_tcp_one_service_stops_when_the_transmit_buffers_are_full() -> i32
             assert false, "established with a shut window"
             return 1
     assert publish_held(st.handle, HELD_BYTES), "more bytes than the ring holds"
-    svc.service(30)
+    at(svc, 30).service()
     let held = take_data()
     assert held.segs == 0, "a shut window queues the bytes"
     assert open_shut_window(8095, @st), "the window opens"
-    svc.service(40)
+    at(svc, 40).service()
     let sent = take_data()
     assert sent.segs == room as i64, "every free buffer carries one segment"
     assert sent.bytes == (room as i64) * HELD_MSS, "each of those is one full segment"
@@ -4853,10 +4880,10 @@ fn publish_pieces(handle: u32, count: i64, n: i64) -> bool
 
 # Open the shut window and drop that pass's wire output, so the next
 # writes are the only segments take_data sees.
-fn release_shut(svc: @&NetSvc<LoopNic>, port: u16, st: @TcpTestStream) -> bool
+fn release_shut(svc: @&TestSvc, port: u16, st: @TcpTestStream) -> bool
     if not open_shut_window(port, st)
         return false
-    svc.service(40)
+    at(svc, 40).service()
     drv_take_all()
     true
 
@@ -4873,7 +4900,7 @@ fn test_tcp_one_short_write_leaves_when_the_window_is_open() -> i32
             return 1
     assert release_shut(svc, 8097, @st), "the window is open"
     assert publish_pieces(st.handle, 1, PIECE_BYTES), "one short write is published"
-    svc.service(50)
+    at(svc, 50).service()
     let sent = take_data()
     assert sent.segs == 1, "one short write is one segment"
     assert sent.bytes == PIECE_BYTES, "the short write is sent whole"
@@ -4904,19 +4931,19 @@ fn test_one_extra_write_fills_the_pending_tail() -> i32
         if not app_write(id, st.handle, body)
             assert false, "a full window of segments is published"
             return 2
-    svc.service(30)
+    at(svc, 30).service()
     let filled = req_read_idx()
     assert filled == g_req.write, "the full window was taken"
     if not app_write(200, st.handle, body)
         assert false, "one more segment is published"
         return 3
-    svc.service(40)
+    at(svc, 40).service()
     let held = req_read_idx()
     assert held == g_req.write, "the tail took that segment"
     if not app_write(201, st.handle, body)
         assert false, "a second extra segment is published"
         return 4
-    svc.service(50)
+    at(svc, 50).service()
     assert req_read_idx() == held, "the tail is full, so this one stays"
     assert g_req.write == held + 1, "the app published that one segment"
     0
@@ -4934,7 +4961,7 @@ fn test_tcp_one_pass_sends_full_segments_from_short_writes() -> i32
             return 1
     assert release_shut(svc, 8096, @st), "the window is open"
     assert publish_pieces(st.handle, PIECE_COUNT, PIECE_BYTES), "the short writes are published"
-    svc.service(50)
+    at(svc, 50).service()
     let sent = take_data()
     assert sent.segs == 2, "two full segments, the short tail stays"
     assert sent.bytes == HELD_MSS * 2, "each of those segments is one MSS"
@@ -5015,7 +5042,7 @@ fn test_tcp_v6_connect_sends_a_syn_in_ipv6_and_reports_connected() -> i32
     let svc = bound_v6()
     app_attach(svc)
     assert app_connect_v6(1, 80), "the CONNECT is published"
-    svc.service(V6_AT + 10)
+    at(svc, V6_AT + 10).service()
     let syn = match got_tcp6(drv_take())
         Some(s) => s
         None =>
@@ -5033,7 +5060,7 @@ fn test_tcp_v6_connect_sends_a_syn_in_ipv6_and_reports_connected() -> i32
         80, syn.src_port, 0x5000, seq_add(syn.seq, 1), TCP_SYN | TCP_ACK, 4096, @empty
     )
     assert drv_tcp6_to(our_v6(), @synack), "the SYN-ACK is on the RX ring"
-    svc.service(V6_AT + 12)
+    at(svc, V6_AT + 12).service()
     assert app_event() and ev_is(EV_CONNECTED, 1, 0), "EV_CONNECTED"
     assert g_evd.handle != 0, "a stream handle"
     assert ev_peer_is_v6(), "the event names the IPv6 peer"
@@ -5051,11 +5078,11 @@ fn test_tcp_v6_listener_answers_a_syn_with_a_syn_ack_over_ipv6() -> i32
     let svc = bound_v6()
     app_attach(svc)
     assert app_listen(1, 8080), "the LISTEN is published"
-    svc.service(V6_AT + 10)
+    at(svc, V6_AT + 10).service()
     assert app_event() and ev_is(EV_BOUND, 1, 0), "EV_BOUND"
     let listener = g_evd.handle
     assert drv_tcp6(40000, 8080, 0x7000, 0, TCP_SYN, 4096), "the SYN is on the RX ring"
-    svc.service(V6_AT + 11)
+    at(svc, V6_AT + 11).service()
     let sa = match got_tcp6(drv_take())
         Some(s) => s
         None =>
@@ -5070,9 +5097,9 @@ fn test_tcp_v6_listener_answers_a_syn_with_a_syn_ack_over_ipv6() -> i32
         None =>
             assert false, "the SYN-ACK carries an MSS"
     assert drv_tcp6(40000, 8080, seq_add(0x7000, 1), seq_add(sa.seq, 1), TCP_ACK, 4096), "the ACK"
-    svc.service(V6_AT + 12)
+    at(svc, V6_AT + 12).service()
     assert app_accept(2, listener), "the ACCEPT is published"
-    svc.service(V6_AT + 13)
+    at(svc, V6_AT + 13).service()
     assert app_event() and ev_is(EV_ACCEPTED, 2, 0), "EV_ACCEPTED"
     assert g_evd.handle != 0 and g_evd.port == 40000, "the stream and its peer port"
     assert ev_peer_is_v6(), "the event names the IPv6 peer"
@@ -5085,11 +5112,11 @@ fn test_tcp_v6_listen_needs_no_ipv4_lease() -> i32
     assert svc.address().is_none(), "no IPv4 lease"
     app_attach(svc)
     assert app_listen_v6(1, 8080), "the LISTEN is published"
-    svc.service(V6_AT + 10)
+    at(svc, V6_AT + 10).service()
     assert app_event() and ev_is(EV_BOUND, 1, 0), "EV_BOUND without a lease"
     drv_take_all()
     assert drv_tcp6(40000, 8080, 0x7000, 0, TCP_SYN, 4096), "the SYN is on the RX ring"
-    svc.service(V6_AT + 11)
+    at(svc, V6_AT + 11).service()
     var found = false
     loop
         let n = drv_take()
@@ -5106,7 +5133,7 @@ fn test_tcp_v6_listen_needs_no_ipv4_lease() -> i32
 fn test_tcp_v6_segment_for_no_connection_gets_a_rst_over_ipv6() -> i32
     let svc = bound_v6()
     assert drv_tcp6(40000, 9, 0x100, 0x2222, TCP_ACK, 0), "a stray ACK"
-    svc.service(V6_AT + 11)
+    at(svc, V6_AT + 11).service()
     let rst = match got_tcp6(drv_take())
         Some(s) => s
         None =>
@@ -5124,7 +5151,7 @@ fn test_tcp_v6_segment_for_another_address_is_dropped() -> i32
     let seg = Segment.new(40000, 9, 0x100, 0x2222, TCP_ACK, 0, @empty)
     let other = Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 0x99])
     assert drv_tcp6_to(other, @seg), "a segment for another host"
-    svc.service(V6_AT + 11)
+    at(svc, V6_AT + 11).service()
     assert drv_take() == 0, "no RST for a packet that was not ours"
     0
 
@@ -5136,7 +5163,7 @@ fn test_tcp_v6_packet_too_big_shrinks_the_resent_segment() -> i32
     let svc = bound_v6()
     app_attach(svc)
     assert app_connect_v6(1, 80), "the CONNECT is published"
-    svc.service(V6_AT + 10)
+    at(svc, V6_AT + 10).service()
     let syn = match got_tcp6(drv_take())
         Some(s) => s
         None =>
@@ -5150,13 +5177,13 @@ fn test_tcp_v6_packet_too_big_shrinks_the_resent_segment() -> i32
         Ok(_) => pass
         Err(_) => return 2
     assert drv_tcp6_to(our_v6(), @synack), "the SYN-ACK"
-    svc.service(V6_AT + 12)
+    at(svc, V6_AT + 12).service()
     assert app_event() and ev_is(EV_CONNECTED, 1, 0), "EV_CONNECTED"
     let handle = g_evd.handle
     drv_take_all()
     let body: [2000]u8 = [0x5A; 2000]
     assert app_write(2, handle, @body), "the WRITE is published"
-    svc.service(V6_AT + 20)
+    at(svc, V6_AT + 20).service()
     let first = match got_tcp6(drv_take())
         Some(s) => s
         None =>
@@ -5166,7 +5193,7 @@ fn test_tcp_v6_packet_too_big_shrinks_the_resent_segment() -> i32
     let first_seq = first.seq
     drv_take_all()
     assert drv_packet_too_big(our_v6(), peer_v6(), 1280), "a Packet Too Big from the path"
-    svc.service(V6_AT + 30)
+    at(svc, V6_AT + 30).service()
     let resent = match got_tcp6(drv_take())
         Some(s) => s
         None =>
@@ -5177,8 +5204,8 @@ fn test_tcp_v6_packet_too_big_shrinks_the_resent_segment() -> i32
     0
 
 # /sys/net/procs as text, or "" when it is not a file.
-fn procs_text(svc: @&NetSvc<LoopNic>, out: [u8], now: u64) -> StrView
-    match svc.sys_get("/sys/net/procs", out, now)
+fn procs_text(svc: @&TestSvc, out: [u8], now: u64) -> StrView
+    match at(svc, now).sys_get("/sys/net/procs", out)
         SysLookup.File(n) => out.slice(0, n).as_strview()
         _ => ""
 
@@ -5191,18 +5218,18 @@ fn test_sys_net_procs_counts_datagram_bytes_per_process() -> i32
     assert procs_text(svc, out, 0).eq(""), "no attachment, no lines"
     app_attach(svc)
     app_bind(1, 5000)
-    svc.service(1)
+    at(svc, 1).service()
     app_event()
     assert procs_text(svc, out, 1).eq("77 0 0\n"), "attached, nothing moved"
     drv_udp(4000, 5000, "hello")
-    svc.service(2)
+    at(svc, 2).service()
     assert app_event(), "the datagram is delivered"
     let peer = app_addr_v4([10, 0, 2, 3])
     assert app_req(APP_SEND_TO, 0, 1, 7000, peer, "abc"), "the send is on the ring"
-    svc.service(3)
+    at(svc, 3).service()
     assert procs_text(svc, out, 3).eq("77 5 3\n"), "5 bytes in, 3 out"
     assert app_req(APP_SEND_TO, 0, 9, 7000, peer, "zz"), "a send on a handle it never bound"
-    svc.service(4)
+    at(svc, 4).service()
     assert procs_text(svc, out, 4).eq("77 5 3\n"), "a send that fails moves nothing"
     0
 
@@ -5215,10 +5242,10 @@ fn test_sys_net_procs_counts_stream_bytes() -> i32
         Some(s) => s
         None => return 1
     assert app_write(2, st.handle, "hello"), "the write is on the ring"
-    svc.service(20)
+    at(svc, 20).service()
     assert got_tcp(drv_take()).is_some(), "the segment is out"
     assert drv_tcp(80, st.local_port, seq_add(st.peer_iss, 1), seq_add(st.our_iss, 6), TCP_ACK | TCP_PSH, 4096, "hi"), "peer data"
-    svc.service(21)
+    at(svc, 21).service()
     assert app_event() and g_evd.kind == EV_STREAM, "the app has it"
     let out = sys_out()
     assert procs_text(svc, out, 21).eq("77 2 5\n"), "2 bytes in, 5 out"
