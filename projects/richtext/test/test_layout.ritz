@@ -1,0 +1,376 @@
+# test/test_layout.ritz - paragraph layout: wrapping styled runs into lines,
+# the caret's rect for a position, the position under a point, and moving
+# the caret up and down with a remembered x.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.rand { Rng, Xoshiro256StarStar }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import iris.core.geom { Rect, Size }
+
+import richtext.block { Block, BlockKind }
+import richtext.document { Document, Pos }
+import richtext.layout { CaretMove, DocumentLayout, Line, Paragraph, layout_block, layout_document }
+import richtext.style { InlineStyle, StyleSet }
+
+import test.support.grid { GridMetrics, LIST_INDENT, grid }
+
+fn plain(text: StrView) -> Block
+    Block.with_text(BlockKind.Paragraph, text, StyleSet.none())
+
+fn laid(block: @Block, width: f32) -> Paragraph
+    var m = grid()
+    layout_block(block, width, @&m)
+
+# The document of one plain paragraph per line of `text`.
+fn doc_of(text: StrView) -> Document
+    var blocks = vec_new<Block>()
+    var rest = text
+    var more = true
+    while more
+        let newline = rest.find_byte('\n')
+        blocks.push(plain(rest.take(newline)))
+        more = newline < rest.len
+        if more
+            rest = rest.skip(newline + 1)
+    Document.from_blocks(blocks)
+
+# Line `i` of `p`. Fails the calling test when there is none.
+[[test_helper]]
+fn line_of(p: @Paragraph, i: i64) -> Line
+    match p.line(i)
+        Some(line) => line
+        None =>
+            assert false, "the line exists"
+            p.line(0).unwrap()
+
+[[test_helper]]
+fn expect_line(p: @Paragraph, i: i64, start: i64, end: i64, width: f32)
+    let line: Line = line_of(p, i)
+    assert line.start == start
+    assert line.end == end
+    assert line.width == width
+
+# Fails the calling test unless there is a caret at `x`, `y`, `height` tall.
+[[test_helper]]
+fn expect_caret(caret: Option<Rect>, x: f32, y: f32, height: f32)
+    match caret
+        Some(r) =>
+            assert r.x == x
+            assert r.y == y
+            assert r.height == height
+            assert r.width == 0.0
+        None =>
+            assert false, "the position has a caret"
+
+[[test_helper]]
+fn moved(m: Option<CaretMove>) -> CaretMove
+    match m
+        Some(c) => c
+        None =>
+            assert false, "the caret moves"
+            CaretMove { pos: Pos.new(0, 0), goal_x: 0.0 }
+
+[[test]]
+fn test_layout_short_text_is_one_line_as_wide_as_its_text() -> i32
+    let b = plain("hello")
+    let p = laid(@b, 100.0)
+    assert p.line_count() == 1
+    expect_line(@p, 0, 0, 5, 50.0)
+    let line = line_of(@p, 0)
+    assert line.y == 0.0
+    assert line.height == 10.0
+    assert line.baseline == 8.0
+    let size: Size = p.size()
+    assert size.width == 50.0
+    assert size.height == 10.0
+    0
+
+[[test]]
+fn test_layout_wraps_after_the_last_space_that_fits() -> i32
+    let b = plain("one two three")
+    let p = laid(@b, 75.0)
+    assert p.line_count() == 2
+    expect_line(@p, 0, 0, 8, 70.0)
+    expect_line(@p, 1, 8, 13, 50.0)
+    assert line_of(@p, 1).y == 10.0
+    assert p.size().height == 20.0
+    0
+
+[[test]]
+fn test_layout_trailing_spaces_hang_past_the_width() -> i32
+    let b = plain("ab    cd")
+    let p = laid(@b, 20.0)
+    assert p.line_count() == 2
+    expect_line(@p, 0, 0, 6, 20.0)
+    expect_line(@p, 1, 6, 8, 20.0)
+    0
+
+[[test]]
+fn test_layout_breaks_a_word_too_long_for_the_line_between_characters() -> i32
+    let b = plain("abcdefg hi")
+    let p = laid(@b, 35.0)
+    assert p.line_count() == 4
+    expect_line(@p, 0, 0, 3, 30.0)
+    expect_line(@p, 1, 3, 6, 30.0)
+    expect_line(@p, 2, 6, 8, 10.0)
+    expect_line(@p, 3, 8, 10, 20.0)
+    0
+
+[[test]]
+fn test_layout_puts_one_character_per_line_at_no_width() -> i32
+    let b = plain("abc")
+    let p = laid(@b, 0.0)
+    assert p.line_count() == 3
+    expect_line(@p, 0, 0, 1, 10.0)
+    expect_line(@p, 2, 2, 3, 10.0)
+    0
+
+[[test]]
+fn test_layout_empty_block_is_one_line_of_its_style() -> i32
+    let b = plain("")
+    let p = laid(@b, 100.0)
+    assert p.line_count() == 1
+    expect_line(@p, 0, 0, 0, 0.0)
+    assert p.size().height == 10.0
+    expect_caret(p.caret_rect(0), 0.0, 0.0, 10.0)
+    0
+
+[[test]]
+fn test_layout_measures_each_run_in_its_own_style() -> i32
+    var b = plain("ab")
+    b.push_text("cd", StyleSet.none().with(InlineStyle.Bold))
+    b.push_text("ef", StyleSet.none().with(InlineStyle.Code))
+    let p = laid(@b, 100.0)
+    expect_line(@p, 0, 0, 6, 60.0)
+    expect_caret(p.caret_rect(4), 44.0, 0.0, 12.0)
+    0
+
+[[test]]
+fn test_layout_line_is_as_tall_as_its_tallest_style() -> i32
+    var b = plain("aaaa ")
+    b.push_text("cc", StyleSet.none().with(InlineStyle.Code))
+    let p = laid(@b, 45.0)
+    assert p.line_count() == 2
+    assert line_of(@p, 0).height == 10.0
+    assert line_of(@p, 1).height == 12.0
+    assert line_of(@p, 1).baseline == 19.0
+    assert p.size().height == 22.0
+    0
+
+[[test]]
+fn test_layout_heading_takes_the_heading_metrics() -> i32
+    let b = Block.with_text(BlockKind.Heading1, "ab", StyleSet.none())
+    let p = laid(@b, 100.0)
+    expect_line(@p, 0, 0, 2, 40.0)
+    assert line_of(@p, 0).height == 20.0
+    0
+
+[[test]]
+fn test_layout_list_item_is_indented_and_wraps_inside_its_indent() -> i32
+    let b = Block.with_text(BlockKind.BulletItem, "ab cd", StyleSet.none())
+    let p = laid(@b, 60.0)
+    assert p.line_count() == 2
+    expect_caret(p.caret_rect(0), LIST_INDENT, 0.0, 10.0)
+    expect_caret(p.caret_rect(5), LIST_INDENT + 20.0, 10.0, 10.0)
+    assert p.size().width == LIST_INDENT + 20.0
+    0
+
+[[test]]
+fn test_layout_steps_through_multibyte_characters_whole() -> i32
+    let b = plain("héllo wörld")
+    let p = laid(@b, 70.0)
+    assert p.line_count() == 2
+    expect_line(@p, 0, 0, 7, 50.0)
+    expect_line(@p, 1, 7, 13, 50.0)
+    expect_caret(p.caret_rect(3), 20.0, 0.0, 10.0)
+    expect_caret(p.caret_rect(11), 30.0, 10.0, 10.0)
+    0
+
+[[test]]
+fn test_paragraph_line_past_the_last_is_none() -> i32
+    let b = plain("hello world")
+    let p = laid(@b, 80.0)
+    assert p.line(1).is_some()
+    assert p.line(2).is_none()
+    assert p.line(-1).is_none()
+    0
+
+[[test]]
+fn test_is_stop_is_each_character_start_and_the_end() -> i32
+    let b = plain("hé!")
+    let p = laid(@b, 100.0)
+    assert p.is_stop(0)
+    assert p.is_stop(1)
+    assert not p.is_stop(2)
+    assert p.is_stop(3)
+    assert p.is_stop(4)
+    assert not p.is_stop(5)
+    assert not p.is_stop(-1)
+    assert p.caret_rect(2).is_none()
+    0
+
+[[test]]
+fn test_offset_on_line_takes_the_nearest_stop_on_that_line() -> i32
+    let b = plain("hello world")
+    let p = laid(@b, 80.0)
+    assert p.offset_on_line(0, 24.0).unwrap_or(-1) == 2
+    assert p.offset_on_line(0, 1000.0).unwrap_or(-1) == 5
+    assert p.offset_on_line(1, 1000.0).unwrap_or(-1) == 11
+    assert p.offset_on_line(1, -3.0).unwrap_or(-1) == 6
+    assert p.offset_on_line(2, 0.0).is_none()
+    assert p.offset_on_line(-1, 0.0).is_none()
+    0
+
+[[test]]
+fn test_caret_at_a_wrap_shows_at_the_start_of_the_next_line() -> i32
+    let b = plain("hello world")
+    let p = laid(@b, 80.0)
+    expect_caret(p.caret_rect(0), 0.0, 0.0, 10.0)
+    expect_caret(p.caret_rect(5), 50.0, 0.0, 10.0)
+    expect_caret(p.caret_rect(6), 0.0, 10.0, 10.0)
+    expect_caret(p.caret_rect(11), 50.0, 10.0, 10.0)
+    0
+
+[[test]]
+fn test_hit_picks_the_nearest_character_boundary() -> i32
+    let b = plain("hello world")
+    let p = laid(@b, 80.0)
+    assert p.hit(14.0, 5.0) == 1
+    assert p.hit(16.0, 5.0) == 2
+    assert p.hit(15.0, 5.0) == 1
+    assert p.hit(12.0, 15.0) == 7
+    0
+
+[[test]]
+fn test_hit_past_a_wrapped_line_stays_on_that_line() -> i32
+    let b = plain("hello world")
+    let p = laid(@b, 80.0)
+    assert p.hit(1000.0, 5.0) == 5
+    assert p.hit(1000.0, 15.0) == 11
+    0
+
+[[test]]
+fn test_hit_outside_the_paragraph_takes_the_nearest_line() -> i32
+    let b = plain("hello world")
+    let p = laid(@b, 80.0)
+    assert p.hit(-5.0, -50.0) == 0
+    assert p.hit(1000.0, 1000.0) == 11
+    assert p.hit(-5.0, 1000.0) == 6
+    0
+
+# Random text from words of a few letters, some bold or code, and widths
+# from narrower than a letter to wider than the text.
+fn random_block(rng: @&Xoshiro256StarStar) -> Block
+    let pieces: [6]StrView = ["a", "bc", " ", "déf", "  ", "世"]
+    var b = plain("")
+    let n = rng.range(0, 12) as i64
+    for _ in 0..n
+        let piece = pieces[rng.range(0, 6) as i64]
+        let styles = match rng.range(0, 3)
+            0 => StyleSet.none()
+            1 => StyleSet.none().with(InlineStyle.Bold)
+            _ => StyleSet.none().with(InlineStyle.Code)
+        b.push_text(piece, styles)
+    b
+
+[[test]]
+fn test_hit_at_each_caret_gives_back_its_position() -> i32
+    var rng = Xoshiro256StarStar.new(5856)
+    for _ in 0..300
+        let b = random_block(@&rng)
+        let width = rng.range(0, 120) as f32
+        let p = laid(@b, width)
+        for offset in 0..b.len() + 1
+            if b.is_boundary(offset)
+                match p.caret_rect(offset)
+                    Some(r) =>
+                        assert p.hit(r.x, r.y + r.height / 2.0) == offset
+                    None =>
+                        assert false, "a caret stands at every boundary"
+    0
+
+[[test]]
+fn test_document_layout_stacks_blocks() -> i32
+    let doc = doc_of("hello world\nab\ncd")
+    var m = grid()
+    let d = layout_document(@doc, 80.0, @&m)
+    assert d.size().height == 40.0
+    assert d.size().width == 50.0
+    expect_caret(d.caret_rect(Pos.new(1, 1)), 10.0, 20.0, 10.0)
+    expect_caret(d.caret_rect(Pos.new(2, 2)), 20.0, 30.0, 10.0)
+    match d.paragraph(1)
+        Some(p) =>
+            assert p.line_count() == 1
+        None =>
+            assert false, "block 1 is laid out"
+    assert d.paragraph(3).is_none()
+    0
+
+[[test]]
+fn test_document_caret_rect_refuses_a_position_outside_it() -> i32
+    let doc = doc_of("ab")
+    var m = grid()
+    let d = layout_document(@doc, 80.0, @&m)
+    assert d.caret_rect(Pos.new(1, 0)).is_none()
+    assert d.caret_rect(Pos.new(-1, 0)).is_none()
+    assert d.caret_rect(Pos.new(0, 3)).is_none()
+    0
+
+[[test]]
+fn test_document_hit_finds_the_block_under_the_point() -> i32
+    let doc = doc_of("hello world\nab\ncd")
+    var m = grid()
+    let d = layout_document(@doc, 80.0, @&m)
+    assert d.hit(11.0, 25.0).eq(Pos.new(1, 1))
+    assert d.hit(0.0, 15.0).eq(Pos.new(0, 6))
+    assert d.hit(-1.0, -1.0).eq(Pos.new(0, 0))
+    assert d.hit(500.0, 500.0).eq(Pos.new(2, 2))
+    0
+
+[[test]]
+fn test_down_keeps_the_goal_x_across_a_short_line() -> i32
+    let doc = doc_of("abcdefgh\nab\nabcdefgh")
+    var m = grid()
+    let d = layout_document(@doc, 200.0, @&m)
+    let first = moved(d.down(Pos.new(0, 6), None))
+    assert first.pos.eq(Pos.new(1, 2))
+    assert first.goal_x == 60.0
+    let second = moved(d.down(first.pos, Some(first.goal_x)))
+    assert second.pos.eq(Pos.new(2, 6))
+    assert second.goal_x == 60.0
+    let back = moved(d.up(second.pos, Some(second.goal_x)))
+    assert back.pos.eq(Pos.new(1, 2))
+    0
+
+[[test]]
+fn test_up_and_down_move_between_wrapped_lines_of_a_block() -> i32
+    let doc = doc_of("hello world wide")
+    var m = grid()
+    let d = layout_document(@doc, 80.0, @&m)
+    let down = moved(d.down(Pos.new(0, 2), None))
+    assert down.pos.eq(Pos.new(0, 8))
+    let up = moved(d.up(down.pos, Some(down.goal_x)))
+    assert up.pos.eq(Pos.new(0, 2))
+    0
+
+[[test]]
+fn test_up_into_a_wrapped_block_lands_on_its_last_line() -> i32
+    let doc = doc_of("hello world\nab")
+    var m = grid()
+    let d = layout_document(@doc, 80.0, @&m)
+    let up = moved(d.up(Pos.new(1, 1), None))
+    assert up.pos.eq(Pos.new(0, 7))
+    assert up.goal_x == 10.0
+    0
+
+[[test]]
+fn test_up_from_the_first_line_and_down_from_the_last_go_nowhere() -> i32
+    let doc = doc_of("ab\ncd")
+    var m = grid()
+    let d = layout_document(@doc, 80.0, @&m)
+    assert d.up(Pos.new(0, 1), None).is_none()
+    assert d.down(Pos.new(1, 1), None).is_none()
+    assert d.down(Pos.new(5, 0), None).is_none()
+    0

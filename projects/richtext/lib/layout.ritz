@@ -1,0 +1,344 @@
+# layout: a block's styled runs set into lines at a width, and the mapping
+# between positions in the text and points on the page: the caret's rect
+# for a position, the position under a point, and the caret's move to the
+# line above or below at a remembered x.
+#
+# Text is measured through `TextMetrics`, one character at a time in its
+# run's styles (`richtext.fonts` measures with angelo). Lines break greedily
+# after the last space that lets the line fit; spaces at the end of a line
+# hang past the width, and a word too long for a line breaks between
+# characters. Every coordinate is in iris.core's logical pixels.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.math.f32 { max_f32 }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_strview }
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+
+import iris.core.geom { Rect, Size }
+import iris.core.layout { Measure }
+
+import richtext.block { Block, BlockKind }
+import richtext.document { Document, Pos }
+import richtext.style { StyleSet }
+
+const SPACE: u32 = 0x20
+
+# How far a line of text reaches above and below its baseline.
+pub struct LineExtent
+    ascent: f32
+    descent: f32            # below the baseline, as a positive distance
+
+# What layout asks of the fonts text is set in.
+pub trait TextMetrics
+    # How far the pen moves past `cp` set in `styles` in a block of `kind`.
+    fn advance(self: @&Self, cp: u32, styles: StyleSet, kind: BlockKind) -> f32
+    # The line box text in `styles` in a block of `kind` needs.
+    fn extent(self: @&Self, styles: StyleSet, kind: BlockKind) -> LineExtent
+    # How far in from the left the text of a block of `kind` starts.
+    fn indent(self: @&Self, kind: BlockKind) -> f32
+
+# One character as set: where it is in the block's text and how much room
+# it takes.
+struct Cell
+    offset: i64
+    len: i64
+    advance: f32
+    ascent: f32
+    descent: f32
+    space: bool
+
+# One line of a paragraph. Its text is start..end, hanging spaces included;
+# it is the paragraph's cells first..past.
+pub struct Line
+    start: i64
+    end: i64
+    y: f32                  # its top, from the paragraph's top
+    height: f32
+    baseline: f32           # from the paragraph's top
+    width: f32              # its text's advance, hanging spaces left out
+    first: i64
+    past: i64
+
+# A block set into lines at one width. Coordinates are from the block's
+# top-left corner.
+pub struct Paragraph
+    cells: Vec<Cell>
+    lines: Vec<Line>
+    indent: f32
+    len: i64
+
+# `block` set into lines no wider than `width`, its indent included. Every
+# line holds at least one character, so text never narrower than one still
+# lays out, a character a line.
+pub fn layout_block<T: TextMetrics>(block: @Block, width: f32, metrics: @&T) -> Paragraph
+    let indent = metrics.indent(block.kind)
+    let cells = cells_of(block, metrics)
+    let empty = metrics.extent(block.runs.styles_for_insert(0), block.kind)
+    let lines = break_lines(@cells, width - indent, empty)
+    Paragraph { cells: cells, lines: lines, indent: indent, len: block.len() }
+
+fn cells_of<T: TextMetrics>(block: @Block, metrics: @&T) -> Vec<Cell>
+    let bytes = span_from_strview(block.as_view())
+    var cells = vec_new<Cell>()
+    var offset: i64 = 0
+    for run in block.runs.as_span()
+        let ext = metrics.extent(run.styles, block.kind)
+        let run_end = offset + run.len
+        while offset < run_end
+            let u: Utf8Unit = utf8_unit_at(bytes, offset)
+            cells.push(Cell {
+                offset: offset,
+                len: u.len,
+                advance: metrics.advance(u.cp, run.styles, block.kind),
+                ascent: ext.ascent,
+                descent: ext.descent,
+                space: u.cp == SPACE
+            })
+            offset += u.len
+    cells
+
+# Greedy breaking: a character that would carry the line past `available`
+# starts a new line after the line's last space, or, with no space to break
+# at, before itself.
+fn break_lines(cells: @Vec<Cell>, available: f32, empty: LineExtent) -> Vec<Line>
+    var lines = vec_new<Line>()
+    var first: i64 = 0
+    var after_space: i64 = 0        # where the line may break; `first` for nowhere
+    var pen: f32 = 0.0
+    var y: f32 = 0.0
+    for i in 0..cells.len
+        let c: Cell = cells[i]
+        while not c.space and i > first and pen + c.advance > available
+            let at = if after_space > first then after_space else i
+            let line = line_of_cells(cells, first, at, y, empty)
+            y += line.height
+            lines.push(line)
+            first = at
+            after_space = first
+            pen = advance_of(cells, first, i)
+        pen += c.advance
+        if c.space
+            after_space = i + 1
+    lines.push(line_of_cells(cells, first, cells.len, y, empty))
+    lines
+
+fn advance_of(cells: @Vec<Cell>, first: i64, past: i64) -> f32
+    var sum: f32 = 0.0
+    for i in first..past
+        sum += cells[i].advance
+    sum
+
+# The line of cells first..past at `y`; an empty one is `empty` tall.
+fn line_of_cells(cells: @Vec<Cell>, first: i64, past: i64, y: f32, empty: LineExtent) -> Line
+    var ascent: f32 = if first == past then empty.ascent else 0.0
+    var descent: f32 = if first == past then empty.descent else 0.0
+    var ink = past
+    for i in first..past
+        ascent = max_f32(ascent, cells[i].ascent)
+        descent = max_f32(descent, cells[i].descent)
+    while ink > first and cells[ink - 1].space
+        ink -= 1
+    let start = if first < cells.len then cells[first].offset else text_end(cells)
+    let end = if past < cells.len then cells[past].offset else text_end(cells)
+    Line {
+        start: start,
+        end: end,
+        y: y,
+        height: ascent + descent,
+        baseline: y + ascent,
+        width: advance_of(cells, first, ink),
+        first: first,
+        past: past
+    }
+
+fn text_end(cells: @Vec<Cell>) -> i64
+    if cells.len == 0
+        return 0
+    let last: Cell = cells[cells.len - 1]
+    last.offset + last.len
+
+impl Paragraph
+    pub fn line_count(self: @Paragraph) -> i64
+        self.lines.len
+
+    # Line `i`; None past the last.
+    pub fn line(self: @Paragraph, i: i64) -> Option<Line>
+        if i < 0 or i >= self.lines.len
+            return None
+        Some(self.lines[i])
+
+    # The box the lines fill: as wide as the indent and the widest line's
+    # text, as tall as the lines.
+    pub fn size(self: @Paragraph) -> Size
+        var widest: f32 = 0.0
+        for line in self.lines
+            widest = max_f32(widest, line.width)
+        let last: Line = self.lines[self.lines.len - 1]
+        Size { width: self.indent + widest, height: last.y + last.height }
+
+    # True when a caret can stand at `offset`: before a character, or at
+    # the end.
+    pub fn is_stop(self: @Paragraph, offset: i64) -> bool
+        if offset == self.len
+            return true
+        for c in self.cells
+            if c.offset == offset
+                return true
+        false
+
+    # The line the caret at `offset` shows on. A position where a line
+    # wraps shows at the start of the line after.
+    pub fn line_at(self: @Paragraph, offset: i64) -> i64
+        var found: i64 = 0
+        for i in 1..self.lines.len
+            if self.lines[i].start <= offset
+                found = i
+        found
+
+    # The caret before the character at `offset`, as a rect of no width as
+    # tall as its line; None where no caret stands.
+    pub fn caret_rect(self: @Paragraph, offset: i64) -> Option<Rect>
+        if not self.is_stop(offset)
+            return None
+        let line: Line = self.lines[self.line_at(offset)]
+        var x: f32 = self.indent
+        for i in line.first..line.past
+            if self.cells[i].offset < offset
+                x += self.cells[i].advance
+        Some(Rect { x: x, y: line.y, width: 0.0, height: line.height })
+
+    # The position whose caret is nearest `x` on line `i`, the earlier of
+    # two as near; None past the last line. A wrapped line's last stop is
+    # before its last character: the position after it is the next line's
+    # first.
+    pub fn offset_on_line(self: @Paragraph, i: i64, x: f32) -> Option<i64>
+        if i < 0 or i >= self.lines.len
+            return None
+        Some(self.nearest_stop(i, x))
+
+    # offset_on_line for a line `i` known to exist.
+    fn nearest_stop(self: @Paragraph, i: i64, x: f32) -> i64
+        let line: Line = self.lines[i]
+        let last_line = i == self.lines.len - 1
+        var pen: f32 = self.indent
+        var best = line.start
+        var best_distance = (x - pen).abs()
+        for k in line.first..line.past
+            let c: Cell = self.cells[k]
+            pen += c.advance
+            if k == line.past - 1 and not last_line
+                break
+            if (x - pen).abs() < best_distance
+                best = c.offset + c.len
+                best_distance = (x - pen).abs()
+        best
+
+    # The position under the point `x`, `y`: on the line at that height, or
+    # the first or last line for a point above or below them all.
+    pub fn hit(self: @Paragraph, x: f32, y: f32) -> i64
+        var i: i64 = 0
+        while i < self.lines.len - 1 and y >= self.lines[i].y + self.lines[i].height
+            i += 1
+        self.nearest_stop(i, x)
+
+# Where a vertical move left the caret, and the x it aims for: the x it
+# started from, kept while it crosses lines too short to reach it.
+pub struct CaretMove
+    pos: Pos
+    goal_x: f32
+
+# A document's blocks set at one width and stacked top to bottom.
+pub struct DocumentLayout
+    paragraphs: Vec<Paragraph>
+    tops: Vec<f32>
+
+# Every block of `doc` set at `width`.
+pub fn layout_document<T: TextMetrics>(doc: @Document, width: f32, metrics: @&T) -> DocumentLayout
+    var paragraphs = vec_new<Paragraph>()
+    var tops = vec_new<f32>()
+    var y: f32 = 0.0
+    for i in 0..doc.block_count()
+        match doc.block(i)
+            Some(b) =>
+                let p = layout_block(b, width, metrics)
+                tops.push(y)
+                y += p.size().height
+                paragraphs.push(p)
+            None => unreachable("every index below block_count() is a block")
+    DocumentLayout { paragraphs: paragraphs, tops: tops }
+
+impl DocumentLayout
+    # Block `index` as laid out; None past the end.
+    pub fn paragraph(self: @DocumentLayout, index: i64) -> Option<@Paragraph>
+        if index < 0 or index >= self.paragraphs.len
+            return None
+        Some(@self.paragraphs[index])
+
+    # The box the blocks fill.
+    pub fn size(self: @DocumentLayout) -> Size
+        var width: f32 = 0.0
+        for p in self.paragraphs
+            let s = p.size()
+            if s.width > width
+                width = s.width
+        let last = self.paragraphs.len - 1
+        Size { width: width, height: self.tops[last] + self.paragraphs[last].size().height }
+
+    # The caret at `at`; None where no caret stands.
+    pub fn caret_rect(self: @DocumentLayout, at: Pos) -> Option<Rect>
+        let p: @Paragraph = self.paragraph(at.block)?
+        let r: Rect = p.caret_rect(at.offset)?
+        Some(Rect { x: r.x, y: self.tops[at.block] + r.y, width: r.width, height: r.height })
+
+    # The position under the point `x`, `y`: in the block at that height,
+    # or the first or last block for a point above or below them all.
+    pub fn hit(self: @DocumentLayout, x: f32, y: f32) -> Pos
+        var i: i64 = 0
+        while i < self.paragraphs.len - 1 and y >= self.tops[i + 1]
+            i += 1
+        Pos.new(i, self.paragraphs[i].hit(x, y - self.tops[i]))
+
+    # The caret moved to the line above `at`, aiming for `goal_x`, or for
+    # its own x when there is no goal yet; None from the first line or from
+    # a position where no caret stands.
+    pub fn up(self: @DocumentLayout, at: Pos, goal_x: Option<f32>) -> Option<CaretMove>
+        let p: @Paragraph = self.paragraph(at.block)?
+        let x = goal_x.unwrap_or(p.caret_rect(at.offset)?.x)
+        let line = p.line_at(at.offset)
+        if line > 0
+            let pos = Pos.new(at.block, p.nearest_stop(line - 1, x))
+            return Some(CaretMove { pos: pos, goal_x: x })
+        let above: @Paragraph = self.paragraph(at.block - 1)?
+        let pos = Pos.new(at.block - 1, above.nearest_stop(above.line_count() - 1, x))
+        Some(CaretMove { pos: pos, goal_x: x })
+
+    # The caret moved to the line below `at`, as `up` moves it above; None
+    # from the last line.
+    pub fn down(self: @DocumentLayout, at: Pos, goal_x: Option<f32>) -> Option<CaretMove>
+        let p: @Paragraph = self.paragraph(at.block)?
+        let x = goal_x.unwrap_or(p.caret_rect(at.offset)?.x)
+        let line = p.line_at(at.offset)
+        if line < p.line_count() - 1
+            let pos = Pos.new(at.block, p.nearest_stop(line + 1, x))
+            return Some(CaretMove { pos: pos, goal_x: x })
+        let below: @Paragraph = self.paragraph(at.block + 1)?
+        Some(CaretMove { pos: Pos.new(at.block + 1, below.nearest_stop(0, x)), goal_x: x })
+
+# iris.core's measure protocol over a document: leaf content `i` is block
+# `i`, measured at the width layout offers it. The document and the metrics
+# are lent for as long as the measure is used.
+pub struct BlockMeasure<T>
+    doc: @Document
+    metrics: @&T
+
+impl<T: TextMetrics> BlockMeasure<T>
+    pub fn new(doc: @Document, metrics: @&T) -> BlockMeasure<T>
+        BlockMeasure { doc: doc, metrics: metrics }
+
+impl<T: TextMetrics> Measure for BlockMeasure<T>
+    # Block `content` set at `available`'s width; no size for content that
+    # names no block.
+    fn measure(self: @&BlockMeasure<T>, content: i64, available: Size) -> Size
+        match self.doc.block(content)
+            Some(b) => layout_block<T>(b, available.width, self.metrics).size()
+            None => Size { width: 0.0, height: 0.0 }
