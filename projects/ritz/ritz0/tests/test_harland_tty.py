@@ -450,7 +450,7 @@ def test_syscall_exit_delivers_a_pending_ctrl_c():
 # wiring.
 
 I8042 = KERNEL_SRC / "drivers" / "i8042" / "kbd.ritz"
-HID_KBD = KERNEL_SRC / "drivers" / "usb" / "hid_kbd.ritz"
+HID_KBD = KERNEL_SRC / "drivers" / "usb" / "hid_boot.ritz"
 
 
 def test_console_input_is_attached_to_a_session():
@@ -508,9 +508,11 @@ def test_input_events_are_attached_with_the_console():
         body = _body(rt, name)
         assert "tty_console_attached()" in body, f"{name} asks whether a session owns input"
         assert "virtio_input_discard()" in body, f"{name} drops events while detached"
+        assert "pointer_discard()" in body, f"{name} drops the USB mouse's records too"
     assert "g_ldisc.is_attached()" in _body(_code(CONSOLE), "tty_console_attached")
     attach = _body(_code(CONSOLE), "tty_console_attach")
     assert "virtio_input_discard()" in attach, "a change of owner drains the device"
+    assert "pointer_discard()" in attach, "and the USB mouse's queued records"
 
 
 def test_tty_syscalls_numbered_and_registered():

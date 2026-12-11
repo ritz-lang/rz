@@ -21,7 +21,7 @@ ISO = $(BUILD_DIR)/harland.iso
 # Phony targets
 # ============================================================================
 
-.PHONY: all build clean test test-smp test-tier1 test-entropy-absent test-entropy-both test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub test-hda test-crash-export test-crash-usb net-latency kernel iso help inventory-img test-inventory image-selfhost test-selfhost laptop-img test-laptop
+.PHONY: all build clean test test-smp test-tier1 test-entropy-absent test-entropy-both test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub test-usb-mouse test-hda test-crash-export test-crash-usb net-latency kernel iso help inventory-img test-inventory image-selfhost test-selfhost laptop-img test-laptop
 
 all: kernel
 
@@ -135,6 +135,11 @@ test-usb-poll:
 # on it and both are plugged back before typing again.
 test-usb-hub:
 	./tools/test_usb_boot.sh keyboard-hub
+
+# A USB HID boot mouse beside the keyboard: its motion, buttons and wheel
+# through the input syscalls, and its held button released at unplug.
+test-usb-mouse:
+	./tools/test_usb_mouse_boot.sh
 
 # Hardware-inventory USB stick (AGAST #3406): HWINV.EFI on a GPT + FAT32
 # image for `dd` or Etcher. See inventory/README.md.

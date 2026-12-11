@@ -1,0 +1,159 @@
+# Harland usb_abi HID boot mouse tests
+#
+# A boot mouse report (buttons, X, Y, and the wheel byte most mice add)
+# becomes the evdev records a virtio mouse queues for the same motion:
+# button edges against the last report, signed relative axes, and a
+# SYN_REPORT closing any motion.
+
+import usb_abi.hid_mouse { HidMouse, MouseOut, MouseRecord, MOUSE_RECORDS_MAX }
+
+const EV_SYN: u16 = 0
+const EV_KEY: u16 = 1
+const EV_REL: u16 = 2
+const REL_X: u16 = 0
+const REL_Y: u16 = 1
+const REL_WHEEL: u16 = 8
+const BTN_LEFT: u16 = 0x110
+const BTN_RIGHT: u16 = 0x111
+const BTN_MIDDLE: u16 = 0x112
+
+const LEFT: u8 = 0x01
+const RIGHT: u8 = 0x02
+const MIDDLE: u8 = 0x04
+
+var g_rep: [4]u8
+
+# A four-byte report: buttons, dx, dy and the wheel, each as the device
+# sends it.
+fn rep(buttons: u8, dx: u8, dy: u8, wheel: u8) -> [u8]
+    g_rep[0] = buttons
+    g_rep[1] = dx
+    g_rep[2] = dy
+    g_rep[3] = wheel
+    @g_rep
+
+# The first `n` bytes of the last report built.
+fn short(n: i64) -> [u8]
+    let all: [u8] = @g_rep
+    all.slice(0, n)
+
+# Record `i` of `o` is (kind, code, value).
+fn has(o: @MouseOut, i: i64, kind: u16, code: u16, value: i32) -> bool
+    if i >= o.len
+        return false
+    let r: MouseRecord = o.records[i]
+    r.kind == kind and r.code == code and r.value == value
+
+[[test]]
+fn test_motion_is_rel_x_and_rel_y_closed_by_a_sync() -> i32
+    var m = HidMouse.new()
+    let o: MouseOut = m.report(rep(0, 5, 0xFD, 0))
+    assert o.len == 3, "dx, dy and the sync"
+    assert has(@o, 0, EV_REL, REL_X, 5), "dx 5"
+    assert has(@o, 1, EV_REL, REL_Y, -3), "dy is a signed byte: 0xFD is -3"
+    assert has(@o, 2, EV_SYN, 0, 0), "the sync closes the packet"
+    0
+
+[[test]]
+fn test_an_axis_that_did_not_move_sends_no_record() -> i32
+    var m = HidMouse.new()
+    let o: MouseOut = m.report(rep(0, 0, 7, 0))
+    assert o.len == 2, "dy and the sync"
+    assert has(@o, 0, EV_REL, REL_Y, 7), "dy 7"
+    assert has(@o, 1, EV_SYN, 0, 0), "sync"
+    0
+
+[[test]]
+fn test_the_extremes_of_a_signed_byte() -> i32
+    var m = HidMouse.new()
+    let o: MouseOut = m.report(rep(0, 0x7F, 0x80, 0))
+    assert has(@o, 0, EV_REL, REL_X, 127), "0x7F is 127"
+    assert has(@o, 1, EV_REL, REL_Y, -128), "0x80 is -128"
+    0
+
+[[test]]
+fn test_buttons_are_edges_against_the_last_report() -> i32
+    var m = HidMouse.new()
+    let down: MouseOut = m.report(rep(LEFT | MIDDLE, 0, 0, 0))
+    assert down.len == 2, "two presses, no motion so no sync"
+    assert has(@down, 0, EV_KEY, BTN_LEFT, 1), "left down"
+    assert has(@down, 1, EV_KEY, BTN_MIDDLE, 1), "middle down"
+    let held: MouseOut = m.report(rep(LEFT | MIDDLE, 0, 0, 0))
+    assert held.len == 0, "a button still held is no edge"
+    let swap: MouseOut = m.report(rep(LEFT | RIGHT, 0, 0, 0))
+    assert swap.len == 2, "right down, middle up"
+    assert has(@swap, 0, EV_KEY, BTN_RIGHT, 1), "right down"
+    assert has(@swap, 1, EV_KEY, BTN_MIDDLE, 0), "middle up"
+    let up: MouseOut = m.report(rep(0, 0, 0, 0))
+    assert has(@up, 0, EV_KEY, BTN_LEFT, 0), "left up"
+    assert has(@up, 1, EV_KEY, BTN_RIGHT, 0), "right up"
+    0
+
+[[test]]
+fn test_buttons_past_the_third_are_ignored() -> i32
+    var m = HidMouse.new()
+    let o: MouseOut = m.report(rep(0xF8, 0, 0, 0))
+    assert o.len == 0, "the boot protocol names three buttons; the rest is padding"
+    0
+
+[[test]]
+fn test_the_wheel_byte_is_rel_wheel() -> i32
+    var m = HidMouse.new()
+    let up: MouseOut = m.report(rep(0, 0, 0, 1))
+    assert up.len == 2, "wheel and sync"
+    assert has(@up, 0, EV_REL, REL_WHEEL, 1), "a notch away from the user"
+    assert has(@up, 1, EV_SYN, 0, 0), "sync"
+    let down: MouseOut = m.report(rep(0, 0, 0, 0xFF))
+    assert has(@down, 0, EV_REL, REL_WHEEL, -1), "a notch toward the user"
+    0
+
+[[test]]
+fn test_a_full_report_orders_buttons_motion_wheel_sync() -> i32
+    var m = HidMouse.new()
+    let o: MouseOut = m.report(rep(LEFT | RIGHT | MIDDLE, 1, 2, 3))
+    assert o.len == MOUSE_RECORDS_MAX, "every record one report can carry"
+    assert has(@o, 0, EV_KEY, BTN_LEFT, 1), "left"
+    assert has(@o, 1, EV_KEY, BTN_RIGHT, 1), "right"
+    assert has(@o, 2, EV_KEY, BTN_MIDDLE, 1), "middle"
+    assert has(@o, 3, EV_REL, REL_X, 1), "x"
+    assert has(@o, 4, EV_REL, REL_Y, 2), "y"
+    assert has(@o, 5, EV_REL, REL_WHEEL, 3), "wheel"
+    assert has(@o, 6, EV_SYN, 0, 0), "sync last"
+    0
+
+[[test]]
+fn test_a_three_byte_report_has_no_wheel() -> i32
+    var m = HidMouse.new()
+    let _ = rep(LEFT, 4, 0, 9)
+    let o: MouseOut = m.report(short(3))
+    assert o.len == 3, "left, dx and sync: the byte past the report is not read"
+    assert has(@o, 0, EV_KEY, BTN_LEFT, 1), "left"
+    assert has(@o, 1, EV_REL, REL_X, 4), "dx"
+    assert has(@o, 2, EV_SYN, 0, 0), "sync"
+    0
+
+[[test]]
+fn test_a_short_report_sends_nothing_and_keeps_the_buttons() -> i32
+    var m = HidMouse.new()
+    let _ = m.report(rep(LEFT, 0, 0, 0))
+    let _ = rep(0, 9, 9, 0)
+    let o: MouseOut = m.report(short(2))
+    assert o.len == 0, "two bytes are not a boot report"
+    let up: MouseOut = m.report(rep(0, 0, 0, 0))
+    assert has(@up, 0, EV_KEY, BTN_LEFT, 0), "left was still held"
+    0
+
+[[test]]
+fn test_release_all_lets_go_of_each_held_button() -> i32
+    var m = HidMouse.new()
+    let _ = m.report(rep(LEFT | RIGHT, 0, 0, 0))
+    let o: MouseOut = m.release_all()
+    assert o.len == 2, "two buttons were held"
+    assert has(@o, 0, EV_KEY, BTN_LEFT, 0), "left up"
+    assert has(@o, 1, EV_KEY, BTN_RIGHT, 0), "right up"
+    let again: MouseOut = m.report(rep(LEFT, 0, 0, 0))
+    assert has(@again, 0, EV_KEY, BTN_LEFT, 1), "a press after it is a press"
+    var idle = HidMouse.new()
+    let none: MouseOut = idle.release_all()
+    assert none.len == 0, "nothing held, nothing released"
+    0
