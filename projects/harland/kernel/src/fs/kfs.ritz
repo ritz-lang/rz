@@ -6,10 +6,12 @@
 # module only binds it to the kernel:
 #
 #   * memory: a goliath Allocator over the kernel heap (kalloc / kfree)
-#   * disk:   a goliath BlockDevice over a virtio-blk device; the persistent
-#             subtree is restored from it by kfs_mount (at boot, or after the
-#             volume key is installed) and saved with kfs_save, in goliath's
-#             one on-disk image format (goliath.block_store)
+#   * disk:   a goliath BlockDevice over a virtio-blk device holding a
+#             Goliath 2 pool (fs/g2.ritz). kfs_mount (at boot, or after the
+#             volume key is installed) loads the persistent subtree from it
+#             into RAM; every change to the subtree is made to the pool too,
+#             and kfs_save commits it. A disk that holds a Goliath 1 image is
+#             converted once, at mount (fs/storage_claim.ritz).
 #   * errors: goliath's ErrorCodes become Errno values for the syscall layer
 #   * /var:   the persistent subtree's commits and saves are fs/persist.ritz
 #             (the save gate, plain and durable commits; AGAST #4835), bound
@@ -38,6 +40,7 @@ import goliath.namespace {
     namespace_stat, namespace_first_link, namespace_readlink, LinkHit
 }
 import goliath.block_store { BlockDevice }
+import fs.g2 { KernelVolume }
 import ritzlib.result
 import ritzlib.option
 pub import fs.persist { kfs_errno }
@@ -50,7 +53,7 @@ import fs.persist {
 }
 import fs.links { LinkTable, Follow, resolve_links }
 import fs.route { Tree, Route, route, route_is_dir, VAR_DIR, HOME_DIR, TMP_DIR, TMP_MODE }
-import fs.storage_claim { StorageClaim, storage_claim, storage_claimed }
+import fs.storage_claim { StorageClaim, Claimed, storage_claim, storage_claimed }
 import goliath.dir_entry { NsEntry }
 
 pub const KFS_OK: i32 = 0
@@ -152,6 +155,10 @@ var g_kfs_mount_dir: StrView = "/var"
 # are only the two choices (kfs_init picks between them).
 var g_kfs_boot_path: StrView = "/var/boots"
 var g_kfs_dev: BlockDevice
+# The persistent subtree's volume on the storage device (fs/g2.ritz): made
+# by kfs_mount when it claims the device and kept for the life of the kernel,
+# like the stores above. Null without a device.
+var g_kfs_vol: *KernelVolume = 0 as *KernelVolume
 var g_kfs_has_dev: bool = false
 # The device kfs_init was given: remembered for kfs_mount, which attaches it.
 var g_kfs_storage: *VirtioBlkDevice = 0 as *VirtioBlkDevice
@@ -248,22 +255,27 @@ pub fn kfs_mount() -> i32
         write: kfs_dev_write,
         flush: kfs_dev_flush
     }
-    g_kfs_claim = storage_claim(@g_kfs_dev, @g_kfs_pstore, @g_kfs_pns, g_kfs_format)
+    let claimed: Claimed = storage_claim(@g_kfs_dev, @g_kfs_pstore, @g_kfs_pns, g_kfs_format, time_ns() as i64)
+    g_kfs_claim = claimed.verdict
     g_kfs_has_dev = storage_claimed(g_kfs_claim)
     if g_kfs_claim == StorageClaim.Foreign
         klog("kfs: block device 1 holds data that is not a goliath image; not using it\n" as StrView)
     else if g_kfs_claim == StorageClaim.Format
         klog("kfs: block device 1 holds data that is not a goliath image; storage-format set, formatting it\n" as StrView)
+    else if g_kfs_claim == StorageClaim.Converted
+        klog("kfs: block device 1 held a goliath 1 image; converted it to a goliath 2 pool\n" as StrView)
     else if g_kfs_claim == StorageClaim.Unreadable
         klog("kfs: storage image unreadable; not using it\n" as StrView)
-    if g_kfs_claim != StorageClaim.Image
+    if not g_kfs_has_dev
         # A failed load may have stored part of the image
         g_kfs_pstore = memory_store_new_in(kfs_allocator())
         g_kfs_pns = namespace_new(@g_kfs_pstore)
-    var dev: Option<*BlockDevice> = None
-    if g_kfs_has_dev
-        dev = Some(@g_kfs_dev)
-    g_kfs_persist = persist_new(@g_kfs_pns, dev, kfs_gate(), time_ns)
+    match claimed.volume
+        Some(v) =>
+            g_kfs_vol = kalloc(sizeof(KernelVolume) as u64) as *KernelVolume
+            *g_kfs_vol = v
+        None => pass
+    g_kfs_persist = persist_new(@g_kfs_pns, g_kfs_vol, @g_kfs_dev, kfs_gate(), time_ns)
     g_kfs_persist.fault_persist = g_kfs_fault_persist
     g_kfs_persist.fault_sync = g_kfs_fault_sync
     # This boot's file clock starts past every time the image holds

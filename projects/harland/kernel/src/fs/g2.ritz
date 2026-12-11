@@ -1,0 +1,160 @@
+# The kernel's Goliath 2 volume on the storage device (docs/GOLIATH2_PROPOSAL.md
+# section 8.2, stage A)
+#
+# The pool lives on the one block device kfs was given. This module is the
+# device adapter and the three ways a volume comes to exist: opened from a
+# pool already there, or formatted on a blank disk, as the importer needs.
+# What changes the volume, and when it is committed, is fs/persist.ritz;
+# which disk may be opened or formatted is fs/storage_claim.ritz.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import goliath.block_store { BlockDevice, BLOCK_SECTOR_SIZE }
+import goliath.format { BLOCK_SIZE }
+import goliath.ref { Laddr }
+import goliath.tree { NodeStore, StoreError }
+import goliath.uberblock_ring { LabelDevice, DeviceError }
+import goliath.pool { FormatOptions, PoolError, pool_format }
+import goliath.pool_mount { PoolDevices, PoolSpace, MountError, pool_open }
+pub import goliath.volume { Volume, VolumeError }
+
+# The storage device as a Goliath 2 device: byte n of the pool is byte n of
+# the disk.
+pub struct KernelDisk
+    dev: *BlockDevice
+
+# Bytes written to the pool since boot, across every open of it.
+var g_written: u64 = 0
+
+# The bytes written to the pool so far: a save's cost is the difference
+# across it.
+pub fn g2_bytes_written() -> u64
+    g_written
+
+impl KernelDisk
+    pub fn new(dev: *BlockDevice) -> KernelDisk
+        KernelDisk { dev: dev }
+
+    fn sectors_of(self: @KernelDisk, byte: i64, len: i64) -> Result<u64, DeviceError>
+        let sector: i64 = BLOCK_SECTOR_SIZE
+        if byte < 0 or len < 0 or byte % sector != 0 or len % sector != 0
+            return Err(DeviceError.OutOfRange)
+        if byte > self.byte_count() - len
+            return Err(DeviceError.OutOfRange)
+        Ok((byte / sector) as u64)
+
+    fn read_bytes(self: @KernelDisk, byte: i64, into: [u8]) -> Result<(), DeviceError>
+        let lba: u64 = self.sectors_of(byte, into.len)?
+        if into.len == 0
+            return Ok(())
+        let read: fn(*u8, u64, u32, *u8) -> i32 = self.dev.read
+        if read(self.dev.dev, lba, (into.len / BLOCK_SECTOR_SIZE) as u32, into.ptr) != 0
+            return Err(DeviceError.Failed)
+        Ok(())
+
+    fn write_bytes(self: @&KernelDisk, byte: i64, from: [u8]) -> Result<(), DeviceError>
+        let lba: u64 = self.sectors_of(byte, from.len)?
+        if from.len == 0
+            return Ok(())
+        let write: fn(*u8, u64, u32, *u8) -> i32 = self.dev.write
+        if write(self.dev.dev, lba, (from.len / BLOCK_SECTOR_SIZE) as u32, from.ptr) != 0
+            return Err(DeviceError.Failed)
+        g_written += from.len as u64
+        Ok(())
+
+impl LabelDevice for KernelDisk
+    fn byte_count(self: @KernelDisk) -> i64
+        self.dev.sectors as i64 * BLOCK_SECTOR_SIZE
+
+    fn read_at(self: @&KernelDisk, byte: i64, into: [u8]) -> Result<(), DeviceError>
+        self.read_bytes(byte, into)
+
+    fn write_at(self: @&KernelDisk, byte: i64, from: [u8]) -> Result<(), DeviceError>
+        self.write_bytes(byte, from)
+
+    fn flush(self: @&KernelDisk) -> Result<(), DeviceError>
+        let flush: fn(*u8) -> i32 = self.dev.flush
+        if flush(self.dev.dev) != 0
+            return Err(DeviceError.Failed)
+        Ok(())
+
+fn store_error(why: DeviceError) -> StoreError
+    match why
+        DeviceError.OutOfRange => StoreError.OutOfRange
+        DeviceError.Offline => StoreError.Io
+        DeviceError.Failed => StoreError.Io
+
+fn node_byte(at: Laddr) -> Result<i64, StoreError>
+    let blocks_max: u64 = (0x7FFFFFFFFFFFFFFF / BLOCK_SIZE) as u64
+    if at.block >= blocks_max
+        return Err(StoreError.OutOfRange)
+    Ok(at.block as i64 * BLOCK_SIZE)
+
+impl NodeStore for KernelDisk
+    fn read_node(self: @&KernelDisk, at: Laddr, into: [u8]) -> Result<(), StoreError>
+        match self.read_bytes(node_byte(at)?, into)
+            Ok(_) => Ok(())
+            Err(why) => Err(store_error(why))
+
+    fn write_node(self: @&KernelDisk, at: Laddr, from: [u8]) -> Result<(), StoreError>
+        match self.write_bytes(node_byte(at)?, from)
+            Ok(_) => Ok(())
+            Err(why) => Err(store_error(why))
+
+# The kernel's volume: the pool's one device and its directory tree.
+pub struct KernelVolume
+    v: Volume<PoolDevices<KernelDisk>, PoolSpace>
+
+# Why a pool did not open or format.
+pub enum G2Error
+    NoPool              # no label of the disk verifies: nothing here is a pool
+    TooSmall            # the disk holds no whole chunk
+    Damaged             # a pool, but its newest state does not open
+    Io
+
+fn mount_error(why: MountError) -> G2Error
+    match why
+        MountError.NoLabel => G2Error.NoPool
+        MountError.Pool(p) =>
+            match p
+                PoolError.Io(_) => G2Error.Io
+                PoolError.TooSmall(_) => G2Error.NoPool
+                _ => G2Error.Damaged
+        MountError.Damaged(_) => G2Error.Damaged
+        MountError.Txg(_) => G2Error.Damaged
+
+fn volume_of(disk: KernelDisk, now: i64) -> Result<KernelVolume, G2Error>
+    var devs: Vec<KernelDisk> = vec_new<KernelDisk>()
+    devs.push(disk)
+    let groups = match pool_open<KernelDisk>(devs)
+        Ok(g) => g
+        Err(why) =>
+            return Err(mount_error(why))
+    match Volume.open(groups, now)
+        Ok(opened) => Ok(KernelVolume { v: opened })
+        Err(_) => Err(G2Error.Damaged)
+
+# The pool on `dev`, opened at its newest state. NoPool when no label of the
+# disk verifies, which is what a blank disk and a Goliath 1 image look like.
+pub fn g2_open(dev: *BlockDevice, now: i64) -> Result<KernelVolume, G2Error>
+    volume_of(KernelDisk.new(dev), now)
+
+# A new, empty pool on all of `dev`, replacing whatever it held, opened.
+pub fn g2_format(dev: *BlockDevice, now: i64) -> Result<KernelVolume, G2Error>
+    var id: [16]u8 = [0; 16]
+    for i in 0..8
+        id[i] = ((now >> (i * 8)) & 0xFF) as u8
+        id[8 + i] = (((now >> (i * 8)) & 0xFF) ^ 0x5A) as u8
+    let opts: FormatOptions = FormatOptions { pool_id: id, time_ns: now as u64 }
+    var disk: KernelDisk = KernelDisk.new(dev)
+    var one: Vec<KernelDisk> = vec_new<KernelDisk>()
+    one.push(disk)
+    match pool_format<KernelDisk>(span_from_vec<KernelDisk>(@one), @opts)
+        Ok(_) => pass
+        Err(why) =>
+            match why
+                PoolError.TooSmall(_) => return Err(G2Error.TooSmall)
+                PoolError.Io(_) => return Err(G2Error.Io)
+                _ => return Err(G2Error.Damaged)
+    volume_of(KernelDisk.new(dev), now)
