@@ -181,6 +181,11 @@ These close today's ambient holes, and the model doesn't hold without them:
   gets only its seeds.
 - **CapGrant needs authority over the target:** JOB GRANT on the target's
   job.
+
+A process that is not spawned exact-caps inherits SPAWN and GRANT on its
+own job, as far as its parent holds them there, so ordinary programs keep
+starting helpers and granting to them; KILL, CREATE and INSPECT are only
+ever passed explicitly.
 - **Narrowed NAMESPACE:** a NAMESPACE entry names a subtree root plus
   rights, and lookups can't leave it. This is the kernel side of Goliath 2's
   per-directory capabilities (#5624) and should share its shape.

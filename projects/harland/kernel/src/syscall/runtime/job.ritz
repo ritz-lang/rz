@@ -13,7 +13,9 @@
 #
 # A spawn names the job its child starts in through SpawnIo.job (a JOB
 # handle with SPAWN; job_for_spawn), else the child is born into its
-# parent's. Nothing moves a process to another job afterwards.
+# parent's, which needs a handle with SPAWN on that job too. Nothing moves a
+# process to another job afterwards. CapGrant into a process needs GRANT on
+# its job (job_grants_into).
 #
 # Ending a job: begin_end marks it and its child jobs Ending, so no spawn or
 # job_create lands in them, then every live process inside is marked to
@@ -35,13 +37,14 @@ import proc.job { JobTable, JobError, ROOT_JOB }
 import proc.table {
     MAX_PROCS, PROC_FREE, PROC_ZOMBIE, BLOCK_JOB, proc_at, proc_state, proc_job, proc_set_job,
     proc_current, proc_current_slot, proc_current_pid, proc_block, proc_wake, proc_mark_exit,
-    proc_reap_pending,
+    proc_reap_pending, proc_slot_of,
 }
 import proc.sched { sched_block }
-import cap.table { CapTable, cap_table_get, cap_table_lookup, cap_table_insert }
+import cap.table { CapTable, cap_table_get, cap_table_lookup, cap_table_insert, cap_process_has_on }
 import cap.types {
     CapHandle, CapEntry, CAP_TYPE_JOB, CAP_RIGHT_ALL, CAP_RIGHT_CREATE, CAP_RIGHT_SPAWN,
-    CAP_RIGHT_KILL, CAP_RIGHT_INSPECT, cap_handle_pack, cap_handle_unpack, cap_handle_is_valid,
+    CAP_RIGHT_KILL, CAP_RIGHT_INSPECT, CAP_RIGHT_GRANT,
+    cap_handle_pack, cap_handle_unpack, cap_handle_is_valid,
 }
 
 var g_jobs: JobTable
@@ -66,13 +69,34 @@ fn held_job(packed: u64, right: u32) -> Result<u64, Errno>
         return Err(Errno.Srch)
     Ok(entry.object_id)
 
-# The job a spawn puts its child in: None for SpawnIo.job 0 (the parent's
-# own), else the job of that JOB handle, which needs SPAWN (Err(Perm)
-# without it, Err(Srch) for a job that has ended).
-pub fn job_for_spawn(packed: u64) -> Result<Option<u64>, Errno>
-    if packed == 0
-        return Ok(None)
-    Ok(Some(held_job(packed, CAP_RIGHT_SPAWN)?))
+# The job a process's spawn puts its child in: the caller's own for
+# SpawnIo.job 0, else the job of that JOB handle. Either way the caller
+# needs SPAWN on it, in a handle it holds: Err(Perm) without, Err(Srch)
+# for a named job that has ended.
+pub fn job_for_spawn(packed: u64) -> Result<u64, Errno>
+    if packed != 0
+        return held_job(packed, CAP_RIGHT_SPAWN)
+    let own: u64 = proc_job(proc_current_slot())
+    if not caller_holds(own, CAP_RIGHT_SPAWN)
+        return Err(Errno.Perm)
+    Ok(own)
+
+# The caller may CapGrant into process `pid`: it holds GRANT on that
+# process's job. Err(Srch) for no live process `pid`, Err(Perm) without.
+pub fn job_grants_into(pid: u64) -> Result<(), Errno>
+    let slot: i32 = match proc_slot_of(pid)
+        Some(s) => s
+        None => return Err(Errno.Srch)
+    let st: u8 = proc_state(slot)
+    if st == PROC_FREE or st == PROC_ZOMBIE
+        return Err(Errno.Srch)
+    if not caller_holds(proc_job(slot), CAP_RIGHT_GRANT)
+        return Err(Errno.Perm)
+    Ok(())
+
+# The running process holds a JOB handle on `job` with `right`.
+fn caller_holds(job: u64, right: u32) -> bool
+    cap_process_has_on(proc_current_pid() as u32, CAP_TYPE_JOB, job, right)
 
 # A new process may start in job `job`: it is live, not ending.
 pub fn job_takes_process(job: u64) -> bool

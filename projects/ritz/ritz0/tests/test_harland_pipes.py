@@ -452,13 +452,14 @@ def test_spawn_io_record_is_mirrored_field_for_field():
     # The kernel copies the caller's SpawnIo by value (sizeof in
     # uptr_check_read) and the userland ritzlib mirror builds it, so the two
     # definitions must have the same shape: stdio, the cap count and eight
-    # packed handles, the job, then the environment's count and pointer.
+    # packed handles, the job, the environment's count, the flags, then the
+    # environment's pointer.
 
     kernel = (KERNEL_SRC / "fs" / "syscall.ritz").read_text()
     lib = (RITZLIB / "command.ritz").read_text()
     for name, text in (("kernel", kernel), ("ritzlib", lib)):
         assert re.search(
-            r"struct SpawnIo\s*\n\s+stdio: SpawnStdio\s*\n\s+caps: SpawnCaps\s*\n\s+job: u64\s*\n\s+envc: i32\s*\n\s+envp: u64\s*\n", text), name
+            r"struct SpawnIo\s*\n\s+stdio: SpawnStdio\s*\n\s+caps: SpawnCaps\s*\n\s+job: u64\s*\n\s+envc: i32\s*\n\s+flags: u32\s*\n\s+envp: u64\s*\n", text), name
         assert re.search(
             r"struct SpawnCaps\s*\n\s+count: u32\s*\n\s+handles: \[8\]u64\s*\n", text), name
     assert "SPAWN_CAP_MAX: i32 = 8" in kernel
