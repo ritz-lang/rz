@@ -38,11 +38,12 @@ import lib.builtin.error { error_call }
 import lib.builtin.global { GlobalIntrinsics, install }
 import lib.builtin.object { object_assign }
 import lib.builtin.regexp { RegexpFault, regexp_new }
+import lib.builtin.string_regex { string_regex_split }
 import lib.bytecode { Function, Insn, Opcode, UNPATCHED_TARGET }
 import lib.closure {
     BoundCode, ClosureInfo, FunctionDef, FunctionKind, FunctionTable
 }
-import lib.compile { CompiledProgram }
+import lib.compile { CompiledProgram, compile_program }
 import lib.convert {
     Machine, NumberOp, OrdinaryMethod, Relation, add_operands, compare, is_nullish,
     loosely_equal, realm_try, strictly_equal, to_int32, to_js_string,
@@ -51,13 +52,16 @@ import lib.convert {
 import lib.fault { Abrupt, Completion, Fault }
 import lib.host { Host }
 import lib.native {
-    ErrorClass, Native, NativeFailure, Natives, builtin_failure, call_native, natives_bind
+    ErrorClass, Native, NativeFailure, Natives, VmNative, builtin_failure, call_native,
+    natives_bind
 }
 import lib.object { MAX_ARRAY_LENGTH, PropertyRead, PropertyWrite }
+import lib.parse { ParsedScript, parse_script }
 import lib.property { PropertyDescriptor }
 import lib.scope { DeclareKind, ScopeArena, ScopeError }
 import lib.shape { PropertyKey, attributes_data, attributes_fixed, attributes_hidden }
 import lib.string { JSString }
+import lib.validate { EarlyError, Strictness, validate }
 import lib.value { HeapHandle, Value, ValueTag }
 
 # The default frame cap and string-heap cap of an embedder's Vm.
@@ -88,6 +92,7 @@ struct Frame
     strict: bool
     handlers: Vec<Handler>      # innermost last
     args: Vec<Value>            # every argument, kept only for an `arguments` object
+    generator: i64              # the generator record this frame runs, or -1
 
 # An open `try`: where a throw resumes, the register the thrown value lands
 # in, and the scope record that was current when the `try` began.
@@ -121,6 +126,8 @@ struct Keys
     prototype: PropertyKey
     constructor: PropertyKey
     name: PropertyKey
+    value: PropertyKey
+    done: PropertyKey
     message: PropertyKey
     value_of: PropertyKey
     to_string: PropertyKey
@@ -138,6 +145,7 @@ struct VmState<H: Host>
     host: H
     keys: Keys
     forwarders: Forwarders
+    generators: Generators
     functions: FunctionTable
     program_base: Vec<i64>      # per code index: the code index of its program's function 0
     scopes: ScopeArena
@@ -164,6 +172,9 @@ pub fn vm_new<H: Host>(host: H, max_depth: i64, max_heap_bytes: i64) -> Result<V
     let forwarders: Forwarders = match install_forwarders(@&realm)
         Ok(found) => found
         Err(cause) => return Err(realm_fault(cause))
+    let generators: Generators = match install_generators(@&realm)
+        Ok(found) => found
+        Err(cause) => return Err(realm_fault(cause))
     Ok(Vm<H> {
         state: VmState<H> {
             realm: realm,
@@ -172,6 +183,7 @@ pub fn vm_new<H: Host>(host: H, max_depth: i64, max_heap_bytes: i64) -> Result<V
             host: host,
             keys: keys,
             forwarders: forwarders,
+            generators: generators,
             functions: FunctionTable.new(),
             program_base: vec_new<i64>(),
             scopes: ScopeArena.new(),
@@ -212,6 +224,48 @@ fn forwarder(realm: @&Intrinsics, holder: HeapHandle, name: StrView,
     realm.define(holder, name, Value.from_object(function))?
     Ok(function)
 
+# The generators the machine has made: the prototype every generator object
+# links to and its `next`, a record per generator (by its object's handle
+# index), the frames of the suspended ones, and whether the last nested run
+# ended at a `yield` rather than a return.
+struct Generators
+    prototype: HeapHandle
+    next: HeapHandle
+    records: Vec<GeneratorRecord>
+    by_object: HashMap<i64, i64>
+    parked: Vec<Frame>
+    yielded: bool
+
+# Where one generator is: its state, the slot in `parked` holding its frame
+# while it is suspended, and the register the value `next` sends lands in.
+struct GeneratorRecord
+    status: GeneratorStatus
+    parked_at: i64
+    resume_reg: i64
+
+enum GeneratorStatus
+    SuspendedStart              # made, its body not yet begun
+    SuspendedYield              # stopped at a `yield`
+    Running
+    Completed
+
+const NO_GENERATOR: i64 = -1
+const NO_RESUME_REG: i64 = -1
+
+# Make the generator prototype and its `next`.
+fn install_generators(realm: @&Intrinsics) -> Result<Generators, BuiltinError>
+    let prototype: HeapHandle = realm.new_object_with(realm.object_prototype())?
+    let next: HeapHandle = realm.define_function("next", 1, false)?
+    realm.define(prototype, "next", Value.from_object(next))?
+    Ok(Generators {
+        prototype: prototype,
+        next: next,
+        records: vec_new<GeneratorRecord>(),
+        by_object: hashmap_new<i64, i64>(),
+        parked: vec_new<Frame>(),
+        yielded: false
+    })
+
 fn realm_fault(cause: BuiltinError) -> Fault
     match builtin_failure(cause)
         NativeFailure.OutOfMemory => Fault.OutOfMemory
@@ -223,6 +277,8 @@ fn machine_keys(realm: @&Intrinsics) -> Result<Keys, BuiltinError>
         prototype: PropertyKey.string(realm.name_id("prototype")?),
         constructor: PropertyKey.string(realm.name_id("constructor")?),
         name: PropertyKey.string(realm.name_id("name")?),
+        value: PropertyKey.string(realm.name_id("value")?),
+        done: PropertyKey.string(realm.name_id("done")?),
         message: PropertyKey.string(realm.name_id("message")?),
         value_of: PropertyKey.string(realm.name_id("valueOf")?),
         to_string: PropertyKey.string(realm.name_id("toString")?)
@@ -285,28 +341,7 @@ impl<H: Host> Vm<H>
     # Take every function of `program` and return its entry function, ready
     # to run, closed over no scope.
     pub fn load_program(self: @&Vm<H>, program: CompiledProgram) -> Result<Value, Fault>
-        let base: i64 = self.state.functions.code_count()
-        let entry: i64 = program.entry
-        var functions: Vec<Function> = program.functions
-        let count: i64 = functions.len
-        # Reversed once, so each pop takes the next function in program order.
-        for i in 0..count / 2
-            functions.swap(i, count - 1 - i)
-        while functions.len > 0
-            match self.state.functions.add_code(functions.pop())
-                Ok(_) => pass
-                Err(_) => return Err(Fault.OutOfMemory)
-            if not self.state.program_base.push(base)
-                return Err(Fault.OutOfMemory)
-        let bound: BoundCode = BoundCode {
-            code: base + entry,
-            env: None,
-            home_object: None,
-            kind: FunctionKind.Normal,
-            strict: false,
-            this: Value.from_undefined()
-        }
-        match new_function_value(@&self.state, bound)
+        match load_code(@&self.state, program)
             Ok(v) => Ok(v)
             Err(abrupt) => Err(fault_of(abrupt))
 
@@ -523,7 +558,7 @@ fn step<H: Host>(s: @&VmState<H>, f: i64, base: i64) -> Result<Flow, Abrupt>
         Family.Return =>
             let v: Value = get_reg(s, f, insn.a as i64)?
             return finish_frame(s, base, v)
-        Family.Suspend => return Err(internal("suspend outside a generator"))
+        Family.Suspend => return suspend_frame(s, f, base, insn)
         Family.Load => load_step(s, f, code_index, insn)?
         Family.Jump => jump_step(s, f, code_len, insn)?
         Family.Operator => operator_step(s, f, insn)?
@@ -637,6 +672,12 @@ fn family_of(op: Opcode) -> Family
         Opcode.ForOfPrepare => Family.Enumerate
         Opcode.ForOfNext => Family.Enumerate
         Opcode.DeleteGlobal => Family.Binding
+        Opcode.DefineMethodConst => Family.Property
+        Opcode.SetPrototype => Family.Property
+        Opcode.GetPrototype => Family.Property
+        Opcode.ArgumentsArray => Family.Load
+        Opcode.MakeMethod => Family.Load
+        Opcode.LoadHomeObject => Family.Load
 
 # Call, CallMethod or Construct: callee in `a`, `c` arguments from `b`, the
 # result back into `a`; a method's receiver is the register before `b`. The
@@ -673,7 +714,7 @@ fn call_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> R
 
 # True when `value` is a function a call can run.
 fn is_callable<H: Host>(s: @VmState<H>, value: Value) -> bool
-    if forward_of(s, value).is_some()
+    if forward_of(s, value).is_some() or is_generator_next(s, value)
         return true
     s.natives.find(value).is_some() or s.functions.resolve(value).is_some()
 
@@ -728,8 +769,28 @@ fn load_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> R
         Opcode.LoadCallee => s.stack[f].callee
         Opcode.MakeClosure => make_closure_at(s, f, code_index, insn.b as i64)?
         Opcode.CreateArguments => arguments_object(s, f)?
+        Opcode.ArgumentsArray => arguments_array(s, f)?
+        Opcode.MakeMethod =>
+            let home: HeapHandle = object_handle(get_reg(s, f, insn.c as i64)?)?
+            make_function_at(s, f, code_index, insn.b as i64, Some(home))?
+        Opcode.LoadHomeObject =>
+            match s.functions.resolve(s.stack[f].callee)
+                Some(info) =>
+                    match info.home_object
+                        Some(home) => Value.from_object(home)
+                        None => Value.from_undefined()
+                None => Value.from_undefined()
         _ => return Err(internal("a load step was handed another opcode"))
     set_reg(s, f, a, v)
+
+# The arguments of frame `f` as a new array.
+fn arguments_array<H: Host>(s: @&VmState<H>, f: i64) -> Result<Value, Abrupt>
+    let array: HeapHandle = realm_try(s, s.realm.new_array())?
+    let count: i64 = s.stack[f].args.len
+    for i in 0..count
+        let arg: Value = s.stack[f].args[i]
+        realm_try(s, s.realm.object_set_element(array, i, arg))?
+    Ok(Value.from_object(array))
 
 # The `arguments` of frame `f`: an ordinary object holding each argument
 # under its index, with a hidden `length` and `callee`. Changing it does not
@@ -904,6 +965,26 @@ fn property_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64,
             let key: PropertyKey = text_key(s, code_index, insn.c)?
             let v: Value = get_reg(s, f, b)?
             realm_try(s, s.realm.object_define(object, key, v, attributes_data()))
+        Opcode.DefineMethodConst =>
+            let object: HeapHandle = object_handle(get_reg(s, f, a)?)?
+            let key: PropertyKey = text_key(s, code_index, insn.c)?
+            let v: Value = get_reg(s, f, b)?
+            realm_try(s, s.realm.object_define(object, key, v, attributes_hidden()))
+        Opcode.SetPrototype =>
+            let object: HeapHandle = object_handle(get_reg(s, f, a)?)?
+            let prototype: Value = get_reg(s, f, b)?
+            match prototype.tag
+                ValueTag.Object =>
+                    realm_try(s, s.realm.object_set_prototype(object, Some(prototype.payload)))
+                ValueTag.Null =>
+                    realm_try(s, s.realm.object_set_prototype(object, None))
+                _ =>
+                    Err(raise(s, ErrorClass.TypeError, "Class extends value is not a constructor or null"))
+        Opcode.GetPrototype =>
+            let object: HeapHandle = object_handle(get_reg(s, f, b)?)?
+            match realm_try(s, s.realm.object_prototype_of(object))?
+                Some(prototype) => set_reg(s, f, a, Value.from_object(prototype))
+                None => set_reg(s, f, a, Value.from_null())
         Opcode.DefinePropertyComputed =>
             let object: HeapHandle = object_handle(get_reg(s, f, a)?)?
             let key: PropertyKey = to_property_key(s, get_reg(s, f, b)?)?
@@ -1103,6 +1184,8 @@ fn push_call<H: Host>(s: @&VmState<H>, spec: CallSpec) -> Result<CallOutcome, Ab
     match forward_of(s, spec.callee)
         Some(forward) => return push_forwarded(s, spec, forward)
         None => pass
+    if is_generator_next(s, spec.callee)
+        return Ok(CallOutcome.Done(generator_next(s, spec.this, spec.args)?))
     match s.natives.find(spec.callee)
         Some(native) =>
             let v: Value = run_native(s, native, spec.this, spec.args)?
@@ -1115,8 +1198,9 @@ fn push_call<H: Host>(s: @&VmState<H>, spec: CallSpec) -> Result<CallOutcome, Ab
         Normal => pass
         Method => pass
         Arrow => pass
-        Generator => return Err(internal("a generator needs the state machine"))
-        Async => return Err(internal("an async function needs the job queue"))
+        Generator => pass
+        Async => return Err(raise(s, ErrorClass.TypeError,
+                                  "async functions need a job queue, which z8 does not have yet"))
         AsyncGenerator => return Err(internal("an async generator needs the job queue"))
         Native => return Err(internal("no host function is bound"))
         NativeConstructor => return Err(internal("no host function is bound"))
@@ -1162,9 +1246,105 @@ fn push_call<H: Host>(s: @&VmState<H>, spec: CallSpec) -> Result<CallOutcome, Ab
         constructing: constructing,
         strict: info.strict,
         handlers: vec_new<Handler>(),
-        args: all_args
+        args: all_args,
+        generator: NO_GENERATOR
     })
+    if info.kind == FunctionKind.Generator
+        return start_generator(s)
     Ok(CallOutcome.Pushed)
+
+# The generator function whose frame is on top has been called: park the
+# frame and hand back the generator object that will run it.
+fn start_generator<H: Host>(s: @&VmState<H>) -> Result<CallOutcome, Abrupt>
+    var frame: Frame = s.stack.pop()
+    let record: i64 = s.generators.records.len
+    frame.generator = record
+    let object: HeapHandle = realm_try(s, s.realm.new_object_with(Some(s.generators.prototype)))?
+    s.generators.records.push(GeneratorRecord {
+        status: GeneratorStatus.SuspendedStart,
+        parked_at: s.generators.parked.len,
+        resume_reg: NO_RESUME_REG
+    })
+    s.generators.parked.push(frame)
+    s.generators.by_object.insert(object.index(), record)
+    Ok(CallOutcome.Done(Value.from_object(object)))
+
+fn is_generator_next<H: Host>(s: @VmState<H>, value: Value) -> bool
+    value.tag == ValueTag.Object and same_handle(value.payload, s.generators.next)
+
+# The generator record of the generator object `value`, if it is one.
+fn generator_record<H: Host>(s: @VmState<H>, value: Value) -> Option<i64>
+    if value.tag != ValueTag.Object
+        return None
+    s.generators.by_object.get(value.payload.index())
+
+# Take generator `record`'s parked frame out of `parked`.
+fn unpark<H: Host>(s: @&VmState<H>, record: i64) -> Frame
+    let at: i64 = s.generators.records[record].parked_at
+    let last: i64 = s.generators.parked.len - 1
+    if at != last
+        s.generators.parked.swap(at, last)
+        let moved: i64 = s.generators.parked[at].generator
+        s.generators.records[moved].parked_at = at
+    s.generators.parked.pop()
+
+# Generator.prototype.next(value): run the generator to its next `yield` or
+# its end, with `value` as the result of the `yield` it stopped at.
+fn generator_next<H: Host>(s: @&VmState<H>, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let record: i64 = match generator_record(s, this)
+        Some(found) => found
+        None => return Err(raise(s, ErrorClass.TypeError,
+                                 "next method called on incompatible receiver"))
+    match s.generators.records[record].status
+        GeneratorStatus.Running =>
+            return Err(raise(s, ErrorClass.TypeError, "Generator is already running"))
+        GeneratorStatus.Completed =>
+            return iteration_result(s, Value.from_undefined(), true)
+        GeneratorStatus.SuspendedStart => pass
+        GeneratorStatus.SuspendedYield => pass
+    if s.stack.len >= s.max_depth
+        return Err(raise(s, ErrorClass.RangeError, "Maximum call stack size exceeded"))
+    let resume_reg: i64 = s.generators.records[record].resume_reg
+    let base: i64 = s.stack.len
+    s.stack.push(unpark(s, record))
+    s.generators.records[record].status = GeneratorStatus.Running
+    if resume_reg != NO_RESUME_REG
+        set_reg(s, base, resume_reg, if args.len > 0 then args[0] else Value.from_undefined())?
+    s.generators.yielded = false
+    let outcome: Result<Value, Abrupt> = run_nested(s, base)
+    let yielded: bool = s.generators.yielded
+    s.generators.yielded = false
+    match outcome
+        Ok(v) =>
+            if yielded
+                return iteration_result(s, v, false)
+            s.generators.records[record].status = GeneratorStatus.Completed
+            iteration_result(s, v, true)
+        Err(abrupt) =>
+            s.generators.records[record].status = GeneratorStatus.Completed
+            Err(abrupt)
+
+# `yield` at frame `f`, the generator frame `next` pushed at `base`: park the
+# frame and end the nested run with the yielded value.
+fn suspend_frame<H: Host>(s: @&VmState<H>, f: i64, base: i64, insn: Insn) -> Result<Flow, Abrupt>
+    if f != base or s.stack[f].generator == NO_GENERATOR
+        return Err(internal("suspend outside a generator"))
+    let value: Value = get_reg(s, f, insn.a as i64)?
+    let frame: Frame = s.stack.pop()
+    let record: i64 = frame.generator
+    s.generators.records[record].status = GeneratorStatus.SuspendedYield
+    s.generators.records[record].resume_reg = insn.b as i64
+    s.generators.records[record].parked_at = s.generators.parked.len
+    s.generators.parked.push(frame)
+    s.generators.yielded = true
+    Ok(Flow.Finished(Completion.Normal(value)))
+
+# An iterator result object: `{ value, done }`.
+fn iteration_result<H: Host>(s: @&VmState<H>, value: Value, done: bool) -> Result<Value, Abrupt>
+    let object: HeapHandle = realm_try(s, s.realm.new_object_with(s.realm.object_prototype()))?
+    realm_try(s, s.realm.object_set(object, s.keys.value, value))?
+    realm_try(s, s.realm.object_set(object, s.keys.done, Value.from_bool(done)))?
+    Ok(Value.from_object(object))
 
 # Call `callee` with `this` and `args` and run it to its value: the path a
 # conversion, a getter or a setter takes back into JavaScript.
@@ -1253,17 +1433,137 @@ fn construct_call<H: Host>(s: @&VmState<H>, callee: Value, args: [Value],
 
 fn run_native<H: Host>(s: @&VmState<H>, native: Native, this: Value,
                        args: [Value]) -> Result<Value, Abrupt>
+    match native
+        Native.Vm(inner) => return run_vm_native(s, inner, this, args)
+        _ => pass
     match call_native(@&s.natives, @&s.realm, @&s.host, native, this, args)
         Ok(v) => Ok(v)
         Err(failure) => Err(abrupt_of(s, failure))
+
+fn run_vm_native<H: Host>(s: @&VmState<H>, native: VmNative, this: Value,
+                          args: [Value]) -> Result<Value, Abrupt>
+    match native
+        VmNative.ArrayMap => array_iterate(s, Iteration.Map, this, args)
+        VmNative.ArrayFilter => array_iterate(s, Iteration.Filter, this, args)
+        VmNative.ArrayForEach => array_iterate(s, Iteration.ForEach, this, args)
+        VmNative.Eval =>
+            global_eval(s, if args.len > 0 then args[0] else Value.from_undefined())
+        VmNative.StringSplit =>
+            match string_regex_split(@&s.realm, s.globals.regexp_mut(), this, args)
+                Ok(v) => Ok(v)
+                Err(fault) => Err(regexp_abrupt(s, fault))
+
+# What an Array.prototype iteration builds from its callback's answers.
+enum Iteration
+    Map             # a same-length array of the answers, holes kept
+    Filter          # the elements whose answer is truthy
+    ForEach         # nothing: undefined
+
+# Array.prototype.map, filter or forEach on the array-like `this`: the
+# callback runs with (element, index, this) for each present element, in
+# order, with `this` bound to the second argument.
+fn array_iterate<H: Host>(s: @&VmState<H>, kind: Iteration, this: Value,
+                          args: [Value]) -> Result<Value, Abrupt>
+    if is_nullish(this)
+        return Err(raise(s, ErrorClass.TypeError,
+                         "Array.prototype method called on null or undefined"))
+    let callback: Value = if args.len > 0 then args[0] else Value.from_undefined()
+    if not is_callable(s, callback)
+        return Err(not_callable(s, callback))
+    let this_arg: Value = if args.len > 1 then args[1] else Value.from_undefined()
+    let length: i64 = length_of(to_number_abstract(s, get_value(s, this, s.keys.length)?)?)
+    let out: HeapHandle = realm_try(s, s.realm.new_array())?
+    var kept: i64 = 0
+    for at in 0..length
+        let key: PropertyKey = PropertyKey.index(at)
+        if this.tag == ValueTag.Object and not realm_try(s, s.realm.object_has(this.payload, key))?
+            continue
+        let item: Value = get_value(s, this, key)?
+        var call_args: Vec<Value> = vec_new<Value>()
+        call_args.push(item)
+        call_args.push(Value.from_number(at as f64))
+        call_args.push(this)
+        let answer: Value = call_function(s, callback, this_arg, span_from_vec<Value>(@call_args))?
+        match kind
+            Iteration.Map => realm_try(s, s.realm.object_set_element(out, at, answer))?
+            Iteration.Filter =>
+                if s.realm.to_boolean(answer)
+                    realm_try(s, s.realm.object_set_element(out, kept, item))?
+                    kept += 1
+            Iteration.ForEach => pass
+    match kind
+        Iteration.Map => realm_try(s, s.realm.object_set_array_length(out, length))?
+        Iteration.Filter => pass
+        Iteration.ForEach => return Ok(Value.from_undefined())
+    Ok(Value.from_object(out))
+
+# ToLength, capped at the longest array the object store holds.
+fn length_of(n: f64) -> i64
+    if n != n or n <= 0.0
+        return 0
+    if n >= MAX_ARRAY_LENGTH as f64
+        return MAX_ARRAY_LENGTH
+    n as i64
+
+# Take every function of `program` and return its entry function, closed
+# over no scope.
+fn load_code<H: Host>(s: @&VmState<H>, program: CompiledProgram) -> Result<Value, Abrupt>
+    let base: i64 = s.functions.code_count()
+    let entry: i64 = program.entry
+    var functions: Vec<Function> = program.functions
+    let count: i64 = functions.len
+    # Reversed once, so each pop takes the next function in program order.
+    for i in 0..count / 2
+        functions.swap(i, count - 1 - i)
+    while functions.len > 0
+        match s.functions.add_code(functions.pop())
+            Ok(_) => pass
+            Err(_) => return Err(out_of_memory())
+        if not s.program_base.push(base)
+            return Err(out_of_memory())
+    let bound: BoundCode = BoundCode {
+        code: base + entry,
+        env: None,
+        home_object: None,
+        kind: FunctionKind.Normal,
+        strict: false,
+        this: Value.from_undefined()
+    }
+    new_function_value(s, bound)
+
+# Indirect eval: a string is parsed, validated and run as a script with the
+# global object as `this`, and its value is eval's; any other value is
+# returned as it is. A script that does not parse is a SyntaxError.
+fn global_eval<H: Host>(s: @&VmState<H>, source: Value) -> Result<Value, Abrupt>
+    if source.tag != ValueTag.String
+        return Ok(source)
+    let text: String = realm_try(s, s.realm.display_string(source))?
+    let parsed: ParsedScript = match parse_script(text.as_view())
+        Ok(tree) => tree
+        Err(e) => return Err(raise(s, ErrorClass.SyntaxError, e.message))
+    var strictness: Strictness = Strictness.Sloppy
+    if parsed.ast.has_use_strict(parsed.root)
+        strictness = Strictness.Strict
+    let errors: Vec<EarlyError> = validate(@parsed.ast, parsed.root, strictness)
+    if errors.len > 0
+        return Err(raise(s, ErrorClass.SyntaxError, errors[0].kind().message()))
+    let program: CompiledProgram = match compile_program(@parsed.ast, parsed.root)
+        Ok(compiled) => compiled
+        Err(cause) =>
+            let message: String = cause.describe()
+            return Err(raise(s, ErrorClass.SyntaxError, message.as_view()))
+    let entry: Value = load_code(s, program)?
+    call_function(s, entry, Value.from_object(s.globals.global()), span_empty<Value>())
 
 # Create the function object for `bound`: a realm function linked to
 # Function.prototype, with `length`, and a fresh `prototype` object when it
 # can be constructed.
 fn new_function_value<H: Host>(s: @&VmState<H>, bound: BoundCode) -> Result<Value, Abrupt>
-    let arity: i64 = match s.functions.code_at(bound.code)
-        Some(code) => code.frame.arity
+    let code: @Function = match s.functions.code_at(bound.code)
+        Some(found) => found
         None => return Err(internal("the closure names no compiled code"))
+    let arity: i64 = code.frame.arity
+    let name: String = string_from(code.name())
     let kind: FunctionKind = bound.kind
     let proto: Option<HeapHandle> = s.realm.function_prototype()
     let h: HeapHandle = realm_try(s, s.realm.new_function_object(proto))?
@@ -1273,6 +1573,8 @@ fn new_function_value<H: Host>(s: @&VmState<H>, bound: BoundCode) -> Result<Valu
     let function: Value = Value.from_object(h)
     realm_try(s, s.realm.object_define(h, s.keys.length,
                                        Value.from_number(arity as f64), attributes_fixed()))?
+    let name_value: Value = realm_try(s, s.realm.string_value(name.as_view()))?
+    realm_try(s, s.realm.object_define(h, s.keys.name, name_value, attributes_fixed()))?
     if kind.can_construct()
         let object_proto: Option<HeapHandle> = s.realm.object_prototype()
         let prototype: HeapHandle = realm_try(s, s.realm.new_object_with(object_proto))?
@@ -1287,17 +1589,34 @@ fn new_function_value<H: Host>(s: @&VmState<H>, bound: BoundCode) -> Result<Valu
 # enclosing function's binding, so its closure captures no `this` of its own.
 fn make_closure_at<H: Host>(s: @&VmState<H>, f: i64, code_index: i64,
                             index: i64) -> Result<Value, Abrupt>
+    make_function_at(s, f, code_index, index, None)
+
+# The function value for function `index` of the frame's program, closed
+# over the frame's scope; a method's `home` is the object `super` reads
+# through.
+fn make_function_at<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, index: i64,
+                             home: Option<HeapHandle>) -> Result<Value, Abrupt>
     if code_index < 0 or code_index >= s.program_base.len
         return Err(internal("the frame's code has no program"))
     let code: i64 = s.program_base[code_index] + index
     let lexical: bool = match s.functions.code_at(code)
         Some(found) => found.has_lexical_this()
         None => return Err(internal("MakeClosure names no function"))
-    let kind: FunctionKind = if lexical then FunctionKind.Arrow else FunctionKind.Normal
+    let generator: bool = match s.functions.code_at(code)
+        Some(found) => found.is_generator()
+        None => false
+    let is_async: bool = match s.functions.code_at(code)
+        Some(found) => found.is_async()
+        None => false
+    var kind: FunctionKind = if lexical then FunctionKind.Arrow else FunctionKind.Normal
+    if generator
+        kind = FunctionKind.Generator
+    if is_async
+        kind = FunctionKind.Async
     new_function_value(s, BoundCode {
         code: code,
         env: s.stack[f].scope,
-        home_object: None,
+        home_object: home,
         kind: kind,
         strict: s.stack[f].strict,
         this: Value.from_undefined()
