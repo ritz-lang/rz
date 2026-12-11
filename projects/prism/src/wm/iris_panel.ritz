@@ -1,0 +1,161 @@
+# An Iris app on the session's own frame.
+#
+# The session has no display connection to hand a surface to, so an Iris app
+# runs here as a panel: its `Ui` lays the app out on a screen-sized surface
+# of premultiplied pixels, a key goes in through `key`, and `panel_paint`
+# blends what the app draws over the frame the workspace composed. While a
+# panel is shown it holds the keyboard.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+
+import backend.scanout { Scanout }
+import imaging.image { Image }
+import iris.core.paint { Damage }
+import input.key_event { KeyBytes, key_bytes }
+import iris.core.geom { Rect, Size }
+import iris.core.pixels { PixelBuffer, RGBA_BYTES }
+import iris.core.raster { GlyphMask, GlyphSource }
+import iris.core.theme { Theme }
+import iris.ui.app { App, Effect }
+import iris.ui.key { Key }
+import iris.ui.ui { Ui }
+import protocol.event { KeyCode, Modifiers }
+import term.font { Face }
+
+const FULL: i64 = 255
+
+# The session's bitmap face as the glyph source Iris paints text with. It
+# has one size, so every size asked for gets the face's own.
+struct FaceGlyphs
+    face: Face
+
+impl GlyphSource for FaceGlyphs
+    fn ascent(self: @&FaceGlyphs, size_px: i64) -> i64
+        self.face.cell_h()
+
+    fn glyph(self: @&FaceGlyphs, codepoint: u32, size_px: i64) -> Option<GlyphMask>
+        let w: i64 = self.face.cell_w()
+        let h: i64 = self.face.cell_h()
+        var coverage: Vec<u8> = vec_zeroed<u8>(w * h)
+        for y in 0..h
+            for x in 0..w
+                coverage[y * w + x] = self.face.coverage(codepoint, x, y)
+        Some(GlyphMask {
+            coverage: coverage, width: w, height: h, left: 0, top: h, advance: w as f32
+        })
+
+# The Iris key a session key press means, or None for one that means nothing.
+fn iris_key(key: KeyCode, mods: Modifiers) -> Option<Key>
+    match key
+        KeyCode.Escape => Some(Key.Escape)
+        KeyCode.Enter => Some(Key.Enter)
+        KeyCode.Tab => Some(if mods.shift then Key.BackTab else Key.Tab)
+        KeyCode.Backspace => Some(Key.Backspace)
+        KeyCode.Delete => Some(Key.Delete)
+        KeyCode.Up => Some(Key.Up)
+        KeyCode.Down => Some(Key.Down)
+        KeyCode.Left => Some(Key.Left)
+        KeyCode.Right => Some(Key.Right)
+        KeyCode.Home => Some(Key.Home)
+        KeyCode.End => Some(Key.End)
+        KeyCode.PageUp => Some(Key.PageUp)
+        KeyCode.PageDown => Some(Key.PageDown)
+        _ =>
+            let typed: KeyBytes = key_bytes(key, mods)
+            if typed.len == 1 and typed.bytes[0] >= 0x20 and typed.bytes[0] < 0x7F
+                Some(Key.Char(typed.bytes[0] as u32))
+            else
+                None
+
+# An app `A` with messages `M`, shown over the frame while `shown`.
+pub struct Panel<A, M>
+    app: A
+    ui: Ui<M, FaceGlyphs>
+    pixels: Vec<u8>             # what the app drew, premultiplied RGBA
+    images: Vec<Image>
+    width: i64
+    height: i64
+    shown: bool
+
+impl<A: App<M>, M> Panel<A, M>
+    # `app` on a `width` by `height` surface, text in `face`. Hidden.
+    pub fn new(app: A, face: Face, width: i64, height: i64) -> Panel<A, M>
+        let theme: Theme = Theme.default().with_type_size(face.cell_h() as f32)
+        let size: Size = Size { width: width as f32, height: height as f32 }
+        var ui: Ui<M, FaceGlyphs> = Ui.new(FaceGlyphs { face: face }, theme, size, 1.0)
+        ui.show(app.view())
+        Panel {
+            app: app,
+            ui: ui,
+            pixels: vec_zeroed<u8>(width * height * RGBA_BYTES),
+            images: vec_new<Image>(),
+            width: width,
+            height: height,
+            shown: false
+        }
+
+    # True while the panel is up, and so holds the keyboard.
+    pub fn is_shown(self: @Panel<A, M>) -> bool
+        self.shown
+
+    # Puts the panel up or away.
+    pub fn set_shown(self: @&Panel<A, M>, up: bool)
+        self.shown = up
+
+    # The app, as its updates have left it.
+    pub fn app(self: @Panel<A, M>) -> @A
+        @self.app
+
+    # Gives the app `msg` and shows what its view is now.
+    pub fn send(self: @&Panel<A, M>, msg: M) -> Effect
+        let effect: Effect = self.app.update(msg)
+        self.ui.show(self.app.view())
+        effect
+
+    # One key press: what it means to the app, if anything.
+    pub fn key(self: @&Panel<A, M>, key: KeyCode, mods: Modifiers) -> Effect
+        let k: Key = match iris_key(key, mods)
+            Some(k) => k
+            None => return Effect.None
+        match self.ui.key(k)
+            Some(msg) => self.send(msg)
+            None => Effect.None
+
+# Blends the panel over `out`: only the box its surfaces fill, and nothing
+# at all while it is away. A free function because it is generic over
+# Scanout and Ritz has no method generics.
+pub fn panel_paint<A: App<M>, M, S: Scanout>(p: @&Panel<A, M>, out: @&S)
+    if not p.shown
+        return
+    let bytes: [u8] = span_from_vec(@p.pixels)
+    var buffer: PixelBuffer = match PixelBuffer.lend(bytes, p.width, p.height, 1.0)
+        Ok(b) => b
+        Err(_) => return
+    let _drawn: Damage = p.ui.render(p.images[0..p.images.len()], @&buffer)
+    let r: Rect = p.ui.painted()
+    let y1: i64 = smallest(p.height, (r.y + r.height) as i64 + 1)
+    let x1: i64 = smallest(p.width, (r.x + r.width) as i64 + 1)
+    for y in (r.y as i64)..y1
+        for x in (r.x as i64)..x1
+            blend_pixel(@buffer, x, y, out)
+
+# The pixel of `buffer` over the frame's at (x, y).
+fn blend_pixel<S: Scanout>(buffer: @PixelBuffer, x: i64, y: i64, out: @&S)
+    let px: [u8] = buffer.at(x, y)
+    let a: i64 = px[3] as i64
+    if a == 0
+        return
+    let behind: u32 = out.get(x, y)
+    let r: i64 = over(px[0] as i64, ((behind >> 16) & 0xFF) as i64, a)
+    let g: i64 = over(px[1] as i64, ((behind >> 8) & 0xFF) as i64, a)
+    let b: i64 = over(px[2] as i64, (behind & 0xFF) as i64, a)
+    out.put(x, y, ((r << 16) | (g << 8) | b) as u32)
+
+# A premultiplied channel `src` of alpha `a` over `behind`.
+fn over(src: i64, behind: i64, a: i64) -> i64
+    src + behind * (FULL - a) / FULL
+
+fn smallest(a: i64, b: i64) -> i64
+    if a < b then a else b
