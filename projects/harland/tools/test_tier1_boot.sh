@@ -954,14 +954,20 @@ tlb_owner_unmap() {
 # (/sys/cpu/K/busy_ns), and with a third CPU an AP with nothing on it stayed
 # under 10%: "[smp-user] cpu time OK: cpu K busy B%, idle cpu J busy I%".
 # With three CPUs or more the boot isolates cpu ISOLATE_CPU, and a thread
-# pinned there must have taken no timer tick in 10 s and been off its CPU
-# far less than two sharing the last AP: "[isolated-core] OK: cpu 1 max gap
+# pinned there must have taken no timer tick and no interrupt in 10 s, while
+# two sharing the last AP preempted each other: "[isolated-core] OK: cpu 1 max gap
 # A us, N long; shared cpu K max gap B us, M long; cpu 1 ticks 0". With
 # fewer the kernel isolates nothing and says it skipped the test.
+# The concurrent test's "[smp-user] progress:" lines only keep the log from
+# going idle for BOOT_STALL; a failure shows the other lines.
+smp_user_lines() {
+    grep -a '\[smp-user\]' "$WORK/$1.log" | grep -av '\[smp-user\] progress:'
+}
+
 smp_user() {
     local last=$((SMP_NCPUS - 1)) line wake cputime iso
     if grep -aq '\[smp-user\] FAIL' "$WORK/$1.log"; then
-        grep -a '\[smp-user\]' "$WORK/$1.log" | head -5
+        smp_user_lines "$1" | head -5
         echo "FAIL ($1): the smp-user boot test failed"
         return 1
     fi
@@ -975,20 +981,20 @@ smp_user() {
     fi
     line="$(grep -aoE '\[smp-user\] concurrent syscalls OK: cpu0 100000 cpu[0-9]+ 100000, forwarded [0-9]+' "$WORK/$1.log" | head -1)"
     if ! printf '%s\n' "$line" | grep -q " cpu$last 100000,"; then
-        grep -a '\[smp-user\]' "$WORK/$1.log" | head -5
+        smp_user_lines "$1" | head -5
         echo "FAIL ($1): no concurrent-syscalls verdict for a process on cpu $last (got: ${line:-none})"
         return 1
     fi
     wake="$(grep -aoE '\[smp-user\] cross-CPU wake OK: woken on cpu [0-9]+ by cpu [0-9]+, on cpu [0-9]+ by cpu [0-9]+' "$WORK/$1.log" | head -1)"
     if [ "$wake" != "[smp-user] cross-CPU wake OK: woken on cpu $last by cpu 0, on cpu 0 by cpu $last" ]; then
-        grep -a '\[smp-user\]' "$WORK/$1.log" | head -5
+        smp_user_lines "$1" | head -5
         echo "FAIL ($1): no cross-CPU wake verdict for a process on cpu $last (got: ${wake:-none})"
         return 1
     fi
     cputime="$(grep -aoE '\[smp-user\] cpu time OK: cpu [0-9]+ busy [0-9]+%(, idle cpu [0-9]+ busy [0-9]+%)?' "$WORK/$1.log" | head -1)"
     if ! printf '%s\n' "$cputime" | grep -q "cpu time OK: cpu $last busy " ||
        { [ "$last" -ge 2 ] && ! printf '%s\n' "$cputime" | grep -q ", idle cpu "; }; then
-        grep -a '\[smp-user\]' "$WORK/$1.log" | head -8
+        smp_user_lines "$1" | head -8
         echo "FAIL ($1): no busy/idle verdict for cpu $last (got: ${cputime:-none})"
         return 1
     fi
