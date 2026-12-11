@@ -95,6 +95,7 @@ pub fn main() -> i32
 | `endian.ritz` | `ritzlib.endian` | big- and little-endian integers in a byte span |
 | `errno.ritz` | `ritzlib.errno` | `Errno`, a typed kernel error code (AGAST #4248) |
 | `fd.ritz` | `ritzlib.fd` | Fd, an owned file descriptor with Result methods; pipe() |
+| `file_mapping.ritz` | `ritzlib.file_mapping` | mmap_read and mmap_shared: a file's bytes mapped |
 | `float.ritz` | `ritzlib.float` | f64 to and from decimal text, exactly |
 | `fmt.ritz` | `ritzlib.fmt` | formatting and printing: the one import |
 | `fmt/digits.ritz` | `ritzlib.fmt.digits` | the one integer-to-text digit routine |
@@ -130,7 +131,7 @@ pub fn main() -> i32
 | `json.ritz` | `ritzlib.json` | JSON parser and writer: json_parse(StrView) -> Result<Json, JsonError> |
 | `keyflags.ritz` | `ritzlib.keyflags` | The kitty keyboard protocol's flags and key transitions |
 | `ls.ritz` | `ritzlib.ls` | a POSIX-style `ls`: listing and formatting (AGAST #5093) |
-| `mapping.ritz` | `ritzlib.mapping` | mmap_anon, mmap_anon_shared, mmap_read, mmap_shared and munmap: mappings |
+| `mapping.ritz` | `ritzlib.mapping` | mmap_anon, mmap_anon_shared and munmap: anonymous mappings |
 | `math/bits.ritz` | `ritzlib.math.bits` | IEEE-754 float bit primitives and 2^n scaling |
 | `math/exp.ritz` | `ritzlib.math.exp` | exponential and logarithm family for f64 |
 | `math/f32.ritz` | `ritzlib.math.f32` | f32 rounding, min, max and clamp for layout math |

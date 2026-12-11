@@ -1,0 +1,268 @@
+# net_cap_test: netd at its caps, 64 apps and 256 TCP connections
+#
+# projects/harland/tools/test_net_capacity_boot.sh installs this as
+# /bin/init beside tools/tcp_wire.py's echo port. With no argument it is
+# the driver: it spawns APP_COUNT copies of itself from /test, each one an
+# app that attaches to netd and holds STREAMS_PER_APP echoed streams, then
+# checks both caps refuse by name. The last copy is the probe: once the
+# driver has seen every stream up and writes to the probe's stdin, it asks
+# for one more and must get NetError.Full.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.result { Result }
+import ritzlib.span { Bytes, span_from_ptr }
+import ritzlib.strview { StrView }
+import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr }
+import ritzlib.time { sleep_ms }
+import ritzlib.fd { Fd, Pipe, pipe, fd_stdin }
+import ritzlib.fmt.digits { fmt_i64_into, FMT_DEC_MAX }
+import ritzlib.gvec { Vec, vec_new }
+import libnet.client { NetExchange }
+import libnet.ring { app_req_ring, app_ev_ring }
+import libnet.tcp { TcpStream }
+import libnet.error { NetError, ERRNO_NFILE }
+import libnet.session { Session }
+import libnet.attach { net_attach, wait_data, wait_round, net_addr_snapshot }
+import libnet.stats { tcp_counter }
+
+const SELF: StrView = "/test/net_cap_test"
+const APP_COUNT: i64 = 64
+const STREAMS_PER_APP: i64 = 4
+const CONN_CAP: i64 = APP_COUNT * STREAMS_PER_APP
+
+const ECHO_PEER: [4]u8 = [10, 0, 2, 2]
+const ECHO_PORT: u16 = 7000
+const ERRNO_AGAIN: i32 = -11
+
+const PARK_MS: u64 = 1000
+const ROUND_CAP: i64 = 4000000
+const POLL_MS: i64 = 100
+# How long the driver and the probe wait for every stream: 3 minutes.
+const SETTLE_POLLS: i64 = 1800
+
+var g_exchange: NetExchange
+var g_session: Session
+
+# Why an app's part of the boot failed.
+enum AppError
+    Attach(i32)
+    Net(NetError)
+    Mismatch
+
+fn wake()
+    g_session.wake(g_exchange.take_published())
+
+fn park()
+    wait_data(@g_session, PARK_MS)
+
+fn wait_service() -> bool
+    for _ in 0..ROUND_CAP
+        match net_addr_snapshot()
+            Some(rec) =>
+                if rec.configured != 0
+                    return true
+            None => pass
+        wait_round()
+    false
+
+# Attach, waiting while netd's inbox is full of other apps' attaches.
+fn attach() -> Result<(), AppError>
+    for _ in 0..SETTLE_POLLS
+        match net_attach()
+            Ok(a) =>
+                g_session = a.session
+                g_exchange.init(app_req_ring(g_session.region), app_ev_ring(g_session.region))
+                return Ok(())
+            Err(e) =>
+                if e.errno != ERRNO_AGAIN
+                    return Err(AppError.Attach(e.errno))
+        sleep_ms(POLL_MS)
+    Err(AppError.Attach(ERRNO_AGAIN))
+
+fn connect() -> Result<TcpStream, NetError>
+    let addr = SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(ECHO_PEER)), ECHO_PORT)
+    for _ in 0..ROUND_CAP
+        match TcpStream.connect(@&g_exchange, addr)?
+            Some(s) => return Ok(s)
+            None => pass
+        wake()
+        park()
+    Err(NetError.TimedOut)
+
+# Queue every byte of `bytes` on `s`.
+fn send_all(s: @TcpStream, bytes: [u8]) -> Result<(), NetError>
+    var sent: i64 = 0
+    while sent < bytes.len
+        sent += s.write(bytes[sent..bytes.len])?
+        wake()
+        if sent < bytes.len
+            park()
+    Ok(())
+
+# Fill `out` from `s`: Ok(false) when the peer closed first.
+fn read_full(s: @TcpStream, out: [u8]) -> Result<bool, NetError>
+    var read: i64 = 0
+    for _ in 0..ROUND_CAP
+        if read == out.len
+            return Ok(true)
+        match s.read(out[read..out.len])?
+            Some(n) =>
+                if n == 0
+                    return Ok(false)
+                read += n
+            None => park()
+    Err(NetError.TimedOut)
+
+# Send `tag` on `s` and read it back from the echo port.
+fn echo(s: @TcpStream, tag: [u8]) -> Result<(), AppError>
+    match send_all(s, tag)
+        Ok(_) => pass
+        Err(e) => return Err(AppError.Net(e))
+    var buf: [16]u8
+    let got: [u8] = @buf
+    match read_full(s, got[0..tag.len])
+        Ok(whole) =>
+            if not whole
+                return Err(AppError.Mismatch)
+        Err(e) => return Err(AppError.Net(e))
+    let echoed: [u8] = got[0..tag.len]
+    if not echoed.eq(@tag)
+        return Err(AppError.Mismatch)
+    Ok(())
+
+# netd's live connections reached `want` within SETTLE_POLLS.
+fn connections_reach(want: i64) -> bool
+    for _ in 0..SETTLE_POLLS
+        match tcp_counter("connections")
+            Some(n) =>
+                if n >= want
+                    return true
+            None => pass
+        sleep_ms(POLL_MS)
+    false
+
+fn report(app: i64, e: AppError)
+    match e
+        Attach(errno) => print("[net_cap] app {app} FAIL attach errno {errno}\n")
+        Net(n) =>
+            let text: StrView = n.message()
+            print("[net_cap] app {app} FAIL {text}\n")
+        Mismatch => print("[net_cap] app {app} FAIL echo mismatch\n")
+
+# One app: attach, open and echo its streams, and keep them open. The
+# probe, once the driver writes to its stdin (every stream is up and the
+# attach cap checked), asks for one connection past the cap.
+fn run_app(app: i64, probe: bool) -> i32
+    match attach()
+        Ok(_) => pass
+        Err(e) =>
+            report(app, e)
+            return 1
+    var streams: Vec<TcpStream> = vec_new<TcpStream>()
+    for k in 0..STREAMS_PER_APP
+        let s = match connect()
+            Ok(s) => s
+            Err(e) =>
+                report(app, AppError.Net(e))
+                return 1
+        let tag: [4]u8 = ['c' as u8, 'a' as u8, (app & 0xFF) as u8, k as u8]
+        match echo(@s, @tag)
+            Ok(_) => pass
+            Err(e) =>
+                report(app, e)
+                return 1
+        streams.push(s)
+    print("[net_cap] app {app} ready\n")
+    if not probe
+        while true
+            sleep_ms(PARK_MS as i64)
+    var go: [1]u8
+    match fd_stdin().read(@go)
+        Ok(_) => pass
+        Err(_) => pass
+    match connect()
+        Ok(_) =>
+            print("[net_cap] probe FAIL connection {CONN_CAP} + 1 opened\n")
+            1
+        Err(e) =>
+            match e
+                Full =>
+                    print("[net_cap] connection cap PASS\n")
+                    0
+                _ =>
+                    let text: StrView = e.message()
+                    print("[net_cap] probe FAIL {text}\n")
+                    1
+
+# Spawn app `app` in `role`; the probe's stdin is `go`'s read end.
+fn spawn_app(app: i64, role: StrView, go: @Fd) -> Result<Child, i64>
+    var digits: [FMT_DEC_MAX]u8
+    let index: StrView = fmt_i64_into(@digits, app)
+    var args: [3]StrView
+    args[0] = "net_cap_test"
+    args[1] = role
+    args[2] = index
+    var cmd: Command = command(SELF, span_from_ptr<StrView>(@args[0], 3))
+    if role.eq("probe")
+        cmd.stdin_from(go)
+    match cmd.spawn()
+        Ok(child) => Ok(child)
+        Err(_) => Err(app)
+
+fn drive() -> i32
+    if not wait_service()
+        print("[net_cap] FAIL no network service\n")
+        return 1
+    var go: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) =>
+            print("[net_cap] FAIL pipe\n")
+            return 1
+    var probe: Option<Child> = None
+    for app in 0..APP_COUNT
+        let role: StrView = if app == APP_COUNT - 1 then "probe" else "hold"
+        match spawn_app(app, role, @go.read)
+            Ok(child) =>
+                if app == APP_COUNT - 1
+                    probe = Some(child)
+            Err(n) =>
+                print("[net_cap] FAIL spawn app {n}\n")
+                return 1
+    if not connections_reach(CONN_CAP)
+        print("[net_cap] FAIL the table never held {CONN_CAP}\n")
+        return 1
+    print("[net_cap] {APP_COUNT} apps hold {CONN_CAP} connections\n")
+    match net_attach()
+        Ok(_) =>
+            print("[net_cap] FAIL app {APP_COUNT} + 1 attached\n")
+            return 1
+        Err(e) =>
+            if e.errno != ERRNO_NFILE
+                print("[net_cap] FAIL app {APP_COUNT} + 1: errno {e.errno}\n")
+                return 1
+    print("[net_cap] attach cap PASS\n")
+    let signal: [1]u8 = ['g' as u8]
+    match go.write.write_all(@signal)
+        Ok(_) => pass
+        Err(_) =>
+            print("[net_cap] FAIL signalling the probe\n")
+            return 1
+    var child: Child = match probe
+        Some(c) => c
+        None => return 1
+    let code: i32 = match child.wait()
+        Ok(c) => c
+        Err(_) => 1
+    if code != 0
+        print("[net_cap] FAIL the probe exited {code}\n")
+        return 1
+    print("[net_cap] ALL PASSED\n")
+    0
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len < 3
+        return drive()
+    let app: i64 = match args[2].parse_i64()
+        Some(n) => n
+        None => return 1
+    run_app(app, args[1].eq("probe"))

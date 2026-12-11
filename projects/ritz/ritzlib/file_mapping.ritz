@@ -1,0 +1,74 @@
+# ritzlib/file_mapping.ritz - mmap_read and mmap_shared: a file's bytes mapped
+# as Result<Span<u8>, Errno>
+#
+# The file-backed half of ritzlib.mapping, apart so a program that maps
+# only anonymous memory does not import ritzlib.fd. A mapping is a Span<u8>
+# that carries its own length; release it whole, once, with ritzlib.mapping's
+# munmap.
+
+import ritzlib.sys
+import ritzlib.span
+import ritzlib.result
+import ritzlib.fd { Fd, SEEK_SET }
+import ritzlib.mapping { mmap_anon, munmap }
+# Errno is part of this API (every Err), so importers get it too.
+pub import ritzlib.errno
+
+# The first `len` bytes of the file behind `fd`, mapped private and
+# read-only: the caller reads a file it must not change, and any number of
+# such mappings may share the pages. The fd may be read-only; a writable fd is
+# allowed too, but the mapping still refuses a store. Err(Inval) for a length
+# of 0 or less, else the kernel's error: BadF for a closed fd, Acces for one
+# opened write-only.
+# standard-exempt: raw-alloc: ritzlib.file_mapping owns the file mmap; mmap_read maps
+[[target_os = "linux"]]
+pub fn mmap_read(fd: @Fd, len: i64) -> Result<Span<u8>, Errno>
+    if len <= 0
+        return Err(Errno.Inval)
+    file_mapped(sys_mmap(0, len, PROT_READ, MAP_PRIVATE, fd.raw(), 0), len)
+
+# Harland's mmap maps no file, so the first `len` bytes of the file behind
+# `fd` are read into a private anonymous mapping instead: the same Span to
+# munmap once, a copy no other process shares, and Err(Io) for a file
+# shorter than `len`. It reads from offset 0 and leaves the fd there + len.
+# standard-exempt: raw-alloc: ritzlib.file_mapping owns the file mmap; mmap_read maps
+[[target_os = "harland"]]
+pub fn mmap_read(fd: @Fd, len: i64) -> Result<Span<u8>, Errno>
+    let m: Span<u8> = mmap_anon(len)?
+    match fill_from_start(fd, m)
+        Ok(_) => Ok(m)
+        Err(e) =>
+            match munmap(m)
+                Ok(_) => pass
+                Err(_) => pass
+            Err(e)
+
+[[target_os = "harland"]]
+fn fill_from_start(fd: @Fd, m: Span<u8>) -> Result<(), Errno>
+    fd.seek(0, SEEK_SET)?
+    fd.read_exact(m)
+
+# The first `len` bytes of the file behind `fd`, mapped shared and
+# read-write: a store reaches the file, and every other mapping of it (a
+# memfd passed to another process sees the same bytes). Err(Inval) for a
+# length of 0 or less, else the kernel's error: BadF for a closed fd,
+# Acces for one not open read-write. A mapping past the file's end is
+# allowed, but touching a page wholly past it raises SIGBUS: size the file
+# first (Fd.truncate).
+# standard-exempt: raw-alloc: ritzlib.file_mapping owns the file mmap: mmap_shared makes the mapping munmap releases
+[[target_os = "linux"]]
+pub fn mmap_shared(fd: @Fd, len: i64) -> Result<Span<u8>, Errno>
+    if len <= 0
+        return Err(Errno.Inval)
+    file_mapped(sys_mmap(0, len, PROT_READ + PROT_WRITE, MAP_SHARED, fd.raw(), 0), len)
+
+# What sys_mmap returned for `len` bytes, as a Result.
+fn file_mapped(p: *u8, len: i64) -> Result<Span<u8>, Errno>
+    let raw: i64 = p as i64
+    # Linux returns -errno in [-4095, -1]; harland -errno too. No user
+    # mapping is at 0 or in the negative (kernel) half (memory.mmap_failed).
+    if raw <= 0
+        if raw == 0
+            return Err(Errno.NoMem)
+        return Err(errno_from_raw(raw as i32))
+    Ok(span_from_ptr<u8>(p, len))

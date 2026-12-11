@@ -16,13 +16,16 @@
 # Rng, never from a clock or a static counter inside the table.
 
 import ritzlib.net_addr { IpAddr }
+import ritzlib.result { Result }
 import netstack.tcp.segment { Segment }
 import netstack.tcp.conn {
-    Conn, TcpState, Actions, Rng,
+    Conn, TcpState, Actions, Rng, SEND_SLOTS,
     rst_actions, no_actions, earlier,
 }
 
-pub const MAX_CONN: i64 = 32
+# Connections at once, each with its own send slot. A full table is
+# OpenError.TableFull for an active open; a SYN for it is dropped.
+pub const MAX_CONN: i64 = SEND_SLOTS
 pub const MAX_LISTENERS: i64 = 8
 
 # The passive half-open entries a SYN flood may hold at once, across every
@@ -180,15 +183,21 @@ impl ConnTable
                 at = earlier(at, self.conns[i].next_deadline())
         at
 
+# Why an active open made no connection.
+pub enum OpenError
+    TableFull                        # MAX_CONN connections are live
+    NoPort                           # every ephemeral port to that peer is taken
+
 # An active open: pick a free ephemeral port and an initial sequence
 # number from `rng`, insert the connection, and return its slot. The
-# caller then drives on_app(Connect). None when no port is free or the
-# table is full.
+# caller then drives on_app(Connect).
 pub fn table_open_active<R: Rng>(
     t: @&ConnTable,
     local_ip: IpAddr, remote_ip: IpAddr, remote_port: u16,
     handle: u32, rng: @&R
-) -> Option<i64>
+) -> Result<i64, OpenError>
+    if t.count() >= MAX_CONN
+        return Err(OpenError.TableFull)
     let span: u32 = (EPHEMERAL_MAX - EPHEMERAL_MIN) as u32 + 1
     let start: u32 = rng.next_u32() % span
     for i in 0..span
@@ -196,5 +205,8 @@ pub fn table_open_active<R: Rng>(
         let taken = t.lookup(@local_ip, port, @remote_ip, remote_port).is_some()
         if not taken and not t.port_listening(port)
             let iss = rng.next_u32()
-            return t.insert(Conn.new_active(local_ip, port, remote_ip, remote_port, iss, handle))
-    None
+            let conn = Conn.new_active(local_ip, port, remote_ip, remote_port, iss, handle)
+            return match t.insert(conn)
+                Some(slot) => Ok(slot)
+                None => Err(OpenError.TableFull)
+    Err(OpenError.NoPort)
