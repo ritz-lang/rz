@@ -27,28 +27,91 @@ pub enum Cell
     Split(SplitDir, i64)    # a split, and how many child subtrees follow it
     Leaf(SurfaceId)         # one pane
 
+# The weight of an equal share in a split.
+pub const EQUAL_WEIGHT: f32 = 1.0
+
 # The tree of one workspace's panes. Every leaf names a different surface.
+# Each cell has a weight: its share of its parent split's length, against
+# its siblings'. A root's weight is never read.
 pub struct Splits
     cells: Vec<Cell>        # preorder; empty for a workspace with no pane
+    weights: Vec<f32>       # one per cell, in step with `cells`
 
 impl Splits
     # A tree with no pane.
     pub fn new() -> Splits
-        Splits { cells: vec_new<Cell>() }
+        Splits { cells: vec_new<Cell>(), weights: vec_new<f32>() }
 
     # Equal columns over `surfaces`, in their order: the tree of a workspace
     # whose panes were never split by hand.
     pub fn columns(surfaces: [SurfaceId]) -> Splits
-        var cells: Vec<Cell> = vec_new<Cell>()
+        var ones: Vec<f32> = vec_new<f32>()
+        for _ in 0..surfaces.len()
+            ones.push(EQUAL_WEIGHT)
+        Splits.flat(SplitDir.Columns, surfaces, @ones)
+
+    # One split in `dir` over `surfaces` (just the leaf for one surface),
+    # the i-th child weighing `weights[i]`, or an equal share past the end.
+    pub fn flat(dir: SplitDir, surfaces: [SurfaceId], weights: @Vec<f32>) -> Splits
+        var out: Splits = Splits.new()
         if surfaces.len() > 1
-            cells.push(Cell.Split(SplitDir.Columns, surfaces.len()))
+            out.push(Cell.Split(dir, surfaces.len()), EQUAL_WEIGHT)
         for i in 0..surfaces.len()
-            cells.push(Cell.Leaf(surfaces.get(i)))
-        Splits { cells: cells }
+            let weight: f32 = if i < weights.len() then weights.get(i) else EQUAL_WEIGHT
+            out.push(Cell.Leaf(surfaces.get(i)), weight)
+        out
 
     # An independent copy of the tree.
     pub fn clone(self: @Splits) -> Splits
-        Splits { cells: self.cells.clone() }
+        Splits { cells: self.cells.clone(), weights: self.weights.clone() }
+
+    # The weight of the cell at `index`: its share of its split. An equal
+    # share for a position past the end.
+    pub fn weight(self: @Splits, index: i64) -> f32
+        if index < 0 or index >= self.weights.len()
+            return EQUAL_WEIGHT
+        self.weights.get(index)
+
+    # Give the cell at `index` a new weight. False, changing nothing, when
+    # there is no such cell or `weight` is not above zero.
+    pub fn set_weight(self: @&Splits, index: i64, weight: f32) -> bool
+        if index < 0 or index >= self.weights.len() or not (weight > 0.0)
+            return false
+        self.weights.set(index, weight)
+        true
+
+    # The cell positions of the children of the split at `split`, in order;
+    # none for a leaf.
+    pub fn children(self: @Splits, split: i64) -> Vec<i64>
+        var out: Vec<i64> = vec_new<i64>()
+        let count: i64 = self.child_count(split)
+        var at: i64 = split + 1
+        for _ in 0..count
+            out.push(at)
+            at = self.subtree_end(at)
+        out
+
+    # How many children the cell at `split` has: none for a leaf.
+    pub fn child_count(self: @Splits, split: i64) -> i64
+        let cell: Cell = match self.cell(split)
+            Some(c) => c
+            None => return 0
+        match cell
+            Cell.Split(_, n) => n
+            Cell.Leaf(_) => 0
+
+    # The preorder position of the split `cell` is a child of, or None for
+    # the root.
+    pub fn parent(self: @Splits, cell: i64) -> Option<i64>
+        self.parent_of(cell)
+
+    # The preorder position of `surface`'s leaf.
+    pub fn leaf_of(self: @Splits, surface: SurfaceId) -> Option<i64>
+        self.leaf_index(surface)
+
+    fn push(self: @&Splits, cell: Cell, weight: f32)
+        self.cells.push(cell)
+        self.weights.push(weight)
 
     # How many cells the tree has, splits and leaves.
     pub fn len(self: @Splits) -> i64
@@ -97,18 +160,24 @@ impl Splits
         if self.holds(surface)
             return false
         if self.cells.is_empty()
-            self.cells.push(Cell.Leaf(surface))
+            self.push(Cell.Leaf(surface), EQUAL_WEIGHT)
             return true
         let at: Option<i64> = match selected
             Some(s) => self.leaf_index(s)
             None => None
         match at
             Some(i) =>
+                # The new split keeps the old pane's share of its parent.
+                let share: f32 = self.weight(i)
                 let _split: bool = self.cells.insert(i, Cell.Split(dir, 2))
+                let _split_weight: bool = self.weights.insert(i, share)
+                self.weights.set(i + 1, EQUAL_WEIGHT)
                 let _leaf: bool = self.cells.insert(i + 2, Cell.Leaf(surface))
+                let _leaf_weight: bool = self.weights.insert(i + 2, EQUAL_WEIGHT)
             None =>
                 let _root: bool = self.cells.insert(0, Cell.Split(dir, 2))
-                self.cells.push(Cell.Leaf(surface))
+                let _root_weight: bool = self.weights.insert(0, EQUAL_WEIGHT)
+                self.push(Cell.Leaf(surface), EQUAL_WEIGHT)
         true
 
     # Take `surface`'s pane out of the tree. A split left with one child is
@@ -119,6 +188,7 @@ impl Splits
             None => return false
         let parent: Option<i64> = self.parent_of(at)
         let _gone: Cell = self.cells.remove(at)
+        let _gone_weight: f32 = self.weights.remove(at)
         match parent
             Some(p) => self.drop_child(p)
             None => pass
@@ -151,7 +221,10 @@ impl Splits
                 if count > 2
                     self.cells.set(split, Cell.Split(dir, count - 1))
                 else
+                    # The surviving child takes the split's place, and its share.
+                    self.weights.set(split + 1, self.weight(split))
                     let _collapsed: Cell = self.cells.remove(split)
+                    let _collapsed_weight: f32 = self.weights.remove(split)
             Cell.Leaf(_) => pass
 
     # The preorder position of the split whose child starts at `child`, or

@@ -1,0 +1,505 @@
+# Keyboard resize: the weights a split keeps, the border Alt+V selects at each
+# edge, the maths and clamping of a move, the Configure it fans out, and the
+# keys resize mode consumes.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+import input.chords { ChordAction, Dispatch, GrabTable }
+import protocol.event { KeyCode, Modifiers }
+import session.tiling { TileChange, Tiling }
+import types.id { SurfaceId }
+import types.rect { Rect }
+import wm.layout { GAP, MIN_TILE_HEIGHT, MIN_TILE_WIDTH, Place, Preset, SurfaceSink }
+import wm.resize { Border, Side, border_on, border_rect, first_side, next_side, nudge }
+import wm.splits { SplitDir, Splits }
+
+const AREA: Rect = Rect { x: 40, y: 40, width: 1000, height: 600 }
+
+# One theme spacing step, and the steps Shift moves.
+const STEP: i64 = 8
+const SHIFT_STEPS: i64 = 4
+
+[[test_helper]]
+fn opened(t: @&Tiling, dir: SplitDir) -> SurfaceId
+    match t.open(dir)
+        Some(surface) => surface
+        None =>
+            assert false, "the desktop has room for a pane"
+            SurfaceId.invalid()
+
+[[test_helper]]
+fn rect_of(t: @Tiling, surface: SurfaceId) -> Rect
+    let places: Vec<Place> = t.places()
+    for i in 0..places.len()
+        if places.get(i).surface().raw() == surface.raw()
+            return places.get(i).rect()
+    assert false, "the surface is laid out"
+    AREA
+
+# Two panes side by side: the first is focused again.
+[[test_helper]]
+fn two_columns(t: @&Tiling) -> Vec<SurfaceId>
+    var out: Vec<SurfaceId> = vec_new<SurfaceId>()
+    out.push(opened(t, SplitDir.Columns))
+    out.push(opened(t, SplitDir.Columns))
+    assert t.focus_previous(), "focus the first pane"
+    out
+
+# `a | (b over c)`, focused on c.
+[[test_helper]]
+fn column_and_stack(t: @&Tiling) -> Vec<SurfaceId>
+    var out: Vec<SurfaceId> = vec_new<SurfaceId>()
+    out.push(opened(t, SplitDir.Columns))
+    out.push(opened(t, SplitDir.Columns))
+    out.push(opened(t, SplitDir.Rows))
+    out
+
+# Move the keyboard to `surface`.
+[[test_helper]]
+fn focus_on(t: @&Tiling, surface: SurfaceId)
+    for _ in 0..10
+        match t.focused()
+            Some(f) =>
+                if f.raw() == surface.raw()
+                    return
+            None => pass
+        assert t.focus_next()
+    assert false, "the surface can be focused"
+
+fn is_side(t: @Tiling, want: Side) -> bool
+    match t.resizing()
+        Some(side) => side == want
+        None => false
+
+fn is_resizing(change: TileChange) -> bool
+    match change
+        TileChange.Resizing => true
+        _ => false
+
+fn same_rect(a: Rect, b: Rect) -> bool
+    a.x == b.x and a.y == b.y and a.width == b.width and a.height == b.height
+
+fn near(a: u32, b: i64) -> bool
+    let diff: i64 = (a as i64) - b
+    diff >= -1 and diff <= 1
+
+fn close_to(a: f32, b: f32) -> bool
+    let diff: f32 = a - b
+    diff > -0.001 and diff < 0.001
+
+# Alt+V as the grab table reads it.
+fn alt_v(mods: Modifiers) -> Dispatch
+    var grabs: GrabTable = GrabTable.default()
+    grabs.press(KeyCode.V, mods, false)
+
+# --- weights ---------------------------------------------------------------
+
+[[test]]
+fn test_a_new_split_keeps_the_old_panes_share_of_its_parent() -> i32
+    var s: Splits = Splits.new()
+    let a: SurfaceId = SurfaceId.new(1)
+    let b: SurfaceId = SurfaceId.new(2)
+    let c: SurfaceId = SurfaceId.new(3)
+    assert s.split(None, a, SplitDir.Columns)
+    assert s.split(Some(a), b, SplitDir.Columns)
+    assert s.set_weight(2, 3.0), "weigh b three"
+    assert s.split(Some(b), c, SplitDir.Rows)
+    # root, a, [b/c]: the split took b's share, b and c start equal.
+    assert close_to(s.weight(2), 3.0), "the split keeps b's share"
+    assert close_to(s.weight(3), 1.0) and close_to(s.weight(4), 1.0), "b and c share equally"
+    0
+
+[[test]]
+fn test_a_collapsed_split_hands_its_share_to_the_survivor() -> i32
+    var s: Splits = Splits.new()
+    let a: SurfaceId = SurfaceId.new(1)
+    let b: SurfaceId = SurfaceId.new(2)
+    let c: SurfaceId = SurfaceId.new(3)
+    assert s.split(None, a, SplitDir.Columns)
+    assert s.split(Some(a), b, SplitDir.Columns)
+    assert s.split(Some(b), c, SplitDir.Rows)
+    assert s.set_weight(2, 3.0)
+    assert s.remove(c)
+    assert s.len() == 3, "root, a, b"
+    assert close_to(s.weight(2), 3.0), "b takes the share of the split it replaced"
+    0
+
+[[test]]
+fn test_set_weight_refuses_a_missing_cell_or_a_weight_that_is_not_positive() -> i32
+    var s: Splits = Splits.new()
+    assert s.split(None, SurfaceId.new(1), SplitDir.Columns)
+    assert not s.set_weight(5, 2.0), "no such cell"
+    assert not s.set_weight(0, 0.0), "zero"
+    assert not s.set_weight(0, 0.0 - 1.0), "negative"
+    assert close_to(s.weight(0), 1.0)
+    0
+
+# --- the border Alt+V selects ------------------------------------------------
+
+[[test]]
+fn test_resize_starts_on_the_bottom_border_else_top_else_right_else_left() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = column_and_stack(@&t)
+    let a: SurfaceId = ids.get(0)
+    let b: SurfaceId = ids.get(1)
+    let c: SurfaceId = ids.get(2)
+    focus_on(@&t, b)
+    assert t.enter_resize()
+    assert is_side(@t, Side.Bottom), "b has c below it"
+    assert t.leave_resize()
+    focus_on(@&t, c)
+    assert t.enter_resize()
+    assert is_side(@t, Side.Top), "c is at the bottom of its column"
+    assert t.leave_resize()
+    focus_on(@&t, a)
+    assert t.enter_resize()
+    assert is_side(@t, Side.Right), "a spans its column and has a neighbour on the right"
+    assert t.leave_resize()
+    var pair: Tiling = Tiling.new(AREA)
+    let _first: SurfaceId = opened(@&pair, SplitDir.Columns)
+    let _second: SurfaceId = opened(@&pair, SplitDir.Columns)
+    assert pair.enter_resize()
+    assert is_side(@pair, Side.Left), "the last column has only a left border"
+    0
+
+[[test]]
+fn test_alt_v_cycles_the_tiles_other_borders_and_wraps() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = column_and_stack(@&t)
+    focus_on(@&t, ids.get(1))
+    assert t.enter_resize()
+    assert is_side(@t, Side.Bottom)
+    assert t.cycle_border()
+    assert is_side(@t, Side.Left), "b's top and right touch the area; its left is a border"
+    assert t.cycle_border()
+    assert is_side(@t, Side.Bottom), "the cycle wraps"
+    0
+
+[[test]]
+fn test_resize_needs_a_border_and_a_layout_that_has_them() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    assert not t.enter_resize(), "an empty desktop"
+    let _only: SurfaceId = opened(@&t, SplitDir.Columns)
+    assert not t.enter_resize(), "a lone pane touches no border"
+    let _second: SurfaceId = opened(@&t, SplitDir.Columns)
+    assert t.cycle_layout() == Preset.Vsplit
+    assert t.cycle_layout() == Preset.Hsplit
+    assert t.cycle_layout() == Preset.Bento
+    assert not t.enter_resize(), "bento has no borders to move"
+    assert t.cycle_layout() == Preset.Full
+    assert not t.enter_resize(), "full shows one pane"
+    assert t.resizing().is_none()
+    0
+
+[[test]]
+fn test_the_border_chord_enters_then_cycles() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = column_and_stack(@&t)
+    focus_on(@&t, ids.get(1))
+    assert is_resizing(t.apply(ChordAction.ResizeMode))
+    assert is_side(@t, Side.Bottom)
+    assert is_resizing(t.apply(ChordAction.ResizeMode))
+    assert is_side(@t, Side.Left)
+    0
+
+[[test]]
+fn test_any_other_chord_leaves_resize_mode() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let _ids: Vec<SurfaceId> = two_columns(@&t)
+    assert t.enter_resize()
+    let _change: TileChange = t.apply(ChordAction.NextPane)
+    assert t.resizing().is_none()
+    assert t.enter_resize()
+    let _switched: TileChange = t.apply(ChordAction.Desktop2)
+    assert t.resizing().is_none(), "a desktop switch leaves it"
+    0
+
+[[test]]
+fn test_alt_v_is_a_chord_and_does_not_reach_the_pane() -> i32
+    match alt_v(Modifiers.none().with_alt())
+        Dispatch.Grab(action) =>
+            assert action == ChordAction.ResizeMode, "Alt+V"
+        _ =>
+            assert false, "Alt+V is grabbed"
+    match alt_v(Modifiers.none())
+        Dispatch.Pass => pass
+        _ =>
+            assert false, "a plain v is typed"
+    match alt_v(Modifiers.none().with_ctrl())
+        Dispatch.Pass => pass
+        _ =>
+            assert false, "Ctrl+V is the pane's"
+    0
+
+# --- moving a border ---------------------------------------------------------
+
+[[test]]
+fn test_an_arrow_moves_the_border_one_spacing_step() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    let a: SurfaceId = ids.get(0)
+    let b: SurfaceId = ids.get(1)
+    let was: Rect = rect_of(@t, a)
+    assert t.enter_resize()
+    assert t.resize_by(SplitDir.Columns, true, 1)
+    let grown: Rect = rect_of(@t, a)
+    let shrunk: Rect = rect_of(@t, b)
+    assert near(grown.width, was.width as i64 + STEP), "the tile before the border grows a step"
+    assert near(shrunk.width, was.width as i64 - STEP), "the tile after it shrinks a step"
+    assert shrunk.left() == grown.right() + GAP as i32, "the gap stays"
+    assert shrunk.right() == AREA.right(), "the area stays filled"
+    assert t.resize_by(SplitDir.Columns, false, 2)
+    assert near(rect_of(@t, a).width, was.width as i64 - STEP), "back and one more"
+    0
+
+[[test]]
+fn test_shift_moves_four_steps() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    let was: Rect = rect_of(@t, ids.get(0))
+    assert t.enter_resize()
+    assert t.resize_by(SplitDir.Columns, true, SHIFT_STEPS)
+    assert near(rect_of(@t, ids.get(0)).width, was.width as i64 + SHIFT_STEPS * STEP)
+    0
+
+[[test]]
+fn test_an_arrow_across_the_border_does_nothing() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    let was: Rect = rect_of(@t, ids.get(0))
+    assert t.enter_resize()
+    assert not t.resize_by(SplitDir.Rows, true, 1), "Down on a vertical border"
+    assert same_rect(rect_of(@t, ids.get(0)), was)
+    0
+
+[[test]]
+fn test_a_move_stops_where_a_tile_reaches_its_minimum() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    assert t.enter_resize()
+    assert t.resize_by(SplitDir.Columns, true, 1000), "a huge move goes as far as it can"
+    assert near(rect_of(@t, ids.get(1)).width, MIN_TILE_WIDTH), "it keeps its minimum"
+    assert not t.resize_by(SplitDir.Columns, true, 1), "no room left that way"
+    assert t.resize_by(SplitDir.Columns, false, 1000)
+    assert near(rect_of(@t, ids.get(0)).width, MIN_TILE_WIDTH), "and the other way"
+    0
+
+[[test]]
+fn test_a_stacked_border_keeps_the_minimum_height() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let top: SurfaceId = opened(@&t, SplitDir.Columns)
+    let bottom: SurfaceId = opened(@&t, SplitDir.Rows)
+    assert t.focus_previous()
+    assert t.enter_resize()
+    assert is_side(@t, Side.Bottom)
+    assert t.resize_by(SplitDir.Rows, true, 1000)
+    assert near(rect_of(@t, bottom).height, MIN_TILE_HEIGHT)
+    assert rect_of(@t, top).width == AREA.width, "the column is still full width"
+    0
+
+[[test]]
+fn test_a_nested_split_cannot_be_squeezed_below_what_its_tiles_need() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = column_and_stack(@&t)
+    focus_on(@&t, ids.get(0))
+    assert t.enter_resize()
+    assert t.resize_by(SplitDir.Columns, true, 1000)
+    assert near(rect_of(@t, ids.get(1)).width, MIN_TILE_WIDTH)
+    assert near(rect_of(@t, ids.get(2)).width, MIN_TILE_WIDTH)
+    0
+
+[[test]]
+fn test_a_move_leaves_the_children_outside_the_border_alone() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    let third: SurfaceId = opened(@&t, SplitDir.Columns)
+    assert t.cycle_layout() == Preset.Vsplit
+    focus_on(@&t, ids.get(0))
+    let last: Rect = rect_of(@t, third)
+    assert t.enter_resize()
+    assert t.resize_by(SplitDir.Columns, true, 3)
+    assert same_rect(rect_of(@t, third), last), "the third column keeps its tile"
+    let gap: i64 = rect_of(@t, ids.get(0)).width as i64 - rect_of(@t, ids.get(1)).width as i64
+    assert gap >= 6 * STEP - 1 and gap <= 6 * STEP + 1, "the pair traded 3 steps"
+    0
+
+[[test]]
+fn test_vsplit_and_hsplit_weights_resize_too() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    assert t.cycle_layout() == Preset.Vsplit
+    let was: Rect = rect_of(@t, ids.get(0))
+    assert t.enter_resize()
+    assert is_side(@t, Side.Right)
+    assert t.resize_by(SplitDir.Columns, true, 2)
+    assert near(rect_of(@t, ids.get(0)).width, was.width as i64 + 2 * STEP), "columns"
+    assert t.leave_resize()
+    assert t.cycle_layout() == Preset.Hsplit
+    let tall: Rect = rect_of(@t, ids.get(0))
+    assert t.enter_resize()
+    assert is_side(@t, Side.Bottom)
+    assert t.resize_by(SplitDir.Rows, true, 2)
+    assert near(rect_of(@t, ids.get(0)).height, tall.height as i64 + 2 * STEP), "rows"
+    0
+
+[[test]]
+fn test_vsplit_weights_stay_with_their_panes_when_one_closes() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    let _third: SurfaceId = opened(@&t, SplitDir.Columns)
+    assert t.cycle_layout() == Preset.Vsplit
+    focus_on(@&t, ids.get(0))
+    assert t.enter_resize()
+    assert t.resize_by(SplitDir.Columns, true, 4)
+    assert t.leave_resize()
+    assert t.close(ids.get(0))
+    let places: Vec<Place> = t.places()
+    assert places.len() == 2
+    let left: Rect = places.get(0).rect()
+    let right: Rect = places.get(1).rect()
+    assert left.width < right.width, "the pane after the closed one keeps its own share"
+    0
+
+# --- Configure fan-out -------------------------------------------------------
+
+struct Recorded
+    surfaces: Vec<SurfaceId>
+    rects: Vec<Rect>
+
+impl SurfaceSink for Recorded
+    fn configure(self: @&Recorded, surface: SurfaceId, rect: Rect)
+        self.surfaces.push(surface)
+        self.rects.push(rect)
+
+fn recorded() -> Recorded
+    Recorded { surfaces: vec_new<SurfaceId>(), rects: vec_new<Rect>() }
+
+# How many of the surfaces `before` configured now have another rect.
+fn changed(before: @Recorded, after: @Recorded) -> i64
+    var n: i64 = 0
+    for i in 0..before.surfaces.len()
+        if not same_rect(before.rects.get(i), after.rects.get(i))
+            n += 1
+    n
+
+[[test]]
+fn test_moving_the_border_beside_a_stack_configures_every_leaf_it_touches() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = column_and_stack(@&t)
+    focus_on(@&t, ids.get(0))
+    var before: Recorded = recorded()
+    configure_places(@t, @&before)
+    assert t.enter_resize()
+    assert t.resize_by(SplitDir.Columns, true, 1)
+    var after: Recorded = recorded()
+    configure_places(@t, @&after)
+    assert after.surfaces.len() == 3, "a Configure per leaf"
+    assert changed(@before, @after) == 3, "the column and both stacked panes move"
+    0
+
+[[test]]
+fn test_moving_the_border_inside_a_stack_leaves_the_other_column_alone() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = column_and_stack(@&t)
+    focus_on(@&t, ids.get(1))
+    var before: Recorded = recorded()
+    configure_places(@t, @&before)
+    assert t.enter_resize()
+    assert is_side(@t, Side.Bottom)
+    assert t.resize_by(SplitDir.Rows, true, 1)
+    var after: Recorded = recorded()
+    configure_places(@t, @&after)
+    assert changed(@before, @after) == 2, "only the two stacked panes change"
+    0
+
+# `t`'s places sent to `sink` the way the workspace's reflow sends them.
+fn configure_places(t: @Tiling, sink: @&Recorded)
+    let places: Vec<Place> = t.places()
+    for i in 0..places.len()
+        sink.configure(places.get(i).surface(), places.get(i).rect())
+
+# --- the highlight -----------------------------------------------------------
+
+[[test]]
+fn test_the_selected_border_is_the_gap_between_its_tiles() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    assert t.resize_border().is_none(), "nothing is highlighted outside resize mode"
+    assert t.enter_resize()
+    let strip: Rect = match t.resize_border()
+        Some(r) => r
+        None =>
+            assert false, "the border is drawn"
+            AREA
+    assert strip.left() == rect_of(@t, ids.get(0)).right()
+    assert strip.right() == rect_of(@t, ids.get(1)).left()
+    assert strip.top() == AREA.top() and strip.height == AREA.height
+    0
+
+# --- the border maths on a bare tree -------------------------------------------
+
+# `a | (b over c)` over surfaces 1, 2, 3, with the places a 1000x600 area gives.
+[[test_helper]]
+fn bare_tree() -> Splits
+    var s: Splits = Splits.new()
+    assert s.split(None, SurfaceId.new(1), SplitDir.Columns)
+    assert s.split(Some(SurfaceId.new(1)), SurfaceId.new(2), SplitDir.Columns)
+    assert s.split(Some(SurfaceId.new(2)), SurfaceId.new(3), SplitDir.Rows)
+    s
+
+[[test]]
+fn test_border_on_names_the_split_and_child_each_side_lies_on() -> i32
+    let s: Splits = bare_tree()
+    let b: SurfaceId = SurfaceId.new(2)
+    match border_on(@s, b, Side.Bottom)
+        Some(border) =>
+            assert border.split == 2 and border.index == 0, "b's bottom is the stack's border"
+        None =>
+            assert false, "b has a bottom border"
+    assert border_on(@s, b, Side.Top).is_none(), "b's top is the area's edge"
+    assert border_on(@s, b, Side.Right).is_none(), "b's right is the area's edge"
+    match border_on(@s, b, Side.Left)
+        Some(border) =>
+            assert border.split == 0 and border.index == 0, "b's left is the root's border"
+        None =>
+            assert false, "b has a left border"
+    assert border_on(@s, SurfaceId.new(9), Side.Left).is_none(), "an unknown pane has none"
+    0
+
+[[test]]
+fn test_sides_cycle_in_chord_order_over_the_borders_that_exist() -> i32
+    let s: Splits = bare_tree()
+    let c: SurfaceId = SurfaceId.new(3)
+    match first_side(@s, c)
+        Some(side) =>
+            assert side == Side.Top, "c's first is its top"
+        None =>
+            assert false, "c has borders"
+    match next_side(@s, c, Side.Top)
+        Some(side) =>
+            assert side == Side.Left, "then its left"
+        None =>
+            assert false, "c has borders"
+    match next_side(@s, c, Side.Left)
+        Some(side) =>
+            assert side == Side.Top, "and round again"
+        None =>
+            assert false, "c has borders"
+    var lone: Splits = Splits.new()
+    assert lone.split(None, SurfaceId.new(1), SplitDir.Columns)
+    assert first_side(@lone, SurfaceId.new(1)).is_none()
+    assert next_side(@lone, SurfaceId.new(1), Side.Left).is_none()
+    0
+
+[[test]]
+fn test_nudge_and_border_rect_refuse_a_border_without_tiles() -> i32
+    var s: Splits = bare_tree()
+    let none: Vec<Place> = vec_new<Place>()
+    let border: Border = Border { split: 0, index: 0, dir: SplitDir.Columns }
+    assert not nudge(@&s, border, 8, @none), "no places, nothing to measure"
+    assert border_rect(@s, border, @none).is_none()
+    assert close_to(s.weight(1), 1.0) and close_to(s.weight(2), 1.0), "weights untouched"
+    let off: Border = Border { split: 0, index: 5, dir: SplitDir.Columns }
+    assert not nudge(@&s, off, 8, @none), "no such child"
+    0

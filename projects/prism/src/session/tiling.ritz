@@ -22,8 +22,10 @@ import input.chords { ChordAction }
 import types.hints { SizeHints }
 import types.id { SurfaceId }
 import types.rect { Rect }
+import iris.core.theme { Space, Theme }
 import wm.layout { Place, Preset, Toplevel, Tree }
-import wm.splits { SplitDir, Splits }
+import wm.resize { Border, Side, border_on, border_rect, first_side, next_side, nudge }
+import wm.splits { EQUAL_WEIGHT, SplitDir, Splits }
 
 # The most panes one desktop tiles. Eight columns of a 1600-pixel screen are
 # still a usable grid; more would not be.
@@ -38,6 +40,7 @@ pub enum TileChange
     Focused                 # the keyboard moved to another pane
     Moved                   # the focused pane moved one place along the order
     Launcher                # the launcher's chord, for the workspace to toggle
+    Resizing                # resize mode began, or moved to another border
     Unchanged               # the chord had nothing to change
 
 struct Tiled
@@ -49,6 +52,14 @@ struct Desk
     preset: Preset
     focus: Option<SurfaceId>
     splits: Splits          # the `tiled` preset's tree over the desktop's panes
+    flat: Vec<f32>          # each pane's share in `vsplit` and `hsplit`, in pane order
+
+# What a resize moves: the shown desktop's tree, and the border of the
+# focused pane's tile that the resize mode has selected.
+struct Target
+    tree: Splits
+    focus: SurfaceId
+    border: Border
 
 # Every pane of the ten desktops, in the order they opened.
 pub struct Tiling
@@ -56,6 +67,7 @@ pub struct Tiling
     panes: Vec<Tiled>
     desks: Vec<Desk>        # DESKTOP_COUNT entries
     active: i64
+    resize: Option<Side>    # the border Alt+V selected on the shown desktop
     next: u64               # the raw id the next pane gets
 
 impl Tiling
@@ -63,8 +75,12 @@ impl Tiling
     pub fn new(area: Rect) -> Tiling
         var desks: Vec<Desk> = vec_new<Desk>()
         for i in 0..DESKTOP_COUNT
-            desks.push(Desk { preset: Preset.Tiled, focus: None, splits: Splits.new() })
-        Tiling { area: area, panes: vec_new<Tiled>(), desks: desks, active: 0, next: 1 }
+            desks.push(Desk {
+                preset: Preset.Tiled, focus: None, splits: Splits.new(), flat: vec_new<f32>()
+            })
+        Tiling {
+            area: area, panes: vec_new<Tiled>(), desks: desks, active: 0, resize: None, next: 1
+        }
 
     # Lay the panes out in `area` from now on: the display changed size.
     pub fn resize(self: @&Tiling, area: Rect)
@@ -110,6 +126,7 @@ impl Tiling
         self.next += 1
         self.panes.push(Tiled { surface: surface, desktop: self.active, hints: SizeHints.none() })
         let desk: @&Desk = @&self.desks[self.active]
+        desk.flat.push(EQUAL_WEIGHT)
         let _added: bool = desk.splits.split(desk.focus, surface, dir)
         desk.focus = Some(surface)
         Some(surface)
@@ -133,8 +150,11 @@ impl Tiling
             Some(found) => found
             None => return false
         let successor: Option<SurfaceId> = heir(self, surface)
+        let seat: i64 = seat_on_desktop(self, i)
         let gone: Tiled = self.panes.remove(i)
         let desk: @&Desk = @&self.desks[gone.desktop]
+        if seat < desk.flat.len()
+            let _share: f32 = desk.flat.remove(seat)
         let _removed: bool = desk.splits.remove(surface)
         match desk.focus
             Some(f) =>
@@ -149,6 +169,7 @@ impl Tiling
         if desktop < 0 or desktop >= DESKTOP_COUNT or desktop == self.active
             return false
         self.active = desktop
+        self.resize = None
         true
 
     # Switch the shown desktop to the next layout preset, and return it.
@@ -204,12 +225,120 @@ impl Tiling
         let tree: Tree = if preset == Preset.Tiled
             Tree.edited(@self.desks[self.active].splits, span_from_vec<Toplevel>(@windows), focus)
         else
-            Tree.arrange(preset, span_from_vec<Toplevel>(@windows), focus)
+            Tree.weighted(
+                preset, @self.desks[self.active].flat, span_from_vec<Toplevel>(@windows), focus
+            )
         tree.places(self.area)
+
+    # The border resize mode has selected, or None outside it.
+    pub fn resizing(self: @Tiling) -> Option<Side>
+        self.resize
+
+    # The strip the selected border is drawn as, or None outside resize mode.
+    pub fn resize_border(self: @Tiling) -> Option<Rect>
+        let target: Target = match self.resize_target()
+            Some(t) => t
+            None => return None
+        let placed: Vec<Place> = self.places()
+        border_rect(@target.tree, target.border, @placed)
+
+    # Enter resize mode on the focused pane's bottom border, else its top,
+    # else its right, else its left. False, changing nothing, when the layout
+    # has no borders to move (bento, full) or the pane touches none.
+    pub fn enter_resize(self: @&Tiling) -> bool
+        let focus: SurfaceId = match self.focused()
+            Some(f) => f
+            None => return false
+        let tree: Splits = match self.edit_tree()
+            Some(t) => t
+            None => return false
+        match first_side(@tree, focus)
+            Some(side) =>
+                self.resize = Some(side)
+                true
+            None => false
+
+    # Select the focused pane's next border. False outside resize mode.
+    pub fn cycle_border(self: @&Tiling) -> bool
+        let side: Side = match self.resize
+            Some(s) => s
+            None => return false
+        let focus: SurfaceId = match self.focused()
+            Some(f) => f
+            None => return false
+        let tree: Splits = match self.edit_tree()
+            Some(t) => t
+            None => return false
+        self.resize = next_side(@tree, focus, side)
+        true
+
+    # Leave resize mode. False when it was not on.
+    pub fn leave_resize(self: @&Tiling) -> bool
+        let was: bool = self.resize.is_some()
+        self.resize = None
+        was
+
+    # Move the selected border `steps` theme spacing steps along `axis`,
+    # forward (right or down) or back. False when no border is selected, it
+    # lies across `axis`, or the move is blocked by a tile's least size.
+    pub fn resize_by(self: @&Tiling, axis: SplitDir, forward: bool, steps: i64) -> bool
+        var target: Target = match self.resize_target()
+            Some(t) => t
+            None => return false
+        if target.border.dir != axis
+            return false
+        let by: i64 = if forward then steps * step_px() else 0 - steps * step_px()
+        let placed: Vec<Place> = self.places()
+        if not nudge(@&target.tree, target.border, by, @placed)
+            return false
+        self.keep_tree(target.tree)
+        true
+
+    # The shown desktop's tree as a resize edits it: its own in `tiled`, a
+    # single split over the panes in `vsplit` and `hsplit`, and None in the
+    # presets with nothing to resize.
+    fn edit_tree(self: @Tiling) -> Option<Splits>
+        let desk: @Desk = @self.desks[self.active]
+        let order: Vec<SurfaceId> = surfaces_on(self, self.active)
+        match desk.preset
+            Preset.Tiled => Some(desk.splits.clone())
+            Preset.Vsplit =>
+                Some(Splits.flat(SplitDir.Columns, span_from_vec<SurfaceId>(@order), @desk.flat))
+            Preset.Hsplit =>
+                Some(Splits.flat(SplitDir.Rows, span_from_vec<SurfaceId>(@order), @desk.flat))
+            Preset.Bento => None
+            Preset.Full => None
+
+    fn resize_target(self: @Tiling) -> Option<Target>
+        let side: Side = match self.resize
+            Some(s) => s
+            None => return None
+        let focus: SurfaceId = match self.focused()
+            Some(f) => f
+            None => return None
+        let tree: Splits = match self.edit_tree()
+            Some(t) => t
+            None => return None
+        match border_on(@tree, focus, side)
+            Some(border) => Some(Target { tree: tree, focus: focus, border: border })
+            None => None
+
+    # Store the weights a resize changed in `tree` as the shown desktop's.
+    fn keep_tree(self: @&Tiling, tree: Splits)
+        let desk: @&Desk = @&self.desks[self.active]
+        if desk.preset == Preset.Tiled
+            desk.splits = tree
+            return
+        let kids: Vec<i64> = tree.children(0)
+        for i in 0..kids.len()
+            if i < desk.flat.len()
+                desk.flat.set(i, tree.weight(kids.get(i)))
 
     # Apply a chord the grab table took. Opening a pane only names it: the
     # caller starts its terminal.
     pub fn apply(self: @&Tiling, action: ChordAction) -> TileChange
+        if action != ChordAction.ResizeMode
+            let _left: bool = self.leave_resize()
         match action
             ChordAction.NewTerminal => self.open_change(SplitDir.Columns)
             ChordAction.NewTerminalBelow => self.open_change(SplitDir.Rows)
@@ -219,10 +348,16 @@ impl Tiling
             ChordAction.MovePaneLater => move_change(self.move_later())
             ChordAction.MovePaneEarlier => move_change(self.move_earlier())
             ChordAction.ToggleLauncher => TileChange.Launcher
+            ChordAction.ResizeMode => self.resize_change()
             _ =>
                 match action.desktop()
                     Some(desktop) => self.switch_change(desktop)
                     None => TileChange.Unchanged
+
+    # Alt+V: enter resize mode, or select the next border once in it.
+    fn resize_change(self: @&Tiling) -> TileChange
+        let moved: bool = if self.resize.is_some() then self.cycle_border() else self.enter_resize()
+        if moved then TileChange.Resizing else TileChange.Unchanged
 
     fn open_change(self: @&Tiling, dir: SplitDir) -> TileChange
         match self.open(dir)
@@ -281,6 +416,19 @@ impl Tiling
 
     fn set_focus(self: @&Tiling, desktop: i64, focus: Option<SurfaceId>)
         self.desks[desktop].focus = focus
+
+# The pixels one resize step moves a border: the theme's medium spacing.
+fn step_px() -> i64
+    Theme.default().space(Space.M) as i64
+
+# The position of pane `i` among its desktop's panes.
+fn seat_on_desktop(t: @Tiling, i: i64) -> i64
+    let desktop: i64 = t.panes.get(i).desktop
+    var seat: i64 = 0
+    for j in 0..i
+        if t.panes.get(j).desktop == desktop
+            seat += 1
+    seat
 
 fn focus_change(moved: bool) -> TileChange
     if moved then TileChange.Focused else TileChange.Unchanged
