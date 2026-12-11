@@ -116,7 +116,7 @@ by blocking.
 | File | `0x1xx` | `Read` 0x101, `Write` 0x102, `Open` 0x103, `Getdents64` 0x10A, `Pipe` 0x116, `Chdir` 0x118 |
 | Process | `0x2xx` | `Exit` 0x201, `Spawn` 0x202, `Wait` 0x203, `Kill` 0x20B, `JobCreate` 0x20C |
 | Ipc | `0x3xx` | `IpcSend` 0x301, `IpcRecv` 0x302, `ChannelCreate` 0x304 |
-| Cap | `0x4xx` | `CapGrant` 0x401, `CapRevoke` 0x402, `CapDerive` 0x403, `NsNarrow` 0x406 |
+| Cap | `0x4xx` | `CapGrant` 0x401, `CapRevoke` 0x402, `CapDerive` 0x403, `NsNarrow` 0x406, `CapClose` 0x407 |
 | Time | `0x5xx` | `Nanosleep` 0x501, `ClockGettime` 0x502 |
 | Tty | `0x6xx` | `TtySetfg` 0x601, `PtyOpen` 0x604, `TtyAttach` 0x607 |
 | Display | `0x7xx` | `FbInfo` 0x701, `FbMap` 0x702 |
@@ -194,7 +194,9 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   `/bin/netd` alone owns the NIC.
 - **Delegation:** `CapGrant` copies a handle to another pid with the
   intersection of the rights, and needs GRANT. `CapDerive` narrows a handle.
-  `CapRevoke` drops the caller's own copy only; it does not cascade.
+  `CapRevoke` drops the caller's handle and every copy granted or seeded
+  from it, transitively, and so does the caller's exit. `CapClose` drops the
+  caller's handle alone: what a process that hands a capability on calls.
 
 ### What a process can reach
 

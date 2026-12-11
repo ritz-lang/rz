@@ -83,6 +83,7 @@ AREAS = {
     "ipc": [
         "sys_channel_create_handler", "sys_ipc_send_handler", "sys_ipc_recv_handler",
         "sys_ipc_close_handler", "sys_cap_grant_handler", "sys_cap_revoke_handler",
+        "sys_cap_close_handler",  # CapClose (0x407): drop the caller's entry, not its copies
         "sys_cap_derive_handler", "sys_cap_info_handler", "sys_cap_check_handler",
         "sys_shm_map_handler",  # ShmMap (227), #4717
         "sys_shm_create_handler",  # ShmCreate (235), #5549
@@ -335,8 +336,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # PcmOpen, PcmWrite, PcmStatus and PcmClose, the HDA output stream; 109
     # with ProcessAncestry (0x20F); 112 with Symlink, Readlink and Lstat; 113
     # with NsNarrow (0x406, a NAMESPACE narrowed to a subtree); 114 with
-    # BootProgress (0xB11, init raising /sys/boot/progress).
-    assert len(regs) == 114, regs
+    # BootProgress (0xB11, init raising /sys/boot/progress); 115 with
+    # CapClose (0x407, drop the caller's entry, not its copies).
+    assert len(regs) == 115, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:
