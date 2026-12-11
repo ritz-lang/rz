@@ -9,9 +9,10 @@ screendumps of the framebuffer console with the kernel's own font table
   * the wiring: the step runs after the serial shell boot and before the log
     upload, gates for real and has a timeout;
   * the decoder: text drawn with the kernel's font, as fbcon.ritz draws it
-    (x1 and the x2 of modes wider than 2000 px, light grey on dark blue or
-    white on red, a cursor underline), decodes back to the same text; a
-    missing QEMU is a SETUP ERROR (exit 3).
+    (x1 and the x2 of modes wider than 2000 px, the palette's grey on its
+    dark grey or white on red, a cursor underline, SGR inks dark and
+    bright), decodes back to the same text and inks; a missing QEMU is a
+    SETUP ERROR (exit 3).
 
 Run with:
     python3 -m pytest projects/ritz/tools/test_ci_fbcon_boot.py -q
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -41,8 +43,11 @@ DECODER = REPO / "projects/harland/tools/fbcon_screen.py"
 sys.path.insert(0, str(DECODER.parent))
 import fbcon_screen
 
-GREY_ON_BLUE = ((0xC8, 0xC8, 0xC8), (0x10, 0x20, 0x40))  # fbcon.ritz FG_* / BG_*
-WHITE_ON_RED = ((0xFF, 0xFF, 0xFF), (0xA0, 0x00, 0x00))  # PANIC_FG_* / PANIC_BG_*
+# ritzlib/term_palette.ritz's TERM_FOREGROUND / TERM_BACKGROUND
+GREY_ON_BLUE = ((0xCC, 0xCC, 0xCC), (0x1E, 0x1E, 0x1E))
+WHITE_ON_RED = ((0xFF, 0xFF, 0xFF), (0xA0, 0x00, 0x00))  # fbcon.ritz PANIC_*
+RED = (0xCD, 0x31, 0x31)  # TERM_ANSI_16[1]: darker than the old luma threshold
+BRIGHT_BLUE = (0x3B, 0x8E, 0xEA)  # TERM_ANSI_16[12]: `ls --color`'s directories
 
 
 # --------------------------------------------------------------------------
@@ -91,15 +96,20 @@ def test_the_boot_runs_without_a_serial_port():
 # --------------------------------------------------------------------------
 
 
-def _render(lines: list[str], width: int, height: int, colours, cursor=None) -> bytes:
-    """A P6 PPM of `lines` drawn as fbcon.ritz draws them."""
+def _render(
+    lines: list[str], width: int, height: int, colours, cursor=None, inks=None
+) -> bytes:
+    """A P6 PPM of `lines` drawn as fbcon.ritz draws them; `inks` maps
+    (row, col) to a cell's own foreground."""
     by_char = {c: g for g, c in fbcon_screen.load_font().items()}
-    fg, bg = colours
+    default_fg, bg = colours
+    inks = inks or {}
     scale = 2 if width > fbcon_screen.SCALE2_MIN_WIDTH else 1
     px = [[bg] * width for _ in range(height)]
     for row, line in enumerate(lines):
         for col, c in enumerate(line):
             glyph = by_char[c]
+            fg = inks.get((row, col), default_fg)
             for gy in range(16):
                 bits = glyph[gy]
                 if cursor == (row, col) and gy >= 14:
@@ -138,6 +148,27 @@ def test_decoder_reads_the_cell_under_the_cursor(tmp_path):
     shot = tmp_path / "shot.ppm"
     shot.write_bytes(_render(["rzsh> x"], 160, 32, GREY_ON_BLUE, cursor=(0, 6)))
     assert fbcon_screen.decode_file(shot)[0] == "rzsh> x"
+
+
+def test_decoder_reads_each_cells_ink(tmp_path):
+    """A dark SGR ink still decodes, and each cell reports its own ink."""
+    inks = {(0, 0): RED, (0, 1): RED, (0, 3): BRIGHT_BLUE, (0, 4): BRIGHT_BLUE, (0, 5): BRIGHT_BLUE}
+    shot = tmp_path / "shot.ppm"
+    shot.write_bytes(_render(["ok bin"], 160, 32, GREY_ON_BLUE, inks=inks))
+    [row, _] = fbcon_screen.decode_file_cells(shot)
+    assert fbcon_screen.text_of(row) == "ok bin"
+    assert [i for _, i in row[:7]] == [0xCD3131, 0xCD3131, None, 0x3B8EEA, 0x3B8EEA, 0x3B8EEA, None]
+
+
+def test_expect_ink_needs_every_character_of_the_match_in_the_ink(tmp_path):
+    inks = {(0, 3): BRIGHT_BLUE, (0, 4): BRIGHT_BLUE, (0, 5): BRIGHT_BLUE, (1, 0): BRIGHT_BLUE}
+    shot = tmp_path / "shot.ppm"
+    shot.write_bytes(_render(["ok bin", "dev"], 160, 32, GREY_ON_BLUE, inks=inks))
+    screen = fbcon_screen.decode_file_cells(shot)
+    assert fbcon_screen.inked(screen, re.compile(r"\bbin\b"), 0x3B8EEA)
+    assert not fbcon_screen.inked(screen, re.compile(r"\bok\b"), 0x3B8EEA), "default ink"
+    assert not fbcon_screen.inked(screen, re.compile(r"\bdev\b"), 0x3B8EEA), "only its first letter"
+    assert not fbcon_screen.inked(screen, re.compile(r"\bbin\b"), 0xCD3131), "another ink"
 
 
 @pytest.mark.integration

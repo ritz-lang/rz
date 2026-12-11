@@ -3,11 +3,12 @@
 
 The kernel draws text with the 8x16 font in
 kernel/src/drivers/display/font8x16.ritz (doubled on modes wider than 2000
-px), cells packed from the top-left corner. This parses that same table,
-cuts a QEMU screendump (binary PPM) into cells, and matches each cell's
-on/off pixels (luma above 128: the console's light grey and the panic
-screen's white are on; its dark blue and red are off) against the glyphs.
-A cell under the cursor matches on its top 14 rows. Anything else is '?'.
+px), cells packed from the top-left corner, each in its own two colours
+(SGR inks from the terminal palette). This parses that same table, cuts a
+QEMU screendump (binary PPM) into cells, takes each cell's commonest colour
+as its background and every other pixel as on, and matches the on/off
+pixels against the glyphs. The on pixels' colour is the cell's ink. A cell
+under the cursor matches on its top 14 rows. Anything else is '?'.
 
   fbcon_screen.py decode SHOT.ppm
       print the screen's text
@@ -20,7 +21,8 @@ A cell under the cursor matches on its top 14 rows. Anything else is '?'.
       screendump every second, and pass once every --expect regex has been
       on screen (in any shot: the boot log scrolls) and, with --idle-after,
       CPU 0 has been seen halted (HLT=1: idle in sti;hlt) after that regex
-      appeared. An --absent regex on screen fails at once. QEMU is killed
+      appeared. --expect-ink RE RRGGBB passes once a line shows a match of
+      RE whose every non-blank character is drawn in that colour. An --absent regex on screen fails at once. QEMU is killed
       at the end; the last screen's text is in DIR/screen.txt, every
       screen's in DIR/screens.txt.
 
@@ -50,6 +52,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -60,7 +63,6 @@ FONT_H = 16
 FONT_FIRST = 32
 SCALE2_MIN_WIDTH = 2000  # textgrid.ritz GRID_SCALE2_MIN_WIDTH
 CURSOR_ROWS = 2  # fbcon.ritz CURSOR_ROWS
-LUMA_ON = 128
 
 EXIT_FAIL = 1
 EXIT_SETUP = 3
@@ -110,8 +112,13 @@ def read_ppm(data: bytes) -> tuple[int, int, bytes]:
     return width, height, data[pos : pos + width * height * 3]
 
 
-def decode(width: int, height: int, rgb: bytes, glyphs: dict[bytes, str]) -> list[str]:
-    """The screen's text, one string per row, trailing blanks dropped."""
+Cell = tuple[str, "int | None"]  # the character, its ink as 0xRRGGBB (None: blank)
+
+
+def decode_cells(
+    width: int, height: int, rgb: bytes, glyphs: dict[bytes, str]
+) -> list[list[Cell]]:
+    """The screen's cells, row by row: each one's character and ink."""
     scale = 2 if width > SCALE2_MIN_WIDTH else 1
     cw, ch = FONT_W * scale, FONT_H * scale
     cols, rows = width // cw, height // ch
@@ -120,35 +127,65 @@ def decode(width: int, height: int, rgb: bytes, glyphs: dict[bytes, str]) -> lis
     for bitmap, c in glyphs.items():
         by_top.setdefault(bitmap[:top_rows], c)
 
-    def on(x: int, y: int) -> bool:
+    def colour(x: int, y: int) -> int:
         i = (y * width + x) * 3
-        r, g, b = rgb[i], rgb[i + 1], rgb[i + 2]
-        return (299 * r + 587 * g + 114 * b) // 1000 > LUMA_ON
+        return (rgb[i] << 16) | (rgb[i + 1] << 8) | rgb[i + 2]
 
-    lines = []
+    screen = []
     for row in range(rows):
-        chars = []
+        cells: list[Cell] = []
         for col in range(cols):
             x0, y0 = col * cw, row * ch
-            bitmap = bytes(
-                sum(
-                    0x80 >> gx
-                    for gx in range(FONT_W)
-                    if on(x0 + gx * scale, y0 + gy * scale)
-                )
+            px = [
+                [colour(x0 + gx * scale, y0 + gy * scale) for gx in range(FONT_W)]
                 for gy in range(FONT_H)
+            ]
+            counts = Counter(p for line in px for p in line)
+            bg = counts.most_common(1)[0][0]
+            bitmap = bytes(
+                sum(0x80 >> gx for gx in range(FONT_W) if line[gx] != bg)
+                for line in px
             )
             c = glyphs.get(bitmap)
             if c is None:
                 c = by_top.get(bitmap[:top_rows], "?")
-            chars.append(c)
-        lines.append("".join(chars).rstrip())
-    return lines
+            del counts[bg]
+            ink = counts.most_common(1)[0][0] if counts else None
+            cells.append((c, ink))
+        screen.append(cells)
+    return screen
+
+
+def text_of(cells: list[Cell]) -> str:
+    return "".join(c for c, _ in cells).rstrip()
+
+
+def decode(width: int, height: int, rgb: bytes, glyphs: dict[bytes, str]) -> list[str]:
+    """The screen's text, one string per row, trailing blanks dropped."""
+    return [text_of(row) for row in decode_cells(width, height, rgb, glyphs)]
+
+
+def inked(screen: list[list[Cell]], pattern: "re.Pattern[str]", ink: int) -> bool:
+    """Whether a line shows a match of `pattern` with every non-blank
+    character in it drawn in `ink`."""
+    for row in screen:
+        line = text_of(row)
+        for m in pattern.finditer(line):
+            span = row[m.start() : m.end()]
+            if span and all(c == " " or i == ink for c, i in span):
+                return True
+    return False
 
 
 def decode_file(path: Path, glyphs: dict[bytes, str] | None = None) -> list[str]:
+    return [text_of(row) for row in decode_file_cells(path, glyphs)]
+
+
+def decode_file_cells(
+    path: Path, glyphs: dict[bytes, str] | None = None
+) -> list[list[Cell]]:
     width, height, rgb = read_ppm(path.read_bytes())
-    return decode(width, height, rgb, glyphs or load_font())
+    return decode_cells(width, height, rgb, glyphs or load_font())
 
 
 class Qmp:
@@ -273,6 +310,7 @@ def watch(args: argparse.Namespace) -> int:
         return EXIT_SETUP
     deadline = time.monotonic() + args.timeout
     pending = list(args.expect)
+    pending_ink = [(re.compile(r), int(c, 16)) for r, c in args.expect_ink]
     idle_re = re.compile(args.idle_after) if args.idle_after else None
     idle_armed = False
     idle_seen = idle_re is None
@@ -297,7 +335,8 @@ def watch(args: argparse.Namespace) -> int:
             if "error" in reply or not shot.exists():
                 time.sleep(args.poll)
                 continue
-            lines = decode_file(shot, glyphs)
+            screen = decode_file_cells(shot, glyphs)
+            lines = [text_of(row) for row in screen]
             text = "\n".join(lines)
             n += 1
             screens.write(f"===== screen {n} =====\n{text}\n")
@@ -306,6 +345,7 @@ def watch(args: argparse.Namespace) -> int:
                 why = f"on screen, must not be: {bad}"
                 break
             pending = [e for e in pending if not re.search(e, text)]
+            pending_ink = [(r, c) for r, c in pending_ink if not inked(screen, r, c)]
             if steps and steps[0][0].search(text):
                 _, kind, what = steps.pop(0)
                 if kind == "keys":
@@ -318,7 +358,7 @@ def watch(args: argparse.Namespace) -> int:
                 idle_armed = True
             if idle_armed and not idle_seen:
                 idle_seen = any(cpu0_halted(qmp) for _ in range(20))
-            if not pending and idle_seen and not steps:
+            if not pending and not pending_ink and idle_seen and not steps:
                 rc = 0
                 why = "pass"
                 break
@@ -334,6 +374,8 @@ def watch(args: argparse.Namespace) -> int:
         print(f"FAIL: {why}")
         for e in pending:
             print(f"  never on screen: {e}")
+        for r, c in pending_ink:
+            print(f"  never on screen in {c:06X}: {r.pattern}")
         if idle_re is not None and not idle_seen:
             state = "after it appeared" if idle_armed else "(it never appeared)"
             print(f"  CPU 0 never idle (HLT=1) {state}: {args.idle_after}")
@@ -357,6 +399,7 @@ def main(argv: list[str]) -> int:
                         "a fast boot scrolls past in under the default")
     w.add_argument("--expect", action="append", default=[])
     w.add_argument("--absent", action="append", default=[])
+    w.add_argument("--expect-ink", nargs=2, action="append", default=[], metavar=("RE", "RRGGBB"))
     w.add_argument("--idle-after")
     w.add_argument("--send", nargs=2, action=Step, const="keys", dest="steps", default=[], metavar=("RE", "KEYS"))
     w.add_argument("--qmp-do", nargs=2, action=Step, const="qmp", dest="steps", default=[], metavar=("RE", "CMD"))
@@ -369,6 +412,9 @@ def main(argv: list[str]) -> int:
         args.qemu = args.qemu[1:]
     if not args.qemu:
         ap.error("watch needs -- QEMU ARGV")
+    for _, c in args.expect_ink:
+        if not re.fullmatch(r"[0-9A-Fa-f]{6}", c):
+            ap.error(f"--expect-ink colour is RRGGBB hex: {c!r}")
     for kind, _, x in args.steps:
         try:
             parse_keys(x) if kind == "keys" else parse_qmp_do(x)

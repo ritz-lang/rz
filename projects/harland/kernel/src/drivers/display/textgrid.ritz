@@ -1,64 +1,158 @@
-# Harland console text grid (AGAST #4868)
+# Harland console text grid
 #
 # The character side of the framebuffer console (fbcon.ritz): a cols x rows
-# grid of bytes with a cursor, newline, wrap and scroll, and the range of
-# rows that changed since the renderer last looked. fbcon.ritz turns the
-# grid into pixels; this module draws nothing and imports nothing, so
-# test/test_fbcon.ritz runs it on the host.
+# grid of cells, each a code point and two inks, with a cursor, newline,
+# wrap and scroll, and the range of rows that changed since the renderer
+# last looked. fbcon.ritz turns the grid into pixels; this module draws
+# nothing and imports only ritzlib's core, so test/test_fbcon.ritz runs it
+# on the host.
 #
-# Bytes, as the kernel log and the tty write them:
+# The bytes are UTF-8, as the kernel log and the tty write them, and each
+# code point takes one cell (a malformed sequence takes one U+FFFD cell):
 #   '\n'  starts the next line (column 0: the console is its own ONLCR)
 #   '\r'  column 0;  '\b' one column left;  '\t' the next multiple of 8
 #   ESC [ ... <final>  a CSI sequence: `J` clears the screen (any argument),
 #         `H` homes the cursor (`H` with row;col moves it), `K` erases to
-#         the end of the line; others (`m` colours, ...) are swallowed
-#   other bytes below 32, and 127: ignored
-#   anything else is drawn (fbcon draws a byte with no glyph as '?')
-# Wrap is deferred, as a VT100's: a byte in the last column leaves the
-# cursor past it, and only the next drawn byte starts a new line, so a line
-# exactly `cols` wide followed by '\n' takes one row, not two.
+#         the end of the line, `m` sets the pen's colours (SGR); others,
+#         and any with a private marker (`ESC [ ? 25 l`), are swallowed
+#   other C0 and C1 controls, and DEL: ignored
+# Wrap is deferred, as a VT100's: a character in the last column leaves the
+# cursor past it, and only the next drawn one starts a new line, so a line
+# exactly `cols` wide followed by '\n' takes one row, not two. An erase or a
+# scroll paints the pen's background (a VT220's background colour erase).
 
-pub const GRID_BLANK: u8 = 32
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { Utf8Decoder }
+
+# The character drawn for a malformed UTF-8 sequence.
+pub const CP_REPLACEMENT: u32 = 0xFFFD
+
+const CP_BLANK: u32 = 32
 
 # Glyph scale: x2 for modes wider than this (the X99 at 3840x2160, the
 # ThinkPad at 3840x2400), x1 otherwise (chungus at 1920x1080).
 pub const GRID_SCALE2_MIN_WIDTH: u32 = 2000
 
-const CH_BS: u8 = 8
-const CH_TAB: u8 = 9
-const CH_NL: u8 = 10
-const CH_CR: u8 = 13
-const CH_ESC: u8 = 27
-const CH_DEL: u8 = 127
-const CH_LBRACKET: u8 = 91
-const CH_SEMI: u8 = 59
-const CH_0: u8 = 48
-const CH_9: u8 = 57
-const CH_J: u8 = 74
-const CH_H: u8 = 72
-const CH_K: u8 = 75
+const CH_BS: u32 = 8
+const CH_TAB: u32 = 9
+const CH_NL: u32 = 10
+const CH_CR: u32 = 13
+const CH_ESC: u32 = 27
+const CH_DEL: u32 = 127
+const C1_FIRST: u32 = 0x80
+const C1_LAST: u32 = 0x9F
 
+const CSI_INTRO: u8 = '['
+const CSI_SEP: u8 = ';'
+const CSI_FINAL_FIRST: u8 = 0x40
+const CSI_FINAL_LAST: u8 = 0x7E
+# `<`, `=`, `>`, `?`: a private sequence, whatever its final byte.
+const CSI_PRIVATE_FIRST: u8 = 0x3C
+const CSI_PRIVATE_LAST: u8 = 0x3F
+const CSI_CLEAR: u8 = 'J'
+const CSI_MOVE: u8 = 'H'
+const CSI_ERASE_LINE: u8 = 'K'
+const CSI_SGR: u8 = 'm'
+
+# Parameters past this many are dropped; a parameter stops growing at
+# CSI_PARAM_MAX.
+const CSI_MAX_PARAMS: i64 = 16
+const CSI_PARAM_MAX: u32 = 9999
+
+# SGR parameters (ECMA-48 8.3.117).
+const SGR_RESET: u32 = 0
+const SGR_BOLD: u32 = 1
+const SGR_NORMAL: u32 = 22
+const SGR_FG_FIRST: u32 = 30
+const SGR_FG_LAST: u32 = 37
+const SGR_FG_EXTENDED: u32 = 38
+const SGR_FG_DEFAULT: u32 = 39
+const SGR_BG_FIRST: u32 = 40
+const SGR_BG_LAST: u32 = 47
+const SGR_BG_EXTENDED: u32 = 48
+const SGR_BG_DEFAULT: u32 = 49
+const SGR_FG_BRIGHT_FIRST: u32 = 90
+const SGR_FG_BRIGHT_LAST: u32 = 97
+const SGR_BG_BRIGHT_FIRST: u32 = 100
+const SGR_BG_BRIGHT_LAST: u32 = 107
+# After 38 or 48: `5;n` names one of 256 colours, `2;r;g;b` an RGB one.
+const SGR_EXT_INDEXED: u32 = 5
+const SGR_EXT_INDEXED_ARGS: i64 = 1
+const SGR_EXT_RGB: u32 = 2
+const SGR_EXT_RGB_ARGS: i64 = 3
+
+const ANSI_BRIGHT: u8 = 8
+const ANSI_COLOURS: u32 = 16
 const TAB_STOP: u32 = 8
 
-# Escape-parser states
-const ESC_NONE: u8 = 0
-const ESC_SEEN: u8 = 1        # ESC, waiting for '['
-const ESC_CSI: u8 = 2         # in ESC [ params
+# A cell's colour: one of the 16 ANSI colours (ritzlib.term_palette's
+# TERM_ANSI_16, by index), or the terminal's own foreground or background.
+pub enum Ink: u8
+    Black = 0
+    Red
+    Green
+    Yellow
+    Blue
+    Magenta
+    Cyan
+    White
+    BrightBlack
+    BrightRed
+    BrightGreen
+    BrightYellow
+    BrightBlue
+    BrightMagenta
+    BrightCyan
+    BrightWhite
+    Default
 
-# Up to two numeric CSI parameters (row;col) are kept.
-const CSI_MAX_PARAMS: i32 = 2
+impl Ink
+    # The ANSI colour `n` (0..15); the default for anything else.
+    pub fn ansi(n: u32) -> Ink
+        if n >= ANSI_COLOURS
+            return Ink.Default
+        Ink.from(n as u8).unwrap_or(Ink.Default)
 
-pub struct TextGrid
-    cells: *u8          # cols * rows bytes, row-major; the caller owns them
-    cols: u32
-    rows: u32
-    col: u32            # cursor; col == cols is the deferred-wrap position
-    row: u32
-    dirty_lo: u32       # rows [dirty_lo, dirty_hi) changed; empty if lo >= hi
-    dirty_hi: u32
-    esc: u8             # ESC_*
-    nparams: i32
-    params: [2]u32
+    # Bold's ink: the eight ANSI colours become their bright pair; a bright
+    # or default ink stays.
+    pub fn bold(self: Ink) -> Ink
+        let n: u8 = self as u8
+        if n < ANSI_BRIGHT
+            return Ink.ansi((n + ANSI_BRIGHT) as u32)
+        self
+
+# One cell: the code point it shows and its inks.
+pub struct GridCell
+    cp: u32
+    fg: Ink
+    bg: Ink
+
+impl GridCell
+    # A blank on `bg`.
+    pub fn blank(bg: Ink) -> GridCell
+        GridCell { cp: CP_BLANK, fg: Ink.Default, bg: bg }
+
+    # Whether `other` shows the same character in the same inks.
+    pub fn same(self: @GridCell, other: @GridCell) -> bool
+        self.cp == other.cp and self.fg == other.fg and self.bg == other.bg
+
+# Where the escape parser is.
+enum Escape
+    Text            # not in a sequence
+    Seen            # ESC, waiting for '['
+    Csi             # in ESC [ ...
+    CsiPrivate      # in ESC [ ? ...: swallowed to its final byte
+
+# The inks the next character is drawn in.
+struct Pen
+    fg: Ink
+    bg: Ink
+    bold: bool
+
+impl Pen
+    fn plain() -> Pen
+        Pen { fg: Ink.Default, bg: Ink.Default, bold: false }
 
 # A cell size and the grid that fits a mode, capped at `max_cells`.
 pub struct GridGeometry
@@ -67,6 +161,24 @@ pub struct GridGeometry
     cell_h: u32
     cols: u32
     rows: u32
+
+# Rows the renderer must redraw: [lo, hi), empty when lo == hi.
+pub struct DirtyRows
+    lo: u32
+    hi: u32
+
+pub struct TextGrid
+    cells: [GridCell]   # cols * rows of them, row-major; the caller's
+    cols: u32
+    rows: u32
+    col: u32            # cursor; col == cols is the deferred-wrap position
+    row: u32
+    dirty: DirtyRows
+    pen: Pen
+    utf8: Utf8Decoder
+    esc: Escape
+    nparams: i64
+    params: [16]u32
 
 # The glyph scale for a mode `width` pixels wide.
 pub fn grid_scale_for(width: u32) -> u32
@@ -93,176 +205,236 @@ pub fn grid_geometry(width: u32, height: u32, font_w: u32, font_h: u32, max_cell
         rows = max_cells / cols
     GridGeometry { scale: scale, cell_w: cw, cell_h: ch, cols: cols, rows: rows }
 
-fn mark_dirty(g: *TextGrid, lo: u32, hi: u32)
-    if (*g).dirty_lo >= (*g).dirty_hi
-        (*g).dirty_lo = lo
-        (*g).dirty_hi = hi
-        return
-    if lo < (*g).dirty_lo
-        (*g).dirty_lo = lo
-    if hi > (*g).dirty_hi
-        (*g).dirty_hi = hi
+impl TextGrid
+    # A cols x rows grid on `cells`, fewer rows if they don't fit: blank,
+    # cursor home, the pen plain, all dirty.
+    pub fn new(cells: [GridCell], cols: u32, rows: u32) -> TextGrid
+        var fit: u32 = rows
+        if cols == 0 or (cols as i64) * (rows as i64) > cells.len
+            fit = if cols == 0 then 0 else (cells.len / (cols as i64)) as u32
+        var g = TextGrid {
+            cells: cells, cols: cols, rows: fit, col: 0, row: 0,
+            dirty: DirtyRows { lo: 0, hi: 0 }, pen: Pen.plain(), utf8: Utf8Decoder.new(),
+            esc: Escape.Text, nparams: 0
+        }
+        g.clear()
+        g
 
-fn cell_index(g: *TextGrid, row: u32, col: u32) -> i64
-    (row as i64) * ((*g).cols as i64) + col as i64
+    # Back to the state `new` leaves: the pen plain, no sequence half read,
+    # every cell blank, the cursor home.
+    pub fn reset(self: @&TextGrid)
+        self.pen = Pen.plain()
+        self.utf8 = Utf8Decoder.new()
+        self.esc = Escape.Text
+        self.clear()
 
-fn blank_rows(g: *TextGrid, lo: u32, hi: u32)
-    var i: i64 = cell_index(g, lo, 0)
-    let end: i64 = cell_index(g, hi, 0)
-    while i < end
-        *((*g).cells + i) = GRID_BLANK
-        i = i + 1
-    mark_dirty(g, lo, hi)
+    # Blank the whole grid on the pen's background and home the cursor.
+    pub fn clear(self: @&TextGrid)
+        self.blank_rows(0, self.rows)
+        self.col = 0
+        self.row = 0
 
-# Blank the whole grid and home the cursor.
-pub fn grid_clear(g: *TextGrid)
-    blank_rows(g, 0, (*g).rows)
-    (*g).col = 0
-    (*g).row = 0
+    # The cell at (row, col); a default blank outside the grid.
+    pub fn at(self: @TextGrid, row: u32, col: u32) -> GridCell
+        if row >= self.rows or col >= self.cols
+            return GridCell.blank(Ink.Default)
+        self.cells[self.index(row, col)]
 
-# Start a grid on `cells` (cols * rows bytes): blank, cursor home, all dirty.
-pub fn grid_init(g: *TextGrid, cells: *u8, cols: u32, rows: u32)
-    (*g).cells = cells
-    (*g).cols = cols
-    (*g).rows = rows
-    (*g).dirty_lo = 0
-    (*g).dirty_hi = 0
-    (*g).esc = ESC_NONE
-    (*g).nparams = 0
-    grid_clear(g)
+    # The rows changed since the last call, then forget them.
+    pub fn take_dirty(self: @&TextGrid) -> DirtyRows
+        let d: DirtyRows = self.dirty
+        self.dirty = DirtyRows { lo: 0, hi: 0 }
+        d
 
-# The byte at (row, col); a blank outside the grid.
-pub fn grid_at(g: *TextGrid, row: u32, col: u32) -> u8
-    if row >= (*g).rows or col >= (*g).cols
-        return GRID_BLANK
-    *((*g).cells + cell_index(g, row, col))
+    # Rows below the cursor's: how many lines can be written without scrolling.
+    pub fn rows_left(self: @TextGrid) -> u32
+        if self.rows == 0
+            return 0
+        self.rows - 1 - self.row
 
-# Rows the renderer must redraw, then forget them.
-pub struct DirtyRows
-    lo: u32
-    hi: u32
+    # Write `s` at the cursor.
+    pub fn write(self: @&TextGrid, s: StrView)
+        for b in s
+            self.put(b)
 
-pub fn grid_take_dirty(g: *TextGrid) -> DirtyRows
-    var d: DirtyRows = DirtyRows { lo: (*g).dirty_lo, hi: (*g).dirty_hi }
-    if d.lo >= d.hi
-        d = DirtyRows { lo: 0, hi: 0 }
-    (*g).dirty_lo = 0
-    (*g).dirty_hi = 0
-    d
+    # Write one byte at the cursor: part of a character, a control or an
+    # escape sequence.
+    pub fn put(self: @&TextGrid, b: u8)
+        if self.cols == 0 or self.rows == 0
+            return
+        match self.esc
+            Text => self.decode(b)
+            Seen =>
+                if b == CSI_INTRO
+                    self.esc = Escape.Csi
+                    self.nparams = 0
+                else
+                    self.esc = Escape.Text
+            Csi => self.csi_byte(b)
+            CsiPrivate =>
+                if b >= CSI_FINAL_FIRST and b <= CSI_FINAL_LAST
+                    self.esc = Escape.Text
 
-# Move every row up one; the bottom row is blank.
-fn scroll_up(g: *TextGrid)
-    let cols: i64 = (*g).cols as i64
-    let n: i64 = cols * (((*g).rows - 1) as i64)
-    var i: i64 = 0
-    while i < n
-        *((*g).cells + i) = *((*g).cells + i + cols)
-        i = i + 1
-    blank_rows(g, (*g).rows - 1, (*g).rows)
-    mark_dirty(g, 0, (*g).rows)
+    fn decode(self: @&TextGrid, b: u8)
+        match self.utf8.push(b)
+            Pending => pass
+            Char(cp) => self.code_point(cp)
+            Invalid => self.draw(CP_REPLACEMENT)
+            Cut =>
+                self.draw(CP_REPLACEMENT)
+                self.put(b)
 
-fn newline(g: *TextGrid)
-    (*g).col = 0
-    if (*g).row + 1 >= (*g).rows
-        scroll_up(g)
-        (*g).row = (*g).rows - 1
-    else
-        (*g).row = (*g).row + 1
+    fn code_point(self: @&TextGrid, cp: u32)
+        if cp == CH_NL
+            self.newline()
+        else if cp == CH_CR
+            self.col = 0
+        else if cp == CH_BS
+            if self.col >= self.cols
+                self.col = self.cols - 1
+            else if self.col > 0
+                self.col -= 1
+        else if cp == CH_TAB
+            let stop: u32 = (self.col / TAB_STOP + 1) * TAB_STOP
+            let end: u32 = if stop > self.cols then self.cols else stop
+            while self.col < end
+                self.draw(CP_BLANK)
+        else if cp == CH_ESC
+            self.esc = Escape.Seen
+        else if cp >= CP_BLANK and cp != CH_DEL and (cp < C1_FIRST or cp > C1_LAST)
+            self.draw(cp)
 
-fn draw(g: *TextGrid, c: u8)
-    if (*g).col >= (*g).cols
-        newline(g)
-    *((*g).cells + cell_index(g, (*g).row, (*g).col)) = c
-    mark_dirty(g, (*g).row, (*g).row + 1)
-    (*g).col = (*g).col + 1
+    fn index(self: @TextGrid, row: u32, col: u32) -> i64
+        (row as i64) * (self.cols as i64) + col as i64
 
-fn erase_to_eol(g: *TextGrid)
-    var c: u32 = (*g).col
-    while c < (*g).cols
-        *((*g).cells + cell_index(g, (*g).row, c)) = GRID_BLANK
-        c = c + 1
-    mark_dirty(g, (*g).row, (*g).row + 1)
+    fn mark_dirty(self: @&TextGrid, lo: u32, hi: u32)
+        if self.dirty.lo >= self.dirty.hi
+            self.dirty = DirtyRows { lo: lo, hi: hi }
+            return
+        if lo < self.dirty.lo
+            self.dirty.lo = lo
+        if hi > self.dirty.hi
+            self.dirty.hi = hi
 
-# CSI parameter i, or `dflt` if it was not given (or was 0).
-fn csi_param(g: *TextGrid, i: i32, dflt: u32) -> u32
-    if i >= (*g).nparams or (*g).params[i] == 0
-        return dflt
-    (*g).params[i]
+    # Blank cells [from, to) on the pen's background.
+    fn blank_cells(self: @&TextGrid, from: i64, to: i64)
+        let blank: GridCell = GridCell.blank(self.pen.bg)
+        for i in from..to
+            self.cells[i] = blank
 
-fn csi_final(g: *TextGrid, c: u8)
-    if c == CH_J
-        grid_clear(g)
-    else if c == CH_H
-        var r: u32 = csi_param(g, 0, 1) - 1
-        var k: u32 = csi_param(g, 1, 1) - 1
-        if r >= (*g).rows
-            r = (*g).rows - 1
-        if k >= (*g).cols
-            k = (*g).cols - 1
-        (*g).row = r
-        (*g).col = k
-    else if c == CH_K
-        erase_to_eol(g)
+    fn blank_rows(self: @&TextGrid, lo: u32, hi: u32)
+        self.blank_cells(self.index(lo, 0), self.index(hi, 0))
+        self.mark_dirty(lo, hi)
 
-# Inside ESC [ ...: digits and ';' build the parameters, a byte in
-# 0x40..0x7E ends the sequence, anything else is skipped.
-fn csi_byte(g: *TextGrid, c: u8)
-    if c >= CH_0 and c <= CH_9
-        if (*g).nparams == 0
-            (*g).nparams = 1
-            (*g).params[0] = 0
-        let i: i32 = (*g).nparams - 1
-        if i < CSI_MAX_PARAMS and (*g).params[i] < 10000
-            (*g).params[i] = (*g).params[i] * 10 + (c - CH_0) as u32
-        return
-    if c == CH_SEMI
-        if (*g).nparams == 0
-            (*g).nparams = 1
-            (*g).params[0] = 0
-        if (*g).nparams < CSI_MAX_PARAMS
-            (*g).params[(*g).nparams] = 0
-        (*g).nparams = (*g).nparams + 1
-        return
-    if c >= 64 and c <= 126
-        (*g).esc = ESC_NONE
-        csi_final(g, c)
+    # Move every row up one; the bottom row is blank.
+    fn scroll_up(self: @&TextGrid)
+        let cols: i64 = self.cols as i64
+        let moved: i64 = self.index(self.rows - 1, 0)
+        for i in 0..moved
+            self.cells[i] = self.cells[i + cols]
+        self.blank_rows(self.rows - 1, self.rows)
+        self.mark_dirty(0, self.rows)
 
-# Write one byte at the cursor.
-pub fn grid_put(g: *TextGrid, c: u8)
-    if (*g).cols == 0 or (*g).rows == 0
-        return
-    if (*g).esc == ESC_SEEN
-        if c == CH_LBRACKET
-            (*g).esc = ESC_CSI
-            (*g).nparams = 0
+    fn newline(self: @&TextGrid)
+        self.col = 0
+        if self.row + 1 >= self.rows
+            self.scroll_up()
+            self.row = self.rows - 1
         else
-            (*g).esc = ESC_NONE
-        return
-    if (*g).esc == ESC_CSI
-        csi_byte(g, c)
-        return
-    if c == CH_NL
-        newline(g)
-    else if c == CH_CR
-        (*g).col = 0
-    else if c == CH_BS
-        if (*g).col >= (*g).cols
-            (*g).col = (*g).cols - 1
-        else if (*g).col > 0
-            (*g).col = (*g).col - 1
-    else if c == CH_TAB
-        var stop: u32 = ((*g).col / TAB_STOP + 1) * TAB_STOP
-        if stop > (*g).cols
-            stop = (*g).cols
-        while (*g).col < stop
-            draw(g, GRID_BLANK)
-    else if c == CH_ESC
-        (*g).esc = ESC_SEEN
-    else if c >= 32 and c != CH_DEL
-        draw(g, c)
+            self.row += 1
 
-# Rows below the cursor's: how many lines can be written without scrolling.
-pub fn grid_rows_left(g: *TextGrid) -> u32
-    if (*g).rows == 0
-        return 0
-    (*g).rows - 1 - (*g).row
+    fn draw(self: @&TextGrid, cp: u32)
+        if self.col >= self.cols
+            self.newline()
+        let fg: Ink = if self.pen.bold then self.pen.fg.bold() else self.pen.fg
+        let at: i64 = self.index(self.row, self.col)
+        self.cells[at] = GridCell { cp: cp, fg: fg, bg: self.pen.bg }
+        self.mark_dirty(self.row, self.row + 1)
+        self.col += 1
+
+    fn erase_to_eol(self: @&TextGrid)
+        self.blank_cells(self.index(self.row, self.col), self.index(self.row, self.cols))
+        self.mark_dirty(self.row, self.row + 1)
+
+    # Inside ESC [ ...: digits and ';' build the parameters, a private
+    # marker swallows the sequence, a byte in 0x40..0x7E ends it, anything
+    # else is skipped.
+    fn csi_byte(self: @&TextGrid, b: u8)
+        if b >= '0' and b <= '9'
+            if self.nparams == 0
+                self.start_param()
+            let i: i64 = self.nparams - 1
+            if i < CSI_MAX_PARAMS and self.params[i] <= CSI_PARAM_MAX
+                self.params[i] = self.params[i] * 10 + (b - '0') as u32
+        else if b == CSI_SEP
+            if self.nparams == 0
+                self.start_param()
+            self.start_param()
+        else if b >= CSI_PRIVATE_FIRST and b <= CSI_PRIVATE_LAST
+            self.esc = Escape.CsiPrivate
+        else if b >= CSI_FINAL_FIRST and b <= CSI_FINAL_LAST
+            self.esc = Escape.Text
+            self.csi_final(b)
+
+    fn start_param(self: @&TextGrid)
+        if self.nparams < CSI_MAX_PARAMS
+            self.params[self.nparams] = 0
+        self.nparams += 1
+
+    # The parameters given, at most CSI_MAX_PARAMS.
+    fn param_count(self: @TextGrid) -> i64
+        if self.nparams > CSI_MAX_PARAMS then CSI_MAX_PARAMS else self.nparams
+
+    # CSI parameter i, or `dflt` if it was not given (or was 0).
+    fn param_or(self: @TextGrid, i: i64, dflt: u32) -> u32
+        if i >= self.param_count() or self.params[i] == 0
+            return dflt
+        self.params[i]
+
+    fn csi_final(self: @&TextGrid, b: u8)
+        if b == CSI_CLEAR
+            self.clear()
+        else if b == CSI_MOVE
+            let r: u32 = self.param_or(0, 1) - 1
+            let k: u32 = self.param_or(1, 1) - 1
+            self.row = if r >= self.rows then self.rows - 1 else r
+            self.col = if k >= self.cols then self.cols - 1 else k
+        else if b == CSI_ERASE_LINE
+            self.erase_to_eol()
+        else if b == CSI_SGR
+            self.sgr()
+
+    # Apply each SGR parameter in turn; none at all is a reset.
+    fn sgr(self: @&TextGrid)
+        let n: i64 = self.param_count()
+        if n == 0
+            self.pen = Pen.plain()
+            return
+        var i: i64 = 0
+        while i < n
+            let p: u32 = self.params[i]
+            i += 1
+            if p == SGR_RESET
+                self.pen = Pen.plain()
+            else if p == SGR_BOLD
+                self.pen.bold = true
+            else if p == SGR_NORMAL
+                self.pen.bold = false
+            else if p >= SGR_FG_FIRST and p <= SGR_FG_LAST
+                self.pen.fg = Ink.ansi(p - SGR_FG_FIRST)
+            else if p == SGR_FG_DEFAULT
+                self.pen.fg = Ink.Default
+            else if p >= SGR_BG_FIRST and p <= SGR_BG_LAST
+                self.pen.bg = Ink.ansi(p - SGR_BG_FIRST)
+            else if p == SGR_BG_DEFAULT
+                self.pen.bg = Ink.Default
+            else if p >= SGR_FG_BRIGHT_FIRST and p <= SGR_FG_BRIGHT_LAST
+                self.pen.fg = Ink.ansi(p - SGR_FG_BRIGHT_FIRST + ANSI_BRIGHT as u32)
+            else if p >= SGR_BG_BRIGHT_FIRST and p <= SGR_BG_BRIGHT_LAST
+                self.pen.bg = Ink.ansi(p - SGR_BG_BRIGHT_FIRST + ANSI_BRIGHT as u32)
+            else if p == SGR_FG_EXTENDED or p == SGR_BG_EXTENDED
+                # Not drawn: skip the colour's own arguments.
+                if i < n and self.params[i] == SGR_EXT_INDEXED
+                    i += 1 + SGR_EXT_INDEXED_ARGS
+                else if i < n and self.params[i] == SGR_EXT_RGB
+                    i += 1 + SGR_EXT_RGB_ARGS

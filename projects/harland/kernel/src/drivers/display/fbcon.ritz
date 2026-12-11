@@ -1,4 +1,4 @@
-# Harland framebuffer text console (AGAST #4868)
+# Harland framebuffer text console
 #
 # The screen side of the kernel console, for machines with no serial port
 # (the Acer). klog.ritz writes every kernel message here as well as to COM1
@@ -7,11 +7,12 @@
 # redraws it as the panic screen.
 #
 # The text is a TextGrid (textgrid.ritz) over a static cell array; the
-# glyphs are font8x16.ritz's, doubled on modes wider than 2000 px. Drawing
-# never reads the framebuffer: g_fbcon_shown holds the byte each cell shows, so a
-# flush redraws only the cells whose byte changed, and a scroll costs a
-# redraw of the cells that differ from the row below them (blank against
-# blank costs nothing). fb_init maps the framebuffer write-combining
+# glyphs are font8x16.ritz's, doubled on modes wider than 2000 px, and the
+# inks are ritzlib.term_palette's, the colours Prism's terminals draw in.
+# Drawing never reads the framebuffer: g_fbcon_shown holds the cell each
+# screen cell shows, so a flush redraws only the cells that changed, and a
+# scroll costs a redraw of the cells that differ from the row below them
+# (blank against blank costs nothing). fb_init maps the framebuffer write-combining
 # (vmm_map_mmio_wc), so those writes go out in bursts.
 #
 # The panic path (fbcon_panic_begin) needs no heap and no interrupts:
@@ -29,18 +30,19 @@
 
 import io { interrupts_enabled, disable_interrupts, enable_interrupts, cpu_pause }
 import ritzlib.strview { StrView }
+import ritzlib.term_palette { TERM_ANSI_16, TERM_FOREGROUND, TERM_BACKGROUND }
 import boot_abi.handoff { FB_FORMAT_RGBX, FB_FORMAT_BGRX }
-import drivers.display.font8x16 { FONT_W, FONT_H, font_row }
-import drivers.display.textgrid { TextGrid, GridGeometry, DirtyRows, GRID_BLANK, grid_geometry, grid_init, grid_clear, grid_put, grid_at, grid_take_dirty, grid_rows_left }
+import drivers.display.font8x16 { FONT_W, FONT_H, glyph_row }
+import drivers.display.textgrid { TextGrid, GridCell, GridGeometry, DirtyRows, Ink, grid_geometry }
 
 # Cells the static grid holds: a 1920x1200 mode at x1 is 240x75 = 18000,
 # a 3840x2400 one at x2 the same; 32768 leaves room for 2000-px-wide modes
 # at x1. A bigger mode loses its bottom rows (grid_geometry).
 pub const FBCON_MAX_CELLS: u32 = 32768
 
-# g_fbcon_shown's "unknown": no cell holds it (the grid stores bytes >= 32), so
-# the next flush redraws a cell marked with it.
-const SHOWN_UNKNOWN: u8 = 0
+# g_fbcon_shown's "unknown": no cell holds code point 0 (the grid draws
+# nothing below 32), so the next flush redraws a cell marked with it.
+const SHOWN_UNKNOWN: GridCell = GridCell { cp: 0, fg: Ink.Default, bg: Ink.Default }
 
 # The owner stack's "nobody": no process has pid 0.
 const NO_OWNER: u64 = 0
@@ -52,21 +54,11 @@ const MAX_OWNERS: i32 = 16
 # Cursor: an underline over the glyph's bottom rows.
 const CURSOR_ROWS: u32 = 2
 
-# Colours: light grey on the boot frame's dark blue; the panic screen is
-# white on red. Both pass the screen decoder's brightness threshold
-# (tools/fbcon_screen.py: on is luma above 128).
-const BG_R: u8 = 0x10
-const BG_G: u8 = 0x20
-const BG_B: u8 = 0x40
-const FG_R: u8 = 0xC8
-const FG_G: u8 = 0xC8
-const FG_B: u8 = 0xC8
-const PANIC_BG_R: u8 = 0xA0
-const PANIC_BG_G: u8 = 0x00
-const PANIC_BG_B: u8 = 0x00
-const PANIC_FG_R: u8 = 0xFF
-const PANIC_FG_G: u8 = 0xFF
-const PANIC_FG_B: u8 = 0xFF
+# The panic screen's default inks: white on red, 0xRRGGBB as the palette.
+const PANIC_FOREGROUND: u32 = 0x00FFFFFF
+const PANIC_BACKGROUND: u32 = 0x00A00000
+
+const ANSI_COLOURS: i64 = 16
 
 # The framebuffer (kernel virtual address; 0: no console)
 var g_fbcon_base: u64 = 0
@@ -77,9 +69,12 @@ var g_fbcon_format: u8 = 0
 
 var g_fbcon_geom: GridGeometry
 var g_fbcon_grid: TextGrid
-var g_fbcon_cells: [32768]u8
-var g_fbcon_shown: [32768]u8
+var g_fbcon_cells: [32768]GridCell
+var g_fbcon_shown: [32768]GridCell
 
+# The palette in the framebuffer's pixel format: the 16 ANSI colours, then
+# the default inks.
+var g_fbcon_ansi: [16]u32
 var g_fbcon_fg: u32 = 0
 var g_fbcon_bg: u32 = 0
 
@@ -105,10 +100,23 @@ var g_fbcon_irqsave: bool = true
 pub fn fbcon_irqsave(on: bool)
     g_fbcon_irqsave = on
 
-fn pack(format: u8, r: u8, g: u8, b: u8) -> u32
+# A 0xRRGGBB colour as a pixel in `format`: BGRX is the same word, RGBX
+# swaps red and blue.
+fn pack(format: u8, rgb: u32) -> u32
     if format == FB_FORMAT_RGBX
-        return (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
-    (b as u32) | ((g as u32) << 8) | ((r as u32) << 16)
+        return ((rgb >> 16) & 0xFF) | (rgb & 0xFF00) | ((rgb & 0xFF) << 16)
+    rgb
+
+# Load the palette for `format`, with `fg` and `bg` as the default inks.
+fn load_palette(format: u8, fg: u32, bg: u32)
+    for i in 0..ANSI_COLOURS
+        g_fbcon_ansi[i] = pack(format, TERM_ANSI_16[i])
+    g_fbcon_fg = pack(format, fg)
+    g_fbcon_bg = pack(format, bg)
+
+# The pixel an ink draws, `dflt` for Ink.Default.
+fn ink_pixel(ink: Ink, dflt: u32) -> u32
+    if ink == Ink.Default then dflt else g_fbcon_ansi[(ink as u8) as i64]
 
 # Whether the console is drawing (fbcon_init found a usable mode).
 pub fn fbcon_active() -> bool
@@ -122,12 +130,12 @@ pub fn fbcon_geometry() -> GridGeometry
 pub fn fbcon_rows_left() -> u32
     if g_fbcon_base == 0
         return 0
-    grid_rows_left(@g_fbcon_grid)
+    g_fbcon_grid.rows_left()
 
-# The byte the grid holds at (row, col): what the screen shows there after
+# The cell the grid holds at (row, col): what the screen shows there after
 # the next flush.
-pub fn fbcon_cell(row: u32, col: u32) -> u8
-    grid_at(@g_fbcon_grid, row, col)
+pub fn fbcon_cell(row: u32, col: u32) -> GridCell
+    g_fbcon_grid.at(row, col)
 
 fn fill_screen(color: u32)
     var y: u64 = 0
@@ -139,14 +147,16 @@ fn fill_screen(color: u32)
             x = x + 1
         y = y + 1
 
-# Draw byte c in cell (row, col); `underline` draws the cursor over it.
-fn draw_cell(row: u32, col: u32, c: u8, underline: bool)
+# Draw `cell` at (row, col); `underline` draws the cursor over it.
+fn draw_cell(row: u32, col: u32, cell: GridCell, underline: bool)
+    let fg: u32 = ink_pixel(cell.fg, g_fbcon_fg)
+    let bg: u32 = ink_pixel(cell.bg, g_fbcon_bg)
     let s: u32 = g_fbcon_geom.scale
     let x0: u64 = (col * g_fbcon_geom.cell_w) as u64
     let y0: u64 = (row * g_fbcon_geom.cell_h) as u64
     var gy: u32 = 0
     while gy < FONT_H
-        var bits: u8 = font_row(c, gy)
+        var bits: u8 = glyph_row(cell.cp, gy)
         if underline and gy >= FONT_H - CURSOR_ROWS
             bits = 0xFF
         var sy: u32 = 0
@@ -156,9 +166,7 @@ fn draw_cell(row: u32, col: u32, c: u8, underline: bool)
             var gx: u32 = 0
             var x: u64 = x0
             while gx < FONT_W
-                var color: u32 = g_fbcon_bg
-                if (bits & (0x80 >> gx as u8)) != 0
-                    color = g_fbcon_fg
+                let color: u32 = if (bits & (0x80 >> gx as u8)) != 0 then fg else bg
                 var sx: u32 = 0
                 while sx < s
                     *(line + x) = color
@@ -171,16 +179,14 @@ fn draw_cell(row: u32, col: u32, c: u8, underline: bool)
 fn cell_index(row: u32, col: u32) -> i64
     (row as i64) * (g_fbcon_geom.cols as i64) + col as i64
 
-# Redraw the cells of `row` whose byte changed since they were drawn.
+# Redraw the cells of `row` that changed since they were drawn.
 fn flush_row(row: u32)
-    var col: u32 = 0
-    while col < g_fbcon_geom.cols
+    for col in 0..g_fbcon_geom.cols
         let i: i64 = cell_index(row, col)
-        let c: u8 = g_fbcon_cells[i]
-        if g_fbcon_shown[i] != c
-            draw_cell(row, col, c, false)
-            g_fbcon_shown[i] = c
-        col = col + 1
+        let cell: GridCell = g_fbcon_cells[i]
+        if not cell.same(@g_fbcon_shown[i])
+            draw_cell(row, col, cell, false)
+            g_fbcon_shown[i] = cell
 
 # Bring the screen up to the grid: changed rows, then the cursor.
 fn flush()
@@ -189,7 +195,7 @@ fn flush()
         g_fbcon_shown[cell_index(g_fbcon_cursor_row, g_fbcon_cursor_col)] = SHOWN_UNKNOWN
         flush_row(g_fbcon_cursor_row)
         g_fbcon_cursor_shown = false
-    let d: DirtyRows = grid_take_dirty(@g_fbcon_grid)
+    let d: DirtyRows = g_fbcon_grid.take_dirty()
     var r: u32 = d.lo
     while r < d.hi
         flush_row(r)
@@ -201,18 +207,19 @@ fn flush()
         col = g_fbcon_geom.cols - 1
     g_fbcon_cursor_row = g_fbcon_grid.row
     g_fbcon_cursor_col = col
-    draw_cell(g_fbcon_cursor_row, g_fbcon_cursor_col, grid_at(@g_fbcon_grid, g_fbcon_cursor_row, g_fbcon_cursor_col), true)
+    let under: GridCell = g_fbcon_grid.at(g_fbcon_cursor_row, g_fbcon_cursor_col)
+    draw_cell(g_fbcon_cursor_row, g_fbcon_cursor_col, under, true)
     g_fbcon_cursor_shown = true
 
-# Clear the screen to g_fbcon_bg and mark every cell blank on it.
+# Reset the grid, clear the screen to the default background and mark every
+# cell blank on it.
 fn reset_screen()
     fill_screen(g_fbcon_bg)
-    var i: i64 = 0
-    while i < FBCON_MAX_CELLS as i64
-        g_fbcon_shown[i] = GRID_BLANK
-        i = i + 1
+    let blank: GridCell = GridCell.blank(Ink.Default)
+    for i in 0..FBCON_MAX_CELLS as i64
+        g_fbcon_shown[i] = blank
     g_fbcon_cursor_shown = false
-    grid_clear(@g_fbcon_grid)
+    g_fbcon_grid.reset()
 
 # Start the console on a width x height framebuffer at kernel virtual
 # address `base`, `pitch` bytes a line, 32 bits a pixel in FB_FORMAT_*
@@ -232,11 +239,10 @@ pub fn fbcon_init(base: u64, width: u32, height: u32, pitch: u32, bpp: u8, forma
     g_fbcon_height = height
     g_fbcon_pitch = pitch
     g_fbcon_format = format
-    g_fbcon_fg = pack(format, FG_R, FG_G, FG_B)
-    g_fbcon_bg = pack(format, BG_R, BG_G, BG_B)
+    load_palette(format, TERM_FOREGROUND, TERM_BACKGROUND)
     g_fbcon_panic = false
     g_fbcon_owner_len = 0
-    grid_init(@g_fbcon_grid, @g_fbcon_cells[0], geom.cols, geom.rows)
+    g_fbcon_grid = TextGrid.new(@g_fbcon_cells, geom.cols, geom.rows)
     g_fbcon_base = base
     reset_screen()
     flush()
@@ -335,18 +341,14 @@ fn repaint()
 
 # Put s in the grid without drawing it.
 fn record(s: StrView)
-    for b in s
-        grid_put(@g_fbcon_grid, b)
+    g_fbcon_grid.write(s)
 
 # Write s at the cursor and bring the screen up to date. Unlocked: callers
 # are fbcon_write and the panic path, or a hosted test.
 pub fn fbcon_draw(s: StrView)
     if g_fbcon_base == 0
         return
-    var i: i64 = 0
-    while i < s.len
-        grid_put(@g_fbcon_grid, *(s.ptr + i))
-        i = i + 1
+    g_fbcon_grid.write(s)
     flush()
 
 fn lock_irqsave() -> bool
@@ -380,7 +382,8 @@ pub fn fbcon_write(s: StrView)
         record(s)
     unlock_irqrestore(was_on)
 
-# Turn the console into the panic screen: white on red, a banner on the
+# Turn the console into the panic screen: white on red (an SGR colour still
+# draws in the palette's), the pen reset, a banner on the
 # top line, the cursor below it; what the crash path logs next lands under
 # it. No heap, interrupts as the caller left them (off, in an exception).
 # A second call (a fault while drawing the first) stops the console
@@ -395,7 +398,6 @@ pub fn fbcon_panic_begin()
     # The CPU that faulted may hold the lock mid-draw; it never resumes.
     # Taken for good: only the crash path draws from here on.
     atomic_store(@g_fbcon_lock as *u32, 1)
-    g_fbcon_fg = pack(g_fbcon_format, PANIC_FG_R, PANIC_FG_G, PANIC_FG_B)
-    g_fbcon_bg = pack(g_fbcon_format, PANIC_BG_R, PANIC_BG_G, PANIC_BG_B)
+    load_palette(g_fbcon_format, PANIC_FOREGROUND, PANIC_BACKGROUND)
     reset_screen()
     fbcon_draw("*** KERNEL PANIC ***  Harland has stopped.\n\n")

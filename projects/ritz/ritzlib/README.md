@@ -177,6 +177,7 @@ pub fn main() -> i32
 | `suggest.ritz` | `ritzlib.suggest` | Edit distance and closest-match suggestions. |
 | `sys.ritz` | `ritzlib.sys` | System call wrappers |
 | `term.ritz` | `ritzlib.term` | Terminal attributes and size -> Result |
+| `term_palette.ritz` | `ritzlib.term_palette` | the terminal colours, VS Code's Dark+, for every Ritz terminal. |
 | `termsession.ritz` | `ritzlib.termsession` | Raw mode (Linux and Harland), keys with the Escape timeout, escape output |
 | `testlib.ritz` | `ritzlib.testlib` | Helpers for `[[test]]` integration tests |
 | `time.ritz` | `ritzlib.time` | Duration, sleep(Duration) and the wall clock |
