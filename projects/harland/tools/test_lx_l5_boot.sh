@@ -84,8 +84,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Packages land in $WORK/alpine/root when ALPINE_ROOT is unset. A tree that
-# still contains symlinks is copied, with each link replaced by the file.
+# Packages land in $WORK/alpine/root when ALPINE_ROOT is unset. Its symlinks
+# go into the image as symlinks.
 if [ -n "${ALPINE_ROOT:-}" ] && [ -f "${ALPINE_ROOT}/bin/busybox" ] && [ -f "${ALPINE_ROOT}/usr/bin/python3.14" ]; then
     TREE="$ALPINE_ROOT"
 else
@@ -172,61 +172,11 @@ PY
     TREE="$WORK/alpine/root"
 fi
 
-PACKED="$(python3 - "$TREE" "$WORK/flat" <<'PY'
+PACKED="$(python3 - "$TREE" <<'PY'
 import os
-import shutil
 import sys
 
-src = sys.argv[1]
-dest = sys.argv[2]
-
-def under(root, path):
-    root = os.path.abspath(root)
-    path = os.path.abspath(path)
-    return path == root or path.startswith(root + os.sep)
-
-def has_link(root):
-    for dirpath, dirnames, filenames in os.walk(root):
-        for name in dirnames + filenames:
-            if os.path.islink(os.path.join(dirpath, name)):
-                return True
-    return False
-
-def replace_links(root):
-    for _pass in range(8):
-        links = []
-        for dirpath, dirnames, filenames in os.walk(root):
-            for name in dirnames + filenames:
-                path = os.path.join(dirpath, name)
-                if os.path.islink(path):
-                    links.append(path)
-        if not links:
-            return
-        for link in links:
-            raw = os.readlink(link)
-            if os.path.isabs(raw):
-                target = os.path.normpath(os.path.join(root, raw.lstrip("/")))
-            else:
-                target = os.path.normpath(os.path.join(os.path.dirname(link), raw))
-            if not under(root, target):
-                raise SystemExit("link escapes the tree: " + link)
-            if not os.path.isfile(target) or os.path.islink(target):
-                continue
-            os.remove(link)
-            with open(target, "rb") as inp, open(link, "wb") as out:
-                out.write(inp.read())
-            os.chmod(link, os.stat(target).st_mode & 0o777)
-    if has_link(root):
-        raise SystemExit("symlinks remain")
-
-if has_link(src):
-    if os.path.exists(dest):
-        shutil.rmtree(dest)
-    shutil.copytree(src, dest, symlinks=True)
-    replace_links(dest)
-    packed = dest
-else:
-    packed = src
+packed = sys.argv[1]
 busy = os.path.join(packed, "bin", "busybox")
 interp = os.path.join(packed, "lib", "ld-musl-x86_64.so.1")
 program = os.path.join(packed, "usr", "bin", "python3.14")

@@ -31,7 +31,7 @@ import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno }
 import fs.open_plan { WriteMode }
-import goliath.namespace { Namespace, NsStat, namespace_exists, namespace_stat, namespace_read, namespace_write_at, namespace_write_mode, namespace_mkdir, namespace_mkdir_mode, namespace_delete, namespace_fork, namespace_adopt, namespace_drop, namespace_link }
+import goliath.namespace { Namespace, NsStat, namespace_exists, namespace_stat, namespace_read, namespace_write_at, namespace_write_mode, namespace_mkdir, namespace_mkdir_mode, namespace_delete, namespace_fork, namespace_adopt, namespace_drop, namespace_link, namespace_copy_entry, namespace_symlink }
 import goliath.block_store { BlockDevice, SaveReport, block_store_save }
 import goliath.error { ErrorCode }
 
@@ -48,6 +48,7 @@ pub fn persist_checked(code: ErrorCode) -> Result<(), Errno>
         DirectoryNotEmpty => Err(Errno.NotEmpty)
         PermissionDenied => Err(Errno.Perm)
         PathTooLong => Err(Errno.NameTooLong)
+        NotALink => Err(Errno.Inval)
         _ => Err(Errno.Io)
 
 # A goliath ErrorCode as the Errno a syscall returns (`as i32`; 0 for Ok)
@@ -287,8 +288,9 @@ pub fn remove_entry(ns: *Namespace, path: StrView, kind: RemoveKind) -> Result<(
         return Err(Errno.NotDir)
     persist_checked(namespace_delete(ns, path))
 
-# Move the file at `from` to `to` in `ns`, either tree (AGAST #4959),
-# replacing a file at `to`: its bytes, mode and modified time move with it
+# Move the file or symbolic link at `from` to `to` in `ns`, either tree,
+# replacing a file at `to`: its bytes, mode and modified time move with it,
+# and a link stays a link
 # (the blob gains `to`'s reference before `from` drops its own, so nothing
 # is copied). IsDir if either path is a directory, NoEnt if `from` or `to`'s
 # directory is missing. `from` == `to` is Ok and changes nothing.
@@ -305,8 +307,9 @@ pub fn rename_entry(ns: *Namespace, from: StrView, to: StrView) -> Result<(), Er
         Err(_) => pass
     if from.eq(to)
         return Ok(())
-    let data: Span<u8> = namespace_read(ns, from)
-    persist_checked(namespace_write_mode(ns, to, @data, st.mode, st.modified))?
+    match namespace_copy_entry(ns, from, to)
+        Ok(_) => pass
+        Err(code) => return persist_checked(code)
     persist_checked(namespace_delete(ns, from))
 
 # rename_entry in the subtree, moved now and owed a save. Nothing is owed
@@ -336,6 +339,23 @@ pub fn persist_link(p: *Persist, from: StrView, to: StrView) -> Result<(), Errno
     var r: Result<(), Errno> = Err(Errno.Io)
     if not (*p).fault_persist
         r = link_entry((*p).ns, from, to)
+    if r.is_ok()
+        (*p).pending = true
+    gate_leave(@(*p).gate)
+    r
+
+# Make `path` in `ns` a symbolic link to `target`, either tree: Exist when
+# anything is there, NoEnt for an empty target or a missing directory.
+pub fn symlink_entry(ns: *Namespace, path: StrView, target: StrView, modified: u64) -> Result<(), Errno>
+    persist_checked(namespace_symlink(ns, path, target, modified))
+
+# symlink_entry in the subtree, made now and owed a save. Nothing is owed
+# when the link is refused.
+pub fn persist_symlink(p: *Persist, path: StrView, target: StrView, modified: u64) -> Result<(), Errno>
+    gate_enter(@(*p).gate)?
+    var r: Result<(), Errno> = Err(Errno.Io)
+    if not (*p).fault_persist
+        r = symlink_entry((*p).ns, path, target, modified)
     if r.is_ok()
         (*p).pending = true
     gate_leave(@(*p).gate)

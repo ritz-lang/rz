@@ -1,0 +1,107 @@
+# links: following the symbolic links in a path.
+#
+# A syscall's path is normalised first (syscall/runtime/upath.ritz): absolute,
+# with no `.`, `..` or repeated `/`. resolve_links then replaces each link the
+# path passes through by its target, until none is left: a relative target
+# is taken against the link's own directory, and the spliced path is
+# normalised again, so a `..` in a target is applied to the names before it
+# and stops at the root. The result is a path the namespace can walk with no
+# link in it, except a last component the caller asked not to follow.
+#
+# Where links are read is a LinkTable: the kernel's two trees (fs/kfs.ritz),
+# or a fake in a host test.
+
+import ritzlib.strview { StrView }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.path_norm { path_normalize_into }
+import goliath.namespace { LinkHit }
+import goliath.path { GOLIATH_PATH_MAX }
+
+# How many links one path may pass through before it is a loop: Linux's
+# MAXSYMLINKS.
+pub const LINKS_MAX: i64 = 40
+
+# Which of a path's components a resolution follows.
+pub enum Follow
+    Last        # every one: stat, open, chdir, exec
+    Parents     # all but the last: lstat, readlink, unlink, rename, symlink's name
+
+# Why a path does not resolve.
+pub enum LinkError
+    Loop        # more than LINKS_MAX links: ELOOP
+    TooLong     # a spliced path does not fit the buffer: ENAMETOOLONG
+
+# Where links are read.
+pub trait LinkTable
+    # The first link `path` (absolute and normal) passes through: among the
+    # components before the last, and the last too when `follow_last`.
+    fn first_link(self: @Self, path: StrView, follow_last: bool) -> Option<LinkHit>
+
+# `path` with its links followed as `follow` says, written into `buf`. The
+# view is `buf`'s. `path` must be absolute and normal, and may itself be a
+# view into `buf`.
+pub fn resolve_links<T: LinkTable>(table: @T, path: StrView, follow: Follow, buf: [u8]) -> Result<StrView, LinkError>
+    let follow_last: bool = match follow
+        Last => true
+        Parents => false
+    var scratch: [GOLIATH_PATH_MAX]u8
+    var current: StrView = path
+    var links: i64 = 0
+    loop
+        let hit: LinkHit = match table.first_link(current, follow_last)
+            Some(h) => h
+            None => return Ok(copied_into(current, buf)?)
+        links += 1
+        if links > LINKS_MAX
+            return Err(LinkError.Loop)
+        let joined: StrView = splice(current, hit, @scratch)?
+        current = match path_normalize_into("/", joined, buf)
+            Ok(normal) => normal
+            Err(_) => return Err(LinkError.TooLong)
+
+# `path` itself as a view of `buf`: copied unless it already is one.
+fn copied_into(path: StrView, buf: [u8]) -> Result<StrView, LinkError>
+    if path.ptr == buf.ptr
+        return Ok(path)
+    if path.len > buf.len
+        return Err(LinkError.TooLong)
+    for i in 0..path.len
+        buf[i] = path.get(i)
+    Ok(StrView { ptr: buf.ptr, len: path.len })
+
+# `path` with the link that ends at `hit.end` replaced by its target, into
+# `out`: the target, under the link's directory when it is relative, then
+# the rest of the path.
+fn splice(path: StrView, hit: LinkHit, out: [u8]) -> Result<StrView, LinkError>
+    if hit.end < 1 or hit.end > path.len
+        return Err(LinkError.TooLong)
+    var w: Appender = Appender { out: out, len: 0 }
+    if not hit.target.starts_with("/")
+        w.push(link_dir(path.take(hit.end)))?
+        w.push("/")?
+    w.push(hit.target)?
+    w.push(path.skip(hit.end))?
+    Ok(StrView { ptr: out.ptr, len: w.len })
+
+# The directory holding the link at the end of `link_path`: the names
+# before its last `/`, which may be none (the root).
+fn link_dir(link_path: StrView) -> StrView
+    var slash: i64 = link_path.len - 1
+    while slash > 0 and link_path.get(slash) != '/'
+        slash -= 1
+    link_path.take(slash)
+
+# Bytes appended to a fixed buffer.
+struct Appender
+    out: [u8]
+    len: i64
+
+impl Appender
+    fn push(self: @&Appender, text: StrView) -> Result<(), LinkError>
+        if text.len > self.out.len - self.len
+            return Err(LinkError.TooLong)
+        for i in 0..text.len
+            self.out[self.len + i] = text.get(i)
+        self.len += text.len
+        Ok(())

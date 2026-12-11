@@ -1,8 +1,7 @@
 #!/bin/bash
 # L6: stock musl apk installs one unsigned package, then that program runs.
 # The package is a static hello built on the host. apk and its libraries
-# are Alpine's, unpacked into the image. The namespace has no symlinks, so
-# the package contains only regular files.
+# are Alpine's, unpacked into the image with their symlinks.
 #
 # l6init is init. Each guest's stdin is a pipe with no writer and its
 # stdout is a pty. The transcript is the serial line.
@@ -222,64 +221,14 @@ PY
     TREE="$WORK/alpine/root"
 fi
 
-PACKED="$(python3 - "$TREE" "$WORK/flat" "$WORK/pkg" <<'PY'
+PACKED="$(python3 - "$TREE" "$WORK/pkg" <<'PY'
 import os
 import shutil
 import subprocess
 import sys
 
-src = sys.argv[1]
-dest = sys.argv[2]
-pkg_dir = sys.argv[3]
-
-def under(root, path):
-    root = os.path.abspath(root)
-    path = os.path.abspath(path)
-    return path == root or path.startswith(root + os.sep)
-
-def has_link(root):
-    for dirpath, dirnames, filenames in os.walk(root):
-        for name in dirnames + filenames:
-            if os.path.islink(os.path.join(dirpath, name)):
-                return True
-    return False
-
-def replace_links(root):
-    for _pass in range(8):
-        links = []
-        for dirpath, dirnames, filenames in os.walk(root):
-            for name in dirnames + filenames:
-                path = os.path.join(dirpath, name)
-                if os.path.islink(path):
-                    links.append(path)
-        if not links:
-            return
-        progressed = False
-        for link in links:
-            raw = os.readlink(link)
-            if os.path.isabs(raw):
-                target = os.path.normpath(os.path.join(root, raw.lstrip("/")))
-            else:
-                target = os.path.normpath(os.path.join(os.path.dirname(link), raw))
-            if not under(root, target) or not os.path.isfile(target) or os.path.islink(target):
-                continue
-            os.remove(link)
-            shutil.copyfile(target, link)
-            os.chmod(link, os.stat(target).st_mode & 0o777)
-            progressed = True
-        if not progressed:
-            break
-    if has_link(root):
-        raise SystemExit("symlinks remain")
-
-if has_link(src):
-    if os.path.exists(dest):
-        shutil.rmtree(dest)
-    shutil.copytree(src, dest, symlinks=True)
-    replace_links(dest)
-    packed = dest
-else:
-    packed = src
+packed = sys.argv[1]
+pkg_dir = sys.argv[2]
 
 apk = os.path.join(packed, "sbin", "apk")
 ld = os.path.join(packed, "lib", "ld-musl-x86_64.so.1")

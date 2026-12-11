@@ -17,7 +17,7 @@ import ritzlib.option
 import goliath.hosted { memory_store_new }
 import goliath.blob_id { blob_id_zero }
 import goliath.blob_store { MemoryBlobStore, memory_store_free }
-import goliath.namespace { Namespace, namespace_new, namespace_read, namespace_exists, namespace_stat, namespace_write, namespace_write_mode, namespace_mkdir, namespace_mkdir_mode, NsStat }
+import goliath.namespace { Namespace, namespace_new, namespace_read, namespace_exists, namespace_stat, namespace_write, namespace_write_mode, namespace_mkdir, namespace_mkdir_mode, namespace_readlink, NsStat }
 import goliath.block_store { BlockDevice, block_store_load }
 import goliath.error { ErrorCode }
 import syscall.errno { Errno }
@@ -28,7 +28,8 @@ import fs.persist {
     Persist, SaveGate, SaveStats, FileCommit, RemoveKind, persist_new, persist_save,
     persist_flush_pending, persist_commit, persist_commit_durable, persist_mkdir,
     persist_mkdir_mode, persist_remove, remove_entry, persist_rename, rename_entry, link_entry,
-    persist_link, set_modified_entry, persist_set_modified
+    persist_link, set_modified_entry, persist_set_modified, symlink_entry, persist_symlink,
+    persist_checked
 }
 import fs.route { Route, Tree, route, route_is_dir, route_is_var, route_is_sys, VAR_DIR, HOME_DIR, TMP_DIR, TMP_MODE }
 
@@ -802,6 +803,86 @@ fn test_persist_rename_is_owed_a_save() -> i32
     assert errno_is(persist_rename(@p, "/f", "/g"), Errno.Io)
     assert reads(@(*r).ns, "/f", "data")
     assert not namespace_exists(@(*r).ns, "/g")
+    assert not p.pending
+    rig_end(r)
+    0
+
+# A rename moves a symbolic link as a link: the new name reads the same
+# target and is still a link, and nothing is followed.
+[[test]]
+fn test_rename_entry_keeps_a_link_a_link() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert symlink_entry(@ns, "/l", "target", 9).is_ok()
+    assert rename_entry(@ns, "/l", "/m").is_ok()
+    assert not namespace_exists(@ns, "/l")
+    match namespace_readlink(@ns, "/m")
+        Ok(target) =>
+            assert target.eq("target")
+        Err(_) =>
+            assert false, "the renamed name is a link"
+    match namespace_stat(@ns, "/m")
+        Ok(st) =>
+            assert st.is_link
+            assert st.modified == 9
+        Err(_) =>
+            assert false, "the renamed link stats"
+    memory_store_free(@store)
+    0
+
+# symlink_entry makes a link to a target that need not exist, and refuses a
+# taken name, an empty target and a missing directory.
+[[test]]
+fn test_symlink_entry_makes_and_refuses() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    let bytes: Span<u8> = span_from_strview("x")
+    assert namespace_write(@ns, "/f", @bytes) == ErrorCode.Ok
+    assert symlink_entry(@ns, "/l", "/nowhere", 1).is_ok()
+    match namespace_readlink(@ns, "/l")
+        Ok(target) =>
+            assert target.eq("/nowhere")
+        Err(_) =>
+            assert false, "a link to a missing target is made"
+    assert errno_is(symlink_entry(@ns, "/f", "/x", 1), Errno.Exist)
+    assert errno_is(symlink_entry(@ns, "/l", "/x", 1), Errno.Exist)
+    assert errno_is(symlink_entry(@ns, "/m", "", 1), Errno.NoEnt)
+    assert errno_is(symlink_entry(@ns, "/nodir/m", "/x", 1), Errno.NoEnt)
+    assert reads(@ns, "/f", "x")
+    memory_store_free(@store)
+    0
+
+# readlink of something that is not a link is EINVAL, as readlink(2) says.
+[[test]]
+fn test_not_a_link_is_einval() -> i32
+    assert errno_is(persist_checked(ErrorCode.NotALink), Errno.Inval)
+    0
+
+# A link in the subtree is a plain commit: made at once, the save owed, and
+# in the next image. A refused one, or one under fault-persist, owes nothing.
+[[test]]
+fn test_persist_symlink_is_owed_a_save() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert persist_symlink(@p, "/l", "../etc/x", 5).is_ok()
+    assert p.pending
+    assert persist_flush_pending(@p).is_ok()
+    assert not p.pending
+    var store: MemoryBlobStore = memory_store_new()
+    var image: Namespace
+    assert block_store_load(@(*r).dev, @store, @image) == ErrorCode.Ok
+    match namespace_readlink(@image, "/l")
+        Ok(target) =>
+            assert target.eq("../etc/x")
+        Err(_) =>
+            assert false, "the image holds the link"
+    memory_store_free(@store)
+    assert errno_is(persist_symlink(@p, "/l", "/x", 6), Errno.Exist)
+    assert not p.pending
+    p.fault_persist = true
+    assert errno_is(persist_symlink(@p, "/m", "/x", 7), Errno.Io)
+    assert not namespace_exists(@(*r).ns, "/m")
     assert not p.pending
     rig_end(r)
     0

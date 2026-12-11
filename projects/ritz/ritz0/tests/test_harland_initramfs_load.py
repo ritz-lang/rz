@@ -202,7 +202,7 @@ STUBS = {
     "drivers/virtio/blk.ritz": BLK_STUB,
     "arch/x86_64/tsc.ritz": TSC_STUB,
 }
-REAL = ["fs/kfs.ritz", "fs/persist.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "syscall/errno.ritz"]
+REAL = ["fs/kfs.ritz", "fs/persist.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "syscall/errno.ritz"]
 
 
 # Each scenario is a module whose `run_<name>` is the scenario's program; `t`

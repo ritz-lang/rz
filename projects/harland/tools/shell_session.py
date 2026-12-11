@@ -322,8 +322,9 @@ SESSION = [
     ("/bin/ln /tmp/link-src /tmp/link-dst", "ln gives the file a second name",
      _no_error("ln:")),
     ("cat /tmp/link-dst", "the hard link reads the same bytes", _only("linked")),
-    ("/bin/ln -s /tmp/link-src /tmp/link-sym", "ln -s reports NoSys: Harland has no symlinks",
-     lambda ls: any("Function not implemented" in line for line in ls)),
+    ("/bin/ln -s /tmp/link-src /tmp/link-sym", "ln -s makes a symbolic link",
+     _no_error("ln:")),
+    ("cat /tmp/link-sym", "the symbolic link reads its target's bytes", _only("linked")),
     ("/bin/df", "df reports the namespace's space",
      lambda ls: any("Mounted on" in line for line in _listing(ls))
      and any(line.rstrip().endswith(" /") for line in _listing(ls))),

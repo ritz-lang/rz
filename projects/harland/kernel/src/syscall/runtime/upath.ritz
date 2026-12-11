@@ -4,8 +4,8 @@
 # as open and stat do. user_path is the checks they share, made once, on the
 # caller's bytes, before the kernel reads them. The path is then the normal
 # absolute form against this process's cwd, written into the caller's
-# buffer: a relative path, `.` and `..` resolve here, and an absolute path
-# is unchanged apart from that normalisation.
+# buffer, with its symbolic links followed: a relative path, `.`, `..` and
+# links resolve here, so the namespace below walks a path with none.
 #
 # Its own module: a bare `Ok(...)` is ambiguous in the handler modules,
 # which import enums that declare `Ok` too (syscall/errno.ritz
@@ -18,6 +18,8 @@ import syscall.errno { Errno }
 import mm.uptr { uptr_check_read, uptr_validate_string }
 import goliath.path { GOLIATH_PATH_MAX }
 import proc.table { proc_cwd }
+import fs.kfs { kfs_resolve }
+import fs.links { Follow }
 
 # PathNormError as the syscall errno. Empty is open(2)'s ENOENT.
 pub fn path_norm_errno(err: PathNormError) -> Errno
@@ -26,31 +28,40 @@ pub fn path_norm_errno(err: PathNormError) -> Errno
         BadCwd => Errno.Inval
         TooLong => Errno.NameTooLong
 
-# `path` against the running process's cwd, written at the start of `buf`.
-# The view is `buf`'s, which the caller keeps alive while it uses it. An
-# absolute path is only normalised. A form of `buf.len` bytes or more is
-# NameTooLong, so a GOLIATH_PATH_MAX buffer holds any path the kernel takes.
+# `path` against the running process's cwd, written at the start of `buf`
+# (the view is `buf`'s), with every symbolic link in it followed. A form of
+# `buf.len` bytes or more is NameTooLong; more than LINKS_MAX links is Loop.
 pub fn resolve_path(path: StrView, buf: [u8]) -> Result<StrView, Errno>
-    match path_normalize_into(proc_cwd(), path, buf)
-        Ok(normal) => Ok(normal)
-        Err(e) => Err(path_norm_errno(e))
+    resolve_path_following(path, Follow.Last, buf)
 
-# The (ptr, len) path argument, resolved into `buf`: non-empty, at most
-# GOLIATH_PATH_MAX, readable. Empty is NoEnt. The view is `buf`'s.
+# resolve_path, following the links `follow` says: Parents leaves a link
+# at the last name in place, for the calls that act on the link itself.
+pub fn resolve_path_following(path: StrView, follow: Follow, buf: [u8]) -> Result<StrView, Errno>
+    let normal: StrView = match path_normalize_into(proc_cwd(), path, buf)
+        Ok(n) => n
+        Err(e) => return Err(path_norm_errno(e))
+    kfs_resolve(normal, follow, buf)
+
+# The (ptr, len) path argument, resolved into `buf` with every link
+# followed: non-empty, at most GOLIATH_PATH_MAX, readable. Empty is NoEnt.
 pub fn user_path(ptr: u64, len: u64, buf: [u8]) -> Result<StrView, Errno>
+    user_path_following(ptr, len, Follow.Last, buf)
+
+# user_path, following the links `follow` says.
+pub fn user_path_following(ptr: u64, len: u64, follow: Follow, buf: [u8]) -> Result<StrView, Errno>
     if len == 0
         return Err(Errno.NoEnt)
     if len > GOLIATH_PATH_MAX as u64
         return Err(Errno.NameTooLong)
     if uptr_check_read(ptr as *u8, len) != 0
         return Err(Errno.Fault)
-    resolve_path(StrView { ptr: ptr as *u8, len: len as i64 }, buf)
+    resolve_path_following(StrView { ptr: ptr as *u8, len: len as i64 }, follow, buf)
 
-# A NUL-terminated path argument (chdir and readdir take one), resolved into
-# `buf`. A missing NUL, a NULL, or a pointer outside user space is Fault.
-# The view is `buf`'s.
-pub fn user_cstr(ptr: u64, buf: [u8]) -> Result<StrView, Errno>
+# A NUL-terminated path argument (chdir and readdir take one), resolved as
+# user_path_following does. A missing NUL, a NULL, or a pointer outside user
+# space is Fault.
+pub fn user_cstr(ptr: u64, follow: Follow, buf: [u8]) -> Result<StrView, Errno>
     let n: i64 = uptr_validate_string(ptr as *u8, GOLIATH_PATH_MAX as u64)
     if n < 0
         return Err(Errno.Fault)
-    user_path(ptr, n as u64, buf)
+    user_path_following(ptr, n as u64, follow, buf)

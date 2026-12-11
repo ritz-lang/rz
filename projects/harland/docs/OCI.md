@@ -89,7 +89,6 @@ the session must already be able to reach `host`.
 |---|---|---|
 | No sockets; hypercalls do not translate Net* buffers | `lx/`, `kernel/src/vm/svm.ritz` | L6 #6055 |
 | No per-island root; paths go to the host namespace as-is | `lxk.ritz:895` | C5 (needs U5) |
-| No symlinks in Harland's VFS; the boot scripts copy them | `test_lx_l6_boot.sh` | C4 |
 | epoll, eventfd, timerfd, signalfd, prctl, symlink, setuid/setgid, /dev nodes | lxk dispatch | C6 |
 | 8 tasks, 16 fds, 64 MiB guest, 2 MiB ELF, 8 VMs per boot | `lxk.ritz:183`, `fd.ritz:11`, `layout.ritz`, `svm.ritz:38` | X4 |
 | vCPUs run one after another on one host thread | `lx/src/main.ritz:150` | X3 |

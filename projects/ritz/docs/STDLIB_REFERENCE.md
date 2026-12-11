@@ -3832,8 +3832,7 @@ a `-1` / `null` sentinel. A path of 4096 bytes or more fails with
 
 **Targets.** `read_file`, `write_file`, `copy_file`, `stat` / `lstat`, the
 path checks below, `file_size`, the path utilities and the mode helpers
-compile for Linux and Harland (#4830, #4832); the rest is Linux-only. Harland
-has no symlinks: there `lstat` is `stat` and `is_symlink` is `false`.
+compile for Linux and Harland (#4830, #4832); the rest is Linux-only.
 
 **Path Checking** (lstat: a symlink is reported as itself, so `is_dir` of a
 link to a directory is `false`):
@@ -4010,10 +4009,10 @@ fn save(dir: StrView, name: StrView, text: StrView) -> i32
 | `cwd` | `fn() -> Result<String, Errno>` | The working directory, absolute; Linux and Harland |
 | `rename` | `fn(from: StrView, to: StrView) -> Result<(), Errno>` | Move `from` to `to`, replacing a file there; `Err(Other(18))` (EXDEV) across filesystems. Harland (syscall 82, AGAST #4959): files only (`Err(IsDir)`), EXDEV between /var and the rest |
 | `chmod` | `fn(path: StrView, mode: i32) -> Result<(), Errno>` | Set permission bits (`493` = 0755) |
-| `symlink` | `fn(target: StrView, link: StrView) -> Result<(), Errno>` | Create `link` pointing at `target` (which need not exist). Harland has no symlinks: `Err(NoSys)` |
+| `symlink` | `fn(target: StrView, link: StrView) -> Result<(), Errno>` | Create `link` pointing at `target` (which need not exist) |
 | `hard_link` | `fn(existing: StrView, new_path: StrView) -> Result<(), Errno>` | Give the file at `existing` a second name, `new_path` (link(2)); `Err(Exist)` if `new_path` is taken. Harland has no link(2): `Err(NoSys)` |
 | `creation_mask` | `fn() -> i32` | The process's umask: the permission bits a new file is made without. Harland has no permission bits: `0` |
-| `read_link` | `fn(path: StrView) -> Result<String, Errno>` | A symlink's contents; `Err(Inval)` if `path` is not a symlink. Harland has no symlinks: `Err(Inval)` for any existing path |
+| `read_link` | `fn(path: StrView) -> Result<String, Errno>` | A symlink's contents; `Err(Inval)` if `path` is not a symlink |
 | `real_path` | `fn(path: StrView) -> Result<String, Errno>` | The absolute path with every link, `.` and `..` resolved, as realpath(3) gives it (a link is followed before a `..` after it); a relative `path` starts from the working directory. `Err(NoEnt)` for a missing name or an empty `path`, `Err(NotDir)` for a non-directory with more after it (a trailing `/` included), `Err(Other(40))` (ELOOP) after 40 links. Harland has no links: it checks each name exists |
 | `set_times` | `fn(path: StrView, atime: FileTime, mtime: FileTime) -> Result<(), Errno>` | Set access/modification times (follows symlinks). Harland has no utimensat(2): `Err(NoSys)` |
 | `birth_time` | `fn(path: StrView, follow: bool) -> Result<Option<i64>, Errno>` | When the file was created, in ns since the epoch (statx(2)'s btime); `None` when the file system records none. Harland: always `None` for an existing path |
