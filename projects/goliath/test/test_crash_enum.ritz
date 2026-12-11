@@ -3,7 +3,8 @@
 # each device in turn dropping the write (docs/GOLIATH2_FORMAT.md 8, 10).
 #
 # The workload creates files, grows one past the inline limit, cuts and
-# grows records, unlinks and commits. Run k stops the faulting device
+# grows records, unlinks, makes directories, renames across and over, and
+# commits. Run k stops the faulting device
 # after its k-th write: that write and every later one on it fail, the
 # engine stops at the first failure it sees, and the power goes, either
 # losing every unflushed write or keeping them all; the device comes back
@@ -17,7 +18,13 @@ import goliath.pool { FIRST_TXG }
 import goliath.pool_mount { PoolDevices, PoolSpace, pool_open }
 import goliath.txg { Groups }
 import goliath.tree { Item }
-import goliath.file_data { file_create, file_write, file_truncate, file_unlink }
+import goliath.file_data { file_create, file_write, file_truncate, file_unlink, file_stat }
+import goliath.inode { Inode, InodeKind }
+import goliath.names { SipNames }
+import goliath.directory {
+    DirEntry, DirPage, ROOT_INO, root_create, mkdir, create, lookup, readdir, rename, unlink, rmdir
+}
+import ritzlib.strview { StrView }
 import test.support.sim_device { SIM_UNLIMITED }
 import test.support.sim_labels { SimLabels }
 import test.support.file_volume { owner, at, bytes_of, same }
@@ -34,19 +41,42 @@ enum Act
     Truncate        # to `len` bytes
     Unlink
     Commit
+    Root            # the root directory, inode 1
+    Mkdir           # directory `ino` named `name` in `dir`
+    CreateIn        # file `ino` named `name` in `dir`
+    Rename          # `name` in `dir` to `to_name` in `to_dir`
+    UnlinkName      # `name` in `dir`
+    Rmdir           # `name` in `dir`
 
 struct Op
     act: Act
     ino: u64
     len: i64
     seed: i64
+    dir: u64
+    name: StrView
+    to_dir: u64
+    to_name: StrView
 
 fn op(act: Act, ino: u64, len: i64, seed: i64) -> Op
-    Op { act: act, ino: ino, len: len, seed: seed }
+    Op { act: act, ino: ino, len: len, seed: seed, dir: 0, name: "", to_dir: 0, to_name: "" }
 
-# Five groups: create two inline files; grow one past the inline limit;
-# cut it inside its records and grow the other; unlink one and create a
-# third; rewrite every record of the first and unlink the third.
+fn named(act: Act, dir: u64, name: StrView, ino: u64) -> Op
+    Op { act: act, ino: ino, len: 0, seed: 0, dir: dir, name: name, to_dir: 0, to_name: "" }
+
+fn moved(dir: u64, name: StrView, to_dir: u64, to_name: StrView) -> Op
+    Op { act: Act.Rename, ino: 0, len: 0, seed: 0, dir: dir, name: name, to_dir: to_dir, to_name: to_name }
+
+# The groups a commit acknowledges.
+const COMMITS: u64 = 9
+
+# Nine groups. Five of files by number: create two inline files; grow one
+# past the inline limit; cut it inside its records and grow the other;
+# unlink one and create a third; rewrite every record of the first and
+# unlink the third. Then four of names: the root and two directories with
+# a file; a rename across directories and a new directory; a rename that
+# replaces a file with records and one that moves a directory; unlink and
+# rmdir.
 fn script() -> Vec<Op>
     var s: Vec<Op> = vec_new<Op>()
     s.push(op(Act.Create, 2, 0, 0))
@@ -66,14 +96,56 @@ fn script() -> Vec<Op>
     s.push(op(Act.Write, 2, 9000, 6))
     s.push(op(Act.Unlink, 4, 0, 0))
     s.push(op(Act.Commit, 0, 0, 0))
+    s.push(op(Act.Root, ROOT_INO, 0, 0))
+    s.push(named(Act.Mkdir, ROOT_INO, "a", 10))
+    s.push(named(Act.Mkdir, ROOT_INO, "b", 11))
+    s.push(named(Act.CreateIn, ROOT_INO, "f", 12))
+    s.push(op(Act.Write, 12, 300, 7))
+    s.push(op(Act.Commit, 0, 0, 0))
+    s.push(moved(ROOT_INO, "f", 10, "f"))
+    s.push(named(Act.Mkdir, 11, "c", 13))
+    s.push(op(Act.Write, 12, 9000, 8))
+    s.push(op(Act.Commit, 0, 0, 0))
+    s.push(named(Act.CreateIn, 10, "g", 14))
+    s.push(op(Act.Write, 14, 100, 9))
+    s.push(moved(10, "g", 10, "f"))
+    s.push(moved(ROOT_INO, "b", 10, "b"))
+    s.push(op(Act.Commit, 0, 0, 0))
+    s.push(named(Act.UnlinkName, 10, "f", 0))
+    s.push(named(Act.Rmdir, 11, "c", 0))
+    s.push(op(Act.Commit, 0, 0, 0))
     s
 
-# --- The model: each file's bytes, by inode ----------------------------------
+# --- The model: each inode's bytes and each directory's names ----------------
 
 # The model keeps its files in inode order.
 struct ModelFile
     ino: u64
+    is_dir: bool
     data: Vec<u8>
+
+struct ModelName
+    dir: u64
+    name: Vec<u8>
+    ino: u64
+
+struct Model
+    files: Vec<ModelFile>
+    names: Vec<ModelName>
+
+fn bytes_of_name(name: StrView) -> Vec<u8>
+    var v: Vec<u8> = vec_zeroed<u8>(0)
+    for i in 0..name.len()
+        v.push(name.get(i))
+    v
+
+fn same_name(a: @Vec<u8>, b: StrView) -> bool
+    if a.len() != b.len()
+        return false
+    for i in 0..b.len()
+        if a.get(i) != b.get(i)
+            return false
+    true
 
 # Where file `ino` is in `files`; the script only names files it made.
 [[test_helper]]
@@ -84,61 +156,133 @@ fn model_slot(files: @Vec<ModelFile>, ino: u64) -> i64
     assert false, "the script names a file it made"
     0
 
+# Where `name` in `dir` is in the model's names, or -1.
+fn name_slot(names: @Vec<ModelName>, dir: u64, name: StrView) -> i64
+    for i in 0..names.len()
+        if names[i].dir == dir and same_name(@names[i].name, name)
+            return i
+    -1
+
 [[test_helper]]
-fn model_apply(files: @&Vec<ModelFile>, o: @Op)
+fn model_add_file(files: @&Vec<ModelFile>, ino: u64, is_dir: bool)
+    var at: i64 = 0
+    while at < files.len() and files[at].ino < ino
+        at += 1
+    let placed: bool = files.insert(at, ModelFile { ino: ino, is_dir: is_dir, data: vec_zeroed<u8>(0) })
+    assert placed, "the model takes the file"
+
+[[test_helper]]
+fn model_add_name(m: @&Model, dir: u64, name: StrView, ino: u64)
+    let placed: bool = m.names.push(ModelName { dir: dir, name: bytes_of_name(name), ino: ino })
+    assert placed, "the model takes the name"
+
+[[test_helper]]
+fn model_apply(m: @&Model, o: @Op)
     match o.act
         Act.Create =>
-            var at: i64 = 0
-            while at < files.len() and files[at].ino < o.ino
-                at += 1
-            let placed: bool = files.insert(at, ModelFile { ino: o.ino, data: vec_zeroed<u8>(0) })
-            assert placed, "the model takes the file"
+            model_add_file(@&m.files, o.ino, false)
         Act.Write =>
-            let i: i64 = model_slot(@*files, o.ino)
-            while files[i].data.len() < o.len
-                files[i].data.push(0)
+            let i: i64 = model_slot(@m.files, o.ino)
+            while m.files[i].data.len() < o.len
+                m.files[i].data.push(0)
             let bytes: Vec<u8> = bytes_of(o.len, o.seed)
             for b in 0..o.len
-                files[i].data.set(b, bytes.get(b))
+                m.files[i].data.set(b, bytes.get(b))
         Act.Truncate =>
-            let i: i64 = model_slot(@*files, o.ino)
-            while files[i].data.len() > o.len
-                files[i].data.pop()
-            while files[i].data.len() < o.len
-                files[i].data.push(0)
+            let i: i64 = model_slot(@m.files, o.ino)
+            while m.files[i].data.len() > o.len
+                m.files[i].data.pop()
+            while m.files[i].data.len() < o.len
+                m.files[i].data.push(0)
         Act.Unlink =>
-            let i: i64 = model_slot(@*files, o.ino)
-            files.remove_at(i)
+            let i: i64 = model_slot(@m.files, o.ino)
+            m.files.remove_at(i)
         Act.Commit =>
             pass
+        Act.Root =>
+            model_add_file(@&m.files, o.ino, true)
+        Act.Mkdir =>
+            model_add_file(@&m.files, o.ino, true)
+            model_add_name(m, o.dir, o.name, o.ino)
+        Act.CreateIn =>
+            model_add_file(@&m.files, o.ino, false)
+            model_add_name(m, o.dir, o.name, o.ino)
+        Act.UnlinkName | Act.Rmdir =>
+            let n: i64 = name_slot(@m.names, o.dir, o.name)
+            assert n >= 0, "the script names an entry it made"
+            let gone: u64 = m.names[n].ino
+            m.names.remove_at(n)
+            m.files.remove_at(model_slot(@m.files, gone))
+        Act.Rename =>
+            let from: i64 = name_slot(@m.names, o.dir, o.name)
+            assert from >= 0, "the script names an entry it made"
+            let moving: u64 = m.names[from].ino
+            let target: i64 = name_slot(@m.names, o.to_dir, o.to_name)
+            if target >= 0
+                let replaced: u64 = m.names[target].ino
+                m.names.remove_at(target)
+                m.files.remove_at(model_slot(@m.files, replaced))
+            let again: i64 = name_slot(@m.names, o.dir, o.name)
+            m.names.remove_at(again)
+            model_add_name(m, o.to_dir, o.to_name, moving)
 
 fn put_u64(out: @&Vec<u8>, v: u64)
     for i in 0..8
         out.push(((v >> ((i * 8) as u64)) & 255) as u8)
 
-# A state as bytes: each file's inode, length and bytes, in the order of
-# `files`, which both the model and a mount keep by inode.
-fn serialize(files: @Vec<ModelFile>) -> Vec<u8>
+# A name as `dir`, its bytes, a zero and the inode: names hold no zero, so
+# byte order of these is (directory, name) order.
+fn name_blob(dir: u64, name: @Vec<u8>, ino: u64) -> Vec<u8>
     var out: Vec<u8> = vec_zeroed<u8>(0)
-    for i in 0..files.len()
-        put_u64(@&out, files[i].ino)
-        put_u64(@&out, files[i].data.len() as u64)
-        for b in 0..files[i].data.len()
-            out.push(files[i].data.get(b))
+    for i in 0..8
+        out.push(((dir >> (((7 - i) * 8) as u64)) & 255) as u8)
+    for i in 0..name.len()
+        out.push(name.get(i))
+    out.push(0)
+    put_u64(@&out, ino)
+    out
+
+fn blob_below(a: @Vec<u8>, b: @Vec<u8>) -> bool
+    let n: i64 = if a.len() < b.len() then a.len() else b.len()
+    for i in 0..n
+        if a.get(i) != b.get(i)
+            return a.get(i) < b.get(i)
+    a.len() < b.len()
+
+# A state as bytes: each inode's number, kind, length and bytes in inode
+# order, then every name in (directory, name) order.
+fn serialize(m: @Model) -> Vec<u8>
+    var out: Vec<u8> = vec_zeroed<u8>(0)
+    for i in 0..m.files.len()
+        put_u64(@&out, m.files[i].ino)
+        out.push(if m.files[i].is_dir then 1 else 0)
+        put_u64(@&out, m.files[i].data.len() as u64)
+        for b in 0..m.files[i].data.len()
+            out.push(m.files[i].data.get(b))
+    var blobs: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    for i in 0..m.names.len()
+        let blob: Vec<u8> = name_blob(m.names[i].dir, @m.names[i].name, m.names[i].ino)
+        var at: i64 = 0
+        while at < blobs.len() and blob_below(@blobs[at], @blob)
+            at += 1
+        blobs.insert(at, blob)
+    for i in 0..blobs.len()
+        for b in 0..blobs[i].len()
+            out.push(blobs[i].get(b))
     out
 
 # The state of every committed group, by group: the format's empty pool,
 # then one per Commit of the script.
 [[test_helper]]
 fn expected_states() -> Vec<Vec<u8>>
-    var files: Vec<ModelFile> = vec_new<ModelFile>()
+    var m: Model = Model { files: vec_new<ModelFile>(), names: vec_new<ModelName>() }
     var states: Vec<Vec<u8>> = vec_new<Vec<u8>>()
-    states.push(serialize(@files))
+    states.push(serialize(@m))
     let ops: Vec<Op> = script()
     for i in 0..ops.len()
-        model_apply(@&files, @ops[i])
+        model_apply(@&m, @ops[i])
         match ops[i].act
-            Act.Commit => states.push(serialize(@files))
+            Act.Commit => states.push(serialize(@m))
             _ => pass
     states
 
@@ -148,10 +292,14 @@ fn state_at(states: @Vec<Vec<u8>>, txg: u64) -> @Vec<u8>
 
 # --- The engine --------------------------------------------------------------
 
+fn dataset_names() -> SipNames
+    SipNames { k0: 0x0706050403020100, k1: 0x0F0E0D0C0B0A0908 }
+
 # Run the script until an operation fails: the last group a commit
 # acknowledged.
 fn run_script(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> u64
     var acked: u64 = FIRST_TXG
+    let h: SipNames = dataset_names()
     let ops: Vec<Op> = script()
     for i in 0..ops.len()
         let o: @Op = @ops[i]
@@ -162,6 +310,12 @@ fn run_script(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> u64
                 file_write(g, o.ino, 0, data[0..o.len], at(i), small_records()).is_ok()
             Act.Truncate => file_truncate(g, o.ino, o.len as u64, at(i), small_records()).is_ok()
             Act.Unlink => file_unlink(g, o.ino, at(i)).is_ok()
+            Act.Root => root_create(g, @owner(), at(i)).is_ok()
+            Act.Mkdir => mkdir(g, @h, o.dir, o.name, o.ino, @owner(), at(i)).is_ok()
+            Act.CreateIn => create(g, @h, o.dir, o.name, o.ino, @owner(), at(i)).is_ok()
+            Act.Rename => rename(g, @h, o.dir, o.name, o.to_dir, o.to_name, at(i)).is_ok()
+            Act.UnlinkName => unlink(g, @h, o.dir, o.name, at(i)).is_ok()
+            Act.Rmdir => rmdir(g, @h, o.dir, o.name, at(i)).is_ok()
             Act.Commit =>
                 match g.commit()
                     Ok(c) =>
@@ -172,11 +326,13 @@ fn run_script(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> u64
             return acked
     acked
 
-# The mounted pool's files as `serialize` writes a state: every Inode item
-# in key order, which is inode order.
+# The mounted pool as `serialize` writes a state: every Inode item in key
+# order, which is inode order, and every directory's names read back, each
+# checked against `lookup` and the inode's Parent items.
 [[test_helper]]
 fn mounted_state(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> Vec<u8>
-    var files: Vec<ModelFile> = vec_new<ModelFile>()
+    let h: SipNames = dataset_names()
+    var m: Model = Model { files: vec_new<ModelFile>(), names: vec_new<ModelName>() }
     var from: Vec<u8> = vec_zeroed<u8>(0)
     loop
         let item: Item = match g.seek(from[0..from.len()])
@@ -188,11 +344,43 @@ fn mounted_state(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> Vec<u8>
                 assert false, "the tree reads"
                 break
         match inode_key_decode(item.key[0..item.key.len()])
-            Ok(ino) => files.push(ModelFile { ino: ino, data: contents(g, ino) })
+            Ok(ino) => mounted_inode(g, @h, @&m, ino)
             Err(_) => pass
         from = item.key
         from.push(0)
-    serialize(@files)
+    serialize(@m)
+
+[[test_helper]]
+fn mounted_inode(
+    g: @&Groups<PoolDevices<SimLabels>, PoolSpace>,
+    h: @SipNames,
+    m: @&Model,
+    ino: u64,
+)
+    let node: Inode = match file_stat(g, ino)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "stat"
+            return
+    match node.kind
+        InodeKind.Directory =>
+            m.files.push(ModelFile { ino: ino, is_dir: true, data: vec_zeroed<u8>(0) })
+            let page: DirPage = match readdir(g, ino, 0, 100000)
+                Ok(p) => p
+                Err(_) =>
+                    assert false, "readdir"
+                    return
+            for i in 0..page.entries.len()
+                let e: @DirEntry = @page.entries[i]
+                let name: StrView = e.name.as_view()
+                match lookup(g, h, ino, name)
+                    Ok(c) =>
+                        assert c.ino == e.ino, "lookup agrees with the listing"
+                    Err(_) =>
+                        assert false, "a listed name is found"
+                m.names.push(ModelName { dir: ino, name: e.name.clone(), ino: e.ino })
+        _ =>
+            m.files.push(ModelFile { ino: ino, is_dir: false, data: contents(g, ino) })
 
 # Writes the device at `side` takes from the open pool to the end of the
 # script, with no fault.
@@ -201,7 +389,7 @@ fn writes_of_script(devices: i64, side: i64) -> i64
     var g = opened(formatted_set(devices))
     let before: i64 = g.device().device(side).sim.write_count()
     let acked: u64 = run_script(@&g)
-    assert acked == FIRST_TXG + 5, "the script commits five groups"
+    assert acked == FIRST_TXG + COMMITS, "the script commits every group"
     g.device().device(side).sim.write_count() - before
 
 # Cut the script after each write of the device at `side`, then the power,
@@ -237,7 +425,7 @@ fn enumerate(devices: i64, side: i64, cut: Cut)
         let found: Vec<u8> = mounted_state(@&mounted)
         same(@found, state_at(@states, txg))
         if k == total
-            assert txg == FIRST_TXG + 5, "with no fault the last group is mounted"
+            assert txg == FIRST_TXG + COMMITS, "with no fault the last group is mounted"
         checks_clean(mounted.device().all())
 
 [[test]]

@@ -1,0 +1,137 @@
+# bucket: the value of a Dirent or Parent item (docs/GOLIATH2_FORMAT.md 6)
+#
+# One item holds every entry whose name hashes to its key's offset, so two
+# names that collide share an item and are told apart by their bytes. An
+# entry is `name_len u8, name, ino u64 LE, kind u8`; a Dirent entry's ino and
+# kind are the child's, a Parent entry's are the parent directory's (its
+# kind is Directory). A bucket has at least one entry and fits one tree
+# item.
+
+import ritzlib.endian { endian_read_u64_le }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.strview { StrView }
+import goliath.format { FormatError }
+import goliath.inode { InodeKind }
+import goliath.record { LINK_KEY_SIZE }
+import goliath.names { NAME_MAX_LEN }
+import goliath.tree_body { leaf_value_max }
+
+# The bytes of an entry past its name: ino and kind.
+const ENTRY_TAIL: i64 = 9
+
+# The most a bucket holds: the longest value a tree item with a link key may
+# have.
+pub fn bucket_max() -> i64
+    leaf_value_max(LINK_KEY_SIZE)
+
+# One entry, found in a bucket.
+pub struct Entry
+    at: i64             # where it starts
+    len: i64            # its bytes
+    ino: u64
+    kind: InodeKind
+
+pub fn entry_size(name: StrView) -> i64
+    1 + name.len() + ENTRY_TAIL
+
+# The entry that starts at `at` in `bucket`.
+fn entry_at(bucket: [u8], at: i64) -> Result<Entry, FormatError>
+    let name_len: i64 = bucket[at] as i64
+    if name_len == 0 or name_len > NAME_MAX_LEN
+        return Err(FormatError.BadLength(name_len as u32))
+    let len: i64 = 1 + name_len + ENTRY_TAIL
+    if at + len > bucket.len
+        return Err(FormatError.Short)
+    let kind_byte: u8 = bucket[at + len - 1]
+    let kind: InodeKind = match InodeKind.from(kind_byte)
+        Some(k) => k
+        None => return Err(FormatError.BadKind(kind_byte))
+    Ok(Entry { at: at, len: len, ino: endian_read_u64_le(bucket, at + 1 + name_len), kind: kind })
+
+# The name of `e` in `bucket`.
+pub fn entry_name(bucket: [u8], e: @Entry) -> [u8]
+    bucket[e.at + 1..e.at + e.len - ENTRY_TAIL]
+
+# Every entry of `bucket`, in order; refuses a bucket that does not parse
+# whole or is empty.
+pub fn bucket_entries(bucket: [u8]) -> Result<Vec<Entry>, FormatError>
+    var out: Vec<Entry> = vec_new<Entry>()
+    var at: i64 = 0
+    while at < bucket.len
+        let e: Entry = entry_at(bucket, at)?
+        at += e.len
+        out.push(e)
+    if out.len() == 0
+        return Err(FormatError.Short)
+    Ok(out)
+
+# True when `have` and `want` are the same bytes.
+fn same_bytes(have: [u8], want: [u8]) -> bool
+    if have.len != want.len
+        return false
+    for i in 0..want.len
+        if have[i] != want[i]
+            return false
+    true
+
+# The entry named `name`, and with `ino` when one is given, if the bucket
+# holds one; an empty bucket holds none.
+fn find(bucket: [u8], name: StrView, ino: Option<u64>) -> Result<Option<Entry>, FormatError>
+    if bucket.len == 0
+        return Ok(None)
+    let want: [u8] = span_from_strview(name)
+    let all: Vec<Entry> = bucket_entries(bucket)?
+    for i in 0..all.len()
+        let e: Entry = all.get(i)
+        if not same_bytes(entry_name(bucket, @e), want)
+            continue
+        match ino
+            Some(n) =>
+                if n == e.ino
+                    return Ok(Some(e))
+            None => return Ok(Some(e))
+    Ok(None)
+
+# The entry named `name`, if the bucket holds one.
+pub fn bucket_find(bucket: [u8], name: StrView) -> Result<Option<Entry>, FormatError>
+    find(bucket, name, None)
+
+# The entry named `name` that names `ino`: a Parent bucket's link from
+# directory `ino`.
+pub fn bucket_find_link(
+    bucket: [u8],
+    name: StrView,
+    ino: u64,
+) -> Result<Option<Entry>, FormatError>
+    find(bucket, name, Some(ino))
+
+# `bucket` with an entry added, or None when it would pass bucket_max().
+# `bucket` is empty for the first entry of a hash.
+pub fn bucket_with(bucket: [u8], name: StrView, ino: u64, kind: InodeKind) -> Option<Vec<u8>>
+    let size: i64 = entry_size(name)
+    if bucket.len + size > bucket_max()
+        return None
+    var out: Vec<u8> = vec_zeroed<u8>(bucket.len + size)
+    for i in 0..bucket.len
+        out.set(i, bucket[i])
+    let at: i64 = bucket.len
+    out.set(at, name.len() as u8)
+    for i in 0..name.len()
+        out.set(at + 1 + i, name.get(i))
+    let ino_at: i64 = at + 1 + name.len()
+    for i in 0..8
+        out.set(ino_at + i, ((ino >> ((i * 8) as u64)) & 255) as u8)
+    out.set(ino_at + 8, kind as u8)
+    Some(out)
+
+# `bucket` without entry `e`.
+pub fn bucket_without(bucket: [u8], e: @Entry) -> Vec<u8>
+    var out: Vec<u8> = vec_zeroed<u8>(bucket.len - e.len)
+    for i in 0..e.at
+        out.set(i, bucket[i])
+    for i in e.at + e.len..bucket.len
+        out.set(i - e.len, bucket[i])
+    out

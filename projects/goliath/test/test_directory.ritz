@@ -1,0 +1,506 @@
+# Directories over the dataset tree: each operation, each refusal, and the
+# state after a commit and a remount (docs/GOLIATH2_FORMAT.md 6).
+#
+# A name hash that sends every name of one length to the same item makes
+# collisions certain, so the bucket path is tested without a 64-bit search.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import goliath.file_data { file_stat, file_write }
+import goliath.file_records { FileError }
+import goliath.inode { InodeKind }
+import goliath.names { NameHash, SipNames }
+import goliath.record { RecordSize }
+import goliath.directory {
+    DirEntry,
+    DirError, DirPage, Child, ROOT_INO, root_create, mkdir, create, lookup, readdir, link, unlink,
+    rmdir, rename, links_of
+}
+import goliath.txg { Groups }
+import test.support.tree_disk { TreeDisk, TableSpace }
+import test.support.file_volume { volume, owner, at, committed, remounted }
+
+type Vol = Groups<TreeDisk, TableSpace>
+
+# Every name of one length shares a hash.
+struct ByLen
+    unused: u8
+
+impl NameHash for ByLen
+    fn hash(self: @ByLen, name: StrView) -> u64
+        name.len() as u64
+
+fn sip() -> SipNames
+    SipNames { k0: 0x0706050403020100, k1: 0x0F0E0D0C0B0A0908 }
+
+fn collide() -> ByLen
+    ByLen { unused: 0 }
+
+# What a refused operation says.
+enum Refusal
+    Done
+    Name
+    NotFound
+    Exists
+    NotEmpty
+    NotADirectory
+    IsADirectory
+    Loop
+    Full
+    NoInode
+    InodeTaken
+    Tree
+    Other
+
+fn refusal(r: Result<(), DirError>) -> Refusal
+    match r
+        Ok(_) => Refusal.Done
+        Err(e) =>
+            match e
+                Name(_) => Refusal.Name
+                NotFound => Refusal.NotFound
+                Exists => Refusal.Exists
+                NotEmpty => Refusal.NotEmpty
+                NotADirectory(_) => Refusal.NotADirectory
+                IsADirectory(_) => Refusal.IsADirectory
+                Loop => Refusal.Loop
+                Full => Refusal.Full
+                TooManyLinks => Refusal.Other
+                File(f) =>
+                    match f
+                        NotFound(_) => Refusal.NoInode
+                        Exists(_) => Refusal.InodeTaken
+                        Txg(_) => Refusal.Tree
+                        _ => Refusal.Other
+
+[[test_helper]]
+fn expect(got: Refusal, want: Refusal, note: StrView)
+    if got != want
+        eprintln("directory: {note}")
+    assert got == want, "the operation's outcome"
+
+[[test_helper]]
+fn rooted() -> Vol
+    var g: Vol = volume()
+    expect(refusal(root_create(@&g, @owner(), at(1))), Refusal.Done, "the root is made")
+    g
+
+[[test_helper]]
+fn made_dir<H: NameHash>(g: @&Vol, h: @H, dir: u64, name: StrView, ino: u64)
+    expect(refusal(mkdir(g, h, dir, name, ino, @owner(), at(2))), Refusal.Done, "mkdir")
+
+[[test_helper]]
+fn made_file<H: NameHash>(g: @&Vol, h: @H, dir: u64, name: StrView, ino: u64)
+    expect(refusal(create(g, h, dir, name, ino, @owner(), at(2))), Refusal.Done, "create")
+
+[[test_helper]]
+fn child_of<H: NameHash>(g: @&Vol, h: @H, dir: u64, name: StrView) -> u64
+    match lookup(g, h, dir, name)
+        Ok(c) => c.ino
+        Err(_) =>
+            assert false, "the name is there"
+            0
+
+[[test_helper]]
+fn absent<H: NameHash>(g: @&Vol, h: @H, dir: u64, name: StrView) -> bool
+    match lookup(g, h, dir, name)
+        Ok(_) => false
+        Err(e) =>
+            match e
+                NotFound => true
+                _ => false
+
+[[test_helper]]
+fn names_in(g: @&Vol, dir: u64) -> i64
+    match readdir(g, dir, 0, 1000)
+        Ok(p) => p.entries.len()
+        Err(_) =>
+            assert false, "readdir"
+            0
+
+[[test_helper]]
+fn gone(g: @&Vol, ino: u64) -> bool
+    match file_stat(g, ino)
+        Ok(_) => false
+        Err(e) =>
+            match e
+                NotFound(_) => true
+                _ => false
+
+[[test_helper]]
+fn links_to(g: @&Vol, ino: u64) -> i64
+    match links_of(g, ino)
+        Ok(v) => v.len()
+        Err(_) =>
+            assert false, "links_of"
+            0
+
+[[test_helper]]
+fn name_of(len: i64, byte: u8) -> Vec<u8>
+    var v: Vec<u8> = vec_zeroed<u8>(len)
+    for i in 0..len
+        v.set(i, byte)
+    v
+
+# --- mkdir, create, lookup, readdir -----------------------------------------
+
+[[test]]
+fn test_directory_entries_round_trip_across_commit_and_remount() -> i32
+    let h: SipNames = sip()
+    var g: Vol = rooted()
+    made_dir(@&g, @h, ROOT_INO, "docs", 2)
+    made_file(@&g, @h, 2, "a.txt", 3)
+    made_file(@&g, @h, ROOT_INO, "b.txt", 4)
+    committed(@&g)
+    var m: Vol = remounted(@&g)
+    assert child_of(@&m, @h, ROOT_INO, "docs") == 2, "docs"
+    assert child_of(@&m, @h, 2, "a.txt") == 3, "a.txt"
+    assert child_of(@&m, @h, ROOT_INO, "b.txt") == 4, "b.txt"
+    assert names_in(@&m, ROOT_INO) == 2, "the root lists two"
+    assert names_in(@&m, 2) == 1, "docs lists one"
+    match lookup(@&m, @h, ROOT_INO, "docs")
+        Ok(c) =>
+            assert c.kind == InodeKind.Directory, "docs is a directory"
+        Err(_) =>
+            assert false, "lookup"
+    match file_stat(@&m, 2)
+        Ok(n) =>
+            assert n.parent == ROOT_INO, "a directory records its parent"
+            assert n.links == 1, "one link"
+        Err(_) =>
+            assert false, "stat"
+    0
+
+[[test]]
+fn test_directory_parent_items_name_each_link() -> i32
+    let h: SipNames = sip()
+    var g: Vol = rooted()
+    made_dir(@&g, @h, ROOT_INO, "d", 2)
+    made_file(@&g, @h, 2, "f", 3)
+    match links_of(@&g, 3)
+        Ok(v) =>
+            assert v.len() == 1, "one link"
+            assert v[0].dir == 2, "from d"
+            assert v[0].name.len() == 1, "named f"
+            assert v[0].name.get(0) == 102, "named f"
+        Err(_) =>
+            assert false, "links_of"
+    0
+
+[[test]]
+fn test_directory_creation_refusals_change_nothing() -> i32
+    let h: SipNames = sip()
+    var g: Vol = rooted()
+    made_file(@&g, @h, ROOT_INO, "f", 2)
+    let o: u8 = 0
+    expect(refusal(mkdir(@&g, @h, ROOT_INO, "f", 9, @owner(), at(3))), Refusal.Exists, "name taken")
+    assert gone(@&g, 9), "no inode was made"
+    expect(refusal(create(@&g, @h, 2, "x", 9, @owner(), at(3))), Refusal.NotADirectory, "parent is a file")
+    expect(refusal(create(@&g, @h, 77, "x", 9, @owner(), at(3))), Refusal.NoInode, "no such parent")
+    expect(refusal(create(@&g, @h, ROOT_INO, "y", 2, @owner(), at(3))), Refusal.InodeTaken, "inode number in use")
+    assert absent(@&g, @h, ROOT_INO, "y"), "no entry for the refused number"
+    assert names_in(@&g, ROOT_INO) == 1, "the root still lists one"
+    0
+
+[[test]]
+fn test_directory_refuses_bad_names() -> i32
+    let h: SipNames = sip()
+    var g: Vol = rooted()
+    let long: Vec<u8> = name_of(256, 97)
+    let edge: Vec<u8> = name_of(255, 97)
+    expect(refusal(create(@&g, @h, ROOT_INO, "", 2, @owner(), at(3))), Refusal.Name, "empty")
+    expect(refusal(create(@&g, @h, ROOT_INO, "a/b", 2, @owner(), at(3))), Refusal.Name, "slash")
+    expect(refusal(create(@&g, @h, ROOT_INO, ".", 2, @owner(), at(3))), Refusal.Name, "dot")
+    expect(refusal(create(@&g, @h, ROOT_INO, "..", 2, @owner(), at(3))), Refusal.Name, "dotdot")
+    expect(refusal(create(@&g, @h, ROOT_INO, long.as_view(), 2, @owner(), at(3))), Refusal.Name, "256 bytes")
+    let nul: Vec<u8> = name_of(3, 0)
+    expect(refusal(create(@&g, @h, ROOT_INO, nul.as_view(), 2, @owner(), at(3))), Refusal.Name, "NUL")
+    expect(refusal(create(@&g, @h, ROOT_INO, edge.as_view(), 2, @owner(), at(3))), Refusal.Done, "255 bytes")
+    expect(refusal(create(@&g, @h, ROOT_INO, "...", 3, @owner(), at(3))), Refusal.Done, "three dots are a name")
+    expect(refusal(rename(@&g, @h, ROOT_INO, "...", ROOT_INO, "..", at(4))), Refusal.Name, "rename onto dotdot")
+    0
+
+[[test]]
+fn test_directory_lookup_refusals() -> i32
+    let h: SipNames = sip()
+    var g: Vol = rooted()
+    made_file(@&g, @h, ROOT_INO, "f", 2)
+    assert absent(@&g, @h, ROOT_INO, "missing"), "not found"
+    match lookup(@&g, @h, 2, "x")
+        Ok(_) =>
+            assert false, "a file has no entries"
+        Err(e) =>
+            match e
+                NotADirectory(n) =>
+                    assert n == 2, "names the file"
+                _ =>
+                    assert false, "not a directory"
+    0
+
+[[test]]
+fn test_directory_readdir_pages_by_hash_cursor() -> i32
+    let h: SipNames = sip()
+    var g: Vol = rooted()
+    var seen: [20]i64 = [0; 20]
+    for i in 0..20
+        let name: Vec<u8> = name_of(1 + i % 3, (97 + i) as u8)
+        made_file(@&g, @h, ROOT_INO, name.as_view(), (10 + i) as u64)
+    committed(@&g)
+    var m: Vol = remounted(@&g)
+    var cursor: u64 = 0
+    var pages: i64 = 0
+    var last_hash: u64 = 0
+    loop
+        let page: DirPage = match readdir(@&m, ROOT_INO, cursor, 6)
+            Ok(p) => p
+            Err(_) =>
+                assert false, "readdir"
+                return 1
+        pages += 1
+        for i in 0..page.entries.len()
+            let e: @DirEntry = @page.entries[i]
+            assert e.hash >= last_hash, "hash order"
+            last_hash = e.hash
+            seen[(e.ino - 10) as i64] += 1
+        match page.next
+            Some(c) => cursor = c
+            None => break
+    assert pages >= 3, "twenty names take several pages of six"
+    for i in 0..20
+        assert seen[i] == 1, "each name once"
+    0
+
+# --- link, unlink ------------------------------------------------------------
+
+[[test]]
+fn test_directory_link_counts_and_last_unlink_removes_the_inode() -> i32
+    let h: SipNames = sip()
+    var g: Vol = rooted()
+    made_dir(@&g, @h, ROOT_INO, "d", 2)
+    made_file(@&g, @h, ROOT_INO, "f", 3)
+    match file_write(@&g, 3, 0, "hello".as_bytes(), at(3), RecordSize.standard())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+    expect(refusal(link(@&g, @h, 2, "g", 3, at(4))), Refusal.Done, "link")
+    expect(refusal(link(@&g, @h, ROOT_INO, "f", 3, at(4))), Refusal.Exists, "link onto a name")
+    expect(refusal(link(@&g, @h, ROOT_INO, "dd", 2, at(4))), Refusal.IsADirectory, "link a directory")
+    assert links_to(@&g, 3) == 2, "two Parent links"
+    committed(@&g)
+    var m: Vol = remounted(@&g)
+    assert child_of(@&m, @h, 2, "g") == 3, "the new name"
+    match file_stat(@&m, 3)
+        Ok(n) =>
+            assert n.links == 2, "link count"
+        Err(_) =>
+            assert false, "stat"
+    expect(refusal(unlink(@&m, @h, ROOT_INO, "f", at(5))), Refusal.Done, "unlink one name")
+    assert absent(@&m, @h, ROOT_INO, "f"), "f is gone"
+    assert child_of(@&m, @h, 2, "g") == 3, "g stays"
+    assert links_to(@&m, 3) == 1, "one Parent link"
+    match file_stat(@&m, 3)
+        Ok(n) =>
+            assert n.links == 1, "link count"
+        Err(_) =>
+            assert false, "stat"
+    expect(refusal(unlink(@&m, @h, 2, "g", at(6))), Refusal.Done, "unlink the last name")
+    assert gone(@&m, 3), "the inode goes with its last link"
+    assert links_to(@&m, 3) == 0, "no Parent link is left"
+    0
+
+[[test]]
+fn test_directory_unlink_refusals() -> i32
+    let h: SipNames = sip()
+    var g: Vol = rooted()
+    made_dir(@&g, @h, ROOT_INO, "d", 2)
+    expect(refusal(unlink(@&g, @h, ROOT_INO, "d", at(3))), Refusal.IsADirectory, "unlink a directory")
+    expect(refusal(unlink(@&g, @h, ROOT_INO, "x", at(3))), Refusal.NotFound, "unlink nothing")
+    assert child_of(@&g, @h, ROOT_INO, "d") == 2, "d stays"
+    0
+
+# --- rmdir -------------------------------------------------------------------
+
+[[test]]
+fn test_directory_rmdir_removes_only_an_empty_directory() -> i32
+    let h: SipNames = sip()
+    var g: Vol = rooted()
+    made_dir(@&g, @h, ROOT_INO, "d", 2)
+    made_file(@&g, @h, 2, "f", 3)
+    made_file(@&g, @h, ROOT_INO, "g", 4)
+    expect(refusal(rmdir(@&g, @h, ROOT_INO, "d", at(3))), Refusal.NotEmpty, "not empty")
+    expect(refusal(rmdir(@&g, @h, ROOT_INO, "g", at(3))), Refusal.NotADirectory, "a file")
+    expect(refusal(rmdir(@&g, @h, ROOT_INO, "x", at(3))), Refusal.NotFound, "nothing")
+    expect(refusal(unlink(@&g, @h, 2, "f", at(3))), Refusal.Done, "empty it")
+    expect(refusal(rmdir(@&g, @h, ROOT_INO, "d", at(4))), Refusal.Done, "rmdir")
+    committed(@&g)
+    var m: Vol = remounted(@&g)
+    assert absent(@&m, @h, ROOT_INO, "d"), "d is gone"
+    assert gone(@&m, 2), "its inode is gone"
+    assert links_to(@&m, 2) == 0, "and its Parent item"
+    0
+
+# --- rename ------------------------------------------------------------------
+
+[[test]]
+fn test_directory_rename_in_one_directory_and_across() -> i32
+    let h: SipNames = sip()
+    var g: Vol = rooted()
+    made_dir(@&g, @h, ROOT_INO, "d", 2)
+    made_file(@&g, @h, ROOT_INO, "f", 3)
+    expect(refusal(rename(@&g, @h, ROOT_INO, "f", ROOT_INO, "g", at(3))), Refusal.Done, "same directory")
+    assert absent(@&g, @h, ROOT_INO, "f"), "the old name is gone"
+    assert child_of(@&g, @h, ROOT_INO, "g") == 3, "the new name"
+    expect(refusal(rename(@&g, @h, ROOT_INO, "g", 2, "h", at(4))), Refusal.Done, "across directories")
+    committed(@&g)
+    var m: Vol = remounted(@&g)
+    assert absent(@&m, @h, ROOT_INO, "g"), "gone from the root"
+    assert child_of(@&m, @h, 2, "h") == 3, "in d"
+    assert links_to(@&m, 3) == 1, "one Parent link"
+    match links_of(@&m, 3)
+        Ok(v) =>
+            assert v[0].dir == 2, "the Parent item names d"
+            assert v[0].name.get(0) == 104, "and h"
+        Err(_) =>
+            assert false, "links_of"
+    0
+
+[[test]]
+fn test_directory_rename_replaces_a_file_and_frees_it() -> i32
+    let h: SipNames = sip()
+    var g: Vol = rooted()
+    made_file(@&g, @h, ROOT_INO, "a", 2)
+    made_file(@&g, @h, ROOT_INO, "b", 3)
+    expect(refusal(rename(@&g, @h, ROOT_INO, "a", ROOT_INO, "b", at(3))), Refusal.Done, "replace")
+    assert child_of(@&g, @h, ROOT_INO, "b") == 2, "b is a's inode"
+    assert gone(@&g, 3), "the replaced file is gone"
+    assert absent(@&g, @h, ROOT_INO, "a"), "a is gone"
+    assert names_in(@&g, ROOT_INO) == 1, "one name"
+    0
+
+[[test]]
+fn test_directory_rename_onto_another_name_of_the_same_inode_changes_nothing() -> i32
+    let h: SipNames = sip()
+    var g: Vol = rooted()
+    made_file(@&g, @h, ROOT_INO, "a", 2)
+    expect(refusal(link(@&g, @h, ROOT_INO, "b", 2, at(3))), Refusal.Done, "link")
+    expect(refusal(rename(@&g, @h, ROOT_INO, "a", ROOT_INO, "b", at(4))), Refusal.Done, "rename")
+    assert child_of(@&g, @h, ROOT_INO, "a") == 2, "a stays"
+    assert child_of(@&g, @h, ROOT_INO, "b") == 2, "b stays"
+    expect(refusal(rename(@&g, @h, ROOT_INO, "a", ROOT_INO, "a", at(5))), Refusal.Done, "onto itself")
+    assert links_to(@&g, 2) == 2, "two links"
+    0
+
+[[test]]
+fn test_directory_rename_of_directories() -> i32
+    let h: SipNames = sip()
+    var g: Vol = rooted()
+    made_dir(@&g, @h, ROOT_INO, "a", 2)
+    made_dir(@&g, @h, ROOT_INO, "b", 3)
+    made_dir(@&g, @h, 3, "c", 4)
+    made_file(@&g, @h, ROOT_INO, "f", 5)
+    expect(refusal(rename(@&g, @h, ROOT_INO, "a", ROOT_INO, "b", at(3))), Refusal.NotEmpty, "onto a full directory")
+    expect(refusal(rename(@&g, @h, ROOT_INO, "a", ROOT_INO, "f", at(3))), Refusal.NotADirectory, "onto a file")
+    expect(refusal(rename(@&g, @h, ROOT_INO, "f", ROOT_INO, "a", at(3))), Refusal.IsADirectory, "a file onto a directory")
+    expect(refusal(rename(@&g, @h, ROOT_INO, "b", 4, "x", at(3))), Refusal.Loop, "into itself")
+    expect(refusal(rename(@&g, @h, ROOT_INO, "b", 3, "x", at(3))), Refusal.Loop, "into its own entry")
+    expect(refusal(rename(@&g, @h, 3, "c", ROOT_INO, "a", at(4))), Refusal.Done, "an empty directory replaces one")
+    assert gone(@&g, 2), "the old a is gone"
+    assert child_of(@&g, @h, ROOT_INO, "a") == 4, "a is c"
+    match file_stat(@&g, 4)
+        Ok(n) =>
+            assert n.parent == ROOT_INO, "its parent moved"
+        Err(_) =>
+            assert false, "stat"
+    expect(refusal(rename(@&g, @h, ROOT_INO, "b", 4, "b", at(5))), Refusal.Done, "into a sibling")
+    match file_stat(@&g, 3)
+        Ok(n) =>
+            assert n.parent == 4, "b is below a now"
+        Err(_) =>
+            assert false, "stat"
+    expect(refusal(rename(@&g, @h, ROOT_INO, "a", 3, "z", at(6))), Refusal.Loop, "a above its destination")
+    committed(@&g)
+    var m: Vol = remounted(@&g)
+    assert child_of(@&m, @h, 4, "b") == 3, "after remount"
+    0
+
+[[test]]
+fn test_directory_rename_refusals_change_nothing() -> i32
+    let h: SipNames = sip()
+    var g: Vol = rooted()
+    made_file(@&g, @h, ROOT_INO, "a", 2)
+    expect(refusal(rename(@&g, @h, ROOT_INO, "x", ROOT_INO, "y", at(3))), Refusal.NotFound, "no source")
+    expect(refusal(rename(@&g, @h, 2, "a", ROOT_INO, "y", at(3))), Refusal.NotADirectory, "source parent a file")
+    expect(refusal(rename(@&g, @h, ROOT_INO, "a", 2, "y", at(3))), Refusal.NotADirectory, "target parent a file")
+    assert child_of(@&g, @h, ROOT_INO, "a") == 2, "a stays"
+    0
+
+# --- collisions --------------------------------------------------------------
+
+[[test]]
+fn test_directory_colliding_names_share_an_item_and_resolve() -> i32
+    let h: ByLen = collide()
+    var g: Vol = rooted()
+    made_file(@&g, @h, ROOT_INO, "aa", 2)
+    made_file(@&g, @h, ROOT_INO, "bb", 3)
+    made_file(@&g, @h, ROOT_INO, "cc", 4)
+    made_file(@&g, @h, ROOT_INO, "d", 5)
+    committed(@&g)
+    var m: Vol = remounted(@&g)
+    assert child_of(@&m, @h, ROOT_INO, "aa") == 2, "aa"
+    assert child_of(@&m, @h, ROOT_INO, "bb") == 3, "bb"
+    assert child_of(@&m, @h, ROOT_INO, "cc") == 4, "cc"
+    assert child_of(@&m, @h, ROOT_INO, "d") == 5, "d"
+    assert absent(@&m, @h, ROOT_INO, "ee"), "a colliding name that is not there"
+    assert names_in(@&m, ROOT_INO) == 4, "the listing has all four"
+    expect(refusal(create(@&m, @h, ROOT_INO, "bb", 9, @owner(), at(3))), Refusal.Exists, "a colliding duplicate")
+    expect(refusal(unlink(@&m, @h, ROOT_INO, "bb", at(4))), Refusal.Done, "unlink the middle one")
+    assert child_of(@&m, @h, ROOT_INO, "aa") == 2, "aa stays"
+    assert child_of(@&m, @h, ROOT_INO, "cc") == 4, "cc stays"
+    assert absent(@&m, @h, ROOT_INO, "bb"), "bb is gone"
+    expect(refusal(rename(@&m, @h, ROOT_INO, "aa", ROOT_INO, "cc", at(5))), Refusal.Done, "replace within the bucket")
+    assert child_of(@&m, @h, ROOT_INO, "cc") == 2, "cc is aa's inode"
+    assert gone(@&m, 4), "the replaced one is gone"
+    assert names_in(@&m, ROOT_INO) == 2, "cc and d"
+    0
+
+[[test]]
+fn test_directory_colliding_parent_items_keep_each_link() -> i32
+    let h: ByLen = collide()
+    var g: Vol = rooted()
+    made_dir(@&g, @h, ROOT_INO, "x", 2)
+    made_dir(@&g, @h, ROOT_INO, "y", 3)
+    made_file(@&g, @h, 2, "f", 4)
+    expect(refusal(link(@&g, @h, 3, "f", 4, at(3))), Refusal.Done, "same name in another directory")
+    expect(refusal(link(@&g, @h, 3, "g", 4, at(3))), Refusal.Done, "another name")
+    assert links_to(@&g, 4) == 3, "three links"
+    expect(refusal(unlink(@&g, @h, 3, "f", at(4))), Refusal.Done, "unlink one")
+    assert links_to(@&g, 4) == 2, "two left"
+    assert child_of(@&g, @h, 2, "f") == 4, "x/f stays"
+    assert child_of(@&g, @h, 3, "g") == 4, "y/g stays"
+    0
+
+[[test]]
+fn test_directory_a_full_item_refuses_and_changes_nothing() -> i32
+    let h: ByLen = collide()
+    var g: Vol = rooted()
+    var n: i64 = 0
+    var full: bool = false
+    while not full and n < 400
+        var name: Vec<u8> = name_of(10, 120)
+        name.set(0, (65 + n / 50) as u8)
+        name.set(1, (65 + n % 50) as u8)
+        let made: Refusal = refusal(create(@&g, @h, ROOT_INO, name.as_view(), (100 + n) as u64, @owner(), at(3)))
+        match made
+            Done =>
+                n += 1
+            Full =>
+                full = true
+            _ =>
+                assert false, "only Full ends the run"
+                return 1
+    assert full, "one item cannot hold 400 names"
+    assert gone(@&g, (100 + n) as u64), "the refused file was not made"
+    assert names_in(@&g, ROOT_INO) == n, "the listing is what was made"
+    0

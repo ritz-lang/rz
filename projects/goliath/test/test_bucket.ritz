@@ -1,0 +1,190 @@
+# Directory names, link keys and the bucket of a Dirent or Parent item
+# (docs/GOLIATH2_FORMAT.md 6).
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.endian { endian_read_u64_be }
+import goliath.bucket {
+    Entry, bucket_entries, bucket_find, bucket_find_link, bucket_with, bucket_without, bucket_max,
+    entry_name, entry_size
+}
+import goliath.inode { InodeKind }
+import goliath.names { NameError, NameHash, SipNames, name_check, NAME_MAX_LEN }
+import goliath.record { KIND_DIRENT, KIND_PARENT, link_key }
+
+[[test_helper]]
+fn made(bucket: @Vec<u8>, name: StrView, ino: u64, kind: InodeKind) -> Vec<u8>
+    match bucket_with(bucket[0..bucket.len()], name, ino, kind)
+        Some(b) => b
+        None =>
+            assert false, "the bucket has room"
+            vec_zeroed<u8>(0)
+
+[[test]]
+fn test_bucket_holds_entries_in_order_and_finds_each() -> i32
+    let empty: Vec<u8> = vec_zeroed<u8>(0)
+    let one: Vec<u8> = made(@empty, "ab", 7, InodeKind.File)
+    let two: Vec<u8> = made(@one, "c", 9, InodeKind.Directory)
+    assert two.len() == entry_size("ab") + entry_size("c"), "an entry is name_len, name, ino, kind"
+    match bucket_entries(two[0..two.len()])
+        Ok(all) =>
+            assert all.len() == 2, "two entries"
+            assert all.get(0).ino == 7, "first"
+            assert all.get(1).kind == InodeKind.Directory, "second"
+            let first: Entry = all.get(0)
+            assert entry_name(two[0..two.len()], @first).len == 2, "its name"
+        Err(_) =>
+            assert false, "parses"
+    match bucket_find(two[0..two.len()], "c")
+        Ok(found) =>
+            match found
+                Some(e) =>
+                    assert e.ino == 9, "c"
+                None =>
+                    assert false, "c is there"
+        Err(_) =>
+            assert false, "find"
+    match bucket_find(two[0..two.len()], "a")
+        Ok(found) =>
+            assert found.is_none(), "a prefix is not a name"
+        Err(_) =>
+            assert false, "find"
+    match bucket_find(empty[0..0], "a")
+        Ok(found) =>
+            assert found.is_none(), "an empty bucket holds none"
+        Err(_) =>
+            assert false, "find"
+    0
+
+[[test]]
+fn test_bucket_find_link_matches_name_and_directory() -> i32
+    let empty: Vec<u8> = vec_zeroed<u8>(0)
+    let one: Vec<u8> = made(@empty, "f", 4, InodeKind.Directory)
+    let two: Vec<u8> = made(@one, "f", 5, InodeKind.Directory)
+    match bucket_find_link(two[0..two.len()], "f", 5)
+        Ok(found) =>
+            match found
+                Some(e) =>
+                    assert e.at == one.len(), "the second entry"
+                None =>
+                    assert false, "found"
+        Err(_) =>
+            assert false, "find"
+    match bucket_find_link(two[0..two.len()], "f", 6)
+        Ok(found) =>
+            assert found.is_none(), "no such directory"
+        Err(_) =>
+            assert false, "find"
+    0
+
+[[test]]
+fn test_bucket_without_drops_one_entry() -> i32
+    let empty: Vec<u8> = vec_zeroed<u8>(0)
+    let a: Vec<u8> = made(@empty, "a", 1, InodeKind.File)
+    let b: Vec<u8> = made(@a, "bb", 2, InodeKind.File)
+    let c: Vec<u8> = made(@b, "c", 3, InodeKind.File)
+    match bucket_find(c[0..c.len()], "bb")
+        Ok(found) =>
+            match found
+                Some(e) =>
+                    let rest: Vec<u8> = bucket_without(c[0..c.len()], @e)
+                    assert rest.len() == c.len() - e.len, "shorter by the entry"
+                    match bucket_find(rest[0..rest.len()], "c")
+                        Ok(f) =>
+                            assert f.is_some(), "c stays"
+                        Err(_) =>
+                            assert false, "find"
+                    match bucket_find(rest[0..rest.len()], "bb")
+                        Ok(f) =>
+                            assert f.is_none(), "bb is gone"
+                        Err(_) =>
+                            assert false, "find"
+                None =>
+                    assert false, "found"
+        Err(_) =>
+            assert false, "find"
+    0
+
+[[test]]
+fn test_bucket_refuses_to_pass_its_item_and_rejects_corrupt_bytes() -> i32
+    var full: Vec<u8> = vec_zeroed<u8>(bucket_max() - 5)
+    assert bucket_with(full[0..full.len()], "abcdef", 1, InodeKind.File).is_none(), "past the item"
+    var bad: Vec<u8> = vec_zeroed<u8>(3)
+    bad.set(0, 9)
+    match bucket_entries(bad[0..3])
+        Ok(_) =>
+            assert false, "an entry that runs past the bucket"
+        Err(_) => pass
+    var zero_len: Vec<u8> = vec_zeroed<u8>(10)
+    match bucket_entries(zero_len[0..10])
+        Ok(_) =>
+            assert false, "a zero-length name"
+        Err(_) => pass
+    let none: Vec<u8> = vec_zeroed<u8>(0)
+    var bad_kind: Vec<u8> = made(@none, "a", 1, InodeKind.File)
+    bad_kind.set(bad_kind.len() - 1, 9)
+    match bucket_entries(bad_kind[0..bad_kind.len()])
+        Ok(_) =>
+            assert false, "an unknown kind"
+        Err(_) => pass
+    0
+
+[[test]]
+fn test_name_check_accepts_names_and_refuses_the_rest() -> i32
+    assert name_check("a").is_ok(), "one byte"
+    assert name_check("...").is_ok(), "three dots"
+    assert name_check("a b\tc").is_ok(), "any other byte"
+    match name_check("")
+        Ok(_) =>
+            assert false, "empty"
+        Err(e) =>
+            match e
+                Empty => pass
+                _ =>
+                    assert false, "Empty"
+    match name_check("..")
+        Ok(_) =>
+            assert false, "dotdot"
+        Err(e) =>
+            match e
+                Dots => pass
+                _ =>
+                    assert false, "Dots"
+    match name_check("a/b")
+        Ok(_) =>
+            assert false, "slash"
+        Err(e) =>
+            match e
+                BadByte => pass
+                _ =>
+                    assert false, "BadByte"
+    var long: Vec<u8> = vec_zeroed<u8>(NAME_MAX_LEN + 1)
+    for i in 0..long.len()
+        long.set(i, 97)
+    match name_check(long.as_view())
+        Ok(_) =>
+            assert false, "256 bytes"
+        Err(e) =>
+            match e
+                TooLong => pass
+                _ =>
+                    assert false, "TooLong"
+    0
+
+[[test]]
+fn test_sip_names_hash_depends_on_the_key_and_the_name() -> i32
+    let one: SipNames = SipNames { k0: 1, k1: 2 }
+    let other: SipNames = SipNames { k0: 3, k1: 2 }
+    assert one.hash("abc") == one.hash("abc"), "stable"
+    assert one.hash("abc") != one.hash("abd"), "by name"
+    assert one.hash("abc") != other.hash("abc"), "by key"
+    0
+
+[[test]]
+fn test_link_key_is_object_kind_offset_big_endian() -> i32
+    let k: [17]u8 = link_key(0x0102, KIND_DIRENT, 0x0A0B)
+    assert endian_read_u64_be(@k, 0) == 0x0102, "object"
+    assert k[8] == KIND_DIRENT, "kind"
+    assert endian_read_u64_be(@k, 9) == 0x0A0B, "offset"
+    assert KIND_PARENT == 2 and KIND_DIRENT == 4, "the format's numbers"
+    0
