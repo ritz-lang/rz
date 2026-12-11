@@ -52,6 +52,7 @@ here, and most of it does not compile. Two habits to drop first:
 | `x & 1 == 1` | `(x & 1) == 1`: bitwise operators bind looser than `==` | §7.4 |
 | `f(x)` lends `x` | a value never borrows itself: `f(@x)` for `@T`, `f(@&x)` for `@&T`, `*r` to read through one. Only a method receiver (`x.m()`) is lent for you | §13.3 |
 | `int main(int argc, char **argv)` | `pub fn main(args: Span<StrView>) -> i32` | §5.7 |
+| `unreachable!()`, `panic!`, a `_` arm that fakes a recovery from a state that can't happen | `_ => unreachable("why")`: stops with `file:line:col: unreachable: why`, fits any arm's type. For broken invariants only; bad input is a `Result` | §19.2 |
 | `#[test]`, `assert` anywhere | `[[test]]`; `assert` only in `[[test]]` / `[[test_helper]]` fns | S-ERR-4 |
 | `n as Color` | refused: `enum Color: u8` and `Color.from(n)` (an `Option`), or `match n` | §10.4 |
 

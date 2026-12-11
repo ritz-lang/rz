@@ -6239,6 +6239,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 if self.has_returned and not self.builder.block.is_terminated:
                     self.builder.unreachable()
                     return fn
+                # A tail that stopped the program (`unreachable()`) ended
+                # its block: there is nothing to return.
+                if self.builder.block.is_terminated and last_val is ir.Undefined:
+                    return fn
                 # A tail that yields no value at all (ir.Undefined): a match
                 # used as a statement, whose arms are assignments/`pass`. That
                 # is legal ONLY in a procedure, where the tail runs for effect
@@ -9070,8 +9074,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         has_returned but leaves its merge block open, holding a dummy value
         no path reaches.  That block ends in `unreachable` here, so the arm
         merges as a diverged one, not as an `i32 0` beside the other arm's
-        struct in the if's phi.
+        struct in the if's phi.  An arm that stopped the program (a call to
+        `unreachable`) ends its block and has no value either.
         """
+        if self.builder.block.is_terminated and value is ir.Undefined:
+            return None
         if not self.has_returned or self.builder.block.is_terminated:
             return value
         self.builder.unreachable()

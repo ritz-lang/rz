@@ -33,6 +33,7 @@ from name_resolver import (BUILTIN_GENERICS, BUILTIN_VARIANTS, INTRINSICS,
                            INT_OVERFLOW_PROBES, INT_WRAPPED_INTS, NEEDS_DROP,
                            NEEDS_DROP_SHAPE, NameResolver)
 from tail_value import arm_diverges
+import unreachable_call
 from typed import Typed
 from type_queries import FloatLitType, TypeQueriesMixin
 from type_refs import RefChecksMixin
@@ -913,6 +914,14 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 elif isinstance(expr.args[0], SIZEOF_VALUE_OPERANDS):
                     self._quiet_type(expr.args[0])
                 return rast.NamedType(expr.span, 'i64', [])
+
+            # unreachable("why") stops the program: it never yields, so it
+            # has the never type and fits any slot (§19.2).
+            if fn_name == unreachable_call.NAME:
+                bad = unreachable_call.shape_error(expr)
+                if bad is not None:
+                    self._error(bad[0], bad[1].span)
+                return rast.NamedType(expr.span, 'unknown', [])
 
             # needs_drop<T>() -> bool: T is move-only (§7.10).
             if fn_name == NEEDS_DROP:

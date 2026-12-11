@@ -4,7 +4,7 @@ LARB ruling (Aaron, 2026-11-15), extending R13 from match arms to statements.
 A statement can never run when it follows, in the same block, one that never
 lets control past it:
 
-* a `return`, `break` or `continue`;
+* a `return`, `break` or `continue`, or a call to the built-in `unreachable`;
 * an `if`/`else` (else-if chains and nested ifs too) whose every arm diverges;
 * a `match` whose every arm diverges;
 * a `loop`, or a `while` on the literal `true`, with no `break` that leaves it.
@@ -28,6 +28,7 @@ from typing import List, Optional
 import ritz_ast as rast
 from binder_names import _judged_fns
 from tail_value import _has_own_break
+from unreachable_call import is_unreachable_call
 
 MESSAGE = "unreachable code"
 
@@ -55,7 +56,7 @@ def _block_diverges(block) -> bool:
 
 
 def _expr_diverges(expr) -> bool:
-    if isinstance(expr, _LEAVES_EXPR):
+    if isinstance(expr, _LEAVES_EXPR) or is_unreachable_call(expr):
         return True
     if isinstance(expr, rast.Grouped):
         return _expr_diverges(expr.expr)

@@ -84,6 +84,7 @@ PYTHON_FILES = [
     "projects/ritz/ritz0/tokens.py",
     "projects/ritz/ritz0/trait_bounds.py",
     "projects/ritz/ritz0/typed.py",
+    "projects/ritz/ritz0/unreachable_call.py",
 ]
 
 # Python files a staged module names but the image leaves out: ritz0's compiler

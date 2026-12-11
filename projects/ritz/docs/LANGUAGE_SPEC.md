@@ -2406,7 +2406,8 @@ condition of a `while` counts as always true only when it is the literal
 
 A statement that can never run is an error, "unreachable code", located at the
 first such statement of its block (LARB, AGAST #2520). That is any statement
-that follows, in the same block, a `return`, `break` or `continue`; an
+that follows, in the same block, a `return`, `break`, `continue` or call to
+the built-in `unreachable` (§19.2); an
 `if`/`else` or a `match` whose every arm diverges; or a `loop` (or `while
 true`) with no `break` that leaves it. It extends R13, which requires every
 `match` arm to be reachable, to statements:
@@ -9135,6 +9136,7 @@ See `docs/STDLIB_REFERENCE.md` for the function-level reference.
 | `needs_drop<T>()` | Whether `T` is move-only, a constant ([§7.10](#710-needs-drop)) |
 | `assert cond` | Runtime check; exits 1 on failure. **`[[test]]` and `[[test_helper]]` functions only** |
 | `assert cond, "message"` | As above, naming what the check was for |
+| `unreachable()` / `unreachable("why")` | Stop at a state that can't happen; exits 1. Anywhere, and it never returns ([below](#unreachable)) |
 | `volatile_load(p)` / `volatile_store(p, v)` | Volatile access ([§18.4](#184-volatile-access)) |
 | `atomic_*(p, ..)` / `fence()` | Atomic access and fences ([§18.5](#185-atomics-and-fences)) |
 
@@ -9204,8 +9206,61 @@ fn main() -> i32
     return 0
 ```
 
-`print`, `eprint` and `format_into` are the only builtins that take a string,
-and they require a literal:
+#### unreachable
+
+`unreachable("why")` marks a state the program's own logic rules out: the
+`_` arm of a dispatcher whose router covers every case, say. Reaching it is a
+bug in the program, so it stops there rather than pretend to recover. It
+writes one line to stderr and exits with status 1:
+
+```text
+<file>:<line>:<col>: unreachable[: <why>]
+```
+
+located at the call. A freestanding target stops through its
+`ritz_platform_fatal` hook with the same message, as an integer overflow does
+(§7.1). Unlike `assert`, it is allowed in any function: it reports a broken
+invariant, not a failed test. Input the program doesn't control is never an
+invariant: a value from outside that can be wrong is a `Result` (S-RESULT-1).
+
+A call to `unreachable` never returns, so it diverges as `return` does
+(§6.1): it fits an arm of any type, a function whose tail it is needs no value
+after it, and a statement after it in the same block is unreachable code.
+The name is reserved, as `sizeof` is: a call `unreachable(..)` is always the
+built-in, so don't name a function `unreachable` (a method of that name is
+fine, since `x.unreachable()` is not the call).
+
+```ritz expect-runtime-error=".ritz:8:23: unreachable: Tag is not a text family\n"
+enum Family
+    Text
+    Tag
+
+fn text_width(f: Family) -> i32
+    match f
+        Family.Text => 1
+        Family.Tag => unreachable("Tag is not a text family")
+
+fn main() -> i32
+    text_width(Family.Tag)
+```
+
+```ritz expect-error="unreachable code"
+fn never() -> i32
+    unreachable()
+    0
+```
+
+The message is optional and, as for `assert`, a `"..."` literal: the line says
+what invariant broke, so it is fixed text, not a value. Anything else is a
+located error at the argument; a `c"..."` message is refused as `assert`'s is.
+
+```ritz expect-error='an unreachable message is a "..." literal: drop the `c`'
+fn main() -> i32
+    unreachable(c"gone")
+```
+
+`print`, `eprint` and `format_into` are the only other builtins that take a
+string, and they require a literal:
 
 ```ritz body expect-error="print() requires a single string literal argument"
 let s = "hi"

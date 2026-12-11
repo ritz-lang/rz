@@ -282,6 +282,12 @@ decides to exit. A library may end the process in two cases only, each marked
 - **The language says so.** `m[k]` on a missing key must not return (LARB R15,
   LANGUAGE_SPEC §7.8), so `index` ends the program with status 101.
 
+A broken invariant is not a failure to report: a state the library's own
+logic rules out, such as the `_` arm of a dispatcher whose router covers
+every case, is `unreachable("why")` (LANGUAGE_SPEC §19.2), not a made-up
+value that carries on. Nothing from outside the library is ever an
+invariant: bad input is still a `Result`.
+
 An `env_must`-style "get or die" helper belongs in the program, not the library.
 
 Report: `lib-exit`. Counts every `sys_exit(` outside `main`.

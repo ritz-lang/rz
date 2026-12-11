@@ -34,6 +34,7 @@ from builtin_types import PRIMITIVES, target_spelling
 from name_resolver import BUILTIN_GENERICS, NEEDS_DROP
 import ref_rules
 import future_rules
+import unreachable_call
 import main_abi
 import binder_names
 from emitter.common import (EmitError, InternalError, UnknownFunction,
@@ -207,6 +208,14 @@ class CallEmitter:
         # sizeof(T) / sizeof(expr) -> compile-time size in bytes (spec §7.9).
         if fname == 'sizeof':
             return ir.Constant(self.i64, self._sizeof_operand_size(call))
+
+        # unreachable("why"): a located stop; the block ends there (§19.2).
+        if fname == unreachable_call.NAME:
+            bad = unreachable_call.shape_error(call)
+            if bad is not None:
+                raise self._err(bad[0], bad[1].span)
+            self._emit_trap(call, unreachable_call.stop_message(call))
+            return ir.Undefined
 
         # needs_drop<T>() -> whether T is move-only, a constant (spec §7.10).
         if fname == NEEDS_DROP:

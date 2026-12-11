@@ -60,6 +60,7 @@ SOURCES = \
 	ast_stmt_syntax \
 	child_block \
 	ast_query \
+	unreachable_call \
 	async_ast \
 	async_try \
 	async_lower \

@@ -2,8 +2,8 @@
 
 A pure walk over the AST. `value_gap(body)` returns the node where control
 can complete without a value, or None when every path either yields a value
-or never arrives at the end at all (a `return`, a `while true` with no
-`break`).
+or never arrives at the end at all (a `return`, a call to `unreachable`, a
+`while true` with no `break`).
 
 It is called for functions that declare a return type, which is what keeps
 procedures out of it: a procedure's tail runs for effect, and ending in a
@@ -14,6 +14,7 @@ from dataclasses import fields, is_dataclass
 from typing import Optional
 
 import ritz_ast as rast
+from unreachable_call import is_unreachable_call
 
 
 def _has_own_break(node) -> bool:
@@ -57,7 +58,7 @@ def _block_diverges(block) -> bool:
 
 
 def _expr_diverges(expr) -> bool:
-    if isinstance(expr, rast.ReturnExpr):
+    if isinstance(expr, rast.ReturnExpr) or is_unreachable_call(expr):
         return True
     if isinstance(expr, rast.If):
         return (expr.else_block is not None
