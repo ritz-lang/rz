@@ -1,0 +1,314 @@
+# status: the bar under the view, and the face's moods.
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+
+import lib.input { Held, held_none }
+import lib.play { Game, GameKey, game_from_file }
+import lib.raster { draw_level }
+import lib.scene { Scene }
+import lib.patch { Canvas }
+import lib.sim { World, world_from_file }
+import lib.vitals { Bearing, Vitals }
+import lib.status { Face, STATUS_H, StatusArt, pain_bucket, view_height }
+
+const SCREEN_W: i64 = 320
+const SCREEN_H: i64 = 200
+const BAR_TOP: i64 = 168
+const STALE: u8 = 0xAA
+
+# Vanilla's face order: five pain rows of eight, then god mode and dead.
+const STRAIGHT: i64 = 0
+const TURN_RIGHT: i64 = 3
+const TURN_LEFT: i64 = 4
+const OUCH: i64 = 5
+const EVIL_GRIN: i64 = 6
+const RAMPAGE: i64 = 7
+const FACE_STRIDE: i64 = 8
+const DEAD: i64 = 41
+
+# tools/status_golden.py: the 32 status rows of a 320 by 200 frame.
+const GOLDEN_START: u64 = 188642019822381224
+const GOLDEN_WOUNDED: u64 = 16097087087799360888
+const GOLDEN_SHOT: u64 = 10621114107511247228
+const GOLDEN_DEAD: u64 = 17449484048860604245
+
+fn calm(health: i64) -> Vitals
+    Vitals {
+        health: health,
+        armor: 0,
+        bullets: 50,
+        shells: 0,
+        shotgun: false,
+        blue: false,
+        yellow: false,
+        red: false,
+        damage_count: 0,
+        bonus_count: 0,
+        attacker: None,
+        firing: false,
+    }
+
+fn hit(health: i64, damage: i64, from: Option<Bearing>) -> Vitals
+    var v: Vitals = calm(health)
+    v.damage_count = damage
+    v.attacker = from
+    v
+
+fn ticked(face: @&Face, v: Vitals, tics: i64)
+    for _ in 0..tics
+        face.tic(@v)
+
+# FNV-1a over the rows from `first` to the bottom of a 320-wide frame.
+fn rows_hash(color: @Vec<u8>, first: i64) -> u64
+    var h: u64 = 14695981039346656037
+    for i in (first * SCREEN_W * 4)..color.len
+        h = (h ^ (color.get(i) as u64)) *% 1099511628211
+    h
+
+[[test_helper]]
+fn loaded() -> World
+    match world_from_file("test/fixtures/e1m1.wad")
+        Ok(world) => world
+        Err(_) =>
+            assert false, "e1m1 loads"
+            world_from_file("test/fixtures/e1m1.wad").unwrap()
+
+[[test_helper]]
+fn art_of(world: @World) -> StatusArt
+    match StatusArt.new(world)
+        Some(art) => art
+        None =>
+            assert false, "the art table fits"
+            StatusArt.new(world).unwrap()
+
+[[test_helper]]
+fn canvas_of(world: @World, color: @Vec<u8>, width: i64, height: i64) -> Canvas
+    let palette: [u8] = span_from_vec<u8>(@world.palette)
+    match Canvas.new(span_from_vec<u8>(color), width, height, palette)
+        Some(c) => c
+        None =>
+            assert false, "the frame and palette fit"
+            Canvas.new(span_from_vec<u8>(color), width, height, palette).unwrap()
+
+[[test_helper]]
+fn bar_hash(world: @World, v: @Vitals, face: i64) -> u64
+    let art: StatusArt = art_of(world)
+    var color: Vec<u8> = vec_zeroed<u8>(SCREEN_W * SCREEN_H * 4)
+    span_from_vec<u8>(@color).fill(STALE)
+    var canvas: Canvas = canvas_of(world, @color, SCREEN_W, SCREEN_H)
+    assert art.draw(world, v, face, @&canvas)
+    assert color.get(0) == STALE, "the view above the bar is left alone"
+    rows_hash(@color, BAR_TOP)
+
+[[test]]
+fn test_view_height_leaves_vanillas_32_rows_on_the_screen() -> i32
+    assert STATUS_H == 32
+    assert view_height(SCREEN_W, SCREEN_H) == 168
+    assert view_height(640, 400) == 368, "a taller frame keeps the bar 32 rows"
+    assert view_height(160, 100) == 100, "a frame narrower than the bar has none"
+    assert view_height(SCREEN_W, 199) == 199, "a frame shorter than the screen has none"
+    0
+
+# ST_calcPainOffset: (100 - min(health, 100)) * 5 / 101.
+[[test]]
+fn test_pain_bucket_follows_vanillas_five_rows() -> i32
+    assert pain_bucket(200) == 0
+    assert pain_bucket(100) == 0
+    assert pain_bucket(80) == 0
+    assert pain_bucket(79) == 1
+    assert pain_bucket(60) == 1
+    assert pain_bucket(59) == 2
+    assert pain_bucket(40) == 2
+    assert pain_bucket(39) == 3
+    assert pain_bucket(20) == 3
+    assert pain_bucket(19) == 4
+    assert pain_bucket(1) == 4
+    assert pain_bucket(0) == 4
+    assert pain_bucket(-5) == 4
+    0
+
+# A straight face is held 17 tics, then picked again by M_Random % 3:
+# rndtable[1] is 8, rndtable[18] 80 and rndtable[35] 249.
+[[test]]
+fn test_face_looks_around_every_half_second() -> i32
+    var face: Face = Face.new()
+    ticked(@&face, calm(100), 1)
+    assert face.index() == STRAIGHT + 2
+    ticked(@&face, calm(100), 33)
+    assert face.index() == STRAIGHT + 2, "tic 18 picks the same face again"
+    ticked(@&face, calm(100), 1)
+    assert face.index() == STRAIGHT + 0, "tic 35 looks the other way"
+    0
+
+[[test]]
+fn test_face_row_follows_health() -> i32
+    var face: Face = Face.new()
+    ticked(@&face, calm(50), 1)
+    assert face.index() == 2 * FACE_STRIDE + 2
+    0
+
+[[test]]
+fn test_face_is_dead_at_no_health() -> i32
+    var face: Face = Face.new()
+    ticked(@&face, calm(100), 1)
+    ticked(@&face, hit(0, 30, Some(Bearing.Ahead)), 1)
+    assert face.index() == DEAD
+    ticked(@&face, calm(0), 40)
+    assert face.index() == DEAD, "the dead face stays"
+    0
+
+[[test]]
+fn test_face_turns_toward_who_hurt_it() -> i32
+    var ahead: Face = Face.new()
+    ticked(@&ahead, calm(100), 1)
+    ticked(@&ahead, hit(90, 10, Some(Bearing.Ahead)), 1)
+    assert ahead.index() == RAMPAGE, "shot from in front"
+    var left: Face = Face.new()
+    ticked(@&left, calm(100), 1)
+    ticked(@&left, hit(90, 10, Some(Bearing.Left)), 1)
+    assert left.index() == TURN_LEFT
+    var right: Face = Face.new()
+    ticked(@&right, calm(80), 1)
+    ticked(@&right, hit(70, 10, Some(Bearing.Right)), 1)
+    assert right.index() == FACE_STRIDE + TURN_RIGHT, "on the row of the health left"
+    0
+
+# More than 20 health lost in one tic is the ouch face, whoever did it.
+[[test]]
+fn test_face_says_ouch_at_a_big_hit() -> i32
+    var face: Face = Face.new()
+    ticked(@&face, calm(100), 1)
+    ticked(@&face, hit(70, 30, Some(Bearing.Left)), 1)
+    assert face.index() == FACE_STRIDE + OUCH
+    var alone: Face = Face.new()
+    ticked(@&alone, calm(100), 1)
+    ticked(@&alone, hit(79, 21, None), 1)
+    assert alone.index() == FACE_STRIDE + OUCH, "hurt by nobody"
+    var small: Face = Face.new()
+    ticked(@&small, calm(100), 1)
+    ticked(@&small, hit(80, 20, None), 1)
+    assert small.index() == RAMPAGE, "20 is not a big hit"
+    0
+
+[[test]]
+fn test_face_grins_at_a_new_weapon_for_two_seconds() -> i32
+    var face: Face = Face.new()
+    ticked(@&face, calm(100), 1)
+    var armed: Vitals = calm(100)
+    armed.shotgun = true
+    armed.bonus_count = 6
+    ticked(@&face, armed, 1)
+    assert face.index() == EVIL_GRIN
+    ticked(@&face, armed, 69)
+    assert face.index() == EVIL_GRIN, "held 70 tics"
+    ticked(@&face, armed, 1)
+    assert face.index() != EVIL_GRIN, "the shotgun is not new any more"
+    var bonus: Face = Face.new()
+    ticked(@&bonus, calm(100), 1)
+    var clip: Vitals = calm(100)
+    clip.bonus_count = 6
+    ticked(@&bonus, clip, 1)
+    assert bonus.index() != EVIL_GRIN, "ammo is no weapon"
+    0
+
+[[test]]
+fn test_face_rampages_after_two_seconds_of_fire() -> i32
+    var face: Face = Face.new()
+    var firing: Vitals = calm(100)
+    firing.firing = true
+    ticked(@&face, firing, 70)
+    assert face.index() != RAMPAGE
+    ticked(@&face, firing, 1)
+    assert face.index() == RAMPAGE
+    ticked(@&face, firing, 5)
+    assert face.index() == RAMPAGE, "held while the trigger is"
+    ticked(@&face, calm(100), 1)
+    assert face.index() != RAMPAGE, "let go, it looks around again"
+    0
+
+[[test]]
+fn test_status_bar_matches_vanilla_at_the_start() -> i32
+    let world: World = loaded()
+    let v: Vitals = world.vitals()
+    assert v.health == 100
+    assert v.armor == 0
+    assert v.bullets == 50
+    assert bar_hash(@world, @v, 0) == GOLDEN_START
+    0
+
+[[test]]
+fn test_status_bar_matches_vanilla_wounded_with_keys_and_shotgun() -> i32
+    let world: World = loaded()
+    var v: Vitals = calm(57)
+    v.bullets = 123
+    v.shells = 8
+    v.shotgun = true
+    v.blue = true
+    v.yellow = true
+    assert bar_hash(@world, @v, 2 * FACE_STRIDE + 1) == GOLDEN_WOUNDED
+    0
+
+[[test]]
+fn test_status_bar_matches_vanilla_dead() -> i32
+    let world: World = loaded()
+    var v: Vitals = calm(0)
+    v.bullets = 7
+    v.yellow = true
+    assert bar_hash(@world, @v, DEAD) == GOLDEN_DEAD
+    0
+
+[[test]]
+fn test_status_bar_refuses_a_frame_without_room_for_it() -> i32
+    let world: World = loaded()
+    let art: StatusArt = art_of(@world)
+    let v: Vitals = world.vitals()
+    var small: Vec<u8> = vec_zeroed<u8>(160 * 100 * 4)
+    var narrow: Canvas = canvas_of(@world, @small, 160, 100)
+    assert not art.draw(@world, @v, 0, @&narrow)
+    var color: Vec<u8> = vec_zeroed<u8>(SCREEN_W * SCREEN_H * 4)
+    var screen: Canvas = canvas_of(@world, @color, SCREEN_W, SCREEN_H)
+    assert not art.draw(@world, @v, -1, @&screen), "no face -1"
+    assert not art.draw(@world, @v, 42, @&screen), "no face 42"
+    0
+
+# Play at 320 by 200: the view is 168 rows and the bar is under it.
+[[test]]
+fn test_play_frame_is_the_view_over_the_bar() -> i32
+    match game_from_file("test/fixtures/e1m1.wad")
+        Err(_) =>
+            assert false, "e1m1 loads"
+        Ok(opened) =>
+            var game: Game = opened
+            game.on_key(GameKey.Enter)
+            var color: Vec<u8> = vec_zeroed<u8>(SCREEN_W * SCREEN_H * 4)
+            assert game.draw(span_from_vec<u8>(@color), SCREEN_W, SCREEN_H)
+            assert rows_hash(@color, BAR_TOP) == GOLDEN_START
+            let world: World = loaded()
+            let scene: Scene = Scene.new(@world)
+            var view: Vec<u8> = vec_zeroed<u8>(SCREEN_W * BAR_TOP * 4)
+            assert draw_level(@world, @scene, span_from_vec<u8>(@view), SCREEN_W, BAR_TOP)
+            var same: bool = true
+            for i in 0..view.len
+                if view.get(i) != color.get(i)
+                    same = false
+            assert same, "the rows above the bar are the 168-row view"
+    0
+
+# One tic of fire: the bar shows 49 bullets and the face's first look.
+[[test]]
+fn test_play_bar_shows_the_sim_as_it_runs() -> i32
+    match game_from_file("test/fixtures/e1m1.wad")
+        Err(_) =>
+            assert false, "e1m1 loads"
+        Ok(opened) =>
+            var game: Game = opened
+            game.on_key(GameKey.Enter)
+            var fire: Held = held_none()
+            fire.ctrl = true
+            game.tic(fire)
+            assert game.bullets() == 49
+            var color: Vec<u8> = vec_zeroed<u8>(SCREEN_W * SCREEN_H * 4)
+            assert game.draw(span_from_vec<u8>(@color), SCREEN_W, SCREEN_H)
+            assert rows_hash(@color, BAR_TOP) == GOLDEN_SHOT
+    0

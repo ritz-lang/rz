@@ -1,0 +1,194 @@
+# patch: a column-format picture, decoded once and drawn with its offsets.
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+
+import lib.patch { Canvas, Patch, PatchError }
+import lib.sim { World, world_from_file }
+
+const PALETTE_BYTES: i64 = 768
+const STALE: u8 = 0xAA
+
+# Two columns, three rows, origin one right and two down of its corner.
+# Column 0 is one post of rows 0 and 1 (indices 5, 6); column 1 is one post
+# of rows 1 and 2 (indices 7, 8).
+const SMALL: [30]u8 = [
+    2, 0, 3, 0, 1, 0, 2, 0,
+    16, 0, 0, 0, 23, 0, 0, 0,
+    0, 2, 0, 5, 6, 0, 255,
+    1, 2, 0, 7, 8, 0, 255,
+]
+
+const NO_NAME: [8]u8 = [0, 0, 0, 0, 0, 0, 0, 0]
+
+fn small_bytes(len: i64) -> Vec<u8>
+    var bytes: Vec<u8> = vec_zeroed<u8>(len)
+    for i in 0..len
+        bytes.set(i, SMALL[i])
+    bytes
+
+[[test_helper]]
+fn decoded(bytes: @Vec<u8>) -> Patch
+    match Patch.decode(NO_NAME, span_from_vec<u8>(bytes))
+        Ok(patch) => patch
+        Err(_) =>
+            assert false, "the patch decodes"
+            Patch.decode(NO_NAME, span_from_vec<u8>(bytes)).unwrap()
+
+fn refusal(bytes: @Vec<u8>) -> Option<PatchError>
+    match Patch.decode(NO_NAME, span_from_vec<u8>(bytes))
+        Ok(_) => None
+        Err(e) => Some(e)
+
+# Palette entry `i` is (i, i + 1, i + 2), each byte wrapped.
+fn ramp_palette() -> Vec<u8>
+    var palette: Vec<u8> = vec_zeroed<u8>(PALETTE_BYTES)
+    for i in 0..PALETTE_BYTES
+        palette.set(i, ((i / 3 + i % 3) & 255) as u8)
+    palette
+
+[[test_helper]]
+fn assert_index(color: @Vec<u8>, width: i64, x: i64, y: i64, index: u8)
+    let at: i64 = (y * width + x) * 4
+    assert color.get(at) == index
+    assert color.get(at + 1) == index + 1
+    assert color.get(at + 2) == index + 2
+    assert color.get(at + 3) == 255
+
+[[test_helper]]
+fn assert_untouched(color: @Vec<u8>, width: i64, x: i64, y: i64)
+    let at: i64 = (y * width + x) * 4
+    assert color.get(at) == STALE
+    assert color.get(at + 3) == STALE
+
+[[test]]
+fn test_patch_decode_reads_size_offsets_and_posts() -> i32
+    let bytes: Vec<u8> = small_bytes(30)
+    let patch: Patch = decoded(@bytes)
+    assert patch.width == 2
+    assert patch.height == 3
+    assert patch.left == 1
+    assert patch.top == 2
+    assert patch.index_at(0, 0).unwrap_or(0) == 5
+    assert patch.index_at(0, 1).unwrap_or(0) == 6
+    assert patch.index_at(0, 2).is_none(), "below column 0's post is transparent"
+    assert patch.index_at(1, 0).is_none(), "above column 1's post is transparent"
+    assert patch.index_at(1, 1).unwrap_or(0) == 7
+    assert patch.index_at(1, 2).unwrap_or(0) == 8
+    assert patch.index_at(2, 0).is_none(), "past the right edge"
+    assert patch.index_at(0, -1).is_none(), "above the top"
+    0
+
+[[test]]
+fn test_patch_decode_refuses_each_malformed_lump() -> i32
+    let short: Vec<u8> = small_bytes(7)
+    assert refusal(@short).unwrap_or(PatchError.NoMem) == PatchError.Short
+    var no_table: Vec<u8> = small_bytes(30)
+    no_table.set(0, 200)
+    assert refusal(@no_table).unwrap_or(PatchError.NoMem) == PatchError.Short
+    var flat: Vec<u8> = small_bytes(30)
+    flat.set(0, 0)
+    assert refusal(@flat).unwrap_or(PatchError.NoMem) == PatchError.BadSize
+    var stray: Vec<u8> = small_bytes(30)
+    stray.set(12, 99)
+    assert refusal(@stray).unwrap_or(PatchError.NoMem) == PatchError.BadColumn
+    let unended: Vec<u8> = small_bytes(29)
+    assert refusal(@unended).unwrap_or(PatchError.NoMem) == PatchError.BadPost
+    var overrun: Vec<u8> = small_bytes(30)
+    overrun.set(24, 9)
+    assert refusal(@overrun).unwrap_or(PatchError.NoMem) == PatchError.BadPost
+    0
+
+[[test]]
+fn test_canvas_draws_opaque_posts_less_the_patch_offsets() -> i32
+    let bytes: Vec<u8> = small_bytes(30)
+    let patch: Patch = decoded(@bytes)
+    let palette: Vec<u8> = ramp_palette()
+    var color: Vec<u8> = vec_zeroed<u8>(4 * 4 * 4)
+    span_from_vec<u8>(@color).fill(STALE)
+    match Canvas.new(span_from_vec<u8>(@color), 4, 4, span_from_vec<u8>(@palette))
+        Some(c) =>
+            var canvas: Canvas = c
+            canvas.draw(@patch, 2, 3)
+        None =>
+            assert false, "a 4 by 4 canvas"
+    assert_index(@color, 4, 1, 1, 5)
+    assert_index(@color, 4, 1, 2, 6)
+    assert_untouched(@color, 4, 1, 3)
+    assert_untouched(@color, 4, 2, 1)
+    assert_index(@color, 4, 2, 2, 7)
+    assert_index(@color, 4, 2, 3, 8)
+    assert_untouched(@color, 4, 0, 0)
+    0
+
+[[test]]
+fn test_canvas_clips_a_patch_at_its_edges() -> i32
+    let bytes: Vec<u8> = small_bytes(30)
+    let patch: Patch = decoded(@bytes)
+    let palette: Vec<u8> = ramp_palette()
+    var color: Vec<u8> = vec_zeroed<u8>(4 * 4 * 4)
+    span_from_vec<u8>(@color).fill(STALE)
+    match Canvas.new(span_from_vec<u8>(@color), 4, 4, span_from_vec<u8>(@palette))
+        Some(c) =>
+            var canvas: Canvas = c
+            canvas.draw(@patch, 4, 5)
+            canvas.draw(@patch, -100, -100)
+        None =>
+            assert false, "a 4 by 4 canvas"
+    assert_index(@color, 4, 3, 3, 5)
+    var drawn: i64 = 0
+    for px in 0..(color.len / 4)
+        if color.get(px * 4) != STALE
+            drawn += 1
+    assert drawn == 1, "only the corner pixel lands"
+    0
+
+[[test]]
+fn test_canvas_refuses_a_short_frame_or_palette() -> i32
+    let palette: Vec<u8> = ramp_palette()
+    var color: Vec<u8> = vec_zeroed<u8>(4 * 4 * 4)
+    assert Canvas.new(span_from_vec<u8>(@color), 4, 5, span_from_vec<u8>(@palette)).is_none()
+    let short: Vec<u8> = vec_zeroed<u8>(PALETTE_BYTES - 1)
+    assert Canvas.new(span_from_vec<u8>(@color), 4, 4, span_from_vec<u8>(@short)).is_none()
+    assert Canvas.new(span_from_vec<u8>(@color), 4, 4, span_from_vec<u8>(@palette)).is_some()
+    0
+
+# STBAR from Freedoom 0.13.0: 320 by 32, no offsets, every pixel opaque.
+[[test]]
+fn test_stbar_decodes_from_the_fixture() -> i32
+    match world_from_file("test/fixtures/e1m1.wad")
+        Err(_) =>
+            assert false, "e1m1 loads"
+        Ok(world) =>
+            match world.hud_patch("STBAR")
+                None =>
+                    assert false, "the wad has STBAR"
+                Some(i) =>
+                    let bar: @Patch = @world.hud[i]
+                    assert bar.width == 320
+                    assert bar.height == 32
+                    assert bar.left == 0
+                    assert bar.top == 0
+                    assert bar.index_at(0, 0).unwrap_or(0) == 103
+                    assert bar.index_at(100, 10).unwrap_or(0) == 107
+                    assert bar.index_at(319, 31).unwrap_or(0) == 6
+            match world.hud_patch("STFST00")
+                None =>
+                    assert false, "the wad has the first face"
+                Some(i) =>
+                    let face: @Patch = @world.hud[i]
+                    assert face.width == 24
+                    assert face.height == 29
+                    assert face.left == -5
+                    assert face.top == -2
+            assert world.hud_patch("STNOPE").is_none(), "a name the wad lacks"
+            match world.hud_patch("STTNUM1")
+                None =>
+                    assert false, "the wad has STTNUM1"
+                Some(i) =>
+                    let one: @Patch = @world.hud[i]
+                    assert one.is_named("STTNUM1")
+                    assert not one.is_named("STTNUM"), "a prefix is not the name"
+                    assert not one.is_named("STTNUM10"), "nor a longer one"
+                    assert not one.is_named("STTNUM123"), "past eight letters"
+    0
