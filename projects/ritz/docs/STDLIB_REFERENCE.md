@@ -3712,9 +3712,12 @@ fn open_vm() -> i32
 
 **Module**: `ritzlib.pcm`
 
-PCM playback on the HD Audio output, as a `Result`: Harland's PcmPlay (234)
-plays one buffer of 48 kHz 16-bit stereo to its end. Linux has no device
-behind this API and answers ENODEV.
+PCM playback on the HD Audio output, as a `Result`: 48 kHz 16-bit stereo,
+4 bytes a frame. `pcm_play` plays one buffer to its end (Harland's
+PcmPlay). `pcm_open` gives a `PcmStream` that a player writes into as
+room appears, with no gap between writes, and drains or drops on close
+(PcmOpen, PcmWrite, PcmStatus, PcmClose). Linux has no device behind this
+API and answers ENODEV.
 
 ```ritz
 import ritzlib.pcm
@@ -3726,11 +3729,27 @@ fn play_silence() -> i32
     match pcm_play(@buf)
         Ok(_) => 0
         Err(_) => 1
+
+# Stream `blocks` copies of `block` back to back, then let them play out.
+fn stream_blocks(block: Span<u8>, blocks: i64) -> Result<(), Errno>
+    var out: PcmStream = pcm_open()?
+    for _ in 0..blocks
+        out.write_all(block)?
+    out.drain()
 ```
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `pcm_play` | `fn(pcm: Span<u8>) -> Result<i64, Errno>` | Play `pcm` and return the bytes played. `Inval`: empty, larger than the device window, or not whole 128-byte units. `Other(19)` (ENODEV): no output, and always on Linux. `Io`: the stream did not complete |
+| `pcm_play` | `fn(pcm: Span<u8>) -> Result<i64, Errno>` | Play `pcm` and return the bytes played. `Inval`: empty or not whole frames. `Other(16)` (EBUSY): another process has the stream. `Other(19)` (ENODEV): no output, and always on Linux. `Io`: the device stopped playing |
+| `pcm_open` | `fn() -> Result<PcmStream, Errno>` | Open the output stream, silent until the first write. `Other(16)` (EBUSY), `Other(19)` (ENODEV) as above |
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `PcmStream.write` | `fn(self: @&PcmStream, pcm: Span<u8>) -> Result<i64, Errno>` | Queue what fits now: the bytes taken, 0 when the ring is full. `Inval`: not whole frames. `Io`: the device stopped |
+| `PcmStream.write_all` | `fn(self: @&PcmStream, pcm: Span<u8>) -> Result<i64, Errno>` | Queue all of `pcm`, waiting for room; short only when the process is being killed |
+| `PcmStream.status` | `fn(self: @PcmStream) -> Result<PcmStatus, Errno>` | `played` and `queued` frames, and `underruns`: times the device ran out and played silence |
+| `PcmStream.drain` | `fn(self: @&PcmStream) -> Result<(), Errno>` | Play what is queued to its end, then close. `Io`: the device stopped first |
+| `PcmStream.close` | `fn(self: @&PcmStream) -> Result<(), Errno>` | Stop now and close. Dropping an open `PcmStream` does this |
 
 ---
 

@@ -1,0 +1,139 @@
+# The cyclic PCM buffer's bookkeeping (docs/HDA.md "Streaming").
+import hda_abi.pcm_ring { PcmRing, RingRun }
+
+const SIZE: i64 = 1024
+
+[[test]]
+fn test_pcm_ring_starts_empty_with_all_room() -> i32
+    let r = PcmRing.new(SIZE)
+    assert r.queued() == 0, "nothing queued"
+    assert r.room() == SIZE, "the whole ring is room"
+    assert r.played() == 0, "nothing played"
+    assert r.underruns() == 0, "no underrun"
+    0
+
+[[test]]
+fn test_pcm_ring_queue_takes_only_the_room() -> i32
+    var r = PcmRing.new(SIZE)
+    let first: RingRun = r.queue(800)
+    assert first.at == 0, "the first write lands at the start"
+    assert first.len == 800, "it fits"
+    assert first.wrapped == 0, "and does not wrap"
+    let second: RingRun = r.queue(800)
+    assert second.at == 800, "the next write follows it"
+    assert second.len == 224, "only the room is taken"
+    assert second.wrapped == 0, "the room ends at the ring's end"
+    assert r.room() == 0, "full"
+    assert r.queue(4).taken() == 0, "a full ring takes nothing"
+    0
+
+[[test]]
+fn test_pcm_ring_queue_wraps_past_the_end() -> i32
+    var r = PcmRing.new(SIZE)
+    r.queue(1000)
+    r.advance(600)
+    let run: RingRun = r.queue(400)
+    assert run.at == 1000, "it starts where the last write ended"
+    assert run.len == 24, "up to the ring's end"
+    assert run.wrapped == 376, "the rest from offset 0"
+    assert run.taken() == 400, "all of it"
+    assert r.queued() == 800, "400 still queued and 400 more"
+    0
+
+[[test]]
+fn test_pcm_ring_advance_reports_the_consumed_run() -> i32
+    var r = PcmRing.new(SIZE)
+    r.queue(1024)
+    let a: RingRun = r.advance(300)
+    assert a.at == 0, "consumed from the start"
+    assert a.len == 300, "300 bytes"
+    assert r.played() == 300, "played counts them"
+    assert r.room() == 300, "and they are room again"
+    let b: RingRun = r.advance(100)
+    assert b.at == 300, "the position wrapped: the run starts at the last one"
+    assert b.len == 724, "to the end"
+    assert b.wrapped == 100, "and on from 0"
+    assert r.played() == 1124, "played is the total, past one lap"
+    0
+
+[[test]]
+fn test_pcm_ring_same_position_consumes_nothing() -> i32
+    var r = PcmRing.new(SIZE)
+    r.queue(512)
+    r.advance(256)
+    assert r.advance(256).taken() == 0, "no movement, nothing consumed"
+    assert r.played() == 256, "played unchanged"
+    0
+
+[[test]]
+fn test_pcm_ring_position_outside_the_ring_is_ignored() -> i32
+    var r = PcmRing.new(SIZE)
+    r.queue(512)
+    assert r.advance(SIZE).taken() == 0, "the ring's length is not a position"
+    assert r.advance(-4).taken() == 0, "nor is a negative one"
+    assert r.played() == 0, "played unchanged"
+    0
+
+[[test]]
+fn test_pcm_ring_starved_once_played_passes_queued() -> i32
+    var r = PcmRing.new(SIZE)
+    r.queue(256)
+    r.advance(200)
+    assert not r.starved(), "200 of 256 played"
+    r.advance(256)
+    assert not r.starved(), "exactly what was queued"
+    r.advance(400)
+    assert r.starved(), "past it: the device played silence"
+    assert r.queued() == 0, "queued never goes negative"
+    0
+
+[[test]]
+fn test_pcm_ring_resync_counts_the_underrun_and_moves_the_writer() -> i32
+    var r = PcmRing.new(SIZE)
+    r.queue(256)
+    r.advance(400)
+    r.resync()
+    assert r.underruns() == 1, "one underrun"
+    assert not r.starved(), "the writer caught up"
+    assert r.queued() == 0, "nothing queued"
+    assert r.room() == SIZE, "the whole ring"
+    let run: RingRun = r.queue(8)
+    assert run.at == 400, "the next write lands where the device is"
+    0
+
+[[test]]
+fn test_pcm_ring_resync_when_not_starved_changes_nothing() -> i32
+    var r = PcmRing.new(SIZE)
+    r.queue(256)
+    r.advance(100)
+    r.resync()
+    assert r.underruns() == 0, "no underrun"
+    assert r.queued() == 156, "the queue stays"
+    0
+
+[[test]]
+fn test_pcm_ring_drained_waits_for_the_tail() -> i32
+    var r = PcmRing.new(SIZE)
+    r.queue(256)
+    r.advance(256)
+    assert not r.drained(128), "the queue played, the tail has not"
+    r.advance(384)
+    assert r.drained(128), "the tail played too"
+    0
+
+[[test]]
+fn test_pcm_ring_one_dry_spell_is_one_underrun() -> i32
+    var r = PcmRing.new(SIZE)
+    r.queue(256)
+    r.advance(300)
+    r.resync()
+    r.advance(400)
+    r.resync()
+    r.advance(500)
+    r.resync()
+    assert r.underruns() == 1, "the device stayed dry: one underrun"
+    r.queue(16)
+    r.advance(520)
+    r.resync()
+    assert r.underruns() == 2, "a write ended the spell; running dry again is another"
+    0

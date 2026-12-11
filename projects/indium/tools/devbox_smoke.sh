@@ -14,6 +14,8 @@
 #   ls /lib                       -> ritz_start.o, linker_pie.ld, isr_stubs.s, isr_stubs.linux.o
 #   jamz; echo $?                 -> the 1 kHz tone line, no play failure, 0: the
 #                                    HD Audio driver plays on this machine
+#   echo jamz-left-it-up          -> the machine is still up: jamz does not
+#                                    power it off
 #   rz --version                  -> rz 0.1.0
 #   cd /src/rz; rz list           -> Projects (N): every project the host lists
 #   /test/src_check               -> every file matches MANIFEST.sha256
@@ -254,6 +256,8 @@ DEVBOX_SESSION = [
     ("jamz", "jamz plays its tone on the shell machine's HD Audio",
      lambda ls: contains("jamz: 1000 Hz 200 ms")(ls) and not contains("play failed")(ls)),
     ("echo $?", "jamz exits 0", only("0")),
+    # jamz never powers the machine off: only the HDA boot test's init does.
+    ("echo jamz-left-it-up", "the machine is still up after jamz", only("jamz-left-it-up")),
     ("cat /sys/mem/free_bytes", "the guest reports its free RAM",
      lambda ls: any(line.strip().isdigit() for line in nonempty(ls))),
     ("rz --version", "the Harland rz prints its version", only("rz 0.1.0")),

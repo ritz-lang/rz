@@ -1,22 +1,57 @@
-# pcm_play(buf, len) -> bytes played, or -errno.
+# The HD Audio output stream's syscalls (docs/HDA.md "PCM API").
 #
-# One 48 kHz 16-bit stereo buffer on the HD Audio output. The handler is
-# not SYS_LOCAL: the controller is BSP-owned, so a call from an AP is
-# forwarded to the BSP (syscall/dispatch.ritz).
+#   pcm_play(buf, len)          -> bytes played: open, write all, drain, close
+#   pcm_open()                  -> 0
+#   pcm_write(buf, len, mode)   -> bytes queued (PcmWriteMode)
+#   pcm_status(*PcmStatus)      -> 0
+#   pcm_close(mode)             -> 0 (PcmCloseMode)
+#
+# Each returns -errno on failure. None is SYS_LOCAL: the controller is
+# BSP-owned, so a call from an AP is forwarded to the BSP
+# (syscall/dispatch.ritz), and the stream belongs to the calling pid.
 
+import ritzlib.option
 import ritzlib.span { span_from_ptr }
-import mm.uptr { uptr_check_read }
+import ritzlib.harland.abi { PcmCloseMode, PcmStatus, PcmWriteMode }
+import mm.uptr { uptr_check_read, uptr_check_write }
+import proc.table { proc_current_pid }
 import syscall.errno { Errno }
-import drivers.hda.hda { PlayError, hda_pcm_play }
+import drivers.hda.hda { StreamError }
+import drivers.hda.stream {
+    hda_pcm_play, hda_stream_close, hda_stream_open, hda_stream_status, hda_stream_write
+}
 
-# The errno a playback failure returns to user space.
-fn play_errno(e: PlayError) -> Errno
+# The errno a stream failure returns to user space.
+fn stream_errno(e: StreamError) -> Errno
     match e
         NotReady => Errno.NoDev
+        Busy => Errno.Busy
+        NotOwner => Errno.BadF
         BadLength => Errno.Inval
-        Fragments(_) => Errno.Inval
+        Fragments(_) => Errno.Io
         StreamReset => Errno.Io
-        Timeout => Errno.Io
+        Stalled => Errno.Io
+
+# The PcmWriteMode a raw argument names, or None.
+fn write_mode(raw: u64) -> Option<PcmWriteMode>
+    if raw == PcmWriteMode.Wait as u64
+        return Some(PcmWriteMode.Wait)
+    if raw == PcmWriteMode.Poll as u64
+        return Some(PcmWriteMode.Poll)
+    None
+
+# The PcmCloseMode a raw argument names, or None.
+fn close_mode(raw: u64) -> Option<PcmCloseMode>
+    if raw == PcmCloseMode.Drain as u64
+        return Some(PcmCloseMode.Drain)
+    if raw == PcmCloseMode.Drop as u64
+        return Some(PcmCloseMode.Drop)
+    None
+
+fn errno_of(r: Result<(), StreamError>) -> i64
+    match r
+        Ok(_) => 0
+        Err(e) => stream_errno(e) as i64
 
 # pcm_play(buf, len) -> bytes played, or -errno. `buf` and `len` become a
 # slice only after uptr_check_read has passed, which also bounds `len` to
@@ -24,6 +59,39 @@ fn play_errno(e: PlayError) -> Errno
 pub fn sys_pcm_play_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if uptr_check_read(rdi as *u8, rsi) != 0
         return Errno.Fault as i64
-    match hda_pcm_play(span_from_ptr<u8>(rdi as *u8, rsi as i64))
+    match hda_pcm_play(proc_current_pid(), span_from_ptr<u8>(rdi as *u8, rsi as i64))
         Ok(played) => played
-        Err(e) => play_errno(e) as i64
+        Err(e) => stream_errno(e) as i64
+
+# pcm_open() -> 0, or -errno: Busy while another live process has it.
+pub fn sys_pcm_open_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    errno_of(hda_stream_open(proc_current_pid()))
+
+# pcm_write(buf, len, mode) -> bytes queued, or -errno.
+pub fn sys_pcm_write_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let mode: PcmWriteMode = match write_mode(rdx)
+        Some(m) => m
+        None => return Errno.Inval as i64
+    if uptr_check_read(rdi as *u8, rsi) != 0
+        return Errno.Fault as i64
+    match hda_stream_write(proc_current_pid(), span_from_ptr<u8>(rdi as *u8, rsi as i64), mode)
+        Ok(queued) => queued
+        Err(e) => stream_errno(e) as i64
+
+# pcm_status(*PcmStatus) -> 0, or -errno; the record is filled on 0.
+pub fn sys_pcm_status_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if uptr_check_write(rdi as *u8, sizeof(PcmStatus) as u64) != 0
+        return Errno.Fault as i64
+    match hda_stream_status(proc_current_pid())
+        Ok(st) =>
+            *(rdi as *PcmStatus) = st
+            0
+        Err(e) => stream_errno(e) as i64
+
+# pcm_close(mode) -> 0, or -errno. The stream is closed even when draining
+# failed.
+pub fn sys_pcm_close_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let mode: PcmCloseMode = match close_mode(rdi)
+        Some(m) => m
+        None => return Errno.Inval as i64
+    errno_of(hda_stream_close(proc_current_pid(), mode))
