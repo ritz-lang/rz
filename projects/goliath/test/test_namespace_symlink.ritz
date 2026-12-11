@@ -1,0 +1,197 @@
+# Symbolic links in the namespace: an entry of kind ENTRY_SYMLINK whose blob
+# is the target's text. The namespace never follows one itself: stat, read
+# and list see the link. namespace_first_link finds the first link a path
+# walks through, which is what a resolver above the namespace follows.
+
+import ritzlib.strview { StrView }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.option
+import ritzlib.result
+import goliath.blob_store { MemoryBlobStore, memory_store_free, memory_store_count }
+import goliath.hosted { memory_store_new }
+import goliath.namespace {
+    Namespace, NsStat, LinkHit, namespace_new, namespace_write, namespace_mkdir, namespace_stat,
+    namespace_symlink, namespace_readlink, namespace_first_link, namespace_copy_entry,
+    namespace_link, namespace_delete, namespace_list, namespace_read
+}
+import goliath.dir_entry { NsEntry, ENTRY_SYMLINK }
+import goliath.error { ErrorCode }
+
+const MODE_0777: u32 = 511
+
+fn write(ns: *Namespace, path: StrView, text: StrView) -> ErrorCode
+    let data: Span<u8> = span_from_strview(text)
+    namespace_write(ns, path, @data)
+
+# The stat of `path`, which the test expects to exist.
+[[test_helper]]
+fn stat_of(ns: *Namespace, path: StrView) -> NsStat
+    match namespace_stat(ns, path)
+        Ok(st) => st
+        Err(_) =>
+            assert false, "path is there"
+            NsStat { is_dir: false, is_link: false, size: 0, modified: 0, mode: 0 }
+
+# The target of the link at `path`, which the test expects to be one.
+[[test_helper]]
+fn target_of(ns: *Namespace, path: StrView) -> StrView
+    match namespace_readlink(ns, path)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "path is a link"
+            ""
+
+# A namespace holding /bin/busybox (a file), /bin/ls -> busybox and
+# /lib -> /usr/lib with /usr/lib/libc.so in it.
+fn sample(store: *MemoryBlobStore) -> Namespace
+    var ns: Namespace = namespace_new(store)
+    namespace_mkdir(@ns, "/bin")
+    namespace_mkdir(@ns, "/usr")
+    namespace_mkdir(@ns, "/usr/lib")
+    write(@ns, "/bin/busybox", "ELF")
+    write(@ns, "/usr/lib/libc.so", "libc")
+    namespace_symlink(@ns, "/bin/ls", "busybox", 7)
+    namespace_symlink(@ns, "/lib", "/usr/lib", 8)
+    ns
+
+[[test]]
+fn test_symlink_stats_as_a_link_with_its_target_as_size() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = sample(@store)
+    let st: NsStat = stat_of(@ns, "/bin/ls")
+    assert st.is_link, "a link"
+    assert not st.is_dir, "not a directory"
+    assert st.size == 7, "size is the target's length"
+    assert st.mode == MODE_0777, "a link's mode is 0777"
+    assert st.modified == 7, "modified is the time given"
+    assert not stat_of(@ns, "/bin/busybox").is_link, "a file is not a link"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_readlink_gives_the_target_and_refuses_other_entries() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = sample(@store)
+    assert target_of(@ns, "/bin/ls").eq("busybox"), "relative target"
+    assert target_of(@ns, "/lib").eq("/usr/lib"), "absolute target"
+    match namespace_readlink(@ns, "/bin/busybox")
+        Ok(_) => assert false, "a file is not a link"
+        Err(e) => assert e == ErrorCode.NotALink, "NotALink for a file"
+    match namespace_readlink(@ns, "/bin")
+        Ok(_) => assert false, "a directory is not a link"
+        Err(e) => assert e == ErrorCode.NotALink, "NotALink for a directory"
+    match namespace_readlink(@ns, "/bin/missing")
+        Ok(_) => assert false, "nothing there"
+        Err(e) => assert e == ErrorCode.NotFound, "NotFound"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_symlink_refuses_a_taken_name_and_a_missing_directory() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = sample(@store)
+    assert namespace_symlink(@ns, "/bin/busybox", "x", 0) == ErrorCode.AlreadyExists, "file"
+    assert namespace_symlink(@ns, "/bin/ls", "x", 0) == ErrorCode.AlreadyExists, "link"
+    assert namespace_symlink(@ns, "/bin", "x", 0) == ErrorCode.AlreadyExists, "directory"
+    assert namespace_symlink(@ns, "/", "x", 0) == ErrorCode.AlreadyExists, "root"
+    assert namespace_symlink(@ns, "/nope/x", "y", 0) == ErrorCode.NotFound, "no directory"
+    assert namespace_symlink(@ns, "/bin/e", "", 0) == ErrorCode.NotFound, "empty target"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_list_reports_a_link_kind() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = sample(@store)
+    var entries: [4]NsEntry
+    let n: i32 = namespace_list(@ns, "/bin", @entries[0], 4)
+    assert n == 2, "busybox and ls"
+    assert entries[1].kind == ENTRY_SYMLINK, "ls is listed as a link"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_link_in_a_path_is_not_followed_by_the_namespace() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = sample(@store)
+    match namespace_stat(@ns, "/lib/libc.so")
+        Ok(_) => assert false, "the namespace does not follow /lib"
+        Err(e) => assert e == ErrorCode.NotADirectory, "a link is not a directory"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_first_link_finds_an_intermediate_link() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = sample(@store)
+    match namespace_first_link(@ns, "/lib/libc.so", false)
+        Some(hit) =>
+            assert hit.end == 4, "the link is /lib"
+            assert hit.target.eq("/usr/lib"), "its target"
+        None => assert false, "/lib is a link"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_first_link_follows_the_last_component_only_when_asked() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = sample(@store)
+    assert namespace_first_link(@ns, "/bin/ls", false).is_none(), "last not followed"
+    match namespace_first_link(@ns, "/bin/ls", true)
+        Some(hit) =>
+            assert hit.end == 7, "the whole path"
+            assert hit.target.eq("busybox"), "its target"
+        None => assert false, "/bin/ls is a link"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_first_link_is_none_without_links_or_past_a_missing_name() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = sample(@store)
+    assert namespace_first_link(@ns, "/usr/lib/libc.so", true).is_none(), "no link"
+    assert namespace_first_link(@ns, "/nope/lib", true).is_none(), "missing"
+    assert namespace_first_link(@ns, "/bin/busybox/x", true).is_none(), "a file"
+    assert namespace_first_link(@ns, "/", true).is_none(), "the root"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_copy_entry_keeps_a_link_a_link() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = sample(@store)
+    match namespace_copy_entry(@ns, "/bin/ls", "/bin/dir")
+        Ok(_) => pass
+        Err(_) => assert false, "copied"
+    assert stat_of(@ns, "/bin/dir").is_link, "still a link"
+    assert target_of(@ns, "/bin/dir").eq("busybox"), "same target"
+    match namespace_copy_entry(@ns, "/bin", "/sbin")
+        Ok(_) => assert false, "a directory is refused"
+        Err(e) => assert e == ErrorCode.NotAFile, "NotAFile"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_hard_link_of_a_link_is_a_link() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = sample(@store)
+    match namespace_link(@ns, "/bin/ls", "/bin/cat")
+        Ok(_) => pass
+        Err(_) => assert false, "linked"
+    assert stat_of(@ns, "/bin/cat").is_link, "a link"
+    assert target_of(@ns, "/bin/cat").eq("busybox"), "same target"
+    let data: Span<u8> = namespace_read(@ns, "/bin/busybox")
+    assert data.len == 3, "the file is untouched"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_deleting_a_link_frees_its_target_blob_and_keeps_the_file() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = sample(@store)
+    let before: i32 = memory_store_count(@store)
+    assert namespace_delete(@ns, "/bin/ls") == ErrorCode.Ok, "deleted"
+    assert memory_store_count(@store) < before, "the target's blob is freed"
+    assert not stat_of(@ns, "/bin/busybox").is_link, "busybox remains"
+    memory_store_free(@store)
+    0
