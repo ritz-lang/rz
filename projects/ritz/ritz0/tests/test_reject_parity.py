@@ -232,6 +232,44 @@ for _name, _at in (("CALL", (4, 20)), ("UNKNOWN", (1, 23)), ("FILL", (1, 20))):
     )
 
 
+# A whole array is no `==` / `!=` / ordering operand, whatever spells it,
+# refused at that operand in array_rules.WHOLE_ARRAY_NOT_A_VALUE's words.
+# Each form is a
+# statement on line 19, column 5, and again as a match arm's value on line
+# 20, column 14; the offset is where in the condition the operand starts.
+_ARRAY_PRELUDE = (
+    "struct K\n    b: [4]u8\n\n"
+    "impl K\n    fn key(self: @K) -> [4]u8\n        self.b\n\n"
+    "fn mk() -> K\n    K { b: [1, 2, 3, 4] }\n\n"
+    "fn arr() -> [4]u8\n    [1, 2, 3, 4]\n\n"
+    "fn f(n: i32, c: bool) -> bool\n"
+    "    let a: [4]u8 = [1, 2, 3, 4]\n    let b: [4]u8 = [1, 2, 3, 5]\n"
+    "    let k = mk()\n    let m: [2][4]u8 = [ [1, 2, 3, 4], [1, 2, 3, 5] ]\n")
+_ARRAY_MAIN = "\nfn main() -> i32\n    if f(0, true) then 0 else 1\n"
+ARRAY_COMPARE = {
+    "local": ("a == b", 0),
+    "field": ("k.b != a", 0),
+    "fn_result": ("arr() < a", 0),
+    "method_result": ("k.key() == mk().key()", 0),
+    "call_field": ("mk().b >= a", 0),
+    "row_2d": ("m[0] == m[1]", 0),
+    "if_value": ("(if c then a else b) == a", 1),
+    "right_operand": ("n == 0 and b != arr()", 11),
+}
+for _name, (_cond, _offset) in ARRAY_COMPARE.items():
+    CORPUS[f"array_compare/{_name}"] = Row(
+        program=_ARRAY_PRELUDE + f"    {_cond}\n" + _ARRAY_MAIN,
+        message="a whole array is not a value here",
+        at=(19, 5 + _offset),
+    )
+    CORPUS[f"array_compare/{_name}/match_arm"] = Row(
+        program=(_ARRAY_PRELUDE + f"    match n\n        0 => {_cond}\n"
+                 "        _ => false\n" + _ARRAY_MAIN),
+        message="a whole array is not a value here",
+        at=(20, 14 + _offset),
+    )
+
+
 def _first_diagnostic(output: str) -> tuple[int, int] | None:
     match = POSITION_RE.search(output)
     return (int(match.group(1)), int(match.group(2))) if match else None

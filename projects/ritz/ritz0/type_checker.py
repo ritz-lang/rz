@@ -755,13 +755,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
 
         # Comparison operators return bool
         if expr.op in bool_rules.COMPARISONS:
-            mixed = self._mixed_float_widths(left_type, right_type)
-            if mixed:
-                # §7.2, AGAST #3607: on every compile, not just --check-types.
-                self._slot_error(float_rules.mixed_float_compare(*mixed), expr.span)
-            elif not self._types_compatible(left_type, right_type):
-                self._error(f"cannot compare {self._type_str(left_type)} "
-                          f"with {self._type_str(right_type)}", expr.span)
+            self._check_comparison(expr, left_type, right_type)
             return rast.NamedType(expr.span, 'bool', [])
 
         # Logical operators require bool, return bool
