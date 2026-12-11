@@ -1,0 +1,171 @@
+#!/bin/bash
+# Boot Harland in mode=services: init starts svcd, the service supervisor
+# (docs/SUPERVISOR.md), which reads the manifests in /etc/services
+# (projects/indium/test/fixtures/services) and starts each service in a job
+# of its own with exactly the capabilities its manifest lists.
+#
+# The supervised service is /test/svc_probe, whose manifest grants the
+# filesystem and nothing else. It prints its job and its capabilities,
+# tries to make a channel, reach the resolver and start a program, and
+# prints each refusal; its first run then crashes. The checks:
+#
+#   - each run of the probe holds exactly the manifest's one capability
+#     (NAMESPACE, read/write/create/list plus the seed's GRANT), and both
+#     runs hold the same, each in a different job;
+#   - each run is refused all three things its manifest does not grant;
+#   - svcd saw the crash and restarted the probe after 250 ms;
+#   - a manifest asking for a device capability (IRQ) is refused, by name;
+#   - netd's manifest is listed as kernel-managed and not started.
+#
+#   bash projects/harland/tools/test_svcd_boot.sh
+#   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
+#   KEEP_WORK=DIR ...         keep the serial log there
+#   COMPILER=ritz1 ...        which OS image (default ritz1_bootstrap)
+#
+# Exit: 0 = every check passed; 1 = a check failed; 3 = a required tool is
+# missing (a SETUP ERROR).
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HARLAND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+PROJECTS_DIR="$(cd "$HARLAND_DIR/.." && pwd)"
+MANIFESTS="$PROJECTS_DIR/indium/test/fixtures/services"
+
+EXIT_SETUP=3
+setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
+
+command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
+command -v qemu-img >/dev/null || setup_error "qemu-img not found (qemu-utils)"
+command -v python3 >/dev/null || setup_error "python3 not found"
+if [ -n "${OVMF_CODE:-}" ]; then
+    [ -f "$OVMF_CODE" ] || setup_error "OVMF firmware not found: $OVMF_CODE"
+else
+    for p in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd; do
+        if [ -f "$p" ]; then OVMF_CODE="$p"; break; fi
+    done
+    [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
+fi
+. "$SCRIPT_DIR/accel.sh"
+accel_setup
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
+
+. "$HARLAND_DIR/tools/os_out.sh"
+os_out_build
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
+         "$INITRAMFS_BIN/svcd.elf" "$INITRAMFS_TEST/svc_probe.elf" \
+         "$INITRAMFS_TEST/hello.elf"; do
+    [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
+done
+
+WORK="$(mktemp -d)"
+QEMU_PID=""
+cleanup() {
+    [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null
+    [ -n "${KEEP_WORK:-}" ] && { mkdir -p "$KEEP_WORK"; cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; }
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+files=()
+for m in "$MANIFESTS"/*.toml; do
+    files+=(--file "$m:/etc/services/$(basename "$m")")
+done
+mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+    "${files[@]}" --output "$WORK/initramfs.qcow2" >/dev/null \
+    || { echo "FAIL: mkinitramfs failed"; exit 1; }
+cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
+cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
+printf '%s\n' "-- mode=services" > "$WORK/esp/harland/cmdline"
+
+vars=()
+for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
+    if [ -f "$p" ]; then
+        cp "$p" "$WORK/vars.fd"
+        vars=(-drive "if=pflash,format=raw,file=$WORK/vars.fd")
+        break
+    fi
+done
+
+SERIAL="$WORK/serial.log"
+: >"$SERIAL"
+echo "=== Boot: mode=services, svcd supervising svc_probe"
+qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
+    -display none -no-reboot -monitor none \
+    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
+    -drive "format=raw,file=fat:rw:$WORK/esp" \
+    -device virtio-blk-pci,drive=initramfs \
+    -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
+    -serial "file:$SERIAL" >"$WORK/qemu.log" 2>&1 &
+QEMU_PID=$!
+
+# mode=services never powers off: wait for the restarted probe to settle,
+# for QEMU to exit early, or for the boot cap.
+waited=0
+while kill -0 "$QEMU_PID" 2>/dev/null; do
+    grep -aq "^\[svc_probe\] steady" "$SERIAL" && break
+    grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$SERIAL" && break
+    [ "$waited" -ge "$TIMEOUT" ] && { echo "FAIL: no steady probe within ${TIMEOUT}s"; break; }
+    sleep 1
+    waited=$((waited + 1))
+done
+# One more poll interval, so the steady run's refusals are on the log.
+sleep 1
+kill "$QEMU_PID" 2>/dev/null
+wait "$QEMU_PID" 2>/dev/null
+QEMU_PID=""
+tr -d '\r' <"$SERIAL" >"$WORK/serial.clean.log"
+LOG="$WORK/serial.clean.log"
+
+ok=1
+fail() { echo "FAIL: $*"; ok=0; }
+has() { grep -aqF -- "$1" "$LOG"; }
+
+grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$LOG" && fail "kernel exception or panic"
+bash "$SCRIPT_DIR/kernel_complaints.sh" "$LOG" || ok=0
+
+has "[init] svcd started" || fail "init did not start svcd"
+has '[svcd] refused bad_irq.toml: kind `irq` is never grantable' \
+    || fail "the IRQ manifest was not refused by name"
+has "[svcd] started bad_irq" && fail "the IRQ manifest's service was started"
+has "[svcd] netd: kernel-managed, not started" || fail "netd was not listed as kernel-managed"
+
+# Each probe run: "[svc_probe] job J caps T:R ...".
+mapfile -t runs < <(grep -a "^\[svc_probe\] job " "$LOG")
+if [ "${#runs[@]}" -lt 2 ]; then
+    fail "the probe ran ${#runs[@]} time(s), not twice"
+else
+    first_job=$(sed -n 's/^\[svc_probe\] job \([0-9]*\) caps.*/\1/p' <<<"${runs[0]}")
+    second_job=$(sed -n 's/^\[svc_probe\] job \([0-9]*\) caps.*/\1/p' <<<"${runs[1]}")
+    first_caps="${runs[0]#*caps}"
+    second_caps="${runs[1]#*caps}"
+    # NAMESPACE (7) with read 1 + write 2 + create 512 + list 2048, and the
+    # GRANT (8) every seed carries: 2571. Nothing ambient.
+    [ "$first_caps" = " 7:2571" ] || fail "the first run holds '$first_caps', not exactly the manifest's NAMESPACE (' 7:2571')"
+    [ "$first_caps" = "$second_caps" ] || fail "the restart holds '$second_caps', not the first run's '$first_caps'"
+    [ -n "$first_job" ] && [ "$first_job" != "0" ] || fail "the first run named no job"
+    [ "$first_job" != "$second_job" ] || fail "the restart ran in the same job ($first_job)"
+fi
+
+for what in channel resolver spawn; do
+    n=$(grep -ac "^\[svc_probe\] refused $what: EPERM" "$LOG")
+    [ "$n" -ge 2 ] || fail "$what was refused EPERM in $n of the two runs"
+done
+has "[svc_probe] LEAK" && fail "the probe got something its manifest does not grant"
+has "[svc_probe] crashing" || fail "the probe's first run did not crash"
+has "[svcd] svc_probe exited 3" || fail "svcd did not see the probe's crash"
+has "[svcd] restarting svc_probe in 250 ms" || fail "svcd did not restart the probe after 250 ms"
+has "[svc_probe] steady" || fail "the restarted probe did not settle"
+
+if [ "$ok" -eq 0 ]; then
+    echo "--- serial (svcd, svc_probe, init) ---"
+    grep -aE "^\[(svcd|svc_probe|init)\]" "$LOG" | tail -n 60
+    echo "--- serial (tail) ---"
+    tail -n 40 "$LOG"
+    exit 1
+fi
+echo "PASS: svcd started svc_probe from its manifest with exactly its capabilities, in a job of its own"
+echo "PASS: the crashed probe came back after 250 ms in a new job with the same capabilities"
+echo "PASS: what the manifest does not grant (channel, resolver, spawn) was refused; an IRQ manifest was refused"
+exit 0

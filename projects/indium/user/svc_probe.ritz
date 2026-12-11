@@ -1,0 +1,64 @@
+# svc_probe: a service for svcd's boot test (tools/test_svcd_boot.sh).
+#
+# It prints the job it runs in and every capability it was started with,
+# then tries three things its manifest does not grant (making a channel,
+# reaching the resolver, starting a program) and prints how each was
+# refused. Its first run then crashes, leaving a mark in /tmp; the run svcd
+# restarts finds the mark and stays up. The test compares the two runs'
+# capability lines and job ids.
+
+import ritzlib.cap { CapHandle, ResolverAttach, SPAWN_SEEDS_MAX, channel_create, seeded_handle }
+import ritzlib.command { Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file, write_file }
+import ritzlib.job { job_of }
+import ritzlib.os.pid { process_id }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+
+const CRASHED_MARK: StrView = "/tmp/svc_probe.crashed"
+const EXIT_CRASH: i32 = 3
+const IDLE_MS: i64 = 1000
+
+# Every seed the probe holds, as `type:rights` words in seed order.
+fn capability_words() -> String
+    var out: String = string_new()
+    for i in 0..SPAWN_SEEDS_MAX
+        let handle: CapHandle = seeded_handle(i)
+        match handle.cap_type()
+            Some(kind) =>
+                let rights: u32 = handle.rights().unwrap_or(0)
+                format_into(@&out, " {kind}:{rights}")
+            None => pass
+    out
+
+# Print how `what` went: refused with its errno, or a leak.
+fn report<T>(what: StrView, r: Result<T, Errno>)
+    match r
+        Ok(_) => print("[svc_probe] LEAK: {what} was allowed\n")
+        Err(e) => print("[svc_probe] refused {what}: {e.name()}\n")
+
+pub fn main(args: Span<StrView>) -> i32
+    let job: u64 = job_of(process_id()).unwrap_or(0)
+    let caps: String = capability_words()
+    print("[svc_probe] job {job} caps{caps.as_view()}\n")
+
+    report("channel", channel_create())
+    report("resolver", ResolverAttach.Query.exchange())
+    let hello_args: [1]StrView = ["/test/hello"]
+    let hello: Command = command("/test/hello", @hello_args)
+    report("spawn", hello.spawn())
+
+    match read_file(CRASHED_MARK)
+        Ok(_) => print("[svc_probe] steady\n")
+        Err(_) =>
+            match write_file(CRASHED_MARK, "1\n")
+                Ok(_) => pass
+                Err(e) => print("[svc_probe] could not mark the crash (errno {e.code()})\n")
+            print("[svc_probe] crashing\n")
+            return EXIT_CRASH
+    loop
+        sleep_ms(IDLE_MS)

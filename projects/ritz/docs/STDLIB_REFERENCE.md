@@ -3105,7 +3105,7 @@ the handle to another process `CAP_RIGHT_GRANT`; revoking a copy withdraws
 only that copy. The channel closes when no handle names either endpoint.
 
 **Targets**: Linux has no capability table, so `channel_create`, `grant`,
-`revoke`, `resolver_narrow`, `sysfs_register`, `serve_resolver` and
+`revoke`, `narrow`, `resolver_narrow`, `sysfs_register`, `serve_resolver` and
 `ResolverAttach.exchange` are `Err(NoSys)` there. `resolver_narrow` of a
 profile above `0xFFFF`, and `sysfs_register` of a prefix the kernel would
 refuse as `Inval`, are `Err(Inval)` on either target. `serve_resolver` and
@@ -3127,9 +3127,16 @@ pub struct ChannelPair
 | `resolver_narrow` | `fn(Option<u32>) -> Result<(), Errno>` | Replace every resolver capability with one READ-only capability for the profile, or drop them all for `None`. `Err(Inval)` above `0xFFFF`, `Err(Perm)` without one or when a narrowed one is asked for another profile, `Err(NoMem)` when the table is full |
 | `sysfs_register` | `fn(StrView) -> Result<CapHandle, Errno>` | Register a `/sys` prefix this process serves and return the service handle. `Err(Inval)` when it is empty, longer than 64 bytes, not under `/sys`, `/sys` itself, or ends in `/`; `Err(Exist)` when the kernel or another service owns it; `Err(Perm)` without a table; `Err(NoMem)` with no slot |
 | `serve_resolver` | `fn() -> Result<(), Errno>` | Take the resolver service. `Err(Perm)` without GRANT on a resolver capability, `Err(Exist)` while another live process serves |
+| `seeded_handle` | `fn(u32) -> CapHandle` | The handle spawn seed `i` lands at in a fresh table: index `i`, generation `i + 1` |
+| `seed_of_type` | `fn(u8) -> Option<CapHandle>` | The first of the caller's seeds it holds with that type: how a program started with exact capabilities finds what it was given by kind. `None` when no seed has it, and on Linux |
 
-The rights a channel endpoint handle can carry are the `u32` constants
-`CAP_RIGHT_GRANT` (8), `CAP_RIGHT_SEND` (32) and `CAP_RIGHT_RECV` (64).
+The rights are the kernel's `u32` constants: a channel endpoint carries
+`CAP_RIGHT_GRANT` (8), `CAP_RIGHT_SEND` (32) and `CAP_RIGHT_RECV` (64); the
+filesystem `CAP_RIGHT_READ` (1), `CAP_RIGHT_WRITE` (2), `CAP_RIGHT_EXECUTE`
+(4), `CAP_RIGHT_CREATE` (512), `CAP_RIGHT_DELETE` (1024) and `CAP_RIGHT_LIST`
+(2048); `CAP_RIGHT_DERIVE` (16) allows `narrow`. The types a caller asks
+about are `CAP_TYPE_CHANNEL` (2), `CAP_TYPE_NAMESPACE` (7),
+`CAP_TYPE_DISPLAY` (12) and `CAP_TYPE_RESOLVER` (14).
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
@@ -3140,6 +3147,9 @@ The rights a channel endpoint handle can carry are the `u32` constants
 | `h.revoke()` | `fn() -> Result<(), Errno>` | Drop this handle; other processes' copies stay. `Err(Perm)` when the caller no longer holds it |
 | `h.is_type(cap_type)` | `fn(u8) -> bool` | True when the caller holds this handle and it is of that type |
 | `h.object_id()` | `fn() -> Option<u64>` | The kernel object the handle names (a job's id); `None` when the caller does not hold it, and on Linux |
+| `h.cap_type()` | `fn() -> Option<u8>` | The handle's capability type; `None` when the caller does not hold it, and on Linux |
+| `h.rights()` | `fn() -> Option<u32>` | The rights the caller holds it with; `None` when it does not hold it, and on Linux |
+| `h.narrow(rights)` | `fn(u32) -> Result<CapHandle, Errno>` | A new handle on the same object holding only `rights` of this one's, to seed into a child that should do less. `Err(BadF)` without `CAP_RIGHT_DERIVE`, `Err(NoMem)` when the table is full |
 | `end.exchange()` | `fn() -> Result<CapHandle, Errno>` | The caller's exchange of this `ResolverAttach` end. `Err(Perm)` without the capability, `Err(Again)` when the inbox is full, `Other(19)` for the kernel's ENODEV |
 
 ```ritz

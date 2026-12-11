@@ -90,6 +90,9 @@ NON_BLOCKING = {
     # ClockGettime (94) and ClockSettime (95): read or rebase the kernel's
     # wall clock and return; netd's SNTP client calls both.
     "ClockGettime", "ClockSettime",
+    # CapInfo: copies one entry of the caller's own table (a handle's type,
+    # rights and object: ritzlib.cap's is_type, cap_type, rights) and returns.
+    "CapInfo",
 }
 ALLOWED = NON_BLOCKING | {"DrvNotifyWait"}
 

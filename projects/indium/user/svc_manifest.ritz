@@ -1,0 +1,299 @@
+# A service's manifest: the whole list of what svcd starts it with
+# (projects/harland/docs/SUPERVISOR.md section 4). One TOML file per
+# service, /etc/services/<name>.toml:
+#
+#     name = "resolvd"
+#     exec = "/bin/resolvd"
+#     args = ["--serve"]           # argv[1..]; argv[0] is exec
+#     restart = "on-failure"       # on-failure | always | never
+#     managed = "supervisor"       # supervisor | kernel (listed, not started)
+#
+#     [[cap]]
+#     kind = "namespace"           # namespace | channel | resolver
+#     path = "/"
+#     rights = ["read", "list"]
+#
+# Anything else is a refusal, not a guess: an unknown key or kind, a right
+# the kind does not have, a cap with no rights, an exec that is not an
+# absolute path free of "..", more caps than a spawn seeds, and a kind no
+# manifest may ever hold (a device, SHM, POWER). A namespace narrower than
+# "/" is refused too, until the kernel can narrow one.
+#
+# Pure: test/test_svc_manifest.ritz runs it on the host.
+
+import ritzlib.cap {
+    CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_EXECUTE, CAP_RIGHT_GRANT,
+    CAP_RIGHT_SEND, CAP_RIGHT_RECV, CAP_RIGHT_CREATE, CAP_RIGHT_DELETE,
+    CAP_RIGHT_LIST, SPAWN_SEEDS_MAX,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse }
+pub import svc_restart { RestartPolicy }
+
+# The only namespace the kernel can hand out today: the whole tree.
+const NAMESPACE_ROOT: StrView = "/"
+
+# Who starts the service and restarts it.
+pub enum Managed
+    Supervisor                  # svcd
+    Kernel                      # the kernel (netd): svcd only lists it
+
+# A capability kind a manifest may grant.
+pub enum CapKind
+    Namespace                   # the filesystem
+    Channel                     # making IPC channels
+    Resolver                    # name lookups; `serve` to be the resolver
+
+impl CapKind
+    # The manifest's word for the kind.
+    pub fn word(self: CapKind) -> StrView
+        match self
+            Namespace => "namespace"
+            Channel => "channel"
+            Resolver => "resolver"
+
+# One `[[cap]]`: a kind and the rights the service holds it with.
+pub struct CapGrant
+    kind: CapKind
+    rights: u32
+
+# A parsed manifest. It owns its text: nothing views the file's bytes.
+pub struct Manifest
+    name: String
+    exec: String
+    args: Vec<String>
+    restart: RestartPolicy
+    managed: Managed
+    caps: Vec<CapGrant>
+
+# Why a manifest is refused. Each carries the key, value or word at fault.
+pub enum ManifestError
+    Syntax(TomlError)                   # not TOML
+    UnknownKey(String)                  # a key the manifest has no use for
+    Missing(StrView)                    # a key that must be there
+    WrongType(String)                   # a key whose value is the wrong kind
+    BadName(String)                     # empty, or holds a '/'
+    BadPath(String)                     # exec not absolute, or holds ".."
+    BadValue(StrView, String)           # restart or managed: the key, the value
+    UnknownKind(String)                 # a cap kind no service holds
+    NeverGrantable(String)              # a cap kind no manifest may hold
+    UnknownRight(StrView, String)       # the kind, the right it does not have
+    NoRights(StrView)                   # a cap of this kind that allows nothing
+    NarrowNamespace(String)             # a namespace path other than "/"
+    TooManyCaps(i64)                    # how many caps the manifest lists
+
+impl ManifestError
+    # One line saying what is wrong, for svcd's log.
+    pub fn describe(self: @ManifestError) -> String
+        var out: String = string_new()
+        match *self
+            Syntax(e) =>
+                format_into(@&out, "not TOML: {e.message()} at line {e.line}, column {e.column}")
+            UnknownKey(k) => format_into(@&out, "unknown key `{k.as_view()}`")
+            Missing(k) => format_into(@&out, "no `{k}`")
+            WrongType(k) => format_into(@&out, "`{k.as_view()}` has the wrong type")
+            BadName(n) => format_into(@&out, "`{n.as_view()}` is not a service name")
+            BadPath(p) =>
+                format_into(@&out, "exec `{p.as_view()}` is not an absolute path without ..")
+            BadValue(k, v) => format_into(@&out, "`{v.as_view()}` is not a value of `{k}`")
+            UnknownKind(k) => format_into(@&out, "no capability kind `{k.as_view()}`")
+            NeverGrantable(k) => format_into(@&out, "kind `{k.as_view()}` is never grantable")
+            UnknownRight(k, r) =>
+                format_into(@&out, "a {k} capability has no right `{r.as_view()}`")
+            NoRights(k) => format_into(@&out, "a {k} capability with no rights")
+            NarrowNamespace(p) =>
+                let path: StrView = p.as_view()
+                format_into(@&out, "namespace `{path}`: only / is grantable until one narrows")
+            TooManyCaps(n) =>
+                format_into(@&out, "{n} caps; a spawn seeds at most {SPAWN_SEEDS_MAX}")
+        out
+
+# A right's manifest word and its bit.
+struct RightWord
+    word: StrView
+    bit: u32
+
+const NAMESPACE_RIGHTS: [6]RightWord = [
+    RightWord { word: "read", bit: CAP_RIGHT_READ },
+    RightWord { word: "write", bit: CAP_RIGHT_WRITE },
+    RightWord { word: "execute", bit: CAP_RIGHT_EXECUTE },
+    RightWord { word: "create", bit: CAP_RIGHT_CREATE },
+    RightWord { word: "delete", bit: CAP_RIGHT_DELETE },
+    RightWord { word: "list", bit: CAP_RIGHT_LIST },
+]
+
+const CHANNEL_RIGHTS: [2]RightWord = [
+    RightWord { word: "send", bit: CAP_RIGHT_SEND },
+    RightWord { word: "recv", bit: CAP_RIGHT_RECV },
+]
+
+# `serve` is what taking the resolver service needs: GRANT on RESOLVER.
+const RESOLVER_RIGHTS: [2]RightWord = [
+    RightWord { word: "read", bit: CAP_RIGHT_READ },
+    RightWord { word: "serve", bit: CAP_RIGHT_GRANT },
+]
+
+# Kinds that are the kernel's or svcd's own: a device, shared memory, the
+# machine's power.
+const NEVER_GRANTABLE: [6]StrView = ["irq", "mmio", "block", "shm", "ioport", "power"]
+
+# The manifest `text` holds, or why it is refused.
+pub fn parse_manifest(text: StrView) -> Result<Manifest, ManifestError>
+    let doc: TomlDocument = match toml_parse(text)
+        Ok(d) => d
+        Err(e) => return Err(ManifestError.Syntax(e))
+    let entries: Span<TomlEntry> = doc.entries()
+    for i in 0..entries.len
+        let key: StrView = entries[i].key.as_view()
+        if not is_manifest_key(key)
+            return Err(ManifestError.UnknownKey(string_from(key)))
+
+    let name: StrView = required_text(@doc, "name")?
+    if name.len == 0 or name.contains("/")
+        return Err(ManifestError.BadName(string_from(name)))
+    let exec: StrView = required_text(@doc, "exec")?
+    if not exec.starts_with("/") or exec.contains("..")
+        return Err(ManifestError.BadPath(string_from(exec)))
+
+    Ok(Manifest {
+        name: string_from(name),
+        exec: string_from(exec),
+        args: args_of(@doc)?,
+        restart: restart_of(@doc)?,
+        managed: managed_of(@doc)?,
+        caps: caps_of(@doc)?,
+    })
+
+fn is_manifest_key(key: StrView) -> bool
+    key.eq("name") or key.eq("exec") or key.eq("args") or key.eq("restart") or
+        key.eq("managed") or key.eq("cap")
+
+# The text at `key`: Missing when absent, WrongType when not text.
+fn required_text(doc: @TomlDocument, key: StrView) -> Result<StrView, ManifestError>
+    match doc.get(key)
+        Some(v) => text_of(v, key)
+        None => Err(ManifestError.Missing(key))
+
+fn text_of(v: @TomlValue, key: StrView) -> Result<StrView, ManifestError>
+    match v.get_string()
+        Some(s) => Ok(s)
+        None => Err(ManifestError.WrongType(string_from(key)))
+
+fn args_of(doc: @TomlDocument) -> Result<Vec<String>, ManifestError>
+    var args: Vec<String> = vec_new<String>()
+    let v: @TomlValue = match doc.get("args")
+        Some(found) => found
+        None => return Ok(args)
+    match *v
+        Array(_) => pass
+        _ => return Err(ManifestError.WrongType(string_from("args")))
+    let items: Span<TomlValue> = v.items()
+    for i in 0..items.len
+        let arg: StrView = text_of(@items[i], "args")?
+        args.push(string_from(arg))
+    Ok(args)
+
+fn restart_of(doc: @TomlDocument) -> Result<RestartPolicy, ManifestError>
+    let word: StrView = match doc.get("restart")
+        Some(v) => text_of(v, "restart")?
+        None => return Ok(RestartPolicy.OnFailure)
+    if word.eq("on-failure")
+        return Ok(RestartPolicy.OnFailure)
+    if word.eq("always")
+        return Ok(RestartPolicy.Always)
+    if word.eq("never")
+        return Ok(RestartPolicy.Never)
+    Err(ManifestError.BadValue("restart", string_from(word)))
+
+fn managed_of(doc: @TomlDocument) -> Result<Managed, ManifestError>
+    let word: StrView = match doc.get("managed")
+        Some(v) => text_of(v, "managed")?
+        None => return Ok(Managed.Supervisor)
+    if word.eq("supervisor")
+        return Ok(Managed.Supervisor)
+    if word.eq("kernel")
+        return Ok(Managed.Kernel)
+    Err(ManifestError.BadValue("managed", string_from(word)))
+
+fn caps_of(doc: @TomlDocument) -> Result<Vec<CapGrant>, ManifestError>
+    var caps: Vec<CapGrant> = vec_new<CapGrant>()
+    let v: @TomlValue = match doc.get("cap")
+        Some(found) => found
+        None => return Ok(caps)
+    let tables: Span<TomlValue> = v.items()
+    if tables.len > SPAWN_SEEDS_MAX as i64
+        return Err(ManifestError.TooManyCaps(tables.len))
+    for i in 0..tables.len
+        caps.push(cap_of(@tables[i])?)
+    Ok(caps)
+
+# One `[[cap]]` table.
+fn cap_of(table: @TomlValue) -> Result<CapGrant, ManifestError>
+    let fields: Span<TomlEntry> = table.fields()
+    for i in 0..fields.len
+        let key: StrView = fields[i].key.as_view()
+        if not key.eq("kind") and not key.eq("rights") and not key.eq("path")
+            return Err(ManifestError.UnknownKey(string_from(key)))
+    let word: StrView = match table.get_field("kind")
+        Some(k) => text_of(k, "kind")?
+        None => return Err(ManifestError.Missing("kind"))
+    let kind: CapKind = kind_of(word)?
+    match kind
+        Namespace => namespace_path_ok(table)?
+        Channel | Resolver => pass
+    let rights: u32 = rights_of(table, kind)?
+    if rights == 0
+        return Err(ManifestError.NoRights(kind.word()))
+    Ok(CapGrant { kind: kind, rights: rights })
+
+fn kind_of(word: StrView) -> Result<CapKind, ManifestError>
+    if word.eq("namespace")
+        return Ok(CapKind.Namespace)
+    if word.eq("channel")
+        return Ok(CapKind.Channel)
+    if word.eq("resolver")
+        return Ok(CapKind.Resolver)
+    for never in NEVER_GRANTABLE
+        if word.eq(never)
+            return Err(ManifestError.NeverGrantable(string_from(word)))
+    Err(ManifestError.UnknownKind(string_from(word)))
+
+fn namespace_path_ok(table: @TomlValue) -> Result<(), ManifestError>
+    let path: StrView = match table.get_field("path")
+        Some(p) => text_of(p, "path")?
+        None => return Err(ManifestError.Missing("path"))
+    if not path.eq(NAMESPACE_ROOT)
+        return Err(ManifestError.NarrowNamespace(string_from(path)))
+    Ok(())
+
+# The rights a cap's `rights` array names, or 0 for none.
+fn rights_of(table: @TomlValue, kind: CapKind) -> Result<u32, ManifestError>
+    let v: @TomlValue = match table.get_field("rights")
+        Some(found) => found
+        None => return Ok(0)
+    let words: Span<TomlValue> = v.items()
+    var rights: u32 = 0
+    for i in 0..words.len
+        let word: StrView = text_of(@words[i], "rights")?
+        rights = rights | right_bit(kind, word)?
+    Ok(rights)
+
+fn right_bit(kind: CapKind, word: StrView) -> Result<u32, ManifestError>
+    let found: Option<u32> = match kind
+        Namespace => bit_named(@NAMESPACE_RIGHTS, word)
+        Channel => bit_named(@CHANNEL_RIGHTS, word)
+        Resolver => bit_named(@RESOLVER_RIGHTS, word)
+    match found
+        Some(bit) => Ok(bit)
+        None => Err(ManifestError.UnknownRight(kind.word(), string_from(word)))
+
+fn bit_named(table: [RightWord], word: StrView) -> Option<u32>
+    for r in table
+        if r.word.eq(word)
+            return Some(r.bit)
+    None
