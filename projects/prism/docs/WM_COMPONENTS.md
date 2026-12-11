@@ -326,8 +326,8 @@ Work these decisions opened, outside T1-T3:
   scrim at the theme's opacity (`WmTheme`, 20% by default) dims and which
   takes no pointer or focus until its modals close; other windows stay
   usable. Closing the parent closes its modals first, and prismd sends
-  each a `Close`. The scene also has the system-modal scrim over the whole
-  screen that the trusted prompt (#5896) opens.
+  each a `Close`. The secure layer (ELEVATION.md §4.2) reuses the scrim
+  over the whole screen.
 - **Pointer (#5889, milestone M8).** A mouse from the kernel to prismd's
   cursor and hit-testing, then focus follows the mouse in prism-wm. Until
   it lands, the close button and title strip are reachable only in tests.
@@ -335,4 +335,5 @@ Work these decisions opened, outside T1-T3:
   Alt+] and Alt+[ move the focus, Alt+Shift+] and Alt+Shift+[ move the pane.
   This is the tile order Alt+Tab follows in §4.
 - **Trusted prompt (#5896).** Capability escalation through a prompt that a
-  privileged process draws under a system-modal scrim, never the asking app.
+  privileged process draws on prismd's secure layer, never the asking app
+  (ELEVATION.md).

@@ -1,0 +1,210 @@
+# prismd/secure: who is on the secure layer, and which keys reach it.
+#
+# prism-session asks over the broker channel for one connection's surface to
+# go on the secure layer (docs/ELEVATION.md §4.2); no client message can.
+# The layer shows that connection's first surface, existing or next made.
+# While it is shown every key goes to that surface except the Secure
+# Attention chord, and a key or button that was down when it was shown, or
+# pressed before it is armed ARM_DELAY_MS later, is dropped together with
+# its repeats and its release. This is the state and the rules; prismd
+# draws the layer and sends the keys.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.input { BTN_LEFT, BTN_MIDDLE, BTN_RIGHT }
+import ritzlib.option { Option }
+
+import api.display_protocol { MOD_ALT, MOD_CTRL }
+
+# How long after the layer is shown a press is still dropped.
+pub const ARM_DELAY_MS: i64 = 300
+
+# The Delete key, the last key of the Secure Attention chord Ctrl+Alt+Del.
+pub const KEY_DELETE: u32 = 111
+
+# The pointer buttons as the wire's button bits.
+const LEFT_BIT: u32 = 1
+const RIGHT_BIT: u32 = 2
+const MIDDLE_BIT: u32 = 4
+
+# Where one key event goes.
+pub enum KeyRoute
+    Normal              # no layer is shown: the focused surface's, as always
+    Prompt(u64)         # the surface on this scene node, the layer's
+    Attention           # the Secure Attention chord: prismd's, never the prompt's
+    Dropped             # down before the layer was shown, or pressed before it armed
+
+# The keys and pointer buttons down now, by evdev code.
+pub struct KeysDown
+    codes: Vec<u32>
+
+impl KeysDown
+    pub fn new() -> KeysDown
+        KeysDown { codes: vec_new<u32>() }
+
+    # Record one transition; a repeat is a press of a key already down.
+    pub fn apply(self: @&KeysDown, code: u32, pressed: bool)
+        match index_in(@self.codes, code)
+            Some(i) =>
+                if not pressed
+                    self.codes.remove_at(i)
+            None =>
+                if pressed
+                    self.codes.push(code)
+
+    pub fn is_down(self: @KeysDown, code: u32) -> bool
+        index_in(@self.codes, code).is_some()
+
+# The surface a shown layer holds.
+struct Shown
+    node: u64           # its scene node
+    connection: u32     # the broker's id for the connection that made it
+    shown_ms: i64
+
+# The secure layer: the connection the broker named, until it has a
+# surface, then the surface it shows and the codes it is dropping.
+pub struct SecureLayer
+    asked: Option<u32>
+    shown: Option<Shown>
+    swallowed: Vec<u32>     # their events are dropped until each is released
+
+impl SecureLayer
+    # Nothing asked for, nothing shown.
+    pub fn new() -> SecureLayer
+        SecureLayer { asked: None, shown: None, swallowed: vec_new<u32>() }
+
+    # The broker names `connection`: its first surface goes on the layer. A
+    # later ask replaces an earlier one that has no surface yet; a layer
+    # already shown stays until it closes.
+    pub fn ask(self: @&SecureLayer, connection: u32)
+        self.asked = Some(connection)
+
+    # True when a surface `connection` holds or makes now goes on the layer.
+    pub fn wants(self: @SecureLayer, connection: u32) -> bool
+        if self.shown.is_some()
+            return false
+        match self.asked
+            Some(c) => c == connection
+            None => false
+
+    # Show `node`, `connection`'s surface, from `now_ms`. Every code in
+    # `down` is dropped until its release.
+    pub fn show(self: @&SecureLayer, node: u64, connection: u32, now_ms: i64, down: @KeysDown)
+        self.asked = None
+        self.shown = Some(Shown { node: node, connection: connection, shown_ms: now_ms })
+        self.swallowed.clear()
+        for code in down.codes
+            self.swallowed.push(code)
+
+    # The scene node on the layer, while one is shown.
+    pub fn node(self: @SecureLayer) -> Option<u64>
+        match self.shown
+            Some(s) => Some(s.node)
+            None => None
+
+    # The connection whose surface is on the layer, while one is shown.
+    pub fn connection(self: @SecureLayer) -> Option<u32>
+        match self.shown
+            Some(s) => Some(s.connection)
+            None => None
+
+    # Forget what `connection` asked for or has shown: the broker closed it
+    # or the prompt left. The node taken off the layer, if one was shown.
+    pub fn close_connection(self: @&SecureLayer, connection: u32) -> Option<u64>
+        match self.asked
+            Some(c) =>
+                if c == connection
+                    self.asked = None
+            None => pass
+        match self.connection()
+            Some(c) =>
+                if c == connection
+                    return self.close()
+            None => pass
+        None
+
+    # The surface on `node` is gone: the layer closes if it showed it. The
+    # connection that made it, when it did.
+    pub fn close_node(self: @&SecureLayer, node: u64) -> Option<u32>
+        let shown: Shown = match self.shown
+            Some(s) => s
+            None => return None
+        if shown.node != node
+            return None
+        let _ = self.close()
+        Some(shown.connection)
+
+    # True once `now_ms` is ARM_DELAY_MS past the layer being shown.
+    pub fn is_armed(self: @SecureLayer, now_ms: i64) -> bool
+        match self.shown
+            Some(s) => now_ms - s.shown_ms >= ARM_DELAY_MS
+            None => false
+
+    # Where key `code` goes: pressed (a press or a repeat) or released,
+    # with `mods` the modifier mask held after it.
+    pub fn route_key(self: @&SecureLayer, code: u32, pressed: bool, mods: u32,
+                     now_ms: i64) -> KeyRoute
+        let node: u64 = match self.node()
+            Some(n) => n
+            None => return KeyRoute.Normal
+        if not self.admit(code, pressed, now_ms)
+            return KeyRoute.Dropped
+        if pressed and is_attention(code, mods)
+            self.swallowed.push(code)
+            return KeyRoute.Attention
+        KeyRoute.Prompt(node)
+
+    # True when pointer button `code` changing reaches the layer's surface.
+    # Always true with no layer shown.
+    pub fn admit_button(self: @&SecureLayer, code: u32, pressed: bool, now_ms: i64) -> bool
+        if self.shown.is_none()
+            return true
+        self.admit(code, pressed, now_ms)
+
+    # The wire button bits of the buttons being dropped: the layer's surface
+    # sees them up.
+    pub fn swallowed_buttons(self: @SecureLayer) -> u32
+        var bits: u32 = 0
+        for code in self.swallowed
+            bits = bits | button_bit(code)
+        bits
+
+    # Take the shown surface off the layer and forget the dropped codes.
+    fn close(self: @&SecureLayer) -> Option<u64>
+        let node: Option<u64> = self.node()
+        self.shown = None
+        self.swallowed.clear()
+        node
+
+    # Drop a swallowed code's events until its release, and any press
+    # before the layer arms; true for what reaches the layer's surface.
+    fn admit(self: @&SecureLayer, code: u32, pressed: bool, now_ms: i64) -> bool
+        match index_in(@self.swallowed, code)
+            Some(i) =>
+                if not pressed
+                    self.swallowed.remove_at(i)
+                return false
+            None => pass
+        if pressed and not self.is_armed(now_ms)
+            self.swallowed.push(code)
+            return false
+        true
+
+# Ctrl+Alt+Del: Delete pressed with Ctrl and Alt held, whatever else is.
+fn is_attention(code: u32, mods: u32) -> bool
+    let chord: u32 = MOD_CTRL | MOD_ALT
+    code == KEY_DELETE and (mods & chord) == chord
+
+fn button_bit(code: u32) -> u32
+    if code == BTN_LEFT as u32
+        return LEFT_BIT
+    if code == BTN_RIGHT as u32
+        return RIGHT_BIT
+    if code == BTN_MIDDLE as u32
+        return MIDDLE_BIT
+    0
+
+fn index_in(codes: @Vec<u32>, code: u32) -> Option<i64>
+    for i in 0..codes.len()
+        if codes.get(i) == code
+            return Some(i)
+    None
