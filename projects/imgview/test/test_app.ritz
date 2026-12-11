@@ -1,0 +1,286 @@
+# test/test_app.ritz - the viewer on iris.ui, driven through TestUi: the
+# toolbar and keys move and turn the picture, and each check reads where
+# the canvas painted it.
+import ritzlib.errno { Errno }
+import ritzlib.fs { unlink, write_file_bytes }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import imaging.image { Image, ImageError }
+import imaging.png_encode { png_encode }
+import iris.core.geom { Rect, Size }
+import iris.core.paint { PaintItem, PaintList, PaintOp }
+import iris.ui.app { Effect }
+import iris.ui.key { Key }
+import iris.ui.node { Role }
+import iris.ui.testui { TEST_HEIGHT, TEST_WIDTH, TestUi }
+import imgview.app { FileLoader, ImgView, LoadError, Loader, Input, TOOLBAR_HEIGHT }
+import imgview.folder { Folder, NameSource, folder_from }
+
+# The canvas fills the surface under the toolbar: 320 x 440 at y 40.
+const CANVAS_TOP: f32 = 40.0
+
+struct Listed
+    names: Span<StrView>
+    at: i64
+
+impl NameSource for Listed
+    fn next_name(self: @&Listed) -> Option<StrView>
+        if self.at >= self.names.len
+            return None
+        let name: StrView = self.names[self.at]
+        self.at += 1
+        Some(name)
+
+const ONE_KEY: u32 = 0x31
+
+const PICTURES: [3]StrView = ["broken.png", "tall.png", "wide.png"]
+
+# Decodes nothing: wide.png is 640 x 200, tall.png 100 x 400, and
+# broken.png is truncated. It counts the loads.
+struct Pictures
+    loads: i64
+
+impl Loader for Pictures
+    fn load(self: @&Pictures, path: StrView) -> Result<Image, LoadError>
+        self.loads += 1
+        if path.ends_with("/wide.png")
+            return blank(640, 200)
+        if path.ends_with("/tall.png")
+            return blank(100, 400)
+        Err(LoadError.Decode(ImageError.Truncated))
+
+fn blank(w: i64, h: i64) -> Result<Image, LoadError>
+    match Image.blank(w, h)
+        Ok(img) => Ok(img)
+        Err(e) => Err(LoadError.Decode(e))
+
+# The viewer opened on `name`, one of PICTURES, in /pics on the test surface.
+fn viewing(name: StrView) -> TestUi<ImgView<Pictures>, Input>
+    var source = Listed { names: @PICTURES, at: 0 }
+    let folder: Folder = match folder_from("/pics", @&source, name)
+        Ok(f) => f
+        Err(_) => unreachable("every name in PICTURES is in the folder")
+    let window: Size = Size { width: TEST_WIDTH, height: TEST_HEIGHT }
+    TestUi.new(ImgView.open(folder, window, Pictures { loads: 0 }))
+
+# Where the canvas painted the picture, in logical pixels. Fails the calling
+# test when nothing is painted.
+[[test_helper]]
+fn painted(ui: @TestUi<ImgView<Pictures>, Input>) -> Rect
+    let list: @PaintList = ui.ui().paint_list()
+    for i in 0..list.len()
+        let item: @PaintItem = list.get(i)
+        match item.op
+            PaintOp.ImagePart(_) => return item.bounds
+            _ => pass
+    assert false, "a picture is painted"
+    Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+
+# Which of the app's images the canvas paints, or -1 for none.
+fn painted_index(ui: @TestUi<ImgView<Pictures>, Input>) -> i64
+    let list: @PaintList = ui.ui().paint_list()
+    for i in 0..list.len()
+        match list.get(i).op
+            PaintOp.ImagePart(part) => return part.index
+            _ => pass
+    -1
+
+# The revision of the painted picture, or 0 for none.
+fn painted_revision(ui: @TestUi<ImgView<Pictures>, Input>) -> u64
+    let list: @PaintList = ui.ui().paint_list()
+    for i in 0..list.len()
+        match list.get(i).op
+            PaintOp.ImagePart(part) => return part.revision
+            _ => pass
+    0
+
+fn nothing_painted(ui: @TestUi<ImgView<Pictures>, Input>) -> bool
+    let list: @PaintList = ui.ui().paint_list()
+    for i in 0..list.len()
+        match list.get(i).op
+            PaintOp.ImagePart(_) => return false
+            _ => pass
+    true
+
+fn rect_is(r: Rect, x: f32, y: f32, w: f32, h: f32) -> bool
+    r.x == x and r.y == y and r.width == w and r.height == h
+
+# What the status line reads. Fails the calling test when there is none.
+[[test_helper]]
+fn status(ui: @TestUi<ImgView<Pictures>, Input>) -> StrView
+    match ui.read(Role.Status)
+        Some(text) => text
+        None =>
+            assert false, "the status line is on show"
+            ""
+
+[[test_helper]]
+fn click(ui: @&TestUi<ImgView<Pictures>, Input>, name: StrView)
+    match ui.click_on(Role.Button, name)
+        Some(_) => pass
+        None =>
+            assert false, "the toolbar has the button"
+
+[[test]]
+fn test_app_opens_fitted_and_centred_in_the_canvas() -> i32
+    let ui: TestUi<ImgView<Pictures>, Input> = viewing("wide.png")
+    assert TOOLBAR_HEIGHT == CANVAS_TOP
+    assert rect_is(painted(@ui), 0.0, 210.0, 320.0, 100.0), "640x200 at half size, centred down"
+    assert status(@ui).eq("wide.png  3/3  50%")
+    assert ui.find(Role.Image, "wide.png").is_some(), "the canvas is named for its file"
+    0
+
+[[test]]
+fn test_app_zoom_keys_resize_the_painted_picture() -> i32
+    var ui: TestUi<ImgView<Pictures>, Input> = viewing("wide.png")
+    ui.press(Key.Char('1' as u32))
+    assert rect_is(painted(@ui), 0.0, 160.0, 320.0, 200.0), "1:1, cut to the canvas across"
+    assert status(@ui).eq("wide.png  3/3  100%")
+    ui.press(Key.Char('-' as u32))
+    assert rect_is(painted(@ui), 0.0, 180.0, 320.0, 160.0), "a step out: 512x160, still cut across"
+    ui.press(Key.Char('-' as u32))
+    assert rect_is(painted(@ui), 0.0, 196.0, 320.0, 128.0), "another: 409.6x128"
+    ui.press(Key.Char('+' as u32))
+    ui.press(Key.Char('+' as u32))
+    assert rect_is(painted(@ui), 0.0, 160.0, 320.0, 200.0), "two steps in: 1:1 again"
+    ui.press(Key.Char('0' as u32))
+    assert rect_is(painted(@ui), 0.0, 210.0, 320.0, 100.0), "0 fits again"
+    assert ui.app().loader().loads == 1, "zooming loads nothing"
+    0
+
+[[test]]
+fn test_app_toolbar_zooms_and_goes_next() -> i32
+    var ui: TestUi<ImgView<Pictures>, Input> = viewing("tall.png")
+    assert rect_is(painted(@ui), 110.0, 60.0, 100.0, 400.0), "100x400 fits at 1:1"
+    click(@&ui, "Fit")
+    assert rect_is(painted(@ui), 110.0, 60.0, 100.0, 400.0), "fit never enlarges"
+    click(@&ui, "Next")
+    assert rect_is(painted(@ui), 0.0, 210.0, 320.0, 100.0), "the next file is loaded and fitted"
+    assert status(@ui).eq("wide.png  3/3  50%")
+    click(@&ui, "1:1")
+    assert rect_is(painted(@ui), 0.0, 160.0, 320.0, 200.0), "1:1"
+    click(@&ui, "Previous")
+    assert rect_is(painted(@ui), 110.0, 60.0, 100.0, 400.0), "back to the tall one, fitted"
+    assert ui.app().loader().loads == 3, "one load each time the file changes"
+    0
+
+[[test]]
+fn test_app_left_and_right_page_when_the_picture_fits() -> i32
+    var ui: TestUi<ImgView<Pictures>, Input> = viewing("tall.png")
+    ui.press(Key.Right)
+    assert status(@ui).eq("wide.png  3/3  50%"), "Right goes to the next file"
+    ui.press(Key.Right)
+    assert status(@ui).starts_with("broken.png"), "and wraps to the first"
+    ui.press(Key.Left)
+    assert status(@ui).eq("wide.png  3/3  50%"), "Left goes back"
+    0
+
+[[test]]
+fn test_app_arrows_pan_a_picture_wider_than_the_canvas() -> i32
+    var ui: TestUi<ImgView<Pictures>, Input> = viewing("wide.png")
+    ui.press(Key.Char('1' as u32))
+    ui.press(Key.Left)
+    assert status(@ui).eq("wide.png  3/3  100%"), "Left pans instead of paging"
+    assert rect_is(painted(@ui), 0.0, 160.0, 320.0, 200.0), "the picture still covers the canvas"
+    assert ui.app().loader().loads == 1, "no other file was loaded"
+    ui.press(Key.Up)
+    ui.press(Key.Down)
+    let centred: Rect = painted(@ui)
+    assert rect_is(centred, 0.0, 160.0, 320.0, 200.0), "it fits down, so it stays centred"
+    0
+
+[[test]]
+fn test_app_r_turns_the_picture() -> i32
+    var ui: TestUi<ImgView<Pictures>, Input> = viewing("wide.png")
+    ui.press(Key.Char('r' as u32))
+    let turned: Rect = painted(@ui)
+    assert turned.y == CANVAS_TOP and turned.height == 440.0, "200x640 turned, fitted to the height"
+    assert turned.width < 140.0 and turned.width > 136.0, "640 down at 0.6875 is 137.5 across"
+    assert painted_index(@ui) == 1, "the canvas paints the turned copy"
+    assert ui.app().images()[1].width == 200 and ui.app().images()[1].height == 640
+    ui.press(Key.Char('R' as u32))
+    assert rect_is(painted(@ui), 0.0, 210.0, 320.0, 100.0), "R turns it back"
+    assert painted_index(@ui) == 0 and ui.app().images().len == 1, "upright needs no copy"
+    click(@&ui, "Rotate")
+    assert painted(@ui).height == 440.0, "the toolbar turns it too"
+    0
+
+[[test]]
+fn test_app_reports_a_file_that_does_not_decode() -> i32
+    let ui: TestUi<ImgView<Pictures>, Input> = viewing("broken.png")
+    assert nothing_painted(@ui), "no picture"
+    assert status(@ui).eq("broken.png: the image data ends early")
+    0
+
+[[test]]
+fn test_app_escape_closes() -> i32
+    var ui: TestUi<ImgView<Pictures>, Input> = viewing("wide.png")
+    assert ui.press(Key.Escape).closes(), "Escape quits"
+    assert not ui.press(Key.Char('x' as u32)).closes(), "x means nothing"
+    0
+
+[[test]]
+fn test_app_resize_refits_the_canvas() -> i32
+    var ui: TestUi<ImgView<Pictures>, Input> = viewing("wide.png")
+    ui.ui_send(Input.Resized(Size { width: 160.0, height: 140.0 }))
+    assert ui.app().canvas().w == 160 and ui.app().canvas().h == 100, "the window less the toolbar"
+    0
+
+[[test]]
+fn test_app_picture_revision_changes_only_with_its_pixels() -> i32
+    var ui: TestUi<ImgView<Pictures>, Input> = viewing("tall.png")
+    let first: u64 = painted_revision(@ui)
+    ui.press(Key.Up)
+    ui.press(Key.Char(ONE_KEY))
+    assert painted_revision(@ui) == first, "panning and zooming keep the pixels"
+    ui.press(Key.Right)
+    ui.press(Key.Left)
+    let reloaded: u64 = painted_revision(@ui)
+    assert reloaded != first, "a load is new pixels, even of the same file"
+    ui.press(Key.Char('r' as u32))
+    assert painted_revision(@ui) != reloaded, "so is a turn"
+    0
+
+[[test]]
+fn test_file_loader_decodes_a_png() -> i32
+    let path: String = sandbox_path("imgview-", ".png")
+    let written: bool = write_png(path.as_view())
+    var files: FileLoader = FileLoader.new()
+    let loaded: Result<Image, LoadError> = files.load(path.as_view())
+    let _gone: Result<i32, Errno> = unlink(path.as_view())
+    assert written, "the fixture is written"
+    match loaded
+        Ok(img) =>
+            assert img.width == 3 and img.height == 2, "the encoded size"
+        Err(_) =>
+            assert false, "a PNG decodes"
+    0
+
+# Writes a 3x2 PNG to `path`; false when it cannot.
+fn write_png(path: StrView) -> bool
+    let img: Image = match Image.blank(3, 2)
+        Ok(blank) => blank
+        Err(_) => return false
+    let bytes: Vec<u8> = match png_encode(@img)
+        Ok(encoded) => encoded
+        Err(_) => return false
+    write_file_bytes(path, span_from_vec(@bytes)).is_ok()
+
+[[test]]
+fn test_file_loader_reports_a_missing_file() -> i32
+    var files: FileLoader = FileLoader.new()
+    match files.load("/nonexistent/imgview/none.png")
+        Ok(_) =>
+            assert false, "there is no such file"
+        Err(e) =>
+            match e
+                Read(_) => pass
+                Decode(_) =>
+                    assert false, "it fails reading, not decoding"
+    0
