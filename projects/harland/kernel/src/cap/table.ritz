@@ -32,7 +32,8 @@ extern fn driver_quiesce_object(pid: u32, object_id: u64)
 import cap.types {
     CapHandle, CapEntry, CapInfo, CAP_TYPE_NONE, CAP_TYPE_IRQ, CAP_TYPE_SHM, CAP_TYPE_POWER,
     CAP_TYPE_DISPLAY, CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE, CAP_TYPE_RESOLVER, CAP_TYPE_INPUT,
-    CAP_TYPE_JOB, CAP_RIGHT_ALL, CAP_RIGHT_GRANT, CAP_RIGHT_READ, cap_entry_init, cap_handle_init,
+    CAP_TYPE_JOB, CAP_RIGHT_ALL, CAP_RIGHT_GRANT, CAP_RIGHT_READ, CAP_RIGHT_SPAWN,
+    cap_entry_init, cap_handle_init,
     cap_handle_invalid, cap_handle_pack, cap_handle_unpack,
     cap_type_is_device, cap_type_is_kernel_granted,
 }
@@ -476,6 +477,19 @@ pub fn cap_process_has(pid: u32, cap_type: u8, right: u32) -> bool
         i = i + 1
     return false
 
+# Process `pid` holds a capability of `cap_type` on object `object_id`
+# with every one of `right`, in one handle.
+pub fn cap_process_has_on(pid: u32, cap_type: u8, object_id: u64, right: u32) -> bool
+    let table: *CapTable = cap_table_get(pid)
+    if table == 0 as *CapTable
+        return false
+    for i in 0..64
+        let entry: *CapEntry = @table.entries[i as i32]
+        let names: bool = entry.cap_type == cap_type and entry.object_id == object_id
+        if names and (entry.rights & right) == right
+            return true
+    false
+
 # The object id of the first capability of `cap_type` process `pid` holds
 # with every one of `right`, or None.
 pub fn cap_process_object(pid: u32, cap_type: u8, right: u32) -> Option<u64>
@@ -620,7 +634,9 @@ fn cap_inherit_type(from: *CapTable, to: *CapTable, cap_type: u8) -> i32
 # gets display access only when the spawn names the handle in its SpawnCaps
 # list (cap_seed). INPUT is never inherited either: the input device belongs
 # to one display server, which init grants it to explicitly. NAMESPACE and
-# RESOLVER stay ambient until a namespace service exists.
+# RESOLVER stay ambient until a namespace service exists. Last, the child
+# gets SPAWN and GRANT on `job`, the job it is born into, as far as the
+# parent holds them on that job (cap_inherit_job): no other job's handle.
 #
 # The insertion order is part of the boot-gate contract: with no seeded
 # capabilities a child's inherited handles are CHANNEL=index 0,
@@ -629,7 +645,7 @@ fn cap_inherit_type(from: *CapTable, to: *CapTable, cap_type: u8) -> i32
 # testing. Seeded capabilities take the indices before these (spawn inserts
 # them first), and SYS_CAP_GRANT copies an entry from a holder with
 # CAP_RIGHT_GRANT, intersected with the requested rights (cap_grant).
-pub fn cap_inherit_ambient(parent_pid: u32, child_pid: u32) -> i32
+pub fn cap_inherit_ambient(parent_pid: u32, child_pid: u32, job: u64) -> i32
     let from: *CapTable = cap_table_get(parent_pid)
     let to: *CapTable = cap_table_get(child_pid)
     if from == 0 as *CapTable or to == 0 as *CapTable
@@ -640,7 +656,31 @@ pub fn cap_inherit_ambient(parent_pid: u32, child_pid: u32) -> i32
     let namespace: i32 = cap_inherit_type(from, to, CAP_TYPE_NAMESPACE)
     if namespace != 0
         return namespace
-    return cap_inherit_type(from, to, CAP_TYPE_RESOLVER)
+    let resolver: i32 = cap_inherit_type(from, to, CAP_TYPE_RESOLVER)
+    if resolver != 0
+        return resolver
+    cap_inherit_job(from, to, job)
+
+# The rights on its own job a child inherits, of those its parent holds:
+# start processes in it and grant into them. Creating, ending and listing
+# the job are never passed on implicitly.
+pub const JOB_INHERITED_RIGHTS: u32 = CAP_RIGHT_SPAWN | CAP_RIGHT_GRANT
+
+# Give `to` one JOB handle on `job` with the JOB_INHERITED_RIGHTS that
+# `from`'s handles on it hold between them; none when they hold neither.
+# 0, or -2 when the destination table is full.
+fn cap_inherit_job(from: *CapTable, to: *CapTable, job: u64) -> i32
+    var rights: u32 = 0
+    for i in 0..64
+        let entry: *CapEntry = @from.entries[i as i32]
+        if entry.cap_type == CAP_TYPE_JOB and entry.object_id == job
+            rights = rights | entry.rights
+    rights = rights & JOB_INHERITED_RIGHTS
+    if rights == 0
+        return 0
+    if cap_table_insert(to, CAP_TYPE_JOB, rights, job).index == 0xFFFFFFFF
+        return -2
+    0
 
 # ============================================================================
 # Device capabilities (AGAST #4716, docs/RING1_DRIVER.md "Grants")
