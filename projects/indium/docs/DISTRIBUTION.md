@@ -1071,7 +1071,7 @@ boot-test klog-dump smp-user -- mode=test suite=tier1
 ```
 
 `run=` replaces every image whose only difference is its init: `--init`
-names `tcp_test`, `ritz_check`, `src_check`, `toolchain_check`, `jamz`,
+names `tcp_test`, `ritz_check`, `src_check`, `toolchain_check`, `jamz_boot`,
 `init_interactive` and `init_prism` across the boot scripts today.
 
 ### 7.5 What it saves

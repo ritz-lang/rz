@@ -1,20 +1,30 @@
 # ritzlib/pcm.ritz - PCM playback on the HD Audio output, as a Result
 #
-# One buffer of 48 kHz 16-bit stereo PCM, played to its end. Harland's
-# PcmPlay (234) is the implementation; Linux has no device behind this
-# API, so there the call answers ENODEV.
+# 48 kHz 16-bit stereo little-endian PCM, interleaved, a frame 4 bytes.
+# `pcm_play` plays one buffer to its end. `pcm_open` gives a PcmStream that
+# a player writes into as room appears, with no gap between writes, and
+# drains or drops on close. Harland's Pcm* syscalls are the implementation;
+# Linux has no device behind this API, so there every call answers ENODEV.
 
-import ritzlib.sys { syscall3, SYS_PCM_PLAY }
+import ritzlib.sys { syscall0, syscall1, syscall3 }
+import ritzlib.sys { SYS_PCM_CLOSE, SYS_PCM_OPEN, SYS_PCM_PLAY, SYS_PCM_STATUS, SYS_PCM_WRITE }
 import ritzlib.span { Span }
 import ritzlib.errno { Errno, errno_check }
+import ritzlib.harland.abi { PcmCloseMode, PcmWriteMode }
+pub import ritzlib.harland.abi { PcmStatus }
 
 [[target_os = "linux"]]
 const ENODEV: i32 = 19
 
-# Play `pcm`, 48 kHz 16-bit stereo little-endian, and return once it has
-# played: Ok(bytes played), or the kernel's errno. Inval: `pcm` is empty,
-# larger than the device's window, or not whole 128-byte units. Other(19)
-# (ENODEV): no audio output came up. Io: the stream did not complete.
+# The one output stream, open for this process until drained or closed.
+# Dropping it open closes it without playing what is still queued.
+pub struct PcmStream
+    open: bool
+
+# Play `pcm` and return once it has played: Ok(bytes played), or the
+# kernel's errno. Inval: `pcm` is empty or not whole frames. Other(16)
+# (EBUSY): another process has the stream open. Other(19) (ENODEV): no
+# audio output came up. Io: the device stopped playing.
 [[target_os = "harland"]]
 pub fn pcm_play(pcm: Span<u8>) -> Result<i64, Errno>
     let raw: i64 = syscall3(SYS_PCM_PLAY, pcm.ptr as i64, pcm.len, 0)
@@ -25,3 +35,87 @@ pub fn pcm_play(pcm: Span<u8>) -> Result<i64, Errno>
 [[target_os = "linux"]]
 pub fn pcm_play(pcm: Span<u8>) -> Result<i64, Errno>
     Err(Errno.Other(ENODEV))
+
+# Open the output stream, silent until the first write. Other(16) (EBUSY):
+# another process has it open. Other(19) (ENODEV): no audio output.
+[[target_os = "harland"]]
+pub fn pcm_open() -> Result<PcmStream, Errno>
+    errno_check(syscall0(SYS_PCM_OPEN))?
+    Ok(PcmStream { open: true })
+
+# Linux has no PCM output behind this API: always Other(19), ENODEV.
+[[target_os = "linux"]]
+pub fn pcm_open() -> Result<PcmStream, Errno>
+    Err(Errno.Other(ENODEV))
+
+impl PcmStream
+    # Queue what fits of `pcm`, whole frames, behind what is queued: Ok(bytes
+    # taken), 0 when the ring is full now. Inval: not whole frames. Io: the
+    # device stopped playing.
+    pub fn write(self: @&PcmStream, pcm: Span<u8>) -> Result<i64, Errno>
+        self.write_mode(pcm, PcmWriteMode.Poll)
+
+    # Queue all of `pcm`, waiting while the ring is full: Ok(bytes taken),
+    # short only when the process is being killed. Errors as for write.
+    pub fn write_all(self: @&PcmStream, pcm: Span<u8>) -> Result<i64, Errno>
+        self.write_mode(pcm, PcmWriteMode.Wait)
+
+    # Where the stream is: frames played, frames queued, and how often the
+    # device ran out and played silence because nothing was queued.
+    pub fn status(self: @PcmStream) -> Result<PcmStatus, Errno>
+        var st = PcmStatus { played: 0, queued: 0, underruns: 0 }
+        errno_check(stream_status(@&st))?
+        Ok(st)
+
+    # Play what is queued to its end, then close. Io: the device stopped
+    # first; the stream is closed either way.
+    pub fn drain(self: @&PcmStream) -> Result<(), Errno>
+        self.close_mode(PcmCloseMode.Drain)
+
+    # Stop now, dropping what is queued, and close.
+    pub fn close(self: @&PcmStream) -> Result<(), Errno>
+        self.close_mode(PcmCloseMode.Drop)
+
+    fn write_mode(self: @&PcmStream, pcm: Span<u8>, mode: PcmWriteMode) -> Result<i64, Errno>
+        let raw: i64 = stream_write(pcm, mode)
+        errno_check(raw)?
+        Ok(raw)
+
+    fn close_mode(self: @&PcmStream, mode: PcmCloseMode) -> Result<(), Errno>
+        if not self.open
+            return Ok(())
+        self.open = false
+        errno_check(stream_close(mode))?
+        Ok(())
+
+impl Drop for PcmStream
+    fn drop(self: @&PcmStream)
+        match self.close()
+            Ok(_) => pass
+            Err(_) => pass
+
+# The raw stream calls: the kernel's result, or -errno. On Linux there is
+# no stream, so each is -ENODEV.
+[[target_os = "harland"]]
+fn stream_write(pcm: Span<u8>, mode: PcmWriteMode) -> i64
+    syscall3(SYS_PCM_WRITE, pcm.ptr as i64, pcm.len, mode as i64)
+
+[[target_os = "harland"]]
+fn stream_status(st: @&PcmStatus) -> i64
+    syscall1(SYS_PCM_STATUS, st as i64)
+
+[[target_os = "harland"]]
+fn stream_close(mode: PcmCloseMode) -> i64
+    syscall1(SYS_PCM_CLOSE, mode as i64)
+
+[[target_os = "linux"]]
+fn stream_write(pcm: Span<u8>, mode: PcmWriteMode) -> i64
+    0 - (ENODEV as i64)
+
+[[target_os = "linux"]]
+fn stream_status(st: @&PcmStatus) -> i64
+    0 - (ENODEV as i64)
+
+[[target_os = "linux"]]
+fn stream_close(mode: PcmCloseMode) -> i64
+    0 - (ENODEV as i64)

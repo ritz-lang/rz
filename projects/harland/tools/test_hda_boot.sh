@@ -1,8 +1,17 @@
 #!/bin/bash
-# Boot Harland under OVMF with ICH9 HD Audio and QEMU's hda-output codec.
-# Jamz, as /init, plays a 1 kHz tone for 200 ms. The wav audiodev captures
-# it. Passes when the serial log shows Jamz and the stream, the wav's
-# spectral peak is 1 kHz, and its duration is within 10% of 200 ms.
+# Boot Harland under OVMF with ICH9 HD Audio and QEMU's hda-output codec,
+# the devices tools/hda_qemu.sh gives every machine. jamz_boot, as /init,
+# streams ten seconds of the marked tone (the 1 kHz sine on the left, each
+# frame's index on the right) in 100 ms writes and drains the stream. The
+# wav audiodev captures it. Passes when the serial log shows the stream ran
+# with no underrun, and tools/wav_continuity.py finds every one of the
+# 480000 frames in the wav, once and in order, and the left channel a
+# continuous tone. A stream that stopped before the codec played out its
+# buffer loses the last frames, and the count fails.
+#
+# QEMU's codec trace (hda_audio_adjust, hda_audio_overrun) is kept: an
+# overrun is a dropped codec buffer and fails the test. With use-timer=off
+# the codec has no buffer of its own and logs neither.
 #
 # msi (default): the controller's MSI vector. poll: msi=off and the
 # \harland\hda-poll marker, so the BSP tick completes the stream.
@@ -27,7 +36,8 @@ esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
-PLAY_MS=200
+PLAY_MS=10000
+STREAM_FRAMES=480000
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -55,16 +65,16 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 
-for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/jamz.elf"; do
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_TEST/jamz_boot.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
 WORK="$(mktemp -d)" || setup_error "mktemp -d failed (is TMPDIR full?)"
-trap '[ -n "${KEEP_WORK:-}" ] && { cp "$WORK/hda.log" "$WORK/out.wav" "$KEEP_WORK"/ 2>/dev/null; }; rm -rf "$WORK"' EXIT
+trap '[ -n "${KEEP_WORK:-}" ] && { cp "$WORK/hda.log" "$WORK/out.wav" "$WORK/trace.log" "$KEEP_WORK"/ 2>/dev/null; }; rm -rf "$WORK"' EXIT
 ESP="$WORK/esp"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    --init jamz --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
+    --init jamz_boot --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
 if [ "$MODE" = poll ]; then
@@ -77,27 +87,27 @@ if [ -n "$OVMF_VARS" ]; then
     vars=(-drive "if=pflash,format=raw,file=$WORK/vars.fd")
 fi
 
-msi_opt=""
+controller_opts=""
 stream_line='\[hda\] stream ran, MSI'
 if [ "$MODE" = poll ]; then
-    msi_opt=",msi=off"
+    controller_opts="msi=off"
     stream_line='\[hda\] stream ran, polled'
 fi
+mapfile -t hda_devices < <(bash "$SCRIPT_DIR/hda_qemu.sh" a "$controller_opts")
+[ "${#hda_devices[@]}" -gt 0 ] || setup_error "tools/hda_qemu.sh printed no devices"
 
 SERIAL="$WORK/hda.log"
 WAV="$WORK/out.wav"
 : > "$SERIAL"
-# QEMU's default timer fills an 8 KiB codec ring ahead of the wav and drops
-# whatever the voice has not written when the stream stops. Compat mode
-# writes each chunk as the codec pulls it, so the captured duration stays
-# within 10% of the tone.
+TRACE="$WORK/trace.log"
+: > "$TRACE"
 timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 1 -m 2G \
     -machine q35 -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
     -drive "format=raw,file=fat:rw:$ESP" \
     -audiodev "wav,id=a,path=$WAV,out.frequency=48000" \
-    -device "ich9-intel-hda,id=hda${msi_opt}" \
-    -device hda-output,audiodev=a,bus=hda.0,use-timer=off \
+    "${hda_devices[@]}" \
+    -trace hda_audio_adjust -trace hda_audio_overrun -D "$TRACE" \
     -serial "file:$SERIAL" >"$WORK/qemu.err" 2>&1
 qrc=$?
 
@@ -114,10 +124,27 @@ if grep -aqE "EXCEPTION|KERNEL PANIC" "$SERIAL"; then
     echo "FAIL: kernel panic or exception during boot"
     rc=1
 fi
-if grep -aq "jamz: 1000 Hz ${PLAY_MS} ms" "$SERIAL"; then
-    echo "PASS: Jamz started a 1000 Hz ${PLAY_MS} ms tone"
+if grep -aq "jamz: 1000 Hz ${PLAY_MS} ms marked" "$SERIAL"; then
+    echo "PASS: jamz_boot started the ${PLAY_MS} ms marked tone"
 else
-    echo "FAIL: Jamz did not print its tone line"
+    echo "FAIL: jamz_boot did not print its tone line"
+    rc=1
+fi
+if grep -aqE "jamz: .*(failed|does not fit)" "$SERIAL"; then
+    echo "FAIL: jamz_boot reported a failure"
+    rc=1
+fi
+if grep -aqE "jamz: queued [0-9]+ frames, 0 underruns" "$SERIAL"; then
+    echo "PASS: the stream never ran dry"
+else
+    echo "FAIL: no underrun-free status line"
+    rc=1
+fi
+overruns=$(grep -c hda_audio_overrun "$TRACE")
+adjusts=$(grep -o "pos -\?[0-9]*" "$TRACE" | awk '{print $2}' | sort -n | sed -n '1p;$p' | tr '\n' ' ')
+echo "codec trace: $(grep -c hda_audio_adjust "$TRACE") adjusts (pos ${adjusts:-none}), $overruns overruns"
+if [ "$overruns" -ne 0 ]; then
+    echo "FAIL: QEMU's codec dropped its buffer $overruns times"
     rc=1
 fi
 if grep -aqE "$stream_line" "$SERIAL"; then
@@ -127,79 +154,8 @@ else
     rc=1
 fi
 
-python3 - "$WAV" "$PLAY_MS" <<'PY'
-import math, struct, sys
-path, expect_ms = sys.argv[1], float(sys.argv[2])
-try:
-    data = open(path, "rb").read()
-except OSError as e:
-    print(f"FAIL: no wav ({e})")
-    sys.exit(1)
-if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
-    print(f"FAIL: {path} is not a wav ({len(data)} bytes)")
-    sys.exit(1)
-off = 12
-fmt = None
-pcm = None
-while off + 8 <= len(data):
-    cid = data[off:off + 4]
-    size = struct.unpack_from("<I", data, off + 4)[0]
-    body = data[off + 8:off + 8 + size]
-    if cid == b"fmt " and len(body) >= 16:
-        fmt = struct.unpack_from("<HHIIHH", body, 0)
-    elif cid == b"data":
-        pcm = body
-    off += 8 + size + (size & 1)
-if fmt is None or pcm is None:
-    print("FAIL: wav has no fmt or data chunk")
-    sys.exit(1)
-audio_fmt, channels, rate, _byte_rate, align, bits = fmt
-if audio_fmt != 1 or bits != 16 or channels < 1 or align != channels * 2 or rate == 0:
-    print(f"FAIL: wav format {audio_fmt} {channels}ch {bits}-bit {rate} Hz")
-    sys.exit(1)
-frames = len(pcm) // align
-duration = frames / rate
-samples = []
-for i in range(frames):
-    sample = struct.unpack_from("<h", pcm, i * align)[0]
-    samples.append(sample / 32768.0)
-def mag(freq):
-    n = len(samples)
-    if n == 0:
-        return 0.0
-    w = 2.0 * math.pi * freq / rate
-    coeff = 2.0 * math.cos(w)
-    s1 = 0.0
-    s2 = 0.0
-    for x in samples:
-        s0 = x + coeff * s1 - s2
-        s2 = s1
-        s1 = s0
-    return s1 * s1 + s2 * s2 - coeff * s1 * s2
-peak_f = 0
-peak_m = -1.0
-f = 50
-while f <= 4000:
-    m = mag(f)
-    if m > peak_m:
-        peak_m = m
-        peak_f = f
-    f += 1
-want = expect_ms / 1000.0
-lo = want * 0.9
-hi = want * 1.1
-print(f"wav: {frames} frames, {rate} Hz, {duration:.4f} s, peak {peak_f} Hz")
-ok = True
-if not (lo <= duration <= hi):
-    print(f"FAIL: duration {duration:.4f}s is outside {lo:.4f}..{hi:.4f}")
-    ok = False
-if abs(peak_f - 1000) > 5:
-    print(f"FAIL: spectral peak {peak_f} Hz is not 1 kHz")
-    ok = False
-if not ok:
-    sys.exit(1)
-print("PASS: peak is 1 kHz and the duration is within 10% of the tone")
-PY
+python3 "$SCRIPT_DIR/wav_continuity.py" ramp "$WAV" --frames "$STREAM_FRAMES" --tolerance 0 \
+    && python3 "$SCRIPT_DIR/wav_continuity.py" tone "$WAV"
 wav_rc=$?
 if [ "$wav_rc" -ne 0 ]; then
     rc=1

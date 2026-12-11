@@ -129,8 +129,10 @@ AREAS = {
     "time": ["sys_clock_gettime_handler", "sys_clock_settime_handler", "sys_nanosleep_handler", "clock_is_monotonic", "timespec_from_ns", "timespec_sleep_us"],
     # GetRandom (232): the calling CPU's CSPRNG into the caller's buffer.
     "random": ["sys_getrandom_handler"],
-    # PcmPlay (233): one 48 kHz 16-bit stereo buffer on the HD Audio output.
-    "pcm": ["sys_pcm_play_handler"],
+    # PcmPlay (234) and the output stream's PcmOpen, PcmWrite, PcmStatus
+    # and PcmClose: 48 kHz 16-bit stereo on the HD Audio output.
+    "pcm": ["sys_pcm_play_handler", "sys_pcm_open_handler", "sys_pcm_write_handler",
+            "sys_pcm_status_handler", "sys_pcm_close_handler"],
     # ResolverServe (237) and ResolverAttach (238): the resolver exchange (#5130).
     "resolver": ["sys_resolver_serve_handler", "sys_resolver_attach_handler",
                  "resolver_serve_for", "resolver_attach_for"],
@@ -322,8 +324,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # 95 with NetPublishAsync (236, #6076, NetPublish's fire-and-forget twin);
     # 96 with IvshmemMap (213, the panda demo's shared request); 104 with
     # lx's hypervisor calls, VmCreate, VcpuCreate, VmMap, VmDestroy,
-    # VcpuRun, VcpuRegs, VcpuInject and VmTimer, from the vm area.
-    assert len(regs) == 104, regs
+    # VcpuRun, VcpuRegs, VcpuInject and VmTimer, from the vm area; 108 with
+    # PcmOpen, PcmWrite, PcmStatus and PcmClose, the HDA output stream.
+    assert len(regs) == 108, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:
