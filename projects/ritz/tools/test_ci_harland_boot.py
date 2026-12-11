@@ -298,8 +298,8 @@ SMP_WAKE_OK = "[smp-user] cross-CPU wake OK: woken on cpu 3 by cpu 0, on cpu 0 b
 # A spinner kept the last AP over 90% busy for a second while a quiet AP
 # stayed under 10% (/sys/cpu/<n>/busy_ns; SMP_USER.md §6, test (d)).
 SMP_CPUTIME_OK = "[smp-user] cpu time OK: cpu 3 busy 100%, idle cpu 1 busy 0%\n"
-# A thread pinned to the isolated cpu 1 took no tick in 10 s and was off its
-# CPU far less than two sharing cpu 3 (docs/NETWORK_FASTPATH.md F5).
+# A thread pinned to the isolated cpu 1 took no tick and no interrupt in 10 s,
+# while two sharing cpu 3 preempted each other (docs/NETWORK_FASTPATH.md F5).
 ISOLATED_OK = ("[isolated-core] OK: cpu 1 max gap 40 us, 0 long; shared cpu 3 max gap 10050 us,"
                " 998 long; cpu 1 ticks 0\n")
 ISOLATED_SKIP = "[isolated-core] skipped: no started AP is isolated\n"
@@ -793,6 +793,23 @@ def test_a_process_pinned_to_the_last_ap_must_make_its_syscalls(tree, line, verd
     r = _run(tree, PASSED.replace(SMP_USER_OK, line))
     assert r.returncode == 1, r.stdout + r.stderr
     assert verdict in r.stdout
+
+
+SMP_PROGRESS = "[smp-user] progress: 20000 of 200000 forwarded bumps\n" * 6
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("fail_line, rc", [("", 0), ("[smp-user] FAIL: forwarded bumps were lost\n", 1)],
+                         ids=["passes", "fail-shown"])
+def test_progress_lines_neither_fail_a_boot_nor_hide_its_failure(tree, fail_line, rc):
+    """The concurrent test logs progress while it runs, so a loaded TCG host
+    does not read it as a hang: the lines are no verdict, and a failure
+    still shows its own lines, not a screenful of progress."""
+    r = _run(tree, PASSED.replace(SMP_USER_OK, SMP_PROGRESS + SMP_USER_OK + fail_line))
+    assert r.returncode == rc, r.stdout + r.stderr
+    assert "progress:" not in r.stdout
+    if fail_line:
+        assert fail_line.strip() in r.stdout
 
 
 @pytest.mark.integration

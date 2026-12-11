@@ -25,6 +25,7 @@
 #     count exact, the local windows overlap, and the AP process's local
 #     WHERE said cpu K while its forwarded WHERE said cpu 0. F is the
 #     FORWARDs the AP sent: one per forwarded call, its exit included.
+#     "[smp-user] progress: N of 200000 forwarded bumps" while they run.
 #   [smp-user] cross-CPU wake OK: woken on cpu K by cpu 0, on cpu 0 by cpu K
 #     test (b): the stub's MODE_WAKE. A process on AP K and one on the BSP
 #     hold one shm object; each gets its handle from the kernel after it
@@ -55,11 +56,11 @@
 #     place_pinned picks and the two share. A gap between two readings is
 #     time the thread was off its CPU. K took no timer tick over the window,
 #     though pid 1 holds a wait-set deadline all along (which keeps every
-#     other AP's tick running), and its device interrupts route elsewhere.
-#     Its long gaps (LONG_GAP_US and over) are under a LONG_GAP_RATIO-th of
-#     J's, whose tick preempts each thread for the other, and its longest
-#     is under MAX_GAP_SLACK times J's. The longest gaps are bounded, not
-#     ordered: under TCG both are the host descheduling a vCPU.
+#     other AP's tick running), its device interrupts route elsewhere, and
+#     its thread's read loop took no interrupt of any kind. J's threads saw
+#     at least SHARED_LONG_MIN long gaps (LONG_GAP_US and over), its tick
+#     preempting each for the other. K's gaps are reported, not judged:
+#     under TCG they are the host descheduling the vCPU.
 #   [isolated-core] skipped: <why>
 #     no started isolated AP, or no other AP to compare it with.
 
@@ -83,6 +84,7 @@ import cap.table { cap_kernel_grant, cap_inserts_served_count }
 import cap.types { CapHandle, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE }
 import proc.sched { sched_start, sched_stop, sched_moves_out_count, sched_tick_count, SCHED_HZ }
 import proc.waitset { waitset_arm, waitset_disarm }
+import arch.x86_64.exceptions { irq_count_here }
 import arch.x86_64.apic { irq_route_dest }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -127,6 +129,9 @@ const SMP_USER_CALLS: u64 = 100000
 # running it at once would hit, losing counts.
 const RACE_PAUSES: i32 = 16
 const PROCESSES: u32 = 2
+# How often the concurrent test logs progress: under TCG on a loaded host
+# its 200k cross-CPU wakes run for minutes, past the boot gate's BOOT_STALL.
+const PROGRESS_US: u64 = 10000000
 
 # Test (d): how long the busy share is measured over, its bounds, and how
 # long the spinner has to show up on its AP.
@@ -136,13 +141,11 @@ const IDLE_MAX_PERCENT: u64 = 10
 const SPIN_START_US: u64 = 5000000
 
 # The isolated-core test: how long each thread reads the TSC, what counts
-# as a long gap (half a tick period: a preemption is a whole one), how many
-# times fewer long gaps the isolated CPU must have than the shared one, and
-# the fewest the shared one must show for the comparison to mean anything.
+# as a long gap (half a tick period: a preemption is a whole one), and the
+# fewest the shared CPU's threads must show for the window to have measured
+# preemption at all.
 const JITTER_WINDOW_US: u64 = 10000000
 const LONG_GAP_US: u64 = 1000000 / SCHED_HZ / 2
-const LONG_GAP_RATIO: u64 = 4
-const MAX_GAP_SLACK: u64 = 2
 const SHARED_LONG_MIN: u64 = 100
 const US_PER_S: u64 = 1000000
 # The two threads that share the compared AP.
@@ -151,6 +154,8 @@ const SHARED_THREADS: u64 = 2
 var smp_active: bool = false
 # BSP-owned: written only by forwarded SmpUser calls, never atomically.
 var smp_shared: u64 = 0
+# BSP-owned: the TSC deadline of the concurrent test's next progress line.
+var smp_progress_due: u64 = 0
 var smp_arrived: u32 = 0
 # Each CPU's own: its local bumps, and the TSC at its first and last one.
 var smp_local: [64]u64
@@ -174,6 +179,10 @@ var spin_stop: u32 = 0
 var jitter_reports: [64]u64
 var jitter_max: [64]u64
 var jitter_long: [64]u64
+# MODE_JITTER, each CPU's own: its interrupt count when a thread began
+# reading, and the interrupts taken while its threads read.
+var jitter_irqs_from: [64]u64
+var jitter_irqs: [64]u64
 
 fn reset()
     smp_shared = 0
@@ -186,6 +195,8 @@ fn reset()
         jitter_reports[c] = 0
         jitter_max[c] = 0
         jitter_long[c] = 0
+        jitter_irqs_from[c] = 0
+        jitter_irqs[c] = 0
         c = c + 1
     var r: i32 = 0
     while r < 2
@@ -209,6 +220,9 @@ pub fn sys_smp_user_handler(op: u64, a2: u64, a3: u64, a4: u64) -> i64
             cpu_pause()
             i = i + 1
         volatile_store(@smp_shared, seen + 1)
+        if deadline_passed(smp_progress_due)
+            log_progress(seen + 1)
+            smp_progress_due = deadline_after_us(PROGRESS_US)
         return 0
     if op == OP_WHERE
         return cpu_index() as i64
@@ -239,12 +253,14 @@ pub fn sys_smp_user_local_handler(op: u64, a2: u64, a3: u64, a4: u64) -> i64
         atomic_store(@spin_seen, 1)
         return atomic_load(@spin_stop) as i64
     if op == OP_JITTER_LONG
+        jitter_irqs_from[cpu] = irq_count_here()
         return us_to_cycles(LONG_GAP_US) as i64
     if op == OP_JITTER_REPORT
         jitter_reports[cpu] = jitter_reports[cpu] + 1
         if a2 > jitter_max[cpu]
             jitter_max[cpu] = a2
         jitter_long[cpu] = jitter_long[cpu] +% a3
+        jitter_irqs[cpu] = jitter_irqs[cpu] + (irq_count_here() - jitter_irqs_from[cpu])
         return 0
     if op == OP_HANDLE or op == OP_PEER_PARKED or op == OP_DONE or op == OP_PEER_DONE
         if a2 >= 2
@@ -308,9 +324,18 @@ fn single_cpu() -> bool
     klog("[smp-user] single CPU: pinned spawn ran on the BSP\n")
     true
 
+# The concurrent test's forwarded bumps so far, of both processes'.
+fn log_progress(bumps: u64)
+    klog("[smp-user] progress: ")
+    klog_dec(bumps as i64)
+    klog(" of ")
+    klog_dec((PROCESSES as u64 * SMP_USER_CALLS) as i64)
+    klog(" forwarded bumps\n")
+
 # Two processes, one on the BSP and one on AP `ap`, bump at once.
 fn concurrent(ap: i32) -> bool
     let forwards_before: u64 = sched_moves_out_count(ap)
+    smp_progress_due = deadline_after_us(PROGRESS_US)
     sched_start(proc_current_slot())
     let ap_spawn: Result<u64, Errno> = process_spawn_image_on(stub(), MODE_COUNT, SMP_USER_CALLS, ap)
     let bsp_spawn: Result<u64, Errno> = process_spawn_image_on(stub(), MODE_COUNT, SMP_USER_CALLS, PROC_BSP_CPU)
@@ -635,6 +660,8 @@ fn isolated_core(iso: i32, shared: i32) -> bool
     klog_dec(iso as i64)
     klog(" ticks ")
     klog_dec(ticks as i64)
+    klog(", interrupts ")
+    klog_dec(jitter_irqs[iso] as i64)
     klog("\n")
     if not spawned
         return isolated_fail("a jitter thread was not spawned")
@@ -644,12 +671,10 @@ fn isolated_core(iso: i32, shared: i32) -> bool
         return isolated_fail("a jitter thread did not report from its own CPU")
     if ticks != 0
         return isolated_fail("the isolated CPU took timer ticks")
+    if jitter_irqs[iso] != 0
+        return isolated_fail("the isolated CPU took interrupts while its thread ran")
     if jitter_long[shared] < SHARED_LONG_MIN
         return isolated_fail("the shared CPU's threads were not seen preempting each other")
-    if jitter_long[iso] * LONG_GAP_RATIO >= jitter_long[shared]
-        return isolated_fail("the isolated CPU's thread was off its CPU as often as a shared one")
-    if jitter_max[iso] > jitter_max[shared] * MAX_GAP_SLACK
-        return isolated_fail("the isolated CPU's longest gap is far longer than the shared CPU's")
     klog("[isolated-core] OK:")
     klog_jitter(iso)
     klog("; shared")
