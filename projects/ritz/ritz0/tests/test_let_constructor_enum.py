@@ -31,6 +31,7 @@ from pathlib import Path
 import pytest
 
 import fast_link
+import test_table_rows as table_rows
 
 from ritz0_inproc import run_ritz0
 
@@ -428,3 +429,89 @@ def test_ritz0_gives_each_row_the_same_answer(tmp_path, name):
     proc = run_ritz0([str(src), "-o", str(ll)], cwd=tmp_path, env=env, timeout=300)
     assert proc.returncode == 0, f"{name}:\n{(proc.stdout + proc.stderr)[-1500:]}"
     assert _run(ll, tmp_path) == code, name
+
+
+# An if / match whose arms are a constructor and an expression of a known
+# enum type is that type, as a fn's tail, a let's initializer and a call's
+# argument: the constructor's payloads alone (`Ok(x)`) name no Err type, and
+# nor does the enum of its family registered last.
+_KNOWN = (
+    "enum E\n    Bad\n    Worse\n"
+    "fn f(x: i64) -> Result<i64, E>\n    if x > 100\n        return Err(E.Worse)\n"
+    "    Ok(x * 2)\n"
+    "fn g(x: i64) -> Option<i64>\n    if x > 100\n        return None\n    Some(x * 2)\n"
+    "fn rv(r: Result<i64, E>) -> i32\n    match r\n        Ok(v) => v as i32\n"
+    "        Err(_) => 50\n"
+    "fn ov(o: Option<i64>) -> i32\n    match o\n        Some(v) => v as i32\n"
+    "        None => 70\n"
+    # Registered last: an enum guessed for a constructor is one of these.
+    "struct Decoy\n    d: u8\n"
+    "fn decoy_r() -> Result<Decoy, u8>\n    Err(1)\n"
+    "fn decoy_o() -> Option<Decoy>\n    None\n"
+)
+
+# constructor -> (its value through rv / ov, the known arm, its enum, the reader)
+_KNOWN_CTORS = {
+    "Ok": ("Ok(x)", 3, "f(x)", "Result<i64, E>", "rv"),
+    "Err": ("Err(E.Bad)", 50, "f(x)", "Result<i64, E>", "rv"),
+    "Some": ("Some(x)", 3, "g(x)", "Option<i64>", "ov"),
+    "None": ("None", 70, "g(x)", "Option<i64>", "ov"),
+}
+_KNOWN_ARM = 6   # f(3) / g(3)
+
+
+def _known_row(form, where, ctor, first):
+    """`k(n, x)` with the constructor arm taken on `n == 0` when `first`, else
+    on `n != 0`; main reads k(0, 3) + k(1, 3)."""
+    text, value, known, enum, reader = _KNOWN_CTORS[ctor]
+    a, b = (text, known) if first else (known, text)
+    if form == "if":
+        expr = [f"if n == 0 then {a} else {b}"]
+    else:
+        expr = ["match n", f"    0 => {a}", f"    _ => {b}"]
+    if where == "let":
+        sig, body, call = "i32", ["let r = " + expr[0], *expr[1:], f"{reader}(r)"], "k({})"
+    elif where == "tail":
+        sig, body, call = enum, expr, reader + "(k({}))"
+    else:
+        sig, body, call = "i32", [f"{reader}({expr[0]})"], "k({})"
+    # ritzlib's own `enum Option<T>` declares a `None` too: still the builtin's.
+    imports = "import ritzlib.option\n" if ctor == "None" else ""
+    source = (imports + _KNOWN + f"fn k(n: i32, x: i64) -> {sig}\n"
+              + "".join(f"    {line}\n" for line in body)
+              + _body(call.format("0, 3") + " + " + call.format("1, 3")))
+    return source, value + _KNOWN_ARM
+
+
+KNOWN_ARMS = {}
+for _ctor in _KNOWN_CTORS:
+    for _first in (True, False):
+        _pos = "first" if _first else "second"
+        for _form in ("if", "match"):
+            KNOWN_ARMS[f"let_{_form}_{_ctor}_{_pos}"] = _known_row(_form, "let", _ctor, _first)
+            KNOWN_ARMS[f"tail_{_form}_{_ctor}_{_pos}"] = _known_row(_form, "tail", _ctor, _first)
+        KNOWN_ARMS[f"arg_if_{_ctor}_{_pos}"] = _known_row("if", "arg", _ctor, _first)
+KNOWN_ARMS.update({
+    # A struct payload: the known arm names `Result$Pair_E`.
+    "let_if_struct_payload": (
+        _KNOWN + _P
+        + "fn fp(x: i32) -> Result<Pair, E>\n    Ok(Pair { a: x, b: x })\n"
+        "fn k(n: i32, x: i32) -> i32\n"
+        "    let r = if n == 0 then Ok(Pair { a: x, b: 1 }) else fp(x)\n"
+        "    match r\n        Ok(p) => p.a + p.b\n        Err(_) => 50\n"
+        + _body("k(0, 3) + k(1, 3)"), 10),
+    # A generic fn's: the known arm is a `Result<T, E>` parameter.
+    "let_if_generic_payload": (
+        _KNOWN
+        + "fn pick<T>(n: i32, x: T, r: Result<T, E>) -> Result<T, E>\n"
+        "    let s = if n == 0 then Ok(x) else r\n    s\n"
+        + _body("rv(pick<i64>(0, 3, f(3))) + rv(pick<i64>(1, 3, f(3)))"), 9),
+})
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", ["ritz0", *RITZ1S])
+def test_a_constructor_arm_takes_the_known_arms_enum(request, tmp_path, compiler):
+    if compiler != "ritz0":
+        request.getfixturevalue("ritz1_bin")
+    table_rows.assert_runs(compiler, tmp_path, KNOWN_ARMS)

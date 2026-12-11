@@ -743,47 +743,62 @@ pub fn builtin_tagged_ctor(s: *EmitterState, e: *Expr) -> bool
             return false
     true
 
-# The arms an if / match expression `e` ends in, through nested ones (`else
-# if`, a match arm that is one): the first constructor (*any), the first
-# Some / Ok (*val) and the first Err (*err).  *mixed is the first that builds
-# the other family from *any's, an Option among Results or the reverse.
-fn arm_ctors(s: *EmitterState, e: *Expr, any: **Expr, val: **Expr, err: **Expr, mixed: **Expr)
+# The arms an if / match expression ends in, through nested ones (`else if`,
+# a match arm that is one).
+struct ArmLeaves
+    any: Option<*Expr>      # the first constructor
+    val: Option<*Expr>      # the first Some / Ok
+    err: Option<*Expr>      # the first Err
+    mixed: Option<*Expr>    # the first building the other family from any's
+    typed: Option<*Expr>    # the first arm that is no constructor: its type is known
+
+fn ctor_arm_leaves(s: *EmitterState, e: *Expr) -> ArmLeaves
+    var found = ArmLeaves { any: None, val: None, err: None, mixed: None, typed: None }
+    collect_arm_leaves(s, e, @&found)
+    found
+
+fn collect_arm_leaves(s: *EmitterState, e: *Expr, found: @&ArmLeaves)
     if e == null
         return
     if e.kind == ExprKind.If or e.kind == ExprKind.Match
         var arm: *MatchArm = e.args as *MatchArm
         while arm != null
             if not arm.is_pass
-                arm_ctors(s, arm.body, any, val, err, mixed)
+                collect_arm_leaves(s, arm.body, found)
             arm = arm.next
         return
     if not builtin_tagged_ctor(s, e)
+        if found.typed.is_none()
+            found.typed = Some(e)
         return
-    if *any == null
-        *any = e
-    else if *mixed == null and builds_option(e) != builds_option(*any)
-        *mixed = e
+    match found.any
+        Some(first) =>
+            if found.mixed.is_none() and builds_option(e) != builds_option(first)
+                found.mixed = Some(e)
+        None =>
+            found.any = Some(e)
     if e.kind != ExprKind.Call
         return   # None
     let callee: StrView = e.func_name
     if callee.eq("Err")
-        if *err == null
-            *err = e
-    else if *val == null
-        *val = e
+        if found.err.is_none()
+            found.err = Some(e)
+    else if found.val.is_none()
+        found.val = Some(e)
 
 # A constructor's payload, spelled for its enum's name; i64 when there is
 # none (None, or no arm of that variant).  Empty when ritz1 can't name it.
-fn arm_payload_spelling(s: *EmitterState, ctor: *Expr) -> StrView
-    if ctor == null or ctor.args == null
-        return "i64"
-    ctor_payload_spelling(s, ctor.args)
+fn arm_payload_spelling(s: *EmitterState, ctor: Option<*Expr>) -> StrView
+    match ctor
+        Some(c) => if c.args == null then "i64" else ctor_payload_spelling(s, c.args)
+        None => "i64"
 
 # AGAST #2454: an unannotated `let o = if c then Some(5) else None`, or a
 # match expression whose arms build one, is the enum the arms build.  The
 # arms had no enum, lowered to `add i64 0, 0`, and `match o` read that zero.
-# As infer_ctor_let (#2430): the fn's return type when it is the arms'
-# family, else the one their payloads name: an Option's T from its first
+# The type of an arm that is no constructor (`f(x)`) when it is the arms'
+# family; else, as infer_ctor_let (#2430), the fn's return type when it is
+# the arms' family; else the one their payloads name: an Option's T from its first
 # Some, a Result's T from its first Ok and E from its first Err, i64 where no
 # arm gives one.  ArmsCtor.Named and the name when it named one; ArmsCtor.Plain
 # when no arm ends in a constructor.  Arms building both
@@ -808,29 +823,36 @@ pub fn infer_ctor_arms(s: *EmitterState, stmt: *Stmt) -> CtorArms
         return ctor_arms(ArmsCtor.Plain)
     if init.kind != ExprKind.If and init.kind != ExprKind.Match
         return ctor_arms(ArmsCtor.Plain)
-    var any: *Expr = null
-    var val: *Expr = null
-    var err: *Expr = null
-    var mixed: *Expr = null
-    arm_ctors(s, init, @any, @val, @err, @mixed)
-    if any == null
-        return ctor_arms(ArmsCtor.Plain)
-    if mixed != null
-        emit_ctor_type_error(s, mixed)
-        return ctor_arms(ArmsCtor.Refused)
+    let leaves: ArmLeaves = ctor_arm_leaves(s, init)
+    let any: *Expr = match leaves.any
+        Some(c) => c
+        None => return ctor_arms(ArmsCtor.Plain)
+    match leaves.mixed
+        Some(m) =>
+            emit_ctor_type_error(s, m)
+            return ctor_arms(ArmsCtor.Refused)
+        None => pass
+    # A constructor's payloads can't name an Err's type from an Ok, or a T
+    # from a None: a known arm names the enum whole.
+    match leaves.typed
+        Some(t) =>
+            let known: StrView = tuple_decl_struct_name(s, t)
+            if known.len > 0 and ctor_family_is(any, known)
+                return CtorArms { kind: ArmsCtor.Named, name: known }
+        None => pass
     if ctor_family_is(any, s.fcx.ret_type_name)
         return CtorArms { kind: ArmsCtor.Named, name: s.fcx.ret_type_name }
-    let t: StrView = arm_payload_spelling(s, val)
+    let t: StrView = arm_payload_spelling(s, leaves.val)
     if t.len <= 0
-        emit_ctor_type_error(s, val)
+        emit_ctor_type_error(s, leaves.val.unwrap_or(any))
         return ctor_arms(ArmsCtor.Refused)
     var name: StrView = no_name()
     if builds_option(any)
         name = ctor_join("Option$", t, "")
     else
-        let e: StrView = arm_payload_spelling(s, err)
+        let e: StrView = arm_payload_spelling(s, leaves.err)
         if e.len <= 0
-            emit_ctor_type_error(s, err)
+            emit_ctor_type_error(s, leaves.err.unwrap_or(any))
             return ctor_arms(ArmsCtor.Refused)
         name = ctor_join(ctor_join("Result$", t, "$"), e, "")
     if namelist_find(@s.ir.late_enums, name).is_none()

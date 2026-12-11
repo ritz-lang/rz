@@ -212,15 +212,16 @@ class PatternEmitter:
         it (_bare_ctor_type, #2419), i64 in a nested one where none does.
         Without this the constructor built whichever enum of its family the
         module registered last, and the payload met that enum's slot (AGAST
-        #3045, #5814). None, leaving the initialiser to its context, unless
-        every tail is a builtin constructor of one family, and the payloads,
-        inferable, give every type argument when neither of the first two
-        rules does.
+        #3045, #5814). A tail that is no constructor names the enum when it
+        is of the constructors' family (_known_tail_type). Else None, leaving
+        the initialiser to its context, unless every tail is a builtin
+        constructor of one family, and the payloads, inferable, give every
+        type argument when neither of the first two rules does.
         """
         tails = list(value_tails(value))
         parts = [self._builtin_ctor_parts(tail) for tail in tails]
         if any(p is None for p in parts):
-            return None
+            return self._known_tail_type(tails, parts)
         base = self._BUILTIN_CTORS[parts[0][0]][0]
         if any(self._BUILTIN_CTORS[name][0] != base for name, _ in parts):
             return None
@@ -244,6 +245,24 @@ class PatternEmitter:
         span = getattr(value, 'span', None)
         return rast.NamedType(span, base, [
             arg if arg is not None else rast.NamedType(span, 'i64', []) for arg in type_args])
+
+    def _known_tail_type(self, tails, parts) -> Optional[rast.NamedType]:
+        """The enum of a tail that is no constructor, beside tails that are
+        builtin constructors of its family: `if c then Ok(x) else f(x)` is
+        f's `Result<u32, E>`, which `Ok(x)`'s payload alone can't name.
+        None when the constructors mix families or no such tail has a type
+        of theirs. ritz1's infer_ctor_arms takes the same arm."""
+        bases = {self._BUILTIN_CTORS[p[0]][0] for p in parts if p is not None}
+        if len(bases) != 1:
+            return None
+        base = bases.pop()
+        for tail, part in zip(tails, parts):
+            if part is not None:
+                continue
+            ty = self._infer_ritz_type(tail)
+            if isinstance(ty, rast.NamedType) and ty.name.split('$', 1)[0] == base:
+                return ty
+        return None
 
     def _emit_bare_ctor_scrutinee(self, expr: rast.Match) -> Optional[tuple]:
         """Build `match Some(5)`'s scrutinee as the enum _bare_ctor_type names.
