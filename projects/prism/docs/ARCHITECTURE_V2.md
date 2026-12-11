@@ -182,7 +182,7 @@ does not change, only the indices the children derive from it.
 
 ```
 Connect { version }
-CreateSurface { app_id, title, role, initial_size }
+CreateSurface { app_id, title, role, initial_size, flags, parent }
 DestroySurface { surface }
 Attach { surface, buffer, damage: [Rect], serial }
 Commit { surface }

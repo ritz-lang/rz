@@ -55,7 +55,8 @@ import prismd.outbox { Flush, Outbox, flush }
 import prismd.peers { BrokerLink, BrokerPoll, ClientEnd }
 import prismd.pointer_sprite { PointerSprite }
 import prismd.scene {
-    Scene, SurfaceView, ROLE_TOPLEVEL, ROLE_FULLSCREEN, ROLE_POPUP, ROLE_LAYER, ROLE_CURSOR,
+    Scene, SurfaceView, centred_in,
+    ROLE_TOPLEVEL, ROLE_FULLSCREEN, ROLE_POPUP, ROLE_LAYER, ROLE_CURSOR,
 }
 import prismd.switch { SetDesktop, Switch, SwitchTo }
 import prismd.wire { Modifiers, WireError, read_client }
@@ -91,6 +92,7 @@ struct HeldSurface
     buffer: u32                 # the buffer id CreateBuffer named
     shm: Shm
     attached: Option<u32>       # the serial of the last Attach, until Commit
+    modal_over: Option<u32>     # the surface this one is modal over
 
 # The server's state: what it paints into, what it paints, the client it
 # answers, and the broker that names that client.
@@ -333,6 +335,14 @@ impl Server
                 print("prismd: surface {c.surface} already exists\n")
                 return
             None => pass
+        let parent: Option<HeldSurface> = match c.modal_over
+            Some(id) =>
+                match self.find(id)
+                    Some(i) => Some(self.held.get(i))
+                    None =>
+                        print("prismd: surface {c.surface} is modal over unknown surface {id}\n")
+                        return
+            None => None
         let fullscreen: bool = match c.role
             Role.Fullscreen => true
             Role.Layer => self.client_fullscreen()
@@ -367,9 +377,19 @@ impl Server
         let role: u32 = scene_role(c.role)
         # A fullscreen surface has nothing under it for its alpha to show.
         let view: SurfaceView = SurfaceView.new(width, height, row_pixels, pixels, role, fullscreen)
-        let x: i64 = (self.gop.width() - width) / 2
-        let y: i64 = (self.gop.height() - height) / 2
+        let over: Rect = match parent
+            Some(p) => Rect.new(p.x as i32, p.y as i32, p.width as u32, p.height as u32)
+            None => Rect.full(self.gop.width() as u32, self.gop.height() as u32)
+        let place: Rect = centred_in(over, width as u32, height as u32)
+        let x: i64 = place.x as i64
+        let y: i64 = place.y as i64
         let node: u64 = self.scene.add_surface(view, x, y, 0)
+        match parent
+            Some(p) =>
+                match self.scene.set_modal(node, p.node)
+                    Ok(_) => pass
+                    Err(_) => print("prismd: surface {c.surface} cannot be modal over {p.id}\n")
+            None => pass
         let _ = self.scene.set_focus(node)
         let granted: i64 = match shm.grant_to(self.peer as i32, SHM_RIGHT_READ | SHM_RIGHT_WRITE)
             Ok(h) => h
@@ -383,7 +403,7 @@ impl Server
         let object_bytes: i64 = shm.size()
         self.held.push(HeldSurface {
             id: c.surface, node: node, x: x, y: y, width: width, height: height,
-            buffer: buffer, shm: shm, attached: None,
+            buffer: buffer, shm: shm, attached: None, modal_over: c.modal_over,
         })
         print("prismd: surface {c.surface} {width}x{height} role {role} stride {stride}\n")
         self.send(ServerMessage.CreateBuffer(CreateBuffer {
@@ -404,8 +424,15 @@ impl Server
             serial: serial,
         }))
 
-    # Take a surface off the screen and give its buffer back.
+    # Take a surface off the screen and give its buffer back. The modals
+    # over it close first, and the client is told each one is gone.
     fn destroy_surface(self: @&Server, id: u32)
+        while true
+            match self.first_modal_over(id)
+                Some(modal) =>
+                    self.send(ServerMessage.Close(modal))
+                    self.destroy_surface(modal)
+                None => break
         match self.find(id)
             Some(i) =>
                 var held: HeldSurface = self.held.remove(i)
@@ -414,6 +441,15 @@ impl Server
                 self.staged.forget(id)
                 self.redraw = true
             None => print("prismd: destroy for unknown surface {id}\n")
+
+    fn first_modal_over(self: @Server, parent: u32) -> Option<u32>
+        for i in 0..self.held.len()
+            match self.held.get(i).modal_over
+                Some(p) =>
+                    if p == parent
+                        return Some(self.held.get(i).id)
+                None => pass
+        None
 
     # Show another desktop, animating from the one shown. A switch that
     # arrives mid-switch starts from wherever the scene's active desktop is.

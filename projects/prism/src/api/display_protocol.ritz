@@ -16,7 +16,7 @@
 #
 #   Connect        u32 version
 #   CreateSurface  u32 surface, str app_id, str title, u8 role,
-#                  u32 width, u32 height
+#                  u32 width, u32 height, u32 flags, u32 parent
 #   DestroySurface u32 surface
 #   Attach         u32 surface, u32 buffer, u32 damage_count,
 #                  Rect[damage_count], u32 serial
@@ -58,7 +58,9 @@
 # table, the only way the client can name the object to map it, and `bytes`
 # is the object's size, a whole number of pages. SetSizeHint spells "no
 # max" on an axis as a max of 0 (docs/TEMPEST.md §4); a hint whose sizes
-# contradict each other is refused.
+# contradict each other is refused. CreateSurface's `flags` has one bit,
+# SURFACE_MODAL: the surface is modal over the surface `parent` names. A
+# parent goes with that bit and only with it; any other bit is refused.
 
 import ritzlib.endian {
     endian_read_u32_le, endian_read_u64_le, endian_write_u32_le,
@@ -99,6 +101,11 @@ pub const MAX_DAMAGE_RECTS: i64 = 64
 
 const OP_CONNECT: u8 = 1
 const OP_CREATE_SURFACE: u8 = 2
+
+# CreateSurface's flags: the surface is modal over its `parent`.
+pub const SURFACE_MODAL: u32 = 1
+# Surface ids start at 1, so a `parent` of 0 names none.
+const NO_PARENT: u32 = 0
 const OP_DESTROY_SURFACE: u8 = 3
 const OP_ATTACH: u8 = 4
 const OP_COMMIT: u8 = 5
@@ -142,6 +149,8 @@ pub enum ProtocolError
     MessageTooLong               # the encoded frame exceeds the channel
     TrailingBytes                # the frame has bytes after the message
     BadSizeHint                  # a SetSizeHint whose sizes contradict each other
+    BadSurfaceFlags(u32)         # a CreateSurface flags word with an unknown bit
+    BadModalParent(u32)          # a parent without SURFACE_MODAL, or the bit without one
 
 # A surface's role (docs/ARCHITECTURE_V2.md, Roles), as the wire spells it.
 pub enum Role: u8
@@ -176,6 +185,7 @@ pub struct CreateSurface
     role: Role
     width: u32
     height: u32
+    modal_over: Option<u32>     # the parent surface this one is modal over
 
 # The buffer and damage a client commits to a surface.
 pub struct Attach
@@ -412,6 +422,7 @@ pub fn client_encode(msg: ClientMessage, out: [u8]) -> Result<i64, ProtocolError
             w.put_u8(c.role as u8)?
             w.put_u32(c.width)?
             w.put_u32(c.height)?
+            put_modal(@&w, c.modal_over)?
         ClientMessage.DestroySurface(surface) =>
             w.put_u8(OP_DESTROY_SURFACE)?
             w.put_u32(surface)?
@@ -630,6 +641,8 @@ pub fn client_decode(frame: [u8]) -> Result<ClientMessage, ProtocolError>
                 None => return Err(ProtocolError.BadRole(raw_role))
             let width: u32 = r.read_u32()?
             let height: u32 = r.read_u32()?
+            let flags: u32 = r.read_u32()?
+            let parent: u32 = r.read_u32()?
             ClientMessage.CreateSurface(CreateSurface {
                 surface: surface,
                 app_id: app_id,
@@ -637,6 +650,7 @@ pub fn client_decode(frame: [u8]) -> Result<ClientMessage, ProtocolError>
                 role: role,
                 width: width,
                 height: height,
+                modal_over: modal_parent(flags, parent)?,
             })
         OP_DESTROY_SURFACE =>
             ClientMessage.DestroySurface(r.read_u32()?)
@@ -783,3 +797,24 @@ pub fn server_decode(frame: [u8]) -> Result<ServerMessage, ProtocolError>
     if not r.done()
         return Err(ProtocolError.TrailingBytes)
     Ok(msg)
+
+# CreateSurface's `flags` and `parent` for a surface modal over
+# `modal_over`, or for one that is not modal.
+fn put_modal(w: @&Writer, modal_over: Option<u32>) -> Result<(), ProtocolError>
+    match modal_over
+        Some(parent) =>
+            w.put_u32(SURFACE_MODAL)?
+            w.put_u32(parent)
+        None =>
+            w.put_u32(0)?
+            w.put_u32(NO_PARENT)
+
+# The parent a CreateSurface's `flags` and `parent` name, or why the pair
+# is refused.
+fn modal_parent(flags: u32, parent: u32) -> Result<Option<u32>, ProtocolError>
+    if (flags & ~SURFACE_MODAL) != 0
+        return Err(ProtocolError.BadSurfaceFlags(flags))
+    let modal: bool = (flags & SURFACE_MODAL) != 0
+    if modal == (parent == NO_PARENT)
+        return Err(ProtocolError.BadModalParent(parent))
+    Ok(if modal then Some(parent) else None)
