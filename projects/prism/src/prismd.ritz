@@ -24,6 +24,12 @@
 # outlives every client; it stops only when the
 # broker is gone. Spawn inherits no display, so the frame comes only from
 # the handle init granted.
+#
+# prism-session alone can put a connection's surface on the secure layer
+# (prismd/secure, docs/ELEVATION.md §4.2): drawn above everything and
+# framed, it takes every key but the Secure Attention chord, and drops what
+# was held when it appeared or pressed before it armed. It closes when that
+# surface or its client goes, or the broker asks, and the broker is told.
 
 import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno }
@@ -65,6 +71,7 @@ import prismd.scene {
     Scene, SurfaceView, centred_in,
     ROLE_TOPLEVEL, ROLE_FULLSCREEN, ROLE_POPUP, ROLE_LAYER, ROLE_CURSOR,
 }
+import prismd.secure { KeyRoute, KeysDown, SecureLayer }
 import prismd.switch { SetDesktop, Switch, SwitchTo }
 import prismd.wire { Modifiers, WireError, read_client }
 import protocol.broker { BrokerMessage, Connection }
@@ -136,6 +143,9 @@ struct Server
     running: bool
     queue: BootQueue                # Venus when the capset answers; otherwise CPU
     guest: Vec<u8>                  # the mapping a Venus texture is written into
+    secure: SecureLayer             # the connection on the secure layer, and what it drops
+    keys: KeysDown                  # every key and button down now
+    started: Instant                # the clock the secure layer's arm delay runs on
 
 impl Server
     # A server for the one client on `endpoint`; it stops when that client
@@ -177,6 +187,9 @@ impl Server
             running: true,
             queue: BootQueue {},
             guest: vec_new<u8>(),
+            secure: SecureLayer.new(),
+            keys: KeysDown.new(),
+            started: Instant.now(),
         }
 
     # Paint the background once, then take messages and input until the
@@ -237,7 +250,11 @@ impl Server
                     match m
                         Connect(c) => self.attach_connection(@c)
                         Revoke(id) => self.revoke_connection(id)
+                        SecureOpen(id) => self.open_secure(id)
+                        SecureClose(id) => self.close_secure(id)
                         Ready => print("prismd: a Ready from the broker is not a request\n")
+                        SecureClosed(_) =>
+                            print("prismd: a SecureClosed from the broker is not a request\n")
                 BrokerPoll.Refused(e) => print("prismd: a broker frame refused: {e.describe()}\n")
                 BrokerPoll.Empty => return
                 BrokerPoll.Closed(e) =>
@@ -266,6 +283,62 @@ impl Server
         if self.conns.end(id).is_some()
             print("prismd: connection {id} revoked\n")
             self.drop_connection(id)
+
+    # prism-session puts connection `id`'s first surface on the secure
+    # layer: the one it holds, or else the next it makes. A connection not
+    # served, or one asking while another holds the layer, is refused, and
+    # the broker hears its layer is closed.
+    fn open_secure(self: @&Server, id: u32)
+        if self.conns.end(id).is_none()
+            print("prismd: secure layer refused: connection {id} is not served\n")
+            self.tell_broker(BrokerMessage.SecureClosed(id))
+            return
+        match self.secure.connection()
+            Some(holder) =>
+                if holder != id
+                    print("prismd: secure layer refused: connection {holder} holds it\n")
+                    self.tell_broker(BrokerMessage.SecureClosed(id))
+                return
+            None => pass
+        self.secure.ask(id)
+        for i in 0..self.held.len()
+            let held: HeldSurface = self.held.get(i)
+            if held.conn == id
+                self.show_secure(held.node, id)
+                return
+
+    # prism-session takes connection `id` off the secure layer.
+    fn close_secure(self: @&Server, id: u32)
+        match self.secure.close_connection(id)
+            Some(_) =>
+                self.scene.close_secure()
+                self.secure_closed(id)
+            None => pass
+
+    # Show the surface on `node`, connection `conn`'s, on the secure layer.
+    # The surface the pointer was over is left, so a drag under way cannot
+    # follow the pointer onto the layer.
+    fn show_secure(self: @&Server, node: u64, conn: u32)
+        self.secure.show(node, conn, self.now_ms(), @self.keys)
+        let _ = self.scene.open_secure(node)
+        match self.focus.over()
+            Some(over) =>
+                if over != node
+                    self.send_leave(over)
+                    self.focus.forget(over)
+            None => pass
+        self.redraw = true
+        print("prismd: connection {conn} is on the secure layer\n")
+
+    # The secure layer connection `conn` had is down: tell the broker.
+    fn secure_closed(self: @&Server, conn: u32)
+        self.redraw = true
+        print("prismd: the secure layer closed for connection {conn}\n")
+        self.tell_broker(BrokerMessage.SecureClosed(conn))
+
+    # Milliseconds since prismd started, for the secure layer's arm delay.
+    fn now_ms(self: @Server) -> i64
+        self.started.elapsed().as_millis()
 
     # Read every message waiting on each client's endpoint.
     fn pump(self: @&Server)
@@ -445,6 +518,8 @@ impl Server
             conn: conn, id: c.surface, node: node, x: x, y: y, width: width, height: height,
             buffer: buffer, shm: shm, attached: None, modal_over: c.modal_over,
         })
+        if self.secure.wants(conn)
+            self.show_secure(node, conn)
         print("prismd: surface {c.surface} {width}x{height} role {role} stride {stride}\n")
         self.send(conn, ServerMessage.CreateBuffer(CreateBuffer {
             buffer: buffer,
@@ -482,6 +557,9 @@ impl Server
     # Take held surface `i` out of the scene and give its buffer back.
     fn release_held(self: @&Server, i: i64)
         var held: HeldSurface = self.held.remove(i)
+        match self.secure.close_node(held.node)
+            Some(conn) => self.secure_closed(conn)
+            None => pass
         let _ = self.scene.remove_surface(held.node)
         self.focus.forget(held.node)
         let _ = held.shm.revoke()
@@ -593,6 +671,7 @@ impl Server
             p -= 1
             if self.pending.get(p).conn == conn
                 self.pending.remove_at(p)
+        let _ = self.secure.close_connection(conn)
         match self.conns.remove(conn)
             Some(end) =>
                 let _ = end.endpoint.revoke()
@@ -609,9 +688,14 @@ impl Server
                 InputPoll.NoDevice => break
 
     fn route_event(self: @&Server, event: InputEvent)
-        if event.kind == EV_KEY and not is_pointer_button(event.code)
-            self.send_key(event)
-            return
+        if event.kind == EV_KEY
+            let code: u32 = event.code as u32
+            let pressed: bool = event.value != KEY_RELEASE
+            self.keys.apply(code, pressed)
+            if not is_pointer_button(event.code)
+                self.send_key(event)
+                return
+            let _admitted: bool = self.secure.admit_button(code, pressed, self.now_ms())
         match self.pointer.feed(event)
             Some(update) => self.apply_update(update)
             None => pass
@@ -640,10 +724,11 @@ impl Server
 
     # Send what one pointer sample does: the leave and enter of a crossing
     # and the sample itself, each to the surface it names, in the order
-    # PointerFocus gives. A press focuses the surface it grabbed.
+    # PointerFocus gives. A press focuses the surface it grabbed. Buttons the
+    # secure layer drops are not seen down.
     fn deliver_pointer(self: @&Server, axis: i32)
         let hit: Option<u64> = self.scene.hit_test(self.pointer_x, self.pointer_y)
-        let steps: Vec<PointerStep> = self.focus.route(hit, self.buttons)
+        let steps: Vec<PointerStep> = self.focus.route(hit, self.buttons_seen())
         for i in 0..steps.len()
             match steps.get(i)
                 Leave(node) => self.send_leave(node)
@@ -693,9 +778,13 @@ impl Server
         self.send(held.conn, ServerMessage.Pointer(Pointer {
             x: x as i32,
             y: y as i32,
-            buttons: self.buttons,
+            buttons: self.buttons_seen(),
             axis: axis,
         }))
+
+    # The buttons held, less those the secure layer is dropping.
+    fn buttons_seen(self: @Server) -> u32
+        self.buttons & (0xFFFFFFFF ^ self.secure.swallowed_buttons())
 
     # The index of the held surface the scene shows as `node`, or None.
     fn held_on(self: @Server, node: u64) -> Option<i64>
@@ -705,13 +794,23 @@ impl Server
         None
 
     # Track the modifiers, then send the key, with the mask held after it,
-    # to the client whose surface has the focus.
+    # to the client whose surface has the focus, or, with the secure layer
+    # up, where the layer routes it.
     fn send_key(self: @&Server, event: InputEvent)
         let pressed: bool = event.value != KEY_RELEASE
-        self.mods.apply(event.code as u32, pressed)
-        let node: u64 = match self.scene.focus()
-            Some(n) => n
-            None => return
+        let code: u32 = event.code as u32
+        self.mods.apply(code, pressed)
+        let route: KeyRoute = self.secure.route_key(code, pressed, self.mods.mask(), self.now_ms())
+        let node: u64 = match route
+            KeyRoute.Prompt(n) => n
+            KeyRoute.Normal =>
+                match self.scene.focus()
+                    Some(n) => n
+                    None => return
+            KeyRoute.Attention =>
+                print("prismd: Secure Attention\n")
+                return
+            KeyRoute.Dropped => return
         match self.held_on(node)
             Some(i) =>
                 self.send(self.held.get(i).conn, ServerMessage.Key(Key {

@@ -50,8 +50,11 @@ Prism:
   `MSG_AUTH`, passwords of at most 255 bytes).
 - `input/chords.ritz`: prismd sees every key first and consumes the WM's
   chords before the focused surface does.
-- Modal windows with a scrim are planned (#5895, on the `flags` field
-  `WM_COMPONENTS.md` D2 reserves). No screen-capture path exists yet.
+- Modal windows dim their parent with a scrim (#5895, on the `flags` field
+  `WM_COMPONENTS.md` D2 reserves).
+- The secure layer of §4.2 is in prismd (`prismd/secure.ritz`,
+  `prismd/scene.ritz`). No screen-capture path exists yet; the scene's
+  `capture` is the one any path must use.
 - `fde_unlock.ritz` is the pre-Prism precedent: a process that owns the
   frame and keyboard outright, prompts, wipes the secret and exits.
 - `ritzlib` has `secure_zero` (`memory.ritz`, `Span.secure_zero`).
@@ -169,7 +172,11 @@ because only prism-session can ask prismd for one.
 ### 4.2 The secure layer (prismd)
 
 prism-session asks prismd over the broker channel, which no app holds, to
-open the secure layer for one surface. While it is open:
+open the secure layer for one surface: `SecureOpen(connection)` names the
+display connection it handed prism-prompt, whose first surface (held, or
+the next it creates) goes on the layer. `SecureClose(connection)` takes it
+off, and prismd answers `SecureClosed(connection)` whenever the layer
+closes, whatever closed it (`protocol/broker.ritz`). While it is open:
 
 - **Topmost.** The surface is above every window, float and modal. No
   client flag reaches that layer: `CreateSurface` `flags` (D2 of
@@ -184,7 +191,9 @@ open the secure layer for one surface. While it is open:
   nothing.
 - **No capture.** Any future screen-capture, screenshot or remote-display
   path composites without the secure layer, and shows the scrim in its
-  place. This is a rule for whoever adds capture (D-E7), and a test.
+  place. This is a rule for whoever adds capture (D-E7): such a path reads
+  the screen only through the scene's `capture`, which
+  `test_prismd_secure_scene` holds to it, and never reads the scanout.
 - **Armed after a pause.** Keys already held, and presses in the first
   ~300 ms after the prompt appears, are dropped. Typing that was meant for
   the terminal does not become the password, and a click meant for the app
@@ -321,7 +330,7 @@ uid and session from U1, the attribution a uid exists for. The log is
 | **Grant escapes its holder** | Seed-only right (P2); grantor revocation (P1) follows every copy | Until P1 and P2 land, a holder with GRANT can pass it on. Elevation ships only after both |
 | **Lease outlives its purpose** | Revoke on lease end, on holder exit or at logout; with P1, a dead authority revokes everything it granted | — |
 | **Pid reuse**: a grant meant for a pid reaches its successor | The grant is bound to the requester's channel. The authority revokes on the holder's exit before reaping, as the session does today | — |
-| **Screen capture of the prompt** | Capture composites without the secure layer (§4.2) | A rule for code that does not exist yet; it needs a test when it does |
+| **Screen capture of the prompt** | Capture composites without the secure layer, through the scene's `capture` (§4.2) | A capture path that reads the scanout instead breaks the rule |
 | **Typed-ahead password**: terminal typing lands in the prompt | Held keys are dropped and the prompt is armed only after the pause (§4.2) | — |
 | **Prompt spam**: an app asks repeatedly to train the user to accept | Queue, per-app backoff, lockout after wrong passwords (§7.2); every request in the audit log | — |
 | **Password in memory** | `secure_zero` in prism-prompt and prism-session right after the compare | Swap: Harland does not page to disk today |

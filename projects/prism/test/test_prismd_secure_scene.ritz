@@ -1,0 +1,224 @@
+# test_prismd_secure_scene.ritz - the secure layer in the display server's scene
+#
+# The secure surface is drawn above every other surface whatever its z or
+# desktop, over a whole-screen scrim, inside a frame no client draws, and is
+# the only surface that takes input. A capture never contains it.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_from_vec }
+import backend.scanout { RamFrame }
+import prismd.scene {
+    BACKGROUND, ROLE_CURSOR, ROLE_TOPLEVEL, Scene, SurfaceView, capture, composite,
+}
+import prismd.theme { WmTheme }
+
+const WIDTH: i64 = 24
+const HEIGHT: i64 = 12
+
+# Surfaces hold premultiplied RGBA8888 with R in the low byte; the scanout
+# holds 0x00RRGGBB.
+const RED: u32 = 0xFF0000FF
+const GREEN: u32 = 0xFF00FF00
+const BLUE: u32 = 0xFFFF0000
+const WHITE: u32 = 0xFFFFFFFF
+const RED_RGB: u32 = 0x00FF0000
+const BLUE_RGB: u32 = 0x000000FF
+const WHITE_RGB: u32 = 0x00FFFFFF
+# Each under black at the default 20% (alpha 51): a channel keeps 204/255.
+const RED_UNDER_20: u32 = 0x00CC0000
+const GREEN_UNDER_20: u32 = 0x0000CC00
+const BACKGROUND_UNDER_20: u32 = 0x000C1320
+const RED_WORD_UNDER_20: u32 = 0xFF0000CC
+# The default frame, amber, as a surface word and on the scanout.
+const FRAME_WORD: u32 = 0xFF00B0FF
+const FRAME_RGB: u32 = 0x00FFB000
+
+# The prompt is 4x4 at (12, 4); the default frame is 4 pixels wide, so it
+# covers (8, 0) to (20, 12) outside the prompt.
+const PROMPT_X: i64 = 12
+const PROMPT_Y: i64 = 4
+
+fn solid(w: i64, h: i64, px: u32) -> Vec<u32>
+    var v: Vec<u32> = vec_new<u32>()
+    for i in 0..(w * h)
+        v.push(px)
+    v
+
+fn surface_of(pixels: @Vec<u32>, w: i64, h: i64) -> SurfaceView
+    SurfaceView.new(w, h, w, span_from_vec(pixels), ROLE_TOPLEVEL, true)
+
+[[test_helper]]
+fn assert_hit(scene: @Scene, x: i64, y: i64, want: u64)
+    match scene.hit_test(x, y)
+        Some(id) =>
+            assert id == want, "the surface hit"
+        None =>
+            assert false, "a surface takes the pointer"
+
+[[test_helper]]
+fn assert_focus(scene: @Scene, want: u64)
+    match scene.focus()
+        Some(id) =>
+            assert id == want, "the focused surface"
+        None =>
+            assert false, "a surface is focused"
+
+[[test]]
+fn test_the_theme_frames_the_secure_layer_in_four_pixels_of_amber() -> i32
+    let theme = WmTheme.default()
+    assert theme.secure_frame() == FRAME_WORD
+    assert theme.secure_frame_width() == 4
+    assert WmTheme.with_scrim_percent(50).secure_frame() == FRAME_WORD, "a scrim keeps the frame"
+    0
+
+[[test]]
+fn test_the_secure_surface_is_drawn_over_a_higher_surface_inside_its_frame() -> i32
+    var frame = RamFrame.new(WIDTH, HEIGHT)
+    var scene = Scene.new(WIDTH, HEIGHT)
+    let red = solid(8, 8, RED)
+    let blue = solid(4, 4, BLUE)
+    let green = solid(6, 6, GREEN)
+    let window = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let prompt = scene.add_surface(surface_of(@blue, 4, 4), PROMPT_X, PROMPT_Y, -5)
+    let _over = scene.add_surface(surface_of(@green, 6, 6), 11, 3, 100)
+    assert scene.open_secure(prompt)
+    assert not scene.open_secure(99), "an unknown surface"
+    composite(@&scene, @&frame)
+    assert frame.pixel(PROMPT_X, PROMPT_Y) == BLUE_RGB, "above the z-100 surface"
+    assert frame.pixel(15, 7) == BLUE_RGB, "all of it"
+    assert frame.pixel(0, 0) == RED_UNDER_20, "every window is dimmed"
+    assert frame.pixel(22, 0) == BACKGROUND_UNDER_20, "so is the bare screen"
+    assert frame.pixel(8, 0) == FRAME_RGB, "the frame's outer corner"
+    assert frame.pixel(11, 3) == FRAME_RGB, "the frame over the z-100 surface"
+    assert frame.pixel(16, 8) == FRAME_RGB, "the frame's inner corner, outside the prompt"
+    assert frame.pixel(19, 11) == FRAME_RGB, "the far corner"
+    assert frame.pixel(20, 4) == BACKGROUND_UNDER_20, "nothing past the frame"
+    assert scene.is_blocked(window)
+    0
+
+[[test]]
+fn test_only_the_secure_surface_takes_the_pointer_or_the_focus() -> i32
+    var scene = Scene.new(WIDTH, HEIGHT)
+    let red = solid(8, 8, RED)
+    let blue = solid(4, 4, BLUE)
+    let green = solid(6, 6, GREEN)
+    let window = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let prompt = scene.add_surface(surface_of(@blue, 4, 4), PROMPT_X, PROMPT_Y, -5)
+    let over = scene.add_surface(surface_of(@green, 6, 6), 11, 3, 100)
+    scene.set_focus(over)
+    assert scene.open_secure(prompt)
+    assert_focus(@scene, prompt)
+    assert_hit(@scene, 13, 5, prompt)
+    assert scene.hit_test(11, 3).is_none(), "the surface above it, outside it"
+    assert scene.hit_test(0, 0).is_none(), "a window"
+    scene.set_focus(window)
+    assert_focus(@scene, prompt)
+    assert scene.focus_topmost()
+    assert_focus(@scene, prompt)
+    0
+
+[[test]]
+fn test_the_secure_surface_shows_whatever_desktop_is_shown() -> i32
+    var frame = RamFrame.new(WIDTH, HEIGHT)
+    var scene = Scene.new(WIDTH, HEIGHT)
+    let blue = solid(4, 4, BLUE)
+    let prompt = scene.add_surface(surface_of(@blue, 4, 4), PROMPT_X, PROMPT_Y, 0)
+    assert scene.set_desktop(prompt, 1)
+    scene.set_visible(prompt, false)
+    assert scene.open_secure(prompt)
+    var words: [288]u32
+    match scene.copy_damage(0, @words)
+        Some(_) => pass
+        None =>
+            assert false, "opening the layer damages the screen"
+    assert words[PROMPT_Y * WIDTH + PROMPT_X] == BLUE, "in the upload too"
+    composite(@&scene, @&frame)
+    assert frame.pixel(PROMPT_X, PROMPT_Y) == BLUE_RGB, "on desktop 2, hidden, and still drawn"
+    assert_hit(@scene, PROMPT_X, PROMPT_Y, prompt)
+    0
+
+[[test]]
+fn test_the_pointer_sprite_is_drawn_above_the_secure_surface() -> i32
+    var frame = RamFrame.new(WIDTH, HEIGHT)
+    var scene = Scene.new(WIDTH, HEIGHT)
+    let blue = solid(4, 4, BLUE)
+    let white = solid(1, 1, WHITE)
+    let arrow = SurfaceView.new(1, 1, 1, span_from_vec(@white), ROLE_CURSOR, true)
+    let _sprite = scene.add_surface(arrow, 13, 5, -10)
+    let prompt = scene.add_surface(surface_of(@blue, 4, 4), PROMPT_X, PROMPT_Y, 0)
+    assert scene.open_secure(prompt)
+    composite(@&scene, @&frame)
+    assert frame.pixel(13, 5) == WHITE_RGB, "the arrow"
+    assert frame.pixel(14, 5) == BLUE_RGB
+    0
+
+[[test]]
+fn test_a_capture_shows_the_scrim_where_the_secure_layer_is() -> i32
+    var screen = RamFrame.new(WIDTH, HEIGHT)
+    var shot = RamFrame.new(WIDTH, HEIGHT)
+    var scene = Scene.new(WIDTH, HEIGHT)
+    let red = solid(8, 8, RED)
+    let blue = solid(4, 4, BLUE)
+    let green = solid(6, 6, GREEN)
+    let _window = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let prompt = scene.add_surface(surface_of(@blue, 4, 4), PROMPT_X, PROMPT_Y, 0)
+    let _below = scene.add_surface(surface_of(@green, 6, 6), 11, 3, -1)
+    assert scene.open_secure(prompt)
+    composite(@&scene, @&screen)
+    capture(@&scene, @&shot)
+    assert not scene.has_damage(), "a capture leaves the damage alone"
+    assert shot.pixel(0, 0) == RED_UNDER_20, "the scrim is captured"
+    for y in 0..HEIGHT
+        for x in 0..WIDTH
+            assert shot.pixel(x, y) != BLUE_RGB, "no pixel of the secure surface"
+            assert shot.pixel(x, y) != FRAME_RGB, "no pixel of the frame"
+    assert shot.pixel(PROMPT_X, PROMPT_Y) == GREEN_UNDER_20, "what is under it, dimmed"
+    assert shot.pixel(8, 0) == BACKGROUND_UNDER_20, "the bare screen where the frame is"
+    assert screen.pixel(PROMPT_X, PROMPT_Y) == BLUE_RGB, "the screen still shows it"
+    scene.close_secure()
+    capture(@&scene, @&shot)
+    assert shot.pixel(0, 0) == RED_RGB, "with the layer down, no scrim"
+    assert shot.pixel(PROMPT_X, PROMPT_Y) == BLUE_RGB, "and the prompt is an ordinary surface"
+    0
+
+[[test]]
+fn test_the_secure_layer_reaches_the_gpu_upload_path() -> i32
+    var scene = Scene.new(WIDTH, HEIGHT)
+    let red = solid(8, 8, RED)
+    let blue = solid(4, 4, BLUE)
+    let green = solid(6, 6, GREEN)
+    let _window = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let prompt = scene.add_surface(surface_of(@blue, 4, 4), PROMPT_X, PROMPT_Y, -5)
+    let _over = scene.add_surface(surface_of(@green, 6, 6), 11, 3, 100)
+    assert scene.open_secure(prompt)
+    var words: [288]u32
+    match scene.copy_damage(0, @words)
+        Some(n) =>
+            assert n == WIDTH * HEIGHT, "the whole screen is damaged"
+        None =>
+            assert false, "opening the layer damages the screen"
+    assert words[0] == RED_WORD_UNDER_20, "the window is dimmed in the upload"
+    assert words[PROMPT_Y * WIDTH + PROMPT_X] == BLUE, "the prompt is over the z-100 surface"
+    assert words[3 * WIDTH + 11] == FRAME_WORD, "the frame is over it too"
+    0
+
+[[test]]
+fn test_closing_or_removing_the_secure_surface_ends_the_layer() -> i32
+    var frame = RamFrame.new(WIDTH, HEIGHT)
+    var scene = Scene.new(WIDTH, HEIGHT)
+    let red = solid(8, 8, RED)
+    let blue = solid(4, 4, BLUE)
+    let window = scene.add_surface(surface_of(@red, 8, 8), 0, 0, 0)
+    let prompt = scene.add_surface(surface_of(@blue, 4, 4), PROMPT_X, PROMPT_Y, 0)
+    assert scene.open_secure(prompt)
+    scene.close_secure()
+    assert scene.secure().is_none()
+    assert not scene.is_blocked(window)
+    composite(@&scene, @&frame)
+    assert frame.pixel(0, 0) == RED_RGB, "the scrim is gone"
+    assert frame.pixel(8, 0) == BACKGROUND, "and the frame"
+    assert scene.open_secure(prompt)
+    assert scene.remove_surface(prompt)
+    assert scene.secure().is_none()
+    assert_hit(@scene, 0, 0, window)
+    0

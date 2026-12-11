@@ -18,16 +18,21 @@
 #
 # A surface can be modal over a parent. It is drawn right above the parent,
 # with the parent's z and desktop, and the parent is dimmed by a black scrim
-# at the theme's opacity and takes no input. A system-modal surface dims
-# everything drawn before it, the bare screen included, and nothing else
-# takes input while it is up.
+# at the theme's opacity and takes no input.
+#
+# One surface can be on the secure layer (docs/ELEVATION.md §4.2). It is
+# drawn above every other surface whatever its z, over a whole-screen scrim
+# and inside a frame in the theme's colour that lies outside it, so no
+# client can draw that frame; only it takes input or focus. The pointer's
+# sprite is the one thing drawn above it. capture() paints the screen as a
+# screenshot must: the scrim where the layer is, never the layer itself.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.math.f32 { floor_f32, ceil_f32, min_f32, max_f32 }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
-import types.rect { Rect }
+import types.rect { Point, Rect }
 import compositor.damage { DamageTracker }
 import backend.scanout { Scanout }
 import api.display_protocol { DESKTOP_COUNT }
@@ -122,6 +127,13 @@ struct Placement
 enum Paint
     Surface(SurfaceView)
     Scrim(u32)                  # black at this alpha out of 255
+    Fill(u32)                   # this 0x00RRGGBB colour, opaque
+
+# Who a composite is for: the screen, or a capture that must not see the
+# secure layer.
+enum Pass
+    Screen
+    Capture
 
 # A visible surface or scrim clipped to one damage region, ready to draw by
 # rows.
@@ -145,7 +157,7 @@ pub struct Scene
     line: Vec<u32>          # one scanline being composed, 0x00RRGGBB
     layers: Vec<Layer>      # the surfaces in the region being composed
     theme: WmTheme
-    system_modal: Option<u64>
+    secure: Option<u64>     # the node on the secure layer
 
 impl Scene
     # An empty screen. The first composite repaints all of it.
@@ -169,7 +181,7 @@ impl Scene
             line: vec_zeroed<u32>(w),
             layers: vec_new<Layer>(),
             theme: WmTheme.default(),
-            system_modal: None,
+            secure: None,
         }
 
     pub fn width(self: @Scene) -> i64
@@ -289,11 +301,8 @@ impl Scene
         let node: SceneNode = self.nodes.get(i)
         self.add_damage(node_bounds(@node.surface, @node.transform))
         self.nodes.remove_at(i)
-        let was_system_modal: bool = match self.system_modal
-            Some(s) => s == id
-            None => false
-        if was_system_modal
-            self.clear_system_modal()
+        if self.is_secure(id)
+            self.close_secure()
         self.seat_modals()
         if self.focused() == id
             self.focus = match node.modal_over
@@ -303,7 +312,11 @@ impl Scene
 
     # The topmost visible surface at screen pixel (x, y), or None. A blocked
     # surface there swallows the point: it is None, not the surface below.
+    # With the secure layer up, only its surface can be hit.
     pub fn hit_test(self: @Scene, x: i64, y: i64) -> Option<u64>
+        match self.secure
+            Some(id) => return self.secure_hit(id, x, y)
+            None => pass
         var i: i64 = self.nodes.len()
         while i > 0
             i -= 1
@@ -355,34 +368,43 @@ impl Scene
         self.damage.damage_all()
         Ok(())
 
-    # True when `id` takes no input: a modal is over it, or a system-modal
-    # surface other than it is up. False for a surface not in the scene.
+    # True when `id` takes no input: a modal is over it, or the secure layer
+    # shows another surface. False for a surface not in the scene.
     pub fn is_blocked(self: @Scene, id: u64) -> bool
         let i: i64 = match self.index_of(id)
             Some(found) => found
             None => return false
-        match self.system_modal
+        match self.secure
             Some(s) =>
                 if s != id
                     return true
             None => pass
         self.nodes.get(i).has_modal
 
-    # Make `id` system-modal: everything drawn before it, the bare screen
-    # included, is dimmed, and only it takes input or focus. The caller
-    # stacks it on top. False when `id` is not in the scene.
-    pub fn set_system_modal(self: @&Scene, id: u64) -> bool
-        if self.index_of(id).is_none()
-            return false
-        self.system_modal = Some(id)
+    # Put `id` on the secure layer, in place of any surface there: it is
+    # drawn above every other surface, framed, on every desktop and shown,
+    # over a scrim across the whole screen, and only it takes input or
+    # focus. False when `id` is not in the scene.
+    pub fn open_secure(self: @&Scene, id: u64) -> bool
+        let i: i64 = match self.index_of(id)
+            Some(found) => found
+            None => return false
+        let node: *SceneNode = self.nodes.get_ptr(i)
+        node.visible = true
+        self.secure = Some(id)
         self.focus = Some(id)
         self.damage.damage_all()
         true
 
-    # End the system-modal mode, if one is up.
-    pub fn clear_system_modal(self: @&Scene)
-        self.system_modal = None
+    # Take the secure layer down, if it is up. The surface on it stays in
+    # the scene, where its z puts it.
+    pub fn close_secure(self: @&Scene)
+        self.secure = None
         self.damage.damage_all()
+
+    # The surface on the secure layer, while it is up.
+    pub fn secure(self: @Scene) -> Option<u64>
+        self.secure
 
     # Draw the window manager's layers with `theme` from the next frame.
     pub fn set_theme(self: @&Scene, theme: WmTheme)
@@ -450,15 +472,36 @@ impl Scene
     pub fn clear_damage(self: @&Scene)
         self.damage.clear()
 
+    # The word the GPU upload carries for screen pixel (x, y): the same
+    # layers in the same order as composite() paints.
     fn sample(self: @Scene, x: i64, y: i64) -> u32
         let scrim: u32 = self.theme.scrim_alpha()
         var color: u32 = BACKGROUND
         for i in 0..self.nodes.len()
             let node: SceneNode = self.nodes.get(i)
-            if self.is_system_modal(node.id)
-                color = dimmed(color, scrim)
+            if self.drawn_late(@node)
+                continue
             match shifted_pixel(@node, x, y)
                 Some(px) => color = if node.has_modal then dimmed(px, scrim) else px
+                None => pass
+        let secure: SceneNode = match self.secure_node()
+            Some(n) => n
+            None => return color
+        color = dimmed(color, scrim)
+        let inner: Rect = node_bounds(@secure.surface, @secure.transform)
+        let outer: Rect = inner.outset(self.theme.secure_frame_width() as u32)
+        let at: Point = Point.new(x as i32, y as i32)
+        if outer.contains_point(at) and not inner.contains_point(at)
+            color = self.theme.secure_frame()
+        match shifted_pixel(@secure, x, y)
+            Some(px) => color = px
+            None => pass
+        for i in 0..self.nodes.len()
+            let node: SceneNode = self.nodes.get(i)
+            if node.surface.role != ROLE_CURSOR
+                continue
+            match shifted_pixel(@node, x, y)
+                Some(px) => color = px
                 None => pass
         color
 
@@ -558,13 +601,16 @@ impl Scene
                 })
             None => Some(Placement { transform: node.transform, alpha: 1.0 })
 
-    # True when `id` is on no desktop or on the active one: it may take a
-    # pointer or the keyboard. The cursor never does: it is the pointer.
+    # True when `id` is on no desktop or on the active one, or on the secure
+    # layer: it may take a pointer or the keyboard. The cursor never does:
+    # it is the pointer.
     fn takes_input(self: @Scene, id: u64) -> bool
         match self.index_of(id)
             Some(i) =>
                 if self.nodes.get(i).surface.role == ROLE_CURSOR
                     return false
+                if self.is_secure(id)
+                    return true
                 match self.nodes.get(i).desktop
                     Some(desktop) => desktop == self.active
                     None => true
@@ -583,10 +629,36 @@ impl Scene
             Some(id) => id
             None => 0
 
-    fn is_system_modal(self: @Scene, id: u64) -> bool
-        match self.system_modal
+    fn is_secure(self: @Scene, id: u64) -> bool
+        match self.secure
             Some(s) => s == id
             None => false
+
+    fn secure_node(self: @Scene) -> Option<SceneNode>
+        let id: u64 = match self.secure
+            Some(s) => s
+            None => return None
+        match self.index_of(id)
+            Some(i) => Some(self.nodes.get(i))
+            None => None
+
+    # True for a node drawn after the secure layer's scrim rather than in z
+    # order: the secure surface, and while it is up, the pointer's sprite.
+    fn drawn_late(self: @Scene, node: @SceneNode) -> bool
+        if self.secure.is_none()
+            return false
+        self.is_secure(node.id) or node.surface.role == ROLE_CURSOR
+
+    # The secure surface if (x, y) is on it, where it is drawn: in place,
+    # whatever desktop is shown.
+    fn secure_hit(self: @Scene, id: u64, x: i64, y: i64) -> Option<u64>
+        let node: SceneNode = match self.index_of(id)
+            Some(i) => self.nodes.get(i)
+            None => return None
+        let b: Rect = node_bounds(@node.surface, @node.transform)
+        if x >= b.x as i64 and y >= b.y as i64 and x < b.right() as i64 and y < b.bottom() as i64
+            return Some(id)
+        None
 
     fn first_modal_over(self: @Scene, parent: u64) -> Option<u64>
         for i in 0..self.nodes.len()
@@ -609,11 +681,11 @@ impl Scene
             Some(i) => self.nodes.get(i).modal_over
             None => None
 
-    # The surface that takes `id`'s input: the system-modal surface while
-    # one is up, else the modal drawn last over `id`, else `id`. That modal
+    # The surface that takes `id`'s input: the secure surface while the
+    # layer is up, else the modal drawn last over `id`, else `id`. That modal
     # has none of its own, because a modal is drawn after its parent.
     fn front_of(self: @Scene, id: u64) -> u64
-        match self.system_modal
+        match self.secure
             Some(s) => return s
             None => pass
         var front: u64 = id
@@ -654,7 +726,15 @@ pub fn composite<S: Scanout>(scene: @&Scene, out: @&S)
     let regions: Vec<Rect> = damage_rects(scene)
     scene.damage.clear()
     for i in 0..regions.len()
-        composite_region(scene, out, regions.get(i))
+        composite_region(scene, out, regions.get(i), Pass.Screen)
+
+# Paint the whole screen into `out` as a screenshot, screen recording or
+# remote display must see it: as composite() would, except that the secure
+# layer's surface and frame are left out and its scrim shows in their place.
+# Every capture path goes through this. The damage is left as it is.
+pub fn capture<S: Scanout>(scene: @&Scene, out: @&S)
+    let screen: Rect = Rect.full(scene.width as u32, scene.height as u32)
+    composite_region(scene, out, screen, Pass.Capture)
 
 # The damage regions as plain rectangles, so the caller can clear the
 # tracker before painting without holding a borrow of it.
@@ -667,11 +747,11 @@ fn damage_rects(scene: @Scene) -> Vec<Rect>
         i += 1
     out
 
-fn composite_region<S: Scanout>(scene: @&Scene, out: @&S, rect: Rect)
+fn composite_region<S: Scanout>(scene: @&Scene, out: @&S, rect: Rect, pass: Pass)
     let area: Rect = rect.intersection(Rect.new(0, 0, scene.width as u32, scene.height as u32))
     if area.is_empty()
         return
-    collect_layers(scene, area)
+    collect_layers(scene, area, pass)
     let x0: i64 = area.x as i64
     let line: [u32] = scene.line[0..area.width as i64]
     for y in area.y as i64..area.bottom() as i64
@@ -682,36 +762,94 @@ fn composite_region<S: Scanout>(scene: @&Scene, out: @&S, rect: Rect)
         out.write_row(x0, y, line)
 
 # Each visible surface that reaches `area`, bottom to top, clipped to it,
-# with a scrim over each one a modal blocks and, under a system-modal
-# surface, one over all of `area`.
-fn collect_layers(scene: @&Scene, area: Rect)
+# with a scrim over each one a modal blocks. With the secure layer up, a
+# scrim over all of `area` follows, then (on the screen, never in a capture)
+# the secure frame and surface, then the pointer's sprite.
+fn collect_layers(scene: @&Scene, area: Rect, pass: Pass)
     scene.layers.clear()
     let scrim: u32 = scene.theme.scrim_alpha()
     for i in 0..scene.nodes.len()
         let node: @SceneNode = @scene.nodes[i]
-        if scene.is_system_modal(node.id)
-            push_scrim(scene, area, scrim)
-        let placed: Placement = match scene.placement(node)
-            Some(p) => p
-            None => continue
-        if placed.alpha <= 0.0
+        if not scene.drawn_late(node)
+            push_in_order(scene, area, node, scrim)
+    let secure: SceneNode = match scene.secure_node()
+        Some(n) => n
+        None => return
+    push_scrim(scene, area, scrim)
+    match pass
+        Pass.Screen =>
+            push_frame(scene, area, @secure)
+            let placed: Placement = Placement { transform: secure.transform, alpha: 1.0 }
+            let _ = push_surface(scene, area, @secure, placed)
+        Pass.Capture => pass
+    for i in 0..scene.nodes.len()
+        let node: @SceneNode = @scene.nodes[i]
+        if node.surface.role != ROLE_CURSOR
             continue
-        let clip: Rect = area.intersection(node_bounds(@node.surface, @placed.transform))
-        if clip.is_empty()
-            continue
-        let fade: u32 = fade_of(placed.alpha)
-        match placed.transform.invert_2d()
-            Some(inv) =>
-                scene.layers.push(Layer {
-                    paint: Paint.Surface(node.surface),
-                    clip: clip,
-                    inv: inv,
-                    shift: placed.transform.pixel_shift(),
-                    fade: fade,
-                })
-            None => continue
-        if node.has_modal
-            push_scrim(scene, clip, scrim * fade / OPAQUE_ALPHA)
+        match scene.placement(node)
+            Some(placed) =>
+                let _ = push_surface(scene, area, node, placed)
+            None => pass
+
+# `node` where its desktop puts it, clipped to `area`, and over it a scrim
+# at `scrim` out of 255 when a modal blocks it.
+fn push_in_order(scene: @&Scene, area: Rect, node: @SceneNode, scrim: u32)
+    let placed: Placement = match scene.placement(node)
+        Some(p) => p
+        None => return
+    let clip: Rect = match push_surface(scene, area, node, placed)
+        Some(c) => c
+        None => return
+    if node.has_modal
+        push_scrim(scene, clip, scrim * fade_of(placed.alpha) / OPAQUE_ALPHA)
+
+# `node` drawn at `placed`, clipped to `area`; the clip, or None when it
+# does not show there.
+fn push_surface(scene: @&Scene, area: Rect, node: @SceneNode, placed: Placement) -> Option<Rect>
+    if placed.alpha <= 0.0
+        return None
+    let clip: Rect = area.intersection(node_bounds(@node.surface, @placed.transform))
+    if clip.is_empty()
+        return None
+    let inv: Mat4 = match placed.transform.invert_2d()
+        Some(m) => m
+        None => return None
+    scene.layers.push(Layer {
+        paint: Paint.Surface(node.surface),
+        clip: clip,
+        inv: inv,
+        shift: placed.transform.pixel_shift(),
+        fade: fade_of(placed.alpha),
+    })
+    Some(clip)
+
+# The secure frame: four bands of the theme's colour and width around the
+# secure surface, outside it, clipped to `area`.
+fn push_frame(scene: @&Scene, area: Rect, secure: @SceneNode)
+    let inner: Rect = node_bounds(@secure.surface, @secure.transform)
+    let w: i32 = scene.theme.secure_frame_width() as i32
+    if w <= 0 or inner.is_empty()
+        return
+    let outer: Rect = inner.outset(w as u32)
+    let colour: u32 = rgb_of(scene.theme.secure_frame())
+    let side: u32 = inner.height
+    push_fill(scene, area, Rect.new(outer.x, outer.y, outer.width, w as u32), colour)
+    push_fill(scene, area, Rect.new(outer.x, inner.bottom(), outer.width, w as u32), colour)
+    push_fill(scene, area, Rect.new(outer.x, inner.y, w as u32, side), colour)
+    push_fill(scene, area, Rect.new(inner.right(), inner.y, w as u32, side), colour)
+
+# `colour` over `rect`, clipped to `area`; nothing when they miss.
+fn push_fill(scene: @&Scene, area: Rect, rect: Rect, colour: u32)
+    let clip: Rect = area.intersection(rect)
+    if clip.is_empty()
+        return
+    scene.layers.push(Layer {
+        paint: Paint.Fill(colour),
+        clip: clip,
+        inv: Mat4.identity(),
+        shift: None,
+        fade: OPAQUE_ALPHA,
+    })
 
 # A black scrim at `alpha` over `clip`; nothing when it would not show.
 fn push_scrim(scene: @&Scene, clip: Rect, alpha: u32)
@@ -741,6 +879,7 @@ fn draw_row(line: [u32], x0: i64, y: i64, layer: @Layer)
         Paint.Scrim(alpha) =>
             for i in 0..dst.len()
                 dst[i] = dimmed(dst[i], alpha)
+        Paint.Fill(colour) => dst.fill(colour)
         Paint.Surface(surface) => draw_surface_row(dst, y, @surface, layer)
 
 # `surface`'s pixels on screen row `y` into `dst`, the part of the row
