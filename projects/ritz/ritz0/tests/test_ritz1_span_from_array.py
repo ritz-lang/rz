@@ -116,10 +116,10 @@ pub fn main() -> i32
 }
 
 
-# AGAST #2781 (and #2366, the parameter): `@a` with `a: [N]T1` fits a
-# `Span<T2>` / `[T2]` slot only when T1 is T2.  Before the fix a let, var, `=`
-# and struct-literal field slot took any element on all three compilers, and
-# a parameter on ritz1: the Span viewed the array at the wrong stride.  The
+# `@a` with `a: [N]T1` fits a
+# `Span<T2>` / `[T2]` slot only when T1 is T2.  A let, var, `=`
+# or struct-literal field slot must not take any element: the Span would view
+# the array at the wrong stride.  A parameter is checked likewise.  The
 # error is the array-store one (LARB R5): converting is a loop you write.
 #
 # `^` marks where the error lands.
@@ -185,7 +185,7 @@ pub fn main() -> i32
     let v: Span<Q> = ^@a
     return v.len as i32
 """,
-    # #2366: the parameter, which ritz1 let through.
+    # The parameter, which ritz1 let through.
     "param": SPAN + """\
 fn g(s: Span<i32>) -> i32
     return s.len as i32
@@ -196,7 +196,7 @@ pub fn main() -> i32
 """,
 }
 
-# #2781: matching elements of every kind the check spells still coerce.
+# Matching elements of every kind the check spells still coerce.
 FORMS.update({
     "let_span_struct": (SPAN + POINT + """\
 pub fn main() -> i32
@@ -233,7 +233,7 @@ pub fn main() -> i32
 })
 
 
-# AGAST #4899: `@g`, `g` a global `[N]T`, as a `-> [T]` fn's `return` or
+# `@g`, `g` a global `[N]T`, as a `-> [T]` fn's `return` or
 # tail.  ritz1 returned the array's address, an i64, where the `%Span$T` goes:
 # SILENT, clang refused the IR.  A method's tail is emitted apart from a fn's.
 # Each row checks the span's length, and that a store through it reaches `g`.

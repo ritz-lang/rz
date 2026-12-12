@@ -258,7 +258,7 @@ def test_random_calc_holds_no_hardware_and_no_chacha_copy():
 @pytest.mark.unit
 def test_cryptosec_chacha20_is_freestanding_and_keeps_its_vectors():
     # The kernel imports cryptosec's primitive; it is freestanding because
-    # mem no longer pulls in hosted ritzlib.sys.
+    # mem does not pull in hosted ritzlib.sys.
     mem = _code(MEM)
     assert not re.search(r"^import ritzlib\.sys\b", mem, re.M), \
         "cryptosec.mem must import core only for a kernel to link it"

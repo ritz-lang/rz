@@ -56,7 +56,7 @@ CONTROLS = {
     "fieldless_to_int": ("fn main() -> i32\n    let a = A.P\n    a as i32\n", 1),
     "repr_to_int": ("fn main() -> i32\n    let n: u64 = Sc.Ex as u64\n    n as i32\n", 60),
     # Arms that store, not yield: ritz1 lowers enum-valued match arms (as a
-    # value, or `=> return A.V`) to a `phi i64`, which is AGAST #3205.
+    # value, or `=> return A.V`) to a `phi i64`.
     "match_is_the_way_in": ("fn to_a(n: i32) -> A\n    var a = A.V\n    match n\n"
                             "        0 => a = A.V\n        _ => a = A.P\n    a\n\n"
                             "fn main() -> i32\n    let a = to_a(1)\n    a as i32 + 40\n", 41),

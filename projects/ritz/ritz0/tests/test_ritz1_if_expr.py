@@ -52,7 +52,7 @@ RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
 # --- programs -----------------------------------------------------------------
 
-# #1613's repro, both ways round so a constant-folded arm can't pass it.
+# The repro, both ways round so a constant-folded arm can't pass it.
 REPRO = """\
 fn sign(x: i32) -> i32
     let n: i32 = if x < 0
@@ -219,7 +219,7 @@ fn main() -> i32
 
 # An if-expression in a generic fn: monomorph must clone the arms (and
 # substitute T inside them).  `return if` rather than `let r: T = if`: a
-# `let r: T` local in a generic fn is broken on its own (AGAST #1751).
+# `let r: T` local in a generic fn is broken on its own.
 GENERIC = """\
 fn pick<T>(c: i32, a: T, b: T) -> T
     return if c == 1
@@ -236,7 +236,7 @@ fn main() -> i32
 """
 
 # An arm that leaves via `return` has no value and needs none: the binding
-# takes the surviving arm's value. ritz0 bound 0 here (AGAST #1752).
+# takes the surviving arm's value. ritz0 bound 0 here.
 DIVERGING = """\
 fn f(c: i32) -> i32
     let n: i64 = if c != 0
@@ -269,8 +269,8 @@ fn main() -> i32
     f(0) + f(1) + t
 """
 
-# A StrView-valued surviving arm: ritz0 used to crash with "Cannot access
-# field on non-struct type: i32" on `s.len` (AGAST #1752).
+# A StrView-valued surviving arm: `s.len` must not fail with "Cannot access
+# field on non-struct type: i32".
 DIVERGING_STRVIEW = """\
 import ritzlib.strview
 
@@ -314,9 +314,9 @@ fn main() -> i32
     (n * 2) as i32
 """
 
-# --- inline `if c then a else b` (AGAST #1753) ----------------------------------
+# --- inline `if c then a else b` ----------------------------------
 
-# #1753's repro (tier4 36_timeout:207 / 39_time:162), taken both ways.
+# The repro (tier4 36_timeout:207 / 39_time:162), taken both ways.
 INLINE_REPRO = """\
 fn clamp(a: i32) -> i32
     let m: i32 = if a < 255 then a else 255 as i32
@@ -381,7 +381,7 @@ fn main() -> i32
     total + 24
 """
 
-# --- an if / match value after `=` and in a struct literal (AGAST #2369) --------
+# --- an if / match value after `=` and in a struct literal --------
 
 # Every assignment target takes the value `let` does: a name, a field, an
 # element, through a pointer. A `match` value is the same rule.
@@ -458,8 +458,8 @@ fn main() -> i32
     p.x + p.y
 """
 
-# AGAST #4553: a block `if`/`else` as a binary operand. ritz0 accepts it;
-# ritz1's primary_expr had only the else-less form (#4543), so it failed at
+# A block `if`/`else` as a binary operand. ritz0 accepts it;
+# ritz1's primary_expr had only the else-less form, so it failed at
 # `else`. The else block ends the statement in DEDENT, as if_expr_rhs does.
 OPERAND_LET = """\
 fn pick(c: i32) -> i32
@@ -500,7 +500,7 @@ fn main() -> i32
 """
 
 # An `else if` chain as the operand's else arm, and a u8 slot whose literal
-# arms fit it (the slot-width merge, ritz0 _arith_context_nodes / #4553's
+# arms fit it (the slot-width merge, ritz0 _arith_context_nodes /
 # narrow_congs_fit).
 OPERAND_ELSE_IF_AND_U8 = """\
 fn classify(c: i32) -> i32
@@ -553,13 +553,13 @@ PROGRAMS = {
     "diverging_then": DIVERGING_THEN,
     "diverging_strview": DIVERGING_STRVIEW,
     "diverging_match": DIVERGING_MATCH,
-    # AGAST #4553: block `if`/`else` as an operand.
+    # Block `if`/`else` as an operand.
     "operand_let": OPERAND_LET,
     "operand_return_tail": OPERAND_RETURN_TAIL,
     "operand_else_if_and_u8": OPERAND_ELSE_IF_AND_U8,
 }
 
-# The #4553 programs, run on the self-hosted build too (its parser and Sema
+# These programs, run on the self-hosted build too (its parser and Sema
 # are the ones ritz1 compiled).
 OPERAND_PROGRAMS = ["operand_let", "operand_return_tail",
                     "operand_else_if_and_u8"]
@@ -588,7 +588,7 @@ fn f(c: i32, d: i32) -> i32
 fn main() -> i32
     f(1, 1)
 """,
-    # Inline form with no `else` (AGAST #1753).
+    # Inline form with no `else`.
     "inline_no_else": """\
 fn f(c: i32) -> i32
     let n: i32 = if c == 1 then 1

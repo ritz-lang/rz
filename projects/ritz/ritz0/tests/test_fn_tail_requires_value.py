@@ -107,7 +107,7 @@ REJECTED = {
         "    var i: i64 = n\n"
         "fn f(n: i64) -> i64\n"
         "    g(n)\n", 4),
-    # AGAST #2246: `-> void` declares no value either, so a call to it is a
+    # `-> void` declares no value either, so a call to it is a
     # procedure call. ritz0 returned garbage here and ritz1 wrote invalid IR.
     "tail_call_to_a_fn_spelled_void": (
         "fn g(n: i64) -> void\n"
@@ -138,7 +138,7 @@ REJECTED = {
         "        var i: i64 = 1\n"
         "fn f(b: B) -> i64\n"
         "    b.p()\n", 7),
-    # AGAST #2237: a method call resolves only as it is emitted, so these reach
+    # A method call resolves only as it is emitted, so these reach
     # the check by every route `_emit_method_call` has to a procedure.
     "tail_method_call_to_a_procedure": (
         _BOX + "fn f(b: B) -> i64\n"
@@ -274,7 +274,7 @@ REJECTED = {
         "            return 1\n", 2),
 }
 
-# AGAST #2246: a local fn pointer is called, not the procedure it shadows.
+# A local fn pointer is called, not the procedure it shadows.
 _SHADOWED = ("fn g(n: i64)\n"
              "    var i: i64 = n\n"
              "fn h(n: i64) -> i64\n"
@@ -352,7 +352,7 @@ ACCEPTED = {
         "        loop\n"
         "            if n > 0\n"
         "                return 1\n"),
-    # AGAST #3270: an arm that never leaves but by `return` contributes no
+    # An arm that never leaves but by `return` contributes no
     # type, so the match is a value-less tail that never reaches its end.
     # test_match_endless_loop_arm.py runs the value-arm shapes.
     "match_arm_is_an_endless_loop": (
@@ -372,8 +372,8 @@ ACCEPTED = {
         "                loop\n"
         "                    if n > 1\n"
         "                        return 2\n"),
-    # Code after this is unreachable, and refused (AGAST #2520,
-    # test_dead_tail_after_diverging_if.py).
+    # Code after this is unreachable, and refused
+    # (test_dead_tail_after_diverging_if.py).
     "if_arm_is_an_endless_loop": (
         "fn f(n: i64) -> i64\n"
         "    if n > 0\n"
@@ -398,7 +398,7 @@ ACCEPTED = {
         "    var i: i64 = 0\n"
         "    while i < n\n"
         "        i = i + 1\n"),
-    # ritzlib/hashmap.ritz:210, which redded #1406 v2.
+    # ritzlib/hashmap.ritz:210's shape.
     "procedure_ending_in_if_else_of_assignments": (
         "fn f(n: i64)\n"
         "    var a: i64 = 0\n"
@@ -406,7 +406,7 @@ ACCEPTED = {
         "        a = 1\n"
         "    else\n"
         "        a = 2\n"),
-    # AGAST #2237: only a call that ends up in value position is judged.
+    # Only a call that ends up in value position is judged.
     "tail_method_call_with_a_value": (
         "struct B\n"
         "    v: i64\n"

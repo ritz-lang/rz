@@ -103,16 +103,16 @@ MAX_BYTES_ENV = "RITZ_CACHE_MAX_BYTES"
 # Bumped when the key layout changes, so old and new layouts never collide.
 KEY_SCHEMA = "ritz-cas-v1"
 # The default cap for `rz cache gc` and the trim every ci_local gate ends
-# with (AGAST #1894). A full gate stores well under 1 GiB of objects (one
+# with. A full gate stores well under 1 GiB of objects (one
 # compiler fingerprint's worth of ritzlib, ritz1 and test closures), so 4 GiB
 # keeps several compiler versions -- other worktrees, a bisect -- warm.
 DEFAULT_GC_BYTES = 4 * 1024 ** 3
 # A sandbox repo copy or a `<compiler>/tmp` entry older than this is stale and
 # goes; anything younger may belong to a live gate and is left alone
-# (AGAST #4421, the `-mtime +1` pass that reclaimed 7.5 G on chungus).
+# (the `-mtime +1` pass that reclaimed 7.5 G on chungus).
 GC_MAX_AGE_SECONDS = 24 * 60 * 60
 # A sig mirror whose source directory is gone is evicted once it is older
-# than this (AGAST #6087). The grace covers a tree created between gc's
+# than this. The grace covers a tree created between gc's
 # existence check and its eviction.
 GC_ORPHAN_GRACE_SECONDS = 60 * 60
 # Top-level directories a unit may see privately (room and gate units run
@@ -142,7 +142,7 @@ def default_root() -> Path:
 # `--max-bytes` spellings. Bare numbers are bytes; K/M/G/T and KiB/MiB/GiB/TiB
 # (and the KB/MB/... spelling, treated as binary too) are powers of 1024. The
 # refusal in .claude/provision-room.sh prints a `rz cache gc` recipe, and a
-# suffix is what people type, so the CLI accepts one (AGAST #4421).
+# suffix is what people type, so the CLI accepts one.
 _SIZE_UNITS = {
     "": 1, "b": 1,
     "k": 1024, "kb": 1024, "kib": 1024,
@@ -174,7 +174,7 @@ def parse_size(text: str) -> int:
 # A directory holding this file is a workspace root, as a checkout's `.git`
 # marks one: the builder image compiles a `git archive` of the repository at
 # `/src`, with no `.git`, and its objects must name a file exactly as a
-# checkout does (AGAST #5211).  A private fn hashes the anchor key, so a
+# checkout does.  A private fn hashes the anchor key, so a
 # seeded toolchain's objects would otherwise carry `/src/...` symbols.
 WORKSPACE_MARKER = "rz.toml"
 
@@ -195,8 +195,8 @@ def _find_repo_root(start: Path) -> Optional[Path]:
 REPO_ROOT: Optional[Path] = _find_repo_root(Path(__file__).resolve().parent)
 
 
-# A directory holding this file is a package (docs/PACKAGES.md "Identity",
-# AGAST #4863): its files are named `pkg/<package name>/<relative path>`.
+# A directory holding this file is a package (docs/PACKAGES.md "Identity"):
+# its files are named `pkg/<package name>/<relative path>`.
 PACKAGE_MARKER = "ritz-package.toml"
 
 # `name = "<name>"` in `[package]`, on one line, as `rz pack` writes it.
@@ -324,7 +324,7 @@ _FILE_HASHES: Dict[tuple, str] = {}
 # git calls it: a same-size rewrite inside the filesystem's mtime granularity
 # keeps the same (size, mtime_ns), so its memo key cannot tell the two
 # contents apart. Coarse clocks are real: on WSL2 kernel 6.6, 1987 of 2000
-# back-to-back writes shared an mtime_ns (AGAST #2689). Two seconds covers
+# back-to-back writes shared an mtime_ns. Two seconds covers
 # FAT's 2 s stamps and any jiffy-based clock with room to spare.
 RACY_MTIME_WINDOW_NS = 2 * 10**9
 
@@ -360,7 +360,7 @@ CLANG_VERSION_TIMEOUT: float = 30
 
 # Where target_id remembers clang's version line, under the clang binary's
 # path, size and mtime: a build after the bootstrap runs no clang to learn
-# it (AGAST #5727). The native rz reads and writes the same file.
+# it. The native rz reads and writes the same file.
 CLANG_VERSION_MEMO: Path = Path(os.path.abspath(__file__)).parent / "build" / "clang-version"
 
 
@@ -402,8 +402,8 @@ def _probe_clang_version(path: str) -> Optional[str]:
                 out, _ = proc.communicate(timeout=CLANG_VERSION_TIMEOUT)
             except subprocess.TimeoutExpired:
                 # Kill it here: Popen.__exit__ wait()s with no bound, so a
-                # hung clang would otherwise outlive the timeout (AGAST
-                # #4148). Not communicate() again: a grandchild may still
+                # hung clang would otherwise outlive the timeout
+                # Not communicate() again: a grandchild may still
                 # hold the pipe open.
                 proc.kill()
                 raise
@@ -504,17 +504,17 @@ class Stats:
         self.hits = 0
         self.misses = 0
         self.bytes_written = 0
-        # [key, ext, identity, store root, reason]. `reason` (AGAST #5066) is
+        # [key, ext, identity, store root, reason]. `reason` is
         # "new" (first compile in this store), "source", "compiler", "flags"
         # or "target": what changed since the store's last build of the module.
         self.missed: List[List[str]] = []
         # Builds whose build_fn raised: nothing stored, so not a miss (a miss
         # is a compile whose result the next run hits). A module that does
         # not compile fails on every run; on an unchanged tree these are the
-        # only "misses" a warm run used to report (AGAST #1896).
+        # only "misses" a warm run would report.
         self.failed: List[List[str]] = []  # [key, ext, identity, store root]
         # ritz0 module interfaces (module_interface.py), apart from compiled
-        # modules: a miss is a parse, not a compile (AGAST #1916).
+        # modules: a miss is a parse, not a compile.
         self.iface_hits = 0
         self.iface_misses = 0
 
@@ -714,7 +714,7 @@ class ArtifactStore:
         STATS.bytes_written += _atomic_copy(Path(src), dst)
         if identity:
             # The store root too: test sessions use private stores, and one
-            # compile per store is not a double compile (AGAST #1911).
+            # compile per store is not a double compile.
             STATS.missed.append([key, ext, identity, str(self.root), reason])
         return dst
 
@@ -907,7 +907,7 @@ class ArtifactStore:
             try:
                 st = p.stat()
             except FileNotFoundError:
-                continue  # a concurrent gc removed it after is_file() (AGAST #2794)
+                continue  # a concurrent gc removed it after is_file()
             files.append((st.st_mtime, st.st_size, p))
             total += st.st_size
         files.sort()
@@ -1066,7 +1066,7 @@ def _tree_usage(path: Path) -> tuple:
 
 
 # ============================================================================
-# Sig mirrors (AGAST #6087)
+# Sig mirrors
 # ============================================================================
 #
 # ritz0 and ritz1 keep one sig per source at
@@ -1202,8 +1202,8 @@ def summarise(log: Path) -> dict:
         iface_hits += rec.get("iface_hits", 0)
         iface_misses += rec.get("iface_misses", 0)
         for entry in rec.get("missed", []):
-            # Records from before AGAST #1911 carry no store root; records
-            # from before AGAST #5066 carry no reason.
+            # An older record carries no store root, and an older one
+            # no reason.
             key, ext, ident = entry[0], entry[1], entry[2]
             root = entry[3] if len(entry) > 3 else ""
             reason = entry[4] if len(entry) > 4 else ""

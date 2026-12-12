@@ -54,7 +54,7 @@ fn verdict(want: i64) -> i32
 """
 
 RUNS = {
-    # #3305's repro: the old x=2 drops at the store, then 1 and 30 at the
+    # The repro: the old x=2 drops at the store, then 1 and 30 at the
     # end: digits 2, 1, then 30 added on (D * 10 + 30).
     "one_rank1_store": ("""\
 fn one()
@@ -102,7 +102,7 @@ fn f()
 """, "f()", 783),
     # As an assignment expression (a match arm), a Drop element's store
     # drops the old element too: 7, 8, the old 2, then 1 and 3 at the end
-    # (AGAST #3583; ritz0 skipped the drop, D == 7813).
+    # (ritz0 skipped the drop, D == 7813).
     "match_arm_store_drops_old_element": ("""\
 fn f()
     var a: [2]S = [S { x: 1 }, S { x: 2 }]
@@ -121,7 +121,7 @@ fn f()
         None => D = 0
 """, "f()", 78152),
     # g[i][j] = v in a match arm: i (7), then j (2), then v (8); g[0][1]
-    # then holds 5 (AGAST #3582: ritz0 ran j first, D == 2785).
+    # then holds 5 (ritz0 once ran j first, D == 2785).
     "match_arm_rank2_store_after_indices_and_value": ("""\
 fn jdx(j: i64) -> i64
     D = D * 10 + 2
@@ -140,7 +140,7 @@ fn f()
     D = D * 10 + g[0][1]
 """, "f()", 7285),
     # arr()[i] = v in a match arm, `arr` returning a `*i64`: arr() (6), then
-    # i (7), then v (8); a[1] then holds 3 (AGAST #3582).
+    # i (7), then v (8); a[1] then holds 3.
     "match_arm_call_base_store_after_index_and_value": ("""\
 var P: *i64 = null
 
@@ -162,7 +162,7 @@ fn f()
     D = D * 10 + a[1]
 """, "f()", 6783),
     # A field store w.t = v in a match arm drops the old field (1), as the
-    # statement form does (§13.6, AGAST #2173); 3 drops at the end.
+    # statement form does (§13.6); 3 drops at the end.
     "match_arm_field_store_drops_old_field": ("""\
 struct W
     t: S
@@ -209,7 +209,7 @@ fn f()
     a[0] = S { x: 5 }
 """, "f()", 9123 * 100 + 54),
     # Through a raw pointer, nothing owns the old element (as `p.f = v`,
-    # AGAST #2179): only the local's own drops run.
+    # Only the local's own drops run.
     "store_through_pointer_drops_nothing": ("""\
 fn put(p: *S)
     p[0] = S { x: 5 }
@@ -237,7 +237,7 @@ def test_element_store_and_nd_drops(tmp_path, compiler, name):
 # `f()[i] = v`, `f` returning a `*T`: the store goes through the pointer
 # `f()` returns, and (LARB R61) evaluates `f()` (6), then the index (7), then
 # `v` (8).  ritz1 evaluated `f()[i]` as a value and stored through it: a
-# SIGSEGV (AGAST #3442).  Through a raw pointer nothing owns the old element,
+# SIGSEGV.  Through a raw pointer nothing owns the old element,
 # so it doesn't drop (as `p[i] = v`); the local's own 1 and 3 drop at the end.
 CALL_BASE = {
     # A `*i32`: a 4-byte stride and store, the next element untouched.
@@ -304,7 +304,7 @@ def test_store_into_call_result(tmp_path, compiler, name):
 # Reading `f()[i]`, `f` returning a `*T`, loads the element at T's stride and
 # width, as `p[i]` does (f() appends 6).  ritz1 had no arm for a
 # call base and read one byte at `f() + i`, whatever T was: `arr()[1]` over a
-# `*i32` read 0, byte 1 of the i32 1 (AGAST #3527).
+# `*i32` read 0, byte 1 of the i32 1.
 CALL_BASE_LOAD = {
     # A `*i32`: 4-byte stride and width, and sign-extended (-3).
     "scalar": ("""\
@@ -355,7 +355,7 @@ fn f()
     D = D * 10 + *p as i64
 """, "f()", 63),
     # A call index: base (6), then index (7), LARB R61.  ritz0 ran the index
-    # first (AGAST #3562): 762.
+    # first: 762.
     "index_order": ("""\
 var P: *i32 = null
 
@@ -400,7 +400,7 @@ def test_load_from_call_result(tmp_path, compiler, name):
 
 
 # `b.arr()[i]`: the same, through a method's `*T` / `**T` result.  ritz1
-# missed the method base (AGAST #4060) and read a byte at `b.arr() + i`:
+# missed the method base and read a byte at `b.arr() + i`:
 # `b.arr()[1]` over a `*i32` read 0.  CALL_BASE_LOAD's rows with a free
 # `arr()`, made a method of `B`.
 def _arr_as_method(body):
@@ -442,7 +442,7 @@ def test_struct_load_from_call_result_is_a_copy_only(tmp_path, compiler):
 
 
 # `b.arr()[i] = v`: the same, through a method's `*T` / `**T` result.  ritz1
-# missed the method base (AGAST #3528) and stored through the VALUE of
+# missed the method base and stored through the VALUE of
 # `b.arr()[i]`: a SIGSEGV.  CALL_BASE's rows, with `arr` a method of `B`.
 def _method_base(body):
     body = _arr_as_method(body).replace("    arr()[", "    var b: B = B { n: 0 }\n    b.arr()[")
@@ -460,7 +460,7 @@ def test_store_into_method_result(tmp_path, compiler, name):
 
 # `(e as *T)[i] = v` and `(q + k)[i] = v`: a cast or pointer-arithmetic base
 # stores through the `*T` it names, base, index, then value (LARB R61).
-# ritz1 stored through the VALUE of `x[i]` (AGAST #3565): a SIGSEGV.  One row
+# ritz1 stored through the VALUE of `x[i]`: a SIGSEGV.  One row
 # per pointee shape and base kind; `arr()` (6) roots the arithmetic rows so
 # the base's place in the order shows.
 EXPR_BASE = {
@@ -553,7 +553,7 @@ fn f()
     D = ((D * 10 + a[0] as i64) * 10 + a[1] as i64) * 10 + a[2] as i64
 """, "f()", 7325),
     # `(@a[0] + 1)[i]`: arithmetic on an `@T` root (LARB R20), which
-    # Sema refused and ritz1 couldn't type (AGAST #3757).  `@a[0] + 1` names
+    # Sema refused and ritz1 couldn't type.  `@a[0] + 1` names
     # a[1]; as through any pointer base, the old element isn't dropped.
     "addr_arith_scalar": ("""\
 fn val(x: i32) -> i32
@@ -589,7 +589,7 @@ fn f()
     D = D * 100 + g(b)
 """, "f()", 712512),
     # `(p as @&T)[i]`: a reference cast's pointee, which the parser kept
-    # only for a struct (#3443); ritz1 emitted invalid IR (AGAST #3757).
+    # only for a struct; ritz1 emitted invalid IR.
     "ref_cast_scalar": ("""\
 fn val(x: i32) -> i32
     D = D * 10 + 8
@@ -621,7 +621,7 @@ def test_store_into_cast_or_arith_base(tmp_path, compiler, name):
 # Reading `(e as **T)[i]` loads the `*T` at element i, a pointer's stride, as
 # the store above writes one, evaluating `e` once (6).  ritz1 had no arm for a
 # cast base and read one byte at `e + i` as the pointer: a SIGSEGV
-# (AGAST #3756).  §13.6 orders an assignment's place; a read's isn't pinned.
+# Note: §13.6 orders an assignment's place; a read's isn't pinned.
 CAST_PTR_PTR_LOAD = """\
 var P: i64 = 0
 
@@ -651,7 +651,6 @@ def test_load_from_cast_ptr_ptr_base(tmp_path, compiler):
 # stride and width, as the stores above write one: a scalar, a `%S` (a copy
 # only) or, through a `**T`, a pointer.  ritz1 read one byte at `base + i`:
 # 300's byte 1, an i64 into a `%S` slot (clang refused it), or a SIGSEGV
-# (AGAST #3833).
 EXPR_BASE_LOAD = {
     # `base()` is evaluated once (6); element 1 is 7, not byte 1 of 300.
     "cast_scalar": ("""\
@@ -686,7 +685,7 @@ fn f()
     let q: *i32 = @a[0]
     D = D * 10 + (q + 1)[1] as i64
 """, "f()", 9),
-    # AGAST #3757: the roots the stores above gained, read.
+    # The roots the stores above gained, read.
     "addr_arith_and_ref_cast": ("""\
 fn f()
     var a: [3]i32 = [300, 7, 9]
@@ -715,7 +714,7 @@ def test_load_from_cast_or_arith_base(tmp_path, compiler, name):
 
 
 # The `%S` element is a copy only: as an integer it is refused at the element,
-# as `p[i]` with `p: *S` is (AGAST #3188), not handed to clang.
+# as `p[i]` with `p: *S` is, not handed to clang.
 STRUCT_ELEM_AS_INT = {
     "ritz0": "cannot cast struct `V` to `i64`: a struct is not an integer "
              "(read one of its fields, or take its address with @)",
@@ -737,7 +736,7 @@ def test_struct_elem_of_cast_base_as_int_refused(tmp_path, compiler):
 
 
 # `*((e as **T) + k)` reads the same `*T` as `(e as **T)[k]`: the sum strides
-# a pointer's width and the deref loads a pointer (AGAST #3834; ritz1 loaded
+# a pointer's width and the deref loads a pointer (ritz1 once loaded
 # from `e + k` bytes, a SIGSEGV).  `*(e as **T)` is element 0.
 CAST_PTR_PTR_DEREF = """\
 var P: i64 = 0
@@ -766,9 +765,9 @@ def test_deref_cast_ptr_ptr_sum(tmp_path, compiler):
 
 
 # A scalar base reached that generic path too: refused in ritz0's words for
-# `n[i] = v`, on every compiler (ritz0 raised a traceback until AGAST #3754),
-# at the `[` (index_scalar_check, AGAST #3755).  `(@a[0] + 1)[i]` was refused
-# here on ritz1 until it stored through it (AGAST #3757, EXPR_BASE).
+# `n[i] = v`, on every compiler (ritz0 once raised a traceback),
+# at the `[` (index_scalar_check).  `(@a[0] + 1)[i]` was refused
+# here on ritz1 until it stored through it (EXPR_BASE).
 EXPR_BASE_REFUSED = {
     "int_arith": ("    (n + 1)[0] = 5\n", 12, "`i64` can't be indexed: it doesn't implement `Index` (§7.8)"),
     "int_cast": ("    (n as i64)[0] = 5\n", 15, "`i64` can't be indexed: it doesn't implement `Index` (§7.8)"),
@@ -837,7 +836,7 @@ def test_uninitialised_empty_drop_array_accepted(tmp_path, compiler):
 
 
 # Storing into an element of a moved-out array is a use of the moved value
-# (AGAST #3434): `h.a` as `a`, though `h` itself still holds `n`.  Each row:
+# -- `h.a` as `a`, though `h` itself still holds `n`.  Each row:
 # body, the moved path, the store's line:col and the move's, both as lines
 # into f's body (1 = its first line); then how many errors.  In the loop the
 # second iteration stores into, then moves, the `h.a` the first one moved.

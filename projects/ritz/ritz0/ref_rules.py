@@ -24,8 +24,8 @@ VALUE_INTO_MUT_REF = "a value doesn't fit a reference slot: write `@&x` to borro
 REF_TO_OTHER_POINTER = "a reference to one pointer type doesn't fit a reference to another"
 
 # `@x` or `@&x` where an `@U`, `@&U` or `*U` of another `U` goes: the reference
-# would be reinterpreted. Exactly the same type, not the same width (Aaron's
-# ruling on AGAST #2368): `@&u32` doesn't fit `@&i32` either.
+# would be reinterpreted. Exactly the same type, not the same width:
+# `@&u32` doesn't fit `@&i32` either.
 REF_TO_OTHER_TYPE = "a reference to one type doesn't fit a reference to another: cast it with `as`"
 
 # `*r`, `r.f`, `p[i]` or a by-value `self` of a move-only value, by value.
@@ -35,7 +35,7 @@ MOVE_OUT_OF_REF = "cannot move out of a reference"
 DROP_BY_VALUE = "`drop` can't take `self` by value: it would drop itself: write `self: @&T`"
 
 # `T.m(x)` where `m` takes `self`, however it's spelled: a type isn't a receiver,
-# and `T.m()` is only for a method without `self` (AGAST #2292, #3236). The hint
+# and `T.m()` is only for a method without `self`. The hint
 # names the two spellings the language has (LANGUAGE_SPEC §5.4, LARB R10), with
 # the type's name in lower case for the receiver: `c` for a `C`. A by-value
 # `self` takes `c`, any other `self` `@&c`. ritz1 prints the same words
@@ -48,7 +48,7 @@ def static_call_of_self(method: str, type_name: str, by_value: bool) -> str:
 
 
 # `W_bump(w)` of a method of `impl<T> W<T>`: only a non-generic impl's methods
-# have R10's free name (LANGUAGE_SPEC §5.4, LARB R37, AGAST #3285, #3372).
+# have R10's free name (LANGUAGE_SPEC §5.4, LARB R37).
 # `params` is the impl's `T, U`; the receiver is the type's name in lower case.
 def generic_method_free_call(method: str, type_name: str, params) -> str:
     return (f"`{method}` is a method of generic `{type_name}<{', '.join(params)}>`: "
@@ -62,7 +62,7 @@ DOLLAR_OUTSIDE_ASM = "`$` isn't part of a name: it's written only in an `asm` bo
 
 # The receiver of a method whose `self` is a pointer to a pointer (`self: **C`),
 # when it isn't a place one level short of `self` to borrow, or `self`'s type
-# (LANGUAGE_SPEC §5.4, AGAST #2403): a call result, or a `C` for a `**C`.
+# (LANGUAGE_SPEC §5.4): a call result, or a `C` for a `**C`.
 RECEIVER_SHORT_OF_SELF = "a receiver of a pointer `self` must be a place one level short of it, or have its levels"
 
 # `p.f = v`, `p[i] = v` or `*p = v` through an `@T`, or a chain of fields from one.
@@ -75,11 +75,11 @@ SHARED_INTO_MUT = "an `@T` doesn't fit an `@&T` slot: make it `@&T`"
 BORROW_THROUGH_SHARED = "cannot borrow through an `@T` as mutable: make it `@&T`"
 
 # `@x` where an `@&T` or `:&` goes: `@x` is shared, and mutation is written
-# (LANGUAGE_SPEC §13.3, Aaron's ruling on AGAST #2339).
+# (LANGUAGE_SPEC §13.3).
 ADDR_INTO_MUT = "`@x` is shared and doesn't fit an `@&T` or `:&` slot: write `@&x`"
 
 # A return or tail that definitely refers to a local root (LANGUAGE_SPEC §13.5,
-# LARB ruling R2, AGAST #2340). `name` is the root, however it was reached.
+# LARB ruling R2). `name` is the root, however it was reached.
 def returns_local(name: str) -> str:
     return f"cannot return a reference to local `{name}`: it ends with the fn"
 
@@ -129,7 +129,7 @@ def immutable_into_mut(name: str, arm: bool) -> str:
     return f"cannot borrow {what} as mutable; {fix}"
 
 
-# A call's by-value result is no place (LARB R9, Aaron's ruling on AGAST #2518):
+# A call's by-value result is no place (LARB R9):
 # a store into it is lost when the statement ends. `mk().x = 1`, `mk().n[1] = 3`,
 # `mk().x += 1`.
 STORE_INTO_TEMP = "a store into a call's temporary is lost: bind the call to a local first"
@@ -139,7 +139,7 @@ STORE_INTO_TEMP = "a store into a call's temporary is lost: bind the call to a l
 MUT_SELF_ON_TEMP = "a method that writes `self` can't take a call's temporary: bind the call to a local first"
 
 # `@mk()`, `@&mk()`, `@mk().f`, `@mk().n[1]` anywhere but directly as a call's
-# argument, where the temporary lives until that call returns (AGAST #2518, #3050).
+# argument, where the temporary lives until that call returns.
 ADDR_OF_TEMP = "`@` of a call's temporary outlives it: bind the call to a local first, or pass it straight to a call"
 
 # `@(a + 1)`, `@S { n: 1 }`: a value that is no place, and no call's
@@ -153,13 +153,13 @@ CONST_SCALAR_ADDR = "cannot take the address of const `{}`; a const scalar has n
 
 # `x.m(...)` on a user type with no `m` in an `impl` for it (or a trait impl):
 # method syntax reaches only impl methods, ritzlib's types included since the
-# UFCS tables went (LARB R66, #3496/#3497). A free `foo_m` is not a method
-# (Aaron's ruling on AGAST #3244). `free_call` is the call to write instead, when there is a
+# UFCS tables went (LARB R66). A free `foo_m` is not a method.
+# `free_call` is the call to write instead, when there is a
 # free fn `<lowercased type>_<m>` to call. ritz1 prints the same words
 # (emitter_expr_call.ritz, refuse_no_method).
 def no_method(method: str, type_name: str, free_call: str | None = None) -> str:
-    # A generic instance (`W$i32`) has no `impl W$i32` to name (AGAST #1572),
-    # and StrView's impl is ritzlib's (AGAST #3649).
+    # A generic instance (`W$i32`) has no `impl W$i32` to name,
+    # and StrView's impl is ritzlib's.
     if "$" in type_name or type_name == "StrView":
         return f"no method `{method}` on `{type_name}`"
     hint = f"declare it in `impl {type_name}`"
@@ -178,7 +178,7 @@ def method_and_field(method: str, type_name: str, call: str) -> str:
 
 # A call whose result is or holds a reference can't take a lent temporary:
 # the temporary drops as the call returns, so the result would point at a
-# dropped value (Aaron's ruling on AGAST #3215). `arg` is the argument as
+# dropped value. `arg` is the argument as
 # written, `@make(5)`.
 def lent_temp_escapes(arg: str) -> str:
     return (f"this call returns a reference, and `{arg}` lends a temporary "
@@ -186,7 +186,7 @@ def lent_temp_escapes(arg: str) -> str:
 
 
 # A by-value read of a move-only global, or of a move-only field of one (LARB
-# R34, AGAST #3366, spec §13.2; Rust's E0507). A global is never dropped and any
+# R34, spec §13.2; Rust's E0507). A global is never dropped and any
 # function may read it, so nothing can track what moved out. `path` is the place
 # as written, `G` or `G.t`: the borrow to write instead.
 def move_out_of_global(name: str, path: str) -> str:

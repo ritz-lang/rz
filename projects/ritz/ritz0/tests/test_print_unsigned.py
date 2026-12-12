@@ -137,7 +137,7 @@ def test_ticket_reproduction(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# AGAST #2129: the i64::MIN bit pattern as a literal.
+# The i64::MIN bit pattern as a literal.
 #
 # ritz1's `emit_int` wrote a negative as '-' then recursed on `0 - n`, which
 # for i64::MIN is i64::MIN again: `let a: u64 = 9223372036854775808` (or the

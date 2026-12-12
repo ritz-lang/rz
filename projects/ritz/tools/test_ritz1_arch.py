@@ -173,7 +173,7 @@ def test_render_says_where_each_check_runs(tmp_path):
     assert "| `a` | Sema |" in out and "| `b` | emitter |" in out
 
 
-# --- `--check`: the invariants (#3896) -------------------------------------
+# --- `--check`: the invariants -------------------------------------
 
 DOC = """# x
 
@@ -289,7 +289,7 @@ def test_the_real_doc_holds_the_invariants():
 
 
 def test_ritz1_has_no_import_cycle():
-    # AGAST #4697: statements and expressions nest, so the emitter recurses;
+    # statements and expressions nest, so the emitter recurses;
     # it recurses through the emit table (emitter_seam.ritz), not through
     # imports.  The baseline is empty: no module may join a cycle again.
     assert cycles(scan(DEFAULT_SRC)) == []
@@ -308,7 +308,7 @@ def _reach(mods, start):
 
 
 def test_no_emitter_module_reaches_the_parser():
-    # AGAST #4697: Sema parses print placeholders (call_check) and notes each
+    # Sema parses print placeholders (call_check) and notes each
     # parse on the literal (Expr.interp); the emitter reads that, so nothing
     # it imports can parse.  Before, emitter_print -> interp -> parser_gen.
     # The placeholder text rules every pass shares are interp_text, which
@@ -322,7 +322,7 @@ def test_no_emitter_module_reaches_the_parser():
     assert {n: r for n, r in reached.items() if r} == {}
 
 
-# --- acceptance: two sema rooms cherry-pick onto each other (#3896) --------
+# --- acceptance: two sema rooms cherry-pick onto each other --------
 
 
 def _git(repo, *args):
@@ -393,7 +393,7 @@ def _cross_pick(repo):
 
 @pytest.mark.integration
 def test_two_moves_on_neighbouring_checks_cherry_pick(repo):
-    # #1816's usual room: note its own (neighbouring) entry.
+    # A usual room: note its own (neighbouring) entry.
     repo, checks = repo
     _room(repo, "a", edit=checks[3])
     _room(repo, "b", edit=checks[4])

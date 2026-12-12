@@ -83,8 +83,7 @@ def _ll(compiler: str, tmp_path, name: str, program: str):
 # --- the 22 KB shape, with no large-struct constructor in the module --------
 #
 # big_new / sink are extern so the only large first-class values are the
-# copies under test (ritz0 still builds a huge struct LITERAL first-class,
-# AGAST #1741).
+# copies under test (ritz0 still builds a huge struct LITERAL first-class).
 
 DECLS = """\
 struct Row
@@ -193,7 +192,7 @@ def test_large_struct_copy_has_no_first_class_store(
     ]
     assert not stores, f"first-class large-struct stores survive: {stores}"
     # No copy at all: ritz0 writes a var-init sret call into the var's slot
-    # (#1736) and binds an immutable `let` to the loaded SSA value (only
+    # and binds an immutable `let` to the loaded SSA value (only
     # its fields are ever extracted, which -O2 narrows to scalar loads).
     no_copy = {
         ("ritz0", "var_init_call"),
@@ -204,7 +203,7 @@ def test_large_struct_copy_has_no_first_class_store(
         assert COPY_CALL.search(text), "no copy helper call was emitted"
 
 
-# --- AGAST #1748: a struct literal's array field from a non-literal ---------
+# --- a struct literal's array field from a non-literal ---------
 #
 # `Big { rows: p.rows, .. }` copies the `[N x %Row]` into the literal's slot.
 # A large one goes pointer-to-pointer like any other large copy; a first-class
@@ -336,7 +335,7 @@ def test_small_struct_copy_is_unchanged(ritz1_bin, tmp_path, compiler):
 #
 # Each program writes the copy's source from a call evaluated as part of the
 # store's DESTINATION.  §13.6 (LARB R61) runs that call before the source is
-# read, so every program exits 77 (AGAST #1740: ritz0 read the source first
+# read, so every program exits 77 (ritz0 read the source first
 # for `*f() = *p` and `f().big = *p`, and ritz1 for `*f() = *p`).  The rewrite
 # must not change it: the same program with 1 row (184 bytes, below the
 # threshold, so no rewrite) must exit with the same code as with 4 rows
@@ -433,7 +432,7 @@ def test_large_copy_keeps_evaluation_order(ritz1_bin, tmp_path, compiler, name):
 
 
 
-# --- AGAST #3696: an if / match that yields a large struct -------------------
+# --- an if / match that yields a large struct -------------------
 #
 # Both compilers merged the arms through `phi %Big` and stored the phi:
 #

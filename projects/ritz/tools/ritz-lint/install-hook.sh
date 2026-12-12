@@ -6,9 +6,9 @@
 #   cd your-project
 #   <ritz-lang checkout>/projects/ritz/tools/ritz-lint/install-hook.sh
 #
-# The hook calls the ritz_lint.py that sits next to this script (AGAST #1838:
-# there used to be a second copy under projects/larb, and both installers
-# pointed at that one through $RITZ_PATH).
+# The hook calls the ritz_lint.py that sits next to this script (the only
+# copy: both installers
+# point at it through $RITZ_PATH).
 #
 
 set -e

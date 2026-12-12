@@ -326,7 +326,7 @@ def test_no_verdict_before_the_timeout_fails(tree):
 
 
 # --------------------------------------------------------------------------
-# grub mode (AGAST #4258): GRUB-EFI, multiboot2, the TAR as a module2
+# grub mode: GRUB-EFI, multiboot2, the TAR as a module2
 # --------------------------------------------------------------------------
 
 
@@ -435,7 +435,7 @@ def test_all_compares_free_pages_with_grub(tree):
 
 
 # --------------------------------------------------------------------------
-# reserve mode (AGAST #5009): the loader can't claim the kernel's range
+# reserve mode: the loader can't claim the kernel's range
 # --------------------------------------------------------------------------
 
 

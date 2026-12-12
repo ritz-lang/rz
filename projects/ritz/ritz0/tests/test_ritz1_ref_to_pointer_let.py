@@ -105,7 +105,7 @@ SHAPES = {
 }
 
 
-# AGAST #2537: `(*r)[i]` with `r: **T` loaded one byte on ritz1 whatever T was
+# `(*r)[i]` with `r: **T` loaded one byte on ritz1 whatever T was
 # (`getelementptr i8` + `load i8`), annotated or inferred: wrong values on an
 # integer, invalid IR on a float.  `*(*r + k)` already had T's stride.  Every
 # `*(*r + k)` in _CHECKS becomes `(*r)[k]`; `**r` stays as the control.
@@ -146,7 +146,7 @@ pub fn main() -> i32
 )
 
 
-# AGAST #2545: the store side, `(*r)[i] = v` with `r: **T`.  ritz1 stored
+# The store side, `(*r)[i] = v` with `r: **T`.  ritz1 stored
 # through the VALUE `(*r)[i]` read (segfault on i16) and as an i64 (invalid IR
 # on f64).  Each store checks the element it aimed at and both neighbours, so a
 # wide or byte-strided store can't pass; 7 reads the store back through r.
@@ -215,8 +215,8 @@ pub fn main() -> i32
 )
 
 
-# AGAST #2539: `let r = @q` with `q: *[N]T` or `q: *Enum` stayed an i64 after
-# #2532.  The array form was silent: after `let p = *r`, `p[1]` read the wrong
+# `let r = @q` with `q: *[N]T` or `q: *Enum` must not stay an i64.
+# The array form was silent: after `let p = *r`, `p[1]` read the wrong
 # slot (exit 1) and a store through it crashed.  The enum form was invalid IR.
 # ritz0 is the oracle: 0 on every row.  `{ann}` is "" (inferred) or the
 # written-out type, the control: inference must match it.  The written-out
@@ -245,7 +245,7 @@ ARRAY_BODIES = {
     "    (*r)[0] = {v3}\n"
     "    if x[0] != {v3}\n        return 2\n"
     "    if x[1] != {v1}\n        return 3\n"
-    # #2553: and a compound store, at stride T.
+    # And a compound store, at stride T.
     "    (*r)[2] += {v3}\n"
     "    if x[2] != {v2} + {v3}\n        return 4\n"
     "    if x[1] != {v1}\n        return 5\n"
@@ -260,7 +260,7 @@ ARRAY_BODIES = {
 ARRAY_TYPES = ["i8", "u8", "i16", "i32", "i64", "f64"]
 
 
-# AGAST #2553: the same through a `**[3]T` param.
+# The same through a `**[3]T` param.
 _ARRAY_PARAM = """\
 fn f(r: **[3]{t}, x: *[3]{t}) -> i32
 {body}
@@ -321,7 +321,7 @@ AGGREGATE_SHAPES = {
 }
 
 
-# AGAST #2542: `let v = <deref>` with no annotation is the pointee's type, the
+# `let v = <deref>` with no annotation is the pointee's type, the
 # `%S` / `%Color` the deref loads.  ritz1 left `v` an untyped i64 slot: `v.b`
 # was refused "unlowerable", and `match v` on an enum reported a false
 # "unreachable arm".  `{ann}` is "" or the written-out type, the control.
@@ -415,7 +415,7 @@ def _rows() -> dict:
         add(f"store_pp_param_{ty}", _PARAM_PP_STORE.format(t=ty, v0=v0, v1=v1, v2=v2, v3=v3))
     for ty in ARRAY_TYPES:
         v0, v1, v2, v3 = SCALARS[ty]
-        # `(*r)[i]` read and stored the wrong bytes on ritz1 until #2553.
+        # `(*r)[i]` reads and stores the right bytes on ritz1.
         for body in sorted(ARRAY_BODIES):
             text = ARRAY_BODIES[body].format(t=ty, v0=v0, v1=v1, v2=v2, v3=v3)
             for ann in ("inferred", "annotated"):

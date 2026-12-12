@@ -42,7 +42,7 @@ S = "struct S\n    f: u32\n\n"
 RITZ1_ONLY = {
     "read_cast": ("i64", "fn f(p: *u8) -> i64\n    (p as i64)^[0]\n"),
     "read_field": ("u32", "struct S\n    f: u32\n\nfn f(s: S) -> u32\n    s.f^[1]\n"),
-    # AGAST #3799: a field-index store's target is a field name, not an Expr
+    # A field-index store's target is a field name, not an Expr
     # (STMT_LOCAL_FIELD_INDEX_ASSIGN for `s.f[i]` / `p.f[i]`,
     # STMT_MEMBER_INDEX_ASSIGN for `(*p).f[i]`), and each has an `op=` form.
     "local_field_store": ("u32", S + "fn f()\n    var s = S { f: 0 }\n    s.f^[0] = 1\n"),

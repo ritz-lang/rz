@@ -165,7 +165,7 @@ impl<T> ^P<T, T>
 pub fn main() -> i32
     0
 """, every("P", "impl<K, V> P<K, V>")),
-    # LARB R81 (#1390): `impl Box<T>` without `<T>`. `T` is an ordinary type
+    # LARB R81: `impl Box<T>` without `<T>`. `T` is an ordinary type
     # name and names nothing; ritz0 died with "No method 'get' found for type
     # 'Box$u32'" and a traceback, then with R65's message at `Box`.
     "free_param": ("""\

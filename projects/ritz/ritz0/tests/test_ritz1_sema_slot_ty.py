@@ -81,7 +81,7 @@ fn main() -> i32
 """
 
 # The slot Sema must record, per expression kind: what get_expr_type said
-# before #4404, so every one of these is an IR-neutral move.
+# so every one of these is an IR-neutral move.
 SLOTS = {
     E_INT: {I64},
     E_FLOAT: {F64},
@@ -99,8 +99,8 @@ SLOTS = {
     E_STRUCT_LIT: {I64},                # the emitter's default
 }
 
-# Kinds whose slot needed Sema's scope: the rest of #4404.  They all print a
-# slot now (AGAST #4410), so none is left here.
+# Kinds whose slot needed Sema's scope.  They all print a
+# slot now, so none is left here.
 NO_SLOT = set()
 
 SLOT = re.compile(r"^sema-slot: (\d+):(\d+) e(\d+) (-?\d+)$", re.M)
@@ -145,7 +145,7 @@ def test_sema_annotates_the_node_local_slot_types(request, tmp_path, compiler, m
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_the_annotation_changes_no_ir(request, tmp_path, compiler):
     request.getfixturevalue("ritz1_bin")
-    # One source path: a private fn's symbol hashes it (AGAST #4356), so a
+    # One source path: a private fn's symbol hashes it, so a
     # second directory would differ for that reason alone.
     work = tmp_path / f"ir_{compiler}"
     work.mkdir()

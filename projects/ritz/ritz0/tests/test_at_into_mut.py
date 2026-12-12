@@ -128,18 +128,18 @@ VALUES = {
     "nested_call": "fn f(r: @C) -> i32\n    sb(same(r)) + mb(^r)\n",
     "condition": "fn f(r: @C) -> i32\n    if mb(^r) > 0\n        return 1\n    0\n",
     "some_payload": "fn f(r: @C) -> Option<@&C>\n    return Some(^r)\n",
-    # #2384: Result's two arguments, and a scalar referent, which no struct names.
+    # Result's two arguments, and a scalar referent, which no struct names.
     "ok_payload": "fn f(r: @C) -> Result<@&C, i32>\n    Ok(^r)\n",
     "err_payload": "fn f(r: @C) -> Result<i32, @&C>\n    Err(^r)\n",
     "some_scalar_payload": "fn f(r: @i32) -> Option<@&i32>\n    Some(^r)\n",
     "in_a_field_target": "fn f(r: @C)\n    pc(^r).x = 3\n",
     "in_a_deref_target": "fn f(r: @i32)\n    *pi(^r) = 3\n",
     "in_an_index": "fn f(r: @C, a: @&[2]i32)\n    var b: [2]i32 = [0, 0]\n    b[mb(^r)] = 3\n",
-    # #4162: a cast says what the value is, here an `@C`, whatever it was cast from.
+    # A cast says what the value is, here an `@C`, whatever it was cast from.
     "cast": "fn f(p: *C) -> i32\n    mb(^p as @C)\n",
 }
 
-# ritz1 spells `Option<@&C>` as `Option$refmut_C` (#2384), so the payload is judged.
+# ritz1 spells `Option<@&C>` as `Option$refmut_C`, so the payload is judged.
 VALUE_GAPS = {}
 
 # Rule 2. `^` as above.
@@ -159,7 +159,7 @@ RECEIVERS = {
     "generic_impl": "struct B<T>\n    v: T\n\nimpl<T> B<T>\n    fn set(self: @&B<T>, v: T)\n"
                     "        self.v = v\n\nfn f(r: @B<i32>)\n    ^r.set(3)\n",
     "lent_self": "impl C\n    fn lb(self:& C)\n        self.x = 3\n\nfn f(r: @C)\n    ^r.lb()\n",
-    # #3983: a bare `self:&` is the same borrow (#2389), on the receiver or a field
+    # A bare `self:&` is the same borrow, on the receiver or a field
     # of it, followed to its root however deep.
     "bare_self": "fn f(r: @C)\n    ^r.nudge()\n",
     "bare_self_behind": "fn f(p: @W)\n    ^p.c.nudge()\n",
@@ -174,13 +174,13 @@ RECEIVERS = {
                         "fn f(s: @S)\n    ^s.v.push(3 as u8)\n",
     "standalone_self": "import ritzlib.gvec\n\nstruct S\n    v: Vec<u8>\n\nimpl S\n"
                        "    fn add(self: @S)\n        ^self.v.push(3 as u8)\n",
-    # Its only use: the helper is found through the held field (#2383).
+    # Its only use: the helper is found through the held field.
     "standalone_held": "import ritzlib.gvec\n\nstruct S\n    v: @Vec<u8>\n\n"
                        "fn f(s: S)\n    ^s.v.push(3 as u8)\n",
 }
 
-# ritz1 couldn't lower `p[1].m()` (#2382), so it was refused, but not by this rule.
-# Through a pointer to an array it's `*(p# + 1)` now (#2330), and this rule refuses it.
+# ritz1 couldn't lower `p[1].m()`, so it was refused, but not by this rule.
+# Through a pointer to an array it's `*(p# + 1)` now, and this rule refuses it.
 RECEIVER_GAPS = {}
 
 # Rule 3. `^` as above.
@@ -265,7 +265,7 @@ ALLOWED = {
                               "g(@c)", 1),
 }
 
-# A method on a method's `@C` result: ritz1 lowers it since #3015 (was #2295).
+# A method on a method's `@C` result: ritz1 lowers it.
 ALLOWED["receiver_chained"] = ("fn g(r: @C) -> i32\n    r.me().get()\n", "g(@c)", 1)
 ALLOWED_GAPS = {}
 
@@ -278,7 +278,7 @@ COMPILES = {
                                   "fn g(s: @S) -> i64\n    s.v.len()\n",
 }
 
-# `@x` of what isn't behind an `@T`: #2339 refuses these. Each asks only that rule 3
+# `@x` of what isn't behind an `@T` is refused. Each asks only that rule 3
 # stays out.
 NOT_THESE_RULES = {
     "var": "fn f() -> i32\n    var c = C { x: 1 }\n    mb(@c)\n",
@@ -306,7 +306,7 @@ SLOT_TYPES = ("struct C\n    x: i32\n\nstruct W\n    r: @&C\n\nstruct K\n    n: 
 
 
 # A Vec method whose only use is through a field holding a reference to the Vec,
-# or a chain through one (#2383): it's instantiated, so the program links and
+# or a chain through one: it's instantiated, so the program links and
 # runs. Each is `fn g` and `main`'s body after `var v = vec_new<u8>()`, which must
 # return 2. Linked with the real allocator, which push needs.
 HELD = {
@@ -325,7 +325,7 @@ HELD = {
 }
 
 
-# An `@&T` reached through an `@T` (#2381): read-only reaches everything behind an
+# An `@&T` reached through an `@T`: read-only reaches everything behind an
 # `@T`, so passing it on is refused like writing through it. `^` as above.
 MUTABLE_BEHIND = {
     "argument": "fn f(h: @H) -> i32\n    mb(^h.m)\n",

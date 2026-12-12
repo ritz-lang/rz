@@ -116,7 +116,7 @@ INITS = {
     "plain_call": ("mkp(@v) + 1", 1),
     "local": ("p + 1", 1),
     "local_chain": ("p + i + 1 - 1", 1),
-    # #2596: a plain copy of a `*E` local, and the `*E` field of an inferred
+    # A plain copy of a `*E` local, and the `*E` field of an inferred
     # generic Vec, bare or offset.
     "copy": ("p", 0),
     "vec_field": ("v.data", 0),
@@ -133,13 +133,13 @@ USES = {
 }
 
 
-# A scalar pointee too (#2598): `let e = <*T> ± k` is a `*T`.  w holds 5, 7,
+# A scalar pointee too: `let e = <*T> ± k` is a `*T`.  w holds 5, 7,
 # 9; each let names element 1.  It was an i64 with no pointee, so `*e = 30`
 # stored 8 bytes (over element 2 for a `*i32`) and `e + 1` stepped one byte.
 # `*i64` stores were right by luck (the let's i64 default is its width).
 SCALAR_INITS = {"generic_call": "w.as_ptr() + 1", "local": "q + 1",
                 "chain": "q + 2 - 1", "local_chain": "q + i + 1 - 1",
-                # #2596: a plain copy of a `*T` local, and a Vec's `*T` field.
+                # A plain copy of a `*T` local, and a Vec's `*T` field.
                 "copy": "q1", "vec_field": "w.data + 1"}
 
 # How main uses `e`, and what ritz0 returns.
@@ -173,7 +173,7 @@ def _struct(init, use):
 # ---- the rows: each id is its old test's, less `test_` and the compiler -------
 
 # Rows importing ritzlib.string chunk apart from those importing only gvec: a row
-# whose imports differ from its batch's is compiled alone as well (AGAST #2867).
+# whose imports differ from its batch's is compiled alone as well.
 ON_STRING = [
     *(Row(f"a_static_call_on_string[{name}]", ALL, _static(name)) for name in sorted(STATICS)),
     # Any refusal will do, located or not, as before: the compile just mustn't succeed.

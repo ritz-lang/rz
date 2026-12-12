@@ -45,7 +45,7 @@ RUNTIME = KERNEL_SRC / "syscall" / "runtime"
 METRICS = RITZ0_DIR.parents[1] / "larb" / "tools" / "ritz-metrics" / "ritz_metrics.py"
 
 # area module -> the fns it now defines. (process.ritz's private prints_str
-# is gone: it logs paths with klog.ritz's klog, AGAST #1885 / #4686.)
+# is gone: it logs paths with klog.ritz's klog.)
 AREAS = {
     "entry": ["syscall_init", "syscall_table_init", "syscall_handler"],
     "process": [
@@ -67,12 +67,12 @@ AREAS = {
         "sys_tty_getattr_handler", "sys_tty_setattr_handler", "sys_tty_setfg_handler",
         # TtyAttach (110): the session claims the console's input.
         "sys_tty_attach_handler",
-        # TtyGetwinsize (97), TtySetwinsize (98): a pty's window (#5300).
+        # TtyGetwinsize (97), TtySetwinsize (98): a pty's window.
         "sys_tty_getwinsize_handler", "sys_tty_setwinsize_handler",
         "sys_sync_handler",
-        "sys_getdents64_handler",  # Getdents64 (217), #4947
-        "sys_rename_handler",  # Rename (82), #4959
-        "sys_openat_handler", "sys_mkdirat_handler",  # Openat (257), Mkdirat (258), #5234
+        "sys_getdents64_handler",  # Getdents64 (217)
+        "sys_rename_handler",  # Rename (82)
+        "sys_openat_handler", "sys_mkdirat_handler",  # Openat (257), Mkdirat (258)
         "at_base",
         # Ftruncate (77), Link (86), Utimensat (280) and Statfs (137): the
         # coreutils truncate/touch/ln/df syscalls.
@@ -85,8 +85,8 @@ AREAS = {
         "sys_ipc_close_handler", "sys_cap_grant_handler", "sys_cap_revoke_handler",
         "sys_cap_close_handler",  # CapClose (0x407): drop the caller's entry, not its copies
         "sys_cap_derive_handler", "sys_cap_info_handler", "sys_cap_check_handler",
-        "sys_shm_map_handler",  # ShmMap (227), #4717
-        "sys_shm_create_handler",  # ShmCreate (235), #5549
+        "sys_shm_map_handler",  # ShmMap (227)
+        "sys_shm_create_handler",  # ShmCreate (235)
         "sys_ns_narrow_handler",  # NsNarrow (0x406): a NAMESPACE narrowed to a subtree
     ],
     # SysfsRegister (233): a service registers a /sys prefix.
@@ -101,35 +101,35 @@ AREAS = {
     "framebuffer": ["sys_fb_info_impl", "sys_fb_map_impl", "sys_fb_info_handler", "sys_fb_map_handler", "sys_fb_epoch_handler"],
     # IvshmemMap (213): map a QEMU ivshmem-plain BAR into the caller.
     "ivshmem": ["sys_ivshmem_map_handler"],
-    # DrvIrqWait (220), #4719
+    # DrvIrqWait (220)
     "driver": ["drv_irq_wait_park_count", "sys_drv_irq_wait_handler",
-               # DrvMmioMap (221) #4720, DrvDmaAlloc (222) #4721
+               # DrvMmioMap (221), DrvDmaAlloc (222)
                "drv_mmio_map", "sys_drv_mmio_map_handler", "sys_drv_dma_alloc_handler",
-               # DrvDmaFree (223) #4725
+               # DrvDmaFree (223)
                "sys_drv_dma_free_handler",
-               # ShmWait (229), ShmNotify (230), #4727
+               # ShmWait (229), ShmNotify (230)
                "sys_shm_wait_handler", "sys_shm_notify_handler",
-               # DrvNotifyWait (231), #4876
+               # DrvNotifyWait (231)
                "sys_drv_notify_wait_handler"],
     # NetInfo (224), NetAddr (225), NetAttach (228): NoDev until a driver
-    # and service exist (#4751); NetPublish (226) and the snapshot (#4730),
-    # the exchange (#4728).
+    # and service exist; NetPublish (226) and the snapshot,
+    # the exchange.
     "net": ["sys_net_info_handler", "sys_net_addr_handler", "sys_net_attach_handler",
             "sys_net_publish_handler", "net_attach_for", "net_publish_for",
             "ring_driver_published", "snapshot_invalidate",
-            # the address snapshot NetAddr copies (#4742)
+            # the address snapshot NetAddr copies
             "net_addr_register", "net_addr_snapshot", "net_service_exited",
-            # NetPublishAsync (236, #6076): NetPublish's fire-and-forget twin.
+            # NetPublishAsync (236): NetPublish's fire-and-forget twin.
             "sys_net_publish_async_handler", "net_publish_for_async", "net_publish_serve"],
-    # Poll (7): the console's timed read (#4829).
+    # Poll (7): the console's timed read.
     "poll": ["sys_poll_handler"],
-    # SmpUser (253) and SmpUserLocal (252): the smp-user boot test (#4881).
+    # SmpUser (253) and SmpUserLocal (252): the smp-user boot test.
     "smp_user": ["sys_smp_user_handler", "sys_smp_user_local_handler"],
-    # Pipe (29) and the blocking pipe read/write (#4955).
+    # Pipe (29) and the blocking pipe read/write.
     "pipe": ["sys_pipe_handler", "pipe_read_wait", "pipe_write_wait", "pipe_changed"],
-    # PtyOpen (96) and the blocking pty read/write (#5300).
+    # PtyOpen (96) and the blocking pty read/write.
     "pty": ["sys_pty_open_handler", "pty_read_wait", "pty_write_wait", "pty_changed"],
-    # ClockGettime (94) and Nanosleep (93): the monotonic clock and sleeping (#4959).
+    # ClockGettime (94) and Nanosleep (93): the monotonic clock and sleeping.
     "time": ["sys_clock_gettime_handler", "sys_clock_settime_handler", "sys_nanosleep_handler", "clock_is_monotonic", "timespec_from_ns", "timespec_sleep_us"],
     # GetRandom (232): the calling CPU's CSPRNG into the caller's buffer.
     "random": ["sys_getrandom_handler"],
@@ -137,13 +137,13 @@ AREAS = {
     # and PcmClose: 48 kHz 16-bit stereo on the HD Audio output.
     "pcm": ["sys_pcm_play_handler", "sys_pcm_open_handler", "sys_pcm_write_handler",
             "sys_pcm_status_handler", "sys_pcm_close_handler"],
-    # ResolverServe (237) and ResolverAttach (238): the resolver exchange (#5130).
+    # ResolverServe (237) and ResolverAttach (238): the resolver exchange.
     "resolver": ["sys_resolver_serve_handler", "sys_resolver_attach_handler",
                  "resolver_serve_for", "resolver_attach_for"],
-    # ResolverNarrow (239): a process narrows its own resolver capability (#5131).
+    # ResolverNarrow (239): a process narrows its own resolver capability.
     "resolver_narrow": ["sys_resolver_narrow_handler"],
     # BlockKeyInstall (240) and BlockKeyWipe (241): the cipher key into the
-    # kernel's block-key store, gated on CAP_TYPE_BLOCK + WRITE (#5600).
+    # kernel's block-key store, gated on CAP_TYPE_BLOCK + WRITE.
     "blockkey": ["sys_block_key_install_handler", "sys_block_key_wipe_handler"],
     "prof": ["sys_prof_start_handler", "sys_prof_stop_handler", "sys_prof_drain_handler"],
     # JobCreate, JobKill and JobList (245-247): the JOB capability's calls;
@@ -157,11 +157,11 @@ AREAS = {
 VARS = {
     # process.ritz's g_parent_ctx/g_parent_frame/g_has_parent/g_child_pid/
     # g_child_pml4/g_child_exit_code and cwd.ritz's g_cwd/g_cwd_len became
-    # per-process Proc fields (proc/table.ritz) in AGAST #1882.
+    # per-process Proc fields (proc/table.ritz).
     # memory.ritz's one global, g_next_mmap_addr, became a per-process cursor
-    # (FsProc.mmap_next, fs/syscall.ritz) in AGAST #3530.
+    # (FsProc.mmap_next, fs/syscall.ritz).
     # framebuffer.ritz's g_user_fb_mapped/g_user_fb_addr cache was dropped in
-    # AGAST #2755: sys_fb_map maps into each calling process.
+    # sys_fb_map maps into each calling process.
 }
 
 CONSTS = {
@@ -307,29 +307,29 @@ def test_table_registers_handlers_imported_from_their_area():
     each taken from the area module that defines it."""
     code = _code(_area("entry"))
     regs = re.findall(r"^\s+syscall_register\(Syscall\.(\w+),\s*(\w+)\)", _body(code, "syscall_table_init"), re.M)
-    # 38 since ShmMap (227, #4717); 39 with DrvIrqWait (220, #4719);
-    # 42 with NetInfo, NetAddr, NetAttach (#4751); 43 with Poll (7, #4829);
-    # 45 with Stat and Fstat (4, 5, #4832); 47 with DrvMmioMap and
-    # DrvDmaAlloc (221, 222, #4720); 49 with ShmWait and ShmNotify
-    # (229, 230, #4727); 50 with NetPublish (226, #4730); 51 with DrvDmaFree
-    # (223, #4725); 53 with the smp-user test's SmpUser and SmpUserLocal
-    # (253, 252, #4881); 54 with Getdents64 (217, #4947); 56 with Rmdir and
-    # Unlink (84, 87, #4957); 58 with Pipe and SpawnIo (29, 90, #4955); 59
-    # with DrvNotifyWait (231, #4876); 64 with WaitNohang, Kill, Nanosleep,
-    # ClockGettime (91-94) and Rename (82, #4959); 65 with GetRandom (232,
-    # the kernel CSPRNG); 67 with Openat (257) and Mkdirat (258, #5234);
+    # 38 since ShmMap (227); 39 with DrvIrqWait (220);
+    # 42 with NetInfo, NetAddr, NetAttach; 43 with Poll (7);
+    # 45 with Stat and Fstat (4, 5); 47 with DrvMmioMap and
+    # DrvDmaAlloc (221, 222); 49 with ShmWait and ShmNotify
+    # (229, 230); 50 with NetPublish (226); 51 with DrvDmaFree
+    # (223); 53 with the smp-user test's SmpUser and SmpUserLocal
+    # (253, 252); 54 with Getdents64 (217); 56 with Rmdir and
+    # Unlink (84, 87); 58 with Pipe and SpawnIo (29, 90); 59
+    # with DrvNotifyWait (231); 64 with WaitNohang, Kill, Nanosleep,
+    # ClockGettime (91-94) and Rename (82); 65 with GetRandom (232,
+    # the kernel CSPRNG); 67 with Openat (257) and Mkdirat (258);
     # 68 with SysfsRegister (233, the /sys service mount); 69 with PcmPlay
     # (234, the HD Audio output); 70 with ClockSettime (95, the wall-clock
     # service); 73 with PtyOpen (96), TtyGetwinsize (97) and TtySetwinsize
-    # (98, #5300); 74 with FbEpoch (212, #5444); 76 with ResolverServe and
-    # ResolverAttach (237, 238, #5130); 77 with ResolverNarrow (239, #5131);
-    # 78 with SpawnTraced (99, #5493); 79 with TtyAttach (110, the session's
-    # input attachment); 80 with ShmCreate (235, #5549); 84 with Ftruncate,
+    # (98); 74 with FbEpoch (212); 76 with ResolverServe and
+    # ResolverAttach (237, 238); 77 with ResolverNarrow (239);
+    # 78 with SpawnTraced (99); 79 with TtyAttach (110, the session's
+    # input attachment); 80 with ShmCreate (235); 84 with Ftruncate,
     # Link, Utimensat and Statfs (77, 86, 280, 137); 86 with BlockKeyInstall
-    # and BlockKeyWipe (240, 241, #5600); 89 with ProfStart, ProfStop and
-    # ProfDrain (242-244, #5648); 90 with InputAxis (52, #5890); 91 with
-    # Reboot (201, #5811); 94 with JobCreate, JobKill and JobList (245-247);
-    # 95 with NetPublishAsync (236, #6076, NetPublish's fire-and-forget twin);
+    # and BlockKeyWipe (240, 241); 89 with ProfStart, ProfStop and
+    # ProfDrain (242-244); 90 with InputAxis (52); 91 with
+    # Reboot (201); 94 with JobCreate, JobKill and JobList (245-247);
+    # 95 with NetPublishAsync (236, NetPublish's fire-and-forget twin);
     # 96 with IvshmemMap (213, the panda demo's shared request); 104 with
     # lx's hypervisor calls, VmCreate, VcpuCreate, VmMap, VmDestroy,
     # VcpuRun, VcpuRegs, VcpuInject and VmTimer, from the vm area; 108 with
@@ -391,7 +391,7 @@ def test_channel_create_handler_gates_on_channel_capability():
     assert "cap_handle_pack(handles.endpoint_b)" in body, body
 
 
-@pytest.mark.integration   # runs ritz-metrics in a subprocess (AGAST #1805)
+@pytest.mark.integration   # runs ritz-metrics in a subprocess
 def test_main_sloc_dropped(tmp_path):
     out = tmp_path / "m.json"
     proc = subprocess.run([sys.executable, str(METRICS), "--json", str(out), str(MAIN)],

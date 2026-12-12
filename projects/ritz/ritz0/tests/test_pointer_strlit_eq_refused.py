@@ -48,7 +48,7 @@ REFUSED = {
              + _main('f(c"x")'),
     "field": _main('let s: S = S { p: c"x" }', 'if s.p == "x"', "    return 5", "2", pre=_S),
     "call_result": 'fn g() -> *u8\n    c"x"\n' + _main('if g() != "x"', "    return 5", "2"),
-    # AGAST #3196: a C-string literal type-checks as `*u8`, but comparing it
+    # A C-string literal type-checks as `*u8`, but comparing it
     # with a pointer compares addresses, not text: the same refusal.
     "local_eq_clit": _main('let p: *u8 = c"x"', 'if p == c"x"', "    return 5", "2"),
     "clit_ne_param": 'fn f(p: *u8) -> i32\n    if c"x" != p\n        return 5\n    2\n'
@@ -56,7 +56,7 @@ REFUSED = {
 }
 
 # Still compiles, and runs to the code the program says. `c"x"` / `c"y"`, not
-# a bare literal (AGAST #4694): a `*u8` slot never takes one any more.
+# a bare literal: a `*u8` slot never takes one any more.
 KEPT = {
     "let_slot": (_main('let p: *u8 = c"x"', "if *p == 120", "    return 5", "2"), 5),
     "arg_slot": ('fn f(p: *u8) -> i32\n    if *p == 121\n        return 5\n    2\n'
@@ -76,7 +76,7 @@ def _compile(request, compiler, tmp_path, source):
         return run_ritz0([str(src), "-o", str(ll)], cwd=tmp_path, env=env, timeout=300), ll
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     proc = subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=tmp_path, env=env,
                           capture_output=True, text=True, timeout=300)
@@ -104,7 +104,7 @@ def test_pointer_eq_string_literal_is_refused(request, tmp_path, compiler, name)
     assert proc.returncode != 0, f"{compiler} accepted {name}:\n{out[-800:]}"
     hits = re.findall(_refusal(source), out, re.M)
     assert len(hits) == 1, f"{compiler}, {name}: want one located refusal:\n{out[-800:]}"
-    # ritz1's #2510 struct refusal must not fire as well.
+    # ritz1's struct refusal must not fire as well.
     assert "struct type" not in out, f"{compiler}, {name}:\n{out[-800:]}"
     assert not ll.exists(), f"{compiler} wrote IR for {name}"
 

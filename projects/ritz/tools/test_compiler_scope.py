@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import builder_src_key
 import compiler_scope
 
-pytestmark = pytest.mark.integration  # every test starts a process (AGAST #4092)
+pytestmark = pytest.mark.integration  # every test starts a process
 
 # The compiler's projects and one userland package, plus the paths a gate
 # actually sees (root files, docs, .github, an unknown dir).

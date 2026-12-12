@@ -80,7 +80,7 @@ pub fn main() -> i32
 MAIN_PLAIN = "import pt\n\n" + MAIN_BODY
 MAIN_SELECTIVE = "import pt { P, Huge, make_p }\n\n" + MAIN_BODY
 
-# Instance method only: worked before #2568, kept as the control.
+# Instance method only: the control.
 MAIN_INSTANCE = """\
 import pt
 
@@ -108,7 +108,7 @@ def _build_and_run(
     (pkg / "ritz.toml").write_text(
         f'[package]\nname = "{name}"\nversion = "0.1.0"\n'
     )
-    # AGAST #2793: cached build; ritzlib objects come from the session's
+    # Cached build; ritzlib objects come from the session's
     # content-addressed store, the per-project index stays in the package.
     env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT),
                RITZ_BUILD_CACHE_DIR=str(pkg / ".build-cache"))

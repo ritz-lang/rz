@@ -128,8 +128,8 @@ SPELLINGS = {
 
 
 # A plain param's gaps, which are nothing to do with `self`: the receiver forms pass.
-# `g(G)`, a global passed whole, was #2446's other half and runs since #2427.
-# `g(a[1])`, an element passed whole, runs since #2592.
+# `g(G)`, a global passed whole, runs.
+# `g(a[1])`, an element passed whole, runs.
 PLAIN_GAPS: dict = {}
 
 
@@ -299,7 +299,7 @@ DROPS = {
 def _drops():
     for name in sorted(DROPS):
         for compiler in COMPILERS:
-            # `t.keep().burn()` dispatches on the T `keep` returns (#2594).
+            # `t.keep().burn()` dispatches on the T `keep` returns.
             yield pytest.param(name, compiler, id=f"{name}-{compiler}")
 
 
@@ -332,7 +332,7 @@ def test_drop_is_refused_a_by_value_self(receiver, compiler, tmp_path):
 
 
 # `C.g(c)` of a by-value `self`: a type isn't a receiver, so the struct has no
-# slot to go to (AGAST #2292). ritz1 once passed a struct local's `%C` to the
+# slot to go to. ritz1 once passed a struct local's `%C` to the
 # `ptr` and segfaulted. `^` marks where the error lands.
 STATIC_CALLS = {
     "local": "pub fn main() -> i32\n    var c = C { x: 1, y: 2 }\n    return ^C.g(c)\n",
@@ -349,7 +349,7 @@ def test_a_type_is_not_a_receiver(arg, receiver, compiler, tmp_path):
     _assert_refused(compiler, tmp_path, f"static_{arg}", src, static_call_of_self("g", "C", True))
 
 
-# `T.m()` is only for a method without `self`, a lent one too (AGAST #3236):
+# `T.m()` is only for a method without `self`, a lent one too:
 # ritz1 refused only a by-value `self`, and ran `C.get(@&c)` of the rest.
 LENT_SELVES = ["self: @C", "self: @&C", "self: *C", "self:& C", "self:&"]
 LENT_IMPL = "struct C\n    x: i32\n    y: i32\n\nimpl C\n    fn new() -> C\n        C { x: 3, y: 0 }\n" \
@@ -373,12 +373,12 @@ def test_the_hints_spellings_of_a_lent_self_run(receiver, compiler, tmp_path):
     assert _run(compiler, tmp_path, "static_lent_hint", src) == 33
 
 
-# AGAST #3260, #3278: R10's `C_m(c)` of a lent receiver is the free call of a
+# R10's `C_m(c)` of a lent receiver is the free call of a
 # `self:& C`.  It's lent as a `c:& C` param is: a place, named or written `@&`,
 # or a reference or pointer to one.  `bump` writes, so a copy would leave 3.
-# ritz1 named no type for a bare `self:&` (#3260: `call @C_bump(% ..)`), and
+# ritz1 named no type for a bare `self:&` (`call @C_bump(% ..)`), and
 # refused `C_bump(c)` of a typed one, or of a generic instance's bare one, which
-# monomorph names typed, as "a value doesn't fit a reference slot" (#3278).
+# monomorph names typed, as "a value doesn't fit a reference slot".
 # `{T}` is the receiver's type and `{F}` the method's free name.  A generic
 # impl's method has none: see test_a_generic_method_has_no_free_name.
 FREE_LENT = "struct C\n    x: i32\n    y: i32\n\nimpl C\n    fn bump({R})\n        self.x = self.x + 1\n\n" \
@@ -398,7 +398,7 @@ FREE_LENT_RUNS = {
 FREE_LENT_ROWS = [(impl, c) for impl in sorted(FREE_LENT_IMPLS) for c in COMPILERS]
 
 
-# LARB R37 (spec §5.4, §2.5; AGAST #3285): a method of `impl<T> W<T>` has no
+# LARB R37 (spec §5.4, §2.5): a method of `impl<T> W<T>` has no
 # free name.  `W_bump(c)`, with or without its type args, is refused at the
 # callee; `W$i32_bump`, a monomorph's internal name, at its `$`, which is no
 # identifier character outside an `asm` body.  `^` marks where it lands.

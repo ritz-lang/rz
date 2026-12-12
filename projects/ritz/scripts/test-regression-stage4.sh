@@ -1,15 +1,14 @@
 #!/bin/bash
-# Self-test for regression.sh Stage 4's bootstrap step, and per-stage timing
-# (AGAST #1802).
+# Self-test for regression.sh Stage 4's bootstrap step, and per-stage timing.
 #
-# Stage 4 used to run `make -s bootstrap BUILD_DIR="$BUILD_DIR" 2>/dev/null`.
+# Stage 4 must not run `make -s bootstrap BUILD_DIR="$BUILD_DIR" 2>/dev/null`.
 # A command-line BUILD_DIR overrides ritz1/Makefile's for every object and .d
 # file (only build/ritz1_bootstrap and build/ritz1 are hard-coded), so the
-# stage recompiled all of ritz1 with ritz0 into an empty .regression/, RELINKED
-# build/ritz1_bootstrap mid-run, self-compiled everything again and relinked
-# ritz1 -- work matrix-full had already done.  55 s on CI, 3-4 min
-# locally, and the build's stderr went to /dev/null, so a failure was a bare
-# "bootstrap failed".
+# stage would recompile all of ritz1 with ritz0 into an empty .regression/,
+# RELINK build/ritz1_bootstrap mid-run, self-compile everything again and
+# relink ritz1 -- work matrix-full has already done.  55 s on CI, 3-4 min
+# locally, and with the build's stderr sent to /dev/null a failure would be a
+# bare "bootstrap failed".
 #
 # What must hold:
 #   * no make invocation from Stage 4 passes BUILD_DIR=

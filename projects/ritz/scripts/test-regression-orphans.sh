@@ -1,5 +1,5 @@
 #!/bin/bash
-# Self-test: run_test_script leaves nothing running behind it -- AGAST #3139.
+# Self-test: run_test_script leaves nothing running behind it.
 #
 # 59_async_net and 60_echo_server's test binaries fork a server and a client.
 # When the parent bails out early (a port it could not bind, a failed connect)
@@ -163,8 +163,8 @@ for impl in "${IMPLS[@]}"; do
     PATH=$ORIG_PATH
 done
 
-# 5. test.sh sees default signal dispositions, as it would run by hand --
-#    AGAST #3171, #3180.  Not the SIG_IGN on SIGINT/SIGQUIT that bash gives
+# 5. test.sh sees default signal dispositions, as it would run by hand.
+#    Not the SIG_IGN on SIGINT/SIGQUIT that bash gives
 #    an `&` job, nor what the harness's own parent ignored (a CI job starts
 #    with SIGPIPE ignored).  Its exit status is the check: 0 only if nothing
 #    is ignored.  Once per reset mechanism this host has, all under an

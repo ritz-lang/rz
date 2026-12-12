@@ -65,7 +65,7 @@ fn main() -> i32
     return 42
 """
 
-# AGAST #3666: `fs[1]` and `f` are `swap`, so a result of {5, 4} shows the
+# `fs[1]` and `f` are `swap`, so a result of {5, 4} shows the
 # call went through the element and passed S by value.
 FN_ARRAY = """\
 struct S
@@ -158,7 +158,7 @@ fn main() -> i32
         return 1
     return 42
 """, {}),
-    # AGAST #3666: ritz1 typed a call through an element of a `[N]fn` field as
+    # ritz1 typed a call through an element of a `[N]fn` field as
     # `call i64 %f(i64 %S)`, and an untyped `let` of its result, or of the
     # element, or of a call through a fn-pointer local, had no type.
     "fn_array_untyped": (FN_ARRAY + "    let r = (i.fs[1])(s)\n" + SWAPPED, {}),
@@ -230,7 +230,7 @@ def _run(compiler, tmp_path, name):
         comp = run_ritz0([str(work / "main.ritz"), "-o", str(ll)], cwd=work, env=env, timeout=300)
     else:
         binary = os.path.join(RITZ1_BUILD, compiler)
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert os.path.exists(binary), f"{binary} missing; run `make -C ritz1 bootstrap`"
         comp = subprocess.run([binary, str(work / "main.ritz"), "-o", str(ll)], check=False, cwd=work,
                               env=env, capture_output=True, text=True, timeout=300)

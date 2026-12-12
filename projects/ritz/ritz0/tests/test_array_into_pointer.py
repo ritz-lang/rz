@@ -48,16 +48,16 @@ SITES = {
 }
 
 # Into a pointer to an array of another length, `@a[0]` doesn't fit either:
-# the general words, on all three (AGAST #3054 leaves them).
+# the general words, on all three.
 OTHER_ARRAY = "fn f() -> *[3]i32\n    var a: [2]i32 = [1, 2]\n    return ^a\n"
 
 # A `:&` array param is the value-into-reference rule's, on all three: its
-# words, not these (test_value_into_ref.py, #2337).
+# words, not these (test_value_into_ref.py).
 LENT = "fn f(a:& [2]i32) -> *i32\n    return ^a\n"
 
 # What the error's alternatives say, written out: they compile and run.
 WRITTEN = {
-    # The form the error names, from a local (AGAST #3054).
+    # The form the error names, from a local.
     "first_element": ("fn f() -> i32\n    var a: [2]i32 = [4, 3]\n    let p: *i32 = @a[0]\n    *p\n",
                       "    f()\n", 4),
     "element_address": ("fn f(a: @[2]i32) -> *i32\n    return @a[1]\n",

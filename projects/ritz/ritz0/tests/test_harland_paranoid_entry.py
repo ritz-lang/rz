@@ -178,7 +178,7 @@ def test_nmi_gs_is_a_gated_boot_test():
     assert "nmi-gs" in names
 
 
-# --- #4610's ring-0 fixup, driven on any CPU -----------------------------------
+# --- the ring-0 fixup, driven on any CPU -----------------------------------
 
 def test_ring0_iret_probe_faults_on_syscall_exit_iret():
     asm = _code(ENTRY_S)
@@ -214,7 +214,7 @@ def test_tier1_has_a_kvm_mode_that_skips_without_kvm():
     # tools/test_tier1_boot_kvm_skip.py drives each skip (absent, unopenable,
     # accelerator fails) and the FAIL of a broken boot under working KVM.
     gate = sh.index('[ "$MODE" = kvm ]; then\n    detect_accel\n    [ "$ACCEL" = kvm ] || skip_kvm')
-    # AGAST #5062: the one build is os_out_build (os_out.sh), sourced after
+    # The one build is os_out_build (os_out.sh), sourced after
     # this gate; the boot itself never builds.
     build = re.search(r"^os_out_build$", sh, re.M)
     assert build and gate < build.start()

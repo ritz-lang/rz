@@ -147,7 +147,7 @@ def scan_sentinel_tree(src: Path = DEFAULT_SRC) -> list[str]:
 # A fn that answers a yes/no question but spells the answer as an integer
 # (S-BOOL-2): its every result is the literal 0 or 1, and both occur.  A
 # constant `0` or `1` is a status or a count, not a decision, so it is not
-# this rule's; the `-> ()` / `Result` rules (#4991) cover it.
+# this rule's; the `-> ()` / `Result` rules cover it.
 _BOOL_RESULTS = frozenset({"0", "1"})
 
 

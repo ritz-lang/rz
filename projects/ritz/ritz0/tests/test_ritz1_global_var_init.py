@@ -137,7 +137,7 @@ pub fn main() -> i32
     g = g - 7
     return g
 """,
-    # --- AGAST #1539: ritz0 refused these, so they were ritz1-only ---
+    # --- ritz0 refused these, so they were ritz1-only ---
     "bool_true": """\
 var g: bool = true
 
@@ -195,8 +195,8 @@ pub fn main() -> i32
         return 3
     return 1
 """,
-    # --- AGAST #1540: a module integer const folds to its value ---
-    # ritz0 folds them too since AGAST #3702, so it is their oracle.
+    # --- a module integer const folds to its value ---
+    # ritz0 folds them too, so it is their oracle.
     "const_ident": """\
 const K: i32 = 3
 var g: i32 = K
@@ -204,7 +204,7 @@ var g: i32 = K
 pub fn main() -> i32
     return g
 """,
-    # Needs #1502's folded value: the const's raw int_val would be 0.
+    # Needs the folded value: the const's raw int_val would be 0.
     "const_negative": """\
 const NEG: i64 = -7
 var g: i64 = NEG
@@ -236,7 +236,7 @@ pub fn main() -> i32
 """,
 }
 
-# The forms #1539 made oracle-checked, also run on ritz1.
+# The oracle-checked forms, also run on ritz1.
 FORMS_1539 = (
     "bool_true",
     "u8_char",
@@ -282,8 +282,7 @@ pub fn main() -> i32
     return 1
 """,
     # `~` of an int literal, and unary operators nested over one, fold as
-    # ritz1's global_init_fold folds them; ritz0 raised a bare ValueError
-    # (AGAST #3027).
+    # ritz1's global_init_fold folds them; ritz0 raised a bare ValueError.
     "bit_not": """\
 var g: i32 = ~0
 
@@ -298,7 +297,7 @@ var g: i32 = -~2
 pub fn main() -> i32
     return g
 """,
-    # Worked before #1501 only because false == 0; pinned so it keeps working.
+    # Pinned so it keeps working: it works only because false == 0.
     "bool_false": """\
 var g: bool = false
 
@@ -309,7 +308,7 @@ pub fn main() -> i32
 """,
 }
 
-# A `c"..."` initializer: ritz1 since #2357, ritz0 since #3051. Both point it
+# A `c"..."` initializer: ritz1 and ritz0 both point it
 # at the literal's `@.str`; the program checks its own value and returns 3.
 BROKEN_FORMS["cstring"] = """\
 var g: *u8 = c"A"
@@ -318,7 +317,7 @@ pub fn main() -> i32
     return (*g as i32) - 62
 """
 
-# LARB R60 (#3480): ritz1 lowers a non-zero f32 too, its bits computed as the
+# LARB R60: ritz1 lowers a non-zero f32 too, its bits computed as the
 # rule has it for f64; ritz0 always did.
 BROKEN_FORMS["f32_nonzero"] = """\
 var g: f32 = 1.5
@@ -329,7 +328,7 @@ pub fn main() -> i32
 
 ALL_RUNNABLE = {**BROKEN_FORMS, **WORKING_FORMS}
 
-# The #1540 forms, also run on ritz1.
+# The const forms, also run on ritz1.
 FORMS_1540 = ("const_ident", "const_negative", "const_later_derived", "const_bool")
 
 # --- emitted initializer, in ritz1's existing storage type -----------------
@@ -338,12 +337,12 @@ IR_FORMS = {
     "i32": ("var g: i32 = 5\n", "i32 5"),
     "i64_wide": ("var g: i64 = 7777777777\n", "i64 7777777777"),
     "i32_negative": ("var g: i32 = -1\n", "i32 -1"),
-    # A bool is the one i1 byte every access is (AGAST #3001).
+    # A bool is the one i1 byte every access is.
     "bool_true": ("var g: bool = true\n", "i1 1"),
     "bool_false": ("var g: bool = false\n", "i1 0"),
     "u8": ("var g: u8 = 200\n", "i64 200"),
     "bit_not": ("var g: i32 = ~0\n", "i32 -1"),
-    # LARB R60 (#3480): an f64 global is typed `double` now, not an i64 slot
+    # LARB R60: an f64 global is typed `double` now, not an i64 slot
     # holding a bitcast; an f32 is `float`.  LLVM prints a float constant as
     # the double-width hex of its value.
     "f64": ("var g: f64 = 1.5\n", "double 0x3FF8000000000000"),
@@ -354,13 +353,13 @@ IR_FORMS = {
     "ptr_null": ("var g: *u8 = null\n", "ptr null"),
     "ptr_int_cast": ("var g: *u8 = 4096 as *u8\n", "ptr inttoptr (i64 4096 to ptr)"),
     "no_initializer": ("var g: i32\n", "i32 zeroinitializer"),
-    # AGAST #1540: an integer const is written as its value, in g's storage.
+    # An integer const is written as its value, in g's storage.
     "const_ident": ("const K: i32 = 5\nvar g: i32 = K\n", "i32 5"),
     "const_negative": ("const K: i32 = -7\nvar g: i32 = K\n", "i32 -7"),
     "f64_from_int_const": ("const K: i32 = 2\nvar g: f64 = K\n", "double 0x4000000000000000"),
-    # Indexing a global array is AGAST #1504; only the declaration is pinned.
+    # Only the declaration of a global array is pinned here.
     "array_no_initializer": ("var g: [4]i32\n", "[4 x i32] zeroinitializer"),
-    # LARB R60 (#3480): regex-free constant initialisers go through the shared
+    # LARB R60: regex-free constant initialisers go through the shared
     # evaluator, so the declaration is the value ritz0 writes.
     "binary": ("var g: i32 = 2 + 3\n", "i32 5"),
     "array_literal": ("var g: [2]i32 = [1, 2]\n", "[2 x i32] [i32 1, i32 2]"),
@@ -393,7 +392,7 @@ pub fn main() -> i32
 """,
         2,
     ),
-    # LARB R60 (#3480) moved `binary` (`2 + 3`), `array_literal`, `f32_nonzero`
+    # LARB R60 moved `binary` (`2 + 3`), `array_literal`, `f32_nonzero`
     # and `float_const` (a float const) out of this table: they are constant
     # initialisers now, and run in test_const_init_r60.py under all compilers.
     # A const that does not fold has its own error; the global naming it
@@ -411,7 +410,7 @@ pub fn main() -> i32
 """,
         5,
     ),
-    # A string fits only a pointer global (#2357).
+    # A string fits only a pointer global.
     "string_not_pointer": (
         """\
 var g: i64 = c"A"
@@ -460,7 +459,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
 
 
 def _global_initializer(ll: Path, name: str) -> str:
-    # A private global's symbol carries its file's hash (AGAST #5027), and
+    # A private global's symbol carries its file's hash, and
     # its linkage is external, pub or not.
     m = re.search(rf'^@"?{re.escape(name)}(?:__[0-9a-f]{{8}})?"? = (?:internal )?global (.*)$',
                   ll.read_text(), re.MULTILINE)

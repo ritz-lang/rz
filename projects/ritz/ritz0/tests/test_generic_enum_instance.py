@@ -41,7 +41,7 @@ RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 SLOT = "enum Slot<T>\n    Full(T)\n    Empty\n"
-# `g` reads an Option<i32>'s payload, 3 for None (AGAST #2987).
+# `g` reads an Option<i32>'s payload, 3 for None.
 G = "fn g(x: Option<i32>) -> i32\n    match x\n        Some(v) => v\n        None => 3\n"
 # `f` reads a Slot<i32>'s payload, 2 for Empty.
 F = "fn f(o: Slot<i32>) -> i32\n    match o\n        Full(v) => v\n        Empty => 2\n"
@@ -108,7 +108,7 @@ RUNS = {
                                "        Nope => 3\nfn main() -> i32\n"
                                "    let a: Slot<i32> = Full(5)\n    let q: Q = Full(4)\n"
                                "    f(a) * 10 + g(q)\n", 54),
-    # AGAST #2926: a bare constructor as a variant's payload builds the
+    # A bare constructor as a variant's payload builds the
     # payload's declared type, as an argument builds its parameter's: an
     # instance's `Full(Some(6))`, and a concrete enum's `Has(Some(6))` /
     # `Has(None)`.  ritz1 gave the payload no slot and refused the inner one.
@@ -123,7 +123,7 @@ RUNS = {
                                      "                None => 3\n        Lacks => 4\n"
                                      "fn main() -> i32\n    let a: H = Has(Some(6))\n"
                                      "    let b: H = Has(None)\n    f(a) * 10 + f(b)\n", 63),
-    # AGAST #2927: an untyped `let` / `var` bound to a bare constructor is the
+    # An untyped `let` / `var` bound to a bare constructor is the
     # instance its payload binds, as a generic call's T is (LANGUAGE_SPEC
     # section 4.4).  ritz0 crashed (`Unknown function: Full`, no location) and
     # ritz1 called an undefined `@Full`.  A literal is an i64...
@@ -139,7 +139,7 @@ RUNS = {
     "untyped_var": (SLOT + "fn main() -> i32\n    var s = Full(5)\n    s = Empty\n"
                     "    match s\n        Full(v) => v as i32\n        Empty => 7\n", 7),
     # The fn's return type, when it is an instance of the variant's enum, as
-    # #2430 has it for `let o = Some(5)` in a `-> Option<i32>` fn.
+    # Has it for `let o = Some(5)` in a `-> Option<i32>` fn.
     "untyped_let_in_a_fn_returning_it": (SLOT + F + "fn mk() -> Slot<i32>\n    let s = Full(5)\n"
                                          "    s\nfn main() -> i32\n    f(mk())\n", 5),
     # A concrete enum declaring the variant too keeps it, as before.
@@ -151,7 +151,7 @@ RUNS = {
                                     "    match s\n        Full(v) => 1\n        Empty => 2\n"
                                     "fn main() -> i32\n    let a: u8 = 3\n    g<i32>(4) * 10 + g<u8>(a)\n",
                                     11),
-    # AGAST #2987: a builtin's payload declared as an enum is that aggregate,
+    # A builtin's payload declared as an enum is that aggregate,
     # stored and bound so whatever the payload's expression form: a ctor or a
     # local of `Option<i32>`, or a call or deref yielding a user enum.  ritz1 stored it as an i64
     # (invalid IR) and bound it as one.
@@ -174,7 +174,7 @@ RUNS = {
                                               "        None => 4\nfn main() -> i32\n    let h: H = Lacks\n"
                                               "    let p: *H = @h\n    let a: Option<H> = Some(pick())\n"
                                               "    let b: Option<H> = Some(*p)\n    f(a) * 10 + f(b)\n", 63),
-    # AGAST #3021: a builtin's payload a generic enum's instance, built by a
+    # A builtin's payload a generic enum's instance, built by a
     # bare constructor in it: `Some(Full(6))`, `Some(Empty)`.  ritz1 could not
     # split `Option$Slot$i32` (a generic enum's arity was 0), so the inner
     # constructor had no slot: `Full` linked against an undeclared `@Full`,
@@ -198,7 +198,7 @@ RUNS = {
                             "    let b: Result<Two<u8, i64>, Slot<i32>> = Err(Full(6))\n"
                             "    let c: Result<Two<u8, i64>, Slot<i32>> = Err(Empty)\n"
                             "    f(a) + f(b) + f(c)\n", 15 + 26 + 30),
-    # AGAST #2435: a nested literal whose inner enum nothing else names.  ritz1
+    # A nested literal whose inner enum nothing else names.  ritz1
     # declared the outer `%Option$Option$i32` only, and its build allocas the
     # inner `%Option$i32`: unsized, clang refused it.  T's side, then E's.
     "literal_nested_option": ("fn f(o: Option<Option<i32>>) -> i32\n    match o\n"
@@ -207,9 +207,9 @@ RUNS = {
                               "        None => 4\nfn main() -> i32\n"
                               "    let a: Option<Option<i32>> = Some(Some(6))\n"
                               "    let b: Option<Option<i32>> = Some(None)\n    f(a) * 10 + f(b)\n", 63),
-    # AGAST #2437: a bare constructor as a match scrutinee has no slot, so the
+    # A bare constructor as a match scrutinee has no slot, so the
     # payload binds T as for an untyped let (LANGUAGE_SPEC section 11.3), and
-    # the fn's return type has no say: the scrutinee isn't its value (#2419).
+    # the fn's return type has no say: the scrutinee isn't its value.
     # ritz0 crashed (`Unknown function: Full`), ritz1 linked against `@Full`.
     "scrutinee": (SLOT + "fn main() -> i32\n    match Full(5)\n"
                   "        Full(v) => v as i32\n        Empty => 2\n", 5),
@@ -224,7 +224,7 @@ RUNS = {
                                   "        Full(v) => 1\n        Empty => 9\n"
                                   "fn main() -> i32\n    let a: u8 = 3\n    g<i64>(4) * 10 + g<u8>(a)\n",
                                   11),
-    # AGAST #3020: the same literal beside a `g` that names `Option<i32>`
+    # The same literal beside a `g` that names `Option<i32>`
     # first.  ritz0 built the inner `Some(6)` as whichever Option instance
     # registered last (`cannot store i64 to %"Option$i32"*`); its slot's type
     # argument says which.  Then Result around Option, Option around Result,
@@ -248,7 +248,7 @@ RUNS = {
                               "    let e: Option<Option<Option<i32>>> = Some(Some(Some(6)))\n"
                               "    let z: Option<Option<Option<i32>>> = Some(Some(None))\n"
                               "    t(e) * 10 + t(z)\n", 63),
-    # AGAST #3117: a match whose arms are bare constructors is a value of its
+    # A match whose arms are bare constructors is a value of its
     # slot's instance, as each arm is: the fn's return type, a typed let's.
     # ritz1 phied the arms' `%Slot$i32` values as i64, and clang refused.
     # Any one arm types the phi: the let's are all calls, the last row's all
@@ -281,7 +281,7 @@ def _emit(compiler, path, ll, work):
     if compiler == "ritz0":
         return run_ritz0([str(path), "-o", str(ll)], cwd=work, env=env, timeout=300)
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     return subprocess.run([str(binary), str(path), "-o", str(ll)], cwd=work, env=env,
                           capture_output=True, text=True, timeout=300)
@@ -313,7 +313,7 @@ def _batch_build(compiler, path, work):
 
 def _run(compiler, work, src, modules=None):
     if modules is None:
-        got = batching.run(compiler, src, _batch_build, compile=_batch_compile)  # #2806, #2867
+        got = batching.run(compiler, src, _batch_build, compile=_batch_compile)
         if got is not None:
             return got
     batching.per_row()
@@ -345,10 +345,10 @@ def test_an_instance_runs_as_ritz0_runs_it(tmp_path, need_ritz1, compiler, name)
     assert _run(compiler, tmp_path, src) == code, f"{compiler}, {name}"
 
 
-# AGAST #2437: `match Full(x)`, x a u8, builds a `Slot<u8>` even beside a
+# `match Full(x)`, x a u8, builds a `Slot<u8>` even beside a
 # `Slot<i64>` the module names after it; ritz0's emitter took the last instance
 # declaring `Full`.  Only the binding's size tells them apart; ritz1 sized every
-# payload binding as an i64 until #3116.
+# payload binding as an i64.
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_ritz0_builds_the_scrutinees_own_instance(tmp_path, need_ritz1, compiler):
     need_ritz1(compiler)
@@ -368,14 +368,14 @@ def test_an_imported_generic_enum_is_instantiated_here(tmp_path, need_ritz1, com
     assert _run(compiler, tmp_path, src, {"gm.ritz": module}) == 8, compiler
 
 
-# AGAST #2927: an untyped let whose constructor leaves a type parameter
+# An untyped let whose constructor leaves a type parameter
 # unbound is the section 4.4 error at the constructor, on all three compilers.
 # name -> (main's body, line:col of the constructor, type param, variant)
 UNINFERABLE = {
     "unit_variant": ("    let s = Empty\n    0\n", "8:13", "T", "Empty"),
     "unit_variant_var": ("    var s = Empty\n    0\n", "8:13", "T", "Empty"),
     "a_param_the_payload_leaves": ("    let t = L(4)\n    0\n", "8:13", "B", "L"),
-    # AGAST #2437: a match scrutinee, as `let` above.
+    # A match scrutinee, as `let` above.
     "unit_variant_scrutinee": ("    match Empty\n        Full(v) => 1\n        Empty => 2\n",
                                "8:11", "T", "Empty"),
     "a_param_the_scrutinee_leaves": ("    match L(4)\n        L(a) => 1\n        R(b) => 2\n",
@@ -396,7 +396,7 @@ def test_an_uninferable_constructor_is_refused_at_it(tmp_path, need_ritz1, compi
     src = SLOT + TWO + "fn main() -> i32\n" + body
     at = tuple(map(int, where.split(":")))
     got = batching.refused(compiler, src, _batch_compile, at=at)
-    if got is not None:  # AGAST #2806: this row's diagnostics from its chunk's batch
+    if got is not None:  # This row's diagnostics from its chunk's batch
         out, where = got
     else:
         batching.per_row()
@@ -410,12 +410,12 @@ def test_an_uninferable_constructor_is_refused_at_it(tmp_path, need_ritz1, compi
         f"{compiler}: {name}, wanted {where}:\n{src}\n{out[-2000:]}"
 
 
-# AGAST #3021: a generic enum's bare constructor whose slot names no instance
+# A generic enum's bare constructor whose slot names no instance
 # of it is refused at the constructor.  ritz1 lowered it to a call to an
 # undeclared `@Full`, and the link failed with no location.  ritz0 crashed
 # (`Unknown function: Full`, `Unknown identifier: Empty`, `Unknown function:
 # Some` for an untyped `let`), or, with a `Slot<i32>` elsewhere in the
-# program, built that instance whatever the slot: AGAST #3128.
+# program, built that instance whatever the slot.
 # name -> (fns before main, main's body, line:col of the constructor)
 H = "fn h(x: i64) -> i64\n    x\n"
 NO_INSTANCE = {
@@ -448,7 +448,7 @@ def test_a_constructor_no_slot_names_is_refused_at_it(tmp_path, need_ritz1, comp
     out = comp.stdout + comp.stderr
     assert comp.returncode != 0, f"{compiler} accepted {name}:\n{src}\n{out}"
     found = re.findall(r"main\.ritz:(\d+:\d+): (?:error: )?(.*)", out)
-    # A bare `Empty` alone has no effect (LARB R64, AGAST #3491 / #3492):
+    # A bare `Empty` alone has no effect (LARB R64):
     # both compilers say so first.
     wanted = (no_effect_message("Empty", is_string=False)
               if name == "unit_variant_statement"

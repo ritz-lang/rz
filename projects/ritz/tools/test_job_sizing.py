@@ -175,9 +175,9 @@ def test_memory_limit_with_only_high_set(tmp_path, monkeypatch):
 
 def test_high_tightens_the_ratchets_pool_count(tmp_path, monkeypatch):
     # Each row is a skronk room layout on 48 CPUs.  3G high under 5G max:
-    # sizing off max ran 4.8 GiB into a 3 GiB throttle (AGAST #5529).  8G high
+    # sizing off max ran 4.8 GiB into a 3 GiB throttle.  8G high
     # under 10G max: 2 pools x 20 workers at 250-455 MB each reached 10.28G
-    # and OOM-killed workers (AGAST #5729).
+    # and OOM-killed workers.
     high = tmp_path / "memory.high"
     maximum = tmp_path / "memory.max"
     monkeypatch.setenv("RZ_TEST_JOBS_MEMORY_HIGH", str(high))

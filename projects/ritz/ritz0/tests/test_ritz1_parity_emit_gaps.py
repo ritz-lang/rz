@@ -77,7 +77,7 @@ pub fn main() -> i32
         return id(P { a: Q { x: 1 }, b: 12 }.b) as i32
     1
 """, 12),
-    # A call result already worked (#1647); its generic instance too.
+    # A call result already worked; its generic instance too.
     "call_result": (LIT_STRUCTS + """\
 pub fn main() -> i32
     mk().a.x + (mkc().v as i32)
@@ -197,7 +197,7 @@ pub fn main() -> i32
 """, 5),
 }
 
-# ---- a program's own `struct Span<T>` of another layout (was #4667) ---------
+# ---- a program's own `struct Span<T>` of another layout ---------
 #
 # `Span` is not reserved: LANGUAGE_SPEC reserves no type name, and ritz0 takes
 # the program's Span as its own (test_span_builtin_checkers.py's
@@ -257,7 +257,7 @@ pub fn main() -> i32
 """, 39),
 }
 
-# ---- a last line with no trailing newline (was #4932) ---------------------
+# ---- a last line with no trailing newline ---------------------
 #
 # ritz1's lexer closed the open blocks at EOF straight after the last token,
 # with no NEWLINE first, so it refused this as "unexpected dedent".  The
@@ -276,7 +276,7 @@ def test_rvalue_member_and_row_store_run(tmp_path, compiler):
     assert_runs(compiler, tmp_path, RUNS)
 
 
-# ---- `@x.f` of a Vec field into a Span slot (was #4671) --------------------
+# ---- `@x.f` of a Vec field into a Span slot --------------------
 
 VEC_FIELD = """\
 import ritzlib.gvec

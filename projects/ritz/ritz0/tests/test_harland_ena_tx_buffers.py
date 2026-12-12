@@ -53,7 +53,7 @@ pub struct StrView
     len: i64
 """
 
-# The kernel logs through klog (AGAST #1885); these have its signatures and
+# The kernel logs through klog; these have its signatures and
 # do nothing.
 KLOG_STUB = """\
 import serial { StrView }
@@ -84,7 +84,7 @@ pub fn klog_hex_prefix(n: u64) -> i32
 # memory_barrier(), so the emulated ENA gets to answer a doorbell.
 #
 # The CPU's IF flag, sti_hlt, the LAPIC watchdog and the wait queue that
-# drivers/irq_wait.ritz calls (extern) are stand-ins too (AGAST #4581): a hlt
+# drivers/irq_wait.ritz calls (extern) are stand-ins too: a hlt
 # is where the emulated ENA delivers what it holds back for an interrupt, and
 # the watchdog expires on its third check.
 IO_STUB = """\
@@ -213,7 +213,7 @@ pub fn pci_enable_memory(dev: *PciDevice)
 """
 
 # Page-aligned pages out of .bss, handed out consecutively: the queue pages
-# and the 512 KiB TX arena (pmm_alloc_contig, AGAST #5009), with room to spare.
+# and the 512 KiB TX arena (pmm_alloc_contig), with room to spare.
 PMM_STUB = """\
 pub const PAGE_SIZE: u64 = 4096
 
@@ -239,7 +239,7 @@ pub fn pmm_free_page(addr: u64) -> i32
 
 # Identity mapping, as on the kernel's low-memory direct map: a page's host
 # address is the address handed to the device. The driver reaches MMIO and
-# queue pages through the kernel half (AGAST #1878); here both windows are
+# queue pages through the kernel half; here both windows are
 # the identity, so the emulated device sees the addresses it expects.
 VMM_STUB = """\
 pub const PTE_WRITABLE: u64 = 2
@@ -262,7 +262,7 @@ pub fn phys_to_virt(paddr: u64) -> u64
 # driver just copied into the AQ. Responses are the subset ena_init asks for:
 # device attributes, max queues, AENQ config, and the CQ/SQ create replies.
 # It also models DEV_STS across a reset, and posts RX completions on request.
-# AENQ events (AGAST #4649) are posted the way Nitro posts them: only while the
+# AENQ events are posted the way Nitro posts them: only while the
 # driver's AENQ head doorbell leaves room, so a driver that never writes it
 # (or never consumes) loses every event after the queue fills.
 FAKEENA_STUB = """\
@@ -599,7 +599,7 @@ pub fn post_rx_complete(req_id: u16, length: u16) -> i32
     return 0
 """
 
-# drivers/msix.ritz (AGAST #4581): the table lives in the emulated ENA.
+# drivers/msix.ritz: the table lives in the emulated ENA.
 MSIX_STUB = """\
 import drivers.pci { PciDevice }
 import fakeena { fake_msix_is_present, fake_msix_enable, fake_msix_set_entry, fake_msix_count }
@@ -808,7 +808,7 @@ def test_ena_descriptors_name_buffers_the_driver_owns(tmp_path):
     assert rc == 0, f"check {rc}: {CHECKS.get(rc, 'crashed or unknown exit code')}"
 
 
-# --- AENQ (AGAST #4649) ------------------------------------------------------
+# --- AENQ ------------------------------------------------------
 #
 # ena_aenq_init set up the AENQ and ena_set_aenq_config enabled its groups, but
 # nothing read an entry or wrote ENA_REGS_AENQ_HEAD_DB: the device could post

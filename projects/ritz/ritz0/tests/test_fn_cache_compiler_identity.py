@@ -50,21 +50,20 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from emitter.fn_cache import sig_path_for  # noqa: E402
 
-# Every test runs a compiler process (AGAST #1805).
+# Every test runs a compiler process.
 pytestmark = pytest.mark.integration
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1 = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 
 # This suite is about the behaviour of a compiled artifact, so build it rather
-# than skip.  It used to carry a module-level `skipif(not RITZ1.exists())`,
-# evaluated at COLLECTION time — before any fixture can run — which meant CI's
-# bootstrap job (unit tests at step 6, ritz1 built at step 7) skipped all 10
-# tests on every run since #1279 landed.  A suite about cache staleness,
-# silently disabled by a staleness-shaped condition, in the one environment
-# that is supposed to be authoritative (AGAST #1327).
+# than skip.  A module-level `skipif(not RITZ1.exists())` is evaluated at
+# COLLECTION time — before any fixture can run — so CI's bootstrap job (unit
+# tests at step 6, ritz1 built at step 7) would skip all 10 tests on every
+# run.  A suite about cache staleness, silently disabled by a staleness-shaped
+# condition, in the one environment that is supposed to be authoritative.
 #
-# Mirroring #1322's fix for test_ritz1_parse_errors.py: always invoke make.
+# Always invoke make (as test_ritz1_parse_errors.py does).
 # An up-to-date `make -C ritz1 ritz1_bootstrap` is a ~9ms no-op, so the warm case costs
 # nothing, and we additionally stop trusting a binary that is merely *present*
 # but stale.
@@ -183,7 +182,7 @@ class TestFastPathHonoursCompilerIdentity:
         src, out, sig = project
 
         # Leave the .ll in place and newer than the source, so the mtime test
-        # that used to be the entire gate passes. Only the compiler identity
+        # alone would pass. Only the compiler identity
         # differs.
         os.utime(out, (out.stat().st_atime, src.stat().st_mtime + 10))
 

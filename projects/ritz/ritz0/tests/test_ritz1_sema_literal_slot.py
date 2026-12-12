@@ -112,7 +112,7 @@ def test_literal_slot_errors_stop_the_compile_before_emission(request, tmp_path,
     assert found == WANTED, f"{compiler}:\n{out}"
 
 
-# AGAST #3029's array payloads: the `[N]T` a variant declares is the slot, as
+# The array payloads: the `[N]T` a variant declares is the slot, as
 # the emitter's emit_array_payload_into had it, whether the variant is named
 # (`E.V`, `V`) or carried by the Option / Result its slot names.
 PAYLOAD = """\
@@ -146,7 +146,7 @@ PAYLOAD_WANTED = [
     ("15:22", "`301` does not fit in `u8`"),
     ("16:37", "`302` does not fit in `u8`"),
     ("17:18", "`903` does not fit in `u8`"),
-    # AGAST #4694: `E.W([2]*u8)`'s array payload is a `*u8` slot per element,
+    # `E.W([2]*u8)`'s array payload is a `*u8` slot per element,
     # same as any other, so `"a"` / `"b"` are refused there too.
     ("18:21", _PTR_LITERAL),
     ("18:26", _PTR_LITERAL),
@@ -163,7 +163,7 @@ def test_array_payload_elements_land_in_the_variants_array(request, tmp_path, co
     assert found == PAYLOAD_WANTED, f"{compiler}:\n{out}"
 
 
-# float_slot (AGAST #2945, #3313): Sema finds an integer's source type at an
+# float_slot: Sema finds an integer's source type at an
 # f32 / f64 slot, refuses an inexact one, and notes an exact unsigned one for
 # the emitter's `uitofp` (a u32 sits zero-extended in its i64 register, so
 # `sitofp` reads the same number: only the IR tells them apart).  A block arm

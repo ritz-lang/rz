@@ -187,7 +187,7 @@ def test_persisted_imports_rescanned_when_target_vanishes(tmp_path):
     assert str((src / "lib.b.ritz").resolve()) in deps
 
 
-# AGAST #3454: every compiled artifact goes through cas.ArtifactStore, keyed
+# every compiled artifact goes through cas.ArtifactStore, keyed
 # on this closure. BuildCache's own per-module .ll/.bc/.o store lost its last
 # caller and was deleted. Pin the public API so a second artifact cache cannot
 # grow back unnoticed: a new method here needs a production caller first.

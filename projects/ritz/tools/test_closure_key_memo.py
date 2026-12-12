@@ -46,11 +46,11 @@ def private_store(tmp_path, monkeypatch):
     monkeypatch.setattr(cas, "STATS", cas.Stats())
     # A key folds in cas.target_id(), whose first call in a process runs
     # `clang --version`: pin it, or whichever pure test computes a key first
-    # starts a process (AGAST #4092, spawn_guard).
+    # starts a process (spawn_guard).
     monkeypatch.setattr(cas, "_TARGET", "test-os/test-machine/test-clang")
     # clang as the producer: an `object_flags` test's -O0 must not route to
     # rllvm and rebuild the shared tool (a driver edit makes it "stale"), which
-    # would pollute this private store with key memos (AGAST #5066).
+    # would pollute this private store with key memos.
     monkeypatch.setenv("RITZ_OBJ_PRODUCER", "clang")
     return root
 
@@ -163,7 +163,7 @@ def test_a_deleted_closure_file_is_a_memo_miss(tmp_path, monkeypatch, buildpy):
     a = pkg / "src" / "a.ritz"
     _key(buildpy, tmp_path, pkg, a)
     (pkg / "src" / "c.ritz").unlink()
-    # b's import of c no longer resolves: whatever the key is now, it is the
+    # b's import of c does not resolve: whatever the key is now, it is the
     # one computed without the memo.
     assert _key(buildpy, tmp_path, pkg, a) == _unmemoised(buildpy, tmp_path, pkg, a,
                                                           monkeypatch)
@@ -183,7 +183,7 @@ def test_the_memo_is_keyed_on_everything_but_the_closure(tmp_path, monkeypatch, 
     elif change == "object_flags":
         kw["object_flags"] = ["-c", "-O0"]
     elif change == "codegen_fp":
-        # AGAST #5066: the key's compiler component is the codegen hash.
+        # the key's compiler component is the codegen hash.
         monkeypatch.setattr(cache_mod.BuildCache, "_get_current_codegen_hash",
                             lambda self: "another-codegen")
     elif change == "driver_fp":

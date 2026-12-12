@@ -92,7 +92,7 @@ def _define_lines(ir: str) -> dict:
     for line in ir.splitlines():
         m = re.match(r'define [^@]*@"?([A-Za-z0-9_$.]+)"?\(', line)
         if m:
-            # A private fn's symbol carries its file (AGAST #1858).
+            # A private fn's symbol carries its file.
             out[test_ir.strip(m.group(1))] = line
     return out
 
@@ -167,7 +167,7 @@ def _compile_obj(tmp_path: Path, ir: str, name: str) -> Path:
     # be the IR attribute that does the work (clang ignores the flag for .ll).
     # The IR is hosted (a freestanding --target makes ritz0 add noredzone
     # itself, and the control needs a red zone), so clang compiles for the
-    # triple it declares (AGAST #4978).
+    # triple it declares.
     subprocess.run(["clang", "-c", "--target=x86_64-unknown-linux-gnu", "-ffreestanding",
                     "-fno-builtin", "-mcmodel=kernel",
                     str(ll), "-o", str(obj)], check=True, timeout=120)
@@ -212,7 +212,7 @@ def _llvmlite_attrs_keep_no_builtins(tmp_path, program):
         assert "no-builtins" not in defs["bare"], (flags, defs["bare"])
 
 
-# ritz0's IR checks as one table (AGAST #4978, for the suite cap): each row is
+# ritz0's IR checks as one table (for the suite cap): each row is
 # the test it was, `test_ritz0_<row>`, named when it fails.
 @pytest.mark.integration
 def test_ritz0_ir(tmp_path, program):
@@ -258,7 +258,7 @@ def _warm_compile_keys_on_the_flag(compile, tmp_path, program):
     _assert_none_noredzone(compile(tmp_path, program))
 
 
-# One row per compiler (AGAST #5005's collapse, for the suite cap): each check
+# One row per compiler (for the suite cap): each check
 # is the test it was, `test_<compiler>_<check>`, named when it fails.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])

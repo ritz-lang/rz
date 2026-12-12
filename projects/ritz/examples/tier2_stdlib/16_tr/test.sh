@@ -26,7 +26,7 @@ got=$(printf '' | ./tr 'a' 'b')
 got=$(printf 'hello\n' | ./tr 'a-z' 'a-z')
 [[ "$got" == 'hello' ]] || fail "identity translation: got '$got'"
 
-# --- argument parsing (ritzlib.argspec, AGAST #1490) ---
+# --- argument parsing (ritzlib.argspec) ---
 # usage_error WANT CMD...: CMD must exit 1 with exactly WANT on stderr.
 usage_error() {
   local want=$1 rc=0 err; shift

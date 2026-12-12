@@ -54,7 +54,7 @@ def _compile(compiler, tmp_path, files, main="t"):
     if compiler == "ritz0":
         return run_ritz0([str(path), "-o", str(ll)], cwd=tmp_path, env=env, timeout=300), ll
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     proc = subprocess.run([str(binary), str(path), "-o", str(ll)], cwd=tmp_path, env=env,
                           capture_output=True, text=True, timeout=300)
@@ -94,7 +94,7 @@ impl Box
         x
 """
 
-# The #1902 repro: an explicit type argument at the call.
+# The repro: an explicit type argument at the call.
 EXPLICIT_CALL = BOX + """
 fn main() -> i32
     let b: Box = Box { v: 1 }
@@ -133,7 +133,7 @@ fn main() -> i32
     w.get()
 """
 
-# A `pub fn` method, the shape #1899's strip_to_interface had to special-case.
+# A `pub fn` method, the shape strip_to_interface had to special-case.
 PUB_METHOD = BOX.replace("    fn conv<T>", "    pub fn conv<T>") + """
 fn main() -> i32
     0

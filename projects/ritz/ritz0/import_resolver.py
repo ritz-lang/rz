@@ -32,7 +32,7 @@ from binder_names import private_name, rename_fn_uses
 from metadata import MetadataCache, extract_metadata, ModuleMetadata
 from emitter.fn_cache import read_current_sig, source_file_hash, check_source_hash
 
-# projects/ritz/resolve.py owns reading a package's `sources` (AGAST #3894).
+# projects/ritz/resolve.py owns reading a package's `sources`.
 # Appended, not prepended, as test_runner._build_module does: projects/ritz
 # modules must not shadow PyPI packages of the same name.
 _RITZ_DIR = str(Path(__file__).resolve().parent.parent)
@@ -63,7 +63,7 @@ def file_digest(path: str) -> str:
     unique within one compile; ritz1 spells its own (type_twins.ritz)."""
     import hashlib
     # module_interface's, not emitter_llvmlite's: list_deps.py runs this
-    # where llvmlite is absent (the builder image, #4959).
+    # where llvmlite is absent (the builder image).
     return hashlib.sha256(module_interface.symbol_file_key(path).encode()).hexdigest()[:8]
 
 
@@ -423,7 +423,7 @@ class ImportResolver:
         source_roots: Optional[List[str]] = None,
         use_interfaces: bool = False,
     ):
-        # G9 (AGAST #1810): load imported modules as their interfaces
+        # G9: load imported modules as their interfaces
         # (module_interface.py) -- non-generic fn bodies stripped, cached in
         # the artifact store -- instead of lexing and parsing their sources.
         self.use_interfaces = use_interfaces
@@ -433,7 +433,7 @@ class ImportResolver:
         self.processing_stack: List[str] = []
         # Collected items from all imports
         # Lists, as for functions: a name may have one variant per
-        # [[target_os]] (AGAST #4054). Which one exists is decided after
+        # [[target_os]]. Which one exists is decided after
         # target_os filtering (resolve_struct_variants).
         self.structs: Dict[str, List[rast.StructDef]] = {}
         self.enums: Dict[str, rast.EnumDef] = {}
@@ -447,7 +447,7 @@ class ImportResolver:
         self.variables: Dict[str, rast.VarDef] = {}
         self.type_aliases: Dict[str, rast.TypeAlias] = {}
         self.traits: Dict[str, rast.TraitDef] = {}
-        # AGAST #4609 (LANGUAGE_SPEC §15.3): a struct, enum or type alias of
+        # (LANGUAGE_SPEC §15.3) a struct, enum or type alias of
         # a name already registered, differing, from another file.  Types
         # follow the fn rule, so the two conflict only in a file that sees
         # both; _settle_type_twins decides once the closure is known.
@@ -465,7 +465,7 @@ class ImportResolver:
         self.import_paths: List[Path] = []
         # Every RITZ_PATH entry, existing or not, in order: an entry created
         # after a compile is a place an import can newly resolve to, so its
-        # candidates are probed (and recorded as misses) too (AGAST #2030).
+        # candidates are probed (and recorded as misses) too.
         self._ritz_path_roots: List[Path] = []
         ritz_path = os.environ.get('RITZ_PATH', '')
         if ritz_path:
@@ -478,12 +478,12 @@ class ImportResolver:
         # before a hit.  The source-level fast path records these in the sig
         # (`import_misses`) and requires them to still be missing: resolution
         # is first match, so a new file at one changes what an import
-        # resolves to while every import hash still matches (AGAST #2030).
+        # resolves to while every import hash still matches.
         self.missed_candidates: Set[str] = set()
         # Every ritz.toml that shaped resolution of an imported namespace
         # (it registered the namespace, or was read on the way).  The fast
         # path hashes these with the imports: editing `sources` changes what
-        # `<name>.*` resolves to (AGAST #2087).  Ones probed and absent go in
+        # `<name>.*` resolves to.  Ones probed and absent go in
         # missed_candidates.
         self.config_files: set[str] = set()
         self._namespaces_recorded: set[str] = set()
@@ -500,21 +500,21 @@ class ImportResolver:
         # Import aliases: from_file -> {alias -> module_path}
         self.import_aliases: Dict[str, Dict[str, str]] = {}
         # Every module this resolver loaded, by resolved path: what R54's
-        # selective-import check reads (selective_import.py, AGAST #3466).
+        # selective-import check reads (selective_import.py).
         self.loaded_modules: Dict[str, rast.Module] = {}
         # The file `resolve` compiles and its imports (_imports_of), and
-        # _sees' memo of what each module defines (AGAST #1858).
+        # _sees' memo of what each module defines.
         self._main_source: Optional[str] = None
         self._main_imports: List[rast.Import] = []
         self._definitions = None
-        # RFC #109 Phase 2: Dependency mappings for namespace resolution
+        # Dependency mappings for namespace resolution
         self.dependencies: Dict[str, DependencyMapping] = dependencies.copy() if dependencies else {}
         # Auto-detect dependencies from RITZ_PATH entries with ritz.toml
         self._auto_detect_dependencies_from_ritz_path()
         # Source roots: directories to search for imports (e.g., ["src", "kernel/src"])
         # These are searched after relative imports but before project root
         self.source_roots: List[Path] = []
-        # As _ritz_path_roots: every source root, existing or not (#2030).
+        # As _ritz_path_roots: every source root, existing or not.
         self._source_root_candidates: List[Path] = []
         if source_roots:
             for sr in source_roots:
@@ -855,7 +855,7 @@ class ImportResolver:
 
         # `alias::item` is left as a QualifiedIdent: `::` was removed in RERITZ
         # (LANGUAGE_SPEC §15.3), and the emitter refuses every one with its
-        # location. This used to rewrite it to `item` (Issue #99; AGAST #1624).
+        # location; it is never rewritten to `item`.
 
         # Extract and cache metadata for the main module
         # IMPORTANT: Extract from original `module` (has Import nodes) not `result` (merged)
@@ -958,7 +958,7 @@ class ImportResolver:
                 self.metadata_cache.put(meta)
 
             # A private const stays with its own file's generic bodies but
-            # never joins this compile's namespace (AGAST #5478).
+            # never joins this compile's namespace.
             self._mangle_private_consts(imported_module, import_path)
 
             # Process imports in the imported module
@@ -1113,7 +1113,7 @@ class ImportResolver:
         if path_parts:
             self._record_namespace_tomls(path_parts[0])
 
-        # RFC #109 Phase 2: Check if first part is a dependency namespace
+        # Check if first part is a dependency namespace
         # e.g., "squeeze.gzip" → check if "squeeze" is a dependency
         if len(path_parts) >= 1 and path_parts[0] in self.dependencies:
             dep = self.dependencies[path_parts[0]]
@@ -1144,7 +1144,7 @@ class ImportResolver:
                 if candidate.exists():
                     return str(candidate.resolve())
                 # A miss BEFORE the hit: a file appearing here later would
-                # win, so the fast path must see it (AGAST #2030).
+                # win, so the fast path must see it.
                 self.missed_candidates.add(os.path.abspath(str(candidate)))
 
         return None
@@ -1172,7 +1172,7 @@ class ImportResolver:
             # Same auto-detection `resolve()` does for the main file.
             self.project_root = self._find_project_root(Path(source_path).parent)
         # The interface keeps every import, and is the entry the compiler
-        # loads next (G9, AGAST #1810).
+        # loads next (G9).
         if module_interface.enabled():
             module = module_interface.load_interface(source_path)
         else:
@@ -1299,7 +1299,7 @@ class ImportResolver:
             )
             const_def.source_file = source_file
             # A metadata import has no generic bodies to keep, so its
-            # private consts need only the legacy visible view (AGAST #5478).
+            # private consts need only the legacy visible view.
             if const_def.is_pub:
                 self._register_const_definition(const_def)
             else:
@@ -1781,7 +1781,7 @@ class ImportResolver:
         if isinstance(item, rast.StructDef):
             # LANGUAGE_SPEC §17.2: a [[target_os]] / [[target_arch]] struct
             # exists only on its target, so a name may have one variant per
-            # target pair (AGAST #4054, #4117). Two that always coexist --
+            # target pair. Two that always coexist --
             # both ungated, or both gated to the same pair -- must be
             # identical (an identical repeat is dropped). A gated variant
             # beside an ungated one coexists only on its own target;
@@ -1816,11 +1816,10 @@ class ImportResolver:
 
             if item_target != (None, None):
                 # A target-gated fn: one variant per target pair
-                # (LANGUAGE_SPEC §17.2, AGAST #4055, #4117).  Filtering keeps
+                # (LANGUAGE_SPEC §17.2).  Filtering keeps
                 # the one for the target being compiled; two gated to the
-                # same pair are an error whatever that target is -- this
-                # used to keep both, and filtering left the first to win
-                # silently.
+                # same pair are an error whatever that target is -- keeping
+                # both would let filtering silently pick the first.
                 for existing in self.functions[item.name]:
                     if target_key(existing) == item_target:
                         raise ImportError(
@@ -1830,9 +1829,9 @@ class ImportResolver:
                 self.functions[item.name].append(item)
             else:
                 # No target attribute: at most one ungated definition per
-                # name in any one file's namespace (AGAST #2148, #1858;
-                # LANGUAGE_SPEC §15.3).  This used to keep the last one, so
-                # callers in the earlier module silently ran the later body.
+                # name in any one file's namespace (
+                # LANGUAGE_SPEC §15.3).  Keeping the last one would let
+                # callers in the earlier module silently run the later body.
                 # A private fn is in its own file's namespace only, so two
                 # files' private fns of one name coexist (_fns_coexist), and
                 # _keep_one_fn picks the one this compile declares.  Bodies
@@ -1864,7 +1863,7 @@ class ImportResolver:
             aliased = getattr(item, 'original_name', None)
             if aliased is not None:
                 # An imported private const arrives under a name unique to
-                # its file (_mangle_private_consts, AGAST #5478), so it
+                # its file (_mangle_private_consts), so it
                 # never clashes.  Its file's generic bodies reach it there;
                 # other files keep the legacy view of a uniquely named
                 # private const (see _add_private_const_view).
@@ -2118,7 +2117,7 @@ class ImportResolver:
             return all(self._exprs_equal(ae, be) for ae, be in zip(a.elements, b.elements))
         if isinstance(a, rast.ArrayFill):
             return self._exprs_equal(a.value, b.value) and self._exprs_equal(a.count, b.count)
-        # Compound constant expressions (#2112): `-1`, `!0xF0`, `A | B`,
+        # Compound constant expressions: `-1`, `!0xF0`, `A | B`,
         # `-1 as i64`. Two definitions are the same iff they are structurally
         # identical; an Ident compares by name because both definitions
         # resolve in the same merged constant namespace.
@@ -2141,7 +2140,7 @@ class ImportResolver:
         if isinstance(a, rast.NamedType):
             return a.name == b.name
         if isinstance(a, rast.PtrType):
-            # `*mut T` is another spelling of `*T` (LARB R74, AGAST #3959).
+            # `*mut T` is another spelling of `*T` (LARB R74).
             return self._types_equal(a.inner, b.inner)
         if isinstance(a, rast.RefType):
             return a.mutable == b.mutable and self._types_equal(a.inner, b.inner)
@@ -2267,7 +2266,7 @@ def collect_closure(
 
     # Don't use the .ritz-meta cache - it writes stub metadata that could
     # interfere with later compilation that needs full function bodies.
-    # Module interfaces (G9, AGAST #1810) are safe: they keep every import,
+    # Module interfaces (G9) are safe: they keep every import,
     # and are the same entries the compiler loads next.
     use_interfaces = module_interface.enabled()
     resolver = ImportResolver(project_root, use_cache=False, dependencies=dependencies,

@@ -56,7 +56,7 @@ KLOG = KERNEL_SRC / "klog.ritz"
 POSTINIT = KERNEL_SRC / "postinit.ritz"
 METRICS = RITZ0_DIR.parents[1] / "larb" / "tools" / "ritz-metrics" / "ritz_metrics.py"
 
-# klog.ritz: the ring buffer and the loggers (the one log API, #1885).
+# klog.ritz: the ring buffer and the loggers (the one log API).
 # pub = called from another module.
 KLOG_FNS = {
     "ring_write_byte": False, "ring_clear": True, "ring_len": False, "ring_at": False,
@@ -94,24 +94,24 @@ MOVED_LINES = [
 ]
 
 # kernel_main's SLOC (ritz-metrics) before this move, and the ceiling after it.
-# #1885 added the opt-in klog ring dump before run_init (+4 SLOC: the
+# Added the opt-in klog ring dump before run_init (+4 SLOC: the
 # dump_klog_ring flag, its boot-flag read and the guarded ring_dump call).
 KERNEL_MAIN_SLOC_BEFORE = 402
-# #1887: kernel_main is a sequence of init phases, each its own fn; the
+# kernel_main is a sequence of init phases, each its own fn; the
 # acceptance bound is 80 SLOC.
 KERNEL_MAIN_SLOC_AFTER_MAX = 80
 MAIN_SLOC_BEFORE = 595
-# #5265: the HDA driver adds its two lines (the import and the boot call);
-# #5300: the console's line-discipline init adds its two lines (the tty
-# import and the boot call); #5453: the crash-ring export adds its three
-# (the import, the install call and kernel_tail's boot-option read); #5480:
+# The HDA driver adds its two lines (the import and the boot call);
+# The console's line-discipline init adds its two lines (the tty
+# import and the boot call); the crash-ring export adds its three
+# (the import, the install call and kernel_tail's boot-option read); the
 # the NVIDIA display driver adds its two lines (the import and the boot call
-# after PCI enumeration); #5513: PID 1 from the boot command line adds two
+# after PCI enumeration); PID 1 from the boot command line adds two
 # (the boot_line import and the path in the load log; the cmdline handling
-# itself is boot_line.ritz); #5468: the boot-stick crash test adds its two
+# itself is boot_line.ritz); the boot-stick crash test adds its two
 # (the import and kernel_tail's crash-usb call after the seat handoff); the
 # SIMD bring-up adds its two (the simd import and the boot call after the
-# virtual memory is up, before SMP); #5898: the fault-nvme boot option adds
+# virtual memory is up, before SMP); the fault-nvme boot option adds
 # its two (the nvme import and the arm call before the block devices come
 # up); the boot stages add five (the import and a call after each of the
 # loader, core, driver and filesystem phases); the cap holds the rest of
@@ -172,18 +172,18 @@ def test_postinit_module_defines_the_self_tests():
     for entry, steps in POSTINIT_ENTRIES.items():
         _calls_in_order(_body(code, entry), steps)
     # Each self-test's verdict is a logged PASS/FAIL line, not just its own
-    # detail lines, and a failure panics (#1887).
+    # detail lines, and a failure panics.
     body = _body(code, "boot_self_tests")
     assert body.count("boot_test_result(") >= 13, body
     assert '"channel-close", channel_close_self_test(pair)' in body
-    # channel_debug_print returns nothing (#4600): it passes by returning.
+    # channel_debug_print returns nothing: it passes by returning.
     assert body.index("channel_debug_print()") < body.index('"channel-debug-print", true')
     # The summary and the fail-halt end the last phase, boot_process_tests
-    # (#4712): the gate reads one summary for both phases.
+    # -- the gate reads one summary for both phases.
     assert "boot_tests_failed != 0" not in body
     body = _body(code, "boot_process_tests")
     assert '"proc-create-init", proc_create_init_self_test()' in body
-    # #4713: the driver-* tests run as pid 1 on its own kernel stack, since
+    # The driver-* tests run as pid 1 on its own kernel stack, since
     # the identity-mapped boot stack is absent from a child's page table.
     assert "kstack_call(driver_process_tests as u64, kstack_top(proc_current_slot()))" in body
     _calls_in_order(_body(code, "driver_process_tests"),
@@ -218,7 +218,7 @@ def test_network_self_tests_are_opt_in():
 
 
 def test_moved_block_is_in_postinit_not_main():
-    # One table, not a case per line (suite cap, AGAST #5053).
+    # One table, not a case per line (suite cap).
     postinit, main = POSTINIT.read_text(), _code(MAIN)
     missing = [line for line in MOVED_LINES if line not in postinit]
     left = [line for line in MOVED_LINES if line in main]
@@ -264,20 +264,20 @@ def test_kernel_main_keeps_the_boot_order():
     on pid 1's kernel stack when the cutover made pid 1."""
     body = _body(_code(MAIN), "kernel_main") + _body(_code(MAIN), "kernel_tail")
     assert re.search(r"^    if boot_test\n        boot_self_tests\(\)$", body, re.M), body
-    # \harland\smp-user (#4881) chooses one of the process tests.
+    # \harland\smp-user chooses one of the process tests.
     assert re.search(r"^    if boot_test\n        boot_process_tests\(boot_option\(HARLAND_BOOT_FLAG_SMP_USER\)\)$", body, re.M), body
     # \b: fs_syscall_init() runs earlier and must not match syscall_init().
     steps = [
         r"\bboot_self_tests\(\)",
         re.escape(r'klog("\nKernel initialized successfully.\n")'),
         r"\bsyscall_init\(\)",
-        # #4712: the boot-test process phase needs SYSCALL set up.
+        # The boot-test process phase needs SYSCALL set up.
         r"\bboot_process_tests\(",
-        # #4735: the probe and pid 1, then the spawn on pid 1's stack
+        # The probe and pid 1, then the spawn on pid 1's stack
         r"\bnet_ring1_boot\(kernel_tail, boot_option\(HARLAND_BOOT_FLAG_NIC_MSI\)\)",
         r"\bnet_ring1_spawn\(boot_option\(HARLAND_BOOT_FLAG_NETD_SPIN\)\)",
         r"\bpostinit_diagnostics\(run_net_selftests, run_net_responder, run_crash_export\)",
-        # #1885: the opt-in ring dump shows the whole boot log before init runs.
+        # The opt-in ring dump shows the whole boot log before init runs.
         r"\bring_dump\(\)",
         r"\brun_init\(\)",
     ]
@@ -297,7 +297,7 @@ def test_ring_dump_stays_bound_from_exceptions():
 def test_ring_write_byte_not_changed():
     """main's ring_write_byte came across, not the branch's clamped one."""
     body = _body(_code(KLOG), "ring_write_byte")
-    # #1885 indexes with i64 (ring_head is a u64; i32 was a needless narrowing).
+    # Indexes with i64 (ring_head is a u64; i32 was a needless narrowing).
     assert body.index("ring_buffer[ring_head as i64] = c") < body.index("if ring_head >= RING_BUFFER_SIZE")
     assert body.count("if ring_head >= RING_BUFFER_SIZE") == 1
 
@@ -310,7 +310,7 @@ def _metrics(tmp_path):
     return json.loads(out.read_text())
 
 
-@pytest.mark.integration   # runs ritz-metrics in a subprocess (AGAST #1805)
+@pytest.mark.integration   # runs ritz-metrics in a subprocess
 def test_main_sloc_dropped(tmp_path):
     m = _metrics(tmp_path)
     km = [f for f in m["functions"] if f["name"] == "kernel_main"]

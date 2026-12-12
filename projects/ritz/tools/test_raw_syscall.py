@@ -33,7 +33,7 @@ CALL = re.compile(r"\b(?:__)?syscall[0-6]\b")
 # and check the integer the kernel returns, so a wrapper would test the
 # wrapper. The three ritz0 tests call the syscall intrinsic at that
 # compiler level. Adding a path fails the check. Removing one, once the
-# file no longer offends, is how the list shrinks.
+# file stops offending, is how the list shrinks.
 ALLOWLIST = (
     "projects/harland/tier1/src/cap_child.ritz",
     "projects/harland/tier1/src/cap_display_child.ritz",

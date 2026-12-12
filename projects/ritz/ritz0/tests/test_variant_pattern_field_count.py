@@ -53,7 +53,7 @@ ROWS = {
               _lines(_P) + 3, "Two", 2, 1, ALL),
     "more": (_on("Option<i32>", ["Some(a, b) => a", "None => 2"], "Some(1)"),
              3, "Some", 1, 2, ALL),
-    # A literal in a surplus field is the count's error, not #2350's.
+    # A literal in a surplus field is the count's error.
     "more_with_a_literal": (_on("Option<i32>", ["Some(a, 0) => a", "None => 2"], "Some(1)"),
                             3, "Some", 1, 2, ["ritz0"]),
     "a_literal_on_a_bare_variant": (_P + _on("P", ["Z(0) => 1", "_ => 2"], "P.Z"),
@@ -92,7 +92,7 @@ def _compile(request, compiler, tmp_path, source):
         return run_ritz0(args, cwd=tmp_path, env=env, timeout=300), ll
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     return subprocess.run([str(binary)] + args, cwd=tmp_path, env=env, capture_output=True, check=False,
                           text=True, timeout=300), ll
@@ -129,9 +129,9 @@ def test_every_field_binds(tmp_path, request, compiler):
     assert subprocess.run([str(exe)], timeout=60, check=False).returncode == 5
 
 
-# AGAST #1295: a constructor takes one value per field too, said at the first
-# value.  ritz0 zipped the two and built a short or long list silently (#3992).
-# name -> (constructor, column, variant, has, got).  AGAST #4153: a bare variant
+# A constructor takes one value per field too, said at the first
+# value.  ritz0 zipped the two and built a short or long list silently.
+# name -> (constructor, column, variant, has, got).  A bare variant
 # given values, and a payload variant given none, said at the call: ritz0 dropped
 # `Dot(1)`'s value and left `Rect()`'s fields unwritten, and ritz1 said
 # "Unknown function".
@@ -154,7 +154,7 @@ def test_a_variant_constructor_takes_every_field(request, tmp_path, compiler, na
     proc, ll = _compile(request, compiler, tmp_path, source)
     out = proc.stdout + proc.stderr
     assert proc.returncode != 0, f"{compiler} accepted {ctor}:\n{out[-1500:]}"
-    sep = "" if compiler == "ritz0" else "error: "   # diag (AGAST #3621)
+    sep = "" if compiler == "ritz0" else "error: "   # diag
     want = f"unit.ritz:7:{col}: {sep}variant `{variant}` takes {has} payload value(s), got {got}"
     assert want in out, f"{compiler}, {name}: want {want!r}:\n{out[-1500:]}"
     assert not ll.exists(), f"{compiler} wrote IR for {ctor}"

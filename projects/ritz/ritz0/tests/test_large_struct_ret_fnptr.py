@@ -77,7 +77,7 @@ pub fn main() -> i32
 )
 
 # ritz0's other indirect-call path: a callee that is not an identifier.
-# ritz1 typed this sret result i64 until AGAST #1747.
+# ritz1 types this sret result i64 only without the callee fix.
 INDEXED_RET = (
     MID
     + """
@@ -90,7 +90,7 @@ pub fn main() -> i32
 """
 )
 
-# AGAST #1746: `*@x` of a large struct, by value to a direct and an indirect
+# `*@x` of a large struct, by value to a direct and an indirect
 # call.  ritz1 loaded `*@x` as i64, then stored it into the byval slot as %Big.
 DEREF_ADDR_ARG = (
     MID
@@ -184,9 +184,9 @@ def test_deref_addr_byval_arg_runs_at_O2(ritz1_bin, tmp_path, compiler):
     assert _link_run([obj], exe, with_start=(compiler == "ritz1_bootstrap")) == 42
 
 
-# AGAST #1747: monomorph clones a generic fn's body; the clone must keep a
-# nameless call's callee.  Until AGAST #1925 this checked IR only, because the
-# clone dropped the `[inc]` initialiser and the array was uninitialised at
+# Monomorph clones a generic fn's body; the clone must keep a
+# nameless call's callee.  Checking IR alone is not enough: a clone
+# that dropped the `[inc]` initialiser leaves the array uninitialised at
 # run time.
 GENERIC_INDEXED = """
 fn inc(x: i32) -> i32
@@ -205,7 +205,7 @@ pub fn main() -> i32
 def test_indexed_callee_survives_generic_clone(ritz1_bin, tmp_path):
     ll = _ll("ritz1_bootstrap", tmp_path, "generic_indexed", GENERIC_INDEXED)
     text = ll.read_text()
-    body = text.split("define internal i32 @apply_indexed$i64(", 1)[1]   # AGAST #4609
+    body = text.split("define internal i32 @apply_indexed$i64(", 1)[1]
     body = body.split("\n}", 1)[0]
     assert re.search(r"call i32 %[\w.]+\(i32 ", body), body
     exe = tmp_path / "generic_indexed_ritz1"

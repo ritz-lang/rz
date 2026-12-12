@@ -52,8 +52,8 @@ def _fn(path, name):
 
 # --- the PMM frees only frames it manages (runs pmm.ritz on the host) -------------
 
-# mm/pmm logs through klog (#1885), which imports serial, whose `asm x86_64:`
-# blocks only ritz0 parses; klog imports ritzlib.fmt.digits (#1957) and ritzlib.str.
+# mm/pmm logs through klog, which imports serial, whose `asm x86_64:`
+# blocks only ritz0 parses; klog imports ritzlib.fmt.digits and ritzlib.str.
 PMM_MODULES = ["mm.pmm", "sync.spin", "klog", "serial", "io", "boot_abi.serial", "boot_abi.portio", "ritzlib.ascii", "ritzlib.fmt.digits", "ritzlib.str"]
 
 # Exit code i names the i-th failing check.
@@ -129,7 +129,7 @@ def test_vmm_frees_no_device_frame():
     body = _fn(VMM, "vmm_free_user_pt")
     frees = re.findall(r"^(\s+)(?:if .*\n\s+)?pmm_free_page\(", body, re.M)
     assert len(frees) == 1, body
-    # A PTE_SHM leaf is a shared object's frame, not the process's (#4717):
+    # A PTE_SHM leaf is a shared object's frame, not the process's:
     # skipped too, and on its own bit.
     m_shm = re.search(r"^pub const PTE_SHM: u64 = (\d+)$", src, re.M)
     assert m_shm and int(m_shm.group(1)) in (1 << 10, 1 << 11), "vmm.ritz defines no PTE_SHM on a free OS bit"
@@ -150,7 +150,7 @@ def test_fb_map_marks_device_frames_and_maps_every_time():
 
 def test_user_mode_exception_kills_only_the_process():
     body = _fn(EXCEPTIONS, "exception_handler")
-    # Any non-zero CPL is a process (RING1_DRIVER.md section 3, AGAST #4711):
+    # Any non-zero CPL is a process (RING1_DRIVER.md section 3):
     # a ring-1 driver's fault kills it like a ring-3 program's.
     m = re.search(r"if \(\(\*frame\)\.cs & 3\) != 0\n((?:\s{8}.*\n)+)", body)
     assert m, "exception_handler does not test for a non-zero-CPL fault"

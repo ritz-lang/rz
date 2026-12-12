@@ -70,7 +70,7 @@ pub fn main() -> i32
         addl $5, {x}
     x
 """, 42),
-    # An inout pinned to a register the text names (#3425): the register is
+    # An inout pinned to a register the text names: the register is
     # the output, not a clobber, so its tie (the input value) survives.
     # Out of line at -O2 (test_asm_block_runs_o2) is where the tie was lost.
     "inout_pinned_text_named": ("""\
@@ -141,8 +141,8 @@ pub fn main() -> i32
         jnz 1b
     n as i32
 """, 6),
-    # No clause: `{r}` is an input whatever the mnemonic says.  ritz0 used to
-    # guess that `movq ..., {r}` writes `r` (#3396); direction is declared.
+    # No clause: `{r}` is an input whatever the mnemonic says.  Direction is
+    # declared, not guessed from `movq ..., {r}` writing `r`.
     "unsniffed": ("""\
 pub fn main() -> i32
     var r: i64 = 7
@@ -213,7 +213,7 @@ pub fn main() -> i32
       r'extractvalue \{ i64, i32 \} %[.\w]+, 0',
       r'extractvalue \{ i64, i32 \} %[.\w]+, 1']),
     # A register pinned to an output is not also clobbered, though the text
-    # names it (#3425): `={rax},0,~{rax}` lets LLVM drop the tie.  One pinned
+    # names it: `={rax},0,~{rax}` lets LLVM drop the tie.  One pinned
     # to an input only is still clobbered.
     "pinned_output_not_clobbered": ("""\
 fn f(x: i64, y: i64) -> i64

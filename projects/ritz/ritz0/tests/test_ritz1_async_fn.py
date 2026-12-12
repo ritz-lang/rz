@@ -34,7 +34,7 @@ from test_ritz1_builtin_struct_shadow import _run, _run_pkg
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 
-# The minimal repro from #1456's #1789 survey (65_async_main), verbatim.
+# The minimal repro from the survey (65_async_main), verbatim.
 REPRO_65 = """\
 async fn compute_result(x: i32) -> i32
     x * 7 + 3
@@ -98,17 +98,17 @@ RUNS = {
                           + _main("    let a: i32 = await pick(5)\n    let b: i32 = await pick(0 - 7)\n"
                                   "    a * 10 + b\n"), 114),
     # Pending propagates out of the poll (false); the executor polls again,
-    # and reads the value from the future once the poll is true (R78, #3728).
+    # and reads the value from the future once the poll is true (R78).
     "pending_polled_by_hand": (_TICK + _main("    var f = waits()\n    var polls: i32 = 1\n"
                                              "    while !future_poll(@&f)\n        polls = polls + 1\n"
                                              "    f.__result + polls * 50\n"), 181),
     # `await` in a sync fn polls until Ready.
     "pending_awaited_in_sync_fn": (_TICK + _main("    let v: i32 = await waits()\n    v + g_n\n"), 34),
-    # #3821: the let's value is computed once its await's result is stored.
+    # The let's value is computed once its await's result is stored.
     "await_inside_let_value": (_DBL + "async fn plus(x: i32) -> i32\n    let v: i32 = (await dbl(x)) + 1\n"
                                "    v * 2\n\n" + _main("    let r: i32 = await plus(5)\n    r\n"), 22),
-    # #1318: an untyped await binding takes the awaited fn's result type (R78).  (A non-await `let`
-    # ahead of the first await never runs under ritz0's machine, so none here: #3023.)
+    # An untyped await binding takes the awaited fn's result type (R78).  (A non-await `let`
+    # ahead of the first await never runs under ritz0's machine, so none here.)
     "untyped_locals": ("async fn fetch(x: i32) -> i32\n    x\n\n"
                        "async fn go(x: i32) -> i32\n    let v = await fetch(x + 1)\n    v + 1\n\n"
                        + _main("    let r: i32 = await go(4)\n    r\n"), 6),
@@ -268,8 +268,8 @@ PRIVATE_ASYNC_CALLERS = {
     # (main.ritz, line:col of `fetch` at the call)
     "await": ("import a\n\nasync fn main() -> i32\n    let v: i32 = await fetch(41)\n    v\n",
               "4:24"),
-    # A bare call is the constructor; ritz0 crashed on its dummy span (#3925).
-    # The generated future is unspellable (#3606), so it is held untyped.
+    # A bare call is the constructor; ritz0 crashed on its dummy span.
+    # The generated future is unspellable, so it is held untyped.
     "bare": ("import a\n\nfn main() -> i32\n    var f = fetch(41)\n    0\n",
              "4:13"),
 }
@@ -297,7 +297,7 @@ def test_private_async_fn_refused_once(ritz1_bin, tmp_path, caller):
         assert m, (compiler, res.stderr)
         where[compiler] = m.group(1)
         # The note points at the declaration, which starts at `async`, not
-        # at `fn` (#3953: ritz0 said a.ritz:1:7, ritz1 a.ritz:1:1).
+        # at `fn` (ritz0 said a.ritz:1:7, ritz1 a.ritz:1:1).
         notes = [ln for ln in res.stderr.splitlines() if "is declared here" in ln]
         assert len(notes) == 1, (compiler, res.stderr)
         assert re.search(r"a\.ritz:1:1:( note:)? `fetch` is declared here", notes[0]), \

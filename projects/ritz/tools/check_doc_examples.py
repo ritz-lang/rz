@@ -98,8 +98,8 @@ from pathlib import Path
 RITZ_ROOT = Path(__file__).resolve().parent.parent
 RITZ0 = RITZ_ROOT / "ritz0" / "ritz0.py"
 
-# AGAST #3928.  The gate compiled every example with ritz0 alone, so a doc
-# example ritz1 refuses (or miscompiles into invalid IR) passed it.  Each
+# The gate compiles every example with each compiler, so a doc
+# example ritz1 refuses (or miscompiles into invalid IR) fails it.  Each
 # compiler is checked in its own run (`--compiler`); CI's bootstrap job runs
 # all three once ritz1_bootstrap and ritz1 are built.
 #
@@ -120,13 +120,13 @@ COMPILERS: dict[str, tuple[Path | None, str | None]] = {
 RITZ1_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.ll"
 
 # Doc examples a ritz1-family compiler is KNOWN to get wrong, each naming the
-# open ritz1 ticket (under #1828) that tracks the cause.  This is the only way
+# open ritz1 ticket that tracks the cause.  This is the only way
 # to exempt a block from one compiler; `no-compile` exempts it from all three
 # and says nothing about ritz1.
 #
 # They are gate = "doc" entries in known-failures/<agast>.toml at the
-# workspace root, read and classified by tools/known_failures.py (AGAST
-# #1834; one file per ticket since #3963, so each fix deletes its own file):
+# workspace root, read and classified by tools/known_failures.py (one file
+# per ticket, so each fix deletes its own file):
 #
 #     [[entry]]
 #     gate = "doc"

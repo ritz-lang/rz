@@ -234,7 +234,7 @@ class LayoutEmitter:
         Returns:
             (size_bytes, alignment_bytes)
         """
-        # AGAST #2151: a field spelled through an alias (`g: Grid`,
+        # a field spelled through an alias (`g: Grid`,
         # `type Grid = [4][4]u8`) hit the unknown-type fallback of (8, 8)
         # below, so sizeof disagreed with the alias-resolved LLVM layout.
         ty = resolve_alias_in(ty, self.type_aliases)
@@ -245,7 +245,7 @@ class LayoutEmitter:
                 'i16': (2, 2), 'u16': (2, 2),
                 'i32': (4, 4), 'u32': (4, 4),
                 'i64': (8, 8), 'u64': (8, 8),
-                # AGAST #1814: f32 had no entry and fell back to (8, 8), so
+                # f32 had no entry and fell back to (8, 8), so
                 # sizeof of a struct with an f32 field disagreed with the
                 # `{float, ...}` layout LLVM gives it.
                 'f32': (4, 4), 'f64': (8, 8),
@@ -265,19 +265,19 @@ class LayoutEmitter:
                 return primitives[ty.name]
 
             # Struct types - get from registry, laying out on demand.
-            # AGAST #1936: structs are laid out in source order, so a struct
-            # declared later (or an enum payload naming one) used to miss here
+            # structs are laid out in source order, so a struct
+            # declared later (or an enum payload naming one) would miss here
             # and fall back to 8/8. Lazy layout can't recurse without bound: a
             # by-value struct cycle has infinite size and can't exist.
             layout = self._struct_layout_on_demand(ty.name)
             if layout:
                 return (layout.size, layout.alignment)
             # The built-in `{ *u8, i64 }` view, before anything registered
-            # it: `Option<StrView>` was sized with an 8-byte payload (#2433).
+            # it: `Option<StrView>` was sized with an 8-byte payload.
             if ty.name == 'StrView':
                 return (16, 8)
 
-            # Enum types (AGAST #1923): their real all-i8 layout, not 8/8.
+            # Enum types: their real all-i8 layout, not 8/8.
             enum_sa = self._enum_size_and_align(ty.name)
             if enum_sa:
                 return enum_sa
@@ -288,11 +288,11 @@ class LayoutEmitter:
             if ty.args:
                 specialized = self._get_specialized_type_name(ty)
                 # On demand: `Box$Box_i32` is defined before `Box$i32`, so its
-                # field `Box<i32>` sized as 8 by the fallback below (#3268).
+                # field `Box<i32>` sized as 8 by the fallback below.
                 layout = self._struct_layout_on_demand(specialized)
                 if layout:
                     return (layout.size, layout.alignment)
-                # Option<T> / Result<T, E> / generic user enums (#1923).
+                # Option<T> / Result<T, E> / generic user enums.
                 if specialized not in self.enum_types:
                     self._ensure_builtin_generic_specialization(ty)
                 enum_sa = self._enum_size_and_align(specialized)
@@ -301,7 +301,7 @@ class LayoutEmitter:
                 synthesized = self._ensure_builtin_generic_struct_specialization(ty)
                 if synthesized and synthesized in self.struct_types:
                     llvm_ty = self.struct_types[synthesized]
-                    # Padded, at its own alignment (AGAST #3655).
+                    # Padded, at its own alignment.
                     return _abi_size_align(llvm_ty)
 
             # Fallback for unknown types (treat as 8-byte pointer-sized)
@@ -531,7 +531,7 @@ class LayoutEmitter:
             if ty.name == 'StrView':
                 return self._ensure_strview_type()
             # An alias is its target: `type Handler = fn(..)` lowers
-            # to the fn pointer, not to the i8 placeholder (AGAST #1879 -- a
+            # to the fn pointer, not to the i8 placeholder (a
             # `let f: Handler` slot was one byte wide).
             if ty.name in self.type_aliases and not ty.args:
                 target = resolve_alias_in(ty, self.type_aliases)
@@ -553,17 +553,17 @@ class LayoutEmitter:
             # Function pointer type: fn(T1, T2, ...) -> R
             # Compiles to LLVM function pointer
             param_types = [self._ritz_type_to_llvm(p) for p in ty.params]
-            # AGAST #1739: a large by-value struct param is physically a
+            # a large by-value struct param is physically a
             # `%T*` (byval), exactly as in _new_function, so that a named fn
             # converts to this type without a by-value bitcast.  The byval
             # attribute itself goes on each indirect call (_fn_type_byval).
             param_types = [ir.PointerType(t) if self._sret_struct_type(t) is not None else t
                            for t in param_types]
-            # AGAST #3286: `-> void` is no return, not the `i8` a bare
+            # `-> void` is no return, not the `i8` a bare
             # `void` names elsewhere, so `fn(T) -> void` is `fn(T)`.
             ret_type = (self._ritz_type_to_llvm(ty.ret) if self._ret_is_a_value(ty.ret)
                         else self.void)
-            # AGAST #1745: a large struct return is an sret pointer, again as
+            # a large struct return is an sret pointer, again as
             # in _new_function: `fn(i32) -> Big` is `void (%Big*, i32)*`.
             # The sret attribute and result slot come from each indirect call
             # (_fn_type_sret).
@@ -621,7 +621,7 @@ class LayoutEmitter:
             return specialized_name
         if ty.name != 'Span' or len(ty.args) != 1:
             return None
-        note_instance_display(specialized_name, ty.name, ty.args)  # AGAST #4266
+        note_instance_display(specialized_name, ty.name, ty.args)  #
 
         elem_ty = self._ritz_type_to_llvm(ty.args[0])
         span_ty = self.module.context.get_identified_type(specialized_name)
@@ -641,7 +641,7 @@ class LayoutEmitter:
         specialized_name = self._get_specialized_type_name(ty)
         if specialized_name in self.enum_types:
             return specialized_name
-        # ritzlib's declaration, exactly (AGAST #4693): its variants in its
+        # ritzlib's declaration, exactly: its variants in its
         # order, each carrying its type argument, under the name
         # `_declare_enum` gives the instance of an imported `enum Result<T, E>`.
         declared = BUILTIN_ENUM_VARIANTS.get(ty.name)
@@ -650,7 +650,7 @@ class LayoutEmitter:
             return None
         variants = [rast.Variant(ty.span, name, [] if p is None else [ty.args[p]])
                     for name, p in declared]
-        note_instance_display(specialized_name, ty.name, ty.args)  # AGAST #4266
+        note_instance_display(specialized_name, ty.name, ty.args)  #
 
         enum_type = self.module.context.get_identified_type(
             f"enum.{self.module.name}.{specialized_name}")
@@ -667,7 +667,7 @@ class LayoutEmitter:
         # alignment with size and (b) lowered a not-yet-registered payload
         # struct (e.g. String) to the 1-byte generic placeholder — producing
         # a `{i8, [1 x i8]}` body that use-time layout (align 8, data at
-        # index 2) then GEPed past the end of. AGAST #1321.
+        # index 2) then GEPed past the end of.
         self._set_enum_body(enum_type, variants)
 
         return specialized_name
@@ -765,7 +765,7 @@ class LayoutEmitter:
             # all unit variants: just a tag
             enum_type.set_body(tag_type if tag_type is not None else self.i8)
         elif data_size == 0:
-            # AGAST #2941: a payload of zero bytes (`Option<()>`) still has a
+            # a payload of zero bytes (`Option<()>`) still has a
             # field, and `_get_enum_data_index` / construction / match binding
             # all GEP field 1 for it, so keep a zero-length data buffer there.
             # Layout-equal to ritz1's `{ i8, [0 x i8], [0 x i8] }`.
@@ -792,7 +792,7 @@ class LayoutEmitter:
             return None
         repr_name = self.enum_reprs.get(name)
         if repr_name is not None:
-            # AGAST #4574: `enum E: iN` is laid out as its repr type.
+            # `enum E: iN` is laid out as its repr type.
             width = int(repr_name[1:]) // 8
             return (width, width)
         padding, data_size = self._enum_payload_shape(entry[1])
@@ -876,12 +876,12 @@ class LayoutEmitter:
     def _struct_lit_layout(self, expr: rast.StructLit):
         """(%T, [(field name, Ritz type)]) for a struct literal's struct."""
         if expr.name == 'StrView':
-            # Built-in, so `StrView { ptr, len }` needs no import (AGAST
-            # #3326); a declared or imported `struct StrView` is kept.
+            # Built-in, so `StrView { ptr, len }` needs no import;
+            # a declared or imported `struct StrView` is kept.
             self._ensure_strview_type()
         if expr.name == 'Span' and expr.type_args:
-            # Built-in, so `Span<u8> { ptr, len }` needs no import (AGAST
-            # #3346): with `ritzlib.span` the monomorphizer has already
+            # Built-in, so `Span<u8> { ptr, len }` needs no import:
+            # with `ritzlib.span` the monomorphizer has already
             # renamed the literal to `Span$u8`; without it, build that struct
             # as a `Span<u8>` parameter would.
             ty = rast.NamedType(expr.span, 'Span', list(expr.type_args))

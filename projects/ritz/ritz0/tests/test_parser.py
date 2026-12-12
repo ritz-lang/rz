@@ -347,7 +347,7 @@ class TestItems:
         assert len(e.variants[1].fields) == 0
 
     def test_struct_variant_single_field(self):
-        # AGAST #1282: a variant's payload may be an indented block of
+        # A variant's payload may be an indented block of
         # `name: Type` fields instead of a positional tuple.
         mod = parse("enum Msg\n  Navigate\n    url: u64\n  Stop")
         e = mod.items[0]
@@ -1131,7 +1131,7 @@ class TestReritzAttributes:
         """[[packed]] struct should parse - TODO: enable struct attrs"""
         # Note: The parser currently rejects attributes on structs with
         # "Attributes not allowed on structs (yet)". This is a known limitation.
-        # When Issue #118 is implemented, this test should be updated.
+        # When attributes on structs are implemented, this test should be updated.
         # For now, we just verify the attribute parsing itself works.
         pass  # TODO: Enable when struct attrs are supported
 

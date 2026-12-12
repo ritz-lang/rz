@@ -114,7 +114,7 @@ class RefChecksMixin:
         if pointer and isinstance(slot, rast.RefType) and isinstance(inner, rast.PtrType):
             held = self._resolve_alias(actual.inner)
             # Pointee against pointee, a callee's `T` unjudged (`*B<i32>`
-            # into `@*B<T>`, AGAST #4260)
+            # into `@*B<T>`)
             if isinstance(held, rast.PtrType) and not self._same_type(held.inner, inner.inner):
                 self._slot_reported.add(id(expr))
                 self._slot_error(ref_rules.REF_TO_OTHER_POINTER, expr.span)
@@ -126,11 +126,11 @@ class RefChecksMixin:
         if same or lent or isinstance(slot, rast.RefType):
             self._report_value_into_ref(expr, slot)
         elif isinstance(actual, rast.ArrayType):
-            # A whole array into a `*U` of anything but itself (#2392): ritz1's
+            # A whole array into a `*U` of anything but itself: ritz1's
             # emitter refuses it at the array, in its words. Into an `@U`, or
             # from a `:&` param, it's the value-into-reference error above, as
             # it is in ritz1. Into a `*U` of a non-array U, `@a` is refused
-            # too, so the words name `@a[0]` (#3054), as ritz1's ref_check.
+            # too, so the words name `@a[0]`, as ritz1's ref_check.
             self._slot_reported.add(id(expr))
             message = (array_rules.WHOLE_ARRAY_NOT_A_VALUE if isinstance(inner, rast.ArrayType)
                        else array_rules.WHOLE_ARRAY_INTO_POINTER)
@@ -229,8 +229,8 @@ class RefChecksMixin:
         if not isinstance(slot, (rast.PtrType, rast.RefType)) \
                 or not isinstance(actual, (rast.PtrType, rast.RefType)):
             return
-        # A struct for another struct at a call is #1948's "argument N of `f`
-        # has the wrong type", which ritz1 says too; this doesn't pre-empt it.
+        # A struct for another struct at a call is the "argument N of `f`
+        # has the wrong type" error, which ritz1 says too; this doesn't pre-empt it.
         if self._arg_depth and self._is_struct(actual.inner) and self._is_struct(slot.inner):
             return
         # `@&h` of a `*C` into `@&*D` was REF_TO_OTHER_POINTER, said first.
@@ -254,14 +254,14 @@ class RefChecksMixin:
                 self._is_byte(slot.inner)
                 or (isinstance(actual, rast.PtrType) and self._is_byte(actual.inner))):
             return
-        # A struct for another struct at a call is #1948's "argument N of `f`
-        # has the wrong type", as for `@x` (_check_other_referent).
+        # A struct for another struct at a call is the "argument N of `f`
+        # has the wrong type" error, as for `@x` (_check_other_referent).
         if self._arg_depth and self._is_struct(actual.inner) and self._is_struct(slot.inner):
             return
         if not self._other_referent(actual.inner, slot.inner):
             return
         # Into an `@U` or `@&U` param, a pointee of another LLVM type (`@i32`
-        # into `@[2]i32`) is #1948's words too: the emitter compares the
+        # into `@[2]i32`) is the same error too: the emitter compares the
         # pointer types, and ritz1 refuses it the same way. Left to R71 is
         # what passes that: a pointee differing only in an integer's sign.
         if self._arg_depth and isinstance(slot, rast.RefType) and _unsigned_as_signed(
@@ -338,7 +338,7 @@ class RefChecksMixin:
         self._slot_error(ref_rules.VALUE_INTO_MUT_REF if mutable
                          else ref_rules.VALUE_INTO_SHARED_REF, expr.span)
 
-    # `@T` is read-only (LANGUAGE_SPEC §3.2, §13.3, AGAST #2338)
+    # `@T` is read-only (LANGUAGE_SPEC §3.2, §13.3)
 
     def _quiet_type(self, expr: rast.Expr) -> rast.Type:
         """The type of `expr`, which has already had its say."""
@@ -442,7 +442,7 @@ class RefChecksMixin:
             else:
                 self._report_once(expr, ref_rules.ADDR_INTO_MUT)
 
-    # An `@T` doesn't become an `@&T` (LANGUAGE_SPEC §3.2, §13.3, AGAST #2374)
+    # An `@T` doesn't become an `@&T` (LANGUAGE_SPEC §3.2, §13.3)
 
     def _check_borrow(self, expr: rast.UnaryOp) -> None:
         """`expr` is a mutable borrow of its operand."""
@@ -471,7 +471,7 @@ class RefChecksMixin:
             self._report_once(expr.expr, ref_rules.SHARED_INTO_MUT)
 
     # A reference to a local doesn't leave its fn (LANGUAGE_SPEC §13.5, LARB ruling
-    # R2, AGAST #2340). A check for the definite case: what can't be told stays
+    # R2). A check for the definite case: what can't be told stays
     # unjudged. ritz1's twins are in ref_check.ritz, and
     # ritz0/test_return_local_ref.py holds all three compilers to them.
 

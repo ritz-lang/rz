@@ -156,7 +156,7 @@ pub fn main() -> i32
     let b = option_unwrap_or<i64>(@s, 99)
     (a + b) as i32
 """,
-    # AGAST #4168: a struct-valued match / if as the only struct arm of a
+    # A struct-valued match / if as the only struct arm of a
     # match statement; the outer phi was i64 over the nested one's %Res.
     "i_nested_arm_struct": """\
 struct Res
@@ -214,7 +214,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
 
 # The acceptance target. argspec pulls in the allocator (`realloc`), which this
 # file's bare `-nostdlib` link does not provide, so it is checked to the object
-# file: what #1645 broke was the IR, which clang rejected before linking.
+# file: what matters is the IR, which clang would reject before linking.
 ARGSPEC_PROGRAM = """\
 import ritzlib.argspec
 

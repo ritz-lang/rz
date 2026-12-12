@@ -1,5 +1,5 @@
 #!/bin/bash
-# Golden stdout for timer_demo (examples/tier5_async/83_timer), AGAST #1463.
+# Golden stdout for timer_demo (examples/tier5_async/83_timer).
 # Run by scripts/regression.sh once per compiler, with CWD=pkg_dir and
 # ./timer_demo linked to that compiler's build.
 set -uo pipefail

@@ -23,7 +23,7 @@ import test_ir
 
 from test_ritz1_for_iterable import RITZ1S, compile_with, run_with  # noqa: F401  (fixtures)
 
-# AGAST #2806: each test's rows share one compile per compiler (batching.py).
+# Each test's rows share one compile per compiler (batching.py).
 pytestmark = pytest.mark.batched
 
 B = "    let b: usize = 0xFFFFFFFFFFFFFFF8 as usize\n"

@@ -64,7 +64,7 @@ pub fn fill<S: Src>(b: @&Box, s: @S)
     fill(@&b, @t)
     b.v as i32
 """, 4),
-    # A private free fn: external under its file's symbol since #4356.
+    # A private free fn: external under its file's symbol.
     "generic_fn_private_free_fn": ("""
 fn twice(x: i64) -> i64
     x * 2

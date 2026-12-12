@@ -1,5 +1,5 @@
 #!/bin/sh
-# Print the -j level for building ritz1 (AGAST #1802).
+# Print the -j level for building ritz1.
 #
 # RITZ1_JOBS overrides it; otherwise min(nproc, 8).  A cap, not a bare -j or
 # nproc: the WSL VM shared by the gate and the task rooms has ~15 GB, and a

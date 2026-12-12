@@ -136,7 +136,7 @@ RECEIVERS = {
 }
 
 # Read back through a local copy of the Vec header: `g.v.get_ptr(0)` has no
-# instantiation in ritz0, and `g.v[0].a` is #2564's path.
+# instantiation in ritz0, and `g.v[0].a` is the path.
 TAIL = "    let w: Vec<S> = g.v\n    return w[0].a + w.len as i32\n"
 
 

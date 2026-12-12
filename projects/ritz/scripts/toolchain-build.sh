@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Build ritz1_bootstrap + ritz1, or fetch published compiler bytes and skip
-# the build (AGAST #5072, #5073).
+# the build.
 #
 # main.yml's bootstrap job runs this in place of `make ritz1-bootstrap`; a
 # room gate asks toolchain_gate.plan the same question (run-gate.sh).  Two
 # decisions, in this order:
 #
 #   1. Is this commit's ritz0-seeded build published?  Then its compiled
-#      bytes are seeded into the checkout and no bootstrap runs (#5072).
+#      bytes are seeded into the checkout and no bootstrap runs.
 #   2. Otherwise build it, seeded by the tree's release when its default
-#      seed is one (a release branch, AGAST #5074: no fallback, a release
+#      seed is one (a release branch: no fallback, a release
 #      tree never builds from anything else), else by the newest published
 #      toolchain whose bytes this host can resolve (`SEED=<key>`) -- the
 #      seed chain.  With nothing published, fall back to ritz0, which a
@@ -32,7 +32,7 @@ seed_published() {
     echo "=== Seeded toolchain-$1; no bootstrap ==="
 }
 
-# 1. The ritz0-seeded artifact, the #5072 cache-hit path.
+# 1. The ritz0-seeded artifact, the cache-hit path.
 KEY="$(python3 projects/ritz/tools/builder_src_key.py --toolchain HEAD)"
 PLAN="$(plan_for "$KEY")"
 if [[ "$PLAN" == bootstrap=0* ]]; then

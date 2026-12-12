@@ -154,7 +154,7 @@ pub fn main() -> i32
 
 # --- variant-constructor arguments -----------------------------------------
 
-# #1460 repro shape (Option<Point>), without the ritzlib.option import.
+# Repro shape (Option<Point>), without the ritzlib.option import.
 SOME_POINT = """\
 struct Point
     x: i64
@@ -318,7 +318,7 @@ fn main() -> i32
     (l0.start + l0.length + l1.start + l1.length) as i32
 """
 
-# #1460 repro verbatim (option_is_some needs ritzlib.option).
+# Repro verbatim (option_is_some needs ritzlib.option).
 OPTION_POINT = """\
 import ritzlib.sys
 import ritzlib.option
@@ -371,10 +371,10 @@ def test_ritz1_struct_lit_rvalue_pkg(ritz1_bin, tmp_path, name):
     assert _run_pkg("ritz1_bootstrap", tmp_path, name, program) == want
 
 
-# tokendefs_new from the since-deleted ritzlib/lang/tokens.ritz (AGAST #3721
-# removed the dead module): a multi-line `[S { .. }; N]` array-repeat whose
+# tokendefs_new from the deleted ritzlib/lang/tokens.ritz
+# (a dead module): a multi-line `[S { .. }; N]` array-repeat whose
 # element has array fields, nested as a field initialiser of a returned
-# literal.  This was the #1362 acceptance fixture; it stays, inline.
+# literal.  Kept inline as the acceptance fixture.
 TOKENDEFS_REPEAT = """\
 struct TokenDef
     token_id: i32

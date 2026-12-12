@@ -97,9 +97,8 @@ ROWS = {
         "fn pick(x: i32) -> i32\n"
         "    if x == 4\n        make(4)\n    else\n        make(5)\n    7\n\n"
         "fn main() -> i32\n    let v = pick(4)\n    DROPS * 10 + v\n"), 17),
-    # A loop body is never a value (AGAST #3749): ritz0's move checker took
-    # its tail as used, so the arm's call was never a temporary and leaked
-    # (AGAST #4592).
+    # A loop body is never a value: ritz0's move checker took
+    # its tail as used, so the arm's call was never a temporary and leaked.
     "drops_loop_body_tail": (_run(
         "fn main() -> i32\n    var i: i32 = 0\n    while i < 3\n        i = i + 1\n"
         "        if i == 2\n            make(i)\n        else\n            make(0)\n"

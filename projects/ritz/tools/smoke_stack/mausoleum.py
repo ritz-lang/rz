@@ -196,7 +196,7 @@ def _sigterm_mid_request(pg: subprocess.Popen, portg: int) -> int:
 
 
 def term_graceful(ctx: MausCtx) -> None:
-    # #2463: SIGTERM to the default (io_uring) loop must drain and shut
+    # SIGTERM to the default (io_uring) loop must drain and shut
     # down cleanly. At the signal one client sits idle on a keep-alive
     # connection and another is half-way through sending a PING. The
     # PING is still answered, a connection made after the signal is not
@@ -286,7 +286,7 @@ def shell_crud(ctx: MausCtx) -> None:
 
 
 def shell_collection(ctx: MausCtx) -> None:
-    # #3682: `--collection a` CONNECTs to "a"; without it the shell is on the
+    # `--collection a` CONNECTs to "a"; without it the shell is on the
     # default collection, so a row put into "a" shows up only under "a".
     res = shell(ctx, b'put slug=only-in-a\nquit\n', "--collection", "a")
     m = re.search(r"inserted (\d+)", res.stdout.decode(errors="replace"))

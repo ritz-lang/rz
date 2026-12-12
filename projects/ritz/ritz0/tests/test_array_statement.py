@@ -28,20 +28,20 @@ REFUSED = {
     # The ticket's two programs.
     "lent_void_tail": "fn f(a:& [2]i32)\n    ^a\n",
     "local_mid_block": "fn f() -> i32\n    var b: [2]i32 = [1, 3]\n    ^b\n    return 3\n",
-    # The other whole arrays. ritz1 refused a field nowhere (#3189): each of
+    # The other whole arrays. ritz1 refused a field nowhere: each of
     # its three discard sites, a statement and a fn's and a method's tail.
     "field_mid_block": "fn f(w: W) -> i32\n    ^w.a\n    return 3\n",
     "field_void_tail": "fn f(w: *W)\n    ^w.a\n",
     "method_void_tail": "impl W\n    fn g(self: *W)\n        ^self.a\n",
     "deref_void_tail": "fn f(p: *[2]i32)\n    ^*p\n",
     # An arm's last statement before its value is not the arm's value
-    # (AGAST #3920: ritz1 judged only a statement with a next one, and the
+    # (ritz1 once judged only a statement with a next one, and the
     # arm's value lives apart from its statements).
     "field_before_match_arm_value": ("fn f(w: W, c: i32) -> i32\n    match c\n        3 =>\n"
                                      "            ^w.a\n            1\n        _ => 0\n"),
     "field_before_if_expr_arm_value": ("fn f(w: W, c: i32) -> i32\n    let v: i32 = if c == 2\n"
                                        "        ^w.a\n        1\n    else\n        0\n    v\n"),
-    # LARB R69 (AGAST #3968): a branch of an `if` used as a statement (always
+    # LARB R69: a branch of an `if` used as a statement (always
     # so without `else`) and an arm of a `match` used as one are never values;
     # their last line is discarded like any statement.  Loop bodies' reach is
     # test_ritz1_sema_discarded_array_if_arm.py's.
@@ -60,7 +60,7 @@ def test_a_whole_array_alone_is_refused(tmp_path, compiler, site):
 
 
 # What the error's alternatives say: they compile and run.  Each is used, as a
-# bare `a[0]` or `@&a` alone has no effect (LARB R64, AGAST #3491).
+# bare `a[0]` or `@&a` alone has no effect (LARB R64).
 def test_the_written_forms_still_compile(tmp_path):
     body = ("fn f(a:& [2]i32) -> i32\n    let e: i32 = a[0]\n    var c: [2]i32 = a\n"
             "    let r = @&a\n    c[1] + e - r[0]\n")

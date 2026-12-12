@@ -139,7 +139,7 @@ def test_serial_files_are_left_to_the_full_step(repo):
     assert likely_tests.select(repo) == ["test_plain.py"]
 
 
-# AGAST #3623: the pre-pass hands out its costly files first, so their tests
+# the pre-pass hands out its costly files first, so their tests
 # are not the tail seven idle workers wait on.  Costs come from the last
 # gate on the host; a file it never saw (new since) leads, being both the
 # likeliest to fail and of unknown cost.

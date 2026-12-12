@@ -19,7 +19,7 @@ import pytest
 from test_ritz1_for_header import GVEC, compile_with, run_with  # noqa: F401 (fixtures)
 from test_ritz1_for_iterable import COMPILERS, MAIN
 
-# AGAST #2806: each test's rows share one compile per compiler (batching.py).
+# Each test's rows share one compile per compiler (batching.py).
 pytestmark = pytest.mark.batched
 
 W = "struct W\n    k: i32\n    s: StrView\n\n"
@@ -97,7 +97,7 @@ def test_push_in_a_generic_fn_links(run_with, compiler, name):  # noqa: F811
 
 
 # Nothing but the generic fn pushes: no other code instantiates vec_push$T, so
-# the specialisation's own `v.push` must (AGAST #2944).
+# the specialisation's own `v.push` must.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_push_in_a_generic_fn_is_its_only_push(run_with, compiler):  # noqa: F811
@@ -106,7 +106,7 @@ def test_push_in_a_generic_fn_is_its_only_push(run_with, compiler):  # noqa: F81
     assert run_with(compiler, "only_push", program) == 0
 
 
-# AGAST #2942: `v.push(true)` on a Vec<bool>.  vec_push's receiver is `v`, not
+# `v.push(true)` on a Vec<bool>.  vec_push's receiver is `v`, not
 # `self`, so ritz1's bool check held the argument up against `v: *Vec<T>` and
 # refused it: "cannot use bool as a pointer".  One row per way a bool reaches
 # the push as a register: a literal, a bool local, a comparison (an i1) and a

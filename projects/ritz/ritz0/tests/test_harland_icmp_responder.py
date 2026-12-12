@@ -35,7 +35,7 @@ pub struct StrView
     len: i64
 """
 
-# The kernel logs through klog (AGAST #1885); these have its signatures and
+# The kernel logs through klog; these have its signatures and
 # do nothing.
 KLOG_STUB = """\
 import serial { StrView }

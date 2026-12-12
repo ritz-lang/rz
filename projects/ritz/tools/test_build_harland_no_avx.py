@@ -62,7 +62,7 @@ def test_harland_binaries_name_a_fixed_cpu_not_the_build_host(buildpy, tmp_path)
     assert not any("native" in f for f in flags), flags
     assert [f for f in flags if f.startswith("-march=")] == [f"-march={buildpy.HARLAND_MARCH}"]
     assert "-mno-avx" in flags
-    # Cryptosec's AES-NI path compiles for the kernel (AGAST #5617); the
+    # Cryptosec's AES-NI path compiles for the kernel; the
     # x86-64-v2 baseline does not include it.
     assert "-maes" in flags
 
@@ -75,7 +75,7 @@ def test_harland_baseline_has_no_avx(buildpy):
 
 @pytest.mark.unit
 def test_harland_store_key_differs_from_the_native_one(buildpy, tmp_path):
-    # An object compiled -march=native (any host, any #4912-era entry) can
+    # An object compiled -march=native (any host, any earlier entry) can
     # never answer a Harland module's key.
     target = buildpy.freestanding_target(_bin(buildpy, tmp_path / "h", "harland"))
     assert "-march=native" not in target.key_flags["clang"]
@@ -134,7 +134,7 @@ def _avx10_flag(tmp_path):
 
 @pytest.mark.integration
 def test_mno_avx_alone_does_not_stop_an_avx10_host(tmp_path):
-    # Why the baseline is fixed: #4912's `-march=native -mno-avx` on an
+    # Why the baseline is fixed: `-march=native -mno-avx` on an
     # AVX10 host, stood in for by an explicit -mavx10.1 (_avx10_flag: what -march=native
     # passes there as +avx10.1-512; -march=graniterapids alone does not
     # reproduce it) so this means the same on every build host. If clang

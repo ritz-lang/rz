@@ -60,7 +60,7 @@ def _compile(tmp_path, name, src, compiler):
         comp = run_ritz0([str(path), "-o", str(ll)], cwd=work, env=env, timeout=300)
     else:
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         comp = subprocess.run([str(binary), str(path), "-o", str(ll)], cwd=work,
                               env=env, capture_output=True, text=True, timeout=300)
@@ -82,7 +82,7 @@ def _compile_run(tmp_path, name, src, compiler):
     return subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
 
 
-# clang's spelling of x86_64-none-elf, as build_pipeline passes it (AGAST #4978).
+# clang's spelling of x86_64-none-elf, as build_pipeline passes it.
 FREESTANDING = "x86_64-unknown-none-elf"
 
 
@@ -100,7 +100,7 @@ def _freestanding_ir(compiler, tmp_path, src, env=None):
                          cwd=tmp_path, env=env, timeout=300)
     else:
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         comp = subprocess.run([str(binary), str(path), "-o", str(out),
                                "--target", FREESTANDING],
@@ -125,14 +125,14 @@ def test_a_freestanding_trap_calls_the_platform_hook(compiler, tmp_path):
     assert "syscall" not in ir, "a freestanding trap issued a syscall"
     assert "ritz_platform_fatal" in ir, "the trap did not reach the platform hook"
     # The message bytes end at the op, with no newline: the hook writes its
-    # own, as for an assert (AGAST #4617; a kernel report got a blank line).
+    # own, as for an assert (a kernel report got a blank line).
     # The NUL is the constant's terminator, outside the length passed.
     msgs = re.findall(r'c"(kernel\.ritz:2:5: integer overflow in `\+`[^"]*)"', ir)
     assert msgs == ["kernel.ritz:2:5: integer overflow in `+`\\00"], \
         f"{compiler}: wanted the trap message without a newline, got {msgs}"
 
 
-# A failing assert's stop, the overflow trap's twin (AGAST #4607): one
+# A failing assert's stop, the overflow trap's twin: one
 # `ritz_platform_fatal(msg, len, 1)` with the report's head line, in a
 # [[test]] fn and a [[test_helper]] alike.  The hook may be absent from the
 # module (declared for it), declared by it, or defined by it.
@@ -242,7 +242,7 @@ def test_arithmetic_overflow_stops_the_program(tmp_path, compiler, name):
     src, where = _located(marked)
     got = _compile_run(tmp_path, name, src, compiler)
     assert got.returncode == 1, f"{name}: expected exit 1, got {got.returncode}\n{got.stderr}"
-    # Hosted, the trap writes its own newline (AGAST #4617: only a
+    # Hosted, the trap writes its own newline (only a
     # freestanding message drops it, for ritz_platform_fatal adds one).
     want = f"{where}: integer overflow in `{op}`\n"
     assert got.stderr == want, f"{name}: wanted {want!r}, got {got.stderr!r}"

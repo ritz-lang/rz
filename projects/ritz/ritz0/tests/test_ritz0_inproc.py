@@ -210,7 +210,7 @@ def test_oracle_is_cached_by_source():
     assert other.rc == 6
 
 
-# AGAST #2793: a module ritz0 imports inside a compile is imported again by
+# A module ritz0 imports inside a compile is imported again by
 # every forked child (its copy of sys.modules is the forkserver's).  Three
 # such modules cost each compile ~14 ms of ~64.  The forkserver preloads them;
 # this pins that a compile imports nothing beyond ritz0_inproc.PRELOAD.
@@ -218,7 +218,7 @@ def test_oracle_is_cached_by_source():
 # The probe preloads as the forkserver does, skipping a name this Python lacks
 # (multiprocessing.forkserver.main: `except ImportError: pass`).  PRELOAD names
 # _colorize, stdlib only from 3.13; importing it unguarded failed this test on
-# CI's 3.12 (AGAST #2844).  MISSING_PRELOAD_NAME is preloaded too, so a probe
+# CI's 3.12.  MISSING_PRELOAD_NAME is preloaded too, so a probe
 # that stops skipping fails on every version, not just on CI's.
 MISSING_PRELOAD_NAME = "_ritz_no_such_module_2844"
 LAZY_IMPORTS_PROBE = f"""\

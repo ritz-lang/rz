@@ -23,18 +23,10 @@ echo "  OK: Grammar loaded (90 tokens, 64 rules)"
 # Test 2: Lex a simple file
 # Paths below are relative to examples/tier5_async/49_ritzgen.
 #
-# They used to be ../01_hello, ../10_structs, ../20_bytevec, ../30_arena --
-# from a flat examples/ layout that no longer exists.  01_hello moved to
-# tier1_basics/ and the other three are simply gone.  The consequences were
-# different for each test and both were bad:
-#
-#   Test 2 hard-failed on a missing file (`set -e`), and the message it printed
-#          was "OK: 01_hello lexed successfully" -- for a file that isn't there.
-#   Test 3 guarded on `[ -d "$dir/src" ]`, so all four misses were skipped and
-#          the loop asserted nothing while still printing its way to success.
-#
-# Neither was ever noticed because regression.sh's example allowlist meant this
-# test.sh had not been executed in CI at all (AGAST #1359).
+# A path that does not exist must fail the test: Test 2 under `set -e` would
+# otherwise print "OK: 01_hello lexed successfully" for a file that isn't
+# there, and a Test 3 guarded on `[ -d "$dir/src" ]` would skip every miss and
+# assert nothing while still printing its way to success.
 HELLO=../../tier1_basics/01_hello
 
 echo "Test 2: Lexing simple file..."
@@ -45,7 +37,7 @@ echo "  OK: 01_hello lexed successfully"
 echo "Test 3: Lexing example files..."
 LEXED=0
 for dir in "$HELLO" ../../tier1_basics/07_wc ../../tier2_stdlib/13_sort ../../tier3_coreutils/21_ls; do
-    # A missing directory is now a FAILURE, not a silent skip.  The whole point
+    # A missing directory is a FAILURE, not a silent skip.  The whole point
     # of this test is that it lexed real Ritz sources; a run that lexed none of
     # them must not report success.
     if [ ! -d "$dir/src" ]; then
@@ -82,7 +74,7 @@ if ! echo "$OUTPUT" | grep -q "fn parse(tokens: \*Token"; then
 fi
 echo "  OK: Parser code generated"
 
-# --- argument parsing (ritzlib.argspec, AGAST #1493) ---
+# --- argument parsing (ritzlib.argspec) ---
 # usage_error WANT CMD...: CMD must exit 1 with exactly WANT on stderr.
 usage_error() {
   local want=$1 rc=0 err; shift

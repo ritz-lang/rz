@@ -170,7 +170,7 @@ def merge(programs: list) -> Merged:
     rows = [_split(p) for p in programs]
     # A row whose last line has no newline is compiled alone: the merge
     # re-ends every item with one, so a batch would test another program
-    # (AGAST #4932: ritz1 refused exactly such files).
+    # (ritz1 refused exactly such files).
     ok = [sum(it.kind == "main" for it in items) == 1 and p.endswith("\n")
           for items, p in zip(rows, programs)]
     rows = [items if good else [] for items, good in zip(rows, ok)]
@@ -273,12 +273,12 @@ def unrename(text: str) -> str:
     return _SUFFIX.sub(r"\1", text)
 
 
-# ---- leaning: a row can't borrow from its batch (AGAST #2867) ---------------
+# ---- leaning: a row can't borrow from its batch ---------------
 #
 # A batch is one module, so whatever one row's code makes the compiler emit is
 # there for every row: an import, and every generic instance (`vec_get$i32`).
 # A row whose own compile never registers an instance it calls still links
-# beside a row that did.  #2519 measured it: ritz1 lowered `let w = p[1];
+# beside a row that did.  Measured: ritz1 lowered `let w = p[1];
 # w.get(1)` alone to an external `Vec$i32_get` that nothing defines, and
 # batched to `vec_get$i32`, because another row had asked for that instance.
 #
@@ -293,12 +293,12 @@ def unrename(text: str) -> str:
 # or a named type that holds one.  Those are the only things a compile emits
 # for one row's code that another row's could need.
 #
-# The things it needs are the symbols it declares, and (AGAST #2988) the named
-# types it uses without defining.  #2926 measured that: ritz1 lowered a row's
+# The things it needs are the symbols it declares, and the named
+# types it uses without defining.  Measured: ritz1 lowered a row's
 # `Has(Some(6))` alone to an `alloca %Option$i32` it never defined, which clang
 # refuses ("Cannot allocate unsized type"); batched, another row's definition
-# of `%Option$i32` served it.  And (AGAST #3905) the symbols it uses and never
-# binds at all: #2562's `call i64 @Vec$S_push`, with no instance and no declare,
+# of `%Option$i32` served it.  And the symbols it uses and never
+# binds at all: a `call i64 @Vec$S_push`, with no instance and no declare,
 # is invalid IR alone and whole beside a sibling that defined the instance.
 # Only these rows pay for the second compile: ritz0's, in
 # process, costs ~120 ms, about what the whole row would have alone.
@@ -307,7 +307,7 @@ _SYM = r'@(?:"((?:[^"\\]|\\.)*)"|([-\w.$]+))'
 _DECLARE = re.compile(rf"^declare\b[^@\n]*{_SYM}", re.MULTILINE)
 _DEFINE = re.compile(rf"^define\b[^@\n]*{_SYM}\(", re.MULTILINE)
 _REF = re.compile(_SYM)
-# Named types (AGAST #2988): `%T = type {...}`, and a `%T` wherever it's named.
+# Named types: `%T = type {...}`, and a `%T` wherever it's named.
 # A local value is spelled the same way, so a name only counts as a type use
 # where the batch defines a type of that name.
 _TNAME = r'%(?:"((?:[^"\\]|\\.)*)"|([-\w.$]+))'
@@ -609,7 +609,7 @@ def _ask(kind, compiler, program, filename, at, worker):
         return None
     ctx.used = True
     # The answer is this row's compile, made by the chunk's batch (perhaps on
-    # another worker): spawn_guard counts it as the row's spawn (AGAST #4627).
+    # another worker): spawn_guard counts it as the row's spawn.
     guard = sys.modules.get("spawn_guard")
     if guard is not None:
         guard.note_spawn(f"batched {kind} answer ({compiler})")

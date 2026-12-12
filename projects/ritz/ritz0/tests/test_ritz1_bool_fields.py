@@ -50,8 +50,8 @@ struct G
 
 """
 
-# Bool fields are read only as `if x.b` here: `not x.b` (AGAST #1646) and
-# `call().b` (AGAST #1647) are separate ritz1 gaps.
+# Bool fields are read only as `if x.b` here: `not x.b` and
+# `call().b` are separate ritz1 gaps.
 PROGRAMS = {
     # (a) bool PARAM into a let-bound literal: was invalid IR (store i64 of i1).
     "a_let_lit_from_param": STRUCT_F

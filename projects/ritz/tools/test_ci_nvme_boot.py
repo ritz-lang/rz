@@ -53,11 +53,11 @@ REPO = ci_local.REPO_ROOT
 NVME_SCRIPT = "projects/harland/tools/test_nvme_boot.sh"
 MSIX_SCRIPT = "projects/harland/tools/test_msix_boot.sh"
 
-# The QEMU stub models the kernel's storage guard (AGAST #4883): an ESP
+# The QEMU stub models the kernel's storage guard: an ESP
 # without \harland\storage-format is the guard boot, which gets
 # $FAKE_GUARD_SERIAL (default: kfs refusing harland-data) and writes nothing
 # to the data drive unless FAKE_GUARD_WRITE=1. An ESP with
-# \harland\fault-nvme is the fault boot (AGAST #5898), which gets
+# \harland\fault-nvme is the fault boot, which gets
 # $FAKE_FAULT_SERIAL and logs "FAULT BOOT" to $STUB_LOG. Otherwise it writes
 # $FAKE_SERIAL to the `-serial file:PATH` it was given; with FAKE_PERSIST=1
 # it also writes a goliath block-store header (sector 0:
@@ -121,7 +121,7 @@ def _pattern_fnv(first: int = 1) -> int:
 
 def nvme_line(sectors: int = 8192, fnv: int | None = None, lba: int = 512) -> str:
     fnv = _pattern_fnv() if fnv is None else fnv
-    # ", flush ok": the namespace's boot-time NVMe Flush (AGAST #4835)
+    # ", flush ok": the namespace's boot-time NVMe Flush
     return (rf"[nvme] harland-data nsid 1: {sectors} sectors, LBA 1-200 fnv1a={fnv}"
             rf", {lba}-byte LBAs, flush ok\n")
 
@@ -129,12 +129,12 @@ def nvme_line(sectors: int = 8192, fnv: int | None = None, lba: int = 512) -> st
 INITRAMFS = r"[initramfs] Loaded 42 entries\n"
 PERSIST = r"  [OK] Persistent storage (goliath image: boot 1, 3 blobs)\n"
 # No \harland\net-selftest on this ESP, so the kernel leaves the NIC alone
-# before init (AGAST #4335); test_nvme_boot.sh requires this line.
+# before init; test_nvme_boot.sh requires this line.
 NET_SKIPPED = r"[net] Network self-tests skipped: boot option off\n"
 SUITE_PASSED = r"  Results: 10 passed, 0 failed\n  ALL TESTS PASSED\n"
 PASSED = NET_SKIPPED + nvme_line() + INITRAMFS + PERSIST + SUITE_PASSED
 # The guard boot (no \harland\storage-format): kfs leaves harland-data alone.
-# The fault boot's own lines (AGAST #5898): the driver gave up on cid 14,
+# The fault boot's own lines: the driver gave up on cid 14,
 # dropped its late completion, reset the queue and retried; the read of the
 # disk's end afterwards hashes the pattern.
 FAULT_GAVE_UP = r"[nvme] fault-nvme: gave up on cid 14 just before its completion\n"
@@ -148,7 +148,7 @@ def tail_line(fnv: int | None = None) -> str:
 
 
 FAULT_LINES = FAULT_GAVE_UP + FAULT_DROPPED + FAULT_RESET + tail_line()
-# What the unfixed driver logged in the gate (AGAST #5898): the late
+# What the unfixed driver logged in the gate: the late
 # completion answers the next command, and every one after it.
 DESYNC = (FAULT_GAVE_UP + r"[nvme] command 0x1 timed out\n"
           r"[nvme] completion for cid 14, expected 15\n")
@@ -305,7 +305,7 @@ def test_all_checks_pass_on_two_nvme_disks_and_no_virtio_blk(tree):
 
 
 # --------------------------------------------------------------------------
-# AGAST #4883: without storage-format, kfs must not touch harland-data
+# without storage-format, kfs must not touch harland-data
 # --------------------------------------------------------------------------
 
 
@@ -367,7 +367,7 @@ def test_no_verdict_before_the_timeout_fails(tree):
 
 
 # --------------------------------------------------------------------------
-# AGAST #4088: the 4 KiB-LBA variant (NVME_LBA_SIZE=4096)
+# the 4 KiB-LBA variant (NVME_LBA_SIZE=4096)
 # --------------------------------------------------------------------------
 
 
@@ -463,7 +463,7 @@ def _plant_image(root: Path) -> None:
 
 
 # --------------------------------------------------------------------------
-# AGAST #5898: one command times out, and nothing after it may suffer
+# one command times out, and nothing after it may suffer
 # --------------------------------------------------------------------------
 
 

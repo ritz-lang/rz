@@ -81,12 +81,12 @@ pub fn main() -> i32
 }
 
 
-# AGAST #4273: a suffix is lowercase only (LANGUAGE_SPEC §2.6). ritz0's
+# A suffix is lowercase only (LANGUAGE_SPEC §2.6). ritz0's
 # NUMBER_SUFFIXES has no `U`/`I` form, so `1U32` lexes as `1` and the
 # identifier `U32`, and the program is refused downstream at the `U`; ritz1's
 # lexer took `[uUiI]` and compiled it. Each must fail on all three at the
 # suffix's column, naming the stray identifier, in one wording: a second
-# statement on the line is "unexpected 'U32'" everywhere (AGAST #4283).
+# statement on the line is "unexpected 'U32'" everywhere.
 # name -> (program, "line:col", message fragment)
 UPPERCASE = {
     "upper_u32": ("pub fn main() -> i32\n    let a = 1U32\n    return 0\n",

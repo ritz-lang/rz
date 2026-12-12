@@ -81,7 +81,7 @@ ROWS = {
         PRELUDE
         + "fn main() -> i32\n    var c: i32 = 0\n    while c < 2\n        c += 1\n"
         "        match c\n            1 => pair()\n            _ => num()\n    g as i32\n", 11),
-    # AGAST #5479: the last statement of a discarded statement `if`'s arm.
+    # The last statement of a discarded statement `if`'s arm.
     "if_arm_tail": (
         PRELUDE
         + "fn f(c: i32) -> i32\n    if c > 0\n        match c\n"
@@ -107,7 +107,7 @@ ROWS = {
         "            match d\n                0 => pair()\n                _ => num()\n"
         "            num()\n        _ => 5\n"
         "fn main() -> i32\n    f(0, 0) as i32 + g as i32\n", 14),
-    # AGAST #5497: an inline `if` expression whose value nothing reads
+    # An inline `if` expression whose value nothing reads
     # joins its arms with no phi either -- as a match arm's body...
     "if_expr_match_arm": (
         PRELUDE
@@ -140,7 +140,7 @@ ROWS = {
         + "fn main() -> i32\n    for c in 0..2\n        match c\n"
         "            0 => if c > 0 then pair() else num()\n            _ => pass\n"
         "    g as i32\n", 10),
-    # AGAST #5493: arms that assign, an integer field beside a bool one
+    # Arms that assign, an integer field beside a bool one
     # (rdb's DWARF line machine). An assignment is a statement: the arm has
     # no value, as a `pass` arm has none. ritz0 merged the assigned values.
     "assignment_arms": (
@@ -170,7 +170,7 @@ def _compile(request, compiler, tmp_path, source):
     else:
         request.getfixturevalue("ritz1_bin")
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=tmp_path, env=env,
                               capture_output=True, text=True, timeout=300)

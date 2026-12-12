@@ -40,9 +40,9 @@ RETIRED_FILES = [
     "async/task.ritz",
 ]
 
-# Each of these was defined by at least two runtimes.  The operations that
-# used to be free functions (spawn_task, run_tasks, task_server_run*) are
-# methods on these structs now, so the structs are the unique definitions.
+# Each of these was defined by at least two runtimes.  The operations are
+# methods on these structs, not free functions (spawn_task, run_tasks,
+# task_server_run*), so the structs are the unique definitions.
 ONE_DEFINITION = [
     ("struct", "Task"),
     ("struct", "TaskPool"),

@@ -70,7 +70,7 @@ PROGRAMS = {
                "fn main() -> i32\n    let size: i64 = if true\n"
                "        let twice: i64 = twice(1)\n        size(twice)\n    else\n        0\n"
                "    size as i32\n", 6),
-    # Once bound, a call of the non-fn local is still refused (#2407).
+    # Once bound, a call of the non-fn local is still refused.
     "const_span_u8": ("const T: [4]u8 = [1, 2, 3, 4]\n" + _SUM +
            "fn main() -> i32\n    total(@T)\n", 104),
     # A second const, so the span names its own global.
@@ -78,7 +78,7 @@ PROGRAMS = {
                    "fn main() -> i32\n    total(@A) - total(@B)\n", 79),
 }
 
-# Once bound, a call of the non-fn local is still refused (#2407).
+# Once bound, a call of the non-fn local is still refused.
 REFUSED = ("fn size() -> i32\n    7\nfn main() -> i32\n"
            "    let size: i32 = 3\n    size()\n")
 REFUSAL = "'size' is a local, not a fn: it can't be called"
@@ -92,7 +92,7 @@ def _compile(compiler, tmp_path, source):
     if compiler == "ritz0":
         return run_ritz0([str(src), "-o", str(ll)], cwd=tmp_path, env=env, timeout=300), ll
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     proc = subprocess.run([str(binary), str(src), "-o", str(ll), "-I", str(RITZ_ROOT)],
                           cwd=tmp_path, env=env, capture_output=True, text=True, timeout=300)

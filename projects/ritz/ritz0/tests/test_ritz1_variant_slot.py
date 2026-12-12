@@ -65,7 +65,7 @@ pub fn main() -> i32
     0
 """
 
-# AGAST #2926: a variant's payload is a slot too.  `Has(W)` gives the inner
+# A variant's payload is a slot too.  `Has(W)` gives the inner
 # ctor no enum, so it must not borrow the fn's Option<i64> return type.
 VARIANT_PAYLOAD = """\
 struct W

@@ -45,7 +45,7 @@ import pytest
 from ritz0_inproc import run_ritz0
 import test_table_rows as table_rows
 
-# One worker runs the file, so the warm stores below are seeded once (#4897).
+# One worker runs the file, so the warm stores below are seeded once.
 pytestmark = [pytest.mark.integration,
               pytest.mark.xdist_group("cas_private_symbol_worktrees")]
 
@@ -98,7 +98,7 @@ def _warm_store(store: Path, compiler: str, tmp_path_factory, monkeypatch) -> No
     import test_runner
     cas = test_runner._build_module().cas
     if compiler != "ritz0":
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert (RITZ1_BUILD / compiler).exists(), \
             f"{compiler} missing; run `make -C ritz1 bootstrap`"
     warm = _WARM.get(compiler)
@@ -243,9 +243,9 @@ def _emitted_ir(compiler: str, wt: Path) -> str:
     return out.read_text()
 
 
-# AGAST #5187: `DIFile`'s directory is a checkout-relative path, like a
-# private fn's symbol (AGAST #4626), so two worktrees emit byte-identical IR.
-# It used to be the absolute directory, which made every module's `.ll` differ
+# `DIFile`'s directory is a checkout-relative path, like a
+# private fn's symbol, so two worktrees emit byte-identical IR.
+# An absolute directory would make every module's `.ll` differ
 # between worktrees and put the path into each object's `.debug_str` (clang
 # emits the debug info the IR carries, -g or not), so an object from the
 # shared store did not match a rebuild of the same source elsewhere.
@@ -279,7 +279,7 @@ def test_module_stem_is_relative_to_its_checkout(tmp_path):
     assert stems[0].startswith("a_")
 
 
-# AGAST #5211: the builder image compiles at `/src`, a `git archive` with no
+# The builder image compiles at `/src`, a `git archive` with no
 # `.git`, so its objects hashed the absolute `/src/...` path while a CI
 # checkout hashed the path below its repository root.  A published
 # toolchain seeded into the checkout and partly recompiled there linked the
@@ -306,7 +306,7 @@ def test_private_symbol_is_relative_to_its_workspace_root(compiler, tmp_path):
             != mangled("lib/a.ritz"))
 
 
-# AGAST #5803 (M1.6): ritzlib installed outside any checkout, as the
+# (M1.6): ritzlib installed outside any checkout, as the
 # Harland dev box's /share/ritzlib, is found through `-I /share`; the host
 # builds the same plan with `-I <image root>/share`.  The file key named the
 # absolute path, so the two ritz1 binaries differed in `.debug_line` and in
@@ -355,7 +355,7 @@ def test_file_anchor_names_a_workspace_root_without_git(tmp_path):
         == tmp_path / "img"
 
 
-# AGAST #4863 (docs/PACKAGES.md "Identity"): a directory holding
+# (docs/PACKAGES.md "Identity"): a directory holding
 # `ritz-package.toml` names its files `pkg/<package name>/<relative path>`,
 # in private fns' symbols and in the store's module identity alike, so an
 # installed package's prebuilt objects link against an importer's instances

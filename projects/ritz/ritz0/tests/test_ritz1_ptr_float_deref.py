@@ -89,7 +89,7 @@ pub fn main() -> i32
     return 42
 """
 
-# AGAST #2034: `g + i` on a global `*T` strides by sizeof(T), for a plain
+# `g + i` on a global `*T` strides by sizeof(T), for a plain
 # add and a left-associated chain.
 GLOBAL_PROG = """\
 var g: *{t} = null

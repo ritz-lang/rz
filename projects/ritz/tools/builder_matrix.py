@@ -69,14 +69,14 @@ import manifest  # noqa: E402
 
 OPT_IN_MARKER = "uses the builder (AGAST #4825)"
 
-#: What the matrix runs, in this order: buddhafinger (AGAST #4846, Aaron,
-#: 2026-11-27) and the excluded skeleton packages (AGAST #5194). rythoz is
-#: on hold (Aaron, 2026-12-08): no matrix run until it resumes.
+#: What the matrix runs, in this order: buddhafinger
+#: and the excluded skeleton packages. rythoz is
+#: on hold: no matrix run until it resumes.
 MATRIX_PACKAGES = ("buddhafinger", "deckard", "z8")
 
 #: The matrix packages that do not gate a merge: skeleton epics built and
 #: tested after each merge, a failure printing a ready-to-file AGAST task
-#: instead of turning main red (AGAST #5194). They are excluded from the
+#: instead of turning main red. They are excluded from the
 #: train gate too (gate_packages): gating them would block every train on
 #: another epic's work in progress.
 NON_GATING_PACKAGES = ("deckard", "z8")
@@ -100,7 +100,7 @@ MATRIX_EPICS = {
     "z8": 5183,
 }
 
-#: Swept packages the builder can't run, and why (AGAST #4847).
+#: Swept packages the builder can't run, and why.
 NOT_IN_MATRIX = {
     # The entrypoint copies the mounted package over the workspace's
     # projects/ritz, which then has no ritz1/build/ritz1: the
@@ -182,7 +182,7 @@ def matrix_entries(rz=None, known=None, workspace: Path = WORKSPACE,
     return entries
 
 
-#: Generated from matrix_entries() by `woodpecker --write` (AGAST #4846).
+#: Generated from matrix_entries() by `woodpecker --write`.
 WOODPECKER_PIPELINE = WORKSPACE / ".woodpecker" / "builder.yml"
 
 #: The first step's image: POSIX sh and curl, enough to poll a registry.

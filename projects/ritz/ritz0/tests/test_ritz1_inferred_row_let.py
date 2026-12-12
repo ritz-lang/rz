@@ -120,7 +120,7 @@ _STORES = """\
     return 0
 """
 
-# How q is bound.  `ptr_annotated` is #2556's `let q: *[3]S = @x[0]`, which
+# How q is bound.  `ptr_annotated` is the `let q: *[3]S = @x[0]`, which
 # named no S either; the same fix names it (the scalar `*[3]i32` was right).
 OPS = {"ref": "let q = @", "mut_ref": "let q = @&", "ptr_annotated": "let q: *[3]{t} = @"}
 MUT_OPS = ["mut_ref", "ptr_annotated"]

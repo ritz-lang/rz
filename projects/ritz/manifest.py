@@ -70,7 +70,7 @@ class Table:
     # One is still an error, but one that says where the key goes now.
     moved_from: dict[tuple, dict[str, str]] = field(default_factory=dict)
     # Exactly one of these keys must be present (a dependency's `path` or
-    # `version`, AGAST #4865).
+    # `version`).
     one_of: tuple[str, ...] = ()
 
 
@@ -630,10 +630,10 @@ def load(path) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Package targets: [[bin]], [[lib]] and the build profile (AGAST #3632)
+# Package targets: [[bin]], [[lib]] and the build profile
 #
 # What a loaded manifest asks to build. Moved here from build.py, next to
-# the schema that validated the same keys. RFC #109 Phase 1: entry point
+# the schema that validated the same keys. Entry point
 # resolution, source discovery, build profiles.
 # ---------------------------------------------------------------------------
 
@@ -887,7 +887,7 @@ class BinaryConfig:
                                  # function half; `main` for a hosted binary)
     entry: str = ""              # The full `[[bin]] entry` ("module::fn"), or
                                  # "" when none was declared. The compile step
-                                 # checks `entry_fn` is defined (AGAST #5067).
+                                 # checks `entry_fn` is defined.
     freestanding: bool = False   # If True, no runtime, custom linker
     target: str = ""             # Target triple (e.g., "x86_64-none-elf")
     target_os: str = ""          # Target OS for conditional compilation (e.g., "harland", "linux")
@@ -895,7 +895,7 @@ class BinaryConfig:
     asm_files: list[Path] | None = None  # Assembly files to compile
     code_model: str = ""         # LLC code model (e.g., "kernel")
     no_red_zone: bool = False    # Disable red zone (for kernels)
-    stack_protector: bool = False  # Compiler's --stack-protector (AGAST #2590)
+    stack_protector: bool = False  # Compiler's --stack-protector
     bin_sources: list[str] | None = None  # Per-binary source directories
     pic: bool = False            # Generate position-independent code (for PIE executables)
     link_runtime: bool = False   # Link with Ritz runtime (_start that calls main and sys_exit)
@@ -937,9 +937,6 @@ class LibraryConfig:
                 if module.resolve().relative_to(root).as_posix() not in drop]
 
 
-# =============================================================================
-# End RFC #109 Phase 2
-# =============================================================================
 
 
 def find_package_at(path: Path) -> tuple[Path, dict] | None:
@@ -1019,7 +1016,7 @@ def find_all_packages(search_dir: Path | None = None) -> list[tuple[Path, dict]]
 
     # Search for all ritz.toml files recursively.  docs/archive is retired
     # code that nothing should build: rz.toml's [workspace.exclude] keeps it
-    # out of the workspace, and `--all` skips it the same way (AGAST #4648).
+    # out of the workspace, and `--all` skips it the same way.
     for toml_path in sorted(search_dir.glob("**/ritz.toml")):
         pkg = toml_path.parent
         parts = toml_path.relative_to(search_dir).parts
@@ -1104,7 +1101,7 @@ def plan_binaries(pkg_dir: Path, config: dict) -> BinaryPlan:
     if is_test_only:
         return plan  # Test-only packages have no binaries
 
-    # Package-level sources configuration (RFC #109)
+    # Package-level sources configuration
     from resolve import package_sources  # resolve imports this module
     pkg_sources = package_sources(config)
     if pkg_sources is None:
@@ -1130,13 +1127,13 @@ def plan_binaries(pkg_dir: Path, config: dict) -> BinaryPlan:
         for bin_entry in config["bin"]:
             name = bin_entry["name"]
             # Read before entry resolution: whether the target is freestanding
-            # decides which entry functions `entry` may name (AGAST #4434).
+            # decides which entry functions `entry` may name.
             freestanding = bin_entry.get("freestanding", False)
             entry = ""   # set only by the `entry = "module::fn"` branch below
 
-            # RFC #109: entry = "module::function". Both halves are honoured:
+            # entry = "module::function". Both halves are honoured:
             # the module selects the source file, the function is the target's
-            # entry function (AGAST #4434, LARB R68).
+            # entry function (LARB R68).
             if "entry" in bin_entry:
                 entry = bin_entry["entry"]
                 # Use bin-specific sources if provided, else package-level
@@ -1278,7 +1275,7 @@ def get_binaries(pkg_dir: Path, config: dict) -> list[BinaryConfig]:
 
 
 # ---------------------------------------------------------------------------
-# Package tests: which .ritz files `test` runs (moved from build.py, #3632)
+# Package tests: which .ritz files `test` runs (moved from build.py)
 # ---------------------------------------------------------------------------
 
 class StrayTestsDirError(Exception):

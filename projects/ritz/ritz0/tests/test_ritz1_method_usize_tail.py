@@ -63,7 +63,7 @@ import pytest
 from test_ritz1_builtin_struct_shadow import _run_pkg
 from test_ritz1_for_header import batch_build, batch_compile
 
-# AGAST #3524: each test's rows share one compile per compiler (batching.py).
+# Each test's rows share one compile per compiler (batching.py).
 pytestmark = pytest.mark.batched
 
 # The returned expression, with `{r}` the receiver, and the exit code.

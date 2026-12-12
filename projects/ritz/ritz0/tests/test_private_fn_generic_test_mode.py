@@ -68,7 +68,7 @@ def test_instance_in_test_harness_calls_its_modules_private_fn(
         compiler, tmp_path, monkeypatch):
     """The acceptance case: the test binary links and its test passes."""
     if compiler != "ritz0":
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert (RITZ1_BUILD / compiler).exists(), \
             f"{compiler} missing; run `make -C ritz1 bootstrap`"
     sys.path.insert(0, str(RITZ_ROOT / "ritz0"))

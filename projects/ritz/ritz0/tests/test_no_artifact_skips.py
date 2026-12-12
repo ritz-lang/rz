@@ -72,8 +72,6 @@ def _skip_reasons(source: str) -> list[tuple[int, str]]:
     return reasons
 
 
-# AGAST #1333: the #1327 word list matched 0 of the 12 skip reasons then in
-# the tree; the only lines it fired on were the two #1327 itself deleted.
 # These are pytest `-rs` lines, verbatim in shape, each a skip on a missing
 # file or artifact. A tracked file that is absent means a broken checkout, so
 # the test should fail, not skip.
@@ -85,7 +83,7 @@ ARTIFACT_SKIPS = [
     "SKIPPED [2] test_x.py:5: sample program missing",
     "SKIPPED [1] test_x.py:5: Missing fixture file",
     "SKIPPED [1] test_x.py:5: /tmp/x: No such file or directory",
-    # AGAST #3797: projects/cryptosec is tracked, so its absence is a
+    # Projects/cryptosec is tracked, so its absence is a
     # broken checkout too.
     "SKIPPED [2] test_cryptosec_ritz1_shapes.py:179: cryptosec not checked out",
 ]

@@ -184,7 +184,7 @@ def test_help_says_how_to_ping():
 
 
 # --------------------------------------------------------------------------
-# Inbound reachability (AGAST #5447). Outbound ping works because slirp
+# Inbound reachability. Outbound ping works because slirp
 # proxies a guest-initiated echo; inbound needs a forward, and slirp's is
 # hostfwd, TCP/UDP/unix only. The supported path is that forward, and these
 # pin it: the shell machine's argv carries the UDP rule, and the real QEMU

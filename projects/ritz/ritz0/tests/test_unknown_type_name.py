@@ -45,7 +45,7 @@ REFUSED = {
     "generic_fn": "fn f<T>(x: *T, y: *^Nope) -> i32\n    0\n",
     # A generic's parameter is in scope only in its own item.
     "param_out_of_scope": "struct B<T>\n    v: T\n\nfn f(x: *^T) -> i32\n    0\n",
-    # A name written where ritz1's AST keeps no source spelling (AGAST #4021):
+    # A name written where ritz1's AST keeps no source spelling:
     # a generic argument (mangled `Option$Nope`), an enum payload (no enum
     # node), an unused alias's target and a cast's type.
     "generic_arg": "struct P\n    a: Option<^Nope>\n",
@@ -60,14 +60,14 @@ REFUSED = {
     # A generic's parameter is in scope in its own item only, there too.
     "generic_arg_out_of_scope": "struct B<T>\n    v: T\n\nfn f(x: *Option<^T>) -> i32\n    0\n",
     "cast_out_of_scope": "fn g<T>(x: *T) -> i32\n    0\n\nfn f(p: *u8) -> i32\n    let q: *u8 = p as *^T as *u8\n    0\n",
-    # A struct literal's name (AGAST #3993).  ritz1 compiled an unannotated
+    # A struct literal's name.  ritz1 compiled an unannotated
     # `let` of one to an uninitialised alloca, and refused one in an argument
     # with no location ("struct not found for literal").  A struct variant's
-    # name builds the variant since AGAST #4187: `struct_lit_variant` runs in
+    # name builds the variant: `struct_lit_variant` runs in
     # test_named_struct_variants.py.
     "struct_lit": "fn f() -> i32\n    let a = ^Nope { code: 2 }\n    0\n",
     "struct_lit_empty": "fn f() -> i32\n    let a = ^Nope {}\n    0\n",
-    # AGAST #4171: a struct-style variant's field (no StructDef to walk) and
+    # A struct-style variant's field (no StructDef to walk) and
     # a generic call's type argument (a bare token, never a type_spec).
     "variant_field": "enum E\n    A\n        x: ^Nope\n    B\n",
     "variant_field_ptr": "enum E\n    A\n        a: i32\n        x: *^Nope\n    B\n",
@@ -76,7 +76,7 @@ REFUSED = {
     "generic_call_ref": "fn g<T>(x: @T) -> i32\n    0\n\nfn f(p: @i32) -> i32\n    g<@^Nope>(p)\n",
     "generic_call_array": "fn g<T>(x: i64) -> i64\n    x\n\nfn f() -> i64\n    g<[2]^Nope>(3)\n",
     "generic_call_list":"fn g<T, U>(x: i64) -> i64\n    x\n\nfn f() -> i64\n    g<i32, *^Nope>(3)\n",
-    # AGAST #4654: a generic type's own name.  ritz1's slot keeps only the
+    # A generic type's own name.  ritz1's slot keeps only the
     # mangled `Zork$u8`, so nothing judged `Zork`; nor `Vec` with no import.
     "generic_base_param": "fn f(a: ^Zork<u8>) -> i64\n    0\n",
     "generic_base_let": "fn f() -> i32\n    var q: *^Zork<u8> = null\n    0\n",
@@ -86,8 +86,8 @@ REFUSED = {
     "vec_without_import": "fn f(a: @^Vec<u8>) -> i64\n    0\n",
 }
 
-# One case per compiler, a table of sites (AGAST #4654: 123 cases were the
-# suite's growth; `assert_refusals` batches the sites and names each failure).
+# One case per compiler, a table of sites (`assert_refusals` batches the
+# sites and names each failure).
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_an_unknown_type_name_is_refused(tmp_path, compiler):
     rows = {site: (marked + MAIN, f"unknown type `{re.search(r'\^(\w+)', marked).group(1)}`")
@@ -127,7 +127,7 @@ KNOWN = (
     "fn raw(p: *u8) -> *u8\n    p\n\n"
     "impl Later\n    fn me(self: *Self) -> *Self\n        self\n\n"
     "fn first<T>(x: *T) -> T\n    let y: T = *x\n    y\n\n"
-    # The positions AGAST #4021 judges, each with its item's own `T`: a
+    # The positions judged, each with its item's own `T`: a
     # generic argument, a generic enum's payload, an alias's target, a cast.
     "enum Opt<T>\n    Has(*T)\n    Two(i32, Option<T>)\n    Not\n\n"
     "type BoxI = Box<i32>\n\ntype PL = *Later\n\n"
@@ -135,14 +135,14 @@ KNOWN = (
     "impl<T> Wrap<T>\n    fn raw(self: *Wrap<T>) -> *u8\n"
     "        let q: *Option<*T> = null\n        self as *Wrap<T> as *u8\n\n"
     "fn second<T>(x: *T) -> *u8\n    x as *Option<T> as *u8\n\n"
-    # AGAST #4171: a struct-style variant's fields, and a generic call's
+    # A struct-style variant's fields, and a generic call's
     # type argument naming the caller's own `T`.
     "enum Shape<T>\n    Pt\n        x: *T\n        l: *Later\n    Nil\n\n"
     "fn third<T>(x: *T) -> T\n    first<T>(x)\n\n"
     # A comparison after a cast: `b` and `c` are values, not `Id<b, c>`.
     "fn two(x: bool, y: bool) -> i32\n    0\n\n"
     "fn cmp(a: i32, b: i32, c: i32, d: i32) -> i32\n    two(a as Id < b, c > d)\n\n"
-    # AGAST #4654: a generic's own name, declared, built in or imported.
+    # A generic's own name, declared, built in or imported.
     "fn built(a: Span<u8>, o: Option<i32>, r: Result<i32, i32>, x: Opt<i32>) -> i64\n"
     "    a.len\n\n"
     "fn vec_len(v: @Vec<u8>) -> i64\n    v.len\n\n"

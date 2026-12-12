@@ -105,7 +105,7 @@ pub fn main() -> i32
 
 # --- other constant expressions ritz1 zeroed before the fix -----------------
 # Each program checks its own value and returns 3 when it matches. ritz0
-# folds these too since AGAST #2150; test_const_compound_value.py holds the
+# folds these too; test_const_compound_value.py holds the
 # cross-compiler agreement tests.
 
 FOLDED_FORMS = {
@@ -203,7 +203,7 @@ pub fn main() -> i32
 
 ALL_RUNNABLE = {**NEGATIVE_FORMS, **WORKING_FORMS}
 
-# ritz1 already accepted these literals; ritz0 does too since #2150
+# ritz1 accepts these literals; ritz0 does too
 # (test_const_compound_value.py).
 RITZ1_ONLY_WORKING_FORMS = {
     "bool_true": """\

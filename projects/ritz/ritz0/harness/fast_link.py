@@ -44,7 +44,7 @@ from pathlib import Path
 
 STATS = {"fast": 0, "fallback": 0}
 
-# -O0 is clang's default and the level the helper compiles at (AGAST #2808).
+# -O0 is clang's default and the level the helper compiles at.
 _FLAGS = {"-w", "-nostdlib", "-no-pie", "-c", "-O0"}
 # subprocess.run keywords the fast path can honour.
 _KWARGS = {"cwd", "capture_output", "text", "check", "timeout"}
@@ -257,7 +257,7 @@ def _fast(plan: dict, cwd) -> bool:
 # A freestanding test link has no ritzlib.memory to define the allocator
 # primitives a Drop impl's glue calls: a single-file test program imports
 # ritzlib as declarations only, so once Vec and String got Drop impls their
-# scope-end drops referenced `free` and the link failed (AGAST #2159). A weak
+# scope-end drops referenced `free` and the link failed. A weak
 # no-op stands in. Weak, so a link that does carry ritzlib's real `free` uses
 # that one; a no-op is enough for a codegen test, whose fake Vecs usually
 # point at stack memory anyway (a real free would reject those). Only
@@ -283,7 +283,7 @@ def _free_stub() -> Path:
         ll = Path(directory) / "free.ll"
         ll.write_text(_FREE_STUB_SRC)
         obj = Path(directory) / "free.o"
-        # The triple it declares (AGAST #4978): without --target clang
+        # The triple it declares: without --target clang
         # compiles for its own default and warns -Woverride-module.
         built = subprocess.run(["clang", "-c", "--target=x86_64-unknown-linux-gnu",
                                 str(ll), "-o", str(obj)],

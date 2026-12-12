@@ -21,8 +21,8 @@ from test_ref_into_value import COMPILERS, _run
 
 pytestmark = pytest.mark.integration
 
-# ritz1 spells `Self` as the impl's type too, and parses `self:= T` (AGAST
-# #3249): before, a `self:= T` dropped the whole impl ("unexpected '='"), and
+# ritz1 spells `Self` as the impl's type too, and parses `self:= T`:
+# before, a `self:= T` dropped the whole impl ("unexpected '='"), and
 # all but a lent receiver in a non-generic impl was `unhandled EXPR_MEMBER`.
 
 # name -> (program, exit status)

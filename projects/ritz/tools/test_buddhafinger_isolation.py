@@ -89,16 +89,16 @@ class TestSweepExcludesBuddhafinger:
         assert rz.resolve_project("buddhafinger") == "buddhafinger"
 
     def test_ci_opts_into_the_builder_matrix_not_a_host_step(self, rz):
-        # AGAST #4826: no step in main.yml runs the Makefile target on the
+        # no step in main.yml runs the Makefile target on the
         # runner's own toolchain any more -- that was the isolation gap.
         assert not re.search(rf"^\s*run:\s*{re.escape(ENTRY)}\s*$",
                              WORKFLOW.read_text(), re.MULTILINE)
-        # Instead it is in the builder-matrix job's package list (AGAST
-        # #4825), which runs it inside the published builder image.
+        # Instead it is in the builder-matrix job's package list,
+        # which runs it inside the published builder image.
         assert "buddhafinger" in builder_matrix.list_packages(rz=rz)
 
     def test_the_builder_matrix_entry_runs_the_suite(self):
-        # AGAST #5098: the real build+test is the builder-matrix job's, not
+        # the real build+test is the builder-matrix job's, not
         # this suite's. The entry must not be `build_only`: that would build
         # the package and never run its tests, leaving its stated gate empty.
         entry = next(e for e in builder_matrix.matrix_entries(workspace=WORKSPACE)
@@ -107,7 +107,7 @@ class TestSweepExcludesBuddhafinger:
         assert entry["build_only"] is False
 
     def test_harland_boot_is_a_build_all_step_after_qemu(self):
-        # AGAST #4920: the Harland acceptance boot (#4833) is its own step in
+        # the Harland acceptance boot is its own step in
         # the job that installs QEMU, which GitHub and ci-local (the train
         # gate) both run; not part of the suite the bootstrap job's tools/
         # pytest runs on a runner without QEMU.
@@ -121,8 +121,8 @@ class TestSweepExcludesBuddhafinger:
         boot = [i for i, r in enumerate(runs) if f"bash {PKG_REL}/{script}" in r]
         qemu = [i for i, s in enumerate(steps) if "QEMU" in s.get("name", "")
                 and s.get("name", "").startswith("Install test tools")]
-        # ...and after ritz1_bootstrap, the editor's compiler in the image
-        # (AGAST #5039), which the job seeds from the toolchain job (#6103).
+        # ...and after ritz1_bootstrap, the editor's compiler in the image,
+        # which the job seeds from the toolchain job.
         ritz1 = [i for i, r in enumerate(runs)
                  if r.strip() == "bash projects/ritz/scripts/toolchain-handoff.sh seed"]
         assert len(boot) == 1 and qemu and ritz1, (boot, qemu, ritz1)
@@ -144,7 +144,7 @@ class TestEntryPassesTheCompilerExplicitly:
         assert any("ritz1-bootstrap" in c for c in _recipe_commands())
 
     def test_test_is_the_suite_then_the_harland_boot(self):
-        # AGAST #4920: `suite` is the QEMU-free half the integration case
+        # `suite` is the QEMU-free half the integration case
         # below runs; `test` (the smoke plan's entry:) still boots Harland.
         text = (PKG / "Makefile").read_text()
         rule = lambda t: re.search(rf"^{t}:(.*)\n((?:\t.*\n)*)", text, re.MULTILINE)

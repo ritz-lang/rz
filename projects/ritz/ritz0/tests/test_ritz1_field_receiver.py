@@ -91,12 +91,11 @@ pub fn main() -> i32
     return (n + r.raw.len()) as i32
 """
 
-# Two cases ritz0 used to get wrong, so they were ritz1-only with
-# hand-derived values; ritz0 now agrees and checks both (AGAST #1559):
-#   - a push through a `*Vec<u8>` field was lost (len stayed 3, `get(3)`
-#     read garbage) until pointer receivers passed the pointer (#1692);
-#   - `vec_get$u8` was never instantiated for a field of an UN-annotated
-#     `var r = R { ... }` until struct-literal lets were typed (#3064).
+# Two cases both compilers check:
+#   - a push through a `*Vec<u8>` field must not be lost (len staying 3,
+#     `get(3)` reading garbage): pointer receivers pass the pointer;
+#   - `vec_get$u8` must be instantiated for a field of an UN-annotated
+#     `var r = R { ... }`: struct-literal lets are typed.
 # A `*Vec<u8>` field dispatches through the pointer the field holds, so the
 # push lands in `r.raw`: len 4 (4, 5, 7, 20) * 10 + element 3 (20) = 60.
 VEC_PTR_FIELD = """\

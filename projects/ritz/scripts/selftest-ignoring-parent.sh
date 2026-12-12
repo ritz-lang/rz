@@ -1,4 +1,4 @@
-# Sourced by the regression harness self-tests -- AGAST #3180.
+# Sourced by the regression harness self-tests.
 #
 # call_ignoring MECH FN [ARGS...] -- call regression.sh's FN in a fresh bash
 # that *started* with SIGHUP, SIGINT, SIGQUIT, SIGPIPE and SIGTERM ignored,

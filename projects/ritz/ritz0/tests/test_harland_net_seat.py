@@ -136,7 +136,7 @@ def test_netpublish_holds_only_the_armed_service_until_the_switch():
 @pytest.mark.unit
 def test_netd_drains_the_seat_after_its_ready_publish():
     body = _fn_body(_code(NETD), "take_over")
-    # Generic over the NIC (AGAST #4893): `svc` is the run's NetSvc<N, NetdClock, ShmWake>.
+    # Generic over the NIC: `svc` is the run's NetSvc<N, NetdClock, ShmWake>.
     _in_order(body, "svc.ready(", "net_publish(g_addr)", "service_boot_at(g_addr_va)",
               "seat_hand_over(@&g_seat, svc, at.seat_rx_read", "cap_revoke(g_seat.handle)",
               "svc.set_link(")

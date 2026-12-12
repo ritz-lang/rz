@@ -37,7 +37,7 @@ FAIL = {
 
 
 # Where ritz1's words differ.  `h.nope` is R17 rule 5's located error, said by
-# Sema since AGAST #3509: the compile stops there, before the emitter's sizeof
+# Sema: the compile stops there, before the emitter's sizeof
 # error that followed it.
 RITZ1_NEEDLE = {
     "unknown_field": "`Holder` has no field `nope`",

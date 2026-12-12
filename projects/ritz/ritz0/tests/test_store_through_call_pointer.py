@@ -79,14 +79,14 @@ STORES = [
     # A pointer receiver, and a call in the call.
     ("let p: *S = @s\n    p.me().x = 11", "s.x == 11", 1),
     ("sp(sp(@s)).arr[2] = 13", "s.arr[2] == 13", 2),
-    # AGAST #2883: a method on a `*S` method's result -- the returned pointer
+    # A method on a `*S` method's result -- the returned pointer
     # is the receiver, so each link runs once and the store lands in `s`.
     ("let q: *S = s.me().me()\n    q.x = 9", "s.x == 9", 2),
     ("s.me().me().x = 12", "s.x == 12", 2),
     ("let r: i32 = s.me().me().x", "r == 12", 2),
     ("s.me().me().x += 5", "s.x == 17", 2),
     ("s.me().me().me().arr[1] = 14", "s.arr[1] == 14", 3),
-    # AGAST #2946: a method on a `*S` free call's result -- the same, with a
+    # A method on a `*S` free call's result -- the same, with a
     # free function as the first link.
     ("let q2: *S = sp(@s).me()\n    q2.x = 21", "s.x == 21", 2),
     ("sp(@s).me().x = 22", "s.x == 22", 2),

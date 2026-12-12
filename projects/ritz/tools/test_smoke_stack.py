@@ -164,7 +164,7 @@ def test_linux_bins_selects_by_target_not_name():
                    "tome/tome-cli", "mausoleum/mausoleum", "mausoleum/wiki-seed"):
         assert f"help:{server}" in ids
     assert all(not str(b.path).endswith(".elf") for b in bins)
-    assert not {"tempest", "lexis"} & set(known)  # delisted by #3609, #3689
+    assert not {"tempest", "lexis"} & set(known)  # delisted
 
 
 @pytest.mark.unit
@@ -208,7 +208,7 @@ def test_check_help_still_rejects_an_unnamed_nonzero_exit(tmp_path):
         ss.check_help(b, tmp_path)
 
 
-# --- the stack's own store (AGAST #3065) ---------------------------------------
+# --- the stack's own store ---------------------------------------
 
 @pytest.mark.integration
 def test_start_adds_env_to_the_inherited_environment(tmp_path, monkeypatch):
@@ -224,7 +224,7 @@ def test_start_adds_env_to_the_inherited_environment(tmp_path, monkeypatch):
 @pytest.mark.unit
 def test_every_zeus_the_stack_starts_gets_the_store_env():
     # A zeus started without it runs nexus workers that dial 127.0.0.1:7777,
-    # i.e. some other stack's mausoleum (zeus_alone did, #3065).
+    # i.e. some other stack's mausoleum (zeus_alone did).
     import ast
     zeus_starts = [
         (src.name, n) for src in sorted(Path(ss.__file__).parent.glob("*.py"))
@@ -263,7 +263,7 @@ def dead_within(pid: int, deadline: float = 2.0) -> bool:
 
 @pytest.mark.integration
 def test_dead_within_counts_a_zombie_as_dead():
-    # Our own unreaped child is a zombie: kill -0 still says alive (the #3674
+    # Our own unreaped child is a zombie: kill -0 still says alive (a known
     # flake), dead_within must say dead at once.
     p = subprocess.Popen(["true"])
     try:
@@ -370,7 +370,7 @@ def test_unknown_suite_is_an_error_exit_1(capsys):
     assert "unknown suite" in capsys.readouterr().err
 
 
-# --- unix socket paths fit sun_path (#4100) -----------------------------------
+# --- unix socket paths fit sun_path -----------------------------------
 
 @pytest.mark.unit
 def test_unix_socket_path_over_sun_path_is_broken_naming_its_length():
@@ -384,7 +384,7 @@ def test_unix_socket_path_over_sun_path_is_broken_naming_its_length():
 
 @pytest.mark.unit
 def test_stack_socket_binds_whatever_tmpdir(tmp_path):
-    # A gate named ritz-task-1871 put <TMPDIR>/smoke_stack_XXXXXXXX/stack/
+    # A long gate name put <TMPDIR>/smoke_stack_XXXXXXXX/stack/
     # zeus.sock at 108 bytes. The socket lives in a short dir of its own.
     import socket
     import shutil

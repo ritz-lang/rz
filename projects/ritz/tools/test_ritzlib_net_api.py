@@ -96,7 +96,7 @@ def test_no_raw_socket_pointer_parameter_outside_syscall_shims():
 
 
 # Every Socket entry point that can fail: a borrowed Socket in, a Result out
-# (#3835 connect_timeout, #3880 the rest).  No 0-or-negative-errno i32 and no
+# (connect_timeout and the rest).  No 0-or-negative-errno i32 and no
 # Socket with fd < 0 standing for an error.
 SIGNATURES = [
     "pub fn connect_timeout(self: @&Socket, addr: StrView, port: i32, "

@@ -56,7 +56,7 @@ def test_no_literal_sized_stmt_or_expr_allocs():
     )
 
 
-# Either the field itself, or (AGAST #1925) a byte copy of the whole node
+# Either the field itself, or a byte copy of the whole node
 # made before any case runs, which includes span.
 def _copies_span(body: str, src: str, node: str) -> bool:
     field = rf"^\s*cloned\.span\s*=\s*{src}\.span\b"
@@ -66,7 +66,7 @@ def _copies_span(body: str, src: str, node: str) -> bool:
 
 def test_clone_stmt_copies_span():
     """A cloned statement keeps its source position."""
-    body = _fn_body((RITZ1_SRC / "mono_clone.ritz").read_text(), "clone_stmt")   # split from monomorph (AGAST #1818)
+    body = _fn_body((RITZ1_SRC / "mono_clone.ritz").read_text(), "clone_stmt")   # split from monomorph
     assert _copies_span(body, "s", "Stmt"), (
         "clone_stmt does not copy s.span into the clone"
     )
@@ -74,7 +74,7 @@ def test_clone_stmt_copies_span():
 
 def test_clone_expr_copies_span():
     """A cloned expression keeps its source position (static half)."""
-    body = _fn_body((RITZ1_SRC / "mono_clone.ritz").read_text(), "clone_expr")   # split from monomorph (AGAST #1818)
+    body = _fn_body((RITZ1_SRC / "mono_clone.ritz").read_text(), "clone_expr")   # split from monomorph
     assert _copies_span(body, "e", "Expr"), (
         "clone_expr does not copy e.span into the clone"
     )
@@ -166,7 +166,7 @@ def test_monomorph_clone_writes_stay_in_bounds(ritz1_bin, tmp_path):
     assert proc.returncode == 0, err[-4000:]
 
 
-# AGAST #1695: any single struct node (`as *T`, T a type name) allocated
+# Any single struct node (`as *T`, T a type name) allocated
 # with a size that is not spelled with sizeof(), e.g. `parser_alloc(p, 48)
 # as *StructDef` or `malloc(SOME_BYTES) as *AliasEntry`.  Pointer arrays
 # (`as **T`, sized `n * 8`) and byte buffers (`as *u8`) are not nodes.

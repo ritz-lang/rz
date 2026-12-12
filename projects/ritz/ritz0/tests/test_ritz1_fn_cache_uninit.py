@@ -102,7 +102,7 @@ def test_compiler_hash_independent_of_stat_size(ritz1_bin, valgrind, tmp_path):
     ritz1's.  The fingerprint must describe the bytes actually read.
     """
     # One directory for both: compiler_hash also covers the source's
-    # directory (AGAST #2023), and only the binary's part is under test.
+    # directory, and only the binary's part is under test.
     p1, native = _compile([], ritz1_bin, tmp_path)
     p2, under_vg = _compile([valgrind, "-q"], ritz1_bin, tmp_path)
     assert native is not None, p1.stderr[-2000:]

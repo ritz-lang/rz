@@ -83,8 +83,7 @@ class TestResolveJobs:
                 rz.resolve_jobs(cli, cfg)
 
     def test_workspace_rz_toml_is_read(self, rz):
-        # The real rz.toml's max_jobs is what a bare `rz test --all` uses —
-        # it was read by nothing before #1809.
+        # The real rz.toml's max_jobs is what a bare `rz test --all` uses.
         cfg = rz.load_workspace_config()
         expected = cfg["build"]["max_jobs"] if cfg["build"].get(
             "parallel", True) else 1
@@ -171,7 +170,7 @@ class TestRunPool:
     @pytest.mark.integration
     def test_unit_captures_stdout_and_stderr_in_order(self, rz):
         # One pipe carries both streams, so their order is the child's. The
-        # child is hermetic (AGAST #3632): -I -S and a bare environment, so
+        # child is hermetic: -I -S and a bare environment, so
         # nothing but its own two lines can reach that pipe (it inherited the
         # test's environment, site hooks included, and failed once under
         # host load at 25). The message shows what did arrive.
@@ -491,7 +490,7 @@ class TestBuildPyUnits:
 
     def test_declared_test_sources_add_files_defining_test_fns(
             self, buildpy, tmp_path):
-        # AGAST #3279: angelo keeps its [[test]] fns in src/ modules and
+        # angelo keeps its [[test]] fns in src/ modules and
         # declares nothing build.py read, so `rz test angelo` said "No tests
         # found". `[test] sources` dirs are searched recursively; only files
         # that define a [[test]] fn are taken (a module without one would
@@ -515,9 +514,9 @@ class TestBuildPyUnits:
                                           {"sources": ["test"]}])
     def test_src_test_fns_run_without_declaration(self, buildpy, tmp_path,
                                                   test_cfg):
-        # AGAST #1873: a [[test]] fn under src/ must run or fail, never sit
-        # unrun. #3279 made src/ opt-in via `[test] sources`, so prism's
-        # src/text/*.ritz tests (no key) still ran under no gate. src/ is now
+        # a [[test]] fn under src/ must run or fail, never sit
+        # unrun: prism's
+        # src/text/*.ritz tests (no key) must run under a gate. src/ is
         # always searched; `[test] sources` only adds dirs.
         pkg = _pkg(tmp_path, test_only=False, files=[("t.ritz", "")])
         (pkg / "src" / "deep").mkdir(parents=True)
@@ -540,10 +539,10 @@ class TestBuildPyUnits:
         assert got == ["test/t.ritz"]
 
     def test_test_array_entries_add_no_dirs(self, buildpy, tmp_path):
-        # AGAST #3290: `[[test]]` in ritz.toml (goliath, spire) parsed as a
-        # list, not the `[test]` table; #3279 called .get() on it and `rz
-        # test` crashed before running anything. The manifest schema now
-        # rejects `[[test]]` at load (AGAST #1837), but discovery handed a
+        # `[[test]]` in ritz.toml (goliath, spire) parsed as a
+        # list, not the `[test]` table; calling .get() on it would crash `rz
+        # test` before running anything. The manifest schema
+        # rejects `[[test]]` at load, but discovery handed a
         # raw parse must still not crash on one.
         pkg = _pkg(tmp_path, test_only=False, files=[("t.ritz", "")])
         (pkg / "src").mkdir()
@@ -561,7 +560,7 @@ class TestBuildPyUnits:
     def test_test_array_packages_discover_as_before_3279(self, buildpy, name):
         # The two packages CI's test-all went red on: discovery must find
         # exactly test/*.ritz as it did on e800f872. Their `[[test]]` arrays,
-        # read by nothing, are gone (AGAST #1837); test/ is what ran them.
+        # read by nothing, are gone; test/ is what ran them.
         pkg = PKG_DIR.parent / name
         cfg = buildpy.manifest.load(pkg / "ritz.toml")
         assert "test" not in cfg
@@ -577,7 +576,7 @@ class TestBuildPyUnits:
         assert {"src/tests.ritz", "src/raster/bezier.ritz"} <= got
 
     def test_prism_src_tests_are_discovered(self, buildpy):
-        # AGAST #1873: prism declares no `[test] sources`; its in-source
+        # prism declares no `[test] sources`; its in-source
         # [[test]] fns ran nowhere until src/ was searched by default.
         prism = PKG_DIR.parent / "prism"
         cfg = buildpy.manifest.load(prism / "ritz.toml")
@@ -662,7 +661,7 @@ class TestBuildPyUnits:
         rc = buildpy.unit_plan(pkg, cfg, plan_path, keep_artifacts=False,
                                use_cache=True, profile_name=None,
                                compiler="ritz1_bootstrap")
-        # AGAST #1908: ritz1 has a test mode; its files are run like ritz0's.
+        # ritz1 has a test mode; its files are run like ritz0's.
         assert rc == 0
         plan = json.loads(plan_path.read_text())
         assert plan == {"built": True,

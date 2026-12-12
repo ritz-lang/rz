@@ -58,7 +58,7 @@ RUNS = {
     "poll_is_bool_result_in_future": (_NEG + "pub fn main() -> i32\n    var f = neg()\n"
                                       "    if future_poll(@&f)\n        return f.__result + 1\n    9\n", 0),
     # The checker knows a generated future's fields: `f.__result` on a local
-    # of one is not an undeclared struct's member (#3404's rule).
+    # of one is not an undeclared struct's member.
     "result_field_read_in_helper": (_BIG + "fn drive() -> i64\n    var f = big()\n"
                                     "    while !future_poll(@&f)\n        pass\n    f.__result\n\n"
                                     "pub fn main() -> i32\n    if drive() == 5000000000\n        return 0\n    1\n", 0),
@@ -69,7 +69,7 @@ RUNS = {
     # A hand-written poll source (not an async fn) whose genuine answer is -1.
     # -1 was once the Pending encoding, so the generated future never became
     # ready; the bounded loop fails (exits 9) instead of hanging.  Pending is
-    # now `None`, so `Some(-1)` is a Ready(-1) (AGAST #4485, #4558).
+    # now `None`, so `Some(-1)` is a Ready(-1).
     "poll_source_genuine_minus_one": (
         "fn minus_one() -> Option<i32>\n    return Some(0 - 1)\n\n"
         "async fn observe() -> i32\n    let v: i32 = await minus_one()\n    v\n\n"

@@ -21,7 +21,7 @@ from build_testrun import (run_test_sh, run_tests, test_run_dir, unit_bench,
 from manifest import (StrayTestsDirError, find_all_packages, find_package_at, find_package_by_name_or_path,
                       find_packages, get_build_profile, plan_binaries)
 
-# The `--compiler` values the CLI accepts (AGAST #5068): ritz0 (the Python
+# The `--compiler` values the CLI accepts: ritz0 (the Python
 # bootstrap), ritz1_bootstrap (ritz1 built by ritz0) and ritz1 (the compiler
 # that builds itself).  compiler_names also holds the one-release alias for
 # the retired name and the deprecation notice it prints.
@@ -75,8 +75,8 @@ def cmd_build(args):
               "package and drop --all", file=sys.stderr)
         return 1
 
-    # (pkg_dir, config, invoked_as): several names build in one process
-    # (AGAST #5067), so the build modules are imported once.
+    # (pkg_dir, config, invoked_as): several names build in one process,
+    # so the build modules are imported once.
     targets = []
     if args.all:
         # Build all packages under current directory
@@ -107,8 +107,8 @@ def cmd_build(args):
             return 1
 
     success = True
-    setup_only = True   # every failure so far was a missing tool (#2141)
-    # The logical path, for the per-root output dir (#3818). --all globs
+    setup_only = True   # every failure so far was a missing tool
+    # The logical path, for the per-root output dir. --all globs
     # under the cwd, so its package paths are already unresolved.
     for pkg_dir, config, invoked_as in targets:
         # A test-only package (`[build] test_only = true`) deliberately declares
@@ -127,7 +127,7 @@ def cmd_build(args):
                                invoked_as=invoked_as if invoked_as else pkg_dir, bins=bins,
                                target_os=target_os)
         # `result.ok` is "every declared binary produced an artifact", NOT
-        # "at least one did" — see PackageBuildResult (AGAST #1314).
+        # "at least one did" — see PackageBuildResult.
         if not result.ok:
             print(f"  ✗ Failed to build {config['package']['name']}: {result.summary()}",
                   file=sys.stderr)
@@ -140,7 +140,7 @@ def cmd_build(args):
     if success:
         return 0
     # A missing tool is neither a pass nor the code's fault: its own code, so
-    # `rz build --all` (and the room gate) can say which (AGAST #2141).
+    # `rz build --all` (and the room gate) can say which.
     return EXIT_SETUP if setup_only else 1
 
 
@@ -198,9 +198,9 @@ def cmd_test(args):
             print("Usage: ritz test [path] or ritz test --all", file=sys.stderr)
             return 1
 
-    # As cmd_build (#3818): a package reached through another tree's
+    # As cmd_build: a package reached through another tree's
     # symlink builds into a per-root dir, and its tests run in a per-root
-    # shadow of the package, test_run_dir (AGAST #3831). --all globs under
+    # shadow of the package, test_run_dir. --all globs under
     # the cwd, so its package paths are already unresolved.
     invoked_as = None if args.all else invoked_package_path(args.name)
 
@@ -253,7 +253,7 @@ def cmd_test(args):
 
             # A partial build is a build failure: running the test suite
             # against a package whose main binary does not exist reports on a
-            # program that was never produced (AGAST #1314). The old predicate
+            # program that was never produced. The old predicate
             # here was `if built:` — truthy on a partial build.
             #
             # A package with nothing to build (only script [[bin]]s, all named
@@ -328,7 +328,7 @@ def cmd_run(args):
     out_dir = run_output_dir(src_path)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # AGAST #1382: announce 🔨 only if compile_binary actually rebuilds.
+    # announce 🔨 only if compile_binary actually rebuilds.
     announced = False
 
     def announce_rebuild():
@@ -365,7 +365,7 @@ def cmd_clean(args):
     import shutil
 
     def shown(path: Path) -> Path:
-        # RITZ_BUILD_CACHE_DIR (#2793) can put the cache outside ROOT.
+        # RITZ_BUILD_CACHE_DIR can put the cache outside ROOT.
         return path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
 
     for pkg_dir, config in find_packages():
@@ -490,8 +490,8 @@ def build_parser():
                              help="Which compiler to use (default: ritz0). ritz1_bootstrap is the "
                                   "compiler built by ritz0; ritz1 is that compiler built by "
                                   "itself.")
-    # Unit entry points for the workspace `rz test --all -j N` worker pool
-    # (AGAST #1809); see unit_plan / unit_file. Not meant for direct use.
+    # Unit entry points for the workspace `rz test --all -j N` worker pool;
+    # see unit_plan / unit_file. Not meant for direct use.
     test_parser.add_argument("--unit-plan", metavar="PATH",
                              help=argparse.SUPPRESS)
     test_parser.add_argument("--unit-file", metavar="FILE",

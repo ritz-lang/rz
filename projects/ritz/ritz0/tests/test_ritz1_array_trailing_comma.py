@@ -42,14 +42,13 @@ RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
 
-# --- forms that #1507 rejects ------------------------------------------------
+# --- rejected forms ---------------------------------------------------------
 #
 # Module-level const tables are asserted on the emitted global initializer,
 # not at runtime: indexing a module const array under ritz1 currently loads
-# from address 0 and segfaults regardless of trailing commas (AGAST #1534,
+# from address 0 and segfaults regardless of trailing commas (
 # emitter-side, out of scope here). The initializer is exactly what the parser
 # produced, element by element, so it is the right oracle for a parser fix.
-# When #1534 lands, these can grow a runtime assertion too.
 
 # The ticket's repro, verbatim.
 CONST_ONE_LINE = """\

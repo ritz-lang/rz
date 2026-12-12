@@ -84,9 +84,8 @@ def test_names_resolved_by_parser():
     assert seen.count("u64") == 6 and "i64" in seen, seen
 
 
-# A bare `usize`/`isize` in an expression names no value (#3573). ritz0 used to
-# read it as the constant 0, a leftover from before the lexer read `0usize`
-# as one token. One row per name, plus a local named `usize`, which still wins.
+# A bare `usize`/`isize` in an expression names no value. It is not
+# the constant 0 (the lexer reads `0usize` as one token). One row per name, plus a local named `usize`, which still wins.
 BARE = {
     "usize": ("let x = usize\nx as i32", "Unknown identifier: usize"),
     "isize": ("let x = 1 + isize\nx as i32", "Unknown identifier: isize"),

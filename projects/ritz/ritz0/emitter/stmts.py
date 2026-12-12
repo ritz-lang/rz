@@ -61,7 +61,7 @@ class StmtEmitter:
             return self._emit_expr_stmt(stmt)
 
         elif isinstance(stmt, rast.WhileStmt):
-            # A loop body is never a value (LARB R69, AGAST #3796).
+            # A loop body is never a value (LARB R69).
             self._reject_discarded_tail(stmt.body)
             return self._emit_while(stmt)
 
@@ -121,7 +121,7 @@ class StmtEmitter:
 
             if self._emit_large_lit_into(
                     stmt.value, self._sret_dest(self.current_fn, ret_type)):
-                # AGAST #1741: the literal was built in the sret slot.
+                # the literal was built in the sret slot.
                 self.expected_ritz_type = None
                 self._emit_drop_for_all_scopes(exclude_var)
                 self.builder.ret_void()
@@ -136,7 +136,7 @@ class StmtEmitter:
             self._reject_struct_as_int(val, ret_type, ret_ritz, stmt.value, ret_span)
             self._reject_another_struct_return(val, ret_type, getattr(stmt, 'span', None) or ret_span)
             self._check_return_narrowing(stmt.value, val, ret_type, ret_ritz)
-            self._reject_pointer_into_float(val, ret_type, stmt.value)  # #4199
+            self._reject_pointer_into_float(val, ret_type, stmt.value)  #
             val = self._convert_type(val, ret_type, stmt.value)
             # Emit drops for all scopes before return (excluding moved variable)
             self._emit_drop_for_all_scopes(exclude_var)
@@ -175,7 +175,7 @@ class StmtEmitter:
                 self.ritz_types[stmt.name] = ritz_type
             # Always allocate in entry block to prevent stack leaks in loops
             alloca = self._alloca_in_entry_block(ty, f"{stmt.name}.addr")
-            # AGAST #1736: an sret call writes the new var in place.
+            # an sret call writes the new var in place.
             if not self._retarget_sret_result(val, alloca):
                 self.builder.store(val, alloca)
             self._bind_var(stmt.name, alloca, ty)
@@ -201,7 +201,7 @@ class StmtEmitter:
             # This avoids loading/storing huge arrays which crashes LLVM SelectionDAG
             elif isinstance(stmt.value, rast.ArrayFill) and stmt.value.count > 64:
                 self._emit_array_fill_to_alloca(stmt.value, alloca, ty, stmt.type)
-            # AGAST #1741: a large struct literal is built in the new var.
+            # a large struct literal is built in the new var.
             elif self._emit_large_lit_into(stmt.value, alloca):
                 pass
             # Check if this is an enum variant constructor that needs type context
@@ -212,7 +212,7 @@ class StmtEmitter:
                 # A generic annotation (`Option<Foo>`) must resolve to its
                 # specialization (`Option$Foo`) — the raw name is not a
                 # registered enum and raised "Unknown enum type: Option"
-                # (AGAST #1321, tests.ritz). Mirrors the AssignStmt path.
+                # (tests.ritz). Mirrors the AssignStmt path.
                 target_enum = self._resolve_enum_type_name(stmt.type)
                 if target_enum is None and stmt.type.args:
                     target_enum = self._ensure_builtin_generic_specialization(
@@ -228,9 +228,9 @@ class StmtEmitter:
                     if stmt.type.name in ('v8i32', 'v4i64', 'v16i16', 'v32i8',
                                           'v4i32', 'v2i64', 'v8i16', 'v16i8'):
                         self.simd_expected_type = stmt.type
-                # AGAST #1396: `var` carried no declared-type context, so
-                # `var q: u32 = x + 1` kept the i64 round-trip that `let`
-                # no longer has. Saved and restored rather than cleared,
+                # `var` needs the declared-type context, or
+                # `var q: u32 = x + 1` keeps the i64 round-trip that `let`
+                # avoids. Saved and restored rather than cleared,
                 # so a `var` nested inside a typed initialiser does not
                 # destroy the enclosing context.
                 saved_expected = getattr(self, 'expected_ritz_type', None)
@@ -254,7 +254,7 @@ class StmtEmitter:
                     self._reject_pointer_into_float(val, ty, stmt.value)
                 if stmt.type:
                     self._check_implicit_narrowing(stmt, val.type, ty, val)
-                # AGAST #1736: an sret call writes the new var in place
+                # an sret call writes the new var in place
                 # (no first-class %T, which clang -O2 lowers per byte).
                 if not self._retarget_sret_result(val, alloca):
                     val = self._convert_type(val, ty, stmt.value)
@@ -293,11 +293,11 @@ class StmtEmitter:
             # tail is still to land in the enclosing slot.
             saved_let_expected = self.expected_ritz_type
             # And so is the context set: the arm's literal tail still needs
-            # its mark after this `let` (AGAST #1445).
+            # its mark after this `let`.
             saved_let_ctx = getattr(self, '_literal_ctx_nodes', set())
             self.expected_ritz_type = stmt.type
             self._literal_ctx_nodes = self._arith_context_nodes(stmt.value)
-            # AGAST #1964: variant names are global (`Some` -> whichever
+            # variant names are global (`Some` -> whichever
             # Option specialization registered last), so with Option<f32>
             # and Option<f64> both in the module `let o: Option<f64> =
             # Some(2.5)` was built as Option$f32. Resolve the annotation
@@ -352,7 +352,7 @@ class StmtEmitter:
         # Emit the tuple expression
         tuple_val = self._emit_expr(stmt.value)
 
-        # LARB R67 (AGAST #3499): a `(…)` pattern destructures tuples
+        # LARB R67: a `(…)` pattern destructures tuples
         # only.  A tuple is a literal struct; a named struct is identified,
         # and binding its fields by position would rebind them silently
         # when one is added.  Refused at the `(`, before the arity check
@@ -370,7 +370,7 @@ class StmtEmitter:
             raise self._err(f"Tuple destructuring mismatch: expected {len(elements)} "
                            f"elements, got {len(stmt.names)} names")
 
-        # AGAST #3192: each name takes its element's Ritz type, as a
+        # each name takes its element's Ritz type, as a
         # `let` takes its value's.  Without it a `u8` element (or the
         # `**u8` of `(*T, i32)` at T = *u8) was a bare LLVM `i8`, which
         # widens signed: 200 read as -56.
@@ -386,7 +386,7 @@ class StmtEmitter:
                 self.ritz_types[name] = elem_ritz[i]
             else:
                 self.ritz_types.pop(name, None)
-            # AGAST #2282: each name owns its element and drops it at
+            # each name owns its element and drops it at
             # scope end, as a `let` does (§13.6); the source moved into
             # the names (the move checker marked it, _note_move above).
             self._register_let_drop(name, elem_val,
@@ -396,7 +396,7 @@ class StmtEmitter:
     def _emit_assign_stmt(self, stmt: rast.AssignStmt) -> None:
         """Emit assignment, dispatching on target shape (AGAST #1826)."""
         self._check_let_write(stmt.target)
-        # `m[k] = v` / `m[k] op= x` on a struct (§7.8, AGAST #1635).
+        # `m[k] = v` / `m[k] op= x` on a struct (§7.8).
         if isinstance(stmt.target, rast.Index) and self._emit_struct_index_assign(stmt):
             return None
         # A store at or inside a field reached through `DerefMut` (§7.7).
@@ -413,7 +413,7 @@ class StmtEmitter:
         # specialized last), so without the target type an assignment to
         # `Option<CmapTable>` could be handed an `Option<Glyph>`.  So must a
         # variant in a tail of the value, `x = if c then f() else None`, as
-        # `let x: T = ...` builds it (AGAST #5029).
+        # `let x: T = ...` builds it.
         target_ritz_type = self._infer_ritz_type(stmt.target)
         while isinstance(target_ritz_type, (rast.PtrType, rast.RefType)):
             target_ritz_type = target_ritz_type.inner
@@ -472,8 +472,8 @@ class StmtEmitter:
         # evaluate, so `v` is emitted first.
         val = self._emit_assign_value(stmt, target_enum, target_slot)
         name = stmt.target.name
-        # A `let` (#2025 slot or SSA value) was rejected by
-        # _check_let_write above (AGAST #2031).
+        # A `let` (slot or SSA value) is rejected by
+        # _check_let_write above.
         if name in self.locals:
             alloca, ty = self.locals[name]
             val = self._convert_type(val, ty, stmt.value)
@@ -499,7 +499,7 @@ class StmtEmitter:
             ptr = self._emit_expr(through.operand)
             val = self._emit_assign_value(stmt, target_enum, target_slot)
             # `(*p)[i] = b` over an array is `p[i] = b`: element i, not the
-            # whole array, as the general case below says (#2331).  Located
+            # whole array, as the general case below says.  Located
             # at the `*`, as `(*p).f = v` is.
             if (isinstance(val.type, ir.ArrayType)
                     and not isinstance(ptr.type.pointee, ir.ArrayType)
@@ -538,7 +538,7 @@ class StmtEmitter:
                     return None
 
         # Special handling for struct field that is an array (e.g., buf.data[0] = val)
-        # `mk().q[i] = v`, `q` a pointer: stored through, below (#2518).
+        # `mk().q[i] = v`, `q` a pointer: stored through, below.
         if (isinstance(stmt.target.expr, rast.Field)
                 and not self._through_temp_pointer(stmt.target.expr)):
             field_addr = self._emit_lvalue_addr(stmt.target.expr)
@@ -589,13 +589,13 @@ class StmtEmitter:
         index = self._emit_assign_index_value(stmt)
         if (isinstance(base.type, ir.ArrayType)
                 and isinstance(stmt.target.expr, (rast.Call, rast.MethodCall))):
-            # `mka()[1] = v`: an element of a call's array (AGAST #3234).
+            # `mka()[1] = v`: an element of a call's array.
             raise EmitError(ref_rules.STORE_INTO_TEMP, stmt.target.span)
         val = self._emit_assign_value(stmt, target_enum, target_slot)
         if isinstance(base.type, ir.PointerType) and isinstance(base.type.pointee, ir.ArrayType):
-            # AGAST #2330, LARB R9: element i at stride T, as the read.  This
-            # took GEP [i], at stride `[N]T`, so a scalar didn't fit and a
-            # whole `[N]T` was stored over the next row.
+            # LARB R9: element i at stride T, as the read.  GEP [i] would
+            # step at stride `[N]T`, so a scalar wouldn't fit and a
+            # whole `[N]T` would be stored over the next row.
             elem = base.type.pointee.element
             if isinstance(val.type, ir.ArrayType) and not isinstance(elem, ir.ArrayType):
                 raise EmitError(array_rules.ELEMENT_NOT_ARRAY, stmt.span)
@@ -606,8 +606,8 @@ class StmtEmitter:
             val = self._convert_type(val, base.type.pointee)
             self.builder.store(val, ptr)
         else:
-            # AGAST #3754: `(n + 1)[0] = v`, `(n as i64)[0] = v`: an
-            # integer base has nothing to index, as `n[0] = v` (#2886),
+            # `(n + 1)[0] = v`, `(n as i64)[0] = v`: an
+            # integer base has nothing to index, as `n[0] = v`,
             # in the same words and at the `[`.  This raised a bare
             # ValueError ("Cannot index type: i64") with a traceback.
             ty = self._infer_ritz_type(stmt.target.expr)
@@ -623,16 +623,16 @@ class StmtEmitter:
                               target_slot) -> None:
         """Emit `*p = v` (AGAST #1826)."""
         # Assignment to dereferenced pointer: *ptr = val
-        # AGAST #2972: on a `h:& T` borrow of a non-pointer T, `h`
-        # reads as the referent, so `*h` is `h` (the read arm, #2045)
+        # on a `h:& T` borrow of a non-pointer T, `h`
+        # reads as the referent, so `*h` is `h` (the read arm)
         # and `*h = v` stores to the caller's T, as `h = v` does.
-        # An `a:& [N]T` is the exception, as on ritz1 (#2290).
+        # An `a:& [N]T` is the exception, as on ritz1.
         slot = self._borrow_referent_slot(stmt.target.operand)
         if slot is not None and isinstance(slot.type.pointee, ir.ArrayType):
             raise EmitError(array_rules.BORROW_DEREF_STORE, stmt.target.span)
         ptr = slot if slot is not None else self._emit_expr(stmt.target.operand)
         if not isinstance(ptr.type, ir.PointerType):
-            raise EmitError(array_rules.NOT_A_POINTER, stmt.target.span)  # AGAST #2885
+            raise EmitError(array_rules.NOT_A_POINTER, stmt.target.span)  #
         val = self._convert_type(
             self._emit_assign_value(stmt, target_enum, target_slot),
             ptr.type.pointee, stmt.value)
@@ -651,8 +651,8 @@ class StmtEmitter:
         # If it's already a pointer to a struct, use it directly
         # Otherwise, try to get its address. Struct storage (a local,
         # global or field chain) is addressed directly: evaluating it
-        # as a value loads the whole struct (AGAST #1914).
-        # `mk().p.f = v`, `p` a pointer: stored through it (#2518).
+        # as a value loads the whole struct.
+        # `mk().p.f = v`, `p` a pointer: stored through it.
         # Read `p` once, before any route tries for an address.
         struct_val = (self._emit_expr(stmt.target.expr)
                       if self._through_temp_pointer(stmt.target.expr)
@@ -664,7 +664,7 @@ class StmtEmitter:
         if place is not None:
             struct_val = self._emit_expr(place.operand)
         if struct_val is None and self._call_rooted_field(stmt.target.expr):
-            # AGAST #2879: `sp(@s).inner.y = v`: address the field
+            # `sp(@s).inner.y = v`: address the field
             # through the call's pointer.  Reading `sp(@s).inner` as a
             # value, then addressing it, ran the call twice.
             struct_val = self._emit_lvalue_addr(stmt.target.expr)
@@ -677,14 +677,14 @@ class StmtEmitter:
 
         if isinstance(struct_val.type, ir.PointerType):
             # Expression evaluates to a pointer: through every level
-            # of it to the struct (§5.4, #2398).
+            # of it to the struct (§5.4).
             struct_ptr = self._through_pointers(struct_val)
         elif isinstance(struct_val.type, ir.BaseStructType):
             # Value-type struct - need to get address from lvalue
             struct_ptr = self._emit_lvalue_addr(stmt.target.expr)
         else:
             raise self._err(f"Invalid type for field assignment: {struct_val.type}")
-        # The place is addressed: now `v` (LARB R61, AGAST #1740).
+        # The place is addressed: now `v` (LARB R61).
         val = self._emit_assign_value(stmt, target_enum, target_slot)
         pointee_type = struct_ptr.type.pointee
         if self._assign_tuple_element(stmt, struct_ptr, val):
@@ -706,9 +706,9 @@ class StmtEmitter:
 
     def _emit_expr_stmt(self, stmt: rast.ExprStmt) -> Union[bool, ir.Value, None]:
         """Emit an expression statement whose value is discarded (#2137)."""
-        # A statement's value is discarded (AGAST #2137), and so are a
-        # statement match/if's arm values (LARB R69, AGAST #3796).
+        # A statement's value is discarded, and so are a
+        # statement match/if's arm values (LARB R69).
         self._reject_discarded_tail(stmt.expr)
-        # A bare "{x}" statement is a plain StringLit, not a print
-        # (AGAST #2102): only print / eprint interpolate.
+        # A bare "{x}" statement is a plain StringLit, not a print:
+        # only print / eprint interpolate.
         return self._emit_unread(stmt.expr)

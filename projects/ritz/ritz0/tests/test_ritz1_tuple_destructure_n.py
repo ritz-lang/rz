@@ -97,7 +97,7 @@ def _program(body: str) -> str:
 
 # LARB R67: every compiler refuses a `(…)` pattern on a named struct
 # (test_tuple_pattern_tuples_only.py for ritz0, test_ritz1_struct_destructure.py
-# for ritz1_bootstrap and ritz1 since #3500).  This file's rows are tuples.
+# for ritz1_bootstrap and ritz1).  This file's rows are tuples.
 RUN_ROWS = [(compiler, name) for compiler in COMPILERS for name in sorted(RUNS)]
 
 
@@ -137,14 +137,14 @@ def test_a_name_repeated_in_the_tail_is_refused(compile_with, compiler):
 @pytest.mark.parametrize("compiler", RITZ1S)
 def test_more_names_than_elements_is_refused(compile_with, compiler):
     out = _refused(compile_with, compiler, "arity", "let (a, b, c) = g()\nreturn a + b + c",
-                   # ritz0's words, from Sema (AGAST #4665); the emitter's
+                   # ritz0's words, from Sema; the emitter's
                    # "a field for each name" is now only its fallback.
                    "Tuple destructuring mismatch: expected 2 elements, got 3 names", (1, 1))
     # Every name is still bound (a placeholder), so `c` is no second error.
     assert out.count("error") == 1, out[-1000:]
 
 
-# LARB R67 (AGAST #3500): a named struct is read by its fields, not by
+# LARB R67: a named struct is read by its fields, not by
 # position; the refusal is at the pattern's `(`.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", RITZ1S)

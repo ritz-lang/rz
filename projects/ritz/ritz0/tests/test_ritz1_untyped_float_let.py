@@ -105,7 +105,7 @@ pub fn main() -> i32
 """,
         4,
     ),
-    # #1370's float methods in arithmetic.
+    # The float methods in arithmetic.
     "floor_plus_f32": (
         """\
 pub fn main() -> i32

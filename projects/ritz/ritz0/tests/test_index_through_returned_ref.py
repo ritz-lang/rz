@@ -80,7 +80,7 @@ TABLE = [
     # `+=` through a `*Vec<P>` call: the call runs once (calls == 1).
     _row("method_ptr_compound", "    h.raw()[0].a += 3\n    h.v[0].a * 10 + h.calls\n", 81),
     _row("field_ptr_read", "    let w = W { p: @h.v }\n    w.p[1].a\n", 7),
-    # `Vec` and `String` are move-only (#2159): the call's reference is bound to
+    # `Vec` and `String` are move-only: the call's reference is bound to
     # a name first, or ritz1 reads the Vec out of it to index.
     _row("scalar_elem_read", "    let iv: @Vec<i32> = h.ints()\n    iv[1]\n", 13),
     _row("string_byte_read", "    let sv: @String = h.str()\n    sv[1] as i32\n", 121),

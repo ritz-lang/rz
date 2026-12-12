@@ -145,7 +145,7 @@ fn get(r: Result<Opt, ArgError>) -> i32
 pub fn main() -> i32
     return get(mk(40)) + get(mk(0 - 1))
 """,
-    # A struct on the Ok side, a user enum on the Err side (#1667's lookup
+    # A struct on the Ok side, a user enum on the Err side (the lookup
     # of E after a struct T).
     "struct_ok_enum_err": ARGERROR
     + """

@@ -46,7 +46,7 @@ CA_BUNDLE_PATH = CERTS_DIR / "ca-certificates.crt"
 CA_BUNDLE_HASH_PATH = CERTS_DIR / "ca-certificates.crt.sha256"
 MKINITRAMFS = REPO / "projects" / "harland" / "tools" / "mkinitramfs.py"
 
-# The minimum this ticket asked for (AGAST #6082: ">100 certs, 0 bad
+# The minimum bundle size (">100 certs, 0 bad
 # entries"). The real Mozilla bundle has well over this.
 MIN_CERTIFICATES = 100
 

@@ -187,7 +187,7 @@ def _check_drv_device_records_the_kind_and_quiesce_resets_by_it():
     assert "reset: NicReset" in src
     assert "pub fn drv_device_bind(object_id: u64, reset: NicReset, irq: NicIrq) -> bool" in src
     q = _fn_body(src, "quiesce_device")
-    # #4895: the e1000e's causes (IMC) before its interrupt, then the reset.
+    # The e1000e's causes (IMC) before its interrupt, then the reset.
     _in_order(q, "device_quiet(dev.reset)", "irq_quiet(dev.irq)", "device_reset(dev.reset)",
               "run_left_domain(")
     assert "NicReset.E1000e(regs, _) => e1000e_mask(regs)" in _fn_body(src, "device_quiet")
@@ -213,7 +213,7 @@ def _check_driver_boot_carries_the_kind():
     assert "_pad: u16" not in abi.split("pub struct DriverBoot", 1)[1].split("pub fn", 1)[0]
     grant = _fn_body(_code(RING1), "ring1_grant_to")
     assert "boot.nic = g.kind" in grant
-    # #4895: the part and the interrupt mode, for netd's e1000e_part.
+    # The part and the interrupt mode, for netd's e1000e_part.
     assert "boot.pci_device = g.pci_device" in grant
     _in_order(grant, "boot.irq_mode = match g.irq", "NicIrq.Msix(_, _) => DRIVER_IRQ_MSIX",
               "NicIrq.Msi(_) => DRIVER_IRQ_MSI")
@@ -268,7 +268,7 @@ def _check_the_irte_format_is_the_lapic_mode_the_dmar_allows():
     assert "vtd_dmar_flags()" in _fn_body(_code(IR), "ir_dmar_flags")
     vtd = _code(KERNEL_SRC / "drivers" / "iommu" / "vtd.ritz")
     init = _fn_body(vtd, "vtd_ir_init")
-    # The opt-out no longer turns remapping off: only firmware's x2APIC
+    # The opt-out does not turn remapping off: only firmware's x2APIC
     # reaches vtd_ir_init with it set, and that one keeps EIM.
     assert "firmware opts out of x2APIC" not in init
     _in_order(init, "vtd_ecap_can_remap(ecap, x2apic)", "vtd_unit_enable(u, x2apic)")

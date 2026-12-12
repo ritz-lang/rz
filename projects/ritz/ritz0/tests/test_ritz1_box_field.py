@@ -77,7 +77,7 @@ _READS = ("    if {b}.k != 9\n        return 1\n"
           "    if {b}.q.x != 8\n        return 4\n"
           "    if {b}.p.y != 3\n        return 5\n"
           "    let c = {b}.q\n    if c.x + c.y != 11\n        return 6\n"
-          # AGAST #3017: a copy of an array field, an `[3]i32` slot.
+          # A copy of an array field, an `[3]i32` slot.
           "    let arr = {b}.a\n    if arr[1] != 2\n        return 7\n"
           "    return 0\n")
 _HELD = _BOX + _H + MAIN + _FILL + "    var b: Box<H>\n    b.ptr = @h\n"
@@ -98,7 +98,7 @@ READS = {
                           + "    var s: S\n    s.b.ptr = @h\n" + _READS.format(b="s.b")),
     "array_element": (_BOX + _H + MAIN + _FILL + "    var bs: [2]Box<H>\n    bs[1].ptr = @h\n"
                       + _READS.format(b="bs[1]")),
-    # A module-level Box (AGAST #3016: ritz0 typed the global `i8`).
+    # A module-level Box (ritz0 typed the global `i8`).
     "global": (_BOX + _H + "var gb: Box<H>\n\n" + MAIN + _FILL + "    gb.ptr = @h\n"
                + _READS.format(b="gb")),
 }
@@ -131,7 +131,7 @@ def test_a_box_in_a_vec(ritz1_bin, tmp_path, compiler):
     assert subprocess.run([str(exe)], capture_output=True, timeout=60).returncode == 0
 
 
-# A Box's field as a place (R17 rule 3): each was "Unknown field" before #3015.
+# A Box's field as a place (R17 rule 3).
 # The values are the `b.ptr.` probes' in the ruling.
 _BUMP = "fn bump(p: @&P)\n    p.x += 1\n\n"
 _ARR = "fn third(r: @[3]i32) -> i32\n    return r[2]\n\n"
@@ -160,7 +160,7 @@ def test_a_box_field_is_a_place(run_with, compiler, name):
 
 # Through the trait, not through `ptr`: a wrapper whose `deref` counts its calls
 # and keeps its T inline. `deref` serves the reads and `@`, `deref_mut` the
-# writes, and `w.n += 1` calls `deref_mut` once (#2529).
+# writes, and `w.n += 1` calls `deref_mut` once.
 COUNTED = """\
 struct C
     n: i64
@@ -245,7 +245,7 @@ REFUSALS = {
                       "    return w.^k as i32\n", no_field("Wrap<H>", "k", "w.ptr.k")),
     "no_deref_store": (_WRAP + _H + MAIN + _FILL + "    var w: Wrap<H>\n    w.ptr = @h\n"
                        "    w.^k = 1\n    return 0\n", no_field("Wrap<H>", "k", "w.ptr.k")),
-    # #3015's crash on ritz0: a user Box is an ordinary struct.
+    # The crash on ritz0: a user Box is an ordinary struct.
     "user_box_no_deref": ("struct P\n    x: i32\n\n" + _PLAIN_BOX + MAIN
                           + "    var b: Box<P>\n    b.value.x = 1\n    return b.^x\n",
                           no_field("Box<P>", "x")),

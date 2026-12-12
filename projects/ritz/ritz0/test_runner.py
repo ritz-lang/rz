@@ -37,7 +37,7 @@ from typing import List, Tuple, Optional, Dict, Sequence
 from lexer import Lexer
 from parser import Parser
 from import_resolver import collect_all_source_files, DependencyMapping
-from resolve import package_sources  # on sys.path via import_resolver (AGAST #3894)
+from resolve import package_sources  # on sys.path via import_resolver
 import ritz_ast as rast
 
 try:
@@ -66,7 +66,7 @@ def project_source_roots(project_root: Optional[Path]) -> List[str]:
     return [str(r) for r in roots if r.is_dir()]
 
 
-# AGAST #1908: a test binary is built by one compiler, ritz0 by default. With
+# A test binary is built by one compiler, ritz0 by default. With
 # a ritz1-family compiler every module is built by it: the test file
 # (`ritz1 --test-table`), its dependencies and ritzunit's own sources.
 def _ritz1_compile(compiler: str, src: str, out_ll: str, project_root: Optional[Path],
@@ -197,17 +197,16 @@ def parse_project_dependencies(project_root: Path) -> dict:
 
     return dependencies
 
-# AGAST #1392. Scratch directories used to be created with
-# `tempfile.mkdtemp(dir='.')`, i.e. inside the package under test, and populated
-# with a `ritzlib` symlink so imports resolve. When the package under test was
-# ritzlib itself, a leaked scratch dir left `ritzlib/tests/tmpXXXX/ritzlib`
+# Scratch directories must not be created with
+# `tempfile.mkdtemp(dir='.')`, i.e. inside the package under test, populated
+# with a `ritzlib` symlink so imports resolve: when the package under test is
+# ritzlib itself, a leaked scratch dir leaves `ritzlib/tests/tmpXXXX/ritzlib`
 # pointing at its own ancestor -- a cycle. pytest follows directory symlinks
-# while collecting, so the ritz0 suite spent 739 s and collected zero tests.
+# while collecting, so the ritz0 suite would spend 739 s and collect zero tests.
 #
 # Putting scratch under the system temp dir makes that cycle unconstructible
 # rather than merely unlikely: a directory outside the tree cannot be an
-# ancestor of anything inside it. The (since deleted) batch runner already did
-# this, so the two remaining sites were the anomaly, not the convention.
+# ancestor of anything inside it.
 _SCRATCH_PREFIX = "ritz_test_"
 
 # Registry of live scratch dirs, so a signal handler has something to clean.
@@ -354,7 +353,7 @@ def setup_test_environment(source_path: str, tmpdir: str) -> Tuple[Optional[Path
     # Parse dependencies from ritz.toml (Issue #48)
     dependencies = {}
     # The harness is a scratch copy in tmpdir, so the test file's own
-    # directory stands in for "relative to the importing file" (AGAST #1558).
+    # directory stands in for "relative to the importing file".
     source_roots = harness_source_roots(source_path, project_root)
     if project_root:
         dependencies = parse_project_dependencies(project_root)
@@ -419,7 +418,7 @@ def setup_test_environment(source_path: str, tmpdir: str) -> Tuple[Optional[Path
         return None, None, f"Import resolution failed: {e}", None
 
 
-# AGAST #1808: dependency objects come from the shared content-addressed
+# Dependency objects come from the shared content-addressed
 # store (projects/ritz/cas.py) that build.py writes, keyed exactly as build.py
 # keys them. Before this every test file started from an empty in-memory
 # cache and ran ritz0 once per module of its ritzlib closure: thousands of
@@ -563,11 +562,11 @@ def compile_dependencies(
                 if error:
                     raise build.cas.BuildFailed(error)
                 return {"ll": Path(ll_path), "o": Path(obj_path)}
-            # AGAST #1911: single-flight. Parallel test_runner processes that
+            # single-flight. Parallel test_runner processes that
             # miss on one key together compile it once; the rest wait and hit.
             ident = build.cas.module_identity(Path(src_key))
             # fetch, not get_or_build + copy: gc may remove a hit before it
-            # is copied out (AGAST #2809).
+            # is copied out.
             try:
                 meta = {"module": ident, "compiler": compiler}
                 if cas_material is not None:
@@ -621,7 +620,7 @@ def _compile_harness(
     result = subprocess.run(compile_cmd, capture_output=True, text=True)
     if result.returncode != 0:
         return f"ritz0 failed for harness: {result.stderr}"
-    # A test file's call to its package's private fn (AGAST #3416): shown
+    # A test file's call to its package's private fn: shown
     # by build.py's run_test_file, which relays this run's warning lines.
     _build_module().relay_compiler_warnings(result.stderr)
     return None
@@ -722,7 +721,7 @@ def _harness_obj(source_path: str, harness_path: str, harness_ll: str,
         return {"ll": Path(harness_ll), "o": Path(harness_obj)}
 
     ident = build.cas.module_identity(Path(source_path)) + "#test-table"
-    try:  # fetch: gc may remove a hit before it is copied out (AGAST #2809)
+    try:  # fetch: gc may remove a hit before it is copied out
         build.cas.ArtifactStore().fetch(key, "o", build_fn, Path(harness_obj), identity=ident,
                                         meta={"module": ident, "compiler": compiler})
     except build.cas.BuildFailed as e:
@@ -751,7 +750,7 @@ def _link(objects: List[str], exe_path: str,
 
 
 # ---------------------------------------------------------------------------
-# ritzunit: the `main` of every test binary (AGAST #1868)
+# ritzunit: the `main` of every test binary
 # ---------------------------------------------------------------------------
 
 RITZUNIT_ROOT = Path(__file__).resolve().parent.parent.parent / "ritzunit"
@@ -1105,7 +1104,7 @@ def build_test_binary(source_path: str, tmpdir: str,
         return None, error
     dep_files = dep_files or []
 
-    # AGAST #4866: each package's archive, or why not, decided for the
+    # Each package's archive, or why not, decided for the
     # test's closure and then for ritzunit's, before anything compiles.
     try:
         runner_sources = _ritzunit_sources()
@@ -1140,7 +1139,7 @@ def build_test_binary(source_path: str, tmpdir: str,
     harness_ll = os.path.join(tmpdir, "test_main.ll")
     if compiler == "ritz0":
         # Named after the test file: an assert reports its file's basename
-        # (AGAST #2181), and a diagnostic names the file it came from.
+        # and a diagnostic names the file it came from.
         harness_path = os.path.join(tmpdir, Path(source_path).name)
         Path(harness_path).write_text(strip_main_from_source(Path(source_path).read_text()))
     else:
@@ -1406,7 +1405,7 @@ def main():
                         help='Rewrite changed snapshot files instead of failing')
     args = parser.parse_args()
 
-    # AGAST #1392: turn SIGTERM/SIGINT into an unwind so the `finally` blocks
+    # Turn SIGTERM/SIGINT into an unwind so the `finally` blocks
     # below actually run. Installed after argument parsing so `--help` and a
     # usage error still behave like an ordinary CLI.
     install_signal_handlers()

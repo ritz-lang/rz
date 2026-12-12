@@ -27,12 +27,12 @@ import pytest
 TOOLS = Path(__file__).resolve().parent
 SRC = TOOLS.parent / "ritz1" / "src"
 EMITTER_STMT = SRC / "emitter_stmt.ritz"
-EMITTER_DECL = SRC / "emitter_decl.ritz"   # DeclTy and the let inference (AGAST #1818)
+EMITTER_DECL = SRC / "emitter_decl.ritz"   # DeclTy and the let inference
 
 # The type an inferred binding takes, as emit_var_decl_at / infer_* work it
 # out.  The parser also writes them for an annotated declaration; that is the
 # fact Sema reads, and it stays on the Stmt.  This list is what the emitter
-# must no longer write.
+# must not write.
 INFERRED_FIELDS = (
     "var_type",
     "var_type_name",

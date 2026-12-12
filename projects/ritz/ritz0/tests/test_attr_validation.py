@@ -95,7 +95,7 @@ def _need(compiler, request):
     if compiler == "ritz1_bootstrap":
         request.getfixturevalue("ritz1_bin")
     elif compiler == "ritz1":
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert RITZ1_SELFHOSTED_BIN.exists(), (
             f"{RITZ1_SELFHOSTED_BIN} missing; run `make -C ritz1 bootstrap`")
 
@@ -198,7 +198,7 @@ ERRORS = {
     "packed_with_value": (PACKED_WITH_VALUE, 1, 3, ["packed", "value"]),
     "test_helper_on_struct": (TEST_HELPER_ON_STRUCT, 1, 3, ["test_helper", "fn"]),
     "test_helper_with_value": (TEST_HELPER_WITH_VALUE, 1, 3, ["test_helper", "value"]),
-    # Each name in a comma list is judged, and located, on its own (#1919).
+    # Each name in a comma list is judged, and located, on its own.
     "unknown_in_list": (UNKNOWN_IN_LIST, 1, 9, ["unknown attribute", "frobnicate"]),
 }
 
@@ -255,10 +255,10 @@ def test_known_attributes_compile(request, tmp_path, compiler):
     assert _run(compiler, tmp_path, KNOWN_OK) == 8
 
 
-# `[[a, b]]` is `[[a]] [[b]]` (LANGUAGE_SPEC §17, AGAST #1919): every entry
+# `[[a, b]]` is `[[a]] [[b]]` (LANGUAGE_SPEC §17): every entry
 # applies: dropping packed makes sizeof(P) 16, dropping target_os leaves two
 # which()s.  A trailing comma is accepted, as ritz0 accepts it.  The gated twin
-# is a fn, not a struct: ritz0 rejects same-named gated structs (#4054).
+# is a fn, not a struct: ritz0 rejects same-named gated structs.
 ATTR_LIST = """\
 [[packed, target_os = "linux"]]
 struct P
@@ -290,7 +290,7 @@ def test_comma_separated_attribute_list(request, tmp_path, compiler):
 def test_inline_family_reaches_the_ir(request, tmp_path, compiler):
     _need(compiler, request)
     ir = _ir(compiler, tmp_path, KNOWN_OK)
-    # A private free fn's symbol carries its file's hash in ritz1 (#4356);
+    # A private free fn's symbol carries its file's hash in ritz1;
     # key by the Ritz name so both compilers look the same here.
     defs = {test_ir.strip(m.group(1)): m.group(0) for m in
             re.finditer(r'^define [^@]*@"?(\w+)"?\(.*$', ir, re.M)}
@@ -311,7 +311,7 @@ def test_inline_family_reaches_the_ir(request, tmp_path, compiler):
     assert not re.search(r"inline", attrs_of("main")), defs["main"]
 
 
-# AGAST #1961: a generic fn's inline-family attribute reaches each of its
+# A generic fn's inline-family attribute reaches each of its
 # monomorph instances (`hint$i32` ...), not only non-generic fns.  ritz1 once
 # copied [[callconv]] / [[test_helper]] / [[must_use]] to an instance but not
 # these, so every instance came out with no inline attribute at all.
@@ -495,7 +495,7 @@ def test_packed_layout_runs_at_O2(request, tmp_path, compiler):
     assert _run(compiler, tmp_path, PACKED, opt="-O2") == 42
 
 
-# --- AGAST #1918: packed-field accesses carry `align 1` ----------------------
+# --- packed-field accesses carry `align 1` ----------------------
 #
 # A field of a `[[packed]]` struct can sit at any offset, so `load i64` from
 # `p.b` (offset 1) with no `align` operand claims ABI alignment 8 — UB that
@@ -692,7 +692,7 @@ def test_ritz0_naked_runs(tmp_path):
 
 
 def test_ritz0_naked_runs_at_O2(tmp_path):
-    # AGAST #1917: a naked fn's IR body is asm + `unreachable` (the asm does
+    # A naked fn's IR body is asm + `unreachable` (the asm does
     # its own `ret`). Inlined at -O2, that `ret` returned from the *caller*
     # and everything after the call was deleted as unreachable: SIGSEGV.
     # Shipped programs are -O2, so a naked fn must never be inlined.
@@ -717,7 +717,7 @@ fn main() -> i32
 
 
 def test_ritz0_naked_body_must_be_asm(tmp_path):
-    # ritz0 used to skip every non-asm statement in a naked fn in silence.
+    # ritz0 must not skip a non-asm statement in a naked fn in silence.
     _assert_located_error("ritz0", tmp_path, NAKED_NON_ASM, 3, 5, "naked", "asm")
 
 
@@ -732,14 +732,14 @@ fn main() -> i32
 
 
 def test_ritz1_naked_body_must_be_asm(ritz1_bin, tmp_path):
-    # ritz1 parses asm (AGAST #3394), so `[[naked]]` is judged as ritz0 judges
+    # ritz1 parses asm, so `[[naked]]` is judged as ritz0 judges
     # it: at the statement that isn't asm.
     _assert_located_error("ritz1_bootstrap", tmp_path, NAKED_RITZ1, 3, 5, "naked", "only asm")
 
 
 def test_ritz1_naked_has_no_prologue_and_runs_at_O2(ritz1_bin, tmp_path):
-    # AGAST #3395: ritz1 lowers asm, so a naked fn is emitted as ritz0 emits
-    # it: `naked noinline` (#1917), no slot for a parameter, the blocks, then
+    # ritz1 lowers asm, so a naked fn is emitted as ritz0 emits
+    # it: `naked noinline`, no slot for a parameter, the blocks, then
     # `unreachable`.
     ir = _ir("ritz1_bootstrap", tmp_path, NAKED)
     m = re.search(rf'^define [^\n]*{test_ir.symbol("naked_add")}\(.*?^}}',
@@ -753,9 +753,9 @@ def test_ritz1_naked_has_no_prologue_and_runs_at_O2(ritz1_bin, tmp_path):
     assert _run("ritz1_bootstrap", tmp_path, NAKED, "-O2") == 42
 
 
-# AGAST #3633: a generic `[[naked]]` fn's instances are naked too (§17.5).
+# A generic `[[naked]]` fn's instances are naked too (§17.5).
 # ritz1's fn_copy_instance_attrs copied only callconv / test_helper / must_use
-# and the inline family (#1961), so `nk$i64` was checked and emitted as an
+# and the inline family, so `nk$i64` was checked and emitted as an
 # ordinary fn: "can reach its end without producing a value".
 GENERIC_NAKED = """\
 [[naked]]
@@ -783,7 +783,7 @@ def test_naked_reaches_generic_instances(request, tmp_path, compiler):
     assert re.search(r"\bnaked\b", attrs) and re.search(r"\bnoinline\b", attrs), header
     assert "alloca" not in body and "store" not in body, body
     assert "unreachable" in body, body
-    # Inlined at -O2, the asm's own `ret` would return from main (#1917).
+    # Inlined at -O2, the asm's own `ret` would return from main.
     assert _run(compiler, tmp_path, GENERIC_NAKED, "-O2") == 42
 
 

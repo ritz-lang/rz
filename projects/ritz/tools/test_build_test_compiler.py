@@ -195,7 +195,7 @@ def _compiler_echo_test_sh(pkg: Path, out: Path) -> None:
 def test_test_sh_is_told_the_compiler(
     buildpy, stub_ritz0, test_only_pkg, tmp_path, monkeypatch, compiler
 ):
-    # AGAST #5905: a test.sh with a compiler-specific stage (rz's ritz0
+    # a test.sh with a compiler-specific stage (rz's ritz0
     # parity) must know which compiler this run is for.
     out = tmp_path / "seen"
     _compiler_echo_test_sh(test_only_pkg, out)

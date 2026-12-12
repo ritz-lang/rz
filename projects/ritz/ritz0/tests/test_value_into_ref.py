@@ -88,7 +88,7 @@ SITES = {
     "value_arm": "fn f({B}, b: i32) -> i32\n    let p: {S} = if b > 0\n        ^c\n    else\n        c\n    0\n",
 }
 
-# A `G` reached through `Option<G>` and `Result<G, i32>` (#3982). Imported,
+# A `G` reached through `Option<G>` and `Result<G, i32>`. Imported,
 # they're declared enums, monomorphised to `Option$G` before the checker runs;
 # without the import ritz0 typed the built-in `Option<G>` already.
 UNWRAP_HEAD = ("import ritzlib.result\n\nstruct C\n    x: i32\n\nstruct G\n    c: C\n\n"
@@ -103,8 +103,8 @@ OTHER_SHAPES = {
     "scalar_lent_pointer": ("fn f(n:& i32) -> *i32\n    return ^n\n", VALUE_INTO_SHARED_REF),
     "scalar_lent_argument": ("fn g(p: @i32) -> i32\n    0\n\nfn f(n:& i32) -> i32\n    g(^n)\n",
                              VALUE_INTO_SHARED_REF),
-    # #3226: an arm is a value, so it never lends, scalar or not. ritz1 once
-    # made the integer the pointer here and exited -11 (#2309).
+    # An arm is a value, so it never lends, scalar or not. ritz1 once
+    # made the integer the pointer here and exited -11.
     "scalar_lent_if_arm": ("fn f(n:& i32, k: i32) -> i32\n    let p: @&i32 = if k == 0\n        ^n\n"
                            "    else\n        n\n    0\n", VALUE_INTO_MUT_REF),
     "scalar_lent_match_arm": ("fn f(n:& i32, k: i32) -> i32\n    let p: @&i32 = match k\n        0 => ^n\n"
@@ -115,7 +115,7 @@ OTHER_SHAPES = {
                              VALUE_INTO_SHARED_REF),
     "array_lent_let": ("fn f(a:& [2]i32) -> i32\n    let p: @[2]i32 = ^a\n    0\n", VALUE_INTO_SHARED_REF),
     "array_lent_return": ("fn f(a:& [2]i32) -> @&[2]i32\n    return ^a\n", VALUE_INTO_MUT_REF),
-    # #2325: `h` has type `*U`, and a `T` doesn't fit `@T` at T = `*U`.
+    # `h` has type `*U`, and a `T` doesn't fit `@T` at T = `*U`.
     "pointer_lent_let": ("struct C\n    x: i32\n\nfn f(h:& *C) -> i32\n    let p: @&*C = ^h\n    0\n",
                          VALUE_INTO_MUT_REF),
     "pointer_lent_return": ("struct C\n    x: i32\n\nfn f(h:& *C) -> @&*C\n    return ^h\n",
@@ -130,12 +130,12 @@ OTHER_SHAPES = {
     "lent_other_scalar": ("fn f(n:& i32) -> @i64\n    return ^n\n", VALUE_INTO_SHARED_REF),
     "same_width_scalar": ("fn f(n:& u32) -> @&i32\n    return ^n\n", VALUE_INTO_MUT_REF),
     "integer_into_reference": ("fn f(n: i64) -> @i32\n    return ^n\n", VALUE_INTO_SHARED_REF),
-    # #2281: the integer used to become the pointer.
+    # The integer must not become the pointer.
     "lent_field_other_pointee": ("struct W\n    p: *i64\n\nfn f(n:& i32) -> i32\n    var w: W\n"
                                  "    w.p = ^n\n    0\n", VALUE_INTO_SHARED_REF),
     "lent_pointer_other_struct": ("struct C\n    x: i32\n\nstruct D\n    a: i32\n\nstruct W\n    p: *D\n\n"
                                   "fn f(c:& C) -> i32\n    let w = W { p: ^c }\n    0\n", VALUE_INTO_SHARED_REF),
-    # #2313: no `:&` involved, and it was invalid IR.
+    # No `:&` involved, and it was invalid IR.
     "local_returned": ("struct T\n    id: i32\n\nfn f(k: i32) -> @T\n    let t: T = T { id: 3 }\n    return ^t\n",
                        VALUE_INTO_SHARED_REF),
     "local_tail": ("struct T\n    id: i32\n\nfn f(k: i32) -> @T\n    let t: T = T { id: 3 }\n    ^t\n",
@@ -161,13 +161,13 @@ OTHER_SHAPES = {
                        VALUE_INTO_SHARED_REF),
     "mutable_scalar_field": ("struct W\n    p: @&i32\n\nfn f(n:& i32) -> i32\n    let w = W { p: ^n }\n    0\n",
                              VALUE_INTO_MUT_REF),
-    # #2325 case 2: `@&h` is an `@&*C`, and a `*D` can't be stored through it.
+    # Case 2: `@&h` is an `@&*C`, and a `*D` can't be stored through it.
     "other_pointer_let": ("struct C\n    x: i32\n\nstruct D\n    a: i32\n\n"
                           "fn f(h:& *C) -> i32\n    let p: @&*D = ^@&h\n    0\n", REF_TO_OTHER_POINTER),
     "other_pointer_argument": ("struct C\n    x: i32\n\nstruct D\n    a: i32\n\nfn g(p: @&*D) -> i32\n    0\n\n"
                                "fn f(h:& *C) -> i32\n    g(^@&h)\n", REF_TO_OTHER_POINTER),
     "other_scalar_pointer": ("fn f(h:& *i32) -> i32\n    let p: @&*i64 = ^@&h\n    0\n", REF_TO_OTHER_POINTER),
-    # #2364: a scalar pointee has no name to compare, so each place that keeps
+    # A scalar pointee has no name to compare, so each place that keeps
     # the pointee of a pointee is a row: the slot (a param, a return, an
     # assigned local) and the referent (a plain local, a field, a reference).
     "other_scalar_pointer_argument": ("fn g(p: @&*i64) -> i32\n    0\n\nfn f(h:& *i32) -> i32\n    g(^@&h)\n",
@@ -184,7 +184,7 @@ OTHER_SHAPES = {
     "other_scalar_pointer_declared": ("fn f(h:& *i32) -> i32\n    let q: @&*i32 = @&h\n    let p: @&*i64 = ^q\n    0\n",
                                       REF_TO_OTHER_POINTER),
     "other_scalar_pointer_shared": ("fn f(h:& *i32) -> i32\n    let p: @*i64 = ^@h\n    0\n", REF_TO_OTHER_POINTER),
-    # #3160: `@&q` of a reference `q: @&i32` refers to an `@&i32`, a `*i32`:
+    # `@&q` of a reference `q: @&i32` refers to an `@&i32`, a `*i32`:
     # another U is "a reference to one type", as it is to ritz0.
     "other_reference_pointee": ("fn f(q: @&i32) -> i32\n    let p: @&*i64 = ^@&q\n    0\n", REF_TO_OTHER_TYPE),
     "other_reference_pointee_shared": ("fn f(q: @i32) -> i32\n    let p: @*i64 = ^@q\n    0\n", REF_TO_OTHER_TYPE),
@@ -195,7 +195,7 @@ OTHER_SHAPES = {
                                      REF_TO_OTHER_POINTER),
     "other_scalar_pointer_generic_whole": ("fn g<T>(p: @&T) -> i32\n    0\n\nfn f(h:& *i32) -> i32\n"
                                            "    g<*i64>(^@&h)\n", REF_TO_OTHER_POINTER),
-    # #3151: an `@&*U` field is a slot too, with a struct U or a scalar one.
+    # An `@&*U` field is a slot too, with a struct U or a scalar one.
     "field_slot_other_pointer_assign": ("struct C\n    x: i32\n\nstruct D\n    a: i32\n\nstruct W\n    r: @&*D\n\n"
                                         "fn f(h:& *C, d: @&*D) -> i32\n    var w = W { r: d }\n    w.r = ^@&h\n    0\n",
                                         REF_TO_OTHER_POINTER),
@@ -217,7 +217,7 @@ OTHER_SHAPES = {
                         "fn mk() -> Option<C>\n    Some(C { x: 3 })\n\n"
                         "fn f() -> i32\n    match mk()\n        Some(o) => rd(^o)\n        None => 0\n",
                         VALUE_INTO_SHARED_REF),
-    # #3982: `unwrap()` of a monomorphised `Option$G` or `Result$G$i32` is a
+    # `unwrap()` of a monomorphised `Option$G` or `Result$G$i32` is a
     # `G`, so its field is a value like any other: ritz0 had it untyped.
     "unwrap_field_shared": (UNWRAP_HEAD + "fn f() -> i32\n    let o = mk()\n    let g = o.unwrap()\n"
                             "    rd(^g.c)\n", VALUE_INTO_SHARED_REF),
@@ -272,11 +272,11 @@ EXPLICIT = {
     "pointer_param_borrowed": ("fn go(h:& *C, d: *C)\n    let p: @&*C = @&h\n    *p = d\n",
                                "    var c = C { x: 3 }\n    var d = C { x: 1 }\n    var p: *C = @d\n"
                                "    go(p, @c)\n    p.x\n", 3),
-    # #2364: the same `*U`, with a scalar U, still fits.
+    # The same `*U`, with a scalar U, still fits.
     "scalar_pointer_param_borrowed": ("fn go(h:& *i32, d: *i32)\n    let p: @&*i32 = @&h\n    *p = d\n",
                                       "    var n: i32 = 3\n    var m: i32 = 1\n    var p: *i32 = @m\n"
                                       "    go(p, @n)\n    *p\n", 3),
-    # #3151: an `@&*U` field of a scalar U is emitted, and its own U fits.
+    # An `@&*U` field of a scalar U is emitted, and its own U fits.
     "scalar_pointer_field": ("struct V\n    r: @&*i32\n\nfn go(h:& *i32, d: *i32)\n    let v = V { r: @&h }\n    *v.r = d\n",
                              "    var n: i32 = 3\n    var m: i32 = 1\n    var p: *i32 = @m\n"
                              "    go(p, @n)\n    *p\n", 3),
@@ -288,7 +288,7 @@ EXPLICIT = {
                              "    v.r = @&h\n    *v.r = d\n",
                              "    var c = C { x: 3 }\n    var d = C { x: 1 }\n    var p: *C = @d\n"
                              "    go(p, @c)\n    p.x\n", 3),
-    # #3160: `@&q` of a reference to the same U still fits.
+    # `@&q` of a reference to the same U still fits.
     "reference_pointee_borrowed": ("fn go(q: @&i32)\n    let p: @&*i32 = @&q\n    **p = 3\n",
                                    "    var n: i32 = 1\n    go(@&n)\n    n\n", 3),
     # An un-annotated copy records no U, and isn't judged for it.
@@ -307,7 +307,7 @@ EXPLICIT = {
     # A `*T` local takes an `@&T`, as it did.
     "reference_into_a_pointer_local": ("fn wr(p: *C)\n    p.x = 3\n\nfn go(d: @&C)\n    var p: *C = null\n    p = d\n    wr(p)\n",
                                        "    var c = C { x: 1 }\n    go(@&c)\n    c.x\n", 3),
-    # #3982: a field of an `unwrap()` binding is a place, so a `:&` param
+    # A field of an `unwrap()` binding is a place, so a `:&` param
     # still borrows it for you, typed or not.
     "unwrap_field_lent": ("struct G\n    c: C\n\nfn mk() -> Option<G>\n    Some(G { c: C { x: 1 } })\n\n"
                           "fn go(c:& C)\n    c.x = 3\n",

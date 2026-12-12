@@ -238,7 +238,7 @@ class TestEmitterBuiltins:
 
     def test_method_missing_on_a_user_struct_is_still_an_error(self):
         errs = types("struct S\n    n: i32\n\nfn f(s: S) -> i32\n    s.nope()\n    0\n")
-        # Method syntax reaches only impl methods (AGAST #3244).
+        # Method syntax reaches only impl methods.
         assert any(no_method("nope", "S") in e for e in errs)
 
 
@@ -282,13 +282,13 @@ class TestRoundThree:
         assert names(src) == [] and types(src) == []
 
     def test_multi_segment_qualifier_is_refused_at_parse(self):
-        # Was accepted by both checkers; §15.3 has no `module.item` (#2215).
+        # Was accepted by both checkers; §15.3 has no `module.item`.
         src = "struct K\n    n: i32\n\nfn f(k: fs.kblob.K) -> i32\n    k.n\n"
         with pytest.raises(ParseError, match=r"`fs\.kblob\.K`: there is no `module\.item` access"):
             parse(src)
 
     def test_async_fn_future_type_is_unnameable(self):
-        # AGAST #3606: the generated future's type is unspellable (`get$Future`),
+        # The generated future's type is unspellable (`get$Future`),
         # so a rename-era `get_Future` annotation is an ordinary unknown type.
         src = "async fn get() -> i32\n    1\n\nfn f(p: get_Future) -> i32\n    0\n"
         got = names(src)
@@ -301,7 +301,7 @@ class TestRoundThree:
         assert names(src) == [] and types(src) == []
 
     def test_held_async_future_is_held_untyped(self):
-        # AGAST #3606: a bare async call yields its future, whose type no source
+        # A bare async call yields its future, whose type no source
         # can spell, so an executor holds it untyped (`var p = get()`).  The
         # emitter refuses a mismatched annotation (`var p: i32 = get()`); the
         # checker leaves the opaque call alone, as it always has.
@@ -347,7 +347,7 @@ class TestThroughCompileFile:
 
     def test_ill_typed_program_rejected_with_location(self, tmp_path):
         # One the emitter lowers: where it refuses too, its words are
-        # printed, and the typing pass's after it never are (AGAST #4260).
+        # printed, and the typing pass's after it never are.
         r = self.run(tmp_path, "fn f(p: *u8) -> i32\n    let n: i32 = p\n    n\n")
         assert r.returncode != 0
         assert "Type error: " in r.stderr, r.stderr
@@ -356,7 +356,7 @@ class TestThroughCompileFile:
 
     def test_import_is_a_qualifier_for_both_checkers(self, tmp_path):
         # Neither checker calls `token` undefined; the emitter refuses the
-        # module access, located (§15.3, AGAST #2215).
+        # module access, located (§15.3).
         r = self.run(tmp_path, "import token\n\nfn f() -> i32\n    token.KIND\n",
                      "--check-names")
         assert r.returncode != 0

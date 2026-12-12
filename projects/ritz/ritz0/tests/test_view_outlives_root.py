@@ -54,7 +54,7 @@ REASSIGNED = "reassigned at {at}"
 
 # Each: (body of `fn f(n: i64) -> i64`, view, root, how, scrutinee).
 REFUSED = {
-    # #6139's dash: the String moves into the arm, whose end drops it.
+    # 's dash: the String moves into the arm, whose end drops it.
     "match_arm_payload": ("    let cmdline: Option<String> = Some(make())\n"
                           "    let args: Option<StrView> = match cmdline\n"
                           "        Some(text) => ~Some(text.as_view())\n"
@@ -123,7 +123,7 @@ REFUSED = {
 
 # Each runs, and returns its value: `f(3)`.
 LEGAL = {
-    # #6139's fix: the arm borrows the scrutinee in place, which outlives it.
+    # 's fix: the arm borrows the scrutinee in place, which outlives it.
     "match_a_reference": ("    let cmdline: Option<String> = Some(make())\n"
                           "    let args: Option<StrView> = match @cmdline\n"
                           "        Some(text) => Some(text.as_view())\n"

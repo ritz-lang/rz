@@ -206,7 +206,7 @@ HOLDERS = {
                              "    if p.is_none()\n        return 1\n    3\n\n"
                              "pub fn main() -> i32\n    var o: Option<i32> = Some(9)\n"
                              "    var q: *Option<i32> = @&o\n    g(@&q)\n", 3),
-    # No level at all: a value isn't loaded through (#2398's control).
+    # No level at all: a value isn't loaded through.
     "tag_of_a_value": ("import ritzlib.option\n\npub fn main() -> i32\n    var o: Option<i32> = Some(9)\n"
                        "    if o.is_some()\n        return 3\n    1\n", 3),
 }
@@ -251,11 +251,11 @@ for _table, _prefix in ((DEREFS, "deref"), (CONTROLS, "control")):
         _make = MAKE_C if _prefix == "deref" else "    var c = C { x: 1, y: 7 }\n"
         HOLDERS[f"{_prefix}.{_name}"] = (_main(_body, _fn + "\n", _make), _want)
 
-# AGAST #2400: an un-annotated `let a = @p.f` / `@&p.f` of a scalar field holds
+# An un-annotated `let a = @p.f` / `@&p.f` of a scalar field holds
 # what `let a: @T = @p.f` does, a pointer to the field's type.  ritz1 kept an
 # i64 with no pointee: `*a = 3` stored the `ptr` as an i64 (clang refused the
 # IR), and `*a` loaded 8 bytes of an i32.  `*((a as *i32) + 1)` steps it (`a + 1`
-# on the `@i32` is R16's error since R20, #3106).  name: (g, main's body after `make`, make, exit code).
+# on the `@i32` is R16's error since R20).  name: (g, main's body after `make`, make, exit code).
 FIELD_REFS = {
     "store": ("fn g(p: *C)\n    let a = @&p.x\n    *a = 3\n", "    g(q)\n    c.x * 10 + c.y\n", MAKE_C, 37),
     "read": ("fn g(p: *C) -> i32\n    let a = @p.y\n    *a\n", "    g(q)\n", MAKE_C, 7),
@@ -273,7 +273,7 @@ for _name, (_fn, _body, _make, _want) in FIELD_REFS.items():
     HOLDERS[f"field_ref.{_name}"] = (_main(_body, _fn + "\n", _make), _want)
 
 
-# AGAST #2399: what ritz1 refused, or handed clang IR it rejected, until it
+# What ritz1 refused, or handed clang IR it rejected, until it
 # lowered `.` through these too.  A reference is a pointer: `@@C` is held as an
 # `@*C` and `*@C` as a `**C`, but a write is judged by the level nearest the
 # place (§13.3), so `@@&C` writes and `@@C` doesn't.
@@ -315,7 +315,7 @@ SHARED_NEAREST = {
 }
 
 
-# AGAST #3518: each table is one test per compiler, a row per case (test_table_rows.py).
+# Each table is one test per compiler, a row per case (test_table_rows.py).
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_member_through_levels(tmp_path, compiler):
     assert_runs(compiler, tmp_path, ROWS)

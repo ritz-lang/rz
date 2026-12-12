@@ -2,7 +2,7 @@
 # Test which: should find executables in PATH
 { ./which ls | grep -q /bin/ls || ./which ls | grep -q /usr/bin/ls; } || { echo "FAIL: which ls"; exit 1; }
 
-# --- argument parsing (ritzlib.argspec, AGAST #1492) ---
+# --- argument parsing (ritzlib.argspec) ---
 fail() { echo "FAIL: $*"; exit 1; }
 # usage_error WANT CMD...: CMD must exit 1 with exactly WANT on stderr.
 usage_error() {

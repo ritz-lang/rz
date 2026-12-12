@@ -46,7 +46,7 @@ RITZ1S = ["ritz1_bootstrap", "ritz1"]
 
 def _ritz1(compiler, tmp_path, src, env_extra=None):
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     # An empty store of its own: an interface text another run stored for
     # a.ritz's bytes would be read instead of a.ritz (test_from_interface_text).

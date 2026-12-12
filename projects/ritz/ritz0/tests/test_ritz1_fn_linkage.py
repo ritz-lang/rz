@@ -137,7 +137,7 @@ ROWS = {
     "private_fn": ("priv_fn", "define i32 "),
     "pub_fn": ("pub_fn", "define i32 "),
     "main": ("main", "define i32 "),
-    "monomorph": ("ident$i32", "define internal "),   # AGAST #4609
+    "monomorph": ("ident$i32", "define internal "),
     "private_method": ("P_priv_m", "define internal "),
     "pub_method": ("P_pub_m", "define i32 "),
     # A trait impl's method is reached through the trait, wherever the

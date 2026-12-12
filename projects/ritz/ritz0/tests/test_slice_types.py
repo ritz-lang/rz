@@ -184,13 +184,12 @@ class TestNumericLiteralSuffixes:
         assert isinstance(fn.body.expr, rast.IntLit)
 
 
-# AGAST #1293: a Vec slice into a `Span<T>` struct-literal field is a view,
-# as #2877 made it for a let, var, argument, tail and return.  The field's
-# type is the slot; before, the literal emitted the slice with no expected
+# A Vec slice into a `Span<T>` struct-literal field is a view,
+# as for a let, var, argument, tail and return.  The field's
+# type is the slot; otherwise the literal emits the slice with no expected
 # type, made a `Vec` copy and handed it to llvmlite as the Span field: a raw
 # `TypeError` traceback.  The local `Vec` stands in for ritzlib.gvec: with no
 # `vec_slice` in the module, the copy path fails loudly instead of linking.
-# ritz1 still makes the copy here (invalid IR): #3706.
 VEC = "struct Vec<T>\n    data: *T\n    len: i64\n    cap: i64\n\nstruct H\n    s: Span<u8>\n\n"
 
 

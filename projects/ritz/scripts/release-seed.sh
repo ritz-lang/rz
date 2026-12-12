@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Resolve a release name in `SEED` to the toolchain it froze (AGAST #5074).
+# Resolve a release name in `SEED` to the toolchain it froze.
 #
 #   release-seed.sh default            the tree's default SEED
 #   release-seed.sh resolve [<seed>]   <seed> (or the default) as a SEED the

@@ -55,7 +55,7 @@ result=$(echo -e "hello_world\nhello world\nhello-world" | $REGEX '^\w+$')
 result=$(echo -e "abc\nABC\n123" | $REGEX '[a-z]+')
 [ "$result" = "abc" ] || { echo "FAIL: range"; exit 1; }
 
-# --- argument parsing (ritzlib.argspec, AGAST #1493) ---
+# --- argument parsing (ritzlib.argspec) ---
 # usage_error WANT CMD...: CMD must exit 1 with exactly WANT on stderr.
 usage_error() {
   local want=$1 rc=0 err; shift

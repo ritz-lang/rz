@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
-# Scratch from mktemp -d, removed only by this trap: gates share /tmp
-# (AGAST #3178), so a fixed /tmp name is shared with every other gate.
+# Scratch from mktemp -d, removed only by this trap: gates share /tmp,
+# so a fixed /tmp name is shared with every other gate.
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 
@@ -64,7 +64,7 @@ name = "mydb"' | $TOML -k > "$T"/toml_out.txt
 grep -q 'server.host' "$T"/toml_out.txt || { echo "FAIL: multiple sections"; exit 1; }
 grep -q 'database.name' "$T"/toml_out.txt || { echo "FAIL: multiple sections (2)"; exit 1; }
 
-# --- argument parsing (ritzlib.argspec, AGAST #1493) ---
+# --- argument parsing (ritzlib.argspec) ---
 # usage_error WANT CMD...: CMD must exit 1 with exactly WANT on stderr.
 usage_error() {
   local want=$1 rc=0 err; shift

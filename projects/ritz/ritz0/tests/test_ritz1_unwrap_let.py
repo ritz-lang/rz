@@ -136,7 +136,7 @@ def test_unwrap_let_takes_payload_type(run_with, payload, carrier, source, compi
 # `self: @Tag` borrows `t[0].tag`, so its address is taken: the lvalue path
 # must know `t` is a Vec<E> to index its heap buffer.  ritz0 recorded no Ritz
 # type for `let t = x.unwrap()` (an intrinsic, with no FnDef to read a return
-# type off), and crashed "Cannot index type: %Vec$E" (#3237).  Every source
+# type off), and crashed "Cannot index type: %Vec$E".  Every source
 # and carrier the ticket names; the payload is the Vec one that indexes.
 BORROWED_ROWS = [("res", s) for s in SOURCES] + [("opt", "call")]
 
@@ -152,7 +152,7 @@ def test_unwrap_let_borrowed_receiver(run_with, carrier, source, compiler):
 
 # `.unwrap_or(d)` is the same intrinsic and takes the same payload type.
 # ritz1 left that let untyped ("cannot determine receiver type") and selected
-# the payload against the default as i64s (#3250).
+# the payload against the default as i64s.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_unwrap_or_let_borrowed_receiver(run_with, compiler):
@@ -161,7 +161,7 @@ def test_unwrap_or_let_borrowed_receiver(run_with, compiler):
     assert run_with(compiler, "unwrap_or_borrowed", program) == 0
 
 
-# AGAST #4458: the same let takes the payload's type when that payload is a
+# The same let takes the payload's type when that payload is a
 # reference or pointer (`Option<@Font>`, `Option<@&Font>`, `Option<*Font>`,
 # and the Result forms).  The mangled payload names are `ref_` / `refmut_` /
 # `ptr_`, which the emitter's struct-payload rule did not read, so the local
@@ -239,8 +239,8 @@ def test_unwrap_let_takes_pointer_payload_type(run_with, carrier, payload, compi
     assert run_with(compiler, name, _ptr_program(carrier, payload)) == 0
 
 
-# AGAST #4469: the field read straight off the unwrap, `r.unwrap().size`,
-# with the same pointer payloads.  #4458 typed the `let` form, but the
+# The field read straight off the unwrap, `r.unwrap().size`,
+# with the same pointer payloads.  The `let` form is typed, but the
 # member path resolves its base through `call_result_struct_name`, whose
 # unwrap arm names only a BY-VALUE struct payload; a pointer payload named
 # nothing, so the chain fell to "unhandled EXPR_MEMBER".  prism's

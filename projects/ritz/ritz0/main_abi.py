@@ -47,8 +47,8 @@ MSG_C = ("`main` takes `Span<StrView>`, not C's `argc`/`argv`: "
 MSG_RET = "`main` must return `i32` or nothing"
 MSG_PUB = "`main` taking `Span<StrView>` must be `pub`: write `pub fn main(...)`"
 # A call to `main` in a program whose main took the adapter would bind to
-# the adapter's `(argc, argv, envp)`, so it is refused at the call (AGAST
-# #4198). ritz1's twin is call_check.ritz's cc_adapted_main.
+# the adapter's `(argc, argv, envp)`, so it is refused at the call.
+# ritz1's twin is call_check.ritz's cc_adapted_main.
 MSG_CALL = "`main` is the program's entry point and cannot be called"
 
 # The runtime half of the entry path, in Ritz: one `mmap` for the views,
@@ -56,7 +56,7 @@ MSG_CALL = "`main` is the program's entry point and cannot be called"
 # `main()` pays nothing. PROT_READ|PROT_WRITE is 3,
 # MAP_PRIVATE|MAP_ANONYMOUS is 0x22. Linux x86_64's mmap is 9. Harland's
 # Mmap is 0xB01. Both take these six arguments; Harland reads the first
-# four (indium's span_args boots it in init's Tier-1 suite, AGAST #4019).
+# four (indium's span_args boots it in init's Tier-1 suite).
 # RUNTIME_SOURCE is the Linux text. runtime_source() is what a compile emits.
 RUNTIME_SOURCE = """\
 fn __ritz_views(n: i64, p: **u8) -> Span<StrView>

@@ -46,7 +46,7 @@ def _fn(body, ret="i64", tail="    return 0\n"):
 ROWS = {
     "let": _fn("    let v = ^match s" + ARMS),
     # A typed `let` keeps its own message, at the `let`, naming the
-    # annotation (#2027, test_let_float_match_int_arm.py).
+    # annotation (test_let_float_match_int_arm.py).
     "typed_let": (_fn("    ^let v: i64 = match s" + ARMS),
                   "`v` is declared `i64` but its initialiser has no single value "
                   "type: its match / if arms yield values that cannot be merged at "
@@ -69,7 +69,7 @@ ROWS = {
         "        1 =>\n            w = 1\n            var t: i64 = 2\n"
         "        _ => 7\n"
     ),
-    # AGAST #4656: the ticket's shape, an int match whose arm is one
+    # The ticket's shape, an int match whose arm is one
     # assignment (test_checker_corpus_gaps.py's TestUnitIsOneType too).
     "int_match_assignment_arm": _fn(
         "    var w: i64 = 0\n"
@@ -101,7 +101,7 @@ def test_match_with_no_value_used_as_one_is_refused_at_the_match(tmp_path, compi
 
 # As a statement a match with no value still compiles, nested in another
 # match's arm too: the outer match's `hasattr(v, 'type')` probe of the inner
-# NoValue must answer "no value", not raise (#1321's font.ritz shape).
+# NoValue must answer "no value", not raise (the font.ritz shape).
 STATEMENT = (
     "struct P\n    x: i64\n\n"
     "enum Shape\n    A(i64)\n    B(i64)\n\n"
@@ -119,7 +119,7 @@ STATEMENT = (
 )
 
 
-# Controls for ritz1's check (AGAST #4656): arms that do yield one value
+# Controls for ritz1's check: arms that do yield one value
 # type, a `pass` or a diverging arm beside them, still run.
 ONE_TYPE = (
     "struct P\n    x: i64\n\n"

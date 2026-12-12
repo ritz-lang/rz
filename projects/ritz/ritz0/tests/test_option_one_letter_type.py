@@ -43,7 +43,7 @@ CASES = {
                      + _MAIN + "    f(Some(P { a: 5 }))\n", 5),
     "struct_return": (_STRUCT + "fn g() -> Option<P>\n    Some(P { a: 5 })\n"
                       + _MAIN + "    match g()\n" + _READ_P, 5),
-    # The payload is an enum named by one letter (#2420).
+    # The payload is an enum named by one letter.
     "enum_local": (_ENUM + _MAIN + "    let o: Option<C> = Some(C.Has(5))\n"
                    "    match o\n" + _READ_C, 5),
     "enum_param": (_ENUM + "fn f(o: Option<C>) -> i32\n    match o\n" + _READ_C
@@ -58,7 +58,7 @@ CASES = {
 def _compile(request, compiler, tmp_path, source):
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     src = tmp_path / "unit.ritz"
     src.write_text(source)
@@ -101,7 +101,7 @@ def test_ritz1_declares_it_once(request, tmp_path, compiler, decl):
 def test_ritz1_still_skips_a_type_parameter(request, tmp_path, compiler):
     # A generic fn's own `T` names no type, so there is no `%Option$T` to declare:
     # it's the placeholder the one-letter check was for. (That it leaks into a
-    # specialization at all is #2418.)
+    # specialization at all is a separate defect.)
     source = ("fn f<T>(o: Option<T>) -> i32\n    0\n" + _MAIN
               + "    let o: Option<i32> = None\n    f<i32>(o)\n")
     proc, ll = _compile(request, compiler, tmp_path, source)

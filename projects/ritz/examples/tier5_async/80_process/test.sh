@@ -1,6 +1,6 @@
 #!/bin/bash
 # Golden stdout for process_demo (examples/tier5_async/80_process):
-# ritzlib.process (AGAST #1461; StrView / Span API since #1481).  Children are
+# ritzlib.process (StrView / Span API).  Children are
 # /bin/cat and sh, found through find_command ($PATH, or the standard
 # directories without one).  No PIDs are printed, so the output is the same on
 # every run and under both compilers.

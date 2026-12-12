@@ -49,7 +49,7 @@ CHECKS = {"8": "u8", "32": "i32", "64": "i64"}
 
 
 # The checkers `program` calls, before it. No row imports ritzlib.span: every
-# `Span<T>` is built in (AGAST #3127; ritz1 declared only `Span$u8` before).
+# `Span<T>` is built in (ritz1 declared only `Span$u8` before).
 def _with_checks(program):
     return _checks(*((b, t) for b, t in CHECKS.items() if f"c{b}(" in program)) + program
 
@@ -62,7 +62,7 @@ fn ms() -> Span<u8>
 pub fn main() -> i32
     return c8(ms())
 """,
-    # A fn tail is a slot (§13), as after `return` (AGAST #4112).
+    # A fn tail is a slot (§13), as after `return`.
     "tail": """\
 fn ms() -> Span<u8>
     Span.empty()
@@ -82,7 +82,7 @@ pub fn main() -> i32
     return c32(ms(true)) + c32(ms(false))
 """,
     # ... and through a typed let's `if` arms: its phi is the slot's Span$T
-    # (AGAST #4194; ritz1 typed it `phi i64`).
+    # (ritz1 typed it `phi i64`).
     "typed_let_if_arms": """\
 fn ms(b: bool) -> Span<i32>
     let s: Span<i32> = if b
@@ -125,7 +125,7 @@ fn ms() -> Span<u8>
 pub fn main() -> i32
     return c8(ms())
 """,
-    # A `Span<i32>` parameter alone, `s.ptr` read through it (AGAST #3127).
+    # A `Span<i32>` parameter alone, `s.ptr` read through it.
     "span_i32_parameter": """\
 fn n32(s: Span<i32>) -> i32
     if s.ptr as i64 != 0
@@ -135,7 +135,7 @@ fn n32(s: Span<i32>) -> i32
 pub fn main() -> i32
     return n32(Span.empty())
 """,
-    # A generic fn's `Span<X>` instance, at u8 and at i32 (AGAST #3127).
+    # A generic fn's `Span<X>` instance, at u8 and at i32.
     "generic_fn": """\
 fn gen<X>(s: Span<X>) -> i32
     if s.ptr as i64 != 0
@@ -212,7 +212,7 @@ fn ms(b: bool) -> Span<u8>
 pub fn main() -> i32
     return 0
 """, 3),
-    # A procedure's tail is discarded: it lands in no slot (AGAST #4112).
+    # A procedure's tail is discarded: it lands in no slot.
     "procedure_tail": ("""\
 fn p()
     Span.empty()

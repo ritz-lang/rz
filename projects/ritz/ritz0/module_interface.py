@@ -198,7 +198,7 @@ def body_needed(fn: rast.FnDef, impl: Optional[rast.ImplBlock] = None) -> bool:
     if fn.type_params or getattr(fn, "is_async", False):
         return True
     # A generated `E.from` (§10.4): each object that uses it defines its own
-    # internal copy (AGAST #4609), so the importer needs its body.
+    # internal copy, so the importer needs its body.
     if getattr(fn, "generated", False):
         return True
     if impl is None and inline_kept(fn):
@@ -207,12 +207,12 @@ def body_needed(fn: rast.FnDef, impl: Optional[rast.ImplBlock] = None) -> bool:
 
 
 # ============================================================================
-# Imported inline fns (AGAST #3585)
+# Imported inline fns
 # ============================================================================
 #
 # build.py compiles each module on its own, so an importer only declares an
 # imported fn, and -O2 has no body to inline: `syscallN` (ritzlib.sys,
-# `[[inline]]` asm since #3397) was a call in every other module.  An
+# `[[inline]]` asm) would be a call in every other module.  An
 # importer now *defines* an eligible imported fn `available_externally`
 # (emitter_llvmlite._inline_import; ritz1/src/emitter.ritz emit_fn): -O2 may
 # inline it, and no symbol is emitted for it, the defining module's stays.
@@ -347,13 +347,13 @@ def strip_module(module: rast.Module) -> rast.Module:
 
 
 # ============================================================================
-# Interface text (G9c, AGAST #1901)
+# Interface text (G9c)
 # ============================================================================
 #
 # The interface as Ritz source, which ritz1 reads (ritz1/src/main.ritz
 # load_and_parse) instead of parsing the import itself. It is the source with
 # every fn `strip_module` strips turned into a declaration-only fn
-# (LANGUAGE_SPEC §5.3, AGAST #1900):
+# (LANGUAGE_SPEC §5.3):
 #
 #   - the header is kept verbatim up to its last token (a trailing comment
 #     goes), and ` = extern` is appended;
@@ -379,7 +379,7 @@ def strip_module(module: rast.Module) -> rast.Module:
 # TEXT_SCHEMA changes whenever the stripping rule does. ritz1 must use
 # the same constant (ritz1/src/main.ritz IFACE_TEXT_SCHEMA).
 
-TEXT_SCHEMA = "ritz-iface-text-v3"   # v3: keeps [[bench]] bodies (#5249)
+TEXT_SCHEMA = "ritz-iface-text-v3"   # v3: keeps [[bench]] bodies
 TEXT_EXT = "rzi.ritz"
 
 
@@ -439,7 +439,7 @@ def interface_text(source: str, tokens: list, module: rast.Module) -> str:
           if t.type in (TokenType.FN, TokenType.PUB, TokenType.ASYNC)}
     lines = source.split("\n")
     for fn in _fns_to_declare(module):
-        # A fn's span starts at its `pub`/`async` (#3953); the header at `fn`.
+        # A fn's span starts at its `pub`/`async`; the header at `fn`.
         i = at[(fn.span.line, fn.span.column)]
         while tokens[i].type != TokenType.FN:
             i += 1
@@ -530,7 +530,7 @@ def hash_interface(iface: rast.Module) -> str:
 # ============================================================================
 
 def _store_key(abs_path: str, source_bytes: bytes) -> str:
-    # The module's identity, not its absolute path (AGAST #1916): the path
+    # The module's identity, not its absolute path: the path
     # is put back into the spans on load (_Pickler / _Unpickler), so every
     # worktree and every scratch copy of a module shares one entry.
     h = hashlib.sha256()

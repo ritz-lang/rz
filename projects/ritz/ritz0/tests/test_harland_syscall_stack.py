@@ -63,7 +63,7 @@ def _body(code, fn):
 
 def test_syscall_stacks_are_allocated_at_boot_and_big_enough():
     asm = _asm()
-    # Not in the image (#5009): syscall_stack_init allocates the block.
+    # Not in the image: syscall_stack_init allocates the block.
     assert not re.search(r"^proc_kstacks:", asm, re.MULTILINE), "proc_kstacks is back in .bss"
     init = _body(STACK.read_text(), "syscall_stack_init")
     assert "pmm_alloc_contig(pages)" in init and "g_kstacks_base = phys_to_virt(phys)" in init, init
@@ -96,7 +96,7 @@ def test_per_cpu_area_holds_the_syscall_frame():
     assert "movq %rax, %gs:PC_USER_RAX" in entry
     assert "pushq %gs:PC_USER_RSP" in entry
     # ...and returns to the user's GS before each exit: sysretq on the fast
-    # path, iretq for a non-canonical return RIP (AGAST #4610).
+    # path, iretq for a non-canonical return RIP.
     sysret = entry.index("sysretq")
     assert entry.rindex("swapgs", 0, sysret) > entry.index("popq %rsp")
     iret = entry.index("iretq")
@@ -168,7 +168,7 @@ def test_check_panics_and_runs_where_syscalls_leave_the_kernel():
 
 
 # ---------------------------------------------------------------------------
-# AGAST #1877: an unmapped guard page under the stack, and no big locals on
+# An unmapped guard page under the stack, and no big locals on
 # syscall paths. The sentinel only notices an overflow when the syscall
 # returns; the guard page faults on the first write past the bottom, and #PF
 # becomes a #DF on its own IST stack, so the fault is reported instead of
@@ -183,7 +183,7 @@ INDIUM = RITZ0_DIR.parents[1] / "indium"
 
 def test_guard_page_sits_directly_below_the_stack():
     asm = _asm()
-    # Page-aligned slots (whole PMM pages, #5009), each a 4 KiB guard page
+    # Page-aligned slots (whole PMM pages), each a 4 KiB guard page
     # then the stack: an overflow of a stack writes into its guard page first.
     assert re.search(r"^\.set KSTACK_STRIDE,\s*KSTACK_GUARD_SIZE \+ SYSCALL_STACK_SIZE", asm, re.M)
     stack = STACK.read_text()
@@ -232,7 +232,7 @@ def test_page_fault_on_the_guard_page_reports_the_overflow():
     hit = _body(STACK.read_text(), "syscall_stack_guard_hit")
     assert "kstack_guard(slot)" in hit and "while slot < kstack_slots()" in hit
     assert "KERNEL PANIC: syscall stack overflow" in handler
-    # #PF runs on the interrupted stack (AGAST #4628), so an overflow can't
+    # #PF runs on the interrupted stack, so an overflow can't
     # push its frame and becomes a #DF, which has its own IST stack and must
     # report the guard page too.
     assert "(vec == 14 or vec == 8) and syscall_stack_guard_hit(read_cr2())" in handler

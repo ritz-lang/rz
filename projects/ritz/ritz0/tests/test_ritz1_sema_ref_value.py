@@ -85,7 +85,7 @@ REACH = {
     "element_field": ("fn f(p: @[2]C)\n    p[1].x = 3\n", "2:5", WRITE),
     # And through a declared local's.
     "declared_element_field": ("fn f(p: @[2]C)\n    let q: @[2]C = p\n    q[1].x = 3\n", "3:5", WRITE),
-    # ...and of an un-annotated `let` that holds one (SemaVar.index_elem, #3985).
+    # ...and of an un-annotated `let` that holds one (SemaVar.index_elem).
     "inferred_element_field": ("fn f(p: @[2]C)\n    let q = p\n    q[1].x = 3\n", "3:5", WRITE),
     "inferred_addr_element_field": ("fn f(a: [2]C)\n    let q = @a\n    q[1].x = 3\n", "3:5", WRITE),
     # `*p` of an `@[3]i32` is its `[3]i32` (RsNote.arr_elem).
@@ -107,7 +107,7 @@ REACH = {
                         "4:9", _returns("c")),
     "return_call": ("fn id(r: @C) -> @C\n    r\n\nfn f() -> @C\n    let c = C { x: 1 }\n    return id(@c)\n",
                     "6:12", _returns("c")),
-    # A by-value `self` is a local root (#2393).
+    # A by-value `self` is a local root.
     "return_self_by_value": ("impl C\n    fn me(self) -> @i32\n        @self.x\n", "3:9", _returns("self")),
 }
 
@@ -120,13 +120,13 @@ OPEN = {
     # What a `:&` param or `self:&` names is the caller's.
     "lent_param": "fn f(c:& C) -> @C\n    @c\n",
     "lent_self": "impl C\n    fn mine(self:&) -> @i32\n        @self.x\n",
-    # A `var` written again no longer definitely refers to its first root.
+    # A `var` written again does not definitely refer to its first root.
     "var_rewritten": ("fn f(g: @C) -> @C\n    var c = C { x: 1 }\n    var p = @c\n    p = g\n    p\n"),
     # ...and a loop can reach that write before the return.
     "var_written_in_a_loop": ("fn f(g: @C) -> @C\n    var c = C { x: 1 }\n    var p = @c\n    var i = 0\n"
                               "    while i < 2\n        if i == 1\n            return p\n"
                               "        p = g\n        i = i + 1\n    g\n"),
-    # `@&x` into an `@&T` param may be written through: it no longer counts.
+    # `@&x` into an `@&T` param may be written through: it does not count.
     "lent_to_a_call": ("fn reset(q: @&@C, g: @C)\n    *q = g\n\n"
                        "fn f(g: @C) -> @C\n    var c = C { x: 1 }\n    var p = @c\n    reset(@&p, g)\n    p\n"),
     # So may a bare place passed to a `:&` param.
@@ -166,7 +166,7 @@ def test_the_emitter_runs_neither_rule():
         assert gone not in ref, f"ref_check.ritz still has {gone}: ref_value.ritz runs it, on Sema"
     core = (SRC / "emitter_core.ritz").read_text()
     assert "ref_root" not in core, "LocalVar still keeps ref_root: Sema's RsNote does"
-    # AGAST #3985: a `p#` view's element is SemaVar.index_elem's, not a second copy.
+    # A `p#` view's element is SemaVar.index_elem's, not a second copy.
     assert "fn rv_view_elem" not in (SRC / "ref_value.ritz").read_text()
     assert "    elem: i32" not in ref, "RsNote still keeps a `p#` view's elem: SemaVar.index_elem has it"
     walk = (SRC / "sema_walk.ritz").read_text()

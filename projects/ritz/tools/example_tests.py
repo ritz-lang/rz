@@ -51,7 +51,7 @@ BUILD_PY = RITZ_ROOT / "build.py"
 
 # Example test files that fail today are gate = "examples", compiler =
 # "ritz0" entries in known-failures/<agast>.toml (unit: the file, relative to
-# examples/), read and classified by tools/known_failures.py (AGAST #1834).
+# examples/), read and classified by tools/known_failures.py.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import known_failures as kf
 

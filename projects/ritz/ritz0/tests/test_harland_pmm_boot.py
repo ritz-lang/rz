@@ -24,9 +24,9 @@ from test_harland_syscall_dispatch import KERNEL_SRC, _run
 
 MAIN_SRC = KERNEL_SRC / "main.ritz"
 
-# mm/pmm logs through klog (#1885), which imports serial, whose `asm x86_64:`
-# blocks only ritz0 parses (AGAST #1455/#1825), and ritz0 is what `rz build
-# harland` uses. klog imports ritzlib.fmt.digits (#1957) and ritzlib.str.
+# mm/pmm logs through klog, which imports serial, whose `asm x86_64:`
+# blocks only ritz0 parses, and ritz0 is what `rz build
+# harland` uses. klog imports ritzlib.fmt.digits and ritzlib.str.
 PMM_MODULES = ["mm.pmm", "sync.spin", "klog", "serial", "io", "boot_abi.serial", "boot_abi.portio", "ritzlib.ascii", "ritzlib.fmt.digits", "ritzlib.str"]
 
 # Exit code i names the i-th failing check.
@@ -79,7 +79,7 @@ def test_pmm_never_hands_out_or_frees_page_zero(tmp_path):
     assert rc == 0, f"PMM page-0 check {rc} failed (see PMM_PAGE_ZERO)"
 
 
-# --- contiguous runs (AGAST #4329: the AMD-Vi device table) ---------------------
+# --- contiguous runs (the AMD-Vi device table) ---------------------
 PMM_CONTIG = """\
 import ritzlib.option
 import mm.pmm { PAGE_SIZE, pmm_irqsave, pmm_init, pmm_mark_region_free, pmm_alloc_page, pmm_alloc_contig, pmm_free_page, pmm_get_free_pages }
@@ -131,9 +131,9 @@ def test_pmm_alloc_contig_finds_a_free_run(tmp_path):
     assert rc == 0, f"PMM contig check {rc} failed (see PMM_CONTIG)"
 
 
-# --- memory above 4 GiB (AGAST #4183) -------------------------------------------
+# --- memory above 4 GiB -------------------------------------------
 #
-# Before #4183 the bitmap was a fixed 128 KiB array (MAX_PAGES, 4 GiB): pages
+# The bitmap is not a fixed 128 KiB array (MAX_PAGES, 4 GiB): pages
 # above 4 GiB were dropped from the pool and pmm_free_page refused them. Now
 # the boot paths size the bitmap from the memory map's highest usable address
 # and carve it out of the first usable region below 1 GiB that holds none of
@@ -376,7 +376,7 @@ def _kernel_main():
     return _fn("kernel_main")
 
 
-# Since #1887 kernel_main runs init phases, each its own fn:
+# kernel_main runs init phases, each its own fn:
 # init_physical_memory (which reserves the boot regions) comes before
 # init_virtual_memory (vmm_init, then the kernel heap).
 def test_physical_memory_phase_runs_before_virtual_memory():

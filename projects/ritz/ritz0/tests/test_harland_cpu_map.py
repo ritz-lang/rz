@@ -303,7 +303,7 @@ def test_one_cpu_limit_and_table():
         assert not re.search(r"^(?:pub\s+)?var (?:num_cpus|cpu_apic_ids)\b", code, re.M), f"{rel} keeps a CPU table"
     parse = _body(_code(TABLES), "acpi_parse_madt")
     assert "cpu_map_add_madt_entry(entry_addr as *u8)" in parse, "MADT CPUs not recorded via cpu_map_add_madt_entry"
-    # Type 9 (x2APIC) entries reach cpu_map too, not only type 0 (#4184).
+    # Type 9 (x2APIC) entries reach cpu_map too, not only type 0.
     assert re.search(r"MADT_LOCAL_APIC or \(\*entry\)\.entry_type == MADT_X2APIC", parse), parse
     assert not re.search(r"num_cpus < 16", parse)
 
@@ -338,7 +338,7 @@ def test_apic_x2apic_mode():
     assert not re.search(r"cpu_apic_ids\[\w+\] as u8", code), "APIC ID cut to 8 bits"
     assert not re.search(r"^var ap_stacks: \[", code, re.M), "AP stacks still a static array"
     # Each AP's bootstrap stack is part of its per-CPU block (percpu.ritz,
-    # AGAST #4192): contiguous PMM pages so the block can carry guard pages.
+    # Contiguous PMM pages so the block can carry guard pages.
     assert "cpu_stack_alloc(cpu_idx)" in _body(code, "get_ap_stack_top"), \
         "AP stacks not from the per-CPU block"
     percpu = _code(PERCPU)

@@ -90,7 +90,7 @@ ROWS = {
         "        Ok(_) => 1\n"
         "        Err(e) => e\n"), 3),
     # `V` inferred as `()`, the payload re-wrapped by `Ok(v) => Ok(v)` into
-    # a Result whose error is an enum carrying the inner one (AGAST #5524).
+    # a Result whose error is an enum carrying the inner one.
     # The explicit import is part of the case: without it the `Ok(v)` bind
     # lowers by another path.
     "rewrap_into_enum_error": ((

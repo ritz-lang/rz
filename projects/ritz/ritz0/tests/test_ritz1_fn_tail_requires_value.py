@@ -202,7 +202,7 @@ RITZ1_EXTRA_REJECTED = {
         "        else k(2)\n"
         "        return 3\n"
         # Calls: a bare `1` / `2` there is discarded, so it has no effect
-        # (LARB R64, AGAST #3491).
+        # (LARB R64).
         "fn k(n: i64) -> i64\n"
         "    n\n", 2),
     "guard_at_the_end_of_a_block_arm": (
@@ -267,7 +267,7 @@ RITZ1_EXTRA_ACCEPTED = {
     "zero_tail_is_a_value": (
         "fn f(n: i64) -> i64\n"
         "    0\n"),
-    # Code after it is unreachable, and refused (AGAST #2520).
+    # Code after it is unreachable, and refused.
     "match_with_a_match_arm_ends_fn": (
         "fn f(n: i64) -> i64\n"
         "    match n\n"
@@ -411,9 +411,8 @@ pub fn main() -> i32
     return r as i32
 """
 
-# AGAST #2247: ritz0 used to write `ret i32 0` into the dead merge block of a
-# multi-field struct return, which clang refuses, so ritz1 was pinned to its
-# own value. #3205's `unreachable` in that block fixed ritz0; both now run it.
+# The dead merge block of a multi-field struct return holds `unreachable`,
+# not `ret i32 0` (which clang refuses); both compilers run it.
 STRUCT_IF_ELSE_RETURNS = """\
 struct Pair
     a: i64

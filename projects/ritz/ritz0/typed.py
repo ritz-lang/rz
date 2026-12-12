@@ -28,12 +28,11 @@ import ritz_ast as rast
 # Each answers as its old rule did, or better (`@x` is a reference, `&T`, not
 # `*T`; `a < b` is a bool); over the matrix corpus, ritz1 and examples no IR
 # changes.  Ident, Field, Match and MethodCall followed once the pass typed
-# a generic's members at its instance (#3554, #4065): a payload binding, a
+# a generic's members at its instance: a payload binding, a
 # match and a generic method are typed where the old rules said `unknown`, and
 # the method-name heuristic (`len` is i64) is gone.  Index is deliberately not
-# read (#2268).  ArrayFill `[v; n]` is `[n]V`, so a fill
-# of a fill of a move-only value is move-only too: `[ [r; 1]; 2]` copies `r`
-# (#3433).
+# read.  ArrayFill `[v; n]` is `[n]V`, so a fill
+# of a fill of a move-only value is move-only too: `[ [r; 1]; 2]` copies `r`.
 MOVE_CHECKER_READS = (
     rast.IntLit, rast.FloatLit, rast.BoolLit, rast.CharLit,
     rast.StringLit, rast.CStringLit, rast.NullLit,
@@ -43,21 +42,21 @@ MOVE_CHECKER_READS = (
     rast.Ident, rast.Field, rast.Match, rast.MethodCall,
 )
 
-# The kinds the emitter takes from the table (LLVMEmitter._typed_type, #3555).
+# The kinds the emitter takes from the table (LLVMEmitter._typed_type).
 # Where its old rule said nothing (an `if` with no tail, a tuple with an
 # untyped element) the table may say more; over the matrix corpus, ritz1, the
 # examples and the .ritz tests the emitted IR is byte-identical.  A "..." in a
 # `*u8` slot is typed `*u8` here too (LARB R3) for this table's own
 # bookkeeping, though the literal never actually reaches one: the emitter's
-# `_literal_into_slot` refuses it first (AGAST #4694).  A match is its first
+# `_literal_into_slot` refuses it first.  A match is its first
 # arm with a known type, as the emitter's rules said when they were set as it
-# emitted (result_ritz_type; #4068).  MethodCall followed (#4066), with the
+# emitted (result_ritz_type).  MethodCall followed, with the
 # typing pass typing a `sizeof` operand of one; an array literal is here too,
 # taken from the table where its old rule inferred the element type, though no
-# corpus input reaches that rule (#4066).  The kinds left (Ident, UnaryOp,
-# BinOp, Field, Index, Call) disagree, mostly in generic instances (#3554), or
+# corpus input reaches that rule.  The kinds left (Ident, UnaryOp,
+# BinOp, Field, Index, Call) disagree, mostly in generic instances, or
 # type `&x` as a reference where the emitter's rule built a pointer; they stay
-# the emitter's (#4066, #4067).  Call stayed because the emitter synthesises
+# the emitter's.  Call stayed because the emitter synthesises
 # calls as it lowers (operators, indexing, awaits) that the pass never types,
 # and the pass types an async fn's call `unknown` where the emitter's
 # post-transform definition answers its future struct.

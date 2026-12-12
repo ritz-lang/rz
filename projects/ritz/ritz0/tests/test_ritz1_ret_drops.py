@@ -43,8 +43,8 @@ pub fn main() -> i32
 
 # A `return` inside a statement whose temporary (`make(1)`) is still pending,
 # with the arm binding `t` declared after it: newest first, `t` then the
-# temporary (ORDER 21), as own_end_fn's reverse registration order dropped
-# them before #3508.  ritz0 drops the temporary first (12): AGAST #4304.
+# temporary (ORDER 21), as own_end_fn's reverse registration order drops
+# them.  ritz0 drops the temporary first (12).
 PENDING_TEMP = SLOT + """\
 fn pick(id: i32) -> Slot
     Slot.Full(make(id + 1))
@@ -105,8 +105,7 @@ def test_early_return_drops_only_whats_live(request, tmp_path, compiler):
     request.getfixturevalue("ritz1_bin")
     ll, rc = _build_run(compiler, tmp_path, EARLY)
     f = _fn_ir(ll, "f")
-    # The early `ret` drops nothing: `t` is not declared yet.  (Before #3508
-    # its block was `own.n0:`, after a load of t's flag and a drop of t.)
+    # The early `ret` drops nothing: `t` is not declared yet.
     rets = re.findall(r"(?m)^  ret i32 .*$", f)
     assert len(rets) == 2, f
     head = f.partition(rets[0])[0]

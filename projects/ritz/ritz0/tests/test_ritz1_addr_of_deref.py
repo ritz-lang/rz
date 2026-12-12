@@ -56,7 +56,7 @@ pub fn main() -> i32
 """
 
 # `@*h` for `h: *H` into a by-value `H` param isn't a read of h: the `@` goes
-# (§13.3, AGAST #2336). tempest called this way until then.
+# (§13.3). tempest called this way until then.
 PTR_TO_VALUE_PARAM = """\
 struct H
     i: i32
@@ -73,7 +73,7 @@ ORACLE = {
     "ptr_to_ptr_param": PTR_TO_PTR_PARAM,
 }
 
-# --- programs ritz0 gets wrong (#2045); the expected answer is the spec --------
+# --- programs ritz0 gets wrong; the expected answer is the spec --------
 
 # The ticket's repro, verbatim: a `:&` borrow re-borrowed as `@H`.
 REPRO = """\
@@ -170,7 +170,7 @@ pub fn main() -> i32
     return *q
 """
 
-# #2075: the rest of a pointer borrow reads as the pointer too: `p` is the
+# The rest of a pointer borrow reads as the pointer too: `p` is the
 # `*i32`, `*p` is the i32, and `p = q` re-points the caller's variable.
 BORROWED_PTR_READS = """\
 fn val(p:& *i32) -> *i32

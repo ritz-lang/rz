@@ -53,10 +53,10 @@ from test_table_rows import Row, Run
 
 COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
-# The three rules below are tables (AGAST #4418): each row used to launch its
-# own `build.py` package, paying a Python start and a cold build cache.  As
+# The three rules below are tables: a `build.py` package per row
+# would pay a Python start and a cold build cache.  As
 # rows of one table per rule, every ritzlib module a chunk imports is compiled
-# once per process per compiler (#3906); a failing row is compiled again alone
+# once per process per compiler; a failing row is compiled again alone
 # and named.  `xdist_group` keeps the three tables on one worker so they share
 # those objects.
 pytestmark = pytest.mark.xdist_group("heap_padded_size")
@@ -114,7 +114,7 @@ HEAPS = {
         "p.tag == 1 and p.v.b == 77 and p.v.c == 3",
         32,
     ),
-    # AGAST #3664: the generic literal directly under `heap`.  The
+    # The generic literal directly under `heap`.  The
     # monomorphizer's instantiation walk never entered `heap`, so `W<P>` was
     # never instantiated and the emitter raised "Unknown struct: W".
     "generic_lit": (
@@ -167,7 +167,7 @@ def _heap_program(name):
     )
 
 
-# x86-64 Linux, as clang writes it (test_byval_exact_size.py's oracle, #1744).
+# x86-64 Linux, as clang writes it (test_byval_exact_size.py's oracle).
 X86_64_DATA_LAYOUT = (
     "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 )
@@ -205,7 +205,7 @@ def test_ritz0_heap_mallocs_the_padded_size(tmp_path, name):
 
 
 # HEAPS rows ritz1 can't build yet, each with its ticket (none today: the
-# `array` row was AGAST #3986, test_ritz1_heap_array_lit.py).
+# `array` row was once a gap, test_ritz1_heap_array_lit.py).
 RITZ1_HEAP_GAPS: dict[str, int] = {}
 
 
@@ -334,7 +334,7 @@ def test_ritz0_bool_fill_memsets_its_length(tmp_path):
     assert counts == ["100", "100", "100", "100"]
 
 
-# AGAST #3655: the synthesized built-in generic struct fallback.
+# The synthesized built-in generic struct fallback.
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "body, expected",

@@ -71,16 +71,16 @@ def test_no_job_or_step_is_continue_on_error():
 
 
 #: Jobs that need no host clang/LLVM toolchain, so they skip the setup
-#: action entirely: builder.yml's builder job (AGAST #4824) builds inside
+#: action entirely: builder.yml's builder job builds inside
 #: Docker, whose image installs its own clang; main.yml's builder-packages
-#: (AGAST #4825) only reads rz.toml and known-failures/ with the Python the
-#: runner ships; main.yml's builder-image (AGAST #4847) is builder.yml's
-#: image build for the commit under test, and builder-matrix (AGAST #4825,
-#: #4826) builds and tests inside that image's container, never the host's
-#: compiler; builder-fleet (AGAST #4846) only asks huburght's Woodpecker over
-#: HTTP whether it can run the matrix instead, builder-watch (#4846) only
-#: asks it whether it started this commit, and gitea-push (#4846) only runs
-#: git push; release-seed (AGAST #5074) only uploads a published tarball.
+#: only reads rz.toml and known-failures/ with the Python the
+#: runner ships; main.yml's builder-image is builder.yml's
+#: image build for the commit under test, and builder-matrix
+#: builds and tests inside that image's container, never the host's
+#: compiler; builder-fleet only asks huburght's Woodpecker over
+#: HTTP whether it can run the matrix instead, builder-watch only
+#: asks it whether it started this commit, and gitea-push only runs
+#: git push; release-seed only uploads a published tarball.
 NO_SETUP_JOBS = {
     ("builder.yml", "builder"),
     ("main.yml", "gitea-push"),
@@ -158,17 +158,17 @@ def test_gate_coverage_is_documented_where_main_yml_points():
             if line.startswith("| `")}
     jobs = sorted(yaml.safe_load(main)["jobs"])
     assert sorted(rows) == jobs, sorted(rows)
-    # read-set-audit (AGAST #4315) is one job a merge does not wait on: ~15
+    # read-set-audit is one job a merge does not wait on: ~15
     # min under strace, and it audits the gate's skip rule, not a change.
-    # builder-packages / builder-image / builder-matrix (AGAST #4825, #4826,
-    # #4847) are the others: they build an image (apt and the network) and
+    # builder-packages / builder-image / builder-matrix
+    # are the others: they build an image (apt and the network) and
     # run Docker, which a room gate's sandbox does not give them (no
     # network, no systemd-run), the same reason builder.yml's own image
     # build is out of band and outside this table entirely.
-    # builder-fleet (AGAST #4846) only probes huburght's Woodpecker over the
-    # network for builder-matrix, builder-watch (#4846) polls it for this
-    # commit's pipeline, and gitea-push (#4846) pushes main to
-    # git.fucken.ninja, which only a push to main does. release-seed (#5074)
+    # builder-fleet only probes huburght's Woodpecker over the
+    # network for builder-matrix, builder-watch polls it for this
+    # commit's pipeline, and gitea-push pushes main to
+    # git.fucken.ninja, which only a push to main does. release-seed
     # uploads a release's tarball, which only a `ritz1-v*` tag does.
     not_gated = {"release-seed", "read-set-audit", "gitea-push", "builder-fleet", "builder-watch",
                  "builder-packages", "builder-image", "builder-matrix"}
@@ -179,8 +179,8 @@ def test_gate_coverage_is_documented_where_main_yml_points():
     cmd = next(line for line in gate.splitlines() if line.startswith("CMD="))
     assert "${TOOLCHAIN_JOBS}" in cmd, cmd
     # The default list (nothing published, so the bootstrap runs): every
-    # gated job.  AGAST #5072 lets a published toolchain skip the bootstrap;
-    # AGAST #5476 lets a userland-only diff skip it too, so the three jobs
+    # gated job.  A published toolchain lets the bootstrap be skipped;
+    # a userland-only diff skips it too, so the three jobs
     # that never need the rebuild live in COMPILER_JOBS.
     compiler_line = next(line for line in gate.splitlines()
                          if line.startswith("COMPILER_JOBS="))
@@ -190,8 +190,8 @@ def test_gate_coverage_is_documented_where_main_yml_points():
     assert named == set(jobs) - not_gated, (compiler_line, jobs_line)
 
 
-# Spawns shellcheck (AGAST #4264); the pinned one, which fails rather than
-# skips when it is missing (AGAST #4360).
+# Spawns shellcheck; the pinned one, which fails rather than
+# skips when it is missing.
 @pytest.mark.integration
 def test_regression_sh_is_shellcheck_clean():
     r = subprocess.run([shellcheck_tool.shellcheck(), "-x", "scripts/regression.sh"],
@@ -288,7 +288,7 @@ def test_the_bootstrap_chain_is_a_toolchain_job_and_jobs_that_need_it():
     names = [s.get("name") for s in toolchain["steps"]]
     assert names.index("Build ritz1_bootstrap + ritz1") < next(
         i for i, r in enumerate(runs) if "toolchain-handoff.sh pack" in r)
-    # AGAST #5902: the build is checked for its fixed point before it is
+    # the build is checked for its fixed point before it is
     # handed on, and the checker's self-test runs first.
     fixed = names.index("Fixed point (ritz1 rebuilds itself byte for byte)")
     assert names.index("Build ritz1_bootstrap + ritz1") < fixed < next(

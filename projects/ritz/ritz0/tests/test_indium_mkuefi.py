@@ -133,7 +133,7 @@ def test_indium_disks_carry_the_initramfs_on_the_esp():
     assert "'$(CMDLINE_$(MODE))' > $@/harland/cmdline" in volume
     assert "$(SHELL_BOOT): MODE = shell" in text and "$(PRISM_BOOT): MODE = prism" in text
     ec2 = _recipe(text, "$(EC2_DISK)")
-    # AGAST #1849: the EC2 disk is built by tools/mkec2disk.py, which writes
+    # The EC2 disk is built by tools/mkec2disk.py, which writes
     # harland/initramfs.tar into the ESP itself (pinned byte-for-byte by
     # test_indium_ec2_run.py::test_built_disk_holds_the_initramfs). The
     # recipe's job is to hand it the initramfs target and stay rootless.

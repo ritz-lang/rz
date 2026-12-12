@@ -263,7 +263,7 @@ def test_missing_checkout_workspace_is_refused(tmp_path: Path,
         gate.plan_build_os(root, empty)
 
 
-# --- the gate plan: a published key means no bootstrap (AGAST #5072) ------
+# --- the gate plan: a published key means no bootstrap ------
 #
 # The room gate asks the plan before it starts: a toolchain artifact already
 # published for the commit's toolchain key means the compiler build is
@@ -330,7 +330,7 @@ def test_plan_cli_says_bootstrap_when_unpublished(tmp_path: Path,
     assert "bootstrap=1" in capsys.readouterr().out
 
 
-# --- seeding the compiler build tree, not just the binary (AGAST #5072) ----
+# --- seeding the compiler build tree, not just the binary ----
 #
 # A downstream `make ritz1-bootstrap` (a prerequisite of ritzlib-tests-ritz1
 # and build-all-ritz1) rebuilds the stage-1 compiler and every intermediate
@@ -353,7 +353,7 @@ def _build_tree_artifact(tmp_path: Path) -> Path:
     (build / "main.ll").write_text("; ir\n")
     (build / "main_sh.o").write_bytes(b"SH")
     (build / "main.d").write_text("build/main.ll: src/main.ritz\n")
-    # Stamps every .ll depends on, which sort after it (AGAST #5901).
+    # Stamps every .ll depends on, which sort after it.
     (build / "ritz0.hash").write_text("h\n")
     (build / "seed.stamp").write_text("ritz0 auto\n")
     bindir = toolchain / "usr" / "bin"
@@ -387,7 +387,7 @@ def test_seed_installs_the_whole_build_tree(tmp_path: Path, monkeypatch) -> None
     # Newer than the checkout's sources, or make would rebuild the same bytes.
     assert (build / "main.o").stat().st_mtime >= \
         (checkout / "projects").stat().st_mtime
-    # And no seeded file newer than another (AGAST #5901): every .ll depends
+    # And no seeded file newer than another: every .ll depends
     # on ritz0.hash and seed.stamp, which sort after it; stamped one by one
     # as copied, they came out newer and make rebuilt all 330 modules.
     stamps = {f.stat().st_mtime_ns for f in build.iterdir() if f.is_file()}

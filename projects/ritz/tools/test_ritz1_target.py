@@ -54,7 +54,7 @@ def test_build_py_has_no_ritz1_tests_command():
 @pytest.mark.unit
 def test_build_py_has_no_stale_ritz1_test_list():
     """No hardcoded list of ritz1 test files that can silently go missing."""
-    # build.py and the modules it was split into (AGAST #3632).
+    # build.py and the modules it was split into.
     source = "".join(p.read_text() for p in sorted(RITZ_ROOT.glob("build*.py")))
     assert "RITZ1_TESTS" not in source
     assert "not found, skipping" not in source
@@ -72,7 +72,7 @@ def test_make_ritz1_bootstrap_builds_the_compiler():
     # gate, since earlier steps build it.
     assert not re.search(r"^make: Nothing to be done", out, re.MULTILINE), out
     assert "ritz1-tests" not in out
-    # `-jN` (AGAST #1802) may sit between make and -C.
+    # `-jN` may sit between make and -C.
     assert re.search(r"make\S*\s+(?:-j\d+\s+)?-C\s+ritz1\s+ritz1_bootstrap\b", out), out
 
 

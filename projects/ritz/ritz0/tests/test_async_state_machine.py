@@ -41,7 +41,7 @@ def _go(sig: str, body: str, call: str) -> str:
 _LATER = ("var TICKS: i32 = 0\nvar CALLS: i32 = 0\n\n"
           "fn later() -> Option<i32>\n    TICKS += 1\n    if TICKS <= 2\n        return None\n    Some(5)\n\n")
 # main polls go by hand, counting Pending answers into the exit code.  A poll
-# is false while Pending, and true with the value in `__result` (R78, #3728).
+# is false while Pending, and true with the value in `__result` (R78).
 _POLL_GO = ("pub fn main() -> i32\n    var f = go()\n    var pends: i32 = 0\n"
             "    while !future_poll(@&f)\n        pends += 1\n    f.__result + pends * 100\n")
 
@@ -71,7 +71,7 @@ RUNS = {
                                "    A * 10 + B\n", "(true)"), 10),
     "if_arms_else": (_AB + _go("(c: bool) -> i32", "    if c\n        await a()\n    else\n        await b()\n"
                                "    A * 10 + B\n", "(false)"), 1),
-    # AGAST #3023: a let ahead of the first await runs.
+    # A let ahead of the first await runs.
     "let_before_await": ("async fn fetch(x: i32) -> i32\n    x\n\n" + _go(
         "(x: i32) -> i32", "    let y: i32 = x * 2\n    let v: i32 = await fetch(y)\n    v\n", "(7)"), 14),
     # 54_async_fs's shape: an early return between two awaits.
@@ -108,7 +108,7 @@ RUNS = {
                      "        *p = *p + await dbl(i)\n        i += 1\n\n"
                      "pub fn main() -> i32\n    var x: i32 = 1\n    await fill(@x, 4)\n    x\n", 13),
     # A loop body's local used after the await is live across a state
-    # boundary: it stays a future field (AGAST #4527's crossing half).
+    # boundary: it stays a future field (the crossing half).
     "loop_body_local_used_after_await": (_DBL + _go(
         "(n: i32) -> i32", "    var i: i32 = 0\n    var s: i32 = 0\n    while i < n\n"
         "        i += 1\n        let v: i32 = i * 10\n        await dbl(i)\n        s += v\n    s\n", "(3)"), 60),
@@ -118,7 +118,7 @@ RUNS = {
                                  "    v + CALLS * 10\n\n" + _POLL_GO, 215),
     # The inner future is kept in go's: mid's statement ahead of its own
     # pending await runs once, not on every poll of go.
-    # AGAST #4013: the right of `&&` / `||` awaits only when it is evaluated,
+    # The right of `&&` / `||` awaits only when it is evaluated,
     # through a bool field: A counts a()'s runs, B b()'s.
     # bump counts into B: the right operand runs once, not again where the
     # condition reads its value.
@@ -129,7 +129,7 @@ RUNS = {
     # A `while` condition's right operand is awaited again on every pass.
     "and_rhs_in_while_cond": (_DBL + _go("(n: i32) -> i32", "    var i: i32 = 0\n"
                                          "    while i < 5 && (await dbl(i)) < n\n        i += 1\n    i\n", "(6)"), 3),
-    # A range `for` (AGAST #4188): the loop var and the end are future
+    # A range `for`: the loop var and the end are future
     # fields, the end evaluated once; `continue` increments.
     "for_body": (_DBL + _go("(n: i32) -> i32", "    var s: i32 = 0\n    for i in 0..n\n"
                             "        s += await dbl(i)\n    s\n", "(3)"), 6),
@@ -149,10 +149,10 @@ RUNS = {
     "for_pending_resumes": (_LATER + "async fn go() -> i32\n    CALLS += 1\n    var s: i32 = 0\n"
                             "    for i in 0..(2 as i32)\n        s += i + await later()\n    s + CALLS * 10\n\n"
                             + _POLL_GO, 221),
-    # #4013's `__short_K` and #4188's `__for_K` fields in one future.
+    # `__short_K` and `__for_K` fields in one future.
     "for_and_rhs": (_DBL + _go("(n: i32) -> i32", "    var s: i32 = 0\n    for i in 0..n\n"
                                "        if i > 1 && (await dbl(i)) > 4\n            s += i\n    s\n", "(5)"), 7),
-    # A `match` whose arms await (AGAST #4189): only the taken arm's do.
+    # A `match` whose arms await: only the taken arm's do.
     "match_arm_taken": (_AB + _go("(x: i32) -> i32", "    let v: i32 = match x\n        0 => await a()\n"
                                   "        _ => await b()\n    v * 100 + A * 10 + B\n", "(0)"), 110),
     "match_arm_other": (_AB + _go("(x: i32) -> i32", "    match x\n        0 => await a()\n        _ => 2\n",
@@ -179,7 +179,7 @@ RUNS = {
                                         "            5 => break\n            _ => pass\n"
                                         "        s += await dbl(i)\n    s * 10 + i\n", "()"), 165),
     # A nested binding match, in a range `for` beside a short-circuit:
-    # #4013's `__short_K`, #4188's `__for_K` and `__match_K` in one future.
+    # `__short_K`, `__for_K` and `__match_K` in one future.
     "match_nested_in_for": (_DBL + "enum E\n    A(i32)\n    B\n\n"
                             + _go("(e: E) -> i32", "    var s: i32 = 0\n    for i in 0..(3 as i32)\n"
                                   "        if i > 0 && (await dbl(i)) > 2\n            s += 100\n"
@@ -187,7 +187,7 @@ RUNS = {
                                   "                    5 =>\n                        s += await dbl(v)\n"
                                   "                    w =>\n                        s += w * 10 + await dbl(i)\n"
                                   "            B =>\n                s += 1\n    s\n", "(E.A(4))"), 212),
-    # A value `if` that is an operand, and awaits (AGAST #4190): its value is
+    # A value `if` that is an operand, and awaits: its value is
     # an `__if_K` field the taken arm's states write, which the expression
     # reads.  Only the taken arm awaits; A counts a()'s runs, B b()'s.
     "if_operand_then": (_AB + _go("(c: bool) -> i32", "    let v: i32 = 1 + if c then await a() else await b()\n"
@@ -213,7 +213,7 @@ RUNS = {
     "pending_inner_future_kept": (_LATER + "async fn mid() -> i32\n    CALLS += 1\n    let v: i32 = await later()\n"
                                   "    v\n\nasync fn go() -> i32\n    let v: i32 = await mid()\n"
                                   "    v + CALLS * 10\n\n" + _POLL_GO, 215),
-    # AGAST #4191: a `defer` in a block the machine splits runs at every exit
+    # A `defer` in a block the machine splits runs at every exit
     # edge of that block, not at the end of a state.  G counts its runs, so a
     # row that doesn't run it (or runs it twice) exits differently.
     # Falling off the end: the tail value is evaluated first (G is 0 there),
@@ -261,7 +261,7 @@ RUNS = {
                                         "        x = v\n    else\n        x = 1\n    x * 10 + G\n\n"
                                         "pub fn main() -> i32\n    await go(false, 3)\n", 10),
     # A no-await arm of an awaiting `if` holding a defer: ritz0 keeps the arm
-    # whole, so ritz1 must lower the same defer (AGAST #4191, al_lower_arm).
+    # whole, so ritz1 must lower the same defer (al_lower_arm).
     "defer_in_no_await_arm": ("var G: i32 = 0\n\n" + _DBL +
                               "async fn go(c: bool, n: i32) -> i32\n    var x: i32 = 0\n"
                               "    if c\n        x = await dbl(n)\n"
@@ -298,8 +298,8 @@ RUNS = {
 }
 
 
-# AGAST #4527: an owned local declared in a block the machine re-enters (a
-# loop body, or a `defer` body, which #4191 runs on every exit edge) must not
+# An owned local declared in a block the machine re-enters (a
+# loop body, or a `defer` body, which runs on every exit edge) must not
 # become one future field, or each pass stores over the last and nothing drops
 # the old one.  It stays a poll local and the emitter's block-end drop frees it
 # once per run.  `DROPS` counts the frees, and the future is polled to
@@ -334,7 +334,7 @@ pub fn main() -> i32
     return out * 10 + {tail}
 """
 
-# Rows for AGAST #4527: a local in a re-entered block drops once per run.
+# Rows: a local in a re-entered block drops once per run.
 _OWNED_LOCAL_ROWS = {
     # A plain owned local in an awaiting loop body: three passes make three
     # values, each must drop once.
@@ -342,7 +342,7 @@ _OWNED_LOCAL_ROWS = {
         "async fn go(n: i32) -> i32\n    var i: i32 = 0\n    while i < n\n"
         "        i += 1\n        let inner: Tracked = tracked(i)\n        await dbl(i)\n"
         + _POLL_IN_BLOCK.format(tail="DROPS"), 3),
-    # ...and the same in a `defer` body, which runs once per pass (#4191):
+    # ...and the same in a `defer` body, which runs once per pass:
     # MARKS counts its runs (3), DROPS its owned locals' frees (3).
     "defer_body_owned_local_drops_per_run": (_TRACKED + _DBL +
         "async fn go(n: i32) -> i32\n    var i: i32 = 0\n    while i < n\n"
@@ -356,7 +356,7 @@ OWNED_LOCAL_GAPS = {}
 
 # An awaiting `if` operand in the block form, whose arms hold statements:
 # ritz1's grammar takes only the inline `if c then a else b` as an operand,
-# so these rows are ritz0's (AGAST #4190).
+# so these rows are ritz0's.
 RITZ0_RUNS = {
     "if_operand_block_arms": (_DBL + _go("(c: bool) -> i32", "    var s: i32 = 0\n    while s < 30\n"
                                          "        s = s + 2 * if c\n            7\n        else\n"
@@ -387,14 +387,14 @@ def test_owned_local_in_reentered_block_drops(tmp_path, compiler):
     assert_runs(compiler, tmp_path, _OWNED_LOCAL_ROWS, OWNED_LOCAL_GAPS)
 
 
-# Forms whose awaits the state machine doesn't place yet (AGAST #4013): each
+# Forms whose awaits the state machine doesn't place yet: each
 # is refused where it is, not silently run in the wrong order.
 _UNPLACED = "`await` inside {what} in an async fn is not supported yet (AGAST #4013)"
 
 # name -> (program with `^` at the diagnostic, message)
 REFUSALS = {
     # An arm that binds a name re-matches the scrutinee from a future field,
-    # which needs a type (#4189).
+    # which needs a type.
     "match_untyped_scrutinee": (_DBL + "struct P\n    n: i32\n\nasync fn go(p: *P) -> i32\n    match ^p.n\n"
                                 "        0 => 1\n        k => k + await dbl(k)\n\n"
                                 "pub fn main() -> i32\n    var p: P = P { n: 3 }\n    await go(@p)\n",
@@ -403,21 +403,21 @@ REFUSALS = {
     "for_iterable": (_DBL + "async fn go(q: i32) -> i32\n    var s: i32 = 0\n    for x in q\n"
                      "        s += ^await dbl(x)\n    s\n\npub fn main() -> i32\n    await go(3)\n",
                      _UNPLACED.format(what="a `for` over an iterable")),
-    # An awaiting `for`'s var is a future field, which needs a type (#4188).
+    # An awaiting `for`'s var is a future field, which needs a type.
     "for_untyped_bound": (_DBL + "struct P\n    n: i32\n\nasync fn go(p: *P) -> i32\n    var s: i32 = 0\n"
                           "    ^for i in 0..p.n\n        s += await dbl(1)\n    s\n\n"
                           "pub fn main() -> i32\n    var p: P = P { n: 3 }\n    await go(@p)\n",
                           "cannot infer the type of `i`, which `go`'s future holds across an `await`: "
                           "cast a bound of its range (`0..(n as i64)`)"),
     # An awaiting `if` operand's value is a future field, which needs a type
-    # (#4190): neither arm's tells it.
+    # -- neither arm's tells it.
     "if_operand_untyped": (_DBL + "struct P\n    n: i32\n\nasync fn go(p: *P, c: bool) -> i32\n"
                            "    let v: i32 = 1 + ^if c then p.n else p.n + await dbl(1)\n    v\n\n"
                            "pub fn main() -> i32\n    var p: P = P { n: 3 }\n    await go(@p, true)\n",
                            "cannot infer the type of the `if`'s value, which `go`'s future holds across "
                            "an `await`: cast an arm (`x as i32`)"),
     # A deferred statement that itself awaits would need its own states on
-    # every exit edge: refused at the `await` (AGAST #4191).
+    # every exit edge: refused at the `await`.
     "defer_body_awaits": (_DBL + "async fn go(n: i32) -> i32\n    defer ^await dbl(n)\n    n\n\n"
                           "pub fn main() -> i32\n    await go(3)\n",
                           "`await` inside a `defer` in an async fn is not supported yet (AGAST #4013)"),
@@ -425,7 +425,7 @@ REFUSALS = {
 
 # An awaiting `match` that is an operand is refused, as is a jump out of the
 # loop from an operand's arm: only a value `match` (a let's, an assignment's,
-# a return's) and an awaiting `if` operand (#4190) are lowered.  ritz1's
+# a return's) and an awaiting `if` operand are lowered.  ritz1's
 # grammar takes no such operand (`1 + match x` is its parse error, and an
 # inline `if`'s arms hold no `break`), so these rows are ritz0's.
 RITZ0_REFUSALS = {
@@ -437,7 +437,7 @@ RITZ0_REFUSALS = {
                         "        else\n            2\n        s += v\n    s\n\npub fn main() -> i32\n    await go(true)\n",
                         "`break` / `continue` inside an expression of an async fn's loop that awaits "
                         "is not supported yet (AGAST #4013)"),
-    # An awaiting `if` operand is lowered (#4190), but not an arm's jump out
+    # An awaiting `if` operand is lowered, but not an arm's jump out
     # of the loop: it would leave the poll's dispatch loop.
     "jump_in_awaiting_operand": (_DBL + "async fn go(c: bool) -> i32\n    var s: i32 = 0\n    while s < 10\n"
                                  "        let v: i32 = 1 + if c\n            ^break\n"

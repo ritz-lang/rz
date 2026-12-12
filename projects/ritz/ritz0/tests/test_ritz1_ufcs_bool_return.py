@@ -69,11 +69,11 @@ fn main() -> i32
 """
 
 # family -> (program, the bool impl method main calls: each was a UFCS free
-# fn, `span_*$T` / `strview_*` / `string_*`, until LARB R66, #3497)
+# fn, `span_*$T` / `strview_*` / `string_*`, deleted by LARB R66)
 IR_CASES = {
     "span": (REPRO, "Span$u8_is_empty"),
     "strview": (STRVIEW, "StrView_is_empty"),
-    # `impl String`'s wrapper of string_is_empty (LARB R66, AGAST #3495).
+    # `impl String`'s wrapper of string_is_empty (LARB R66).
     "string": (STRING, "String_is_empty"),
 }
 

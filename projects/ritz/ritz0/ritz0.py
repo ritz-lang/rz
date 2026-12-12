@@ -101,19 +101,19 @@ def _compile_mode(no_runtime, check_names, check_ownership,
         'no_runtime': bool(no_runtime),
         'test_mode': bool(test_mode),
         'fuzz_mode': bool(fuzz_mode),
-        # Only when set: every existing mode key stays valid (AGAST #5249,
+        # Only when set: every existing mode key stays valid (
         # as for no_red_zone below).
         **({'bench_mode': True} if bench_mode else {}),
         'edge_counters': bool(edge_counters),
         'target': target,
         'target_os': target_os,
         # The arch the triple names is already implied by `target`; record a
-        # differing override only, so existing mode keys stay valid (AGAST
-        # #4117, as for no_red_zone below).
+        # differing override only, so existing mode keys stay valid,
+        # as for no_red_zone below).
         **({'target_arch': target_arch}
            if target_arch != _arch_from_triple(target) else {}),
         'stack_protector': bool(stack_protector),
-        # Only when set: every existing mode key stays valid (AGAST #4308).
+        # Only when set: every existing mode key stays valid.
         **({'no_red_zone': True} if no_red_zone else {}),
         'check_names': bool(check_names),
         'check_ownership': bool(check_ownership),
@@ -254,8 +254,7 @@ def _parse(ctx: _Compile) -> bool:
     """Lex and parse (counted: RITZ0_PARSE_LOG, module_interface.PARSED)."""
     tokens, module = module_interface.parse_source_tokens(ctx.source, ctx.source_path)
 
-    # The fn cache's token hashes, from this one lex and parse (AGAST
-    # #2807: it used to lex the source four more times). Now, while
+    # The fn cache's token hashes, from this one lex and parse, so the source is lexed once. They are taken while
     # `module.items` are still this file's: _resolve replaces them.
     try:
         ctx.source_hashes = hash_maps(tokens, module.items)
@@ -303,12 +302,12 @@ def _resolve(ctx: _Compile) -> bool:
         source_roots=ctx.source_roots, use_interfaces=module_interface.enabled())
     imports = [item for item in ctx.module.items if isinstance(item, rast.Import)]
     module = resolver.resolve(ctx.module, ctx.source_path)
-    # R54: each name in `import m { … }` is one m defines (AGAST #3466).
+    # R54: each name in `import m { … }` is one m defines.
     if not _report(check_selective_imports(
             imports, resolver, ctx.source_abs_path), "Error: "):
         return False
     # A plain `import` is private: what reaches this file only through
-    # another module's plain import is undefined here (AGAST #3891).
+    # another module's plain import is undefined here.
     if not _report(check_import_visibility(
             ctx.module.items, resolver, ctx.source_abs_path, module),
             "Error: "):
@@ -320,19 +319,19 @@ def _resolve(ctx: _Compile) -> bool:
         ctx.module_names.update(aliases)
 
     # Hash every transitive import now, before emission, so the sig vouches
-    # for the sources this .ll was actually built from (AGAST #1674).
+    # for the sources this .ll was actually built from.
     # The ritz.toml files that registered an imported namespace count too:
-    # their `sources` decide what `<name>.*` resolves to (AGAST #2087).
+    # their `sources` decide what `<name>.*` resolves to.
     ctx.import_hashes = build_import_hashes(
         [f for f in resolver.processed_files if f != ctx.source_abs_path]
         + sorted(resolver.config_files))
-    # ...and the candidates it probed and missed on the way (AGAST #2030).
+    # ...and the candidates it probed and missed on the way.
     ctx.import_misses = sorted(resolver.missed_candidates)
 
     # Filter out items that don't match target_os and target_arch.
     # This must happen after import resolution but before name resolution
     # so that name resolution doesn't see excluded items.  Then at most one
-    # definition of each struct and fn name may survive (AGAST #4054, #4270).
+    # definition of each struct and fn name may survive.
     ctx.module = resolver.resolve_fn_variants(
         resolver.resolve_struct_variants(
             _filter_by_target_os(module, ctx.target_os, ctx.target_arch)))
@@ -453,7 +452,7 @@ def _check_ownership(ctx: _Compile) -> bool:
     if not _report(explains, "Type error: "):
         return False
     _report(ownership_errors, "Ownership error: ")
-    # The rest after it, as ritz1 prints them (#3189).
+    # The rest after it, as ritz1 prints them.
     _report(slot_errors, "Type error: ")
     return False
 
@@ -485,7 +484,7 @@ def _fn_cache(ctx: _Compile) -> tuple:
         if ctx.source_hashes is None:
             raise ValueError("fn hashes unavailable")
         fn_hashes, sig_hashes = ctx.source_hashes
-        # Another ritz0's sig carries no outputs or fn IR forward (#3086).
+        # Another ritz0's sig carries no outputs or fn IR forward.
         old_sig_data = read_current_sig(ctx.source_abs_path)
 
         # Detect signature changes and invalidate dependent modules
@@ -493,7 +492,7 @@ def _fn_cache(ctx: _Compile) -> tuple:
         if changed_sigs:
             _invalidate_dependents(ctx, changed_sigs)
 
-        # Per-fn IR reuse is OFF: every fn is emitted fresh (AGAST #2019).
+        # Per-fn IR reuse is OFF: every fn is emitted fresh.
         #
         # The only "hits" the emitter ever honoured were fns the async
         # transform synthesizes: an `async fn f` yields a constructor
@@ -589,8 +588,8 @@ def _write(ctx: _Compile) -> bool:
 
     # --- Write .ritz.sig cache with emitted function IR ---
     try:
-        # The import paths _parse captured: the resolved module no longer
-        # contains Import nodes (they're replaced by the merged imported items).
+        # The import paths _parse captured: the resolved module does not
+        # contain Import nodes (they're replaced by the merged imported items).
         sig_data = build_sig_data(
             source=ctx.source,
             fn_hashes=fn_hashes,
@@ -612,13 +611,13 @@ def _write(ctx: _Compile) -> bool:
 
 
 # The compile, in order: parse -> resolve -> check[] -> monomorph -> emit
-# (LARB review/5 N2, AGAST #3449).  The order is load-bearing: the lowering
+# (LARB review/5 N2).  The order is load-bearing: the lowering
 # passes (_rewrite_enum_from, _rewrite_named_variants, _rewrite_variant_fns,
 # _eval_array_sizes) run between the first checks, and _infer_struct_lit_args, monomorph's first
 # step, runs before the typing pass (_type) the type and ownership checks
 # read.  The rest of monomorphisation (_monomorph) and the checks that judge
 # each generic instance (_check_instances) run after the source-level checks,
-# so emit() takes a monomorphised module (AGAST #3523).
+# so emit() takes a monomorphised module.
 PASSES = (
     _parse,
     _lower_main,
@@ -767,7 +766,7 @@ def main():
                         help='Count each basic-block edge into the table the fuzz driver '
                              'maps shared. --fuzz-table implies it; a fuzz binary compiles '
                              'its dependencies with it alone')
-    # On by default (AGAST #1823). The escape is for bisecting a checker bug
+    # On by default. The escape is for bisecting a checker bug
     # only: build.py, the test runner, tools and gates never pass it (a test
     # greps for it).
     parser.add_argument('--no-check-names', action='store_true',
@@ -807,7 +806,7 @@ def main():
     if args.test or args.test_all:
         from test_runner import run_files, install_signal_handlers
 
-        # AGAST #1392: this is the entry point build.py drives, and the one
+        # this is the entry point build.py drives, and the one
         # that was being killed by an outer `timeout`. Without a handler the
         # scratch-dir `finally` never ran and the leaked `ritzlib` symlink
         # formed a collection-wedging cycle.
@@ -825,7 +824,7 @@ def main():
             print("Error: --test requires a source file, or use --test-all", file=sys.stderr)
             sys.exit(1)
 
-        # Shared with build.py's in-process test unit (AGAST #1915).
+        # Shared with build.py's in-process test unit.
         sys.exit(run_files(test_files, args.verbose, args.compiler,
                            update_snapshots=args.update_snapshots))
 

@@ -64,7 +64,7 @@ pub fn main() -> i32
 | Module | Import | Description |
 |--------|--------|-------------|
 | `arena.ritz` | `ritzlib.arena` | typed slab of values addressed by generational handles |
-| `argspec.ritz` | `ritzlib.argspec` | Command-line parsing, the idiomatic way (AGAST #1448) |
+| `argspec.ritz` | `ritzlib.argspec` | Command-line parsing, the idiomatic way |
 | `ascii.ritz` | `ritzlib.ascii` | ASCII byte classification, case mapping and digit values |
 | `async/blocking_fs.ritz` | `ritzlib.async.blocking_fs` | File calls with an `async fn` signature |
 | `async/runtime.ritz` | `ritzlib.async.runtime` | Drive one future on one io_uring |
@@ -87,7 +87,7 @@ pub fn main() -> i32
 | `crc32.ritz` | `ritzlib.crc32` | CRC-32 (IEEE 802.3) and CRC-32C (Castagnoli), slice by 8 |
 | `crc32_tables.ritz` | `ritzlib.crc32_tables` | generated slice-by-8 tables for CRC-32 and CRC-32C. |
 | `cstr.ritz` | `ritzlib.cstr` | C interop only; StrView/String everywhere else |
-| `ct.ritz` | `ritzlib.ct` | Constant-time comparison (AGAST #1863) |
+| `ct.ritz` | `ritzlib.ct` | Constant-time comparison |
 | `datetime.ritz` | `ritzlib.datetime` | civil time: UTC calendar, RFC 3339, HTTP and git date text |
 | `deque.ritz` | `ritzlib.deque` | Growable ring buffer with O(1) push and pop at both ends |
 | `diff.ritz` | `ritzlib.diff` | line diff: edit scripts (Myers, patience) and unified output |
@@ -95,7 +95,7 @@ pub fn main() -> i32
 | `drop.ritz` | `ritzlib.drop` | Drop trait for automatic cleanup |
 | `elf.ritz` | `ritzlib.elf` | ELF Binary Format Parser |
 | `endian.ritz` | `ritzlib.endian` | big- and little-endian integers in a byte span |
-| `errno.ritz` | `ritzlib.errno` | `Errno`, a typed kernel error code (AGAST #4248) |
+| `errno.ritz` | `ritzlib.errno` | `Errno`, a typed kernel error code |
 | `fd.ritz` | `ritzlib.fd` | Fd, an owned file descriptor with Result methods; pipe() |
 | `file_mapping.ritz` | `ritzlib.file_mapping` | mmap_read and mmap_shared: a file's bytes mapped |
 | `float.ritz` | `ritzlib.float` | f64 to and from decimal text, exactly |
@@ -133,7 +133,7 @@ pub fn main() -> i32
 | `job.ritz` | `ritzlib.job` | jobs: nested groups of processes (Harland) |
 | `json.ritz` | `ritzlib.json` | JSON parser and writer: json_parse(StrView) -> Result<Json, JsonError> |
 | `keyflags.ritz` | `ritzlib.keyflags` | The kitty keyboard protocol's flags and key transitions |
-| `ls.ritz` | `ritzlib.ls` | a POSIX-style `ls`: listing and formatting (AGAST #5093) |
+| `ls.ritz` | `ritzlib.ls` | a POSIX-style `ls`: listing and formatting |
 | `mapping.ritz` | `ritzlib.mapping` | mmap_anon, mmap_anon_shared and munmap: anonymous mappings |
 | `math/bits.ritz` | `ritzlib.math.bits` | IEEE-754 float bit primitives and 2^n scaling |
 | `math/exp.ritz` | `ritzlib.math.exp` | exponential and logarithm family for f64 |
@@ -154,9 +154,9 @@ pub fn main() -> i32
 | `os/env.ritz` | `ritzlib.os.env` | Environment variable access (Ritz-native) |
 | `os/pid.ritz` | `ritzlib.os.pid` | this process's id, on Linux and Harland |
 | `os/power.ritz` | `ritzlib.os.power` | restart the machine (Harland) |
-| `os/user.ritz` | `ritzlib.os.user` | who this process runs as (AGAST #4959) |
+| `os/user.ritz` | `ritzlib.os.user` | who this process runs as |
 | `pager.ritz` | `ritzlib.pager` | Send stdout through a pager program (Linux) |
-| `path.ritz` | `ritzlib.path` | lexical path resolution (AGAST #4776) |
+| `path.ritz` | `ritzlib.path` | lexical path resolution |
 | `path_norm.ritz` | `ritzlib.path_norm` | lexical path normalisation into a caller's buffer |
 | `pcm.ritz` | `ritzlib.pcm` | PCM playback on the HD Audio output, as a Result |
 | `process.ritz` | `ritzlib.process` | Process spawning and I/O |

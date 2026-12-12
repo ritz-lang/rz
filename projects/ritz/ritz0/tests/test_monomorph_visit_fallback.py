@@ -120,9 +120,9 @@ fn main() -> i32
 }
 
 
-# One table per compiler (AGAST #4418): each case used to launch its own
-# `build.py` package.  The nine cases share HEAD's imports, so as rows they
-# pay one ritzlib compile per process per compiler (#3906).
+# One table per compiler: a `build.py` package per case
+# would be slow.  The nine cases share HEAD's imports, so as rows they
+# pay one ritzlib compile per process per compiler.
 RUNS = [Row(f"generic_instance_under_unlisted_kind_is_instantiated[{name}]",
             table_rows.ALL, Run(HEAD + CASES[name], 42)) for name in sorted(CASES)]
 

@@ -250,7 +250,7 @@ pub fn main() -> i32
 """
 )
 
-# #175's shapes.
+# The shapes.
 ADDR_OF = (
     STRUCT_P
     + """\

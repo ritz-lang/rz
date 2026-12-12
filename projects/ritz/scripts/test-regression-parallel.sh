@@ -1,10 +1,9 @@
 #!/bin/bash
-# Self-test for regression.sh's parallel stages and Stage 1 baseline cache —
-# AGAST #1806.
+# Self-test for regression.sh's parallel stages and Stage 1 baseline cache.
 #
-# regression.sh used to build and run 88 examples one at a time, three times
+# regression.sh does not build and run 88 examples one at a time, three times
 # over, through one shared sandbox directory and one server port.  Stages 1, 3
-# and 4 now run each example in a bounded pool (REGRESSION_JOBS), each with its
+# and 4 run each example in a bounded pool (REGRESSION_JOBS), each with its
 # own sandbox and, for the server examples, its own port.  Stage 1's ritz0
 # observations are cached, keyed on everything they depend on.  And the
 # examples that never exit get a short budget and an explicit verdict instead
@@ -99,8 +98,8 @@ check() {
         TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
 }
-# A wall-clock bound: skipped under ritz0_scope.py --trace (RITZ_TRACED=1,
-# AGAST #4315), where strace -f stretches every fork and exec; the trace
+# A wall-clock bound: skipped under ritz0_scope.py --trace (RITZ_TRACED=1),
+# where strace -f stretches every fork and exec; the trace
 # audits what the step reads, and an untraced gate run still checks these.
 check_timing() {
     if [[ "${RITZ_TRACED:-}" == 1 ]]; then

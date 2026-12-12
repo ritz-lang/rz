@@ -68,7 +68,7 @@ def test_var_with_plain_enum_annotation(tmp_path):
     )
 
 
-# AGAST #1964: the `let` path ignored its annotation entirely, so a variant
+# The `let` path ignored its annotation entirely, so a variant
 # constructor took whichever specialization registered last. With both
 # Option<f32> and Option<f64> in the module, `let o: Option<f64> = Some(2.5)`
 # was built as Option$f32 and the `match` died storing it into an

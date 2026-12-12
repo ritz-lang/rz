@@ -169,7 +169,7 @@ fn main() -> i32
 """
 
 PROGRAMS = {
-    # Void arms: ritz1 emitted `phi i64` over the undefined %.0 until #1654.
+    # Void arms: ritz1 must not emit `phi i64` over the undefined %.0.
     "repro": REPRO,
     "mixed_arms": MIXED_ARMS,
     "let_last_arm": LET_LAST_ARM,

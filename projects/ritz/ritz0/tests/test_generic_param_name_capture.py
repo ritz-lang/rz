@@ -37,16 +37,16 @@ impl Drop for T
         self.id = 0
 """
 
-# A tuple literal is untyped to inference (#3064), so it has no type for `t`
+# A tuple literal is untyped to inference, so it has no type for `t`
 # and the call is the can't-infer error: the struct `T` doesn't bind the
 # parameter `T`.  (This used a generic struct's args-less literal, which is
-# refused itself since #3311.)
+# is refused itself.)
 UNINFERRED = ("fn take<T>(p: @T) -> T\n    *p\n" + STRUCT_T
               + "pub fn main() -> i32\n    let t = (1, 2)\n"
                 "    let u = take(@t)\n    0\n")
 
 # The ticket's program in one module.  `let t = T {...}` is a `T`-the-struct,
-# as `let t: T` is (#3064), so the call binds the parameter to it.
+# as `let t: T` is, so the call binds the parameter to it.
 TICKET = ("fn take<T>(p: @T) -> T\n    *p\n" + STRUCT_T
           + "pub fn main() -> i32\n    let t = T { id: 1 }\n"
             "    let u: T = take(@t)\n    0\n")

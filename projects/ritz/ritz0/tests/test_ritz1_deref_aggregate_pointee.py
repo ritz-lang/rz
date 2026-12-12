@@ -141,7 +141,7 @@ def test_deref_reads_the_aggregate_pointee(run_with, compiler, name):
 
 
 # Arms pointing at different struct types name none; the deref must reach
-# #1505's located error rather than emit `load i64` into a %D slot.
+# The located error rather than emit `load i64` into a %D slot.
 MIXED_IF = PRELUDE_D + """\
 struct F
     a: i64

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# mono_metrics.sh - ritz1's monomorphisation pressure metric (AGAST #5382).
+# mono_metrics.sh - ritz1's monomorphisation pressure metric.
 #
 # Compiles a fixed corpus with ritz1 and records, per case, the
 # emitted function count by monomorphised prefix (the text before the first

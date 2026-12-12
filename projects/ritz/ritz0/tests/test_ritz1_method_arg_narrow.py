@@ -29,7 +29,7 @@ import pytest
 
 from test_ritz1_builtin_struct_shadow import _run
 
-# The #1607 ticket repro: an i32 param through a `self:& P` receiver.
+# The ticket repro: an i32 param through a `self:& P` receiver.
 MUT_REF_I32 = """\
 struct P
     v: i32
@@ -46,7 +46,7 @@ pub fn main() -> i32
     return 42
 """
 
-# The #1580 repro: by-value self, i32 param, i32 result.
+# The repro: by-value self, i32 param, i32 result.
 BY_VALUE_I32 = """\
 struct Box
     v: i64
@@ -103,7 +103,7 @@ pub fn main() -> i32
 # Receiver forms that reach the Type_method fallback: a local, a field, a
 # nested field, and the pointer-typed ones: a pointer local, a pointer param
 # and a pointer field. A pointer receiver must pass the pointer itself, not
-# the stack slot holding it (AGAST #1692).
+# the stack slot holding it.
 RECEIVER_FORMS = """\
 struct P
     v: i32
@@ -152,7 +152,7 @@ pub fn main() -> i32
     return 42
 """
 
-# The #1581 repro, in both spellings: `-> void` and no return type.
+# The repro, in both spellings: `-> void` and no return type.
 VOID_METHODS = """\
 struct Box
     v: i64

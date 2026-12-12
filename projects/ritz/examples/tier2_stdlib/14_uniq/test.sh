@@ -41,7 +41,7 @@ got=$(printf 'only' | ./uniq)
 got=$(printf 'x\nx\nx\nx\n' | ./uniq)
 [[ "$got" == 'x' ]] || fail "all identical: expected 'x', got '$got'"
 
-# --- argument parsing (ritzlib.argspec, AGAST #1490) ---
+# --- argument parsing (ritzlib.argspec) ---
 # usage_error WANT CMD...: CMD must exit 1 with exactly WANT on stderr.
 usage_error() {
   local want=$1 rc=0 err; shift

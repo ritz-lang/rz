@@ -30,7 +30,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 # The per-CPU hooks proc/table.ritz, fs/syscall.ritz and syscall/dispatch.ritz
-# declare `extern` (AGAST #4879): the kernel's are arch/x86_64/percpu.ritz
+# declare `extern`: the kernel's are arch/x86_64/percpu.ritz
 # cpu_index and sync/idle.ritz cpu_kick_if_idle. One CPU here.
 CPU_HOOKS = """
 pub fn cpu_index() -> i32
@@ -311,7 +311,7 @@ def test_waitset_latch_wake_and_deadline(tmp_path):
 
 
 # Shm latches, ShmNotify, the inbox and the collect step both waits share
-# (AGAST #4727, RING1_DRIVER.md "Wait and notify"). Exit status: the number
+# (RING1_DRIVER.md "Wait and notify"). Exit status: the number
 # of the first claim that failed, 0 if all held.
 SHM_WAIT = """\
 import proc.table
@@ -742,7 +742,7 @@ def test_channel_endpoints_and_input_are_wait_sources(tmp_path):
     assert _run(tmp_path, CHANNEL_INPUT_WAIT) == 0
 
 
-# Wakes across CPUs (AGAST #4881, SMP_USER.md §4 "Consequences"): a post
+# Wakes across CPUs (SMP_USER.md §4 "Consequences"): a post
 # made on an AP wakes a waiter parked on the BSP with the CAS, and kicks the
 # BSP if it idles, for each of the wait set's three kinds of post. The hooks
 # let the program say which CPU it runs on, and record the kicks.

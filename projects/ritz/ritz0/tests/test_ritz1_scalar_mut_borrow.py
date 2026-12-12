@@ -158,7 +158,7 @@ pub fn main() -> i32
     outer(@&x)
     x as i32
 """,
-    # AGAST #1668: an f64 pointee binds as an f64 local, so `x + 1.0` is a
+    # An f64 pointee binds as an f64 local, so `x + 1.0` is a
     # float sum (it was refused as pointer arithmetic), `x > 41.0` compares
     # the value and `x += 0.5` stores a double.
     "borrow_f64_compound_and_compare": """\
@@ -232,7 +232,7 @@ pub fn main() -> i32
     fwd(@&x)
     x as i32
 """,
-    # AGAST #1668: the method call's `*T` arg, from a float borrow bound as
+    # The method call's `*T` arg, from a float borrow bound as
     # an f64 local: `@&x` is the caller's pointer, ptrtoint'd for the `*f64`.
     "ufcs_float_borrow_into_ptr_param": """\
 struct V
@@ -256,7 +256,7 @@ pub fn main() -> i32
 # --- forms that already worked, pinned against regression --------------------
 
 WORKING = {
-    # #1488's shape: a struct pointee, through both borrow spellings.
+    # The shape: a struct pointee, through both borrow spellings.
     "struct_at_amp_field": """\
 struct C
     n: i64
@@ -291,7 +291,7 @@ pub fn main() -> i32
     bump(@x, 40)
     x as i32
 """,
-    # `*x = v` store through `@&i64` (AGAST #173).
+    # `*x = v` store through `@&i64`.
     "at_amp_store_only": """\
 fn set(x: @&i64)
     *x = 42

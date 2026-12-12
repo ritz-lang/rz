@@ -205,7 +205,7 @@ class TestStore:
 
 
 # ---------------------------------------------------------------------------
-# Worktree independence (AGAST #1916): the key is the module's identity, not
+# Worktree independence: the key is the module's identity, not
 # its absolute path, so a second worktree -- or test_runner's per-run scratch
 # copy of a helper -- hits the entry another directory stored.
 # ---------------------------------------------------------------------------
@@ -354,7 +354,7 @@ class TestInterfaceHash:
         assert _hash_of(lib, LIB.replace("pub fn ident<T>(x: T) -> T\n    x\n",
                                          "pub fn ident<T>(x: T) -> T\n    let y: T = x\n    y\n")) != h0
 
-    @pytest.mark.integration  # starts fresh interpreters (#1805 guard)
+    @pytest.mark.integration  # starts fresh interpreters
     def test_hash_stable_across_processes(self, proj, store):
         """No set/hash-seed ordering may leak into the digest."""
         code = ("import sys; sys.path[:0] = [%r, %r]; import module_interface as mi; "
@@ -408,8 +408,7 @@ class TestCompiler:
 # ---------------------------------------------------------------------------
 
 # In-process: cas_module_key's one spawn, cas.target_id()'s `clang
-# --version`, is a per-process memo ritz0/conftest.py fills before any test
-# (AGAST #4627), so these run under `-m inproc`.
+# --version`, is a per-process memo ritz0/conftest.py fills before any test, so these run under `-m inproc`.
 class TestBuildKey:
     def _key(self, proj, compiler):
         import build
@@ -430,7 +429,7 @@ class TestBuildKey:
         mi._HASH_MEMO.clear()
         assert self._key(proj, "ritz0") != k0
 
-    # G9b (AGAST #1899): ritz1 strips its imports to their interfaces
+    # G9b: ritz1 strips its imports to their interfaces
     # (TestRitz1Compiler), so its objects follow interface hashes too.
     @pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
     def test_body_only_edit_keeps_ritz1_importer_key(self, proj, store, compiler):
@@ -453,7 +452,7 @@ class TestBuildKey:
 
 
 # ---------------------------------------------------------------------------
-# ritz1 (G9b, AGAST #1899): an importer's IR depends only on its imports'
+# ritz1 (G9b): an importer's IR depends only on its imports'
 # interfaces -- the precondition for keying ritz1 objects on interface hashes
 # ---------------------------------------------------------------------------
 
@@ -482,7 +481,7 @@ def _ritz1(main: Path, out: Path) -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.usefixtures("ritz1_bin")  # conftest session build (#1804); fails, never skips
+@pytest.mark.usefixtures("ritz1_bin")  # conftest session build; fails, never skips
 class TestRitz1Compiler:
     @pytest.mark.parametrize("edit", sorted(BODY_EDITS))
     def test_importer_ir_ignores_import_bodies(self, proj, store, tmp_path, edit):
@@ -540,7 +539,7 @@ class TestRitz1Compiler:
         """Kept bodies: generic fns and methods of generic impls."""
         _ritz1(proj / "main.ritz", tmp_path / "main.ll")
         ir = (tmp_path / "main.ll").read_text()
-        # Each object's own copy (AGAST #4609).
+        # Each object's own copy.
         m = re.search(r"^define internal i64 @%s\(.*?^}" % re.escape(sym),
                       ir, re.M | re.S)
         assert m, sym

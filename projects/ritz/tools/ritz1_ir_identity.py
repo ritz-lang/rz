@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-# Relative to the project root (projects/ritz): the corpus #1818 used.
+# Relative to the project root (projects/ritz).
 CORPUS_DIRS = ("ritz0/test", "ritzlib", "ritz1/src")
 
 # A compile that takes longer than this is a hang, and a difference.

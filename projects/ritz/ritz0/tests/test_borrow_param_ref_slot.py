@@ -33,8 +33,8 @@ from test_borrow_param_ref_field import _compile, _run
 from test_ref_into_value import COMPILERS, _assert_refused
 from test_ref_into_value import _run as _run_any
 
-# AGAST #2436 made `p.x = 3` on a pointer payload work, and #2384 built the value:
-# an `@&C` variant argument (was #3046) and `Option<@&C>`'s name.
+# `p.x = 3` on a pointer payload, and the value built for
+# an `@&C` variant argument and `Option<@&C>`'s name.
 PAYLOAD_GAPS = {}
 
 TYPES = """\
@@ -271,7 +271,7 @@ pub fn main() -> i32
 
 PROGRAMS.update({
     # `@T` can't write, so these change the referent and read through it. Not
-    # by its name, which the `@T` borrows (§13.5, #2438), but through a `*T`.
+    # by its name, which the `@T` borrows (§13.5), but through a `*T`.
     "let_ref": TYPES + "fn go(c:& C) -> i32\n    let w: *C = @c\n    let p: @C = @c\n    w.x = 3\n"
                "    return p.x\n" + READ,
     "var_ref": TYPES + "fn go(c:& C) -> i32\n    let w: *C = @c\n    var p: @C = @c\n    w.x = 3\n"
@@ -486,7 +486,7 @@ pub fn main() -> i32
 # A reference to the wrong type. `^` is where the reference goes, and the row's
 # last item the `@` or `@&` the slot asks for. Bare, it's a value in a reference
 # slot, whatever the types. Written out, it's R1's "pointees must be the same
-# type" (#2325): exactly the same, not the same width (#2368).
+# type": exactly the same, not the same width.
 D = "struct D\n    a: i32\n\n"
 ANOTHER_POINTEE = {
     "return": (TYPES + D + "fn f(c:& C) -> @D\n    return ^c\n", "@"),
@@ -670,7 +670,7 @@ fn go(c:& C)
     let p: @&C = @&c
     g(c)
 """, "cannot borrow `c` as mutable - `c` is already borrowed as mutable"),
-    # A write into the place is a mutable borrow of it (LARB ruling R11, #2438).
+    # A write into the place is a mutable borrow of it (LARB ruling R11).
     "write_beside_a_shared_reference": ("""\
 fn go(c:& C)
     let p: @C = @c
@@ -796,10 +796,10 @@ def test_ritz1_reference_slot_holds_the_written_reference(ritz1_bin, tmp_path, n
     assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name, PROGRAMS[name]) == 3
 
 
-# AGAST #2369: rows ritz1 refused with no `:&` involved, on the self-hosted
+# Rows ritz1 refused with no `:&` involved, on the self-hosted
 # build too. An element of an `[N]@&C` / `[N]@C` (`a[0].x`), an if value after
-# `=` and in a struct literal, and #2369's call-return and block-arm rows that
-# #2950 fixed.
+# `=` and in a struct literal, and the call-return and block-arm rows that
+# fixed.
 SELF_HOSTED = {
     **{name: PROGRAMS[name] for name in (
         "array_fill_mut", "array_literal_mut", "array_store_mut", "assign_from_if_mut",
@@ -843,7 +843,7 @@ def test_ritz1_written_reference_counts_as_a_borrow(ritz1_bin, tmp_path, name):
     assert message in comp.stdout + comp.stderr
 
 
-# AGAST #2950: an if / match's value has one LLVM type on ritz1.  An `@&c` arm
+# An if / match's value has one LLVM type on ritz1.  An `@&c` arm
 # is a `ptr` there and a `*C` one an i64, so an arm of each meets in one model;
 # a `ptr` value leaves a `-> *C` fn as an i64; and a `*r` arm is the struct
 # (READS in test_ref_into_value.py has the statement forms, this the value one).
@@ -914,7 +914,7 @@ pub fn main() -> i32
     let q: *C = raw(@&c, 1)
     return q.x
 """,
-    # AGAST #2960: an un-annotated `let` of an all-`@&x` if / match holds an
+    # An un-annotated `let` of an all-`@&x` if / match holds an
     # `@&C`, as `let p = @&c` does, so `p.x` reaches C.
     "untyped_let_if": TYPES + """\
 fn go(c:& C, k: i32)
@@ -985,7 +985,7 @@ pub fn main() -> i32
     var c: C = C { x: 3, y: 0 }
     return f(@c, 0)
 """,
-    # AGAST #3019 (#2940's rows): a `-> @&C` call arm meets an `@&C` local /
+    # Rows: a `-> @&C` call arm meets an `@&C` local /
     # field / `@x` arm.  Both are `ptr`, so the join must not deref or spill
     # either side.  Each row writes through the joined value on both paths.
     "call_let_if": TYPES + """\
@@ -1073,7 +1073,7 @@ def test_an_arm_value_takes_the_phi_model(ritz1_bin, tmp_path, compiler, name):
     assert _run(compiler, ritz1_bin, tmp_path, name, ARM_MODELS[name]) == 3
 
 
-# AGAST #3019: the call-vs-local `@&C` arm joins on the self-hosted build too.
+# The call-vs-local `@&C` arm joins on the self-hosted build too.
 CALL_ARMS = ("call_let_if", "call_tail_match", "call_else_if_field", "call_deref_let_if")
 
 
@@ -1116,7 +1116,7 @@ def test_variant_payload_holds_the_written_reference(ritz1_bin, tmp_path, compil
     assert _run(compiler, ritz1_bin, tmp_path, name, VARIANTS[name]) == 3
 
 
-# AGAST #2311: ritz0 refused this ("cannot store i64 to [2 x i32]*") until #2330
+# ritz0 refused this ("cannot store i64 to [2 x i32]*") until its store
 # made its store stride T, as its read does (LARB R9).
 @pytest.mark.integration
 def test_ritz0_index_through_a_reference_to_an_array(tmp_path):
@@ -1160,7 +1160,7 @@ pub fn main() -> i32
 """
 
 
-# AGAST #2370: refused at the cast, whatever slot it lands in.
+# Refused at the cast, whatever slot it lands in.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("name", sorted(BARE_CASTS) + ["array"])

@@ -143,7 +143,7 @@ def test_index_refusals_stop_the_compile_before_emission(request, tmp_path, comp
     assert found == WANTED, f"{compiler}:\n{out}"
 
 
-# A pointer to an N-D array is a plane pointer (#2570): `p[i]` is a row, so
+# A pointer to an N-D array is a plane pointer: `p[i]` is a row, so
 # `p[i][j]` indexes it.  It has no `p#` view, as a `*[N]T` has, and isn't refused.
 PLANE = """\
 fn put(p: *[2][3]i32, r: [3]i32) -> i32
@@ -168,10 +168,10 @@ def test_a_plane_pointer_indexes_a_row(request, tmp_path, compiler):
     assert comp.returncode == 0 and ll.exists(), f"{compiler}:\n{comp.stdout + comp.stderr}"
 
 
-# AGAST #4259: Sema types `x[i]` of an N-D array as its row, one dimension
+# Sema types `x[i]` of an N-D array as its row, one dimension
 # fewer, and the full-rank `x[i][j]..` as its leaf (sema_arr_elem), so an
-# inferred `let q = @x[..]` is an `@T` exactly when it names a leaf.  Until
-# then rs_ty typed every element of an N-D array as its leaf, so #3893 left
+# inferred `let q = @x[..]` is an `@T` exactly when it names a leaf.  Typing
+# every element of an N-D array as its leaf would leave
 # such a `q` (and a copy of it) unjudged.  ritz0 refuses each of these.
 LEAF_REFS = """\
 var g: [2][3]i32

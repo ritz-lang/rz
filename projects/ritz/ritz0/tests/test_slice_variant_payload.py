@@ -22,7 +22,7 @@ import test_ritz1_for_header as for_header
 import test_slice_value_local as slice_local
 from test_index_through_reference import HEADER
 
-# #2451's fixtures: compile, link with gvec/span/string, run.
+# 's fixtures: compile, link with gvec/span/string, run.
 compile_with = for_header.compile_with
 run_with = slice_local.run_with
 
@@ -38,7 +38,7 @@ BOXES = {
              "    var a: [4]i32 = [10, 20, 30, 40]\n"
              "    var v: Span<i32> = span_from_ptr<i32>(@a[0], 4)\n",
              "t.len"),
-    # `[i32]` is `Span<i32>` (#1614): `-> Option<[i32]>` must come for free.
+    # `[i32]` is `Span<i32>`: `-> Option<[i32]>` must come for free.
     "Slice": ("[i32]",
               "    var a: [4]i32 = [10, 20, 30, 40]\n"
               "    var v: Span<i32> = span_from_ptr<i32>(@a[0], 4)\n",

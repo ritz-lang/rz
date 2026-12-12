@@ -108,7 +108,7 @@ RUNS = {
 }
 
 
-# The payload `?` unwraps is a call's temporary (#5997), so a method that
+# The payload `?` unwraps is a call's temporary, so a method that
 # writes `self` is refused on it as on `mk().bump()`. The refusal names the
 # method's `@&` receiver, so the receiver was typed first.
 # name -> (program with `^` at the error, message)

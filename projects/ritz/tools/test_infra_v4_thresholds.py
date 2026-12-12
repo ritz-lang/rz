@@ -47,8 +47,8 @@ PINNED = {
     "valet_handle_tls_connection": "valet/lib/valet.ritz",
     "handle_task_event_encrypted": "mausoleum/lib/server_async.ritz",
     "cmd_dispatch": "tome/lib/commands.ritz",
-    "m7sp_dispatch": "mausoleum/lib/server_async.ritz",  # #4618
-    "cmd_zrange": "tome/lib/commands.ritz",  # #4619
+    "m7sp_dispatch": "mausoleum/lib/server_async.ritz",
+    "cmd_zrange": "tome/lib/commands.ritz",
     "qpack_static_get": "http/lib/qpack_static.ritz",
     "x509_parse_extensions": "cryptosec/lib/x509.ritz",
     "deflate_dynamic": "squeeze/lib/deflate.ritz",

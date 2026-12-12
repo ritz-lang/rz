@@ -191,11 +191,11 @@ def test_real_tree_is_live():
     assert find_ritzlib_orphans(repo, project_files(repo), ritzlib_dir(ROOT, repo)) == []
 
 
-# --- ritzlib (AGAST #3913) ---------------------------------------------------
+# --- ritzlib ---------------------------------------------------
 #
 # The same rule one level up: a ritzlib module must be reachable from a
-# non-test .ritz file anywhere in the repo.  #1859 found crt0, entry, meta,
-# async.ritz and lang/* alive only in docs or tests.
+# non-test .ritz file anywhere in the repo: crt0, entry, meta,
+# async.ritz and lang/* alive only in docs or tests do not count.
 
 LIB = "projects/ritz/ritzlib"
 

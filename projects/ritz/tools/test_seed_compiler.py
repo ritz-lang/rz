@@ -140,7 +140,7 @@ def test_the_makefile_runs_the_seed_not_the_python_compiler(tmp_path):
     assert "ritz0.py" not in result.stdout
 
 
-# --- a release's pinned sha256 (AGAST #5074) ---------------------------------
+# --- a release's pinned sha256 ---------------------------------
 #
 # A release name resolves to a key *and* the sha256 the registry pins
 # (release/seeds).  RZ_TOOLCHAIN_PIN_SHA256 carries it here: an artifact or

@@ -55,7 +55,7 @@ ENTRY_POINTS = {
 
 # Directories under ritz0/ that are sys.path roots of their own: a module in
 # one is imported by its bare name.  harness/ holds the pytest harness, kept
-# out of the compiler hash (AGAST #3915); conftest.py puts it on sys.path.
+# out of the compiler hash; conftest.py puts it on sys.path.
 SYS_PATH_SUBDIRS = ("harness",)
 
 # Non-test Python outside ritz0/ that runs with ritz0/ on sys.path.  "" is the

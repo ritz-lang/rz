@@ -87,7 +87,7 @@ PAYLOADS = {
     "user_variant": (_U + _body("let o = Some(Holds(5))", "match o", "    Some(v) =>",
                                 "        match v", "            Holds(w) => w",
                                 "            Vacant => 3", "    _ => 2"), 5),
-    # A nested constructor is its own enum's (#2435, ritz0 #3045).
+    # A nested constructor is its own enum's (ritz0).
     "nested_some": (_body("let o = Some(Some(5))", "match o", "    Some(v) =>",
                           "        match v", "            Some(w) => w as i32",
                           "            _ => 3", "    _ => 2"), 5),
@@ -136,7 +136,7 @@ USED = {
                                 "            Some(w) => v as i32 + w as i32",
                                 "            _ => 8", "    _ => 9"), 5),
     # An Option of another payload, registered after the fn's own, is no
-    # slot for it: ritz0 built whichever Option came last (#5814).
+    # slot for it: ritz0 built whichever Option came last.
     "returned_beside_a_later_option": (
         _P + "enum W\n    A\n" + "fn f(k: i32) -> Option<Pair>\n"
         "    let o = Some(Pair { a: k, b: 3 })\n    o\n"
@@ -155,7 +155,7 @@ USED = {
 
 # Neither is a constructor's enum, so neither changes.
 UNCHANGED = {
-    # A local can't be named `None` (R12, #2407): test_local_takes_module_name.py.
+    # A local can't be named `None` (R12): test_local_takes_module_name.py.
     "const_none": ("const None: i32 = 3\n" + _body("let x = None", "x"), 3),
     "user_payload": (_U + _body("let o = Holds(5)", "match o", "    Holds(v) => v",
                                 "    Vacant => 2"), 5),
@@ -186,7 +186,7 @@ def _match_e(variant):
     return ["match x", f"    {variant}(v) => v", "    Bad => 2"]
 
 
-# A user enum declaring a builtin constructor's name (#2453).
+# A user enum declaring a builtin constructor's name.
 USERS = {}
 for _v in ("Ok", "Some"):
     USERS.update({
@@ -202,7 +202,7 @@ for _v in ("Ok", "Some"):
 USERS.update({
     # An untyped `let` has no slot, and the fn's return type is not its slot: a
     # bare `Some` is the one user enum declaring it (LANGUAGE_SPEC §10 "Bare
-    # variants", Option/Result aside; §4.4), in any fn (#2513). The `Bad` arm
+    # variants", Option/Result aside; §4.4), in any fn. The `Bad` arm
     # only compiles against E: ritz0 took the Option the return type had
     # registered last, and read `Bad` as a binding.
     "some_let_in_an_option_fn": (
@@ -231,7 +231,7 @@ USERS.update({
     "builtin_some_beside_a_users": (
         _users("Some", "Some(7)", fn="fn g() -> Option<i32>\n")
         + _body("match g()", "    Some(v) => v", "    _ => 2"), 7),
-    # A builtin scrutinee's arms are the builtin's (#2512): the `Ok` arm named E,
+    # A builtin scrutinee's arms are the builtin's: the `Ok` arm named E,
     # so the match was "non-exhaustive: missing Bad".
     "builtin_ok_arm_beside_a_users": (
         _users("Ok", "let r: Result<i32, i32> = Ok(7)", "match r", "    Ok(v) => v",
@@ -245,7 +245,7 @@ USERS.update({
     "builtin_ok_param_beside_a_users": (
         "fn h(r: Result<i32, i32>) -> i32\n    match r\n        Ok(v) => v\n"
         "        Err(e) => 2\n" + _users("Ok", "h(Ok(7))"), 7),
-    # An arm's value is the match's slot (#2512): `Some(v)` built E, so the
+    # An arm's value is the match's slot: `Some(v)` built E, so the
     # match's phi was an E over the `None` arm's Option.
     "builtin_some_arm_value_beside_a_users": (
         _users("Some", "let x = Some(5)", "match x", "    Some(v) => Some(v)",
@@ -278,7 +278,7 @@ _MATCH_NONE = ["match x", "    Some(v) => v", "    None => 7"]
 _H_NONE = "fn h(x: E) -> i32\n" + "".join(f"    {line}\n" for line in _MATCH_NONE)
 
 # A user's unit `None` is its own variant where the slot is that enum, and the
-# Option's where an Option slot names it (#2434).  ritz1 built every `None` as the
+# Option's where an Option slot names it.  ritz1 built every `None` as the
 # Option's, so the user's had no Option to build: a located refusal.
 USERS.update({
     "none_let": (_users_none("let x = None", *_MATCH_NONE), 7),
@@ -297,7 +297,7 @@ USERS.update({
         + _body("match g(0)", "    Some(v) => v", "    _ => 2"), 7),
     "none_assigned": (_users_none("var x: E = Some(5)", "x = None", *_MATCH_NONE), 7),
     # In an Option-returning fn the let's `None` is the user's enum, as `Some(5)`'s
-    # (#2513): only an E can be passed to `h`.
+    # Only an E can be passed to `h`.
     "none_let_in_an_option_fn": (
         _H_NONE + _users_none("let x = None", "Some(h(x))", fn="fn g() -> Option<i32>\n")
         + _body("match g()", "    Some(v) => v", "    _ => 2"), 7),
@@ -308,7 +308,7 @@ USERS.update({
     "builtin_none_let_beside_a_users": (
         _users_none("let o: Option<i32> = None", "match o", "    Some(v) => v",
                     "    None => 7"), 7),
-    # An arm's value is the match's slot, as #2512's `Some(v)`: the phi was %E.
+    # An arm's value is the match's slot, as for `Some(v)`: the phi was %E.
     "builtin_none_arm_value_beside_a_users": (
         _users_none("match k", "    0 => None", "    _ => Some(5)",
                     fn="fn g(k: i32) -> Option<i32>\n")
@@ -327,7 +327,7 @@ ON_RITZ0 = sorted(BOUND) + ["i32_local", "passed_to_a_fn", "returned_as_the_fns_
 def _ritz1(request, compiler, tmp_path, source):
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     src = tmp_path / "unit.ritz"
     src.write_text(source)

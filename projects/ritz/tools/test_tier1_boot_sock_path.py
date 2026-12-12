@@ -116,15 +116,15 @@ def _tree(root: Path) -> Path:
     tools = root / "projects" / "harland" / "tools"
     tools.mkdir(parents=True)
     shutil.copy(TIER1_SH, tools / TIER1_SH.name)
-    # ...which sources the OS-image helper (AGAST #5062) and the shared
-    # socket-dir picker (AGAST #4282).
+    # ...which sources the OS-image helper and the shared
+    # socket-dir picker.
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
     sock_dir_sh = root / "projects" / "ritz" / "tools" / SOCK_DIR_SH.name
     sock_dir_sh.parent.mkdir(parents=True)
     shutil.copy(SOCK_DIR_SH, sock_dir_sh)
     (tools / "mkinitramfs.py").write_text(FAKE_MKINITRAMFS)
-    # Its fake kernel passes the red-zone check (AGAST #4308).
+    # Its fake kernel passes the red-zone check.
     (tools / "check_no_red_zone.py").write_text("import sys\nsys.exit(0)\n")
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
     shutil.copy(REPO / "projects/indium/tools/os_build.py",
@@ -154,7 +154,7 @@ def _plant_image(root: Path) -> None:
 
 
 # (FAKE_QEMU_HANG, exit status, stdout line): the monitor socket carries both
-# the sendkey of a passing boot and the vCPU dump of a hung one (#4078).
+# the sendkey of a passing boot and the vCPU dump of a hung one.
 CASES = [
     ("", 0, "PASS (native): sendkey a reached the kernel input queue"),
     ("1", 1, "CPU#0 RIP=ffffffff80fa4e01 RFL=00000246"),

@@ -135,7 +135,7 @@ def test_serial_lines_parse(wire):
     }
 
 
-# The UDP round trip (#4768 part 2): the host sends a datagram to the guest's
+# The UDP round trip: the host sends a datagram to the guest's
 # /bin/udp-echo through netd, and times the datagram it sends back.
 
 
@@ -203,7 +203,7 @@ def test_echo_and_udp_replies_match_only_their_own(wire):
     assert wire.udp_payload(7, 56) != wire.udp_payload(8, 56)
 
 
-# The burst mode (#4876): BURST echoes back-to-back, then the next group,
+# The burst mode: BURST echoes back-to-back, then the next group,
 # so netd's drain loop sees many frames per wake-up. The rate is the echoes
 # that came back over the time the groups took, warm-up groups excluded.
 
@@ -215,7 +215,7 @@ def test_done_line_carries_the_windows_parks(wire):
     )
     counts = wire.done_counts(serial)
     assert counts["netd-udp"] == {"switches": 4, "cr3": 4, "syscalls": 9, "parks": 7}
-    # A kernel before #4876 logs no parks: none is recorded, not a zero.
+    # An older kernel logs no parks: none is recorded, not a zero.
     assert "parks" not in counts["netd"]
 
 

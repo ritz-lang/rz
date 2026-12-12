@@ -343,7 +343,7 @@ def assert_checks(label, checks) -> None:
     _assert_none(label, failures, len(checks))
 
 
-# ---- a table as a dict, one test per compiler (AGAST #3518) ----------------
+# ---- a table as a dict, one test per compiler ----------------
 
 def _caret(marked: str):
     """`marked` without its `^`, and the `^`'s (line, col) (None without one)."""
@@ -382,17 +382,17 @@ def assert_refusals(compiler, tmp_path, rows, gaps=None, *, build=None, compile=
                   gaps, build, compile)
 
 
-# ---- rows that import ritzlib (AGAST #3906) ---------------------------------
+# ---- rows that import ritzlib ---------------------------------
 #
 # One way to link what a chunk's rows import, for every table: each ritzlib
 # module they import, transitively, compiled once per process per compiler
-# (for_header.library_objects) and linked onto for_header's batch build.  The
-# other way #3889 grew, each chunk a build.py package of its own, paid a python
+# (for_header.library_objects) and linked onto for_header's batch build.  A
+# build.py package per chunk would pay a python
 # start and a cold build cache, every module compiled again, per chunk.
 
 # A nested module (`ritzlib.fmt.digits`) is its path under ritzlib/
 # (`fmt/digits`), the form for_header.UNITS uses; `pub import` re-exports
-# count (AGAST #201: ritzlib.fmt is an umbrella of them).
+# count (ritzlib.fmt is an umbrella of them).
 _IMPORT = re.compile(r"^(?:pub\s+)?import ritzlib\.([\w.]+)", re.MULTILINE)
 
 
@@ -487,7 +487,7 @@ def test_a_refusal_row_names_itself_when_it_compiles_or_says_the_wrong_thing(rit
 
 @pytest.mark.integration
 def test_a_refusal_row_with_several_messages_wants_every_one(ritz1_bin, tmp_path):
-    # AGAST #3517: a tuple is every one of its messages, and a row missing one names it.
+    # A tuple is every one of its messages, and a row missing one names it.
     rows = [Row("both", ALL, Refused(BAD, ("cannot use bool", "as an integer"))),
             Row("one_missing", ALL, Refused(BAD, ("cannot use bool", "no such message")))]
     failures = _check(ritz1_bin, tmp_path, rows)
@@ -495,7 +495,7 @@ def test_a_refusal_row_with_several_messages_wants_every_one(ritz1_bin, tmp_path
     assert "no such message" in failures[0] and "cannot use bool'" not in failures[0]
 
 
-# ---- RITZ_TEST_BATCH=0: every row is compiled alone (AGAST #3901) ----------
+# ---- RITZ_TEST_BATCH=0: every row is compiled alone ----------
 #
 # docs/TESTING.md promises RITZ_TEST_BATCH=0 turns batching off, so that "every
 # row passes compiled alone" can be checked.  check() calls batching.run_rows /
@@ -552,7 +552,7 @@ def test_with_batching_on_a_row_the_batch_passes_is_not_compiled_again(monkeypat
 
 @pytest.mark.unit
 def test_a_table_is_batched_size_rows_at_a_time(monkeypatch, tmp_path):
-    # assert_runs / assert_refusals batch batching.CHUNK rows a compile, as #3518's did.
+    # assert_runs / assert_refusals batch batching.CHUNK rows a compile.
     sizes = []
     monkeypatch.setenv("RITZ_TEST_BATCH", "1")
     monkeypatch.setattr(batching, "run_rows", lambda c, programs, *a, **k: sizes.append(len(programs))
@@ -592,11 +592,11 @@ def test_a_refusal_row_wants_it_located_unless_told_not_to(monkeypatch, tmp_path
     assert [f.split(":")[0] for f in failures] == ["ritz1_bootstrap located"], failures
     assert "want it located" in failures[0]
 
-# ---- a chunk is rows of one import set, if that costs no chunk (AGAST #3906) --
+# ---- a chunk is rows of one import set, if that costs no chunk --
 #
 # batching.run_rows compiles alone, as well, every row whose imports differ
-# from its batch's (a row could lean on a module only a sibling imports,
-# #2867).  A chunk mixing import sets paid that for each of them:
+# from its batch's (a row could lean on a module only a sibling imports).
+# A chunk mixing import sets paid that for each of them:
 # test_deref_index's were 5.7-6.0 CPU-s, 3.7 grouped.  A chunk more, though,
 # is a batch build more per compiler, dearer than a few rows alone:
 # test_slice_through_reference's 6 rows apart cost CPU-s, not saved them.
@@ -633,12 +633,12 @@ def test_rows_chunk_in_source_order_where_one_set_a_chunk_takes_more_chunks():
     assert got == [["a1", "a2"], ["a3", "n1"]], got
 
 
-# ---- a table whose rows import ritzlib: `ritzlib_build` (AGAST #3906) ------
+# ---- a table whose rows import ritzlib: `ritzlib_build` ------
 #
 # One way to link what a row imports: every ritzlib module it imports,
 # transitively, compiled once per process per compiler and linked onto
-# for_header's batch build.  #3889's other way, a build.py package per chunk,
-# paid a python and a cold build cache of every module per chunk.
+# for_header's batch build.  A build.py package per chunk
+# would pay a python and a cold build cache of every module per chunk.
 
 HASHMAP = """\
 import ritzlib.hashmap
@@ -660,7 +660,7 @@ def test_a_row_links_every_ritzlib_module_it_imports(ritz1_bin, tmp_path):
         assert_ritzlib_rows(compiler, rows, ritz1_bin, tmp_path / compiler)
 
 
-# ---- a dict table: rows named, gaps strict, refusals where `^` is (#3518) --
+# ---- a dict table: rows named, gaps strict, refusals where `^` is --
 #
 # Through test_ref_into_value.py's build, as `assert_runs` / `assert_refusals`
 # are called; ritz1 only, as above.

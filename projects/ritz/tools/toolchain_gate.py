@@ -340,7 +340,7 @@ def seed_compiler(root: Path, checkout: Path, name: str = SELFHOSTED) -> Path:
     tmp.chmod(0o755)
     # The tarball is content-addressed with mtime 0; a seeded compiler must
     # look newer than the checkout's sources, or `make ritz1-bootstrap` (a
-    # step the fetched-toolchain gate no longer runs, but `make smoke` may)
+    # step the fetched-toolchain gate does not run, but `make smoke` may)
     # would consider it stale and rebuild the same bytes.
     os.utime(tmp, None)
     os.replace(tmp, dest)
@@ -378,7 +378,7 @@ def seed_build_tree(root: Path, checkout: Path) -> Path:
     # One timestamp for every file: stamped one by one as they were copied,
     # build/ritz0.hash and build/seed.stamp (which every .ll depends on, and
     # which sort after most of them) came out newer than the objects, and
-    # make rebuilt the whole compiler (AGAST #5901).
+    # make rebuilt the whole compiler.
     now = time.time_ns()
     marker = dest / SEEDED_MARKER
     marker.unlink(missing_ok=True)

@@ -92,7 +92,7 @@ def test_the_probe_arms_nothing_the_driver_owns():
     assert probe.index("VIO_TRANSPORT_MMIO") < iso
 
     # MSI-X is refused unless every entry is routed to the BSP:
-    # drivers/nic.ritz, every ring NIC's (AGAST #4893).
+    # drivers/nic.ritz, every ring NIC's.
     msix = _fn_body(_code(NIC), "nic_msix_bsp")
     assert "let bsp: u32 = lapic_id()" in msix
     assert "msix_set_entry_to(info, e, vector, bsp) != 0 or msix_entry_dest(info, e) != bsp" in msix
@@ -157,7 +157,7 @@ def test_spawn_grants_before_netd_runs_and_starts_the_scheduler_once():
     assert "sched_is_running()" in body.split("\n", 2)[1]     # a second call does nothing
     netd = _fn_body(_code(RING1), "ring1_spawn_netd")
     obj = netd.index("ring1_device_object(g)")
-    # #4877: held, granted, then started on its home; the first park is a
+    # Held, granted, then started on its home; the first park is a
     # deadline (test_harland_netd_ap.py).
     spawn = netd.index('process_spawn_program_held("/bin/netd")')
     detach = netd.index("proc_detach(pid)")
@@ -167,7 +167,7 @@ def test_spawn_grants_before_netd_runs_and_starts_the_scheduler_once():
     assert obj < spawn < detach < grant < start < yields
     assert "sched_start(" not in netd
     # Step 4 once, after steps 2-3 whatever they did: pid 1 exists, so
-    # run_init starts no scheduler of its own (AGAST #4893: a boot with no
+    # run_init starts no scheduler of its own (a boot with no
     # /bin/netd ran init with no tick).
     assert body.index("ring1_spawn_netd()") < body.index("sched_start(proc_current_slot())") < body.index("None => return")
     assert body.count("sched_start(") == 1
@@ -199,7 +199,7 @@ def test_no_kernel_path_spawns_the_driver_binary():
     assert not (HARLAND / "system" / "src" / "virtio_net.ritz").exists()
 
 
-# D9 (#4875), one row per function: (why, file, fn, calls in order, calls
+# D9, one row per function: (why, file, fn, calls in order, calls
 # absent).
 D9_CUTOVER_ROWS = (
     ("netd's protocol timers ride on DrvIrqWait, which reads WaitRequest.deadline as ShmWait does",
@@ -264,7 +264,7 @@ def test_the_ring_owner_logs_its_parks_not_rx_halts():
     ring = body.index("if net_on_ring()")
     assert ring < body.index("drv_irq_wait_park_count()") < body.index("else if virtio_net_msix_enabled()")
     assert "match net_ring1_vector()\n                Some(v) => klog_dec(msix_vector_count(v))" in body
-    # The line names the NIC's kind (AGAST #4893).
+    # The line names the NIC's kind.
     assert body.count("klog(net_ring1_nic_name())") == 2
 
 

@@ -217,7 +217,7 @@ NESTED = "var arr: [2]W = [W { p: P { x: 1 } }, W { p: P { x: 2 } }]\n    "
 CASES = {
     # The ticket's program, and each kind of `self` on a Drop type.
     # A `self: @&T` / `self:& T` method on a by-value result is a lost store,
-    # refused since AGAST #2518 (test_call_temporary_place.py `mut_self_*`).
+    # refused (test_call_temporary_place.py `mut_self_*`).
     "lent_self": ("make(1).peek()", 1, 1, {}),
     "value_self": ("make(1).burn()", 1, 1, {}),
     # The same on a type that copies.
@@ -229,7 +229,7 @@ CASES = {
     # A chain doubled at every link: 2, then 6 calls for two links.
     "chain": ("make(1).again().peek()", 2, 2, {}),
     "chain_long": ("make(1).again().again().again().peek()", 4, 4, {}),
-    # A by-value struct a call returns names the next link's impl (#2295),
+    # A by-value struct a call returns names the next link's impl,
     # and the field read off the chain's end.
     "chain_copy": ("mp().next().next().next().get()", 1, 0, {}),
     "chain_copy_field": ("take(mp().next().next().x)", 1, 0, {}),
@@ -249,20 +249,19 @@ CASES = {
     "index_then_field_value": (NESTED + "arr[idx()].p.val()", 1, 0, {}),
     # The same with the side effect at the root of the place.
     "index_of_call": ("var p = P { x: 1 }\n    mq(@p)[0].get()", 1, 0, {}),
-    # AGAST #2526: `(*f()).p` names the struct `*f()` loads.
+    # `(*f()).p` names the struct `*f()` loads.
     "field_through_deref": ("var w = W { p: P { x: 1 } }\n    (*pw(@w)).p.get()", 1, 0, {}),
     # `a[lo..hi]` is a slice, not a place, and its range is not a value.
-    # A call as the start is read for both the view's ptr and len: once
-    # (AGAST #3126), and so through `.ptr()` and `.is_empty()`.
+    # A call as the start is read for both the view's ptr and len: once, and so through `.ptr()` and `.is_empty()`.
     "span_range_index": ("var s = ms()\n    s[idx()..0].len()", 2, 0, {}),
     "span_range_index_grouped": ("var s = ms()\n    s[(idx())..0].len()", 2, 0, {}),
     "span_range_index_ptr": ("var s = ms()\n    s[idx()..0].ptr()", 2, 0, {}),
     "span_range_index_is_empty": ("var s = ms()\n    s[idx()..0].is_empty()", 2, 0, {}),
     "span_range_end": ("var s = ms()\n    s[0..idx()].len()", 2, 0, {}),
     # A field of an rvalue isn't a place: the rvalue is spilled and the
-    # field lent from the spill (AGAST #2294).
+    # field lent from the spill.
     "field_of_rvalue": ("mw().p.get()", 1, 0, {}),
-    # So is an element of an array rvalue, alone or a field's (AGAST #3234):
+    # So is an element of an array rvalue, alone or a field's:
     # it's read from a spill, the call made once and the index taken once.
     # A wrong element sets MADE to 50.
     "elem_of_rvalue_field": ("if mka()[1].x != 2\n        MADE = 50", 1, 0, {}),
@@ -273,18 +272,18 @@ CASES = {
     "elem_of_rvalue_field_array_index_once": (
         "if mv().a[one()].get() != 2\n        MADE = 50", 11, 0, {}),
     # A `[N]T` result of a Drop T nobody takes drops each element, as a
-    # statement and as the spill its element is read from (AGAST #3258).
+    # statement and as the spill its element is read from.
     "array_rvalue_drops_each": ("mkt()", 1, 2, {}),
     "elem_of_rvalue_drops_each": ("if mkt()[1].peek() != 2\n        MADE = 50", 1, 2, {}),
     "array_rvalue_lent_drops_each": ("if lk(@mkt()) != 1\n        MADE = 50", 1, 2, {}),
     "array_rvalue_sret_drops_each": ("mkb()", 1, 2, {}),
     "elem_of_rvalue_sret_drops_each": ("if mkb()[1].peek() != 2\n        MADE = 50", 1, 2, {}),
-    # So does one a `for` walks, after the loop, however it's left (AGAST
-    # #3284). `x` is a copy of its element and drops nothing, as over a local.
+    # So does one a `for` walks, after the loop, however it's left.
+    # `x` is a copy of its element and drops nothing, as over a local.
     "array_rvalue_iterated": ("for x in mkt()\n        x.peek()", 1, 2, {}),
     "array_rvalue_iterated_break": (
         "for x in mkt()\n        if x.peek() == 1\n            break", 1, 2, {}),
-    # And an array literal it walks, the same way (AGAST #3297). One of a
+    # And an array literal it walks, the same way. One of a
     # type with no drop drops nothing.
     "array_lit_iterated": (
         "for x in [T { id: 1 }, T { id: 2 }]\n        x.peek()", 0, 2, {}),
@@ -312,7 +311,7 @@ pub fn main() -> i32
 # name -> (whole program after the prelude, expected exit status, gaps)
 PROGRAMS = {
     # `make(1).bump()` and `t.again().bump()` wrote a temporary, and its drop
-    # saw the write (AGAST #2262).  Both are refused since AGAST #2518: the
+    # saw the write.  Both are refused: the
     # write is lost.  What a lent temporary's drop sees is
     # test_ownership_free_count.py's `lent_temp_mut_arg`.
 
@@ -343,7 +342,7 @@ pub fn main() -> i32
     return MADE
 """, 2, {}),
 
-    # `mq(..)[i]` is a place (AGAST #2299): element 1 sits one P past what
+    # `mq(..)[i]` is a place: element 1 sits one P past what
     # the call returns, and a mutating method writes it there, not a copy.
     "index_of_call_writes_in_place": ("""\
 pub fn main() -> i32
@@ -352,7 +351,7 @@ pub fn main() -> i32
     return MADE * 10 + arr[1].x
 """, 13, {}),
 
-    # So is `q[i]` with `q` a `*P` param, local or global (AGAST #3143): the
+    # So is `q[i]` with `q` a `*P` param, local or global: the
     # read sees element 1, and `bump` writes element 1 in place, not element
     # 0 or a copy.  2 * 100 + 3 * 10 + 1.
     "index_of_ptr_param": ("""\
@@ -386,8 +385,8 @@ pub fn main() -> i32
 """, 231, {}),
 
     # So is `a[i][j]` with `a: [N]*P`, a local or a global array: it is
-    # `*(a[i] + j)` (#2377), so the reads see element 1 past what a[1] points
-    # at, and `bump` writes it in place (AGAST #3199).  (2 + 2) * 50 + 3 * 10
+    # `*(a[i] + j)`, so the reads see element 1 past what a[1] points
+    # at, and `bump` writes it in place.  (2 + 2) * 50 + 3 * 10
     # + 1.
     "index_of_array_ptr_elem_local": ("""\
 pub fn main() -> i32
@@ -411,7 +410,7 @@ pub fn main() -> i32
 """, 231, {}),
 
     # Span's built-in methods on a param, with no ritzlib.span: `{ ptr, len }`
-    # struct operations, at u8 and at an 8-byte T (AGAST #3125).  slice(1, 3)
+    # struct operations, at u8 and at an 8-byte T.  slice(1, 3)
     # of `[1, 2, 3, 4]` is `[2, 3]`, so 2 * 10 + 2 + 0, after 100 * (0 + 1).
     "span_param_no_import": ("""\
 fn c8(s: Span<u8>) -> i32
@@ -427,7 +426,7 @@ pub fn main() -> i32
 """, 122, {}),
 
     # A built-in slice's result is the receiver's own Span<T> where no slot
-    # names it (AGAST #3161): chained, a slice of a slice, and through an
+    # names it: chained, a slice of a slice, and through an
     # untyped let.  slice(1, 3) of `[1, 2, 3, 4]` is `[2, 3]` and slice(2, 3)
     # of all four `[3]`: (2 + 3 * 1) * 40, then 2 * 10 + 2.
     "span_slice_untyped": ("""\
@@ -481,7 +480,7 @@ pub fn main() -> i32
     return c(Span<u8> { ptr: @a[0], len: 0 }) * 100 + MADE
 """, 11, {}),
 
-    # A field lent from a spilled rvalue (AGAST #2294): the rvalue still drops
+    # A field lent from a spilled rvalue: the rvalue still drops
     # once, whether the field is what drops or the root is. 100 * MADE +
     # 10 * DROPS + LAST.
     "field_of_rvalue_drops": ("""\
@@ -624,7 +623,7 @@ def test_receiver_program(request, tmp_path, compiler, name):
         # Its `is_empty` and `slice` mean what the built-ins do, so the exit
         # status can't tell them apart: the calls in the IR can.
         ir = (tmp_path / "main.ll").read_text()
-        # #4445 moved these into `impl<T> Span<T>`, so the specialised
+        # `impl<T> Span<T>` holds these, so the specialised
         # methods are `Span$u8_is_empty` / `Span$u8_slice`.
         for fn in ("Span$u8_is_empty", "Span$u8_slice"):
             assert re.search(rf'call [^\n]*@"?{re.escape(fn)}"?\(', ir), (

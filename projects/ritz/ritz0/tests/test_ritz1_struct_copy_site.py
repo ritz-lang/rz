@@ -175,8 +175,7 @@ pub fn f(n: i32) -> i32
     make(n)
     return n
 """,
-    # A large struct passed by value is spilled with a pointer copy
-    # (#1739), not the first-class load/store pair.
+    # A large struct passed by value is spilled with a pointer copy, not the first-class load/store pair.
     "byval_arg": """
 fn take(v: Big) -> i32
     return v.n

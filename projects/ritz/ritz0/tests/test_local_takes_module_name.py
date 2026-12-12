@@ -155,7 +155,7 @@ REFUSED["arm_over_a_bool_const_on_a_bool"] = (
 REFUSED["arm_over_a_variant_on_an_integer"] = (
     "enum C\n    R\n    S\nfn f(x: i32) -> i32\n    match x\n        0 => 1\n"
     "        R => 2\nfn main() -> i32\n    f(5)\n", 7, 9, "variant", "R")
-# An `unsafe` block's bindings are judged too (AGAST #2248).
+# An `unsafe` block's bindings are judged too.
 REFUSED["let_in_an_unsafe_block"] = (
     "const K: i32 = 7\nfn main() -> i32\n    unsafe\n        let K: i32 = 3\n    0\n",
     4, 13, "const", "K")
@@ -235,7 +235,7 @@ def _emit(request, compiler, src, work):
     else:
         request.getfixturevalue("ritz1_bin")
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=work, env=env,
                               capture_output=True, text=True, timeout=300)

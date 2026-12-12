@@ -196,7 +196,7 @@ pub fn main() -> i32
 """
 
 # The rows import ritzlib: each module is compiled once per compiler and
-# linked onto the batch (test_table_rows.ritzlib_build, #3906).
+# linked onto the batch (test_table_rows.ritzlib_build).
 RUNS = [table_rows.Row(name, table_rows.ALL, Run(program, want)) for name, program, want in (
     ("trait_bound_method_types_the_let", _TRAIT_BOUND, 9),
     ("assignment_builds_the_targets_option", _OPTION_FIELD, 15),

@@ -99,7 +99,7 @@ PLACES = {
     "method_lent": "var c = C { x: 1 }\n    let k = K { n: 1 }\n    k.lend(^@c)\n",
     "receiver_method": "var c = C { x: 1 }\n    var d = C { x: 1 }\n    c.add(^@d)\n    0\n",
     "fn_pointer": "var c = C { x: 1 }\n    let f = mb\n    f(^@c)\n",
-    # #2417: `f` above is also the enclosing fn's name; `g` is no fn's.
+    # `f` above is also the enclosing fn's name; `g` is no fn's.
     "inferred_fn_pointer": "var c = C { x: 1 }\n    let g = mb\n    g(^@c)\n",
     "inferred_lent_fn_pointer": "var c = C { x: 1 }\n    let g = lb\n    g(^@c)\n",
     "let_slot": "var c = C { x: 1 }\n    let p: @&C = ^@c\n    0\n",
@@ -137,7 +137,7 @@ ALLOWED = {
                             "    var c = C { x: 1 }\n    wr(@c)\n    c.x\n", 3),
     "mutable_into_shared": ("fn rd(c: @C) -> i32\n    c.x\n\n",
                             "    var c = C { x: 3 }\n    rd(@&c)\n", 3),
-    # #2416: `@&x` is a `ptr` in ritz1, an `@T` slot is the i64 value model.
+    # `@&x` is a `ptr` in ritz1, an `@T` slot is the i64 value model.
     # W is 12 bytes, so it can't ride in a register either.
     "mutable_into_shared_large": ("fn rw(w: @W) -> i32\n    w.c.x + w.a[1]\n\n",
                                   "    var w = W { c: C { x: 1 }, a: [0, 2] }\n    rw(@&w)\n", 3),
@@ -154,7 +154,7 @@ ALLOWED = {
     "mutable_reference_receiver_into_shared": (
         "struct D\n    x: i32\n\nimpl D\n    fn rd(self: @D) -> i32\n        self.x\n\n",
         "    var d = D { x: 3 }\n    let m: @&D = @&d\n    m.rd()\n", 3),
-    # #2550: an address-of receiver is the place's own address.
+    # An address-of receiver is the place's own address.
     "mutable_address_receiver_into_shared": (
         "struct D\n    x: i32\n\nimpl D\n    fn rd(self: @D) -> i32\n        self.x\n\n",
         "    var d = D { x: 3 }\n    (@&d).rd()\n", 3),
@@ -172,12 +172,12 @@ ALLOWED = {
                              "    var c = C { x: 1 }\n    on(c)\n    c.x\n", 3),
     "pass_on_written": ("fn on(c:& C) -> i32\n    mb(@&c)\n\n",
                         "    var c = C { x: 1 }\n    on(c)\n    c.x\n", 3),
-    # #2417: an un-annotated `let f = mb` carries mb's signature, so the call
+    # An un-annotated `let f = mb` carries mb's signature, so the call
     # is typed (it was `call i64 %f(i64 ptr)`); in ritz0 it was "Unknown
-    # function: f" until #3034.
+    # function: f" in ritz0.
     "written_through_an_inferred_fn_local": (
         "", "    var c = C { x: 1 }\n    let f = mb\n    f(@&c)\n    c.x\n", 3),
-    # #3035: an un-annotated `let g = lb` keeps lb's `:&` slot, so it takes
+    # An un-annotated `let g = lb` keeps lb's `:&` slot, so it takes
     # `@&x` and a bare place as lb does.
     "written_through_an_inferred_lent_fn_local": (
         "", "    var c = C { x: 1 }\n    let g = lb\n    g(@&c)\n    c.x\n", 3),

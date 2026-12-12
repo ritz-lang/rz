@@ -193,7 +193,7 @@ def test_serial_logs_are_uploaded_on_pass_and_fail():
 
 # Writes $FAKE_SERIAL to the `-serial file:PATH` it was given. With
 # $FAKE_POWEROFF=1 it then exits 0, as QEMU does when the guest powers off
-# through ACPI (init's exit, AGAST #2755); otherwise it idles until killed
+# through ACPI (init's exit); otherwise it idles until killed
 # (the script stops QEMU once it has had POWEROFF_WAIT seconds after the
 # verdict, and `timeout` kills it otherwise). Every argv goes to $STUB_LOG.
 QEMU_STUB = r"""#!/usr/bin/env bash
@@ -223,7 +223,7 @@ open(out, "wb").close()
 """
 
 # A boot whose virtio-keyboard-pci came up and whose injected `sendkey a`
-# reached the kernel input queue and init (AGAST #3438).
+# reached the kernel input queue and init.
 KEY_OK = (
     r"  [OK] VirtIO input device\n"
     r"[test] input ... [virtio-input] event type=1 code=30 value=1\n"
@@ -232,71 +232,71 @@ KEY_OK = (
 SUITE_PASSED = r"[test] hello ... PASS (exit=0)\n  Results: 10 passed, 0 failed\n  ALL TESTS PASSED\n"
 # init runs nettools' ping, udp-send and udp-recv with no ring-2 net service:
 # each prints its NetAttach NoDev line between init's "[test] ..." and its
-# verdict, and exits 19 (AGAST #4751).
+# verdict, and exits 19.
 NET_TOOLS = ("ping", "udp-send", "udp-recv")
 NET_NODEV = "".join(
     rf"[test] {t} nodev ... {t}: NetAttach: Errno.NoDev (no network service) (-19)\nPASS (exit=19)\n"
     for t in NET_TOOLS
 )
-# indium's write_empty_test checked /var as well as /tmp (AGAST #4830).
+# indium's write_empty_test checked /var as well as /tmp.
 WRITE_EMPTY_OK = r"[test] write_empty_test ... [write_empty_test] PASS: /tmp and /var\nPASS (exit=0)\n"
-# indium's stat_test checked /var as well as /tmp (AGAST #4832).
+# indium's stat_test checked /var as well as /tmp.
 STAT_OK = r"[test] stat_test ... [stat_test] PASS: /tmp and /var\nPASS (exit=0)\n"
 # indium's fsync_test checked /var as well as /tmp.
 FSYNC_OK = r"[test] fsync_test ... [fsync_test] PASS: /tmp and /var\nPASS (exit=0)\n"
-# indium's dir_test listed /var as well as /tmp (AGAST #4947).
+# indium's dir_test listed /var as well as /tmp.
 DIR_OK = r"[test] dir_test ... [dir_test] PASS: /tmp and /var\nPASS (exit=0)\n"
 # indium's tmp_test: TMPDIR, the 01777 RAM-only /tmp, write/read/list/remove/rename
-# there (AGAST #4957). A first boot of its disk; a reboot adds "empty after
+# there. A first boot of its disk; a reboot adds "empty after
 # a reboot", which tools/test_tier1_boot.sh requires of grub-reboot and
 # kvm-reboot.
 TMP_OK = r"[test] tmp_test ... [tmp_test] PASS: /tmp write, read, list, remove, rename\nPASS (exit=0)\n"
 # indium's sys_test read /sys's proc, klog, cpu, mem and pci and was refused a
-# write, create, unlink and rename (AGAST #5096).
+# write, create, unlink and rename.
 SYS_OK = r"[test] sys_test ... [sys_test] PASS: /sys proc, klog, stat, cpu, mem, pci, read-only\nPASS (exit=0)\n"
 # indium's spread_test: six busy loops homed over every started CPU, each
-# killed where it ran (harland docs/SMP_USER.md §5, AGAST #5941).
+# killed where it ran (harland docs/SMP_USER.md §5).
 SPREAD_OK = r"[test] spread_test ... [spread_test] PASS: 6 loops on 4 CPUs\nPASS (exit=0)\n"
 # The native boot's virtio-blk is modern-only and offers 1024-entry queues;
-# the driver must take the MMIO transport and cap the queue (AGAST #3576).
+# the driver must take the MMIO transport and cap the queue.
 BLK_MODERN = r"[virtio-blk] Device 0 initialized (64 MB, modern, queue 256)\n"
 # The native boot's persistent store sits on a disk that answers every
-# request 100 ms late; it must still come up (AGAST #4078).
+# request 100 ms late; it must still come up.
 PERSIST_OK = r"\r  [OK] Persistent storage (0 blobs)\n"
-# init exits after the suite, and the kernel powers off (AGAST #2755).
+# init exits after the suite, and the kernel powers off.
 INIT_EXIT = r"[exit] init exited with code 0, powering off\n"
 # The kernel calibrated its LAPIC tick, and init's two /test/busy children
-# (Tier-1 `preempt`) ran side by side: their lines interleave (AGAST #3629).
+# (Tier-1 `preempt`) ran side by side: their lines interleave.
 TIMER_OK = r"[timer] LAPIC timer 62500000 Hz (bus/16, TSC-calibrated), periodic 100 Hz tick, initial count 625000\n"
 # A healthy pair alternates almost every step: eight steps each, 16 runs, and
-# the scheduler preempts on most ticks (AGAST #4332 added the counter check).
-# The run floor is 6, not 10 (AGAST #4438): a loaded host can pair the lines
+# the scheduler preempts on most ticks, which the counter check pins.
+# The run floor is 6, not 10: a loaded host can pair the lines
 # to 9 runs while preemption stays healthy, so the counter ratio is the real
 # invariant and 6 only has to separate that from the 2..4-run failure shapes.
 BUSY_OK = "".join(f"[busy A] {step}/8\n[busy B] {step}/8\n" for step in range(1, 9))
-# The ratio is contended ticks (two or more runnable) to preemptions (#4832).
+# The ratio is contended ticks (two or more runnable) to preemptions.
 SCHED_OK = "[sched] 356 ticks, 285 switches, 233 preemptions, 250 contended ticks\n"
-# The kernel's SMP syscall-stack self-test (AGAST #4192): all four CPUs were
+# The kernel's SMP syscall-stack self-test: all four CPUs were
 # in a ring-3 SYSCALL at once, each on its own per-CPU stack.
 SMP_OK = "[smp] syscall stacks OK: 4 CPUs in ring-3 SYSCALL at once, distinct per-CPU stacks and frames\n"
 # The BSP pinged each of the three APs over its mailbox and every pong came
-# back in order (AGAST #4879, SMP_USER.md §6).
+# back in order (SMP_USER.md §6).
 MBOX_OK = "".join(f"[mbox] round trip OK: cpu {k} answered 64 pings\n" for k in (1, 2, 3))
 # Each AP served the BSP's owner-side UNMAP, kept a tagged entry across its
-# own drop and had it invalidated at the next load (PCID, AGAST #4878), and
-# saw a KERNEL_INVLPG (AGAST #4880, SMP_USER.md §3, §6).
+# own drop and had it invalidated at the next load (PCID), and
+# saw a KERNEL_INVLPG (SMP_USER.md §3, §6).
 TLB_OK = "".join(f"[tlb] owner unmap OK: cpu {k} saw the unmap\n"
                  f"[tlb] lazy reload OK: cpu {k} saw the unmap\n"
                  f"[tlb] kernel invlpg OK: cpu {k} saw the unmap\n"
                  for k in (1, 2, 3))
 TLB_NONE = "[tlb] no APs for the owner unmap\n"
 # A process on the BSP and one pinned to the last AP (cpu 3) made forwarded
-# and local syscalls at once, every count exact (AGAST #4881, SMP_USER.md
+# and local syscalls at once, every count exact (SMP_USER.md
 # §6); at one CPU the pinned spawn fell back to the BSP.
 SMP_USER_OK = "[smp-user] concurrent syscalls OK: cpu0 100000 cpu3 100000, forwarded 100002\n"
 SMP_USER_NONE = "[smp-user] single CPU: pinned spawn ran on the BSP\n"
 # A process parked on the last AP was woken from the BSP and resumed on its
-# AP, then the reverse (AGAST #4881, SMP_USER.md §4, §6).
+# AP, then the reverse (SMP_USER.md §4, §6).
 SMP_WAKE_OK = "[smp-user] cross-CPU wake OK: woken on cpu 3 by cpu 0, on cpu 0 by cpu 3\n"
 # A spinner kept the last AP over 90% busy for a second while a quiet AP
 # stayed under 10% (/sys/cpu/<n>/busy_ns; SMP_USER.md §6, test (d)).
@@ -310,12 +310,12 @@ SMP_OK = SMP_OK + MBOX_OK + TLB_OK + SMP_USER_OK + SMP_WAKE_OK + SMP_CPUTIME_OK 
 PREEMPT_OK = TIMER_OK + BUSY_OK + SCHED_OK
 # The native ESP carries \\harland\\klog-dump, so the kernel dumps its crash
 # ring before init: the dump must be exactly the kernel's serial output up to
-# it, from the banner on (AGAST #1885).
-# The boot-test mode (AGAST #1887): the ESP's \\harland\\boot-test marker (GRUB:
+# it, from the banner on.
+# The boot-test mode: the ESP's \\harland\\boot-test marker (GRUB:
 # the `boot-test` cmdline word) makes the kernel run its self-tests, one
 # "[boot-test] PASS|FAIL <name>" line each and a summary. The gate requires
 # every name in BOOT_TESTS to pass, among them channel-close and
-# channel-debug-print, which the kernel used to skip as page faults.
+# channel-debug-print, which the kernel must not skip as page faults.
 BOOT_TESTS = (
     "cmdline", "vmm", "random", "crypto", "fde-layout", "fde-xts", "aes-ni", "higher-half", "heap", "ipc", "channel-close",
     "ipc-cap", "channel-debug-print",
@@ -328,8 +328,8 @@ BOOT_TEST_OK = "".join(f"[boot-test] PASS {t}\n" for t in BOOT_TESTS) + (
     f"[boot-test] {len(BOOT_TESTS)} passed, 0 failed\n"
 )
 KERNEL_BANNER = r"\n========================================\n    Hello from Harland!\n========================================\n"
-# The entropy verdict random_init_and_report logs before the self-tests
-# (AGAST #5596). The boot gate checks it against the CPU QEMU exposed.
+# The entropy verdict random_init_and_report logs before the self-tests.
+# The boot gate checks it against the CPU QEMU exposed.
 ENTROPY_OK = r"\r  [OK] Entropy source: RDRAND\n"
 ENTROPY_MIXED = r"\r  [OK] Entropy source: RDSEED+RDRAND (mixed)\n"
 ENTROPY_NONE = r"\r  [!!] Entropy source: none (GetRandom fails)\n"
@@ -349,15 +349,15 @@ def tree(tmp_path):
     tools = root / "projects" / "harland" / "tools"
     tools.mkdir(parents=True)
     shutil.copy(REPO / BOOT_SCRIPT, tools / "test_tier1_boot.sh")
-    # ...which sources the OS-image helper (AGAST #5062) and the shared
-    # socket-dir picker (AGAST #4282).
+    # ...which sources the OS-image helper and the shared
+    # socket-dir picker.
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
     (root / "projects/ritz/tools").mkdir(parents=True)
     shutil.copy(REPO / "projects/ritz/tools/sock_dir.sh", root / "projects/ritz/tools/sock_dir.sh")
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
-    # The fake harland.elf is not a real binary: the red-zone check (AGAST
-    # #4308) passes unless a test says otherwise.
+    # The fake harland.elf is not a real binary: the red-zone check
+    # passes unless a test says otherwise.
     (tools / "check_no_red_zone.py").write_text("import sys\nsys.exit(0)\n")
     # The OS build tool and the MANIFEST checker it and the boot use.
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
@@ -608,7 +608,7 @@ def _busy(seq: str) -> str:
     return "".join(out)
 
 
-# The Main Branch Validation failure of AGAST #4438: the two children were
+# The Main Branch Validation failure: the two children were
 # preempted (the [sched] counters are healthy) but each timeslice covered two
 # steps, so the lines paired ABBAABBA... for 9 runs instead of alternating for
 # 16. The interleave count is a relative-speed measure, not a preemption one.
@@ -1144,7 +1144,7 @@ def test_missing_build_output_is_a_failure_not_a_setup_error(tree):
 
 
 # --------------------------------------------------------------------------
-# The ritz0 image's boot (AGAST #6107): the gate's one image is ritz1's,
+# The ritz0 image's boot: the gate's one image is ritz1's,
 # booted in build-all; ritz0-os builds ritz0's and boots it with
 # COMPILER=ritz0, only in a compiler gate.  COMPILER makes the boot consume
 # out/<compiler>/<profile>/ read-only and refuse (os_build.py check) an image
@@ -1286,7 +1286,7 @@ def test_build_passes_the_compiler_to_the_os_build(tree):
 
 
 # --------------------------------------------------------------------------
-# Boot-test mode (AGAST #1887): the kernel's self-tests are asserted
+# Boot-test mode: the kernel's self-tests are asserted
 # --------------------------------------------------------------------------
 
 
@@ -1295,7 +1295,7 @@ def test_native_esp_carries_the_boot_test_marker(tree):
     r = _run(tree, PASSED)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "ESP ./harland/boot-test" in (tree["tmp"] / "stub.log").read_text()
-    # ...and \\harland\\smp-user, the boot test of processes on APs (#4881).
+    # ...and \\harland\\smp-user, the boot test of processes on APs.
     assert "ESP ./harland/smp-user" in (tree["tmp"] / "stub.log").read_text()
     # ...and \\harland\\cmdline, which isolates cpu 1 at four CPUs (F5).
     assert "ESP ./harland/cmdline" in (tree["tmp"] / "stub.log").read_text()

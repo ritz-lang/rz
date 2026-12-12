@@ -1,21 +1,21 @@
 #!/bin/bash
-# Self-test for server-example port isolation — AGAST #1535.
+# Self-test for server-example port isolation.
 #
-# 74_async_tiers, 75_tier2_uring and 76_tier3_http are servers.  They used to
+# 74_async_tiers, 75_tier2_uring and 76_tier3_http are servers.  They must not
 # bind hard-coded ports (9001, 9002, 8080).  With several rooms gating on one
-# host at once, the second regression.sh to reach 75_tier2_uring found 9002
-# taken, printed "Failed to bind" and exited 0.  compare_runs saw "stage 1 ran
-# forever, stage 3 terminated" and reported
+# host at once, the second regression.sh to reach 75_tier2_uring would find
+# 9002 taken, print "Failed to bind" and exit 0.  compare_runs would see "stage
+# 1 ran forever, stage 3 terminated" and report
 #
 #     ✗ 75_tier2_uring: termination behaviour changed (A non-terminating=1, B=0)
 #
 # That is a false red: the compiler did nothing wrong.  False reds teach people
 # to rerun until green, which is how real reds get lost.
 #
-# The fix has two halves, and this file pins both:
+# Two halves prevent that, and this file pins both:
 #
 #   1. Isolation.  regression.sh picks a free block of ports per run.  Since
-#      examples run in parallel (AGAST #1806) each server example gets its
+#      examples run in parallel each server example gets its
 #      own, base + its corpus index -- the same in every stage -- as
 #      RITZ_EXAMPLE_PORT in the fixed `env -i` environment.  Only examples
 #      that read RITZ_EXAMPLE_PORT get one, so 31_env/33_printenv print the
@@ -178,7 +178,7 @@ check "a real termination change is still reported as one" yes \
 #
 #    Source-level: running them needs a compiler, which is the suite this test
 #    stays out of.  What it pins is exactly the regression -- a fixed port
-#    creeping back in.  The concurrent end-to-end proof lives in the #1535
+#    creeping back in.  The concurrent end-to-end proof lives in every gate, which now runs them with a per-run port.
 #    commit and in every gate, which now runs them with a per-run port.
 # ---------------------------------------------------------------------------
 # The literal-port detector, shared with section 5.  A literal port
@@ -214,7 +214,7 @@ for ex in 74_async_tiers 75_tier2_uring 76_tier3_http tier5_async/50_http; do
         "$(grep -q 'RITZ_EXAMPLE_PORT' "$src" && echo yes || echo no)"
 done
 
-# The client/server self-tests (AGAST #1542, fixed by #3136): they need no
+# The client/server self-tests: they need no
 # outside port at all, so they bind port 0 and ask the kernel which one they
 # got.  No literal port, and their test.sh (run with the ambient env, not
 # env -i) passes none either.
@@ -271,7 +271,7 @@ check "no example script pins a fixed PORT without RITZ_EXAMPLE_PORT" "" \
 #
 #    The list in 4 rotted once already: tier5_async_50_http bound a fixed 8080
 #    and was never on it, so a host where anything else held 8080 failed the
-#    gate as an infrastructure error (AGAST #3136).  59_async_net and
+#    gate as an infrastructure error.  59_async_net and
 #    60_echo_server bound fixed 9876-9880 for their client/server self-tests and
 #    hung until the timeout when those were taken.  So this is a rule over the
 #    whole corpus, not a list: a literal port (1024-65535) assigned to a

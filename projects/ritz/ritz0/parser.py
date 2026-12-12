@@ -145,11 +145,11 @@ def _defer_escape(node, in_loop: bool) -> Optional[str]:
     return None
 
 
-# LARB R52 (AGAST #3409): the old union type and type-name pattern.
+# LARB R52: the old union type and type-name pattern.
 UNION_TYPE_REFUSED = ("`A | B` isn't a type: declare an enum with a payload "
                       "per kind (LANGUAGE_SPEC §3.8)")
 TYPE_PATTERN_REFUSED = "a type isn't a pattern"
-# AGAST #3794: `assert cond, "message"` takes a StrView literal, never c"...".
+# `assert cond, "message"` takes a StrView literal, never c"...".
 ASSERT_CSTRING_MESSAGE = 'an assert message is a "..." literal: drop the `c`'
 
 
@@ -161,33 +161,33 @@ class ParseError(Exception):
         super().__init__(f"{span}: {message}")
 
 
-# The attributes (LANGUAGE_SPEC §17, AGAST #1847): name -> (takes a
+# The attributes (LANGUAGE_SPEC §17): name -> (takes a
 # `= "value"`, item kinds it applies to). Everything else is an error; ritz1
 # keeps the same table in ritz1/src/ast_helpers.ritz.
 ATTRS = {
     "test": (False, ("fn",)),
-    # LANGUAGE_SPEC §17.1 (AGAST #5249): a benchmark. In bench mode
+    # LANGUAGE_SPEC §17.1: a benchmark. In bench mode
     # (--bench-table) the compiler emits its table for ritzunit's driver.
     "bench": (False, ("fn",)),
-    # LANGUAGE_SPEC §17.1 (AGAST #5230): a fuzz target. In fuzz mode
+    # LANGUAGE_SPEC §17.1: a fuzz target. In fuzz mode
     # (--fuzz-table) the compiler emits its table for ritzunit's driver.
     "fuzz": (False, ("fn",)),
-    # LANGUAGE_SPEC §17.1 (AGAST #1869): a fn that may `assert`, reporting
+    # LANGUAGE_SPEC §17.1: a fn that may `assert`, reporting
     # the calling [[test]] fn's location.
     "test_helper": (False, ("fn",)),
     # On an `impl`, the whole block exists only for that target.
     "target_os": (True, ("fn", "struct", "const", "impl")),
-    # LANGUAGE_SPEC §17.2 (AGAST #4117): the item exists only for one arch.
+    # LANGUAGE_SPEC §17.2: the item exists only for one arch.
     "target_arch": (True, ("fn", "struct", "const", "impl")),
     "packed": (False, ("struct",)),
     "naked": (False, ("fn",)),
     "inline": (False, ("fn",)),
     "always_inline": (False, ("fn",)),
     "noinline": (False, ("fn",)),
-    # LANGUAGE_SPEC §17.7 (AGAST #1879). On a `type` item only when the
+    # LANGUAGE_SPEC §17.7. On a `type` item only when the
     # alias names a fn type (parse_type_alias checks).
     "callconv": (True, ("fn", "extern fn", "type")),
-    # LANGUAGE_SPEC §17.8 (AGAST #2137): a call's result may not be
+    # LANGUAGE_SPEC §17.8: a call's result may not be
     # discarded (emitter_llvmlite.py _reject_discarded_must_use).
     "must_use": (False, ("fn",)),
 }
@@ -199,12 +199,12 @@ METHOD_REFUSED_ATTRS = ("test", "bench", "fuzz", "naked", "callconv")
 # `[[callconv = "<name>"]]` values. "c" is the default, written out.
 CALLCONVS = ("c", "win64")
 
-# The tail of every "can't be `= extern`" diagnostic (AGAST #1900). ritz1
+# The tail of every "can't be `= extern`" diagnostic. ritz1
 # prints the same words (ritz1/src/ast_helpers.ritz decl_refused).
 DECL_REFUSED = "cannot be declaration-only (= extern)"
 
-# LARB R46a (AGAST #3429, spec §2.2): inside ( [ { there is no layout, so no
-# block can open there.  ritz1 prints the same words (#3388).
+# LARB R46a (spec §2.2): inside ( [ { there is no layout, so no
+# block can open there.  ritz1 prints the same words.
 _OPENERS = {
     TokenType.LPAREN: "(",
     TokenType.LBRACKET: "[",
@@ -239,7 +239,7 @@ def _enclosing_brackets(tokens: List[Token]) -> dict:
     return found
 
 
-# Inline assembly (LANGUAGE_SPEC §18.6, AGAST #3396).  The architectures an
+# Inline assembly (LANGUAGE_SPEC §18.6).  The architectures an
 # `asm` block may name, and the x86_64 general registers a clause may pin or
 # clobber, by their 64-bit names (ritz1: ast_helpers.ritz asm_reg_index).
 ASM_ARCHES = ("x86_64",)
@@ -261,7 +261,7 @@ def _asm_reg(tok) -> str:
     return tok.value
 
 
-# LARB R53 (#3463): `usize` is another name for `u64`, and `isize` for `i64`.
+# LARB R53: `usize` is another name for `u64`, and `isize` for `i64`.
 # Every Ritz target is 64-bit, so they are the same types, not new ones. The
 # parser resolves the names where it reads a type, so no later pass sees them.
 TYPE_NAME_SYNONYMS = {'usize': 'u64', 'isize': 'i64'}
@@ -272,7 +272,7 @@ def resolve_type_name(name: str) -> str:
     return TYPE_NAME_SYNONYMS.get(name, name)
 
 
-# LARB R63 (#3485): `+%` `-%` `*%` and their `op=` forms are their plain
+# LARB R63: `+%` `-%` `*%` and their `op=` forms are their plain
 # operator with `wrapping=True` (ritz_ast.BinOp).
 _WRAPPING_OPS = {TokenType.PLUSPCT: '+', TokenType.MINUSPCT: '-', TokenType.STARPCT: '*'}
 _WRAPPING_ASSIGN_OPS = {TokenType.PLUSPCTEQ: '+', TokenType.MINUSPCTEQ: '-',
@@ -295,7 +295,7 @@ class Parser:
         # previous_token_list) (see _continue_after_operator).
         self._angle_splits: List[tuple] = []
         # Lines that continue an expression after a binary operator or `as`
-        # (LARB R46, AGAST #3387): they open and close no block.
+        # (LARB R46): they open and close no block.
         self._continuations: set = set()
         # `if` / `match` tokens inside ( [ { -> the innermost bracket (R46a).
         self._in_brackets = _enclosing_brackets(tokens)
@@ -393,7 +393,7 @@ class Parser:
         return self._advance()
 
     # ------------------------------------------------------------------
-    # Closing angle brackets (AGAST #1299)
+    # Closing angle brackets
     #
     # The lexer greedily merges `>>` into RSHIFT and `>=` into GEQ, so a
     # nested type-argument list like `Vec<Vec<i64>>` never presents two `>`
@@ -565,7 +565,7 @@ class Parser:
             # Lookahead: check if this looks like type args or a comparison
             # Type args: <T>, <*u8>, <&T>, <[T]>, <fn()>, <@T>, <@&T>
             # Comparison: < 0, < x + y, etc.
-            # `<dyn` is no comparison: parse_type refuses the `dyn` (#1620).
+            # `<dyn` is no comparison: parse_type refuses the `dyn`.
             if not self._peek_at(1, TokenType.IDENT, TokenType.STAR, TokenType.AMP,
                                   TokenType.LBRACKET, TokenType.FN, TokenType.GT,
                                   TokenType.AT, TokenType.AT_AMP, TokenType.LPAREN,
@@ -713,7 +713,7 @@ class Parser:
             exprs, specs = self._parse_interp_placeholders(expr_strs, lit.span)
             return [rast.InterpString(lit.span, parts, exprs, specs)]
         # `write(w, "...{x}...")` / `writeln(w, "...")`: the explicit Writer
-        # is the first argument, the literal the second (AGAST #202).
+        # is the first argument, the literal the second.
         if (isinstance(callee, rast.Ident)
                 and callee.name in ('write', 'writeln')
                 and len(args) == 2 and isinstance(args[1], rast.StringLit)
@@ -722,7 +722,7 @@ class Parser:
             parts, expr_strs = lit.interp
             exprs, specs = self._parse_interp_placeholders(expr_strs, lit.span)
             return [args[0], rast.InterpString(lit.span, parts, exprs, specs)]
-        # AGAST #1824: format_into(sink, "...") -- the same literal rules,
+        # format_into(sink, "...") -- the same literal rules,
         # on its second argument.
         if (isinstance(callee, rast.Ident) and callee.name == 'format_into'
                 and len(args) == 2 and isinstance(args[1], rast.StringLit)
@@ -767,7 +767,7 @@ class Parser:
 
         # Simple case: just an identifier (most common). A keyword is not one:
         # `{true}` is the bool literal and `{if}` a located parse error, not
-        # an Ident the emitter later fails to resolve (AGAST #1651).
+        # an Ident the emitter later fails to resolve.
         if expr_str.isidentifier() and expr_str not in KEYWORDS:
             return rast.Ident(parent_span, expr_str)
 
@@ -1039,12 +1039,12 @@ class Parser:
             ret = None
             if self._at(TokenType.ARROW):
                 self._advance()
-                # Undelimited: a `|` after it is the caller's (#2230).
+                # Undelimited: a `|` after it is the caller's.
                 ret = self._parse_type_primary()
             return rast.FnType(span, params, ret)
 
         # `dyn` is reserved: the language has no trait objects (LANGUAGE_SPEC
-        # §12.2, AGAST #1620). Refused at the token, in ritz1's words (#2298).
+        # §12.2). Refused at the token, in ritz1's words.
         if self._at(TokenType.DYN):
             raise ParseError("`dyn Trait` is not supported (AGAST #1620)", self._current().span)
 
@@ -1052,9 +1052,9 @@ class Parser:
         name_tok = self._expect(TokenType.IDENT, "Expected type name")
         name = name_tok.value
 
-        # `m.S`: there is no `module.item` access (LANGUAGE_SPEC §15.3,
-        # AGAST #2215).  It used to be joined into a type name nothing
-        # declares, which lowered to i8 and failed at the use, unlocated.
+        # `m.S`: there is no `module.item` access (LANGUAGE_SPEC §15.3).
+        # It is not joined into a type name nothing
+        # declares (that lowered to i8 and failed at the use, unlocated).
         if self._at(TokenType.DOT):
             parts = [name]
             while self._at(TokenType.DOT):
@@ -1070,7 +1070,7 @@ class Parser:
             name = f"{name}::{qualified_name}"
 
         # Generic args: Type<Arg1, Arg2>.  In a cast's target (`as`), `<` may
-        # equally be a comparison, so the list is read speculatively (#3124).
+        # equally be a comparison, so the list is read speculatively.
         if allow_type_args:
             args = self._parse_type_args()
         else:
@@ -1131,8 +1131,8 @@ class Parser:
         TokenType.PERCENT: 10,   # %
         # Ranges bind loosest of all the binary operators (as in Rust), so
         # `a..b + 1` is `a .. (b + 1)` and `0..n as usize` is `0 .. (n as usize)`.
-        # They used to bind *tighter* than arithmetic, which silently produced
-        # `(a..b) + 1` and forced every consumer to un-pick it.
+        # Binding *tighter* than arithmetic would silently produce
+        # `(a..b) + 1` and force every consumer to un-pick it.
         TokenType.DOTDOT: 1,     # ..
         TokenType.DOTDOTEQ: 1,   # ..=
         TokenType.AS: 12,        # as (type cast) - high precedence
@@ -1154,7 +1154,7 @@ class Parser:
         # Block expressions (if, match) don't participate in infix parsing
         # They naturally terminate at their closing block, so we shouldn't
         # look for infix operators like * which would be parsed as multiplication.
-        # A parenthesised one is a grouped primary and does (AGAST #4163):
+        # A parenthesised one is a grouped primary and does:
         # `(if c then a else b) * 2` multiplies.  The grouped primary hands
         # back the inner node itself, so the `(` is what tells them apart.
         if isinstance(left, (rast.If, rast.Match)) and not grouped:
@@ -1165,7 +1165,7 @@ class Parser:
             # in a DEDENT with no NEWLINE after it, so the next line's first
             # token comes straight after it.  That line is a new statement
             # (§2.2: a line that doesn't end in an operator ends it), even
-            # when it starts with `-` or `*` (AGAST #3435).
+            # when it starts with `-` or `*`.
             if self.pos > 0 and self.tokens[self.pos - 1].type == TokenType.DEDENT:
                 break
 
@@ -1184,7 +1184,7 @@ class Parser:
                 # Cast expression: expr as Type
                 # Don't allow type args to avoid ambiguity: `x as i64 < y`
                 # should parse as (x as i64) < y, not x as i64<y>.  A `|`
-                # after the type is a bitwise or (#3409).
+                # after the type is a bitwise or.
                 target_type = self._parse_type_primary(allow_type_args=False)
                 left = rast.Cast(left.span, left, target_type, op_tok.span)
             elif op_tok.type == TokenType.DOTDOT:
@@ -1329,14 +1329,14 @@ class Parser:
                 if (isinstance(expr, rast.Ident) and expr.name == 'sizeof'
                         and self._at(TokenType.LBRACKET)):
                     # `sizeof([8]u8)`: an array type can't parse as an
-                    # expression (AGAST #2124), so read it as a type.
+                    # expression, so read it as a type.
                     ty_start = self._peek().span
                     args.append(rast.TypeExpr(ty_start, self.parse_type()))
                 elif (isinstance(expr, rast.Ident) and expr.name == 'sizeof'
                         and self._at(TokenType.IDENT)
                         and self._peek(1).type == TokenType.LT
                         and (sized := self._try_parse_sizeof_generic_type()) is not None):
-                    # `sizeof(Box<i64>)` (AGAST #3268): a generic instance
+                    # `sizeof(Box<i64>)`: a generic instance
                     # is a type, not `Box < i64 >` comparisons.
                     args.append(sized)
                 elif (isinstance(expr, rast.Ident) and expr.name == 'sizeof'
@@ -1411,7 +1411,7 @@ class Parser:
                 if self._at(TokenType.INT):
                     field_tok = self._advance()
                     field_name = str(field_tok.value)
-                    # At the number: `h.0` of a struct is refused there (#3233).
+                    # At the number: `h.0` of a struct is refused there.
                     expr = rast.Field(expr.span, expr, field_name, field_tok.span)
                 else:
                     field_tok = self._expect(TokenType.IDENT)
@@ -1445,7 +1445,7 @@ class Parser:
                           and self._at_named_fields()):
                         # `Msg.SetViewport { width: 1, height: 2 }`: a
                         # qualified named variant literal (docs/ENUM_VARIANTS.md
-                        # §5, AGAST #4275); named_variants.py makes it
+                        # §5); named_variants.py makes it
                         # `Msg.SetViewport(1, 2)`.
                         fields = self._parse_struct_lit_fields()
                         expr = rast.StructLit(expr.span, field_tok.value, fields,
@@ -1508,8 +1508,8 @@ class Parser:
             self._advance()
             return rast.CStringLit(span, tok.value)
 
-        # Note: s"..." (SPAN_STRING) was removed in AGAST #98 — bare "..."
-        # now produces StrView which is layout-compatible.
+        # s"..." (SPAN_STRING) is not a literal: bare "..."
+        # produces StrView which is layout-compatible.
 
         # Character literal (u8)
         if self._at(TokenType.CHAR):
@@ -1750,7 +1750,7 @@ class Parser:
         """
         span = self._current().span
         pattern = self.parse_pattern()
-        # An or-pattern, `A | B | C =>` (§8.2, AGAST #4450).  What each
+        # An or-pattern, `A | B | C =>` (§8.2).  What each
         # alternative may be depends on the scrutinee, so the emitter judges
         # them (_refuse_or_alternatives).
         if self._at(TokenType.PIPE):
@@ -1763,7 +1763,7 @@ class Parser:
         # Match-arm guards (`n if n == 4 => ...`) are not part of the language
         # (docs/LANGUAGE_SPEC.md; ritz1 does not parse them). ritz0 once parsed
         # them, but the emitter ignored the guard and always took the arm, a
-        # silent miscompile (AGAST #1939). Refuse them until they are specified.
+        # silent miscompile. Refuse them until they are specified.
         if self._at(TokenType.IF):
             raise ParseError(
                 "match-arm guards (`pattern if cond => ...`) are not supported; "
@@ -1786,7 +1786,7 @@ class Parser:
         else:
             # Single line: parse expression or control flow statement
             body = self.parse_match_arm_body()
-            # The arm's statement ends its line too (AGAST #4283).
+            # The arm's statement ends its line too.
             self._expect_stmt_end()
             # Skip newline after arm body
             self._skip_newlines()
@@ -1852,7 +1852,7 @@ class Parser:
             val = self._advance().value
             return rast.LitPattern(span, val)
         # A char literal is u8 (§2.6), so a char pattern is an integer literal
-        # pattern typed u8 (LARB R72, AGAST #4196). It keeps the mark so the
+        # pattern typed u8 (LARB R72). It keeps the mark so the
         # emitter can refuse it on a non-u8 scrutinee.
         if self._at(TokenType.CHAR):
             val = self._advance().value
@@ -1864,7 +1864,7 @@ class Parser:
             self._advance()
             return rast.LitPattern(span, False)
 
-        # A type isn't a pattern (LARB R52, AGAST #3409): `*T`, `&T` and a
+        # A type isn't a pattern (LARB R52): `*T`, `&T` and a
         # primitive type name were the union arms of `match v` on a removed
         # `A | B` type.  Refused at the pattern.
         if self._at(TokenType.STAR, TokenType.AMP):
@@ -1904,7 +1904,7 @@ class Parser:
                 return rast.VariantPattern(span, name, fields, qualifier)
 
             # Named struct-variant pattern: `V { a, b }` / `Type.V { a, b }`
-            # (docs/ENUM_VARIANTS.md §4, AGAST #4187).  Each name binds the
+            # (docs/ENUM_VARIANTS.md §4).  Each name binds the
             # field of that name; named_variants.py maps them to positions.
             if self._at(TokenType.LBRACE):
                 self._advance()
@@ -2005,7 +2005,7 @@ class Parser:
             message = None
             # Optional message: `assert x, "error message"`.  The message is
             # a "..." (StrView) literal only: a c"..." message is C in Ritz
-            # clothing (AGAST #3794), refused at the literal in the wording
+            # clothing, refused at the literal in the wording
             # ritz1 uses (ASSERT_CSTRING_MESSAGE).
             if self._at(TokenType.COMMA):
                 self._advance()
@@ -2584,7 +2584,7 @@ class Parser:
             ret_type = self.parse_type()
 
         if self._at(TokenType.EQ) and self._peek_at(1, TokenType.EXTERN):
-            # Declaration only (LANGUAGE_SPEC §5.3, AGAST #1900).
+            # Declaration only (LANGUAGE_SPEC §5.3).
             self._advance()
             self._advance()
             if not self._at(TokenType.NEWLINE, TokenType.EOF, TokenType.DEDENT):
@@ -2611,8 +2611,8 @@ class Parser:
         body = self.parse_block()
         if any(a.name == "naked" for a in attrs):
             # No prologue means no frame: the body is asm that returns by
-            # itself. Anything else used to be dropped by the emitter in
-            # silence (#1847).
+            # itself. Anything else would be dropped by the emitter in
+            # silence.
             self._check_naked_asm(body)
         return rast.FnDef(span, name_tok.value, params, ret_type, body, attrs,
                           is_async=is_async, is_pub=is_pub,
@@ -2689,8 +2689,8 @@ class Parser:
                 field_name = self._expect(TokenType.IDENT)
                 # Support :& for struct fields: it wraps the type in a RefType
                 # (mutable reference).  `:=` is a parameter modifier, not a
-                # field form, and is refused here at the `:=` like ritz1
-                # (#4456); a field is written `pos: i64`.
+                # field form, and is refused here at the `:=` like ritz1;
+                # a field is written `pos: i64`.
                 wrap_ref = False
                 if self._at(TokenType.COLON_AMP):
                     self._advance()
@@ -2786,9 +2786,9 @@ class Parser:
                     while not self._at(TokenType.DEDENT, TokenType.EOF):
                         field_name = self._expect(TokenType.IDENT)
                         # `name:& T` is a borrow field, wrapped in a RefType
-                        # exactly as in a struct body (#2040).  `:=` is not a
+                        # exactly as in a struct body.  `:=` is not a
                         # field form and is refused at the `:=` like ritz1,
-                        # same shape as a struct body (#4456).
+                        # same shape as a struct body.
                         wrap_ref = self._at(TokenType.COLON_AMP)
                         if wrap_ref:
                             self._advance()
@@ -2996,7 +2996,7 @@ class Parser:
         key_start = self.pos
         name = self._expect(TokenType.IDENT).value
         if self._at(TokenType.LT):
-            # AGAST #3813: no generic aliases. Name the construct at the
+            # no generic aliases. Name the construct at the
             # `<` instead of the bare "Expected EQ, got LT".
             lt = self._current()
             params = []
@@ -3131,7 +3131,7 @@ class Parser:
             if impl_type is not None:
                 trait_args = impl_type.args   # `impl Conv<i64> for S` (§12.3)
             if self._at(TokenType.STAR):
-                # LARB R36's revisit (AGAST #4294): `impl Trait for *u8` is a
+                # LARB R36's revisit: `impl Trait for *u8` is a
                 # trait impl on a built-in pointer type.  The checker admits it
                 # only in the trait's file; the impl's symbol uses `ptr_u8`,
                 # since `*` can't appear in an LLVM symbol name.  The spelling
@@ -3193,7 +3193,7 @@ class Parser:
                 is_async = True
             method = self.parse_fn(attrs, is_async=is_async, is_pub=method_is_pub,
                                    impl_type=self_type, start=method_start)
-            # AGAST #2258: `Self` in an impl method's signature is the impl's
+            # `Self` in an impl method's signature is the impl's
             # type. Nothing downstream resolved the name, so `self:= Self`
             # lowered as i8 and crashed the emitter, and MoveTypes didn't see
             # a `self: Self` as move-only. Spelled out here, every pass sees
@@ -3203,7 +3203,7 @@ class Parser:
                 param.type = spell_self.apply(param.type)
             if method.ret_type is not None:
                 method.ret_type = spell_self.apply(method.ret_type)
-            # AGAST #1902: a method's own `<...>` is never instantiated (the
+            # a method's own `<...>` is never instantiated (the
             # emitter erased T, e.g. to i8, and `b.m<i32>(x)` crashed), and
             # LANGUAGE_SPEC does not specify them. ritz1 rejects them too
             # (ast_helpers.ritz impl_block_new). The impl's params are fine.
@@ -3227,7 +3227,7 @@ class Parser:
         # LANGUAGE_SPEC §15.2: a trait impl's methods need no `pub`; they are
         # reachable wherever the trait is. A generic over the trait in another
         # file (ritzlib.fmt's `fmt_show<T>` calling a user's `Point.show`)
-        # calls them from there (AGAST #201, test_trait_impl_method_reach.py).
+        # calls them from there (test_trait_impl_method_reach.py).
         if trait_name is not None:
             for method in methods:
                 method.is_pub = True
@@ -3236,7 +3236,7 @@ class Parser:
                                type_param_bounds=type_param_bounds, trait_args=trait_args)
         if trait_name is not None:
             block.trait_span = first_tok.span   # §7.7's impl errors are located there
-        # Where the target's name is: "unknown type" is located there (#3264).
+        # Where the target's name is: "unknown type" is located there.
         block.type_span = type_tok.span if trait_name is not None else first_tok.span
         return block
 
@@ -3246,7 +3246,7 @@ class Parser:
         attrs = self.parse_attrs()
 
         # Check for 'pub' keyword (visibility marker)
-        start = self._current().span  # a fn starts at `pub`/`async` (#3953)
+        start = self._current().span  # a fn starts at `pub`/`async`
         is_pub = False
         if self._at(TokenType.PUB):
             is_pub = True
@@ -3344,7 +3344,7 @@ class Parser:
 
 
 # ============================================================================
-# Enum discriminants (LANGUAGE_SPEC §10.4, AGAST #1880)
+# Enum discriminants (LANGUAGE_SPEC §10.4)
 # ============================================================================
 #
 # ritz1 enforces the same rules with the same messages (ast_helpers.ritz,

@@ -118,7 +118,7 @@ fn f(w: *W<W<dyn Speak>>) -> i32
 }
 
 # "Parse error: <file>:<line>:<col>: <message>" (ritz0) or
-# "<file>:<line>:<col>: error: <message>" (ritz1, diag.ritz, AGAST #3445).
+# "<file>:<line>:<col>: error: <message>" (ritz1, diag.ritz).
 DIAG = {
     "ritz0": re.compile(r"^Parse error: (.+?):(\d+):(\d+): (.*)$"),
     "ritz1_bootstrap": re.compile(r"^(.+?):(\d+):(\d+): error: (.*)$"),

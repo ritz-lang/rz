@@ -52,7 +52,7 @@ trait Speak
 
 # name -> (built-in type, program after PRELUDE).  `^` marks the `impl`.
 ROWS = {
-    # The ticket's program (#3125): a counting `is_empty` the call never reached.
+    # The ticket's program: a counting `is_empty` the call never reached.
     "span_inherent_u8": ("Span", """\
 ^impl Span<u8>
     fn is_empty(self: @Span<u8>) -> bool
@@ -119,7 +119,7 @@ def test_impl_on_builtin_type_refused(request, tmp_path, compiler, row):
 
 # A module's own enum of a built-in's name is ordinary: check_builtin_impls
 # lets its impl through.  These rows compiled `impl Option<i32>`, one
-# instantiation, without calling it; LARB R65 (#3493 ritz0, #3494 ritz1)
+# instantiation, without calling it; LARB R65 (ritz0 and ritz1)
 # refuses that shape on any type, so they are now R65's refusal rows, past
 # this file's check.
 DECLARED = {

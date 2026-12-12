@@ -35,7 +35,7 @@ REPORT_SCRIPT = REPO_ROOT / ".github" / "scripts" / "report_builder_failure.py"
 PACKAGE_EPICS = {"deckard": 5181, "z8": 5183}
 
 #: Packages still on the K0/Y0/Z0 skeleton: an ArgSpec wiring -h/--help and
-#: -V/--version. deckard outgrew it at DM1 (AGAST #5202): its entry point
+#: -V/--version. deckard outgrew it at DM1: its entry point
 #: parses git subcommands itself, with no ArgSpec.
 SKELETON_PACKAGES = ("z8",)
 
@@ -91,7 +91,7 @@ def test_each_skeleton_package_wires_the_help_and_version_switches(name):
     if 'switch(\'h\', "help"' in main:
         assert 'switch(\'V\', "version"' in main
         return
-    # A package that has grown its own CLI module (z8 #5312)
+    # A package that has its own CLI module (z8)
     # keeps the switches there and delegates from main; check that module.
     cli = pkg / "lib" / "cli.ritz"
     assert cli.is_file(), (
@@ -216,7 +216,7 @@ def test_the_first_failing_test_comes_from_the_captured_run_log():
     assert reporter.first_failed_in_log("no summary line here") is None
 
 
-# --- AGAST #5235: filing the report -----------------------------------------
+# --- filing the report -----------------------------------------
 #
 # Filing is one HTTP exchange against the AGAST REST API: search by dedup key,
 # PATCH the task that carries it or POST a new one under project 1 and the

@@ -67,7 +67,7 @@ def _compile(request, compiler, tmp_path, source):
     else:
         request.getfixturevalue("ritz1_bin")
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=tmp_path,
                               env=env, capture_output=True, text=True, timeout=300, check=False)
@@ -83,7 +83,7 @@ def test_string_literal_without_the_import_is_a_located_error(request, tmp_path,
     assert proc.returncode != 0, f"{compiler} accepted {name}:\n{out[-1500:]}"
     assert not ll.exists(), f"{compiler} wrote IR for {name}"
     assert "Traceback" not in out, out
-    # One diagnostic, at the type (AGAST #3932).
+    # One diagnostic, at the type.
     errors = [ln for ln in out.splitlines() if "error" in ln.lower()]
     assert len(errors) == 1, f"{compiler}, {name}:\n{out[-1500:]}"
     assert "unit.ritz:2:12:" in errors[0], f"{compiler}, {name}:\n{out[-1500:]}"

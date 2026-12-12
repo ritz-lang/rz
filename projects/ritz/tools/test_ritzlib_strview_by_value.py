@@ -27,12 +27,12 @@ ALLOWED = {
         "the pointer form of env_get by design; by value it would be env_get"
     ),
     # A trait impl's signature is the trait's: Hash and Eq take `@Self`, so
-    # a generic HashMap can call them on any K (#1858).
+    # a generic HashMap can call them on any K.
     ("hash.ritz", "hash", "self"): "impl Hash for StrView: the trait's @Self",
     ("hash.ritz", "equals", "self"): "impl Eq for StrView: the trait's @Self",
     ("hash.ritz", "equals", "other"): "impl Eq for StrView: the trait's @Self",
-    # Display/Debug declare `self: @Self` (LARB #4016), so the StrView impls
-    # must spell it `@StrView`; the value is still only read (#4294).
+    # Display/Debug declare `self: @Self`, so the StrView impls
+    # must spell it `@StrView`; the value is still only read.
     ("fmt/display.ritz", "show", "self"): "impl Display for StrView: the trait's @Self",
     ("fmt/display.ritz", "show_debug", "self"): "impl Debug for StrView: the trait's @Self",
 }
@@ -76,7 +76,7 @@ def test_allowlist_has_no_stale_entries():
     assert not stale, f"allowlisted params no longer exist; drop them: {stale}"
 
 
-# tome and spire took the same rewrite (#3155): their lib/ and test/ trees.
+# tome and spire took the same rewrite: their lib/ and test/ trees.
 PROJECTS = RITZLIB.parent.parent
 PACKAGES = ("tome", "spire")
 

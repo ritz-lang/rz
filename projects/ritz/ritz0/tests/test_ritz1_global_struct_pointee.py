@@ -35,7 +35,7 @@ def _arr(n: int, k: int) -> str:
 
 
 SHAPES = {
-    # The ticket's repro (#2359).
+    # The ticket's repro.
     "ptr_deref_add": ("var g_p: *D = null\n", _arr(2, 1)
                       + "    g_p = @arr[0]\n    let d: D = *(g_p + 1)\n    return (d.a + d.b) as i32\n"),
     # `g + i` strides sizeof(D), chained and subtracted.

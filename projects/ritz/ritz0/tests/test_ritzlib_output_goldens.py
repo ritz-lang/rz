@@ -27,10 +27,10 @@ import pytest
 
 from test_ritz1_builtin_struct_shadow import RITZ_ROOT
 
-# xdist_group("tree") (AGAST #1804): build.py without --no-cache reads and writes the
+# xdist_group("tree"): build.py without --no-cache reads and writes the
 # shared projects/ritz/.ritz-cache{,-ritz1}.  Tests in the group
 # run on one xdist worker, one at a time; see conftest.py.
-# Every test compiles and runs programs, so the module is integration (AGAST #1805).
+# Every test compiles and runs programs, so the module is integration.
 pytestmark = [pytest.mark.xdist_group("tree"), pytest.mark.integration]
 
 
@@ -78,7 +78,7 @@ def _check(exe: Path, args, env_extra, want_rc, want_out, want_err, label):
 
 
 # ---------------------------------------------------------------------------
-# ritzlib/timer.ritz, iovec.ritz (ritz0 and ritz1, #1684)
+# ritzlib/timer.ritz, iovec.ritz (ritz0 and ritz1)
 # ---------------------------------------------------------------------------
 
 
@@ -111,7 +111,7 @@ def _printers_program() -> str:
 
 def _printers_cases(compiler: str) -> dict:
     """case -> stdout (every case exits 0 with empty stderr)."""
-    # Both compilers size "...µs" by its UTF-8 bytes (#1694).
+    # Both compilers size "...µs" by its UTF-8 bytes.
     us = "µs"
     return {
         "1": (

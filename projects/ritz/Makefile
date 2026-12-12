@@ -23,12 +23,12 @@ VALGRIND ?= valgrind --error-exitcode=1 --leak-check=full -q
 ROOT := $(shell pwd)
 export RITZ_PATH := $(ROOT)
 
-# -j level for every ritz1 build (AGAST #1802): RITZ1_JOBS, else min(nproc, 8).
-# The #1659 .d files make -j safe; a cold bootstrap goes 278 s -> 101 s with
+# -j level for every ritz1 build: RITZ1_JOBS, else min(nproc, 8).
+# The .d files make -j safe; a cold bootstrap goes 278 s -> 101 s with
 # byte-identical binaries.  See scripts/ritz1-jobs.sh for why it is a cap.
 RITZ1_J := $(shell RITZ1_JOBS='$(RITZ1_JOBS)' sh scripts/ritz1-jobs.sh)
 
-# The gate's -j for every tool that takes one (AGAST #4971): run-gate.sh sets
+# The gate's -j for every tool that takes one: run-gate.sh sets
 # RZ_GATE_JOBS from host.env (.claude/host-env.sh).  Unset, it is empty and
 # each tool keeps its own default (check_doc_examples 8, ritz1_unit 4, rz.toml
 # [build] max_jobs, ...).  The knobs with names of their own (RITZ1_JOBS,
@@ -38,12 +38,12 @@ GATE_J := $(if $(RZ_GATE_JOBS),-j $(RZ_GATE_JOBS))
 all: test
 
 # Run everything
-# AGAST #98: check-no-s-strings runs first so any resurrected s"..." literal
+# check-no-s-strings runs first so any resurrected s"..." literal
 # fails CI before we burn compile cycles on it.
 test: check-no-s-strings check-compiler-names check-doc-examples check-manifest-spec unit tools-unit harness-selftest ritz ritz1_bootstrap examples
 	@echo "✓ All tests passed!"
 
-# AGAST #98 guard: ensure no s"..." span-string literals leak back in.
+# Guard: ensure no s"..." span-string literals leak back in.
 # The prefix was removed after bare "..." was flipped to StrView (same
 # { ptr, len } shape), so any new s"..." is either dead syntax or a
 # regression. docs/archive/ is excluded (frozen snapshots).
@@ -51,7 +51,7 @@ check-no-s-strings:
 	@echo "=== Checking no s\"...\" literals remain ==="
 	@$(PYTHON) tools/check_no_s_strings.py .
 
-# AGAST #5068: the self-hosted compiler was renamed to ritz1. Its retired
+# the self-hosted compiler was renamed to ritz1. Its retired
 # name survives for one release as the --compiler alias (compiler_names.py)
 # and in frozen history docs; a live use anywhere else is a stale name that
 # may silently select the wrong compiler.
@@ -60,7 +60,7 @@ check-compiler-names:
 	@echo "=== Checking compiler names ==="
 	@$(PYTHON) tools/check_compiler_names.py
 
-# AGAST #1311 guard: every fenced ```ritz block in the language documentation
+# Guard: every fenced ```ritz block in the language documentation
 # is compiled by ritz0. The docs linked from the top-level README spent seven
 # months teaching `let mut`, `&T` and `String::from` — syntax the compiler
 # rejects, in one case with a bespoke migration diagnostic we wrote and then
@@ -81,17 +81,17 @@ check-doc-examples:
 	@echo "=== Compiling documentation examples ==="
 	@$(PYTHON) tools/check_doc_examples.py $(GATE_J) $(DOC_EXAMPLE_DOCS)
 
-# AGAST #3928. The same documents under ritz1_bootstrap and ritz1: a doc
-# example ritz0 accepts and ritz1 refuses (or miscompiles) used to pass the
+# The same documents under ritz1_bootstrap and ritz1: a doc
+# example ritz0 accepts and ritz1 refuses (or miscompiles) must fail the
 # gate. Known ritz1 failures are gate = "doc" entries in the workspace's
-# known-failures/<ticket>.toml (#3963, #1834). ~1 s per compiler once built.
+# known-failures/<ticket>.toml. ~1 s per compiler once built.
 .PHONY: check-doc-examples-ritz1
 check-doc-examples-ritz1: ritz1-bootstrap
 	@$(PYTHON) tools/check_doc_examples.py $(GATE_J) --compiler ritz1_bootstrap $(DOC_EXAMPLE_DOCS)
 	@$(PYTHON) tools/check_doc_examples.py $(GATE_J) --compiler ritz1 $(DOC_EXAMPLE_DOCS)
 
 # docs/RITZ_TOML_SPEC.md is generated from manifest.py's schema, the one rz
-# and build.py validate every ritz.toml / rz.toml against (AGAST #1837).
+# and build.py validate every ritz.toml / rz.toml against.
 # `manifest-spec` regenerates it; `check-manifest-spec` (CI) fails on drift
 # and prints the diff.
 .PHONY: manifest-spec check-manifest-spec
@@ -107,7 +107,7 @@ check-manifest-spec:
 # make or by CI. A guard whose own tests do not run is a guard on the honour
 # system.
 #
-# Parallel like `unit` below, with the same PYTEST_J knob (AGAST #2792: 312 s
+# Parallel like `unit` below, with the same PYTEST_J knob (312 s
 # serial in the gate).  A test that writes a fixed path another test uses must
 # make that write safe (atomic rename, private tmp dir) or, failing that, take
 # an xdist_group mark, which --dist loadgroup honours.
@@ -121,12 +121,12 @@ tools-unit:
 # kind-ladder ratchet, the ritz0/ritzgen/grammar source checks and the
 # down-only pins (test_standard_callers.py).  A subset of tools-unit (~15 s
 # vs ~4-6 min), run by every room's pre-REAP smoke
-# (.claude/skills/rz-iterate/smoke-plan.sh; AGAST #4587: train 814a64f4 went
-# red on test_ritz1_kind_match.py, which it never ran) and on each train tip
-# before it gates (`train.sh precheck`, AGAST #4672).  A new source-reading
+# (.claude/skills/rz-iterate/smoke-plan.sh; it covers
+# test_ritz1_kind_match.py, among others) and on each train tip
+# before it gates (`train.sh precheck`).  A new source-reading
 # test or pin belongs under one of these names.
 #
-# Not test_ritz1_incremental_deps.py (AGAST #4672): it builds ritz1 four
+# Not test_ritz1_incremental_deps.py: it builds ritz1 four
 # times, ~50 s, and is a build test, not a source ratchet.  tools-unit runs it.
 TOOLS_RATCHETS = tools/test_ritz1_*.py tools/test_ritz0_*.py \
 	tools/test_grammar_*.py tools/test_enum_ast_nodes.py tools/test_corpus_parses.py \
@@ -134,35 +134,35 @@ TOOLS_RATCHETS = tools/test_ritz1_*.py tools/test_ritz0_*.py \
 	tools/test_standard_pins/*.py tools/test_tools_no_package_builds.py \
 	tools/test_undefined_names.py
 TOOLS_RATCHETS_OUT = tools/test_ritz1_incremental_deps.py
-# tools/test_tools_no_package_builds.py (AGAST #5098) joins them: it reads
+# tools/test_tools_no_package_builds.py joins them: it reads
 # tools/ sources to keep a package build out of the unit suite, and running it
 # in every room's smoke and the train precheck catches the next one before a
 # gate rather than as a false-red train.
-# tools/test_undefined_names.py (AGAST #5692) is ruff's F821 over every
+# tools/test_undefined_names.py is ruff's F821 over every
 # projects/*/tools/*.py: a harness tool calling a name another car removed
 # died on a NameError eight minutes into a Prism boot (train 6).  <1 s.
 #
-# tools/test_standard_pins/ (AGAST #4904): the down-only C-shape pins over
-# ritzlib sources (test_cshape_*.py) ran in tools-unit alone, so #4820's car
+# tools/test_standard_pins/: the down-only C-shape pins over
+# ritzlib sources (test_cshape_*.py) ran in tools-unit alone, so a car
 # (72>71, 83>82) passed precheck and turned train-3-3bd3947b7953-1 red at
 # [tools/ unit tests].  All 35 files, ~10 s on 4 workers at load ~20: the
 # cshape files alone cost the same (one report of the tree).
 #
-# Plus tree guards by node id, not whole files (AGAST #4902): #4773's car
+# Plus tree guards by node id, not whole files: a car
 # tracked ritz1/src/monomorph.ritz.orig and its ritz1-only smoke never ran
 # tools-unit, so the train gate was first to see it.  ~3.3 s on one worker
 # (the liveness walk ~3 s), in the half that finishes first: measured on
 # huburght, the tools half ended 15-35 s before the ritz0 half.  tools-unit
 # still runs both.
 #
-# Two more (AGAST #4907): #4833 (projects/buddhafinger) passed its smoke
+# Two more: a buddhafinger change passed its smoke
 # check, then turned train cf246290 red at [tools/ unit tests] on these same
 # class of guard - a buddhafinger-only diff plans tools-ratchets, not
 # tools-unit (pkg:buddhafinger covers the build; nothing in the path rules
 # names tools-unit), so neither guard ran until the train gate.  Both scan
 # the whole tree in well under a second alone.
 #
-# Plus the rest of the class an #4907 audit found: every other tools/
+# Plus the rest of the class an audit found: every other tools/
 # test_*.py test that reads tracked files across projects/ (not just
 # compiler sources), needs no build, and runs in low seconds alone - the
 # repo-wide siblings of test_no_merge_or_editor_leftovers_tracked in
@@ -193,7 +193,7 @@ TOOLS_RATCHETS_NODES = tools/test_project_root_hygiene.py::test_no_merge_or_edit
 	tools/test_ticket_refs.py::test_real_tree_within_pins
 
 #
-# The ratchets under ritz0/tests run too (AGAST #4622: train 2026-11-24 went
+# The ratchets under ritz0/tests run too (train 2026-11-24 went
 # red on test_ritz1_sema_walk_layout.py, which this target never collected).
 # They are picked by rule, not by list, so a new one cannot drift out:
 # `-m inproc` (ritz0/conftest.py item 13) is every ritz0 test that is not
@@ -201,12 +201,12 @@ TOOLS_RATCHETS_NODES = tools/test_project_root_hygiene.py::test_no_merge_or_edit
 # nothing (spawn_guard, item 9).  ~2400 tests: ~60 s serial, so they run
 # under xdist with --no-ritz1-build (item 14), which keeps the controller
 # from building ritz1 first (item 4).  A separate pytest from tools/ (the
-# read guard, #4032, fails tools tests in a ritz0 session), and run alongside
+# read guard fails tools tests in a ritz0 session), and run alongside
 # it, so the target takes about as long as the slower half; each half gets
 # half the cores (RATCHETS_J; not PYTEST_J, which sizes ONE suite).  ~15 s on
-# omegalisk idle (AGAST #4672; ~65 s before).
+# omegalisk idle (~65 s before).
 # tools/test_ritz0_source_ratchets.py holds the target to this.  The CPU rule
-# is capped by the cgroup memory limit (AGAST #5076): two pools of 24 workers
+# is capped by the cgroup memory limit: two pools of 24 workers
 # at 250-450 MB each OOM-killed a 5G room.  See tools/job_sizing.py.
 RATCHETS_J ?= $(shell $(PYTHON) tools/job_sizing.py ratchets)
 .PHONY: tools-ratchets tools-ratchets-tools tools-ratchets-ritz0 tools-ratchets-dup
@@ -214,7 +214,7 @@ TOOLS_RATCHETS_HALVES = tools-ratchets-tools tools-ratchets-ritz0 tools-ratchets
 tools-ratchets:
 	@$(MAKE) --no-print-directory -j3 --output-sync=target $(TOOLS_RATCHETS_HALVES)
 
-# The duplicate pins (tools/duplicate_pins.toml, AGAST #6232), ~5 s measured
+# The duplicate pins (tools/duplicate_pins.toml), ~5 s measured
 # 2026-12-12.  Only tools-unit ran them (test_check_duplicates.py), so a .ritz
 # diff's smoke and `train.sh precheck` passed and the gate failed ~45 min later
 # (train 3: deckard 52>50, http 12>11).  A half of
@@ -232,11 +232,11 @@ tools-ratchets-ritz0:
 	@cd ritz0 && $(PYTHON) -m pytest -o tmp_path_retention_policy=failed -q --disable-plugin-autoload -p xdist -n $(RATCHETS_J) --dist loadgroup --no-ritz1-build -m inproc
 
 # The ritz0 suite's test-count cap ([suite] tests, tools/test_budget.toml),
-# from a collect-only run (AGAST #4904): the gate checks it only after the
-# whole suite, and on 2026-11-27 #4899 and #4885 each turned a train red
+# from a collect-only run: the gate checks it only after the
+# whole suite, and a breach there turns a train red
 # after a ~25 min gate on the count alone.  Same breach line as the gate's.
 # Collection is ~10-20 s (huburght, load ~11), so not in tools-ratchets
-# (every room's smoke): smoke-plan.sh plans it beside unit (AGAST #5024: three
+# (every room's smoke): smoke-plan.sh plans it beside unit (three
 # cars passed smoke over the cap on 2026-11-28), and train-precheck, which
 # `train.sh precheck` runs on a train tip, has it beside the ratchets.  -k:
 # one red half still reports the other's verdict.
@@ -249,7 +249,7 @@ train-precheck:
 	@$(MAKE) --no-print-directory -k -j4 --output-sync=target $(TOOLS_RATCHETS_HALVES) suite-count
 
 # ritz1's measurements: modules, sizes, import graph and cycles, where each
-# check runs, long functions.  Printed, never committed (AGAST #3896: a block
+# check runs, long functions.  Printed, never committed (a block
 # of them in ritz1/ARCHITECTURE.md made every ritz1 commit conflict); the
 # doc's invariants are checked by tools/test_ritz1_arch.py in tools-unit.
 .PHONY: arch-report
@@ -261,12 +261,12 @@ arch-report:
 # tools/ratchet_accept/): a metric may improve, not worsen.  Runs in
 # tools-unit (tools/test_ritz1_ratchet.py); this target is for humans.
 # Accept a deliberate feature cost with `--update`, which writes only this
-# ticket's raised metrics so two rooms never share a hunk (AGAST #4447).
+# ticket's raised metrics so two rooms never share a hunk.
 .PHONY: arch-ratchet
 arch-ratchet:
 	@$(PYTHON) tools/ritz1_ratchet.py
 
-# Every examples/**/test/*.ritz [[test]] suite, with ritz0 (AGAST #3729).
+# Every examples/**/test/*.ritz [[test]] suite, with ritz0.
 # rz.toml keeps examples out of `rz test --all`, and regression.sh runs each
 # example's test.sh but never its test/*.ritz, so until this target nothing
 # ran them. Fails on an unlisted failure, on a stale known-failures entry
@@ -283,7 +283,7 @@ example-tests:
 #
 # Globbed, not listed, so a new self-test is picked up by existing. The suite
 # these protect is the one that gates every merge, and both of the holes they
-# cover (Stage 5's allowlist escape hatch, #1359's rotted example allowlist)
+# cover (Stage 5's allowlist escape hatch, a rotted example allowlist)
 # were things the end-to-end run reported green.
 .PHONY: harness-selftest
 harness-selftest:
@@ -301,7 +301,7 @@ harness-selftest:
 	echo "$$found harness self-test(s) run."; \
 	exit $$rc
 
-# Smoke tier — AGAST #1803, design projects/larb/review/4/fast-iteration.md §4.
+# Smoke tier — design projects/larb/review/4/fast-iteration.md §4.
 # "Fully broken" in <= 2 min cold, <= 60 s warm, stopping at the first failure:
 # s-strings + regen-check, `pytest -m smoke` (ritz0/conftest.py SMOKE_FILES),
 # incremental ritz1, a ritz0+ritz1_bootstrap canary matrix (tools/smoke_canaries.txt),
@@ -310,7 +310,7 @@ harness-selftest:
 smoke:
 	@$(PYTHON) tools/smoke.py
 
-# Reproducible-build gate (AGAST #5187, M1.6a): build the compiler and a
+# Reproducible-build gate (M1.6a): build the compiler and a
 # freestanding Harland artifact twice, in two checkouts at different absolute
 # paths with different HOME, TMPDIR, locale, -j and environment order, and
 # compare every produced .ll, .o and binary byte for byte (tools/
@@ -319,14 +319,14 @@ smoke:
 repro-check:
 	@$(PYTHON) tools/repro_check.py $(ARGS)
 
-# AGAST #2456: start every server/CLI and make real requests, against the
+# start every server/CLI and make real requests, against the
 # debug binaries `./rz build --all` leaves behind. CI runs it in build-all;
 # strict xfails cite the tickets that own today's failures. ~30s.
 .PHONY: smoke-stack
 smoke-stack:
 	@$(PYTHON) tools/smoke_stack $(ARGS)
 
-# Run exactly what .github/workflows/main.yml runs, by PARSING it — AGAST #1363.
+# Run exactly what .github/workflows/main.yml runs, by PARSING it.
 #
 # Not a restatement of the gate commands. A remembered list drifts from CI, and
 # every drift is a green tick asserting less than you think:
@@ -340,7 +340,7 @@ smoke-stack:
 #   make ci-local ARGS="--list"         what CI declares
 #   make ci-local ARGS="--jobs"         everything
 #
-# One deliberate reordering (AGAST #3456): before the first step, ci-local runs
+# One deliberate reordering: before the first step, ci-local runs
 # the ritz0 test files the last commits changed (tools/likely_tests.py), so a
 # likely failure shows minutes into a gate, not ten; the pytest step then
 # --ignore's them.  ARGS="--no-likely-first" runs the steps exactly as declared.
@@ -348,15 +348,15 @@ smoke-stack:
 ci-local:
 	@$(PYTHON) tools/ci_local.py $(ARGS)
 
-# Python unit tests for ritz0 compiler, in parallel under pytest-xdist (AGAST
-# #1804).  PYTEST_J workers, default 8: with -n auto a 12-core host would run
+# Python unit tests for ritz0 compiler, in parallel under pytest-xdist.
+# PYTEST_J workers, default 8: with -n auto a 12-core host would run
 # 12 on a VM shared with the gate and the task rooms.  `--dist loadgroup` keeps
 # xdist_group("tree") tests on one worker; see ritz0/conftest.py.  PYTEST_J=0
-# runs serially.  Capped by the cgroup memory limit like RATCHETS_J (AGAST
-# #5076; tools/job_sizing.py), so a 5G room runs fewer than 8.
+# runs serially.  Capped by the cgroup memory limit like RATCHETS_J (
+# tools/job_sizing.py), so a 5G room runs fewer than 8.
 # --disable-plugin-autoload -p xdist: the suite needs no
 # other installed plugin, and a venv's (django, anyio, ...) cost every one of
-# ~31k tests (AGAST #2793, as in main.yml).
+# ~31k tests (as in main.yml).
 PYTEST_J ?= $(shell $(PYTHON) tools/job_sizing.py pytest)
 unit:
 	@echo "=== Running ritz0 unit tests (-n $(PYTEST_J)) ==="
@@ -368,17 +368,14 @@ ritz:
 	@$(PYTHON) build.py ritz-tests
 
 # Build the ritz1_bootstrap compiler with ritz0 (incremental; fails if ritz1 fails to compile).
-# This target used to run `build.py ritz1-tests`, a hardcoded list of 15 lexer
-# tests that had all moved to docs/archive/ritz1_old/ -- it skipped every file and
-# exited 0, so `make test` carried a gate that could not fail (AGAST #1485).
-# Those tests described a ritz1 that no longer exists and were deleted, not
-# repointed.  Keep this target defined and .PHONY: without it, the ritz1/
+# It builds only: a test list here would be a gate that cannot fail if its
+# files go missing.  Keep this target defined and .PHONY: without it, the ritz1/
 # directory would satisfy `make ritz1_bootstrap` and it would report "Nothing to be done".
 ritz1_bootstrap:
 	@echo "=== Building ritz1_bootstrap ==="
 	@$(MAKE) -j$(RITZ1_J) -C ritz1 ritz1_bootstrap
 
-# Build ritz1_bootstrap AND ritz1 once, in parallel (AGAST #1802).  main.yml
+# Build ritz1_bootstrap AND ritz1 once, in parallel.  main.yml
 # runs this before pytest, so the ~80 module fixtures that `make -C ritz1 ritz1_bootstrap`
 # find it current instead of racing a cold serial build, and matrix-full and
 # regression.sh Stage 4 reuse both binaries.
@@ -386,7 +383,7 @@ ritz1-bootstrap:
 	@echo "=== Building ritz1_bootstrap + ritz1 (-j$(RITZ1_J)) ==="
 	@$(MAKE) -j$(RITZ1_J) -C ritz1 bootstrap
 
-# ritz1's Python tools tests (AGAST #5382).  The monomorphisation pressure
+# ritz1's Python tools tests.  The monomorphisation pressure
 # metric compiles its corpus with ritz1, so this target builds both
 # compilers first.  It is a prerequisite of ritz1-unit, which CI's bootstrap
 # job and the room smoke plan already run.
@@ -396,25 +393,25 @@ ritz1-tools-unit: ritz1-bootstrap
 	@$(PYTHON) -m pytest -q ritz1/tools/
 
 # ritz1's unit suites: every ritz1/test/*.ritz is a [[test]] file importing
-# ritz1/src modules (AGAST #1556).  Fails on a file with no tests and on no
+# ritz1/src modules.  Fails on a file with no tests and on no
 # files at all.  CI's bootstrap job runs it; ~5 s.
 .PHONY: ritz1-unit
 ritz1-unit: ritz1-tools-unit
 	@$(PYTHON) tools/ritz1_unit.py $(GATE_J)
 
-# ritzlib's [[test]] suites under ritz1_bootstrap AND ritz1 (AGAST #3805).
+# ritzlib's [[test]] suites under ritz1_bootstrap AND ritz1.
 # The regression matrix was the only ritz1 run, so whole ritzlib test files
-# could rot under ritz1 unseen (#3766).  ritz0's run is the train's package
-# step (#3909).  CI's bootstrap job runs this after ritz1-bootstrap, which
+# could rot under ritz1 unseen.  ritz0's run is the train's package
+# step.  CI's bootstrap job runs this after ritz1-bootstrap, which
 # makes the prerequisite a no-op; ~20 s per compiler.
 .PHONY: ritzlib-tests-ritz1
 ritzlib-tests-ritz1: ritz1-bootstrap
 	cd ../.. && ./rz test ritz/ritzlib/tests --compiler ritz1_bootstrap $(GATE_J)
 	cd ../.. && ./rz test ritz/ritzlib/tests --compiler ritz1 $(GATE_J)
 
-# The enum-layout differential (AGAST #5383): ritz0 and ritz1 must
+# The enum-layout differential: ritz0 and ritz1 must
 # agree on the payload-layout corpus under tools/enum_layout/, and neither may
-# store a scalar where a payload aggregate belongs (#5336, #5341).  It links
+# store a scalar where a payload aggregate belongs.  It links
 # and runs real binaries, so it needs clang, a built ritz1 and the
 # runtime start object; this target builds the latter two.  Without clang the
 # pytest skips, so the target is non-gating only on a host that cannot link.
@@ -423,8 +420,8 @@ enum-layout-diff: ritz1-bootstrap
 	@$(MAKE) -C runtime ritz_start.x86_64.o
 	@$(PYTHON) -m pytest -q tools/test_enum_layout_diff.py
 
-# Every workspace package built by ritz1_bootstrap (AGAST #4272) and ritz1
-# (#4317): goal 2 of the self-hosting loop, "ritz1 builds every package ritz0
+# Every workspace package built by ritz1_bootstrap and ritz1:
+# goal 2 of the self-hosting loop, "ritz1 builds every package ritz0
 # builds".  --all, not a list, so a new package is covered the day it lands;
 # one a compiler cannot build is a known-failures/ `build` entry naming that
 # compiler and its ticket, and strict xpass deletes it once it builds.  All 28
@@ -434,25 +431,25 @@ build-all-ritz1: ritz1-bootstrap
 	cd ../.. && ./rz build --all --compiler ritz1_bootstrap $(GATE_J)
 	cd ../.. && ./rz build --all --compiler ritz1 $(GATE_J)
 
-# AGAST #5340. The builder-matrix packages a merge must not break, built and
+# The builder-matrix packages a merge must not break, built and
 # tested exactly as main.yml's builder-matrix job does after the merge
 # (`rz build`, then `rz test`, under the compiler the builder uses). The
 # train gate built buddhafinger and booted it on Harland but never ran its
-# ritzunit suite, so a green train landed main red (#5338: test_save.ritz,
+# ritzunit suite, so a green train landed main red (test_save.ritz,
 # ritz1's `store %T`).
 #
 # The list is builder_matrix.gate_packages(): MATRIX_PACKAGES less the
-# non-gating skeleton epics (AGAST #5194), which is why it is buddhafinger
+# non-gating skeleton epics, which is why it is buddhafinger
 # alone. tools/test_selfhosted_gate.py holds it to that function, so a
 # package cannot drift out of the gate, and checks each one's own Makefile
 # pins ritz1 (what keeps it out of the `--all` sweeps).
 #
 # Out of every `--all` sweep, a gating package is built here or nowhere, so
-# this is its `parity:` check (AGAST #5814): built under all three
+# this is its `parity:` check: built under all three
 # compilers, tested under both self-hosted ones.  ritz0 alone was skipped,
 # and stayed red on main until a room's smoke tripped over it.
 #
-# Budget (#5056): buddhafinger's suite is ~100 s cold (~10 s warm) per
+# Buddhafinger's suite is ~100 s cold (~10 s warm) per
 # compiler, plus ~40 s of build on a cold ritz1 and ~50 s under ritz0; the
 # bootstrap job has the room.
 SELFHOSTED_MATRIX_PKGS := buddhafinger
@@ -474,7 +471,7 @@ builder-matrix-suites: ritz1-bootstrap
 
 # Build and test all examples (always runs). The walk starts in examples/:
 # build.py --all skips rz.toml's [workspace.exclude] dirs, and examples/ is
-# one of them unless the walk starts inside it (AGAST #4644).
+# one of them unless the walk starts inside it.
 .PHONY: examples
 examples:
 	@cd examples && $(PYTHON) ../build.py test --all
@@ -492,8 +489,8 @@ clean:
 	@$(PYTHON) build.py clean
 	@find . -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 	@find . -name "*.pyc" -delete 2>/dev/null || true
-	@find . -name "*.ritz.sig" -delete 2>/dev/null || true  # pre-#1807 in-tree sigs
-# No `rm -f /tmp/*.ll /tmp/*.o` here (AGAST #3178): /tmp is shared with every
+	@find . -name "*.ritz.sig" -delete 2>/dev/null || true  # in-tree sigs
+# No `rm -f /tmp/*.ll /tmp/*.o` here: /tmp is shared with every
 # other room and gate on the host, and that glob deleted their files.
 
 # Pattern rules for individual packages
@@ -518,7 +515,7 @@ valgrind: build
 
 # Validation matrix: every [[test]] fn in ritz0/test/*.ritz × {ritz0, ritz1_bootstrap,
 # ritz1}. Files are discovered, not listed, and a floor fails the
-# run if fewer fns executed than are on disk (AGAST #1371).
+# run if fewer fns executed than are on disk.
 # See docs/VALIDATION.md for the full validation workflow.
 #
 # Three escalating thoroughness levels:
@@ -545,13 +542,13 @@ matrix-full: regen-check | _matrix_ritz1_built
 # fix the source, regen, or both.
 #
 # Covers every generated file that is committed verbatim: parser_gen,
-# tokens_gen and lexer_scan_gen (lexer_setup_gen until #1821; it was unchecked until #1436, which had
-# to change the generator and the generated file in step). ast_helpers.ritz is
+# tokens_gen and lexer_scan_gen (lexer_setup_gen too; changing the generator
+# means changing the generated file in step). ast_helpers.ritz is
 # NOT checked: it is hand-written.  The generator emits only a stub listing the
 # constructor names the grammar actions call, so there is no generated copy.
 #
-# A generator crash fails the check. It used to pass: the diff ran behind `&&`,
-# so a failed generator skipped it and the trailing `rm` returned 0.
+# A generator crash fails the check: the diff must not run behind `&&`, or a
+# failed generator would skip it and the trailing `rm` would return 0.
 #
 # See docs/VALIDATION.md "Hard rules" — the grammar is the source of truth.
 REGEN_PAIRS := parser.ritz:parser_gen.ritz tokens.ritz:tokens_gen.ritz lexer_scan_gen.ritz:lexer_scan_gen.ritz

@@ -47,7 +47,7 @@ STRUCT, E_IDENT = 100, 4
 
 # One program per shape; each exits 0 when it computes the right answer.
 SHAPES = {
-    # #4280: a `ptr_T` Option payload, passed on.
+    # A `ptr_T` Option payload, passed on.
     "option_ptr_payload": """\
 struct Inner
     tag: i32
@@ -69,7 +69,7 @@ fn main() -> i32
         return 1
     0
 """,
-    # #4280: a `ptr_T` Result Ok payload.
+    # A `ptr_T` Result Ok payload.
     "result_ptr_payload": """\
 struct Inner
     tag: i32
@@ -91,7 +91,7 @@ fn main() -> i32
         return 1
     0
 """,
-    # #4265: a user-enum Err payload and a user-enum Some payload.
+    # A user-enum Err payload and a user-enum Some payload.
     "user_enum_payload": """\
 enum E2
     A
@@ -125,7 +125,7 @@ fn main() -> i32
         return 1
     0
 """,
-    # #4265: ritzlib.errno's Errno through fs (the two corpus gaps of #4248).
+    # ritzlib.errno's Errno through fs.
     "errno_payload": """\
 import ritzlib.fs
 import ritzlib.errno

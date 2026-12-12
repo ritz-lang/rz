@@ -49,7 +49,7 @@ KINDS = {
     "ptr_ptr": (": **", "@q", True),
     "ref_ptr": (": @*", "@q", True),
     "mut_ref_ptr": (": @&*", "@&q", True),
-    # #3074: a `:& *[3]T` borrow param, given `q` bare: `p` is the caller's pointer.
+    # A `:& *[3]T` borrow param, given `q` bare: `p` is the caller's pointer.
     "borrow_ptr": (":& *", "q", True),
 }
 
@@ -87,7 +87,7 @@ def _program(kind: str, position: str) -> str:
 
 ROWS = [(k, p) for k in KINDS for p in POSITIONS if KINDS[k][2] or p not in WRITES]
 
-# #3103: `p[i]`, no `*`, where `p` reads as a `*[3]T`: a plain pointer param (the
+# `p[i]`, no `*`, where `p` reads as a `*[3]T`: a plain pointer param (the
 # control) and the `:& *[3]T` borrow.  One level further out `p[i]` is a raw buffer.
 BARE_KINDS = ("pointer", "borrow_ptr")
 BARE_ROWS = [(k, p) for k in BARE_KINDS for p in POSITIONS]
@@ -121,7 +121,7 @@ def _vec_program(kind: str, position: str) -> str:
             f"    return {ret.replace('ARG', arg)}\n")
 
 
-# #3074: an array of pointers one level out, `p: @*[3]*U`.  `(*p)[i]` is a `*U`, so
+# An array of pointers one level out, `p: @*[3]*U`.  `(*p)[i]` is a `*U`, so
 # `*(*p)[i]` and `(*p)[i].f` read at U's width.  U is an i64 and a struct whose
 # i64 sits after a u8: element 1 holds (5 << 32) + 15, and the high and low words
 # sum to 20, so a read at the array's or the pointer's width comes back wrong.
@@ -149,7 +149,7 @@ def _ptr_elem_program(kind: str, position: str) -> str:
             + f"pub fn main() -> i32\n{fill}    return {ret.replace('ARG', arg + ', 1')}\n")
 
 
-# #3103: `p[i]` on a `p:& *[3]*U` borrow (and a `*[3]*U` param, the control).
+# `p[i]` on a `p:& *[3]*U` borrow (and a `*[3]*U` param, the control).
 BARE_PTR_ELEM_KINDS = {"pointer": ": *", "borrow_ptr": ":& *"}
 
 
@@ -159,8 +159,8 @@ def _bare_ptr_elem_program(kind: str, position: str) -> str:
             .replace("p: **[3]", f"p{BARE_PTR_ELEM_KINDS[kind]}[3]").replace("f(@q, 1)", f"f({arg}, 1)"))
 
 
-# #3074: the same through an `@*[3]*U` or `@&*[3]*U` local, named through its type.
-# #3104: and a `let r: **[3]*U`, which named no U on ritz1: "unhandled EXPR_MEMBER".
+# The same through an `@*[3]*U` or `@&*[3]*U` local, named through its type.
+# And a `let r: **[3]*U`, which named no U on ritz1: "unhandled EXPR_MEMBER".
 PTR_ELEM_LOCALS = [("@*", "@q"), ("@&*", "@&q"), ("**", "@q")]
 
 
@@ -171,21 +171,21 @@ def _ptr_elem_local(around: str, addr: str, body: str) -> str:
             + f"    let r: {around}[3]*W = {addr}\n" + body)
 
 
-# #3104: a store through the `**[3]*W` local reaches b1, not b0 or the slot.
+# A store through the `**[3]*W` local reaches b1, not b0 or the slot.
 PTR_ELEM_LOCAL_STORE = _ptr_elem_local("**", "@q", "    (*r)[1].v = 7\n    return (b1.v + b0.v + b2.v) as i32 + 9\n")
 
 
-# #3074: `*q` is the array, not its first element: `(*q).v` is refused, on a param
+# `*q` is the array, not its first element: `(*q).v` is refused, on a param
 # and on a local, whether the array holds W or `*W`.  ritz1 read element 0's v
 # through an `@*[3]W` local, and naming `*W` above would have done it for `[3]*W`.
 # Any refusal will do, as before.
 def _array_field(where: str, elem: str) -> Refused:
     if where in ("param", "borrow"):
-        # #3103: the `q:& *[3]T` borrow, bound as a `*[3]T` local, names no S either.
+        # The `q:& *[3]T` borrow, bound as a `*[3]T` local, names no S either.
         around = "q: @*" if where == "param" else "q:& *"
         program = W + f"fn f({around}[3]{elem}) -> i64\n    return (*q).v\n\npub fn main() -> i32\n    return 0\n"
     else:
-        # #3104: a `**[3]*W` local names W off its type_name, as `@*` does.
+        # A `**[3]*W` local names W off its type_name, as `@*` does.
         around = "**" if where == "ptr_ptr_local" else "@*"
         program = (W + f"pub fn main() -> i32\n    var a: [3]{elem}\n    var q: *[3]{elem} = @a\n"
                    + f"    let r: {around}[3]{elem} = @q\n    return (*r).v as i32\n")
@@ -195,8 +195,8 @@ def _array_field(where: str, elem: str) -> Refused:
 # ---- the rows: each id is its old test's, less `test_` and the compiler -------
 
 # Rows that import gvec chunk apart from those that import nothing, as
-# table_rows.chunks does every table's (AGAST #3906): a row whose imports
-# differ from its batch's is compiled alone as well (#2867).
+# table_rows.chunks does every table's: a row whose imports
+# differ from its batch's is compiled alone as well.
 PLAIN = [
     *(Row(f"a_bare_index_is_element_i[{kind}-{position}]", ALL,
           Run(_program(kind, position).replace("(*p)[", "p["), 20)) for kind, position in BARE_ROWS),

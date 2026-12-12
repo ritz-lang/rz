@@ -48,7 +48,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-# What one guest costs, measured from the boot scripts (AGAST #5063): every
+# What one guest costs, measured from the boot scripts: every
 # harland boot is `-smp 4 -m 2G` (two 512M/1-CPU boots are smaller, which
 # only makes the estimate conservative).
 BOOT_VCPUS = 4
@@ -56,7 +56,7 @@ BOOT_BYTES = 2 * 1024**3
 
 # Left for the gate process, its build tree and page cache when a cgroup cap
 # is the budget.  A boot's guest RAM is resident; 768 MiB is the gate's own
-# working set with headroom (AGAST #5076 measured pytest workers near 200 MB).
+# working set with headroom (pytest workers measure near 200 MB).
 GATE_RESERVE_BYTES = 768 * 1024**2
 
 CGROUP_ROOT = Path("/sys/fs/cgroup")

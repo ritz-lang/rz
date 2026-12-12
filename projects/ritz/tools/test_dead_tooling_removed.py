@@ -27,11 +27,11 @@ BUILD_PY = PKG_DIR / "build.py"
 # The commands `rz` keeps: the gate uses build/test/cache, rz delegates
 # run/clean, and list is the workspace inventory.
 RZ_COMMANDS = {"build", "test", "run", "list", "clean", "cache",
-               # docs/PACKAGES.md §2 (AGAST #4865)
+               # docs/PACKAGES.md §2
                "pack", "install", "uninstall",
-               # rz fuzz: the campaign entry point (AGAST #5230)
+               # rz fuzz: the campaign entry point
                "fuzz",
-               # rz bench: the benchmark entry point (AGAST #5249)
+               # rz bench: the benchmark entry point
                "bench"}
 
 DELETED_RZ_SYMBOLS = (
@@ -83,7 +83,7 @@ def test_rz_rejects_deleted_subcommands(argv):
 @pytest.mark.unit
 def test_packaging_module_is_gone():
     assert not (PKG_DIR / "packaging.py").exists()
-    # build.py and the modules it was split into (AGAST #3632).
+    # build.py and the modules it was split into.
     for src in sorted(PKG_DIR.glob("build*.py")):
         assert "from packaging import" not in src.read_text(), src.name
 

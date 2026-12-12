@@ -76,7 +76,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         self.specialized_functions: List[rast.FnDef] = []
         self.specialized_impls: List[rast.ImplBlock] = []
 
-        # AGAST #3617: an inherent generic impl's method is specialised for an
+        # an inherent generic impl's method is specialised for an
         # instance only once a call names it there, as a generic fn is.
         # `_impl_instances`: base -> [(type_args_key, mangled)] seen so far;
         # `_wanted_methods`: (base, type_args_key, method) a call names, in
@@ -103,7 +103,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         # Which types implement which traits, for bound checks (§11.5).
         self.trait_impls: Optional[TraitImpls] = None
         # (kind, generic, args key) -> the type args at the instance's first
-        # use, as written: a failed bound is located there (AGAST #3468).
+        # use, as written: a failed bound is located there.
         self._first_use: Dict[Tuple[str, str, Tuple[str, ...]], List[rast.Type]] = {}
 
         # Mangled type key -> the actual type it was mangled from.
@@ -117,7 +117,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         self.struct_defs: Dict[str, rast.StructDef] = {}
 
         # All enum definitions by name, generic or not: a match arm's
-        # `Hit(x)` binds x at Hit's payload type (AGAST #2725).
+        # `Hit(x)` binds x at Hit's payload type.
         self.enum_defs: Dict[str, rast.EnumDef] = {}
 
         # Non-generic impl methods: type name -> method name -> definition
@@ -134,8 +134,8 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         self._lit_slots: Dict[int, rast.Type] = {}
         self._infer_ret_type: Optional[rast.Type] = None
 
-        # Each expression's type comes from the typing pass's table (AGAST
-        # #3554).  An instance's body is a copy: `_origin` maps each node
+        # Each expression's type comes from the typing pass's table.
+        # An instance's body is a copy: `_origin` maps each node
         # _specialize_expr built to the template node it copies (a leaf is
         # shared, not copied), and `_instance_subst` is the instance's
         # substitution while _scan_for_new_instantiations walks it.
@@ -143,11 +143,11 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         self._origin: Dict[int, Tuple[rast.Expr, rast.Expr]] = {}
         self._instance_subst: Optional['TypeSubstitution'] = None
         # Names an untyped `let t = (1, 2)` binds: a tuple literal is
-        # untyped to inference (#3064), as ritz1 has it, though the table
+        # untyped to inference, as ritz1 has it, though the table
         # types it.  Per fn, as var_types is.
         self._tuple_lit_names: Set[str] = set()
 
-        # AGAST #4844: where each instance was first named, for the notes an
+        # where each instance was first named, for the notes an
         # error inside it carries (instance_site.py).  Keyed ('fn', name,
         # args key), ('method', base, args key, method) or ('wild', method)
         # for a method wanted on a receiver of unknown type.  `_requester`
@@ -182,8 +182,8 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         # its mangled name is lossy: `Span<u8>` mangles to "Span_u8", which
         # parses back as an *opaque* NamedType called "Span_u8" with no type
         # arguments. Downstream that looks like an unknown struct, so e.g. a
-        # `Span<u8>` payload bound out of `Result<Span<u8>, E>` lost its
-        # spanness and could no longer be indexed or sliced.
+        # `Span<u8>` payload bound out of `Result<Span<u8>, E>` loses its
+        # spanness and cannot be indexed or sliced.
         if key not in self.type_args_by_key:
             self.type_args_by_key[key] = copy.deepcopy(ty)
         return key
@@ -203,7 +203,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         self._collect_generics(module)
 
         # Phase 1b: `f(args)` to a generic `f<T>` gets its type args from its
-        # arguments (LANGUAGE_SPEC section 4.4, AGAST #1982), so every later
+        # arguments (LANGUAGE_SPEC section 4.4), so every later
         # phase sees the call as if it were written `f<T>(args)`.
         self._infer_call_type_args(module)
 
@@ -293,7 +293,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             # Skip generic structs, as for generic fns above: a field that
             # names a type parameter (`v: Vec<T>`) is an instance only once
             # a specialization substitutes T.  Noting `Vec<T>` here built
-            # `Vec$T`, whose Drop impl then asked for sizeof(T) (AGAST #2159).
+            # `Vec$T`, whose Drop impl then asked for sizeof(T).
             # `_register_field_instances` notes the fields of each
             # specialization.
             if item.is_generic():
@@ -307,7 +307,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             # declaration names.  Unvisited, whichever use registered Option
             # first decided the payload's type — `Option<SplitPair>` from
             # `StrView.split_once` for z8's `Function(.., Option<StrView>, ..)`
-            # — and the field lowered at that size (AGAST #5341).  A generic
+            # — and the field lowered at that size.  A generic
             # enum is skipped as a generic struct is: its payload names a type
             # parameter, and the specialization round substitutes it.
             if item.is_generic():
@@ -321,7 +321,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             self._visit_type(item.target)
         elif isinstance(item, rast.VarDef):
             # A module-level `var gb: Box<H>` instantiates Box<H> even when no
-            # fn names it; unvisited, the global fell back to `i8` (AGAST #3016).
+            # fn names it; unvisited, the global fell back to `i8`.
             if item.type is not None:
                 self._visit_type(item.type)
         elif isinstance(item, rast.ImplBlock):
@@ -437,7 +437,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         elif isinstance(stmt, rast.LetTupleStmt):
             # `let (a, b) = mk<i16>(...)`: the initialiser's generic calls
             # must be registered like a `let`'s, or no `mk$i16` is ever
-            # specialised and the emitter refuses the call (AGAST #2593).
+            # specialised and the emitter refuses the call.
             self._visit_expr(stmt.value)
         elif isinstance(stmt, rast.ExprStmt):
             self._visit_expr(stmt.expr)
@@ -455,7 +455,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             self._visit_block(stmt.body)
         elif isinstance(stmt, (rast.DeferStmt, rast.UnsafeBlock)):
             # An `unsafe` body's generic calls were never registered, so
-            # one called only there was never specialised (AGAST #2248).
+            # one called only there was never specialised.
             self._visit_block(stmt.body)
         elif isinstance(stmt, rast.ForStmt):
             self._visit_expr(stmt.iter)
@@ -487,10 +487,10 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
                     if key not in self.function_instantiations:
                         mangled = mangle_generic_name(fn_name, expr.type_args)
                         self.function_instantiations[key] = mangled
-            # AGAST #1824: format_into(sink, "...") appends through
+            # format_into(sink, "...") appends through
             # `sink.push_bytes(..)`, so a generic sink (`*Vec<u8>`) wants
             # that impl method (Vec$u8.push_bytes, and through it
-            # vec_push_bytes<u8>) even when nothing else calls it (#4303).
+            # vec_push_bytes<u8>) even when nothing else calls it.
             if (isinstance(expr.func, rast.Ident) and expr.func.name == 'format_into'
                     and expr.args):
                 self._want_called_method(
@@ -513,8 +513,8 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         elif isinstance(expr, rast.Index):
             self._visit_expr(expr.expr)
             self._visit_expr(expr.index)
-            # `v[i]` on a Vec is its element in place, no method (AGAST #4843);
-            # `v[lo..hi]` wants `Vec<T>.slice`, as `v[lo:hi]` does (AGAST #2451).
+            # `v[i]` on a Vec is its element in place, no method;
+            # `v[lo..hi]` wants `Vec<T>.slice`, as `v[lo:hi]` does.
             if isinstance(expr.index, rast.Range):
                 self._register_slice_instantiation(expr)
         elif isinstance(expr, rast.Field):
@@ -524,7 +524,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             for arg in expr.args:
                 self._visit_expr(arg)
             # `v.pop()` names the impl method Vec<T>.pop; specialising it
-            # instantiates the vec_pop<T> its body calls (AGAST #4303).
+            # instantiates the vec_pop<T> its body calls.
             self._want_called_method(expr)
         elif isinstance(expr, rast.If):
             self._visit_expr(expr.cond)
@@ -534,10 +534,10 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         elif isinstance(expr, rast.Match):
             self._visit_expr(expr.expr)
             if expr.ctor_type is not None:
-                self._visit_type(expr.ctor_type)   # its instance (#2437)
+                self._visit_type(expr.ctor_type)   # its instance
             for arm in expr.arms:
                 # `Some(x) => x[1..3]`: the table types `x` at the payload's
-                # type, per arm (AGAST #2725, #4099).
+                # type, per arm.
                 if arm.guard:
                     self._visit_expr(arm.guard)
                 self._visit_expr(arm.body)
@@ -552,12 +552,12 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             self._visit_expr(expr.expr)
             self._visit_type(expr.target)
         elif isinstance(expr, rast.HeapExpr):
-            # `heap W<P> { .. }` (AGAST #3664): unvisited, W<P> was never
+            # `heap W<P> { .. }`: unvisited, W<P> was never
             # instantiated, the rewrite left the literal's bare `W`, and the
             # emitter raised "Unknown struct: W".
             self._visit_expr(expr.expr)
         elif isinstance(expr, rast.TypeExpr):
-            # `sizeof(Box<i64>)` (AGAST #3268) may be Box<i64>'s only use:
+            # `sizeof(Box<i64>)` may be Box<i64>'s only use:
             # unvisited, it was never instantiated and the rewrite left a
             # bare `Box`, which sized as the unspecialized template.
             self._visit_type(expr.ty)
@@ -578,10 +578,10 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         else:
             # Every other kind (TupleLit, TryOp, Grouped, ReturnExpr,
             # AssignExpr, InterpString, Await, ...) is walked generically, as
-            # _rewrite_expr and _specialize_expr walk theirs (#1937).  Without
+            # _rewrite_expr and _specialize_expr walk theirs.  Without
             # this, `(W<i64> { .. }, 3)` or `pass<W<i64>>(..)?` named an
             # instance that was never found: the rewrite left the bare `W`
-            # and the emitter raised "Unknown struct: W" (AGAST #3676).
+            # and the emitter raised "Unknown struct: W".
             # The visitors return their input, so nothing is rebuilt.
             map_child_nodes(expr, self._visit_expr_child,
                             self._visit_stmt_child, self._visit_type_child)
@@ -687,14 +687,14 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
 
         # Iterate until no new instantiations are found.  Everything found in
         # round g is specialised in round g + 1, so the round is the
-        # generation (MAX_INSTANCE_DEPTH).  This loop used to stop silently
-        # after 100 rounds and leave the emitter to die on an instance nobody
-        # had specialised (AGAST #3330).
+        # generation (MAX_INSTANCE_DEPTH).  This loop must not stop silently
+        # after a fixed number of rounds: the emitter would die on an instance
+        # nobody had specialised.
         generation = 0
         while True:
             # Find new instantiations.
             #
-            # These MUST be lists, not sets (AGAST #1286). The keys are
+            # These MUST be lists, not sets. The keys are
             # `(base_name, type_args_key)` string tuples, so a set comprehension
             # would iterate in `PYTHONHASHSEED`-dependent order — and that order
             # escapes all the way into the emitted IR: the loops below append to
@@ -745,7 +745,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
                 # A generic struct named in a field (`a: [2]Box<T>`) is an
                 # instance only once T is substituted: register `Box<i32>`
                 # before W<i32>'s fields are mangled, or the field keeps the
-                # unmangled name and lowers as i8 (AGAST #3080).  Box<i32>'s own
+                # unmangled name and lowers as i8.  Box<i32>'s own
                 # fields are specialised next iteration, so nesting recurses.
                 self._register_field_instances(generic_def, mapping, struct_manglings)
                 subst = TypeSubstitution(mapping, struct_manglings)
@@ -771,7 +771,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
                 mapping = dict(zip(generic_def.type_params, type_args))
                 # The payload is a field of the specialised enum, so register
                 # what it names before the substitution mangles the fields —
-                # `_register_field_instances` for a struct (AGAST #5341).
+                # `_register_field_instances` for a struct.
                 self._register_enum_payload_instances(generic_def, mapping, struct_manglings)
                 subst = TypeSubstitution(mapping, struct_manglings)
                 specialized = self._specialize_enum(generic_def, mangled_name, subst)
@@ -805,7 +805,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
                 # This discovers transitive generic calls like vec_ensure_cap<i32>
                 self._scan_for_new_instantiations(specialized)
 
-            # Methods calls named last generation (AGAST #3617).
+            # Methods calls named last generation.
             for base_name, type_args_key, mangled_name, method in new_methods:
                 self._specialize_wanted_method(base_name, type_args_key, mangled_name,
                                                method, struct_manglings)
@@ -1168,7 +1168,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             generic_def.span,
             new_name,
             new_fields,
-            type_params=[],  # No longer generic
+            type_params=[],  # Specialized: no type parameters
             attrs=generic_def.attrs  # Preserve [[packed]] and other attrs
         )
 
@@ -1195,7 +1195,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             generic_def.span,
             new_name,
             new_variants,
-            type_params=[]  # No longer generic
+            type_params=[]  # Specialized: no type parameters
         )
 
     def _specialize_function(self, generic_def: rast.FnDef, new_name: str,
@@ -1221,7 +1221,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             new_ret,
             new_body,
             generic_def.attrs,
-            type_params=[],  # No longer generic
+            type_params=[],  # Specialized: no type parameters
             is_async=generic_def.is_async,  # Preserve async
             is_pub=generic_def.is_pub  # Preserve visibility
         )
@@ -1257,7 +1257,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             generic_impl.trait_name,
             mangled_type_name,  # e.g., "Box_i32"
             new_methods,
-            type_params=[],  # No longer generic
+            type_params=[],  # Specialized: no type parameters
             impl_type=None   # Type is now concrete
         )
 
@@ -1288,7 +1288,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             new_ret,
             new_body,
             fn.attrs,
-            type_params=[],  # No longer generic
+            type_params=[],  # Specialized: no type parameters
             is_async=fn.is_async,  # Preserve async
             is_pub=fn.is_pub  # Preserve visibility
         )
@@ -1329,7 +1329,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             return rast.VarStmt(stmt.span, stmt.name, new_type, new_value)
         elif isinstance(stmt, rast.LetTupleStmt):
             # `let (a, b) = init`: the initialiser can mention T (e.g.
-            # sizeof(T)), so it must be specialized too (AGAST #1928).
+            # sizeof(T)), so it must be specialized too.
             return rast.LetTupleStmt(stmt.span, stmt.names,
                                      self._specialize_expr(stmt.value, subst),
                                      stmt.name_spans, stmt.paren_span)
@@ -1357,8 +1357,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
                                    stmt.message)
         else:
             # Every other kind (UnsafeBlock, AsmStmt, Break/Continue, ...):
-            # walk its fields generically so nothing nested is skipped
-            # (AGAST #1937).
+            # walk its fields generically so nothing nested is skipped.
             return map_child_nodes(stmt,
                                    lambda e: self._specialize_expr(e, subst),
                                    lambda s: self._specialize_stmt(s, subst),
@@ -1392,7 +1391,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
                         # Substitute the type parameter with the concrete type name
                         # The concrete type itself, not its mangled name: a
                         # name like `ptr_u8` is no type the emitter knows,
-                        # and an unknown sizeof name is an error (#2124).
+                        # and an unknown sizeof name is an error.
                         concrete_type = subst.apply(
                             rast.NamedType(expr.args[0].span, type_param_name, []))
                         new_args = [rast.TypeExpr(expr.args[0].span, concrete_type)]
@@ -1406,7 +1405,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             if expr.type_args and isinstance(expr.func, rast.Ident):
                 fn_name = expr.func.name
                 if fn_name in self.generic_functions:
-                    # Key on the bare substituted args (T -> i32), as every path does (#3342)
+                    # Key on the bare substituted args (T -> i32), as every path does
                     substituted_type_args = [subst.bare(arg) for arg in expr.type_args]
                     key = (fn_name, self._type_args_to_key(substituted_type_args))
                     self._note_use('fn', *key, expr.type_args)
@@ -1430,7 +1429,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             # If this is a generic struct, rewrite to use mangled name
             struct_name = expr.name
             if expr.type_args and struct_name in self.generic_structs:
-                # Key on the bare substituted args (T -> i32), as every path does (#3342)
+                # Key on the bare substituted args (T -> i32), as every path does
                 substituted_type_args = [subst.bare(arg) for arg in expr.type_args]
                 key = (struct_name, self._type_args_to_key(substituted_type_args))
                 self._note_use('struct', *key, expr.type_args)
@@ -1494,7 +1493,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
                             self._specialize_expr(expr.expr, subst),
                             subst.apply(expr.target), expr.as_span)
         elif isinstance(expr, rast.TryOp):
-            # `operand?`: the operand can mention T (AGAST #1928).
+            # `operand?`: the operand can mention T.
             return rast.TryOp(expr.span, self._specialize_expr(expr.expr, subst))
         elif isinstance(expr, rast.Range):
             return rast.Range(expr.span,
@@ -1504,8 +1503,8 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         else:
             # Every other kind (Match, Grouped, TupleLit, ...): walk
             # its fields generically.  Returning it unchanged left sizeof(T),
-            # casts and generic calls nested inside on the template's T
-            # (AGAST #1937).  Leaves (literals, identifiers) come back as-is.
+            # casts and generic calls nested inside on the template's T.
+            # Leaves (literals, identifiers) come back as-is.
             return map_child_nodes(expr,
                                    lambda e: self._specialize_expr(e, subst),
                                    lambda s: self._specialize_stmt(s, subst),

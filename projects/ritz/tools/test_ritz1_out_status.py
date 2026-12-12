@@ -133,7 +133,7 @@ CLEAN = {
 }
 
 
-# Each sentinel-return shape #5047 widens the scan to catch: a `-1` "not
+# Each sentinel-return shape the scan catches: a `-1` "not
 # found" return with no out-param, and the `Option<i32>` Ritz form that
 # passes.  The status + out-param cases above already cover the with-out-param
 # sentinel; these are the no-out-param ones.
@@ -190,7 +190,7 @@ SENTINEL_CLEAN = {
 }
 
 
-# Integer returns that are really a yes/no answer (#5046): both literals are
+# Integer returns that are really a yes/no answer: both literals are
 # present, so it is a decision, not a constant status.
 BOOL_FOUND = {
     "return 0/1 literal": (

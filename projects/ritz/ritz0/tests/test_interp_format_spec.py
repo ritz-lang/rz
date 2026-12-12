@@ -121,7 +121,7 @@ def test_a_valid_spec_is_refused_until_202(tmp_path, compiler, name):
     _assert_refused(compiler, tmp_path, f"later_{name}", _prog(line), LATER_MSG(spec))
 
 
-# `?` prints on every compiler since AGAST #4381 ported ritz1's Display/Debug
+# `?` prints on every compiler via ritz1's Display/Debug
 # dispatch. A scalar's Debug is its intrinsic form, so no Writer is needed.
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_debug_spec_prints_a_scalar(tmp_path, compiler):

@@ -154,13 +154,13 @@ def _gone(pid: int) -> bool:
         with open(f"/proc/{pid}/stat") as f:
             return f.read().split(") ", 1)[1].startswith("Z")  # zombie = dead
     except (FileNotFoundError, ProcessLookupError):
-        # ENOENT: no such pid. ESRCH: reaped between open() and read() (#3152).
+        # ENOENT: no such pid. ESRCH: reaped between open() and read().
         return True
 
 
 @pytest.mark.integration
 def test_gone_treats_a_pid_reaped_between_open_and_read_as_gone(monkeypatch):
-    # #3152: a process reaped after open() of /proc/<pid>/stat but before
+    # a process reaped after open() of /proc/<pid>/stat but before
     # read() makes read() raise ProcessLookupError (ESRCH). Pin that window:
     # open the real file, then kill and reap the child, then hand it back.
     child = subprocess.Popen(["sleep", "30"])
@@ -296,7 +296,7 @@ def test_bounds_have_safe_defaults_and_ignore_garbage(buildpy, monkeypatch):
 @pytest.mark.unit
 def test_no_silent_fallback_remains_in_build_py():
     # Grep guard: the only -O2 object compile is the bounded helper's.
-    # build_pipeline.py holds build.py's compile code since AGAST #3632.
+    # build_pipeline.py holds build.py's compile code.
     src = "".join((PKG_DIR / f).read_text() for f in (
         "build.py", "build_pipeline.py", "build_testrun.py", "build_cli.py", "manifest.py"))
     assert src.count('"-O2"') == 1, "a second, unbounded clang -O2 call appeared"

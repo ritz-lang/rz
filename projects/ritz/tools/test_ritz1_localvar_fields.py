@@ -38,7 +38,7 @@ SRC = TOOLS.parent / "ritz1" / "src"
 LOCALVAR = SRC / "ast_query.ritz"
 REF_CHECK = SRC / "ref_check.ritz"
 
-# Deleted from LocalVar by #4406, with the Sema home of the fact they carried.
+# Deleted from LocalVar, with the Sema home of the fact they carried.
 GONE = {
     "is_caller_place": "RsNote.caller_place",
     "ref_ptr_pointee": "RsNote.ptr_pointee",
@@ -85,8 +85,8 @@ def test_the_deleted_facts_live_on_sema():
         assert re.search(r"^    " + re.escape(field) + r":", m.group(1), re.MULTILINE), \
             f"RsNote.{field} is missing; LocalVar.{name}'s fact has no Sema home"
     # ref_of_local types the image from LocalVar; the pointer pointee now rides
-    # on the note at the ident, so the image no longer carries it.
-    # Its body ends at the next fn, `pub` or not (AGAST #4926).
+    # on the note at the ident, so the image does not carry it.
+    # Its body ends at the next fn, `pub` or not.
     body = re.split(r"\n(?:pub )?fn ", ref.split("fn ref_of_local", 1)[1], maxsplit=1)[0]
     assert "ref_ptr_pointee" not in body, \
         "ref_of_local still reads LocalVar.ref_ptr_pointee"

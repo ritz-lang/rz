@@ -32,7 +32,7 @@ from test_borrow_param_ref_field import _batch_compile, _compile, _run
 _FETCH = "async fn fetch(x: i32) -> i32\n    x\n\n"
 _TWICE = "fn twice(n: i32) -> i32\n    n * 2\n\n"
 _PAIR = "struct Pair\n    a: i32\n    b: i32\n\n"
-# One poll: true with the value in `__result` (LARB R78, #3728); 99 if Pending.
+# One poll: true with the value in `__result` (LARB R78); 99 if Pending.
 _MAIN = ("pub fn main() -> i32\n    var f = go(7)\n    if future_poll(@&f)\n"
          "        return f.__result\n    99\n")
 
@@ -70,7 +70,7 @@ TYPES = {
     "bool_literal": ("    let y = true\n" + _AWAIT, "y", "bool"),
     # A literal operand takes the other operand's type (LARB R21).
     "literal_left_operand": ("    let y = 2 * (x as u8)\n" + _AWAIT, "y", "u8"),
-    # An all-literal operand is one literal (AGAST #4082).
+    # An all-literal operand is one literal.
     "folded_left_operand": ("    let y = (3 - 1) * (x as u8)\n" + _AWAIT, "y", "u8"),
     "shift_keeps_left": ("    let y = 1 << (x as u8)\n" + _AWAIT, "y", "i64"),
     "comparison_is_bool": ("    let y = x > 3\n" + _AWAIT, "y", "bool"),
@@ -78,7 +78,7 @@ TYPES = {
     "negation": ("    let y = -(x as i16)\n" + _AWAIT, "y", "i16"),
     "cast": ("    let y = x as u8\n" + _AWAIT, "y", "u8"),
     "call_return_type": ("    let y = twice(x)\n" + _AWAIT, "y", "i32"),
-    # A bare async call is the callee's future (AGAST #1395).
+    # A bare async call is the callee's future.
     "async_call_is_future": ("    var y = fetch(x)\n" + _AWAIT, "y", "fetch$Future"),
     # An earlier untyped local's inferred type flows on.
     "local_of_local": ("    let y = x as u16\n    let z = y\n" + _AWAIT, "z", "u16"),
@@ -148,7 +148,7 @@ def test_untyped_async_local_of_unknown_type_is_refused(tmp_path, name):
                f"give `{local}` a type (`let {local}: T = ...`)")
     src, where = _located(marked)
     got = batching.refused("ritz0", src, _batch_compile(None), at=tuple(map(int, where.split(":"))))
-    if got is not None:  # AGAST #2806: this row's diagnostics from its chunk's batch
+    if got is not None:  # This row's diagnostics from its chunk's batch
         out, where = got
     else:
         comp, _ll, _ = _compile("ritz0", None, tmp_path, name, src)

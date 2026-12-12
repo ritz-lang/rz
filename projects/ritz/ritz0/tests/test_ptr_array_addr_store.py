@@ -23,7 +23,7 @@ AGAST #3170: the same store into a `[N]*T` struct field (local, global, via
 import pytest
 from test_ref_into_value import COMPILERS, _run
 
-# AGAST #2806: each test's rows share one compile per compiler (batching.py).
+# Each test's rows share one compile per compiler (batching.py).
 pytestmark = [pytest.mark.integration, pytest.mark.batched]
 
 _STRUCT = "struct S\n    v: i32\n\n"
@@ -66,7 +66,7 @@ def test_an_address_stored_into_a_pointer_array(tmp_path, compiler, where, point
     assert _run(compiler, tmp_path, name, _program(where, pointee, addr)) == 0
 
 
-# AGAST #3170: the same store into a `[N]*T` FIELD of a struct: a local
+# The same store into a `[N]*T` FIELD of a struct: a local
 # struct, a global one, and one reached through an `@&H` reference.  ritz1
 # narrowed the element with inttoptr there too (emit_field_array_elem_store).
 FIELD_PLACES = {

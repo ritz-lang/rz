@@ -56,7 +56,7 @@ def run_with(ritz1_bin, compile_with):
         return _string_objects(compiler, ritz1_bin)
 
     def go(compiler, name, program):
-        got = batching.run(compiler, program, for_header.batch_build(ritz1_bin, strings),  # #2806
+        got = batching.run(compiler, program, for_header.batch_build(ritz1_bin, strings),
                            compile=for_header.batch_compile(ritz1_bin))
         if got is not None:
             return got
@@ -182,10 +182,10 @@ def a_span_slices_however_it_was_bound(shape):
     return Run(f"{HEADER}{before}pub fn main() -> i32\n{body}", 32)
 
 
-# AGAST #2501: a Vec slice into a Span slot is a view of the Vec, not
+# A Vec slice into a Span slot is a view of the Vec, not
 # vec_slice's copy (ritz0's _emit_vec_span_slice, LANGUAGE_SPEC §3.4):
 # `Span$T { ptr: v.data + lo, len: hi - lo }`.  ritz1 refused it, located
-# ("this slice ... isn't lowered by ritz1"); before #2451, unlocated.
+# ("this slice ... isn't lowered by ritz1").
 VEC_SETUP = BOXES["Vec"][0]
 COUNTER = "var g_calls: i32 = 0\n\nfn idx() -> i64\n    g_calls += 1\n    return 1\n\n"
 
@@ -230,7 +230,7 @@ def a_call_inside_the_low_bound_of_a_vec_view_is_refused_on_ritz1():
                    "this slice of a Vec, Span or String isn't lowered by ritz1")
 
 
-# AGAST #2877: the same view wherever a Span is expected, not only an annotated
+# The same view wherever a Span is expected, not only an annotated
 # let: a return (`-> Span<T>`, `-> [T]`, or the tail), an argument, and a
 # variant payload (`Some(..)` into `-> Option<[T]>`, `Ok(..)`).  ritz1 made a
 # vec_slice copy there (a Vec in a Span slot) or, for a field through a `&B`,
@@ -261,7 +261,7 @@ INTO_SPAN_SITES = {
 @case(site=sorted(INTO_SPAN_SITES))
 def a_vec_slice_where_a_span_is_expected_is_a_view(site):
     before, setup = INTO_SPAN_SITES[site]
-    # `some_field_through_ref` moves `v` into `b` (#2159): `b.data` is the Vec,
+    # `some_field_through_ref` moves `v` into `b`: `b.data` is the Vec,
     # so its bytes are `b.data.data`; every other site still holds `v`.
     back = "b.data" if site == "some_field_through_ref" else "v"
     body = ("    t[0] = 7\n"
@@ -274,7 +274,7 @@ def a_vec_slice_where_a_span_is_expected_is_a_view(site):
 # A view copies nothing, so it takes a Vec of a move-only element (one that
 # owns a Vec): from a local and through a `@&Vec<P>`. ritz0 instantiated the
 # copying Vec<P>.slice for every range index and refused the view with
-# "cannot move out of a reference" (AGAST #6072, imaging's jpeg_decode).
+# "cannot move out of a reference" (imaging's jpeg_decode).
 MOVE_ONLY_VIEW = """\
 struct P
     bytes: Vec<u8>
@@ -325,7 +325,7 @@ def a_slice_of_another_struct_is_refused_on_ritz1():
 
 # A Span<u8> needs no import, and then there's no span_slice: ritz1 builds the
 # view itself, `Span$u8 { ptr: v.ptr + lo, len: hi - lo }`, as ritz0 does.
-# The Span is a parameter: `let v: Span<u8> = @a` is #2502 on ritz1.
+# The Span is a parameter: `let v: Span<u8> = @a` is refused on ritz1.
 NO_IMPORT = """\
 fn idx() -> i64
     return 1
@@ -353,7 +353,7 @@ def a_span_slice_needs_no_import(row):
 
 
 # There `lo` is read twice, for the ptr and the len: a call is evaluated once
-# (AGAST #3126; ritz1 refused it).  Read twice, N is 2 and the len 1 or 2.
+# (ritz1 refused it).  Read twice, N is 2 and the len 1 or 2.
 @case()
 def a_call_in_the_bound_is_read_once():
     program = "var N: i64 = 0\n\nfn bump() -> i64\n    N = N + 1\n    return N\n\n" + NO_IMPORT.format(

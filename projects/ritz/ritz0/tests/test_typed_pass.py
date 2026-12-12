@@ -209,7 +209,7 @@ def test_the_move_checker_has_no_rules_of_its_own_for_the_kinds_it_reads():
         assert MoveChecker.EXPR_TYPES[kind] is MoveChecker._type_from_table, kind
 
 
-# --- a node shared by two bodies (AGAST #3553) --------------------------------
+# --- a node shared by two bodies --------------------------------
 
 SHARED_SOURCE = """
 fn a(v: i32) -> i32
@@ -256,7 +256,7 @@ def test_the_move_checker_reads_each_body_at_its_own_types():
     assert seen == ["u16", "u8"]
 
 
-# --- the kinds whose rules moved to the table (#3553, #4065) -----------------
+# --- the kinds whose rules moved to the table -----------------
 
 def test_the_move_checker_reads_the_table_for_every_kind_it_types():
     """Every kind the move checker types comes from the table: its own
@@ -364,7 +364,7 @@ def test_a_field_is_its_declared_type():
     assert _name(_checker_on(module)._infer_expr_type(field)) == "u8"
 
 
-# --- the emitter (#3555) -----------------------------------------------------
+# --- the emitter -----------------------------------------------------
 
 WIN64_CALL = """
 [[callconv = "win64"]]
@@ -510,7 +510,7 @@ def test_the_emitter_takes_the_types_of_the_kinds_it_reads_from_the_table():
     (string,) = _nodes(module, rast.StringLit)
     (match,) = _nodes(module, rast.Match)
     # A "..." the emitter had marked as_ptr, a match with no result_ritz_type:
-    # their old rules would say `*u8` and nothing (#4068).
+    # their old rules would say `*u8` and nothing.
     string.as_ptr = True
     rows = ((lit, "u32"), (cast, "i8"), (char, "i16"), (string, "StrView"), (match, "u64"))
     for node, ty in rows:

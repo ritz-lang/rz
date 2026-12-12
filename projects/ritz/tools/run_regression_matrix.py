@@ -10,8 +10,8 @@ from pathlib import Path
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-import exec_tmpdir  # noqa: E402  (AGAST #3704)
-import known_failures as kf  # AGAST #1834
+import exec_tmpdir  # noqa: E402
+import known_failures as kf
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from compiler_names import normalize as normalize_compiler  # noqa: E402
 
@@ -28,10 +28,9 @@ RITZ1_SH = str(RITZ_ROOT / "ritz1/build/ritz1")
 
 # The ritzlib modules compiled and linked into every matrix cell. Every name
 # must exist as ritzlib/<name>.ritz; a missing one is a hard error
-# (resolve_ritzlib_modules). It used to be a silent `continue`, so "bytes",
-# which has never existed in git history and which nothing imports, sat here
-# for months as 15 names, 14 links and no diagnostic (AGAST #1345). It was
-# deleted, not written: ritzlib/buf.ritz is the byte-buffer module.
+# (resolve_ritzlib_modules), not a silent `continue`: a name like "bytes",
+# which does not exist and which nothing imports, would sit here as 15 names,
+# 14 links and no diagnostic. ritzlib/buf.ritz is the byte-buffer module.
 #
 # This is NOT ritzlib coverage. The list is what the test_issue_* repros need
 # to link, a minority of the modules on disk; ritzlib_coverage_line() prints
@@ -44,7 +43,7 @@ RITZLIB_MODULES = ["sys", "io", "str", "ascii", "fmt/digits", "cmp", "strview", 
 # Cells that are known to fail live in known-failures/<agast>.toml at the
 # workspace root, as gate = "matrix" entries keyed by (compiler, unit), and are
 # classified by tools/known_failures.py, the one copy of the hard / known /
-# xpass rule (AGAST #1834).  An excuse for ritz1_bootstrap never covers ritz1:
+# xpass rule.  An excuse for ritz1_bootstrap never covers ritz1:
 # the two disagreeing is a self-hosting bug, so each needs its own entry and,
 # if the twins diverge, the passing one turns xpass and the gate goes red.
 #
@@ -54,7 +53,7 @@ RITZLIB_MODULES = ["sys", "io", "str", "ascii", "fmt/digits", "cmp", "strview", 
 # sees the entry go stale (xpass) or keep failing for a listed reason.
 # STRICT-XPASS: an entry that starts passing fails the gate until it is
 # deleted.  An allowlist that cannot go red is an allowlist nobody edits --
-# #1365 found two entries blaming the async framework for what was really a
+# two entries blamed the async framework for what was really a
 # syntax migration.
 
 
@@ -116,15 +115,15 @@ def matrix_exit_code(outcomes):
 
 
 # ---------------------------------------------------------------------------
-# What runs (AGAST #1371)
+# What runs
 #
-# This used to be TESTS, a hardcoded list of 53 file names, and the harness
-# called only fns[0] — the FIRST [[test]] fn in each file. "53/53 × 3" meant
-# 53 of the 560 [[test]] fns in ritz0/test/ had executed. The list never
-# grew (66 files on disk were never in it) and 20 fns inside its own files
-# never ran, including the float_coercion assertion #1370 later found broken.
+# Not a hardcoded list of file names run through only fns[0], the FIRST
+# [[test]] fn in each file: "53/53 × 3" would mean 53 of the 560 [[test]] fns
+# in ritz0/test/ had executed, the list would never grow (66 files on disk were
+# never in it) and 20 fns inside its own files would never run, including the
+# float_coercion assertion, which was broken.
 #
-# Now every *.ritz file in TEST_DIR is discovered, every [[test]] fn in it is a
+# Every *.ritz file in TEST_DIR is discovered, every [[test]] fn in it is a
 # separate unit ("file::fn"), and floor_violations() fails the gate if any
 # [[test]] line on disk did not produce an executed unit. A list goes stale;
 # a floor does not.
@@ -180,7 +179,7 @@ REQUIRES_CPU = {
 }
 
 # --target: the triple every hosted module declares (build_pipeline.HOSTED_TRIPLE);
-# without it clang overrides it with its own default (AGAST #4978).
+# without it clang overrides it with its own default.
 CLANG_C = ["clang", "-c", "--target=x86_64-unknown-linux-gnu", "-O2", "-march=native"]
 
 _MARKER_RE = re.compile(r"^\s*\[\[test\]\]\s*$", re.MULTILINE)
@@ -326,9 +325,9 @@ def floor_violations(srcs, results):
             out.append(f"{name}: {markers} [[test]] line(s) but {parsed} parsed test fn(s) — "
                        f"find_test_fns cannot read a test signature; fix the parser, "
                        f"do not let the fn drop out")
-        # AGAST #4043: build_harness (and `ritz0 --test`) strip main from a
+        # build_harness (and `ritz0 --test`) strip main from a
         # file with [[test]] fns, so that main is compiled by no gate. Three
-        # of them hid a whole-file compile error until #3610.
+        # of them hid a whole-file compile error.
         if markers and _MAIN_RE.search(src):
             out.append(f"{name}: has [[test]] fn(s) and a main, and the harness strips "
                        f"main, so no gate compiles its body — delete main, or move what "
@@ -673,7 +672,7 @@ def main():
     args = ap.parse_args()
 
     # Before env is copied: the executables built under the temp dir are run from there: a noexec /tmp
-    # (bangerang's CIS policy) would fail every one with EACCES (#3704).
+    # (bangerang's CIS policy) would fail every one with EACCES.
     try:
         exec_tmpdir.ensure_exec_tmpdir(out=sys.stdout)
     except exec_tmpdir.SetupError as e:
@@ -753,8 +752,8 @@ def main():
                 detail = info if args.verbose else info[:120]
                 print(f"  {t}: {status} (code={code}) {detail}".replace("\n", " ⏎ "))
 
-        # AGAST #1372 — classify, report, and let the outcome reach the exit
-        # code. AGAST #1371 — plus the floor: what ran must cover what is on
+        # Classify, report, and let the outcome reach the exit
+        # code. Plus the floor: what ran must cover what is on
         # disk, or the gate is red no matter how green the cells are.
         entries = kf.load()
         outcomes = classify_all({cname: results[cname] for cname, _ in compilers}, entries)

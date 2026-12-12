@@ -158,7 +158,7 @@ pub fn main() -> i32
     let r: i32 = 1 + (if c == 1 then say(1) else 2)
     r
 """, H + 3, 38, BOTH),
-    # A match whose value becomes a call argument. LARB R46a (AGAST #3429):
+    # A match whose value becomes a call argument. LARB R46a:
     # a block can't open inside `(`, so it is bound to a `let`, then passed.
     "argument_match": ("""\
 pub fn main() -> i32
@@ -178,7 +178,7 @@ pub fn main() -> i32
         None => 1
     x
 """, H + 5, 20, ("ritz0",)),
-    # AGAST #2256: a method call to a procedure resolves only as it is
+    # A method call to a procedure resolves only as it is
     # emitted, so the check before emission cannot see it; these reach the
     # one after. The diagnostic names the method (`_raise_void_arm`).
     "let_if_method": ("""\
@@ -213,7 +213,7 @@ pub fn main() -> i32
 }
 
 # The method each REJECTED case's arm calls, for ritz0's diagnostic to name.
-# AGAST #2246: `-> void` declares no value either.
+# `-> void` declares no value either.
 REJECTED["let_if_spelled_void"] = ("""\
 fn v(x: i32) -> void
     pass
@@ -233,7 +233,7 @@ METHOD_ARMS = {
 }
 
 LEGAL = {
-    # AGAST #2246: a local fn pointer is called, not the procedure it shadows.
+    # A local fn pointer is called, not the procedure it shadows.
     "let_if_through_a_local_that_shadows_a_procedure": """\
 fn h(x: i64) -> i64
     x
@@ -258,7 +258,7 @@ pub fn main() -> i32
     f(None) - 1
 """,
     # Statement-position match: void arms everywhere, plus a value arm (a
-    # call's: a bare `1` there has no effect, LARB R64, AGAST #3491).
+    # call's: a bare `1` there has no effect, LARB R64).
     "stmt_match": """\
 pub fn main() -> i32
     let o: Option<i32> = None
@@ -312,7 +312,7 @@ pub fn main() -> i32
     g(1)
     0
 """,
-    # AGAST #2256: a statement-position `if` whose arms call methods that
+    # A statement-position `if` whose arms call methods that
     # return nothing uses no value.
     "stmt_if_method_arms": """\
 pub fn main() -> i32

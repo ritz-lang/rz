@@ -101,7 +101,7 @@ def test_the_ticket_rows_compile_at_the_sibling_width(tmp_path):
     ir_text = out.read_text()
     for fn in ("let_binop", "let_unary", "assign_shift", "nested_left", "arg_slot"):
         body = _body(ir_text, fn)
-        # A trap block (#3488) is i64 by construction; only the value path
+        # A trap block is i64 by construction; only the value path
         # must stay at the operand's width.
         wide = [l for l in body
                 if re.search(r"\bi64\b|\btrunc\b", l) and not _TRAP.search(l)]
@@ -129,7 +129,7 @@ def test_a_folded_value_that_does_not_fit_keeps_the_old_path(tmp_path):
     ("1 << 26", 1 << 26),
     ("(0 - 7) / 2", -3),            # sdiv truncates toward zero
     ("(0 - 7) % 2", -1),            # srem takes the dividend's sign
-    ("(1 << 40) >> 38", 4),         # the #1396 hazard: not 0
+    ("(1 << 40) >> 38", 4),         # the 64-bit shift hazard: not 0
     ("(0 - 64) >> 3", -8),          # an i64 `>>` is arithmetic
     ("-(2 + 3)", -5),
 ])

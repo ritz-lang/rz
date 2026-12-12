@@ -227,7 +227,7 @@ class TestEntryFunctionContract:
     @pytest.mark.unit
     def test_uefi_entry_symbol_is_part_of_the_provenance(self, tmp_path, monkeypatch):
         """Changing the entry fn must relink, not reuse the cached PE."""
-        # UEFI .ll routes to rllvm (#4983), whose identity builds rllvm: a
+        # UEFI .ll routes to rllvm, whose identity builds rllvm: a
         # spawn in a unit test. The entry field is producer-independent.
         monkeypatch.setenv("RITZ_OBJ_PRODUCER", "clang")
         bp = _build_module.build_pipeline
@@ -434,7 +434,7 @@ class TestDependencyParsing:
         from build import parse_dependencies
 
         # Create dependency with its own ritz.toml
-        # Note: sources is at top level per RFC #109, not inside [package]
+        # Note: sources is at top level, not inside [package]
         dep_dir = tmp_path / "squeeze"
         dep_dir.mkdir()
         (dep_dir / "lib").mkdir()
@@ -663,7 +663,7 @@ if __name__ == "__main__":
 #
 # A compiler change can change how imports parse or resolve, so it discards
 # every persisted import scan. It also sweeps away what the deleted per-module
-# artifact cache (AGAST #3454) left in old cache directories.
+# artifact cache left in old cache directories.
 
 class TestCacheWholesaleInvalidation:
     """invalidate_if_compiler_changed wipes everything when compiler differs."""
@@ -696,7 +696,7 @@ class TestCacheWholesaleInvalidation:
         fresh = BuildCache(project_root=tmp_path)
         assert fresh.invalidate_if_compiler_changed() is True
         left = sorted(p.name for p in cache.cache_dir.iterdir())
-        # compiler_stamp is the fingerprint's own cache (AGAST #5067), updated
+        # compiler_stamp is the fingerprint's own cache, updated
         # with the new hash rather than wiped like the scans.
         assert left == [".lock", "compiler_hash", "compiler_stamp"], left
         assert fresh.invalidate_if_compiler_changed() is False
@@ -764,7 +764,7 @@ class TestCacheWholesaleInvalidation:
 
     @pytest.mark.parametrize("compiler,driver", [
         ("ritz0", "resolve.py"), ("ritz1_bootstrap", "resolve.py"),
-        # AGAST #3632: build.py's flags, links and [[bin]] parsing moved here.
+        # build.py's flags, links and [[bin]] parsing moved here.
         ("ritz0", "build_pipeline.py"), ("ritz1_bootstrap", "build_pipeline.py"),
         ("ritz0", "manifest.py"), ("ritz1_bootstrap", "manifest.py"),
     ])
@@ -882,7 +882,7 @@ class TestCompileFailureReporting:
             (Path("/p/tab_process.ritz"), "Compiler error: Unknown function: printi"),
         ]
         err = self._report(capsys, failures)
-        # The regression: only the first file used to appear.
+        # Every failing file appears, not only the first.
         for name in ("document.ritz", "history.ritz", "tab_process.ritz"):
             assert name in err, f"{name} missing from report:\n{err}"
 
@@ -991,7 +991,7 @@ class TestIRVerification:
         ll = self._write(tmp_path, self.BAD_IR)
         assert _build_module.verify_ir(ll, Path("src.ritz")) is None
 
-    @pytest.mark.integration  # runs opt/llvm-as (spawn_guard, AGAST #1907)
+    @pytest.mark.integration  # runs opt/llvm-as (spawn_guard)
     @pytest.mark.parametrize("val", ["1", "true", "yes", "on"])
     def test_truthy_values_enable_verification(self, tmp_path, monkeypatch, val):
         if not self._has_verifier():
@@ -1007,7 +1007,7 @@ class TestIRVerification:
         ll = self._write(tmp_path, self.BAD_IR)
         assert _build_module.verify_ir(ll, Path("src.ritz")) is None
 
-    @pytest.mark.integration  # runs opt/llvm-as (spawn_guard, AGAST #1907)
+    @pytest.mark.integration  # runs opt/llvm-as (spawn_guard)
     def test_rejects_invalid_ir_and_names_the_source(self, tmp_path, monkeypatch):
         if not self._has_verifier():
             pytest.skip("no `opt`/`llvm-as` on PATH")
@@ -1020,7 +1020,7 @@ class TestIRVerification:
         assert "emitter_stmt.ritz" in err
         assert str(ll) in err
 
-    @pytest.mark.integration  # runs opt/llvm-as (spawn_guard, AGAST #1907)
+    @pytest.mark.integration  # runs opt/llvm-as (spawn_guard)
     def test_accepts_valid_ir(self, tmp_path, monkeypatch):
         if not self._has_verifier():
             pytest.skip("no `opt`/`llvm-as` on PATH")
@@ -1072,7 +1072,7 @@ class TestIRVerification:
 
 
 # ---------------------------------------------------------------------------
-# AGAST #1314 — partial package builds must fail
+# Partial package builds must fail
 #
 # build_package() returned only the binaries that SUCCEEDED, so the only
 # available predicate was `if not built:` — true solely when ZERO binaries
@@ -1194,7 +1194,7 @@ class TestPartialBuildIsFailure:
 class TestPartialBuildExitCode:
     """End-to-end: the process exit code, via a real compiler run."""
 
-    # Real build.py without --no-cache: shared .ritz-cache (#1804, conftest.py).
+    # Real build.py without --no-cache: shared .ritz-cache (conftest.py).
     @pytest.mark.xdist_group("tree")
     @pytest.mark.integration
     def test_build_exits_nonzero_when_one_of_two_binaries_fails(self, tmp_path):
@@ -1221,7 +1221,7 @@ class TestPartialBuildExitCode:
 
 
 # ---------------------------------------------------------------------------
-# AGAST #1538: a package can import its own modules by its package name.
+# A package can import its own modules by its package name.
 #
 # tome/lib/client.ritz imports `tome.resp` (the fully-qualified form, so that
 # spire and nexus can consume it through `tome = { path = "../tome" }`). Under
@@ -1332,7 +1332,7 @@ class TestSelfNamespace:
         bare = _build_module.ritz1_env()["RITZ_PATH"].split(os.pathsep)
         assert bare[:2] == [str(_build_module.ROOT), str(_build_module.ROOT.parent)]
 
-    # Real build.py without --no-cache: shared .ritz-cache (#1804, conftest.py).
+    # Real build.py without --no-cache: shared .ritz-cache (conftest.py).
     @pytest.mark.xdist_group("tree")
     @pytest.mark.integration
     @pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
@@ -1341,8 +1341,8 @@ class TestSelfNamespace:
         import os
         import subprocess
         if compiler == "ritz1_bootstrap":
-            # AGAST #1595: build ritz1, don't skip (CI's #1327 guard).  The
-            # build is conftest's once-per-session fixture (#1804), requested
+            # Build ritz1, don't skip (CI guard).  The
+            # build is conftest's once-per-session fixture, requested
             # only by the ritz1 arm so the ritz0 arm does not wait on it.
             request.getfixturevalue("ritz1_bin")
         pkg = _self_import_package(tmp_path)
@@ -1361,12 +1361,12 @@ class TestSelfNamespace:
 
 
 # ---------------------------------------------------------------------------
-# AGAST #3825: a namespace's source roots reach ritz1 as `--dep name=dir`.
+# A namespace's source roots reach ritz1 as `--dep name=dir`.
 #
 # ritz0 resolves `import ns.mod` against every one of ns's declared `sources`
-# (DependencySpec.resolve_import). ritz1 used to see only RITZ_PATH and probe
-# <entry>/<ns>/{lib,src}, so zeus's `import zeus.echo_handler`, which lives in
-# zeus's `examples` source root, built under ritz0 and not under ritz1.
+# (DependencySpec.resolve_import). ritz1 must get them too: probing only RITZ_PATH as
+# <entry>/<ns>/{lib,src} would build zeus's `import zeus.echo_handler`, which
+# lives in zeus's `examples` source root, under ritz0 and not under ritz1.
 # ---------------------------------------------------------------------------
 
 _NS_PKG = "nsdirs3825"  # unlike any workspace project: projects/ can't mask it
@@ -1433,7 +1433,7 @@ class TestNamespaceSourceDirs:
         deps = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--dep"]
         assert deps == [f"ritzlib={tmp_path / 'ritzlib'}"], cmd
 
-    # Real build.py without --no-cache: shared .ritz-cache (#1804, conftest.py).
+    # Real build.py without --no-cache: shared .ritz-cache (conftest.py).
     @pytest.mark.xdist_group("tree")
     @pytest.mark.integration
     @pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
@@ -1493,7 +1493,7 @@ class TestNamespaceSourceDirs:
 
 
 # ---------------------------------------------------------------------------
-# AGAST #1313: freestanding IR must not acquire libc calls from loop-idiom
+# Freestanding IR must not acquire libc calls from loop-idiom
 # recognition.
 # ---------------------------------------------------------------------------
 
@@ -1507,7 +1507,7 @@ FREESTANDING_LIBC_SYMBOLS = {
 # unless the IR says not to. Ritz links -nostdlib, so such a call is an
 # undefined reference at link time -- or, for ritzlib's own memcpy, infinite
 # self-recursion at runtime.
-# The helpers are `pub` (external linkage) on purpose (AGAST #2839). Private
+# The helpers are `pub` (external linkage) on purpose. Private
 # helpers are `internal`, so -O2 inlines them into main with constant sizes;
 # the resulting fixed-size memset/memcpy intrinsics are expanded inline by the
 # backend and never reach libc. That left clang 21's strlen idiom (new in
@@ -1674,9 +1674,9 @@ class TestFreestandingIRHasNoLibcCalls:
             "load-bearing and build.py's comment is stale")
 
 
-# ---- an llvm.memset the compiler emits on purpose still links (AGAST #1326) --
+# ---- an llvm.memset the compiler emits on purpose still links --
 #
-# "no-builtins" (#1313) stops clang SYNTHESISING a libc call from a loop.  It
+# "no-builtins" stops clang SYNTHESISING a libc call from a loop.  It
 # does not stop the backend lowering an intrinsic the compiler emitted on
 # purpose: ritz0 fills a large `[0; N]` / `[b; N]` with llvm.memset, which
 # lowers to `call memset`.  ritz0 answers that with _emit_memset_function.
@@ -1795,7 +1795,7 @@ def test_no_builtins_does_not_stop_intrinsic_lowering(intrinsic, tmp_path):
     assert _undefined_libc_symbols(obj) == {intrinsic}
 
 
-# ---- a build's artifact dir is under the build cache, not /tmp (AGAST #3906) --
+# ---- a build's artifact dir is under the build cache, not /tmp --
 #
 # compile_binary, compile_library and compile_freestanding_binary each compile
 # a build's modules into a throwaway dir.  It was tempfile.mkdtemp(): /tmp, a

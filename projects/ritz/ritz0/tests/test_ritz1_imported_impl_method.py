@@ -153,7 +153,7 @@ def _build(compiler: str, tmp_path: Path, name: str, files: dict[str, str]):
     (pkg / "ritz.toml").write_text(
         f'[package]\nname = "{name}"\nversion = "0.1.0"\n'
     )
-    # AGAST #2793: cached build; ritzlib objects come from the session's
+    # Cached build; ritzlib objects come from the session's
     # content-addressed store, the per-project index stays in the package.
     env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT),
                RITZ_BUILD_CACHE_DIR=str(pkg / ".build-cache"))
@@ -186,7 +186,7 @@ def _build_and_run(
     return subprocess.run([str(exe)], capture_output=True, timeout=60).returncode
 
 
-# AGAST #4914: `self.st.text()` -- a method call through a field, where the
+# `self.st.text()` -- a method call through a field, where the
 # field's struct (Store) and its method's impl are in another file.  ritz1's
 # monomorphizer's `var t = ...` tracking handled a Method call's receiver
 # only when it was a plain local ident (track_method_init_local): a receiver
@@ -194,11 +194,11 @@ def _build_and_run(
 # `t.push_view(..)` wanted `push_view` at every Vec instance this file had
 # collected through Store's own fields, Vec<Item>'s included (Item.bytes is
 # the struct's *other* Vec field) -- "cannot move out of a reference" in
-# gvec.ritz, the same family as #4778 items 2-3 and #4838.  The same
+# gvec.ritz, the same family as other moves out of a reference.  The same
 # program with Store in main.ritz's own file built on every compiler, so
 # this needs the two-file split.
 #
-# AGAST #4942: the same, with the receiver a method's result rather than a
+# The same, with the receiver a method's result rather than a
 # field, `self.store().text()` (`store` returning `@Store`, as buddhafinger's
 # `Editor.buf()`): that receiver was untracked too.
 STORE_WITH_FIELD_METHOD = """\
@@ -237,7 +237,7 @@ fn main() -> i32
     (e.grab() + e.grab_through()) as i32
 """
 
-# AGAST #5997: `@f()?` lent to a call, in a generic instantiated from
+# `@f()?` lent to a call, in a generic instantiated from
 # another module.  ritz0 passed the payload where `width` wants its address
 # (clang: `%Chunk* != %Chunk`); ritz1 said "cannot take address".
 FMT_TRY_LENT = """\
@@ -360,7 +360,7 @@ def test_imported_impl_method_matches_ritz0(ritz1_bin, ritz1, run_case, tmp_path
         assert want == expected, f"ritz0 oracle drifted for {case}: {want}"
     got = run_case("ritz1_bootstrap", case, tmp_path, want)
     assert got == want, f"{case}: ritz1 exit {got}, ritz0 exit {want}"
-    # AGAST #4914: ritz1_bootstrap and ritz1 must accept an identical set of
+    # Ritz1_bootstrap and ritz1 must accept an identical set of
     # programs (projects/ritz/CLAUDE.md); this case was the first the two
     # disagreed on (ritz1 inherited the bug from its own source).
     got_sh = run_case("ritz1", case, tmp_path, want)

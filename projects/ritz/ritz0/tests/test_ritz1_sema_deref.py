@@ -92,7 +92,7 @@ impl<T, U> Deref for Ro2<T, U>
 STOPS_WANTED = [
     ("11:6", "`Lone` implements `DerefMut` without `Deref`"),
     ("23:7", "`r.k = …` needs `DerefMut`, and `Ro<H>` implements only `Deref`"),
-    # AGAST #4924: two type arguments, `, `-separated.
+    # Two type arguments, `, `-separated.
     ("26:8", "`r2.k = …` needs `DerefMut`, and `Ro2<H, i32>` implements only `Deref`"),
 ]
 
@@ -183,7 +183,7 @@ def test_the_emitter_rewrites_nothing():
 
 @pytest.mark.unit
 def test_the_emitter_names_tuples_without_writing_the_node():
-    # AGAST #4408 (#1816): the last write-back was tuple literal naming.
+    # The last write-back was tuple literal naming.
     # tuple_lit_infer / tuple_lit_name wrote a nameless tuple's struct name
     # into its Expr (`e.ident`) mid-lowering, once per error
     # path and once per success path, so a later site in the same emission
@@ -191,13 +191,13 @@ def test_the_emitter_names_tuples_without_writing_the_node():
     # node is left as the parse built it.  `sub_e` and `id` below are nodes the
     # emitter builds, so they are not write-backs (emitter_print.ritz's fmt_*
     # constructors are new nodes too).
-    # The tuple naming moved to emitter_decl.ritz with the let inference (AGAST #1818).
+    # The tuple naming moved to emitter_decl.ritz with the let inference.
     expr = (SRC / "emitter_expr.ritz").read_text() + "\n" + (SRC / "emitter_decl.ritz").read_text()
     writes = re.findall(r"^\s+e\.ident(?:\.ptr|\.len)?\s*=", expr, re.MULTILINE)
     assert writes == [], (
         "emitter_expr.ritz / emitter_decl.ritz still write a field of an existing Expr node "
         f"({len(writes)} sites): tuple naming must return the name, not store it")
-    # Both return it (AGAST #4765).
+    # Both return it.
     for fn, gives in (("tuple_lit_infer", "-> Option<StrView>"), ("tuple_lit_name", "-> Option<StrView>")):
         m = re.search(rf"^(?:pub )?fn {fn}\(.*$", expr, re.MULTILINE)
         assert m is not None, f"{fn} is gone or renamed"
@@ -207,8 +207,8 @@ def test_the_emitter_names_tuples_without_writing_the_node():
 
 @pytest.mark.unit
 def test_deref_field_types_its_receivers_with_sema_expr_ty():
-    # AGAST #3810: `.`'s receiver is typed by sema_expr_ty, and sema_walk
-    # binds the locals it used to leave untyped; deref_field keeps no typer
+    # `.`'s receiver is typed by sema_expr_ty, and sema_walk
+    # binds the locals; deref_field keeps no typer
     # (df_ty) or notes (SemaVar.recv, df_note_*) of its own.
     df = (SRC / "deref_field.ritz").read_text()
     for name in ("fn df_ty(", "fn df_elem_ty(", "df_note_", "v.recv"):

@@ -126,7 +126,7 @@ def test_cli_list_runs_and_includes_buddhafinger():
     assert packages == list(builder_matrix.MATRIX_PACKAGES)
 
 
-# --- AGAST #4846, #5194: the run list --------------------------------------
+# --- the run list --------------------------------------
 
 
 @pytest.mark.unit
@@ -176,7 +176,7 @@ def test_an_empty_run_list_is_refused():
         builder_matrix.list_packages(rz=rz, known=_FakeKnown(), only=())
 
 
-# --- AGAST #4847: what each matrix entry runs -------------------------------
+# --- what each matrix entry runs -------------------------------
 
 
 @pytest.mark.unit

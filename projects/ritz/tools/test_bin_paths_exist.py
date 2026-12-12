@@ -19,7 +19,7 @@ pytestmark = pytest.mark.unit
 
 WORKSPACE = Path(__file__).resolve().parents[3]
 
-# Retired code nothing builds (rz.toml [workspace].exclude, AGAST #1405).
+# Retired code nothing builds (rz.toml [workspace].exclude).
 SKIP_DIRS = ("projects/ritz/docs/archive/",)
 
 

@@ -57,7 +57,7 @@ def _fn(mod, name):
     return next(i for i in mod.items if getattr(i, "name", None) == name)
 
 
-# --- the two #2193 repros -------------------------------------------------
+# --- the two repros -------------------------------------------------
 
 REPRO_AND = """\
 fn f(a: bool, b: bool, c: bool, d: bool) -> bool
@@ -182,7 +182,6 @@ fn f(b: Box<Box<i32>>) -> Box<Box<i32>>
 
 
 def test_same_indent_continuation_unchanged():
-    # AGAST #2954.
     src = "fn f(a: i32, b: i32) -> bool\n    a == 0 and\n    b == 0\n"
     e = _fn(parse(src), "f").body.expr
     assert isinstance(e, rast.BinOp) and e.op == "and"

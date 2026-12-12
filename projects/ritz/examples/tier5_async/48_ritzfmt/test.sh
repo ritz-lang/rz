@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
-# Scratch from mktemp -d, removed only by this trap: gates share /tmp
-# (AGAST #3178), so a fixed /tmp name is shared with every other gate.
+# Scratch from mktemp -d, removed only by this trap: gates share /tmp,
+# so a fixed /tmp name is shared with every other gate.
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 
@@ -50,7 +50,7 @@ echo "$result" | grep -q "fn foo()$" || { echo "FAIL: write mode"; exit 1; }
 result=$(printf "fn foo()\n  x\n" | $FMT -i 2)
 echo "$result" | grep -q "^  x" || { echo "FAIL: custom indent"; exit 1; }
 
-# --- argument parsing (ritzlib.argspec, AGAST #1493) ---
+# --- argument parsing (ritzlib.argspec) ---
 # usage_error WANT CMD...: CMD must exit 1 with exactly WANT on stderr.
 usage_error() {
   local want=$1 rc=0 err; shift

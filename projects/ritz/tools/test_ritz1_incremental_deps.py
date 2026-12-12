@@ -26,7 +26,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent  # projects/ritz
 IMPORT_RE = re.compile(r"^\s*(?:pub\s+)?import\s+([A-Za-z_][\w.]*)", re.M)
 
-# Shell, not Python (AGAST #6085): every rebuild test spawns one of these
+# Shell, not Python: every rebuild test spawns one of these
 # per source file -- "every importer"/"every module" tests spawn hundreds --
 # and a `python3` start is ~35ms against ~1-2ms for a shell script, which
 # was most of this file's cost in the tools/ budget. Same contract as the
@@ -54,7 +54,7 @@ FAKE_RITZ0 = textwrap.dedent(
     """
 )
 
-# ritzlib objects come from `cas.py get-or-build` (AGAST #1894), which always
+# ritzlib objects come from `cas.py get-or-build`, which always
 # runs the real ritz0; this stands in for it the way FAKE_RITZ0 stands in for
 # ritz0: record the source, emit a trivial object.
 FAKE_CAS_OBJ = textwrap.dedent(
@@ -80,7 +80,7 @@ def _copy_sources(src: Path, dst: Path) -> None:
         src / "ritz1",
         dst / "ritz1",
         ignore=shutil.ignore_patterns("build", "__pycache__"),
-        # Copy links as links (AGAST #2241): a dangling build.py convenience
+        # Copy links as links: a dangling build.py convenience
         # link would otherwise raise shutil.Error. Tracked links are relative
         # into ritzlib/, so they resolve inside the scratch copy.
         symlinks=True,
@@ -196,8 +196,8 @@ def test_struct_change_rebuilds_every_importer(tree: Path) -> None:
 def test_transitive_import_change_rebuilds(tree: Path) -> None:
     # main does not import emitter_decl directly, only via emitter ->
     # emitter_stmt.  (Not emitter_core: main uses its names, so imports it,
-    # AGAST #3891.  Not emitter_stmt: it declares no struct since #1818 moved
-    # DeclTy to emitter_decl.)
+    # directly.  Not emitter_stmt: it declares no struct; DeclTy lives in
+    # emitter_decl.)
     main_imports = IMPORT_RE.findall((tree / "ritz1/src/main.ritz").read_text())
     assert "emitter_decl" not in main_imports and "emitter" in main_imports
     _edit_struct(tree / "ritz1" / "src" / "emitter_decl.ritz")
@@ -214,10 +214,10 @@ def test_ritzlib_struct_change_rebuilds_importers(tree: Path) -> None:
 
 @pytest.mark.integration
 def test_ritz0_change_rebuilds_every_module(tree: Path) -> None:
-    # AGAST #4926: a .ll depended on its .ritz alone, so after a ritz0 fix an
+    # a .ll depended on its .ritz alone, so after a ritz0 fix an
     # incremental build linked the modules the old ritz0 compiled, bug
     # included.  ritz0's fingerprint (RITZ0_ID) is a prerequisite of each.
-    # AGAST #5187: the ritzlib rules were missed -- their .o came from the
+    # the ritzlib rules were missed -- their .o came from the
     # CAS keyed on ritz0, but make never asked it again, so those objects
     # stayed as the old ritz0 compiled them.  The stamp is their prerequisite
     # too now.
@@ -241,14 +241,14 @@ def test_clean_removes_dep_files(tree: Path) -> None:
     assert not list((tree / "ritz1" / "build").glob("*.d"))
 
 
-# --- AGAST #5005: ritz1 is relinked only for its own inputs, and atomically --
+# --- ritz1 is relinked only for its own inputs, and atomically --
 #
 # Under xdist a test exec'd ritz1/build/ritz1_bootstrap while a nested session's
 # `make -C ritz1 ritz1_bootstrap` relinked it: `PermissionError: [Errno 13]`, or the file
 # missing.  ld writes its output in place, so for the length of the link the
 # path is a truncated, not-yet-executable file.  The relink had no reason of
 # ritz1's own either: build.py rewrites runtime/ritz_start.x86_64.o whenever its
-# producer stamp differs (rllvm, AGAST #4808), and ritz1 linked that shared
+# producer stamp differs (rllvm), and ritz1 linked that shared
 # object, so the first hosted build of a session made ritz1 stale.
 
 
@@ -354,7 +354,7 @@ def test_a_failed_link_keeps_the_old_ritz1(tree: Path) -> None:
     assert _link_temps(tree) == []
 
 
-# --- AGAST #5817: two builds of one tree at once both succeed -----------------
+# --- two builds of one tree at once both succeed -----------------
 #
 # Two xdist workers each ran `./rz build goliath`, and both rebuilt
 # ritz1_bootstrap in one ritz1/build: each recipe wrote a fixed
@@ -458,7 +458,7 @@ def test_command_line_variables_reach_the_locked_build(tree: Path) -> None:
     assert marker.exists()
 
 
-# AGAST #2241: `build.py build --all` leaves a convenience link at
+# `build.py build --all` leaves a convenience link at
 # <pkg>/<bin> -> build/debug/<bin> (ritz1_bootstrap/ritz1 among ~60 others). The gate
 # deletes ritz1/build/ but not the ignored link, so it dangles; a copytree that
 # follows links then raised shutil.Error and all five tests above ERRORed at
@@ -485,7 +485,7 @@ def test_copy_sources_tolerates_dangling_link(tmp_path: Path, pkg: str) -> None:
 @pytest.mark.unit
 def test_copy_sources_keeps_tracked_links_inside_the_copy(tmp_path: Path) -> None:
     # A tracked link relative into ritzlib/ (as ritz1/bootstrap_ritzlib/*
-    # were until AGAST #3912), copied as a link, resolves in the scratch tree.
+    # were), copied as a link, resolves in the scratch tree.
     src = _scratch_src(tmp_path)
     (src / "ritz1" / "io.ritz").symlink_to("../ritzlib/io.ritz")
     _copy_sources(src, tmp_path / "dst")

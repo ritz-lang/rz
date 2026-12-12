@@ -91,7 +91,7 @@ REFUSED = {
     "value_for_pointer": ("p.take(^p)", _wrong(2, "take", f"{_Q}*", _P)),
     # An sret method: llvmlite's `#N` counts the slot, the message doesn't.
     "sret_method": ("p.big(^q)", _wrong(2, "big", "i64", _Q)),
-    # _emit_call's #3294 and #2136 words, through the method's def.
+    # _emit_call's diagnostics, through the method's def.
     "another_struct": ("p.eat(^p)", "parameter `q` is declared `Q` but its argument is a `P`"),
     "enum_for_int": ("p.sz(^Lo)", ("argument 2 of `sz`: expected u64, found enum 'Lv'; "
                                    "convert with `as`")),

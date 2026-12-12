@@ -108,8 +108,8 @@ def _importer_checks(compiler: str, root: Path) -> list[str]:
         wrong.append(f"g.ll does not define @counter as 7: {counter[:200]}")
     # As ritz0: nothing merges by name, so neither is ODR (weak_odr), and
     # both are external, so a generic's instance in an importer links to a
-    # private one (AGAST #5045). ritz1 names a private one by its file's
-    # hash, as a private fn (AGAST #5027), so two files' are still two.
+    # private one. ritz1 names a private one by its file's
+    # hash, as a private fn, so two files' are still two.
     if not big.startswith("global ") or _symbol(g, "big") != "big":
         wrong.append(f"pub @big is not plain external linkage under its name: {big[:200]}")
     if not counter.startswith("global "):

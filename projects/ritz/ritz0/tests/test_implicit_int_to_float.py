@@ -23,7 +23,7 @@ import pytest
 from float_rules import int_into_float_inexact
 from test_ref_into_value import COMPILERS, _assert_refused, _run
 
-# AGAST #2806: each test's rows share one compile per compiler (batching.py).
+# Each test's rows share one compile per compiler (batching.py).
 pytestmark = [pytest.mark.integration, pytest.mark.batched]
 
 # pair -> (source type, slot type, source value, the value as a float literal)
@@ -188,7 +188,7 @@ def test_inexact_integer_is_refused(tmp_path, compiler, name):
     _assert_refused(compiler, tmp_path, name, marked, int_into_float_inexact(src, dst))
 
 
-# Every refused pair compiles with `as` (keeping #2192's semantics), and
+# Every refused pair compiles with `as` (keeping its semantics), and
 # integer literals are unaffected, inexact ones included.
 WITH_AS_AND_LITERALS = """\
 fn f(a: i64, b: u64, c: i32, d: u32) -> i32

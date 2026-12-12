@@ -266,11 +266,11 @@ pub fn main() -> i32
 """,
         12,
     ),
-    # AGAST #4945: `Ok` / `Err` / `Some` / `None` in a Result or Option slot
+    # `Ok` / `Err` / `Some` / `None` in a Result or Option slot
     # is the carrier's constructor even when two user enums declare it (as
     # goliath's ErrorCode and harland's VtdDma both declare a unit `Ok`): the
     # slot decides, as for any variant.  ritz0 called `Ok(())` ambiguous; ritz1
-    # didn't.  A bare `Ok` with no slot is still #2039's error.
+    # didn't.  A bare `Ok` with no slot is still an error.
     "carrier_ctor_in_its_slot_not_ambiguous": (
         """\
 enum Code
@@ -339,7 +339,7 @@ pub fn main() -> i32
     # Two specializations of one generic enum, Option$i64 and Option$i32
     # (test_unambiguous_forms_still_compile adds the import),
     # both declare Some / None, but they are not user enums: bare Some /
-    # None still resolve by the expected type (ritz0's first sweep for #2039
+    # None still resolve by the expected type (the checker once
     # flagged ~100 such sites in ritzlib, mausoleum and angelo).
     "generic_specializations_not_ambiguous": (
         """\
@@ -403,7 +403,7 @@ def _assert_located_error(compiler, comp, ll, src, line, col, msg):
     assert comp.returncode != 0, f"{compiler} accepted it:\n{out[-2000:]}"
     assert not ll.exists(), f"{compiler} wrote output despite the error"
     # ritz0 prints the full path, ritz1 the name as given; both end in this.
-    # ritz1 says `error: ` after the location (diag, AGAST #3445).
+    # ritz1 says `error: ` after the location (diag).
     if compiler != "ritz0" and not msg.startswith("error: "):
         msg = "error: " + msg
     assert f"{src.name}:{line}:{col}: {msg}" in out, out[-2000:]

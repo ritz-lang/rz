@@ -74,7 +74,7 @@ def test_a_reference_type_argument_borrows(tmp_path, compiler, site):
 
 # `^` marks where the error lands.
 REFUSED = {
-    # #2339: `@x` is shared, and `v: T` at T = `@&C` is an `@&T` slot.
+    # `@x` is shared, and `v: T` at T = `@&C` is an `@&T` slot.
     "shared_into_value": (C13 + "    var p: @&C = @&c1\n    w<@&C>(p, ^@c3)\n    p.x\n", ADDR_INTO_MUT),
     "shared_into_scalar": ("    var a: i32 = 1\n    var b: i32 = 3\n    var p: @&i32 = @&a\n"
                            "    w<@&i32>(p, ^@b)\n    *p\n", ADDR_INTO_MUT),

@@ -159,7 +159,7 @@ fn main() -> i32
 """,
         10,
     ),
-    # AGAST #2096: a generic impl method returning its own generic struct.
+    # A generic impl method returning its own generic struct.
     # ritz1 called `W$i32_dup` as `i64 (ptr)` against its `%W$i32 (i64)`
     # definition, annotated or not.
     "generic_impl_method_self_struct_annotated": (
@@ -288,7 +288,7 @@ def test_ritz1_spec_method_call_matches_define(ritz1_bin, tmp_path, name):
     assert checked, ir
 
 
-# AGAST #4303: `s` is typed from the impl method `slice`'s `-> Vec<T>`
+# `s` is typed from the impl method `slice`'s `-> Vec<T>`
 # (collection_impl_method), not from the deleted vec_ prefix table.  Untyped,
 # `s.pop()` would still link -- a method on an unknown receiver is wanted on
 # every instance -- but every Vec in the program would get a `pop`.

@@ -4,8 +4,8 @@
 #
 # Port: RITZ_EXAMPLE_PORT if set, else a free port the kernel picks.  A fixed
 # port (it was 9001) collided with any concurrent gate on the same host, since
-# regression.sh hands the server examples per-run ports from the same range
-# (AGAST #1535, #1542).  The server reads RITZ_EXAMPLE_PORT itself, so the
+# regression.sh hands the server examples per-run ports from the same range.
+# The server reads RITZ_EXAMPLE_PORT itself, so the
 # script exports the one it chose.
 
 set -e

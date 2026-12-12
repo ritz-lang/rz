@@ -70,9 +70,9 @@ def test_awaited_async_call_runs(tmp_path, name):
     assert _run("ritz0", None, tmp_path, name, program) == want
 
 
-# 55_async_state_machine's test_loop_await, which #1395 pinned here as a
+# 55_async_state_machine's test_loop_await, which was pinned here as a
 # strict xfail: the state machine ran each await once and evaluated only the
-# body's tail, so this answered 0.  #3727 made the poll a state machine over the
+# body's tail, so this answered 0.  The poll is now a state machine over the
 # whole body; 55 has its test_loop_await back, and this row stays as ritz0's.
 _LOOP_AWAIT = ("async fn dbl(x: i32) -> i32\n    x * 2\n\n"
                "async fn loop_await(n: i32) -> i32\n    var sum: i32 = 0\n    var i: i32 = 0\n"
@@ -114,7 +114,7 @@ def test_async_call_without_await_is_refused(tmp_path, name):
     marked, message = REFUSALS[name]
     src, where = _located(marked)
     got = batching.refused("ritz0", src, _batch_compile(None), at=tuple(map(int, where.split(":"))))
-    if got is not None:  # AGAST #2806: this row's diagnostics from its chunk's batch
+    if got is not None:  # This row's diagnostics from its chunk's batch
         out, where = got
     else:
         comp, _ll, _ = _compile("ritz0", None, tmp_path, name, src)

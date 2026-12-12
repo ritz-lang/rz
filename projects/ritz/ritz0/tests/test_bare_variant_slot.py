@@ -141,7 +141,7 @@ def test_unambiguous_neighbours_and_match_arms_are_not_reported():
     assert types(src) == []
 
 
-# --- A bare variant the slot's enum doesn't declare (AGAST #4656) --------------
+# --- A bare variant the slot's enum doesn't declare --------------
 #
 # `return Block` in a `-> Option<i32>` fn, `Block` a variant of Display only.
 # ritz1 built Display's `Block` into the Option slot and exited 0; ritz0

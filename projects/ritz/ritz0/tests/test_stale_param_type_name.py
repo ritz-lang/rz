@@ -44,7 +44,7 @@ def _compile(compiler, tmp_path, src):
         proc = run_ritz0([str(path), "-o", str(ll)], cwd=tmp_path, env=env, timeout=300)
     else:
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary), str(path), "-o", str(ll)], cwd=tmp_path,
                               env=env, capture_output=True, text=True, timeout=300)
@@ -170,12 +170,12 @@ fn main() -> i32
 
 REJECTED_BY = {
     "ritz0": "Cannot call method 'peek' on unknown type",
-    # AGAST #4665: ritz1 says it in ritz0's words, not as an emitter failure.
+    # ritz1 says it in ritz0's words, not as an emitter failure.
     "ritz1_bootstrap": "Cannot call method 'peek' on unknown type",
     "ritz1": "Cannot call method 'peek' on unknown type",
 }
 
-# #4294 lets a trait impl target `u8` and `*u8`, so ritz0 now names those
+# Lets a trait impl target `u8` and `*u8`, so ritz0 now names those
 # receivers instead of calling them unknown; `peek` is still not an impl
 # method, and the refusal stands with a more precise message.  `**u8` has no
 # impl target, so it keeps the unknown-type message.

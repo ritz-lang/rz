@@ -208,7 +208,7 @@ pub fn main() -> i32
     3
 """,
     # A const table of f64 literals, each the double nearest its literal
-    # (ritz-task-2787's sage POW10, which works around it with u64 bits).
+    # (sage's POW10 works around it with u64 bits).
     "float_table": """\
 const POW10: [6]f64 = [
     1.0e0, 1.0e1, 1.0e2,

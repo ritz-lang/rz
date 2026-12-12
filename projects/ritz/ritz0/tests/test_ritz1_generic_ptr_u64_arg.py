@@ -100,7 +100,7 @@ pub fn main() -> i32
     let s: *u8 = r.cells.get(1)
     return (*s as i64 + r.cells.len + r.n) as i32
 """,
-    # AGAST #1796: `Vec<T>.data` at T = *u8 is `**u8`.  It was cloned as
+    # `Vec<T>.data` at T = *u8 is `**u8`.  It was cloned as
     # `*u8` (1-byte stride, `load i8`), so get/pop returned garbage pointers.
     "vec_ptr_get_pop_deref": HEADER
     + """\

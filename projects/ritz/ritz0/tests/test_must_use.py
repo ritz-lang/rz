@@ -69,7 +69,7 @@ fn main() -> i32
 """
 
 # An arm's last statement before its value is not the arm's value
-# (AGAST #3515: ritz1 kept the arm's value apart from its statements and
+# (ritz1 kept the arm's value apart from its statements and
 # took the call for the block's tail).
 IN_MATCH_ARM = CHECK + """\
 fn main() -> i32
@@ -91,7 +91,7 @@ fn main() -> i32
     v
 """
 
-# LARB R69 (AGAST #3796): an arm of a statement `match`, a branch of a
+# LARB R69: an arm of a statement `match`, a branch of a
 # statement `if` and a loop body are never values, so a call as their last
 # line is discarded too. name -> (program, line, col).
 STMT_TAILS = {
@@ -245,7 +245,7 @@ def test_must_use_applies_to_fns_only(request, tmp_path, compiler):
                           "applies to fn items")
 
 
-# A `[[must_use]]` method (AGAST #5504): a discarded method call is refused
+# A `[[must_use]]` method: a discarded method call is refused
 # as a discarded fn call is, named by the method.
 METHOD_RULE = "result of [[must_use]] method 'get' is discarded"
 

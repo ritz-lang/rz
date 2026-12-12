@@ -42,7 +42,7 @@ from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 
-# Every test compiles with ritz0 (AGAST #1805).
+# Every test compiles with ritz0.
 pytestmark = pytest.mark.integration
 
 # file:line:column: — the format EmitError shares with TypeError,

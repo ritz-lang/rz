@@ -90,7 +90,7 @@ fn main() -> i32
 """
 
 # `describe`: the last arm is a block whose tail is a bool, beside an arm
-# whose value is a String (AGAST #5627). #5479 left this shape refused with
+# whose value is a String. It was once refused with
 # "cannot use bool as an integer" at the next statement.
 STATEMENT_MATCH_BOOL_TAIL = """\
 import ritzlib.string { String, string_new }

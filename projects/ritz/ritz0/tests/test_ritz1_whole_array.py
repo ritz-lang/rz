@@ -681,8 +681,8 @@ pub fn main() -> i32
     var a: [3]i32 = [0, 0, 3]
     return f(a) as i32
 """,
-    # A local can't take a global's name (AGAST #2407): test_local_takes_module_name.py.
-    # AGAST #2517: a 1-D row of an N-D array is a whole-array source.
+    # A local can't take a global's name: test_local_takes_module_name.py.
+    # A 1-D row of an N-D array is a whole-array source.
     "aoa_row_arg": """\
 fn g(a: [4]i32) -> i32
     return a[3]
@@ -701,7 +701,7 @@ pub fn main() -> i32
 """,
 }
 
-# AGAST #2302: a fn returning `[N]T` returns a first-class `[N x T]`, as in
+# A fn returning `[N]T` returns a first-class `[N x T]`, as in
 # ritz0: from a local, a param, a literal or a tail; into a typed or untyped
 # local, an assignment, a by-value argument or nowhere; through a direct, fn
 # pointer, static or method call.  These were strict xfails until it did.
@@ -842,7 +842,7 @@ pub fn main() -> i32
 """,
 }
 
-# AGAST #2302: one per rule the return ABI adds.  Element spellings: a named
+# One per rule the return ABI adds.  Element spellings: a named
 # struct, `i1`, `ptr`.  Sources: a call (`return f()` as a tail).  Instances: a
 # generic fn's `[4]T` at T = i32, and a generic `fn() -> [4]T` param's.  Calls: a method on `self`, a typed local fn
 # pointer.  Targets: a global, a field, `*p`.
@@ -976,8 +976,7 @@ pub fn main() -> i32
     s(@b)
     return b[3]
 """,
-    # An element of the array a call returns is a value, read from a spill
-    # (AGAST #3234); it was refused on both.
+    # An element of the array a call returns is a value, read from a spill; it was refused on both.
     "ret_index": """\
 fn f() -> [4]i32
     var a: [4]i32 = [0, 0, 0, 3]
@@ -990,7 +989,7 @@ pub fn main() -> i32
 
 CASES.update(RETURNS)
 
-# AGAST #2304: `*x = a` and `*x` read whole through any `*[N]T` that records N
+# `*x = a` and `*x` read whole through any `*[N]T` that records N
 # and T: a field, a global, and `x + k` / `x - k` at stride `[N]T` over one.
 # These were strict xfails.
 DEREF_THROUGH = {
@@ -1116,9 +1115,9 @@ pub fn main() -> i32
 
 CASES.update(DEREF_THROUGH)
 
-# AGAST #3191: an untyped `let c = *x` of a `*[N]T` is the `[N]T` local
+# An untyped `let c = *x` of a `*[N]T` is the `[N]T` local
 # `let c: [N]T = *x` declares, a copy.  `*P` on a global read the pointer's own
-# bytes, SILENT, until #2304 refused all four; these were strict xfails.
+# bytes, SILENT; all four are refused.
 UNTYPED_DEREF = {
     "untyped_deref_local": """\
 fn s(p: *[4]i32) -> i32
@@ -1183,7 +1182,7 @@ pub fn main() -> i32
 
 CASES.update(UNTYPED_DEREF)
 
-# AGAST #2305: whole-array sources and targets ritz1 refused or failed closed on
+# Whole-array sources and targets ritz1 refused or failed closed on
 # (they were SOURCE_GAPS).  ritz0 is the oracle for each.  The Span programs
 # take `@`: a bare array into a `Span<T>` is ritz0's "write `@x` to borrow it",
 # so the bare forms the ticket listed were xfailing on ritz0's refusal.
@@ -1438,7 +1437,7 @@ pub fn main() -> i32
 
 CASES.update(SOURCES)
 
-# AGAST #3277: `T = [N]U` inferred from the argument, as `g<[4]i32>(a)` above
+# `T = [N]U` inferred from the argument, as `g<[4]i32>(a)` above
 # spells it: from an array local, a by-value array param, and a generic call's
 # `-> T` result; with a primitive, a struct and a pointer element.
 GENERIC_INFER = {
@@ -1502,7 +1501,7 @@ pub fn main() -> i32
 
 CASES.update(GENERIC_INFER)
 
-# AGAST #3276: a `match` value of array type, as #2305 lowered `if`: each arm
+# A `match` value of array type, lowered as `if` is: each arm
 # stores its own array into the destination, dispatched by emit_match's own
 # pattern tests (no `[N x T]` phi).  A fn tail, a method tail, `return match`,
 # every store target, an untyped `let`, an enum payload arm, a block arm, a
@@ -1654,7 +1653,7 @@ pub fn main() -> i32
 
 CASES.update(MATCHES)
 
-# AGAST #1748: a struct literal's array field from a local or a by-value
+# A struct literal's array field from a local or a by-value
 # array param (was a strict-xfail gap).
 STRUCT_LITERALS = {
     "struct_lit_local": """\
@@ -1683,8 +1682,8 @@ pub fn main() -> i32
 assert not set(STRUCT_LITERALS) & set(CASES)
 CASES.update(STRUCT_LITERALS)
 
-# AGAST #3634: a by-value N-D param and a whole N-D global assignment (were
-# strict-xfail gaps under #2098 and #2099).
+# A by-value N-D param and a whole N-D global assignment (were
+# A by-value N-D param and a whole N-D global assignment.
 ND_WHOLE = {
     "arg_2d": """\
 fn g(a: [2][3]i32) -> i32
@@ -1709,17 +1708,16 @@ pub fn main() -> i32
 assert not set(ND_WHOLE) & set(CASES)
 CASES.update(ND_WHOLE)
 
-# `aoa_row_store`, a whole row of an N-D array (`m[1] = r`), was the last strict
-# xfail here; ritz1 lowers it since AGAST #4666 (test_ritz1_parity_emit_gaps.py),
-# so the gap tests that guarded it went with it.
+# `aoa_row_store`, a whole row of an N-D array (`m[1] = r`), is lowered by
+# ritz1 (test_ritz1_parity_emit_gaps.py).
 
 # Programs ritz0 refuses.  ritz1 has to refuse them too, and write no .ll: most of
-# these used to read the array's first 8 bytes, and the `wrong_elem` ones went
-# through ritz0's element conversion (#2343).  `self_copy`, `*p = [(*p)[3], ...]`, was
-# here: ritz0 refuses it only by failing on `(*p)[i]` (#2331), which LARB R9 makes
-# legal, so it's in test_ritz1_array_pointer_index.py now (#2330).
+# these would read the array's first 8 bytes, and the `wrong_elem` ones go
+# through ritz0's element conversion.  `self_copy`, `*p = [(*p)[3], ...]`, was
+# here: ritz0 refuses it only by failing on `(*p)[i]`, which LARB R9 makes
+# legal, so it's in test_ritz1_array_pointer_index.py now.
 REJECTED = {
-    # AGAST #3277: two arrays of different lengths bind T two ways.
+    # Two arrays of different lengths bind T two ways.
     "generic_infer_array_conflict": """\
 fn g<T>(a: T, b: T) -> i32
     return 3
@@ -1729,7 +1727,7 @@ pub fn main() -> i32
     var b: [3]i32 = [0, 0, 3]
     return g(a, b)
 """,
-    # AGAST #2305: a StrView takes only an `[N]u8` / `[N]i8`, bare or `@`.
+    # A StrView takes only an `[N]u8` / `[N]i8`, bare or `@`.
     "strview_wrong_elem": """\
 fn g(s: StrView) -> i32
     return 3
@@ -1746,7 +1744,7 @@ pub fn main() -> i32
     var a: [3]i32 = [0, 0, 3]
     return g(@a)
 """,
-    # AGAST #2305: `T = [4]i32` is held to its length; `*@a` to `a`'s; a Span
+    # `T = [4]i32` is held to its length; `*@a` to `a`'s; a Span
     # of a global to its element.
     "generic_wrong_len": """\
 fn g<T>(a: T) -> i32
@@ -1782,7 +1780,7 @@ fn g(s: Span<i32>) -> i64
 pub fn main() -> i32
     return g(@G) as i32
 """,
-    # AGAST #3276: a `pass` arm of a `match` stored into a whole array.
+    # A `pass` arm of a `match` stored into a whole array.
     "match_pass_arm": """\
 pub fn main() -> i32
     let c: i32 = 0
@@ -1791,7 +1789,7 @@ pub fn main() -> i32
         _ => pass
     return q[1]
 """,
-    # AGAST #2302: a call's `[N]T` is held to the rule a local's is.
+    # A call's `[N]T` is held to the rule a local's is.
     "ret_wrong_len": """\
 fn f() -> [4]i32
     return [0, 0, 0, 3]
@@ -1834,7 +1832,7 @@ pub fn main() -> i32
     s(@b)
     return b[3]
 """,
-    # AGAST #2304: through a field, a global or `p + k`, N and T are the pointer's.
+    # Through a field, a global or `p + k`, N and T are the pointer's.
     "deref_field_wrong_len": """\
 struct W
     p: *[4]i32
@@ -2296,14 +2294,14 @@ def test_ritz1_abi_is_ritz0s(ritz1_bin, tmp_path):
     assert _signature(ll1.read_text())[1:3] == want[1:3]
 
 
-# AGAST #3276: test_ritz1_refuses_array_tail_value pinned ritz1's refusal of
+# Test_ritz1_refuses_array_tail_value pinned ritz1's refusal of
 # a `match` of `-> [N]T` calls as a fn's tail.  It's lowered now, and
 # MATCHES["match_call_arms_tail"] compares it with ritz0 above.
 
 
-# AGAST #2305: an `if` arm of another length than the array it's stored in.
+# An `if` arm of another length than the array it's stored in.
 # ritz0 writes a `phi [4 x i32]` of a `[3 x i32]`, which only clang refuses.
-# AGAST #3276: a `match` arm is held to the destination the same way.
+# A `match` arm is held to the destination the same way.
 IF_WRONG_LEN = {
     "match_let": """\
 pub fn main() -> i32
@@ -2359,7 +2357,7 @@ def test_ritz1_refuses_if_arm_of_another_length(ritz1_bin, tmp_path, name):
     assert "array length does not match the local array's length" in comp.stdout + comp.stderr
 
 
-# AGAST #2302: ritz0's array return, read from its IR: `[4 x i32]` at the
+# Ritz0's array return, read from its IR: `[4 x i32]` at the
 # definition, the method, the extern declare and every call.
 RET_ABI = """\
 struct S
@@ -2435,7 +2433,7 @@ LOCATED = {
 
 # The slot checks refuse these arguments too, in ref_rules' and array_rules'
 # words, beside the call check's "argument 1 of `g` has the wrong type": both on
-# Sema (AGAST #4011, #4173).
+# Sema.
 LOCATED_ON_SEMA = {
     "arg_ptr_array": "a value doesn't fit a reference slot: write `@x` to borrow it",
     "arg_ptr_i32": "a whole array is not a pointer: `@a[0]` points at its first element",
@@ -2445,7 +2443,7 @@ LOCATED_ON_SEMA = {
 
 
 # ritz1 only: a located diagnostic that starts with the argument and says why,
-# printed as an `error:` (AGAST #3621; _compile_no_ll hides one that isn't),
+# printed as an `error:` (_compile_no_ll hides one that isn't),
 # and LOCATED_ON_SEMA's, where the slot checks refuse the argument too.
 def _argument_message(name):
     said = f"argument 1 of `g` has the wrong type: {LOCATED[name]}"

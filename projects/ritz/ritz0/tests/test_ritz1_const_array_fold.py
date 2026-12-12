@@ -125,7 +125,7 @@ pub fn main() -> i32
     return sum
 """
 
-# AGAST #1606: the fill form `[v; N]`. ritz1 emitted no global for it, so
+# The fill form `[v; N]`. ritz1 emitted no global for it, so
 # `T[i]` indexed through `inttoptr i64 0` (SIGSEGV). Every element is checked.
 FILL_EXPR = """\
 const A: i32 = 1
@@ -173,8 +173,8 @@ FORMS = {
     "fill_i64_for_in": FILL_I64_FOR_IN,
 }
 
-# Forms ritz0 folds that exercise the rest of its const evaluator (AGAST
-# #1568): `as` casts, char literals, `!` on a named const, C-style truncating
+# Forms ritz0 folds that exercise the rest of its const evaluator:
+# `as` casts, char literals, `!` on a named const, C-style truncating
 # `/` and `%` on negative operands, and an expression in the fill form. They
 # are checked against ritz0 only; ritz1 parity for them is not this ticket.
 CAST_CHAR = """\
@@ -201,7 +201,7 @@ pub fn main() -> i32
     return T[0] + 6
 """
 
-# AGAST #2357: `[N]*u8` elements point at their literals' `@.str`, or are null.
+# `[N]*u8` elements point at their literals' `@.str`, or are null.
 PTR_ELEMENTS = """\
 const T: [3]*u8 = [c"A", c"BC", null]
 
@@ -211,7 +211,7 @@ pub fn main() -> i32
     return (*T[1] as i32) - 63
 """
 
-# ritz0 lowers `c"..."` elements too since AGAST #3051, so they join FORMS.
+# ritz0 lowers `c"..."` elements too, so they join FORMS.
 FORMS["ptr_elems"] = PTR_ELEMENTS
 
 RITZ0_ONLY_FORMS = {
@@ -314,8 +314,8 @@ pub fn main() -> i32
     return T[0]
 """
 
-# AGAST #2357: a pointer element is a string or null; an integer is refused
-# (the integer 0 too since #1866, as ritz0 refuses it).
+# A pointer element is a string or null; an integer is refused
+# (the integer 0 too, as ritz0 refuses it).
 UNFOLDABLE_PTR = """\
 const T: [2]*u8 = [c"A", 5]
 

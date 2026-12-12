@@ -39,7 +39,7 @@ import ritz0_inproc
 from test_ritz1_for_iterable import (COMPILERS, MAIN, RITZ1S, SCALARS, SELFHOSTED_BIN, UNSUPPORTED,
                                      _is_refused)
 
-# AGAST #2806: each test's rows share one compile per compiler (batching.py).
+# Each test's rows share one compile per compiler (batching.py).
 pytestmark = pytest.mark.batched
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
@@ -69,7 +69,7 @@ def library_objects(compiler, ritz1_bin, units: tuple) -> tuple:
     """
     work = Path(tempfile.mkdtemp(prefix=f"ritzlib_{compiler}_"))
     # Cached for the whole process, so no test owns it: remove it at exit, or
-    # every gate leaves one per compiler per xdist worker in /tmp (#2875).
+    # every gate leaves one per compiler per xdist worker in /tmp.
     atexit.register(shutil.rmtree, work, True)
     objects = []
     for unit in units:
@@ -94,13 +94,13 @@ def _objects(compiler, ritz1_bin) -> tuple:
 @pytest.fixture
 def compile_with(ritz1_bin, tmp_path):
     def go(compiler, name, program):
-        batching.per_row()  # AGAST #2806
+        batching.per_row()
         work = tmp_path / f"{name}_{compiler}"
         work.mkdir()
         src, ll = work / "main.ritz", work / "main.ll"
         src.write_text(program)
         return _emit(compiler, ritz1_bin, src, ll), ll, work
-    go.batch_compile = batch_compile(ritz1_bin)  # for batching.refused (AGAST #2806)
+    go.batch_compile = batch_compile(ritz1_bin)  # for batching.refused
     return go
 
 
@@ -138,8 +138,8 @@ def batch_compile(ritz1_bin):
 @pytest.fixture
 def run_with(ritz1_bin, compile_with):
     def go(compiler, name, program):
-        got = batching.run(compiler, program, batch_build(ritz1_bin),  # AGAST #2806
-                           compile=batch_compile(ritz1_bin))  # #2867
+        got = batching.run(compiler, program, batch_build(ritz1_bin),
+                           compile=batch_compile(ritz1_bin))
         if got is not None:
             return got
         comp, ll, work = compile_with(compiler, name, program)
@@ -170,7 +170,7 @@ FILL_V = _new("i32", SEED)
 VH = "struct VH\n    k: i64\n    v: Vec<i32>\n    z: i64\n\n"
 FILL_H = "    var h: VH\n    h.v = vec_new<i32>()\n" + _pushes("h.v", SEED)
 OUTER = "struct O\n    n: i32\n    h: VH\n\n"
-# AGAST #2411: a Vec field of a generic struct.  `B$i32` held a `%Vec$T`.
+# A Vec field of a generic struct.  `B$i32` held a `%Vec$T`.
 # ritz0 cannot monomorphise a generic struct whose field names `Vec<T>` now
 # that Vec<T> has Drop (it instantiates `Vec$T_drop`, whose `sizeof(T)` is
 # unresolved), so the field is a concrete Vec; the struct itself stays generic.
@@ -265,7 +265,7 @@ HOLDERS = {
                                      + "    return f<i32>(@b)\n"),
     "generic_struct_field_in_main": _in_main("b.v", FILL_B, GB),
     "field_of_a_let": _in_main("k.v", FILL_H + "    let k: VH = h\n", VH),
-    # AGAST #2410: each walked in place.
+    # Each walked in place.
     "deref": _in_main("*p", FILL_V + "    var p: *Vec<i32> = @v\n"),
     # An array still owns its elements, so a move-only element is borrowed: a
     # pointer keeps the bare-place row distinct from addr_of_array_element.
@@ -276,7 +276,7 @@ HOLDERS = {
 
 @pytest.mark.integration
 def test_ritz0s_allocator_objects_export_every_function(ritz1_bin):
-    # AGAST #3906: a unit is a library module, as build.py compiles one.  Without
+    # A unit is a library module, as build.py compiles one.  Without
     # `--no-runtime` ritz0 made what isn't `pub` internal, ritzlib.memory's
     # helpers and any `impl Drop` method: a program dropping one of its types
     # had an undefined reference (HashMapI64_drop).  An internal function is a
@@ -434,7 +434,7 @@ def test_a_vec_of_vecs(run_with, compiler):
     assert run_with(compiler, "vv", program) == 0
 
 
-# AGAST #2411: `usize` / `isize` are names to ritz1, not primitives, and a
+# `usize` / `isize` are names to ritz1, not primitives, and a
 # Vec<usize> had no element size.  The middle value doesn't fit 32 bits.
 WORDS = {"usize": (1, 5000000000, 7), "isize": (-3, 5000000000, -70000)}
 
@@ -449,7 +449,7 @@ def test_a_word_element_is_read_at_its_width(run_with, compiler, it, ty):
     assert run_with(compiler, f"w_{ty}", program) == 0
 
 
-# AGAST #2411: a Vec of a user enum.  `Vec$C` was taken for a type parameter's
+# A Vec of a user enum.  `Vec$C` was taken for a type parameter's
 # placeholder, so it had no struct.  The payload enum is 16 bytes, the unit one
 # 1: each is walked at its own stride.  The weights make the order count.
 UNIT_ENUM = "enum U\n    A\n    Bb\n    Cc\n\n"
@@ -479,7 +479,7 @@ ENUM_WALKS = {
               "var t: i32 = 0\nvar i: i32 = 1\nfor x in {it}\n    match x\n"
               "        Event.Key(k) => t = t + k * i\n        Event.Quit => t = t + 100 * i\n"
               "    i = i + 1\nif t != 226\n    return 1\nreturn 0\n"),
-    # AGAST #3647: a Vec of an Option / Result, walked at the tagged enum's own
+    # A Vec of an Option / Result, walked at the tagged enum's own
     # stride (2 bytes for Option<u8>, 16 for Option<i64> and Result<i64, i32>).
     # ritz1 refused the element: a tagged enum is no struct find_struct knows.
     # 200 + 200 + 21
@@ -508,7 +508,7 @@ def test_an_enum_element_is_walked_at_its_stride(run_with, compiler, it, name):
     assert run_with(compiler, f"e_{name}", program) == 0
 
 
-# AGAST #2411: the same, with no `for`.  Each failed to compile on ritz1 before
+# The same, with no `for`.  Each failed to compile on ritz1 before
 # any loop was involved.  The values are what ritz0 returns.
 NO_LOOP = {
     "enum_vec_get": (GVEC + UNIT_ENUM + MAIN + _FILL_U + "    let g: U = v.get(1)\n"
@@ -538,7 +538,7 @@ NO_LOOP = {
                                   + "    var b: B<U> = B<U> { k: 0, v: vec_new<U>() }\n"
                                   "    b.v.push(U.A)\n    b.v.push(U.Cc)\n"
                                   "    return f<U>(@b)\n", 2),
-    # AGAST #1578: a Vec of an Option / Result.  `vec_push$Option$i64`'s `data + i`
+    # A Vec of an Option / Result.  `vec_push$Option$i64`'s `data + i`
     # had "element size of pointee unknown": a tagged enum is no struct ritz1 finds.
     # The AGAST repro: a None pushed, read back, and the length.
     "option_none_push_get_len": (GVEC + MAIN + "    var v: Vec<Option<i64>> = vec_new<Option<i64>>()\n"
@@ -548,7 +548,7 @@ NO_LOOP = {
                                  "    return v.len() as i32\n", 1),
 }
 
-# AGAST #1578: Some and None round-trip through a Vec of each tagged enum, at its
+# Some and None round-trip through a Vec of each tagged enum, at its
 # own stride: Option<u8> is 2 bytes, Option<i32> 8, Option<i64> 16, Result<i64, i32>
 # 16.  The middle element is the other variant, so a stride off by any amount reads
 # the wrong tag or payload.  Each value is checked; the return is what ritz0 gives.
@@ -619,7 +619,7 @@ impl Drop for D
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_move_only_element_is_not_dropped_by_the_loop(run_with, compiler):
     # `d` is built whole: a D has its own drop, so `var d: D` then `d.x = 5`
-    # is a store into an unwritten D (§13.6, AGAST #4033).
+    # is a store into an unwritten D (§13.6).
     program = (GVEC + _DROPS + MAIN + "    var v: Vec<D> = vec_new<D>()\n    var d = D { x: 5 }\n"
                "    v.push(d)\n"
                + _body("var t: i32 = 0\nfor e in v\n    t = t + e.x\nif t != 5\n    return 1\n"
@@ -641,8 +641,8 @@ def test_a_struct_binding_is_a_let(compile_with, compiler):
 
 # Trips, with `push` in the body while there's room: 3 was walking a copy, and 6
 # sees the new `len`.  The method receiver auto-borrows its place, so this is
-# the one call shape now that the free `vec_push` is gone (AGAST #4537);
-# `_TRIPS_AT` keeps the rows that used to spell the `@&` borrow explicitly.
+# the one call shape now that the free `vec_push` is gone;
+# `_TRIPS_AT` keeps the rows that spell the `@&` borrow explicitly.
 _TRIPS = "var n: i32 = 0\nfor x in {it}\n    if n < 3\n        {place}.push(x)\n    n = n + 1\nreturn n\n"
 _TRIPS_AT = _TRIPS
 
@@ -690,14 +690,14 @@ PUSHES = {
               + _body(_TRIPS.format(it="*p", place="v"))),
     "array_element": (GVEC + MAIN + FILL_V + "    var vs: [2]Vec<i32> = [Vec<i32> { data: null, len: 0, cap: 0 }, Vec<i32> { data: null, len: 0, cap: 0 }]\n    vs[1] = v\n    var p: *Vec<i32> = @vs[1]\n"
                       + _body(_TRIPS.format(it="*p", place="(*p)"))),
-    # AGAST #2426: a place reached through a call, a Vec or a Box.
+    # A place reached through a call, a Vec or a Box.
     "vec_element": (GVEC + MAIN + FILL_V + "    var vv: Vec<Vec<i32>> = vec_new<Vec<i32>>()\n"
                     "    vv.push(v)\n" + _body(_TRIPS_AT.format(it="vv[0]", place="vv[0]"))),
     "field_of_a_pointer_call": (GVEC + GH + "fn mkp() -> *VH\n    return ghp\n\n"
                                 + MAIN + _alloc_h() + _body(_TRIPS_AT.format(it="mkp().v", place="ghp.v"))),
     "deref_of_a_call": (GVEC + GV + "fn mkp() -> *Vec<i32>\n    return gp\n\n" + MAIN
                         + _alloc_v() + _body(_TRIPS_AT.format(it="*mkp()", place="(*gp)"))),
-    # LARB R17 (#3015): `b.v` reaches through the Box by its `Deref`.
+    # LARB R17: `b.v` reaches through the Box by its `Deref`.
     "field_behind_a_box": (GVEC + "struct Box<T>\n    ptr: *T\n\n"
                            "impl<T> Deref for Box<T>\n    fn deref(self: @Box<T>) -> @T\n"
                            "        @*self.ptr\n\n" + VH + MAIN + FILL_H
@@ -711,7 +711,7 @@ def test_a_push_in_the_body_is_seen(run_with, compiler, name):
     assert run_with(compiler, name, PUSHES[name]) == 6
 
 
-# AGAST #2426: `vv[i]`'s index, and the call `*mkp()` derefs, run once, before
+# `vv[i]`'s index, and the call `*mkp()` derefs, run once, before
 # the loop.  The trip count, or 0 when either ran other than once.
 _ONCE = "var calls: i32 = 0\n\nfn at(i: i64) -> i64\n    calls = calls + 1\n    return i\n\n"
 _ONCE_TRIPS = "var n: i32 = 0\nfor x in {it}\n    n = n + 1\nif calls != 1\n    return 0\nreturn n\n"
@@ -755,7 +755,7 @@ _SPAN_OF_A = ("import ritzlib.span\n\n" + MAIN + "    var a: [3]i32 = [1, 2, 4]\
               "    for x in s[1..3]\n        t = t + x\n    return t\n")
 
 
-# ritz1 reaches it since #2726 typed a field of `s.slice(lo, hi)`'s result.
+# ritz1 types a field of `s.slice(lo, hi)`'s result.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_slice_is_walked(run_with, compiler):
@@ -801,7 +801,7 @@ MOVES = {
 }
 
 
-# #2387: safe, not refused.  Nothing from before the push is kept.
+# Safe, not refused.  Nothing from before the push is kept.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("name", sorted(MOVES))
@@ -846,7 +846,7 @@ _ADJUST = (GVEC + MAIN + FILL_V
            + "    var n: i32 = 0\n    for x in @v\n        n = n + 1\n{body}    return n\n")
 
 
-# #2387: anything that changes the header, not only a push.
+# Anything that changes the header, not only a push.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("name,body,trips", [
@@ -943,7 +943,7 @@ def test_break_and_continue(run_with, compiler, it):
     assert run_with(compiler, "control", program) == 0
 
 
-# #1685: at 16 bytes a pass, a slot left in the loop overruns the stack.
+# At 16 bytes a pass, a slot left in the loop overruns the stack.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_call_results_slot_does_not_grow_the_stack(run_with, compiler):
@@ -989,11 +989,11 @@ def test_a_view_walks_its_bytes(run_with, compiler, name):
 
 
 # ritz1 alone: ritz0 fails to store the `@s` of a StrView.  The values are the
-# programs'.  A local can't take a global's name since #2407, so `for` reading a
-# local over a global (#2386) is test_ritz1_for_iterable.py's refusal now.
+# programs'.  A local can't take a global's name, so `for` reading a
+# local over a global is test_ritz1_for_iterable.py's refusal now.
 RITZ1_RUNS = {
     "addr_of_strview": (MAIN + _SV + _body(_BYTES.format(it="@s")), 195),
-    # 200 and its neighbour: a wide read isn't 200, nor a sign-extended one (#2406).
+    # 200 and its neighbour: a wide read isn't 200, nor a sign-extended one.
     "a_byte_pointer_reads_a_byte": (GVEC + MAIN + "    var a: [2]u8 = [200, 201]\n"
                                     "    var v: Vec<*u8> = vec_new<*u8>()\n    v.push(@a[0])\n"
                                     "    var t: i32 = 0\n    for x in v\n"
@@ -1010,7 +1010,7 @@ def test_ritz1_runs(run_with, compiler, name):
     assert run_with(compiler, name, program) == want
 
 
-# A byte is unsigned: 200 isn't -56.  ritz0 sign-extended a `for` binding (#2406):
+# A byte is unsigned: 200 isn't -56.  ritz0 sign-extended a `for` binding:
 # its rows are test_ritz0_a_byte_widens_unsigned.
 _WIDE = (MAIN + "    var a: [2]u8 = [200, 97]\n    var s: StrView\n    s.ptr = @a[0]\n    s.len = 2\n"
          "    var t: i32 = 0\n    for b in s\n        t = t + (b as i32)\n"
@@ -1023,7 +1023,7 @@ def test_a_byte_widens_unsigned(run_with, compiler):
     assert run_with(compiler, "wide", _WIDE) == 0
 
 
-# AGAST #2406: ritz0's `for` binding keeps its element's Ritz type, so a u8 widens
+# Ritz0's `for` binding keeps its element's Ritz type, so a u8 widens
 # with zext over each kind of iterable it walks.  ritz1's rows are above.
 _A2 = "    var a: [2]u8 = [200, 201]\n"
 _CHECK = "    if t != 200\n        return 1\n    return 0\n"
@@ -1089,7 +1089,7 @@ NOT_A_HEADER = {
 }
 
 
-# AGAST #2410: a `*[N]Vec<T>` is a pointer to an array, whose elements are Vecs: 3 + 0.
+# A `*[N]Vec<T>` is a pointer to an array, whose elements are Vecs: 3 + 0.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_pointer_to_an_array_of_vecs_walks_the_vecs(run_with, compiler):
@@ -1106,8 +1106,8 @@ def test_a_pointer_to_an_array_of_vecs_walks_the_vecs(run_with, compiler):
 def test_anything_else_is_refused(compile_with, compiler, name):
     comp, ll, _ = compile_with(compiler, name, NOT_A_HEADER[name])
     if name == "no_field":
-        # R17 rule 5's located error, at the field (AGAST #3015).  Sema says it
-        # since AGAST #3509 and stops there, before the emitter's "not
+        # R17 rule 5's located error, at the field.  Sema says it
+        # Sema says it and stops there, before the emitter's "not
         # supported" at the iterable that followed it.
         out = comp.stdout + comp.stderr
         assert comp.returncode != 0 and not ll.exists(), out
@@ -1138,17 +1138,15 @@ def test_ritz0_two_pointers_are_refused(compile_with, it, pre):
     assert comp.returncode != 0
     assert not ll.exists()
     assert "for loop iterable not supported" in comp.stdout + comp.stderr
-    assert "Traceback" not in comp.stdout + comp.stderr   # located, not raised (#3007)
+    assert "Traceback" not in comp.stdout + comp.stderr   # located, not raised
 
 
 ELEMENT = "this `for` element type is not supported in ritz1"
 
 # Refused, not guessed at.  ritz0 runs these.  An element Vec has no struct for
 # is refused as an iterable, and one that it can't name as an element.
-# (`Vec<Option<i32>>` was one until #3099: see the test below.)
 REFUSED_ELEMENTS = {
-    # `Vec<[2]i32>` is `Vec$arr2_i32` since #2832 (it was a bare `Vec$`, no
-    # struct, so refused as an iterable): its element is what's refused now.
+    # `Vec<[2]i32>` is `Vec$arr2_i32` (not a bare `Vec$`): its element is what's refused.
     "array": (GVEC + MAIN + "    var v: Vec<[2]i32> = vec_new<[2]i32>()\n" + _T.format(it="v"),
               ELEMENT),
     "pointer_to_an_array": ("struct Vec<T>\n    data: *[2]i32\n    len: i64\n\n" + MAIN
@@ -1172,7 +1170,7 @@ def test_an_element_ritz1_cant_name_is_refused(compile_with, compiler, name):
     _is_refused(comp, ll, "error: " + message, program)
 
 
-# AGAST #3099: an element named by nothing but the Vec, Option$i32 here.  ritz1
+# An element named by nothing but the Vec, Option$i32 here.  ritz1
 # instantiates a specialised struct's pointee (Vec$Option$i32's `data: *T`),
 # so it can name the element.  Before, it refused this as one it couldn't.
 @pytest.mark.integration
@@ -1183,8 +1181,7 @@ def test_an_element_only_its_vec_names(run_with, compiler):
     assert run_with(compiler, "only_vec", program) == 0
 
 
-# Refused, at the iterable.  `@v` of a reference is on no ticket: ritz0 refuses
-# it, and `:&` is #2314.
+# Refused, at the iterable.  ritz0 refuses `@v` of a reference too.
 REFUSED_HOLDERS = {
     "addr_of_reference": (GVEC + "fn f(v: @Vec<i32>) -> i32\n" + _T.format(it="@v") + "\n" + MAIN
                           + FILL_V + "    return f(@v)\n"),

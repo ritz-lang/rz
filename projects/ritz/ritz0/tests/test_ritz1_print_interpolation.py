@@ -45,7 +45,7 @@ from ritz0_inproc import run_ritz0
 from test_ritz1_builtin_struct_shadow import RITZ1_BIN, RITZ_ROOT, RITZ_START
 
 # Build ritz1 (and the runtime start object) once for the module. Every test
-# compiles and runs programs, so the module is integration (AGAST #1805).
+# compiles and runs programs, so the module is integration.
 pytestmark = [pytest.mark.usefixtures("ritz1_bin"), pytest.mark.integration]
 
 
@@ -119,7 +119,7 @@ pub fn main() -> i32
     return 0
 """
 
-# Placeholders hold expressions, not just names (LANGUAGE_SPEC, #1374).
+# Placeholders hold expressions, not just names (LANGUAGE_SPEC).
 EXPRS = """\
 struct P
     x: i64
@@ -171,7 +171,7 @@ pub fn main() -> i32
 # print with no placeholder keeps working, and its return value is still the
 # write(2) byte count.
 # A print's value is a Result<(), Errno> only with ritzlib.errno in scope
-# (AGAST #4962, test_print_result.py); here each one is a statement.
+# (test_print_result.py); here each one is a statement.
 PLAIN = """\
 pub fn main() -> i32
     print("hello\\n")
@@ -222,15 +222,15 @@ def test_plain_print_unchanged(tmp_path):
 # ---------------------------------------------------------------------------
 
 REJECT = {
-    # Same rule as ritz0 (#1394): c"..." does not interpolate, so passing one
+    # Same rule as ritz0: c"..." does not interpolate, so passing one
     # with a placeholder to print is an error rather than verbatim output.
     "cstring": 'let x: i64 = 1\n    print(c"c={x}\\n")',
     # No printable form in ritz0's _emit_print_value. (StrView prints since
-    # #1641: test_eprint_interpolation.py.)
+    # Test_eprint_interpolation.py.)
     "float": 'let f: f64 = 1.5\n    print("f={f}\\n")',
     "empty": 'print("e={}\\n")',
     "bad_expr": 'print("b={1 +}\\n")',
-    # A keyword is not an identifier (AGAST #1651: ritz0 read `{if}` as a
+    # A keyword is not an identifier (ritz0 read `{if}` as a
     # name and died with a Python traceback).
     "keyword": 'print("k={if}\\n")',
 }
@@ -252,11 +252,11 @@ def test_unprintable_is_a_compile_error_in_both(tmp_path, case):
         # A diagnostic, not a crash: a traceback also exits nonzero.
         assert "Traceback" not in comp.stderr, comp.stderr[-2000:]
         if compiler == "ritz1_bootstrap":
-            # Located: the diagnostic is at the print literal (file:line:col, AGAST #3621).
+            # Located: the diagnostic is at the print literal (file:line:col).
             line = next(
                 i for i, text in enumerate(program.splitlines(), 1) if "print(" in text
             )
-            assert re.search(rf"\.ritz:{line}:\d+: error: ", comp.stderr), comp.stderr   # AGAST #3621
+            assert re.search(rf"\.ritz:{line}:\d+: error: ", comp.stderr), comp.stderr
 
 
 def test_cstring_braces_outside_print_stay_opaque(tmp_path):

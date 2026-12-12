@@ -59,7 +59,7 @@ class _Definitions:
         for item in module.items:
             if not isinstance(item, _DECLARATIONS):
                 continue
-            # A private const is renamed for its own file (AGAST #5478); R54
+            # A private const is renamed for its own file; R54
             # counts it under the name its file wrote.
             name = getattr(item, 'original_name', item.name)
             # [[target_os]] variants share a name: a `pub` one wins, so the

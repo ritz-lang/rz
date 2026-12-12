@@ -49,7 +49,7 @@ def test_makefile_builds_lexer():
     assert "lexer_nfa" not in sources
 
 
-# integration: it spawns `git grep`, and ritz0's spawn guard (AGAST #1805)
+# integration: it spawns `git grep`, and ritz0's spawn guard
 # fails an unmarked test that starts a process whenever ritz0's conftest is
 # loaded in the same session.
 @pytest.mark.integration

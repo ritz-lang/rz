@@ -34,13 +34,13 @@ class ExprEmitter:
 
     def _emit_expr(self, expr: rast.Expr) -> ir.Value:
         """Emit an expression."""
-        # AGAST #1869: an operand _emit_assert already evaluated, so the
+        # an operand _emit_assert already evaluated, so the
         # comparison and the failure report share one evaluation.
         if self._emitted_operands:
             pre = self._emitted_operands.get(id(expr))
             if pre is not None:
                 return pre
-        # AGAST #2261: part of a method call's receiver, already evaluated.
+        # part of a method call's receiver, already evaluated.
         if self._evaluated_once:
             pre = self._evaluated_once.get(id(expr))
             if pre is not None:
@@ -48,7 +48,7 @@ class ExprEmitter:
         saved_span = self._emit_span
         span = getattr(expr, 'span', None)
         if span is not None:
-            self._emit_span = span   # AGAST #3738: where its temporaries are
+            self._emit_span = span   # where its temporaries are
         try:
             val = self._emit_expr_core(expr)
         finally:
@@ -64,7 +64,7 @@ class ExprEmitter:
     def _emit_expr_core(self, expr: rast.Expr) -> ir.Value:
         """Emit an expression (_emit_expr, before temporaries)."""
         if id(expr) in self._slot_ctx_widths or id(expr) in getattr(self, '_literal_ctx_nodes', ()):
-            # AGAST #1445 / #4164: a literal arm of an if / match in a typed slot.
+            # a literal arm of an if / match in a typed slot.
             arm = self._literal_at_slot_width(expr)
             if arm is not None:
                 return arm
@@ -79,7 +79,7 @@ class ExprEmitter:
 
         elif isinstance(expr, rast.StringLit):
             # "hello" -> StrView (zero-copy view), always: a `*u8` slot
-            # refuses a bare string literal outright (AGAST #4694), so any
+            # refuses a bare string literal outright, so any
             # StringLit still standing here is never one.
             return self._emit_strview_string_literal(expr)
 
@@ -90,12 +90,12 @@ class ExprEmitter:
             zero = ir.Constant(self.i64, 0)
             return self.builder.gep(gvar, [zero, zero])
 
-        # Note: SpanStringLit (s"...") was removed in AGAST #98 — bare
+        # There is no SpanStringLit (s"..."): bare
         # StringLit (above) emits a StrView of the same shape.
 
         elif isinstance(expr, rast.InterpString):
             # The parser builds an InterpString only as print / eprint's
-            # argument, which _emit_call lowers itself (AGAST #2102). Reaching
+            # argument, which _emit_call lowers itself. Reaching
             # here means some pass moved one out of that position.
             raise InternalError(f"internal: InterpString outside print/eprint (line {expr.span.line})")
 
@@ -126,15 +126,15 @@ class ExprEmitter:
             if result is not None:
                 return result
             # No value. This DOES happen: an else-less `if` in a
-            # let/var/assign/return is rejected earlier (AGAST #1406,
+            # let/var/assign/return is rejected earlier (
             # `_reject_valueless_if`), but one used as an operand or call
             # argument still arrives here and still becomes this zero — a
-            # silent wrong answer tracked as AGAST #1435. Statement-position
+            # silent wrong answer. Statement-position
             # `if`s never reach this branch; they go straight to `_emit_if`.
             return ir.Constant(self.i32, 0)
 
         elif isinstance(expr, rast.UnaryOp):
-            folded = fold_literal_i64(expr)          # `~63` (AGAST #4082)
+            folded = fold_literal_i64(expr)          # `~63`
             if folded is not None:
                 return ir.Constant(self.i64, folded)
             return self._emit_unary(expr)
@@ -152,8 +152,8 @@ class ExprEmitter:
             return self._emit_tuple_lit(expr)
 
         elif isinstance(expr, rast.Field):
-            # AGAST #2451: `t.len` on a String names no field. The lookup
-            # locates it itself now (#1390), at this expression.
+            # `t.len` on a String names no field. The lookup
+            # locates it itself now, at this expression.
             return self._emit_field_access(expr)
 
         elif isinstance(expr, rast.Cast):
@@ -194,10 +194,10 @@ class ExprEmitter:
             return self._emit_assign_expr(expr)
 
         elif isinstance(expr, rast.QualifiedIdent):
-            # AGAST #2591: `::` is not Ritz syntax (LANGUAGE_SPEC §10.2, §15.3).
+            # `::` is not Ritz syntax (LANGUAGE_SPEC §10.2, §15.3).
             # The parser still builds a QualifiedIdent so this can say so.
             # Nothing lowers one, not even `alias::item` under `import ... as
-            # alias` (AGAST #1624), so every one reaching here is a source
+            # alias`, so every one reaching here is a source
             # error, not a missing emitter case.
             raise EmitError(qualified_access_removed(expr), expr.span)
 
@@ -251,7 +251,7 @@ class ExprEmitter:
             # Return a null pointer of i8* type
             return ir.Constant(ir.IntType(8).as_pointer(), None)
 
-        # `pass` is a no-op with no value (LANGUAGE_SPEC §2.4, AGAST #3759).
+        # `pass` is a no-op with no value (LANGUAGE_SPEC §2.4).
         # As an arm of an if / match used as a statement it yields a
         # dummy that nothing reads. Where a value is wanted (a used arm,
         # an initialiser, operand, argument, ...) it is an error here, at
@@ -285,13 +285,13 @@ class ExprEmitter:
         operands and the operator."""
         op = expr.op
 
-        # bool only, so always short-circuit (LARB R4, AGAST #2342).
+        # bool only, so always short-circuit (LARB R4).
         if op in ('&&', 'and'):
             return self._emit_short_circuit_and(expr)
         elif op in ('||', 'or'):
             return self._emit_short_circuit_or(expr)
 
-        # AGAST #4082: an all-literal operator is one constant, the i64
+        # an all-literal operator is one constant, the i64
         # it computed, so R21 can give it its sibling's width.
         folded = fold_literal_i64(expr)
         if folded is not None:
@@ -311,11 +311,11 @@ class ExprEmitter:
         self._reject_struct_operand(expr, left, right)
         self._reject_pointer_strlit_compare(expr, left, right)
 
-        # LARB R21 (#3112): a literal operand is the other operand's type.
+        # LARB R21: a literal operand is the other operand's type.
         if op in self._INT_ARITH_OPS:
             left, right = self._literal_takes_operand_type(expr, left, right)
 
-        # AGAST #3225: directly in a wider integer slot, the operation runs
+        # directly in a wider integer slot, the operation runs
         # in the slot's type, each operand widened by its own signedness.
         # `/` and `%` take the slot's signedness: `(a - b) / 2` into an i64
         # is a signed divide of a possibly negative difference.
@@ -330,7 +330,7 @@ class ExprEmitter:
         # Ensure same type
         if left.type != right.type:
             if isinstance(left.type, ir.IntType) and isinstance(right.type, ir.IntType):
-                # AGAST #1396: what R21 leaves alone, a shift's left literal
+                # what R21 leaves alone, a shift's left literal
                 # under a declared type (`let r: u32 = 1 << n`), takes the
                 # declared width rather than widening its neighbour to 64
                 # bits. Returns None whenever the declaration is absent or
@@ -345,7 +345,7 @@ class ExprEmitter:
                     and isinstance(left.type, ir.IntType)
                     and isinstance(right.type, ir.IntType)):
                 # An operator expression has its operands' type, so a u8
-                # `a ^ z` widens with zext (#2361).
+                # `a ^ z` widens with zext.
                 left_unsigned = self._int_shape(expr.left, left.type.width < 64)[1]
                 right_unsigned = self._int_shape(expr.right, right.type.width < 64)[1]
 
@@ -365,7 +365,7 @@ class ExprEmitter:
 
         # Unify float widths: `f32_value + 1.0` has an f32 operand and a
         # double literal. Narrow the literal side (its value is exact in
-        # the source; `-lit` counts too, #1969), otherwise widen so both
+        # the source; `-lit` counts too), otherwise widen so both
         # sides agree.
         if (self._is_float_type(left.type) and self._is_float_type(right.type)
                 and left.type != right.type):
@@ -374,7 +374,7 @@ class ExprEmitter:
             elif _is_float_lit_operand(expr.left):
                 left = self._convert_type(left, right.type)
             elif expr.op in bool_rules.COMPARISONS:
-                # §7.2, AGAST #3607: the writer picks the precision.  The
+                # §7.2: the writer picks the precision.  The
                 # typing pass refuses it first; this holds without it.
                 names = ('f32', 'f64') if left.type == self.f32 else ('f64', 'f32')
                 raise EmitError(float_rules.mixed_float_compare(*names), expr.span)
@@ -383,7 +383,7 @@ class ExprEmitter:
             else:
                 right = self.builder.fpext(right, left.type)
 
-        # AGAST #4285: an integer literal operand (`x != 2`, `1 + x`) is
+        # an integer literal operand (`x != 2`, `1 + x`) is
         # in a float slot (§7.5), so it is a constant of the other side's
         # float type, never the i64 it folded to.
         left, right = self._int_literal_takes_float_type(expr, left, right)
@@ -432,7 +432,7 @@ class ExprEmitter:
             if isinstance(left.type, ir.PointerType) and isinstance(right.type, ir.IntType):
                 neg_right = self.builder.neg(right)
                 return self.builder.gep(left, [neg_right])
-            # AGAST #2928 / #2597: ptr - ptr is the distance in elements
+            # ptr - ptr is the distance in elements
             # (LANGUAGE_SPEC §7.1 "Pointer difference"), the inverse of
             # `p + n`.  `sub` on pointers is invalid IR.
             if isinstance(left.type, ir.PointerType) and isinstance(right.type, ir.PointerType):
@@ -461,7 +461,7 @@ class ExprEmitter:
             return self.builder.udiv(left, right) if unsigned else self.builder.sdiv(left, right)
         elif op == '%':
             if is_float:
-                # Not `frem`: it lowers to a libm fmod call (AGAST #3817).
+                # Not `frem`: it lowers to a libm fmod call.
                 return self.builder.call(self._fmod_helper(left.type), [left, right])
             unsigned = self._arith_unsigned(expr, left, wider_slot)
             if isinstance(left.type, ir.IntType):
@@ -527,7 +527,7 @@ class ExprEmitter:
             return self.builder.shl(left, right)
         elif op == '>>':
             # Logical on an unsigned left operand, arithmetic on a signed
-            # one; the count has no say (#2356).  The count still traps when
+            # one; the count has no say.  The count still traps when
             # it is outside 0..width-1 (LARB R63, §7.4).
             if isinstance(left.type, ir.IntType):
                 self._guard_shift_count(expr, left, right)
@@ -537,7 +537,7 @@ class ExprEmitter:
         else:
             raise InternalError(f"Unknown operator: {op}")
 
-    # --- integer overflow traps (LARB R63, AGAST #3488) ---------------------
+    # --- integer overflow traps (LARB R63) ---------------------
     #
     # `+`, `-` and `*` stop the program on overflow at their type; the `%`
     # forms wrap and never reach here.  So do signed `/` and `%` of the

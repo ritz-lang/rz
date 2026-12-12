@@ -41,7 +41,7 @@ SPAN = "import ritzlib.span\n\n"
 
 # Crossers: each takes one spelling and returns the other, so a value changes
 # spelling at every call. The `*_from_array` rows take `@array` directly
-# (#2502; test_ritz1_span_from_array.py covers the `Span<T>` slots).
+# (test_ritz1_span_from_array.py covers the `Span<T>` slots).
 CROSS = SPAN + """\
 fn as_slice(s: Span<u8>) -> [u8]
     return s
@@ -53,7 +53,7 @@ fn as_span(s: [u8]) -> Span<u8>
 
 # name -> (program, expected exit status)
 SLICE_FORMS = {
-    # #1614's repro: `[u8]` as a param, never read.
+    # The repro: `[u8]` as a param, never read.
     "repro_1614": (SPAN + """\
 fn f(p: [u8]) -> i32
     0
@@ -62,7 +62,7 @@ pub fn main() -> i32
     let b: [2]u8 = [7, 8]
     return f(@b) + 3
 """, 3),
-    # #1529's repro, with the `@b` LANGUAGE_SPEC §3.4 requires (a bare `b` is
+    # The repro, with the `@b` LANGUAGE_SPEC §3.4 requires (a bare `b` is
     # refused: see test_slice_param_rejects_bare_array).
     "param_index_and_len": (SPAN + """\
 fn f(a: [u8]) -> i32
@@ -150,7 +150,7 @@ pub fn main() -> i32
 """, 5),
     # Generic arguments. The payload is a name or a call here; the
     # `*_payload` rows write a range slice straight into `Some(..)` / `Ok(..)`
-    # (#2572; test_slice_variant_payload.py covers every box and ctor).
+    # (test_slice_variant_payload.py covers every box and ctor).
     "option_arg": (CROSS + """\
 fn pick(s: [u8], ok: bool) -> Option<[u8]>
     if ok
@@ -310,7 +310,7 @@ def _same_ir_wrong(compiler, work: Path, name: str):
         return "the rewrite must change something"
     outs = []
     # Both spellings compile from the same path: a private free fn's symbol
-    # carries its file's hash (#1858/#4356), so two directories would make
+    # carries its file's hash, so two directories would make
     # otherwise-identical IR differ by symbol.
     d = work / name
     d.mkdir(parents=True)

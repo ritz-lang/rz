@@ -74,7 +74,7 @@ PROGRAMS = {
     "result_param_two_params": ("fn f<T, E>(r: Result<T, E>) -> i32\n    match r\n"
                                 "        Ok(v) => 5\n        Err(e) => 6\nfn main() -> i32\n"
                                 "    let r: Result<i32, i64> = Err(1)\n    f<i32, i64>(r)\n", 6),
-    # The inner value is built first, as before `Some(Some(5))` itself built (#2435).
+    # The inner value is built first, as before `Some(Some(5))` itself built.
     "nested_option_param": ("fn f<T>(o: Option<Option<T>>) -> i32\n    match o\n"
                             "        Some(i) => 1\n        _ => 2\nfn main() -> i32\n"
                             "    let i: Option<i32> = Some(5)\n"
@@ -82,7 +82,7 @@ PROGRAMS = {
     # A generic struct by value took the same path.
     "struct_param": (_PAIR + "fn f<T>(p: Pair<T>) -> T\n    p.b\nfn main() -> i32\n"
                      "    var p: Pair<i32>\n    p.a = 4\n    p.b = 11\n    f<i32>(p)\n", 11),
-    # #2275's return: T first in `Result<T, Fault>` (`%Result$T$Fault` before).
+    # The return: T first in `Result<T, Fault>` (`%Result$T$Fault` before).
     "result_return_t_first": ("struct Page\n    id: i64\nstruct Fault\n    code: i32\n"
                               "fn first<T>(v: T) -> Result<T, Fault>\n    Ok(v)\n"
                               "fn main() -> i32\n"
@@ -92,7 +92,7 @@ PROGRAMS = {
     "result_local_t_first": ("fn f<T>(x: T) -> i32\n    let r: Result<T, i64> = Ok(x)\n"
                              "    match r\n        Ok(v) => 3\n        Err(e) => 4\n"
                              "fn main() -> i32\n    f<i32>(7)\n", 3),
-    # Already right before #2418; pinned beside the param.
+    # Pinned beside the param.
     "option_return": ("fn f<T>(x: T) -> Option<T>\n    Some(x)\nfn main() -> i32\n"
                       "    match f<i32>(12)\n        Some(v) => v\n        _ => 2\n", 12),
     "option_local": ("fn f<T>(x: T) -> i32\n    let o: Option<T> = Some(x)\n    match o\n"
@@ -112,7 +112,7 @@ def _compile(request, compiler, tmp_path, source):
         return run_ritz0([str(src), "-o", str(ll)], cwd=tmp_path, env=env, timeout=300), ll
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     proc = subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=tmp_path, env=env,
                           capture_output=True, text=True, timeout=300)

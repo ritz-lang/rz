@@ -1,4 +1,4 @@
-# sock_dir.sh - a fresh dir for unix sockets (AGAST #4135, #4274, #4282)
+# sock_dir.sh - a fresh dir for unix sockets
 #
 # Source it:  . "$REPO/projects/ritz/tools/sock_dir.sh"
 #
@@ -19,7 +19,7 @@
 # With none left it fails (status 1), naming each candidate and why.
 #
 # Sourced by bench/run.sh, nexus/test/e2e_large_page.sh and
-# harland/tools/test_tier1_boot.sh; the one copy (#4282).
+# harland/tools/test_tier1_boot.sh; the one copy.
 # smoke_stack's harness.short_sock_dir is the Python twin; both are pinned
 # row for row by projects/ritz/tools/test_harness_sock_path.py.
 

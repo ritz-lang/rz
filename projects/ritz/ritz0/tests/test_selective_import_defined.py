@@ -49,7 +49,7 @@ def _run(compiler, tmp_path, a_src, main_src):
         return run_ritz0(["main.ritz", "-o", str(ll)], cwd=tmp_path, env=env,
                          timeout=300)
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries first.
+    # Never skip: the gate builds both ritz1 binaries first.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     return subprocess.run([str(binary), "main.ritz", "-o", str(ll)],
                           cwd=tmp_path, env=env, capture_output=True,

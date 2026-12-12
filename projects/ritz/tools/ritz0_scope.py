@@ -113,15 +113,14 @@ _SELF = Path(__file__).name
 # What makes a source file part of the scan.
 _SOURCE_SUFFIXES = {".py", ".sh", ".toml", ".ritz", ".yml", ".yaml", ".ll", ".txt", ".json"}
 _SOURCE_NAMES = {"Makefile"}
-# Formats whose comments are whole lines starting with `#` (AGAST #4032).
+# Formats whose comments are whole lines starting with `#`.
 _HASH_COMMENTS = {".sh", ".toml", ".ritz", ".yml", ".yaml", ".txt"}
 _HASH_LINE = re.compile(r"^[ \t]*#.*$", re.M)
 
-# Under projects/ritz but never run by the step (AGAST #4032): the smoke
+# Under projects/ritz but never run by the step: the smoke
 # step runs the stack; ritz0's tests only lint its text.  The TOML corpus
 # reference and its fixtures are read by a ritzlib test, not the ritz0 step,
-# and their paths would otherwise name every package the corpus contains
-# (AGAST #5099).
+# and their paths would otherwise name every package the corpus contains.
 _NOT_RUN = ("tools/smoke_stack/", "ritzlib/tests/toml_corpus.json",
             "ritzlib/tests/toml_fixtures/")
 
@@ -151,7 +150,7 @@ class Step:
     lists: tuple[str, ...] = ()
     label: str = "ritz0-step"  # "no <label> source names it"
     excludes: tuple[str, ...] = ()
-    # OS packages a step builds (AGAST #5060): their dependency closure (a
+    # OS packages a step builds: their dependency closure (a
     # manifest fixpoint) is the step's reach, instead of a source scan.  Only
     # the boots use it: their scripts live in the packages they boot.
     packages: tuple[str, ...] = ()
@@ -178,7 +177,7 @@ class Step:
 
 RITZ0 = Step(STEP)
 
-# Measured 2026-11-19 (AGAST #4206): `strace -f -y -e trace=%file,execve`
+# Measured 2026-11-19: `strace -f -y -e trace=%file,execve`
 # over a full `make harness-selftest` (13 scripts, exit 0), every repo path
 # opened, stat'd, probed, listed or exec'd, less what git ignores.  Its
 # scripts point ROOT_DIR at scratch trees; the real tree is read only
@@ -187,19 +186,19 @@ RITZ0 = Step(STEP)
 # always an input).  Python lists tools/ (known_failures.py's sys.path[0])
 # and projects/ritz/.
 #
-# Re-measured 2026-11-20 (AGAST #4380), same recipe: the baseline-cache
+# Re-measured 2026-11-20, same recipe: the baseline-cache
 # self-test loads cache.py, whose compiler hash imports ritz0/'s
 # compiler_identity to fingerprint ritz0.  It opens
 # ritz0/compiler_identity.py and the import finder lists ritz0/ (it is
 # sys.path[0] for that import).  Both are required: a change to either can
 # change the key the self-test computes, so the harness declares them
-# rather than skipping.  #3915 moved the harness out of the package and
-# introduced the import, which the first measurement predated.
+# rather than skipping.  The harness sits outside the package and
+# imports it.
 #
-# Re-measured 2026-11-22 (AGAST #4541, #4552), same recipe: the reject-parity
+# Re-measured 2026-11-22, same recipe: the reject-parity
 # self-test runs pytest on ritz0/tests/test_reject_parity.py, which loads
 # ritz0/conftest.py and the plugins it names (spawn_guard, cost_meter,
-# only_files, read_guard, and warnings_gate since #5011; read_guard imports
+# only_files, read_guard, and warnings_gate; read_guard imports
 # tools/ritz0_scope.py), the five
 # corpus tables the test imports, and lists ritz0/tests, ritz0/harness and
 # every top-level directory it walks looking for the test (adding a
@@ -212,15 +211,15 @@ HARNESS = Step(
            "projects/ritz/examples/",
            "projects/ritz/Makefile",
            "projects/ritz/cache.py",
-           # conftest.py loads cas.py by file location (AGAST #4676).
+           # conftest.py loads cas.py by file location.
            "projects/ritz/cas.py",
-           # cache.py's compiler hash and build_cli.py import it (#5068).
+           # cache.py's compiler hash and build_cli.py import it.
            "projects/ritz/compiler_names.py",
            "projects/ritz/tools/known_failures.py",
            "projects/ritz/tools/ritz0_scope.py",
            # The Makefile evaluates `$(shell $(PYTHON) tools/job_sizing.py
-           # ...)` (#5076), so parsing it in `make harness-selftest` execs the
-           # tool; regression.sh calls it too (AGAST #5088).
+           # ...)`, so parsing it in `make harness-selftest` execs the
+           # tool; regression.sh calls it too.
            "projects/ritz/tools/job_sizing.py",
            "projects/ritz/ritz0/compiler_identity.py",
            "projects/ritz/ritz0/conftest.py",
@@ -229,18 +228,18 @@ HARNESS = Step(
            "projects/ritz/ritz0/read_guard.py",
            "projects/ritz/ritz0/harness/batching.py",
            "projects/ritz/ritz0/harness/fast_link.py",
-           # spawn_guard's allowlist, read by conftest.py (#4627, #4676).
+           # spawn_guard's allowlist, read by conftest.py.
            "projects/ritz/ritz0/harness/integration_without_spawn.txt",
            "projects/ritz/ritz0/harness/ritz0_inproc.py",
            "projects/ritz/ritz0/harness/refusal_capture.py",
            "projects/ritz/ritz0/harness/spawn_guard.py",
-           # A conftest.py plugin since #5011; read-set-audit caught it
-           # missing on main (AGAST #5025).
+           # A conftest.py plugin; the read-set audit requires it
+           # to be listed.
            "projects/ritz/ritz0/harness/warnings_gate.py",
            "projects/ritz/ritz0/tests/test_reject_parity.py",
            "projects/ritz/ritz0/tests/test_if_expression_requires_else.py",
            "projects/ritz/ritz0/tests/test_implicit_narrowing.py",
-           # Loaded by test_reject_parity.py since #4932/#4933/#4936.
+           # Loaded by test_reject_parity.py.
            "projects/ritz/ritz0/tests/test_implicit_narrowing_slots.py",
            "projects/ritz/ritz0/tests/test_ritz1_const_array_fold.py",
            "projects/ritz/ritz0/tests/test_unannotated_mixed_float_arms.py"),
@@ -254,7 +253,7 @@ HARNESS = Step(
            "projects/ritz/ucd"),
     label="harness-step")
 
-# Measured 2026-11-19 (AGAST #4206), as HARNESS, over a cold
+# Measured 2026-11-19, as HARNESS, over a cold
 # `scripts/regression.sh --no-baseline-cache` with RITZ_VERIFY_IR=1 (CI's).
 # Its binaries were built by the step before it ("Build ritz1_bootstrap +
 # ritz1"), so their sources are inputs too: Stage 2/4's make stats
@@ -272,7 +271,7 @@ REGRESSION = Step(
            # Stage 2 runs `make -C ritz1 ritz1_bootstrap`, whose Makefile
            # resolves the tree's default SEED through
            # scripts/release-seed.sh, which reads this registry.  A change to
-           # it changes which compiler builds stage 1 (AGAST #5635).
+           # it changes which compiler builds stage 1.
            "projects/ritz/release/seeds",
            "projects/ritz/tools/job_sizing.py",
            "projects/ritz/tools/known_failures.py",
@@ -286,7 +285,7 @@ REGRESSION = Step(
            "projects/ritz/bounded_run.py",
            "projects/ritz/cache.py",
            "projects/ritz/cas.py",
-           # The build drivers import the --compiler name table (#5068).
+           # The build drivers import the --compiler name table.
            "projects/ritz/compiler_names.py",
            "projects/ritz/package_link.py",
            "projects/ritz/packages.py",
@@ -300,12 +299,12 @@ REGRESSION = Step(
               "projects/ritz/ritzlib/tests/*",
               "projects/ritz/ritz0/*.md", "projects/ritz/ritz1/*.md",
               "projects/ritz/ritzlib/*.md", "projects/ritz/runtime/*.md"),
-    # Re-measured 2026-11-20 (AGAST #4385) and 2026-11-21 (#4482), same
+    # Re-measured 2026-11-20 and 2026-11-21, same
     # recipe: every build.py run folds cache.py's ritz0 hash in, which
     # imports ritz0/compiler_identity.py.  Its resolver walks ritz0/ once
     # (os.walk) rather than stat'ing a candidate per module, so it lists
     # every directory under ritz0/; for the excluded test trees that means
-    # ritz0/test and, after #4373 moved the Python tests, ritz0/tests.
+    # ritz0/test and ritz0/tests.
     # Adding or removing an entry there changes that walk.  The listings are
     # declared, not the subtrees read: the test files are still never
     # opened, so `excludes` keeps a modification a skip.
@@ -315,13 +314,13 @@ REGRESSION = Step(
     # of the compiler hash).  A stat of a file the read set excludes is
     # covered only when its parent is a declared listing: that stat is the
     # direct child's existence, and deleting it changes the listing
-    # (AGAST #5088; CI rejected the 14 test/*.md stats).
+    # (as for the test/*.md stats).
     lists=("projects/ritz", "projects/ritz/tools",
            "projects/ritz/ritz0", "projects/ritz/ritz0/emitter",
            "projects/ritz/ritz0/test", "projects/ritz/ritz0/tests"),
     label="regression-step")
 
-# The harland boots (AGAST #5060): every "Boot ..." step in main.yml's
+# The harland boots: every "Boot ..." step in main.yml's
 # build-all and bootstrap jobs, ~21 of them, judged as one step.  They build
 # and boot the OS, so their reach is the OS packages and their transitive
 # library dependencies (BOOT_SEED, a manifest fixpoint), plus the part of
@@ -335,8 +334,8 @@ BOOT_SEED = ("harland", "indium", "rzsh", "buddhafinger", "prism", "ritz-lsp", "
 BOOT_READS = ("projects/ritz/ritzlib/", "projects/ritz/ritz0/",
               "projects/ritz/ritz1/", "projects/ritz/grammars/",
               "projects/ritz/runtime/",
-              # The tier1 boot sources this for its QEMU monitor socket dir
-              # (AGAST #4177); the only tools/ file a boot step reads.
+              # The tier1 boot sources this for its QEMU monitor socket dir;
+              # the only tools/ file a boot step reads.
               "projects/ritz/tools/sock_dir.sh")
 BOOTS = Step(
     "the harland boots",
@@ -444,7 +443,7 @@ def _source_files(repo: Path, step: Step = RITZ0) -> list[tuple[str, str]]:
         if p.name == _SELF:
             # This tool's literals are the allowlist itself (TOP_DIRS names
             # `.claude`, ...).  Reading it must not turn those constants into
-            # the step naming every path they enumerate (AGAST #4552).
+            # the step naming every path they enumerate.
             continue
         if p.suffix not in _SOURCE_SUFFIXES and p.name not in _SOURCE_NAMES:
             continue
@@ -587,7 +586,7 @@ def scope(repo: Path, files=None, step: Step = RITZ0) -> Scope:
     code = "\n".join(_code(r, t) for r, t in files if tops.search(t))
     return Scope(
         named=frozenset(named_packages(repo, files, step)),
-        # On code, not prose (AGAST #4206): read_guard.py's docstring says
+        # On code, not prose: read_guard.py's docstring says
         # "*.md", and every .md was an input of the ritz0 step.  Raw text
         # first: only a file that may match is reduced.
         md_wild=any(_MD_WILDCARD.search(_code(r, t)) for r, t in files
@@ -655,7 +654,7 @@ def why_safe(status: str, path: str, sc: Scope, step: Step = RITZ0,
     if step.reads is None and path.startswith(RITZ):
         # Every file under projects/ritz, Markdown too: ritz0 tests copy the
         # tree (test_ritz1_bin_staleness, test_fn_cache_ritz0_identity), and
-        # read_guard saw them open every .md there (AGAST #4206).
+        # read_guard saw them open every .md there.
         return None
     if p.suffix == ".md":
         if sc.md_wild or p.name in sc.md_names:
@@ -734,7 +733,7 @@ def decide(repo: Path, base: str | None, step: Step = RITZ0) -> Decision:
 
 
 # --------------------------------------------------------------------------
-# The read set's guard (AGAST #4206).  Both measured steps run binaries
+# The read set's guard.  Both measured steps run binaries
 # (ritz1, clang, make), which an in-process audit hook cannot see into, so
 # the check is a trace of the whole step:
 #
@@ -751,7 +750,7 @@ def decide(repo: Path, base: str | None, step: Step = RITZ0) -> Decision:
 # must run the step), probed and did not find, or listed (adding one there
 # must run it), that the read set would let a gate skip.  Git-ignored paths
 # are outputs.  Exit 0: the read set covers the trace.  `--trace` (below)
-# does both in one go and stores nothing; CI runs it (AGAST #4315).
+# does both in one go and stores nothing; CI runs it.
 # --------------------------------------------------------------------------
 
 _TRACE = re.compile(
@@ -817,7 +816,7 @@ def _kind(call: str, rest: str) -> str | None:
         # A change to the file is already judged on its own (if it is in the
         # read set) or is an output, so the probe reads nothing.  pytest does
         # this for every path it collects: `<file>/pyvenv.cfg` and
-        # `<file>/conda-meta/history` (AGAST #4552).
+        # `<file>/conda-meta/history`.
         return None
     if re.match(r"\s*-1 ENOENT\b", result):
         return "probe"
@@ -887,7 +886,7 @@ def audit(repo: Path, step: Step, trace) -> list[str]:
     return sorted(found)
 
 
-# `--trace STEP -- CMD...` (AGAST #4315): run CMD under strace and audit the
+# `--trace STEP -- CMD...`: run CMD under strace and audit the
 # trace as it streams, through a pipe: a full regression run's trace is ~1 GB,
 # never stored.  main.yml's read-set-audit job runs it on both steps on every
 # push to main, so an input reached only through ritz1, make or clang fails CI

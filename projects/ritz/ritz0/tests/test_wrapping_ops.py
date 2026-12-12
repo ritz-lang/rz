@@ -106,7 +106,7 @@ RUNS = {
     "u8_add_eq": _f("u8", "    var r = a\n    r +%= b\n", "255, 1", 0),
     "i32_sub_eq": _f("i32", "    var r = a\n    r -%= b\n", "-2147483648, 1", 2147483647),
     "u64_mul_eq": _f("u64", "    var r = a\n    r *%= b\n", "4294967296, 4294967296", 0),
-    # A wider slot doesn't widen a wrapping operation (#3225 widens `+`): it
+    # A wider slot doesn't widen a wrapping operation (unlike `+`): it
     # wraps at u8, 300 - 256.
     "wider_slot": _f("u8", "    let r: u16 = a +% b\n", "200, 100", 44),
     "wider_slot_assign": _f("u8", "    var r: u16 = 0\n    r = a *% b\n", "200, 200", 64),

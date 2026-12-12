@@ -52,8 +52,7 @@ _LOCAL = _D + ("pub fn twice<T>(x: T) -> i32\n    let d = D { id: 1 }\n"
 # A T-typed param moved twice, the instance at T = D: line 8, col 16.
 _PARAM = _D + ("pub fn twice<T>(x: T) -> i32\n    let a: T = x\n    let b: T = x\n"
                "    0\n")
-# A T-typed param borrowed after it moved, at T = D: `@x` is line 8, col 13
-# (AGAST #2921).
+# A T-typed param borrowed after it moved, at T = D: `@x` is line 8, col 13.
 _BORROW = _D + ("pub fn twice<T>(x: T) -> i32\n    let a: T = x\n    let r = @x\n"
                 "    0\n")
 # A generic struct `w: W<T>` whose field `w.a: T` moves, at T = D. The
@@ -94,7 +93,7 @@ CASES = {
     "t_param_at_copy_type": (_PARAM, "", "twice<i32>(3)", None),
     "moved_once": (_ONCE, "", "twice<i32>(3)", None),
     "main_method_after_instance": (_ONCE, _METHOD, "twice<i32>(3)", ("main", 8, 17, "d", 7, 17)),
-    # #1982: `twice(3)` infers T = i64, so its instance exists and is checked.
+    # `twice(3)` infers T = i64, so its instance exists and is checked.
     "drop_local_inferred": (_LOCAL, "", "twice(3)", ("dup", 9, 13, "d", 8, 13)),
     "moved_once_inferred": (_ONCE, "", "twice(3)", None),
 }
@@ -121,8 +120,8 @@ def _check(rc, out, expected, noted=True):
         pat = (rf"(^|[\s/]){file}\.ritz:{line}:{col}: .*use of moved value: `{re.escape(name)}` "
                rf"\(moved at \S*{file}\.ritz:{mline}:{mcol}\)")
     assert re.search(pat, out, re.MULTILINE), out
-    # The error names its own file; only its instantiation note (AGAST
-    # #4844) names main.ritz, where `twice<..>` was instantiated.
+    # The error names its own file; only its instantiation note
+    # names main.ritz, where `twice<..>` was instantiated.
     lines = out.splitlines()
     errors = "\n".join(line for line in lines if ": note: " not in line)
     assert f"{other}.ritz:" not in errors, out
@@ -147,7 +146,7 @@ def test_ritz0(tmp_path, name):
 def test_ritz1(request, tmp_path, compiler, name):
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     module, extra, call, expected = CASES[name]
     main, ll, env = _write(tmp_path, module, extra, call)

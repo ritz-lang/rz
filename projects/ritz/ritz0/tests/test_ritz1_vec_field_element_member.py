@@ -227,7 +227,7 @@ _NESTED = """\
 _MAIN = _TYPES + "struct O\n    m: i64\n    ts: Vec<T>\n\n" + "pub fn main() -> i32\n" + _FILL
 
 # A T owns Vecs, so it is move-only (§13.6): an array of them starts whole, and
-# an element is reached through its data pointer rather than moved out (#2159).
+# an element is reached through its data pointer rather than moved out.
 _T0 = "T { n: 0, edges: vec_new<E>(), vi: vec_new<i32>(), vf: vec_new<f32>() }"
 _A0 = f"[{_T0}, {_T0}]"
 NESTED = {
@@ -239,9 +239,9 @@ NESTED = {
     "array_of_t": _MAIN + f"    var a: [2]T = {_A0}\n    a[1] = t\n    var i: i64 = 2\n" + _NESTED.format(b="a[i - 1]"),
 }
 
-# ritz0 crashed indexing `o.ts[i].edges`, 'Cannot index type: Vec$E' (#2567).
+# ritz0 crashed indexing `o.ts[i].edges`, 'Cannot index type: Vec$E'.
 # `a[i].edges[j]` was refused on ritz1 until member_field_def typed a field of a
-# by-value array element (#2566); test_ritz1_array_elem_field_type.py has the rest.
+# by-value array element; test_ritz1_array_elem_field_type.py has the rest.
 
 
 @pytest.mark.integration

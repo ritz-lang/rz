@@ -44,10 +44,10 @@ from compiler_names import normalize as normalize_compiler
 
 
 CACHE_DIR_NAME = ".ritz-cache"
-# Persisted direct-import scans (AGAST #1832): "<context>\0<path>" ->
+# Persisted direct-import scans: "<context>\0<path>" ->
 # {"hash": content hash, "imports": [resolved paths]}.
 IMPORTS_FILE = "imports.json"
-# Recorded import closures of build entry points (AGAST #4775): see
+# Recorded import closures of build entry points: see
 # `ClosureStore`.
 CLOSURES_FILE = "closures.json"
 # Import-resolution records a compiler change discards.
@@ -55,24 +55,24 @@ SCAN_FILES = (IMPORTS_FILE, CLOSURES_FILE)
 COMPILER_HASH_FILE = "compiler_hash"
 # Persisted {stamp, hash}: the compiler fingerprint alongside a cheap stamp of
 # the files hashed into it (path, mtime_ns, size), so a fresh process reuses
-# the hash without re-reading the files (AGAST #5067).
+# the hash without re-reading the files.
 COMPILER_STAMP_FILE = "compiler_stamp"
-# Left behind in old cache directories by the deleted artifact cache (AGAST
-# #3454). Nothing writes them now; a compiler change sweeps them away.
+# Left behind in old cache directories by the deleted artifact cache.
+# Nothing writes them; a compiler change sweeps them away.
 LEGACY_ENTRIES = ("objects", "deps.json", "hashes.json")
 
 # projects/ritz files hashed into every compiler's fingerprint, with their tag.
 # build.py owns the clang flags (-ffreestanding/-fno-builtin), the runtime
-# shims and the link order; leaving it out once let a new clang flag reuse
-# every stale object. The rest were part of build.py until AGAST #1835 /
-# #3632: resolve.py decides the --deps every module is compiled with,
+# shims and the link order; leaving it out would let a new clang flag reuse
+# every stale object. The rest:
+# resolve.py decides the --deps every module is compiled with,
 # build_pipeline.py owns the flags and links, manifest.py what each [[bin]] is
-# built as. cas.py derives every artifact key (AGAST #4314). packages.py
+# built as. cas.py derives every artifact key. packages.py
 # turns a `{ version = … }` dependency into the directory resolve.py hands
-# the compiler (AGAST #4865). (build_testrun.py
+# the compiler. (build_testrun.py
 # and build_cli.py produce no artefact.) ritz0's own files, which include
 # cas.py, resolve.py and manifest.py again through its imports, come from
-# compiler_identity (AGAST #3915).
+# compiler_identity.
 RITZ0_DRIVER_FILES = {
     "build.py": b"build-driver",
     "resolve.py": b"build-driver-resolve",
@@ -85,7 +85,7 @@ RITZ0_DRIVER_FILES = {
 
 
 # ============================================================================
-# Concurrent-safe file writes (AGAST #1806)
+# Concurrent-safe file writes
 # ============================================================================
 #
 # Several build.py processes share one cache directory: regression.sh builds
@@ -153,11 +153,11 @@ def _merge_json(path: Path, updates: dict, indent: int = 2, sort_keys: bool = Fa
     return merged
 
 
-# AGAST #1832: there is deliberately no import scanner in this file. A regex
-# that used to live here matched only bare `import a.b` lines and missed
+# there is deliberately no import scanner in this file. A regex
+# would match only bare `import a.b` lines and miss
 # `import a.b { X }`, `pub import` and `import a as b`: 30% of the imports in
-# the tree. A struct change in a module imported that way left its dependents'
-# cached .ll/.o stale. The import graph now comes from ritz0's
+# the tree. A struct change in a module imported that way would leave its
+# dependents' cached .ll/.o stale. The import graph comes from ritz0's
 # `ImportResolver.direct_imports`, the resolver the compiler and list_deps.py
 # use. Do not reintroduce a second resolver here.
 
@@ -369,7 +369,7 @@ class BuildCache:
         self._cache_dir: Optional[Path] = None
         self._compiler_hash: Optional[str] = None
         self._codegen_hash: Optional[str] = None
-        # Import resolution context (AGAST #1832). See `set_import_context`.
+        # Import resolution context. See `set_import_context`.
         self._import_root: Optional[Path] = None
         self._import_deps: Dict[str, Tuple[Path, List[str]]] = {}
         self._import_source_roots: List[str] = []
@@ -480,7 +480,7 @@ class BuildCache:
     def cache_dir(self) -> Path:
         """``.ritz-cache`` for ritz0, ``.ritz-cache-<compiler>`` otherwise."""
         if self._cache_dir is None:
-            # RITZ_BUILD_CACHE_DIR (AGAST #2793) moves it out of the project:
+            # RITZ_BUILD_CACHE_DIR moves it out of the project:
             # the ritz0 suite's throwaway package builds keep their index
             # there, out of the tree the xdist_group("tree") tests inspect.
             override = os.environ.get("RITZ_BUILD_CACHE_DIR")
@@ -527,7 +527,7 @@ class BuildCache:
         hash_file = self.cache_dir / COMPILER_HASH_FILE
         # Under the lock: with several builds starting at once, the first
         # wipes and records the new compiler, the rest then see a match and
-        # keep what it is building (AGAST #1806).
+        # keep what it is building.
         with _cache_lock(self.cache_dir):
             try:
                 if hash_file.read_text().strip() == current:
@@ -577,7 +577,7 @@ class BuildCache:
             return visited
         visited.add(source_str)
 
-        # Every import form, resolved by ritz0's resolver (AGAST #1832).
+        # Every import form, resolved by ritz0's resolver.
         imports = self._scan_direct_imports(source_str, compute_file_hash(source_path))
         for imp_path in imports:
             imp_path_obj = Path(imp_path)

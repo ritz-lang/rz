@@ -104,7 +104,7 @@ pub fn main() -> i32
 """
 
 
-# sizeof's operand is a type, and a use of its name (#3981): bare, and as an
+# sizeof's operand is a type, and a use of its name: bare, and as an
 # array element type. (No compiler folds sizeof in a const initialiser, and an
 # array length can't hold one, so a function body is the only place.)
 MAIN_SIZEOF = """\
@@ -126,7 +126,7 @@ pub fn main() -> i32
 """
 
 # An enum's name is a use in an annotation, at `E.V`, and as a pattern's
-# qualifier, bare or with a binding (#3907).
+# qualifier, bare or with a binding.
 MAIN_ENUM = """\
 import b
 
@@ -146,7 +146,7 @@ pub fn main() -> i32
 """
 
 # `CS.make()` names CS; `CS_make()` is the same method by its mangled name, so
-# it is hidden as CS is (#3907).
+# it is hidden as CS is.
 MAIN_STATIC = """\
 import b
 
@@ -156,7 +156,7 @@ pub fn main() -> i32
 
 # A method on a value names no item: the value's type is checked where it is
 # written, and here it is written in b.  Method syntax reaches no free fn
-# (LANGUAGE_SPEC §9.4, #3244), so there is no UFCS use of a hidden fn (#3907).
+# (LANGUAGE_SPEC §9.4), so there is no UFCS use of a hidden fn.
 MAIN_METHOD = """\
 import b
 
@@ -217,7 +217,7 @@ def _compile(compiler, tmp_path, b_pub, main_src):
                          timeout=300)
     else:
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries first.
+        # Never skip: the gate builds both ritz1 binaries first.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary), "main.ritz", "-o", str(ll)],
                               cwd=tmp_path, env=env, capture_output=True,

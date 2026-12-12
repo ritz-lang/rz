@@ -84,7 +84,7 @@ def _define_lines(ir: str) -> dict:
     for line in ir.splitlines():
         m = re.match(r'define [^@]*@"?([A-Za-z0-9_$.]+)"?\(', line)
         if m:
-            # A private fn's symbol carries its file (AGAST #1858).
+            # A private fn's symbol carries its file.
             out[test_ir.strip(m.group(1))] = line
     return out
 
@@ -149,7 +149,7 @@ def _warm_compile_keys_on_the_flag(compile, tmp_path, program):
     assert "sspstrong" not in compile(tmp_path, program)
 
 
-# One row per compiler (AGAST #5005's collapse, for the suite cap): each check
+# One row per compiler (one test per compiler, for the suite cap): each check
 # is the test it was, `test_<compiler>_<check>`, named when it fails.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
@@ -183,7 +183,7 @@ def test_harland_kernel_opts_in_and_the_uefi_loader_does_not():
 @pytest.mark.integration
 def test_harland_defines_the_guard_and_the_failure_handler(tmp_path):
     # serial (which stack_protector imports) re-exports boot_abi.serial, a
-    # harland [dependency] (#4578): passed as `rz build harland` does.
+    # harland [dependency]: passed as `rz build harland` does.
     ir = _ritz0(tmp_path, KERNEL_SRC / "stack_protector.ritz", *harland_deps_args(),
                 "--project-root", HARLAND, "--sources", '["kernel/src"]',
                 "--target", "x86_64-none-elf", "--target-os", "harland",
@@ -237,7 +237,7 @@ def test_harland_boot_mixes_rdrand_only_when_cpuid_reports_it():
 def test_freestanding_object_reads_the_global_guard(tmp_path, program):
     """On x86_64-none-elf the canary comes from the global harland defines."""
     ll = tmp_path / "ssp_prog.ll"
-    # The module declares the triple clang compiles for (AGAST #4978):
+    # The module declares the triple clang compiles for:
     # clang's spelling of x86_64-none-elf, as build_pipeline passes both.
     kernel = "x86_64-unknown-none-elf"
     ll.write_text(_ritz0(tmp_path, program, "--target", kernel, "--stack-protector"))

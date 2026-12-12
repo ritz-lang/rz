@@ -53,7 +53,7 @@ SERIAL_STUB = """\
 pub import ritzlib.strview { StrView }
 """
 
-# The kernel logs through klog (AGAST #1885); these have its signatures and
+# The kernel logs through klog; these have its signatures and
 # do nothing.
 KLOG_STUB = """\
 import serial { StrView }
@@ -175,8 +175,8 @@ pub fn nvme_ns_flush(ns: *NvmeNamespace) -> i32
     -1
 """
 
-# blk.ritz probes AHCI and ignores the count (AGAST #4882), then looks up and
-# drives AHCI disks past the virtio ones (#4884). The real driver lives in the
+# blk.ritz probes AHCI and ignores the count, then looks up and
+# drives AHCI disks past the virtio ones. The real driver lives in the
 # kernel; this stand-in finds no disks, so the timeout test still drives
 # virtio. drivers/ahci/fis.ritz (AhciDir, AHCI_SECTOR_BYTES) is the real one.
 AHCI_STUB = """\
@@ -258,7 +258,7 @@ pub fn kfree(ptr: *u8) -> i32
 """
 
 # The legacy transport keeps its registers as raw physical addresses; queue
-# pages are reached through the physmap, the identity here (AGAST #1878).
+# pages are reached through the physmap, the identity here.
 VMM_STUB = """\
 pub fn vmm_virt_to_phys(vaddr: u64) -> u64
     vaddr
@@ -276,7 +276,7 @@ pub fn phys_to_virt(paddr: u64) -> u64
 # its first byte). The rings are where common.ritz puts them for the PFN it
 # wrote (the last queue set up).
 #
-# MSI-X (AGAST #3631), off unless fake_msix_present(true): once the driver
+# MSI-X, off unless fake_msix_present(true): once the driver
 # enables it (the drivers/msix.ritz stand-in calls fake_msix_enable) the
 # config vector and the selected queue's vector sit at 20 and 22 and the
 # device config moves to 24. A completion then "interrupts": the queue's
@@ -627,7 +627,7 @@ pub fn msix_vector_count(vector: u8) -> u64
     fake_msix_count(vector)
 """
 
-# common.ritz bounds the reset readback with a TSC deadline (#4733). The
+# common.ritz bounds the reset readback with a TSC deadline. The
 # kernel's arch/x86_64/tsc.ritz calibrates on the PIT; this one reads the
 # jumping clock above as a 1 GHz TSC, so a deadline passes on the next poll.
 TSC_STUB = """\
@@ -683,7 +683,7 @@ REAL = ["drivers/virtio/blk.ritz", "drivers/virtio/common.ritz",
         "drivers/ahci/fis.ritz", "drivers/ahci/regs.ritz",
         "syscall/errno.ritz"]
 # The virtqueue, feature negotiation and shared memory regions the drivers
-# call (AGAST #4732): the real virtio_abi package, at
+# call: the real virtio_abi package, at
 # virtio_abi/<module>.ritz in the tree.
 VIRTIO_ABI_SRC = KERNEL_SRC.parents[1] / "virtio_abi" / "src"
 VIRTIO_ABI = {f"virtio_abi/{name}.ritz": VIRTIO_ABI_SRC / f"{name}.ritz"

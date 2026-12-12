@@ -60,7 +60,7 @@ fn crashes() -> i32
 """
 
 
-# AGAST #3725: a non-dumpable child cannot read /proc/self/environ (the kernel
+# A non-dumpable child cannot read /proc/self/environ (the kernel
 # makes /proc/self/* root-owned), which is where ritzlib.os.env loads from.
 # Exit codes: 30 empty environment, 31 the variable is missing or wrong,
 # 0 the child sees its environment.

@@ -38,7 +38,7 @@ def test_bootstrap_job_runs_the_target_after_both_compilers_are_built():
     assert f"make {TARGET}" in runs
     step = steps[runs.index(f"make {TARGET}")]
     assert step.workdir == "projects/ritz"
-    # The build step (toolchain-build.sh since AGAST #5072) still builds
+    # The build step (toolchain-build.sh) still builds
     # ritz1_bootstrap + ritz1 first; find it by name, not by its command.
     assert (names.index("Build ritz1_bootstrap + ritz1")
             < runs.index(f"make {TARGET}"))
@@ -48,7 +48,7 @@ def test_bootstrap_job_runs_the_target_after_both_compilers_are_built():
 def test_target_runs_ritzlib_tests_under_both_ritz1_compilers():
     # A dry run shows what the target would execute: one `rz test` of
     # ritz/ritzlib/tests per compiler, and never ritz0's default (the train's
-    # package step already covers ritz0, #3909).
+    # package step already covers ritz0).
     out = subprocess.run(
         ["make", "-n", "--no-print-directory", TARGET],
         cwd=RITZ, capture_output=True, text=True, check=True,

@@ -145,16 +145,16 @@ REACH = {
         "fn r_enum() -> i32\n    var s = Slot.Full(make(1))\n    match s\n        Full(t) =>\n"
         "            let k = consume(t) + consume(t)\n        Empty =>\n            let z = 0\n    0\n",
         [(5, 42, "use of moved value: `t` (moved at {at:5:29})")]),
-    # `var s = E.V`, a unit variant, is the enum too (AGAST #4251).
+    # `var s = E.V`, a unit variant, is the enum too.
     "enum_unit_variant_let": (
         "fn r_enum_unit() -> i32\n    var s = Slot.Empty\n    return eat_slot(s) + eat_slot(s)\n",
         [(3, 35, "use of moved value: `s` (moved at {at:3:21})")]),
-    # `match *p` owns nothing: its payload is lent (AGAST #2178).
+    # `match *p` owns nothing: its payload is lent.
     "payload_through_a_pointer": (
         "fn r_lent_payload(p: *Slot) -> i32\n    match *p\n        Full(t) => return consume(t)\n"
         "        Empty => return 0\n",
         [(3, 35, "cannot move out of a reference")]),
-    # A nameless tuple's field, copied out and moved twice (AGAST #3005).
+    # A nameless tuple's field, copied out and moved twice.
     "tuple_field_copy": (
         "fn r_tuple_copy() -> i32\n    var p = (make(1), 2)\n    var x = p.0\n"
         "    return consume(x) + consume(x)\n",
@@ -162,28 +162,28 @@ REACH = {
     "tuple_field_twice": (
         "fn r_tuple_twice() -> i32\n    var p = (make(1), 2)\n    return consume(p.0) + consume(p.0)\n",
         [(3, 35, "use of moved value: `p.0` (moved at {at:3:20})")]),
-    # `let (a, b) = p` moves p (AGAST #3033).
+    # `let (a, b) = p` moves p.
     "tuple_destructure": (
         "fn r_tuple_let() -> i32\n    var p = (make(1), 2)\n    let (a, b) = p\n    return look(@p.0)\n",
         [(4, 18, "use of moved value: `p` (moved at {at:3:18})")]),
-    # `c?` of a Result carrying a move-only struct (AGAST #3974).
+    # `c?` of a Result carrying a move-only struct.
     "try_binding": (
         "fn r_try() -> Result<i32, i32>\n    var t = try_make(1)?\n"
         "    let k = consume(t) + consume(t)\n    return Ok(k)\n",
         [(3, 34, "use of moved value: `t` (moved at {at:3:21})")]),
-    # `T.f()?` of a static method (AGAST #4251).
+    # `T.f()?` of a static method.
     "try_static_method": (
         "fn r_try_static() -> Result<i32, i32>\n    var t = Tracked.try_new(1)?\n"
         "    let k = consume(t) + consume(t)\n    return Ok(k)\n",
         [(3, 34, "use of moved value: `t` (moved at {at:3:21})")]),
-    # A `:&` param read by value (AGAST #2250): a `let`, a return.
+    # A `:&` param read by value: a `let`, a return.
     "lent_param_let": (
         "fn r_lent_let(t:& Tracked) -> i32\n    var x = t\n    0\n",
         [(2, 13, "cannot move out of a reference")]),
     "lent_param_return": (
         "fn r_lent_ret(t:& Tracked) -> Tracked\n    return t\n",
         [(2, 12, "cannot move out of a reference")]),
-    # `*@self` reads it too (AGAST #2286), and `*a` a `a:& [N]T` (#2290).
+    # `*@self` reads it too, and `*a` a `a:& [N]T`.
     "lent_self_deref": (
         "impl Tracked\n    fn r_self(self:& Tracked) -> i32\n        let d: Tracked = *@self\n"
         "        return d.id\n",
@@ -191,21 +191,21 @@ REACH = {
     "lent_array_deref": (
         "fn r_lent_array(a:& [2]Tracked) -> i32\n    let b: [2]Tracked = *a\n    0\n",
         [(2, 26, "cannot move out of a reference")]),
-    # The fn's own `ret` runs its deferred statements (AGAST #1625).
+    # The fn's own `ret` runs its deferred statements.
     "defer_at_the_end": (
         "fn r_defer() -> i32\n    let a = make(1)\n    defer note(a.id)\n    consume(a)\n    0\n",
         [(3, 5, "`a` may be moved before the deferred statement runs")]),
-    # `p[i].f` of a Span: f of the element's struct (AGAST #2444).
+    # `p[i].f` of a Span: f of the element's struct.
     "span_element_field": (
         "fn r_span(p: @&Span<H>) -> i32\n    p[1].t.burn()\n",
         [(2, 5, "cannot move out of a reference")]),
 }
 
 OPEN = {
-    # A `*T` element of a Vec is a pointer, not the T (AGAST #2444).
+    # A `*T` element of a Vec is a pointer, not the T.
     "vec_of_pointers": "fn o_vec(p: @Vec<*Tracked>) -> i32\n    let q: *Tracked = p[1]\n    q.id\n",
-    # A discarded match's arm reads no referent (AGAST #3028).  The arm is a
-    # call, not a bare `t`: a discarded arm value is R64's (AGAST #3492).
+    # A discarded match's arm reads no referent.  The arm is a
+    # call, not a bare `t`: a discarded arm value is R64's.
     "discarded_arm": ("fn o_discard(t:& Tracked, k: i32)\n    match k\n        0 => note(t.id)\n        _ => pass\n"
                       "    let z: i32 = k\n"),
 }

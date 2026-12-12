@@ -81,7 +81,7 @@ fn main() -> i32
 """
 
 # The tail of a fn that declares a value: its arms are not in _used_arms
-# (#1429's carve-out), but the merge is returned.
+# (a carve-out), but the merge is returned.
 FN_TAIL = """\
 fn f(c: i32) -> i64
     if c > 0 then 0 else 1.5
@@ -116,7 +116,7 @@ fn main() -> i32
     return f(0)
 """
 
-# AGAST #3421: the same tail as a multi-line (statement) `if`.
+# The same tail as a multi-line (statement) `if`.
 STMT_FN_TAIL = """\
 fn f(c: i32) -> i64
     if c > 0
@@ -198,7 +198,7 @@ fn main() -> i32
     return 42
 """
 
-# --- LARB R43 (#3384): a return type or parameter type is a float slot -------
+# --- LARB R43: a return type or parameter type is a float slot -------
 #
 # `-> f64` and an `f64` parameter fix the merge type as an annotated let does:
 # an integer *literal* arm converts. Each row checks the values, so a merge at
@@ -353,7 +353,7 @@ fn main() -> i32
 
 
 
-# --- the R43a slot rows, on all three compilers (#3384, #3385) ---------------
+# --- the R43a slot rows, on all three compilers ---------------
 #
 # The rule is order-free: with no float slot an integer arm is refused on
 # either side of a float arm. A float slot is a typed let / var, a `return` or
@@ -461,9 +461,9 @@ fn main() -> i32
     return 42
 """
 
-# AGAST #3421, #4005: the tail of a `-> f64` / `-> f32` fn as a multi-line
-# (statement) `if`: its phi was `i64` over doubles in ritz1.  Float arms;
-# #4005's f32 literal + f32 arm; an integer arm on each side (a parameter
+# The tail of a `-> f64` / `-> f32` fn as a multi-line
+# (statement) `if`: its phi must not be `i64` over doubles.  Float arms;
+# 's f32 literal + f32 arm; an integer arm on each side (a parameter
 # and a literal); an else-if chain; an arm with a `let`; a `return` arm;
 # a method.
 STMT_IF_SLOT = """\
@@ -571,7 +571,7 @@ fn main() -> i32
     return f(0, 3) as i32
 """
 
-# AGAST #3421: a statement `if` tail, the i64 arm second.
+# A statement `if` tail, the i64 arm second.
 STMT_IF_I64_ARM = """\
 fn f(c: i32, n: i64) -> f64
     if c > 0
@@ -617,9 +617,9 @@ def test_ritz0_float_slot_refuses_lossy_int_arm(run_ritz0, tmp_path, program, sr
     assert MESSAGE not in out, out
 
 
-# ritz1 runs #3384's literal-arm rows too: each slot path again, plus the
-# fn-pointer and expression callees.  And (#3421) the procedure tail, whose
-# `if` phi was `i64` over an i64 and a double.
+# ritz1 runs the literal-arm rows too: each slot path again, plus the
+# fn-pointer and expression callees.  And the procedure tail, whose
+# `if` phi must not be `i64` over an i64 and a double.
 ACCEPTED_SLOTS = SLOTS + [p for p in ACCEPTED if p.id.endswith("-hint")] + [
     p for p in ACCEPTED if p.id == "procedure-tail"]
 
@@ -627,7 +627,7 @@ ACCEPTED_SLOTS = SLOTS + [p for p in ACCEPTED if p.id.endswith("-hint")] + [
 def _ritz1(request, compiler, tmp_path, program):
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     src = tmp_path / "prog.ritz"
     src.write_text(program)

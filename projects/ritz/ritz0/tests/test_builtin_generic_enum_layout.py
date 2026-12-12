@@ -37,7 +37,7 @@ from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 
-# Every test compiles with ritz0 (AGAST #1805).
+# Every test compiles with ritz0.
 pytestmark = pytest.mark.integration
 
 
@@ -113,7 +113,7 @@ def test_result_string_payload_synthesized(tmp_path):
 
 
 # String's layout ({ *u8, i64, i64 }: size 24, align 8) without importing
-# ritzlib.string. Since AGAST #1930 string.ritz imports ritzlib.strview, which
+# ritzlib.string. string.ritz imports ritzlib.strview, which
 # imports ritzlib.option, so `Option<String>` now resolves to the declared enum
 # and never reaches the synthesizer. A local payload keeps `Option` unimported,
 # and declaring it after its first use keeps it unregistered at synthesis time,
@@ -161,7 +161,7 @@ def test_synthesized_option_string_body_uses_shared_layout(tmp_path):
     assert result.returncode == 0, result.stderr
     ll = (tmp_path / "unit.ll").read_text()
     body = next((line for line in ll.splitlines()
-                 if 'Option$StrLike" = type' in line), None)  # `enum.<module>.` (#4693)
+                 if 'Option$StrLike" = type' in line), None)  # `enum.<module>.`
     assert body is not None, "synthesized Option$StrLike type not found in module"
     assert "{i8, [7 x i8], [24 x i8]}" in body, (
         f"synthesized Option$String body drifted from shared layout: {body}"

@@ -72,7 +72,7 @@ def test_no_emitter_state_checks():
 
 @pytest.mark.unit
 def test_the_allowlist_is_gone():
-    # #1816 is closed: the freeze is the grep being empty, not a shrinking
+    # The freeze is the grep being empty, not a shrinking
     # list.  Bringing the list back would let a check sit on the emitter
     # again without the grep noticing.
     assert not ALLOWLIST.exists(), (
@@ -102,7 +102,7 @@ def test_the_pattern_matches_the_ticket_shape(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# AGAST #3513 (LARB F5): Sema and the checks import no emitter module.
+# Sema and the checks import no emitter module.
 #
 # A sema*.ritz module, and ast_query (the pure AST queries Sema shares with
 # the emitter), may never import an emitter* module.  A module in
@@ -205,7 +205,7 @@ def test_a_stale_import_entry_is_refused():
 
 @pytest.mark.unit
 def test_import_allowlist_separates_entries():
-    # One module per entry, a blank line between (as #3903's rule above).
+    # One module per entry, a blank line between (as the rule above).
     entries = [ln for ln in IMPORT_ALLOWLIST.read_text().splitlines()
                if ln.strip() and not ln.startswith("#")]
     assert entries == sorted(entries)

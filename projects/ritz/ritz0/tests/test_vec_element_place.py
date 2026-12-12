@@ -98,7 +98,7 @@ pub fn main() -> i32
 RUNS = [Row(f"a_vec_element_is_a_place[{k}]", (c,), Run(HEADER + READS[k], 3))
         for c in COMPILERS for k in sorted(READS)] + \
        [Row("a_slice_lends_an_at_self_method", (c,), Run(SLICE_RECEIVER, 9)) for c in COMPILERS]
-# AGAST #4838: a Vec method on a field of an element runs at the field's
+# A Vec method on a field of an element runs at the field's
 # type.  ritz1 resolved `edits[0].bytes.push_span(s)` at no instance, so wanted
 # `push_span` at every Vec's, Vec<Edit>'s too, whose body moves an Edit out of
 # a reference ("gvec.ritz:330:30: cannot move out of a reference").  Each row

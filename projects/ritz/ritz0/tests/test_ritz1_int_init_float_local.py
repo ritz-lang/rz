@@ -50,7 +50,7 @@ pub fn main() -> i32
 
 # Integer-typed locals of several widths, including one that is not a
 # literal at all: sitofp, not a bit-reinterpretation.  An i64 needs `as`
-# (#2945: only widths exact in f32 convert implicitly, and i16 is one).
+# (only widths exact in f32 convert implicitly, and i16 is one).
 INT_LOCAL = """\
 pub fn main() -> i32
     let n: i16 = 1
@@ -71,8 +71,7 @@ pub fn main() -> i32
     return (x * 2.0) as i32
 """
 
-# An `if` with an integer arm is converted per-arm by the float hint
-# (#1946); it must not be sitofp'd a second time as a whole.  (`match` is
+# An `if` with an integer arm is converted per-arm by the float hint; it must not be sitofp'd a second time as a whole.  (`match` is
 # covered by test_ritz1_match_float_arms.py's annotated_int case.)
 ARM_HINT = """\
 fn pick(c: bool) -> i32
@@ -112,7 +111,7 @@ pub fn main() -> i32
     return (a + b + c) as i32
 """
 
-# AGAST #2065: struct-literal float field (`R { a: 3 }`).
+# Struct-literal float field (`R { a: 3 }`).
 STRUCT_LIT = """\
 struct R
     a: T
@@ -124,7 +123,7 @@ pub fn main() -> i32
     return (r.a + r.b) as i32
 """
 
-# AGAST #2065: field assign (`r.a = 3`), and through a pointer (`q.a = 3`).
+# Field assign (`r.a = 3`), and through a pointer (`q.a = 3`).
 FIELD_ASSIGN = """\
 struct R
     a: T
@@ -138,7 +137,7 @@ pub fn main() -> i32
     return (r.a + r.b) as i32
 """
 
-# AGAST #2065: indexed store through a `*T` (`p[1] = 3`) and into a local
+# Indexed store through a `*T` (`p[1] = 3`) and into a local
 # `[N]T` array.
 INDEX_STORE = """\
 pub fn main() -> i32
@@ -149,7 +148,7 @@ pub fn main() -> i32
     return (arr[0] + arr[1]) as i32
 """
 
-# AGAST #2065: plain local reassign (`x = 3`).
+# Plain local reassign (`x = 3`).
 LOCAL_ASSIGN = """\
 pub fn main() -> i32
     var x: T = 0.5
@@ -157,7 +156,7 @@ pub fn main() -> i32
     return x as i32
 """
 
-# AGAST #2065: a global float reassigned from an integer.
+# A global float reassigned from an integer.
 GLOBAL_ASSIGN = """\
 var g: T
 
@@ -166,7 +165,7 @@ pub fn main() -> i32
     return g as i32
 """
 
-# AGAST #2065: an unsigned source converts too.  #2945: by uitofp, and only
+# An unsigned source converts too: by uitofp, and only
 # from a width exact in the float (a u64 needs `as`), so this is a u16.
 U64_SOURCE = """\
 struct R

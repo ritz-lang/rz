@@ -193,7 +193,7 @@ pub fn main() -> i32
 """,
 }
 
-# AGAST #2250: the other ways to reach a `*T` field of a primitive.
+# The other ways to reach a `*T` field of a primitive.
 PRIMITIVE = """\
 struct Q
     p: *i32
@@ -393,7 +393,7 @@ pub fn main() -> i32
     *q.p = 3
     return n as i32
 """,
-    # Another sign is another type (#2368): `as` says so.
+    # Another sign is another type: `as` says so.
     "sign_cast": """\
 struct Q
     p: *i32
@@ -449,7 +449,7 @@ pub fn main() -> i32
 """,
 })
 
-# A large literal is built in place, on a path of its own (#1741). ritz0 only:
+# A large literal is built in place, on a path of its own. ritz0 only:
 # clang lowers ritz1's copy of it to a `memset` call, and -nostdlib has none.
 LARGE_LITERAL = """\
 struct C
@@ -595,7 +595,7 @@ pub fn main() -> i32
 """,
 }
 
-# AGAST #2250: every by-value slot takes a copy of the referent. Each program
+# Every by-value slot takes a copy of the referent. Each program
 # changes the original afterwards, or the copy, and then reads the other, so a
 # stored pointer can't pass.
 LARGE = """\
@@ -801,7 +801,7 @@ pub fn main() -> i32
     c.x = 9
     return v.c.x
 """,
-    # AGAST #2278: bare `self:&` is the same borrow, and so is a free fn's
+    # Bare `self:&` is the same borrow, and so is a free fn's
     # `self:& C`, which binds as a `:&` local rather than an impl's `*C`.
     "by_value_self_bare": BY_VALUE + """
 impl C
@@ -930,7 +930,7 @@ pub fn main() -> i32
     c.x = 9
     return a[1].x
 """,
-    # AGAST #2277: no borrow at all. The store strides and writes a whole `C`,
+    # No borrow at all. The store strides and writes a whole `C`,
     # so a[0] is left alone and a[1].y lands 8 bytes into a[1], not in a[0].
     "plain_pointer_element": BY_VALUE + """
 fn fill(p: *C, d: C)
@@ -962,7 +962,7 @@ pub fn main() -> i32
         return 0
     return a[0].x + a[1].x
 """,
-    # AGAST #3122: the same store as `(*r)[i] = d` through a `**C` (#2545's
+    # The same store as `(*r)[i] = d` through a `**C`
     # path), and a `@&*C`.  ritz1 strode and stored i64 there: a segfault.
     "plain_deref_pointer_element": BY_VALUE + """
 fn fill(r: **C, d: C)
@@ -992,8 +992,8 @@ pub fn main() -> i32
         return 0
     return a[0].x + a[1].x
 """,
-    # AGAST #3131: an `@*T` / `@&*T` PARAM is two levels deep, as a `**T` param
-    # and an `@&*T` local (#3079, #3108) are.  ritz1 recorded no inner pointee
+    # An `@*T` / `@&*T` PARAM is two levels deep, as a `**T` param
+    # and an `@&*T` local are.  ritz1 recorded no inner pointee
     # for one, so `(*r)[i]` loaded `*r`, read a byte there and used it as the
     # element's address: a segfault for a store and a byte for a load.
     "plain_deref_mut_ref_pointer_scalar_element": BY_VALUE + """
@@ -1040,7 +1040,7 @@ pub fn main() -> i32
     var p: *i16 = @a[0]
     return get(@&p) as i32 - 255
 """,
-    # AGAST #3147: a whole struct read `(*r)[i]`, as #3122 stores one.  ritz1
+    # A whole struct read `(*r)[i]`, as the store does.  ritz1
     # took the byte path (`load i8` + zext) and handed clang an i64 for a `%C`.
     "read_deref_pointer_struct_element": BY_VALUE + """
 fn get(r: **C) -> i64
@@ -1083,7 +1083,7 @@ pub fn main() -> i32
     f.fill(@&p, f.k)
     return a[0] + a[1]
 """,
-    # AGAST #3148: a field of that element, `(*r)[i].f`.  ritz1 read it through
+    # A field of that element, `(*r)[i].f`.  ritz1 read it through
     # a `**C` but not an `@*C` / `@&*C` param or local: "unhandled EXPR_MEMBER".
     "read_deref_pointer_element_field": BY_VALUE + """
 fn get(r: **C) -> i64
@@ -1131,7 +1131,7 @@ pub fn main() -> i32
     let r: @&*C = @&p
     return (*r)[1].y as i32
 """,
-    # AGAST #3248: #3148 fixed the store `(*r)[i].f = v` too (emit_assign's
+    # The store `(*r)[i].f = v` too (emit_assign's
     # EXPR_MEMBER arm reaches deref_ptr_local_struct through emit_member_ptr).
     # Each writes element 0 as well as element 1, so a wrong stride lands
     # `.y = 2` in a[0] and the sum is not 3.  `**C` is the control.
@@ -1196,7 +1196,7 @@ pub fn main() -> i32
     (*r)[1].y = 2
     return a[0].x + a[1].y as i32
 """,
-    # Through a `*[2]C` it's #2440's `(*p)[i]`, which already stored a `C`.
+    # Through a `*[2]C` it's `(*p)[i]`, which already stored a `C`.
     "plain_deref_array_pointer_element": BY_VALUE + """
 fn fill(r: *[2]C, d: C)
     (*r)[1] = d
@@ -1236,9 +1236,9 @@ pub fn main() -> i32
 """,
 })
 
-# An integer isn't a pointer, of any pointee (#2281). `^` is where the reference
+# An integer isn't a pointer, of any pointee. `^` is where the reference
 # goes: bare, each is a value in a reference field. Written out, each is R1's
-# "pointees must be the same type" (#2325).
+# "pointees must be the same type".
 MISMATCHED = """\
 struct S
     x: i32
@@ -1299,7 +1299,7 @@ fn mk(n:& i32) -> G<f32>
 fn mk(n:& u8) -> G<bool>
     return G<bool> { p: ^n }
 """ + ENTRY,
-    # Exactly the same type, not the same width (#2368).
+    # Exactly the same type, not the same width.
     "sign_differs": MISMATCHED + """
 struct Q
     p: *i32
@@ -1321,7 +1321,7 @@ fn mk(n:& u32) -> Q
 MISMATCHES_BARE = sorted(set(MISMATCHES) - {"width", "sign_differs", "sign_differs_store"})
 
 # A `**i64` slot refers to a `*i64`, so neither `n` of an `i64` nor `@n` fits it,
-# at a `let`, an `=` or a field store (AGAST #2370, #2528). The field literal is
+# at a `let`, an `=` or a field store. The field literal is
 # MISMATCHES' pointer_of_the_same_width. `^` is where the value starts.
 POINTER_TO_POINTER = {
     "let": """\
@@ -1354,8 +1354,8 @@ fn mk(n:& i64) -> PP
 }
 
 # Nor does a `*i64`: a `**i64` refers to one, so the `*i64` itself is the value
-# and `@q` the reference (AGAST #3048, Aaron's ruling: no implicit `*T` ->
-# `**T`). A `*U` of another U is a pointer as an integer (#2370) and stays.
+# and `@q` the reference (no implicit `*T` ->
+# `**T`). A `*U` of another U is a pointer as an integer and stays.
 POINTER_INTO_POINTER_TO_POINTER = {
     "let": """\
 fn mk(n:& *i64) -> i32
@@ -1401,7 +1401,7 @@ fn mk(q: *S) -> i32
 }
 
 # What a `**i64` does take: the address of a `*i64`, another `**i64`, a `*i64`
-# cast to one on purpose, and a `*u8` (AGAST #3048).
+# cast to one on purpose, and a `*u8`.
 CONTROLS.update({
     "pointer_to_pointer_of_address": """\
 fn get(q: *i64) -> i64
@@ -1434,7 +1434,7 @@ pub fn main() -> i32
     var q: *i64 = @x
     return get(@q as *i64) as i32
 """,
-    # A `*U` of another U is a pointer as an integer (#2370): not judged here.
+    # A `*U` of another U is a pointer as an integer: not judged here.
     "pointer_to_pointer_of_bytes": """\
 fn get(b: *u8) -> i64
     let p: **i64 = b
@@ -1447,8 +1447,8 @@ pub fn main() -> i32
 """,
 })
 
-# AGAST #2250: by-value fields fed from a float or a bool borrow, once gaps;
-# #1668 (float) and #2994 (bool) bind the borrow as a local of its type.
+# by-value fields fed from a float or a bool borrow, once gaps;
+# (float) and (bool) bind the borrow as a local of its type.
 CONTROLS.update({
     "by_value_float_field": """\
 struct F
@@ -1569,7 +1569,7 @@ pub fn main() -> i32
     var h: H = mk(@&a)
     return h.a[1]
 """,
-    # AGAST #2279: the reads that aren't stores.  Every one is a by-value slot.
+    # The reads that aren't stores.  Every one is a by-value slot.
     "by_value_var": BY_VALUE + """
 fn f(c:& C) -> i32
     var d: C = c
@@ -1588,8 +1588,8 @@ pub fn main() -> i32
     var c: C = C { x: 3, y: 0 }
     return f(@&c)
 """,
-    # An unannotated binding is a copy as well: it used to alias the referent,
-    # so the write below reached the caller.
+    # An unannotated binding is a copy as well: aliasing the referent
+    # would let the write below reach the caller.
     "by_value_untyped_var_copies": BY_VALUE + """
 fn f(c:& C) -> i32
     var d = c
@@ -2221,7 +2221,7 @@ pub fn main() -> i32
     var c: C = C { x: 3, y: 0 }
     return f(@&c)
 """,
-    # AGAST #2288: the payload's declared type decides, for each variant.
+    # The payload's declared type decides, for each variant.
     "by_value_ok_payload": "import ritzlib.result\n\n" + BY_VALUE + """
 fn f(c:& C) -> Result<C, i32>
     return Ok(c)
@@ -2320,7 +2320,7 @@ pub fn main() -> i32
     var e: E = E.Full(3)
     return f(@&e)
 """,
-    # AGAST #2289: a lent scrutinee is lent to the match, not copied into it,
+    # A lent scrutinee is lent to the match, not copied into it,
     # so only the caller drops it.
     "match_borrow_scrutinee_drops_once": DROP_COUNT + LENT_SLOT + """
 fn f(s:& Slot) -> i32
@@ -2525,7 +2525,7 @@ pub fn main() -> i32
 """,
 }
 CONTROLS.update(USED_TO_RETURN_GARBAGE)
-# A by-value `self` is a by-value param (#2393): it reads as `s: C` does.
+# A by-value `self` is a by-value param: it reads as `s: C` does.
 for _name in ("return_self_by_value", "return_bare_self"):
     USED_TO_RETURN_GARBAGE.pop(_name)
 
@@ -2571,8 +2571,8 @@ pub fn main() -> i32
 }
 
 DROP_STORES.update({
-    # AGAST #2279: only a by-value slot moves.
-    # AGAST #2949: a bare `t` mid-block is discarded, and so is a `defer`
+    # Only a by-value slot moves.
+    # A bare `t` mid-block is discarded, and so is a `defer`
     # body's last one; `t.h` reads a field.  None of them move `t`.
     "stmt_mid_block": RES + """
 fn f(t:& Res) -> i32
@@ -2651,7 +2651,7 @@ pub fn main() -> i32
     var r: Res = Res { h: 3 }
     return f(@&r)
 """,
-    # AGAST #3028: a match statement that isn't the block's last discards its
+    # A match statement that isn't the block's last discards its
     # value, so an expression arm's `t` reads nothing; nor does one in a match
     # that is such an arm.  ritz1 refused both.  A block arm's `t` is that
     # block's tail and is still read (MOVE_OUT `stmt_match_block_arm`).
@@ -2668,7 +2668,7 @@ pub fn main() -> i32
     return r.h
 """,
     # `_ => Res { h: 9 }` types the outer phi: with `pass` there it is an i64
-    # over the inner match's %Res, a nested-match bug of its own (AGAST #4168).
+    # over the inner match's %Res, a nested-match bug of its own.
     "stmt_match_nested_arm": RES + """
 fn f(t:& Res, k: i32)
     match k
@@ -2703,7 +2703,7 @@ fn mk(t:& Res) -> V
 pub fn main() -> i32
     return 0
 """,
-    # AGAST #2278: a `self:& T` / `self:&` receiver is a borrow too.
+    # A `self:& T` / `self:&` receiver is a borrow too.
     "self": RES + """
 impl Res
     fn mk(self:& Res) -> V
@@ -2720,7 +2720,7 @@ impl Res
 pub fn main() -> i32
     return 0
 """,
-    # AGAST #2250: every slot ritz1 now loads a referent for.
+    # Every slot ritz1 now loads a referent for.
     "nested": RES + """
 struct O
     v: V
@@ -2780,7 +2780,7 @@ fn fill(p: *Res, t:& Res)
 pub fn main() -> i32
     return 0
 """,
-    # AGAST #3122: `(*r)[i] = t` through a `**Res`.
+    # `(*r)[i] = t` through a `**Res`.
     "deref_pointer_element": RES + """
 fn fill(r: **Res, t:& Res)
     (*r)[1] = t
@@ -2811,7 +2811,7 @@ fn mk(w:& W) -> HW
 pub fn main() -> i32
     return 0
 """,
-    # AGAST #2279: the reads that aren't stores, as ritz0 rejects them.
+    # The reads that aren't stores, as ritz0 rejects them.
     "return": RES + """
 fn f(t:& Res) -> Res
     return t
@@ -2940,7 +2940,7 @@ fn f(t:& Res, k: i32) -> Res
 pub fn main() -> i32
     return 0
 """,
-    # AGAST #2288: the rest of the by-value reads #2279 left.
+    # The rest of the by-value reads.
     "if_tail": RES + """
 fn f(t:& Res, k: i32) -> Res
     if k == 0
@@ -3009,8 +3009,8 @@ fn f(a:& [2]Res) -> i32
 pub fn main() -> i32
     return 0
 """,
-    # AGAST #2949: a block's last statement is its value, so a bare `t` there
-    # reads the referent, in a void fn too.  #2288 had the `if` arm's alone.
+    # A block's last statement is its value, so a bare `t` there
+    # reads the referent, in a void fn too.  The `if` arm has it alone.
     "stmt_tail": RES + """
 fn f(t:& Res, k: i32)
     t
@@ -3059,7 +3059,7 @@ fn f(t:& Res, k: i32)
 pub fn main() -> i32
     return 0
 """,
-    # AGAST #3028: a one-statement block arm is a block, unlike `0 => t`.
+    # A one-statement block arm is a block, unlike `0 => t`.
     "stmt_match_block_arm": RES + """
 fn f(t:& Res, k: i32)
     match k
@@ -3096,7 +3096,7 @@ pub fn main() -> i32
 
 
 # A reference in a by-value slot: ritz0 read through it and ritz1 failed at clang
-# or returned garbage. There's no implicit deref (§13.2, AGAST #2336).
+# or returned garbage. There's no implicit deref (§13.2).
 NO_IMPLICIT_DEREF = {name: CONTROLS.pop(name) for name in (
     "by_value_from_at_amp_param", "by_value_from_pointer_param",
     "return_from_reference", "return_from_mut_reference", "return_from_pointer",
@@ -3187,7 +3187,7 @@ pub fn main() -> i32
     f(@&n)
     return n
 """,
-    # A `**T` field takes `@q` of a `*T` (AGAST #2528), written and stored.
+    # A `**T` field takes `@q` of a `*T`, written and stored.
     "pointer_to_pointer_field": """\
 struct PP
     p: **i32
@@ -3211,7 +3211,7 @@ pub fn main() -> i32
 
 
 def _compile(compiler, ritz1_bin, tmp_path: Path, name: str, program: str):
-    batching.per_row()  # AGAST #2806
+    batching.per_row()
     work = tmp_path / f"{name}_{compiler}"
     work.mkdir()
     src = work / "main.ritz"
@@ -3257,8 +3257,8 @@ def _batch_build(ritz1_bin):
 
 
 def _run(compiler, ritz1_bin, tmp_path: Path, name: str, program: str) -> int:
-    got = batching.run(compiler, program, _batch_build(ritz1_bin),  # AGAST #2806
-                       compile=_batch_compile(ritz1_bin))  # #2867
+    got = batching.run(compiler, program, _batch_build(ritz1_bin),
+                       compile=_batch_compile(ritz1_bin))
     if got is not None:
         return got
     comp, ll, work = _compile(compiler, ritz1_bin, tmp_path, name, program)
@@ -3285,9 +3285,9 @@ def test_tempest_document_compiles(tmp_path):
 
 # A by-value slot only copies a referent of its own type: reading one as
 # another would be a silent reinterpretation, so neither compiler may produce
-# a program.  A `C` into a `D` slot is located (ANOTHER_STRUCT_SLOT, #3294).
+# a program.  A `C` into a `D` slot is located (ANOTHER_STRUCT_SLOT).
 
-# AGAST #4935: nor does a `**C`, whether a `c:& **C` borrows it or `c: **C`
+# Nor does a `**C`, whether a `c:& **C` borrows it or `c: **C`
 # is one: refused at the slot on all three compilers, in ritz0's words
 # (REFUSAL_ROWS).  ritz1 bound the borrow untyped and named no `**C`, so it
 # compiled all three.  `^` marks where it's reported; ritz0 spells the store's
@@ -3350,8 +3350,8 @@ pub fn main() -> i32
     return v.c.x
 """
 
-# AGAST #2279: the same refusals where the read isn't a store.  `return` read the
-# local's slot as the struct, so these used to compile and return garbage.
+# The same refusals where the read isn't a store.  `return` must not read the
+# local's slot as the struct: these would compile and return garbage.
 ANOTHER_D = TYPES + """
 struct D
     a: i64
@@ -3441,7 +3441,7 @@ pub fn main() -> i32
     return f(@&c)
 """,
     # Nor a struct local: ritz1 passed its `%C` to the `ptr` and segfaulted
-    # (AGAST #2292). test_by_value_self.py holds the message and place.
+    # test_by_value_self.py holds the message and place.
     "static_call_of_self_method_local": TYPES + """
 impl C
     fn get(self: C) -> i32
@@ -3465,7 +3465,7 @@ pub fn main() -> i32
 }
 
 # An array copy has to match in length and element type.  ritz0 misses the
-# element type (#2090), so these are ritz1's alone, and ritz1 says why.
+# element type, so these are ritz1's alone, and ritz1 says why.
 ARRAY_MISMATCH = {
     "length_field": ("""\
 struct H
@@ -3532,10 +3532,10 @@ REFUSED = {
 }
 
 
-# AGAST #2293: a typed `let` or `var` of a struct of another type is refused at
-# the binding, on all three compilers.  ritz0 used to keep `d` a `C` (so only a
-# later `d.a` failed, as "Unknown field 'a' in struct 'C'", and a body that read
-# no `D` field ran), and ritz1 left it to clang.  None of these reads `d`, so
+# A typed `let` or `var` of a struct of another type is refused at
+# the binding, on all three compilers.  ritz0 must not keep `d` a `C` (so that only a
+# later `d.a` fails, as "Unknown field 'a' in struct 'C'", and a body that reads
+# no `D` field runs), and ritz1 must not leave it to clang.  None of these reads `d`, so
 # nothing later in the body can be the error.  `^` marks where it's reported.
 ANOTHER_STRUCT_BINDING = {
     # The alias of the caller's place: ritz0 loads it, ritz1 reads the pointer.
@@ -3572,8 +3572,8 @@ pub fn main() -> i32
 }
 
 
-# AGAST #3293: a struct of another type returned, by `return` or as the tail, is
-# refused there, on all three compilers, in #2293's words.  ritz1 loaded a `C`
+# A struct of another type returned, by `return` or as the tail, is
+# refused there, on all three compilers, in one set of words.  ritz1 loaded a `C`
 # local's slot as the `D` and ran (rc 3); ritz0 and a borrow left it to clang.
 # `^` marks where it's reported: the `return`, or the tail value.
 ANOTHER_STRUCT_RETURN = {
@@ -3619,7 +3619,7 @@ impl C
 }
 
 
-# AGAST #3294: the same rule at the other slots a value is copied into.  ritz0
+# The same rule at the other slots a value is copied into.  ritz0
 # refused `d = c` and `g(c)` naming LLVM types, and `v.d = c` and ritz1's
 # three were left to clang.  `^` marks where it's reported: the statement for a
 # store, the argument for a call.
@@ -3697,7 +3697,7 @@ pub fn main() -> i32
 }
 
 
-# AGAST #5481: an enum is a type of its own, as a struct is: an enum value is
+# An enum is a type of its own, as a struct is: an enum value is
 # never a struct of another type, nor the reverse, nor one enum another.  The
 # same rule and words as a struct's, at each slot, on all three compilers; a
 # generic instance is named as ritz1 spells it.  `^` marks where it's reported.
@@ -3791,7 +3791,7 @@ pub fn main() -> i32
 
 
 # A written reference returned is the caller's address.
-# test_borrow_param_ref_slot.py has the rest of #2249's slots.
+# test_borrow_param_ref_slot.py has the rest of the slots.
 RETURNS_THE_BORROW = {
     "pointer": TYPES + """
 fn f(c:& C) -> *C
@@ -3850,7 +3850,7 @@ def test_ritz1_refuses_what_it_used_to_miscompile(ritz1_bin, tmp_path, name):
     assert "defined with type" in link.stderr
 
 
-# AGAST #3132: `*r` through a `r:& *T` param is the T the borrowed pointer points
+# `*r` through a `r:& *T` param is the T the borrowed pointer points
 # at, a value, so `(*r)[i]` indexes a `C` or an `i32`: §7.8's refusal, at the `[`
 # (`^`).  ritz1 read the `C` as an address (invalid IR) and the `i32` as one (a
 # segfault); ritz0 refused the `C` and crashed on the `i32`.  A plain `*T` param
@@ -3917,7 +3917,7 @@ pub fn main() -> i32
 }
 
 
-# ---- the rows (AGAST #4141) ---------------------------------------------------
+# ---- the rows ---------------------------------------------------
 #
 # test_table_rows is imported in the tests, not up top: it imports
 # test_ritz1_for_header, which imports test_ritz1_for_iterable, which imports
@@ -3931,15 +3931,15 @@ CHUNK = 64  # table_rows.CHUNK; test_every_row checks they agree
 MOVE_OUT_OF_A_REFERENCE = "cannot move out of a reference"
 
 # ritz1 refuses `[t; 2]` first by `[v; n]`'s own rule, on Sema since AGAST
-# #4011, which stops the compile before the emitter's move check.
+# Which stops the compile before the emitter's move check.
 MOVE_OUT_SEMA_FIRST = {
     "array_fill": "`[v; n]` copies `v` into every element: a move-only value fills one, `[v; 1]`",
 }
 
 
 # A bare `t` or `t.h` whose value is discarded (LARB R69) has no effect, so
-# both compilers refuse it with R64's words before #2949's move question
-# arises (AGAST #3491 for ritz0, #3492 for ritz1).  The rows run on both and
+# both compilers refuse it with R64's words before the move question
+# arises.  The rows run on both and
 # say that, wherever their source lands; ritz0 also pins the exact wording in
 # test_ritz0_a_bare_reference_alone_has_no_effect.
 NO_EFFECT_ROWS = {
@@ -3972,7 +3972,7 @@ def _pair_rows():
         else:
             yield rid, PAIR, DROP_STORES[name], "run", 3
     # Loading the referent would hand one value to two owners, so ritz1 has to
-    # refuse here where it used to leave the rejection to clang. The error names a
+    # refuse here rather than leave the rejection to clang. The error names a
     # line in the source, which clang's never could.
     for name in sorted(MOVE_OUT):
         rid = f"by_value_field_is_still_a_move_out[{name}]"

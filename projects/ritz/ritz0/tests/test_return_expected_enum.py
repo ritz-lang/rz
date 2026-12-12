@@ -362,7 +362,7 @@ fn main() -> i32
 )
 
 # An early `return` from the arm of a `match` whose value feeds a call. The
-# match was the call's argument until LARB R46a (AGAST #3429) made a block
+# match was the call's argument until LARB R46a made a block
 # inside `(` an error; it is bound to a `let` first, then passed.
 CALL_ARG_ARM = (
     PRELUDE
@@ -383,7 +383,7 @@ fn both(n: i64) -> Result<Page, Er>
     + MAIN_PAGE % 5
 )
 
-# AGAST #5009: a `return` in a match assigned to a field.  The field's slot
+# A `return` in a match assigned to a field.  The field's slot
 # barred the fn's return type (ctx_enum_arg), so ritz1 refused `Err(e)`:
 # "variant constructor has no enum context" (rld's `l.script = match
 # read_file(p)` with an arm `Err(_) => return Err(..)`).
@@ -414,7 +414,7 @@ fn main() -> i32
     total as i32
 """
 
-# AGAST #5454: the slot bar of FIELD_SLOT_ARM, but over an Option scrutinee
+# The slot bar of FIELD_SLOT_ARM, but over an Option scrutinee
 # whose arms feed non-enum fields.  The `return Err(..)` leaves the field's
 # type and lands in the function's declared `Result<(), LoadError>`, as in the
 # HD Audio driver's bring-up.  ritz0 is the oracle; the file also runs under
@@ -485,14 +485,13 @@ WHOLE_PROGRAMS = {
     "sret_return": (SRET_RETURN, 11),
     "option_return": (OPTION_RETURN, 25),
     "method": (METHOD, 9),
-    "generic_fn": (GENERIC_FN, 8),  # ritz1 since AGAST #2418 (was #2275)
+    "generic_fn": (GENERIC_FN, 8),
     "field_slot_arm": (FIELD_SLOT_ARM, 17),
     "option_field_slot_arm": (OPTION_FIELD_SLOT_ARM, 42),
 }
 
 # The second symptom's shape, in both orders. `ritzlib.result` is what routes
-# `Result<(), E>` through `mangle_type_name`. Both compilers run it; ritz1
-# could not parse `()` as a type argument until AGAST #2272.
+# `Result<(), E>` through `mangle_type_name`. Both compilers run it.
 UNIT_RESULT_CHECK = """\
 fn check(n: i64) -> Result<(), Er>
     match load(n)
@@ -584,7 +583,7 @@ def test_ritz0_unit_result_return_in_arm(tmp_path, competitor_first, arg, want):
     assert _run("ritz0", tmp_path, "unit", source) == want
 
 
-# AGAST #2272: the same programs under ritz1, once `()` parsed as a type argument.
+# The same programs under ritz1, once `()` parsed as a type argument.
 @pytest.mark.parametrize("competitor_first", [False, True])
 @pytest.mark.parametrize("arg,want", [(5, 40), (200, 59)])
 def test_ritz1_unit_result_return_in_arm(
@@ -638,7 +637,7 @@ fn main() -> i32
     0
 """
 
-# AGAST #2272: `()` as an argument to Result, a generic fn and Option, `Ok(())`
+# `()` as an argument to Result, a generic fn and Option, `Ok(())`
 # built and matched (bound and wildcard).  Exercises the zero-byte payload
 # layout: `Result$unit_i32` is { i8, [3 x i8], [4 x i8] }, as in ritz0.
 UNIT_ARG_USES = """\
@@ -682,7 +681,7 @@ fn main() -> i32
     t
 """
 
-# AGAST #2941: the zero-byte payload of `Option<()>` / `Result<(), ()>` built
+# The zero-byte payload of `Option<()>` / `Result<(), ()>` built
 # outside a return (let, argument) and bound by name in a match arm, not only
 # matched with `_`.  Every variant payload is zero bytes here, unlike
 # `Result<(), i32>`, whose `Err` gives the enum a real data buffer.
@@ -763,12 +762,12 @@ fn main() -> i32
 """
 
 
-# AGAST #2270: every tuple mangled as `unknown`, so both `wrap`s collided.
+# Every tuple mangled as `unknown`, so both `wrap`s collided.
 def test_ritz0_tuple_args_do_not_collide(tmp_path):
     assert _run("ritz0", tmp_path, "tuple_args", TUPLE_ARGS) == 3
 
 
-# AGAST #2272: ritz1 refused the whole module, `()` was no type argument.
+# Ritz1 refused the whole module, `()` was no type argument.
 def test_ritz1_unit_type_argument(tmp_path, ritz1_bin, ritz_start):
     assert _run("ritz1_bootstrap", tmp_path, "unit_arg", UNIT_TYPE_ARG) == 0
 
@@ -807,7 +806,7 @@ def test_ritz1_option_unit(tmp_path, ritz1_bin, ritz_start):
     assert _run("ritz1_bootstrap", tmp_path, "option_unit", OPTION_UNIT) == 30
 
 
-# AGAST #2941: ritz0 gave `Option<()>` the tag-only body `{ i8 }`, then GEPed
+# Ritz0 gave `Option<()>` the tag-only body `{ i8 }`, then GEPed
 # its data field (IndexError).  A variant with a field keeps a data field even
 # when it is zero bytes: `{ i8, [0 x i8] }`, layout-equal to ritz1's
 # `{ i8, [0 x i8], [0 x i8] }` (size 1, payload at offset 1).
@@ -829,7 +828,7 @@ def test_ritz1_payload_member_from_call_scrutinee(tmp_path, ritz1_bin, ritz_star
     assert _run("ritz1_bootstrap", tmp_path, "payload_member", PAYLOAD_MEMBER) == 52
 
 
-# AGAST #2273 case 2: the scrutinee is a generic call, and the struct payload's
+# The scrutinee is a generic call, and the struct payload's
 # type exists only as the call's type argument. No `let` names `Result<Page, Er>`
 # (GENERIC_FN above binds one first, which always worked), so `p.id` resolves
 # only if the match takes the payload type from `first<Page>`'s return type.
@@ -868,18 +867,18 @@ def test_payload_member_from_generic_call_scrutinee(
     request, tmp_path, compiler, arg, want
 ):
     if compiler != "ritz0":
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         request.getfixturevalue("ritz1_bin")
         request.getfixturevalue("ritz_start")
     source = GENERIC_CALL_SCRUTINEE % arg
     assert _run(compiler, tmp_path, "generic_scrutinee", source) == want
 
 
-# AGAST #2274, fixed by #2432: `Option$A` is no template when `struct A` exists.
+# `Option$A` is no template when `struct A` exists.
 def test_ritz1_one_letter_struct_payload(tmp_path, ritz1_bin, ritz_start):
     assert _run("ritz1_bootstrap", tmp_path, "one_letter", ONE_LETTER_STRUCT) == 21
 
 
-# AGAST #2275, fixed by #2418: `o: Option<T>` was defined as `%Option$T`.
+# `o: Option<T>` is not defined as `%Option$T`.
 def test_ritz1_generic_enum_signature(tmp_path, ritz1_bin, ritz_start):
     assert _run("ritz1_bootstrap", tmp_path, "generic_sig", GENERIC_ENUM_SIGNATURE) == 7

@@ -251,7 +251,7 @@ CLAIMS = {1: "highest IVHD type, two units", 2: "IVinfo", 3: "unit bases/devids"
           45: "INVALIDATE_IOMMU_PAGES", 46: "event log reg / head", 47: "event code / device ID",
           48: "event RW flag"}
 
-# AGAST #4339: multi-segment EPYC. Three IOMMUs, two on segment 0 and one on
+# multi-segment EPYC. Three IOMMUs, two on segment 0 and one on
 # segment 1: a device table per segment, each as long as its own IOMMUs'
 # last device ID; alias and I/O APIC entries keep their IVHD's segment
 # (requester IDs are segment << 16 | bus:dev.fn).
@@ -427,7 +427,7 @@ def test_amdvi_blocks_unremapped_interrupts_and_passes_dma():
 
 @pytest.mark.unit
 def test_amdvi_builds_a_device_table_per_segment():
-    # AGAST #4339: an IVHD on segment 1+ gets its segment's table, not a refusal
+    # An IVHD on segment 1+ gets its segment's table, not a refusal
     code = _code(AMDVI)
     init = _body(code, "amdvi_ir_init")
     assert "PCI segment other than 0" not in AMDVI.read_text(), "amdvi_ir_init still refuses segments != 0"
@@ -445,7 +445,7 @@ def test_amdvi_builds_a_device_table_per_segment():
 
 @pytest.mark.unit
 def test_level_pins_get_a_directed_eoi_when_the_broadcast_cannot_match():
-    # AGAST #4339: under AMD-Vi a redirection entry's vector field is the IRTE
+    # Under AMD-Vi a redirection entry's vector field is the IRTE
     # handle, so the LAPIC's EOI broadcast (the IRTE's vector) never matches it
     code = _code(APIC)
     mode = _body(code, "ioapic_set_irq_mode")

@@ -87,7 +87,7 @@ MALFORMED = [
     ("7.toml", entry(gate="doc", compiler="ritz1_bootstrap", unit="LANGUAGE_SPEC.md 12"), "12-hex"),
     ("7.toml", entry(gate="matrix", compiler="ritz1_bootstrap", unit="a::b::c"), "a::b::c"),
     ("7.toml", entry() + entry(), "listed twice"),
-    # AGAST #4591: parity excuses a non-reference compiler only; ritz0's
+    # parity excuses a non-reference compiler only; ritz0's
     # test sweep is the reference and has no excuse at all.
     ("7.toml", entry(gate="parity", compiler="ritz0"), "ritz0"),
     ("7.toml", entry(gate="parity", compiler="any"), "any"),
@@ -154,7 +154,7 @@ def test_every_checked_in_entry_names_something_that_exists():
         elif e.gate == "doc":
             assert (ritz / "docs" / e.unit.split()[0]).is_file(), e
         elif e.gate == "refusal":
-            # AGAST #4669: the replay judges only tests that ran, so a
+            # the replay judges only tests that ran, so a
             # renamed or deleted test's entry would never xpass: catch it here.
             rel, _, name = e.unit.partition("::")
             src = ritz / "ritz0" / rel
@@ -414,7 +414,7 @@ def test_cli_refuses_an_unknown_gate_or_compiler(regression_dir):
 
 
 # ---------------------------------------------------------------------------
-# One file per ticket (AGAST #3963, carried over from doc_known_failures/).
+# One file per ticket (carried over from doc_known_failures/).
 # ---------------------------------------------------------------------------
 
 

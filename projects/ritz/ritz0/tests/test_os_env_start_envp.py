@@ -45,7 +45,7 @@ MARKER = "RZ3737=yes"
 # --- build.py packages: drop dumpable, then read the environment ------------
 
 # `()` is the C symbol `_start` calls; a Span main goes through the adapter
-# (main_abi.py). C's argc/argv shapes are refused since #204.
+# (main_abi.py). C's argc/argv shapes are refused.
 MAINS = {
     0: "pub fn main() -> i32",
     2: "pub fn main(args: Span<StrView>, env: Span<StrView>) -> i32",
@@ -85,7 +85,7 @@ def _build_pkg(compiler: str, tmp_path: Path, name: str, program: str) -> Path:
     (pkg / "ritz.toml").write_text(
         f'[package]\nname = "{name}"\nversion = "0.1.0"\n'
     )
-    # AGAST #2793: the session's content-addressed store supplies ritzlib's
+    # The session's content-addressed store supplies ritzlib's
     # objects; the per-project index stays in the package.
     env = dict(
         os.environ,

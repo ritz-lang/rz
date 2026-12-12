@@ -56,20 +56,20 @@ MSIX_SCRIPT = "projects/harland/tools/test_msix_boot.sh"
 TIER1_SCRIPT = "projects/harland/tools/test_tier1_boot.sh"
 SESSION_SCRIPT = "projects/harland/tools/shell_session.py"
 
-# The script's default BOOTS (AGAST #4893, #4895 grew it 3 -> 5 -> 7). A real
+# The script's default BOOTS (seven). A real
 # pass needs every boot, but a test that asserts one verdict must not pay for
 # all seven: each boot is a QEMU start, a 1 s poll and (the three shell boots)
-# a shell_session.py run. #5059: running them all in all 145 tests grew
-# tools-unit ~100 s in the four trains that added the e1000e/e1000e-msi
-# variants. `_run` therefore names the boots a test asserts.
+# a shell_session.py run. Running them all in all 145 tests would add
+# ~100 s to tools-unit.
+# `_run` therefore names the boots a test asserts.
 ALL_BOOTS = "pc vtd vtd-shell e1000e e1000e-shell e1000e-msi e1000e-msi-shell"
 
 # The same stubs as test_ci_harland_boot.py (kept local: tools/ test modules
 # don't import each other). The QEMU stub writes $FAKE_SERIAL to the
 # `-serial file:PATH` it was given and idles until killed; every argv goes
 # to $STUB_LOG. The translating boot (an intel-iommu on the command line,
-# AGAST #4723) gets $FAKE_SERIAL_VTD instead: since the cutover (AGAST
-# #4735) its NIC has another owner, so its log is its own.
+# gets $FAKE_SERIAL_VTD instead: since the cutover
+# its NIC has another owner, so its log is its own.
 QEMU_STUB = r"""#!/usr/bin/env bash
 echo "$@" >> "$STUB_LOG"
 # The vtd-shell boot (AGAST #4752): shell_session.py puts the serial port
@@ -90,7 +90,7 @@ for a in "$@"; do
 done
 sleep 30
 """
-# The vtd-shell boot's guest (AGAST #4752), for the real shell_session.py
+# The vtd-shell boot's guest, for the real shell_session.py
 # --net: connects to the -chardev socket, sends $FAKE_SHELL_BANNER (the seat
 # handoff and netd's lease), then answers rzsh's net session with real UDP
 # on the hostfwd's host port, as QEMU's slirp would. Each typed line is
@@ -247,7 +247,7 @@ open(out, "wb").close()
 """
 SUITE_PASSED = r"[test] hello ... PASS (exit=0)\n  Results: 10 passed, 0 failed\n  ALL TESTS PASSED\n"
 
-# #4582: the pc machine has no MCFG, so PCI stays on port I/O. Logged before
+# the pc machine has no MCFG, so PCI stays on port I/O. Logged before
 # any driver's MSI-X set-up, so every fixture that reaches NVMe carries it.
 PCI_PORT_IO = r"[pci] no MCFG: segment 0 only, port I/O\n"
 NVME_TABLE = PCI_PORT_IO + r"[msix] 00:05.00 1B36:0010: 65 vectors, table BAR0+0x2000\n"
@@ -289,7 +289,7 @@ def nvme_interrupts(n: int, missed: int = 0, waited: int = 3) -> str:
 
 
 # hlts the commands' interrupt waits slept in: only logged, 0 is legal when
-# QEMU raises the interrupt before the wait checks (AGAST #4246)
+# QEMU raises the interrupt before the wait checks
 NVME_HALTED = r"[msix] nvme waits halted: 3\n"
 
 
@@ -302,14 +302,14 @@ def nvme_idle(p: int) -> str:
 NVME_OK = NVME_ON + NVME_READ + nvme_interrupts(5) + NVME_HALTED + nvme_idle(1)
 
 # virtio-blk and virtio-input on MSI-X over the modern transport; blk reads
-# and the DHCP window sleep on their vectors (AGAST #3631)
+# and the DHCP window sleep on their vectors
 BLK_MODERN = r"[virtio-blk] Device 0 initialized (16 MB, modern, queue 256)\n"
 BLK_ON = r"[msix] virtio-blk: MSI-X on, vector 65\n"
 INPUT_ON = r"[msix] virtio-input: MSI-X on, vector 64\n"
 
 
 # The disk's write-back cache negotiated, and the boot's flush request's
-# verdict (AGAST #6089); "" for a disk that did not negotiate it.
+# verdict; "" for a disk that did not negotiate it.
 BLK_CACHES = r"[virtio-blk] Device 0 caches writes; flushes them on request\n"
 
 
@@ -329,7 +329,7 @@ def net_rx_waits(waits: int = 880, halts: int = 880) -> str:
 
 WAITS_OK = BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + net_rx_waits()
 
-# AGAST #4724: without an IOMMU the NIC stays on physical addresses and a
+# without an IOMMU the NIC stays on physical addresses and a
 # ring-1 owner is refused (both boots log a verdict; the vtd fixture adds
 # the allowed one).
 NIC_REFUSED = r"[nic-dma] ring-1 owner refused: the NIC is not isolated on this boot; the owner stays in the kernel\n"
@@ -345,10 +345,10 @@ PASSED = (
     + SUITE_PASSED
 )
 
-# The translating boot's own lines (AGAST #4723): interrupt remapping, TE
+# The translating boot's own lines: interrupt remapping, TE
 # with identity contexts, and the NIC's bit 33.
 IR_ON = r"      Interrupt remapping: VT-d on, 1 unit(s), table at 0x7E000, 8-bit xAPIC destinations\n"
-# AGAST #4724: the line also counts the requesters held for a private domain.
+# the line also counts the requesters held for a private domain.
 TE_ON = (
     r"      [vtd] translation on: identity domain for every requester on 1 PCI segment(s), RAM below 0x80000000, "
     r"0 RMRR(s), 1 requester(s) held for a private domain\n"
@@ -356,7 +356,7 @@ TE_ON = (
 NET_PLATFORM = (
     r"[virtio-net] VIRTIO_F_ACCESS_PLATFORM negotiated: DMA through the IOMMU\n"
 )
-# The NIC's private domain (AGAST #4724): held out of identity at TE, its
+# The NIC's private domain: held out of identity at TE, its
 # own domain before bus master, the fault probe, a frame DMA'd into a
 # granted IOVA, and net_ring1_allowed.
 NIC_DOMAIN = r"[nic-dma] private domain 2 for 0000:00:04.0 and 0 alias(es), never in the identity map; bus master on\n"
@@ -368,7 +368,7 @@ NIC_ALLOWED = (
     r"[nic-dma] ring-1 owner allowed: translation on, remapping on, compatibility format blocked (read from the unit), "
     r"NIC isolated; the owner is /bin/netd\n"
 )
-# The cutover (AGAST #4735, #4875): on the translating boot /bin/netd owns
+# The cutover: on the translating boot /bin/netd owns
 # the NIC, its driver a library inside it (D9). Its rings and pools are
 # DrvDmaAlloc runs in the NIC's domain (the kernel logs each), and the frame
 # it received lands in one of them (netd's NIC library logs the IOVA in
@@ -390,7 +390,7 @@ NIC_DMA_OK = (
     + NIC_DMA
 )
 RING1_PARKED = r"[net-ring1] /bin/netd pid 2 parked: generation 2 published\n"
-# netd on a dedicated AP (AGAST #4877): the kernel pins it to the last AP
+# netd on a dedicated AP: the kernel pins it to the last AP
 # (cpu 3 at -smp 4), aims the NIC's MSI-X there, and netd polls there; in
 # the busy-BSP window (\\harland\\netd-busy) the wire's echoes are all
 # answered while the BSP spins with interrupts off.
@@ -413,7 +413,7 @@ print(os.environ.get("FAKE_BUSY_JSON", %r))
     % BUSY_ANSWERED
 )
 DRIVER_UP = r"[virtio-net] up: MAC published, 32 RX buffers posted\n"
-# The frame-seat handoff (AGAST #4744, #4875): after the self-test window
+# The frame-seat handoff: after the self-test window
 # the kernel spawns nothing, tries one DHCPRELEASE, and hands the seat to
 # the netd of the "[net-ring1]" line; netd then runs DHCP itself and logs
 # its own lease.
@@ -421,7 +421,7 @@ SEAT_RELEASE = r"[net] DHCPRELEASE sent for 10.0.2.15\n"
 SEAT_NETD = r"[net] seat -> netd pid 2\n"
 NETD_CONFIGURED = r"[netd] configured 10.0.2.15\n"
 SEAT_OK = SEAT_RELEASE + SEAT_NETD + NETD_CONFIGURED
-# netd's death and restart (AGAST #4745, #4875, the \\harland\\netd-restart
+# netd's death and restart (the \\harland\\netd-restart
 # run): pid 1 kills each netd after its lease; its exit resets the NIC
 # (driver_quiesce, status read back 0) and the kernel invalidates NetAddr;
 # each replacement brings the NIC back to a lease; the fourth death spends
@@ -478,18 +478,18 @@ KERNEL_NIC_UP = r"[virtio-net] Initialization complete!\n"
 # NIC brought up by the ring-1 driver (modern transport from the kernel
 # probe, bit 33 and the capped RX queue from the driver), and its parks in
 # place of the in-kernel RX waits.
-# The vtd-shell boot's console before rzsh's prompt (AGAST #4752): the seat
+# The vtd-shell boot's console before rzsh's prompt: the seat
 # handoff and netd's lease, which seat_checks and the net session wait for.
 # (The fixtures' r"\n" is for the serial stub's printf %b; this one is sent
 # as is.)
 SHELL_OK = (RING1_PARKED + SEAT_OK).replace(r"\n", "\r\n")
-# /sys/pci reports the ring NIC's bound driver as netd (AGAST #5096); indium's
+# /sys/pci reports the ring NIC's bound driver as netd; indium's
 # sys_test prints the device with its vendor ID, which separates the two NIC
 # kinds.
 SYS_NETD_VIRTIO = r"[sys_test] pci 0000:00:04.0 driver netd vendor 0x1af4\n"
 SYS_NETD_E1000E = r"[sys_test] pci 0000:00:04.0 driver netd vendor 0x8086\n"
-# /sys/net is served by netd through the kernel's service mount (AGAST
-# #5097): sys_net_test read its counters, pinged the gateway and saw
+# /sys/net is served by netd through the kernel's service mount:
+# sys_net_test read its counters, pinged the gateway and saw
 # rx_packets grow.
 SYS_NET_TEST = r"[sys_net_test] PASS: /sys/net rx_packets 3 -> 4\n"
 VTD_OK = (
@@ -521,7 +521,7 @@ VTD_OK = (
 )
 
 
-# The e1000e boot (AGAST #4893): the same machine as vtd with QEMU's 82574L
+# The e1000e boot: the same machine as vtd with QEMU's 82574L
 # in the virtio-net's place. The kernel probes it (no virtio-net probe: one
 # NIC a boot), grants BAR0 as one window, and netd's e1000e library brings
 # it up; MSI-X, the domain, the fault probe, DHCP, the TX burst, the seat
@@ -531,7 +531,7 @@ E1000E_PROBE = r"[e1000e] Probing 8086:10D3 at 0:4.0 for the ring-1 driver\n"
 E1000E_BAR0 = r"[e1000e] BAR0 0x81020000 granted as one window of 128 KiB; the MSI-X table stays the kernel's\n"
 E1000E_ON = r"[msix] e1000e: MSI-X on, vector 66 for rx, tx and other (entries 0-2), routed to the BSP\n"
 E1000E_UP = r"[e1000e] up: MAC published, 31 RX buffers posted\n"
-# The lines an X99 boot log is read by (#4896): the DMAR unit the NIC is
+# The lines an X99 boot log is read by: the DMAR unit the NIC is
 # behind, and the link's speed and duplex.
 # QEMU's DRHD lists its devices; the X99's adds " (INCLUDE_PCI_ALL)".
 E1000E_DMAR = r"[nic-dma] e1000e is behind the DMAR unit at 0xFED90000\n"
@@ -584,7 +584,7 @@ E1000E_OK = (
 )
 SHELL_E1000E_OK = (RING1_PARKED + E1000E_UP + SEAT_OK).replace(r"\n", "\r\n")
 
-# The e1000e-msi boots (AGAST #4895): the e1000e boots with nic-msi, on the
+# The e1000e-msi boots: the e1000e boots with nic-msi, on the
 # X99's APIC mode. The 82574L's one MSI message in place of its MSI-X
 # entries, the LAPIC in xAPIC mode (IR_ON is already 8-bit destinations).
 E1000E_MSI_ON = (
@@ -592,7 +592,7 @@ E1000E_MSI_ON = (
     r"no per-vector masking), routed to the BSP through IRTE 194\n"
 )
 LAPIC_XAPIC = r"      LAPIC mode: xAPIC\n"
-# On MSI (#4895) the one message follows netd to its AP, through its IRTE.
+# On MSI the one message follows netd to its AP, through its IRTE.
 NETD_MSI_AIMED = r"[msix] NIC MSI aimed at cpu 3 (APIC ID 3) for netd\n"
 E1000E_MSI_OK = LAPIC_XAPIC + E1000E_OK.replace(E1000E_ON, E1000E_MSI_ON).replace(
     NETD_AIMED, NETD_MSI_AIMED
@@ -880,7 +880,7 @@ def test_tx_burst_check_fails(tree, burst, want):
 
 @pytest.mark.integration
 def test_a_boot_that_times_out_says_so(tree):
-    # #4876: QEMU runs under `timeout BOOT_TIMEOUT`, which can kill it before
+    # QEMU runs under `timeout BOOT_TIMEOUT`, which can kill it before
     # the poll loop has counted that many seconds (each pass sleeps 1 s and
     # greps). The kill is still a timeout, not a boot that stopped: the
     # verdict says so instead of only "did not report".
@@ -1134,7 +1134,7 @@ def test_no_verdict_before_the_timeout_fails(tree):
 
 
 # --------------------------------------------------------------------------
-# NVMe in MSI-X mode (AGAST #3630)
+# NVMe in MSI-X mode
 # --------------------------------------------------------------------------
 
 
@@ -1254,7 +1254,7 @@ def test_nvme_msix_check_fails(tree, nvme, want):
 
 
 # --------------------------------------------------------------------------
-# virtio-blk / virtio-input on MSI-X, waits that sleep (AGAST #3631)
+# virtio-blk / virtio-input on MSI-X, waits that sleep
 # --------------------------------------------------------------------------
 
 
@@ -1469,7 +1469,7 @@ def test_nic_private_domain_on_pc_fails(tree, pc, want):
 
 # --------------------------------------------------------------------------
 # The cutover: netd owns the NIC on the translating boot, its driver a
-# library inside it (AGAST #4735, #4875, RING1_DRIVER.md sections 8-9, D9)
+# library inside it (RING1_DRIVER.md sections 8-9, D9)
 # --------------------------------------------------------------------------
 
 
@@ -1674,7 +1674,7 @@ def test_netd_restart_passes_on_the_translating_boot(tree):
             ),
             "netd restart 2 did not reach configured",
         ),
-        # Restart 1 killed between its publish and its lease line (#4855)
+        # Restart 1 killed between its publish and its lease line
         (
             VTD_OK.replace(
                 netd_restarted(1, 3) + netd_killed(3),
@@ -1749,7 +1749,7 @@ def test_the_boot_images_carry_the_driver():
 
 
 # --------------------------------------------------------------------------
-# The vtd-shell boot: ring-3 networking from rzsh (AGAST #4752). The stub's
+# The vtd-shell boot: ring-3 networking from rzsh. The stub's
 # NET_GUEST plays rzsh for the real shell_session.py --net.
 # --------------------------------------------------------------------------
 
@@ -1771,7 +1771,7 @@ def test_vtd_shell_boots_init_interactive_with_a_udp_hostfwd(tree):
         and "baudbase=921600" in shell
         and "isa-serial" in shell
     )
-    # AGAST #5013: below the ephemeral range, so no bind(0), this session's
+    # below the ephemeral range, so no bind(0), this session's
     # HostUdp or another's, can be handed the hostfwd's port.
     assert int(port) < _ephemeral_low(), port
 
@@ -1836,7 +1836,7 @@ def test_vtd_shell_net_session_passes(tree):
     assert "PASS: `cat /sys/net/eth0/addr6`" in shell
     assert "PASS: `ping -6 -c 3 fec0::2`" in shell
     assert "PASS: the host listener on" in shell and "got one datagram `hello`" in shell
-    # The supported inbound path (AGAST #5447): the host's datagram crosses
+    # The supported inbound path: the host's datagram crosses
     # the hostfwd into the guest. Slirp has no ICMP forward, so this UDP
     # delivery is the inbound reachability check.
     assert "prints the host's datagram through hostfwd=udp" in shell
@@ -1882,7 +1882,7 @@ def test_vtd_shell_check_fails(tree, env, want):
 
 
 # --------------------------------------------------------------------------
-# The e1000e boots (AGAST #4893, docs/E1000E.md "Tests")
+# The e1000e boots (docs/E1000E.md "Tests")
 # --------------------------------------------------------------------------
 
 
@@ -2041,7 +2041,7 @@ def test_boots_runs_only_the_boots_it_names(tree):
 
 
 # --------------------------------------------------------------------------
-# The e1000e on MSI (AGAST #4895, docs/E1000E.md section 1)
+# The e1000e on MSI (docs/E1000E.md section 1)
 # --------------------------------------------------------------------------
 
 
@@ -2098,7 +2098,7 @@ def test_e1000e_msi_boot_passes(tree):
         "PASS: e1000e delivered 9 interrupts on its vector",
         "PASS: DHCP got a lease over the e1000e NIC",
         "PASS: netd parked 24 times in DrvIrqWait",
-        # #4877 with #4895: the one MSI message follows netd to its AP.
+        # The one MSI message follows netd to its AP.
         "PASS: the NIC's MSI is aimed at netd's cpu 3",
         "PASS: netd on cpu 3 answered 10/10 echoes while the BSP spun with interrupts off",
         "PASS: the restart budget was spent and NetAddr stayed NoDev",
@@ -2142,7 +2142,7 @@ def test_e1000e_msi_boot_passes(tree):
             "FAIL: remapping is not on in the xAPIC destination format",
         ),
         (e1000e_interrupts(9), "", "FAIL: e1000e MSI-X interrupt counter is missing"),
-        # #4877 with #4895: the MSI-X entries' line is no proof on MSI.
+        # The MSI-X entries' line is no proof on MSI.
         (
             NETD_MSI_AIMED,
             NETD_AIMED,

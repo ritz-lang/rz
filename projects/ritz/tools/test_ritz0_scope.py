@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ritz0_scope
 from case_table import assert_rows
 
-pytestmark = pytest.mark.integration  # every test starts a process (AGAST #4092)
+pytestmark = pytest.mark.integration  # every test starts a process
 
 # The tree at the base: a ritz project whose sources name some packages by
 # path (as ritz0's tests name harland, indium, cryptosec, ...) and one
@@ -172,7 +172,7 @@ def test_a_change_to_an_input_runs(repo, path):
 
 @pytest.mark.parametrize("path, why", [
     ("docs/KERNEL_CONTRACT.md", "a .md a ritz source names by basename"),
-    # AGAST #4206: test_ritz1_bin_staleness copies projects/ritz whole, and
+    # test_ritz1_bin_staleness copies projects/ritz whole, and
     # test_fn_cache_ritz0_identity copies ritz0/: read_guard saw them open
     # every .md there.
     ("projects/ritz/docs/ROADMAP.md", "ritz0 tests copy the projects/ritz tree"),
@@ -313,7 +313,7 @@ def test_a_git_failure_runs(tmp_path):
 
 
 # --------------------------------------------------------------------------
-# What names a package (AGAST #4032).  Measured 2026-11-18, the text scan
+# What names a package.  Measured 2026-11-18, the text scan
 # named all 24 packages, many only from comments, docstrings and
 # tools/smoke_stack (which the step never runs), so a package-only change
 # never skipped.  A mention that can't make the step read a package must
@@ -393,26 +393,26 @@ def test_the_real_tree_skips_a_package_the_step_never_reads():
 
 
 # The packages the full ritz0 step opened a non-manifest file of, measured
-# 2026-11-18 (AGAST #4032): strace -f over the whole step, attributed per test
+# 2026-11-18: strace -f over the whole step, attributed per test
 # with an audit hook.  Others reach it only through these packages' manifests.
 MEASURED_READ = ("cryptosec", "harland", "indium", "iris", "larb", "prism",
                  "ritzunit", "spire", "zeus")
 # Packages it reads only the manifests of (and lists), and that nothing in its
-# sources names: before #4032 each was named by a comment, a docstring, a
-# command string or tools/smoke_stack, and the one lint that read every
-# package's *.ritz now runs in tools/ (test_package_syscall_numbers.py).
+# sources names: none is named by a comment, a docstring, a
+# command string or tools/smoke_stack, and the one lint that reads every
+# package's *.ritz runs in tools/ (test_package_syscall_numbers.py).
 # Others the step never opens stay inputs on purpose: goliath (test_build_lib
 # plans it by path), angelo/mausoleum/lexis/sage (dependencies of named
 # packages), tempest/tome/http/squeeze (a whole string literal "tempest" may
 # be a path, as ("spire", ...) is in test_corpus_import_modules_resolve).
-# `rz` (the Ritz package, `projects/rz`) is not listed: since AGAST #5101 the
+# `rz` (the Ritz package, `projects/rz`) is not listed: the
 # workspace CLI is `./rz`, and the bare word appears in ritz0's sources as
-# that command, so the scan names it. It was `rzrz` before the rename.
+# that command, so the scan names it.
 NEVER_READ = frozenset({"nexus", "ritz-lsp", "rzsh", "valet"})
 
 
 # ==========================================================================
-# Per-step read sets (AGAST #4206).  "Differential corpus regression" and
+# Per-step read sets.  "Differential corpus regression" and
 # "Regression harness self-tests" read a narrow, measured part of
 # projects/ritz (strace -f over a full run).  A change under projects/ritz
 # outside a step's read set skips that step; everything outside projects/ritz
@@ -541,7 +541,7 @@ def test_a_narrow_step_on_an_empty_diff_runs(narrow):
 
 
 # --------------------------------------------------------------------------
-# The real steps on the real tree: the measured read sets (AGAST #4206).
+# The real steps on the real tree: the measured read sets.
 # --------------------------------------------------------------------------
 
 REAL = Path(__file__).resolve().parents[3]
@@ -598,12 +598,12 @@ INPUT_STEP_ROWS = [
     ("projects/ritz/tools/known_failures.py", True, True),
     ("projects/ritz/tools/ritz0_scope.py", True, False),
     ("projects/ritz/cache.py", True, True),
-    # AGAST #5088: #5076 made the Makefile evaluate
+    # The Makefile evaluates
     # `$(shell $(PYTHON) tools/job_sizing.py ...)`, so `make harness-selftest`
     # execs it; regression.sh calls it too.
     ("projects/ritz/tools/job_sizing.py", True, True),
     ("projects/ritz/Makefile", True, True),
-    # AGAST #5635: Stage 2's `make -C ritz1 ritz1_bootstrap` resolves the
+    # Stage 2's `make -C ritz1 ritz1_bootstrap` resolves the
     # tree's default seed through ../scripts/release-seed.sh, which reads the
     # registry.  The harness self-tests never touch ritz1's Makefile.
     ("projects/ritz/release/seeds", False, True),
@@ -614,7 +614,7 @@ INPUT_STEP_ROWS = [
     ("projects/ritz/ritz0/conftest.py", True, True),
     ("projects/ritz/ritz0/read_guard.py", True, True),
     ("projects/ritz/ritz0/harness/spawn_guard.py", True, True),
-    # AGAST #5025: conftest.py's pytest_plugins names it (#5011); main went
+    # conftest.py's pytest_plugins names it; main went
     # red on read-set-audit when only REGRESSION's ritz0/ prefix covered it.
     ("projects/ritz/ritz0/harness/warnings_gate.py", True, True),
     ("projects/ritz/ritz0/tests/test_reject_parity.py", True, False),
@@ -641,7 +641,7 @@ def test_a_change_to_each_input_runs_its_step(real_scopes):
 
 
 # --------------------------------------------------------------------------
-# The harland boots (AGAST #5060): every "Boot ..." step in main.yml's
+# The harland boots: every "Boot ..." step in main.yml's
 # build-all and bootstrap jobs is judged as one step.  Its read set is the OS
 # packages and their library dependencies (a manifest fixpoint from
 # BOOT_SEED), plus ritzlib, the compilers (with their grammar and runtime)
@@ -763,7 +763,7 @@ def test_the_real_tree_closes_the_boot_seed_over_its_libraries():
 
 
 # --------------------------------------------------------------------------
-# The read set's own guard (AGAST #4206).  Both steps run binaries (ritz1,
+# The read set's own guard.  Both steps run binaries (ritz1,
 # clang, make), so an audit hook like ritz0/read_guard.py sees only what they
 # are handed.  `ritz0_scope.py --audit STEP TRACE` reads an
 # `strace -f -y -e trace=%file,execve` log of the step and names every path
@@ -1165,7 +1165,7 @@ def test_every_python_input_imports_only_inputs(real_scopes, step):
 
 
 # --------------------------------------------------------------------------
-# The read set's audit, run by CI (AGAST #4315).  `--trace STEP -- CMD`
+# The read set's audit, run by CI.  `--trace STEP -- CMD`
 # runs CMD under strace and streams the trace through a pipe into the
 # audit: a full regression run's trace is ~1 GB, never stored.  main.yml's
 # read-set-audit job runs it on both scoped steps on every push to main.

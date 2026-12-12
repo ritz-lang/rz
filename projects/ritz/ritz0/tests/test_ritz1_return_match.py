@@ -40,7 +40,7 @@ RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
 # --- programs -----------------------------------------------------------------
 
-# #1618's repro: integer literal patterns with a wildcard.
+# The repro: integer literal patterns with a wildcard.
 INT_LITERAL = """\
 fn f(v: i64) -> i64
     return match v
@@ -51,7 +51,7 @@ fn main() -> i32
     (f(0) + f(7)) as i32
 """
 
-# #1579's repro: an Option<i32> scrutinee with a binding arm.
+# The repro: an Option<i32> scrutinee with a binding arm.
 OPTION_I32 = """\
 import ritzlib.option
 
@@ -64,7 +64,7 @@ fn main() -> i32
     pick(Some(41)) + pick(None)
 """
 
-# #1665's repro: an Option<StrView> scrutinee, returning a StrView.
+# The repro: an Option<StrView> scrutinee, returning a StrView.
 OPTION_STRVIEW = """\
 import ritzlib.option
 import ritzlib.strview
@@ -103,7 +103,7 @@ fn main() -> i32
     1
 """
 
-# An arm of the returned match is itself a nested match (#1479's form).
+# An arm of the returned match is itself a nested match (the form).
 NESTED = """\
 fn f(a: i64, b: i64) -> i64
     return match a

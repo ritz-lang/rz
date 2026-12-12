@@ -119,7 +119,7 @@ class TestResolverCorpusBugs:
         src = f"fn f(w: i32)\n    {call}\n"
         assert any("Unknown function" in e for e in names(src)), names(src)
 
-    # AGAST #4594: an interpolated literal's placeholders are expressions,
+    # An interpolated literal's placeholders are expressions,
     # and their names are checked, located, as any other expression's.
     @pytest.mark.parametrize("call,col", [
         ('print("a {nope}\\n")', 15), ('println("{nope}")', 15),
@@ -201,7 +201,7 @@ def test_unknown_name_refused_by_every_compiler(request, tmp_path, compiler, nam
     assert expected in out.splitlines(), f"{compiler}: want {expected!r}:\n{out[-2000:]}"
 
 
-# Every kind of bare name ritz1's Sema must still know (AGAST #4595): a
+# Every kind of bare name ritz1's Sema must still know: a
 # const, a global, a fn as a value, a local, a bare unit variant, and the
 # `E` of `E.V` / `T` of `T.m(..)`, which name no value.
 KNOWN_NAMES = """\

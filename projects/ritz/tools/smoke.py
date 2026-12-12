@@ -60,7 +60,7 @@ RITZ1_BIN = Path(matrix.RITZ1)
 # Lines of a failing step's captured output to show.
 FAIL_TAIL = 60
 # "This machine lacks a working tool", not "this commit is broken" -- the same
-# code as ci_local.EXIT_SETUP and build.py's (AGAST #2141).
+# code as ci_local.EXIT_SETUP and build.py's.
 EXIT_SETUP = 3
 
 
@@ -234,7 +234,7 @@ def timeout_kill_probe(limit: float = 1.0, sleep: float = 3.0,
                f"was not enforced")
     elif why is None and rc not in (124, 137, -signal.SIGKILL):
         # GNU exits 137, or (without --foreground) KILLs its own process group
-        # and so dies by SIGKILL itself, which Python reports as -9 (#2775);
+        # and so dies by SIGKILL itself, which Python reports as -9;
         # uutils >= 0.8 exits 124. The overrun check above is the real test.
         why = (f"`{' '.join(cmd)}` exited {rc} after {dt:.1f} s, "
                f"not 124/137/-{int(signal.SIGKILL)}")
@@ -252,8 +252,8 @@ def pytest_smoke(out: TextIO = sys.stdout) -> int:
     # Serial on purpose: under xdist the controller builds ritz1 before any
     # worker starts (ritz0/conftest.py item 4) — step 3's job, not this one's.
     # -p no:cacheprovider: smoke must not leave .pytest_cache state behind.
-    # --disable-plugin-autoload: none of a venv's other plugins (AGAST #2793).
-    # Only failed tests' tmp_path dirs are kept (AGAST #4674).
+    # --disable-plugin-autoload: none of a venv's other plugins.
+    # Only failed tests' tmp_path dirs are kept.
     return _run([sys.executable, "-m", "pytest", "-q", "-m", "smoke",
                  "--disable-plugin-autoload",
                  "-p", "no:cacheprovider", "-o", "addopts=",
@@ -262,7 +262,7 @@ def pytest_smoke(out: TextIO = sys.stdout) -> int:
 
 
 def build_ritz1(out: TextIO = sys.stdout) -> int:
-    # The Makefile's `ritz1` target carries the repo's -j rule (AGAST #1802).
+    # The Makefile's `ritz1` target carries the repo's -j rule.
     rc = _run(_make("ritz1_bootstrap"), out=out, timeout=900)
     if rc != 0:
         return rc
@@ -297,7 +297,7 @@ def self_compile(ritz1: Path = RITZ1_BIN, src: Path = SELF_COMPILE_SRC,
         if not ll.is_file() or not re.search(r"^define ", ll.read_text(), re.M):
             print(f"  {ritz1.name} exited 0 but {ll.name} defines no function", file=out)
             return 1
-        # The module's triple (build_pipeline.HOSTED_TRIPLE, AGAST #4978).
+        # The module's triple (build_pipeline.HOSTED_TRIPLE).
         return _run(["clang", "-c", "--target=x86_64-unknown-linux-gnu", str(ll),
                      "-o", str(ll.with_suffix(".o"))],
                     out=out, timeout=120)
@@ -305,7 +305,7 @@ def self_compile(ritz1: Path = RITZ1_BIN, src: Path = SELF_COMPILE_SRC,
 
 def build_steps(out: TextIO = sys.stdout) -> list[Step]:
     return [
-        # First: every later step runs binaries from the temp dir (#3704).
+        # First: every later step runs binaries from the temp dir.
         Step("exec-able TMPDIR", 1, lambda: exec_tmpdir_step(out=out)),
         # A broken timeout makes every later run budget meaningless.
         Step("timeout --signal=KILL", 2, lambda: timeout_kill_probe(out=out)),

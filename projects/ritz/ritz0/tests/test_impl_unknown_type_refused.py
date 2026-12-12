@@ -110,7 +110,7 @@ def test_impl_on_unknown_type_refused(request, tmp_path, compiler, row):
 # Known targets: the impl compiles and its method runs.
 KNOWN = {
     # Declared after its impl: the check sees the whole module.  `Drop` is
-    # a compiler trait: known with no declaration (#4211).
+    # a compiler trait: known with no declaration.
     "struct_after_impl": """\
 impl Foo
     fn zz(self: @Foo) -> i32
@@ -151,9 +151,9 @@ def test_impl_on_known_type_accepted(request, tmp_path, compiler, row):
     assert _run(compiler, tmp_path, row, PRELUDE + KNOWN[row]) == 7
 
 
-# An impl on a type alias (LARB R35, #3368), inherent or trait: located at
+# An impl on a type alias (LARB R35), inherent or trait: located at
 # the alias name, both spelled "write `impl Foo`", on every compiler: ritz1
-# refuses it before lowering the impl body (#3369), which failed later with
+# refuses it before lowering the impl body, which failed later with
 # an unlocated "cannot emit: unhandled EXPR_MEMBER".
 ALIAS_ROWS = {
     "inherent": """\
@@ -195,7 +195,7 @@ def test_impl_on_alias_refused(request, tmp_path, compiler, row):
 
 
 # A target that is no plain name is spelled as written, as ritz0's
-# type_to_string prints it (#3625): ritz1's alias table keeps a pointer,
+# type_to_string prints it: ritz1's alias table keeps a pointer,
 # array or generic instance only in replay form (pointee kind, mangled
 # `Box$u8`), and said "`Id` is a type alias: write `impl` on the type it
 # names".  name -> (target, alias line).
@@ -267,11 +267,11 @@ def test_impl_on_known_type_compiles(request, tmp_path, compiler, row):
 
 
 # An inherent impl on a primitive is a built-in type, closed to `impl` (LARB
-# R36, #3288), located at the type, on every compiler.  ritz1 failed with an
+# R36), located at the type, on every compiler.  ritz1 failed with an
 # unlocated "Parse error at pos 64": its grammar took only an IDENT as the
-# target, and `i32` is a keyword (#3371).
+# target, and `i32` is a keyword.
 #
-# A *trait* impl on a primitive is R36's revisit (#4294): legal in the file
+# A *trait* impl on a primitive is R36's revisit: legal in the file
 # declaring the trait, so here only one outside it is refused — `Drop` is a
 # compiler trait, which no file declares (the multi-file case is
 # test_impl_on_builtin_trait_file.py).
@@ -306,10 +306,10 @@ def test_impl_on_primitive_refused(request, tmp_path, compiler, row):
                     message)
 
 
-# An impl of a trait nothing declares (#4211): it compiled silently on ritz1.
+# An impl of a trait nothing declares: it compiled silently on ritz1.
 # `Speak` (declared) and `Drop` (a compiler trait) are known, and only the
-# undeclared one is refused.  ritz0's refusal is #4197's (its row in
-# test_trait_bound_check.py runs on all three compilers since #3469).
+# undeclared one is refused.  ritz0's refusal (its row in
+# test_trait_bound_check.py) runs on all three compilers.
 UNKNOWN_TRAIT = """\
 struct Foo
     x: i32

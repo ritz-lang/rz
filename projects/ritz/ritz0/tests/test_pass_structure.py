@@ -109,7 +109,7 @@ def test_move_checker_functions_are_within_the_n2_thresholds(name):
 
 @pytest.mark.parametrize("name", [
     "move_checker.py",
-    # 1,868 and 2,314 SLOC before AGAST #3522 moved inference and rewriting
+    # 1,868 and 2,314 SLOC before inference and rewriting moved
     # into monomorph_infer / monomorph_rewrite / monomorph_core, and slot
     # typing, reference rules and type queries into type_slots / type_refs /
     # type_queries.

@@ -185,7 +185,7 @@ def test_different_flags_are_distinct_entries(tmp_path):
     assert len(keys) == 3
 
 
-# --- fingerprint narrowing (AGAST #5066) ---------------------------------
+# --- fingerprint narrowing ---------------------------------
 
 
 def _copy_ritz_tree(tmp_path: Path) -> Path:
@@ -391,7 +391,7 @@ def test_stats_log_summary_flags_double_compiles(tmp_path):
 
 @pytest.mark.unit
 def test_stats_log_summary_counts_interfaces(tmp_path):
-    # AGAST #1916: interface hits/misses are summed apart from objects.
+    # interface hits/misses are summed apart from objects.
     # Records from before it carry no interface counts.
     log = tmp_path / "cas.log"
     recs = [{"hits": 1, "misses": 0, "iface_hits": 5, "iface_misses": 2},
@@ -574,7 +574,7 @@ def test_ci_local_prints_the_gate_summary(tmp_path, capsys):
     assert "compiled more than once: ritzlib/io.ritz" in out
 
 
-# --- package identity (AGAST #4863, docs/PACKAGES.md "Identity") ------------
+# --- package identity (docs/PACKAGES.md "Identity") ------------
 
 def _package(root: Path, name: str = "mylib", marker: str | None = None) -> Path:
     """`root` holding a `ritz-package.toml` naming `name`, and `sub/m.ritz`."""

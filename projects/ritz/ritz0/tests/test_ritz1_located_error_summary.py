@@ -35,7 +35,7 @@ COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 SUMMARY = "unlowerable expression(s); refusing to write output"
 
-# A located emitter error only: `.0` on a named struct (#3233).
+# A located emitter error only: `.0` on a named struct.
 _LOCATED = """\
 struct Holder
     n: i32
@@ -45,8 +45,8 @@ fn main() -> i32
     h.0
 """
 
-# The emit_ir_error_begin/_end site (#1369): `unknown identifier`, naming it.
-# A name nothing declares is Sema's since AGAST #4595; a payload variant used
+# The emit_ir_error_begin/_end site: `unknown identifier`, naming it.
+# A name nothing declares is Sema's; a payload variant used
 # bare is declared, so it still reaches the emitter.
 _UNKNOWN_IDENT = """\
 enum E
@@ -88,14 +88,14 @@ fn main() -> i32
     return 0
 """
 
-# Said by Sema now (deref_field.ritz, AGAST #3509), in diag's form (#3445).
+# Said by Sema now (deref_field.ritz), in diag's form.
 _HAS_NO_FIELD = "unit.ritz:6:7: error: `Holder` has no field `0`"
 _STRVIEW = "error: ritz1 cannot emit: struct StrView must be { ptr: *u8, len: i64 }"
 
 # name -> (source, messages that must appear, expected summary line or None)
 CASES = {
     "located_only": (_LOCATED, [_HAS_NO_FIELD], None),
-    # AGAST #3621: located, so no summary.
+    # Located, so no summary.
     "emit_ir_error_begin": (
         _UNKNOWN_IDENT,
         ["unit.ritz:6:16: error: ritz1 cannot emit: unknown identifier 'Holds'"],
@@ -103,7 +103,7 @@ CASES = {
     ),
     "emit_ir_error": (
         _BITOPS_ARITY,
-        # AGAST #4665: ritz0's words; still the emitter's located error.
+        # Ritz0's words; still the emitter's located error.
         ["unit.ritz:3:5: error: rotl() requires exactly 1 argument"],
         None,
     ),
@@ -123,7 +123,7 @@ def _compile(request, compiler, tmp_path, source):
     env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT))
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     proc = subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=tmp_path,
                           env=env, capture_output=True, text=True, timeout=300)

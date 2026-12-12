@@ -37,7 +37,7 @@ from ritz0_inproc import run_ritz0
 from tracked import is_tracked
 
 # The per-CPU hooks proc/table.ritz, fs/syscall.ritz and syscall/dispatch.ritz
-# declare `extern` (AGAST #4879): the kernel's are arch/x86_64/percpu.ritz
+# declare `extern`: the kernel's are arch/x86_64/percpu.ritz
 # cpu_index and sync/idle.ritz cpu_kick_if_idle. One CPU here.
 CPU_HOOKS = """
 var g_cpu: i32 = 0
@@ -273,7 +273,7 @@ fn main() -> i32
     0
 """
 
-# Preemptive scheduling (#3629): several runnable processes, round robin,
+# Preemptive scheduling: several runnable processes, round robin,
 # blocking on a child or on console input, detached orphans.
 SCHED = """\
 import syscall.errno { Errno }
@@ -372,7 +372,7 @@ fn main() -> i32
     0
 """
 
-# process_mark_exit (#4714, RING1_DRIVER.md "Driver death"): the kernel marks
+# process_mark_exit (RING1_DRIVER.md "Driver death"): the kernel marks
 # another pid PROC_REAP; its next return to user enters sys_exit_impl. The
 # table half refuses pid 1 and wakes a parked pid without exiting the caller.
 REAP = """\
@@ -523,7 +523,7 @@ LIFECYCLE_CLAIMS = {1: "no spawn before init", 2: "init enters",
                     11: "each child is reaped", 12: "nothing leaks",
                     13: "init's exit has no parent and changes nothing"}
 
-# The /sys view of a process (AGAST #5333): its cwd and the CPU it last ran
+# The /sys view of a process: its cwd and the CPU it last ran
 # on, read by slot rather than only for the running process.
 PROC_VIEW = """\
 import syscall.errno { Errno }
@@ -677,7 +677,7 @@ def test_proc_view_reads_cwd_and_last_cpu_by_slot(tmp_path):
     rc = _run(tmp_path, PROC_VIEW)
     assert rc == 0, PROC_VIEW_CLAIMS.get(rc, f"exit {rc}")
 
-# The state word and per-CPU current (AGAST #4879, SMP_USER.md §2 and §4).
+# The state word and per-CPU current (SMP_USER.md §2 and §4).
 # g_cpu, g_kicks and g_kicked are CPU_HOOKS's: the CPU index the table sees,
 # and the kicks its wakes sent.
 SMP_STATE = """\
@@ -801,7 +801,7 @@ def test_state_word_cas_generation_and_per_cpu_current(tmp_path):
     rc = _run(tmp_path, SMP_STATE)
     assert rc == 0, SMP_STATE_CLAIMS.get(rc, f"exit {rc}")
 
-# Pinning (AGAST #4881, docs/SMP_USER.md §1, §2, §5): a process's home is
+# Pinning (docs/SMP_USER.md §1, §2, §5): a process's home is
 # where its user code runs, `on` where it is right now (its home, or the
 # BSP during a forwarded syscall). A CPU picks only what is on it; a start
 # and a wake kick the CPU the process is on.
@@ -921,7 +921,7 @@ def test_no_single_parent_globals(name):
 
 
 def test_scheduler_is_deleted_and_main_no_longer_imports_it():
-    # Tracked files only (AGAST #4672): a reused checkout keeps sched/ alive
+    # Tracked files only: a reused checkout keeps sched/ alive
     # with an ignored mod.ritz.sig, which is not the scheduler coming back.
     assert not is_tracked(KERNEL_SRC / "sched"), "sched/ is back"
     assert not is_tracked(HARLAND / "kernel" / "context_switch.s")
@@ -937,7 +937,7 @@ def test_process_layer_runs_spawn_wait_and_cwd_on_the_table():
     for fn in ("proc_new_child", "proc_start", "proc_abort_child", "proc_exit_current",
                "proc_wait", "proc_child_status", "proc_block", "proc_enter_init"):
         assert re.search(rf"\b{fn}\(", process), fn
-    # blocking goes through the scheduler (#3629), not a saved user frame
+    # blocking goes through the scheduler, not a saved user frame
     for fn in ("sched_block", "sched_exit", "sched_yield", "sched_prepare_user"):
         assert re.search(rf"\b{fn}\(", process), fn
     assert "resume_user_frame" not in process and "syscall_save_user_frame" not in process
@@ -963,7 +963,7 @@ KERNEL = HARLAND / "kernel"
 
 
 # A PROC_REAP pid enters sys_exit_impl from the return to user instead of
-# returning there (#4714): the syscall exit before it picks sysretq or the
+# returning there: the syscall exit before it picks sysretq or the
 # IRETQ fallback, and every interrupt return to CPL 3. reap_if_marked
 # (syscall_entry.s) is the only way in, and it runs process_reap_exit on the
 # pid's own kernel stack (PC_KSTACK_TOP).
@@ -1005,7 +1005,7 @@ def test_mark_exit_is_not_kill_current_and_wait_for_child_stops_for_it():
     mark = process.split("pub fn process_mark_exit", 1)[1].split("\npub fn ", 1)[0]
     assert re.search(r"\bproc_mark_exit\(", mark)
     assert "process_kill_current" not in mark and "sys_exit_impl" not in mark
-    # kill (#4959) marks any child, so a parent asleep in wait_for_child
+    # kill marks any child, so a parent asleep in wait_for_child
     # stops waiting when marked, or it re-blocks forever and never reaches
     # reap_if_marked (proc_ctl_test step 6 boots it). The tty read and
     # BLOCK_IRQ still don't check it (round-3 item 15).
@@ -1024,7 +1024,7 @@ def test_init_boot_suite_runs_three_level_nesting():
     assert re.search(r"rzsh -c .*exitcode", src), "no init -> rzsh -> script -> command line"
 
 
-# Prism M0 (#5552): a desktop runs a compositor, session, WM, launcher,
+# Prism M0: a desktop runs a compositor, session, WM, launcher,
 # greeter, several terminals and their apps at once. The table holds 128, and
 # one constant per module sizes every per-slot array, so raising it cannot
 # leave one behind.

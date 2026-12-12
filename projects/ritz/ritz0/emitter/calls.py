@@ -83,15 +83,15 @@ class CallEmitter:
             return self._emit_extern_call(call, fname)
 
         # A generic fn called without type args.  Monomorph infers them from
-        # the arguments or refuses the call (AGAST #1982), so this is only
+        # the arguments or refuses the call, so this is only
         # reached by a call it skips, e.g. through a local that shadows the
-        # fn's name; name the fix rather than "Unknown function" (#1968).
+        # fn's name; name the fix rather than "Unknown function".
         if fname in getattr(self, 'generic_fn_names', ()):
             raise self._err(
                 f"generic function `{fname}` needs explicit type arguments here: "
                 f"write `{fname}<T>(...)`")
         # `W_bump(w)` of a method of `impl<T> W<T>`: only a non-generic
-        # impl's methods have R10's free name (§5.4, LARB R37, #3372).
+        # impl's methods have R10's free name (§5.4, LARB R37).
         generic_method = getattr(self, 'generic_method_names', {}).get(fname)
         if generic_method is not None:
             raise UnknownFunction(ref_rules.generic_method_free_call(*generic_method), self._call_span(call))
@@ -106,10 +106,10 @@ class CallEmitter:
             # The Ritz type is stored in ritz_types, which tells us if it's a FnType
             if fname in self.ritz_types:
                 # A local typed with a fn-type alias (`let f: Handler`) is a
-                # fn pointer too; the alias may carry a [[callconv]] (#1879).
+                # fn pointer too; the alias may carry a [[callconv]].
                 ritz_type = resolve_alias_in(self.ritz_types[fname], self.type_aliases)
                 if isinstance(ritz_type, rast.FnType):
-                    if not self._ret_is_a_value(ritz_type.ret):   # AGAST #2260, #3286
+                    if not self._ret_is_a_value(ritz_type.ret):   #
                         self._resolved_to_procedure(call, fname)
                     self._check_fn_type_arity(call, fname, ritz_type)
                     # This is a function pointer - indirect call
@@ -131,7 +131,7 @@ class CallEmitter:
                     for i, (arg, param_type) in enumerate(zip(call.args, ritz_type.params)):
                         expected_llvm = self._ritz_type_to_llvm(param_type)
                         if i in ritz_type.lent:
-                            # AGAST #3034: a `:& T` slot borrows a bare
+                            # a `:& T` slot borrows a bare
                             # place, as a direct call to the fn does.
                             lent = rast.Param(arg.span, f"#{i + 1}", param_type,
                                               borrow=rast.Borrow.MUTABLE)
@@ -143,14 +143,14 @@ class CallEmitter:
                         self._check_arg_narrowing(arg, arg_val, expected_llvm,
                                                   param_type, fname, i)
                         converted_args.append(self._convert_type(arg_val, expected_llvm, arg, arg=True))
-                    # AGAST #1739 / #1745: large struct args go byval and a
+                    # large struct args go byval and a
                     # large struct result via sret, as for a direct call.
-                    # AGAST #1879: a `[[callconv]]` fn-type alias's convention.
+                    # a `[[callconv]]` fn-type alias's convention.
                     return self.builder.call(fn_ptr, converted_args,
                                              cconv=_llvm_callconv(ritz_type.callconv),
                                              byval=self._fn_type_byval(ritz_type),
                                              sret=self._fn_type_sret(ritz_type))
-            # A local named like a fn is the local (AGAST #2407): a call of
+            # A local named like a fn is the local: a call of
             # one that holds no fn value isn't the fn's.
             if self._local_holds_no_fn(fname):
                 raise EmitError(binder_names.call_refusal(fname),
@@ -158,14 +158,14 @@ class CallEmitter:
             return None
         # Non-identifier function expression (e.g., field access returning fn ptr)
         fn_ptr = self._emit_expr(call.func)
-        # AGAST #2120: the callee's type is often the alias itself
+        # the callee's type is often the alias itself
         # (`(p as EfiFn)(..)`, a field, an element, a returned fn), and
         # the alias is what carries the [[callconv]]: resolve it.
         ritz_type = self._infer_ritz_type(call.func, fn_ptr)
         if ritz_type is not None:
             ritz_type = resolve_alias_in(ritz_type, self.type_aliases)
         if isinstance(ritz_type, rast.FnType):
-            if not self._ret_is_a_value(ritz_type.ret):   # AGAST #2260, #3286
+            if not self._ret_is_a_value(ritz_type.ret):   #
                 self._reject_procedure_value(call, None)
             self._check_fn_type_arity(call, "<expression>", ritz_type)
             for arg, param_type in zip(call.args, ritz_type.params):
@@ -226,7 +226,7 @@ class CallEmitter:
         if probe is not None:
             return self._emit_overflow_field(call, *probe)
 
-        # Volatile / atomic memory builtins (AGAST #1879). Reserved names, like
+        # Volatile / atomic memory builtins. Reserved names, like
         # sizeof: checked before user functions.
         if fname in MEM_BUILTINS:
             return self._emit_mem_builtin(fname, call)
@@ -236,8 +236,8 @@ class CallEmitter:
             return self._emit_future_poll(call)
 
         # Handle print / eprint builtins - print(string_literal) -> write(1, ptr, len).
-        # eprint is the same lowering to fd 2 (AGAST #1641). println and
-        # eprintln take the same lowering plus a newline (AGAST #202), but
+        # eprint is the same lowering to fd 2. println and
+        # eprintln take the same lowering plus a newline, but
         # only for an interpolated literal: a plain one still resolves to
         # whatever `println` names in this file (ritzlib.io's, or a test's).
         printed = self._emit_print_call(call, fname)
@@ -246,7 +246,7 @@ class CallEmitter:
             return printed
 
         # write(w, "...{x}...") / writeln: Display through the Writer the
-        # program named, not an implicit one (AGAST #202). Only an
+        # program named, not an implicit one. Only an
         # interpolated literal is lowered here; a plain one is the ordinary
         # StrView call. Checked before user fns, like print.
         if (fname in ('write', 'writeln') and len(call.args) == 2
@@ -256,12 +256,12 @@ class CallEmitter:
             self._print_is_procedure(call, fname)
             return written
 
-        # format_into(sink, "...") -- print's literal, appended to a buffer
-        # (AGAST #1824). Reserved like print: checked before user functions.
+        # format_into(sink, "...") -- print's literal, appended to a buffer.
+        # Reserved like print: checked before user functions.
         if fname == 'format_into':
             return self._emit_format_into(call)
 
-        # AGAST #4198: once main took the entry adapter, `main` is the
+        # once main took the entry adapter, `main` is the
         # adapter's (argc, argv, envp); the user's fn is __ritz_main and the
         # adapter is its only caller. A call to `main` is refused here, in
         # main_abi's words, not as an arity error against the adapter.
@@ -306,9 +306,9 @@ class CallEmitter:
             if len(call.args) == 1:
                 arg = call.args[0]
                 if isinstance(arg, rast.CStringLit) and self._has_interp_placeholder(arg.value):
-                    # AGAST #1374. `print(c"...{x}...")` used to compile clean,
-                    # exit 0, and print the placeholder verbatim. 72_raii
-                    # shipped exactly that: it built, linked and ran green while
+                    # `print(c"...{x}...")` would compile clean,
+                    # exit 0, and print the placeholder verbatim: 72_raii
+                    # built, linked and ran green while
                     # emitting `id={id}` against an expected `id=1`.
                     #
                     # We reject rather than interpolate. Interpolating c-strings
@@ -328,7 +328,7 @@ class CallEmitter:
                     )
                 if isinstance(arg, (rast.StringLit, rast.CStringLit)):
                     s = arg.value
-                    # AGAST #1913: `{{` / `}}` print as one brace, but only
+                    # `{{` / `}}` print as one brace, but only
                     # here -- the literal itself keeps both. c"..." never
                     # collapses them.
                     if isinstance(arg, rast.StringLit) and arg.print_value is not None:
@@ -338,11 +338,11 @@ class CallEmitter:
                     # GEP to get i8* pointer to string data
                     ptr = self.builder.gep(str_const, [ir.Constant(self.i64, 0), ir.Constant(self.i64, 0)])
                     # Byte length, not code points: `len("µs")` is 2 but
-                    # the literal is 3 bytes (AGAST #1694); sizing it by
+                    # the literal is 3 bytes; sizing it by
                     # characters drops the tail.
                     length = self._utf8_len(s)
                     # write(out_fd, ptr, length) via syscall; its value is
-                    # the Result of that one write (AGAST #4962).
+                    # the Result of that one write.
                     got = self._emit_write_syscall(ir.Constant(self.i64, out_fd), ptr, ir.Constant(self.i64, length))
                     zero = ir.Constant(self.i64, 0)
                     status = self.builder.select(
@@ -352,7 +352,7 @@ class CallEmitter:
                     # Handle interpolated string - desugar to Display calls
                     return self._emit_interp_string_print(arg, out_fd,
                                                           newline=line_print)
-            # AGAST #3933: located, at the argument (at the call when there
+            # located, at the argument (at the call when there
             # isn't exactly one), as ritz1's call_check says it.
             at = call.args[0] if len(call.args) == 1 else call
             raise EmitError(f"{fname}() requires a single string literal argument",
@@ -369,11 +369,10 @@ class CallEmitter:
 
         # Check argument count BEFORE processing
         if len(call.args) != len(self._fn_param_types(fn)):
-            # AGAST #1366. This one already named the function — that is
-            # why 52_uring's identical-class failure was fixed in one step
-            # while 47_lisp's anonymous one sat on the allowlist. It still
-            # arrived as a bare ValueError with a traceback and no
-            # location, so give it the same treatment.
+            # This error names the function — that is
+            # why a failure of its class is fixed in one step
+            # where an anonymous one is not. It is an EmitError with a
+            # location, not a bare ValueError with a traceback.
             raise EmitError(
                 f"`{fname}` called with {len(call.args)} argument(s) but "
                 f"defined with {len(self._fn_param_types(fn))}",
@@ -408,14 +407,14 @@ class CallEmitter:
             # Also check if argument is explicit &x or @x (address-of expression)
             arg_is_addr_of = isinstance(arg, rast.UnaryOp) and arg.op in ('&', '@', '@&', '&mut')
 
-            # AGAST #1290: a `*T` PtrType param whose pointee is the
+            # a `*T` PtrType param whose pointee is the
             # argument's own named type is a borrow site too — an rvalue
             # argument (e.g. a call result) must be spilled so its address
             # can be taken. Requiring the pointee to *match* the argument's
             # named type keeps `*u8` params off this path, and pointer-typed arguments (arg_is_ptr) never
             # match because their inferred type is a PtrType, not a
             # NamedType. This is the `_emit_call` arm of the two-sited
-            # auto-borrow defect; the `_emit_method_call` arm is #1321.
+            # auto-borrow defect; the other arm is in `_emit_method_call`.
             # Restricted to *struct* pointees: primitive pointees like
             # `*u8` are byte-buffer/cstr params whose arguments are often
             # pointer arithmetic (`@buf[0] + n`) that _infer_ritz_type
@@ -464,7 +463,7 @@ class CallEmitter:
                     # Argument is already a pointer type - just emit it
                     val = self._emit_expr(arg)
                     # Any async fn's future is a `Future` (LARB R79): the
-                    # generated `NAME$Future` is unspellable (AGAST #3606),
+                    # generated `NAME$Future` is unspellable,
                     # so a pointer argument is cast to the slot's type.
                     if (future_rules.is_future(resolve_alias_in(param_def.type.inner, self.type_aliases))
                             and isinstance(val.type, ir.PointerType)):
@@ -486,7 +485,7 @@ class CallEmitter:
                 # `f(Some(x))` must build the variant for the *parameter's*
                 # enum - variant names are global, so otherwise `Some`
                 # resolves to whichever Option was specialized last, or
-                # to an enclosing let's enum (AGAST #1577).
+                # to an enclosing let's enum.
                 with self._int_slot_context(param_def.type, arg):
                     val = self._emit_value_arg(
                         arg, param_def.type, lambda a, s=param_def.type: self._emit_param_value(a, s))
@@ -502,10 +501,10 @@ class CallEmitter:
         if (self._is_range_index(a)
                 or self._builtin_type_receiver(a) is not None
                 or self._is_generic_static_call(a)):
-            # AGAST #2877: a Vec slice into a `Span<T>` param is a view
-            # (_emit_vec_span_slice), as into a Span let.  AGAST #2296:
+            # a Vec slice into a `Span<T>` param is a view
+            # (_emit_vec_span_slice), as into a Span let.
             # `Span.empty()` takes its T from the param, not from whatever
-            # slot encloses the call; so does `Slot.mk(5)` (AGAST #2185).
+            # slot encloses the call; so does `Slot.mk(5)`.
             return self._emit_for_slot(a, slot)
         return self._emit_into_array_slot(a, slot)
 
@@ -557,7 +556,7 @@ class CallEmitter:
         probe. What this call evaluated stays recorded until it has been
         emitted, so `_emit_expr` hands all of them the same value.
         """
-        # `m.f()`: no `module.item` access (§15.3, AGAST #2215); was
+        # `m.f()`: no `module.item` access (§15.3); was
         # "Unknown identifier: m", unlocated.
         if isinstance(expr.expr, rast.Ident):
             self._refuse_module_item(expr.expr.name, expr.method, expr.span)
@@ -608,15 +607,15 @@ class CallEmitter:
         # First, check if the receiver is an lvalue (identifier, field, index)
         # If so, get its address for auto-borrowing when method expects *Self
         receiver_is_lvalue = isinstance(expr.expr, (rast.Ident, rast.Field, rast.Index))
-        # A slice `x[lo..hi]` is a new value with no place (AGAST #3088): an
+        # A slice `x[lo..hi]` is a new value with no place: an
         # `@self` method on it is lent a spill, as on any rvalue.  It was
         # "can't take the address of a slice", where ritz1 accepts
-        # `all[a..b].copy_from(src)` (AGAST #4843, buddhafinger's buffer.ritz).
+        # `all[a..b].copy_from(src)` (buddhafinger's buffer.ritz).
         if isinstance(expr.expr, rast.Index) and isinstance(expr.expr.index, rast.Range):
             receiver_is_lvalue = False
-        # So is a variant named through its enum, `E.A.describe()` (AGAST
-        # #5493): it was taken for field A of a variable E, "Unknown
-        # variable: E".
+        # So is a variant named through its enum, `E.A.describe()`:
+        # it is not field A of a variable E ("Unknown
+        # variable: E").
         if self._is_variant_on_type(expr.expr):
             receiver_is_lvalue = False
 
@@ -634,8 +633,7 @@ class CallEmitter:
             return builtin
 
         # Method syntax reaches only impl methods: the UFCS name table that
-        # sent `v.m()` to a free `vec_m$T` / `string_m` went with LARB R66
-        # (AGAST #3496).
+        # sent `v.m()` to a free `vec_m$T` / `string_m` went with LARB R66.
         method_key = (type_name, expr.method)
         if method_key in self.method_lookup:
             mangled_name = self.method_lookup[method_key]
@@ -646,16 +644,16 @@ class CallEmitter:
             if builtin_span is not None:
                 return builtin_span
             if type_name.split('$')[0] in BUILTIN_GENERICS:
-                # ritz1's words, at the method name (AGAST #3764): the
+                # ritz1's words, at the method name: the
                 # checker leaves a built-in generic's methods to us.
-                # Option/Result too, imported from ritzlib or not
-                # (AGAST #4262).  Named as ritz1 names it, not by
-                # type_name, its linked name (AGAST #4266).
+                # Option/Result too, imported from ritzlib or not.
+                # Named as ritz1 names it, not by
+                # type_name, its linked name.
                 raise EmitError(ref_rules.no_method(
                                     expr.method, instance_display_name(type_name)),
                                 expr.name_span or expr.span)
             # `ptr_u8` is the linked spelling; name the pointer the way the
-            # source does, `*u8` (R36's revisit, #4294, names primitives and
+            # source does, `*u8` (R36's revisit names primitives and
             # pointers instead of leaving them "unknown type").
             raise self._err(f"No method '{expr.method}' found for type "
                             f"'{target_spelling(type_name)}'",
@@ -676,7 +674,7 @@ class CallEmitter:
         has_self_param = len(fn_def.params) > 0 and fn_def.params[0].name == 'self'
 
         # For static calls (Type.method()), verify there's no self parameter
-        # A lent `self` too, `@T`, `@&T`, `*T` or `:&` (AGAST #2292, #3236).
+        # A lent `self` too, `@T`, `@&T`, `*T` or `:&`.
         if is_static_call and has_self_param:
             p0 = fn_def.params[0]
             by_value = not (p0.borrow == rast.Borrow.MUTABLE or isinstance(p0.type, (rast.RefType, rast.PtrType)))
@@ -753,13 +751,13 @@ class CallEmitter:
                 is_static_call = True
             # The same for an enum's impl: `Opt.make(40)`. A variant of that
             # name was already built above. A global named like the enum
-            # shadows it, as a local does (AGAST #2101).
+            # shadows it, as a local does.
             elif (name in self.enum_types and name not in self.locals
                     and name not in self.params and name not in self.globals):
                 type_name = name
                 is_static_call = True
-            # `Slot.mk(5)` on `impl<T> Slot<T>`: the instance is the slot's
-            # (AGAST #2185); the bare template was emitted as a value.
+            # `Slot.mk(5)` on `impl<T> Slot<T>`: the instance is the slot's;
+            # the bare template was emitted as a value.
             elif self._generic_type_receiver(name, expr.method):
                 type_name = self._generic_static_instance(expr)
                 is_static_call = True
@@ -793,20 +791,20 @@ class CallEmitter:
         early = None
         type_name = None
         # Fall back to emitting the expression and checking its type.
-        # This is the receiver's one evaluation (AGAST #2261).
+        # This is the receiver's one evaluation.
         if receiver_is_lvalue:
             self._evaluate_place_operands(expr.expr)
         receiver_probe = self._emit_expr_core(expr.expr)
         receiver_slot = self._own_temporary(expr.expr, receiver_probe)
         self._evaluated_once[id(expr.expr)] = receiver_probe
         # `mw().p.get()`: a field of an rvalue is a value, not a place,
-        # so it's lent as any rvalue is, from a spill (AGAST #2294).
+        # so it's lent as any rvalue is, from a spill.
         rvalue_field = receiver_is_lvalue and self._field_of_rvalue(expr.expr)
         if rvalue_field:
             receiver_is_lvalue = False
         receiver_type = receiver_probe.type
         if isinstance(receiver_type, ir.PointerType):
-            # The type at the end of every pointer level (§5.4, #2398);
+            # The type at the end of every pointer level (§5.4);
             # _load_to_self takes the levels off.
             _, pointee = self._pointer_levels(receiver_type)
             type_name = self._get_struct_name_from_type(pointee)
@@ -823,8 +821,8 @@ class CallEmitter:
                 # An integer's LLVM type has no sign.  Prefer the source
                 # type when inference names it — `e.key` on a specialised
                 # HashMapEntry<K, V> is i64 only through its fields — or
-                # `e.key.equals(key)` saw u64 and missed `impl Eq for i64`
-                # (AGAST #1858).  Unsigned is the BitOps default: both
+                # `e.key.equals(key)` saw u64 and missed `impl Eq for i64`.
+                # Unsigned is the BitOps default: both
                 # signednesses work the same there.
                 inferred = self._infer_ritz_type(expr.expr)
                 if (isinstance(inferred, rast.NamedType) and not inferred.args
@@ -861,7 +859,7 @@ class CallEmitter:
                 else:
                     type_name = inferred.name
 
-        # R36's revisit (#4294): a receiver inferred as a primitive, a `*u8`,
+        # R36's revisit: a receiver inferred as a primitive, a `*u8`,
         # or a reference to one dispatches to the trait impl on that built-in
         # type.  `fmt_show<T>`'s `v.show(w)` at T = i64 is a `@i64`.
         if type_name is None:
@@ -923,7 +921,7 @@ class CallEmitter:
                     fn_def.params[i]))
             else:
                 slot = fn_def.params[i].type if i < len(fn_def.params) else None
-                # AGAST #1577: at the param's enum, not an outer let's.
+                # at the param's enum, not an outer let's.
                 with self._int_slot_context(slot, arg):
                     all_args.append(self._emit_value_arg(
                         arg, slot, lambda a, s=slot: self._emit_param_value(a, s)))
@@ -951,7 +949,7 @@ class CallEmitter:
         first_param_type = self._fn_param_types(fn)[0]
 
         # `mk().bump()` with `self: @&T` / `self:& T` is a store into the
-        # call's temporary, lost with it (AGAST #2518, R1 exception 4).
+        # call's temporary, lost with it (R1 exception 4).
         self_param = fn_def.params[0]
         # A field of one is in it: `mw().p.bump()` loses the store as well.
         if (rvalue_field and self._mutates_self(fn_def)
@@ -990,7 +988,7 @@ class CallEmitter:
         elif self._deref_place_receiver(expr.expr, first_param_type, receiver_probe):
             # LARB R9: `*p` is a place, so `(*p).m()` is `p.m()`. The probe
             # loaded the struct from the pointee; lend that address, not a
-            # copy of what it loaded (AGAST #2175).
+            # copy of what it loaded.
             receiver_val = receiver_probe.operands[0]
         elif receiver_is_lvalue and isinstance(first_param_type, ir.PointerType):
             self._check_let_implicit_mut_borrow(expr.expr, fn_def.params[0])
@@ -1021,13 +1019,13 @@ class CallEmitter:
                         receiver_val = val
                     else:
                         # let binding with struct value - create temporary storage
-                        tmp = self.builder._entry_alloca(ty, f"{name}.tmp")  # AGAST #3661
+                        tmp = self.builder._entry_alloca(ty, f"{name}.tmp")  #
                         self.builder.store(val, tmp)
                         receiver_val = tmp
                 elif self._is_const_data(name):
                     # A struct or enum const is read-only data (LARB R60):
                     # a pointer `self` runs on a copy of it, as ritz1's
-                    # emit_expr_method does (AGAST #4589, #4593), so no
+                    # emit_expr_method does, so no
                     # method can write the constant.
                     gvar = self._const_data_global(name)
                     tmp = self.builder._entry_alloca(gvar.type.pointee, f"{name}.copy")
@@ -1109,7 +1107,7 @@ class CallEmitter:
                 all_args.append(val)
             else:
                 slot = fn_def.params[j].type if j < len(fn_def.params) else None
-                # AGAST #1577: at the param's enum, not an outer let's.
+                # at the param's enum, not an outer let's.
                 with self._int_slot_context(slot, arg):
                     all_args.append(self._emit_value_arg(
                         arg, slot, lambda a, s=slot: self._emit_param_value(a, s)))

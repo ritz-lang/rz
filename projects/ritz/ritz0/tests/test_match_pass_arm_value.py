@@ -63,12 +63,12 @@ def _scalar_fn(body, ret="i64", tail="    return 0\n"):
 
 
 FORMS = {
-    # #3740: a struct / enum annotation, `match` form.
+    # A struct / enum annotation, `match` form.
     "match_struct_large": _struct_form(BIG, "var", "*p", "PASS", BIG_INIT),
     "match_struct_let": _struct_form(BIG, "let", "*p", "PASS", BIG_INIT),
     "match_pass_first": _struct_form(BIG, "var", "PASS", "*p", BIG_INIT),
     "match_pass_block": _struct_form(BIG, "var", "*p", "\n            PASS", BIG_INIT),
-    # Two words: merged through a phi, not #3696's result slot.
+    # Two words: merged through a phi, not the result slot.
     "match_struct_small": _struct_form(SMALL, "var", "*p", "PASS", "a: 1, b: 2"),
     "match_enum": (
         f"{ENUM_T}fn f(t: T) -> i64\n"
@@ -89,8 +89,8 @@ FORMS = {
         "fn main() -> i32\n"
         "    return f(0) as i32\n"
     ),
-    # #3759: the scalar slot (a silent 0), the `if` form, the struct `if`
-    # (invalid IR on ritz0), pointer and Option slots (#3758).
+    # The scalar slot (a silent 0), the `if` form, the struct `if`
+    # (invalid IR on ritz0), pointer and Option slots.
     "match_scalar": _scalar_fn(
         "    var c: i64 = match n\n        0 => 5\n        _ => PASS\n",
         tail="    return c\n",

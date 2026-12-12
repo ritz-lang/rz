@@ -68,8 +68,8 @@ FORMS = {
 """,
 }
 
-# #2574's destructure, rebuilt into a P so the checks below are shared.  LARB
-# R67 now refuses it (see test_destructure_form_is_refused), so it is not a
+# The destructure, rebuilt into a P so the checks below are shared.  LARB
+# R67 refuses it (see test_destructure_form_is_refused), so it is not a
 # read row.
 DESTRUCTURE_FORM = """\
     let (px, py) = {a}[1]
@@ -117,7 +117,7 @@ def test_struct_element_by_value(run_with, holder, ty, form, compiler):
                     _program(holder, ty, form)) == 0
 
 
-# LARB R67 (#3500): `let (a, b) = ps[1]` destructures the element P by
+# LARB R67: `let (a, b) = ps[1]` destructures the element P by
 # position, which is refused at the `(` now that it is a named struct.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", RITZ1S)
@@ -184,7 +184,7 @@ def test_ticket_program(run_with, decl, compiler):
     assert run_with(compiler, name, prog) == 256 - 3
 
 
-# AGAST #3645: whole-element writes on a LOCAL `[N]Q` that read their value
+# Whole-element writes on a LOCAL `[N]Q` that read their value
 # from the same array.  test_ritz1_global_struct_array.py pins SWAP and
 # COPY_ELEMENT for globals only.  Q's mixed widths (and padding) mean an i64
 # load or store, or a wrong stride, corrupts a field; runtime indices take the

@@ -72,7 +72,7 @@ pub fn main() -> i32
 }
 
 # A `*self` method on a const runs on a copy of it, on every compiler (ritz0
-# refused it as "Unknown variable: P0" until AGAST #4593).  The const is an
+# refused it as "Unknown variable: P0" once).  The const is an
 # LLVM `constant`: `bump` neither faults nor changes P0.
 PTR_SELF = P_DEF + """\
 pub fn main() -> i32

@@ -170,8 +170,8 @@ def _the_checks_helper_names_every_failing_row():
     assert "green" not in out, out
 
 
-# Each row is a test this module had before the suite cap (AGAST #5005's
-# collapse), under that test's name; `assert_checks` names every failing one.
+# Each row is a test of this module, under that test's name;
+# `assert_checks` names every failing one.
 ROWS = {
     "every_ritz1_exec_goes_through_its_fixture": _every_ritz1_exec_goes_through_its_fixture,
     "the_guard_sees_each_spelling": _the_guard_sees_each_spelling,

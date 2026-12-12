@@ -72,7 +72,7 @@ REFUSED = {
     "nested_two_deep": (
         "fn main() -> i32\n    let t: i32 = 0\n    if t == 0\n        if t == 0\n"
         "            let t: i32 = 1\n    t\n", (5, 17), (2, 9), "t"),
-    # #1756's first program: a `var` in a block over the fn's `let`.
+    # The first program: a `var` in a block over the fn's `let`.
     "issue_1756_block_var": (
         "fn main() -> i32\n    let v: i32 = 5\n    var t: i32 = 0\n    if t == 0\n"
         "        var v: i32 = 100\n        v = v + 1\n        t = v\n    return v + t\n",
@@ -110,7 +110,7 @@ REFUSED = {
         "struct T\n    v: i32\nimpl T\n    fn m(self) -> i32\n        let self: i32 = 2\n"
         "        self\nfn main() -> i32\n    let t = T { v: 1 }\n    t.m()\n",
         (5, 13), (4, 10), "self"),
-    # #2340's `shadowed_in_arm` (test_borrow_param_ref_slot.py), which ritz1 left
+    # The `shadowed_in_arm` (test_borrow_param_ref_slot.py), which ritz1 left
     # unjudged in ref_check.ritz: a `let` in an arm over a lent param.
     "let_in_arm_over_a_lent_param": (
         "struct C\n    x: i32\nvar G: C\nfn go(c:& C, k: i32) -> *C\n    if k == 0\n"
@@ -120,7 +120,7 @@ REFUSED = {
     "for_over_local": (
         "fn main() -> i32\n    var x: i32 = 100\n    var s: i32 = 0\n    for x in 0..3\n"
         "        s = s + x\n    s + x\n", (4, 9), (2, 9), "x"),
-    # #1756's second program.
+    # The second program.
     "issue_1756_for_over_var": (
         "fn main() -> i32\n    var x: i32 = 100\n    var arr: [3]i32 = [1, 2, 3]\n"
         "    var s: i32 = 0\n    for x in arr\n        s = s + x\n    return s + x\n",
@@ -152,7 +152,7 @@ REFUSED = {
     "arm_name_over_local": (
         "fn f(x: i32) -> i32\n    let n: i32 = 1\n    match x\n        0 => 1\n        n => n\n"
         "fn main() -> i32\n    f(5)\n", (5, 9), (2, 9), "n"),
-    # AGAST #4230: in an async fn whose `let` awaits.  ritz1 lowered the fn
+    # In an async fn whose `let` awaits.  ritz1 lowered the fn
     # before judging it, so the `let` had become a future's field and the arm
     # shadowed it (exit 15).
     "arm_name_over_awaited_local": (
@@ -205,7 +205,7 @@ KEPT = {
     "each_arm_binds_v": (
         "fn f(r: Result<i32, i32>) -> i32\n    match r\n        Ok(v) => v\n        Err(v) => v + 1\n"
         "fn main() -> i32\n    f(Ok(5)) * 10 + f(Err(5))\n", 56),
-    # ...an earlier arm's `var`, then a payload of the same name (AGAST #4928:
+    # ...an earlier arm's `var`, then a payload of the same name (
     # ritz0 read the earlier arm's slot, since a `var` outranks a binding).
     "payload_after_an_arms_var": (
         "fn f(r: Result<i32, i32>) -> i32\n    match r\n        Ok(x) =>\n"
@@ -247,7 +247,7 @@ KEPT = {
     "arm_variant_compares": (
         "enum C\n    R\n    S\nfn f(c: C) -> i32\n    let k: i32 = 1\n    match c\n"
         "        R => k\n        S => 2\nfn main() -> i32\n    f(C.S)\n", 2),
-    # #4230's program with the arm's name changed: 5 + dbl(5).
+    # The program with the arm's name changed: 5 + dbl(5).
     "arm_name_beside_awaited_local": (
         "async fn dbl(x: i32) -> i32\n    x * 2\n\nasync fn go(x: i32) -> i32\n"
         "    let n: i32 = await dbl(50)\n    match x\n        0 => n\n"
@@ -272,7 +272,7 @@ def _compile(request, compiler, tmp_path, source):
     else:
         request.getfixturevalue("ritz1_bin")
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=tmp_path, env=env,
                               capture_output=True, text=True, timeout=300)
@@ -300,7 +300,7 @@ def test_a_local_cant_reuse_a_name_in_scope(request, tmp_path, compiler, name):
 
 
 # KEPT's rows are table rows of one test per compiler, not a case each
-# (AGAST #4928: the suite sat at its case cap; docs/TESTING.md, "What a ritz0
+# (the suite sat at its case cap; docs/TESTING.md, "What a ritz0
 # pytest case costs").  Every row runs, and each failing row is named.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)

@@ -72,7 +72,7 @@ import test_ir
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 
-# Every test compiles with ritz0 (AGAST #1805).
+# Every test compiles with ritz0.
 pytestmark = pytest.mark.integration
 
 
@@ -217,8 +217,8 @@ def test_the_cryptosec_shape_is_clean(tmp_path):
 
 
 # --------------------------------------------------------------------------
-# The hazard #1396 named: a wider slot. R21 types `x * 1000` as x's, and #3225
-# computes it in the wider slot it lands in, so it can't wrap at 32 bits.
+# A wider slot: R21 types `x * 1000` as x's, and the arithmetic
+# is computed in the wider slot it lands in, so it can't wrap at 32 bits.
 # --------------------------------------------------------------------------
 
 @pytest.mark.unit
@@ -380,7 +380,7 @@ def test_a_literal_too_large_for_its_context_is_a_located_error(tmp_path):
 
 
 # --------------------------------------------------------------------------
-# AGAST #1445: the context reaches the arm values of an if / match.
+# The context reaches the arm values of an if / match.
 # --------------------------------------------------------------------------
 #
 # An arm's value is consumed at the if / match's own type, which is the slot's,
@@ -388,10 +388,10 @@ def test_a_literal_too_large_for_its_context_is_a_located_error(tmp_path):
 # match arm bodies, through nested if / match / block. Never the condition or
 # the scrutinee, which are consumed as a bool and at their own type.
 #
-# AGAST #4219 (LARB R73): a chain of congruent operators (`+ - * & | ^ <<`)
+# LARB R73: a chain of congruent operators (`+ - * & | ^ <<`)
 # carries the slot's width down too, so `x + (if c then x else 255)` is i32.
 # `/`, `%` and `>>` still stop it: `2 * (if c then a else 200) / 4` at u8
-# would multiply in 8 bits before the `/` (the #1396 `>>` / `/` / `%` hazard),
+# would multiply in 8 bits before the `/` (the `>>` / `/` / `%` hazard),
 # where today it does so at 64.
 
 def _no_round_trip(body):

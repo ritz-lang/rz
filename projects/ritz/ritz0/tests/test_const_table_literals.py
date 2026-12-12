@@ -139,7 +139,7 @@ pub fn main() -> i32
         return 10
     3
 """,
-    # AGAST #3949: ritz1 refused `KS[i]` of a `const [N]bool` ("a whole array
+    # ritz1 refused `KS[i]` of a `const [N]bool` ("a whole array
     # is not a value here"); `[N]u8` always indexed.  A list and a fill, read
     # into a `let`, as a condition and at a run-time index.
     "bool_elem": """\
@@ -160,7 +160,7 @@ pub fn main() -> i32
         return 13
     3
 """,
-    # AGAST #3976: ritz1 lowered `@T[0]` (LARB R48) but gave the `let` no
+    # ritz1 lowered `@T[0]` (LARB R48) but gave the `let` no
     # struct name, so `r.a` was an unlocated "unhandled EXPR_MEMBER".  A
     # borrow at a constant and a run-time index, read field by field.
     "struct_borrow": """\
@@ -180,7 +180,7 @@ pub fn main() -> i32
         return 11
     3
 """,
-    # AGAST #3978: a `[N]StrView` fill of `"..."` (§3.3).  ritz1 emitted no
+    # A `[N]StrView` fill of `"..."` (§3.3).  ritz1 emitted no
     # global, so `D[i].len` was an unlocated "unhandled EXPR_MEMBER".
     "strview_fill": """\
 const D: [3]StrView = ["ab"; 3]
@@ -244,7 +244,7 @@ def test_ptr_table_element_is_a_string_or_null(tmp_path, compiler, name):
     _assert_refused(compiler, tmp_path, name, src, f"const 'T' element {elem} {PTR_ELEM}")
 
 
-# AGAST #3946: a struct table can't be a fill (§3.3, "write its elements out").
+# A struct table can't be a fill (§3.3, "write its elements out").
 # ritz0 called the struct literal "not a constant integer expression"; ritz1
 # emitted no global, so `T[i].a` failed later as an unlocated "unhandled
 # EXPR_MEMBER". Both now refuse it at the fill's value.
@@ -265,8 +265,8 @@ def test_struct_table_is_not_a_fill(tmp_path, compiler):
     assert out.count("error") <= 1 and "cannot emit" not in out, out
 
 
-# AGAST #3978: only a `[N]StrView` table takes a `"..."` fill; any other
-# struct table is still the #3946 refusal, at the fill's value.
+# Only a `[N]StrView` table takes a `"..."` fill; any other
+# struct table is still refused, at the fill's value.
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_struct_table_string_fill_is_refused(tmp_path, compiler):
     src = (

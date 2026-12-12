@@ -132,7 +132,7 @@ LITERALS = {
 }
 
 # A type names no value here: `Some(bool)` took an `Option<i32>`'s every `Some`.
-# Since LARB R52 (#3409) a type isn't a pattern: ritz0's parser says so there.
+# Since LARB R52 a type isn't a pattern: ritz0's parser says so there.
 TYPES = {
     "matching_type": (_opt("i32", "Some(i32)", "5"), 3, 14, "i32", "Some"),
     "other_type": (_opt("i32", "Some(bool)", "5"), 3, 14, "bool", "Some"),
@@ -200,7 +200,7 @@ NAMES_ON_BOTH = {
         6, 13, "None", "Has"),
     "struct_variant_const": (_K + _S + _on("S", "V(K)", "S.W"), 13, 11, "K", "V"),
     "struct_variant_holding_an_enum": (_S + _on("S", "U(R)", "S.W"), 12, 11, "R", "U"),
-    # A generic enum's instance, `T` substituted (AGAST #2422).
+    # A generic enum's instance, `T` substituted.
     "generic_user_enum_const": (_K + _SLOT + _on("Slot<i32>", "Full(K)", "Full(5)"),
                                 7, 14, "K", "Full"),
     "generic_user_enum_holding_an_enum": (_C + _SLOT + _on("Slot<C>", "Full(R)", "Empty"),
@@ -285,7 +285,7 @@ KEPT = {
     "named_like_a_fn": ("fn g() -> i32\n    1\n" + _opt("i32", "Some(g)", "5"), 1),
 }
 
-# Bound until #2407, by a name that isn't the payload's test: each is refused now
+# Bound by a name that isn't the payload's test: each is refused
 # as the rows above are. name -> (source, the name, what it names)
 NAMED_LIKE = {
     # Named like a variant, but of an enum this payload isn't.
@@ -389,7 +389,7 @@ def _ritz0(tmp_path, source):
 def _ritz1(request, compiler, tmp_path, source):
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     src = tmp_path / "unit.ritz"
     src.write_text(source)
@@ -497,7 +497,7 @@ def test_ritz1_still_runs_a_payload_that_binds(request, tmp_path, compiler, name
 
 
 # A name on a variant with no field (`Z(k)`, `None(k)`) is the field count's error
-# on all three (#2408): test_variant_pattern_field_count.py. A variant the enum
+# on all three: test_variant_pattern_field_count.py. A variant the enum
 # doesn't declare (`Nope(k)` on a B) is refused on all three:
 # test_match_foreign_variant.py.
 
@@ -526,5 +526,5 @@ def test_every_payload_binder_is_reported(request, tmp_path, compiler):
     assert _binder_at(compiler, out, r"unit\.ritz", 6, 14, "const", "J"), out[-800:]
 
 
-# Coverage used to come first on ritz1 here; R12's binder check now runs ahead of it
+# R12's binder check runs ahead of coverage
 # on all three: test_local_takes_module_name.py::test_the_binder_comes_before_match_coverage.

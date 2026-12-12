@@ -269,7 +269,7 @@ def test_no_compile_block_is_skipped_but_counted(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# expect-runtime-error (AGAST #1869): the block compiles, RUNS, exits
+# expect-runtime-error: the block compiles, RUNS, exits
 # non-zero, and its stderr contains the declared text.
 # ---------------------------------------------------------------------------
 
@@ -358,11 +358,11 @@ def test_expect_runtime_error_fails_when_it_does_not_compile(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Emitted IR is parsed (AGAST #1358 follow-up 1). For seven months the
-# documented `token.kind == TokenKind.Ident` idiom compiled to .ll with exit 0
-# while the .ll held `icmp eq` on a struct, which clang's parser rejects. A
-# gate that stops at "ritz0 exited 0" cannot see that. ritz0 no longer emits
-# that IR, so a stub compiler stands in for the February one.
+# Emitted IR is parsed. The
+# documented `token.kind == TokenKind.Ident` idiom could compile to .ll with
+# exit 0 while the .ll held `icmp eq` on a struct, which clang's parser
+# rejects. A gate that stops at "ritz0 exited 0" cannot see that. ritz0 does
+# not emit that IR, so a stub compiler stands in for one that does.
 # ---------------------------------------------------------------------------
 
 # Verbatim shape of the IR main @ f336bae emitted for the STYLE.md block.
@@ -477,7 +477,7 @@ def test_compiler_identity_names_the_reference_compiler():
 
 
 # ---------------------------------------------------------------------------
-# --compiler ritz1_bootstrap / ritz1 (AGAST #3928).
+# --compiler ritz1_bootstrap / ritz1.
 #
 # The gate checked docs with ritz0 alone, so an example ritz1 refuses passed
 # it.  These run against a FAKE ritz1 binary: `make tools-unit` runs before
@@ -713,8 +713,8 @@ def test_a_synthetic_xpass_in_the_checked_in_format_fails_the_run(tmp_path, monk
     assert "known-failures/9999.toml" in report.failures[0].detail
 
 
-# The gate's wiring (AGAST #3928): main.yml's bootstrap job is what ci-local,
-# every room gate and every train run.  Same shape as #3805's
+# The gate's wiring: main.yml's bootstrap job is what ci-local,
+# every room gate and every train run.  Same shape as
 # tools/test_ritzlib_tests_ritz1.py.
 
 DOC_TARGET = "check-doc-examples-ritz1"
@@ -725,13 +725,13 @@ def test_bootstrap_jobs_check_doc_examples_under_ritz1_after_the_build():
     import ci_local
 
     # The bootstrap jobs in run order: the toolchain job, then the jobs
-    # that need it (AGAST #5901).
+    # that need it.
     steps = [s for s in ci_local.load_steps() if s.job in ci_local.BOOTSTRAP_JOBS]
     runs = [s.run.strip() for s in steps]
     names = [s.name for s in steps]
     assert f"make {DOC_TARGET}" in runs, runs
     assert steps[runs.index(f"make {DOC_TARGET}")].workdir == "projects/ritz"
-    # The build step (toolchain-build.sh since AGAST #5072) still builds
+    # The build step (toolchain-build.sh) still builds
     # ritz1_bootstrap + ritz1 first; find it by name, not by its command.
     assert (names.index("Build ritz1_bootstrap + ritz1")
             < runs.index(f"make {DOC_TARGET}"))
@@ -742,7 +742,7 @@ def test_bootstrap_jobs_check_doc_examples_under_ritz1_after_the_build():
 def test_doc_target_checks_the_same_docs_under_both_ritz1_compilers():
     import subprocess
 
-    # Not the gate's -j (AGAST #4971): this compares the docs lists alone.
+    # Not the gate's -j: this compares the docs lists alone.
     env = {k: v for k, v in os.environ.items() if k not in ("RZ_GATE_JOBS", "MAKEFLAGS")}
 
     def dry(target: str) -> list[str]:

@@ -135,7 +135,7 @@ def test_json_has_no_short_flag_and_jobs_long_form_works(package, tmp_path):
     exe = _binary(package(sleepers(("a", 0, 0))), tmp_path)
     proc, _wall = run(exe, "--json", "--jobs", "2")
     assert json.loads(proc.stdout)["summary"]["passed"] == 1
-    # `-j` takes a value now; it no longer means --json.
+    # `-j` takes a value; it does not mean --json.
     proc, _wall = run(exe, "-j")
     assert proc.returncode == 1
 

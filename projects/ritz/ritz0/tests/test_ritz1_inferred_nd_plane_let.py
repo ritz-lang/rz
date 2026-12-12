@@ -57,8 +57,8 @@ BINDERS = {"let_ref": "let q = @", "let_mut_ref": "let q = @&",
 # What main does with q.  `{qix}` indexes q's own sub-array down to the cell
 # main stored 9 in; `{flat}` is that cell's flat offset from q.
 #   walk:  the ticket's repro: one sub-array on, as `*i32`, element 1 of it
-#   cast:  q as `*i32` (right before #2558)
-#   unused: (right before #2558)
+#   cast:  q as `*i32`
+#   unused: q is never read
 #   index: `q[i][j]..` reads the element
 #   copy_index: `let r = q + 1` keeps the shape, `r[i][j]..` reads
 #   store: `q[i][j].. = 9` writes the element main then reads directly
@@ -190,7 +190,7 @@ def test_ritz1_refuses_what_it_cannot_carry(compile_with, name, compiler):
     assert want.search(comp.stderr), f"{name}: not a located refusal\n{comp.stderr[-1500:]}"
 
 
-# Controls: rows stay #2555's typed `@[N]T`, on every base and binder.
+# Controls: rows stay the typed `@[N]T`, on every base and binder.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("binder", sorted(BINDERS))
@@ -208,7 +208,7 @@ OTHER_CONTROLS = {
     "annotated_elem_ptr": _HEAD + "    let q: *i32 = @x[0][0][0]\n    return q[7]\n",
     "direct": _HEAD + "    return x[1][0][1]\n",
     "full_element": _HEAD + "    let q = @x[1][0][1]\n    return *q\n",
-    # #2571: a `*i32`, as ritz0 types it (test_ritz1_inferred_elem_ref_let.py)
+    # A `*i32`, as ritz0 types it (test_ritz1_inferred_elem_ref_let.py)
     "full_element_mut": _HEAD + "    let q = @&x[1][0][1]\n    return *q\n",
 }
 

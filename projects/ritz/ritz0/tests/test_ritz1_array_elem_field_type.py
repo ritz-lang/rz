@@ -118,7 +118,7 @@ def test_pointer_field_of_an_array_element_strides_by_its_pointee(run_with, name
     assert run_with(compiler, name, STRIDES[name]) == 0
 
 
-# `a[i].edges[j].k` with `a: [N]T`, `T { edges: Vec<E> }`: #2564's shape one level out.
+# `a[i].edges[j].k` with `a: [N]T`, `T { edges: Vec<E> }`: the shape one level out.
 _VTYPES = """\
 import ritzlib.gvec
 import ritzlib.memory
@@ -156,7 +156,7 @@ fn fill(t: *T)
 """
 
 # 1 read; 2 store; 3 `+=`; 4 a mutating method; 5 a shared one; 6 `edges.data + 1`
-# strides by E (it stepped bytes when #2564 first took this); 7 the neighbour.
+# strides by E; 7 the neighbour.
 _VCHECK = """\
     var i: i64 = 1
     if {a}[i].edges[1].k != 2

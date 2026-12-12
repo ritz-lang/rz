@@ -27,12 +27,12 @@ import test_table_rows as table_rows
 from test_table_rows import Run, case
 from test_index_through_reference import HEADER
 
-# ritz0's monomorph types a pattern binding by its payload, per arm (#2725), so
+# ritz0's monomorph types a pattern binding by its payload, per arm, so
 # a pattern-bound Vec's slice instantiates vec_slice<T> on every compiler.
 
 # box -> (its type, how main makes `v` hold 10, 20, 30, 40, an empty one,
 #         t's length, t's element {k}).  A String's element is `t[{k}]` too:
-#         ritz0 types a `let` whose initializer is a match by its arms (#2779).
+#         ritz0 types a `let` whose initializer is a match by its arms.
 BOXES = {
     "Vec": ("Vec<i32>",
             "    var v: Vec<i32> = vec_new<i32>()\n"
@@ -107,7 +107,7 @@ def a_slice_of_a_pattern_binding(box, ctor, scrutinee, position, rng):
 
 
 # The slice used in place, never bound: `return x[1..3].len + x[1..3][1]`.
-# ritz1 typed no member of it until #2726 (test_slice_in_place_member.py).
+# See test_slice_in_place_member.py for ritz1's member typing.
 @case(box=("Span", "Vec"), ctor=sorted(CTORS))
 def a_slice_of_a_pattern_binding_returned(box, ctor):
     ty, setup, _, _, _ = BOXES[box]
@@ -200,7 +200,7 @@ def a_result_payload_after_a_nested_type(nested):
 
 
 # An open end, `x[1:]`: ritz0 takes the end from vec_len<T>, named by the same
-# element type as vec_slice<T> when the binding's Vec<T> is unmangled (#2725).
+# element type as vec_slice<T> when the binding's Vec<T> is unmangled.
 # ritz0 only: `x[1:]` is ritz0's colon slice, which ritz1 doesn't parse.
 @case(compilers=("ritz0",), ctor=sorted(CTORS))
 def an_open_ended_slice_of_a_pattern_binding(ctor):
@@ -224,7 +224,7 @@ TABLE = table_rows.cases(globals())
 @pytest.mark.parametrize("compiler,chunk", table_rows.chunks(TABLE),
                          ids=[f"{c}-{i}" for c, i in table_rows.chunks(TABLE)])
 def test_every_row(ritz1_bin, tmp_path, compiler, chunk):
-    # #2451's build: link with gvec/span/string, as test_slice_value_local.py's `run_with`.
+    # 's build: link with gvec/span/string, as test_slice_value_local.py's `run_with`.
     def strings(compiler):
         return slice_local._string_objects(compiler, ritz1_bin)
 

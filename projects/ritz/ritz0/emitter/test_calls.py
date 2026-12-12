@@ -26,7 +26,7 @@ from emitter_llvmlite import LLVMEmitter  # noqa: E402
 CC_LIMIT = 60
 
 # Every method the split created, by module owner.  The three entry points are
-# moved; the rest are the arms and paths they used to inline.
+# moved; the rest are the arms and paths split out of them.
 CALLS_METHODS = (
     "_emit_call_inner",
     "_emit_indirect_call",
@@ -74,7 +74,7 @@ def test_call_dispatch_is_owned_by_calls_module():
     for name in CALLS_METHODS:
         fn = getattr(CallEmitter, name)
         assert fn.__qualname__ == f"CallEmitter.{name}", name
-        # The old class body no longer defines it (moved, not copied).
+        # The old class body does not define it (moved, not copied).
         assert name not in LLVMEmitter.__dict__, name
         assert getattr(LLVMEmitter, name) is fn, name
 

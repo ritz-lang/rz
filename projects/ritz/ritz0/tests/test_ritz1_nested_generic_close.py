@@ -245,7 +245,7 @@ pub fn main() -> i32
 """,
 }
 
-# ritz0 stores into a 3+-deep nested generic field since AGAST #3342 (#1575).
+# ritz0 stores into a 3+-deep nested generic field.
 
 
 @pytest.mark.integration
@@ -282,7 +282,7 @@ def test_ritz1_generic_call_suffix_is_nested_type(ritz1_bin, tmp_path):
     assert "@make$Box_i64(" in ir, ir[:3000]
 
 
-# --- multi-parameter generic structs (AGAST #1574) -------------------------
+# --- multi-parameter generic structs -------------------------
 
 PAIR = """\
 struct Pair<A, B>
@@ -292,7 +292,7 @@ struct Pair<A, B>
 """
 
 MULTI_ARG = {
-    # The ticket's shape: the second parameter used to stay `%B$i64`.
+    # The ticket's shape: the second parameter is `%B$i64`.
     "pair_prims": PAIR
     + """\
 pub fn main() -> i32
@@ -358,7 +358,7 @@ pub fn main() -> i32
     p.second = 7
     return p.second
 """,
-    # The tempest shape (#1299): a nested generic LAST in a multi-arg list,
+    # The tempest shape: a nested generic LAST in a multi-arg list,
     # as a struct field and as a local.
     "multi_arg_field": """\
 struct Connection
@@ -399,7 +399,7 @@ pub fn main() -> i32
     let b: Box<i64> = p.second
     return (p.first + b.v) as i32
 """,
-    # AGAST #1582: a generic fn's parameter names a multi-arg generic over its
+    # A generic fn's parameter names a multi-arg generic over its
     # own T.  `Pair$T$i64` must become `Pair$i64$i64`, not stay `Pair$T$i64`.
     "generic_fn_multi_arg_param": PAIR
     + """\
@@ -480,11 +480,11 @@ def test_ritz1_multi_arg_mangles_on_every_arg(ritz1_bin, tmp_path):
     assert not re.search(r"HashMap\$Key\b", ir), ir[:3000]
 
 
-# --- spec §11.4 spelling of multi-argument names (AGAST #3446) --------------
+# --- spec §11.4 spelling of multi-argument names --------------
 # Every type argument after the first `$` is joined by `_`, nested generics
 # included: ritz0 and LANGUAGE_SPEC.md §11.4 say `first$i32_u8`, and ritz1
-# used to say `first$i32$u8`, so the two compilers' symbols and struct types
-# disagreed for every multi-argument generic.  One program covers the three
+# must too, or the two compilers' symbols and struct types
+# disagree for every multi-argument generic.  One program covers the three
 # shapes the ticket names: the repro, a 3-argument generic over a user type
 # whose name contains `_` (a `_`-split would see four arguments), and a nested
 # generic argument.
@@ -543,7 +543,7 @@ def test_ritz1_runs_spec_mangled_multi_arg(ritz1_bin, tmp_path):
 
 
 # `>>` in an impl header: the only such header names one instantiation
-# (`impl Box<Box<i64>>`), which LARB R65 refuses (#3493 ritz0, #3494 ritz1),
+# (`impl Box<Box<i64>>`), which LARB R65 refuses,
 # so the header is parsed through to that error, at the impl's type name.
 # This row compiled the method without calling it: neither compiler
 # dispatched to an impl on one instantiation.

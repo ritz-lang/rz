@@ -61,7 +61,7 @@ class TestNumbers:
         assert token_values("1e10") == [(TokenType.FLOAT, 1e10), (TokenType.EOF, None)]
         assert token_values("1.5e-3") == [(TokenType.FLOAT, 1.5e-3), (TokenType.EOF, None)]
 
-    # AGAST #2284: a number right after `.` is a tuple field, so `p.0.1` is
+    # A number right after `.` is a tuple field, so `p.0.1` is
     # the path p . 0 . 1 and not p . FLOAT(0.1), as in Rust.
     def test_field_after_dot_is_not_a_float(self):
         assert token_values("p.0.1") == [

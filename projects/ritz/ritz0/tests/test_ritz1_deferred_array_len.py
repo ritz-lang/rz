@@ -158,7 +158,7 @@ const N: i32 = 7
 """,
 }
 
-# Still not constant once everything is merged: the located error #2153 gave,
+# Still not constant once everything is merged: a located error,
 # once, at the `[`, and no IR.  (program, line, col)
 STILL_UNFOLDABLE = {
     "later_non_const": (
@@ -189,7 +189,7 @@ def _compile(compiler, src, ll, cwd):
     if compiler == "ritz0":
         return run_ritz0([str(src), "-o", str(ll)], cwd=cwd, env=env, timeout=300)
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     return subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=cwd, env=env,
                           capture_output=True, text=True, timeout=300)
@@ -235,7 +235,7 @@ def test_ritz1_rejects_length_unfoldable_after_merge(request, tmp_path, compiler
     assert len(hits) == 1, out[-2000:]
 
 
-# AGAST #4769: an alias whose length is a const from another module, used from
+# An alias whose length is a const from another module, used from
 # a third.  The second pass parses main before a/t.ritz, so main replayed the
 # first pass's alias snapshot (length still pending, 0): `@g` became
 # `[0 x i8]`, `fill(@&g)` was refused, and an index ran past a 0-byte global.

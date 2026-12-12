@@ -49,9 +49,9 @@ struct P
 
 # Each maps to (program, diagnostic substring).
 MEMBER = "unhandled EXPR_MEMBER in assignment"
-# A field the struct doesn't have is R17 rule 5's located error (AGAST #3015),
-# said by Sema since AGAST #3509: the compile stops there, before the emitter's
-# "unhandled EXPR_MEMBER in assignment" that followed it.
+# A field the struct doesn't have is R17 rule 5's located error,
+# said by Sema: the compile stops there, before the emitter's
+# "unhandled EXPR_MEMBER in assignment".
 NO_FIELD = "error: `P` has no field `nope`"
 
 UNRESOLVED = {
@@ -120,11 +120,10 @@ pub fn main() -> i32
 """,
         NO_FIELD,
     ),
-    # (`a.b.data[2] = 1` with `data: *[4]u8` stood here: an array pointee had no
-    # element kind.  LARB R9 makes it element 2's store, and #2329 lowers it; it's
-    # test_ritz1_array_pointer_index.py's NESTED_FIELD now.  Integer, pointer and
-    # struct pointees are lowered since #1596 (test_ritz1_ptr_field_index.py), and
-    # bool since #2063 (test_ritz1_bool_ptr_layout.py).)
+    # (`a.b.data[2] = 1` with `data: *[4]u8` is element 2's store (LARB R9), covered by
+    # test_ritz1_array_pointer_index.py's NESTED_FIELD.  Integer, pointer and
+    # struct pointees are covered by test_ritz1_ptr_field_index.py, and bool by
+    # test_ritz1_bool_ptr_layout.py.)
     # Shapes that already failed closed — pinned so they stay that way.
     "nested_unknown_field": (
         """\
@@ -167,7 +166,7 @@ pub fn main() -> i32
 # --- valid stores: must land (ritz0 is the oracle) --------------------------
 
 RUNNABLE = {
-    # The #1450 survey's trigger (a), made to return 42.
+    # The survey's trigger (a), made to return 42.
     "global_field": """\
 struct Ops
     n: i32
@@ -214,7 +213,7 @@ pub fn main() -> i32
         return ops.n
     return 1
 """,
-    # The #1450 survey's trigger (b): fixed by #1453, pinned here.
+    # The survey's trigger (b), pinned here.
     "unannotated_ref_local": """\
 struct L
     a: i32
@@ -260,7 +259,7 @@ pub fn main() -> i32
 }
 
 # A global bool field store must be 1 byte wide. Checked in the IR because
-# reading a global bool field back is broken separately (#1597).
+# reading a global bool field back is broken separately.
 GLOBAL_BOOL = """\
 struct Flags
     on: bool

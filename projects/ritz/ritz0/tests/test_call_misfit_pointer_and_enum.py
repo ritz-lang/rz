@@ -75,11 +75,11 @@ ENUM = "argument {n} of `{f}`: expected u64, found enum 'Lv'; convert with `as`"
 
 # name -> (main's next lines, `@` at the column the error names; message).
 REFUSED = {
-    # #3319's value_for_pointer row, and its free-call twin.
+    # The value_for_pointer row, and its free-call twin.
     "method_value_for_pointer": ("    return p.take(@p) as i32", WRONG.format(n=2, f="take")),
     "free_value_for_pointer": ("    return ftake(@p) as i32", WRONG.format(n=1, f="ftake")),
     "free_rvalue_for_pointer": ("    return ftake(@P { n: 1 }) as i32", WRONG.format(n=1, f="ftake")),
-    # #3319's enum_for_int row; a static call has no receiver.
+    # The enum_for_int row; a static call has no receiver.
     "method_enum_for_int": ("    return p.sz(@Lo) as i32", ENUM.format(n=2, f="sz")),
     "static_enum_for_int": ("    let m = P.mk(@Lo)\n    return m.n as i32", ENUM.format(n=1, f="mk")),
     "free_enum_for_int": ("    return fsz(@Lo) as i32", ENUM.format(n=1, f="fsz")),
@@ -97,7 +97,7 @@ def _refused(compile_with, compiler, name, marked, message):
     program = HEADER + marked.replace("@", "", 1) + "\n"
     line = 1 + HEADER.count("\n") + at
     batch = getattr(compile_with, "batch_compile", None)
-    got = batching.refused(compiler, program, batch) if batch else None  # AGAST #2806
+    got = batching.refused(compiler, program, batch) if batch else None
     if got is not None:
         out = got[0]
     else:
@@ -139,7 +139,7 @@ LEGAL = {
     "receiver_borrowed": "    p.n = 6\n    return p.sz(1) as i32",
     "free_pointer_arg": "    q.m = 7\n    return ftake(@q) as i32",
     "enum_as_converted": "    return (p.sz(Lv.Hi as u64) + fsz(Lv.Lo as u64) + 5) as i32",
-    # AGAST #3351: a bare unit variant cast, the form the refusal above
+    # A bare unit variant cast, the form the refusal above
     # tells the user to write.  ritz1 passed the `%Lv` aggregate as the int.
     "bare_enum_as_call_arg": "    return (p.sz(Hi as u64) + fsz(Lo as u64) + 5) as i32",
     "bare_enum_as_let": "    let n: u64 = Hi as u64\n    let z = Lo as u64\n    return (n + z + 6) as i32",

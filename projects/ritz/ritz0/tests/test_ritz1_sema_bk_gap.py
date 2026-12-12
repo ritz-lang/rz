@@ -91,7 +91,7 @@ fn main() -> i32
 """
 
 # One `if` per shape.  Both programs have every one: `KS[1]` of a `const [N]bool`
-# was the integer program's only until #3949.
+# included.
 CONDITIONS = [
     "KS[1]",            # a const array's element
     "p[1]",             # `let p = pt()`, pt() -> *T
@@ -147,7 +147,7 @@ def test_a_bool_of_each_shape_is_a_condition(request, tmp_path, compiler):
     assert comp.returncode == 0 and ll.exists(), f"{compiler} refused it:\n{out}"
 
 
-# AGAST #3948: the emitter's bk_receiver read the struct through `*p`, `a[i]`
+# The emitter's bk_receiver read the struct through `*p`, `a[i]`
 # and a field, but not through the `@` / `@&` it derefs: `(*(@o.s)).x` and
 # `(*(@v[0])).x` were BK_UNSURE while Sema typed them, so a bool field of that
 # shape was refused.  The probe pins the two sides together; zero bk-gaps here
@@ -182,7 +182,7 @@ BKGAP = re.compile(r"sema-probe: \d+ compared, \d+ mismatched, \d+ lenient, "
                    r"\d+ unknown, \d+ bool-gap, (\d+) bk-gap")
 
 
-# AGAST #4403: `let bytes = s.as_bytes()` (a StrView.builtin with no FnDef)
+# `let bytes = s.as_bytes()` (a StrView.builtin with no FnDef)
 # and `KS[i]` of a `const [N]StrView`.  Sema left both unknown, so the
 # emitter's BK_INT guess was a bk-gap on `bytes.len()` / `bytes[0]` and on
 # `KS[i]` / `KS[1]`.  The dump pins Sema's answer (not merely that the two

@@ -175,8 +175,8 @@ def test_at_baseline_has_no_findings():
 
 
 # The real tree's measurement, ~5 s: taken once and shared by the two tests
-# that grade it, which one xdist group keeps on one worker (AGAST #4672: each
-# measured it again, and they were the long pole of `make tools-ratchets`).
+# that grade it, which one xdist group keeps on one worker (each
+# measured it again, and they would be the long pole of `make tools-ratchets`).
 _TREE_GROUP = pytest.mark.xdist_group("ritz1_ratchet_tree")
 
 
@@ -334,10 +334,10 @@ def test_main_exit_0_on_improvement_without_touching_baseline(tmp_path):
 
 
 # --------------------------------------------------------------------------
-# One acceptance file per ticket (AGAST #4447): the shared blob is the base
+# One acceptance file per ticket: the shared blob is the base
 # and is never rewritten by a room, so two rooms raising the same metric touch
 # different files and cherry-pick in either order.  This is the repo's
-# merge-magnet idiom from #3963 (known-failures/<ticket>.toml).
+# merge-magnet idiom (known-failures/<ticket>.toml).
 # --------------------------------------------------------------------------
 
 

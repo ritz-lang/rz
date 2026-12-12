@@ -65,7 +65,7 @@ pub fn main(args: Span<StrView>) -> i32
     fill(@&rules[0])
     0
 """, line=10, col=5, size=16 * MIB, fn="main")
-    # An adapted main (#200) is still named `main`, not `__ritz_main` (#4018).
+    # An adapted main is still named `main`, not `__ritz_main`.
     # The whole message, ritz0's words on every compiler (the total depends
     # on each compiler's own temporaries, so it is matched by shape).
     assert re.search(

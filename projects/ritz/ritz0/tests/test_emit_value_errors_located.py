@@ -63,7 +63,7 @@ GENERIC_FN_VALUE = "`id` is generic, so it can't be used as a value: call it"
 
 # row -> (refused program with `^`, message, corrected program)
 ROWS = {
-    # A field on a scalar.  The checker's _refuse_primitive_member (#4155)
+    # A field on a scalar.  The checker's _refuse_primitive_member
     # refuses it before _emit_field_access's raise is reached.
     "field_on_scalar": ("""\
 fn main() -> i32
@@ -79,7 +79,7 @@ fn main() -> i32
     let b = a.x
     0
 """),
-    # A tuple index on a scalar: refused by the checker too (#4155).
+    # A tuple index on a scalar: refused by the checker too.
     "tuple_field_on_scalar": ("""\
 fn main() -> i32
     let a: i64 = 1
@@ -92,7 +92,7 @@ fn main() -> i32
     0
 """),
     # A field store whose target isn't a struct: refused by the checker
-    # (#4155) before _emit_stmt_inner's raise.
+    # before _emit_stmt_inner's raise.
     "field_assign_on_scalar": ("""\
 fn main() -> i32
     var a: i64 = 1
@@ -260,7 +260,7 @@ fn main() -> i32
     let p = P { x: 1, y: 2 }
     0
 """),
-    # AGAST #4655: a generic instance's literal, and the built-in Span's.
+    # A generic instance's literal, and the built-in Span's.
     # ritz1 dropped the field and compiled each.
     "struct_lit_generic_unknown_field": ("""\
 struct H<T>
@@ -334,7 +334,7 @@ fn main() -> i32
     let p = heap P { x: 1 }
     0
 """),
-    # A generic fn named as a value (AGAST #4661): a template has no
+    # A generic fn named as a value: a template has no
     # address, so only a call names it.  ritz0's name resolver said "Unknown
     # identifier: id", though `id` is declared; ritz1 emitted a reference to
     # the uninstantiated template.  `id<i32>` as a value doesn't parse.
@@ -374,7 +374,7 @@ fn g(x: i32) -> i32
 
 
 # ritz0 alone: no row reaches the user as a traceback, and each corrected
-# program still compiles.  One case each, a loop over ROWS (AGAST #4654: the
+# program still compiles.  One case each, a loop over ROWS (the
 # message and its place are test_every_compiler_says_it_there's, batched).
 @pytest.mark.integration
 def test_user_error_is_located_not_a_traceback(tmp_path):
@@ -401,14 +401,14 @@ def test_corrected_program_still_compiles(tmp_path):
     assert not bad, "\n".join(bad)
 
 
-# AGAST #4654 / #4665: every compiler refuses each row with ritz0's words,
+# Every compiler refuses each row with ritz0's words,
 # at the `^`.  ritz1 named an emitter failure ("ritz1 cannot emit: unhandled
 # EXPR_MEMBER") or a later, unrelated fault, or compiled the row.  A row
 # listed here is a known ritz1 gap: a strict xfail.
 RITZ1_GAPS = {}
 
 
-# AGAST #4665: refusals ritz1 reported under another, later cause, because
+# Refusals ritz1 reported under another, later cause, because
 # Sema ran its value checks before it resolved the names (or folded the
 # constants) involved.  ritz0's rows: test_checker_corpus_gaps.py,
 # test_async_poll_typing.py and test_implicit_narrowing.py, which test
@@ -462,7 +462,7 @@ WRONG_CAUSE = {
 }
 
 
-# AGAST #4657: forms ritz1 compiled, or said as an emitter failure.  `?` on a
+# Forms ritz1 compiled, or said as an emitter failure.  `?` on a
 # struct or a pointer (ritz1 refused only a scalar); a tuple pattern naming
 # too many or too few, of a local or a call; each x86 / SIMD intrinsic's
 # operands and arity (ritz1 took a scalar for a v2i64, and said "ritz1 cannot
@@ -520,7 +520,7 @@ def test_every_compiler_says_it_there(tmp_path, compiler):
     assert_refusals(compiler, tmp_path, rows, {} if compiler == "ritz0" else RITZ1_GAPS)
 
 
-# AGAST #4657: ritz1 said "Unknown function: xgetbv".  XCR0's x87 and SSE
+# ritz1 said "Unknown function: xgetbv".  XCR0's x87 and SSE
 # bits are set wherever the OS saves SSE state, as every x86-64 Linux does.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
@@ -529,7 +529,7 @@ def test_every_compiler_runs_xgetbv(tmp_path, compiler):
         "xcr0_x87_sse": ("fn main() -> i32\n    let x: u64 = xgetbv(0)\n    (x & 3) as i32\n", 3)})
 
 
-# The cause is the only error: before #4665 ritz1 also said the later fault
+# The cause is the only error: ritz1 does not also say the later fault
 # ("statement has no effect", "operand of `not` must be bool") at the place.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", [c for c in COMPILERS if c != "ritz0"])
@@ -558,7 +558,7 @@ def test_ritz1_compiles_each_corrected_program(tmp_path, compiler):
 def test_no_bare_value_error_left_in_the_emitter():
     """LARB review/5 N4: every site is a SourceError or an InternalError."""
     here = Path(__file__).parents[1]
-    # The emitter split moves code into emitter/*.py (AGAST #1826).
+    # The emitter split moves code into emitter/*.py.
     sources = [here / "emitter_llvmlite.py"] + [
         p for p in sorted((here / "emitter").glob("*.py")) if not p.name.startswith("test_")]
     for path in sources:
@@ -571,6 +571,6 @@ def test_internal_error_is_not_dressed_as_a_user_error():
     from emitter_llvmlite import EmitError, InternalError, SourceError
     assert not issubclass(InternalError, EmitError)
     # Both stay ValueErrors: `except ValueError` fallbacks (an lvalue address
-    # before spilling an rvalue) must behave as they did before #1390.
+    # before spilling an rvalue) must keep behaving as ValueErrors.
     assert issubclass(InternalError, ValueError)
     assert issubclass(SourceError, ValueError) and issubclass(SourceError, EmitError)

@@ -41,7 +41,7 @@ pub fn main() -> i32
         return 1
     0
 """,
-    # #2597: two `*E` struct pointers
+    # Two `*E` struct pointers
     "struct": """\
 struct E
     a: i64
@@ -77,7 +77,7 @@ pub fn main() -> i32
     0
 """,
     # reference parameters, which ritz1 may hold as `ptr`, not i64: a
-    # reference has no distance (#3037, LARB R16), so the cast gives one
+    # reference has no distance (LARB R16), so the cast gives one
     "refs": """\
 fn dist(q: @i32, p: @i32) -> i64
     (q as *i32) - (p as *i32)
@@ -88,7 +88,7 @@ pub fn main() -> i32
         return 1
     0
 """,
-    # an `@&` operand, which ritz1 holds as `ptr`, not i64 (#1754), cast
+    # an `@&` operand, which ritz1 holds as `ptr`, not i64, cast
     "mut_ref": """\
 fn back(q: @&i32) -> i64
     let p: *i32 = q as *i32
@@ -150,10 +150,10 @@ def test_pointer_difference_counts_elements(tmp_path, compiler, name):
     assert _run(compiler, tmp_path, f"ptrdiff_{name}", PROGRAMS[name]) == 0
 
 
-# Two pointee types have no common element to count in (#2957): ritz0 refuses
+# Two pointee types have no common element to count in: ritz0 refuses
 # it, located, and ritz1 counted in the left's elements.  The type is the one
 # LLVM sees, so `*u8 - *i8` above is one type.  A reference operand is refused
-# before the types are compared (#3037, LARB R16; test_ref_arith_refused.py).
+# before the types are compared (LARB R16; test_ref_arith_refused.py).
 MIXED = {
     "ptr": ("""\
 pub fn main() -> i32

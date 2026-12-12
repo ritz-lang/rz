@@ -41,7 +41,7 @@ from ritz0_inproc import run_ritz0
 from test_table_rows import Refused, Row, Run
 from test_typing_pass_only import compile_typing_only
 
-# AGAST #2806: each test's rows share one compile per compiler (batching.py).
+# Each test's rows share one compile per compiler (batching.py).
 pytestmark = pytest.mark.batched
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
@@ -59,7 +59,7 @@ _STRVIEW = "a StrView is not a `*u8`: write `.ptr` if you know it is NUL-termina
 _STRING = "a String is not a `*u8`: write `s.as_ptr()`"
 _IMPORT_STRING = "import ritzlib.string\n"
 _MAKE_STRING = 'var s: String = string_from("A")'
-# AGAST #4694: a bare `"..."` is always a `StrView`; a `*u8` slot never takes
+# A bare `"..."` is always a `StrView`; a `*u8` slot never takes
 # one, wherever that slot is. ritz0's `_refuse_strview_literal_as_ptr` and
 # ritz1's `lit_refuse_string_as_ptr` (literal_slot.ritz) give the same words.
 _PTR_LITERAL = ('a string literal is a `StrView`; a `*u8` slot takes '
@@ -89,7 +89,7 @@ REJECTED = {
     "strview_element": (_fn("s: StrView", "let a: [1]*u8 = [s]\n0"), 2, 22, _STRVIEW),
     "strview_element_assign": (_fn("s: StrView", "var a: [1]*u8 = [null]\na[0] = s\n0"),
                                3, 12, _STRVIEW),
-    # `c"A"`, not `"A"` (AGAST #4694): the other arm's literal would else be
+    # `c"A"`, not `"A"`: the other arm's literal would else be
     # refused first (the same slot refuses both), masking the StrView arm
     # this row means to test.
     "strview_arm": (_fn("s: StrView, n: i64", 'let p: *u8 = if n > 0\n    c"A"\nelse\n    s\n0'),
@@ -152,7 +152,7 @@ REJECTED = {
     "fit_i64_hex": (_fn("", "let a: i64 = 0xF000000000000000\n0"), 2, 18,
                     _fits(17293822569102704640, "i64")),
     "fit_u64_negative": (_fn("", "let a: u64 = -1\n0"), 2, 18, _fits(-1, "u64")),
-    # AGAST #2138: ritz1 holds a literal as an i64, so 2^63.. reads negative and
+    # ritz1 holds a literal as an i64, so 2^63.. reads negative and
     # -(2^63 + 1).. reads positive. Both are refused, and named as written.
     "fit_i64_two_63": (_fn("", "let a: i64 = 9223372036854775808\n0"), 2, 18,
                        _fits(9223372036854775808, "i64")),
@@ -164,7 +164,7 @@ REJECTED = {
                               _fits(-9223372036854775809, "u64")),
     "fit_i32_below_i64_min": (_fn("", "let a: i32 = -9223372036854775809\n0"), 2, 18,
                               _fits(-9223372036854775809, "i32")),
-    # AGAST #3083: ritz1 read 2^64.. mod 2^64, so these were 0, 10 and -1. A literal
+    # ritz1 read 2^64.. mod 2^64, so these were 0, 10 and -1. A literal
     # past u64 fits nothing, in any base, and is named in decimal as ritz0 does.
     "fit_u64_two_64": (_fn("", "let a: u64 = 18446744073709551616\n0"), 2, 18,
                        _fits(18446744073709551616, "u64")),
@@ -198,7 +198,7 @@ REJECTED = {
     "narrow_fill": (_fn("k: i64", "let a: [2]u8 = [k; 2]\n0"), 2, 21, "implicit narrowing"),
     "narrow_element_var": (_fn("k: i32", "var a: [2]u8 = [k, 1]\n0"), 2, 21, "implicit narrowing"),
 
-    # AGAST #4694: a bare `"..."` in a `*u8` slot, wherever that slot is.
+    # A bare `"..."` in a `*u8` slot, wherever that slot is.
     # Each location is measured against the current emitter (ritz0 and ritz1
     # agree, test_string_literal_slots' own compile-and-check).
     "ptr_let": ('fn main() -> i32\n    let p: *u8 = "A"\n    *p as i32\n', 2, 18, _PTR_LITERAL),
@@ -280,7 +280,7 @@ def _first(ret_body):
 ACCEPTED = {
     # Every `c"..."` literal is stored NUL-terminated, and fits a `*u8` slot
     # wherever one of the moved-to-REJECTED `ptr_*` rows above once took a
-    # bare `"..."` there (AGAST #4694).
+    # bare `"..."` there.
     "const_cstr": ('const P: *u8 = c"A"\nfn main() -> i32\n    *P as i32\n', 65),
     "strview_ptr_is_terminated": ('fn main() -> i32\n    let s: StrView = "AB"\n'
                                   "    *(s.ptr + 2) as i32\n", 0),
@@ -306,12 +306,12 @@ ACCEPTED = {
                     "    (a >> 60) as i32\n", 15),
     "fit_i64_min": ("fn main() -> i32\n    let b: i64 = -9223372036854775808\n    if b < 0\n"
                     "        return 3\n    0\n", 3),
-    # AGAST #2138: the u64 controls, in decimal, and i64's own edge.
+    # The u64 controls, in decimal, and i64's own edge.
     "fit_u64_two_63": ("fn main() -> i32\n    let a: u64 = 9223372036854775808\n"
                        "    (a >> 63) as i32\n", 1),
     "fit_u64_max": ("fn main() -> i32\n    let a: u64 = 18446744073709551615\n"
                     "    (a >> 60) as i32\n", 15),
-    # AGAST #3083: u64::MAX in hex is the last literal that doesn't overflow.
+    # u64::MAX in hex is the last literal that doesn't overflow.
     "fit_u64_hex_max": ("fn main() -> i32\n    let a: u64 = 0xFFFFFFFFFFFFFFFF\n"
                         "    (a >> 60) as i32\n", 15),
     "fit_i64_max": ("fn main() -> i32\n    let a: i64 = 9223372036854775807\n"
@@ -331,18 +331,18 @@ ACCEPTED = {
     "element_widens": ("fn main() -> i32\n    let k: u8 = 7\n    let a: [1]i64 = [k as i64]\n"
                        "    a[0] as i32\n", 7),
     # A global and a const array element are slots too: ritz1 points them at the
-    # literal's own `@.str` (#2357). The `c"..."` spelling of both is the same
-    # `*u8` (AGAST #3051); a bare `"..."` there is now `ptr_global` /
-    # `ptr_const_element` above (AGAST #4694).
+    # literal's own `@.str`. The `c"..."` spelling of both is the same
+    # `*u8`; a bare `"..."` there is now `ptr_global` /
+    # `ptr_const_element` above.
     "global_c": ('var G: *u8 = c"A"\nfn main() -> i32\n    *G as i32\n', 65),
     "const_element_c": ('const A: [2]*u8 = [c"A", c"B"]\nfn main() -> i32\n    *A[1] as i32\n', 66),
 }
 
 
-# An N-D initialiser's leaves are slots too (ritz1: AGAST #3377).
+# An N-D initialiser's leaves are slots too.
 REJECTED["fit_element_nested"] = (_fn("", "let a: [1][2]u8 = [ [1, 300] ]\n0"), 2, 29, _fits(300, "u8"))
 
-# AGAST #4694, #4779: a bare `"..."` in a `*u8` slot that only a variant's
+# A bare `"..."` in a `*u8` slot that only a variant's
 # scalar payload (a user enum's or Option's), a call through a fn pointer a
 # struct field holds, or an explicit generic instantiation's argument gives it.
 REJECTED.update({
@@ -359,7 +359,7 @@ REJECTED.update({
                        '    let p: *u8 = id<*u8>("A")\n    *p as i32\n', 4, 26, _PTR_LITERAL),
 })
 
-# AGAST #3440 (R62): a `c"..."` is a bare `*u8`, so it fits no `{ ptr, len }`
+# (R62): a `c"..."` is a bare `*u8`, so it fits no `{ ptr, len }`
 # slot. ritz0 gave `.len` 120 with ritzlib.span imported and a traceback without;
 # ritz1 stored an i64 as the struct, which clang refused. Only `"..."` fits.
 _SPAN = "import ritzlib.span\n"
@@ -383,21 +383,21 @@ REJECTED.update({
     "cstr_span_field": ("struct H\n    s: Span<u8>\n" + _fn("", 'let h = H { s: c"abc" }\nh.s.len'),
                         4, 20, _not_a("Span<u8>")),
     "cstr_strview_let": (_fn("", 'let s: StrView = c"abc"\ns.len'), 2, 22, _not_a("StrView")),
-    # AGAST #3766: a UFCS helper's receiver is its first param, so the literal
+    # A UFCS helper's receiver is its first param, so the literal
     # meets the one after it: `StrView.cmp(self, other: StrView)`'s `other`.
     "cstr_strview_ufcs_arg": (_fn("v: StrView", 'v.cmp(c"abc") as i64'), 2, 11, _not_a("StrView")),
 })
 
-# AGAST #3766: ritz1 matched a UFCS method's arguments from the helper's first
+# ritz1 matched a UFCS method's arguments from the helper's first
 # param when it wasn't named `self`, so `StrView.cmp_cstr(s: StrView, cstr: *u8)`
 # met `c"abc"` with its StrView receiver param and refused it, failing all of
 # ritzlib/tests/test_strview.ritz. Compiled, not run: a one-file link has no
 # ritzlib.strview, and ritz0 resolves no free `strview_*` helper of a test's own.
-# #4639 deleted cmp_cstr and #4688 eq_cstr; eq(self, b: StrView) is the live form.
+# There is no cmp_cstr or eq_cstr; eq(self, b: StrView) is the live form.
 _UFCS_RECEIVER = ('fn main() -> i32\n    let v: StrView = "abc"\n'
                   '    if v.eq("abc")\n        return 0\n    1\n')
 
-# AGAST #3483 (R62): in a `Span<u8>` slot a `"..."` literal is a `Span<u8>` of its
+# (R62): in a `Span<u8>` slot a `"..."` literal is a `Span<u8>` of its
 # bytes. Each slot checks the length and every byte, past an escape, and exits 42.
 _SPAN_BYTES = ("    if s.len != 3\n        return 1\n"
                "    if s[0] != 97 or s[1] != 9 or s[2] != 99\n        return 2\n    42\n")
@@ -409,28 +409,28 @@ ACCEPTED.update({
                     "fn main() -> i32\n    let s = g()\n" + _SPAN_BYTES, 42),
 })
 
-# AGAST #3441 (R49): only a `"..."` literal fits a `Span<u8>` slot; a StrView
+# (R49): only a `"..."` literal fits a `Span<u8>` slot; a StrView
 # value never converts. ritz1 let the StrView / Span$u8 layout pair through.
 _DECLARED = "`s` is declared `Span$u8` but its initialiser is a `StrView`"
 _RETURNED = "the fn is declared `-> Span$u8` but its return value is a `StrView`"
 REJECTED.update({
     "strview_span_let": (_fn("v: StrView", "let s: Span<u8> = v\ns.len"), 2, 5, _DECLARED),
-    # AGAST #3579: a local inferred from a literal is a StrView value, not the literal.
+    # A local inferred from a literal is a StrView value, not the literal.
     "strview_span_inferred_local": (_fn("", 'let v = "abc"\nlet s: Span<u8> = v\ns.len'),
                                     3, 5, _DECLARED),
     "strview_span_arg": ("fn take(s: Span<u8>) -> i64\n    s.len\n" + _fn("v: StrView", "take(v)"),
                          4, 10, "parameter `s` is declared `Span$u8` but its argument is a `StrView`"),
     "strview_span_return": (_fn("v: StrView", "return v", "Span<u8>"), 2, 5, _RETURNED),
     "strview_span_tail": (_fn("v: StrView", "v", "Span<u8>"), 2, 5, _RETURNED),
-    # AGAST #3483 (R62): nor does a String.
+    # (R62): nor does a String.
     "string_span_let": (_IMPORT_STRING + _fn("", f"{_MAKE_STRING}\nlet t: Span<u8> = s\nt.len"),
                         4, 5, "`t` is declared `Span$u8` but its initialiser is a `String`"),
-    # AGAST #3563: nor into a struct-literal field, at a let or a tail. ritz1 stored it.
+    # Nor into a struct-literal field, at a let or a tail. ritz1 stored it.
     "strview_span_field": ("struct H\n    s: Span<u8>\n" + _fn("v: StrView", "let h = H { s: v }\nh.s.len"),
                            4, 20, "field `s` of `H` is `Span<u8>`, not `StrView`"),
     "strview_span_field_tail": ("struct H\n    s: Span<u8>\n" + _fn("v: StrView", "H { s: v }", "H"),
                                 4, 12, "field `s` of `H` is `Span<u8>`, not `StrView`"),
-    # AGAST #3428: nor another instance of the field's own generic struct.  An
+    # Nor another instance of the field's own generic struct.  An
     # instance is named mangled on each side, as ritz0 names it; only the
     # built-in `Span<u8>` is spelled as written (ritz1 printed `Box2<u8>`).
     "other_instance_field": ("struct Box2<X>\n    v: X\nstruct Outer\n    b: Box2<u8>\n"
@@ -438,7 +438,7 @@ REJECTED.update({
                              6, 24, "field `b` of `Outer` is `Box2$u8`, not `Box2$i64`"),
 })
 
-# AGAST #3564: nor does a `Span<u8>` value fit a StrView slot. ritz1 kept that
+# Nor does a `Span<u8>` value fit a StrView slot. ritz1 kept that
 # way open for a local bound to a `"..."`, which it typed `Span$u8`.
 _SV_RETURNED = "the fn is declared `-> StrView` but its return value is a `Span$u8`"
 REJECTED.update({
@@ -452,7 +452,7 @@ REJECTED.update({
                            4, 20, "field `s` of `H` is `StrView`, not `Span$u8`"),
 })
 
-# AGAST #6291: nor does an enum value fit a struct field, from a local, a call
+# Nor does an enum value fit a struct field, from a local, a call
 # or another struct's field.  ritz1 stored the `Option$StrView` as a StrView.
 _W_PICK = 'struct W\n    s: StrView\nstruct P\n    o: Option<StrView>\nfn pick() -> Option<StrView>\n    Some("ab")\n'
 _NOT_OPTION = "field `s` of `W` is `StrView`, not `Option$StrView`"
@@ -472,7 +472,7 @@ ACCEPTED["literal_local_strview_slots"] = (
     "    (s.len + take(a) + r().len + t().len + h.s.len + take(b) + take(c)) as i32\n",
     4 + 4 + 2 + 3 + 4 + 4 + 4)
 
-# AGAST #3580: StrView is built in, so the rule can't lean on ritzlib.strview.
+# StrView is built in, so the rule can't lean on ritzlib.strview.
 # Without it ritz0 typed the literal as a bare `{ ptr, len }`, which no struct
 # check could name: it compiled a fn main doesn't call, and crashed ("Cannot
 # determine struct type for value", no location) on one it does. No _PRELUDE,
@@ -486,7 +486,7 @@ NO_IMPORT_REJECTED = {
 }
 
 # Shapes ritz1 refuses with an error of its own, whatever the literal: it lowers
-# no tuple type and no `await`. `c"A"`, not `"A"` (AGAST #4694): a tuple
+# no tuple type and no `await`. `c"A"`, not `"A"`: a tuple
 # element's `*u8` slot is as unforgiving of a bare literal as any other.
 RITZ0_ACCEPTED = {
     "tuple_element": ('fn main() -> i32\n    let t: (i32, *u8) = (1, c"A")\n    *t.1 as i32\n', 65),
@@ -494,7 +494,7 @@ RITZ0_ACCEPTED = {
 
 # Compiled, not run: nothing to link `take` against, and a one-file link has no
 # ritzlib.string to call. A literal that stayed a StrView is refused, so this is
-# the extern slot's own test. `c"A"` (AGAST #4694): an `extern fn`'s `*u8`
+# the extern slot's own test. `c"A"`: an `extern fn`'s `*u8`
 # param is exactly the C-interop boundary a bare literal never fills.
 # `await` outside an async fn is the poll loop, which passes the arguments itself.
 _ASYNC_ARG = 'async fn g(p: *u8) -> i32\n    *p as i32\nfn main() -> i32\n    await g(c"A")\n'
@@ -508,14 +508,14 @@ def _emit(compiler, src, ll, work, roots):
     if compiler == "ritz0":
         return run_ritz0([str(src), "-o", str(ll)], cwd=work, env=env, timeout=300)
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     return subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=work,
                           env=env, capture_output=True, text=True, timeout=300)
 
 
 def _compile(request, compiler, tmp_path, source, prelude=_PRELUDE):
-    batching.per_row()  # AGAST #2806
+    batching.per_row()
     src = tmp_path / "unit.ritz"
     src.write_text(prelude + source)
     ll = tmp_path / "unit.ll"
@@ -564,7 +564,7 @@ def _refusal(request, compiler, tmp_path, source, line, col, prelude=_PRELUDE):
 def _assert_runs(request, compiler, tmp_path, name, source, code):
     if compiler != "ritz0":
         request.getfixturevalue("ritz1_bin")
-    got = batching.run(compiler, _PRELUDE + source, _batch_build, compile=_batch_compile,  # #2806
+    got = batching.run(compiler, _PRELUDE + source, _batch_build, compile=_batch_compile,
                        filename="unit.ritz")
     if got is not None:
         assert got == code, f"{compiler}, {name}"
@@ -577,9 +577,9 @@ def _assert_runs(request, compiler, tmp_path, name, source, code):
     assert subprocess.run([str(exe)], timeout=60).returncode == code, f"{compiler}, {name}"
 
 
-# AGAST #3505: ritz1's implicit-narrowing check runs on Sema, before
+# ritz1's implicit-narrowing check runs on Sema, before
 # emission, and any Sema error stops the compile there.  An `if` whose literal
-# arms are i64 (#1445) and do not all fit is refused as a narrowing first, at
+# arms are i64 and do not all fit is refused as a narrowing first, at
 # the `let`, so literal_slot's per-arm error (which ritz0 reports) is no
 # longer reached.  Same row, ritz1's first refusal.
 SEMA_FIRST = {
@@ -641,7 +641,7 @@ def test_ritz0_only_accepted(request, tmp_path, name):
 
 # The typing pass has its own wording (a default compile prints the emitter's
 # where both refuse). Generic sites only. The `ptr_*` rows moved to REJECTED
-# (AGAST #4694) still pass the typing pass alone: `_slot_string_type` still
+# still pass the typing pass alone: `_slot_string_type` still
 # types a literal `*u8` in a `*u8` slot for its own bookkeeping, and only the
 # emitter's `_literal_into_slot` refuses it outright (test_typed_pass.py's
 # `test_a_string_literal_in_a_u8_ptr_slot_is_a_u8_ptr`  has the same split).
@@ -656,7 +656,7 @@ def _type_check(tmp_path, source):
     src = tmp_path / "unit.ritz"
     src.write_text(_PRELUDE + source)
     # Every pass but emission: a default compile reports the typing pass's
-    # errors after the emitter's, whose words win where both refuse (#4260).
+    # errors after the emitter's, whose words win where both refuse.
     return compile_typing_only(src, tmp_path / "unit.ll",
                                ritz_path=f"{RITZ_ROOT}:{tmp_path}")
 
@@ -665,7 +665,7 @@ def _type_check_wrong(here, accepted, name):
     """Why the typing pass gets the row wrong, or None."""
     here.mkdir()
     if accepted:
-        # `strview_slot` lives in ACCEPTED; the `ptr_*` rows (AGAST #4694)
+        # `strview_slot` lives in ACCEPTED; the `ptr_*` rows
         # moved to REJECTED when the emitter started refusing them, but the
         # typing pass alone still takes the literal, so their source is read
         # from wherever the name actually lives.

@@ -110,7 +110,7 @@ struct T
 {BODIES[form]}{tail}"""
 
 
-# AGAST #3977 (folded in): a bare `g[i]` of a `[N]bool`, not only a field
+# (folded in): a bare `g[i]` of a `[N]bool`, not only a field
 # of an `[N]S`.  bs[0] is false, bs[1] true.
 BOOL_ARRAY_BODY = """\
     if bs[i]

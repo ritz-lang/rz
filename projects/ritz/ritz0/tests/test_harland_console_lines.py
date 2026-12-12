@@ -38,7 +38,7 @@ import pytest
 from ritz0_inproc import run_ritz0
 from test_ritz1_builtin_struct_shadow import RITZ1_BIN, RITZ_ROOT, RITZ_START
 
-# It compiles and runs programs under all three compilers below (AGAST #1805),
+# It compiles and runs programs under all three compilers below,
 # so the module is integration.
 pytestmark = [
     pytest.mark.integration,
@@ -217,7 +217,7 @@ def _read_whole_lines(exe: Path) -> bytes:
 
 def test_a_console_line_is_one_write_and_one_take(tmp_path):
     # The tools: the received line and the error line are one interpolated
-    # print each, which the print builtin buffers and writes once (#5054).
+    # print each, which the print builtin buffers and writes once.
     received = _fn_body(NETTOOLS / "net_tool.ritz", "print_received")
     assert received.count("print(") == 2, received
     assert "LineBuf" not in received and "line.flush()" not in received, received
@@ -231,14 +231,14 @@ def test_a_console_line_is_one_write_and_one_take(tmp_path):
     for name in ("print_ping_reply(", "print_ping_timeout(", "print_ping_summary("):
         assert name in ping, f"ping prints its line in pieces (no {name})"
     assert not re.search(r'\bprint\("(from|reply from) ', ping), "ping.ritz"
-    # #5087's ping lines are one plain print each too (#5054 superseded the
-    # LineBuf they were first written against).
+    # ping's lines are one plain print each too, with no LineBuf
+    # hand-assembly.
     for name in ("print_ping_reply", "print_ping_timeout", "print_ping_summary"):
         body = _fn_body(NETTOOLS / "net_tool.ritz", name)
         assert body.count("print(") == 1, body
         assert "LineBuf" not in body and "line.flush()" not in body, body
 
-    # netd: every line it prints is a plain print (buffered once by #5054);
+    # netd: every line it prints is a plain print (buffered once);
     # no LineBuf hand-assembly remains.
     netd = (PROJECTS / "harland" / "system" / "src" / "netd.ritz").read_text()
     assert "LineBuf" not in netd and "format_into" not in netd, \
@@ -259,7 +259,7 @@ def test_a_console_line_is_one_write_and_one_take(tmp_path):
     assert sum("serial_buffer_write(" in ln for ln in inside) == 1, put
     assert "serial_drain_output()" in inside, put
 
-    # The builtin's lowering (#5054), under every compiler: the pieces append
+    # The builtin's lowering, under every compiler: the pieces append
     # through a helper that holds no syscall, the flush is the one write, and
     # main itself writes nothing.
     for compiler in COMPILERS:

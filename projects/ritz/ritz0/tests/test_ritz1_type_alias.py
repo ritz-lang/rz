@@ -186,7 +186,7 @@ pub fn main() -> i32
     return twice(make_code(1)) + 1
 """
 
-# AGAST #3030: an alias of a tuple type is the tuple's struct.  The alias
+# An alias of a tuple type is the tuple's struct.  The alias
 # makes the driver parse twice, and the second pass must declare the tuple
 # struct again (it read "`p` is a `tuple_i32_i32`, which names no declared
 # struct" / "unhandled EXPR_MEMBER").

@@ -75,7 +75,7 @@ def test_a_fresh_lock_keeps_a_dir_whose_own_mtime_is_old(tmp_path):
 
 
 def test_a_future_mtime_is_stale_not_forever_fresh(tmp_path):
-    # bangerang, #4274: gate-queue tests set mtimes into the future, and
+    # gate-queue tests set mtimes into the future, and
     # pytest-4530 (83k inodes, idle 1h+) looked recent to every age sweep.
     # A dir or .lock dated over a minute ahead counts as stale.
     d1 = _basetemp(tmp_path, "pytest-1", -2)

@@ -193,7 +193,7 @@ def test_default_ports_are_kernel_picked_distinct_and_not_the_old_fixed_set():
     # Kernel-picked means inside the ephemeral range.  Never re-bind them to
     # check they are "still free": that is a TOCTOU race any other process
     # (another xdist worker, another room) can win between the pick and the
-    # bind, failing with EADDRINUSE on unrelated commits (#4124).
+    # bind, failing with EADDRINUSE on unrelated commits.
     ephemeral = _ephemeral_range()
     assert all(p in ephemeral for p in ports.values()), (ports, ephemeral)
 

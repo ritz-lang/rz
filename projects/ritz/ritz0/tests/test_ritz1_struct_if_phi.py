@@ -207,7 +207,7 @@ pub fn main() -> i32
 # A tail `if` whose arms are both matches over struct arms: only the
 # matches' published type can type the outer phi. Before it, a scalar statement `if` in the same
 # struct-returning fn must keep its i64 phi; and a tagged-enum fn's tail `if`
-# (ritz-task-133) is still typed by the fn's return.
+# is still typed by the fn's return.
 MATCH_ARM = """\
 struct B
     w: i32

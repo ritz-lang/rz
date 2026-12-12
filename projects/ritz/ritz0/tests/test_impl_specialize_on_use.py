@@ -71,7 +71,7 @@ fn main() -> i32
     let w = W<Res> { v: Res { h: 1 } }
     w.three()
 """, 3),
-    # The ticket's #3341 row: Cell<i32>.wrap names Cell<Cell<i32>>, whose
+    # Cell<i32>.wrap names Cell<Cell<i32>>, whose
     # `wrap` nothing calls, so instantiation stops there.
     "wrap_names_no_deeper_instance": ("""\
 struct Cell<T>
@@ -147,7 +147,7 @@ fn main() -> i32
     9
 """, 9),
     # A generic method's concrete return type (goliath's Groups.get, AGAST
-    # #5996): its nested payload binding `w` is a W<u8>, so `w.take()` is
+    # Its nested payload binding `w` is a W<u8>, so `w.take()` is
     # W<u8>'s, not W<Res>'s, which would move a Res out of a reference.
     "payload_of_a_concrete_nested_result": (MOVE_ONLY + W + """\
 impl<T> W<T>

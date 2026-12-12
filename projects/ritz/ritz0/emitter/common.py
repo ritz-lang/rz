@@ -116,7 +116,7 @@ def has_no_value(val) -> bool:
     return val is ir.Undefined or isinstance(val, NoValue)
 
 
-# Volatile / atomic memory builtins (AGAST #1879): name -> (arity, rmw op).
+# Volatile / atomic memory builtins: name -> (arity, rmw op).
 MEM_BUILTINS = {
     'volatile_load': (1, None),
     'volatile_store': (2, None),
@@ -159,7 +159,7 @@ def _is_float_lit_operand(expr) -> bool:
     """
     while isinstance(expr, rast.UnaryOp) and expr.op == '-':
         expr = expr.operand
-    # AGAST #3607: literals only, `0.0 - 7.0`, is a literal too (the
+    # literals only, `0.0 - 7.0`, is a literal too (the
     # checker's FloatLitType): it takes the other side's width.
     if isinstance(expr, rast.BinOp) and expr.op in ('+', '-', '*', '/'):
         return _is_float_lit_operand(expr.left) and _is_float_lit_operand(expr.right)

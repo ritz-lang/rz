@@ -86,7 +86,7 @@ def classify_test_file(returncode: int, stdout: str) -> tuple[str, int, int]:
     if returncode != 0 or not seen:
         return "error", passed, failed
     # Zero passes is "empty" only when nothing else ran either: a file whose
-    # only tests skipped is not a file with no tests (#5231).
+    # only tests skipped is not a file with no tests.
     if passed == 0 and skipped == 0:
         return "empty", passed, failed
     return "pass", passed, failed
@@ -441,7 +441,7 @@ def run_test_file(tfile: Path, pkg_dir: Path, test_env: dict,
         print(f"    ✗ {tfile.name} — {err_first}{suffix}")
     elif status == "fail":
         # Compiled and ran but some tests failed: name each one and how it
-        # failed (AGAST #4052), from the report's "Failures:" block.
+        # failed, from the report's "Failures:" block.
         print(f"    ✗ {tfile.name} — {file_passed} passed, {file_failed} failed"
               f"{skip_note}{suffix}")
         _print_slow_tests(slow)
@@ -457,7 +457,7 @@ _DID_NOT_BUILD = re.compile(r"^\s*- .*?: did not build: (.+)$")
 _HARNESS_SUMMARY_LINE = re.compile(r"^\s*\d+ passed, \d+ failed")
 # Long enough for an absolute path plus the message: the harness's reason
 # names the file absolutely, and under a gate tree's pytest tmpdir the path
-# alone passed the old 200-char cut, dropping the diagnostic (AGAST #2210).
+# alone passed the old 200-char cut, dropping the diagnostic.
 _REASON_MAX = 1000
 
 
@@ -575,7 +575,7 @@ def test_run_dir(pkg_dir: Path, config: dict, out_dir: Path) -> Path:
             wanted[entry.name] = str(entry)
     for name, target in wanted.items():
         _replace_symlink(run_dir / name, target)
-    for stale in run_dir.iterdir():   # entries the package no longer has
+    for stale in run_dir.iterdir():   # entries the package does not have
         if stale.is_symlink() and stale.name not in wanted:
             stale.unlink(missing_ok=True)
     return run_dir
@@ -630,14 +630,14 @@ def run_tests(pkg_dir: Path, config: dict, compiler: str = "ritz0",
         print(f"  🧪 Running {len(ritz_tests)} .ritz test file(s)...")
         # ritz0 --test compiles a test-harness binary and then EXECUTES it.
         # We run files ONE AT A TIME rather than passing all files to a single
-        # ritz0 invocation: a single shared 5-minute deadline used to be enough
-        # to kill the whole suite when any one file (e.g. ed25519, p256) was
+        # ritz0 invocation: a single shared 5-minute deadline could
+        # kill the whole suite when any one file (e.g. ed25519, p256) was
         # slow to optimize, AND a single compile-time failure (e.g. an unknown
         # intrinsic) would terminate the batch before later files could run.
         # Per-file invocations cost a bit more on Python startup but give
         # accurate aggregate results and let one bad file fail in isolation.
         # (`rz test --all -j N` runs these same per-file units concurrently
-        # across the workspace via --unit-file; AGAST #1809.)
+        # across the workspace via --unit-file.)
         test_env = test_env_for_files(use_cache)
         timeout = per_file_timeout()
         t0 = time.perf_counter()
@@ -649,8 +649,8 @@ def run_tests(pkg_dir: Path, config: dict, compiler: str = "ritz0",
             all_passed = False
         print(summarize_file_outcomes(outcomes, suite_ms=suite_ms))
 
-    # Replay every fuzz target's corpus and crash files, with no mutation
-    # (AGAST #5230). A misbehaving stored input fails the package just as a
+    # Replay every fuzz target's corpus and crash files, with no mutation.
+    # A misbehaving stored input fails the package just as a
     # failing test does; the campaign itself runs through `rz fuzz`.
     if has_fuzz_targets(pkg_dir):
         tests_found = True
@@ -659,8 +659,8 @@ def run_tests(pkg_dir: Path, config: dict, compiler: str = "ritz0",
         if not replay_fuzz(pkg_dir, compiler):
             all_passed = False
 
-    # Run every [[bench]] once, untimed (AGAST #5249). A bench that no longer
-    # builds, or traps, fails the package as a failing test does; the timing
+    # Run every [[bench]] once, untimed. A bench that fails to
+    # build, or traps, fails the package as a failing test does; the timing
     # itself is `rz bench`'s.
     if has_bench_files(pkg_dir):
         tests_found = True
@@ -773,7 +773,7 @@ def replay_fuzz(pkg_dir: Path, compiler: str = "ritz0") -> bool:
     return ok
 
 
-# --- `rz test --all -j N` units (AGAST #1809) ------------------------------
+# --- `rz test --all -j N` units ------------------------------
 #
 # The workspace `rz` schedules a package's test run as independent units on
 # one bounded worker pool, so files from different packages (and different

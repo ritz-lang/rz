@@ -38,12 +38,12 @@ fn main() -> i32
 """
 
 # A void arm next to a StrView-valued arm (`Some(s) => s` / `None => say(0)`)
-# was the second shape this bug reached: before the fix it typed a `%StrView`
-# phi whose incoming value from the void arm was %.0.  It is no longer a legal
+# would type a `%StrView`
+# phi whose incoming value from the void arm was %.0.  It is not a legal
 # program: the match is a statement, so the `s` arm's value is discarded and
-# LARB R64/R69 refuses it (ritz0 #3491, ritz1 #3492), before any phi.
+# LARB R64/R69 refuses it (ritz0, ritz1), before any phi.
 
-# A void-arm match as the tail of a void procedure (#1468).
+# A void-arm match as the tail of a void procedure.
 VOID_PROC_TAIL = """\
 import ritzlib.option
 

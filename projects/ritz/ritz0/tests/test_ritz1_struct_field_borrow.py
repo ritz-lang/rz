@@ -148,7 +148,7 @@ pub fn main() -> i32
 
 # A plain `*C` field initialised from `@&c`. `@&c` is a `ptr` in ritz1, not
 # the i64 its pointer model uses, so the struct literal must not inttoptr it
-# (#2041 found this; a ref field's literal takes the same path).
+# (a ref field's literal takes the same path).
 PTR_FIELD_FROM_BORROW = """\
 struct C
     x: i32
@@ -163,7 +163,7 @@ pub fn main() -> i32
     return c.x
 """
 
-# Field access through the borrow (#2041). ritz0 is the oracle. Each program
+# Field access through the borrow. ritz0 is the oracle. Each program
 # also runs with the field spelled `@C` and `@&C`; ritz0 and ritz1 lower all
 # three spellings to a pointer.
 _ACCESS_BASE = {
@@ -182,11 +182,11 @@ ACCESS = {
     f"{name}_{spelling}": re.sub(r":& C$", ty, prog, flags=re.MULTILINE)
     for name, prog in _ACCESS_BASE.items()
     for spelling, ty in _FIELD_SPELLINGS.items()
-    if name == "read_only" or spelling != "at"   # an `@T` is read-only (#2338)
+    if name == "read_only" or spelling != "at"   # an `@T` is read-only
 }
 
-# Ref fields to a primitive (#2050). #2041 lowered ref-to-struct fields only;
-# a ref-to-primitive field failed closed with "struct literal field of this
+# Ref fields to a primitive: a ref-to-primitive field must not fail closed with
+# "struct literal field of this
 # type is not lowered". Each program is instantiated for i32/u8/i64 and each
 # field spelling. `T` is the pointee, `FIELD` the field's type.
 
@@ -244,10 +244,10 @@ PRIM_ACCESS = {
     for name, prog in _PRIM_BASE.items()
     for spelling, field in _PRIM_SPELLINGS.items()
     for ty in ("i32", "u8", "i64")
-    if name == "read" or spelling != "at"   # an `@T` is read-only (#2338)
+    if name == "read" or spelling != "at"   # an `@T` is read-only
 }
 
-# Ref fields to f32 / f64 / bool (#2053). Until `*f64` fields loaded and stored
+# Ref fields to f32 / f64 / bool. Until `*f64` fields loaded and stored
 # at their own width these stayed fail-closed; now they lower to `*T` like the
 # integer refs above. Float programs use float literals (`*r.p + 1` is a type
 # error in ritz0). x goes 0.5 -> 1.75 (in bump) -> 3.0 (in main).
@@ -306,7 +306,7 @@ pub fn main() -> i32
     return 100
 """
 
-# An `@T` field only reads (#2338), at each width, with neighbours.
+# An `@T` field only reads, at each width, with neighbours.
 NONINT_REF_READ = """\
 struct R
     head: u8
@@ -351,12 +351,12 @@ pub fn main() -> i32
     return 3
 """
 
-# Struct-style enum variants share `struct_fields` in ritz1 (#1543), so they
+# Struct-style enum variants share `struct_fields` in ritz1, so they
 # accept a borrow field too. Tag indices must still count the variant: Stop is
 # 1 and GoBack is 3, so the answer is 1 + 2 = 3.
 #
-# ritz0's variant-field loop took only COLON until #2040, so it rejected this
-# program; it now accepts COLON_AMP exactly as its struct-field parser does.
+# ritz0's variant-field loop accepts COLON_AMP exactly as its struct-field
+# parser does.
 ENUM_VARIANT = """\
 struct C
     x: i32
@@ -401,7 +401,7 @@ pub fn main() -> i32
 # `ch: &C` (spaced) is NOT the borrow form. ritz0 lexes `:&` as one COLON_AMP
 # token, so `: &C` is the removed legacy `&T` reference type and gets a
 # migration diagnostic. ritz1 lexes `:&` as COLON AMP and cannot tell the two
-# apart, the same known looseness as `param` (#1301, #1522). Pinned on the
+# apart, the same known looseness as `param`. Pinned on the
 # ritz0 side only.
 SPACED_LEGACY = """\
 struct C
@@ -544,7 +544,7 @@ def test_ritz1_borrow_field_is_a_reference(ritz1_bin, tmp_path):
     assert comp.returncode == 0 and ll.exists(), comp.stderr[-2000:]
     m = re.search(r"^%R = type (.*)$", ll.read_text(), re.MULTILINE)
     assert m, "no %R type in ritz1 IR"
-    # #2041: ref fields lower like `*C` fields, i.e. to `ptr` as in ritz0.
+    # Ref fields lower like `*C` fields, i.e. to `ptr` as in ritz0.
     assert m.group(1).replace(" ", "") == "{ptr}", (
         f"`ch:& C` should lower to a reference, got %R = type {m.group(1)}"
     )

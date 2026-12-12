@@ -74,7 +74,7 @@ def test_bsp_opens_then_abandons_on_timeout():
     assert 0 <= abandon < timeout, "TIMEOUT printed without abandoning the boot"
     # Abandoning also empties the trampoline's stack slot.
     assert re.search(r"atomic_xchg\(\s*AP_STACK_SLOT as \*u64,\s*0\s*\)", body), body
-    # Still pause-free of iteration counts: deadlines only (#4181).
+    # Still pause-free of iteration counts: deadlines only.
     assert "deadline_after_us(" in body and not re.search(r"while \w+ < \d{4,}", body)
 
 

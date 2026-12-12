@@ -234,7 +234,7 @@ def _used_spawning_fixture(item) -> bool:
     return not _spawning_fixtures.isdisjoint(item.stash.get(_used_fixtures, frozenset()))
 
 
-# ---- AGAST #4627: an `integration` test must start something --------------
+# ---- an `integration` test must start something --------------
 #
 # The mark keeps a test out of ritz0's `-m inproc` (conftest item 13), the set
 # `make tools-ratchets` runs.  So a source-only ratchet marked by habit (often

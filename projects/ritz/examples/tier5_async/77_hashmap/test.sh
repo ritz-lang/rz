@@ -1,6 +1,6 @@
 #!/bin/bash
 # Golden stdout for hashmap_demo (examples/tier5_async/77_hashmap):
-# ritzlib.hashmap + ritzlib.hash (AGAST #1458).
+# ritzlib.hashmap + ritzlib.hash.
 #
 # The hash values are the FNV-1a 64-bit reference values (fnv1a_str("a") =
 # af63dc4c8601ec8c and fnv1a_str("foobar") = 85944171f73967e8 are the

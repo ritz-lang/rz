@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-# Every test runs a compiler process (AGAST #1805).
+# Every test runs a compiler process.
 pytestmark = pytest.mark.integration
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]

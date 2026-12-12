@@ -95,7 +95,7 @@ fn key(k: i64) -> i64
 
 
 # An element holding a struct by value (`n[k].c.v`) and a pointer (`n[k].p.v`):
-# a store through `p` writes outside `n` (AGAST #4160).
+# a store through `p` writes outside `n`.
 NEST = """\
 struct Inner
     v: i32
@@ -118,7 +118,7 @@ impl IndexMut for Nest
 """
 
 
-# A generic pair with all three traits, each impl generic (AGAST #2847).
+# A generic pair with all three traits, each impl generic.
 PAIR = """\
 struct Pair<T>
     a: [2]T
@@ -223,7 +223,7 @@ RUNS = {
     0
 """),
     # A store through a pointer field of an element writes outside the struct,
-    # so a loan of another element doesn't stand in its way (AGAST #4160).
+    # so a loan of another element doesn't stand in its way.
     "field_store_through_pointer": (NEST, """\
     var x: Inner
     x.v = 0
@@ -318,7 +318,7 @@ fn bump(t: *Tally)
         return 1
     0
 """),
-    # AGAST #2847: a generic impl is found for each instantiation, by value
+    # A generic impl is found for each instantiation, by value
     # and through a reference.
     "generic": (PAIR + """\
 fn bump(p: @&Pair<i32>)
@@ -340,7 +340,7 @@ fn bump(p: @&Pair<i32>)
         return 3
     0
 """),
-    # AGAST #2847: the base is any expression of the struct's type: a call
+    # The base is any expression of the struct's type: a call
     # result, a global, `(*p)`.
     "call_base": (TALLY + """\
 var STORE: Tally
@@ -482,7 +482,7 @@ REFUSALS = {
         "impl Index for Box1\n    fn index(self: @Box1, key: i64) -> @C\n        @self.c\n\n",
         "    var b: Box1\n    b^[0].v = 1\n    0\n",
         needs_index_mut("m[k].f = x", "Box1", ["Index"])),
-    # AGAST #2847: at the `[` itself, whatever comes between it and the base.
+    # At the `[` itself, whatever comes between it and the base.
     "spaced_read": (POINT, "    var p: Point\n    let v: i32 = p ^[0]\n    0\n",
                     needs_index("Point")),
     "spaced_assign": (LOOKUP, "    var m: Lookup\n    m ^[0] = 1\n    0\n",
@@ -490,24 +490,23 @@ REFUSALS = {
     "spaced_field_assign": (LOOKUP + "struct Holder\n    m: Lookup\n\n",
                             "    var h: Holder\n    h.m ^[0] = 1\n    0\n",
                             needs_writer("Lookup", ["Index"])),
-    # AGAST #2847: any base expression, as on ritz0.
+    # Any base expression, as on ritz0.
     "call_base": (POINT + "fn mk() -> Point\n    Point { x: 1 }\n\n",
                   "    let v: i32 = mk()^[0]\n    0\n", needs_index("Point")),
     # A by-value call's result is a temporary, which `index` would lend
-    # (Aaron's ruling on AGAST #3215).
     "call_base_temporary": (TALLY + "fn mk() -> Tally\n    var t: Tally\n    t\n\n",
                             "    let v: i64 = ^mk()[2]\n    0\n", lent_temp_escapes("@mk()")),
     "global_base": (LOOKUP + "var G: Lookup\n\n", "    G^[0] = 1\n    0\n",
                     needs_writer("Lookup", ["Index"])),
     "deref_base": (LOOKUP + "fn put(p: *Lookup)\n    (*p)^[0] += 1\n\n", "    0\n",
                    needs_index_mut("m[k] op= x", "Lookup", ["Index"])),
-    # AGAST #2847: a generic impl counts, and only the traits it implements.
+    # A generic impl counts, and only the traits it implements.
     "generic_index_only": (
         "struct Only<T>\n    a: [2]T\n\n"
         "impl<T> Index for Only<T>\n    fn index(self: @Only<T>, key: i64) -> @T\n        @self.a[key]\n\n",
         "    var m: Only<i64>\n    let v: i64 = m[0]\n    m^[0] = v\n    0\n",
         needs_writer("Only<i64>", ["Index"])),
-    # AGAST #4924: two type arguments are spelled `, `-separated.
+    # Two type arguments are spelled `, `-separated.
     "generic_two_params_index_only": (
         "struct Two<A, B>\n    a: [2]A\n    b: B\n\n"
         "impl<A, B> Index for Two<A, B>\n    fn index(self: @Two<A, B>, key: i64) -> @A\n        @self.a[key]\n\n",
@@ -524,7 +523,7 @@ REFUSALS = {
     "mut_loan_then_compound": (TALLY, "    var t: Tally\n    let q: @&i64 = @&t[1]\n    ^t[2] += 1\n"
                                "    return *q as i32\n",
                                "cannot assign to `t[_]` - `t[_]` is already borrowed as mutable"),
-    # AGAST #4160: `g[2].v = 5` stores through `index_mut`, so it is a write of
+    # `g[2].v = 5` stores through `index_mut`, so it is a write of
     # `g[_].v`, as `a[2].v = 5` is of an array's; ritz0 and ritz1 saw none.
     "loan_then_field_store": (GRID, "    var g: Grid\n    let p: @Cell = @g[1]\n    ^g[2].v = 5\n"
                               "    return p.v\n",

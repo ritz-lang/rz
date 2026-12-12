@@ -93,7 +93,7 @@ def test_pattern_methods_are_owned_by_patterns_module():
     for name in PATTERN_METHODS:
         fn = getattr(PatternEmitter, name)
         assert fn.__qualname__ == f"PatternEmitter.{name}", name
-        # The old class body no longer defines it (moved, not copied).
+        # The old class body does not define it (moved, not copied).
         assert name not in LLVMEmitter.__dict__, name
         assert getattr(LLVMEmitter, name) is fn, name
 

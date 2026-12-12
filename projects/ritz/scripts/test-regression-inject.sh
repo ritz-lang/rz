@@ -1,16 +1,17 @@
 #!/bin/bash
-# Self-test for regression.sh's Stage 5 proof hooks (AGAST #3200).
+# Self-test for regression.sh's Stage 5 proof hooks.
 #
 # scripts/prove-stage5-divergence.sh proves end to end that a ritz1 vs
 # ritz1 divergence which a known-failure entry silences in Stage 4 still
-# turns the suite red at Stage 5.  It used to get there by text-patching a
-# copy of regression.sh at Stage 4's compile line.  Stage 4 was refactored
-# into differential_worker, the line vanished, the patcher raised, and --
-# with no `set -e` -- the proof ran the UNPATCHED suite for ~70 s and printed
-# NOT PROVEN: a proof that could no longer prove anything, and said so only
-# after a minute and a half of irrelevant work.
+# turns the suite red at Stage 5.  It drives two env-var hooks in regression.sh
+# instead of text-patching a copy of regression.sh at Stage 4's compile line:
+# were that line to vanish (as when Stage 4 was refactored into
+# differential_worker), the patcher would raise and -- with no `set -e` -- the
+# proof would run the UNPATCHED suite for ~70 s and print NOT PROVEN: a proof
+# that cannot prove anything, and says so only after a minute and a
+# half of irrelevant work.
 #
-# The proof now drives two env-var hooks in regression.sh instead:
+# The hooks:
 #   RITZ_KNOWN_FAILURES                      replaces known-failures/ (a
 #                                            directory; tools/known_failures.py
 #                                            honours it for every gate)

@@ -171,7 +171,7 @@ pub fn main() -> i32
 # Control: impl receivers in every spelling. The grammar now records the
 # annotation on a typed `self`, and impl methods must behave as before.
 # (Generic impl receivers are left out: ritz1 does not yet emit generic impl
-# methods at all, #1520.)
+# methods at all.)
 IMPL_CONTROL = """\
 struct P
     x: i64

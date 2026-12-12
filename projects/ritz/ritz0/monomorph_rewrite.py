@@ -44,7 +44,7 @@ class MonoRewriteMixin:
                 # A global's type names its instance as a local's does: left
                 # as written, `var g: Out<In<M>>` asked the emitter for
                 # `Out<In$M>`-spelled lookups that missed `Out$In_M`, and the
-                # global fell back to `i8` (AGAST #4893).
+                # global fell back to `i8`.
                 # A copy, not dataclasses.replace: the attributes a VarDef
                 # gains after parsing (the file that declares it, which says
                 # whether this module defines it) are not fields.
@@ -164,12 +164,12 @@ class MonoRewriteMixin:
         if hasattr(fn, 'source_file'):
             new_fn.source_file = fn.source_file
         # A generated `E.from` returns Option<E>, so it is always rewritten;
-        # the emitter gives it weak_odr linkage by this mark (#2160).
+        # the emitter gives it weak_odr linkage by this mark.
         if getattr(fn, 'generated', False):
             new_fn.generated = True
-        # A twin type's symbols (AGAST #4609, import_resolver._rename_type),
+        # A twin type's symbols (import_resolver._rename_type),
         # and a private fn renamed for its compile (import_resolver.
-        # _rename_private_fn, AGAST #5627): both name the function's
+        # _rename_private_fn): both name the function's
         # symbol.
         for attr in ('symbol_type', 'original_fn_name'):
             if hasattr(fn, attr):
@@ -251,7 +251,7 @@ class MonoRewriteMixin:
                                    self._rewrite_expr(stmt.condition),
                                    stmt.message)
         else:
-            # Same generic walk as _specialize_stmt (AGAST #1937).
+            # Same generic walk as _specialize_stmt.
             return map_child_nodes(stmt, self._rewrite_expr,
                                    self._rewrite_stmt, self._rewrite_type)
 
@@ -368,6 +368,6 @@ class MonoRewriteMixin:
             return rast.TryOp(expr.span, self._rewrite_expr(expr.expr))
         else:
             # Grouped, TupleLit, ...: a generic call nested inside
-            # must still reach its mangled name (AGAST #1937).
+            # must still reach its mangled name.
             return map_child_nodes(expr, self._rewrite_expr,
                                    self._rewrite_stmt, self._rewrite_type)

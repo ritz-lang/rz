@@ -178,7 +178,7 @@ def test_drop_row_is_not_moved_out(compile_with, form, compiler):
     assert where in out and MOVE_OUT_OF_ELEMENT in out, out
 
 
-# AGAST #3350: a plane, a row that is itself N-D.  Where the rank-3 array
+# A plane, a row that is itself N-D.  Where the rank-3 array
 # lives and how a plane of it is spelled, as BASES.
 PLANE_BASES = {
     "local": ("", "    var g: [2][2][3]{t}\n", "g[{i}]"),

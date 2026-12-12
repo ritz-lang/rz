@@ -64,7 +64,7 @@ def _main(body):
     return f"{TYPES}pub fn main() -> i32\n{body}"
 
 
-# Two C's behind a `*C` global (AGAST #4900).
+# Two C's behind a `*C` global.
 GLOBAL_CS = """\
 var g_cs: *C = null
 var g_cs_store: [2]C

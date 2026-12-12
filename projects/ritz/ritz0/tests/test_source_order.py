@@ -179,7 +179,7 @@ def test_dep_order_is_sorted_with_main_last(import_tree):
 
 
 # --------------------------------------------------------------------------
-# Emitted-IR determinism (AGAST #1286, second defect)
+# Emitted-IR determinism (second defect)
 # --------------------------------------------------------------------------
 
 RITZ_ROOT = RITZ0_DIR.parent
@@ -218,8 +218,8 @@ def test_emitted_ir_identical_across_hash_seeds(tmp_path):
     Non-reproducible codegen undermines every content-hash the build system
     relies on, so this is pinned rather than left to chance.
     """
-    # This used to be a `skipif(not IR_SAMPLE.exists())` — the same
-    # collection-time-skip shape as AGAST #1327.  The sample is a tracked repo
+    # Not a `skipif(not IR_SAMPLE.exists())`, a collection-time skip.
+    # The sample is a tracked repo
     # file: if it goes missing that is a repo defect and must FAIL, not
     # silently drop the only reproducible-codegen coverage.
     assert IR_SAMPLE.exists(), (

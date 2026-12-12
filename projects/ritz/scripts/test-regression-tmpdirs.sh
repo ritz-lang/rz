@@ -1,7 +1,7 @@
 #!/bin/bash
-# Two copies of the harness self-tests, concurrently, in one /tmp -- AGAST #3178.
+# Two copies of the harness self-tests, concurrently, in one /tmp.
 #
-# ritz-task-3038's gate exited 2 when test-regression-testscripts.sh's scratch
+# A gate exited 2 when test-regression-testscripts.sh's scratch
 # dir vanished mid-run:
 #
 #     regression.sh: line 252: /tmp/tmp.zsFHqeSbn7/build/test_scripts_ran.txt:
@@ -53,7 +53,7 @@ check() {
 }
 
 # A copy's failing assertions, then its last lines.  `tail -5` alone showed
-# only the "1 of 21 failed" summary, never which assertion (AGAST #4234).
+# only the "1 of 21 failed" summary, never which assertion.
 show_failure() {
     grep -A2 '^FAIL' "$1" | sed 's/^/      | /'
     tail -3 "$1" | sed 's/^/      | /'
@@ -89,8 +89,8 @@ done
 # a dozen reruns.  Pin bash's $RANDOM to one value in every process and fork
 # (BASH_ENV runs before the script; `unset` drops its special meaning), so a
 # scratch name built from $RANDOM repeats every time instead of rarely.
-# test-regression-xpass.sh named its result files "$SCRATCH/r.$RANDOM"
-# until AGAST #4234; a repeat handed one case another case's .verdict.
+# A result file named "$SCRATCH/r.$RANDOM" would collide here:
+# a repeat hands one case another case's .verdict.
 PIN="$SHARED/pin-random.bash"
 printf 'unset RANDOM\nRANDOM=7\n' > "$PIN"
 pids=()

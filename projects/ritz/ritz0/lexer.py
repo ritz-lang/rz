@@ -23,7 +23,7 @@ from ref_rules import DOLLAR_OUTSIDE_ASM
 
 # The value of the INDENT the lexer emits for a line indented less than its
 # block but not as far as any outer one.  An error unless the parser finds
-# the line continues an expression (R46, AGAST #3387).
+# the line continues an expression (R46).
 UNMATCHED_INDENT = "Unindent does not match any outer indentation level"
 
 
@@ -99,7 +99,7 @@ class Lexer:
         self.last_token_type: TokenType = None  # Track last token for regex detection
         # The current line's indentation.
         self.line_indent = 0
-        # asm body mode (LANGUAGE_SPEC §18.6, AGAST #3396; ritz1's lexer.ritz
+        # asm body mode (LANGUAGE_SPEC §18.6; ritz1's lexer.ritz
         # has the same).  An `asm` block's body is text, not Ritz:
         # `movq $3, %rcx` must reach the parser whole.  From an `asm` token
         # to the end of its line the lexer is in 'header' (newlines inside
@@ -112,11 +112,11 @@ class Lexer:
         self.asm_state = None       # None, 'header' or 'raw'
         self.asm_base = 0           # the `asm` line's indentation
         self.asm_body = False       # the body's INDENT has been pushed
-        # Open ( [ { (spec §2.2, AGAST #3426).  Inside them a line break and
+        # Open ( [ { (spec §2.2).  Inside them a line break and
         # the next line's indentation are whitespace: no NEWLINE, INDENT or
         # DEDENT (ritz1 lexer.ritz's bracket_depth).  `[[` opens two, as the
         # parser closes it with two `]`.  This also lets an asm header's
-        # clause list span lines (#3396).
+        # clause list span lines.
         self.bracket_depth = 0
 
     def _span(self, length: int = 1) -> Span:
@@ -197,7 +197,7 @@ class Lexer:
                 tokens.append(Token(TokenType.DEDENT, None, start_span))
             if self.indent_stack[-1] != indent:
                 # Not an error yet: the line may continue an expression after
-                # a binary operator (R46, #3387), which only the parser can
+                # a binary operator (R46), which only the parser can
                 # tell.  It gets a marked INDENT; the parser raises
                 # UNMATCHED_INDENT at it unless a relayout made it a
                 # continuation (Parser._check_unmatched_indent).
@@ -317,7 +317,7 @@ class Lexer:
             # No escape yields a code point above 0x7F, so one here is a
             # non-ASCII source character: more than one UTF-8 byte, which no
             # u8 holds. ord() would have emitted 'µ' as 181 and '€' as an
-            # out-of-range 8364 (AGAST #1694). ritz1 refuses these too.
+            # out-of-range 8364. ritz1 refuses these too.
             if ord(chars[0]) > 0x7F:
                 width = len(chars[0].encode('utf-8'))
                 raise LexerError(
@@ -333,7 +333,7 @@ class Lexer:
                 raise LexerError("Empty character literal", start_span)
             raise LexerError(f"Character literal must contain exactly one character, got {len(chars)}", start_span)
 
-        # A literal with placeholders is still a plain literal (AGAST #2102).
+        # A literal with placeholders is still a plain literal.
         # The loop above split it for print; its own bytes are the body cooked
         # with braces as ordinary characters, placeholder text included.
         if has_interpolation:
@@ -467,7 +467,7 @@ class Lexer:
             return suffix
         return None
 
-    # LANGUAGE_SPEC §2.6, LARB R73 (AGAST #3584): a `_` only ever stands
+    # LANGUAGE_SPEC §2.6, LARB R73: a `_` only ever stands
     # between two digits.  ritz1's lexer_check_separators says the same.
     SEPARATOR_MESSAGE = "`_` must stand between two digits of a numeric literal"
 
@@ -527,7 +527,7 @@ class Lexer:
             self._advance()
 
         # A number right after `.` is a tuple field index, never a float:
-        # `p.0.1` is the path p . 0 . 1, not p . FLOAT(0.1) (AGAST #2284).
+        # `p.0.1` is the path p . 0 . 1, not p . FLOAT(0.1).
         # Rust splits the float token in its parser for the same reason.
         if self.last_token_type == TokenType.DOT:
             self._check_separators(start_pos, start_span, '0123456789')
@@ -623,8 +623,8 @@ class Lexer:
         if ch == '|' and next_ch == '|':
             self._advance()
             return Token(TokenType.PIPEPIPE, '||', start_span)
-        # `+%` `-%` `*%` and `+%=` `-%=` `*%=`: wrapping arithmetic (LARB R63,
-        # AGAST #3485).  `%` is never a prefix, so `a +% b` can't mean `a + %b`.
+        # `+%` `-%` `*%` and `+%=` `-%=` `*%=`: wrapping arithmetic (LARB R63).
+        # `%` is never a prefix, so `a +% b` can't mean `a + %b`.
         if ch in '+-*' and next_ch == '%':
             self._advance()
             if self._peek() == '=':
@@ -714,8 +714,8 @@ class Lexer:
         }
 
         # `$` is no identifier character: a monomorph's `W$i32_bump` can't be
-        # written (§2.5, LARB R37, AGAST #3372).  An asm body's lines are text
-        # and never get here; DOLLAR stays for an asm header until #1619.
+        # written (§2.5, LARB R37).  An asm body's lines are text
+        # and never get here; DOLLAR stays for an asm header.
         if ch == '$' and self.asm_state is None:
             raise LexerError(DOLLAR_OUTSIDE_ASM, start_span)
 
@@ -763,7 +763,7 @@ class Lexer:
     def next_token(self) -> Token:
         """Get the next token."""
         tok = self._next_token()
-        # AGAST #3396: track an asm header (see __init__).
+        # track an asm header (see __init__).
         if tok.type == TokenType.ASM:
             self.asm_state = 'header'
             self.asm_base = self.line_indent
@@ -785,7 +785,7 @@ class Lexer:
             self.last_token_type = tok.type
             return tok
 
-        # An asm body's line is text (AGAST #3396).
+        # An asm body's line is text.
         while self.at_line_start and self.asm_state == 'raw':
             line_tokens = self._asm_line_start()
             if line_tokens is None:
@@ -818,7 +818,7 @@ class Lexer:
         self._skip_whitespace_and_comments()
 
         # Inside ( [ { a line break and the next line's indentation are
-        # whitespace (spec §2.2, AGAST #3426); so is a blank or comment-only
+        # whitespace (spec §2.2); so is a blank or comment-only
         # line.
         while self._peek() == '\n' and self.bracket_depth > 0:
             self._advance()
@@ -877,8 +877,8 @@ class Lexer:
             self.last_token_type = tok.type
             return tok
 
-        # Note: s"..." (Span string) was removed in AGAST #98 — bare "..."
-        # now produces StrView which is layout-compatible.
+        # s"..." (Span string) is not a literal: bare "..."
+        # produces StrView which is layout-compatible.
 
         # Identifier or keyword
         if ch.isalpha() or ch == '_':

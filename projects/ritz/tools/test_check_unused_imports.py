@@ -17,7 +17,7 @@ from check_unused_imports import main, trait_methods_near, unused_imports
 
 REPO = Path(__file__).resolve().parents[3]
 KERNEL = REPO / "projects" / "harland" / "kernel"
-# What the kernel and the UEFI loader both compile (AGAST #4578), and the loader.
+# What the kernel and the UEFI loader both compile, and the loader.
 ABI = REPO / "projects" / "harland" / "boot_abi" / "src"
 BOOT_SRC = REPO / "projects" / "harland" / "boot" / "src"
 ALLOW = KERNEL / "unused_imports.allow"

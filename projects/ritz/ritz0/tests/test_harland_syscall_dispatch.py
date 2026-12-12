@@ -38,7 +38,7 @@ import test_ir
 from ritz0_inproc import run_ritz0
 
 # The per-CPU hooks proc/table.ritz, fs/syscall.ritz and syscall/dispatch.ritz
-# declare `extern` (AGAST #4879): the kernel's are arch/x86_64/percpu.ritz
+# declare `extern`: the kernel's are arch/x86_64/percpu.ritz
 # cpu_index and sync/idle.ritz cpu_kick_if_idle. One CPU here.
 CPU_HOOKS = """
 pub fn cpu_index() -> i32
@@ -66,10 +66,10 @@ def harland_deps_args() -> list[str]:
             for name, spec in package_import_namespaces(read_manifest(HARLAND), HARLAND).items()}
     return ["--deps", json.dumps(deps)]
 KERNEL_SRC = HARLAND / "kernel" / "src"
-# The boot_abi package the kernel shares with the UEFI loader (AGAST #4578).
+# The boot_abi package the kernel shares with the UEFI loader.
 # HARLAND on RITZ_PATH resolves `boot_abi.x` as boot_abi/src/x.ritz.
 BOOT_ABI_SRC = HARLAND / "boot_abi" / "src"
-# syscall_init, syscall_table_init and syscall_handler moved here from main.ritz (#2751).
+# syscall_init, syscall_table_init and syscall_handler moved here from main.ritz.
 ENTRY = KERNEL_SRC / "syscall" / "runtime" / "entry.ritz"
 METRICS = RITZ_ROOT.parent / "larb" / "tools" / "ritz-metrics" / "ritz_metrics.py"
 
@@ -81,7 +81,7 @@ COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 # What the old `if rax ==` ladder dispatched (Write and DebugPrint shared an arm),
 # plus Lseek and Mkdir, whose fs/syscall.ritz implementations were never wired
-# up (AGAST #2122), and Stat and Fstat (#4832). Every declared syscall is
+# up, and Stat and Fstat. Every declared syscall is
 # dispatched: see
 # test_every_declared_syscall_is_dispatched.
 DISPATCHED = {
@@ -115,7 +115,7 @@ def _compile(compiler, tmp_path, src, name, extra=()):
         proc = run_ritz0([str(path), "-o", str(ll), *extra], cwd=tmp_path, env=env, timeout=300)
     else:
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary), str(path), "-o", str(ll)], cwd=tmp_path,
                               env=env, capture_output=True, text=True, timeout=300)
@@ -128,8 +128,8 @@ def _run(compiler, tmp_path, src, modules):
     """Compile `src` and each harland module (own object each, as a build does), link, run."""
     objs = []
     for mod in modules:
-        # ritzlib.* (e.g. ritzlib.fmt.digits, which serial.ritz imports, #1957) lives
-        # under the ritz tree, boot_abi.* in harland's boot_abi package (#4578);
+        # ritzlib.* (e.g. ritzlib.fmt.digits, which serial.ritz imports) lives
+        # under the ritz tree, boot_abi.* in harland's boot_abi package;
         # every other module is a harland kernel module.
         if mod.startswith("ritzlib."):
             path = RITZ_ROOT / (mod.replace(".", "/") + ".ritz")
@@ -263,10 +263,10 @@ def test_dispatch_table(compiler, tmp_path):
     assert _run(compiler, tmp_path, DISPATCH, ["syscall.errno", "syscall.numbers", "syscall.dispatch"]) == 0
 
 
-# --- the net calls before a driver or service exists (AGAST #4751) ---------------
+# --- the net calls before a driver or service exists ---------------
 #
 # NetInfo, NetAttach and NetPublish reach the cap table, the shm objects and
-# the wait set (#4728, #4730), so syscall/runtime/net.ritz no longer links
+# the wait set, so syscall/runtime/net.ritz does not link
 # into a host program alone. Their NoDev answers are boot-tested instead:
 # net-attach calls NetAttach before a service registers, and net-info's
 # stub calls NetInfo before the first publish and after the snapshot is
@@ -314,7 +314,7 @@ def test_syscall_init_fills_the_table(tmp_path):
     assert re.search(test_ir.symbol("syscall_table_init") + r'\(', m.group(0)), m.group(0)
 
 
-# --- one ABI: ritzlib's harland numbers are the kernel's (AGAST #2122) -----------
+# --- one ABI: ritzlib's harland numbers are the kernel's -----------
 
 RITZLIB_SYS = RITZ_ROOT / "ritzlib" / "sys.ritz"
 
@@ -350,7 +350,7 @@ def _ritzlib_harland_numbers(src):
         if a:
             attr = a.group(1)
             continue
-        # Any other attribute (`[[target_arch = "x86_64"]]`, AGAST #4117)
+        # Any other attribute (`[[target_arch = "x86_64"]]`)
         # does not change which OS the following const is gated to.
         if line.strip().startswith("[[") and line.strip().endswith("]]"):
             continue
@@ -414,7 +414,7 @@ def test_every_declared_syscall_is_dispatched():
         f"declared, not dispatched: {sorted(set(_kernel_enum()) - registered)}"
 
 
-# docs/SMP_USER.md §2 "Which syscalls run on the AP" (AGAST #4879): exactly
+# docs/SMP_USER.md §2 "Which syscalls run on the AP": exactly
 # these may run on an AP. A new entry needs the doc's row-by-row reason.
 SYS_LOCAL_ALLOWLIST = {
     "Getpid", "Yield", "ShmWait", "ShmNotify", "DrvIrqWait", "DrvNotifyWait",
@@ -441,13 +441,13 @@ def test_no_second_kernel_syscall_table():
     """The dead arch/x86_64/syscall.ritz (SYS_MMAP = 10 against numbers.ritz's 9)
     is gone, and nothing points readers at it."""
     assert not (KERNEL_SRC / "arch" / "x86_64" / "syscall.ritz").exists()
-    # harland has one build system (#1886): the old build.py is gone too.
+    # harland has one build system: the old build.py is gone too.
     assert not (HARLAND / "build.py").exists()
     program = (HARLAND / "kernel" / "user_program.s").read_text()
     assert "arch/x86_64/syscall.ritz" not in program
 
 
-# --- indium user programs speak the same ABI (AGAST #2133) ----------------------
+# --- indium user programs speak the same ABI ----------------------
 
 # Indium's own programs, and harland's Tier-1 fixtures.
 USER_DIRS = (RITZ_ROOT.parent / "indium" / "user", RITZ_ROOT.parent / "harland" / "tier1" / "src")
@@ -479,7 +479,7 @@ def test_indium_user_sys_numbers_match_kernel():
     kernel's `enum Syscall` number: a private table can't send Yield as Spawn."""
     scanned = {p.name: _ritzlib_harland_numbers(p.read_text()) for p in _user_programs()}
     # Not vacuous: the scan reaches the programs that still declare numbers.
-    # tool_io takes SYS_MKDIR and the sys_open wrapper (#1871) from
+    # tool_io takes SYS_MKDIR and the sys_open wrapper from
     # ritzlib.sys; minimal_syscall, freestanding, still carries its own.
     assert scanned["tool_io.ritz"] == {}, scanned
     assert scanned["minimal_syscall.ritz"] == {"SYS_EXIT": 513}, scanned

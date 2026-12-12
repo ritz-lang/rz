@@ -42,7 +42,7 @@ enum S
     C
 """
 
-# --- forms #1600 / #1610 rejected -------------------------------------------
+# --- rejected forms ---------------------------------------------------------
 
 # The ticket's repro, verbatim.
 REPRO = """\
@@ -187,7 +187,7 @@ pub fn main() -> i32
 """
 )
 
-# #1610's hidden second bug: a unit variant with call syntax, `C()`, fell
+# The hidden second bug: a unit variant with call syntax, `C()`, fell
 # through to a fn call returning i64, stored into the %S slot (asm-fail).
 CALL_SYNTAX = (
     ENUM_S
@@ -233,12 +233,12 @@ BROKEN_FORMS = {
 
 # --- a local or param can't be named like a variant ---------------------------
 #
-# AGAST #2038: ritz0 crashed on these with "Unknown enum type: i32".  Every
+# Ritz0 crashed on these with "Unknown enum type: i32".  Every
 # site that builds a variant against an expected type (a fn's return type, a
 # let's declared type, an assignment target, a call's param, a struct field)
 # took the bare `B` as S.B by name alone, then used the i32 as its enum.  The
-# fix let the binding win, as ritz1 did (#1600), and LANGUAGE_SPEC §10.2 said a
-# local shadows a variant.  LARB R12 (AGAST #2407, confirmed by Aaron on
+# fix let the binding win, as ritz1 did, and LANGUAGE_SPEC §10.2 said a
+# local shadows a variant.  LARB R12 (confirmed by Aaron on
 # 2026-11-08) took that back: a name has one meaning, so each of these is now a
 # located error at the binding's name on both compilers.
 
@@ -508,7 +508,7 @@ def test_ritz1_unknown_name_still_errors(tmp_path):
     """A name that is no variant, local, global, const or fn stays an error."""
     comp, ll, _ = _compile("ritz1_bootstrap", tmp_path, "unknown", UNKNOWN_NAME)
     assert comp.returncode != 0
-    # Refused by Sema in ritz0's words (AGAST #4595), not by the emitter.
+    # Refused by Sema in ritz0's words, not by the emitter.
     assert "Unknown identifier: D" in comp.stderr, comp.stderr
 
 

@@ -184,7 +184,7 @@ def _many_instantiations(n: int) -> str:
 
 
 # Every integer width, so wide instantiations mix field/arg kinds. u64 joined
-# once ritz1 lowered u64 struct-literal fields (AGAST #2064).
+# once ritz1 lowered u64 struct-literal fields.
 _ARG_TYPES = ["i64", "i32", "u8", "i16", "u32", "i8", "u16", "u64"]
 
 
@@ -263,17 +263,17 @@ MUST_WORK = {
     "match_arms_70": (_many_arms(70), 69),
     "instantiations_270": (_many_instantiations(270), 42),
     "long_name_300": (_long_name_call(300), 42),
-    # AGAST #1905: EmitterState.locals / strings were [256] / [4096] inline.
+    # EmitterState.locals / strings were [256] / [4096] inline.
     "locals_300": (_many_locals(300), 42),
     "locals_1100": (_many_locals(1100), 42),
     "strings_4200": (_many_strings(4200), 42),
-    # AGAST #1906: more than 8 type args (split_mangled_args' old cap).
+    # More than 8 type args (split_mangled_args' old cap).
     # struct: 5 + (1 + ... + n-1); fn: 1 + ... + n.
     "generic_struct_9_args": (_wide_generic_struct(9), 5 + 36),
     "generic_struct_12_args": (_wide_generic_struct(12), 5 + 66),
     "generic_fn_9_args": (_wide_generic_fn(9), 45),
     "generic_fn_12_args": (_wide_generic_fn(12), 78),
-    # AGAST #3447: the last depth Lexer.bracket_kinds holds.
+    # The last depth Lexer.bracket_kinds holds.
     "parens_64": (_deep_parens(64), 42),
 }
 
@@ -281,7 +281,7 @@ MUST_WORK = {
 
 MUST_FAIL_LOUD = {
     "nesting_70": (_deep_nesting(70), 42, "blocks nested more than 64 levels deep"),
-    # AGAST #3447: past 64 the lexer stopped recording bracket kinds, silently.
+    # Past 64 the lexer stopped recording bracket kinds, silently.
     # ritz0 has no limit, so its oracle compiles this.
     "parens_65": (_deep_parens(65), 42, "parens_65.ritz:2:76: brackets nested more than 64 levels deep"),
 }
@@ -459,6 +459,6 @@ def test_emit_stmt_default_arm_is_an_error():
     IR and carried on (the #1369 class). It must go through emit_ir_error."""
     src = (RITZ1_SRC / "emitter_stmt.ritz").read_text()
     assert "TODO: statement kind" not in src
-    # AGAST #4760: the Emitter-style form of the old emit_ir_error_kind message.
+    # The Emitter-style form of the old emit_ir_error_kind message.
     assert 'format_into(@&msg, "unhandled statement kind {kind}")' in src
     assert "emit_ir_error_sv(s, stmt.span, msg.as_view())" in src

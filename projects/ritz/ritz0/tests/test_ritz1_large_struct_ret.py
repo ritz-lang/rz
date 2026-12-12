@@ -233,7 +233,7 @@ impl Big
 }
 
 
-# The ticket repro, inline since AGAST #3721 deleted ritzlib/lang/tokens.ritz:
+# The ticket repro, inline because ritzlib/lang/tokens.ritz is deleted:
 # its %TokenDefs (128 TokenDefs of [32]u8 + [128]u8, 22020 bytes) built by a
 # `[TokenDef { .. }; 128]` array-repeat and returned by value, plus the
 # by-pointer fns that index it.

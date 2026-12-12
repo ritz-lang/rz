@@ -107,7 +107,7 @@ RUNS = {
     "written_then_returned": (
         "fn mk() -> W\n    var w: W\n    w.g = G { tag: 7 }\n    w.n = 1\n    w\n\n"
         "fn f() -> i32\n    var w = mk()\n    w.n\n", 1),
-    # Dropped where it was declared, which used to leak it (no drop at all).
+    # Dropped where it was declared: it must not leak (no drop at all).
     "written_then_dropped": (
         "fn f() -> i32\n    var w: W\n    w.g = G { tag: 7 }\n    w.n = 2\n    w.n\n", 1),
     "written_on_both_arms": (

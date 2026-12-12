@@ -120,7 +120,7 @@ def test_every_entry_is_called_as_fn_returning_i32(ritz1_bin, tmp_path):
     ir = _ir(tmp_path, SOURCE)
     table = _table(ir)
     # A [[test]] fn is a private free fn: in ritz1 its symbol carries its
-    # file's hash (#1858/#4356).
+    # file's hash.
     assert re.search(rf"ptr {test_ir.symbol('check_first')} \}}", table), table
     for name in ("test_unit", "test_wide", "test_flag"):
         assert not re.search(rf"ptr {test_ir.symbol(name)} ", table), (
@@ -141,7 +141,7 @@ def test_test_mode_starts_in_the_runners_main(ritz1_bin, tmp_path):
     assert "define void @_start() naked" in ir
     assert "call main" in ir
     assert "leaq 8(%rsp), %rsi" in ir  # argv is passed
-    assert re.search(r'^declare i32 @main\(i32, ptr\) "no-builtins"$', ir, re.M), ir  # AGAST #1985
+    assert re.search(r'^declare i32 @main\(i32, ptr\) "no-builtins"$', ir, re.M), ir
 
 
 def test_test_mode_drops_the_files_own_main(ritz1_bin, tmp_path):
@@ -301,7 +301,7 @@ def test_ritz1_test_binary_runs_exactly_the_test_table(ritz1_bin, tmp_path, monk
     import test_runner
 
     monkeypatch.setenv("RITZ_PATH", str(RITZ_ROOT))
-    # AGAST #1915: a warm shared artifact store would serve the harness with
+    # A warm shared artifact store would serve the harness with
     # no `ritz1 --test-table` call; assert against a private, empty one.
     monkeypatch.setenv("RITZ_CACHE_DIR", str(tmp_path / "cas"))
     src = tmp_path / "test_e2e.ritz"

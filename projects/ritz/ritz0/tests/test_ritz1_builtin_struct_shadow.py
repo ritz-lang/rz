@@ -62,7 +62,7 @@ from ritz0_inproc import run_ritz0
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 RITZ1_SRC = RITZ_ROOT / "ritz1" / "src"
-# No longer launched here (ritz0 runs via run_ritz0), but still imported by
+# Not launched here (ritz0 runs via run_ritz0), but imported by
 # sibling test modules.
 RITZ0 = RITZ_ROOT / "ritz0" / "ritz0.py"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
@@ -96,7 +96,7 @@ def _batch_build(compiler: str, src: Path, work: Path):
 
 def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
     """Compile `program` with `compiler`, link it, run it, return the exit code."""
-    got = batching.run(compiler, program, _batch_build, compile=_batch_compile)  # #2806, #2867
+    got = batching.run(compiler, program, _batch_build, compile=_batch_compile)
     if got is not None:
         return got
     batching.per_row()
@@ -140,7 +140,7 @@ def _run_pkg(compiler: str, tmp_path: Path, name: str, program: str,
     (pkg / "ritz.toml").write_text(
         f'[package]\nname = "{name}"\nversion = "0.1.0"\n'
     )
-    # AGAST #2793: build with the cache.  The session's content-addressed
+    # Build with the cache.  The session's content-addressed
     # store (RITZ_CACHE_DIR, conftest.py) hands every case after the first
     # its ritzlib objects, compiled by this same compiler binary; only
     # main.ritz is compiled per case.  `--no-cache` recompiled all of
@@ -171,7 +171,7 @@ def _run_pkg(compiler: str, tmp_path: Path, name: str, program: str,
     return subprocess.run([str(exe)], capture_output=True, timeout=60).returncode
 
 
-# Every non-generic name ritz1 used to hard-code. A user program may name a
+# Every non-generic name ritz1 once hard-coded. A user program may name a
 # struct any of these; none is reserved by the language.
 FORMER_BUILTINS = [
     "Transition",
@@ -415,7 +415,7 @@ def test_ritz1_source_span_u8_wins(ritz1_bin, tmp_path):
     assert _run_pkg("ritz1_bootstrap", tmp_path, "span_src", SPAN_FROM_SOURCE) == 42
 
 
-# AGAST #4666: `Span` is not reserved.  A program's own `Span<T>` of another
+# `Span` is not reserved.  A program's own `Span<T>` of another
 # layout is its own (ritz0 takes it); string literals lower to the
 # layout-equal %StrView then.  ritz1 refused it ("Span$u8 must be { ptr, len }").
 @pytest.mark.integration
@@ -452,7 +452,7 @@ def test_emitter_has_no_hardcoded_source_layouts():
     assert not offenders, "hard-coded struct layouts in ritz1:\n" + "\n".join(offenders)
 
 
-# --- static: no programmatic second copy of a source layout (#4546) --------
+# --- static: no programmatic second copy of a source layout --------
 # The literal scan above only sees `%Name = type { ... }` strings.  A layout
 # built by hand as a StructDef in code -- sema's view, monomorph's Span<T>,
 # register_builtin_structs' ~20 copies all began that way -- was invisible to
@@ -460,13 +460,13 @@ def test_emitter_has_no_hardcoded_source_layouts():
 # hard-coded, so each is allowlisted here with the number of layout structs it
 # legitimately builds.  Anything else fails, including a second allocation
 # inside an allowlisted builder.  The ratchet only shrinks: an entry whose
-# builder no longer allocates fails too.
+# builder does not allocate fails too.
 
 _STRUCTDEF_BUILDERS = {
     # The parser's declarations: the layout is the source it parsed.
     ("ast_type_syntax.ritz", "struct_def_new"): 1,
     ("ast_helpers.ritz", "generic_struct_def_new"): 1,
-    # The one compiler-supplied view, `{ ptr, len }` (#4545).
+    # The one compiler-supplied view, `{ ptr, len }`.
     ("types.ritz", "view_struct_new"): 1,
     # Tuple structs: nameless literals the source cannot spell.
     ("sema.ritz", "sema_tuple_new"): 1,
@@ -498,7 +498,7 @@ def test_ritz1_builds_no_hardcoded_struct_layouts():
         src = path.read_text()
         rel = path.relative_to(RITZ1_SRC).as_posix()
         # `sizeof(StructDef)`, or a typed allocator's `parser_new<StructDef>`
-        # / `al_new<StructDef>` (AGAST #4924).
+        # / `al_new<StructDef>`.
         for m in re.finditer(r"sizeof\(StructDef\)|\b(?:parser|al)_new(?:_n)?<StructDef>", src):
             fn = _enclosing_fn(src, m.start())
             assert fn is not None, f"{rel}: StructDef allocated outside a function"
@@ -522,11 +522,10 @@ def test_ritz1_builds_no_hardcoded_struct_layouts():
     assert not drifted, "StructDef builder counts drifted:\n" + "\n".join(drifted)
 
 
-# --- the compiler-supplied view has one definition (#4545) ----------------
-# `{ ptr, len }` used to be built three times (sema's static view, the
-# emitter's string-literal fallback, monomorph's `Span<T>` template) and its
-# field names assumed in a fourth place (span_view_in_place).  The three
-# builders drifted independently.  One constructor in types.ritz builds the
+# --- the compiler-supplied view has one definition ----------------
+# `{ ptr, len }` is built in one place: separate builders (sema's static view,
+# the emitter's string-literal fallback, monomorph's `Span<T>` template, with
+# its field names assumed again in span_view_in_place) drift independently.  One constructor in types.ritz builds the
 # shape and exposes its field names; every site reads it from there.
 
 
@@ -539,7 +538,7 @@ def test_view_layout_is_built_once():
     assert "pub fn view_len_name(" in types_rz, "field names not exposed"
 
     # All three former builders now go through the one constructor...
-    # emitter_consts.ritz was split out of emitter.ritz (AGAST #1818).
+    # emitter_consts.ritz was split out of emitter.ritz.
     for mod in ("sema.ritz", "emitter_consts.ritz", "monomorph.ritz"):
         assert "view_struct_new(" in src[mod], (
             f"{mod} still builds the {{ ptr, len }} layout itself"

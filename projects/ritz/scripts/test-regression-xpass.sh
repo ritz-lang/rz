@@ -1,6 +1,6 @@
 #!/bin/bash
 # Self-test for regression.sh's known-failure judgement and its strict-xpass
-# rule — AGAST #1365, rewired onto known-failures/ by AGAST #1834.
+# rule.
 #
 # regression.sh asks tools/known_failures.py (the one parser and outcome rule
 # every gate shares) about `gate = "regression"` entries in
@@ -81,7 +81,7 @@ export RITZ_KNOWN_FAILURES="$KF"
 # Run each in a subshell so a helper's state can't leak between cases.
 # Each case's result prefix comes from mktemp, never $RANDOM: bash reseeds
 # $RANDOM in every $(...) fork, so two cases could draw the same 15-bit
-# name and one would read the other's .verdict (AGAST #4234).
+# name and one would read the other's .verdict.
 judge_fail() {   # $1=compiler $2=key -> "<verdict>|<output>"
     local out msg
     out=$(mktemp "$SCRATCH/r.XXXXXX") || return
@@ -161,8 +161,8 @@ check "a missing CLI fails closed (listed failure -> fail)" fail "${r%%|*}"
 # ---------------------------------------------------------------------------
 rs="$SCRIPT_DIR/regression.sh"
 
-# Two call sites since #1806: Stage 1's judge, and the differential worker
-# that Stages 3 and 4 share (run_compare_stage since #1838).
+# Two call sites: Stage 1's judge, and the differential worker
+# that Stages 3 and 4 share (run_compare_stage).
 check "every stage's code path checks for an xpass and stops on one" 2 \
     "$(grep -cE '^\s*report_xpass .* "\$out" && return 0$' "$rs")"
 check "every stage's code path judges compile failures the same way" 2 \

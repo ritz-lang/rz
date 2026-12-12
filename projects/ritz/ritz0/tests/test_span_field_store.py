@@ -55,8 +55,7 @@ def a_mutable_address_of_an_element():
     return Run(_main(ARRAY + "    let q: *u8 = @&h.s[1]\n    *q = 5\n    return a[1] as i32\n"), 5)
 
 
-# #1293: a Vec slice into the field is a view, so the store lands in the Vec.
-# ritz1 still copies a Vec slice into a struct-literal field: #3706.
+# A Vec slice into the field is a view, so the store lands in the Vec.
 @case(compilers=("ritz0",))
 def a_store_into_a_vec_view():
     return Run(_main("    var v: Vec<u8> = vec_new<u8>()\n    v.push(1)\n    v.push(2)\n"

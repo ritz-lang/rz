@@ -81,9 +81,9 @@ RUNS = {
     "argument_reaims_the_receiver": (
         _main("    var d = C { x: 7 }\n    var pq: **C = @&q\n    q.swap(aim(pq, @&e, @&d))\n    q.x * 10 + c.x\n",
               SWAP + "fn aim(p: **C, e: *C, d: *C) -> *C\n    *p = e\n    d\n\n"), 73),
-    # Two levels on each side: nothing to borrow, as before #2403.
+    # Two levels on each side: nothing to borrow.
     "ptr_ptr": (_main("    var r: **C = @&q\n    r.rd()\n"), 3),
-    # `self` is a `**C` in the body (#3071): passed on as one, from a lent place
+    # `self` is a `**C` in the body: passed on as one, from a lent place
     # and from a receiver with the levels, and `*self` is the `*C` it points at.
     "self_is_passed_on": (_main("    var r: **C = @&q\n    q.on() * 10 + r.on()\n", PASS_ON), 33),
     "self_is_dereferenced": (_main("    var r: **C = @&q\n    q.top() * 10 + r.top()\n", PASS_ON), 33),
@@ -100,7 +100,7 @@ REFUSED = {
     "let_into_mutable": (_main("    let p: *C = @&c\n    ^p.rd()\n"), let_into_mut("p")),
 }
 
-# ritz1 lowered a `self: **C` as a `*C` until #3071, at the call and in the body.
+# Empty: all three lower a `self: **C` at its declared levels, at the call and in the body.
 GAPS = {"ritz0": {}, "ritz1_bootstrap": {}, "ritz1": {}}
 
 

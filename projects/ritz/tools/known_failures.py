@@ -67,7 +67,7 @@ COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1")
 # gate's sweep does not vary by compiler, so neither does its excuse.
 GATES: dict[str, tuple[tuple[str, ...], str]] = {
     # `any` excuses the package under every compiler; naming one excuses it
-    # only there (AGAST #4272: the gate sweeps under ritz0 and ritz1, and an
+    # only there (the gate sweeps under ritz0 and ritz1, and an
     # `any` entry for a ritz1-only failure would xpass-fail ritz0's sweep).
     "build": (("any",) + COMPILERS,
               "an rz project id (`rz build/test --all`, train.sh package tests)"),
@@ -84,7 +84,7 @@ GATES: dict[str, tuple[tuple[str, ...], str]] = {
                  "a test file under examples/ (tools/example_tests.py)"),
     "doc": (("ritz1_bootstrap", "ritz1"),
             "`<DOC.md> <12-hex block digest>` (tools/check_doc_examples.py)"),
-    # AGAST #4591: `rz test --all --compiler C` must match ritz0's sweep.  A
+    # `rz test --all --compiler C` must match ritz0's sweep.  A
     # package that builds under C but whose tests fail only there is a
     # self-hosted compiler bug, excused here against its ticket, like the
     # matrix's per-fn ritz1 entries.  Never ritz0 or `any`: the reference
@@ -92,7 +92,7 @@ GATES: dict[str, tuple[tuple[str, ...], str]] = {
     "parity": (("ritz1_bootstrap", "ritz1"),
                "an rz project id whose tests pass under ritz0 "
                "(`rz test --all --compiler ritz1`)"),
-    # AGAST #4669: a ritz0-only test whose program ritz0 refuses and ritz1
+    # a ritz0-only test whose program ritz0 refuses and ritz1
     # does not refuse at the same line (tools/refusal_parity.py, run by the
     # "ritz0 unit tests" step).  ritz1 only: the replay compiles with it.
     "refusal": (("ritz1_bootstrap",),

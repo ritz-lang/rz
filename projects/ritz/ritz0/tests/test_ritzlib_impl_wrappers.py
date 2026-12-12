@@ -75,9 +75,8 @@ STRING_METHODS = STRING_STATIC | {
 }
 
 
-# push_bytes used to keep a raw (ptr, len) for the print sink. AGAST #4555
-# made that sink a Span<u8>. Nothing in impl String is exempt from the
-# ordinary param check anymore.
+# The print sink is a Span<u8>, not a raw (ptr, len). Nothing in impl String
+# is exempt from the ordinary param check.
 
 
 def _impl_methods(path: Path, type_name: str) -> dict:
@@ -117,7 +116,7 @@ def test_impl_string_holds_each_method():
         assert fn.is_pub, f"String.{name} must be `pub` (#3418)"
         params = [p.name for p in fn.params]
         if name == "push_bytes":
-            # format_into's sink (LANGUAGE_SPEC §2.6, AGAST #4555).
+            # format_into's sink (LANGUAGE_SPEC §2.6).
             header = path.read_text().splitlines()[fn.span.line - 1]
             assert params == ["self", "bytes"], (
                 f"String.{name}: params {params!r}, want (self, bytes)")
@@ -127,7 +126,7 @@ def test_impl_string_holds_each_method():
             assert "self" not in params, f"String.{name} is a constructor"
         else:
             assert params and params[0] == "self", f"String.{name} takes self"
-    # The free fns these methods replaced are gone (AGAST #4533).
+    # The free fns these methods replaced are gone.
     src = path.read_text()
     for name in STRING_METHODS - STRING_STATIC:
         free = "push_bytes" if name == "push_span" else name

@@ -52,7 +52,7 @@ def _int_fn(body):
 
 # name -> (source, line, col, what the error must name[, extra files])
 REJECTED = {
-    # A two-field variant: ritz1 too since AGAST #1295.
+    # A two-field variant (ritz1 handles it too).
     "two_field_variant": ("enum P\n    Two(i64, i64)\n    Z\nfn f(p: P) -> i64\n    match p\n"
                           "        Two(a, b) => a\n" + _MAIN, 5, 5, "Z"),
     # R6's table: every position a `match` can stand in.
@@ -65,7 +65,7 @@ REJECTED = {
                     2, 5, _CATCH_ALL),
     "statement": ("fn f(n: i64)\n    match n\n        0 => pass\n" + _MAIN,
                   2, 5, _CATCH_ALL),
-    # #2245: this is the shape that reached emit_implicit_return_tail at run time.
+    # This is the shape that reached emit_implicit_return_tail at run time.
     "in_an_if_arm": ("fn f(n: i64, c: i64) -> i64\n"
                      "    if c > 0\n"
                      "        match n\n"
@@ -156,7 +156,7 @@ REJECTED = {
                               "    match c\n        R => 1\n" + _MAIN, 9, 5, "G, B"),
     # Shapes ritz1 has no type for. ritz0 reads the emitted value; ritz1 goes by
     # the arm, or `R` binds and the match reads as covered (match_arms_enum).
-    # `match x as C` was a row here: `n as E` is now an error (LARB R19, #3040).
+    # `match x as C` was a row here: `n as E` is now an error (LARB R19).
     "untyped_scrutinee_deref_of_field": (
         _C + "struct H\n    p: *C\nfn f(h: H) -> i64\n    match *h.p\n        R => 1\n"
         "        G => 2\n" + _MAIN, 8, 5, "B"),
@@ -194,7 +194,7 @@ REJECTED = {
 # A scrutinee ritz1 can't type must still not bind a variant: with every variant
 # named it compiles and takes the right arm, or it fails. name -> (source, code).
 UNTYPED_BUT_COVERED = {
-    # `match x as C` was a row here: `n as E` is now an error (LARB R19, #3040).
+    # `match x as C` was a row here: `n as E` is now an error (LARB R19).
     "deref_of_field": (_C + "struct H\n    p: *C\nfn main() -> i32\n    var c: C = C.B\n"
                        "    let h = H { p: @c }\n    match *h.p\n"
                        "        R => 1\n        G => 2\n        B => 3\n", 3),
@@ -211,7 +211,7 @@ UNTYPED_BUT_COVERED = {
 }
 
 # ritz1 parses none of these; RITZ1_CANNOT_PARSE pins that.
-# (`value_call_argument`, `id(match n` ..., left with LARB R46a, AGAST #3429:
+# (`value_call_argument`, `id(match n` ..., left with LARB R46a:
 # a block can't open inside `(`. Bound to a `let` first it is `value_let`.)
 REJECTED_RITZ0_ONLY = {
     # `Some(0)` covers one value of `Some`, so it does not cover `Some`.
@@ -222,7 +222,7 @@ REJECTED_RITZ0_ONLY = {
 # name -> (source, exit code[, extra files]); None compiles without running,
 # because ritz1 compiles a module at a time and `pick` lives in another.
 ACCEPTED = {
-    # A two-field variant: ritz1 too since AGAST #1295.
+    # A two-field variant (ritz1 handles it too).
     "two_field_variant": ("enum P\n    Two(i64, i64)\n    Z\nfn main() -> i32\n"
                           "    let p = P.Two(1, 2)\n    match p\n"
                           "        Two(a, b) => (a + b) as i32\n        Z => 0\n", 3),
@@ -231,7 +231,7 @@ ACCEPTED = {
     "binding": ("fn main() -> i32\n    let n: i64 = 5\n    match n\n"
                 "        0 => 1\n        k => k as i32\n", 5),
     # A binding named like a variant (`R =>` on an integer) is no catch-all but an
-    # error since R12 (#2407): test_local_takes_module_name.py, arm_over_a_variant_*.
+    # error since R12: test_local_takes_module_name.py, arm_over_a_variant_*.
     "catch_all_before_const": ("const A: i64 = 0\nfn main() -> i32\n    let n: i64 = 5\n"
                                "    match n\n        A => 1\n        _ => 2\n", 2),
     "statement_wildcard": ("fn main() -> i32\n    var r: i32 = 0\n    let n: i64 = 5\n"
@@ -267,7 +267,7 @@ ACCEPTED = {
                "        Err(e) => e\nfn main() -> i32\n    f(Err(6))\n", 6),
     "scrutinee_field": (_C + "struct H\n    c: C\nfn main() -> i32\n    let h = H { c: C.B }\n"
                         "    match h.c\n        R => 1\n        G => 2\n        B => 3\n", 3),
-    # These two are the miscompiles: before #2344, ritz1 gave 1 and invalid IR.
+    # These two are the miscompiles: ritz1 gave 1 and invalid IR.
     "scrutinee_index": (_C + "fn main() -> i32\n    var a: [2]C = [C.R, C.B]\n    match a[1]\n"
                         "        R => 1\n        G => 2\n        B => 3\n", 3),
     "scrutinee_method": (_C + _S + "fn main() -> i32\n    let s = S { c: C.G }\n    match s.get()\n"
@@ -325,7 +325,7 @@ ACCEPTED_RITZ0_ONLY = {
 
 RITZ1_CANNOT_PARSE = ("literal_payload",)
 
-# --- Every arm must be reachable (LARB R13, AGAST #2349) ------------------------
+# --- Every arm must be reachable (LARB R13) ------------------------
 #
 # Arms are tried top to bottom and the first that matches wins. An arm no value
 # can reach is an error at its pattern, naming the arm that covers it: an
@@ -337,7 +337,7 @@ RITZ1_CANNOT_PARSE = ("literal_payload",)
 #
 # name -> (source, line, col, line of the covering arm)
 UNREACHABLE = {
-    # A two-field variant: ritz1 too since AGAST #1295.
+    # A two-field variant (ritz1 handles it too).
     "two_field_variant_duplicate": ("enum P\n    Two(i64, i64)\n    Z\nfn f(p: P) -> i64\n"
                                     "    match p\n        Two(a, b) => a\n        Z => 0\n"
                                     "        Two(_, d) => d\n" + _MAIN, 8, 9, 6),
@@ -450,12 +450,12 @@ NOT_A_BOOL = {
                            3, 9),
     "false_on_an_integer": ("fn f(n: i64) -> i64\n    match n\n        0 => 0\n        false => 1\n"
                             "        _ => 2\n" + _MAIN, 4, 9),
-    # AGAST #3002: on an enum ritz0 raised an unlocated NotImplementedError.
+    # On an enum ritz0 raised an unlocated NotImplementedError.
     "true_on_an_enum": (_C + "fn f(c: C) -> i64\n    match c\n        true => 1\n"
                         "        _ => 2\n" + _MAIN, 7, 9),
 }
 
-# A variant pattern tests an enum's tag (AGAST #2409). On an integer or a bool
+# A variant pattern tests an enum's tag. On an integer or a bool
 # ritz0 emitted the arm with no case to reach it, so `Some(v)` and `R(v)` never
 # ran, and ritz1 took `R(v)` for every value; a qualified `C.R` was unlocated.
 _R = "enum C\n    R(i64)\n    G\n"
@@ -478,7 +478,7 @@ NOT_AN_ENUM_RITZ0_ONLY = {
 _VARIANT_NEEDS_ENUM = "a variant pattern needs an enum scrutinee"
 
 # A bare name on a scalar binds, and a binding can't take a variant's name
-# (AGAST #3003; LANGUAGE_SPEC §4.3): ritz1's match_refuse_arm_names, ritz0's
+# (LANGUAGE_SPEC §4.3): ritz1's match_refuse_arm_names, ritz0's
 # binder_names. The builtin variants count with no Option or Result in scope.
 NAMES_A_VARIANT = {
     "builtin_on_an_integer": ("fn main() -> i32\n    let n: i64 = 5\n    match n\n"
@@ -489,7 +489,7 @@ NAMES_A_VARIANT = {
                                    6, 9, "G"),
 }
 
-# A literal pattern compares an integer (AGAST #3002). On an enum ritz0 raised an unlocated NotImplementedError, and ritz1 compared the `%C`
+# A literal pattern compares an integer. On an enum ritz0 raised an unlocated NotImplementedError, and ritz1 compared the `%C`
 # aggregate to an i64, IR clang rejected. A `true` there is NOT_A_BOOL's error.
 NOT_AN_INTEGER = {
     "integer_on_an_enum": (_C + "fn f(c: C) -> i64\n    match c\n        R => 0\n"
@@ -497,13 +497,13 @@ NOT_AN_INTEGER = {
     "integer_on_an_option": (_OPT + "fn f(o: Option<i64>) -> i64\n    match o\n        5 => 1\n"
                              "        _ => 2\n" + _MAIN, 4, 9),
 }
-# A string arm on an enum: test_match_strview.py (AGAST #1876).
+# A string arm on an enum: test_match_strview.py.
 _LITERAL_NEEDS_INTEGER = "a literal pattern needs an integer scrutinee"
 
 # An imported const's bare name in an arm compares; it is not a fresh binding
-# (angelo's `POP =>`).  Before #2409 ritz0 dropped such an arm (then spelled
-# `insts.POP =>`, which §15.3 now refuses: test_qualified_access_refused.py,
-# AGAST #2215); it must take it, and a catch-all binding would take every arm.
+# (angelo's `POP =>`).  The arm must be taken, not dropped (`insts.POP =>`,
+# which §15.3 refuses: test_qualified_access_refused.py), and a catch-all
+# binding would take every arm.
 _INSTS = {"insts.ritz": "pub const POP: i64 = 3\npub const DUP: i64 = 4\n"}
 _MOD_CONST = ("import insts\nfn f(n: i64) -> i32\n    match n\n        POP => 1\n"
               "        DUP => 2\n        _ => 9\n"
@@ -527,7 +527,7 @@ def _compile(request, compiler, tmp_path, source, extra):
     else:
         request.getfixturevalue("ritz1_bin")
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=tmp_path,
                               env=env, capture_output=True, text=True, timeout=300)

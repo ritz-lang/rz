@@ -155,7 +155,7 @@ LANDINGS = {
     "early_return": ("fn f(b: i32, p: @C) -> @C\n" + C1 + "    if b > 0\n        return ^@c\n    p\n", "c"),
     "return_in_a_loop": ("fn f(b: i32) -> @C\n" + C1 + "    while b > 0\n        return ^@c\n    null\n", "c"),
     "tail_of_a_method": ("impl C\n    fn g(self: @C) -> @C\n" + "    " + C1 + "        ^@c\n", "c"),
-    # AGAST #4899: a local array's tail `@a` into a `[T]` is the Span over it.
+    # A local array's tail `@a` into a `[T]` is the Span over it.
     "tail_as_a_span": ("fn f() -> [i32]\n    var a: [3]i32 = [1, 2, 3]\n    ^@a\n", "a"),
 }
 
@@ -184,7 +184,7 @@ BINDINGS = {
     "let_in_a_loop": ("fn f(b: i32) -> @C\n" + C1 + "    while b > 0\n        let r = @c\n        return ^r\n    null\n", "c"),
     "var_of_the_loop": ("fn f(b: i32, p: @C) -> @C\n" + C1 + "    while b > 0\n        var r = @c\n"
                         "        if b > 1\n            return ^r\n        r = p\n    null\n", "c"),
-    # The same name in the arm before is out of scope here (#2395): `r` is this
+    # The same name in the arm before is out of scope here: `r` is this
     # arm's, so it's judged.  ritz1 left a name bound twice in a fn unjudged.
     "a_name_bound_in_the_arm_before": ("fn f(b: i32, p: @C) -> @C\n    if b > 0\n        let r = @G\n"
                                        "        p\n    else\n        var d = C { x: 1 }\n        let r = @d\n"
@@ -223,7 +223,7 @@ CALLS = {
 
 # Stays legal, and runs. (fn, the call, what main returns.)
 ALLOWED = {
-    # The caller's value must outlive the result (R2 confirms #2249's half).
+    # The caller's value must outlive the result (R2 confirms the half).
     "lent_mutable": ("fn g(c:& C) -> @&C\n    return @&c\n", "let r = g(c)\n    r.x = 4", 4),
     "lent_shared": ("fn g(c:& C) -> @C\n    return @c\n", "let r = g(c)\n    c.x = r.x + 3", 4),
     "lent_pointer": ("fn g(c:& C) -> *C\n    return @c\n", "let r = g(c)\n    r.x = 5", 5),
@@ -241,7 +241,7 @@ ALLOWED = {
                    "var n: f64 = 1.0\n    let q = g(n)\n    c.x = 5", 5),
     "lent_self": ("impl C\n    fn g(self:&) -> @&C\n        return @&self\n", "let r: @&C = c.g()\n    r.x = 2", 2),
     "lent_passed_on": ("fn g(c:& C) -> @&C\n    return id(@&c)\n", "let r = g(c)\n    r.x = 3", 3),
-    # AGAST #2391: a `-> @&T` call result or `self: @&T` is a `ptr` at the return.
+    # A `-> @&T` call result or `self: @&T` is a `ptr` at the return.
     "lent_passed_on_tail": ("fn g(c:& C) -> @&C\n    id(@&c)\n", "let r = g(c)\n    r.x = 4", 4),
     "mutable_param_passed_on": ("fn g(r: @&C) -> @&C\n    return id(r)\n", "let r = g(@&c)\n    r.x = 5", 5),
     "mutable_self": ("impl C\n    fn g(self: @&C) -> @&C\n        return self\n", "let r: @&C = c.g()\n    r.x = 6", 6),
@@ -323,7 +323,7 @@ NOT_CHECKED = {
     "a_reference_in_a_global": "fn f() -> @C\n" + C1 + "    GR = @c\n    return GR\n",
     "a_call_result_held": "fn f() -> @C\n" + C1 + "    let r = sid(@c)\n    return r\n",
     "a_call_of_a_call": "fn f() -> @C\n" + C1 + "    return sid(sid(@c))\n",
-    # #2394: an `@T` param takes an address-returning call or method as is.
+    # An `@T` param takes an address-returning call or method as is.
     "a_call_of_a_method": "fn f() -> @C\n" + C1 + "    return sid(c.me())\n",
     "a_call_of_a_raw_call": "fn f() -> @C\n" + C1 + "    return sid(rawid(@c))\n",
     "a_call_of_a_mutable_call":"fn f() -> @C\n" + C1 + "    var d = C { x: 1 }\n    return sid(id(@&d))\n",

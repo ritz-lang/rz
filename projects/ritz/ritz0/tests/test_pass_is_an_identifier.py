@@ -104,7 +104,7 @@ pub fn main() -> i32
     # `pass` is still the no-op: a statement, an `if` branch and a valueless
     # match arm, including in a fn after one that bound `pass` (the binding
     # does not leak).  It has no value: `let z: i32 = pass` is refused
-    # (AGAST #3759, test_match_pass_arm_value.py).
+    # (test_match_pass_arm_value.py).
     "still_the_noop": """\
 fn binds(pass: i32) -> i32
     return pass

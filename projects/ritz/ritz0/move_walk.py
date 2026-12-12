@@ -56,7 +56,7 @@ class MoveWalk:
                 # `@&c` doesn't meet the next arm's.
                 mark = len(self._arg_loans)
                 # A bare `t:& T` tail still reads the referent by value, used
-                # or not, as on ritz1 (AGAST #2949).
+                # or not, as on ritz1.
                 lent = (isinstance(block.expr, rast.Ident)
                         and self._lent_param(block.expr) is not None)
                 self._check_expr(block.expr, is_move_context=value_used or lent)
@@ -265,7 +265,7 @@ class MoveWalk:
         return False
 
     def _stmt_let_tuple(self, stmt: rast.LetTupleStmt) -> bool:
-        # `let (a, b) = v` (§13.6, AGAST #2282): v moves, as into a
+        # `let (a, b) = v` (§13.6): v moves, as into a
         # `let`, and each name owns its element (a struct's field, by
         # declaration order), so the emitter drops the names, not v.
         self._check_expr(stmt.value, is_move_context=True)
@@ -281,7 +281,7 @@ class MoveWalk:
 
     def _stmt_assert(self, stmt: rast.AssertStmt) -> bool:
         # Its condition is checked like any expression, as on ritz1: a
-        # call's `@&s, @s` is the same conflict there (AGAST #2438).
+        # call's `@&s, @s` is the same conflict there.
         self._check_expr(stmt.condition, is_move_context=False)
         return False
 
@@ -318,7 +318,7 @@ class MoveWalk:
             target.reowns_field = True
         elif not isinstance(target, rast.Ident):
             self._check_expr(target, is_move_context=False)
-        # A write inside a borrowed place (AGAST #2438, R11a).
+        # A write inside a borrowed place (R11a).
         self._check_mut_use(self._write_place(target), target.span, "assign")
         # After assignment, the target variable becomes owned again
         if isinstance(target, rast.Ident):
@@ -351,8 +351,8 @@ class MoveWalk:
             # The condition runs at the loop head, on every iteration.
             self._check_expr(stmt.cond, is_move_context=False)
             self._push_scope()
-            # A loop body is never a value: its last line is discarded
-            # (AGAST #3749), so an arm's call there is a temporary (#4592).
+            # A loop body is never a value: its last line is discarded,
+            # so an arm's call there is a temporary.
             done = self._check_block(stmt.body, value_used=False)
             self._pop_scope()
             return done
@@ -364,9 +364,9 @@ class MoveWalk:
         # reaches stays its owner's, so the loop only reads it.  A call's
         # `[N]T` result, or an array literal, is a temporary, dropped per
         # element after the loop however it's left: `x` is a copy of its
-        # element, as over a local, and drops nothing (AGAST #3284, #3297).
+        # element, as over a local, and drops nothing.
         # A global, or a field of one, is walked in place (§6.3): it is
-        # never dropped, so nothing moves out of it (LARB R34, #3366).
+        # never dropped, so nothing moves out of it (LARB R34).
         in_place = (self._through_reference(stmt.iter)
                     or self._array_temporary(stmt.iter)
                     or self._global_place(stmt.iter))
@@ -380,7 +380,7 @@ class MoveWalk:
             # Loop variable is defined fresh each iteration
             # For range-based for loops, the variable is i64 (Copy type)
             self.scope.define(stmt.var, rast.NamedType(stmt.span, 'i64', []), stmt.span)
-            # Discarded, as a `while` body's (#4592).
+            # Discarded, as a `while` body's.
             done = self._check_block(stmt.body, value_used=False)
             self._pop_scope()
             return done
@@ -401,7 +401,7 @@ class MoveWalk:
         self._note_loop_exit('continues')
         return True
 
-    # ---- loops (AGAST #2161) ------------------------------------------------
+    # ---- loops ------------------------------------------------
     #
     # A loop body runs again with whatever the previous iteration left, so a
     # binding declared outside the loop and moved inside it is moved at the
@@ -522,7 +522,7 @@ class MoveWalk:
             self.errors.append(self._moved_error(
                 expr.name, var_info, "", var_info.move_span, expr.span))
             return
-        # Used whole after a field was moved out (AGAST #2171).
+        # Used whole after a field was moved out.
         if var_info.moved_fields:
             fname, fspan = next(iter(var_info.moved_fields.items()))
             self.errors.append(self._moved_error(
@@ -531,9 +531,8 @@ class MoveWalk:
 
         # If this is a move context and type is not Copy, mark as moved.
         # A by-value `name: T` parameter (Borrow.CONST) owns its value
-        # (§13.2) and moves like any binding (AGAST #2157). A `name:& T`
-        # parameter's value stays the caller's, so it can't move
-        # (AGAST #2231).
+        # (§13.2) and moves like any binding. A `name:& T`
+        # parameter's value stays the caller's, so it can't move.
         if is_move_context and not self._is_copy_type(var_info.ritz_type):
             if var_info.borrow == rast.Borrow.MUTABLE:
                 self._reject_move_out(expr.span)
@@ -572,7 +571,7 @@ class MoveWalk:
     def _expr_call(self, expr: rast.Call, is_move_context: bool) -> None:
         if isinstance(expr.func, rast.Ident) and expr.func.name == 'sizeof':
             # sizeof's operand is never evaluated: it neither moves nor
-            # uses its operand (AGAST #2124; `sizeof(key)` used to move key).
+            # uses its operand (`sizeof(key)` does not move key).
             return
         # Function arguments are moved (unless Copy)
         # Borrows created for arguments are released after the call completes
@@ -598,7 +597,7 @@ class MoveWalk:
 
     def _expr_method_call(self, expr: rast.MethodCall, is_move_context: bool) -> None:
         # The receiver is borrowed (auto-ref) unless the method takes it
-        # by value (AGAST #2239). An argument moves when every method of
+        # by value. An argument moves when every method of
         # that name takes it by value.
         by_value = (self._method_takes_self(expr) or self._takes_place_behind(expr)
                     or self._intrinsic_consumes_receiver(expr))
@@ -674,7 +673,7 @@ class MoveWalk:
             self._check_expr(expr.expr, is_move_context=False)
             self._reject_move_out(expr.span)
         elif self._numbered_struct_field(expr) is not None:
-            # `h.0` of a struct: no such field, in any position (AGAST #3233).
+            # `h.0` of a struct: no such field, in any position.
             # The one error: it's no use of `h`, so what moved out of `h`
             # doesn't add a second.
             self.errors.append(OwnershipError(
@@ -693,7 +692,7 @@ class MoveWalk:
         if not is_move_context:
             return
         if self._through_reference(expr):
-            # `p[i].f`: _field_path_type doesn't type an element (#2444).
+            # `p[i].f`: _field_path_type doesn't type an element.
             if self.types.is_move_only(self._field_path_type(expr) or self._place_type(expr)):
                 self._reject_move_out(expr.span)
         elif self._moves_out_of_element(expr):
@@ -730,20 +729,20 @@ class MoveWalk:
 
     def _expr_array_fill(self, expr: rast.ArrayFill, is_move_context: bool) -> None:
         # `[v; n]` owns its value like a literal owns its elements, so
-        # `[t; 2]` with `t:& Res` moves out of the reference (AGAST #2948).
+        # `[t; 2]` with `t:& Res` moves out of the reference.
         self._check_expr(expr.value, is_move_context=True)
         # It copies that one value into each element: n > 1 of a
-        # move-only one would drop it n times (AGAST #2963).
+        # move-only one would drop it n times.
         if expr.count > 1 and self.types.is_move_only(self._fill_value_type(expr.value)):
             self.errors.append(OwnershipError(array_rules.FILL_MOVE_ONLY, expr.span))
 
     def _expr_match(self, expr: rast.Match, is_move_context: bool) -> None:
         # What a reference reaches stays its owner's, and an element its
-        # array's (#2268): matching it only reads.
+        # array's: matching it only reads.
         reads = (self._through_reference(expr.expr)
                  or self._element_root(expr.expr) is not None)
         self._check_expr(expr.expr, is_move_context=not reads)
-        # The match owns a scrutinee it moved (AGAST #2177, ritz1 #2174).
+        # The match owns a scrutinee it moved.
         owned = self._owned_scrutinee_type(expr.expr)
         expr.owns_scrutinee = owned
         lent = None if owned is not None else self._lent_scrutinee_type(expr.expr)
@@ -798,7 +797,7 @@ class MoveWalk:
     def _expr_try(self, expr: rast.TryOp, is_move_context: bool) -> None:
         # `e?` consumes `e` whichever way it goes: the Err payload moves into
         # the returned Err even when the expression's value is discarded, so
-        # the carrier is moved, not dropped at its scope end (AGAST #2159).
+        # the carrier is moved, not dropped at its scope end.
         self._check_expr(expr.expr, is_move_context=True)
         # The Err path returns through every block's defers; the Ok path
         # goes on, so their moves don't carry past the `?`.
@@ -814,7 +813,7 @@ class MoveWalk:
 
     def _expr_cast(self, expr: rast.Cast, is_move_context: bool) -> None:
         # `v as T` hands its operand's value on: it moves wherever the
-        # cast does (AGAST #2948; `t as Res` with `t:& Res` copied out).
+        # cast does (`t as Res` with `t:& Res` copied out).
         self._raw_written(expr)
         self._check_ref_cast(expr)
         self._check_expr(expr.expr, is_move_context=is_move_context)

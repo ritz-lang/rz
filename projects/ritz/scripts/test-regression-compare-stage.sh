@@ -1,5 +1,5 @@
 #!/bin/bash
-# Self-test for regression.sh's stage DRIVERS (AGAST #1838).
+# Self-test for regression.sh's stage DRIVERS.
 #
 # The other self-tests cover helpers (Stage 5's set comparison, the worker's
 # inject hook, the pool, Stage 4's bootstrap make).  Nothing covered what a

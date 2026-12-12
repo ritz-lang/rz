@@ -67,12 +67,12 @@ REROUTE_256 = (r"    [irq] APIC ID 256: device interrupts -> APIC ID 0 (MSI addr
 NVME = (r"[msix] nvme harland-irq: MSI-X on, vectors admin=64 io=65\n"
         r"[msix] nvme interrupts: 3, commands waited: 2, completions without one: 0\n")
 SUITE = r"  ALL TESTS PASSED\n"
-# #4582: q35 has an MCFG; config access moves to ECAM once segment 0 matches
+# q35 has an MCFG; config access moves to ECAM once segment 0 matches
 MCFG_0 = r"[pci] MCFG segment 0000 buses 00-ff ECAM B0000000\n"
 ECAM_OK = r"[pci] ECAM matches port I/O on segment 0 (8 functions)\n"
 PCI_ECAM = MCFG_0 + ECAM_OK
 
-# #4599: the plain boot's pxb-pcie root bus, found by the root-bus scan
+# the plain boot's pxb-pcie root bus, found by the root-bus scan
 PXB_ROOT = r"[pci] root bus 0000:40: 2 functions\n"
 
 PASSED = X2APIC + DEST_8BIT + ioapic(0, 0) + bsp(0) + APS + REROUTE_256 + PCI_ECAM + PXB_ROOT + NVME + SUITE
@@ -81,10 +81,10 @@ IR_ON = r"      Interrupt remapping: VT-d on, 1 unit(s), table at 3DE000, 32-bit
 DEST_IR = r"      Device interrupt destinations: interrupt remapping (32-bit APIC IDs)\n"
 IOAPIC_IR = r"      I/O APIC: IRQ 1 -> APIC ID 0, IRQ 4 -> APIC ID 0 (remapped: IRTE 1, 4)\n"
 NVME_IR = NVME.replace("io=65\\n", "io=65 (IRTE 192, 193 -> APIC ID 0, 0)\\n", 1)
-# #4339: the AP's own I/O vector, set up through an IRTE aimed at APIC ID 256
+# the AP's own I/O vector, set up through an IRTE aimed at APIC ID 256
 AP_IR = (r"[msix] nvme AP 256: nsid 1: LBA 32568-32767 fnv1a=2166136261, waited=1, interrupted=1, "
          r"IRTE 194 -> APIC ID 256\n")
-# #4339: a level-triggered pin. VT-d keeps the vector in the entry, so the
+# a level-triggered pin. VT-d keeps the vector in the entry, so the
 # LAPIC's EOI broadcast clears it; AMD-Vi puts the IRTE handle there.
 LEVEL_VTD = r"      I/O APIC: level pin 23: entry vector 55 for vector 55, broadcast EOI\n"
 LEVEL_AMD = r"      I/O APIC: level pin 23: entry vector 23 for vector 55, directed EOI\n"
@@ -208,7 +208,7 @@ def test_both_boots_run_by_default(tree):
     assert r.returncode == 1 and "PASS: [plain] init Tier-1 suite" in r.stdout and "FAIL: [vtd]" in r.stdout
     argv = (tree["tmp"] / "stub.log").read_text().splitlines()
     assert len(argv) == 2 and "intel-iommu" not in argv[0] and "intel-iommu" in argv[1]
-    # #4599: the pxb-pcie root bus is the plain boot's alone
+    # the pxb-pcie root bus is the plain boot's alone
     assert "pxb-pcie,id=pxb40,bus_nr=0x40,bus=pcie.0" in argv[0] and "pxb-pcie" not in argv[1]
 
 
@@ -240,12 +240,12 @@ def test_the_vtd_line_does_not_pass_an_amdvi_boot(tree):
     (AMDVI_PASSED.replace(IOAPIC_IR, ioapic(0, 0)), "not in the remappable format"),
     (AMDVI_PASSED.replace(NVME_IR, NVME), "NVMe MSI-X entries are not in the remappable format"),
     (AMDVI_PASSED.replace("-> APIC ID 0, 0)", "-> APIC ID 0, 256)"), "want \"(IRTE 192, 193 -> APIC ID 0, 0)\""),
-    # #4339: the AP's IRTE, and an interrupt delivered through it
+    # the AP's IRTE, and an interrupt delivered through it
     (AMDVI_PASSED.replace(AP_IR, ""), "no NVMe read on APIC ID 256"),
     (AMDVI_PASSED.replace("IRTE 194 -> APIC ID 256", "IRTE 194 -> APIC ID 0"), "IRTE aimed at APIC ID 0, want 256"),
     (AMDVI_PASSED.replace(", IRTE 194 -> APIC ID 256", ""), "not set up through an IRTE"),
     (AMDVI_PASSED.replace("waited=1, interrupted=1", "waited=1, interrupted=0"), "interrupted=0"),
-    # #4339: level pins under AMD-Vi need the directed EOI
+    # level pins under AMD-Vi need the directed EOI
     (AMDVI_PASSED.replace(LEVEL_AMD, LEVEL_AMD.replace("directed", "broadcast")), "want directed EOI"),
     (AMDVI_PASSED.replace(LEVEL_AMD, ""), "no level pin set up"),
 ])
@@ -304,11 +304,11 @@ def test_with_the_extended_destination_id_256_keeps_its_own(tree):
     (PASSED.replace("without one: 0", "without one: 2"), "arrived without an interrupt"),
     (PASSED.replace(SUITE, ""), "did not report ALL TESTS PASSED"),
     (PASSED + r"KERNEL PANIC\n", "kernel exception"),
-    # #4582: ECAM on q35, checked against port I/O first
+    # ECAM on q35, checked against port I/O first
     (PASSED.replace(MCFG_0, ""), "no MCFG entry for segment 0 logged"),
     (PASSED.replace(ECAM_OK, ""), "ECAM not checked against port I/O on segment 0"),
     (PASSED.replace("(8 functions)", "(0 functions)"), "ECAM not checked against port I/O on segment 0"),
-    # #4599: the pxb-pcie root bus and what sits behind its root port
+    # the pxb-pcie root bus and what sits behind its root port
     (PASSED.replace(PXB_ROOT, ""), "pxb-pcie root bus not enumerated"),
     (PASSED.replace(PXB_ROOT, PXB_ROOT.replace("2 functions", "1 functions")), "pxb-pcie root bus not enumerated"),
 ])

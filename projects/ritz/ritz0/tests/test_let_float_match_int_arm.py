@@ -115,7 +115,7 @@ fn main() -> i32
     return 42
 """
 
-# The #1357 note in test/test_diff_float_neg_payload.ritz: an f32 payload arm
+# The note in test/test_diff_float_neg_payload.ritz: an f32 payload arm
 # next to a `0.0` (f64) literal arm. Under an annotation the arms merge at it.
 F32_ARM_NEXT_TO_FLOAT_LITERAL = """\
 import ritzlib.option
@@ -194,7 +194,7 @@ fn main() -> i32
 """
 
 # The if-expression form, both arm orders, f64 and f32. `if c then 0 else 1.5`
-# used to merge at i64 and silently truncate 1.5 to 1.
+# must not merge at i64 and silently truncate 1.5 to 1.
 IF_EXPRESSION = """\
 fn a64(n: i32) -> f64
     let a: f64 = if n > 2 then 0 else 1.5
@@ -263,7 +263,7 @@ fn main() -> i32
 
 # Nested value tails: an else-if chain and a match inside a match arm. The
 # annotation reaches every tail of the initialiser, recursively, in both
-# compilers (ritz1 since #2092).
+# compilers.
 ELSE_IF_CHAIN = """\
 fn f(n: i32) -> f64
     let a: f64 = if n > 5 then 1.5 else if n > 2 then 2 else 0.25
@@ -403,7 +403,7 @@ fn main() -> i32
     return 42
 """
 
-# AGAST #3313: every arm an integer, of differing types. ritz0 merged
+# Every arm an integer, of differing types. ritz0 merged
 # `k` (i32) and `1` (i64) at i64, and the annotation then refused i64 -> f64
 # as lossy. Under the annotation each arm converts on its own (ritz1's rule),
 # so `k` converts as the exact i32 it is and the literal is exempt.
@@ -477,7 +477,7 @@ fn main() -> i32
 # The match form, all integer arms of differing types. Each arm converts by
 # its own type: merged first, u32 and i16 widened to an i32 phi and 4e9 came
 # out negative. A u32 *payload* binding `x` converted signed in ritz0 too: the
-# merge converts after the arm's scope closed, so x's type was gone (#3332).
+# merge converts after the arm's scope closed, so x's type was gone.
 ALL_INT_ARMS_MATCH = """\
 import ritzlib.option
 
@@ -634,7 +634,7 @@ def _ritz0_compile(run_ritz0, tmp_path: Path, program: str):
 
 @pytest.mark.integration
 @pytest.mark.parametrize("program,where,words", [
-    # #2093: at the pointer arm, in the plain form's words.
+    # At the pointer arm, in the plain form's words.
     pytest.param(POINTER_ARM, "bad.ritz:7:17:", "cannot use a pointer as a float",
                  id="pointer-arm"),
     # At the `let` (line 5), naming the variable and its annotation.
@@ -654,11 +654,11 @@ def test_ritz0_rejects_non_numeric_arm_with_location(run_ritz0, tmp_path, progra
 def test_ritz1_rejects_pointer_arm(ritz1_bin, tmp_path):
     rc, diag = _ritz1_run(ritz1_bin, tmp_path, POINTER_ARM)
     assert rc is None
-    # AGAST #3626: at the pointer arm, in ritz0's words.
+    # At the pointer arm, in ritz0's words.
     assert "prog.ritz:7:17: error: cannot use a pointer as a float" in diag, diag
 
 
-# --- AGAST #3313: an arm that really is lossy --------------------------------
+# --- an arm that really is lossy --------------------------------
 #
 # Converting per arm does not exempt a non-literal i64 arm: it is refused just
 # as `let a: f64 = x` is, in both compilers, whether its sibling is an i32
@@ -722,9 +722,9 @@ def test_ritz1_refuses_lossy_int_arm(ritz1_bin, tmp_path, program):
     assert LOSSY_WORDS in diag, diag
 
 
-# AGAST #3332: a u64 payload arm is refused as `u64`, not `i64`: its
+# A u64 payload arm is refused as `u64`, not `i64`: its
 # signedness is read in the arm, where `x` is still bound. ritz1 accepted this
-# arm with a silent sitofp until AGAST #3345: the payload binding never reached
+# arm with a silent sitofp: the payload binding never reached
 # its narrowing table, so its type was unknown and nothing was refused.
 LOSSY_U64_PAYLOAD = """\
 import ritzlib.option
@@ -763,7 +763,7 @@ def test_ritz1_refuses_64bit_payload_arm(ritz1_bin, tmp_path, compiler, ty):
             in diag), diag
 
 
-# --- AGAST #3344: an integer match's ident binding has the scrutinee's type ---
+# --- an integer match's ident binding has the scrutinee's type ---
 #
 # `n => ...` in a match on a u32 bound `n` to the bare LLVM value, so ritz0
 # read it as signed: `let b: f64 = n` in the arm, and the float-annotated
@@ -837,7 +837,7 @@ def test_int_match_binding_converts_by_scrutinee_type(
 
 
 # A u64 `n` is refused as `u64` (it was `i64`), at `n`, by every compiler.
-# ritz1 accepted it in both forms until AGAST #3358 (with #3345): `n` never
+# ritz1 accepted it in both forms: `n` never
 # reached its narrowing table, so it had no type.
 INT_MATCH_U64_AT = {"in-arm-let": "bad.ritz:5:26:", "annotated-arm": "bad.ritz:4:14:"}
 

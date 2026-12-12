@@ -36,7 +36,7 @@ trap 'rm -rf "$BUILD_DIR"' EXIT
 TESTS_RUN=0
 TESTS_FAILED=0
 
-# Stage 5 checks the sets against the corpus (AGAST #1341), so give it a
+# Stage 5 checks the sets against the corpus, so give it a
 # synthetic one: an example per key, keyed by its bare name.
 EXAMPLES_DIR="$BUILD_DIR/examples"
 
@@ -163,7 +163,7 @@ fi
 setup_sets '' ''
 expect "both stages ran and accepted nothing is agreement" 0 0
 
-# The denominator (AGAST #1341).  The pass line names the whole corpus and
+# The denominator.  The pass line names the whole corpus and
 # splits it, rather than quoting |accept set| as though it were the corpus.
 CORPUS_EXTRA=$'x\ny'
 setup_sets $'a\nb\nc' $'a\nb\nc'
@@ -190,8 +190,8 @@ fi
 rm -f "$BUILD_DIR"/stage1_*
 
 # An example one compiler was never asked about is not agreement, even when
-# the accept sets match.  Before #1341 this was the no-baseline skip in
-# Stages 3/4: absent from both sets, so the sets agreed and Stage 5 was green.
+# the accept sets match.  Absent from both sets, the sets would agree and
+# Stage 5 would be green.
 UNASKED_ritz1_bootstrap="y"
 setup_sets $'a\nb\nc' $'a\nb\nc'
 expect "an example ritz1 was never asked about fails" 1 1

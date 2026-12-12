@@ -55,7 +55,7 @@ pub fn main() -> i32
 
 # The chacha20 shape: a parenthesised binary receiver over indexed u32 slots.
 # The array is a global: a LOCAL `var st: [4]u32` is itself miscompiled by
-# ritz1 today (indexed as [4 x i64], #1564), independent of this ticket.
+# ritz1 today (indexed as [4 x i64]), independent of this ticket.
 PAREN_RECEIVER = """\
 var g_st: [4]u32
 

@@ -65,7 +65,7 @@ def test_ritz1_self_compiles_emitter_stmt(ritz1_bin, tmp_path):
     assert "arena" not in proc.stderr, proc.stderr[-2000:]
 
 
-# AGAST #4842: a failed alternative's nodes stay in the arena, so a grammar rule
+# A failed alternative's nodes stay in the arena, so a grammar rule
 # that re-parses a nested expression multiplies the arena use per nesting level.
 # `call_args : args COMMA | args` parsed every argument list twice when it had
 # no trailing comma, `args : expr COMMA args | expr` parsed the last argument

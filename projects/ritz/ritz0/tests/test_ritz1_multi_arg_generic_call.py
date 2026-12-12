@@ -260,7 +260,7 @@ fn f(x: bool, y: bool) -> i32
 """
 
 COMPARISONS = {
-    # The #1300 case named in the ticket, verbatim.
+    # The case named in the ticket, verbatim.
     "ticket_comparison_pair": CMP_F
     + """\
 pub fn main() -> i32
@@ -313,6 +313,6 @@ def test_ritz0_reads_the_comparison_pair_as_a_call(tmp_path):
         "ritz0", tmp_path, "cmp_ritz0", COMPARISONS["ticket_comparison_pair"]
     )
     assert comp.returncode != 0
-    # Its type args `<b, c>` name locals, not types: since AGAST #3932 that is
+    # Its type args `<b, c>` name locals, not types: that is
     # the first error, before the arity one ("called with 1 argument").
     assert "unknown type `b`" in comp.stdout + comp.stderr

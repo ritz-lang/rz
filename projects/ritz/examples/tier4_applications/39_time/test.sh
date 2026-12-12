@@ -1,8 +1,8 @@
 #!/bin/bash
 # Integration tests for `time` — measure elapsed wall/user/sys time of a command.
 set -euo pipefail
-# Scratch from mktemp -d, removed only by this trap: gates share /tmp
-# (AGAST #3178), so a fixed /tmp name is shared with every other gate.
+# Scratch from mktemp -d, removed only by this trap: gates share /tmp,
+# so a fixed /tmp name is shared with every other gate.
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 
@@ -29,8 +29,8 @@ out=$(cat "$T"/time_out)
 [[ "$out" == *"real"* ]] || fail "expected 'real' for /bin/false, got:\n$out"
 
 # --- environment passthrough: the child inherits our environment exactly — same entries, same
-# order, '=' inside a value and empty values intact (AGAST #1480: the envp
-# handed to execve comes from ritzlib.process's exec_prepare, AGAST #4648).
+# order, '=' inside a value and empty values intact (the envp
+# handed to execve comes from ritzlib.process's exec_prepare).
 expected=$(printf 'A=1\nB==2\nEMPTY=\nPATH=/usr/bin:/bin')
 result=$(env -i A=1 B==2 EMPTY= PATH=/usr/bin:/bin "$TIME" env 2>/dev/null)
 if [ "$result" = "$expected" ]; then
