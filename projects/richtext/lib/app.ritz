@@ -1,0 +1,506 @@
+# app: the rich-text editor as an iris.ui app. A toolbar (bold, italic,
+# underline, three heading levels, the two lists, save) over a page that
+# shows the document as `richtext.layout` sets it, with the caret, and a
+# status line naming the file and whether it is saved.
+#
+# Keys: text types at the caret; Enter, Backspace, Delete, the arrows, Home
+# and End edit and move as usual (Enter on an empty list item ends the
+# list); Ctrl+B, Ctrl+I and Ctrl+U toggle a style over the word at the
+# caret; Ctrl+Z undoes, Ctrl+Y redoes, Ctrl+S saves; Escape closes. A
+# heading or list button turns the caret's block into that kind, or back
+# into a paragraph when it is that kind already.
+#
+# The file is Markdown (`richtext.markdown`), read and written through
+# `Files` so a test runs with no disk. A file that does not load is never
+# overwritten: the editor opens empty and refuses to save.
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file, write_file }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+
+import iris.core.geom { Length, Rect }
+import iris.core.page { Look, TextPage }
+import iris.core.theme { Space, Surface, Tone }
+import iris.ui.app { App, Effect, Preferred, Resize }
+import iris.ui.key { Key }
+import iris.ui.node { Node, Role, button, column, row, spacer, text, text_page }
+
+import richtext.block { Block, BlockKind }
+import richtext.document { Document, EditError, Pos, TextRange }
+import richtext.editor { Editor }
+import richtext.layout { CaretMove, DocumentLayout, Line, Paragraph, TextMetrics, layout_document }
+import richtext.markdown { load_markdown, save_markdown }
+import richtext.style { InlineStyle, StyleSet }
+
+# The width the page sets its text at, logical pixels: a page, not the
+# window, so a document wraps the same in every window.
+pub const PAGE_WIDTH: f32 = 600.0
+# The space around the page's text.
+pub const PAGE_MARGIN: f32 = 16.0
+# The toolbar's height, logical pixels.
+pub const TOOLBAR_HEIGHT: f32 = 40.0
+const CARET_WIDTH: f32 = 2.0
+const PREFERRED_COLUMNS: i64 = 80
+const PREFERRED_LINES: i64 = 40
+
+const SPACE: u32 = 0x20
+const BULLET: StrView = "•"
+
+# The letters of the Ctrl chords.
+const KEY_BOLD: u32 = 0x62              # b
+const KEY_ITALIC: u32 = 0x69            # i
+const KEY_UNDERLINE: u32 = 0x75         # u
+const KEY_UNDO: u32 = 0x7A              # z
+const KEY_REDO: u32 = 0x79              # y
+const KEY_SAVE: u32 = 0x73              # s
+
+# A move of the caret.
+pub enum Motion
+    Left
+    Right
+    Up                          # a line up, keeping the column of a run of Ups and Downs
+    Down
+    Home                        # the start of the caret's line
+    End
+
+# What the user did.
+pub enum Input
+    Typed(u32)                  # a character typed at the caret
+    Enter
+    Backspace
+    Delete
+    Move(Motion)
+    Toggle(InlineStyle)         # over the word at the caret
+    Kind(BlockKind)             # the caret's block becomes this, or a paragraph again
+    Undo
+    Redo
+    Save
+    Quit
+
+# Where documents are read from and written to: the file system, or a
+# test's fake.
+pub trait Files
+    # The text of the file at `path`.
+    fn read(self: @&Self, path: StrView) -> Result<String, Errno>
+    # Replaces the file at `path` with `text`.
+    fn write(self: @&Self, path: StrView, text: StrView) -> Result<(), Errno>
+
+# The file system.
+pub struct DiskFiles
+
+impl DiskFiles
+    pub fn new() -> DiskFiles
+        DiskFiles {}
+
+impl Files for DiskFiles
+    fn read(self: @&DiskFiles, path: StrView) -> Result<String, Errno>
+        read_file(path)
+
+    fn write(self: @&DiskFiles, path: StrView, text: StrView) -> Result<(), Errno>
+        write_file(path, text)?
+        Ok(())
+
+# Where the document stands against its file.
+pub enum Saved
+    Clean                       # as the file holds it
+    Changed                     # edited since it was opened or saved
+    Failed(Errno)               # the last save did not write
+    Unloadable                  # the file did not load: it is never written
+
+# The editor of one file, measuring its text with `T` and keeping it in `F`.
+pub struct RichText<T, F>
+    editor: Editor
+    path: String
+    files: F
+    metrics: T
+    shown: DocumentLayout       # the document as last set, for the view
+    caret: Pos
+    goal_x: Option<f32>         # the x a run of Up and Down aims for
+    saved: Saved
+    revision: u64               # bumped whenever the page draws differently
+    drawn: TextPage             # the page as set after the last message
+
+impl<T: TextMetrics, F: Files> RichText<T, F>
+    # The editor of the Markdown file at `path`: what it holds, or an
+    # empty document when there is no such file yet.
+    pub fn open(path: StrView, metrics: T, files: F) -> RichText<T, F>
+        var store: F = files
+        var saved: Saved = Saved.Clean
+        let doc: Document = match store.read(path)
+            Ok(text) =>
+                match load_markdown(text.as_view())
+                    Ok(d) => d
+                    Err(_) =>
+                        saved = Saved.Unloadable
+                        Document.new()
+            Err(e) =>
+                match e
+                    NoEnt => pass
+                    _ => saved = Saved.Unloadable
+                Document.new()
+        var measure: T = metrics
+        let shown: DocumentLayout = layout_document(@doc, PAGE_WIDTH, @&measure)
+        var app: RichText<T, F> = RichText {
+            editor: Editor.with_document(doc),
+            path: String.from(path),
+            files: store,
+            metrics: measure,
+            shown: shown,
+            caret: Pos.new(0, 0),
+            goal_x: None,
+            saved: saved,
+            revision: 0,
+            drawn: TextPage.new(0)
+        }
+        app.drawn = app.page()
+        app
+
+    # The document, as the edits have left it.
+    pub fn document(self: @RichText<T, F>) -> @Document
+        self.editor.document()
+
+    # Where the caret stands.
+    pub fn caret(self: @RichText<T, F>) -> Pos
+        self.caret
+
+    # Where the document stands against its file.
+    pub fn saved(self: @RichText<T, F>) -> Saved
+        self.saved
+
+    # The files, as the saves have left them.
+    pub fn files(self: @RichText<T, F>) -> @F
+        @self.files
+
+    # The document as Markdown, as a save writes it.
+    pub fn markdown(self: @RichText<T, F>) -> String
+        save_markdown(self.editor.document())
+
+    # "name — saved", or what is wrong with the file.
+    pub fn status(self: @RichText<T, F>) -> String
+        let name: StrView = self.path.as_view()
+        var out: String = String.new()
+        match self.saved
+            Clean => format_into(@&out, "{name}: saved")
+            Changed => format_into(@&out, "{name}: edited")
+            Failed(e) =>
+                let why: StrView = e.message()
+                format_into(@&out, "{name}: not saved: {why}")
+            Unloadable =>
+                format_into(@&out, "{name}: did not load; it will not be overwritten")
+        out
+
+    # Applies `msg`. Returns Effect.Close for Quit.
+    fn apply(self: @&RichText<T, F>, msg: Input) -> Result<Effect, EditError>
+        let goal_before: Option<f32> = self.goal_x
+        self.goal_x = None
+        match msg
+            Typed(c) =>
+                var typed: String = String.new()
+                if typed.push_char(c)
+                    self.caret = self.editor.type_text(self.caret, typed.as_view())?
+                    self.edited()
+            Enter => self.enter()?
+            Backspace => self.remove(self.editor.document().prev_pos(self.caret), Some(self.caret))?
+            Delete => self.remove(Some(self.caret), self.editor.document().next_pos(self.caret))?
+            Move(motion) => self.move_caret(motion, goal_before)
+            Toggle(style) =>
+                match self.word_at_caret()
+                    Some(word) =>
+                        self.editor.toggle_style(word, style)?
+                        self.edited()
+                    None => pass
+            Kind(kind) =>
+                let now: BlockKind = self.block_kind(self.caret.block)
+                let next: BlockKind = if now == kind then BlockKind.Paragraph else kind
+                self.editor.set_kind(self.caret.block, next)?
+                self.edited()
+            Undo =>
+                if self.editor.undo()
+                    self.edited()
+            Redo =>
+                if self.editor.redo()
+                    self.edited()
+            Save => self.save()
+            Quit => return Ok(Effect.Close)
+        self.caret = self.clamped(self.caret)
+        self.revision += 1
+        self.drawn = self.page()
+        Ok(Effect.None)
+
+    # Deletes from `start` to `end`, a character either side of the caret;
+    # nothing when either is None, at the document's start or end.
+    fn remove(self: @&RichText<T, F>, start: Option<Pos>, end: Option<Pos>) -> Result<(), EditError>
+        match start
+            Some(from) =>
+                match end
+                    Some(to) =>
+                        self.caret = self.editor.delete(TextRange.new(from, to))?
+                        self.edited()
+                    None => pass
+            None => pass
+        Ok(())
+
+    # Moves the caret. Up and Down aim for `goal`, the column the moves
+    # before them aimed for, and keep it.
+    fn move_caret(self: @&RichText<T, F>, motion: Motion, goal: Option<f32>)
+        let doc: @Document = self.editor.document()
+        match motion
+            Left => self.caret = doc.prev_pos(self.caret).unwrap_or(self.caret)
+            Right => self.caret = doc.next_pos(self.caret).unwrap_or(self.caret)
+            Up => self.step_line(self.shown.up(self.caret, goal), goal)
+            Down => self.step_line(self.shown.down(self.caret, goal), goal)
+            Home => self.caret = Pos.new(self.caret.block, self.line_of_caret().start)
+            End => self.caret = Pos.new(self.caret.block, self.line_end())
+
+    # Takes a move to the line above or below, or stays put keeping `goal`.
+    fn step_line(self: @&RichText<T, F>, step: Option<CaretMove>, goal: Option<f32>)
+        match step
+            Some(s) =>
+                self.caret = s.pos
+                self.goal_x = Some(s.goal_x)
+            None => self.goal_x = goal
+
+    # Enter: a new block, or the end of a list on an empty item.
+    fn enter(self: @&RichText<T, F>) -> Result<(), EditError>
+        let kind: BlockKind = self.block_kind(self.caret.block)
+        let is_item: bool = kind == BlockKind.BulletItem or kind == BlockKind.NumberedItem
+        if is_item and self.block_len(self.caret.block) == 0
+            self.editor.set_kind(self.caret.block, BlockKind.Paragraph)?
+        else
+            self.caret = self.editor.split_block(self.caret)?
+        self.edited()
+        Ok(())
+
+    fn save(self: @&RichText<T, F>)
+        match self.saved
+            Unloadable => return
+            Clean | Changed | Failed => pass
+        let text: String = save_markdown(self.editor.document())
+        match self.files.write(self.path.as_view(), text.as_view())
+            Ok(_) => self.saved = Saved.Clean
+            Err(e) => self.saved = Saved.Failed(e)
+
+    # The document changed: set it again and mark it edited.
+    fn edited(self: @&RichText<T, F>)
+        self.shown = layout_document(self.editor.document(), PAGE_WIDTH, @&self.metrics)
+        match self.saved
+            Unloadable => pass
+            Clean | Changed | Failed => self.saved = Saved.Changed
+
+    # `at`, or the nearest position that is in the document: an undo may
+    # take away the text the caret stood in.
+    fn clamped(self: @RichText<T, F>, at: Pos) -> Pos
+        let doc: @Document = self.editor.document()
+        if at.block >= doc.block_count()
+            return doc.end()
+        var offset: i64 = at.offset
+        let len: i64 = self.block_len(at.block)
+        if offset > len
+            offset = len
+        while offset > 0 and doc.check(Pos.new(at.block, offset)).is_err()
+            offset -= 1
+        Pos.new(at.block, offset)
+
+    fn block_kind(self: @RichText<T, F>, index: i64) -> BlockKind
+        match self.editor.document().block(index)
+            Some(b) => b.kind
+            None => BlockKind.Paragraph
+
+    fn block_len(self: @RichText<T, F>, index: i64) -> i64
+        match self.editor.document().block(index)
+            Some(b) => b.len()
+            None => 0
+
+    # The line the caret shows on.
+    fn line_of_caret(self: @RichText<T, F>) -> Line
+        match self.shown.paragraph(self.caret.block)
+            Some(p) =>
+                match p.line(p.line_at(self.caret.offset))
+                    Some(line) => line
+                    None => unreachable("line_at names a line of its paragraph")
+            None => unreachable("the caret's block is laid out")
+
+    # The last caret stop on the caret's line: its end on the block's last
+    # line, else before its last character, as a wrapped line's end shows
+    # on the line after.
+    fn line_end(self: @RichText<T, F>) -> i64
+        let line: Line = self.line_of_caret()
+        if line.end == self.block_len(self.caret.block)
+            return line.end
+        match self.editor.document().prev_pos(Pos.new(self.caret.block, line.end))
+            Some(p) => p.offset
+            None => line.end
+
+    # The word the caret is in or touches: the characters other than spaces
+    # on both sides of it. None when the caret has a space or a block edge
+    # on both sides.
+    fn word_at_caret(self: @RichText<T, F>) -> Option<TextRange>
+        let doc: @Document = self.editor.document()
+        let block: @Block = doc.block(self.caret.block)?
+        let bytes: [u8] = block.as_view().as_bytes()
+        var start: i64 = self.caret.offset
+        while start > 0
+            let before: Pos = doc.prev_pos(Pos.new(self.caret.block, start))?
+            if utf8_unit_at(bytes, before.offset).cp == SPACE
+                break
+            start = before.offset
+        var end: i64 = self.caret.offset
+        while end < bytes.len
+            let unit: Utf8Unit = utf8_unit_at(bytes, end)
+            if unit.cp == SPACE
+                break
+            end += unit.len
+        if start == end
+            return None
+        Some(TextRange.new(Pos.new(self.caret.block, start), Pos.new(self.caret.block, end)))
+
+    # The page: every block's runs line by line, list markers, the caret.
+    fn page(self: @&RichText<T, F>) -> TextPage
+        var page: TextPage = TextPage.new(self.revision)
+        let doc: @Document = self.editor.document()
+        var top: f32 = PAGE_MARGIN
+        var number: i64 = 0
+        for i in 0..doc.block_count()
+            let block: @Block = match doc.block(i)
+                Some(b) => b
+                None => unreachable("every index below block_count() is a block")
+            let para: @Paragraph = match self.shown.paragraph(i)
+                Some(p) => p
+                None => unreachable("every block is laid out")
+            number = if block.kind == BlockKind.NumberedItem then number + 1 else 0
+            self.set_marker(@&page, block, para, top, number)
+            self.set_block(@&page, block, para, top)
+            top += para.size().height
+        match self.shown.caret_rect(self.caret)
+            Some(r) =>
+                page.mark(Rect {
+                    x: PAGE_MARGIN + r.x, y: PAGE_MARGIN + r.y, width: CARET_WIDTH, height: r.height
+                }, Tone.Accent)
+            None => pass
+        page
+
+    # A list item's bullet or number, on its first line before its text.
+    fn set_marker(self: @&RichText<T, F>, page: @&TextPage, block: @Block, para: @Paragraph,
+                  top: f32, number: i64)
+        let line: Line = match para.line(0)
+            Some(l) => l
+            None => return
+        let size: f32 = self.metrics.size(block.kind)
+        let x: f32 = PAGE_MARGIN
+        match block.kind
+            BulletItem =>
+                page.set(BULLET, x, top + line.baseline, size, Look.plain(), Tone.Muted)
+            NumberedItem =>
+                var label: String = String.new()
+                format_into(@&label, "{number}.")
+                page.set(label.as_view(), x, top + line.baseline, size, Look.plain(), Tone.Muted)
+            Paragraph | Heading1 | Heading2 | Heading3 => pass
+
+    # `block`'s runs cut at its lines.
+    fn set_block(self: @&RichText<T, F>, page: @&TextPage, block: @Block,
+                 para: @Paragraph, top: f32)
+        let size: f32 = self.metrics.size(block.kind)
+        for k in 0..para.line_count()
+            match para.line(k)
+                Some(line) => set_line(page, block, para, line, top, size)
+                None => unreachable("k is below line_count()")
+
+impl<T: TextMetrics, F: Files> App<Input> for RichText<T, F>
+    fn view(self: @RichText<T, F>) -> Node<Input>
+        let line: String = self.status()
+        let words: String = self.editor.document().to_text()
+        let laid: f32 = self.shown.size().height + 2.0 * PAGE_MARGIN
+        column<Input>().on_key(key_msg)
+            row<Input>().height(Length.Px(TOOLBAR_HEIGHT)).gap(Space.S).pad(Space.S)
+                tool("B", "Bold", Input.Toggle(InlineStyle.Bold))
+                tool("I", "Italic", Input.Toggle(InlineStyle.Italic))
+                tool("U", "Underline", Input.Toggle(InlineStyle.Underline))
+                tool("H1", "Heading 1", Input.Kind(BlockKind.Heading1))
+                tool("H2", "Heading 2", Input.Kind(BlockKind.Heading2))
+                tool("H3", "Heading 3", Input.Kind(BlockKind.Heading3))
+                tool("•", "Bulleted list", Input.Kind(BlockKind.BulletItem))
+                tool("1.", "Numbered list", Input.Kind(BlockKind.NumberedItem))
+                spacer<Input>(1.0)
+                tool("Save", "Save", Input.Save)
+            text_page<Input>(self.drawn.clone())
+                .width(Length.Px(PAGE_WIDTH + 2.0 * PAGE_MARGIN))
+                .height(Length.Px(laid))
+                .label(words.as_view())
+                .surface(Surface.Sunken)
+            spacer<Input>(1.0)
+            text<Input>(line.as_view()).role(Role.Status).pad(Space.S)
+
+    fn update(self: @&RichText<T, F>, msg: Input) -> Effect
+        match self.apply(msg)
+            Ok(effect) => effect
+            Err(_) => unreachable("the caret is always a position of the document")
+
+    fn resize(self: @RichText<T, F>) -> Resize
+        Resize.Free
+
+    fn preferred(self: @RichText<T, F>) -> Option<Preferred>
+        Some(Preferred { columns: PREFERRED_COLUMNS, lines: PREFERRED_LINES })
+
+    fn on_close(self: @RichText<T, F>) -> Option<Input>
+        None
+
+# The parts of `block`'s runs on `line` of `para`, the block `top` pixels
+# down the page's text.
+fn set_line(page: @&TextPage, block: @Block, para: @Paragraph, line: Line, top: f32, size: f32)
+    let content: StrView = block.as_view()
+    var at: i64 = 0
+    for run in block.runs.as_span()
+        let from: i64 = if at > line.start then at else line.start
+        let past: i64 = if at + run.len < line.end then at + run.len else line.end
+        at += run.len
+        if from >= past
+            continue
+        let x: f32 = match para.caret_rect(from)
+            Some(r) => r.x
+            None => unreachable("a run starts on a character")
+        page.set(content.slice(from, past), PAGE_MARGIN + x, top + line.baseline,
+                 size, look_of(run.styles), tone_of(run.styles))
+
+# A toolbar button showing `face`, named `name` to the accessibility tree.
+# It never takes focus, so the keyboard always types into the page.
+fn tool(face: StrView, name: StrView, pressed: Input) -> Node<Input>
+    button<Input>(face, pressed).label(name).unfocusable()
+
+fn look_of(styles: StyleSet) -> Look
+    Look {
+        bold: styles.has(InlineStyle.Bold),
+        italic: styles.has(InlineStyle.Italic),
+        underline: styles.has(InlineStyle.Underline)
+    }
+
+# Code shows in the accent tone; the rest in the body's.
+fn tone_of(styles: StyleSet) -> Tone
+    if styles.has(InlineStyle.Code) then Tone.Accent else Tone.Normal
+
+# What a key no widget used means to the editor.
+fn key_msg(key: Key) -> Option<Input>
+    match key
+        Char(c) => Some(Input.Typed(c))
+        Ctrl(c) =>
+            match c
+                KEY_BOLD => Some(Input.Toggle(InlineStyle.Bold))
+                KEY_ITALIC => Some(Input.Toggle(InlineStyle.Italic))
+                KEY_UNDERLINE => Some(Input.Toggle(InlineStyle.Underline))
+                KEY_UNDO => Some(Input.Undo)
+                KEY_REDO => Some(Input.Redo)
+                KEY_SAVE => Some(Input.Save)
+                _ => None
+        Enter => Some(Input.Enter)
+        Backspace => Some(Input.Backspace)
+        Delete => Some(Input.Delete)
+        Left => Some(Input.Move(Motion.Left))
+        Right => Some(Input.Move(Motion.Right))
+        Up => Some(Input.Move(Motion.Up))
+        Down => Some(Input.Move(Motion.Down))
+        Home => Some(Input.Move(Motion.Home))
+        End => Some(Input.Move(Motion.End))
+        Escape => Some(Input.Quit)
+        Tab | BackTab | PageUp | PageDown => None

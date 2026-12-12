@@ -599,7 +599,7 @@ modifiers (`node.ritz`), `App<M>` and `Effect` (`app.ritz`), the frame runtime
 bubbling, the accessibility tree, paint and damage (`ui.ritz`), and `TestUi`
 (`testui.ritz`). Of §8's `image`, `image_part` is built: a rect of an image's
 pixels scaled into a rect of the node's box and cut to it (`PaintOp.ImagePart`),
-which the image viewer's canvas is; the natural-size `image` is not. Two differences from §4 remain until the language catches up:
+which the image viewer's canvas is; the natural-size `image` is not. `text_page` is a leaf for an app that sets its own text, as an editor does: runs, each with its pen position, baseline, size and look (bold, italic, underline), and marks such as a caret over them (`PaintOp.Page`, `iris.core.page`). A key pressed with Ctrl and a letter reaches an app as `Key.Ctrl` of the lower-case letter. Two differences from §4 remain until the language catches up:
 
 - A builder names its message type, `column<Msg>()`, `text<Msg>(..)`: a generic
   call's type parameter is not yet inferred from the expected type.
