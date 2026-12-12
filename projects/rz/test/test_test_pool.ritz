@@ -1,0 +1,135 @@
+# test_test_pool.ritz - the worker pool behind `rz test --all -j N`.
+#
+# Units are real children (sleep, sh), so the overlap test measures wall time:
+# two one-second units finish in about one second on two workers and about two
+# on one.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import src.schedule { Edge }
+import src.test_pool { Pool, PoolError, UnitSpec, pool_new }
+
+const NO_GATE: i64 = -1
+
+# A unit running `sh -c script`.
+fn shell(script: StrView, gate: i64) -> UnitSpec
+    var argv: Vec<String> = vec_new<String>()
+    argv.push(string_from("sh"))
+    argv.push(string_from("-c"))
+    argv.push(string_from(script))
+    UnitSpec { argv: argv, env: vec_new<String>(), gate: gate, work_dir: None }
+
+fn nothing() -> UnitSpec
+    UnitSpec { argv: vec_new<String>(), env: vec_new<String>(), gate: NO_GATE, work_dir: None }
+
+# Pump `pool` to completion; the number of units it reported finished.
+[[test_helper]]
+fn drain(pool: @&Pool) -> i64
+    var seen: i64 = 0
+    while not pool.all_done()
+        match pool.pump()
+            Ok(finished) =>
+                seen += finished.len()
+            Err(_) =>
+                assert false, "pool reported a cycle"
+                return seen
+    seen
+
+# Milliseconds `pool` takes to finish.
+[[test_helper]]
+fn wall_ms(pool: @&Pool) -> i64
+    let start: Instant = Instant.now()
+    drain(pool)
+    start.elapsed().as_millis()
+
+fn two_sleepers() -> Vec<UnitSpec>
+    var specs: Vec<UnitSpec> = vec_new<UnitSpec>()
+    specs.push(shell("sleep 1", NO_GATE))
+    specs.push(shell("sleep 1", NO_GATE))
+    specs
+
+[[test]]
+fn test_pool_overlaps_units_when_jobs_exceeds_one() -> i32
+    var wide: Pool = pool_new(two_sleepers(), vec_new<Edge>(), 2)
+    let wide_ms: i64 = wall_ms(@&wide)
+    assert wide_ms >= 1000, "each unit sleeps a second"
+    assert wide_ms < 1800, "two units on two workers overlap"
+    0
+
+[[test]]
+fn test_pool_serialises_units_at_one_job() -> i32
+    var narrow: Pool = pool_new(two_sleepers(), vec_new<Edge>(), 1)
+    assert wall_ms(@&narrow) >= 2000, "one worker runs the units back to back"
+    0
+
+[[test]]
+fn test_pool_keeps_each_units_output_and_exit() -> i32
+    var specs: Vec<UnitSpec> = vec_new<UnitSpec>()
+    specs.push(shell("echo out-a; echo err-a >&2; exit 0", NO_GATE))
+    specs.push(shell("echo out-b; exit 3", NO_GATE))
+    var pool: Pool = pool_new(specs, vec_new<Edge>(), 2)
+    assert drain(@&pool) == 2, "both units finish"
+    assert pool.exit_at(0) == 0, "a passes"
+    assert pool.exit_at(1) == 3, "b's own status, not a's"
+    let a: String = pool.take_output(0)
+    assert a.as_view().eq("out-a\nerr-a\n"), "stdout and stderr, in order"
+    let b: String = pool.take_output(1)
+    assert b.as_view().eq("out-b\n"), "b's output only"
+    0
+
+[[test]]
+fn test_pool_failure_skips_only_the_gated_unit() -> i32
+    var specs: Vec<UnitSpec> = vec_new<UnitSpec>()
+    specs.push(shell("exit 1", NO_GATE))
+    specs.push(shell("echo ran", 0))
+    specs.push(shell("echo ran", NO_GATE))
+    var edges: Vec<Edge> = vec_new<Edge>()
+    edges.push(Edge { from: 1, to: 0 })
+    var pool: Pool = pool_new(specs, edges, 4)
+    assert drain(@&pool) == 3, "every unit is reported"
+    assert pool.was_skipped(1), "the unit gated on the failure is skipped"
+    assert not pool.was_skipped(2), "an unrelated unit runs"
+    assert pool.exit_at(2) == 0, "and passes"
+    let skipped: String = pool.take_output(1)
+    assert skipped.len() == 0, "a skipped unit prints nothing"
+    0
+
+[[test]]
+fn test_pool_waits_for_a_dependency_before_starting() -> i32
+    var specs: Vec<UnitSpec> = vec_new<UnitSpec>()
+    specs.push(shell("sleep 1", NO_GATE))
+    specs.push(shell("true", NO_GATE))
+    var edges: Vec<Edge> = vec_new<Edge>()
+    edges.push(Edge { from: 1, to: 0 })
+    var pool: Pool = pool_new(specs, edges, 2)
+    assert wall_ms(@&pool) >= 1000, "the dependent could not overlap its dependency"
+    0
+
+[[test]]
+fn test_pool_finishes_a_unit_with_nothing_to_run() -> i32
+    var specs: Vec<UnitSpec> = vec_new<UnitSpec>()
+    specs.push(nothing())
+    var pool: Pool = pool_new(specs, vec_new<Edge>(), 2)
+    assert drain(@&pool) == 1, "reported without a worker"
+    assert pool.exit_at(0) == 0, "passed"
+    0
+
+[[test]]
+fn test_pool_reports_a_dependency_cycle() -> i32
+    var specs: Vec<UnitSpec> = vec_new<UnitSpec>()
+    specs.push(nothing())
+    specs.push(nothing())
+    var edges: Vec<Edge> = vec_new<Edge>()
+    edges.push(Edge { from: 0, to: 1 })
+    edges.push(Edge { from: 1, to: 0 })
+    var pool: Pool = pool_new(specs, edges, 2)
+    match pool.pump()
+        Ok(_) =>
+            assert false, "a cycle must not look finished"
+        Err(e) =>
+            match e
+                Cycle => pass
+    0

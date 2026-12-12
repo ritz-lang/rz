@@ -1,0 +1,182 @@
+# test_pool.ritz - run a set of command units on at most `jobs` workers.
+#
+# `rz test --all -j N` plans every package's build, test files and extra
+# checks as units. A unit is one command; the pool forks a worker per unit with
+# its stdout and stderr folded into a memfd, so a chatty child cannot fill a
+# pipe and units finish in any order without interleaving. The caller releases
+# each unit's output in plan order (src.schedule.Printer).
+#
+# A unit may name a unit that gates it: when that one fails the dependent is
+# skipped rather than run, and finishes with `skipped` set.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_adopt }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.process { ForkResult, Reaped, fork, try_wait_any }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { sys_exit }
+import ritzlib.time { sleep_ms }
+import src.build_proc { capture_open, capture_read }
+import src.proc { run_inherited_env }
+import src.schedule { Edge, Scheduler, scheduler_new }
+
+const POLL_MS: i64 = 2
+
+# What the pool reports for a worker the kernel could not start.
+const EXIT_NO_WORKER: i32 = 1
+
+# One command to run. An empty `argv` is a unit with nothing to run (it
+# finishes passed at once); `gate` is the unit whose failure skips this one,
+# or -1.
+# `work_dir`, when set, is the child's working directory.
+pub struct UnitSpec
+    argv: Vec<String>
+    env: Vec<String>
+    gate: i64
+    work_dir: Option<String>
+
+# A running worker.
+struct Slot
+    pid: i32
+    unit: i64
+    out: Fd
+
+pub struct Pool
+    specs: Vec<UnitSpec>
+    sched: Scheduler
+    slots: Vec<Slot>
+    outputs: Vec<String>
+    skipped: Vec<bool>
+
+# Why the pool stopped before every unit finished.
+pub enum PoolError
+    Cycle
+
+# A pool over `specs`, with `edges` as (dependent, dependency) pairs.
+pub fn pool_new(specs: Vec<UnitSpec>, edges: Vec<Edge>, jobs: i64) -> Pool
+    let n: i64 = specs.len()
+    var outputs: Vec<String> = vec_new<String>()
+    var skipped: Vec<bool> = vec_new<bool>()
+    for i in 0..n
+        outputs.push(string_new())
+        skipped.push(false)
+    Pool { specs: specs, sched: scheduler_new(n, edges, jobs), slots: vec_new<Slot>(),
+           outputs: outputs, skipped: skipped }
+
+# The worker for `spec`: its streams are `out`, and its exit status is the
+# command's. Never returns in the child.
+fn run_worker(spec: @UnitSpec, out: @&Fd) -> i32
+    out.dup_to(1)
+    out.dup_to(2)
+    var views: Vec<StrView> = vec_new<StrView>()
+    for i in 0..spec.argv.len()
+        views.push(spec.argv[i].as_view())
+    var dir: Option<StrView> = None
+    match spec.work_dir
+        Some(d) => dir = Some(d.as_view())
+        None => pass
+    run_inherited_env(span_from_vec<StrView>(@views), @spec.env, dir)
+
+fn launch(spec: @UnitSpec, unit: i64) -> Result<Slot, Errno>
+    var out: Fd = capture_open("rz-test-capture")?
+    var pid: i32 = -1
+    match fork()
+        Ok(side) =>
+            match side
+                Child =>
+                    sys_exit(run_worker(spec, @&out))
+                    return Err(Errno.Other(0))
+                Parent(child) => pid = child
+        Err(e) =>
+            out.close()
+            return Err(e)
+    Ok(Slot { pid: pid, unit: unit, out: out })
+
+impl Pool
+    pub fn len(self: @Pool) -> i64
+        self.specs.len()
+
+    pub fn all_done(self: @Pool) -> bool
+        self.sched.all_done()
+
+    pub fn exit_at(self: @Pool, unit: i64) -> i32
+        self.sched.exit_at(unit)
+
+    pub fn was_skipped(self: @Pool, unit: i64) -> bool
+        self.skipped.get(unit)
+
+    # The unit's captured output, handed over (the pool keeps nothing).
+    pub fn take_output(self: @&Pool, unit: i64) -> String
+        self.outputs.replace(unit, string_new())
+
+    # Start every unit the scheduler allows. Units that finish without a
+    # worker (nothing to run, gated off, worker refused) are pushed on
+    # `finished`.
+    fn start_ready(self: @&Pool, finished: @&Vec<i64>)
+        loop
+            let unit: i64 = match self.sched.start()
+                Some(u) => u
+                None => break
+            let gate: i64 = self.specs[unit].gate
+            if gate >= 0 and self.sched.exit_at(gate) != 0
+                self.skipped.set(unit, true)
+                self.sched.finish(unit, 0)
+                finished.push(unit)
+            else if self.specs[unit].argv.len() == 0
+                self.sched.finish(unit, 0)
+                finished.push(unit)
+            else
+                match launch(@self.specs[unit], unit)
+                    Ok(slot) => self.slots.push(slot)
+                    Err(_) =>
+                        self.sched.finish(unit, EXIT_NO_WORKER)
+                        finished.push(unit)
+
+    # Record a reaped worker as finished; false if it was not one of ours.
+    fn settle(self: @&Pool, r: Reaped) -> Option<i64>
+        var at: i64 = -1
+        for i in 0..self.slots.len()
+            if self.slots[i].pid == r.pid
+                at = i
+        if at < 0
+            return None
+        var slot: Slot = self.slots.get(at)
+        var text: String = string_new()
+        capture_read(@slot.out, @&text)
+        slot.out.close()
+        self.outputs.set(slot.unit, text)
+        let last: Slot = self.slots.pop()
+        if at < self.slots.len()
+            self.slots.set(at, last)
+        var exit: i32 = r.result.exit_code
+        if r.result.signaled != 0
+            exit = 128 + r.result.signal
+        self.sched.finish(slot.unit, exit)
+        Some(slot.unit)
+
+    # Run until at least one unit has finished and return the units that did,
+    # or an empty list when every unit already had. Err(Cycle) when work
+    # remains but nothing can run.
+    pub fn pump(self: @&Pool) -> Result<Vec<i64>, PoolError>
+        var finished: Vec<i64> = vec_new<i64>()
+        loop
+            self.start_ready(@&finished)
+            if finished.len() > 0 or self.sched.all_done()
+                return Ok(finished)
+            if self.sched.stuck()
+                return Err(PoolError.Cycle)
+            match try_wait_any()
+                Ok(reaped) =>
+                    match reaped
+                        Some(r) =>
+                            match self.settle(r)
+                                Some(u) =>
+                                    finished.push(u)
+                                    return Ok(finished)
+                                None => pass
+                        None => sleep_ms(POLL_MS)
+                Err(_) => return Err(PoolError.Cycle)

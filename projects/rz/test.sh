@@ -344,6 +344,65 @@ else
     echo "ok: test-concurrent-runs"
 fi
 unset RACE_RESULT_LOG RACE_FAIL_WRITTEN
+
+# --- `test --all -j N` runs units across packages ---------------------------
+# Three packages, five test files, a fake build.py that takes a second per
+# file: -j 1 and -j 4 must print the same PKG verdicts and Σ lines, a failing
+# file fails only its own package, and four workers must beat one.
+SWEEP=$TMP/sweepws
+mkdir -p "$SWEEP/projects/ritz"
+cp "$BIN" "$SWEEP/bin-rz"
+cat >"$SWEEP/projects/ritz/build.py" <<'PY'
+#!/usr/bin/env python3
+"""Fake build.py: a file run takes a second and passes unless its name says
+fail."""
+import json, sys, time
+
+argv = sys.argv
+if len(argv) > 1 and argv[1] == "test" and "--unit-file" in argv:
+    time.sleep(1)
+    status = "fail" if "fail" in argv[argv.index("--unit-file") + 1] else "pass"
+    failed = 1 if status == "fail" else 0
+    with open(argv[argv.index("--unit-result") + 1], "w") as f:
+        f.write(json.dumps({"status": status, "passed": 1 - failed,
+                            "failed": failed, "skipped": 0, "wall_ms": 1000}))
+    sys.exit(failed)
+sys.exit(0)
+PY
+for p in apkg bpkg cpkg; do
+    mkdir -p "$SWEEP/projects/$p/test"
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\n' "$p" >"$SWEEP/projects/$p/ritz.toml"
+done
+for f in apkg/test/test_one apkg/test/test_two bpkg/test/test_fail bpkg/test/test_ok cpkg/test/test_one; do
+    printf '%s\n' '[[test]]' 'fn t() -> i32' '    0' >"$SWEEP/projects/$f.ritz"
+done
+printf '%s\n' '[workspace]' 'name = "sweepfixture"' 'version = "0.1.0"' \
+    'members = ["projects/*"]' >"$SWEEP/rz.toml"
+sweep() {
+    local start=$SECONDS
+    ( cd "$SWEEP" && TMPDIR=$SWEEP/tmp "$SWEEP/bin-rz" test --all -j "$1" ) >"$SWEEP/j$1.out" 2>&1
+    echo $? >"$SWEEP/j$1.rc"
+    echo $((SECONDS - start)) >"$SWEEP/j$1.secs"
+}
+mkdir -p "$SWEEP/tmp"
+sweep 1
+sweep 4
+verdicts() { grep -E '^(PKG |  Σ|✗ Failed test)' "$SWEEP/j$1.out"; }
+if [ "$(cat "$SWEEP/j1.rc")" != 1 ] || [ "$(cat "$SWEEP/j4.rc")" != 1 ]; then
+    echo "FAIL: test-all-jobs-exit: j1=$(cat "$SWEEP/j1.rc") j4=$(cat "$SWEEP/j4.rc"): $(tail -5 "$SWEEP/j4.out")"
+    fails=$((fails+1))
+elif [ "$(verdicts 1)" != "$(verdicts 4)" ]; then
+    echo "FAIL: test-all-jobs-parity: -j 1 and -j 4 differ:"; diff <(verdicts 1) <(verdicts 4)
+    fails=$((fails+1))
+elif ! verdicts 4 | grep -q '^PKG FAIL bpkg$' || [ "$(verdicts 4 | grep -c '^PKG PASS')" -ne 2 ]; then
+    echo "FAIL: test-all-jobs-isolation: a failing file must fail only its package: $(verdicts 4)"
+    fails=$((fails+1))
+elif [ "$(cat "$SWEEP/j4.secs")" -ge $(( $(cat "$SWEEP/j1.secs") - 2 )) ]; then
+    echo "FAIL: test-all-jobs-overlap: -j 4 took $(cat "$SWEEP/j4.secs")s, -j 1 took $(cat "$SWEEP/j1.secs")s"
+    fails=$((fails+1))
+else
+    echo "ok: test-all-jobs"
+fi
 }
 
 # --- part clean: native clean on a fixture workspace

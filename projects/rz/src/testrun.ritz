@@ -7,15 +7,15 @@
 # and the `--all` known-failures gate src.known_failures; here is the shell
 # around them.
 #
-# Building a package and a test file's harness is the compiler's own build
-# pipeline (`src/build_one.ritz`). Building a test file's harness through it is
-# not exposed in Ritz yet, so `r7_build_package` and `r7_run_test_file` run the
-# Python build system, which does the same work and prints the same per-file
-# verdicts; the rest of the runner is native and does not depend on how R7 builds.
+# The steps of a package's run (src.test_cmd) are executed one after another
+# for a single package or `-j 1`, and as units of one worker pool across the
+# whole workspace for `--all` with more than one job (src.test_pool).
 
 import ritzlib.fmt
-import ritzlib.fs { cwd, is_file, list_dir, mkdir, path_basename, path_dirname,
-                    path_join, read_link, temp_dir, unlink }
+import ritzlib.fs { is_file, mkdir, path_basename, path_join, read_file, temp_dir,
+                    unlink }
+import ritzlib.instant { Instant }
+import ritzlib.io { eprints, prints }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.path { path_absolute }
@@ -28,18 +28,19 @@ import lib.manifest { Manifest, ManifestError, manifest_load }
 import lib.manifest_types { Package }
 import src.args { Args }
 import src.deps { dependency_order }
+import src.jobs { cpu_count, resolve_jobs }
 import src.known_failures { KnownEntry, summarize_gate, test_excuses }
-import src.proc { run_inherited_env }
+import src.test_cmd { RULE, absolute, bench_command, build_command, count_bench_files,
+                      count_fuzz_targets, discard_stale, finish, fuzz_command,
+                      missing_build_system, repo_root, run_command, scratch_result_path,
+                      test_env_kvs, test_file_command, test_sh_command, test_sh_env,
+                      ticket_refs_command }
+import src.test_sweep { sweep_parallel }
 import src.test_discovery { TestError, discover_test_files }
 import src.test_report { FileOutcome, FileStatus, file_outcome, read_outcome,
                          summary_of }
 import src.workspace { discover_projects }
 
-# The 60-column rule rz0 draws around each project's `--all` banner.
-const RULE: StrView = "============================================================"
-
-# The variable that names the run's compiler to a package's test.sh.
-const TEST_SH_COMPILER_ENV: StrView = "RZ_TEST_COMPILER"
 
 # =============================================================================
 # Errors that end a command
@@ -71,255 +72,15 @@ fn project_failure(arg: StrView) -> i32
     eprint("Error: Project '{arg}' not found (no ritz.toml there)\n")
     1
 
-# A path made absolute against the workspace root (the cwd).
-fn absolute(path: StrView) -> String
-    match path_absolute(path)
-        Ok(p) => p
-        Err(_) => string_from(path)
-
-# =============================================================================
-# The build interface, stubbed on the Python build system
-# =============================================================================
-#
-# Each call runs the Python build system, inheriting this
-# process's stdout and stderr so the build's own banners and diagnostics print
-# unchanged. `env_kvs` overrides individual variables (RITZ_PATH) on an
-# otherwise inherited environment, through env(1).
-
-# The directory holding this tree's `projects/ritz/build.py`, found by walking
-# up from the running binary (`/proc/self/exe`) so a fixture workspace in a
-# temporary directory still finds the compiler that built it. None if the
-# binary is not inside the tree.
-fn repo_root() -> Option<String>
-    var dir: String = string_new()
-    match read_link("/proc/self/exe")
-        Ok(exe) =>
-            dir = string_from(path_dirname(exe.as_view()))
-        Err(_) =>
-            match cwd()
-                Ok(c) => dir = c
-                Err(_) => return None
-    loop
-        let marker: String = path_join(dir.as_view(), "projects/ritz/build.py")
-        if is_file(marker.as_view())
-            return Some(dir)
-        let parent: StrView = path_dirname(dir.as_view())
-        if parent.len == 0 or parent.eq(dir.as_view())
-            return None
-        dir = string_from(parent)
-
-# The Python build system this binary drives.
-fn build_py(repo: StrView) -> String
-    let ritz: String = path_join(repo, "projects/ritz")
-    path_join(ritz.as_view(), "build.py")
-
-# Splice `python3 <build.py> <verb> <pkg_dir>` into `command`. The script path
-# is owned by `arena`, which must outlive the exec that reads `command`.
-fn push_build_prefix(command: @&Vec<StrView>, arena: @&Vec<String>, repo: StrView,
-                     verb: StrView, pkg_dir: StrView)
-    command.push("python3")
-    let script: String = build_py(repo)
-    command.push(script.as_view())
-    arena.push(script)
-    command.push(verb)
-    command.push(pkg_dir)
-
-fn missing_build_system() -> i32
-    eprint("rz: cannot find projects/ritz/build.py (not in the Ritz tree)\n")
-    1
-
-# Build a package's binaries: `build.py build <pkg>`. Returns its exit status.
-fn r7_build_package(pkg_dir: StrView, compiler: StrView, release: bool,
-                    debug_keep: bool, no_cache: bool, env_kvs: @Vec<String>) -> i32
-    let repo: String = match repo_root()
-        Some(r) => r
-        None => return missing_build_system()
-    var arena: Vec<String> = vec_new<String>()
-    var command: Vec<StrView> = vec_new<StrView>()
-    push_build_prefix(@&command, @&arena, repo.as_view(), "build", pkg_dir)
-    command.push("--compiler")
-    command.push(compiler)
-    if release
-        command.push("--release")
-    if debug_keep
-        command.push("--debug")
-    if no_cache
-        command.push("--no-cache")
-    run_inherited_env(span_from_vec<StrView>(@command), env_kvs, None)
-
-# Build and run ONE test file, writing its outcome JSON to `result_path`.
-# Returns `build.py --unit-file`'s exit status (0 iff the file passed).
-fn r7_run_test_file(pkg_dir: StrView, tfile: StrView, result_path: StrView,
-                    compiler: StrView, no_cache: bool, update_snapshots: bool,
-                    env_kvs: @Vec<String>) -> i32
-    let repo: String = match repo_root()
-        Some(r) => r
-        None => return missing_build_system()
-    var arena: Vec<String> = vec_new<String>()
-    var command: Vec<StrView> = vec_new<StrView>()
-    push_build_prefix(@&command, @&arena, repo.as_view(), "test", pkg_dir)
-    command.push("--unit-file")
-    command.push(tfile)
-    command.push("--unit-result")
-    command.push(result_path)
-    command.push("--compiler")
-    command.push(compiler)
-    if no_cache
-        command.push("--no-cache")
-    if update_snapshots
-        command.push("--update-snapshots")
-    run_inherited_env(span_from_vec<StrView>(@command), env_kvs, None)
-
-# Replay a package's fuzz corpus: `build.py test --unit-fuzz`. Returns 0 iff
-# every stored input still behaves.
-fn r7_replay_fuzz(pkg_dir: StrView, compiler: StrView, env_kvs: @Vec<String>) -> i32
-    let repo: String = match repo_root()
-        Some(r) => r
-        None => return missing_build_system()
-    var arena: Vec<String> = vec_new<String>()
-    var command: Vec<StrView> = vec_new<StrView>()
-    push_build_prefix(@&command, @&arena, repo.as_view(), "test", pkg_dir)
-    command.push("--unit-fuzz")
-    command.push("--compiler")
-    command.push(compiler)
-    run_inherited_env(span_from_vec<StrView>(@command), env_kvs, None)
-
-# Smoke-run a package's benches once, untimed: `build.py test --unit-bench`.
-# A bench that does not build, or that traps, fails the package.
-fn r7_smoke_benches(pkg_dir: StrView, compiler: StrView, env_kvs: @Vec<String>) -> i32
-    let repo: String = match repo_root()
-        Some(r) => r
-        None => return missing_build_system()
-    var arena: Vec<String> = vec_new<String>()
-    var command: Vec<StrView> = vec_new<StrView>()
-    push_build_prefix(@&command, @&arena, repo.as_view(), "test", pkg_dir)
-    command.push("--unit-bench")
-    command.push("--compiler")
-    command.push(compiler)
-    run_inherited_env(span_from_vec<StrView>(@command), env_kvs, None)
-
-# True when a package's comments cite no more tickets than its pin allows
-# (`projects/ritz/tools/ticket_refs.py --check <pkg>`, which prints each breach).
-# A tree without the tool has no pins to hold.
-fn ticket_refs_hold(pkg_dir: StrView, env_kvs: @Vec<String>) -> bool
-    let repo: String = match repo_root()
-        Some(r) => r
-        None => return true
-    let tool: String = path_join(repo.as_view(), "projects/ritz/tools/ticket_refs.py")
-    if not is_file(tool.as_view())
-        return true
-    var command: Vec<StrView> = vec_new<StrView>()
-    command.push("python3")
-    command.push(tool.as_view())
-    command.push("--check")
-    command.push(pkg_dir)
-    run_inherited_env(span_from_vec<StrView>(@command), env_kvs, None) == 0
-
-# =============================================================================
-# The child environment
-# =============================================================================
-
-# The variables a test/build child gets: RITZ_PATH from the package's
-# dependency order plus the compiler root (appended unconditionally, as
-# rz0.child_env does), and PYTHONUNBUFFERED so a piped child's diagnostics do
-# not sit in a block buffer.
-fn test_env_kvs(pkg_dir: StrView) -> Vec<String>
-    var path_value: String = string_new()
-    match dependency_order(pkg_dir)
-        Ok(order) =>
-            for i in 0..order.len
-                if i > 0
-                    path_value.push(':')
-                path_value.push_str(order[i].as_view())
-        Err(e) =>
-            let msg: String = e.message()
-            eprint("rz: {msg}\n")
-    let root: String = absolute("projects/ritz")
-    path_value.push(':')
-    path_value.push_str(root.as_view())
-
-    var kvs: Vec<String> = vec_new<String>()
-    var kv: String = string_new()
-    kv.push_str("RITZ_PATH=")
-    kv.push_str(path_value.as_view())
-    kvs.push(kv)
-    kvs.push(string_from("PYTHONUNBUFFERED=1"))
-    kvs
-
-# =============================================================================
-# Per-package test run
-# =============================================================================
-
-fn has_fuzz_targets(pkg_dir: StrView) -> bool
-    let fuzz: String = path_join(pkg_dir, "fuzz")
-    match list_dir(fuzz.as_view())
-        Ok(names) =>
-            for i in 0..names.len
-                if names[i].as_view().ends_with(".ritz")
-                    return true
-            false
-        Err(_) => false
-
-fn count_fuzz_targets(pkg_dir: StrView) -> i64
-    let fuzz: String = path_join(pkg_dir, "fuzz")
-    var n: i64 = 0
-    match list_dir(fuzz.as_view())
-        Ok(names) =>
-            for i in 0..names.len
-                if names[i].as_view().ends_with(".ritz")
-                    n += 1
-        Err(_) => pass
-    n
-
-fn has_bench_files(pkg_dir: StrView) -> bool
-    let bench: String = path_join(pkg_dir, "bench")
-    match list_dir(bench.as_view())
-        Ok(names) =>
-            for i in 0..names.len
-                if names[i].as_view().ends_with(".ritz")
-                    return true
-            false
-        Err(_) => false
-
-fn count_bench_files(pkg_dir: StrView) -> i64
-    let bench: String = path_join(pkg_dir, "bench")
-    var n: i64 = 0
-    match list_dir(bench.as_view())
-        Ok(names) =>
-            for i in 0..names.len
-                if names[i].as_view().ends_with(".ritz")
-                    n += 1
-        Err(_) => pass
-    n
-
-# A scratch path for a unit result, under TMPDIR, named for this process so
-# concurrent `rz test` runs cannot read or clobber each other's outcome
-# (ci-local's parallel jobs share one TMPDIR).
-fn scratch_result_path() -> String
-    var base: String = string_new()
-    match temp_dir()
-        Ok(t) => base = string_from(t)
-        Err(_) => base.push_str("/tmp")
-    let dir: String = path_join(base.as_view(), "rz-test")
-    match mkdir(dir.as_view(), 448)   # 0700
-        Ok(_) => pass
-        Err(_) => pass
-    var name: String = string_new()
-    let pid: i32 = process_id()
-    format_into(@&name, "unit-result-{pid}.json")
-    path_join(dir.as_view(), name.as_view())
-
 # Run one file through the R7 stub and fold its outcome into `outcomes`.
-fn run_file(pkg_dir: StrView, tfile: StrView, compiler: StrView,
+fn run_file(repo: StrView, pkg_dir: StrView, tfile: StrView, compiler: StrView,
             no_cache: bool, update_snapshots: bool, env_kvs: @Vec<String>,
             outcomes: @&Vec<FileOutcome>)
-    let result_path: String = scratch_result_path()
-    # A stale result from a previous file must not be read as this one's.
-    match unlink(result_path.as_view())
-        Ok(_) => pass
-        Err(_) => pass
-    r7_run_test_file(pkg_dir, tfile, result_path.as_view(), compiler, no_cache,
-                     update_snapshots, env_kvs)
+    let result_path: String = scratch_result_path(0)
+    let _gone: bool = discard_stale(result_path.as_view())
+    let command: Vec<String> = test_file_command(repo, pkg_dir, tfile, result_path.as_view(),
+                                                 compiler, no_cache, update_snapshots)
+    run_command(@command, env_kvs, None)
     match read_outcome(result_path.as_view())
         Some(outcome) => outcomes.push(outcome)
         None =>
@@ -329,32 +90,11 @@ fn run_file(pkg_dir: StrView, tfile: StrView, compiler: StrView,
             print("    ✗ {name} — did not report a result\n")
             outcomes.push(file_outcome(FileStatus.Error, 0, 0, 0, 0))
 
-# The trailing lines every `build.py test` invocation prints.
-fn finish(all_passed: bool, debug_keep: bool) -> i32
-    if debug_keep
-        print("\n📁 Debug artifacts kept in build/\n")
-    if all_passed
-        print("\n✓ All tests passed!\n")
-        0
-    else
-        print("\n✗ Some tests failed\n")
-        1
-
-# Run a package's test.sh with cwd = the package, as build.py does, and the
-# run's compiler in TEST_SH_COMPILER_ENV: test.sh takes no --compiler of its own.
-# Output streams as it runs; the verdict follows.
 fn run_test_sh(pkg_dir: StrView, test_sh: StrView, compiler: StrView) -> bool
     print("  🧪 Running test.sh...\n")
-    var argv: Vec<StrView> = vec_new<StrView>()
-    argv.push("bash")
-    argv.push(test_sh)
-    var env: Vec<String> = vec_new<String>()
-    var kv: String = string_from(TEST_SH_COMPILER_ENV)
-    kv.push('=')
-    kv.push_str(compiler)
-    env.push(kv)
-    let rc: i32 = run_inherited_env(span_from_vec<StrView>(@argv), @env,
-                                    Some(pkg_dir))
+    let command: Vec<String> = test_sh_command(test_sh)
+    let env: Vec<String> = test_sh_env(compiler)
+    let rc: i32 = run_command(@command, @env, Some(pkg_dir))
     if rc == 0
         print("    ✓ test.sh passed\n")
         return true
@@ -363,14 +103,14 @@ fn run_test_sh(pkg_dir: StrView, test_sh: StrView, compiler: StrView) -> bool
 
 # Run every discovered test file, print the Σ line, and return true when all
 # passed.
-fn run_files(pkg_dir: StrView, compiler: StrView, no_cache: bool,
+fn run_files(repo: StrView, pkg_dir: StrView, compiler: StrView, no_cache: bool,
              update_snapshots: bool, env_kvs: @Vec<String>,
              files: @Vec<String>) -> bool
     let n_files: i64 = files.len
     print("  🧪 Running {n_files} .ritz test file(s)...\n")
     var outcomes: Vec<FileOutcome> = vec_new<FileOutcome>()
     for i in 0..files.len
-        run_file(pkg_dir, files[i].as_view(), compiler, no_cache,
+        run_file(repo, pkg_dir, files[i].as_view(), compiler, no_cache,
                  update_snapshots, env_kvs, @&outcomes)
     var all_passed: bool = true
     for i in 0..outcomes.len
@@ -387,6 +127,9 @@ fn run_project(pkg_dir: StrView, compiler: StrView, release: bool,
                env_kvs: @Vec<String>) -> i32
     var all_passed: bool = true
 
+    let repo: String = match repo_root()
+        Some(r) => r
+        None => return missing_build_system()
     let manifest: Manifest = match manifest_load(pkg_dir)
         Ok(m) => m
         Err(e) => return manifest_failure(@e)
@@ -397,8 +140,9 @@ fn run_project(pkg_dir: StrView, compiler: StrView, release: bool,
     if pkg.test_only()
         print("📦 {name} (test-only)\n")
     else
-        let rc: i32 = r7_build_package(pkg_dir, compiler, release, debug_keep,
-                                       no_cache, env_kvs)
+        let build: Vec<String> = build_command(repo.as_view(), pkg_dir, compiler,
+                                               release, debug_keep, no_cache)
+        let rc: i32 = run_command(@build, env_kvs, None)
         if rc != 0
             # build.py build printed the reason and the per-target line; a
             # partial build is a failure and its tests do not run.
@@ -413,22 +157,24 @@ fn run_project(pkg_dir: StrView, compiler: StrView, release: bool,
 
     if files.len > 0
         tests_found = true
-        if not run_files(pkg_dir, compiler, no_cache, update_snapshots,
+        if not run_files(repo.as_view(), pkg_dir, compiler, no_cache, update_snapshots,
                          env_kvs, @files)
             all_passed = false
 
-    if has_fuzz_targets(pkg_dir)
+    let fuzz_count: i64 = count_fuzz_targets(pkg_dir)
+    if fuzz_count > 0
         tests_found = true
-        let count: i64 = count_fuzz_targets(pkg_dir)
-        print("  🧪 Replaying {count} fuzz target(s)...\n")
-        if r7_replay_fuzz(pkg_dir, compiler, env_kvs) != 0
+        print("  🧪 Replaying {fuzz_count} fuzz target(s)...\n")
+        let fuzz: Vec<String> = fuzz_command(repo.as_view(), pkg_dir, compiler)
+        if run_command(@fuzz, env_kvs, None) != 0
             all_passed = false
 
-    if has_bench_files(pkg_dir)
+    let bench_count: i64 = count_bench_files(pkg_dir)
+    if bench_count > 0
         tests_found = true
-        let count: i64 = count_bench_files(pkg_dir)
-        print("  🧪 Running {count} bench file(s) once...\n")
-        if r7_smoke_benches(pkg_dir, compiler, env_kvs) != 0
+        print("  🧪 Running {bench_count} bench file(s) once...\n")
+        let bench: Vec<String> = bench_command(repo.as_view(), pkg_dir, compiler)
+        if run_command(@bench, env_kvs, None) != 0
             all_passed = false
 
     let test_sh: String = path_join(pkg_dir, "test.sh")
@@ -440,7 +186,8 @@ fn run_project(pkg_dir: StrView, compiler: StrView, release: bool,
     if not tests_found
         print("  ⚠ No tests found, skipping\n")
 
-    if not ticket_refs_hold(pkg_dir, env_kvs)
+    let refs: Vec<String> = ticket_refs_command(repo.as_view(), pkg_dir)
+    if refs.len() > 0 and run_command(@refs, env_kvs, None) != 0
         all_passed = false
 
     finish(all_passed, debug_keep)
@@ -470,8 +217,8 @@ fn resolve_package(arg: StrView) -> Option<String>
         return Some(string_from(a))
     None
 
-# `rz test --all`: the serial sweep, with the native runner and the
-# known-failures gate.
+# `rz test --all`: every package, with the native runner and the
+# known-failures gate; in package order for one job, on a worker pool for more.
 fn test_all(args: Args) -> i32
     let compiler: StrView = args.compiler.unwrap_or("ritz1")
     let projects: Vec<String> = match discover_projects()
@@ -484,6 +231,19 @@ fn test_all(args: Args) -> i32
     let known: Vec<KnownEntry> = match test_excuses("known-failures", compiler)
         Ok(k) => k
         Err(msg) => return known_failure(msg)
+
+    let config: String = match read_file("rz.toml")
+        Ok(t) => t
+        Err(_) =>
+            eprint("Error: rz.toml not found\n")
+            return 1
+    let jobs: i64 = match resolve_jobs(args.jobs, config.as_view(), cpu_count())
+        Ok(j) => j
+        Err(e) =>
+            eprint("{e.message()}\n")
+            return 2
+    if jobs > 1
+        return sweep_parallel(args, jobs, compiler, @ran, @known)
 
     var failed: Vec<String> = vec_new<String>()
     for i in 0..ran.len
