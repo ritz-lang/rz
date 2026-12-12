@@ -26,7 +26,8 @@ The fleet can run it when, all anonymously (the repo is public there):
   long is one the watch gave up on.
 
 The watch says Woodpecker runs it once a pipeline of <commit> has started
-(`started` set, or `running`). It falls back to hosted when the pipeline is
+(`started` set, or `running`) and carries no config error: Woodpecker
+stamps `started` on a pipeline it refused (AGAST #6321). It falls back to hosted when the pipeline is
 still pending FALLBACK_SECONDS after it was created (or after the watch began,
 if earlier, or if no pipeline of the commit shows up), or at once when one
 finished without starting (killed while pending, a config error). API errors
@@ -109,6 +110,17 @@ def decide(server: str, repo: str, get: Fetch = fetch,
     return False, f"{server} is up and taking {repo}'s pipelines"
 
 
+def config_errors(pipeline: dict) -> str:
+    """The pipeline's non-warning `errors`, joined; empty if it has none.
+
+    Woodpecker fills `errors` only when it refuses the pipeline's config (a
+    missing secret, a bad step), and then stamps `started` as well, though
+    no step ran."""
+    errors = pipeline.get("errors") or []
+    return "; ".join(str(e.get("message", "")) for e in errors
+                     if isinstance(e, dict) and not e.get("is_warning"))
+
+
 def watch(server: str, repo: str, commit: str, get: Fetch = fetch,
           clock: Callable[[], float] = time.time,
           sleep: Callable[[float], None] = time.sleep) -> tuple[bool, str]:
@@ -134,6 +146,11 @@ def watch(server: str, repo: str, commit: str, get: Fetch = fetch,
         except Exception as e:  # noqa: BLE001 -- transient until the deadline
             last_error = str(e)
             mine = []
+        for p in mine:
+            refused = config_errors(p)
+            if refused:
+                return True, (f"Woodpecker pipeline #{p.get('number')} of {short} "
+                              f"ended {p.get('status')} without starting: {refused}")
         for p in mine:
             seen = p
             if float(p.get("started") or 0) > 0 or p.get("status") == "running":

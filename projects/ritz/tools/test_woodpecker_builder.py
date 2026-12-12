@@ -39,7 +39,7 @@ import yaml
 
 TOOLS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS_DIR))
-import builder_matrix  # noqa: E402
+import builder_matrix
 
 REPO_ROOT = TOOLS_DIR.parents[2]
 PIPELINE = REPO_ROOT / ".woodpecker" / "builder.yml"
@@ -675,6 +675,29 @@ def test_watch_finished_without_starting_falls_back_at_once(status):
     assert hosted is True
     assert status in why, why
     assert clock.slept == 0
+
+
+@pytest.mark.unit
+def test_watch_config_error_falls_back_though_woodpecker_stamps_started():
+    """Woodpecker refuses a pipeline whose config it can't compile (a
+    missing secret) with `started` = `created` = `finished` and status
+    `error`: no step ran. Pipelines #101-#140 (AGAST #6321) were watched as
+    started, so the matrix ran nowhere from 2026-12-01."""
+    refused = _pl("error", started=NOW, finished=NOW, errors=[
+        {"type": "generic", "message": 'secret "agast_token" not found',
+         "is_warning": False}])
+    hosted, why, clock = _run_watch(lambda t: [refused])
+    assert hosted is True, why
+    assert "error" in why and 'secret "agast_token" not found' in why, why
+    assert clock.slept == 0
+
+
+@pytest.mark.unit
+def test_watch_a_config_warning_does_not_stop_a_started_pipeline():
+    warned = _pl("running", started=NOW + 5, errors=[
+        {"type": "deprecation", "message": "old syntax", "is_warning": True}])
+    hosted, why, _ = _run_watch(lambda t: [warned])
+    assert hosted is False, why
 
 
 @pytest.mark.unit
