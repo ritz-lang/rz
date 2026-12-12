@@ -23,20 +23,23 @@ import ritzlib.url { Url }
 
 import dns.lookup { LookupError }
 import http.client { Client, client_new }
-import http.message { HttpError, Method, Request, Response }
+import http.message { Method, Request, Response }
 import http.stream { Stream }
 
 import lib.object.id { HashKind }
-import lib.proto.fetch { FetchEvent, FetchOptions, FetchReader, Negotiation }
-import lib.proto.pktline { Packet, PktError, PktReader }
-import lib.proto.push { AdvertStep, Advertisement, PushAdvertReader, PushCaps, PushError }
-import lib.proto.push { RefUpdate }
-import lib.proto.push_report { Report, ReportEvent, ReportReader }
+import lib.proto.fetch { FetchOptions, FetchReader, Negotiation }
+import lib.proto.pktline { Packet, PktReader }
+import lib.proto.push { Advertisement, PushAdvertReader, PushCaps, RefUpdate }
+import lib.proto.push_report { Report, ReportReader }
 import lib.proto.v2 { AdvertReader, Capabilities, LsRefsReader, LsRefsRequest }
 import lib.proto.v2 { ProtoError, Ref, RequestCaps, Step, payload_text, write_ls_refs }
+import lib.transport.answer { AnswerReader, Ended, FetchAnswer, ReportAnswer }
+import lib.transport.answer { require_command, take_packets }
 import lib.transport.credential { Credential }
 import lib.transport.dial { ConnectError, Connector, Endpoint, Verify }
-import lib.transport.sink { PackSink, SinkError }
+import lib.transport.error { TransportError }
+import lib.transport.options { RemoteOptions }
+import lib.transport.sink { PackSink }
 
 const HTTP_DEFAULT_PORT: u16 = 80
 const HTTPS_DEFAULT_PORT: u16 = 443
@@ -77,51 +80,6 @@ impl Service
             UploadPack => "application/x-git-upload-pack-result"
             ReceivePack => "application/x-git-receive-pack-result"
 
-# Why a smart-HTTP exchange failed. No variant carries a request field, so a
-# credential can never reach an error message.
-pub enum TransportError
-    BadUrl(String)              # the remote URL does not parse; Url's reason
-    UnsupportedScheme(String)   # a scheme other than http or https
-    NoHost                      # the URL names no host
-    Unresolved(String, LookupError) # the host name, and why it has no address
-    Connect(ConnectError)       # the connection or its TLS could not be opened
-    Http(HttpError)             # the reply is not HTTP, or the stream failed
-    Unauthorized(u16)           # 401 or 403: no credential, or a refused one
-    Status(u16)                 # any other status but 200
-    NotSmart                    # the reply's Content-Type is not git's smart type
-    Truncated                   # the body ended inside the answer
-    Framing(PktError)           # the body's pkt-lines are malformed
-    Proto(ProtoError)           # the packets break gitprotocol-v2
-    Push(PushError)             # receive-pack's advertisement or report is malformed
-    Unsupported(String)         # the server does not advertise this command
-    Sink(SinkError)             # the pack's receiver refused it
-
-impl TransportError
-    # One sentence naming the failure, for a command's fatal message.
-    pub fn describe(self: TransportError) -> String
-        var out: String = string_new()
-        match self
-            BadUrl(why) => format_into(@&out, "bad remote URL: {why.as_view()}")
-            UnsupportedScheme(scheme) =>
-                let name: StrView = scheme.as_view()
-                format_into(@&out, "unsupported remote scheme '{name}' (http and https only)")
-            NoHost => format_into(@&out, "the remote URL has no host")
-            Unresolved(host, why) =>
-                format_into(@&out, "cannot resolve '{host.as_view()}': {why.describe().as_view()}")
-            Connect(e) => out = e.describe()
-            Http(e) => format_into(@&out, "HTTP error: {e.describe().as_view()}")
-            Unauthorized(code) => format_into(@&out, "authentication failed (HTTP {code})")
-            Status(code) => format_into(@&out, "the server answered HTTP {code}")
-            NotSmart => format_into(@&out, "the server is not a smart-HTTP git server")
-            Truncated => format_into(@&out, "the server's answer ended early")
-            Framing(e) => out = e.describe()
-            Proto(e) => out = e.describe()
-            Push(e) => out = e.describe()
-            Unsupported(command) =>
-                format_into(@&out, "the server does not support '{command.as_view()}'")
-            Sink(e) => out = e.describe()
-        out
-
 # A smart-HTTP remote: where to connect, the repository's path, the
 # credential each request carries, and the platform's connect.
 pub struct HttpRemote<S: Stream>
@@ -130,17 +88,6 @@ pub struct HttpRemote<S: Stream>
     path: String                # the repository's path, no trailing slash
     credential: Option<Credential>
     connector: Connector<S>
-
-# How a remote's requests are made: the credential each carries, and how
-# an https server's certificate is checked.
-pub struct RemoteOptions
-    credential: Option<Credential>
-    verify: Verify
-
-impl RemoteOptions
-    # No credential; certificates checked against the system store.
-    pub fn new() -> RemoteOptions
-        RemoteOptions { credential: None, verify: Verify.System }
 
 # The remote `url_text` names, its host looked up with `connector` now.
 # Err when the URL is not http or https, names no host, or its host has no
@@ -176,8 +123,8 @@ pub fn http_remote<S: Stream>(
             let host_name: StrView = match url.host_name()
                 Some(found) => found
                 None => return Err(TransportError.NoHost)
-            let lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError> = connector.lookup
-            let found: Vec<IpAddr> = match lookup(host_name)
+            let host_lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError> = connector.lookup
+            let found: Vec<IpAddr> = match host_lookup(host_name)
                 Ok(ips) => ips
                 Err(why) => return Err(TransportError.Unresolved(string_from(host_name), why))
             if found.len() == 0
@@ -361,17 +308,6 @@ pub fn fetch_pack<S: Stream, K: PackSink>(
         Ok(_) => Ok(answer.sink)
         Err(e) => Err(TransportError.Sink(e))
 
-# Something that reads one answer, packet by packet.
-trait AnswerReader
-    # Take a packet that is not NeedMore. Complete once the answer is whole.
-    fn take(self: @&Self, pkt: Packet) -> Result<Step, TransportError>
-
-impl AnswerReader for LsRefsReader
-    fn take(self: @&LsRefsReader, pkt: Packet) -> Result<Step, TransportError>
-        match self.on_packet(pkt)
-            Ok(step) => Ok(step)
-            Err(e) => Err(TransportError.Proto(e))
-
 # Where an advertisement served over HTTP has got to.
 enum AdvertStage
     Start                       # a `# service=` line may come first
@@ -400,9 +336,7 @@ impl AnswerReader for SmartAdvert
                         return Ok(Step.More)
                     _ => return Err(TransportError.Proto(ProtoError.UnexpectedPacket))
             Advert => pass
-        match self.reader.on_packet(pkt)
-            Ok(step) => Ok(step)
-            Err(e) => Err(TransportError.Proto(e))
+        self.reader.take(pkt)
 
 # receive-pack's advertisement over HTTP: the `# service=` line and its
 # flush, which smart HTTP always sends first, then the v0 ref list.
@@ -420,66 +354,12 @@ impl AnswerReader for PushAdvert
                     self.service_seen = true
                     return Ok(Step.More)
                 _ => return Err(TransportError.Proto(ProtoError.UnexpectedPacket))
-        match self.reader.on_packet(pkt)
-            Ok(step) =>
-                match step
-                    More => Ok(Step.More)
-                    Complete => Ok(Step.Complete)
-            Err(e) => Err(TransportError.Push(e))
-
-# receive-pack's report of a push.
-struct ReportAnswer
-    reader: ReportReader
-
-impl AnswerReader for ReportAnswer
-    fn take(self: @&ReportAnswer, pkt: Packet) -> Result<Step, TransportError>
-        match self.reader.on_packet(pkt)
-            Ok(event) =>
-                match event
-                    More => Ok(Step.More)
-                    Progress(_) => Ok(Step.More)
-                    Complete => Ok(Step.Complete)
-            Err(e) => Err(TransportError.Push(e))
+        self.reader.take(pkt)
 
 fn is_service_line(pkt: Packet, service: Service) -> bool
     match pkt
         Data(payload) => payload_text(payload).eq(service.service_line())
         _ => false
-
-# How a fetch answer ended.
-enum Ended
-    Round                       # the acknowledgments closed it: another round follows
-    Pack                        # the packfile closed it: the fetch is done
-
-# One fetch answer, its pack frames handed to `sink` as they arrive.
-struct FetchAnswer<K: PackSink>
-    reader: FetchReader
-    sink: K
-    ended: Ended
-
-impl<K: PackSink> AnswerReader for FetchAnswer<K>
-    fn take(self: @&FetchAnswer<K>, pkt: Packet) -> Result<Step, TransportError>
-        let event: FetchEvent = match self.reader.on_packet(pkt)
-            Ok(found) => found
-            Err(e) => return Err(TransportError.Proto(e))
-        match event
-            More => Ok(Step.More)
-            Progress(_) => Ok(Step.More)
-            Pack(bytes) =>
-                match self.sink.accept(bytes)
-                    Ok(_) => Ok(Step.More)
-                    Err(e) => Err(TransportError.Sink(e))
-            RoundOver =>
-                self.ended = Ended.Round
-                Ok(Step.Complete)
-            PackDone =>
-                self.ended = Ended.Pack
-                Ok(Step.Complete)
-
-fn require_command(server: @Capabilities, command: StrView) -> Result<(), TransportError>
-    if server.has(command)
-        return Ok(())
-    Err(TransportError.Unsupported(string_from(command)))
 
 # A Content-Type's media type, without its parameters.
 fn media_type(field: StrView) -> StrView
@@ -502,15 +382,8 @@ fn read_answer<S: Stream, R: AnswerReader>(
             packets.finish()
         else
             packets.feed(chunk.as_view().as_bytes())
-        loop
-            let pkt: Packet = match packets.next()
-                Ok(found) => found
-                Err(e) => return Err(TransportError.Framing(e))
-            match pkt
-                NeedMore => break
-                _ => pass
-            match reader.take(pkt)?
-                Complete => return Ok(())
-                More => pass
+        match take_packets<R>(@&packets, reader)?
+            Complete => return Ok(())
+            More => pass
         if got == 0
             return Err(TransportError.Truncated)

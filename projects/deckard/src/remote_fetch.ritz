@@ -15,6 +15,7 @@ import ritzlib.fs { path_join, write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from, string_new }
@@ -38,7 +39,10 @@ import lib.remote.refspec { Refspec }
 import lib.remote.remote { Remote, fetch_head_url }
 import lib.transport.credential { CredentialError, find_credential }
 import lib.transport.dial { Connector, Verify }
-import lib.transport.http { HttpRemote, RemoteOptions, TransportError, fetch_pack, http_remote }
+import lib.transport.error { TransportError }
+import lib.transport.options { RemoteOptions }
+import lib.transport.remote { GitRemote, open_remote, remote_fetch_pack }
+import lib.transport.ssh_url { is_ssh_url }
 
 import src.cmd_merge { holds_id }
 import src.cmd_repo { RepoContext, load_user_config }
@@ -56,6 +60,8 @@ const REMOTES_PREFIX: StrView = "refs/remotes/"
 const NOTES_PREFIX: StrView = "refs/notes/"
 const HEAD_NAME: StrView = "HEAD"
 const MAX_HAVES: i64 = 4096
+const SSH_COMMAND_ENV: StrView = "GIT_SSH_COMMAND"
+const SSH_COMMAND_KEY: StrView = "core.sshCommand"
 
 # Why a fetch failed. Nothing names the credential.
 pub enum FetchCmdError
@@ -121,7 +127,7 @@ pub struct FetchOutcome
 # A server ready for requests: the transport, what it advertised, and what
 # each request says of this client.
 struct Session<S: Stream>
-    remote: HttpRemote<S>
+    remote: GitRemote<S>
     server: Capabilities
     caps: RequestCaps
 
@@ -134,8 +140,8 @@ pub fn fetch_into<S: Stream>(
     let config: ConfigSet = match load_user_config(ctx.git_dir())
         Ok(value) => value
         Err(e) => return Err(FetchCmdError.Config(e))
-    let session: Session<S> = open_session<S>(ctx, @config, request.remote.url(), connector)?
-    let refs: Vec<Ref> = list_refs<S>(@session, request)?
+    var session: Session<S> = open_session<S>(ctx, @config, request.remote.url(), connector)?
+    let refs: Vec<Ref> = list_refs<S>(@&session, request)?
     let specs: @Vec<Refspec> = @request.specs
     var fetched: Vec<Fetched> = match map_refs(@refs, specs, @request.remote, request.explicit)
         Ok(found) => found
@@ -144,7 +150,8 @@ pub fn fetch_into<S: Stream>(
         mark_listed_for_merge(@&fetched)
     else
         mark_upstream_for_merge(@&fetched, @config, @request.remote)
-    var repo: Repo = bring_objects<S>(ctx, @session, @refs, request, @&fetched)?
+    var repo: Repo = bring_objects<S>(ctx, @&session, @refs, request, @&fetched)?
+    transport<()>(session.remote.close())?
     let who: Identity = match Identity.for_reflog(@config, IdentRole.Committer)
         Ok(value) => value
         Err(e) => return Err(FetchCmdError.Ident(e))
@@ -184,7 +191,7 @@ fn open_session<S: Stream>(
     connector: Connector<S>
 ) -> Result<Session<S>, FetchCmdError>
     let options: RemoteOptions = remote_options(config, url)?
-    let remote: HttpRemote<S> = match http_remote<S>(url, options, connector)
+    var remote: GitRemote<S> = match open_remote<S>(url, options, connector)
         Ok(value) => value
         Err(e) => return Err(FetchCmdError.Transport(e))
     let server: Capabilities = transport<Capabilities>(remote.advertise())?
@@ -199,7 +206,7 @@ fn open_session<S: Stream>(
 # is the repository with the new pack open, every fetched object in it.
 fn bring_objects<S: Stream>(
     ctx: @RepoContext,
-    session: @Session<S>,
+    session: @&Session<S>,
     refs: @Vec<Ref>,
     request: @FetchRequest,
     fetched: @&Vec<Fetched>
@@ -222,11 +229,20 @@ fn bring_objects<S: Stream>(
             return Err(FetchCmdError.Incomplete(fetched[i].id))
     Ok(repo)
 
-# The credential and certificate check git's config gives `url`:
-# `http.extraHeader` or the credential helper, `http.sslVerify` and
-# `http.sslCAInfo`.
+# How git's config says to reach `url`. For ssh, the command line:
+# GIT_SSH_COMMAND, else `core.sshCommand`. For http(s), the credential
+# (`http.extraHeader` or the credential helper) and the certificate check
+# (`http.sslVerify`, `http.sslCAInfo`).
 pub fn remote_options(config: @ConfigSet, url: StrView) -> Result<RemoteOptions, FetchCmdError>
     var options: RemoteOptions = RemoteOptions.new()
+    if is_ssh_url(url)
+        match env_get(SSH_COMMAND_ENV)
+            Some(line) => options.ssh_command = Some(string_from(line))
+            None =>
+                match config.get_string(SSH_COMMAND_KEY)
+                    Some(line) => options.ssh_command = Some(string_from(line))
+                    None => pass
+        return Ok(options)
     match Url.parse(url)
         Ok(parsed) =>
             let scheme: StrView = parsed.scheme().unwrap_or("")
@@ -262,7 +278,7 @@ fn open_db() -> Result<Repo, FetchCmdError>
 
 # The refs the server lists under every prefix the request can name.
 fn list_refs<S: Stream>(
-    session: @Session<S>,
+    session: @&Session<S>,
     request: @FetchRequest
 ) -> Result<Vec<Ref>, FetchCmdError>
     var prefixes: Vec<String> = vec_new<String>()
@@ -304,7 +320,7 @@ fn want_missing(store: @ObjectDb, id: ObjectId, wants: @&Vec<ObjectId>) -> Resul
 # pack, check it whole and install it.
 fn receive<S: Stream>(
     ctx: @RepoContext,
-    session: @Session<S>,
+    session: @&Session<S>,
     repo: @&Repo,
     wants: @Vec<ObjectId>
 ) -> Result<(), FetchCmdError>
@@ -314,8 +330,8 @@ fn receive<S: Stream>(
         thin_pack: true, no_progress: true, include_tag: true, ofs_delta: true
     }
     let sink: PackReceiver = PackReceiver.new(ctx.kind())
-    let received: PackReceiver = transport<PackReceiver>(fetch_pack<S, PackReceiver>(
-        @session.remote, @session.server, @session.caps, @&negotiation, @options, sink
+    let received: PackReceiver = transport<PackReceiver>(remote_fetch_pack<S, PackReceiver>(
+        @&session.remote, @session.server, @session.caps, @&negotiation, @options, sink
     ))?
     let pack_dir: String = path_join(ctx.git_dir(), PACK_DIR)
     match receive_pack(@received, pack_dir.as_view(), @repo.objects)
@@ -358,7 +374,7 @@ fn queue_unseen(seen: @&HashMap<ObjectId, bool>, queue: @&Vec<ObjectId>, id: Obj
 # object the pack did not carry is fetched on its own.
 fn follow_tags<S: Stream>(
     ctx: @RepoContext,
-    session: @Session<S>,
+    session: @&Session<S>,
     repo: @&Repo,
     refs: @Vec<Ref>,
     fetched: @&Vec<Fetched>

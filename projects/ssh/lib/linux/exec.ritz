@@ -1,0 +1,462 @@
+# projects/ssh/lib/linux/exec.ritz - one remote command as a byte pipe
+#
+# Reaches a host as `ssh` does (ssh_config, known_hosts, the agent at
+# SSH_AUTH_SOCK, then the key files), runs one command on a session channel
+# and gives the caller its standard input and output as blocking writes and
+# reads. The command's standard error is copied to ours, as `ssh` copies it.
+# Questions for the user (an unknown host key, a passphrase, a password) go
+# to the terminal as ssh's do, and the client offers no credential before
+# the host key is settled.
+
+import ritzlib.box { Box, box_new }
+import ritzlib.fd { fd_stderr }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.timer { now_millis }
+
+import ssh.agent { Agent, AgentError, AgentSignature, Identities, StreamAgent }
+import ssh.cli { Invocation }
+import ssh.client { SshClient, ClientError, ClientEvent, ssh_client_new }
+import ssh.connection { ChannelEvent, ChannelId, RequestKind }
+import ssh.linux.agent_socket { UnixAgentSocket, unix_agent_connect }
+import ssh.linux.connect {
+    SshConnectError, KnownHosts, SystemRng, load_known_hosts, open_socket,
+    settle_unknown_key, transport_refusal
+}
+import ssh.linux.identity { file_identities, local_user_name }
+import ssh.linux.tty { Terminal }
+import ssh.target { SYSTEM_CONFIG_DIR, Target, configure }
+import ssh.terminal { answer_info_request, ask_password }
+import ssh.transport { HostPolicy }
+import ssh.userauth { AuthIdentity, InfoRequest, agent_identities, merge_identities }
+
+const RECV_BYTES: i64 = 16384
+
+# One environment variable the command is given, as OpenSSH's SendEnv
+# passes it. The server may ignore it (sshd's AcceptEnv).
+pub struct EnvVar
+    name: StrView
+    value: StrView
+
+# Why the command could not be run or reached. Each describes itself in
+# OpenSSH's words where it has them.
+pub enum ExecError
+    NoHome                              # HOME is not set
+    Config(String)                      # ssh_config or an option refused, described
+    NoUser                              # no login name: neither USER nor `user@`
+    Connect(SshConnectError)               # no connection, or the host key was refused
+    Client(ClientError)                 # the protocol failed
+    Denied(String, String)              # `user@host`, and the methods the server offered
+    Refused(String)                     # the server refused the session or the command
+    Lost                                # the socket failed
+    Closed(String)                      # the host whose server hung up
+    Disconnected(String)                # the server's SSH_MSG_DISCONNECT description
+
+impl ExecError
+    # One line, without a trailing newline.
+    pub fn describe(self: ExecError) -> String
+        var out: String = string_new()
+        match self
+            NoHome => format_into(@&out, "ssh: HOME is not set")
+            Config(text) => format_into(@&out, "ssh: {text.as_view()}")
+            NoUser => format_into(@&out, "ssh: cannot tell the local user: set USER")
+            Connect(e) =>
+                let text: String = e.describe()
+                out.push_str(text.as_view().trim_end())
+            Client(e) => format_into(@&out, "ssh: {e.describe().as_view()}")
+            Denied(who, methods) =>
+                format_into(@&out, "{who.as_view()}: Permission denied ({methods.as_view()}).")
+            Refused(text) =>
+                format_into(@&out, "ssh: the server refused the command: {text.as_view()}")
+            Lost => format_into(@&out, "ssh: the connection was lost")
+            Closed(host) => format_into(@&out, "Connection closed by {host.as_view()}")
+            Disconnected(text) => format_into(@&out, "Received disconnect: {text.as_view()}")
+        out
+
+# The local agent the client signs through: the one at SSH_AUTH_SOCK, or
+# none.
+pub enum LocalAgent
+    Absent
+    Unix(StreamAgent<UnixAgentSocket>)
+
+impl Agent for LocalAgent
+    fn identities(self: @&LocalAgent) -> Result<Identities, AgentError>
+        match @&*self
+            Absent => Err(AgentError.Unavailable)
+            Unix(agent) => agent.identities()
+
+    fn sign(
+        self: @&LocalAgent,
+        key_blob: [u8],
+        data: [u8],
+        flags: u32
+    ) -> Result<AgentSignature, AgentError>
+        match @&*self
+            Absent => Err(AgentError.Unavailable)
+            Unix(agent) => agent.sign(key_blob, data, flags)
+
+# What the transport's host-key check borrows for the connection's life:
+# boxed, so the views stay put when the channel moves.
+struct HostRecord
+    host: String
+    known: KnownHosts
+
+# Where the session channel has got to.
+enum Stage
+    Opening                     # authenticating, or the channel is not yet open
+    Starting                    # the exec request waits for its answer
+    Running(ChannelId)          # the command runs
+
+# A command running on a remote host: its stdout to read, its stdin to
+# write. Dropping it closes the connection.
+pub struct ExecChannel
+    client: SshClient<SystemRng, LocalAgent>
+    record: Box<HostRecord>
+    socket: Socket
+    stage: Stage
+    command: String
+    env: Vec<EnvVar>            # the caller's views, held only while exec_open_in runs
+    host: String                # the host as the user named it, for messages
+    methods: String             # what the server offered after a refusal
+    refused: Option<String>     # why the session or exec was refused
+    output: Vec<u8>             # stdout bytes not yet read
+    taken: i64                  # how much of `output` the caller has read
+    eof: bool                   # the command's stdout has ended
+    closed: bool                # the channel has closed
+    exit: Option<i32>           # the command's exit code, once reported
+
+impl Drop for ExecChannel
+    fn drop(self: @&ExecChannel)
+        match self.socket.close()
+            Ok(_) => pass
+            Err(_) => pass
+
+# Connect to `inv`'s destination as `ssh` would, authenticate and start
+# `command` with `env`, as this process's user with HOME's ~/.ssh. Ok once
+# the server has accepted the command. `inv`'s own command and tty request
+# are not used.
+pub fn exec_open(inv: @Invocation, command: StrView,
+                 env: [EnvVar]) -> Result<ExecChannel, ExecError>
+    let home: StrView = match env_get("HOME")
+        Some(value) => value
+        None => return Err(ExecError.NoHome)
+    exec_open_in(inv, command, env, home, local_user_name().unwrap_or(""))
+
+# exec_open with `home` as `~` (ssh_config, known_hosts and the default
+# key) and `local_user` as the login when neither `inv` nor ssh_config
+# names one.
+pub fn exec_open_in(
+    inv: @Invocation,
+    command: StrView,
+    env: [EnvVar],
+    home: StrView,
+    local_user: StrView
+) -> Result<ExecChannel, ExecError>
+    let config = match configure(inv, home, SYSTEM_CONFIG_DIR)
+        Ok(value) => value
+        Err(e) => return Err(ExecError.Config(e.describe()))
+    let target: Target = Target.of(inv, @config, home, local_user)
+    if target.user.len == 0
+        return Err(ExecError.NoUser)
+    let known: KnownHosts = match load_known_hosts(target.known_hosts.as_view())
+        Ok(value) => value
+        Err(e) => return Err(ExecError.Connect(e))
+    let file_keys: Vec<AuthIdentity> = file_identities(@target, home)
+    let socket: Socket = match open_socket(@target)
+        Ok(value) => value
+        Err(e) => return Err(ExecError.Connect(e))
+    let record: Box<HostRecord> = box_new<HostRecord>(HostRecord {
+        host: string_from(target.host),
+        known: known
+    })
+    var agent: LocalAgent = LocalAgent.Absent
+    var agent_keys: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    match local_agent()
+        Some(found) =>
+            var unix: StreamAgent<UnixAgentSocket> = found
+            match agent_identities(@&unix)
+                Ok(keys) =>
+                    agent_keys = keys
+                    agent = LocalAgent.Unix(unix)
+                Err(_) => pass
+        None => pass
+    let keys: Vec<AuthIdentity> = merge_identities(agent_keys, file_keys, target.identities_only)
+    let policy: HostPolicy = HostPolicy.Pinned {
+        host: record.host.as_view(),
+        port: target.port,
+        entries: @record.known.parsed.entries
+    }
+    let client: SshClient<SystemRng, LocalAgent> = match ssh_client_new(
+        SystemRng {}, policy, now_millis(), target.user, keys, agent, target.auth_options())
+        Ok(value) => value
+        Err(e) => return Err(ExecError.Client(e))
+    var channel = ExecChannel {
+        client: client,
+        record: record,
+        socket: socket,
+        stage: Stage.Opening,
+        command: string_from(command),
+        env: vec_new<EnvVar>(),
+        host: string_from(target.host),
+        methods: string_new(),
+        refused: None,
+        output: vec_new<u8>(),
+        taken: 0,
+        eof: false,
+        closed: false,
+        exit: None
+    }
+    for i in 0..env.len
+        channel.env.push(env[i])
+    let started: Result<(), ExecError> = channel.start(@target)
+    channel.env.clear()
+    started?
+    Ok(channel)
+
+impl ExecChannel
+    # Read up to buf.len bytes of the command's stdout into `buf`; Ok(0)
+    # once it has ended.
+    pub fn read(self: @&ExecChannel, buf: [u8]) -> Result<i64, ExecError>
+        while self.taken == self.output.len()
+            if self.eof or self.closed
+                return Ok(0)
+            self.output.clear()
+            self.taken = 0
+            self.pump(None)?
+        var count: i64 = self.output.len() - self.taken
+        if count > buf.len
+            count = buf.len
+        for i in 0..count
+            buf[i] = self.output[self.taken + i]
+        self.taken += count
+        Ok(count)
+
+    # Write all of `data` to the command's stdin, waiting while the
+    # server's window holds it back.
+    pub fn write_all(self: @&ExecChannel, data: [u8]) -> Result<(), ExecError>
+        let channel: ChannelId = self.running()
+        match self.client.channels().write(channel, data)
+            Ok(_) => pass
+            Err(e) => return Err(ExecError.Client(ClientError.Connection(e)))
+        self.drain_unsent(channel)
+
+    # End the command's stdin and wait for it to finish: its exit code,
+    # 255 when it reported none, as OpenSSH's.
+    pub fn finish(self: @&ExecChannel) -> Result<i32, ExecError>
+        let channel: ChannelId = self.running()
+        if not self.closed
+            match self.client.channels().send_eof(channel)
+                Ok(_) => pass
+                Err(e) => return Err(ExecError.Client(ClientError.Connection(e)))
+            self.send_pending()?
+        while not self.closed
+            self.pump(None)?
+        Ok(self.exit.unwrap_or(EXIT_NO_STATUS))
+
+    # The running command's channel.
+    fn running(self: @ExecChannel) -> ChannelId
+        match self.stage
+            Running(channel) => channel
+            Starting => unreachable("exec_open_in returns only a running command")
+            Opening => unreachable("exec_open_in returns only a running command")
+
+    # Run the client until the command runs: settle the host key,
+    # authenticate, open the session channel and start the command.
+    fn start(self: @&ExecChannel, target: @Target) -> Result<(), ExecError>
+        loop
+            match self.stage
+                Running(_) => return Ok(())
+                Starting => pass
+                Opening => pass
+            match @self.refused
+                Some(why) => return Err(ExecError.Refused(why.clone()))
+                None => pass
+            if self.client.is_done()
+                return Err(self.not_authenticated(target))
+            self.pump(Some(target))?
+
+    # Why the client stopped before the session: the methods a refusal
+    # offered, else a closed connection.
+    fn not_authenticated(self: @ExecChannel, target: @Target) -> ExecError
+        if self.methods.len() > 0
+            var who: String = string_new()
+            format_into(@&who, "{target.user}@{target.host}")
+            return ExecError.Denied(who, self.methods.clone())
+        ExecError.Closed(self.host.clone())
+
+    # Send what is queued until the channel holds nothing back.
+    fn drain_unsent(self: @&ExecChannel, channel: ChannelId) -> Result<(), ExecError>
+        loop
+            self.send_pending()?
+            let waiting: i64 = self.client.channels().unsent(channel).unwrap_or(0)
+            if waiting == 0
+                return Ok(())
+            self.pump(None)?
+
+    # One round: send what the client queued, receive once, run the client
+    # over it and act on its events. `target` is there while the
+    # connection is being set up.
+    fn pump(self: @&ExecChannel, target: Option<@Target>) -> Result<(), ExecError>
+        self.send_pending()?
+        if self.client.is_done()
+            return Err(ExecError.Closed(self.host.clone()))
+        var buf: Vec<u8> = vec_new<u8>()
+        match self.socket.recv_into(@&buf, RECV_BYTES)
+            Ok(read) =>
+                if read == 0
+                    return Err(ExecError.Closed(self.host.clone()))
+            Err(_) => return Err(ExecError.Lost)
+        self.client.feed(span_from_vec<u8>(@buf))
+        match self.client.advance(now_millis())
+            Ok(_) => pass
+            Err(e) => return Err(self.client_failed(e, target))
+        self.drain_events(target)?
+        self.send_pending()
+
+    fn send_pending(self: @&ExecChannel) -> Result<(), ExecError>
+        let out: Vec<u8> = match self.client.take_output()
+            Ok(bytes) => bytes
+            Err(e) => return Err(ExecError.Client(e))
+        if out.len() == 0
+            return Ok(())
+        match self.socket.send_all(span_from_vec<u8>(@out))
+            Ok(_) => Ok(())
+            Err(_) => Err(ExecError.Lost)
+
+    # A client failure, a refused host key in OpenSSH's words.
+    fn client_failed(self: @ExecChannel, error: ClientError, target: Option<@Target>) -> ExecError
+        match target
+            Some(t) =>
+                match error
+                    Transport(e) => ExecError.Connect(transport_refusal(e, t))
+                    _ => ExecError.Client(error)
+            None => ExecError.Client(error)
+
+    fn drain_events(self: @&ExecChannel, target: Option<@Target>) -> Result<(), ExecError>
+        loop
+            let event: ClientEvent = match self.client.next_event()
+                Some(value) => value
+                None => return Ok(())
+            match event
+                HostKeyUnknown(fingerprint, key) =>
+                    self.settle(target, fingerprint.as_view(), span_from_vec<u8>(@key))?
+                Banner(text) => eprint("{text.as_view()}\n")
+                ServerSigAlgs(_) => pass
+                Authenticated => self.open_session()?
+                Failed(offered, _) => self.methods = offered
+                PasswordNeeded(retry) => self.answer_password(target, retry)?
+                InfoRequest(request) => self.answer_info(@request)?
+                Disconnected(_, description) => return Err(ExecError.Disconnected(description))
+                Channel(channel_event) => self.on_channel(channel_event)?
+
+    # Ask the user for the password the server wants, or decline when they
+    # cannot be asked.
+    fn answer_password(self: @&ExecChannel, target: Option<@Target>,
+                       retry: bool) -> Result<(), ExecError>
+        let user: StrView = match target
+            Some(t) => t.user
+            None => ""
+        var terminal: Terminal = Terminal {}
+        let answered: Result<(), ClientError> = match ask_password(@&terminal, user,
+                                                                   self.host.as_view(), retry)
+            Ok(password) => self.client.answer_password(password)
+            Err(_) => self.client.decline()
+        match answered
+            Ok(_) => Ok(())
+            Err(e) => Err(ExecError.Client(e))
+
+    # Ask the user each keyboard-interactive prompt, or decline when they
+    # cannot be asked.
+    fn answer_info(self: @&ExecChannel, request: @InfoRequest) -> Result<(), ExecError>
+        var terminal: Terminal = Terminal {}
+        let answered: Result<(), ClientError> = match answer_info_request(@&terminal, request)
+            Ok(answers) => self.client.answer_info(answers)
+            Err(_) => self.client.decline()
+        match answered
+            Ok(_) => Ok(())
+            Err(e) => Err(ExecError.Client(e))
+
+    # Trust or refuse a host key known_hosts does not hold. Only the first
+    # key exchange can ask; a later one is refused.
+    fn settle(self: @&ExecChannel, target: Option<@Target>, fingerprint: StrView,
+              key: [u8]) -> Result<(), ExecError>
+        let t: @Target = match target
+            Some(found) => found
+            None =>
+                self.client.reject_host_key()
+                return Err(ExecError.Client(ClientError.RekeyHostKeyChanged))
+        match settle_unknown_key(t, fingerprint, key)
+            Ok(_) =>
+                match self.client.trust_host_key()
+                    Ok(_) => Ok(())
+                    Err(e) => Err(ExecError.Client(e))
+            Err(e) =>
+                self.client.reject_host_key()
+                Err(ExecError.Connect(e))
+
+    fn open_session(self: @&ExecChannel) -> Result<(), ExecError>
+        match self.client.channels().open_session()
+            Ok(_) => Ok(())
+            Err(e) => Err(ExecError.Client(ClientError.Connection(e)))
+
+    # Act on one channel event.
+    fn on_channel(self: @&ExecChannel, event: ChannelEvent) -> Result<(), ExecError>
+        match event
+            Opened(channel) => self.request_exec(channel)?
+            OpenFailed(_, _, description) => self.refused = Some(description)
+            Data(_, data) =>
+                if not self.output.push_span(span_from_vec<u8>(@data))
+                    return Err(ExecError.Lost)
+            Stderr(_, data) =>
+                match fd_stderr().write_all(span_from_vec<u8>(@data))
+                    Ok(_) => pass
+                    Err(_) => pass
+            RequestDone(channel, request, accepted) =>
+                self.on_request_done(channel, request, accepted)
+            Exited(_, status) => self.exit = Some(status.exit_code())
+            Eof(_) => self.eof = true
+            Closed(_) =>
+                self.eof = true
+                self.closed = true
+        Ok(())
+
+    # The exec request's answer starts the command or refuses it; no other
+    # request is made.
+    fn on_request_done(self: @&ExecChannel, channel: ChannelId, request: RequestKind,
+                       accepted: bool)
+        match request
+            Exec =>
+                if accepted
+                    self.stage = Stage.Running(channel)
+                else
+                    self.refused = Some(string_from("exec request denied"))
+            Pty | Shell => pass
+
+    # Pass the request's environment, then ask for the command.
+    fn request_exec(self: @&ExecChannel, channel: ChannelId) -> Result<(), ExecError>
+        self.stage = Stage.Starting
+        for i in 0..self.env.len()
+            let pair: EnvVar = self.env[i]
+            match self.client.channels().set_env(channel, pair.name, pair.value)
+                Ok(_) => pass
+                Err(e) => return Err(ExecError.Client(ClientError.Connection(e)))
+        match self.client.channels().request_exec(channel, self.command.as_view())
+            Ok(_) => Ok(())
+            Err(e) => Err(ExecError.Client(ClientError.Connection(e)))
+
+const EXIT_NO_STATUS: i32 = 255
+
+# The agent at SSH_AUTH_SOCK when one answers.
+fn local_agent() -> Option<StreamAgent<UnixAgentSocket>>
+    let path: StrView = match env_get("SSH_AUTH_SOCK")
+        Some(value) => value
+        None => return None
+    match unix_agent_connect(path)
+        Ok(stream) => Some(StreamAgent.new(stream))
+        Err(_) => None

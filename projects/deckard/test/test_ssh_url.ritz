@@ -1,0 +1,120 @@
+# test/test_ssh_url.ritz - which remote URLs are ssh, and what they name
+# (lib/transport/ssh_url), as git's connect.c reads them.
+
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.transport.ssh_url { SshUrl, SshUrlError, is_ssh_url, parse_ssh_url, service_command }
+
+# The parsed `text`; fails the calling test when it does not parse.
+[[test_helper]]
+fn parsed(text: StrView) -> SshUrl
+    match parse_ssh_url(text)
+        Ok(url) => url
+        Err(_) =>
+            assert false, "the URL parses"
+            SshUrl { host: String.from(""), user: None, port: None, path: String.from("") }
+
+fn user_of(url: @SshUrl) -> StrView
+    match @url.user
+        Some(name) => name.as_view()
+        None => "<none>"
+
+[[test]]
+fn test_is_ssh_url_tells_ssh_from_http_and_local_paths() -> i32
+    assert is_ssh_url("ssh://host/repo.git"), "ssh://"
+    assert is_ssh_url("git+ssh://host/repo.git"), "git+ssh://"
+    assert is_ssh_url("ssh+git://host/repo.git"), "ssh+git://"
+    assert is_ssh_url("git@host:owner/repo.git"), "scp-like with a user"
+    assert is_ssh_url("host:repo.git"), "scp-like without one"
+    assert is_ssh_url("[::1]:repo.git"), "a bracketed host"
+    assert not is_ssh_url("https://host/repo.git"), "https"
+    assert not is_ssh_url("http://host/repo.git"), "http"
+    assert not is_ssh_url("file:///srv/repo.git"), "file://"
+    assert not is_ssh_url("/srv/repo.git"), "an absolute path"
+    assert not is_ssh_url("./a:b"), "a slash before the colon is a path"
+    assert not is_ssh_url(":repo"), "no host before the colon"
+    0
+
+[[test]]
+fn test_parse_ssh_url_reads_user_host_port_and_path() -> i32
+    let full: SshUrl = parsed("ssh://git@git.example.net:30022/owner/repo.git")
+    assert full.host.as_view().eq("git.example.net"), "host"
+    assert user_of(@full).eq("git"), "user"
+    assert full.port.unwrap_or(0) == 30022, "port"
+    assert full.path.as_view().eq("/owner/repo.git"), "the path keeps its slash"
+    let bare: SshUrl = parsed("ssh://host/srv/repo")
+    assert user_of(@bare).eq("<none>"), "no user"
+    assert bare.port.is_none(), "no port"
+    let v6: SshUrl = parsed("ssh://[::1]:2222/repo")
+    assert v6.host.as_view().eq("::1"), "a bracketed IPv6 host"
+    assert v6.port.unwrap_or(0) == 2222, "its port"
+    0
+
+[[test]]
+fn test_parse_ssh_url_reads_scp_like_and_home_relative_paths() -> i32
+    let scp: SshUrl = parsed("git@host:owner/repo.git")
+    assert scp.host.as_view().eq("host"), "host"
+    assert user_of(@scp).eq("git"), "user"
+    assert scp.port.is_none(), "scp-like has no port"
+    assert scp.path.as_view().eq("owner/repo.git"), "relative to the login's home"
+    let rooted: SshUrl = parsed("host:/srv/repo.git")
+    assert rooted.path.as_view().eq("/srv/repo.git"), "an absolute scp-like path"
+    let home: SshUrl = parsed("ssh://host/~/repo.git")
+    assert home.path.as_view().eq("~/repo.git"), "/~ is the home"
+    let other: SshUrl = parsed("ssh://host/~alice/repo.git")
+    assert other.path.as_view().eq("~alice/repo.git"), "/~user is that user's home"
+    0
+
+[[test]]
+fn test_parse_ssh_url_refuses_what_git_refuses() -> i32
+    match parse_ssh_url("ssh:///repo")
+        Ok(_) =>
+            assert false, "no host"
+        Err(e) =>
+            assert e == SshUrlError.NoHost, "NoHost"
+    match parse_ssh_url("ssh://host")
+        Ok(_) =>
+            assert false, "no path"
+        Err(e) =>
+            assert e == SshUrlError.NoPath, "NoPath"
+    match parse_ssh_url("host:")
+        Ok(_) =>
+            assert false, "an empty scp-like path"
+        Err(e) =>
+            assert e == SshUrlError.NoPath, "NoPath for scp-like"
+    match parse_ssh_url("ssh://host:99999/repo")
+        Ok(_) =>
+            assert false, "a port past 65535"
+        Err(e) =>
+            assert e == SshUrlError.BadPort, "BadPort"
+    match parse_ssh_url("ssh://host:x/repo")
+        Ok(_) =>
+            assert false, "a port that is not a number"
+        Err(e) =>
+            assert e == SshUrlError.BadPort, "BadPort for text"
+    match parse_ssh_url("ssh://-oProxyCommand=evil/repo")
+        Ok(_) =>
+            assert false, "a host that reads as an option"
+        Err(e) =>
+            assert e == SshUrlError.StrangeHost, "StrangeHost"
+    match parse_ssh_url("-oProxyCommand=evil:repo")
+        Ok(_) =>
+            assert false, "an scp-like host that reads as an option"
+        Err(e) =>
+            assert e == SshUrlError.StrangeHost, "StrangeHost for scp-like"
+    match parse_ssh_url("https://host/repo")
+        Ok(_) =>
+            assert false, "https is not ssh"
+        Err(e) =>
+            assert e == SshUrlError.NotSsh, "NotSsh"
+    0
+
+[[test]]
+fn test_service_command_single_quotes_the_path_as_git_does() -> i32
+    let plain: String = service_command("git-upload-pack", "/srv/repo.git")
+    assert plain.as_view().eq("git-upload-pack '/srv/repo.git'"), "quoted"
+    let tricky: String = service_command("git-receive-pack", "it's/$(x)!")
+    assert tricky.as_view().eq("git-receive-pack 'it'\\''s/$(x)'\\!''"), "' and ! escaped"
+    0

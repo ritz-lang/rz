@@ -33,7 +33,7 @@ import ssh.transport.state { tr_copy }
 import ssh.connection { ChannelEvent, Connection, ConnectionError }
 import ssh.secret { Secret }
 import ssh.transport {
-    Algorithms, HostPolicy, Rng, Transport, TransportError, TransportEvent, start
+    Algorithms, HostPolicy, Rng, Transport, SshTransportError, TransportEvent, start
 }
 import ssh.userauth {
     AuthClient, AuthEvent, AuthIdentity, AuthOptions, InfoRequest, SERVICE_CONNECTION,
@@ -61,7 +61,7 @@ pub enum ClientEvent
 
 # Why the client could not continue.
 pub enum ClientError
-    Transport(TransportError)
+    Transport(SshTransportError)
     Userauth(UserauthError)
     Connection(ConnectionError)
     NoSessionId                  # the transport finished KEX without one
@@ -96,7 +96,7 @@ enum HostTrust
     Rejected                     # the driver refused it; the client is done
 
 # One client connection's protocol state.
-pub struct Client<R: Rng, A: Agent>
+pub struct SshClient<R: Rng, A: Agent>
     transport: Transport<R>
     auth: AuthClient<A>
     connection: Connection
@@ -108,7 +108,7 @@ pub struct Client<R: Rng, A: Agent>
 # Start a connection: queue the version line and KEXINIT, and prepare to
 # authenticate as `user` with the methods `options` allows, offering
 # `identities` for publickey and signing through `agent`.
-pub fn client_new<R: Rng, A: Agent>(
+pub fn ssh_client_new<R: Rng, A: Agent>(
     rng: R,
     policy: HostPolicy,
     now_ms: i64,
@@ -116,11 +116,11 @@ pub fn client_new<R: Rng, A: Agent>(
     identities: Vec<AuthIdentity>,
     agent: A,
     options: AuthOptions
-) -> Result<Client<R, A>, ClientError>
+) -> Result<SshClient<R, A>, ClientError>
     let transport: Transport<R> = match start(rng, policy, now_ms)
         Ok(value) => value
         Err(error) => return Err(ClientError.Transport(error))
-    Ok(Client {
+    Ok(SshClient {
         transport: transport,
         auth: auth_new(agent, user, SERVICE_CONNECTION, identities, options),
         connection: Connection.new(),
@@ -130,54 +130,54 @@ pub fn client_new<R: Rng, A: Agent>(
         events: vec_new<ClientEvent>()
     })
 
-impl<R: Rng, A: Agent> Client<R, A>
+impl<R: Rng, A: Agent> SshClient<R, A>
     # Append bytes that arrived from the socket.
-    pub fn feed(self: @&Client<R, A>, input: [u8])
+    pub fn feed(self: @&SshClient<R, A>, input: [u8])
         self.transport.feed(input)
 
     # Bytes to send, moved out of the client, including the messages the
     # driver queued on `channels()` since the last call.
-    pub fn take_output(self: @&Client<R, A>) -> Result<Vec<u8>, ClientError>
+    pub fn take_output(self: @&SshClient<R, A>) -> Result<Vec<u8>, ClientError>
         self.pump_connection()?
         Ok(self.transport.take_output())
 
     # The session's channels: open one and make requests on it once the
     # client is `in_session`. What they queue is sent by `take_output`.
-    pub fn channels(self: @&Client<R, A>) -> @&Connection
+    pub fn channels(self: @&SshClient<R, A>) -> @&Connection
         @&self.connection
 
     # The next completed event, or None.
-    pub fn next_event(self: @&Client<R, A>) -> Option<ClientEvent>
+    pub fn next_event(self: @&SshClient<R, A>) -> Option<ClientEvent>
         if self.events.is_empty()
             return None
         Some(self.events.remove(0))
 
     # True once authentication failed or the server disconnected.
-    pub fn is_done(self: @Client<R, A>) -> bool
+    pub fn is_done(self: @SshClient<R, A>) -> bool
         match self.phase
             Done => true
             Handshake | AwaitingTrust | Auth | Session => false
 
     # True once authenticated, until the server disconnects.
-    pub fn in_session(self: @Client<R, A>) -> bool
+    pub fn in_session(self: @SshClient<R, A>) -> bool
         match self.phase
             Session => true
             Handshake | AwaitingTrust | Auth | Done => false
 
     # The algorithms the key exchange agreed on; None before the server's
     # KEXINIT.
-    pub fn algorithms(self: @Client<R, A>) -> Option<Algorithms>
+    pub fn algorithms(self: @SshClient<R, A>) -> Option<Algorithms>
         self.transport.algorithms()
 
     # True while the client waits for `trust_host_key` or `reject_host_key`.
-    pub fn awaiting_trust(self: @Client<R, A>) -> bool
+    pub fn awaiting_trust(self: @SshClient<R, A>) -> bool
         match self.trust
             Pending => true
             Known | Granted | Rejected => false
 
     # Trust the host key the last HostKeyUnknown reported, and go on to
     # authenticate. Before the key exchange ends this records the decision.
-    pub fn trust_host_key(self: @&Client<R, A>) -> Result<(), ClientError>
+    pub fn trust_host_key(self: @&SshClient<R, A>) -> Result<(), ClientError>
         self.trust = HostTrust.Granted
         match self.phase
             AwaitingTrust =>
@@ -186,41 +186,41 @@ impl<R: Rng, A: Agent> Client<R, A>
             Handshake | Auth | Session | Done => Ok(())
 
     # Refuse the host key: the client ends without authenticating.
-    pub fn reject_host_key(self: @&Client<R, A>)
+    pub fn reject_host_key(self: @&SshClient<R, A>)
         self.trust = HostTrust.Rejected
         self.phase = ClientPhase.Done
 
     # True when the server accepted an authentication request.
-    pub fn authenticated(self: @Client<R, A>) -> bool
+    pub fn authenticated(self: @SshClient<R, A>) -> bool
         self.auth.succeeded()
 
     # The server's `server-sig-algs`, once EXT_INFO has arrived.
-    pub fn server_sig_algs(self: @Client<R, A>) -> Option<StrView>
+    pub fn server_sig_algs(self: @SshClient<R, A>) -> Option<StrView>
         self.auth.server_sig_algs()
 
     # Send the password asked for by PasswordNeeded; it is wiped once sent.
-    pub fn answer_password(self: @&Client<R, A>, password: Secret) -> Result<(), ClientError>
+    pub fn answer_password(self: @&SshClient<R, A>, password: Secret) -> Result<(), ClientError>
         match self.auth.answer_password(password)
             Ok(_) => pass
             Err(error) => return Err(ClientError.Userauth(error))
         self.pump_auth()
 
     # Send the answers to an InfoRequest, one per prompt, in order.
-    pub fn answer_info(self: @&Client<R, A>, answers: Vec<Secret>) -> Result<(), ClientError>
+    pub fn answer_info(self: @&SshClient<R, A>, answers: Vec<Secret>) -> Result<(), ClientError>
         match self.auth.answer_info(answers)
             Ok(_) => pass
             Err(error) => return Err(ClientError.Userauth(error))
         self.pump_auth()
 
     # Give up on the pending question: the user could not be asked.
-    pub fn decline(self: @&Client<R, A>) -> Result<(), ClientError>
+    pub fn decline(self: @&SshClient<R, A>) -> Result<(), ClientError>
         match self.auth.decline()
             Ok(_) => pass
             Err(error) => return Err(ClientError.Userauth(error))
         self.pump_auth()
 
     # Run as far as the buffered bytes allow.
-    pub fn advance(self: @&Client<R, A>, now_ms: i64) -> Result<(), ClientError>
+    pub fn advance(self: @&SshClient<R, A>, now_ms: i64) -> Result<(), ClientError>
         match self.phase
             Done => return Ok(())
             AwaitingTrust => return Ok(())
@@ -239,7 +239,7 @@ impl<R: Rng, A: Agent> Client<R, A>
         self.pump_auth()?
         self.pump_connection()
 
-    fn dispatch(self: @&Client<R, A>, event: TransportEvent) -> Result<(), ClientError>
+    fn dispatch(self: @&SshClient<R, A>, event: TransportEvent) -> Result<(), ClientError>
         match event
             TransportEvent.KeyEstablished =>
                 match self.phase
@@ -282,7 +282,7 @@ impl<R: Rng, A: Agent> Client<R, A>
 
     # First contact with a key known_hosts does not hold: hold userauth back
     # until the driver decides, and remember the key for later rekeys.
-    fn report_unknown_key(self: @&Client<R, A>, fingerprint: String,
+    fn report_unknown_key(self: @&SshClient<R, A>, fingerprint: String,
                           key: Vec<u8>) -> Result<(), ClientError>
         self.trust = HostTrust.Pending
         self.trusted_key = tr_copy(span_from_vec<u8>(@key))
@@ -291,14 +291,14 @@ impl<R: Rng, A: Agent> Client<R, A>
 
     # A rekey may only present the key trusted at first contact; a key
     # known_hosts holds is never reported, so any other is a change.
-    fn check_rekey_key(self: @Client<R, A>, key: Vec<u8>) -> Result<(), ClientError>
+    fn check_rekey_key(self: @SshClient<R, A>, key: Vec<u8>) -> Result<(), ClientError>
         let presented: [u8] = span_from_vec<u8>(@key)
         let trusted: [u8] = span_from_vec<u8>(@self.trusted_key)
         if ct_eq(presented.as_strview(), trusted.as_strview())
             return Ok(())
         Err(ClientError.RekeyHostKeyChanged)
 
-    fn start_auth(self: @&Client<R, A>) -> Result<(), ClientError>
+    fn start_auth(self: @&SshClient<R, A>) -> Result<(), ClientError>
         if not self.transport.has_session()
             return Err(ClientError.NoSessionId)
         let session: [32]u8 = self.transport.session_identifier()
@@ -312,7 +312,7 @@ impl<R: Rng, A: Agent> Client<R, A>
     # Move queued userauth messages through the transport and surface their
     # events. Nothing is queued before the key exchange, so this is safe to
     # call in any phase.
-    fn pump_auth(self: @&Client<R, A>) -> Result<(), ClientError>
+    fn pump_auth(self: @&SshClient<R, A>) -> Result<(), ClientError>
         loop
             match self.auth.take_output()
                 Some(payload) =>
@@ -351,7 +351,7 @@ impl<R: Rng, A: Agent> Client<R, A>
     # Move queued connection messages through the transport and surface the
     # channels' events. Before authentication nothing moves: a channel
     # opened early waits for the session.
-    fn pump_connection(self: @&Client<R, A>) -> Result<(), ClientError>
+    fn pump_connection(self: @&SshClient<R, A>) -> Result<(), ClientError>
         match self.phase
             Session => pass
             Handshake | AwaitingTrust | Auth | Done => return Ok(())

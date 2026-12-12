@@ -31,7 +31,7 @@ and exit codes are under `src/`. A package that already does a job keeps it.
 | worktree | `lib/checkout.ritz`, `lib/checkout_plan.ritz`, `lib/pathsafe.ritz`, `lib/ignore.ritz` | checkout, `.gitignore` layering, path confinement | ritzlib P2 #5199, D1 #5198 |
 | repo | `lib/repo.ritz` | open/discover a repository and own its stores | every layer above |
 | remote | `lib/remote/refspec.ritz`, `remote.ritz` | refspecs (`+`, globs), `[remote]` and `[branch]` config, the URL forms git reports | `lib/config`, `lib/refs` |
-| transport | `lib/transport/http.ritz`, `dial.ritz`, `connect.ritz`, `credential.ritz`, `sink.ritz` | smart-HTTP round trips over http or https (upload-pack v2, receive-pack v0); the platform's lookup and connect; the Authorization a request carries; the pack's receiver | `lib/proto`, `projects/http` (grab's client, `http.tls`), `projects/dns` |
+| transport | `lib/transport/remote.ritz`, `http.ritz`, `ssh.ritz`, `ssh_url.ritz`, `answer.ritz`, `error.ritz`, `options.ritz`, `dial.ritz`, `connect.ritz`, `credential.ritz`, `sink.ritz` | a remote over the transport its URL names: smart-HTTP round trips over http or https, or one ssh command per service (upload-pack v2, receive-pack v0); the answer readers both share; the platform's lookup and connect; the Authorization a request carries; the pack's receiver | `lib/proto`, `projects/http` (grab's client, `http.tls`), `projects/dns`, `projects/ssh` (`ssh.linux.exec`) |
 | commands | `src/cli.ritz`, `src/main.ritz`, `src/main_harland.ritz`, `src/cmd_*.ritz`, `src/remote_fetch.ritz` | argv, wiring, exit codes; each platform's entry hands the network commands its connections | `lib/*`, ssh #5136 |
 
 A file that outgrows one job splits along a named seam (S-ORG-3); the table's
@@ -317,7 +317,7 @@ matching idx and its trailer; a pack it writes must pass `git verify-pack` and
 
 `lib/proto` is sans-IO. It is fed reply bytes and asked for request bytes; a
 transport performs the round trip: `lib/transport/http.ritz` for smart HTTP,
-`src/transport/` for SSH. This is
+`lib/transport/ssh.ritz` for SSH. This is
 the same shape as `projects/ssh`'s layers.
 
 ```ritz
@@ -364,7 +364,18 @@ to a `PackSink`; its tests run against `git http-backend` on 127.0.0.1. It
 speaks http or https to an IP literal or a host name: the caller's
 `Connector` (`dial.ritz`) resolves the name and opens the connection, TLS
 included, so `connect.ritz` is Linux's (Happy Eyeballs over ritzlib sockets,
-`dns.system`, `http.tls`) and Harland can bring its own.
+`dns.system`, `http.tls`) and Harland can bring its own. The SSH driver
+takes `ssh://[user@]host[:port]/path` and git's scp-like `[user@]host:path`
+(`ssh_url.ritz`), and runs `git-upload-pack '<path>'` (with
+`GIT_PROTOCOL=version=2`) or `git-receive-pack '<path>'` on one session
+channel each, kept open for the remote's life (`ssh.linux.exec`: ssh_config,
+known_hosts, the agent and key files, as `ssh` reaches a host). Requests
+are the bytes the HTTP driver posts; answers go through the same readers
+(`answer.ritz`). GIT_SSH_COMMAND or `core.sshCommand` is read with ssh's own
+grammar (`-i`, `-p`, `-o`, `-F`, `-l`). When ssh fails it says why on
+stderr and the command ends as git's does, with "Could not read from remote
+repository". Its tests are twins against git through a throwaway sshd on
+127.0.0.1 (`test/support/sshd.ritz`).
 
 ### Commands
 

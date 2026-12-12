@@ -23,22 +23,22 @@ import ritzlib.tty { is_terminal }
 import ssh.agent { Agent, NoAgent, StreamAgent }
 import ssh.cli { EXIT_CONNECTION_FAILED, Invocation, PtyDecision, SessionKind }
 import ssh.scp_transfer { Transfer }
-import ssh.client { Client, ClientError, ClientEvent, client_new }
+import ssh.client { SshClient, ClientError, ClientEvent, ssh_client_new }
 import ssh.config { Config }
 import ssh.target { SYSTEM_CONFIG_DIR, Target, configure }
 import ssh.transport { HostPolicy }
 import ssh.terminal { answer_info_request, ask_password }
-import ssh.userauth { AuthIdentity, AuthOptions, InfoRequest, agent_identities, merge_identities }
+import ssh.userauth { AuthIdentity, InfoRequest, agent_identities, merge_identities }
 
-import agent_socket { UnixAgentSocket, unix_agent_connect }
-import connect {
-    ConnectError, KnownHosts, SystemRng, load_known_hosts, open_socket,
+import ssh.linux.agent_socket { UnixAgentSocket, unix_agent_connect }
+import ssh.linux.connect {
+    SshConnectError, KnownHosts, SystemRng, load_known_hosts, open_socket,
     settle_unknown_key, transport_refusal
 }
 import guard { Guarded, guard_terminal }
-import identity { file_identities }
+import ssh.linux.identity { file_identities, local_user_name }
 import session { SessionPlan, run_session }
-import tty { Terminal }
+import ssh.linux.tty { Terminal }
 
 const STDIN: i32 = 0
 const RECV_BYTES: i64 = 16384
@@ -118,7 +118,7 @@ fn authenticate(socket: Socket, target: @Target, known: @KnownHosts,
             run_client(socket, target, known, keys, NoAgent {}, plan, transfer)
 
 # Print a connection failure; the exit code it means.
-fn report(error: ConnectError) -> i32
+fn report(error: SshConnectError) -> i32
     eprint("{error.describe().as_view()}")
     EXIT_CONNECTION_FAILED
 
@@ -134,10 +134,10 @@ fn run_client<A: Agent>(socket: Socket, target: @Target, known: @KnownHosts,
         port: target.port,
         entries: @known.parsed.entries
     }
-    let started: Result<Client<SystemRng, A>, ClientError> = client_new(
+    let started: Result<SshClient<SystemRng, A>, ClientError> = ssh_client_new(
         SystemRng {}, policy, now_millis(), target.user, identities, agent,
-        auth_options(target))
-    var client: Client<SystemRng, A> = match started
+        target.auth_options())
+    var client: SshClient<SystemRng, A> = match started
         Ok(value) => value
         Err(error) => return client_failed(error, target)
     var methods: String = string_new()
@@ -159,7 +159,7 @@ fn run_client<A: Agent>(socket: Socket, target: @Target, known: @KnownHosts,
 # One round: send what the client queued, read what the server sent, run
 # the client over it and act on its events. Err is the exit code to stop
 # with.
-fn step<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A>,
+fn step<A: Agent>(connection: @&Socket, client: @&SshClient<SystemRng, A>,
                   target: @Target, methods: @&String) -> Result<(), i32>
     send_pending(connection, client, target)?
     if client.is_done()
@@ -171,7 +171,7 @@ fn step<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A>,
         Err(error) => return Err(client_failed(error, target))
     drain_events(client, target, methods)
 
-fn send_pending<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A>,
+fn send_pending<A: Agent>(connection: @&Socket, client: @&SshClient<SystemRng, A>,
                           target: @Target) -> Result<(), i32>
     let out: Vec<u8> = match client.take_output()
         Ok(bytes) => bytes
@@ -198,7 +198,7 @@ fn receive(connection: @&Socket, target: @Target) -> Result<Vec<u8>, i32>
 
 # Act on the client's events: settle an unknown host key, print banners,
 # keep the methods a failure offered. Err is the exit code to stop with.
-fn drain_events<A: Agent>(client: @&Client<SystemRng, A>, target: @Target,
+fn drain_events<A: Agent>(client: @&SshClient<SystemRng, A>, target: @Target,
                           methods: @&String) -> Result<(), i32>
     loop
         let event: ClientEvent = match client.next_event()
@@ -227,7 +227,7 @@ fn drain_events<A: Agent>(client: @&Client<SystemRng, A>, target: @Target,
 
 # Print the negotiated algorithms as `ssh -v` does, once known. True once
 # printed.
-fn show_algorithms<A: Agent>(client: @Client<SystemRng, A>) -> bool
+fn show_algorithms<A: Agent>(client: @SshClient<SystemRng, A>) -> bool
     match client.algorithms()
         Some(agreed) =>
             eprint("debug1: kex: algorithm: {agreed.kex.as_view()}\n")
@@ -237,21 +237,9 @@ fn show_algorithms<A: Agent>(client: @Client<SystemRng, A>) -> bool
             true
         None => false
 
-# The authentication methods and prompting the target allows.
-fn auth_options(target: @Target) -> AuthOptions
-    var options: AuthOptions = AuthOptions.new()
-    match target.preferred_authentications
-        Some(names) => options.set_preferred(names)
-        None => pass
-    options.set_batch_mode(target.batch)
-    match target.password_prompts
-        Some(count) => options.set_password_prompts(count)
-        None => pass
-    options
-
 # Ask the user for the password the server wants, or decline when they
 # cannot be asked.
-fn answer_password<A: Agent>(client: @&Client<SystemRng, A>, target: @Target,
+fn answer_password<A: Agent>(client: @&SshClient<SystemRng, A>, target: @Target,
                              retry: bool) -> Result<(), ClientError>
     var terminal: Terminal = Terminal {}
     match ask_password(@&terminal, target.user, target.host, retry)
@@ -262,7 +250,7 @@ fn answer_password<A: Agent>(client: @&Client<SystemRng, A>, target: @Target,
 
 # Ask the user each keyboard-interactive prompt, or decline when they cannot
 # be asked.
-fn answer_info<A: Agent>(client: @&Client<SystemRng, A>,
+fn answer_info<A: Agent>(client: @&SshClient<SystemRng, A>,
                          request: @InfoRequest) -> Result<(), ClientError>
     var terminal: Terminal = Terminal {}
     match answer_info_request(@&terminal, request)
@@ -273,7 +261,7 @@ fn answer_info<A: Agent>(client: @&Client<SystemRng, A>,
 
 # Trust or refuse a host key known_hosts does not hold, by the target's
 # policy; the client waits for this before it authenticates.
-fn settle<A: Agent>(client: @&Client<SystemRng, A>, target: @Target,
+fn settle<A: Agent>(client: @&SshClient<SystemRng, A>, target: @Target,
                     fingerprint: StrView, key: [u8]) -> Result<(), i32>
     match settle_unknown_key(target, fingerprint, key)
         Ok(_) =>
@@ -308,9 +296,3 @@ fn session_plan(inv: @Invocation, target: @Target) -> SessionPlan
             eprint("Pseudo-terminal will not be allocated because stdin is not a terminal.\n")
             false
     SessionPlan { command: command, pty: pty, escapes: pty and on_terminal }
-
-# The login name of the user running ssh, from the environment.
-fn local_user_name() -> Option<StrView>
-    match env_get("USER")
-        Some(name) => Some(name)
-        None => env_get("LOGNAME")
