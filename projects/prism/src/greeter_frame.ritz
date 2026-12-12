@@ -4,30 +4,27 @@
 # Usage: greeter_frame first|key
 #
 # `first` repeats what prism-greeter does from its start to its first
-# committed frame: load the splash art, build the greeter, configure it to
-# the output prismd gives, paint the splash and copy the whole
-# canvas into a buffer. `key` builds that greeter once and shows the login,
-# then repeats a typed key and its rub-out, each painted and copied as the
-# greeter commits it: only the field's damage. Both repeat for at least
+# frame: load the splash art, cover the output prismd gives with it, lay the
+# greeter out and draw its splash. `key` builds that greeter once and shows
+# the login, then repeats a typed key and its rub-out, each drawn as the
+# greeter draws it: only the field's damage. Both repeat for at least
 # RUN_MS of wall time, so the sampler's 100 Hz tick collects enough samples,
 # and print the rounds and the mean microseconds of one.
 # projects/prism/tools/profile_greeter.sh boots it under /bin/prof.
 
-import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span, span_from_vec }
+import ritzlib.span { Span }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
-import greeter.app { SPLASH_STEPS }
-import greeter.core { Greeter, copy_area }
+import greeter.app { Msg }
+import greeter.offscreen { Offscreen }
+import imaging.image { ImageError }
 import session.art { ArtError, SPLASH_ART, load_picture }
 import term.font { MONO_FONT_PATH, MonoFont, ScreenFaces }
-import term.render { Surface, row_bytes }
 import types.picture { Picture }
-import types.rect { Rect }
 
 const USAGE: StrView = "usage: greeter_frame first|key\n"
 const EXIT_USAGE: i32 = 2
@@ -36,43 +33,34 @@ const RUN_MS: i64 = 4000
 # How many times the greeter's build the key loop runs for: nine tenths of
 # the key profile's samples are then keys.
 const KEY_SHARE: i64 = 9
-# prism-greeter's surface hint, and the output prismd configures it to:
-# the 1600x900 mode the Prism boots give the VGA device.
-const HINT_W: i64 = 1280
-const HINT_H: i64 = 720
+# The output prismd configures the greeter to: the 1600x900 mode the Prism
+# boots give the VGA device.
 const OUTPUT_W: i64 = 1600
 const OUTPUT_H: i64 = 900
-const KEY_TYPED: u8 = 'x'
-const KEY_RUBOUT: u8 = 0x7F
+const KEY_TYPED: u32 = 'x'
 
-# One granted buffer's worth of pixels, which a frame is copied into.
-struct Buffer
-    bytes: Vec<u8>
+# Why a run could not measure the greeter.
+enum FrameError
+    Art(ArtError)       # prism-greeter would show a plain colour, which this does not measure
+    Size(ImageError)
 
-impl Buffer
-    fn new() -> Buffer
-        Buffer { bytes: vec_zeroed<u8>(row_bytes(OUTPUT_W) * OUTPUT_H) }
+impl FrameError
+    fn describe(self: FrameError) -> String
+        match self
+            Art(e) => e.describe()
+            Size(e) => String.from(e.describe())
 
-    fn surface(self: @Buffer) -> Surface
-        Surface.new(span_from_vec(@self.bytes), OUTPUT_W, OUTPUT_H, row_bytes(OUTPUT_W))
-
-# prism-greeter from its start to its splash painted at the output's size.
-# Art that can't be loaded is an error: prism-greeter would show a plain
-# colour, which this run would not measure. The font is loaded once, before
-# the rounds, so a round does not count it.
-fn first_paint(faces: ScreenFaces) -> Result<Greeter, ArtError>
-    let art: Picture = load_picture(SPLASH_ART)?
-    var greeter: Greeter = Greeter.new(art, HINT_W, HINT_H, faces)
-    greeter.configure(OUTPUT_W, OUTPUT_H)
-    greeter.set_progress(0, SPLASH_STEPS)
-    greeter.paint()
+# prism-greeter from its start to its splash drawn at the output's size.
+# The font is loaded once, before the rounds, so a round does not count it.
+fn first_frame(faces: ScreenFaces) -> Result<Offscreen, FrameError>
+    let art: Picture = match load_picture(SPLASH_ART)
+        Ok(p) => p
+        Err(e) => return Err(FrameError.Art(e))
+    var greeter: Offscreen = match Offscreen.new(@art, faces, OUTPUT_W, OUTPUT_H)
+        Ok(g) => g
+        Err(e) => return Err(FrameError.Size(e))
+    let _drawn: i64 = greeter.frame()
     Ok(greeter)
-
-# Paint what changed and copy its damage into `out`, as greet_frame does.
-fn present(greeter: @&Greeter, out: @Surface, area: Rect)
-    greeter.paint()
-    let damage: Rect = area.union(greeter.take_damage())
-    copy_area(greeter.canvas(), out, damage)
 
 # What a run measured: its rounds and the wall time they took.
 struct Run
@@ -80,13 +68,11 @@ struct Run
     micros: i64
 
 # The first frame, again and again: each round is a fresh greeter.
-fn run_first(out: @Surface, faces: ScreenFaces) -> Result<Run, ArtError>
-    let whole: Rect = Rect.new(0, 0, OUTPUT_W as u32, OUTPUT_H as u32)
+fn run_first(faces: ScreenFaces) -> Result<Run, FrameError>
     let start: Instant = Instant.now()
     var rounds: i64 = 0
     while rounds == 0 or start.elapsed().as_millis() < RUN_MS
-        var greeter: Greeter = first_paint(faces)?
-        present(@&greeter, out, whole)
+        let _greeter: Offscreen = first_frame(faces)?
         rounds += 1
     Ok(Run { rounds: rounds, micros: start.elapsed().as_micros() })
 
@@ -94,20 +80,20 @@ fn run_first(out: @Surface, faces: ScreenFaces) -> Result<Run, ArtError>
 # again: each is one key-to-frame, so a round is two. The keys run for
 # KEY_SHARE times as long as the greeter took to build, so the sampler
 # sees mostly keys.
-fn run_key(out: @Surface, faces: ScreenFaces) -> Result<Run, ArtError>
+fn run_key(faces: ScreenFaces) -> Result<Run, FrameError>
     let built: Instant = Instant.now()
-    var greeter: Greeter = first_paint(faces)?
+    var greeter: Offscreen = first_frame(faces)?
     greeter.show_login()
-    present(@&greeter, out, Rect.zero())
+    let _login: i64 = greeter.frame()
     let setup_ms: i64 = built.elapsed().as_millis()
     let run_ms: i64 = if setup_ms * KEY_SHARE > RUN_MS then setup_ms * KEY_SHARE else RUN_MS
     let start: Instant = Instant.now()
     var rounds: i64 = 0
     while rounds == 0 or start.elapsed().as_millis() < run_ms
-        let _ = greeter.key(KEY_TYPED)
-        present(@&greeter, out, Rect.zero())
-        let _ = greeter.key(KEY_RUBOUT)
-        present(@&greeter, out, Rect.zero())
+        greeter.send(Msg.Typed(KEY_TYPED))
+        let _typed: i64 = greeter.frame()
+        greeter.send(Msg.Erase)
+        let _rubbed: i64 = greeter.frame()
         rounds += 1
     Ok(Run { rounds: rounds, micros: start.elapsed().as_micros() })
 
@@ -139,11 +125,9 @@ pub fn main(args: Span<StrView>) -> i32
             eprint("greeter_frame: {MONO_FONT_PATH}: {text}\n")
             return EXIT_FAILED
     let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    let buffer: Buffer = Buffer.new()
-    let out: Surface = buffer.surface()
-    let ran: Result<Run, ArtError> = match mode
-        First => run_first(@out, faces)
-        Key => run_key(@out, faces)
+    let ran: Result<Run, FrameError> = match mode
+        First => run_first(faces)
+        Key => run_key(faces)
     match ran
         Ok(run) =>
             let each: i64 = run.micros / run.rounds

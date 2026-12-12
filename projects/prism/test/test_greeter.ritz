@@ -1,43 +1,49 @@
-# prism-greeter as a display client: it draws at the size prismd configures,
-# drops what is typed during the splash, asks for a name and then its
-# password, shows a refused login on screen, and on an accepted one lets go.
+# prism-greeter as an Iris app on prismd: the login form, the splash and
+# its bar, the login field and its keys, authd's answers, and the frames its
+# host commits: drawn at the size prismd configures, over the splash art.
 #
 # The login port here stands in for authd: it records each login it is asked
 # for and accepts harland's password.
 
+import ritzlib.boot_progress { BootProgress, KERNEL_STEPS }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.string { String, string_from, string_new }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 
-import backend.scanout { RamFrame, Scanout }
+import apphost.glyphs { MonoGlyphs }
+import apphost.run { Host, HostStep }
 import greeter.app {
-    GreeterApp, Greeting, IDLE_BACKSTOP_MS, LoginPort, PortError, SPLASH_BACKSTOP_MS, SPLASH_FADE_MS, SPLASH_POLL_MS,
-    greet, greet_frame, greet_step,
+    GreeterApp, Greeting, IDLE_BACKSTOP_MS, LoginPort, Msg, PortError, SPLASH_BACKSTOP_MS,
+    SPLASH_FADE_MS, SPLASH_POLL_MS, greet_start, greet_turn, greeter_theme,
 }
-import ritzlib.boot_progress { BootProgress, KERNEL_STEPS }
-import greeter.auth_port { answer_of }
-import greeter.core { Greeter, KeyOutcome, LoginAnswer, copy_area }
-import lib.client { CallError }
-import lib.wire { Refusal }
-import ritzlib.errno { Errno }
+import greeter.core { Entry, FieldText, Greeter, LoginAnswer, Look, Verdict }
+import greeter.scene { Scene, backdrop_for }
+import imaging.image { Image, Rgba }
+import iris.core.color { Color }
+import iris.core.geom { Rect, Size }
+import iris.core.theme { Theme }
+import iris.ui.app { Effect }
+import iris.ui.key { Key }
+import iris.ui.node { Role }
+import iris.ui.testui { TestUi }
 import protocol.event { KeyCode }
-import session.desk { DENIED, Echo, LoginOutcome, NAME_PROMPT, Phase, Session, session_paint }
+import session.art { BAR_ALPHA, BAR_FILL, FIELD_BG, FIELD_BORDER, TRACK, TRACK_ALPHA, stage_layout }
+import session.desk { DENIED, LoginOutcome, NAME_PROMPT, Phase, Session, THROTTLED, UNAVAILABLE }
 import term.display { DisplayEvent, SurfaceConfigure }
-import term.render { Surface }
-import types.rect { Rect }
-import test.support.term_display { MockDisplay, key_press, key_release, key_repeat }
-import types.picture { Picture }
 import term.font { MonoFont, ScreenFaces }
 import test.support.faces { repo_font }
+import test.support.host_display { HostDisplay }
+import test.support.term_display { key_press, key_release }
+import types.picture { Picture }
 
 # The size the greeter is created at, before prismd says otherwise, and the
-# output's native size.
-const HINT_W: i64 = 320
-const HINT_H: i64 = 240
-const NATIVE_W: u32 = 800
-const NATIVE_H: u32 = 600
+# output's native size: within the mock display's one buffer.
+const HINT_W: u32 = 320
+const HINT_H: u32 = 240
+const NATIVE_W: i64 = 640
+const NATIVE_H: i64 = 480
 const ART: u32 = 0x00336699
 const ART_EDGE: i64 = 64
 
@@ -101,520 +107,524 @@ impl LoginPort for MockLogin
 fn art() -> Picture
     Picture.solid(ART_EDGE, ART_EDGE, ART)
 
-fn app(faces: ScreenFaces) -> GreeterApp
-    GreeterApp.new(Greeter.new(art(), HINT_W, HINT_H, faces))
+type Hosted = Host<GreeterApp<MockLogin>, Msg, HostDisplay, MonoGlyphs>
 
-fn configure(serial: u32) -> DisplayEvent
-    DisplayEvent.Configure(SurfaceConfigure {
-        width: NATIVE_W, height: NATIVE_H, scale: 1, serial: serial,
-    })
+fn greeter_app(faces: ScreenFaces) -> GreeterApp<MockLogin>
+    GreeterApp.new(MockLogin.new(), ART_EDGE, ART_EDGE, faces)
 
-# Queue a press of each key that types `word` (lower-case letters only).
-fn type_word(d: @&MockDisplay, word: StrView)
-    for b in word
-        match letter(b)
-            Some(code) => d.push(key_press(code))
-            None => pass
+# The greeter laid out at the native size, through TestUi.
+fn on_screen(faces: ScreenFaces) -> TestUi<GreeterApp<MockLogin>, Msg>
+    on_screen_with(MockLogin.new(), faces)
 
-fn letter(b: u8) -> Option<KeyCode>
-    match b
-        'a' => Some(KeyCode.A)
-        'd' => Some(KeyCode.D)
-        'g' => Some(KeyCode.G)
-        'h' => Some(KeyCode.H)
-        'l' => Some(KeyCode.L)
-        'n' => Some(KeyCode.N)
-        'o' => Some(KeyCode.O)
-        'r' => Some(KeyCode.R)
-        'w' => Some(KeyCode.W)
-        _ => None
-
-# One turn. Fails the calling test when the auth channel failed.
-[[test_helper]]
-fn turn(a: @&GreeterApp, d: @&MockDisplay, s: @&MockLogin) -> Greeting
-    match greet_step(a, d, s)
-        Ok(g) => g
-        Err(_) =>
-            assert false, "the turn ran"
-            Greeting.Running
+# The greeter logging in through `port`, laid out at the native size.
+fn on_screen_with(port: MockLogin, faces: ScreenFaces) -> TestUi<GreeterApp<MockLogin>, Msg>
+    var ui: TestUi<GreeterApp<MockLogin>, Msg> = TestUi.sized(
+        GreeterApp.new(port, ART_EDGE, ART_EDGE, faces),
+        Size { width: NATIVE_W as f32, height: NATIVE_H as f32 })
+    let _ = ui.ui_send(Msg.Resized(NATIVE_W, NATIVE_H, 1.0))
+    ui
 
 # The boot at its last step.
-[[test_helper]]
 fn ready() -> BootProgress
     BootProgress { step: KERNEL_STEPS + 3, total: KERNEL_STEPS + 3 }
 
-# Take the splash through a full bar and its fade to the login.
+# Takes the splash through a full bar and its fade to the login.
+fn to_login(ui: @&TestUi<GreeterApp<MockLogin>, Msg>)
+    let _ = ui.ui_send(Msg.Progress(ready(), 0))
+    let _ = ui.ui_send(Msg.Progress(ready(), SPLASH_FADE_MS))
+
+# The greeter's login at the native size, asking for a name.
 [[test_helper]]
-fn to_login(a: @&GreeterApp)
-    a.splash_at(ready(), 0)
-    a.splash_at(ready(), SPLASH_FADE_MS)
+fn at_login(faces: ScreenFaces) -> TestUi<GreeterApp<MockLogin>, Msg>
+    at_login_with(MockLogin.new(), faces)
 
-# A greeter configured to the native size, on its login form, its first
-# frame committed and released.
 [[test_helper]]
-fn at_login(d: @&MockDisplay, s: @&MockLogin, faces: ScreenFaces) -> GreeterApp
-    var a: GreeterApp = app(faces)
-    d.push(configure(1))
-    to_login(@&a)
-    assert turn(@&a, d, s) == Greeting.Running, "the login is up"
-    d.push(DisplayEvent.BufferRelease(1))
-    a
+fn at_login_with(port: MockLogin, faces: ScreenFaces) -> TestUi<GreeterApp<MockLogin>, Msg>
+    var ui: TestUi<GreeterApp<MockLogin>, Msg> = on_screen_with(port, faces)
+    to_login(@&ui)
+    assert ui.app().is_login(), "the login is up"
+    ui
 
-# A greeter at the login that has been given `name`, asking for its password.
+# The login, given `name` and asking for its password.
 [[test_helper]]
-fn at_password(d: @&MockDisplay, s: @&MockLogin, faces: ScreenFaces, name: StrView) -> GreeterApp
-    var a: GreeterApp = at_login(d, s, faces)
-    type_word(d, name)
-    d.push(key_press(KeyCode.Enter))
-    assert turn(@&a, d, s) == Greeting.Running, "the name moves on to the password"
-    assert a.greeter().name().eq(name), "the name was kept"
-    a
+fn at_password(faces: ScreenFaces, name: StrView) -> TestUi<GreeterApp<MockLogin>, Msg>
+    var ui: TestUi<GreeterApp<MockLogin>, Msg> = at_login(faces)
+    let _ = ui.type_text(name)
+    let _ = ui.press(Key.Enter)
+    assert ui.app().form().name().eq(name), "the name was kept"
+    ui
 
-# The single-process session's own login at the native size, asking for a
-# name, then `name`'s password with `typed` typed when a name is given, and
-# showing `refusal` when there is one: the picture the greeter must match.
-fn session_login(name: StrView, typed: StrView, refusal: Option<StrView>, faces: ScreenFaces) -> RamFrame
-    var screen: Session = Session.with_splash(NATIVE_W as i64, NATIVE_H as i64, art(), faces)
-    screen.finish_startup()
-    screen.ask(NAME_PROMPT, Echo.Shown)
-    if not name.is_empty()
-        var prompt: String = string_new()
-        format_into(@&prompt, "password for {name}")
-        screen.ask(prompt.as_view(), Echo.Masked)
-    for b in typed
-        screen.type_byte(b)
-    match refusal
-        Some(why) => screen.refuse(why, NAME_PROMPT, Echo.Shown)
-        None => pass
-    var out: RamFrame = RamFrame.new(NATIVE_W as i64, NATIVE_H as i64)
-    session_paint(@&screen, @&out)
-    out
+# What the login field says.
+[[test_helper]]
+fn field_says(ui: @TestUi<GreeterApp<MockLogin>, Msg>) -> StrView
+    match ui.read(Role.Text)
+        Some(text) => text
+        None =>
+            assert false, "the field shows text"
+            ""
 
-# The opaque buffer word for the 0xRRGGBB colour `rgb`.
-fn opaque(rgb: u32) -> u32
-    ((rgb >> 16) & 0xFF) | (rgb & 0xFF00) | ((rgb & 0xFF) << 16) | 0xFF000000
+fn is_running(g: Greeting) -> bool
+    match g
+        Running => true
+        HandedOff | Failed => false
+
+fn is_handed_off(g: Greeting) -> bool
+    match g
+        HandedOff => true
+        Running | Failed => false
+
+# True when the greeting failed because authd's end was gone.
+fn failed_closed(g: Greeting) -> bool
+    match g
+        Failed(e) => e == PortError.Closed
+        Running | HandedOff => false
+
+[[test_helper]]
+fn is_exit(step: HostStep) -> bool
+    match step
+        HostStep.Exit => true
+        HostStep.Continue => false
+
+# The greeter mapped on a mock prismd surface of the hint's size.
+fn mapped(faces: ScreenFaces) -> Hosted
+    let splash: Picture = art()
+    let display: HostDisplay = HostDisplay.new(HINT_W, HINT_H)
+    let theme: Theme = greeter_theme(@faces)
+    var host: Hosted = Host.new(greeter_app(faces), display, MonoGlyphs.new(faces), theme)
+    let _ = greet_start(@&host, @splash)
+    host
+
+fn configure(serial: u32) -> DisplayEvent
+    DisplayEvent.Configure(SurfaceConfigure {
+        width: NATIVE_W as u32, height: NATIVE_H as u32, scale: 1, serial: serial,
+    })
+
+# The mock display's pixel at (`x`, `y`) as 0xRRGGBB, its alpha dropped.
+fn shown_at(host: @Hosted, x: i64, y: i64) -> u32
+    let px: [u8] = host.display().pixel(x, y)
+    ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32)
+
+# `rgb` at `alpha` over the art, as Iris composites it.
+fn over_art(rgb: u32, alpha: u8) -> u32
+    var px: [4]u8 = [((ART >> 16) & 0xFF) as u8, ((ART >> 8) & 0xFF) as u8, (ART & 0xFF) as u8, 255]
+    let r: u8 = ((rgb >> 16) & 0xFF) as u8
+    let g: u8 = ((rgb >> 8) & 0xFF) as u8
+    let ink: Color = Color.rgba(r, g, (rgb & 0xFF) as u8, alpha)
+    ink.blend_over(@px)
+    ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32)
+
+# ---- the form ---------------------------------------------------------------
 
 [[test]]
-fn test_greeter_draws_at_the_configured_resolution() -> i32
-    var font: MonoFont = repo_font()
-    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
-    var s: MockLogin = MockLogin.new()
-    var a: GreeterApp = app(faces)
-    d.push(configure(7))
-    assert turn(@&a, @&d, @&s) == Greeting.Running, "the splash is up"
-    assert a.greeter().width() == NATIVE_W as i64, "the native width"
-    assert a.greeter().height() == NATIVE_H as i64, "the native height"
-    assert d.acked() == 7, "the configure was acknowledged"
-    assert d.commits() == 1, "one frame"
-    assert d.damage().width == NATIVE_W, "the whole surface's width"
-    assert d.damage().height == NATIVE_H, "the whole surface's height"
-    let far_x: i64 = NATIVE_W as i64 - 1
-    let far_y: i64 = NATIVE_H as i64 - 1
-    let corner: u32 = a.greeter().canvas().pixel(far_x, far_y)
-    assert d.pixel(far_x, far_y) == opaque(corner), "the far corner is drawn"
-    assert d.pixel(0, 0) == opaque(ART), "the art covers the surface"
+fn test_greeter_form_asks_for_a_name_then_its_password() -> i32
+    var form: Greeter = Greeter.new()
+    assert form.field().text.eq(NAME_PROMPT), "the empty field asks for a name"
+    assert form.field().look == Look.Prompt, "dimmed"
+    assert form.enter() == Entry.Ignored, "an empty name is no name"
+    for c in "harland"
+        assert form.type_char(c as u32), "a letter types"
+    assert form.field().text.eq("harland"), "a name shows as typed"
+    assert form.password().len() == 0, "no password while the name is asked"
+    assert form.enter() == Entry.Asked, "Enter takes the name"
+    assert form.name().eq("harland"), "the name is kept"
+    assert form.field().text.eq("password for harland"), "the field asks for its password"
+    for c in "pw"
+        let _ = form.type_char(c as u32)
+    assert form.field().text.eq("**"), "a password shows as masks"
+    assert form.password().eq("pw"), "and is held as typed"
+    assert form.enter() == Entry.Submit, "Enter at the password asks for a check"
     0
 
 [[test]]
-fn test_greeter_login_is_the_sessions_login() -> i32
-    var font: MonoFont = repo_font()
-    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
-    var s: MockLogin = MockLogin.new()
-    var a: GreeterApp = at_login(@&d, @&s, faces)
-    assert a.greeter().phase() == Phase.Login, "the login is up"
-    let want: RamFrame = session_login("", "", None, faces)
-    assert a.greeter().canvas().digest() == want.digest(), "the same login, pixel for pixel"
+fn test_greeter_form_types_only_printable_ascii_up_to_its_limit() -> i32
+    var form: Greeter = Greeter.new()
+    assert not form.type_char(0x1B), "Escape types nothing"
+    assert not form.type_char(0xE9), "nor a codepoint past ASCII"
+    assert not form.erase(), "nothing to rub out"
+    for i in 0..32
+        assert form.type_char('a' as u32), "the field holds 32 bytes"
+    assert not form.type_char('a' as u32), "and no more"
+    assert form.erase(), "Backspace rubs one out"
+    assert form.field().text.len == 31, "31 left"
     0
 
 [[test]]
-fn test_greeter_splash_fills_its_bar_then_shows_the_login() -> i32
+fn test_greeter_form_refusals_say_why_and_ask_for_a_name_again() -> i32
+    var form: Greeter = Greeter.new()
+    let answers: [3]LoginAnswer = [
+        LoginAnswer.Rejected, LoginAnswer.Throttled, LoginAnswer.Unavailable
+    ]
+    let says: [3]StrView = [DENIED, THROTTLED, UNAVAILABLE]
+    for i in 0..3
+        for c in "x"
+            let _ = form.type_char(c as u32)
+        let _ = form.enter()
+        let _ = form.type_char('y' as u32)
+        assert form.answer(answers[i]) == Verdict.Denied, "a refusal keeps the form"
+        assert form.password().len() == 0, "and wipes the password"
+        assert form.field().text.eq(says[i]), "the field says why"
+        assert form.field().look == Look.Refusal, "as a refusal"
+        assert form.enter() == Entry.Ignored, "it asks for a name again"
+    let _ = form.type_char('h' as u32)
+    assert form.field().text.eq("h"), "the next key replaces the refusal"
+    let _ = form.erase()
+    assert form.field().text.eq(NAME_PROMPT), "and an empty field asks again"
+    0
+
+[[test]]
+fn test_greeter_form_login_opens_and_wipes() -> i32
+    var form: Greeter = Greeter.new()
+    let _ = form.type_char('h' as u32)
+    let _ = form.enter()
+    let _ = form.type_char('p' as u32)
+    assert form.answer(LoginAnswer.LoggedIn) == Verdict.Opened, "someone logged in"
+    assert form.password().len() == 0, "the password is wiped"
+    0
+
+# ---- the scene --------------------------------------------------------------
+
+[[test]]
+fn test_greeter_scene_is_the_sessions_stage() -> i32
     var font: MonoFont = repo_font()
     let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
-    var s: MockLogin = MockLogin.new()
-    var a: GreeterApp = app(faces)
-    d.push(configure(1))
-    assert turn(@&a, @&d, @&s) == Greeting.Running, "the splash is up"
-    let empty: u32 = a.greeter().canvas().digest()
-    d.push(DisplayEvent.BufferRelease(1))
-    a.splash_at(BootProgress { step: 3, total: 6 }, 100)
-    assert turn(@&a, @&d, @&s) == Greeting.Running, "still the splash"
-    assert a.greeter().phase() == Phase.Splash, "half way is the splash"
-    assert a.greeter().canvas().digest() != empty, "the bar filled"
-    assert d.commits() == 2, "the bar was committed"
-    a.splash_at(ready(), 100)
-    assert a.greeter().phase() == Phase.Splash, "the full bar is seen first"
-    a.splash_at(ready(), 100 + SPLASH_FADE_MS)
-    assert a.greeter().phase() == Phase.Login, "the fade is over"
+    let scene: Scene = Scene.new(ART_EDGE, ART_EDGE, NATIVE_W, NATIVE_H, @faces)
+    let stage = stage_layout(ART_EDGE, ART_EDGE, NATIVE_W, NATIVE_H, faces)
+    assert scene.bar.x == stage.bar().x as i64, "the bar's place"
+    assert scene.bar.y == stage.bar().y as i64, "the bar's place"
+    assert scene.bar.width == stage.bar().width as i64, "its width"
+    assert scene.field.x == stage.field().x as i64, "the field's place"
+    assert scene.field.y == stage.field().y as i64, "the field's place"
+    assert scene.field.height == stage.field().height as i64, "its height"
+    assert scene.face_px == faces.for_width(NATIVE_W).px(), "the face for the width"
+    assert scene.fits(NATIVE_W, NATIVE_H), "fits its own size"
+    assert not scene.fits(NATIVE_W, NATIVE_H + 1), "fits its own size"
+    0
+
+[[test]]
+fn test_greeter_scene_fills_the_bar_by_steps() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    let scene: Scene = Scene.new(ART_EDGE, ART_EDGE, NATIVE_W, NATIVE_H, @faces)
+    assert scene.filled(0, 4) == 0, "nothing done"
+    assert scene.filled(1, 4) == scene.bar.width / 4, "a quarter"
+    assert scene.filled(4, 4) == scene.bar.width, "all done"
+    assert scene.filled(9, 4) == scene.bar.width, "past the total is full"
+    assert scene.filled(1, 0) == scene.bar.width, "no total is full"
+    assert scene.filled(-1, 4) == 0, "a step before the first is empty"
+    0
+
+[[test]]
+fn test_greeter_backdrop_is_the_art_covering_the_surface() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    let splash: Picture = art()
+    match backdrop_for(@splash, NATIVE_W, NATIVE_H, @faces)
+        Ok(img) =>
+            assert img.width == NATIVE_W and img.height == NATIVE_H, "the surface's size"
+            match img.pixel(NATIVE_W - 1, NATIVE_H - 1)
+                Some(p) =>
+                    assert p.r == 0x33 and p.g == 0x66 and p.b == 0x99, "the art"
+                    assert p.a == 255, "opaque"
+                None =>
+                    assert false, "the corner is in the image"
+        Err(_) =>
+            assert false, "a surface's size is an image's"
+    0
+
+# ---- the app ----------------------------------------------------------------
+
+[[test]]
+fn test_greeter_splash_shows_the_bar_and_no_field() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    let ui: TestUi<GreeterApp<MockLogin>, Msg> = on_screen(faces)
+    assert not ui.app().is_login(), "the splash is up"
+    assert ui.count(Role.Image) == 1, "the art"
+    assert ui.count(Role.Slider) == 1, "the bar"
+    assert ui.count(Role.TextField) == 0, "no field yet"
     0
 
 [[test]]
 fn test_greeter_drops_keys_typed_during_the_splash() -> i32
     var font: MonoFont = repo_font()
     let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
-    var s: MockLogin = MockLogin.new()
-    var a: GreeterApp = app(faces)
-    d.push(configure(1))
-    type_word(@&d, "harland")
-    d.push(key_press(KeyCode.Enter))
-    assert turn(@&a, @&d, @&s) == Greeting.Running, "nothing is submitted"
-    assert s.asked.len() == 0, "authd was not asked"
-    to_login(@&a)
-    assert a.greeter().password().len() == 0, "the field is empty"
+    var ui: TestUi<GreeterApp<MockLogin>, Msg> = on_screen(faces)
+    let _ = ui.type_text("spoil")
+    let _ = ui.press(Key.Enter)
+    let _ = ui.ui_send(Msg.Typed('x' as u32))
+    to_login(@&ui)
+    assert field_says(@ui).eq(NAME_PROMPT), "the login comes up clean"
+    assert ui.app().port().asked.len() == 0, "nothing reached authd"
+    0
+
+[[test]]
+fn test_greeter_waits_for_the_boot_then_the_fade() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    var ui: TestUi<GreeterApp<MockLogin>, Msg> = on_screen(faces)
+    let early: BootProgress = BootProgress { step: 1, total: KERNEL_STEPS + 3 }
+    let _ = ui.ui_send(Msg.Progress(early, SPLASH_BACKSTOP_MS - 1))
+    assert not ui.app().is_login(), "an unfinished boot keeps the splash"
+    let _ = ui.ui_send(Msg.Progress(ready(), SPLASH_BACKSTOP_MS))
+    assert not ui.app().is_login(), "a full bar stays up for its fade"
+    let _ = ui.ui_send(Msg.Progress(ready(), SPLASH_BACKSTOP_MS + SPLASH_FADE_MS - 1))
+    assert not ui.app().is_login(), "until the fade is over"
+    let _ = ui.ui_send(Msg.Progress(ready(), SPLASH_BACKSTOP_MS + SPLASH_FADE_MS))
+    assert ui.app().is_login(), "then the login"
+    0
+
+[[test]]
+fn test_greeter_the_backstop_shows_the_login_without_the_boot() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    var ui: TestUi<GreeterApp<MockLogin>, Msg> = on_screen(faces)
+    let stuck: BootProgress = BootProgress { step: 1, total: KERNEL_STEPS + 3 }
+    let _ = ui.ui_send(Msg.Progress(stuck, SPLASH_BACKSTOP_MS))
+    let _ = ui.ui_send(Msg.Progress(stuck, SPLASH_BACKSTOP_MS + SPLASH_FADE_MS))
+    assert ui.app().is_login(), "the backstop fills the bar"
+    0
+
+[[test]]
+fn test_greeter_idles_by_phase() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    var ui: TestUi<GreeterApp<MockLogin>, Msg> = on_screen(faces)
+    assert ui.app().idle_timeout().as_millis() == SPLASH_POLL_MS, "the splash polls the boot"
+    to_login(@&ui)
+    assert ui.app().idle_timeout().as_millis() == IDLE_BACKSTOP_MS, "the login waits for prismd"
+    0
+
+[[test]]
+fn test_greeter_login_field_holds_the_focus_where_the_stage_puts_it() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    let ui: TestUi<GreeterApp<MockLogin>, Msg> = at_login(faces)
+    assert ui.focused_role().unwrap_or(Role.Group) == Role.TextField, "the field has the focus"
+    assert ui.focused_name().unwrap_or("").eq(NAME_PROMPT), "named for what it asks"
+    let scene: Scene = Scene.new(ART_EDGE, ART_EDGE, NATIVE_W, NATIVE_H, @faces)
+    match ui.find_role(Role.TextField)
+        Some(node) =>
+            let r: Rect = ui.ui().bounds(node)
+            assert r.x == scene.field.x as f32, "at the stage's field"
+            assert r.y == scene.field.y as f32, "at the stage's field"
+            assert r.width == scene.field.width as f32, "its size"
+            assert r.height == scene.field.height as f32, "its size"
+        None =>
+            assert false, "the field is up"
+    match ui.find_role(Role.Image)
+        Some(node) =>
+            let r: Rect = ui.ui().bounds(node)
+            assert r.x == 0.0 and r.y == 0.0, "the art from the corner"
+            assert r.width == NATIVE_W as f32, "over the whole surface"
+            assert r.height == NATIVE_H as f32, "over the whole surface"
+        None =>
+            assert false, "the art is up"
+    match ui.find_role(Role.Slider)
+        Some(node) =>
+            let r: Rect = ui.ui().bounds(node)
+            assert r.y == scene.bar.y as f32, "the bar's row"
+            assert r.height == scene.bar.height as f32, "the bar's row"
+        None =>
+            assert false, "the bar is up"
+    0
+
+[[test]]
+fn test_greeter_types_the_name_as_is_and_the_password_masked() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    var ui: TestUi<GreeterApp<MockLogin>, Msg> = at_login(faces)
+    let _ = ui.type_text("harlan")
+    assert field_says(@ui).eq("harlan"), "the name as typed"
+    let _ = ui.press(Key.Backspace)
+    assert field_says(@ui).eq("harla"), "Backspace rubs out"
+    let _ = ui.type_text("nd")
+    let _ = ui.press(Key.Enter)
+    assert field_says(@ui).eq("password for harland"), "it asks for the password"
+    let _ = ui.type_text("abc")
+    assert field_says(@ui).eq("***"), "one mask a byte"
+    assert ui.app().form().password().eq("abc"), "held as typed"
     0
 
 [[test]]
 fn test_greeter_refused_login_shows_the_refusal() -> i32
     var font: MonoFont = repo_font()
     let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
-    var s: MockLogin = MockLogin.new()
-    var a: GreeterApp = at_password(@&d, @&s, faces, "harland")
-    d.push(DisplayEvent.BufferRelease(1))
-    let before: i64 = d.commits()
-    type_word(@&d, "wrong")
-    d.push(key_press(KeyCode.Enter))
-    assert turn(@&a, @&d, @&s) == Greeting.Running, "the form stays up"
-    assert s.asked.len() == 1, "one login"
-    assert s.name_at(0).eq("harland"), "the typed name was logged in"
-    assert s.password_at(0).eq("wrong"), "with the typed password"
-    assert a.greeter().password().len() == 0, "the password is wiped"
-    assert d.commits() == before + 1, "the refusal was committed"
-    let refused: RamFrame = session_login("harland", "wrong", Some(DENIED), faces)
-    let blank: RamFrame = session_login("", "", None, faces)
-    assert a.greeter().canvas().digest() == refused.digest(), "the session's refusal is on screen"
-    assert refused.digest() != blank.digest(), "the refusal is not the empty field"
+    var ui: TestUi<GreeterApp<MockLogin>, Msg> = at_password(faces, "harland")
+    let _ = ui.type_text("wrong")
+    assert not ui.press(Key.Enter).closes(), "a refusal keeps the greeter"
+    assert ui.app().port().asked.len() == 1, "one login asked"
+    assert ui.app().port().name_at(0).eq("harland"), "the typed pair"
+    assert ui.app().port().password_at(0).eq("wrong"), "the typed pair"
+    assert field_says(@ui).eq(DENIED), "the field says so"
+    assert ui.app().form().password().len() == 0, "the password is wiped"
+    assert is_running(ui.app().greeting()), "still greeting"
     0
 
 [[test]]
 fn test_greeter_accepted_login_hands_off_and_lets_go() -> i32
     var font: MonoFont = repo_font()
     let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
-    var s: MockLogin = MockLogin.new()
-    var a: GreeterApp = at_password(@&d, @&s, faces, "harland")
-    type_word(@&d, "harland")
-    d.push(key_press(KeyCode.Enter))
-    assert turn(@&a, @&d, @&s) == Greeting.HandedOff, "the greeter is done"
-    assert s.asked.len() == 2, "two requests"
-    assert s.asked.get(0) == Asked.LogIn, "the login first"
-    assert s.asked.get(1) == Asked.Close, "then the channel is released"
-    assert s.logged_in, "authd logged harland in"
-    assert a.greeter().password().len() == 0, "the password is wiped"
+    var ui: TestUi<GreeterApp<MockLogin>, Msg> = at_password(faces, "harland")
+    let _ = ui.type_text("harland")
+    assert ui.press(Key.Enter).closes(), "a login closes the greeter"
+    assert is_handed_off(ui.app().greeting()), "handed off"
+    assert ui.app().port().asked.len() == 2, "a login, then"
+    let last: Asked = ui.app().port().asked.get(1)
+    assert last == Asked.Close, "the channel is released"
+    assert ui.app().form().password().len() == 0, "and the password wiped"
     0
 
 [[test]]
 fn test_greeter_refusal_then_acceptance_hands_off() -> i32
     var font: MonoFont = repo_font()
     let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
-    var s: MockLogin = MockLogin.new()
-    var a: GreeterApp = at_password(@&d, @&s, faces, "harland")
-    type_word(@&d, "wrong")
-    d.push(key_press(KeyCode.Enter))
-    type_word(@&d, "harland")
-    d.push(key_press(KeyCode.Enter))
-    type_word(@&d, "harland")
-    d.push(key_press(KeyCode.Enter))
-    assert turn(@&a, @&d, @&s) == Greeting.HandedOff, "the second try opens"
-    assert s.name_at(1).eq("harland"), "the refusal asked for the name again"
-    assert s.password_at(1).eq("harland"), "only the second password was typed after the refusal"
+    var ui: TestUi<GreeterApp<MockLogin>, Msg> = at_password(faces, "harland")
+    let _ = ui.type_text("nope")
+    let _ = ui.press(Key.Enter)
+    let _ = ui.type_text("harland")
+    let _ = ui.press(Key.Enter)
+    assert field_says(@ui).eq("password for harland"), "the name again, then its password"
+    let _ = ui.type_text("harland")
+    assert ui.press(Key.Enter).closes(), "the second try logs in"
+    assert is_handed_off(ui.app().greeting()), "handed off"
     0
 
 [[test]]
-fn test_greeter_types_only_on_a_press() -> i32
+fn test_greeter_channel_failure_wipes_the_password_and_ends() -> i32
     var font: MonoFont = repo_font()
     let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
-    var s: MockLogin = MockLogin.new()
-    var a: GreeterApp = at_password(@&d, @&s, faces, "harland")
-    d.push(key_press(KeyCode.H))
-    d.push(key_repeat(KeyCode.H))
-    d.push(key_release(KeyCode.H))
-    assert turn(@&a, @&d, @&s) == Greeting.Running, "still the login"
-    assert a.greeter().password().eq("h"), "one press, one byte"
+    var failing: MockLogin = MockLogin.new()
+    failing.fail_next = true
+    var ui: TestUi<GreeterApp<MockLogin>, Msg> = at_login_with(failing, faces)
+    let _ = ui.type_text("harland")
+    let _ = ui.press(Key.Enter)
+    let _ = ui.type_text("harland")
+    assert ui.press(Key.Enter).closes(), "a failed channel ends the greeter"
+    assert failed_closed(ui.app().greeting()), "saying why"
+    assert ui.app().form().password().len() == 0, "the password is wiped"
+    assert ui.app().port().asked.len() == 1, "the channel is not closed again"
     0
 
+# ---- on prismd --------------------------------------------------------------
+
 [[test]]
-fn test_greeter_channel_failure_wipes_the_password() -> i32
+fn test_greeter_maps_with_the_splash_over_the_art() -> i32
     var font: MonoFont = repo_font()
     let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
-    var s: MockLogin = MockLogin.new()
-    var a: GreeterApp = at_password(@&d, @&s, faces, "harland")
-    s.fail_next = true
-    type_word(@&d, "harland")
-    d.push(key_press(KeyCode.Enter))
-    match greet_step(@&a, @&d, @&s)
-        Ok(_) =>
-            assert false, "the failed channel is reported"
-        Err(e) =>
-            match e
-                PortError.Closed => pass
-                _ =>
-                    assert false, "the error is the channel's"
-    assert a.greeter().password().len() == 0, "the password is wiped"
-    assert not s.logged_in, "nobody logged in"
+    let host: Hosted = mapped(faces)
+    assert host.display().is_commit(1), "the hint, then the first frame"
+    let scene: Scene = Scene.new(ART_EDGE, ART_EDGE, HINT_W as i64, HINT_H as i64, @faces)
+    assert shown_at(@host, 2, 2) == ART, "the art covers the surface"
+    let track: i64 = scene.bar.x + scene.bar.width - 1
+    let veiled: u32 = over_art(TRACK, TRACK_ALPHA)
+    assert shown_at(@host, track, scene.bar.y) == veiled, "the track veils the art"
     0
 
 [[test]]
-fn test_greeter_close_exits_without_a_session() -> i32
+fn test_greeter_draws_at_the_configured_resolution() -> i32
     var font: MonoFont = repo_font()
     let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
-    var s: MockLogin = MockLogin.new()
-    var a: GreeterApp = at_login(@&d, @&s, faces)
-    d.push(DisplayEvent.Close)
-    assert turn(@&a, @&d, @&s) == Greeting.Closed, "prismd closed the surface"
-    assert s.asked.len() == 0, "authd was not asked"
-    0
-
-[[test]]
-fn test_greeter_waits_for_an_idle_buffer() -> i32
-    var font: MonoFont = repo_font()
-    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
-    var s: MockLogin = MockLogin.new()
-    var a: GreeterApp = app(faces)
-    d.push(configure(1))
-    assert turn(@&a, @&d, @&s) == Greeting.Running, "the splash"
-    assert d.commits() == 1, "the first frame"
-    to_login(@&a)
-    assert turn(@&a, @&d, @&s) == Greeting.Running, "the login, no buffer"
-    assert d.commits() == 1, "the compositor still holds the buffer"
-    assert not greet_frame(@&a, @&d), "nothing to write into"
-    d.push(DisplayEvent.BufferRelease(1))
-    assert turn(@&a, @&d, @&s) == Greeting.Running, "the buffer is back"
-    assert d.commits() == 2, "the waiting frame went out"
-    let want: RamFrame = session_login("", "", None, faces)
-    assert a.greeter().canvas().digest() == want.digest(), "and it is the login"
-    0
-
-# The greeter draws nothing until it paints, so the surface hint it starts
-# at costs no canvas and no scaled art when prismd configures another size.
-[[test]]
-fn test_greeter_allocates_its_canvas_at_the_size_it_paints() -> i32
-    var font: MonoFont = repo_font()
-    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var g: Greeter = Greeter.new(art(), HINT_W, HINT_H, faces)
-    assert g.canvas().width() == 0, "no canvas at the hint"
-    g.configure(NATIVE_W as i64, NATIVE_H as i64)
-    assert g.width() == NATIVE_W as i64, "the configured size"
-    assert g.canvas().width() == 0, "and still none before a paint"
-    g.paint()
-    assert g.canvas().width() == NATIVE_W as i64, "the canvas at the configured size"
-    assert g.canvas().height() == NATIVE_H as i64
-    assert g.take_damage().width == NATIVE_W, "the first paint is the whole frame"
-    0
-
-[[test]]
-fn test_greeter_key_outcomes() -> i32
-    var font: MonoFont = repo_font()
-    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var g: Greeter = Greeter.new(art(), HINT_W, HINT_H, faces)
-    assert g.key('x') == KeyOutcome.Ignored, "the splash takes no key"
-    g.show_login()
-    assert g.key('\r') == KeyOutcome.Ignored, "an empty name is no name"
-    assert g.key('x') == KeyOutcome.Redraw, "a byte changes the field"
-    assert g.password().len() == 0, "the name is not a password"
-    assert g.key('\r') == KeyOutcome.Redraw, "Enter takes the name and asks for its password"
-    assert g.name().eq("x"), "the name"
-    assert g.key('y') == KeyOutcome.Redraw, "a password byte"
-    assert g.key('\r') == KeyOutcome.Submit, "Enter submits"
-    assert g.password().eq("y"), "Enter is not a password byte"
-    0
-
-[[test]]
-fn test_greeter_run_ends_when_prismd_closes_the_surface() -> i32
-    var font: MonoFont = repo_font()
-    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
-    var s: MockLogin = MockLogin.new()
-    var a: GreeterApp = app(faces)
-    d.push(configure(1))
-    d.push(DisplayEvent.Close)
-    match greet(@&a, @&d, @&s)
-        Ok(end) =>
-            assert end == Greeting.Closed, "the surface closed"
-        Err(_) =>
-            assert false, "the auth channel was never used"
-    assert d.acked() == 1, "the configure before it was applied"
-    0
-
-[[test]]
-fn test_greeter_another_buffer_gets_the_whole_frame() -> i32
-    var font: MonoFont = repo_font()
-    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
-    var s: MockLogin = MockLogin.new()
-    var a: GreeterApp = at_login(@&d, @&s, faces)
-    d.regrant(2)
-    type_word(@&d, "h")
-    assert turn(@&a, @&d, @&s) == Greeting.Running, "still the login"
-    let damage: Rect = d.damage()
-    assert damage.width == NATIVE_W, "a buffer that did not carry the last frame gets all of it"
-    assert damage.height == NATIVE_H, "every row"
-    0
-
-[[test]]
-fn test_greeter_polls_the_boot_while_the_splash_is_up() -> i32
-    var font: MonoFont = repo_font()
-    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var a: GreeterApp = app(faces)
-    assert a.idle_timeout().as_millis() == SPLASH_POLL_MS, "the next look at the boot"
-    0
-
-[[test]]
-fn test_greeter_waits_for_the_boot_not_for_a_fixed_time() -> i32
-    var font: MonoFont = repo_font()
-    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var a: GreeterApp = app(faces)
-    let early: BootProgress = BootProgress { step: 2, total: 8 }
-    a.splash_at(early, SPLASH_BACKSTOP_MS - 1)
-    assert a.greeter().phase() == Phase.Splash, "an unfinished boot holds the splash"
-    a.splash_at(early, SPLASH_BACKSTOP_MS)
-    a.splash_at(early, SPLASH_BACKSTOP_MS + SPLASH_FADE_MS)
-    assert a.greeter().phase() == Phase.Login, "the backstop shows the login"
-    0
-
-[[test]]
-fn test_greeter_the_login_follows_the_full_bar_by_the_fade() -> i32
-    var font: MonoFont = repo_font()
-    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var a: GreeterApp = app(faces)
-    a.splash_at(ready(), 40)
-    a.splash_at(ready(), 40 + SPLASH_FADE_MS - 1)
-    assert a.greeter().phase() == Phase.Splash, "the full bar is held"
-    a.splash_at(ready(), 40 + SPLASH_FADE_MS)
-    assert a.greeter().phase() == Phase.Login, "then the login"
-    assert SPLASH_FADE_MS <= 300, "a short fade"
-    0
-
-[[test]]
-fn test_greeter_at_the_login_idles_until_prismd_sends_something() -> i32
-    var font: MonoFont = repo_font()
-    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
-    var s: MockLogin = MockLogin.new()
-    var a: GreeterApp = at_login(@&d, @&s, faces)
-    assert a.idle_timeout().as_millis() == IDLE_BACKSTOP_MS, "no timer to keep"
-    0
-
-[[test]]
-fn test_greeter_run_parks_on_the_display_between_turns() -> i32
-    var font: MonoFont = repo_font()
-    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
-    var s: MockLogin = MockLogin.new()
-    var a: GreeterApp = app(faces)
-    d.push(configure(1))
-    d.close_when_waited()
-    match greet(@&a, @&d, @&s)
-        Ok(end) =>
-            assert end == Greeting.Closed, "the surface closed"
-        Err(_) =>
-            assert false, "the auth channel was never used"
-    assert d.waits() == 1, "one turn, then it parked on the display"
-    assert d.last_wait_ms() == SPLASH_POLL_MS, "a splash wait is the poll"
-    0
-
-[[test]]
-fn test_greeter_typed_key_reaches_the_screen_masked() -> i32
-    var font: MonoFont = repo_font()
-    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
-    var s: MockLogin = MockLogin.new()
-    var a: GreeterApp = at_password(@&d, @&s, faces, "harland")
-    d.push(DisplayEvent.BufferRelease(1))
-    let before: i64 = d.commits()
-    type_word(@&d, "ha")
-    assert turn(@&a, @&d, @&s) == Greeting.Running, "still the login"
-    assert d.commits() == before + 1, "the typed keys were committed"
-    let want: RamFrame = session_login("harland", "ha", None, faces)
-    assert a.greeter().canvas().digest() == want.digest(), "the session's masked field"
-    0
-
-[[test]]
-fn test_greeter_copy_area_clips_to_the_smaller_of_the_two() -> i32
-    var canvas: RamFrame = RamFrame.new(4, 2)
-    canvas.fill_rect(0, 0, 4, 2, ART)
-    var d: MockDisplay = MockDisplay.new(2, 3)
-    match d.acquire()
-        Some(buffer) =>
-            let out: Surface = Surface.new(buffer.pixels(), 2, 3, buffer.stride())
-            copy_area(@canvas, @out, Rect.new(-5, -5, 100, 100))
+    let splash: Picture = art()
+    var host: Hosted = mapped(faces)
+    host.display_mut().push(configure(7))
+    let _ = greet_turn(@&host, @splash, ready(), 0)
+    let _ = greet_turn(@&host, @splash, ready(), SPLASH_FADE_MS)
+    assert host.display().ack_configure_at(2).unwrap_or(0) == 7, "the size is acknowledged"
+    match host.app().scene()
+        Some(scene) =>
+            assert scene.fits(NATIVE_W, NATIVE_H), "laid out again at the new size"
+            let corner: u32 = shown_at(@host, NATIVE_W - 1, NATIVE_H - 1)
+            assert corner == ART, "the art reaches the new corner"
+            let fx: i64 = scene.field.x
+            let fy: i64 = scene.field.y
+            assert shown_at(@host, fx, fy) == FIELD_BORDER, "the field's rim"
+            assert shown_at(@host, fx + 2, fy + 2) == FIELD_BG, "inside it, the field"
+            let end: i64 = scene.bar.x + scene.bar.width - 1
+            let tinted: u32 = shown_at(@host, end, scene.bar.y)
+            assert tinted == over_art(BAR_FILL, BAR_ALPHA), "a full bar tints the art"
+            assert (tinted >> 16) == 0x67, "Iris's rounding, which the boot harness repeats"
         None =>
-            assert false, "the mock's buffer is idle"
-    assert d.pixel(1, 1) == opaque(ART), "inside both is copied, opaque"
-    assert d.pixel(0, 2) == 0, "below the canvas is left alone"
+            assert false, "the greeter is laid out"
     0
 
 [[test]]
-fn test_greeter_copy_area_copies_only_the_area() -> i32
-    var canvas: RamFrame = RamFrame.new(4, 4)
-    canvas.fill_rect(0, 0, 4, 4, ART)
-    var d: MockDisplay = MockDisplay.new(4, 4)
-    match d.acquire()
-        Some(buffer) =>
-            let out: Surface = Surface.new(buffer.pixels(), 4, 4, buffer.stride())
-            copy_area(@canvas, @out, Rect.new(1, 2, 2, 1))
-        None =>
-            assert false, "the mock's buffer is idle"
-    assert d.pixel(1, 2) == opaque(ART), "the area's first pixel"
-    assert d.pixel(2, 2) == opaque(ART), "its last"
-    assert d.pixel(0, 2) == 0, "left of it"
-    assert d.pixel(3, 2) == 0, "right of it"
-    assert d.pixel(1, 1) == 0, "above it"
-    assert d.pixel(1, 3) == 0, "below it"
-    0
-
-[[test]]
-fn test_greeter_first_frame_damages_the_whole_surface() -> i32
+fn test_greeter_keys_from_prismd_reach_the_field() -> i32
     var font: MonoFont = repo_font()
     let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
-    var s: MockLogin = MockLogin.new()
-    var a: GreeterApp = app(faces)
-    d.push(configure(1))
-    assert turn(@&a, @&d, @&s) == Greeting.Running, "the splash"
-    assert d.commits() == 1, "the first frame"
-    let damage: Rect = d.damage()
-    assert damage.x == 0, "a fresh buffer is all new: from the left edge"
-    assert damage.y == 0, "from the top edge"
-    assert damage.width == NATIVE_W, "the whole width"
-    assert damage.height == NATIVE_H, "the whole height"
+    let splash: Picture = art()
+    var host: Hosted = mapped(faces)
+    let _ = greet_turn(@&host, @splash, ready(), 0)
+    let _ = greet_turn(@&host, @splash, ready(), SPLASH_FADE_MS)
+    let before: i64 = host.display().count()
+    host.display_mut().push(key_press(KeyCode.H))
+    host.display_mut().push(key_release(KeyCode.H))
+    assert not is_exit(greet_turn(@&host, @splash, ready(), SPLASH_FADE_MS)), "still greeting"
+    assert host.app().form().field().text.eq("h"), "the press typed, the release did not"
+    assert host.display().count() == before + 1, "one frame for the key"
+    assert not is_exit(greet_turn(@&host, @splash, ready(), SPLASH_FADE_MS)), "still greeting"
+    assert host.display().count() == before + 1, "a turn that changes nothing commits nothing"
     0
 
 [[test]]
-fn test_greeter_typed_key_commits_only_what_changed() -> i32
+fn test_greeter_splash_polls_without_committing_an_unchanged_bar() -> i32
     var font: MonoFont = repo_font()
     let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var d: MockDisplay = MockDisplay.new(NATIVE_W, NATIVE_H)
-    var s: MockLogin = MockLogin.new()
-    var a: GreeterApp = at_password(@&d, @&s, faces, "harland")
-    d.push(DisplayEvent.BufferRelease(1))
-    let before: i64 = d.commits()
-    type_word(@&d, "h")
-    assert turn(@&a, @&d, @&s) == Greeting.Running, "still the login"
-    assert d.commits() == before + 1, "the key was committed"
-    let damage: Rect = d.damage()
-    assert not damage.is_empty(), "the key damaged something"
-    let screen: u64 = (NATIVE_W as u64) * (NATIVE_H as u64)
-    assert damage.area() * 20 < screen, "a key damages the field, not the screen"
-    # The buffer kept the last frame, so with only the damage copied it is
-    # the whole new login.
-    let want: RamFrame = session_login("harland", "h", None, faces)
-    var differ: i64 = 0
-    for y in 0..NATIVE_H as i64
-        for x in 0..NATIVE_W as i64
-            if d.pixel(x, y) != opaque(want.pixel(x, y))
-                differ += 1
-    assert differ == 0, "the buffer holds the session's login with one mask"
+    let splash: Picture = art()
+    var host: Hosted = mapped(faces)
+    let early: BootProgress = BootProgress { step: 1, total: KERNEL_STEPS + 3 }
+    let _ = greet_turn(@&host, @splash, early, 0)
+    let before: i64 = host.display().count()
+    let _ = greet_turn(@&host, @splash, early, SPLASH_POLL_MS)
+    assert host.display().count() == before, "the same step: no frame"
+    let later: BootProgress = BootProgress { step: 2, total: KERNEL_STEPS + 3 }
+    let _ = greet_turn(@&host, @splash, later, 2 * SPLASH_POLL_MS)
+    assert host.display().count() == before + 1, "the next step is drawn"
     0
 
+[[test]]
+fn test_greeter_splash_keys_typed_on_prismd_are_dropped() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    let splash: Picture = art()
+    var host: Hosted = mapped(faces)
+    host.display_mut().push(key_press(KeyCode.H))
+    let _ = greet_turn(@&host, @splash, ready(), 0)
+    let _ = greet_turn(@&host, @splash, ready(), SPLASH_FADE_MS)
+    assert host.app().is_login(), "the login is up"
+    assert host.app().form().field().text.eq(NAME_PROMPT), "the splash key never reached it"
+    0
+
+[[test]]
+fn test_greeter_ends_when_prismd_closes_the_surface() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    let splash: Picture = art()
+    var host: Hosted = mapped(faces)
+    host.display_mut().push(DisplayEvent.Close)
+    assert is_exit(greet_turn(@&host, @splash, ready(), 0)), "a closed surface ends the greeter"
+    assert is_running(host.app().greeting()), "with no one logged in"
+    assert host.display().is_destroy(host.display().count() - 1), "and the surface given back"
+    0
+
+[[test]]
+fn test_greeter_hand_off_gives_the_surface_back() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    let splash: Picture = art()
+    var host: Hosted = mapped(faces)
+    let _ = greet_turn(@&host, @splash, ready(), 0)
+    let _ = greet_turn(@&host, @splash, ready(), SPLASH_FADE_MS)
+    let keys: [8]KeyCode = [
+        KeyCode.H, KeyCode.A, KeyCode.R, KeyCode.L, KeyCode.A, KeyCode.N, KeyCode.D, KeyCode.Enter
+    ]
+    for i in 0..8
+        host.display_mut().push(key_press(keys[i]))
+    for i in 0..8
+        host.display_mut().push(key_press(keys[i]))
+    assert is_exit(greet_turn(@&host, @splash, ready(), SPLASH_FADE_MS)), "a login ends the greeter"
+    assert is_handed_off(host.app().greeting()), "handed off"
+    assert host.display().is_destroy(host.display().count() - 1), "the surface is given back"
+    0
 [[test]]
 fn test_greeter_session_hands_out_the_password_and_takes_the_answer() -> i32
     var font: MonoFont = repo_font()
@@ -632,47 +642,4 @@ fn test_greeter_session_hands_out_the_password_and_takes_the_answer() -> i32
     assert screen.answer(true) == LoginOutcome.Opened, "an acceptance opens"
     assert screen.phase() == Phase.Terminal, "the terminal is up"
     assert screen.typed_password().len() == 0, "the terminal has no password"
-    0
-
-[[test]]
-fn test_greeter_throttled_and_unavailable_say_so_and_ask_for_a_name() -> i32
-    var font: MonoFont = repo_font()
-    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var g: Greeter = Greeter.new(art(), HINT_W, HINT_H, faces)
-    g.show_login()
-    for b in "x\ry"
-        let _ = g.key(b)
-    assert g.answer(LoginAnswer.Throttled) == LoginOutcome.Denied, "a throttled login stays up"
-    assert g.password().len() == 0, "the password is wiped"
-    assert g.key('\r') == KeyOutcome.Ignored, "the field asks for a name again"
-    assert g.answer(LoginAnswer.Unavailable) == LoginOutcome.Denied, "no session, no hand-off"
-    0
-
-[[test]]
-fn test_greeter_auth_port_reads_authd_refusals_as_answers() -> i32
-    match answer_of(CallError.Rejected)
-        Ok(a) =>
-            assert a == LoginAnswer.Rejected, "a wrong password"
-        Err(_) =>
-            assert false, "a refusal is an answer"
-    match answer_of(CallError.Throttled)
-        Ok(a) =>
-            assert a == LoginAnswer.Throttled, "throttled"
-        Err(_) =>
-            assert false, "throttled is an answer"
-    match answer_of(CallError.Refused(Refusal.Unavailable))
-        Ok(a) =>
-            assert a == LoginAnswer.Unavailable, "authd could not start the session"
-        Err(_) =>
-            assert false, "an unavailable session is an answer"
-    match answer_of(CallError.Channel(Errno.Pipe))
-        Ok(_) =>
-            assert false, "a closed channel is no answer"
-        Err(e) =>
-            assert e == PortError.Closed, "authd's end is gone"
-    match answer_of(CallError.Channel(Errno.TimedOut))
-        Ok(_) =>
-            assert false, "a silent authd is no answer"
-        Err(e) =>
-            assert e == PortError.Receive, "no answer arrived"
     0

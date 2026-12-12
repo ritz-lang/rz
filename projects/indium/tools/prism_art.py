@@ -199,6 +199,19 @@ def mix(bg: Rgb, fg: Rgb, alpha: int) -> Rgb:
     return tuple((f * alpha + b * (255 - alpha)) // 255 for b, f in zip(bg, fg))
 
 
+def _scale_channel(c: int, by: int) -> int:
+    """iris/lib/core/color.ritz's scale_channel: c * by / 255, rounded."""
+    t = c * by + 128
+    return (t + (t >> 8)) >> 8
+
+
+def over(bg: Rgb, fg: Rgb, alpha: int) -> Rgb:
+    """Iris's blend_over: `fg` premultiplied at alpha/255, over the opaque
+    `bg`, each term rounded. The greeter's bar is drawn by Iris."""
+    keep = 255 - alpha
+    return tuple(_scale_channel(f, alpha) + _scale_channel(b, keep) for b, f in zip(bg, fg))
+
+
 Rect = tuple[int, int, int, int]    # x, y, width, height
 
 

@@ -1081,7 +1081,10 @@ class Art:
     """The art the image ships, and what the session draws from it on a
     screen of a given size."""
 
-    def __init__(self):
+    def __init__(self, blend=prism_art.mix):
+        """`blend` is how the bar is drawn over the art: the session's
+        `mix`, or Iris's `over` for the split session's greeter."""
+        self.blend = blend
         self.k = prism_art.load_consts()
         self.splash = prism_art.load_picture(prism_art.SPLASH_PNG)
         self.wallpaper = prism_art.load_picture(prism_art.WALLPAPER_PNG)
@@ -1110,8 +1113,8 @@ class Art:
             for x in range(bx, bx + bw, BAR_STEP):
                 under = stage.cover.sample(self.splash, x, y)
                 p = pixel(rgb, width, x, y)
-                fill = prism_art.mix(under, k.accent, k.bar_alpha)
-                track = prism_art.mix(under, k.track, k.track_alpha)
+                fill = self.blend(under, k.accent, k.bar_alpha)
+                track = self.blend(under, k.track, k.track_alpha)
                 if p == k.accent or p == (0, 0, 0):
                     return f"the bar is opaque at ({x}, {y})"
                 if p != fill and (full or p != track):
@@ -1134,8 +1137,8 @@ class Art:
         left, right = bx, bx + bw - 1
         under_l = stage.cover.sample(self.splash, left, by)
         under_r = stage.cover.sample(self.splash, right, by)
-        return (pixel(rgb, width, left, by) == prism_art.mix(under_l, k.accent, k.bar_alpha)
-                and pixel(rgb, width, right, by) == prism_art.mix(under_r, k.accent, k.bar_alpha))
+        return (pixel(rgb, width, left, by) == self.blend(under_l, k.accent, k.bar_alpha)
+                and pixel(rgb, width, right, by) == self.blend(under_r, k.accent, k.bar_alpha))
 
     def login_frame(self, width: int, height: int, rgb: bytes, face) -> bool:
         """The login surface: the art, the full bar, and one field."""

@@ -13,8 +13,12 @@ own code with no display instead:
 
 | Mode | What one round is |
 |---|---|
-| `first` | load `/usr/share/indium/indium.xrgb` (pre-decoded; the measurements below read and decoded `indium.png`), `Greeter.new` at the 1280x720 surface hint, `configure` to the 1600x900 output prismd gives, set the bar, paint (the art is fitted here, once), copy the whole canvas into a buffer (`copy_area`, as `greet_frame` does) |
-| `key` | on a greeter built once and showing the login: type `x`, paint, copy the damage; rub it out, paint, copy the damage (two key-to-frames) |
+| `first` | load `/usr/share/indium/indium.xrgb`, cover the 1600x900 output prismd gives with it, lay the Iris greeter out and draw its splash (`greeter/offscreen.ritz`, the app, theme and drawing prism-greeter's host uses) |
+| `key` | on a greeter built once and showing the login: type `x`, lay out and draw the damage; rub it out, lay out and draw the damage (two key-to-frames) |
+
+The measurements below were taken before the greeter became an Iris app
+(`greeter/app.ritz`), when it painted a canvas of its own and copied it into
+each buffer (`copy_area`); they explain that design's costs, not today's.
 
 Each mode repeats for at least 4 s of wall time; `key` runs for nine times
 its setup, so most of its samples are keys. Everything prismd does

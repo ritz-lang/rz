@@ -607,9 +607,12 @@ which the image viewer's canvas is; the natural-size `image` is not. `text_page`
   it in a `KeyHandler<M>` struct, because ritz1 cannot yet hold a fn type as a
   generic argument (`Option<fn(..) -> ..>`, #6264).
 
-Still to do for I3: the runner on a prismd surface through `DisplayPort`
-(the client `DisplayEvent` carries keys but no pointer events yet), and the
-QEMU boot that maps an Iris surface.
+The runner on a prismd surface through `DisplayPort` is prism's
+`apphost/run.ritz`: it lays an app out at each size prismd configures,
+turns keys into messages, renders the images the app's image nodes index,
+and commits only frames that changed. The client `DisplayEvent` carries
+keys but no pointer events yet. The greeter (I5) is the QEMU boot that maps
+an Iris surface: the `mode=prism-v2` stage of `test_prism_boot.sh`.
 
 `iris.core`'s layout node is `LayoutNode`, so that it and `iris.ui`'s `Node<M>`
 can be imported together.

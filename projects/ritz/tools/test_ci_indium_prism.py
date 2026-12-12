@@ -1365,6 +1365,19 @@ def test_art_mix_matches_the_session():
 
 
 @pytest.mark.unit
+def test_art_over_matches_iris():
+    """The greeter's bar is Iris's premultiplied blend, which rounds each
+    term (iris/lib/core/color.ritz): the bar's tint over the test art's red
+    channel is 0x67, where the session's mix gives 0x66
+    (prism/test/test_greeter.ritz pins the same pixel)."""
+    pa = _prism_art()
+    assert pa.over((0x10, 0x20, 0x30), (0xFF, 0xFF, 0xFF), 0) == (0x10, 0x20, 0x30)
+    assert pa.over((0x10, 0x20, 0x30), (0xFF, 0xFF, 0xFF), 255) == (0xFF, 0xFF, 0xFF)
+    assert pa.over((0x33, 0, 0), (0x7E, 0, 0), 176) == (0x67, 0, 0)
+    assert pa.mix((0x33, 0, 0), (0x7E, 0, 0), 176) == (0x66, 0, 0)
+
+
+@pytest.mark.unit
 def test_art_png_decoder_reads_filtered_rows_and_writes_xrgb(tmp_path):
     """The harness's PNG decoder on a 2x2 RGB PNG whose rows use the Sub
     and Paeth filters, and on its RGBA form; and the same picture as the
