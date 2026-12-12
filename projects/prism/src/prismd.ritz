@@ -29,7 +29,11 @@
 # (prismd/secure, docs/ELEVATION.md §4.2): drawn above everything and
 # framed, it takes every key but the Secure Attention chord, and drops what
 # was held when it appeared or pressed before it armed. It closes when that
-# surface or its client goes, or the broker asks, and the broker is told.
+# surface or its client goes, the broker asks, or the chord cancels it, and
+# the broker is told. The chord, Ctrl+Alt+Del, is prismd's before any
+# client's or the WM's: it raises the prompt, cancels it when pressed again,
+# or with no prompt shows prismd's own notice (prismd/notice) on the layer
+# until the next key.
 
 import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno }
@@ -74,10 +78,12 @@ import prismd.scene {
     Scene, SurfaceView, centred_in,
     ROLE_TOPLEVEL, ROLE_FULLSCREEN, ROLE_POPUP, ROLE_LAYER, ROLE_CURSOR,
 }
+import prismd.notice { Notice }
 import prismd.secure { KeyRoute, KeysDown, SecureLayer }
 import prismd.switch { SetDesktop, Switch, SwitchTo }
 import prismd.wire { Modifiers, WireError, read_client }
 import protocol.broker { BrokerMessage, Connection }
+import term.font { MONO_FONT_PATH, MonoFont, px_for }
 import types.rect { Rect }
 
 # One frame per 60th of a second: a running switch's step, and how soon a
@@ -150,6 +156,7 @@ struct Server
     secure: SecureLayer             # the connection on the secure layer, and what it drops
     keys: KeysDown                  # every key and button down now
     started: Instant                # the clock the secure layer's arm delay runs on
+    notice: Option<Notice>          # the pixels of the notice while it is shown
 
 impl Server
     # A server for the one client on `endpoint`; it stops when that client
@@ -195,6 +202,7 @@ impl Server
             secure: SecureLayer.new(),
             keys: KeysDown.new(),
             started: Instant.now(),
+            notice: None,
         }
 
     # Paint the background once, then take messages and input until the
@@ -324,7 +332,14 @@ impl Server
     # The surface the pointer was over is left, so a drag under way cannot
     # follow the pointer onto the layer.
     fn show_secure(self: @&Server, node: u64, conn: u32)
+        self.dismiss_notice()
         self.secure.show(node, conn, self.now_ms(), @self.keys)
+        self.open_layer(node)
+        print("prismd: connection {conn} is on the secure layer\n")
+
+    # Put `node` on the scene's secure layer, and take the pointer from the
+    # surface it was over.
+    fn open_layer(self: @&Server, node: u64)
         let _ = self.scene.open_secure(node)
         match self.focus.over()
             Some(over) =>
@@ -333,7 +348,49 @@ impl Server
                     self.focus.forget(over)
             None => pass
         self.redraw = true
-        print("prismd: connection {conn} is on the secure layer\n")
+
+    # The Secure Attention chord with a prompt shown: bring it to the front
+    # and give it the keys again.
+    fn raise_secure(self: @&Server, node: u64)
+        self.open_layer(node)
+        print("prismd: Secure Attention: the prompt is raised\n")
+
+    # The Secure Attention chord pressed again: the request is cancelled.
+    fn cancel_secure(self: @&Server, conn: u32)
+        print("prismd: Secure Attention: connection {conn}'s prompt is cancelled\n")
+        self.close_secure(conn)
+
+    # The Secure Attention chord with no prompt: prismd's own notice that no
+    # request is waiting, on the secure layer, until the next key. The face
+    # is needed only to paint it, so the font is not kept.
+    fn show_notice(self: @&Server)
+        var font: MonoFont = match MonoFont.load(MONO_FONT_PATH)
+            Ok(f) => f
+            Err(e) =>
+                print("prismd: Secure Attention: no face for the notice: {e.describe()}\n")
+                return
+        let notice: Notice = Notice.new(font.face(px_for(self.gop.width())))
+        let view: SurfaceView = notice.view()
+        let place: Rect = centred_in(
+            Rect.full(self.gop.width() as u32, self.gop.height() as u32),
+            view.width as u32, view.height as u32,
+        )
+        let node: u64 = self.scene.add_surface(view, place.x as i64, place.y as i64, 0)
+        self.notice = Some(notice)
+        self.secure.show_notice(node, self.now_ms(), @self.keys)
+        self.open_layer(node)
+        print("prismd: Secure Attention: no request is waiting\n")
+
+    # Take the notice off the layer and out of the scene, if it is shown.
+    fn dismiss_notice(self: @&Server)
+        let node: u64 = match self.secure.close_notice()
+            Some(n) => n
+            None => return
+        let _ = self.scene.remove_surface(node)
+        self.focus.forget(node)
+        self.notice = None
+        self.refocus()
+        self.redraw = true
 
     # The secure layer connection `conn` had is down: tell the broker.
     fn secure_closed(self: @&Server, conn: u32)
@@ -861,8 +918,17 @@ impl Server
                 match self.scene.focus()
                     Some(n) => n
                     None => return
-            KeyRoute.Attention =>
-                print("prismd: Secure Attention\n")
+            KeyRoute.Raise(n) =>
+                self.raise_secure(n)
+                return
+            KeyRoute.Cancel(conn) =>
+                self.cancel_secure(conn)
+                return
+            KeyRoute.ShowNotice =>
+                self.show_notice()
+                return
+            KeyRoute.DismissNotice =>
+                self.dismiss_notice()
                 return
             KeyRoute.Dropped => return
         match self.held_on(node)

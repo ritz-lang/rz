@@ -55,6 +55,10 @@ Prism:
 - The secure layer of §4.2 is in prismd (`prismd/secure.ritz`,
   `prismd/scene.ritz`). No screen-capture path exists yet; the scene's
   `capture` is the one any path must use.
+- The Secure Attention chord of §5 is in prismd too: `SecureLayer.route_key`
+  matches Ctrl+Alt+Del before any key reaches a surface, and so before the
+  WM's grab table. `prismd/notice.ritz` draws the "No request is waiting"
+  notice, and a cancel is the `SecureClosed` the broker hears.
 - `fde_unlock.ritz` is the pre-Prism precedent: a process that owns the
   frame and keyboard outright, prompts, wipes the secret and exits.
 - `ritzlib` has `secure_zero` (`memory.ritz`, `Span.secure_zero`).
