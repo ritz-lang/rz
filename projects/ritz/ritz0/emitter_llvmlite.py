@@ -5080,6 +5080,26 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return ret_type
         return None
 
+    def _fn_slot_sret_type(self, ty: rast.Type, llvm_ty: ir.Type) -> Optional[ir.Type]:
+        """_sret_struct_type for a fn-pointer type's param or return `ty`
+        (lowered to `llvm_ty`), measured even while `llvm_ty` has no body.
+
+        Struct bodies are set in source order and before every enum body, so
+        a field typed `fn(..) -> E` is lowered while E may still be opaque.
+        Answering "not sret" there gave the field a first-class fn type no
+        named fn fits (deckard's `Connector<GitConn>.dial`).  The AST size
+        lays the type out on demand, and is the padded size LLVM later gives
+        the body."""
+        sret_ty = self._sret_struct_type(llvm_ty)
+        if sret_ty is not None:
+            return sret_ty
+        if (isinstance(llvm_ty, ir.IdentifiedStructType)
+                and llvm_ty.elements is None
+                and llvm_ty.name.startswith(('struct.', 'enum.'))
+                and self._ritz_type_size_and_align(ty)[0] >= SRET_MIN_BYTES):
+            return llvm_ty
+        return None
+
     def _sret_type_of(self, fn) -> Optional[ir.Type]:
         """The struct `fn` returns via sret, or None."""
         if not isinstance(fn, ir.Function):

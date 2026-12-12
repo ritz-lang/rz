@@ -171,7 +171,49 @@ pub fn main() -> i32
     0
 """
 
-PROGRAMS = {"enums": ENUMS, "match_moves": MATCH_MOVES}
+# A struct field holding a fn that returns or takes a large value: the field's
+# type is the fn's sret / byval pointer type, or a named fn doesn't fit it.
+# Struct bodies are defined before enum bodies, and in source order, so the
+# field is lowered while `Slot` and the later `Held` are still opaque (deckard's
+# `Connector<GitConn>.dial: fn(@Endpoint) -> Result<GitConn, ConnectError>`).
+FN_FIELDS = (
+    BIG
+    + """
+struct Maker
+    make: fn(i64) -> Slot
+    weigh: fn(Slot) -> i64
+    hold: fn(i64) -> Held
+    held: fn(Held) -> i64
+
+struct Held
+    cells: [300]i64
+    tag: i64
+
+fn slot(n: i64) -> Slot
+    Slot.Full(big(n))
+
+fn weigh_slot(s: Slot) -> i64
+    match s
+        Full(b) => b.tag + b.cells[374]
+        Empty => -1
+
+fn hold(n: i64) -> Held
+    var h: Held = Held { cells: [0; 300], tag: n }
+    h.cells[299] = n
+    h
+
+fn held_tag(h: Held) -> i64
+    h.tag + h.cells[299]
+
+pub fn main() -> i32
+    let m = Maker { make: slot, weigh: weigh_slot, hold: hold, held: held_tag }
+    if (m.weigh)((m.make)(4)) != 12 or (m.held)((m.hold)(5)) != 10
+        return 1
+    0
+"""
+)
+
+PROGRAMS = {"enums": ENUMS, "match_moves": MATCH_MOVES, "fn_fields": FN_FIELDS}
 
 # Every aggregate here of at least 256 bytes.  ritz1 writes `%Big`; ritz0
 # (llvmlite) writes `%"struct.ritz_module_1.Big"`.
@@ -244,6 +286,26 @@ def test_large_enum_param_is_byval(enums_ll):
 def test_small_enum_keeps_its_abi(enums_ll):
     line = _define(enums_ll.read_text(), "small")
     assert "sret(" not in line and re.search(r"define\b[^@]*Option\$i64", line), line
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_fn_field_of_a_large_returner_has_the_sret_byval_type(ritz1_bin, tmp_path_factory, compiler):
+    """`Maker`'s fn fields are the sret / byval pointer types of `slot`,
+    `weigh_slot`, `hold` and `held_tag`, though each field was lowered before
+    the type it names had a body."""
+    text = _program_ll(compiler, "fn_fields", tmp_path_factory).read_text()
+    body = re.search(r'^%"?(?:struct\.[\w.]*\.)?Maker"? = type \{(.*)\}$', text, re.MULTILINE)
+    assert body, text[:3000]
+    fields = body.group(1).strip()
+    if compiler == "ritz1_bootstrap":   # opaque pointers carry no fn type
+        assert fields == "ptr, ptr, ptr, ptr", fields
+        return
+    slot_t = r'%"?(?:enum\.[\w.]*\.)?Slot"?'
+    held_t = r'%"?(?:struct\.[\w.]*\.)?Held"?'
+    assert re.fullmatch(
+        rf"void \({slot_t}\*, i64\)\*, i64 \({slot_t}\*\)\*, "
+        rf"void \({held_t}\*, i64\)\*, i64 \({held_t}\*\)\*", fields), fields
 
 
 @pytest.mark.integration
