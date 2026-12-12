@@ -50,9 +50,6 @@ class MonoInferMixin:
         self.var_types = {}
         self._tuple_lit_names = set()
         self._infer_ret_type = fn.ret_type
-        # In a generic body an argument's type names the body's own params:
-        # its static calls are left to each instance's slot.
-        self._infer_in_generic = bool(fn.type_params or impl_type_params)
         self._static_call_types: Dict[int, rast.Type] = {}
         # The slot each args-less generic struct literal fills, by id (§9.2):
         # filled top-down here and by _mark_lit_slots, read by
@@ -370,10 +367,10 @@ class MonoInferMixin:
         is the slot's u8.  The slot, a typed let's, the fn's return type, a
         param's, binds through the method's return type, so `-> Result<Cell<T>,
         E>` into a `Result<Cell<u8>, E>` is Cell<u8>.  Bound, the receiver is
-        the instance, as if written `Cell<u8>.mk(200)`.  Unbound, or bound two
-        ways, the call is left as written, for the emitter to refuse at it."""
-        if self._infer_in_generic:
-            return
+        the instance, as if written `Cell<u8>.mk(200)`.  In a generic body
+        the instance names the body's own params (`Sync<A>.new(out)`), and
+        each specialisation substitutes them.  Unbound, or bound two ways, the
+        call is left as written, for the emitter to refuse at it."""
         found = self._generic_static_method(call)
         if found is None:
             return

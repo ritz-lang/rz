@@ -26,7 +26,7 @@ once the next frame is due too. The output's first frame is media time 0.
 
 | Module | API |
 |---|---|
-| `vidz.player` | `player_open(src, out) -> Result<Player, PlayError>`; `play(@&player, @&screen, @&log) -> Result<Summary, PlayError>`; the traits `AudioOut` (queue, queued, wait, finish; with `media.clock.Clock`), `Screen` (show) and `PlayLog` (shown, dropped) |
+| `vidz.player` | `Player.open(src, out) -> Result<Player, PlayError>`; `play(@&player, @&screen, @&log) -> Result<Summary, PlayError>`; the traits `AudioOut` (queue, queued, wait, finish; with `media.clock.Clock`), `Screen` (show) and `PlayLog` (shown, dropped) |
 | `vidz.pcm_feed` | `PcmFeed.new(@format)`: 8- or 16-bit PCM at any rate the resampler takes, mono or stereo, to 48 kHz stereo s16 (`push`, `flush`) |
 | `vidz.frame` | `blit(@image, pixels, stride)` into a surface buffer; `frame_sum(@image)`, the checksum the gate compares |
 

@@ -1278,11 +1278,12 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         # params don't line up, so the slots go unjudged.
         skip = 1 if fn_sig.params and fn_sig.params[0][0] == 'self' else 0
         self._callees[id(expr)] = (fn_sig, skip)
+        arg_types = []
         for i, arg in enumerate(expr.args):
             at = i + skip
             lent = at in fn_sig.lent or at >= len(fn_sig.params) or not own_method
             self._arg_depth += 1
-            self._infer_into(arg, None if lent else fn_sig.params[at][1])
+            arg_types.append(self._infer_into(arg, None if lent else fn_sig.params[at][1]))
             self._arg_depth -= 1
             if at in fn_sig.lent:
                 self._forget_local_ref(arg)
@@ -1294,27 +1295,12 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
 
         if fn_sig.ret_type is None:
             return rast.NamedType(expr.span, 'void', [])
+        if type_receiver is not None and own_method and not skip:
+            receiver = self._static_call_instance(fn_sig, receiver, expr, arg_types)
         return self._method_ret(fn_sig, receiver, own_method)
 
     # `o.is_some()` and kin: bool, lowered by the emitter itself.
     BUILTIN_PREDICATES = {'Option': ('is_some', 'is_none'), 'Result': ('is_ok', 'is_err')}
-
-    def _method_ret(self, fn_sig, receiver: rast.Type, own_method: bool) -> rast.Type:
-        """`fn_sig`'s return type for a method call on `receiver` (AGAST
-        #3554): `Self` is the receiver, and a generic receiver's type args
-        substitute the impl's type params (an impl method)."""
-        ret = fn_sig.ret_type
-        if isinstance(ret, rast.NamedType) and ret.name == 'Self' and not ret.args:
-            return receiver
-        if not isinstance(receiver, rast.NamedType):
-            return ret
-        if own_method:
-            params = [] if fn_sig.type_params else fn_sig.owner_params
-        else:
-            params = []
-        if params and len(params) == len(receiver.args):
-            return TypeSubstitution(dict(zip(params, receiver.args))).apply(ret)
-        return ret
 
     def _builtin_generic_method_ret(self, receiver: rast.Type,
                                     method: str) -> Optional[rast.Type]:
