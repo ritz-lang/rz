@@ -626,6 +626,24 @@ def _compile_harness(
     return None
 
 
+PREBUILT_OBJECTS_ENV = "RZ_PREBUILT_OBJECTS"
+
+
+def _prebuilt_objects() -> dict:
+    """Objects `rz test` already compiled for this file's modules: the
+    manifest named by RZ_PREBUILT_OBJECTS, one `<source>\t<object>` per line.
+    A module listed here is linked from its object, not compiled again."""
+    manifest = os.environ.get(PREBUILT_OBJECTS_ENV, "")
+    if not manifest or not Path(manifest).is_file():
+        return {}
+    objects = {}
+    for line in Path(manifest).read_text().splitlines():
+        src, sep, obj = line.partition("\t")
+        if sep and Path(obj).is_file():
+            objects[str(Path(src).resolve())] = obj
+    return objects
+
+
 def _cas_enabled() -> bool:
     return os.environ.get(NO_CAS_ENV, "") in ("", "0")
 
@@ -1115,7 +1133,7 @@ def build_test_binary(source_path: str, tmpdir: str,
     runner_plan = _package_plan(runner_sources, runner_deps, RITZUNIT_ROOT, compiler,
                                 decided=test_plan.swaps)
 
-    ll_cache = {}
+    ll_cache = _prebuilt_objects()
     _compiled, error = compile_dependencies(
         test_plan.compiled(dep_files), tmpdir, ll_cache,
         dependencies=dependencies, project_root=project_root, compiler=compiler)
