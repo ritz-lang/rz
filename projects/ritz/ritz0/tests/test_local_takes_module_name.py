@@ -55,7 +55,8 @@ RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 # Every row compiles beside this module, as `pm`.
-_MODULE = "pub const MK: i32 = 7\npub var MG: i32 = 7\npub enum MC\n    MR\n    MS\n"
+_MODULE = ("pub const MK: i32 = 7\npub var MG: i32 = 7\npub enum MC\n    MR\n    MS\n"
+           "pub fn mf() -> Option<i32>\n    None\n")
 
 # name -> (what it is, the declarations that make it one, or an import)
 _OWNERS = {
@@ -196,6 +197,25 @@ KEPT = {
     "fn_valued_param_calls": (
         "fn a() -> i32\n    5\nfn g(k: fn() -> i32) -> i32\n    k()\n"
         "fn main() -> i32\n    g(a)\n", 5),
+    # ...and its call is typed by the local, not by the fn it shadows:
+    # a match on it, a `?` on it, in a generic's instance, over an imported fn.
+    "fn_valued_local_types_its_call": (
+        "fn k() -> Option<i32>\n    None\nfn a() -> Result<i32, i32>\n    Ok(5)\n"
+        "fn main() -> i32\n    let k: fn() -> Result<i32, i32> = a\n    match k()\n"
+        "        Ok(n) => n\n        Err(e) => e\n", 5),
+    "fn_valued_param_types_its_try": (
+        "fn k() -> Option<i32>\n    None\nfn a() -> Result<i32, i32>\n    Ok(5)\n"
+        "fn g(k: fn() -> Result<i32, i32>) -> Result<i32, i32>\n    let n: i32 = k()?\n"
+        "    Ok(n + 1)\nfn main() -> i32\n    match g(a)\n        Ok(n) => n\n"
+        "        Err(e) => e\n", 6),
+    "fn_valued_local_types_its_call_in_an_instance": (
+        "fn k() -> Option<i32>\n    None\nfn a() -> Result<i32, i32>\n    Ok(5)\n"
+        "fn g<T>(t: T) -> i32\n    let k: fn() -> Result<i32, i32> = a\n    match k()\n"
+        "        Ok(n) => n\n        Err(e) => e\nfn main() -> i32\n    g<i32>(1)\n", 5),
+    "fn_valued_local_over_an_imported_fn": (
+        "import pm { mf }\nfn a() -> Result<i32, i32>\n    Ok(5)\n"
+        "fn main() -> i32\n    let mf: fn() -> Result<i32, i32> = a\n    match mf()\n"
+        "        Ok(n) => n\n        Err(e) => e\n", 5),
     "the_fn_still_calls_elsewhere": (
         "fn k() -> i32\n    7\nfn g() -> i32\n    let k: i32 = 3\n    k\n"
         "fn main() -> i32\n    k() * 10 + g()\n", 73),
