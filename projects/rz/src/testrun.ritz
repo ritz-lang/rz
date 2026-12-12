@@ -26,11 +26,12 @@ import ritzlib.strview { StrView }
 import ritzlib.toml { TomlDocument }
 import lib.manifest { Manifest, ManifestError, manifest_load }
 import lib.manifest_types { Package }
-import src.args { Args }
+import src.args { Args, TestTier, test_tier_named }
 import src.deps { dependency_order }
 import src.known_failures { KnownEntry, summarize_gate, test_excuses }
 import src.proc { run_inherited_env }
-import src.test_discovery { TestError, discover_test_files }
+import src.test_discovery { SpecError, TestError, declared_spec_tests,
+                            discover_test_files, select_spec_files }
 import src.test_report { FileOutcome, FileStatus, file_outcome, read_outcome,
                          summary_of }
 import src.workspace { discover_projects }
@@ -58,6 +59,15 @@ fn discovery_failure(e: @TestError) -> i32
     let msg: String = e.message()
     eprint("error: {msg}\n")
     1
+
+fn spec_failure(e: @SpecError) -> i32
+    let msg: String = e.message()
+    eprint("error: {msg}\n")
+    1
+
+fn unknown_tier(name: StrView) -> i32
+    eprint("Error: --tier takes train or spec, not '{name}'\n")
+    2
 
 fn sweep_failure(msg: String) -> i32
     eprint("{msg}\n")
@@ -380,11 +390,28 @@ fn run_files(pkg_dir: StrView, compiler: StrView, no_cache: bool,
     print("{summary}\n")
     all_passed
 
+# The spec tier, after the build: only the `[test] spec` files, and no fuzz
+# replay, benches, test.sh or ticket pin. A package with no spec list passes
+# on its build alone.
+fn run_spec_files(pkg_dir: StrView, compiler: StrView, debug_keep: bool,
+                  no_cache: bool, update_snapshots: bool, env_kvs: @Vec<String>,
+                  doc: @TomlDocument, discovered: @Vec<String>) -> i32
+    let spec: Vec<String> = declared_spec_tests(doc)
+    if spec.len == 0
+        print("  spec tier: no [test] spec list, build only\n")
+        return finish(true, debug_keep)
+    let selected: Vec<String> = match select_spec_files(pkg_dir, discovered, @spec)
+        Ok(s) => s
+        Err(e) => return spec_failure(@e)
+    finish(run_files(pkg_dir, compiler, no_cache, update_snapshots, env_kvs,
+                     @selected),
+           debug_keep)
+
 # Run one package's tests with native orchestration and the R7 stub's build.
 # Prints the same lines as `build.py test <pkg>` and returns its exit status.
 fn run_project(pkg_dir: StrView, compiler: StrView, release: bool,
                debug_keep: bool, no_cache: bool, update_snapshots: bool,
-               env_kvs: @Vec<String>) -> i32
+               tier: TestTier, env_kvs: @Vec<String>) -> i32
     var all_passed: bool = true
 
     let manifest: Manifest = match manifest_load(pkg_dir)
@@ -408,6 +435,11 @@ fn run_project(pkg_dir: StrView, compiler: StrView, release: bool,
     let files: Vec<String> = match discover_test_files(pkg_dir, pkg, doc)
         Ok(f) => f
         Err(e) => return discovery_failure(@e)
+
+    match tier
+        Spec => return run_spec_files(pkg_dir, compiler, debug_keep, no_cache,
+                                      update_snapshots, env_kvs, doc, @files)
+        Train => pass
 
     var tests_found: bool = false
 
@@ -472,7 +504,7 @@ fn resolve_package(arg: StrView) -> Option<String>
 
 # `rz test --all`: the serial sweep, with the native runner and the
 # known-failures gate.
-fn test_all(args: Args) -> i32
+fn test_all(args: Args, tier: TestTier) -> i32
     let compiler: StrView = args.compiler.unwrap_or("ritz1")
     let projects: Vec<String> = match discover_projects()
         Ok(p) => p
@@ -495,7 +527,8 @@ fn test_all(args: Args) -> i32
         print("{RULE}\n")
         let rc: i32 = run_project(pkg_dir.as_view(), compiler,
                                   args.release_mode, args.debug_keep,
-                                  args.no_cache, args.update_snapshots, @env_kvs)
+                                  args.no_cache, args.update_snapshots, tier,
+                                  @env_kvs)
         if rc != 0
             failed.push(string_from(project))
             print("✗ {project}: tests failed (exit {rc})\n")
@@ -503,7 +536,7 @@ fn test_all(args: Args) -> i32
     summarize_gate(@failed, @known, @ran, compiler)
 
 # `rz test [PROJECT]`: resolve, then run this package's tests.
-fn test_one(args: Args) -> i32
+fn test_one(args: Args, tier: TestTier) -> i32
     let arg: StrView = args.project.unwrap_or("")
     let pkg_dir: String = match resolve_package(arg)
         Some(d) => d
@@ -512,7 +545,8 @@ fn test_one(args: Args) -> i32
     let env_kvs: Vec<String> = test_env_kvs(abs_dir.as_view())
     let compiler: StrView = args.compiler.unwrap_or("ritz1")
     run_project(abs_dir.as_view(), compiler, args.release_mode,
-                args.debug_keep, args.no_cache, args.update_snapshots, @env_kvs)
+                args.debug_keep, args.no_cache, args.update_snapshots, tier,
+                @env_kvs)
 
 # `rz test`: dispatch on --all / a project, with rz0's errors and statuses.
 pub fn cmd_test(args: Args) -> i32
@@ -526,9 +560,15 @@ pub fn cmd_test(args: Args) -> i32
             eprint("Error: --survey is not in rz yet; run it with ./rz0\n")
             return 1
         None => pass
+    let tier: TestTier = match args.tier
+        Some(name) =>
+            match test_tier_named(name)
+                Some(t) => t
+                None => return unknown_tier(name)
+        None => TestTier.Train
     if args.all_projects
-        return test_all(args)
+        return test_all(args, tier)
     if args.project.is_none()
         eprint("Error: Specify a project or use --all\n")
         return 1
-    test_one(args)
+    test_one(args, tier)

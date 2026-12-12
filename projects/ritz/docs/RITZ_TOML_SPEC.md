@@ -182,6 +182,7 @@ Test discovery. `rz test` always runs test/*.ritz, the package's own test_*.ritz
 | Key | Type | Default | Read by | Description |
 |---|---|---|---|---|
 | `sources` | string list |  | `projects/ritz/manifest.py _declared_test_source_files` | Extra directories searched (recursively) for `[[test]]` modules. |
+| `spec` | string list |  | `projects/ritz/manifest.py spec_test_files` | The package's happy-path test files, relative to the package: all that `rz test --tier spec` runs after the build. Each must be one of the test files discovery finds, or the tier fails naming it. Without this key the spec tier only builds the package. |
 
 ## rz.toml
 

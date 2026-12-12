@@ -349,8 +349,16 @@ PACKAGE_SCHEMA = Table(
                 "sources": Value(STRING_LIST, "Extra directories searched "
                                  "(recursively) for `[[test]]` modules.",
                                  (f"{MANIFEST_PY}::_declared_test_source_files",)),
+                "spec": Value(STRING_LIST, "The package's happy-path test "
+                              "files, relative to the package: all that "
+                              "`rz test --tier spec` runs after the build. "
+                              "Each must be one of the test files discovery "
+                              "finds, or the tier fails naming it. Without "
+                              "this key the spec tier only builds the package.",
+                              (f"{MANIFEST_PY}::spec_test_files",)),
             },
-            read_by=(f"{MANIFEST_PY}::_declared_test_source_files",)),
+            read_by=(f"{MANIFEST_PY}::_declared_test_source_files",
+                     f"{MANIFEST_PY}::spec_test_files")),
     },
     moved_from={(): {"sources": _MOVED_SOURCES},
                 ("build",): {"sources": _MOVED_SOURCES}})
@@ -1365,6 +1373,36 @@ def _declared_test_source_files(pkg_dir: Path, config: dict) -> list[Path]:
             if any(line.strip() == "[[test]]" for line in text.splitlines()):
                 found.append(f)
     return found
+
+
+class SpecTestError(Exception):
+    """A `[test] spec` entry that is not one of the package's test files."""
+
+    def __init__(self, rel: str):
+        self.rel = rel
+        super().__init__(f"[test] spec lists `{rel}`, which is not one of "
+                         f"this package's test files")
+
+
+def spec_test_files(pkg_dir: Path, config: dict) -> list[Path] | None:
+    """The `[test] spec` files `rz test --tier spec` runs, in discovery order;
+    None when the package lists none (the spec tier only builds it).
+
+    Every listed path must be a discovered test file: a renamed or deleted
+    test raises SpecTestError instead of silently leaving the tier.
+    """
+    test_cfg = config.get("test")
+    listed = test_cfg.get("spec", []) if isinstance(test_cfg, dict) else []
+    if not listed:
+        return None
+    discovered = discover_test_files(pkg_dir, config)
+    wanted = set()
+    for rel in listed:
+        path = pkg_dir / rel
+        if path not in discovered:
+            raise SpecTestError(rel)
+        wanted.add(path)
+    return [f for f in discovered if f in wanted]
 
 
 # ---------------------------------------------------------------------------

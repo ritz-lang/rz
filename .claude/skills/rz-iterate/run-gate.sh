@@ -18,6 +18,8 @@
 #   RZ_GATE_DIR    where logs and slot locks go  (default: ~/dev/ritz-lang/gate-logs)
 #   RZ_GATE_POLL   seconds between slot polls    (default: 20; tests use less)
 #   RZ_GATE_TRAIN  1 = a merge-train gate        (train.sh gate sets it)
+#   RZ_GATE_TIER   spec|train|release            (default: spec for a room
+#                                                 gate, train for a train's)
 #   RZ_GATE_TRAIN_HOLD  seconds a .train-reserved holds room gates (default 600)
 #   RZ_GATE_STARVE seconds a room gate waits before it goes ahead of the
 #                  merge trains (default 2700; AGAST #3578)
@@ -195,6 +197,12 @@
 #     the first free k, with its own checkout, and the log's STRAGGLER line
 #     names the unit it stepped around.  An active unit of any of those
 #     names is a gate of this name still running, and refuses the start.
+#   * the tier: a room gate runs ci-local's `spec` tier, the
+#     specs' happy-day steps and each package's spec-listed tests, so a room
+#     hears back in minutes; the train's gate runs the `train` tier, every
+#     regression step, before anything reaches main.  RZ_GATE_TIER names
+#     another (a room after a train-tier quote: train).  The header's TIER=
+#     line says which tier a log's verdict is for.
 #   * D-state host check (AGAST #6088): a process in D state for over
 #     RZ_GATE_DSTATE_MAX seconds is a kernel wait that is not coming back (a
 #     sync(2) queued behind a wedged WSL drvfs mount held every later sync
@@ -247,7 +255,7 @@ if [[ "${1:-}" == "--wait" ]]; then
     rc="$(sed -n 's/^EXIT=//p' "$LOG" | tail -1)"
     # First, apart from the tail below: they come before any of the output.
     grep '^NOT IN COMMIT ' "$LOG" || true
-    grep -E '^(SHA|SLOT|EXIT)=|Stage [0-9]:|passed|FATAL|Failed build|SETUP ERROR|step\(s\) failed|^PKG ' "$LOG" | tail -20
+    grep -E '^(SHA|SLOT|TIER|EXIT)=|Stage [0-9]:|passed|FATAL|Failed build|SETUP ERROR|step\(s\) failed|^PKG ' "$LOG" | tail -20
     exit "$rc"
 fi
 
@@ -276,6 +284,12 @@ rz_host_env_load || exit 2
 # fetches and unpacks it once; the gate seeds from the shared cache.
 TOOLCHAIN_PUBLISH_DIR="${RZ_TOOLCHAIN_PUBLISH_DIR:-${HOST_ENV[RZ_TOOLCHAIN_PUBLISH_DIR]:-}}"
 TOOLCHAIN_URL="${RZ_TOOLCHAIN_URL:-${HOST_ENV[RZ_TOOLCHAIN_URL]:-}}"
+# The tier (see the header).
+if [[ "${RZ_GATE_TRAIN:-0}" == 1 ]]; then TIER="${RZ_GATE_TIER:-train}"; else TIER="${RZ_GATE_TIER:-spec}"; fi
+case "$TIER" in
+    spec|train|release) ;;
+    *) echo "error: RZ_GATE_TIER must be spec, train or release: '$TIER'" >&2; exit 2 ;;
+esac
 # Slots, and how many of them only train gates take (AGAST #4031).
 SLOT_CFG="$(rz_gate_slots)" || exit 2
 read -r SLOTS TSLOTS <<<"$SLOT_CFG"
@@ -521,7 +535,7 @@ esac
 # red train is fixed in one round.  RZ_GATE_FAIL_FAST=1 stops at the first.
 FAIL_FAST=""
 [[ "${RZ_GATE_FAIL_FAST:-0}" == 1 ]] && FAIL_FAST="--fail-fast"
-CMD="${RZ_GATE_CMD:-rm -rf projects/ritz/.regression projects/ritz/ritz1/build && make -C projects/ritz ci-local ARGS=\"${FAIL_FAST:+$FAIL_FAST }--parallel ${BASE:+--diff-base $BASE }${COMPILER_GATE:+$COMPILER_GATE }${TOOLCHAIN_JOBS}\"}"
+CMD="${RZ_GATE_CMD:-rm -rf projects/ritz/.regression projects/ritz/ritz1/build && make -C projects/ritz ci-local ARGS=\"--tier $TIER ${FAIL_FAST:+$FAIL_FAST }--parallel ${BASE:+--diff-base $BASE }${COMPILER_GATE:+$COMPILER_GATE }${TOOLCHAIN_JOBS}\"}"
 UNIT="ritz-gate-$NAME"
 PROBE="${RZ_GATE_PROBE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)/projects/ritz/tools/exec_tmpdir.py}"
 
@@ -610,7 +624,7 @@ else
 fi
 # The jobs this gate runs and why the bootstrap jobs are in or out (AGAST
 # #5476); the classifier's reason lines follow.
-printf 'JOBS=%s\nCOMPILER=%s\n' "$TOOLCHAIN_JOBS" "$COMPILER_SCOPE" >> "$LOG"
+printf 'JOBS=%s\nCOMPILER=%s\nTIER=%s\n' "$TOOLCHAIN_JOBS" "$COMPILER_SCOPE" "$TIER" >> "$LOG"
 [[ -z "$COMPILER_NOTE" ]] || printf '%s\n' "$COMPILER_NOTE" >> "$LOG"
 
 # Source files the room's worktree has and the commit doesn't (AGAST #3559).

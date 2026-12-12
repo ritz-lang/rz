@@ -21,7 +21,8 @@ from typing import Optional
 import bounded_run
 from build_pipeline import (RITZ0, build_package, relay_compiler_warnings,
                             test_env_for_files)
-from manifest import discover_test_files, plan_binaries, wants_convenience_link
+from manifest import (discover_test_files, plan_binaries, spec_test_files,
+                      wants_convenience_link)
 
 
 _HARNESS_SUMMARY = re.compile(r"(\d+) passed, (\d+) failed(?:, (\d+) errored)?(?:, (\d+) skipped)?")
@@ -608,20 +609,46 @@ def run_test_sh(pkg_dir: Path, compiler: str) -> bool:
     return False
 
 
+def run_spec_tests(pkg_dir: Path, config: dict, compiler: str,
+                   run_dir: Path, use_cache: bool,
+                   update_snapshots: bool) -> bool:
+    """The spec tier, after the build: only the `[test] spec` files, and no
+    fuzz replay, benches, test.sh or ticket pin. A package with no spec list
+    passes on its build alone."""
+    files = spec_test_files(pkg_dir, config)
+    if files is None:
+        print("  spec tier: no [test] spec list, build only")
+        return True
+    print(f"  🧪 Running {len(files)} .ritz test file(s)...")
+    test_env = test_env_for_files(use_cache)
+    timeout = per_file_timeout()
+    t0 = time.perf_counter()
+    outcomes = [run_test_file(t, run_dir, test_env, timeout, compiler,
+                              update_snapshots)
+                for t in files]
+    suite_ms = int(round((time.perf_counter() - t0) * 1000))
+    print(summarize_file_outcomes(outcomes, suite_ms=suite_ms))
+    return all(o["status"] == "pass" for o in outcomes)
+
+
 def run_tests(pkg_dir: Path, config: dict, compiler: str = "ritz0",
               run_dir: Optional[Path] = None, use_cache: bool = True,
-              update_snapshots: bool = False) -> bool:
+              update_snapshots: bool = False, tier: str = "train") -> bool:
     """Run tests for a package with `compiler`, with cwd `run_dir`
-    (test_run_dir; default pkg_dir).
+    (test_run_dir; default pkg_dir). `tier="spec"` runs only the
+    `[test] spec` files (run_spec_tests).
 
     Every test binary is built by `compiler`: the test file in test mode,
     its dependencies and ritzunit (AGAST #1908). Before that, ritz1 had no
     test mode and its files were reported as NOT run (#1500): a ritz1 run
     must never fall back to ritz0.
     """
+    run_dir = run_dir or pkg_dir
+    if tier == "spec":
+        return run_spec_tests(pkg_dir, config, compiler, run_dir, use_cache,
+                              update_snapshots)
     all_passed = True
     tests_found = False
-    run_dir = run_dir or pkg_dir
 
     ritz_tests = discover_test_files(pkg_dir, config)
 

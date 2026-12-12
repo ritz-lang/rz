@@ -379,7 +379,7 @@ def test_gate_runner_runs_every_job_to_the_end():
     cmd_line = next(line for line in gate.read_text().splitlines()
                     if line.startswith("CMD="))
     assert "--fail-fast" not in cmd_line, cmd_line
-    assert "ci-local ARGS=\\\"${FAIL_FAST:+$FAIL_FAST }" in cmd_line, cmd_line
+    assert "ci-local ARGS=\\\"--tier $TIER ${FAIL_FAST:+$FAIL_FAST }" in cmd_line, cmd_line
 
 
 def test_gate_runner_runs_build_all_test_all_and_bootstrap():
@@ -1382,13 +1382,16 @@ def test_the_pre_pass_hands_out_the_costliest_files_first(likely, capsys):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("history", [None, "{not json", '{"files": []}'])
-def test_without_a_usable_cost_history_the_order_is_the_selections(likely, history):
-    if history is not None:
-        likely.history.write_text(history)
-    assert ci_local.main(GATE) == 0
-    assert ("ADDOPTS=[--maxfail=1 --only-file=test_a.py "
-            "--only-file=emitter/test_b.py]") in _prepass_addopts(likely)
+def test_without_a_usable_cost_history_the_order_is_the_selections(likely):
+    log = likely.history.parent / "log"
+    for history in (None, "{not json", '{"files": []}'):
+        likely.history.unlink(missing_ok=True)
+        log.unlink(missing_ok=True)
+        if history is not None:
+            likely.history.write_text(history)
+        assert ci_local.main(GATE) == 0
+        assert ("ADDOPTS=[--maxfail=1 --only-file=test_a.py "
+                "--only-file=emitter/test_b.py]") in _prepass_addopts(likely), history
 
 
 @pytest.mark.integration
@@ -1529,6 +1532,137 @@ jobs:
 
 
 # --------------------------------------------------------------------------
+# The spec tier.  A room's fast gate: the train tier minus the
+# regression-only steps, which main.yml marks in their `if:` with
+# SPEC_MARKER, and `rz test --all --tier spec` for the package sweep.
+# --------------------------------------------------------------------------
+
+# Every step a spec-tier gate runs, setup steps aside: the specs' happy-day
+# cases (smoke, ritz1's bootstrap and fixed point, doc examples, example
+# suites, the bootstrap matrix, ritz1's unit suites, ritzlib, each package's
+# spec-listed tests, one OS image and its Tier-1 boot, the smoke stack and
+# the tools/ suite with its ratchets).  A new step joins the spec tier unless
+# it is marked, so this list is the review point for that choice.
+SPEC_TIER_STEPS = [
+    ("build-all", "Seed the toolchain job's build"),
+    ("build-all", "Build workspace"),
+    ("build-all", "Smoke stack (start every server and CLI, real requests)"),
+    ("build-all", "Build ritz1_bootstrap for Harland (the initramfs's /bin/ritz1_bootstrap)"),
+    ("build-all", "Build the OS image"),
+    ("build-all", "Boot harland under OVMF (native + GRUB-EFI, init Tier-1 suite)"),
+    ("test-all", "Seed the toolchain job's build"),
+    ("test-all", "Test workspace"),
+    ("tools-tests", "tools/ unit tests"),
+    ("toolchain", "Smoke"),
+    ("toolchain", "Python dependencies match requirements.lock"),
+    ("toolchain", "The compiler gate (does this push move the compiler closure?)"),
+    ("toolchain", "The toolchain key"),
+    ("toolchain", "Build ritz1_bootstrap + ritz1"),
+    ("toolchain", "Fixed point (ritz1 rebuilds itself byte for byte)"),
+    ("toolchain", "Build the native rz (rz, rz.harland)"),
+    ("toolchain", "Hand the toolchain build to the jobs that need it"),
+    ("compiler-suites", "Seed the toolchain job's build"),
+    ("compiler-suites", "Documentation examples compile"),
+    ("compiler-suites", "Manifest spec matches schema"),
+    ("compiler-suites", "Example [[test]] suites"),
+    ("compiler-suites", "ritz1 unit suites"),
+    ("compiler-suites", "Documentation examples compile (ritz1_bootstrap + ritz1)"),
+    ("compiler-suites", "Bootstrap chain + regression matrix"),
+    ("selfhosted-build", "Seed the toolchain job's build"),
+    ("selfhosted-build", "ritzlib tests (ritz1_bootstrap + ritz1)"),
+    ("ritz0-os", "Seed the toolchain job's build"),
+]
+
+
+def test_main_yml_declares_the_spec_tier(capsys):
+    """The spec tier is read from main.yml's `if:`, as the release tier is,
+    and the marker is a GitHub expression too: a `tier: spec` dispatch skips
+    the same steps.  Each tier runs every step of the one below it."""
+    steps = ci_local.load_steps()
+    gate = [(s.job, s.name) for s in steps
+            if s.job in ci_local.GATE_JOBS and not s.is_setup
+            and not ci_local.tier_skips(s, "spec")]
+    assert gate == SPEC_TIER_STEPS
+    marked = [s for s in steps if ci_local.SPEC_MARKER in s.if_]
+    assert [s.name for s in marked] == [
+        s.name for s in steps if ci_local.is_regression_only(s)]
+    # A release-only step is out of the spec tier already; marking it too
+    # would make its `if:` say two things.
+    assert not any(ci_local.is_release_only(s) for s in marked)
+    wf = yaml.safe_load(ci_local.WORKFLOW.read_text())
+    on = wf.get("on", wf.get(True))
+    assert on["workflow_dispatch"]["inputs"]["tier"]["options"] == list(ci_local.TIERS)
+    spec, release = ci_local.SPEC_MARKER, ci_local.RELEASE_MARKER
+
+    def row(cond: str, tier: str, skipped: bool) -> None:
+        assert ci_local.tier_skips(step_if(cond), tier) is skipped
+
+    assert_rows(row, [
+        ("unmarked in spec", ("", "spec", False)),
+        ("regression in spec", (spec, "spec", True)),
+        ("regression in train", (spec, "train", False)),
+        ("regression in release", (spec, "release", False)),
+        ("release in spec", (release, "spec", True)),
+        ("release in train", (release, "train", True)),
+        ("release in release", (release, "release", False)),
+    ])
+    assert ci_local.main(["--list"]) == 0
+    out = capsys.readouterr().out
+    assert "E2E valet command line  (regression)" in out
+    assert "Build workspace  (regression)" not in out
+
+
+def step_if(cond: str) -> ci_local.Step:
+    return ci_local.Step(job="j", name="n", run="true", workdir=".", if_=cond)
+
+
+def spec_workflow() -> str:
+    return f"""\
+jobs:
+  alpha:
+    steps:
+      - name: Spec step
+        env:
+          {ci_local.TIER_ENV}: ${{{{ github.event.inputs.tier || 'train' }}}}
+        run: echo "spec:${ci_local.TIER_ENV}" >> log
+      - name: Regression step
+        if: ${{{{ {ci_local.SPEC_MARKER} }}}}
+        run: echo regression >> log
+"""
+
+
+@pytest.mark.integration
+def test_spec_tier_skips_the_regression_steps_and_tests_the_spec_lists(
+        tmp_path, monkeypatch, capsys):
+    wf = tmp_path / "main.yml"
+    wf.write_text(spec_workflow())
+    log = tmp_path / "log"
+    # Test workspace's own command, with a stub `./rz` that records its argv:
+    # the spec tier asks rz for each package's spec-listed tests.
+    sweep = next(s for s in ci_local.load_steps()
+                 if s.job == "test-all" and s.name == "Test workspace")
+    rz = tmp_path / "rz"
+    rz.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > argv\n')
+    rz.chmod(0o755)
+    for tier, expect in (("spec", ["--tier", "spec"]), ("train", []), ("release", [])):
+        env = {**os.environ, **sweep.env, ci_local.TIER_ENV: tier, "RZ_GATE_JOBS": "3"}
+        subprocess.run(["bash", "-e", "-o", "pipefail", "-c", sweep.run],
+                       cwd=tmp_path, env=env, check=True)
+        argv = (tmp_path / "argv").read_text().split()
+        assert argv == ["test", "--all", "--compiler", "ritz1", *expect, "-j", "3"], tier
+    monkeypatch.setattr(ci_local, "WORKFLOW", wf)
+    monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
+    assert ci_local.main(["--job", "alpha", "--tier", "spec"]) == 0
+    # Each step sees the tier it runs in, not the workflow's expression.
+    assert log.read_text().split() == ["spec:spec"]
+    out = capsys.readouterr().out
+    assert "skipped (spec tier; --tier train to include):" in out
+    assert "[alpha] Regression step" in out
+    assert ci_local.main(["--job", "alpha"]) == 0
+    assert log.read_text().split() == ["spec:spec", "spec:train", "regression"]
+
+
+# --------------------------------------------------------------------------
 # AGAST #4027 (Aaron 2026-11-18): a gate that knows its base skips "ritz0 unit
 # tests" when tools/ritz0_scope.py finds no change that can reach it.  Never
 # silently: the SKIPPED line names the inputs and the base.  No --diff-base
@@ -1596,14 +1730,12 @@ def test_without_a_diff_base_nothing_is_scoped(scope, capsys):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("argv", [
-    GATE + ["--skip", "ritz0 unit tests"],
-    ["--fail-fast", "--job", "build-all"],
-])
-def test_no_scope_check_when_the_step_would_not_run(scope, argv):
+def test_no_scope_check_when_the_step_would_not_run(scope):
     scope.set_verdict(True)
-    assert ci_local.main(argv + ["--diff-base", BASE]) == 0
-    assert scope.calls == []
+    for argv in (GATE + ["--skip", "ritz0 unit tests"],
+                 ["--fail-fast", "--job", "build-all"]):
+        assert ci_local.main(argv + ["--diff-base", BASE]) == 0
+        assert scope.calls == [], argv
 
 
 @pytest.mark.integration

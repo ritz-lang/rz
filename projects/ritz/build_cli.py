@@ -18,7 +18,8 @@ from build_pipeline import (BUILD_JOBS_ENV, EXIT_SETUP, RITZ0, ROOT, build_packa
                             get_build_cache, get_output_dir, invoked_package_path)
 from build_testrun import (run_test_sh, run_tests, test_run_dir, unit_bench,
                            unit_file, unit_fuzz, unit_plan)
-from manifest import (StrayTestsDirError, find_all_packages, find_package_at, find_package_by_name_or_path,
+from manifest import (SpecTestError, StrayTestsDirError, find_all_packages, find_package_at,
+                      find_package_by_name_or_path,
                       find_packages, get_build_profile, plan_binaries)
 
 # The `--compiler` values the CLI accepts (AGAST #5068): ritz0 (the Python
@@ -166,6 +167,7 @@ def cmd_test(args):
     profile_name = "release" if getattr(args, 'release', False) else None
     compiler = getattr(args, 'compiler', 'ritz0')
     update_snapshots = getattr(args, 'update_snapshots', False)
+    tier = getattr(args, 'tier', 'train')
 
     # Rewriting snapshots is a reviewed, per-package act, and the parallel
     # --all units each own a different scratch state file; refuse rather than
@@ -244,7 +246,7 @@ def cmd_test(args):
             print(f"📦 {config['package']['name']} (test-only)")
             if not run_tests(pkg_dir, config, compiler,
                              run_dir=run_dir(pkg_dir, config, invoked), use_cache=use_cache,
-                             update_snapshots=update_snapshots):
+                             update_snapshots=update_snapshots, tier=tier):
                 all_passed = False
         else:
             # Normal package: build then test
@@ -265,7 +267,7 @@ def cmd_test(args):
                 all_passed = False
             elif not run_tests(pkg_dir, config, compiler,
                                run_dir=run_dir(pkg_dir, config, invoked), use_cache=use_cache,
-                               update_snapshots=update_snapshots):
+                               update_snapshots=update_snapshots, tier=tier):
                 all_passed = False
 
     if keep_artifacts:
@@ -485,6 +487,9 @@ def build_parser():
                              help="Disable build cache (always rebuild)")
     test_parser.add_argument("--update-snapshots", action="store_true",
                              help="Rewrite changed snapshot files instead of failing")
+    test_parser.add_argument("--tier", choices=["train", "spec"], default="train",
+                             help="train (default): every test; spec: the build "
+                                  "and only the [test] spec files")
     test_parser.add_argument("--compiler", type=normalize_compiler,
                              choices=list(COMPILER_CHOICES), default="ritz0",
                              help="Which compiler to use (default: ritz0). ritz1_bootstrap is the "
@@ -554,7 +559,7 @@ def main():
         # file:line, not a traceback: the manifest is the user's to fix.
         print(f"error: {e}", file=sys.stderr)
         return 1
-    except StrayTestsDirError as e:
+    except (StrayTestsDirError, SpecTestError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
 

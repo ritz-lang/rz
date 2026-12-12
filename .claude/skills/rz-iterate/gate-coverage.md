@@ -15,7 +15,19 @@ release-only steps — the full ritz0 unit suite (its
 likely-first pre-pass still runs), the ritz0/key seed cross-check (#5073)
 and the bootstrap from the tree's release seed (#5074). A tag or release runs
 the `release` tier (`--tier release`, or main.yml's tag trigger), which adds
-those three back. So:
+those three back. A room gate runs the `spec` tier instead (run-gate.sh's
+`TIER=`; `RZ_GATE_TIER` overrides): the train tier minus the
+regression-only steps, each marked in main.yml with `if: ...
+github.event.inputs.tier != 'spec'` (ci_local's `SPEC_MARKER`, read like the
+release marker, so a `tier: spec` dispatch skips the same steps). It keeps
+smoke, ritz1's build and fixed point, the doc examples, the example suites,
+the bootstrap matrix, ritz1's unit suites, ritzlib's tests, `rz build --all`,
+the smoke stack, one OS image and its Tier-1 boot, the tools/ suite and its
+ratchets, and `rz test --all --tier spec`: each package's `[test] spec` files
+(a package without one is build-only). It drops the E2E and feature boots,
+the valet E2Es, the differentials, the parity sweeps and the builder-matrix
+suites. `test_ci_local.py`'s `SPEC_TIER_STEPS` lists the spec tier step by
+step; an unmarked new step joins it. The spec tier never gates a train. So:
 
 | main.yml job | before merge | after merge (CI) |
 |---|---|---|
