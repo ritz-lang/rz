@@ -63,7 +63,7 @@ import term.font { Face, ScreenFaces }
 import term.zoom { zoom_step }
 import types.id { SurfaceId }
 import types.picture { Picture }
-import types.rect { Rect }
+import types.rect { Point, Rect }
 import wm.iris_panel { Panel, panel_paint }
 import wm.launcher { Launcher, Msg }
 import wm.layout { Place }
@@ -138,6 +138,7 @@ pub struct Workspace
     buttons: u32
     grabbed: bool
     pointer_seen: bool
+    hover: Option<SurfaceId>    # the pane the pointer last entered by moving
     cursor: Cursor          # the arrow on the frame and what it covers
     panda_on: bool          # the shell asked for the panda window
     shm: *u8                # the ivshmem window, null until mapped
@@ -203,6 +204,7 @@ impl Workspace
             buttons: 0,
             grabbed: false,
             pointer_seen: false,
+            hover: None,
             cursor: Cursor.new(),
             panda_on: false,
             shm: 0 as *u8,
@@ -240,6 +242,10 @@ impl Workspace
     fn cycle_focus(self: @&Workspace)
         if self.tiling.focus_next()
             self.retile()
+
+    # The pane that takes typed keys, or None when the shown desktop is empty.
+    pub fn focused_surface(self: @Workspace) -> Option<SurfaceId>
+        self.tiling.focused()
 
     # The index of the pane that takes typed keys, or None when the shown
     # desktop is empty.
@@ -594,6 +600,9 @@ impl Workspace
 
     fn apply_update(self: @&Workspace, update: PointerUpdate)
         self.pointer_seen = true
+        let was_x: i64 = self.pointer_x
+        let was_y: i64 = self.pointer_y
+        var clicked: bool = false
         match update
             MovedTo(x, y) =>
                 self.pointer_x = axis_pixel(self.axis_x.min, self.axis_x.max, x, self.width as i32) as i64
@@ -601,11 +610,61 @@ impl Workspace
             MovedBy(dx, dy) =>
                 self.pointer_x = clamp_i64(self.pointer_x + dx as i64, 0, self.width - 1)
                 self.pointer_y = clamp_i64(self.pointer_y + dy as i64, 0, self.height - 1)
-            Pressed(button) => self.buttons = self.buttons | button_bit(button)
+            Pressed(button) =>
+                self.buttons = self.buttons | button_bit(button)
+                clicked = true
             Released(button) => self.buttons = without_bit(self.buttons, button_bit(button))
             Wheel(_) => pass
         self.dirty = true
+        if clicked
+            self.focus_under_pointer()
+        else if self.pointer_x != was_x or self.pointer_y != was_y
+            self.hover_under_pointer()
         self.deliver_pointer()
+
+    # The pane under the pointer: floating panes first, then the tiles.
+    fn pane_under_pointer(self: @Workspace) -> Option<SurfaceId>
+        let at: Point = Point.new(self.pointer_x as i32, self.pointer_y as i32)
+        let places: Vec<Place> = self.tiling.places()
+        var i: i64 = places.len()
+        while i > 0
+            i -= 1
+            let place: Place = places.get(i)
+            if place.visible() and place.rect().contains_point(at)
+                return Some(place.surface())
+        None
+
+    # The pointer moved: entering a pane other than the last one it entered
+    # focuses that pane. Only motion gets here, so a layout change or a new
+    # pane under a still pointer never takes the focus, and Alt+Tab holds
+    # until the pointer crosses into another pane.
+    fn hover_under_pointer(self: @&Workspace)
+        let under: Option<SurfaceId> = self.pane_under_pointer()
+        let entered: bool = match under
+            Some(surface) =>
+                match self.hover
+                    Some(last) => last.raw() != surface.raw()
+                    None => true
+            None => false
+        self.hover = under
+        if entered
+            self.focus_pane_under(under)
+
+    # A press focuses the pane it lands on.
+    fn focus_under_pointer(self: @&Workspace)
+        let under: Option<SurfaceId> = self.pane_under_pointer()
+        self.hover = under
+        self.focus_pane_under(under)
+
+    # Focus `under`, unless the launcher is up: it holds the keyboard.
+    fn focus_pane_under(self: @&Workspace, under: Option<SurfaceId>)
+        if self.launcher.is_shown()
+            return
+        match under
+            Some(surface) =>
+                if self.tiling.focus_on(surface)
+                    self.retile()
+            None => pass
 
     fn deliver_pointer(self: @&Workspace)
         if not self.panda_on
