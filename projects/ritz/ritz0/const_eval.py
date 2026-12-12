@@ -121,6 +121,11 @@ class ConstEvaluator:
             return 1 if expr.value else 0
 
         elif isinstance(expr, rast.Cast):
+            # The value is kept through an integer cast; one to a float makes
+            # the expression a float one (evaluate_float's).
+            if getattr(expr.target, 'name', None) in ('f32', 'f64'):
+                raise ConstEvalError(
+                    "Cast to a float type in an integer constant expression")
             return self.evaluate(expr.expr)
 
         elif isinstance(expr, rast.Ident):

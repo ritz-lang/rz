@@ -527,11 +527,36 @@ fn main() -> i32
     return 42
 """
 
+# A float payload of `Some(..)`, and an `unwrap_or` default, f64 and f32,
+# given by an if over float arms.  ritz1 read the if's double phi as an i64
+# and `sitofp`'d it.
+PAYLOAD_SLOT = """\
+import ritzlib.option
+
+fn f(neg: bool, x: f64) -> Option<f64>
+    Some(if neg then 0.0 - x else x)
+
+fn h(neg: bool, x: f32) -> Option<f32>
+    Some(if neg then 0.0 - x else x)
+
+fn main() -> i32
+    if f(true, 2.5).unwrap_or(0.0) != -2.5 or f(false, 2.5).unwrap_or(0.0) != 2.5
+        return 1
+    if h(true, 1.5).unwrap_or(0.0) != -1.5
+        return 2
+    let none: Option<f64> = None
+    let c: i32 = 0
+    if none.unwrap_or(if c == 0 then 4.0 else 5.0) != 4.0
+        return 4
+    return 42
+"""
+
 SLOTS = [
     pytest.param(RETURN_SLOT, id="return-slot"),
     pytest.param(TAIL_SLOT, id="tail-slot"),
     pytest.param(PARAM_SLOT, id="param-slot"),
     pytest.param(STMT_IF_SLOT, id="stmt-if-slot"),
+    pytest.param(PAYLOAD_SLOT, id="payload-slot"),
 ]
 
 # R43a: an arm whose type is not exact in the slot is refused as lossy, in

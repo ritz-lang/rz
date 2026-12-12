@@ -400,14 +400,90 @@ pub fn main() -> i32
         return 3
     return 1
 """,
-    # ritz0 alone folds a float const naming another const, mixing in an
-    # integer literal or negating a group (test_const_eval.py): ritz1 emits
-    # those operands with the wrong LLVM type.
     "f32_float_product": """\
 const G: f32 = 1.25 * 2.0
 
 pub fn main() -> i32
     if G == 2.5
+        return 3
+    return 1
+""",
+    # A folded literal is the nearest double, as a run-time literal is: 0.07
+    # and 123.456 are not m / 10 / 10 / ...
+    "float_literal_rounds_to_nearest": """\
+const A: f64 = 0.07
+const B: f64 = 123.456 * 1.0
+const C: f64 = 0.123456789
+
+pub fn main() -> i32
+    let a: f64 = 0.07
+    let b: f64 = 123.456
+    let c: f64 = 0.123456789
+    if A == a and B == b and C == c
+        return 3
+    return 1
+""",
+    # A float const naming another float const folds at f64 with it.
+    "float_names_float_const": """\
+const PX_PER_IN: f64 = 96.0
+const PX_PER_CM: f64 = PX_PER_IN / 2.54
+
+pub fn main() -> i32
+    if PX_PER_CM > 37.795 and PX_PER_CM < 37.796
+        return 3
+    return 1
+""",
+    # Names a float const declared later, so it folds on demand.
+    "float_names_later_float_const": """\
+const HALF: f64 = FULL * 0.5
+
+const FULL: f64 = 3.0
+
+pub fn main() -> i32
+    if HALF == 1.5
+        return 3
+    return 1
+""",
+    # An integer literal or integer const in a float expression converts.
+    "float_mixes_int_literal": """\
+const G: f64 = 96.0 - 2
+
+pub fn main() -> i32
+    if G == 94.0
+        return 3
+    return 1
+""",
+    "float_mixes_int_const": """\
+const N: i32 = 2
+const PX_PER_IN: f64 = 96.0
+const G: f64 = PX_PER_IN - N
+
+pub fn main() -> i32
+    if G == 94.0
+        return 3
+    return 1
+""",
+    "float_negates_group": """\
+const G: f64 = -(96.0 - 2) * 0.5
+
+pub fn main() -> i32
+    if G == -47.0
+        return 3
+    return 1
+""",
+    "float_parenthesised_sum": """\
+const G: f32 = (0.5 + 0.25)
+
+pub fn main() -> i32
+    if G == 0.75
+        return 3
+    return 1
+""",
+    "float_of_int_cast": """\
+const G: f64 = 3 as f64 / 2
+
+pub fn main() -> i32
+    if G == 1.5
         return 3
     return 1
 """,
@@ -470,6 +546,39 @@ const K: i32 = 1 / 0
 
 pub fn main() -> i32
     return K
+""",
+        1,
+    ),
+    # A float const that does not fold: a call, a cycle through float consts,
+    # a zero divisor.
+    "float_call": (
+        """\
+fn half() -> f64
+    return 0.5
+
+const K: f64 = half() * 2.0
+
+pub fn main() -> i32
+    return K as i32
+""",
+        4,
+    ),
+    "float_mutual_reference": (
+        """\
+const K: f64 = J * 2.0
+const J: f64 = K + 1.0
+
+pub fn main() -> i32
+    return K as i32
+""",
+        1,
+    ),
+    "float_divide_by_zero": (
+        """\
+const K: f64 = 1.0 / (2.0 - 2.0)
+
+pub fn main() -> i32
+    return K as i32
 """,
         1,
     ),
@@ -539,6 +648,23 @@ def test_ritz0_rejects_non_constant_initializer(tmp_path, name):
     assert not ll.exists(), f"ritz0 wrote IR for {name!r}"
     assert "Traceback" not in out, out[-2000:]
     assert re.search(rf"main\.ritz:{line}:\d+.*'K'", out), out[-2000:]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
+@pytest.mark.parametrize("name", sorted(n for n in NON_CONSTANT if n.startswith("float_")))
+def test_ritz1_rejects_non_constant_float_initializer(request, tmp_path, compiler, name):
+    """A float const ritz1 can't fold is a located error naming it, no IR."""
+    request.getfixturevalue("ritz1_bin")
+    program, line = NON_CONSTANT[name]
+    src = tmp_path / "main.ritz"
+    src.write_text(program)
+    ll = tmp_path / "main.ll"
+    comp = _compile(compiler, src, ll, tmp_path)
+    out = comp.stdout + comp.stderr
+    assert comp.returncode != 0, f"{compiler} accepted {name!r}:\n{out[-1000:]}"
+    assert not ll.exists(), f"{compiler} wrote IR for {name!r}"
+    assert re.search(rf"main\.ritz:{line}:\d+: error: const 'K' .*constant float expression", out), out[-2000:]
 
 
 @pytest.mark.integration

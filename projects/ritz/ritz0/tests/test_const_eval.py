@@ -187,6 +187,12 @@ class TestFloatConstEvaluation:
         assert evaluator.evaluate_float(parse_expr("PX_PER_IN / 2.54")) == 96.0 / 2.54
         assert evaluator.evaluate_float(parse_expr("PX_PER_IN - N")) == 94.0
 
+    @pytest.mark.parametrize("source", ["3 as f64 / 2", "7 as f32"])
+    def test_integer_evaluate_refuses_a_cast_to_float(self, source):
+        """`3 as f64 / 2` is 1.5, not the integer division a fold kept."""
+        with pytest.raises(ConstEvalError, match="float"):
+            ConstEvaluator().evaluate(parse_expr(source))
+
     def test_integer_evaluate_still_refuses_floats(self):
         """An integer const's initializer may not hold a float."""
         with pytest.raises(ConstEvalError, match="FloatLit"):
