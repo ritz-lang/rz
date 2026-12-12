@@ -51,6 +51,14 @@ class MonoRewriteMixin:
                 rewritten = copy.copy(item)
                 rewritten.type = self._rewrite_type(item.type)
                 new_items.append(rewritten)
+            elif isinstance(item, rast.TypeAlias):
+                # An alias of a generic instance names the specialised struct
+                # as a global's type does; left as written, a nested
+                # `type X = S<N<R>, C>` missed `S$N_R$C` (the global fell back
+                # to `i8`).
+                rewritten = copy.copy(item)
+                rewritten.target = self._rewrite_type(item.target)
+                new_items.append(rewritten)
             else:
                 new_items.append(item)
 

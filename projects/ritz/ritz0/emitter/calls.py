@@ -765,7 +765,7 @@ class CallEmitter:
                 is_static_call = True
             # First check ritz_types for the original Ritz type (preserves signedness)
             elif name in self.ritz_types:
-                ritz_type = self.ritz_types[name]
+                ritz_type = resolve_alias_in(self.ritz_types[name], self.type_aliases)
                 if isinstance(ritz_type, rast.NamedType):
                     if ritz_type.args:
                         type_name = self._get_specialized_type_name(ritz_type)
@@ -854,7 +854,7 @@ class CallEmitter:
             type_name = enum_name
 
         if type_name is None:
-            inferred = self._infer_ritz_type(expr.expr)
+            inferred = resolve_alias_in(self._infer_ritz_type(expr.expr), self.type_aliases)
             if isinstance(inferred, rast.NamedType):
                 if inferred.args:
                     type_name = self._get_specialized_type_name(inferred)

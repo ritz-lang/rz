@@ -73,6 +73,35 @@ PROGRAMS = {
                       "    if gi.pad + gi.v != 10\n        return 3\n"
                       "    if gn.nic.v.base != 1099511627776\n        return 4\n"
                       "    if gn.pad + gn.nic.pad != 7\n        return 5\n    return 0\n"),
+    # A `type` alias of a generic instance names the same layout wherever it
+    # stands.  Each program spells the instance only through the alias.
+    # Global: field read, then a method call through the global.
+    "alias_global": (_P + "impl<T> P<T>\n    fn sum(self: *P<T>) -> T\n        return self.pad + self.v\n\n"
+                     "type X = P<i64>\n\nvar g: X\n\n" + _MAIN
+                     + "    g.pad = 3\n    g.v = 1099511627776\n"
+                     "    if g.v != 1099511627776\n        return 1\n"
+                     "    if g.sum() != 1099511627779\n        return 2\n    return 0\n"),
+    # A local of the alias, a parameter, and a struct field.
+    "alias_local_param_field": (_P + "type X = P<i64>\n\nstruct W\n    pad: i64\n    x: X\n\n"
+                                "fn rd(x: *X) -> i64\n    return x.v\n\n"
+                                + _MAIN + "    var l: X\n    l.pad = 1\n    l.v = 1099511627776\n"
+                                "    if l.v != 1099511627776\n        return 1\n"
+                                "    if rd(@l) != 1099511627776\n        return 2\n"
+                                "    var w: W\n    w.x.v = 1099511627776\n"
+                                "    if w.x.v != 1099511627776\n        return 3\n    return 0\n"),
+    # An array of the alias, global.
+    "alias_global_array": (_P + "type X = P<i64>\n\nvar ga: [2]X\n\n" + _MAIN
+                           + "    ga[1].v = 1099511627776\n"
+                           "    if ga[1].v != 1099511627776\n        return 1\n    return 0\n"),
+    # A nested generic argument through the alias: the alias's instance names
+    # another instance (netd's `NetSvc<E1000eNic<MmioRegs>, ...>`).
+    "alias_global_nested": ("struct R\n    base: u64\n\nstruct N<R>\n    pad: i64\n    r: R\n\n"
+                            "struct S<A, B>\n    pad: i64\n    nic: A\n    clk: B\n\nstruct C\n    t: i64\n\n"
+                            "impl<R> N<R>\n    fn up(self: *N<R>) -> i64\n        return self.pad\n\n"
+                            "type X = S<N<R>, C>\n\nvar g: X\n\n" + _MAIN
+                            + "    g.nic.pad = 7\n    g.nic.r.base = 1099511627776\n"
+                            "    if g.nic.r.base != 1099511627776\n        return 1\n"
+                            "    if g.nic.up() != 7\n        return 2\n    return 0\n"),
     # An array of a generic struct, global.
     "array": (_P + "var ga: [2]P<i64>\n\n" + _MAIN
               + "    ga[1].v = 1099511627776\n    ga[0].v = 5\n"
