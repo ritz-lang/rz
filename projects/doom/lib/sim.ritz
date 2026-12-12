@@ -20,6 +20,9 @@ import lib.wad
 const PLAYER_RADIUS: f64 = 16.0
 const PLAYER_HEIGHT: i64 = 56
 const MAX_STEP: i64 = 24
+const GRAVITY: i64 = FRAC
+const VIEW_HEIGHT: i64 = 41 * FRAC      # the eye above the feet, 16.16
+const HARD_LANDING: i64 = 8 * FRAC      # a fall faster than this dips the view
 const USE_RANGE: f64 = 64.0
 const MELEE_RANGE2: f64 = 4096.0
 const MISSILE_RANGE: f64 = 2048.0
@@ -119,6 +122,10 @@ struct Player
     attacker: Option<i64>       # the monster that last hurt the player
     firing: bool
     gun: Psprite                # the weapon in hand, as drawn
+    z: i64                      # the feet, 16.16 (x and y are too)
+    mom_z: i64
+    view_height: i64            # the eye above the feet, easing to VIEW_HEIGHT
+    view_delta: i64
 
 # The running level. `tic` is the whole 35 Hz step.
 pub struct World
@@ -231,6 +238,39 @@ fn lowest_neighbor(sector: i64, lines: @Vec<Line>, sides: @Vec<Side>, sectors: @
         return sectors.get(sector).ceil_h
     low - 4
 
+# The floor of `sector`, 0 for none.
+fn floor_of(sectors: @Vec<Sector>, sector: i64) -> i64
+    if sector < 0 or sector >= sectors.len
+        return 0
+    sectors.get(sector).floor_h
+
+# The sector holding map point `px`, `py`: the one on the point's side of the
+# nearest linedef. -1 when the map has no usable line.
+fn sector_at(verts: @Vec<Vertex>, lines: @Vec<Line>, sides: @Vec<Side>, sectors: @Vec<Sector>,
+             px: f64, py: f64) -> i64
+    var best: f64 = 1000000000.0
+    var found: i64 = -1
+    for i in 0..lines.len
+        let line = lines.get(i)
+        if line.v1 < 0 or line.v2 < 0 or line.v1 >= verts.len or line.v2 >= verts.len
+            continue
+        let a = verts.get(line.v1)
+        let b = verts.get(line.v2)
+        let d2: f64 = dist2_seg(px, py, a.x as f64, a.y as f64, b.x as f64, b.y as f64)
+        if d2 >= best
+            continue
+        let along_y: f64 = ((b.x - a.x) as f64) * (py - (a.y as f64))
+        let along_x: f64 = ((b.y - a.y) as f64) * (px - (a.x as f64))
+        let cross: f64 = along_y - along_x
+        var side: i64 = line.side0
+        if cross >= 0.0 and line.side1 >= 0
+            side = line.side1
+        let sec: i64 = side_sector(sides, sectors, side)
+        if sec >= 0
+            best = d2
+            found = sec
+    found
+
 fn build_doors(lines: @Vec<Line>, sides: @Vec<Side>, sectors: @Vec<Sector>) -> Result<Vec<Door>, WadError>
     var doors: Vec<Door> = vec_new<Door>()
     for i in 0..lines.len
@@ -257,7 +297,7 @@ fn build_doors(lines: @Vec<Line>, sides: @Vec<Side>, sectors: @Vec<Sector>) -> R
             return Err(WadError.NoMem)
     Ok(doors)
 
-fn fresh_player(x: i64, y: i64, angle: u32) -> Player
+fn fresh_player(x: i64, y: i64, angle: u32, floor: i64) -> Player
     Player {
         x: x,
         y: y,
@@ -276,6 +316,10 @@ fn fresh_player(x: i64, y: i64, angle: u32) -> Player
         attacker: None,
         firing: false,
         gun: Psprite.raised(Weapon.Pistol),
+        z: floor * FRAC,
+        mom_z: 0,
+        view_height: VIEW_HEIGHT,
+        view_delta: 0,
     }
 
 fn world_from_loaded(src: Loaded) -> Result<World, WadError>
@@ -287,7 +331,10 @@ fn world_from_loaded(src: Loaded) -> Result<World, WadError>
     let base_items: Vec<Item> = copy_vec<Item>(@src.items)?
     let doors: Vec<Door> = build_doors(@src.lines, @src.sides, @src.sectors)?
     let base_doors: Vec<Door> = copy_vec<Door>(@doors)?
-    let player: Player = fresh_player(src.player_x, src.player_y, src.player_angle)
+    let start: i64 = sector_at(@src.verts, @src.lines, @src.sides, @src.sectors,
+                               map_of(src.player_x), map_of(src.player_y))
+    let player: Player = fresh_player(src.player_x, src.player_y, src.player_angle,
+                                      floor_of(@src.sectors, start))
     Ok(World {
         verts: src.verts,
         lines: src.lines,
@@ -328,6 +375,29 @@ impl World
 
     pub fn player_y(self: @World) -> i64
         self.player.y
+
+    # The feet, 16.16.
+    pub fn player_z(self: @World) -> i64
+        self.player.z
+
+    # The eye, 16.16: the feet plus the view height.
+    pub fn eye_z(self: @World) -> i64
+        self.player.z + self.player.view_height
+
+    # The sector holding map point `px`, `py`, or -1.
+    pub fn sector_at(self: @World, px: f64, py: f64) -> i64
+        sector_at(@self.verts, @self.lines, @self.sides, @self.sectors, px, py)
+
+    # The floor, in map units, under map point `px`, `py`.
+    pub fn floor_at(self: @World, px: f64, py: f64) -> i64
+        floor_of(@self.sectors, self.sector_at(px, py))
+
+    # The floor monster `index` stands on, in map units; 0 for none.
+    pub fn monster_floor(self: @World, index: i64) -> i64
+        if index < 0 or index >= self.monsters.len
+            return 0
+        let m = self.monsters.get(index)
+        self.floor_at(map_of(m.x), map_of(m.y))
 
     pub fn player_angle(self: @World) -> u32
         self.player.angle
@@ -505,6 +575,8 @@ impl World
         self.player.y = y * FRAC
         self.player.angle = angle
         self.player.mom = Momentum.still()
+        self.player.z = self.floor_at(map_of(self.player.x), map_of(self.player.y)) * FRAC
+        self.player.mom_z = 0
 
     # The level again, from the player start, as a new game.
     pub fn revive(self: @&World)
@@ -515,7 +587,7 @@ impl World
     pub fn line_solid(self: @World, index: i64) -> bool
         if index < 0 or index >= self.lines.len
             return true
-        self.impassable(self.lines.get(index))
+        self.impassable(self.lines.get(index), self.player.z)
 
     # One 35 Hz step from `cmd`.
     pub fn tic(self: @&World, cmd: Command)
@@ -534,6 +606,8 @@ impl World
         self.player.mom.thrust(self.player.angle, cmd)
         self.move_player()
         self.player.mom.rub(cmd)
+        self.fall_to_floor()
+        self.ease_view()
         self.pickups()
         if cmd.use and not self.use_down
             self.use_lines()
@@ -550,6 +624,38 @@ impl World
             self.player_noise(Sfx.PlayerDeath)
         else if self.player.health < unhurt
             self.player_noise(Sfx.PlayerPain)
+
+    # P_ZMovement for the player: gravity pulls the feet down to the floor of
+    # the sector they stand in, and a floor above them lifts them at once.
+    fn fall_to_floor(self: @&World)
+        let floor: i64 = self.floor_at(map_of(self.player.x), map_of(self.player.y)) * FRAC
+        self.player.z += self.player.mom_z
+        if self.player.z <= floor
+            if self.player.mom_z < 0 - HARD_LANDING
+                self.player.view_delta = self.player.mom_z >> 3
+            self.player.mom_z = 0
+            self.player.z = floor
+        else if self.player.mom_z == 0
+            self.player.mom_z = 0 - GRAVITY * 2
+        else
+            self.player.mom_z -= GRAVITY
+
+    # P_CalcHeight's easing: the eye settles back to VIEW_HEIGHT after a
+    # landing pressed it down.
+    fn ease_view(self: @&World)
+        var height: i64 = self.player.view_height + self.player.view_delta
+        if height > VIEW_HEIGHT
+            height = VIEW_HEIGHT
+            self.player.view_delta = 0
+        if height < VIEW_HEIGHT / 2
+            height = VIEW_HEIGHT / 2
+            if self.player.view_delta <= 0
+                self.player.view_delta = 1
+        if self.player.view_delta != 0
+            self.player.view_delta += FRAC / 4
+            if self.player.view_delta == 0
+                self.player.view_delta = 1
+        self.player.view_height = height
 
     fn tick_doors(self: @&World)
         for i in 0..self.doors.len
@@ -629,7 +735,7 @@ impl World
     fn blocked(self: @World, px: f64, py: f64) -> bool
         for i in 0..self.lines.len
             let line = self.lines.get(i)
-            if self.near_line(line, px, py) and self.impassable(line)
+            if self.near_line(line, px, py) and self.impassable(line, self.player.z)
                 return true
         false
 
@@ -643,7 +749,9 @@ impl World
         let d2: f64 = dist2_seg(px, py, a.x as f64, a.y as f64, b.x as f64, b.y as f64)
         d2 < PLAYER_RADIUS * PLAYER_RADIUS
 
-    fn impassable(self: @World, line: Line) -> bool
+    # `foot` is the 16.16 height of the feet that would cross: a floor more
+    # than MAX_STEP above them blocks.
+    fn impassable(self: @World, line: Line, foot: i64) -> bool
         if line.side1 < 0
             return true
         if (line.flags & 1) != 0
@@ -662,7 +770,7 @@ impl World
             bot = sb.floor_h
         if top - bot < PLAYER_HEIGHT
             return true
-        bot > MAX_STEP
+        bot * FRAC - foot > MAX_STEP * FRAC
 
     fn pickups(self: @&World)
         let px: f64 = map_of(self.player.x)
@@ -849,7 +957,7 @@ impl World
         var best: f64 = MISSILE_RANGE
         for i in 0..self.lines.len
             let line = self.lines.get(i)
-            if not self.impassable(line)
+            if not self.impassable(line, 0)
                 continue
             match self.ray_line(px, py, dx, dy, line)
                 Some(t) =>
@@ -1112,9 +1220,10 @@ impl World
         true
 
     fn point_hits_wall(self: @World, px: f64, py: f64, radius: f64) -> bool
+        let foot: i64 = self.floor_at(px, py) * FRAC
         for i in 0..self.lines.len
             let line = self.lines.get(i)
-            if not self.impassable(line)
+            if not self.impassable(line, foot)
                 continue
             if line.v1 < 0 or line.v2 < 0
                 continue
@@ -1132,7 +1241,7 @@ impl World
         let dy: f64 = y1 - y0
         for i in 0..self.lines.len
             let line = self.lines.get(i)
-            if not self.impassable(line)
+            if not self.impassable(line, 0)
                 continue
             match self.ray_line(x0, y0, dx, dy, line)
                 Some(t) =>
