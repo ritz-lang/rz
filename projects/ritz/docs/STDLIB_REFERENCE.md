@@ -3070,7 +3070,8 @@ struct Stat
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `sys_exit` | `fn(status: i32)` | Exit process |
+| `sys_exit` | `fn(status: i32)` | Exit this thread |
+| `exit_process` | `fn(status: i32)` | Exit the process, including its other threads |
 | `sys_getpid` | `fn() -> i32` | Get PID |
 | `sys_getppid` | `fn() -> i32` | Get parent PID |
 | `sys_getuid` | `fn() -> i32` | Get UID |
@@ -3442,7 +3443,9 @@ bytes: the physical address, the size, the pitch and the pixel format. It
 does not map the frame. `fb_map` maps it and returns the user address.
 `fb_epoch` packs the owner count above the map count. `ivshmem_map` maps
 PCI 1af4:1110 BAR 2, write-back, and returns the user address and the byte
-count.
+count. `gpu_submit` posts one virtio-gpu control command. `gpu_map` maps
+one blob that process created and returns the user address of its first
+byte and the blob's length.
 
 **Targets**: Linux has no display and no such device, so each of these is
 `Err(NoSys)`.
@@ -3462,6 +3465,8 @@ fn mode_width() -> i32
 | `fb_map` | `fn() -> Result<u64, Errno>` | The frame's user address. `Perm` without the display capability, `Other(19)` when no display is published, `NoMem` when a page cannot be mapped. The kernel console stops drawing until this process exits |
 | `fb_epoch` | `fn() -> Result<u64, Errno>` | Owners in the high 32 bits and maps in the low 32. The kernel answers that word, not an errno |
 | `ivshmem_map` | `fn() -> Result<IvshmemMap, Errno>` | The shared window. `Other(19)` when the device or BAR 2 is absent, `Inval` when the BAR is not page-aligned or shorter than a page, `NoMem` when a page table is full, `Other(14)` when the kernel cannot write the record. The syscall answers 0; the address is in the record |
+| `gpu_submit` | `fn([u8], [u8]) -> Result<(), Errno>` | One virtio-gpu control command. The kernel reads the command and writes the response. `Inval` when the command is empty, either buffer is longer than 512 bytes, or the command is not one allowed Venus command, `Perm` without the GPU capability or for an id this process does not own, `NoMem` when the id table is full, `Other(19)` when no virtio-gpu is up, `Io` when the device does not answer, `Other(14)` when the command is not readable or the response is not writable. The syscall answers 0. A device error is 0 as well: its code is in the response, and the id is not recorded |
+| `gpu_map` | `fn(u32) -> Result<GpuHostMap, Errno>` | One blob this process created. The address comes from the process's mmap cursor. `Perm` without the GPU capability or when that blob is not mapped, `Other(19)` when the device or its host window is absent, `Inval` when the window cannot hold the blob, `NoMem` when the address space or a page table cannot hold it, `Other(14)` when the kernel cannot write the record. The syscall answers 0; the address is in the record |
 
 ### ipc
 

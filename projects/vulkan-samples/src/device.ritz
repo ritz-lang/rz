@@ -1,0 +1,166 @@
+# device: where a sample's shaders go.
+#
+# The Indium run speaks to the GPU. A test uses Recorder, which keeps the
+# bytes it was given. A device copies shader and vertex bytes before the
+# call returns; the caller may free them.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import kind { Stage }
+
+# Why a sample did not run.
+pub enum RunError
+    UnknownSample(StrView)      # no catalog id by this name
+    Unreadable(StrView)         # the shader path that could not be read
+    BadShader(StrView)          # the path whose bytes are not SPIR-V
+    Rejected(String)            # the device's own reason
+    BadCatalog                  # a table range does not match its kind
+
+impl RunError
+    # One line naming the failure.
+    pub fn describe(self: RunError) -> String
+        var out: String = string_new()
+        match self
+            UnknownSample(id) => format_into(@&out, "unknown sample {id}")
+            Unreadable(path) => format_into(@&out, "cannot read shader {path}")
+            BadShader(path) => format_into(@&out, "not SPIR-V: {path}")
+            Rejected(reason) => format_into(@&out, "device rejected the sample: {reason.as_view()}")
+            BadCatalog => format_into(@&out, "catalog range does not match the sample")
+        out
+
+# What the device produced. `pixels` is RGBA8, `width` by `height`, empty
+# when the sample did not draw. `compute` is the storage buffer after the
+# last dispatch, empty when the sample did not dispatch.
+pub struct Frame
+    width: i64
+    height: i64
+    pixels: Vec<u8>
+    compute: Vec<u8>
+
+# An empty frame. The recorder returns one; a plain sample does too.
+pub fn frame_empty() -> Frame
+    Frame {
+        width: 0,
+        height: 0,
+        pixels: vec_new<u8>(),
+        compute: vec_new<u8>(),
+    }
+
+# One submitted module. `at`/`len` index the device's byte arena.
+pub struct RecordedModule
+    stage: Stage
+    at: i64
+    len: i64
+
+# One draw, dispatch, ray trace or mesh launch, in submission order.
+pub enum RecordOp
+    Draw
+        vert: i64
+        frag: i64
+        count: i64
+        at: i64
+        len: i64
+    Dispatch
+        comp: i64
+        x: i64
+        y: i64
+        z: i64
+    Trace(i64)
+    Mesh(i64)
+
+# A device that remembers every submission and runs nothing.
+pub struct Recorder
+    sample: StrView
+    ended: bool
+    bytes: Vec<u8>
+    modules: Vec<RecordedModule>
+    ops: Vec<RecordOp>
+
+impl Recorder
+    # A recorder with nothing submitted.
+    pub fn new() -> Recorder
+        Recorder {
+            sample: "",
+            ended: false,
+            bytes: vec_new<u8>(),
+            modules: vec_new<RecordedModule>(),
+            ops: vec_new<RecordOp>(),
+        }
+
+    # The bytes of recorded module `index` (unchecked).
+    pub fn module_bytes(self: @Recorder, index: i64) -> Span<u8>
+        let module: RecordedModule = self.modules.get(index)
+        let all: Span<u8> = span_from_vec<u8>(@self.bytes)
+        all.slice(module.at, module.at + module.len)
+
+    # `len` bytes of the arena at `at`.
+    pub fn bytes_at(self: @Recorder, at: i64, len: i64) -> Span<u8>
+        let all: Span<u8> = span_from_vec<u8>(@self.bytes)
+        all.slice(at, at + len)
+
+# The GPU a sample runs on. Recorder is the test's; the host link is the
+# other. Shader and vertex spans are only valid for the call.
+pub trait Device
+    fn begin_sample(self: @&Self, id: StrView) -> Result<(), RunError>
+    fn shader_module(self: @&Self, stage: Stage, code: [u8]) -> Result<i64, RunError>
+    fn draw(self: @&Self, vert: i64, frag: i64, vertices: [u8], count: i64) -> Result<(), RunError>
+    fn dispatch(self: @&Self, comp: i64, x: i64, y: i64, z: i64) -> Result<(), RunError>
+    fn trace(self: @&Self, raygen: i64) -> Result<(), RunError>
+    fn mesh(self: @&Self, shader: i64) -> Result<(), RunError>
+    fn end_sample(self: @&Self) -> Result<Frame, RunError>
+    fn device_name(self: @&Self) -> StrView
+
+impl Device for Recorder
+    fn begin_sample(self: @&Recorder, id: StrView) -> Result<(), RunError>
+        self.sample = id
+        self.ended = false
+        self.bytes = vec_new<u8>()
+        self.modules = vec_new<RecordedModule>()
+        self.ops = vec_new<RecordOp>()
+        Ok(())
+
+    fn shader_module(self: @&Recorder, stage: Stage, code: [u8]) -> Result<i64, RunError>
+        let at: i64 = self.bytes.len
+        if not self.bytes.push_span(code)
+            return Err(RunError.Rejected(string_from("out of memory")))
+        let handle: i64 = self.modules.len
+        let module: RecordedModule = RecordedModule { stage: stage, at: at, len: code.len }
+        if not self.modules.push(module)
+            return Err(RunError.Rejected(string_from("out of memory")))
+        Ok(handle)
+
+    fn draw(self: @&Recorder, vert: i64, frag: i64, vertices: [u8], count: i64) -> Result<(), RunError>
+        let at: i64 = self.bytes.len
+        if not self.bytes.push_span(vertices)
+            return Err(RunError.Rejected(string_from("out of memory")))
+        let op: RecordOp = RecordOp.Draw { vert: vert, frag: frag, count: count, at: at, len: vertices.len }
+        if not self.ops.push(op)
+            return Err(RunError.Rejected(string_from("out of memory")))
+        Ok(())
+
+    fn dispatch(self: @&Recorder, comp: i64, x: i64, y: i64, z: i64) -> Result<(), RunError>
+        let op: RecordOp = RecordOp.Dispatch { comp: comp, x: x, y: y, z: z }
+        if not self.ops.push(op)
+            return Err(RunError.Rejected(string_from("out of memory")))
+        Ok(())
+
+    fn trace(self: @&Recorder, raygen: i64) -> Result<(), RunError>
+        if not self.ops.push(RecordOp.Trace(raygen))
+            return Err(RunError.Rejected(string_from("out of memory")))
+        Ok(())
+
+    fn mesh(self: @&Recorder, shader: i64) -> Result<(), RunError>
+        if not self.ops.push(RecordOp.Mesh(shader))
+            return Err(RunError.Rejected(string_from("out of memory")))
+        Ok(())
+
+    fn end_sample(self: @&Recorder) -> Result<Frame, RunError>
+        self.ended = true
+        Ok(frame_empty())
+
+    fn device_name(self: @&Recorder) -> StrView
+        "recorder"

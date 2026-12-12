@@ -1,0 +1,1304 @@
+# spirv: enough of a SPIR-V module to bind the descriptors it declares.
+#
+# The walk follows the words of the shader the catalog ships. A binding is
+# one descriptor the pipeline layout has to provide. Push constants are a
+# flag, not a binding. A physical storage pointer is reported so the device
+# can write a real address into that push constant.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import kind { Stage }
+
+const SPIRV_MAGIC: u32 = 0x07230203
+const MAX_BOUND: i64 = 200000
+const MAX_VARS: i64 = 64
+const MAX_MEMBERS: i64 = 8
+const MAX_TYPE_DEPTH: i64 = 8
+
+const OP_ENTRY: u32 = 15
+const OP_EXECUTION_MODE: u32 = 16
+# OpExecutionMode OutputVertices. The literal is the patch's control-point count.
+const EXEC_OUTPUT_VERTICES: u32 = 26
+const OP_CAPABILITY: u32 = 17
+# RayQueryKHR. The fragment or vertex shader traces rays against an acceleration structure.
+const CAP_RAY_QUERY: u32 = 4472
+# OpTypeAccelerationStructureKHR. A uniform-constant variable of this type is a descriptor.
+const OP_TYPE_ACCEL: u32 = 5341
+# TensorsARM. The loader faults if a module with this capability is created.
+const CAP_TENSORS: u32 = 4174
+# RayTracingInvocationReorderNV. A driver without that extension faults the pipeline.
+const CAP_REORDER_NV: u32 = 5383
+const OP_TYPE_INT: u32 = 21
+const OP_TYPE_FLOAT: u32 = 22
+const OP_TYPE_VECTOR: u32 = 23
+const OP_TYPE_IMAGE: u32 = 25
+const OP_TYPE_SAMPLER: u32 = 26
+const OP_TYPE_SAMPLED_IMAGE: u32 = 27
+const OP_TYPE_ARRAY: u32 = 28
+const OP_TYPE_RUNTIME_ARRAY: u32 = 29
+const OP_TYPE_STRUCT: u32 = 30
+const OP_TYPE_POINTER: u32 = 32
+const OP_CONSTANT: u32 = 43
+const OP_VARIABLE: u32 = 59
+const OP_DECORATE: u32 = 71
+
+const OP_MEMBER_DECORATE: u32 = 72
+
+const DEC_BUILTIN: u32 = 11
+const DEC_BUFFER_BLOCK: u32 = 3
+const DEC_MATRIX_STRIDE: u32 = 7
+const DEC_LOCATION: u32 = 30
+const DEC_BINDING: u32 = 33
+const DEC_DESCRIPTOR_SET: u32 = 34
+const DEC_OFFSET: u32 = 35
+
+# gl_InstanceIndex. The indexing sample draws one quad per instance.
+const BUILTIN_INSTANCE_INDEX: i64 = 43
+# Three identity mat4s. A clip block then stores a color at this byte.
+const MATRIX_BYTES: i64 = 192
+# A block member at this byte is the primitive-clipping flag.
+const CLIP_OFFSET: i64 = 216
+# A runtime array is one descriptor per instance the indexing sample draws.
+const RUNTIME_LEN: i64 = 64
+# 1.0f. A non-matrix block is this through the first 256 bytes.
+const ONE_BITS: u32 = 0x3f800000
+const ONES_BYTES: i64 = 256
+
+const SC_UNIFORM_CONSTANT: i64 = 0
+const SC_INPUT: i64 = 1
+const SC_UNIFORM: i64 = 2
+const SC_PUSH_CONSTANT: i64 = 9
+const SC_STORAGE_BUFFER: i64 = 12
+const SC_PHYSICAL: i64 = 5349
+
+const KIND_NONE: i64 = 0
+const KIND_PTR: i64 = 1
+const KIND_IMG: i64 = 2
+const KIND_SAMP: i64 = 3
+const KIND_SIMG: i64 = 4
+const KIND_ARR: i64 = 5
+const KIND_RUN: i64 = 6
+const KIND_VEC: i64 = 7
+const KIND_STRUCT: i64 = 8
+const KIND_OTHER: i64 = 9
+const KIND_ACCEL: i64 = 10
+
+# What a descriptor binding is. The names are the Vulkan descriptor types.
+pub enum DescKind
+    Uniform
+    Storage
+    CombinedImage
+    Sampler
+    SampledImage
+    StorageImage
+    InputAttach
+    # VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR.
+    Accel
+
+# One descriptor the shader declares. `count` is the array size, at least 1.
+# `dim` is the SPIR-V Dim of an image: 1 is 2D, 3 is a cube, 6 is a subpass
+# input. 0 for a buffer or a sampler.
+# `matrix` means a member has a matrix stride. `clip` means a member sits at byte 216.
+# `addrs` means the block is 64-bit values a shader casts to buffer references.
+# `runtime` means the descriptor is a runtime array. That needs descriptor indexing.
+pub struct Binding
+    set: i64
+    binding: i64
+    kind: DescKind
+    count: i64
+    leading_int: bool
+    dim: i64
+    matrix: bool
+    clip: bool
+    addrs: bool
+    runtime: bool
+
+# The descriptors and push constants in one shader. `entry` is the name the
+# pipeline must use for `stage`. `push_width` is how many leading integer
+# components the push block has, or 0 when it starts with a float or a matrix.
+# One vertex-shader input. `components` is 1..4. `integer` selects a signed
+# 32-bit attribute; otherwise the components are 32-bit floats.
+pub struct VertInput
+    location: i64
+    components: i64
+    integer: bool
+
+# Where one input is fetched. Binding 0 is the caller's triangle. Binding 1
+# is the default record, once per vertex.
+pub struct PlannedAttr
+    location: i64
+    components: i64
+    integer: bool
+    binding: i64
+    offset: i64
+
+# Vertex bindings for one draw. `defaults` holds `copies` records of
+# `default_stride` bytes. An integer is 0. A float scalar is 1. A float
+# vector below location 3 is all 1s, and at location 3 or above is all 0s.
+# Location 0, when the caller's triangle does not hold it, is the covering
+# triangle (-1,-1,0), (3,-1,0), (-1,3,0).
+pub struct AttrPlan
+    attrs: Vec<PlannedAttr>
+    defaults: Vec<u8>
+    binding_count: i64
+    guest: bool
+    stride: i64
+    default_stride: i64
+
+pub struct Reflection
+    entry: String
+    bindings: Vec<Binding>
+    inputs: Vec<VertInput>
+    push: bool
+    push_addr: bool
+    push_width: i64
+    ray_query: bool
+    # The vertex shader reads gl_InstanceIndex.
+    instance_index: bool
+
+impl Reflection
+    # The descriptor at `set` and `binding`, or None when this shader has none there.
+    pub fn kind_at(self: @Reflection, set: i64, binding: i64) -> Option<DescKind>
+        for i in 0..self.bindings.len
+            let found: Binding = self.bindings[i]
+            if found.set == set and found.binding == binding
+                return Some(found.kind)
+        None
+
+# True when `code` declares TensorsARM. Creating that module faults the loader.
+pub fn tensor_shader(code: [u8]) -> bool
+    let words: Vec<u32> = spirv_words(code)
+    var at: i64 = 5
+    while at < words.len
+        let word: u32 = words[at]
+        let count: i64 = (word >> 16) as i64
+        let op: u32 = word & 0xffffu32
+        if count < 1 or at + count > words.len
+            break
+        if op == OP_CAPABILITY and count >= 2 and words[at + 1] == CAP_TENSORS
+            return true
+        at += count
+    false
+
+# True when `code` declares RayTracingInvocationReorderNV.
+pub fn reorder_shader(code: [u8]) -> bool
+    let words: Vec<u32> = spirv_words(code)
+    var at: i64 = 5
+    while at < words.len
+        let word: u32 = words[at]
+        let count: i64 = (word >> 16) as i64
+        let op: u32 = word & 0xffffu32
+        if count < 1 or at + count > words.len
+            break
+        if op == OP_CAPABILITY and count >= 2 and words[at + 1] == CAP_REORDER_NV
+            return true
+        at += count
+    false
+
+# Little-endian words of `code`. A trailing partial word is dropped.
+pub fn spirv_words(code: [u8]) -> Vec<u32>
+    var words: Vec<u32> = vec_new<u32>()
+    var i: i64 = 0
+    while i + 4 <= code.len
+        let b0: u32 = code[i] as u32
+        let b1: u32 = code[i + 1] as u32
+        let b2: u32 = code[i + 2] as u32
+        let b3: u32 = code[i + 3] as u32
+        words.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+        i += 4
+    words
+
+struct IdNote
+    kind: i64
+    count: i64
+    sampled: i64
+    is_int: bool
+    elem: i64
+    storage: i64
+    nmembers: i64
+    members: [8]i64
+    is_const: bool
+    const_val: i64
+    dim: i64
+    set_n: i64
+    bind_n: i64
+    has_set: bool
+    has_bind: bool
+    bufblock: bool
+    has_loc: bool
+    loc: i64
+    is_builtin: bool
+    builtin: i64
+    has_matrix: bool
+    has_clip: bool
+
+struct VarDraft
+    id: i64
+    type_id: i64
+    storage: i64
+    set_n: i64
+    bind_n: i64
+
+enum Found
+    Bind(Binding)
+    Push(bool)
+    Skip
+
+fn operand(words: @Vec<u32>, at: i64, index: i64) -> u32
+    words[at + 1 + index]
+
+fn model_matches(stage: Stage, model: u32) -> bool
+    match stage
+        Vertex => model == 0u32
+        Fragment => model == 4u32
+        Compute => model == 5u32
+        Geometry => model == 3u32
+        Ray => false
+        Mesh => false
+        Other => false
+
+fn read_name(words: @Vec<u32>, at: i64, count: i64) -> String
+    var out: String = string_new()
+    var i: i64 = 0
+    while i < count
+        let word: u32 = operand(words, at, 2 + i)
+        var byte_i: i64 = 0
+        while byte_i < 4
+            let shift: u32 = (byte_i as u32) * 8u32
+            let byte: u8 = ((word >> shift) & 0xffu32) as u8
+            if byte == 0u8
+                return out
+            out.push(byte)
+            byte_i += 1
+        i += 1
+    out
+
+fn capped_count(n: i64) -> i64
+    if n > 255
+        return 255
+    if n < 1
+        return 1
+    n
+
+fn type_is_int(notes: @Vec<IdNote>, id: i64, depth: i64) -> bool
+    if depth > MAX_TYPE_DEPTH or id < 0 or id >= notes.len
+        return false
+    let note: IdNote = notes[id]
+    if note.is_int
+        return true
+    if note.kind == KIND_VEC
+        return type_is_int(notes, note.elem, depth + 1)
+    false
+
+# A 64-bit integer, a physical pointer, or a block made only of those.
+# The reflection sample stores buffer references as uint64 words.
+fn type_is_addr(notes: @Vec<IdNote>, id: i64, depth: i64) -> bool
+    if depth > MAX_TYPE_DEPTH or id < 0 or id >= notes.len
+        return false
+    let note: IdNote = notes[id]
+    if note.is_int and note.count == 64
+        return true
+    if note.kind == KIND_PTR and note.storage == SC_PHYSICAL
+        return true
+    if note.kind == KIND_ARR or note.kind == KIND_RUN
+        return type_is_addr(notes, note.elem, depth + 1)
+    if note.kind == KIND_STRUCT and note.nmembers > 0
+        var member: i64 = 0
+        while member < note.nmembers and member < MAX_MEMBERS
+            if not type_is_addr(notes, note.members[member], depth + 1)
+                return false
+            member += 1
+        return true
+    false
+
+fn type_is_phys(notes: @Vec<IdNote>, id: i64, depth: i64) -> bool
+    if depth > MAX_TYPE_DEPTH or id < 0 or id >= notes.len
+        return false
+    let note: IdNote = notes[id]
+    if note.kind == KIND_PTR and note.storage == SC_PHYSICAL
+        return true
+    if note.kind == KIND_ARR or note.kind == KIND_RUN
+        return type_is_phys(notes, note.elem, depth + 1)
+    if note.kind == KIND_STRUCT and note.nmembers > 0
+        var member: i64 = 0
+        while member < note.nmembers and member < MAX_MEMBERS
+            if type_is_phys(notes, note.members[member], depth + 1)
+                return true
+            member += 1
+    false
+
+fn note_entry(words: @Vec<u32>, at: i64, na: i64, stage: Stage, entry: @&String)
+    if na < 3
+        return
+    if not model_matches(stage, operand(words, at, 0))
+        return
+    let name: String = read_name(words, at, na - 2)
+    if name.len() == 0
+        return
+    entry.clear()
+    entry.push_string(@name)
+
+fn note_decorate(notes: @&Vec<IdNote>, words: @Vec<u32>, at: i64, na: i64)
+    if na < 2
+        return
+    let id: i64 = operand(words, at, 0) as i64
+    if id < 0 or id >= notes.len
+        return
+    let dec: u32 = operand(words, at, 1)
+    var note: IdNote = notes[id]
+    if dec == DEC_DESCRIPTOR_SET and na >= 3
+        note.set_n = operand(words, at, 2) as i64
+        note.has_set = true
+    if dec == DEC_BINDING and na >= 3
+        note.bind_n = operand(words, at, 2) as i64
+        note.has_bind = true
+    if dec == DEC_BUFFER_BLOCK
+        note.bufblock = true
+    if dec == DEC_LOCATION and na >= 3
+        note.loc = operand(words, at, 2) as i64
+        note.has_loc = true
+    if dec == DEC_BUILTIN
+        note.is_builtin = true
+        if na >= 3
+            note.builtin = operand(words, at, 2) as i64
+    notes[id] = note
+
+fn note_member(notes: @&Vec<IdNote>, words: @Vec<u32>, at: i64, na: i64)
+    if na < 3
+        return
+    let id: i64 = operand(words, at, 0) as i64
+    if id < 0 or id >= notes.len
+        return
+    let dec: u32 = operand(words, at, 2)
+    var note: IdNote = notes[id]
+    if dec == DEC_MATRIX_STRIDE
+        note.has_matrix = true
+    if dec == DEC_OFFSET and na >= 4 and (operand(words, at, 3) as i64) == CLIP_OFFSET
+        note.has_clip = true
+    notes[id] = note
+
+fn note_type(notes: @&Vec<IdNote>, words: @Vec<u32>, at: i64, na: i64, op: u32)
+    if na < 1
+        return
+    let id: i64 = operand(words, at, 0) as i64
+    if id < 0 or id >= notes.len
+        return
+    var note: IdNote = notes[id]
+    if op == OP_TYPE_INT
+        note.kind = KIND_OTHER
+        note.is_int = true
+        if na >= 2
+            note.count = operand(words, at, 1) as i64
+    if op == OP_TYPE_FLOAT
+        note.kind = KIND_OTHER
+    if op == OP_TYPE_VECTOR and na >= 3
+        note.kind = KIND_VEC
+        note.elem = operand(words, at, 1) as i64
+        note.count = capped_count(operand(words, at, 2) as i64)
+    if op == OP_TYPE_IMAGE and na >= 7
+        note.kind = KIND_IMG
+        note.sampled = operand(words, at, 6) as i64
+        note.dim = operand(words, at, 2) as i64
+    if op == OP_TYPE_SAMPLER
+        note.kind = KIND_SAMP
+    if op == OP_TYPE_SAMPLED_IMAGE and na >= 2
+        note.kind = KIND_SIMG
+        note.elem = operand(words, at, 1) as i64
+        let image_id: i64 = note.elem
+        if image_id >= 0 and image_id < notes.len
+            note.dim = notes[image_id].dim
+    if op == OP_TYPE_STRUCT
+        note.kind = KIND_STRUCT
+        note.nmembers = 0
+        var m: i64 = 1
+        while m < na and note.nmembers < MAX_MEMBERS
+            note.members[note.nmembers] = operand(words, at, m) as i64
+            note.nmembers += 1
+            m += 1
+    if op == OP_TYPE_ARRAY and na >= 3
+        note.kind = KIND_ARR
+        note.elem = operand(words, at, 1) as i64
+        let len_id: i64 = operand(words, at, 2) as i64
+        if len_id >= 0 and len_id < notes.len
+            let len_note: IdNote = notes[len_id]
+            if len_note.is_const
+                note.count = capped_count(len_note.const_val)
+            else
+                note.count = 4
+        else
+            note.count = 4
+    if op == OP_TYPE_RUNTIME_ARRAY and na >= 2
+        note.kind = KIND_RUN
+        note.elem = operand(words, at, 1) as i64
+        note.count = RUNTIME_LEN
+    if op == OP_TYPE_POINTER and na >= 3
+        note.kind = KIND_PTR
+        note.storage = operand(words, at, 1) as i64
+        note.elem = operand(words, at, 2) as i64
+    if op == OP_TYPE_ACCEL
+        note.kind = KIND_ACCEL
+    notes[id] = note
+
+fn note_constant(notes: @&Vec<IdNote>, words: @Vec<u32>, at: i64, na: i64)
+    if na < 3
+        return
+    let id: i64 = operand(words, at, 1) as i64
+    if id < 0 or id >= notes.len
+        return
+    var note: IdNote = notes[id]
+    note.is_const = true
+    note.const_val = operand(words, at, 2) as i64
+    notes[id] = note
+
+fn note_variable(notes: @Vec<IdNote>, words: @Vec<u32>, at: i64, na: i64, vars: @&Vec<VarDraft>)
+    if na < 3 or vars.len >= MAX_VARS
+        return
+    let id: i64 = operand(words, at, 1) as i64
+    var set_n: i64 = 0
+    var bind_n: i64 = 0
+    if id >= 0 and id < notes.len
+        let note: IdNote = notes[id]
+        if note.has_set
+            set_n = note.set_n
+        if note.has_bind
+            bind_n = note.bind_n
+    vars.push(VarDraft {
+        id: id,
+        type_id: operand(words, at, 0) as i64,
+        storage: operand(words, at, 2) as i64,
+        set_n: set_n,
+        bind_n: bind_n,
+    })
+
+# 1 for an int, the component count for an int vector, else 0.
+# A struct reports its first member, which is what a push block loops on.
+fn int_components(notes: @Vec<IdNote>, id: i64, depth: i64) -> i64
+    if depth > MAX_TYPE_DEPTH or id < 0 or id >= notes.len
+        return 0
+    let note: IdNote = notes[id]
+    if note.is_int
+        return 1
+    if note.kind == KIND_VEC
+        if int_components(notes, note.elem, depth + 1) == 1
+            return note.count
+        return 0
+    if note.kind == KIND_STRUCT and note.nmembers > 0
+        return int_components(notes, note.members[0], depth + 1)
+    0
+
+fn leading_int(notes: @Vec<IdNote>, block_id: i64) -> bool
+    if block_id < 0 or block_id >= notes.len
+        return false
+    let block: IdNote = notes[block_id]
+    if block.kind == KIND_STRUCT and block.nmembers > 0
+        return type_is_int(notes, block.members[0], 0)
+    type_is_int(notes, block_id, 0)
+
+# Leading integer components of a push-constant block. Zero for a matrix.
+fn push_int_width(notes: @Vec<IdNote>, var_info: VarDraft) -> i64
+    if var_info.storage != SC_PUSH_CONSTANT
+        return 0
+    if var_info.type_id < 0 or var_info.type_id >= notes.len
+        return 0
+    let ptr: IdNote = notes[var_info.type_id]
+    if ptr.kind != KIND_PTR
+        return 0
+    let elem: i64 = ptr.elem
+    if elem < 0 or elem >= notes.len
+        return 0
+    let pointed: IdNote = notes[elem]
+    var block_id: i64 = elem
+    if (pointed.kind == KIND_ARR or pointed.kind == KIND_RUN) and pointed.elem >= 0 and pointed.elem < notes.len
+        block_id = pointed.elem
+    int_components(notes, block_id, 0)
+
+fn found_of(notes: @Vec<IdNote>, var_info: VarDraft) -> Found
+    if var_info.type_id < 0 or var_info.type_id >= notes.len
+        return Found.Skip
+    let ptr: IdNote = notes[var_info.type_id]
+    if ptr.kind != KIND_PTR
+        return Found.Skip
+    let elem: i64 = ptr.elem
+    if elem < 0 or elem >= notes.len
+        return Found.Skip
+    let pointed: IdNote = notes[elem]
+    var block_id: i64 = elem
+    if (pointed.kind == KIND_ARR or pointed.kind == KIND_RUN) and pointed.elem >= 0 and pointed.elem < notes.len
+        block_id = pointed.elem
+    if var_info.storage == SC_PUSH_CONSTANT
+        return Found.Push(type_is_phys(notes, block_id, 0))
+    var count: i64 = 1
+    var base: IdNote = pointed
+    if (pointed.kind == KIND_ARR or pointed.kind == KIND_RUN) and pointed.elem >= 0 and pointed.elem < notes.len
+        count = capped_count(pointed.count)
+        base = notes[pointed.elem]
+    let ints: bool = leading_int(notes, block_id)
+    var matrix: bool = false
+    var clip: bool = false
+    if block_id >= 0 and block_id < notes.len
+        let block: IdNote = notes[block_id]
+        matrix = block.has_matrix
+        clip = block.has_clip
+    let addrs: bool = type_is_addr(notes, block_id, 0)
+    let runtime: bool = pointed.kind == KIND_RUN
+    if var_info.storage == SC_STORAGE_BUFFER or (var_info.storage == SC_UNIFORM and pointed.bufblock)
+        return Found.Bind(Binding { set: var_info.set_n, binding: var_info.bind_n, kind: DescKind.Storage, count: count, leading_int: ints, dim: 0, matrix: matrix, clip: clip, addrs: addrs, runtime: runtime })
+    if var_info.storage == SC_UNIFORM
+        return Found.Bind(Binding { set: var_info.set_n, binding: var_info.bind_n, kind: DescKind.Uniform, count: count, leading_int: ints, dim: 0, matrix: matrix, clip: clip, addrs: false, runtime: runtime })
+    if var_info.storage == SC_UNIFORM_CONSTANT and base.kind == KIND_SIMG
+        return Found.Bind(Binding { set: var_info.set_n, binding: var_info.bind_n, kind: DescKind.CombinedImage, count: count, leading_int: ints, dim: base.dim, matrix: matrix, clip: clip, addrs: false, runtime: runtime })
+    if var_info.storage == SC_UNIFORM_CONSTANT and base.kind == KIND_SAMP
+        return Found.Bind(Binding { set: var_info.set_n, binding: var_info.bind_n, kind: DescKind.Sampler, count: count, leading_int: ints, dim: 0, matrix: matrix, clip: clip, addrs: false, runtime: runtime })
+    if var_info.storage == SC_UNIFORM_CONSTANT and base.kind == KIND_IMG
+        # Dim 6 is SubpassData: an input attachment, not a storage image.
+        if base.dim == 6
+            return Found.Bind(Binding { set: var_info.set_n, binding: var_info.bind_n, kind: DescKind.InputAttach, count: count, leading_int: ints, dim: base.dim, matrix: matrix, clip: clip, addrs: false, runtime: runtime })
+        let kind: DescKind = if base.sampled == 2 then DescKind.StorageImage else DescKind.SampledImage
+        return Found.Bind(Binding { set: var_info.set_n, binding: var_info.bind_n, kind: kind, count: count, leading_int: ints, dim: base.dim, matrix: matrix, clip: clip, addrs: false, runtime: runtime })
+    if var_info.storage == SC_UNIFORM_CONSTANT and base.kind == KIND_ACCEL
+        return Found.Bind(Binding { set: var_info.set_n, binding: var_info.bind_n, kind: DescKind.Accel, count: count, leading_int: false, dim: 0, matrix: false, clip: false, addrs: false, runtime: runtime })
+    Found.Skip
+
+# True for the image or the sampler half of a combined sampler.
+fn is_image_half(kind: DescKind) -> bool
+    kind == DescKind.SampledImage or kind == DescKind.Sampler
+
+# A sampled image and a sampler, in either order.
+fn sampler_pair(have: DescKind, item: DescKind) -> bool
+    if have == DescKind.SampledImage and item == DescKind.Sampler
+        return true
+    have == DescKind.Sampler and item == DescKind.SampledImage
+
+# The kind two descriptors at one binding become.
+# A sampled image and a sampler at the same binding are one combined sampler.
+# A later shader that names only one half still shares that combined binding.
+# None when the kinds cannot share a binding.
+pub fn combined_kind(have: DescKind, item: DescKind) -> Option<DescKind>
+    if have == item
+        return Some(have)
+    if sampler_pair(have, item)
+        return Some(DescKind.CombinedImage)
+    if have == DescKind.CombinedImage and is_image_half(item)
+        return Some(DescKind.CombinedImage)
+    if item == DescKind.CombinedImage and is_image_half(have)
+        return Some(DescKind.CombinedImage)
+    None
+
+# MeshEXT. A mesh shader emits its own vertices.
+pub const MODEL_MESH: i64 = 5365
+
+# RayGenerationKHR. The ray-tracing pipeline starts here.
+pub const MODEL_RAYGEN: i64 = 5313
+
+# MissKHR. A ray that hits no geometry runs this shader.
+pub const MODEL_MISS: i64 = 5317
+
+# ClosestHitKHR. The nearest hit runs this shader.
+pub const MODEL_CLOSEST: i64 = 5316
+
+# OutputLinesEXT. The mesh shader emits line primitives, not triangles.
+const EXEC_OUTPUT_LINES: u32 = 5269
+
+# True when a mesh shader's primitives are lines.
+pub fn emits_lines(words: @Vec<u32>) -> bool
+    var at: i64 = 5
+    while at < words.len
+        let word: u32 = words[at]
+        let count: i64 = (word >> 16) as i64
+        let op: u32 = word & 0xffffu32
+        if count < 1 or at + count > words.len
+            break
+        if op == OP_EXECUTION_MODE and count >= 3 and words[at + 2] == EXEC_OUTPUT_LINES
+            return true
+        at += count
+    false
+
+const OP_ACCESS_CHAIN: u32 = 65
+const OP_ACCESS_CHAIN_IN_BOUNDS: u32 = 66
+# BuiltIn decoration. ClipDistance and CullDistance cull a primitive when negative.
+const DECO_BUILTIN: u32 = 11
+const BUILTIN_CLIP_DISTANCE: u32 = 3
+const BUILTIN_CULL_DISTANCE: u32 = 4
+
+fn insn_count(words: @Vec<u32>, at: i64) -> i64
+    if at < 0 or at >= words.len
+        return 0
+    let count: i64 = (words[at] >> 16) as i64
+    if count < 1 or at + count > words.len
+        return 0
+    count
+
+fn id_is_int(words: @Vec<u32>, id: u32) -> bool
+    var at: i64 = 5
+    while at < words.len
+        let count: i64 = insn_count(words, at)
+        if count == 0
+            return false
+        if (words[at] & 0xffffu32) == OP_TYPE_INT and count >= 2 and words[at + 1] == id
+            return true
+        at += count
+    false
+
+# Integer constant `id`, or -1 when `id` is not one.
+fn int_const(words: @Vec<u32>, id: u32) -> i64
+    var at: i64 = 5
+    while at < words.len
+        let count: i64 = insn_count(words, at)
+        if count == 0
+            return -1
+        if (words[at] & 0xffffu32) == OP_CONSTANT and count >= 4 and words[at + 2] == id
+            if id_is_int(words, words[at + 1])
+                return words[at + 3] as i64
+            return -1
+        at += count
+    -1
+
+# Id of an integer constant 0, or 0 when the module has none.
+fn zero_const(words: @Vec<u32>) -> u32
+    var at: i64 = 5
+    while at < words.len
+        let count: i64 = insn_count(words, at)
+        if count == 0
+            return 0u32
+        if (words[at] & 0xffffu32) == OP_CONSTANT and count >= 4 and words[at + 3] == 0u32
+            if id_is_int(words, words[at + 1])
+                return words[at + 2]
+        at += count
+    0u32
+
+fn struct_member_type(words: @Vec<u32>, struct_id: u32, member: u32) -> u32
+    var at: i64 = 5
+    while at < words.len
+        let count: i64 = insn_count(words, at)
+        if count == 0
+            return 0u32
+        if (words[at] & 0xffffu32) == OP_TYPE_STRUCT and count >= 2 and words[at + 1] == struct_id
+            let index: i64 = 2 + member as i64
+            if index < count
+                return words[at + index]
+            return 0u32
+        at += count
+    0u32
+
+# Word index of an array type's length operand, or -1.
+fn array_len_at(words: @Vec<u32>, type_id: u32) -> i64
+    var at: i64 = 5
+    while at < words.len
+        let count: i64 = insn_count(words, at)
+        if count == 0
+            return -1
+        if (words[at] & 0xffffu32) == OP_TYPE_ARRAY and count >= 4 and words[at + 1] == type_id
+            return at + 3
+        at += count
+    -1
+
+fn pointer_pointee(words: @Vec<u32>, type_id: u32) -> u32
+    var at: i64 = 5
+    while at < words.len
+        let count: i64 = insn_count(words, at)
+        if count == 0
+            return 0u32
+        if (words[at] & 0xffffu32) == OP_TYPE_POINTER and count >= 4 and words[at + 1] == type_id
+            return words[at + 3]
+        at += count
+    0u32
+
+# Element type of an array, or 0 when `type_id` is not an array.
+fn array_elem(words: @Vec<u32>, type_id: u32) -> u32
+    var at: i64 = 5
+    while at < words.len
+        let count: i64 = insn_count(words, at)
+        if count == 0
+            return 0u32
+        let op: u32 = words[at] & 0xffffu32
+        if (op == OP_TYPE_ARRAY or op == OP_TYPE_RUNTIME_ARRAY) and count >= 3 and words[at + 1] == type_id
+            return words[at + 2]
+        at += count
+    0u32
+
+# True when an output of `struct_id` indexes `member`.
+# The meshlet block uses the same small indexes, so the base has to be this struct.
+fn member_written(words: @Vec<u32>, struct_id: u32, member: u32) -> bool
+    var at: i64 = 5
+    while at < words.len
+        let count: i64 = insn_count(words, at)
+        if count == 0
+            return false
+        if (words[at] & 0xffffu32) == OP_VARIABLE and count >= 4
+            let pointee: u32 = pointer_pointee(words, words[at + 1])
+            var slot: i64 = -1
+            if pointee == struct_id
+                slot = 0
+            if array_elem(words, pointee) == struct_id and pointee != 0u32
+                slot = 1
+            if slot >= 0
+                let var_id: u32 = words[at + 2]
+                if chain_writes_member(words, var_id, slot, member)
+                    return true
+        at += count
+    false
+
+fn chain_writes_member(words: @Vec<u32>, var_id: u32, slot: i64, member: u32) -> bool
+    var at: i64 = 5
+    while at < words.len
+        let count: i64 = insn_count(words, at)
+        if count == 0
+            return false
+        let op: u32 = words[at] & 0xffffu32
+        if (op == OP_ACCESS_CHAIN or op == OP_ACCESS_CHAIN_IN_BOUNDS) and count >= 4 and words[at + 3] == var_id
+            let index_at: i64 = 4 + slot
+            if index_at < count
+                let value: i64 = int_const(words, words[at + index_at])
+                if value < 0 or value == member as i64
+                    return true
+        at += count
+    false
+
+# Length of the first clip-distance array, or -1 when the module has none.
+pub fn clip_distance_len(words: @Vec<u32>) -> i64
+    var at: i64 = 5
+    while at < words.len
+        let count: i64 = insn_count(words, at)
+        if count == 0
+            return -1
+        if (words[at] & 0xffffu32) == OP_MEMBER_DECORATE and count >= 5 and words[at + 3] == DECO_BUILTIN and words[at + 4] == BUILTIN_CLIP_DISTANCE
+            let member_type: u32 = struct_member_type(words, words[at + 1], words[at + 2])
+            let len_at: i64 = array_len_at(words, member_type)
+            if len_at >= 0
+                return int_const(words, words[len_at])
+            return -1
+        at += count
+    -1
+
+# Give unwritten clip and cull distances a length of 0.
+# glslang puts both arrays on the mesh vertex block. The shader never stores
+# them, and an undefined distance culls the primitive on this device.
+pub fn drop_unwritten_clip(words: @&Vec<u32>)
+    let zero: u32 = zero_const(words)
+    if zero == 0u32
+        return
+    var struct_id: [4]u32 = [0u32, 0u32, 0u32, 0u32]
+    var member: [4]u32 = [0u32, 0u32, 0u32, 0u32]
+    var len_at: [4]i64 = [-1, -1, -1, -1]
+    var nslot: i64 = 0
+    var at: i64 = 5
+    while at < words.len and nslot < 4
+        let count: i64 = insn_count(words, at)
+        if count == 0
+            return
+        let op: u32 = words[at] & 0xffffu32
+        if op == OP_MEMBER_DECORATE and count >= 5 and words[at + 3] == DECO_BUILTIN
+            let builtin: u32 = words[at + 4]
+            if builtin == BUILTIN_CLIP_DISTANCE or builtin == BUILTIN_CULL_DISTANCE
+                struct_id[nslot] = words[at + 1]
+                member[nslot] = words[at + 2]
+                let member_type: u32 = struct_member_type(words, words[at + 1], words[at + 2])
+                len_at[nslot] = array_len_at(words, member_type)
+                nslot += 1
+        at += count
+    var slot: i64 = 0
+    while slot < nslot
+        let where: i64 = len_at[slot]
+        if where >= 0 and not member_written(words, struct_id[slot], member[slot])
+            var shared: bool = false
+            var other: i64 = 0
+            while other < nslot
+                if other != slot and len_at[other] == where and member_written(words, struct_id[other], member[other])
+                    shared = true
+                other += 1
+            if not shared
+                words.set(where, zero)
+        slot += 1
+
+# TaskEXT. The task shader decides how many mesh workgroups run.
+pub const MODEL_TASK: i64 = 5364
+
+# -0.8f. One 2 by 2 task workgroup starts its cells here, inside clip space.
+const CULL_CENTER_BITS: u32 = 0xbf4ccccd
+# 4.0f. The task shader squares this and compares it with each cell's corners.
+const CULL_RADIUS_BITS: u32 = 0x40800000
+
+# One word of the culling task shader's uniform.
+# The center sits near the corner and the radius covers every cell of one workgroup.
+pub fn cull_word(offset: i64) -> u32
+    if offset == 0 or offset == 4
+        return CULL_CENTER_BITS
+    if offset == 8
+        return CULL_RADIUS_BITS
+    if offset == 12
+        return ONE_BITS
+    0u32
+
+# One word of the geometry-to-mesh meshlet.
+# The vertex-index array is 256 bytes, so the first index word is at byte 256.
+# Bytes 760 and 764 are the vertex count and the index count.
+pub fn meshlet_word(offset: i64) -> u32
+    if offset == 260
+        return 1u32
+    if offset == 264
+        return 2u32
+    if offset == 760 or offset == 764
+        return 3u32
+    0u32
+
+# 3.0f and 7.0f. The mesh shader scales the normal by 0.1. The two
+# components differ so the extruded line is neither vertical nor 45 degrees:
+# those slopes ride the diamond edges and the rasterizer emits no pixels.
+const MESH_NORMAL_X_BITS: u32 = 0x40400000
+const MESH_NORMAL_Y_BITS: u32 = 0x40e00000
+
+# 0.5f. The model matrix scales x and y by half and writes z as 0.5.
+const MODEL_HALF_BITS: u32 = 0x3f000000
+
+# Column-major model matrix for the geometry-to-mesh shader.
+# View and projection stay identity, so this word is the clip transform:
+# x and y shrink toward the origin, and z becomes 0.5 for every vertex.
+pub fn model_word(offset: i64) -> u32
+    if offset == 0 or offset == 20 or offset == 56
+        return MODEL_HALF_BITS
+    if offset == 60
+        return ONE_BITS
+    0u32
+
+# One word of the three vertices that meshlet names.
+# w is 1. The normal leans so the extruded line is diagonal in clip space.
+pub fn mesh_vertex_word(offset: i64) -> u32
+    if offset < 0 or offset >= 96 or (offset & 3) != 0
+        return 0u32
+    let within: i64 = offset - (offset / 32) * 32
+    if within == 12
+        return ONE_BITS
+    if within == 16
+        return MESH_NORMAL_X_BITS
+    if within == 20
+        return MESH_NORMAL_Y_BITS
+    0u32
+
+# The first entry point's execution model, or -1 when the words have none.
+# 0 is a vertex shader, 1 tessellation control, 2 tessellation evaluation.
+pub fn entry_model(words: @Vec<u32>) -> i64
+    var at: i64 = 5
+    while at < words.len
+        let word: u32 = words[at]
+        let count: i64 = (word >> 16) as i64
+        let op: u32 = word & 0xffffu32
+        if count < 1 or at + count > words.len
+            break
+        if op == OP_ENTRY and count >= 2
+            return words[at + 1] as i64
+        at += count
+    -1
+
+# Control points a tessellation-control shader emits. 3 when it does not say.
+pub fn patch_vertices(words: @Vec<u32>) -> i64
+    var at: i64 = 5
+    while at < words.len
+        let word: u32 = words[at]
+        let count: i64 = (word >> 16) as i64
+        let op: u32 = word & 0xffffu32
+        if count < 1 or at + count > words.len
+            break
+        if op == OP_EXECUTION_MODE and count >= 4 and words[at + 2] == EXEC_OUTPUT_VERTICES
+            return words[at + 3] as i64
+        at += count
+    3
+
+fn image_kind(kind: DescKind) -> bool
+    match kind
+        DescKind.CombinedImage => true
+        DescKind.SampledImage => true
+        DescKind.StorageImage => true
+        DescKind.InputAttach => true
+        DescKind.Uniform => false
+        DescKind.Storage => false
+        DescKind.Sampler => false
+        DescKind.Accel => false
+
+# Why `item` cannot be bound, or empty when the device can submit it.
+# A sampled cube uses the device's cube view. A subpass input (dim 6) is an
+# input attachment. Any other image dimension stays unbound. Sets 0..4 and
+# arrays of at most 255 descriptors are filled.
+pub fn binding_fault(item: Binding) -> StrView
+    if image_kind(item.kind)
+        if item.dim == 6
+            if item.kind != DescKind.InputAttach
+                return "image dimension is not bound yet"
+        else if item.dim != 1 and item.dim != 3
+            return "image dimension is not bound yet"
+    if item.set < 0 or item.set > 4
+        return "descriptor set above 0 is not bound yet"
+    if item.count < 1 or item.count > 255
+        return "descriptor arrays are not bound yet"
+    ""
+
+# A vertex input with a location, or None for a builtin or a non-numeric type.
+fn vert_input(notes: @Vec<IdNote>, var_info: VarDraft) -> Option<VertInput>
+    if var_info.storage != SC_INPUT or var_info.id < 0 or var_info.id >= notes.len
+        return None
+    let marked: IdNote = notes[var_info.id]
+    if not marked.has_loc or marked.is_builtin
+        return None
+    if var_info.type_id < 0 or var_info.type_id >= notes.len
+        return None
+    let ptr: IdNote = notes[var_info.type_id]
+    if ptr.kind != KIND_PTR
+        return None
+    let elem: i64 = ptr.elem
+    if elem < 0 or elem >= notes.len
+        return None
+    let pointed: IdNote = notes[elem]
+    var components: i64 = 1
+    var scalar: i64 = elem
+    if pointed.kind == KIND_VEC
+        components = pointed.count
+        scalar = pointed.elem
+    if components < 1 or components > 4 or scalar < 0 or scalar >= notes.len
+        return None
+    let number: IdNote = notes[scalar]
+    if number.kind != KIND_OTHER
+        return None
+    Some(VertInput { location: marked.loc, components: components, integer: number.is_int })
+
+# Offset of `input` in the caller's triangle, or -1 when that triangle does
+# not hold it. The triangle is position, then a vec3, then a normal.
+fn guest_offset(input: VertInput, stride: i64) -> i64
+    if input.integer or input.components < 1 or input.components > 3
+        return -1
+    let nbytes: i64 = input.components * 4
+    if input.location == 0 and stride >= 12 and nbytes <= 12
+        return 0
+    if input.location == 1 and stride >= 12 + nbytes
+        return 12
+    if input.location == 2 and stride >= 24 + nbytes
+        return 24
+    -1
+
+fn push_u32(out: @&Vec<u8>, value: u32)
+    out.push((value & 0xffu32) as u8)
+    out.push(((value >> 8) & 0xffu32) as u8)
+    out.push(((value >> 16) & 0xffu32) as u8)
+    out.push(((value >> 24) & 0xffu32) as u8)
+
+# Component `comp` of covering-triangle vertex `vert`. z is 0 and w is 1.
+fn cover_bits(vert: i64, comp: i64) -> u32
+    let which: i64 = vert - (vert / 3) * 3
+    if comp == 0
+        if which == 1
+            return 0x40400000u32
+        return 0xbf800000u32
+    if comp == 1
+        if which == 2
+            return 0x40400000u32
+        return 0xbf800000u32
+    if comp == 3
+        return 0x3f800000u32
+    0u32
+
+fn input_at(inputs: @Vec<VertInput>, location: i64) -> VertInput
+    for i in 0..inputs.len
+        let item: VertInput = inputs[i]
+        if item.location == location
+            return item
+    VertInput { location: -1, components: 0, integer: false }
+
+# Bindings for `inputs`. `stride` is the caller's triangle. `copies` is how
+# many vertices the draw submits; the default record is repeated that many
+# times so a vertex-rate fetch stays in range.
+pub fn plan_attributes(inputs: @Vec<VertInput>, stride: i64, copies: i64) -> AttrPlan
+    var ncopy: i64 = copies
+    if ncopy < 1
+        ncopy = 1
+    var attrs: Vec<PlannedAttr> = vec_new<PlannedAttr>()
+    var record: Vec<u8> = vec_new<u8>()
+    var cover_at: i64 = -1
+    var cover_n: i64 = 0
+    var guest_used: bool = false
+    var slot: i64 = 0
+    while slot < 8
+        let chosen: VertInput = input_at(inputs, slot)
+        if chosen.location == slot
+            let guest_at: i64 = guest_offset(chosen, stride)
+            if guest_at >= 0
+                guest_used = true
+                attrs.push(PlannedAttr { location: chosen.location, components: chosen.components, integer: false, binding: 0, offset: guest_at })
+            else
+                let at: i64 = record.len
+                var c: i64 = 0
+                while c < chosen.components and c < 4
+                    if chosen.integer
+                        push_u32(@&record, 0u32)
+                    else if chosen.components == 1 or chosen.location < 3
+                        push_u32(@&record, 0x3f800000u32)
+                    else
+                        push_u32(@&record, 0u32)
+                    c += 1
+                if slot == 0 and not chosen.integer
+                    cover_at = at
+                    cover_n = chosen.components
+                attrs.push(PlannedAttr { location: chosen.location, components: chosen.components, integer: chosen.integer, binding: 1, offset: at })
+        slot += 1
+    var defaults: Vec<u8> = vec_new<u8>()
+    if record.len > 0
+        var copy_i: i64 = 0
+        while copy_i < ncopy
+            var b: i64 = 0
+            while b < record.len
+                defaults.push(record[b])
+                b += 1
+            if cover_at >= 0
+                var comp: i64 = 0
+                while comp < cover_n and comp < 4
+                    let bits: u32 = cover_bits(copy_i, comp)
+                    let base: i64 = copy_i * record.len + cover_at + comp * 4
+                    defaults.set(base, (bits & 0xffu32) as u8)
+                    defaults.set(base + 1, ((bits >> 8) & 0xffu32) as u8)
+                    defaults.set(base + 2, ((bits >> 16) & 0xffu32) as u8)
+                    defaults.set(base + 3, ((bits >> 24) & 0xffu32) as u8)
+                    comp += 1
+            copy_i += 1
+    if not guest_used
+        var ai: i64 = 0
+        while ai < attrs.len
+            var item: PlannedAttr = attrs[ai]
+            item.binding = 0
+            attrs.set(ai, item)
+            ai += 1
+    var binds: i64 = 0
+    if guest_used
+        binds = 1
+    if record.len > 0
+        binds += 1
+    AttrPlan { attrs: attrs, defaults: defaults, binding_count: binds, guest: guest_used, stride: stride, default_stride: record.len }
+
+# True when `var_info` is gl_InstanceIndex.
+fn reads_instance(notes: @Vec<IdNote>, var_info: VarDraft) -> bool
+    if var_info.storage != SC_INPUT or var_info.id < 0 or var_info.id >= notes.len
+        return false
+    let marked: IdNote = notes[var_info.id]
+    marked.is_builtin and marked.builtin == BUILTIN_INSTANCE_INDEX
+
+# One word of mobile_nerf_rayquery's camera. Two identity mat4s, then the
+# framebuffer size at bytes 128 and 132. 64.0 matches the sample framebuffer,
+# so a ray through the center meets the triangle at z = 2. The outer block
+# is not marked as a matrix, and the ones-fill leaves every ray discarded.
+pub fn nerf_camera_word(offset: i64) -> u32
+    if offset < 0 or (offset & 3) != 0
+        return 0u32
+    if offset == 128 or offset == 132
+        return 0x42800000u32
+    if offset >= 128
+        return 0u32
+    let within: i64 = offset - (offset / 64) * 64
+    if within == 0 or within == 20 or within == 40 or within == 60
+        return 0x3f800000u32
+    0u32
+
+# The same camera aimed at the six-pixel frame. 64 puts every fragment in
+# one corner, so the ray misses and the shader discards.
+pub fn nerf_query_word(offset: i64) -> u32
+    if offset == 128 or offset == 132
+        return 0x40c00000u32
+    nerf_camera_word(offset)
+
+# Indices of the one triangle the ray query hits. Anything else reads past
+# the vertex block.
+pub fn nerf_index_word(offset: i64) -> u32
+    if offset == 4
+        return 1u32
+    if offset == 8
+        return 2u32
+    0u32
+
+# Texture coordinates of those three vertices. Scalar layout puts the
+# vec2 at byte 12 of each 20-byte vertex. 0.5 sits inside the white image.
+pub fn nerf_vertex_word(offset: i64) -> u32
+    if offset < 0 or (offset & 3) != 0
+        return 0u32
+    var vertex: i64 = 0
+    while vertex < 3
+        let base: i64 = vertex * 20
+        if offset == base + 12 or offset == base + 16
+            return 0x3f000000u32
+        vertex += 1
+    0u32
+
+# One word of ray_tracing_extended's closest-hit vertex buffer.
+# Each vertex is two vec4s: position.xyz and normal.x, then normal.yz and uv.
+# The triangle matches the acceleration structure. uv 0.5 samples the white image.
+pub fn extended_vertex_word(offset: i64) -> u32
+    if offset < 0 or (offset & 3) != 0 or offset >= 96
+        return 0u32
+    let vertex: i64 = offset / 32
+    let within: i64 = offset - vertex * 32
+    if within == 0
+        if vertex == 0
+            return 0xbf800000u32
+        if vertex == 1
+            return 0x3f800000u32
+        return 0u32
+    if within == 4
+        if vertex == 2
+            return 0x3f800000u32
+        return 0xbf800000u32
+    if within == 8
+        return 0x40000000u32
+    if within == 20
+        return 0x3f800000u32
+    if within == 24 or within == 28
+        return 0x3f000000u32
+    0u32
+
+# Indices of that triangle. The closest hit reads three uints at primitive 0.
+pub fn extended_index_word(offset: i64) -> u32
+    if offset == 4
+        return 1u32
+    if offset == 8
+        return 2u32
+    0u32
+
+# Data-map slot 0: vertex offset, triangle offset, image 0, object type 0.
+# Object type 0 samples the static buffers and the white texture.
+pub fn extended_map_word(offset: i64) -> u32
+    if offset < 0 or (offset & 3) != 0
+        return 0u32
+    0u32
+
+# How many combined images the closest-hit array declares.
+pub fn extended_texture_count() -> i64
+    26
+
+# The word a uniform block stores at byte `offset`.
+# A leading integer stays 0. A matrix block is three identity mat4s.
+# A clip block also stores (1,1,1,1) at byte 192 and 1.0 at byte 216.
+# Any other block is 1.0 through the first 256 bytes.
+pub fn uniform_bits(item: Binding, offset: i64) -> u32
+    if offset < 0
+        return 0u32
+    if (offset & 3) != 0
+        return 0u32
+    if item.leading_int
+        return 0u32
+    if item.matrix
+        if item.clip
+            if offset >= MATRIX_BYTES and offset < MATRIX_BYTES + 16
+                return ONE_BITS
+            if offset == CLIP_OFFSET
+                return ONE_BITS
+        if offset >= MATRIX_BYTES
+            return 0u32
+        let within: i64 = offset - (offset / 64) * 64
+        if within == 0 or within == 20 or within == 40 or within == 60
+            return ONE_BITS
+        return 0u32
+    if offset < ONES_BYTES
+        return ONE_BITS
+    0u32
+
+# glm::perspective(pi/2, 1, 1, 100) times lookAt from (0, 0, 5). Column-major.
+# Slice 0 is off screen. A later instance, placed by gl_InstanceIndex, is not.
+const VIEW_ZZ_BITS: u32 = 0xbf8295fb
+const VIEW_WZ_BITS: u32 = 0xbf800000
+const VIEW_ZT_BITS: u32 = 0x40452bf6
+const VIEW_WT_BITS: u32 = 0x40a00000
+
+# One word of a physical-pointer push constant.
+# Compute puts the pointer-array address at byte 0. Byte 12 stays 0, so a
+# fault flag in that word does not fire. Graphics puts the camera matrix in
+# the first 64 bytes and the same address at byte 64.
+pub fn pointer_word(graphics: bool, addr: u64, at: i64) -> u32
+    if at < 0 or (at & 3) != 0
+        return 0u32
+    let lo: u32 = addr as u32
+    let hi: u32 = (addr >> 32) as u32
+    if graphics
+        if at == 0 or at == 20
+            return ONE_BITS
+        if at == 40
+            return VIEW_ZZ_BITS
+        if at == 44
+            return VIEW_WZ_BITS
+        if at == 56
+            return VIEW_ZT_BITS
+        if at == 60
+            return VIEW_WT_BITS
+        if at == 64
+            return lo
+        if at == 68
+            return hi
+        return 0u32
+    if at == 0
+        return lo
+    if at == 4
+        return hi
+    0u32
+
+# The descriptors `stage`'s entry point needs. None when `code` is not a
+# SPIR-V module this walker can read.
+pub fn reflect_stage(code: [u8], stage: Stage) -> Option<Reflection>
+    let words: Vec<u32> = spirv_words(code)
+    reflect_words(@words, stage)
+
+# `reflect_stage` for words the caller already split out. None when the
+# header is not a module this walker can read.
+pub fn reflect_words(words: @Vec<u32>, stage: Stage) -> Option<Reflection>
+    if words.len < 5
+        return None
+    if words[0] != SPIRV_MAGIC
+        return None
+    let bound: i64 = words[3] as i64
+    if bound < 1 or bound > MAX_BOUND
+        return None
+    var notes: Vec<IdNote> = vec_zeroed<IdNote>(bound)
+    if notes.len != bound
+        return None
+    var entry: String = string_from("main")
+    var vars: Vec<VarDraft> = vec_new<VarDraft>()
+    var ray_query: bool = false
+    var at: i64 = 5
+    while at < words.len
+        let word: u32 = words[at]
+        let count: i64 = (word >> 16) as i64
+        let op: u32 = word & 0xffffu32
+        if count < 1 or at + count > words.len
+            break
+        let na: i64 = count - 1
+        if op == OP_CAPABILITY and na >= 1 and operand(words, at, 0) == CAP_RAY_QUERY
+            ray_query = true
+        if op == OP_ENTRY
+            note_entry(words, at, na, stage, @&entry)
+        if op == OP_DECORATE
+            note_decorate(@&notes, words, at, na)
+        if op == OP_MEMBER_DECORATE
+            note_member(@&notes, words, at, na)
+        if op == OP_TYPE_INT or op == OP_TYPE_FLOAT or op == OP_TYPE_VECTOR or op == OP_TYPE_IMAGE or op == OP_TYPE_SAMPLER or op == OP_TYPE_SAMPLED_IMAGE or op == OP_TYPE_ARRAY or op == OP_TYPE_RUNTIME_ARRAY or op == OP_TYPE_STRUCT or op == OP_TYPE_POINTER or op == OP_TYPE_ACCEL
+            note_type(@&notes, words, at, na, op)
+        if op == OP_CONSTANT
+            note_constant(@&notes, words, at, na)
+        if op == OP_VARIABLE
+            note_variable(@notes, words, at, na, @&vars)
+        at += count
+    var bindings: Vec<Binding> = vec_new<Binding>()
+    var inputs: Vec<VertInput> = vec_new<VertInput>()
+    var push: bool = false
+    var push_addr: bool = false
+    var push_width: i64 = 0
+    var instance_index: bool = false
+    for i in 0..vars.len
+        match found_of(@notes, vars[i])
+            Found.Bind(binding) => bindings.push(binding)
+            Found.Push(addr) =>
+                push = true
+                push_addr = addr
+                let width: i64 = push_int_width(@notes, vars[i])
+                if width > push_width
+                    push_width = width
+            Found.Skip => pass
+        match vert_input(@notes, vars[i])
+            Some(found) => inputs.push(found)
+            None => pass
+        if reads_instance(@notes, vars[i])
+            instance_index = true
+    Some(Reflection { entry: entry, bindings: bindings, inputs: inputs, push: push, push_addr: push_addr, push_width: push_width, ray_query: ray_query, instance_index: instance_index })

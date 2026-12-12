@@ -1,0 +1,121 @@
+# virtio-gpu for a user process.
+#
+# GpuSubmit posts one Venus command through the driver's slot and copies
+# the response back. The command is only read. GpuMap maps one blob this
+# process created, at an address the kernel chooses. Both require the GPU
+# capability. The kernel's 2D scanout is not a command a process may send.
+
+import klog { klog, klog_dec, klog_hex }
+import mm.uptr { uptr_check_read, uptr_check_write }
+import cap.table { cap_process_has }
+import cap.types { CAP_RIGHT_WRITE, CAP_TYPE_GPU }
+import proc.table { proc_current_pid }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
+import syscall.errno { Errno }
+import syscall.runtime.devmap { map_device_window, unmap_device_window }
+import syscall.runtime.gpu_ids { gpu_ids_admit, gpu_ids_blob_pages, gpu_ids_finish }
+import drivers.virtio.gpu {
+    GPU_CMD_BYTES, GPU_RESP_BYTES, virtio_gpu_host_claim, virtio_gpu_submit,
+}
+import virtio_abi.gpu_user { BlobMap, GpuUserCmd, gpu_command_freeze }
+
+const MAP_OUT_BYTES: u64 = 16
+const U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+# gpu_submit(cmd, cmd_len, resp, resp_len) -> 0, or -errno. The command
+# buffer is read. The response buffer is written when `resp_len` is not 0.
+pub fn sys_gpu_submit_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let pid: u32 = match caller_pid()
+        Some(p) => p
+        None => return Errno.Inval as i64
+    if not cap_process_has(pid, CAP_TYPE_GPU, CAP_RIGHT_WRITE)
+        return Errno.Perm as i64
+    let cmd_len: u64 = rsi
+    let resp_len: u64 = r10
+    if cmd_len < 1 or cmd_len > (GPU_CMD_BYTES as u64) or resp_len > (GPU_RESP_BYTES as u64)
+        return Errno.Inval as i64
+    if uptr_check_read(rdi as *u8, cmd_len) != 0
+        return Errno.Fault as i64
+    if resp_len > 0 and uptr_check_write(rdx as *u8, resp_len) != 0
+        return Errno.Fault as i64
+    let cmd: Span<u8> = span_from_ptr<u8>(rdi as *u8, cmd_len as i64)
+    var resp: Span<u8> = span_from_ptr<u8>(0 as *u8, 0)
+    if resp_len > 0
+        resp = span_from_ptr<u8>(rdx as *u8, resp_len as i64)
+    # One snapshot. Admit and the device both see these bytes, so a second
+    # CPU cannot swap the command for a guest-backed one after the check.
+    var raw: [GPU_CMD_BYTES]u8 = [0; GPU_CMD_BYTES]
+    let body: Span<u8> = match gpu_command_freeze(@raw, cmd)
+        Some(frozen) => frozen
+        None => return Errno.Inval as i64
+    let parsed: GpuUserCmd = match gpu_ids_admit(pid, body)
+        Ok(c) => c
+        Err(e) => return e as i64
+    match virtio_gpu_submit(body, resp)
+        Ok(reply) =>
+            match gpu_ids_finish(pid, parsed, reply)
+                Ok(_) => 0
+                Err(e) => e as i64
+        Err(e) => e as i64
+
+# gpu_map(*{va, size}, resource) -> 0. Maps that blob's pages and writes
+# the user address of its first byte and the blob's own length. The pages
+# are page-sized, so at most 4095 neighbouring bytes of the same page are
+# mapped with the blob.
+pub fn sys_gpu_map_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let pid: u32 = match caller_pid()
+        Some(p) => p
+        None => return Errno.Inval as i64
+    if not cap_process_has(pid, CAP_TYPE_GPU, CAP_RIGHT_WRITE)
+        return Errno.Perm as i64
+    if rsi > 0xFFFFFFFF
+        return Errno.Inval as i64
+    if uptr_check_write(rdi as *u8, MAP_OUT_BYTES) != 0
+        return Errno.Fault as i64
+    let id: u32 = rsi as u32
+    match virtio_gpu_host_claim()
+        Absent => Errno.NoDev as i64
+        Bad => Errno.Inval as i64
+        Ready(window) =>
+            match map_owned_blob(pid, id, window.phys, window.size)
+                Ok(mapped) =>
+                    let out: *u8 = rdi as *u8
+                    let va_out: *u64 = out as *u64
+                    *va_out = mapped.va
+                    let size_out: *u64 = (out + 8) as *u64
+                    *size_out = mapped.size
+                    0
+                Err(e) => e as i64
+
+fn caller_pid() -> Option<u32>
+    let pid: u64 = proc_current_pid()
+    if pid > 0xFFFFFFFF
+        return None
+    Some(pid as u32)
+
+# The user address of a blob and the blob's own length.
+struct MappedBlob
+    va: u64
+    size: u64
+
+fn map_owned_blob(pid: u32, id: u32, phys: u64, window: u64) -> Result<MappedBlob, Errno>
+    let pages: BlobMap = match gpu_ids_blob_pages(pid, id, window)
+        Ok(found) => found
+        Err(e) => return Err(e)
+    if phys > U64_MAX - pages.phys_off
+        return Err(Errno.Inval)
+    match map_device_window(phys + pages.phys_off, pages.bytes)
+        Ok(mapped) =>
+            if mapped.va > U64_MAX - pages.slide
+                unmap_device_window(mapped)
+                return Err(Errno.Inval)
+            let va: u64 = mapped.va + pages.slide
+            klog("[virtio-gpu] blob ")
+            klog_dec(pages.size as i64)
+            klog(" bytes at 0x")
+            klog_hex(va)
+            klog("\n")
+            Ok(MappedBlob { va: va, size: pages.size })
+        Err(e) => Err(e)

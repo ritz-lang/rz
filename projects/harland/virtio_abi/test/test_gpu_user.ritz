@@ -1,0 +1,502 @@
+# test_gpu_user.ritz - which virtio-gpu commands a process may send.
+#
+# Opcodes are the values in Linux's virtio_gpu.h. A test names those
+# numbers itself, so a wrong opcode or a command that should be refused
+# fails here. The table records an id only when the test says the device
+# accepted the command.
+
+import ritzlib.endian { endian_read_u32_le, endian_read_u64_le, endian_write_u32_le, endian_write_u64_le }
+import ritzlib.option { Option }
+
+import virtio_abi.gpu_user {
+    GPU_CMD_MAP_BLOB, GPU_HOST_CAP, GPU_ID_SLOTS, GPU_KERNEL_RESOURCE,
+    GPU_KERNEL_RESOURCE_NEXT, GPU_MAP_BLOB_BYTES,
+    BlobMap, GpuIdTable, GpuReply, GpuUserCmd, GpuUserError,
+    blob_window, gpu_command_freeze, gpu_reply_ok, gpu_reply_read,
+}
+
+fn put_op(buf: [u8], code: u32)
+    endian_write_u32_le(buf, 0, code)
+
+fn put_ctx(buf: [u8], id: u32)
+    endian_write_u32_le(buf, 16, id)
+
+fn put_res(buf: [u8], id: u32)
+    endian_write_u32_le(buf, 24, id)
+
+# RESOURCE_CREATE_BLOB with no guest entries. The buffer must hold 56 bytes.
+fn put_blob(buf: [u8], id: u32, mem: u32, entries: u32, size: u64)
+    put_op(buf, 0x010c)
+    put_res(buf, id)
+    endian_write_u32_le(buf, 28, mem)
+    endian_write_u32_le(buf, 36, entries)
+    endian_write_u64_le(buf, 48, size)
+
+fn put_submit(buf: [u8], ctx_id: u32, size: u32)
+    put_op(buf, 0x0207)
+    put_ctx(buf, ctx_id)
+    put_res(buf, size)
+
+# `bytes` is refused as `want`. Fails the calling test otherwise.
+[[test_helper]]
+fn refused(table: @GpuIdTable, pid: u32, bytes: [u8], want: GpuUserError)
+    match table.admit(pid, bytes)
+        Ok(_) =>
+            assert false, "the command is refused"
+        Err(got) =>
+            assert got == want, "why it is refused"
+
+# The command `bytes` are. Fails the calling test when they are refused.
+[[test_helper]]
+fn allowed(table: @GpuIdTable, pid: u32, bytes: [u8]) -> GpuUserCmd
+    match table.admit(pid, bytes)
+        Ok(cmd) => cmd
+        Err(_) =>
+            assert false, "the command is allowed"
+            GpuUserCmd.Capset
+
+# Record that the device accepted `bytes`. Fails the calling test otherwise.
+[[test_helper]]
+fn record(table: @&GpuIdTable, pid: u32, bytes: [u8], offset: Option<u64>)
+    let cmd: GpuUserCmd = allowed(table, pid, bytes)
+    match table.note(pid, cmd, offset)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the device acceptance is recorded"
+
+# The pages of a blob that fits. Fails the calling test when it does not.
+[[test_helper]]
+fn pages(offset: u64, size: u64, window: u64) -> BlobMap
+    match blob_window(offset, size, window)
+        Some(mapped) => mapped
+        None =>
+            assert false, "the blob fits in the window"
+            BlobMap { phys_off: 0, bytes: 0, slide: 0, size: 0 }
+
+[[test]]
+fn test_published_ids_are_the_kernel_scanout() -> i32
+    assert GPU_KERNEL_RESOURCE == 1, "the scanout resource"
+    assert GPU_KERNEL_RESOURCE_NEXT == 2, "the scanout's second resource"
+    assert GPU_CMD_MAP_BLOB == 0x0208, "RESOURCE_MAP_BLOB"
+    assert GPU_MAP_BLOB_BYTES == 40, "the map command is 40 bytes"
+    assert GPU_HOST_CAP == 268435456, "the host window cap is 256 MiB"
+    assert GPU_ID_SLOTS == 64, "the id table holds 64 ids"
+    0
+
+[[test]]
+fn test_two_d_and_scanout_commands_are_denied() -> i32
+    let table: GpuIdTable = GpuIdTable.new()
+    # Display info, create 2D, unref, set scanout, flush, transfer,
+    # attach backing, detach backing, set scanout blob.
+    let codes: [9]u32 = [
+        0x0100, 0x0101, 0x0102, 0x0103, 0x0104, 0x0105, 0x0106, 0x0107, 0x010d,
+    ]
+    var i: i64 = 0
+    while i < 9
+        var short_cmd: [4]u8 = [0; 4]
+        put_op(@short_cmd, codes[i])
+        refused(@table, 4, @short_cmd, GpuUserError.Denied)
+        var long_cmd: [64]u8 = [0; 64]
+        put_op(@long_cmd, codes[i])
+        # A guest-physical page in the tail must not make the command allowed.
+        endian_write_u64_le(@long_cmd, 32, 0x2000)
+        refused(@table, 4, @long_cmd, GpuUserError.Denied)
+        i += 1
+    0
+
+[[test]]
+fn test_a_short_or_unknown_command_is_refused() -> i32
+    let table: GpuIdTable = GpuIdTable.new()
+    var bytes: [4]u8 = [0; 4]
+    let head: [u8] = @bytes
+    refused(@table, 4, head[0..0], GpuUserError.Short)
+    put_op(@bytes, 0x0108)
+    refused(@table, 4, head[0..3], GpuUserError.Short)
+    var edid: [32]u8 = [0; 32]
+    put_op(@edid, 0x010a)
+    refused(@table, 4, @edid, GpuUserError.Unknown)
+    var other: [4]u8 = [0; 4]
+    put_op(@other, 0x0204)
+    refused(@table, 4, @other, GpuUserError.Unknown)
+    0
+
+[[test]]
+fn test_capset_commands_must_be_exact() -> i32
+    let table: GpuIdTable = GpuIdTable.new()
+    var info: [33]u8 = [0; 33]
+    put_op(@info, 0x0108)
+    let info_bytes: [u8] = @info
+    refused(@table, 4, info_bytes[0..31], GpuUserError.Short)
+    match allowed(@table, 4, info_bytes[0..32])
+        CapsetInfo => pass
+        _ =>
+            assert false, "GET_CAPSET_INFO"
+    refused(@table, 4, info_bytes, GpuUserError.Trailing)
+    var cap: [33]u8 = [0; 33]
+    put_op(@cap, 0x0109)
+    let cap_bytes: [u8] = @cap
+    refused(@table, 4, cap_bytes[0..31], GpuUserError.Short)
+    match allowed(@table, 4, cap_bytes[0..32])
+        Capset => pass
+        _ =>
+            assert false, "GET_CAPSET"
+    refused(@table, 4, cap_bytes, GpuUserError.Trailing)
+    0
+
+[[test]]
+fn test_a_host_blob_is_recorded_only_after_acceptance() -> i32
+    var table: GpuIdTable = GpuIdTable.new()
+    var buf: [56]u8 = [0; 56]
+    put_blob(@buf, 3, 2, 0, 4096)
+    match allowed(@table, 4, @buf)
+        CreateBlob { resource, bytes } =>
+            assert resource == 3, "the resource id"
+            assert bytes == 4096, "the declared length"
+        _ =>
+            assert false, "a blob create"
+    # admit does not record, so the same create is still free.
+    record(@&table, 4, @buf, None)
+    refused(@table, 4, @buf, GpuUserError.Busy)
+    assert table.blob(4, 3).is_none(), "a create does not map the blob"
+    0
+
+[[test]]
+fn test_a_guest_backed_blob_is_denied() -> i32
+    let table: GpuIdTable = GpuIdTable.new()
+    var guest: [56]u8 = [0; 56]
+    put_blob(@guest, 3, 1, 0, 4096)
+    refused(@table, 4, @guest, GpuUserError.Denied)
+    var backed: [80]u8 = [0; 80]
+    put_blob(@backed, 3, 2, 1, 4096)
+    endian_write_u64_le(@backed, 56, 0x1000)
+    refused(@table, 4, @backed, GpuUserError.Denied)
+    var trail: [57]u8 = [0; 57]
+    put_blob(@trail, 3, 2, 0, 4096)
+    refused(@table, 4, @trail, GpuUserError.Trailing)
+    var full: [56]u8 = [0; 56]
+    put_blob(@full, 3, 2, 0, 4096)
+    let full_bytes: [u8] = @full
+    refused(@table, 4, full_bytes[0..55], GpuUserError.Short)
+    var zero: [56]u8 = [0; 56]
+    put_blob(@zero, 3, 2, 0, 0)
+    refused(@table, 4, @zero, GpuUserError.Range)
+    var huge: [56]u8 = [0; 56]
+    put_blob(@huge, 3, 2, 0, GPU_HOST_CAP + 1)
+    refused(@table, 4, @huge, GpuUserError.Range)
+    var cap: [56]u8 = [0; 56]
+    put_blob(@cap, 3, 2, 0, GPU_HOST_CAP)
+    match allowed(@table, 4, @cap)
+        CreateBlob(_, bytes) =>
+            assert bytes == GPU_HOST_CAP, "the cap itself fits"
+        _ =>
+            assert false, "a blob at the cap"
+    0
+
+[[test]]
+fn test_kernel_and_zero_ids_are_reserved() -> i32
+    let table: GpuIdTable = GpuIdTable.new()
+    var blob: [56]u8 = [0; 56]
+    put_blob(@blob, 0, 2, 0, 4096)
+    refused(@table, 4, @blob, GpuUserError.Reserved)
+    put_blob(@blob, 1, 2, 0, 4096)
+    refused(@table, 4, @blob, GpuUserError.Reserved)
+    put_blob(@blob, 2, 2, 0, 4096)
+    refused(@table, 4, @blob, GpuUserError.Reserved)
+    var ctx: [96]u8 = [0; 96]
+    put_op(@ctx, 0x0200)
+    put_ctx(@ctx, 0)
+    refused(@table, 4, @ctx, GpuUserError.Reserved)
+    put_ctx(@ctx, 1)
+    match allowed(@table, 4, @ctx)
+        CtxCreate(id) =>
+            assert id == 1, "context 1 is not a scanout resource"
+        _ =>
+            assert false, "a context create"
+    0
+
+[[test]]
+fn test_another_process_cannot_use_our_ids() -> i32
+    var table: GpuIdTable = GpuIdTable.new()
+    var ctx: [96]u8 = [0; 96]
+    put_op(@ctx, 0x0200)
+    put_ctx(@ctx, 9)
+    record(@&table, 4, @ctx, None)
+    var blob: [56]u8 = [0; 56]
+    put_blob(@blob, 8, 2, 0, 4096)
+    record(@&table, 4, @blob, None)
+    var submit: [32]u8 = [0; 32]
+    put_submit(@submit, 9, 0)
+    match allowed(@table, 4, @submit)
+        Submit(id) =>
+            assert id == 9, "our context"
+        _ =>
+            assert false, "a submit"
+    refused(@table, 5, @submit, GpuUserError.NotOwner)
+    var link: [32]u8 = [0; 32]
+    put_op(@link, 0x0202)
+    put_ctx(@link, 9)
+    put_res(@link, 8)
+    match allowed(@table, 4, @link)
+        Attach(ctx_id, resource) =>
+            assert ctx_id == 9, "the context"
+            assert resource == 8, "the resource"
+        _ =>
+            assert false, "an attach"
+    refused(@table, 5, @link, GpuUserError.NotOwner)
+    put_op(@link, 0x0203)
+    match allowed(@table, 4, @link)
+        Detach(_, _) => pass
+        _ =>
+            assert false, "a detach"
+    var uuid: [32]u8 = [0; 32]
+    put_op(@uuid, 0x010b)
+    put_res(@uuid, 8)
+    match allowed(@table, 4, @uuid)
+        AssignUuid(id) =>
+            assert id == 8, "our resource"
+        _ =>
+            assert false, "an assign"
+    refused(@table, 5, @uuid, GpuUserError.NotOwner)
+    refused(@table, 5, @blob, GpuUserError.Busy)
+    var die: [24]u8 = [0; 24]
+    put_op(@die, 0x0201)
+    put_ctx(@die, 9)
+    refused(@table, 5, @die, GpuUserError.NotOwner)
+    record(@&table, 4, @die, None)
+    # The context id is free again for the same process.
+    record(@&table, 4, @ctx, None)
+    0
+
+[[test]]
+fn test_a_full_table_refuses_another_create() -> i32
+    var table: GpuIdTable = GpuIdTable.new()
+    var n: i64 = 1
+    while n <= GPU_ID_SLOTS
+        var ctx: [96]u8 = [0; 96]
+        put_op(@ctx, 0x0200)
+        put_ctx(@ctx, n as u32)
+        record(@&table, 7, @ctx, None)
+        n += 1
+    var extra: [96]u8 = [0; 96]
+    put_op(@extra, 0x0200)
+    put_ctx(@extra, (GPU_ID_SLOTS + 1) as u32)
+    refused(@table, 7, @extra, GpuUserError.Full)
+    var blob: [56]u8 = [0; 56]
+    put_blob(@blob, 3, 2, 0, 4096)
+    refused(@table, 7, @blob, GpuUserError.Full)
+    var die: [24]u8 = [0; 24]
+    put_op(@die, 0x0201)
+    put_ctx(@die, 1)
+    record(@&table, 7, @die, None)
+    record(@&table, 7, @blob, None)
+    0
+
+[[test]]
+fn test_submit_is_the_header_plus_the_declared_tail() -> i32
+    var table: GpuIdTable = GpuIdTable.new()
+    var ctx: [96]u8 = [0; 96]
+    put_op(@ctx, 0x0200)
+    put_ctx(@ctx, 9)
+    record(@&table, 4, @ctx, None)
+    var bare: [32]u8 = [0; 32]
+    put_submit(@bare, 9, 0)
+    match allowed(@table, 4, @bare)
+        Submit(_) => pass
+        _ =>
+            assert false, "a submit with an empty tail"
+    var short_cmd: [32]u8 = [0; 32]
+    put_submit(@short_cmd, 9, 4)
+    refused(@table, 4, @short_cmd, GpuUserError.Short)
+    var exact: [36]u8 = [0; 36]
+    put_submit(@exact, 9, 4)
+    match allowed(@table, 4, @exact)
+        Submit(id) =>
+            assert id == 9, "the context"
+        _ =>
+            assert false, "a submit whose tail is the size field"
+    var trail: [40]u8 = [0; 40]
+    put_submit(@trail, 9, 4)
+    refused(@table, 4, @trail, GpuUserError.Trailing)
+    var missing: [32]u8 = [0; 32]
+    put_submit(@missing, 3, 0)
+    refused(@table, 4, @missing, GpuUserError.NotOwner)
+    var zero: [32]u8 = [0; 32]
+    put_submit(@zero, 0, 0)
+    refused(@table, 4, @zero, GpuUserError.Reserved)
+    0
+
+[[test]]
+fn test_map_keeps_the_offset_the_device_wrote() -> i32
+    var table: GpuIdTable = GpuIdTable.new()
+    var blob: [56]u8 = [0; 56]
+    put_blob(@blob, 8, 2, 0, 4096)
+    record(@&table, 4, @blob, None)
+    var map_cmd: [40]u8 = [0; 40]
+    put_op(@map_cmd, 0x0208)
+    put_res(@map_cmd, 8)
+    match allowed(@table, 4, @map_cmd)
+        MapBlob(id) =>
+            assert id == 8, "our resource"
+        _ =>
+            assert false, "a map"
+    let early: GpuUserCmd = allowed(@table, 4, @map_cmd)
+    match table.note(4, early, None)
+        Ok(_) =>
+            assert false, "a map needs the device offset"
+        Err(got) =>
+            assert got == GpuUserError.Short, "no offset"
+    assert table.blob(4, 8).is_none(), "the blob stays unmapped"
+    record(@&table, 4, @map_cmd, Some(0x1000))
+    match table.blob(4, 8)
+        Some(got) =>
+            assert got.bytes == 4096, "the declared length"
+            assert got.offset == 0x1000, "the offset the device wrote"
+        None =>
+            assert false, "the blob is mapped"
+    var unmap: [32]u8 = [0; 32]
+    put_op(@unmap, 0x0209)
+    put_res(@unmap, 8)
+    record(@&table, 4, @unmap, None)
+    assert table.blob(4, 8).is_none(), "an unmap drops the mapping"
+    # The resource itself remains, so it can be mapped again.
+    record(@&table, 4, @map_cmd, Some(0))
+    match table.blob(4, 8)
+        Some(got) =>
+            assert got.offset == 0, "mapped at the start of the window"
+        None =>
+            assert false, "mapped again"
+    0
+
+[[test]]
+fn test_forget_drops_only_that_process() -> i32
+    var table: GpuIdTable = GpuIdTable.new()
+    var ours: [56]u8 = [0; 56]
+    put_blob(@ours, 8, 2, 0, 4096)
+    record(@&table, 4, @ours, None)
+    var ours_map: [40]u8 = [0; 40]
+    put_op(@ours_map, 0x0208)
+    put_res(@ours_map, 8)
+    record(@&table, 4, @ours_map, Some(128))
+    var theirs: [56]u8 = [0; 56]
+    put_blob(@theirs, 9, 2, 0, 8192)
+    record(@&table, 5, @theirs, None)
+    var their_map: [40]u8 = [0; 40]
+    put_op(@their_map, 0x0208)
+    put_res(@their_map, 9)
+    record(@&table, 5, @their_map, Some(0))
+    table.forget(4)
+    assert table.blob(4, 8).is_none(), "process 4 is gone"
+    match table.blob(5, 9)
+        Some(got) =>
+            assert got.bytes == 8192, "process 5 keeps its blob"
+        None =>
+            assert false, "process 5 still owns its blob"
+    record(@&table, 4, @ours, None)
+    0
+
+[[test]]
+fn test_blob_pages_stay_inside_the_window() -> i32
+    assert blob_window(0, 0, 8192).is_none(), "an empty blob"
+    assert blob_window(8192, 1, 8192).is_none(), "an offset past the window"
+    assert blob_window(8000, 200, 8192).is_none(), "a size past the window"
+    assert blob_window(0, 100, 1000).is_none(), "its page runs past the window"
+    let one: BlobMap = pages(0, 4096, 8192)
+    assert one.phys_off == 0, "the first page"
+    assert one.bytes == 4096, "one page"
+    assert one.slide == 0, "the blob starts the page"
+    assert one.size == 4096, "the blob length"
+    let into: BlobMap = pages(100, 10, 8192)
+    assert into.phys_off == 0, "the page that holds byte 100"
+    assert into.bytes == 4096, "that one page"
+    assert into.slide == 100, "the blob starts 100 bytes in"
+    assert into.size == 10, "the blob length"
+    let cross: BlobMap = pages(4090, 20, 8192)
+    assert cross.phys_off == 0, "the first of the two pages"
+    assert cross.bytes == 8192, "both pages"
+    assert cross.slide == 4090, "where the blob starts"
+    let next: BlobMap = pages(4096, 4096, 8192)
+    assert next.phys_off == 4096, "the second page"
+    assert next.bytes == 4096, "one page"
+    assert next.slide == 0, "the blob starts that page"
+    assert blob_window(4096, 4097, 8192).is_none(), "the next page is outside"
+    0
+
+[[test]]
+fn test_success_replies_are_the_ok_range() -> i32
+    assert not gpu_reply_ok(0x10ff), "below OK_NODATA"
+    assert gpu_reply_ok(0x1100), "OK_NODATA"
+    assert gpu_reply_ok(0x1106), "OK_MAP_INFO"
+    assert not gpu_reply_ok(0x1107), "past the ok range"
+    assert not gpu_reply_ok(0x1200), "an error response"
+    0
+
+# The map offset is the one in the driver's command slot. A short response
+# has no code, and a command that is not a complete map has no offset.
+[[test]]
+fn test_the_map_offset_is_read_from_the_command_slot() -> i32
+    var cmd: [40]u8 = [0; 40]
+    endian_write_u32_le(@cmd, 0, GPU_CMD_MAP_BLOB)
+    endian_write_u64_le(@cmd, 32, 0x2000)
+    var resp: [8]u8 = [0; 8]
+    endian_write_u32_le(@resp, 0, 0x1106)
+    let reply: GpuReply = gpu_reply_read(@cmd, @resp)
+    assert reply.code == 0x1106, "the response code"
+    match reply.offset
+        Some(off) =>
+            assert off == 0x2000, "the offset in the command"
+        None =>
+            assert false, "a map command carries an offset"
+    let resp_bytes: [u8] = @resp
+    let no_code: GpuReply = gpu_reply_read(@cmd, resp_bytes[0..3])
+    assert no_code.code == 0, "a short response has no code"
+    var other: [40]u8 = [0; 40]
+    endian_write_u32_le(@other, 0, 0x0207)
+    endian_write_u64_le(@other, 32, 0x2000)
+    match gpu_reply_read(@other, @resp).offset
+        Some(_) =>
+            assert false, "only a map command has an offset"
+        None => pass
+    let head: [u8] = @cmd
+    match gpu_reply_read(head[0..39], @resp).offset
+        Some(_) =>
+            assert false, "a short map command has no offset"
+        None => pass
+    0
+
+# The posted command is a copy. A caller-supplied map offset does not
+# survive it, and a create's flags do.
+[[test]]
+fn test_freeze_drops_a_caller_map_offset() -> i32
+    var src: [40]u8 = [0; 40]
+    let cmd: [u8] = @src
+    put_op(cmd, GPU_CMD_MAP_BLOB)
+    put_res(cmd, 3)
+    endian_write_u64_le(cmd, 32, 0x1000)
+    var dst: [40]u8 = [0; 40]
+    let frozen: [u8] = match gpu_command_freeze(@dst, cmd)
+        Some(copied) => copied
+        None =>
+            assert false, "the command fits"
+            return 1
+    assert frozen.len() == 40, "the whole command"
+    assert endian_read_u32_le(frozen, 0) == GPU_CMD_MAP_BLOB, "the opcode"
+    assert endian_read_u32_le(frozen, 24) == 3, "the resource id"
+    assert endian_read_u64_le(frozen, 32) == 0, "the caller does not choose the offset"
+    assert endian_read_u64_le(cmd, 32) == 0x1000, "the caller's buffer stays"
+    var blob: [56]u8 = [0; 56]
+    let create: [u8] = @blob
+    put_blob(create, 9, 2, 0, 4096)
+    endian_write_u32_le(create, 32, 0x7)
+    var held: [56]u8 = [0; 56]
+    let same: [u8] = match gpu_command_freeze(@held, create)
+        Some(copied) => copied
+        None =>
+            assert false, "the create fits"
+            return 1
+    assert endian_read_u32_le(same, 32) == 0x7, "a create's flags are kept"
+    assert endian_read_u64_le(same, 48) == 4096, "a create's size is kept"
+    var tiny: [8]u8 = [0; 8]
+    assert gpu_command_freeze(@tiny, cmd).is_none(), "a short destination"
+    let empty: [u8] = cmd[0..0]
+    assert gpu_command_freeze(@dst, empty).is_none(), "an empty command"
+    0

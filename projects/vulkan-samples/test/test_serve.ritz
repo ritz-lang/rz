@@ -1,0 +1,215 @@
+# The host side of the guest link, without a GPU. A 6x6 frame fits the
+# console line, a kernel log is not a request, and a rejected draw is
+# reported when the guest sends END.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import device { Device, Frame, Recorder, RunError, frame_empty }
+import kind { Stage }
+import vs1 { Command, Link, Step, apply, frame_reply, guest_compute_line, guest_frame_line, link_new, parse_command }
+
+fn zeros(n: i64) -> Vec<u8>
+    var pixels: Vec<u8> = vec_new<u8>()
+    var i: i64 = 0
+    while i < n
+        if not pixels.push(0)
+            return pixels
+        i += 1
+    pixels
+
+[[test]]
+fn test_guest_readback_lines_are_not_the_host_link() -> i32
+    let pixels: Vec<u8> = zeros(144)
+    let frame: String = guest_frame_line(6, 6, span_from_vec<u8>(@pixels))
+    let text: StrView = frame.as_view()
+    assert not text.starts_with("VS1 "), "the guest frame is not a host request"
+    assert text.starts_with("readback frame 6 6 "), "width and height stay on the line"
+    assert text.len < 255, "under the console line"
+    let buffer: Vec<u8> = zeros(16)
+    let compute: String = guest_compute_line(span_from_vec<u8>(@buffer))
+    let got: StrView = compute.as_view()
+    assert not got.starts_with("VS1 "), "the guest buffer is not a host request"
+    assert got.starts_with("readback compute "), "buffer prefix"
+    0
+
+[[test]]
+fn test_frame_reply_fits_the_console_line() -> i32
+    let pixels: Vec<u8> = zeros(144)
+    let line: String = frame_reply(6, 6, span_from_vec<u8>(@pixels))
+    let text: StrView = line.as_view()
+    assert text.len == 206, "6x6 frame is 206 bytes"
+    assert text.len < 255, "under the console line"
+    assert text.starts_with("VS1 FRAME 6 6 "), "prefix"
+    0
+
+[[test]]
+fn test_parse_command_ignores_the_kernel_log() -> i32
+    match parse_command("[init] run /bin/vulkan-samples")
+        Ok(cmd) =>
+            match cmd
+                Ignore => pass
+                _ =>
+                    assert false, "a log line is ignored"
+        Err(_) =>
+            assert false, "a log line parses"
+    match parse_command("VS1 HELLO\n")
+        Ok(cmd) =>
+            match cmd
+                Hello => pass
+                _ =>
+                    assert false, "hello"
+        Err(_) =>
+            assert false, "hello parses"
+    match parse_command("VS1 HELLO[netd] ready: generation 2 published")
+        Ok(cmd) =>
+            match cmd
+                Hello => pass
+                _ =>
+                    assert false, "hello with a kernel tail"
+        Err(_) =>
+            assert false, "hello with a kernel tail parses"
+    match parse_command("VS1 NAME NVIDIA RTX 3500 Ada Generation Laptop GPU")
+        Ok(cmd) =>
+            match cmd
+                Ignore => pass
+                _ =>
+                    assert false, "an echoed name"
+        Err(_) =>
+            assert false, "an echoed name parses"
+    match parse_command("VS1 OK")
+        Ok(cmd) =>
+            match cmd
+                Ignore => pass
+                _ =>
+                    assert false, "an echoed ok"
+        Err(_) =>
+            assert false, "an echoed ok parses"
+    match parse_command("VS1 FRAME 6 6 AAAA")
+        Ok(cmd) =>
+            match cmd
+                Ignore => pass
+                _ =>
+                    assert false, "an echoed frame"
+        Err(_) =>
+            assert false, "an echoed frame parses"
+    match parse_command("VS1 DRAW 0 1 3 AAAA")
+        Ok(cmd) =>
+            match cmd
+                Command.Draw { vert, frag, count, vertices } =>
+                    assert vert == 0, "vert handle"
+                    assert frag == 1, "frag handle"
+                    assert count == 3, "three vertices"
+                    assert vertices.len == 3, "decoded bytes"
+                    assert vertices.get(0) == 0, "first byte"
+                _ =>
+                    assert false, "a draw"
+        Err(_) =>
+            assert false, "the draw parses"
+    0
+
+[[test]]
+fn test_apply_names_the_device_and_ends_empty() -> i32
+    var gpu: Recorder = Recorder.new()
+    var link: Link = link_new()
+    match apply(@&link, @&gpu, Command.Hello)
+        Reply(text) =>
+            assert text.as_view().eq("VS1 NAME recorder"), "device name"
+        Silent =>
+            assert false, "hello replies"
+        Stop =>
+            assert false, "hello replies"
+    match apply(@&link, @&gpu, Command.Begin(string_from("open_cl_common")))
+        Silent => pass
+        Reply(_) =>
+            assert false, "begin is silent"
+        Stop =>
+            assert false, "begin is silent"
+    match apply(@&link, @&gpu, Command.End)
+        Reply(text) =>
+            assert text.as_view().eq("VS1 OK"), "no pixels and no compute"
+        Silent =>
+            assert false, "end replies"
+        Stop =>
+            assert false, "end replies"
+    0
+
+# A device whose draw the host must report, and nothing else.
+struct Rejecting
+    marker: i64
+
+impl Device for Rejecting
+    fn begin_sample(self: @&Rejecting, id: StrView) -> Result<(), RunError>
+        if id.len < 0
+            return Err(RunError.UnknownSample(id))
+        Ok(())
+
+    fn shader_module(self: @&Rejecting, stage: Stage, code: [u8]) -> Result<i64, RunError>
+        match stage
+            Vertex => Ok(code.len)
+            Fragment => Ok(code.len)
+            Compute => Ok(code.len)
+            Ray => Ok(code.len)
+            Mesh => Ok(code.len)
+            Geometry => Ok(code.len)
+            Other => Ok(code.len)
+
+    fn draw(self: @&Rejecting, vert: i64, frag: i64, vertices: [u8], count: i64) -> Result<(), RunError>
+        var why: String = string_new()
+        let nbytes: i64 = vertices.len
+        format_into(@&why, "draw refused {vert} {frag} {count} {nbytes}")
+        Err(RunError.Rejected(why))
+
+    fn dispatch(self: @&Rejecting, comp: i64, x: i64, y: i64, z: i64) -> Result<(), RunError>
+        if comp < 0 or x < 0 or y < 0 or z < 0
+            return Err(RunError.Rejected(string_from("dispatch")))
+        Ok(())
+
+    fn trace(self: @&Rejecting, raygen: i64) -> Result<(), RunError>
+        if raygen < 0
+            return Err(RunError.Rejected(string_from("trace")))
+        Ok(())
+
+    fn mesh(self: @&Rejecting, shader: i64) -> Result<(), RunError>
+        if shader < 0
+            return Err(RunError.Rejected(string_from("mesh")))
+        Ok(())
+
+    fn end_sample(self: @&Rejecting) -> Result<Frame, RunError>
+        Ok(frame_empty())
+
+    fn device_name(self: @Rejecting) -> StrView
+        "rejecting"
+
+[[test]]
+fn test_apply_reports_a_rejected_draw_at_end() -> i32
+    var gpu: Rejecting = Rejecting { marker: 0 }
+    var link: Link = link_new()
+    match apply(@&link, @&gpu, Command.Begin(string_from("hello_triangle")))
+        Silent => pass
+        Reply(_) =>
+            assert false, "begin is silent"
+        Stop =>
+            assert false, "begin is silent"
+    var vertices: Vec<u8> = vec_new<u8>()
+    let draw: Command = Command.Draw { vert: 0, frag: 1, count: 3, vertices: vertices }
+    match apply(@&link, @&gpu, draw)
+        Silent => pass
+        Reply(_) =>
+            assert false, "draw stays quiet"
+        Stop =>
+            assert false, "draw stays quiet"
+    match apply(@&link, @&gpu, Command.End)
+        Reply(text) =>
+            let line: StrView = text.as_view()
+            assert line.starts_with("VS1 FAIL "), "reported at end"
+            assert line.contains("draw refused"), "the device reason"
+            assert line.len <= 200, "the fail line fits"
+        Silent =>
+            assert false, "end replies"
+        Stop =>
+            assert false, "end replies"
+    0

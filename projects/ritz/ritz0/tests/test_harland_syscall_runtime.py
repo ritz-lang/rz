@@ -101,6 +101,9 @@ AREAS = {
     "framebuffer": ["sys_fb_info_impl", "sys_fb_map_impl", "sys_fb_info_handler", "sys_fb_map_handler", "sys_fb_epoch_handler"],
     # IvshmemMap (213): map a QEMU ivshmem-plain BAR into the caller.
     "ivshmem": ["sys_ivshmem_map_handler"],
+    # GpuSubmit (0x705) and GpuMap (0x706): one virtio-gpu command, and the
+    # host-visible window.
+    "gpu": ["sys_gpu_submit_handler", "sys_gpu_map_handler"],
     # DrvIrqWait (220)
     "driver": ["drv_irq_wait_park_count", "sys_drv_irq_wait_handler",
                # DrvMmioMap (221), DrvDmaAlloc (222)
@@ -338,8 +341,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # with NsNarrow (0x406, a NAMESPACE narrowed to a subtree); 114 with
     # BootProgress (0xB11, init raising /sys/boot/progress); 115 with
     # CapClose (0x407, drop the caller's entry, not its copies); 116 with
-    # Fsync (0x11C).
-    assert len(regs) == 116, regs
+    # Fsync (0x11C); 118 with GpuSubmit and GpuMap, the virtio-gpu command
+    # and its host window.
+    assert len(regs) == 118, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

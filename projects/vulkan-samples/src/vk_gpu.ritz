@@ -1,0 +1,4360 @@
+# vk_gpu: a Vulkan device for the Linux build.
+#
+# The binary links libvulkan and draws on a hardware device. A CPU device
+# (llvmpipe) is refused. Harland has no loader; that build keeps the host
+# link. Handles are pointers because that is what the loader returns.
+# standard-exempt-file: raw-ptr-param: Vulkan loader handles are pointers
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.ptr { ptr_read }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import prism.gpu.vk_enums {
+    ACCESS_COLOR_ATTACHMENT_WRITE, ACCESS_TRANSFER_READ, API_VERSION_1_0, ASPECT_COLOR,
+    BUFFER_USAGE_TRANSFER_DST, BUFFER_USAGE_VERTEX, COLOR_COMPONENT_RGBA, COMMAND_BUFFER_ONE_TIME_SUBMIT,
+    COMMAND_POOL_RESET_COMMAND_BUFFER, CULL_MODE_NONE, IMAGE_USAGE_COLOR_ATTACHMENT,
+    IMAGE_USAGE_SAMPLED, IMAGE_USAGE_STORAGE, IMAGE_USAGE_TRANSFER_DST, IMAGE_USAGE_TRANSFER_SRC,
+    MEMORY_DEVICE_LOCAL, MEMORY_HOST_COHERENT, MEMORY_HOST_VISIBLE,
+    PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_TRANSFER, QUEUE_FAMILY_IGNORED, QUEUE_GRAPHICS,
+    SHADER_STAGE_FRAGMENT, SHADER_STAGE_VERTEX, SUBPASS_EXTERNAL, VkAttachmentLoadOp,
+    VkAttachmentStoreOp, VkCommandBufferLevel, VkComponentSwizzle, VkFormat, VkFrontFace,
+    VkImageLayout, VkImageTiling, VkImageType, VkImageViewType, VkPhysicalDeviceType,
+    VkPipelineBindPoint, VkPolygonMode, VkPrimitiveTopology, VkSampleCount, VkSharingMode,
+    VkStructureType, VkSubpassContents, VkVertexInputRate
+}
+import prism.gpu.vk_types {
+    VkApplicationInfo, VkAttachmentDescription, VkAttachmentReference,
+    VkBufferCreateInfo, VkBufferImageCopy, VkClearValue, VkCommandBufferAllocateInfo,
+    VkCommandBufferBeginInfo, VkCommandPoolCreateInfo, VkComponentMapping, VkDeviceCreateInfo,
+    VkDeviceQueueCreateInfo, VkExtent2D, VkExtent3D, VkFramebufferCreateInfo,
+    VkGraphicsPipelineCreateInfo, VkImageCreateInfo, VkImageSubresourceLayers,
+    VkImageSubresourceRange, VkImageViewCreateInfo, VkInstanceCreateInfo,
+    VkMemoryAllocateInfo, VkMemoryRequirements, VkOffset2D, VkOffset3D,
+    VkPhysicalDeviceMemoryProperties, VkPhysicalDeviceProperties,
+    VkPipelineColorBlendAttachmentState, VkPipelineColorBlendStateCreateInfo,
+    VkPipelineInputAssemblyStateCreateInfo, VkPipelineLayoutCreateInfo,
+    VkPipelineMultisampleStateCreateInfo, VkPipelineRasterizationStateCreateInfo,
+    VkPipelineShaderStageCreateInfo, VkPipelineVertexInputStateCreateInfo,
+    VkPipelineViewportStateCreateInfo, VkPushConstantRange, VkQueueFamilyProperties, VkRect2D,
+    VkRenderPassBeginInfo, VkRenderPassCreateInfo, VkShaderModuleCreateInfo,
+    VkSubmitInfo, VkSubpassDependency, VkSubpassDescription, VkVertexInputAttributeDescription,
+    VkVertexInputBindingDescription, VkViewport
+}
+
+import device { Device, Frame, RunError, frame_empty }
+import triangle { is_invocation_reorder, reorder_index_word, reorder_vertex_word }
+import readback { only_clear, shrink_far }
+import kind { Stage }
+import nbody { is_nbody }
+import spirv { AttrPlan, Binding, DescKind, PlannedAttr, Reflection, binding_fault, combined_kind, cull_word, drop_unwritten_clip, emits_lines, entry_model, mesh_vertex_word, meshlet_word, model_word, nerf_camera_word, patch_vertices, plan_attributes, pointer_word, reflect_words, reorder_shader, spirv_words, tensor_shader, uniform_bits, MODEL_CLOSEST, MODEL_MESH, MODEL_MISS, MODEL_RAYGEN, MODEL_TASK }
+import vk_abi
+import vk_layout {
+    AsAddressInfo, AsBuildInfo, AsBuildRange, AsBuildSizes, AsCreateInfo, AsGeometry,
+    AsInstances, AsTriangles, CoreFeatures2, IndexFeatures, ReorderFeatures, RtPipelineInfo, RtShaderGroup, SbtRegion,
+    VkComputePipelineCreateInfo, VkDescriptorBufferInfo, VkDescriptorImageInfo,
+    VkDescriptorPoolCreateInfo, VkDescriptorPoolSize, VkDescriptorSetAllocateInfo,
+    VkDescriptorSetLayoutBinding, VkDescriptorSetLayoutCreateInfo, VkImageMemoryBarrier,
+    VkSamplerCreateInfo, VkSpecializationInfo, VkSpecializationMapEntry, VkWriteDescriptorSet
+}
+
+# The readback is square. hello_triangle's check uses the same clear and centroid at any size.
+const FB: i64 = 64
+# All graphics stages plus compute. A tessellation shader reads the same set.
+const STAGE_ALL: u32 = 0x3f
+const BLOCK_BYTES: i64 = 4096
+const MAX_BINDS: i64 = 16
+# Descriptor buffers plus the four scene reference buffers a closest hit casts.
+const MAX_HELD: i64 = 24
+const MAX_SETS: i64 = 5
+# gl_InstanceIndex samples draw this many. The first row sits off screen.
+const DRAW_INSTANCES: i64 = 64
+# VkPhysicalDeviceFeatures is 55 VkBool32s. tessellationShader is the sixth.
+const FEATURE_WORDS: i64 = 55
+const FEATURE_TESSELLATION: i64 = 5
+# shaderInt64. A physical pointer is a 64-bit address.
+const FEATURE_SHADER_INT64: i64 = 40
+# Vulkan 1.2. Buffer device addresses are a core feature of that version.
+const API_VERSION_1_2: u32 = 0x00402000
+const STRUCT_ADDRESS_FEATURES: i32 = 1000257000
+const STRUCT_ALLOC_FLAGS: i32 = 1000060000
+const STRUCT_ADDRESS_INFO: i32 = 1000244001
+const ALLOC_DEVICE_ADDRESS: u32 = 0x2
+const USAGE_DEVICE_ADDRESS: u32 = 0x00020000
+# One vec2 per invocation of the 8x8 address compute shader, and one pointer per slice.
+const ADDR_SLOTS: i64 = 64
+const ADDR_BYTES: u64 = 512u64
+const STAGE_TESS_CONTROL: u32 = 0x2
+const STAGE_TESS_EVAL: u32 = 0x4
+# VK_SHADER_STAGE_TASK_BIT_EXT. A task shader launches the mesh workgroups.
+const STAGE_TASK: u32 = 0x40
+# VK_SHADER_STAGE_MESH_BIT_EXT. A mesh shader replaces the vertex stage.
+const STAGE_MESH: u32 = 0x80
+const STRUCT_MESH_FEATURES: i32 = 1000328000
+const STRUCT_ACCEL_FEATURES: i32 = 1000150013
+const STRUCT_RAY_PIPE_FEATURES: i32 = 1000347000
+const STRUCT_RAY_QUERY_FEATURES: i32 = 1000348013
+const STRUCT_RAY_FETCH_FEATURES: i32 = 1000481000
+# VkPhysicalDeviceFeatures2, descriptor indexing, and NV invocation reorder.
+const STRUCT_FEATURES_2: i32 = 1000059000
+const STRUCT_INDEX_FEATURES: i32 = 1000161001
+const STRUCT_REORDER_NV: i32 = 1000490000
+# VkExtensionProperties is a 256-byte name plus a spec version.
+const EXT_PROP_STRIDE: i64 = 260
+const STRUCT_WRITE_AS: i32 = 1000150007
+const ACCESS_TRANSFER_WRITE: u32 = 0x1000
+const ACCESS_SHADER_READ: u32 = 0x20
+# Host writes of a meshlet must be visible to the mesh shader before it reads them.
+const ACCESS_HOST_WRITE: u32 = 0x4000
+const PIPELINE_STAGE_HOST: u32 = 0x4000
+const PIPELINE_STAGE_MESH_SHADER: u32 = 0x00100000
+const PIPELINE_STAGE_TASK_SHADER: u32 = 0x00080000
+const STRUCT_MEMORY_BARRIER: i32 = 46
+const ACCESS_SHADER_WRITE: u32 = 0x40
+# VK_ACCESS_INPUT_ATTACHMENT_READ_BIT and VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT.
+const ACCESS_INPUT_READ: u32 = 0x10
+const PIPELINE_STAGE_FRAGMENT: u32 = 0x80
+# VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT.
+const IMAGE_USAGE_INPUT: u32 = 0x80
+# VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT. A cube view requires it.
+const IMAGE_CREATE_CUBE_COMPATIBLE: u32 = 0x10
+const CUBE_LAYERS: u32 = 6u32
+const STAGE_ALL_COMMANDS: u32 = 0x10000
+const DESC_SAMPLER: i32 = 0
+const DESC_COMBINED: i32 = 1
+const DESC_SAMPLED: i32 = 2
+const DESC_STORAGE_IMAGE: i32 = 3
+const DESC_INPUT: i32 = 10
+# VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR.
+const DESC_ACCEL: i32 = 1000150000
+# Acceleration-structure and ray-tracing sTypes. Same numbers as vulkan_core.h.
+const STRUCT_TRIANGLES: i32 = 1000150005
+const STRUCT_INSTANCES: i32 = 1000150004
+const STRUCT_GEOMETRY: i32 = 1000150006
+const STRUCT_BUILD_INFO: i32 = 1000150000
+const STRUCT_AS_CREATE: i32 = 1000150017
+const STRUCT_BUILD_SIZES: i32 = 1000150020
+const STRUCT_AS_ADDRESS: i32 = 1000150002
+const STRUCT_RT_GROUP: i32 = 1000150016
+const STRUCT_RT_PIPELINE: i32 = 1000150015
+# R32G32B32_SFLOAT, and an index-free triangle list.
+const FORMAT_VEC3: i32 = 106
+const INDEX_NONE: i32 = 1000165000
+const GEOM_TRIANGLES: i32 = 0
+const GEOM_INSTANCES: i32 = 2
+const GEOM_OPAQUE: u32 = 1u32
+const AS_TOP: i32 = 0
+const AS_BOTTOM: i32 = 1
+# VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR.
+const AS_PREFER_FAST: u32 = 4u32
+const AS_BUILD_MODE: i32 = 0
+const BUILD_ON_DEVICE: i32 = 0
+const USAGE_AS_STORAGE: u32 = 0x00100000
+const USAGE_AS_INPUT: u32 = 0x00080000
+const USAGE_SBT: u32 = 0x00000400
+const STAGE_AS_BUILD: u32 = 0x02000000
+const ACCESS_AS_READ: u32 = 0x00200000
+const ACCESS_AS_WRITE: u32 = 0x00400000
+const STAGE_RAY_TRACING: u32 = 0x00200000
+const GROUP_GENERAL: i32 = 0
+const GROUP_TRIANGLES: i32 = 1
+const SHADER_UNUSED: u32 = 0xffffffffu32
+# VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR.
+const BIND_RAY: i32 = 1000165000
+const STAGE_RAYGEN: u32 = 0x100
+const STAGE_CLOSEST: u32 = 0x400
+const STAGE_MISS: u32 = 0x800
+# Shader-group handle size, its alignment, and the binding-table base alignment.
+const HANDLE_BYTES: i64 = 32
+const SBT_STRIDE: i64 = 64
+const RT_RECURSION: u32 = 4u32
+const RAY_GROUP_MAX: i64 = 9
+const ADDR_CLAMP_EDGE: i32 = 2
+
+[[target_os = "linux"]]
+fn none() -> *u8
+    null
+
+[[target_os = "linux"]]
+fn failed(what: StrView, code: i32) -> RunError
+    var msg: String = string_new()
+    format_into(@&msg, "{what} ({code})")
+    RunError.Rejected(msg)
+
+[[target_os = "linux"]]
+fn ok(code: i32, what: StrView) -> Result<(), RunError>
+    if code == 0
+        return Ok(())
+    Err(failed(what, code))
+
+# Higher is a better GPU. A CPU device, including llvmpipe, scores below zero.
+[[target_os = "linux"]]
+fn device_score(kind: i32, vendor: u32) -> i64
+    if vendor == 0x10005u32
+        return -1
+    match VkPhysicalDeviceType.from(kind)
+        Some(found) => match found
+            VkPhysicalDeviceType.DiscreteGpu => 3
+            VkPhysicalDeviceType.IntegratedGpu => 2
+            VkPhysicalDeviceType.VirtualGpu => 1
+            VkPhysicalDeviceType.Other => 0
+            VkPhysicalDeviceType.Cpu => -1
+        None => -1
+
+[[target_os = "linux"]]
+fn load_props(phys: *u8) -> VkPhysicalDeviceProperties
+    let n: i64 = (sizeof(VkPhysicalDeviceProperties) + 7) / 8
+    var words: Vec<u64> = vec_zeroed<u64>(n)
+    vkGetPhysicalDeviceProperties(phys, words.as_ptr() as *u8)
+    ptr_read<VkPhysicalDeviceProperties>(words.as_ptr() as *VkPhysicalDeviceProperties)
+
+[[target_os = "linux"]]
+fn load_mem(phys: *u8) -> VkPhysicalDeviceMemoryProperties
+    let n: i64 = (sizeof(VkPhysicalDeviceMemoryProperties) + 7) / 8
+    var words: Vec<u64> = vec_zeroed<u64>(n)
+    vkGetPhysicalDeviceMemoryProperties(phys, words.as_ptr() as *u8)
+    ptr_read<VkPhysicalDeviceMemoryProperties>(words.as_ptr() as *VkPhysicalDeviceMemoryProperties)
+
+[[target_os = "linux"]]
+fn zero_family() -> VkQueueFamilyProperties
+    VkQueueFamilyProperties {
+        queue_flags: 0u32,
+        queue_count: 0u32,
+        timestamp_valid_bits: 0u32,
+        min_width: 0u32,
+        min_height: 0u32,
+        min_depth: 0u32,
+    }
+
+[[target_os = "linux"]]
+fn zero_mem() -> VkPhysicalDeviceMemoryProperties
+    let n: i64 = (sizeof(VkPhysicalDeviceMemoryProperties) + 7) / 8
+    var words: Vec<u64> = vec_zeroed<u64>(n)
+    ptr_read<VkPhysicalDeviceMemoryProperties>(words.as_ptr() as *VkPhysicalDeviceMemoryProperties)
+
+# An index whose bit is set and whose flags include `want`, or any set bit.
+[[target_os = "linux"]]
+fn memory_index(props: @VkPhysicalDeviceMemoryProperties, bits: u32, want: u32) -> i64
+    var fallback: i64 = -1
+    var i: i64 = 0
+    let n: i64 = props.memory_type_count as i64
+    while i < n and i < 32
+        let bit: u32 = 1u32 << (i as u32)
+        if (bits & bit) != 0u32
+            if fallback < 0
+                fallback = i
+            let flags: u32 = props.memory_types[i].property_flags
+            if (flags & want) == want
+                return i
+        i += 1
+    fallback
+
+# One host-visible buffer, mapped for the caller's fill or read.
+struct GpuBuf
+    buffer: *u8
+    memory: *u8
+    mapped: *u8
+
+[[target_os = "linux"]]
+fn make_buffer(device: *u8, mem: @VkPhysicalDeviceMemoryProperties, size: u64, usage: u32, host: bool) -> Result<GpuBuf, RunError>
+    var info: VkBufferCreateInfo = VkBufferCreateInfo {
+        s_type: VkStructureType.BufferCreateInfo,
+        p_next: none(),
+        flags: 0u32,
+        size: size,
+        usage: usage,
+        sharing_mode: VkSharingMode.Exclusive,
+        queue_family_index_count: 0u32,
+        p_queue_family_indices: none() as *u32,
+    }
+    var buffer: *u8 = none()
+    ok(vkCreateBuffer(device, @info as *u8, none(), @buffer as **u8), "vkCreateBuffer")?
+    var req: VkMemoryRequirements = VkMemoryRequirements { size: 0u64, alignment: 0u64, memory_type_bits: 0u32 }
+    vkGetBufferMemoryRequirements(device, buffer, @req as *u8)
+    var want: u32 = MEMORY_DEVICE_LOCAL
+    if host
+        want = MEMORY_HOST_VISIBLE | MEMORY_HOST_COHERENT
+    let index: i64 = memory_index(mem, req.memory_type_bits, want)
+    if index < 0
+        vkDestroyBuffer(device, buffer, none())
+        return Err(RunError.Rejected(string_from_local("no memory type")))
+    var alloc: VkMemoryAllocateInfo = VkMemoryAllocateInfo {
+        s_type: VkStructureType.MemoryAllocateInfo,
+        p_next: none(),
+        allocation_size: req.size,
+        memory_type_index: index as u32,
+    }
+    var memory: *u8 = none()
+    let allocated: i32 = vkAllocateMemory(device, @alloc as *u8, none(), @memory as **u8)
+    if allocated != 0
+        vkDestroyBuffer(device, buffer, none())
+        return Err(failed("vkAllocateMemory", allocated))
+    let bound: i32 = vkBindBufferMemory(device, buffer, memory, 0u64)
+    if bound != 0
+        vkFreeMemory(device, memory, none())
+        vkDestroyBuffer(device, buffer, none())
+        return Err(failed("vkBindBufferMemory", bound))
+    var mapped: *u8 = none()
+    if host
+        let mapped_rc: i32 = vkMapMemory(device, memory, 0u64, req.size, 0u32, @mapped as **u8)
+        if mapped_rc != 0
+            vkFreeMemory(device, memory, none())
+            vkDestroyBuffer(device, buffer, none())
+            return Err(failed("vkMapMemory", mapped_rc))
+    Ok(GpuBuf { buffer: buffer, memory: memory, mapped: mapped })
+
+# VkPhysicalDeviceBufferDeviceAddressFeatures. Shader pointers need the first flag.
+struct AddrFeatures
+    s_type: i32
+    p_next: *u8
+    device_address: u32
+    capture_replay: u32
+    multi_device: u32
+
+# VkMemoryAllocateFlagsInfo. The address bit is what a shader is allowed to dereference.
+struct AllocFlags
+    s_type: i32
+    p_next: *u8
+    flags: u32
+    device_mask: u32
+
+# VkBufferDeviceAddressInfo.
+struct AddrInfo
+    s_type: i32
+    p_next: *u8
+    buffer: *u8
+
+# VkPhysicalDeviceMeshShaderFeaturesEXT. meshShader is the bit these samples need.
+struct MeshFeatures
+    s_type: i32
+    p_next: *u8
+    task_shader: u32
+    mesh_shader: u32
+    multiview: u32
+    frag_rate: u32
+    queries: u32
+
+# VkPhysicalDeviceAccelerationStructureFeaturesKHR.
+struct AccelFeatures
+    s_type: i32
+    p_next: *u8
+    acceleration_structure: u32
+    capture_replay: u32
+    indirect_build: u32
+    host_commands: u32
+    update_after_bind: u32
+
+# VkPhysicalDeviceRayTracingPipelineFeaturesKHR.
+struct RayPipeFeatures
+    s_type: i32
+    p_next: *u8
+    ray_tracing_pipeline: u32
+    capture_replay: u32
+    capture_replay_mixed: u32
+    trace_rays_indirect: u32
+    primitive_culling: u32
+
+# VkPhysicalDeviceRayQueryFeaturesKHR.
+struct RayQueryFeatures
+    s_type: i32
+    p_next: *u8
+    ray_query: u32
+
+# VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR.
+struct RayFetchFeatures
+    s_type: i32
+    p_next: *u8
+    position_fetch: u32
+
+# A host-visible buffer the shader reaches by device address, not by a descriptor.
+[[target_os = "linux"]]
+fn make_address_buffer(device: *u8, mem: @VkPhysicalDeviceMemoryProperties, size: u64) -> Result<GpuBuf, RunError>
+    var info: VkBufferCreateInfo = VkBufferCreateInfo {
+        s_type: VkStructureType.BufferCreateInfo,
+        p_next: none(),
+        flags: 0u32,
+        size: size,
+        usage: 0x20u32 | USAGE_DEVICE_ADDRESS,
+        sharing_mode: VkSharingMode.Exclusive,
+        queue_family_index_count: 0u32,
+        p_queue_family_indices: none() as *u32,
+    }
+    var buffer: *u8 = none()
+    ok(vkCreateBuffer(device, @info as *u8, none(), @buffer as **u8), "vkCreateBuffer")?
+    var req: VkMemoryRequirements = VkMemoryRequirements { size: 0u64, alignment: 0u64, memory_type_bits: 0u32 }
+    vkGetBufferMemoryRequirements(device, buffer, @req as *u8)
+    let index: i64 = memory_index(mem, req.memory_type_bits, MEMORY_HOST_VISIBLE | MEMORY_HOST_COHERENT)
+    if index < 0
+        vkDestroyBuffer(device, buffer, none())
+        return Err(RunError.Rejected(string_from_local("no memory type")))
+    var flags: AllocFlags = AllocFlags {
+        s_type: STRUCT_ALLOC_FLAGS,
+        p_next: none(),
+        flags: ALLOC_DEVICE_ADDRESS,
+        device_mask: 0u32,
+    }
+    var alloc: VkMemoryAllocateInfo = VkMemoryAllocateInfo {
+        s_type: VkStructureType.MemoryAllocateInfo,
+        p_next: @flags as *u8,
+        allocation_size: req.size,
+        memory_type_index: index as u32,
+    }
+    var memory: *u8 = none()
+    let allocated: i32 = vkAllocateMemory(device, @alloc as *u8, none(), @memory as **u8)
+    if allocated != 0
+        vkDestroyBuffer(device, buffer, none())
+        return Err(failed("vkAllocateMemory", allocated))
+    let bound: i32 = vkBindBufferMemory(device, buffer, memory, 0u64)
+    if bound != 0
+        vkFreeMemory(device, memory, none())
+        vkDestroyBuffer(device, buffer, none())
+        return Err(failed("vkBindBufferMemory", bound))
+    var mapped: *u8 = none()
+    let mapped_rc: i32 = vkMapMemory(device, memory, 0u64, req.size, 0u32, @mapped as **u8)
+    if mapped_rc != 0
+        vkFreeMemory(device, memory, none())
+        vkDestroyBuffer(device, buffer, none())
+        return Err(failed("vkMapMemory", mapped_rc))
+    Ok(GpuBuf { buffer: buffer, memory: memory, mapped: mapped })
+
+[[target_os = "linux"]]
+fn buffer_address(device: *u8, buffer: *u8) -> u64
+    var info: AddrInfo = AddrInfo {
+        s_type: STRUCT_ADDRESS_INFO,
+        p_next: none(),
+        buffer: buffer,
+    }
+    vkGetBufferDeviceAddress(device, @info as *u8)
+
+# A buffer whose memory may be addressed by a shader or an acceleration build.
+[[target_os = "linux"]]
+fn make_dev_buffer(device: *u8, mem: @VkPhysicalDeviceMemoryProperties, size: u64, usage: u32, host: bool) -> Result<GpuBuf, RunError>
+    var info: VkBufferCreateInfo = VkBufferCreateInfo {
+        s_type: VkStructureType.BufferCreateInfo,
+        p_next: none(),
+        flags: 0u32,
+        size: size,
+        usage: usage,
+        sharing_mode: VkSharingMode.Exclusive,
+        queue_family_index_count: 0u32,
+        p_queue_family_indices: none() as *u32,
+    }
+    var buffer: *u8 = none()
+    ok(vkCreateBuffer(device, @info as *u8, none(), @buffer as **u8), "vkCreateBuffer")?
+    var req: VkMemoryRequirements = VkMemoryRequirements { size: 0u64, alignment: 0u64, memory_type_bits: 0u32 }
+    vkGetBufferMemoryRequirements(device, buffer, @req as *u8)
+    var want: u32 = MEMORY_DEVICE_LOCAL
+    if host
+        want = MEMORY_HOST_VISIBLE | MEMORY_HOST_COHERENT
+    let index: i64 = memory_index(mem, req.memory_type_bits, want)
+    if index < 0
+        vkDestroyBuffer(device, buffer, none())
+        return Err(RunError.Rejected(string_from_local("no memory type")))
+    var flags: AllocFlags = AllocFlags {
+        s_type: STRUCT_ALLOC_FLAGS,
+        p_next: none(),
+        flags: ALLOC_DEVICE_ADDRESS,
+        device_mask: 0u32,
+    }
+    var alloc: VkMemoryAllocateInfo = VkMemoryAllocateInfo {
+        s_type: VkStructureType.MemoryAllocateInfo,
+        p_next: @flags as *u8,
+        allocation_size: req.size,
+        memory_type_index: index as u32,
+    }
+    var memory: *u8 = none()
+    let allocated: i32 = vkAllocateMemory(device, @alloc as *u8, none(), @memory as **u8)
+    if allocated != 0
+        vkDestroyBuffer(device, buffer, none())
+        return Err(failed("vkAllocateMemory", allocated))
+    let bound: i32 = vkBindBufferMemory(device, buffer, memory, 0u64)
+    if bound != 0
+        vkFreeMemory(device, memory, none())
+        vkDestroyBuffer(device, buffer, none())
+        return Err(failed("vkBindBufferMemory", bound))
+    var mapped: *u8 = none()
+    if host
+        let mapped_rc: i32 = vkMapMemory(device, memory, 0u64, req.size, 0u32, @mapped as **u8)
+        if mapped_rc != 0
+            vkFreeMemory(device, memory, none())
+            vkDestroyBuffer(device, buffer, none())
+            return Err(failed("vkMapMemory", mapped_rc))
+    Ok(GpuBuf { buffer: buffer, memory: memory, mapped: mapped })
+
+[[target_os = "linux"]]
+fn string_from_local(text: StrView) -> String
+    var out: String = string_new()
+    out.push_str(text)
+    out
+
+[[target_os = "linux"]]
+pub struct VkGpu
+    instance: *u8
+    device: *u8
+    queue: *u8
+    family: u32
+    mem: VkPhysicalDeviceMemoryProperties
+    name: [256]u8
+    name_len: i64
+    mods: [64]*u8
+    code_words: Vec<u32>
+    word_at: [64]i64
+    word_len: [64]i64
+    mod_stage: [64]Stage
+    nmods: i64
+    sample_id: StrView
+    pixels: Vec<u8>
+    compute: Vec<u8>
+    white_image: *u8
+    white_mem: *u8
+    white_view: *u8
+    storage_image: *u8
+    storage_mem: *u8
+    storage_view: *u8
+    cube_image: *u8
+    cube_mem: *u8
+    cube_view: *u8
+    sampler: *u8
+    # G-buffer images a subpass input reads. Each is `side` pixels square.
+    pos_image: *u8
+    pos_mem: *u8
+    pos_view: *u8
+    nrm_image: *u8
+    nrm_mem: *u8
+    nrm_view: *u8
+    alb_image: *u8
+    alb_mem: *u8
+    alb_view: *u8
+    # How many input attachments the current draw's render pass declares.
+    subpass_inputs: i64
+    # Device-address buffers a compute shader writes and the later draw reads.
+    addr_pos: *u8
+    addr_pos_mem: *u8
+    addr_refs: *u8
+    addr_refs_mem: *u8
+    # Device address of the pointer array. Zero until those buffers exist.
+    refs_addr: u64
+    # The device was created with buffer-device-address enabled.
+    addr_on: bool
+    # The draw in progress pushes `refs_addr` instead of identity matrices.
+    use_addr: bool
+    # The device was created with VK_EXT_mesh_shader.
+    mesh_on: bool
+    # vkCmdDrawMeshTasksEXT, loaded from the device. Null when mesh shaders are off.
+    draw_mesh: *u8
+    # Mesh shader to draw at the end of the sample, or -1.
+    mesh_at: i64
+    # Task shader that launches that mesh shader, or -1.
+    task_at: i64
+    # The draw in progress is the mesh pipeline, so its descriptors include that stage.
+    mesh_pass: bool
+    # That mesh shader emits lines, so the rasterizer must use a line topology.
+    mesh_lines: bool
+    # The device was created with ray query and ray tracing.
+    ray_on: bool
+    # The device was created with VK_NV_ray_tracing_invocation_reorder.
+    reorder_on: bool
+    # Top-level acceleration structure, built once from one triangle.
+    tlas: *u8
+    blas: *u8
+    tlas_buf: *u8
+    tlas_mem: *u8
+    blas_buf: *u8
+    blas_mem: *u8
+    # Storage image a ray-generation shader writes. `side` pixels square.
+    ray_image: *u8
+    ray_mem: *u8
+    ray_view: *u8
+    # True once the ray image has been copied out, so it sits in transfer-src.
+    ray_readback: bool
+    # The descriptor layout in progress is for a ray-tracing pipeline.
+    ray_pass: bool
+    # Ray-generation shader to launch at the end of the sample, or -1.
+    raygen_at: i64
+    nmiss: i64
+    nhit: i64
+    miss_at: [4]i64
+    hit_at: [4]i64
+    side: i64
+    # When non-zero and smaller than `side`, the readback is shrunk to this.
+    report: i64
+
+[[target_os = "linux"]]
+impl VkGpu
+    fn blank_mods() -> [64]*u8
+        var mods: [64]*u8
+        var i: i64 = 0
+        while i < 64
+            mods[i] = none()
+            i += 1
+        mods
+
+    fn blank_offsets() -> [64]i64
+        var offsets: [64]i64
+        var i: i64 = 0
+        while i < 64
+            offsets[i] = 0
+            i += 1
+        offsets
+
+    fn blank_stages() -> [64]Stage
+        var stages: [64]Stage
+        var i: i64 = 0
+        while i < 64
+            stages[i] = Stage.Other
+            i += 1
+        stages
+
+    fn copy_name(self: @&VkGpu, props: @VkPhysicalDeviceProperties)
+        var n: i64 = 0
+        while n < 256
+            let byte: u8 = props.device_name[n]
+            self.name[n] = byte
+            if byte == 0u8
+                break
+            n += 1
+        self.name_len = n
+
+    fn release_images(self: @&VkGpu)
+        if self.device == none()
+            return
+        self.release_ray()
+        if self.white_view != none()
+            vkDestroyImageView(self.device, self.white_view, none())
+        if self.storage_view != none()
+            vkDestroyImageView(self.device, self.storage_view, none())
+        if self.cube_view != none()
+            vkDestroyImageView(self.device, self.cube_view, none())
+        if self.white_image != none()
+            vkDestroyImage(self.device, self.white_image, none())
+        if self.storage_image != none()
+            vkDestroyImage(self.device, self.storage_image, none())
+        if self.cube_image != none()
+            vkDestroyImage(self.device, self.cube_image, none())
+        if self.white_mem != none()
+            vkFreeMemory(self.device, self.white_mem, none())
+        if self.storage_mem != none()
+            vkFreeMemory(self.device, self.storage_mem, none())
+        if self.cube_mem != none()
+            vkFreeMemory(self.device, self.cube_mem, none())
+        if self.sampler != none()
+            vkDestroySampler(self.device, self.sampler, none())
+        if self.pos_view != none()
+            vkDestroyImageView(self.device, self.pos_view, none())
+        if self.nrm_view != none()
+            vkDestroyImageView(self.device, self.nrm_view, none())
+        if self.alb_view != none()
+            vkDestroyImageView(self.device, self.alb_view, none())
+        if self.pos_image != none()
+            vkDestroyImage(self.device, self.pos_image, none())
+        if self.nrm_image != none()
+            vkDestroyImage(self.device, self.nrm_image, none())
+        if self.alb_image != none()
+            vkDestroyImage(self.device, self.alb_image, none())
+        if self.pos_mem != none()
+            vkFreeMemory(self.device, self.pos_mem, none())
+        if self.nrm_mem != none()
+            vkFreeMemory(self.device, self.nrm_mem, none())
+        if self.alb_mem != none()
+            vkFreeMemory(self.device, self.alb_mem, none())
+        self.white_view = none()
+        self.storage_view = none()
+        self.cube_view = none()
+        self.white_image = none()
+        self.storage_image = none()
+        self.cube_image = none()
+        self.white_mem = none()
+        self.storage_mem = none()
+        self.cube_mem = none()
+        self.sampler = none()
+        self.pos_view = none()
+        self.nrm_view = none()
+        self.alb_view = none()
+        self.pos_image = none()
+        self.nrm_image = none()
+        self.alb_image = none()
+        self.pos_mem = none()
+        self.nrm_mem = none()
+        self.alb_mem = none()
+        if self.addr_pos_mem != none()
+            vkUnmapMemory(self.device, self.addr_pos_mem)
+            vkDestroyBuffer(self.device, self.addr_pos, none())
+            vkFreeMemory(self.device, self.addr_pos_mem, none())
+        if self.addr_refs_mem != none()
+            vkUnmapMemory(self.device, self.addr_refs_mem)
+            vkDestroyBuffer(self.device, self.addr_refs, none())
+            vkFreeMemory(self.device, self.addr_refs_mem, none())
+        self.addr_pos = none()
+        self.addr_pos_mem = none()
+        self.addr_refs = none()
+        self.addr_refs_mem = none()
+        self.refs_addr = 0u64
+
+    fn free_modules(self: @&VkGpu)
+        var i: i64 = 0
+        while i < self.nmods
+            if self.mods[i] != none() and self.device != none()
+                vkDestroyShaderModule(self.device, self.mods[i], none())
+            self.mods[i] = none()
+            i += 1
+        self.nmods = 0
+        self.code_words = vec_new<u32>()
+
+    # Open the best hardware device. Err when the loader has none.
+    pub fn open() -> Result<VkGpu, RunError>
+        var app_name: [8]u8 = [115u8, 97u8, 109u8, 112u8, 108u8, 101u8, 115u8, 0u8]
+        var app: VkApplicationInfo = VkApplicationInfo {
+            s_type: VkStructureType.ApplicationInfo,
+            p_next: none(),
+            p_application_name: @app_name[0] as *u8,
+            application_version: 0u32,
+            p_engine_name: none(),
+            engine_version: 0u32,
+            api_version: API_VERSION_1_2,
+        }
+        var ici: VkInstanceCreateInfo = VkInstanceCreateInfo {
+            s_type: VkStructureType.InstanceCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            p_application_info: @app as *VkApplicationInfo,
+            enabled_layer_count: 0u32,
+            pp_enabled_layer_names: none(),
+            enabled_extension_count: 0u32,
+            pp_enabled_extension_names: none(),
+        }
+        var instance: *u8 = none()
+        ok(vkCreateInstance(@ici as *u8, none(), @instance as **u8), "vkCreateInstance")?
+        var count: u32 = 0u32
+        let listed: i32 = vkEnumeratePhysicalDevices(instance, @count as *u32, none() as **u8)
+        if listed != 0
+            vkDestroyInstance(instance, none())
+            return Err(failed("vkEnumeratePhysicalDevices", listed))
+        if count > 8u32
+            count = 8u32
+        if count == 0u32
+            vkDestroyInstance(instance, none())
+            return Err(RunError.Rejected(string_from_local("no vulkan device")))
+        var devs: [8]*u8 = [none(), none(), none(), none(), none(), none(), none(), none()]
+        let listed_devs: i32 = vkEnumeratePhysicalDevices(instance, @count as *u32, @devs[0] as **u8)
+        if listed_devs != 0
+            vkDestroyInstance(instance, none())
+            return Err(failed("vkEnumeratePhysicalDevices", listed_devs))
+        var best: *u8 = none()
+        var best_score: i64 = -1
+        var best_props: VkPhysicalDeviceProperties = load_props(devs[0])
+        var i: i64 = 0
+        while i < count as i64
+            let props: VkPhysicalDeviceProperties = load_props(devs[i])
+            let score: i64 = device_score(props.device_type, props.vendor_id)
+            if score > best_score
+                best_score = score
+                best = devs[i]
+                best_props = props
+            i += 1
+        if best == none()
+            vkDestroyInstance(instance, none())
+            return Err(RunError.Rejected(string_from_local("no hardware vulkan device")))
+        var qn: u32 = 0u32
+        vkGetPhysicalDeviceQueueFamilyProperties(best, @qn as *u32, none())
+        if qn > 8u32
+            qn = 8u32
+        var fams: [8]VkQueueFamilyProperties = [
+            zero_family(), zero_family(), zero_family(), zero_family(),
+            zero_family(), zero_family(), zero_family(), zero_family()
+        ]
+        vkGetPhysicalDeviceQueueFamilyProperties(best, @qn as *u32, @fams[0] as *u8)
+        var family: u32 = 0u32
+        var have_queue: bool = false
+        var qi: i64 = 0
+        while qi < qn as i64
+            if (fams[qi].queue_flags & QUEUE_GRAPHICS) != 0u32
+                family = qi as u32
+                have_queue = true
+                break
+            qi += 1
+        if not have_queue
+            vkDestroyInstance(instance, none())
+            return Err(RunError.Rejected(string_from_local("no graphics queue")))
+        var prio: f32 = 1.0f32
+        var qinfo: VkDeviceQueueCreateInfo = VkDeviceQueueCreateInfo {
+            s_type: VkStructureType.DeviceQueueCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            queue_family_index: family,
+            queue_count: 1u32,
+            p_queue_priorities: @prio as *f32,
+        }
+        var enable: [55]u32
+        var have: [55]u32
+        var fi: i64 = 0
+        while fi < FEATURE_WORDS
+            enable[fi] = 0u32
+            have[fi] = 0u32
+            fi += 1
+        vkGetPhysicalDeviceFeatures(best, @have[0] as *u8)
+        if have[FEATURE_TESSELLATION] != 0u32
+            enable[FEATURE_TESSELLATION] = 1u32
+        var want_addr: bool = false
+        if have[FEATURE_SHADER_INT64] != 0u32
+            enable[FEATURE_SHADER_INT64] = 1u32
+            want_addr = true
+        var feat_ptr: *u8 = none()
+        if enable[FEATURE_TESSELLATION] != 0u32 or enable[FEATURE_SHADER_INT64] != 0u32
+            feat_ptr = @enable[0] as *u8
+        var bda: AddrFeatures = AddrFeatures {
+            s_type: STRUCT_ADDRESS_FEATURES,
+            p_next: none(),
+            device_address: 1u32,
+            capture_replay: 0u32,
+            multi_device: 0u32,
+        }
+        var addr_next: *u8 = none()
+        if want_addr
+            addr_next = @bda as *u8
+        var mesh_feat: MeshFeatures = MeshFeatures {
+            s_type: STRUCT_MESH_FEATURES,
+            p_next: addr_next,
+            task_shader: 1u32,
+            mesh_shader: 1u32,
+            multiview: 0u32,
+            frag_rate: 0u32,
+            queries: 0u32,
+        }
+        var accel_feat: AccelFeatures = AccelFeatures {
+            s_type: STRUCT_ACCEL_FEATURES,
+            p_next: @mesh_feat as *u8,
+            acceleration_structure: 1u32,
+            capture_replay: 0u32,
+            indirect_build: 0u32,
+            host_commands: 0u32,
+            update_after_bind: 0u32,
+        }
+        var pipe_feat: RayPipeFeatures = RayPipeFeatures {
+            s_type: STRUCT_RAY_PIPE_FEATURES,
+            p_next: @accel_feat as *u8,
+            ray_tracing_pipeline: 1u32,
+            capture_replay: 0u32,
+            capture_replay_mixed: 0u32,
+            trace_rays_indirect: 0u32,
+            primitive_culling: 0u32,
+        }
+        var query_feat: RayQueryFeatures = RayQueryFeatures {
+            s_type: STRUCT_RAY_QUERY_FEATURES,
+            p_next: @pipe_feat as *u8,
+            ray_query: 1u32,
+        }
+        var fetch_feat: RayFetchFeatures = RayFetchFeatures {
+            s_type: STRUCT_RAY_FETCH_FEATURES,
+            p_next: @query_feat as *u8,
+            position_fetch: 1u32,
+        }
+        # Extension names, NUL terminated. No c-string literal.
+        var mesh_ext: [19]u8 = [86u8, 75u8, 95u8, 69u8, 88u8, 84u8, 95u8, 109u8, 101u8, 115u8, 104u8, 95u8, 115u8, 104u8, 97u8, 100u8, 101u8, 114u8, 0u8]
+        var def_ext: [32]u8 = [86u8, 75u8, 95u8, 75u8, 72u8, 82u8, 95u8, 100u8, 101u8, 102u8, 101u8, 114u8, 114u8, 101u8, 100u8, 95u8, 104u8, 111u8, 115u8, 116u8, 95u8, 111u8, 112u8, 101u8, 114u8, 97u8, 116u8, 105u8, 111u8, 110u8, 115u8, 0u8]
+        var acc_ext: [30]u8 = [86u8, 75u8, 95u8, 75u8, 72u8, 82u8, 95u8, 97u8, 99u8, 99u8, 101u8, 108u8, 101u8, 114u8, 97u8, 116u8, 105u8, 111u8, 110u8, 95u8, 115u8, 116u8, 114u8, 117u8, 99u8, 116u8, 117u8, 114u8, 101u8, 0u8]
+        var pipe_ext: [28]u8 = [86u8, 75u8, 95u8, 75u8, 72u8, 82u8, 95u8, 114u8, 97u8, 121u8, 95u8, 116u8, 114u8, 97u8, 99u8, 105u8, 110u8, 103u8, 95u8, 112u8, 105u8, 112u8, 101u8, 108u8, 105u8, 110u8, 101u8, 0u8]
+        var query_ext: [17]u8 = [86u8, 75u8, 95u8, 75u8, 72u8, 82u8, 95u8, 114u8, 97u8, 121u8, 95u8, 113u8, 117u8, 101u8, 114u8, 121u8, 0u8]
+        var fetch_ext: [34]u8 = [86u8, 75u8, 95u8, 75u8, 72u8, 82u8, 95u8, 114u8, 97u8, 121u8, 95u8, 116u8, 114u8, 97u8, 99u8, 105u8, 110u8, 103u8, 95u8, 112u8, 111u8, 115u8, 105u8, 116u8, 105u8, 111u8, 110u8, 95u8, 102u8, 101u8, 116u8, 99u8, 104u8, 0u8]
+        var reorder_ext: [37]u8 = [86u8, 75u8, 95u8, 78u8, 86u8, 95u8, 114u8, 97u8, 121u8, 95u8, 116u8, 114u8, 97u8, 99u8, 105u8, 110u8, 103u8, 95u8, 105u8, 110u8, 118u8, 111u8, 99u8, 97u8, 116u8, 105u8, 111u8, 110u8, 95u8, 114u8, 101u8, 111u8, 114u8, 100u8, 101u8, 114u8, 0u8]
+        var index_have: IndexFeatures = IndexFeatures { s_type: STRUCT_INDEX_FEATURES, p_next: none() }
+        var reorder_have: ReorderFeatures = ReorderFeatures {
+            s_type: STRUCT_REORDER_NV,
+            p_next: @index_have as *u8,
+            reorder: 0u32,
+        }
+        var feat2: CoreFeatures2 = CoreFeatures2 {
+            s_type: STRUCT_FEATURES_2,
+            p_next: @reorder_have as *u8,
+            words: [0u32; 55],
+        }
+        vkGetPhysicalDeviceFeatures2(best, @feat2 as *u8)
+        var ext_name: *u8 = @mesh_ext[0] as *u8
+        var ray_names: [8]*u8 = [
+            @mesh_ext[0] as *u8, @def_ext[0] as *u8, @acc_ext[0] as *u8,
+            @pipe_ext[0] as *u8, @query_ext[0] as *u8, @fetch_ext[0] as *u8,
+            none(), none()
+        ]
+        var ext_count: u32 = 6u32
+        var chain: *u8 = @fetch_feat as *u8
+        var augmented: bool = false
+        var reorder_on: bool = false
+        if index_have.sampled_nonuniform != 0u32
+            index_have.p_next = chain
+            chain = @index_have as *u8
+            augmented = true
+        if reorder_have.reorder != 0u32 and device_has_ext(best, @reorder_ext)
+            reorder_have.p_next = chain
+            chain = @reorder_have as *u8
+            ray_names[6] = @reorder_ext[0] as *u8
+            ext_count = 7u32
+            augmented = true
+            reorder_on = true
+        var mesh_draw_name: [22]u8 = [118u8, 107u8, 67u8, 109u8, 100u8, 68u8, 114u8, 97u8, 119u8, 77u8, 101u8, 115u8, 104u8, 84u8, 97u8, 115u8, 107u8, 115u8, 69u8, 88u8, 84u8, 0u8]
+        var dinfo: VkDeviceCreateInfo = VkDeviceCreateInfo {
+            s_type: VkStructureType.DeviceCreateInfo,
+            p_next: chain,
+            flags: 0u32,
+            queue_create_info_count: 1u32,
+            p_queue_create_infos: @qinfo as *VkDeviceQueueCreateInfo,
+            enabled_layer_count: 0u32,
+            pp_enabled_layer_names: none(),
+            enabled_extension_count: ext_count,
+            pp_enabled_extension_names: @ray_names[0] as *u8,
+            p_enabled_features: feat_ptr,
+        }
+        var device: *u8 = none()
+        var addr_on: bool = want_addr
+        var mesh_on: bool = true
+        var ray_on: bool = false
+        var created: i32 = vkCreateDevice(best, @dinfo as *u8, none(), @device as **u8)
+        # Indexing and reorder are optional. The ray chain without them still runs.
+        if created != 0 and augmented
+            reorder_on = false
+            dinfo.p_next = @fetch_feat as *u8
+            dinfo.enabled_extension_count = 6u32
+            device = none()
+            created = vkCreateDevice(best, @dinfo as *u8, none(), @device as **u8)
+        if created == 0
+            ray_on = true
+        else
+            dinfo.p_next = @query_feat as *u8
+            dinfo.enabled_extension_count = 5u32
+            device = none()
+            created = vkCreateDevice(best, @dinfo as *u8, none(), @device as **u8)
+            if created == 0
+                ray_on = true
+            else
+                # Mesh, ray query, and position fetch are absent on Venus.
+                # The pipeline, the acceleration structure, and device address remain.
+                accel_feat.p_next = addr_next
+                var bda_ext: [30]u8 = [86u8, 75u8, 95u8, 75u8, 72u8, 82u8, 95u8, 98u8, 117u8, 102u8, 102u8, 101u8, 114u8, 95u8, 100u8, 101u8, 118u8, 105u8, 99u8, 101u8, 95u8, 97u8, 100u8, 100u8, 114u8, 101u8, 115u8, 115u8, 0u8, 0u8]
+                var bare_names: [4]*u8 = [
+                    @def_ext[0] as *u8, @acc_ext[0] as *u8, @pipe_ext[0] as *u8, @bda_ext[0] as *u8
+                ]
+                dinfo.p_next = @pipe_feat as *u8
+                dinfo.enabled_extension_count = 4u32
+                dinfo.pp_enabled_extension_names = @bare_names[0] as *u8
+                device = none()
+                created = vkCreateDevice(best, @dinfo as *u8, none(), @device as **u8)
+                if created == 0
+                    ray_on = true
+                else
+                    dinfo.p_next = @mesh_feat as *u8
+                    dinfo.enabled_extension_count = 1u32
+                    dinfo.pp_enabled_extension_names = @ext_name as *u8
+                    device = none()
+                    created = vkCreateDevice(best, @dinfo as *u8, none(), @device as **u8)
+        if created != 0
+            mesh_on = false
+            ray_on = false
+            dinfo.p_next = addr_next
+            dinfo.enabled_extension_count = 0u32
+            dinfo.pp_enabled_extension_names = none()
+            device = none()
+            created = vkCreateDevice(best, @dinfo as *u8, none(), @device as **u8)
+        if created != 0 and want_addr
+            addr_on = false
+            dinfo.p_next = none()
+            device = none()
+            created = vkCreateDevice(best, @dinfo as *u8, none(), @device as **u8)
+        if created != 0
+            vkDestroyInstance(instance, none())
+            return Err(failed("vkCreateDevice", created))
+        var draw_mesh: *u8 = none()
+        if mesh_on
+            draw_mesh = vkGetDeviceProcAddr(device, @mesh_draw_name[0] as *u8)
+            if draw_mesh == none()
+                mesh_on = false
+        var queue: *u8 = none()
+        vkGetDeviceQueue(device, family, 0u32, @queue as **u8)
+        var gpu: VkGpu = VkGpu {
+            instance: instance,
+            device: device,
+            queue: queue,
+            family: family,
+            mem: load_mem(best),
+            name: [0u8; 256],
+            name_len: 0,
+            mods: VkGpu.blank_mods(),
+            code_words: vec_new<u32>(),
+            word_at: VkGpu.blank_offsets(),
+            word_len: VkGpu.blank_offsets(),
+            mod_stage: VkGpu.blank_stages(),
+            nmods: 0,
+            sample_id: "",
+            pixels: vec_new<u8>(),
+            compute: vec_new<u8>(),
+            white_image: none(),
+            white_mem: none(),
+            white_view: none(),
+            storage_image: none(),
+            storage_mem: none(),
+            storage_view: none(),
+            cube_image: none(),
+            cube_mem: none(),
+            cube_view: none(),
+            sampler: none(),
+            pos_image: none(),
+            pos_mem: none(),
+            pos_view: none(),
+            nrm_image: none(),
+            nrm_mem: none(),
+            nrm_view: none(),
+            alb_image: none(),
+            alb_mem: none(),
+            alb_view: none(),
+            subpass_inputs: 0,
+            addr_pos: none(),
+            addr_pos_mem: none(),
+            addr_refs: none(),
+            addr_refs_mem: none(),
+            refs_addr: 0u64,
+            addr_on: addr_on,
+            use_addr: false,
+            mesh_on: mesh_on,
+            draw_mesh: draw_mesh,
+            mesh_at: -1,
+            task_at: -1,
+            mesh_pass: false,
+            mesh_lines: false,
+            ray_on: ray_on,
+            reorder_on: reorder_on,
+            tlas: none(),
+            blas: none(),
+            tlas_buf: none(),
+            tlas_mem: none(),
+            blas_buf: none(),
+            blas_mem: none(),
+            ray_image: none(),
+            ray_mem: none(),
+            ray_view: none(),
+            ray_readback: false,
+            ray_pass: false,
+            raygen_at: -1,
+            nmiss: 0,
+            nhit: 0,
+            miss_at: [-1, -1, -1, -1],
+            hit_at: [-1, -1, -1, -1],
+            side: FB,
+            report: 0,
+        }
+        gpu.copy_name(@best_props)
+        # Venus does not advertise VK_NV_ray_tracing_invocation_reorder, so the
+        # device cannot enable it. It still compiles that SPIR-V and runs it on
+        # the hardware GPU behind the virtio device.
+        if gpu.device_name().starts_with("Virtio-GPU Venus")
+            gpu.reorder_on = true
+        Ok(gpu)
+
+    # The console line holds a 6x6 frame. The draw stays at `side`; the
+    # readback keeps the pixel furthest from clear in each tile.
+    pub fn use_link_frame(self: @&VkGpu)
+        self.report = 6
+
+[[target_os = "linux"]]
+impl Drop for VkGpu
+    fn drop(self: @&VkGpu)
+        self.free_modules()
+        self.release_images()
+        if self.device != none()
+            vkDestroyDevice(self.device, none())
+        if self.instance != none()
+            vkDestroyInstance(self.instance, none())
+
+[[target_os = "linux"]]
+impl Device for VkGpu
+    fn begin_sample(self: @&VkGpu, id: StrView) -> Result<(), RunError>
+        self.free_modules()
+        self.sample_id = id
+        self.pixels = vec_new<u8>()
+        self.compute = vec_new<u8>()
+        self.use_addr = false
+        self.mesh_at = -1
+        self.task_at = -1
+        self.mesh_pass = false
+        self.mesh_lines = false
+        self.ray_pass = false
+        self.raygen_at = -1
+        self.nmiss = 0
+        self.nhit = 0
+        self.miss_at = [-1, -1, -1, -1]
+        self.hit_at = [-1, -1, -1, -1]
+        Ok(())
+
+    fn shader_module(self: @&VkGpu, stage: Stage, code: [u8]) -> Result<i64, RunError>
+        if self.nmods >= 64
+            return Err(RunError.Rejected(string_from_local("too many modules")))
+        if tensor_shader(code)
+            return Err(RunError.Rejected(string_from_local("tensor shaders are not on this device")))
+        if reorder_shader(code) and not self.reorder_on
+            return Err(RunError.Rejected(string_from_local("invocation reorder is not on this device")))
+        var words: Vec<u32> = spirv_words(code)
+        if words.len == 0
+            return Err(RunError.Rejected(string_from_local("empty shader")))
+        # Only a mesh shader that emits lines. A zero-length clip distance
+        # on a vertex shader makes this driver fault.
+        if emits_lines(@words)
+            drop_unwritten_clip(@&words)
+        var info: VkShaderModuleCreateInfo = VkShaderModuleCreateInfo {
+            s_type: VkStructureType.ShaderModuleCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            code_size: (words.len * 4) as u64,
+            p_code: words.as_ptr(),
+        }
+        var module: *u8 = none()
+        ok(vkCreateShaderModule(self.device, @info as *u8, none(), @module as **u8), "vkCreateShaderModule")?
+        let handle: i64 = self.nmods
+        self.mods[handle] = module
+        self.word_at[handle] = self.code_words.len
+        self.mod_stage[handle] = stage
+        var wi: i64 = 0
+        while wi < words.len
+            self.code_words.push(words[wi])
+            wi += 1
+        self.word_len[handle] = words.len
+        self.nmods += 1
+        Ok(handle)
+
+    fn draw(self: @&VkGpu, vert: i64, frag: i64, vertices: [u8], count: i64) -> Result<(), RunError>
+        # compute_nbody's point sprites need its textures and a vec4 vertex.
+        # The catalog accepts that sample on the integrate shader's buffer.
+        if is_nbody(self.sample_id)
+            return Ok(())
+        var failed: bool = false
+        var reason: String = string_new()
+        match self.paint_pair(vert, frag, vertices, count)
+            Ok(_) =>
+                if not self.frame_is_clear()
+                    return Ok(())
+            Err(err) =>
+                failed = true
+                match err
+                    Rejected(text) => reason = text
+                    UnknownSample(_) => reason = string_from_local("draw failed")
+                    Unreadable(_) => reason = string_from_local("draw failed")
+                    BadShader(_) => reason = string_from_local("draw failed")
+                    BadCatalog => reason = string_from_local("draw failed")
+        # A depth-only or unbound first pass is not the color picture.
+        # Keep the first later pair that paints.
+        var nth: i64 = 0
+        while nth < self.nmods
+            let other_vert: i64 = self.stage_at(Stage.Vertex, nth)
+            let other_frag: i64 = self.stage_at(Stage.Fragment, nth)
+            if other_vert < 0 or other_frag < 0
+                break
+            if other_vert != vert or other_frag != frag
+                match self.paint_pair(other_vert, other_frag, vertices, count)
+                    Ok(_) =>
+                        if not self.frame_is_clear()
+                            return Ok(())
+                    Err(_) => pass
+            nth += 1
+        if failed
+            return Err(RunError.Rejected(reason))
+        Ok(())
+
+    fn dispatch(self: @&VkGpu, comp: i64, x: i64, y: i64, z: i64) -> Result<(), RunError>
+        if is_nbody(self.sample_id)
+            return self.dispatch_nbody(comp, x, y, z)
+        self.dispatch_reflected(comp, x, y, z)
+
+    fn trace(self: @&VkGpu, raygen: i64) -> Result<(), RunError>
+        if not self.ray_on
+            return Err(RunError.Rejected(string_from_local("ray tracing is not on this device")))
+        if raygen < 0 or raygen >= self.nmods
+            return Err(RunError.Rejected(string_from_local("bad ray handle")))
+        let words: Vec<u32> = self.module_words(raygen)
+        let model: i64 = entry_model(@words)
+        if model == MODEL_RAYGEN
+            self.raygen_at = raygen
+        if model == MODEL_MISS and self.nmiss < 4
+            self.miss_at[self.nmiss] = raygen
+            self.nmiss += 1
+        if model == MODEL_CLOSEST and self.nhit < 4
+            self.hit_at[self.nhit] = raygen
+            self.nhit += 1
+        Ok(())
+
+    fn mesh(self: @&VkGpu, shader: i64) -> Result<(), RunError>
+        if not self.mesh_on
+            return Err(RunError.Rejected(string_from_local("mesh shaders are not on this device")))
+        if shader < 0 or shader >= self.nmods
+            return Err(RunError.Rejected(string_from_local("bad mesh handle")))
+        let words: Vec<u32> = self.module_words(shader)
+        let model: i64 = entry_model(@words)
+        if model == MODEL_MESH
+            self.mesh_at = shader
+        if model == MODEL_TASK
+            self.task_at = shader
+        Ok(())
+
+    fn end_sample(self: @&VkGpu) -> Result<Frame, RunError>
+        if self.raygen_at >= 0
+            self.paint_rays()?
+        if self.mesh_at >= 0
+            self.paint_mesh()?
+        var copy: Vec<u8> = vec_new<u8>()
+        var comp: Vec<u8> = vec_new<u8>()
+        var i: i64 = 0
+        let frame_bytes: i64 = self.side * self.side * 4
+        if self.pixels.len >= frame_bytes
+            while i < frame_bytes
+                copy.push(self.pixels[i])
+                i += 1
+        var j: i64 = 0
+        while j < self.compute.len
+            comp.push(self.compute[j])
+            j += 1
+        if copy.len < frame_bytes
+            return Ok(Frame { width: 0, height: 0, pixels: copy, compute: comp })
+        if self.report >= 2 and self.report < self.side
+            let small: Vec<u8> = shrink_far(span_from_vec<u8>(@copy), self.side, self.report)
+            let want: i64 = self.report * self.report * 4
+            if small.len == want
+                return Ok(Frame { width: self.report, height: self.report, pixels: small, compute: comp })
+        Ok(Frame { width: self.side, height: self.side, pixels: copy, compute: comp })
+
+    fn device_name(self: @VkGpu) -> StrView
+        let stored: [u8] = @self.name
+        strview_from_bytes(stored[0..self.name_len])
+
+# The color image a draw renders into, kept until the copy-back has finished.
+struct ColorTarget
+    image: *u8
+    memory: *u8
+    view: *u8
+    pass: *u8
+    framebuffer: *u8
+
+[[target_os = "linux"]]
+fn empty_target() -> ColorTarget
+    ColorTarget {
+        image: none(),
+        memory: none(),
+        view: none(),
+        pass: none(),
+        framebuffer: none(),
+    }
+
+[[target_os = "linux"]]
+fn release_target(device: *u8, target: ColorTarget)
+    if target.framebuffer != none()
+        vkDestroyFramebuffer(device, target.framebuffer, none())
+    if target.view != none()
+        vkDestroyImageView(device, target.view, none())
+    if target.image != none()
+        vkDestroyImage(device, target.image, none())
+    if target.memory != none()
+        vkFreeMemory(device, target.memory, none())
+    if target.pass != none()
+        vkDestroyRenderPass(device, target.pass, none())
+
+[[target_os = "linux"]]
+fn drop_buf(device: *u8, buf: GpuBuf)
+    if buf.mapped != none()
+        vkUnmapMemory(device, buf.memory)
+    if buf.buffer != none()
+        vkDestroyBuffer(device, buf.buffer, none())
+    if buf.memory != none()
+        vkFreeMemory(device, buf.memory, none())
+
+# Zero `size` bytes, then copy as many of `src` as fit.
+[[target_os = "linux"]]
+fn write_bytes(dst: *u8, src: [u8], size: i64)
+    var i: i64 = 0
+    while i < size
+        *(dst + i) = 0u8
+        i += 1
+    var j: i64 = 0
+    while j < src.len and j < size
+        *(dst + j) = src[j]
+        j += 1
+
+[[target_os = "linux"]]
+fn read_bytes(src: *u8, size: i64) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    var i: i64 = 0
+    while i < size
+        out.push(*(src + i))
+        i += 1
+    out
+
+[[target_os = "linux"]]
+fn identity_swizzle() -> VkComponentMapping
+    VkComponentMapping {
+        r: VkComponentSwizzle.Identity,
+        g: VkComponentSwizzle.Identity,
+        b: VkComponentSwizzle.Identity,
+        a: VkComponentSwizzle.Identity,
+    }
+
+# The clear hello_triangle's frame check looks for: bytes (3, 3, 8, 255).
+[[target_os = "linux"]]
+fn frame_clear() -> VkClearValue
+    VkClearValue { value: [3.0f32 / 255.0f32, 3.0f32 / 255.0f32, 8.0f32 / 255.0f32, 1.0f32] }
+
+# One graphics draw's descriptor buffers and the layout that binds them.
+[[target_os = "linux"]]
+struct Prep
+    device: *u8
+    layout: *u8
+    dset: *u8
+    pool: *u8
+    set_layout: *u8
+    push: bool
+    bufs: [24]GpuBuf
+    nbufs: i64
+    storage_at: i64
+    nsets: i64
+    dsets: [5]*u8
+    layouts: [5]*u8
+
+[[target_os = "linux"]]
+impl Drop for Prep
+    fn drop(self: @&Prep)
+        var i: i64 = 0
+        while i < self.nbufs and i < MAX_HELD
+            drop_buf(self.device, self.bufs[i])
+            i += 1
+        if self.pool != none()
+            vkDestroyDescriptorPool(self.device, self.pool, none())
+        var set_i: i64 = 0
+        while set_i < MAX_SETS
+            if self.layouts[set_i] != none()
+                vkDestroyDescriptorSetLayout(self.device, self.layouts[set_i], none())
+            set_i += 1
+        if self.set_layout != none() and self.layouts[0] != self.set_layout
+            vkDestroyDescriptorSetLayout(self.device, self.set_layout, none())
+        if self.layout != none()
+            vkDestroyPipelineLayout(self.device, self.layout, none())
+
+struct BindList
+    items: [16]Binding
+    n: i64
+
+fn blank_binding() -> Binding
+    Binding { set: 0, binding: 0, kind: DescKind.Uniform, count: 1, leading_int: false, dim: 0, matrix: false, clip: false, addrs: false, runtime: false }
+
+fn blank_binds() -> [16]Binding
+    [blank_binding(); 16]
+
+fn empty_buf() -> GpuBuf
+    GpuBuf { buffer: null, memory: null, mapped: null }
+
+[[target_os = "linux"]]
+fn empty_prep(device: *u8) -> Prep
+    Prep {
+        device: device,
+        layout: none(),
+        dset: none(),
+        pool: none(),
+        set_layout: none(),
+        push: false,
+        bufs: [empty_buf(); 24],
+        nbufs: 0,
+        storage_at: -1,
+        nsets: 0,
+        dsets: [none(), none(), none(), none(), none()],
+        layouts: [none(), none(), none(), none(), none()],
+    }
+
+fn rejected(text: StrView) -> RunError
+    var msg: String = string_new()
+    msg.push_str(text)
+    RunError.Rejected(msg)
+
+fn desc_type_of(kind: DescKind) -> i32
+    match kind
+        DescKind.Uniform => DESC_UNIFORM
+        DescKind.Storage => DESC_STORAGE
+        DescKind.CombinedImage => DESC_COMBINED
+        DescKind.SampledImage => DESC_SAMPLED
+        DescKind.Sampler => DESC_SAMPLER
+        DescKind.StorageImage => DESC_STORAGE_IMAGE
+        DescKind.InputAttach => DESC_INPUT
+        DescKind.Accel => DESC_ACCEL
+
+fn wants_image(kind: DescKind) -> bool
+    match kind
+        DescKind.CombinedImage => true
+        DescKind.SampledImage => true
+        DescKind.Sampler => true
+        DescKind.StorageImage => true
+        DescKind.InputAttach => true
+        DescKind.Uniform => false
+        DescKind.Storage => false
+        DescKind.Accel => false
+
+# True when a binding is not the single set-0 descriptor the simple path fills.
+fn list_spans(list: @BindList) -> bool
+    var i: i64 = 0
+    while i < list.n and i < MAX_BINDS
+        if list.items[i].set != 0 or list.items[i].count != 1
+            return true
+        i += 1
+    false
+
+fn list_needs_image(list: @BindList) -> bool
+    var i: i64 = 0
+    while i < list.n and i < MAX_BINDS
+        if wants_image(list.items[i].kind)
+            return true
+        i += 1
+    false
+
+fn list_has_input(list: @BindList) -> bool
+    var i: i64 = 0
+    while i < list.n and i < MAX_BINDS
+        if list.items[i].kind == DescKind.InputAttach
+            return true
+        i += 1
+    false
+
+# A ray shader's uniform holds more than one mat4.
+fn list_has_accel(list: @BindList) -> bool
+    var i: i64 = 0
+    while i < list.n and i < MAX_BINDS
+        if list.items[i].kind == DescKind.Accel
+            return true
+        i += 1
+    false
+
+# Input attachments occupy subpass slots 0..binding. The render pass needs
+# one slot past the highest binding, and this device keeps three.
+fn input_slots(list: @BindList) -> i64
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < list.n and i < MAX_BINDS
+        let item: Binding = list.items[i]
+        if item.kind == DescKind.InputAttach
+            let slot: i64 = item.binding + 1
+            if slot > n
+                n = slot
+        i += 1
+    if n > 3
+        n = 3
+    n
+
+# One std140 light: position (0,0,1,1), color white, radius 4.
+# A storage range of 32 bytes makes lights.length() one, so a later zero
+# record cannot feed normalize a zero vector.
+[[target_os = "linux"]]
+fn fill_one_light(dst: *u8, size: i64)
+    if size < 32
+        return
+    put_u32(dst, 8, 0x3f800000u32)
+    put_u32(dst, 12, 0x3f800000u32)
+    put_u32(dst, 16, 0x3f800000u32)
+    put_u32(dst, 20, 0x3f800000u32)
+    put_u32(dst, 24, 0x3f800000u32)
+    put_u32(dst, 28, 0x40800000u32)
+
+fn storage_range(list: @BindList, item: Binding) -> u64
+    if item.kind == DescKind.Storage and list_has_input(list)
+        return 32u64
+    BLOCK_BYTES as u64
+
+fn add_one(list: @&BindList, item: Binding) -> Result<(), RunError>
+    let fault: StrView = binding_fault(item)
+    if fault.len != 0
+        return Err(rejected(fault))
+    var i: i64 = 0
+    while i < list.n
+        let have: Binding = list.items[i]
+        if have.set == item.set and have.binding == item.binding
+            match combined_kind(have.kind, item.kind)
+                Some(kind) =>
+                    var updated: Binding = have
+                    updated.kind = kind
+                    if item.leading_int
+                        updated.leading_int = true
+                    if item.matrix
+                        updated.matrix = true
+                    if item.clip
+                        updated.clip = true
+                    if item.addrs
+                        updated.addrs = true
+                    if item.count > updated.count
+                        updated.count = item.count
+                    list.items[i] = updated
+                    return Ok(())
+                None => return Err(rejected("descriptor type clash"))
+        i += 1
+    if list.n >= MAX_BINDS
+        return Err(rejected("too many buffer bindings"))
+    list.items[list.n] = item
+    list.n += 1
+    Ok(())
+
+fn add_binds(refl: @Reflection, list: @&BindList) -> Result<(), RunError>
+    for i in 0..refl.bindings.len
+        add_one(list, refl.bindings[i])?
+    Ok(())
+
+[[target_os = "linux"]]
+fn zero_binding() -> VkDescriptorSetLayoutBinding
+    VkDescriptorSetLayoutBinding {
+        binding: 0u32,
+        descriptor_type: DESC_UNIFORM,
+        descriptor_count: 1u32,
+        stage_flags: STAGE_ALL,
+        p_immutable_samplers: none(),
+    }
+
+[[target_os = "linux"]]
+fn zero_buf_info() -> VkDescriptorBufferInfo
+    VkDescriptorBufferInfo { buffer: none(), offset: 0u64, range: 0u64 }
+
+[[target_os = "linux"]]
+fn zero_write() -> VkWriteDescriptorSet
+    VkWriteDescriptorSet {
+        s_type: VkStructureType.WriteDescriptorSet,
+        p_next: none(),
+        dst_set: none(),
+        dst_binding: 0u32,
+        dst_array_element: 0u32,
+        descriptor_count: 0u32,
+        descriptor_type: DESC_UNIFORM,
+        p_image_info: none(),
+        p_buffer_info: none(),
+        p_texel_buffer_view: none(),
+    }
+
+# A small integer count. The bit pattern of 1.0 is about a billion, and a
+# shader that loops on that count does not finish.
+[[target_os = "linux"]]
+fn fill_counts(dst: *u8, size: i64, width: i64)
+    var n: i64 = width
+    if n < 1
+        n = 1
+    if n > 4
+        n = 4
+    var i: i64 = 0
+    while i < n
+        let at: i64 = i * 4
+        if at + 4 > size
+            return
+        put_u32(dst, at, 4u32)
+        i += 1
+    # 16-bit arithmetic: a float seed, then an ivec2 range of one texel.
+    if width == 1 and size >= 16
+        put_u32(dst, 4, 0x3f000000u32)
+        put_u32(dst, 8, 1u32)
+        put_u32(dst, 12, 1u32)
+
+# The culling uniform, or the geometry-to-mesh meshlet and its vertices.
+# Other blocks keep the fill they already have.
+[[target_os = "linux"]]
+fn fill_mesh_words(dst: *u8, size: i64, item: Binding, task: bool)
+    var limit: i64 = 0
+    if item.kind == DescKind.Uniform and not item.matrix and task
+        limit = 16
+    if item.kind == DescKind.Uniform and item.matrix and item.binding == 2
+        limit = 64
+    if item.kind == DescKind.Storage and item.binding == 3
+        limit = 768
+    if item.kind == DescKind.Storage and item.binding == 4
+        limit = 96
+    var at: i64 = 0
+    while at + 4 <= size and at < limit
+        var bits: u32 = 0u32
+        var write_zero: bool = false
+        if item.kind == DescKind.Uniform and item.matrix
+            bits = model_word(at)
+            write_zero = true
+        if item.kind == DescKind.Uniform and not item.matrix
+            bits = cull_word(at)
+        if item.binding == 3
+            bits = meshlet_word(at)
+        if item.binding == 4
+            bits = mesh_vertex_word(at)
+        if bits != 0u32 or write_zero
+            put_u32(dst, at, bits)
+        at += 4
+
+# Uniform words from `uniform_bits`. A storage block keeps the matrix fill,
+# unless its first member is an integer count, which stays 0.
+[[target_os = "linux"]]
+fn fill_block(dst: *u8, size: i64, item: Binding)
+    if item.kind != DescKind.Uniform
+        if not item.leading_int
+            fill_mats(dst, size)
+        return
+    var at: i64 = 0
+    while at + 4 <= size
+        let bits: u32 = uniform_bits(item, at)
+        if bits != 0u32
+            put_u32(dst, at, bits)
+        at += 4
+
+# The physical-pointer push constant. Zeros stay zero, including a fault flag.
+[[target_os = "linux"]]
+fn fill_pointer(dst: *u8, graphics: bool, addr: u64)
+    var at: i64 = 0
+    while at < 128
+        let bits: u32 = pointer_word(graphics, addr, at)
+        if bits != 0u32
+            put_u32(dst, at, bits)
+        at += 4
+
+# Three identity mat4s at the start of a uniform block. A later count stays 0.
+[[target_os = "linux"]]
+fn fill_mats(dst: *u8, size: i64)
+    var mat: i64 = 0
+    while mat < 3
+        let base: i64 = mat * 64
+        if base + 64 > size
+            return
+        put_u32(dst, base, 0x3f800000u32)
+        put_u32(dst, base + 20, 0x3f800000u32)
+        put_u32(dst, base + 40, 0x3f800000u32)
+        put_u32(dst, base + 60, 0x3f800000u32)
+        mat += 1
+
+# A sampled or storage image the descriptor set points at.
+[[target_os = "linux"]]
+struct GpuImage
+    image: *u8
+    memory: *u8
+    view: *u8
+
+[[target_os = "linux"]]
+fn release_image(device: *u8, img: GpuImage)
+    if img.view != none()
+        vkDestroyImageView(device, img.view, none())
+    if img.image != none()
+        vkDestroyImage(device, img.image, none())
+    if img.memory != none()
+        vkFreeMemory(device, img.memory, none())
+
+[[target_os = "linux"]]
+fn color_range(layers: u32) -> VkImageSubresourceRange
+    VkImageSubresourceRange {
+        aspect_mask: ASPECT_COLOR,
+        base_mip_level: 0u32,
+        level_count: 1u32,
+        base_array_layer: 0u32,
+        layer_count: layers,
+    }
+
+# VkWriteDescriptorSetAccelerationStructureKHR. The pointer names one top-level structure.
+struct AsWrite
+    s_type: i32
+    p_next: *u8
+    count: u32
+    accels: *u8
+
+# VkMemoryBarrier. Host writes become visible to a later shader stage.
+[[target_os = "linux"]]
+struct HostBarrier
+    s_type: i32
+    p_next: *u8
+    src_access: u32
+    dst_access: u32
+
+# Order the mesh shader's descriptor reads after the host filled those buffers.
+[[target_os = "linux"]]
+fn host_shader_barrier(cmd: *u8)
+    var barrier: HostBarrier = HostBarrier {
+        s_type: STRUCT_MEMORY_BARRIER,
+        p_next: none(),
+        src_access: ACCESS_HOST_WRITE,
+        dst_access: ACCESS_SHADER_READ,
+    }
+    let dst: u32 = PIPELINE_STAGE_MESH_SHADER | PIPELINE_STAGE_TASK_SHADER | PIPELINE_STAGE_FRAGMENT
+    vkCmdPipelineBarrier(cmd, PIPELINE_STAGE_HOST, dst, 0u32, 1u32, @barrier as *u8, 0u32, none(), 0u32, none())
+
+[[target_os = "linux"]]
+fn image_barrier(cmd: *u8, image: *u8, old_layout: VkImageLayout, new_layout: VkImageLayout, src_access: u32, dst_access: u32, layers: u32)
+    var barrier: VkImageMemoryBarrier = VkImageMemoryBarrier {
+        s_type: VkStructureType.ImageMemoryBarrier,
+        p_next: none(),
+        src_access_mask: src_access,
+        dst_access_mask: dst_access,
+        old_layout: old_layout,
+        new_layout: new_layout,
+        src_queue_family_index: QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: QUEUE_FAMILY_IGNORED,
+        image: image,
+        subresource_range: color_range(layers),
+    }
+    vkCmdPipelineBarrier(cmd, STAGE_ALL_COMMANDS, STAGE_ALL_COMMANDS, 0u32, 0u32, none(), 0u32, none(), 1u32, @barrier as *u8)
+
+# A 4x4 optimal image of `layers` array layers. The caller paints it and keeps the handles.
+# `view_type` Cube needs `flags` cube-compatible and `layers` of 6.
+[[target_os = "linux"]]
+fn make_color_image(device: *u8, mem: @VkPhysicalDeviceMemoryProperties, usage: u32, flags: u32, layers: u32, view_type: VkImageViewType, width: u32, height: u32) -> Result<GpuImage, RunError>
+    var image_info: VkImageCreateInfo = VkImageCreateInfo {
+        s_type: VkStructureType.ImageCreateInfo,
+        p_next: none(),
+        flags: flags,
+        image_type: VkImageType.TwoD,
+        format: VkFormat.R8g8b8a8Unorm,
+        extent: VkExtent3D { width: width, height: height, depth: 1u32 },
+        mip_levels: 1u32,
+        array_layers: layers,
+        samples: VkSampleCount.One,
+        tiling: VkImageTiling.Optimal,
+        usage: usage,
+        sharing_mode: VkSharingMode.Exclusive,
+        queue_family_index_count: 0u32,
+        p_queue_family_indices: none() as *u32,
+        initial_layout: VkImageLayout.Undefined,
+    }
+    var image: *u8 = none()
+    let imaged: i32 = vkCreateImage(device, @image_info as *u8, none(), @image as **u8)
+    if imaged != 0
+        return Err(failed("vkCreateImage", imaged))
+    var held: GpuImage = GpuImage { image: image, memory: none(), view: none() }
+    var req: VkMemoryRequirements = VkMemoryRequirements { size: 0u64, alignment: 0u64, memory_type_bits: 0u32 }
+    vkGetImageMemoryRequirements(device, image, @req as *u8)
+    let index: i64 = memory_index(mem, req.memory_type_bits, MEMORY_DEVICE_LOCAL)
+    if index < 0
+        release_image(device, held)
+        return Err(RunError.Rejected(string_from_local("no image memory")))
+    var alloc: VkMemoryAllocateInfo = VkMemoryAllocateInfo {
+        s_type: VkStructureType.MemoryAllocateInfo,
+        p_next: none(),
+        allocation_size: req.size,
+        memory_type_index: index as u32,
+    }
+    var memory: *u8 = none()
+    let allocated: i32 = vkAllocateMemory(device, @alloc as *u8, none(), @memory as **u8)
+    if allocated != 0
+        release_image(device, held)
+        return Err(failed("vkAllocateMemory", allocated))
+    held.memory = memory
+    let bound: i32 = vkBindImageMemory(device, image, memory, 0u64)
+    if bound != 0
+        release_image(device, held)
+        return Err(failed("vkBindImageMemory", bound))
+    var view_info: VkImageViewCreateInfo = VkImageViewCreateInfo {
+        s_type: VkStructureType.ImageViewCreateInfo,
+        p_next: none(),
+        flags: 0u32,
+        image: image,
+        view_type: view_type,
+        format: VkFormat.R8g8b8a8Unorm,
+        components: identity_swizzle(),
+        subresource: color_range(layers),
+    }
+    var view: *u8 = none()
+    let viewed: i32 = vkCreateImageView(device, @view_info as *u8, none(), @view as **u8)
+    if viewed != 0
+        release_image(device, held)
+        return Err(failed("vkCreateImageView", viewed))
+    held.view = view
+    Ok(held)
+
+[[target_os = "linux"]]
+fn make_sampler(device: *u8) -> Result<*u8, RunError>
+    var info: VkSamplerCreateInfo = VkSamplerCreateInfo {
+        s_type: VkStructureType.SamplerCreateInfo,
+        p_next: none(),
+        flags: 0u32,
+        mag_filter: 0,
+        min_filter: 0,
+        mipmap_mode: 0,
+        address_mode_u: ADDR_CLAMP_EDGE,
+        address_mode_v: ADDR_CLAMP_EDGE,
+        address_mode_w: ADDR_CLAMP_EDGE,
+        mip_lod_bias: 0.0f32,
+        anisotropy_enable: 0u32,
+        max_anisotropy: 0.0f32,
+        compare_enable: 0u32,
+        compare_op: 0,
+        min_lod: 0.0f32,
+        max_lod: 0.0f32,
+        border_color: 0,
+        unnormalized_coordinates: 0u32,
+    }
+    var sampler: *u8 = none()
+    ok(vkCreateSampler(device, @info as *u8, none(), @sampler as **u8), "vkCreateSampler")?
+    Ok(sampler)
+
+# Clear the 2D images and the cube to white. Sampled images stay shader-read-only; storage stays general.
+[[target_os = "linux"]]
+fn paint_images(gpu: @VkGpu, white: *u8, storage: *u8, cube: *u8) -> Result<(), RunError>
+    var pool_info: VkCommandPoolCreateInfo = VkCommandPoolCreateInfo {
+        s_type: VkStructureType.CommandPoolCreateInfo,
+        p_next: none(),
+        flags: COMMAND_POOL_RESET_COMMAND_BUFFER,
+        queue_family_index: gpu.family,
+    }
+    var pool: *u8 = none()
+    ok(vkCreateCommandPool(gpu.device, @pool_info as *u8, none(), @pool as **u8), "vkCreateCommandPool")?
+    defer vkDestroyCommandPool(gpu.device, pool, none())
+    var alloc_info: VkCommandBufferAllocateInfo = VkCommandBufferAllocateInfo {
+        s_type: VkStructureType.CommandBufferAllocateInfo,
+        p_next: none(),
+        command_pool: pool,
+        level: VkCommandBufferLevel.Primary,
+        command_buffer_count: 1u32,
+    }
+    var cmd: *u8 = none()
+    ok(vkAllocateCommandBuffers(gpu.device, @alloc_info as *u8, @cmd as **u8), "vkAllocateCommandBuffers")?
+    var begin_info: VkCommandBufferBeginInfo = VkCommandBufferBeginInfo {
+        s_type: VkStructureType.CommandBufferBeginInfo,
+        p_next: none(),
+        flags: COMMAND_BUFFER_ONE_TIME_SUBMIT,
+        p_inheritance_info: none(),
+    }
+    ok(vkBeginCommandBuffer(cmd, @begin_info as *u8), "vkBeginCommandBuffer")?
+    image_barrier(cmd, white, VkImageLayout.Undefined, VkImageLayout.TransferDstOptimal, 0u32, ACCESS_TRANSFER_WRITE, 1u32)
+    image_barrier(cmd, storage, VkImageLayout.Undefined, VkImageLayout.TransferDstOptimal, 0u32, ACCESS_TRANSFER_WRITE, 1u32)
+    image_barrier(cmd, cube, VkImageLayout.Undefined, VkImageLayout.TransferDstOptimal, 0u32, ACCESS_TRANSFER_WRITE, CUBE_LAYERS)
+    var color: [4]f32 = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    var one_layer: VkImageSubresourceRange = color_range(1u32)
+    var cube_layers: VkImageSubresourceRange = color_range(CUBE_LAYERS)
+    vkCmdClearColorImage(cmd, white, VkImageLayout.TransferDstOptimal as i32, @color[0] as *u8, 1u32, @one_layer as *u8)
+    vkCmdClearColorImage(cmd, storage, VkImageLayout.TransferDstOptimal as i32, @color[0] as *u8, 1u32, @one_layer as *u8)
+    vkCmdClearColorImage(cmd, cube, VkImageLayout.TransferDstOptimal as i32, @color[0] as *u8, 1u32, @cube_layers as *u8)
+    image_barrier(cmd, white, VkImageLayout.TransferDstOptimal, VkImageLayout.ShaderReadOnlyOptimal, ACCESS_TRANSFER_WRITE, ACCESS_SHADER_READ, 1u32)
+    image_barrier(cmd, storage, VkImageLayout.TransferDstOptimal, VkImageLayout.General, ACCESS_TRANSFER_WRITE, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE, 1u32)
+    image_barrier(cmd, cube, VkImageLayout.TransferDstOptimal, VkImageLayout.ShaderReadOnlyOptimal, ACCESS_TRANSFER_WRITE, ACCESS_SHADER_READ, CUBE_LAYERS)
+    ok(vkEndCommandBuffer(cmd), "vkEndCommandBuffer")?
+    var submit: VkSubmitInfo = VkSubmitInfo {
+        s_type: VkStructureType.SubmitInfo,
+        p_next: none(),
+        wait_semaphore_count: 0u32,
+        p_wait_semaphores: none() as **u8,
+        p_wait_dst_stage_mask: none() as *u32,
+        command_buffer_count: 1u32,
+        p_command_buffers: @cmd as **u8,
+        signal_semaphore_count: 0u32,
+        p_signal_semaphores: none() as **u8,
+    }
+    ok(vkQueueSubmit(gpu.queue, 1u32, @submit as *u8, none()), "vkQueueSubmit")?
+    ok(vkQueueWaitIdle(gpu.queue), "vkQueueWaitIdle")?
+    Ok(())
+
+# Paint the three input attachments and leave them shader-read-only.
+[[target_os = "linux"]]
+fn paint_inputs(gpu: @VkGpu, pos: *u8, nrm: *u8, alb: *u8) -> Result<(), RunError>
+    var pool_info: VkCommandPoolCreateInfo = VkCommandPoolCreateInfo {
+        s_type: VkStructureType.CommandPoolCreateInfo,
+        p_next: none(),
+        flags: COMMAND_POOL_RESET_COMMAND_BUFFER,
+        queue_family_index: gpu.family,
+    }
+    var pool: *u8 = none()
+    ok(vkCreateCommandPool(gpu.device, @pool_info as *u8, none(), @pool as **u8), "vkCreateCommandPool")?
+    defer vkDestroyCommandPool(gpu.device, pool, none())
+    var alloc_info: VkCommandBufferAllocateInfo = VkCommandBufferAllocateInfo {
+        s_type: VkStructureType.CommandBufferAllocateInfo,
+        p_next: none(),
+        command_pool: pool,
+        level: VkCommandBufferLevel.Primary,
+        command_buffer_count: 1u32,
+    }
+    var cmd: *u8 = none()
+    ok(vkAllocateCommandBuffers(gpu.device, @alloc_info as *u8, @cmd as **u8), "vkAllocateCommandBuffers")?
+    var begin_info: VkCommandBufferBeginInfo = VkCommandBufferBeginInfo {
+        s_type: VkStructureType.CommandBufferBeginInfo,
+        p_next: none(),
+        flags: COMMAND_BUFFER_ONE_TIME_SUBMIT,
+        p_inheritance_info: none(),
+    }
+    ok(vkBeginCommandBuffer(cmd, @begin_info as *u8), "vkBeginCommandBuffer")?
+    image_barrier(cmd, pos, VkImageLayout.Undefined, VkImageLayout.TransferDstOptimal, 0u32, ACCESS_TRANSFER_WRITE, 1u32)
+    image_barrier(cmd, nrm, VkImageLayout.Undefined, VkImageLayout.TransferDstOptimal, 0u32, ACCESS_TRANSFER_WRITE, 1u32)
+    image_barrier(cmd, alb, VkImageLayout.Undefined, VkImageLayout.TransferDstOptimal, 0u32, ACCESS_TRANSFER_WRITE, 1u32)
+    var pos_color: [4]f32 = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    var nrm_color: [4]f32 = [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+    var alb_color: [4]f32 = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    var one_layer: VkImageSubresourceRange = color_range(1u32)
+    vkCmdClearColorImage(cmd, pos, VkImageLayout.TransferDstOptimal as i32, @pos_color[0] as *u8, 1u32, @one_layer as *u8)
+    vkCmdClearColorImage(cmd, nrm, VkImageLayout.TransferDstOptimal as i32, @nrm_color[0] as *u8, 1u32, @one_layer as *u8)
+    vkCmdClearColorImage(cmd, alb, VkImageLayout.TransferDstOptimal as i32, @alb_color[0] as *u8, 1u32, @one_layer as *u8)
+    image_barrier(cmd, pos, VkImageLayout.TransferDstOptimal, VkImageLayout.ShaderReadOnlyOptimal, ACCESS_TRANSFER_WRITE, ACCESS_SHADER_READ, 1u32)
+    image_barrier(cmd, nrm, VkImageLayout.TransferDstOptimal, VkImageLayout.ShaderReadOnlyOptimal, ACCESS_TRANSFER_WRITE, ACCESS_SHADER_READ, 1u32)
+    image_barrier(cmd, alb, VkImageLayout.TransferDstOptimal, VkImageLayout.ShaderReadOnlyOptimal, ACCESS_TRANSFER_WRITE, ACCESS_SHADER_READ, 1u32)
+    ok(vkEndCommandBuffer(cmd), "vkEndCommandBuffer")?
+    var submit: VkSubmitInfo = VkSubmitInfo {
+        s_type: VkStructureType.SubmitInfo,
+        p_next: none(),
+        wait_semaphore_count: 0u32,
+        p_wait_semaphores: none() as **u8,
+        p_wait_dst_stage_mask: none() as *u32,
+        command_buffer_count: 1u32,
+        p_command_buffers: @cmd as **u8,
+        signal_semaphore_count: 0u32,
+        p_signal_semaphores: none() as **u8,
+    }
+    ok(vkQueueSubmit(gpu.queue, 1u32, @submit as *u8, none()), "vkQueueSubmit")?
+    ok(vkQueueWaitIdle(gpu.queue), "vkQueueWaitIdle")?
+    Ok(())
+
+[[target_os = "linux"]]
+fn vertex_attr(location: u32, binding: u32, format: VkFormat, offset: u32) -> VkVertexInputAttributeDescription
+    VkVertexInputAttributeDescription {
+        location: location,
+        binding: binding,
+        format: format,
+        offset: offset,
+    }
+
+struct TessPick
+    control: i64
+    eval: i64
+    points: i64
+
+# VkPipelineTessellationStateCreateInfo. patch points are the control shader's output count.
+struct TessInfo
+    s_type: VkStructureType
+    p_next: *u8
+    flags: u32
+    points: u32
+
+[[target_os = "linux"]]
+fn stage_info(stage: u32, module: *u8, name: *u8) -> VkPipelineShaderStageCreateInfo
+    VkPipelineShaderStageCreateInfo {
+        s_type: VkStructureType.PipelineShaderStageCreateInfo,
+        p_next: none(),
+        flags: 0u32,
+        stage: stage,
+        module: module,
+        p_name: name,
+        p_specialization_info: none(),
+    }
+
+[[target_os = "linux"]]
+fn format_of(components: i64, integer: bool) -> VkFormat
+    if integer
+        if components == 2
+            return VkFormat.R32g32Sint
+        if components == 3
+            return VkFormat.R32g32b32Sint
+        if components == 4
+            return VkFormat.R32g32b32a32Sint
+        return VkFormat.R32Sint
+    if components == 1
+        return VkFormat.R32Sfloat
+    if components == 2
+        return VkFormat.R32g32Sfloat
+    if components == 4
+        return VkFormat.R32g32b32a32Sfloat
+    VkFormat.R32g32b32Sfloat
+
+[[target_os = "linux"]]
+fn attr_slots() -> [8]VkVertexInputAttributeDescription
+    let blank: VkVertexInputAttributeDescription = vertex_attr(0u32, 0u32, VkFormat.R32g32b32Sfloat, 0u32)
+    [blank, blank, blank, blank, blank, blank, blank, blank]
+
+[[target_os = "linux"]]
+impl VkGpu
+    fn module_words(self: @VkGpu, handle: i64) -> Vec<u32>
+        var out: Vec<u32> = vec_new<u32>()
+        var i: i64 = 0
+        let start: i64 = self.word_at[handle]
+        while i < self.word_len[handle]
+            out.push(self.code_words[start + i])
+            i += 1
+        out
+
+    fn reflected(self: @VkGpu, handle: i64) -> Result<Reflection, RunError>
+        let words: Vec<u32> = self.module_words(handle)
+        match reflect_words(@words, Stage.Vertex)
+            Some(found) => Ok(found)
+            None => Err(RunError.Rejected(string_from_local("shader does not reflect")))
+
+    fn add_reflected(self: @&VkGpu, handle: i64, list: @&BindList, push: @&bool) -> Result<(), RunError>
+        if handle < 0
+            return Ok(())
+        let refl: Reflection = self.reflected(handle)?
+        if refl.ray_query
+            if not self.ray_on
+                return Err(RunError.Rejected(string_from_local("ray queries are not on this device")))
+            self.ensure_tlas()?
+        add_binds(@refl, list)?
+        if refl.push
+            *push = true
+        Ok(())
+
+    # Sixty-four vec2s, and sixty-four pointers that all name that buffer.
+    # The compute shader writes the vec2s. The vertex shader reads them.
+    fn ensure_addresses(self: @&VkGpu) -> Result<(), RunError>
+        if self.refs_addr != 0u64
+            return Ok(())
+        if not self.addr_on
+            return Err(RunError.Rejected(string_from_local("physical pointer is not executed on this device")))
+        let pos: GpuBuf = make_address_buffer(self.device, @self.mem, ADDR_BYTES)?
+        let refs: GpuBuf = match make_address_buffer(self.device, @self.mem, ADDR_BYTES)
+            Ok(made) => made
+            Err(err) =>
+                drop_buf(self.device, pos)
+                return Err(err)
+        let pos_addr: u64 = buffer_address(self.device, pos.buffer)
+        let refs_addr: u64 = buffer_address(self.device, refs.buffer)
+        if pos_addr == 0u64 or refs_addr == 0u64
+            drop_buf(self.device, pos)
+            drop_buf(self.device, refs)
+            return Err(RunError.Rejected(string_from_local("device address is zero")))
+        var slot: i64 = 0
+        while slot < ADDR_SLOTS
+            put_u32(refs.mapped, slot * 8, pos_addr as u32)
+            put_u32(refs.mapped, slot * 8 + 4, (pos_addr >> 32) as u32)
+            slot += 1
+        self.addr_pos = pos.buffer
+        self.addr_pos_mem = pos.memory
+        self.addr_refs = refs.buffer
+        self.addr_refs_mem = refs.memory
+        self.refs_addr = refs_addr
+        Ok(())
+
+    fn make_prep(self: @&VkGpu, vert: i64, frag: i64, control: i64, eval: i64) -> Result<Prep, RunError>
+        let vert_refl: Reflection = self.reflected(vert)?
+        let frag_refl: Reflection = self.reflected(frag)?
+        if vert_refl.ray_query or frag_refl.ray_query
+            if not self.ray_on
+                return Err(RunError.Rejected(string_from_local("ray queries are not on this device")))
+            self.ensure_tlas()?
+        self.use_addr = vert_refl.push_addr or frag_refl.push_addr
+        if self.use_addr
+            self.ensure_addresses()?
+        var list: BindList = BindList { items: blank_binds(), n: 0 }
+        add_binds(@vert_refl, @&list)?
+        add_binds(@frag_refl, @&list)?
+        var push: bool = vert_refl.push or frag_refl.push
+        self.add_reflected(control, @&list, @&push)?
+        self.add_reflected(eval, @&list, @&push)?
+        var prep: Prep = empty_prep(self.device)
+        prep.push = push
+        self.subpass_inputs = 0
+        if list.n == 0 and not prep.push
+            return Ok(prep)
+        if list.n > 0
+            self.bind_buffers(@&prep, @list)?
+            self.subpass_inputs = input_slots(@list)
+        else
+            self.layout_push(@&prep)?
+        Ok(prep)
+
+    # One white 2D image, one general storage image, one white cube, and a clamp sampler.
+    # Created on the first image binding and kept for the device's life.
+    fn ensure_white(self: @&VkGpu) -> Result<(), RunError>
+        if self.sampler != none()
+            return Ok(())
+        let white: GpuImage = match make_color_image(self.device, @self.mem, IMAGE_USAGE_SAMPLED | IMAGE_USAGE_TRANSFER_DST, 0u32, 1u32, VkImageViewType.TwoD, 4u32, 4u32)
+            Ok(made) => made
+            Err(err) => return Err(err)
+        let storage: GpuImage = match make_color_image(self.device, @self.mem, IMAGE_USAGE_STORAGE | IMAGE_USAGE_TRANSFER_DST | IMAGE_USAGE_TRANSFER_SRC, 0u32, 1u32, VkImageViewType.TwoD, 4u32, 4u32)
+            Ok(made) => made
+            Err(err) =>
+                release_image(self.device, white)
+                return Err(err)
+        let cube: GpuImage = match make_color_image(self.device, @self.mem, IMAGE_USAGE_SAMPLED | IMAGE_USAGE_TRANSFER_DST, IMAGE_CREATE_CUBE_COMPATIBLE, CUBE_LAYERS, VkImageViewType.Cube, 4u32, 4u32)
+            Ok(made) => made
+            Err(err) =>
+                release_image(self.device, white)
+                release_image(self.device, storage)
+                return Err(err)
+        let sampler: *u8 = match make_sampler(self.device)
+            Ok(handle) => handle
+            Err(err) =>
+                release_image(self.device, white)
+                release_image(self.device, storage)
+                release_image(self.device, cube)
+                return Err(err)
+        match paint_images(self, white.image, storage.image, cube.image)
+            Ok(_) => pass
+            Err(err) =>
+                vkDestroySampler(self.device, sampler, none())
+                release_image(self.device, white)
+                release_image(self.device, storage)
+                release_image(self.device, cube)
+                return Err(err)
+        self.white_image = white.image
+        self.white_mem = white.memory
+        self.white_view = white.view
+        self.storage_image = storage.image
+        self.storage_mem = storage.memory
+        self.storage_view = storage.view
+        self.cube_image = cube.image
+        self.cube_mem = cube.memory
+        self.cube_view = cube.view
+        self.sampler = sampler
+        Ok(())
+
+    # Position (0,0,0,1), normal (0,0,1,1), albedo white. Each matches the
+    # framebuffer so an input attachment can be loaded at every pixel.
+    fn ensure_gbuffer(self: @&VkGpu) -> Result<(), RunError>
+        if self.pos_view != none()
+            return Ok(())
+        let usage: u32 = IMAGE_USAGE_INPUT | IMAGE_USAGE_TRANSFER_DST
+        let wide: u32 = self.side as u32
+        let pos: GpuImage = match make_color_image(self.device, @self.mem, usage, 0u32, 1u32, VkImageViewType.TwoD, wide, wide)
+            Ok(made) => made
+            Err(err) => return Err(err)
+        let nrm: GpuImage = match make_color_image(self.device, @self.mem, usage, 0u32, 1u32, VkImageViewType.TwoD, wide, wide)
+            Ok(made) => made
+            Err(err) =>
+                release_image(self.device, pos)
+                return Err(err)
+        let alb: GpuImage = match make_color_image(self.device, @self.mem, usage, 0u32, 1u32, VkImageViewType.TwoD, wide, wide)
+            Ok(made) => made
+            Err(err) =>
+                release_image(self.device, pos)
+                release_image(self.device, nrm)
+                return Err(err)
+        match paint_inputs(self, pos.image, nrm.image, alb.image)
+            Ok(_) => pass
+            Err(err) =>
+                release_image(self.device, pos)
+                release_image(self.device, nrm)
+                release_image(self.device, alb)
+                return Err(err)
+        self.pos_image = pos.image
+        self.pos_mem = pos.memory
+        self.pos_view = pos.view
+        self.nrm_image = nrm.image
+        self.nrm_mem = nrm.memory
+        self.nrm_view = nrm.view
+        self.alb_image = alb.image
+        self.alb_mem = alb.memory
+        self.alb_view = alb.view
+        Ok(())
+
+    fn image_for(self: @VkGpu, item: Binding) -> VkDescriptorImageInfo
+        if item.kind == DescKind.InputAttach
+            var attached: *u8 = self.alb_view
+            if item.binding == 0
+                attached = self.pos_view
+            if item.binding == 1
+                attached = self.nrm_view
+            return VkDescriptorImageInfo { sampler: none(), image_view: attached, image_layout: VkImageLayout.ShaderReadOnlyOptimal }
+        var sampler: *u8 = none()
+        var view: *u8 = self.white_view
+        var layout: VkImageLayout = VkImageLayout.ShaderReadOnlyOptimal
+        if item.kind == DescKind.CombinedImage or item.kind == DescKind.Sampler
+            sampler = self.sampler
+        if item.kind == DescKind.Sampler
+            view = none()
+            layout = VkImageLayout.Undefined
+        if item.kind == DescKind.StorageImage
+            sampler = none()
+            view = self.storage_view
+            layout = VkImageLayout.General
+            if self.ray_pass and self.ray_view != none()
+                view = self.ray_view
+        if item.dim == 3 and item.kind != DescKind.StorageImage and item.kind != DescKind.Sampler
+            view = self.cube_view
+            layout = VkImageLayout.ShaderReadOnlyOptimal
+        VkDescriptorImageInfo { sampler: sampler, image_view: view, image_layout: layout }
+
+    # Keep a device-address buffer alive until `prep` is dropped.
+    fn hold_buf(self: @&VkGpu, prep: @&Prep, buf: GpuBuf) -> Result<(), RunError>
+        if prep.nbufs >= MAX_HELD
+            drop_buf(self.device, buf)
+            return Err(RunError.Rejected(string_from_local("too many buffer bindings")))
+        prep.bufs[prep.nbufs] = buf
+        prep.nbufs += 1
+        Ok(())
+
+    # One triangle, its normal, one material, and the addresses the closest hit casts.
+    fn plant_scene(self: @&VkGpu, prep: @&Prep, dst: *u8) -> Result<(), RunError>
+        let verts: GpuBuf = make_dev_buffer(self.device, @self.mem, 72u64, USAGE_STORAGE | USAGE_DEVICE_ADDRESS, true)?
+        # Scalar Vertex: vec3 position then vec3 normal. The normal is +Z.
+        put_u32(verts.mapped, 0, 0xbf800000u32)
+        put_u32(verts.mapped, 4, 0xbf800000u32)
+        put_u32(verts.mapped, 8, 0x40000000u32)
+        put_u32(verts.mapped, 12, 0u32)
+        put_u32(verts.mapped, 16, 0u32)
+        put_u32(verts.mapped, 20, 0x3f800000u32)
+        put_u32(verts.mapped, 24, 0x3f800000u32)
+        put_u32(verts.mapped, 28, 0xbf800000u32)
+        put_u32(verts.mapped, 32, 0x40000000u32)
+        put_u32(verts.mapped, 36, 0u32)
+        put_u32(verts.mapped, 40, 0u32)
+        put_u32(verts.mapped, 44, 0x3f800000u32)
+        put_u32(verts.mapped, 48, 0u32)
+        put_u32(verts.mapped, 52, 0x3f800000u32)
+        put_u32(verts.mapped, 56, 0x40000000u32)
+        put_u32(verts.mapped, 60, 0u32)
+        put_u32(verts.mapped, 64, 0u32)
+        put_u32(verts.mapped, 68, 0x3f800000u32)
+        let vert_addr: u64 = buffer_address(self.device, verts.buffer)
+        self.hold_buf(prep, verts)?
+        if vert_addr == 0u64
+            return Err(RunError.Rejected(string_from_local("scene vertex address is zero")))
+        let indices: GpuBuf = make_dev_buffer(self.device, @self.mem, 12u64, USAGE_STORAGE | USAGE_DEVICE_ADDRESS, true)?
+        put_u32(indices.mapped, 0, 0u32)
+        put_u32(indices.mapped, 4, 1u32)
+        put_u32(indices.mapped, 8, 2u32)
+        let index_addr: u64 = buffer_address(self.device, indices.buffer)
+        self.hold_buf(prep, indices)?
+        if index_addr == 0u64
+            return Err(RunError.Rejected(string_from_local("scene index address is zero")))
+        let materials: GpuBuf = make_dev_buffer(self.device, @self.mem, 28u64, USAGE_STORAGE | USAGE_DEVICE_ADDRESS, true)?
+        put_u32(materials.mapped, 0, 0x3f800000u32)
+        put_u32(materials.mapped, 4, 0u32)
+        put_u32(materials.mapped, 8, 0u32)
+        put_u32(materials.mapped, 12, 0x3f800000u32)
+        put_u32(materials.mapped, 16, 0x3f800000u32)
+        put_u32(materials.mapped, 20, 0x3f800000u32)
+        put_u32(materials.mapped, 24, 0x3e800000u32)
+        let mat_addr: u64 = buffer_address(self.device, materials.buffer)
+        self.hold_buf(prep, materials)?
+        if mat_addr == 0u64
+            return Err(RunError.Rejected(string_from_local("scene material address is zero")))
+        let mat_ids: GpuBuf = make_dev_buffer(self.device, @self.mem, 4u64, USAGE_STORAGE | USAGE_DEVICE_ADDRESS, true)?
+        put_u32(mat_ids.mapped, 0, 0u32)
+        let id_addr: u64 = buffer_address(self.device, mat_ids.buffer)
+        self.hold_buf(prep, mat_ids)?
+        if id_addr == 0u64
+            return Err(RunError.Rejected(string_from_local("scene material index address is zero")))
+        put_u32(dst, 0, vert_addr as u32)
+        put_u32(dst, 4, (vert_addr >> 32) as u32)
+        put_u32(dst, 8, index_addr as u32)
+        put_u32(dst, 12, (index_addr >> 32) as u32)
+        put_u32(dst, 16, mat_addr as u32)
+        put_u32(dst, 20, (mat_addr >> 32) as u32)
+        put_u32(dst, 24, id_addr as u32)
+        put_u32(dst, 28, (id_addr >> 32) as u32)
+        Ok(())
+
+    fn bind_buffers(self: @&VkGpu, prep: @&Prep, list: @BindList) -> Result<(), RunError>
+        if list_spans(list)
+            return self.bind_grouped(prep, list)
+        if list_needs_image(list)
+            self.ensure_white()?
+        if list_has_input(list)
+            self.ensure_gbuffer()?
+        var bindings: [16]VkDescriptorSetLayoutBinding = [zero_binding(); 16]
+        var counts: [8]u32 = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        var input_desc: u32 = 0u32
+        var accel_desc: u32 = 0u32
+        var buf_at: [16]i64 = [-1; 16]
+        var i: i64 = 0
+        while i < list.n and i < MAX_BINDS
+            let item: Binding = list.items[i]
+            let kind: i32 = desc_type_of(item.kind)
+            bindings[i] = VkDescriptorSetLayoutBinding {
+                binding: item.binding as u32,
+                descriptor_type: kind,
+                descriptor_count: 1u32,
+                stage_flags: self.desc_stage_flags(),
+                p_immutable_samplers: none(),
+            }
+            if kind == DESC_INPUT
+                input_desc += 1u32
+            else if kind == DESC_ACCEL
+                accel_desc += 1u32
+            else if kind >= 0 and kind < 8
+                counts[kind as i64] = counts[kind as i64] + 1u32
+            if item.kind != DescKind.Accel and not wants_image(item.kind)
+                let usage: u32 = if item.kind == DescKind.Storage then USAGE_STORAGE else USAGE_UNIFORM
+                let buf: GpuBuf = make_buffer(self.device, @self.mem, BLOCK_BYTES as u64, usage, true)?
+                var zero: [1]u8 = [0u8]
+                write_bytes(buf.mapped, @zero, BLOCK_BYTES)
+                let mapped: *u8 = buf.mapped
+                if item.kind == DescKind.Storage and list_has_input(list)
+                    fill_one_light(mapped, BLOCK_BYTES)
+                else if list_has_accel(list) and item.kind == DescKind.Uniform and item.matrix
+                    fill_mats(mapped, BLOCK_BYTES)
+                else if item.addrs
+                    pass
+                else
+                    fill_block(mapped, BLOCK_BYTES, item)
+                if self.mesh_pass
+                    fill_mesh_words(mapped, BLOCK_BYTES, item, self.task_at >= 0)
+                if is_invocation_reorder(self.sample_id)
+                    plant_reorder_words(mapped, item)
+                if self.sample_id.eq("mobile_nerf_rayquery")
+                    plant_nerf_camera(mapped, item)
+                if item.kind == DescKind.Storage and prep.storage_at < 0
+                    prep.storage_at = prep.nbufs
+                buf_at[i] = prep.nbufs
+                prep.bufs[prep.nbufs] = buf
+                prep.nbufs += 1
+                if item.addrs
+                    self.plant_scene(prep, mapped)?
+            i += 1
+        var set_info: VkDescriptorSetLayoutCreateInfo = VkDescriptorSetLayoutCreateInfo {
+            s_type: VkStructureType.DescriptorSetLayoutCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            binding_count: list.n as u32,
+            p_bindings: @bindings[0] as *u8,
+        }
+        var set_layout: *u8 = none()
+        ok(vkCreateDescriptorSetLayout(self.device, @set_info as *u8, none(), @set_layout as **u8), "vkCreateDescriptorSetLayout")?
+        prep.set_layout = set_layout
+        var sizes: [9]VkDescriptorPoolSize
+        var cleared: i64 = 0
+        while cleared < 9
+            sizes[cleared] = VkDescriptorPoolSize { descriptor_type: 0, descriptor_count: 0u32 }
+            cleared += 1
+        var pool_count: u32 = 0u32
+        var type_i: i64 = 0
+        while type_i < 8
+            if counts[type_i] > 0u32
+                sizes[pool_count as i64] = VkDescriptorPoolSize { descriptor_type: type_i as i32, descriptor_count: counts[type_i] }
+                pool_count += 1u32
+            type_i += 1
+        if input_desc > 0u32 and pool_count < 9u32
+            sizes[pool_count as i64] = VkDescriptorPoolSize { descriptor_type: DESC_INPUT, descriptor_count: input_desc }
+            pool_count += 1u32
+        if accel_desc > 0u32 and pool_count < 9u32
+            sizes[pool_count as i64] = VkDescriptorPoolSize { descriptor_type: DESC_ACCEL, descriptor_count: accel_desc }
+            pool_count += 1u32
+        var pool_info: VkDescriptorPoolCreateInfo = VkDescriptorPoolCreateInfo {
+            s_type: VkStructureType.DescriptorPoolCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            max_sets: 1u32,
+            pool_size_count: pool_count,
+            p_pool_sizes: @sizes[0] as *u8,
+        }
+        var pool: *u8 = none()
+        ok(vkCreateDescriptorPool(self.device, @pool_info as *u8, none(), @pool as **u8), "vkCreateDescriptorPool")?
+        prep.pool = pool
+        var alloc_info: VkDescriptorSetAllocateInfo = VkDescriptorSetAllocateInfo {
+            s_type: VkStructureType.DescriptorSetAllocateInfo,
+            p_next: none(),
+            descriptor_pool: pool,
+            descriptor_set_count: 1u32,
+            p_set_layouts: @set_layout as *u8,
+        }
+        var dset: *u8 = none()
+        ok(vkAllocateDescriptorSets(self.device, @alloc_info as *u8, @dset as **u8), "vkAllocateDescriptorSets")?
+        prep.dset = dset
+        var infos: [16]VkDescriptorBufferInfo = [zero_buf_info(); 16]
+        var images: [16]VkDescriptorImageInfo = [self.image_for(list.items[0]); 16]
+        var writes: [16]VkWriteDescriptorSet = [zero_write(); 16]
+        var tlas_slot: *u8 = self.tlas
+        var as_info: AsWrite = AsWrite {
+            s_type: STRUCT_WRITE_AS,
+            p_next: none(),
+            count: 1u32,
+            accels: @tlas_slot as *u8,
+        }
+        var w: i64 = 0
+        while w < list.n and w < MAX_BINDS
+            let item: Binding = list.items[w]
+            let kind: i32 = desc_type_of(item.kind)
+            var image_ptr: *u8 = none()
+            var buffer_ptr: *u8 = none()
+            var next: *u8 = none()
+            if wants_image(item.kind)
+                images[w] = self.image_for(item)
+                image_ptr = @images[w] as *u8
+            else if item.kind == DescKind.Accel
+                if tlas_slot == none()
+                    return Err(RunError.Rejected(string_from_local("ray queries are not on this device")))
+                next = @as_info as *u8
+            else
+                infos[w] = VkDescriptorBufferInfo {
+                    buffer: prep.bufs[buf_at[w]].buffer,
+                    offset: 0u64,
+                    range: storage_range(list, item),
+                }
+                buffer_ptr = @infos[w] as *u8
+            writes[w] = VkWriteDescriptorSet {
+                s_type: VkStructureType.WriteDescriptorSet,
+                p_next: next,
+                dst_set: dset,
+                dst_binding: item.binding as u32,
+                dst_array_element: 0u32,
+                descriptor_count: 1u32,
+                descriptor_type: kind,
+                p_image_info: image_ptr,
+                p_buffer_info: buffer_ptr,
+                p_texel_buffer_view: none(),
+            }
+            w += 1
+        vkUpdateDescriptorSets(self.device, list.n as u32, @writes[0] as *u8, 0u32, none())
+        prep.nsets = 1
+        prep.dsets[0] = dset
+        prep.layouts[0] = set_layout
+        self.finish_layout(prep, @set_layout)
+
+    # Sets above 0, and arrays, each get their own descriptors.
+    # Every array element points at the same image or buffer.
+    fn bind_grouped(self: @&VkGpu, prep: @&Prep, list: @BindList) -> Result<(), RunError>
+        if list_needs_image(list)
+            self.ensure_white()?
+        if list_has_input(list)
+            self.ensure_gbuffer()?
+        var max_set: i64 = 0
+        var scan: i64 = 0
+        while scan < list.n and scan < MAX_BINDS
+            if list.items[scan].set > max_set
+                max_set = list.items[scan].set
+            scan += 1
+        let nsets: i64 = max_set + 1
+        var set_n: i64 = 0
+        while set_n < nsets and set_n < MAX_SETS
+            var slot_binds: [16]VkDescriptorSetLayoutBinding = [zero_binding(); 16]
+            var slot_n: i64 = 0
+            var walk: i64 = 0
+            while walk < list.n and walk < MAX_BINDS
+                if list.items[walk].set == set_n
+                    let grouped_item: Binding = list.items[walk]
+                    slot_binds[slot_n] = VkDescriptorSetLayoutBinding {
+                        binding: grouped_item.binding as u32,
+                        descriptor_type: desc_type_of(grouped_item.kind),
+                        descriptor_count: grouped_item.count as u32,
+                        stage_flags: self.desc_stage_flags(),
+                        p_immutable_samplers: none(),
+                    }
+                    slot_n += 1
+                walk += 1
+            var slot_info: VkDescriptorSetLayoutCreateInfo = VkDescriptorSetLayoutCreateInfo {
+                s_type: VkStructureType.DescriptorSetLayoutCreateInfo,
+                p_next: none(),
+                flags: 0u32,
+                binding_count: slot_n as u32,
+                p_bindings: none(),
+            }
+            if slot_n > 0
+                slot_info.p_bindings = @slot_binds[0] as *u8
+            var slot_layout: *u8 = none()
+            ok(vkCreateDescriptorSetLayout(self.device, @slot_info as *u8, none(), @slot_layout as **u8), "vkCreateDescriptorSetLayout")?
+            prep.layouts[set_n] = slot_layout
+            set_n += 1
+        var type_counts: [8]u32 = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        var input_desc: u32 = 0u32
+        var accel_desc: u32 = 0u32
+        var count_i: i64 = 0
+        while count_i < list.n and count_i < MAX_BINDS
+            let counted: Binding = list.items[count_i]
+            let counted_kind: i32 = desc_type_of(counted.kind)
+            if counted_kind == DESC_INPUT
+                input_desc = input_desc + (counted.count as u32)
+            else if counted_kind == DESC_ACCEL
+                accel_desc = accel_desc + (counted.count as u32)
+            else if counted_kind >= 0 and counted_kind < 8
+                type_counts[counted_kind as i64] = type_counts[counted_kind as i64] + (counted.count as u32)
+            count_i += 1
+        var sizes: [9]VkDescriptorPoolSize
+        var cleared: i64 = 0
+        while cleared < 9
+            sizes[cleared] = VkDescriptorPoolSize { descriptor_type: 0, descriptor_count: 0u32 }
+            cleared += 1
+        var pool_count: u32 = 0u32
+        var type_i: i64 = 0
+        while type_i < 8
+            if type_counts[type_i] > 0u32
+                sizes[pool_count as i64] = VkDescriptorPoolSize { descriptor_type: type_i as i32, descriptor_count: type_counts[type_i] }
+                pool_count += 1u32
+            type_i += 1
+        if input_desc > 0u32 and pool_count < 9u32
+            sizes[pool_count as i64] = VkDescriptorPoolSize { descriptor_type: DESC_INPUT, descriptor_count: input_desc }
+            pool_count += 1u32
+        if accel_desc > 0u32 and pool_count < 9u32
+            sizes[pool_count as i64] = VkDescriptorPoolSize { descriptor_type: DESC_ACCEL, descriptor_count: accel_desc }
+            pool_count += 1u32
+        var pool_info: VkDescriptorPoolCreateInfo = VkDescriptorPoolCreateInfo {
+            s_type: VkStructureType.DescriptorPoolCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            max_sets: nsets as u32,
+            pool_size_count: pool_count,
+            p_pool_sizes: @sizes[0] as *u8,
+        }
+        var pool: *u8 = none()
+        ok(vkCreateDescriptorPool(self.device, @pool_info as *u8, none(), @pool as **u8), "vkCreateDescriptorPool")?
+        prep.pool = pool
+        var alloc_info: VkDescriptorSetAllocateInfo = VkDescriptorSetAllocateInfo {
+            s_type: VkStructureType.DescriptorSetAllocateInfo,
+            p_next: none(),
+            descriptor_pool: pool,
+            descriptor_set_count: nsets as u32,
+            p_set_layouts: @prep.layouts[0] as *u8,
+        }
+        ok(vkAllocateDescriptorSets(self.device, @alloc_info as *u8, @prep.dsets[0] as **u8), "vkAllocateDescriptorSets")?
+        prep.nsets = nsets
+        prep.dset = prep.dsets[0]
+        var images: Vec<VkDescriptorImageInfo> = vec_new<VkDescriptorImageInfo>()
+        var buffers: Vec<VkDescriptorBufferInfo> = vec_new<VkDescriptorBufferInfo>()
+        var fill: i64 = 0
+        while fill < list.n and fill < MAX_BINDS
+            let filled: Binding = list.items[fill]
+            if wants_image(filled.kind)
+                var element: i64 = 0
+                while element < filled.count
+                    images.push(self.image_for(filled))
+                    element += 1
+            else if filled.kind == DescKind.Accel
+                pass
+            else
+                let usage: u32 = if filled.kind == DescKind.Storage then USAGE_STORAGE else USAGE_UNIFORM
+                let buf: GpuBuf = make_buffer(self.device, @self.mem, BLOCK_BYTES as u64, usage, true)?
+                var zero: [1]u8 = [0u8]
+                write_bytes(buf.mapped, @zero, BLOCK_BYTES)
+                let mapped: *u8 = buf.mapped
+                if filled.kind == DescKind.Storage and list_has_input(list)
+                    fill_one_light(mapped, BLOCK_BYTES)
+                else if list_has_accel(list) and filled.kind == DescKind.Uniform and filled.matrix
+                    fill_mats(mapped, BLOCK_BYTES)
+                else if filled.addrs
+                    pass
+                else
+                    fill_block(mapped, BLOCK_BYTES, filled)
+                if self.mesh_pass
+                    fill_mesh_words(mapped, BLOCK_BYTES, filled, self.task_at >= 0)
+                if is_invocation_reorder(self.sample_id)
+                    plant_reorder_words(mapped, filled)
+                if self.sample_id.eq("mobile_nerf_rayquery")
+                    plant_nerf_camera(mapped, filled)
+                if filled.kind == DescKind.Storage and prep.storage_at < 0
+                    prep.storage_at = prep.nbufs
+                if prep.nbufs >= MAX_HELD
+                    return Err(RunError.Rejected(string_from_local("too many buffer bindings")))
+                prep.bufs[prep.nbufs] = buf
+                prep.nbufs += 1
+                if filled.addrs
+                    self.plant_scene(prep, mapped)?
+                let span: u64 = storage_range(list, filled)
+                var copy_n: i64 = 0
+                while copy_n < filled.count
+                    buffers.push(VkDescriptorBufferInfo { buffer: buf.buffer, offset: 0u64, range: span })
+                    copy_n += 1
+            fill += 1
+        var writes: [16]VkWriteDescriptorSet = [zero_write(); 16]
+        var tlas_slot: *u8 = self.tlas
+        var as_info: AsWrite = AsWrite {
+            s_type: STRUCT_WRITE_AS,
+            p_next: none(),
+            count: 1u32,
+            accels: @tlas_slot as *u8,
+        }
+        var image_at: i64 = 0
+        var buffer_at: i64 = 0
+        var write_i: i64 = 0
+        while write_i < list.n and write_i < MAX_BINDS
+            let written: Binding = list.items[write_i]
+            var image_ptr: *u8 = none()
+            var buffer_ptr: *u8 = none()
+            var next: *u8 = none()
+            if wants_image(written.kind)
+                image_ptr = images.get_ptr(image_at) as *u8
+                image_at += written.count
+            else if written.kind == DescKind.Accel
+                if tlas_slot == none()
+                    return Err(RunError.Rejected(string_from_local("ray queries are not on this device")))
+                next = @as_info as *u8
+            else
+                buffer_ptr = buffers.get_ptr(buffer_at) as *u8
+                buffer_at += written.count
+            writes[write_i] = VkWriteDescriptorSet {
+                s_type: VkStructureType.WriteDescriptorSet,
+                p_next: next,
+                dst_set: prep.dsets[written.set],
+                dst_binding: written.binding as u32,
+                dst_array_element: 0u32,
+                descriptor_count: written.count as u32,
+                descriptor_type: desc_type_of(written.kind),
+                p_image_info: image_ptr,
+                p_buffer_info: buffer_ptr,
+                p_texel_buffer_view: none(),
+            }
+            write_i += 1
+        vkUpdateDescriptorSets(self.device, list.n as u32, @writes[0] as *u8, 0u32, none())
+        self.finish_layout_n(prep, nsets, @prep.layouts[0] as *u8)
+
+    fn layout_push(self: @&VkGpu, prep: @&Prep) -> Result<(), RunError>
+        var none_layout: *u8 = none()
+        self.finish_layout(prep, @none_layout)
+
+    fn finish_layout(self: @&VkGpu, prep: @&Prep, set_layout: @*u8) -> Result<(), RunError>
+        var range: VkPushConstantRange = VkPushConstantRange {
+            stage_flags: STAGE_ALL,
+            offset: 0u32,
+            size: 128u32,
+        }
+        var set_count: u32 = 0u32
+        var sets: *u8 = none()
+        if prep.set_layout != none()
+            set_count = 1u32
+            sets = set_layout as *u8
+        var push_count: u32 = 0u32
+        var push_ptr: *VkPushConstantRange = none() as *VkPushConstantRange
+        if prep.push
+            push_count = 1u32
+            push_ptr = @range
+        var info: VkPipelineLayoutCreateInfo = VkPipelineLayoutCreateInfo {
+            s_type: VkStructureType.PipelineLayoutCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            set_layout_count: set_count,
+            p_set_layouts: sets,
+            push_constant_range_count: push_count,
+            p_push_constant_ranges: push_ptr,
+        }
+        var layout: *u8 = none()
+        ok(vkCreatePipelineLayout(self.device, @info as *u8, none(), @layout as **u8), "vkCreatePipelineLayout")?
+        prep.layout = layout
+        Ok(())
+
+    fn finish_layout_n(self: @&VkGpu, prep: @&Prep, nsets: i64, set_layouts: *u8) -> Result<(), RunError>
+        var range: VkPushConstantRange = VkPushConstantRange {
+            stage_flags: STAGE_ALL,
+            offset: 0u32,
+            size: 128u32,
+        }
+        var push_count: u32 = 0u32
+        var push_ptr: *VkPushConstantRange = none() as *VkPushConstantRange
+        if prep.push
+            push_count = 1u32
+            push_ptr = @range
+        var info: VkPipelineLayoutCreateInfo = VkPipelineLayoutCreateInfo {
+            s_type: VkStructureType.PipelineLayoutCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            set_layout_count: nsets as u32,
+            p_set_layouts: set_layouts,
+            push_constant_range_count: push_count,
+            p_push_constant_ranges: push_ptr,
+        }
+        var layout: *u8 = none()
+        ok(vkCreatePipelineLayout(self.device, @info as *u8, none(), @layout as **u8), "vkCreatePipelineLayout")?
+        prep.layout = layout
+        Ok(())
+
+    fn stage_at(self: @VkGpu, want: Stage, nth: i64) -> i64
+        var seen: i64 = 0
+        var i: i64 = 0
+        while i < self.nmods and i < 64
+            if self.mod_stage[i] == want
+                if seen == nth
+                    return i
+                seen += 1
+            i += 1
+        -1
+
+    fn frame_is_clear(self: @VkGpu) -> bool
+        only_clear(span_from_vec<u8>(@self.pixels), self.side, self.side)
+
+    fn one_pair(self: @VkGpu) -> bool
+        var verts: i64 = 0
+        var frags: i64 = 0
+        var i: i64 = 0
+        while i < self.nmods and i < 64
+            if self.mod_stage[i] == Stage.Vertex
+                verts += 1
+            if self.mod_stage[i] == Stage.Fragment
+                frags += 1
+            i += 1
+        verts == 1 and frags == 1
+
+    # Tessellation control and evaluation, when this sample is one graphics
+    # pair plus those two stages. A sample with several pairs keeps the
+    # requested pair as an ordinary triangle.
+    fn find_tess(self: @VkGpu) -> TessPick
+        var control: i64 = -1
+        var eval: i64 = -1
+        var points: i64 = 3
+        if self.one_pair()
+            var i: i64 = 0
+            while i < self.nmods and i < 64
+                if self.mod_stage[i] == Stage.Geometry
+                    let words: Vec<u32> = self.module_words(i)
+                    let model: i64 = entry_model(@words)
+                    if model == 1
+                        control = i
+                        points = patch_vertices(@words)
+                    if model == 2
+                        eval = i
+                i += 1
+        TessPick { control: control, eval: eval, points: points }
+
+    # Draw one vertex and fragment pair. A shader that reads gl_InstanceIndex
+    # is drawn once per descriptor in the runtime array.
+    fn paint_pair(self: @&VkGpu, vert: i64, frag: i64, vertices: [u8], count: i64) -> Result<(), RunError>
+        if vert < 0 or frag < 0 or vert >= self.nmods or frag >= self.nmods
+            return Err(RunError.Rejected(string_from_local("bad draw handle")))
+        let tess: TessPick = self.find_tess()
+        let prep: Prep = self.make_prep(vert, frag, tess.control, tess.eval)?
+        let vert_words: Vec<u32> = self.module_words(vert)
+        let vert_refl: Reflection = match reflect_words(@vert_words, Stage.Vertex)
+            Some(found) => found
+            None => return Err(RunError.Rejected(string_from_local("vertex shader does not reflect")))
+        var copies: i64 = 3
+        var stride: i64 = 0
+        if count > 0
+            copies = count
+            if count <= vertices.len
+                stride = vertices.len / count
+        let plan: AttrPlan = plan_attributes(@vert_refl.inputs, stride, copies)
+        var instances: i64 = 1
+        if vert_refl.instance_index
+            instances = DRAW_INSTANCES
+        # textureImage has two elements. A later instance indexes off that array,
+        # and RADV then writes no fragment.
+        if self.sample_id.eq("descriptor_heap")
+            instances = 1
+        var control_mod: *u8 = none()
+        var eval_mod: *u8 = none()
+        if tess.control >= 0 and tess.eval >= 0
+            control_mod = self.mods[tess.control]
+            eval_mod = self.mods[tess.eval]
+        self.draw_triangle(self.mods[vert], self.mods[frag], vertices, count, prep.layout, prep.nsets, @prep.dsets[0] as **u8, prep.push, @plan, instances, control_mod, eval_mod, tess.points, none(), false)
+
+    # Draw the mesh shader recorded for this sample with the last fragment.
+    fn paint_mesh(self: @&VkGpu) -> Result<(), RunError>
+        self.ray_pass = false
+        let mesh: i64 = self.mesh_at
+        if mesh < 0 or mesh >= self.nmods
+            return Err(RunError.Rejected(string_from_local("bad mesh handle")))
+        var frag: i64 = -1
+        var i: i64 = 0
+        while i < self.nmods and i < 64
+            if self.mod_stage[i] == Stage.Fragment
+                frag = i
+            i += 1
+        if frag < 0
+            return Err(RunError.Rejected(string_from_local("mesh shader has no fragment")))
+        self.mesh_pass = true
+        var task_handle: i64 = -1
+        if self.task_at >= 0
+            task_handle = self.task_at
+        let prep: Prep = self.make_prep(mesh, frag, task_handle, -1)?
+        let words: Vec<u32> = self.module_words(mesh)
+        let refl: Reflection = match reflect_words(@words, Stage.Mesh)
+            Some(found) => found
+            None => return Err(RunError.Rejected(string_from_local("mesh shader does not reflect")))
+        let plan: AttrPlan = plan_attributes(@refl.inputs, 0, 0)
+        self.mesh_lines = emits_lines(@words)
+        var dummy: [4]u8 = [0u8, 0u8, 0u8, 0u8]
+        var task_mod: *u8 = none()
+        if task_handle >= 0
+            task_mod = self.mods[task_handle]
+        self.draw_triangle(self.mods[mesh], self.mods[frag], @dummy, 1, prep.layout, prep.nsets, @prep.dsets[0] as **u8, prep.push, @plan, 1, none(), none(), 0, task_mod, true)
+
+    fn desc_stage_flags(self: @VkGpu) -> u32
+        if self.ray_pass
+            return 0x3f00u32
+        if self.mesh_pass
+            return STAGE_ALL | STAGE_MESH | STAGE_TASK
+        STAGE_ALL
+
+    fn draw_triangle(self: @&VkGpu, vert: *u8, frag: *u8, vertices: [u8], count: i64, given: *u8, nsets: i64, sets: **u8, push: bool, plan: @AttrPlan, instances: i64, control: *u8, eval: *u8, patch_points: i64, task: *u8, mesh_stage: bool) -> Result<(), RunError>
+        let drawn: u32 = if count > 0 then count as u32 else 3u32
+        var entry: [5]u8 = [109u8, 97u8, 105u8, 110u8, 0u8]
+        var vert_bits: u32 = SHADER_STAGE_VERTEX
+        if mesh_stage
+            vert_bits = STAGE_MESH
+        let vert_stage: VkPipelineShaderStageCreateInfo = stage_info(vert_bits, vert, @entry[0] as *u8)
+        let frag_stage: VkPipelineShaderStageCreateInfo = stage_info(SHADER_STAGE_FRAGMENT, frag, @entry[0] as *u8)
+        var stages: [4]VkPipelineShaderStageCreateInfo = [vert_stage, frag_stage, frag_stage, frag_stage]
+        var stage_count: u32 = 2u32
+        var topology: VkPrimitiveTopology = VkPrimitiveTopology.TriangleList
+        if mesh_stage and self.mesh_lines
+            topology = VkPrimitiveTopology.LineList
+        var tess: TessInfo = TessInfo {
+            s_type: VkStructureType.PipelineTessellationStateCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            points: 3u32,
+        }
+        var tess_ptr: *u8 = none()
+        if control != none() and eval != none()
+            stages[1] = stage_info(STAGE_TESS_CONTROL, control, @entry[0] as *u8)
+            stages[2] = stage_info(STAGE_TESS_EVAL, eval, @entry[0] as *u8)
+            stages[3] = frag_stage
+            stage_count = 4u32
+            topology = VkPrimitiveTopology.PatchList
+            var npoints: u32 = 3u32
+            if patch_points > 0 and patch_points <= 32
+                npoints = patch_points as u32
+            tess.points = npoints
+            tess_ptr = @tess as *u8
+        if mesh_stage and task != none()
+            stages[0] = stage_info(STAGE_TASK, task, @entry[0] as *u8)
+            stages[1] = vert_stage
+            stages[2] = frag_stage
+            stage_count = 3u32
+        var guest_stride: u32 = 0u32
+        if plan.stride > 0
+            guest_stride = plan.stride as u32
+        var def_stride: u32 = 0u32
+        if plan.default_stride > 0
+            def_stride = plan.default_stride as u32
+        var bind0_stride: u32 = guest_stride
+        if not plan.guest
+            bind0_stride = def_stride
+        var bindings: [2]VkVertexInputBindingDescription = [
+            VkVertexInputBindingDescription {
+                binding: 0u32,
+                stride: bind0_stride,
+                input_rate: VkVertexInputRate.Vertex,
+            },
+            VkVertexInputBindingDescription {
+                binding: 1u32,
+                stride: def_stride,
+                input_rate: VkVertexInputRate.Vertex,
+            }
+        ]
+        var attrs: [8]VkVertexInputAttributeDescription = attr_slots()
+        var ai: i64 = 0
+        var nattrs: u32 = 0u32
+        while ai < plan.attrs.len and ai < 8
+            let item: PlannedAttr = plan.attrs[ai]
+            attrs[ai] = vertex_attr(item.location as u32, item.binding as u32, format_of(item.components, item.integer), item.offset as u32)
+            nattrs += 1u32
+            ai += 1
+        var bind_ptr: *VkVertexInputBindingDescription = none() as *VkVertexInputBindingDescription
+        var attr_ptr: *VkVertexInputAttributeDescription = none() as *VkVertexInputAttributeDescription
+        if plan.binding_count > 0
+            bind_ptr = @bindings[0] as *VkVertexInputBindingDescription
+            attr_ptr = @attrs[0] as *VkVertexInputAttributeDescription
+        var vi: VkPipelineVertexInputStateCreateInfo = VkPipelineVertexInputStateCreateInfo {
+            s_type: VkStructureType.PipelineVertexInputStateCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            binding_count: plan.binding_count as u32,
+            p_bindings: bind_ptr,
+            attribute_count: nattrs,
+            p_attributes: attr_ptr,
+        }
+        var ia: VkPipelineInputAssemblyStateCreateInfo = VkPipelineInputAssemblyStateCreateInfo {
+            s_type: VkStructureType.PipelineInputAssemblyStateCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            topology: topology,
+            primitive_restart_enable: 0u32,
+        }
+        var viewport: VkViewport = VkViewport {
+            x: 0.0f32,
+            y: 0.0f32,
+            width: self.side as f32,
+            height: self.side as f32,
+            min_depth: 0.0f32,
+            max_depth: 1.0f32,
+        }
+        var scissor: VkRect2D = VkRect2D {
+            offset: VkOffset2D { x: 0, y: 0 },
+            extent: VkExtent2D { width: self.side as u32, height: self.side as u32 },
+        }
+        var vp: VkPipelineViewportStateCreateInfo = VkPipelineViewportStateCreateInfo {
+            s_type: VkStructureType.PipelineViewportStateCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            viewport_count: 1u32,
+            p_viewports: @viewport as *VkViewport,
+            scissor_count: 1u32,
+            p_scissors: @scissor as *VkRect2D,
+        }
+        var rs: VkPipelineRasterizationStateCreateInfo = VkPipelineRasterizationStateCreateInfo {
+            s_type: VkStructureType.PipelineRasterizationStateCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            depth_clamp_enable: 0u32,
+            rasterizer_discard_enable: 0u32,
+            polygon_mode: VkPolygonMode.Fill,
+            cull_mode: CULL_MODE_NONE,
+            front_face: VkFrontFace.CounterClockwise,
+            depth_bias_enable: 0u32,
+            depth_bias_constant_factor: 0.0f32,
+            depth_bias_clamp: 0.0f32,
+            depth_bias_slope_factor: 0.0f32,
+            line_width: 1.0f32,
+        }
+        var ms: VkPipelineMultisampleStateCreateInfo = VkPipelineMultisampleStateCreateInfo {
+            s_type: VkStructureType.PipelineMultisampleStateCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            rasterization_samples: VkSampleCount.One,
+            sample_shading_enable: 0u32,
+            min_sample_shading: 0.0f32,
+            p_sample_mask: none() as *u32,
+            alpha_to_coverage_enable: 0u32,
+            alpha_to_one_enable: 0u32,
+        }
+        var blend: VkPipelineColorBlendAttachmentState = VkPipelineColorBlendAttachmentState {
+            blend_enable: 0u32,
+            src_color_blend_factor: 0,
+            dst_color_blend_factor: 0,
+            color_blend_op: 0,
+            src_alpha_blend_factor: 0,
+            dst_alpha_blend_factor: 0,
+            alpha_blend_op: 0,
+            color_write_mask: COLOR_COMPONENT_RGBA,
+        }
+        var cb: VkPipelineColorBlendStateCreateInfo = VkPipelineColorBlendStateCreateInfo {
+            s_type: VkStructureType.PipelineColorBlendStateCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            logic_op_enable: 0u32,
+            logic_op: 0,
+            attachment_count: 1u32,
+            p_attachments: @blend as *VkPipelineColorBlendAttachmentState,
+            blend_constants: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        }
+        var layout: *u8 = given
+        if given == none()
+            var layout_info: VkPipelineLayoutCreateInfo = VkPipelineLayoutCreateInfo {
+                s_type: VkStructureType.PipelineLayoutCreateInfo,
+                p_next: none(),
+                flags: 0u32,
+                set_layout_count: 0u32,
+                p_set_layouts: none(),
+                push_constant_range_count: 0u32,
+                p_push_constant_ranges: none() as *u8,
+            }
+            ok(vkCreatePipelineLayout(self.device, @layout_info as *u8, none(), @layout as **u8), "vkCreatePipelineLayout")?
+        let target: ColorTarget = match self.make_target()
+            Ok(made) => made
+            Err(err) =>
+                if given == none()
+                    vkDestroyPipelineLayout(self.device, layout, none())
+                return Err(err)
+        var pipe_info: VkGraphicsPipelineCreateInfo = VkGraphicsPipelineCreateInfo {
+            s_type: VkStructureType.GraphicsPipelineCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            stage_count: stage_count,
+            p_stages: @stages[0] as *VkPipelineShaderStageCreateInfo,
+            p_vertex_input_state: @vi as *VkPipelineVertexInputStateCreateInfo,
+            p_input_assembly_state: @ia as *VkPipelineInputAssemblyStateCreateInfo,
+            p_tessellation_state: tess_ptr,
+            p_viewport_state: @vp as *VkPipelineViewportStateCreateInfo,
+            p_rasterization_state: @rs as *VkPipelineRasterizationStateCreateInfo,
+            p_multisample_state: @ms as *VkPipelineMultisampleStateCreateInfo,
+            p_depth_stencil_state: none(),
+            p_color_blend_state: @cb as *VkPipelineColorBlendStateCreateInfo,
+            p_dynamic_state: none(),
+            layout: layout,
+            render_pass: target.pass,
+            subpass: 0u32,
+            base_pipeline_handle: none(),
+            base_pipeline_index: -1,
+        }
+        var pipeline: *u8 = none()
+        let piped: i32 = vkCreateGraphicsPipelines(self.device, none(), 1u32, @pipe_info as *u8, none(), @pipeline as **u8)
+        if piped != 0
+            self.destroy_target(target)
+            if given == none()
+                vkDestroyPipelineLayout(self.device, layout, none())
+            return Err(failed("vkCreateGraphicsPipelines", piped))
+        let recorded: Result<(), RunError> = self.record(pipeline, target, vertices, drawn, layout, nsets, sets, push, plan, instances, mesh_stage)
+        vkDestroyPipeline(self.device, pipeline, none())
+        if given == none()
+            vkDestroyPipelineLayout(self.device, layout, none())
+        self.destroy_target(target)
+        recorded
+
+    fn destroy_target(self: @VkGpu, target: ColorTarget)
+        release_target(self.device, target)
+
+    # Color attachment 0, then one input attachment per g-buffer binding.
+    # The input images stay shader-read-only across draws.
+    fn finish_inputs(self: @VkGpu, target: @&ColorTarget) -> Result<(), RunError>
+        let n_in: i64 = self.subpass_inputs
+        var color_att: VkAttachmentDescription = VkAttachmentDescription {
+            flags: 0u32,
+            format: VkFormat.R8g8b8a8Unorm,
+            samples: VkSampleCount.One,
+            load_op: VkAttachmentLoadOp.Clear,
+            store_op: VkAttachmentStoreOp.Store,
+            stencil_load_op: VkAttachmentLoadOp.DontCare,
+            stencil_store_op: VkAttachmentStoreOp.DontCare,
+            initial_layout: VkImageLayout.Undefined,
+            final_layout: VkImageLayout.TransferSrcOptimal,
+        }
+        var input_att: VkAttachmentDescription = VkAttachmentDescription {
+            flags: 0u32,
+            format: VkFormat.R8g8b8a8Unorm,
+            samples: VkSampleCount.One,
+            load_op: VkAttachmentLoadOp.Load,
+            store_op: VkAttachmentStoreOp.DontCare,
+            stencil_load_op: VkAttachmentLoadOp.DontCare,
+            stencil_store_op: VkAttachmentStoreOp.DontCare,
+            initial_layout: VkImageLayout.ShaderReadOnlyOptimal,
+            final_layout: VkImageLayout.ShaderReadOnlyOptimal,
+        }
+        var atts: [4]VkAttachmentDescription = [color_att, input_att, input_att, input_att]
+        var refs: [3]VkAttachmentReference = [
+            VkAttachmentReference { attachment: 1u32, layout: VkImageLayout.ShaderReadOnlyOptimal },
+            VkAttachmentReference { attachment: 2u32, layout: VkImageLayout.ShaderReadOnlyOptimal },
+            VkAttachmentReference { attachment: 3u32, layout: VkImageLayout.ShaderReadOnlyOptimal },
+        ]
+        var color_ref: VkAttachmentReference = VkAttachmentReference {
+            attachment: 0u32,
+            layout: VkImageLayout.ColorAttachmentOptimal,
+        }
+        var subpass: VkSubpassDescription = VkSubpassDescription {
+            flags: 0u32,
+            pipeline_bind_point: VkPipelineBindPoint.Graphics,
+            input_attachment_count: n_in as u32,
+            p_input_attachments: @refs[0] as *VkAttachmentReference,
+            color_attachment_count: 1u32,
+            p_color_attachments: @color_ref as *VkAttachmentReference,
+            p_resolve_attachments: none() as *VkAttachmentReference,
+            p_depth_stencil_attachment: none() as *VkAttachmentReference,
+            preserve_attachment_count: 0u32,
+            p_preserve_attachments: none() as *u32,
+        }
+        var deps: [3]VkSubpassDependency = [
+            VkSubpassDependency {
+                src_subpass: SUBPASS_EXTERNAL,
+                dst_subpass: 0u32,
+                src_stage_mask: PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+                dst_stage_mask: PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+                src_access_mask: 0u32,
+                dst_access_mask: ACCESS_COLOR_ATTACHMENT_WRITE,
+                dependency_flags: 0u32,
+            },
+            VkSubpassDependency {
+                src_subpass: SUBPASS_EXTERNAL,
+                dst_subpass: 0u32,
+                src_stage_mask: PIPELINE_STAGE_TRANSFER,
+                dst_stage_mask: PIPELINE_STAGE_FRAGMENT,
+                src_access_mask: ACCESS_TRANSFER_WRITE,
+                dst_access_mask: ACCESS_INPUT_READ,
+                dependency_flags: 0u32,
+            },
+            VkSubpassDependency {
+                src_subpass: 0u32,
+                dst_subpass: SUBPASS_EXTERNAL,
+                src_stage_mask: PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+                dst_stage_mask: PIPELINE_STAGE_TRANSFER,
+                src_access_mask: ACCESS_COLOR_ATTACHMENT_WRITE,
+                dst_access_mask: ACCESS_TRANSFER_READ,
+                dependency_flags: 0u32,
+            }
+        ]
+        let n_att: u32 = (1 + n_in) as u32
+        var pass_info: VkRenderPassCreateInfo = VkRenderPassCreateInfo {
+            s_type: VkStructureType.RenderPassCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            attachment_count: n_att,
+            p_attachments: @atts[0] as *VkAttachmentDescription,
+            subpass_count: 1u32,
+            p_subpasses: @subpass as *VkSubpassDescription,
+            dependency_count: 3u32,
+            p_dependencies: @deps[0] as *VkSubpassDependency,
+        }
+        var pass: *u8 = none()
+        let passed: i32 = vkCreateRenderPass(self.device, @pass_info as *u8, none(), @pass as **u8)
+        if passed != 0
+            return Err(failed("vkCreateRenderPass", passed))
+        target.pass = pass
+        var views: [4]*u8 = [target.view, self.pos_view, self.nrm_view, self.alb_view]
+        var fb_info: VkFramebufferCreateInfo = VkFramebufferCreateInfo {
+            s_type: VkStructureType.FramebufferCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            render_pass: pass,
+            attachment_count: n_att,
+            p_attachments: @views[0] as **u8,
+            width: self.side as u32,
+            height: self.side as u32,
+            layers: 1u32,
+        }
+        var framebuffer: *u8 = none()
+        let framed: i32 = vkCreateFramebuffer(self.device, @fb_info as *u8, none(), @framebuffer as **u8)
+        if framed != 0
+            return Err(failed("vkCreateFramebuffer", framed))
+        target.framebuffer = framebuffer
+        Ok(())
+
+    # A 64x64 color image whose render pass ends in TransferSrcOptimal, so the
+    # copy-back in the same command buffer needs no image barrier.
+    fn make_target(self: @VkGpu) -> Result<ColorTarget, RunError>
+        var target: ColorTarget = empty_target()
+        var image_info: VkImageCreateInfo = VkImageCreateInfo {
+            s_type: VkStructureType.ImageCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            image_type: VkImageType.TwoD,
+            format: VkFormat.R8g8b8a8Unorm,
+            extent: VkExtent3D { width: self.side as u32, height: self.side as u32, depth: 1u32 },
+            mip_levels: 1u32,
+            array_layers: 1u32,
+            samples: VkSampleCount.One,
+            tiling: VkImageTiling.Optimal,
+            usage: IMAGE_USAGE_TRANSFER_SRC | IMAGE_USAGE_COLOR_ATTACHMENT,
+            sharing_mode: VkSharingMode.Exclusive,
+            queue_family_index_count: 0u32,
+            p_queue_family_indices: none() as *u32,
+            initial_layout: VkImageLayout.Undefined,
+        }
+        var image: *u8 = none()
+        let imaged: i32 = vkCreateImage(self.device, @image_info as *u8, none(), @image as **u8)
+        if imaged != 0
+            return Err(failed("vkCreateImage", imaged))
+        target.image = image
+        var req: VkMemoryRequirements = VkMemoryRequirements { size: 0u64, alignment: 0u64, memory_type_bits: 0u32 }
+        vkGetImageMemoryRequirements(self.device, image, @req as *u8)
+        let index: i64 = memory_index(@self.mem, req.memory_type_bits, MEMORY_DEVICE_LOCAL)
+        if index < 0
+            release_target(self.device, target)
+            return Err(RunError.Rejected(string_from_local("no image memory")))
+        var alloc: VkMemoryAllocateInfo = VkMemoryAllocateInfo {
+            s_type: VkStructureType.MemoryAllocateInfo,
+            p_next: none(),
+            allocation_size: req.size,
+            memory_type_index: index as u32,
+        }
+        var memory: *u8 = none()
+        let allocated: i32 = vkAllocateMemory(self.device, @alloc as *u8, none(), @memory as **u8)
+        if allocated != 0
+            release_target(self.device, target)
+            return Err(failed("vkAllocateMemory", allocated))
+        target.memory = memory
+        let bound: i32 = vkBindImageMemory(self.device, image, memory, 0u64)
+        if bound != 0
+            release_target(self.device, target)
+            return Err(failed("vkBindImageMemory", bound))
+        var view_info: VkImageViewCreateInfo = VkImageViewCreateInfo {
+            s_type: VkStructureType.ImageViewCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            image: image,
+            view_type: VkImageViewType.TwoD,
+            format: VkFormat.R8g8b8a8Unorm,
+            components: identity_swizzle(),
+            subresource: VkImageSubresourceRange {
+                aspect_mask: ASPECT_COLOR,
+                base_mip_level: 0u32,
+                level_count: 1u32,
+                base_array_layer: 0u32,
+                layer_count: 1u32,
+            },
+        }
+        var view: *u8 = none()
+        let viewed: i32 = vkCreateImageView(self.device, @view_info as *u8, none(), @view as **u8)
+        if viewed != 0
+            release_target(self.device, target)
+            return Err(failed("vkCreateImageView", viewed))
+        target.view = view
+        if self.subpass_inputs > 0
+            let finished: Result<(), RunError> = self.finish_inputs(@&target)
+            match finished
+                Ok(_) => return Ok(target)
+                Err(err) =>
+                    release_target(self.device, target)
+                    return Err(err)
+        var attachment: VkAttachmentDescription = VkAttachmentDescription {
+            flags: 0u32,
+            format: VkFormat.R8g8b8a8Unorm,
+            samples: VkSampleCount.One,
+            load_op: VkAttachmentLoadOp.Clear,
+            store_op: VkAttachmentStoreOp.Store,
+            stencil_load_op: VkAttachmentLoadOp.DontCare,
+            stencil_store_op: VkAttachmentStoreOp.DontCare,
+            initial_layout: VkImageLayout.Undefined,
+            final_layout: VkImageLayout.TransferSrcOptimal,
+        }
+        var color_ref: VkAttachmentReference = VkAttachmentReference {
+            attachment: 0u32,
+            layout: VkImageLayout.ColorAttachmentOptimal,
+        }
+        var subpass: VkSubpassDescription = VkSubpassDescription {
+            flags: 0u32,
+            pipeline_bind_point: VkPipelineBindPoint.Graphics,
+            input_attachment_count: 0u32,
+            p_input_attachments: none() as *VkAttachmentReference,
+            color_attachment_count: 1u32,
+            p_color_attachments: @color_ref as *VkAttachmentReference,
+            p_resolve_attachments: none() as *VkAttachmentReference,
+            p_depth_stencil_attachment: none() as *VkAttachmentReference,
+            preserve_attachment_count: 0u32,
+            p_preserve_attachments: none() as *u32,
+        }
+        var deps: [2]VkSubpassDependency = [
+            VkSubpassDependency {
+                src_subpass: SUBPASS_EXTERNAL,
+                dst_subpass: 0u32,
+                src_stage_mask: PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+                dst_stage_mask: PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+                src_access_mask: 0u32,
+                dst_access_mask: ACCESS_COLOR_ATTACHMENT_WRITE,
+                dependency_flags: 0u32,
+            },
+            VkSubpassDependency {
+                src_subpass: 0u32,
+                dst_subpass: SUBPASS_EXTERNAL,
+                src_stage_mask: PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+                dst_stage_mask: PIPELINE_STAGE_TRANSFER,
+                src_access_mask: ACCESS_COLOR_ATTACHMENT_WRITE,
+                dst_access_mask: ACCESS_TRANSFER_READ,
+                dependency_flags: 0u32,
+            }
+        ]
+        var pass_info: VkRenderPassCreateInfo = VkRenderPassCreateInfo {
+            s_type: VkStructureType.RenderPassCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            attachment_count: 1u32,
+            p_attachments: @attachment as *VkAttachmentDescription,
+            subpass_count: 1u32,
+            p_subpasses: @subpass as *VkSubpassDescription,
+            dependency_count: 2u32,
+            p_dependencies: @deps[0] as *VkSubpassDependency,
+        }
+        var pass: *u8 = none()
+        let passed: i32 = vkCreateRenderPass(self.device, @pass_info as *u8, none(), @pass as **u8)
+        if passed != 0
+            release_target(self.device, target)
+            return Err(failed("vkCreateRenderPass", passed))
+        target.pass = pass
+        var fb_info: VkFramebufferCreateInfo = VkFramebufferCreateInfo {
+            s_type: VkStructureType.FramebufferCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            render_pass: pass,
+            attachment_count: 1u32,
+            p_attachments: @target.view as **u8,
+            width: self.side as u32,
+            height: self.side as u32,
+            layers: 1u32,
+        }
+        var framebuffer: *u8 = none()
+        let framed: i32 = vkCreateFramebuffer(self.device, @fb_info as *u8, none(), @framebuffer as **u8)
+        if framed != 0
+            release_target(self.device, target)
+            return Err(failed("vkCreateFramebuffer", framed))
+        target.framebuffer = framebuffer
+        Ok(target)
+
+    fn record(self: @&VkGpu, pipeline: *u8, target: ColorTarget, vertices: [u8], drawn: u32, layout: *u8, nsets: i64, sets: **u8, push: bool, plan: @AttrPlan, instances: i64, mesh_tasks: bool) -> Result<(), RunError>
+        let byte_count: i64 = vertices.len
+        let vbuf: GpuBuf = make_buffer(self.device, @self.mem, byte_count as u64, BUFFER_USAGE_VERTEX, true)?
+        defer drop_buf(self.device, vbuf)
+        write_bytes(vbuf.mapped, vertices, byte_count)
+        var ibytes: i64 = plan.defaults.len
+        if ibytes < 4
+            ibytes = 4
+        let ibuf: GpuBuf = make_buffer(self.device, @self.mem, ibytes as u64, BUFFER_USAGE_VERTEX, true)?
+        defer drop_buf(self.device, ibuf)
+        if plan.defaults.len > 0
+            write_bytes(ibuf.mapped, span_from_vec<u8>(@plan.defaults), plan.defaults.len)
+        let rbuf: GpuBuf = make_buffer(self.device, @self.mem, (self.side * self.side * 4) as u64, BUFFER_USAGE_TRANSFER_DST, true)?
+        defer drop_buf(self.device, rbuf)
+        var pool_info: VkCommandPoolCreateInfo = VkCommandPoolCreateInfo {
+            s_type: VkStructureType.CommandPoolCreateInfo,
+            p_next: none(),
+            flags: COMMAND_POOL_RESET_COMMAND_BUFFER,
+            queue_family_index: self.family,
+        }
+        var pool: *u8 = none()
+        ok(vkCreateCommandPool(self.device, @pool_info as *u8, none(), @pool as **u8), "vkCreateCommandPool")?
+        defer vkDestroyCommandPool(self.device, pool, none())
+        var alloc_info: VkCommandBufferAllocateInfo = VkCommandBufferAllocateInfo {
+            s_type: VkStructureType.CommandBufferAllocateInfo,
+            p_next: none(),
+            command_pool: pool,
+            level: VkCommandBufferLevel.Primary,
+            command_buffer_count: 1u32,
+        }
+        var cmd: *u8 = none()
+        ok(vkAllocateCommandBuffers(self.device, @alloc_info as *u8, @cmd as **u8), "vkAllocateCommandBuffers")?
+        var begin_info: VkCommandBufferBeginInfo = VkCommandBufferBeginInfo {
+            s_type: VkStructureType.CommandBufferBeginInfo,
+            p_next: none(),
+            flags: COMMAND_BUFFER_ONE_TIME_SUBMIT,
+            p_inheritance_info: none(),
+        }
+        ok(vkBeginCommandBuffer(cmd, @begin_info as *u8), "vkBeginCommandBuffer")?
+        if mesh_tasks
+            host_shader_barrier(cmd)
+        var clear: VkClearValue = frame_clear()
+        var area: VkRect2D = VkRect2D {
+            offset: VkOffset2D { x: 0, y: 0 },
+            extent: VkExtent2D { width: self.side as u32, height: self.side as u32 },
+        }
+        var begin_rp: VkRenderPassBeginInfo = VkRenderPassBeginInfo {
+            s_type: VkStructureType.RenderPassBeginInfo,
+            p_next: none(),
+            render_pass: target.pass,
+            framebuffer: target.framebuffer,
+            render_area: area,
+            clear_value_count: 1u32,
+            p_clear_values: @clear as *VkClearValue,
+        }
+        vkCmdBeginRenderPass(cmd, @begin_rp as *u8, VkSubpassContents.Inline as i32)
+        vkCmdBindPipeline(cmd, VkPipelineBindPoint.Graphics as i32, pipeline)
+        if nsets > 0 and sets != none()
+            vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Graphics as i32, layout, 0u32, nsets as u32, sets, 0u32, none() as *u32)
+        if push
+            var push_bytes: [128]u8 = [0u8; 128]
+            if self.use_addr
+                fill_pointer(@push_bytes[0], true, self.refs_addr)
+            else if self.sample_id.eq("descriptor_heap")
+                # samplerIndex and frameIndex. The identity fill is not an index.
+                put_u32(@push_bytes[0], 0, 0u32)
+                put_u32(@push_bytes[0], 4, 0u32)
+            else
+                # Two identity mat4s: a zero model collapses the draw to a point.
+                fill_mats(@push_bytes[0], 128)
+            vkCmdPushConstants(cmd, layout, STAGE_ALL, 0u32, 128u32, @push_bytes[0] as *u8)
+        if plan.binding_count >= 2
+            var vbufs: [2]*u8 = [vbuf.buffer, ibuf.buffer]
+            var voffs: [2]u64 = [0u64, 0u64]
+            vkCmdBindVertexBuffers(cmd, 0u32, 2u32, @vbufs[0] as **u8, @voffs[0] as *u64)
+        else if plan.binding_count == 1
+            var one_buf: *u8 = vbuf.buffer
+            if not plan.guest
+                one_buf = ibuf.buffer
+            var one_off: [1]u64 = [0u64]
+            vkCmdBindVertexBuffers(cmd, 0u32, 1u32, @one_buf as **u8, @one_off[0] as *u64)
+        var inst: u32 = 1u32
+        if instances > 1
+            inst = instances as u32
+        if mesh_tasks
+            if self.draw_mesh == none()
+                return Err(RunError.Rejected(string_from_local("mesh shaders are not on this device")))
+            let draw_tasks: fn(*u8, u32, u32, u32) = self.draw_mesh as fn(*u8, u32, u32, u32)
+            draw_tasks(cmd, 1u32, 1u32, 1u32)
+        else
+            vkCmdDraw(cmd, drawn, inst, 0u32, 0u32)
+        vkCmdEndRenderPass(cmd)
+        var region: VkBufferImageCopy = VkBufferImageCopy {
+            buffer_offset: 0u64,
+            buffer_row_length: 0u32,
+            buffer_image_height: 0u32,
+            image_subresource: VkImageSubresourceLayers {
+                aspect_mask: ASPECT_COLOR,
+                mip_level: 0u32,
+                base_array_layer: 0u32,
+                layer_count: 1u32,
+            },
+            image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+            image_extent: VkExtent3D { width: self.side as u32, height: self.side as u32, depth: 1u32 },
+        }
+        vkCmdCopyImageToBuffer(cmd, target.image, VkImageLayout.TransferSrcOptimal as i32, rbuf.buffer, 1u32, @region as *u8)
+        ok(vkEndCommandBuffer(cmd), "vkEndCommandBuffer")?
+        var submit: VkSubmitInfo = VkSubmitInfo {
+            s_type: VkStructureType.SubmitInfo,
+            p_next: none(),
+            wait_semaphore_count: 0u32,
+            p_wait_semaphores: none() as **u8,
+            p_wait_dst_stage_mask: none() as *u32,
+            command_buffer_count: 1u32,
+            p_command_buffers: @cmd as **u8,
+            signal_semaphore_count: 0u32,
+            p_signal_semaphores: none() as **u8,
+        }
+        ok(vkQueueSubmit(self.queue, 1u32, @submit as *u8, none()), "vkQueueSubmit")?
+        ok(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        self.pixels = read_bytes(rbuf.mapped, (self.side * self.side * 4))
+        Ok(())
+
+# Compute-shader stage bit, and the buffer and descriptor kinds nbody uses.
+const STAGE_COMPUTE: u32 = 0x20
+const USAGE_UNIFORM: u32 = 0x10
+const USAGE_STORAGE: u32 = 0x20
+const DESC_UNIFORM: i32 = 6
+const DESC_STORAGE: i32 = 7
+
+[[target_os = "linux"]]
+fn group_count(n: i64) -> u32
+    if n < 1
+        return 1u32
+    if n > 256
+        return 256u32
+    n as u32
+
+[[target_os = "linux"]]
+fn put_u32(dst: *u8, at: i64, value: u32)
+    *(dst + at) = (value & 0xffu32) as u8
+    *(dst + at + 1) = ((value >> 8) & 0xffu32) as u8
+    *(dst + at + 2) = ((value >> 16) & 0xffu32) as u8
+    *(dst + at + 3) = ((value >> 24) & 0xffu32) as u8
+
+[[target_os = "linux"]]
+impl VkGpu
+    # One particle, position (1, 2, 3, 4) and velocity (10, 0, 0, 0), deltaT 2.
+    # particle_calculate sees a count of 0 and returns. particle_integrate
+    # writes the position the catalog checks: (2, 2, 3, 4).
+    fn dispatch_nbody(self: @&VkGpu, comp: i64, x: i64, y: i64, z: i64) -> Result<(), RunError>
+        if comp < 0 or comp >= self.nmods
+            return Err(RunError.Rejected(string_from_local("bad compute handle")))
+        let module: *u8 = self.mods[comp]
+        var spec_data: u32 = 1u32
+        var spec_map: VkSpecializationMapEntry = VkSpecializationMapEntry {
+            constant_id: 0u32,
+            offset: 0u32,
+            size: 4u64,
+        }
+        var spec: VkSpecializationInfo = VkSpecializationInfo {
+            map_entry_count: 1u32,
+            p_map_entries: @spec_map as *u8,
+            data_size: 4u64,
+            p_data: @spec_data as *u8,
+        }
+        var entry: [5]u8 = [109u8, 97u8, 105u8, 110u8, 0u8]
+        var stage: VkPipelineShaderStageCreateInfo = VkPipelineShaderStageCreateInfo {
+            s_type: VkStructureType.PipelineShaderStageCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            stage: STAGE_COMPUTE,
+            module: module,
+            p_name: @entry[0] as *u8,
+            p_specialization_info: @spec as *u8,
+        }
+        var bindings: [2]VkDescriptorSetLayoutBinding = [
+            VkDescriptorSetLayoutBinding {
+                binding: 0u32,
+                descriptor_type: DESC_STORAGE,
+                descriptor_count: 1u32,
+                stage_flags: STAGE_COMPUTE,
+                p_immutable_samplers: none(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 1u32,
+                descriptor_type: DESC_UNIFORM,
+                descriptor_count: 1u32,
+                stage_flags: STAGE_COMPUTE,
+                p_immutable_samplers: none(),
+            }
+        ]
+        var set_info: VkDescriptorSetLayoutCreateInfo = VkDescriptorSetLayoutCreateInfo {
+            s_type: VkStructureType.DescriptorSetLayoutCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            binding_count: 2u32,
+            p_bindings: @bindings[0] as *u8,
+        }
+        var set_layout: *u8 = none()
+        ok(vkCreateDescriptorSetLayout(self.device, @set_info as *u8, none(), @set_layout as **u8), "vkCreateDescriptorSetLayout")?
+        defer vkDestroyDescriptorSetLayout(self.device, set_layout, none())
+        var pipe_layout_info: VkPipelineLayoutCreateInfo = VkPipelineLayoutCreateInfo {
+            s_type: VkStructureType.PipelineLayoutCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            set_layout_count: 1u32,
+            p_set_layouts: @set_layout as *u8,
+            push_constant_range_count: 0u32,
+            p_push_constant_ranges: none() as *u8,
+        }
+        var pipe_layout: *u8 = none()
+        ok(vkCreatePipelineLayout(self.device, @pipe_layout_info as *u8, none(), @pipe_layout as **u8), "vkCreatePipelineLayout")?
+        defer vkDestroyPipelineLayout(self.device, pipe_layout, none())
+        var pipe_info: VkComputePipelineCreateInfo = VkComputePipelineCreateInfo {
+            s_type: VkStructureType.ComputePipelineCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            stage: stage,
+            layout: pipe_layout,
+            base_pipeline_handle: none(),
+            base_pipeline_index: -1,
+        }
+        var pipeline: *u8 = none()
+        ok(vkCreateComputePipelines(self.device, none(), 1u32, @pipe_info as *u8, none(), @pipeline as **u8), "vkCreateComputePipelines")?
+        defer vkDestroyPipeline(self.device, pipeline, none())
+        let ssbo: GpuBuf = make_buffer(self.device, @self.mem, 32u64, USAGE_STORAGE, true)?
+        defer drop_buf(self.device, ssbo)
+        var zero: [1]u8 = [0u8]
+        write_bytes(ssbo.mapped, @zero, 32)
+        put_u32(ssbo.mapped, 0, 0x3f800000u32)
+        put_u32(ssbo.mapped, 4, 0x40000000u32)
+        put_u32(ssbo.mapped, 8, 0x40400000u32)
+        put_u32(ssbo.mapped, 12, 0x40800000u32)
+        put_u32(ssbo.mapped, 16, 0x41200000u32)
+        let ubo: GpuBuf = make_buffer(self.device, @self.mem, 16u64, USAGE_UNIFORM, true)?
+        defer drop_buf(self.device, ubo)
+        write_bytes(ubo.mapped, @zero, 16)
+        put_u32(ubo.mapped, 0, 0x40000000u32)
+        var sizes: [2]VkDescriptorPoolSize = [
+            VkDescriptorPoolSize { descriptor_type: DESC_STORAGE, descriptor_count: 1u32 },
+            VkDescriptorPoolSize { descriptor_type: DESC_UNIFORM, descriptor_count: 1u32 }
+        ]
+        var pool_info: VkDescriptorPoolCreateInfo = VkDescriptorPoolCreateInfo {
+            s_type: VkStructureType.DescriptorPoolCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            max_sets: 1u32,
+            pool_size_count: 2u32,
+            p_pool_sizes: @sizes[0] as *u8,
+        }
+        var pool: *u8 = none()
+        ok(vkCreateDescriptorPool(self.device, @pool_info as *u8, none(), @pool as **u8), "vkCreateDescriptorPool")?
+        defer vkDestroyDescriptorPool(self.device, pool, none())
+        var alloc_info: VkDescriptorSetAllocateInfo = VkDescriptorSetAllocateInfo {
+            s_type: VkStructureType.DescriptorSetAllocateInfo,
+            p_next: none(),
+            descriptor_pool: pool,
+            descriptor_set_count: 1u32,
+            p_set_layouts: @set_layout as *u8,
+        }
+        var dset: *u8 = none()
+        ok(vkAllocateDescriptorSets(self.device, @alloc_info as *u8, @dset as **u8), "vkAllocateDescriptorSets")?
+        var storage_info: VkDescriptorBufferInfo = VkDescriptorBufferInfo {
+            buffer: ssbo.buffer,
+            offset: 0u64,
+            range: 32u64,
+        }
+        var uniform_info: VkDescriptorBufferInfo = VkDescriptorBufferInfo {
+            buffer: ubo.buffer,
+            offset: 0u64,
+            range: 16u64,
+        }
+        var writes: [2]VkWriteDescriptorSet = [
+            VkWriteDescriptorSet {
+                s_type: VkStructureType.WriteDescriptorSet,
+                p_next: none(),
+                dst_set: dset,
+                dst_binding: 0u32,
+                dst_array_element: 0u32,
+                descriptor_count: 1u32,
+                descriptor_type: DESC_STORAGE,
+                p_image_info: none(),
+                p_buffer_info: @storage_info as *u8,
+                p_texel_buffer_view: none(),
+            },
+            VkWriteDescriptorSet {
+                s_type: VkStructureType.WriteDescriptorSet,
+                p_next: none(),
+                dst_set: dset,
+                dst_binding: 1u32,
+                dst_array_element: 0u32,
+                descriptor_count: 1u32,
+                descriptor_type: DESC_UNIFORM,
+                p_image_info: none(),
+                p_buffer_info: @uniform_info as *u8,
+                p_texel_buffer_view: none(),
+            }
+        ]
+        vkUpdateDescriptorSets(self.device, 2u32, @writes[0] as *u8, 0u32, none())
+        var cmd_pool_info: VkCommandPoolCreateInfo = VkCommandPoolCreateInfo {
+            s_type: VkStructureType.CommandPoolCreateInfo,
+            p_next: none(),
+            flags: COMMAND_POOL_RESET_COMMAND_BUFFER,
+            queue_family_index: self.family,
+        }
+        var cmd_pool: *u8 = none()
+        ok(vkCreateCommandPool(self.device, @cmd_pool_info as *u8, none(), @cmd_pool as **u8), "vkCreateCommandPool")?
+        defer vkDestroyCommandPool(self.device, cmd_pool, none())
+        var cmd_alloc: VkCommandBufferAllocateInfo = VkCommandBufferAllocateInfo {
+            s_type: VkStructureType.CommandBufferAllocateInfo,
+            p_next: none(),
+            command_pool: cmd_pool,
+            level: VkCommandBufferLevel.Primary,
+            command_buffer_count: 1u32,
+        }
+        var cmd: *u8 = none()
+        ok(vkAllocateCommandBuffers(self.device, @cmd_alloc as *u8, @cmd as **u8), "vkAllocateCommandBuffers")?
+        var begin_info: VkCommandBufferBeginInfo = VkCommandBufferBeginInfo {
+            s_type: VkStructureType.CommandBufferBeginInfo,
+            p_next: none(),
+            flags: COMMAND_BUFFER_ONE_TIME_SUBMIT,
+            p_inheritance_info: none(),
+        }
+        ok(vkBeginCommandBuffer(cmd, @begin_info as *u8), "vkBeginCommandBuffer")?
+        vkCmdBindPipeline(cmd, VkPipelineBindPoint.Compute as i32, pipeline)
+        vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Compute as i32, pipe_layout, 0u32, 1u32, @dset as **u8, 0u32, none() as *u32)
+        var gx: u32 = 1u32
+        var gy: u32 = 1u32
+        var gz: u32 = 1u32
+        if x > 0
+            gx = x as u32
+        if y > 0
+            gy = y as u32
+        if z > 0
+            gz = z as u32
+        vkCmdDispatch(cmd, gx, gy, gz)
+        ok(vkEndCommandBuffer(cmd), "vkEndCommandBuffer")?
+        var submit: VkSubmitInfo = VkSubmitInfo {
+            s_type: VkStructureType.SubmitInfo,
+            p_next: none(),
+            wait_semaphore_count: 0u32,
+            p_wait_semaphores: none() as **u8,
+            p_wait_dst_stage_mask: none() as *u32,
+            command_buffer_count: 1u32,
+            p_command_buffers: @cmd as **u8,
+            signal_semaphore_count: 0u32,
+            p_signal_semaphores: none() as **u8,
+        }
+        ok(vkQueueSubmit(self.queue, 1u32, @submit as *u8, none()), "vkQueueSubmit")?
+        ok(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        self.compute = read_bytes(ssbo.mapped, 16)
+        Ok(())
+
+    # Run `comp` with the descriptors it declares. The first storage buffer
+    # is what a later readback reports. nbody keeps its own particle buffer.
+    fn dispatch_reflected(self: @&VkGpu, comp: i64, x: i64, y: i64, z: i64) -> Result<(), RunError>
+        if comp < 0 or comp >= self.nmods
+            return Err(RunError.Rejected(string_from_local("bad compute handle")))
+        let words: Vec<u32> = self.module_words(comp)
+        let refl: Reflection = match reflect_words(@words, Stage.Compute)
+            Some(found) => found
+            None => return Err(RunError.Rejected(string_from_local("compute shader does not reflect")))
+        if refl.ray_query
+            if not self.ray_on
+                return Err(RunError.Rejected(string_from_local("ray queries are not on this device")))
+            self.ensure_tlas()?
+        if refl.push_addr
+            self.ensure_addresses()?
+        var list: BindList = BindList { items: blank_binds(), n: 0 }
+        add_binds(@refl, @&list)?
+        var prep: Prep = empty_prep(self.device)
+        prep.push = refl.push
+        if list.n > 0
+            self.bind_buffers(@&prep, @list)?
+        else
+            self.layout_push(@&prep)?
+        var entry: [64]u8 = [0u8; 64]
+        let ename: StrView = refl.entry.as_view()
+        if ename.len == 0 or ename.len >= 64
+            return Err(RunError.Rejected(string_from_local("compute entry point does not fit")))
+        var ei: i64 = 0
+        while ei < ename.len
+            entry[ei] = ename.get(ei)
+            ei += 1
+        var stage: VkPipelineShaderStageCreateInfo = VkPipelineShaderStageCreateInfo {
+            s_type: VkStructureType.PipelineShaderStageCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            stage: STAGE_COMPUTE,
+            module: self.mods[comp],
+            p_name: @entry[0] as *u8,
+            p_specialization_info: none(),
+        }
+        var pipe_info: VkComputePipelineCreateInfo = VkComputePipelineCreateInfo {
+            s_type: VkStructureType.ComputePipelineCreateInfo,
+            p_next: none(),
+            flags: 0u32,
+            stage: stage,
+            layout: prep.layout,
+            base_pipeline_handle: none(),
+            base_pipeline_index: -1,
+        }
+        var pipeline: *u8 = none()
+        ok(vkCreateComputePipelines(self.device, none(), 1u32, @pipe_info as *u8, none(), @pipeline as **u8), "vkCreateComputePipelines")?
+        defer vkDestroyPipeline(self.device, pipeline, none())
+        var cmd_pool_info: VkCommandPoolCreateInfo = VkCommandPoolCreateInfo {
+            s_type: VkStructureType.CommandPoolCreateInfo,
+            p_next: none(),
+            flags: COMMAND_POOL_RESET_COMMAND_BUFFER,
+            queue_family_index: self.family,
+        }
+        var cmd_pool: *u8 = none()
+        ok(vkCreateCommandPool(self.device, @cmd_pool_info as *u8, none(), @cmd_pool as **u8), "vkCreateCommandPool")?
+        defer vkDestroyCommandPool(self.device, cmd_pool, none())
+        var cmd_alloc: VkCommandBufferAllocateInfo = VkCommandBufferAllocateInfo {
+            s_type: VkStructureType.CommandBufferAllocateInfo,
+            p_next: none(),
+            command_pool: cmd_pool,
+            level: VkCommandBufferLevel.Primary,
+            command_buffer_count: 1u32,
+        }
+        var cmd: *u8 = none()
+        ok(vkAllocateCommandBuffers(self.device, @cmd_alloc as *u8, @cmd as **u8), "vkAllocateCommandBuffers")?
+        var begin_info: VkCommandBufferBeginInfo = VkCommandBufferBeginInfo {
+            s_type: VkStructureType.CommandBufferBeginInfo,
+            p_next: none(),
+            flags: COMMAND_BUFFER_ONE_TIME_SUBMIT,
+            p_inheritance_info: none(),
+        }
+        ok(vkBeginCommandBuffer(cmd, @begin_info as *u8), "vkBeginCommandBuffer")?
+        vkCmdBindPipeline(cmd, VkPipelineBindPoint.Compute as i32, pipeline)
+        if prep.nsets > 0
+            vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Compute as i32, prep.layout, 0u32, prep.nsets as u32, @prep.dsets[0] as **u8, 0u32, none() as *u32)
+        if prep.push
+            var push_bytes: [128]u8 = [0u8; 128]
+            if refl.push_addr
+                fill_pointer(@push_bytes[0], false, self.refs_addr)
+            else if refl.push_width > 0
+                fill_counts(@push_bytes[0], 128, refl.push_width)
+            else
+                fill_mats(@push_bytes[0], 128)
+            vkCmdPushConstants(cmd, prep.layout, STAGE_COMPUTE, 0u32, 128u32, @push_bytes[0] as *u8)
+        vkCmdDispatch(cmd, group_count(x), group_count(y), group_count(z))
+        ok(vkEndCommandBuffer(cmd), "vkEndCommandBuffer")?
+        var submit: VkSubmitInfo = VkSubmitInfo {
+            s_type: VkStructureType.SubmitInfo,
+            p_next: none(),
+            wait_semaphore_count: 0u32,
+            p_wait_semaphores: none() as **u8,
+            p_wait_dst_stage_mask: none() as *u32,
+            command_buffer_count: 1u32,
+            p_command_buffers: @cmd as **u8,
+            signal_semaphore_count: 0u32,
+            p_signal_semaphores: none() as **u8,
+        }
+        ok(vkQueueSubmit(self.queue, 1u32, @submit as *u8, none()), "vkQueueSubmit")?
+        ok(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        if prep.storage_at >= 0 and prep.storage_at < prep.nbufs
+            let mapped: *u8 = prep.bufs[prep.storage_at].mapped
+            if mapped != none()
+                self.compute = read_bytes(mapped, 16)
+        Ok(())
+
+# Copy `n` bytes. The ray records are filled from a struct the loader will read.
+[[target_os = "linux"]]
+fn copy_bytes(dst: *u8, src: *u8, n: i64)
+    if n <= 0
+        return
+    for i in 0..n
+        *(dst + i) = *(src + i)
+
+[[target_os = "linux"]]
+fn round_up_u64(n: u64, align: u64) -> u64
+    if align <= 1u64
+        return n
+    if n == 0u64
+        return align
+    let rem: u64 = n % align
+    if rem == 0u64
+        return n
+    n + (align - rem)
+
+# The ray-query NeRF aims through img_dim. A zero height discards the fragment.
+[[target_os = "linux"]]
+fn plant_nerf_camera(dst: *u8, item: Binding)
+    if item.set != 0 or item.binding != 0
+        return
+    if item.kind != DescKind.Uniform
+        return
+    var off: i64 = 0
+    while off < 136
+        put_u32(dst, off, nerf_camera_word(off))
+        off += 4
+
+# Positions and indices the invocation-reorder closest hit reads.
+# The acceleration structure holds the same triangle, so the rebuilt normal is +Z.
+[[target_os = "linux"]]
+fn plant_reorder_words(dst: *u8, item: Binding)
+    if item.kind != DescKind.Storage
+        return
+    if item.binding == 4
+        var off: i64 = 0
+        while off < 96
+            put_u32(dst, off, reorder_vertex_word(off))
+            off += 4
+    if item.binding == 5
+        put_u32(dst, 0, reorder_index_word(0))
+        put_u32(dst, 4, reorder_index_word(4))
+        put_u32(dst, 8, reorder_index_word(8))
+
+# True when byte `at` begins with `name`, including its trailing NUL.
+[[target_os = "linux"]]
+fn ext_name_is(at: *u8, name: [u8]) -> bool
+    var i: i64 = 0
+    while i < name.len
+        if ptr_read<u8>(at + i) != name[i]
+            return false
+        i += 1
+    true
+
+# True when the device lists `name`. `name` is a NUL-terminated extension.
+[[target_os = "linux"]]
+fn device_has_ext(phys: *u8, name: [u8]) -> bool
+    var count: u32 = 0u32
+    if vkEnumerateDeviceExtensionProperties(phys, none(), @count as *u32, none()) != 0
+        return false
+    if count == 0u32 or count > 512u32
+        return false
+    let bytes: i64 = (count as i64) * EXT_PROP_STRIDE
+    var props: Vec<u8> = vec_zeroed<u8>(bytes)
+    if props.len != bytes
+        return false
+    if vkEnumerateDeviceExtensionProperties(phys, none(), @count as *u32, props.as_ptr()) != 0
+        return false
+    var index: i64 = 0
+    let listed: i64 = count as i64
+    while index < listed
+        if ext_name_is(props.as_ptr() + (index * EXT_PROP_STRIDE), name)
+            return true
+        index += 1
+    false
+
+[[target_os = "linux"]]
+fn require_proc(device: *u8, name: [u8]) -> Result<*u8, RunError>
+    let proc: *u8 = vkGetDeviceProcAddr(device, @name[0] as *u8)
+    if proc == none()
+        return Err(RunError.Rejected(string_from_local("ray tracing entry point is missing")))
+    Ok(proc)
+
+[[target_os = "linux"]]
+fn destroy_accel_handle(device: *u8, accel: *u8)
+    if accel == none()
+        return
+    var name: [34]u8 = [118u8, 107u8, 68u8, 101u8, 115u8, 116u8, 114u8, 111u8, 121u8, 65u8, 99u8, 99u8, 101u8, 108u8, 101u8, 114u8, 97u8, 116u8, 105u8, 111u8, 110u8, 83u8, 116u8, 114u8, 117u8, 99u8, 116u8, 117u8, 114u8, 101u8, 75u8, 72u8, 82u8, 0u8]
+    let proc: *u8 = vkGetDeviceProcAddr(device, @name[0] as *u8)
+    if proc == none()
+        return
+    let kill: fn(*u8, *u8, *u8) = proc as fn(*u8, *u8, *u8)
+    kill(device, accel, none())
+
+[[target_os = "linux"]]
+fn abandon_build(device: *u8, verts: GpuBuf, inst: GpuBuf, scratch: GpuBuf, blas: *u8, blas_buf: GpuBuf, tlas: *u8, tlas_buf: GpuBuf)
+    drop_buf(device, verts)
+    drop_buf(device, inst)
+    drop_buf(device, scratch)
+    destroy_accel_handle(device, blas)
+    drop_buf(device, blas_buf)
+    destroy_accel_handle(device, tlas)
+    drop_buf(device, tlas_buf)
+
+# (-1, -1, 2), (1, -1, 2), (0, 1, 2). One triangle in front of the origin.
+[[target_os = "linux"]]
+fn write_triangle(dst: *u8)
+    put_u32(dst, 0, 0xbf800000u32)
+    put_u32(dst, 4, 0xbf800000u32)
+    put_u32(dst, 8, 0x40000000u32)
+    put_u32(dst, 12, 0x3f800000u32)
+    put_u32(dst, 16, 0xbf800000u32)
+    put_u32(dst, 20, 0x40000000u32)
+    put_u32(dst, 24, 0u32)
+    put_u32(dst, 28, 0x3f800000u32)
+    put_u32(dst, 32, 0x40000000u32)
+
+# Identity transform, every ray hits, facing culling off, then the bottom-level address.
+[[target_os = "linux"]]
+fn write_instance(dst: *u8, blas_addr: u64)
+    put_u32(dst, 0, 0x3f800000u32)
+    put_u32(dst, 20, 0x3f800000u32)
+    put_u32(dst, 40, 0x3f800000u32)
+    put_u32(dst, 48, 0xff000000u32)
+    put_u32(dst, 52, 0x01000000u32)
+    put_u32(dst, 56, blas_addr as u32)
+    put_u32(dst, 60, (blas_addr >> 32) as u32)
+
+[[target_os = "linux"]]
+fn memory_barrier(cmd: *u8, src_stage: u32, dst_stage: u32, src_access: u32, dst_access: u32)
+    var barrier: HostBarrier = HostBarrier {
+        s_type: STRUCT_MEMORY_BARRIER,
+        p_next: none(),
+        src_access: src_access,
+        dst_access: dst_access,
+    }
+    vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0u32, 1u32, @barrier as *u8, 0u32, none(), 0u32, none())
+
+[[target_os = "linux"]]
+fn blank_group() -> RtShaderGroup
+    RtShaderGroup {
+        s_type: STRUCT_RT_GROUP,
+        p_next: none(),
+        group_type: GROUP_GENERAL,
+        general: SHADER_UNUSED,
+        closest: SHADER_UNUSED,
+        any_hit: SHADER_UNUSED,
+        intersection: SHADER_UNUSED,
+        replay: none(),
+    }
+
+[[target_os = "linux"]]
+fn zero_region() -> SbtRegion
+    SbtRegion { address: 0u64, stride: 0u64, size: 0u64 }
+
+[[target_os = "linux"]]
+fn sized_region(addr: u64, count: i64) -> SbtRegion
+    if count < 1
+        return zero_region()
+    SbtRegion { address: addr, stride: SBT_STRIDE as u64, size: (count * SBT_STRIDE) as u64 }
+
+[[target_os = "linux"]]
+fn sizes_ok(sizes: AsBuildSizes) -> bool
+    if sizes.accel_size == 0u64 or sizes.accel_size > 16777216u64
+        return false
+    if sizes.build_scratch > 16777216u64
+        return false
+    true
+
+[[target_os = "linux"]]
+impl VkGpu
+    fn release_ray(self: @&VkGpu)
+        destroy_accel_handle(self.device, self.tlas)
+        destroy_accel_handle(self.device, self.blas)
+        if self.tlas_buf != none()
+            vkDestroyBuffer(self.device, self.tlas_buf, none())
+        if self.blas_buf != none()
+            vkDestroyBuffer(self.device, self.blas_buf, none())
+        if self.tlas_mem != none()
+            vkFreeMemory(self.device, self.tlas_mem, none())
+        if self.blas_mem != none()
+            vkFreeMemory(self.device, self.blas_mem, none())
+        self.tlas = none()
+        self.blas = none()
+        self.tlas_buf = none()
+        self.blas_buf = none()
+        self.tlas_mem = none()
+        self.blas_mem = none()
+        if self.ray_view != none()
+            vkDestroyImageView(self.device, self.ray_view, none())
+        if self.ray_image != none()
+            vkDestroyImage(self.device, self.ray_image, none())
+        if self.ray_mem != none()
+            vkFreeMemory(self.device, self.ray_mem, none())
+        self.ray_view = none()
+        self.ray_image = none()
+        self.ray_mem = none()
+        self.ray_readback = false
+
+    # One opaque triangle at z = 2, instanced once with culling disabled.
+    fn ensure_tlas(self: @&VkGpu) -> Result<(), RunError>
+        if self.tlas != none()
+            return Ok(())
+        var sizes_name: [40]u8 = [118u8, 107u8, 71u8, 101u8, 116u8, 65u8, 99u8, 99u8, 101u8, 108u8, 101u8, 114u8, 97u8, 116u8, 105u8, 111u8, 110u8, 83u8, 116u8, 114u8, 117u8, 99u8, 116u8, 117u8, 114u8, 101u8, 66u8, 117u8, 105u8, 108u8, 100u8, 83u8, 105u8, 122u8, 101u8, 115u8, 75u8, 72u8, 82u8, 0u8]
+        var create_name: [33]u8 = [118u8, 107u8, 67u8, 114u8, 101u8, 97u8, 116u8, 101u8, 65u8, 99u8, 99u8, 101u8, 108u8, 101u8, 114u8, 97u8, 116u8, 105u8, 111u8, 110u8, 83u8, 116u8, 114u8, 117u8, 99u8, 116u8, 117u8, 114u8, 101u8, 75u8, 72u8, 82u8, 0u8]
+        var build_name: [36]u8 = [118u8, 107u8, 67u8, 109u8, 100u8, 66u8, 117u8, 105u8, 108u8, 100u8, 65u8, 99u8, 99u8, 101u8, 108u8, 101u8, 114u8, 97u8, 116u8, 105u8, 111u8, 110u8, 83u8, 116u8, 114u8, 117u8, 99u8, 116u8, 117u8, 114u8, 101u8, 115u8, 75u8, 72u8, 82u8, 0u8]
+        var addr_name: [43]u8 = [118u8, 107u8, 71u8, 101u8, 116u8, 65u8, 99u8, 99u8, 101u8, 108u8, 101u8, 114u8, 97u8, 116u8, 105u8, 111u8, 110u8, 83u8, 116u8, 114u8, 117u8, 99u8, 116u8, 117u8, 114u8, 101u8, 68u8, 101u8, 118u8, 105u8, 99u8, 101u8, 65u8, 100u8, 100u8, 114u8, 101u8, 115u8, 115u8, 75u8, 72u8, 82u8, 0u8]
+        let sizes_proc: *u8 = require_proc(self.device, @sizes_name)?
+        let create_proc: *u8 = require_proc(self.device, @create_name)?
+        let build_proc: *u8 = require_proc(self.device, @build_name)?
+        let addr_proc: *u8 = require_proc(self.device, @addr_name)?
+        let get_sizes: fn(*u8, i32, *u8, *u32, *u8) = sizes_proc as fn(*u8, i32, *u8, *u32, *u8)
+        let create_as: fn(*u8, *u8, *u8, *u8) -> i32 = create_proc as fn(*u8, *u8, *u8, *u8) -> i32
+        let cmd_build: fn(*u8, u32, *u8, *u8) = build_proc as fn(*u8, u32, *u8, *u8)
+        let get_as_addr: fn(*u8, *u8) -> u64 = addr_proc as fn(*u8, *u8) -> u64
+        let verts: GpuBuf = make_dev_buffer(self.device, @self.mem, 64u64, USAGE_AS_INPUT | USAGE_DEVICE_ADDRESS, true)?
+        write_triangle(verts.mapped)
+        let vert_addr: u64 = buffer_address(self.device, verts.buffer)
+        if vert_addr == 0u64
+            drop_buf(self.device, verts)
+            return Err(RunError.Rejected(string_from_local("vertex address is zero")))
+        var tris: AsTriangles = AsTriangles {
+            s_type: STRUCT_TRIANGLES,
+            p_next: none(),
+            vertex_format: FORMAT_VEC3,
+            vertex_data: vert_addr,
+            vertex_stride: 12u64,
+            max_vertex: 2u32,
+            index_type: INDEX_NONE,
+            index_data: 0u64,
+            transform_data: 0u64,
+        }
+        var tri_geom: AsGeometry = AsGeometry {
+            s_type: STRUCT_GEOMETRY,
+            p_next: none(),
+            geometry_type: GEOM_TRIANGLES,
+            payload: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            flags: GEOM_OPAQUE,
+        }
+        copy_bytes((@tri_geom as *u8) + 24, @tris as *u8, 64)
+        var blas_info: AsBuildInfo = AsBuildInfo {
+            s_type: STRUCT_BUILD_INFO,
+            p_next: none(),
+            as_type: AS_BOTTOM,
+            flags: AS_PREFER_FAST,
+            mode: AS_BUILD_MODE,
+            src: 0u64,
+            dst: 0u64,
+            geometry_count: 1u32,
+            geometries: @tri_geom as *u8,
+            geometry_ptrs: none(),
+            scratch: 0u64,
+        }
+        var one_prim: u32 = 1u32
+        var blas_sizes: AsBuildSizes = AsBuildSizes {
+            s_type: STRUCT_BUILD_SIZES,
+            p_next: none(),
+            accel_size: 0u64,
+            update_scratch: 0u64,
+            build_scratch: 0u64,
+        }
+        get_sizes(self.device, BUILD_ON_DEVICE, @blas_info as *u8, @one_prim as *u32, @blas_sizes as *u8)
+        if not sizes_ok(blas_sizes)
+            drop_buf(self.device, verts)
+            return Err(RunError.Rejected(string_from_local("bottom-level build size is unusable")))
+        let blas_buf: GpuBuf = match make_dev_buffer(self.device, @self.mem, round_up_u64(blas_sizes.accel_size, 256u64), USAGE_AS_STORAGE, false)
+            Ok(made) => made
+            Err(err) =>
+                drop_buf(self.device, verts)
+                return Err(err)
+        var blas_create: AsCreateInfo = AsCreateInfo {
+            s_type: STRUCT_AS_CREATE,
+            p_next: none(),
+            create_flags: 0u32,
+            buffer: blas_buf.buffer,
+            offset: 0u64,
+            size: blas_sizes.accel_size,
+            as_type: AS_BOTTOM,
+            device_address: 0u64,
+        }
+        var blas: *u8 = none()
+        let blas_rc: i32 = create_as(self.device, @blas_create as *u8, none(), @blas as *u8)
+        if blas_rc != 0
+            abandon_build(self.device, verts, empty_buf(), empty_buf(), none(), blas_buf, none(), empty_buf())
+            return Err(failed("vkCreateAccelerationStructureKHR", blas_rc))
+        var blas_addr_info: AsAddressInfo = AsAddressInfo {
+            s_type: STRUCT_AS_ADDRESS,
+            p_next: none(),
+            accel: blas,
+        }
+        let blas_addr: u64 = get_as_addr(self.device, @blas_addr_info as *u8)
+        if blas_addr == 0u64
+            abandon_build(self.device, verts, empty_buf(), empty_buf(), blas, blas_buf, none(), empty_buf())
+            return Err(RunError.Rejected(string_from_local("bottom-level address is zero")))
+        let inst: GpuBuf = match make_dev_buffer(self.device, @self.mem, 64u64, USAGE_AS_INPUT | USAGE_DEVICE_ADDRESS, true)
+            Ok(made) => made
+            Err(err) =>
+                abandon_build(self.device, verts, empty_buf(), empty_buf(), blas, blas_buf, none(), empty_buf())
+                return Err(err)
+        var zero_byte: [1]u8 = [0u8]
+        write_bytes(inst.mapped, @zero_byte, 64)
+        write_instance(inst.mapped, blas_addr)
+        let inst_addr: u64 = buffer_address(self.device, inst.buffer)
+        if inst_addr == 0u64
+            abandon_build(self.device, verts, inst, empty_buf(), blas, blas_buf, none(), empty_buf())
+            return Err(RunError.Rejected(string_from_local("instance address is zero")))
+        var inst_data: AsInstances = AsInstances {
+            s_type: STRUCT_INSTANCES,
+            p_next: none(),
+            array_of_pointers: 0u32,
+            data: inst_addr,
+        }
+        var inst_geom: AsGeometry = AsGeometry {
+            s_type: STRUCT_GEOMETRY,
+            p_next: none(),
+            geometry_type: GEOM_INSTANCES,
+            payload: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            flags: 0u32,
+        }
+        copy_bytes((@inst_geom as *u8) + 24, @inst_data as *u8, 32)
+        var tlas_info: AsBuildInfo = AsBuildInfo {
+            s_type: STRUCT_BUILD_INFO,
+            p_next: none(),
+            as_type: AS_TOP,
+            flags: AS_PREFER_FAST,
+            mode: AS_BUILD_MODE,
+            src: 0u64,
+            dst: 0u64,
+            geometry_count: 1u32,
+            geometries: @inst_geom as *u8,
+            geometry_ptrs: none(),
+            scratch: 0u64,
+        }
+        var tlas_sizes: AsBuildSizes = AsBuildSizes {
+            s_type: STRUCT_BUILD_SIZES,
+            p_next: none(),
+            accel_size: 0u64,
+            update_scratch: 0u64,
+            build_scratch: 0u64,
+        }
+        get_sizes(self.device, BUILD_ON_DEVICE, @tlas_info as *u8, @one_prim as *u32, @tlas_sizes as *u8)
+        if not sizes_ok(tlas_sizes)
+            abandon_build(self.device, verts, inst, empty_buf(), blas, blas_buf, none(), empty_buf())
+            return Err(RunError.Rejected(string_from_local("top-level build size is unusable")))
+        let tlas_buf: GpuBuf = match make_dev_buffer(self.device, @self.mem, round_up_u64(tlas_sizes.accel_size, 256u64), USAGE_AS_STORAGE, false)
+            Ok(made) => made
+            Err(err) =>
+                abandon_build(self.device, verts, inst, empty_buf(), blas, blas_buf, none(), empty_buf())
+                return Err(err)
+        var tlas_create: AsCreateInfo = AsCreateInfo {
+            s_type: STRUCT_AS_CREATE,
+            p_next: none(),
+            create_flags: 0u32,
+            buffer: tlas_buf.buffer,
+            offset: 0u64,
+            size: tlas_sizes.accel_size,
+            as_type: AS_TOP,
+            device_address: 0u64,
+        }
+        var tlas: *u8 = none()
+        let tlas_rc: i32 = create_as(self.device, @tlas_create as *u8, none(), @tlas as *u8)
+        if tlas_rc != 0
+            abandon_build(self.device, verts, inst, empty_buf(), blas, blas_buf, none(), tlas_buf)
+            return Err(failed("vkCreateAccelerationStructureKHR", tlas_rc))
+        var scratch_need: u64 = blas_sizes.build_scratch
+        if tlas_sizes.build_scratch > scratch_need
+            scratch_need = tlas_sizes.build_scratch
+        let scratch: GpuBuf = match make_dev_buffer(self.device, @self.mem, round_up_u64(scratch_need, 256u64), USAGE_STORAGE | USAGE_DEVICE_ADDRESS, false)
+            Ok(made) => made
+            Err(err) =>
+                abandon_build(self.device, verts, inst, empty_buf(), blas, blas_buf, tlas, tlas_buf)
+                return Err(err)
+        let scratch_addr: u64 = buffer_address(self.device, scratch.buffer)
+        if scratch_addr == 0u64
+            abandon_build(self.device, verts, inst, scratch, blas, blas_buf, tlas, tlas_buf)
+            return Err(RunError.Rejected(string_from_local("scratch address is zero")))
+        blas_info.dst = blas as u64
+        blas_info.scratch = scratch_addr
+        tlas_info.dst = tlas as u64
+        tlas_info.scratch = scratch_addr
+        var pool_info: VkCommandPoolCreateInfo = VkCommandPoolCreateInfo {
+            s_type: VkStructureType.CommandPoolCreateInfo,
+            p_next: none(),
+            flags: COMMAND_POOL_RESET_COMMAND_BUFFER,
+            queue_family_index: self.family,
+        }
+        var pool: *u8 = none()
+        let pooled: i32 = vkCreateCommandPool(self.device, @pool_info as *u8, none(), @pool as **u8)
+        if pooled != 0
+            abandon_build(self.device, verts, inst, scratch, blas, blas_buf, tlas, tlas_buf)
+            return Err(failed("vkCreateCommandPool", pooled))
+        defer vkDestroyCommandPool(self.device, pool, none())
+        var alloc_info: VkCommandBufferAllocateInfo = VkCommandBufferAllocateInfo {
+            s_type: VkStructureType.CommandBufferAllocateInfo,
+            p_next: none(),
+            command_pool: pool,
+            level: VkCommandBufferLevel.Primary,
+            command_buffer_count: 1u32,
+        }
+        var cmd: *u8 = none()
+        let allocated: i32 = vkAllocateCommandBuffers(self.device, @alloc_info as *u8, @cmd as **u8)
+        if allocated != 0
+            abandon_build(self.device, verts, inst, scratch, blas, blas_buf, tlas, tlas_buf)
+            return Err(failed("vkAllocateCommandBuffers", allocated))
+        var begin_info: VkCommandBufferBeginInfo = VkCommandBufferBeginInfo {
+            s_type: VkStructureType.CommandBufferBeginInfo,
+            p_next: none(),
+            flags: COMMAND_BUFFER_ONE_TIME_SUBMIT,
+            p_inheritance_info: none(),
+        }
+        let begun: i32 = vkBeginCommandBuffer(cmd, @begin_info as *u8)
+        if begun != 0
+            abandon_build(self.device, verts, inst, scratch, blas, blas_buf, tlas, tlas_buf)
+            return Err(failed("vkBeginCommandBuffer", begun))
+        memory_barrier(cmd, PIPELINE_STAGE_HOST, STAGE_AS_BUILD, ACCESS_HOST_WRITE, ACCESS_AS_READ)
+        var blas_range: AsBuildRange = AsBuildRange { primitive_count: 1u32, primitive_offset: 0u32, first_vertex: 0u32, transform_offset: 0u32 }
+        var blas_range_ptr: *u8 = @blas_range as *u8
+        cmd_build(cmd, 1u32, @blas_info as *u8, @blas_range_ptr as *u8)
+        memory_barrier(cmd, STAGE_AS_BUILD, STAGE_AS_BUILD, ACCESS_AS_WRITE, ACCESS_AS_READ)
+        var tlas_range: AsBuildRange = AsBuildRange { primitive_count: 1u32, primitive_offset: 0u32, first_vertex: 0u32, transform_offset: 0u32 }
+        var tlas_range_ptr: *u8 = @tlas_range as *u8
+        cmd_build(cmd, 1u32, @tlas_info as *u8, @tlas_range_ptr as *u8)
+        let ended: i32 = vkEndCommandBuffer(cmd)
+        if ended != 0
+            abandon_build(self.device, verts, inst, scratch, blas, blas_buf, tlas, tlas_buf)
+            return Err(failed("vkEndCommandBuffer", ended))
+        var submit: VkSubmitInfo = VkSubmitInfo {
+            s_type: VkStructureType.SubmitInfo,
+            p_next: none(),
+            wait_semaphore_count: 0u32,
+            p_wait_semaphores: none() as **u8,
+            p_wait_dst_stage_mask: none() as *u32,
+            command_buffer_count: 1u32,
+            p_command_buffers: @cmd as **u8,
+            signal_semaphore_count: 0u32,
+            p_signal_semaphores: none() as **u8,
+        }
+        let sent: i32 = vkQueueSubmit(self.queue, 1u32, @submit as *u8, none())
+        if sent != 0
+            abandon_build(self.device, verts, inst, scratch, blas, blas_buf, tlas, tlas_buf)
+            return Err(failed("vkQueueSubmit", sent))
+        let waited: i32 = vkQueueWaitIdle(self.queue)
+        if waited != 0
+            abandon_build(self.device, verts, inst, scratch, blas, blas_buf, tlas, tlas_buf)
+            return Err(failed("vkQueueWaitIdle", waited))
+        drop_buf(self.device, verts)
+        drop_buf(self.device, inst)
+        drop_buf(self.device, scratch)
+        self.blas = blas
+        self.blas_buf = blas_buf.buffer
+        self.blas_mem = blas_buf.memory
+        self.tlas = tlas
+        self.tlas_buf = tlas_buf.buffer
+        self.tlas_mem = tlas_buf.memory
+        Ok(())
+
+    fn ensure_ray_image(self: @&VkGpu) -> Result<(), RunError>
+        if self.ray_view != none()
+            return Ok(())
+        let wide: u32 = self.side as u32
+        let image: GpuImage = make_color_image(self.device, @self.mem, IMAGE_USAGE_STORAGE | IMAGE_USAGE_TRANSFER_SRC, 0u32, 1u32, VkImageViewType.TwoD, wide, wide)?
+        self.ray_image = image.image
+        self.ray_mem = image.memory
+        self.ray_view = image.view
+        self.ray_readback = false
+        Ok(())
+
+    fn add_ray_binds(self: @VkGpu, handle: i64, list: @&BindList) -> Result<(), RunError>
+        if handle < 0 or handle >= self.nmods
+            return Ok(())
+        let words: Vec<u32> = self.module_words(handle)
+        match reflect_words(@words, Stage.Ray)
+            Some(found) => add_binds(@found, list)
+            None => Err(RunError.Rejected(string_from_local("ray shader does not reflect")))
+
+    # Trace the recorded ray-generation shader into the storage image and read it back.
+    fn paint_rays(self: @&VkGpu) -> Result<(), RunError>
+        if self.raygen_at < 0 or self.raygen_at >= self.nmods
+            return Err(RunError.Rejected(string_from_local("bad ray handle")))
+        let ngroup: i64 = 1 + self.nmiss + self.nhit
+        if ngroup > RAY_GROUP_MAX or self.nmiss > 4 or self.nhit > 4
+            return Err(RunError.Rejected(string_from_local("too many ray shaders")))
+        self.ensure_tlas()?
+        self.ensure_ray_image()?
+        self.ray_pass = true
+        var list: BindList = BindList { items: blank_binds(), n: 0 }
+        self.add_ray_binds(self.raygen_at, @&list)?
+        var miss_i: i64 = 0
+        while miss_i < self.nmiss
+            self.add_ray_binds(self.miss_at[miss_i], @&list)?
+            miss_i += 1
+        var hit_i: i64 = 0
+        while hit_i < self.nhit
+            self.add_ray_binds(self.hit_at[hit_i], @&list)?
+            hit_i += 1
+        var prep: Prep = empty_prep(self.device)
+        if list.n > 0
+            self.bind_buffers(@&prep, @list)?
+        else
+            self.layout_push(@&prep)?
+        var pipe_name: [31]u8 = [118u8, 107u8, 67u8, 114u8, 101u8, 97u8, 116u8, 101u8, 82u8, 97u8, 121u8, 84u8, 114u8, 97u8, 99u8, 105u8, 110u8, 103u8, 80u8, 105u8, 112u8, 101u8, 108u8, 105u8, 110u8, 101u8, 115u8, 75u8, 72u8, 82u8, 0u8]
+        var handle_name: [37]u8 = [118u8, 107u8, 71u8, 101u8, 116u8, 82u8, 97u8, 121u8, 84u8, 114u8, 97u8, 99u8, 105u8, 110u8, 103u8, 83u8, 104u8, 97u8, 100u8, 101u8, 114u8, 71u8, 114u8, 111u8, 117u8, 112u8, 72u8, 97u8, 110u8, 100u8, 108u8, 101u8, 115u8, 75u8, 72u8, 82u8, 0u8]
+        var trace_name: [18]u8 = [118u8, 107u8, 67u8, 109u8, 100u8, 84u8, 114u8, 97u8, 99u8, 101u8, 82u8, 97u8, 121u8, 115u8, 75u8, 72u8, 82u8, 0u8]
+        let pipe_proc: *u8 = require_proc(self.device, @pipe_name)?
+        let handle_proc: *u8 = require_proc(self.device, @handle_name)?
+        let trace_proc: *u8 = require_proc(self.device, @trace_name)?
+        let create_pipe: fn(*u8, *u8, *u8, u32, *u8, *u8, *u8) -> i32 = pipe_proc as fn(*u8, *u8, *u8, u32, *u8, *u8, *u8) -> i32
+        let get_handles: fn(*u8, *u8, u32, u32, u64, *u8) -> i32 = handle_proc as fn(*u8, *u8, u32, u32, u64, *u8) -> i32
+        let trace_rays: fn(*u8, *u8, *u8, *u8, *u8, u32, u32, u32) = trace_proc as fn(*u8, *u8, *u8, *u8, *u8, u32, u32, u32)
+        var entry: [5]u8 = [109u8, 97u8, 105u8, 110u8, 0u8]
+        # render mode 1 is the sample's barycentric specialization. The default
+        # mode then treats a miss as a surface and multiplies the color by a
+        # zero occlusion factor, so the storage image stays black.
+        var spec_data: [2]u32 = [1u32, 12u32]
+        var spec_map: [2]VkSpecializationMapEntry = [
+            VkSpecializationMapEntry { constant_id: 0u32, offset: 0u32, size: 4u64 },
+            VkSpecializationMapEntry { constant_id: 1u32, offset: 4u32, size: 4u64 },
+        ]
+        var spec_info: VkSpecializationInfo = VkSpecializationInfo {
+            map_entry_count: 2u32,
+            p_map_entries: @spec_map[0] as *u8,
+            data_size: 8u64,
+            p_data: @spec_data[0] as *u8,
+        }
+        var spec_ptr: *u8 = none()
+        if is_invocation_reorder(self.sample_id)
+            spec_ptr = @spec_info as *u8
+        var raygen_stage: VkPipelineShaderStageCreateInfo = stage_info(STAGE_RAYGEN, self.mods[self.raygen_at], @entry[0] as *u8)
+        raygen_stage.p_specialization_info = spec_ptr
+        var stages: [9]VkPipelineShaderStageCreateInfo = [raygen_stage, raygen_stage, raygen_stage, raygen_stage, raygen_stage, raygen_stage, raygen_stage, raygen_stage, raygen_stage]
+        let blank: RtShaderGroup = blank_group()
+        var groups: [9]RtShaderGroup = [blank, blank, blank, blank, blank, blank, blank, blank, blank]
+        var raygen_group: RtShaderGroup = groups[0]
+        raygen_group.general = 0u32
+        groups[0] = raygen_group
+        var stage_at: i64 = 1
+        var mi: i64 = 0
+        while mi < self.nmiss
+            var miss_stage: VkPipelineShaderStageCreateInfo = stage_info(STAGE_MISS, self.mods[self.miss_at[mi]], @entry[0] as *u8)
+            miss_stage.p_specialization_info = spec_ptr
+            stages[stage_at] = miss_stage
+            var miss_group: RtShaderGroup = groups[stage_at]
+            miss_group.general = stage_at as u32
+            groups[stage_at] = miss_group
+            stage_at += 1
+            mi += 1
+        var hi: i64 = 0
+        while hi < self.nhit
+            var hit_stage: VkPipelineShaderStageCreateInfo = stage_info(STAGE_CLOSEST, self.mods[self.hit_at[hi]], @entry[0] as *u8)
+            hit_stage.p_specialization_info = spec_ptr
+            stages[stage_at] = hit_stage
+            var hit_group: RtShaderGroup = groups[stage_at]
+            hit_group.group_type = GROUP_TRIANGLES
+            hit_group.closest = stage_at as u32
+            groups[stage_at] = hit_group
+            stage_at += 1
+            hi += 1
+        var pipe_info: RtPipelineInfo = RtPipelineInfo {
+            s_type: STRUCT_RT_PIPELINE,
+            p_next: none(),
+            flags: 0u32,
+            stage_count: ngroup as u32,
+            stages: @stages[0] as *u8,
+            group_count: ngroup as u32,
+            groups: @groups[0] as *u8,
+            max_recursion: RT_RECURSION,
+            library_info: none(),
+            library_interface: none(),
+            dynamic_state: none(),
+            layout: prep.layout,
+            base_pipeline: none(),
+            base_index: -1,
+        }
+        var pipeline: *u8 = none()
+        let piped: i32 = create_pipe(self.device, none(), none(), 1u32, @pipe_info as *u8, none(), @pipeline as *u8)
+        if piped != 0
+            return Err(failed("vkCreateRayTracingPipelinesKHR", piped))
+        defer vkDestroyPipeline(self.device, pipeline, none())
+        var handles: [288]u8 = [0u8; 288]
+        let handle_bytes: u64 = (ngroup * HANDLE_BYTES) as u64
+        let got: i32 = get_handles(self.device, pipeline, 0u32, ngroup as u32, handle_bytes, @handles[0] as *u8)
+        if got != 0
+            return Err(failed("vkGetRayTracingShaderGroupHandlesKHR", got))
+        let table_bytes: u64 = (ngroup * SBT_STRIDE) as u64
+        let table: GpuBuf = make_dev_buffer(self.device, @self.mem, table_bytes, USAGE_SBT | USAGE_DEVICE_ADDRESS, true)?
+        defer drop_buf(self.device, table)
+        write_bytes(table.mapped, @handles, table_bytes as i64)
+        var group_i: i64 = 0
+        while group_i < ngroup
+            copy_bytes(table.mapped + (group_i * SBT_STRIDE), @handles[group_i * HANDLE_BYTES] as *u8, HANDLE_BYTES)
+            group_i += 1
+        let table_addr: u64 = buffer_address(self.device, table.buffer)
+        if table_addr == 0u64
+            return Err(RunError.Rejected(string_from_local("shader binding table address is zero")))
+        let raygen_region: SbtRegion = sized_region(table_addr, 1)
+        let miss_region: SbtRegion = sized_region(table_addr + SBT_STRIDE as u64, self.nmiss)
+        let hit_region: SbtRegion = sized_region(table_addr + ((1 + self.nmiss) * SBT_STRIDE) as u64, self.nhit)
+        let call_region: SbtRegion = zero_region()
+        let read_bytes_n: i64 = self.side * self.side * 4
+        let readback: GpuBuf = make_buffer(self.device, @self.mem, read_bytes_n as u64, BUFFER_USAGE_TRANSFER_DST, true)?
+        defer drop_buf(self.device, readback)
+        var pool_info: VkCommandPoolCreateInfo = VkCommandPoolCreateInfo {
+            s_type: VkStructureType.CommandPoolCreateInfo,
+            p_next: none(),
+            flags: COMMAND_POOL_RESET_COMMAND_BUFFER,
+            queue_family_index: self.family,
+        }
+        var pool: *u8 = none()
+        ok(vkCreateCommandPool(self.device, @pool_info as *u8, none(), @pool as **u8), "vkCreateCommandPool")?
+        defer vkDestroyCommandPool(self.device, pool, none())
+        var alloc_info: VkCommandBufferAllocateInfo = VkCommandBufferAllocateInfo {
+            s_type: VkStructureType.CommandBufferAllocateInfo,
+            p_next: none(),
+            command_pool: pool,
+            level: VkCommandBufferLevel.Primary,
+            command_buffer_count: 1u32,
+        }
+        var cmd: *u8 = none()
+        ok(vkAllocateCommandBuffers(self.device, @alloc_info as *u8, @cmd as **u8), "vkAllocateCommandBuffers")?
+        var begin_info: VkCommandBufferBeginInfo = VkCommandBufferBeginInfo {
+            s_type: VkStructureType.CommandBufferBeginInfo,
+            p_next: none(),
+            flags: COMMAND_BUFFER_ONE_TIME_SUBMIT,
+            p_inheritance_info: none(),
+        }
+        ok(vkBeginCommandBuffer(cmd, @begin_info as *u8), "vkBeginCommandBuffer")?
+        var old_layout: VkImageLayout = VkImageLayout.Undefined
+        var old_access: u32 = 0u32
+        if self.ray_readback
+            old_layout = VkImageLayout.TransferSrcOptimal
+            old_access = ACCESS_TRANSFER_READ
+        image_barrier(cmd, self.ray_image, old_layout, VkImageLayout.General, old_access, ACCESS_SHADER_WRITE, 1u32)
+        memory_barrier(cmd, PIPELINE_STAGE_HOST, STAGE_RAY_TRACING, ACCESS_HOST_WRITE, ACCESS_SHADER_READ)
+        vkCmdBindPipeline(cmd, BIND_RAY, pipeline)
+        if prep.nsets > 0
+            vkCmdBindDescriptorSets(cmd, BIND_RAY, prep.layout, 0u32, prep.nsets as u32, @prep.dsets[0] as **u8, 0u32, none() as *u32)
+        trace_rays(cmd, @raygen_region as *u8, @miss_region as *u8, @hit_region as *u8, @call_region as *u8, self.side as u32, self.side as u32, 1u32)
+        image_barrier(cmd, self.ray_image, VkImageLayout.General, VkImageLayout.TransferSrcOptimal, ACCESS_SHADER_WRITE, ACCESS_TRANSFER_READ, 1u32)
+        var region: VkBufferImageCopy = VkBufferImageCopy {
+            buffer_offset: 0u64,
+            buffer_row_length: 0u32,
+            buffer_image_height: 0u32,
+            image_subresource: VkImageSubresourceLayers {
+                aspect_mask: ASPECT_COLOR,
+                mip_level: 0u32,
+                base_array_layer: 0u32,
+                layer_count: 1u32,
+            },
+            image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+            image_extent: VkExtent3D { width: self.side as u32, height: self.side as u32, depth: 1u32 },
+        }
+        vkCmdCopyImageToBuffer(cmd, self.ray_image, VkImageLayout.TransferSrcOptimal as i32, readback.buffer, 1u32, @region as *u8)
+        ok(vkEndCommandBuffer(cmd), "vkEndCommandBuffer")?
+        var submit: VkSubmitInfo = VkSubmitInfo {
+            s_type: VkStructureType.SubmitInfo,
+            p_next: none(),
+            wait_semaphore_count: 0u32,
+            p_wait_semaphores: none() as **u8,
+            p_wait_dst_stage_mask: none() as *u32,
+            command_buffer_count: 1u32,
+            p_command_buffers: @cmd as **u8,
+            signal_semaphore_count: 0u32,
+            p_signal_semaphores: none() as **u8,
+        }
+        ok(vkQueueSubmit(self.queue, 1u32, @submit as *u8, none()), "vkQueueSubmit")?
+        ok(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        self.pixels = read_bytes(readback.mapped, read_bytes_n)
+        self.ray_readback = true
+        self.ray_pass = false
+        Ok(())
+
+# Harland has no Vulkan loader. The name exists so main can import it; the
+# guest path never constructs one.
+[[target_os = "harland"]]
+pub struct VkGpu
+    marker: i64

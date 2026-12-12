@@ -25,7 +25,7 @@ import ritzlib.span { Span, span_from_vec, span_of_bytes }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import boot_abi.cmdline { CmdlineWords }
-import boot_mode { RunCommand }
+import boot_mode { RunCommand, run_gets_gpu }
 import svc_restart { Restarts, Verdict, restarts_new }
 
 # init's bootstrap capability handles, in cap_init_bootstrap's insertion
@@ -33,12 +33,15 @@ import svc_restart { Restarts, Verdict, restarts_new }
 # (index 0, generation 1), DISPLAY the second (index 1, generation 2) and
 # INPUT the sixth (index 5, generation 6) (harland kernel cap/table.ritz,
 # and the boot-gate test test_cap_policy.ritz holds the same contract).
-# Spawn inherits none of them, so init seeds DISPLAY and INPUT into the one
-# process that maps the frame and reads the keyboard, and POWER into the
-# console shell.
+# Spawn inherits none of POWER, DISPLAY, INPUT or GPU, so init seeds
+# DISPLAY and INPUT into the one process that maps the frame and reads
+# the keyboard, POWER into the console shell, and GPU into the one program
+# run_gets_gpu names.
 const INIT_POWER_HANDLE: u64 = (1 << 32) | 0
 pub const INIT_INPUT_HANDLE: u64 = (6 << 32) | 5
 pub const INIT_DISPLAY_HANDLE: u64 = (2 << 32) | 1
+# GPU is the ninth insert (index 8, generation 9).
+pub const INIT_GPU_HANDLE: u64 = (9 << 32) | 8
 # The root job, every right: the seventh insert (index 6, generation 7).
 pub const INIT_ROOT_JOB_HANDLE: u64 = (7 << 32) | 6
 # CHANNEL, NAMESPACE and RESOLVER, every right: the third, fourth and fifth
@@ -65,6 +68,11 @@ const PRISMD_STOP_WAIT_MS: i64 = 2000
 fn seed_display(cmd: @&Command) -> Result<(), Errno>
     let display: CapHandle = CapHandle.from_packed(INIT_DISPLAY_HANDLE)
     cmd.seed_cap(@display)
+
+# Seed init's GPU handle into `cmd`'s child at the next seed index.
+fn seed_gpu(cmd: @&Command) -> Result<(), Errno>
+    let gpu: CapHandle = CapHandle.from_packed(INIT_GPU_HANDLE)
+    cmd.seed_cap(@gpu)
 
 # Spawn `path` with `args` (args[0] is the program's name) and wait for it.
 fn spawn_and_wait(path: StrView, args: Span<StrView>) -> Result<i32, Errno>
@@ -389,14 +397,29 @@ fn argv_of(cmd: @RunCommand) -> Vec<StrView>
 
 # run=PATH [ARG...]: run the one program, print its status on the fixed line
 # `[init] run PATH exited N` a boot script reads, and return it, which powers
-# the machine off.
+# the machine off. DISPLAY is not seeded here: a framebuffer program is
+# started with run_with_display. The GPU capability is separate, and only
+# /bin/vulkan-samples is given it.
 pub fn run_mode(cmd: RunCommand) -> i32
     let argv: Vec<StrView> = argv_of(@cmd)
     print("[init] run {cmd.path}\n")
-    match spawn_and_wait(cmd.path, span_from_vec<StrView>(@argv))
-        Ok(code) =>
-            print("[init] run {cmd.path} exited {code}\n")
-            code
+    var launched: Command = command(cmd.path, span_from_vec<StrView>(@argv))
+    if run_gets_gpu(cmd.path)
+        match seed_gpu(@&launched)
+            Ok(_) => pass
+            Err(e) =>
+                print("[init] run {cmd.path} did not start (errno {e.code()})\n")
+                return 1
+    match launched.spawn()
+        Ok(child) =>
+            var running: Child = child
+            match running.wait()
+                Ok(code) =>
+                    print("[init] run {cmd.path} exited {code}\n")
+                    code
+                Err(e) =>
+                    print("[init] run {cmd.path} did not start (errno {e.code()})\n")
+                    1
         Err(e) =>
             print("[init] run {cmd.path} did not start (errno {e.code()})\n")
             1
