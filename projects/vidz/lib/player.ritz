@@ -4,6 +4,8 @@
 # The audio output is the clock (media.clock's AvSync): the player keeps
 # LEAD_US of audio queued ahead of what it has played, and shows each video
 # frame when the audio reaches it, dropping a frame that is a frame late.
+# A frame is sent as far ahead of its time as the screen has been taking to
+# put one up (vidz.latency), at most half a frame.
 # The output, the screen and the log are traits, so the loop runs on the
 # host against fakes and on Harland against the HD Audio stream and a Prism
 # surface (src/main.ritz).
@@ -21,6 +23,7 @@ import media.riff { FourCC, fourcc }
 import media.source { ByteSource }
 
 import vidz.frame { frame_sum }
+import vidz.latency { ShowLatency }
 import audio.resample { OUTPUT_CHANNELS }
 import vidz.pcm_feed { FeedError, PcmFeed }
 
@@ -97,6 +100,7 @@ pub struct Player<S: ByteSource, A: AudioOut + Clock>
     video_stream: i64
     audio_stream: i64
     sync: AvSync<A>
+    latency: ShowLatency
     feed: PcmFeed
     decoder: MjpegDecoder
     frame: Image
@@ -176,6 +180,7 @@ impl<S: ByteSource, A: AudioOut + Clock> Player<S, A>
             video_stream: video_stream,
             audio_stream: audio_stream,
             sync: sync,
+            latency: ShowLatency.new(frame_us / 2),
             feed: feed,
             decoder: MjpegDecoder.new(),
             frame: Image.empty(),
@@ -262,6 +267,10 @@ impl<S: ByteSource, A: AudioOut + Clock> Player<S, A>
             Ok(_) => Ok(())
             Err(e) => Err(PlayError.Audio(e))
 
+    # `frames` output frames as microseconds of audio.
+    fn audio_us(self: @&Player<S, A>, frames: i64) -> i64
+        frames * MICROS_PER_SECOND / self.sync.clock().rate()
+
     # Decode packet `p` into the player's frame.
     fn decode(self: @&Player<S, A>, p: @Packet) -> Result<(), PlayError>
         let data: [u8] = self.read(p)?
@@ -272,31 +281,43 @@ impl<S: ByteSource, A: AudioOut + Clock> Player<S, A>
 
 # Show or drop video packet `p`, frame `number` at `time_us`, when the audio
 # reaches it, topping up the audio while it waits. A frame still waiting
-# when the audio has run out is dropped.
+# when the audio has run out is dropped. A frame that is early is decoded
+# while it waits, so showing it costs only the screen's time.
 fn present<S: ByteSource, A: AudioOut + Clock, V: Screen, L: PlayLog>(
     player: @&Player<S, A>, p: @Packet, time_us: i64, screen: @&V, log: @&L
 ) -> Result<(), PlayError>
     let number: i64 = p.pts
+    var decoded: bool = false
     loop
         let audio_left: bool = player.top_up()?
-        let frame: VideoFrame = VideoFrame { time_us: time_us, keyframe: p.keyframe }
+        let send_at_us: i64 = time_us - player.latency.lead_us()
+        let frame: VideoFrame = VideoFrame { time_us: send_at_us, keyframe: p.keyframe }
         match player.sync.frame_action(frame)
             Wait(us) =>
                 if not audio_left
                     player.summary.dropped += 1
                     log.dropped(number)
                     return Ok(())
-                player.sync.clock().wait(if us < POLL_US then us else POLL_US)
+                if decoded
+                    player.sync.clock().wait(if us < POLL_US then us else POLL_US)
+                else
+                    player.decode(p)?
+                    decoded = true
             Show =>
-                player.decode(p)?
+                if not decoded
+                    player.decode(p)?
+                let before: i64 = player.sync.clock().played()
                 match screen.show(@player.frame)
                     Ok(_) => pass
                     Err(e) => return Err(PlayError.Screen(e))
+                let after: i64 = player.sync.clock().played()
+                player.latency.record(player.audio_us(after - before))
                 player.summary.shown += 1
-                log.shown(number, player.sync.clock().played(), frame_sum(@player.frame))
+                log.shown(number, after, frame_sum(@player.frame))
                 return Ok(())
             DecodeOnly =>
-                player.decode(p)?
+                if not decoded
+                    player.decode(p)?
                 return Ok(())
             Skip =>
                 player.summary.dropped += 1
