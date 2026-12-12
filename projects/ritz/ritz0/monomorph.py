@@ -38,7 +38,7 @@ from monomorph_core import (  # noqa: F401 -- re-exported: monomorph's public na
     NEEDS_DROP,
     GenericInferError, InstantiationRecursionError, MAX_INSTANCE_DEPTH,
     TypeSubstitution, bind_type_params, map_child_nodes, mangle_generic_name,
-    mangle_type_name, note_instance_display, resolve_alias_in, type_aliases)
+    mangle_type_name, note_instance_display, resolve_alias, resolve_alias_in, type_aliases)
 from monomorph_infer import MonoInferMixin
 from trait_bounds import TraitImpls, bound_error, type_name
 from instance_site import InstanceSite
@@ -315,6 +315,10 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             for variant in item.variants:
                 for field_type in variant.fields:
                     self._visit_type(field_type)
+        elif isinstance(item, rast.TypeAlias):
+            # `type X = P<i64>` instantiates P<i64> even when only `X` is
+            # spelled.
+            self._visit_type(item.target)
         elif isinstance(item, rast.VarDef):
             # A module-level `var gb: Box<H>` instantiates Box<H> even when no
             # fn names it; unvisited, the global fell back to `i8` (AGAST #3016).
@@ -665,7 +669,9 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             return None
         if self._instance_subst is not None:
             ty = self._instance_subst.apply(ty)
-        return ty
+        # An alias is transparent: `g: X` with `type X = P<i64>` is a P<i64>,
+        # so its methods are wanted as that instance's.
+        return resolve_alias(ty)
 
     def _generate_specializations_iterative(self) -> None:
         """Generate specialized versions iteratively until no new instantiations are found.
