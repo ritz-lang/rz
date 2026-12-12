@@ -33,7 +33,8 @@ SOUNDS = (
     "DSPISTOL", "DSSHOTGN", "DSDOROPN", "DSDORCLS", "DSITEMUP", "DSWPNUP", "DSPLPAIN", "DSPLDETH",
     "DSPOSIT1", "DSPOSIT2", "DSPOSIT3", "DSBGSIT1", "DSBGSIT2", "DSSGTSIT", "DSPOPAIN", "DSDMPAIN",
     "DSPODTH1", "DSPODTH2", "DSPODTH3", "DSBGDTH1", "DSBGDTH2", "DSSGTDTH", "DSSGTATK", "DSCLAW",
-    "DSFIRSHT", "DSSLOP",
+    "DSFIRSHT", "DSSLOP", "DSSWTCHN", "DSSWTCHX", "DSPSTART", "DSPSTOP", "DSSTNMOV", "DSBDOPN",
+    "DSBDCLS", "DSNOWAY", "DSOOF",
 )
 
 # The music the map plays and the OPL2 patches that voice it.
@@ -127,6 +128,11 @@ def pnames_of(blob: bytes):
     return names
 
 
+# The other face of a switch texture: SW1 is up, SW2 pressed.
+def switched(wall: str) -> str:
+    return ("SW2" if wall.startswith("SW1") else "SW1") + wall[3:]
+
+
 def build(data: bytes) -> bytes:
     lumps = read_lumps(data)
     start, end = map_window(lumps)
@@ -142,6 +148,8 @@ def build(data: bytes) -> bytes:
             wall = name_of(sides[i + off:i + off + 8])
             if wall and wall != "-":
                 wanted_walls.add(wall)
+                if wall.startswith(("SW1", "SW2")):
+                    wanted_walls.add(switched(wall))
     sectors = by_name_in_window(lumps, start, end, "SECTORS", data)
     for i in range(0, len(sectors), 26):
         for off in (4, 12):

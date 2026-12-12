@@ -4,15 +4,21 @@ import ritzlib.math.trig { atan2 }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
 import ritzlib.strview { StrView }
 
 import lib.damage { ArmorClass, Skill, take_blow }
+import lib.geometry { Gap, behind, dist2_seg, door_top, floor_of, lowest_floor, opening, ray_hit,
+                      sector_at, side_sector }
 import lib.input { Command }
 import lib.missile { SHOT_RADIUS, Shot, shot_aimed }
 import lib.motion { Momentum }
 import lib.patch { Patch }
 import lib.rng { rng_at }
 import lib.sfx { Emitter, Noise, Noises, Sfx }
+import lib.specials { Action, Button, Door, DoorKind, DoorPhase, Key, Lift, LiftPhase, LineSpecial,
+                      Part, Sinking, Trigger, face_of, find_door, line_special, same_faces,
+                      still_door, switch_part, switched }
 import lib.states { Act, Anim, Frame, Species }
 import lib.trig { FRAC, cos_bam, sin_bam }
 import lib.vitals { Bearing, Vitals, bearing_of }
@@ -29,8 +35,13 @@ const HARD_LANDING: i64 = 8 * FRAC      # a fall faster than this dips the view
 const USE_RANGE: f64 = 64.0
 const MELEE_RANGE2: f64 = 4096.0
 const MISSILE_RANGE: f64 = 2048.0
-const DOOR_SPEED: i64 = 2
+const ML_BLOCKING: i64 = 1
 const DOOR_WAIT: i64 = 150
+const LIFT_SPEED: i64 = 4               # PLATSPEED * 4, map units a tic
+const LIFT_WAIT: i64 = 105              # PLATWAIT seconds of tics
+const FLOOR_SPEED: i64 = 1              # FLOORSPEED
+const STONE_TICS: i64 = 8               # a moving floor grinds once in this many tics
+const BUTTON_TICS: i64 = 35             # BUTTONTIME: an SR switch stays pressed
 const MAX_HEALTH: i64 = 200
 # Vanilla's ammo limits without a backpack. The sim has no cells or rockets
 # yet; the status bar shows their limits all the same.
@@ -93,19 +104,12 @@ pub struct Foe
     kind: ActorKind
     frame: Frame                # the sprite frame on show
 
-enum DoorPhase
-    Shut
-    Opening
-    Waiting
-    Closing
-
-struct Door
-    line: i64
-    sector: i64
-    closed_h: i64
-    open_h: i64
-    phase: DoorPhase
-    wait: i64
+# P_CheckPosition: the highest floor and lowest ceiling a body spans, and
+# whether a one-sided or blocking line is in its way.
+struct Reach
+    floor: i64
+    ceiling: i64
+    walled: bool
 
 struct Player
     x: i64
@@ -150,7 +154,11 @@ pub struct World
     skill: Skill
     palette: Vec<u8>
     doors: Vec<Door>
+    lifts: Vec<Lift>
+    sinkings: Vec<Sinking>
+    buttons: Vec<Button>
     base_lines: Vec<Line>
+    base_sides: Vec<Side>
     base_sectors: Vec<Sector>
     base_monsters: Vec<Actor>
     base_items: Vec<Item>
@@ -164,6 +172,7 @@ pub struct World
     deaths: i64
     outcome: Outcome
     walk_tics: i64              # tics run with a move held, since the map loaded
+    retextured: Vec<i64>        # the sides whose pictures the last tic changed
 
 fn copy_vec<T>(src: @Vec<T>) -> Result<Vec<T>, WadError>
     var out: Vec<T> = vec_new<T>()
@@ -183,126 +192,26 @@ fn bam_add(angle: u32, delta: i64) -> u32
 fn map_of(fixed: i64) -> f64
     (fixed as f64) / 65536.0
 
-fn dist2_seg(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64
-    let sx: f64 = x2 - x1
-    let sy: f64 = y2 - y1
-    let len2: f64 = sx * sx + sy * sy
-    if len2 == 0.0
-        let dx: f64 = px - x1
-        let dy: f64 = py - y1
-        return dx * dx + dy * dy
-    var u: f64 = ((px - x1) * sx + (py - y1) * sy) / len2
-    if u < 0.0
-        u = 0.0
-    if u > 1.0
-        u = 1.0
-    let qx: f64 = x1 + u * sx
-    let qy: f64 = y1 + u * sy
-    let dx: f64 = px - qx
-    let dy: f64 = py - qy
-    dx * dx + dy * dy
-
-fn ray_hit(px: f64, py: f64, dx: f64, dy: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> Option<f64>
-    let sx: f64 = x2 - x1
-    let sy: f64 = y2 - y1
-    let den: f64 = dx * sy - dy * sx
-    if den < 0.000000001 and den > -0.000000001
-        return None
-    let qx: f64 = x1 - px
-    let qy: f64 = y1 - py
-    let t: f64 = (qx * sy - qy * sx) / den
-    let u: f64 = (qx * dy - qy * dx) / den
-    if t < 0.0 or u < 0.0 or u > 1.0
-        return None
-    Some(t)
-
-fn side_sector(sides: @Vec<Side>, sectors: @Vec<Sector>, index: i64) -> i64
-    if index < 0 or index >= sides.len
-        return -1
-    let sec: i64 = sides.get(index).sector
-    if sec < 0 or sec >= sectors.len
-        return -1
-    sec
-
-fn lowest_neighbor(sector: i64, lines: @Vec<Line>, sides: @Vec<Side>, sectors: @Vec<Sector>) -> i64
-    var found: bool = false
-    var low: i64 = 0
-    for i in 0..lines.len
-        let line = lines.get(i)
-        if line.side1 < 0
-            continue
-        let a: i64 = side_sector(sides, sectors, line.side0)
-        let b: i64 = side_sector(sides, sectors, line.side1)
-        var other: i64 = -1
-        if a == sector and b != sector
-            other = b
-        else if b == sector and a != sector
-            other = a
-        if other >= 0
-            let h: i64 = sectors.get(other).ceil_h
-            if not found or h < low
-                low = h
-                found = true
-    if not found
-        return sectors.get(sector).ceil_h
-    low - 4
-
-# The floor of `sector`, 0 for none.
-fn floor_of(sectors: @Vec<Sector>, sector: i64) -> i64
-    if sector < 0 or sector >= sectors.len
-        return 0
-    sectors.get(sector).floor_h
-
-# The sector holding map point `px`, `py`: the one on the point's side of the
-# nearest linedef. -1 when the map has no usable line.
-fn sector_at(verts: @Vec<Vertex>, lines: @Vec<Line>, sides: @Vec<Side>, sectors: @Vec<Sector>,
-             px: f64, py: f64) -> i64
-    var best: f64 = 1000000000.0
-    var found: i64 = -1
-    for i in 0..lines.len
-        let line = lines.get(i)
-        if line.v1 < 0 or line.v2 < 0 or line.v1 >= verts.len or line.v2 >= verts.len
-            continue
-        let a = verts.get(line.v1)
-        let b = verts.get(line.v2)
-        let d2: f64 = dist2_seg(px, py, a.x as f64, a.y as f64, b.x as f64, b.y as f64)
-        if d2 >= best
-            continue
-        let along_y: f64 = ((b.x - a.x) as f64) * (py - (a.y as f64))
-        let along_x: f64 = ((b.y - a.y) as f64) * (px - (a.x as f64))
-        let cross: f64 = along_y - along_x
-        var side: i64 = line.side0
-        if cross >= 0.0 and line.side1 >= 0
-            side = line.side1
-        let sec: i64 = side_sector(sides, sectors, side)
-        if sec >= 0
-            best = d2
-            found = sec
-    found
-
-fn build_doors(lines: @Vec<Line>, sides: @Vec<Side>, sectors: @Vec<Sector>) -> Result<Vec<Door>, WadError>
+# The sector behind each manual door line, once each, in line order.
+fn build_doors(lines: @Vec<Line>, sides: @Vec<Side>,
+               sectors: @Vec<Sector>) -> Result<Vec<Door>, WadError>
     var doors: Vec<Door> = vec_new<Door>()
     for i in 0..lines.len
         let line = lines.get(i)
-        let door_special: bool = line.special == 1 or line.special == 26 or line.special == 27 or line.special == 28
-        if not door_special or line.side1 < 0
+        let manual: bool = match line_special(line.special)
+            Some(special) =>
+                match special.action
+                    ManualDoor(_) => true
+                    TaggedDoor | Exit | LowerFloor | Lift => false
+            None => false
+        if not manual
             continue
-        let sector: i64 = side_sector(sides, sectors, line.side1)
-        if sector < 0
+        let sector: i64 = match side_sector(sides, sectors, line.side1)
+            Some(found) => found
+            None => continue
+        if find_door(@doors, sector).is_some()
             continue
-        let closed: i64 = sectors.get(sector).ceil_h
-        var open_h: i64 = lowest_neighbor(sector, lines, sides, sectors)
-        if open_h < closed
-            open_h = closed
-        let door = Door {
-            line: i,
-            sector: sector,
-            closed_h: closed,
-            open_h: open_h,
-            phase: DoorPhase.Shut,
-            wait: 0,
-        }
-        if not doors.push(door)
+        if not doors.push(still_door(sector))
             return Err(WadError.NoMem)
     Ok(doors)
 
@@ -337,6 +246,7 @@ fn world_from_loaded(src: Loaded) -> Result<World, WadError>
     if not src.player_found
         return Err(WadError.BadLump)
     let base_lines: Vec<Line> = copy_vec<Line>(@src.lines)?
+    let base_sides: Vec<Side> = copy_vec<Side>(@src.sides)?
     let base_sectors: Vec<Sector> = copy_vec<Sector>(@src.sectors)?
     let base_monsters: Vec<Actor> = copy_vec<Actor>(@src.monsters)?
     let base_items: Vec<Item> = copy_vec<Item>(@src.items)?
@@ -363,7 +273,11 @@ fn world_from_loaded(src: Loaded) -> Result<World, WadError>
         skill: Skill.Medium,
         palette: src.palette,
         doors: doors,
+        lifts: vec_new<Lift>(),
+        sinkings: vec_new<Sinking>(),
+        buttons: vec_new<Button>(),
         base_lines: base_lines,
+        base_sides: base_sides,
         base_sectors: base_sectors,
         base_monsters: base_monsters,
         base_items: base_items,
@@ -377,6 +291,7 @@ fn world_from_loaded(src: Loaded) -> Result<World, WadError>
         deaths: 0,
         outcome: Outcome.Playing,
         walk_tics: 0,
+        retextured: vec_new<i64>(),
     })
 
 # The map at `path`, at the player start on medium skill.
@@ -520,7 +435,13 @@ impl World
     pub fn noises(self: @World) -> [Noise]
         self.noises.all()
 
-    # The door's ceiling, in map units. Doors are in linedef order.
+    # The sides whose pictures the last tic, or a revive, changed: a switch
+    # pressed or popping back out. The scene picks their pictures again.
+    pub fn retextured(self: @World) -> [i64]
+        span_from_vec<i64>(@self.retextured)
+
+    # The door's ceiling, in map units. Doors are the sectors behind manual
+    # door lines, in linedef order, then the tagged ones as they first open.
     pub fn door_height(self: @World, index: i64) -> i64
         if index < 0 or index >= self.doors.len
             return -1
@@ -582,15 +503,17 @@ impl World
             frame: m.anim.frame(),
         }
 
-    # The ceiling of the door on this linedef, or -1 when it is not a door.
+    # The ceiling of the door behind this linedef, or -1 when there is none.
     pub fn door_ceiling(self: @World, line_index: i64) -> i64
-        var found: i64 = -1
-        for i in 0..self.doors.len
-            if self.doors.get(i).line == line_index
-                found = i
-        if found < 0
+        if line_index < 0 or line_index >= self.lines.len
             return -1
-        self.door_height(found)
+        let back: i64 = self.lines.get(line_index).side1
+        let sector: i64 = match side_sector(@self.sides, @self.sectors, back)
+            Some(found) => found
+            None => return -1
+        match find_door(@self.doors, sector)
+            Some(i) => self.door_height(i)
+            None => -1
 
     # One PLAYPAL byte, or 0 past the palette.
     pub fn palette_at(self: @World, index: i64) -> u8
@@ -598,13 +521,14 @@ impl World
             return 0
         self.palette.get(index)
 
-    # Stand at map-unit `x`, `y`, facing `angle`.
+    # Stand at map-unit `x`, `y`, facing `angle`, on the highest floor under
+    # the body.
     pub fn place(self: @&World, x: i64, y: i64, angle: u32)
         self.player.x = x * FRAC
         self.player.y = y * FRAC
         self.player.angle = angle
         self.player.mom = Momentum.still()
-        self.player.z = self.floor_at(map_of(self.player.x), map_of(self.player.y)) * FRAC
+        self.player.z = self.player_reach().floor * FRAC
         self.player.mom_z = 0
 
     # The level again, from the player start, as a new game.
@@ -621,6 +545,7 @@ impl World
     # One 35 Hz step from `cmd`.
     pub fn tic(self: @&World, cmd: Command)
         self.noises.clear()
+        self.retextured.clear()
         if self.outcome == Outcome.Cleared or self.outcome == Outcome.Dead
             return
         if self.player.damage_count > 0
@@ -628,7 +553,6 @@ impl World
         if self.player.bonus_count > 0
             self.player.bonus_count -= 1
         self.player.firing = cmd.fire
-        self.tick_doors()
         self.player.angle = bam_add(self.player.angle, cmd.turn * FRAC)
         if cmd.forward != 0 or cmd.side != 0
             self.walk_tics += 1
@@ -642,6 +566,10 @@ impl World
             self.use_lines()
         self.use_down = cmd.use
         self.move_psprites(cmd.fire)
+        self.tick_doors()
+        self.tick_lifts()
+        self.tick_sinkings()
+        self.tick_buttons()
         self.level_tics += 1
         self.player.struck = false
         self.fly_shots()
@@ -655,10 +583,11 @@ impl World
         else if self.player.struck
             self.player_noise(Sfx.PlayerPain)
 
-    # P_ZMovement for the player: gravity pulls the feet down to the floor of
-    # the sector they stand in, and a floor above them lifts them at once.
+    # P_ZMovement for the player: gravity pulls the feet down to the highest
+    # floor under the body, so a body overhanging a ledge stands on it, and
+    # a floor above the feet lifts them at once.
     fn fall_to_floor(self: @&World)
-        let floor: i64 = self.floor_at(map_of(self.player.x), map_of(self.player.y)) * FRAC
+        let floor: i64 = self.player_reach().floor * FRAC
         self.player.z += self.player.mom_z
         if self.player.z <= floor
             if self.player.mom_z < 0 - HARD_LANDING
@@ -687,32 +616,137 @@ impl World
                 self.player.view_delta = 1
         self.player.view_height = height
 
+    # T_VerticalDoor for each moving door. A closing door that would come
+    # down on the player goes back up.
     fn tick_doors(self: @&World)
         for i in 0..self.doors.len
             var door = self.doors.get(i)
             if door.sector < 0 or door.sector >= self.sectors.len
                 continue
             var sec = self.sectors.get(door.sector)
+            let speed: i64 = door.kind.speed()
             match door.phase
-                Shut => pass
+                Still => pass
                 Opening =>
-                    sec.ceil_h += DOOR_SPEED
+                    sec.ceil_h += speed
                     if sec.ceil_h >= door.open_h
                         sec.ceil_h = door.open_h
-                        door.phase = DoorPhase.Waiting
-                        door.wait = DOOR_WAIT
+                        if door.kind.closes()
+                            door.phase = DoorPhase.Waiting
+                            door.wait = DOOR_WAIT
+                        else
+                            door.phase = DoorPhase.Still
                 Waiting =>
                     door.wait -= 1
                     if door.wait <= 0
                         door.phase = DoorPhase.Closing
-                        self.door_noise(i, Sfx.DoorClose)
+                        self.sector_noise(door.sector, door.kind.close_sound())
                 Closing =>
-                    sec.ceil_h -= DOOR_SPEED
-                    if sec.ceil_h <= door.closed_h
-                        sec.ceil_h = door.closed_h
-                        door.phase = DoorPhase.Shut
+                    sec.ceil_h -= speed
+                    if sec.ceil_h <= sec.floor_h
+                        sec.ceil_h = sec.floor_h
+                        door.phase = DoorPhase.Still
             self.sectors.set(door.sector, sec)
+            if door.phase == DoorPhase.Closing and self.player_squeezed()
+                sec.ceil_h += speed
+                self.sectors.set(door.sector, sec)
+                door.phase = DoorPhase.Opening
+                self.sector_noise(door.sector, Sfx.DoorOpen)
             self.doors.set(i, door)
+
+    # T_PlatRaise for each lift: down, a wait, then up and gone.
+    fn tick_lifts(self: @&World)
+        var kept: Vec<Lift> = vec_new<Lift>()
+        for i in 0..self.lifts.len
+            var lift = self.lifts.get(i)
+            var sec = self.sectors.get(lift.sector)
+            var done: bool = false
+            match lift.phase
+                Down =>
+                    sec.floor_h -= LIFT_SPEED
+                    if sec.floor_h <= lift.low
+                        sec.floor_h = lift.low
+                        lift.phase = LiftPhase.Waiting
+                        lift.wait = LIFT_WAIT
+                        self.sector_noise(lift.sector, Sfx.PlatStop)
+                    self.sectors.set(lift.sector, sec)
+                Waiting =>
+                    lift.wait -= 1
+                    if lift.wait <= 0
+                        let at_bottom: bool = sec.floor_h == lift.low
+                        lift.phase = if at_bottom then LiftPhase.Up else LiftPhase.Down
+                        self.sector_noise(lift.sector, Sfx.PlatStart)
+                Up =>
+                    sec.floor_h += LIFT_SPEED
+                    if sec.floor_h >= lift.high
+                        sec.floor_h = lift.high
+                        done = true
+                        self.sector_noise(lift.sector, Sfx.PlatStop)
+                    self.sectors.set(lift.sector, sec)
+            if not done
+                kept.push(lift)
+        self.lifts = kept
+
+    # T_MoveFloor for each lowering floor, grinding as it goes.
+    fn tick_sinkings(self: @&World)
+        var kept: Vec<Sinking> = vec_new<Sinking>()
+        for i in 0..self.sinkings.len
+            let sinking = self.sinkings.get(i)
+            var sec = self.sectors.get(sinking.sector)
+            sec.floor_h -= FLOOR_SPEED
+            if (self.level_tics % STONE_TICS) == 0
+                self.sector_noise(sinking.sector, Sfx.StoneMove)
+            if sec.floor_h <= sinking.dest
+                sec.floor_h = sinking.dest
+                self.sector_noise(sinking.sector, Sfx.PlatStop)
+            else
+                kept.push(sinking)
+            self.sectors.set(sinking.sector, sec)
+        self.sinkings = kept
+
+    # P_UpdateSpecials' buttons: an SR switch pops back out when its time is up.
+    fn tick_buttons(self: @&World)
+        var kept: Vec<Button> = vec_new<Button>()
+        for i in 0..self.buttons.len
+            var button = self.buttons.get(i)
+            button.tics -= 1
+            if button.tics > 0
+                kept.push(button)
+                continue
+            self.set_face(button.side, button.part, button.face)
+            self.sector_noise(button.sector, Sfx.SwitchOn)
+        self.buttons = kept
+
+    # True when the player doesn't fit between the floor and ceiling around
+    # them: the sector that just moved would crush them.
+    fn player_squeezed(self: @World) -> bool
+        let reach: Reach = self.player_reach()
+        reach.ceiling - reach.floor < PLAYER_HEIGHT
+
+    # True when no door, lift or floor is moving `sector`: a sector has one
+    # mover at a time (sector->specialdata).
+    fn sector_idle(self: @World, sector: i64) -> bool
+        match find_door(@self.doors, sector)
+            Some(i) =>
+                if self.doors.get(i).phase != DoorPhase.Still
+                    return false
+            None => pass
+        for i in 0..self.lifts.len
+            if self.lifts.get(i).sector == sector
+                return false
+        for i in 0..self.sinkings.len
+            if self.sinkings.get(i).sector == sector
+                return false
+        true
+
+    # Carries the player a tic of momentum, then sets off each walk-over
+    # line the move crossed.
+    fn move_player(self: @&World)
+        let from_x: i64 = self.player.x
+        let from_y: i64 = self.player.y
+        self.carry_player()
+        if self.player.x != from_x or self.player.y != from_y
+            self.cross_lines(map_of(from_x), map_of(from_y))
 
     # Carries the player a tic of momentum; else along the one axis a wall
     # allows, losing the other's momentum; else up to the wall, losing all of
@@ -720,7 +754,7 @@ impl World
     # The fastest settled move, a run with a strafe, is 21 units a tic: too
     # short to cross a line the player's radius keeps 16 units away on
     # either side, so one try a tic will do.
-    fn move_player(self: @&World)
+    fn carry_player(self: @&World)
         let dx: i64 = self.player.mom.x
         let dy: i64 = self.player.mom.y
         if self.player.mom.is_still() or self.try_move(dx, dy)
@@ -743,10 +777,10 @@ impl World
             let mid: i64 = (fits + blocks) / 2
             let px: f64 = map_of(self.player.x + dx * mid / CONTACT_PARTS)
             let py: f64 = map_of(self.player.y + dy * mid / CONTACT_PARTS)
-            if self.blocked(px, py)
-                blocks = mid
-            else
+            if self.player_fits(px, py)
                 fits = mid
+            else
+                blocks = mid
         self.player.x += dx * fits / CONTACT_PARTS
         self.player.y += dy * fits / CONTACT_PARTS
 
@@ -754,20 +788,49 @@ impl World
     fn try_move(self: @&World, dx: i64, dy: i64) -> bool
         let nx: i64 = self.player.x + dx
         let ny: i64 = self.player.y + dy
-        if self.blocked(map_of(nx), map_of(ny))
+        if not self.player_fits(map_of(nx), map_of(ny))
             return false
         self.player.x = nx
         self.player.y = ny
         true
 
-    # Walls stop the player. A monster does not: the first one that woke
+    # P_TryMove's test for the player at `px`, `py`: no wall in the way,
+    # room to stand, the ceiling clear of the head and the floor at most a
+    # step above the feet. A monster does not block: the first one that woke
     # would pin the player in place.
-    fn blocked(self: @World, px: f64, py: f64) -> bool
+    fn player_fits(self: @World, px: f64, py: f64) -> bool
+        let reach: Reach = self.reach_at(px, py)
+        if reach.walled or reach.ceiling - reach.floor < PLAYER_HEIGHT
+            return false
+        if reach.ceiling * FRAC - self.player.z < PLAYER_HEIGHT * FRAC
+            return false
+        reach.floor * FRAC - self.player.z <= MAX_STEP * FRAC
+
+    fn player_reach(self: @World) -> Reach
+        self.reach_at(map_of(self.player.x), map_of(self.player.y))
+
+    # The floor and ceiling a player's body spans at `px`, `py`: its own
+    # sector's, raised and lowered by every line within its radius.
+    fn reach_at(self: @World, px: f64, py: f64) -> Reach
+        let home: i64 = self.sector_at(px, py)
+        if home < 0
+            return Reach { floor: 0, ceiling: 0, walled: true }
+        let sec = self.sectors.get(home)
+        var reach = Reach { floor: sec.floor_h, ceiling: sec.ceil_h, walled: false }
         for i in 0..self.lines.len
             let line = self.lines.get(i)
-            if self.near_line(line, px, py) and self.impassable(line, self.player.z)
-                return true
-        false
+            if not self.near_line(line, px, py)
+                continue
+            if (line.flags & ML_BLOCKING) != 0
+                reach.walled = true
+            match self.opening(line)
+                Some(gap) =>
+                    if gap.floor > reach.floor
+                        reach.floor = gap.floor
+                    if gap.ceiling < reach.ceiling
+                        reach.ceiling = gap.ceiling
+                None => reach.walled = true
+        reach
 
     fn near_line(self: @World, line: Line, px: f64, py: f64) -> bool
         if line.v1 < 0 or line.v2 < 0
@@ -779,28 +842,40 @@ impl World
         let d2: f64 = dist2_seg(px, py, a.x as f64, a.y as f64, b.x as f64, b.y as f64)
         d2 < PLAYER_RADIUS * PLAYER_RADIUS
 
-    # `foot` is the 16.16 height of the feet that would cross: a floor more
-    # than MAX_STEP above them blocks.
+    fn opening(self: @World, line: Line) -> Option<Gap>
+        opening(line, @self.sides, @self.sectors)
+
+    # True for a line a body with feet at `foot` (16.16) can't cross: a wall,
+    # a blocking line, too little room, or a step up of more than MAX_STEP.
     fn impassable(self: @World, line: Line, foot: i64) -> bool
-        if line.side1 < 0
+        if (line.flags & ML_BLOCKING) != 0
             return true
-        if (line.flags & 1) != 0
-            return true
-        let a: i64 = side_sector(@self.sides, @self.sectors, line.side0)
-        let b: i64 = side_sector(@self.sides, @self.sectors, line.side1)
-        if a < 0 or b < 0
-            return true
-        let sa = self.sectors.get(a)
-        let sb = self.sectors.get(b)
-        var top: i64 = sa.ceil_h
-        if sb.ceil_h < top
-            top = sb.ceil_h
-        var bot: i64 = sa.floor_h
-        if sb.floor_h > bot
-            bot = sb.floor_h
-        if top - bot < PLAYER_HEIGHT
-            return true
-        bot * FRAC - foot > MAX_STEP * FRAC
+        match self.opening(line)
+            Some(gap) =>
+                gap.ceiling - gap.floor < PLAYER_HEIGHT or gap.floor * FRAC - foot > MAX_STEP * FRAC
+            None => true
+
+    # True when map point `px`, `py` is behind `line`; false for a line with
+    # a bad vertex.
+    fn behind(self: @World, line: Line, px: f64, py: f64) -> bool
+        if line.v1 < 0 or line.v2 < 0 or line.v1 >= self.verts.len or line.v2 >= self.verts.len
+            return false
+        behind(self.verts.get(line.v1), self.verts.get(line.v2), px, py)
+
+    # P_CrossSpecialLine: each walk-over line the player's centre crossed,
+    # coming from `from_x`, `from_y`, sets off its special.
+    fn cross_lines(self: @&World, from_x: f64, from_y: f64)
+        let px: f64 = map_of(self.player.x)
+        let py: f64 = map_of(self.player.y)
+        for i in 0..self.lines.len
+            let line = self.lines.get(i)
+            let special: LineSpecial = match line_special(line.special)
+                Some(found) => found
+                None => continue
+            if special.trigger != Trigger.Walk or not self.near_line(line, px, py)
+                continue
+            if self.behind(line, from_x, from_y) != self.behind(line, px, py)
+                self.set_off(i, special)
 
     fn pickups(self: @&World)
         let px: f64 = map_of(self.player.x)
@@ -841,25 +916,41 @@ impl World
             Blue => self.player.blue = true
             Red => self.player.red = true
 
+    # P_UseLines: the first line within USE_RANGE straight ahead that has a
+    # special, or that leaves no gap to see through. A special is used from
+    # its front only; a plain wall grunts.
     fn use_lines(self: @&World)
         let px: f64 = map_of(self.player.x)
         let py: f64 = map_of(self.player.y)
         let dx: f64 = (cos_bam(self.player.angle) as f64) / 65536.0
         let dy: f64 = (sin_bam(self.player.angle) as f64) / 65536.0
-        var best_t: f64 = USE_RANGE + 1.0
-        var best: i64 = -1
+        var best_t: f64 = USE_RANGE
+        var best: Option<i64> = None
         for i in 0..self.lines.len
             let line = self.lines.get(i)
-            if line.special == 0
+            if line.special == 0 and self.see_through(line)
                 continue
             match self.ray_line(px, py, dx, dy, line)
                 Some(t) =>
-                    if t <= USE_RANGE and t < best_t
+                    if t <= best_t
                         best_t = t
-                        best = i
+                        best = Some(i)
                 None => pass
-        if best >= 0
-            self.activate(best)
+        let index: i64 = match best
+            Some(i) => i
+            None => return
+        let line = self.lines.get(index)
+        if line.special == 0
+            self.player_noise(Sfx.NoWay)
+            return
+        if not self.behind(line, px, py)
+            self.use_line(index)
+
+    # True for a two-sided line with a gap between its floor and ceiling.
+    fn see_through(self: @World, line: Line) -> bool
+        match self.opening(line)
+            Some(gap) => gap.ceiling > gap.floor
+            None => false
 
     fn ray_line(self: @World, px: f64, py: f64, dx: f64, dy: f64, line: Line) -> Option<f64>
         if line.v1 < 0 or line.v2 < 0
@@ -870,32 +961,148 @@ impl World
         let b = self.verts.get(line.v2)
         ray_hit(px, py, dx, dy, a.x as f64, a.y as f64, b.x as f64, b.y as f64)
 
-    fn activate(self: @&World, index: i64)
-        let line = self.lines.get(index)
-        if line.special == 11
-            self.outcome = Outcome.Cleared
-            var spent = line
+    # P_UseSpecialLine: a use line's special, once its key is held.
+    fn use_line(self: @&World, index: i64)
+        let special: LineSpecial = match line_special(self.lines.get(index).special)
+            Some(found) => found
+            None => return
+        if special.trigger != Trigger.Use
+            return
+        match special.key
+            Some(key) =>
+                if not self.holds(key)
+                    self.player_noise(Sfx.Oof)
+                    return
+            None => pass
+        self.set_off(index, special)
+
+    fn holds(self: @World, key: Key) -> bool
+        match key
+            Blue => self.player.blue
+            Yellow => self.player.yellow
+            Red => self.player.red
+
+    # Line `index`'s special does its work. A one-shot line is spent once it
+    # worked, and a walk-over one as soon as it is crossed; a switch shows
+    # it was pressed.
+    fn set_off(self: @&World, index: i64, special: LineSpecial)
+        let worked: bool = self.act(index, special.action)
+        if not special.again and (worked or special.trigger == Trigger.Walk)
+            var spent = self.lines.get(index)
             spent.special = 0
             self.lines.set(index, spent)
-            return
-        if line.special == 26 and not self.player.blue
-            return
-        if line.special == 27 and not self.player.yellow
-            return
-        if line.special == 28 and not self.player.red
-            return
-        let opens: bool = line.special == 1 or line.special == 26 or line.special == 27 or line.special == 28
-        if opens
-            self.open_door(index)
+        if worked and special.is_switch()
+            self.press_switch(index, special)
 
-    fn open_door(self: @&World, line_index: i64)
-        for i in 0..self.doors.len
-            var door = self.doors.get(i)
-            if door.line == line_index and door.phase == DoorPhase.Shut
-                door.phase = DoorPhase.Opening
-                self.doors.set(i, door)
-                self.door_noise(i, Sfx.DoorOpen)
-                return
+    # True when the action started something.
+    fn act(self: @&World, index: i64, action: Action) -> bool
+        let line = self.lines.get(index)
+        match action
+            ManualDoor(kind) =>
+                match side_sector(@self.sides, @self.sectors, line.side1)
+                    Some(sector) => self.work_door(sector, kind)
+                    None => false
+            TaggedDoor(kind) =>
+                let doors: Vec<i64> = self.idle_tagged(line.tag)
+                for s in doors
+                    self.open_door(s, kind)
+                doors.len > 0
+            Exit =>
+                self.outcome = Outcome.Cleared
+                true
+            LowerFloor =>
+                let floors: Vec<i64> = self.idle_tagged(line.tag)
+                for s in floors
+                    let dest: i64 = lowest_floor(s, @self.lines, @self.sides, @self.sectors)
+                    self.sinkings.push(Sinking { sector: s, dest: dest })
+                floors.len > 0
+            Lift =>
+                let lifts: Vec<i64> = self.idle_tagged(line.tag)
+                for s in lifts
+                    self.start_lift(s)
+                lifts.len > 0
+
+    # The sectors tagged `tag` that nothing is moving.
+    fn idle_tagged(self: @World, tag: i64) -> Vec<i64>
+        var found: Vec<i64> = vec_new<i64>()
+        for s in 0..self.sectors.len
+            if self.sectors.get(s).tag == tag and self.sector_idle(s)
+                found.push(s)
+        found
+
+    # EV_DoPlat's down-wait-up-stay lift: from its floor down to the lowest
+    # around it, and back.
+    fn start_lift(self: @&World, sector: i64)
+        let high: i64 = self.sectors.get(sector).floor_h
+        let low: i64 = lowest_floor(sector, @self.lines, @self.sides, @self.sectors)
+        self.lifts.push(Lift { sector: sector, low: low, high: high, phase: LiftPhase.Down,
+                               wait: 0 })
+        self.sector_noise(sector, Sfx.PlatStart)
+
+    # EV_VerticalDoor: the door behind a manual door line opens; one that
+    # closes by itself and is moving turns around instead.
+    fn work_door(self: @&World, sector: i64, kind: DoorKind) -> bool
+        match find_door(@self.doors, sector)
+            Some(i) =>
+                var door = self.doors.get(i)
+                if door.phase != DoorPhase.Still
+                    if not kind.closes()
+                        return false
+                    let closing: bool = door.phase == DoorPhase.Closing
+                    door.phase = if closing then DoorPhase.Opening else DoorPhase.Closing
+                    self.doors.set(i, door)
+                    return true
+            None => pass
+        if not self.sector_idle(sector)
+            return false
+        self.open_door(sector, kind)
+        true
+
+    # Door `sector` starts to open, to 4 below the lowest ceiling around it.
+    fn open_door(self: @&World, sector: i64, kind: DoorKind)
+        let index: i64 = match find_door(@self.doors, sector)
+            Some(i) => i
+            None =>
+                self.doors.push(still_door(sector))
+                self.doors.len - 1
+        var door = self.doors.get(index)
+        door.kind = kind
+        door.open_h = door_top(sector, @self.lines, @self.sides, @self.sectors)
+        door.phase = DoorPhase.Opening
+        self.doors.set(index, door)
+        self.sector_noise(sector, kind.open_sound())
+
+    # P_ChangeSwitchTexture: the first switch picture on the line's front
+    # turns to its other face; an SR switch pops back out after BUTTON_TICS.
+    fn press_switch(self: @&World, index: i64, special: LineSpecial)
+        let side_i: i64 = self.lines.get(index).side0
+        if side_i < 0 or side_i >= self.sides.len
+            return
+        let side = self.sides.get(side_i)
+        let sfx: Sfx = match special.action
+            Exit => Sfx.SwitchExit
+            ManualDoor | TaggedDoor | LowerFloor | Lift => Sfx.SwitchOn
+        let part: Part = match switch_part(@side)
+            Some(found) => found
+            None => return
+        let face: [8]u8 = face_of(@side, part)
+        match switched(face)
+            Some(other) => self.set_face(side_i, part, other)
+            None => return
+        self.sector_noise(side.sector, sfx)
+        if special.again
+            self.buttons.push(Button { side: side_i, part: part, face: face, sector: side.sector,
+                                       tics: BUTTON_TICS })
+
+    # Side `side_i` shows `face` as its `part`, and the scene hears of it.
+    fn set_face(self: @&World, side_i: i64, part: Part, face: [8]u8)
+        var side = self.sides.get(side_i)
+        match part
+            Upper => side.upper = face
+            Middle => side.mid = face
+            Lower => side.lower = face
+        self.sides.set(side_i, side)
+        self.retextured.push(side_i)
 
     # P_MovePsprites: the weapon and its flash one tic on, doing what the
     # state each enters does. `trigger` is fire held this tic.
@@ -1046,11 +1253,39 @@ impl World
         self.noise(Noise { sfx: sfx.variant(rng_at(self.cry_i)), emitter: Emitter.Monster(index),
                            x: m.x / FRAC, y: m.y / FRAC })
 
-    # The sound of door `index`, from the middle of its line.
-    fn door_noise(self: @&World, index: i64, sfx: Sfx)
-        let line: Linedef = self.line_at(self.doors.get(index).line)
-        self.noise(Noise { sfx: sfx, emitter: Emitter.Door(index), x: (line.x1 + line.x2) / 2,
-                           y: (line.y1 + line.y2) / 2 })
+    # A sound from moving `sector`, at the middle of the box around its
+    # lines (the sector's soundorg).
+    fn sector_noise(self: @&World, sector: i64, sfx: Sfx)
+        var found: bool = false
+        var lo_x: i64 = 0
+        var hi_x: i64 = 0
+        var lo_y: i64 = 0
+        var hi_y: i64 = 0
+        for i in 0..self.lines.len
+            let line = self.lines.get(i)
+            if not self.side_faces(line.side0, sector) and not self.side_faces(line.side1, sector)
+                continue
+            let ends: [2]i64 = [line.v1, line.v2]
+            for v in ends
+                if v < 0 or v >= self.verts.len
+                    continue
+                let at = self.verts.get(v)
+                if not found or at.x < lo_x
+                    lo_x = at.x
+                if not found or at.x > hi_x
+                    hi_x = at.x
+                if not found or at.y < lo_y
+                    lo_y = at.y
+                if not found or at.y > hi_y
+                    hi_y = at.y
+                found = true
+        self.noise(Noise { sfx: sfx, emitter: Emitter.Sector(sector), x: (lo_x + hi_x) / 2,
+                           y: (lo_y + hi_y) / 2 })
+
+    fn side_faces(self: @World, side: i64, sector: i64) -> bool
+        match side_sector(@self.sides, @self.sectors, side)
+            Some(found) => found == sector
+            None => false
 
     fn noise(self: @&World, made: Noise)
         self.noises.push(made)
@@ -1306,6 +1541,16 @@ impl World
 
     fn restart(self: @&World)
         self.player = self.base_player
+        self.retextured.clear()
+        for i in 0..self.sides.len
+            if i >= self.base_sides.len
+                break
+            if not same_faces(@self.sides.get(i), @self.base_sides.get(i))
+                self.sides.set(i, self.base_sides.get(i))
+                self.retextured.push(i)
+        self.lifts.clear()
+        self.sinkings.clear()
+        self.buttons.clear()
         self.use_down = false
         self.level_tics = 0
         self.rng_i = 0
