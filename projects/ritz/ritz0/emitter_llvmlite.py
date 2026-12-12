@@ -591,6 +591,11 @@ class _SretAwareBuilder(ir.IRBuilder):
         load is left dead; -O2 deletes it before InstCombine sees it.
         """
         src = self._emitter._large_copy_source(value, ptr, self.block)
+        if src is None and self._is_large_load(value):
+            # Something that may write memory ran since the load (a drop
+            # flag, the binding's own copy, a drop in another block): copy
+            # the value as it was AT the load, as `ret` does.
+            src = self._snapshot_large_load(value, "store.tmp")
         if src is None:
             if align is None and _in_packed_struct(ptr):
                 align = 1   #
@@ -5055,8 +5060,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     def _sret_struct_type(self, ret_type: ir.Type) -> Optional[ir.Type]:
         """`ret_type` if a function returning it should do so via sret.
 
-        Named user structs only, as in ritz1 (#1730): enums and builtin
-        aggregates (StrView, Span, Result/Option) keep their ABI.  AGAST
+        Named user structs and enums (Result/Option included), as in ritz1;
+        builtin aggregates (StrView, Span) keep their ABI.  AGAST
         #2306 / #3181: and a `[N]T` array of at least SRET_MIN_BYTES, which
         is then also a byval param and copied pointer-to-pointer (#1732).
 
@@ -5066,7 +5071,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         padding, 253 B unpadded) must be byval in both compilers.
         """
         if (isinstance(ret_type, ir.IdentifiedStructType)
-                and ret_type.name.startswith('struct.')
+                and ret_type.name.startswith(('struct.', 'enum.'))
                 and ret_type.elements is not None
                 and _abi_size_align(ret_type)[0] >= SRET_MIN_BYTES):
             return ret_type
@@ -15055,18 +15060,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Extract the Ok payload (reuse data_index from earlier)
         ok_data_ptr = self.builder.gep(result_alloca, [ir.Constant(self.i32, 0), ir.Constant(self.i32, data_index)])
         ok_ptr = self.builder.bitcast(ok_data_ptr, ir.PointerType(llvm_ok_type))
-        ok_val = self.builder.load(ok_ptr)
-
-        # Branch to merge with the Ok value
-        self.builder.branch(merge_block)
-        ok_exit = self.builder.block
-
-        # Merge block: phi node for the Ok value
-        self.builder.position_at_end(merge_block)
-        phi = self.builder.phi(llvm_ok_type, name="try.val")
-        phi.add_incoming(ok_val, ok_exit)
-
-        return phi
+        return self._try_payload_at_merge(ok_ptr, merge_block)
 
     def _same_result_error_type(self, operand_name: str,
                                 fn_ret_name: str) -> bool:
@@ -15218,14 +15212,25 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         data_index = self._get_enum_data_index(enum_name)
         data_ptr = self.builder.gep(
             opt_alloca, [zero, ir.Constant(self.i32, data_index)])
-        payload = self.builder.load(
-            self.builder.bitcast(data_ptr, ir.PointerType(llvm_payload_type)))
-        self.builder.branch(merge_block)
-        some_exit = self.builder.block
+        return self._try_payload_at_merge(
+            self.builder.bitcast(data_ptr, ir.PointerType(llvm_payload_type)), merge_block)
 
+    def _try_payload_at_merge(self, payload_ptr, merge_block):
+        """Branch to `merge_block` and yield the `?` payload at `payload_ptr`
+        there.  A large one is loaded in the merge block, where a consumer's
+        store copies it pointer-to-pointer; a `phi %T` would be a first-class
+        value that store cannot see through."""
+        ty = payload_ptr.type.pointee
+        if self._sret_struct_type(ty) is not None:
+            self.builder.branch(merge_block)
+            self.builder.position_at_end(merge_block)
+            return self.builder.load(payload_ptr, name="try.val")
+        payload = self.builder.load(payload_ptr)
+        self.builder.branch(merge_block)
+        exit_block = self.builder.block
         self.builder.position_at_end(merge_block)
-        phi = self.builder.phi(llvm_payload_type, name="try.val")
-        phi.add_incoming(payload, some_exit)
+        phi = self.builder.phi(ty, name="try.val")
+        phi.add_incoming(payload, exit_block)
         return phi
 
     def _get_specialized_type_name(self, ty: rast.NamedType) -> str:
