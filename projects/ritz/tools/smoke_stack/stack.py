@@ -58,14 +58,14 @@ class StackCtx:
     valet: Path
     nexus: Path
     port: int = field(default_factory=free_port)        # valet, the stack's front door
-    # nexus's store: zeus passes MAUSOLEUM_PORT on to its workers (#3065).
+    # nexus's store: zeus passes MAUSOLEUM_PORT on to its workers.
     # Every zeus here gets it, or its nexus dials 127.0.0.1:7777: some other
     # stack's mausoleum.
     store_port: int = field(default_factory=free_port)
-    # A second mausoleum, --no-encryption, for MAUSOLEUM_PLAINTEXT (#2466).
+    # A second mausoleum, --no-encryption, for MAUSOLEUM_PLAINTEXT.
     plain_port: int = field(default_factory=free_port)
     slug: str = field(default_factory=lambda: f"smoke-{os.getpid()}")
-    # zeus.sock's dir: short whatever TMPDIR is (#4100); suite_stack removes it.
+    # zeus.sock's dir: short whatever TMPDIR is; suite_stack removes it.
     sock_dir: Path = field(default_factory=short_sock_dir)
     zeus_proc: subprocess.Popen | None = None  # the first stack's zeus
     created: bool = False
@@ -223,7 +223,7 @@ def keepalive_100(ctx: StackCtx) -> None:
     # valet closes a connection after 100 responses. Through zeus it used
     # to pass on the worker's "Connection: keep-alive" for the 100th too,
     # then close: the client's next request was a read error, ~1% of all
-    # requests under wrk (#2459).
+    # requests under wrk.
     conn = http.client.HTTPConnection("127.0.0.1", ctx.port, timeout=5)
     try:
         for i in range(1, 101):
@@ -240,7 +240,7 @@ def keepalive_100(ctx: StackCtx) -> None:
 
 def log_lines(ctx: StackCtx) -> None:
     # Workers share stdout; a line written in pieces interleaved with the
-    # other worker's ("...Spire at 7127.0.0.11:87777", #2459).
+    # other worker's ("...Spire at 7127.0.0.11:87777").
     log = log_text(ctx.zeus_proc)
     lines = [ln for ln in log.splitlines() if "Connecting to mausoleum" in ln]
     want = re.compile(rf"\[nexus \d+\] \[STORE\] Connecting to mausoleum via Spire at 127\.0\.0\.1:{ctx.store_port}")
@@ -250,7 +250,7 @@ def log_lines(ctx: StackCtx) -> None:
 
 
 def wrk_index(ctx: StackCtx) -> str:
-    # 64 connections on / through zeus -w 2 (#2464). ResponseSlot was 56
+    # 64 connections on / through zeus -w 2. ResponseSlot was 56
     # bytes in a ring sized for 48, so response slots 220-255 overlapped
     # arena slot 0: nexus's page body clobbered response ids, the
     # response ring filled, nexus acked requests it never answered, and
@@ -292,7 +292,7 @@ def restart(ctx: StackCtx) -> None:
 
 def no_store(ctx: StackCtx) -> None:
     # No mausoleum, 2 workers: each would serve a private in-memory wiki,
-    # so a page created on one is a 404 on the next request (#2459).
+    # so a page created on one is a 404 on the next request.
     # Every page request must fail instead, with a 503.
     ps3 = up(ctx, with_store=False)
     try:
@@ -309,7 +309,7 @@ def no_store(ctx: StackCtx) -> None:
 
 def plaintext_store(ctx: StackCtx) -> None:
     # MAUSOLEUM_PLAINTEXT=1: nexus speaks plaintext Spire to a mausoleum
-    # running --no-encryption (#2466). Before, nothing could switch it.
+    # running --no-encryption. Before, nothing could switch it.
     ps4 = up(ctx, plaintext=True, env={"MAUSOLEUM_PLAINTEXT": "1"})
     try:
         page = f"{ctx.slug}-plain"

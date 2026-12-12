@@ -119,7 +119,7 @@ def _persist_serial(boot: int) -> str:
 
 
 def _msi_lines(boot: int, missed: int = 0) -> str:
-    # #4885: boot 2 is the interrupt-remapping boot, so its MSI names an IRTE.
+    # boot 2 is the interrupt-remapping boot, so its MSI names an IRTE.
     irte = ", IRTE 192 -> APIC ID 0" if boot == 2 else ""
     return (f"[ahci] 00:1f.2: MSI on, vector 64{irte}\n"
             "[ahci] 00:1f.2 port 1: MSI read LBA 1-200 waited=2, interrupted=3, data: same\n"
@@ -257,7 +257,7 @@ def test_identify_lines_pass(tree):
     assert "serial=harland-root" in argv
     assert "serial=harland-data" in argv
     assert argv.index("harland-root") < argv.index("harland-data")
-    # #4885: boot 1 is plain q35, boot 2 the interrupt-remapping machine.
+    # boot 1 is plain q35, boot 2 the interrupt-remapping machine.
     boot1, boot2 = argv.strip().splitlines()
     assert "-machine q35 " in boot1 and "intel-iommu" not in boot1
     assert "-machine q35,kernel-irqchip=split " in boot2

@@ -100,7 +100,7 @@ def test_imports_are_hoisted_once():
 @pytest.mark.unit
 def test_a_row_with_no_plain_main_or_no_final_newline_is_left_out():
     # A row with no final newline is another program once merged (each item
-    # is re-ended with one), so it compiles alone (AGAST #4932).
+    # is re-ended with one), so it compiles alone.
     rows = [_row("fn f() -> i32\n    3\n"), "pub fn main(args: Span<StrView>) -> i32\n    0\n",
             _row("fn f() -> i32\n    3\n", entry="    f()")]
     m = batching.merge(rows)
@@ -136,7 +136,7 @@ def test_suffixes_come_off_a_rows_diagnostics():
     assert batching.unrename("main.ritz:9:5: H__r12.b wants f__r3") == "main.ritz:9:5: H.b wants f"
 
 
-# ---- leaning: what a row's own module needs from outside (AGAST #2867) -----
+# ---- leaning: what a row's own module needs from outside -----
 
 _LL = '''\
 @.str = private constant [2 x i8] c"@\\00"
@@ -163,7 +163,7 @@ def test_externals_are_what_a_module_declares():
 
 @pytest.mark.unit
 def test_a_row_leans_on_what_it_needs_from_outside_and_the_batch_did_not():
-    # #2519's ritz1 bug: alone, the row lowers `w.get(1)` to an external
+    # The ritz1 bug: alone, the row lowers `w.get(1)` to an external
     # `Vec$i32_get` because nothing registered `vec_get$i32`; batched, another
     # row registered it and the call resolved.
     row = "declare i64 @realloc(...)\ndeclare i64 @\"Vec$i32_get\"(...)\n"
@@ -188,7 +188,7 @@ declare i64 @realloc(...)
 
 @pytest.mark.unit
 def test_unbound_is_what_a_module_calls_and_never_defines_or_declares():
-    # AGAST #3905, #2562's shape: ritz1 emitted `call i64 @Vec$S_push` with no
+    # The shape: ritz1 emitted `call i64 @Vec$S_push` with no
     # instance and no declare.  Defined, declared and global names are bound;
     # an intrinsic is the backend's; a string's text is no symbol.
     assert batching.unbound(_UNBOUND) == {"Vec$S_push", "f"}
@@ -220,7 +220,7 @@ define i32 @__row1() {
 
 @pytest.mark.unit
 def test_a_row_leans_on_a_type_it_uses_and_the_batch_alone_defines():
-    # AGAST #2988, #2926's ritz1 bug: alone, the row's module allocas an
+    # The ritz1 bug: alone, the row's module allocas an
     # `%Option$i32` it never defines (clang: "Cannot allocate unsized type");
     # batched, another row's defined it.  Quoted or not, it's the same type.
     row = "%H = type { i8, [0 x i8], [8 x i8] }\ndefine i32 @f() {\n  %.9 = alloca %Option$i32\n  ret i32 0\n}\n"
@@ -316,7 +316,7 @@ GVEC = "import ritzlib.gvec\n\n"
 @pytest.mark.integration
 def test_a_row_that_only_compiles_beside_another_gets_no_answer(tmp_path):
     # Imports are hoisted into the batch, so row 1's `vec_new` is row 0's
-    # import's.  Alone, row 1 is "Unknown function: vec_new" (AGAST #2867).
+    # import's.  Alone, row 1 is "Unknown function: vec_new".
     rows = [_row(_vec(4), top=GVEC), _row(_vec(4))]
     assert batching.run_rows("ritz0", rows, _build, tmp_path, compile=_compile) == [4, None]
 
@@ -349,7 +349,7 @@ def test_a_row_that_reaches_no_instance_is_not_compiled_alone(tmp_path):
 
 @pytest.mark.integration
 def test_a_row_that_leans_on_another_rows_instance_gets_no_answer(tmp_path):
-    # #2519's shape, with the compiler's bug played by `compile`: alone, row 1's
+    # The same shape, with the compiler's bug played by `compile`: alone, row 1's
     # module wants an instance only the batch defines, and would not link.
     def compile(compiler, src, work):
         code, out = _compile(compiler, src, work)
@@ -391,7 +391,7 @@ def _planting(step, marker):
 
 @pytest.mark.integration
 def test_a_row_that_calls_what_it_never_declares_gets_no_answer(tmp_path):
-    # AGAST #3905: alone, row 1's module calls `Vec$S_push` and neither defines
+    # Alone, row 1's module calls `Vec$S_push` and neither defines
     # nor declares it (invalid IR); batched, a sibling's instance would serve.
     compile = _planting(_compile, "+ 4\n")
     rows = [_row(_vec(n), top=GVEC) for n in (3, 4, 5)]
@@ -417,7 +417,7 @@ def _opt(n):
 
 @pytest.mark.integration
 def test_a_row_that_leans_on_another_rows_type_gets_no_answer(tmp_path):
-    # AGAST #2988, #2926's shape, with ritz1's bug played by `compile`: alone,
+    # The same shape, with ritz1's bug played by `compile`: alone,
     # row 1's module uses `%Option$i32` and never defines it, so clang refuses
     # it ("Cannot allocate unsized type"); batched, row 0's definition served.
     def compile(compiler, src, work):
@@ -425,7 +425,7 @@ def test_a_row_that_leans_on_another_rows_type_gets_no_answer(tmp_path):
         if "Some(4)" in src.read_text():
             ll = work / "main.ll"
             ll.write_text("".join(ln for ln in ll.read_text().splitlines(keepends=True)
-                                  if 'Option$i32" = type' not in ln))  # `enum.<module>.` (#4693)
+                                  if 'Option$i32" = type' not in ln))  # `enum.<module>.`
         return code, out
     rows = [_row(_opt(n)) for n in (3, 4)]
     assert batching.run_rows("ritz0", rows, _build, tmp_path, compile=compile) == [3, None]
@@ -433,7 +433,7 @@ def test_a_row_that_leans_on_another_rows_type_gets_no_answer(tmp_path):
 
 @pytest.mark.unit
 def test_a_batched_run_needs_the_rows_own_compile():
-    # Without one the batch can't tell a row that leans on another (#2867).
+    # Without one the batch can't tell a row that leans on another.
     with pytest.raises(TypeError):
         batching.run("ritz0", _row("fn f() -> i32\n    3\n"), _build)
 
@@ -552,7 +552,7 @@ def _nested(tmp_path, *args, batch="1"):
     (tmp_path / "test_nested.py").write_text(_NESTED_TESTS)
     log, per_row = tmp_path / "batch.log", tmp_path / "per_row.log"
     # test_nested.py imports this module by name ("import test_batching"), so
-    # tests/ (AGAST #4373) is on the path as well as ritz0/ and harness/.
+    # tests/ is on the path as well as ritz0/ and harness/.
     env = dict(ENV, PYTHONPATH=os.pathsep.join(
         [str(Path(__file__).resolve().parent),
          str(Path(__file__).resolve().parents[1]),

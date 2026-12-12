@@ -43,8 +43,8 @@ LOCATED = {
               "unit.ritz:1:9:", "`String`"),
 }
 
-# The ticket's program: one error, at the type (AGAST #3932), not also at the
-# literal (#3347) or the member.
+# The ticket's program: one error, at the type, not also at the
+# literal or the member.
 TICKET = ('pub fn main() -> i32\n    let s: String = "abc"\n'
           '    let n: i64 = s.len\n    print("{n}\\n")\n    0\n')
 
@@ -59,7 +59,7 @@ def _compile(request, compiler, tmp_path, source):
     else:
         request.getfixturevalue("ritz1_bin")
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=tmp_path,
                               env=env, capture_output=True, text=True, timeout=300, check=False)
@@ -91,12 +91,12 @@ def test_a_string_refused_at_its_literal_is_not_reported_again(request, tmp_path
     assert "unit.ritz:2:12:" in errors[0] and "unknown type `String`" in errors[0], errors
 
 
-# Declared types the rule must leave alone (the gate's rzsh build, #3404): a
+# Declared types the rule must leave alone (the gate's rzsh build): a
 # global generic instance, whose bare name `Vec` monomorph turns into an
 # instance, and a local one.  ritz0's own rule; ritz1's reads only locals.
 ACCEPTED = {
     # A module-level `Vec` is refused: a value with Drop is never dropped
-    # (§13.6, AGAST #2159). The global holds a pointer; its declared type
+    # (§13.6). The global holds a pointer; its declared type
     # still names the generic instance this row is about.
     "global_generic": ("import ritzlib.gvec\nimport ritzlib.memory\n\nvar g: *Vec<i64> = null\n\n"
                        "fn main() -> i32\n    g = malloc(sizeof(Vec<i64>)) as *Vec<i64>\n"

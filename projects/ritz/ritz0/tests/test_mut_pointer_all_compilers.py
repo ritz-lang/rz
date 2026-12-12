@@ -25,7 +25,7 @@ pytestmark = pytest.mark.integration
 MAIN = "pub fn main() -> i32\n"
 # A generic of our own, so no case needs an allocator linked.
 BOX = "struct Box<T>\n    v: T\n\n"
-# AGAST #3959: a fn over the `*T` spelling, and a generic fn instantiated
+# A fn over the `*T` spelling, and a generic fn instantiated
 # from both spellings.
 BOX_SAME = (BOX + "fn n(b: @Box<*i32>) -> i32\n    return *b.v\n\n"
             "fn get<T>(b: @Box<T>) -> T\n    return b.v\n\n")
@@ -64,7 +64,7 @@ CASES = {
     "cast": (MAIN + "    var x: i32 = 13\n    let a = @x as *mut i32\n    return *a\n", 13),
     "array_pointee": ("fn f(p: *mut [2]i32) -> i32\n    return p[1]\n\n" + MAIN +
                       "    var a: [2]i32 = [1, 14]\n    return f(@a)\n", 14),
-    # The N-D pointee forms (#2098): a param, a var with and without a value.
+    # The N-D pointee forms: a param, a var with and without a value.
     "nd_var": (MAIN + "    var a: [2][3]i32\n    a[1][2] = 18\n"
                "    var p: *mut [2][3]i32 = @a\n    return p[1][2]\n", 18),
     "nd_param": ("fn f(p: *mut [2][3]i32) -> i32\n    return p[1][2]\n\n" + MAIN +
@@ -77,7 +77,7 @@ CASES = {
     "generic_arg_shr": (BOX + MAIN + "    var w: Box<i32> = Box { v: 17 }\n"
                         "    let b: Box<*mut Box<i32>> = Box { v: @w }\n"
                         "    return b.v.v\n", 17),
-    # AGAST #3959: `Box<*mut i32>` and `Box<*i32>` are one type, as an
+    # `Box<*mut i32>` and `Box<*i32>` are one type, as an
     # argument behind `@`, by value both ways, and as one generic instance.
     "generic_same_ref_arg": (BOX_SAME + MAIN + "    var x: i32 = 19\n"
                              "    let b: Box<*mut i32> = Box { v: @x }\n"

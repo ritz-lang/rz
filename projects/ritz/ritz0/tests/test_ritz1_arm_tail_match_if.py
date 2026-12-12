@@ -127,7 +127,7 @@ def _compile_and_run(request, compiler, tmp_path, source):
     else:
         request.getfixturevalue("ritz1_bin")
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=tmp_path, env=env,
                               capture_output=True, text=True, timeout=300)
@@ -146,7 +146,7 @@ def test_a_blocks_tail_match_or_if_is_its_value(request, tmp_path, compiler, nam
 
 
 # A tail `match` whose arms call fns that return nothing has no value: in a match
-# used as a value that is the located error a `=> match` arm gets (#2046), not a 0.
+# used as a value that is the located error a `=> match` arm gets, not a 0.
 VALUELESS = ("fn say(n: i64)\n    pass\n" + _MAIN + _O + _outer(
     "            match v\n                5 => say(v)\n                _ => say(3)\n",
     "    let r: i64 = match o\n") + "    r as i32\n")

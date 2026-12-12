@@ -20,7 +20,7 @@ negative; the i8 control must stay negative.
 import pytest
 from test_ref_into_value import COMPILERS, _run
 
-# AGAST #2806: each test's rows share one compile per compiler (batching.py).
+# Each test's rows share one compile per compiler (batching.py).
 pytestmark = [pytest.mark.integration, pytest.mark.batched]
 
 # pair -> (source type, slot type, source value, the value in the slot)
@@ -149,7 +149,7 @@ def test_every_slot_widens_by_the_source_signedness(tmp_path, compiler, site, pa
     assert _run(compiler, tmp_path, f"{site}_{pair}", _program(SITES[site], pair)) == 0
 
 
-# AGAST #3097: ritz1 stored `*p = x` (p: *i64) at the SOURCE's width -- `trunc
+# ritz1 stored `*p = x` (p: *i64) at the SOURCE's width -- `trunc
 # ... to i8; store i8` -- so only the low bytes of the i64 were written.  The
 # slot starts with upper bytes opposite to the correct extension, so a partial
 # store can't pass by luck: 0 under a negative signed source (whose extension

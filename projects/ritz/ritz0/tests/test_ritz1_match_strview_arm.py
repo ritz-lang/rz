@@ -85,8 +85,8 @@ pub fn main() -> i32
     return 42
 """,
     # Through a StrView-annotated let, both arm orders.  (`return match ...`
-    # does not parse under ritz1 yet: AGAST #1665; an untyped `let v = match`
-    # over struct arms mis-types the slot regardless of literals: #1666.)
+    # does not parse under ritz1 yet; an untyped `let v = match`
+    # over struct arms mis-types the slot regardless of literals.)
     "c_let_both_orders": """\
 import ritzlib.strview
 

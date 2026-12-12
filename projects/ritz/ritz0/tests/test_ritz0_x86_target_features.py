@@ -48,10 +48,10 @@ RITZ_ROOT = RITZ0_DIR.parent
 PROJECTS = RITZ_ROOT.parent
 
 # Every test reads IR compiled by ritz0 (the module fixture) or runs ritz0
-# itself, so the whole module is integration (AGAST #1805).
+# itself, so the whole module is integration.
 pytestmark = pytest.mark.integration
 
-# build.py's compile_ll_to_obj flags (AGAST #1731), and nothing else. In
+# build.py's compile_ll_to_obj flags, and nothing else. In
 # particular no -march=native / -msha / -maes / -mpclmul.
 OBJ_FLAGS = ["-c", "-O2", "-fPIC", "-ffreestanding", "-fno-builtin",
              "--target=x86_64-unknown-linux-gnu"]
@@ -193,7 +193,7 @@ def test_program_compiles_at_O2_without_march_flags(program_ll):
         f"clang {' '.join(OBJ_FLAGS)} failed on ritz0 IR:\n{_crash_head(r.stderr)}")
 
 
-# AGAST #1921: an LLVM function's "target-features" REPLACES the target
+# An LLVM function's "target-features" REPLACES the target
 # machine's feature string rather than adding to it, while the CPU still comes
 # from the command line. `-march=native` on a VM gives clang the host's CPU
 # name plus explicit "-feature" masks for whatever the hypervisor hides; a bare

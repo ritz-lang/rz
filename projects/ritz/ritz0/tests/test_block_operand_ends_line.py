@@ -214,10 +214,10 @@ def test_block_operand_then_store_and_tail_runs(tmp_path, name, program):
     assert _run("ritz0", tmp_path, name, program) == 0
 
 
-# AGAST #4049: a block `match` operand in every statement form ritz1 has
+# A block `match` operand in every statement form ritz1 has
 # (let / var / assign / return / fn tail), nested under `*` and under unary
 # `-`, and narrowed into a u8 slot through `+` (narrow_congs_fit).  AGAST
-# #4584: the unary `-` / `~` forms (and an `if` twin) have literal arms, which
+# The unary `-` / `~` forms (and an `if` twin) have literal arms, which
 # take the slot's width through the unary as through `+`.  ritz0
 # always took these; ritz1 parsed the operand but no statement rule ended at
 # its DEDENT, so it refused the line after it.
@@ -304,9 +304,9 @@ def test_match_operand_in_every_statement_form_runs(request, tmp_path, compiler)
     assert _run(compiler, tmp_path, "match_operand_forms", MATCH_OPERAND_FORMS) == 42
 
 
-# Before #3435 ritz1 took a block `match` operand only when the next line
+# ritz1 takes a block `match` operand and the next line is a statement of its own
 # began with an operator, and then swallowed that line (`*p = x` read as
-# `… * p = x`, `-x` as `… - x`).  Since #4049 it takes the operand and the
+# (not `*p = x` read as `… * p = x`, `-x` as `… - x`).  It takes the operand and the
 # next line is a statement of its own, so MATCH_PROGRAM's store and `-x`
 # tail run as on ritz0: a swallowed line would not return 0.
 @pytest.mark.integration

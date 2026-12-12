@@ -207,7 +207,7 @@ WANTED = [
     (40, 24, E_IDENT, I32),            # the scrutinee n
     (42, 8, E_IDENT, PTR),             # global g: *i32
     (42, 13, E_NIL, PTR),              # null
-    # A receiver's shapes, which deref_field typed on its own until #3810:
+    # A receiver's shapes, which deref_field types on its own:
     (58, 5, E_IDENT, STRUCT, "Q"),    # x:& Q reads as a Q
     (64, 13, E_UNARY, STRUCT, "Q"),   # *pp
     (65, 13, E_METHOD, STRUCT, "E"),  # E.A(d) builds an E
@@ -220,7 +220,7 @@ WANTED = [
     (78, 17, E_IDENT, STRUCT, "Q"),   # a, the tuple's first field
     (78, 23, E_IDENT, I32),           # n, its second
     (78, 31, E_IDENT, STRUCT, "Q"),   # z, an inferred `let` of qs[0]
-    # A user-enum variant ctor call builds its enum (AGAST #3995), so an
+    # A user-enum variant ctor call builds its enum, so an
     # inferred `let` of one is the enum and its match arms bind typed:
     (85, 13, E_CALL, STRUCT, "F"),    # One(3)
     (86, 13, E_CALL, STRUCT, "F"),    # Two(3, 4), a multi-field variant
@@ -230,7 +230,7 @@ WANTED = [
     (89, 26, E_IDENT, I32),           # y, its second
     (90, 24, E_IDENT, STRUCT, "F"),   # w
     (92, 22, E_IDENT, I32),           # x, bound off w
-    # One element typer, `x[i]` of anything indexable (AGAST #3943, #4259):
+    # One element typer, `x[i]` of anything indexable:
     # a scalar element, and an N-D array's row (one dimension fewer) and leaf.
     (36, 18, E_INDEX, I32),           # arr[1]
     (108, 18, E_INDEX, I32),          # m[1][2]
@@ -282,44 +282,22 @@ def test_sema_types_each_shape(request, tmp_path, compiler, monkeypatch):
     assert summary and summary.group(2) == "0", f"{compiler}:\n{out}"
 
 
-# Floor on compared expressions over the corpus (19,000+ at #3501).  A typer
+# Floor on compared expressions over the corpus.  A typer
 # that answered unknown everywhere would compare none and disagree with nothing.
 CORPUS_FLOOR = 15000
 
-# Ceiling on bk-gaps over the corpus: 154 at #3502, 42 at #3768 (which typed
-# const array elements, `-> *T` / `-> @T` pointees, `**T` chains, `*@a[i]`,
-# array fields through `*p` and nameless tuples; test_ritz1_sema_bk_gap.py),
-# 40 at #3024 (a nameless tuple's `*T` / `[N]T` element: `*q`, `b[i]`).
-# 29 at #3810, which types a receiver's `*p`, struct `a[i]`, method results
-# and the `for` / arm / tuple bindings over them (a field through a generic
-# Deref).  What's left: a struct match payload's field,
-# `(*(@x)).f` where the emitter is the unsure side, and `K[i]` of a const
-# array of structs, which the emitter's get_expr_type guesses is an i64 (a
-# guess that refused good programs when Sema copied it).  28 at #3974, which
-# types `c?` as its Ok / Some struct.  28 still at #3995, which types a
-# user-enum ctor call `One(3)` as its enum (Sema and get_expr_type both) and
-# untyped test_issue_struct_enum_variants' lets again: 41 without it.  30 at
-# #4248, whose fs Err payload became the user enum Errno: Sema leaves a
-# Result payload binding of user-enum type untyped (`Err(e) => errno_code(e)`
-# in the two corpus files reading fs's Err; #4265 types it).  23 at
-# #3943 / #4259, whose one element typer (sema_elem_ty) types `x[i]`'s scalars
-# and bool_check's sbk_index falls back on it: an index through a Vec or Span
-# a field, call or method holds.  24 at #4200, which binds a `ptr_T`
-# Option / Result payload (`Some(p)`, p: *Inner_2) as a pointer on Sema; the
-# emitter's bool_kind of it (emitter_match's bk_tagged_payload) is the unsure
-# side (#4280).  10 at #4280 / #4265: the emitter reads a `ptr_T` payload
-# binding as a pointer too (bk_tagged_binding, LocalVar.bk_ptr), Sema types a
-# user-enum payload (`Err(e)` of Result<T, Errno>) as its enum, and a payload
-# binding Sema typed (a struct one too) takes its bool kind from that type
-# (test_ritz1_payload_bk_gap.py).  4 at #3948, which taught the emitter's
-# bk_receiver to see through `@` / `@&` (`(*(@o.s)).x`) and to take an index's
-# element struct from index_elem_struct_name (a Vec / Span element), closing the
-# six `(*(@x)).f` gaps.  0 at #4403, which types `s.as_bytes()` as the
-# `Span$u8` the emitter lowers (and a Span's inline `.len()` / `.is_empty()`),
-# so `bytes.len()` / `bytes[0]` are its element, and types `KS[i]` of a
-# `const [N]StrView` off the ConstEntry's element while the emitter's
-# bk_element takes the same one.  Lower it as they go: it is a ceiling, and
-# an opened gap must fail here.
+# Ceiling on bk-gaps over the corpus: shapes where Sema's type and the
+# emitter's bool kind disagree (test_ritz1_sema_bk_gap.py,
+# test_ritz1_payload_bk_gap.py).  Sema types const array elements, `-> *T` /
+# `-> @T` pointees, `**T` chains, `*@a[i]`, array fields through `*p`, nameless
+# tuples, a receiver's `*p`, struct `a[i]`, method results, the `for` / arm /
+# tuple bindings over them, `c?` as its Ok / Some struct, a user-enum ctor call
+# `One(3)` as its enum, a user-enum payload (`Err(e)` of Result<T, Errno>) as
+# its enum, a `ptr_T` Option / Result payload as a pointer, `s.as_bytes()` as
+# the `Span$u8` the emitter lowers, and `KS[i]` of a `const [N]StrView` off the
+# ConstEntry's element; the emitter's bk_receiver sees through `@` / `@&` and
+# takes an index's element struct from index_elem_struct_name.  Lower it as
+# gaps close: it is a ceiling, and an opened gap must fail here.
 BK_GAP_CEILING = 0
 
 
@@ -350,7 +328,7 @@ def test_sema_types_agree_with_the_emitter_on_the_matrix_corpus(request, tmp_pat
     assert bk_gaps <= BK_GAP_CEILING, f"{compiler}: {bk_gaps} bool-kind gaps, more than {BK_GAP_CEILING}"
 
 
-# AGAST #5502: an `@&` method's `match *self`, and a method call on a Vec
+# An `@&` method's `match *self`, and a method call on a Vec
 # element.  Sema types the receiver as a MutRef, so the emitter must bind it as
 # one too or `*self` types as its pointee on one side and an i64 default on the
 # other.  The element call's `tag()` return must resolve through the Vec's
@@ -450,7 +428,7 @@ def test_a_vec_float_get_agrees(request, tmp_path, compiler, monkeypatch):
     assert summary and summary.group(2) == "0", f"{compiler}: no clean probe summary:\n{out}"
 
 
-# AGAST #4428: the emitter's array views ported onto Sema -- the element
+# The emitter's array views ported onto Sema -- the element
 # record (array_elem_pointee_kind), nd_index_shape, ptr_levels_of and
 # addr_of_elem_levels.  The rows that pinned them in
 # test_ritz1_array_ptr_element.py multiply holders by scalar widths; the rule
@@ -505,8 +483,8 @@ def test_element_shapes_agree_with_the_emitter(request, tmp_path, compiler, shap
     out = comp.stdout + comp.stderr
     assert comp.returncode == 0, f"{compiler} refused {shape}:\n{out}"
     # The type, slot and bool rules are this port's.  A `mismatch bk` is
-    # bool_kind's own rule and stays out of scope (#4428 leaves its call
-    # sites alone), so it may appear; nothing else may.
+    # bool_kind's own rule and stays out of scope (its call
+    # sites are left alone), so it may appear; nothing else may.
     bad = [ln for ln in out.splitlines()
            if ln.startswith("sema-probe: mismatch") and not ln.startswith("sema-probe: mismatch bk")]
     assert not bad and "slot at " not in out, \

@@ -43,7 +43,7 @@ RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
 SLOT = ("enum Slot<T>\n    Full(T)\n    Empty\n"
         "impl<T> Slot<T>\n    fn mk(x: T) -> Slot<T>\n        Full(x)\n")
-# `Cell { v: x }` in the impl's own body is AGAST #3310: a free fn builds it.
+# `Cell { v: x }` in the impl's own body is refused: a free fn builds it.
 CELL = ("struct Cell<T>\n    v: T\n"
         "fn cell<T>(x: T) -> Cell<T>\n    Cell<T> { v: x }\n"
         "impl<T> Cell<T>\n    fn mk(x: T) -> Cell<T>\n        cell(x)\n")

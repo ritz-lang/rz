@@ -27,7 +27,7 @@ ROWS = {
     "two_params": ("fn add(a: i32, b: i64) -> i32\n    a + b as i32\n\n",
                    "    let f = add\n    f(1, 2)\n"),
     # A `:&` slot borrows the bare place, as `lb(c)` does: the write through
-    # it lands in `c`. (ritz0's checker still types the slot by value, #3035,
+    # it lands in `c`. (ritz0's checker still types the slot by value,
     # so `g(@&c)` is refused there.)
     "lent_param": ("struct C\n    x: i32\n\nfn lb(c:& C) -> i32\n    c.x = 3\n    0\n\n",
                    "    var c = C { x: 1 }\n    let g = lb\n    g(c)\n    c.x\n"),

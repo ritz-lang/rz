@@ -176,9 +176,9 @@ def test_finished_aps_stay_alive_for_the_ap_call_ipi():
     """
     smp = CPU_SMP.read_text()
     assert "halt_loop" not in smp, "an AP that halts cannot answer an AP call"
-    # The idle loop is the handshake (sync/idle.ritz, #4879): announce with
+    # The idle loop is the handshake (sync/idle.ritz): announce with
     # IF=0, re-check for a process and the mailbox, then run it, drain it
-    # or sleep in sti;hlt. Since #4881 an AP runs it on its idle context,
+    # or sleep in sti;hlt. An AP runs it on its idle context,
     # the scheduler's (proc/sched.ritz), with its homed processes.
     assert "sched_ap_enter()" in _body(smp, "smp_ap_idle")
     sched = SCHED.read_text()

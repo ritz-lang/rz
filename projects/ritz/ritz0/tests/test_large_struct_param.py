@@ -77,8 +77,7 @@ def _calls(text: str, fn: str) -> list:
 # --- the 22 KB shape of tokens.ritz -----------------------------------------
 #
 # big_new / sink are extern, so the only large first-class values are the
-# params under test (ritz0 still builds a huge struct LITERAL first-class,
-# AGAST #1741).
+# params under test (ritz0 still builds a huge struct LITERAL first-class).
 
 DECLS = """\
 struct Row
@@ -350,7 +349,7 @@ def test_large_struct_params_run_at_O2(ritz1_bin, tmp_path, compiler):
     assert _link_run([obj], exe, with_start=(compiler == "ritz1_bootstrap")) == 42
 
 
-# --- AGAST #3692: a write between the arg's load and the call --------------
+# --- a write between the arg's load and the call --------------
 #
 # `has(tb, Tag.Body)` loads `*tb`, then builds the enum arg with a `store`
 # into a fresh alloca.  That store hid the load's pointer source from

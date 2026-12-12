@@ -34,7 +34,7 @@ def redirect(work: Path) -> None:
 
 
 def eof(work: Path) -> None:
-    # No trailing `exit`: end of stdin must end the shell (it used to spin).
+    # No trailing `exit`: end of stdin must end the shell (otherwise it would spin).
     rzsh = binary("rzsh/build/debug/rzsh.linux")
     res = run_cmd([str(rzsh)], work, stdin=b"echo before-eof\n", timeout=5)
     if res.returncode != 0 or "before-eof" not in res.stdout.decode(errors="replace").split():

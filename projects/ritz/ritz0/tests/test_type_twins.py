@@ -59,7 +59,7 @@ def _compile(compiler, tmp_path, name):
         proc = run_ritz0(args + ["--no-runtime"], cwd=tmp_path, env=env, timeout=300)
     else:
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary)] + args, cwd=tmp_path, env=env,
                               capture_output=True, text=True, timeout=300)
@@ -91,8 +91,8 @@ def _refused(compiler, tmp_path, files, main, text):
     assert text in out, out
 
 
-# The cases are rows of one table, checked in one test per compiler (AGAST
-# #4904's suite cap; test_table_rows.py's reasoning): each row is a function
+# The cases are rows of one table, checked in one test per compiler (the suite cap;
+# test_table_rows.py's reasoning): each row is a function
 # of (compiler, its own directory), every row runs, and a failure names it.
 ROWS = {}
 
@@ -172,7 +172,7 @@ def a_privately_imported_type_conflicts_with_nothing(compiler, tmp_path):
     """The acceptance case: t's own Tag and Box beside ta's, reached only
     through ea's plain import. Each file's code reaches its own."""
     assert _run(compiler, tmp_path, {"ta": TA, "ea": EA, "t": T_OWN}) == 47
-    # AGAST #4914: the SAME name imported twice from the SAME module stays
+    # The SAME name imported twice from the SAME module stays
     # allowed (one definition, seen through two selective imports of it) --
     # unlike importing a name of one definition from two different modules
     # (a_file_that_declares_one_and_imports_the_other_is_refused).
@@ -538,14 +538,14 @@ def a_file_that_declares_one_and_imports_the_other_is_refused(compiler, tmp_path
     t = T_OWN.replace("import ea { fa }", "import ea { fa }\nimport ta { Tag }")
     _refused(compiler, tmp_path, {"ta": TA, "ea": EA, "t": t}, "t",
              "Conflicting enum definition for 'Tag'")
-    # AGAST #4914: two modules each selectively import a name of theirs that
+    # Two modules each selectively import a name of theirs that
     # names a DIFFERENT KIND -- m/a's `pub enum Command` beside m/b's `pub
-    # struct Command`.  Both compilers used to register each kind in its own
-    # namespace (structs, enums) and never compared one against the other,
-    # so the second selective import silently won wherever the two met
+    # struct Command`.  Each kind lives in its own
+    # namespace (structs, enums), so unless one is compared against the other
+    # the second selective import silently wins wherever the two meet
     # (buddhafinger's core.commands Command enum and core.normal's Command
-    # struct, found by #4909): the ticket's own words for the error this
-    # must be are a guess, so only "Conflicting" and both files are checked.
+    # struct): the wording of the error this
+    # must be is a guess, so only "Conflicting" and both files are checked.
     kinds_dir = tmp_path / "dup_kinds"
     kinds_dir.mkdir()
     files = {
@@ -577,10 +577,10 @@ def twins_with_a_method_of_one_name_coexist(compiler, tmp_path):
     assert _run(compiler, tmp_path, {"ta": TA, "ea": EA, "t": t}) == 47
 
 
-# AGAST #4963 (LANGUAGE_SPEC §15.3, option b): a non-`pub` struct, enum or
+# (LANGUAGE_SPEC §15.3, option b): a non-`pub` struct, enum or
 # type alias is private to its file, as a non-`pub` fn is (§15.2): it is in no
 # importer's namespace, so it never conflicts with an importer's own type of
-# its name, nor with another import's private one.  Found by #4913:
+# its name, nor with another import's private one.  E.g.
 # buddhafinger core/picker.ritz's private `struct Hit` beside core/editor.ritz's,
 # which imports picker for `Picker` alone.
 PA = """\

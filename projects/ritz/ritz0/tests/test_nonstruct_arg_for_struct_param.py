@@ -115,7 +115,7 @@ def test_a_non_struct_arg_for_a_struct_param_is_refused(compile_with, name, comp
     program = HEADER + marked.replace("$", "", 1) + "\n"
     line = 1 + HEADER.count("\n") + at
     batch = getattr(compile_with, "batch_compile", None)
-    got = batching.refused(compiler, program, batch) if batch else None  # AGAST #2806
+    got = batching.refused(compiler, program, batch) if batch else None
     if got is not None:
         out = got[0]
     else:

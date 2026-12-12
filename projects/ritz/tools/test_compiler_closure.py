@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import compiler_closure
 
-pytestmark = pytest.mark.integration  # every test starts a process (AGAST #4092)
+pytestmark = pytest.mark.integration  # every test starts a process
 
 RITZ = "projects/ritz"
 TREE = {

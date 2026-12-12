@@ -164,12 +164,12 @@ RUNS["generic_body_twice"] = PRELUDE.replace(
     "    if row<i32>(1) != 6\n        return 1\n    if row<i64>(1) != 6\n        return 2\n"
     "    if calls != 2\n        return 9\n    return 0\n")
 
-# AGAST #2410: a `for` over a row walks it where it is, here in the call's temporary.
+# A `for` over a row walks it where it is, here in the call's temporary.
 RUNS.update({f"{root}_for": _prog(_walk(call)) for root, call in BY_VALUE.items()})
-# AGAST #2517: a whole row into a `let`, from each root.
+# A whole row into a `let`, from each root.
 RUNS.update({f"{root}_whole_row": _prog(_reads(call)["whole_row"])
              for root, call in BY_VALUE.items()})
-# Through a call returning `*R`: every read, and the row a `for` walks (#2426).
+# Through a call returning `*R`: every read, and the row a `for` walks.
 RUNS.update({f"pointer_call_{shape}": _prog(body)
              for shape, body in _reads("mkp()").items()})
 RUNS["pointer_call_for"] = _prog(_walk("mkp()"))

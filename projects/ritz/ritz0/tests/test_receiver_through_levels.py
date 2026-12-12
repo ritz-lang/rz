@@ -170,10 +170,10 @@ HOLDERS = {
     "global_ptr_ptr_read": (_main("    G = @&q\n    G.get()\n", "var G: **C = null\n\n"), 1),
     "global_ptr_ptr_store": (_main("    G = @&q\n    G.set(3)\n    c.x\n", "var G: **C = null\n\n"), 3),
     "global_shared_ptr_read": (_main("    G = @q\n    G.get()\n", "var G: @*C = null\n\n"), 1),
-    # An `@C` / `@&C` global holds the `ptr` to its struct (#3093).
+    # An `@C` / `@&C` global holds the `ptr` to its struct.
     "global_shared_read": (_main("    G = @c\n    G.get()\n", "var G: @C = null\n\n"), 1),
     "global_mut_store": (_main("    G = @&c\n    G.set(3)\n    c.x\n", "var G: @&C = null\n\n"), 3),
-    # `G = @&c` stored the `ptr` into the global's i64 (#2399).
+    # `G = @&c` stored the `ptr` into the global's i64.
     "global_ptr_of_an_address_store": (_main("    G = @&c\n    G.set(3)\n    c.x\n", "var G: *C = null\n\n"), 3),
     "element_ptr_ptr_store": (_main("    var a: [1]**C = [@&q]\n    a[0].set(3)\n    c.x\n"), 3),
     "element_of_a_pointer_store": (_main("    var r: **C = @&q\n    g(@&r)\n    c.x\n", "fn g(a: ***C)\n    a[0].set(3)\n\n"), 3),
@@ -224,7 +224,7 @@ HOLDERS |= {
                           "    var q: *C = @&c\n    var r: **C = @&q\n    r.swap(@&e)\n    q.x * 10 + r.rd()\n", 33),
     "self_is_a_shared_ptr": (KEEPS_THE_POINTER + "fn g(p: @*C) -> i32\n    p.sh()\n\n"
                              "pub fn main() -> i32\n    var c = C { x: 3 }\n    var q: *C = @&c\n    g(@q)\n", 3),
-    # The `**C` a global or an array element holds is that `self` (#2404).
+    # The `**C` a global or an array element holds is that `self`.
     "self_is_a_global_ptr_ptr": (KEEPS_THE_POINTER + "var G: **C = null\n\npub fn main() -> i32\n    var c = C { x: 1 }\n"
                                  "    var e = C { x: 3 }\n    var q: *C = @&c\n    G = @&q\n    G.swap(@&e)\n    q.x * 10 + G.rd()\n", 33),
     "self_is_an_element_ptr_ptr": (KEEPS_THE_POINTER + "pub fn main() -> i32\n    var c = C { x: 1 }\n    var e = C { x: 3 }\n"
@@ -256,22 +256,13 @@ MOVES = {
 }
 
 
-# ritz0 has none. All of ritz1's refuse, except #2316's and #2401's.
-# (`self_is_a_ptr_ptr` and `self_is_a_shared_ptr` run since #3071 lowered a
-# `self` at the levels it declares.)
-# (`chained_field` ran once #2391 returned a `-> @&T` call result as a `ptr`;
-# `chained_method`, through `mp() -> *C`, once #2883 named a `*S` link's impl;
-# `one_level_returned`, `h(q).set(3)`, once #2946 named a `*S` free call's.)
-# `chained_store` (#2295) runs since #3015 made an `@S` / `@&S` call result a place.
-# #2399's rows run since it lowered `@@C`, `@*S` fields and `-> @*S` / `**S` calls.
-# The global, element and `(*p)` rows and `global_shared_ptr_read` run since
-# #2404 (and the UFCS rows, until LARB R66 deleted UFCS, #3496/#3497).
+# No gaps: every row runs on all three compilers.
 RITZ1_GAPS = {}
 
 GAPS = {"ritz0": {}, "ritz1_bootstrap": RITZ1_GAPS, "ritz1": RITZ1_GAPS}
 
 
-# AGAST #3518: each table is one test per compiler, a row per case (test_table_rows.py).
+# Each table is one test per compiler, a row per case (test_table_rows.py).
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_receiver_through_levels(tmp_path, compiler):
     assert_runs(compiler, tmp_path, ROWS, GAPS[compiler])

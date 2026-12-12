@@ -44,9 +44,9 @@ struct P
 
 """
 
-# --- read side (#1553) -------------------------------------------------------
+# --- read side -------------------------------------------------------
 
-# The #1553 ticket's repro, verbatim.
+# The repro, verbatim.
 READ_REPRO = (
     STRUCT_P
     + """\
@@ -112,7 +112,7 @@ pub fn main() -> i32
     return (m.x as i64 + m.y as i64 + m.z) as i32
 """
 
-# --- store side (#1553 + #1555) ----------------------------------------------
+# --- store side ----------------------------------------------
 
 # A struct local stored into a global element.
 STORE_LOCAL = (
@@ -129,7 +129,7 @@ pub fn main() -> i32
 """
 )
 
-# The #1555 ticket's repro, verbatim: a deref'd reference param.
+# The repro, verbatim: a deref'd reference param.
 STORE_DEREF_1555 = """\
 struct D
     a: i64
@@ -181,7 +181,7 @@ pub fn main() -> i32
 """
 )
 
-# The #1553 ticket's second test, ritzunit shuffle_tests' shape: swap two
+# ritzunit shuffle_tests' shape: swap two
 # elements through a temporary. After the swap g[1] = {3, 4}, g[2] = {1, 2}.
 SWAP = (
     STRUCT_P
@@ -238,7 +238,7 @@ BROKEN_FORMS = {
 
 # --- forms that already worked, pinned against regression -------------------
 
-# Field access on a global struct array goes through emit_member_ptr (#190).
+# Field access on a global struct array goes through emit_member_ptr.
 FIELD_ACCESS = (
     STRUCT_P
     + """\
@@ -273,7 +273,7 @@ pub fn main() -> i32
 """
 )
 
-# Scalar global arrays keep #1504's width-specific path.
+# Scalar global arrays keep the width-specific path.
 SCALAR_GLOBAL = """\
 var g: [4]i32
 

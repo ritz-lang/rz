@@ -90,7 +90,7 @@ def test_netd_is_spawned_held_granted_aimed_then_started_on_its_home():
     _in_order(spawn, "if start", "proc_set_home(slot, home)", "proc_start(slot)")
     body = _fn_body(_code(NIC), "nic_msix_aim")
     _in_order(body, "msix_set_entry_to(", "msix_entry_dest(")
-    # An e1000e on plain MSI (#4895) has one message: re-aimed at netd's
+    # An e1000e on plain MSI has one message: re-aimed at netd's
     # home through its IRTE, MSI off meanwhile, the destination read back.
     _in_order(aim, "NicIrq.Msix(_, _) => nic_msix_aim(g.msix, g.vector, apic)",
               "NicIrq.Msi(m) => nic_msi_aim(m, apic)")

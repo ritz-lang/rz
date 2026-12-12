@@ -109,7 +109,7 @@ def the_len_field_of_a_string_slice_is_refused(kind):
                    no_field("String", "len"))  # §7.7 rule 5(a)
 
 
-# #2440's pin: a Span sliced through a pointer, read through `t[0]`.
+# 's pin: a Span sliced through a pointer, read through `t[0]`.
 @case(kind=sorted(KINDS))
 def a_span_slice_returned_by_value(kind):
     spelled, addr = KINDS[kind]
@@ -159,8 +159,8 @@ def a_span_of_bytes_needs_no_import(kind, form):
     return Run(NO_IMPORT.format(spelled=spelled, addr=addr, base=FORMS[form]), (32 * 10 + 7) % 256)
 
 
-# Into a Span slot a Vec slice is a view of what `p` points at, as on the value
-# (#2501): t[1] is v[2], 30.  ritz1 refused it, located.
+# Into a Span slot a Vec slice is a view of what `p` points at, as on the value:
+# t[1] is v[2], 30.  ritz1 refused it, located.
 INTO_SPAN = (f"{HEADER}fn f(p: {{spelled}}Vec<i32>) -> i32\n"
              "    let t: Span<i32> = {base}[1..3]\n    return (t[1] + t.len) as i32\n\n"
              f"pub fn main() -> i32\n{BOXES['Vec'][0]}    return f({{addr}}v)\n")
@@ -173,7 +173,7 @@ def a_vec_slice_into_a_span_is_a_view(kind, form):
 
 
 # An array doesn't slice, so neither does a pointer to one (R9 rule 6).  ritz0
-# says so located too (#2521, test_slice_only_three.py): its row was its own test.
+# says so located too (test_slice_only_three.py): its row was its own test.
 ARRAY = (f"{HEADER}fn f(p: *[4]i32) -> i32\n    let t = p[1..3]\n    return 0\n\n"
          "pub fn main() -> i32\n    var a: [4]i32 = [10, 20, 30, 40]\n    return f(@a)\n")
 
@@ -189,7 +189,7 @@ def ritz0_refuses_a_slice_through_a_pointer_to_an_array():
 
 
 # One level (R9 rule 5): `pp[lo..hi]` on a `**Vec` isn't the Vec's slice.  All
-# three refuse it, located (#2521, test_slice_only_three.py).
+# three refuse it, located (test_slice_only_three.py).
 DOUBLE = (f"{HEADER}fn f(pp: **Vec<i32>) -> i32\n    let t = pp[1..3]\n    return t[0]\n\n"
           f"pub fn main() -> i32\n{BOXES['Vec'][0]}    var p: *Vec<i32> = @v\n    return f(@p)\n")
 

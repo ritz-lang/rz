@@ -63,7 +63,7 @@ impl<T> Cell<T>
         return cell_get<T>(self)
 """
 
-# AGAST #2913: the move is in the generic impl's own method, at 6:16.
+# The move is in the generic impl's own method, at 6:16.
 CELL_METHOD = """\
 pub struct Cell<T>
     ptr: *T
@@ -99,7 +99,7 @@ impl S
         self.v.push(3 as u8)
 """
 
-# AGAST #4844: two calls make one instance, Vec<T>.get, reported at the first.
+# Two calls make one instance, Vec<T>.get, reported at the first.
 VEC_GET = f"""import ritzlib.gvec
 
 {DROP_T}
@@ -150,10 +150,10 @@ MOVE_OUT = "cannot move out of a reference"
 # derived from the source at run time by finding `marker` (a unique substring
 # of the offending line), so an edit above the site in span.ritz/string.ritz
 # shifts both the compiler's report and the expectation together instead of
-# redding the gate with a stale pin that looks like a regression (AGAST #4554).
+# redding the gate with a stale pin that looks like a regression.
 #
 # `notes` is the instantiation chain the error is followed by, innermost first
-# (AGAST #4844): each (file, marker, column, tail), located as the error is;
+# -- each (file, marker, column, tail), located as the error is;
 # `tail` is what follows "instantiated here", "(and N more)" for a deduped one.
 #
 # (main.ritz, extra files, the file the error belongs to, marker, column, message, notes)
@@ -268,7 +268,7 @@ def test_instance_error_names_its_module(compiler, case, tmp_path):
     found = [(f, w) for f, w, m in LOC.findall(out) if m.startswith(message)]
     assert found, f"{compiler}: {case} gave no located `{message}`:\n{out[-2000:]}"
     owner_path = owner if os.path.isabs(owner) else str(work / owner)
-    # ritz0 also reports gvec.ritz's own refusals (#2159): judge the one at `where`.
+    # ritz0 also reports gvec.ritz's own refusals: judge the one at `where`.
     at = [f for f, w in found if w == where]
     assert at, f"{compiler}: {case}, wanted {where}, got {found}"
     wrong = [f for f in at if not _same_file(f, owner_path, work)]

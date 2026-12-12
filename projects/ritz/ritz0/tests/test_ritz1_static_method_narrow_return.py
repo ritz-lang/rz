@@ -47,7 +47,7 @@ fn main() -> i32
 
 # Result used in a comparison and in arithmetic, not just returned.  The
 # param is i64 on purpose: narrowing a literal ARG into an i32 param is the
-# other half of the static arm's width bugs, tracked by AGAST #1733.
+# other half of the static arm's width bugs.
 COMPARE = """\
 struct S
     k: i32
@@ -110,7 +110,7 @@ def _build_and_run(compiler, tmp_path, src):
         proc = run_ritz0([str(path), "-o", str(ll)], cwd=tmp_path, env=env, timeout=300)
     else:
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary), str(path), "-o", str(ll)], cwd=tmp_path, env=env,
                               capture_output=True, text=True, timeout=300)

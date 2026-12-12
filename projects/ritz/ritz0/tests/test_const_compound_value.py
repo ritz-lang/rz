@@ -138,7 +138,7 @@ pub fn main() -> i32
         return 3
     return 1
 """,
-    # Not compound, but ritz0 rejected these literal kinds too (#1549); they
+    # Not compound, but ritz0 rejected these literal kinds too; they
     # take the same folding path now.
     "bool_and_char_literals": """\
 const B: bool = true
@@ -149,7 +149,7 @@ pub fn main() -> i32
         return (C as i32) - 62
     return 1
 """,
-    # An array type sized by a const (AGAST #2153): ritz1 parsed only a
+    # An array type sized by a const: ritz1 parsed only a
     # NUMBER there, so `[N]i32` killed the whole item.
     "used_as_array_size": """\
 const N: i32 = 2 + 1
@@ -193,8 +193,8 @@ pub fn main() -> i32
     return m[1][2] + g.cells[2]
 """,
     # A folded `+%` wraps to the const's declared width, as runtime
-    # arithmetic at that width would (AGAST #2154): ritz1 used to keep the
-    # unwrapped i64, so `M == 44` compared 300 with 44. Since LARB R63 plain
+    # arithmetic at that width would: keeping the
+    # unwrapped i64 would make `M == 44` compare 300 with 44. Since LARB R63 plain
     # `+` stops an overflowing const with a compile error.
     "wraps_to_width": """\
 const M: u8 = 200 +% 100
@@ -234,7 +234,7 @@ pub fn main() -> i32
         return 3
     return 1
 """,
-    # LARB R63 (#4050): the `%` forms are const-evaluable and wrap at the
+    # LARB R63: the `%` forms are const-evaluable and wrap at the
     # expression's inferred type. u64-shaped here, so a `+%` size wraps at 64
     # bits: 2^64-1 + 2 is 1, giving a one-element array.
     "wrapping_const_as_array_size": """\
@@ -283,7 +283,7 @@ pub fn main() -> i32
     return 1
 """,
     # A folded unsigned const zero-extends: 200 stays 200, not the i8
-    # pattern -56 (AGAST #2154, #2170).
+    # pattern -56.
     "unsigned_in_range_stays_positive": """\
 const M: u8 = 100 + 100
 
@@ -292,7 +292,7 @@ pub fn main() -> i32
         return 3
     return 1
 """,
-    # A plain literal unsigned const takes the same use-site path (#2170).
+    # A plain literal unsigned const takes the same use-site path.
     "unsigned_literal_stays_positive": """\
 const M: u8 = 200
 
@@ -301,7 +301,7 @@ pub fn main() -> i32
         return 3
     return 1
 """,
-    # A local inferred from an unsigned const keeps its unsignedness (#2170).
+    # A local inferred from an unsigned const keeps its unsignedness.
     "unsigned_const_into_inferred_local": """\
 const M: u8 = 200
 
@@ -312,7 +312,7 @@ pub fn main() -> i32
     return 1
 """,
     # A float const with an integer initializer converts the folded integer
-    # to the const's float type (AGAST #2155): ritz1 materialised it as an
+    # to the const's float type: ritz1 materialised it as an
     # i64 and used that as a double, which clang rejected.
     "float_from_negative_int": """\
 const F: f64 = -1
@@ -359,7 +359,7 @@ pub fn main() -> i32
         return 3
     return 1
 """,
-    # A float-literal initializer is the literal itself (AGAST #2176): ritz1
+    # A float-literal initializer is the literal itself: ritz1
     # materialised it as `add i64 0, 0` (the integer fold it doesn't have)
     # and compared that i64 as a double, which clang rejected.
     "float_literal": """\
@@ -481,7 +481,7 @@ def _compile(compiler, src, ll, cwd):
     if compiler == "ritz0":
         return run_ritz0([str(src), "-o", str(ll)], cwd=cwd, env=env, timeout=300)
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     return subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=cwd, env=env,
                           capture_output=True, text=True, timeout=300)
@@ -558,7 +558,7 @@ def test_ritz0_folded_const_is_wrapped_in_ir(tmp_path):
     assert "i8 44" in ir_text
 
 
-# Array lengths ritz1 cannot fold at parse time (AGAST #2153): a located error
+# Array lengths ritz1 cannot fold at parse time: a located error
 # at the `[`, never a silently zero-length array.  (line, col) of the `[`.
 RITZ1_UNFOLDABLE_ARRAY_SIZE = {
     "unknown_ident": (

@@ -32,8 +32,8 @@ RULE = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(RULE)
 
 # Every case in both tables is in the parity run: ritz1 parses the block-form
-# if-expression (AGAST #1613, the if_block_* entries) and the inline
-# `if c then a else b` form (AGAST #1753, if_bounded_by_comparison and
+# if-expression (the if_block_* entries) and the inline
+# `if c then a else b` form (if_bounded_by_comparison and
 # if_constant_arms), so no case is held back as unparseable.
 
 
@@ -112,16 +112,16 @@ RITZ1_EXTRA_REJECTED = {
                               "        RGB => 1\n"
                               "        BGR => 2", "x: i32, o: Order, w: i16"),
 }
-# Block-form if-expressions (AGAST #1613), measured against ritz0.  In a
-# typed slot a literal arm is the slot's type (AGAST #1445), so it does not
+# Block-form if-expressions, measured against ritz0.  In a
+# typed slot a literal arm is the slot's type, so it does not
 # widen the if past its other arm; an i64 arm still does.  An operand adopts
-# its sibling (LARB R21, AGAST #3112): `x + 1` is an i32, so that arm fits.
+# its sibling (LARB R21): `x + 1` is an i32, so that arm fits.
 _IF = "let n: {t} = if x > 0\n        {a}\n    else\n        {b}"
 RITZ1_EXTRA_REJECTED.update({
     "if_block_i64_arm":            (_IF.format(t="i32", a="x", b="five()"), None),
     # The i32 arm into a u8: the literal arm being a u8 does not hide it.
     "if_block_literal_arm_into_u8": (_IF.format(t="u8", a="x", b="0"), None),
-    # AGAST #4584: unary `-` / `~` carry the slot's width to the merge, but an
+    # Unary `-` / `~` carry the slot's width to the merge, but an
     # arm still has to fit: an i64 arm, or a literal arm too wide for the slot.
     "if_under_unary_neg_i64_arm":
         ("let n: i32 = -(if x > 0 then x else five())", None),
@@ -129,7 +129,7 @@ RITZ1_EXTRA_REJECTED.update({
         ("let n: u8 = -(if x > 0 then 300 else 1)", None),
 })
 
-# AGAST #1688: shapes ritz1 used to answer NARROW_UNKNOWN for.  Each one in
+# Shapes whose type must be read, not answered NARROW_UNKNOWN.  Each one in
 # both tables: the rejection proves the type is now read, the acceptance that
 # it is read right (not merely "wide").  _DECLS goes before the function.
 _DECLS = """\
@@ -177,7 +177,7 @@ RITZ1_EXTRA_REJECTED.update({
     "member_two_levels_i64": ("let n: i32 = q.i.v", _P + ", q: *Out", _DECLS),
 })
 RITZ1_EXTRA_ACCEPTED = {
-    # AGAST #4584: `-` and `~` are congruent mod 2**width like `+ - *`, so a
+    # `-` and `~` are congruent mod 2**width like `+ - *`, so a
     # merge below them is emitted at the slot's width and its literal arms
     # take it (ritz0 _arith_context_nodes, ritz1 narrow_congs_fit).
     "if_under_unary_neg_literal_arms":
@@ -219,7 +219,7 @@ RITZ1_EXTRA_ACCEPTED = {
                                  "        BGR => 1", None),
     "if_block_same_type_arms": (_IF.format(t="i32", a="x", b="SMALL32"), None),
     "if_block_constant_arms":  (_IF.format(t="u8", a="1", b="0"), None),
-    # AGAST #4219 (LARB R73): `*` is congruent mod 2**width, so the if below
+    # LARB R73: `*` is congruent mod 2**width, so the if below
     # it is still consumed at the slot's width and its literal arm is an i32.
     "if_block_under_congruent_operator":
         ("let n: i32 = 1 + (if x > 0 then x else 0) * x", None),

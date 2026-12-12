@@ -29,7 +29,7 @@ class FnSignature:
     is_extern: bool
     is_generic: bool
     type_params: List[str]
-    # §15.2 visibility (AGAST #3416). True for metadata cached before it was
+    # §15.2 visibility. True for metadata cached before it was
     # recorded, so an old entry never makes a call warn.
     is_pub: bool = True
 
@@ -65,7 +65,7 @@ class ConstMeta:
     name: str
     type: str
     value: Any  # Integer value, or list of integers for array constants
-    # A private const is not an export: the importer drops it (AGAST #5478).
+    # A private const is not an export: the importer drops it.
     # Older caches wrote every const here; they read back as `pub` so their
     # public consts keep working, and the source's next edit refreshes them.
     is_pub: bool = True

@@ -20,7 +20,7 @@ pytestmark = pytest.mark.batched
 
 # fetch is Ready with its argument on the first poll; main polls go once.
 _FETCH = "async fn fetch(x: i32) -> i32\n    x\n\n"
-# One poll: true with the value in `__result` (LARB R78, #3728); 99 if Pending.
+# One poll: true with the value in `__result` (LARB R78); 99 if Pending.
 _MAIN = ("pub fn main() -> i32\n    var f = go(7)\n    if future_poll(@&f)\n"
          "        return f.__result\n    99\n")
 
@@ -42,10 +42,10 @@ ROWS = {
     # the final state read only the body's tail, and it had none.
     "return_await": ("    return await fetch(x)\n", 7),
     "statement": ("    await fetch(x)\n    x + 2\n", 9),
-    # AGAST #1318: an untyped binding takes the poll's i32.  Its None type kept
+    # An untyped binding takes the poll's i32.  Its None type kept
     # `v` out of go$Future while the constructor still set it: "Unknown field v".
     "untyped_let": ("    let v = await fetch(x)\n    v + 1\n", 8),
-    # AGAST #3821: only a let whose value IS the await binds its result.  One
+    # Only a let whose value IS the await binds its result.  One
     # nested in the value took `v` as its result var, so the state stored the
     # bare 7 in `v` and the `+ 1` was never evaluated.
     "let_await_plus_one": ("    let v = (await fetch(x)) + 1\n    v\n", 8),
@@ -61,7 +61,7 @@ def test_ritz0_await_point_yields_its_value(tmp_path, name):
     assert _run("ritz0", None, tmp_path, name, program) == want
 
 
-# AGAST #3821: a let around an await runs once.  The body's own let runs in its
+# A let around an await runs once.  The body's own let runs in its
 # await's state; one in an arm runs in the final state, which re-walks the arm
 # (a second run answers 27).
 _BUMP = "var CALLS: i32 = 0\n\nfn bump() -> i32\n    CALLS = CALLS + 1\n    0\n\n"

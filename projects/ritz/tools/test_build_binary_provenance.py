@@ -162,7 +162,7 @@ def test_repro_c_matching_sig_does_not_forgive_binary_built_from_other_content(p
     src = main_src(pkg)
     t = binary(pkg).stat().st_mtime + 60
     os.utime(src, (t, t))
-    # Plant it wherever either compiler would look (AGAST #1807 namespaces).
+    # Plant it wherever either compiler would look (namespaces).
     for compiler in ("ritz0", "ritz1_bootstrap"):
         sig = sig_path_for(src, compiler)
         sig.parent.mkdir(parents=True, exist_ok=True)
@@ -183,7 +183,7 @@ def test_control_edit_with_newer_mtime_rebuilds(built42):
 
 
 # ---------------------------------------------------------------------------
-# The fast path must still exist, and must say what it did (#1360 rule).
+# The fast path must still exist, and must say what it did.
 # ---------------------------------------------------------------------------
 
 
@@ -394,15 +394,15 @@ def test_unit_missing_binary_is_stale(linked):
 
 
 # ---------------------------------------------------------------------------
-# AGAST #1499: concurrent builds into one output path (two worktrees or
+# concurrent builds into one output path (two worktrees or
 # overlay roots that reach the same package through a symlink).
 #
-# The manifest used to hash `bin_path` as it was on disk when the manifest
-# was written. If another build's link landed between this build's link and
-# its manifest, the manifest certified the OTHER build's binary as built
+# The manifest must not hash `bin_path` as it is on disk when the manifest
+# is written. If another build's link lands between this build's link and
+# its manifest, the manifest would certify the OTHER build's binary as built
 # from THIS build's sources, and every later cached build of this tree
-# served it as "up to date" (`--no-cache` skips the fast path, which is why
-# it looked like a cache bug). The manifest must record the binary this
+# would serve it as "up to date" (`--no-cache` skips the fast path, which is
+# why it would look like a cache bug). The manifest must record the binary this
 # build linked, so a foreign binary on disk never matches it.
 # ---------------------------------------------------------------------------
 

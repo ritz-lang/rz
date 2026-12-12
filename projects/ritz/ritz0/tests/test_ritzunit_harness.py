@@ -81,7 +81,7 @@ def test_on_built_is_called_between_the_build_and_the_run(tmp_path, monkeypatch)
 
 # Every test builds and runs a binary.
 
-# AGAST #1909: every test below runs both sequentially and under `-j 4`, so
+# Every test below runs both sequentially and under `-j 4`, so
 # crash, timeout and output attribution are pinned for the pool too. This is
 # the `-j` value `_run` and test_runner add to every run (None: no `-j`).
 _jobs = None

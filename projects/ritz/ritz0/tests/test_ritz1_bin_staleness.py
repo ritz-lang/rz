@@ -52,10 +52,10 @@ TARGET_TEST = "tests/test_ritz1_parse_errors.py::test_trailing_garbage_is_not_si
 # --- The mutation ------------------------------------------------------------
 # The parser rejects trailing garbage by setting `p.error` (module_require_eof),
 # and main.ritz's `parse_tokens` turns that into a non-zero exit.  The mutant
-# ignores the error and keeps the partial module, which is the #1301 regression:
+# ignores the error and keeps the partial module:
 # trailing garbage is swallowed and ritz1 exits 0.
 #
-# The site is in main.ritz because nothing imports main (AGAST #1895).  The
+# The site is in main.ritz because nothing imports main.  The
 # rebuild is then main.ll + main.o + a relink (~2 s).  The previous site,
 # parser_gen.ritz, recompiled 10 dependent modules (110-340 s).
 # `test_mutation_site_is_a_leaf_module` keeps it that way.
@@ -76,7 +76,7 @@ MUTATION_TO = (
 # `FIXTURE_NEW` must match conftest.py's `_ritz1_stale` exactly; if it stops
 # matching, this test fails loudly rather than quietly testing nothing.
 FIXTURE_FILE = "conftest.py"
-FIXTURE_NEW = "    return True  # make decides freshness from mtimes (#1322)\n"
+FIXTURE_NEW = "    return True  # make decides freshness from mtimes\n"
 FIXTURE_OLD = "    return not RITZ1_BIN.exists()\n"
 
 # Directories that are pure build noise or would make the copy enormous.

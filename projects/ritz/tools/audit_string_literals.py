@@ -62,7 +62,7 @@ REPO_ROOT = RITZ_ROOT.parent.parent                       # workspace root
 
 CALL_SIG: dict[str, dict[int, str]] = {
     # io.ritz -- C-string sinks expect *u8.  Only a `*u8` that is already
-    # data belongs here; a literal goes to eprints/eprintln (AGAST #4683).
+    # data belongs here; a literal goes to eprints/eprintln.
     "eprints_cstr":  {0: "c"},
     "eprintln_cstr": {0: "c"},
     "print_cstr":    {0: "c"},

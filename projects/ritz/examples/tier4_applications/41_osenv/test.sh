@@ -1,6 +1,6 @@
 #!/bin/bash
 # Golden tests for osenv (examples/tier4_applications/41_osenv) — the
-# idiomatic ritzlib.os.env API (AGAST #1462).
+# idiomatic ritzlib.os.env API.
 #
 # Run by scripts/regression.sh once per compiler, with CWD=pkg_dir and
 # ./osenv linked to that compiler's build, so passing here under every stage

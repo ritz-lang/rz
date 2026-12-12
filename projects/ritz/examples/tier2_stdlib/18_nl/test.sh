@@ -19,7 +19,7 @@ got=$(printf 'only\n' | ./nl)
 got=$(printf '' | ./nl)
 [[ -z "$got" ]] || fail "empty: got '$got'"
 
-# --- argument parsing (ritzlib.argspec, AGAST #1490) ---
+# --- argument parsing (ritzlib.argspec) ---
 # usage_error WANT CMD...: CMD must exit 1 with exactly WANT on stderr.
 usage_error() {
   local want=$1 rc=0 err; shift
@@ -34,9 +34,9 @@ got=$(printf 'x\n\ny\n' | ./nl -ba --number-width=2 -n ln)
 usage_error "nl: invalid number 'abc'" ./nl -w abc
 usage_error "nl: invalid body style" ./nl -b x
 
-# --- -w wider than any fixed buffer (AGAST #4136) ---
-# The padding used to be built in a 32-byte stack buffer; -w 100000
-# overran it and crashed.  Each -n format pads differently, and the blank
+# --- -w wider than any fixed buffer ---
+# The padding must not live in a fixed stack buffer: -w 100000 would
+# overrun it and crash.  Each -n format pads differently, and the blank
 # line takes the unnumbered-prefix path.
 W=100000
 for fmt in rn ln rz; do

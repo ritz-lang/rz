@@ -39,7 +39,7 @@ BUILD_PY = RITZ_ROOT / "build.py"
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-import exec_tmpdir  # noqa: E402  (AGAST #3704)
+import exec_tmpdir  # noqa: E402
 
 
 def discover(test_dir: Path) -> list[Path]:
@@ -115,7 +115,7 @@ def main(argv: list[str] | None = None, run=run_file) -> int:
     args = ap.parse_args(argv)
 
     # The suites build binaries under the temp dir and run them: a noexec
-    # /tmp is the host's fault, not a red suite (#3704).
+    # /tmp is the host's fault, not a red suite.
     try:
         exec_tmpdir.ensure_exec_tmpdir(out=sys.stdout)
     except exec_tmpdir.SetupError as e:

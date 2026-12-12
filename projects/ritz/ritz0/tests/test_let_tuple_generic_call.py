@@ -33,7 +33,7 @@ from test_ritz1_struct_destructure import _refused
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
 # LARB R67: every program here destructures a named struct, refused on ritz1
-# and ritz1 since #3500 (ritz0 since #3499).
+# and ritz1 (and ritz0).
 COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 
@@ -87,7 +87,7 @@ def _in_generic(ty, a, b, check):
     return (PRELUDE + "fn sum<T>(a: T, b: T) -> T\n"
             "    let (u, v) = mk<T>(a, b)\n"
             # Through a local; the direct `mk<T>(u, v).flip()` is a chained_*
-            # row (AGAST #2784).
+            # row.
             "    var p: Pair<T> = mk<T>(u, v)\n"
             "    let (s, t) = p.flip()\n"
             "    return s + t + u + v\n\n"
@@ -98,16 +98,16 @@ def _in_generic(ty, a, b, check):
 
 
 def _chained(ty, a, b, check):
-    # AGAST #2784: a method called directly on a generic call's result, with
+    # A method called directly on a generic call's result, with
     # no local in between. ritz1 refused it ("can't tell which struct this
-    # destructures"); ritz0 accepted it since #2593.
+    # destructures"); ritz0 accepted it.
     return (PRELUDE + "pub fn main() -> i32\n"
             f"    let (a, b) = mk<{ty}>({b}, {a}).flip()\n"
             f"    if {check}\n        return 0\n    return 1\n")
 
 
 def _chained_in_generic(ty, a, b, check):
-    # AGAST #2784: the same, inside a generic body, where the type argument is
+    # The same, inside a generic body, where the type argument is
     # the enclosing fn's own T (the ticket's `mk<T>(u, v).flip()`).
     return (PRELUDE + "fn sum<T>(a: T, b: T) -> T\n"
             "    let (u, v) = mk<T>(a, b)\n"
@@ -126,7 +126,7 @@ def _chained_in_generic(ty, a, b, check):
 
 
 def _chained_other_struct(ty, a, b, check):
-    # AGAST #2784: the method returns a struct other than its receiver's, so
+    # The method returns a struct other than its receiver's, so
     # the destructure must be named by the method's return, not the receiver.
     return (PRELUDE + "struct Tagged<T>\n    k: i32\n    v: T\n\n"
             "impl<T> Pair<T>\n"

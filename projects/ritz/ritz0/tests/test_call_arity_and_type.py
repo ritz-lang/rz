@@ -143,12 +143,12 @@ OPTION_SV = "parameter `v` is declared `StrView` but its argument is a `Option$S
 REFUSED = {
     "free_too_many": ("    return @add(1, 2, 3)", ARITY.format(f="add", n=3, m=2)),
     "free_too_few": ("    return @add(1)", ARITY.format(f="add", n=1, m=2)),
-    # test_async_echo's shape (#1371): a format string and its values.
+    # test_async_echo's shape: a format string and its values.
     "ritzlib_too_many": ('    @prints("x %d", i, i)', ARITY.format(f="prints", n=3, m=1)),
     "generic_too_many": ("    return @id<i32>(1, 2)", ARITY.format(f="id$i32", n=2, m=1)),
-    # test_level18's shape (#1371): a `*u8` where prints takes a StrView.
+    # test_level18's shape: a `*u8` where prints takes a StrView.
     "pointer_into_strview": ("    prints(@p)", WRONG.format(n=1, f="prints")),
-    # A `c"..."` literal says what to write instead (R62, AGAST #3440).
+    # A `c"..."` literal says what to write instead (R62).
     "cstring_into_strview": ('    sv(@c"x")', 'a `c"..."` literal is a `*u8`, not a `StrView`: '
                              'write a plain `"..."` literal'),
     "other_pointer_into_struct": ("    byval(@pt)", WRONG.format(n=1, f="byval")),
@@ -157,7 +157,7 @@ REFUSED = {
     "struct_into_int": ("    g(@s)", WRONG.format(n=1, f="g")),
     "struct_into_float": ("    fl(@s)", WRONG.format(n=1, f="fl")),
     "second_argument": ("    add(1, @s)", WRONG.format(n=2, f="add")),
-    # Through a fn pointer (#3333): counted and kinded as a direct call is.
+    # Through a fn pointer: counted and kinded as a direct call is.
     "fn_pointer_too_many": ("    let f: fn(i32) -> i32 = inc\n    return @f(1, 2)", ARITY.format(f="f", n=2, m=1)),
     "fn_pointer_too_few": ("    let f: fn(i32) -> i32 = inc\n    return @f()", ARITY.format(f="f", n=0, m=1)),
     "fn_pointer_struct_into_int": ("    let f: fn(i32) -> i32 = inc\n    return f(@s)", WRONG.format(n=1, f="f")),
@@ -166,14 +166,14 @@ REFUSED = {
     "nameless_too_many": ("    return @pick()(1, 2)", ARITY.format(f="<expression>", n=2, m=1)),
     "nameless_field_too_many": ("    return (@hh.f)(1, 2)", ARITY.format(f="<expression>", n=2, m=1),
                                 "fn via_field(hh: HH) -> i32\n"),
-    # A `*[N]T` local or field of another element than u8 / i8 (AGAST #3349):
+    # A `*[N]T` local or field of another element than u8 / i8:
     # ritz1 passed the pointer's i64 where the %StrView goes, and clang refused.
     "array_pointer_wrong_elem_into_strview": ("    let pa: *[7]i32 = pi\n    return sv(@pa)", WRONG.format(n=1, f="sv"),
                                               "fn sv_i32(pi: *[7]i32) -> i64\n"),
     "array_pointer_field_wrong_elem_into_strview": ("    return sv(@c.pi)", WRONG.format(n=1, f="sv"),
                                                     "fn sv_field(c: C) -> i64\n"),
-    # print / eprint take one string literal, nothing else (AGAST #3933,
-    # LANGUAGE_SPEC's expect-error): refused at the argument, or at the call
+    # print / eprint take one string literal, nothing else
+    # (LANGUAGE_SPEC's expect-error): refused at the argument, or at the call
     # when there isn't exactly one.  ritz1 printed nothing for a non-literal.
     "print_non_literal": ('    let v = "hi"\n    print(@v)', PRINT.format(f="print")),
     "eprint_non_literal": ("    eprint(@p)", PRINT.format(f="eprint")),
@@ -188,7 +188,7 @@ REFUSED = {
                                  "fn opt_static(o: OS) -> i32\n"),
 }
 
-# ritz0 raises IndexError on these (#3319).
+# ritz0 raises IndexError on these.
 REFUSED_RITZ1 = {
     "method_too_many": ("    return @s.get(1, 2)", ARITY.format(f="get", n=3, m=2)),
     "method_too_few": ("    return @s.get()", ARITY.format(f="get", n=1, m=2)),
@@ -219,7 +219,7 @@ def _refused(compile_with, compiler, name, marked, message, extra=""):
         program = HEADER + body + tail
     line = 1 + before.count("\n") + at
     batch = getattr(compile_with, "batch_compile", None)
-    got = batching.refused(compiler, program, batch) if batch else None  # AGAST #2806
+    got = batching.refused(compiler, program, batch) if batch else None
     if got is not None:
         out = got[0]
     else:
@@ -267,7 +267,7 @@ LEGAL = {
     "array_into_span": "    var a: [7]i32\n    return span_len(@a) as i32",
     "array_into_strview": "    var b: [7]u8\n    return sv(b) as i32",
     "array_addr_into_strview": "    var b: [7]u8\n    return sv(@b) as i32",
-    # ritz0 makes a StrView of a `*[N]u8` local, param or field (AGAST #3335):
+    # ritz0 makes a StrView of a `*[N]u8` local, param or field:
     # ritz1 passed the pointer's i64 where the %StrView goes, and clang refused.
     "array_pointer_into_strview": "    var b: [7]u8\n    let pb: *[7]u8 = @b\n    return sv(pb) as i32",
     "array_pointer_param_into_strview": "    var b: [7]u8\n    return sv_of(@b) as i32",
@@ -276,7 +276,7 @@ LEGAL = {
 
 
 # A `:&` local reads as the struct it borrows: into an i64 it's the wrong type
-# as a struct value is.  Into a by-value struct of another type it's #3294's
+# as a struct value is.  Into a by-value struct of another type it's the
 # "another struct", said once in its words.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
@@ -296,7 +296,7 @@ def test_a_lent_struct_of_another_type_is_another_struct(compile_with, compiler)
 
 
 # A `fn(..)` type names no params: ritz1 numbers the one the argument missed
-# (#3348).  ritz0 spells the rest in llvmlite's types.
+# ritz0 spells the rest in llvmlite's types.
 NAMELESS_KIND = {
     "fn_pointer": ("    let f: fn(i32) -> i32 = inc\n    return f(@s)", "f"),
     "nameless": ("    return pick()(@s)", "<expression>"),
@@ -330,8 +330,8 @@ def test_a_pointer_to_the_same_struct_is_not_a_wrong_type(compile_with, compiler
     assert "has the wrong type" not in out, out[-1000:]
 
 
-# `syscallN(num, a1..aN)` takes N+1, counted like any call (#3334): ritz0's
-# builtin used to pass whatever it got.  It is a ritzlib.sys fn now (#3397).
+# `syscallN(num, a1..aN)` takes N+1, counted like any call: it is a ritzlib.sys fn,
+# not a builtin that passes whatever it gets.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_syscall_is_counted(compile_with, compiler):

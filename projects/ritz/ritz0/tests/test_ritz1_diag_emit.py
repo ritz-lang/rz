@@ -37,7 +37,7 @@ _CANNOT = "ritz1 cannot emit: "
 # name -> (source, "line:col", message, extra ritz1 args)
 ROWS = {
     # emit_ir_error_begin / _end: a payload variant used bare (a name nothing
-    # declares is Sema's "Unknown identifier: x" since AGAST #4595)
+    # declares is Sema's "Unknown identifier: x")
     "unknown_identifier": (
         _PAYLOAD_E + "fn main() -> i32\n    let e: E = A\n    0\n",
         "6:16", _CANNOT + "unknown identifier 'A'", []),
@@ -51,14 +51,14 @@ ROWS = {
         "fn main() -> i32\n    let a: [3]i32 = [1, 2, 3]\n    let b: i64 = a\n    0\n",
         "3:18", "a whole array is not a value here (index it, copy it into an array "
         "of the same type, or take its address with @)", []),
-    # emit_qualified_variant_error_sv (a miscounted `E.B(3)` is payload_count's
-    # since AGAST #4153; a generic enum's qualified value still lands here)
+    # emit_qualified_variant_error_sv (a miscounted `E.B(3)` is payload_count's;
+    # a generic enum's qualified value still lands here)
     "qualified_variant": (
         _SLOT + "fn main() -> i32\n    let a: Slot<i32> = Slot.Full(3)\n    0\n",
         "6:24", "'Slot.Full' is a variant of a generic enum: a qualified generic enum "
         "value is not supported (ritz0 rejects it too); write the unqualified form, "
         "e.g. Some(x) / Ok(x) / None", []),
-    # emit_payload_count_error, at the first value (AGAST #4153)
+    # emit_payload_count_error, at the first value
     "payload_count": (
         _PAYLOAD_E + "fn main() -> i32\n    let a: E = E.B(3)\n    0\n",
         "6:20", "variant `B` takes 0 payload value(s), got 1", []),
@@ -140,7 +140,7 @@ def _row_failure(binary, tmp_path, name):
 def test_emitter_errors_are_located_by_diag(request, tmp_path, compiler):
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     failures = [f for f in (_row_failure(binary, tmp_path, n) for n in sorted(ROWS)) if f]
     assert not failures, f"{compiler}:\n" + "\n\n".join(failures)

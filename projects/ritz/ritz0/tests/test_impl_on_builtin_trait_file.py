@@ -39,7 +39,7 @@ pytestmark = pytest.mark.integration
 # name -> (program, exit code).  A trait `Pick`/`Size`/`Truth`/`Zero` is
 # declared here, so this file is the trait's file.
 ROWS = {
-    # AGAST #4946: the method's result is typed through the primitive
+    # The method's result is typed through the primitive
     # receiver, so a method chained onto it resolves: on a bounded type
     # param at i64 (`a.rank(@b).is_lt()`, T: Rank) and on an i64 local in a
     # bare condition.

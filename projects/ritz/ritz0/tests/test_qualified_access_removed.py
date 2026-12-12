@@ -47,8 +47,8 @@ REJECTED = {
     "plain_import": (
         "import pkg.aa\n\nfn main() -> i32\n    aa::f()\n", "aa::f", "4:5"),
     # An alias exists in the file, but not this one (was a NameError).
-    # AGAST #1624: the qualifier IS an `import ... as` alias. ritz0 used to
-    # rewrite this to `f()` and compile it.
+    # The qualifier IS an `import ... as` alias. It is not
+    # rewritten to `f()` and compiled.
     "aliased_import": (
         "import pkg.aa as aa\n\nfn main() -> i32\n    aa::f()\n", "aa::f", "4:5"),
     "unknown_qualifier_beside_alias": (
@@ -97,8 +97,8 @@ def test_every_compiler_refuses_qualified_access(ritz1_bin, tmp_path, compiler, 
     assert not ll.exists(), f"{compiler} left an .ll behind:\n{out}"
     assert "Traceback" not in out, out
     # Every compiler points at the `a::b` itself, not the item holding it, and
-    # says why (AGAST #2600: ritz1 used to report only `cannot parse item
-    # starting at 'fn main'`).
+    # says why, not only `cannot parse item
+    # starting at 'fn main'`.
     sep = "" if compiler == "ritz0" else "error: "
     assert f"main.ritz:{where}: {sep}`{text}`: `::` was removed in RERITZ" in out, out
 

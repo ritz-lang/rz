@@ -169,7 +169,7 @@ class TestClassifyTestFile:
 
     def test_skips_only_is_not_empty(self, buildpy):
         # A file whose only tests could not run (a missing reference program)
-        # ran tests; it is not a file with no [[test]] (#5231).
+        # ran tests; it is not a file with no [[test]].
         assert buildpy.classify_test_file(0, "0 passed, 0 failed, 2 skipped\n") == ("pass", 0, 0)
 
     def test_assertion_failure(self, buildpy):

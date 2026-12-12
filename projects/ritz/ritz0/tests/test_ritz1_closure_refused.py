@@ -32,7 +32,7 @@ ROWS = dict(
 
 def _compile(compiler, tmp_path, src):
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     (tmp_path / "main.ritz").write_text(src)
     ll = tmp_path / "main.ll"

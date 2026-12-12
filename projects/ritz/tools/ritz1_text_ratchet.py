@@ -150,8 +150,8 @@ def main(argv: list[str] | None = None) -> int:
     measured = measure(args.src)
     baseline = load(args.baseline)
     # The first --update has no baseline to be held to: it writes the tree's
-    # counts.  Likewise a column no baseline row has yet (one just added, as
-    # u8_locals was by AGAST #5044): its first --update seeds it.  A plain
+    # counts.  Likewise a column no baseline row has yet (one just added):
+    # its first --update seeds it.  A plain
     # check still pins an unseeded column at 0.
     held = COLUMNS
     if args.update:

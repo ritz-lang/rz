@@ -86,7 +86,7 @@ def scalar_gap(arms: Sequence[rast.MatchArm], constants: Collection[str]) -> Lis
     return [CATCH_ALL]
 
 
-# --- Reachability (LARB R13, AGAST #2349) -----------------------------------
+# --- Reachability (LARB R13) -----------------------------------
 #
 # Arms are tried top to bottom and the first that matches wins, so an arm no
 # value can reach is an error at that arm, naming the arm that covers it. That

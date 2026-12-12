@@ -17,7 +17,7 @@ import pytest
 
 from ritz0_inproc import run_ritz0
 
-# Every test compiles with ritz0 (AGAST #1805).
+# Every test compiles with ritz0.
 pytestmark = pytest.mark.integration
 
 

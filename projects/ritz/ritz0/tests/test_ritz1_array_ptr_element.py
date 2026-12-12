@@ -357,7 +357,7 @@ SHAPES = {
 _runs("element_shape", SHAPES)
 
 
-# AGAST #2376: an element of a `[N]**T` is a `**T`, and `**b[i]` is a T: two
+# An element of a `[N]**T` is a `**T`, and `**b[i]` is a T: two
 # bytes here, where ritz1 took 8 and the store overwrote x[1].  `@a[i]` with
 # `a: [N]*T` is the same `**T`.
 _B = "    var q: *i16 = @x[0]\n    var b: [2]**i16\n    b[1] = @q\n"
@@ -401,7 +401,7 @@ _runs("pointer_to_pointer_element", POINTER_TO_POINTER)
 
 
 # The new stride mustn't reach here: `q - p` scaled q as if it were a count.
-# AGAST #2928: the distance is in elements (LANGUAGE_SPEC §7.1 "Pointer
+# The distance is in elements (LANGUAGE_SPEC §7.1 "Pointer
 # difference"), on all three compilers: `@x[2] - @x[0]` is 2, not 4 bytes.
 DIFFERENCES = {
     "two_elements": "    a[0] = @x[2]\n    return (a[0] - a[1]) as i32\n",
@@ -428,8 +428,7 @@ ROWS.extend(Row(_id("literal_has_to_fit_the_pointee", target), tuple(COMPILERS),
             for target in ["*a[1]", "a[1][1]", "*(a[1] + 1)"])
 
 
-# The chain through `c[i][j]`, `*(c[i] + j)`.  ritz0 segfaulted (#2380) until
-# #2968 took an element that's a `*N` for a raw buffer.
+# The chain through `c[i][j]`, `*(c[i] + j)`, where an element is a `*N` for a raw buffer.
 _INDEXED_SETUP = (
     "struct N\n    m: i64\n    b: [2]*i16\n\npub fn main() -> i32\n" + _X
     + "    var n: [2]N\n    n[1].b[1] = @x[0]\n    var c: [2]*N\n    c[1] = @n[0]\n")
@@ -442,7 +441,7 @@ _INDEXED_ELEMENT = {
 _runs("element_of_indexed_element", {f: _INDEXED_SETUP + b for f, b in _INDEXED_ELEMENT.items()})
 
 
-# AGAST #2379: `a[i][j]` is `*(a[i] + j)`, so `@a[i][j]` is `a[i] + j`, a `*T`.
+# `a[i][j]` is `*(a[i] + j)`, so `@a[i][j]` is `a[i] + j`, a `*T`.
 # ritz0 took the address of the `[N]*T` slot j (typed) or failed at clang
 # (inferred); ritz1 said "cannot take address".  a[1] points at x[0], so
 # `@a[1][1]` is x[1].  A 2-D array's `@b[i][j]` is still its own slot.
@@ -476,7 +475,7 @@ def _refused_at(test: str, program: str, message: str, where: tuple, compilers=C
 
 
 # A range isn't an element, so it has no address either.  ritz0 refused it with
-# a NotImplementedError traceback (#3088), the ritz1s in words.
+# a NotImplementedError traceback, the ritz1s in words.
 _refused_at("address_of_element_slice_is_refused", _x("    let r = @a[1][0..2]\n    return 0\n"),
             ELEMENT_NOT_SLICED, (9, 14))
 
@@ -485,10 +484,10 @@ _refused_at("an_element_is_not_sliced", _x("    let r = a[1][0..2]\n    return 0
             ELEMENT_NOT_SLICED, (9, 13))
 
 
-# AGAST #3088: `@x[lo..hi]` on any other place refuses as `x[lo..hi]` does, at
+# `@x[lo..hi]` on any other place refuses as `x[lo..hi]` does, at
 # the place, where ritz0 raised NotImplementedError.  ritz1 said "unknown
-# expression kind" or "cannot take address", unlocated (AGAST #3145).  An i32
-# field is "this", as ritz1 words it; ritz0 called it "a struct" (AGAST #3146).
+# expression kind" or "cannot take address", unlocated.  An i32
+# field is "this", as ritz1 words it; ritz0 called it "a struct".
 _ADDR_H = "struct H\n    a: [2]*i16\n    p: *i16\n    k: i32\n\n"
 ADDR_OF_SLICE = {
     "array_local": ("", "    let r = @x[0..2]\n", "an array can't be sliced"),
@@ -520,7 +519,7 @@ ROWS.append(Row("an_element_slice_is_not_a_store_target", tuple(COMPILERS),
 
 _FOR_G = "var g: [2]*i16\n\n"
 _FOR_H = "struct H\n    a: [2]*i16\n\n"
-# AGAST #2375: `for p in` a global or a field binds what the element points at,
+# `for p in` a global or a field binds what the element points at,
 # so `*p` reads 2 bytes.  x[1] is in the 8 a wide load would take.
 FOR_OVER = {
     "global": _x(
@@ -534,14 +533,14 @@ FOR_OVER = {
 
 _runs("a_loop_binding_knows_its_pointee", FOR_OVER)
 
-# AGAST #2542 (was a #2377 known gap): `let c = *a[1]` with `a: [2]*S` is an S.
+# `let c = *a[1]` with `a: [2]*S` is an S.
 ROWS.append(Row("inferred_copy_of_a_struct_element_deref", tuple(COMPILERS),
                 Run(_s("    let c = *a[1]\n" + _is("c.q", "2")), 0)))
 
 
-# AGAST #2377: an untyped `let` of a struct read through a pointer is that struct,
+# An untyped `let` of a struct read through a pointer is that struct,
 # as `let c: S = ...`.  `a[1][1]` stayed i64: "unhandled EXPR_MEMBER".  `p[0]`
-# too (AGAST #3052, once ritz1 loaded it as an S).
+# too (once ritz1 loaded it as an S).
 # s[1] is the one with q == 2; a[0] and p point at it, a[1] at s[0].
 _COPY_MAIN = (_PAIR + "pub fn main() -> i32\n    var s: [2]S\n    s[1].q = 2\n    var a: [2]*S\n"
               "    a[0] = @s[1]\n    a[1] = @s[0]\n    let p: *S = @s[1]\n")
@@ -561,7 +560,7 @@ ROWS.append(Row("untyped_let_of_an_element_index_is_a_copy", tuple(COMPILERS),
                 Run(_COPY_MAIN + "    var c = a[1][1]\n    c.q = 5\n" + _is("s[1].q + c.q", "7"), 0)))
 
 
-# AGAST #3058: with `b: [2]**S`, `b[1][0]` is `*(b[1] + 0)`, a `*S`, so `let c`
+# With `b: [2]**S`, `b[1][0]` is `*(b[1] + 0)`, a `*S`, so `let c`
 # is one, as `let c: *S = b[1][0]`.  ritz1 left it i64 with no pointee:
 # `c[1].q` was "unhandled EXPR_MEMBER".  p0 points at s0[0], so c[1] is s0[1];
 # b[0] points at ps, so `b[0][1]` is ps[1], one pointer on, also at s0[1].
@@ -600,7 +599,7 @@ for _name in sorted(DROP_READS):
                 "cannot move out of a reference", (_DROP_LINE, 13))
 
 
-# AGAST #2378: the clone of a generic `a:& [N]*T` took T for the element, so
+# The clone of a generic `a:& [N]*T` took T for the element, so
 # ritz1 read `[2]*i16` as `[2]i16` and refused its own array at the call.  The
 # element is a `*T`: T is what it points at.
 _GENERIC_PTR_FN = (
@@ -636,8 +635,7 @@ for _name in sorted(GENERIC_PTR_WRONG):
         _program, "the array isn't the one the parameter points at", located=False)))
 
 
-# AGAST #3052: `p[i]` with `p: *S` is the S at `p + i`, a copy, as `*(p + i)`
-# (#2542).  ritz1 loaded an i64 from it: `let c: S = p[0]` was a clang error.
+# `p[i]` with `p: *S` is the S at `p + i`, a copy, as `*(p + i)`.  ritz1 loaded an i64 from it: `let c: S = p[0]` was a clang error.
 # T is 12 bytes, so an 8-byte stride or load lands on the wrong field.
 _T_MAIN = ("struct T\n    a: i32\n    b: i32\n    c: i32\n\npub fn main() -> i32\n"
            "    var t: [3]T\n    t[1].b = 5\n    t[2].b = 6\n    t[2].c = 7\n    let p: *T = @t[0]\n")
@@ -655,9 +653,9 @@ _runs("pointer_index_reads_the_struct", {n: _T_MAIN + b for n, b in POINTER_INDE
 # ... and it isn't an i64: ritz1 took `let n: i64 = p[0]` silently.  Each says so
 # in its own words, ritz0 at the `let` and ritz1 at the init, as each refuses
 # `let n: i64 = *(p + 0)` (test_struct_deref_value.py).
-# AGAST #3053: so is `a[1][1]` with `a: [2]*S`.  ritz1 put the `%S` load in the
+# So is `a[1][1]` with `a: [2]*S`.  ritz1 put the `%S` load in the
 # i64 slot: a clang error, unlocated.
-# AGAST #4653: ritz1 judges a `let` on Sema now, in ritz0's words at the `let`.
+# Ritz1 judges a `let` on Sema now, in ritz0's words at the `let`.
 NOT_AN_INTEGER = ("`n` is declared `i64` but its initialiser has type", 5)
 STRUCT_READS_AS_I64 = {
     "pointer_index": (_T_MAIN, "p[0]"),
@@ -672,7 +670,7 @@ for _form in sorted(STRUCT_READS_AS_I64):
                 (_main.count("\n") + 1, NOT_AN_INTEGER[1]))
 
 
-# AGAST #3188: nor is it any narrower integer.  ritz1 refused only the i64 lets;
+# Nor is it any narrower integer.  ritz1 refused only the i64 lets;
 # `let n: i32 = p[0]` and the other two loaded the `%S` into the i32 and clang
 # refused the IR, unlocated.  ritz0 refuses each at the `let`, ritz1 at the init.
 NARROW_LETS = {
@@ -710,7 +708,7 @@ def _not_a_number(test, program, col, words):
 for _slot in sorted(INDEX_SLOTS):
     for _form in ["p[0]", "a[1][1]"]:
         _body, _col = INDEX_SLOTS[_slot]
-        # AGAST #4653: a `return` is judged on Sema, in ritz0's words.
+        # A `return` is judged on Sema, in ritz0's words.
         _words = ("the fn returns `i32`, but this is struct `S`" if _slot == "returned"
                   else "a whole struct is not a value here in ritz1")
         _not_a_number(_id("struct_pointee_index_is_not_a_number", _slot, _form),

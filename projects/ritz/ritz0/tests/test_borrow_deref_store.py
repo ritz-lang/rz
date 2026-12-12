@@ -132,7 +132,7 @@ pub fn main() -> i32
     f(x)
     return x.i * 10 + (x.j as i32)
 """, 34),
-    # AGAST #2971: `*h` reads the caller's T, whatever its width, and is a
+    # `*h` reads the caller's T, whatever its width, and is a
     # value like any other: an operand, and an argument.
     "i64_read": ("""\
 fn f(h:& i64) -> i64
@@ -203,7 +203,7 @@ def _emit(compiler, path, ll, work):
     if compiler == "ritz0":
         return run_ritz0([str(path), "-o", str(ll)], cwd=work, env=env, timeout=300)
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     return subprocess.run([str(binary), str(path), "-o", str(ll)], check=False, cwd=work, env=env,
                           capture_output=True, text=True, timeout=300)
@@ -232,7 +232,7 @@ def _batch_compile(compiler, path, work):
 
 
 def _run(compiler, tmp_path, name, src):
-    got = batching.run(compiler, src, _batch_build, compile=_batch_compile)  # #2806
+    got = batching.run(compiler, src, _batch_build, compile=_batch_compile)
     if got is not None:
         return got
     batching.per_row()
@@ -261,7 +261,7 @@ def test_store_through_a_borrow_deref(compiler, tmp_path, name):
     assert _run(compiler, tmp_path, name, src) == want
 
 
-# `*a` of an `a:& [N]T` reads the array; storing through it is refused (#2290).
+# `*a` of an `a:& [N]T` reads the array; storing through it is refused.
 ARRAY_STORE = """\
 fn f(a:& [2]i32, b:& [2]i32)
     *a = b
@@ -283,5 +283,5 @@ def test_store_through_an_array_borrow_deref_is_refused(compiler, tmp_path):
     comp = _emit(compiler, path, work / "main.ll", work)
     out = comp.stdout + comp.stderr
     assert comp.returncode != 0, out
-    sep = "" if compiler == "ritz0" else "error: "   # ritz1: diag (AGAST #3445)
+    sep = "" if compiler == "ritz0" else "error: "   # ritz1: diag
     assert f"main.ritz:2:5: {sep}{BORROW_DEREF_STORE}" in out, out

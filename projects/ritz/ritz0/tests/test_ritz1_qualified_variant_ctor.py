@@ -55,7 +55,7 @@ fn val(o: Opt) -> i32
         Vacant => 100
 """
 
-# `Result<i64, ArgError>`; the Err payload is bound and matched (#2100).
+# `Result<i64, ArgError>`; the Err payload is bound and matched.
 RESULT_ARGERROR = """\
 import ritzlib.result
 
@@ -329,7 +329,7 @@ pub fn main() -> i32
     Opt.v = 42
     return Opt.get()
 """,
-    # `match Vacant`: the unit form of the same gap (#2419).
+    # `match Vacant`: the unit form of the same gap.
     "match_scrutinee_unit_unqualified": OPT
     + """
 pub fn main() -> i32
@@ -354,8 +354,8 @@ pub fn main() -> i32
 }
 
 # The ticket's own StrView repro, built as a package (it imports ritzlib, so
-# every imported module has to be compiled and linked).  #1295 (open) owns
-# StrView payload MATCHING, so nothing here binds the payload; construction
+# every imported module has to be compiled and linked).  StrView payload
+# MATCHING is not covered, so nothing here binds the payload; construction
 # (`let` and `return Err(...)`) must compile, link and run.
 STRVIEW_REPRO = """\
 import ritzlib.io

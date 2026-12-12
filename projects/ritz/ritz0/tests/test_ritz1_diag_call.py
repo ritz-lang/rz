@@ -46,7 +46,7 @@ CASES = {
 fn main() -> i32
     let n: i32 = 5
     n.rotl()
-""", 3, 5, "rotl() requires exactly 1 argument"),   # ritz0's words (AGAST #4665)
+""", 3, 5, "rotl() requires exactly 1 argument"),   # ritz0's words
     # emitter_stmt: emit_ir_error_begin/_end, at the assignment.
     "stmt_unknown_variable": ("""\
 fn main() -> i32
@@ -72,7 +72,7 @@ fn main() -> i32
     a.cmp(b)
     0
 """, 7, 7, "no method `cmp` on `Foo`: declare it in `impl Foo`"),
-    # call_check.ritz's ca_array (AGAST #4173), at the call.
+    # call_check.ritz's ca_array, at the call.
     "arg_type": ("""\
 fn f(a: [3]i32) -> i32
     a[0]
@@ -128,7 +128,7 @@ fn main() -> i32
 """, 13, 5, "a receiver of a pointer `self` must be a place one level short of it, "
             "or have its levels"),
     # let_check's let_error on the emitter's side (env.s set): ref_check
-    # refuses `@x` of a `let` in an `@&` slot (AGAST #3621).
+    # refuses `@x` of a `let` in an `@&` slot.
     "let_borrow_emitter": ("""\
 fn f(p: @&i32) -> i32
     0
@@ -147,7 +147,7 @@ def _compile(request, compiler, tmp_path, source):
     env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT))
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     proc = subprocess.run([str(binary), str(src.name), "-o", str(ll)], cwd=tmp_path,
                           env=env, capture_output=True, text=True, timeout=300)

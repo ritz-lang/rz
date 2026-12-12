@@ -87,7 +87,7 @@ PARSES = {
     "nested_ptr": _body("var p: Box<*Box<*Box<i64>>>"),
     "second_arg": "struct Pair<A, B>\n    a: A\n    b: B\n\n"
     + _body("var p: Pair<i64, *Box<i64>>"),
-    # AGAST #5753: a fn type whose return type's `>>` closes the list.
+    # A fn type whose return type's `>>` closes the list.
     "fn_return": _body("var p: Box<fn(i64) -> Box<i64>>"),
     "fn_no_params": _body("var p: Box<fn() -> Box<i64>>"),
     "call_ptr": "import ritzlib.gvec\n\n"
@@ -152,7 +152,7 @@ def test_parse_error_names_a_layout_token(ritz1_bin, tmp_path):
     proc, src, _out = _compile_ritz1(ritz1_bin, tmp_path, "bad_eol", program)
     err = proc.stderr
     assert proc.returncode != 0, err
-    # AGAST #1819: the diagnostic may continue `; expected one of: ...`.
+    # The diagnostic may continue `; expected one of: ...`.
     assert f"{src}:5:" in err and ": error: unexpected end of line" in err, err
 
 

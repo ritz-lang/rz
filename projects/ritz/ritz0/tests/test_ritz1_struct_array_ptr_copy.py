@@ -60,12 +60,12 @@ SOURCES = {
     "copy_local_var": "    var q: *[3]S = @x\n    var p{pann} = q\n",
     # q itself inferred, from `@&x` (an `@x` can't be stored through).
     "copy_inferred": "    let q = @&x\n    let p{pann} = q\n",
-    # #2539: through a `**[3]S`, inferred and annotated.
+    # Through a `**[3]S`, inferred and annotated.
     "deref_inferred_r": "    var q: *[3]S = @x\n    let r = @q\n    let p{pann} = *r\n",
     "deref_annotated_r": "    var q: *[3]S = @x\n    let r: **[3]S = @q\n    let p{pann} = *r\n",
     "deref_mut_r": "    var q: *[3]S = @x\n    let r = @&q\n    let p{pann} = *r\n",
-    # #4154: a cast names S only in the annotation, which the parser latched in
-    # var_pointee_array_elem_name (#3663) and nothing outside monomorph read.
+    # A cast names S only in the annotation, which the parser latched in
+    # var_pointee_array_elem_name and nothing outside monomorph read.
     "cast": "    let p{pann} = @&x as *[3]S\n",
 }
 
@@ -118,7 +118,7 @@ NOT_AN_ELEMENT = {
     "ref_deref_field": "    let r = @q\n    return (*r).b\n",
     "ref_annotated_deref_field": "    let r: **[3]S = @q\n    return (*r).b\n",
     "ref_copy_field": "    let r = @q\n    let p = *r\n    return p.b\n",
-    # #2552: an annotated `@[N]S` / `@&[N]S` local named S as an `@S` local does.
+    # An annotated `@[N]S` / `@&[N]S` local named S as an `@S` local does.
     "ref_annotated_field": "    let p: @[3]S = @x\n    return p.b\n",
     "mut_ref_annotated_field": "    let p: @&[3]S = @&x\n    return p.b\n",
     "mut_ref_annotated_store_field": "    let p: @&[3]S = @&x\n    p.b = 4\n    return 0\n",
@@ -139,7 +139,7 @@ def test_struct_array_pointer_is_not_its_element(run_with, name, compiler):
         run_with(compiler, name, program)
 
 
-# AGAST #2548: the same refusals on a `*[N]S` param.  A param put S in its
+# The same refusals on a `*[N]S` param.  A param put S in its
 # type_name, which made `q.b` a `*S` field read of element 0 in ritz1 alone.
 # `@[N]S` and `@&[N]S` params share the binding, so they're refused the same way.
 PARAM_NOT_AN_ELEMENT = {
@@ -172,7 +172,7 @@ def test_struct_array_pointer_param_is_not_its_element(run_with, name, pty, comp
         run_with(compiler, f"{name}_{pty}", program)
 
 
-# AGAST #2552: an annotated `@[N]S` / `@&[N]S` local keeps its element paths
+# An annotated `@[N]S` / `@&[N]S` local keeps its element paths
 # once S is out of its type_name: `p[i].f` reads, stores and compound stores,
 # and through `let p2 = p`.  An `@[3]S` is read-only, so it runs the reads.
 _READS = """\
@@ -241,9 +241,9 @@ def test_struct_array_pointer_param_elements(run_with, pty, via, compiler):
     assert run_with(compiler, f"param_elements_{pty}_{via}", program) == 0
 
 
-# #2548: S moved out of a `*[N]S` param's type_name, and every reader that took
+# S moved out of a `*[N]S` param's type_name, and every reader that took
 # S from there for the pointer as a whole now asks array_ptr_elem_name, as a
-# `let p = q` local's readers already had to (#2543 left them refused).  Each
+# `let p = q` local's readers already had to.  Each
 # returns 6, x[1].b, through the pointer `P`.
 WHOLE_OPS = {
     # get_ptr_elem_size: `P + k` walks rows of `[3]S`.
@@ -253,7 +253,7 @@ WHOLE_OPS = {
     # ref_behind / array_place_shape: `*p` read as a `[3]S`.
     "load_whole_let": "    var z: [3]S = *P\n    return z[1].b\n",
     "load_whole_assign": "    var z: [3]S\n    z = *P\n    return z[1].b\n",
-    # call_check.ritz's ca_array_ref (AGAST #4173): `P` into a `*[3]S` param.
+    # call_check.ritz's ca_array_ref: `P` into a `*[3]S` param.
     "call_ptr": "    return g(P)\n",
 }
 
@@ -267,7 +267,7 @@ def _whole_program(holder: str, op: str) -> str:
     if holder == "local_copy":
         return (_S + _FNS + "pub fn main() -> i32\n" + _X
                 + "    var q: *[3]S = @x\n    let p = q\n" + body.replace("P", "p"))
-    if holder == "mut_ref_local":   # #2552
+    if holder == "mut_ref_local":
         return (_S + _FNS + "pub fn main() -> i32\n" + _X
                 + "    let p: @&[3]S = @&x\n" + body.replace("P", "p"))
     ty = "@&[3]S" if holder.startswith("mut_ref") else "*[3]S"
@@ -283,12 +283,12 @@ def _whole_program(holder: str, op: str) -> str:
 @pytest.mark.parametrize("holder", ["param", "param_copy", "mut_ref_param", "local_copy", "mut_ref_local"])
 @pytest.mark.parametrize("op", sorted(WHOLE_OPS))
 def test_struct_array_pointer_whole(run_with, op, holder, compiler):
-    # row_arith on mut_ref_param / mut_ref_local: `q + k` of an `@&[N]S` (#2554).
+    # row_arith on mut_ref_param / mut_ref_local: `q + k` of an `@&[N]S`.
     assert run_with(compiler, f"whole_{op}_{holder}", _whole_program(holder, op)) == 6
 
 
 # An `@&[3]S` param or copy into an `@[3]S` param: ref_arg_dims takes S from
-# array_ptr_elem_name (#2548) and the call ptrtoints the `ptr` (#2416).
+# array_ptr_elem_name and the call ptrtoints the `ptr`.
 _SHARED_G = "fn g(a: @[3]S) -> i32\n    return a[1].b\n\n"
 MUT_INTO_SHARED = {
     "param": "fn f(q: @&[3]S) -> i32\n    return g(q)\n",
@@ -327,10 +327,10 @@ def test_struct_array_pointer_deref_is_its_array(run_with, holder, compiler):
         run_with(compiler, f"deref_is_array_{holder}", program)
 
 
-# AGAST #2553: a `**[N]S` param, `fn f(r: **[3]S)`.  #2539/#2543 made the local
+# A `**[N]S` param, `fn f(r: **[3]S)`.  The local
 # forms work (the deref_* rows above); the param bound S in its type_name, and no
 # `(*r)[i].f` or `let p = *r; p[i].f` found it: "unhandled EXPR_MEMBER".  S now
-# sits in pointee_array_elem_name, as for a `*[N]S` param (#2548).  `@*[N]S` and
+# sits in pointee_array_elem_name, as for a `*[N]S` param.  `@*[N]S` and
 # `@&*[N]S` params bind on the same path.
 PTR_PTR_PARAMS = {
     "ptr_ptr": ("**[3]S", "@q"),
@@ -370,7 +370,7 @@ def test_struct_array_pointer_pointer_param_ticket(run_with, compiler):
     assert run_with(compiler, "ptr_ptr_ticket", program) == 18
 
 
-# And `*r` is a `*[3]S`, not a `*S`: no `.b` on it, as for a local (#2543).
+# And `*r` is a `*[3]S`, not a `*S`: no `.b` on it, as for a local.
 PTR_PTR_NOT_AN_ELEMENT = {
     "pp_deref_field": "    return (*r).b\n",
     "pp_copy_field": "    let p = *r\n    return p.b\n",
@@ -390,7 +390,7 @@ def test_struct_array_pointer_pointer_param_is_not_its_element(run_with, name, p
         run_with(compiler, f"{name}_{pty}", program)
 
 
-# The same `(*r)[i].f` on a `**[3]S` local: #2539/#2543 covered only `let p = *r`.
+# The same `(*r)[i].f` on a `**[3]S` local, beyond `let p = *r`.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("source", ["deref_inferred_r", "deref_annotated_r", "deref_mut_r"])
@@ -401,7 +401,7 @@ def test_struct_array_pointer_pointer_local_elements(run_with, source, compiler)
     assert run_with(compiler, f"ptr_ptr_local_{source}", program) == 0
 
 
-# AGAST #4154, the ticket's program: `malloc(48) as *[2]P` there, a stack buffer
+# The ticket's program: `malloc(48) as *[2]P` there, a stack buffer
 # here (no ritzlib), S with padding.  ritz1 bound `p` with no `p#` view:
 # "unhandled EXPR_MEMBER in assignment"; and `*p = v` was "an array only fits a
 # slot of the same element type".

@@ -33,7 +33,7 @@ from parser import Parser
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 LEGACY_PRINTERS = ("prints_cstr", "println_cstr", "print_int", "print_hex", "print_string")
 IO_RITZ = RITZ_ROOT / "ritzlib" / "io.ritz"
-CSTR_RITZ = RITZ_ROOT / "ritzlib" / "cstr.ritz"  # the C-string fns moved here (#4688)
+CSTR_RITZ = RITZ_ROOT / "ritzlib" / "cstr.ritz"  # the C-string fns moved here
 
 STRING_PRINTERS = ("eprint_string", "println_string", "eprintln_string")
 # Each _cstr fn -> the StrView function its doc comment must point callers at.

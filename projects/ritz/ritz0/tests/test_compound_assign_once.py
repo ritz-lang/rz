@@ -98,7 +98,7 @@ PROGRAMS = {
     "generic_two_params": _COUNT + "fn bump<T, U>(a: *[3]T, v: T, u: U)\n    *cell(@a[idx(2)] as *i32) -= v\n\n"
                           "pub fn main() -> i32\n    var a: [3]i32 = [10, 20, 30]\n    bump<i32, i64>(@a, 7, 1)\n"
                           "    return a[2] - 23 + calls * 5\n",
-    # A field of a `*S` call's result is a place (AGAST #2879): the call runs
+    # A field of a `*S` call's result is a place: the call runs
     # once and the store goes through the pointer it returns.
     "member_call": _COUNT + "pub fn main() -> i32\n" + _S
                    + "    sp(@s).x *= 3\n    return s.x - 12 + calls * 10\n",

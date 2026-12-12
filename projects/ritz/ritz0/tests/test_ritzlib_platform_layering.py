@@ -135,20 +135,20 @@ def test_every_linux_syscall_number_is_x86_64_gated():
         + repr(ungated))
 
 
-# --- packages outside ritzlib take their numbers from sys.ritz too (#4121) ----
+# --- packages outside ritzlib take their numbers from sys.ritz too ----
 
 # The check that no package redeclares these beside `import ritzlib.sys`
 # reads every package's *.ritz, so it runs in the tools step:
-# tools/test_package_syscall_numbers.py (AGAST #4032).
+# tools/test_package_syscall_numbers.py.
 
-# Numbers zeus, ritzunit, cryptosec, mausoleum and nexus used to redeclare
-# ungated; sys.ritz lacked them. x86_64 Linux ABI (arch/x86/entry/syscalls).
+# Numbers zeus, ritzunit, cryptosec, mausoleum and nexus redeclare
+# ungated unless sys.ritz has them. x86_64 Linux ABI (arch/x86/entry/syscalls).
 LINUX_ADDED = {
     "SYS_SENDMSG": 46, "SYS_RECVMSG": 47, "SYS_RT_SIGTIMEDWAIT": 128,
     "SYS_PRCTL": 157, "SYS_SETRLIMIT": 160, "SYS_FUTEX": 202,
     "SYS_GETRANDOM": 318, "SYS_MEMFD_CREATE": 319,
 }
-# Harland numbers indium's libharland/cat and prism used to redeclare; the
+# Harland numbers indium's libharland/cat and prism redeclare unless sys.ritz has them; the
 # kernel-enum diff in test_harland_syscall_dispatch.py checks their values.
 HARLAND_ADDED = {"SYS_OPEN", "SYS_CLOSE", "SYS_FB_INFO", "SYS_FB_MAP"}
 SYS_VALUE = re.compile(
@@ -178,7 +178,7 @@ def test_gating_check_sees_an_ungated_const():
 
 
 # A harland user program on the core collections (rzsh does this for real).
-# The collections are core and no longer import sys (AGAST #4119): the program
+# The collections are core and don't import sys: the program
 # does, so its pages come from sys's ritz_platform_page_map, harland's mmap.
 HARLAND_COLLECTIONS = """\
 import ritzlib.sys

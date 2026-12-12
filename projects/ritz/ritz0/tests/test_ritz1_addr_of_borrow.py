@@ -659,7 +659,7 @@ pub fn main() -> i32
     var w: W<i32> = W<i32> { v: 3 }
     return w.g()
 """,
-    # AGAST #2318: an untyped receiver in a generic impl is its instance, `W$i32`.
+    # An untyped receiver in a generic impl is its instance, `W$i32`.
     "generic_bare_field": TYPES + GENERIC + """\
 impl<T> W<T>
     fn g(self:&) -> T
@@ -710,7 +710,7 @@ pub fn main() -> i32
     let p: *W<i32> = w.g()
     return p.v
 """,
-    # AGAST #3179: `.v` straight off a specialised call's `*W$i32` return.
+    # `.v` straight off a specialised call's `*W$i32` return.
     "generic_bare_returns_pointer_field": TYPES + GENERIC + """\
 impl<T> W<T>
     fn g(self:&) -> *W<T>
@@ -781,7 +781,7 @@ fn f(c:& C)
 """, MAIN_WRITE),
 }
 
-# Right before #2286, and they have to stay right: each slot here is not a
+# These are right as they are, and they have to stay right: each slot here is not a
 # pointer to the referent, so reading it would be a new bug.
 CONTROLS = {
     # An integer's slot IS the caller's variable.
@@ -886,7 +886,7 @@ impl C
 fn f(c:& C) -> i32
     return c.g()
 """),
-    # `self:& T` and `self: @&T` were one Param until #2286 told them apart.
+    # `self:& T` and `self: @&T` are two different Params.
     "self_free_fn_mut_ref": _body("""\
 fn h(p: **C) -> i32
     return (*p).x
@@ -915,8 +915,7 @@ fn f(t:& Res) -> i32
     "parenthesised_field": _body("fn f(c:& C) -> i32\n    return (@c).x\n"),
 }
 
-# ritzlib.gvec's Vec<T>: a local one beside it, which this test held until
-# AGAST #4111, is a struct conflict on every compiler.
+# ritzlib.gvec's Vec<T>: a local one beside it is a struct conflict on every compiler.
 VEC_SPAN = "import ritzlib.gvec\nimport ritzlib.span\n\n" + """\
 fn g(p: Span<i32>) -> i32
     return p[1]
@@ -939,7 +938,7 @@ pub fn main() -> i32
     return f(@&c) as i32
 """)
 
-# ritz0 compiles these two and drops the value twice (#2227). ritz1 failed at
+# ritz0 compiles these two and drops the value twice. ritz1 failed at
 # clang before `*@t` could be typed, and reads `t` by value here as `t` itself.
 MOVE_OUT = {
     "let": DROP + "fn f(t:& Res) -> i32\n    let d: Res = *@t\n    return d.id\n" + MAIN_DROP,
@@ -975,7 +974,7 @@ ALL = {f"{group}_{name}": source
        for group, programs in GROUPS.items()
        for name, source in programs.items()}
 
-# `@x` into a by-value slot isn't a read of x: drop the `@` (§13.3, AGAST #2336).
+# `@x` into a by-value slot isn't a read of x: drop the `@` (§13.3).
 BY_VALUE_REFUSED = {name: ALL.pop(name) for name in (
     "argument_by_value", "argument_by_value_byval", "argument_by_value_is_a_copy",
     "argument_method_by_value", "argument_mut_into_by_value",
@@ -984,8 +983,6 @@ BY_VALUE_REFUSED = {name: ALL.pop(name) for name in (
 
 # Still open on ritz1, each held to ritz0's answer by a strict xfail.
 RITZ1_GAPS: dict = {}
-# array_deref, `*@a` of an array, was here until AGAST #2305.
-# control_move_only_deref_field, `(*@t).id`, was here until AGAST #2449.
 
 
 def _ritz1_params() -> list:
@@ -1028,7 +1025,7 @@ def test_ritz1_refuses_a_borrow_of_another_type(ritz1_bin, tmp_path):
     assert comp.returncode != 0
     assert not ll.exists()
     # The slot check refuses `@c`, and the call check names the callee and
-    # argument at the same call: both on Sema (AGAST #4011, #4173), in walk order.
+    # argument at the same call: both on Sema, in walk order.
     out = comp.stdout + comp.stderr
     slot = re.search(r"main\.ritz:(\d+):14: error: a reference to one type doesn't fit a reference "
                      r"to another: cast it with `as`", out)

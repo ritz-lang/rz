@@ -443,7 +443,7 @@ def test_packages_py_is_in_every_compiler_fingerprint(tmp_path, compiler):
     assert compute_compiler_hash(tmp_path, compiler) != before
 
 
-# --- freestanding profiles (AGAST #4867) -------------------------------------
+# --- freestanding profiles -------------------------------------
 
 #: Packages whose Harland user programs link ritzlib: indium, prism and
 #: buddhafinger, each shipped by the Indium plan, like harland/system's netd.

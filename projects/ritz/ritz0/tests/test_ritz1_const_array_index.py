@@ -137,7 +137,7 @@ pub fn main() -> i32
     return INV[x - 1] as i32
 """
 
-# A local can't take a const's name (AGAST #2407): test_local_takes_module_name.py.
+# A local can't take a const's name: test_local_takes_module_name.py.
 
 # Scalar consts still inline, and still work as an index into a const table.
 SCALAR_CONST_INDEX = """\
@@ -148,8 +148,8 @@ pub fn main() -> i32
     return T[IDX]
 """
 
-# AGAST #3325: a whole struct element is a struct value, `load %P` from the
-# `[N x %P]` GEP, as for a global `var g: [N]P` (#1553).  ritz1 refused it with
+# A whole struct element is a struct value, `load %P` from the
+# `[N x %P]` GEP, as for a global `var g: [N]P`.  ritz1 refused it with
 # "a whole array is not a value here".  Element 0 holds 3 in `b`, element 1 in
 # `a`, so reading the wrong element or the wrong field gives something else.
 STRUCT_ELEM = """\
@@ -165,7 +165,7 @@ pub fn main() -> i32
     return q.a
 """
 
-# AGAST #3360: a method on a const element.  A shared `self: @P` reads the
+# A method on a const element.  A shared `self: @P` reads the
 # element in place, a by-value `self` a copy of it; ritz0 died with "Unknown
 # identifier: PS" and ritz1 said an unlocated "cannot determine receiver type".
 # 1 + 3 - 1 == 3 only when each call read its own element.
@@ -186,9 +186,9 @@ pub fn main() -> i32
     PS[1].get() + PS[i].val() - PS[1].val()
 """
 
-# AGAST #3398: an element whose field is itself a struct.  ritz1 and
-# ritz1 wrote `[%P { i64 0 }, ...]`, which clang refuses; #3651
-# lowers the nested literal.  Read by field path and by a method on the inner
+# An element whose field is itself a struct.  ritz1 must lower the
+# nested literal (not `[%P { i64 0 }, ...]`, which clang refuses).  Read by
+# field path and by a method on the inner
 # struct, a constant and a runtime index: 3 + 3 - 3, element 0 gives -1.
 NESTED_STRUCT_FIELD = """\
 struct Q
@@ -225,10 +225,9 @@ FORMS = {
     "scalar_const_index": SCALAR_CONST_INDEX,
 }
 
-# LARB R48 (AGAST #3391): `@A[i]` of a const array is a shared `@T` into its
-# read-only data, and `@A` is `@[N]T`.  #3337 refused both; these were the
-# `addr_*` rows of CONST_PLACE_ERRORS.  ritz0 since #3391, ritz1 and
-# ritz1 since #3392 (test_addr_of_const_array).  Each reads a
+# LARB R48: `@A[i]` of a const array is a shared `@T` into its
+# read-only data, and `@A` is `@[N]T`.  These are the
+# `addr_*` rows of CONST_PLACE_ERRORS (test_addr_of_const_array).  Each reads a
 # different element or field, so the wrong slot, a copy's garbage or a null
 # base gives another code.
 ADDR_ELEM = """\
@@ -292,7 +291,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
         comp = run_ritz0([str(src), "-o", str(ll)], cwd=tmp_path, env=env, timeout=300)
     else:
         binary = RITZ1_BIN.parent / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         cmd = [str(binary), str(src), "-o", str(ll)]
         comp = subprocess.run(
@@ -321,11 +320,11 @@ def test_ritz0_oracle(name: str, tmp_path: Path) -> None:
     assert _run("ritz0", tmp_path, name, {**FORMS, **ADDR_FORMS}[name]) == 3
 
 
-# AGAST #3325: a const array is `internal constant` data, so a write into it
+# A const array is `internal constant` data, so a write into it
 # faulted at run time (or was dropped).  Reading `KS[i].len` gave the field a
 # pointer, which made `KS[0].len = 7` compile to that fault.  ritz1 refused the
-# writes from #3325 on; ritz0 died on the const's name with an internal
-# "Unknown identifier" traceback until #3337.  Each case is a located error on
+# writes; ritz0 must not die on the const's name with an internal
+# "Unknown identifier" traceback.  Each case is a located error on
 # all three compilers, in ritz1's words.
 #
 # `@NS[i]` is legal, a shared `@T` (LARB R48): ADDR_FORMS above.  `@&` of an
@@ -337,7 +336,7 @@ _CONST_HEAD = (
     "pub fn main() -> i32\n    var i: i64 = 1\n"
 )
 # After main, so the statement stays on line 9.  A `self:&` or `self: @&P`
-# receiver lends the element mutably (AGAST #3360).
+# receiver lends the element mutably.
 _CONST_TAIL = (
     "\nstruct P\n    a: i32\n\n"
     "const PS: [2]P = [P { a: 1 }, P { a: 2 }]\n\n"
@@ -375,7 +374,7 @@ def test_const_array_place_refused(request, compiler: str, name: str, tmp_path: 
     else:
         request.getfixturevalue("ritz1_bin")
         binary = RITZ1_BIN.parent / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=tmp_path,
                               env=env, capture_output=True, text=True, timeout=300)
@@ -387,9 +386,9 @@ def test_const_array_place_refused(request, compiler: str, name: str, tmp_path: 
     assert not ll.exists(), f"{compiler} wrote IR for {name}"
 
 
-# LARB R48 (AGAST #3392): ritz1_bootstrap and ritz1 read `@NS[i]`, `@KS[i]`,
+# LARB R48: ritz1_bootstrap and ritz1 read `@NS[i]`, `@KS[i]`,
 # `@KS[i].len` and `@NS` from the const's global, as ritz0 does.  ritz1 refused
-# each (#3337) until R48.
+# each until R48.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 @pytest.mark.parametrize("name", sorted(ADDR_FORMS))
@@ -400,7 +399,7 @@ def test_addr_of_const_array(request, compiler: str, name: str, tmp_path: Path) 
 
 # LARB R48: a const scalar is inlined, so `@N` has nothing to point at, unlike
 # a const array's `@A`.  ritz0 died with "Unknown variable: N", ritz1 said an
-# unlocated "cannot take address" (#3392).  A located error on all three.
+# unlocated "cannot take address".  A located error on all three.
 SCALAR_ADDR = """\
 const N: i32 = 3
 
@@ -446,7 +445,7 @@ def test_ritz1_const_array_index(name: str, ritz1_bin: Path, tmp_path: Path) -> 
     )
 
 
-# AGAST #3398: ritz1 emitted the same unlinkable nested initializer,
+# Ritz1 emitted the same unlinkable nested initializer,
 # so the nested form runs on it too.  The other FORMS are ritz1-only.
 @pytest.mark.integration
 def test_ritz1_nested_struct_field(ritz1_bin: Path, tmp_path: Path) -> None:

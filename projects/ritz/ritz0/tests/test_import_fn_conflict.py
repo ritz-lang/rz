@@ -75,7 +75,7 @@ def _compile(compiler, tmp_path, name, target_os=None):
         proc = run_ritz0(args + ["--no-runtime"], cwd=tmp_path, env=env, timeout=300)
     else:
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary)] + args, cwd=tmp_path, env=env,
                               capture_output=True, text=True, timeout=300)
@@ -125,7 +125,7 @@ IMPORT_VS_IMPORT = [
 ]
 
 # Neither module imports the other, so a private helper is in no namespace
-# but its own (AGAST #1858): each module's fa/fb runs its own helper.
+# but its own: each module's fa/fb runs its own helper.
 IMPORT_BESIDE_IMPORT = [
     ("private_private", "", "", 1, 2),
     ("pub_private", "pub ", "", 1, 2),
@@ -226,7 +226,7 @@ def _gated(os_name, fn, value):
     return f'[[target_os = "{os_name}"]]\npub fn {fn}() -> i32\n    {value}\n\n'
 
 
-# (id, target gated twice, target compiled for).  AGAST #4055's repro is
+# (id, target gated twice, target compiled for).  The repro
 # linux/linux; harland/linux checks the variants that never reach the module.
 SAME_TARGET = [("compiled_target", "linux", "linux"),
                ("other_target", "harland", "linux")]

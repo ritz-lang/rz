@@ -24,11 +24,11 @@
 #      failures -- precisely the situation in which the old gate exited 0.
 #   3. Assert the suite now exits 1, and that Stage 5 is what made it red.
 #
-# This used to text-patch a copy of regression.sh at Stage 4's compile line.
-# When Stage 4 moved into differential_worker the line vanished, the patcher
-# raised, and the script ran the UNPATCHED suite anyway and printed NOT
-# PROVEN (AGAST #3200).  The hooks remove the dependence on regression.sh's
-# text, and any setup failure now exits 2 before a suite is run.
+# Text-patching a copy of regression.sh at Stage 4's compile line would break
+# whenever the line moves (as when Stage 4 moved into differential_worker): the
+# patcher would raise, and the script would run the UNPATCHED suite anyway and
+# print NOT PROVEN.  The hooks remove the dependence on regression.sh's
+# text, and any setup failure exits 2 before a suite is run.
 #
 # Usage:
 #   scripts/prove-stage5-divergence.sh            # the proof: expect PROVEN
@@ -76,7 +76,7 @@ TMP_KF="$T/known-failures"
 LOG="$T/synthetic-run.log"
 
 # --- 1. synthetic list: the real known-failures/, plus the victim -----------
-# Filed under this proof's own ticket (AGAST #3200); appended, in case the
+# Filed under this proof's own ticket; appended, in case the
 # real directory has a 3200.toml.
 REAL_KF="$(cd "$ROOT_DIR/../.." && pwd)/known-failures"
 [[ -d "$REAL_KF" ]] || setup_error "$REAL_KF not found"

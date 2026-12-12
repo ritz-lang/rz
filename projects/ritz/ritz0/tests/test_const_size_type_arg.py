@@ -33,7 +33,7 @@ PRELUDE = (
 )
 
 # Where a `[N]i8` can sit inside a function body, one row per expression
-# kind const_eval used to skip.  Each body declares `x: [2]i8`.
+# kind const_eval must not skip.  Each body declares `x: [2]i8`.
 FORMS = {
     "call_type_arg": "let p: *[2]i8 = first<*[N]i8>(@x)",
     "struct_lit_type_arg": "let b: Box<[2]i8> = Box<[N]i8> { v: x, tag: 0 }",

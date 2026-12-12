@@ -419,9 +419,9 @@ def test_dmar_module_is_import_free():
 
 @pytest.mark.unit
 def test_msix_entry_uses_an_irte_when_remapping_is_on():
-    # through drivers/iommu/ir.ritz (#4329), which hands VT-d the remappable format.
+    # through drivers/iommu/ir.ritz, which hands VT-d the remappable format.
     # msix_set_entry delegates to msix_set_entry_to, which takes the CPU the
-    # entry is aimed at (AGAST #4220: per-CPU vectors).
+    # entry is aimed at (per-CPU vectors).
     code = _code(MSIX)
     assert "msix_set_entry_to(" in _body(code, "msix_set_entry")
     body = _body(code, "msix_set_entry_to")
@@ -431,14 +431,14 @@ def test_msix_entry_uses_an_irte_when_remapping_is_on():
     assert "ir_handle_msi(vector)" in body and "ir_msi_addr(" in body and "ir_msi_data(" in body, body
     assert "msi_addr_remap(" in _body(_code(IR), "ir_msi_addr")
     # the device's requester ID goes into the IRTE for source validation
-    # the requester ID is the device's, segment included (AGAST #4582)
+    # the requester ID is the device's, segment included
     assert "pci_dev_sid((*info).dev)" in _body(code, "msix_sid")
 
 
 @pytest.mark.unit
 def test_ioapic_entries_are_remappable_when_remapping_is_on():
     code = _code(APIC)
-    set_irq = _body(code, "ioapic_set_irq_mode")   # edge and level pins (#4339)
+    set_irq = _body(code, "ioapic_set_irq_mode")   # edge and level pins
     assert "ir_enabled()" in set_irq, set_irq
     assert "ir_handle_ioapic(" in set_irq and "ir_ioapic_rte_hi(" in set_irq and "ir_ioapic_rte_lo(" in set_irq
     assert "ir_set(" in set_irq and "ir_ioapic_sid(" in set_irq, set_irq
@@ -449,7 +449,7 @@ def test_ioapic_entries_are_remappable_when_remapping_is_on():
     assert "ir_init(" in select, select
     assert select.index("x2apic_mode = 1") < select.index("ir_init("), select
     assert "vtd_ir_init(" in _body(_code(IR), "ir_init")
-    # Both boot paths share the post-ACPI bring-up (#1884)
+    # Both boot paths share the post-ACPI bring-up
     b = _body(code, "apic_bring_up")
     assert b.index("apic_select_mode()") < b.index("ioapic_init()"), b
     for init_fn in ("apic_init_with_mb", "apic_init_from_bootinfo"):
@@ -479,7 +479,7 @@ def test_vtd_blocks_compatibility_format_and_invalidates_entries():
 
 @pytest.mark.unit
 def test_vtd_picks_the_ir_table_by_the_requesters_segment():
-    # AGAST #4598: one IRT per PCI segment; a unit points at its segment's
+    # One IRT per PCI segment; a unit points at its segment's
     # table, and an IRTE is written to, read from and invalidated in the
     # table and units of the requester's segment only.
     code = _code(VTD)
@@ -496,7 +496,7 @@ def test_vtd_picks_the_ir_table_by_the_requesters_segment():
     assert "vtd_ir_get_lo(handle, sid)" in _body(_code(IR), "ir_get_dest")
 
 
-# --- DMA remapping on an emulated unit (AGAST #4722) ---------------------------
+# --- DMA remapping on an emulated unit ---------------------------
 #
 # The real vtd.ritz and dmar.ritz, compiled for the host with stand-ins for
 # the kernel modules they import. The fake unit is a register page and a
@@ -507,7 +507,7 @@ def test_vtd_picks_the_ir_table_by_the_requesters_segment():
 # timeout, not a hang. Nothing turns translation on: GCMD.TE stays clear.
 
 # As the kernel's serial.ritz: ritzlib's StrView (ritzlib.span, which
-# vtd.ritz takes requester lists in, AGAST #4724, uses it too).
+# vtd.ritz takes requester lists in) uses it too).
 DMA_SERIAL_STUB = """\
 pub import ritzlib.strview { StrView }
 """
@@ -862,7 +862,7 @@ def test_vtd_dma_remapping_on_an_emulated_unit(tmp_path):
     _run_on_emulated_unit(tmp_path, DMA_PROGRAM, DMA_CLAIMS)
 
 
-# --- The translating boot (AGAST #4723) ------------------------------------------
+# --- The translating boot ------------------------------------------
 #
 # vtd_dma_init, on the same emulated unit: an identity domain per segment
 # (RAM up to the top the caller gives, and the segment's RMRRs, in 2 MiB
@@ -1009,11 +1009,11 @@ def test_vtd_translating_boot_on_an_emulated_unit(tmp_path):
 
 @pytest.mark.unit
 def test_vtd_sets_translation_enable_only_in_the_translating_boot():
-    # AGAST #4723: TE is set in one place, after the identity contexts and
+    # TE is set in one place, after the identity contexts and
     # the global flush, and only from ir_init once VT-d remapping is on
     code = _code(VTD)
     code = re.sub(r"^import [^{\n]*\{.*?\}", "", code, flags=re.M | re.S)
-    # a GCMD write naming TE; vtd_isolation_live (AGAST #4724) only reads GSTS
+    # a GCMD write naming TE; vtd_isolation_live only reads GSTS
     te = [m.start() for m in re.finditer(r"vtd_gcmd\([^)]*GCMD_TE", code)]
     init = _body(code, "vtd_dma_init").rstrip()
     assert te and all(code.find(init) <= i < code.find(init) + len(init) for i in te), \
@@ -1033,7 +1033,7 @@ def test_vtd_sets_translation_enable_only_in_the_translating_boot():
 
 @pytest.mark.unit
 def test_virtio_net_asks_for_access_platform_on_a_translating_boot():
-    # AGAST #4723: VIRTIO_F_ACCESS_PLATFORM (bit 33) puts the NIC's DMA
+    # VIRTIO_F_ACCESS_PLATFORM (bit 33) puts the NIC's DMA
     # through the domain; asked for only when the boot translates
     common = _code(VIRTIO_COMMON)
     assert "(*dev).access_platform" in _body(common, "vio_set_features")
@@ -1046,7 +1046,7 @@ def test_virtio_net_asks_for_access_platform_on_a_translating_boot():
     assert "VIRTIO_F_ACCESS_PLATFORM negotiated" in VIRTIO_NET.read_text()
 
 
-# --- The NIC's private domain (AGAST #4724) ---------------------------------------
+# --- The NIC's private domain ---------------------------------------
 #
 # On the same emulated unit: vtd_dma_init holds the NIC and its alias out of
 # the identity domain; vtd_private_domain gives them their own (and moves a
@@ -1276,8 +1276,7 @@ def test_nic_bus_master_waits_for_its_private_domain():
     iso = _body(net, "virtio_net_isolate")
     assert iso.index("nic_private_domain(pci_dev)") < iso.index("virtio_net_fault_probe(vdev, pci_dev_sid(pci_dev))")
     assert "None => return false" in iso
-    # The domain before bus master is every ring NIC's (drivers/nic.ritz,
-    # AGAST #4893).
+    # The domain before bus master is every ring NIC's (drivers/nic.ritz).
     nicd = _body(_code(NIC), "nic_private_domain")
     named = nicd.index("if not req.named")
     dom = nicd.index("dma_private_domain(span_from_ptr<u32>(@req.sids[0], req.count as i64))")

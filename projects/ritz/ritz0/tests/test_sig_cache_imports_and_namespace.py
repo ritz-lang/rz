@@ -257,7 +257,7 @@ def test_ritz0_compile_between_ritz1_compiles_keeps_ritz1_warm(two_modules):
 
 
 # ---------------------------------------------------------------------------
-# 3. A new file that shadows a resolved import (AGAST #2030)
+# 3. A new file that shadows a resolved import
 # ---------------------------------------------------------------------------
 #
 # `import_hashes` vouches only for the files the last compile READ.  Import

@@ -25,7 +25,7 @@ class MonoInferMixin:
     collected.  Mixed into monomorph.Monomorphizer; reads its state."""
 
     # ------------------------------------------------------------------
-    # Type-argument inference for generic calls (AGAST #1982)
+    # Type-argument inference for generic calls
     # ------------------------------------------------------------------
 
     def _infer_call_type_args(self, module: rast.Module) -> None:

@@ -195,7 +195,7 @@ def _norm(module: rast.Module) -> list:
     return out
 
 
-# Tracked files only (AGAST #4672), so a reused checkout's leftovers are not
+# Tracked files only, so a reused checkout's leftovers are not
 # graded.  SHARDS cases, not one for the corpus: ritz1/src's 75 files cost
 # ~12 s together, the long pole of `make tools-ratchets` under xdist.  Not one
 # per module either: that is ~160 ids against the ritz0 suite's test cap
@@ -315,7 +315,7 @@ class TestStore:
 def compiler(request, ritz1_bin, monkeypatch):
     """Both ritz1 binaries: the selfhosted one runs sha256 as ritz1 compiled it."""
     binary = RITZ1_BUILD / request.param
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     monkeypatch.setattr(sys.modules[__name__], "_BIN", binary)
     return request.param
@@ -349,7 +349,7 @@ def _warm(paths, store: Path, monkeypatch) -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.usefixtures("compiler")  # conftest session build (#1804); fails, never skips
+@pytest.mark.usefixtures("compiler")  # conftest session build; fails, never skips
 class TestRitz1:
     def test_cold_compile_parses_import(self, proj, tmp_path):
         log = tmp_path / "parse.log"
@@ -432,7 +432,7 @@ class TestRitz1:
 
 
 # ---------------------------------------------------------------------------
-# ritz1 writes it (AGAST #2113)
+# ritz1 writes it
 # ---------------------------------------------------------------------------
 #
 # ritz1/src/iface_text.ritz produces the text from the tokens; `ritz1 <src>
@@ -470,7 +470,7 @@ WRITER_CASES = {
     "body_comments": ("fn f() -> i32\n    let x: i32 = 1\n\n# col-0 note\n    x\n"
                       "# about g\n\nfn g() -> i32\n    2\n"),
     "no_trailing_newline": "const C: i32 = 1\nfn f() -> i32\n    1",
-    # AGAST #3585: a free pub [[inline]] fn keeps its body, eligible or not;
+    # A free pub [[inline]] fn keeps its body, eligible or not;
     # a private one or a method does not.
     "inline_kept": ("[[inline]]\npub fn f(x: i64) -> i64\n    x + 1\n\n"
                     "[[always_inline]] pub fn g(x: i64) -> i64\n    f(x)\n\n"
@@ -535,7 +535,7 @@ class TestRitz1Stores:
 
 
 # ---------------------------------------------------------------------------
-# ritz1's fast path records interface texts (AGAST #2113)
+# ritz1's fast path records interface texts
 # ---------------------------------------------------------------------------
 #
 # The sig records each import by its interface text, so an import edit that

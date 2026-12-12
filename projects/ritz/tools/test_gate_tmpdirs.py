@@ -38,8 +38,8 @@ SCRIPTS = RITZ / "scripts"
 REPO = RITZ.parent.parent
 
 # Shell the gate does not run, but people and rooms do, by hand, on a host
-# other rooms share -- so a fixed /tmp name collides just the same
-# (AGAST #3183).  Each one that needs scratch takes a `mktemp -d` and removes
+# other rooms share -- so a fixed /tmp name collides just the same.
+# Each one that needs scratch takes a `mktemp -d` and removes
 # it in its own EXIT trap; the ritz1 Makefile writes under $(BUILD_DIR).
 SHARED_HOST_SCRATCH_SCRIPTS = [
     SCRIPTS / "prove-stage5-divergence.sh",
@@ -75,12 +75,12 @@ RM_GLOB = re.compile(r"\brm\s+(?:-\w*\s+)*-\w*r\w*\b[^;&|]*\*")
 
 
 # The socket-dir exception: a whole line, a *SOCK_DIR variable, a unique
-# mktemp template under /tmp and nothing else (AGAST #4135).
+# mktemp template under /tmp and nothing else.
 SOCK_DIR_MKTEMP = re.compile(
     r'^\s*\w*SOCK_DIR=("?)\$\(mktemp -d /tmp/[\w.-]+\.X{8,}\)\1\s*$'
 )
-# ...and sock_dir()'s candidate list, whose last resort is /tmp (AGAST #4274:
-# $TMPDIR first, then $XDG_RUNTIME_DIR, so a full /tmp no longer breaks the
+# ...and sock_dir()'s candidate list, whose last resort is /tmp:
+# $TMPDIR first, then $XDG_RUNTIME_DIR, so a full /tmp does not break the
 # harness).  Each candidate only parents a unique `mktemp -d` template.
 SOCK_DIR_CANDIDATES = re.compile(
     r'^\s*for base in "\$\{TMPDIR:-\}" "\$\{XDG_RUNTIME_DIR:-\}" /tmp; do\s*$'
@@ -152,8 +152,8 @@ def test_detector_flags():
     "# a comment may say /tmp",
     'rm -rf "$sandbox"',
     "find . -name x -exec rm -rf {} +",
-    'SOCK_DIR="$(mktemp -d /tmp/rz_e2e_sock.XXXXXXXX)"',  # sun_path (#4135)
-    '    for base in "${TMPDIR:-}" "${XDG_RUNTIME_DIR:-}" /tmp; do',  # sock_dir (#4274)
+    'SOCK_DIR="$(mktemp -d /tmp/rz_e2e_sock.XXXXXXXX)"',  # sun_path
+    '    for base in "${TMPDIR:-}" "${XDG_RUNTIME_DIR:-}" /tmp; do',  # sock_dir
 ])
 def test_detector_passes(src):
     assert tmp_violations(src) == []
@@ -168,7 +168,7 @@ def test_trap_ownership_detector():
     assert not scratch_owned_by_trap('S=/tmp/selftest\ntrap \'rm -rf "$S"\' EXIT\n')
     assert not scratch_owned_by_trap('S=$(mktemp -d)\ntrap \'rm -rf "$OTHER"\' EXIT\n')
     assert not scratch_owned_by_trap('S=$(mktemp -d)\n')
-    # Every mktemp dir, quoted or not, must be removed (#4135).
+    # Every mktemp dir, quoted or not, must be removed.
     two = 'S="$(mktemp -d)"\nK=$(mktemp -d /tmp/k.XXXXXXXX)\n'
     assert scratch_owned_by_trap(two + 'trap \'rm -rf "$S" "$K"\' EXIT\n')
     assert not scratch_owned_by_trap(two + 'trap \'rm -rf "$S"\' EXIT\n')
@@ -202,7 +202,7 @@ def test_every_selftest_scratch_is_mktemp_removed_by_its_own_trap():
 # fork, so two calls can draw the same value.  test-regression-xpass.sh named
 # each helper's result file "$SCRATCH/r.$RANDOM"; a repeat handed a later case
 # an earlier case's .verdict, and "unlisted + compiles -> no verdict" read
-# `fail` (AGAST #4234).  Unique names come from mktemp, or a counter.
+# `fail`.  Unique names come from mktemp, or a counter.
 RANDOM_NAME = re.compile(r"\$\{?RANDOM\b")
 
 
@@ -251,7 +251,7 @@ def test_shared_host_script_scratch_is_mktemp_removed_by_its_own_trap():
     )
 
 
-# --- example programs: no fixed /tmp file name (AGAST #4207) -----------------
+# --- example programs: no fixed /tmp file name -----------------
 #
 # The gate runs every example binary in regression Stages 1, 3 and 4, and two
 # gates may run on one host at once.  54_async_fs wrote, read and unlinked

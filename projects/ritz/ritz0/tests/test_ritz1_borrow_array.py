@@ -409,7 +409,7 @@ pub fn main() -> i32
     return f(@&a)
 """,
     # Linked alone, so no ritzlib import: with ritzlib.errno in scope the
-    # print would call errno_check for its value (AGAST #4962).
+    # print would call errno_check for its value.
     "print_element": """
 fn f(a:& [2]i32) -> i32
     print("{a[1]}\\n")
@@ -661,7 +661,7 @@ pub fn main() -> i32
     var a: [2]i32 = [1, 3]
     return f(h(@a))
 """,
-    # `[N]u32` into `a:& [N]i32` is refused now, as at a store (#2367):
+    # `[N]u32` into `a:& [N]i32` is refused now, as at a store:
     # test_ritz1_lent_ref_slot.py's LENT_MISFITS.
     # Every way in.
     "method_param": """
@@ -984,7 +984,7 @@ pub fn main() -> i32
 
 
 # `a[1] = v` through the `a:& [2]R` borrow drops the old a[1] (LARB R58,
-# §13.6): 3 drops, on both compilers (AGAST #3474, #3475).
+# §13.6): 3 drops, on both compilers.
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(DROPS))
 def test_drop_count_agrees(ritz1_bin, tmp_path, name):
@@ -1401,9 +1401,9 @@ pub fn main() -> i32
 
 
 # A wrong-length array at a method call, through a fn value, or into a `*[N]T`
-# param.  ritz0 took the first two, and both compilers the third, until #2368's
+# param.  Each is refused by the
 # rule (LANGUAGE_SPEC §3.2: `@x` fits `@U`, `@&U` or `*U` only when `x` is a `U`)
-# refused them (AGAST #2324).  The callee indexes by the N it declares, so the
+# refused them.  The callee indexes by the N it declares, so the
 # alternative is an out-of-bounds access.  ritz0 must say where, too.
 REF_MISFIT = r"main\.ritz:\d+:\d+: (error: )?a reference to one type doesn't fit a reference to another"
 OTHER_CALLS = {
@@ -1454,8 +1454,7 @@ def test_ritz0_refuses(tmp_path, name):
 
 
 # These `@x` arguments are refused by the slot checks too (ref_rules' words),
-# and by the call check's "argument N has the wrong type": both on Sema
-# (AGAST #4011, #4173), in walk order where they're at the same call.
+# and by the call check's "argument N has the wrong type": both on Sema, in walk order where they're at the same call.
 OTHER_TYPE = "a reference to one type doesn't fit a reference to another: cast it with `as`"
 SHARED_INTO_MUT = "`@x` is shared and doesn't fit an `@&T` or `:&` slot: write `@&x`"
 REFUSED_ON_SEMA = {
@@ -1503,9 +1502,9 @@ def test_ritz1_refuses_at_the_line(ritz1_bin, tmp_path, name):
         assert slot[1] != line or slot.start() < call.start(), f"not in walk order:\n{out}"
 
 
-# ritz0 gives 3 for these.  ritz1 refused them, located, until AGAST #3634: a
+# ritz0 gives 3 for these.  ritz1 does too: a
 # whole `[2][3]i32` assigned through a `:&` (either side) or between locals is
-# the whole nested array, every row (`var b = a` of a `:&` is #3299's:
+# the whole nested array, every row (`var b = a` of a `:&` is in
 # test_nd_array_field_copy).
 NESTED_WHOLE = {
     "nested_whole_assign": """
@@ -1562,8 +1561,8 @@ def test_ritz1_assigns_a_whole_nested_array(ritz1_bin, tmp_path, name):
     assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name, TYPES + NESTED_WHOLE[name]) == 3
 
 
-# ritz0 gives 3.  ritz1 emitted IR clang refused (AGAST #1562): a whole struct
-# element had no by-value read on a plain array either.  #2592 loads it as a
+# ritz0 gives 3.  ritz1 emitted IR clang refused: a whole struct
+# element had no by-value read on a plain array either.  It is loaded as a
 # `%P`, through the borrow too.
 STRUCT_ELEMENT_BY_VALUE = {
     "element_to_element": """
@@ -1613,7 +1612,7 @@ def test_ritz1_reads_a_struct_element_by_value(ritz1_bin, tmp_path, name):
     assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name, TYPES + STRUCT_ELEMENT_BY_VALUE[name]) == 3
 
 
-# AGAST #2321: not `:&`: the same index on a pointer param.  Every other form of
+# Not `:&`: the same index on a pointer param.  Every other form of
 # it is in test_ritz1_array_pointer_index.py.
 POINTER_INDEX = {
     "reference_param": """
@@ -1634,7 +1633,7 @@ def test_indexes_through_a_pointer_param(ritz1_bin, tmp_path, name, compiler):
     assert _run(compiler, ritz1_bin, tmp_path, name, TYPES + POINTER_INDEX[name]) == 3
 
 
-# AGAST #2322: ritz0 refuses these.  ritz1 read a bare `a:& [N]T` as its
+# Ritz0 refuses these.  ritz1 read a bare `a:& [N]T` as its
 # pointer, so the array's address leaked in as an integer.  Only a reborrow
 # (`g(a)` into a `:&`, `@[N]T` or `@&[N]T` param) takes the pointer now.
 LAX = {
@@ -1659,9 +1658,9 @@ fn f(a:& [2]i32) -> i32
     let x: i64 = a as i64
     return 3
 """ + MAIN_13,
-    # AGAST #3190: ritz0 wrote `ret [2 x i32]` in an i64 fn; ritz1 returns the
-    # address (#2322).  main casts f's i64 so the bare array is the only error
-    # (an implicit i64 -> i32 return is refused first since #1444 / #4081).
+    # Ritz0 wrote `ret [2 x i32]` in an i64 fn; ritz1 returns the
+    # address.  main casts f's i64 so the bare array is the only error
+    # (an implicit i64 -> i32 return is refused first).
     "return_to_integer": """
 fn f(a:& [2]i32) -> i64
     return a
@@ -1705,7 +1704,7 @@ def test_ritz0_refuses_a_bare_array_as_an_address(tmp_path, name):
     assert comp.returncode != 0
 
 
-# The cast to a pointer is #2370's refusal too; the bare read is refused as well.
+# The cast to a pointer is the refusal too; the bare read is refused as well.
 BARE_ARRAY = r"a (whole|multi-dimensional) array is not a value"
 
 
@@ -1714,12 +1713,12 @@ BARE_ARRAY = r"a (whole|multi-dimensional) array is not a value"
 def test_ritz1_refuses_a_bare_array_as_an_address(ritz1_bin, tmp_path, name):
     comp, ll, _ = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, name, TYPES + LAX[name])
     assert comp.returncode != 0 and not ll.exists()
-    # `a as *i32` is a cast of a value to a pointer (AGAST #2370), on Sema since #4011.
+    # `a as *i32` is a cast of a value to a pointer, on Sema.
     pattern = BARE_ARRAY if name != "cast_to_pointer" else re.escape("a value doesn't fit a reference slot: write `@x` to borrow it")
     assert re.search(pattern, comp.stdout + comp.stderr), comp.stdout + comp.stderr
 
 
-# AGAST #2323: a pointer to no array is refused into `:& [N]T`, as ritz0 refuses it.
+# A pointer to no array is refused into `:& [N]T`, as ritz0 refuses it.
 UNCHECKED_POINTER = {
     "pointer_to_scalar": """
 fn f(a:& [2]i32) -> i32
@@ -1761,7 +1760,7 @@ def test_ritz1_refuses_a_pointer_that_is_no_array(ritz1_bin, tmp_path, name):
     assert "argument 1 of `f` has the wrong type" in comp.stderr
 
 
-# AGAST #2323: a pointer local that does point at the param's `[N]T` passes.
+# A pointer local that does point at the param's `[N]T` passes.
 # The first refusal of UNCHECKED_POINTER was reverted for refusing these.  An
 # `@` local goes to an `@[N]T` param: ritz0 won't borrow `:&` through one.
 SHARED_PARAM = "fn f(a: @[2]i32) -> i32"
@@ -1811,7 +1810,7 @@ def test_passes_a_pointer_local_to_the_array(ritz1_bin, tmp_path, name, compiler
     assert _run(compiler, ritz1_bin, tmp_path, name, program) == 3
 
 
-# AGAST #2323: a pointer local to anything but the param's array is refused,
+# A pointer local to anything but the param's array is refused,
 # as ritz0 refuses it: `a[1]` in the callee reads past what it points at.
 POINTER_LOCAL_TO_NO_ARRAY = {
     "element_pointer": (LENT_PARAM, """

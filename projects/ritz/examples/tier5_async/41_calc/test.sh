@@ -23,7 +23,7 @@
 # Test larger numbers
 [ "$(./calc '1000 + 2000')" = "3000" ] || { echo "FAIL: large nums"; exit 1; }
 
-# --- argument parsing (ritzlib.argspec, AGAST #1493) ---
+# --- argument parsing (ritzlib.argspec) ---
 # usage_error WANT CMD...: CMD must exit 1 with exactly WANT on stderr.
 usage_error() {
   local want=$1 rc=0 err; shift

@@ -42,24 +42,24 @@ PROGRAMS = {
     "address": (_BOX + "var gb: Box<H>\n\n"
                 + _MAIN + "    var h: H\n    h.k = 9\n    gb.ptr = @h\n"
                 "    let p = @gb\n    if p.ptr.k != 9\n        return 1\n    return 0\n"),
-    # AGAST #3026: the same through a plain (non-generic) struct global, and
+    # The same through a plain (non-generic) struct global, and
     # an index through the pointer field (ritz1 was "unhandled EXPR_MEMBER").
     "address_plain": ("struct W\n    ptr: *i64\n\nvar gw: W\n\n" + _MAIN
                       + "    var x: i64 = 5\n    gw.ptr = @x\n    let p = @gw\n"
                       "    if p.ptr[0] != 5\n        return 1\n    return 0\n"),
-    # AGAST #3026: `@&g` writes through to the global.
+    # `@&g` writes through to the global.
     "address_mut": (_BOX + "var gb: Box<H>\n\n" + _MAIN
                     + "    var h: H\n    h.k = 4\n    let p = @&gb\n    p.ptr = @h\n"
                     "    if gb.ptr.k != 4\n        return 1\n"
                     "    if p.ptr.k != 4\n        return 2\n    return 0\n"),
-    # AGAST #3129: `@&` of an element of a global generic-struct array writes
+    # `@&` of an element of a global generic-struct array writes
     # through (ritz1 was "unhandled EXPR_MEMBER in assignment").
     "address_element": (_BOX + "var ga: [2]Box<H>\n\n" + _MAIN
                         + "    var h: H\n    h.k = 4\n    let p = @&ga[1]\n    p.ptr = @h\n"
                         "    if ga[1].ptr.k != 4\n        return 1\n    return 0\n"),
     # Two instances of a user generic struct, each sized by its own T: an i64
     # value that does not fit an i32 shows a shared or wrong layout.
-    # AGAST #4893: with them, a global whose type nests one instance in
+    # With them, a global whose type nests one instance in
     # another, as netd's `NetSvc<E1000eNic<MmioRegs>>`.  ritz0 left a
     # global's type as written, so its spelling missed the instance
     # `O$P_M` registered for it and the global fell back to `i8` ("Cannot
@@ -107,7 +107,7 @@ PROGRAMS = {
               + "    ga[1].v = 1099511627776\n    ga[0].v = 5\n"
               "    if ga[1].v != 1099511627776\n        return 1\n"
               "    if ga[0].v != 5\n        return 2\n    return 0\n"),
-    # AGAST #3110: a 2-D array of a generic struct, global and local.  The
+    # A 2-D array of a generic struct, global and local.  The
     # leaf P$i64 lives only in the array's shape, not its 1-D element name,
     # so a walk of `array_elem_type_name` alone never instantiates it.
     "array_2d": (_P + "var gb: [2][3]P<i64>\n\n" + _MAIN
@@ -119,7 +119,7 @@ PROGRAMS = {
                        "    lb[1][2].v = 1099511627776\n    lb[0][1].v = 5\n"
                        "    if lb[1][2].v != 1099511627776\n        return 1\n"
                        "    if lb[0][1].v != 5\n        return 2\n    return 0\n"),
-    # AGAST #3119: the same 2-D array as a struct field.  The concrete-struct
+    # The same 2-D array as a struct field.  The concrete-struct
     # field walk read only `array_elem_type_name`, so P$i64 was never
     # instantiated and `w.a[1][2].v` was "unhandled EXPR_MEMBER".
     "field_array_2d": (_P + "struct W\n    a: [2][3]P<i64>\n\n" + _MAIN
@@ -133,7 +133,7 @@ PROGRAMS = {
                                "    w.a[1][2].v = 1099511627776\n    w.a[0][1].v = 5\n"
                                "    if w.a[1][2].v != 1099511627776\n        return 1\n"
                                "    if w.a[0][1].v != 5\n        return 2\n    return 0\n"),
-    # AGAST #3140: ... through the multi-parameter clone, which copied the
+    # ... through the multi-parameter clone, which copied the
     # shape as it stood, leaf `P$T` (or `P$U`): "unhandled EXPR_MEMBER".
     # Over the first parameter, beside a field of the second ...
     "generic2_field_array_2d_t": (_P + "struct W<T, U>\n    a: [2][3]P<T>\n    u: U\n\n" + _MAIN
@@ -149,7 +149,7 @@ PROGRAMS = {
                                   "    if w.a[1][2].v != 1099511627776\n        return 1\n"
                                   "    if w.a[0][1].v != 5\n        return 2\n"
                                   "    if w.t != 9\n        return 3\n    return 0\n"),
-    # AGAST #3141: a generic struct's bare `[2][3]T` field.  The field clone
+    # A generic struct's bare `[2][3]T` field.  The field clone
     # kept the shape's leaf as a struct named `T`, so ritz1 refused
     # `w.a[1][2] = x` ("assigning a row or a whole struct element").
     "generic_field_bare_2d": ("struct W<T>\n    a: [2][3]T\n\n" + _MAIN
@@ -172,7 +172,7 @@ PROGRAMS = {
                                "    if w.a[1][2] != 1099511627776\n        return 1\n"
                                "    if w.b[1][2] != 7\n        return 2\n"
                                "    if w.b[1][1] != 4\n        return 3\n    return 0\n"),
-    # AGAST #3120: a `[2][3]P<T>` local in a generic fn body.  The clone
+    # A `[2][3]P<T>` local in a generic fn body.  The clone
     # substituted var_type_name but kept the shape's leaf `P$T`, so P$i64 was
     # never instantiated and `lb[1][2].v` was "unhandled EXPR_MEMBER".
     "generic_fn_local_array_2d": (_P + "fn pick<T>(x: T, y: T) -> i32\n"
@@ -202,9 +202,9 @@ def run_with(ritz1_bin, tmp_path):
     return go
 
 
-# ritz1 gaps: none open.  (`address*` was #3026: ritz1 typed `let p = @g` of a
+# ritz1 gaps: none open.  (`address*`: ritz1 typed `let p = @g` of a
 # struct global as an i64, so `p.ptr` was "unhandled EXPR_MEMBER"; `array` was
-# #3025: ritz1's monomorphiser never instantiated a global array's element.)
+# ritz1's monomorphiser never instantiated a global array's element.)
 _RITZ1_GAPS = {}
 
 

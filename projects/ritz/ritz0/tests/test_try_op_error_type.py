@@ -76,8 +76,8 @@ fn parse_a(x: i32) -> Result<i32, CodeA>
 """
 
 # ritz0's message for a Result operand whose enclosing fn returns something
-# else; #4455 pinned it for a scalar return, these rows add an Option and a
-# user enum (both of which used to get past the check).
+# else: these rows cover a scalar return, an Option and a
+# user enum.
 NOT_RESULT = "Try operator used in function not returning Result type (got "
 DIFFERENT_E = (
     "Try operator on a Result used in a function returning a Result with a"
@@ -85,14 +85,14 @@ DIFFERENT_E = (
 )
 
 REFUSED = {
-    # The silent Err -> None conversion: used to compile on both compilers.
+    # The silent Err -> None conversion: refused on both compilers.
     "result_in_option_fn": (
         "fn twice(x: i32) -> Option<i32>\n"
         "    let v = ^parse(x)?\n"
         "    Some(v + v)\n",
         NOT_RESULT + "Option$i32)",
     ),
-    # Used to be ritz0's InternalError; must be a located refusal instead.
+    # A located refusal, not an InternalError from ritz0.
     "result_in_user_enum_fn": (
         "enum Shade\n"
         "    Dark\n"

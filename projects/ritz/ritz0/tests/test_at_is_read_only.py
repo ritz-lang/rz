@@ -82,14 +82,14 @@ WRITES = {
     "if_body": "fn f(p: @C, b: i32)\n    if b > 0\n        ^p.x = 3\n",
     "while_body": "fn f(p: @C, b: i32)\n    while b > 0\n        ^p.x = 3\n",
     "match_arm": "fn f(p: @C, b: i32)\n    match b\n        0 => ^p.x = 3\n        _ => pass\n",
-    # A cast to `@C` is as read-only as an `@C` param (#4058).
+    # A cast to `@C` is as read-only as an `@C` param.
     "cast_to_shared": "fn f(p: *C)\n    (^p as @C).x = 3\n",
     "cast_to_shared_element": "fn f(p: *W)\n    (^p as @W).a[1] = 3\n",
     "generic_instance": "fn g<T>(p: @T, v: T)\n    ^*p = v\n\nfn f(p: @i32)\n    g<i32>(p, 3)\n",
 }
 
-# ritz1 couldn't lower `p[i].f = v` at all (#2373), so it was refused, but not by
-# this rule.  Through a pointer to an array it's `*(p# + i)` now (#2330), and this
+# ritz1 couldn't lower `p[i].f = v` at all, so it was refused, but not by
+# this rule.  Through a pointer to an array it's `*(p# + i)` now, and this
 # rule refuses it.
 WRITE_GAPS = {}
 
@@ -116,14 +116,14 @@ ALLOWED = {
     "cast_to_a_mutable_reference": ("fn g(p: *C)\n    (p as @&C).x = 3\n", "g(@&c)"),
     "cast_to_a_mutable_reference_element": ("fn g(p: *W)\n    (p as @&W).a[1] = 3\n",
                                             "var w = W { c: c, a: [1, 2] }\n    g(@&w)\n    c.x = w.a[1]"),
-    # The cast is the method's receiver (#4161).
+    # The cast is the method's receiver.
     "cast_to_a_mutable_reference_receiver": ("impl C\n    fn up(self: @&C)\n        self.x = 3\n\n"
                                              "fn g(p: *C)\n    (p as @&C).up()\n", "g(@&c)"),
     "cast_to_a_pointer_receiver": ("impl C\n    fn up(self: @&C)\n        self.x = 3\n\n"
                                    "fn g(p: @C)\n    (p as *C).up()\n", "g(@c)"),
     "cast_to_shared_receiver": ("impl C\n    fn get(self: @C) -> i32\n        self.x + 2\n\n"
                                 "fn g(p: *C) -> i32\n    (p as @C).get()\n", "c.x = g(@&c)"),
-    # A field of the method's result (#4180).
+    # A field of the method's result.
     "deref_receiver_result_field": ("fn g(p: *C) -> i32\n    (*p).me().x + 2\n", "c.x = g(@&c)"),
     "cast_receiver_result_field": ("fn g(p: *C) -> i32\n    (p as @C).me().x + 2\n", "c.x = g(@&c)"),
     "deref_receiver_result_arg": ("fn g(p: *C) -> i32\n    same((*p).me()).x + 2\n", "c.x = g(@&c)"),
@@ -132,7 +132,7 @@ ALLOWED = {
     "cast_receiver_result_deref": ("fn g(p: *C) -> i32\n    let d: C = *(p as @C).me()\n    d.x + 2\n", "c.x = g(@&c)"),
 }
 
-# ritz1 couldn't lower `(p as *C).x = 3` (#2373); it does now.
+# ritz1 couldn't lower `(p as *C).x = 3`; it does now.
 ALLOWED_GAPS = {}
 
 # Whole bindings and by-value fields: the reference is what changes, not what it

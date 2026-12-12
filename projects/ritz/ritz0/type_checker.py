@@ -39,10 +39,10 @@ from type_queries import FloatLitType, TypeQueriesMixin
 from type_refs import RefChecksMixin
 from type_slots import SlotInferMixin
 
-# `sizeof(v)` operands typed as values, for the emitter (#3555, #4066): the
+# `sizeof(v)` operands typed as values, for the emitter: the
 # kinds that can't spell a type.  MethodCall is here because the emitter reads
-# its type from the table, which it must have for `sizeof(recv.method())`
-# (#4066); a Call's stays the emitter's rule.
+# its type from the table, which it must have for `sizeof(recv.method())`;
+# a Call's stays the emitter's rule.
 SIZEOF_VALUE_OPERANDS = (
     rast.IntLit, rast.FloatLit, rast.BoolLit, rast.CharLit,
     rast.CStringLit, rast.NullLit,
@@ -59,7 +59,7 @@ class TypeError(Exception):
         # A slot rule's (§13.2, §13.4): reported on every compile (Typed).
         self.slot = slot
         # Doesn't explain a move error, so it's printed after one (ritz0.py):
-        # a discarded whole array (#3189) beside #2949's move out of `a:&`.
+        # a discarded whole array beside a move out of `a:&`.
         self.after_moves = after_moves
         if span:
             super().__init__(f"{span.file}:{span.line}:{span.column}: {message}")
@@ -130,22 +130,22 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         # The slot an `if`, `match` or block's tails land in (_infer_into).
         self._tail_slot: Optional[rast.Type] = None
         # The carrier ctor _infer_into is typing into its own slot, which
-        # no user enum's same-named variant makes ambiguous (AGAST #4945).
+        # no user enum's same-named variant makes ambiguous.
         self._carrier_in_slot: Optional[rast.Expr] = None
         # Its slot, whose type arguments type the carrier's payload.
         self._carrier_slot: Optional[rast.Type] = None
         # The `if`, `match` or block next inferred is dropped (_infer_discarded).
         self._discarding = False
         # id() of each untyped let / var's value: a generic variant there
-        # takes the fn's return type when that's its enum's (AGAST #4057).
+        # takes the fn's return type when that's its enum's.
         self._untyped_let_values: Set[int] = set()
         # Names an untyped `let t = (1, 2)` binds in the current fn: a tuple
-        # literal binds no type param (#3064), as monomorph has it.
+        # literal binds no type param, as monomorph has it.
         self._tuple_lit_names: Set[str] = set()
         # id(expr) already reported: a literal's elements are inferred twice.
         self._slot_reported: Set[int] = set()
-        # Undeclared struct names a `.field` was refused on, or #3347 refused
-        # at a string literal: each is reported once (AGAST #3404).
+        # Undeclared struct names a `.field` was refused on, or refused
+        # at a string literal: each is reported once.
         self._unknown_structs: Set[str] = set()
         # The types `let` bindings of the current fn hold, each its own copy, so
         # that a name is a `let` when its current type is one of them. A `var` or
@@ -183,7 +183,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         # shares its variants' names with every other instance.
         self.variant_owners: Dict[str, int] = {}
         # The concrete (non-generic) enums declaring each variant: two make a
-        # bare use of it ambiguous (AGAST #2039, the emitter's
+        # bare use of it ambiguous (the emitter's
         # variant_declarers).
         self.variant_declarers: Dict[str, List[str]] = {}
         # `impl Deref for S`: S's name -> (the impl's S<..> arguments, `deref`'s
@@ -197,7 +197,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         self.current_type_params: Set[str] = set()  # type parameters in scope (T, E, etc.)
         # Each trait's method signatures, and the trait bounds of the type
         # parameters in scope ({"F": ["Files"]}): `f.list(n)` on an `f: @&F`
-        # is typed from `Files.list` (AGAST #5029).
+        # is typed from `Files.list`.
         self.trait_methods: Dict[str, Dict[str, rast.TraitMethodSig]] = {}
         self.current_bounds: Dict[str, List[str]] = {}
 
@@ -270,7 +270,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             if isinstance(item, (rast.VarDef, rast.ConstDef)) and item.value is not None:
                 self._check_global_literal(item.value, item.type)
                 # An untyped one is refused, naming its initialiser's type
-                # (LARB R38), which the emitter reads off the table (#3555).
+                # (LARB R38), which the emitter reads off the table.
                 # Quietly: the refusal is the error.
                 if item.type is None:
                     self._quiet_type(item.value)
@@ -396,7 +396,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         # Check body
         first_error = len(self.errors)
         self._check_block(fn.body, fn.ret_type)
-        # An instance's errors name where it was instantiated (AGAST #4844).
+        # An instance's errors name where it was instantiated.
         for error in self.errors[first_error:]:
             add_notes(error, fn)
 
@@ -414,7 +414,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         if block.expr:
             if expected_ret is None or self._is_void(expected_ret):
                 expr_type = self._infer_discarded(block.expr)
-                self._check_discarded(block.expr, expr_type)   # #3189: a void tail
+                self._check_discarded(block.expr, expr_type)   # A void tail
             else:
                 expr_type = self._infer_into(block.expr, expected_ret)
             if expected_ret and not self._value_fits(block.expr, expr_type, expected_ret):
@@ -569,7 +569,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             return rast.NamedType(expr.span, 'StrView', [])
 
         elif isinstance(expr, rast.StringLit):
-            # Bare string literals produce StrView (AGAST #98, Wave 3).
+            # Bare string literals produce StrView (Wave 3).
             # `"hello"` is a zero-copy view { ptr, len }. Use `c"..."` for
             # null-terminated *u8, and call a `String` constructor explicitly
             # for a heap-owned String.
@@ -579,8 +579,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             # C-string literals: c"hello" -> *u8 (null-terminated)
             return rast.PtrType(expr.span, rast.NamedType(expr.span, 'u8', []), mutable=False)
 
-        # Note: SpanStringLit (s"...") was removed in AGAST #98 — bare
-        # StringLit now produces StrView which is layout-compatible.
+        # Note: SpanStringLit (s"...") is gone: bare
+        # StringLit produces StrView which is layout-compatible.
 
         elif isinstance(expr, rast.NullLit):
             # Null is a special pointer type compatible with any pointer
@@ -604,7 +604,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 # A function as a value
                 sig = self.functions.get(expr.name)
                 if sig is not None:
-                    # Its `:&` slots too (AGAST #3035): an un-annotated
+                    # Its `:&` slots too: an un-annotated
                     # `let g = lb` takes for them what `lb(...)` takes.
                     return rast.FnType(expr.span, [ty for _, ty in sig.params],
                                        sig.ret_type, lent=tuple(sorted(sig.lent)))
@@ -635,7 +635,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             target_type = self._infer_type(expr.target)
             self._check_write(expr.target)
             self._infer_into(expr.value, target_type)
-            return rast.TupleType(expr.span, [])   # an assignment is () (#3593)
+            return rast.TupleType(expr.span, [])   # an assignment is ()
 
         elif isinstance(expr, (rast.QualifiedIdent, rast.TypeExpr)):
             return rast.NamedType(expr.span, 'unknown', [])
@@ -713,8 +713,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             if expr.end:
                 self._check_integer_type(self._infer_type(expr.end), expr.end.span)
             # A slice of a Vec, Span or String is one of the same.  Through a
-            # pointer or reference, it slices what that points at (R9 rule 2,
-            # AGAST #3823): `h.p[2:]` with `p: *Vec<T>` is a Vec<T>.
+            # pointer or reference, it slices what that points at (R9 rule 2):
+            # `h.p[2:]` with `p: *Vec<T>` is a Vec<T>.
             if isinstance(base_type, (rast.PtrType, rast.RefType)):
                 inner = self._resolve_alias(base_type.inner)
                 if (isinstance(inner, rast.NamedType)
@@ -746,7 +746,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         right_type = self._infer_type(expr.right)
 
         # An integer literal (`2`, `-1`, `1 * 2`) opposite a float operand is
-        # that float (§7.5, AGAST #4285): `x != 2` compares two f64s, `1 + y`
+        # that float (§7.5): `x != 2` compares two f64s, `1 + y`
         # with `y: f32` is an f32.  The emitter makes it a float constant.
         if float_rules.int_literal_only(expr.left) and self._is_float(right_type):
             left_type = right_type
@@ -768,7 +768,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                           expr.right.span)
             return rast.NamedType(expr.span, 'bool', [])
 
-        # `+%` `-%` `*%` (LARB R63, AGAST #3485) wrap an integer: otherwise
+        # `+%` `-%` `*%` (LARB R63) wrap an integer: otherwise
         # typed as `+` is, below.  Refused on every compile, like a slot error.
         if expr.wrapping:
             for side in (left_type, right_type):
@@ -779,11 +779,11 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
 
         # Arithmetic operators
         if expr.op in ('+', '-', '*', '/', '%'):
-            # Pointer difference, LANGUAGE_SPEC §7.1 (AGAST #3600): `q - p` on two
+            # Pointer difference, LANGUAGE_SPEC §7.1: `q - p` on two
             # `*T` is their distance in elements, an i64.  A reference operand
             # (`@T`, `@&T`, or the `@x` that infers one) falls through to the
             # error below (LARB R16); two pointee types are the emitter's
-            # refusal (#2957), which runs on every compile.
+            # refusal, which runs on every compile.
             if (expr.op == '-' and self._is_raw_ptr(left_type)
                     and self._is_raw_ptr(right_type)):
                 return rast.NamedType(expr.span, 'i64', [])
@@ -865,7 +865,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                     and not isinstance(self._resolve_alias(operand_type),
                                        (rast.PtrType, rast.RefType)):
                 return operand_type
-            # Through an alias of one (`type IP = *i32`, AGAST #4260)
+            # Through an alias of one (`type IP = *i32`)
             pointer = self._resolve_alias(operand_type)
             if isinstance(pointer, (rast.PtrType, rast.RefType)):
                 return pointer.inner
@@ -901,7 +901,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             if fn_name == 'sizeof':
                 if len(expr.args) != 1:
                     self._error("sizeof() requires exactly 1 type argument", expr.span)
-                # A value operand the emitter reads the type of (#3555):
+                # A value operand the emitter reads the type of:
                 # `sizeof('a')`, `sizeof(x as u16)`.  A name may spell a
                 # type, so only kinds that can't.  Quietly: the checker
                 # never looked there, so it reports nothing new.
@@ -944,8 +944,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                         self._error(f"__builtin_alloca expects integer size, got {self._type_str(arg_type)}", expr.span)
                 return rast.PtrType(expr.span, rast.NamedType(expr.span, 'i8', []), mutable=True)
 
-            # Volatile / atomic memory builtins (LANGUAGE_SPEC §18.4-§18.5,
-            # AGAST #1879): the value-returning ones return the pointee type.
+            # Volatile / atomic memory builtins (LANGUAGE_SPEC §18.4-§18.5):
+            # the value-returning ones return the pointee type.
             if fn_name in ('volatile_load', 'volatile_store', 'atomic_load',
                            'atomic_store', 'atomic_xchg', 'atomic_cmpxchg',
                            'atomic_fetch_add', 'atomic_fetch_sub', 'atomic_fetch_and',
@@ -958,14 +958,14 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                     return ptr_ty.inner
                 return rast.NamedType(expr.span, 'unknown', [])
 
-            # The print builtins: print(str) / eprint(str) (AGAST #1641), and
+            # The print builtins: print(str) / eprint(str), and
             # println / eprintln / write / writeln when the literal holds a
-            # placeholder (AGAST #202; otherwise they keep their ordinary
+            # placeholder (otherwise they keep their ordinary
             # signature). The lowering (_emit_interp_string_print) is the call
             # whatever fn of the name is in scope, and its value is
             # Result<(), Errno>: the first failing piece's errno, or Ok
-            # (LANGUAGE_SPEC §2.6, AGAST #4962). format_into(sink, str)
-            # appends and has no value (AGAST #1824).
+            # (LANGUAGE_SPEC §2.6). format_into(sink, str)
+            # appends and has no value.
             interp_line = (fn_name in ('println', 'eprintln')
                            and any(isinstance(a, rast.InterpString)
                                    for a in expr.args))
@@ -1041,7 +1041,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             self._callees[id(expr)] = (fn_sig, 0)
 
             # The callee's type parameters are its own, not the caller's types
-            # of the same name (AGAST #2966): `take<T>(p: @T)` beside a
+            # of the same name: `take<T>(p: @T)` beside a
             # `struct T` takes an `@i32`, and returns no `struct T`.
             captured = {tp for tp in fn_sig.type_params
                         if tp not in self.current_type_params
@@ -1049,7 +1049,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                              or tp in self.type_aliases)}
             caller_params = self.current_type_params
             # Every one of the callee's own params is opaque in its slots, not
-            # just a single capital's (`T0`..`T11`, AGAST #4260).
+            # just a single capital's (`T0`..`T11`).
             self.current_type_params = caller_params | captured | set(fn_sig.type_params)
             try:
                 arg_types = self._check_call_args(expr, fn_name, fn_sig)
@@ -1061,8 +1061,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 return rast.NamedType(expr.span, 'unknown', [])
             if fn_sig.ret_type is None:
                 return rast.NamedType(expr.span, 'void', [])
-            # A generic fn's return type at the call's type args (AGAST
-            # #3554): `vec_new<u64>()` is a Vec<u64>, and `id(3)` an i64.
+            # A generic fn's return type at the call's type args:
+            # `vec_new<u64>()` is a Vec<u64>, and `id(3)` an i64.
             mapping = self._call_type_args(expr, fn_sig, arg_types)
             for tp in captured:
                 mapping.setdefault(tp, rast.NamedType(expr.span, 'unknown', []))
@@ -1072,7 +1072,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
 
         else:
             # Indirect call: type the callee for the table, since the emitter
-            # reads a `(p as EfiFn2)(...)` cast's callconv off it (#3555),
+            # reads a `(p as EfiFn2)(...)` cast's callconv off it,
             # and the args.
             self._quiet_type(expr.func)
             self._infer_args(expr)
@@ -1146,7 +1146,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
 
         # `Color.red()` names the type `Color` even when another enum has a
         # variant `Color` (`Mode.Color`): a variant is reached qualified as a
-        # receiver, a type only bare (AGAST #3618).
+        # receiver, a type only bare.
         type_receiver = self._type_receiver_name(expr.expr)
         if type_receiver is not None:
             receiver_type = rast.NamedType(expr.expr.span, type_receiver, [])
@@ -1154,7 +1154,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             receiver_type = self._infer_type(expr.expr)
 
         # `Color.Green(1)`: a variant constructed through its enum, unless a
-        # local shadows the enum (`var Opt: S`, AGAST #4260)
+        # local shadows the enum (`var Opt: S`)
         if self._type_receiver_name(expr.expr) in self.enums:
             enum = self.enums[expr.expr.name]
             if any(v.name == expr.method for v in enum.variants):
@@ -1182,7 +1182,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 self._slot_error(ref_rules.no_method(expr.method, 'StrView'),
                                  expr.name_span or expr.span)
                 return rast.NamedType(expr.span, 'unknown', [])
-            # ritzlib's own `impl StrView` declares some (AGAST #3154).
+            # ritzlib's own `impl StrView` declares some.
             self._check_value_args(expr, receiver)
             if self._is_strview_as_bytes(receiver, expr):
                 return self._span_of_u8(expr.span)
@@ -1230,7 +1230,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             self._check_receiver(expr, receiver_sig)
 
         if fn_sig is None and self._is_user_type_without(receiver, type_name, expr.method):
-            # Method syntax reaches only impl methods (§9, AGAST #3244).
+            # Method syntax reaches only impl methods (§9).
             self._infer_args(expr)
             self._slot_error(ref_rules.no_method(expr.method, type_name,
                                        self._free_call(expr, type_name)),
@@ -1238,10 +1238,10 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             return rast.NamedType(expr.span, 'unknown', [])
 
         if fn_sig is None and self._is_generic_instance_without(receiver, expr.method):
-            # `w.nope()` on a `W<i32>`: ritz1's words, at the method name
-            # (AGAST #3649). The instance has no `impl W$i32` to hint at.
+            # `w.nope()` on a `W<i32>`: ritz1's words, at the method name.
+            # The instance has no `impl W$i32` to hint at.
             self._infer_args(expr)
-            # Named as ritz1 names it, not by its linked name (AGAST #4266).
+            # Named as ritz1 names it, not by its linked name.
             instance = (display_generic_name(receiver.name, receiver.args)
                         if receiver.args else instance_display_name(receiver.name))
             self._slot_error(ref_rules.no_method(expr.method, instance),
@@ -1480,7 +1480,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             return ty or rast.NamedType(expr.span, 'unknown', [])
 
         # `RepoError.NotFound` is a `RepoError`, though `ServiceError` has a
-        # variant `RepoError(RepoError)` and a `NotFound` too (AGAST #2534):
+        # variant `RepoError(RepoError)` and a `NotFound` too:
         # a bare name looked up as a value finds that variant first. As
         # `Color.Green(1)` does in _check_method_call.
         if self._type_receiver_name(expr.expr) in self.enums:
@@ -1535,7 +1535,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             self._error(f"type {inner_type.name} has no fields", expr.span)
             return rast.NamedType(expr.span, 'unknown', [])
 
-        # Find field: a generic struct's at the receiver's type args (#3554).
+        # Find field: a generic struct's at the receiver's type args.
         for field_name, field_type in struct_info.fields:
             if field_name == expr.field:
                 if struct_info.type_params and \
@@ -1658,7 +1658,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         index_type = self._infer_type(expr.index)
 
         # `p[1..3]` is a slice of it, not an element: of a Vec<T>, through
-        # any pointers, a Vec<T> (vec_slice<T>, AGAST #2451).
+        # any pointers, a Vec<T> (vec_slice<T>).
         if isinstance(expr.index, rast.Range):
             vec = self._strip_indirection(base_type)
             if isinstance(vec, rast.NamedType) and vec.name == 'Vec' and vec.args:
@@ -1676,7 +1676,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         elif isinstance(base_type, (rast.PtrType, rast.RefType)):
             return self._element_behind(base_type)
         elif isinstance(base_type, rast.NamedType):
-            # A Vec or Span gives its element (#2443: `(*p)[i].m()` and
+            # A Vec or Span gives its element (`(*p)[i].m()` and
             # `v[i].m()` reach M's receiver check). Anything else could be a
             # String etc - allow indexing. In full implementation, would look
             # up Index trait
@@ -1700,7 +1700,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         The emitter refuses a reference to anything else (_index_through)."""
         inner = self._resolve_alias(pointer.inner)
         if isinstance(inner, rast.ArrayType):
-            # `*[N]T` too since #2330: element i at stride T, in every position.
+            # `*[N]T` too: element i at stride T, in every position.
             return inner.inner
         if isinstance(inner, rast.NamedType):
             if inner.name == 'String':
@@ -1711,7 +1711,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             if held is not None:
                 return held
             # A struct with an `impl Index`: `mk()[2]` on a `*Tally` is the
-            # pointee's `index`, as the emitter dispatches it (AGAST #4260)
+            # pointee's `index`, as the emitter dispatches it
             index = self.functions.get(f"{inner.name}_index")
             if index is not None and index.ret_type is not None:
                 return self._strip_indirection(index.ret_type)
@@ -1760,7 +1760,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 return then_type
             if self._value_fits(expr.then_block.expr, then_type, else_type):
                 return else_type
-            if not discarded:   # a dropped if's branches needn't agree (#3593)
+            if not discarded:   # a dropped if's branches needn't agree
                 self._error(f"if branches have different types: {self._type_str(then_type)} "
                             f"and {self._type_str(else_type)}",
                             (expr.else_block.expr or expr).span)
@@ -1776,7 +1776,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         if struct_info is None:
             self._error(f"undefined struct: {expr.name}", expr.span)
             # Its values are typed still: a built-in (`Span`) is a struct
-            # monomorph knows, and binds its args from them (AGAST #3554).
+            # monomorph knows, and binds its args from them.
             for _, value in expr.fields:
                 self._infer_type(value)
             return rast.NamedType(expr.span, expr.name, [])
@@ -1785,7 +1785,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         provided_fields = {name: value for name, value in expr.fields}
         expected_fields = {name: ty for name, ty in struct_info.fields}
         # A spelled-out `Box2<u8> { v: .. }`: its fields at those args, so `v`
-        # is a u8 and a T in it is that field's error (AGAST #3424).
+        # is a u8 and a T in it is that field's error.
         params = struct_info.type_params or []
         if params and expr.type_args and len(expr.type_args) == len(params):
             subst = TypeSubstitution(dict(zip(params, expr.type_args)))
@@ -1809,7 +1809,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         if expr.type_args:
             return rast.NamedType(expr.span, expr.name, list(expr.type_args))
         # An args-less generic literal is the instance its fields bind (§9.2
-        # rule 2, as monomorph infers it; AGAST #3554); unbound, it's left bare
+        # rule 2, as monomorph infers it); unbound, it's left bare
         # for monomorph to report.
         bound, conflict = bind_type_params(params, pairs, self._resolve_alias)
         if params and all(tp in bound and tp not in conflict for tp in params):
@@ -1847,7 +1847,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
 
             arm_type = self._infer_arm(arm.body, slot, discarded)
             # The first arm that yields a known type decides (as the
-            # emitter's _note_match_result_type did, #4068): an `unknown` arm
+            # emitter's _note_match_result_type does): an `unknown` arm
             # (`s[1..3]` of a generic's Span) or one that leaves (a block
             # ending in `return`, typed void) says nothing.
             leaves = arm_diverges(arm.body)
@@ -1859,7 +1859,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 pass
             elif self._value_fits(result_body, result_type, arm_type):
                 result_type, result_body = arm_type, arm.body
-            elif not discarded:   # a dropped match's arms needn't agree (#3593)
+            elif not discarded:   # a dropped match's arms needn't agree
                 # At the arm: a block arm's body span is column 1 of its line.
                 self._error(f"match arms have different types: {self._type_str(result_type)} "
                           f"and {self._type_str(arm_type)}", arm.span)
@@ -1875,7 +1875,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             # A bare `None` parses as an IdentPattern. When the scrutinee's
             # enum declares that name it is a variant case and binds nothing,
             # as the emitter takes it; bound, it shadowed the variant in the
-            # arm's body with the scrutinee's type (AGAST #3605).
+            # arm's body with the scrutinee's type.
             if not self._declares_variant(expected_type, pattern.name):
                 self.locals[pattern.name] = self._as_arm(expected_type)
         elif isinstance(pattern, rast.VariantPattern):
@@ -1887,7 +1887,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             elif self._declares_variant(expected_type, pattern.name):
                 # The scrutinee's own enum, as the emitter takes it: not the
                 # last one registered with a variant of the name, a unit
-                # `SlugVerdict.Ok` beside a Result's `Ok(v)` (AGAST #3556).
+                # `SlugVerdict.Ok` beside a Result's `Ok(v)`.
                 enum_name = self._strip_indirection(expected_type).name
             elif self._builtin_variant_payload(pattern, expected_type) is not None:
                 enum_name = None
@@ -1905,7 +1905,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 if enum_info:
                     # A generic enum's payload at the scrutinee's type args:
                     # `Some(x)` of an Option<Vec<i32>> binds a Vec<i32>, not
-                    # a `T` (AGAST #3554).
+                    # a `T`.
                     scrut = self._strip_indirection(expected_type)
                     subst = None
                     if (enum_info.type_params and isinstance(scrut, rast.NamedType)
@@ -1923,7 +1923,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             # An emitter-instantiated Option / Result (undeclared here): its
             # payload is the scrutinee's type arg all the same, `Err(x)` of a
             # Result<T, E> an E.  Monomorph reads it from the table: it has
-            # no binding types of its own to fall back on (AGAST #4099).
+            # no binding types of its own to fall back on.
             payload = self._builtin_variant_payload(pattern, expected_type)
             for sub_pat in pattern.fields:
                 self._check_pattern(sub_pat, ref_rules.lent_payload(

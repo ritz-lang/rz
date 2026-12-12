@@ -242,7 +242,7 @@ pub fn main() -> i32
     let r: *i32 = @lp[k + 1].y
     return *q + *r
 """,
-    # AGAST #2097: an N-D array struct field `m: [2][3]i32`.  Every index is
+    # An N-D array struct field `m: [2][3]i32`.  Every index is
     # written with a distinct value and read back; the neighbouring scalar
     # fields catch a field laid out too small (overrun) or at the wrong
     # offset.  sum(r*3+c+1 for 2x3) = 21; 21 + tag 1 + tail 20 = 42.
@@ -433,7 +433,7 @@ pub fn main() -> i32
         return 1
     return h.m[1][1].x + (h.m[1][1].y as i32) + h.k + 7
 """,
-    # AGAST #2152: an N-D field reached through an indexed base -- a local
+    # An N-D field reached through an indexed base -- a local
     # and a global array of structs, `arr[i].m[j][k]`.  Neighbouring
     # elements and rows are checked so a wrong stride shows.
     "index_base_array": """\
@@ -560,8 +560,8 @@ pub fn main() -> i32
         return 1
     return a.m[1][2] + ap[1].m[0][1] + h.pp[1].m[1][0] + 7
 """,
-    # AGAST #2166: `(*gp).f` with a module-level `var gp: *M`.  ritz1
-    # resolved the field type (#2152) but emit_member_ptr could not address
+    # `(*gp).f` with a module-level `var gp: *M`.  ritz1
+    # resolved the field type but emit_member_ptr could not address
     # it: "unhandled EXPR_MEMBER" on both read and assign.  The scalar
     # repro, an N-D field element, a compound assign, a nested
     # `(*(*gp).nx).t` base, and a local `gp` shadowing the global (its
@@ -626,8 +626,8 @@ pub fn main() -> i32
         return 1
     return (sizeof(s.m[0][1]) + sizeof(s.m[1]) + sizeof(arr[1].m[0][2]) + sizeof((*p).m[1][2]) + sizeof(arr[0].m[1]) + 6) as i32
 """,
-    # AGAST #2099: a whole struct element `g[i][j] = q` stores the `%P` at the
-    # element's address, as a 1-D `[N]P` element store does (#190). P's fields
+    # A whole struct element `g[i][j] = q` stores the `%P` at the
+    # element's address, as a 1-D `[N]P` element store does. P's fields
     # differ in width, so a store at the wrong width or stride shows up in a
     # neighbour; a 3-D leaf takes the same path.
     "struct_elem_store": """\
@@ -732,7 +732,7 @@ pub fn main() -> i32
         return 1
     return (w.a[1][2].k as i32) + 2
 """,
-    # AGAST #3377: N-D local initialisers, list and fill at every level
+    # N-D local initialisers, list and fill at every level
     # (an outer `[row; n]` copies the row), scalar and struct leaves.
     "local_initializers": """\
 struct P
@@ -750,7 +750,7 @@ pub fn main() -> i32
         return 2
     return g[1][2] + (h[2][1] as i32) + (k[0][0][0].b as i32) + 25
 """,
-    # ... of a Drop struct (LARB R39, AGAST #3376): a store drops the old
+    # ... of a Drop struct (LARB R39): a store drops the old
     # element and the stored one is moved, not dropped.  g must be
     # initialised (§3.3).  g[1][1] = q drops x=2, g[0][1] = .. drops x=0:
     # 30 + 7 + 3 + D (2).  Without the drop it is 40.
@@ -773,8 +773,8 @@ pub fn main() -> i32
     g[0][1] = S { x: 7 }
     return g[1][1].x + g[0][1].x + g[1][0].x + D
 """,
-    # AGAST #3306: a whole struct element read as a value loads the `%P` at
-    # the element's address, as #2099 stores one: element to element, into an
+    # A whole struct element read as a value loads the `%P` at
+    # the element's address, as a store of one does: element to element, into an
     # annotated and an unannotated `let`, and a 3-D leaf.  P's fields differ
     # in width, so a load at the wrong width or stride shows in a neighbour.
     "struct_elem_load": """\
@@ -905,7 +905,7 @@ pub fn main() -> i32
 """,
     # ... of a Drop struct, through borrowing receivers: no read drops the
     # element (D is still 0 in the scope: 3 + 5 + 0).  g must be initialised
-    # (§3.3) and drops at scope end in index order (LARB R39, AGAST #3376):
+    # (§3.3) and drops at scope end in index order (LARB R39):
     # D = 0 + 5 + 0 + 3 after it, so 8 + 8 + 26.  Moving one out by value is
     # refused (FAIL_CLOSED).
     "struct_elem_load_drop": """\
@@ -934,7 +934,7 @@ pub fn main() -> i32
         w = g[1][1].peek() + g[0][1].peek() + D * 100
     return w + D + 26
 """,
-    # AGAST #3379 (LARB R40): a row of a `[2][3][2]u8` is a `[3][2]u8`, walked
+    # LARB R40: a row of a `[2][3][2]u8` is a `[3][2]u8`, walked
     # in turn.  Cell (i, j, k) holds 6i + 2j + k: row[2][1] is 5 then 11, each
     # r[0] 6i + 2j (0 + 2 + 4 + 6 + 8 + 10): 46 over 6 inner trips.
     "for_in": """\
@@ -955,7 +955,7 @@ pub fn main() -> i32
         return 1
     return t - 4
 """,
-    # AGAST #2098: a `*[N][M]T` local and param point at the whole array:
+    # A `*[N][M]T` local and param point at the whole array:
     # `p[i][j]` and `(*p)[i][j]` are one element, a compound assign through one
     # included, over a local and a global; a null one compares as a pointer.
     "pointee": """\
@@ -989,10 +989,10 @@ pub fn main() -> i32
         return 3
     return get(@g, 1, 2) + p[1][0] + (*q)[1][2] + GG[1][2] + 5
 """,
-    # AGAST #3635: a `*[N][M]T` held anywhere else than a param or a typed
+    # A `*[N][M]T` held anywhere else than a param or a typed
     # local is the same plane pointer: a struct field, read, stored and `+=`
     # through as `s.p[i][j]` and `(*s.p)[i][j]` (the deref form crashed
-    # ritz0 with "Cannot index type", #4123) ...
+    # ritz0 with "Cannot index type") ...
     "pointee_field": """\
 struct S
     k: i32
@@ -1131,7 +1131,7 @@ pub fn main() -> i32
     return c[1][1] + d[0][1] + mk()[0][2] + 15
 """,
     # ... a step `*(p + k)` copies the plane k past p's ...
-    # AGAST #4122: and every other place a `*[N][M]T` can be written: behind a
+    # And every other place a `*[N][M]T` can be written: behind a
     # reference (`@*[N][M]T` / `@&*[N][M]T`, `(*r)[i][j]`) ...
     "pointee_ref": """\
 fn bump(r: @&*[2][3]i32)
@@ -1332,7 +1332,7 @@ pub fn main() -> i32
     let q = p + 1
     return q[1][2] + (*q)[0][0]
 """,
-    # AGAST #3634: a by-value `[2][3]i32` param is `[2 x [3 x i32]] %a.arg`, as
+    # A by-value `[2][3]i32` param is `[2 x [3 x i32]] %a.arg`, as
     # ritz0 spells it, and the callee's own copy: its store doesn't reach g.
     # Cell (i, j) holds 3i + j (sum 15); `twice` hands its param on by value.
     "param_by_value": """\
@@ -1382,7 +1382,7 @@ pub fn main() -> i32
         return 1
     return pb(ps) + 30
 """,
-    # AGAST #3634: `-> [2][3]i32` is `[2 x [3 x i32]]`; `return g` hands the
+    # `-> [2][3]i32` is `[2 x [3 x i32]]`; `return g` hands the
     # local back, and an annotated `var`, an inferred `let` and a param take it.
     "return_by_value": """\
 fn mk(k: i32) -> [2][3]i32
@@ -1404,7 +1404,7 @@ pub fn main() -> i32
     return g[1][2] + h[1][2] + at(mk(3), 1, 1) + at(h, 1, 0) + 9
 """,
     # ... a large one (2 KiB, past SRET_MIN_BYTES) is `ptr byval` in and
-    # `ptr sret` out, as a 1-D one is (#2306, #3181); both still copies.
+    # `ptr sret` out, as a 1-D one is; both still copies.
     "by_value_large": """\
 fn mk(k: i32) -> [16][32]i32
     var g: [16][32]i32
@@ -1457,7 +1457,7 @@ pub fn main() -> i32
         D = D + 10 * h[1][0].x
     return D + 16
 """,
-    # AGAST #3634: `Box<[2][3]u8>` holds the whole array as its field.
+    # `Box<[2][3]u8>` holds the whole array as its field.
     "generic_arg": """\
 struct Box<T>
     v: T
@@ -1573,10 +1573,10 @@ def test_ritz1_nested_array(ritz1_bin, tmp_path, name):
 
 
 # Every multi-dimensional array use ritz1 does NOT lower must be a compile
-# error naming the source line, never a silent `[N x i64]` (AGAST #1509).
+# error naming the source line, never a silent `[N x i64]`.
 # `needle` is the `:line:` the error must name.
 FAIL_CLOSED = {
-    # AGAST #2098 / #3635 / #4122: every `*[N][M]T` is lowered (RUNNABLE
+    # Every `*[N][M]T` is lowered (RUNNABLE
     # "pointee*"); an address of another shape, or of a 1-D array, is refused
     # as ritz0 refuses it.
     "pointee_shape_mismatch": ("""\
@@ -1593,7 +1593,7 @@ pub fn main() -> i32
     var g: [6]i32
     return f(@g)
 """, ":6:", "a reference to one type doesn't fit a reference to another"),
-    # AGAST #3635: `let c = *p` copies, but not move-only elements out from
+    # `let c = *p` copies, but not move-only elements out from
     # behind the pointer, as ritz0 refuses it.
     "pointee_deref_copy_move_only": ("""\
 struct S
@@ -1609,7 +1609,7 @@ pub fn main() -> i32
     let c = *p
     return c[0][1].x
 """, ":11:", "moves its move-only elements out from behind the pointer"),
-    # AGAST #2097: field_new keeps an N-D shape now, but an enum payload
+    # Field_new keeps an N-D shape now, but an enum payload
     # binding has no N-D lowering (`A(g) => g[1][2]` loaded the payload as
     # an i64 and indexed it as a byte pointer), so both payload forms stay
     # located errors.
@@ -1637,7 +1637,7 @@ pub fn main() -> i32
     let e: E = E.B(1)
     return 0
 """, ":2:", "multi-dimensional array type is not supported as an enum variant payload"),
-    # AGAST #2097: a row of a struct field is no more a value than a row
+    # A row of a struct field is no more a value than a row
     # of a local.
     "field_row_as_value": ("""\
 struct M
@@ -1665,7 +1665,7 @@ pub fn main() -> i32
     var g: [2][2]i32 = [[1, 2], [3, 4]]
     return g[1][1]
 """, ":1:", "cannot parse item"),
-    # AGAST #3377: an N-D local initialiser is `[a, b, ..]` / `[v; n]` at
+    # An N-D local initialiser is `[a, b, ..]` / `[v; n]` at
     # every level, with each level's count: a scalar row, a short literal, a
     # named row and a move-only row copied by `[row; n]` are refused.
     "local_initializer": ("""\
@@ -1674,7 +1674,7 @@ pub fn main() -> i32
     return g[1][1]
 """, ":2:", "a row of a multi-dimensional array initializer must be"),
     # A literal short of its slot's length is LARB R42's error, on Sema since
-    # AGAST #4011: it stops the compile before the emitter's shape refusal.
+    # It stops the compile before the emitter's shape refusal.
     "local_initializer_short": ("""\
 pub fn main() -> i32
     var g: [2][2]i32 = [ [1, 2] ]
@@ -1730,7 +1730,7 @@ pub fn main() -> i32
     g = 0
     return 0
 """, ":4:", "assigning a whole multi-dimensional array is not supported"),
-    # AGAST #4666: a row store is lowered (test_ritz1_parity_emit_gaps.py); a
+    # A row store is lowered (test_ritz1_parity_emit_gaps.py); a
     # scalar is no row, refused as a whole-array store from it is.
     "row_assign": ("""\
 pub fn main() -> i32
@@ -1738,7 +1738,7 @@ pub fn main() -> i32
     g[1] = 0
     return 0
 """, ":3:", "whole-array assignment to a local array from this value"),
-    # AGAST #3306: a struct element is a value only where a struct goes.
+    # A struct element is a value only where a struct goes.
     "struct_elem_int_slot": ("""\
 struct P
     a: i32
@@ -1763,7 +1763,7 @@ pub fn main() -> i32
     let t: S = g[1][1]
     return t.x
 """, ":11:", "cannot move out of an array element"),
-    # AGAST #3634: a by-value N-D param, return or whole assignment takes an
+    # A by-value N-D param, return or whole assignment takes an
     # array of its own shape only, as ritz0 says it at the value.
     "param_shape_mismatch": ("""\
 fn f(a: [2][3]i32) -> i32
@@ -1854,13 +1854,13 @@ def test_ritz1_nested_array_fails_closed(ritz1_bin, tmp_path, name):
 )
 def test_ritz1_nested_array_layout(ritz1_bin, tmp_path, decl, llvm):
     """The storage is the real nested type, local and global, as ritz0 lays it out."""
-    # The local is `l`: it can't take the global's name (AGAST #2407).
+    # The local is `l`: it can't take the global's name.
     local = decl.replace("var g", "var l")
     program = f"{decl}\n\npub fn main() -> i32\n    {local}\n    return 0\n"
     comp, ll = _compile("ritz1_bootstrap", tmp_path, "layout", program)
     assert comp.returncode == 0, comp.stderr[-2000:]
     ir = plain_globals(ll.read_text())
-    assert f"@g = global {llvm} zeroinitializer" in ir, ir   # external since #5027
+    assert f"@g = global {llvm} zeroinitializer" in ir, ir   # external
     assert f"alloca {llvm}" in ir, ir
 
 
@@ -1869,7 +1869,7 @@ def test_ritz1_nested_array_by_value_abi(ritz1_bin, tmp_path):
     """AGAST #3634: a by-value `[N][M]T` param and return are ritz0's nested
     `[N x [M x T]]`, and a large one (`by_value_large`) `ptr byval` / `ptr
     sret` at the leaf's alignment, as a 1-D one is (#2306, #3181)."""
-    # A private free fn is external under a mangled symbol in ritz1 (#4356),
+    # A private free fn is external under a mangled symbol in ritz1,
     # so match its `define` line by name and check the ABI text after it.
     sigs = {
         "return_by_value": [

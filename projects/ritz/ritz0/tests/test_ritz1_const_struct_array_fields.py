@@ -231,7 +231,7 @@ pub fn main() -> i32
     return T[0].x + T[1].x
 """
 
-# R75 (AGAST #3673): a unit variant field is its tag, a payload enum's
+# R75: a unit variant field is its tag, a payload enum's
 # payload bytes zero; `E.V` and a bare `V` alike.
 ENUM = """\
 enum Color
@@ -316,7 +316,7 @@ pub fn main() -> i32
     return 3
 """
 
-# A multi-dimensional array field (AGAST #4175): one array literal per
+# A multi-dimensional array field: one array literal per
 # dimension, each leaf lowered as a field of its type.  `[[` lexes as an
 # attribute, so a nested literal opens `[ [`.
 ARRAY_2D = """\
@@ -437,7 +437,7 @@ REFUSED = {
     # A nested field is named by its dotted path.
     "nested_path": ("struct P\n    inn: In\n\nconst T: [1]P = [P { inn: In { a: ^mk() } }]\n",
                     "field 'inn.a' is not a constant integer expression"),
-    # R75: a unit variant only (AGAST #3673); a payload variant stays refused,
+    # R75: a unit variant only; a payload variant stays refused,
     # constructed or named bare.
     "enum_payload": ("struct P\n    s: Shape\n\nconst T: [1]P = [P { s: ^Shape.Circle(1) }]\n",
                      "field 's' is a variant with a payload, which isn't a constant initialiser"),
@@ -453,7 +453,7 @@ REFUSED = {
                   "field 'a' is not an array literal of 2 elements"),
     "array_elem": ("struct P\n    a: [2]In\n\nconst T: [1]P = [P { a: [In { a: 1 }, In { a: ^mk() }] }]\n",
                    "field 'a[1].a' is not a constant integer expression"),
-    # A multi-dimensional one names its inner literals by their indices (AGAST #4175).
+    # A multi-dimensional one names its inner literals by their indices.
     "array_2d_len": ("struct P\n    a: [2][2]i32\n\nconst T: [1]P = [P { a: [ [1, 2], ^[3] ] }]\n",
                      "field 'a[1]' is not an array literal of 2 elements"),
     "array_2d_elem": ("struct P\n    a: [2][2]In\n\nconst T: [1]P = [P { a: [ [In { a: 1 }, In { a: 2 }], [In { a: 3 }, In { a: ^mk() }] ] }]\n",
@@ -463,7 +463,7 @@ REFUSED = {
 # The element each row's bad field is in, when it isn't element 0.
 REFUSED_ELEM = {"float_const": 1}
 
-# ritz1's limit: ritz0 rounds every f32 literal exactly and lowers these (#3670).
+# ritz1's limit: ritz0 rounds every f32 literal exactly and lowers these.
 RITZ1_ONLY = {"f32_too_many_digits", "f32_too_many_decimals"}
 
 

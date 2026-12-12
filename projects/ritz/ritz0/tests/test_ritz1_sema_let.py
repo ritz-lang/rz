@@ -236,7 +236,7 @@ def test_an_untyped_let_sema_cannot_type_is_not_refused(request, tmp_path, compi
     assert comp.returncode == 0 and ll.exists(), f"{compiler} refused it:\n{out}"
 
 
-# A `for x in` element is a `let` (AGAST #2389) over a Vec field too: Sema
+# A `for x in` element is a `let` over a Vec field too: Sema
 # names its element through the Vec's buffer, as the emitter indexed it.
 VEC_FIELD = """\
 import ritzlib.gvec
@@ -268,7 +268,7 @@ def test_an_element_of_a_vec_field_is_a_let(request, tmp_path, compiler):
 
 # `sizeof(f(d))` sizes f's result and never lowers the call, so the emitter
 # never paired its argument with f's param: a `D` there was accepted, and
-# Sema doesn't judge it either (as call_check mutes it, AGAST #3503).
+# Sema doesn't judge it either (as call_check mutes it).
 SIZEOF_ARG = """\
 struct C
     x: i32

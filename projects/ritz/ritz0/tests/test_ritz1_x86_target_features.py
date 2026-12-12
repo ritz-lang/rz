@@ -261,9 +261,8 @@ def test_intrinsic_fns_honour_masked_native_features(program_ll, tmp_path):
         assert not avx, f"{fn} uses AVX under {' '.join(MASKED_NATIVE)}: {avx[:4]}"
 
 
-# aes and aes_gcm import cryptosec.mem, whose mem_zero held an `asm x86_64:`
-# block until #1864 made it ritzlib's secure_zero.  ritz1 parses asm (AGAST
-# #3394) and lowers it (#3395); an imported fn is declared, not emitted, so
+# aes and aes_gcm import cryptosec.mem, whose mem_zero is ritzlib's secure_zero.
+# ritz1 parses and lowers asm; an imported fn is declared, not emitted, so
 # these compile without it either way.
 
 
@@ -278,7 +277,7 @@ def test_intrinsic_fns_honour_masked_native_features(program_ll, tmp_path):
 def test_cryptosec_source_compiles_at_O2_without_march_flags(ritz1_bin, tmp_path, name,
                                                            monkeypatch):
     assert CRYPTOSEC.is_dir(), "projects/cryptosec is tracked; its absence is a broken checkout, not an environment (AGAST #3797)"
-    # A private, empty store (AGAST #1901): with mem.ritz's interface text
+    # A private, empty store: with mem.ritz's interface text
     # stored, ritz1 parses that -- mem_zero's asm body emptied -- and never
     # meets the asm, so the result would depend on what the cache holds.
     monkeypatch.setenv("RITZ_CACHE_DIR", str(tmp_path / "cas"))
@@ -291,7 +290,7 @@ def test_cryptosec_source_compiles_at_O2_without_march_flags(ritz1_bin, tmp_path
     )
 
 
-# AGAST #4852: the features are flagged as the intrinsic is declared
+# The features are flagged as the intrinsic is declared
 # (add_extern), per fn, not found by scanning each body's IR text.  So pin
 # what that bookkeeping can get wrong: a second caller of an intrinsic whose
 # extern is already registered (add_extern returns early for it), a fn

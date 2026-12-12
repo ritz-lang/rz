@@ -83,9 +83,9 @@ pub fn main() -> i32
 """, 3),
 }
 
-# AGAST #3029: a literal or fill with no `[N]T` slot of its own reached
+# A literal or fill with no `[N]T` slot of its own reached
 # emit_expr's shadow `[N x i64]`, whose ADDRESS became the value: each of these
-# ran to a wrong answer or a segfault on ritz1, and #3014 refused them.  An
+# ran to a wrong answer or a segfault on ritz1, and are refused.  An
 # enum or Option payload is built in the payload's own `[N]T`, and a pointer
 # element types the `let` as `[N]*T`, T recorded so `*a[1]` loads T's width.
 PAYLOAD_ROWS = {
@@ -133,7 +133,7 @@ pub fn main() -> i32
         Ok(v) => return 9
         Err(a) => return a[0] + a[1] + 2
 """, 3),
-    # A struct element: emit_expr's #2266 branch returned the literal's address.
+    # A struct element: the literal's address must not be the value.
     "struct_element_payload": ("""\
 struct C
     x: i32

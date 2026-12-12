@@ -70,7 +70,7 @@ fn make(id: i32) -> Tracked
 
 """
 
-# --- `:=` forms that #1527 rejects -------------------------------------------
+# --- `:=` forms that are rejected --------------------------------------------
 
 # name -> (program, expected exit status)
 MOVE_FORMS = {
@@ -86,7 +86,7 @@ pub fn main() -> i32
     let r = R { pos: 4 }
     return take(r) as i32
 """, 4),
-    # A scalar, and a `self:=` receiver (#3249): the unspaced spellings
+    # A scalar, and a `self:=` receiver: the unspaced spellings
     # SPACED_MOVE refuses with a space.
     "scalar_i64": ("""\
 fn twice(r:= i64) -> i64
@@ -213,7 +213,7 @@ pub fn main() -> i32
 # --- borrow forms that already worked, pinned against regression ------------
 
 CONTROL_FORMS = {
-    # `name:& T` (#1301): the alternative `:=` mirrors.
+    # `name:& T`: the alternative `:=` mirrors.
     "free_fn_colon_amp": ("""\
 struct R
     pos: i64
@@ -226,7 +226,7 @@ pub fn main() -> i32
     seek(@&r, 3)
     return r.pos as i32
 """, 3),
-    # `self:&` receivers (#1522), typed and bare.
+    # `self:&` receivers, typed and bare.
     "self_colon_amp": ("""\
 struct R
     pos: i64
@@ -268,7 +268,7 @@ def _compile(compiler: str, tmp_path: Path, program: str):
         comp = run_ritz0([str(src), "-o", str(ll)], cwd=tmp_path, env=env, timeout=300)
     else:
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         comp = subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=tmp_path,
                               env=env, capture_output=True, text=True, timeout=300)
@@ -367,7 +367,7 @@ pub fn main() -> i32
     assert not ll.exists(), f"{compiler} wrote an artifact for `{spelling}`"
 
 
-# --- the spaced `: =` is not a move parameter (AGAST #3911) ------------------
+# --- the spaced `: =` is not a move parameter ------------------
 
 # ritz0 lexes `:=` as one COLON_EQ token, so `r: = T` is a COLON and then an
 # `=` where a type belongs.  ritz1 lexed `:=` as COLON ASSIGN and accepted both

@@ -77,7 +77,7 @@ CASES = {
         "pub fn seq(self: @Message) -> u32\n    self.header.seq\n",
         [],
     ),
-    # #4636: the C ctype names have no `_` to split on.
+    # the C ctype names have no `_` to split on.
     "bool-return hit: isdigit": (
         "pub fn isdigit(c: u8) -> i32\n    1\n",
         [("bool-return", "isdigit")],
@@ -99,7 +99,7 @@ CASES = {
         "pub fn find(s: StrView, c: u8) -> i64\n    let d = 0 - 1\n    return 1\n",
         [],
     ),
-    # S-RESULT-2 (#4636): a bare integer status: a named negative code, or a
+    # S-RESULT-2: a bare integer status: a named negative code, or a
     # syscall's raw result passed straight through.
     "status-return hit: return -EINVAL": (
         "pub fn open_it(fd: i32) -> i32\n    if fd < 0\n        return -EINVAL\n    0\n",
@@ -120,7 +120,7 @@ CASES = {
         "pub fn find(s: StrView) -> i64\n    return -1\n",
         [("sentinel-return", "find")],
     ),
-    # #5016: the same passthrough as the fn's trailing expression, no `return`.
+    # the same passthrough as the fn's trailing expression, no `return`.
     "status-return hit: a trailing sys_* passthrough": (
         "pub fn a(fd: i32) -> i32\n    sys_close(fd)\n",
         [("status-return", "a")],
@@ -159,7 +159,7 @@ CASES = {
         "fn close_it(fd: i32) -> i32\n    return syscall1(3, fd as i64) as i32\n",
         [],
     ),
-    # #4929: the status shapes the rule could not see.  A negative a callee
+    # the status shapes the rule could not see.  A negative a callee
     # returned, passed back up.
     "status-return hit: a callee's negative passed back up": (
         (
@@ -200,7 +200,7 @@ CASES = {
         "pub fn prev(n: i32) -> i32\n    n - 1\n",
         [],
     ),
-    # #4929: a raw `*T` inside a public callback type forces every callback
+    # a raw `*T` inside a public callback type forces every callback
     # to take a raw pointer.
     "raw-ptr-param hit: a *T inside a fn-type parameter": (
         "pub fn spawn(fd: i32, handler: fn(*Task) -> i32) -> bool\n    true\n",
@@ -210,7 +210,7 @@ CASES = {
         "pub fn spawn(fd: i32, handler: fn(@&Task) -> TaskStep, hook: fn() -> bool) -> bool\n    true\n",
         [],
     ),
-    # S-RESULT-3 (#4636): a result written through a parameter.
+    # S-RESULT-3: a result written through a parameter.
     "out-param hit: :& StrView assigned": (
         (
             "struct S\n    n: i64\n\nimpl S\n"
@@ -316,7 +316,7 @@ CASES = {
         "pub fn string_bump(s: @&String)\n    pass\n",
         [],
     ),
-    # S-IMPL-3 (#4682): a pub method whose receiver is a raw pointer.
+    # S-IMPL-3: a pub method whose receiver is a raw pointer.
     "raw-receiver hit: self: *T": (
         "struct Foo\n    n: i64\n\nimpl Foo\n    pub fn m(self: *Foo) -> i64\n        self.n\n",
         [("raw-receiver", "m")],
@@ -421,7 +421,7 @@ def test_site_carries_line_and_path():
 
 
 # ---------------------------------------------------------------------------
-# Exemptions: documented in the module, with a reason (#1347 acceptance).
+# Exemptions: documented in the module, with a reason.
 # ---------------------------------------------------------------------------
 
 
@@ -564,7 +564,7 @@ def test_cli_json_and_list(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# --callers (#4636): the exempt raw APIs, called from outside the library.
+# --callers: the exempt raw APIs, called from outside the library.
 # ---------------------------------------------------------------------------
 
 LIB_SYS = (
@@ -663,7 +663,7 @@ def test_cli_callers(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# --c-literals (#4673): `c"..."` literals per project, pinned down-only
+# --c-literals: `c"..."` literals per project, pinned down-only
 # (test_standard_callers.py).  S-TEXT-1: c"" is for C interop only.
 # ---------------------------------------------------------------------------
 
@@ -720,7 +720,7 @@ def test_cli_c_literals(tmp_path):
 
 # ---------------------------------------------------------------------------
 # The report itself is held to docs/STANDARD.md.  Per-module pins live in
-# tools/test_standard_pins/, one file per module (AGAST #4551).
+# tools/test_standard_pins/, one file per module.
 # ---------------------------------------------------------------------------
 
 
@@ -742,7 +742,7 @@ LIB_STR = (
 
 
 def test_callers_count_method_calls_of_exempt_methods(tmp_path):
-    # #4688: `.push_cstr(` was invisible to --callers, so no pin counted it.
+    # `.push_cstr(` was invisible to --callers, so no pin counted it.
     _tree(tmp_path, {
         "lib/string.ritz": LIB_STR,
         "proj/a/m.ritz": (

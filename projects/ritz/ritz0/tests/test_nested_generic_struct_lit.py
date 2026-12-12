@@ -69,7 +69,7 @@ fn main() -> i32
 """, 17),
     # The same call as a `let` initialiser: ritz1 typed `mk<Cell<T>>(..)` by
     # its unsubstituted type args, `Cell$Cell$T`, and refused the annotation
-    # `Cell<Cell<T>>` = `Cell$Cell$Cell$i32` (AGAST #3355).
+    # `Cell<Cell<T>>` = `Cell$Cell$Cell$i32`.
     "generic_call_let": (CELL + """\
 fn mk<T>(x: T) -> Cell<T>
     Cell<T> { v: x }
@@ -95,8 +95,7 @@ fn main() -> i32
 }
 
 
-# ritz1 typed `mk<Cell<T>>(..)` in a generic body as `Cell$Cell$T` until
-# #3343 substituted T inside a nested call type arg (AGAST #3355).
+# Empty: no known gaps.
 GAPS = {}
 
 

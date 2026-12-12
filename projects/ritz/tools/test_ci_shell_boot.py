@@ -51,13 +51,13 @@ NVME_SCRIPT = "projects/harland/tools/test_nvme_boot.sh"
 # $FAKE_REBOOT and exits with $FAKE_REBOOT_RC (0 = a reset under
 # -no-reboot). Every argv goes to $STUB_LOG.
 #
-# It is a terminal too (#4254): DEL rubs out a byte (BS SP BS), `cat` is
+# It is a terminal too: DEL rubs out a byte (BS SP BS), `cat` is
 # blocked in a cooked read (each line it reads is echoed back) and `spin`
 # never prompts; Ctrl-C prints ^C and ends either one at a fresh prompt (or
 # drops the line at the prompt). $FAKE_NO_RUBOUT=1 takes DEL as a byte and
 # $FAKE_NO_INTR=1 ignores Ctrl-C.
 #
-# With RZSH_DEBUG_TTY_WINDOW=1 set (#4276), an external command first prints
+# With RZSH_DEBUG_TTY_WINDOW=1 set, an external command first prints
 # "rzsh: tty window" and waits in a cooked read: Ctrl-C there is echoed and
 # dropped, Enter runs the command. $FAKE_WINDOW_KILLS=1 is the bug: that
 # Ctrl-C kills rzsh, and init_interactive and the kernel shut down.
@@ -182,16 +182,16 @@ open(out, "wb").close()
 
 REPLIES = {
     "echo hi": "hi\n",
-    # SESSION's pwd, then PATH_SESSION's (#4776), in the order they run.
+    # SESSION's pwd, then PATH_SESSION's, in the order they run.
     "pwd": ["/\n", "/etc\n", "/\n", "/\n", "/bin\n", "/etc\n", "/etc\n", "/x\n", "/x\n"],
     "ls": "cat   init  rzsh\n",
     "ls -1": "cat\ninit\nrzsh\n",
-    # The standalone /bin/ls (AGAST #5093): a long line for -l and a column
+    # The standalone /bin/ls: a long line for -l and a column
     # list with the dot entries for -a.
     "/bin/ls -l /bin": "-rwxr-xr-x  1234 Nov 30 00:00 rzsh\n",
     "/bin/ls -a /tmp": ".  tmpfile\n",
     "cat /etc/motd": "Welcome to Harland!\n",
-    # /sys, the kernel's read-only view (AGAST #5096).
+    # /sys, the kernel's read-only view.
     "cat /sys/proc/1/name": "init\n",
     "ps": "PID\tPPID\tSTATE\tNAME\n1\t0\tRUNNING\tinit\n2\t1\tRUNNING\trzsh\n",
     "ls -1 /sys/pci": "0000:00:03.0\n0000:00:04.0\n",
@@ -211,7 +211,7 @@ REPLIES = {
     # argv: cmdline_session reads it back, NUL-separated.
     "sleep 5 &": "[1] 51\n",
     "cat /sys/proc/51/cmdline": "sleep\x005\n",
-    # The coreutils staged by AGAST #5469, exercised by SESSION on a real
+    # The coreutils staged by the image, exercised by SESSION on a real
     # boot. Only the reads have a checked answer; the writes, cp and rm pass
     # on the absence of an error, so they need no reply (a wrong one would
     # still pass, and test_a_wrong_answer_fails needs each key to matter).
@@ -230,7 +230,7 @@ REPLIES = {
     "cat /tmp/link-sym": "linked\n",
     "/bin/df": "Filesystem 1K-blocks Used Available Use% Mounted on\n"
                "goliath 1024 0 1024 0% /\n",
-    # `rz` on Harland (AGAST #5110, #5126). The fixture workspace is staged
+    # `rz` on Harland. The fixture workspace is staged
     # by the boot script; the cd into it needs no reply (an error would be
     # `cd:`). The guest builds and runs its hello package with the image's
     # own toolchain.
@@ -253,7 +253,7 @@ REPLIES = {
                       "[+10.484s] ⏱ hello: 1 target, 0 reused, 1 rebuilt in 10.422s\n",
     "rz run hello": "Hello, world!\n",
 }
-# tty_session()'s commands (#4254), kept apart so the wrong-answer cases above
+# tty_session()'s commands, kept apart so the wrong-answer cases above
 # stay one per SESSION command. `echo $?` is a list because SESSION asks it
 # three times (df, build and run, all 0) before tty_session asks it twice
 # (both 130).
@@ -274,7 +274,7 @@ TTY_PASSES = (
     "PASS: rzsh survives Ctrl-C at its prompt",
     "PASS: rzsh stops between tty_setattr and spawn",
     "PASS: Ctrl-C between tty_setattr and spawn does not kill rzsh",
-    # paste_session() (#4831)
+    # paste_session()
     "PASS: an 8192-byte paste into a busy reader arrives whole",
     "PASS: a 20000-byte paste: the queue keeps 16384",
 )
@@ -282,7 +282,7 @@ TTY_PASSES = (
 KEYS_WIPED = "[fde] block keys wiped before poweroff: none installed\r\n"
 EXIT = ("Goodbye!\r\n[init] Shell exited\r\n"
         "[exit] init exited with code 0, powering off\r\n" + KEYS_WIPED)
-# Before #1882 the kernel took rzsh's exit as init's: no "[init] Shell exited".
+# The kernel takes rzsh's exit as init's: no "[init] Shell exited".
 EXIT_AS_INIT = "Goodbye!\r\n[exit] init exited with code 0, powering off\r\n" + KEYS_WIPED
 # The kernel takes `reboot`, wipes the keys and only then resets.
 REBOOT_REQUESTED = "[syscall] reboot requested\r\n"
@@ -430,7 +430,7 @@ def _run(tree, *, replies=None, tty_replies=None, qemu=True,
     }
     # A session that fails early waits out BOOT_TIMEOUT (5 s) at every later
     # prompt: test_ctrl_c_ignored_fails took 90.9 s against a 90 s cap once
-    # #4831's paste steps landed (AGAST #4920), so it went red or green by
+    # the paste steps landed, so it went red or green by
     # noise. 180 s holds every step timing out, with room for load.
     return subprocess.run(["/bin/bash", str(tree["script"])], env=env,
                           capture_output=True, text=True, timeout=180)
@@ -792,7 +792,7 @@ def _plant_image(root: Path) -> None:
         "version": 1, "compiler": "ritz1", "profile": "debug",
         "source_tree": "", "files": files,
     }))
-    # The guest build's fixed-path inputs (AGAST #5094, #5110): the runtime
+    # The guest build's fixed-path inputs: the runtime
     # shim, the PIE linker script and ritzlib's sources.
     shim = root / "projects/ritz/runtime/ritz_start.harland.x86_64.o"
     shim.parent.mkdir(parents=True, exist_ok=True)

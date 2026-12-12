@@ -21,7 +21,7 @@ RITZ1_BOOTSTRAP ?= $(BUILD_DIR)/ritz1_bootstrap
 RITZ1_SELFHOSTED ?= $(BUILD_DIR)/ritz1
 RITZ1 ?= $(RITZ1_BOOTSTRAP)
 
-# === One build per build directory at a time (AGAST #5817) ===
+# === One build per build directory at a time ===
 # Two makes in one BUILD_DIR race: both see a module stale, both write its
 # .d.tmp and its .ll, and one's `mv` finds the file the other already moved.
 # So every goal re-runs this Makefile under an exclusive flock on the build
@@ -158,20 +158,20 @@ SOURCES = \
 
 # ritzlib modules needed by ritz1
 # - json/option/result pulled in for fn_cache.ritz (sig file I/O)
-# - fmt_digits (ritzlib/fmt/digits.ritz): the integer digit routines (AGAST #201)
-# - os_env (ritzlib/os/env.ritz) + span: main.ritz's RITZ_PATH lookup
-#   (AGAST #1750).  A nested module is named with `_` for `/`: see the
+# - fmt_digits (ritzlib/fmt/digits.ritz): the integer digit routines
+# - os_env (ritzlib/os/env.ritz) + span: main.ritz's RITZ_PATH lookup.
+# A nested module is named with `_` for `/`: see the
 #   explicit ritzlib_os_env rules below, since the ritzlib_% pattern only
 #   reaches top-level ritzlib/*.ritz.
-# - timer (ritzlib/timer.ritz): RITZ1_PARSE_ONLY's clock (AGAST #4379).
+# - timer (ritzlib/timer.ritz): RITZ1_PARSE_ONLY's clock.
 # - fmt_display/impls/writer/spec: json.ritz's `impl Display for JsonError`
-#   and the `{x}` formatting of main.ritz (AGAST #4690).
+#   and the `{x}` formatting of main.ritz.
 # - errno: io.ritz's vec_read_all_fd returns Err(errno).
-# - path: fn_def_file_abs normalises a fn's defining file (AGAST #5044).
+# - path: fn_def_file_abs normalises a fn's defining file.
 # - path_norm: path.ritz resolves through it.
-# - sha256: the interface-text store key (iface_text.ritz, AGAST #1901).
+# - sha256: the interface-text store key (iface_text.ritz).
 # - fs/fd: every path ritz1 opens, stats, makes or renames is a StrView;
-#   fd_open and fs terminate it for the kernel (AGAST #4774).
+#   fd_open and fs terminate it for the kernel.
 # - ascii: the byte classes and digit values strview and fmt_digits use.
 RITZLIB_DIR = ../ritzlib
 RITZLIB_MODULES = sys io str cstr fs fd ascii fmt_digits string strview cmp hash siphash hashmap memory gvec drop option result json span os_env timer errno float fmt_display fmt_impls fmt_writer fmt_spec path path_norm sha256
@@ -181,13 +181,13 @@ LL_FILES = $(patsubst %,$(BUILD_DIR)/%.ll,$(SOURCES))
 OBJ_FILES = $(patsubst %,$(BUILD_DIR)/%.o,$(SOURCES))
 RITZLIB_OBJ = $(patsubst %,$(BUILD_DIR)/ritzlib_%.o,$(RITZLIB_MODULES))
 
-# Runtime - the one entry point (AGAST #200): calls main(argc, argv, envp)
+# Runtime - the one entry point: calls main(argc, argv, envp)
 # and handles exit. ritz1's main(argc, argv) ignores envp; it reads RITZ_PATH
-# through ritzlib.os.env (AGAST #1750).
+# through ritzlib.os.env.
 #
-# ritz1 links its own object of the tracked shim, not ../runtime's (AGAST
-# #5005).  That one is shared: build.py rewrites it whenever its producer
-# stamp differs (rllvm, AGAST #4808), which is at the first hosted build of
+# ritz1 links its own object of the tracked shim, not ../runtime's.
+# That one is shared: build.py rewrites it whenever its producer
+# stamp differs (rllvm), which is at the first hosted build of
 # a fresh tree, mid-test-session.  Linked from there, ritz1 went stale under
 # every test session and the next `make ritz1_bootstrap` relinked it while xdist
 # workers were exec'ing it.  Built here it follows the .ll alone, so an
@@ -195,7 +195,7 @@ RITZLIB_OBJ = $(patsubst %,$(BUILD_DIR)/ritzlib_%.o,$(RITZLIB_MODULES))
 RUNTIME_SRC = ../runtime/ritz_start.x86_64.ll
 
 # Every .ll here (ritz0's, ritz1's and the shim) declares the hosted triple,
-# build_pipeline.HOSTED_TRIPLE.  clang must be told it (AGAST #4978): with no
+# build_pipeline.HOSTED_TRIPLE.  clang must be told it: with no
 # --target it compiles for its own default (`x86_64-pc-linux-gnu` on Ubuntu)
 # and warns -Woverride-module once per module.
 CLANG_OBJ = clang --target=x86_64-unknown-linux-gnu
@@ -204,7 +204,7 @@ RUNTIME = $(BUILD_DIR)/ritz_start.x86_64.o
 $(RUNTIME): $(RUNTIME_SRC) | $(BUILD_DIR)
 	$(CLANG_OBJ) -c -o $@.tmp.$$$$ $< && mv -f $@.tmp.$$$$ $@ || { rm -f $@.tmp.$$$$; exit 1; }
 
-# Link to a private temp file and rename it over the binary (AGAST #5005).
+# Link to a private temp file and rename it over the binary.
 # ld unlinks its output and writes a new, not-yet-executable file in its
 # place, so a test exec'ing ritz1 during a relink found it missing or got
 # EACCES.  rename() within one directory is atomic: an exec sees the old
@@ -222,7 +222,7 @@ LD_FLAGS = -dynamic-linker /lib64/ld-linux-x86-64.so.2 -lc
 # Environment for import resolution
 export RITZ_PATH = $(shell cd .. && pwd)
 
-# === The seed (AGAST #5073) ===
+# === The seed ===
 # SEED selects the compiler that builds stage 1:
 #   ritz0       the historical Python bootstrap, and the recovery path when
 #               a published seed is bad
@@ -232,8 +232,8 @@ export RITZ_PATH = $(shell cd .. && pwd)
 #               ritz0 -- a checkout with nothing published must still build
 #   <release>   a release name (`ritz1-v1`): the toolchain it froze, fetched
 #               from its GitHub release and used only if its bytes hash to
-#               the sha256 ../release/seeds pins (AGAST #5074,
-#               docs/RELEASE.md)
+#               the sha256 ../release/seeds pins
+#               (docs/RELEASE.md)
 # No SEED is the tree's default from ../release/seeds: `auto` on main, the
 # seeding release on a release branch.
 SEED_COMPILER_SH ?= ../scripts/seed-compiler.sh
@@ -270,7 +270,7 @@ endif
 # A build is named by the seed that produced it.  Its mtime moves only when
 # the mode or the seed key changes, so switching `SEED=ritz0` <=> a key
 # rebuilds; an identical seed does not, and the incremental build stays
-# incremental (AGAST #5073).
+# incremental.
 SEED_STAMP = $(BUILD_DIR)/seed.stamp
 $(SEED_STAMP): FORCE | $(BUILD_DIR)
 	@printf '%s %s\n' '$(SEED_MODE)' '$(SEED)' > $@.tmp; \
@@ -302,12 +302,12 @@ $(BUILD_DIR):
 
 # === Pattern rules for module compilation ===
 
-# === Import dependencies (AGAST #1659) ===
+# === Import dependencies ===
 # A module's IR bakes in the field offsets of every struct it reaches through
 # its imports, so `foo.ll` must rebuild when any (transitively) imported .ritz
 # changes -- not just foo.ritz.  Without this, changing a struct in
 # emitter_core.ritz left every importer's .o with stale offsets and ritz1
-# linked silently miscompiled (#1497).
+# linked silently miscompiled.
 #
 # gcc -MMD style: each .ll recipe writes build/<name>.d listing its transitive
 # imports (for both the ritz0 .ll and the self-hosted _sh.ll).  A missing .d
@@ -323,7 +323,7 @@ MKDEPS = python3 mkdeps.py
 .SECONDARY: $(LL_FILES) $(patsubst %,$(BUILD_DIR)/%_sh.ll,$(SOURCES))
 
 # ritz0's fingerprint (compiler_identity.hash_ritz0_sources, the one CAS keys
-# and fn_cache use), rewritten only when it changes (AGAST #4926).  A ritz0 .ll
+# and fn_cache use), rewritten only when it changes.  A ritz0 .ll
 # depended on its .ritz alone, so after a ritz0 edit an incremental build kept
 # the modules the old ritz0 compiled, and ritz1 kept the bug the edit fixed.
 # RITZ0_ID prints the fingerprint; tools/test_ritz1_incremental_deps.py's fake
@@ -360,16 +360,16 @@ $(BUILD_DIR)/%.o: $(BUILD_DIR)/%.ll
 	@echo "Compiling $< → $@"
 	$(CLANG_OBJ) -c -O2 $< -o $@
 
-# === ritzlib modules: from the shared artifact store (AGAST #1894) ===
+# === ritzlib modules: from the shared artifact store ===
 # `cas.py get-or-build` returns the ritz0 --no-runtime object of a module
 # from ~/.cache/ritz/cas ($RITZ_CACHE_DIR), compiling and storing it on a miss,
 # with build.py's key and object flags.  So the ritz1 build, build.py,
 # test_runner and the regression matrix share one compiled copy of each
-# ritzlib module, across every worktree on the machine.  It used to be its own
-# ritz0 + `clang -c -O2` pair per worktree, a key nothing else could hit.
+# ritzlib module, across every worktree on the machine.  A per-worktree
+# ritz0 + `clang -c -O2` pair would use a key nothing else could hit.
 # The .d still lists the transitive imports, so an edit re-runs the shim
 # (whose key covers the closure anyway).  $(RITZ0_STAMP) is a prerequisite
-# too (AGAST #5187): the key already covers ritz0's codegen, but with no
+# too: the key already covers ritz0's codegen, but with no
 # dependency on the stamp an incremental build never asked the store again
 # and linked ritzlib objects the pre-edit ritz0 had compiled.
 CAS_OBJ = python3 ../cas.py get-or-build
@@ -428,7 +428,7 @@ ifeq ($(SEED_MODE),seed)
 ifeq ($(BUILD_DIR),build)
 # Stage 1 came from a published seed, so the fixed-point claim that matters
 # is that the next compiler rebuilds itself: stage 2 compiles the sources
-# again and must emit stage 3 byte for byte (AGAST #5073).
+# again and must emit stage 3 byte for byte.
 	@bash ../../builder/check_fixed_point.sh .
 endif
 endif
@@ -449,9 +449,9 @@ $(BUILD_DIR)/%_sh.o: $(BUILD_DIR)/%_sh.ll
 
 # ritzlib for the self-hosted link, compiled by the same compiler that
 # compiles the `_sh` half.  A method's symbol carries its type declaration's
-# key (AGAST #5484); a published seed may predate the key, so the seed-built
+# key; a published seed may predate the key, so the seed-built
 # RITZLIB_OBJ has unkeyed definitions while stage 1 emits keyed calls.  Both
-# sides of the self-hosted link must come from one compiler (AGAST #5633).
+# sides of the self-hosted link must come from one compiler.
 SELFHOSTED_RITZLIB_OBJ = $(patsubst %,$(BUILD_DIR)/ritzlib_%_sh.o,$(RITZLIB_MODULES))
 
 $(BUILD_DIR)/ritzlib_%_sh.o: $(RITZLIB_DIR)/%.ritz $(RITZ1) | $(BUILD_DIR)

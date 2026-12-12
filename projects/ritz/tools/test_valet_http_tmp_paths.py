@@ -76,7 +76,7 @@ def test_the_check_reads_tests_dirs_and_skips_non_test_files(tmp_path):
 
 @pytest.mark.unit
 def test_the_check_sees_the_whole_tree():
-    # valet and http (#4052) and the packages #4084 swept are all in scope.
+    # valet and http and the packages swept are all in scope.
     seen = {f.relative_to(PROJECTS).parts[0] for f in ritz_test_files(PROJECTS)}
     assert {"valet", "http", "ritz", "zeus", "mausoleum", "goliath"} <= seen
     assert any(f.parent.name == "tests" for f in ritz_test_files(PROJECTS))

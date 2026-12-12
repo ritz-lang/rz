@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-# No xdist group (AGAST #2252): `build.py run` links each source to its own
+# No xdist group: `build.py run` links each source to its own
 # build/run/<digest>/ (each test's tmp_path is its own source directory), and
 # RITZ_BUILD_CACHE_DIR keeps the build cache in tmp_path, out of the shared
 # .ritz-cache.  Nothing in the tree is written at a path another test uses.
@@ -121,7 +121,7 @@ def test_alias_import_with_expression_arms_in_an_imported_module(tmp_path):
     assert result.returncode == 7, result.stderr + result.stdout
 
 
-# --- Wrong-exit forensics (AGAST #2251) ---------------------------------------
+# --- Wrong-exit forensics ---------------------------------------
 
 
 def _completed(returncode: int) -> subprocess.CompletedProcess:

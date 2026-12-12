@@ -107,7 +107,7 @@ fn consume(t: Tracked) -> i32
 
 """
 
-# A move-only enum, for the match cases (AGAST #2174, #2177).
+# A move-only enum, for the match cases.
 SLOT = """\
 enum Slot
     Full(Tracked)
@@ -115,14 +115,14 @@ enum Slot
 
 """
 
-# A by-value parameter of a move-only enum: it drops the enum (AGAST #4602).
+# A by-value parameter of a move-only enum: it drops the enum.
 EAT_SLOT = """\
 fn eat(s: Slot) -> i32
     return 0
 
 """
 
-# A move-only enum carrying a move-only enum (AGAST #3329).
+# A move-only enum carrying a move-only enum.
 NESTED_SLOT = """\
 enum Nest
     Has(Slot)
@@ -133,7 +133,7 @@ fn take_slot(s: Slot) -> i32
 
 """
 
-# A tag-only enum that is move-only by its Drop impl, as a payload (#3329).
+# A tag-only enum that is move-only by its Drop impl, as a payload.
 DROP_FLAG = """\
 enum Flag
     A
@@ -152,7 +152,7 @@ fn take_flag(f: Flag) -> i32
 
 """
 
-# Methods that build a value, for the method-call cases (AGAST #2257).
+# Methods that build a value, for the method-call cases.
 METHODS = """\
 impl Tracked
     fn new(id: i32) -> Tracked
@@ -173,7 +173,7 @@ impl Sink
 
 """
 
-# Callees taking a lent `Tracked`, for `@<call>` arguments (AGAST #3050).
+# Callees taking a lent `Tracked`, for `@<call>` arguments.
 LENT = """\
 fn look(t: @Tracked) -> i32
     return t.id
@@ -186,7 +186,7 @@ fn both(t: @Tracked, n: i32) -> i32
 
 """
 
-# Callees that hand back what they were lent (AGAST #3215).
+# Callees that hand back what they were lent.
 LENT_ESCAPE = """\
 fn id(t: @Tracked) -> @Tracked
     return t
@@ -207,7 +207,7 @@ impl Wrap
 
 """
 
-# Shapes a binding from a field can take (AGAST #2243).
+# Shapes a binding from a field can take.
 FIELDS = """\
 struct Pair
     t: Tracked
@@ -241,7 +241,7 @@ fn make_holder(id: i32) -> Holder
 """
 
 
-# Shapes a move out of a tuple element can take (AGAST #2244).
+# Shapes a move out of a tuple element can take.
 TUPLES = """\
 struct WithPair
     pair: (Tracked, Tracked)
@@ -272,15 +272,15 @@ fn make_mixed(a: i32) -> (Tracked, i32)
 
 """
 
-# Tuple rows ritz1 still misses since it types every tuple (AGAST #3005): a
-# pointer or array element (#3024).  #3031's discarded tuple temporary has no
-# effect (LARB R64, AGAST #3491), so its rows bind the tuple instead.
+# Tuple rows ritz1 still misses since it types every tuple: a
+# pointer or array element.  the discarded tuple temporary has no
+# effect (LARB R64), so its rows bind the tuple instead.
 TUPLE_PTR_ELEM = {"ritz1_bootstrap": 3024, "ritz1": 3024}
 
 # name -> (program body, expected exit status, {compiler: gap ticket}).
 # Where a helper returns `DROPS * 10`, the tens digit is the count at that
 # point inside the helper and the units digit the count once it has returned.
-# Two levels of struct (AGAST #2232).
+# Two levels of struct.
 NESTED = """\
 struct Inner2
     t: Tracked
@@ -292,7 +292,7 @@ struct Outer2
 
 """
 
-# AGAST #2242: a third level, and what moves or rebuilds its parts.
+# A third level, and what moves or rebuilds its parts.
 NESTED3 = NESTED + """\
 struct D3
     a: Outer2
@@ -333,8 +333,8 @@ fn make_or_err(c: i32) -> Result<Tracked, i32>
 
 """
 
-# Bindings initialised from `?` (AGAST #2264). Not `open`: a user fn of that
-# name is ritz0's builtin syscall (#3243).
+# Bindings initialised from `?`. Not `open`: a user fn of that
+# name is ritz0's builtin syscall.
 TRY_MAKE = """\
 fn try_make(id: i32) -> Result<Tracked, i32>
     if id == 0
@@ -351,8 +351,8 @@ impl Tracked
 """
 
 
-# AGAST #2319: more movable paths than an i32 has bits (ritz1 used to track
-# 31 and move the whole binding past them).  `Wide` has `n` Tracked fields;
+# More movable paths than an i32 has bits (ritz1 tracks one
+# bit per path, and must not move the whole binding past 31).  `Wide` has `n` Tracked fields;
 # f(c) builds one and runs `lines`, `calls` runs f, and the program exits
 # with DROPS.
 def wide(n, lines, calls="    f(1)\n"):
@@ -367,7 +367,7 @@ WIDE_N = (NESTED3 + "struct WideN\n" + "".join(f"    g{i}: Inner2\n" for i in ra
           + ", ".join(f"g{i}: mk_w(1, 1)" for i in range(12)) + " }\n")
 
 CASES = {
-    # AGAST #2243: a binding from a field has the field's type, so it moves.
+    # A binding from a field has the field's type, so it moves.
     # Each `consume` or rebinding below dropped a value twice on ritz0.
     "field_binding_moves_into_call": (SLOT + FIELDS + """\
 fn f() -> i32
@@ -582,7 +582,7 @@ pub fn main() -> i32
     return DROPS
 """, 1, {}),
 
-    # #2243's types reach what the binding feeds: its method's unclaimed
+    # The types reach what the binding feeds: its method's unclaimed
     # result is a temporary (it wasn't on ritz0 before).
     "field_binding_method_temporary": (SLOT + FIELDS + """\
 fn f() -> i32
@@ -630,7 +630,7 @@ pub fn main() -> i32
     return DROPS
 """, 1, {}),
 
-    # A binding moves into a literal as a field does (AGAST #2266).
+    # A binding moves into a literal as a field does.
     "array_element_binding": (SLOT + FIELDS + """\
 fn f() -> i32
     var t = make(1)
@@ -707,7 +707,7 @@ pub fn main() -> i32
     return DROPS
 """, 1, {}),
 
-    # AGAST #2267: the carrier is a field down a chain, and an Option.
+    # The carrier is a field down a chain, and an Option.
     "field_binding_from_try_nested_option": (SLOT + FIELDS + """\
 struct ResOpt
     r: Option<Tracked>
@@ -731,7 +731,7 @@ pub fn main() -> i32
     return DROPS
 """, 1, {}),
 
-    # AGAST #2264: a binding from `?` owns the unwrapped value. ritz0
+    # A binding from `?` owns the unwrapped value. ritz0
     # dropped none of these: it typed no `?` initialiser, so leaked them.
     "try_binding_drops_at_scope_end": (TRY_MAKE + """\
 fn g() -> Result<i32, i32>
@@ -842,8 +842,8 @@ pub fn main() -> i32
     return DROPS
 """, 1, {}),
 
-    # AGAST #2269 typed a binding from a module-level `var` (ritz0 saw only
-    # locals, so `x` was a copy and dropped twice); LARB R34 (#3366) then
+    # A binding is typed from a module-level `var` (ritz0 saw only
+    # locals, so `x` was a copy and dropped twice); LARB R34 then
     # refused moving a move-only value out of one: GLOBAL_MOVE_OUT. A borrow
     # of the global's field is unaffected, and nothing drops.  LARB R60
     # refuses a value global of a Drop type, so GLOBAL is a pointer into a
@@ -868,7 +868,7 @@ pub fn main() -> i32
 """, 0, {}),
 
     # LARB R34 refuses only a move-only value: a copyable struct global copies
-    # out by value as often as it's read (#3367).
+    # out by value as often as it's read.
     "copy_of_global_struct": (SLOT + FIELDS + """\
 var PL: Plain
 
@@ -900,7 +900,7 @@ pub fn main() -> i32
     return f() * 10 + DROPS
 """, 40, {}),
 
-    # AGAST #2257: a binding from a method call has the method's return type,
+    # A binding from a method call has the method's return type,
     # so it moves. Each of these dropped one value twice on ritz0.
     "method_binding_moves_into_call": (METHODS + """\
 fn f() -> i32
@@ -936,7 +936,7 @@ pub fn main() -> i32
     return DROPS
 """, 2, {}),
 
-    # AGAST #2257: a method's result nobody takes is a temporary (§13.6).
+    # A method's result nobody takes is a temporary (§13.6).
     "method_temp_statement": (METHODS + """\
 fn f() -> i32
     Tracked.new(1)
@@ -957,7 +957,7 @@ pub fn main() -> i32
     return DROPS
 """, 1, {}),
 
-    # One evaluation, so one value to drop (AGAST #2261).
+    # One evaluation, so one value to drop.
     "method_temp_receiver": (METHODS + """\
 fn f() -> i32
     return Tracked.new(1).peek()
@@ -968,7 +968,7 @@ pub fn main() -> i32
 """, 1, {}),
 
     # Lent to a method, the result is still nobody's: it drops after the
-    # call (AGAST #3050).
+    # call.
     "method_temp_lent_arg": (METHODS + """\
 fn f() -> i32
     var s = Sink { n: 0 }
@@ -980,7 +980,7 @@ pub fn main() -> i32
 """, 1, {}),
 
     # `@<call>` passed straight to a call lives until that call returns and
-    # drops then, not at the statement's end (AGAST #2518, #3050): the
+    # drops then, not at the statement's end: the
     # `DROPS` after the call already counts it.
     "lent_temp_fn_arg": (LENT + """\
 fn f() -> i32
@@ -999,7 +999,7 @@ pub fn main() -> i32
     return f() * 10 + DROPS
 """, 211, {}),
 
-    # AGAST #4537: an owning argument to a method moves, even when another
+    # An owning argument to a method moves, even when another
     # type declares a same-named method that lends.  `Box.take` takes its
     # Tracked by value; `Poke.take` shares the name with a `*Tracked` param.
     # Read from the name-wide table alone, the argument looked lent, so the
@@ -1031,7 +1031,7 @@ pub fn main() -> i32
 """, 1, {}),
 
     # The payload `?` unwraps from a call is as much a temporary as the
-    # call's own value: lent, it drops when the call returns (AGAST #5997).
+    # call's own value: lent, it drops when the call returns.
     "lent_try_fn_arg": (LENT + TRY_MAKE + """\
 fn g() -> Result<i32, i32>
     return Ok(look(@try_make(1)?) * 10 + DROPS)
@@ -1123,8 +1123,8 @@ pub fn main() -> i32
     return n * 100 + ORDER
 """, 121, {}),
 
-    # Lent from a local, the reference `id` returns outlives the call
-    # (AGAST #3215's control): the local drops at the block's end.
+    # Lent from a local, the reference `id` returns outlives the call:
+    # the local drops at the block's end.
     "lent_temp_bound_then_id": (LENT_ESCAPE + """\
 pub fn main() -> i32
     let t = make(5)
@@ -1247,8 +1247,7 @@ pub fn main() -> i32
     # A `return` nested in a statement whose temporary is still pending, with
     # a binding declared after it. Innermost scope first, as Rust does: the
     # arm binding `t` (id 2) drops before the statement's temporary
-    # `make(1)` (id 1), so ORDER is 21, not 12. LANGUAGE_SPEC §13.6
-    # (AGAST #4304).
+    # `make(1)` (id 1), so ORDER is 21, not 12. LANGUAGE_SPEC §13.6.
     "ret_before_pending_temp": (SLOT + """\
 fn pick(id: i32) -> Slot
     Slot.Full(make(id + 1))
@@ -1269,7 +1268,7 @@ pub fn main() -> i32
     # The other direction of the same rule: a temporary the `return` itself
     # creates is newer than a binding declared before it, so the temporary
     # (id 2) drops first, then the binding (id 1): ORDER 21. A `return` that
-    # always dropped its bindings first would be 12 here (AGAST #4304).
+    # always dropped its bindings first would be 12 here.
     "ret_temp_after_binding": ("""\
 fn f() -> i32
     let t = make(1)
@@ -1283,7 +1282,7 @@ pub fn main() -> i32
     # A `break` that leaves a statement whose temporary is still pending
     # drops that temporary too, innermost first: the arm binding `t` (id 2)
     # before the statement's `make(1)` (id 1), so DROPS is 2 and ORDER 21
-    # (AGAST #4387; LANGUAGE_SPEC §13.6).
+    # (LANGUAGE_SPEC §13.6).
     "break_before_pending_temp": (SLOT + """\
 fn pick(id: i32) -> Slot
     Slot.Full(make(id + 1))
@@ -1304,7 +1303,7 @@ pub fn main() -> i32
     return DROPS *% 100 +% ORDER
 """, 221, {}),
 
-    # The same shape through `continue` (AGAST #4387).
+    # The same shape through `continue`.
     "continue_before_pending_temp": (SLOT + """\
 fn pick(id: i32) -> Slot
     Slot.Full(make(id + 1))
@@ -1330,7 +1329,7 @@ pub fn main() -> i32
     # the deferred `make(3)`, then `t` (id 2), then `make(1)` (id 1), so
     # ORDER is 321 (DROPS 3).  DROPS * 10 + ORDER / 100 keeps it small
     # (a process exit status is mod 256) while telling 33 from the 32 that
-    # dropping the temporary before the defer would give (AGAST #4387).
+    # dropping the temporary before the defer would give.
     "defer_before_pending_temp": (SLOT + """\
 fn pick(id: i32) -> Slot
     Slot.Full(make(id + 1))
@@ -1390,7 +1389,7 @@ pub fn main() -> i32
     return ORDER
 """, 4, {}),
 
-    # AGAST #2161 from here on. An enum drops the payload of the variant it
+    # An enum drops the payload of the variant it
     # holds: f(1) holds Full(1) at scope end, f(0) only Empty.
     "enum_payload": ("""\
 enum Slot
@@ -1483,7 +1482,7 @@ pub fn main() -> i32
     return DROPS
 """, 1, {}),
 
-    # AGAST #2168 from here on.  Moving a field out moves only that field:
+    # Moving a field out moves only that field:
     # its new owner drops it, and the rest of the struct (nothing move-only
     # left in a Holder) drops with the binding, so t is dropped once.
     "field_move_return": ("""\
@@ -1557,8 +1556,8 @@ pub fn main() -> i32
     return inner + DROPS
 """, 1, {}),
 
-    # AGAST #2232: a move out of a nested field stops the binding dropping
-    # it, so the one value drops once. It used to drop twice.
+    # A move out of a nested field stops the binding dropping
+    # it, so the one value drops once, not twice.
     "nested_field_moved": (NESTED + """\
 struct Shell
     h: Holder
@@ -1606,7 +1605,7 @@ pub fn main() -> i32
     return f()
 """, 3, {}),
 
-    # AGAST #2242: a move on one path only.  ORDER is what the exit code
+    # A move on one path only.  ORDER is what the exit code
     # shows, mod 256, so 1256 reads 232.
     "nested_move_in_taken_if_arm": (nested_order("""\
     if c == 1
@@ -1946,7 +1945,7 @@ pub fn main() -> i32
     return DROPS
 """, 26, {}),
 
-    # AGAST #2171 from here on (ritz1's cases from #2168, now shared).  A
+    # A
     # struct with a field moved out still drops the others: consume drops 1,
     # p's scope end 2.
     "field_move_rest_dropped": ("""\
@@ -2057,7 +2056,7 @@ pub fn main() -> i32
     return DROPS
 """, 2, {}),
 
-    # AGAST #2173 from here on.  Assigning a move-only field drops its old
+    # Assigning a move-only field drops its old
     # value (§13.6), as assigning a binding does: f's count after `h.t = ..`
     # is 1 (old t), h's scope end then drops the new one.
     "field_assign_drops_old": ("""\
@@ -2209,7 +2208,7 @@ pub fn main() -> i32
     return inner + DROPS
 """, 12, {}),
 
-    # AGAST #4602: a bare-name arm binds the scrutinee itself (#4596), so
+    # A bare-name arm binds the scrutinee itself, so
     # it takes it like a payload binding takes its payload: the binding
     # drops it once, at the end of its arm unless it moved on.
     "match_binding_arm_drops": (SLOT + """\
@@ -2266,7 +2265,6 @@ pub fn main() -> i32
     return inner + DROPS
 """, 11, {}),
 
-    # AGAST #2177 from here on (ritz1's cases from #2174, now shared).
     # A match moves its scrutinee (ritz0's rule), and the match
     # owns it.  A payload binding takes the payload and drops at the end of
     # its arm unless moved; an arm that binds nothing drops the scrutinee.
@@ -2356,7 +2354,7 @@ pub fn main() -> i32
     return inner + DROPS
 """, 1, {}),
 
-    # The expression form: the payload no longer leaks.
+    # The expression form: the payload does not leak.
     "match_expr_payload_drops": (SLOT + """\
 fn f() -> i32
     var s = Slot.Full(make(1))
@@ -2469,7 +2467,7 @@ pub fn main() -> i32
     return inner + DROPS
 """, 1, {}),
 
-    # AGAST #2178: the payload of a borrowed scrutinee reads and borrows;
+    # The payload of a borrowed scrutinee reads and borrows;
     # only s drops it.
     "match_borrowed_scrutinee_reads_payload": (SLOT + LENT + """\
 fn f() -> i32
@@ -2484,7 +2482,7 @@ pub fn main() -> i32
     return inner + DROPS
 """, 1, {}),
 
-    # AGAST #3329: a lent move-only enum payload reads and borrows; only s
+    # A lent move-only enum payload reads and borrows; only s
     # drops it.
     "match_borrowed_scrutinee_reads_enum_payload": (SLOT + NESTED_SLOT + """\
 fn peek(s: @Slot) -> i32
@@ -2503,7 +2501,7 @@ pub fn main() -> i32
     return inner + DROPS
 """, 6, {}),
 
-    # AGAST #2178: a `let` from a match moves into consume, which drops it;
+    # A `let` from a match moves into consume, which drops it;
     # u's own drop is skipped.
     "let_from_match_moved": (SLOT + """\
 fn f() -> i32
@@ -2519,7 +2517,7 @@ pub fn main() -> i32
     return inner + DROPS
 """, 11, {}),
 
-    # AGAST #2244: the ticket's program. The tuple's drop skips the element.
+    # The ticket's program. The tuple's drop skips the element.
     "tuple_element_moved": (TUPLES + SLOT + """\
 fn f()
     var p = (make(1), 2)
@@ -2855,7 +2853,7 @@ fn f()
 pub fn main() -> i32
     f()
     return DROPS
-""", 1, {}),  # #3024 closed by #4656: `(@t, 2)` names its `@T` element,
+""", 1, {}),  # `(@t, 2)` names its `@T` element,
 
     "tuple_element_try": (TUPLES + SLOT + """\
 fn g(r: (Result<Tracked, i32>, i32)) -> Result<i32, i32>
@@ -2948,7 +2946,6 @@ pub fn main() -> i32
     return DROPS
 """, 1, {}),
 
-    # Gaps next to #2244.
     "tuple_destructure_moved": (TUPLES + SLOT + """\
 fn f()
     var p = (make(1), 2)
@@ -2960,7 +2957,7 @@ pub fn main() -> i32
     return DROPS
 """, 1, {}),
 
-    # AGAST #2282: the bindings own the elements, so each drops once.
+    # The bindings own the elements, so each drops once.
     "tuple_destructure_kept": (TUPLES + SLOT + """\
 fn f()
     var p = (make(1), make(2))
@@ -2971,7 +2968,7 @@ pub fn main() -> i32
     return DROPS
 """, 2, {}),
 
-    # A struct source no longer destructures: a `(…)` pattern is tuples only
+    # A struct source does not destructure: a `(…)` pattern is tuples only
     # (LARB R67, test_tuple_pattern_tuples_only.py).
 
     "tuple_destructure_call": (TUPLES + SLOT + """\
@@ -2983,7 +2980,7 @@ pub fn main() -> i32
     return DROPS
 """, 2, {}),
 
-    # AGAST #3033: a name past the second (the tail) owns its element too.
+    # A name past the second (the tail) owns its element too.
     "tuple_destructure_call_three": (TUPLES + SLOT + """\
 fn make_three() -> (Tracked, Tracked, Tracked)
     return (make(1), make(2), make(3))
@@ -3005,7 +3002,7 @@ fn f()
 pub fn main() -> i32
     f()
     return DROPS
-""", 2, {}),  # ritz0 fixed by #2283
+""", 2, {}),
 
     "tuple_element_assigned_drops_old": (TUPLES + SLOT + """\
 fn f()
@@ -3015,7 +3012,7 @@ fn f()
 pub fn main() -> i32
     f()
     return DROPS
-""", 2, {}),  # ritz0 fixed by #2283
+""", 2, {}),
 
     "tuple_element_in_generic_field": (TUPLES + SLOT + """\
 struct GenPair<A>
@@ -3028,7 +3025,7 @@ fn f()
 pub fn main() -> i32
     f()
     return DROPS
-""", 1, {}),  # ritz0 fixed by #2741 (was #2285); ritz1 by #2975
+""", 1, {}),
 
     # A binding from an element has the element's type, signedness included.
     "tuple_element_keeps_its_signedness": ("""\
@@ -3051,7 +3048,7 @@ pub fn main() -> i32
     return DROPS
 """, 1, {}),
 
-    # AGAST #2240: what a `name:& T` param may still do with its referent.
+    # What a `name:& T` param may still do with its referent.
     # The caller owns it, so it drops once, in the caller; each read here
     # that became a move would be a second drop. The rejected moves are in
     # THROUGH_REFERENCE.
@@ -3140,7 +3137,7 @@ pub fn main() -> i32
 }
 
 # name -> (program body, binding named in the diagnostic, {compiler: gap}).
-# AGAST #2227's double drops: one value reached through a reference, and a second
+# The double drops: one value reached through a reference, and a second
 # owner made of it. Each dropped twice or failed at clang, and is refused now.
 BURN = """\
 impl Tracked
@@ -3180,9 +3177,9 @@ fn g(r: @(Tracked, i64)) -> i32
                            REF_INTO_VALUE, {}),
     "by_value_self": (BURN + "fn g(p: @Tracked) -> i32\n    return p.burn()\n" + TAIL,
                       MOVE_OUT_OF_REF, {}),
-    # AGAST #2240: a `name:& T` param is lent too, bare or through a field.
-    # ritz1 used to hand these to clang as invalid IR, and #2243's field
-    # binding compiled and dropped the caller's value twice.
+    # A `name:& T` param is lent too, bare or through a field.
+    # These must not reach clang as invalid IR, and the field
+    # binding must not compile and drop the caller's value twice.
     "borrowed_param_into_call": ("fn g(t:& Tracked) -> i32\n    return consume(t)\n" + TAIL,
                                  MOVE_OUT_OF_REF, {}),
     "borrowed_param_binding": ("fn g(t:& Tracked) -> i32\n    var x = t\n    return consume(x)\n"
@@ -3209,11 +3206,11 @@ fn g(d:& Deep) -> Tracked
 """ + TAIL, MOVE_OUT_OF_REF, {}),
 }
 
-# LARB R34 (#3366, spec §13.2): a move-only value can't be moved out of a
+# LARB R34 (spec §13.2): a move-only value can't be moved out of a
 # global or a field of one. The global is never dropped and any function can
-# read it, so nothing could track the move: #3280's two moves out of
+# read it, so nothing could track the move: the two moves out of
 # `GLOBAL.t` dropped one value twice. Refused at the path, with the borrow to
-# write instead. #2269 had pinned the single moves as allowed.
+# write instead.
 # name -> (body, the moved path, the line of the first move, {compiler: gap}).
 GLOBAL_HEAD = SLOT + FIELDS + """\
 var GLOBAL: Holder
@@ -3222,7 +3219,7 @@ fn f() -> i32
     GLOBAL = make_holder(1)
 """
 
-# ritz0 refuses it since #3366, ritz1_bootstrap and ritz1 since #3367.
+# All three compilers refuse it.
 GLOBAL_GAP = {}
 
 GLOBAL_MOVE_OUT = {
@@ -3242,7 +3239,7 @@ GLOBAL_MOVE_OUT = {
     "global_field_into_call": (GLOBAL_HEAD + """\
     return consume(GLOBAL.t)
 """ + TAIL, "GLOBAL.t", "    return consume(GLOBAL.t)", GLOBAL_GAP),
-    # #3367: the other by-value uses of §13.2, each its own path in ritz1's
+    # The other by-value uses of §13.2, each its own path in ritz1's
     # ownership.ritz: a by-value `self`, `return`, a struct literal's field,
     # and a field two deep.
     "by_value_self_on_global_field": (GLOBAL_HEAD + """\
@@ -3275,7 +3272,7 @@ fn f() -> i32
 """ + TAIL, "SL.e", "    match SL.e", GLOBAL_GAP),
 }
 
-# AGAST #2178: a match that owns nothing (`match @s`, a `name:& T` param, a
+# A match that owns nothing (`match @s`, a `name:& T` param, a
 # place behind a pointer) binds a copy of the payload, which the scrutinee's
 # owner still drops. Moving the copy out dropped it twice; it's refused now,
 # at the use, on all three compilers (Rust's E0507).
@@ -3326,7 +3323,7 @@ fn g(s:& Slot) -> i32
         Full(t) => return t.burn()
         _ => return 0
 """ + TAIL, 11, 27),
-    # AGAST #3329: a move-only *enum* payload is lent too, on ritz1 as well
+    # A move-only *enum* payload is lent too, on ritz1 as well
     # (it binds through emit_struct_payload_bind like a struct one).
     "borrowed_match_enum_payload_into_call": (SLOT + NESTED_SLOT + """\
 pub fn main() -> i32
@@ -3343,7 +3340,7 @@ fn g(s:& Flagged) -> i32
         Has(f) => return take_flag(f)
         _ => return 0
 """ + TAIL, 18, 36),
-    # AGAST #4602: a bare-name arm under a match that owns nothing binds a
+    # A bare-name arm under a match that owns nothing binds a
     # copy of the owner's enum, so it is lent like a payload binding.
     "pointer_match_binding_arm_into_call": (SLOT + EAT_SLOT + """\
 fn g(p: *Slot) -> i32
@@ -3359,9 +3356,9 @@ fn g(s:& Slot) -> Slot
 """ + TAIL, 8, 25),
 }
 
-# AGAST #3329: a nested payload pattern (`Has(Full(x))`) under a match that
+# A nested payload pattern (`Has(Full(x))`) under a match that
 # owns nothing. It isn't a Ritz pattern: a variant's payload pattern is a name
-# or `_` (LARB R76, which closed #1291), so all three compilers refuse it at
+# or `_` (LARB R76), so all three compilers refuse it at
 # the inner pattern, ahead of any ownership question.
 NESTED_LENT_PAYLOAD = SLOT + NESTED_SLOT + """\
 pub fn main() -> i32
@@ -3374,7 +3371,7 @@ pub fn main() -> i32
 
 # A call returning a reference (or a value holding one) can't take a lent
 # temporary: the temporary drops as the call returns, so the result would
-# point at a dropped value (Aaron's ruling on AGAST #3215). Located at the
+# point at a dropped value. Located at the
 # lent argument, on all three compilers.
 LENT_ESCAPE_ROWS = {
     "lent_temp_returned_ref_read": ("""\
@@ -3401,7 +3398,7 @@ pub fn main() -> i32
 
 
 USE_AFTER_MOVE = {
-    # AGAST #2282: destructuring moves the source and defines its bindings.
+    # Destructuring moves the source and defines its bindings.
     "after_destructure_source": (TUPLES + """\
 pub fn main() -> i32
     var p = (make(1), 2)
@@ -3430,7 +3427,7 @@ pub fn main() -> i32
     return t.id
 """, "t", {}),
 
-    # An array literal takes its elements (AGAST #2266).
+    # An array literal takes its elements.
     "after_move_into_array_literal": ("""\
 pub fn main() -> i32
     var t = make(1)
@@ -3446,7 +3443,7 @@ pub fn main() -> i32
     return h.n
 """, "h", {}),
 
-    # AGAST #2161: the second iteration would use the value the first moved.
+    # The second iteration would use the value the first moved.
     "move_in_loop": ("""\
 pub fn main() -> i32
     var t = make(1)
@@ -3481,7 +3478,7 @@ pub fn main() -> i32
     return t.id
 """, "t", {}),
 
-    # AGAST #2168: the field moved out can't be used again.
+    # The field moved out can't be used again.
     "field_after_field_move": ("""\
 pub fn main() -> i32
     var h = Holder { t: make(1), n: 2 }
@@ -3489,7 +3486,7 @@ pub fn main() -> i32
     return h.t.id
 """, "h.t", {}),
 
-    # AGAST #2232: the ticket's program.
+    # The ticket's program.
     "nested_field_moved_twice": (NESTED + """\
 fn f() -> i32
     var v = Outer2 { w: Inner2 { t: make(1), u: make(2), n: 3 } }
@@ -3513,7 +3510,7 @@ pub fn main() -> i32
     return 0
 """, "v.w.t", {}),
 
-    # AGAST #2242: a use overlapping a moved path, from any side.
+    # A use overlapping a moved path, from any side.
     "nested_field_moved_in_if_arm": (NESTED3 + """\
 fn f(c: i32) -> i32
     var v = Outer2 { w: Inner2 { t: make(1), u: make(2), n: 3 } }
@@ -3607,7 +3604,7 @@ pub fn main() -> i32
     return 0
 """, "h.b", {}),
 
-    # AGAST #2173: `o.a.t = v` with o.a moved out is rejected (Rust's
+    # `o.a.t = v` with o.a moved out is rejected (Rust's
     # E0382), so a field-of-field store never re-owns part of a moved field.
     "assign_into_moved_field": ("""\
 struct Outer
@@ -3624,7 +3621,7 @@ pub fn main() -> i32
     return 0
 """, "o.a", {}),
 
-    # AGAST #2243: a binding from a field moves like any other, and the move
+    # A binding from a field moves like any other, and the move
     # out of the field agrees with the field-move tracking.
     "field_binding_after_move": (SLOT + FIELDS + """\
 pub fn main() -> i32
@@ -3663,14 +3660,14 @@ pub fn main() -> i32
     return 0
 """, "d.p.t", {}),
 
-    # AGAST #2257: a binding from a method call moves like any other.
+    # A binding from a method call moves like any other.
     "method_binding_after_move": (METHODS + """\
 pub fn main() -> i32
     var t = Tracked.new(1)
     return consume(t) + consume(t)
 """, "t", {}),
 
-    # AGAST #2177: a payload binding owns the payload, so it moves once.
+    # A payload binding owns the payload, so it moves once.
     "payload_after_move": (SLOT + """\
 pub fn main() -> i32
     var s = Slot.Full(make(1))
@@ -3681,7 +3678,7 @@ pub fn main() -> i32
     return 0
 """, "t", {}),
 
-    # AGAST #2178: a `let` from a match is typed by its arms, so it moves.
+    # A `let` from a match is typed by its arms, so it moves.
     "after_move_of_a_let_from_match": (SLOT + """\
 pub fn main() -> i32
     var s = Slot.Full(make(1))
@@ -3723,11 +3720,11 @@ pub fn main() -> i32
 }
 
 
-# ---- the harness: one test per table per compiler (AGAST #3521) -------------
+# ---- the harness: one test per table per compiler -------------
 #
 # Each table is one test per compiler, not one per row: 846 collected tests
-# cost more in xdist collection, dispatch and reporting than their compiles
-# (#3453 F1).  Rows compile together through batching.run_rows /
+# cost more in xdist collection, dispatch and reporting than their compiles.
+# Rows compile together through batching.run_rows /
 # refuse_rows, a few dozen to a program.  A batch only passes a row: a row
 # it has no answer for, or whose answer fails the row's check, is compiled
 # on its own and checked again, so a failure is always the row's own, and
@@ -3811,7 +3808,7 @@ def _compile(compiler, src, ll, cwd):
     if compiler == "ritz0":
         return run_ritz0([str(src), "-o", str(ll)], cwd=cwd, env=env, timeout=300)
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     return subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=cwd, env=env,
                           capture_output=True, text=True, timeout=300, check=False)
@@ -3985,7 +3982,7 @@ def test_move_out_of_a_global_refused(request, tmp_path, compiler):
 
 
 # ---------------------------------------------------------------------------
-# Vec<T> and String drops (AGAST #2159).
+# Vec<T> and String drops.
 #
 # Enabling their Drop impls makes the compiler free the buffer: at block end,
 # before return, when the value is reassigned, and in the callee that took it
@@ -4139,7 +4136,7 @@ fn build(a: *Allocator) -> i64
 
     # An arm body is an assignment expression (`found = path`), not an
     # assignment statement. The payload moves into `found`; the arm must not
-    # drop `path` at its end too (AGAST #2159; the emitter clears the
+    # drop `path` at its end too (the emitter clears the
     # moved-from binding's drop flag at the mark). Two allocations, two
     # frees.
     "string_match_arm_assignment": _vec_case("""\
@@ -4156,7 +4153,7 @@ fn build(a: *Allocator) -> i64
 
     # `.unwrap()` hands the Some/Ok payload to the caller, so the carrier is
     # moved too. Borrowed, its scope-end drop and the payload binding would
-    # both free the buffer (AGAST #2159, #4490).
+    # both free the buffer.
     "string_unwrap_moves_carrier": _vec_case("""\
 fn pick(a: *Allocator) -> Option<String>
     return Some(string_with_cap_in(a, 8))
@@ -4169,7 +4166,7 @@ fn build(a: *Allocator) -> i64
 
     # `e?` consumes its carrier even as a statement: the Err payload moves
     # into the returned Err, and dropping the carrier at statement end on top
-    # of that frees it twice (AGAST #2159; the Err payload is a String).
+    # of that frees it twice (the Err payload is a String).
     "string_try_statement_moves_carrier": _vec_case("""\
 fn inner(a: *Allocator) -> Result<i32, String>
     return Err(string_with_cap_in(a, 8))
@@ -4253,7 +4250,7 @@ def test_vec_string_free_count(request, tmp_path, compiler):
 # A constructor is a static method, `Wrap.new(..)`: its receiver is the type
 # name, not a value. The move checker must still see its arguments move, or a
 # caller's binding is dropped at the end of the callee's scope although the
-# returned struct owns it (AGAST #5401). The reproduction moves a Vec of
+# returned struct owns it. The reproduction moves a Vec of
 # move-only elements and a Drop-owning struct into the result; the controls
 # are the same value built with a literal, and a constructor with a plain
 # Vec/String result. `scratch` reuses the freed block's memory, so a release
@@ -4405,11 +4402,11 @@ def test_manual_drop_after_move_refused(request, tmp_path, compiler):
     assert "moved" in out and "`v`" in out, out[-3000:]
 
 
-# Since AGAST #4537 neither `vec_drop` nor `string_drop` exists: both are
+# Neither `vec_drop` nor `string_drop` exists: both are
 # `impl` methods (`Vec.deinit`, `String.deinit`) now. This tree-wide scan names
 # any surviving call, which would not compile in any case. A `deinit()` on a
 # place reached through a raw pointer (`vp.deinit()`) is the remaining manual
-# API: the compiler never drops a value in raw memory (AGAST #2159).
+# API: the compiler never drops a value in raw memory.
 MANUAL_DROP_CALL = re.compile(r"\b(vec_drop|string_drop)\s*(<[^<>]*>)?\s*\(")
 BUILD_DIRS = {".ritz-cache", ".build-cache", "build", "target"}
 

@@ -93,16 +93,16 @@ FRAME_TOOL = INDIUM / "tools" / "prism_frame.py"
 README = INDIUM / "README.md"
 WORKFLOW = ci_local.WORKFLOW
 
-# The translating machine's one device line (AGAST #5086), the same pins
+# The translating machine's one device line, the same pins
 # test_ci_indium_run.py keeps for the other hand-run targets.
 NET_DEV = ("virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,"
            "rx_queue_size=1024,iommu_platform=on")
 IOMMU = "-device intel-iommu,intremap=on,eim=on"
 MACHINE = "-machine q35,kernel-irqchip=split"
 
-# The Prism boot's GOP mode (AGAST #5459): QEMU advertises it in the VGA
+# The Prism boot's GOP mode: QEMU advertises it in the VGA
 # device's EDID. The loader walks the firmware's modes and sets the largest
-# direct-colour one within 1920x1080 (AGAST #5304), and the session draws
+# direct-colour one within 1920x1080, and the session draws
 # its font 1:1 at that size. The boot asks for 1600x900 and the driver
 # refuses anything under 1400x900.
 GOP_WIDTH = 1600
@@ -163,11 +163,11 @@ def test_prism_target_boots_the_translating_machine_on_a_display():
     assert "file=fat:build/boot/prism," in qemu, qemu
     assert "build/boot/shell" not in qemu and "indium.iso" not in qemu, qemu
     assert "-cdrom" not in qemu, qemu
-    # The GOP mode is the VGA device's EDID (AGAST #5459), not QEMU's
+    # The GOP mode is the VGA device's EDID, not QEMU's
     # default -vga std.
     assert f"-device {VIDEO_DEV}" in qemu, qemu
     assert "-vga std" not in qemu, qemu
-    # KVM where QEMU starts under it, else TCG (AGAST #5731): the line runs
+    # KVM where QEMU starts under it, else TCG: the line runs
     # through tools/prism_qemu.sh, which appends harland's accel.sh choice,
     # and names no accelerator or CPU of its own.
     assert "./tools/prism_qemu.sh Haswell-v1" in r.stdout, r.stdout
@@ -360,7 +360,7 @@ def test_init_prism_v2_starts_the_split_session_and_never_rzsh():
     assert '"/bin/prism_session"' in module, module
     # The display server is the one process with the input device and the
     # frame: init seeds its bootstrap DISPLAY and INPUT handles into the
-    # spawn, which inherits neither (AGAST #5550). prismd, the split
+    # spawn, which inherits neither. prismd, the split
     # session's server, gets DISPLAY by an explicit grant instead.
     assert "seed_display" in module, module
     assert ".seed_cap(" in module, module
@@ -369,8 +369,8 @@ def test_init_prism_v2_starts_the_split_session_and_never_rzsh():
     assert "INIT_INPUT_HANDLE" in module, module
     assert "INIT_DISPLAY_HANDLE" in module, module
     assert "start_display_server(" in module, module
-    # A Harland process start goes through ritzlib.command's StrView API
-    # (AGAST #4955), command(path, argv) + Child.wait(): no raw sys_spawn /
+    # A Harland process start goes through ritzlib.command's StrView API,
+    # command(path, argv) + Child.wait(): no raw sys_spawn /
     # sys_wait at the call site, and no c"" (S-TEXT-1).
     assert "import ritzlib.command" in module, module
     assert "command(" in module and ".spawn()" in module, module
@@ -378,7 +378,7 @@ def test_init_prism_v2_starts_the_split_session_and_never_rzsh():
     assert "sys_spawn" not in module and "sys_wait" not in module, module
     assert 'c"' not in module, module
     assert "/bin/rzsh" not in source, source
-    # It must not exit: init's exit powers the machine off (AGAST #2755).
+    # It must not exit: init's exit powers the machine off.
     assert "stay_alive" in source, source
 
 
@@ -688,8 +688,7 @@ def test_init_prism_is_declared_and_prism_demo_is_a_bin_tool():
     bins = {b["name"] for b in tomllib.loads((INDIUM / "ritz.toml").read_text())["bin"]}
     assert "init_prism" in bins, sorted(bins)
     # prism_session is what init_prism runs. prism_demo and hello_gfx stay
-    # bins. The Tier-1 fixture hello_gfx ships in /test, not /bin
-    # (AGAST #5092).
+    # bins. The Tier-1 fixture hello_gfx ships in /test, not /bin.
     prism_bins = {b["name"] for b in
                   tomllib.loads((PROJECTS / "prism" / "ritz.toml").read_text())["bin"]}
     assert {"prism_demo", "hello_gfx", "prism_session"} <= prism_bins, prism_bins
@@ -707,7 +706,7 @@ def test_prism_boot_script_reads_the_first_frame_headless():
     assert "-display none" in text, "the gate boot must be headless"
     # The session boots, the desktop and its chords, boot `make prism`'s own
     # command line, read from the Makefile, so the gate cannot pass on a mode
-    # the target does not boot (AGAST #5722, #5723). The split session is the
+    # the target does not boot. The split session is the
     # M1.5 stage, which boots `-- mode=prism-v2` itself.
     assert 'PRISM_CMDLINE="${PRISM_CMDLINE:-$(make -s --no-print-directory -C "$INDIUM_DIR" print-prism-cmdline)}"' in text, text
     assert '"-- mode=prism-v2" > "$WORK/esp/harland/cmdline"' in text, text
@@ -744,7 +743,7 @@ def test_the_first_terminal_is_a_tile_on_the_wallpaper_not_fullscreen():
     assert 'tiles_problem(width, height, rgb, "columns", tiled_rects("columns", 1, width, height), 0)' in phase, phase
     assert 'print("TILE one terminal tile inside the margin")' in phase, phase
     # It judges a settled frame, the same as the screendump before it: a
-    # screendump can catch a frame half painted or half flushed (AGAST #6106).
+    # screendump can catch a frame half painted or half flushed.
     assert "and settled:" in phase, phase
     assert "settled = rgb == last_rgb" in reader, reader
     text = BOOT_SCRIPT.read_text()
@@ -799,7 +798,7 @@ def test_boot_driver_refuses_a_frame_under_1400x900():
 
 
 # --------------------------------------------------------------------------
-# The splash keys (AGAST #5463): typed from the serial transcript, judged by it
+# The splash keys: typed from the serial transcript, judged by it
 # --------------------------------------------------------------------------
 
 
@@ -972,7 +971,7 @@ def test_gate_prism_steps_are_real_gates_that_run_every_stage_once():
         assert "SKIP_BUILD=1" in step["run"], step["run"]
     parsed = [s for s in ci_local.load_steps() if BOOT_SCRIPT_PATH in s.run]
     assert len(parsed) == len(prism) and not any(s.is_setup for s in parsed)
-    # The boot pool overlaps only `Boot ...` steps (AGAST #5063).
+    # The boot pool overlaps only `Boot ...` steps.
     assert all(ci_local.is_boot_step(s.name) for s in parsed), [s.name for s in parsed]
 
     ran = [stage for step in prism for stage in _step_stages(step["run"])]
@@ -1319,7 +1318,7 @@ def test_vkcube_request_is_the_same_bytes_in_rzsh_and_the_session():
 
 
 # --------------------------------------------------------------------------
-# The Indium art (#5494): what the boot driver expects the session to draw
+# The Indium art: what the boot driver expects the session to draw
 # --------------------------------------------------------------------------
 
 
@@ -1432,7 +1431,7 @@ def test_wallpaper_check_skips_the_desktop_indicator():
 
 
 # --------------------------------------------------------------------------
-# Key-to-frame at the v1 login, the one `make prism` boots (AGAST #5733)
+# Key-to-frame at the v1 login, the one `make prism` boots
 # --------------------------------------------------------------------------
 
 
@@ -1486,7 +1485,7 @@ def test_v1_login_times_each_key_of_both_wrong_passwords():
         call = (f'type_timed(qmp, shots, art, face, WRONG, "{tag}", key_budget, deadline, '
                 f'serial_log)')
         assert source.count(call) == 1, tag
-        # Each login's keys are timed after the same settle (AGAST #6106):
+        # Each login's keys are timed after the same settle:
         # the relogin's first key right after the logout is not the login's.
         settle = source[:source.index(call)]
         settle = settle[settle.rindex('if phase == "logout"' if tag == "relogin" else 'if phase == "login":'):]

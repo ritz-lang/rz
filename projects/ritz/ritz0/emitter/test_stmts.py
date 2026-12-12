@@ -24,7 +24,7 @@ from emitter_llvmlite import LLVMEmitter  # noqa: E402
 CC_LIMIT = 60
 
 # Every method the split created, by module owner.  `_emit_stmt_inner` becomes
-# the dispatch; the rest are the statement families it used to inline.
+# the dispatch; the rest are the statement families split out of it.
 STMTS_METHODS = (
     "_emit_stmt_inner",
     "_emit_return_stmt",
@@ -65,7 +65,7 @@ def test_statement_dispatch_is_owned_by_stmts_module():
     for name in STMTS_METHODS:
         fn = getattr(StmtEmitter, name)
         assert fn.__qualname__ == f"StmtEmitter.{name}", name
-        # The old class body no longer defines it (moved, not copied).
+        # The old class body does not define it (moved, not copied).
         assert name not in LLVMEmitter.__dict__, name
         assert getattr(LLVMEmitter, name) is fn, name
 

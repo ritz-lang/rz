@@ -338,8 +338,8 @@ def test_nested_struct_sizeof_uses_natural_alignment(ritz1_bin, tmp_path, compil
     assert _run(compiler, tmp_path, "nested", NESTED) == 42
 
 
-# AGAST #1954: a `[N x float]` field element reads and writes as a real
-# `float` (it was a counted compile error, #1814 / #1890).  ritz0 is the oracle.
+# A `[N x float]` field element reads and writes as a real
+# `float`.  ritz0 is the oracle.
 F32_INDEX = {
     "read": "    s.a[1] = 1.5\n    return (s.a[1] * 2.0) as i32 + 39\n",
     "write": "    s.a[1] = 1.5\n    s.a[0] = -2.0\n    s.a[2] = s.a[1] + s.a[0]\n"
@@ -368,9 +368,9 @@ def test_sizeof_primitive(ritz1_bin, tmp_path, compiler, prim):
     assert _run(compiler, tmp_path, f"sizeof_{prim}", prog) == expected
 
 
-# AGAST #1889: the two types.ritz rows the per-primitive tables above don't
-# reach -- `usize` spelled as u64 (ty_from_name; `isize`/`usize` are aliases,
-# #3464) and `@&T` carried as `ptr` in a signature (ty_value_llvm; i64 there
+# The two types.ritz rows the per-primitive tables above don't
+# reach -- `usize` spelled as u64 (ty_from_name; `isize`/`usize` are aliases)
+# and `@&T` carried as `ptr` in a signature (ty_value_llvm; i64 there
 # makes the call operand mismatch its definition and the IR fails to link).
 ALIASES_AND_MUT_REF = """\
 struct P
@@ -400,7 +400,7 @@ def test_usize_alias_and_mut_ref_signature(ritz1_bin, tmp_path, compiler):
     assert _run(compiler, tmp_path, "alias_mutref", ALIASES_AND_MUT_REF) == 42
 
 
-# AGAST #1889 (#1814 FIX step 2): local / global `[3]T` arrays per element
+# Local / global `[3]T` arrays per element
 # type, through the array-literal, array-fill, local index, global index and
 # `*T` element paths -- the ones whose private type ladders were replaced by
 # ritz1/src/types.ritz.  A wrong element width, stride or extension returns a
@@ -450,9 +450,9 @@ def test_local_and_global_array_element_access(ritz1_bin, tmp_path, compiler, t,
     assert _run(compiler, tmp_path, f"arr_{t}", _array_program(t, v0, v1, v2)) == 42
 
 
-# AGAST #1889: ritz1 spells every primitive type fact in ONE module,
+# Ritz1 spells every primitive type fact in ONE module,
 # ritz1/src/types.ritz.  These static checks keep the dozen-plus private
-# copies (#1564, #1814, #1966, #2063 were each a copy that missed a type)
+# copies (each was a copy that missed a type)
 # from growing back.  They read the source; no compiler runs.
 RITZ1_SRC = Path(__file__).resolve().parents[2] / "ritz1" / "src"
 TYPES_RITZ = "types.ritz"
@@ -476,7 +476,7 @@ DELETED_LADDERS = [
 
 # `<operand> ==/!= TypeKind.I16`: the kinds one operand is compared against.
 _INT_KIND = re.compile(r"([\w.]+)\s*[!=]=\s*TypeKind\.([IU])(8|16|32|64)\b")
-# A `match` or-pattern arm `TypeKind.I16 | TypeKind.U16 =>` (AGAST #4450) is
+# A `match` or-pattern arm `TypeKind.I16 | TypeKind.U16 =>` is
 # the same rung: every alternative is compared against the one scrutinee.
 _OR_ARM = re.compile(r"^\s*TypeKind\.\w+(?:\s*\|\s*TypeKind\.\w+)+\s*=>")
 _ARM_KIND = re.compile(r"TypeKind\.([IU])(8|16|32|64)\b")

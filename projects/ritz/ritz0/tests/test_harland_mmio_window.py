@@ -25,8 +25,8 @@ from test_harland_syscall_dispatch import KERNEL_SRC, _run
 
 VMM_SRC = KERNEL_SRC / "mm" / "vmm.ritz"
 
-# vmm imports klog (#1885) and io; klog imports serial. Their `asm x86_64:`
-# blocks only ritz0 parses; klog imports ritzlib.fmt.digits (#1957) and ritzlib.str.
+# vmm imports klog and io; klog imports serial. Their `asm x86_64:`
+# blocks only ritz0 parses; klog imports ritzlib.fmt.digits and ritzlib.str.
 VMM_MODULES = ["mm.vmm", "mm.pmm", "sync.spin", "klog", "serial", "io", "boot_abi.serial", "boot_abi.portio", "ritzlib.ascii", "ritzlib.fmt.digits", "ritzlib.str"]
 
 # A fake kernel PML4 in a page-aligned slice of .bss (below 1 GiB in a -no-pie

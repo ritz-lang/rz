@@ -161,7 +161,7 @@ def test_print_and_eprint_still_interpolate(tmp_path):
 
 # A bare literal statement is a value nobody uses: neither compiler may
 # silently desugar it into a print.  Both refuse each one, naming print
-# (LARB R64, AGAST #3491 / #3492).
+# (LARB R64).
 BARE = """\
 pub fn main() -> i32
     let a: i64 = 7

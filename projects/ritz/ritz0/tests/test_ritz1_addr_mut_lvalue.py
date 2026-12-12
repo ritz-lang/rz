@@ -38,7 +38,7 @@ RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
 # Shared prelude: `bump` writes through an `@&C`. The pointee is a struct
 # because that is argspec's shape (`@&Vec<T>`). (A read through a SCALAR
-# `@&i64` param was a separate ritz1 bug, fixed by #1644 and covered in
+# `@&i64` param is a separate case, covered in
 # test_ritz1_scalar_mut_borrow.py.)
 _BUMP = """\
 struct C
@@ -184,7 +184,7 @@ pub fn main() -> i32
 """, 43),
 }
 
-# Forms that worked before #1488, pinned so the refactor can't break them.
+# Forms that work without the lvalue path, pinned so it can't break them.
 WORKING_FORMS = {
     "bare_local": (_BUMP + """\
 pub fn main() -> i32
@@ -297,7 +297,7 @@ pub fn main() -> i32
     comp, ll = _compile("ritz1_bootstrap", tmp_path, "rvalue", program)
     assert comp.returncode != 0, f"ritz1 accepted `@&five()`:\n{comp.stdout[-1000:]}"
     # `@&five()` is an `@&i64` where `bump` takes an `@&C`: the slot check, on
-    # Sema since AGAST #4011, refuses it first and stops the compile before the
+    # Sema, which refuses it first and stops the compile before the
     # emitter's "cannot take mutable address".
     assert "error: a reference to one type doesn't fit a reference to another" in comp.stdout + comp.stderr
     assert not ll.exists(), "ritz1 wrote an artifact for `@&five()`"

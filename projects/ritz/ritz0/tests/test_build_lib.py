@@ -241,7 +241,7 @@ class TestWorkspaceManifests:
         unresolved = {}
         for toml in tracked:
             config = tomllib.loads(toml.read_text())
-            if "bin" in config:     # #1314 owns a declared [[bin]]'s resolution
+            if "bin" in config:     # Owns a declared [[bin]]'s resolution
                 continue
             plan = build.plan_binaries(toml.parent, config)
             if plan.unresolved:
@@ -282,7 +282,7 @@ def _manifests() -> list[Path]:
     return found
 
 
-# Real build.py runs share .ritz-cache (#1804, conftest.py).
+# Real build.py runs share .ritz-cache (conftest.py).
 @pytest.mark.xdist_group("tree")
 class TestLibraryBuild:
     """Real ritz0, real clang, real archive."""

@@ -365,7 +365,7 @@ def test_ebs_upload_call_sequence(tmp_path, monkeypatch):
 
 
 def test_mkec2disk_lays_out_the_esp(tmp_path, monkeypatch):
-    # AGAST #4359: the whole ESP is built in Python, so this proves the same
+    # The whole ESP is built in Python, so this proves the same
     # layout with the tools absent and present. The empty PATH makes that
     # explicit: the old build called `mmd`/`mcopy` unconditionally, so this
     # test passed in the gate (mtools installed) and failed on a runner.
@@ -388,7 +388,7 @@ def test_mkec2disk_lays_out_the_esp(tmp_path, monkeypatch):
     assert files["harland/kernel.elf"] == kernel.read_bytes()
     assert files["harland/initramfs.tar"] == initrd.read_bytes()
     assert b"BOOTX64.EFI" in files["startup.nsh"]
-    # AGAST #1851: the EC2 image runs the NIC self-tests (ENA, DHCP), and
+    # The EC2 image runs the NIC self-tests (ENA, DHCP), and
     # only the peer-ping build adds the responder window.
     assert files["harland/net-selftest"] == b""
     assert "harland/net-responder" not in files

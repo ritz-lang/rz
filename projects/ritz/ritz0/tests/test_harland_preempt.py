@@ -152,7 +152,7 @@ def test_timer_is_calibrated_against_the_tsc_not_a_second_pit_gate():
     program = _body(apic, "lapic_timer_program")
     assert "LAPIC_TIMER_VECTOR | LAPIC_TIMER_PERIODIC" in program
     assert re.search(r"LAPIC_TIMER_PERIODIC: u32 = 0x20000\b", apic)
-    # The driver watchdog does not own vector 32 (AGAST #4220): its one-shot
+    # The driver watchdog does not own vector 32: its one-shot
     # is on its own vector. When it rides the tick instead, and how it hands
     # the timer back, is harland's test/test_lapic_timer.ritz; here, only
     # that apic.ritz programs what each CPU's CpuTimer asks for.
@@ -188,7 +188,7 @@ def test_timer_irq_runs_on_ist3_and_moves_a_ring3_frame_to_the_process_stack():
     asm = _isr_s()
     stub = asm[asm.index("\nirq_stub_timer:"):]
     # ring 3 only: copy the 5-word IRET frame to this CPU's kernel stack and
-    # run there (AGAST #4192 moved the top into the per-CPU area, via GS)
+    # run there (the top lives in the per-CPU area, via GS)
     assert "testq $3, 8(%rsp)" in stub
     assert "movq %gs:PC_KSTACK_TOP, %rax" in stub and "subq $40, %rax" in stub
     for off in (0, 8, 16, 24, 32):
@@ -198,7 +198,7 @@ def test_timer_irq_runs_on_ist3_and_moves_a_ring3_frame_to_the_process_stack():
 
 
 def test_timer_stub_never_addresses_below_rsp():
-    # #4308's check_no_red_zone.py fails the boot on any -N(%rsp) operand;
+    # check_no_red_zone.py fails the boot on any -N(%rsp) operand;
     # the stub saves %rax/%rbx with push, not with stores below %rsp.
     asm = _isr_s()
     stub = asm[asm.index("\nirq_stub_timer:"):]
@@ -225,7 +225,7 @@ def test_switch_points_everything_per_process_at_the_next_process():
              "fs_process_select(p.pid)", "sched_switch(save_at, p.ksp)"]
     idx = [sw.index(s) for s in order]
     assert idx == sorted(idx), sw
-    # From a process its RSP goes in its slot; from the idle context (#4879)
+    # From a process its RSP goes in its slot; from the idle context
     # in the CPU's idle slot. Onto the idle context nothing per-process moves.
     assert "save_at = @(*proc_at(prev)).ksp" in sw and "@sched_idle_ksp[cpu]" in sw
     idle = sw[sw.index("if next < 0"):sw.index("let p: *Proc = proc_at(next)")]
@@ -269,7 +269,7 @@ def test_spawn_bg_yield_and_wait_are_real():
     entry = _code(ENTRY)
     assert "syscall_register(Syscall.SpawnBg, sys_spawn_bg_handler)" in entry
     process = _code(PROCESS)
-    # spawn_bg and spawn_io (#4955) share spawn_bg_from_user, which never waits
+    # spawn_bg and spawn_io share spawn_bg_from_user, which never waits
     assert "spawn_bg_from_user(" in _body(process, "sys_spawn_bg_handler")
     bg = _body(process, "spawn_bg_from_user")
     assert "return spawn_process(" in bg and "wait_for_child" not in bg
@@ -306,8 +306,8 @@ def test_tier1_boot_requires_the_busy_lines_to_interleave():
     # The run count only has to show both children were alive at once: 16
     # lines alternating gives 16 runs, but a loaded host can give each child
     # two steps per timeslice (ABBAABBA..., 9 runs) while the scheduler
-    # preempts normally (AGAST #4438). The genuine failure shapes are 2 runs
-    # (no preemption: A..A..B..B) and 4 (#4332's starved child, caught by the
+    # preempts normally. The genuine failure shapes are 2 runs
+    # (no preemption: A..A..B..B) and 4 (a starved child, caught by the
     # ratio below). 6 sits between: two clear of 4, three below the measured
     # CI tail of 9, seven below the 13..16 healthy pair.
     assert "runs < 6" in fn and 'done != {"A", "B"}' in fn
@@ -315,7 +315,7 @@ def test_tier1_boot_requires_the_busy_lines_to_interleave():
     # read the scheduler's counters: the regression left one child running
     # alone for hundreds of ticks (911 ticks / 195 preemptions, ratio 4.7)
     # where a healthy pair measured 1.10..1.23 on an idle and a loaded host
-    # (AGAST #4438, 39 boots at load 2..23).
+    # (39 boots at load 2..23).
     assert r"\[sched\]" in fn and "preemptions * 3" in fn
     assert r"\[timer\] LAPIC timer" in fn
     for boot in ("native", "grub"):

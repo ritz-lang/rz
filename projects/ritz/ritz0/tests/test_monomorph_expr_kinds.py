@@ -110,7 +110,7 @@ EXPR_KINDS = {
 
 STMT_KINDS = {
     "unsafe_block": lambda p: rast.UnsafeBlock(SP, rast.Block(SP, [as_stmt(p)], None)),
-    # (An asm operand was a row until AGAST #3396: it is a name now, never
+    # (An asm operand is not a row: it is a name, never
     # an expression, LANGUAGE_SPEC §18.6.)
 }
 
@@ -141,8 +141,7 @@ def rewrite_with(stmt):
 
 
 def sizeof_args(fn):
-    # A specialized `sizeof(T)` carries the concrete type as a TypeExpr
-    # (AGAST #2124); an unspecialized one is still the Ident `T`.
+    # A specialized `sizeof(T)` carries the concrete type as a TypeExpr; an unspecialized one is still the Ident `T`.
     def name(arg):
         return arg.ty.name if isinstance(arg, rast.TypeExpr) else arg.name
     return [name(n.args[0]) for n in walk(fn.body)

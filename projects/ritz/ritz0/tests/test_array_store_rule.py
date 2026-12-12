@@ -121,7 +121,7 @@ SAME = {
     "argument": "fn g(a: [4]u8) -> i32\n    a[3] as i32\n\nfn f() -> i32\n    var a: [4]u8 = [0, 0, 0, 3]\n    g(a)\n",
     "elementwise_loop": ("fn f() -> i32\n    var a: [4]i64 = [0, 0, 0, 3]\n    var b: [4]i32\n"
                          "    for i in 0..4\n        b[i] = a[i] as i32\n    b[3]\n"),
-    # AGAST #4918: a whole-array value from a `match` with an arm that leaves,
+    # A whole-array value from a `match` with an arm that leaves,
     # or from `?`, stored into a field and into a local.
     "match_return_arm_field": ("struct W\n    a: [4]i32\n\nfn rd(ok: bool) -> Option<[4]i32>\n    if ok\n"
                                "        return Some([0, 0, 0, 3])\n    None\n\nfn put(w:& W, ok: bool) -> i32\n"
@@ -149,7 +149,7 @@ SAME = {
 }
 
 
-# ritz0 only: ritz1 has no `[4]T` param (#2305), and no float array without a type.
+# ritz0 only: ritz1 has no `[4]T` param, and no float array without a type.
 SAME_RITZ0 = {
     "generic": "fn g<T>(a: [4]T) -> T\n    var b: [4]T = a\n    b[3]\n\nfn f() -> i32\n    var a: [4]i32 = [0, 0, 0, 3]\n    g<i32>(a)\n",
     "inferred_float": "fn f() -> i32\n    var a = [1.5, 3.0]\n    var b: [2]f64 = a\n    b[1] as i32\n",
@@ -180,12 +180,12 @@ LITERAL_STORES = {
     "struct_literal": ("struct H\n    b: [4]{T}\n\n"
                        "fn f() -> i32\n    var h: H = H { b: {L} }\n    var b: [4]{T} = h.b\n{CHECK}    0\n"),
     "const": "const b: [4]{T} = {L}\n\nfn f() -> i32\n{CHECK}    0\n",
-    # AGAST #2302: a `-> [N]T` fn's `return` and tail are slots too.
+    # A `-> [N]T` fn's `return` and tail are slots too.
     "return": "fn g() -> [4]{T}\n    return {L}\n\nfn f() -> i32\n    var b: [4]{T} = g()\n{CHECK}    0\n",
     "tail": "fn g() -> [4]{T}\n    {L}\n\nfn f() -> i32\n    var b: [4]{T} = g()\n{CHECK}    0\n",
 }
 
-# ritz0 only: ritz1 doesn't lower these for any array (#2305).
+# ritz0 only: ritz1 doesn't lower these for any array.
 LITERAL_STORES_RITZ0 = {
     "if_value": "fn f() -> i32\n    var n: i32 = 1\n    var b: [4]{T} = if n > 0 then {L} else {L}\n{CHECK}    0\n",
     "if_assign": "fn f() -> i32\n    var n: i32 = 1\n    var b: [4]{T}\n    b = if n > 0 then {L} else {L}\n{CHECK}    0\n",
@@ -234,13 +234,13 @@ ELEMENTS = {
     "big_fill_global": "var G: [100]u8\n\nfn f() -> i32\n    G = [3; 100]\n    G[99] as i32 - 3\n",
     "big_fill_field": ("struct H\n    b: [100]u8\n\nfn f() -> i32\n    var h: H = H { b: [3; 100] }\n"
                        "    h.b[99] as i32 - 3\n"),
-    # AGAST #3029: a payload's `[N]T` is the slot.
+    # A payload's `[N]T` is the slot.
     "option_payload": "fn f() -> i32\n    var o: Option<[2]u8> = Some([0, 3])\n    0\n",
     "enum_payload": "enum Pay\n    V([2]u8)\n    N\n\nfn f() -> i32\n    var e: Pay = V([0, 3])\n    0\n",
 }
 
 # The same, on ritz0: ritz1 has no initializer for a multi-dimensional array
-# (#2098) and no tuple type.
+# and no tuple type.
 ELEMENTS_RITZ0 = {
     "nested_literal": "fn f() -> i32\n    var b: [2][2]u8 = [ [1, 2], [0, 3] ]\n    b[1][1] as i32 - 3\n",
     "nested_fill": "fn f() -> i32\n    var b: [2][2]u8 = [ [3; 2]; 2]\n    b[1][1] as i32 - 3\n",
@@ -252,14 +252,14 @@ ELEMENTS_RITZ0 = {
 
 
 # A short literal (`[1, 2]` into a `[4]u8`) was a row here, pinning ritz1's
-# zero-fill. Every compiler refuses it now (LARB R42, AGAST #3383):
+# zero-fill. Every compiler refuses it now (LARB R42):
 # test_array_literal_length.py's corpus row.
 
 
 # What can sit behind a store.  ritz0 finds the slot from the target, so each way
 # of naming one has to get there: a literal that doesn't is built at i64 and
 # refused.  `{L}` is a `[2]u8` literal, and every program returns `b[1]`'s value
-# less 3.  Run on ritz0, the oracle: ritz1 doesn't lower all of these (#2304).
+# less 3.  Run on ritz0, the oracle: ritz1 doesn't lower all of these.
 TARGETS = {
     "ref_let": "fn s(a:& [2]u8)\n    let p: @&[2]u8 = @&a\n    *p = {L}\n\nfn f() -> i32\n    var b: [2]u8\n    s(@&b)\n{R}",
     "ref_param": "fn s(p: @&[2]u8)\n    *p = {L}\n\nfn f() -> i32\n    var b: [2]u8\n    s(@&b)\n{R}",
@@ -302,7 +302,7 @@ TARGETS = {
     "row_of_field": ("struct H\n    m: [2][2]u8\n\nfn f() -> i32\n    var h: H\n    h.m[1] = {L}\n"
                      "    var b: [2]u8 = h.m[1]\n{R}"),
     # `p[0] = {L}` took the whole array at stride `[N]T` here.  R9 makes `p[0]` element
-    # 0, a u8, so the whole array is `*p` (#2330, test_ritz1_array_pointer_index.py).
+    # 0, a u8, so the whole array is `*p` (test_ritz1_array_pointer_index.py).
     "pointer_as_array": ("fn s(p: *[2]u8)\n    *p = {L}\n\nfn f() -> i32\n    var b: [2]u8\n    s(@b)\n{R}"),
     "inferred_local": "fn f() -> i32\n    var a: [2]u8\n    var b = a\n    b = {L}\n{R}",
     "alias_pointer": "type A = [2]u8\n\nfn s(p: *A)\n    *p = {L}\n\nfn f() -> i32\n    var b: A\n    s(@b)\n{R}",
@@ -313,7 +313,7 @@ TARGET_VALUES = {"literal": "[0, 3]", "fill": "[3; 2]"}
 
 
 # A multi-dimensional array has one element type too.  ritz1 has no initializer
-# or by-value param for one (#2098), so these store with `=`.
+# or by-value param for one, so these store with `=`.
 NESTED = {
     "element": "fn f() -> i32\n    var a: [2][2]i64\n    var b: [2][2]i32\n    b = ^a\n    3\n",
     "sign": "fn f() -> i32\n    var a: [2][2]u32\n    var b: [2][2]i32\n    b = ^a\n    3\n",

@@ -66,18 +66,18 @@ BLOCKING = {"netd": "DrvNotifyWait"}
 # handle into another table. Both return an errno when they cannot, and
 # neither parks.
 # Yield is runnable-to-runnable, not a block. Yield, DrvMmioMap, DrvDmaAlloc and
-# DrvDmaFree are netd's since D9 (#4875): it brings the NIC up itself.
+# DrvDmaFree are netd's since D9: it brings the NIC up itself.
 # Write is netd's log lines: its fd 1 and 2 are the console (kernel spawns
-# take no stdio, #4795), whose write spins the bytes onto COM1's ring and
+# take no stdio), whose write spins the bytes onto COM1's ring and
 # never parks (klog_serial_write_all). An interpolated print always made
-# that write, as compiler-emitted asm the scan doesn't read; since #5053
+# that write, as compiler-emitted asm the scan doesn't read; netd's
 # netd's lines go through ritzlib.fmt.line's LineBuf, a sys_write call.
 NON_BLOCKING = {
     "Yield", "ShmNotify", "ShmMap", "ShmCreate", "DrvMmioMap", "DrvDmaAlloc", "DrvDmaFree",
     "Mmap", "Munmap", "NetPublish", "NetInfo", "CapRevoke", "CapGrant", "Exit", "Write",
     # CapClose (0x407) drops the caller's entry, as CapRevoke does, and never parks.
     "CapClose",
-    # NetPublishAsync (236, AGAST #6076): SYS_LOCAL and fire-and-forget — it
+    # NetPublishAsync (236): SYS_LOCAL and fire-and-forget — it
     # posts a mailbox message and returns without touching the BSP at all,
     # so it can't block netd's data plane the way the forwarded NetPublish
     # (226) could while the BSP is busy.
@@ -86,7 +86,7 @@ NON_BLOCKING = {
     # a CPU with no hardware entropy answers Errno.Again (never parks).
     "GetRandom",
     # SysfsRegister: records netd's /sys/net prefix and inserts the capability
-    # (AGAST #5097); it returns, and the kernel's forwards arrive on the one
+    # then it returns, and the kernel's forwards arrive on the one
     # wait as EVENT_SYS records.
     "SysfsRegister",
     # ClockGettime (94) and ClockSettime (95): read or rebase the kernel's
@@ -338,7 +338,7 @@ def test_added_ritzlib_blocking_call_fails(binary, path, line, variant):
 
 
 def test_added_shm_wait_in_netd_fails():
-    # D9 (#4875): netd's one wait is DrvIrqWait; a ShmWait beside it is a
+    # D9: netd's one wait is DrvIrqWait; a ShmWait beside it is a
     # second place to park, named like any other blocking call.
     probe = _inject(ENTRIES["netd"], "lint_probe", "syscall1(0xA02, 0)")
     violations, _, _ = scan("netd", probe)
@@ -346,7 +346,7 @@ def test_added_shm_wait_in_netd_fails():
 
 
 def test_added_drv_irq_wait_in_netd_fails():
-    # #4876: netd's wait is DrvNotifyWait; a bare DrvIrqWait beside it would
+    # Netd's wait is DrvNotifyWait; a bare DrvIrqWait beside it would
     # be a second place to park (and a second syscall per pass).
     probe = _inject(ENTRIES["netd"], "lint_probe", "syscall2(0x801, 0, 0)")
     violations, _, _ = scan("netd", probe)

@@ -20,10 +20,9 @@ from test_ritz1_move_param import _compile, _run
 
 pytestmark = [pytest.mark.integration]
 
-# name -> (program, the located error). ritz1 must refuse each where it is
-# written, in ritz0's words, rather than trap inside the compiler. Before
-# AGAST #4665 ritz1 answered with an implicit-narrowing error here: the
-# narrowing check ran before the constant was computed.
+# written, in ritz0's words, rather than trap inside the compiler.  An
+# implicit-narrowing error is wrong here: the
+# narrowing check must run after the constant is computed.
 REFUSED = {
     "mul_overflow_let": ("""\
 pub fn main() -> i32

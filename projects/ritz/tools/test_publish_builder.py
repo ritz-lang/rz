@@ -192,7 +192,7 @@ def test_commit_only_dry_run_names_only_the_commit_tag(tmp_path):
     assert _writes(calls) == [], calls
 
 
-# --- --src-key (AGAST #4903) -----------------------------------------------
+# --- --src-key -----------------------------------------------
 
 @pytest.mark.integration
 def test_src_key_adds_a_src_tag_for_commit_only(tmp_path):
@@ -470,7 +470,7 @@ def test_only_the_builder_job_may_write_packages():
     assert spec["permissions"] == {"contents": "read"}, spec.get("permissions")
     assert list(spec["jobs"]) == ["builder"]
     assert _job()["permissions"] == {"contents": "read", "packages": "write"}
-    # main.yml's one exception, builder-image (AGAST #4846), is pinned by
+    # main.yml's one exception, builder-image, is pinned by
     # test_main_yml_builds_the_image_once_and_publishes_only_its_commit_tag.
     assert len(re.findall(r"packages:\s*write", MAIN_WORKFLOW.read_text())) == 1
 

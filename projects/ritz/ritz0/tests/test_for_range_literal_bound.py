@@ -108,7 +108,7 @@ for i in -129..m
 if n != 2
     return 1
 0""",
-    # AGAST #4261: `-1` doesn't fit the u32 end, so the loop widens to an
+    # `-1` doesn't fit the u32 end, so the loop widens to an
     # i64, and at 64 bits only a u64 bound is unsigned (§6.3): the compare is
     # signed and runs -1, 0, 1, 2. ritz0 compared unsigned (-1 as u64 > 3) and
     # ran it 0 times.

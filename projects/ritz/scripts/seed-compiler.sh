@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Resolve `SEED=<toolchain key>` to the published compiler binary (AGAST
-# #5073).  `make -C projects/ritz ritz1-bootstrap SEED=<key>` builds the
+# Resolve `SEED=<toolchain key>` to the published compiler binary.
+# `make -C projects/ritz ritz1-bootstrap SEED=<key>` builds the
 # next compiler with *this* binary instead of ritz0, so the compile path
 # runs no Python.
 #
@@ -18,8 +18,8 @@
 #      directly;
 #   5. $RZ_TOOLCHAIN_URL with {key}, fetched with curl when it is installed.
 #
-# $RZ_TOOLCHAIN_PIN_SHA256, set for a release seed (release-seed.sh pin,
-# AGAST #5074), is the sha256 the release registry pins: an artifact or a
+# $RZ_TOOLCHAIN_PIN_SHA256, set for a release seed (release-seed.sh pin),
+# is the sha256 the release registry pins: an artifact or a
 # cached unpack with any other sha256 is refused, whatever its descriptor
 # says.
 #

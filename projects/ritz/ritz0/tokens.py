@@ -15,7 +15,7 @@ class TokenType(Enum):
     FLOAT = auto()
     STRING = auto()
     CSTRING = auto()        # C-string literal: c"hello" -> *u8 (null-terminated)
-    # Note: SPAN_STRING (s"...") was removed in AGAST #98 — bare "..." now
+    # Note: SPAN_STRING (s"...") is gone: bare "..."
     # produces StrView which is layout-compatible.
     CHAR = auto()
     REGEX = auto()
@@ -49,7 +49,7 @@ class TokenType(Enum):
     TYPE = auto()
     TRAIT = auto()
     IMPL = auto()
-    DYN = auto()           # reserved: refused wherever it appears (AGAST #1620)
+    DYN = auto()           # reserved: refused wherever it appears
     MUT = auto()
     ASYNC = auto()
     AWAIT = auto()
@@ -64,7 +64,7 @@ class TokenType(Enum):
     OR = auto()            # or
     NOT = auto()           # not
 
-    # RERITZ: Issue #118 - Kernel/freestanding support
+    # Kernel/freestanding support
     ASM = auto()           # asm keyword for inline assembly blocks
     ASM_LINE = auto()      # one raw line of an asm body (LANGUAGE_SPEC §18.6)
 
@@ -101,7 +101,7 @@ class TokenType(Enum):
     MINUSEQ = auto()       # -=
     STAREQ = auto()        # *=
     SLASHEQ = auto()       # /=
-    # Wrapping arithmetic and its op= forms (LARB R63, AGAST #3485).
+    # Wrapping arithmetic and its op= forms (LARB R63).
     PLUSPCT = auto()       # +%
     MINUSPCT = auto()      # -%
     STARPCT = auto()       # *%
@@ -213,16 +213,16 @@ class Token:
     # Numeric literal type suffix, e.g. the `u32` in `0u32`. None otherwise.
     suffix: Optional[str] = None
     # A plain "..." literal's text as the print / eprint builtins write it:
-    # `value` with `{{` / `}}` collapsed to one brace (AGAST #1913). None
+    # `value` with `{{` / `}}` collapsed to one brace. None
     # for every other token.
     print_value: Optional[str] = None
     # A "..." literal holding matched `{expr}` placeholders: its print-time
     # split, (parts, expression source strings), with len(parts) ==
     # len(exprs) + 1 and `{{` / `}}` collapsed in the parts. Only print /
-    # eprint use it (AGAST #2102); `value` is the plain literal. None otherwise.
+    # eprint use it; `value` is the plain literal. None otherwise.
     interp: Optional[Tuple[List[str], List[str]]] = None
     # A literal's source text as written (`"a\n"`, `c"x"`, `0xFF`, `'a'`),
-    # for diagnostics that quote the token as ritz1 does (AGAST #4283). None
+    # for diagnostics that quote the token as ritz1 does. None
     # for every other token: their `value` is their text.
     raw: Optional[str] = None
 

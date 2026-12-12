@@ -34,7 +34,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.integration  # every test starts a process (AGAST #4092)
+pytestmark = pytest.mark.integration  # every test starts a process
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -578,7 +578,7 @@ def test_host_budget_runs_without_home_or_path(host):
     assert "unbound" not in r.stderr
     # With HOME unset the hook must say which file it consulted.  This is the
     # file we chose, not the operator's: if the isolation is lost, the note
-    # names the passwd home instead and this fails (AGAST #4424).
+    # names the passwd home instead and this fails.
     assert f"note: HOME unset; host config is {cfg}" in r.stderr
 
 

@@ -36,7 +36,7 @@ import pytest
 from float_rules import f64_into_f32
 from test_ref_into_value import COMPILERS, _assert_refused, _run
 
-# AGAST #2806: each test's rows share one compile per compiler (batching.py).
+# Each test's rows share one compile per compiler (batching.py).
 pytestmark = [pytest.mark.integration, pytest.mark.batched]
 
 NARROW = f64_into_f32()
@@ -113,7 +113,7 @@ fn f(x: f64, y: f32) -> f32
     let d: f32 = ^y * x
     d
 """,
-    # AGAST #4439: a block-local tail (a match arm's tail ident, typed by a
+    # A block-local tail (a match arm's tail ident, typed by a
     # `let` inside the arm) reaches the slot after the block's scope closes.
     # ritz0 reports the arm's Block span: its first line, column reset to 1.
     # The declaration is the arm block's first statement here: 4:1.
@@ -139,7 +139,7 @@ fn f(x: f64, c: bool) -> f32
             0.0
     d
 """,
-    # AGAST #4441: the same block-local tail in an `if` branch.  ritz0 reports
+    # The same block-local tail in an `if` branch.  ritz0 reports
     # the `if` expression's own span, not a Block: its line and column (2:18).
     "if_block": """\
 fn f(x: f64, c: bool) -> f32
@@ -240,7 +240,7 @@ def test_literals_as_and_widening_still_convert(tmp_path, compiler):
     assert _run(compiler, tmp_path, "f64_f32_accepted", ACCEPTED) == 0
 
 
-# AGAST #4439: the two block tails above become errors, so this pins what an
+# The two block tails above become errors, so this pins what an
 # arm may still say: `y as f32`, an f32 local typed by a cast, and a literal
 # tail.  All three compilers accept and run it.
 MATCH_TAILS_ACCEPTED = """\
@@ -285,12 +285,12 @@ def test_match_tail_exemptions_still_compile(tmp_path, compiler):
     assert _run(compiler, tmp_path, "f64_f32_match_tails", MATCH_TAILS_ACCEPTED) == 0
 
 
-# AGAST #4028 (was RITZ0_ONLY here, "separate ritz1 bugs"): f32 into f64 stays
+# (was RITZ0_ONLY here, "separate ritz1 bugs"): f32 into f64 stays
 # implicit (§7.5), so every f64 slot fpexts an f32 value; ritz1 stored the
 # `float` register as `double`, which clang refuses.  One row per emitter site:
 # each slot kind for a plain f32 value, then an if / match into the slots that
 # didn't hand it the slot's float type (its phi was the arms' width), and
-# #4029's match of literal arms into an f32 var (its phi stayed `double`).
+# the match of literal arms into an f32 var (its phi stayed `double`).
 # Each row's f returns 0 when the value came out right.
 WIDENED = {
     "let": """\

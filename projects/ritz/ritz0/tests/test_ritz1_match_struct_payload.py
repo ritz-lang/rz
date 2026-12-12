@@ -138,7 +138,7 @@ pub fn main() -> i32
         Err(e) => e
 """
 
-# AGAST #1574: `Result<Box<i64>, i32>` mangles as `Result$Box$i64$i32`, so the
+# `Result<Box<i64>, i32>` mangles as `Result$Box$i64$i32`, so the
 # Ok payload is the shortest `$`-prefix naming a concrete struct: `Box$i64`.
 # The whole suffix (`Box$i64$i32`) or its first component (`Box`, the
 # generic template) would bind `b` as a scalar.

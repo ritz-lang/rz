@@ -24,8 +24,8 @@ for _dir in (str(_RITZ0), str(_RITZ0 / "harness")):
     if _dir not in sys.path:
         sys.path.append(_dir)
 
-# warnings_gate (AGAST #5011): pytest's collection warnings are errors here
+# warnings_gate: pytest's collection warnings are errors here
 # too; tests/test_warnings_gate.py checks this line stays.
-# cost_meter (AGAST #5059): the same per-file CPU-seconds plugin the ritz0
+# cost_meter: the same per-file CPU-seconds plugin the ritz0
 # suite uses, so main.yml's tools step can hold tools/ to its own budget.
 pytest_plugins = ["spawn_guard", "warnings_gate", "cost_meter"]

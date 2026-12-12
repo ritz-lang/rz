@@ -60,7 +60,7 @@ pub fn wake{def_ret}
     g_count = g_count + 1
 """
 
-# (definition's spelling, extern's spelling): the #4625 case, then `-> void`
+# (definition's spelling, extern's spelling): the first case, then `-> void`
 # on each side. Both spelled is covered by the two: each side lowers alone.
 SPELLINGS = [("()", "()"), ("() -> void", "()"), ("()", "() -> void")]
 spellings = pytest.mark.parametrize(
@@ -142,7 +142,7 @@ def test_ritz1_extern_procedure_agrees_with_definition(
     the module holding both."""
     _write(tmp_path, def_ret, ext_ret)
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     env = dict(os.environ, RITZ_PATH=f"{RITZ_ROOT}:{tmp_path}")
     rets = []

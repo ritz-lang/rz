@@ -133,7 +133,7 @@ ROWS = {
         "fn main() -> i32\n"
         "    0\n",
         "unknown trait `Nonesuch` in the bound on `T`"),
-    # ...and at an impl's trait name (#4197, #4211).  A declared trait
+    # ...and at an impl's trait name.  A declared trait
     # (`Area`) and a compiler trait (`Drop`) are known.
     "unknown_impl_trait": (
         "impl Area for Nope\n"
@@ -160,7 +160,7 @@ def test_failed_bound_is_located(request, tmp_path, compiler, row):
     _assert_refused(compiler, tmp_path, row, PRELUDE + body, message)
 
 
-# The real ritzlib bounds (#4295): `fmt_show` and `fmt_show_with` need
+# The real ritzlib bounds: `fmt_show` and `fmt_show_with` need
 # `Display`, `fmt_show_debug` needs `Debug`.  A `T` without the trait is an
 # error at the call, not inside ritzlib/fmt/display.ritz: a whole program,
 # not PRELUDE + body, because the imports come first.

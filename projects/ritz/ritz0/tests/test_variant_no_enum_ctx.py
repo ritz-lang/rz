@@ -56,7 +56,7 @@ def _match(scr, *arms):
 
 
 _SOME = ("Some(v) => v", "_ => 2")
-# A literal payload makes an Option<i64>, so its arm narrows explicitly (AGAST #1444).
+# A literal payload makes an Option<i64>, so its arm narrows explicitly.
 _SOME_I64 = ("Some(v) => v as i32", "_ => 2")
 _NONE = ("Some(v) => 1", "None => 3")
 
@@ -118,11 +118,11 @@ ARMS = {
                          *_match("o", *_NONE)), 3),
     "match_block_arm": (_body("let o = match 1", "    1 =>", "        let x: i64 = 4",
                               "        Some(x + 1)", "    _ => None", *_match("o", *_SOME_I64)), 5),
-    # The fn's return type is the arms' family: `o` is that enum, as #2430's let.
+    # The fn's return type is the arms' family: `o` is that enum, as for a let.
     "if_returned_as_the_fns_enum": (
         "fn f(c: i32) -> Option<i32>\n    let o = if c == 1 then Some(5) else None\n    o\n"
         + _body(*_match("f(1)", *_SOME)), 5),
-    # A nested constructor in an arm is its own enum's (#2435).
+    # A nested constructor in an arm is its own enum's.
     "arm_nested_some": (_body("let o = if true then Some(Some(5)) else None",
                               *_match("o", "Some(v) =>", "    match v",
                                       "        Some(w) => w as i32", "        _ => 3", "_ => 2")), 5),
@@ -168,17 +168,17 @@ NO_ENUM = {
     "ok_into_i64_var": (_body("var x: i64 = Ok(5)", "0"), "Ok("),
     # Arms building an Option and a Result: at the first that differs.
     "arms_of_two_families": (_body("let o = if true then Some(5) else Ok(5)", "0"), "Ok("),
-    # An arm's payload ritz1 can't name, as #2430's let.
+    # An arm's payload ritz1 can't name, as for a let.
     "arm_payload_unnamed": (_body("var x: i32 = 5",
                                   "let o = if true then Some(@x) else None", "0"), "Some("),
 }
-# A slot that is no enum: the #2142 refusal, now located too.
+# A slot that is no enum: the refusal, located too.
 NON_ENUM_SLOT = {
     "array_of_i64": (_body("let a: [2]i64 = [Some(5), 1]", "0"), "Some("),
     "index_assign_i64": (_body("var a: [2]i64", "a[0] = None", "0"), "None"),
 }
 
-# An Err("abc") needs its own Result registered on ritz0 (#2433).
+# An Err("abc") needs its own Result registered on ritz0.
 RITZ0_OWN_BUGS = {"if_err_names_its_own_payload"}
 ON_RITZ0 = sorted(set(RUNS) - RITZ0_OWN_BUGS)
 
@@ -186,7 +186,7 @@ ON_RITZ0 = sorted(set(RUNS) - RITZ0_OWN_BUGS)
 def _ritz1(request, compiler, tmp_path, source):
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     src = tmp_path / "unit.ritz"
     src.write_text(source)

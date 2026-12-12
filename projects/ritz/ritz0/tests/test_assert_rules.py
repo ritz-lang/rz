@@ -97,7 +97,7 @@ def test_assert_in_test_helper_compiles(request, tmp_path, compiler):
     assert "__ritz_assert_site_line" in ir_text
 
 
-# --- the message is a "..." literal (AGAST #3794) ---------------------------
+# --- the message is a "..." literal ---------------------------
 #
 # LANGUAGE_SPEC: `assert cond, "message"`.  The message is a StrView literal;
 # a `c"..."` message is C in Ritz clothing (AGENTS.md, No Concessions), so all

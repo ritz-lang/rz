@@ -76,7 +76,7 @@ pub fn main() -> i32
 
 # An attribute before `pub var` reaches the `attrs global_var_def` arm, but
 # no attribute applies to a global (LANGUAGE_SPEC §17): it is a located
-# error, not accepted and ignored as it was before AGAST #1847.
+# error, not accepted and ignored.
 PUB_VAR_WITH_ATTR = """\
 [[inline]]
 pub var g: i32 = 5

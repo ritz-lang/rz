@@ -50,7 +50,7 @@ def _workers_used(tmp_path: Path, mark: str) -> set[str]:
     # nested session must schedule for itself.
     env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
     env["GROUP_PROBE_DIR"] = str(landed)
-    # AGAST #3898: the installed plugins (django, asyncio, cov, ...) took ~3 s
+    # The installed plugins (django, asyncio, cov, ...) took ~3 s
     # to load in each of the three processes, most of this file's cost.  Load
     # only the installed xdist, which is the plugin under test.
     env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"

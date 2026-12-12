@@ -56,7 +56,7 @@ def _compile(compiler, tmp_path, src, name="t"):
     if compiler == "ritz0":
         return run_ritz0([str(path), "-o", str(ll)], cwd=tmp_path, env=env, timeout=300), ll
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     proc = subprocess.run([str(binary), str(path), "-o", str(ll)], cwd=tmp_path, env=env,
                           capture_output=True, text=True, timeout=300)
@@ -186,7 +186,7 @@ def test_struct_ptr_arg_mismatch_rejected(compiler, case, tmp_path):
         f"{compiler}: diagnostic not located at t.ritz:{line}:\n{out[-2000:]}")
     # ritz1's slot check refuses an `@x` argument of another type, in ritz0's
     # referent words, and its call check names the callee and argument at the
-    # same call: both on Sema (AGAST #4011, #4173), in walk order.
+    # same call: both on Sema, in walk order.
     slot = re.search(rf"t\.ritz:{line}:\d+: error: " + re.escape(OTHER_REFERENT), out)
     if compiler != "ritz0":
         assert (slot is not None) == (case in SLOT_FIRST), f"{compiler}: {case}:\n{out[-2000:]}"

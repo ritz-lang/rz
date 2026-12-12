@@ -1,5 +1,5 @@
 #!/bin/bash
-# Golden stdout for box_demo (examples/tier5_async/82_box), AGAST #1463.
+# Golden stdout for box_demo (examples/tier5_async/82_box).
 # Run by scripts/regression.sh once per compiler, with CWD=pkg_dir and
 # ./box_demo linked to that compiler's build.
 set -uo pipefail

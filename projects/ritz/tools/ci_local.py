@@ -218,11 +218,11 @@ WORKFLOW = REPO_ROOT / ".github" / "workflows" / "main.yml"
 # step's `name`, case-insensitively, as a substring.
 SETUP_STEP_MARKERS = ("install toolchain", "install ritz0 dependencies", "install test tools")
 
-# AGAST #5901: the bootstrap chain, which was one serial `bootstrap` job.
+# the bootstrap chain, which was one serial `bootstrap` job.
 # `toolchain` builds ritz1_bootstrap + ritz1 and hands the build on; the
 # others `needs: toolchain` and run side by side.  The default selection;
 # run-gate.sh drops all but `toolchain` when no change can reach the compiler
-# (build-all and test-all need it too, AGAST #6103).
+# (build-all and test-all need it too).
 BOOTSTRAP_JOBS = ("toolchain", "compiler-suites", "selfhosted-build",
                   "ritz0-os")
 DEFAULT_JOBS = BOOTSTRAP_JOBS
@@ -236,7 +236,7 @@ GATE_JOBS = ("build-all", "test-all", "tools-tests", *BOOTSTRAP_JOBS)
 HANDOFF_ENV = "RZ_TOOLCHAIN_HANDOFF"
 HANDOFF_SEED_STEP = "Seed the toolchain job's build"
 
-# AGAST #6103: the job that builds ritz1_bootstrap, ritz1 and the native rz,
+# the job that builds ritz1_bootstrap, ritz1 and the native rz,
 # the gate's one build of each, and the line each build prints (ritz1's
 # Makefile, the `./rz` wrapper).  Any other job's log that prints one built
 # what the hand-off should have given it.
@@ -247,15 +247,15 @@ COMPILER_BUILD_MARKERS = (
     ("rz: building native rz ", "the native rz"),
 )
 
-# The names a gate's parallelism reaches each tool under (run-gate.sh, AGAST
-# #4971).  --parallel sets each to a running job's share (AGAST #5901).
+# The names a gate's parallelism reaches each tool under (run-gate.sh).
+# --parallel sets each to a running job's share.
 SHARE_KNOBS = ("RZ_GATE_JOBS", "RITZ1_JOBS", "PYTEST_J", "RATCHETS_J",
                "REGRESSION_JOBS")
 
-# Tiers (AGAST #5061).  The train gate runs the `train` tier: fast iteration
+# Tiers.  The train gate runs the `train` tier: fast iteration
 # that skips the release-only steps -- the full ritz0 unit suite (its
-# likely-first pre-pass still runs), the seed cross-check (AGAST #5073) and
-# the release-seeded bootstrap (AGAST #5074).
+# likely-first pre-pass still runs), the seed cross-check and
+# the release-seeded bootstrap.
 # `--tier release` runs every step, the exhaustive suite a tag or release requires.
 TIERS = ("train", "release")
 DEFAULT_TIER = "train"
@@ -266,14 +266,14 @@ DEFAULT_TIER = "train"
 # than restating the step names.
 RELEASE_MARKER = "github.ref_type == 'tag'"
 
-# The compiler steps (AGAST #5903, #6104): what proves ritz0, ritz1_bootstrap
+# The compiler steps: what proves ritz0, ritz1_bootstrap
 # and ritz1 themselves, and the parity runs under ritz0.  A gate that knows
 # its base runs them only when a change moves ritz1's build closure
 # (tools/compiler_closure.py); ritz1's build, the package sweep under ritz1,
 # ritzlib's tests, the gate's OS image and its boots run every time.  The
 # workflow's exact names: a test pins each to a gate step.
 RZ_PARITY_STEP = "rz parity with rz0 (ritz0)"
-# The ritz0 OS image and its boot (AGAST #6107): the gate's one image is
+# The ritz0 OS image and its boot: the gate's one image is
 # ritz1's, built in build-all; ritz0's is parity, built in ritz0-os.
 RITZ0_OS_STEPS = (
     "Build the OS image (ritz0)",
@@ -308,17 +308,17 @@ COMPILER_GATE_DEFAULT = "auto"
 CI_COMPILER_GATE_OUTPUT = "compiler-gate"
 
 # A step's exit code for "a toolchain binary is missing" -- rz's and
-# build.py's EXIT_SETUP (AGAST #2141).
+# build.py's EXIT_SETUP.
 EXIT_SETUP = 3
 
 # A step's exit code for "the tests passed, the CPU budget did not" --
-# tools/check_test_budget.py's EXIT_BUDGET (AGAST #5391).  Distinct from a
+# tools/check_test_budget.py's EXIT_BUDGET.  Distinct from a
 # failed test so the gate can keep its correctness steps running and report
 # the two separately.
 EXIT_BUDGET = 6
 
 # How long a --parallel --fail-fast run waits for the other jobs to die after
-# SIGTERM before escalating to SIGKILL (AGAST #5632).  A job child can miss a
+# SIGTERM before escalating to SIGKILL.  A job child can miss a
 # SIGTERM that lands before it has reset its signal dispositions, when it
 # inherited an ignored SIGTERM from its caller -- the group lives on and its
 # step runs to completion.  SIGKILL cannot be caught, so escalating is what
@@ -328,27 +328,26 @@ KILL_GRACE_S = 5.0
 
 # pytest exits 3 too, for INTERNALERROR (a conftest or plugin crash), and a
 # step that runs it directly (`pytest ... | tee` under pipefail) passes that
-# straight through. Such a step's 3 is a crash, never a missing tool
-# (AGAST #3624). Matched on the command text, comments included: a false
+# straight through. Such a step's 3 is a crash, never a missing tool.
+# Matched on the command text, comments included: a false
 # match only makes a setup error count as a failure, the safe direction.
 # `make` steps need no rule: make turns a recipe's 3 into its own 2.
 PYTEST_COMMAND = re.compile(r"\bpytest\b")
 
 # The budget checker's command, for the same reason: only a step that runs it
-# can produce its EXIT_BUDGET as a budget result rather than a stray code
-# (AGAST #5391).
+# can produce its EXIT_BUDGET as a budget result rather than a stray code.
 BUDGET_COMMAND = re.compile(r"\bcheck_test_budget\.py\b")
 
-# The composite setup action, which pins clang (AGAST #1308; one action for
-# every job since #1838). It is a `uses:` step, so it has no command to run --
+# The composite setup action, which pins clang (one action for
+# every job). It is a `uses:` step, so it has no command to run --
 # but its effect matters: it prepends the versioned LLVM bindir to PATH, which
 # is what puts `opt`/`llvm-as` there. Steps after it in the same job get that
-# PATH here too (AGAST #1907). Matched exactly: `actions/setup-python@v5`
+# PATH here too. Matched exactly: `actions/setup-python@v5`
 # contains "actions/setup" too.
 TOOLCHAIN_ACTION = "./.github/actions/setup"
 LLVM_BINDIR = "/usr/lib/llvm-{version}/bin"
 
-# AGAST #3456: the step whose likely-failing files run first, the step that
+# the step whose likely-failing files run first, the step that
 # builds what they need, and the name the pre-pass reports under.
 PYTEST_STEP = "ritz0 unit tests"
 PYTEST_PREREQ = "Build ritz1_bootstrap + ritz1"
@@ -382,9 +381,9 @@ class Step:
         # The pinned toolchain's bindir, if the setup action ran
         # earlier in this job; prepended to PATH when the step runs.
         self.llvm_bindir = llvm_bindir
-        # The step's `if:` condition, read to tell the tier apart (#5061).
+        # The step's `if:` condition, read to tell the tier apart.
         self.if_ = if_ or ""
-        # The workflow's `timeout-minutes`, in seconds (AGAST #5063).  A boot
+        # The workflow's `timeout-minutes`, in seconds.  A boot
         # run through the pool enforces it, so a stalled QEMU/OVMF guest is a
         # timeout result, not a hang; other steps keep today's behaviour.
         self.timeout_s = timeout_s
@@ -440,7 +439,7 @@ def load_steps(workflow: Path | None = None) -> list[Step]:
                 run=s["run"],
                 # A step's working-directory can appear either before or after
                 # its `run:` block. Parsing the YAML rather than grepping is
-                # exactly why that no longer matters.
+                # exactly why that does not matter.
                 workdir=s.get("working-directory", "."),
                 env={**job_env, **_env_block(s)},
                 llvm_bindir=bindir,
@@ -727,7 +726,7 @@ def plan_likely_first(steps: list[Step], skip: list[str]) -> tuple[list[Step], S
         print(f"  {f}")
     early = [s for s in pytest_prereqs(steps) if s.name not in skip]
     early.append(_with_addopts(pytest_step, PYTEST_STEP + PREPASS_SUFFIX,
-                               # AGAST #3623: not as file arguments, which
+                               # not as file arguments, which
                                # pytest collects at ~0.14 s per argument
                                # per worker (ritz0/only_files.py).
                                ["--maxfail=1", *(f"--only-file={f}" for f in files)],
@@ -758,13 +757,13 @@ def run_step(step: Step, dry_run: bool = False,
         return 2
     # The Makefile's `export RITZ_PATH` reaches us through `make ci-local`;
     # CI's runner has none, so a step that needs ritzlib must say so itself.
-    # Inheriting it let the gate pass a test CI failed (AGAST #4150).
+    # Inheriting it let the gate pass a test CI failed.
     inherited = {k: v for k, v in os.environ.items() if k != "RITZ_PATH"}
     env = {**inherited, **step.env}
     if step.llvm_bindir:
         if not Path(step.llvm_bindir).is_dir():
             # CI's action fails here too. Running on without it would skip
-            # every verifier-dependent test: the #1907 miss.
+            # every verifier-dependent test.
             print(f"  ERROR: pinned LLVM toolchain not installed: {step.llvm_bindir} "
                   f"(see projects/ritz/docs/TOOLCHAIN.md)", file=sys.stderr)
             return 2
@@ -817,7 +816,7 @@ def classify(step: Step, rc: int) -> str:
 
 
 # --------------------------------------------------------------------------
-# AGAST #5063 (G7) / #5064 (G8): the boot pool and the likely-first pre-pass.
+# The boot pool and the likely-first pre-pass.
 # --------------------------------------------------------------------------
 
 _KEEP_WORK = re.compile(r'KEEP_WORK="([^"]+)"')
@@ -1055,7 +1054,7 @@ def run_job(job: str, job_steps: list[Step], args, scoped_out: list[str],
             shutil.move(src, dst)
             rest.env["RITZ_COST_REPORT_INCLUDE"] = str(dst)
 
-    # AGAST #5063 (G7): the boots run as a pool, each with its own KEEP_WORK,
+    # The boots run as a pool, each with its own KEEP_WORK,
     # N-wide on what this host carries (tools/boot_pool.py).
     boot_by_name = {
         s.name: s for s in job_steps
@@ -1063,7 +1062,7 @@ def run_job(job: str, job_steps: list[Step], args, scoped_out: list[str],
         and not (is_release_only(s) and args.tier == "train")
         and not (s.is_setup and not args.with_setup)
     }
-    # AGAST #5064 (G8): when the diff reaches the boots' read set, run them
+    # When the diff reaches the boots' read set, run them
     # right after the steps that build their image, before the rest.
     order = plan_boot_order(job_steps, set(boot_by_name), likely=boots_likely)
     if boots_likely and boot_by_name:
@@ -1134,7 +1133,7 @@ def run_job(job: str, job_steps: list[Step], args, scoped_out: list[str],
         if s.name != PYTEST_STEP:
             run(s)
             continue
-        # AGAST #3623: its cost report orders the next gate's pre-pass.
+        # its cost report orders the next gate's pre-pass.
         report = cost_report_path(s)
         src = (REPO_ROOT / s.workdir / report).resolve() \
             if report and not args.dry_run else None
@@ -1188,7 +1187,7 @@ def _report(failures: list[str], setup_errors: list[str], budgets: list[str],
             print(f"  - {s}")
     if skipped_tier:
         # A train gate asserts less than the release tier; say which steps a
-        # tag's `--tier release` run would add back (AGAST #5061).
+        # tag's `--tier release` run would add back.
         print("skipped (train tier; --tier release to include):")
         for s in skipped_tier:
             print(f"  - {s}")
@@ -1210,7 +1209,7 @@ def _report(failures: list[str], setup_errors: list[str], budgets: list[str],
             print(f"  - {f}")
     if budgets:
         # Named apart from a failure: every test passed and the CPU cap did
-        # not (AGAST #5391).
+        # not.
         print(f"⚠ BUDGET: {len(budgets)} step(s) over the test budget "
               f"(correctness passed):")
         for f in budgets:
@@ -1387,7 +1386,7 @@ def _job_child(spec_path: Path) -> int:
     those results, else 0.
     """
     global REPO_ROOT
-    # Default dispositions, unblocked (AGAST #5632): an ignored or blocked
+    # Default dispositions, unblocked: an ignored or blocked
     # SIGTERM inherited across exec would swallow the fail-fast kill.
     fatal = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT}
     for sig in fatal:
@@ -1395,7 +1394,7 @@ def _job_child(spec_path: Path) -> int:
     signal.pthread_sigmask(signal.SIG_UNBLOCK, fatal)
     spec = json.loads(spec_path.read_text())
     REPO_ROOT = Path(spec["repo_root"])
-    # The job's -j and boot-pool shares (AGAST #5901), for every step.
+    # The job's -j and boot-pool shares, for every step.
     os.environ.update(spec.get("env") or {})
     steps = []
     for fields in spec["steps"]:
@@ -1668,7 +1667,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"unknown job {', '.join(repr(j) for j in bad)}; "
                   f"available: {', '.join(available)}", file=sys.stderr)
             return 2
-        # AGAST #5901: a job runs with the jobs it needs, as on GitHub.
+        # a job runs with the jobs it needs, as on GitHub.
         for job in wanted:
             extra = [n for n in with_needs([job], needs)[1:] if n not in wanted]
             if extra:
@@ -1681,7 +1680,7 @@ def main(argv: list[str] | None = None) -> int:
     selected = needs_order(selected, needs)
 
     # A --skip that matches nothing would be a silent no-op the day the step
-    # is renamed, and the gate would quietly pay for it again (AGAST #1897).
+    # is renamed, and the gate would quietly pay for it again.
     known = [s.name for s in steps if s.job in selected]
     unknown = [n for n in args.skip if n not in known]
     if unknown:
@@ -1690,7 +1689,7 @@ def main(argv: list[str] | None = None) -> int:
               f"{', '.join(repr(n) for n in known)}", file=sys.stderr)
         return 2
 
-    # AGAST #5901: one hand-off directory for the run, outside every job's
+    # one hand-off directory for the run, outside every job's
     # checkout, where the toolchain job packs its build and the jobs that
     # need it seed from (scripts/toolchain-handoff.sh).
     handoff = None
@@ -1723,7 +1722,7 @@ def _run_selected(args, steps: list[Step], selected: list[str],
     skipped_by_request: list[str] = []
     skipped_tier: list[str] = []
     timings: list[tuple[str, float, int]] = []
-    # AGAST #5901: jobs with a failed or setup-error step, and the jobs that
+    # jobs with a failed or setup-error step, and the jobs that
     # need one of them, which do not start.
     unpassed: set[str] = set()
     blocked: set[str] = set()
@@ -1756,10 +1755,10 @@ def _run_selected(args, steps: list[Step], selected: list[str],
                            f"which did not pass)")
         return bool(bad)
 
-    # Job order, then each job's declaration order (AGAST #5901: a job after
+    # Job order, then each job's declaration order (a job after
     # the jobs it needs).
     chosen = [s for job in selected for s in steps if s.job == job]
-    # AGAST #4027, #4206: a gate that knows its base may leave out a step no
+    # a gate that knows its base may leave out a step no
     # change can reach (ritz0 unit tests, the regression harness self-tests,
     # the differential corpus regression; each by its own measured inputs).
     # Only asked when the step would otherwise run; any doubt means run.
@@ -1776,7 +1775,7 @@ def _run_selected(args, steps: list[Step], selected: list[str],
             if decision.skip:
                 scoped_out.append(step.name)
             reach[step.name] = decision.reach
-        # AGAST #5060: the harland boots are one group, judged by one read
+        # the harland boots are one group, judged by one read
         # set (the OS, ritzlib, a compiler).  Skip all of them together only
         # when nothing since the base can reach it.
         boot_names = [s.name for s in chosen
@@ -1789,9 +1788,9 @@ def _run_selected(args, steps: list[Step], selected: list[str],
                 scoped_out.extend(boot_names)
             else:
                 # The read set is reachable: a boot may be the thing this
-                # change breaks, so run the boots first (AGAST #5064).
+                # change breaks, so run the boots first.
                 boots_likely = True
-    # AGAST #6104: one verdict for the compiler steps, the ritz0 OS image
+    # one verdict for the compiler steps, the ritz0 OS image
     # among them, asked only when one of them is in this gate.
     asks = [s for s in chosen
             if s.name in COMPILER_STEPS and s.name not in args.skip + scoped_out]
@@ -1826,7 +1825,7 @@ def _run_selected(args, steps: list[Step], selected: list[str],
             rest.env["RITZ_COST_REPORT_INCLUDE"] = str(dst)
 
     skipped_by_scope: list[str] = []
-    # AGAST #5063 (G7): the boots run as a pool, each with its own KEEP_WORK,
+    # The boots run as a pool, each with its own KEEP_WORK,
     # N-wide on what this host carries (tools/boot_pool.py).
     boot_by_name = {
         s.name: s for s in chosen
@@ -1834,7 +1833,7 @@ def _run_selected(args, steps: list[Step], selected: list[str],
         and not (is_release_only(s) and args.tier == "train")
         and not (s.is_setup and not args.with_setup)
     }
-    # AGAST #5064 (G8): when the diff reaches the boots' read set, run them
+    # When the diff reaches the boots' read set, run them
     # right after the steps that build their image, before the rest.
     order = plan_boot_order(chosen, set(boot_by_name), likely=boots_likely)
     if boots_likely and boot_by_name:
@@ -1909,7 +1908,7 @@ def _run_selected(args, steps: list[Step], selected: list[str],
         if s.name != PYTEST_STEP:
             run(s)
             continue
-        # AGAST #3623: its cost report orders the next gate's pre-pass.
+        # its cost report orders the next gate's pre-pass.
         report = cost_report_path(s)
         src = (REPO_ROOT / s.workdir / report).resolve() \
             if report and not args.dry_run else None
@@ -1942,7 +1941,7 @@ def _run_selected(args, steps: list[Step], selected: list[str],
             print(f"  - {s}")
     if skipped_tier:
         # A train gate asserts less than the release tier; say which steps a
-        # tag's `--tier release` run would add back (AGAST #5061).
+        # tag's `--tier release` run would add back.
         print("skipped (train tier; --tier release to include):")
         for s in skipped_tier:
             print(f"  - {s}")
@@ -1964,7 +1963,7 @@ def _run_selected(args, steps: list[Step], selected: list[str],
             print(f"  - {f}")
     if budgets:
         # Named apart from a failure: every test passed and the CPU cap did
-        # not (AGAST #5391).
+        # not.
         print(f"⚠ BUDGET: {len(budgets)} step(s) over the test budget "
               f"(correctness passed):")
         for f in budgets:

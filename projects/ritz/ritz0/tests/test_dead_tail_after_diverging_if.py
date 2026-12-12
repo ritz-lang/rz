@@ -28,7 +28,7 @@ MESSAGE = "unreachable code"
 
 # name: source with a `^` before the first unreachable statement
 REFUSED = {
-    # The #2485 repro: a value tail after an if whose arms both return.
+    # A value tail after an if whose arms both return.
     "value_tail": """\
 fn g(b: i32) -> i32
     if b > 0
@@ -102,7 +102,7 @@ fn main() -> i32
     p(1)
     G
 """,
-    # AGAST #2271: the same shape, through a match.
+    # The same shape, through a match.
     "match_every_arm_returns": """\
 enum E
     A
@@ -129,7 +129,7 @@ fn g(b: i32) -> i32
 fn main() -> i32
     g(1)
 """,
-    # AGAST #2823: a plain `return`, then a block holding a returning `if`.
+    # A plain `return`, then a block holding a returning `if`.
     "return_then_returning_if": """\
 fn g(p: *u8, out_name: **u8, out_len: *i32)
     *out_name = p
@@ -197,7 +197,7 @@ fn main() -> i32
         ^i = 9
     i
 """,
-    # The 12 sites #2520 migrated: a dead tail after a loop that only returns.
+    # A dead tail after a loop that only returns.
     "after_loop": """\
 fn g() -> i32
     var i = 0
@@ -281,7 +281,7 @@ fn main() -> i32
         ^i = 4
     i
 """,
-    # An `unsafe` block diverges when its body does (AGAST #2248).
+    # An `unsafe` block diverges when its body does.
     "after_unsafe_block_that_returns": """\
 fn g(b: i32) -> i32
     unsafe
@@ -321,7 +321,7 @@ fn g(b: i32) -> i32
 fn main() -> i32
     g(1) * 10 + g(0)
 """, 15),
-    # A loop that ends in nothing: the #2520 migration's shape.
+    # A loop that ends in nothing.
     "loop_ends_fn": ("""\
 fn g() -> i32
     var i: i32 = 0

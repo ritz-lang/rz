@@ -104,7 +104,7 @@ pub fn main() -> i32
         return 4
     return mkn().c * 6
 """,
-    # AGAST #2042: a u8 field with its top bit set, read off a call result.
+    # A u8 field with its top bit set, read off a call result.
     # ritz0 sign-extended it (200 -> -56) because its old rule only
     # resolved `ident.field`.
     "call_unsigned_high_bit": STRUCTS
@@ -249,8 +249,8 @@ pub fn main() -> i32
         return 2
     return (big(39).d) as i32
 """,
-    # AGAST #1470's repro shape: a StrView field off a call.  No
-    # `import ritzlib.strview`: StrView is builtin (AGAST #2043).
+    # The repro shape: a StrView field off a call.  No
+    # `import ritzlib.strview`: StrView is builtin.
     "call_strview_field": """\
 struct Box
     value: StrView
@@ -285,7 +285,7 @@ pub fn main() -> i32
         return 3
     return (p.outer().inner.x + 39) as i32
 """,
-    # Field off a method result on a global receiver (AGAST #2044):
+    # Field off a method result on a global receiver:
     # call_result_struct_name must resolve a struct global's and a `*P`
     # global's type, not mistake the global for a static-dispatch type name.
     "method_global_receiver": STRUCTS

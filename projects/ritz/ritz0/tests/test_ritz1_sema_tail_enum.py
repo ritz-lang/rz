@@ -102,8 +102,7 @@ WANTED = [
     ("39:10", "enum", "argument 1 of `take`: expected u64, found enum 'St'; convert with `as`"),
 ]
 
-# Every error is `<file>:<line>:<col>: error: <msg>` (diag; enum_as_int's
-# used to put `error: ` first, AGAST #3621).
+# Every error is `<file>:<line>:<col>: error: <msg>` (diag).
 ERROR = re.compile(r"\S*main\.ritz:(\d+:\d+): error: (.*)")
 
 
@@ -131,8 +130,8 @@ def test_tail_and_enum_errors_stop_the_compile_before_emission(request, tmp_path
     assert sorted(_errors(out)) == sorted(WANTED), f"{compiler}:\n{out}"
 
 
-# The arm's `let`s in scope for its value reach let_check too (AGAST #2028,
-# on Sema since #3504): `@&` of an arm-local `let` in the arm's value is
+# The arm's `let`s in scope for its value reach let_check too (on Sema):
+# `@&` of an arm-local `let` in the arm's value is
 # refused, as the emitter and ritz0 refuse it.  With the arm's lets dropped
 # before its value was walked, Sema found no `t` and ritz1 accepted this.
 ARM_LET_BORROW = """\

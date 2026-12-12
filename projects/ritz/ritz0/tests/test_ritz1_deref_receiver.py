@@ -105,8 +105,8 @@ pub fn main() -> i32
     (*h.pp).bump(2)
     return (*h.pp).peek() as i32
 """,
-    # AGAST #3109: a deref that leaves the struct itself runs the method on
-    # the pointee (LARB R9, #2175).  These were pinned fail-closed until then.
+    # A deref that leaves the struct itself runs the method on
+    # the pointee (LARB R9).  These were pinned fail-closed until then.
     "double_deref_param": RES_DEF
     + """\
 fn via2(pp: **Res) -> u64

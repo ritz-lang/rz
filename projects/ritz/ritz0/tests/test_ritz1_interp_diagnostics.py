@@ -59,8 +59,8 @@ fn main() -> i32
     0
 """
 
-# A Sema error earlier in the file: both are reported, in source order.  Before
-# #4697 only `nope` was: the emitter, which refused the placeholder, never ran.
+# A Sema error earlier in the file: both are reported, in source order.
+# `nope` is reported too: the emitter, which refused the placeholder, runs.
 _WITH_SEMA_ERROR = """\
 import ritzlib.io
 
@@ -107,7 +107,7 @@ def _compile(request, compiler, tmp_path, source):
     env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT))
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     proc = subprocess.run([str(binary), src.name, "-o", ll.name], cwd=tmp_path,
                           env=env, capture_output=True, text=True, timeout=300)

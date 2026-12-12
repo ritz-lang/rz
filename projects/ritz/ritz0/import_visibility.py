@@ -87,7 +87,7 @@ def hidden_names(own_items: List[rast.Item], resolver, from_file: str,
             if target not in seen:
                 seen.add(target)
                 queue.append((target, _dotted(imp)))
-    # #3907: `T_m()` calls T's method `m` by its mangled name, so it is
+    # `T_m()` calls T's method `m` by its mangled name, so it is
     # hidden when T is (`T.m()` is a use of T itself, an Ident).
     for impl in merged.items:
         if not isinstance(impl, rast.ImplBlock) or impl.type_name not in hints:
@@ -136,7 +136,7 @@ class _HiddenUses(NameResolver):
             self._check_type(expr.ty)
         elif (isinstance(expr, rast.Call) and isinstance(expr.func, rast.Ident)
               and expr.func.name == 'sizeof'):
-            # #3981: sizeof's operand is a type that reads as an expression
+            # sizeof's operand is a type that reads as an expression
             # (`sizeof(K)`), or one parsed as a type (`sizeof([2]K)`), and
             # name_resolver skips it: check it as an annotation's type is.
             for arg in expr.args:

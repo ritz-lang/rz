@@ -50,7 +50,7 @@ def _compile(compiler, tmp_path, src, name="t", extra=()):
         return run_ritz0([str(path), "-o", str(ll), *extra], cwd=tmp_path,
                          env=env, timeout=300), ll
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     proc = subprocess.run([str(binary), str(path), "-o", str(ll)], cwd=tmp_path,
                           env=env, capture_output=True, text=True, timeout=300)
@@ -474,11 +474,11 @@ fn main() -> i32
 """, "enum 'E' has no 'from'", "t.ritz:5"),
 }
 
-# AGAST #2136: §10.4 "Convert explicitly to pass one as an integer." An enum
+# §10.4 "Convert explicitly to pass one as an integer." An enum
 # value where an integer is expected is a located error at each place a value
 # meets a declared type: return (statement and tail), argument, annotated
-# let / var, and assignment.  ritz0 used to emit `ret %enum.St` from an i64
-# fn (invalid IR) and ritz1 accepted all of them.
+# let / var, and assignment.  An enum returned from an i64 fn must not emit
+# `ret %enum.St` (invalid IR), and ritz1 must refuse all of them.
 _ST = """\
 enum St
     A
@@ -558,7 +558,7 @@ fn main() -> i32
 
 # The controls: an enum where an enum is expected and an explicit `as` still
 # compile and run.  (A bare `St.A` tail of a procedure is discarded, so it has
-# no effect: LARB R64, AGAST #3491.)
+# no effect: LARB R64.)
 ENUM_POSITIONS_OK = _ST + """\
 fn pick(s: St) -> St
     s
@@ -586,7 +586,7 @@ def test_enum_positions_ok(compiler, tmp_path):
     assert _run(compiler, tmp_path, ENUM_POSITIONS_OK) == 41
 
 
-# AGAST #2135: `d as *Hdr` of a pointer param, in a fn with a local of a
+# `d as *Hdr` of a pointer param, in a fn with a local of a
 # struct that has an enum field.  ritz1 resolved `d` as an enum and lowered
 # the cast as enum → int: `extractvalue %St` on the i64 pointer, which clang
 # rejects.
@@ -621,7 +621,7 @@ def test_ptr_cast_beside_enum_field(compiler, tmp_path):
     assert _run(compiler, tmp_path, PTR_CAST_BESIDE_ENUM_FIELD) == 42
 
 
-# The control for #2135's fix: a `*St` local is no enum, but `*p` is one --
+# The control: a `*St` local is no enum, but `*p` is one --
 # matched, and converted with `as`.
 DEREF_ENUM_PTR = """\
 enum St: u8
@@ -652,7 +652,7 @@ def test_deref_enum_ptr(compiler, tmp_path):
     assert _run(compiler, tmp_path, DEREF_ENUM_PTR) == 42
 
 
-# AGAST #3041: `x as E` with `x` already an `E` is `x` itself, for a fieldless
+# `x as E` with `x` already an `E` is `x` itself, for a fieldless
 # enum and one that carries data alike.  ritz1 lowered it as enum → int and
 # refused the data-carrying one ("cannot convert enum 'B' to an integer").
 ENUM_IDENTITY_CAST = """\

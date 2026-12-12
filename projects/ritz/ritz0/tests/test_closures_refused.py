@@ -31,7 +31,7 @@ REFUSED = {
     "pipe": (_LET.format("|x| x * 2"), 2, 29),
     "pipe_no_params": ("fn main() -> i32\n    let g: fn() -> i32 = || 42\n    0\n", 2, 26),
     "pipe_typed_param": (_LET.format("|x: i32| x + 1"), 2, 29),
-    # #2230's hardest shape: an undelimited fn type as the param's type.
+    # The hardest shape: an undelimited fn type as the param's type.
     "pipe_fn_typed_param": (_LET.format("|f: fn(i32) -> i32| f(1) + 1"), 2, 29),
     "anon_fn": (_LET.format("fn(x: i32) -> i32 x * 2"), 2, 29),
     "anon_fn_no_ret": ("fn main() -> i32\n    let g: fn() = fn() 0\n    0\n", 2, 19),
@@ -40,7 +40,7 @@ REFUSED = {
                     "fn main() -> i32\n    apply(|x| x + 1, 2)\n", 4, 11),
     # A closure as a fn's tail value (58_closures' old `make_adder`).
     "pipe_as_tail": ("fn make() -> fn(i32) -> i32\n    |x| x + 1\n", 2, 5),
-    # The #3302 shape: no expected type.  Refused at the parse all the same.
+    # No expected type.  Refused at the parse all the same.
     "pipe_untyped_let": ("fn main() -> i32\n    let g = |x| x + 1\n    0\n", 2, 13),
 }
 

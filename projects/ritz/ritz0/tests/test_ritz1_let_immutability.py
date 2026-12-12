@@ -32,7 +32,7 @@ COMPILERS = ["ritz1_bootstrap", "ritz1"]
 # ritz1-only cases on top of ritz0's tables: the statement shapes ritz1's
 # grammar gives their own AST kinds (`a[i] =`, `p.f[i] =`, compound forms).
 # Whole-binding `x = v` / `x op= v` cases live only in ritz0's
-# WHOLE_REJECTED / WHOLE_ACCEPTED, run below (AGAST #2033).
+# WHOLE_REJECTED / WHOLE_ACCEPTED, run below.
 EXTRA_REJECTED = [
     ("small-array-elem-compound", "let a: [4]i64 = [1, 2, 3, 4]\na[0] += 9", "a", "assign"),
     ("large-array-field-elem-compound", "let b: Big = big_new()\nb.data[7] += 3", "b", "assign"),
@@ -102,7 +102,7 @@ def test_ritz1_accepts_non_let_mutation(compilers, tmp_path, compiler, body):
     assert "`let` binding" not in out
 
 
-# AGAST #2033: whole-binding assignment, from ritz0's own table, so both
+# Whole-binding assignment, from ritz0's own table, so both
 # compilers run the same cases (ritz0's run is test_let_immutability.py).
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
@@ -133,7 +133,7 @@ def test_ritz1_let_diagnostic_is_located(compilers, tmp_path):
     assert f"prog.ritz:{line}:" in out, out[-2000:]
 
 
-# AGAST #2032: ritz0 #2029's implicit mutable borrows -- a `self:&` /
+# Ritz0 the implicit mutable borrows -- a `self:&` /
 # `self: @&T` receiver, or autoborrow into a `name:& T` / `name: @&T`
 # param -- of a `let`'s own storage, same tables, same message.
 def _compile_implicit(binary, tmp_path, body):
@@ -167,7 +167,7 @@ def test_ritz1_accepts_implicit_non_let_mut_borrow(compilers, tmp_path, compiler
     assert "`let` binding" not in out
 
 
-# AGAST #2032: generic receivers, which ritz0's tables do not cover.  ritz1
+# Generic receivers, which ritz0's tables do not cover.  ritz1
 # dispatches them through a UFCS helper (`vec_push$i64`) or a specialized
 # impl method (`Box$i64_put`), neither of which is in the module's impls,
 # so they need their own cases.  ritz0 runs them too: these verdicts are

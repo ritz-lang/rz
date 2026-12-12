@@ -88,7 +88,7 @@ def _compile(request, compiler, tmp_path, source):
     else:
         request.getfixturevalue("ritz1_bin")
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT))
         proc = subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=tmp_path, env=env,

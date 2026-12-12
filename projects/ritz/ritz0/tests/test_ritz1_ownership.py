@@ -177,7 +177,7 @@ pub fn main() -> i32
     return inner + DROPS
 """, 1),
 
-    # AGAST #2165 from here on.  An array field's elements drop with the
+    # An array field's elements drop with the
     # struct, in index order.
     "array_field": ("""\
 struct Bag
@@ -215,7 +215,7 @@ pub fn main() -> i32
     return DROPS
 """, 2),
 
-    # AGAST #2964: `t as Tracked` hands t on, so only `d` drops it.
+    # `t as Tracked` hands t on, so only `d` drops it.
     "cast_moved": ("""\
 fn f()
     var t = make(1)
@@ -321,10 +321,10 @@ pub fn main() -> i32
     return DROPS
 """, 4),
 
-    # AGAST #2168's field-move drop counts are in test_ownership_free_count.py
-    # (shared with ritz0 since AGAST #2171).
+    # The field-move drop counts are in test_ownership_free_count.py
+    # (shared with ritz0).
 
-    # Match arms start from the state before the match (ritz0 #2161): t
+    # Match arms start from the state before the match: t
     # moved in arm 1 is still usable in arm 2.  f(1) drops it in consume,
     # f(0) at the scope end.
     "match_arm_moves_independent": ("""\
@@ -391,12 +391,12 @@ pub fn main() -> i32
     return DROPS
 """, 2),
 
-    # AGAST #2174's match drop counts are in test_ownership_free_count.py
-    # (shared with ritz0 since AGAST #2177).
+    # The match drop counts are in test_ownership_free_count.py
+    # (shared with ritz0).
 }
 
 # name -> program body.  Each is rejected by ritz0 and ritz1 alike.
-# AGAST #2242: the shapes a nested path takes, for the diagnostics below.
+# The shapes a nested path takes, for the diagnostics below.
 NESTED = """\
 struct Inner
     t: Tracked
@@ -430,7 +430,7 @@ def nested(lines):
     return NESTED + "pub fn main() -> i32\n" + NEW_V + lines + "    return 0\n"
 
 
-# AGAST #2319: a struct with more movable paths than an i32 has bits.
+# A struct with more movable paths than an i32 has bits.
 WIDE = ("struct Wide\n" + "".join(f"    f{i}: Tracked\n" for i in range(40)) + "\n"
         + NESTED + "struct WideN\n" + "".join(f"    g{i}: Inner\n" for i in range(12))
         + "\n")
@@ -464,8 +464,8 @@ pub fn main() -> i32
     return t.id
 """,
 
-    # AGAST #2964: a cast's operand moves wherever the cast does (ritz0
-    # since #2948, test_move_checker.py TestArrayTupleLiteralMoves `cast`).
+    # A cast's operand moves wherever the cast does (ritz0 too:
+    # test_move_checker.py TestArrayTupleLiteralMoves `cast`).
     "use_after_cast": """\
 pub fn main() -> i32
     var t = make(1)
@@ -492,7 +492,7 @@ pub fn main() -> i32
     return both(t, t)
 """,
 
-    # AGAST #2165: the second iteration reaches the move with t moved.
+    # The second iteration reaches the move with t moved.
     "move_outer_in_loop": """\
 pub fn main() -> i32
     var t = make(1)
@@ -630,8 +630,8 @@ pub fn main() -> i32
     return 0
 """,
 
-    # AGAST #2168 from here on: match arms merge like `if` arms (ritz0
-    # #2161).  Moved in an arm that falls through: moved after the match.
+    # Match arms merge like `if` arms.  Moved in an arm that falls through:
+    # moved after the match.
     "moved_in_match_arm": """\
 pub fn main() -> i32
     var t = make(1)
@@ -669,7 +669,7 @@ pub fn main() -> i32
     return 0
 """,
 
-    # AGAST #2174: a match statement moves its scrutinee, as ritz0 does.
+    # A match statement moves its scrutinee, as ritz0 does.
     "match_stmt_moves_scrutinee": SLOT + """\
 pub fn main() -> i32
     var s = Slot.Full(make(1))
@@ -717,7 +717,7 @@ pub fn main() -> i32
     return v
 """,
 
-    # AGAST #2242: named by path, once each, as ritz0 names them.
+    # Named by path, once each, as ritz0 names them.
     "nested_moved_twice": nested("""\
     consume(v.w.t)
     consume(v.w.t)
@@ -777,7 +777,7 @@ pub fn main() -> i32
         i = i + 1
 """),
 
-    # AGAST #2320: moved in every arm, a nested path reports the first
+    # Moved in every arm, a nested path reports the first
     # arm's move, as ritz0 does.
     "nested_moved_in_both_if_arms": nested("""\
     if DROPS == 0
@@ -819,7 +819,7 @@ pub fn main() -> i32
     eat_inner(v.w)
 """),
 
-    # AGAST #2319: past the 31 paths ritz1 used to track, named the same.
+    # Past 31 paths, named the same.
     "wide_moved_twice": wide("""\
     consume(w.f39)
     consume(w.f39)
@@ -886,7 +886,7 @@ pub fn main() -> i32
 """),
 }
 
-# AGAST #2168: moves out of a field, ritz0's since AGAST #2171.  Every
+# Moves out of a field.  Every
 # compiler must report exactly this: name -> (program body, message).
 FIELD_REJECTS = {
     "field_used_after_move": ("""\
@@ -963,7 +963,7 @@ pub fn main() -> i32
     return h.t.id
 """, "main.ritz:39:12: error: use of moved value: `h.t` (moved at main.ritz:36:21)"),
 
-    # AGAST #2171: moved in the `then` branch, so moved after the `if`.
+    # Moved in the `then` branch, so moved after the `if`.
     "field_moved_in_if": ("""\
 pub fn main() -> i32
     var h = Holder { t: make(1), n: 2 }
@@ -983,7 +983,7 @@ pub fn main() -> i32
     return h.t.id
 """, "main.ritz:38:12: error: use of moved value: `h.t` (moved at main.ritz:35:17)"),
 
-    # AGAST #2320: moved in both arms, it reports the then arm's move, as
+    # Moved in both arms, it reports the then arm's move, as
     # it does for a whole binding (ritz1 reported the else arm's).
     "field_moved_in_both_if_arms": ("""\
 pub fn main() -> i32
@@ -1046,8 +1046,7 @@ pub fn main() -> i32
 
     # Moving a field out of a type with its own drop would leave that drop
     # a half-moved value (as in Rust, E0509).  A generic one is named
-    # without its type arguments: the instance `Pair$Tracked` is `Pair`
-    # (AGAST #4924).
+    # without its type arguments: the instance `Pair$Tracked` is `Pair`.
     "field_move_from_drop_type": ("""\
 struct Pair<T>
     a: T

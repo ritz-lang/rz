@@ -112,20 +112,20 @@ def test_error_is_file_line_col_error_message(request, tmp_path, compiler, name)
     ll = tmp_path / "unit.ll"
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT))
     proc = subprocess.run([str(binary), str(src), "-o", str(ll)], check=False, cwd=tmp_path,
                           env=env, capture_output=True, text=True, timeout=300)
     err = proc.stderr
     assert proc.returncode != 0, f"{compiler} accepted {name}:\n{err[-1500:]}"
-    # AGAST #1819: the located diagnostic may now end with
+    # The located diagnostic may now end with
     # `; expected one of: ...` (the grammar's FIRST set at the failure).
     want = rf"^\S*unit\.ritz:\d+:\d+: error: {re.escape(message)}(; .*)?$"
     assert re.search(want, err, re.MULTILINE), f"{compiler}, {name}: want {want!r}:\n{err[-1500:]}"
 
 
-# AGAST #3621: exact locations for the two parser errors #3445 left short.
+# Exact locations for the two parser errors.
 # `trait_decl_refused` printed col 0 (the grammar passed the `fn` token's line
 # only); it is at the `fn` token now, where ritz0 reports it.  The dropped-item
 # tally is about the whole file, so it is `<file>: error: ` (diag_file_error_at)
@@ -160,7 +160,7 @@ def test_error_is_at_its_exact_place(request, tmp_path, compiler, name):
     (tmp_path / "unit.ritz").write_text(source)
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT))
     # A relative path, so the prefix is exactly `unit.ritz`.

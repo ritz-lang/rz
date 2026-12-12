@@ -32,9 +32,9 @@ RITZ1 = ROOT / "projects/ritz/ritz1"
 
 # (project root, source roots, target, files) per package.
 GROUPS = {
-    # ROOT/projects/ritz holds ritzlib (serial.ritz imports ritzlib.fmt.digits,
-    # #1957): harland's build gets it from RITZ_PATH, which CI doesn't set
-    # for pytest (AGAST #4150).
+    # ROOT/projects/ritz holds ritzlib (serial.ritz imports ritzlib.fmt.digits):
+    # harland's build gets it from RITZ_PATH, which CI doesn't set
+    # for pytest.
     "harland_kfree": (HARLAND, ["kernel/src", str(ROOT / "projects/ritz")],
                       "x86_64-none-elf", [
         "kernel/src/drivers/display/framebuffer.ritz",
@@ -42,7 +42,7 @@ GROUPS = {
         "kernel/src/drivers/virtio/common.ritz",
         "kernel/src/drivers/virtio/input.ritz",
         "kernel/src/mm/dma.ritz",
-        # The virtqueue moved here from virtio/common.ritz (AGAST #4732).
+        # The virtqueue moved here from virtio/common.ritz.
         "virtio_abi/src/virtq.ritz",
     ]),
     "ritz1_struct_lit": (RITZ1, ["src", ".."], "x86_64-unknown-linux-gnu", [
@@ -61,7 +61,7 @@ def test_repaired_files_type_check_clean(group, tmp_path, capsys, monkeypatch):
                         passes[:passes.index(ritz0._type) + 1] + (ritz0._check_types,))
     failed = []
     # harland's kernel imports its [dependencies] (goliath, cryptosec,
-    # boot_abi: #1881, #4578), as `rz build harland` passes them.
+    # boot_abi), as `rz build harland` passes them.
     deps = None
     if root == HARLAND:
         deps = {name: DependencyMapping(name=name, path=Path(spec["path"]), sources=spec["sources"])

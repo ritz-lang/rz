@@ -1,15 +1,15 @@
 #!/bin/bash
-# Golden stdout for buf_demo (examples/tier5_async/78_buf): ritzlib.buf
-# (AGAST #1457).  Pins buf's CURRENT behaviour, quirks included, ahead of the
-# StrView / @&String API cleanup (#1478):
+# Golden stdout for buf_demo (examples/tier5_async/78_buf): ritzlib.buf.
+# Pins buf's CURRENT behaviour, quirks included, ahead of the
+# StrView / @&String API cleanup:
 #   - every `max_len` counts the NUL, so max 4 yields 3 bytes;
 #   - buf_read_quoted returns -1 both for an unterminated string and when
 #     max_len runs out (leaving pos inside the string);
-#   - buf_skip_while takes a typed `fn(u8) -> bool` since #1671 (it was a
+#   - buf_skip_while takes a typed `fn(u8) -> bool` (not a
 #     placeholder returning 0); here it skips no digits, so still 0;
 #   - growbuf_ensure_cap doubles from 64; growbuf_grow sets cap exactly.
 # Values were checked by hand against buf.ritz (byte counts, line:col, cap
-# doubling), not just captured from a compiler.  If #1478 changes one on
+# doubling), not just captured from a compiler.  If a change alters one on
 # purpose, update the golden here in the same commit.
 #
 # Run by scripts/regression.sh once per compiler, with CWD=pkg_dir and

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Golden stdout for option_demo (examples/tier5_async/76_option): every
-# ritzlib.option idiom (AGAST #1460).
+# ritzlib.option idiom.
 #
 # Run by scripts/regression.sh once per compiler, with CWD=pkg_dir and
 # ./option_demo linked to that compiler's build.

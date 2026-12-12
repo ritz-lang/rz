@@ -39,9 +39,9 @@ MOVED_FNS = [
     "get_ap_stack_top", "ap_entry", "ap_setup_trampoline",
     "ap_boot_one", "ap_boot_all", "apic_init_with_mb", "apic_init_from_bootinfo",
 ]
-# ap_started moved on to arch/x86_64/cpu_map.ritz (#1883: test_harland_cpu_map.py).
-# delay_us moved on to arch/x86_64/tsc.ritz, calibrated (#4181: test_harland_tsc.py).
-# ap_stacks became ap_stack_tops, one PMM page per AP (#4184).
+# ap_started moved on to arch/x86_64/cpu_map.ritz (test_harland_cpu_map.py).
+# delay_us moved on to arch/x86_64/tsc.ritz, calibrated (test_harland_tsc.py).
+# ap_stacks became ap_stack_tops, one PMM page per AP.
 MOVED_VARS = ["ap_stack_tops", "ap_count", "bsp_apic_id"]
 MOVED_CONST_PREFIXES = ("LAPIC_", "IOAPIC_", "IPI_DELIVERY_", "AP_TRAMPOLINE_ADDR")
 
@@ -49,7 +49,7 @@ MOVED_CONST_PREFIXES = ("LAPIC_", "IOAPIC_", "IPI_DELIVERY_", "AP_TRAMPOLINE_ADD
 MAIN_USES = {"pic_remap", "apic_init_with_mb", "apic_init_from_bootinfo", "ap_boot_all", "lapic_id"}
 
 # Bound by name through `extern fn` from exceptions.ritz (sched/mod.ritz was
-# deleted, AGAST #1882; lapic_write and get_ap_stack_top stay pub for a
+# deleted; lapic_write and get_ap_stack_top stay pub for a
 # future scheduler).
 EXTERN_BOUND = {"lapic_id", "lapic_eoi", "lapic_write", "get_ap_stack_top"}
 

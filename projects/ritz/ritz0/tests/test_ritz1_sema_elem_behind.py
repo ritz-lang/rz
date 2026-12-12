@@ -161,7 +161,7 @@ def test_a_row_behind_a_plane_pointer_indexes(request, tmp_path, compiler):
 
 
 # A row of an `@&[N][M]T` plane, `@p[i]` or `@(*p)[i]`, is an `@` to an array,
-# which indexes (ritz0 accepts it): Sema no longer calls it one value.  What
+# which indexes (ritz0 accepts it): Sema does not call it one value.  What
 # ritz1's emitter says of lowering it is its own business.
 AT_PLANE_ROWS = """\
 fn idx_row(p: @&[2][3]i32) -> i32

@@ -88,7 +88,7 @@ fn go(data:= Vec<u8>) -> i32
     let r = R.with(40, @data)
     r.k + r.d[1] as i32
 """, 42),
-    # AGAST #3247: `@&v` into a `Span<T>` param, free and static alike.
+    # `@&v` into a `Span<T>` param, free and static alike.
     "free_fn_mut": ("""\
 fn go(data:= Vec<u8>) -> i32
     let r = mk(@&data)

@@ -26,7 +26,7 @@ PROJECTS = REPO / "projects"
 IO_TIMEOUT = 1.5      # a server that has not answered in this long is not going to
 START_TIMEOUT = 10.0  # a server that is not listening after this long is broken
 CMD_TIMEOUT = 8.0     # bound on any one CLI invocation
-WRK = shutil.which("wrk")  # stack.wrk_index's load generator (#2464)
+WRK = shutil.which("wrk")  # stack.wrk_index's load generator
 
 
 # --------------------------------------------------------------------------

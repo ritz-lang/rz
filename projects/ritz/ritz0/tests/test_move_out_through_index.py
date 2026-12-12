@@ -75,12 +75,12 @@ NOT_MOVES = {
     "pointer_element": "fn f(p: {P}{B}<*T>) -> i32\n    let q: *T = ^p[1]\n    q.id\n",
     "deref_pointer_element": "fn f(p: {P}{B}<*T>) -> i32\n    let q: *T = (^*p)[1]\n    q.id\n",
     "holder_copy_field": "fn f(p: {P}{B}<H>) -> i32\n    ^p[1].t.id\n",
-    # A slice isn't an element: #2448 refuses it through a pointer, in its own words.
+    # A slice isn't an element: refused through a pointer, in its own words.
     "slice": "fn f(p: {P}{B}<T>) -> i32\n    let s = ^p[0..1]\n    0\n",
     "deref_slice": "fn f(p: {P}{B}<T>) -> i32\n    let s = (^*p)[0..1]\n    0\n",
 }
 
-# A by-value `self` through a deref, with no `[]`: R9's `(*p).m()` (#2175), the
+# A by-value `self` through a deref, with no `[]`: R9's `(*p).m()`, the
 # same receiver check as `(*p)[i].m()`.
 DEREF_RECEIVER = "fn f(r: {P}T) -> i32\n    (^*r).burn()\n"
 

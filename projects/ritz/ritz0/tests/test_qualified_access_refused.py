@@ -73,7 +73,7 @@ fn f(s: @^m.S) -> i32
 pub fn main() -> i32
     0
 """),
-    # After `:&`, one token since AGAST #1565.
+    # After `:&`, one token.
     "borrow_param_type": ("m.S", """\
 import m
 

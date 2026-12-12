@@ -53,7 +53,7 @@ fn take(e: E) -> i32
 
 """
 
-# `pvec`, a pointer to a Vec, indexes through the Vec (#3816), not as a `*E` does.
+# `pvec`, a pointer to a Vec, indexes through the Vec, not as a `*E` does.
 FIELDS = {"vec": "Vec<E>", "ptr": "*E", "arr": "[4]E", "pvec": "*Vec<E>"}
 
 VEC_OF_FOUR = ("    var j: i32 = 0\n"

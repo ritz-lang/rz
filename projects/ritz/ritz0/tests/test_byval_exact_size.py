@@ -73,7 +73,7 @@ enum E
 #        the condition that `v` was filled from `k`)
 #
 # Sizes are x86-64 DataLayout alloc sizes; the size table checks them
-# against LLVM.  "unpadded" is the sum ritz0 used to compare against 256.
+# against LLVM.  "unpadded" is the sum that must not be compared against 256.
 CASES = {
     # Tail padding alone: 252 + 1 = 253 unpadded.  The ticket's struct.
     "A": (
@@ -145,7 +145,7 @@ CASES = {
         "    v.a[58] = k\n    v.o = Some((k + 1) as i64)\n    v.b = (k + 2) as u8\n",
         "v.a[58] == k and option_is(v.o, (k + 1) as i64) and v.b == (k + 2) as u8",
     ),
-    # SIMD vector fields (AGAST #3656): `v4i64` is 32 bytes, 32-aligned, so
+    # SIMD vector fields: `v4i64` is 32 bytes, 32-aligned, so
     # V is 256 B and byval at align 32.  ritz1 sized a vector field 8/8 and
     # spelled it `%v4i64`, an undeclared type.
     "V": (
@@ -329,7 +329,7 @@ def size_table(ritz1_bin, tmp_path_factory):
         text = _ll(
             compiler, tmp_path_factory.mktemp(compiler), "sizes", SIZES
         ).read_text()
-        # g_A, not g_A__<file hash> (AGAST #5027)
+        # g_A, not g_A__<file hash>
         module = llvm.parse_assembly(plain_globals(text))
         globals_ = {g.name: g for g in module.global_variables}
         table[compiler] = {}

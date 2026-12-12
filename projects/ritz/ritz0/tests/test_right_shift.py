@@ -101,7 +101,7 @@ def _forms(ty, bits, signed):
         # An expression on the left has its operands' type.
         "xor": ("", f"{a}let z: {ty} = 0\n{let_r}(a ^ z) >> 1{ret}", e),
         "or": ("", f"{a}let z: {ty} = 0\n{let_r}(a | z) >> 1{ret}", e),
-        # A literal in the left operand is an i64 under any slot (#2360), so
+        # A literal in the left operand is an i64 under any slot, so
         # the result is taken at 64 bits: a narrow slot would be a narrowing.
         "literal_left": ("", f"{a}((1 * a) >> 1) as i64", e),
 
@@ -117,7 +117,7 @@ def _forms(ty, bits, signed):
                      _shr(2 * top_int, 1, bits, signed)),
     }
     # Beside an i64 the expression is an i64, unless this is a u64: at equal
-    # width the unsigned side wins, as it does for `/` and `<` (#1604).
+    # width the unsigned side wins, as it does for `/` and `<`.
     mixed = e if bits == 64 or signed else _shr(v, 1, 64, True)
     table["mixed_right"] = ("", f"{a}let k: i64 = 0\n((a + k) >> 1) as i64", mixed)
     table["mixed_left"] = ("", f"{a}let k: i64 = 0\n((k + a) >> 1) as i64", mixed)
@@ -211,7 +211,7 @@ def _compile(request, compiler, tmp_path, source):
     else:
         request.getfixturevalue("ritz1_bin")
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=tmp_path,
                               env=env, capture_output=True, text=True, timeout=300)

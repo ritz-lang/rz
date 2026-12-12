@@ -50,9 +50,9 @@ def test_string_eq_family_returns_bool(method):
     assert m.group(1) == "bool", f"String.{method} returns {m.group(1)}"
 
 
-# AGAST #1943: the rest of the predicate family follows string_eq to bool.
-# Since #4533 the String/StrView predicates are impl methods; since #4684
-# Span<u8>'s are methods of span.ritz's Bytes trait (`impl Bytes for Span<u8>`).
+# the rest of the predicate family follows string_eq to bool.
+# The String/StrView predicates are impl methods; so are
+# Span<u8>'s, methods of span.ritz's Bytes trait (`impl Bytes for Span<u8>`).
 PREDICATE_METHODS = {
     "string.ritz": [
         "eq", "eq_string", "eq_strview", "is_empty",

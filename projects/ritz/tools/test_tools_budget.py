@@ -93,44 +93,22 @@ def test_tools_budget_uses_the_same_reference_workload_as_ritz0():
     assert tools == ritz0
 
 
-# Measured on skronk: 651.3 CPU-s raw / factor 0.487 = 1,336.6 normalised,
-# 3,437 tests, 231 files (AGAST #5059).  The 2026-11-30 train's enum-layout
-# harness (#5383) and ci_local/budget tests (#5390, #5391) took it to 768.8
-# raw / factor 0.500 = 1,537.6 normalised with 3,761 tests; that train capped
-# it at 1,700 (AGAST #5422).  #5422 then measured those named cases as ~2,
-# ~2 and ~6 CPU-s and found the overage was the compile-heavy cas cases, not
-# them: consolidating their duplicate cold runs and sizing the concurrency
-# rounds read 682.5 raw / factor 0.485 = 1,407.0 normalised, 3,825 tests.
-# The 12-job gate host read higher -- 799.8 raw / factor 0.533 = 1,501.4
+# Measured on a warm room: 682.5 CPU-s raw / factor 0.485 = 1,407.0
+# normalised, 3,825 tests.
+# The 12-job gate host reads higher -- 799.8 raw / factor 0.533 = 1,501.4
 # normalised: its tools-tests job starts with no built compiler, so its tests
 # pay builds a warm room skips, and 12 workers contend more than the
-# calibration's copies.  The cap (1,600) is ~14% over the room reading, ~6.6%
-# over the gate's, and still under the pre-#5422 1,700.  A gate host's own
-# variance cannot red it, but real growth still can (the pre-fix suite was
-# ~792 raw / 0.487 = ~1,627 normalised, and this cap would have caught it).
+# calibration's copies.  The cap (1,600) is ~14% over the room reading and
+# ~6.6% over the gate's.  A gate host's own variance cannot red it, but real
+# growth still can (a suite of ~792 raw / 0.487 = ~1,627 normalised would be
+# caught).
 MEASURED_SUITE_CPU_S = 1407.0
-# Collected with this ticket's tests: `pytest --collect-only -q tools/`.
-# 2026-11-30: 3,629 on train tip 87600287dfae, when Aaron raised the cap to
-# 3,800 (tools_budget.toml).
-# 2026-12-01: 3,813 collected on the merged train over 82894d040 (main reads
-# 3,761): new tools tests for the bulk-MCP skills, harland zoneinfo, x0
-# builder packages, the compiler-name guard and ritz-sec among the cars.  The
-# cap moved to 4,000 (+4.9%) to match the reading; the CPU cap is unchanged.
-# 2026-12-01, #5422: 3,825 after its consolidations, which fold four tests
-# into two.  The cap stays 4,000.
-# 2026-12-03, #5629: 3,923 after six single-body matrices (test_counting_rule,
-# test_signature, the byte-view predicates, the indium boot consumers, the
-# per-input scope rows and the c-literal rows) became table rows in one test,
-# each failure naming its row, plus the helper's own two tests.  The cap stays
-# 4,000; the collapse is headroom.
+# Collected with `pytest --collect-only -q tools/`: 3,923 tests, with the cap
+# at 4,000 (tools_budget.toml).
 MEASURED_TESTS = 3923
-# The costliest file is test_cas_harness_and_inprocess_units.py.  #5059 read
-# it at 153.5 raw / 0.487 = 315.2 normalised; by 2026-12-01 the trains' ritz0
-# compile-cost growth took it to 179.5 raw / the pinned 0.497 = 361.2, which
-# needed an override.  #5422 consolidated its four duplicate cold-run
-# scenarios into one cold + one warm run: ~125 raw / 0.485 = ~257.5
-# normalised, under the default, so the override is gone.  test_ci_msix_boot.py
-# (the file #5059 cut) is the next hot one at ~132.
+# The costliest file is test_cas_harness_and_inprocess_units.py: ~125 raw /
+# 0.485 = ~257.5 normalised, under the default, so it needs no override.
+# test_ci_msix_boot.py is the next hot one at ~132.
 MEASURED_HOT_FILE_CPU_S = 257.5
 
 

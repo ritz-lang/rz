@@ -33,7 +33,7 @@ import pytest
 from ritz0_inproc import run_ritz0
 
 # The per-CPU hooks proc/table.ritz, fs/syscall.ritz and syscall/dispatch.ritz
-# declare `extern` (AGAST #4879): the kernel's are arch/x86_64/percpu.ritz
+# declare `extern`: the kernel's are arch/x86_64/percpu.ritz
 # cpu_index and sync/idle.ritz cpu_kick_if_idle. One CPU here.
 CPU_HOOKS = """
 pub fn cpu_index() -> i32
@@ -406,13 +406,13 @@ def test_read_zero_sleeps_on_the_console():
     assert "tty_console_read" in read
     assert "serial_poll" not in read and "serial_buf_read_many" not in read
     loop = _body(_code(CONSOLE), "tty_console_read")
-    # sleeps in the scheduler until COM1's interrupt wakes it (#3629): other
+    # sleeps in the scheduler until COM1's interrupt wakes it: other
     # processes run meanwhile, or the CPU halts; no busy loop
     assert "proc_block(BLOCK_TTY, 0)" in loop and "sched_block()" in loop, \
         "read(0) sleeps until an interrupt, no busy loop"
     assert "yield" not in loop and "cpu_pause" not in loop
     # COM1's interrupt, and every keyboard, wake it through the one console
-    # input entry (#4888).
+    # input entry.
     assert "tty_console_pull(" in _body(_code(CONSOLE), "tty_console_irq")
     assert "tty_console_input(" in _body(_code(CONSOLE), "tty_console_pull")
     entry = _body(_code(CONSOLE), "tty_console_input")
@@ -526,7 +526,7 @@ def test_tty_syscalls_numbered_and_registered():
     get = _body(sys, "sys_tty_getattr")
     assert "SYS_TTY_GETATTR" in get, "no stub: a real syscall"
     assert "SYS_TTY_SETATTR" in _body(sys, "sys_tty_setattr")
-    # #4831: the bytes the line discipline dropped (its queue full) are a
+    # The bytes the line discipline dropped (its queue full) are a
     # counter that tty_getattr reports in TtyAttrs' second word, and
     # termsession's KeyReader turns into take_overruns().
     get = _body(_code(FILE_RT), "sys_tty_getattr_handler")
@@ -541,16 +541,16 @@ def test_tty_syscalls_numbered_and_registered():
     assert "sys_tty_getattr" in harland and ".overruns" in harland
 
 
-# --- the console's foreground (#4276) ---------------------------------------
+# --- the console's foreground ---------------------------------------
 #
 # rzsh turns ISIG back on (tty_setattr) a few syscalls before it spawns the
-# command. A Ctrl-C typed in between used to be delivered at the end of
-# rzsh's own syscall, and the running process then was rzsh: it was killed.
-# Now the console has a foreground (tty/fg.ritz) that the shell sets, as
+# command. A Ctrl-C typed in between would be delivered at the end of
+# rzsh's own syscall, when the running process is rzsh: it would be killed.
+# So the console has a foreground (tty/fg.ritz) that the shell sets, as
 # tcsetpgrp does: TTY_FG_CHILDREN hands the console to the caller's
 # descendants (spawn is blocking, so the shell can't name the child's pid
 # ahead), TTY_FG_PID to a pid and its descendants, TTY_FG_NONE back to
-# #4254's "the running process". A Ctrl-C for a process outside the
+# the "running process". A Ctrl-C for a process outside the
 # foreground is dropped, as for init.
 
 FG = KERNEL_SRC / "tty" / "fg.ritz"
@@ -714,10 +714,10 @@ def test_tty_setfg_syscall():
             assert re.search(rf"TTY_FG_{name}: u64 = {n}\b", code), name
 
 
-# AGAST #4958: a process killed by Ctrl-C (TTY_ISIG), a fault or PROC_REAP
+# A process killed by Ctrl-C (TTY_ISIG), a fault or PROC_REAP
 # never runs the code that puts the console back, so an editor killed in raw
-# mode used to leave the shell a raw console, and a program that named
-# itself the foreground left it on a dead pid. tty/restore.ritz saves, per
+# mode would leave the shell a raw console, and a program that named
+# itself the foreground would leave it on a dead pid. tty/restore.ritz saves, per
 # setting, the value each writer replaced, newest on top; sys_exit_impl
 # (every exit path) hands the dying pid to tty_restore_exit, which puts back
 # what it replaced if its write is the last, and passes its saved value up

@@ -70,7 +70,7 @@ def test_the_budget_is_three_restarts_with_a_doubling_backoff():
 def test_a_death_invalidates_then_unregisters_the_service_and_its_frame_object():
     body = _fn_body(_code(NET_RT), "net_service_exited")
     _in_order(body, "addr_generation = LINK_SEQ_UNPUBLISHED", "net_addr_object = 0", "net_service = 0")
-    # The dead service is no longer the frame object's consumer: no LINK
+    # The dead service is not the frame object's consumer: no LINK
     # post reaches its pid.
     assert "net_frame_consumer == pid as u64" in body and "net_frame_register(0, 0)" in body
 
@@ -149,7 +149,7 @@ def test_the_restart_test_kills_after_each_lease_and_checks_nodev():
               "net_addr_snapshot()", "NETD_BUDGET_SETTLE_US", "net_addr_snapshot()")
 
 
-# AGAST #4855: pid 1 killed restart 1 between its NetPublish and its
+# Pid 1 killed restart 1 between its NetPublish and its
 # "[netd] configured" line. netd's loop publishes, logs the lease, then
 # parks in DrvIrqWait: the kill waits for this instance's own configured
 # publish and for it to park after it, so the line is out first.
@@ -158,7 +158,7 @@ NETD = HARLAND / "system" / "src" / "netd.ritz"
 
 @pytest.mark.unit
 def test_netd_logs_its_lease_after_the_publish_and_before_it_parks():
-    # #4877: every pass's publish is after_pass, which both the park and a
+    # Every pass's publish is after_pass, which both the park and a
     # poll pass run before they wait.
     after = _fn_body(_code(NETD), "after_pass")
     _in_order(after, "net_publish_async(g_addr)", "log_address(svc)")
@@ -189,7 +189,7 @@ def test_the_kill_waits_for_this_netds_lease_and_its_park():
     assert "net_addr_configured()" not in rnd
 
 
-# D9 (#4875): what netd's respawn, the handoff and netd's drain must call, in
+# D9: what netd's respawn, the handoff and netd's drain must call, in
 # order, and must not. One row per function: (why, file, fn or None for the
 # whole file, calls in order, calls absent).
 D9_RESTART_ROWS = (

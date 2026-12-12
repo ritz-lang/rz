@@ -30,7 +30,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.integration  # every test starts a process (AGAST #4092)
+pytestmark = pytest.mark.integration  # every test starts a process
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -67,7 +67,7 @@ def env(tmp_path: Path):
     # Pointing both at the scratch dir keeps either version off the real file.
     e["HOME"] = str(cfg)
     e["CLAUDE_CONFIG_DIR"] = str(cfg)
-    # The host checks (AGAST #3722) have their own tests in
+    # The host checks have their own tests in
     # test_borque_hooks.py; a CI runner has no qemu or OVMF.
     e["RZ_PROVISION_HOST_CHECKS"] = "0"
     cj = cfg / ".claude.json"
@@ -218,7 +218,7 @@ def test_verify_requires_bare_bash_as_well_as_write(env):
 
 
 # ---------------------------------------------------------------------------
-# AGAST #3568: systemd-run and /tmp scratch
+# systemd-run and /tmp scratch
 # ---------------------------------------------------------------------------
 #
 # A bare `Bash` allow lets a room run `systemd-run --user make ...`, which
@@ -370,10 +370,10 @@ def test_room_unit_restart_self(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# AGAST #4215: a compound /tmp command that asks despite the bare Bash allow
+# a compound /tmp command that asks despite the bare Bash allow
 # ---------------------------------------------------------------------------
 #
-# ritz-task-4078 stalled on one Bash call that wrote nothing under .claude/:
+# A gate stalled on one Bash call that wrote nothing under .claude/:
 #   R=/tmp/t4078/r4; rm -rf $R; HOGS=(); for c in 4 5 6; do for k in ...; do
 #   taskset -c $c bash -c 'while :; do :; done' & HOGS+=($!); done; done; ...
 #   kill ${HOGS[@]}
@@ -386,7 +386,7 @@ def test_room_unit_restart_self(tmp_path: Path):
 # asking.  So the fix is the briefing; this pins it.
 
 SKILL = REPO / ".claude" / "skills" / "rz-iterate" / "SKILL.md"
-# AGAST #4698: the standing room rules left the briefing for ROOM.md, which
+# the standing room rules left the briefing for ROOM.md, which
 # every room has in its worktree; the briefing itself is a short template.
 ROOM = SKILL.parent / "ROOM.md"
 # The coordinator's mechanics live in pages beside SKILL.md.
@@ -470,7 +470,7 @@ def test_briefing_says_fleet_runs_default_harness_host_decides_config():
 def test_briefing_says_budget_only_gate_verdict_is_terminal():
     """AGAST #4423: a budget-only verdict is final, not a reason to re-queue."""
     text = GATES.read_text()
-    # The room's rules (ROOM.md, AGAST #4698).
+    # The room's rules (ROOM.md).
     # Normalise the prose: it is hard-wrapped, so phrases straddle lines.
     flat = " ".join(ROOM.read_text().split())
     # The terminal case, stated next to the exit-124 rule it is confused with.
@@ -490,7 +490,7 @@ def test_briefing_bans_machine_wide_kills_and_direct_ci_local():
     """AGAST #4468: the full suite runs only through run-gate.sh, and a room
     may stop only the PIDs it spawned -- never pkill -f or a negative PGID."""
     text = HOSTS.read_text()
-    # 1. The room's rules (ROOM.md, AGAST #4698), step 6, where the gate is
+    # 1. The room's rules (ROOM.md), step 6, where the gate is
     # explained.  Normalise the hard-wrapped prose so phrases can straddle lines.
     flat = " ".join(ROOM.read_text().split())
     # Gate-slot-only builds: no hand-started ci_local.py/make ci-local.
@@ -549,7 +549,7 @@ def test_briefing_says_write_ritz_not_c():
     so the 40-odd "step N" references to the later steps stay true.
     """
     text = TRAINS.read_text()
-    briefing = ROOM.read_text()  # the room's rules (AGAST #4698)
+    briefing = ROOM.read_text()  # the room's rules
     step2 = briefing.index("2. **Test first.**")
     step3 = briefing.index("3. **Subagents (Agent tool)")
     at = briefing.index("2a. **Write Ritz, not C.**")
@@ -585,7 +585,7 @@ def test_briefing_template_is_at_most_150_words_and_points_at_room_md():
     assert ".claude/skills/rz-iterate/ROOM.md" in template
     assert "claim <claim name>" in template and "callback rz" in template
     assert "rz-train/<tail12>" in template
-    # ROOM.md carries the rules the briefing used to: steps 0-9 (with 2a),
+    # ROOM.md, not the briefing, carries the rules: steps 0-9 (with 2a),
     # the self-restart, the never-do list, remote and spot hosts.
     room = ROOM.read_text()
     for step in ["0.", "1.", "2.", "2a.", "3.", "4.", "5.", "6.", "7.", "8.", "9."]:

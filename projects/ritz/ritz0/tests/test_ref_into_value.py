@@ -84,7 +84,7 @@ SHAPES = {
     "i64_let": "fn f(r: *i64) -> i64\n    let n: i64 = ^r\n    n\n",
     "i64_return": "fn f(r: @i64) -> i64\n    return ^r\n",
     "float_return": "fn f(r: @f64) -> f64\n    return ^r\n",
-    # AGAST #3892: in an f64 slot's arm beside a float, still this rule's,
+    # In an f64 slot's arm beside a float, still this rule's,
     # not "cannot use a pointer as a float" (test_let_float_pointer.py).
     "float_slot_arm": "fn f(r: @f64, b: i32) -> f64\n    let d: f64 = if b > 0 then ^r else 1.5\n    d\n",
     "inferred_reference": "fn f(d: C) -> i32\n    let p = @d\n    val(^p)\n",
@@ -109,12 +109,11 @@ SHAPES = {
     "fn_pointer": "fn f(r: @C, g: fn(C) -> i32) -> i32\n    g(^r)\n",
     "assign_in_an_arm": "fn f(r: @C, e: C, b: i32) -> i32\n    var d = e\n    match b\n        0 => d = ^r\n        _ => d = *r\n    d.x\n",
     "value_arm": "fn f(r: @C, b: i32) -> i32\n    let d: C = if b > 0\n        ^r\n    else\n        *r\n    d.x\n",
-    # A match arm's `@C` payload binding is a reference like any other (AGAST #4143).
+    # A match arm's `@C` payload binding is a reference like any other.
     "match_payload": "enum EP\n    S(@C)\n    M\n\nfn f(e: EP) -> i32\n    match e\n        EP.S(v) => val(^v)\n        _ => 0\n",
 }
 
-# Shapes ritz1 doesn't see as a reference yet, each an AGAST ticket number.
-# `inferred_scalar`, `let p = @n`, closed by #2352.
+# Empty: no known gaps.
 SHAPE_GAPS = {}
 
 ADDR_SLOTS = {
@@ -123,14 +122,14 @@ ADDR_SLOTS = {
     "field": "fn f(w: W) -> i32\n    val(^@w.c)\n",
     "method_argument": "fn f(d: C) -> i32\n    d.plus(^@d)\n",
     # An inferred `let b = t.as_bytes()` is a Span<u8> as much as an annotated
-    # one: ritz1 lowers the call inline, with no FnDef to type it (AGAST #4132).
+    # one: ritz1 lowers the call inline, with no FnDef to type it.
     "inferred_as_bytes": "fn g(b: Span<u8>) -> i32\n    b.len() as i32\n\n"
                          "fn f(t: StrView) -> i32\n    let b = t.as_bytes()\n    g(^@b)\n",
 }
 
 # A method of a ritzlib type, dispatched to a free fn that takes the receiver
 # as its first param (`a.cmp(b)` lowers to `StrView_cmp` on ritz1;
-# on ritz0), judges its arguments as that free fn's call does (AGAST #3154).
+# on ritz0), judges its arguments as that free fn's call does.
 # One row per receiver kind each compiler resolves its own way.
 UFCS = ("import ritzlib.strview\nimport ritzlib.cmp\nimport ritzlib.string\n"
         "import ritzlib.gvec\n\n" + COPY)
@@ -181,13 +180,11 @@ READS = {
     # A reference is a value too, in a slot of its own type.
     "reference_binding": ("fn f(r: {R}) -> i32\n    let q = r\n    q.x\n", 3),
     "reference_field_read": ("fn f(r: {R}) -> i32\n    let n: i32 = (*r).x\n    n\n", 3),
-    # A field of the by-value result, read with no `let` between (#2358).
+    # A field of the by-value result, read with no `let` between.
     "result_field": ("fn g(r: {R}) -> C\n    return *r\n\nfn f(r: {R}) -> i32\n    return g(r).x\n", 3),
 }
 
-# Each fails on ritz1 with no reference in sight, or only behind a `*C`.
-# `reference_binding` through a `*C` (`let q = r`) closed by #2596, a `*r` arm's
-# i64 phi by #2950 (#2288 fixed a `c:& C` arm). `result_field` ran by #2358.
+# Empty: no known gaps.
 READ_GAPS = {}
 
 MOVE = """\
@@ -279,7 +276,7 @@ NOT_MOVES = {
     "match_deref": "fn g(e: E) -> i32\n    0\n\nfn f(r: {T}) -> i32\n    match (*r).id\n        4 => 4\n        _ => 0\n",
 }
 
-# AGAST #2985: `r as T` is the plain slot's mistake when T is move-only: the
+# `r as T` is the plain slot's mistake when T is move-only: the
 # cast would copy the value out, and both owners drop it. Where the cast lands
 # doesn't matter, so one site is enough for each kind of reference.
 CAST_MOVES = {
@@ -291,7 +288,7 @@ CAST_MOVES = {
 
 # ... and what stays legal: `n * 10 + DROPS` from main.
 CAST_CONTROLS = {
-    # Two by-value types: the cast moves `t`, so one drop (#2964).
+    # Two by-value types: the cast moves `t`, so one drop.
     "value_to_value": ("fn f() -> i32\n    var t = T { id: 4 }\n    let d: T = t as T\n    d.id\n\n"
                        "pub fn main() -> i32\n    let n = f()\n    n * 10 + DROPS\n", 41),
     # To a pointer type: still a reference, nothing is copied or dropped.
@@ -300,7 +297,7 @@ CAST_CONTROLS = {
 }
 
 # A copy type reads through the cast; only a move-only one is this rule.
-# `r as C` with C copy reads the referent (AGAST #3004): `d` is a copy, so a
+# `r as C` with C copy reads the referent: `d` is a copy, so a
 # later write through `r` leaves it at 4.  ritz1 stored the reference's i64 as
 # the `%C` and clang refused the IR.  `{W}` writes through `r` where it can.
 COPY_CASTS = {
@@ -319,7 +316,7 @@ COPY_CAST_SITES = {
 }
 
 # `as` between two different structs, by value or through a reference, is a
-# located refusal at the `as` (LARB R72, AGAST #3012).  ritz0 copied by value
+# located refusal at the `as` (LARB R72).  ritz0 copied by value
 # and, through a reference, bound `d` to the pointer with C's fields; ritz1
 # emitted IR clang refused.  `@` and `*` take one path in ritz0, so one row each
 # for a value and a reference; `@&` adds nothing.
@@ -400,14 +397,14 @@ def _emit(compiler, path, ll, work):
     if compiler == "ritz0":
         return run_ritz0([str(path), "-o", str(ll)], cwd=work, env=env, timeout=300)
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     return subprocess.run([str(binary), str(path), "-o", str(ll)], cwd=work, env=env,
                           capture_output=True, text=True, timeout=300)
 
 
 def _compile(compiler, tmp_path, name, src):
-    batching.per_row()  # AGAST #2806
+    batching.per_row()
     work = tmp_path / f"{name}_{compiler}"
     work.mkdir()
     path = work / "main.ritz"
@@ -440,7 +437,7 @@ def _batch_compile(compiler, path, work):
 
 
 def _run(compiler, tmp_path, name, src):
-    got = batching.run(compiler, src, _batch_build, compile=_batch_compile)  # #2806: None unless batched
+    got = batching.run(compiler, src, _batch_build, compile=_batch_compile)  # None unless batched
     if got is not None:
         return got
     comp, ll, work = _compile(compiler, tmp_path, name, src)
@@ -461,7 +458,7 @@ def _located(text):
 def _assert_refused(compiler, tmp_path, name, marked, message):
     src, where = _located(marked)
     got = batching.refused(compiler, src, _batch_compile, at=tuple(map(int, where.split(":"))))
-    if got is not None:  # AGAST #2806: this row's diagnostics from its chunk's batch
+    if got is not None:  # This row's diagnostics from its chunk's batch
         out, where = got
     else:
         comp, ll, _ = _compile(compiler, tmp_path, name, src)
@@ -469,7 +466,7 @@ def _assert_refused(compiler, tmp_path, name, marked, message):
         assert comp.returncode != 0, f"{compiler} accepted {name}:\n{src}"
         assert not ll.exists()
     found = re.findall(r"main\.ritz:(\d+:\d+): (?:error: )?(.*)", out)
-    # AGAST #1819: a parse diagnostic may end with `; expected one of: ...`;
+    # A parse diagnostic may end with `; expected one of: ...`;
     # the row pins the message, not the grammar's FIRST set.
     found = [(at, msg.split("; expected ")[0]) for at, msg in found]
     assert (where, message) in found, f"{compiler}: {name}, wanted {where}:\n{src}\n{out[-2000:]}"

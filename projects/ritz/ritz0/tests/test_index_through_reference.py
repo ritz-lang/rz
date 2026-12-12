@@ -35,7 +35,7 @@ from test_table_rows import Refused, Run, case
 from test_ritz1_for_header import _new
 
 # A `String`'s `string_new`/`String_drop` are linked from ritzlib/string, whose
-# byte Vec (and its Drop) come from gvec (#2159), as test_slice_value_local's
+# byte Vec (and its Drop) come from gvec, as test_slice_value_local's
 # String rows already do.
 STRING_UNITS = ("string", "strview", "hash", "siphash")
 
@@ -103,7 +103,7 @@ def _writes(spelled, ty, setup, addr, body, back):
 def _refused(compile_with, compiler, name, program, message):
     """For the files that share this one's HEADER: `program` is refused, saying `message`."""
     batch = getattr(compile_with, "batch_compile", None)
-    got = batching.refused(compiler, program, batch) if batch else None  # AGAST #2806
+    got = batching.refused(compiler, program, batch) if batch else None
     if got is not None:
         out = got[0]  # the batch's diagnostics inside this row's own lines
     else:
@@ -121,7 +121,7 @@ SCALAR_READS = {
     "at": "    let q: *{e} = @p[1]\n    return *q as i32\n",
     "at_next": "    let q: *{e} = @p[0] + 1\n    return *q as i32\n",
     # `as *{e}` keeps the binding untyped while naming the place's type; ritz1
-    # otherwise reads the move-only Vec out of the reference to infer it (#2159).
+    # otherwise reads the move-only Vec out of the reference to infer it.
     "at_inferred": "    let q = @p[1] as *{e}\n    return *q as i32\n",
     "deref_form": "    return (*p)[1] as i32\n",
 }
@@ -225,7 +225,7 @@ def a_shared_reference_refuses_a_field_write(box, op):
 
 
 # The element's own width, sign and float-ness, through every kind.  A Span over a
-# local array builds each type on every compiler (#2412 keeps `push` off some).
+# local array builds each type on every compiler (`push` is off some).
 ELEMENTS = {
     "i8": ("-2", "-3"), "u8": ("200", "201"),
     "i16": ("-300", "-301"), "u16": ("40000", "40001"),
@@ -516,7 +516,7 @@ def a_write_through_a_shared_scalar_is_section_3_2s():
                    "pub fn main() -> i32\n    return 0\n", SHARED_WRITE)
 
 
-# `let p = @x` is an `@T` too, and `let p = @&x` an `@&T` (#2445: ritz0 read past
+# `let p = @x` is an `@T` too, and `let p = @&x` an `@&T` (ritz0 read past
 # it, 20; ritz1 failed at clang, later compiled it silently).  Both are refused
 # at the `p[1]`, and so is a copy of either.  An annotated `*T` takes the same
 # address and stays raw.
@@ -636,7 +636,7 @@ def inside_an_element_writes(name, kind):
 
 
 # A range isn't an element: `p[lo..hi]` slices what `p` points at, on all three
-# (#2448; the table is test_slice_through_reference.py).  ritz1 read garbage here,
+# (the table is test_slice_through_reference.py).  ritz1 read garbage here,
 # then refused it.
 SLICE = """\
 fn f(p: {spelled}Span<i32>) -> i32
@@ -656,7 +656,7 @@ def a_slice_through_a_pointer(kind):
     return Run(HEADER + SLICE.format(spelled=spelled, addr=addr), 20)
 
 
-# One level out, `(*q)[1]` is the form R9 points at: not this error (#2331).
+# One level out, `(*q)[1]` is the form R9 points at: not this error.
 @case()
 def one_level_out_is_the_deref_form():
     return Run("""\
@@ -670,9 +670,9 @@ pub fn main() -> i32
 """, 20)
 
 
-# AGAST #2557: `let p = *q` copies that `*[3]i32` out, so p is a pointer and
+# `let p = *q` copies that `*[3]i32` out, so p is a pointer and
 # indexes, a store included.  ritz0 kept q's reference type for `*q`, and refused
-# `p[1]` as one value.  ritz1's side of a `@*[N]T` param is #2331's.
+# `p[1]` as one value.  ritz1's side of a `@*[N]T` param differs.
 @case(compilers=("ritz0",), ref=["@", "@&"])
 def one_level_out_copied_is_the_pointer(ref):
     return Run(f"""\
@@ -688,7 +688,7 @@ pub fn main() -> i32
 """, 28)
 
 
-# `p[1][1]`: the base is itself an element (#2442).  Its stores are in
+# `p[1][1]`: the base is itself an element.  Its stores are in
 # test_index_value_local.py.
 NESTED = """\
 fn f(p: {spelled}Vec<Vec<i32>>) -> i32
@@ -712,7 +712,7 @@ def an_element_that_is_a_vec_indexes(kind):
     return Run(HEADER + NESTED.format(spelled=spelled, addr=addr), 20)
 
 
-# A method on an element (#2443): the element is the receiver.
+# A method on an element: the element is the receiver.
 @case(kind=sorted(KINDS))
 def a_method_on_an_element(kind):
     spelled, addr = KINDS[kind]
@@ -824,7 +824,7 @@ def a_method_on_an_element_of_a_local(holder):
 
 # An element that's a Vec: Vec's own methods (`len`, `get`) on it.  `get` needs
 # `vec_get<i32>`, so each monomorphizer has to type the element as the receiver,
-# or it's never instantiated: undefined `Vec$i32_get` at link (#2519).
+# or it's never instantiated: undefined `Vec$i32_get` at link.
 VEC_METHODS = {"len": ("p[1].len() as i32", 2), "get": ("p[1].get(1)", 20)}
 
 
@@ -835,20 +835,20 @@ def a_vec_method_on_an_element_that_is_a_vec(method, kind):
     return Run(HEADER + NESTED.replace("p[1][1]", call).format(spelled=spelled, addr=addr), want)
 
 
-# The same on the local Vec itself: no reference in the way (#2519).
+# The same on the local Vec itself: no reference in the way.
 @case()
 def a_vec_method_on_an_element_of_a_local_vec():
     return Run(HEADER + NESTED.replace("return f({addr}v)", "return v[1].get(1)").format(spelled="*"), 20)
 
 
-# The other bases an element receiver is reached from (#2519): `(*p)[i]`, a
+# The other bases an element receiver is reached from: `(*p)[i]`, a
 # field, and an un-annotated `let` of an element, which ritz0 types the same way.
 # Batched, the rows share one compile and so one `vec_get$i32`; a row that never
 # registers it is caught by its own compile, which needs an external `Vec$i32_get`
-# the batch didn't (#2867), and then fails alone.
+# the batch didn't, and then fails alone.
 ELEMENT_RECEIVERS = {
     "deref_form": "fn f(p: *Vec<Vec<i32>>) -> i32\n    return (*p)[1].get(1)\n",
-    # `Vec` is move-only (#2159), so the field is built in place and its element
+    # `Vec` is move-only, so the field is built in place and its element
     # is a borrowed receiver; a clone out of `p` would move its elements.
     "field": ("fn f(p: *Vec<Vec<i32>>) -> i32\n"
               "    var h: H = H { vv: vec_new<Vec<i32>>() }\n"

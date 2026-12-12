@@ -39,7 +39,7 @@ class InstantiationRecursionError(GenericInferError):
 
 
 # How many generations of instances one instantiation may discover before it
-# is refused as recursive (AGAST #3330).  An instance named in the program is
+# is refused as recursive.  An instance named in the program is
 # generation 0; one first named while specialising a generation-g instance is
 # g + 1.  ritz1 uses the same cap (monomorph.ritz, MAX_INSTANCE_DEPTH).
 MAX_INSTANCE_DEPTH = 64
@@ -121,7 +121,7 @@ class TypeSubstitution:
                 # A parameter bound to an instance (T = Cell<Cell<i32>>) is
                 # renamed to it like a spelled-out one, or the generic type
                 # reaches the emitter, which finds no struct for it and lowers
-                # the field as i8 (AGAST #3342).
+                # the field as i8.
                 if self.struct_manglings:
                     return TypeSubstitution({}, self.struct_manglings).apply(concrete)
                 return concrete
@@ -146,8 +146,8 @@ class TypeSubstitution:
             new_params = [self.apply(p) for p in ty.params]
             new_ret = self.apply(ty.ret) if ty.ret else None
             return rast.FnType(ty.span, new_params, new_ret, ty.callconv)
-        # A type parameter inside a tuple or SIMD vector was left
-        # unsubstituted until AGAST #2741 and lowered as i8.
+        # A type parameter inside a tuple or SIMD vector is substituted, not left
+        # unsubstituted and lowered as i8.
         elif isinstance(ty, rast.TupleType):
             return rast.TupleType(ty.span, [self.apply(e) for e in ty.elements])
         elif isinstance(ty, rast.VectorType):
@@ -159,7 +159,7 @@ class TypeSubstitution:
 # Type aliases of the module being monomorphized: name -> target type.  Set by
 # monomorphize() for the duration of one pass.  Aliases are transparent, so
 # mangle_type_name spells an alias as its target (`Vec<Id>` with `type Id = u32`
-# is Vec$u32, the same instantiation as `Vec<u32>`), matching ritz1 (AGAST #2049).
+# is Vec$u32, the same instantiation as `Vec<u32>`), matching ritz1.
 _TYPE_ALIASES: Dict[str, rast.Type] = {}
 
 
@@ -265,7 +265,7 @@ def mangle_type_name(ty: rast.Type) -> str:
         # at M = i64) is spelled as the type it names, `Option_i64`.
         return ty.name.replace("$", "_")
     elif isinstance(ty, rast.PtrType):
-        # `*mut T` is another spelling of `*T` (LARB R74, AGAST #3959): one
+        # `*mut T` is another spelling of `*T` (LARB R74): one
         # type, so one mangled name and one instance.
         return f"ptr_{mangle_type_name(ty.inner)}"
     elif isinstance(ty, rast.RefType):
@@ -274,9 +274,9 @@ def mangle_type_name(ty: rast.Type) -> str:
         return f"ref_{mangle_type_name(ty.inner)}"
     elif isinstance(ty, rast.ArrayType):
         return f"arr{_folded_array_size(ty)}_{mangle_type_name(ty.inner)}"
-    # Every type below fell through to "unknown" until AGAST #2270, so e.g.
-    # `wrap<Result<(), E>>` and `wrap<Result<(i64, i64), E>>` were one
-    # instantiation and a valid program was rejected.
+    # Every type below gets its own name, not "unknown", so e.g.
+    # `wrap<Result<(), E>>` and `wrap<Result<(i64, i64), E>>` are not one
+    # instantiation (a valid program would be rejected).
     elif isinstance(ty, rast.TupleType):
         # Spelled as the emitter's `_type_to_name_suffix` spells it, so a tuple
         # has one name whether or not the monomorphizer routes it.

@@ -150,7 +150,7 @@ class ConstEvaluator:
 
             op = expr.op
             # `/`, `%` and the ordering compares are unsigned when an operand
-            # is a u64, which a fold may hold in its signed form (#3062).
+            # is a u64, which a fold may hold in its signed form.
             if op in ('/', '%', '<', '<=', '>', '>=') and (
                     self._is_u64(expr.left) or self._is_u64(expr.right)):
                 left &= (1 << 64) - 1
@@ -192,7 +192,7 @@ class ConstEvaluator:
                 if not 0 <= right < 64:
                     raise ConstEvalError(
                         "shift count out of range in constant expression")
-                # A folded u64 is kept in its signed form (#2356).
+                # A folded u64 is kept in its signed form.
                 if self._is_u64(expr.left):
                     left &= (1 << 64) - 1
                 return left >> right
@@ -353,7 +353,7 @@ def _fold_i64(expr: rast.Expr) -> Optional[int]:
             value = {'+': left + right, '-': left - right, '*': left * right,
                      '&': left & right, '|': left | right,
                      '^': left ^ right}[op]
-            # `+%` `-%` `*%` wrap at i64 on request (LARB R63, #4050); a plain
+            # `+%` `-%` `*%` wrap at i64 on request (LARB R63); a plain
             # `+`/`-`/`*` leaves `value` exact, so an i64 overflow refuses
             # below instead of wrapping silently.
             if expr.wrapping and op in ('+', '-', '*'):

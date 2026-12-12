@@ -3,8 +3,8 @@
 #
 # build.py invokes this with CWD=pkg_dir and `./grep` symlinked to build/debug/grep.
 set -euo pipefail
-# Scratch from mktemp -d, removed only by this trap: gates share /tmp
-# (AGAST #3178), so a fixed /tmp name is shared with every other gate.
+# Scratch from mktemp -d, removed only by this trap: gates share /tmp,
+# so a fixed /tmp name is shared with every other gate.
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 
@@ -30,7 +30,7 @@ expected=$(printf 'a\nb\nc')
 got=$(printf 'only line\n' | ./grep 'only')
 [[ "$got" == 'only line' ]] || fail "single-line match: got '$got'"
 
-# --- argument parsing (ritzlib.argspec, AGAST #1490) ---
+# --- argument parsing (ritzlib.argspec) ---
 # usage_error WANT CMD...: CMD must exit 1 with exactly WANT on stderr.
 usage_error() {
   local want=$1 rc=0 err; shift

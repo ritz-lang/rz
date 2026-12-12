@@ -171,7 +171,7 @@ RAW_RET_RE = re.compile(r"(?:^|[<,])\s*\*")
 ALLOC_RE = re.compile(r"(?<![\w.])(" + "|".join(ALLOC_FNS) + r")\s*\(")
 EXIT_RE = re.compile(r"(?<![\w.])sys_exit\s*\(")
 NEG_RETURN_RE = re.compile(r"^\s*return\s+-\s*\d")
-# `return -EINVAL`, also as a match arm: `Err(e) => return -e.code()` (#4929).
+# `return -EINVAL`, also as a match arm: `Err(e) => return -e.code()`.
 NAMED_NEG_RETURN_RE = re.compile(r"^\s*(?:.*=>\s*)?return\s+-\s*[A-Za-z_]")
 # A trailing negative literal with no `return`: a tail or an arm, `Err(_) => -1`.
 NEG_TAIL_RE = re.compile(r"^\s*(?:.*=>\s*)?-\s*\d+\s*$")
@@ -180,10 +180,10 @@ NEG_TEST_RE = re.compile(r"^\s*(?:if|elif)\s+(\w+)\s*<\s*0\s*$")
 RETURN_RE = re.compile(r"^\s*(?:.*=>\s*)?return\b\s*(.*?)\s*$")
 SYSCALL_CALL = r"(?<![\w.])(?:sys_\w+|syscall\d)\s*\("
 PASSTHROUGH_RE = re.compile(r"^\s*return\s+" + SYSCALL_CALL)
-# The same passthrough as a fn's trailing expression: `sys_close(fd)` (#5016).
+# The same passthrough as a fn's trailing expression: `sys_close(fd)`.
 TAIL_SYSCALL_RE = re.compile(r"^\s*" + SYSCALL_CALL)
 # Syscalls that cannot fail (getpid(2): "always successful"): their result is
-# an id, never a status, so passing it through is no status-return (#5016).
+# an id, never a status, so passing it through is no status-return.
 INFALLIBLE_SYSCALLS = {"sys_getpid", "sys_getppid", "sys_gettid", "sys_getuid",
                        "sys_geteuid", "sys_getgid", "sys_getegid"}
 INFALLIBLE_RE = re.compile(r"^\s*(?:return\s+)?(" + "|".join(sorted(INFALLIBLE_SYSCALLS)) + r")\s*\(")
@@ -597,7 +597,7 @@ def scan_tree(paths: list[Path]) -> list[Site]:
 
 
 # ---------------------------------------------------------------------------
-# --callers (#4636): how far the exempt raw layer escapes the library.
+# --callers: how far the exempt raw layer escapes the library.
 # ---------------------------------------------------------------------------
 
 IMPORT_RE = re.compile(r"^import\s+ritzlib\.([\w.]+)\s*(?:\{([^}]*)\}?)?")
@@ -800,9 +800,9 @@ def summarise(sites: list[Site]) -> dict[str, dict[str, int]]:
     return out
 
 
-# The C shapes #4636 pins down-only, per module (tools/test_standard_pins/).
-# #4682 adds raw-receiver: a `self: *T` method reads as C's `T_m(T *p)`.
-# ptr-return (#4689) is pinned apart, in test_standard_pins/test_cshape_ptr_return.py.
+# The C shapes pinned down-only, per module (tools/test_standard_pins/).
+# raw-receiver: a `self: *T` method reads as C's `T_m(T *p)`.
+# ptr-return is pinned apart, in test_standard_pins/test_cshape_ptr_return.py.
 C_SHAPE_KEYS = ("bool-return", "status-return", "out-param", "raw-receiver")
 
 

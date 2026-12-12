@@ -59,7 +59,7 @@ def _refused(compile_with, compiler, name, program, structs):
     assert not ll.exists(), f"{compiler} wrote IR for {name}"
 
 
-# The initialiser's type no longer changes the outcome (every named struct is
+# The initialiser's type does not change the outcome (every named struct is
 # refused), so one field type covers all four ways main gets its P.
 _TYPE = ("i16", "-2", "-300")   # (t, k, v): P is { x: v + k, y: v }
 

@@ -154,8 +154,8 @@ compile_with = for_header.compile_with
 
 
 # Control: a scalar-returning method (`q.get()`, i64) into a single-field
-# struct param is an integer, refused since LARB R47 (#3389, #3390): it used to
-# be boxed.  Only a struct-returning call is a struct value, so a guard that
+# struct param is an integer, refused since LARB R47: it is not
+# boxed.  Only a struct-returning call is a struct value, so a guard that
 # passed every call through fails this and not the matrix.
 NEWTYPE = """\
 struct M

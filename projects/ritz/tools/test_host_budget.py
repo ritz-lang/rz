@@ -33,7 +33,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.integration  # every test starts a process (AGAST #4092)
+pytestmark = pytest.mark.integration  # every test starts a process
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -60,7 +60,7 @@ def _fake_bin(tmp_path: Path) -> Path:
         script = bin_dir / name
         # `systemctl --user is-active` must say "not running" for run-gate.sh.
         # Only systemctl's own verb: systemd-run's argv carries the gate's
-        # script, which itself calls `systemctl is-active` (AGAST #3317).
+        # script, which itself calls `systemctl is-active`.
         is_active = (
             'case "$*" in *is-active*) exit 3;; esac\n' if name == "systemctl" else ""
         )
@@ -80,14 +80,14 @@ def _env(tmp_path: Path) -> dict[str, str]:
     env = dict(os.environ)
     env["PATH"] = f"{_fake_bin(tmp_path)}:{env['PATH']}"
     env["RZ_SYSTEMD_USER_DIR"] = str(tmp_path / "units")
-    # Runtime drop-ins (--room-memory, AGAST #3971): never the real
+    # Runtime drop-ins (--room-memory): never the real
     # /run/user/$UID/systemd/user.control, where live rooms' overrides sit.
     env["RZ_SYSTEMD_CONTROL_DIR"] = str(tmp_path / "control")
-    # Never read the real ~/.config/rz/host.env (huburght has one, AGAST
-    # #2998): every test starts as a host with no config file.
+    # Never read the real ~/.config/rz/host.env (a host may have one):
+    # every test starts as a host with no config file.
     env["RZ_HOST_ENV"] = str(tmp_path / "host.env")
     env.pop("RZ_GATE_SLOTS", None)
-    # Nor a gate's own -j knobs (AGAST #4971): these tests run inside gates
+    # Nor a gate's own -j knobs: these tests run inside gates
     # that set them, and the caller's RZ_GATE_JOBS overrides host.env.
     for k in ("RZ_GATE_JOBS", "RITZ1_JOBS", "PYTEST_J", "RATCHETS_J", "REGRESSION_JOBS"):
         env.pop(k, None)
@@ -258,10 +258,10 @@ def test_budget_fits_two_rooms_and_a_gate(tmp_path):
 
 
 # --------------------------------------------------------------------------
-# per-host config: ~/.config/rz/host.env (AGAST #2998)
+# per-host config: ~/.config/rz/host.env
 # --------------------------------------------------------------------------
 
-# What host-budget.sh wrote before #2998, byte for byte. omegalisk, toffee,
+# What host-budget.sh wrote without a host.env, byte for byte. omegalisk, toffee,
 # starbux and chungus have no host.env and must keep getting exactly this.
 GOLDEN_ROOMS_SLICE = """\
 # Installed by .claude/host-budget.sh (AGAST #1811). Do not edit by hand.
@@ -400,8 +400,8 @@ def test_verify_reports_the_values_in_effect(tmp_path):
     assert r.returncode == 0, r.stderr
     assert "MemoryHigh=7G MemoryMax=8G" in r.stdout
     assert "gate slots=1" in r.stdout
-    assert "cpu factor=measured" in r.stdout  # AGAST #4172: no key, live calibration
-    assert "gate jobs=defaults" in r.stdout  # AGAST #4971: no key, each knob's own
+    assert "cpu factor=measured" in r.stdout  # no key, live calibration
+    assert "gate jobs=defaults" in r.stdout  # no key, each knob's own
     assert "no host config" in r.stdout
 
     _host_env(tmp_path, HUBURGHT_ENV + "RZ_CPU_FACTOR=1.67\nRZ_GATE_JOBS=24\n")
@@ -432,14 +432,14 @@ def test_verify_reports_the_values_in_effect(tmp_path):
         "RZ_ROOMS_MEMORY_HIGH=40G\nRZ_ROOMS_MEMORY_MAX=32G\n",  # high > max
         "RZ_ROOMS_MEMORY_HIGH=9G\n",  # high > default max 8G
         "RZ_GATE_SLOTS=0\n",
-        "RZ_TEST_BUDGET_SCALE=0\n",  # AGAST #4138: a scale must be > 0
+        "RZ_TEST_BUDGET_SCALE=0\n",  # a scale must be > 0
         "RZ_TEST_BUDGET_SCALE=0.0\n",
         "RZ_TEST_BUDGET_SCALE=-1.5\n",
         "RZ_TEST_BUDGET_SCALE=1.5x\n",
         "RZ_TEST_BUDGET_SCALE=\n",
-        "RZ_CPU_FACTOR=0\n",  # AGAST #4172: a factor must be > 0 (shared check)
+        "RZ_CPU_FACTOR=0\n",  # a factor must be > 0 (shared check)
         "RZ_CPU_FACTOR=fast\n",
-        "RZ_GATE_JOBS=0\n",  # AGAST #4971: a whole number >= 1
+        "RZ_GATE_JOBS=0\n",  # a whole number >= 1
         "RZ_GATE_JOBS=24x\n",
         "RZ_GATE_JOBS=\n",
     ],
@@ -477,7 +477,7 @@ def test_remove_works_despite_a_bad_config(tmp_path):
 
 
 # --------------------------------------------------------------------------
-# per-room memory override: --room-memory (AGAST #3971)
+# per-room memory override: --room-memory
 # --------------------------------------------------------------------------
 #
 # `systemctl --user set-property --runtime` writes 50-MemoryHigh.conf /
@@ -880,7 +880,7 @@ def test_run_gate_refuses_a_bad_config(tmp_path, text):
     assert not any(c.startswith("systemd-run ") for c in _calls(tmp_path))
 
 
-# AGAST #4971: the knobs RZ_GATE_JOBS drives, as run-gate.sh hands them to the unit.
+# the knobs RZ_GATE_JOBS drives, as run-gate.sh hands them to the unit.
 JOB_KNOBS = ("RZ_GATE_JOBS", "RITZ1_JOBS", "PYTEST_J", "RATCHETS_J", "REGRESSION_JOBS")
 
 

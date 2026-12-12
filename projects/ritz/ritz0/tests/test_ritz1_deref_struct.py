@@ -58,7 +58,7 @@ struct D
 
 """
 
-# --- the load shapes #1505 rejected -----------------------------------------
+# --- the rejected load shapes ----------------------------------------------
 
 # The ticket's repro, verbatim (reads only `a`, so it returns 7 directly).
 PTR_ADD = STRUCT_D + """\
@@ -254,7 +254,7 @@ pub fn main() -> i32
     return (arr[2].a + arr[2].b) as i32
 """
 
-# AGAST #1555: the same whole-element store into a GLOBAL struct array stored
+# The same whole-element store into a GLOBAL struct array stored
 # the %D value as `i64` (full coverage in test_ritz1_global_struct_array.py).
 GLOBAL_INDEX_STORE = STRUCT_D + """\
 var g_slot: [4]D
@@ -374,7 +374,7 @@ WORKING_FORMS = {
     "stale_let_name": STALE_LET_NAME,
 }
 
-# AGAST #2359: `*(g_p + 1)` on a global `*D` steps sizeof(D) and loads a D.
+# `*(g_p + 1)` on a global `*D` steps sizeof(D) and loads a D.
 GLOBAL_PTR_ADD = STRUCT_D + """\
 var g_p: *D = null
 
@@ -471,7 +471,7 @@ def test_ritz1_global_ptr_add_ir_loads_struct(ritz1_bin, tmp_path):
 # `*(p + 1)` over a tagged enum: the deref resolves `%Option$i32`, but a
 # tagged enum has no StructDef size, so the stride must NOT come from
 # get_struct_size_by_name (it answers 8; the enum is 33 bytes).  ritz1 may
-# refuse the stride (AGAST #1451's fail-closed error) — it must never run
+# refuse the stride (the fail-closed error) — it must never run
 # and return the wrong element.
 OPTION_PTR_ARITH = """\
 import ritzlib.option

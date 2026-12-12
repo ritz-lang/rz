@@ -107,7 +107,7 @@ fn main() -> i32
     use_aes(@p[0], @q[0])
     (p[0] & 127) as i32
 """,
-    # AES-NI nested in AES-NI on v2i64 locals: already typed before #2051,
+    # AES-NI nested in AES-NI on v2i64 locals: already typed,
     # pinned so the clmul/sad change cannot disturb it.
     "aes_of_aes": _ZERO_I64
     + """\

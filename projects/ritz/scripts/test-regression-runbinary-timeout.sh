@@ -1,13 +1,13 @@
 #!/bin/bash
-# Self-test: run_binary bounds every example binary on any timeout(1) -- AGAST #3157.
+# Self-test: run_binary bounds every example binary on any timeout(1).
 #
-# run_binary used to bound each example with `timeout --signal=KILL`.  That
+# run_binary must not bound each example with `timeout --signal=KILL`.  That
 # depends on which timeout is installed: GNU exits 137 and KILLs its process
 # group; uutils 0.10 KILLs but exits 124; uutils 0.2.2 (huburght) never
 # delivers the KILL at all and waits for the program to finish on its own, so
-# a hung example was not bounded there.  run_test_script had the same problem
-# and #3139 fixed it with a watchdog `sleep` raced under `wait -n -p`;
-# run_binary now shares that helper (watchdog_wait).
+# a hung example would not be bounded there.  run_test_script bounds it with
+# a watchdog `sleep` raced under `wait -n -p`;
+# run_binary shares that helper (watchdog_wait).
 #
 # So every case runs once per timeout(1): the host's own, uutils if installed
 # (/usr/bin/coreutils, copied under the name `timeout` -- it refuses to run via
@@ -51,7 +51,7 @@ SCRATCH=$(cd "$SCRATCH" && pwd)
 # Unique per run: a concurrent run of this test can never match ours.
 TAG="3157$$"
 
-# Case 6's stress loops (AGAST #3211; see there).  Each sets its own EXIT
+# Case 6's stress loops (see there).  Each sets its own EXIT
 # trap, so call them inside $( ).  Defined above cleanup's trap so that one
 # stays the script's last (tools/test_gate_tmpdirs.py reads it as the one
 # in force).
@@ -60,8 +60,8 @@ TAG="3157$$"
 # microseconds, under an EXIT trap that leaves DIR/PID behind when it runs
 # in any other process.  Prints "status" per call not returning the job's 3
 # and "slow" per call that took half the 1s budget.  That short a job often
-# exits just as `wait -n` starts blocking: bash's lost wakeup (AGAST #3228,
-# see watchdog_wait), which lost_wakeup below provokes on purpose.
+# exits just as `wait -n` starts blocking: bash's lost wakeup,
+# see watchdog_wait, which lost_wakeup below provokes on purpose.
 stress_watchdog() {
     local dir="$1" main=$BASHPID t0 s r
     # Expanded now: the locals are gone when the $( ) shell itself exits.
@@ -246,7 +246,7 @@ run_binary "$bin" "$out.stdout" "$out.exit"
 check "[$NAME] dispositions: nothing ignored" "SigIgn:	0000000000000000" "$(cat "$out.stdout")"
 
 # 5. ...even when the harness itself started with signals ignored, as a
-#    GitHub Actions job does with SIGPIPE -- AGAST #3180.  bash cannot undo
+#    GitHub Actions job does with SIGPIPE.  bash cannot undo
 #    an ignore it inherited (`trap -` is a no-op on it), so only the exec'd
 #    reset (SIGDFL) passes this.  Once per reset mechanism this host has.
 #    First prove the parent really does ignore them: with no reset, they leak.
@@ -266,7 +266,7 @@ for m in "${mechs[@]}"; do
 done
 
 # 6. Stress: the watchdog must die without running the caller's EXIT trap
-#    -- AGAST #3211.  watchdog_wait used to end its watchdog `sleep` with a
+#    watchdog_wait ends its watchdog `sleep` with SIGKILL, never a
 #    plain `kill` (SIGTERM).  When the job is fast, that often lands before
 #    the forked child has exec'd sleep, while it is still a copy of this
 #    shell: bash catches the TERM and runs the inherited EXIT trap, then
@@ -281,7 +281,7 @@ done
 #    Each loop runs in $( ) under its own EXIT trap (stress_watchdog
 #    and stress_run_binary, defined above cleanup's trap), so a stray run
 #    cannot be cleanup.
-#    The first check also catches bash's lost wakeup -- AGAST #3228: a job
+#    The first check also catches bash's lost wakeup: a job
 #    that exits just as `wait -n` starts blocking is reaped by the SIGCHLD
 #    handler and not seen until another child exits.  With the budget
 #    watchdog the only other child, that call returned the job's status a
@@ -307,7 +307,7 @@ check "[$NAME] stress: run_binary x20 under a cleanup trap: status and output ca
     "$(stress_run_binary "$bin" "$SCRATCH/e2e")"
 
 # 7. A job the budget catches before it has reached setsid() is still
-#    KILLed at the budget -- AGAST #3222.  The sid names a session only once
+#    KILLed at the budget.  The sid names a session only once
 #    the `&` job has exec'd setsid and setsid() has run; until then the job
 #    is still in the harness's session, so `pkill -s SID` matched nothing and
 #    `wait SID` waited for it to end on its own: unbounded for a hang.  A
@@ -352,7 +352,7 @@ check "[$NAME] stalled before setsid: run_test_script reports SIGKILL (137)" 137
 check "[$NAME] stalled before setsid: run_test_script's job is killed" gone "$(stalled)"
 pkill -KILL -f "stall-${TAG}/setsid" 2>/dev/null
 
-# 8. kill_session sweeps until a pass finds nothing -- AGAST #3222.  One
+# 8. kill_session sweeps until a pass finds nothing.  One
 #    `pkill -s` is one /proc scan, which misses a child forked after the scan
 #    read the directory by a parent it then KILLs.  That race is not
 #    reproducible on demand, so a shadow pkill stands in for it: its first

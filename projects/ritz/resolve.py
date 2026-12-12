@@ -17,7 +17,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-import manifest  # the strict ritz.toml schema (AGAST #1837)
+import manifest  # the strict ritz.toml schema
 
 MANIFEST = "ritz.toml"
 
@@ -116,7 +116,7 @@ def parse_dependencies(config: dict, pkg_dir: Path, *, warn: bool = True) -> dic
         if warn:
             print(msg, file=sys.stderr)
 
-    # ritz-package.toml and $RITZ_PACKAGES (AGAST #4865). Imported here, not
+    # ritz-package.toml and $RITZ_PACKAGES. Imported here, not
     # at the top: ritz0 imports this module for package_sources on every
     # compile, and needs none of packages.py's tar and URL machinery.
     import packages

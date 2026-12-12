@@ -240,7 +240,7 @@ def write_descriptor(path: Path, key: str, sha256: str,
     _check_sha256(sha256)
     body = {"layout": LAYOUT, "key": key, "sha256": sha256,
             "tarball": tarball or tarball_name(key)}
-    # The stage-2 == stage-3 result, recorded with the key (AGAST #5072):
+    # The stage-2 == stage-3 result, recorded with the key:
     # a gate that fetches a published toolchain does not re-run the check.
     if fixed_point is not None:
         body["fixed_point"] = bool(fixed_point)
@@ -486,7 +486,7 @@ def export_image(image: str, out_dir: Path, key: str | None = None,
             cid = None
         # The image's bootstrap stage ran check_fixed_point.sh, so a runtime
         # image that exists names a fixed-point-checked compiler: record that
-        # with the key so a fetching gate need not re-run it (AGAST #5072).
+        # with the key so a fetching gate need not re-run it.
         return pack(work / "rz", work / "toolchain", out_dir, key,
                     fixed_point=True)
     finally:

@@ -105,7 +105,7 @@ def _assign(here, held, kind="immutable"):
 # first line is line L.
 L = C.count("\n") + MAIN.count("\n") + 1
 CONFLICTS = {
-    # `@&x` (ritz0 has refused it since #2335).
+    # `@&x` (ritz0 refuses it).
     "addr_mut": ("    let p = @n\n    bump(@&n)\n    return *p\n",
                  f"{L + 1}:10", _msg("n", "n")),
     # `x` bare into a `:&` param.
@@ -174,7 +174,7 @@ CONFLICTS = {
     "both_in_a_block": ("    if n == 1\n        let p = @n\n        n = 2\n        return *p\n"
                         "    return 0\n",
                         f"{L + 2}:9", _assign("n", "n")),
-    # A `:&` param is a place like any other (#2335).
+    # A `:&` param is a place like any other.
     "lent_param_root": None,
 }
 
@@ -200,7 +200,7 @@ pub fn main() -> i32
 """
 
 # `@vs[0]` is a loan of `vs[_]`, and a push, on `vs`, overlaps it: the push may
-# move the buffer (#2425: ritz0 read the freed buffer).
+# move the buffer (ritz0 once read the freed buffer).
 VEC_CONFLICTS = {
     "element_then_push": (VEC + "    let p: @H = @vs[0]\n    vs.push(h)\n    return p.a[2]\n",
                           "12:5", _msg("vs", "vs[_]")),
@@ -233,7 +233,7 @@ LEGAL = {
     "shared_receiver": ("    let p = @c\n    return c.get() + p.x\n", 2),
     "pointer_receiver": ("    let p = @c\n    c.poke()\n    return p.x + c.y\n", 8),
     "two_shared": ("    let p = @n\n    let q = @n\n    return *p + *q\n", 2),
-    # `@x` held in a `*T` isn't a borrow (#2371).
+    # `@x` held in a `*T` isn't a borrow.
     "raw_pointer_holder": ("    let p: *i32 = @n\n    let q: @&i32 = @&n\n    *q = 2\n    return *p\n", 2),
     "raw_pointer_holder_write": ("    let p: *C = @c\n    c.up()\n    c.x = c.x + 1\n    return p.x\n", 3),
     "raw_pointer_holder_lend": ("    let p: *i32 = @n\n    lend(n)\n    n = n + 1\n    return *p\n", 3),

@@ -38,7 +38,7 @@ def test_raw_mode_is_a_real_tty_setattr_on_harland():
     raw = ts_code.split('[[target_os = "harland"]]\nfn attrs_set_raw')[1]
     raw = raw.split("[[target_os")[0]
     assert "sys_tty_setattr" in raw and "TTY_ISIG" in raw
-    # rzsh enters it through ritzlib, not a copy of its own (#4814).
+    # rzsh enters it through ritzlib, not a copy of its own.
     enable = _body(_code(RZSH_SRC / "os.ritz"), "os_enable_raw_mode")
     assert "term_state_raw(STDIN)" in enable
 

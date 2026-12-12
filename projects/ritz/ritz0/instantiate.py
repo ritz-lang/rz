@@ -29,15 +29,15 @@ class Generics:
     """The source's generic templates, by what an emit error needs of them.
     monomorph drops every template, so these are noted before it runs."""
     # Each generic fn's name: a call that names one without type args
-    # deserves a better error than "Unknown function" (#1968).
+    # deserves a better error than "Unknown function".
     fn_names: FrozenSet[str]
     # Each generic struct's arity: an error spells `Wrap$H` as `Wrap<H>` (§7.7).
     arity: Dict[str, int]
     # Each generic impl's methods by the free name R10 would give them, which
-    # they don't have (§5.4, LARB R37, AGAST #3372): `W_bump` -> its words.
+    # they don't have (§5.4, LARB R37): `W_bump` -> its words.
     method_names: Dict[str, Tuple[str, str, list]]
     # Each generic struct and enum, by its variants (none for a struct):
-    # `Slot.mk(5)` names one (AGAST #2185).
+    # `Slot.mk(5)` names one.
     types: Dict[str, FrozenSet[str]]
 
 
@@ -67,7 +67,7 @@ def monomorphize_module(module: rast.Module, test_mode: bool = False) -> rast.Mo
     try:
         module = monomorphize(module)
     except GenericInferError as e:
-        # `f(args)` whose args don't determine f's T (AGAST #1982).
+        # `f(args)` whose args don't determine f's T.
         raise EmitError(str(e)) from None
     # Test mode (§17.1): the runner supplies `main`, so the file's own goes.
     if test_mode:

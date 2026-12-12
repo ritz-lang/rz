@@ -218,7 +218,7 @@ pub fn main() -> i32
     g.get() + 1
 """
 
-# R36's revisit (#4294) is the one exception: a concrete instantiation of a
+# R36's revisit is the one exception: a concrete instantiation of a
 # built-in target in the trait's file stands (`impl Display for Span<u8>`).
 SPAN_GENERIC = """\
 struct Span<T>

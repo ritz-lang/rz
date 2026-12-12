@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The release tier's seed cross-check (AGAST #5073).
+# The release tier's seed cross-check.
 #
 # Until Ritz deliberately diverges from ritz0, the two ways to build the
 # compiler must agree: the historical ritz0-seeded bootstrap and a

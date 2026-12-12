@@ -393,8 +393,8 @@ def test_bootstrap_uses_real_target_and_keeps_ritzlib_objects(fake, tmp_path):
     assert make_log.count("distclean") >= 2
 
 
-# Spawns shellcheck (AGAST #4264); the pinned one, which fails rather than
-# skips when it is missing (AGAST #4360).
+# Spawns shellcheck; the pinned one, which fails rather than
+# skips when it is missing.
 @pytest.mark.integration
 def test_shellcheck_clean():
     r = subprocess.run(

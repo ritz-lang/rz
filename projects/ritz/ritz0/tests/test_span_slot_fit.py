@@ -53,7 +53,7 @@ def test_borrow_fits_span(site, shape):
 @pytest.mark.parametrize("held, expr, says", [
     # A bare array is a value: `a` doesn't fit (the spec's own words).
     ("[3]u8", "a", "a value doesn't fit a reference slot"),
-    # The element must be the Span's: no conversion (LARB R5, AGAST #2781).
+    # The element must be the Span's: no conversion (LARB R5).
     ("[3]i8", "@a", "an array only fits a slot of the same element type"),
     ("Vec<i32>", "@a", "expected Span<u8>, got @Vec<i32>"),
     # A Vec by value is not a borrow of one.

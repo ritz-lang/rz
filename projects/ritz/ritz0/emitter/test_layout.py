@@ -94,7 +94,7 @@ def test_layout_methods_are_owned_by_layout_module():
     for name in LAYOUT_METHODS:
         fn = getattr(LayoutEmitter, name)
         assert fn.__qualname__ == f"LayoutEmitter.{name}", name
-        # The old class body no longer defines it (moved, not copied).
+        # The old class body does not define it (moved, not copied).
         assert name not in LLVMEmitter.__dict__, name
         assert getattr(LLVMEmitter, name) is fn, name
 

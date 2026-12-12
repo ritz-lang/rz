@@ -20,7 +20,7 @@ from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 
-# The #1939 repro: the guard must never be ignored.
+# The repro: the guard must never be ignored.
 GUARDED_MATCH = """\
 fn f(k: i64) -> i64
     match k

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The release tier's seeded build (AGAST #5074): a tree whose default seed is
+# The release tier's seeded build: a tree whose default seed is
 # a release (a v1.1 branch seeded by `ritz1-v1`) must bootstrap from that
 # release alone.  `RITZ0=false` makes any recipe that reaches for the Python
 # compiler fail the build, so a green run shows no Python compiler was used.

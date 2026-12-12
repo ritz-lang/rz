@@ -262,7 +262,7 @@ def test_the_value_was_really_zero_before_and_is_one_after_adding_else(tmp_path)
 
 
 # ---------------------------------------------------------------------------
-# AGAST #1435: operand positions. An operand's value is always consumed —
+# Operand positions. An operand's value is always consumed —
 # by the operator, the callee, the index, the cast — whatever statement the
 # expression sits in. So the walk descends into operands from EVERY statement,
 # including an `ExprStmt` and a function's tail, not only from the four
@@ -291,14 +291,14 @@ OPERAND_POSITIONS = {
         "    return x\n"
     ),
     # The expression is a statement, but its operand is still consumed.  Each
-    # stores its sum: a bare `*p + …` alone has no effect (LARB R64, #3491).
+    # stores its sum: a bare `*p + …` alone has no effect (LARB R64).
     "operand_of_an_expr_stmt": (
         "fn g(p: *i32, c: i32)\n"
         "    *p = *p + if c == 1\n"
         "        1\n"
         "    p[0] = 3\n"
     ),
-    # A procedure's tail is not a consuming statement (#1429's carve-out),
+    # A procedure's tail is not a consuming statement (a carve-out),
     # but an operand inside it is consumed.
     "operand_in_a_procedure_tail": (
         "fn g(p: *i32, c: i32)\n"
@@ -333,10 +333,10 @@ OPERAND_POSITIONS = {
 }
 
 
-# LARB R46a (AGAST #3429): a block can't open inside ( [ {, so the bracketed
-# operand positions #1435 pinned (call and method arguments, an index, a
+# LARB R46a: a block can't open inside ( [ {, so the bracketed
+# operand positions (call and method arguments, an index, a
 # parenthesised operand or cast, a struct-literal field, a parenthesised loop
-# condition) no longer reach the missing-else check: they are refused at the
+# condition) do not reach the missing-else check: they are refused at the
 # `if` when parsed. test_walker_reaches_every_operand_node keeps the walk's
 # reach into those nodes. Parse-level, so no compile per row.
 BRACKETED_POSITIONS = {

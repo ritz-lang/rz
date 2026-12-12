@@ -107,7 +107,7 @@ REJECTED = {
     # Safe at runtime, but only by reasoning about the comparison. Pinned as
     # rejected on purpose: the rule does not do range analysis on conditions.
     "if_bounded_by_comparison": "let n: i32 = if five() < 255 then five() else 255",
-    # AGAST #1445: a literal arm takes the slot's type, but its sibling keeps
+    # A literal arm takes the slot's type, but its sibling keeps
     # its own: an i32 arm into a u8 is still a narrowing.
     "if_literal_arm_beside_wider": "let n: u8 = if x > 0 then x else 1",
     "match_literal_arm_beside_wider": ("let n: u8 = match o\n"
@@ -117,13 +117,13 @@ REJECTED = {
     # Below an operator an if's arms are not the slot's: the `*` ran at 64
     # bits, so the `/` result needs proof (there is none).
     "if_under_operator":         "let n: u8 = 2 * (if x > 0 then 200 else 100) / 4",
-    # AGAST #4219 (LARB R73): only `+ - * & | ^ <<` are congruent mod
+    # (LARB R73): only `+ - * & | ^ <<` are congruent mod
     # 2**width. `/`, `%` and `>>` are not, so the if below them keeps its
     # i64 arm and the narrowing stays unproven.
     "if_under_div":              "let n: i32 = (if x < 0 then x else 255) / 2",
     "if_under_mod":              "let n: i32 = (if x < 0 then x else 255) % 2",
     "if_under_shr":              "let n: i32 = (if x < 0 then x else 255) >> 2",
-    # AGAST #4082: an all-literal operand is one literal of its i64 value, so
+    # An all-literal operand is one literal of its i64 value, so
     # it takes the sibling's type only if that value fits it ...
     "all_literal_operand_too_big":   "let n: i32 = x ^ (1 << 40)",
     "all_literal_unary_too_big":     "let n: i32 = x & ~(1 << 40)",
@@ -143,7 +143,7 @@ def test_unprovable_narrowing_is_rejected(tmp_path, name):
         f"{name}: rejected, but not by the narrowing diagnostic:\n{r.stderr[-1500:]}")
 
 
-# These narrow too, but LARB R63 (#3488) rejects the RHS at compile time
+# These narrow too, but LARB R63 rejects the RHS at compile time
 # first: an invalid constant expression is a located error of its own, and the
 # narrowing check never runs.  They stay here so the row's source is still
 # covered, with the diagnostic it really gets.
@@ -188,7 +188,7 @@ def test_diagnostic_names_both_types_suggests_as_and_is_located(tmp_path):
 # --------------------------------------------------------------------------
 
 ACCEPTED = {
-    # Load-bearing control from #1393's acceptance list.
+    # Load-bearing control from the acceptance list.
     "plain_literal_fits":        "let n: i32 = 5",
     "explicit_cast":             "let n: i32 = big() as i32",
     "var_explicit_cast":         "var n: i32 = big() as i32",
@@ -209,13 +209,13 @@ ACCEPTED = {
                                   "        RGB => 1\n"
                                   "        BGR => 2"),
     "if_constant_arms":          "let n: u8 = if x > 0 then 1 else 0",
-    # AGAST #1445: a literal arm is the slot's type, so it doesn't widen the
+    # A literal arm is the slot's type, so it doesn't widen the
     # if past its other arm (the 39_time / 36_timeout shapes).
     "if_literal_arm_takes_slot": "let n: i32 = if x < 255 then x else 255",
     "if_arith_arm_and_literal":  "let n: i32 = if x - 1 < 255 then x - 1 else 255",
     "if_negative_literal_arm":   "var n: i32 = if x > 0 then -1 else x",
     "if_nested_literal_arms":    "let n: i32 = if x < 0 then 0 else if x > 9 then 9 else x",
-    # AGAST #4219 (LARB R73): `x op= v` is `x = x op v`, so the if sits under
+    # (LARB R73): `x op= v` is `x = x op v`, so the if sits under
     # the operator. When every operator from the slot down to the if is
     # congruent mod 2**width, the arms are still consumed at the slot's
     # width, and typing them there cannot change a bit the store keeps.
@@ -239,7 +239,7 @@ ACCEPTED = {
     # of a followed if is not a value at the slot's width (its IR is pinned
     # in test_literal_type_context.py).
     "add_if_with_comparison":    "let k: i32 = x + (if x < 255 then x else 255)",
-    # AGAST #4082: an all-literal operand (`0 - 1`, `~63`) is one literal and
+    # An all-literal operand (`0 - 1`, `~63`) is one literal and
     # takes its sibling's type (R21), as `x ^ -1` does: no i64 to narrow.
     "all_literal_operand":       "let n: i32 = x ^ (0 - 1)",
     "all_literal_unary_operand": "let n: i32 = x & -(1 + 1)",

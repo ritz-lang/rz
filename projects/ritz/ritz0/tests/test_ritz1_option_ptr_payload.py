@@ -49,7 +49,7 @@ pytestmark = pytest.mark.integration
 # case costs").
 # Each program is linked alone (no ritzlib objects), so none imports
 # ritzlib.io: through it ritzlib.errno is in scope, and a print then calls
-# errno_check for its value (AGAST #4962).  print is a builtin; it needs no
+# errno_check for its value.  print is a builtin; it needs no
 # import.
 RUNS = {
     # The ticket's repro, less its `import ritzlib.io` (above).

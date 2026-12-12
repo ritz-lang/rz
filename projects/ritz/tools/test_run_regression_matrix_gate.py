@@ -157,9 +157,9 @@ def test_every_fn_level_matrix_entry_names_a_real_unit():
 
 
 # ---------------------------------------------------------------------------
-# AGAST #1371 — the matrix used to call only fns[0], the FIRST [[test]] fn in
-# each file, out of a hardcoded list of 53 files: 53 of 560 test fns executed.
-# Everything below pins the replacement: every fn runs, files are discovered,
+# The matrix calls every [[test]] fn in each file, not only fns[0] (the FIRST
+# one), and files are discovered, not listed by hand.
+# Everything below pins that: every fn runs, files are discovered,
 # and a floor fails the gate if what ran is less than what is on disk.
 # ---------------------------------------------------------------------------
 
@@ -188,7 +188,7 @@ fn main() -> i32
 
 
 # THREE_FNS with its main gone: the shape every corpus file must have, since
-# a main beside [[test]] fns is stripped unseen (AGAST #4043).
+# a main beside [[test]] fns is stripped unseen.
 THREE_FNS_NO_MAIN = THREE_FNS[:THREE_FNS.index("fn main(")]
 
 
@@ -355,7 +355,7 @@ def test_floor_accepts_a_main_driven_file():
     """A file with no [[test]] fn runs its main whole: that main is compiled."""
     src = "fn main() -> i32\n    0\n"
     assert matrix.floor_violations({"t": src}, {"ritz1_bootstrap": _results(**{"t::main": "pass"})}) == []
-    # #204: a Span main is `pub` (test_level18's shape).
+    # a Span main is `pub` (test_level18's shape).
     src = "pub fn main(args: Span<StrView>) -> i32\n    0\n"
     assert matrix.floor_violations({"t": src}, {"ritz1_bootstrap": _results(**{"t::main": "pass"})}) == []
     assert matrix.strip_main("fn f() -> i32\n    1\n\n" + src) == "fn f() -> i32\n    1\n"

@@ -88,7 +88,7 @@ def _emit(compiler, path, ll, work):
     if compiler == "ritz0":
         return run_ritz0([str(path), "-o", str(ll)], cwd=work, env=env, timeout=300)
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     return subprocess.run([str(binary), str(path), "-o", str(ll)], cwd=work, env=env,
                           capture_output=True, text=True, timeout=300)
@@ -106,7 +106,7 @@ def test_a_numbered_field_of_a_struct_is_refused_at_it(tmp_path, compiler, name)
     src, where, field = _program(name)
     at = tuple(map(int, where.split(":")))
     got = batching.refused(compiler, src, _batch_compile, at=at)
-    if got is not None:  # AGAST #2806: this row's diagnostics from its chunk's batch
+    if got is not None:  # This row's diagnostics from its chunk's batch
         out, where = got
     else:
         batching.per_row()

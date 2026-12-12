@@ -107,7 +107,7 @@ def test_a_generic_instance_is_judged_at_the_source_level(tmp_path, capsys):
     assert ll.exists()
 
 
-# A `name:& T` slot is physically a pointer (AGAST #3034), so a fn with one
+# A `name:& T` slot is physically a pointer, so a fn with one
 # fits a `fn(@T)` slot (test_ritz1_borrow_array.py's fn_value row).
 LENT_AS_VALUE = ("fn f(a:& [2]i32) -> i32\n    return a[1]\n\n"
                  "fn main() -> i32\n    let h: fn(@[2]i32) -> i32 = f\n"
@@ -128,9 +128,9 @@ def test_a_lent_slot_still_needs_its_pointee(tmp_path, capsys):
 
 
 # A fn reading a `[2]i32` called through a pointer to another array reads
-# that array as a `[2]i32` (AGAST #4278): its slot is another array type, a
+# that array as a `[2]i32`: its slot is another array type, a
 # `:&` one or a plain `@` one alike, as a direct call `f(@b)` refuses it on
-# all three compilers (ritz1_bootstrap and ritz1: FN_SLOT_REFUSED, #4310).
+# all three compilers (ritz1_bootstrap and ritz1: FN_SLOT_REFUSED).
 OTHER_ARRAY = [("fn(@[3]i32)", "var b: [3]i32 = [1, 3, 5]"),
                ("fn(@[2]i64)", "var b: [2]i64 = [1, 3]"),
                ("fn(@[2]u32)", "var b: [2]u32 = [1, 3]"),
@@ -241,8 +241,8 @@ def test_other_pointees_still_differ(tmp_path):
     assert r.returncode != 0 and "Type error: " in r.stderr, r.stdout + r.stderr
 
 
-# LARB R79: any async fn's generated future (an unspellable `u$Future`, AGAST
-# #3606) fits a reference to a `Future`, at a user fn's `@&Future` param too,
+# LARB R79: any async fn's generated future (an unspellable `u$Future`)
+# fits a reference to a `Future`, at a user fn's `@&Future` param too,
 # not just `future_poll`'s (test_async_future_ref's named_future_and_unit_fn).
 DRIVE = "fn drive(f: @&Future) -> i32\n    var n: i32 = 1\n    while !future_poll(f)\n        n = n + 1\n    n\n\n"
 
@@ -264,12 +264,12 @@ def test_another_struct_is_no_future(tmp_path):
 
 
 # A fn value is judged against the fn-typed slot it lands in, on all three
-# compilers, in ritz0's words and at ritz0's place (AGAST #4310): the same
+# compilers, in ritz0's words and at ritz0's place: the same
 # arity, each param fitting as `_types_compatible`'s FnType branch rules it
-# (a `:&` param fits a `@T` / `@&T` / `*T` slot; arrays agree, #4278) and a
+# (a `:&` param fits a `@T` / `@&T` / `*T` slot, arrays agree) and a
 # return that fits.  ritz1_bootstrap and ritz1 judged none: each row below
-# compiled there, and the array rows read a `[3]i32` as a `[2]i32`.  #4324
-# gave ritz1's AST what it was missing: a global's fn signature and a fn
+# compiled there, and the array rows read a `[3]i32` as a `[2]i32`.  ritz1's AST
+# lacked a global's fn signature and a fn
 # type's `-> *T` / `-> @T` pointee.
 TWO = "fn f(a: i32, b: i32) -> i32\n    a\n\n"
 FN_SLOT_REFUSED = {
@@ -307,7 +307,7 @@ FN_SLOT_REFUSED = {
     "let_global_value": ("var g_h: fn(i32) -> i32 = null\n\n"
                          "fn main() -> i32\n    let h: fn(i32, i32) -> i32 = g_h\n    0\n",
                          4, 5, "cannot initialize fn(i32, i32) -> i32 with fn(i32) -> i32"),
-    # AGAST #4324: a fn type's `-> *T` / `-> @T` return names its pointee, so
+    # A fn type's `-> *T` / `-> @T` return names its pointee, so
     # the slot spells and judges it as a named fn's does.
     "let_ptr_return": ("fn f(a: i32, b: i32) -> *u8\n    null\n\n"
                        "fn main() -> i32\n    let h: fn(i32) -> *u8 = f\n    0\n",
@@ -327,8 +327,8 @@ FN_SLOT_REFUSED = {
     "tail": (TWO + "fn pick() -> fn(i32) -> i32\n    f\n\nfn main() -> i32\n    0\n",
              5, 5, "block expression has type fn(i32, i32) -> i32, expected fn(i32) -> i32"),
 }
-# A call through the slot passes and reads exactly the slot's types (AGAST
-# #6249): a return of another type, none for some or some for none, or a
+# A call through the slot passes and reads exactly the slot's types:
+# a return of another type, none for some or some for none, or a
 # param of another width or signedness is refused, as is a `-> Result<..>`
 # fn in a `fn(..)` slot, which the call gives no sret pointer to write.
 WIRE = "fn f(a: u64, b: u32){}\n    {}\n\n"
@@ -378,7 +378,7 @@ for _param in ("a:& [2]i32", "a: @[2]i32"):
 # spelled either way.
 FN_SLOT_ACCEPTED = {
     "lent_as_ref": LENT_AS_VALUE,
-    # AGAST #4324: the shapes the two captures above must keep accepting.
+    # The shapes the two captures above must keep accepting.
     "global_fits": ("var g_h: fn(i32) -> i32 = null\n\n"
                     "fn f(a: i32) -> i32\n    a\n\n"
                     "fn main() -> i32\n    let j: fn(i32) -> i32 = g_h\n    g_h = f\n    0\n"),
@@ -415,7 +415,7 @@ def _compile_with(request, compiler, tmp_path, source):
     else:
         request.getfixturevalue("ritz1_bin")
         binary = RITZ_ROOT / "ritz1" / "build" / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         cmd = [str(binary), "a.ritz", "-o", "a.ll"]
     r = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True, timeout=300, check=False,

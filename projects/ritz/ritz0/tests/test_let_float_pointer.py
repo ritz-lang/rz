@@ -62,7 +62,7 @@ FORMS = {
                     "    return a as i32\n\n"
                     "fn main() -> i32\n"
                     "    return f(1)\n", 3, 41),
-    # AGAST #3892: no float slot, but an arm is a float: the pointer arm is
+    # No float slot, but an arm is a float: the pointer arm is
     # refused on either side of it (ritz1 called the pointer-first form an
     # "integer" arm), as LARB R43 refuses an integer arm.
     "noslot_if_else": ("fn f(n: i64) -> i32\n"
@@ -77,7 +77,7 @@ FORMS = {
                        "    return a as i32\n\n"
                        "fn main() -> i32\n"
                        "    return f(1)\n", 3, 27),
-    # AGAST #3892: an arm's own pointer `let`, its tail, with no float arm
+    # An arm's own pointer `let`, its tail, with no float arm
     # beside it: read off the `let`, which is out of scope at the slot.
     "arm_block_local": ("fn f(n: i64) -> i32\n"
                         "    let a: f64 = match n\n"
@@ -88,12 +88,12 @@ FORMS = {
                         "    return a as i32\n\n"
                         "fn main() -> i32\n"
                         "    return f(1)\n", 5, 13),
-    # AGAST #3892: every float slot Sema visits, not only a let's: a return.
+    # Every float slot Sema visits, not only a let's: a return.
     "return_slot": ("fn g(p: *u8) -> f64\n"
                     "    p\n\n"
                     "fn main() -> i32\n"
                     "    return g(c\"x\") as i32\n", 2, 5),
-    # AGAST #4199: ritz0's other no-slot merge (a match) and its other
+    # ritz0's other no-slot merge (a match) and its other
     # return paths (a statement, and a `return` arm), each its own check.
     "noslot_match": ("fn f(n: i64) -> i32\n"
                      "    let p: *u8 = c\"x\"\n"
@@ -123,7 +123,7 @@ FORMS = {
                    "        _ => 1.5\n\n"
                    "fn main() -> i32\n"
                    "    return g(1, c\"x\") as i32\n", 3, 21),
-    # AGAST #4200: a pattern binding's pointer payload, which ritz1 knew only
+    # A pattern binding's pointer payload, which ritz1 knew only
     # as bool / int / unsure, so it converted the pointer.
     "pattern_binding": ("fn f(o: Option<*u8>) -> i32\n"
                         "    let a: f64 = match o\n"
@@ -151,11 +151,10 @@ FORMS = {
                                   "    return f(N)\n", 7, 17),
 }
 
-# ritz1_bootstrap and ritz1: forms with no located refusal yet (none since
-# AGAST #3626).
+# ritz1_bootstrap and ritz1: forms with no located refusal yet (none).
 RITZ1_GAPS = {}
 
-# ritz0: forms it doesn't refuse yet (none since AGAST #4199, which refused
+# ritz0: forms it doesn't refuse yet (none, since it refuses
 # the no-slot merges and returns that compiled to IR clang rejects).
 RITZ0_GAPS = {}
 
@@ -168,7 +167,7 @@ def _compile(compiler, tmp_path, source):
     if compiler == "ritz0":
         return run_ritz0([str(src), "-o", str(ll)], cwd=tmp_path, env=env, timeout=300)
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     return subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=tmp_path, env=env,
                           capture_output=True, text=True, timeout=300)

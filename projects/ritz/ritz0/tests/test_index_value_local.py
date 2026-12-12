@@ -145,7 +145,7 @@ VECS = """\
     v.push(b)
 """
 # Element (1, 1) of `v`, read back without `[]`.  `a` and `b` are moved into
-# `v` (#2159), so read the buffer through the element `v[1]`, not through `b`.
+# `v`, so read the buffer through the element `v[1]`, not through `b`.
 VECS_BACK = "*((*(v.data + 1)).data + 1)"
 NESTED_READS = {
     "read": ("    return v[1][1]\n", 20),
@@ -173,7 +173,7 @@ def an_element_of_an_element_writes(op):
     return Run(program, want)
 
 
-# `p[1][1]` through a pointer or reference: #2440's NESTED rows, and their stores.
+# `p[1][1]` through a pointer or reference: the NESTED rows, and their stores.
 THROUGH = """\
 fn f(p: {spelled}Vec<Vec<i32>>) -> i32
 {body}
@@ -200,7 +200,7 @@ def an_element_of_an_element_through_a_pointer_writes(kind):
 
 
 # A by-value parameter is a local of its own: a Vec owns what it is given, so
-# `f` hands it back and main reads the store through it (#2159); a Span is a
+# `f` hands it back and main reads the store through it; a Span is a
 # view of the caller's array, so the store lands where the caller looks.
 @case(box=["Vec", "Span"])
 def a_by_value_parameter_indexes(box):
@@ -216,8 +216,8 @@ def a_by_value_parameter_indexes(box):
     return Run(program, 29)
 
 
-# An array of Vecs is #2329's base, `a[1][1]`; a Vec in a field is `h.v[1]`, also
-# #2329's.  Neither is this rule's, and each keeps working as it did.
+# An array of Vecs is the base, `a[1][1]`; a Vec in a field is `h.v[1]`, also
+# a base.  Neither is this rule's, and each keeps working as it did.
 @case()
 def an_array_still_indexes_as_an_array():
     body = "    var a: [3]i32 = [10, 20, 30]\n    a[1] = 7\n    a[2] += 2\n    return a[1] + a[2]\n"
@@ -258,7 +258,7 @@ def an_int_element_is_not_a_condition():
 
 
 # A slice of the value keeps its own lowering: `v[1..3]` isn't an element.  The
-# slice itself is test_slice_value_local.py's (#2451).
+# slice itself is test_slice_value_local.py's.
 @case()
 def a_slice_of_a_span_is_not_an_element():
     _, _, setup, _ = SCALARS["Span"]
@@ -292,7 +292,7 @@ def an_element_that_points_at_a_vec_indexes(op):
 
 
 
-# Not places, and not taken as one.  Loud on all three, but not located: #2452.
+# Not places, and not taken as one.  Loud on all three, but not located.
 # `(*v)[1]` derefs a value: under a looser guard ritz1 read element 1 from it.
 NOT_PLACES = {
     "deref_of_a_value": (SCALARS["Vec"][2], "    return (*v)[1]\n"),
@@ -314,7 +314,7 @@ def test_not_a_place_is_not_taken(compile_with, name, compiler):
 
 # A Span this module never declared, the bare `{ ptr, i64 }` of `as_bytes()`, keeps
 # the read it had: there's no `.ptr` field to name.  (ritz0 failed to compile this
-# matrix test, test_issue_strview_as_bytes, on #2442's first cut.)
+# matrix test, test_issue_strview_as_bytes.)
 @case()
 def an_undeclared_span_still_reads():
     program = ("import ritzlib.strview\n\npub fn main() -> i32\n    let s: StrView = \"ABC\"\n"
@@ -323,7 +323,7 @@ def an_undeclared_span_still_reads():
 
 
 # The same read through a borrowed receiver: `as_bytes()` on an `@StrView` param,
-# bound to a local whose `.len` is read too (#3699 broke `b.len` in ritz0).
+# bound to a local whose `.len` is read too.
 @case()
 def a_borrowed_strview_as_bytes_reads():
     program = ("import ritzlib.strview\n\nfn f(s: @StrView) -> i64\n    let b = s.as_bytes()\n"

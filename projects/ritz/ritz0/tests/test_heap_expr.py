@@ -44,7 +44,7 @@ fn point_new(x: i64, y: i64) -> Point
 
 PROGRAMS = {
     # The ticket's repro: STDLIB_REFERENCE.md's `heap`-keyword block (in the
-    # ritzlib.box section since #3916 folded ritzlib.heap into box), which
+    # ritzlib.box section, where ritzlib.heap was folded into box), which
     # imports only ritzlib.box (malloc arrives through its plain import).
     "stdlib_reference": ("""\
 import ritzlib.box
@@ -137,10 +137,10 @@ pub fn main() -> i32
 }
 
 
-# One table per compiler (AGAST #4418): each case used to launch `build.py`
-# for its own package, paying a Python start and a cold build cache.  As rows,
+# One table per compiler: a case per `build.py` package
+# would pay a Python start and a cold build cache.  As rows,
 # every ritzlib module a chunk imports is compiled once per process per
-# compiler and linked onto the batch (test_table_rows.ritzlib_build, #3906);
+# compiler and linked onto the batch (test_table_rows.ritzlib_build);
 # a row that fails is still compiled again on its own and named.
 RUNS = [table_rows.Row(f"heap_expr[{name}]", table_rows.ALL, Run(*PROGRAMS[name]))
         for name in sorted(PROGRAMS)]

@@ -27,7 +27,7 @@ COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 # One imported fn per emit_extern_declarations branch: sret (>= 256 bytes),
 # struct return, i64, i32, void, and the concrete-signature declare for a
-# byval param (#1739) and a `-> [N]T` (#2302).
+# byval param and a `-> [N]T`.
 LIB = """\
 pub struct Huge
     data: [40]i64
@@ -94,7 +94,7 @@ def _emit(request, compiler: str, tmp_path: Path, src_text: str = SRC,
           extra: tuple = ()) -> str:
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     (tmp_path / "r1985lib.ritz").write_text(LIB)
     src = tmp_path / "t.ritz"

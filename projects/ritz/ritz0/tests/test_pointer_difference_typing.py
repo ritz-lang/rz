@@ -91,7 +91,7 @@ def test_pointer_arithmetic_refused(name):
     assert types(REFUSED[name]) != []
 
 
-# ---- every compiler (AGAST #4657) -------------------------------------------
+# ---- every compiler -------------------------------------------
 #
 # The same rule on ritz0, ritz1_bootstrap and ritz1, located at the operand
 # that has no arithmetic.  ritz1 lowered each REFUSED row (`a * 2` as a

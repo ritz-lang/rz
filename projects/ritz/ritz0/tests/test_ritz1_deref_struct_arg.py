@@ -147,8 +147,8 @@ ROWS = [
 
 
 # Control: `*q` of an `@i64` into a single-field struct (`Vec<M>.push`, M a
-# newtype over i64) is an integer, refused since LARB R47 (#3389, #3390): it
-# used to take the newtype box.  Only a struct pointee is a struct value, so a
+# newtype over i64) is an integer, refused since LARB R47: it
+# does not take the newtype box.  Only a struct pointee is a struct value, so a
 # guard that passed every deref through fails this and not the matrix.
 NEWTYPE = """\
 import ritzlib.gvec

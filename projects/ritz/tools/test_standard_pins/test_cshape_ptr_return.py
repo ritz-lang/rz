@@ -36,7 +36,7 @@ RITZLIB = Path(__file__).resolve().parent.parent.parent / "ritzlib"
 PINS: dict[str, tuple[int, int]] = {
     "box.ritz": (0, 1),
     "cstr.ritz": (0, 1),
-    "gvec.ritz": (1, 3),     # as_str is #4688's
+    "gvec.ritz": (1, 3),     # as_str
     "iovec.ritz": (0, 1),
     "memory.ritz": (0, 11),
     "span.ritz": (0, 2),

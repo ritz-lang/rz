@@ -62,7 +62,7 @@ def _fn_names(module):
 
 # A built-in-shaped generic `Vec<T>` with the impl its methods are (ritzlib's
 # `impl<T> Vec<T>` wraps vec_len<T>), so a parse-only module exercises
-# monomorph's `v.len()`.  A UFCS fn alone typed it until LARB R66 (#3496).
+# monomorph's `v.len()`.  A UFCS fn alone typed it until LARB R66.
 VEC = """
 struct Vec<T>
     data: *T
@@ -110,9 +110,9 @@ GENERIC_ROWS = [
 
 SLOT = "\nenum Slot<T>\n    Full(T)\n    Empty\n"
 
-# A generic user enum's variant constructor is typed at its instance (AGAST
-# #4057), by monomorph's rule for an untyped let's value (#2927): written
-# args, else the fn's return type when it is an instance of the enum (#2430),
+# A generic user enum's variant constructor is typed at its instance,
+# by monomorph's rule for an untyped let's value: written
+# args, else the fn's return type when it is an instance of the enum,
 # else what the payload binds (§4.4).  Unbound, it stays bare: monomorph
 # reports that, located.  (fn return type, let value, its type)
 VARIANT_ROWS = [
@@ -125,7 +125,7 @@ VARIANT_ROWS = [
     # the return-type rule is an untyped let's: a scrutinee's payload binds
     ("Slot<u8>", "match Full(7 as i32)\n        _ => 0", "Slot<i32>"),
     # as monomorph binds: `@n` as a pointer (mangled `ptr_`), and a tuple
-    # literal, or a name bound to one, as nothing (#3064)
+    # literal, or a name bound to one, as nothing
     ("i32", "Full(@n)", "Slot<*u16>"),
     ("i32", "Full(t)", "Slot"),
 ]
@@ -329,7 +329,7 @@ fn main() -> i32
 
 # A built-in Option / Result the checker doesn't declare (the emitter
 # instantiates it): its variant's payload is the scrutinee's type arg all the
-# same -- Some and Ok take T, Err takes E (AGAST #4099).
+# same -- Some and Ok take T, Err takes E.
 BUILTIN_VARIANT_ROWS = [
     ("Result<i32, Vec<u16>>", "Ok(x)", "i32"),
     ("Result<i32, Vec<u16>>", "Err(x)", "Vec<u16>"),

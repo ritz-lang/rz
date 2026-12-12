@@ -171,7 +171,7 @@ pub fn main() -> i32
         E.B => 3
         E.C => 2
 """,
-    # f32 / f64: the same store, #1668's, covered by the same arm.
+    # f32 / f64: the same store, covered by the same arm.
     "f64_literal": """\
 fn w(r:& f64)
     r = 3.0
@@ -196,7 +196,6 @@ pub fn main() -> i32
         return 9
     p.x as i32
 """,
-    # AGAST #2994, once #1668's.
     "bool_literal": """\
 fn w(r:& bool)
     r = true
@@ -208,7 +207,7 @@ pub fn main() -> i32
         return 3
     1
 """,
-    # AGAST #1668: each READS a `:&` float too, which binds as a float local.
+    # Each READS a `:&` float too, which binds as a float local.
     "f32_from_borrow": """\
 fn w(r:& f32, v:& f32)
     r = v

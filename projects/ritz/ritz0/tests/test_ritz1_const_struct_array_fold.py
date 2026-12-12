@@ -86,7 +86,7 @@ pub fn main() -> i32
 # Every integer width, a negative needing the high word, a bool, and a string
 # field beside them: each field keeps its own value and slot.  `0xFFFF + 18`
 # (wrapping to the u16 17) and
-# `!0` are folded, not literal (AGAST #3650).
+# `!0` are folded, not literal.
 WIDTHS = """\
 struct Q
     a: i8
@@ -109,7 +109,7 @@ pub fn main() -> i32
     return (T[0].a + 6) as i32
 """
 
-# AGAST #3669: a struct-typed field of an element.  ritz1 emitted the nested
+# A struct-typed field of an element.  ritz1 emitted the nested
 # literal as `i64 0`, which clang rejects.
 NESTED = """\
 struct I

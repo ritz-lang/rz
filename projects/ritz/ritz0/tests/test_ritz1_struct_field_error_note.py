@@ -38,7 +38,7 @@ COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 pytestmark = pytest.mark.integration
 
-# The ticket's program: a dotted field type (#2215).  `fn main` after it must
+# The ticket's program: a dotted field type.  `fn main` after it must
 # still parse, so the struct is the only dropped item.
 DOTTED = """\
 import ritzlib.sys
@@ -65,7 +65,7 @@ def _stderr(compiler, tmp_path, src):
     path = tmp_path / "f.ritz"
     path.write_text(src)
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     env = dict(os.environ, RITZ_PATH=f"{RITZ_ROOT}:{tmp_path}")
     proc = subprocess.run([str(binary), str(path), "-o", str(tmp_path / "f.ll")],

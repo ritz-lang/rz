@@ -105,7 +105,7 @@ fn main() -> i32
 # --- item 4: qualified enum pattern `E.V =>` -----------------------------------
 
 QUALIFIED_PATTERN = {
-    # #1530's repro shape: qualified unit variant arms and a wildcard.
+    # The repro shape: qualified unit variant arms and a wildcard.
     "qualified_unit_pattern": (
         """\
 enum Mode
@@ -125,8 +125,8 @@ fn main() -> i32
         42,
     ),
     # angelo's other site binds a payload: `ParsedGlyph.Simple(outline) =>`,
-    # over a user enum with a payload variant (laid out by ritz1 since
-    # AGAST #1797; it was `{ i8 }`, with no payload slot).
+    # over a user enum with a payload variant (laid out by ritz1 with
+    # a payload slot, not `{ i8 }`).
     "qualified_payload_pattern": (
         """\
 enum Opt
@@ -168,7 +168,7 @@ fn main() -> i32
 FULL_SLICE = {
     # A Vec full slice is a COPY (ritz0: vec_slice<T>(&v, 0, len)): pushing
     # onto it leaves the original alone.  3 * 10 + 2.  (`s` is annotated:
-    # an un-annotated local from a method call loses its type, #1798.)
+    # an un-annotated local from a method call loses its type.)
     "full_slice_vec_copy": (
         """\
 import ritzlib.memory
@@ -216,7 +216,7 @@ fn main() -> i32
     ),
 }
 
-# --- colon slices `a[lo:hi]`, `a[:hi]`, `a[lo:]` (AGAST #3766) -------------------
+# --- colon slices `a[lo:hi]`, `a[:hi]`, `a[lo:]` -------------------
 # ritz0's colon slice (ritz_ast.Slice) is `a[lo..hi]` with a missing end taken
 # as 0 / `a.len()`.  ritz1 parsed only `a[:]`, so ritzlib/tests/
 # test_slice_syntax.ritz failed whole (0/13) under ritz1.
@@ -290,12 +290,12 @@ fn main() -> i32
     ),
 }
 
-# --- AGAST #3803: slicing a Vec / String held in a struct field ------------------
+# --- slicing a Vec / String held in a struct field ------------------
 #
 # ritz1 rewrote `v[lo..hi]` into `v.slice(lo, hi)` only for a local `v`, so
 # `h.v[2..4]` stayed an index and was refused: "this can't be sliced".  Each row
 # is a separate receiver shape the rewrite resolves, in range (`h.v[2..4]`) and
-# colon (`h.v[2:]`, #3766) syntax; `h.v[:]` already lowered to a method call
+# colon (`h.v[2:]`) syntax; `h.v[:]` already lowered to a method call
 # and guards that path.
 
 MEMBER_SLICE_PRELUDE = """\
@@ -418,7 +418,7 @@ fn main() -> i32
 """,
         76,
     ),
-    # AGAST #3823: a field holding a POINTER or reference to the collection
+    # A field holding a POINTER or reference to the collection
     # slices through it, as a pointer local does (R9 rule 2).  ritz0 passed
     # the field's address (a `Vec$i64**`) and llvmlite threw; ritz1 refused
     # it.  The field is `make()`'s [0, 10, 20, 30, 40, 50].  [20, 30]:
@@ -527,15 +527,15 @@ def _check(code: int, name: str) -> None:
     assert code == want, f"{name}: exit {code}, want {want}"
 
 
-# The eight parametrised groups above are one table per compiler (AGAST
-# #4418): each case used to compile, link and run its own program, and a
+# The eight parametrised groups above are one table per compiler: a case
+# alone would compile, link and run its own program, and a
 # package for the ones that import ritzlib.  As rows they are batched
-# (AGAST #2806) and every ritzlib module a chunk imports is compiled once per
-# process per compiler (#3906).  A row keeps its old parametrised id, and a
+# and every ritzlib module a chunk imports is compiled once per
+# process per compiler.  A row keeps its old parametrised id, and a
 # failure names it.  Coverage is unchanged:
 #   ritz0           PROGRAMS (the oracle) + MEMBER_SLICE
 #   ritz1           PROGRAMS + MEMBER_SLICE
-#   ritz1 MEMBER_SLICE (only the #3803 slice tests ran it before)
+#   ritz1 MEMBER_SLICE
 ALL_PROGRAMS = {**PROGRAMS, **MEMBER_SLICE}
 
 

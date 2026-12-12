@@ -64,7 +64,7 @@ fn main() -> i32
     var n: i32 = 0
 """
 
-# What `for w in <it>` walks.  A Vec is move-only (AGAST #2159), so the two
+# What `for w in <it>` walks.  A Vec is move-only, so the two
 # loops over a bare Vec borrow it instead of moving it on the first pass.
 ITERABLES = {
     "vec": "@ws",

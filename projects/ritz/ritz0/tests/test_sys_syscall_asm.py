@@ -53,7 +53,7 @@ def _sys_ll_o2(request, compiler: str, tmp_path: Path) -> str:
     else:
         request.getfixturevalue("ritz1_bin")
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary), str(SYS_RITZ), "-o", str(ll)], cwd=tmp_path, env=env,
                               capture_output=True, text=True, timeout=300)

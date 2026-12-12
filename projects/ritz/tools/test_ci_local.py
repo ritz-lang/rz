@@ -39,8 +39,8 @@ import check_test_budget  # noqa: E402
 import ci_local  # noqa: E402
 from case_table import assert_rows  # noqa: E402
 
-# main.yml's build-all step: the gate's -j when run-gate.sh sets RZ_GATE_JOBS
-# (AGAST #4971), else rz.toml's [build] max_jobs.
+# main.yml's build-all step: the gate's -j when run-gate.sh sets RZ_GATE_JOBS,
+# else rz.toml's [build] max_jobs.
 BUILD_ALL = './rz build --all ${RZ_GATE_JOBS:+-j "$RZ_GATE_JOBS"}'
 
 
@@ -49,7 +49,7 @@ BUILD_ALL = './rz build --all ${RZ_GATE_JOBS:+-j "$RZ_GATE_JOBS"}'
 # RITZ_CAS_STATS_LOG in os.environ for its steps (right for a gate process).
 # In a test that meant gc() on the machine's shared ~/.cache/ritz/cas, run
 # concurrently by every xdist worker while other workers' builds read from it,
-# and a stats log leaked into the rest of the session (AGAST #2792).
+# and a stats log leaked into the rest of the session.
 # --------------------------------------------------------------------------
 
 @pytest.fixture(autouse=True)
@@ -198,7 +198,7 @@ jobs:
 
 
 # --------------------------------------------------------------------------
-# AGAST #1802: fail-fast, per-step timing, ritz1 built before pytest
+# fail-fast, per-step timing, ritz1 built before pytest
 # --------------------------------------------------------------------------
 
 THREE_STEPS = """\
@@ -277,7 +277,7 @@ def test_final_timing_table_lists_every_step_run(three_steps, capsys):
 
 
 # --------------------------------------------------------------------------
-# AGAST #1897: --skip <step>, so run-gate's up-front smoke is not repeated.
+# --skip <step>, so run-gate's up-front smoke is not repeated.
 # --------------------------------------------------------------------------
 
 
@@ -401,13 +401,13 @@ def test_gate_runner_runs_build_all_test_all_and_bootstrap():
     cmd_line = next(line for line in text.splitlines() if line.startswith("CMD="))
     assert "${TOOLCHAIN_JOBS}" in cmd_line, cmd_line
     # The jobs that need a compiler but not this commit's compiler suites,
-    # with the toolchain job that builds it (AGAST #6103).
+    # with the toolchain job that builds it.
     compiler_line = next(line for line in text.splitlines()
                          if line.startswith("COMPILER_JOBS="))
     compiler_jobs = set(re.findall(r"--job ([A-Za-z0-9-]+)", compiler_line))
     assert compiler_jobs == {"build-all", "test-all", "tools-tests",
                              "toolchain"}, compiler_line
-    # The default job list: all four, concurrently (AGAST #5057, #5409).
+    # The default job list: all four, concurrently.
     jobs_line = next(line for line in text.splitlines()
                      if line.startswith("TOOLCHAIN_JOBS="))
     jobs = set(re.findall(r"--job ([A-Za-z0-9-]+)", jobs_line))
@@ -418,7 +418,7 @@ def test_gate_runner_runs_build_all_test_all_and_bootstrap():
     # The userland-only decision is the classifier's, and it is opt-out-able.
     assert 'compiler_scope.py" "$BASE"' in text, text
     assert "RZ_GATE_ALWAYS_BOOTSTRAP" in text, text
-    # A shared gate host may raise the suite's 10 s per-test bound (#5476).
+    # A shared gate host may raise the suite's 10 s per-test bound.
     assert "RZ_GATE_CASE_TIMEOUT_MS" in text, text
     assert "RITZ_TEST_CASE_TIMEOUT_MS" in text, text
     assert "--parallel" in cmd_line, cmd_line
@@ -433,10 +433,10 @@ def test_gate_runner_runs_build_all_test_all_and_bootstrap():
 
 
 # --------------------------------------------------------------------------
-# AGAST #1907: the gate must see CI's environment, not just CI's commands.
+# the gate must see CI's environment, not just CI's commands.
 #
-# #1805's gate passed and CI went red on the same commit: CI's
-# setup action (then install-toolchain) puts /usr/lib/llvm-21/bin on PATH (so `opt` and
+# An earlier gate passed and CI went red on the same commit: CI's
+# setup action puts /usr/lib/llvm-21/bin on PATH (so `opt` and
 # `llvm-as` exist), ci_local dropped that `uses:` step without a trace, and
 # TestIRVerification skipped locally instead of tripping the spawn guard.
 # Step `env:` (RITZ_VERIFY_IR=1) was dropped the same way.
@@ -546,7 +546,7 @@ def test_real_verify_ir_steps_carry_their_env():
 
 
 # --------------------------------------------------------------------------
-# AGAST #2141: the gate runs build-all AND bootstrap; a setup error is its
+# the gate runs build-all AND bootstrap; a setup error is its
 # own verdict, never folded into "failed" (1) or "passed" (0).
 # --------------------------------------------------------------------------
 
@@ -616,7 +616,7 @@ def test_setup_error_does_not_stop_fail_fast(tmp_path, monkeypatch, capsys):
 
 
 # --------------------------------------------------------------------------
-# AGAST #5057: --parallel runs the selected jobs in their own process groups,
+# --parallel runs the selected jobs in their own process groups,
 # concurrently (wall time = max, not sum), with --fail-fast across groups. A
 # fake two-job plan pins both halves: overlap, and a failure cancelling the
 # other group.
@@ -651,7 +651,7 @@ def _assert_two_jobs_overlap(tmp_path, monkeypatch):
 @pytest.mark.integration
 def test_parallel_runs_two_jobs_concurrently(tmp_path, monkeypatch, capsys):
     # Overlap, not wall time. The old `wall < 3.2` bound reddened on a loaded
-    # coordinator (AGAST #5390): a starved start pushed two genuinely
+    # coordinator: a starved start pushed two genuinely
     # concurrent jobs past it. Recorded timestamps have the same blind spot,
     # since enough skew makes a late start look sequential. The barrier has
     # no timing budget at all.
@@ -665,7 +665,7 @@ def test_parallel_runs_two_jobs_concurrently(tmp_path, monkeypatch, capsys):
 
 @pytest.mark.integration
 def test_parallel_overlap_holds_under_cpu_load(tmp_path, monkeypatch):
-    # #5390 regression: saturating the CPUs must not change the verdict. A
+    # Saturating the CPUs must not change the verdict. A
     # busy box can delay a start, but it cannot break a handshake between two
     # live processes.
     burners = [subprocess.Popen([sys.executable, "-c", "while True: pass"])
@@ -775,7 +775,7 @@ def test_parallel_with_one_job_stays_sequential(tmp_path, monkeypatch, capsys):
 
 
 # --------------------------------------------------------------------------
-# AGAST #5391: a test-budget breach is not a correctness failure.  The budget
+# a test-budget breach is not a correctness failure.  The budget
 # checker exits EXIT_BUDGET, so --fail-fast records it, keeps running the
 # other steps, and names it apart from a failed step in the summary.  Before
 # this, one breach cancelled build-all and every bootstrap correctness step,
@@ -910,7 +910,7 @@ def test_parallel_runs_each_job_in_its_own_checkout(tmp_path, monkeypatch, capsy
     # runners. In
     # one shared tree they race on build/: the b80146cd gate had build-all
     # rebuild harland.elf with ritz0 while bootstrap's boot asserted its
-    # manifest named ritz1, a red step neither job produces alone (#5057).
+    # manifest named ritz1, a red step neither job produces alone.
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-q")
@@ -950,7 +950,7 @@ def test_parallel_outside_git_names_the_shared_tree(tmp_path, monkeypatch, capsy
     assert "share the tree" in capsys.readouterr().out
 
 
-# AGAST #3624: pytest exits 3 too -- INTERNALERROR, a conftest or plugin
+# pytest exits 3 too -- INTERNALERROR, a conftest or plugin
 # crash. The ritz0 step passes it straight through (`pytest | tee` under
 # pipefail), so a crashed session read as "a missing tool", skipped
 # --fail-fast and ran the gate on for ~10 minutes.
@@ -1051,12 +1051,12 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/valet/test/test_static_conn.sh",
         "bash projects/valet/test/test_cli.sh",
         "python3 projects/ritz/tools/smoke_stack",
-        # ritz1's Harland ELF, the initramfs's /bin/ritz1 (#4959).
+        # ritz1's Harland ELF, the initramfs's /bin/ritz1.
         "./rz build ritz/ritz1",
-        # The OS image, built once per compiler (#5062); every boot below
+        # The OS image, built once per compiler; every boot below
         # consumes it read-only (SKIP_BUILD=1).
         "bash projects/indium/tools/build_os.sh",
-        # The tier1 step ends with its KVM boot (#4612; SKIP, exit 0, without
+        # The tier1 step ends with its KVM boot (SKIP, exit 0, without
         # /dev/kvm; exit 3 only for the same missing tools).
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_tier1_boot.sh kvm",
@@ -1167,12 +1167,11 @@ def test_the_ritz0_suite_loads_no_stray_plugins():
 
 
 # --------------------------------------------------------------------------
-# AGAST #3456 (LARB review/5 tooling F4): likely failures first.  10 of 18
-# red gates failed in "ritz0 unit tests", 550-674 s in, because that step
-# starts ~6 minutes into the gate.  ci_local now runs the files
+# Likely failures first: the ritz0 unit tests step starts ~6 minutes into
+# the gate, so a failure there would show late.  ci_local runs the files
 # tools/likely_tests.py picks (with the ritz1 build they need) before the
-# first step, --maxfail=1, and the full step --ignore's them: a likely failure
-# shows in minutes, and a green gate runs every test once, as before.
+# first step, --maxfail=1, and the full step --ignore's them: a likely
+# failure shows in minutes, and a green gate runs every test once.
 # --------------------------------------------------------------------------
 
 LIKELY_WF = """\
@@ -1229,7 +1228,7 @@ def likely(tmp_path, monkeypatch):
 
 
 GATE = ["--fail-fast", "--tier", "release", "--job", "build-all", "--job", "bootstrap"]
-# AGAST #5061: the train gate (the default tier) skips the release-only full
+# the train gate (the default tier) skips the release-only full
 # ritz0 step and runs its likely-first pre-pass alone.
 TRAIN_GATE = ["--fail-fast", "--job", "build-all", "--job", "bootstrap"]
 
@@ -1242,7 +1241,7 @@ def test_likely_files_run_first_with_their_build_then_the_rest(likely, capsys):
         "build", "pytest", "early", "pytest", "late"], likely.lines()
     # The pre-pass: only the likely files, stopping at the first failure; its
     # budget check judges files, not the suite.
-    # AGAST #3623: the files go in as --only-file, never as file arguments:
+    # the files go in as --only-file, never as file arguments:
     # pytest re-walks the whole directory once per file argument.
     assert ("ADDOPTS=[--maxfail=1 --only-file=test_a.py "
             "--only-file=emitter/test_b.py]") in first_pytest
@@ -1360,7 +1359,7 @@ def test_a_stale_cost_report_is_not_folded_in(likely, tmp_path, monkeypatch):
     assert set(seen) == {None}
 
 
-# AGAST #3623: a pre-pass whose costly files come last ends on a tail of
+# a pre-pass whose costly files come last ends on a tail of
 # their slow tests while the other workers idle.  The gate keeps the full
 # step's cost report on the host, and the next gate's pre-pass hands out its
 # files costliest first.
@@ -1426,7 +1425,7 @@ def test_a_full_step_without_a_fresh_report_keeps_the_last_history(
 
 
 # --------------------------------------------------------------------------
-# AGAST #5061: tiers.  The train gate (default) skips the release-only steps
+# tiers.  The train gate (default) skips the release-only steps
 # -- the full ritz0 unit suite and the seed checks -- and runs the ritz0
 # unit suite's likely-first pre-pass alone.  `--tier release` runs every step.
 # --------------------------------------------------------------------------
@@ -1531,7 +1530,7 @@ jobs:
 
 
 # --------------------------------------------------------------------------
-# AGAST #4027 (Aaron 2026-11-18): a gate that knows its base skips "ritz0 unit
+# A gate that knows its base skips "ritz0 unit
 # tests" when tools/ritz0_scope.py finds no change that can reach it.  Never
 # silently: the SKIPPED line names the inputs and the base.  No --diff-base
 # (CI on main) runs everything, and the decision itself is ritz0_scope's
@@ -1663,7 +1662,7 @@ def test_gate_runner_passes_its_base():
 
 
 # --------------------------------------------------------------------------
-# AGAST #4206: the two regression steps are scoped the same way, each by its
+# the two regression steps are scoped the same way, each by its
 # own measured read set (tools/ritz0_scope.py HARNESS, REGRESSION).
 # --------------------------------------------------------------------------
 
@@ -1757,8 +1756,8 @@ def test_the_gate_builds_every_package_under_ritz1():
     makefile = (ci_local.REPO_ROOT / "projects/ritz/Makefile").read_text()
     m = re.search(r"^build-all-ritz1:.*\n((?:\t.*\n)+)", makefile, re.M)
     assert m, "projects/ritz/Makefile has no build-all-ritz1 target"
-    for compiler in ("ritz1_bootstrap", "ritz1"):  # + AGAST #4317
-        # --all and nothing after it but the gate's -j (AGAST #4971).
+    for compiler in ("ritz1_bootstrap", "ritz1"):
+        # --all and nothing after it but the gate's -j.
         assert re.search(rf"\./rz build --all --compiler {compiler}( \$\(GATE_J\))?$",
                          m.group(1), re.M), (compiler, m.group(1))
 
@@ -1807,7 +1806,7 @@ def test_the_gate_tests_every_package_under_ritz1():
 
 
 # --------------------------------------------------------------------------
-# AGAST #5060: the harland boots are one scoped group.  One --diff-base
+# the harland boots are one scoped group.  One --diff-base
 # verdict governs every "Boot ..." step; without a base they all run.
 # --------------------------------------------------------------------------
 
@@ -1908,7 +1907,7 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
 
 
 # --------------------------------------------------------------------------
-# AGAST #5063 (G7) / #5064 (G8): the boot pool, its logs, and the
+# The boot pool, its logs, and the
 # likely-first pre-pass.  A synthetic workflow keeps the host's shape out of
 # the verdict; RZ_BOOT_POOL pins the width the spies assert.
 # --------------------------------------------------------------------------
@@ -2146,7 +2145,7 @@ def test_parallel_carries_the_boot_pool_and_boots_first(
 
 
 # --------------------------------------------------------------------------
-# One OS image per gate, built by ritz1 (AGAST #6107): build-all builds it,
+# One OS image per gate, built by ritz1: build-all builds it,
 # naming no compiler (build_os.sh's and os_out.sh's default is ritz1), and
 # every boot, the Tier-1 boot included, reads it in every tier.  The ritz0
 # image and its Tier-1 boot are compiler steps of the ritz0-os job, so a gate
@@ -2230,7 +2229,7 @@ def test_the_compiler_gate_verdict_asks_the_closure_only_for_auto_with_a_base(mo
 
 
 # --------------------------------------------------------------------------
-# AGAST #5901: `needs:`.  The bootstrap chain is a short `toolchain` job and
+# `needs:`.  The bootstrap chain is a short `toolchain` job and
 # jobs that `needs: toolchain`.  --parallel starts a job only once every job
 # it needs has passed, runs the jobs that wait on one job side by side, and
 # gives each running job a share of the host's -j and boot pool instead of
@@ -2284,7 +2283,7 @@ def test_needs_and_the_shares_of_the_host(tmp_path, monkeypatch):
     assert ci_local.gate_jobs_total() == 10
     monkeypatch.delenv("RZ_GATE_JOBS")
     assert ci_local.gate_jobs_total() == len(os.sched_getaffinity(0))
-    # Under every name a gate's parallelism reaches a tool (AGAST #4971).
+    # Under every name a gate's parallelism reaches a tool.
     assert ci_local.share_env(3) == {k: "3" for k in (
         "RZ_GATE_JOBS", "RITZ1_JOBS", "PYTEST_J", "RATCHETS_J", "REGRESSION_JOBS")}
     # Two jobs that boot at once split the host's pool by their boots, each
@@ -2321,7 +2320,7 @@ def test_the_handoff_script_refuses_what_it_cannot_hand_off(tmp_path):
         r = subprocess.run(["bash", str(script), *argv], cwd=repo, env={**base, **env},
                            capture_output=True, text=True)
         assert r.returncode == rc and says in r.stderr, (why, r.returncode, r.stderr)
-    # AGAST #6103: the native rz goes with the compilers, or every job that
+    # the native rz goes with the compilers, or every job that
     # runs `./rz` builds it again.
     build = repo / "projects/ritz/ritz1/build"
     build.mkdir(parents=True)
@@ -2395,7 +2394,7 @@ def test_a_job_whose_need_failed_never_starts(tmp_path, monkeypatch, capsys):
     assert "[L] START" not in out and "[Boot o] START" not in out
 
 
-# AGAST #6103: the toolchain job builds ritz1_bootstrap, ritz1 and the native
+# the toolchain job builds ritz1_bootstrap, ritz1 and the native
 # rz once and hands them on.  A job's log that shows one built anywhere else,
 # or ritz1 linked twice, fails the gate: a hand-off that stopped working would
 # otherwise cost only time, and nobody reads the time.
@@ -2431,7 +2430,7 @@ def test_a_job_that_builds_ritz1_itself_fails_the_gate(tmp_path, monkeypatch, ca
     assert "[toolchain] linked ritz1" not in out
 
 
-# AGAST #5903, #6104: the compiler steps run only when a change moves ritz1's
+# the compiler steps run only when a change moves ritz1's
 # build closure (tools/compiler_closure.py; its own tests pin the verdict).
 # With `--compiler-gate auto` (the default) and a base, an unchanged closure
 # skips them and says so with both keys; packages, the OS image and its boots
@@ -2583,7 +2582,7 @@ jobs:
         assert (outside in out) == (len(ran) == 2), out
 
 
-# AGAST #6104: rz's parity with rz0 runs under ritz0 and is a compiler step,
+# rz's parity with rz0 runs under ritz0 and is a compiler step,
 # but it also compares two implementations of rz that live outside the
 # compiler closure.  A change to either keeps it on an unchanged closure.
 PARITY_WF = """\
@@ -2639,7 +2638,7 @@ def test_rz_parity_runs_when_the_diff_cannot_be_listed(closure, monkeypatch, tmp
     assert closure["ran"]() == ["sweep", "parity"]
 
 
-# The negative of the default `auto` gate (AGAST #6104): a diff that can
+# The negative of the default `auto` gate: a diff that can
 # break a compiler step must never skip it, or main goes red with no gate
 # that saw it.  Judged end to end on a throwaway repo: the real closure key
 # (tools/compiler_closure.py), the real diff listing and the real gate's

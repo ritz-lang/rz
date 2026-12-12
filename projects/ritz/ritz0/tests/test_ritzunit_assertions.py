@@ -42,7 +42,7 @@ STRING_HELPERS = [
 ]
 
 # Replaced by `assert a OP b` / `assert cond` / `assert p == null`, and the
-# NUL-terminated (*u8) string forms by the StrView ones (AGAST #4692).
+# NUL-terminated (*u8) string forms by the StrView ones.
 REMOVED = [
     "assert_str_eq", "assert_starts_with", "assert_contains",
     "assert_eq_i32", "assert_eq_i64", "assert_ne_i32", "assert_ne_i64",

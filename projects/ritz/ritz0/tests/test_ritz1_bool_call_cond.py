@@ -64,7 +64,7 @@ RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
 
-# --- the forms that #1367 breaks -------------------------------------------
+# --- the broken forms ------------------------------------------------------
 # Each returns 7 when the condition is evaluated correctly and 3 otherwise, so
 # a branch that inverts rather than fails is caught too.
 
@@ -201,7 +201,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
     if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
-    # This is where #1367 lands: the module is rejected as invalid IR, naming
+    # This is where it lands: the module is rejected as invalid IR, naming
     # the branch operand. Surface that message rather than a bare exit code.
     assert link.returncode == 0, (
         f"{compiler} emitted IR that would not link for {name}:\n"
@@ -237,7 +237,7 @@ def test_ritz1_already_working_condition_forms(ritz1_bin, tmp_path, name):
     assert _run("ritz1_bootstrap", tmp_path, name, WORKING_FORMS[name]) == 7
 
 
-# --- AGAST #4854: a condition is lowered as i1, never widened ---------------
+# --- a condition is lowered as i1, never widened ---------------
 #
 # THE DEFECT
 #
@@ -250,14 +250,14 @@ def test_ritz1_already_working_condition_forms(ritz1_bin, tmp_path, name):
 # compares into a switch only when each `br` and `phi` takes them directly, so
 # clang -O2 gave ritz1's isspace 3 setcc + `or` where ritz0's became one bit
 # test (`lshr i33 <mask>, %c`): +25% Ir in isspace, all of wc's 12% gap to
-# ritz0 (#4850).
+# ritz0.
 #
 # THE FIX
 #
 # emit_cond (emitter_seam) is a condition's i1: a compare's icmp, `and` / `or`
 # as a short-circuit with an i1 phi, `not` as `xor i1`, anything else
 # `icmp ne i64 v, 0`.  if / while / if-expression / assert conditions and a
-# `-> bool` return use it.  A bool VALUE is still the one i64 model (#1646):
+# `-> bool` return use it.  A bool VALUE is still the one i64 model:
 # emit_expr zero-extends emit_cond's i1, once.
 #
 # Each row is a fn of one program, compiled once per ritz1 binary; the -O2 row
@@ -352,7 +352,7 @@ I1_ROWS = {
 def _i1_failures(tmp_path: Path, compiler: str) -> dict[str, list[str]]:
     """Every #4854 row that `compiler` gets wrong, keyed `compiler:fn`."""
     binary = RITZ1_BIN.parent / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     src = tmp_path / f"i1_{compiler}.ritz"
     src.write_text(I1_PROGRAM)

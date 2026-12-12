@@ -76,12 +76,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO
 
-import exec_tmpdir  # AGAST #3704: the one exec-capable-dir probe
+import exec_tmpdir  # the one exec-capable-dir probe
 
 DEFAULT_BUDGET = Path(__file__).resolve().parent / "test_budget.toml"
 
 # main.yml's `--maxprocesses "${PYTEST_J:-8}"`: 8 unless the gate sets
-# PYTEST_J (run-gate.sh does, from host.env's RZ_GATE_JOBS; AGAST #4971).
+# PYTEST_J (run-gate.sh does, from host.env's RZ_GATE_JOBS).
 MAX_PROCESSES = 8
 
 

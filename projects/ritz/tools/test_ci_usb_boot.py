@@ -497,7 +497,7 @@ def test_keyboard_boot_types_each_step_with_the_usb_keyboard_alone(tree):
     qemu = argv[argv.index("--") + 1 :]
     # The USB keyboard is the only input and the screen the only output.
     assert "q35,i8042=off" in qemu and qemu[qemu.index("-serial") + 1] == "none"
-    # Two controllers, the keyboard on the second (#4889).
+    # Two controllers, the keyboard on the second.
     assert qemu.count("qemu-xhci,id=xhci0") == 1 and qemu.count("qemu-xhci,id=xhci1") == 1
     assert qemu.count("usb-kbd,id=kbd,bus=xhci1.0") == 1
     assert _steps(argv) == [
@@ -528,7 +528,7 @@ def test_keyboard_boot_failure_fails(tree):
 
 
 # --------------------------------------------------------------------------
-# The fallbacks (#4891): plain MSI, and the BSP tick's poll
+# The fallbacks: plain MSI, and the BSP tick's poll
 # --------------------------------------------------------------------------
 
 FALLBACKS = {
@@ -618,7 +618,7 @@ def test_a_keyboard_ready_off_msix_fails(tree):
 
 
 # --------------------------------------------------------------------------
-# The hub (#4890): the keyboard behind QEMU's usb-hub
+# The hub: the keyboard behind QEMU's usb-hub
 # --------------------------------------------------------------------------
 
 

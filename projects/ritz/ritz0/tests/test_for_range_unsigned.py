@@ -159,7 +159,7 @@ ROWS = {
             return 1
         0
     """),
-    # AGAST #3328: j is a u64 in the body. Signed, 1 << 63 is -2^63, and
+    # J is a u64 in the body. Signed, 1 << 63 is -2^63, and
     # these are -2^62, -2, -2 and true.
     "body_ops_top_bit": _row(f"""
         {BIG}
@@ -226,7 +226,7 @@ ROWS = {
                 return 3
         0
     """),
-    # AGAST #3327: mixed widths. The narrower bound widens by its own type,
+    # Mixed widths. The narrower bound widens by its own type,
     # zext for unsigned: sign-extended, 3000000000 became 0xFFFFFFFFB2D05E00
     # and the loop ran 0 times on ritz0.
     "mixed_u32_start_u64_end": _row("""

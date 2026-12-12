@@ -36,7 +36,7 @@ RITZ0_DIR = Path(__file__).resolve().parents[1]
 
 CASES = {
     # The spawn sits in a helper, outside the test's own source, so the
-    # runtime watch (not AGAST #4264's static check) is what catches it.
+    # runtime watch (not the static check) is what catches it.
     "unmarked_spawn": """
         import subprocess
         def spawn():
@@ -75,7 +75,7 @@ CASES = {
         def test_shell():
             shell()
     """,
-    # AGAST #4264: a test that skips when an optional tool is missing never
+    # A test that skips when an optional tool is missing never
     # reaches its spawn on such a host, so the runtime watch saw nothing and
     # the gate passed tests that CI (which has the tool) then failed.
     "skip_hides_spawn": """
@@ -100,7 +100,7 @@ CASES = {
                 pytest.skip("no-such-tool-4264 not on PATH")
             subprocess.run(["no-such-tool-4264"])
     """,
-    # AGAST #4627: the mark keeps a test out of `-m inproc` (make
+    # The mark keeps a test out of `-m inproc` (make
     # tools-ratchets), so a source-only test marked by habit hid from it.
     "marked_no_spawn": """
         import pytest
@@ -201,7 +201,7 @@ def verdicts(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("spawn_guard")
     for name, body in CASES.items():
         (tmp / f"test_{name}.py").write_text(textwrap.dedent(body))
-    # Opt in as ritz0/conftest.py does (AGAST #4627), with a list of our own.
+    # Opt in as ritz0/conftest.py does, with a list of our own.
     (tmp / "allowed.txt").write_text(
         "# a comment\ntest_allowlisted_no_spawn.py::test_listed\n")
     (tmp / "conftest.py").write_text(CONFTEST)
@@ -274,7 +274,7 @@ def test_os_system_counts_as_a_spawn(verdicts):
 
 @pytest.mark.parametrize("case", ["skip_hides_spawn", "skipif_hides_spawn"])
 def test_a_skip_cannot_hide_an_unmarked_spawn(verdicts, case):
-    # AGAST #4264: the spawn is in the test's own source, so the guard fails
+    # The spawn is in the test's own source, so the guard fails
     # it in setup, before a skip (in the body or a skipif) can hide it.
     outcome, message = verdicts[case]
     assert outcome in ("error", "failure"), message
@@ -288,7 +288,7 @@ def test_a_marked_tool_gated_test_still_skips(verdicts):
 
 
 def test_a_marked_test_that_starts_nothing_fails(verdicts):
-    # AGAST #4627: it belongs in `-m inproc`; the mark is what hid it.
+    # It belongs in `-m inproc`; the mark is what hid it.
     outcome, message = verdicts["marked_no_spawn"]
     assert outcome in ("error", "failure"), message
     assert "started no process" in message and "-m inproc" in message

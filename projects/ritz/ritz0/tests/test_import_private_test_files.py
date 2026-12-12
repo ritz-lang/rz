@@ -94,7 +94,7 @@ def _package(tmp_path: Path) -> Path:
 def test_a_name_another_test_file_imports_stays_hidden(tmp_path, compiler):
     if compiler != "ritz0":
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries first.
+        # Never skip: the gate builds both ritz1 binaries first.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     pkg = _package(tmp_path)
     cmd = [

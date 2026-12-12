@@ -176,7 +176,7 @@ SERIAL_STUB = """\
 pub import ritzlib.strview { StrView }
 """
 
-# The kernel logs through klog (AGAST #1885); these have its signatures and
+# The kernel logs through klog; these have its signatures and
 # do nothing.
 KLOG_STUB = """\
 import serial { StrView }
@@ -253,7 +253,7 @@ pub fn eth_build_frame(buf: *u8, dst_mac: *u8, ethertype: u16, payload: *u8, pay
     return payload_len
 """
 
-# The ARP cache dhcp_release_frame reads (AGAST #4744): a hit for the server
+# The ARP cache dhcp_release_frame reads: a hit for the server
 # only when the test says so, and the address it was asked for.
 NET_ARP_STUB = """\
 pub var g_arp_hit: bool = false
@@ -463,8 +463,8 @@ def test_dhcp_discover_offer_request_ack(tmp_path):
         "net/eth.ritz": NET_ETH_STUB,
         "net/arp.ritz": NET_ARP_STUB,
         "net/dhcp.ritz": (KERNEL_SRC / "net" / "dhcp.ritz").read_text(),
-        # dhcp.ritz imports ritzlib.endian (AGAST #1858), and endian imports
-        # ritzlib.span for its Span<u8> parameters (#4644); a real build
+        # dhcp.ritz imports ritzlib.endian, and endian imports
+        # ritzlib.span for its Span<u8> parameters; a real build
         # compiles each module to its own object, and so must this tree.
         **{f"ritzlib/{unit}.ritz": (RITZ_ROOT / "ritzlib" / f"{unit}.ritz").read_text()
            for unit in _closure(("endian",))},

@@ -110,7 +110,7 @@ INFERS = {
     # "needs explicit type arguments"), as a nested literal does.
     "call_in_field": ("fn id<U>(x: U) -> U\n    x\nfn main() -> i32\n    let x: i32 = 4\n"
                       "    let t = T { id: id(x) }\n    t.id\n", 4),
-    # A generic fn's template and an `impl<X>` method (#3310's args-less
+    # A generic fn's template and an `impl<X>` method (args-less
     # spelling): `Box2<U>` / `Box2<X>`, substituted per instance.
     "generic_fn": ("fn g<U>(x: U) -> Box2<U>\n    let b = Box2 { v: x }\n    Box2 { v: b.v }\n"
                    "fn main() -> i32\n    let b = g<u8>(3)\n"
@@ -119,7 +119,7 @@ INFERS = {
                     "        Box2 { v: self.v }\n"
                     "fn main() -> i32\n    let u = Box2<u8> { v: 9 }\n"
                     "    let w = u.again()\n    sizeof(w.v) as i32 * 10 + w.v as i32\n", 19),
-    # The built-in Span<T> with no `import ritzlib.span` (AGAST #3357).
+    # The built-in Span<T> with no `import ritzlib.span`.
     "builtin_span": ("fn main() -> i32\n    var a: [3]u8 = [1, 2, 3]\n"
                      "    let s: Span<u8> = Span { ptr: @a[0], len: 3 }\n"
                      "    let t = Span { ptr: @a[1], len: 2 }\n"
@@ -152,7 +152,7 @@ INFER_ERRORS = {
 RUNS = {
     # A plain struct's literal needs no args, beside generic ones.
     "plain_struct": ("fn main() -> i32\n    let t = T { id: 4 }\n    t.id\n", 4),
-    # sizeof of a plain struct's pointer field's pointee (#3747, as
+    # sizeof of a plain struct's pointer field's pointee (as
     # outer_param_ptr_field): `*p.v` is a u16, `*p.pp` a pointer.
     "plain_ptr_field_sizeof": ("struct P\n    v: *u16\n    pp: **u8\n"
                                "fn main() -> i32\n    var x: u16 = 7\n    var y: u8 = 1\n"
@@ -160,7 +160,7 @@ RUNS = {
                                "    sizeof(*p.v) as i32 * 10 + sizeof(*p.pp) as i32 + **p.pp as i32\n",
                                29),
     # A program's own non-generic `struct Span` replaces the built-in one
-    # (builtin_types.py), so its literal needs no args (AGAST #3357).
+    # (builtin_types.py), so its literal needs no args.
     "own_span": ("struct Span\n    n: i32\n"
                  "fn main() -> i32\n    let s = Span { n: 6 }\n    s.n\n", 6),
     # The spelled-out literal, in a fn and in a generic fn's template.
@@ -168,7 +168,7 @@ RUNS = {
                     "    let b = Box2<T> { v: T { id: 5 } }\n"
                     "    let t = Two<i32, i64> { a: 1, b: 2 }\n"
                     "    b.v.id + g<i32>(t.a).v + t.b as i32\n", 8),
-    # In an `impl<X>` method (#3310): `Box2<X>` is the impl's instance, a
+    # In an `impl<X>` method: `Box2<X>` is the impl's instance, a
     # value through a tail and a typed let.  `size` is 1 only on Box2$u8.
     "impl_method_spelled_out": ("impl<X> Box2<X>\n"
                                 "    fn again(self: @Box2<X>) -> Box2<X>\n"
@@ -184,10 +184,10 @@ RUNS = {
 
 ALL = tuple(COMPILERS)
 
-# LARB R51a: ritz0 (#3430), ritz1_bootstrap and ritz1 (#3431, generic_infer).
+# LARB R51a: ritz0, ritz1_bootstrap and ritz1 (generic_infer).
 # name -> (compilers, source, exit code)
 R51A_INFERS = {
-    # LARB R51a (#3430): a field whose type names none of the outer's
+    # LARB R51a: a field whose type names none of the outer's
     # params is a slot though the outer literal is args-less.  `Tagged`'s
     # X only the slot binds (it was "can't infer `X`"), and `b`'s `5` is a
     # u8, not a Box2<i64>.
@@ -206,16 +206,16 @@ R51A_INFERS = {
     "outer_param_field": (ALL, "struct W2<A>\n    t: Box2<A>\n"
                           "fn main() -> i32\n    let x: u8 = 5\n    let w = W2 { t: Box2 { v: x } }\n"
                           "    sizeof(w.t.v) as i32 * 10 + w.t.v as i32\n", 15),
-    # ...through a pointer (#3516): the inner literal is a Box2<*u8>, and A
+    # ...through a pointer: the inner literal is a Box2<*u8>, and A
     # binds from the `ptr_A` piece of `Box2$ptr_A`, not a whole component.
-    # `sizeof(*w.t.v)` is the u8 pointee's 1 (#3747: ritz1 said "sizeof:
+    # `sizeof(*w.t.v)` is the u8 pointee's 1 (ritz1 said "sizeof:
     # cannot determine the type of this expression" for any `*<field>`).
     "outer_param_ptr_field": (ALL, "struct W3<A>\n    t: Box2<*A>\n"
                               "fn main() -> i32\n    var x: u8 = 7\n    let w = W3 { t: Box2 { v: @x } }\n"
                               "    sizeof(*w.t.v) as i32 * 10 + *w.t.v as i32\n", 17),
     # ...where the piece is a whole mangled generic: `ptr_A` against
     # `ptr_Box2$u8` binds A = Box2$u8, not `Box2`.  `w.t.v.v` auto-derefs the
-    # `*Box2$u8` field of the Box2$ptr_Box2$u8 instance (#3748: it was ritz1's
+    # `*Box2$u8` field of the Box2$ptr_Box2$u8 instance (ritz1 said
     # "cannot emit: unhandled EXPR_MEMBER").  `*w.t.v` is a Box2$u8, size 1.
     "outer_param_ptr_generic_field": (ALL, "struct W3<A>\n    t: Box2<*A>\n"
                                       "fn f(w: W3<Box2<u8>>) -> i32\n"
@@ -228,7 +228,7 @@ R51A_INFERS = {
                                   "fn main() -> i32\n    var b = Box2<u8> { v: 7 }\n"
                                   "    let w = W3<Box2<u8>> { t: Box2<*Box2<u8>> { v: @b } }\n"
                                   "    w.t.v.v as i32 + 10\n", 17),
-    # #3748's cause was monomorph: an instance's field type substituted whole
+    # The cause was monomorph: an instance's field type substituted whole
     # `$`-components only, so W3$Box2_u8 kept `t: Box2$ptr_A`.  A two-param
     # outer takes the other path (substitute_params_in_mangled).
     "two_param_ptr_generic_field": (ALL, "struct W9<A, B>\n    t: Box2<*A>\n    n: B\n"
@@ -242,9 +242,9 @@ R51A_INFERS = {
                                  "fn main() -> i32\n"
                                  "    let w = W10<u8> { t: Box2<My_A> { v: My_A { n: 9 } }, a: 1 }\n"
                                  "    w.t.v.n + w.a as i32 * 10\n", 19),
-    # ...through an array (#3746): A binds from `arr2_A`, and W4<u8>'s field
+    # ...through an array: A binds from `arr2_A`, and W4<u8>'s field
     # is a Box2$arr2_u8 (ritz1 kept `Box2$arr2_A`, an unsized W4$u8, until
-    # #3748's piece rule).
+    # the piece rule).
     "outer_param_array_field": (ALL, "struct W4<A>\n    t: Box2<[2]A>\n"
                                 "fn f(w: W4<u8>) -> i32\n    let b: Box2<[2]u8> = w.t\n"
                                 "    b.v[1] as i32 + 20\n"
@@ -268,7 +268,7 @@ R51A_ERRORS = {
                               "    w.t.n\n", "14:26",
                               "can't infer `X` for `Tag2`: write its type arguments, "
                               "`Tag2<X, Y> { .. }`"),
-    # #3516: a `_`-piece match is exact.  `Two$ptr$u8` (a struct named `ptr`)
+    # A `_`-piece match is exact.  `Two$ptr$u8` (a struct named `ptr`)
     # is no `Two$ptr_A$u8`: A doesn't bind the `u8` past the `$`.
     "ptr_piece_needs_its_param": (ALL, "struct ptr\n    n: i32\n"
                                   "struct W5<A>\n    t: Two<*A, u8>\n"
@@ -309,7 +309,7 @@ def _emit(compiler, path, ll, work):
     if compiler == "ritz0":
         return run_ritz0([str(path), "-o", str(ll)], cwd=work, env=env, timeout=300)
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     return subprocess.run([str(binary), str(path), "-o", str(ll)], cwd=work, env=env,
                           capture_output=True, text=True, timeout=300)
@@ -340,7 +340,7 @@ def _batch_build(compiler, path, work):
 
 
 def _run(compiler, work, src):
-    got = batching.run(compiler, src, _batch_build, compile=_batch_compile)  # #2806, #2867
+    got = batching.run(compiler, src, _batch_build, compile=_batch_compile)
     if got is not None:
         return got
     batching.per_row()
@@ -365,7 +365,7 @@ def need_ritz1(request):
 def _refused(compiler, tmp_path, src, where, message, name):
     at = tuple(map(int, where.split(":")))
     got = batching.refused(compiler, src, _batch_compile, at=at)
-    if got is not None:  # AGAST #2806: this row's diagnostics from its chunk's batch
+    if got is not None:  # This row's diagnostics from its chunk's batch
         out, where = got
     else:
         batching.per_row()

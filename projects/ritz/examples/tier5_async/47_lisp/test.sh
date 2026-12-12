@@ -68,7 +68,7 @@ test "$result" = "(1 2 3)" || { echo "FAIL: cons = $result, expected (1 2 3)"; e
 result=$(echo "(null? '())" | $LISP)
 test "$result" = "#t" || { echo "FAIL: null? = $result, expected #t"; exit 1; }
 
-# --- argument parsing (ritzlib.argspec, AGAST #1493) ---
+# --- argument parsing (ritzlib.argspec) ---
 # usage_error WANT CMD...: CMD must exit 1 with exactly WANT on stderr.
 usage_error() {
   local want=$1 rc=0 err; shift

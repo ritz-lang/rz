@@ -60,7 +60,7 @@ fn bump_mut(s: @&S) -> i32
 # --- `let` / assignment into a `*S` local -------------------------------------
 
 LET_ASSIGN = {
-    # #1652: `let p: *S = s` stored the ptr as `store i64 <ptr>`.
+    # `let p: *S = s` stored the ptr as `store i64 <ptr>`.
     "let_typed": """\
 fn f(s: @&S) -> i32
     let p: *S = s
@@ -95,7 +95,7 @@ pub fn main() -> i32
 # --- `as *S` / `as i64` casts --------------------------------------------------
 
 CAST = {
-    # #1652: `s as *S` was a no-op, leaving a `ptr` in an i64 call arg.
+    # `s as *S` was a no-op, leaving a `ptr` in an i64 call arg.
     "cast_call_arg": """\
 fn f(s: @&S) -> i32
     bump(s as *S)
@@ -220,10 +220,10 @@ pub fn main() -> i32
 """,
 }
 
-# --- forms that already worked on main (#1644); pinned -------------------------
+# --- forms that already worked on main; pinned -------------------------
 
 WORKING = {
-    # #1652's original repro: call argument into a `*T` param.
+    # The original repro: call argument into a `*T` param.
     "call_arg": """\
 fn f(s: @&S) -> i32
     bump(s)
@@ -232,7 +232,7 @@ pub fn main() -> i32
     var s: S = S { a: 40 }
     f(@&s)
 """,
-    # #1672 repro 1.
+    # Repro 1.
     "call_arg_extra_args": """\
 struct G
     len: i64
@@ -250,7 +250,7 @@ pub fn main() -> i32
     via_mut(@&g)
     g.len as i32
 """,
-    # #1672 repro 2: by-value deref of an `@&` struct param.
+    # Repro 2: by-value deref of an `@&` struct param.
     "deref_by_value": """\
 struct Buffer
     pos: i64
@@ -277,7 +277,7 @@ pub fn main() -> i32
 """,
 }
 
-# --- AGAST #1754: the leftovers ----------------------------------------------
+# --- the leftovers ----------------------------------------------
 
 # A local initialised from an `@&S` ident must stay a struct pointer, so
 # `q.a` resolves (was "unhandled EXPR_MEMBER").
@@ -426,7 +426,7 @@ pub fn main() -> i32
 """,
 }
 
-# AGAST #1757: a `-> @&S` call result is i64 (ptrtoint'd into the value
+# A `-> @&S` call result is i64 (ptrtoint'd into the value
 # model), so passing it straight into an `@&S` param needs the inttoptr even
 # though get_expr_type says TYPE_MUT_REF.
 CALL_RESULT_TO_MUT_REF = {
@@ -463,10 +463,10 @@ pub fn main() -> i32
 """,
 }
 
-# AGAST #1758: the UFCS fallback (`v.rd(x)` -> `vec_rd$T(@v, x)`) converted
+# The UFCS fallback (`v.rd(x)` -> `vec_rd$T(@v, x)`) converted
 # every `@&S` argument with `inttoptr i64`, but `@&v`, an `@&S` ident and
 # `p as @&S` are already `ptr`.  A `-> @&S` call result is i64 and still
-# needs it.  The fallback went with LARB R66 (#3497); the same arguments now
+# needs it.  The fallback went with LARB R66; the same arguments now
 # go through an impl method's arm, so the rows hold it to the same.
 METHOD_HELPER = """\
 struct W
@@ -655,7 +655,7 @@ def test_ritz1_method_mut_ref_arg(ritz1_bin, tmp_path, compiler, name):
     assert _run(compiler, tmp_path, name, METHOD_MUT_REF_ARG[name]) == 42
 
 
-# AGAST #1758 item 2: the no-fn_def argument path (the callee is unknown, so
+# The no-fn_def argument path (the callee is unknown, so
 # every argument goes as i64) ptrtoint'd whatever get_expr_type called
 # TYPE_MUT_REF -- including a `-> @&S` call result, which is already i64.
 # The only way in is a generic callee nothing defines: ritz0 refuses it

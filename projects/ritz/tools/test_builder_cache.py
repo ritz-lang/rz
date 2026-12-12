@@ -69,7 +69,7 @@ def test_cache_key_names_the_compiler_sha256_and_clang_version(tmp_path):
     assert other and other != r.stdout
 
 
-# --- concurrent runs on one cache (AGAST #4927) --------------------------------
+# --- concurrent runs on one cache --------------------------------
 
 # The workspace's `./rz0`. `build` puts an object in this run's store; with
 # $HOLD set it then waits for $HOLD/go (a neighbour's whole run happens
@@ -155,11 +155,11 @@ def test_a_run_never_deletes_the_store_a_concurrent_run_is_using(tmp_path):
 
 # --- the workspace run sees the writable copy, not the mounted root -----------
 
-# `rz0` reads RZ_ROOT as its workspace root (AGAST #5100). The entrypoint names
+# `rz0` reads RZ_ROOT as its workspace root. The entrypoint names
 # the read-only mounted checkout with RZ_ROOT (/ws) while it builds in a
 # writable copy $WS; letting that variable through would point `rz0` back at the
-# read-only mount, so a build writes into it (the mounted-workspace check,
-# AGAST #4847). Record what the run actually sees.
+# read-only mount, so a build writes into it (the mounted-workspace check).
+# Record what the run actually sees.
 RECORDING_RZ = """#!/usr/bin/env bash
 printf '%s\\n' "${RZ_ROOT:-unset}" > "$RZ_ROOT_SEEN"
 exit 0

@@ -73,7 +73,7 @@ pub fn main() -> i32
     return (t / 1000000) as i32
 """
 
-# The rvalue struct-literal temp (#1362): a literal straight into a call.
+# The rvalue struct-literal temp: a literal straight into a call.
 RVALUE_LIT = f"""\
 struct P
     x: i64
@@ -161,7 +161,7 @@ CASES = {
 
 # The struct-literal method receiver is lowered in ritz1 only (ritz0 rejects
 # the form), so it gets the structural check but no ritz0 oracle.  The newtype
-# arg box's case (`a.add(i * 1)`) went with the box: since LARB R47b (#3420) its
+# arg box's case (`a.add(i * 1)`) went with the box: since LARB R47b its
 # argument is refused, test_nonstruct_arg_for_struct_param.py.
 RECV_LIT = """\
 struct P
@@ -349,7 +349,7 @@ def test_ritz1_allocas_in_entry_block(ritz1_bin, tmp_path, name):
     )
 
 
-# The twins of the two #1734 sites, ritz0 only.  A call argument or an
+# The twins of the sites above, ritz0 only.  A call argument or an
 # annotated `let` builds its variant through the expected-enum constructor; an
 # unannotated `let` has no expected enum and takes the bare constructor.  `@v`
 # of a match payload takes its address through the `@` path rather than the
@@ -408,8 +408,8 @@ pub fn main() -> i32
     return (t / 1000000) as i32
 """
 
-# The scrutinee spills of #3658 (`match.enum`), #3659 (`enum.pred`,
-# `unwrap.enum`) and #3660 (`try.result`, `try.opt`, `try.ret`): each one
+# The scrutinee spills `match.enum`, `enum.pred`, `unwrap.enum`,
+# `try.result`, `try.opt` and `try.ret`: each one
 # stores an enum value to a slot to read its tag, inside the loop body.
 # `try.ret` sits on the early-return path, so it runs at most once and only
 # the structural test sees it; the other spills also overflow the oracle.
@@ -484,7 +484,7 @@ pub fn main() -> i32
         None => return 1
 """
 
-# AGAST #3661: the remaining point-of-use slots, each reached in a loop body.
+# The remaining point-of-use slots, each reached in a loop body.
 # A `[v; N]` rvalue with N > 64 spills to an array slot (`arr_alloca`); a
 # zero fill memsets it, so that case has no fill loop.  The 800-byte slot
 # overflows 8 MB in ~10K iterations, so 100K is plenty.

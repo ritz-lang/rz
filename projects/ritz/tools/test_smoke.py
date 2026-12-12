@@ -68,7 +68,7 @@ def test_canary_problems_clean_list_is_ok():
 
 @pytest.mark.unit
 def test_canary_renamed_away_is_reported_by_name():
-    # Negative control (d): a canary that is no longer discovered on disk.
+    # Negative control (d): a canary that is not discovered on disk.
     probs = smoke.canary_problems(["a", "gone"], ["a", "b"], floor=1)
     assert len(probs) == 1
     assert "gone" in probs[0]
@@ -174,7 +174,7 @@ def test_budgets_sum_within_two_minutes():
 
 
 # --------------------------------------------------------------------------
-# AGAST #3704: a noexec /tmp is a host problem, handled before any step runs
+# a noexec /tmp is a host problem, handled before any step runs
 # --------------------------------------------------------------------------
 # Every later step runs binaries from the temp dir.  The probe itself is
 # tested in test_exec_tmpdir.py; here, smoke's use of it.
@@ -219,7 +219,7 @@ def test_exec_tmpdir_step_is_a_setup_error_when_nothing_runs(tmp_path, monkeypat
 
 
 # --------------------------------------------------------------------------
-# AGAST #2745: `timeout --signal=KILL` must enforce its limit
+# `timeout --signal=KILL` must enforce its limit
 # --------------------------------------------------------------------------
 # uutils 0.2.x `timeout --signal=KILL 1s sleep 6` runs the full 6 s, so
 # regression.sh's per-example run budgets silently stop existing and a hanging
@@ -263,7 +263,7 @@ def test_timeout_probe_reports_setup_error_when_the_limit_is_ignored(tmp_path):
 
 @pytest.mark.integration
 def test_timeout_probe_passes_when_timeout_dies_by_sigkill_at_the_limit(tmp_path):
-    # AGAST #2775: GNU `timeout --signal=KILL` (without --foreground) also
+    # GNU `timeout --signal=KILL` (without --foreground) also
     # KILLs its own process group, so `timeout` itself dies by SIGKILL. A
     # shell reports 137; Python's returncode is -9. The limit WAS enforced.
     env = _fake_timeout(tmp_path, 'sleep "${2%s}"\nkill -KILL $$\n')
@@ -446,7 +446,7 @@ def test_rz_iterate_briefing_asks_for_smoke_before_gate():
     """AGAST #4580: a room runs smoke-plan.sh (smoke first, then its
     subsystems' targets) before REAP; a full room gate is optional and comes
     after it in ROOM.md."""
-    # The room's rules moved from the briefing to ROOM.md (AGAST #4698).
+    # The room's rules moved from the briefing to ROOM.md.
     text = (REPO_ROOT / ".claude" / "skills" / "rz-iterate" / "ROOM.md").read_text()
     check_at = text.index("**Smoke-check your subsystems, in full**")
     run_at = text.index("smoke-plan.sh run", check_at)

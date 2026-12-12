@@ -53,10 +53,10 @@ HOLDERS = {
     "mut_ref_inferred_row": "local:=@&x[0]",
 }
 
-# AGAST #2555: an inferred `let q = @x[0]` on a 2-D array recorded no row type,
+# An inferred `let q = @x[0]` on a 2-D array recorded no row type,
 # so `q + 1` strode a byte and `r[1]` loaded an i8 (silent).  It now holds an
 # `@[3]T`, and S for a struct row, which also names S for an annotated
-# `let q: *[3]S = @x[0]` (#2556).  More rows: test_ritz1_inferred_row_let.py.
+# `let q: *[3]S = @x[0]`.  More rows: test_ritz1_inferred_row_let.py.
 
 
 def _fill(elem: str, flat: bool) -> str:

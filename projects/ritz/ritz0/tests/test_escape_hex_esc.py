@@ -128,7 +128,7 @@ REJECT = {
     "char_one": ("u8", "'\\x1'", DIGITS),
     "char_z": ("u8", "'\\xZZ'", DIGITS),
     "char_bare": ("u8", "'\\x'", DIGITS),
-    # the #1978 repro: half of the UTF-8 encoding of 'Ã'
+    # the repro: half of the UTF-8 encoding of 'Ã'
     "cstr_c3": ("*u8", 'c"a\\xC3b"', "Hex escape '\\xC3' is above '\\x7F'"),
     "str_80": ("StrView", '"\\x80"', "Hex escape '\\x80' is above '\\x7F'"),
     "char_ff": ("u8", "'\\xff'", "Hex escape '\\xff' is above '\\x7F'"),

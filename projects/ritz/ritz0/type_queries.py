@@ -174,7 +174,7 @@ class TypeQueriesMixin:
         if isinstance(a, (rast.PtrType, rast.RefType)) and type(a) is type(b):
             return a.mutable == b.mutable and self._same_type(a.inner, b.inner)
         # `Box<T>` against `Box<i32>`: T is a callee's type parameter, which
-        # can't be judged here either (AGAST #4260)
+        # can't be judged here either
         if (isinstance(a, rast.NamedType) and isinstance(b, rast.NamedType)
                 and a.name == b.name and a.args and len(a.args) == len(b.args)):
             return all(self._same_type(x, y) for x, y in zip(a.args, b.args))
@@ -214,7 +214,7 @@ class TypeQueriesMixin:
         if expr.name in self.structs or expr.name in self.enums:
             return expr.name
         # `Span.empty()`: the built-in Span, typed by the emitter from its
-        # slot (AGAST #3597); its methods are the emitter's.  (A local
+        # slot; its methods are the emitter's.  (A local
         # `Span` returned None above, as in _builtin_type_receiver.)
         if expr.name == 'Span':
             return expr.name
@@ -435,7 +435,7 @@ class TypeQueriesMixin:
         if self._is_opaque(actual) or self._is_opaque(expected):
             return True
 
-        # `void` (a fn with no return type) and `()` are one unit type (#3594)
+        # `void` (a fn with no return type) and `()` are one unit type
         if self._is_unit(actual) and self._is_unit(expected):
             return True
 
@@ -446,7 +446,7 @@ class TypeQueriesMixin:
                 return True
 
         # Null is compatible with any pointer type, a fn pointer included
-        # (§5.5: a fn type lowers to an opaque `ptr`; AGAST #3601)
+        # (§5.5: a fn type lowers to an opaque `ptr`)
         if isinstance(actual, rast.NamedType) and actual.name == 'null':
             return isinstance(expected, (rast.PtrType, rast.RefType, rast.FnType)) or \
                    (isinstance(expected, rast.NamedType) and expected.name == 'null')
@@ -465,7 +465,7 @@ class TypeQueriesMixin:
             if actual.name in self.INT_TYPES and expected.name in self.INT_TYPES:
                 return True  # Allow integer type coercion for now
             # An f32 widens into an f64 slot implicitly; only the other way
-            # needs `as` (LANGUAGE_SPEC §7.5, AGAST #4260)
+            # needs `as` (LANGUAGE_SPEC §7.5)
             if actual.name == 'f32' and expected.name == 'f64':
                 return True
             # void compatible with no return
@@ -481,7 +481,7 @@ class TypeQueriesMixin:
                 return True
 
         # The byte pointer is the way between (LANGUAGE_SPEC, LARB R71): any
-        # `*T` or `@T` fits a `*u8`, and a `*u8` fits any `*T` (AGAST #4260)
+        # `*T` or `@T` fits a `*u8`, and a `*u8` fits any `*T`
         if isinstance(expected, rast.PtrType) and (
                 (isinstance(actual, (rast.PtrType, rast.RefType)) and self._is_u8(expected.inner))
                 or (isinstance(actual, rast.PtrType) and self._is_u8(actual.inner))):
@@ -518,7 +518,7 @@ class TypeQueriesMixin:
                        for a, e in zip(actual.elements, expected.elements))
 
         # `[N]u8` / `[N]i8`, bare or `@`, is `StrView { &a[0], N }`, as the
-        # emitter lowers it (AGAST #4260, test_ritz1_whole_array's strview_*)
+        # emitter lowers it (test_ritz1_whole_array's strview_*)
         if self._is_strview(expected) and self._is_byte_array(actual):
             return True
 
@@ -533,9 +533,9 @@ class TypeQueriesMixin:
             for i, (a, e) in enumerate(zip(actual.params, expected.params)):
                 if self._fn_part_fits(a, e):
                     continue
-                # A `name:& T` slot is physically a `*T` (AGAST #3034): it
+                # A `name:& T` slot is physically a `*T`: it
                 # fits a `@T` / `@&T` / `*T` param, as the emitter lowers it
-                # (AGAST #4260, test_ritz1_borrow_array's fn_value).
+                # (test_ritz1_borrow_array's fn_value).
                 if i in actual.lent and isinstance(e, (rast.RefType, rast.PtrType)) \
                         and self._fn_part_fits(a, e.inner):
                     continue
@@ -597,7 +597,7 @@ class TypeQueriesMixin:
     def _promote_numeric_types(self, t1: rast.Type, t2: rast.Type) -> rast.Type:
         """Get the common type for two numeric types."""
         # Simplified: the first type, unless it's a literal the other one fixes,
-        # or an f32 meets an f64, which widens it (§7.1, AGAST #3607).
+        # or an f32 meets an f64, which widens it (§7.1).
         # Full implementation would return the "wider" type
         if self._mixed_float_widths(t1, t2):
             return rast.NamedType(t1.span, 'f64', [])
@@ -699,7 +699,7 @@ class TypeQueriesMixin:
         inner_type = self._infer_type(expr.expr)
 
         # Result<T, E> or Option<T>: the Ok / Some payload T.  The
-        # emitter's drop of `var t = try_make(1)?` needs it (#2264, #3555).
+        # emitter's drop of `var t = try_make(1)?` needs it.
         if isinstance(inner_type, rast.NamedType):
             if inner_type.name.startswith('Result') or inner_type.name == 'Option':
                 if inner_type.args:

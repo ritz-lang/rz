@@ -36,7 +36,7 @@ RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 EXPECTED = 10
 
 
-# --- single-module forms that #1503 rejects ---------------------------------
+# --- single-module forms that are rejected ----------------------------------
 
 # The ticket's repro, verbatim.
 FN_ARG = """\
@@ -282,7 +282,7 @@ def test_ritz1_unknown_name_still_rejected(ritz1_bin, tmp_path):
     """The fn fallback must not swallow genuinely unknown identifiers."""
     comp, ll = _compile("ritz1_bootstrap", tmp_path, "unknown_name", UNKNOWN_NAME)
     assert comp.returncode != 0
-    # Refused by Sema in ritz0's words (AGAST #4595), not by the emitter.
+    # Refused by Sema in ritz0's words, not by the emitter.
     assert "Unknown identifier: no_such_fn" in comp.stderr + comp.stdout
     assert not ll.exists()
 

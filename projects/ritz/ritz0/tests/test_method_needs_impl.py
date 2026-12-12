@@ -71,7 +71,7 @@ fn cmp(a: Foo, b: Foo) -> i32
         no_method("cmp", "Foo"),
     ),
     # An enum is a user type too: ritz1 called an undeclared `@Color_nope`
-    # and failed at link time with no location (AGAST #1572).
+    # and failed at link time with no location.
     "enum_no_impl": (
         ENUM
         + """
@@ -83,7 +83,7 @@ pub fn main() -> i32
     ),
 }
 
-# AGAST #1572, #3649: a generic instance has no `impl W$i32` to name in a
+# A generic instance has no `impl W$i32` to name in a
 # hint. ritz1_bootstrap and ritz1 called an undeclared `@<Type>_nope` (a
 # generic instance's methods are monomorphized per calling module, so one
 # find_spec_impl_method misses is defined nowhere), and ritz0's emitter raised
@@ -117,7 +117,7 @@ pub fn main() -> i32
     ),
 }
 
-# AGAST #4262: a builtin-generic Option/Result whose ritzlib module isn't
+# A builtin-generic Option/Result whose ritzlib module isn't
 # imported. ritz1_bootstrap and ritz1 called an undeclared
 # `@Result$i32_i32_frob` and failed at link; ritz0 raised its own words.
 # Refused at the method name whether or not ritzlib.option/result is imported.
@@ -155,7 +155,7 @@ pub fn main() -> i32
 """,
         no_method("frob", "Option$i32"),
     ),
-    # AGAST #4263: with a member access after it, ritz1 reported "cannot
+    # With a member access after it, ritz1 reported "cannot
     # emit: unhandled EXPR_MEMBER" at the outer expression instead.  `expect`
     # is no method of Option's: no emitter lowers it.
     "option_expect_then_member": (
@@ -216,10 +216,10 @@ pub fn main() -> i32
     ),
 }
 
-# The deleted UFCS tables (R66, #3496/#3497): a free fn with a table prefix is
-# no longer a method.  The generic arm was `vec_<m>$T`, so a free `vec_frob`
-# beside a `Vec<u8>` receiver still is not `v.frob()`: AGAST #4537 moved the
-# last vec_* free fns into `impl<T> Vec<T>`, tables and all.
+# The deleted UFCS tables (R66): a free fn with a table prefix is
+# not a method.  The generic arm was `vec_<m>$T`, so a free `vec_frob`
+# beside a `Vec<u8>` receiver still is not `v.frob()`: the vec_* free fns are
+# `impl<T> Vec<T>` methods, tables and all.
 REFUSED_TABLE = {
     # The non-generic table went by the type's name: String -> string_.
     "table_string_free_fn": (
@@ -251,7 +251,7 @@ pub fn main() -> i32
 """,
         no_method("frob", "Vec$u8"),
     ),
-    # ritz1's lowercase `strview_<m>` fallback (#3240, folded into #3497).
+    # ritz1's lowercase `strview_<m>` fallback.
     "table_strview_free_fn": (
         """\
 fn strview_nope(s: StrView) -> i32
@@ -280,7 +280,7 @@ pub fn main() -> i32
 
 # A StrView's methods are ritzlib's `impl StrView` and ritz0's emitter
 # builtins (`len`, `as_bytes`): its emitter raised an unlocated ValueError for
-# anything else (AGAST #3649). ritz1 named it `Span$u8` until AGAST #3697.
+# anything else.
 STRVIEW_REFUSED = {
     "strview": (
         """\
@@ -294,7 +294,7 @@ pub fn main() -> i32
 }
 
 # ...but a declared `Span<u8>` is one, and all three name it so. ritz0's
-# emitter raised an unlocated ValueError for it (AGAST #3764).
+# emitter raised an unlocated ValueError for it.
 SPAN_REFUSED = {
     "span_u8": (
         """\
@@ -304,7 +304,7 @@ pub fn main() -> i32
 """,
         no_method("nope", "Span$u8"),
     ),
-    # Nor is `as_bytes` a Span's: it is a StrView's builtin (AGAST #3699).
+    # Nor is `as_bytes` a Span's: it is a StrView's builtin.
     "span_u8_as_bytes": (
         """\
 pub fn main() -> i32
@@ -318,7 +318,7 @@ pub fn main() -> i32
 # name -> (program, exit status): what still dispatches.
 DISPATCHED = {
     # The emitters' built-in `len` on a StrView, and on a generic `Vec`
-    # instance with no `vec_len` in scope (AGAST #3649).
+    # instance with no `vec_len` in scope.
     "strview_len_builtin": (
         """\
 pub fn main() -> i32
@@ -365,7 +365,7 @@ impl Cmp for Foo
         + MAIN.replace("^", "").replace("a.cmp(b)", "a.cmp(b) + 10"),
         9,
     ),
-    # AGAST #1572: an enum's impl method, and a generic impl's at an instance.
+    # An enum's impl method, and a generic impl's at an instance.
     "enum_impl_method": (
         ENUM
         + """
@@ -419,7 +419,7 @@ pub fn main() -> i32
 """,
         7,
     ),
-    # AGAST #4263: the carrier's own `unwrap` still reaches the payload's field.
+    # The carrier's own `unwrap` still reaches the payload's field.
     "option_unwrap_then_member": (OPTION_G + "    o.unwrap().v\n", 7),
 }
 
@@ -431,15 +431,15 @@ def test_method_syntax_needs_an_impl_method(tmp_path, compiler, name):
     _assert_refused(compiler, tmp_path, name, program, message)
 
 
-# AGAST #4262. A two-argument instance is `Result$i32$i32` in all three: one
-# `$` per argument (AGAST #4266).
+# A two-argument instance is `Result$i32$i32` in all three: one
+# `$` per argument.
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_an_unimported_result_method_it_lacks_is_refused(tmp_path, compiler):
     _assert_refused(compiler, tmp_path, "result_builtin_unimported", RESULT_UNIMPORTED,
                     no_method("frob", "Result$i32$i32"))
 
 
-# AGAST #4266: a generic instance is named alike in every compiler's
+# A generic instance is named alike in every compiler's
 # diagnostics: the base, then `$` and each argument's spelling, a nested
 # instance by that same name (`W$V$i32$i64`), a pointer as `ptr_`.  ritz0 said
 # `W$i32_i64` and `W$V_i32` (monomorph_core.mangle_generic_name's `_` join,
@@ -482,7 +482,7 @@ def test_a_ufcs_table_free_fn_is_not_a_method(tmp_path, compiler, name):
     _assert_refused(compiler, tmp_path, name, program, message)
 
 
-# What the tables carried now comes from the impls (#3240's pin): `v.parse_i64()`
+# What the tables carried now comes from the impls: `v.parse_i64()`
 # is `impl StrView`'s, and `b.push_bytes(..)` `impl<T> Vec<T>`'s (the method
 # print-to-a-Vec sinks lower to). Built as a package so ritzlib links in.
 IMPL_METHODS = """\
@@ -523,10 +523,10 @@ def test_a_declared_span_u8_method_it_lacks_is_refused_as_span(tmp_path, compile
     _assert_refused(compiler, tmp_path, name, program, message)
 
 
-# `s.as_bytes()` is a builtin on a StrView, its `Span<u8>`, in all three (AGAST
-# #3649).  ritz1 refused it on an unannotated `"..."`, a StrView in a `%Span$u8`
+# `s.as_bytes()` is a builtin on a StrView, its `Span<u8>`, in all three.
+# ritz1 refused it on an unannotated `"..."`, a StrView in a `%Span$u8`
 # slot; ritz0 raised an unlocated ValueError for the `.len` of a `Span<u8>` this
-# module never declared (AGAST #3699).  4 + 4 + ('d' - 'a').
+# module never declared.  4 + 4 + ('d' - 'a').
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_strview_as_bytes_is_its_span(tmp_path, compiler):
     program = """\

@@ -30,7 +30,7 @@ from pathlib import Path
 
 import pytest
 
-# Every test here runs bench/run.sh or e2e_large_page.sh (AGAST #4092: spawn_guard).
+# Every test here runs bench/run.sh or e2e_large_page.sh (spawn_guard).
 pytestmark = pytest.mark.integration
 
 REPO = Path(__file__).resolve().parents[3]
@@ -112,11 +112,11 @@ def test_e2e_large_page_socket_fits_sun_path_under_long_tmpdir(tmp_path):
     assert not Path(sock).parent.exists(), f"{sock} left behind"
 
 
-# AGAST #4274: a hardcoded /tmp socket dir broke every gate on bangerang when
+# a hardcoded /tmp socket dir broke every gate on bangerang when
 # /tmp ran out of inodes (`mktemp: No space left on device`).  Every harness
 # now takes its socket dir from sock_dir(): $TMPDIR when the path fits
 # sun_path, else $XDG_RUNTIME_DIR, else /tmp -- and the next candidate when a
-# mktemp fails.  #4282: one copy, tools/sock_dir.sh, which each one sources.
+# mktemp fails.  One copy, tools/sock_dir.sh, which each one sources.
 TIER1_SH = REPO / "projects" / "harland" / "tools" / "test_tier1_boot.sh"
 SOCK_DIR_SH = REPO / "projects" / "ritz" / "tools" / "sock_dir.sh"
 SOCK_DIR_SCRIPTS = (RUN_SH, E2E_SH, TIER1_SH)
@@ -173,7 +173,7 @@ def test_sock_dir_skips_a_long_tmpdir_for_xdg_runtime_dir(tmp_path):
 
 
 def test_sock_dir_falls_through_when_mktemp_fails(tmp_path):
-    # A full /tmp is what #4274 saw; an unwritable TMPDIR fails mktemp the
+    # A full /tmp: an unwritable TMPDIR fails mktemp the
     # same way, and the next candidate (here XDG_RUNTIME_DIR) is used.
     full = tmp_path / "full"
     full.mkdir()
@@ -220,7 +220,7 @@ def test_sock_dir_path_plus_name_always_fits_sun_path():
         shutil.rmtree(top)
 
 
-# --- sock_dir order: $TMPDIR, $XDG_RUNTIME_DIR, /tmp (#4274, #4282) ----------
+# --- sock_dir order: $TMPDIR, $XDG_RUNTIME_DIR, /tmp ----------
 #
 # bench/run.sh (via tools/sock_dir.sh) and smoke_stack's short_sock_dir pick a
 # socket dir the same way: the first candidate where <dir>/<name> fits
@@ -391,7 +391,7 @@ def test_bench_sockets_use_short_tmpdir(tmp_path, short_base):
 def test_sock_dir_counts_bytes_not_characters(pick, tmp_path, short_base):
     # sun_path is bytes: a TMPDIR of multibyte characters that fits by
     # character count but not by byte count is skipped (sock_dir.sh runs
-    # its arithmetic under LC_ALL=C, as #4274's inline copies did).
+    # its arithmetic under LC_ALL=C, as the inline copies did).
     room = SUN_PATH_MAX - len(f"/rz_t_XXXXXXXX/{SOCK_NAME}")
     head = os.fsencode(short_base)
     chars = room - len(head) - 1  # "/" + chars characters == room by character count

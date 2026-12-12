@@ -108,7 +108,7 @@ def _run(tmp_path, body):
     return subprocess.run([str(exe)], capture_output=True, timeout=60).returncode
 
 
-# A move-only enum with a two-field variant (AGAST #2177).
+# A move-only enum with a two-field variant.
 PAIR = """\
 enum P
     Two(Tracked, Tracked)
@@ -117,7 +117,7 @@ enum P
 """
 
 RUNS = {
-    # #1489: a generic struct of copy fields copies.
+    # A generic struct of copy fields copies.
     "span_copies": ("""\
 import ritzlib.span
 
@@ -131,7 +131,7 @@ pub fn main() -> i32
     return (total(s) + total(s) + t.len) as i32
 """, 12),
 
-    # #1548: Option of a copy type copies; matching it twice is fine.
+    # Option of a copy type copies; matching it twice is fine.
     "option_copy_copies": ("""\
 import ritzlib.option
 
@@ -146,7 +146,7 @@ pub fn main() -> i32
     return (get(o) + get(o) + get(p)) as i32
 """, 15),
 
-    # AGAST #1315: `:&` lends. Both writes reach the caller's value, nothing
+    # `:&` lends. Both writes reach the caller's value, nothing
     # drops during the calls (exit 30 + 0), and the owner drops it once.
     "mut_borrow_param_lends": ("""\
 fn bump(t:& Tracked)
@@ -313,7 +313,7 @@ pub fn main() -> i32
     return before
 """, 1),
 
-    # AGAST #2177: an arm binding one move-only payload of several owns the
+    # An arm binding one move-only payload of several owns the
     # whole payload; the unbound `_` one drops with its bindings, at the
     # arm's end (ritz1 binds a single payload only, so these are ritz0's).
     "match_pair_payload_wildcard": (PAIR + """\
@@ -365,7 +365,7 @@ pub fn main() -> i32
 }
 
 
-# Reads of a `name:& T` parameter (AGAST #2231): the caller stays the only
+# Reads of a `name:& T` parameter: the caller stays the only
 # owner, so one value drops once.
 LENT_READS = {
     "let_as_reference": """\
@@ -387,8 +387,8 @@ fn g(t:& Tracked) -> i32
 """,
 }
 
-# Moves out of a `name:& T` parameter (AGAST #2231): each of these used to
-# compile and drop one value twice.
+# Moves out of a `name:& T` parameter: each of these must be
+# refused: compiling would drop one value twice.
 LENT_MOVES = {
     "call": ("fn g(t:& Tracked) -> i32\n    return consume(t)\n", "t"),
     "let": ("fn g(t:& Tracked) -> i32\n    let u = t\n    return u.id\n", "t"),
@@ -443,7 +443,7 @@ def test_ritz0_move_out_of_lent_param_rejected(tmp_path, name):
     assert "cannot move out of a reference" in out, out[-2000:]
 
 
-# Moves out of a nested field (AGAST #2232). `m.d.t` is 1, `m.d.u` 2, `m.x` 3.
+# Moves out of a nested field. `m.d.t` is 1, `m.d.u` 2, `m.x` 3.
 NESTED = """\
 struct Deep
     t: Tracked
@@ -799,7 +799,7 @@ def test_ritz0_nested_move_out_of_drop_type_rejected(tmp_path, name):
     assert f"cannot move out of `{path}`: `{owner}` implements Drop" in out, out[-2000:]
 
 
-# A match on a nested field owns what it moved, as on a direct one (AGAST #2177).
+# A match on a nested field owns what it moved, as on a direct one.
 NESTED_MATCH = """\
 enum Slot
     Full(Tracked)
@@ -864,7 +864,7 @@ pub fn main() -> i32
     assert "use of moved value: `o.b.s`" in out, out[-2000:]
 
 
-# Array and tuple literals own their elements (AGAST #2238). Each body is `f`,
+# Array and tuple literals own their elements. Each body is `f`,
 # which main calls, and the drop count main then returns.
 LITERAL_RUNS = {
     "array_of_local": ("""
@@ -976,7 +976,7 @@ pub fn main() -> i32
     assert rc == expected, f"{name}: {rc} drops, spec says {expected}"
 
 
-# A void fn's tail value goes nowhere (AGAST #2253): a call's temporary drops
+# A void fn's tail value goes nowhere: a call's temporary drops
 # once.
 VOID_TAIL_RUNS = {
     "call": """
@@ -986,8 +986,8 @@ fn f()
 }
 
 # A literal or a bare binding alone as a statement, or as a void fn's or a
-# statement arm's tail (LARB R69), has no effect (LARB R64, AGAST #3491): ritz0
-# refuses it where #2253 and #2266 had it drop a temporary.
+# statement arm's tail (LARB R69), has no effect (LARB R64): ritz0
+# refuses it rather than dropping a temporary.
 NO_EFFECT_STATEMENTS = {
     "array_statement": """
 fn f() -> i32
@@ -1098,7 +1098,7 @@ pub fn main() -> i32
     assert "cannot move out of a reference" in out, out[-2000:]
 
 
-# A by-value receiver moves into the method, which drops it (AGAST #2239).
+# A by-value receiver moves into the method, which drops it.
 RECEIVER = """\
 struct Two
     t: Tracked
@@ -1127,7 +1127,7 @@ impl Tracked
 
 # name: (the body of `g`, which runs before main returns DROPS, expected DROPS)
 RECEIVER_RUNS = {
-    # AGAST #2257: the binding comes from a method call.
+    # The binding comes from a method call.
     "method_binding": ("""
     var t = Tracked.new(1)
     return t.burn()
@@ -1303,7 +1303,7 @@ def test_ritz0_use_after_move_rejected(tmp_path, name):
     assert f"use of moved value: `{var}`" in out, out[-2000:]
 
 
-# AGAST #2263: a by-value receiver's method returns a field of it. The field
+# A by-value receiver's method returns a field of it. The field
 # moves out, so `self` skips it and the value drops once, at the caller.
 FIELD_RETURN = """\
 struct Plain
@@ -1342,7 +1342,7 @@ FIELD_RETURN_RUNS = {
     var t = b.take()
     return consume(t)
 """, 1),
-    # Args left out (LARB R51, #3407): the field infers Box2<Tracked>.
+    # Args left out (LARB R51): the field infers Box2<Tracked>.
     "generic_inferred": ("""
     var b = Box2 { v: make(1) }
     var t = b.take()
@@ -1363,7 +1363,7 @@ FIELD_RETURN_REJECTS = {
     b.take()
     return b.v.id
 """, "b"),
-    # The inferred args are the literal's, as if written (LARB R51, #3407).
+    # The inferred args are the literal's, as if written (LARB R51).
     "inferred_result_used_twice": ("""
     var b = Box2 { v: make(1) }
     var t = b.take()

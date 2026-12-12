@@ -97,7 +97,7 @@ pub fn main() -> i32
     var k = 3
     return g[i][j][k] * 10 + g[i - 1][j - 1][k - 1]
 """, 64),
-    # AGAST #2169: `var b = a` of an N-d local.
+    # `var b = a` of an N-d local.
     "local_var_copy": ("""\
 pub fn main() -> i32
     var a: [2][3]i32
@@ -107,8 +107,7 @@ pub fn main() -> i32
     a[1][2] = 1
     return b[1][2] * 10 + b[0][1]
 """, 73),
-    # An annotated N-D local from a local (was test_ritz1_whole_array.py's
-    # strict-xfail `aoa_whole`, #2099).
+    # An annotated N-D local from a local.
     "annotated_local_copy": ("""\
 pub fn main() -> i32
     var m: [2][4]i32

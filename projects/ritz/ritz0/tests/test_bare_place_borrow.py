@@ -70,7 +70,7 @@ REFERENTS = {
     "struct": ("C", "fn w(r:& C)\n    r.x = 3\n", "C { x: 1, y: 0 }", "{}.x", "", "", "a[1].x = 1"),
     "array": ("[2]i32", "fn w(r:& [2]i32)\n    r[1] = 3\n", "[1, 1]", "{}[1]", "", "", "a[1][1] = 1"),
     "pointer": ("*C", "fn w(r:& *C, d: *C)\n    r = d\n", "@c1", "{}.x", ", @c3", GOOD, "a[1] = @c1"),
-    # AGAST #2994: the callee reads and writes it, and a `bool` local's slot is
+    # The callee reads and writes it, and a `bool` local's slot is
     # wider than the `bool` it holds.
     "bool": ("bool", "fn w(r:& bool)\n    r = not r\n", "false", "({} as i32) * 3", "", "", "a[1] = false"),
 }
@@ -269,7 +269,7 @@ ROUTES = {
     "generic_struct_type": "struct B<T>\n    v: T\n\nfn w(r:& B<i32>)\n    r.v = 3\n\n"
                            "pub fn main() -> i32\n    var b: B<i32> = B<i32> { v: 1 }\n    w(b)\n"
                            "    return b.v\n",
-    # AGAST #2994: the callee's `b` is a `bool` in a condition, a loop, an
+    # The callee's `b` is a `bool` in a condition, a loop, an
     # operand and a by-value argument.
     "bool_conditions": "fn id(x: bool) -> bool\n    return x\n\n"
                        "fn w(b:& bool) -> i32\n    var n: i32 = 0\n    while not b\n"
@@ -279,7 +279,7 @@ ROUTES = {
                        "    return n + (b as i32)\n",
     "aliased_type": "type N = i32\n\nfn w(r:& N)\n    r = 3\n\n"
                     "pub fn main() -> i32\n    var n: i32 = 1\n    w(n)\n    return n\n",
-    # AGAST #2086: a borrowed `*bool`, `*f32` and `*f64` read as the pointer,
+    # A borrowed `*bool`, `*f32` and `*f64` read as the pointer,
     # so `*p = v` writes the referent.  ritz1 refused the `bool` one as a
     # pointer and emitted a float store into the borrow slot for the others.
     "pointer_to_bool_or_float": "fn wb(p:& *bool)\n    *p = true\n\n"
@@ -312,7 +312,7 @@ pub fn main() -> i32
 
 WIDTHS = {t: _neighbours(t, f"fn w(r:& {t})\n    r = 3\n")
           for t in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64")}
-# A `bool` is no integer, so it gets its own neighbours (AGAST #2994).
+# A `bool` is no integer, so it gets its own neighbours.
 WIDTHS["bool"] = """fn w(r:& bool)
     r = not r
 
@@ -436,7 +436,7 @@ SHARED_PLACES = {
                               "fn go()\n    var c: C = C { x: 1, y: 0 }\n    let p = @c\n    w(*p)\n\n"),
     "inferred_element": (INT_WRITER + C, "fn go()\n    var a: [2]C\n    let p = @a[1]\n    w(p.x)\n\n"),
 }
-# An un-annotated `@&` local is an `@&T`, a scalar one too (#2352). All legal under R1.
+# An un-annotated `@&` local is an `@&T`, a scalar one too. All legal under R1.
 INFERRED_MUT = {
     "mut_scalar": INT_WRITER + "pub fn main() -> i32\n    var n: i32 = 1\n"
                   "    let p = @&n\n    w(p)\n    return n\n",
@@ -506,14 +506,14 @@ MISFITS = {
     # A copy of the param would take the write: it has no storage to borrow.
     "reference_for_pointer": (C + "fn w(r:& *C)\n    r = null\n\nfn go(r: @&C)\n    w(r)\n\n",
                               "v = 2"),
-    # Exactly the same type, not the same width (Aaron's ruling on #2368): one
-    # sign for another is refused too, though LLVM spells both alike (#2530).
+    # Exactly the same type, not the same width: one
+    # sign for another is refused too, though LLVM spells both alike.
     "sign": (INT_WRITER, "var n: u32 = 1\n    w(n)"),
     "array_sign": ("fn w(a:& [2]i32)\n    a[1] = 3\n\n", "var a: [2]u32 = [1, 2]\n    w(a)"),
     "element_sign": (INT_WRITER, "var a: [2]u32 = [1, 1]\n    w(a[1])"),
     "pointee_sign": ("fn w(r:& *i32)\n    r = null\n\n", "var p: *u32 = null\n    w(p)"),
     "generic_sign": (GENERIC_WRITER, "var n: u32 = 1\n    w<i32>(n, 3)"),
-    # AGAST #2994: a `bool` local fits `:& bool`, and still no byte, either
+    # A `bool` local fits `:& bool`, and still no byte, either
     # sign, nor the `i64` its slot is kept as.
     "u8_for_bool": ("fn w(r:& bool)\n    r = true\n\n", "var n: u8 = 1\n    w(n)"),
     "i8_for_bool": ("fn w(r:& bool)\n    r = true\n\n", "var n: i8 = 1\n    w(n)"),
@@ -527,7 +527,7 @@ METHOD_MISFITS = {
     "method_on_a_global": (S + "impl S\n    fn put(self: @&S, r:& i64)\n        r = 3\n\n"
                            "var g: S\n\n", "g.put(v)", 2),
     "static_method": (S + "impl S\n    fn put(r:& i64)\n        r = 3\n\n", "S.put(v)", 1),
-    # `v` is an `i32`; #2530's sign, on each of ritz0's method paths.
+    # `v` is an `i32`; the sign, on each of ritz0's method paths.
     "method_sign": (S + "impl S\n    fn put(self: @&S, r:& u32)\n        r = 3\n\n",
                     "var s: S = S { v: 0 }\n    s.put(v)", 2),
     "static_method_sign": (S + "impl S\n    fn put(r:& u32)\n        r = 3\n\n", "S.put(v)", 1),
@@ -587,7 +587,7 @@ def _compile(compiler, tmp_path, name, src):
     if compiler == "ritz0":
         return run_ritz0([str(path), "-o", str(ll)], cwd=work, env=env, timeout=300), ll, work
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     proc = subprocess.run([str(binary), str(path), "-o", str(ll)], cwd=work, env=env,
                           capture_output=True, text=True, timeout=300)
@@ -609,11 +609,11 @@ def _main(setup, body):
     return setup + "pub fn main() -> i32\n    var v: i32 = 1\n    " + body + "\n    return 0\n"
 
 
-# AGAST #3079: an un-annotated `let p = @c` / `@&c` of a struct is an `@C` /
+# An un-annotated `let p = @c` / `@&c` of a struct is an `@C` /
 # `@&C`, and `let r = @q` of a `*T` an `@*T`, by its kind: not a `*C` / `**T`
 # with a side flag.  Every use does what ritz0 does: an int is the exit code, a
 # string the error.  Pointer arithmetic on it is R16's error, as on an `@C` from
-# a param or a call (LARB R20, #3106); `(p as *C) + 1` and an annotated
+# a param or a call (LARB R20); `(p as *C) + 1` and an annotated
 # `let p: *C = @c` step.
 CM = C + ("impl C\n    fn get(self: @C) -> i32\n        self.x\n"
           "    fn set(self: @&C)\n        self.x = 3\n\n"
@@ -635,7 +635,7 @@ INFERRED_REFS = {
                      ref_arith("+", "C")),
     "shared_cast_arith": (CM + "    var a: [2]C\n    a[1].x = 3\n    let p = @a[0]\n    let q = (p as *C) + 1\n"
                           "    return q.x\n", 3),
-    # AGAST #3204: `+ 2 - 1` reads its pointee down the chain to the cast.
+    # `+ 2 - 1` reads its pointee down the chain to the cast.
     "shared_cast_arith_chain": (CM + "    var a: [2]C\n    a[1].x = 3\n    let p = @a[0]\n    let q = (p as *C) + 2 - 1\n"
                                 "    return q.x\n", 3),
     "mut_write": (CM + "    let p = @&c\n    p.x = 3\n    return c.x\n", 3),
@@ -658,7 +658,7 @@ INFERRED_REFS = {
     "pointer_mut_copy_store": (PQ + "    let r = @&q\n    let r2 = r\n    *r2 = @m\n    return *q\n", 3),
     "enum_pointer_shared_store": (PQ + "    var f: E = E.B\n    let r = @qe\n    *r = @f\n    return 3\n", WRITE_SHARED),
     "enum_pointer_inner_store": (PQ + "    let r = @qe\n    **r = E.B\n    return e as i32 + 2\n", 3),
-    # AGAST #3108: an annotated `@*T` / `@&*T` records T as a `**T` does.  It
+    # An annotated `@*T` / `@&*T` records T as a `**T` does.  It
     # recorded none: `**r = E.B` stored an i64 and `**r` of an enum or a struct
     # loaded one, which clang refused.
     "annotated_enum_pointer_inner_store": (PQ + "    let r: @*E = @qe\n    **r = E.B\n    return e as i32 + 2\n", 3),
@@ -672,11 +672,11 @@ INFERRED_REFS = {
     "annotated_raw": (CM + "    let p: *C = @c\n    p.x = 2\n    let q = p + 1\n    rp(p)\n    return c.x\n", 3),
 }
 
-# AGAST #3129: `let p = @g` / `@&g` of a module-level global is what it is of a
-# local.  A struct global already was (#3026); a scalar global stayed an i64
+# `let p = @g` / `@&g` of a module-level global is what it is of a
+# local.  A struct global already was; a scalar global stayed an i64
 # (`*p = 1` through an `@` compiled, an `@&` stored an i64 over a u8 or i32 and
 # clang refused it), and `@ga[i]` of a global struct array was "unhandled
-# EXPR_MEMBER".  `p + 1` is R16's error, as of a local (R20, #3106).
+# EXPR_MEMBER".  `p + 1` is R16's error, as of a local (R20).
 GM = CM.replace("pub fn main", "fn wi(r: @&i32)\n    *r = 3\n\nvar gc: C\nvar gn: i32\nvar gb: u8\n"
                 "var ga: [2]C\n\npub fn main", 1)
 INFERRED_REFS.update({
@@ -695,7 +695,7 @@ INFERRED_REFS.update({
 
 
 
-# ---- the rows: {old id less `test_` and the compiler: ...} (AGAST #4141) ----
+# ---- the rows: {old id less `test_` and the compiler: ...} ----
 
 def _rows(test_id, table, want=3) -> list:
     return [Row(f"{test_id}[{name}]", ALL, Run(table[name], want)) for name in sorted(table)]
@@ -765,12 +765,11 @@ REFUSAL_ROWS = {
     # ritz0's method paths convert what they're given, so these need their own check.
     **_refusals("a_method_place_of_another_type_is_refused", METHOD_MISFITS,
                 lambda r: Refusal(_main(r[0], r[1]), f"argument {r[2]} of `put` has the wrong type")),
-    # A reference to another type, refused on all three since #2368 (it was
-    # #2348's on ritz1), and no temporary.
+    # A reference to another type, refused on all three, and no temporary.
     "an_explicit_borrow_of_another_type_is_no_temporary": Refusal(
         INT_WRITER + "pub fn main() -> i32\n    var n: i64 = 1\n    w(@&n)\n    return 0\n",
         REF_TO_OTHER_TYPE, absent="temporary"),
-    # §13.5 on all three compilers, at one place (#2438).
+    # §13.5 on all three compilers, at one place.
     **_refusals("a_borrow_is_a_mutable_borrow_for_the_borrow_rules", ALIASED,
                 lambda r: Refusal(r[0], r[1], alike=True)),
     **{f"an_inferred_reference_is_its_kind[{name}]": Refusal(src, want, alike=True)

@@ -32,12 +32,12 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.integration  # every test starts a process (AGAST #4092)
+pytestmark = pytest.mark.integration  # every test starts a process
 
 REPO = Path(__file__).resolve().parents[3]
 SCRIPT = REPO / "projects/valet/test/test_tls_socket.sh"
 # Servers one run starts: the main one (PORT), the short-send one (SPORT) and
-# the big-cert-chain one (HPORT, AGAST #3677).
+# the big-cert-chain one (HPORT).
 SERVERS = 3
 
 # A stand-in for valet: reads `-c <config>` (relative to its cwd, as valet

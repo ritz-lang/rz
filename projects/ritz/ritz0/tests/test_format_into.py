@@ -33,7 +33,7 @@ import pytest
 
 from test_ritz1_builtin_struct_shadow import RITZ_ROOT
 
-# Compiles and runs programs with both compilers (AGAST #1805).
+# Compiles and runs programs with both compilers.
 pytestmark = [pytest.mark.usefixtures("ritz1_bin"), pytest.mark.integration]
 
 def _build(compiler: str, tmp_path: Path, name: str, program: str):
@@ -45,7 +45,7 @@ def _build(compiler: str, tmp_path: Path, name: str, program: str):
     (pkg / "ritz.toml").write_text(
         f'[package]\nname = "{name}"\nversion = "0.1.0"\n'
     )
-    # AGAST #2793: cached build; ritzlib objects come from the session's
+    # Cached build; ritzlib objects come from the session's
     # content-addressed store, the per-project index stays in the package.
     env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT),
                RITZ_BUILD_CACHE_DIR=str(pkg / ".build-cache"))
@@ -305,7 +305,7 @@ pub fn main() -> i32
     format_into(@&s, f)
     return 0
 """, "must be a string literal"),
-    # #1374: a c"..." placeholder would be appended verbatim.
+    # A c"..." placeholder would be appended verbatim.
     "cstring_placeholder": ("""\
 pub fn main() -> i32
     var s: String = string_new()

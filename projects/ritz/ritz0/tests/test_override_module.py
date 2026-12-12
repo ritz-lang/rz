@@ -116,7 +116,7 @@ def _ritz1_makefile_compiles_every_ll_for_the_hosted_triple():
 
 def _ritz1_binary(name: str) -> Path:
     binary = RITZ1_BUILD / name
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     return binary
 
@@ -184,7 +184,7 @@ def _checks(tmp_path: Path) -> dict:
     return checks
 
 
-# One table, every row the test it was (AGAST #5005's collapse, for the
+# One table, every row the test it was (for the
 # suite cap): a failure names each row that broke.
 @pytest.mark.integration
 def test_no_module_triple_is_overridden(ritz1_bin, tmp_path):

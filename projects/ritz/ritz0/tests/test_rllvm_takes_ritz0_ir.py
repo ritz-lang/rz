@@ -67,7 +67,7 @@ pub fn main() -> i32
 """
 
 # What PROGRAM makes ritz0 write, each a construct rllvm refused before
-# #5038. If ritz0 stops writing one, the program needs a new line for it,
+# If ritz0 stops writing one, the program needs a new line for it,
 # not a shorter list.
 DIALECT = [
     '%"struct.',  # a typed pointer to a named struct

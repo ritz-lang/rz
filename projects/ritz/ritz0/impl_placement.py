@@ -105,7 +105,7 @@ def check_impl_placement(module: rast.Module) -> list[str]:
             errors.append(free)
             continue
         trait = traits.get(impl.trait_name) if impl.trait_name else None
-        # R36's revisit (#4294): `impl Display for Span<u8>` is a concrete
+        # R36's revisit: `impl Display for Span<u8>` is a concrete
         # instantiation, which R65 otherwise refuses, and is legal in the
         # trait's file.  StrView has no instantiation; the same file rule
         # already reaches it through `_misplaced`.

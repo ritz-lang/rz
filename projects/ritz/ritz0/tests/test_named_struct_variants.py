@@ -80,7 +80,7 @@ RUNS = {
     "    match m\n"
     "        Mixed { b, c, a } => if a == 200 and b == 5000000000 and c == 7 then 3 else 1\n"
     "        _ => 2\n",
-    # #3993's program: a named literal as an argument and under an annotation.
+    # The program: a named literal as an argument and under an annotation.
     "struct_lit_variant": "enum Msg\n    Log\n        level: i32\n    Stop\n\n"
     "fn g(m: Msg) -> i32\n"
     "    match m\n"
@@ -97,7 +97,7 @@ RUNS = {
     "pub fn main() -> i32\n"
     "    g(Log { level: 3 })\n",
     # A block-bodied arm and a statement-position match.
-    # Qualified construction (AGAST #4275), any order: `Msg.SetViewport { .. }`
+    # Qualified construction, any order: `Msg.SetViewport { .. }`
     # is `Msg.SetViewport(640, 480)`.
     "build_qualified": ENUM
     + "pub fn main() -> i32\n"
@@ -188,7 +188,7 @@ REFUSED = {
         "fn f() -> Msg\n    ^Reload { x: 1 }\n",
         "variant `Reload` has no named fields",
     ),
-    # Qualified construction (AGAST #4275): located where the form begins.
+    # Qualified construction: located where the form begins.
     "qlit_missing": (
         "fn f() -> Msg\n    ^Msg.SetViewport { width: 1 }\n",
         "missing field `height` of variant `SetViewport`",
@@ -214,7 +214,7 @@ def test_named_forms_refused(tmp_path, compiler, site):
     _assert_refused(compiler, tmp_path, site, ENUM + marked + MAIN, message)
 
 
-# AGAST #4923: the parser tries a form more than once as it backtracks and
+# The parser tries a form more than once as it backtracks and
 # notes it on each try; ritz1 keys the forms it has reported by the SrcPos of
 # the variant's name, so each refused form is reported once, as ritz0 does.
 ONCE = (

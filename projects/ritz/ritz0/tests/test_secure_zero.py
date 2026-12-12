@@ -50,7 +50,7 @@ fn main() -> i32
 """
 
 SECURE_WIPE = "secure_zero(@key[0], 37)"
-# AGAST #4638: the Span method cryptosec's key wipes use. Its volatile stores
+# The Span method cryptosec's key wipes use. Its volatile stores
 # are memory.secure_zero's, reached through a generic method instantiated in
 # the caller's module, so -O2 sees the whole chain.
 SPAN_WIPE = "var ks: Span<u8> = span_from_ptr<u8>(@key[0], 37)\n    ks.secure_zero()"
@@ -69,7 +69,7 @@ def _llvm_tool(name):
     if found:
         return found
     sibling = Path(os.path.realpath(shutil.which("clang"))).parent / name
-    # Never skip (#1327): clang's own LLVM bin dir has it.
+    # Never skip: clang's own LLVM bin dir has it.
     assert sibling.exists(), f"no {name} on PATH or at {sibling}"
     return str(sibling)
 
@@ -161,7 +161,7 @@ def test_plain_wipe_is_elided_at_O2(compiler, tmp_path):
     plain = _o2(compiler, tmp_path, DEAD_KEY.replace("{wipe}", PLAIN_WIPE), "plain")
     body = _fn_body(plain, "derive")
     # The wipe is stores of zero; those must be gone.  Since LARB R63 the
-    # sum loop's `+` carries an overflow guard, so LLVM no longer folds the
+    # sum loop's `+` carries an overflow guard, so LLVM does not fold the
     # loop away and the key's initialising stores (3..39) stay -- they are
     # not the wipe, and their presence does not weaken the control.
     assert not re.search(

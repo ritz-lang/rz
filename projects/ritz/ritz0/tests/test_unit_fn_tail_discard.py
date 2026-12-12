@@ -62,7 +62,7 @@ def test_unit_fn_discards_struct_tail(tmp_path):
 
 
 # No return type is a procedure (LANGUAGE_SPEC §5.1): its tail is discarded
-# (LARB R69), so a bare `41 + 1` there has no effect (LARB R64, AGAST #3491).
+# (LARB R69), so a bare `41 + 1` there has no effect (LARB R64).
 # This was a guard that ritz0 returned it as an implicit i32.
 I32_TAIL_IN_UNIT_FN = """\
 fn gives_back()

@@ -20,8 +20,8 @@ import ref_rules
 from metadata import type_to_string
 import ritz_ast as rast
 import typed
-# The state lives in move_state.py, the per-node-kind walk in move_walk.py
-# (AGAST #3449); every name move_state defines is still importable from here.
+# The state lives in move_state.py, the per-node-kind walk in move_walk.py;
+# every name move_state defines is still importable from here.
 from move_state import (  # noqa: F401 (re-exported)
     OwnershipError, VarState, Loan, VarInfo, Scope, field_path, path_within,
     _is_lending_param, _element_of, _lends_mut, MoveTypes, _type_key, _subst,
@@ -66,19 +66,19 @@ class MoveChecker(MoveWalk):
         # id(method FnDef) -> its impl block, for the impl's type parameters.
         self.method_impl: Dict[int, rast.ImplBlock] = {}
         self.types: Optional[MoveTypes] = None
-        # Module-level `var` name -> its declared type (AGAST #2269). Scope
+        # Module-level `var` name -> its declared type. Scope
         # sees only locals and parameters; a local of the same name shadows.
         self.globals: Dict[str, rast.Type] = {}
         # Per enclosing loop: the binding states at each `break` and
-        # `continue` (AGAST #2161, _check_loop).
+        # `continue` (_check_loop).
         self._loops: List[Dict[str, list]] = []
         # (binding name, field path) pairs the current function moves out of
-        # a binding (AGAST #2171, #2232); the emitter gives those drop flags.
+        # a binding; the emitter gives those drop flags.
         self._field_moves: Set[Tuple[str, str]] = set()
         self.current_ret_type: Optional[rast.Type] = None
         # The loans call arguments are making, which no binding holds: each
         # ends with its call (_restore_borrow_states), or sooner with the
-        # statement or arm it's in (AGAST #2438). Outside a call's arguments a
+        # statement or arm it's in. Outside a call's arguments a
         # borrow nothing holds lends nothing, as on ritz1.
         self._arg_loans: List[Tuple[VarInfo, Loan]] = []
         self._in_args = 0
@@ -89,7 +89,7 @@ class MoveChecker(MoveWalk):
         self._defers: List[List[Tuple[rast.DeferStmt, Scope]]] = []
         self._loop_defer_depth: List[int] = []
         # Per open loop: the scope outside its body, where a `break` or
-        # `continue` stops dropping (AGAST #4096).
+        # `continue` stops dropping.
         self._loop_scopes: List[Scope] = []
         # Defers already refused, so one reached by several exits is one error.
         self._refused_defers: Set[int] = set()
@@ -148,7 +148,7 @@ class MoveChecker(MoveWalk):
                 self.typed = typed.type_bodies(module, [(body, impls.get(id(fn)))])
                 first_error = len(self.errors)
                 self._check_fn(body)
-                # Each names where the instance was instantiated (AGAST #4844).
+                # Each names where the instance was instantiated.
                 for error in self.errors[first_error:]:
                     add_notes(error, fn)
         kept = (ref_rules.MOVE_OUT_OF_REF, array_rules.FILL_MOVE_ONLY,
@@ -215,9 +215,9 @@ class MoveChecker(MoveWalk):
         return ty if ty is not None else rast.NamedType(expr.span, 'unknown', [])
 
     # Every kind _infer_expr_type types, by class (see move_walk.py's
-    # EXPR_CHECKS on why `type(expr)` is enough): all from the typing pass
-    # (AGAST #3448, #3553, #4065).  Index is deliberately absent: `a[i]`
-    # stays unknown (#2268).
+    # EXPR_CHECKS on why `type(expr)` is enough): all from the typing pass.
+    # Index is deliberately absent: `a[i]`
+    # stays unknown.
     EXPR_TYPES = dict.fromkeys(typed.MOVE_CHECKER_READS, _type_from_table)
 
     def _destructured_types(self, value: rast.Expr, n: int) -> List[rast.Type]:
@@ -266,7 +266,7 @@ class MoveChecker(MoveWalk):
         for info, borrows in saved.values():
             info.borrows = list(borrows)
 
-    # ---- loans (LANGUAGE_SPEC §13.5, LARB rulings R11 and R11a, AGAST #2438) -
+    # ---- loans (LANGUAGE_SPEC §13.5, LARB rulings R11 and R11a) -
     #
     # A borrow is of a place: a root binding and its field and index steps.
     # Two places overlap when one's path is a prefix of the other's (field
@@ -573,7 +573,7 @@ class MoveChecker(MoveWalk):
 
         # Check function body (which is a Block)
         self.current_ret_type = fn.ret_type
-        # A procedure's tail value goes nowhere (AGAST #2253).
+        # A procedure's tail value goes nowhere.
         self._check_block(fn.body, value_used=fn.ret_type is not None)
 
         self._pop_scope()
@@ -581,7 +581,7 @@ class MoveChecker(MoveWalk):
         self.current_fn_name = None
         self._body = None
 
-    # ---- temporaries (AGAST #2161) -------------------------------------------
+    # ---- temporaries -------------------------------------------
 
     def _mark_temporary(self, expr: rast.Expr, is_move_context: bool) -> None:
         """A move-only value built by a call or literal that nothing takes
@@ -620,7 +620,7 @@ class MoveChecker(MoveWalk):
         if getattr(expr, 'drop_temp', None) is not None:
             expr.drop_temp = None
 
-    # ---- moves out of a `name:& T` parameter (AGAST #2231) --------------------
+    # ---- moves out of a `name:& T` parameter --------------------
 
     def _lent_param(self, expr: rast.Expr) -> Optional[str]:
         """The `name:& T` parameter `expr` reads, if any: `t`, `t.f`, `t.f.g`
@@ -652,7 +652,7 @@ class MoveChecker(MoveWalk):
         if isinstance(expr, rast.Index):
             held = self.types.resolve(self._place_type(expr.expr))
             # R9: `p[i]` and `(*p)[i]` are an element of the Vec, Span or String
-            # `p` sees through to, and `v[i]` of one held by value (#2444). A
+            # `p` sees through to, and `v[i]` of one held by value. A
             # slice isn't an element.
             if isinstance(held, (rast.PtrType, rast.RefType)) \
                     and _element_of(self.types.resolve(held.inner)) is not None:
@@ -705,8 +705,7 @@ class MoveChecker(MoveWalk):
                     and _element_of(self.types.resolve(self._place_type(expr.expr))) is not None:
                 # `v[i]` on a Vec, Span or String held by value is read through
                 # a reference too (LANGUAGE_SPEC, "`[]` sees through one
-                # level"): its buffer still holds, and drops, the element
-                # (AGAST #4843).
+                # level"): its buffer still holds, and drops, the element.
                 return True
             elif isinstance(expr, (rast.Field, rast.Index)):
                 expr = expr.expr
@@ -806,7 +805,7 @@ class MoveChecker(MoveWalk):
     def _reject_move_out(self, span: Optional[rast.Span]) -> None:
         self.errors.append(OwnershipError(ref_rules.MOVE_OUT_OF_REF, span))
 
-    # ---- moves out of a field (AGAST #2171) ----------------------------------
+    # ---- moves out of a field ----------------------------------
 
     def _path_owners(self, expr: rast.Field) -> Optional[List[rast.Type]]:
         """The values `expr` (`b.f.g`, `b.f.0`) is held in by value, outermost
@@ -1089,9 +1088,9 @@ class MoveChecker(MoveWalk):
             info.borrows.append(loan)
             self._arg_loans.append((info, loan))
 
-    # ---- match scrutinees and payload bindings (AGAST #2177) -----------------
+    # ---- match scrutinees and payload bindings -----------------
     #
-    # ritz1's rule (#2174, ownership.ritz own_match_begin / own_match_payload):
+    # ritz1's rule (ownership.ritz own_match_begin / own_match_payload):
     # a match moves its scrutinee, so the match owns that value. An arm whose
     # pattern binds a move-only payload (`Full(t)`) hands it to the binding,
     # which is owned and dropped at the arm's end unless moved; any other arm
@@ -1106,7 +1105,7 @@ class MoveChecker(MoveWalk):
         while isinstance(scrut, rast.Grouped):
             scrut = scrut.expr
         # A constructor (`Some(make(1))`, `@Full(make(1))`) builds a value
-        # only the match holds, borrowed or not (#2433, ritz1 #2419).
+        # only the match holds, borrowed or not.
         built = scrut
         if isinstance(built, rast.UnaryOp) and built.op in ('@', '&', '@&', '&mut'):
             built = built.operand
@@ -1194,7 +1193,7 @@ class MoveChecker(MoveWalk):
         arm.takes_payload = False
         pattern = arm.pattern
         if self._binds_scrutinee(pattern, scrut_ty):
-            # `other => ...` binds the scrutinee itself (AGAST #4602): the
+            # `other => ...` binds the scrutinee itself: the
             # binding takes it, so moving it out drops it once.
             info = self.scope.vars.get(pattern.name)
             if info is not None:

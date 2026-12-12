@@ -782,7 +782,7 @@ fn main() -> i32
         assert len(errs) == 1 and "use of moved value: `q`" in str(errs[0])
 
 
-# AGAST #4657: TestMoveOutOfMutBorrowParam's by-value receivers, on every
+# TestMoveOutOfMutBorrowParam's by-value receivers, on every
 # compiler (test_every_compiler_refuses_a_by_value_receiver).
 _BY_VALUE_RECEIVER = {
     "param": "fn f(t:& Res) -> i32\n    return ^t.burn()\n",
@@ -962,8 +962,8 @@ fn f(t:& Res) -> i32
     [t]
     return 0
 """, "t", id="array_element_of_a_temporary"),
-        # AGAST #2948: a fill's value and a cast's operand are by-value reads.
-        # `[t; 1]`: a count above 1 is its own error too (AGAST #2963).
+        # A fill's value and a cast's operand are by-value reads.
+        # `[t; 1]`: a count above 1 is its own error too.
         pytest.param("""
 fn f(t:& Res) -> i32
     let a = [t; 1]
@@ -1281,7 +1281,7 @@ impl Wrap
         assert len(errs) == 1, errs
         assert f"cannot move out of a reference" in str(errs[0])
 
-    # AGAST #4657: the same rows on every compiler, at the receiver.  ritz1
+    # The same rows on every compiler, at the receiver.  ritz1
     # compiled `self.r.burn()` through an impl's `self:&` (a `*Wrap` local
     # its move check didn't count as a reference); `self: @&Wrap` / `@Wrap`
     # and the bare `self:&` are the other receivers that lend.
@@ -1330,7 +1330,7 @@ impl Wrap
                    + body + "\n" + main, 9)
             for name, (sig, body) in roots.items()})
 
-    # AGAST #2178: a match that owns nothing (`match t` of a `:&` param,
+    # A match that owns nothing (`match t` of a `:&` param,
     # `match @s`, a scrutinee read through a pointer) binds a copy of the
     # payload. Its owner still drops the original, so moving the copy out
     # would drop it twice.
@@ -2038,7 +2038,7 @@ fn f(d: D) -> i32
         self.assert_moved(
             self.body("var p = (T { id: 1 }, 2)\nvar x = p.0\neat(x)\neat(x)"), "x")
 
-    # ---- a module-level `var` (AGAST #2269) ----
+    # ---- a module-level `var` ----
 
     def global_body(self, text: str, params: str = "h: H") -> list:
         """`text` in `fn f`, with `var G: H` declared at module level."""
@@ -2148,7 +2148,7 @@ fn see(r: @Res) -> i32
         pytest.param("let a = ([t], 1)", id="array_in_tuple"),
         pytest.param("[t]", id="array_statement"),
         pytest.param("(t, 1)", id="tuple_statement"),
-        # AGAST #2948: a fill owns its value and a cast passes its operand on.
+        # A fill owns its value and a cast passes its operand on.
         pytest.param("let a = [t; 1]", id="array_fill"),
         pytest.param("let a: Res = t as Res", id="cast"),
     ]

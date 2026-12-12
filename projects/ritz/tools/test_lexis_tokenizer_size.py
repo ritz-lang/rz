@@ -20,7 +20,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[3]
 METRICS_PY = REPO / "projects" / "larb" / "tools" / "ritz-metrics" / "ritz_metrics.py"
 LEXIS = REPO / "projects" / "lexis"
-# #5975 split the tokenizer into lib/html/tokenizer*.ritz; `State` lives in
+# The tokenizer is split into lib/html/tokenizer*.ritz; `State` lives in
 # tokenizer_state.ritz, which the machine imports without a cycle.
 STATE_MODULE = LEXIS / "lib" / "html" / "tokenizer_state.ritz"
 # Sources only: build output and fetched deps are not lexis's code.

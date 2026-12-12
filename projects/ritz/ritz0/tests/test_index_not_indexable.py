@@ -68,7 +68,7 @@ NOT_INDEXABLES = {
     "array_element": ("S", "    var a: [2]S\n", "    return a[0]@[1].x\n"),
     "array_scalar_element": ("i32", "    var a: [3]i32 = [10, 20, 30]\n", "    return a[0]@[1]\n"),
     "struct_local": ("S", "    var s: S = S { x: 1, y: 2 }\n", "    return s@[1].x\n"),
-    # AGAST #2886: a scalar local.  ritz0 said "Cannot index type: i32" unlocated;
+    # A scalar local.  ritz0 said "Cannot index type: i32" unlocated;
     # ritz1_bootstrap and ritz1 compiled it.
     "scalar_local": ("i32", "    var n: i32 = 5\n", "    return n@[1]\n"),
     "scalar_local_store": ("i32", "    var n: i32 = 5\n", "    n@[1] = 7\n    return n\n"),
@@ -90,7 +90,7 @@ def _located(compile_with, compiler, name, setup, body, message, mark="@"):
     line = 1 + (HEADER + "pub fn main() -> i32\n" + setup).count("\n")
     program = f"{HEADER}pub fn main() -> i32\n{setup}{body.replace(mark, '', 1)}"
     batch = getattr(compile_with, "batch_compile", None)
-    got = batching.refused(compiler, program, batch) if batch else None  # AGAST #2806
+    got = batching.refused(compiler, program, batch) if batch else None
     if got is not None:
         out = got[0]
     else:
@@ -117,7 +117,7 @@ def test_a_value_is_not_a_pointer(compile_with, name, compiler):
     _located(compile_with, compiler, name, setup, body, NOT_A_POINTER)
 
 
-# AGAST #2885: the same `*x` outside a `[]`.  ritz0 raised an unlocated Python
+# The same `*x` outside a `[]`.  ritz0 raised an unlocated Python
 # ValueError ("Cannot dereference non-pointer") from each of its three deref sites
 # (a read, a `*x = ...` store, an `@*x`); ritz1_bootstrap and ritz1 compiled them.
 # `^` marks the `*`.
@@ -148,8 +148,8 @@ def test_a_bare_deref_of_a_pointer_still_runs(run_with, compiler):
     assert run_with(compiler, "int_pointer", program) == 15
 
 
-# `*h` of an integer borrow reads as the caller's int (#2045): it isn't a value.
-# ritz1 loaded through the int's value as an address, and segfaulted (#2971).
+# `*h` of an integer borrow reads as the caller's int: it isn't a value.
+# ritz1 loaded through the int's value as an address, and segfaulted.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_bare_deref_of_a_borrow_is_not_refused(run_with, compiler):
@@ -165,7 +165,7 @@ LEGAL = {
                    "    return vv[0][1]\n", 20),
     "vec_element_field": (STRUCTS, "    return sv[1].y\n", 20),
     "array_of_arrays": ("    var g: [2][3]i32\n    g[1][2] = 20\n", "    return g[1][2]\n", 20),
-    # A `*[3]i32` element indexes the array, not a raw buffer of arrays (#2968).
+    # A `*[3]i32` element indexes the array, not a raw buffer of arrays.
     "array_pointer_element": ("    var g: [2][3]i32\n    g[0][1] = 20\n    var pg: [1]*[3]i32\n"
                               "    pg[0] = @g[0]\n", "    return pg[0][1]\n", 20),
     "deref_of_pointer": (_new("i32", (10, 20, 30)) + "    let p: *Vec<i32> = @v\n",
@@ -179,11 +179,11 @@ POINTERS = ("    var a: [2]S\n    a[1].x = 20\n    var pv: Vec<*S> = vec_new<*S>
             "    pv.push(@a[0])\n")
 POINTER_ELEMENT = "    let s: S = pv[0][1]\n    return s.x\n"
 
-# AGAST #2887: each place `pv[0][1]` is, element 1 of the buffer `pv[0]` points at.
+# Each place `pv[0][1]` is, element 1 of the buffer `pv[0]` points at.
 # ritz1 took the element for an i64 (clang refused it), and `.x` was "unhandled
 # EXPR_MEMBER".  `pv[0]` is evaluated once (`pv[i()][1]` calls `i` once).
 # ritz0 refused `.f =` and `+=` on it, read `@` as the wrong place, and evaluated
-# `pv[i]` twice (#2968).
+# `pv[i]` twice.
 RAW_ELEMENTS = {
     "copy": POINTER_ELEMENT,
     "field": "    return pv[0][1].x\n",
@@ -220,7 +220,7 @@ ARRAYS = ("    var g: [2][3]i32\n    g[0][1] = 20\n    var pg: [2]*[3]i32\n"
           "    pg[1] = @g[0]\n    var r: [2][3]S\n    r[1][2].x = 20\n"
           "    var pr: [1]*[3]S\n    pr[0] = @r[1]\n")
 
-# AGAST #2995: each place `pg[1][1]` is.  ritz1 indexed `pg[1]` as a raw byte
+# Each place `pg[1][1]` is.  ritz1 indexed `pg[1]` as a raw byte
 # buffer, so `pg[1][1]` read byte 1 of g[0][0], SILENT; `pr[0][2].x` was
 # "unhandled EXPR_MEMBER".  `pg[1]` is evaluated once (`pg[i()][1]` calls `i` once).
 ARRAY_ELEMENTS = {
@@ -249,7 +249,7 @@ def test_the_legal_neighbours_still_run(run_with, name, compiler):
     assert run_with(compiler, name, f"{HEADER}pub fn main() -> i32\n{setup}{body}") == want
 
 
-# A `h:& T` borrow (#2045) reads as its referent, but `*h` is still a deref of the
+# A `h:& T` borrow reads as its referent, but `*h` is still a deref of the
 # pointer underneath, so `(*h)[i]` indexes the Vec.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
@@ -260,7 +260,7 @@ def test_a_borrow_derefs_to_its_vec(run_with, compiler):
 
 
 # An element that implements `Index` (§7.8) isn't one of these: `lv[0][1]` reads
-# through it, as `*lv[0].index(1)` (#2884).
+# through it, as `*lv[0].index(1)`.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_an_element_with_index_reads_through_it(run_with, compiler):
@@ -283,14 +283,14 @@ pub fn main() -> i32
     assert run_with(compiler, "index_element", program) == 20
 
 
-# AGAST #3038: `return *v` from a `-> S` fn, `v` an S by value.  A bare `self` is
-# one since #2393 (LANGUAGE_SPEC §5.4), so `*self` there has nothing to follow:
-# ritz0 refuses it as every other `*v` (#2885), at the `*`.  ritz1's struct-return
+# `return *v` from a `-> S` fn, `v` an S by value.  A bare `self` is
+# one (LANGUAGE_SPEC §5.4), so `*self` there has nothing to follow:
+# ritz0 refuses it as every other `*v`, at the `*`.  ritz1's struct-return
 # path read the loaded S as an address and clang refused its `inttoptr i64 %S`.
 # A tail `*self` and `let v: S = *self` were refused already.  `^` marks the `*`.
 SELF_TYPES = {
     "small": "struct R\n    x: i32\n",
-    # Big enough to return through a hidden pointer (sret, #1730).
+    # Big enough to return through a hidden pointer (sret).
     "big": "struct R\n    x: i32\n    a: i64\n    b: i64\n    c: i64\n    d: i64\n",
 }
 SELF_MAIN = ("pub fn main() -> i32\n    var k: R\n    k.x = 3\n"
@@ -319,7 +319,7 @@ def test_return_deref_of_a_struct_value_is_not_a_pointer(compile_with, name, com
     where = f"main.ritz:{before.count(chr(10)) + 1}:{len(before) - before.rfind(chr(10))}:"
     program = marked.replace("^", "", 1)
     batch = getattr(compile_with, "batch_compile", None)
-    got = batching.refused(compiler, program, batch) if batch else None  # AGAST #2806
+    got = batching.refused(compiler, program, batch) if batch else None
     if got is not None:
         out = got[0]
     else:

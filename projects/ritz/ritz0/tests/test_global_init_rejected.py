@@ -36,8 +36,8 @@ REJECTED = {
     "not_of_a_global": ("var x: bool\nvar g: bool = not x\n" + _MAIN, 2, 15, _NON_CONST),
     "neg_of_a_global": ("var x: i32\nvar g: i32 = -x\n" + _MAIN, 2, 14, _NON_CONST),
     "bit_not_of_a_global": ("var x: i32\nvar g: i32 = ~x\n" + _MAIN, 2, 14, _NON_CONST),
-    # AGAST #1539: a char / float initializer folds, but only into a slot of
-    # its kind.  ritz1 located the float misfits at column 1 until #3680.
+    # A char / float initializer folds, but only into a slot of
+    # its kind.  ritz1 locates the float misfits at column 1.
     "float_into_int": ("var g: i32 = 1.5\n" + _MAIN, 1, 14, _NOT_FLOAT),
     "neg_float_into_int": ("var g: i64 = -0.5\n" + _MAIN, 1, 14, _NOT_FLOAT),
     "float_cast_into_int": ("var g: i64 = 1.5 as i64\n" + _MAIN, 1, 14, _NOT_FLOAT),
@@ -58,7 +58,7 @@ def _compile(request, compiler, tmp_path, source):
     else:
         request.getfixturevalue("ritz1_bin")
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=tmp_path,
                               env=env, capture_output=True, text=True, timeout=300)
@@ -91,7 +91,7 @@ def test_ritz0_null_into_an_integer_global_is_a_located_error(request, tmp_path)
 
 
 # LARB R60 (§4.3): arithmetic and a float const are constant initialisers.
-# ritz0 lowered them since #3479; ritz1_bootstrap and ritz1 since #3480.
+# ritz0, ritz1_bootstrap and ritz1 all lower them.
 # test_const_init_r60.py runs their values on every compiler.
 # name -> (source, line, column)
 _R60_FORMS = {
@@ -112,8 +112,8 @@ def test_r60_initializer_is_accepted_by_every_compiler(request, tmp_path, compil
 
 
 # `null` fits a pointer slot only.  ritz0's words, at the initializer under
-# every compiler since LARB R60 (#3480); ritz1 used to say "is a float type
-# but has a null initializer" for an f64.  (Non-zero f32 is lowered now too.)
+# every compiler since LARB R60, so ritz1 does not say "is a float type
+# but has a null initializer" for an f64.  (Non-zero f32 is lowered too.)
 # name -> (source, line, column, message)
 _RITZ1_ONLY = {
     "null_into_float": ("var g: f64 = null\n" + _MAIN, 1, 14,
@@ -134,7 +134,7 @@ def test_ritz1_a_misfit_float_global_is_located_at_the_initializer(request, tmp_
     assert not ll.exists(), f"{compiler} wrote IR for {name}"
 
 
-# LARB R38 (#3374): a global's type is written, never read off its initializer.
+# LARB R38: a global's type is written, never read off its initializer.
 # name -> (source, line, column, message)
 _UNTYPED = {
     "bool": ("var g = true\n" + _MAIN, 1, 7, "a global needs a type: write `var g: bool = ...`"),

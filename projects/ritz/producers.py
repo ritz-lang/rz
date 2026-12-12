@@ -66,7 +66,7 @@ from pathlib import Path
 # Not resolved: the builder image's workspace (projects/builder/entrypoint.sh)
 # copies this file in and links the packages, read-only, from the image; a
 # resolved ROOT would put TOOLS_DIR in that read-only tree, as build.py's
-# resolved symlink once put the runtime objects there (AGAST #4847).
+# resolved symlink once put the runtime objects there.
 ROOT = Path(os.path.abspath(__file__)).parent   # projects/ritz
 PROJECTS = ROOT.parent                          # projects/
 BUILD_PY = ROOT / "build.py"
@@ -96,7 +96,7 @@ _UNSUPPORTED = re.compile(r"^rllvm: .*?(?::(\d+))?: unsupported: (.*)$")
 TOOL_BUILD_TIMEOUT = 1800
 
 # The copies build_pipeline runs, one directory per tree: a ROOT/build that
-# is shared by symlink between trees (get_output_dir, AGAST #3818) must not
+# is shared by symlink between trees (get_output_dir) must not
 # let one tree run the other's tools.
 TOOLS_DIR = (ROOT / "build" / "producers"
              / hashlib.sha256(str(ROOT).encode()).hexdigest()[:12])

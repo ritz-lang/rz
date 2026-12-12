@@ -21,7 +21,7 @@ three compilers run each row, so they stay in agreement.
 import pytest
 from test_ref_into_value import COMPILERS, _run
 
-# AGAST #2806: each test's rows share one compile per compiler (batching.py).
+# Each test's rows share one compile per compiler (batching.py).
 pytestmark = [pytest.mark.integration, pytest.mark.batched]
 
 # element type -> (a value with its top bit set, that value // 2 == value >> 1)

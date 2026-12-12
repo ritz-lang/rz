@@ -448,7 +448,7 @@ fn main() -> i32
         assert len(errors) == 0
 
 
-# AGAST #98: s"..." was removed. Bare "..." now produces StrView (which has
+# s"..." is gone. Bare "..." produces StrView (which has
 # the same { ptr, len } shape as Span<u8>) so the old TestSpanStringLiterals
 # class is obsolete. Coverage for bare-string → StrView typing lives in
 # test_sstring.ritz (the surviving file name is a historical artefact) and

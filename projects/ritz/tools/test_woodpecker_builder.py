@@ -164,7 +164,7 @@ def test_no_privilege_services_or_secrets_but_the_failure_reporter_token():
     for s in _steps():
         assert set(s) <= {"name", "image", "commands", "when", "backend_options",
                           "volumes", "environment"}, s
-    # AGAST #5235: the one secret is the failure reporter's AGAST_TOKEN, on
+    # the one secret is the failure reporter's AGAST_TOKEN, on
     # the package steps alone; the image wait has no business with it.
     assert text.count("from_secret") == len(_package_steps())
     for s in _package_steps():
@@ -272,7 +272,7 @@ def _step(tmp_path: Path, *args: str, summary: dict | None, exit_code: int = 0,
     (ws / ".github" / "scripts").mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, PATH=f"{stub}:{os.environ['PATH']}", STUB_DIR=str(tmp_path))
     # The step files failures with --file; never let a developer's own token
-    # reach the live API from a test (AGAST #5235).
+    # reach the live API from a test.
     env.pop("AGAST_TOKEN", None)
     r = subprocess.run(["bash", str(STEP_SCRIPT), *args], cwd=ws, env=env,
                        capture_output=True, text=True, timeout=30, check=False)

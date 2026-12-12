@@ -62,7 +62,7 @@ class TestRegex:
 class TestFindViolations:
     @pytest.fixture(autouse=True)
     def _tmp(self, tmp_path):
-        self.tmp_path = tmp_path  # pytest removes it; mkdtemp leaked one per test (#2875)
+        self.tmp_path = tmp_path  # pytest removes it; mkdtemp leaked one per test
 
     def _setup(self, files: dict[str, str]) -> Path:
         tmpdir = self.tmp_path

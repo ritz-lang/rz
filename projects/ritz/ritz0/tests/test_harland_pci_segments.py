@@ -217,7 +217,7 @@ def test_segments_past_0_are_enumerated_from_mcfg():
     assert "mcfg_parse(" in seg, seg
     # segment 0 was scanned over port I/O by pci_init; ECAM is checked against it
     assert "pci_ecam_check(" in seg, seg
-    # every MCFG bus nothing reached is probed for a root bus (#4599), which
+    # every MCFG bus nothing reached is probed for a root bus, which
     # covers segment 1+'s lowest bus too
     assert "pci_scan_roots(" in seg, seg
     roots = _body(code, "pci_scan_roots")
@@ -254,7 +254,7 @@ def test_q35_boot_checks_ecam():
     assert "[pci] ECAM matches port I/O" in text
 
 
-# --- other host bridges' root buses (AGAST #4599) ------------------------------
+# --- other host bridges' root buses ------------------------------
 #
 # pci_init scans bus 0 and the bridges below it. An EPYC has a root complex
 # per quadrant (root buses 0x00/0x40/0x80/0xC0 in one segment) and QEMU's

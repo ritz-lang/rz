@@ -45,7 +45,7 @@ class Loan:
     # The place's steps below the root: a field's name, or '[]' for an index
     # (R11a: any two indexes count as equal). `@c.x` is ('x',).
     path: Tuple[str, ...] = ()
-    # A `for`'s loan on the place its iterable indexes into (AGAST #2439): only
+    # A `for`'s loan on the place its iterable indexes into: only
     # a use of that place, or of one holding it, can move the buffer, so only
     # those conflict. `vs[0].a[2] = 50` is inside `vs` and stays legal.
     outer: bool = False
@@ -66,12 +66,12 @@ class VarInfo:
     # Borrow semantics for parameters (CONST/MUTABLE/MOVE)
     # If set, this parameter is a borrow and is effectively Copy
     borrow: Optional[rast.Borrow] = None
-    # Move-only fields moved out of the binding (a partial move, §13.6,
-    # AGAST #2171, #2232): dotted path below the binding (`f`, `f.g`) ->
+    # Move-only fields moved out of the binding (a partial move, §13.6):
+    # dotted path below the binding (`f`, `f.g`) ->
     # where. The binding stays usable through its other fields; using it
     # whole, the moved field, a parent of it or a part of it is an error.
     moved_fields: Dict[str, rast.Span] = field(default_factory=dict)
-    # `var x: T` with no initialiser, T with drop glue (§13.6, AGAST #4033):
+    # `var x: T` with no initialiser, T with drop glue (§13.6):
     # the declaration's span, which also stands as the "moved at" of each
     # part not written yet (uninit_rules.py), so `is` tells one from a move.
     uninit_span: Optional[rast.Span] = None
@@ -199,7 +199,7 @@ class MoveTypes:
             elif isinstance(item, rast.TypeAlias):
                 self.aliases[item.name] = item.target
         # The type parameters of the generic fn or impl being checked. They
-        # shadow any type of the same name (AGAST #2966): in `fn take<T>` the
+        # shadow any type of the same name: in `fn take<T>` the
         # `T` is the parameter, a copy type here, not a `struct T`.
         self.params: frozenset = frozenset()
         self._caches: dict[frozenset, dict[str, bool]] = {}

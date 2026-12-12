@@ -215,9 +215,9 @@ def test_a_harness_that_does_not_compile_is_not_stored(tmp_path, monkeypatch, te
 def test_harness_key_names_the_compiler_and_differs_from_the_module_key(tmp_path, monkeypatch,
                                                                          buildpy):
     # A key folds in cas.target_id(), whose first call runs `clang --version`;
-    # pin it so this pure test starts no process (AGAST #3807, spawn_guard).
+    # pin it so this pure test starts no process (spawn_guard).
     monkeypatch.setattr(cas, "_TARGET", "test-os/test-machine/test-clang")
-    # The producer is in the key (AGAST #4808): clang's, so no rllvm is
+    # The producer is in the key: clang's, so no rllvm is
     # built or hashed.
     monkeypatch.setenv("RITZ_OBJ_PRODUCER", "clang")
     src = tmp_path / "test_x.ritz"
@@ -232,7 +232,7 @@ def test_harness_key_names_the_compiler_and_differs_from_the_module_key(tmp_path
 
 @pytest.mark.unit
 def test_harness_key_is_none_for_an_unparseable_import(tmp_path, buildpy, monkeypatch):
-    # No process: a pinned target, and clang as the producer (AGAST #4808).
+    # No process: a pinned target, and clang as the producer.
     monkeypatch.setattr(cas, "_TARGET", "test-os/test-machine/test-clang")
     monkeypatch.setenv("RITZ_OBJ_PRODUCER", "clang")
     src = tmp_path / "test_x.ritz"
@@ -268,7 +268,7 @@ def test_unit_file_runs_no_ritz0_test_subprocess(tmp_path, monkeypatch, buildpy,
 @needs_clang
 @pytest.mark.parametrize("src, status, line", [
     (TEST_SRC.format(want=8), "fail", "✗ test_b.ritz — 0 passed, 1 failed"),
-    # A harness that does not compile is compile-failed (AGAST #3795): no
+    # A harness that does not compile is compile-failed: no
     # test ran, and the line shown is the compiler's diagnostic.
     ("import b\n\n[[test]]\nfn test_seven() -> i32\n    assert nope() == 7\n    0\n",
      "error", "Unknown function: nope"),
@@ -428,7 +428,7 @@ def test_the_build_budget_is_a_named_knob(monkeypatch, buildpy, env, want):
     assert buildpy.per_file_timeout() == 180
 
 
-# integration: it runs the ritz0 stub as a real subprocess (AGAST #3807).
+# integration: it runs the ritz0 stub as a real subprocess.
 @pytest.mark.integration
 def test_off_the_main_thread_the_unit_runs_as_a_subprocess(tmp_path, monkeypatch, buildpy):
     """SIGALRM (the in-process timeout) only works on the main thread."""

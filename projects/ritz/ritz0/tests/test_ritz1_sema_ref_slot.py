@@ -136,10 +136,10 @@ REACH = {
     # A local holding a fn calls it: `let f = mb` (inferred_fn_sig).
     "fn_local": ("fn mb(c: @&C) -> i32\n    c.x\n\nfn f() -> i32\n    var c = C { x: 1 }\n    let g = mb\n    g(@c)\n",
                  "7:7", SHARED_INTO_MUT),
-    # `let q = @&x[0]` of a `[2][2][3]i64` is a plane pointer (#2570): `*q` is its `[2][3]i64`.
+    # `let q = @&x[0]` of a `[2][2][3]i64` is a plane pointer: `*q` is its `[2][3]i64`.
     "plane_pointer": ("fn f()\n    var x: [2][2][3]i64 = [ [ [0; 3]; 2]; 2]\n    let q = @&x[0]\n    *q = [ [1, 2, 3]]\n",
                       "4:10", "an array literal of 1 element for a `[2][3]i64`"),
-    # A match arm's `@C` payload binding stays typed, as ritz0 reads it (AGAST #4143).
+    # A match arm's `@C` payload binding stays typed, as ritz0 reads it.
     "pointer_payload": ("enum E\n    S(@C)\n    N\n\nfn take(c: C) -> i32\n    c.x\n\n"
                         "fn f(e: E) -> i32\n    match e\n        E.S(v) => take(v)\n        _ => 0\n",
                         "10:24", SLOT_REF),
@@ -147,7 +147,7 @@ REACH = {
 
 # name -> the program after _C, accepted.
 OPEN = {
-    # `C_bump(d)` of a `self:& C` lends d (lent_self_call_view, #3278).
+    # `C_bump(d)` of a `self:& C` lends d (lent_self_call_view).
     "lent_self_call": "impl C\n    fn bump(self:& C)\n        self.x = 2\n\nfn f(c: C)\n    var d = c\n    C_bump(d)\n",
     "for_ref": "fn f(cs: [2]C) -> i32\n    var n: i32 = 0\n    for c in cs\n        let q: @C = @c\n        n = n + q.x\n    n\n",
     "through_a_pointer": "fn f(p: *C) -> i32\n    let q: *C = p\n    q.x\n",
@@ -162,7 +162,7 @@ OPEN = {
                                            "fn f(p: *[3]i32)\n    let q = h(p)\n    let e: @&i32 = @&q[1]\n    *e = 7\n"),
     # A match arm's `p` reuses the slot of the `if` block's `t`: `t`'s note (an
     # `@&P` view) is not `p`'s, so `p` stays the `@&C` the payload is (RsNote.name
-    # is the binding's identity, same_source; AGAST #5045, ritzlib/async/runtime.ritz).
+    # is the binding's identity, same_source; ritzlib/async/runtime.ritz).
     "reused_slot_drops_the_note": ("fn pick(c: @&C) -> Option<@&C>\n    Some(c)\n\n"
                                    "fn f(ps: @&[2]P, c: @&C, go: bool) -> i32\n    if go\n"
                                    "        let t = @&ps[0]\n        t.p = null\n"
@@ -185,7 +185,7 @@ def test_a_slot_error_stops_the_compile_before_emission(request, tmp_path, compi
     assert not bad, f"{compiler}:\n" + "\n".join(bad)
 
 
-# AGAST #4173: rows whose argument the call check refuses too, at the same
+# Rows whose argument the call check refuses too, at the same
 # call, after the slot error (walk order): its line:col and words.
 NOT_AN_ARRAY_PARAM = "argument 1 of `g` has the wrong type: the parameter doesn't take a whole array"
 AND_THE_CALL = {

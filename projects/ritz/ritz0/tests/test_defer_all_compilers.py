@@ -59,7 +59,7 @@ REFUSED = {
     "continue": ("pub fn main() -> i32\n    for i in 0..3\n        defer\n"
                  "            if i == 1\n                continue\n    0\n",
                  f"{L + 1}:9", "`continue` can't leave a deferred statement"),
-    # An `unsafe` block is not a loop: its `break` would leave the defer (#2248).
+    # An `unsafe` block is not a loop: its `break` would leave the defer.
     "break_in_unsafe": ("pub fn main() -> i32\n    for i in 0..3\n        defer\n"
                         "            unsafe\n                break\n    0\n",
                         f"{L + 1}:9", "`break` can't leave a deferred statement"),
@@ -71,7 +71,7 @@ REFUSED = {
     "moved_before": ("pub fn main() -> i32\n    let a = Noisy { id: 1 }\n"
                      "    defer note(a.id)\n    consume(a)\n    0\n",
                      f"{L + 1}:5", "`a` may be moved before the deferred statement runs"),
-    # AGAST #2810: a deferred move of an outer binding, run on `continue`,
+    # A deferred move of an outer binding, run on `continue`,
     # reaches the loop head moved, so the next pass's defer finds it gone.
     "moved_on_continue": ("pub fn main() -> i32\n    let a = Noisy { id: 1 }\n"
                           "    for i in 0..2\n        defer consume(a)\n"
@@ -90,20 +90,20 @@ RUNS = {
     "deferred_move": ("pub fn go() -> i32\n    let a = Noisy { id: 1 }\n"
                       "    defer consume(a)\n    note(2)\n    0\n\n"
                       "pub fn main() -> i32\n    go()\n    log as i32\n", 251),
-    # AGAST #2810: a `return` expression's temporaries drop before the
+    # A `return` expression's temporaries drop before the
     # defers run (§13.6 then §13.7): the temporary's 2, then the defer's 1.
     "return_temp_first": ("fn mk(id: i64) -> Noisy\n    Noisy { id: id }\n\n"
                           "pub fn go() -> i64\n    defer note(1)\n"
                           "    return mk(2).id\n\n"
                           "pub fn main() -> i32\n    go()\n    log as i32\n", 21),
-    # AGAST #2854: the same for a fn's tail expression, which is its
+    # The same for a fn's tail expression, which is its
     # return value: the temporary's 2, then the defer's 1.
     "tail_temp_first": ("fn mk(id: i64) -> Noisy\n    Noisy { id: id }\n\n"
                         "pub fn go() -> i64\n    defer note(1)\n"
                         "    mk(2).id\n\n"
                         "pub fn main() -> i32\n    go()\n    log as i32\n", 21),
-    # AGAST #4072: a procedure's tail value goes nowhere, so it is a
-    # temporary dropped at the `ret` (§13.6, #2253): the note's 1, then 2.
+    # A procedure's tail value goes nowhere, so it is a
+    # temporary dropped at the `ret` (§13.6): the note's 1, then 2.
     "proc_tail_dropped": ("fn mk(id: i64) -> Noisy\n    Noisy { id: id }\n\n"
                           "pub fn go()\n    note(1)\n    mk(2)\n\n"
                           "pub fn main() -> i32\n    go()\n    log as i32\n", 12),

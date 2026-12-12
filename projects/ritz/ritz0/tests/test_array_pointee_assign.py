@@ -89,7 +89,7 @@ ACCEPTED = {
         "    let b: *u8 = q\n    let r: *[3]i32 = b\n    return r[2]\n"
     ),
     # A generic's `T = *S` keeps S's name and a defaulted scalar kind: both
-    # pointees are the same struct, not one type for another (#3999).
+    # pointees are the same struct, not one type for another.
     "generic_pointer": (
         "struct Entry\n    x: i32\n\nstruct Box<T>\n    val: T\n\n"
         "fn put<T>(b: @&Box<T>, x: T)\n    b.val = x\n\n"
@@ -132,11 +132,11 @@ def test_a_struct_pointer_at_a_call_keeps_its_wrong_type_words(tmp_path):
                     "argument 1 of `f` has the wrong type: *C != *D")
 
 
-# AGAST #1387: what the checker leaves to the emitter at a call, a struct
+# What the checker leaves to the emitter at a call, a struct
 # pointer the emitter can't trace to a local (here a call's result), reached
 # _convert_type's blanket bitcast and compiled. R71 lets that bitcast make a
 # `*u8` of a pointer or a pointer of a `*u8`, nothing else: any other pointer
-# goes to the call unconverted, and #1366's wrapper names the argument. A
+# goes to the call unconverted, and the wrapper names the argument. A
 # call through a fn pointer is the checker's (R71's words), so has no row.
 _GIVE_C = _STRUCTS + "fn give(c: *C) -> *C\n    c\n\n"
 CALL_REFUSED = {
@@ -174,7 +174,7 @@ CALL_ACCEPTED = {
 }
 
 
-# AGAST #4935: on all three compilers.  ritz1 typed no call's result, so
+# On all three compilers.  ritz1 typed no call's result, so
 # compiled every row; it types it as ritz0 does, by its declared return.
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_call_argument_pointer_is_not_bitcast(tmp_path, compiler):

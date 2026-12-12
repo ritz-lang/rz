@@ -39,11 +39,11 @@ _ARM = "fn f(x: i64) -> i64\n    match x\n        {} => 1\n        _ => 0\n"
 
 # name -> (source, line, column) of the `|`.
 UNIONS = {
-    # test_level24.ritz's alias (the file went with #3409).
+    # test_level24.ritz's alias (the file is gone).
     "alias": ("type X = i64 | bool\n", 1, 14),
     # Inline, in a parameter.
     "param": ("fn f(x: i64 | bool) -> i64\n    0\n", 1, 13),
-    # After `:&`, one token since AGAST #1565.
+    # After `:&`, one token.
     "borrow_param": ("fn f(x:& i64 | bool) -> i64\n    0\n", 1, 14),
     # Under a fn type's undelimited return: still the alias's `|`.
     "fn_type_return": ("type F = fn() -> i64 | bool\n", 1, 22),
@@ -115,13 +115,13 @@ def test_cast_then_bitwise_or_is_an_expression():
 
 
 # ---------------------------------------------------------------------------
-# ritz1_bootstrap and ritz1 (#3411): a compile that stops at the parse
+# ritz1_bootstrap and ritz1: a compile that stops at the parse
 # ---------------------------------------------------------------------------
 
 def _ritz1(request, compiler, tmp_path, source):
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     src = tmp_path / "unit.ritz"
     src.write_text(source)

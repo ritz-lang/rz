@@ -24,14 +24,14 @@ from pathlib import Path
 
 import pytest
 
-# Every test here runs bash/the valet suites (AGAST #4092: spawn_guard).
+# Every test here runs bash/the valet suites (spawn_guard).
 pytestmark = pytest.mark.integration
 
 REPO = Path(__file__).resolve().parents[3]
 TEST_DIR = REPO / "projects/valet/test"
 RUN_ALL = TEST_DIR / "run_all.sh"
 
-# The suites that ran nowhere before #1403 (main.yml gates the others).
+# The suites that run nowhere else (main.yml gates the others).
 ORPHANED = [
     "test_dirlist.sh",
     "test_etag.sh",

@@ -139,7 +139,7 @@ def test_every_odr_definition_has_its_comdat(tmp_path, compiler):
     for name, rest in defines:
         assert re.search(r'\bcomdat\b', rest), f"@{name} has no comdat: {rest[:200]}"
         assert name in comdats, f"no `${name} = comdat any` for @{name}"
-    # Since AGAST #5027 ritz1, as ritz0, defines a global only in its own
+    # ritz1, as ritz0, defines a global only in its own
     # module, external or internal: none is ODR, so none can join a group.
     # memory.ritz defines some.
     ir = _emit_ir(compiler, RITZ_ROOT / "ritzlib" / "memory.ritz", tmp_path / "memory.ll")

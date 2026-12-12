@@ -69,9 +69,9 @@ DEFAULT_GENERATED = GENERATED_MODULES
 
 DEFAULT_SRC = ritz1_arch.DEFAULT_SRC
 DEFAULT_BASELINE = _TOOLS / "ritz1_metrics_baseline.json"
-# One acceptance file per AGAST ticket (AGAST #4447).  The shared baseline
+# One acceptance file per AGAST ticket.  The shared baseline
 # blob above is the base and is not rewritten by a room, so two rooms raising
-# the same metric never edit the same hunk (the repo idiom from #3963).
+# the same metric never edit the same hunk.
 DEFAULT_ACCEPT = _TOOLS / "ratchet_accept"
 # projects/ritz/tools -> projects/ritz -> projects -> repo root.
 _REPO_ROOT = _TOOLS.parents[2]

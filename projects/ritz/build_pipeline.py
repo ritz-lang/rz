@@ -54,13 +54,13 @@ RUNTIME_DIR = ROOT / "runtime"
 # Architecture-specific runtime files
 import platform
 ARCH = platform.machine()  # e.g., 'x86_64'
-# The one `_start` (docs/V1_ABI_CLEANUP.md, AGAST #200): it calls
+# The one `_start` (docs/V1_ABI_CLEANUP.md): it calls
 # main(argc, argv, envp) whatever shape `main` is written in.
 RITZ_START = RUNTIME_DIR / f"ritz_start.{ARCH}.o"
 
 
 # =============================================================================
-# LLVM IR verification (AGAST #1308)
+# LLVM IR verification
 # =============================================================================
 #
 # Set RITZ_VERIFY_IR=1 to run the LLVM verifier over every module we emit,
@@ -162,15 +162,14 @@ _VERIFIER_WARNING_LOCK = threading.Lock()
 # assuming the semantics of any libc symbol we do define ourselves. The UEFI
 # path already passed -ffreestanding; the Linux path never did.
 #
-# AGAST #1313 -- IMPORTANT, READ BEFORE TRUSTING THESE FLAGS:
+# IMPORTANT, READ BEFORE TRUSTING THESE FLAGS:
 # These flags do NOT prevent the rewrite described above, and never did. They
 # are FRONTEND flags, and every site below hands clang an already-emitted .ll
 # (`clang -c foo.ll`). The frontend does not run on IR input, so it never
 # attaches the `nobuiltin` / "no-builtins" attributes that the IR-level passes
 # actually consult. Measured on clang 21.1.8: compiling the same .ll with and
-# without these flags produces byte-identical libc references. The bcmp
-# incident above was fixed by the flags only because that path still compiled
-# from source.
+# without these flags produces byte-identical libc references. The flags fix
+# the bcmp incident above only on a path that compiles from source.
 #
 # The real fix is that ritz0 and ritz1 now emit "no-builtins" on every
 # function definition, so the property travels with the IR and holds no
@@ -185,15 +184,15 @@ _VERIFIER_WARNING_LOCK = threading.Lock()
 # add them somewhere new expecting them to fix a libc-call regression on IR.
 FREESTANDING_FLAGS = ["-ffreestanding", "-fno-builtin"]
 
-# The CPU a `target_os = "harland"` binary compiles for (AGAST #4965): SSE4.2
+# The CPU a `target_os = "harland"` binary compiles for: SSE4.2
 # and POPCNT, no AVX, whatever the build host is. Harland runs on QEMU's
 # Haswell-v1 under TCG and on `-cpu host` under KVM; both have it.
 HARLAND_MARCH = "x86-64-v2"
 
-# AGAST #1731: bounds for the per-source `clang -c -O2 <x>.ll` object compile.
+# bounds for the per-source `clang -c -O2 <x>.ll` object compile.
 #
-# That compile used to run unbounded, and a failure quietly fell back to
-# handing the .ll to the link step. Together those hid #1730 for a whole gate:
+# That compile is bounded, and a failure is an error: falling back to
+# handing the .ll to the link step would hide a failure for a whole gate:
 # under `ulimit -v` clang hit the cap on ritz1's tokens.ll, build.py swallowed
 # it and reported success; without the ulimit, every gate hung or OOM'd the
 # host (13+ GB clang, WSL down twice).
@@ -248,7 +247,7 @@ def _limit_address_space(limit_bytes: int):
     return apply
 
 
-# AGAST #1736: a clang crash puts its cause at the top (the backend error,
+# a clang crash puts its cause at the top (the backend error,
 # then "N. Running pass '...' on function '@f'") and then dozens of stack
 # frames, so a bare tail is all frames. These lines are kept from the head.
 _CLANG_CRASH_CAUSE = re.compile(
@@ -282,7 +281,7 @@ def _stderr_tail(stderr: str, lines: int = CLANG_OBJ_STDERR_TAIL) -> str:
 
 
 # The triple a hosted module declares: ritz0's and ritz1's default --target,
-# and the runtime shim's. Every hosted `.ll` compile names it (AGAST #4978):
+# and the runtime shim's. Every hosted `.ll` compile names it:
 # with no --target clang compiles for its own default triple
 # (`x86_64-pc-linux-gnu` on Ubuntu) and warns -Woverride-module on every
 # module that declares another one.
@@ -397,7 +396,7 @@ if str(RITZ0_DIR) not in sys.path:
     sys.path.insert(0, str(RITZ0_DIR))
 import module_interface  # noqa: E402  (ritz0/, G9 interface hashes)
 
-# Global build cache instance. Since AGAST #1808 it only supplies the import
+# Global build cache instance. It only supplies the import
 # graph (resolver scans, persisted per worktree) and the compiler fingerprint;
 # compiled artifacts live in the shared `cas.ArtifactStore`.
 _build_cache: dict[str, BuildCache] = {}
@@ -446,7 +445,7 @@ def _cas_module_key_material(src: Path, cache: BuildCache, compiler: str,
     flags = {"compiler": compiler, "emit": "no-runtime",
              "obj": OBJ_CLANG_FLAGS if object_flags is None else object_flags,
              "verify_ir": _verify_ir_enabled()}
-    # AGAST #4808: the program that writes the object (DESIGN "Cache
+    # the program that writes the object (DESIGN "Cache
     # identity"), so a warm build runs the producer selected now.
     if object_flags is None:
         obj_flags = OBJ_CLANG_FLAGS
@@ -458,7 +457,7 @@ def _cas_module_key_material(src: Path, cache: BuildCache, compiler: str,
         flags["producer"] = producers.obj_identity(obj_flags)
     except producers.ProducerError:
         return None     # compiled uncached; compile_ll_to_obj reports it
-    # AGAST #1920: every `rz test --all` file unit is its own process and
+    # every `rz test --all` file unit is its own process and
     # re-keyed the same ritzlib/ritzunit modules (~5 ms each: closure scan,
     # an interface-hash lookup per import, module identities).
     src = Path(src).resolve()
@@ -512,7 +511,7 @@ def cas_module_material(src: Path, cache: BuildCache, compiler: str,
 
 
 # ---------------------------------------------------------------------------
-# Closure memo (AGAST #1920)
+# Closure memo
 # ---------------------------------------------------------------------------
 #
 # A result computed from a module's import closure (its store key, or the
@@ -602,9 +601,9 @@ def closure_memo_put(material: dict, value: dict, files) -> None:
         pass  # a memo is an optimisation; never fail a build over it
 
 
-# A top-level private fn, whose symbol carries its file (AGAST #1858), and a
+# A top-level private fn, whose symbol carries its file, and a
 # generic declaration, whose instance is emitted in another file's object and
-# may call that fn by its symbol (#4356, #4608). Line-based and generous: a
+# may call that fn by its symbol. Line-based and generous: a
 # false match only costs a store hit.
 _PRIVATE_FN_RE = re.compile(r"^(?:(?:async|const|unsafe)\s+)*fn\s+(?!main\b)\w", re.M)
 _GENERIC_DECL_RE = re.compile(
@@ -649,9 +648,9 @@ def _cas_key_material(src: Path, closure, cache: BuildCache, compiler: str,
     if bound:
         flags["symbol_paths"] = bound
     dep_digest = None
-    # G9 (AGAST #1810): ritz0 reads its imports' interfaces, not their
+    # G9: ritz0 reads its imports' interfaces, not their
     # sources, so its objects depend on interface hashes: a body-only edit
-    # to an import keeps every importer's key. G9b (AGAST #1899): ritz1
+    # to an import keeps every importer's key. G9b: ritz1
     # strips each import to the same interface (or less) before anything
     # reads it (main.ritz strip_to_interface), so the same holds for it.
     # RITZ0_NO_INTERFACES is ritz0's switch only; ritz1 always strips.
@@ -697,7 +696,7 @@ def cas_harness_key(src: Path, closure, compiler: str) -> Optional[str]:
     """
     flags = {"compiler": compiler, "emit": "test-table", "artifact": "o"}
     try:
-        flags["producer"] = producers.obj_identity(OBJ_CLANG_FLAGS)   # AGAST #4808
+        flags["producer"] = producers.obj_identity(OBJ_CLANG_FLAGS)   #
     except producers.ProducerError:
         return None
     return _cas_key(src, closure, get_build_cache(compiler), compiler, flags)
@@ -742,7 +741,7 @@ def cas_object(src: Path, out_obj: Path, *, project_root: Path,
         material = cas_module_material(src, cache, "ritz0") if key is not None else None
     # The same stem build.py's compile_modules gives it (module_stem), so
     # whichever entry point fills the store first, every fetch of this key
-    # is one object: clang's STT_FILE records this `.ll` name (AGAST #5187).
+    # is one object: clang's STT_FILE records this `.ll` name.
     ll_path = out_obj.with_name(module_stem(src) + ".ll")
 
     def compile_it() -> Optional[str]:
@@ -769,14 +768,14 @@ def cas_object(src: Path, out_obj: Path, *, project_root: Path,
             raise cas.BuildFailed(error)
         return {"ll": ll_path, "o": out_obj}
 
-    # AGAST #1911: single-flight, so parallel callers missing on one key
+    # single-flight, so parallel callers missing on one key
     # compile it once between them.
     ident = cas.module_identity(src)
     meta = {"module": ident, "compiler": "ritz0"}
     if material is not None:
         meta["material"] = material
     try:
-        # AGAST #2794: fetch, so a hit gc'd before the copy rebuilds.
+        # fetch, so a hit gc'd before the copy rebuilds.
         cas.ArtifactStore().fetch(
             key, "o", build_fn, out_obj, identity=ident, meta=meta)
     except cas.BuildFailed as e:
@@ -871,7 +870,7 @@ def ensure_runtime_object(obj_path: Path) -> bool:
             and _read_text(source_path) == source):
         return True
 
-    # Build into a private temp file and rename it into place (AGAST #2792).
+    # Build into a private temp file and rename it into place.
     # The object is at a fixed path shared by every concurrent build (xdist
     # workers, parallel rooms' tools): written in place, a second process
     # sees an existing, newer-than-.ll, half-written object and links it.
@@ -1065,7 +1064,7 @@ def ritz1_env(namespaces: dict | None = None) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# AGAST #1382: binary provenance.
+# binary provenance.
 #
 # The only question the project-level fast path may ask is "was THIS binary
 # produced from THESE sources by THIS compiler with THIS link profile?".
@@ -1240,7 +1239,7 @@ class Target:
     target_os: str = ""
     stack_protector: bool = False
     no_red_zone: bool = False
-    # The compiler's --target, so it knows the triple (AGAST #3488, #4607):
+    # The compiler's --target, so it knows the triple:
     # the kernel's traps and asserts must reach ritz_platform_fatal, not an
     # exit syscall.
     triple: str = ""
@@ -1352,7 +1351,7 @@ def _list_deps(src_path: Path, *, project_root: Path,
     return result
 
 
-# AGAST #4775: the closure store, created on first use (it needs ritz0's
+# the closure store, created on first use (it needs ritz0's
 # fingerprint). Tests swap in their own.
 _CLOSURES: ClosureStore | None = None
 
@@ -1498,7 +1497,7 @@ def module_compile_cmd(compiler: str, src: Path, ll_path: Path, target: Target, 
             return None
     else:
         cmd = [sys.executable, str(RITZ0), str(src), "-o", str(ll_path), "--no-runtime"]
-        # Pass dependencies if any (RFC #109 Phase 2)
+        # Pass dependencies if any
         if dependencies:
             cmd.extend(["--deps", _deps_json(dependencies)])
         # Pass source roots if any (for import resolution)
@@ -1630,7 +1629,7 @@ def compile_modules(sources: list[Path], artifact_dir: Path, *, cache, store, us
 
     link_files = []
     compile_failures: List[Tuple[Path, str]] = []
-    obj_failures: List[str] = []  # AGAST #1731
+    obj_failures: List[str] = []  #
 
     def take(job, failure) -> bool:
         """File one module's outcome. False when the build cannot go on."""
@@ -1643,7 +1642,7 @@ def compile_modules(sources: list[Path], artifact_dir: Path, *, cache, store, us
         if kind == "obj":
             obj_failures.append(msg)
         else:
-            # AGAST #1286: collect and keep going so every broken file is
+            # collect and keep going so every broken file is
             # reported, not just whichever one happened to be compiled
             # first. Checked after the loop, before linking.
             compile_failures.append((job.src, msg))
@@ -1675,7 +1674,7 @@ def compile_modules(sources: list[Path], artifact_dir: Path, *, cache, store, us
                     pool.shutdown(cancel_futures=True)
                     return None
 
-    # AGAST #1286: every source has now been attempted. If any failed,
+    # every source has now been attempted. If any failed,
     # report them all and stop before linking — linking a partial set of
     # objects would only produce confusing undefined-symbol errors on top
     # of the real diagnostics.
@@ -1702,16 +1701,16 @@ class _ModuleJob:
         # A stable name for this module's .ll/.o (module_stem): clang records
         # it in the object's STT_FILE symbol and `ar` the member name, so a
         # worktree, the builder image and an installed copy must name it
-        # alike for their objects to be the same bytes (AGAST #4865, #5187).
+        # alike for their objects to be the same bytes.
         src_name = module_stem(src)
-        # AGAST #1808: the shared content-addressed store. A hit is an
+        # the shared content-addressed store. A hit is an
         # object compiled from exactly this source and import closure, by
         # this compiler, with these flags: in this worktree or any other.
         # It replaces the per-worktree .ritz-cache objects (and the
         # .bc/.ll tiers, which a hit on the .o always made unreachable).
         cas_key = (cas_module_key(src, cache, compiler, target.key_flags)
                    if use_cache else None)
-        # AGAST #5066: the key's material, recorded in the store's meta so a
+        # the key's material, recorded in the store's meta so a
         # later miss of this module names why its key is new.
         cas_material = (cas_module_material(src, cache, compiler, target.key_flags)
                         if cas_key is not None else None)
@@ -1732,7 +1731,7 @@ class _ModuleJob:
             if failure is not None:
                 raise cas.BuildFailed(failure)
             return {"ll": self.ll_path, "o": self.obj_path}
-        # AGAST #1911: single-flight. A hit, or a key another process (or
+        # single-flight. A hit, or a key another process (or
         # thread) is compiling right now, is copied; only a caller that
         # still misses under the key's lock compiles.
         ident = cas.module_identity(self.src)
@@ -1742,7 +1741,7 @@ class _ModuleJob:
         if target.freestanding:
             meta["freestanding"] = target.key_flags
         try:
-            # AGAST #2794: fetch, so a hit gc'd before the copy rebuilds.
+            # fetch, so a hit gc'd before the copy rebuilds.
             store.fetch(self.cas_key, "o", build_fn, self.obj_path, identity=ident, meta=meta)
         except cas.BuildFailed as e:
             return e.args[0]
@@ -1764,7 +1763,7 @@ class _ModuleJob:
             return ("compile", result.stderr)
         relay_compiler_warnings(result.stderr)
 
-        # AGAST #1308: verify before clang, and before the .ll is cached.
+        # verify before clang, and before the .ll is cached.
         # Caching invalid IR would make the bug survive a rebuild and then
         # reappear on a machine whose clang is stricter, which is exactly
         # the failure mode this is here to kill.
@@ -1772,14 +1771,14 @@ class _ModuleJob:
         if ir_error is not None:
             return ("compile", ir_error)
 
-        # AGAST #192: Pre-compile freshly emitted .ll to .o.  Without
+        # Pre-compile freshly emitted .ll to .o.  Without
         # this, the link step pays for full IR lowering on every file
         # (cached or not).  Caching the .o means subsequent rebuilds —
         # even ones that re-invoke ritz1 — skip clang's slow path.
         #
-        # AGAST #1731: there is deliberately no .bc / .ll fallback here.
-        # One used to swallow a failed (or capped) -O2 compile and link the
-        # .ll instead, which hid #1730 for a whole gate.
+        # there is deliberately no .bc / .ll fallback here.
+        # Swallowing a failed (or capped) -O2 compile and linking the
+        # .ll instead would hide the failure for a whole gate.
         obj_error = compile_ll_to_obj(self.ll_path, self.obj_path, self.src, target.obj_flags)
         if obj_error is not None:
             return ("obj", obj_error)
@@ -2021,14 +2020,14 @@ def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources:
     # compiler is unchanged.
     compiler_changed = cache.invalidate_if_compiler_changed() if use_cache else False
 
-    # AGAST #1808: compiled modules come from, and go to, the shared store.
+    # compiled modules come from, and go to, the shared store.
     store = cas.ArtifactStore()
 
     # Pass the package directory as project root (fallback to ritz ROOT for
     # standalone builds), so ritzlib resolves the same way for every
     # dependency.
     project_root = pkg_dir if pkg_dir else ROOT
-    # AGAST #1832: the per-module cache must resolve imports exactly as
+    # the per-module cache must resolve imports exactly as
     # list_deps does, or modules found via source roots / dependency
     # namespaces drop out of its import graph.
     cache.set_import_context(
@@ -2047,7 +2046,7 @@ def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources:
             if src not in all_sources:
                 all_sources.insert(-1, src)  # Insert before main
 
-    # AGAST #192 / #1382: project-level fast path. Skip emit/link entirely
+    # project-level fast path. Skip emit/link entirely
     # only when the binary's manifest proves it was built from exactly the
     # current content of every transitive source, by the current compiler
     # (name + hash: editing a ritz0 codegen file or rebuilding ritz1 changes
@@ -2058,7 +2057,7 @@ def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources:
     # next to each source answers a question about the source, not about
     # this binary. A bare `touch` still hits the fast path because content
     # is what's compared. `use_cache` gates it so debug runs always rebuild.
-    # AGAST #4866: each package's prebuilt archive, or why not.
+    # each package's prebuilt archive, or why not.
     packages_plan = plan_packages(all_sources, cache, compiler, use_cache=use_cache,
                                   dependencies=dependencies)
     try:
@@ -2075,7 +2074,7 @@ def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources:
         return bin_path
 
     # The entry contract's parse half, once the up-to-date shortcut has
-    # committed to a rebuild (AGAST #5067): a no-op build never parses, and a
+    # committed to a rebuild: a no-op build never parses, and a
     # declared entry function the source does not define still fails here.
     error = _entry_function_missing(entry, entry_fn, src_path, pkg_dir)
     if error is not None:
@@ -2112,7 +2111,7 @@ def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources:
         if link_files is None:
             return None
 
-        # Link to a private name, then publish it with its own hash (#1499).
+        # Link to a private name, then publish it with its own hash.
         linked = private_output_path(bin_path)
         try:
             print(f"  link {name}")
@@ -2133,7 +2132,7 @@ def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources:
             shutil.rmtree(artifact_dir, ignore_errors=True)
 
 
-# AGAST #2141: exit code for "every failure was a missing toolchain binary".
+# exit code for "every failure was a missing toolchain binary".
 # The room gate runs `rz build --all`; on a machine without lld-link, harland's
 # UEFI loader cannot link. Exit 1 there would read as a regression, and
 # excusing it would read as a pass -- it is neither, so it gets its own code.
@@ -2273,7 +2272,7 @@ def compile_library(lib: LibraryConfig, out_dir: Path, *, keep_artifacts: bool =
 
         # A fresh archive, then a rename: `ar r` into the old one would keep
         # the members of modules that have since been deleted.
-        # A private name, so concurrent builds never share it (#1499).
+        # A private name, so concurrent builds never share it.
         tmp_archive = private_output_path(archive)
         try:
             result = bounded_run.step(
@@ -2362,14 +2361,14 @@ def freestanding_target(bin_config: BinaryConfig, opt_level: int = 0) -> Target:
     else:
         # Harland's kernel sets CR4.OSXSAVE and XCR0 for x87/SSE (plus AVX
         # when the CPU offers it) and saves each process's state with
-        # XSAVE/XRSTOR (AGAST #5617), so VEX instructions are legal for a
+        # XSAVE/XRSTOR, so VEX instructions are legal for a
         # process. Compiled code still must not use them: the kernel itself
         # runs between saves, using SSE only with interrupts disabled, and a
         # process must start correctly on a CPU whose XCR0 lacks AVX. A Harland
         # binary therefore names a fixed CPU, never the build host's:
-        # #4912's `-march=native -mno-avx` still emitted %ymm struct copies
+        # `-march=native -mno-avx` still emits %ymm struct copies
         # on an AVX10 host (+avx10.1-512 survives -avx), and the object's
-        # store key never said which host built it (AGAST #4965). -maes
+        # store key does not say which host built it. -maes
         # lets cryptosec's AES-NI path compile; -mno-avx stays as a belt
         # over a baseline change.
         harland = bin_config.target_os == "harland"
@@ -2457,7 +2456,7 @@ def assemble_objects(asm_files: list[Path], pkg_dir: Path,
 
 def freestanding_runtime_path(bin_config: BinaryConfig) -> Path:
     """Where the _start shim of a link_runtime [[bin]] lives (built or not)."""
-    # One `_start` per OS; it calls main(argc, argv, envp) (AGAST #200).
+    # One `_start` per OS; it calls main(argc, argv, envp).
     runtime_variant = "ritz_start"
     if bin_config.target_os == "harland":
         runtime_suffix = ".harland.x86_64.o"
@@ -2524,7 +2523,7 @@ def link_uefi(name: str, bin_path: Path, object_files: list[Path],
 
     # Direct PE/COFF linking with lld-link: a proper PE32+ with the
     # optional header UEFI expects.  `/Brepro` writes a content hash as the
-    # PE header timestamp instead of the wall clock (AGAST #5187): without
+    # PE header timestamp instead of the wall clock: without
     # it the same objects link to a different BOOTX64.EFI every second, so a
     # reproducible build can never compare two UEFI binaries.
     print("  📦 Linking PE/COFF with lld-link...")
@@ -2607,7 +2606,7 @@ def freestanding_provenance(bin_config: BinaryConfig, sources: list[Path], compi
             incbins = [_file_record(pkg_dir / m.group(1))
                        for line in asm_file.read_text().split("\n")
                        if ".incbin" in line and (m := _INCBIN.search(line))]
-        # AGAST #4808: the assembler's identity next to each .s, so a
+        # the assembler's identity next to each .s, so a
         # rebuilt razm (or the switch to `as`) relinks.
         asm.append(_file_record(asm_file) + [incbins, asm_id])
     script = bin_config.linker_script
@@ -2615,8 +2614,8 @@ def freestanding_provenance(bin_config: BinaryConfig, sources: list[Path], compi
     target_flags = {"objects": objects.key_flags, "uefi": is_uefi,
                     "pic": bin_config.pic, "link_runtime": bin_config.link_runtime}
     if is_uefi:
-        # The manifest's entry function half is the PE entry symbol (AGAST
-        # #4434), so changing it must relink rather than reuse this binary.
+        # The manifest's entry function half is the PE entry symbol, so changing it
+        # must relink rather than reuse this binary.
         target_flags["entry"] = bin_config.entry_fn
     record.update(
         target=target_flags,
@@ -2719,7 +2718,7 @@ def compile_freestanding_binary(
 
     # Freestanding builds name their source roots absolutely and do not
     # pass --project-root to the compiler; kept as it was before the
-    # stages were shared (AGAST #1835), so the IR is unchanged.
+    # stages were shared, so the IR is unchanged.
     abs_source_roots = [str(pkg_dir / sr) for sr in source_roots] if source_roots else None
 
     # Step 1: Discover all Ritz source files via imports
@@ -2729,9 +2728,9 @@ def compile_freestanding_binary(
     if all_sources is None:
         return None
 
-    # AGAST #1896: objects come from, and go to, the shared store, as
+    # objects come from, and go to, the shared store, as
     # compile_binary's do, keyed by this target's object flags; the
-    # package stamps (AGAST #4866) are keyed the same way.
+    # package stamps are keyed the same way.
     cache.set_import_context(
         project_root=pkg_dir,
         dependencies={n: (s.path, s.sources) for n, s in (dependencies or {}).items()},
@@ -2746,7 +2745,7 @@ def compile_freestanding_binary(
     packages_plan = plan_packages(all_sources, cache, compiler, key_flags=target.key_flags,
                                   use_cache=use_cache, dependencies=dependencies)
 
-    # AGAST #3632: the fast path compile_binary has had since #1382, on a
+    # the fast path compile_binary has, on a
     # record of everything that decides a freestanding binary's bytes.
     try:
         provenance = freestanding_provenance(bin_config, all_sources, compiler,
@@ -2761,7 +2760,7 @@ def compile_freestanding_binary(
         return bin_path
 
     # The entry contract's parse half, once the up-to-date shortcut has
-    # committed to a rebuild (AGAST #5067): a no-op build never parses, and a
+    # committed to a rebuild: a no-op build never parses, and a
     # declared entry function the source does not define still fails here.
     error = _entry_function_missing(bin_config.entry, bin_config.entry_fn,
                                     bin_config.src_path, pkg_dir)
@@ -2781,8 +2780,8 @@ def compile_freestanding_binary(
 
     try:
         # Step 2: Compile each Ritz source to LLVM IR, then to an object,
-        # through the same stages as a hosted binary (AGAST #1835), less
-        # the modules a package's archive supplies (AGAST #4866).
+        # through the same stages as a hosted binary, less
+        # the modules a package's archive supplies.
         object_files = compile_package_objects(
             packages_plan, all_sources, artifact_dir, cache=cache,
             store=cas.ArtifactStore(), use_cache=use_cache, compiler=compiler,
@@ -2827,10 +2826,10 @@ class PackageBuildResult:
     failed: list[str]
     skipped: list[SkippedBinary]
     # The subset of `failed` that failed only because a toolchain binary is
-    # missing from this machine (AGAST #2141). Still failures -- `ok` is
+    # missing from this machine. Still failures -- `ok` is
     # False -- but the environment's fault, not the code's.
     setup_failed: list[str] = field(default_factory=list)
-    # src/ modules no target compiled (AGAST #2210). Reported, never a
+    # src/ modules no target compiled. Reported, never a
     # failure: `ok` ignores them.
     orphans: list[Path] = field(default_factory=list)
 
@@ -2877,7 +2876,7 @@ class _PackageTally:
     verdict line."""
     built: list[Path] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
-    setup_failed: list[str] = field(default_factory=list)   # missing tool only (#2141)
+    setup_failed: list[str] = field(default_factory=list)   # missing tool only
 
     def done(self, target: str, path: Path, announced: bool) -> None:
         if announced:
@@ -2921,11 +2920,11 @@ def _build_bin_target(bin_config: BinaryConfig, pkg_dir: Path, out_dir: Path,
     except ValueError:
         src_rel = bin_config.src_path
 
-    # AGAST #1382 (the #1360 rule): build.py never prints 🔨/✓ for work it
+    # build.py never prints 🔨/✓ for work it
     # did not do. Either it rebuilt, and says 🔨 ... ✓, or the binary was
     # proven up to date, and it says exactly that. So the 🔨 line is deferred
     # until the compile commits to a rebuild; for a freestanding binary
-    # (kernel, bootloader) too, since AGAST #3632.
+    # (kernel, bootloader) too.
     if bin_config.freestanding:
         asm_count = len(bin_config.asm_files) if bin_config.asm_files else 0
         target_info = bin_config.target or "freestanding"
@@ -3037,13 +3036,13 @@ def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use
     profile = get_build_profile(config, profile_name)
     out_dir = get_output_dir(pkg_dir, profile, invoked_as=invoked_as)
     # Outputs outside the package dir: it is shared with another tree, so
-    # nothing of this build may be written into it (#3818).
+    # nothing of this build may be written into it.
     out_of_pkg = not out_dir.is_relative_to(pkg_dir)
 
     # Create output directory
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Parse dependencies (RFC #109 Phase 2)
+    # Parse dependencies
     dependencies = parse_dependencies(config, pkg_dir)
 
     if dependencies:
@@ -3055,7 +3054,7 @@ def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use
               f"not {pkg_dir / 'build'} (#3818)")
 
     # What the compiler resolves imports against: the declared dependencies
-    # plus the package's own name (AGAST #1538). Kept separate from
+    # plus the package's own name. Kept separate from
     # `dependencies` so the banner above still counts only declared deps.
     namespaces = package_import_namespaces(config, pkg_dir)
     common = dict(keep_artifacts=keep_artifacts, use_cache=use_cache,
@@ -3082,7 +3081,7 @@ def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use
         print(f"  ✗ {name}: not a buildable [[bin]] of {pkg_name}", file=sys.stderr)
         tally.failed.append(name)
     _SETUP_MISSES.clear()   # a miss belongs to the package that recorded it
-    _REACHED.reset()        # as is a reached module (#2210)
+    _REACHED.reset()        # as is a reached module
 
     for unresolved in plan.unresolved:
         print(f"  ✗ {unresolved.name}: {unresolved.reason}", file=sys.stderr)
@@ -3098,7 +3097,7 @@ def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use
         tally.done(bin_config.name, bin_path, announced)
         # No `<pkg>/<name>` link when the outputs left the package dir: it
         # is shared, and a link there would hand this tree's binary to the
-        # other's `./<name>` (#3818). None for a freestanding binary (#4131).
+        # other's `./<name>`. None for a freestanding binary.
         if not out_of_pkg and wants_convenience_link(bin_config):
             link_convenience_binary(pkg_dir, bin_config.name, bin_path)
 
@@ -3113,7 +3112,7 @@ def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use
         _REACHED.modules.update(lib.modules)
 
     # A filtered build deliberately skipped the other bins, so their sources
-    # are not orphans and must not be reported as such (#5094).
+    # are not orphans and must not be reported as such.
     orphans = [] if bins or target_os is not None else report_orphans(
         pkg_dir, attempted=bool(plan.buildable or plan.libraries),
         display_path=_display_path,

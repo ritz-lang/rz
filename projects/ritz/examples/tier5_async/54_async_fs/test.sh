@@ -2,7 +2,7 @@
 # Test async file I/O: all tests should pass
 ./async_fs_test || exit 1
 
-# Concurrent runs must not share a scratch file (AGAST #4207).  With a fixed
+# Concurrent runs must not share a scratch file.  With a fixed
 # /tmp name, one run's unlink landed between another's write and read and
 # regression Stage 1 flaked when two gates ran this example at once.  8 copies
 # at a time, 20 rounds: the old fixed paths failed ~3 runs in 480 this way.

@@ -75,7 +75,7 @@ REJECTED = {
                  "if condition must be bool, got a float"),
     "if_struct": (_S + _fn("s: S", "if s\n    return 1\n0"), 5, 8,
                   "if condition must be bool, got a struct or enum"),
-    # ritz1 lowers StrView.as_bytes() inline, with no FnDef to type it (AGAST #4132).
+    # ritz1 lowers StrView.as_bytes() inline, with no FnDef to type it.
     "if_inferred_as_bytes": (_fn("t: StrView", "let b = t.as_bytes()\nif b\n    return 1\n0"), 3, 8,
                              "if condition must be bool, got a struct or enum"),
     "else_if_int": (_fn("n: i64", "if n > 0\n    return 1\nelse if n\n    return 2\n0"),
@@ -170,8 +170,8 @@ REJECTED = {
                           2, 5, _I2B),
     "tail_if_arms_mix": (_fn("a: bool", "if a\n    let x: i64 = 2\n    x\nelse\n    false", "bool"),
                          6, 9, _B2I),
-    # AGAST #3774: arms agree even when the value is thrown away; only a
-    # valueless (void-call) arm is exempt there (#2046, `discarded_void_arm`).
+    # Arms agree even when the value is thrown away; only a
+    # valueless (void-call) arm is exempt there (`discarded_void_arm`).
     "discarded_if_arms_mix": (_fn("a: bool", "(if a then 5 else true)\n0"), 2, 23, _B2I),
     "discarded_nested_match_arms_mix": (_fn(
         "n: i64", "match n\n    0 =>\n        match n\n            1 => true\n"
@@ -307,13 +307,13 @@ ACCEPTED = {
     "bool_array": ("fn main() -> i32\n    var a: [2]bool = [false, true]\n"
                    "    if a[1] and not a[0]\n        return 3\n    0\n", 3),
     "bool_const": ("const C: bool = true\nfn main() -> i32\n    if C\n        return 3\n    0\n", 3),
-    # AGAST #2046 / #3774: a thrown-away match may mix a valueless arm (a call
+    # A thrown-away match may mix a valueless arm (a call
     # to a fn returning nothing) with others; a bare `5` there has no effect
-    # (LARB R64, AGAST #3491), so the other arm is `pass`.
+    # (LARB R64), so the other arm is `pass`.
     "discarded_void_arm": ("var g: i32\nfn p()\n    g = 3\nfn main() -> i32\n"
                            "    let a: bool = true\n    match a\n        true => p()\n"
                            "        false => pass\n    g\n", 3),
-    # AGAST #3001: a `bool` global is one i1 byte, as on ritz0, and reads as the
+    # A `bool` global is one i1 byte, as on ritz0, and reads as the
     # i64 every bool value is; ritz1 stored the i64 as i1 and handed `not`, `and`,
     # a cast and a by-value arg the raw i1 load.
     "bool_global": (("var g: bool\nfn main() -> i32\n    g = false\n    g = not g\n"
@@ -321,7 +321,7 @@ ACCEPTED = {
     "bool_global_operands": (("var g: bool\nvar h: bool\nfn main() -> i32\n    g = true\n"
                               "    h = g and not h\n    if g and h and (h or g) and g == h\n"
                               "        return 3\n    0\n"), 3),
-    # AGAST #3009: a literal initializer, and `not` of one, is the i1 0/1 on
+    # A literal initializer, and `not` of one, is the i1 0/1 on
     # every compiler; ritz0 raised "Unsupported global var initializer".  Each
     # global must hold its own initial value for main to return 3.
     "bool_global_init": (("var t: bool = true\nvar f: bool = false\nvar n: bool = not true\n"
@@ -398,8 +398,8 @@ RITZ0_ONLY_ACCEPTED = {
 
 # A discarded `if`/`match` arm has no value (LARB R69): a literal arm alone is
 # a statement with no effect, and ritz0 aborts with R64's words first (AGAST
-# #3491).  ritz1 says them too (#3492) but keeps checking the arm's type, so
-# it also reports #2046's words at the same place; its row pins those, the
+# ritz1 says them too but keeps checking the arm's type, so
+# it also reports the other rule's words at the same place; its row pins those, the
 # check that a discarded arm is still not an excuse for a mix.  R64's words
 # on ritz1 are test_ritz1_sema_no_effect.py's.
 NO_EFFECT_ARMS = {
@@ -439,7 +439,7 @@ def _emit(compiler, src, ll, work):
     if compiler == "ritz0":
         return run_ritz0([str(src), "-o", str(ll)], cwd=work, env=env, timeout=300)
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     return subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=work,
                           env=env, capture_output=True, text=True, timeout=300)

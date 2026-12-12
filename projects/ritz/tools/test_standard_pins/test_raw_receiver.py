@@ -24,9 +24,9 @@ pytestmark = pytest.mark.unit
 
 RITZLIB = Path(__file__).resolve().parent.parent.parent / "ritzlib"
 
-# module (path under ritzlib) -> (violations, violations + exempt).  #4682
-# ported all 161 (async/tasks 44, uring 27, timer 16, memory 14, iovec 14,
-# async/runtime 13, span 12, elf 7, fs 6, result 5, option 3) to @T / @&T,
+# module (path under ritzlib) -> (violations, violations + exempt).
+# All 161 (async/tasks 44, uring 27, timer 16, memory 14, iovec 14,
+# async/runtime 13, span 12, elf 7, fs 6, result 5, option 3) take @T / @&T,
 # with none left exempt, so every module is pinned at zero.
 PINS: dict[str, tuple[int, int]] = {}
 

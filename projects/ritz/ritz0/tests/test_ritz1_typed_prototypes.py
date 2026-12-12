@@ -126,7 +126,7 @@ def _emit(request, compiler: str, tmp_path: Path, name: str = "t.ritz",
           src_text: str = SRC, extra: tuple = ()) -> str:
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     (tmp_path / "r4853lib.ritz").write_text(LIB)
     src = tmp_path / name
@@ -207,9 +207,8 @@ def test_a_callee_this_file_defines_takes_ptr(
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_test_table_platform_hook_calls_match_their_weak_define(
         request, tmp_path, compiler):
-    # --test-table defines the platform hooks weak in this .ll (#4648), with
-    # `ptr` params: a call of one is typed as that define is (it was an i64
-    # call of a `ptr` define before #4853).
+    # --test-table defines the platform hooks weak in this .ll, with
+    # `ptr` params: a call of one is typed as that define is.
     # gvec's generic Vec.set, instantiated here, calls ritz_platform_fatal.
     src = ("import ritzlib.gvec\n\n[[test]]\nfn test_a() -> i32\n"
            "    var v: Vec<i64> = vec_new<i64>()\n"

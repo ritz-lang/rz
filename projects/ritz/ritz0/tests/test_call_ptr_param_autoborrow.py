@@ -40,7 +40,7 @@ def _compile(tmp_path, source):
     return run_ritz0([str(src), "-o", str(tmp_path / "unit.ll"), "--no-runtime"])
 
 
-# The reduced #1290 shape: a function-call result (rvalue, no address) passed
+# The reduced shape: a function-call result (rvalue, no address) passed
 # to a parameter declared `*Point2D`.
 RVALUE_TO_PTR_PARAM = """\
 pub struct Point2D

@@ -48,7 +48,7 @@ RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # ritz1 compiles to a module with `main`; `_start` comes from this runtime
 # object, exactly as build.py links it. Linking WITHOUT it "works" (ld
 # defaults the entry point to 0x1000) and then segfaults — which would make
-# every case here fail for a reason that has nothing to do with #1361.
+# every case here fail for a reason that has nothing to do with what it tests.
 #
 # It is a BUILD PRODUCT, not a tracked file: runtime/.gitignore ignores *.o
 # and only the .ll sources are committed. An earlier version of this file

@@ -42,79 +42,79 @@ REQUIREMENTS = [
 # repo's own modules, which are resolved by path rather than installed.
 LOCAL_MODULES = {
     "ci_local",
-    "boot_pool",  # tools/boot_pool.py, the N-wide boot pool (AGAST #5063)
-    "case_table",  # tools/case_table.py, a matrix's rows in one test (AGAST #5629)
-    "manifest",  # projects/ritz/manifest.py, the ritz.toml schema (AGAST #1837)
-    "packages",  # projects/ritz/packages.py, rz pack / install (AGAST #4865)
-    "package_link",  # projects/ritz/package_link.py, the link swap (AGAST #4866)
-    "cache",  # projects/ritz/cache.py, the closure store (AGAST #4775)
-    "build_pipeline",  # projects/ritz/build_pipeline.py (AGAST #4775)
-    "build_cli",  # projects/ritz/build_cli.py, the argparse surface (AGAST #5068)
-    "producers",  # projects/ritz/producers.py, rllvm/razm routing (AGAST #4808)
-    "cas",  # projects/ritz/cas.py, the artifact store (cas._TARGET pins, AGAST #4808)
-    "compiler_identity",  # projects/ritz/ritz0/, the compiler hash (AGAST #3915)
-    "emitter",  # projects/ritz/ritz0/emitter/, fn_cache's COMPILER_HASH (#3915)
+    "boot_pool",  # tools/boot_pool.py, the N-wide boot pool
+    "case_table",  # tools/case_table.py, a matrix's rows in one test
+    "manifest",  # projects/ritz/manifest.py, the ritz.toml schema
+    "packages",  # projects/ritz/packages.py, rz pack / install
+    "package_link",  # projects/ritz/package_link.py, the link swap
+    "cache",  # projects/ritz/cache.py, the closure store
+    "build_pipeline",  # projects/ritz/build_pipeline.py
+    "build_cli",  # projects/ritz/build_cli.py, the argparse surface
+    "producers",  # projects/ritz/producers.py, rllvm/razm routing
+    "cas",  # projects/ritz/cas.py, the artifact store (cas._TARGET pins)
+    "compiler_identity",  # projects/ritz/ritz0/, the compiler hash
+    "emitter",  # projects/ritz/ritz0/emitter/, fn_cache's COMPILER_HASH
     "apply_string_migration",
     "check_liveness",
     "audit_string_literals",
     "check_doc_examples",
-    "ritz1_ir_identity",  # AGAST #4696
+    "ritz1_ir_identity",
     "ritz1_text_ratchet",
-    "ritz1_out_status",  # tools/ritz1_out_status.py, the status + out-param survey (AGAST #4991)
+    "ritz1_out_status",  # tools/ritz1_out_status.py, the status + out-param survey
     "check_no_s_strings",
-    "check_unused_imports",  # AGAST #3458
-    "check_compiler_names",  # tools/check_compiler_names.py, the retired-name gate (#5068)
+    "check_unused_imports",
+    "check_compiler_names",  # tools/check_compiler_names.py, the retired-name gate
     "check_test_tempdirs",
     "check_test_budget",
-    "check_suite_count",  # AGAST #4904
+    "check_suite_count",
     "cpu_calibrate",
     "example_tests",
-    "job_sizing",  # tools/job_sizing.py, the cgroup memory job cap (AGAST #5076)
-    "toolchain_tarball",  # tools/, the published toolchain artifact (AGAST #5071)
-    "toolchain_gate",  # tools/, the gate's consumer of it (AGAST #5071)
-    "compiler_closure",  # tools/compiler_closure.py, the compiler-closure key (AGAST #5903)
-    "release_cut",  # tools/, the release-seed registry's writer (AGAST #5074)
-    "repro_check",  # tools/repro_check.py, the reproducible-build gate (AGAST #5187)
-    "known_failures",  # tools/known_failures.py, the known-failures schema (AGAST #1834)
-    "compiler_names",  # projects/ritz/compiler_names.py, the --compiler names (#5068)
+    "job_sizing",  # tools/job_sizing.py, the cgroup memory job cap
+    "toolchain_tarball",  # tools/, the published toolchain artifact
+    "toolchain_gate",  # tools/, the gate's consumer of it
+    "compiler_closure",  # tools/compiler_closure.py, the compiler-closure key
+    "release_cut",  # tools/, the release-seed registry's writer
+    "repro_check",  # tools/repro_check.py, the reproducible-build gate
+    "known_failures",  # tools/known_failures.py, the known-failures schema
+    "compiler_names",  # projects/ritz/compiler_names.py, the --compiler names
     "exec_tmpdir",
     "likely_tests",
-    "python_deps",  # AGAST #2300
-    "ritz0_scope",  # tools/ritz0_scope.py, the gate's diff scope (AGAST #4027)
-    "compiler_scope",  # tools/compiler_scope.py, may a gate skip the bootstrap (AGAST #5476)
+    "python_deps",
+    "ritz0_scope",  # tools/ritz0_scope.py, the gate's diff scope
+    "compiler_scope",  # tools/compiler_scope.py, may a gate skip the bootstrap
     "ritz1_arch",
-    "ritz1_ratchet",  # tools/ritz1_ratchet.py, the M1.3 thresholds (AGAST #4433)
+    "ritz1_ratchet",  # tools/ritz1_ratchet.py, the M1.3 thresholds
     "ritzlib_layers",
     "ritzlib_modules",
     "run_regression_matrix",
     "ritz1_unit",
     "smoke",
     "smoke_stack",
-    "shellcheck_tool",  # ritz0/harness/, the pinned shellcheck (AGAST #4360)
-    "tracked",  # ritz0/harness/, tracked files for the ratchets (AGAST #4672)
-    "refusal_parity",  # tools/refusal_parity.py, the refusal replay (AGAST #4669)
-    "refusal_capture",  # ritz0/harness/, its capture hook (AGAST #4669)
+    "shellcheck_tool",  # ritz0/harness/, the pinned shellcheck
+    "tracked",  # ritz0/harness/, tracked files for the ratchets
+    "refusal_parity",  # tools/refusal_parity.py, the refusal replay
+    "refusal_capture",  # ritz0/harness/, its capture hook
     "ritz0_inproc",  # ritz0/harness/, the forked ritz0 the replay compiles with
-    "sweep_pytest_tmp",  # ages out /tmp/pytest-of-$USER (AGAST #4274)
-    "standard_report",  # docs/STANDARD.md's conformance report (AGAST #1344)
-    "toml_corpus",  # tools/toml_corpus.py, the tomllib corpus reference (#5099)
-    "undefined_names",  # tools/undefined_names.py, the F821 ratchet (AGAST #5692)
+    "sweep_pytest_tmp",  # ages out /tmp/pytest-of-$USER
+    "standard_report",  # docs/STANDARD.md's conformance report
+    "toml_corpus",  # tools/toml_corpus.py, the tomllib corpus reference
+    "undefined_names",  # tools/undefined_names.py, the F821 ratchet
     "ticket_refs",  # tools/ticket_refs.py, the census of tickets in comments
     "check_duplicates",  # tools/check_duplicates.py, the duplicate-fn census
     # ritz0's compiler and ritz/resolve.py, on sys.path by the test that
-    # imports them (test_nexus_r59_worlds.py, AGAST #4158)
+    # imports them (test_nexus_r59_worlds.py)
     "ritz0",
     "move_walk",
     "ritz_ast",
     "import_resolver",
     "resolve",
-    "builder_matrix",  # tools/builder_matrix.py, the builder-matrix package list (AGAST #4825)
-    "builder_src_key",  # tools/builder_src_key.py, the image's content key (AGAST #4903)
+    "builder_matrix",  # tools/builder_matrix.py, the builder-matrix package list
+    "builder_src_key",  # tools/builder_src_key.py, the image's content key
     "stage_tree",  # projects/builder/stage_tree.py, on sys.path by builder_src_key.py
-    "fbcon_screen",  # projects/harland/tools/, the screendump decoder (AGAST #4868)
-    "dns_sys_phase",  # projects/harland/tools/, the /sys/net/dns boot phase (AGAST #5134)
+    "fbcon_screen",  # projects/harland/tools/, the screendump decoder
+    "dns_sys_phase",  # projects/harland/tools/, the /sys/net/dns boot phase
     "shell_session",  # projects/harland/tools/, the rzsh console driver it builds on
-    "esp_image",  # projects/harland/inventory/, the ESP image tool (AGAST #5452)
+    "esp_image",  # projects/harland/inventory/, the ESP image tool
     "prism_session",  # projects/indium/tools/, the Prism boot driver
     "prism_art",  # projects/indium/tools/, what the Prism session draws from its art
     "splash_art",  # projects/indium/tools/, the loader's boot splash, scaled at build time
@@ -122,8 +122,8 @@ LOCAL_MODULES = {
     "indium_build",  # projects/indium/tools/, the image planner and stager
 }
 
-# Packages under tools/ whose modules are scanned too. smoke_stack was one
-# file until AGAST #3455 split it into a package; it must not leave the check.
+# Packages under tools/ whose modules are scanned too. smoke_stack is a package
+# of modules; it must not leave the check.
 PACKAGES = ["smoke_stack"]
 
 # Distribution name -> module name, where they differ.

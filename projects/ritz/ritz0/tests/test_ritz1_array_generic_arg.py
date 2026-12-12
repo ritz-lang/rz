@@ -198,7 +198,7 @@ def test_mangled_names(compile_with, compiler):
     assert structs == {"Box$arr2_i8", "Box$arr4_i64"}
 
 
-# AGAST #3101: a generic call's `-> T` at T = `*[N]E` / `@&[N]E` reaching an
+# A generic call's `-> T` at T = `*[N]E` / `@&[N]E` reaching an
 # un-annotated let.  The let lost the array pointee: `p[1]` silently read 0,
 # `(*p)[1]` failed at clang, and `p` passed into a `:&` T param was refused.
 # Each program returns 5 (a2 returns 3) on success.

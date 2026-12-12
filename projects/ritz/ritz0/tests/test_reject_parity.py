@@ -85,7 +85,7 @@ ELSE = _load("_reject_parity_else", HERE / "tests" / "test_if_expression_require
 ARRAY_FOLD = _load("_reject_parity_array_fold", HERE / "tests" / "test_ritz1_const_array_fold.py")
 
 
-# AGAST #4933: LARB R43's mixed integer / float arms, and the return-slot rows.
+# LARB R43's mixed integer / float arms, and the return-slot rows.
 MIXED = _load("_reject_parity_mixed", HERE / "tests" / "test_unannotated_mixed_float_arms.py")
 SLOTS = _load("_reject_parity_slots", HERE / "tests" / "test_implicit_narrowing_slots.py")
 
@@ -108,7 +108,7 @@ class Row:
     gap: int | None = None
 
 
-# Every narrowing row in #1446's REJECTED table.  The statement is line 2 of
+# Every narrowing row in the REJECTED table.  The statement is line 2 of
 # the wrapper function, after the prelude, and starts at column 5 (`let`/`var`).
 NARROWING_AT = (NARROWING.PRELUDE_LINES + 2, 5)
 
@@ -120,10 +120,10 @@ for _name, _stmt in NARROWING.REJECTED.items():
         at=NARROWING_AT,
     )
 
-# #1406/#1429/#1435's else-less-if shapes.  Positions measured with ritz0 at
+# The else-less-if shapes.  Positions measured with ritz0 at
 # 0ae161b9.  All three compilers now agree on `line:col` for every row: the
-# 14 rows whose ritz1-family refusal used to land elsewhere were AGAST #4543,
-# fixed in ritz1's front end (it parses the else-less block `if` and Sema
+# The 14 rows whose ritz1-family refusal must land where ritz0's does:
+# ritz1's front end (it parses the else-less block `if` and Sema
 # refuses it at the `if`, as ritz0 does).  Any new disagreement reintroduces a
 # `gap` here.  A new entry without an entry in this table fails
 # test_every_else_less_if_row_is_in_the_corpus below, which is the point.
@@ -153,7 +153,7 @@ for _label, _table in (("value", ELSE.VALUE_POSITIONS), ("operand", ELSE.OPERAND
         _at, _gap = ELSE_AT[_rid]
         CORPUS[_rid] = Row(
             program=_program,
-            # A gap row pins only ritz1's floor (#3928): its parser message
+            # A gap row pins only ritz1's floor: its parser message
             # need not mention the rule it refused for.
             message=None if _gap else "no `else`",
             at=_at,
@@ -161,8 +161,8 @@ for _label, _table in (("value", ELSE.VALUE_POSITIONS), ("operand", ELSE.OPERAND
             gap=_gap,
         )
 
-# AGAST #4933: LARB R43's used if / match with an integer arm and a float arm
-# and no float slot, every shape in #2094's REFUSED table.  ritz0 refuses it at
+# LARB R43's used if / match with an integer arm and a float arm
+# and no float slot, every shape in the REFUSED table.  ritz0 refuses it at
 # the merge whose arms mix (the inner `if` of an `else if` chain whose inner
 # arms mix, the outer one of a chain whose outer arm does), and so must ritz1.
 # The table gives the line; the column is measured with ritz0 at 89ff3038.  A
@@ -199,7 +199,7 @@ for _name, (_program, _at) in NOT_A_FLOAT_SLOT.items():
         at=_at,
     )
 
-# AGAST #4933: a fn's tail `if` / `match` with an arm too wide for the return
+# A fn's tail `if` / `match` with an arm too wide for the return
 # type is refused at that `if` / `match` (ritz0 judges the merge), not at the
 # arm.  Both are the statement on line 2 of the wrapper, column 5.
 for _name in ("tail_else_if_wide_arm", "tail_match_unfitting_arm"):
@@ -210,7 +210,7 @@ for _name in ("tail_else_if_wide_arm", "tail_match_unfitting_arm"):
     )
 
 
-# AGAST #4932: a source whose last line has no trailing newline.  ritz1's
+# A source whose last line has no trailing newline.  ritz1's
 # lexer closed the open blocks at EOF with no NEWLINE first, so the statement
 # parser met a DEDENT where it wanted end-of-line and refused the file as an
 # "unexpected dedent" parse error, never reaching ritz0's rule.
@@ -221,7 +221,7 @@ CORPUS["eof/no_trailing_newline"] = Row(
 )
 
 
-# AGAST #4936: a const array element that does not fold is refused at the
+# A const array element that does not fold is refused at the
 # element, in the input's own file (ritz1 printed `<input>:<const line>:1`).
 # The programs are test_ritz1_const_array_fold's; ritz0's positions.
 for _name, _at in (("CALL", (4, 20)), ("UNKNOWN", (1, 23)), ("FILL", (1, 20))):

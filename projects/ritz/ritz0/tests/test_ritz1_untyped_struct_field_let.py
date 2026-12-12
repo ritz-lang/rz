@@ -152,7 +152,7 @@ pub fn main() -> i32
     ),
 }
 
-# AGAST #3017: an array-typed field (`let arr = h.a`, `a: [3]i32`) is the `[N]T`
+# An array-typed field (`let arr = h.a`, `a: [3]i32`) is the `[N]T`
 # slot an annotated `let arr: [3]i32 = h.a` declares.  The slot was i64, so the
 # init emitted `store i64 %<[3 x i32]>`, which clang rejects.
 ARRAYS = TYPES + """\

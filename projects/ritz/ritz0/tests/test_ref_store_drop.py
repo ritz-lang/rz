@@ -98,7 +98,7 @@ fn f()
     var s = S { x: 1 }
     put(@&s)
 """, DROPS),
-    # `*h = v` on a `h:& S` borrow stores to the caller's S (#2972).
+    # `*h = v` on a `h:& S` borrow stores to the caller's S.
     "deref_through_borrow_param": ("""\
 fn put(h:& S)
     *h = mk(5)
@@ -148,7 +148,7 @@ fn f()
     put(@&a)
 """, 8215),
     # As an assignment expression (a match arm), `*p = v` and `p.t = v`
-    # through a reference drop the old value too (AGAST #3583).
+    # through a reference drop the old value too.
     "match_arm_deref_through_mut_ref": ("""\
 fn put(p: @&S, o: Option<i64>)
     match o
@@ -181,7 +181,7 @@ fn f()
     put(@&s, Some(5))
 """, RAW),
     # Through a `*T` every store is a raw write: `*p = v`, `p.t = v`, a
-    # `self: *T` receiver's field (AGAST #4905), and a `*T` param beside a
+    # `self: *T` receiver's field, and a `*T` param beside a
     # `self: @&T` receiver.  v (8) four times, nothing drops; at the scope
     # end h.t (7), then s (9).
     "stores_through_pointer": ("""\
@@ -206,7 +206,7 @@ fn f()
     h.put_raw()
     h.put_via(@&s)
 """, 888879),
-    # Through a `self: @&T` method receiver (AGAST #4905): a Drop field, then
+    # Through a `self: @&T` method receiver: a Drop field, then
     # a field with drop glue only.  v (8), the old h.t (1); v (8), the old
     # o.h's S (2); at the scope end o.h.t (6), then h.t (5).
     "field_through_self_receiver": ("""\

@@ -179,22 +179,22 @@ def _prog(body: str, calls: int = 1, prelude: str = PRELUDE) -> str:
 # compound store, each kind of mutating receiver, each `@`, and each place
 # an `@` can go that outlives its statement.
 REFUSED = {
-    # Stores (#2518).
+    # Stores.
     "store_field": ("^mk().x = 1", ref_rules.STORE_INTO_TEMP),
     "store_elem": ("^mk().n[1] = 3", ref_rules.STORE_INTO_TEMP),
     "store_compound": ("^mk().x += 1", ref_rules.STORE_INTO_TEMP),
     "store_method_temp": ("var k: R\n^k.me().x = 4", ref_rules.STORE_INTO_TEMP),
     "mut_self_ref": ("^mk().bump()", ref_rules.MUT_SELF_ON_TEMP),
     "mut_self_borrow": ("^mk().tick()", ref_rules.MUT_SELF_ON_TEMP),
-    # A field of the temporary is in it: the store is as lost (#2294).
+    # A field of the temporary is in it: the store is as lost.
     "mut_self_field_ref": ("^mo().r.bump()", ref_rules.MUT_SELF_ON_TEMP),
     "mut_self_field_borrow": ("^mo().r.tick()", ref_rules.MUT_SELF_ON_TEMP),
-    # So is an element of an array temporary (#3234): it reads as a field
+    # So is an element of an array temporary: it reads as a field
     # does, and a store into it is as lost.
     "store_array_elem_field": ("^mra()[1].x = 3", ref_rules.STORE_INTO_TEMP),
     "store_array_elem": ("var k: R\n^mra()[1] = k", ref_rules.STORE_INTO_TEMP),
     "mut_self_array_elem": ("^mra()[1].bump()", ref_rules.MUT_SELF_ON_TEMP),
-    # `@` that outlives the statement (#2518).
+    # `@` that outlives the statement.
     "addr_let": ("let p: @R = ^@mk()\nif p.x != 1\n    return 1", ref_rules.ADDR_OF_TEMP),
     "addr_mut_let": ("let p: @&R = ^@&mk()\np.x = 2", ref_rules.ADDR_OF_TEMP),
     "addr_elem_let": ("let p: *i32 = ^@mk().n[1]\nif *p != 20\n    return 1", ref_rules.ADDR_OF_TEMP),
@@ -231,25 +231,25 @@ def test_a_store_or_lasting_at_into_a_calls_temporary_is_refused(compile_with, n
 
 
 # What still compiles and runs: reads, a read-only method, and `@` of a
-# temporary passed straight to a call (#3050), by each route a call takes
+# temporary passed straight to a call, by each route a call takes
 # its arguments.
 RUNS = {
-    # Reads stay (#2428).
+    # Reads stay.
     "read_field": "if mk().x != 1\n    return 1",
     "read_elem": "if mk().n[1] != 20\n    return 1",
     "read_method": "if mk().get() != 1\n    return 1",
-    # A read-only method on a field of one lends it from a spill (#2294).
+    # A read-only method on a field of one lends it from a spill.
     "read_method_field": "if mo().r.get() != 1\n    return 1",
-    # ...and so does one on an element of an array one (#3234).
+    # ...and so does one on an element of an array one.
     "read_method_array_elem": "if mra()[1].get() != 1\n    return 1",
-    # ...and one on a variant, a value with no place (AGAST #5493: ritz0
+    # ...and one on a variant, a value with no place (ritz0
     # looked for a variable named for the enum).
     "read_method_unit_variant": "if K.U.tag() != 1 or K.V(3).tag() != 3\n    return 1\n"
                                 "if mk().x != 1\n    return 1",
     "read_array_elem_array": "if mra()[1].n[2] != 30\n    return 1",
     "read_array_elem_copy": "let q = mra()[1]\nif q.x != 1\n    return 1",
     "arg_array_elem": "if look(@mra()[1]) != 1\n    return 1",
-    # `@` straight into a call's argument (#3050).
+    # `@` straight into a call's argument.
     "arg_whole": "if look(@mk()) != 1\n    return 1",
     "arg_mut": "if poke(@&mk()) != 6\n    return 1",
     "arg_field": "if at(@mk().x) != 1\n    return 1",
@@ -260,11 +260,11 @@ RUNS = {
     "arg_with_others": "if two(@mk(), 3) != 33\n    return 1",
     "arg_nested": "if two(@mk(), look(@mk())) != 31\n    return 1",
     "arg_in_let": "let v = look(@mk()) + at(@mk().n[0])\nif v != 11\n    return 1",
-    # An array result is lent the same way (#3214).
+    # An array result is lent the same way.
     "arg_array": "if suma(@mka()) != 6\n    return 1",
     "arg_array_sret": "if ends(@mkbig()) != 12\n    return 1",
     "arg_array_of_method": "var s = Sink { k: 100 }\nif s.seea(@mka()) != 103\n    return 1",
-    # A `*R` result is a place: stores and `@` land in `gr` (#2879).
+    # A `*R` result is a place: stores and `@` land in `gr`.
     "pointer_store": "mkp().x = 7\nif gr.x != 7\n    return 1",
     "pointer_addr": "let p: *i32 = @mkp().n[1]\n*p = 8\nif gr.n[1] != 8\n    return 1",
     "pointer_mut_method": "mkp().bump()\nif gr.x != 1\n    return 1",
@@ -292,7 +292,7 @@ def _try_prog(body: str, calls: int = 1) -> str:
             f"    if calls != {calls}\n        return 9\n    return 0\n")
 
 
-# `@` of `mkr()?`, and stores into it, as of `mk()` (#5997).
+# `@` of `mkr()?`, and stores into it, as of `mk()`.
 TRY_REFUSED = {
     "try_addr_let": ("let p: @R = ^@mkr()?\nif p.x != 1\n    return Ok(1)", ref_rules.ADDR_OF_TEMP),
     "try_addr_elem_let": ("let p: *i32 = ^@mkr()?.n[1]\nif *p != 20\n    return Ok(1)",
@@ -302,7 +302,7 @@ TRY_REFUSED = {
 
 # `@` of a value that is no call's temporary has nothing to point at. ritz0
 # handed the value itself to the callee as its address, an IR type mismatch
-# (#5997); ritz1 refuses it as "cannot take address".
+# -- ritz1 refuses it as "cannot take address".
 NO_PLACE = {
     "no_place_arith": "if at(^@(calls + 1)) != 1\n    return 1",
     "no_place_if_value": "if look(^@(if calls == 0 then mk() else mk())) != 1\n    return 1",

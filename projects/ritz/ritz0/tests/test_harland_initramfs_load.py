@@ -36,14 +36,14 @@ KERNEL_SRC = PROJECTS / "harland" / "kernel" / "src"
 
 # --- stand-ins ----------------------------------------------------------------
 
-# The kernel's serial re-exports ritzlib's StrView (#1881): a second
+# The kernel's serial re-exports ritzlib's StrView: a second
 # declaration would own the type, and ritzlib.strview's impls may only sit
 # where it is declared.
 SERIAL_STUB = """\
 pub import ritzlib.strview { StrView }
 """
 
-# The kernel logs through klog (AGAST #1885); these have its signatures and
+# The kernel logs through klog; these have its signatures and
 # do nothing.
 KLOG_STUB = """\
 import serial { StrView }
@@ -187,7 +187,7 @@ pub fn virtio_blk_flush(dev: *VirtioBlkDevice) -> i32
     0
 """
 
-# kfs.ritz debounces a save on close with time_ns (#4321); this harness never
+# kfs.ritz debounces a save on close with time_ns; this harness never
 # saves, so a clock that never advances is enough to compile.
 TSC_STUB = """\
 pub fn time_ns() -> u64
@@ -438,7 +438,7 @@ def test_kfs_write_borrowed_adopts_the_callers_bytes(program, tmp_path):
     rc = _run(program, tmp_path, "borrowed")
     assert rc == 0, f"borrowed write claim failed: {KFS_BORROWED_CLAIMS.get(rc, f'exit {rc}')}"
 
-# --- two-phase mount (AGAST #5601) ---------------------------------------------
+# --- two-phase mount ---------------------------------------------
 
 # kfs_init makes the namespace the initramfs loads into. kfs_mount attaches
 # the saved /var image afterwards, which is what an encrypted volume waits to

@@ -21,7 +21,7 @@ pytestmark = pytest.mark.integration
 # Values are compared exactly: every one is the double the decimal rounds to,
 # and the right-hand literal spells the same number without an exponent.
 RUNS = {
-    # LANGUAGE_SPEC.md's own example (#3928 found it): fraction and exponent.
+    # LANGUAGE_SPEC.md's own example: fraction and exponent.
     "spec_example": """\
 fn f() -> f64
     let b = 2.0e10

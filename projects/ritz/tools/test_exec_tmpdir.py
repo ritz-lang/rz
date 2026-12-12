@@ -157,7 +157,7 @@ def test_probe_fails_on_a_real_noexec_mount(noexec_mount):
     assert why is not None and str(mnt) in why
 
 
-# ---- finding a real noexec mount (AGAST #3743) -----------------------------
+# ---- finding a real noexec mount -----------------------------
 
 @pytest.fixture
 def py312_is_dir(monkeypatch):

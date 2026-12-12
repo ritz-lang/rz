@@ -144,7 +144,7 @@ fn main() -> i32
 )
 
 
-# AGAST #3662: `*T` at T = `*U` is a `**U` local, recorded as a written one
+# `*T` at T = `*U` is a `**U` local, recorded as a written one
 # is (TYPE_PTR_PTR, U's depth-packed inner slot), as `x: *T` is for a param.
 # It was a `*` with a TYPE_PTR pointee, which ref_check refused at `return *p`
 # ("a value doesn't fit a reference slot").  Both elements point at n, so a
@@ -199,7 +199,7 @@ fn main() -> i32
 """
 
 
-# AGAST #3663: a `*[3]T` local's element is the argument type.  It stayed a
+# A `*[3]T` local's element is the argument type.  It stayed a
 # struct `T`, so `p[1]` was refused as "a whole struct element".
 def _ptr_array(kw, t, ret):
     return (
@@ -216,7 +216,7 @@ PA_LB = (
     "    let v: LB = second<LB>(@arr)\n    return v.start as i32\n"
 )
 
-# `*[3]*T`'s element points at T (#2378): `*p[1]` loads a T, not a `%T`.
+# `*[3]*T`'s element points at T: `*p[1]` loads a T, not a `%T`.
 PA_PTR = """\
 fn second<T>(x: *[3]*T) -> T
     let p: *[3]*T = x
@@ -232,10 +232,10 @@ fn main() -> i32
     return second<u8>(@arr) as i32
 """
 
-# AGAST #3686: at T = `***u8` the argument spelled "" past two levels, so
+# At T = `***u8` the argument spelled "" past two levels, so
 # `first<***u8>` became `first$`, a procedure: "`first` returns nothing".
 # `deep`'s `****p` reaches the leaf through the `****u8` local, so it reads
-# #3662's depth packing (`inner + extra * PTR_DEPTH_UNIT`) in
+# the depth packing (`inner + extra * PTR_DEPTH_UNIT`) in
 # ptr_local_take_ptr_arg; recorded as a `**u8` it loads a pointer as the u8.
 PTR_ARG_PTR3 = """\
 fn first<T>(x: *T) -> T

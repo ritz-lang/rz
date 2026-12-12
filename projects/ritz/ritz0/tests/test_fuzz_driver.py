@@ -169,7 +169,7 @@ def test_replay_reports_a_hang_as_a_timeout(package):
     assert any("timed out" in f for f in result.failures), result.failures
 
 
-# Coverage-guided (AGAST #5256): a target with several reachable branches, all
+# Coverage-guided: a target with several reachable branches, all
 # accepting, so every execution is a clean pass and only coverage admits it.
 BRANCH_TARGET = """\
 [[fuzz]]
@@ -261,7 +261,7 @@ def test_campaign_counts_no_edges_from_an_execution_killed_at_its_deadline(
 
 
 # The proof target's shape: a real parser, so coverage spans an instrumented
-# dependency, not just the fuzz function (AGAST #5256).
+# dependency, not just the fuzz function.
 JSON_TARGET = """\
 import ritzlib.json { json_parse }
 import ritzlib.span { Span }

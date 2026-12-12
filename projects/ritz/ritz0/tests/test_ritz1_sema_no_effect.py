@@ -201,7 +201,7 @@ fn main() -> i32
 # A whole array place alone is discarded_array.ritz's (field) or the
 # emitter's (local, `:& [N]T` param, `*p`), in its more specific words.  This
 # rule must stay quiet, or the diagnostic the shared tables expect disappears
-# when Sema stops the compile before emission (AGAST #3189, #3054).
+# when Sema stops the compile before emission.
 WHOLE_ARRAYS = {
     "local": "fn f() -> i32\n    var b: [2]i32 = [1, 3]\n    b\n    return 3\n",
     "lent_param": "fn f(a:& [2]i32)\n    a\n",

@@ -48,7 +48,7 @@ MARKER = cas.PACKAGE_MARKER
 HOSTED = "hosted"
 
 # The freestanding profiles pack archives, by the name `--profile` takes
-# (AGAST #4867, docs/PACKAGES.md §1): the [[bin]] fields whose
+# (docs/PACKAGES.md §1): the [[bin]] fields whose
 # build_pipeline.freestanding_target every consumer's binary compiles for,
 # so its build looks up the archive pack wrote (package_link.profile_name
 # of those key flags names both). The archive records that `<target_os>-<k8>`

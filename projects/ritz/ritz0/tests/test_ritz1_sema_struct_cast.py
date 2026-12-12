@@ -60,7 +60,7 @@ REFUSED = {
                 "\npub fn main() -> i32\n    var c = C { x: 4 }\n    f(@c)\n", ERROR),
 }
 
-# Accepted: `r as C` reads the referent (#3004), `@c as *D` is a pointer
+# Accepted: `r as C` reads the referent, `@c as *D` is a pointer
 # cast, and a pointer stays a pointer.
 OPEN = {
     "shared_to_the_same_struct": HEAD + "fn f(r: @C) -> i32\n    let d: C = r as C\n    d.x\n",

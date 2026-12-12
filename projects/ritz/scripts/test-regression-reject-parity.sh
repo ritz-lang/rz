@@ -1,6 +1,6 @@
 #!/bin/bash
 # Self-test for ritz0/tests/test_reject_parity.py -- the expect-error
-# differential (AGAST #4541).
+# differential.
 #
 # That test is the gate's only check that ritz1 rejects what ritz0 rejects,
 # for the same reason, at the same place.  Its failure mode is silent: if the

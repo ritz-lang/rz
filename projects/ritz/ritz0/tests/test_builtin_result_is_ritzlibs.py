@@ -131,7 +131,7 @@ def _compile(compiler, work, files):
             proc = run_ritz0([name, "-o", str(ll)], cwd=work, env=env, timeout=300)
         else:
             binary = RITZ1_BUILD / compiler
-            # Never skip (#1327): the gate builds both ritz1 binaries first.
+            # Never skip: the gate builds both ritz1 binaries first.
             assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
             proc = subprocess.run([str(binary), name, "-o", str(ll)], cwd=work,
                                   env=env, capture_output=True, text=True, timeout=300, check=False)

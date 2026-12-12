@@ -137,7 +137,7 @@ class _Judge:
     def __init__(self, refused: Set[_Where]) -> None:
         self.errors: List[str] = []
         self._source = _Source()
-        # Where the typing pass already put a slot error (#3189's whole array).
+        # Where the typing pass already put a slot error (the whole array).
         self._refused = refused
 
     def discarded(self, expr: Optional[rast.Expr]) -> None:

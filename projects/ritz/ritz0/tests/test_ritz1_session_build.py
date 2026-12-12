@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-# xdist_group("tree") (AGAST #1804): the nested sessions run make on the real
+# xdist_group("tree"): the nested sessions run make on the real
 # ritz1/ and runtime/ (a no-op when current, but still make in the shared
 # tree).  Tests in the group run on one xdist worker, one at a time; see
 # conftest.py.
@@ -44,8 +44,8 @@ _MAKE_IN_TREE = re.compile(
 
 
 # How every nested session here starts pytest: as main.yml's ritz0 step does,
-# without the venv's autoloaded plugins (AGAST #2793), which cost ~2.3 CPU-s
-# per interpreter, nested xdist workers included (AGAST #3524).
+# without the venv's autoloaded plugins, which cost ~2.3 CPU-s
+# per interpreter, nested xdist workers included.
 _PYTEST = [sys.executable, "-m", "pytest", "--disable-plugin-autoload", "-p", "xdist",
            "-p", "no:cacheprovider"]
 
@@ -145,7 +145,7 @@ def _ritz1_makes(lines: list[str]) -> list[str]:
 @pytest.mark.integration
 @pytest.mark.parametrize("mode", ["serial", "xdist"])
 def test_session_builds_ritz1_exactly_once(ritz1_bin, tmp_path, mode):
-    # ritz1_bin (AGAST #3524): the outer session's one build brings the tree
+    # ritz1_bin: the outer session's one build brings the tree
     # current, so the nested sessions' makes are no-ops, not full ritz1 builds
     # charged to this file.
     # -q is in the base args; two -v nets verbosity 1, which prints [gwN] per test.
@@ -217,7 +217,7 @@ def test_no_ritz1_build_session_runs_no_make(tmp_path, mode):
     assert not re.search(r"\d+ skipped\b", out), out[-4000:]
 
 
-# Tests that lead the collection order (AGAST #1804): the longest single test,
+# Tests that lead the collection order: the longest single test,
 # the members of the serial `tree` group, and every batched (`xdist_group`)
 # file that sorts before the ordinary bulk.  conftest ranks all groups ahead of
 # the rest, so a new grouped file whose name sorts early lands in this region;

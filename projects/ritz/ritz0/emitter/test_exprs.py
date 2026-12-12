@@ -61,7 +61,7 @@ def test_expression_dispatch_is_owned_by_exprs_module():
     for name in EXPRS_METHODS:
         fn = getattr(ExprEmitter, name)
         assert fn.__qualname__ == f"ExprEmitter.{name}", name
-        # The old class body no longer defines it (moved, not copied).
+        # The old class body does not define it (moved, not copied).
         assert name not in LLVMEmitter.__dict__, name
         assert getattr(LLVMEmitter, name) is fn, name
 

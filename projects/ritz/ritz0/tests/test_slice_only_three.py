@@ -41,18 +41,18 @@ FIELD = (f"{HEADER}struct H\n    a: [4]i32\n\npub fn main() -> i32\n"
          "    var h = H { a: [10, 20, 30, 40] }\n    let t = h.a[1..3]\n    return t[0]\n")
 CALL = (f"{HEADER}fn g() -> *i32\n    return null\n\npub fn main() -> i32\n"
         "    let t = g()[1..3]\n    return t[0]\n")
-# AGAST #3146: an i32 field is "this", as ritz1 says; ritz0 called it "a struct".
+# An i32 field is "this", as ritz1 says; ritz0 called it "a struct".
 INT_FIELD = (f"{HEADER}struct H\n    k: i32\n\npub fn main() -> i32\n"
              "    var h = H { k: 1 }\n    let t = h.k[0..2]\n    return t[0]\n")
 # A struct that isn't one of the three is still "a struct".
 STRUCT_LOCAL = (f"{HEADER}struct H\n    k: i32\n\npub fn main() -> i32\n"
                 "    var h = H { k: 1 }\n    let t = h[0..2]\n    return 0\n")
-# AGAST #2536: the raw-pointer range typed as an element pointer (#1975) is gone,
+# The raw-pointer range typed as an element pointer is gone,
 # so a dereferenced or compared one is the same single refusal as a bare one.
 RAW_DEREF = RAW_POINTER.replace("let t = p[1..3]\n    return t[0]", "let t = *(p[1..3])\n    return t")
 RAW_COMPARE = RAW_POINTER.replace("let t = p[1..3]\n    return t[0]",
                                   "let t = p[1..3] != p + 1\n    return 0")
-# AGAST #3403: a range on a full-rank N-D array is the same refusal as on a
+# A range on a full-rank N-D array is the same refusal as on a
 # 1-D one.  ritz1 lowered the range as an index value (emit_nd_index_value) and
 # refused it unlocated, as "unknown expression kind".
 ND_LOCAL = (f"{HEADER}pub fn main() -> i32\n    var a: [2][3]f32\n"
@@ -63,7 +63,7 @@ ND_FIELD = (f"{HEADER}struct M\n    m: [2][3]i32\n\npub fn main() -> i32\n    va
             "    let t = h.m[1][0..2] + 1\n    return 0\n")
 ND_INCLUSIVE = (f"{HEADER}pub fn main() -> i32\n    var a: [2][2][3]i32\n"
                 "    let t = a[1][0][0..=2] + 1\n    return 0\n")
-# AGAST #1552: a 1-D global `[N]T`.  ritz1 took the pointer path here: g[0]'s
+# A 1-D global `[N]T`.  ritz1 took the pointer path here: g[0]'s
 # value as a base address, and the ticket's repro (the typed row, verbatim)
 # segfaulted.  The N-D global above goes through nd_index_shape; this doesn't.
 GLOBAL = (f"{HEADER}var g: [4]i64\n\npub fn main() -> i32\n    g[2] = 7\n"
@@ -121,7 +121,7 @@ def test_only_string_vec_and_span_slice(compile_with, case, compiler):
     out = comp.stdout + comp.stderr
     assert comp.returncode != 0, f"{compiler} took {case}"
     line, col = _where(program)
-    sep = "" if compiler == "ritz0" else "error: "   # ritz1: diag (AGAST #3445)
+    sep = "" if compiler == "ritz0" else "error: "   # ritz1: diag
     assert f"main.ritz:{line}:{col}: {sep}{what} {ONLY_THREE}" in out, out[-1000:]
     # One refusal, not a cascade, and no Python traceback from ritz0.
     assert out.count(ONLY_THREE) == 1, out[-1000:]

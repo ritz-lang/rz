@@ -37,7 +37,7 @@ def test_requirements_dev_declares_shellcheck_py():
 
 @pytest.mark.unit
 def test_lock_pins_shellcheck_py_to_cis_0_11():
-    # The runner's own shellcheck was 0.11 when #4359 found the drift; the
+    # The runner's own shellcheck was 0.11 when the drift was found; the
     # pin keeps CI and the gates on one version from now on.
     assert _lock_pin("shellcheck-py") == "0.11.0.1"
 

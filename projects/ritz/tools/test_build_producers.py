@@ -42,7 +42,7 @@ HOSTED = ["-c", "-O2", "-fPIC", "-ffreestanding", "-fno-builtin"]
 # A small-PIC userland module's flags (freestanding_target): what rllvm takes.
 PIC = ["-c", "--target=x86_64-unknown-none", "-ffreestanding", "-fno-builtin",
        "-march=native", "-msha", "-fPIC"]
-# Harland's kernel modules: rllvm's since AGAST #5055 (within clang -O0's
+# Harland's kernel modules: rllvm's (within clang -O0's
 # size and boot-speed bar), with the exit-2 clang fallback.
 KERNEL = ["-c", "--target=x86_64-none-elf", "-ffreestanding", "-fno-builtin",
           "-march=native", "-msha", "-mcmodel=kernel", "-mno-red-zone"]
@@ -636,7 +636,7 @@ def test_uefi_stays_on_lld_link(build, fakes, tmp_path):
     build.link_uefi("boot", tmp_path / "BOOT.EFI", [tmp_path / "a.o"], "efi_main")
     lld = fakes.calls("lld-link")
     assert fakes.calls("rld") == [] and len(lld) == 1
-    # AGAST #5187: the PE header timestamp is a content hash, not the clock,
+    # the PE header timestamp is a content hash, not the clock,
     # or two links of the same objects are never byte-identical.
     assert "/Brepro" in lld[0]["args"], lld[0]["args"]
     assert producers.link_identity() == {"rld": producers.sha256_file(fakes.bin / "rld")}

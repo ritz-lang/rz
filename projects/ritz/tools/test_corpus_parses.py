@@ -32,7 +32,7 @@ pytestmark = pytest.mark.integration
 WORKSPACE = Path(__file__).resolve().parents[3]
 RITZ0 = WORKSPACE / "projects" / "ritz" / "ritz0"
 
-# Retired code nothing builds (rz.toml [workspace.exclude], AGAST #1405).
+# Retired code nothing builds (rz.toml [workspace.exclude]).
 ARCHIVE = "projects/ritz/docs/archive"
 
 # Runs in a child: parse every path read from stdin, print the failures as

@@ -62,7 +62,7 @@ fn go(d: @Disk) -> i64
 fn go(d: *Disk) -> i64
     take((*d).data[0..2])
 """, "go(@&d)", 27),
-    # A method's `[u8]` argument (AGAST #4837's slot rule).
+    # A method's `[u8]` argument (the slot rule).
     "method_arg": ("""\
 fn go(d: *Disk) -> i64
     let h = H { n: 0 }

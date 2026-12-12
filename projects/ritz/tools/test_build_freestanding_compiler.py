@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.integration  # every test starts a process (AGAST #4092)
+pytestmark = pytest.mark.integration  # every test starts a process
 
 PKG_DIR = Path(__file__).resolve().parents[1]
 
@@ -161,7 +161,7 @@ def test_failing_ritz1_fails_the_freestanding_build(
 def test_ritz1_command_matches_hosted_path(buildpy, stubs, fs_pkg, monkeypatch):
     # Same CLI shape as compile_binary: `<bin> <src> -o <ll> -I <ROOT> --dep ...`, with
     # RITZ_PATH carrying ROOT and ROOT.parent. No ritz0-only flags. The bin's
-    # triple follows as --target, as ritz0 gets it (AGAST #4607); a hosted
+    # triple follows as --target, as ritz0 gets it; a hosted
     # build has no triple, so compile_binary passes none.
     stubs.set_ritz1(fail=False)
     monkeypatch.setenv("RITZ_PATH", "/caller/extra")
@@ -174,14 +174,13 @@ def test_ritz1_command_matches_hosted_path(buildpy, stubs, fs_pkg, monkeypatch):
     parts = argv.split(" ")
     assert parts[0] == str(fs_pkg / "src" / "kern.ritz")
     assert parts[1] == "-o" and parts[2].endswith(".ll")
-    # The self namespace's source roots, as ritz0 gets them in --deps
-    # (AGAST #3825).
+    # The self namespace's source roots, as ritz0 gets them in --deps.
     assert parts[3:] == ["-I", str(buildpy.ROOT),
                          "--dep", f"fs_pkg={fs_pkg.resolve() / 'src'}",
                          "--target", "x86_64-unknown-none"]
     # fs_pkg's parent, so ritz1 can resolve the package's own `fs_pkg.*`
-    # imports (its self namespace, AGAST #1538); ahead of projects/, so a
-    # declared namespace outranks a workspace project of its name (#3255).
+    # imports (its self namespace); ahead of projects/, so a
+    # declared namespace outranks a workspace project of its name.
     assert ritz_path.split(os.pathsep) == [
         str(buildpy.ROOT), str(fs_pkg.resolve().parent), str(buildpy.ROOT.parent),
         "/caller/extra",
@@ -192,7 +191,7 @@ def test_ritz1_command_matches_hosted_path(buildpy, stubs, fs_pkg, monkeypatch):
 def test_ritz1_is_passed_target_os(
     buildpy, stubs, fs_pkg_target_os, monkeypatch, capsys, compiler
 ):
-    # AGAST #1550: ritz1 takes --target-os, so the #1473 refusal is gone and
+    # ritz1 takes --target-os, so there is no refusal and
     # the bin's target_os reaches ritz1 exactly as it reaches ritz0.
     stubs.set_ritz1(fail=False)
     _build(buildpy, monkeypatch, fs_pkg_target_os, compiler)  # link outcome irrelevant

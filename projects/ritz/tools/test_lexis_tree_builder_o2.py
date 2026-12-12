@@ -47,7 +47,7 @@ RITZ0 = RITZ_ROOT / "ritz0" / "ritz0.py"
 O2_BOUND_S = 60
 CLANG_MEM_BYTES = 4096 * 1024 * 1024
 
-# #2213 removes these. Until then ritz0 rejects the file before codegen.
+# Until the language lands this, ritz0 rejects the file before codegen.
 TAG_EQ_PENDING = "'==' is not supported for struct type 'enum.ritz_module_1.Tag'"
 
 # `name: TreeBuilder`. A `name:& TreeBuilder` or `name: @TreeBuilder` param

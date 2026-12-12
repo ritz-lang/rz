@@ -151,7 +151,7 @@ def test_a_new_library_dependency_starts_moving_the_key(repo):
     assert builder_src_key.src_key(root, sha_a) != builder_src_key.src_key(root, sha_b)
 
 
-# --- the key reads <commit>'s tree, never the work tree (AGAST #5035) -------
+# --- the key reads <commit>'s tree, never the work tree -------
 #
 # `rz test` leaves transient build/*/ritz.toml fixtures under projects/ritz/
 # while other tests run, and a gate resolves a commit's image from whatever
@@ -296,7 +296,7 @@ def test_each_key_is_a_stable_short_hex_string(repo):
         assert key == key_of(root, sha)
 
 
-# --- the toolchain key is layer 1 of the split (AGAST #5072) --------------
+# --- the toolchain key is layer 1 of the split --------------
 #
 # :src-<key> still covers the whole staged tree (layer 2), but the compiler
 # build itself is named by a narrower key: only what `make ritz1-bootstrap`
@@ -363,12 +363,12 @@ def test_src_key_includes_the_toolchain_key(repo):
     assert builder_src_key.src_key(root, sha_a) != builder_src_key.src_key(root, sha_b)
 
 
-# --- the seed replaces ritz0 in layer 1 (B5, AGAST #5073) ------------------
+# --- the seed replaces ritz0 in layer 1 (B5) ------------------
 #
 # The bootstrap is seeded by a published compiler (`make ritz1-bootstrap
 # SEED=<toolchain key>`), not ritz0.  Once it is, ritz0's tree is not read
 # by the build: it is replaced in the key by the seed's own key, so editing
-# ritz0 no longer forces a compiler rebuild.  What still builds the
+# ritz0 does not force a compiler rebuild.  What still builds the
 # compiler -- ritz1, ritzlib, the runtime shims, the recipe -- still moves
 # the key.
 

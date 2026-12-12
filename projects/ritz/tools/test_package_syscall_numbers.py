@@ -67,7 +67,7 @@ def test_beside_check_sees_a_redeclaration(tmp_path):
     assert [name for _, name in hits] == ["SYS_FB_MAP"]
 
 
-# --- nor do they pass a bare number to syscallN (#4145) ----------------------
+# --- nor do they pass a bare number to syscallN ----------------------
 # `syscall2(35, ...)  # SYS_NANOSLEEP` hides an x86_64 Linux number from the
 # const check above just as well as a local `const SYS_NANOSLEEP` did.
 

@@ -213,7 +213,7 @@ pub fn main() -> i32
 
 
 # Each arm of the discarded `if` has no effect (LARB R64, R69), so both
-# compilers refuse them: ritz0 since #3491, ritz1 since #3492.
+# compilers refuse them.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_non_tail_arms_have_no_effect(compiler, tmp_path):

@@ -28,7 +28,7 @@ import pytest
 
 from test_borrow_param_ref_field import _compile, _run
 
-# Each test's rows share one compile per compiler (batching.py, AGAST #2806).
+# Each test's rows share one compile per compiler (batching.py).
 pytestmark = pytest.mark.batched
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
@@ -36,7 +36,7 @@ SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
 COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 RITZ1S = ["ritz1_bootstrap", "ritz1"]
 # What each position says, on every compiler that refuses it with a message of
-# its own (ritz0, and ritz1 since #2525).  `compared` is #2510's.
+# its own (ritz0 and ritz1).
 MESSAGES = {
     "added": "`+` on struct `S`: a struct is not an integer",
     "added_on_the_right": "`+` on struct `S`: a struct is not an integer",
@@ -46,7 +46,7 @@ MESSAGES = {
     "plain": "cannot cast struct `S` to `i64`: a struct is not an integer",
     "returned": "the fn returns `i64`, but this is struct `S`: a struct is not an integer",
     "compared": "'==' is not supported for struct type",
-    # AGAST #4653: a `let` is judged on Sema now, in ritz0's words.
+    # A `let` is judged on Sema now, in ritz0's words.
     "let_integer": "`n` is declared `i64` but its initialiser has type `",
 }
 LOCATED = re.compile(r"main\.ritz:\d+:\d+:")
@@ -158,12 +158,12 @@ def test_a_whole_struct_deref_copies(run_with, name, compiler):
     assert run_with(compiler, name, STRUCT_DEREF_COPIES[name]) == 6
 
 
-# AGAST #3198: a struct local, param or call result is no integer either.  With
+# A struct local, param or call result is no integer either.  With
 # `let n: i32 = l` (or `= mk()`, `= l.dup()`) ritz1 loaded the `%S` into the i32
 # and clang refused the IR, unlocated; `let n: i64 = l` was worse, a silent copy
 # of the struct into `n`.  Each compiler refuses each at the `let`, for every
-# integer width (#3188 did `*q`, `p[i]` and `a[i][j]`), in ritz0's words since
-# AGAST #4653 (slot_kind.ritz; ritz1 said "a whole struct is not a value here"
+# integer width (`*q`, `p[i]` and `a[i][j]`), in ritz0's words
+# (slot_kind.ritz; ritz1 said "a whole struct is not a value here"
 # at the init).
 _VALUE_LET = (_S + "impl S\n    fn dup(self: @S) -> S\n        return *self\n\n"
               "fn mk() -> S\n    var s: S\n    s.y = 6\n    return s\n\n"

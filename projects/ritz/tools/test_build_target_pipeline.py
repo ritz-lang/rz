@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.integration  # every test starts a process (AGAST #4092)
+pytestmark = pytest.mark.integration  # every test starts a process
 
 PKG_DIR = Path(__file__).resolve().parents[1]
 if str(PKG_DIR) not in sys.path:
@@ -135,7 +135,7 @@ def test_freestanding_reports_every_module_clang_rejects(
 @needs_clang
 def test_freestanding_object_compile_honours_the_memory_cap(
         buildpy, tmp_path, monkeypatch, capsys):
-    # The AGAST #1731 bounds now apply to freestanding objects too. A
+    # The bounds apply to freestanding objects too. A
     # 1 MiB address-space cap kills clang before it starts, and the message
     # names the bound.
     _stub_ritz0(tmp_path, monkeypatch, buildpy, GOOD_IR)
@@ -150,7 +150,7 @@ def test_hosted_objects_keep_the_hosted_flags(buildpy, obj_calls, tmp_path, monk
     pkg = _two_module_kernel(tmp_path)
     buildpy.compile_binary("kern", pkg / "src" / "kern.ritz", tmp_path, use_cache=False,
                            pkg_dir=pkg, source_roots=["src"])
-    # The runtime shim's own compile (`-c`, AGAST #4808) is not a module's.
+    # The runtime shim's own compile (`-c`) is not a module's.
     modules = [c for c in obj_calls if c[0].endswith(".ritz")]
     assert len(modules) == 2
     for _, flags in modules:

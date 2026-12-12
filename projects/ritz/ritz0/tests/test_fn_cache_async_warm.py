@@ -63,7 +63,7 @@ def _compile(src: Path, out: Path, cache_dir: Path) -> None:
 
 
 def _defined(ir: str) -> set:
-    # A private fn's symbol carries its file (AGAST #1858).
+    # A private fn's symbol carries its file.
     return {test_ir.strip(n) for n in _DEFINE_RE.findall(ir)}
 
 

@@ -133,7 +133,7 @@ def _block_shape_errors(ll_text: str) -> list[str]:
             terminated = False
         elif terminated:
             # Only a second `ret` is the tail's doing. `if c: return x` still
-            # emits a dead `br` after its `ret` (valid IR, and not #1573's
+            # emits a dead `br` after its `ret` (valid IR, and not a concern here),
             # concern), so other trailing instructions are ignored.
             if body == "ret void" or body.startswith("ret "):
                 errors.append(f"{fn}: second ret after a terminator: {body}")

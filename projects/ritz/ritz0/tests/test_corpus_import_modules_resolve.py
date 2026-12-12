@@ -68,7 +68,7 @@ def _closure(pkg: str, rel: str) -> list[str]:
         ("prism", "src/main.ritz", ["prism/src/compositor/mod.ritz"]),
         # A prism file that imports angelo: prism's `types.*` must come from
         # prism's own tree, while angelo's internal bare `import types`
-        # resolves against angelo's (#3572).
+        # resolves against angelo's.
         (
             "prism",
             "src/text/renderer.ritz",

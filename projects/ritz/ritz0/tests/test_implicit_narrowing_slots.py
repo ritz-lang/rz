@@ -114,7 +114,7 @@ REJECTED = {
     "arg_static_method":    _fn("let p = P.make(big())"),
     "arg_instance_method":  _fn("var p = P.make(1)\np.set(big())"),
     "arg_unsigned_slot":    _fn("take_u8(0 - 1)"),
-    # struct literal field (#4157): a small literal is built as a value, a
+    # struct literal field: a small literal is built as a value, a
     # large one (>= SRET_MIN_BYTES) in place, each converting its fields.
     "field_value_lit":      _fn("let p = P { x: big() }"),
     "field_in_place_lit":   _fn("var b = B { v: x }"),
@@ -137,11 +137,11 @@ DIAGNOSTICS = {
     "arg":    (_fn("let r = take(big())"), 2, 18, "argument 1 of `take` is `i32`"),
     "field":  (_fn("var p = P { x: 0 }\np.x = big()"), 3, 11, "`p.x` is `i32`"),
     # A store through an explicit deref names the place as written through
-    # the pointer, `*p.x`, at the value (#4240).
+    # the pointer, `*p.x`, at the value.
     "field_through_deref": (_fn("var q = P { x: 0 }\nlet p: *P = @q\n(*p).x = big()"),
                             4, 14, "`*p.x` is `i32`"),
     # `(*p).x op= v` is `(*p).x = (*p).x op v`: reported at that binary's left
-    # operand, which starts at the `*`, not at the `(` (#4288).
+    # operand, which starts at the `*`, not at the `(`.
     "field_through_deref_op": (_fn("var q = P { x: 0 }\nlet p: *P = @q\n(*p).x += big()"),
                                4, 6, "`*p.x` is `i32`"),
     "field_through_deref_op_spaced": (_fn("var q = P { x: 0 }\nlet p: *P = @q\n( *p).x += big()"),
@@ -150,7 +150,7 @@ DIAGNOSTICS = {
     "field_through_member_deref": ("struct Q\n    p: *P\n\nfn f(q: *Q) -> i32\n"
                                    "    (*q.p).x = big()\n    0\n", 5, 16, "`*q.p.x` is `i32`"),
     # An element of an array field is a slot of its element type, `*p.x[..]`
-    # through a pointer (#4309); `op=` again at the `*`.
+    # through a pointer; `op=` again at the `*`.
     "field_index_through_deref": (_ARR + "fn f(p: *A) -> i32\n    (*p).x[1] = big()\n    0\n",
                                   8, 17, "`*p.x[..]` is `i32`"),
     "field_index_through_deref_op": (_ARR + "fn f(p: *A) -> i32\n    (*p).x[1] += big()\n    0\n",
@@ -167,7 +167,7 @@ DIAGNOSTICS = {
                                            "    (*p).x[1] += big()\n    0\n\nasync fn one() -> i32\n    1\n",
                                            9, 6, "`**self.p.x[..]` is `i32`"),
     # A struct local the future holds is `*self.s`, not a pointer to deref:
-    # one `*` (#4309).
+    # one `*`.
     "async_local_field": ("async fn f() -> i32\n    var s: P = P { x: 0 }\n    let w = await one()\n"
                           "    s.x = big()\n    0\n\nasync fn one() -> i32\n    1\n",
                           4, 11, "`*self.s.x` is `i32`"),
@@ -176,7 +176,7 @@ DIAGNOSTICS = {
                                    "async fn one() -> i32\n    1\n",
                                    10, 5, "`*self.s.x[..]` is `i32`"),
     # In an async fn the pointer param is a field of the future, `*self.p`,
-    # once lowered; the store through it is judged all the same (#4288).
+    # once lowered; the store through it is judged all the same.
     "async_field_through_param": ("async fn f(p: *P) -> i32\n    let w = await one()\n"
                                   "    (*p).x = big()\n    0\n\nasync fn one() -> i32\n    1\n",
                                   3, 14, "`**self.p.x` is `i32`"),
@@ -184,7 +184,7 @@ DIAGNOSTICS = {
                                      "    (*p).x += big()\n    0\n\nasync fn one() -> i32\n    1\n",
                                      3, 6, "`**self.p.x` is `i32`"),
     # An async fn's result is lowered to a store into its future's
-    # `__result`; the error names the fn, as a plain `return` does (#4166).
+    # `__result`; the error names the fn, as a plain `return` does.
     "async_return": ("async fn f() -> i32\n    return big()\n", 2, 12, "`f` returns `i32`"),
     "async_tail":   ("async fn f() -> i32\n    big()\n", 2, 5, "`f` returns `i32`"),
     "async_return_after_await": ("async fn f() -> i32\n    let w = await one()\n    return big()\n\n"
@@ -232,13 +232,13 @@ ACCEPTED = {
     "return_explicit_cast":   _fn("return big() as i32", tail=""),
     "tail_constant_into_u8":  _fn("200", ret="u8", tail=""),
     # assignment. `n = n + 1` is a literal taking n's type (LARB R21), so it
-    # is an i32 sum and narrows nothing: the artifact #1444 warned about.
+    # is an i32 sum and narrows nothing.
     "assign_literal_sum":     _fn("var n: i32 = 0\nn = n + 1\nn += 1"),
     "assign_unsigned_const":  _fn("var b: u8 = 0\nb = 200"),
     "assign_narrow_sum":      _fn("var b: u8 = 0\nb = k + 1"),
     "assign_mask":            _fn("var b: u8 = 0\nb = big() & 255"),
     "assign_explicit_cast":   _fn("var n: i32 = 0\nn = big() as i32\nG = big() as i32"),
-    # An element of an array field, through a pointer or not (#4309).
+    # An element of an array field, through a pointer or not.
     "assign_field_index_cast": _ARR + ("fn f(p: *A) -> i32\n    (*p).x[1] = big() as i32\n"
                                        "    p.x[0] += big() as i32\n    0\n"),
     # call argument
@@ -252,13 +252,13 @@ ACCEPTED = {
     "field_explicit_cast":    _fn("let p = P { x: big() as i32 }\nvar b = B { v: x as u8 }"),
     "field_widening":         _fn("let p = P { x: k }"),
     "field_if_literal_arm":   _fn("var b = B { v: if x > 0 then k else 0 }"),
-    # #1396's literal context, which a `let` gets, at each position: the
+    # The literal context, which a `let` gets, at each position: the
     # literal takes the slot's width, so `8 << ...` shifts at i32.
     "return_literal_shift":   _fn("return 8 << (x & 3)", tail=""),
     "tail_literal_shift":     _fn("8 << (x & 3)", tail=""),
     "assign_literal_shift":   _fn("var n: i32 = 0\nn = n | (1 << x)"),
     "arg_literal_shift":      _fn("take(x | (1 << x))"),
-    # AGAST #4082: an all-literal operand takes the sibling's type at an
+    # An all-literal operand takes the sibling's type at an
     # assignment and an argument too (poly1305's `g4 - (1 << 26)`).
     "assign_all_literal":     _fn("var b: u8 = 0\nb = b - (1 << 2)\nb = k ^ -(0 - 3)"),
     "arg_all_literal":        _fn("take(x ^ (0 - 1))"),
@@ -272,7 +272,7 @@ ACCEPTED = {
     "let_match_constant_arm": _fn("let n: i32 = match o\n    Gray => x\n    RGB => 0 - 1",
                                   tail="return n"),
     # An `else if` chain is a merge whose arm is itself a merge: §7.5 judges
-    # every arm, at any depth (`let` rejected this before #1444 too).
+    # every arm, at any depth (`let` rejects this too).
     "tail_else_if_chain":     _fn("if x == 1\n    1\nelse if x == 2\n    x\nelse\n    0", tail=""),
     "tail_else_if_literal_inner": _fn("if x == 1\n    x\nelse if x == 2\n    1\nelse\n    0", tail=""),
     "let_else_if_chain":      _fn("let n: i32 = if x == 1 then 1 else if x == 2 then x else 0",
@@ -298,8 +298,8 @@ REJECTED["tail_match_unfitting_arm"] = _fn("match o\n    Gray => x\n    RGB => 0
 # that name's type (§7.5: an unannotated local is its initialiser's, an i64
 # here), whether the `let` keeps it as an SSA value or a `var` stores it, and
 # however the name is read back -- directly or as an arm of a later merge.
-# (The `let` forms were accepted by #1444's first cut, which found the bound
-# phi by identity; AGAST #1688 pins the unannotated one against ritz1 too.)
+# (The `let` forms are accepted when the bound
+# phi is found by identity; the unannotated one is pinned against ritz1 too.)
 _BOUND = "{kw} a{ann} = if x > 0 then x else 0\n"
 REJECTED["let_bound_merge_read_back"] = _fn(
     _BOUND.format(kw="let", ann="") + "let n: i32 = a")

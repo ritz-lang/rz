@@ -50,20 +50,20 @@ RITZLIB_NAME = {
 }
 
 # The modules a host program needs to link the kernel's log path: klog (the
-# one log API, #1885) over serial, with digits from ritzlib.fmt.digits (#1957)
-# and ritzlib.str (klog itself has needed none since #4686 deleted klog_cstr;
+# one log API) over serial, with digits from ritzlib.fmt.digits
+# and ritzlib.str (klog itself needs none;
 # a listed module nothing imports links nothing).
 SERIAL = ["klog", "serial", "io", "boot_abi.serial", "boot_abi.portio", "ritzlib.ascii", "ritzlib.fmt.digits", "ritzlib.str"]
 
 # serial.ritz and mm/vmm.ritz hold `asm x86_64:` blocks, which ritz1 can't
-# parse yet (AGAST #1455/#1825; harland under ritz1 is #1848), so a test that
+# parse yet (harland under ritz1 is not yet built), so a test that
 # links a module importing them runs on ritz0, the compiler `rz build harland`
 # uses. syscall/errno, numbers and dispatch import neither: those tests run on
 # every compiler.
 ASM_DEPS = ["ritz0"]
 
 # mm/pmm.ritz declares the kernel's percpu.ritz cpu_index for its per-CPU
-# frame caches (AGAST #4879); a program linking it supplies one CPU.
+# frame caches; a program linking it supplies one CPU.
 PMM_STUB = """\
 pub fn cpu_index() -> i32
     0
@@ -149,8 +149,8 @@ def test_uptr_faults_are_errno_fault(compiler, tmp_path):
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", ASM_DEPS)
 def test_vfs_errors_are_errno(compiler, tmp_path):
-    # The fd table moved from vfs to fs/fd.ritz, one per process (#2753).
-    # vfs_stat, a stub that always failed, went with #4832: stat is fs/stat.ritz.
+    # The fd table moved from vfs to fs/fd.ritz, one per process.
+    # vfs_stat, a stub that always failed, is gone: stat is fs/stat.ritz.
     cases = [
         ("fd_free(@t, -1)", "Errno.BadF as i32"),
         ("fd_free(@t, 256)", "Errno.BadF as i32"),
@@ -312,7 +312,7 @@ ELF_MODULES = ["loader.image", "loader.elf", "mm.vmm", "mm.pmm", "sync.spin", *S
 
 
 # elf_exec calls into the kernel (extern fns: alloc_user_stack is in
-# syscall/runtime/memory.ritz since #2751); the host program supplies them.
+# syscall/runtime/memory.ritz); the host program supplies them.
 ELF_STUBS = PMM_STUB + """\
 pub fn alloc_user_stack() -> u64
     0
@@ -339,7 +339,7 @@ def test_elf_status_owns_its_codes():
     one into a number only through elf_status_errno (spawn's errno) or
     elf_status_code (serial logs)."""
     # The enum, the status and header validation live in the pure
-    # loader/image.ritz (AGAST #1888) so a hosted test can link them alone;
+    # loader/image.ritz so a hosted test can link them alone;
     # loader/elf.ritz re-exports them for its callers.
     image = (KERNEL_SRC / "loader" / "image.ritz").read_text()
     src = (KERNEL_SRC / "loader" / "elf.ritz").read_text()
@@ -350,7 +350,7 @@ def test_elf_status_owns_its_codes():
     assert re.search(r"^pub fn elf_validate_header\(.*\) -> ElfStatus$", image, re.M)
     assert not re.search(r"\bELF_(OK|ERR_\w+)\b", both), "ELF_OK/ELF_ERR_* constants remain"
     assert "syscall.errno" not in both, "the loader should not speak errno"
-    # run_init (main.ritz) and spawn (syscall/runtime/process.ritz, #2751) load ELFs.
+    # run_init (main.ritz) and spawn (syscall/runtime/process.ritz) load ELFs.
     main = (KERNEL_SRC / "main.ritz").read_text() + (KERNEL_SRC / "syscall" / "runtime" / "process.ritz").read_text()
     uses = re.findall(r"load_result\.error[^\n]*", main)
     assert uses, "main.ritz / process.ritz no longer check load_result.error"
@@ -363,7 +363,7 @@ def test_spawn_maps_elf_status_to_errno():
     """A failed load answers ENOMEM (out of pages) or ENOEXEC (not a loadable
     x86-64 executable): every spawn goes through spawn_process (#3629), which
     maps the load's status with elf_status_errno."""
-    main = (KERNEL_SRC / "syscall" / "runtime" / "process.ritz").read_text()  # from main.ritz (#2751)
+    main = (KERNEL_SRC / "syscall" / "runtime" / "process.ritz").read_text()  # from main.ritz
     m = re.search(r"^fn elf_status_errno\(s: ElfStatus\) -> i64\n((?:[ \t]+.*\n)+)", main, re.M)
     assert m, "syscall/runtime/process.ritz has no elf_status_errno"
     body = m.group(1)

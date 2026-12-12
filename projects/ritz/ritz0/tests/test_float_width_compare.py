@@ -62,7 +62,7 @@ pub fn main() -> i32
     let w: f64 = z
     return (w * 2.0) as i32
 """, 15),
-    # Every op, `%` too: ritz1 had it as fadd (#3798), then it needed libm (#3817).
+    # Every op, `%` too: ritz1 had it as fadd, then it needed libm.
     "both_orders_and_each_op": ("""\
 pub fn main() -> i32
     let y: f32 = 3.0

@@ -180,7 +180,7 @@ fn main() -> i32
     r.len as i32
 """
 
-# #1617's repro: assignment arm bodies (`5 => r = 5`) in a statement match.
+# The repro: assignment arm bodies (`5 => r = 5`) in a statement match.
 ASSIGN_ARMS = """\
 fn t(n: i64) -> i64
     var r: i64 = 0

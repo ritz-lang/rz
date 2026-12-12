@@ -56,7 +56,7 @@ def test_ritz0_half_runs_every_inproc_test():
     # No file or directory argument narrows it: a list would drift.
     paths = [w for w in words if "/" in w or w.endswith(".py")]
     assert paths == [], f"ritz0 half names paths {paths}; select by marker only"
-    # Parallel, but building nothing (AGAST #4672): without --no-ritz1-build
+    # Parallel, but building nothing: without --no-ritz1-build
     # the xdist controller builds ritz1 first (conftest items 4, 14), ~15 s
     # no inproc test uses.  Serial took ~60 s.
     assert "-n" in words and "xdist" in words, words
@@ -96,11 +96,11 @@ def test_standard_pins_are_ratchets():
     assert missing == [], f"tools-ratchets misses {missing}"
 
 
-#   The tree guards every smoke runs (AGAST #4902, #4907): #4773's car
-# tracked ritz1/src/monomorph.ritz.orig, its ritz1-only smoke planned no
-# tools-unit, and the train gate went red on the leftover guard.  #4833
-# (projects/buddhafinger) hit the same gap on the bin-link and fixed-/tmp
-# guards.  #4907's audit then swept in the rest of the class: every other
+#   The tree guards every smoke runs: a tracked
+# ritz1/src/monomorph.ritz.orig in a car whose ritz1-only smoke planned no
+# tools-unit left the train gate red on the leftover guard; buddhafinger
+# hit the same gap on the bin-link and fixed-/tmp
+# guards.  The class is every other
 # tools/ test that reads tracked files across projects/ (not just compiler
 # sources), needs no build, and runs in low seconds alone - the repo-wide
 # siblings of the leftover guard in test_project_root_hygiene.py (one shared

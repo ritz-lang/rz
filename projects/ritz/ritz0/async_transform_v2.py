@@ -75,7 +75,7 @@ from const_eval import fold_literal_i64
 # The names of the items an async fn generates.  `$` is not an identifier
 # character (lexer.py: DOLLAR_OUTSIDE_ASM), so no Ritz source can spell them:
 # they are the compiler's alone and can't clash with a user's `fetch_poll` or
-# `fetch_Future` (AGAST #3606).  The spelling lives here and nowhere else.
+# `fetch_Future`.  The spelling lives here and nowhere else.
 FUTURE_SUFFIX = '$Future'
 POLL_SUFFIX = '$poll'
 
@@ -269,7 +269,7 @@ class AsyncAnalyzer:
         self.await_points: List[AwaitPoint] = []
         self.current_locals: Dict[str, rast.Type] = {}
         self.await_index = 0
-        # Declared fns by name, for an untyped `let y = f(x)` (AGAST #3762).
+        # Declared fns by name, for an untyped `let y = f(x)`.
         self.fn_sigs: Dict[str, rast.FnDef] = fn_sigs if fn_sigs is not None else {}
         # The async fns an `await f(..)` polls as futures, as the generator
         # tells them (its _is_async_call); any other call is a poll source.
@@ -293,8 +293,8 @@ class AsyncAnalyzer:
         if isinstance(expr, rast.Ident):
             return self.current_locals.get(expr.name)
         if isinstance(expr, rast.Await):
-            # An async fn's declared result (AGAST #1318, LARB R78); a
-            # hand-written poll source's T, from its `-> Option<T>` (#4604).
+            # An async fn's declared result (LARB R78); a
+            # hand-written poll source's T, from its `-> Option<T>`.
             inner = expr.expr
             while isinstance(inner, rast.Grouped):
                 inner = inner.expr
@@ -310,7 +310,7 @@ class AsyncAnalyzer:
         if isinstance(expr, rast.Cast):
             return expr.target
         if isinstance(expr, rast.Match) and expr.try_of is not None:
-            # A lowered `e?` (AGAST #5022): e's Ok / Some payload, as the
+            # A lowered `e?`: e's Ok / Some payload, as the
             # type checker gives `?` (_check_try_op).
             return carrier_payload(self._infer_type(_ungroup(expr.expr)),
                                    getattr(self.fn_sigs, 'enums', {}))
@@ -319,7 +319,7 @@ class AsyncAnalyzer:
                 return rast.NamedType(span, 'bool')
             if expr.op not in _INT_ARITH_OPS:
                 return None
-            # An all-literal operand (`0 - 1`) is one literal too (#4082).
+            # An all-literal operand (`0 - 1`) is one literal too.
             if (expr.op not in ('<<', '>>') and _literal_operand(expr.left)
                     and not _literal_operand(expr.right)):
                 return self._infer_type(expr.right)
@@ -335,7 +335,7 @@ class AsyncAnalyzer:
             if fn is None or fn.type_params or expr.func.name in self.current_locals:
                 return None
             if fn.is_async:
-                # A bare call is the fn's future (AGAST #1395).
+                # A bare call is the fn's future.
                 return rast.NamedType(span, future_type_name(fn.name))
             return fn.ret_type
         return None
@@ -360,7 +360,7 @@ class AsyncAnalyzer:
 
         # A local in a re-entered block that dies before it crosses a state
         # boundary stays a poll local: the emitter's own block-end drop then
-        # frees it once per run (AGAST #4527).
+        # frees it once per run.
         poll_locals = self._poll_locals(fn_def.body) if self.await_points else set()
         if self.await_points:
             for name, span in self.untyped:
@@ -448,8 +448,8 @@ class AsyncAnalyzer:
         """Analyze a statement."""
         if isinstance(stmt, (rast.LetStmt, rast.VarStmt)):
             # An untyped binding takes its value's type: an await's is the
-            # awaited fn's result (AGAST #1318, R78), anything else's is
-            # inferred (#3762).
+            # awaited fn's result (R78), anything else's is
+            # inferred.
             # Left as None, the local got no field in the future struct while
             # the constructor still set it.  Inferred before the value is
             # walked, so an await in it is not yet a local.
@@ -585,16 +585,16 @@ class PollAbi:
     # An awaited expression that is not an async fn's call is a hand-written
     # poll source, evaluated again at each poll: an `Option<i32>`, `None`
     # while Pending and `Some(v)` once Ready.  The status is the Option's, so
-    # every i32 is a genuine result, -1 and -4096 among them (AGAST #4558;
-    # #4485's reserved -4096 is gone).  The source may be any `Option<T>`, and
-    # the await's value is its T, read from the callee's declared return type
-    # (AGAST #4604).  ritz1 lowers it alike (async_lower.ritz's al_lower_await).
+    # every i32 is a genuine result, -1 and -4096 among them.
+    # The source may be any `Option<T>`, and
+    # the await's value is its T, read from the callee's declared return type.
+    # ritz1 lowers it alike (async_lower.ritz's al_lower_await).
     SOURCE_TYPE = 'Option'
 
     def __init__(self, span: rast.Span, fn_name: Optional[str] = None):
         self.span = span
         # The async fn whose poll this is: a narrowing in the store of its
-        # result names `fn_name`, not `*self.__result` (#4166).
+        # result names `fn_name`, not `*self.__result`.
         self.fn_name = fn_name
 
     def _bool(self, value: bool) -> rast.Expr:
@@ -907,13 +907,13 @@ class SimpleBodyTransformer:
                  await_results: Optional[Dict[int, str]] = None, borrows: Optional[Set[str]] = None):
         self.fields = set(fields)
         self.local_fields = local_fields
-        # The `name:& T` params (AGAST #5023): each field holds the caller's
+        # The `name:& T` params: each field holds the caller's
         # place as an `@&T`, so the name reads and writes `*(*self).name`.
         self.borrows = borrows if borrows is not None else set()
         self.abi = abi
         self.unit = unit
         self.await_results = await_results if await_results is not None else {}
-        # A name read through another field: an awaiting `for`'s var (#4188).
+        # A name read through another field: an awaiting `for`'s var.
         self.renames: Dict[str, str] = {}
 
     def self_field(self, name: str, span) -> rast.Field:
@@ -1056,7 +1056,7 @@ class _CfgBuilder:
         # The `defer`s registered so far in each enclosing block, innermost
         # last.  A deferred body runs on every exit edge of its block: the
         # state machine can't leave that to the emitter, whose drop scopes
-        # don't span the states the block's exit does (AGAST #4191).
+        # don't span the states the block's exit does.
         self.defer_scopes: List[List[rast.DeferStmt]] = []
         # Fields the lowering adds: awaited futures, await results,
         # short-circuit values, range-`for` vars and ends and binding
@@ -1316,7 +1316,7 @@ class _CfgBuilder:
             if (isinstance(expr, rast.Block) and expr.expr is None and expr.stmts
                     and isinstance(expr.stmts[-1], rast.ReturnStmt) and self.cur is not None):
                 # An arm emitted whole that ends in `return` is Ready: no
-                # jump may follow it (an `if (await f()) > 0` arm, #4013).
+                # jump may follow it (an `if (await f()) > 0` arm).
                 self.closed.add(self.cur)
                 self.cur = None
         elif isinstance(expr, rast.If):
@@ -1339,15 +1339,15 @@ class _CfgBuilder:
             self._lower_match(expr, dest, loop)
         elif isinstance(expr, rast.BreakExpr) and loop is not None:
             self._run_exit_defers(loop.scope)
-            self.goto(loop.exit)  # an arm's `break` (#4189)
+            self.goto(loop.exit)  # an arm's `break`
         elif isinstance(expr, rast.ContinueExpr) and loop is not None:
             self._run_exit_defers(loop.scope)
             self.goto(loop.head)
         elif isinstance(expr, rast.Await):
             self.lower_await(expr, dest)
         elif isinstance(expr, rast.ReturnExpr):
-            # An arm's `return` (`Err(e) => return Err(e)`, a lowered `?`'s,
-            # AGAST #5022) under an active defer: Ready, as a `return`
+            # An arm's `return` (`Err(e) => return Err(e)`, a lowered `?`'s)
+            # under an active defer: Ready, as a `return`
             # statement is, through the defers.
             if expr.value is None:
                 self.ret(None, expr.span)
@@ -1436,7 +1436,7 @@ class _CfgBuilder:
             self.ret(value, value.span)
         elif dest[0] == 'result':
             # A Ready's value store on its own: the defers run after it, so
-            # the finish and return true come later (AGAST #4191).
+            # the finish and return true come later.
             self.emit(rast.AssignStmt(span=dest[1], target=self.rw.result(dest[1]), value=value,
                                       lowered_return=self.abi.fn_name))
         elif dest[0] == 'field':
@@ -1580,10 +1580,10 @@ class _CfgBuilder:
             args = [self.hoist(a) for a in inner.args]
             # The call keeps its source spans: it is the user's call of `foo`,
             # so a private `foo` of another file is refused here, at `foo`
-            # (#3925, LARB R45a).  `foo$poll` is the compiler's own call.
+            # (LARB R45a).  `foo$poll` is the compiler's own call.
             # The build takes the await's span: the emitter locates code per
             # statement, and a call with no !dbg location makes LLVM strip
-            # the module's debug info (#3800).  The resume state is emitted
+            # the module's debug info.  The resume state is emitted
             # next, so `foo$poll` inherits the location.
             self.emit(rast.AssignStmt(
                 span=aw.span, target=self.rw.self_field(fut, self.span),
@@ -1596,7 +1596,7 @@ class _CfgBuilder:
         resume = self.new_block()
         self.goto(resume)
         self.cur = resume
-        # The await's span locates the poll source's call (#3800).
+        # The await's span locates the poll source's call.
         self.emit(rast.LetStmt(span=aw.span, name=answer,
                                type=copy.deepcopy(source_type), value=polled))
         self.emit(rast.ExprStmt(span=self.span, expr=rast.If(
@@ -1775,12 +1775,12 @@ class TrueAsyncGenerator:
         for param in self.fn_def.params:
             value: rast.Expr = self._make_ident(param.name)
             if _is_mut_borrow(param):
-                # The caller's place, not a copy of its value (AGAST #5023).
+                # The caller's place, not a copy of its value.
                 value = rast.UnaryOp(span=span, op='@&', operand=value)
             stmts.append(rast.AssignStmt(span=span, target=fut_field(param.name), value=value))
 
         # The constructor stands for the async fn itself, so it carries its
-        # declaration span: a privacy refusal's note points there (#3925).
+        # declaration span: a privacy refusal's note points there.
         return rast.FnDef(
             span=self.fn_def.span,
             name=self.fn_def.name,
@@ -1835,7 +1835,7 @@ def analyze_async_function(fn_def: rast.FnDef,
     return analyzer.analyze(fn_def)
 
 
-# A lowered `?`'s binders (AGAST #5022).  `$` is no identifier character
+# A lowered `?`'s binders.  `$` is no identifier character
 # (FUTURE_SUFFIX above), so no source name can clash with one.
 TRY_BINDER = '__try$'
 

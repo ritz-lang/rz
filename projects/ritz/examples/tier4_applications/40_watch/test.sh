@@ -7,7 +7,7 @@ OUTPUT=$(timeout 1 ./watch -n 1 echo hello 2>&1 || true)
 echo "$OUTPUT" | grep -q "Every 1s: echo hello" || { echo "FAIL: header not found"; exit 1; }
 echo "$OUTPUT" | grep -q "hello" || { echo "FAIL: command output not found"; exit 1; }
 
-# Test 2: the command inherits watch's environment (ritzlib.process's exec_prepare, AGAST #1750, #4648)
+# Test 2: the command inherits watch's environment (ritzlib.process's exec_prepare)
 OUTPUT=$(RITZ_WATCH_ENV_TEST=inherited timeout 1 ./watch -n 1 'echo "v=$RITZ_WATCH_ENV_TEST"' 2>&1 || true)
 echo "$OUTPUT" | grep -q "v=inherited" || { echo "FAIL: environment not inherited"; exit 1; }
 
@@ -15,7 +15,7 @@ echo "$OUTPUT" | grep -q "v=inherited" || { echo "FAIL: environment not inherite
 ./watch -n 0 echo test 2>&1 | grep -q "at least 1 second" || { echo "FAIL: interval validation"; exit 1; }
 
 
-# --- argument parsing (ritzlib.argspec, AGAST #1492) ---
+# --- argument parsing (ritzlib.argspec) ---
 fail() { echo "FAIL: $*"; exit 1; }
 # usage_error WANT CMD...: CMD must exit 1 with exactly WANT on stderr.
 usage_error() {

@@ -188,7 +188,7 @@ def test_param_struct_ptr_still_scaled(ritz1_bin, tmp_path, compiler):
 
 # The `let p: *T` program that pinned the fail-closed path here (ritz1
 # refused `p + 1` rather than guess a stride for the never-substituted
-# pointee "T") compiles now that monomorph concretizes the local (AGAST
-# #1551).  It is a parity row in test_generic_ptr_local.py; the refusal
+# pointee "T") compiles because monomorph concretizes the local.
+# It is a parity row in test_generic_ptr_local.py; the refusal
 # keeps its witnesses in test_ritz1_ptr_arith_generic_call.py and
 # test_ritz1_deref_struct.py.

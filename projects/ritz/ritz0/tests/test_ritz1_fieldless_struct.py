@@ -56,7 +56,7 @@ pub fn main() -> i32
 # A field-less struct in every position a struct value travels.  The bodied
 # `After` follows the field-less structs, so a field-less form that ate the
 # next INDENT would break it.  7 + 2 + 0 + 30 + 5 + 1 = 45, the last being
-# `v.len` after one push of a zero-size element (AGAST #2965).
+# `v.len` after one push of a zero-size element.
 SHAPES = """\
 import ritzlib.gvec
 

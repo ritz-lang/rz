@@ -32,7 +32,7 @@ from pathlib import Path
 
 import pytest
 
-# xdist_group("tree") (AGAST #1804): build.py without --no-cache reads and writes the
+# xdist_group("tree"): build.py without --no-cache reads and writes the
 # shared projects/ritz/.ritz-cache{,-ritz1}.  Tests in the group
 # run on one xdist worker, one at a time; see conftest.py.
 pytestmark = pytest.mark.xdist_group("tree")

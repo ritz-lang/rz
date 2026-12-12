@@ -120,7 +120,7 @@ def test_median_of_rounds_ignores_one_outlier():
     assert cal.summarise([2.0]) == 2.0
 
 
-# --- a host's fixed factor (AGAST #4172) -------------------------------------------
+# --- a host's fixed factor -------------------------------------------
 #
 # A few seconds of workload just before a ~20-minute suite read 1.054 on skronk
 # (normally ~1.67) when the box was busy, and failed two gates whose tests all
@@ -165,11 +165,11 @@ def test_runs_prints_each_factor_and_the_median_for_host_env(tmp_path, monkeypat
     assert "RZ_CPU_FACTOR=1.700" in out.splitlines()[-1]
 
 
-# --- an exec-capable scratch dir (AGAST #4431) --------------------------------------
+# --- an exec-capable scratch dir --------------------------------------
 #
 # tempfile.mkdtemp(dir=None) puts the copies under $TMPDIR (/tmp), and on a
 # host where that mount is noexec the linked binary exits 126 "Permission
-# denied" (#4431 measured this on bangerang).  So the default probes the
+# denied".  So the default probes the
 # candidates -- --scratch, $TMPDIR, exec_tmpdir's cache fallback -- and uses
 # the first that can run a file.  The probe is injected, so these tests need
 # no noexec mount; the one below that does, skips without one.

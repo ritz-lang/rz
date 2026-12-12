@@ -73,9 +73,9 @@ N_TESTS = 5
 
 # One worker runs all three: the fixture below is module-scoped, and under
 # `--dist loadgroup` an ungrouped module's tests are spread over workers, so
-# each worker paid the ~8 s ritzlib+ritzunit build again (AGAST #4418: the
-# file cost ~38 CPU-s for three assertions over one run).  A group makes the
-# shares-one-store claim (#3898) true under the gate's xdist, not just
+# each worker pays the ~8 s ritzlib+ritzunit build again (the file
+# would cost ~38 CPU-s for three assertions over one run).  A group makes the
+# shares-one-store claim true under the gate's xdist, not just
 # serially.
 pytestmark = pytest.mark.xdist_group("compile_once")
 
@@ -99,7 +99,7 @@ def run(tmp_path_factory):
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("RITZ_PATH", str(RITZ_DIR))
-        # AGAST #1915: the harness now comes from the artifact store when it
+        # The harness now comes from the artifact store when it
         # has it. A shared store warmed by an earlier run (or another xdist
         # worker) would serve it with 0 compiles, so count against a private,
         # empty one.

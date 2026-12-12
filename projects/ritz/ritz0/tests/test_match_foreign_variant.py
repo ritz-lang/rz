@@ -40,7 +40,7 @@ COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 _MAIN = "fn main() -> i32\n"
 _AB = "enum A\n    X(i32)\n    Y\nenum B\n    Z(i32)\n    W\n"   # 6 lines
-_AB2 = "enum A\n    V\n    P\nenum B\n    V\n    Q(i32)\n"  # both declare V (#2503)
+_AB2 = "enum A\n    V\n    P\nenum B\n    V\n    Q(i32)\n"  # both declare V
 _LET_A ="    let a: A = A.X(5)\n"
 _LET_O = "    let o: Option<i64> = Some(5)\n"
 
@@ -102,7 +102,7 @@ REFUSED = {
     "a_users_variant_on_a_bare_user_ctor": (
         _AB + _MAIN + "    match X(5)\n        Z(v) => v\n        _ => 2\n", 9, 9, "Z", "A"),
     # No enum declares it. An integer field sits just before B's, which a
-    # miss used to read (test_variant_payload_refused.py).
+    # miss must not read (test_variant_payload_refused.py).
     "no_enums_variant": (
         "enum A\n    Last(i32)\nenum B\n    Y\nfn f(e: B) -> i32\n    match e\n"
         "        Nope(k) => 1\n        _ => 2\n" + _MAIN + "    f(B.Y)\n", 7, 9, "Nope", "B"),
@@ -135,7 +135,7 @@ def _compile(request, compiler, tmp_path, source):
     else:
         request.getfixturevalue("ritz1_bin")
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=tmp_path, env=env,
                               capture_output=True, text=True, timeout=300)
@@ -235,9 +235,9 @@ def test_ritz1_types_a_cast_scrutinee_by_its_target(request, tmp_path, compiler)
     assert not ll.exists()
 
 
-# AGAST #3042: an `if` scrutinee is typed from its branches, as ritz0 types it,
+# An `if` scrutinee is typed from its branches, as ritz0 types it,
 # so no arm has to guess its enum.  ritz1 refused the first two ("cannot tell
-# which enum V is of"; #2503 made that refusal located) and lowered the generic
+# which enum V is of") and lowered the generic
 # one to IR clang rejects.  name -> (source, exit code).
 _IF_BC = "    let b: B = B.Q(4)\n    let c: B = B.V\n"
 IF_SCRUTINEE = {

@@ -100,7 +100,7 @@ fn f(r: Res)
     g(^[r; 2])
 """,
     # The value is itself a fill: `[Res; 1]` is move-only too, so the outer
-    # fill copies one Res into each row (AGAST #3433). ritz0 checked only the
+    # fill copies one Res into each row. ritz0 checked only the
     # innermost fill.
     "nested_fill": """\
 fn f()
@@ -179,7 +179,7 @@ pub fn main() -> i32
     a = [make_c(); 2]
     return a[0].x + a[1].x
 """, 12),
-    # A one-row fill of a one-element fill moves the value once (AGAST #3433).
+    # A one-row fill of a one-element fill moves the value once.
     "nested_one_by_one": (DEFS + """
 fn f() -> i32
     let g: [1][1]Res = [ [Res { h: 4 }; 1]; 1]
@@ -212,7 +212,7 @@ def test_move_only_fill_of_more_than_one_is_refused(tmp_path, compiler, site):
     _assert_refused(compiler, tmp_path, site, DEFS + REFUSED[site] + ENTRY, FILL_MOVE_ONLY)
 
 
-# AGAST #2976: ritz1 stored a struct fill's value as an i64 into `[N x i64]`
+# ritz1 stored a struct fill's value as an i64 into `[N x i64]`
 # slots (clang refused the IR), and `[r; 1]` left `r` live to drop twice. Each
 # element is now the value's `%T` aggregate, and the fill moves its value. A
 # row that runs to ritz0's result also compiled: no separate "not refused" row.

@@ -34,13 +34,13 @@ RITZ1 = TOOLS.parent / "ritz1"
 SRC = RITZ1 / "src"
 AST = SRC / "ast.ritz"
 AST_HELPERS = SRC / "ast_helpers.ritz"
-# ast_helpers `pub import`s the grammar actions split out of it (AGAST #1818).
+# ast_helpers `pub import`s the grammar actions split out of it.
 AST_ACTIONS = [AST_HELPERS] + [SRC / f"ast_{k}_syntax.ritz" for k in ("expr", "type", "stmt")]
 GRAMMAR = TOOLS.parent / "grammars" / "ritz1.grammar"
 PARSER_GEN = SRC / "parser_gen.ritz"
 TYPES = SRC / "types.ritz"
 
-# The 17 flat type side channels type_spec left on Parser (#4035, #4407).
+# The 17 flat type side channels type_spec left on Parser.
 SIDE_CHANNELS = (
     "last_type_name",
     "last_type_name_len",
@@ -129,7 +129,7 @@ def test_types_answers_from_a_typeref():
             f"types.ritz: {fn} (the *TypeRef form) is missing"
 
 
-# AGAST #4528: the binder nodes carry the chain lowering registers a local
+# the binder nodes carry the chain lowering registers a local
 # from, and LocalVar's 17 flat type facts are gone (test_ritz1_localvar_collapse
 # holds the LocalVar shape; this holds the AST side).
 @pytest.mark.unit

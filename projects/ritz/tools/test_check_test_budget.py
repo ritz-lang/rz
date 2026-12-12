@@ -156,18 +156,9 @@ def test_real_budget_file_loads_and_every_override_names_a_ticket():
         assert (RITZ0 / name).is_file(), f"{name}: override for a missing file"
 
 
-# Collected by `pytest --collect-only -q` under ritz0 once #3517-#3521 had
-# collapsed the eight matrix files (AGAST #3557, at 2c597655): 39,126 -> 29,700.
-# AGAST #3889 collapsed 18 more: 31,171 -> 26,329 (counted on 8eddf0d6).
-# AGAST #4141 collapsed 7 more, 28,269 -> 24,431 (267f9e0b), under the same 27,700 cap.
-# AGAST #4418 collapsed 144 more cases into table rows: 25,677 -> 25,533
-# (measured on huburght at c552928b; 25,634 passed + 11 skipped + 32 xfailed
-# before, 25,489 passed + 11 + 32 after, and the one regression the first
-# after-run found in a scheduling meta-test is fixed).
-# 2026-11-30: 26,801 collected on train tip 15765fbb7e9e (main d2bfc2b04479 +
-# #5077/#5071/#5065/#5057/#5048/#5099); Aaron raised the cap to 27,500.
-# 2026-12-06: 27,546 collected on the single train tip de593eaab5ef; Aaron
-# raised the cap to 30,000, so the headroom guard allows up to ~9%.
+# Collected by `pytest --collect-only -q` under ritz0 at the last cap raise:
+# 27,546 collected on the single train tip de593eaab5ef; the cap is
+# 30,000, so the headroom guard allows up to ~9%.
 COLLECTED_AT_LAST_CAP = 27_546
 
 
@@ -175,11 +166,11 @@ COLLECTED_AT_LAST_CAP = 27_546
 # (see [calibration]), so it is measured on the reference scale, not on
 # whatever host runs this file.  The reference host is CI's GitHub runner,
 # and it is noisy: nine "Main Branch Validation" runs on main on 2026-11-20
-# (44765657285 .. 44819616721) read 967.7-1,342.3 normalised for the pre-#4418
-# suite -- a 39% spread.  #4418 cut the work 11.2% raw, so the worst observed
-# run becomes ~1,192; but a cap set at that (~1,090) is below the runner's own
-# run-to-run variance and would red main, which is exactly what #4418's first
-# attempt did.  The cap must clear the worst *observed* figure, so it is
+# (44765657285 .. 44819616721) read 967.7-1,342.3 normalised for the larger
+# suite -- a 39% spread.  A cut of 11.2% raw leaves the worst observed
+# run at ~1,192; but a cap set at that (~1,090) is below the runner's own
+# run-to-run variance and would red main.
+# The cap must clear the worst *observed* figure, so it is
 # derived from 1,342.3 plus a margin.
 MEASURED_SUITE_CPU_S = 1342.3
 # test_interface_text.py: the file the old blank 90.0 cap took red on CI.  Two
@@ -268,7 +259,7 @@ def test_real_budget_goes_red_on_a_planted_cost_increase():
     assert len(errs) == 1 and errs[0].startswith("suite:"), errs
 
 
-# --- AGAST #3897: CPU-s normalised by the host's calibration -------------------
+# --- CPU-s normalised by the host's calibration -------------------
 #
 # The same suite measured 1,454.5 CPU-s on toffee and 2,347 on omegalisk.
 # tools/cpu_calibrate.py times a fixed workload on the gate host; its CPU-s
@@ -358,7 +349,7 @@ def test_a_breach_has_its_own_exit_code_not_a_test_failure(tmp_path):
     assert ctb.EXIT_BUDGET not in (0, 1, 2, 3, 4, 5)
 
 
-# --- AGAST #4172: a host's fixed factor --------------------------------------------
+# --- a host's fixed factor --------------------------------------------
 #
 # cpu_calibrate.py --factor F (host.env's RZ_CPU_FACTOR) writes {"factor": F,
 # "fixed": true} and times nothing; the check takes F as it stands.
@@ -591,7 +582,7 @@ def test_ritz0_conftest_loads_the_cost_meter():
     assert '"cost_meter"' in text.split("pytest_plugins", 1)[1].splitlines()[0]
 
 
-# --- AGAST #3456: the gate splits the step in two ------------------------------
+# --- the gate splits the step in two ------------------------------
 #
 # ci_local.py runs the likely-failing files first (tools/likely_tests.py), then
 # the full step with those files --ignore'd.  The first run is a subset: only
@@ -694,7 +685,7 @@ def _run_ritz0_step_scale_lines(tmp_path: Path, env: dict) -> dict[str, dict]:
 @pytest.mark.parametrize("env, scale", [
     ({}, "1"),                                          # CI, most hosts
     ({"RZ_TEST_BUDGET_SCALE": "1.5"}, "1.5"),           # host.env via run-gate.sh
-    ({"RITZ_TEST_BUDGET_SCALE": "1.5"}, "1.5"),         # set-environment, as #4004 did
+    ({"RITZ_TEST_BUDGET_SCALE": "1.5"}, "1.5"),         # set-environment
     ({"RZ_TEST_BUDGET_SCALE": "2", "RITZ_TEST_BUDGET_SCALE": "1.5"}, "2"),
 ])
 def test_gate_budget_scale_reaches_the_budget_check_only(tmp_path, env, scale):

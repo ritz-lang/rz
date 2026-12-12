@@ -119,9 +119,9 @@ def test_ticket_repro(run_with, rank, compiler):
     assert run_with(compiler, f"ticket_{rank}", TICKET[rank]) == 9
 
 
-# An N-D struct or enum element is a `*S`, as a 1-D one already was (#175):
+# An N-D struct or enum element is a `*S`, as a 1-D one already was:
 # the same i64 slot, so `@&` gave IR clang rejected and `q.b` was "unhandled
-# EXPR_MEMBER" (#2769).  The enum array is a zeroed global, so its element is
+# EXPR_MEMBER".  The enum array is a zeroed global, so its element is
 # E.A: ritz1 can't yet store into an N-D enum element.
 _S = "struct S\n    a: i32\n    b: i32\n\n"
 _E = "enum E\n    A\n    B\n\n"

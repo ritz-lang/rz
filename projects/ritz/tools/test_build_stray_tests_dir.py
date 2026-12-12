@@ -114,7 +114,7 @@ def test_cli_fails_loudly_without_traceback(tmp_path):
 
 
 def test_no_package_in_the_repo_has_stray_tests(buildpy):
-    # The sweep from AGAST #1386's verification: zero tests/*.ritz anywhere.
+    # The sweep: zero tests/*.ritz anywhere.
     offenders = []
     for manifest in REPO_ROOT.rglob("ritz.toml"):
         parts = manifest.relative_to(REPO_ROOT).parts

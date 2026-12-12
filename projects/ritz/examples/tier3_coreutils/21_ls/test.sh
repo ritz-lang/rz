@@ -1,6 +1,6 @@
 #!/bin/bash
-# Scratch from mktemp -d, removed only by this trap: gates share /tmp
-# (AGAST #3178), so a fixed /tmp name is shared with every other gate.
+# Scratch from mktemp -d, removed only by this trap: gates share /tmp,
+# so a fixed /tmp name is shared with every other gate.
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 

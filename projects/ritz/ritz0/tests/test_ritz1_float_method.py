@@ -128,7 +128,7 @@ CASES = {
     "result_type": (RESULT_TYPE, 42),
 }
 
-# A call receiver must be evaluated exactly once (AGAST #2261).
+# A call receiver must be evaluated exactly once.
 CALL_RECEIVER = """\
 var g_calls: i32 = 0
 
@@ -162,8 +162,8 @@ def test_ritz1_float_method(ritz1_bin, tmp_path, name):
     assert _run("ritz1_bootstrap", tmp_path, name, program) == want
 
 
-# IR shape: floor/ceil/round are inline (no libm call: ritz links no libc,
-# #1321); abs is llvm.fabs at the receiver's width, declared once each.
+# IR shape: floor/ceil/round are inline (no libm call: ritz links no libc);
+# abs is llvm.fabs at the receiver's width, declared once each.
 IR_SHAPE = """\
 pub fn main() -> i32
     let a: f32 = 1.5
@@ -206,7 +206,7 @@ def test_ritz1_float_method_ir_shape(ritz1_bin, tmp_path):
     assert _run("ritz1_bootstrap", tmp_path, "ir_shape_run", IR_SHAPE) == 3 + 2 + 8
 
 
-# AGAST #2225: a module declares llvm.fabs at exactly the widths it calls.
+# A module declares llvm.fabs at exactly the widths it calls.
 # `mask & 2 == 2` parses as `mask & (2 == 2)`, which tested the f32 bit for the
 # f64 declare. IR_SHAPE uses both widths, so it could not see that.
 #

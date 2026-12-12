@@ -32,7 +32,7 @@ RETURNS = {
     "literal": "fn f() -> i64\n    return ^[1, 2]\n",
     "fill": "fn f() -> i64\n    return ^[0; 2]\n",
     "literal_tail": "fn f() -> i64\n    ^[1, 2]\n",
-    # A named array: a local, a by-value param, a `:&` param (#3190), a field.
+    # A named array: a local, a by-value param, a `:&` param, a field.
     "local": "fn f() -> i64\n    var a: [2]i32 = [1, 3]\n    return ^a\n",
     "param_tail": "fn f(a: [2]i32) -> i32\n    ^a\n",
     "lent": "fn f(a:& [2]i32) -> i64\n    return ^a\n",

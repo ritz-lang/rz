@@ -64,7 +64,7 @@ GENERIC_TARGETS = {
     "ptr_ptr": ("x as **Box<i64>", "**Box<i64>"),
     # Two arguments, one itself generic: the `,` must not end the cast.
     "nested_pair": ("x as *Pair<Box<i64>, i32>", "*Pair<Box<i64>, i32>"),
-    # `>>` closes two lists (the lexer's RSHIFT is split, #1299).
+    # `>>` closes two lists (the lexer's RSHIFT is split).
     "nested_rshift": ("x as *Box<Box<i64>>", "*Box<Box<i64>>"),
     "chained": ("x as *u8 as *Box<i64>", "*Box<i64>"),
 }
@@ -81,7 +81,7 @@ def test_cast_target_takes_type_arguments(name):
 
 @pytest.mark.unit
 def test_generic_cast_in_parentheses_then_field():
-    # `(x as *Box<i64>).v`: the `)` used to be "Expected expression".
+    # `(x as *Box<i64>).v`: the `)` must not be "Expected expression".
     e = _ret_expr("(x as *Box<i64>).v")
     assert isinstance(e, rast.Field) and e.field == "v", e
     assert _show(e.expr.target) == "*Box<i64>"

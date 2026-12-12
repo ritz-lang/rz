@@ -141,7 +141,7 @@ def _int_only(t: str) -> dict:
     arg = "@&a[1]"
     by_value = f"let r: {t} = f({arg})\n    a[1] = r"
     return {
-        # Written through a `*T`: by name is a borrow of `n` (§13.5, #2438).
+        # Written through a `*T`: by name is a borrow of `n` (§13.5).
         "shared_let": f"fn f(n:& {t}) -> {t}\n    let w: *{t} = @n\n    let p: @{t} = @n\n    *w = {v}\n"
                       f"    return *p\n"
                       + _neighbours(t, by_value),
@@ -335,7 +335,7 @@ BY_VALUE = {
     "pointer_into_reference_of_the_pointee": TYPES + "fn go(h:& *C)\n    let p: @&C = h\n    p.x = 3\n"
                                              + POINTER_MAIN.replace("CALL", "go(@&q)"),
 }
-# AGAST #1668: and a float, which binds as a local of its type as an integer does.
+# And a float, which binds as a local of its type as an integer does.
 for it in INTS + FLOATS:
     three, one = _lit(it, 3), _lit(it, 1)
     keep = _neighbours(it, f"a[1] = {three}\n    let r: {it} = f(@&a[1])\n    a[1] = r")
@@ -436,7 +436,7 @@ pub fn main() -> i32
     *p = 3
     return n
 """,
-    # `as` is how a reference to one type becomes one to another (#2368).
+    # `as` is how a reference to one type becomes one to another.
     "sign_cast": """\
 fn f(n:& u32)
     let p: *i32 = @&n as *i32
@@ -506,7 +506,7 @@ pub fn main() -> i32
 # A reference to something else. `^` is where the reference goes, and the row's
 # last item the `@` or `@&` the slot asks for. Bare, each is a value in a reference
 # slot, located on both compilers. Written out, each is R1's "pointees must be the
-# same type" (#2325): exactly the same type, not the same width (#2368), so the
+# same type": exactly the same type, not the same width, so the
 # sign rows are refused too.
 D = "struct D\n    a: i32\n\n"
 ENTRY = "\npub fn main() -> i32\n    return 0\n"
@@ -546,9 +546,9 @@ MISFITS_BARE = sorted(set(MISFITS) - {"narrower", "sign", "sign_pointer", "local
                                       "pointer_into_its_pointee"})
 
 # Into a `name:& T` param, `@x` / `@&x` of another type is reinterpreted the
-# same way (#2367). `^` is where the argument goes, and the row's last item what's
+# same way. `^` is where the argument goes, and the row's last item what's
 # written there before the name. A bare place of another type is
-# test_bare_place_borrow.py's MISFITS, in its own words, sign included (#2530).
+# test_bare_place_borrow.py's MISFITS, in its own words, sign included.
 LENT_MISFITS = {
     "array_sign": ("fn f(a:& [2]i32) -> i32\n    a[1] = 3\n    return a[1]\n", "var a: [2]u32 = [1, 2]", "a", "@&"),
     "array_length": ("fn f(a:& [3]i32) -> i32\n    return a[1]\n", "var a: [2]i32 = [1, 2]", "a", "@&"),
@@ -571,7 +571,7 @@ def _lent_misfit(name):
 
 
 # A bare place of another sign is the fit check's, like one of another width
-# (test_bare_place_borrow.py MISFITS), in its words: exactly the same type (#2530).
+# (test_bare_place_borrow.py MISFITS), in its words: exactly the same type.
 # `^` is where.
 BARE_SIGN = """\
 fn w(n:& i32)
@@ -617,19 +617,19 @@ pub fn main() -> i32
 
 
 # An un-annotated global (`var G = 3`), which ritz0's checker couldn't type,
-# had a row here; LARB R38 (#3374) makes it an error, in
+# had a row here; LARB R38 makes it an error, in
 # test_global_init_rejected.py.
 
 
-# An un-annotated scalar local is its initialiser's type (#2527), so `@&n` of
+# An un-annotated scalar local is its initialiser's type, so `@&n` of
 # `var n = m` with `m: u32` fits an `@&u32` and holds the whole u32.  ritz1 kept
 # it an i64 slot: `n -% 1` didn't wrap, and `*p` wrote the low half of the
 # i64, so `n == 1` was false (4); `b +% 1` didn't wrap to -128 (20).  `k +% 1`
-# is an i8 (LARB R21, AGAST #3112: a literal takes the other operand's type),
+# is an i8 (LARB R21: a literal takes the other operand's type),
 # so `c` wraps to -128 (100); it was an i64 to ritz0's emitter and ritz1
 # (200).  The `%` forms are explicit: since LARB R63 a plain operator stops the
 # program on overflow.
-# `var x = three()` is an i16 (#1795): `*p = -5` through a `*i16` left the i64's
+# `var x = three()` is an i16: `*p = -5` through a `*i16` left the i64's
 # high bytes zero, so `x == -5` was false (30).  3 + 10 + 100 + 0.
 UNTYPED_SCALAR = """\
 fn three() -> i16
@@ -703,7 +703,7 @@ pub fn main() -> i32
 """
 MESSAGE = {"@": VALUE_INTO_SHARED_REF, "@&": VALUE_INTO_MUT_REF}
 
-# `@&h` is an `@&*u32`, and `*u32` isn't `*i32` (R1 on #2325).
+# `@&h` is an `@&*u32`, and `*u32` isn't `*i32` (R1).
 SIGN_BLIND_POINTER = ("fn go(h:& *u32) -> @&*i32\n    return @&h\n\npub fn main() -> i32\n    var n: u32 = 3\n"
                       "    var q: *u32 = @n\n    go(@&q)\n    return *q as i32\n")
 
@@ -716,7 +716,7 @@ pub fn main() -> i32
     var s: S = S { v: 0 }
 """
 
-# AGAST #2327: `*x.m()` of a `-> @&i8` method is an i8, as `*f()` is (#2308).
+# `*x.m()` of a `-> @&i8` method is an i8, as `*f()` is.
 # An i64 store clobbers a[2]; an i64 load reads a[2] (and past it) into the value.
 METHOD_DEREF = {
     "store": METHOD_GO + """\
@@ -735,8 +735,8 @@ METHOD_DEREF = {
 }
 
 
-# AGAST #3176: so is `*x.m()` of a `-> *i8` method, as `*f()` of a `-> *i8`
-# fn is (#2540).  Same rows, a raw pointer in and out.
+# So is `*x.m()` of a `-> *i8` method, as `*f()` of a `-> *i8`
+# fn is.  Same rows, a raw pointer in and out.
 METHOD_PTR_GO = METHOD_TYPES + """\
 impl S
     fn go(self: @&S, n: *i8) -> *i8
@@ -778,7 +778,7 @@ RUN_TABLES = [
     ("own_type", {"own_type": OWN_TYPE}, 6, COMPILERS),
     ("generic_own_type", {"generic_own_type": GENERIC_OWN_TYPE}, 3, COMPILERS),
     ("untyped_scalar", {"untyped_scalar": UNTYPED_SCALAR}, 113, COMPILERS),
-    # An un-annotated copy of a struct fits a reference to it, and runs (#2524):
+    # An un-annotated copy of a struct fits a reference to it, and runs:
     # the row that only compiled it couldn't fail without this one.
     ("untyped_copy", {"untyped_copy": UNTYPED_COPY}, 3, COMPILERS),
     ("method_deref", METHOD_DEREF, 3, ("ritz1_bootstrap",)),

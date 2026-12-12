@@ -38,8 +38,8 @@ SRC = TOOLS.parent / "ritz1" / "src"
 
 DIAG = "diag.ritz"
 
-# Files still allowed a hand-rolled `error: ` prefix.  Empty since AGAST
-# #3621 ported the emitter; it only shrinks, so it stays empty.
+# Files still allowed a hand-rolled `error: ` prefix.  Empty since the emitter
+# was ported; it only shrinks, so it stays empty.
 ALLOWED: frozenset[str] = frozenset()
 
 # The ticket's pattern: a bare `error: ` prefix (git grep -E).
@@ -111,7 +111,7 @@ def test_diag_module_prints_the_prefix():
 
 
 
-# AGAST #3621: every emit_ir_error* entry point that starts a message takes
+# every emit_ir_error* entry point that starts a message takes
 # the span it prints at.  (_end finishes a _begin and prints no prefix.)
 EMIT_IR_ERROR_FNS = ("emit_ir_error_sv", "emit_ir_error_begin")
 

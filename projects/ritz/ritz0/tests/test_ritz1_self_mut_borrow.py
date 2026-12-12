@@ -57,7 +57,7 @@ pub fn main() -> i32
 """
 
 
-# --- forms that #1522 rejects -------------------------------------------------
+# --- forms that are rejected --------------------------------------------------
 
 BROKEN_FORMS = {
     # The ticket's repro: angelo's spelling.
@@ -107,7 +107,7 @@ pub fn main() -> i32
     var r: R = R { pos: 3 }
     return r.get() as i32
 """,
-    # The #1301 alternative this fix mirrors: a free-function `name:& T` borrow.
+    # The alternative this fix mirrors: a free-function `name:& T` borrow.
     "free_fn_colon_amp": """\
 struct R
     pos: i64
@@ -189,7 +189,7 @@ def test_ritz1_rejects_self_double_amp(ritz1_bin, tmp_path):
     assert not ll.exists(), "ritz1 wrote an artifact for `self:&& R`"
 
 
-# --- the spaced spelling is the removed legacy `&T` type (AGAST #1565) --------
+# --- the spaced spelling is the removed legacy `&T` type --------
 
 _LEGACY_AMP = "Legacy `&T` reference syntax is no longer supported"
 _LEGACY_AMP_MUT = "Legacy `&mut T` syntax is no longer supported"

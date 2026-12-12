@@ -59,7 +59,7 @@ def _run(tmp_path: Path, pkg: Path, *, exit_code: int = 0, summary: dict | None 
     (stub / "docker").write_text(DOCKER_STUB)
     (stub / "docker").chmod(0o755)
     # A python3 that records its argv and delegates, so a test can see the
-    # failure reporter called with --file (AGAST #5235).
+    # failure reporter called with --file.
     (stub / "python3").write_text(
         "#!/usr/bin/env bash\n"
         'echo "$*" >> "$PY_CALLS"\n'

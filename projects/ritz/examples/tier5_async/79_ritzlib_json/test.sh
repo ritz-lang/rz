@@ -1,20 +1,20 @@
 #!/bin/bash
 # Golden stdout for json_walk (examples/tier5_async/79_ritzlib_json):
-# ritzlib.json (AGAST #1459, #4690).  Pins json's CURRENT behaviour, quirks
+# ritzlib.json.  Pins json's CURRENT behaviour, quirks
 # included:
 #   - json_parse reports the precise JsonErrorKind: ExpectedColon,
 #     ExpectedBracket (an array without its `]`), ExpectedBrace,
 #     UnterminatedString (the input ends inside a string), InvalidEscape (\q,
-#     or a malformed \uXXXX) at its backslash (AGAST #3914, #3918),
-#     ControlChar for a raw control character inside a string, at that byte
-#     (AGAST #3941), and UnexpectedChar where a value was expected;
+#     or a malformed \uXXXX) at its backslash,
+#     ControlChar for a raw control character inside a string, at that byte,
+# and UnexpectedChar where a value was expected;
 #     pos is where the parser stopped (end of input for "[1, 2" and "\"open");
 #   - numbers are integers, the fraction truncated and the integer part
-#     saturated at the i64 bounds (AGAST #4571): -1.25 parses as -1,
+#     saturated at the i64 bounds: -1.25 parses as -1,
 #     -0012 as -12;
 #   - input after the first value is ignored: "[1] x" parses as [1];
-#   - "\/" decodes to "/" (a JSON escape since AGAST #3914; before that it
-#     was an unknown escape that happened to copy the right character).
+#   - "\/" decodes to "/" (a JSON escape, not
+#     an unknown escape that happens to copy the right character).
 # Byte counts, tallies, paths and error positions were checked by hand
 # against json.ritz, not just captured from a compiler.  If a fix to
 # json.ritz changes one on purpose, update the golden here in the same commit.

@@ -85,7 +85,7 @@ pub fn main() -> i32
 # A typed let's context must not leak into a call argument inside its
 # initialiser: `let v: Option<i64> = wrap(g(Some(..)))` with g taking
 # Option<i32>. The `Some(g(Some(..)))` spelling, and its method-call forms,
-# are in test_variant_arg_param_hint.py (AGAST #1577).
+# are in test_variant_arg_param_hint.py.
 LET_CTX_LEAK = """\
 fn g(o: Option<i32>) -> i64
     let r: i64 = match o
@@ -104,7 +104,7 @@ pub fn main() -> i32
     return r
 """
 
-# AGAST #1570 repro.
+# The repro.
 PICK_1570 = """\
 fn pick(o: Option<i32>) -> i32
     let r: i64 = match o

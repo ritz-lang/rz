@@ -170,10 +170,10 @@ class FnType(Type):
     params: List[Type]
     ret: Optional[Type]
     # Calling convention of a call through a value of this type (LANGUAGE_SPEC
-    # §17.7, AGAST #1879): None is the C convention; "win64" is set by a
+    # §17.7): None is the C convention; "win64" is set by a
     # `[[callconv = "win64"]]` fn-type alias.
     callconv: Optional[str] = None
-    # Indices of `name:& T` params (AGAST #3034): a slot that borrows a bare
+    # Indices of `name:& T` params: a slot that borrows a bare
     # place and is physically a `*T`. Only the emitter's type of a fn named
     # as a value (`let f = lb`) has them; `fn(...)` written as a type has no
     # way to spell one. Calls through it read them; the value itself keeps
@@ -255,9 +255,9 @@ class StringLit(Expr):
     interp: Optional[Tuple[List[str], List[str]]] = None
     # Set by the emitter when the slot this literal lands in is `Span<u8>`:
     # the literal is then a `Span$u8` over its bytes, whether or not a
-    # StrView struct is registered (AGAST #3353). A slot visit always
+    # StrView struct is registered. A slot visit always
     # rewrites it, so a body shared between two instantiations can't keep a
-    # stale type. A `*u8` slot is never this literal's type (AGAST #4694):
+    # stale type. A `*u8` slot is never this literal's type:
     # `_literal_into_slot` refuses it instead of coercing (LARB R3).
     as_span: bool = field(default=False, compare=False, repr=False)
 
@@ -272,8 +272,8 @@ class CStringLit(Expr):
     value: str
 
 
-# Note: SpanStringLit (s"...") was removed in AGAST #98 — bare StringLit now
-# produces StrView which is layout-compatible with the old Span<u8> semantics.
+# There is no SpanStringLit (s"..."): bare StringLit
+# produces StrView, which is layout-compatible with Span<u8>.
 
 
 @dataclass
@@ -293,7 +293,7 @@ class InterpString(Expr):
     """
     parts: List[str]   # String fragments (always len(exprs) + 1)
     exprs: List[Expr]  # Interpolated expressions
-    # AGAST #201: each placeholder's format spec, `{x:08x}` -> "08x"; "" for
+    # each placeholder's format spec, `{x:08x}` -> "08x"; "" for
     # none. Parallel to exprs (empty when built without specs).
     specs: List[str] = field(default_factory=list)
 
@@ -445,8 +445,8 @@ class StructLit(Expr):
     name: str
     fields: List[tuple[str, Expr]]
     type_args: List[Type] = None  # Generic type arguments like <i32>
-    # `Msg` of a qualified named variant literal `Msg.V { .. }` (AGAST
-    # #4275); named_variants.py rewrites every such literal.
+    # `Msg` of a qualified named variant literal `Msg.V { .. }`:
+    # named_variants.py rewrites every such literal.
     qualifier: str | None = None
 
     def __post_init__(self):
@@ -497,10 +497,10 @@ class Match(Expr):
     expr: Expr
     arms: List['MatchArm']
     # The instance a bare constructor scrutinee of a generic user enum builds
-    # (`match Hold(5)` is a `W<i64>`), which monomorph infers from its payload
-    # (AGAST #2437); None for any other scrutinee.
+    # (`match Hold(5)` is a `W<i64>`), which monomorph infers from its payload;
+    # None for any other scrutinee.
     ctor_type: Optional[Type] = None
-    # A `?` in an async fn, lowered to this match (AGAST #5022): the async
+    # A `?` in an async fn, lowered to this match: the async
     # fn's declared result type.  The emitter checks the scrutinee's carrier
     # against it as it would `?`'s against a plain fn's (§14.2); None for a
     # match written in the source.
@@ -540,8 +540,8 @@ class Cast(Expr):
     """Type cast: expr as Type."""
     expr: Expr
     target: Type
-    # Where the `as` is, for an error about the conversion itself (`n as E`,
-    # AGAST #3040); None for a cast the compiler built.
+    # Where the `as` is, for an error about the conversion itself (`n as E`);
+    # None for a cast the compiler built.
     as_span: Optional[Span] = None
 
 
@@ -652,7 +652,7 @@ class VariantPattern(Pattern):
     name: str
     fields: List[Pattern]
     qualifier: str = None  # Optional type qualifier for Type.Variant patterns
-    # `V { b, a }` (docs/ENUM_VARIANTS.md §4, AGAST #4187): the names as
+    # `V { b, a }` (docs/ENUM_VARIANTS.md §4): the names as
     # written, parallel to `fields`.  named_variants.py reorders `fields` into
     # declaration order and clears this, so later passes see a positional
     # pattern.
@@ -691,7 +691,7 @@ class LetStmt(Stmt):
     name: str
     type: Optional[Type]
     value: Optional[Expr]
-    # Where the name is; `span` is the `let` (AGAST #2407).
+    # Where the name is; `span` is the `let`.
     name_span: Optional[Span] = field(default=None, compare=False, repr=False)
 
 
@@ -700,9 +700,9 @@ class LetTupleStmt(Stmt):
     """Tuple destructuring: let (a, b, c) = expr."""
     names: List[str]
     value: Expr
-    # Where each name is (AGAST #2407).
+    # Where each name is.
     name_spans: List[Span] = field(default_factory=list, compare=False, repr=False)
-    # Where the pattern's `(` is: R67's refusal points there (AGAST #3499).
+    # Where the pattern's `(` is: R67's refusal points there.
     paren_span: Optional[Span] = field(default=None, compare=False, repr=False)
 
 
@@ -712,7 +712,7 @@ class VarStmt(Stmt):
     name: str
     type: Optional[Type]
     value: Optional[Expr]
-    # Where the name is; `span` is the `var` (AGAST #2407).
+    # Where the name is; `span` is the `var`.
     name_span: Optional[Span] = field(default=None, compare=False, repr=False)
 
 
@@ -737,10 +737,10 @@ class AssignStmt(Stmt):
     value: Expr
     op: Optional[str] = None
     # The `let`/`var` name this store stands for, when an async fn's lowering
-    # turned `let v: T = e` into `*self.v = e` (#1444): diagnostics name `v`.
+    # turned `let v: T = e` into `*self.v = e`: diagnostics name `v`.
     lowered_let: Optional[str] = field(default=None, compare=False, repr=False)
     # The async fn whose result this store is, when its lowering turned
-    # `return e` into `*self.__result = e` (#4166): diagnostics say
+    # `return e` into `*self.__result = e`: diagnostics say
     # "`f` returns `T`", as for a plain fn's `return`.
     lowered_return: Optional[str] = field(default=None, compare=False, repr=False)
 
@@ -764,7 +764,7 @@ class ForStmt(Stmt):
     var: str
     iter: Expr
     body: Block
-    # Where the loop variable is; `span` is the `for` (AGAST #2407).
+    # Where the loop variable is; `span` is the `for`.
     var_span: Optional[Span] = field(default=None, compare=False, repr=False)
 
 
@@ -933,7 +933,7 @@ class Attr:
     name: str
     args: List[str] = None  # For @attr(arg1, arg2) or [[attr("arg")]]
     value: str = None  # For [[attr = "value"]] syntax
-    # Where the attribute's name was written, for located errors (#1847).
+    # Where the attribute's name was written, for located errors.
     span: Span = field(default=None, compare=False, repr=False)
 
     def __post_init__(self):
@@ -952,14 +952,14 @@ class FnDef(Item):
     is_extern: bool = False
     is_async: bool = False  # async fn
     # Generated `NAME$poll` of an async fn (async_transform_v2). Its Ready
-    # `return` squeezes the result through PollAbi's i32 until #3728 (LARB
-    # R78) stores it in the future instead, so §7.5's return check (#1444)
+    # `return` squeezes the result through PollAbi's i32 until LARB
+    # R78) stores it in the future instead, so §7.5's return check
     # leaves it alone: R78's store is an assignment, which that check covers.
     is_async_poll: bool = False
     is_pub: bool = False    # pub fn - exported from module
     type_params: List[str] = None  # Generic type parameters like <T, U>
     type_param_bounds: dict = None  # Trait bounds: {"T": ["Drop", "Clone"]}
-    # Declaration only, `fn ... = extern` (LANGUAGE_SPEC §5.3, AGAST #1900):
+    # Declaration only, `fn ... = extern` (LANGUAGE_SPEC §5.3):
     # the body lives in another object; `body` is an empty Block and is
     # never emitted, so a call declares the fn as an import of it would.
     is_decl: bool = False
@@ -998,7 +998,7 @@ class ExternFn(Item):
     ret_type: Optional[Type]
     varargs: bool = False
     is_pub: bool = False  # pub extern fn - exported from module
-    # `[[callconv = "win64"]]` (LANGUAGE_SPEC §17.7, AGAST #1879); None = C.
+    # `[[callconv = "win64"]]` (LANGUAGE_SPEC §17.7); None = C.
     callconv: Optional[str] = None
 
 
@@ -1052,7 +1052,7 @@ class EnumDef(Item):
     is_pub: bool = False  # pub enum - exported from module
     type_params: List[str] = field(default_factory=list)
     type_param_bounds: dict = field(default_factory=dict)  # Trait bounds
-    # `enum E: u64` (LANGUAGE_SPEC §10.4, AGAST #1880): the representation
+    # `enum E: u64` (LANGUAGE_SPEC §10.4): the representation
     # type of a fieldless enum -- the type of its discriminants and of
     # `E.from`'s parameter.  None when the enum declares none.
     repr: Optional['Type'] = None
@@ -1150,11 +1150,11 @@ class VarDef(Item):
     type: Optional[Type]
     value: Optional[Expr]
     is_pub: bool = False  # pub var - exported from module
-    # `extern var NAME: T` (LANGUAGE_SPEC §5.3, AGAST #1879): a data symbol
+    # `extern var NAME: T` (LANGUAGE_SPEC §5.3): a data symbol
     # defined in another object (a linker symbol, say); `value` is None and
     # the module emits only `@NAME = external global T`.
     is_extern: bool = False
-    # Where the `=` is, for R38's "a global needs a type" (AGAST #3374).
+    # Where the `=` is, for R38's "a global needs a type".
     eq_span: Optional[Span] = None
     # `let g = ...` at module level (LARB R60, §4.3): parsed so it can be
     # refused at the `let` with a located error, never a parse error.
@@ -1176,8 +1176,8 @@ class Import(Item):
     alias: Optional[str] = None        # Namespace alias: import x as alias
     items: Optional[List[str]] = None  # Selective imports: { item1, item2 }
     is_pub: bool = False               # pub import re-exports items
-    # Where each name in `items` is, for R54's "`x` is not defined in m"
-    # (AGAST #3466). None when the import isn't parsed (cached stubs).
+    # Where each name in `items` is, for R54's "`x` is not defined in m".
+    # None when the import isn't parsed (cached stubs).
     item_spans: Optional[List[Span]] = None
 
 

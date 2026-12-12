@@ -191,7 +191,7 @@ INFERRED_STAYS_A_POINTER = {
     # R1: an `@T` into `:&` is refused, an `@&T` passes (test_bare_place_borrow.py).
     "to_borrow_param": "fn g(p:& [3]i32) -> i32\n    return p[1]\n\n" + _a("    let p = @&a\n    return g(p)\n"),
     "returned": "fn g(a: *[3]i32) -> *[3]i32\n    let q = a\n    return q\n\n" + _a("    let p: *[3]i32 = g(@a)\n    return p[1]\n"),
-    # Written `: i64`, these are integers (var_declared_type, #2352), not the
+    # Written `: i64`, these are integers (var_declared_type), not the
     # inferred `let x = @a` above, and must still read as the integer they were.
     "annotated_integer": _a("    let x: i64 = @a\n    return 20\n"),
     "annotated_integer_copy": "fn f(p: *[3]i32) -> i32\n    let x: i64 = p\n    return 20\n\n" + _a("    return f(@a)\n"),
@@ -200,7 +200,7 @@ INFERRED_STAYS_A_POINTER = {
 
 
 # `@&T` fits `@T` (LARB R1).  An `@&` local is a `ptr` on ritz1 and an `@` param
-# the i64 value model, so the call converts it (#2334, #2416).  An inferred `@&a`
+# the i64 value model, so the call converts it.  An inferred `@&a`
 # is an `@&` local, as an annotated one is: R1 makes `@T` read-only, so recording
 # it as `@` instead would be refused at `*p = b` once that's checked.
 MUT_INTO_SHARED = {
@@ -290,7 +290,7 @@ pub fn main() -> i32
 """
 
 
-# These were REFUSED (#2321): ritz0 stored at stride `[N]T`, so a scalar didn't fit.
+# These were REFUSED: ritz0 stored at stride `[N]T`, so a scalar didn't fit.
 # Each returns 20.
 STORES = {
     "infer_mut_addr_store": _a("    let p = @&a\n    p[1] = 7\n    return a[1] - 7 + 20\n"),
@@ -343,7 +343,7 @@ SLOTS = {
 }
 
 
-# Row 0's pointer, into a `[2][3]i32`.  ritz0 took these at stride `[N]T` (#2330):
+# Row 0's pointer, into a `[2][3]i32`.  ritz0 took these at stride `[N]T`:
 # `@p[1]` was row 1's first element, 4, and `p[1] = b` replaced row 1 whole.  R9:
 # element 1 of row 0, and a type error.
 RITZ0_STRIDES_BY_THE_ARRAY = {
@@ -440,15 +440,15 @@ STRUCT_WRITES = {
 
 
 # ritz0 fails at clang; a value that was a row must not come out as an integer.
-# R9 makes `p[i]` a row here, and `p[i] = row` its store: `*[N][M]T` is #2098's.
+# R9 makes `p[i]` a row here, and `p[i] = row` its store.
 ROWS = {
     "row_element": "fn f(p: @[2][3]i32) -> i32\n    return p[1][2]\n\n",
     # An `@[2][3]i32` param, not a `:&` one: main's `f(@a)` would be refused
-    # first, on Sema since AGAST #4011 (`@x` doesn't fit a `:&` slot).
+    # first, on Sema (`@x` doesn't fit a `:&` slot).
     "inferred": "fn f(a: @[2][3]i32) -> i32\n    let p = a\n    return p[1][2]\n\n",
 }
 
-# AGAST #4290: `p[1]` of an `@[2][3]i32` is a row, a `[3]i32` value, which an
+# `p[1]` of an `@[2][3]i32` is a row, a `[3]i32` value, which an
 # `as *i32` can't make a pointer: Sema says so before the emitter's limit, in
 # ritz0's words at ritz0's place.
 ROW_AS_POINTER = ("fn f(p: @[2][3]i32) -> i32\n    let r: *i32 = p[1] as *i32\n    return r[2]\n\n"
@@ -456,10 +456,10 @@ ROW_AS_POINTER = ("fn f(p: @[2][3]i32) -> i32\n    let r: *i32 = p[1] as *i32\n 
 
 
 # `p[i]` over a pointer to an array of pointers is element i, a pointer (LARB R9,
-# #2522).  The traps are widths: a store through `*p[1]` writes the element's
-# pointee, not 8 bytes (#2330's view gave 70 for 72 at i16, clobbering x[1]).  A
+# LARB R9).  The traps are widths: a store through `*p[1]` writes the element's
+# pointee, not 8 bytes (the view gave 70 for 72 at i16, clobbering x[1]).  A
 # second array right behind x catches a store that runs past it.  `a[i]` on the
-# array itself is #2332's, and test_ritz1_array_ptr_element.py covers it.
+# array itself is covered by test_ritz1_array_ptr_element.py.
 # {t}: the pointee; x[0] and x[1] are 1 and 2, so a right store of 7 into x[0]
 # answers 72 and a read of x[0], x[1] answers 13 when the elements are swapped.
 _PTRS = """
@@ -477,7 +477,7 @@ pub fn main() -> i32
 """
 # all: every kind.  w: the writable kinds; the element's own store goes through the
 # array, which `@[N]T` refuses (§3.2).  A store through the element is the
-# pointee's business (#2443), so `@` takes those.  *: `*` only, a read.
+# pointee's business, so `@` takes those.  *: `*` only, a read.
 _PTR_FNS = {
     "deref_store": ("all", "fn f(p: {k}[2]*{t}) -> i32\n    *p[1] = 7\n    return 0\n", 72),
     "deref_store_plus": ("all", "fn f(p: {k}[2]*{t}) -> i32\n    *p[1] += 6\n    return 0\n", 72),
@@ -528,7 +528,7 @@ for _kind in ("pointer", "reference", "mut_reference"):
         _SP.format(k=spelled, addr=addr, body="    let q: *i32 = @p[1].y\n    *q = 6\n    return 0\n"), 16)
 
 
-# Bases that aren't locals (#2329) bind their view at the site (through_spill).
+# Bases that aren't locals bind their view at the site (through_spill).
 _PMAIN = _PTRS.replace("    return f({addr}a)", "{setup}    return f({arg})")
 for _t in ("i16", "i32"):
     for _base, _decl, _setup, _arg, _b in (
@@ -545,7 +545,7 @@ for _t in ("i16", "i32"):
 
 # A whole struct element by value.  R9 makes a copy legal: `let s: S = p[i]`, `g(p[i])`.
 # The rest put a struct where a number goes.  ritz0 refuses them or fails at clang;
-# ritz1 keeps #2321's located refusal, since `*(p# + i)` there failed at clang (#2525).
+# ritz1 keeps the located refusal, since `*(p# + i)` there failed at clang.
 _S = "struct S\n    x: i32\n    y: i64\n\n"
 _SMAIN = "pub fn main() -> i32\n    var a: [3]S\n    a[1].x = 5\n    a[1].y = 6\n    return f(@a) as i32\n"
 _SMUT = _SMAIN.replace("f(@a)", "f(@&a)")
@@ -553,7 +553,7 @@ STRUCT_COPIES = {
     "by_value": _S + "fn f(p: *[3]S) -> i32\n    let s: S = p[1]\n    return s.x\n\n" + _SMAIN,
     "by_value_argument": _S + "fn g(s: S) -> i32\n    return s.x\n\nfn f(p: *[3]S) -> i32\n    return g(p[1])\n\n" + _SMAIN,
     "by_value_inferred": _S + "fn f(p: *[3]S) -> i32\n    let s = p[1]\n    return s.x\n\n" + _SMAIN,
-    # AGAST #2524: the un-annotated copy through a reference, and the `*(q + 1)`
+    # The un-annotated copy through a reference, and the `*(q + 1)`
     # whole-struct deref it stands for, type as S.  A `var` copy is a copy too.
     "by_value_inferred_reference": _S + "fn f(p: @[3]S) -> i32\n    let s = p[1]\n    return s.x\n\n" + _SMAIN,
     "by_value_inferred_mut_reference": _S + "fn f(p: @&[3]S) -> i32\n    var s = p[1]\n    s.x = 9\n    return p[1].x + s.x - 9\n\n"
@@ -562,7 +562,7 @@ STRUCT_COPIES = {
     + _SMAIN.replace("f(@a)", "f(@a[0])"),
     "by_value_inferred_deref_plain": _S + "fn f(q: *S) -> i32\n    let s = *q\n    return s.x\n\n"
     + _SMAIN.replace("f(@a)", "f(@a[1])"),
-    # AGAST #2996: `return a[1]` from a `-> S` fn, on a `[3]S` itself, is a copy
+    # `return a[1]` from a `-> S` fn, on a `[3]S` itself, is a copy
     # too, beside the integer uses WHOLE_STRUCT_ELEMENT refuses.
     "returned_local": _S + "fn f() -> S\n    var a: [3]S\n    a[1].x = 5\n    return a[1]\n\n"
     + "pub fn main() -> i32\n    let s = f()\n    return s.x\n",
@@ -570,7 +570,7 @@ STRUCT_COPIES = {
     + "pub fn main() -> i32\n    G[1].x = 5\n    let s = f()\n    return s.x\n",
     "returned_field": _S + "struct H\n    cs: [3]S\n\nfn f() -> S\n    var h: H\n    h.cs[1].x = 5\n    return h.cs[1]\n\n"
     + "pub fn main() -> i32\n    let s = f()\n    return s.x\n",
-    # AGAST #3147: a `-> S` tail is a copy into the return slot, as `return` is.
+    # A `-> S` tail is a copy into the return slot, as `return` is.
     # ritz1 refused `p[1]` there, fn or method, as a struct in an integer slot.
     "tail_pointer_element": _S + "fn f(q: *S) -> S\n    q[1]\n\n"
     + "pub fn main() -> i32\n    var a: [3]S\n    a[1].x = 5\n    let s = f(@a[0])\n    return s.x\n",
@@ -593,22 +593,22 @@ WHOLE_STRUCT_ELEMENT = {
     "inferred_var_copy": _S + "fn f(p: @[3]S) -> i64\n    var q = p\n    return q[1] as i64\n\n" + _SMAIN,
     "inferred_local": _S + "pub fn main() -> i32\n    var a: [3]S\n    let p = @a\n    return p[1] as i32\n",
     "inferred_mut_local": _S + "pub fn main() -> i32\n    var a: [3]S\n    let p = @&a\n    return p[1] as i32\n",
-    # `@&a` into the `:&`: `@a` is refused first, on Sema since AGAST #4011.
+    # `@&a` into the `:&`: `@a` is refused first, on Sema.
     "inferred_borrow": _S + "fn f(a:& [3]S) -> i64\n    let p = @a\n    return p[1] as i64\n\n" + _SMUT,
     "inferred_global": _S + "var G: [3]S\n\npub fn main() -> i32\n    let p = @G\n    return p[1] as i32\n",
     "inferred_field": _S + "struct H\n    cs: [3]S\n\npub fn main() -> i32\n    var h: H\n    let p = @h.cs\n    return p[1] as i32\n",
-    # AGAST #2993: `let n: i64 = a[1]` on a `[3]S` itself (local, global, field) is
-    # declared i64; #2592's `let r = a[1]` copy must not retype it as %S.
+    # `let n: i64 = a[1]` on a `[3]S` itself (local, global, field) is
+    # declared i64; the `let r = a[1]` copy must not retype it as %S.
     "let_integer_local": _S + "pub fn main() -> i32\n    var a: [3]S\n    a[1].x = 5\n    let n: i64 = a[1]\n    return n as i32\n",
     "let_integer_global": _S + "var G: [3]S\n\npub fn main() -> i32\n    let n: i64 = G[1]\n    return n as i32\n",
     "let_integer_field": _S + "struct H\n    cs: [3]S\n\npub fn main() -> i32\n    var h: H\n    let n: i64 = h.cs[1]\n    return n as i32\n",
-    # AGAST #3147: `(*r)[1]` through a `**S` loads the `%S`, a copy only.
+    # `(*r)[1]` through a `**S` loads the `%S`, a copy only.
     "returned_deref_pointer": _S + "fn f(r: **S) -> i64\n    return (*r)[1]\n\n"
     + "pub fn main() -> i32\n    var a: [3]S\n    var p: *S = @a[0]\n    return f(@p) as i32\n",
 }
-# AGAST #2996: every other integer use of `a[1]` on a `[3]S` itself.  ritz1 loaded
-# a `%S` and clang refused the IR, unlocated.  ritz0 refuses `+` and `=`, and since
-# #2999 `as` and `return` too (test_ritz0_refuses_a_struct_as_an_integer).
+# Every other integer use of `a[1]` on a `[3]S` itself.  ritz1 loaded
+# a `%S` and clang refused the IR, unlocated.  ritz0 refuses `+`, `=`,
+# `as` and `return` too (test_ritz0_refuses_a_struct_as_an_integer).
 _DIRECT_BASES = {
     "local": ("", "    var a: [3]S\n", "a"),
     "global": ("var G: [3]S\n\n", "", "G"),
@@ -626,7 +626,7 @@ for _db, (_ddecl, _dsetup, _dname) in _DIRECT_BASES.items():
                                              + "pub fn main() -> i32\n    return f() as i32\n")
 
 
-# AGAST #4653: a `let`, a store and a `return` of the element are judged on Sema
+# A `let`, a store and a `return` of the element are judged on Sema
 # (slot_kind.ritz), in ritz0's words; every other use is still the emitter's.
 def _whole_struct_words(name):
     if name.startswith("let_integer"):
@@ -638,7 +638,7 @@ def _whole_struct_words(name):
     return "a whole struct is not a value here in ritz1"
 
 
-# AGAST #2999: ritz0 typed `a[1] as i32`, and `return a[1]` from an `-> i64` fn, as
+# Ritz0 typed `a[1] as i32`, and `return a[1]` from an `-> i64` fn, as
 # the struct itself, and clang refused the IR ("value doesn't match function result
 # type").  ritz0 refuses any struct value as an integer, located; ritz1's rows above.
 RITZ0_STRUCT_AS_INTEGER = sorted(n for n in WHOLE_STRUCT_ELEMENT if n.startswith(("cast", "returned")))
@@ -664,7 +664,7 @@ STRUCT_AS_INTEGER = {
 
 # What stays legal beside it: the element's address cast to a pointer, an integer
 # field cast, and (STRUCT_COPIES' returned_*) `return a[1]` from an `-> S` fn.
-# AGAST #3008: and the same of a struct local, param or call result.
+# And the same of a struct local, param or call result.
 STRUCT_NEIGHBOURS = {
     "cast_local_address": _S + "pub fn main() -> i32\n    var s: S\n    s.x = 5\n    let p = @s as *i32\n    return *p\n",
     "cast_local_field": _S + "fn f(s: S) -> i64\n    return s.x as i64\n\npub fn main() -> i32\n    var s: S\n    s.x = 5\n"
@@ -681,7 +681,7 @@ STRUCT_NEIGHBOURS = {
 }
 
 
-# AGAST #2329, LARB R9: every base follows #2330's table, not just locals and
+# LARB R9: every base follows the table, not just locals and
 # params.  A field, a global, a call result and `let q = h(p)` record no pointee N
 # and T on ritz1, which read 0 and stored `g[1] = 7` 8 bytes wide at stride 8.
 _H = "struct H\n    r: {ty}\n\nfn f(h: *H) -> i32\n    return h.r[1]\n\npub fn main() -> i32\n    var a: [3]i32 = [10, 20, 30]\n    var h: H\n    h.r = @a\n    return f(@h)\n"
@@ -768,7 +768,7 @@ STRUCT_BASES = {
 
 
 # The base is evaluated once per use: a store, an address and `op=` call h once
-# each (`x op= v` reads and writes one place: AGAST #2529, test_compound_assign_once.py).
+# each (`x op= v` reads and writes one place: test_compound_assign_once.py).
 CALLED_ONCE = """\
 var calls: i32 = 0
 
@@ -911,7 +911,7 @@ def _address(kind: str, addr_op: str):
 
 
 def _row_walk(name: str, kind: str) -> Run:
-    # mut_reference: `p + 1` of an `@&[3]i32` was a `ptr` fed to inttoptr (#2554).
+    # mut_reference: `p + 1` of an `@&[3]i32` was a `ptr` fed to inttoptr.
     spelled, addr = KINDS[kind]
     body = ROW_WALK[name].replace("*[3]i32", f"{spelled}[3]i32") if name == "annotated" else ROW_WALK[name]
     return Run(f"fn f(p: {spelled}[3]i32) -> i32\n{body}\n"
@@ -954,8 +954,7 @@ def _returned(kind: str) -> Run:
     return Run(program.replace("fn f(", f"struct W\n    s: S\n\nfn e(p: {spelled}[3]S) -> S\n    return p[2]\n\nfn f("), 56)
 
 
-# A whole-array store built from `(*p)[i]` reads, from test_ritz1_whole_array.py's
-# REJECTED, where it sat because ritz0 couldn't index `(*p)` until #2331.
+# A whole-array store built from `(*p)[i]` reads, from test_ritz1_whole_array.py's REJECTED.
 SELF_COPY = """\
 fn s(p: *[4]i32)
     *p = [(*p)[3], (*p)[2], (*p)[1], (*p)[0]]
@@ -967,7 +966,7 @@ pub fn main() -> i32
 """
 
 
-# A method on an element: `p[i].m()` is a call on element i (#2382's row, here).
+# A method on an element: `p[i].m()` is a call on element i.
 def _method(kind: str) -> Run:
     spelled, addr = KINDS[kind]
     call = "p[1].get()" if kind == "reference" else "p[1].bump() + p[1].get() - 1"
@@ -977,7 +976,7 @@ def _method(kind: str) -> Run:
                61)
 
 
-# `(*p)[i]` is `p[i]` (R9).  It falls out of #2330 on ritz1, and #2331 on ritz0.
+# `(*p)[i]` is `p[i]` (R9).
 def _deref_index(kind: str) -> Run:
     spelled, addr = KINDS[kind]
     return Run(f"fn f(p: {spelled}[3]i32) -> i32\n    (*p)[1] = 7\n    return (*p)[1] + (*p)[2]\n\n"
@@ -1043,7 +1042,7 @@ TABLE = [
       for form in WHOLE_FORMS for kind in WRITABLE),
     *(Row(f"the_element_is_the_literal_s_slot[{name}-{kind}]", ALL, _slot(name, kind))
       for name in sorted(SLOTS) for kind in WRITABLE),
-    # Every compiler words it "can't be sliced" now; ritz0 used to say otherwise.
+    # Every compiler words it "can't be sliced".
     *(Row(f"a_range_is_refused[{kind}]", ALL, Refused(_range(kind), "can't be sliced", located=False))
       for kind in sorted(KINDS)),
     *(Row(f"these_stride_by_the_element_now[{name}]", ALL, _strides_by_the_element(name))
@@ -1065,7 +1064,7 @@ TABLE = [
     Row("a_deref_index_reads_into_a_whole_array_store", ALL, Run(SELF_COPY, 3)),
     *(Row(f"a_method_on_an_element[{kind}]", ALL, _method(kind)) for kind in sorted(KINDS)),
     *(Row(f"a_deref_index_is_the_same_place[{kind}]", ALL, _deref_index(kind)) for kind in WRITABLE),
-    # AGAST #4313: ritz1_bootstrap and ritz1 lower a row of an `@[N][M]T`
+    # Ritz1_bootstrap and ritz1 lower a row of an `@[N][M]T`
     # plane now, so these run on every compiler instead of being refused.
     *(Row(f"an_at_plane_is_indexed[{name}]", ALL,
           Run(ROWS[name] + "pub fn main() -> i32\n    var a: [2][3]i32\n    a[1][2] = 6\n    return f(@a)\n", 6))
@@ -1080,12 +1079,12 @@ TABLE = [
     *(Row(f"ritz1_refuses_a_whole_struct_element[{name}]", RITZ1S,
           Refused(WHOLE_STRUCT_ELEMENT[name], _whole_struct_words(name)))
       for name in sorted(WHOLE_STRUCT_ELEMENT)),
-    # AGAST #2999: ritz0 typed `a[1] as i32`, and `return a[1]` from an `-> i64` fn,
+    # Ritz0 typed `a[1] as i32`, and `return a[1]` from an `-> i64` fn,
     # as the struct itself; it refuses any struct value as an integer.
     *(Row(f"ritz0_refuses_a_struct_as_an_integer[{name}]", RITZ0,
           _struct_as_integer(name, WHOLE_STRUCT_ELEMENT.get(name) or STRUCT_AS_INTEGER[name]))
       for name in RITZ0_STRUCT_AS_INTEGER + sorted(STRUCT_AS_INTEGER)),
-    # AGAST #3008: ritz1 refused only the `[N]S` element (#2996); a struct local,
+    # Ritz1 refused only the `[N]S` element; a struct local,
     # param or call result cast or returned as an integer passed it and failed at clang.
     *(Row(f"ritz1_refuses_a_struct_as_an_integer[{name}]", RITZ1S, _struct_as_integer(name, STRUCT_AS_INTEGER[name]))
       for name in sorted(STRUCT_AS_INTEGER)),
@@ -1107,7 +1106,7 @@ TABLE = [
 ]
 
 # `"..." as io.StrView` (harland's `as serial.StrView`) is refused now: there is
-# no `module.item` access (§15.3, AGAST #2215; test_qualified_access_refused.py).
+# no `module.item` access (§15.3; test_qualified_access_refused.py).
 
 
 @pytest.mark.integration

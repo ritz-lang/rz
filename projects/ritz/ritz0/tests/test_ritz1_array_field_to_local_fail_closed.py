@@ -54,7 +54,7 @@ CASES = {
         "    var a: [2]i64 = [0, 0]\n    a = w.small\n",
         ELEM,
     ),
-    # AGAST #2090: the length rule doesn't depend on where the array comes from.
+    # The length rule doesn't depend on where the array comes from.
     "let_local_len_mismatch": (
         "    let a: [3]i64 = loc\n",
         LEN,
@@ -86,7 +86,7 @@ CASES = {
 }
 
 # ritz0 accepts these without a type error.  Strict xfail: once ritz0 rejects
-# one, its entry must be removed here.  Empty since AGAST #2090.
+# one, its entry must be removed here.
 KNOWN_RITZ0_GAPS = set()
 
 

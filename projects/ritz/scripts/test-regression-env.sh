@@ -1,5 +1,5 @@
 #!/bin/bash
-# Self-test for run_binary's environment normalisation — AGAST #1376.
+# Self-test for run_binary's environment normalisation.
 #
 # The differential stages byte-compare an example's stdout across ritz0, ritz1
 # and ritz1. Two corpus examples — 31_env and 33_printenv — print

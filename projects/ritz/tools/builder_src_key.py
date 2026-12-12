@@ -84,7 +84,7 @@ if str(BUILDER_DIR) not in sys.path:
 import stage_tree  # noqa: E402
 
 # Layer 1: what builds the compiler.  The seed is ritz0's tree, or -- when
-# `SEED=<toolchain key>` seeds the build (B5, #5073) -- the published
+# `SEED=<toolchain key>` seeds the build (B5) -- the published
 # compiler named by that key, in which case RITZ0_SEED_ROOTS below are not
 # inputs at all; ritz1/src and ritz1/runtime are the compiler, its
 # Makefile/mkdeps/ritz.toml the recipe that builds it; ritzlib is what ritz1
@@ -96,7 +96,7 @@ TOOLCHAIN_ROOTS = (
     "projects/ritz/ritz0",
     # The symbol anchor ritz0 compiles into a private fn's name
     # (symbol_file_key -> cas.file_anchor): a change here renames the
-    # symbols of every object the compiler build emits (AGAST #5211).
+    # symbols of every object the compiler build emits.
     "projects/ritz/cas.py",
     "projects/ritz/ritz1/src",
     "projects/ritz/ritz1/runtime",
@@ -163,7 +163,7 @@ TOOLCHAIN_BUILDER_ROOTS = (
 
 # Layer 2 only: the runtime image's own files, which the image must rebuild
 # for but which never change the compiler.  An entrypoint fix that left the
-# image key alone ran the old entrypoint in three gates (AGAST #4865).
+# image key alone ran the old entrypoint in three gates.
 IMAGE_RUNTIME_ROOTS = (
     "projects/builder/entrypoint.sh",
     "projects/builder/summary.py",

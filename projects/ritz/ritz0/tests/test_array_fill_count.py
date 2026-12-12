@@ -14,7 +14,7 @@ import pytest
 from array_rules import literal_length
 from test_ref_into_value import COMPILERS, _assert_refused, _ids, _main, _run
 
-# AGAST #2806: each test's rows share one compile (batching.py).
+# Each test's rows share one compile (batching.py).
 pytestmark = [pytest.mark.integration, pytest.mark.batched]
 
 PRELUDE = """\

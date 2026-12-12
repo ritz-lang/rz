@@ -194,8 +194,7 @@ PROGRAMS = {
 }
 
 
-# (name, compiler) -> ticket. Empty: ritz1's tail if/else ended its merge
-# block in `unreachable`, dropping the else value, until #3323.
+# (name, compiler) -> ticket. Empty: no known gaps.
 GAPS = {}
 
 

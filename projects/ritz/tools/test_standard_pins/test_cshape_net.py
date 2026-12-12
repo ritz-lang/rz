@@ -22,7 +22,7 @@ pytestmark = pytest.mark.unit
 RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 
 # 9 socket shims through connect(2), plus sendto(2) and recvfrom(2), whose
-# byte count or -errno is the kernel's return (AGAST #5122).
+# byte count or -errno is the kernel's return.
 PINS = {"out-param": (0, 4), "status-return": (0, 11)}
 
 

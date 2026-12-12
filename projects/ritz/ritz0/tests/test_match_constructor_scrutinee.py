@@ -105,7 +105,7 @@ PAYLOADS = {
                                    before="var p = Pair { a: 2, b: 3 }\nlet q: *Pair = @p"), 5),
     "method_i32": (_T + _on("Some(t.n())", "Some(v) => v", "_ => 2", before=_T_LOCAL), 5),
     "method_u8": (_T + _on("Some(t.u())", "Some(v) => v as i32", "_ => 2", before=_T_LOCAL), 200),
-    # #2572: the method's struct return names it, as `struct_call`'s does.
+    # The method's struct return names it, as `struct_call`'s does.
     "method_struct": (_T + _on("Some(t.m())", "Some(v) => v.a + v.b", "_ => 2",
                                before=_T_LOCAL), 5),
     "field_i32": (_T + _on("Some(t.x)", "Some(v) => v", "_ => 2", before=_T_LOCAL), 5),
@@ -207,7 +207,7 @@ USER = {
     "user_payload": (_U + _on("Holds(5)", "Holds(v) => v", "Vacant => 2"), 5),
     "user_qualified": (_U + _on("Slot.Holds(5)", "Holds(v) => v", "Vacant => 2"), 5),
     "user_qualified_unit": (_U + _on("Slot.Vacant", "Holds(v) => 1", "Vacant => 3"), 3),
-    # A user's `None` is that enum's (#2434): read as the Option's it took `Yes(v)`,
+    # A user's `None` is that enum's: read as the Option's it took `Yes(v)`,
     # on the shared tag; ritz1 refused it, never building a user's `None`.
     "user_none": ("enum Mine\n    Yes(i32)\n    None\n"
                   + _on("None", "Yes(v) => 1", "None => 3"), 3),
@@ -216,12 +216,11 @@ USER = {
 # `None` is a name first.
 SHADOWED = {
     "const_none": ("const None: i32 = 3\n" + _on("None", "3 => 3", "_ => 1"), 3),
-    # A local can't be named `None` (R12, #2407): test_local_takes_module_name.py.
+    # A local can't be named `None` (R12): test_local_takes_module_name.py.
     "global_none": ("var None: i32\n" + _on("None", "0 => 3", "_ => 1"), 3),
 }
 
-# A nested constructor is its own enum's, named by its payload as the outer one is
-# (#2435): `Some(Some(5))` is an Option<Option<i64>>, and nothing else in the module
+# A nested constructor is its own enum's, named by its payload as the outer one is: `Some(Some(5))` is an Option<Option<i64>>, and nothing else in the module
 # names the inner Option<i64>, which ritz1 left undeclared.
 NESTED = {
     "nested_some": (_on("Some(Some(5))", "Some(v) =>", "    match v",
@@ -247,8 +246,8 @@ REFUSED = {
                    "error: non-exhaustive match: missing Ok"),
 }
 
-# A payload ritz1 can't name, or build: never the zero it used to match on. A nested
-# constructor runs (NESTED, #2435).
+# A payload ritz1 can't name, or build: never a zero matched in its place. A nested
+# constructor runs (NESTED).
 UNNAMED = {
     "pointer_to_pointer": _on("Some(q)", "Some(v) => 1", "_ => 2",
                               before="var x: i32 = 5\nvar p: *i32 = @x\nlet q: **i32 = @p"),
@@ -269,8 +268,8 @@ USERS_NONE = {
                  + _on("None", "Yes(v) => 1", "_ => 3"),
 }
 
-# The match owns what it built, as it owns a call's value (#2174): one drop, whichever
-# arm takes it. `DROPS` is main's exit code. ritz0 leaked each constructor here (#2433).
+# The match owns what it built, as it owns a call's value: one drop, whichever
+# arm takes it. `DROPS` is main's exit code. ritz0 leaked each constructor here.
 _OWN = ("var DROPS: i32 = 0\nstruct Tracked\n    id: i32\nimpl Drop for Tracked\n"
         "    fn drop(self: @&Tracked)\n        DROPS = DROPS + 1\n"
         "fn make(i: i32) -> Tracked\n    Tracked { id: i }\n"
@@ -308,7 +307,7 @@ OWNED = {
     "user_ctor_bound": (_dropped(*_arms("Full(make(1))", "Full(v) => v.id", "Empty => 2")), 1),
     "user_ctor_wildcard": (_dropped(*_arms("Full(make(1))", "_ => 2")), 1),
     "qualified_wildcard": (_dropped(*_arms("Full1.Full(make(1))", "_ => 2")), 1),
-    # AGAST #2437: a generic enum's, `W<Tracked>` by its payload.
+    # A generic enum's, `W<Tracked>` by its payload.
     "generic_ctor_wildcard": ("enum W<T>\n    Hold(T)\n    Gone\n"
                               + _dropped(*_arms("Hold(make(1))", "_ => 2")), 1),
     # What it's held to.
@@ -317,7 +316,7 @@ OWNED = {
                                *_arms("o", "_ => 2")), 1),
 }
 
-# What else the module names is no say either (#2433): ritz0 reused whichever
+# What else the module names is no say either: ritz0 reused whichever
 # specialization it had registered, and had none to reuse without one.
 OTHERS = {
     "nothing": "",
@@ -340,7 +339,7 @@ WIDE = {
 def _ritz1(request, compiler, tmp_path, source):
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     src = tmp_path / "unit.ritz"
     src.write_text(source)
@@ -463,7 +462,7 @@ def test_ritz1_never_reads_a_users_none_as_the_options(request, tmp_path, compil
 
 
 # An arm naming another enum's variant (`Ok(v)` on `Some(5)`) is refused on all
-# three, bare constructor or typed local: test_match_foreign_variant.py (#2431).
+# three, bare constructor or typed local: test_match_foreign_variant.py.
 
 
 def _ritz0(tmp_path, source):

@@ -70,7 +70,7 @@ RUNS = {
                                  "pub fn main() -> i32\n    let v: i64 = await go()\n"
                                  "    if v == 5000000001 and RUNS == 1\n" + _OK, 0),
     # A unit fn's future fits too.  The future's type is unspellable (AGAST
-    # #3606), so an executor holds it untyped.
+    # So an executor holds it untyped.
     "named_future_and_unit_fn": ("var DONE: i32 = 0\n\nasync fn u()\n    DONE = 5\n\n" + _DRIVE
                                  + "pub fn main() -> i32\n    var p = u()\n    drive(@&p)\n    DONE\n", 5),
     # An `@&Future` field to a future held elsewhere.

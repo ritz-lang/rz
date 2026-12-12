@@ -130,7 +130,7 @@ def _callee(sig: str, it: str, call: str) -> str:
             + f"    return {call}\n")
 
 
-# AGAST #2870: `mkp()[1].a`, an element of what a `*H` call returns, is a place.  The
+# `mkp()[1].a`, an element of what a `*H` call returns, is a place.  The
 # call runs once: 5 if not.  Element 1, so a stride but sizeof(H) shows up.
 _CALLS = ("var hs: [2]H\nvar calls: i32 = 0\n\nfn mkp() -> *H\n    calls = calls + 1\n"
           "    return @hs[0]\n\nstruct K\n    n: i32\n\nimpl K\n    fn p(self: @K) -> *H\n"
@@ -256,7 +256,7 @@ def test_ritz0_refuses_a_mut_method_on_a_struct_binding(compile_with):
     _is_let_error(comp, ll)
 
 
-# AGAST #2389: a bare `self:&` receiver is a mutable borrow, as `self:& S` is.
+# A bare `self:&` receiver is a mutable borrow, as `self:& S` is.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", RITZ1S)
 def test_a_mut_method_on_a_struct_binding_is_refused(compile_with, compiler):
@@ -264,7 +264,7 @@ def test_a_mut_method_on_a_struct_binding_is_refused(compile_with, compiler):
     _is_let_error(comp, ll)
 
 
-# AGAST #2389: every element binding is a `let` in ritz0 (#1755), not just a
+# Every element binding is a `let` in ritz0, not just a
 # struct's.  A store to it would only reach the loop's own copy.
 _BINDING_STORES = {
     "scalar": ("var a: [2]i32\n\n", "x = 5"),
@@ -290,7 +290,7 @@ def test_a_store_to_an_element_binding_is_refused(compile_with, compiler, kind):
 # writes its pointee, not itself.
 _BINDING_WRITES = {
     "range": "    var t: i32 = 0\n    for x in 0..3\n        x = 2\n        t = t + 1\n    return t - 1\n",
-    # Through `p`: ritz1 can't store `@&n` into an element yet (#3036).
+    # Through `p`: ritz1 can't store `@&n` into an element yet.
     "pointee": ("    var n: i32 = 1\n    var p: *i32 = @&n\n    var a: [2]*i32\n    a[0] = p\n    a[1] = p\n"
                 "    for x in a\n        *x = *x + 1\n    return n - 3\n"),
 }
@@ -350,14 +350,14 @@ def _writes_in(sig: str, it: str, call: str, pre: str = _H3, fill: str = _FILL3)
 _POINTER_FN = "fn mkp() -> *H\n    return @gh\n\n"
 _GA = "var ga: [3]i32\n\n"
 _GR = "struct R\n    m: [2][3]i32\n\nvar gr: R\n\nfn mkp() -> *R\n    return @gr\n\n"
-# LARB R17 (#3015): `.` reaches through a Box only by its `Deref` / `DerefMut`.
+# LARB R17: `.` reaches through a Box only by its `Deref` / `DerefMut`.
 _BOX = ("struct Box<T>\n    ptr: *T\n\n"
         "impl<T> Deref for Box<T>\n    fn deref(self: @Box<T>) -> @T\n        @*self.ptr\n\n"
         "impl<T> DerefMut for Box<T>\n    fn deref_mut(self: @&Box<T>) -> @&T\n"
         "        @&*self.ptr\n\n")
 
 
-# #2387.  1 + 2 + 50 where the loop walks the array, 1 + 2 + 4 where it walks a
+# 1 + 2 + 50 where the loop walks the array, 1 + 2 + 4 where it walks a
 # copy of it.
 LIVE = {
     "local": MAIN + "    var a: [3]i32 = [1, 2, 4]\n" + _WRITES.format(it="a", place="a"),
@@ -391,7 +391,7 @@ LIVE = {
               + _fill("h.a", _SEED) + _WRITES.format(it="h.a", place="h.a")),
     "through_a_pointer_to_it": (_H3 + MAIN + _FILL3 + "    var p: *H = @h\n"
                                 + _WRITES.format(it="h.a", place="p.a")),
-    # AGAST #2410: what a `*[N]T`, a `*p` or a row names is walked in place.
+    # What a `*[N]T`, a `*p` or a row names is walked in place.
     "deref": (MAIN + "    var a: [3]i32 = [1, 2, 4]\n    var p: *[3]i32 = @a\n"
               + _WRITES.format(it="*p", place="a")),
     "row": (MAIN + "    var m: [2][3]i32\n" + _fill("m[1]", _SEED)
@@ -400,13 +400,13 @@ LIVE = {
                    + _WRITES.format(it="m[1]", place="m[1]")),
     "field_row": ("struct R\n    m: [2][3]i32\n\n" + MAIN + "    var r: R\n" + _fill("r.m[1]", _SEED)
                   + _WRITES.format(it="r.m[1]", place="r.m[1]")),
-    # It was live before #2387, and stays so: what's given is the pointer.
+    # What's given is the pointer.
     "pointer_to_an_array": ("fn f(a: *[3]i32, e: *i32) -> i32\n    var t: i32 = 0\n    for v in a\n"
                             "        *e = 50\n        t = t + v\n    return t\n\n" + MAIN
                             + "    var a: [3]i32 = [1, 2, 4]\n    return f(@a, @a[2])\n"),
     "mut_reference_to_an_array": ("fn f(a: @&[3]i32) -> i32\n" + _WRITES.format(it="a", place="a")
                                   + "\n" + MAIN + "    var a: [3]i32 = [1, 2, 4]\n    return f(@&a)\n"),
-    # AGAST #2426: a place reached through a call, a cast or a Box.
+    # A place reached through a call, a cast or a Box.
     "field_of_a_pointer_call": (_GH + _POINTER_FN + MAIN + _FILL_GH
                                 + _WRITES.format(it="mkp().a", place="gh.a")),
     "field_of_a_pointer_method": (_GH + "struct K\n    n: i32\n\nimpl K\n"
@@ -438,7 +438,7 @@ def test_writes_in_the_body(run_with, compiler, name):
     assert run_with(compiler, name, LIVE[name]) == 53
 
 
-# AGAST #2426: the call a place is reached through runs once, before the loop.
+# The call a place is reached through runs once, before the loop.
 # 7 + 8 + 9, or 0 when it ran other than once.
 _ONCE = "var calls: i32 = 0\n\n"
 _ONCE_SUM = ("    var t: i32 = 0\n    for v in {it}\n        t = t + v\n"
@@ -466,7 +466,7 @@ def test_a_call_on_the_way_runs_once(run_with, compiler, name):
     assert run_with(compiler, name, ONCE[name]) == 24
 
 
-# AGAST #2410: each was a located error on ritz1.  4, from 1 and 3.
+# Each was a located error on ritz1.  4, from 1 and 3.
 _A = "    var a: [2]i32 = [1, 3]\n"
 ARRAY_FAMILY = {
     "pointer_to_array": ("fn f(a: *[2]i32) -> i32\n" + _SUM_V.format(it="a") + "\n" + MAIN
@@ -533,7 +533,7 @@ def test_a_field_two_levels_down_is_live(run_with, compiler):
     assert run_with(compiler, "levels_field", program) == 53
 
 
-# `.` goes through every level (§5.4, #2398), so the loop and the store in its
+# `.` goes through every level (§5.4), so the loop and the store in its
 # body both reach `h.a` through `**H` and `***H`.  ritz0 refused both.
 _HOLD = "    var q: *H = @h\n    var r: **H = @q\n"
 THROUGH_LEVELS = {"two": ("p: **H", "f(@q)"), "three": ("p: ***H", "f(@r)")}
@@ -578,7 +578,7 @@ def test_ritz0_a_tuple_behind_a_pointer_is_live(run_with):
     assert run_with("ritz0", "tuple_pointer", program) == 53
 
 
-# LARB R17 (#3015): `@b.a` through a Box's `Deref` is legal now, and lends the
+# LARB R17: `@b.a` through a Box's `Deref` is legal now, and lends the
 # boxed array itself: 4 is h.a[2].
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
@@ -600,10 +600,10 @@ def test_ritz0_a_boxs_own_field_comes_first(run_with):
     assert run_with("ritz0", "box_own", program) == 3
 
 
-# AGAST #2426 / #3007: `b.ptr` is the Box's own `*H`, which no `for` walks, not
+# `b.ptr` is the Box's own `*H`, which no `for` walks, not
 # `H`'s array `ptr` (LANGUAGE_SPEC, LARB R17: "`b.ptr` on a `Box<T>` is always
 # the Box's own `ptr`, even when `T` has one").  Refused at the iterable on all
-# three compilers; ritz0 raised a bare NotImplementedError traceback until #3007.
+# three compilers.
 _REFUSED_ITERABLE = {"ritz0": "for loop iterable not supported",
                      "ritz1_bootstrap": "error: this `for` iterable is not supported",
                      "ritz1": "error: this `for` iterable is not supported"}
@@ -669,7 +669,7 @@ RVALUES = {
                         + _FILL_GH + _WRITES.format(it="mk().a", place="gh.a")),
     "literal": (MAIN + "    var a: [3]i32 = [1, 2, 4]\n"
                 + _WRITES.format(it="[a[0], a[1], a[2]]", place="a")),
-    # AGAST #2997: an `-> [N]T` call's `[N x T]`, in a slot of its own.
+    # An `-> [N]T` call's `[N x T]`, in a slot of its own.
     "call": ("var g: [3]i32\n\nfn mk() -> [3]i32\n    return g\n\n" + MAIN + _fill("g", _SEED)
              + _WRITES.format(it="mk()", place="g")),
     "method_call": ("var g: [3]i32\n\nstruct K\n    x: i64\n\nimpl K\n"
@@ -686,7 +686,7 @@ def test_an_rvalue_keeps_its_temporary(run_with, compiler, name):
     assert run_with(compiler, name, RVALUES[name]) == 7
 
 
-# AGAST #2997: the call is made once, before the loop, not once per pass.
+# The call is made once, before the loop, not once per pass.
 _ARR_CALLS = "var g: [3]i32\nvar calls: i32 = 0\n\n"
 _ARR_ONCE = ("    var t: i32 = 0\n    for v in {it}\n        t = t + v\n    if t != 7\n        return 1\n"
              "    if calls != 1\n        return 2\n    return 0\n")
@@ -833,7 +833,7 @@ def test_a_loop_nested_in_a_loop(run_with, compiler):
     assert run_with(compiler, "nested", program) == 0
 
 
-# Nothing is copied, so nothing in the loop can grow the stack.  #1685: an alloca
+# Nothing is copied, so nothing in the loop can grow the stack: an alloca
 # left in it would overrun at 4 KB a pass.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
@@ -901,8 +901,7 @@ def test_a_literals_slot_does_not_grow_the_stack(run_with, compiler):
     assert run_with(compiler, "stack_lit", program) == 0
 
 
-# A first-class load of a large array is what sends clang past 13 GB at -O2
-# (AGAST #1730), and a copy of one was a second array on the stack.
+# A first-class load of a large array is what sends clang past 13 GB at -O2, and a copy of one was a second array on the stack.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_large_field_is_not_copied(compile_with, compiler):
@@ -928,7 +927,7 @@ def test_a_large_field_is_walked_to_its_end(run_with, compiler):
     assert run_with(compiler, "big_run", program) == 0
 
 
-# AGAST #2410: `for r in m` over a `[N][M]T` binds each row, itself a `[M]T`.  A
+# `for r in m` over a `[N][M]T` binds each row, itself a `[M]T`.  A
 # write to a later row shows when the loop gets there: 1 + 2 + 4 + 50 + 16 + 32.
 _ROWS = ("    var t: i32 = 0\n    var k: i32 = 0\n    for r in {it}\n"
          "        {place}[1][0] = 50\n        t = t + r[0] + r[1] + r[2]\n        k = k + 1\n"
@@ -957,7 +956,7 @@ def test_a_row_binding_is_an_array(run_with, compiler, name):
     assert run_with(compiler, name, ROWS[name]) == 105
 
 
-# AGAST #3444 (#3378, LARB R40): `for plane in g` over a `[2][3][4]T` binds each
+# LARB R40: `for plane in g` over a `[2][3][4]T` binds each
 # plane, a `[3][4]T`; `for row in plane` each `[4]T`; `for x in row` each cell.
 # Cell (p, r, c) holds 12p + 4r + c + 1, so 1..24 sum to 300; the indexed reads
 # take `plane[2][3]` (12, 24) and `row[0]` (1, 5, ... 21).  A wrong stride, a
@@ -982,7 +981,7 @@ RANK3 = {
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_plane_binding_walks_a_rank3_array(tmp_path, compiler):
-    from test_table_rows import assert_runs  # #3566: it imports for_header, which imports this
+    from test_table_rows import assert_runs  # It imports for_header, which imports this
     assert_runs(compiler, tmp_path, RANK3)
 
 
@@ -1031,7 +1030,7 @@ def test_a_row_binding_is_a_let(compile_with, compiler):
     assert "4:9:" in out and "cannot assign through `let` binding `r`; declare it `var`" in out, out
 
 
-# AGAST #3379 (LARB R40, spec §6.3): a row of a rank-3+ array is itself N-D, a
+# LARB R40, spec §6.3: a row of a rank-3+ array is itself N-D, a
 # plane, and binds as the `[M][N]..T` local `let p: [M][N]T = g[i]` declares.
 # Cell values are distinct, so a wrong stride, a flattened walk or a short trip
 # count lands on a check (1-4) rather than 42.  Rows: rank 4 (a plane of a
@@ -1109,7 +1108,7 @@ PLANES = {
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_plane_binding_is_an_nd_array(tmp_path, compiler):
-    from test_table_rows import assert_runs  # #3566: as above
+    from test_table_rows import assert_runs  # As above
     assert_runs(compiler, tmp_path, PLANES)
 
 
@@ -1134,8 +1133,7 @@ _H2 = "struct H\n    n: i32\n    a: [2]i32\n\n"
 
 # Each compiled to a loop that never ran.  ritz0 refuses these, and so does ritz1
 # now.  What's lowered moves out: Vec, Span and StrView are in
-# test_ritz1_for_header.py, `@a` / `@v` / `@h.a` in test_ritz1_for_addr_of.py
-# (#2314, #2533), and the array family below (#2410).
+# test_ritz1_for_header.py, `@a` / `@v` / `@h.a` in test_ritz1_for_addr_of.py, and the array family below.
 BOTH_REFUSE = {
     "local_scalar": (MAIN + "    var n: i32 = 3\n" + _SUM_V.format(it="n")),
     "global_scalar": ("var n: i32\n\n" + MAIN + _SUM_V.format(it="n")),
@@ -1143,7 +1141,7 @@ BOTH_REFUSE = {
     "unknown_name": (MAIN + _SUM_V.format(it="nope")),
 }
 # A name nothing declares never reaches the `for`: ritz1's Sema refuses it at
-# the name with ritz0's words (AGAST #4595), at the same location.
+# the name with ritz0's words, at the same location.
 BOTH_REFUSE_MESSAGE = {"unknown_name": "Unknown identifier: nope"}
 
 
@@ -1177,7 +1175,7 @@ _SHADOW = "var g: [2]i32\n\n" + MAIN + _fill("g", (1, 2))
 
 
 # A local named like a global was read as the local by ritz1 and as the global
-# by ritz0's `for` (#2386).  LARB R12 (AGAST #2407): it's an error at the local's
+# by ritz0's `for`.  LARB R12: it's an error at the local's
 # name on all three, so no `for` can read either.  Line 6, after the two fills.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", ["ritz0"] + RITZ1S)

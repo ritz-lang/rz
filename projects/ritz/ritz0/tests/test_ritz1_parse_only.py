@@ -18,7 +18,7 @@ import subprocess
 
 import pytest
 
-# Every test runs a compiler process (AGAST #1805).
+# Every test runs a compiler process.
 pytestmark = pytest.mark.integration
 
 PROGRAM = """\

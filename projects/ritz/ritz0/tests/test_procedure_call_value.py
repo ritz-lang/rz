@@ -170,7 +170,7 @@ REJECTED = {
         "    match n\n"
         "        0 => return b.p()\n"
         "        _ => 1\n", "p", 12),
-    # AGAST #2260: the value is used by something other than the statement.
+    # The value is used by something other than the statement.
     "assignment_of_a_named_call": (
         _G + "fn f(n: i64) -> i64\n"
         "    var x: i64 = 0\n"
@@ -257,7 +257,7 @@ REJECTED = {
         "    let fs: [1]fn(i64) = [g]\n"
         "    let x: i64 = fs[0](n)\n"
         "    x\n", None, 5),
-    # AGAST #3286: a fn pointer type spelled `-> void` returns nothing too.
+    # A fn pointer type spelled `-> void` returns nothing too.
     "let_through_a_fn_pointer_spelled_void": (
         _G + "fn f(n: i64) -> i64\n"
         "    let p: fn(i64) -> void = g\n"
@@ -268,7 +268,7 @@ REJECTED = {
         "    let fs: [1]fn(i64) -> void = [g]\n"
         "    let x: i64 = fs[0](n)\n"
         "    x\n", None, 5),
-    # AGAST #2246: `-> void` declares no value either.
+    # `-> void` declares no value either.
     "let_of_a_call_spelled_void": (
         "fn g(n: i64) -> void\n"
         "    var i: i64 = n\n"
@@ -294,7 +294,7 @@ REJECTED = {
 }
 
 ACCEPTED = {
-    # AGAST #3286: a call through `fn(..) -> void` is still a statement.
+    # A call through `fn(..) -> void` is still a statement.
     "statement_through_a_fn_pointer_spelled_void": (
         _G + "fn f(n: i64) -> i64\n"
         "    let p: fn(i64) -> void = g\n"
@@ -379,7 +379,7 @@ ACCEPTED = {
         "    let a: A = A { v: 1 }\n"
         "    let c: C = C { v: 1 }\n"
         "    return (f<A>(a) + f<C>(c)) as i32\n"),
-    # AGAST #2260: a statement's own value is unused, and so is each of the
+    # A statement's own value is unused, and so is each of the
     # statements inside a used arm.
     "procedure_calls_as_statements": (
         _G + "fn f(n: i64) -> i64\n"

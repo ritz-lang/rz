@@ -111,7 +111,7 @@ WANTED = [
     (43, 13, E_MEMBER, STRUCT, "Tracked"),   # p.0
     (44, 9, E_IDENT, STRUCT, "Tracked"),     # x = p.0
     (48, 24, E_IDENT, STRUCT, "Tracked"),    # v, Some's payload of Some(make(1))
-    (52, 5, E_MEMBER, STRUCT, "Tracked"),    # v[0].t through a Vec (already, #3973)
+    (52, 5, E_MEMBER, STRUCT, "Tracked"),    # v[0].t through a Vec (already)
 ]
 
 

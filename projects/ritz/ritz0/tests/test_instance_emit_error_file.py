@@ -53,7 +53,7 @@ def _compile(tmp_path: Path, compiler: str, module: str, call: str):
         proc = run_ritz0(args, cwd=tmp_path, env=env, timeout=300)
     else:
         binary = RITZ1_BUILD / compiler
-        # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+        # Never skip: the gate builds both ritz1 binaries before pytest.
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
         proc = subprocess.run([str(binary), *args], check=False, cwd=tmp_path, env=env,
                               capture_output=True, text=True, timeout=300)

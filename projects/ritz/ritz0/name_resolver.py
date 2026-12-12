@@ -65,11 +65,11 @@ INT_OVERFLOW_PROBES = frozenset({
 })
 
 # The variants of the generics the emitter instantiates itself. `syscallN`
-# (AGAST #3397) and `write`, `read`, `open`, `close` and `nanosleep` (AGAST
-# #3243) are ordinary identifiers: ritzlib.sys defines `syscallN`, `sys_write`
+# and `write`, `read`, `open`, `close` and `nanosleep`
+# are ordinary identifiers: ritzlib.sys defines `syscallN`, `sys_write`
 # and friends.
 #
-# The built-in enums are ritzlib's, exactly (AGAST #4693, LANGUAGE_SPEC
+# The built-in enums are ritzlib's, exactly (LANGUAGE_SPEC
 # §14.1): the emitter synthesizes an instance no declaration produced from
 # this table, each variant `(name, index of the type parameter it carries, or
 # None)` in declaration order, so its tags and layout are those of ritzlib's
@@ -117,7 +117,7 @@ class NameResolver:
         'volatile_load', 'volatile_store', 'atomic_load', 'atomic_store',
         'atomic_xchg', 'atomic_cmpxchg', 'atomic_fetch_add', 'atomic_fetch_sub',
         'atomic_fetch_and', 'atomic_fetch_or', 'atomic_fetch_xor', 'fence',
-        # Poll an `@&Future` through its header (LARB R79, AGAST #4006)
+        # Poll an `@&Future` through its header (LARB R79)
         'future_poll',
     } | INTRINSICS | INT_OVERFLOW_PROBES | INT_WRAPPED_INTS
 
@@ -135,8 +135,8 @@ class NameResolver:
         'v2i64', 'v4i32', 'v8i16', 'v16i8',
         # SIMD vector types (AVX2 256-bit)
         'v4i64', 'v8i32', 'v16i16', 'v32i8',
-        # Some async fn's future, by reference only: `@&Future` (LARB R79,
-        # AGAST #4006; future_rules.py).
+        # Some async fn's future, by reference only: `@&Future` (LARB R79;
+        # future_rules.py).
         'Future',
     }
 
@@ -157,7 +157,7 @@ class NameResolver:
         # `W_bump` -> (`bump`, `W`, [`T`]): a method of a generic impl, which
         # has no free name (instantiate.Generics.method_names, LARB R37).
         self.generic_methods: Dict[str, tuple] = {}
-        # Fns with type parameters: no value until called (AGAST #4661).
+        # Fns with type parameters: no value until called.
         self.generic_fns: Set[str] = set()
 
         # Generic parameters of the items being walked (`T` in `fn f<T>`)
@@ -299,7 +299,7 @@ class NameResolver:
         with self._generic(impl.type_params):
             # Check the type being implemented for.  The parser spells a
             # pointer target `impl Display for *u8` as `ptr_u8`
-            # (builtin_types.POINTER_TARGETS, AGAST #1823).  Imported here:
+            # (builtin_types.POINTER_TARGETS).  Imported here:
             # builtin_types imports this module.
             from builtin_types import POINTER_TARGETS
             if impl.type_name not in POINTER_TARGETS:
@@ -374,7 +374,7 @@ class NameResolver:
             scope.locals.add(pattern.name)
         elif isinstance(pattern, rast.OrPattern):
             # An alternative binds nothing (the emitter refuses a name that
-            # would), but a qualified `E.V` is still a use of `E` (AGAST #4450).
+            # would), but a qualified `E.V` is still a use of `E`.
             for alt in pattern.alternatives:
                 if not isinstance(alt, rast.IdentPattern):
                     self._check_pattern(alt, scope)
@@ -443,7 +443,7 @@ class NameResolver:
                 ))
             elif name in self.generic_fns and not scope.contains(name):
                 # `let f = id`: a template has no address; only a call
-                # instantiates it (AGAST #4661, ritz1: call_check.ritz).
+                # instantiates it (ritz1: call_check.ritz).
                 self.errors.append(NameError(generic_fn_value(name), expr.span))
 
         elif isinstance(expr, rast.Call):
@@ -495,8 +495,8 @@ class NameResolver:
             # Don't check field names - need type info
 
         elif isinstance(expr, rast.MethodCall):
-            # `Span.empty()`: the built-in Span as a receiver names the type
-            # (AGAST #3597), as the emitter's _builtin_type_receiver takes it.
+            # `Span.empty()`: the built-in Span as a receiver names the type,
+            # as the emitter's _builtin_type_receiver takes it.
             # Only as a receiver: a bare `Span` is no value.  (A local named
             # `Span` is defined either way.)
             if not (isinstance(expr.expr, rast.Ident) and expr.expr.name == 'Span'
@@ -544,7 +544,7 @@ class NameResolver:
 
         elif isinstance(expr, rast.Await):
             # `await` is allowed in any fn: outside an `async fn` it drives
-            # the future in place (LANGUAGE_SPEC §16.2, AGAST #1823).
+            # the future in place (LANGUAGE_SPEC §16.2).
             self._check_expr(expr.expr, scope)
 
         elif isinstance(expr, (rast.Grouped, rast.TryOp, rast.HeapExpr)):
@@ -578,7 +578,7 @@ class NameResolver:
 
         elif isinstance(expr, rast.InterpString):
             # print / println / write / format_into("..{x}.."): each
-            # placeholder is an expression, located in the literal (#4594).
+            # placeholder is an expression, located in the literal.
             for placeholder in expr.exprs:
                 self._check_expr(placeholder, scope)
 

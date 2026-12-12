@@ -51,7 +51,7 @@ def _compile(compiler, tmp_path, src, name="t"):
         return run_ritz0([str(path), "-o", str(ll)], cwd=tmp_path, env=env,
                          timeout=300), ll
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     proc = subprocess.run([str(binary), str(path), "-o", str(ll)], cwd=tmp_path,
                           env=env, capture_output=True, text=True, timeout=300)
@@ -325,7 +325,7 @@ def test_win64_runs(compiler, tmp_path):
     assert _run(compiler, tmp_path, WIN64, WIN64_DEFS) == 0
 
 
-# AGAST #2120: every callee expression whose type is the alias carries its
+# Every callee expression whose type is the alias carries its
 # convention, not only a typed local. `(p as EfiFn)(..)` is the form harland's
 # boot wants; the others are the remaining ways a value of the alias reaches
 # a call.
@@ -408,7 +408,7 @@ def test_win64_callee_forms_run(compiler, form, tmp_path):
     assert _run(compiler, tmp_path, src, WIN64_CALLEE_DEFS) == 0
 
 
-# --- [[packed]] IR (the #1847 feature, pinned here for the ticket) ----------
+# --- [[packed]] IR ----------
 
 PACKED = """\
 [[packed]]

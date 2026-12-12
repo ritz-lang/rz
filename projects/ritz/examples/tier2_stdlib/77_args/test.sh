@@ -1,13 +1,13 @@
 #!/bin/bash
 # Golden tests for argdemo (examples/tier2_stdlib/77_args) — the idiomatic
-# ritzlib.argspec API (AGAST #1448).
+# ritzlib.argspec API.
 #
 # Run by scripts/regression.sh once per compiler, with CWD=pkg_dir and
 # ./argdemo linked to that compiler's build, so passing here under every
 # stage means ritz0 and ritz1 builds agree on every case below.
 set -uo pipefail
-# Scratch from mktemp -d, removed only by this trap: gates share /tmp
-# (AGAST #3178), so a fixed /tmp name is shared with every other gate.
+# Scratch from mktemp -d, removed only by this trap: gates share /tmp,
+# so a fixed /tmp name is shared with every other gate.
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 
@@ -117,7 +117,7 @@ expect 2 'args: 1
 first: --count' "argdemo: option '--count' requires a value" -- --count
 expect 2 'args: 1
 first: --verbose=1' "argdemo: option '--verbose' doesn't accept a value" -- --verbose=1
-# --- a one-letter LONG option is reported with the dashes typed (#3991):
+# --- a one-letter LONG option is reported with the dashes typed:
 #     '--q', not '-q' (-q is a valid short switch here, so '-q' misleads) ---
 expect 2 'args: 1
 first: --q' "argdemo: unknown option '--q'" -- --q

@@ -18,7 +18,7 @@ import pytest
 from array_rules import literal_length
 from test_ref_into_value import COMPILERS, _assert_refused, _ids, _main, _run
 
-# AGAST #2806: each test's rows share one compile (batching.py).
+# Each test's rows share one compile (batching.py).
 pytestmark = [pytest.mark.integration, pytest.mark.batched]
 
 PRELUDE = """\
@@ -129,7 +129,7 @@ def test_a_literal_of_the_slots_length_fits(tmp_path, compiler, name):
     assert _run(compiler, tmp_path, name, _main(PRELUDE + FITS[name], "    f()\n")) == 3
 
 
-# AGAST #3642: `*q = [..]` through a plane pointer `q = @&x[0]` (#2570) is
+# `*q = [..]` through a plane pointer `q = @&x[0]` is
 # judged against the plane's shape `[2][3]i64`, not its flat count 6. ritz1
 # refused the good store, unlocated, and R42 never saw a wrong one.
 PLANE = ("fn f() -> i32\n    var x: [2][2][3]i64 = [ [ [0; 3]; 2]; 2]\n    let q = @&x[0]\n"

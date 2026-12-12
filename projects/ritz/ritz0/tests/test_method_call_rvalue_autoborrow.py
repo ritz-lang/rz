@@ -38,7 +38,7 @@ from ref_rules import VALUE_INTO_SHARED_REF
 
 from ritz0_inproc import run_ritz0
 
-# Every test compiles with ritz0 (AGAST #1805).
+# Every test compiles with ritz0.
 pytestmark = pytest.mark.integration
 
 

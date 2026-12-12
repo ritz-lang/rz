@@ -83,7 +83,7 @@ PROGRAMS = {
         "        return 1\n"
         "    0\n"
     ),
-    # AGAST #4159: an ordinary call's literal binds T as `heap`'s does.
+    # An ordinary call's literal binds T as `heap`'s does.
     "call_put": (
         "    let p = put([5, 6])\n"
         "    if p[0] != 5 or p[1] != 6\n"
@@ -98,7 +98,7 @@ PROGRAMS = {
         "        return 1\n"
         "    0\n"
     ),
-    # AGAST #4178: a nested literal is `[2][2]i64` (32 bytes), inferred or
+    # A nested literal is `[2][2]i64` (32 bytes), inferred or
     # written, as ritz0's ArrayLit rule recurses into the first element.
     "call_nested": (
         "    if size([ [1, 2], [3, 4] ]) != 32\n"
@@ -112,7 +112,7 @@ PROGRAMS = {
         "        return 4\n"
         "    0\n"
     ),
-    # AGAST #4182: `p[i]` of a `-> *T` at T = `[N]E` is an E, so it binds a
+    # `p[i]` of a `-> *T` at T = `[N]E` is an E, so it binds a
     # T of its own, written (`put<[2]i32>`) or inferred (`put([x, 5])`).
     "call_ptr_index": (
         "    let x: i32 = 3\n"
@@ -130,9 +130,9 @@ PROGRAMS = {
 }
 
 
-# One table per compiler (AGAST #4418): each case used to launch its own
-# `build.py` package.  The eight programs share HEAD's imports, so as rows
-# they pay one ritzlib compile per process per compiler (#3906); a failing
+# One table per compiler: a `build.py` package per case
+# would be slow.  The eight programs share HEAD's imports, so as rows
+# they pay one ritzlib compile per process per compiler; a failing
 # row is still compiled alone and named.
 RUNS = [Row(f"heap_array_holds_its_elements[{name}]", table_rows.ALL,
             Run(HEAD + "pub fn main() -> i32\n" + PROGRAMS[name], 0))

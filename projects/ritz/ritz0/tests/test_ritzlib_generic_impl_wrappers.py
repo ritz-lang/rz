@@ -61,8 +61,8 @@ RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 
 COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1")
 
-# Every operation `impl<T> Vec<T>` declares, each holding its body (AGAST
-# #4537).  A method and its old free-fn twin would be two spellings of one
+# Every operation `impl<T> Vec<T>` declares, each holding its body.
+# A method and a free-fn twin would be two spellings of one
 # API, so the twins are gone.
 VEC_METHODS = {
     "deinit", "valid", "len", "cap", "is_empty", "grow", "ensure_cap", "push",
@@ -74,7 +74,7 @@ VEC_METHODS = {
 VEC_PRIVATE = {"release", "drop_from"}
 # The operations that were free fns at 60b73372, whose names the twin check
 # below looks for.  Two methods spell a differently named twin: the manual
-# release that was `vec_drop` (the Drop impl owns `drop`, #3614) and the Span
+# release that was `vec_drop` (the Drop impl owns `drop`) and the Span
 # form of `vec_push_bytes`, which `push_bytes` keeps for the print sink.
 VEC_FREE_TWINS = {
     "drop", "valid", "len", "cap", "is_empty", "grow", "ensure_cap", "push",
@@ -212,7 +212,7 @@ SHAPES = {
 }
 
 
-# A global receiver (AGAST #4774): `g.m()` / `(*gp).m()`, where `g` is a
+# A global receiver: `g.m()` / `(*gp).m()`, where `g` is a
 # struct global by value or `gp` one behind a pointer.  binder_check's
 # `(*g_binder_map).get(k).unwrap_or(0)` was untyped, so once diag imported
 # ritzlib.fs (a move-only Result<DirIter, Errno>) ritz1 refused its own source.
@@ -241,7 +241,7 @@ GLOBAL_SHAPES = {
     g_boxp = @local
     return (*g_boxp).first().unwrap_or(0) + 7
 """, 16),
-    # AGAST #4916: `(*gp).get(k).unwrap_or(..)` through a pointer to a
+    # `(*gp).get(k).unwrap_or(..)` through a pointer to a
     # 2-type-param generic (HashMap<K, V>) is a Method receiver whose type
     # method_ret_at gave up on (tp.next != null), so unwrap_or specialised
     # at every Option/Result instance an import names instead of just
@@ -284,7 +284,7 @@ FIELD_SHAPES = {
     let r = c.res
     return n + v.get(0) + r.unwrap_or(0) + 5
 """, 17),
-    # AGAST #4974: un-annotated, bound to a Vec method's result on a field
+    # Un-annotated, bound to a Vec method's result on a field
     # (`let keys = self.typed.clone()`): the receiver is no plain local, and
     # only a non-generic impl was searched for the method, so `w.get(..)`
     # specialised at every Vec instance, Vec<Res>'s move-only one included.

@@ -47,7 +47,7 @@ def zeus_alone(ctx: StackCtx) -> tuple[subprocess.Popen, list[int]]:
             return z, pids
         if time.monotonic() > deadline:
             ctx.procs.stop(z)
-            # The tail alone hid the evidence in #3121: show every line
+            # The tail alone hides the evidence: show every line
             # that mentions a spawn, torn or not.
             spawn = [ln for ln in log.splitlines() if "spawn" in ln]
             raise Broken(f"zeus never logged 2 spawned workers in {START_TIMEOUT:.0f} s; "
@@ -77,7 +77,7 @@ def _check_clean_shutdown(z: subprocess.Popen, pids: list[int], sig: int) -> Non
 
 def workers_gone_after(ctx: StackCtx, sig: int) -> None:
     # Signal zeus alone, not its process group: a supervisor stops its
-    # own workers. Before #2465 both nexus workers outlived a SIGTERM to
+    # own workers. Both nexus workers must not outlive a SIGTERM to
     # zeus (reparented to init, shm and all); only killpg hid it.
     z, pids = zeus_alone(ctx)
     try:
@@ -108,7 +108,7 @@ def kill9_stops_workers(ctx: StackCtx) -> None:
 
 
 def respawns_killed_worker(ctx: StackCtx) -> None:
-    # #3075: check_workers tested liveness with kill(pid, 0), which
+    # check_workers tested liveness with kill(pid, 0), which
     # succeeds on an unreaped zombie, so a crashed worker was never
     # respawned and its slot silently served nothing.
     z, pids = zeus_alone(ctx)
@@ -135,7 +135,7 @@ def respawns_killed_worker(ctx: StackCtx) -> None:
 
 
 def reload_reaps_dead_worker(ctx: StackCtx) -> None:
-    # #3075: SIGHUP's per-worker exit wait used kill(pid, 0) too, so a
+    # SIGHUP's per-worker exit wait used kill(pid, 0) too, so a
     # worker that had died spun the full 500 ms, then its slot took a
     # new pid and the corpse stayed a zombie for zeus's lifetime. SIGHUP
     # straight after the kill, before check_workers' next tick.
@@ -171,7 +171,7 @@ def _children(pid: int) -> list[int]:
 
 
 def reload_replaces_workers(ctx: StackCtx) -> None:
-    # #3084: SIGHUP only set WORKER_STATE_STOPPING in each control block,
+    # SIGHUP only set WORKER_STATE_STOPPING in each control block,
     # which nexus never reads, waited 500 ms and spawned the new worker on
     # the re-prepared shm anyway: 2 old + 2 new nexus children, the old
     # ones never signalled or reaped. After the reload zeus must have
@@ -210,7 +210,7 @@ def zeus_writes_and_lines(z: subprocess.Popen) -> tuple[int, int]:
 
 
 def log_one_write_per_line(ctx: StackCtx) -> None:
-    # #3121: zeus printed a line in pieces, one write(2) per fragment and
+    # zeus printed a line in pieces, one write(2) per fragment and
     # per digit ("spawned worker " "0" " (pid " "5" "6" ... ")\n"). Its
     # workers share that stdout, so a worker's line landing between two
     # pieces tore it and the "spawned worker N (pid P)" regexes above

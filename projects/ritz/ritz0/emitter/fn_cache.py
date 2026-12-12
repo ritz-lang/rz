@@ -265,13 +265,13 @@ def _extract_fn_tokens(all_tokens: list, fn_def) -> list:
 # .ritz.sig File I/O
 # ============================================================================
 
-# Where sig files live (AGAST #1807, absorbing #1280).
+# Where sig files live.
 #
-# Sig files used to sit next to their sources as `<src>.ritz.sig`, shared by
-# ritz0, ritz1_bootstrap and ritz1.  The three write different schemas, so
-# every compiler boundary in a gate (make ritz1_bootstrap, matrix-full, regression
-# stages) threw away the others' entries, and the files littered the source
-# tree (418 under projects/ritz), racing between worktrees and xdist workers.
+# Sig files do not sit next to their sources as `<src>.ritz.sig`: ritz0,
+# ritz1_bootstrap and ritz1 write different schemas, so a shared file would
+# have every compiler boundary in a gate (make ritz1_bootstrap, matrix-full,
+# regression stages) throw away the others' entries, and the files would
+# litter the source tree, racing between worktrees and xdist workers.
 #
 # Decision: namespace them per compiler, outside the tree:
 #
@@ -285,7 +285,7 @@ def _extract_fn_tokens(all_tokens: list, fn_def) -> list:
 # * realpath:   the source's canonical absolute path, so two worktrees (or
 #   two checkouts) never share an entry.
 #
-# Rejected alternatives (from #1280): read-modify-write of one shared file
+# Rejected alternatives: read-modify-write of one shared file
 # keeps the schemas coupled and still writes into the source tree; "accept
 # and document" leaves the ≥4 full invalidations per gate in place.
 
@@ -319,7 +319,7 @@ def _sig_path(source_path: str) -> Path:
     return sig_path_for(source_path, 'ritz0')
 
 
-# Which ritz0 wrote a sig (AGAST #3086).
+# Which ritz0 wrote a sig.
 #
 # Every check below (source hash, import hashes and misses, output entry)
 # vouches for the INPUTS of a compile; none for the compiler. After an edit to
@@ -328,7 +328,7 @@ def _sig_path(source_path: str) -> Path:
 # Each sig now records COMPILER_HASH, and read_current_sig() treats a sig
 # from any other ritz0 (or from before this field) as absent.
 #
-# The hash is `compiler_identity.hash_ritz0_sources` (AGAST #3915), the
+# The hash is `compiler_identity.hash_ritz0_sources`, the
 # function build.py's fingerprint (cache.compute_compiler_hash) folds in too:
 # the files ritz0's entry points can import, so tests, conftest.py and the
 # harness in ritz0/harness/ are outside it. It is taken once, when this module

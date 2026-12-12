@@ -54,7 +54,7 @@ RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 
 # A function used as a value. ritz0 lowers this and returns 10, which is what
 # made ritz1's old silent-zero substitution a WRONG ANSWER rather than merely
-# an unsupported one. ritz1 handles it since #1503; kept as the ritz0 oracle.
+# an unsupported one. ritz1 handles it; kept as the ritz0 oracle.
 FN_POINTER = """\
 fn double(x: i32) -> i32
     return x * 2
@@ -75,7 +75,7 @@ fn main() -> i32
 """
 
 # A value-position read of a name that is neither a local, a global nor a
-# function: the `unknown identifier` site that FN_POINTER used to reach.
+# function: the `unknown identifier` site that FN_POINTER reaches.
 UNKNOWN_IDENTIFIER = """\
 fn main() -> i32
     return no_such_name

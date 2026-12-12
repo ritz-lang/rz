@@ -61,7 +61,7 @@ ROWS = {
     # Exact, where x - trunc(x/y)*y gives 0.
     "f64_exact_large": _row("r(100000000000000000.0, 3.0) == 1.0", 3),
     "f32_exact_large": _row("rf(10000000000.0, 3.0) == 1.0 and rf(7.5, 2.0) == 1.5", 4),
-    # Mixed widths widen the f32 (AGAST #1965) and stay exact.
+    # Mixed widths widen the f32 and stay exact.
     "mixed_both_orders": _row("r_f32_f64(7.5, 2.0) == 1.5 and r_f64_f32(3.0, 100000000000000000.0) == 1.0", 5),
     # -4 % 2 is -0.0: 1 / -0.0 is -inf.
     "negative_zero": _row("1.0 / r(0.0 - 4.0, 2.0) < 0.0 and 1.0 / r(4.0, 0.0 - 2.0) > 0.0", 6),

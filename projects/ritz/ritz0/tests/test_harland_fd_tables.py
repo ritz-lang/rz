@@ -36,7 +36,7 @@ import pytest
 from ritz0_inproc import run_ritz0
 
 # The per-CPU hooks proc/table.ritz, fs/syscall.ritz and syscall/dispatch.ritz
-# declare `extern` (AGAST #4879): the kernel's are arch/x86_64/percpu.ritz
+# declare `extern`: the kernel's are arch/x86_64/percpu.ritz
 # cpu_index and sync/idle.ritz cpu_kick_if_idle. One CPU here.
 CPU_HOOKS = """
 pub fn cpu_index() -> i32
@@ -73,7 +73,7 @@ SERIAL_STUB = """\
 pub import ritzlib.strview { StrView }
 """
 
-# The kernel logs through klog (AGAST #1885); these have its signatures and
+# The kernel logs through klog; these have its signatures and
 # do nothing.
 KLOG_STUB = """\
 import serial { StrView }
@@ -471,7 +471,7 @@ pub fn dirent_fill(ns: *Namespace, dir: *BlobId, start: i32, out: Span<u8>) -> R
     Ok(DirentFill { bytes: 8, next: start + 1 })
 """
 
-# fs/syscall.ritz's /sys tree (AGAST #5096) is fs/sysdata.ritz's; these tests
+# fs/syscall.ritz's /sys tree is fs/sysdata.ritz's; these tests
 # are about fds, so it is a stand-in: no /sys object exists and every /sys
 # open/stat/list is NoEnt/NotDir. /sys itself is covered by
 # harland/test/test_sys.ritz on the host and indium's sys_test on a boot.
@@ -586,12 +586,12 @@ FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz"
               "fs/route.ritz", "fs/sysdata.ritz", "syscall/errno.ritz",
               # fs/syscall.ritz's open and mkdirat ask the subtree gate.
               "cap/namespace.ritz", "cap/types.ritz",
-              # fs/syscall.ritz binds pty ends (AGAST #5300).
+              # fs/syscall.ritz binds pty ends.
               "tty/ldisc.ritz", "tty/pty.ritz",
-              # fs/pipe.ritz's Span.copy_from calls memmove, ritzlib/str.ritz's (AGAST #4955)
+              # fs/pipe.ritz's Span.copy_from calls memmove, ritzlib/str.ritz's
               str(RITZ_ROOT / "ritzlib" / "str.ritz"),
               # fs/route.ritz and fs/syscall.ritz's /sys open call StrView's
-              # methods (starts_with, get, skip); they live here (AGAST #5096).
+              # methods (starts_with, get, skip); they live here.
               str(RITZ_ROOT / "ritzlib" / "strview.ritz"),
               # strview's byte classes.
               str(RITZ_ROOT / "ritzlib" / "ascii.ritz")]
@@ -742,7 +742,7 @@ def test_child_has_own_fd_table_released_on_exit(compiler, tmp_path):
     assert rc == 0, f"{compiler}: {ISOLATION_CLAIMS.get(rc, f'exit {rc}')}"
 
 
-# open(O_DIRECTORY) and getdents64 (AGAST #4947): a directory fd holds its
+# open(O_DIRECTORY) and getdents64: a directory fd holds its
 # blob and steps its position one record per call to the end; a file is
 # NotDir to both, a write flag Inval, read of the directory IsDir; closing
 # drops the hold and frees nothing it didn't take.
@@ -808,7 +808,7 @@ def test_directory_fd_lists_with_getdents64(compiler, tmp_path):
     assert rc == 0, f"{compiler}: {DIRECTORY_CLAIMS.get(rc, f'exit {rc}')}"
 
 
-# openat/mkdirat (AGAST #5234): an operation names its path relative to an
+# openat/mkdirat: an operation names its path relative to an
 # O_DIRECTORY fd, the walk ritzlib.confined uses to keep an untrusted name
 # under its root. The base is the fd's own absolute path; an absolute name
 # ignores it, as openat(2)'s does; mkdirat gives the new directory its mode.
@@ -962,7 +962,7 @@ def test_process_holds_253_fds(compiler, tmp_path):
     assert rc == 0, f"{compiler}: {CAPACITY_CLAIMS.get(rc, f'exit {rc}')}"
 
 
-# A dup'd fd shares its original's open file (AGAST #2786): the same blob and
+# A dup'd fd shares its original's open file: the same blob and
 # one position (POSIX dup), whichever fd closes first; pending writes flush
 # once, when the last fd closes; a dup left open at exit is closed too; and
 # nothing is freed twice. stdio and unopened fds don't dup. sys_dup is not
@@ -1037,8 +1037,8 @@ def test_exit_releases_the_table_before_the_parent_resumes():
     child, init = body.split("# No parent", 1)
     # child: out of its own address space, its fds closed and its pages
     # freed, before it becomes a zombie its parent can reap and the CPU
-    # leaves it for good (#2753; the scheduler, #3629). A flush growing the
-    # heap is safe under any CR3 (#2761).
+    # leaves it for good (the scheduler). A flush growing the
+    # heap is safe under any CR3.
     assert child.index("vmm_switch_pml4(g_kernel_pml4)") < child.index("fs_process_end()") \
         < child.index("vmm_free_pml4(my_pml4)") < child.index("proc_exit_current(") \
         < child.index("sched_exit()")
@@ -1051,12 +1051,12 @@ def test_spawn_gives_the_child_a_table_and_undoes_it_on_failure():
     # made before the switch into the child's page table (kalloc may map
     # heap pages through the identity map, which the child's lacks), and the
     # parent's table is current again straight after: spawn_child_begin,
-    # shared with the kernel's own spawn (#4713), does both
+    # shared with the kernel's own spawn, does both
     begin = _fn(PROCESS, "spawn_child_begin")
     start = begin.index("fs_process_start(child_pid)")
     assert start < begin.index("fs_process_select(parent_pid)") < begin.index("vmm_create_user_pml4()")
     # (a sys_spawn child's capabilities are as `kind` says; the kernel's
-    # process_spawn_program passes ChildCaps.Kernel, #4735)
+    # process_spawn_program passes ChildCaps.Kernel)
     assert body.index("spawn_child_begin(parent_pid, kind, stdio, caps, job)") < body.index("vmm_switch_pml4(child_pml4)")
     # every later failure path gives it back: spawn_undo ends the child's table
     fails = re.findall(r"vmm_switch_pml4\(parent_pml4\)\n(\s+)(\S.*)\n", body)
@@ -1065,10 +1065,10 @@ def test_spawn_gives_the_child_a_table_and_undoes_it_on_failure():
     undo = _fn(PROCESS, "spawn_undo")
     assert undo.index("fs_process_select(c.pid)") < undo.index("fs_process_end()") \
         < undo.index("fs_process_select(parent_pid)")
-    # the kernel's spawn (#4713) shares the first half and inherits no
+    # the kernel's spawn shares the first half and inherits no
     # ambient capabilities: the kernel grants what it holds
     # (both image spawns share spawn_image; the pinned one names a home,
-    # #4881)
+    # a home)
     assert "spawn_image(image, arg0, arg1, PROC_BSP_CPU)" in _fn(PROCESS, "process_spawn_image")
     image = _fn(PROCESS, "spawn_image")
     assert "spawn_child_begin(parent_pid, ChildCaps.Kernel, None, spawn_caps_empty(), None)" in image
@@ -1086,8 +1086,8 @@ def test_spawn_gives_the_child_a_table_and_undoes_it_on_failure():
 
 def test_init_gets_a_table_before_it_runs():
     # run_init makes the running process init through process_enter_init
-    # (syscall/runtime/process.ritz, #2751), before it jumps to /bin/init:
-    # process_create_init gives pid 1 its table (#4712), then the scheduler
+    # (syscall/runtime/process.ritz), before it jumps to /bin/init:
+    # process_create_init gives pid 1 its table, then the scheduler
     # starts.
     create = _fn(PROCESS, "process_create_init")
     assert "fs_process_start(1)" in create
@@ -1101,7 +1101,7 @@ def test_init_gets_a_table_before_it_runs():
 def test_fs_layer_does_not_import_the_process_layer():
     # No import cycle and no same-language `extern fn` (c6dc7be8): the process
     # layer tells fs who runs; fs never asks. The one hook allowed is the
-    # arch layer's cpu_index (AGAST #4879): which CPU's current FsProc, not
+    # arch layer's cpu_index: which CPU's current FsProc, not
     # who runs.
     for rel in ("fs/syscall.ritz", "fs/fd.ritz"):
         src = (KERNEL_SRC / rel).read_text()
@@ -1115,7 +1115,7 @@ def test_no_kernel_wide_fd_table_is_left():
     assert "kernel_fds" not in vfs and "fn fd_alloc" not in vfs
     fs = (KERNEL_SRC / "fs" / "syscall.ritz").read_text()
     # one heap FsProc per live process; the BSS keeps only the pointers, and
-    # each CPU's current index (AGAST #4879)
+    # each CPU's current index
     assert re.search(r"^var fs_procs: \[FS_MAX_PROCS\]\*FsProc$", fs, re.M)
     assert re.search(r"^var fs_current_by_cpu: \[64\]i32$", fs, re.M)
     rest = fs.replace("var fs_procs", "").replace("var fs_current_by_cpu", "")

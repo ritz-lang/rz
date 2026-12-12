@@ -48,7 +48,7 @@ def sage_runs_js(work: Path) -> None:
 
 
 def sage_no_false_success(work: Path) -> None:
-    # Whatever sage can do, exit 0 on a script means it ran it (#2460).
+    # Whatever sage can do, exit 0 on a script means it ran it.
     sage = binary("sage/build/debug/sage")
     (work / "t.js").write_text("console.log(6 * 7);\n")
     res = run_cmd([str(sage), "t.js"], work)

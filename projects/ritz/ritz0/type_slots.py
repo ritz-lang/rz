@@ -28,7 +28,7 @@ class SlotInferMixin:
     """TypeChecker methods that type an expression against the slot it fills.
     Mixed into type_checker.TypeChecker; reads its current fn and tail state."""
 
-    # By-value slots (LANGUAGE_SPEC §13.2, AGAST #2336)
+    # By-value slots (LANGUAGE_SPEC §13.2)
 
     def _ret_slot(self) -> Optional[rast.Type]:
         return self.current_fn.ret_type if self.current_fn else None
@@ -115,7 +115,7 @@ class SlotInferMixin:
         name = bare_variant_name(expr)
         if name is None:
             return ty
-        # No local can be named like a variant (AGAST #2407), so the name is
+        # No local can be named like a variant, so the name is
         # the variant.
         if slot is None or name not in self.variant_to_enum:
             return ty
@@ -253,7 +253,7 @@ class SlotInferMixin:
         enum_name = self.variant_to_enum[name]
         bare = rast.NamedType(expr.span, enum_name, [])
         enum = self.enums.get(enum_name)
-        # Option / Result are the builtin constructors' (#2430); a variant
+        # Option / Result are the builtin constructors'; a variant
         # several enums declare, or named like a fn, is monomorph's to skip.
         if enum is None or not enum.type_params or enum_name in ('Option', 'Result') \
                 or self.variant_owners.get(name) != 1 or name in self.functions:

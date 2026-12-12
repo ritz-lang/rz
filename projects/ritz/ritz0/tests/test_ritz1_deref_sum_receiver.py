@@ -125,7 +125,7 @@ pub fn main() -> i32
     (*(q + 1)).bump()
     return a[1].y as i32
 """, {}),
-    # LARB R9 (#2175): `(*p).m()` is `p.m()`.  A `self: *S` method on a `*S`.
+    # LARB R9: `(*p).m()` is `p.m()`.  A `self: *S` method on a `*S`.
     "ptr_self_in_place": ("""\
 pub fn main() -> i32
     var s: S = S { x: 1, y: 40 }

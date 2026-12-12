@@ -106,7 +106,7 @@ def _rows():
     for rank, base in _cells():
         for ty in NUMERIC:  # every numeric scalar, rank and base
             rows[f"nd_scalar_element_with_literal[{rank}-{base}-{ty}]"] = (_program(rank, base, ty), 42)
-        # bool on every rank and base (#2768)
+        # bool on every rank and base
         rows[f"bool_element_with_literal[{rank}-{base}]"] = (_program(rank, base, "bool"), 42)
     for rank in sorted(TICKET):
         rows[f"ticket_repro[{rank}]"] = (TICKET[rank], 9)
@@ -119,7 +119,7 @@ TICKET = {
            "    if x[1][1] != 1.5\n        return 4\n    return 9\n"),
     "3d": ("pub fn main() -> i32\n    var x: [2][2][3]f32\n    x[1][0][1] = 1.5\n"
            "    if x[1][0][1] != 1.5\n        return 4\n    return 9\n"),
-    # AGAST #2768's repro, verbatim, plus a read back.
+    # The repro, verbatim, plus a read back.
     "bool_2d": "pub fn main() -> i32\n    var x: [2][3]bool\n    x[1][1] = true\n    return 9\n",
     "bool_3d": ("pub fn main() -> i32\n    var x: [2][2][3]bool\n    x[1][0][1] = true\n"
                 "    if !x[1][0][1]\n        return 4\n    return 9\n"),

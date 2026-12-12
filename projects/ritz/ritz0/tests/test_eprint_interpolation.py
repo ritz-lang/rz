@@ -131,8 +131,8 @@ pub fn main() -> i32
 """
 
 
-# eprint's value, a Result<(), Errno>, needs ritzlib.errno (AGAST #4962;
-# test_print_result.py pins it); here each call is a statement.
+# eprint's value, a Result<(), Errno>, needs ritzlib.errno
+# (test_print_result.py pins it); here each call is a statement.
 EPRINT_PLAIN = """\
 pub fn main() -> i32
     eprint("abcd\\n")
@@ -179,7 +179,7 @@ pub fn main() -> i32
 """
 
 
-# One test runs every row (AGAST #4962 folded the four to keep the suite
+# One test runs every row (to keep the suite
 # under its cap); each row is still checked, and named, on its own.
 #   eprint_scalars: eprint writes stderr only
 #   interleaved:    print and eprint keep their streams
@@ -224,7 +224,7 @@ def test_every_parity_row(tmp_path):
 # ---------------------------------------------------------------------------
 
 REJECT = {
-    # #1394 mirrored: c"..." does not interpolate.
+    # Mirrored: c"..." does not interpolate.
     "eprint_cstring": ('let x: i64 = 1\n    eprint(c"c={x}\\n")', "eprint("),
     "eprint_empty": ('eprint("e={}\\n")', "eprint("),
     "eprint_float": ('let f: f64 = 1.5\n    eprint("f={f}\\n")', "eprint("),
@@ -245,7 +245,7 @@ def _check_reject(tmp_path, case: str) -> None:
             )
             assert re.search(rf"\.ritz:{line}:\d+: error: ", comp.stderr), (
                 comp.stderr
-            )  # AGAST #3621
+            )
         if case == "eprint_cstring":
             # The c-string refusal names the fix, not just the failure.
             assert "do not interpolate" in comp.stdout + comp.stderr, (

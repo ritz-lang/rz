@@ -108,7 +108,7 @@ def tree(tmp_path):
     inv.mkdir(parents=True)
     for f in ("test.sh", "esp_image.py", "check_dump.py"):
         shutil.copy(REPO / "projects/harland/inventory" / f, inv / f)
-    # The OS image the inventory boot consumes (AGAST #5062).
+    # The OS image the inventory boot consumes.
     (root / "projects/harland/tools").mkdir(parents=True)
     shutil.copy(REPO / "projects/harland/tools/os_out.sh",
                 root / "projects/harland/tools/os_out.sh")

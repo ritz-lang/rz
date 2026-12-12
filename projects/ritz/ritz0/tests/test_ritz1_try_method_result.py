@@ -17,7 +17,7 @@ import pytest
 
 import test_ritz1_for_header as for_header
 
-# AGAST #2806: each test's rows share one compile per compiler (batching.py).
+# Each test's rows share one compile per compiler (batching.py).
 pytestmark = pytest.mark.batched
 
 compile_with = for_header.compile_with

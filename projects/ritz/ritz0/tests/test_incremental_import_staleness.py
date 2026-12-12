@@ -91,7 +91,7 @@ class TestFastPathHonoursImports:
         _compile(main, out)
         old_ir = out.read_text()
 
-        # Shift `b` from field 1 to field 2, as #1671 did to LocalVar.
+        # Shift `b` from field 1 to field 2, as a layout change does to LocalVar.
         base.write_text(
             "pub struct Rec\n"
             "    a: i64\n"
@@ -173,7 +173,7 @@ class TestCheckImportHashes:
 
 
 # ---------------------------------------------------------------------------
-# A new file that shadows a resolved import (AGAST #2030)
+# A new file that shadows a resolved import
 # ---------------------------------------------------------------------------
 #
 # `import_hashes` vouches only for the files the last compile READ.  Import
@@ -311,7 +311,7 @@ class TestCheckImportMisses:
 
 
 # ---------------------------------------------------------------------------
-# A ritz.toml that registers a dependency namespace (AGAST #2087)
+# A ritz.toml that registers a dependency namespace
 # ---------------------------------------------------------------------------
 #
 # The resolver registers a dependency namespace for every RITZ_PATH entry, and

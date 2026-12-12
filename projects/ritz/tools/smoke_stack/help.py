@@ -80,8 +80,8 @@ def check_help(b: Bin, tmp: Path) -> None:
     want = HELP_EXIT.get(b.check, 0)
     if res.returncode != want:
         raise CheckFailed(f"exit {res.returncode} (want {want}): {short(res.stdout + res.stderr, 90)}")
-    # #2462: --help answers before doing any work: usage on stdout,
-    # nothing written into cwd (angelo's demos used to render a PGM).
+    # --help answers before doing any work: usage on stdout,
+    # nothing written into cwd (angelo's demos would render a PGM).
     if not res.stdout.strip():
         raise CheckFailed(f"exit 0 but no usage on stdout (stderr: {short(res.stderr, 60)})")
     left = sorted(x.name for x in cwd.iterdir())

@@ -26,7 +26,7 @@ from conftest import plain_globals
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 BOOT_SRC = RITZ_ROOT.parents[0] / "harland" / "boot" / "src" / "main.ritz"
-# The loader imports boot_abi.* (AGAST #4578): projects/harland on RITZ_PATH
+# The loader imports boot_abi.*: projects/harland on RITZ_PATH
 # resolves it as harland/boot_abi/src/<module>.ritz.
 HARLAND = RITZ_ROOT.parents[0] / "harland"
 

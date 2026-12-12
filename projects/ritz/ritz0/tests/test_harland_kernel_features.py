@@ -56,7 +56,7 @@ def _compile(tmp_path_factory, rel, boot=False):
     """ritz0 IR of one harland module, compiled as `rz build harland` would."""
     out = tmp_path_factory.mktemp("harland_ir") / (Path(rel).stem + ".ll")
     # Both bins import harland's [dependencies]: goliath and cryptosec
-    # (#1881), and boot_abi, which the loader shares with the kernel (#4578).
+    # and boot_abi, which the loader shares with the kernel.
     if boot:
         src, sources, target = BOOT_SRC / rel, '["boot/src"]', "x86_64-unknown-uefi"
         extra = harland_deps_args()
@@ -67,7 +67,7 @@ def _compile(tmp_path_factory, rel, boot=False):
         [sys.executable, str(RITZ0), str(src), "-o", str(out), *extra,
          "--project-root", str(HARLAND), "--sources", sources, "--target", target],
         capture_output=True, text=True, cwd=RITZ0_DIR, timeout=300,
-        # syscall/numbers.ritz imports ritzlib.option (#2121); `rz build` sets this too.
+        # syscall/numbers.ritz imports ritzlib.option; `rz build` sets this too.
         env=dict(os.environ, RITZ_PATH=str(RITZ0_DIR.parent)))
     assert proc.returncode == 0 and out.exists(), \
         f"ritz0 rejected harland {rel}:\n{proc.stdout}{proc.stderr}"
@@ -88,7 +88,7 @@ def main_ir(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def apic_ir(tmp_path_factory):
-    # AP bring-up moved here from main.ritz (#2750).
+    # AP bring-up moved here from main.ritz.
     return _compile(tmp_path_factory, "arch/x86_64/apic.ritz")
 
 
@@ -99,7 +99,7 @@ def virtio_ir(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def virtq_ir(tmp_path_factory):
-    # The virtqueue moved to the virtio_abi leaf package (AGAST #4732).
+    # The virtqueue moved to the virtio_abi leaf package.
     return _compile(tmp_path_factory, str(HARLAND / "virtio_abi" / "src" / "virtq.ritz"))
 
 

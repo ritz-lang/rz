@@ -71,7 +71,7 @@ def test_suffix_has_no_span(ty):
 
 @pytest.mark.unit
 def test_ptr_mutability_is_not_spelled():
-    # LARB R74 (AGAST #3959): `*mut T` and `*T` are one type, one name.
+    # LARB R74: `*mut T` and `*T` are one type, one name.
     assert suffix(rast.PtrType(None, U8, True)) == suffix(
         rast.PtrType(None, U8, False)) == "ptr_u8"
 
@@ -79,7 +79,7 @@ def test_ptr_mutability_is_not_spelled():
 @pytest.mark.unit
 def test_import_dedup_treats_mut_ptr_as_ptr():
     # A struct reached through two imports with `*mut T` in one and `*T` in
-    # the other is one definition, not a conflict (LARB R74, AGAST #3959).
+    # the other is one definition, not a conflict (LARB R74).
     from import_resolver import ImportResolver
     eq = ImportResolver(use_cache=False)._types_equal
     assert eq(rast.PtrType(None, U8, True), rast.PtrType(None, U8, False))
@@ -168,11 +168,11 @@ fn main() -> i32
 def test_fn_type_option_at_two_spans_one_enum(tmp_path):
     ll = _compile(tmp_path, TWO_FN_OPTIONS)
     assert "span=" not in ll, "a mangled name still embeds a source span"
-    assert 'Option$fn1_i32_ret_i32"' in ll  # `"enum.<module>.Option$...` (#4693)
+    assert 'Option$fn1_i32_ret_i32"' in ll  # `"enum.<module>.Option$...`
 
 
 # `Span<*mut u8>` is named by the emitter; it must spell it as the
-# monomorphizer does, and `*mut u8` is `*u8` (LARB R74, AGAST #3959).
+# monomorphizer does, and `*mut u8` is `*u8` (LARB R74).
 MUT_PTR_SPAN = """\
 fn first(s: Span<*mut u8>) -> i64
     s.len

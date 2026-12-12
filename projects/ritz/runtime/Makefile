@@ -3,18 +3,18 @@
 # Every `*.ll` in this directory is an entry-point shim: it defines `_start`,
 # marshals the kernel's exec stack into the shape `main` expects, and calls
 # sys_exit with the result. It also defines, weak, ritzlib's core platform
-# hooks (ritz_platform_*, AGAST #4119) for a program that links no ritzlib.sys. The `.o` files are gitignored build products.
+# hooks (ritz_platform_*) for a program that links no ritzlib.sys. The `.o` files are gitignored build products.
 #
-# There is one entry path (docs/V1_ABI_CLEANUP.md, AGAST #200):
+# There is one entry path (docs/V1_ABI_CLEANUP.md):
 #   ritz_start.<arch>.o          - calls main(argc, argv, envp), Linux
 #   ritz_start.harland.<arch>.o  - the same for Harland userspace
 # A `main` of any accepted shape links against it; the compiler adapts a
 # Ritz-native `main(args: Span<StrView>, ...)` (C's argc/argv `main` is
-# refused, AGAST #204).
+# refused).
 #
 # The object list is DERIVED from the .ll files on disk rather than
 # hand-maintained. The previous version listed six rules explicitly, so the
-# two `start*.ll` shims added by the v1 ABI work (AGAST #198) had no rule at
+# two `start*.ll` shims added by the v1 ABI work had no rule at
 # all and could never be built. Deriving means adding a shim is a one-file
 # change, which is the whole point of putting them in their own directory.
 

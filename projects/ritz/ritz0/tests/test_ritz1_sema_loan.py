@@ -125,7 +125,7 @@ REACH = {
                       "fn main() -> i32\n    let e = E.A(mk())\n    match e\n        E.A(c) =>\n"
                       "            let p = @c.y\n            c.up()\n            *p\n        E.B => 0\n",
                       [("10:13", _match_borrow("c")), ("10:13", _conflict("c", "c.y"))]),
-    # A free call of a `self:& C` method lends its receiver (AGAST #3278).
+    # A free call of a `self:& C` method lends its receiver.
     "free_call_lends_self": ("fn main() -> i32\n    var c: C = mk()\n    let p = @c\n"
                              "    C_lend_up(c)\n    (*p).x\n",
                              [("4:15", _conflict("c", "c"))]),

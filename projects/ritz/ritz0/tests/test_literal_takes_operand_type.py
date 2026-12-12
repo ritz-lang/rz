@@ -65,7 +65,7 @@ RUNS = {
     "cast_zero_extends": ("fn f(x: u8) -> i32\n    if (x + 1) as i64 == 201\n        return 3\n    return 4\n\n"
                           "pub fn main() -> i32\n    f(200)\n", 3),
     # In a wider slot the sum runs at the slot's type, so it doesn't wrap
-    # (AGAST #3225, test_wider_slot_widens.py); `m + o` likewise.
+    # (test_wider_slot_widens.py); `m + o` likewise.
     "into_i64": (f"fn f(m: u32) -> i32\n    let w: i64 = m + 1\n    if w == 4294967296\n        return 3\n    return 4\n\n"
                  f"pub fn main() -> i32\n    f({MAX})\n", 3),
     # Two literals are an i64.

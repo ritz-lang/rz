@@ -52,7 +52,7 @@ WRONG = "argument {n} of `{f}` has the wrong type"
 REFUSED = {
     "literal": ("    return f($1)", WRONG.format(n=1, f="f")),
     "i64": ("    return f($n)", WRONG.format(n=1, f="f")),
-    # A method's receiver is argument 1 (#3319).
+    # A method's receiver is argument 1.
     "method_literal": ("    return s.add($7)", WRONG.format(n=2, f="add")),
     # The forms the old wrap's controls boxed (test_ritz1_deref_struct_arg,
     # test_ritz1_struct_result_arg): a scalar deref and a scalar method result.
@@ -74,7 +74,7 @@ def test_an_int_for_a_struct_param_is_refused(compile_with, name, compiler):
     program = HEADER + marked.replace("$", "", 1) + "\n"
     line = 1 + HEADER.count("\n") + at
     batch = getattr(compile_with, "batch_compile", None)
-    got = batching.refused(compiler, program, batch) if batch else None  # AGAST #2806
+    got = batching.refused(compiler, program, batch) if batch else None
     if got is not None:
         out = got[0]
     else:

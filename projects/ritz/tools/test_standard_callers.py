@@ -68,7 +68,7 @@ PINS = {
     # dns: ritzlib.process.spawn_fn x4 in the UDP fixture tests.  The test's
     # server must answer while the parent's transport waits, and spawn_fn is
     # how ritzlib.testlib's capture runs a body; there is no higher-level
-    # "run this concurrently" helper (AGAST #5122).
+    # "run this concurrently" helper.
     "dns": 4,
     "goliath": 0,
     # harland: 11 in the kernel's strview_from_ptr reads of boot and
@@ -80,9 +80,9 @@ PINS = {
     "http": 0,
     # indium: Harland user programs call the raw boundary where no portable
     # API exists. A process start does not: ritzlib.command's StrView API
-    # (command + Child.wait, AGAST #4955) is the Harland spawn, so
+    # (command + Child.wait) is the Harland spawn, so
     # user/init_prism.ritz starts Prism through it and adds no sys_spawn /
-    # sys_wait (AGAST #5115).
+    # sys_wait.
     "indium": 43,
     "larb": 0,
     "lexis": 0,
@@ -96,12 +96,12 @@ PINS = {
     # process.exec (execve; owns the argv block) in 35_nohup.
     "ritz": 806,
     # rythoz: ritzlib.process.spawn_env_files x1, lib/exec.ritz. The function
-    # is exempt for the argv/envp block it owns and was newly added by #5221,
-    # so its first caller counts here; named per the policy above.
+    # is exempt for the argv/envp block it owns, so its first caller counts here;
+    # named per the policy above.
     "rythoz": 1,
     "ritz-lsp": 0,
     # ritzunit: ritzlib.process.spawn_env_stdin x1 in difftest.ritz (exempt
-    # for the envp block it owns, newly added by #5231), and
+    # for the envp block it owns), and
     # ritzlib.mapping.mmap_anon_shared x1 in src/fuzz_coverage.ritz: the
     # shared edge table the forked fuzz child increments, and the ritzlib
     # wrapper the fuzzer needs. Both count because this commit newly exempts
@@ -116,7 +116,7 @@ PINS = {
     # rzsh: src/rawio.ritz's sys_getpid x1: src/ also builds the
     # freestanding Harland bin, where ritzlib.process doesn't build (its
     # fork/exec/wait/signalfd syscalls are Linux-only), so the pid stays raw
-    # in that one shim (RAW_OK). Its stdio is ritzlib.fd's (AGAST #4928).
+    # in that one shim (RAW_OK). Its stdio is ritzlib.fd's.
     "rzsh": 1,
     "sage": 0,
     "spire": 0,
@@ -132,15 +132,15 @@ PINS = {
     # are mmap_shared mappings (lib/shm.ritz region x2, lib/zeus_client.ritz
     # attached worker, test_zeus_client's received fd) and lib/arena.ritz's
     # private test arena an mmap_anon one; munmap(span) is their release.
-    # mmap_shared is exempt from #4692 on (mapping.ritz is the mmap owner, as
-    # for munmap), so its calls count from that commit. ritzlib.time's sleep
+    # mmap_shared is exempt (mapping.ritz is the mmap owner, as
+    # for munmap), so its calls count. ritzlib.time's sleep
     # x1, lib/worker.ritz: the 50us back-off while the response ring is full;
     # sleep(Duration) is time's API, exempt only for being a free fn.
     "zeus": 9,
 }
 
 
-# AGAST #4928: ritzlib's own tests count (standard_report skips the library's
+# ritzlib's own tests count (standard_report skips the library's
 # sources, not its tests/), per file. A test of a Ritz-level API reaches it
 # through that API (testlib.capture for what a printer writes, sandbox_path +
 # fs.* for files, "..." literals for views), so a file not named here is 0.
@@ -148,7 +148,7 @@ PINS = {
 # subject.
 RITZLIB_TESTS = RITZ_ROOT / "ritzlib" / "tests"
 RITZLIB_TEST_PINS = {
-    # #5221: spawn_env_files x3 and sys_setrlimit x1 test the new raw
+    # spawn_env_files x3 and sys_setrlimit x1 test the new raw
     # boundary itself: caller-supplied stdio and RLIMIT_AS/RLIMIT_CPU.
     "test_process_files.ritz": 4,
     # ritzlib.memory: malloc/free/realloc/calloc, memcpy/memmove/memset/
@@ -164,26 +164,26 @@ RITZLIB_TEST_PINS = {
     # pointer-returning join is the subject.
     "test_strview_join.ritz": 16,
     # String.into_view hands its buffer to the caller, who frees it with
-    # free(result.ptr) (the same exempt hand-off as strview_join2/3, AGAST
-    # #4915): each test frees the view it took.
+    # free(result.ptr) (the same exempt hand-off as strview_join2/3):
+    # each test frees the view it took.
     "test_string_into_view.ritz": 6,
     # ritzlib.mapping's munmap and mmap_anon_shared: the mmap owner's own
     # API, tested directly; mmap_anon_shared is the shared mapping that
     # carries the fuzz child's edge table.
     "test_mapping.ritz": 6,
     # ritzlib.file_mapping's mmap_read / mmap_shared and their munmap
-    # (#5361 added mmap_read's tests), moved out of test_mapping.ritz.
+    # (mmap_read's tests), moved out of test_mapping.ritz.
     "test_file_mapping.ritz": 8,
     # spawn_env / spawn_env_merged (exempt: they own the argv/envp blocks),
-    # plus spawn_env_inherit (newly exempt, #5106) tested three times: the
+    # plus spawn_env_inherit (newly exempt) tested three times: the
     # environment, inherited stderr and exit, and a missing command.
     "test_process_env.ritz": 6,
     # spawn_env_merged plus spawn_env_stdin (also exempt: it owns the envp
-    # block) one call each (#5231).
+    # block) one call each.
     "test_process_pipes.ritz": 2,
     # process.exec (exempt for the same reason) x2: the exec tests; and
-    # process.spawn_fn x2 (exempt: its child exits with the body's value,
-    # AGAST #4928): the spawn_fn tests.
+    # process.spawn_fn x2 (exempt: its child exits with the body's value):
+    # the spawn_fn tests.
     "test_process_fork.ritz": 4,
     # strview_from_cstr / strview_from_ptr, each tested once.
     "test_strview.ritz": 2,
@@ -233,7 +233,7 @@ def test_ritzlib_tests_are_counted(sites):
     assert any(_is_ritzlib_test(s) and Path(s.path).name == "test_memory.ritz" for s in sites)
 
 
-# AGAST #4691: the syscalls ritzlib now wraps (ritzlib.process ids, SigSet,
+# the syscalls ritzlib now wraps (ritzlib.process ids, SigSet,
 # signalfd; ritzlib.fd poll and Fd.sendfile; ritzlib.fs unlink / rename) have
 # no raw callers left in hosted code.  The compilers (ritz0, ritz1) and the
 # freestanding indium / harland are out of scope, and so is rzsh's
@@ -255,8 +255,8 @@ def test_wrapped_syscalls_have_no_hosted_callers():
     assert raw == [], f"raw calls with a typed ritzlib wrapper: {raw}"
 
 
-# `c"..."` literals per project, re-measured by #4686 on af511e6fba25 (rzsh by
-# #4691, nexus/ritz-lsp/ritzunit/mausoleum/goliath by #4688).  Down only.
+# `c"..."` literals per project, measured on af511e6fba25.
+# Down only.
 C_LITERAL_PINS = {
     "cryptosec": 295,
     "goliath": 0,
@@ -286,7 +286,7 @@ def test_c_literals_only_go_down():
     assert over == [], f"new c\"\" literals (S-TEXT-1: C interop only): {over}"
 
 
-# AGAST #4928: ritzlib/tests' `c"..."` literals per file, down only (they are
+# ritzlib/tests' `c"..."` literals per file, down only (they are
 # also in the `ritz` total above). A "..." literal is a StrView; a c"" stays
 # only where NUL termination is the subject: the C-string tests, and the
 # compilers' lexer tests of the c"" literal itself. Any other file is 0.

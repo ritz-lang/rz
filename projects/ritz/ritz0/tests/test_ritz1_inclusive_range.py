@@ -37,7 +37,7 @@ RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 # --- programs: name -> (source, expected exit code) ---------------------------
 
 PROGRAMS = {
-    # #1530's minimal repro.
+    # The minimal repro.
     "repro_sum_1_to_10": (
         """\
 fn main() -> i32

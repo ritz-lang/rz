@@ -88,7 +88,7 @@ pub fn main() -> i32
         return 1
     return g_q.get() as i32
 """,
-    # A local can't take a global's name (AGAST #2407): test_local_takes_module_name.py.
+    # A local can't take a global's name: test_local_takes_module_name.py.
 }
 
 

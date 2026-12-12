@@ -126,7 +126,7 @@ class TestRecursiveMembers:
         (root / "rz.toml").write_text(
             '[workspace]\nmembers = ["projects/**"]\n'
             '[workspace.exclude]\n"projects/a/b" = 3\n')
-        # The manifest schema rejects it at load, with file:line (AGAST #1837).
+        # The manifest schema rejects it at load, with file:line.
         with pytest.raises((SystemExit, rz.manifest.ManifestError)):
             rz.discover_projects()
 
@@ -135,7 +135,7 @@ class TestRecursiveMembers:
         assert rz.discover_projects() == ["a"]
 
     def test_build_output_trees_are_not_packages(self, rz, fake_ws):
-        # #4849: `build.py test` plants build/linked/<name>-<hash>/cwd-<profile>/
+        # `build.py test` plants build/linked/<name>-<hash>/cwd-<profile>/
         # with a symlink to the package's ritz.toml. A worker doing that while
         # another compared two discover_projects() calls made
         # test_builder_matrix flaky, and `rz test --all` swept the stale tree
@@ -177,14 +177,14 @@ class TestRealWorkspace:
         assert "ritzunit/inventory" in rz.discover_projects()
 
     @pytest.mark.parametrize("pkg", [
-        "ritz/ritzlib/tests",          # #1345, now by walk instead of by name
+        "ritz/ritzlib/tests",          # now by walk instead of by name
         "larb/tools/ritz-stats",
     ])
     def test_other_nested_packages_are_projects(self, rz, pkg):
         assert pkg in rz.discover_projects()
 
     def test_spire_httplib_fork_stays_deleted(self, rz):
-        # #1385: this was an ungated copy of projects/http. spire depends on
+        # this was an ungated copy of projects/http. spire depends on
         # projects/http directly, so a second tree can only drift.
         assert "spire/httplib" not in rz.discover_projects()
 
@@ -215,15 +215,15 @@ class TestRealWorkspace:
             pid = pkg.relative_to(projects).as_posix()
             rel = pkg.relative_to(WORKSPACE)
             if "build" in rel.parts:
-                continue  # build output, never a package (#4849)
+                continue  # build output, never a package
             covered = any(rel == Path(e) or Path(e) in rel.parents
                           for e in excluded)
             if pid not in found and not covered:
                 orphans.append(pid)
         assert orphans == []
 
-    # #1875: manifests rotted unnoticed because nothing reads these tables
-    # (tooling.md F8, #1837) and a [dependencies] path that does not exist
+    # manifests rotted unnoticed because nothing reads these tables
+    # (tooling.md F8) and a [dependencies] path that does not exist
     # is only a stderr warning. tempest pointed at ../ritz/ritzunit and
     # inventory used [deps] with a path one level short, for months.
     @staticmethod

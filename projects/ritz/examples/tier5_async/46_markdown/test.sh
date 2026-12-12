@@ -60,7 +60,7 @@ echo "$result" | grep -c "<p>" | grep -q "2" || { echo "FAIL: paragraphs"; exit 
 result=$(printf "<script>alert(1)</script>\n" | $MD)
 echo "$result" | grep -q "&lt;script&gt;" || { echo "FAIL: html escape"; exit 1; }
 
-# --- argument parsing (ritzlib.argspec, AGAST #1493) ---
+# --- argument parsing (ritzlib.argspec) ---
 # usage_error WANT CMD...: CMD must exit 1 with exactly WANT on stderr.
 usage_error() {
   local want=$1 rc=0 err; shift

@@ -77,7 +77,7 @@ pub fn main() -> i32
     return b as i32
 """
 
-# A call-result receiver (AGAST #2073): 0.75 * 2 + 1.5 = 3.
+# A call-result receiver: 0.75 * 2 + 1.5 = 3.
 CALL_RECV = """\
 fn mk(v: T) -> Pt
     Pt { x: v }

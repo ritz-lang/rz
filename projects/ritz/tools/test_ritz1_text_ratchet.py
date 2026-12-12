@@ -29,7 +29,7 @@ def test_counts_the_five_forms():
     assert rt.count_file(text) == {**dict.fromkeys(rt.COLUMNS, 0), "c_literals": 3, "emit_str": 2, "u8_params": 2, "u8_locals": 2, "u8_fields": 1}
 
 
-# AGAST #5044: a view unwrapped into a raw `*u8` local is the C form inside a
+# a view unwrapped into a raw `*u8` local is the C form inside a
 # body, where u8_params does not look.
 @pytest.mark.parametrize(
     "line",
@@ -45,7 +45,7 @@ def test_a_u8_local_is_counted(line):
     assert rt.count_file(line)["u8_fields"] == 0
 
 
-# AGAST #5045: a struct field that holds a `*u8`, or a fn that takes or
+# a struct field that holds a `*u8`, or a fn that takes or
 # returns one, is text, a flag array or an opaque handle in C's clothes.
 @pytest.mark.parametrize(
     "line",
@@ -162,9 +162,9 @@ def test_this_tree_is_within_its_baseline():
     assert rt.breaches(rt.measure(rt.DEFAULT_SRC), rt.load(rt.DEFAULT_BASELINE)) == []
 
 
-# AGAST #5045 (#4695's "ratchet at its floor"): no ritz1 fn signature and no
+# No ritz1 fn signature and no
 # struct field names `*u8`, and the baseline pins both at 0, so neither can
-# come back.  (u8_locals, the allocator buffers and FFI, is the raw-array
+# come back.  (u8_locals, the allocator buffers and FFI, belongs to the raw-array
 # ticket's.)
 @pytest.mark.parametrize("col", ("c_literals", "emit_str", "u8_params", "u8_fields"))
 def test_the_text_columns_are_at_their_floor(col):
@@ -178,7 +178,7 @@ def test_a_ported_file_is_pinned_at_zero_in_every_column(name):
     assert rt.measure(rt.DEFAULT_SRC)[name] == dict.fromkeys(rt.COLUMNS, 0)
 
 
-# AGAST #4770: outside the emitter, literal text is a plain "..." StrView. A
+# outside the emitter, literal text is a plain "..." StrView. A
 # C literal wrapped in a hand-counted view, or compared with memcmp /
 # bytes_eq_cstr, is the C form the port removed: its length is counted by hand.
 _C_VIEW = re.compile(r'ptr: \(c"')
@@ -221,7 +221,7 @@ def test_no_c_literal_text_outside_the_emitter():
     assert found == []
 
 
-# AGAST #4774: a source or import path is a StrView from argv on; ritzlib's
+# a source or import path is a StrView from argv on; ritzlib's
 # fd_open and fs terminate it for the kernel, so no ritz1 module holds one as
 # NUL-terminated `*u8`.
 _PATH_NAME = r"(?:[a-z_]*_)?(?:file|path)"
@@ -280,7 +280,7 @@ def test_no_c_path_in_ritz1():
     assert found == []
 
 
-# AGAST #4922: ritz1's fixed type / attribute spelling tables hand out their
+# ritz1's fixed type / attribute spelling tables hand out their
 # spellings as StrViews, and the IR helpers that print one take a StrView, so
 # no caller measures a C string back into a view (text_bridge.llvm_text).
 SPELLING_TABLES = {

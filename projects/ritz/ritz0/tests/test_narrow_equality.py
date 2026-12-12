@@ -67,7 +67,7 @@ def _rows():
                 (f"{tag}.eq_form", decl, f"{x} == (w +% d +% d)", True),
                 (f"{tag}.ne_form", decl, f"{x} != (w +% d +% d)", False),
             ]
-        # A literal operand is the other operand's type (LARB R21, #3112), so
+        # A literal operand is the other operand's type (LARB R21), so
         # this form wraps as `a *% k` does; it was an i64 and didn't.
         rows.append((f"{ty}.literal_wraps", f"let a: {ty} = {a}\n",
                      f"(a *% 3) == {_wrap(a * 3, bits, signed)}", True))

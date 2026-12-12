@@ -109,13 +109,13 @@ REFUSED = {
                          "cannot initialize *u8 with i32"),
     "let_ptr_into_i32": ("fn f(p: *T) -> i32\n    »let v: i32 = p\n    v\n" + MAIN,
                          "cannot initialize i32 with *T"),
-    # The #4631 survey's StrView row, and test_variant_pattern_scrutinee_enum.py's.
+    # The survey's StrView row, and test_variant_pattern_scrutinee_enum.py's.
     "let_int_into_strview": ("fn main() -> i32\n    let v: i64 = five()\n    »let s: StrView = v\n    0\n",
                              "`s` is declared `StrView` but its initialiser has type `i64`"),
     "let_payload_into_strview": ("fn f(r: Result<i64, i32>) -> i32\n    match r\n        Ok(v) =>\n"
                                  "            »let s: StrView = v\n            0\n        Err(_) => 0\n" + MAIN,
                                  "`s` is declared `StrView` but its initialiser has type `i64`"),
-    # AGAST #4930, #4962: a print builtin's value is ritzlib.errno's
+    # A print builtin's value is ritzlib.errno's
     # errno_check's Result<(), Errno>, whatever fn of its name is in scope.
     # This file has no ritzlib.errno, so no Errno to build: the call is a
     # procedure, and any slot is refused (test_print_result.py has the Result).
@@ -143,7 +143,7 @@ def test_a_value_of_the_wrong_kind_is_refused(compile_with, name, compiler):
     (line, col), program = _where(marked)
     where = f"{line}:{col}"
     batch = getattr(compile_with, "batch_compile", None)
-    got = batching.refused(compiler, program, batch, at=(line, col)) if batch else None  # AGAST #2806
+    got = batching.refused(compiler, program, batch, at=(line, col)) if batch else None
     if got is not None:
         out, where = got
     else:

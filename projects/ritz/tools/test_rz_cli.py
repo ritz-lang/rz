@@ -170,7 +170,7 @@ class TestKnownFailingConfig:
         assert rz.summarize_gate("test", [], {"a": "AGAST #0"}, ["a"]) == 1
 
     def test_setup_error_is_its_own_verdict(self, rz, capsys):
-        # AGAST #2141: a project whose build exited EXIT_SETUP (a missing
+        # a project whose build exited EXIT_SETUP (a missing
         # tool, e.g. harland without lld-link) is neither a pass nor a
         # regression. Alone it exits 3; named under SETUP ERROR, not under
         # "Failed build".
@@ -216,7 +216,7 @@ class TestKnownFailingConfig:
         assert 'known-failures/ (gate = "build")' in out
 
     def test_gate_summary_has_one_verdict_line_per_package(self, rz, capsys):
-        # AGAST #3969: the room gate runs `rz test --all`, and its log must
+        # the room gate runs `rz test --all`, and its log must
         # say what happened to EACH package, in the `PKG <VERDICT> <id>`
         # form train.sh's package step already prints (run-gate.sh --wait
         # greps `^PKG `). Passes first, then the lines that matter, so a

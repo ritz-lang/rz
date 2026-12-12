@@ -55,19 +55,19 @@ from main_abi import display_name
 from name_resolver import BUILTIN_GENERICS
 from emitter import calls, exprs, intrinsics, layout, patterns, stmts
 # EmitError and InternalError are defined with the split modules, and were
-# `emitter_llvmlite` names before it (AGAST #1826); keep re-exporting them.
+# `emitter_llvmlite` names before it; keep re-exporting them.
 from emitter.common import (EmitError, InternalError, _is_float_lit_operand,
                             qualified_access_removed, UnknownFunction,
                             MEM_BUILTINS, _llvm_callconv, SourceError,
                             MATCH_HAS_NO_VALUE, MatchHasNoValue, NoValue,
                             _PASS_ARM, has_no_value)
 # The layout records and the ABI size helper were `emitter_llvmlite` names
-# before the split; keep re-exporting them (AGAST #1826, slice 4).
+# before the split; keep re-exporting them (slice 4).
 from emitter.layout import (FieldLayout, StructLayout, StructRegistry,
                             _abi_size_align)
 
 
-# AGAST #3347: `let s: String = "abc"` with no `import ritzlib.string`. ritz1's
+# `let s: String = "abc"` with no `import ritzlib.string`. ritz1's
 # let_check_string_lit (ritz1/src/let_check.ritz) prints these words.
 STRING_LIT_NO_IMPORT = ("`String` is not built in: `import ritzlib.string` "
                         "to make one from a string literal")
@@ -163,12 +163,12 @@ def span_empty_needs_slot(method: str) -> str:
 
 
 # ============================================================================
-# Large struct returns via sret (AGAST #1736)
+# Large struct returns via sret
 # ============================================================================
 #
 # A function whose return type is a named struct of at least SRET_MIN_BYTES
 # is emitted as `define void @f(%T* sret(%T) %"ret.sret", <params>...)`, the
-# same ABI ritz1 uses since #1730. x86-64 SysV already returns an aggregate
+# same ABI ritz1 uses. x86-64 SysV already returns an aggregate
 # that large through a hidden pointer in %rdi, so it is ABI-identical to the
 # old first-class form: objects built before and after still link.
 #
@@ -186,16 +186,16 @@ def span_empty_needs_slot(method: str) -> str:
 # destination and the load is deleted. That is what tome_cli needed:
 # `var client: TomeClient = client_new()` stored an 8 KB first-class value
 # into a debug-declared alloca, and clang -O2 took 6.5 GB to lower it.
-# What a StrView or String landing in a `*u8` slot says (LARB R3, AGAST
-# #2341). Neither a literal of either kind reaches here (AGAST #4694): a
+# What a StrView or String landing in a `*u8` slot says (LARB R3).
+# Neither a literal of either kind reaches here: a
 # `"..."` literal is refused at its slot before this ever runs.
 _STR_AS_PTR = {
     'StrView': "a StrView is not a `*u8`: write `.ptr` if you know it is NUL-terminated",
     'String': "a String is not a `*u8`: write `s.as_ptr()`",
 }
 
-# An initializer that isn't a constant initialiser (LANGUAGE_SPEC §4.3, LARB
-# R60; AGAST #3027 for the first half, ritz1's words).
+# An initializer that isn't a constant initialiser (LANGUAGE_SPEC §4.3, LARB R60;
+# ritz1's words).
 _GLOBAL_NON_CONSTANT = ("has a non-constant initializer: a constant initialiser is a "
                         "literal, a const, arithmetic or a cast of those, a unit enum "
                         "variant, or an array or struct literal of them (§4.3)")
@@ -227,26 +227,26 @@ class _ConstSite:
         return text
 
 SRET_MIN_BYTES = 256
-# LLVM refuses a byval param whose type is this big or bigger (AGAST #3668).
+# LLVM refuses a byval param whose type is this big or bigger.
 BYVAL_MAX_BYTES = 1 << 32
 
 # ============================================================================
-# Large by-value struct params via byval (AGAST #1739)
+# Large by-value struct params via byval
 # ============================================================================
 #
 # A by-value param of a named struct of at least SRET_MIN_BYTES (the same
 # _sret_struct_type test) is `%T* byval(%T) align 8`: what clang emits for a C
-# `struct T` param on x86-64 SysV, and what ritz1 emits since #1739.  Unlike
+# `struct T` param on x86-64 SysV, and what ritz1 emits.  Unlike
 # sret this IS an ABI change (a first-class aggregate arg is split into one
 # scalar per leaf), so both compilers changed together.
 #
 #   * _new_function: the physical param is a pointer with byval + align 8
-#     (the struct's own alignment when more, AGAST #3656, _byval_align);
+#     (the struct's own alignment when more, _byval_align);
 #     _fn_param_types still answers the logical %T.
 #   * _SretAwareBuilder.call: a %T arg is passed as a pointer to its bytes:
 #     the load's own source when nothing since the load can write memory
 #     (LLVM copies byval args at the call), else a fresh slot filled by an
-#     sret retarget or a #1732 pointer-to-pointer copy.
+#     sret retarget or a pointer-to-pointer copy.
 #   * the callee binds the param to the byval pointer itself (the callee owns
 #     that copy), so no first-class `store %T %b.arg` is emitted.
 BYVAL_ALIGN = 8
@@ -257,7 +257,7 @@ BYVAL_ALIGN = 8
 EDGE_TABLE_SIZE = 1 << 16
 EDGE_TABLE_MASK = EDGE_TABLE_SIZE - 1
 
-# AGAST #2306: a large by-value `[N]T` param is `ptr byval([N x T]) align A`
+# a large by-value `[N]T` param is `ptr byval([N x T]) align A`
 # too, with A the ELEMENT's natural alignment rather than 8.  A byval `align`
 # also promises that the pointer the caller passes is that aligned, and a
 # `[N]u8` local or global is only 1-aligned.  x86-64 SysV rounds a byval
@@ -265,7 +265,7 @@ EDGE_TABLE_MASK = EDGE_TABLE_SIZE - 1
 # emit_byval_array_attr writes the same A.
 
 
-# AGAST #3738: the largest stack frame a fn may have, the default
+# the largest stack frame a fn may have, the default
 # `ulimit -s`.  lexis's `main` held its stylesheet and selector map by value
 # and compiled to a ~205 GB frame that SIGSEGV'd on entry, in silence.
 FRAME_LIMIT_BYTES = 8 * 1024 * 1024
@@ -337,10 +337,10 @@ def _byval_align(ty: ir.Type) -> int:
 
 # An LLVM parameter list, allowing one level of nested parens for typed
 # attributes such as `sret(%T)`. The regexes over `define`/`declare` lines
-# used `\([^)]*\)`, which stops inside `sret(` (AGAST #1736).
+# used `\([^)]*\)`, which stops inside `sret(`.
 _IR_PARAMS = r'\((?:[^()]|\([^()]*\))*\)'
 
-# AGAST #201: the `define` line of an ODR definition, split where `comdat`
+# the `define` line of an ODR definition, split where `comdat`
 # goes (after the attributes, before `!dbg` / `{`). llvmlite quotes names.
 _ODR_DEFINE = re.compile(
     r'^(define (?:linkonce_odr|weak_odr) [^\n]*?@("[^"]+")' + _IR_PARAMS
@@ -369,7 +369,7 @@ def _add_odr_comdats(ir_str: str) -> str:
         return f'${m.group(2)} = comdat any\n{m.group(1)} comdat{m.group(3)}'
     return _ODR_DEFINE.sub(add, ir_str)
 
-# AGAST #1732: instructions that cannot write memory.  A large-struct
+# instructions that cannot write memory.  A large-struct
 # `store (load src), dst` may become a copy from `src` only when everything
 # emitted between the load and the store is one of these.
 _NO_WRITE_OPNAMES = frozenset({
@@ -429,7 +429,7 @@ def _in_packed_struct(ptr) -> bool:
 
 # --- volatile and atomic memory builtins (LANGUAGE_SPEC §18.4-§18.5) --------
 #
-# AGAST #1879. llvmlite has atomic load/store/rmw/cmpxchg/fence but no
+# llvmlite has atomic load/store/rmw/cmpxchg/fence but no
 # volatile flag, so volatile accesses are these two subclasses: the same
 # instructions, printed with `volatile`.
 
@@ -465,7 +465,7 @@ class _SretAwareBuilder(ir.IRBuilder):
              attrs=(), arg_attrs=None, byval=None, sret=None):
         # `byval` overrides the {logical index: %T} map, and `sret` the
         # returned-via-sret struct, for an indirect call, whose callee is a
-        # bare pointer with no _byval_fns / _sret_fns entry (#1739, #1745).
+        # bare pointer with no _byval_fns / _sret_fns entry.
         em = self._emitter
         sret_ty = sret if sret is not None else em._sret_type_of(fn)
         if byval is None:
@@ -474,7 +474,7 @@ class _SretAwareBuilder(ir.IRBuilder):
         # than it physically takes needs the slot.
         needs_slot = sret_ty is not None and len(args) == len(fn.function_type.args) - 1
         if byval:
-            # AGAST #1739: logical index i is args[i + lead].
+            # logical index i is args[i + lead].
             lead = 1 if sret_ty is not None and not needs_slot else 0
             args, arg_attrs = self._byval_args(byval, list(args), dict(arg_attrs or {}), lead)
         if not needs_slot:
@@ -518,7 +518,7 @@ class _SretAwareBuilder(ir.IRBuilder):
                 # wrote memory, so the bytes at `src` are still the value.
                 args[j] = src
             elif self._is_large_load(v):
-                # AGAST #3692: something since the load may have written its
+                # something since the load may have written its
                 # source (an enum arg built in an alloca, a later arg's side
                 # effect).  Copy into the slot AT the load, not here.
                 args[j] = self._snapshot_large_load(v, "byval.tmp")
@@ -563,7 +563,7 @@ class _SretAwareBuilder(ir.IRBuilder):
                 attrs.align = _byval_align(ty)
 
     def alloca(self, typ, size=None, name=''):
-        # AGAST #3738: remember where in the source each slot came from, so
+        # remember where in the source each slot came from, so
         # an oversized frame is reported at its largest local / temporary.
         instr = super().alloca(typ, size=size, name=name)
         instr.ritz_span = self._emitter._emit_span
@@ -578,7 +578,7 @@ class _SretAwareBuilder(ir.IRBuilder):
 
     def load(self, ptr, name='', align=None, typ=None):
         if align is None and _in_packed_struct(ptr):
-            align = 1   # AGAST #1918
+            align = 1   #
         return super().load(ptr, name=name, align=align, typ=typ)
 
     def store(self, value, ptr, align=None):
@@ -593,7 +593,7 @@ class _SretAwareBuilder(ir.IRBuilder):
         src = self._emitter._large_copy_source(value, ptr, self.block)
         if src is None:
             if align is None and _in_packed_struct(ptr):
-                align = 1   # AGAST #1918
+                align = 1   #
             return super().store(value, ptr, align=align)
         return self._emitter._emit_large_copy(self, ptr, src, value.type)
 
@@ -613,7 +613,7 @@ class _SretAwareBuilder(ir.IRBuilder):
             # between a returned literal's load and here, in other blocks.
             # A first-class `store %T` of the load would send clang -O2's
             # SROA/InstCombine superlinear, so copy the value as it was AT
-            # the load (#3692's snapshot) into the sret slot instead.
+            # the load (a snapshot) into the sret slot instead.
             snapshot = self._snapshot_large_load(value, "ret.tmp")
             em._emit_large_copy(self, dest, snapshot, value.type)
         else:
@@ -628,7 +628,7 @@ SYSCALL_WRITE_HARLAND = 0x102
 SYSCALL_EXIT_LINUX = 60
 SYSCALL_EXIT_HARLAND = 0x201
 
-# A buffered print's line capacity (AGAST #5054): a line this long or
+# A buffered print's line capacity: a line this long or
 # shorter reaches its fd in one write; a longer one in LINE_CAP-byte writes,
 # as ritzlib.fmt.line's LINE_CAP.
 LINE_CAP = 256
@@ -642,12 +642,12 @@ def defines_body(item: rast.Item, source_file: Optional[str],
     have bodies; items from other files are declared (external linkage).
     Not a fn in `cached_fn_names`: its cached IR is spliced in afterwards.
     """
-    # `fn ... = extern` (AGAST #1900): defined in another object, so
+    # `fn ... = extern`: defined in another object, so
     # declared exactly as an imported definition is.
     if getattr(item, 'is_decl', False):
         return False
-    # A generated `E.from` (§10.4) is every object's own, as an instance is
-    # (AGAST #4609): two files' enums `E` each generate one, and one symbol
+    # A generated `E.from` (§10.4) is every object's own, as an instance is:
+    # two files' enums `E` each generate one, and one symbol
     # for both handed one file's discriminants to the other.
     if getattr(item, 'generated', False) and source_file is not None:
         return getattr(item, 'name', None) not in cached_fn_names
@@ -680,7 +680,7 @@ def emits_definition(item: rast.Item, source_file: Optional[str],
 
 # Defined beside the import resolver's other llvmlite-free helpers: the
 # resolver's twin-type rename hashes it too, where llvmlite may be absent
-# (the builder image, #4959).
+# (the builder image).
 symbol_file_key = module_interface.symbol_file_key
 
 
@@ -721,12 +721,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Target triple configuration
         self.target = target
         self.target_os = target_os
-        # AGAST #3738: the span new allocas carry (see frame_too_large).
+        # the span new allocas carry (see frame_too_large).
         self._emit_span: Optional[rast.Span] = None
         self.is_freestanding = target.endswith('-none-elf') or '-none-' in target
-        # --stack-protector (AGAST #2590); see _add_stack_protector.
+        # --stack-protector; see _add_stack_protector.
         self.stack_protector = False
-        # --no-red-zone (AGAST #4308); see _add_no_red_zone.
+        # --no-red-zone; see _add_no_red_zone.
         self.no_red_zone = False
 
         # LLVM types - integers
@@ -744,56 +744,56 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.module: Optional[ir.Module] = None
         self.builder: Optional[ir.IRBuilder] = None
         self.current_fn: Optional[ir.Function] = None
-        # #1444: (value, its expr, slot type, slot words) of the value being
+        # (value, its expr, slot type, slot words) of the value being
         # assigned, checked by _convert_type when it truncates that value.
         self._assign_narrowing = None
-        # #1444: id(phi) -> (phi, its arms before an if/match merge widened them).
+        # id(phi) -> (phi, its arms before an if/match merge widened them).
         # And id(BinOp or literal arm) -> (width, unsigned) of the assignment /
-        # argument / fn-tail slot it feeds (#4164: the arm needs the sign).
+        # argument / fn-tail slot it feeds (the arm needs the sign).
         self._slot_ctx_widths: Dict[int, Tuple[int, bool]] = {}
         self._int_merges: Dict[int, Tuple[ir.Value, list]] = {}
 
         # Symbol tables
         self.locals: Dict[str, Tuple[ir.AllocaInstr, ir.Type]] = {}  # name -> (alloca, type)
         self.params: Dict[str, Tuple[ir.Value, ir.Type]] = {}  # name -> (value, type)
-        # AGAST #2025: name -> the slot a large-struct `let` lives in.
+        # name -> the slot a large-struct `let` lives in.
         self._let_slots: Dict[str, ir.Value] = {}
-        # AGAST #2441: names whose address the current function takes; a
+        # names whose address the current function takes; a
         # `let` among them gets one slot (see _scan_let_addresses).
         self._let_addr_at: Set[str] = set()
         self._let_addr_nested: Set[str] = set()
         self._let_addr_recv: Dict[str, Set[str]] = {}
-        # AGAST #2045: name -> incoming `*T` of a `name:& T` borrow param.
+        # name -> incoming `*T` of a `name:& T` borrow param.
         # A name is a borrow only while `locals[name]` still holds this
         # pointer (a shadowing `let`/`var` rebinds it to an alloca).
         self._mut_borrow_args: Dict[str, ir.Value] = {}
-        # Calls in the tail being emitted that resolved to a procedure
-        # (AGAST #2237, #2246): see _reject_missing_tail_value.
+        # Calls in the tail being emitted that resolved to a procedure:
+        # see _reject_missing_tail_value.
         self._procedure_calls: set = set()
-        # id -> expression whose value its statement or parent uses (AGAST
-        # #2255, #2260): see _reject_procedure_value. Holding the node keeps
+        # id -> expression whose value its statement or parent uses:
+        # see _reject_procedure_value. Holding the node keeps
         # its id from being reused by a later one.
         self._wanted_values: Dict[int, rast.Expr] = {}
-        # AGAST #2256: every used `match`/`if` arm, for `_emit_method_call`
+        # every used `match`/`if` arm, for `_emit_method_call`
         # (a method call's callee is known only as it is emitted).
         self._used_arms: Dict[int, rast.Expr] = {}
-        # AGAST #2094: the match / if nodes on the tail of a fn that declares
-        # a value. Its arms are not in _used_arms (#1429's carve-out), but
+        # the match / if nodes on the tail of a fn that declares
+        # a value. Its arms are not in _used_arms (the tail carve-out), but
         # their merge is returned, so it is used. Nodes are kept alive by the
         # AST, so their ids are not reused.
         self._tail_merge_ids: set = set()
-        # LARB R43 (#3384): the match / if nodes on the tails of a `return`,
+        # LARB R43: the match / if nodes on the tails of a `return`,
         # a fn tail or an argument whose slot is f32 / f64 -> that float
-        # type. They merge there as an annotated let's do (#2027).
+        # type. They merge there as an annotated let's do.
         self._float_slot_ids: Dict[int, ir.Type] = {}
-        # AGAST #2026: name -> SSA value of a small `let` (see _let_place).
+        # name -> SSA value of a small `let` (see _let_place).
         self._let_values: Dict[str, ir.Value] = {}
         # name -> SSA value of a match binding, immutable as a `let` is
         # (LANGUAGE_SPEC §8.2): emitter/patterns.py's _bind_arm_name.
         self._arm_values: Dict[str, ir.Value] = {}
         self.functions: Dict[str, Tuple[ir.Function, rast.FnDef]] = {}
         self.constants: Dict[str, Tuple[int, ir.Type]] = {}  # name -> (value, type)
-        # What a local may not be named: binder_names.module_values (AGAST #2407).
+        # What a local may not be named: binder_names.module_values.
         self._module_values: Dict[str, str] = {}
         self.const_arrays: Dict[str, Tuple[ir.GlobalVariable, ir.Type]] = {}  # name -> (gvar, type)
         # LARB R60: struct and enum consts, lowered to read-only data (kept in
@@ -802,26 +802,26 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._lowering_const_data: Set[str] = set()
         # name -> declared Ritz type of a scalar const. The LLVM type in
         # self.constants drops signedness, so without this a `const M: u8 =
-        # 200` was widened with sext (200 -> -56) at its use sites (#2170).
+        # 200` was widened with sext (200 -> -56) at its use sites.
         self.const_ritz_types: Dict[str, rast.Type] = {}
         # The evaluator over those two maps, built on first use and dropped
-        # by `_define_const` whenever either changes (AGAST #6265).
+        # by `_define_const` whenever either changes.
         self._const_eval: Optional[ConstEvaluator] = None
         self.globals: Dict[str, Tuple[ir.GlobalVariable, ir.Type]] = {}  # name -> (gvar, type)
         self.extern_fns: Dict[str, ir.Function] = {}
-        # AGAST #1736: IR function -> struct type it returns via sret, and
+        # IR function -> struct type it returns via sret, and
         # live `load %T, slot` results of sret calls (keyed by id()) that may
         # still be retargeted at their destination.  Keyed by the function
-        # object, not its name: a private fn's symbol carries its file
-        # (AGAST #1858), while `fn.name` here was the logical name.
+        # object, not its name: a private fn's symbol carries its file,
+        # while `fn.name` here was the logical name.
         self._sret_fns: Dict[ir.Function, ir.Type] = {}
-        # AGAST #1739: IR function -> {logical param index: %T} of its large
+        # IR function -> {logical param index: %T} of its large
         # by-value struct params, passed `%T* byval(%T) align 8`.
         self._byval_fns: Dict[ir.Function, Dict[int, ir.Type]] = {}
         self._sret_results: Dict[int, tuple] = {}
         self.struct_types: Dict[str, ir.BaseStructType] = {}  # name -> LLVM struct type
         self.struct_fields: Dict[str, List[Tuple[str, rast.Type]]] = {}  # name -> [(field_name, type)]
-        # name -> defining file, for the types the compiler builds itself (AGAST #5484).
+        # name -> defining file, for the types the compiler builds itself.
         self.struct_source: Dict[str, str] = {}
         # name -> its declaration's token hash (ritz_ast decl_key).
         self.type_decl_keys: Dict[str, int] = {}
@@ -833,9 +833,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.has_returned = False
         self.main_fn_def: Optional[rast.FnDef] = None
         self.in_test_fn = False  # True when emitting a [[test]] function
-        # AGAST #1869: True when emitting a [[test_helper]] function.
+        # True when emitting a [[test_helper]] function.
         self.in_test_helper = False
-        # AGAST #2137: name -> the FnDef a bare call to that name reaches
+        # name -> the FnDef a bare call to that name reaches
         # (first declaration wins, as in _declare_function), for the
         # [[must_use]] check.
         self._fn_defs_by_name: Dict[str, rast.FnDef] = {}
@@ -843,7 +843,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # known only as _emit_method_call resolves it, which then applies
         # the [[must_use]] check (_reject_discarded_method).
         self._discarded_method_calls: Set[int] = set()
-        # AGAST #1869: id(operand expr) -> its already-emitted value, while
+        # id(operand expr) -> its already-emitted value, while
         # _emit_assert lowers `a OP b` (see _emit_expr's first lines), or a
         # `for` reaches its place from one (_for_reached_from).
         self._emitted_operands: Dict[int, ir.Value] = {}
@@ -851,25 +851,25 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # id(value) -> (value, the expression it last came from): `_convert_type`
         # reports where a value was written, and most of its callers don't say.
         self._value_origin: Dict[int, Tuple[ir.Value, rast.Expr]] = {}
-        # AGAST #3332: id(match arm value) -> (value, unsigned), read while the
+        # id(match arm value) -> (value, unsigned), read while the
         # arm's bindings are in scope. The float merge converts the arm after
         # they are gone, and a u32 payload `x` then read as signed.
         self._arm_unsigned: Dict[int, Tuple[ir.Value, bool]] = {}
-        # Ids of the tails about to land in a `*u8` slot (#2341).
+        # Ids of the tails about to land in a `*u8` slot.
         self._ptr_tails: Set[int] = set()
         # Ids of the matches being emitted whose value nothing reads: their
         # `if` arm bodies join no phi (_emit_unread).
         self._unread_matches: Set[int] = set()
-        # AGAST #3225: id(arithmetic node) -> (bits, unsigned) of the integer
+        # id(arithmetic node) -> (bits, unsigned) of the integer
         # slot it lands in directly, or None (_register_slot_arith).
         self._slot_arith: Dict[int, Optional[Tuple[int, bool]]] = {}
-        # AGAST #2261: what the method call being emitted has already
+        # what the method call being emitted has already
         # evaluated, by id(expr): its receiver and the operands of a place.
         self._evaluated_once: Dict[int, ir.Value] = {}
         # How the `m[k]` an address is being taken of is used (§7.8): "read" for
         # `@`, else a mutable use's spelling. None outside one.
         self._index_use: Optional[str] = None
-        self._deref_use_now: Optional[str] = None   # §7.7's use of a place (#3015)
+        self._deref_use_now: Optional[str] = None   # §7.7's use of a place
         self._assert_val_fn: Optional[ir.Function] = None
         self._assert_site_gvars = None
         self._assert_file_consts: Dict[str, ir.Value] = {}
@@ -890,28 +890,28 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # The flag is set to 1 when variable is initialized, checked before dropping
         self.drop_flags: Dict[int, ir.AllocaInstr] = {}
         # Per-field drop flags of bindings a field is moved out of (a partial
-        # move, AGAST #2171): id(binding slot) -> {field name: i1 flag}. The
+        # move): id(binding slot) -> {field name: i1 flag}. The
         # binding's drop glue drops such a field only while its flag is set.
         self.field_drop_flags: Dict[int, Dict[str, ir.AllocaInstr]] = {}
         # A `let` of a move-only type has no alloca; its value is spilled to
         # one for the drop. name -> that slot, for clearing its flag on a
-        # move (AGAST #2157).
+        # move.
         self._let_drop_slots: Dict[str, ir.AllocaInstr] = {}
         # Per open drop scope: the _let_drop_slots entries it shadowed.
         self._let_drop_saved: List[List[Tuple[str, Optional[ir.AllocaInstr]]]] = []
         # Per open loop (parallel to loop_stack): len(drop_scope_stack) at
         # the loop, so break/continue drop only the scopes inside it.
         self._loop_drop_depth: List[int] = []
-        # Move-only temporaries nobody owns (AGAST #2161): one frame per
+        # Move-only temporaries nobody owns: one frame per
         # statement being emitted (and per loop / `if` condition), each a
         # list of (slot, drop flag, ritz type, seq). The frame drops at its end.
         self._temp_frames: List[List[Tuple[ir.AllocaInstr, ir.AllocaInstr, rast.Type, int]]] = []
         # A `return` drops bindings, `defer`s and pending temporaries
-        # together, newest first (AGAST #4304). They live in two stacks, so
+        # together, newest first. They live in two stacks, so
         # each entry carries the sequence number it was registered with;
         # _emit_drop_for_all_scopes merges by it. Per function.
         self._drop_seq = 0
-        # `@<call>` passed straight to a call (AGAST #3050): while its
+        # `@<call>` passed straight to a call: while its
         # address is taken, the call's value is spilled to a slot rather
         # than refused (TempPlace). One list per call being emitted: the
         # slots lent to it, which drop as soon as it returns.
@@ -928,7 +928,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Enum types: name -> (LLVM struct type, list of Variant objects)
         # Enum layout: { i8 tag, [max_size x i8] data }
         self.enum_types: Dict[str, Tuple[ir.BaseStructType, List[rast.Variant]]] = {}
-        # AGAST #4574: enum name -> its representation type's name (`i32`)
+        # enum name -> its representation type's name (`i32`)
         # for an `enum E: <int>`.  Such an enum is laid out as `{ iN }`
         # holding the variant's discriminant; one without a repr keeps its
         # `{ i8 }` index tag.
@@ -936,7 +936,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Variant to enum mapping: variant_name -> enum_name
         # Used to resolve variant constructors like Some(x) -> Option_i32
         self.variant_to_enum: Dict[str, str] = {}
-        # AGAST #2039: variant_name -> the non-generic user enums declaring
+        # variant_name -> the non-generic user enums declaring
         # it, each name once (the same enum reached twice through an import
         # cycle is one enum, as in ritz1; ritz0's resolver loads a module once,
         # so the dedupe is defensive).  Two or more make a bare use of the
@@ -997,20 +997,19 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         return SourceError(message, span or self._emit_span)
 
     # Widths of the built-in integer types, for contextual literal typing.
-    # AGAST #1396.
     _INT_TYPE_WIDTHS = {
         'i8': 8, 'u8': 8, 'i16': 16, 'u16': 16, 'i32': 32, 'u32': 32,
         'i64': 64, 'u64': 64,
     }
 
-    # Operators congruent mod 2**width (LARB R73, AGAST #4219): a value path
+    # Operators congruent mod 2**width (LARB R73): a value path
     # through them carries the slot's width down to an if / match. `/`, `%`
     # and `>>` are not, nor is a comparison or a logical operator; the
     # wrapping `+%` forms share `op` with `+` and are excluded by
     # `BinOp.wrapping` (they are congruent, but outside R73's list and not
     # expressible in ritz1).
     _CONGRUENT_BINOPS = frozenset({'+', '-', '*', '&', '|', '^', '<<'})
-    # The unary operators congruent mod 2**width (AGAST #4584): negation and
+    # The unary operators congruent mod 2**width: negation and
     # bitwise not. ritz1's narrow_congs_fit descends the same two.
     _CONGRUENT_UNOPS = frozenset({'-', '~'})
 
@@ -1098,7 +1097,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if isinstance(node, rast.BinOp):
                 qualifying.add(id(node))
                 if node.op == '>>':
-                    # AGAST #2360: the slot's type stops here. `>>` is not
+                    # the slot's type stops here. `>>` is not
                     # congruent mod 2**width, so its left operand's high bits
                     # come down into the result, and narrowing `(a << 4)` in
                     # `let r: u8 = (a << 4) >> 4` would give that expression
@@ -1115,7 +1114,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 congruent = (node.op in self._CONGRUENT_BINOPS
                              and not node.wrapping
                              and tail in ('root', 'arm', 'cong'))
-                # AGAST #4219: only the left operand of `<<` is a value at
+                # only the left operand of `<<` is a value at
                 # the slot's width; its right operand is a shift count.
                 left_tail = 'cong' if congruent else None
                 right_tail = (None if node.op == '<<' else left_tail)
@@ -1123,7 +1122,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 stack.append((node.right, right_tail))
             elif isinstance(node, rast.UnaryOp):
                 # `-(x + 1)` is still consumed at the declared width.
-                # AGAST #4584: `-` and `~` are congruent mod 2**width like
+                # `-` and `~` are congruent mod 2**width like
                 # `+ - *` (the low bits of `-v` / `~v` are a function of v's
                 # low bits alone), so a value path carries the slot's width
                 # through them to an if / match: `let x: i32 = -match c` with
@@ -1271,7 +1270,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         width = other.type.width
         unsigned = self._int_shape(other_expr, True)[1]
         if not self._int_literal_fits(lit_val, width, unsigned):
-            # A folded operand (#4082) that doesn't fit stays the i64 it was.
+            # A folded operand that doesn't fit stays the i64 it was.
             if shift or self._untyped_int_literal(lit_expr) is None:
                 return left, right
             name = f"{'u' if unsigned else 'i'}{width}"
@@ -1317,7 +1316,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         Returns the adjusted `(left, right)` pair, or None to leave the
         existing widening path untouched.
         """
-        # An assignment's or argument's slot (#1444, `_int_slot_context`)
+        # An assignment's or argument's slot (`_int_slot_context`)
         # names its own nodes and width; otherwise the declared type in scope.
         slot = self._slot_ctx_widths.get(id(expr))
         want = slot[0] if slot is not None else None
@@ -1341,7 +1340,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return None
 
         # A left literal of `>>` is an `i64` (spec §7.4), never the slot's
-        # type (AGAST #2360): `let r: u8 = 64 >> a` is a narrowing, not a u8
+        # type: `let r: u8 = 64 >> a` is a narrowing, not a u8
         # shift. A literal count may still take the slot's width, because the
         # count's type has no say in the result.
         if expr.op == '>>' and lit_left is not None:
@@ -1420,7 +1419,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         This mirrors the type checker's inference but is used during emission
         when no explicit type annotation is provided.
         """
-        # `E.V` / `E.V(...)`: an enum value (drop tracking, AGAST #2161).
+        # `E.V` / `E.V(...)`: an enum value (drop tracking).
         if isinstance(expr, (rast.Field, rast.MethodCall)) and getattr(self, "move_types", None) is not None:
             variant_ty = self.move_types.variant_value_type(
                 expr, lambda n: n in self.locals or n in self.params)
@@ -1434,7 +1433,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 return self.ritz_types[expr.name]
             if expr.name in self.constants:
                 return self.const_ritz_types.get(expr.name)
-            # AGAST #3034: a fn named as a value. Without this an
+            # a fn named as a value. Without this an
             # un-annotated `let f = inc` recorded no type, so `f(2)` missed
             # the indirect-call path and was "Unknown function: f".
             if expr.name not in self.locals and expr.name not in self.params:
@@ -1443,12 +1442,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         elif isinstance(expr, rast.BinOp):
             # A comparison is a bool whatever its operands are: typed as its
             # left operand, `{n > 0}` dispatched to `Display for i64` with an
-            # `i1` and printed garbage (AGAST #4577). `and` / `or` need no
+            # `i1` and printed garbage. `and` / `or` need no
             # case: their left operand is already a bool.
             if expr.op in self._ASSERT_CMP_OPS:
                 return rast.NamedType(expr.span, 'bool')
             # Other binary ops inherit type from left operand, unless it's a literal
-            # that takes the right one's type (LARB R21, #3112): `2 * x` is x's.
+            # that takes the right one's type (LARB R21): `2 * x` is x's.
             if (expr.op in self._INT_ARITH_OPS and expr.op not in ('<<', '>>')
                     and self._literal_operand_value(expr.left) is not None
                     and self._literal_operand_value(expr.right) is None):
@@ -1458,7 +1457,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             inner_type = self._infer_ritz_type(expr.operand)
             # `@x` is the RERITZ spelling of `&x` (and `@&x` of `&mut x`):
             # without them `let p = @pair` recorded p as a Pair, so
-            # `sizeof(p)` was sizeof(Pair) (AGAST #2124).
+            # `sizeof(p)` was sizeof(Pair).
             if expr.op in ('&', '@') and inner_type:
                 return rast.PtrType(expr.span, inner_type, mutable=False, shared=expr.op == '@')
             elif expr.op in ('&mut', '@&') and inner_type:
@@ -1468,7 +1467,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 # `*r` of an `@T` / `@&T` is the T it refers to (LARB R9), as for
                 # a `*T`: without RefType here `let p = *r` with `r: @*[3]S` kept
                 # r's reference type, and `p[i]` was refused as "one value, not a
-                # buffer" (AGAST #2557).
+                # buffer".
                 if isinstance(inner_type, (rast.PtrType, rast.RefType)):
                     return inner_type.inner
             return inner_type
@@ -1476,7 +1475,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             # Look up function return type from self.functions
             if isinstance(expr.func, rast.Ident):
                 fn_name = expr.func.name
-                # AGAST #1879: a value-returning memory builtin returns the
+                # a value-returning memory builtin returns the
                 # pointee type of its pointer argument.
                 if (fn_name in MEM_BUILTINS and fn_name not in
                         ('volatile_store', 'atomic_store', 'fence') and expr.args):
@@ -1509,7 +1508,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     base_type = base_type.inner
                 elif isinstance(base_type, rast.RefType):
                     base_type = base_type.inner
-                # A tuple's element: the binding owns it (AGAST #2244).
+                # A tuple's element: the binding owns it.
                 base_type = self.move_types.resolve(base_type)
                 if self._array_len_of(expr) is not None:
                     return rast.NamedType(expr.span, 'i64', [])
@@ -1525,7 +1524,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                         for fname, ftype in self.struct_fields[struct_name]:
                             if fname == expr.field:
                                 return ftype
-                        # Not S's own: T's, through `Deref` (§7.7, #3015).
+                        # Not S's own: T's, through `Deref` (§7.7).
                         target = self._deref_target(struct_name)
                         if isinstance(target, rast.NamedType) and target.name in self.struct_fields:
                             for fname, ftype in self.struct_fields[target.name]:
@@ -1540,11 +1539,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 return self._slice_ritz_type(expr.expr)
             base_type = self._infer_ritz_type(expr.expr)
             if base_type:
-                # `b[i]` on `b: A` with `type A = [4]u8` is a u8 (AGAST #2365).
+                # `b[i]` on `b: A` with `type A = [4]u8` is a u8.
                 # Unresolved, `A` is a NamedType, the element came back None and
                 # the emitter read it signed: 200 compared as -56.
                 base_type = resolve_alias_in(base_type, self.type_aliases)
-                # A reference to a Vec auto-derefs on index (AGAST #1968), so
+                # A reference to a Vec auto-derefs on index, so
                 # `d[i]` on `d: @Vec<T>` is a T, mirroring _emit_index.
                 if (isinstance(base_type, rast.RefType)
                         and self._vec_elem_type(base_type.inner) is not None):
@@ -1552,16 +1551,16 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 # `v[i]` on a Vec<T> lowers to vec_get$T, whose LLVM return
                 # type (i8/i16/...) carries no signedness. Without the element
                 # type here, `v[i] as i64` on a Vec<u8> used sext (200 -> -56)
-                # and comparisons/div/shr were signed (AGAST #1979).
+                # and comparisons/div/shr were signed.
                 elem = self._vec_elem_type(base_type)
                 if elem is not None:
                     return elem
                 if isinstance(base_type, rast.ArrayType):
                     return base_type.inner
                 if isinstance(base_type, (rast.PtrType, rast.RefType)):
-                    # AGAST #2330, LARB R9: through a pointer to an array, `p[i]` is
-                    # the element.  This said `[N]T`, so `p[1] = 300` into a `*[3]u8`
-                    # met no slot and stored 44.
+                    # LARB R9: through a pointer to an array, `p[i]` is
+                    # the element, not `[N]T`: else `p[1] = 300` into a `*[3]u8`
+                    # would meet no slot and store 44.
                     pointee = resolve_alias_in(base_type.inner, self.type_aliases)
                     if isinstance(pointee, rast.ArrayType):
                         return pointee.inner
@@ -1605,12 +1604,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         mistake, and #3347's words name it.
         """
         if 'String' not in self.struct_types:
-            # AGAST #3347: ritz1's let_check_string_lit gives the same words.
+            # ritz1's let_check_string_lit gives the same words.
             raise EmitError(STRING_LIT_NO_IMPORT, expr.span)
         raise EmitError(string_lit_not_string(expr.value), expr.span)
 
-    # Note: _emit_span_string_literal (s"...") was removed in AGAST #98 —
-    # bare StringLit now emits a StrView (same { ptr, len } shape) via
+    # There is no _emit_span_string_literal (s"..."):
+    # bare StringLit emits a StrView (same { ptr, len } shape) via
     # _emit_strview_string_literal below.
 
     def _emit_strview_string_literal(self, expr: rast.StringLit) -> ir.Value:
@@ -1633,11 +1632,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Get the StrView struct type
         # StrView is: { ptr: *u8, len: i64 }
         if expr.as_span:
-            # A `Span<u8>` slot (AGAST #3353), registered StrView or not.
+            # A `Span<u8>` slot, registered StrView or not.
             strview_type = self._u8_span_struct(expr.span)
         else:
-            # StrView is built in: without ritzlib.strview, the built-in one
-            # (AGAST #3580). A bare `{ ptr, len }` here had no struct name, so
+            # StrView is built in: without ritzlib.strview, the built-in one.
+            # A bare `{ ptr, len }` here had no struct name, so
             # `let s: Span<u8> = v` from a `v: StrView` slipped every check.
             strview_type = self._ensure_strview_type()
 
@@ -1731,8 +1730,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if is_float_ty:
             return ir.Constant(ty, float(value))
         if isinstance(ty, ir.PointerType):
-            # `N as *T`: the address N; 0 is null (AGAST #1539: ritz0 used to
-            # write null for every integer).
+            # `N as *T`: the address N; 0 is null (null for
+            # every integer would be wrong).
             if value == 0:
                 return ir.Constant(ty, None)
             return ir.Constant(ir.IntType(64), value).inttoptr(ty)
@@ -1775,7 +1774,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             ty = self._ritz_type_to_llvm(var_def.type)
             ritz_ty = var_def.type
         elif var_def.value is not None:
-            # LARB R38 (AGAST #3374): a global's type is written where it is
+            # LARB R38: a global's type is written where it is
             # declared, never read off its initializer (§4.3).
             raise self._untyped_global_error(var_def)
         else:
@@ -1785,14 +1784,14 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         gvar = ir.GlobalVariable(self.module, ty, name=var_def.name)
 
         # Check if this variable is from the current source file or imported.
-        # `extern var` (AGAST #1879) is defined in another object even here.
+        # `extern var` is defined in another object even here.
         is_from_current_file = self._should_emit_body(var_def) and not var_def.is_extern
 
         if is_from_current_file:
             # This is a definition: default (external) linkage, pub or not.
             # Don't set "external" explicitly: LLVM treats that as a
             # declaration without an initializer.  A private var is not
-            # internal (AGAST #5045): a generic fn's instance is emitted in
+            # internal: a generic fn's instance is emitted in
             # the module that instantiates it, and reads its own file's
             # private globals from there.  Module-level var names are unique
             # across the program (import resolution refuses a duplicate), so
@@ -1803,16 +1802,16 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             # Set initializer for definitions
             if var_def.value is not None:
                 if (folded := self._fold_scalar_global_init(var_def.value)) is not None:
-                    # `5`, `-1`, `~0`, `'A'`, `-0.75`, `null`, `4096 as *u8`
-                    # (AGAST #3027, #1539), written in the global's own type.
+                    # `5`, `-1`, `~0`, `'A'`, `-0.75`, `null`, `4096 as *u8`,
+                    # written in the global's own type.
                     gvar.initializer = self._global_init_constant(var_def, ty, *folded)
                 elif ty == self.i1 and (bit := self._fold_bool_global_init(var_def.value)) is not None:
-                    # AGAST #3009: `true`, `false`, and `not` of one, as ritz1's
+                    # `true`, `false`, and `not` of one, as ritz1's
                     # global_init_fold folds them: the i1 0/1 a bool global is.
                     gvar.initializer = ir.Constant(ty, bit)
                 elif ty != self.i1 and self._fold_bool_global_init(var_def.value) is not None:
                     # `var g: i32 = true`: bool_rules' message, located at the
-                    # initializer, as ritz1 gives it (AGAST #3027).
+                    # initializer, as ritz1 gives it.
                     kind = (bool_rules.POINTER if isinstance(ty, ir.PointerType)
                             else bool_rules.FLOAT if isinstance(ty, (ir.FloatType, ir.DoubleType))
                             else bool_rules.INTEGER)
@@ -1836,7 +1835,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.ritz_types[var_def.name] = ritz_ty
 
     # =========================================================================
-    # Constant initialisers (LANGUAGE_SPEC §4.3, LARB R60 / R75, AGAST #3479)
+    # Constant initialisers (LANGUAGE_SPEC §4.3, LARB R60 / R75)
     # =========================================================================
     #
     # One rule for a const's value and a global var's initialiser: a literal
@@ -1879,7 +1878,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     and llvm_type.pointee == self.i8):
                 return self._const_str_ptr(expr.value)
             if isinstance(expr, rast.Cast):
-                # `4096 as *u8`: the address (AGAST #1539); 0 is null.
+                # `4096 as *u8`: the address; 0 is null.
                 addr = self._const_evaluator().try_evaluate(expr.expr)
                 if addr is not None:
                     if addr == 0:
@@ -2085,7 +2084,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             elem_type = strview_ty
         else:
             if not isinstance(llvm_type, ir.ArrayType):
-                # The type as the source spells it (AGAST #4665), as ritz1
+                # The type as the source spells it, as ritz1
                 # says it: LLVM's `i8` is a u8 or an i8.
                 raise self._err(f"Const array '{name}' must have array type, "
                                 f"got {self._show_type(ritz_type)}", value.span)
@@ -2121,7 +2120,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             elif is_ptr_array:
                 elements = [self._const_ptr_table_elem(name, 0, value.value, elem_type)] * value.count
             elif isinstance(elem_type, ir.BaseStructType):
-                # AGAST #3946: LANGUAGE_SPEC §3.3. Worded as ritz1's
+                # LANGUAGE_SPEC §3.3. Worded as ritz1's
                 # const_struct_fill_error, at the fill's value.
                 raise EmitError(
                     f"const '{name}': a struct table can't be a fill `[v; N]`: "
@@ -2241,7 +2240,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         return ir.Constant(target_type, field_constants)
 
     # The field types a const struct-array element lowers, as ritz1's
-    # emit_const_field_value does (AGAST #3651, #3670).
+    # emit_const_field_value does.
     _CONST_INT_FIELD_TYPES = frozenset(
         ('i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64', 'bool'))
 
@@ -2296,7 +2295,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return self._const_init_variant(expr, named, llvm_type, refuse_variant)
         if isinstance(ritz_type, rast.ArrayType) and isinstance(ritz_type.size, int):
             # Each element lowers as a field of the inner type: for `[N][M]T`
-            # that's a `[M]T`, one dimension down (AGAST #4175).
+            # that's a `[M]T`, one dimension down.
             if not isinstance(expr, rast.ArrayLit) or len(expr.elements) != ritz_type.size:
                 refuse(f"is not an array literal of {ritz_type.size} elements")
             const_name, index, path = field_of
@@ -2525,7 +2524,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         # One name can be emitted more than once in a compile: the file
         # being compiled's own private const, and an imported file's legacy
-        # private view of the same name (AGAST #5478).  Deckard's four
+        # private view of the same name.  Deckard's four
         # private `OBJECTS_DIR` consts hit this, and llvmlite rejected the
         # second identical global name (DuplicatedNameError).  Both names
         # are internal — a reader reaches a const through `const_strviews`
@@ -2840,7 +2839,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         # Drops need the move checker's marks (Ident.moves_binding: clear the
         # binding's drop flag there) whether or not the caller checked
-        # ownership (AGAST #2157); `--no-check-ownership` skips only errors.
+        # ownership; `--no-check-ownership` skips only errors.
         if not getattr(module, 'moves_annotated', False):
             MoveChecker().check(module)
         self.move_types = MoveTypes(module)
@@ -2879,8 +2878,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         # Alias targets are needed by the struct bodies below: a field typed
         # `*Pair<Id>` (a specialization substituting T = Pair<Id>) must lower
-        # to Pair$u32, so the generic-name suffix must already see `Id`
-        # (AGAST #2049).
+        # to Pair$u32, so the generic-name suffix must already see `Id`.
         for item in module.items:
             if isinstance(item, rast.TypeAlias):
                 self.type_aliases[item.name] = item.target
@@ -2955,7 +2953,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     self._pending_const_data[item.name] = item
                 else:
                     # `-1`, `2 + 3`, `K * 2`, `-1 as i64`, ...: folded once
-                    # every literal const is known (AGAST #2150).
+                    # every literal const is known.
                     const_exprs.append((item, ty))
             elif isinstance(item, rast.VarDef):
                 self._refuse_drop_const(item)
@@ -2965,7 +2963,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._fold_scalar_consts(const_exprs)
         self._alias_const_strviews(strview_aliases)
         # After every scalar const is folded, so `var g: i32 = MAX` reads
-        # MAX's value even when MAX is declared later or derived (#3702),
+        # MAX's value even when MAX is declared later or derived,
         # and before the globals, which may name any const (LARB R60).
         for item in const_arrays:
             self._emit_const_array(item.name, item.type, item.value)
@@ -3016,12 +3014,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if getattr(self, 'test_mode', False):
             self._emit_test_table(module)
 
-        # Fuzz mode (AGAST #5230): the `[[fuzz]]` table that the ritzunit
+        # Fuzz mode: the `[[fuzz]]` table that the ritzunit
         # fuzz driver, linked in as `main`, iterates.
         if getattr(self, 'fuzz_mode', False):
             self._emit_fuzz_table(module)
 
-        # Bench mode (AGAST #5249): the `[[bench]]` table that the ritzunit
+        # Bench mode: the `[[bench]]` table that the ritzunit
         # bench driver, linked in as `main`, iterates.
         if getattr(self, 'bench_mode', False):
             self._emit_bench_table(module)
@@ -3041,17 +3039,17 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._emit_instance_callees()
 
         # Emit memset if we used the llvm.memset intrinsic (needed for -nostdlib
-        # linking).  --no-runtime too (AGAST #1326): build.py compiles every
+        # linking).  --no-runtime too: build.py compiles every
         # module that way, and a module with no ritzlib memset in its link
         # failed with `undefined reference to memset`.  The helper is weak, so
         # ritzlib.str's memset or another module's copy coexists with it.
         if hasattr(self, '_memset_fn'):
             self._emit_memset_function()
 
-        # AGAST #2306: no dead large-aggregate load reaches clang.
+        # no dead large-aggregate load reaches clang.
         self._drop_dead_large_loads()
 
-        # AGAST #3653: a struct a fn-type parameter takes by value is defined
+        # a struct a fn-type parameter takes by value is defined
         # before the struct holding that fn type, or clang refuses it.
         type_order.order_identified_types(self.module.context)
 
@@ -3067,10 +3065,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # functions. See _add_alignstack_to_all_functions.
         ir_str = self._add_alignstack_to_all_functions(ir_str)
 
-        # AGAST #201: every ODR definition in its own comdat, for COFF.
+        # every ODR definition in its own comdat, for COFF.
         ir_str = _add_odr_comdats(ir_str)
 
-        # AGAST #1736: functions calling ISA-extension intrinsics declare
+        # functions calling ISA-extension intrinsics declare
         # the CPU features those intrinsics need.
         ir_str = _add_intrinsic_target_features(ir_str)
 
@@ -3188,12 +3186,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # 2. Have @"funcname"(...) format
         # 3. Not already have alignstack (add_attrs skips adding a second)
         # Pattern: start of line, define, type, @"name"(...), attrs, !dbg or {
-        # The parameter list may itself contain parens: `sret(%T)` (#1736).
+        # The parameter list may itself contain parens: `sret(%T)`.
         # Group 2 is the bare attributes llvmlite prints there (sspstrong,
-        # noredzone, noinline, ...). AGAST #4308: the pattern used to need
-        # `)` directly before `{`/`!dbg`, so any such attribute made the
-        # define silently miss both of ours; with --stack-protector that was
-        # every function in harland.
+        # noredzone, noinline, ...). The pattern needs no
+        # `)` directly before `{`/`!dbg`: else any such attribute made the
+        # define silently miss both of ours (with --stack-protector,
+        # every function in harland).
         pattern = (r'^(define [^\n]+@"[^"]+"' + _IR_PARAMS
                    + r')((?: [a-z][a-z0-9_]*(?:\(\d+\))?)*)(\s*)(!dbg|\{)')
 
@@ -3207,7 +3205,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         ir_str = re.sub(pattern, add_attrs, ir_str, flags=re.MULTILINE)
 
-        # "no-builtins" on declarations too (AGAST #1917). The attribute on
+        # "no-builtins" on declarations too. The attribute on
         # definitions only covers what a function's body may become; LLVM's
         # InferFunctionAttrs pass recognises a *declaration* by name, through
         # TLI built from the declaration's own attributes. An imported
@@ -3274,8 +3272,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 if item.name == 'main':
                     has_async_main = True
 
-        # Declared fns, for the type of an untyped `let y = f(x)` (AGAST #3762).
-        # Methods and enums too: a poll source's `Option<T>` (AGAST #4604).
+        # Declared fns, for the type of an untyped `let y = f(x)`.
+        # Methods and enums too: a poll source's `Option<T>`.
         fn_sigs = DeclSigs.of_module(module)
 
         # Second pass: transform async functions
@@ -3286,7 +3284,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     # Pass async_functions so await can recognize calls to async fns
                     sm = generate_state_machine(item, self.async_functions, fn_sigs)
 
-                    # AGAST #3726: the generated items belong to the async
+                    # the generated items belong to the async
                     # fn's own file.  Without its `source_file` an imported
                     # async fn's constructor and poll fn read as this file's
                     # and were defined in every importer (duplicate symbols
@@ -3314,8 +3312,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                         new_items.append(sm.poll_fn)
 
                 except (UntypedAsyncLocal, AsyncLoweringError) as e:
-                    # A source error, located at the `let` (AGAST #3762) or
-                    # the await it can't place (#3727).
+                    # A source error, located at the `let` or
+                    # the await it can't place.
                     raise EmitError(str(e), e.span) from None
                 except Exception as e:
                     # Fall back to keeping original function if transformation fails
@@ -3660,7 +3658,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._require_payload_count(variant_name, variant, args, call_span)
 
         # Allocate stack space for the enum
-        # AGAST #1734: in the entry block, so a ctor in a loop body
+        # in the entry block, so a ctor in a loop body
         # reuses one slot instead of growing the stack every iteration.
         enum_alloca = self.builder._entry_alloca(enum_type, f"{variant_name}.alloca")
 
@@ -3810,7 +3808,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         elif isinstance(expr, rast.Ident):
             # Unit variant without parens.  Its span locates a name the
             # slot's enum doesn't declare: `return Block` in an
-            # `Option<i32>` fn is refused at `Block` (AGAST #4656).
+            # `Option<i32>` fn is refused at `Block`.
             return self._emit_enum_variant_constructor_for_type(expr.name, [], enum_type_name, expr.span)
         else:
             # Fallback to regular expression emission
@@ -3921,7 +3919,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if isinstance(ret_ll, (ir.FloatType, ir.DoubleType)):
             self._mark_float_tails(ret_ll, value)
         # So is the expected type: `return Span.empty()` in a let's arm takes
-        # the fn's T, not the let's (AGAST #2296).
+        # the fn's T, not the let's.
         saved = self.expected_ritz_type
         self.expected_ritz_type = self.current_fn_def.ret_type
         try:
@@ -3947,7 +3945,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._require_payload_count(variant_name, variant, args, call_span)
 
         # Allocate stack space for the enum
-        # AGAST #1734: in the entry block, so a ctor in a loop body
+        # in the entry block, so a ctor in a loop body
         # reuses one slot instead of growing the stack every iteration.
         enum_alloca = self.builder._entry_alloca(enum_type, f"{variant_name}.alloca")
 
@@ -3992,13 +3990,13 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         for method in impl_block.methods:
             # Mangle name: Type_method, with the type declaration's key so two
-            # unrelated types of one name keep distinct symbols (AGAST #5484).
+            # unrelated types of one name keep distinct symbols.
             mangled_name = self._method_symbol(impl_block.type_name, method)
-            # R36's revisit (#4294): `impl Display for Span<u8>` names one
+            # R36's revisit: `impl Display for Span<u8>` names one
             # instantiation.  A receiver of that type is spelled `Span$u8`
             # by inference, so register the method under both keys.  Its
-            # symbol is the instance's, `Span$u8_eq`, as ritz1 spells it
-            # (AGAST #4684): the matrix links ritz0's ritzlib objects into
+            # symbol is the instance's, `Span$u8_eq`, as ritz1 spells it:
+            # the matrix links ritz0's ritzlib objects into
             # ritz1's programs, and `Span_eq` would also clash with a second
             # instantiation's impl in the same trait file.
             impl_type = impl_block.impl_type
@@ -4024,8 +4022,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             # Preserve source_file for separate compilation
             if hasattr(method, 'source_file'):
                 mangled_method.source_file = method.source_file
-            # The method as declared, for its visibility (AGAST #3416) and,
-            # when `pub`, its external linkage (#3495, _declare_function).
+            # The method as declared, for its visibility and,
+            # when `pub`, its external linkage (_declare_function).
             mangled_method.declared_method = method
             # Declare the mangled function
             self._declare_function(mangled_method)
@@ -4052,7 +4050,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     continue
 
                 # The name _register_impl declared (`Span$u8_eq` for a
-                # concrete instantiation's trait impl, #4684).
+                # concrete instantiation's trait impl).
                 mangled_name = self.method_lookup.get(
                     (type_name, method.name),
                     self._method_symbol(type_name, method))
@@ -4071,7 +4069,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     mangled_method.is_monomorphized = True
                 # The field paths the move checker saw it move out of a
                 # binding: without them no field gets a drop flag, and
-                # `return self.v` leaves `self` dropping `v` (AGAST #2263).
+                # `return self.v` leaves `self` dropping `v`.
                 mangled_method.field_moves = getattr(method, 'field_moves', set())
                 self._emit_function_body(mangled_method)
 
@@ -4134,10 +4132,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # The method lookup stores (type_name, method_name) -> mangled_fn_name
         return self.method_lookup.get((type_name, 'drop'))
 
-    # AGAST #1755: `let` bindings live in self.params (SSA values) and `var`
+    # `let` bindings live in self.params (SSA values) and `var`
     # bindings in self.locals (allocas). Neither map is block-scoped, and
     # Ident lookup tries self.locals first, so a `var v` anywhere earlier in
-    # the function used to hide every later `let v`. That included a
+    # the function would hide every later `let v`, including a
     # sibling-branch `let v`:
     #
     #     if c
@@ -4171,7 +4169,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             self._bind_let_slot(name, slot, ty)
             return
         if val.type == ty and self._let_address_is_taken(name, ty):
-            # AGAST #2441, LARB R9: a binding has one address for as long as
+            # LARB R9: a binding has one address for as long as
             # it lives. As an SSA value, each `@x` (and each `self: *T`
             # receiver) spilled the `let` to a fresh alloca, so two `@x`
             # differed and a write through a `*T` holding one was lost.
@@ -4734,7 +4732,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if isinstance(ty, rast.PtrType):
                 return 'raw'
             if isinstance(place, rast.UnaryOp):
-                # `*h` on a `h:& T` borrow of a non-pointer T is `h` (#2972).
+                # `*h` on a `h:& T` borrow of a non-pointer T is `h`.
                 inner = base
                 while isinstance(inner, rast.Grouped):
                     inner = inner.expr
@@ -4904,7 +4902,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             self.drop_scope_stack[-1].append((name, alloca, ritz_type, self._drop_seq))
             self.drop_flags[id(alloca)] = flag_alloca
             # A flag per field path the function moves out of a binding of
-            # this name (AGAST #2171, #2232); set whenever it is initialised.
+            # this name; set whenever it is initialised.
             moves = getattr(self.current_fn_def, 'field_moves', None) or ()
             fields = {f: self._new_drop_flag(f"{name}.{f}")
                       for n, f in sorted(moves) if n == name}
@@ -4927,7 +4925,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             self.builder.position_before(first_non_alloca)
         else:
             self.builder.position_at_end(entry_block)
-        # Positioned in the entry block above, so never in a loop (AGAST #3661).
+        # Positioned in the entry block above, so never in a loop.
         flag_alloca = self.builder.alloca(self.i1, name=f"{name}.drop_flag")
         self.builder.store(ir.Constant(self.i1, 0), flag_alloca)
         self.builder.position_at_end(current_block)
@@ -4996,7 +4994,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             self._set_let_drop_slot(name, None)
             return
         if self._is_let_slot(name):
-            # A #2025/#2441 slot: dropped in place, writes through `@x` and all.
+            # A let slot: dropped in place, writes through `@x` and all.
             slot = val = self.locals[name][0]
         else:
             slot = self._alloca_in_entry_block(val.type, f"{name}.drop")
@@ -5048,11 +5046,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if alloca_id in self.drop_flags:
             flag_alloca = self.drop_flags[alloca_id]
             self.builder.store(ir.Constant(self.i1, 1), flag_alloca)
-        # A new value owns all of its fields again (AGAST #2171).
+        # A new value owns all of its fields again.
         for flag in self.field_drop_flags.get(alloca_id, {}).values():
             self.builder.store(ir.Constant(self.i1, 1), flag)
 
-    # --- sret (AGAST #1736; see the note above _SretAwareBuilder) -----------
+    # --- sret (see the note above _SretAwareBuilder) -----------
 
     def _sret_struct_type(self, ret_type: ir.Type) -> Optional[ir.Type]:
         """`ret_type` if a function returning it should do so via sret.
@@ -5091,7 +5089,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         `callconv` is a `[[callconv]]` value (AGAST #1879); llvmlite gives
         every direct call of the function the same convention."""
-        # AGAST #1739: large by-value struct params become `%T* byval(%T)`.
+        # large by-value struct params become `%T* byval(%T)`.
         byval = {i: t for i, t in enumerate(param_types)
                  if self._sret_struct_type(t) is not None}
         phys_params = [ir.PointerType(t) if i in byval else t
@@ -5143,7 +5141,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         type: what _byval_params_of answers for a named fn (AGAST #1739)."""
         byval = {}
         for i, p in enumerate(fn_type.params):
-            if i in fn_type.lent:   # a `:& T` slot is a plain `*T` (#3034)
+            if i in fn_type.lent:   # a `:& T` slot is a plain `*T`
                 continue
             ty = self._sret_struct_type(self._ritz_type_to_llvm(p))
             if ty is not None:
@@ -5195,7 +5193,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         """`fn`'s logical return type (the struct, for an sret function)."""
         return self._sret_type_of(fn) or fn.function_type.return_type
 
-    # --- large struct copies (AGAST #1732) ----------------------------------
+    # --- large struct copies ----------------------------------
 
     def _large_copy_source(self, value, ptr, block):
         """The pointer to copy from, if `store value, ptr` is a large copy.
@@ -5312,7 +5310,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             b.position_before(block.terminator)
             self._emit_large_copy(b, slot, tmp, val.type)
             return
-        b.store(val, slot)   # e.g. a struct literal, still first-class (#1741)
+        b.store(val, slot)   # e.g. a struct literal, still first-class
 
     def _retarget_sret_result(self, value, dest, before_terminator=False) -> bool:
         """Make the sret call that produced `value` write into `dest`.
@@ -5633,14 +5631,14 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         """Declare an external function in the LLVM module, so it can be
         linked with external object files."""
         param_types = [self._ritz_type_to_llvm(p.type) for p in extern.params]
-        # A procedure has one lowering, extern or defined (AGAST #4625): the
+        # A procedure has one lowering, extern or defined: the
         # i32 with a dummy return that _declare_function gives `fn f()`. A
         # module whose closure holds both `extern fn f()` (harland's
         # cycle-breaking externs) and `fn f()`'s body takes the first
         # declaration's type, so a `void` extern turned the body's
         # `ret i32 0` into invalid IR. The caller discards the i32, so a C
         # or asm `void` callee is still called correctly. `-> void` is the
-        # same procedure (#4652): _ret_llvm lowers both spellings.
+        # same procedure: _ret_llvm lowers both spellings.
         ret_type = self._ret_llvm(extern.ret_type)
 
         fn_type = ir.FunctionType(ret_type, param_types)
@@ -5648,8 +5646,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Actually declare the extern function in the LLVM module
         # This allows linking with external assembly/object files.
         # extern_fns keeps the logical fn_type; the declaration is sret for a
-        # large struct return (AGAST #1736), matching its definition.
-        self._refuse_huge_byval(extern.params, param_types)   # AGAST #3668
+        # large struct return, matching its definition.
+        self._refuse_huge_byval(extern.params, param_types)   #
         fn = self._new_function(extern.name, ret_type, param_types, extern.callconv)
         fn.linkage = 'external'
 
@@ -5840,8 +5838,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         param_types = [self._param_to_llvm_type(p) for p in fn_def.params]
         ret_type = self._ret_llvm(fn_def.ret_type)
 
-        self._refuse_huge_byval(fn_def.params, param_types)   # AGAST #3668
-        # AGAST #1736: large struct returns become an sret parameter.
+        self._refuse_huge_byval(fn_def.params, param_types)   #
+        # large struct returns become an sret parameter.
         fn = self._new_function(fn_def.name, ret_type, param_types,
                                 fn_def.get_attr_value('callconv'))
 
@@ -5851,25 +5849,25 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Exception: When no_runtime is set (separate compilation), all functions are external
         #            since other modules may need to call them
         # A `pub` impl method is exported as a `pub fn` is: its copy's
-        # `declared_method` holds the visibility (AGAST #3416).  ritzlib's
-        # `impl String` (AGAST #3495) is called from other objects, and ritz1
+        # `declared_method` holds the visibility.  ritzlib's
+        # `impl String` is called from other objects, and ritz1
         # already exports impl methods.
         #
-        # AGAST #1858: in separate compilation a private free fn keeps its
+        # in separate compilation a private free fn keeps its
         # external linkage but its symbol carries its defining file (below):
         # two files' private `be16`s are two symbols, not one defined twice.
         # Internal linkage was the tempting fix and is wrong: a generic's
         # instance is emitted in the object of the file that instantiates it,
         # and its body may call its own module's private helper, which is in
-        # that module's object (AGAST #3906).  Moving the symbol keeps the
+        # that module's object.  Moving the symbol keeps the
         # call resolvable.  A method's symbol carries its defining file too
-        # (_method_symbol, AGAST #5484): two unrelated types of one name may
+        # (_method_symbol): two unrelated types of one name may
         # both define `m`, and a trait impl's method is called from other
         # objects without `pub` (Drop's drop at another file's scope end).
         is_pub = fn_def.is_pub or getattr(
             getattr(fn_def, 'declared_method', None), 'is_pub', False)
         #
-        # AGAST #4608: a runtime-linked compile (a test file's harness) keeps
+        # a runtime-linked compile (a test file's harness) keeps
         # its own private fns internal, but one it only declares (another
         # file's, called by that file's generic's instance emitted here) is
         # defined by that file's `--no-runtime` object under its file's
@@ -5908,7 +5906,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # [[naked]] implies noinline (as clang does): the body is asm that does
         # its own `ret`, followed by `unreachable`. Inlined (-O2), that `ret`
         # returns from the caller and the code after the call is deleted as
-        # unreachable (AGAST #1917). Inline hints are ignored on a naked fn.
+        # unreachable. Inline hints are ignored on a naked fn.
         if fn_def.has_attr('naked'):
             fn.attributes.add('noinline')
         elif fn_def.has_attr('inline'):
@@ -5925,7 +5923,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         # For freestanding targets (kernel mode), disable the red zone:
         # interrupts would clobber it.  The stack protector is off unless
-        # --stack-protector asks for it (_add_stack_protector, AGAST #2590).
+        # --stack-protector asks for it (_add_stack_protector).
         if self.is_freestanding:
             fn.attributes.add('noredzone')
 
@@ -6034,7 +6032,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         try:
             fn = self._emit_function_body_inner(fn_def)
         except EmitError as error:
-            # An instance's error names where it was instantiated (#4844).
+            # An instance's error names where it was instantiated.
             raise add_notes(error, fn_def)
         finally:
             self.ritz_types = saved_ritz_types
@@ -6052,7 +6050,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         ret_type = self._ret_llvm(fn_def.ret_type)
 
         # A generic's instance is emitted in every object that uses it, so
-        # each object's copy is its own: internal (AGAST #4609).  It was
+        # each object's copy is its own: internal.  It was
         # linkonce_odr, one copy kept for the program, but its name says
         # only which type *name* it is for: two types `Box` of two files
         # (§15.3) each have a `pick$Box`, and the linker kept one for both.
@@ -6060,8 +6058,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             fn.linkage = 'internal'
         # A compiler-generated fn (`E.from`, LANGUAGE_SPEC §10.4) is defined
         # in every module that declares or imports E (defines_body): each
-        # object's own copy, internal, as an instance's (AGAST #4609).  It
-        # was weak_odr (#2160), one body kept for every enum of its name.
+        # object's own copy, internal, as an instance's.  It
+        # was weak_odr, one body kept for every enum of its name.
         elif getattr(fn_def, 'generated', False):
             fn.linkage = 'internal'
 
@@ -6103,7 +6101,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._drop_seq = 0
         self.simd_expected_type = None  # Clear SIMD type context from previous function
         self.expected_ritz_type = None  # Expected Ritz type of the value being emitted
-        self._literal_ctx_nodes = set()  # AGAST #1396: BinOps consumed at that type
+        self._literal_ctx_nodes = set()  # BinOps consumed at that type
 
         # [[naked]] functions have special semantics:
         # - No prologue/epilogue generated by LLVM
@@ -6139,7 +6137,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             is_ref_type = isinstance(param.type, rast.RefType)
 
             if idx in byval:
-                # AGAST #1739: a large by-value struct arrives `byval`: `arg`
+                # a large by-value struct arrives `byval`: `arg`
                 # points at the callee's own copy, so it IS the param's slot.
                 # No alloca, and no first-class `store %T %arg`.
                 self.locals[param.name] = (arg, byval[idx])
@@ -6188,11 +6186,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if not self.has_returned and not self.builder.block.is_terminated:
             self._reject_missing_tail_value(fn_def)
             if fn_def.body.expr:
-                # A fn that returns nothing discards its tail (AGAST #2137).
+                # A fn that returns nothing discards its tail.
                 if fn_def.ret_type is None:
                     self._reject_discarded_tail(fn_def.body.expr)
-                # AGAST #1435: operands in the tail are consumed even though
-                # the tail itself is not treated as one (#1429's carve-out,
+                # operands in the tail are consumed even though
+                # the tail itself is not treated as one (the tail carve-out,
                 # hence consumed=False). The tail is no statement, so
                 # `_reject_valueless_if` never sees it.
                 offender = self._find_valueless_if(fn_def.body.expr, consumed=False)
@@ -6204,7 +6202,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 # Check if we're returning a local variable - it should be moved, not dropped
                 exclude_var = None
                 # A procedure's tail binding isn't returned: it stays owned
-                # and drops with its scope (AGAST #2253).
+                # and drops with its scope.
                 if fn_def.ret_type is not None and isinstance(fn_def.body.expr, rast.Ident):
                     var_name = fn_def.body.expr.name
                     if var_name in self.locals:
@@ -6220,30 +6218,30 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 expected_enum_name = self._resolve_enum_type_name(fn_def.ret_type, ret_type)
                 self._procedure_calls = set()
                 # The tail's temporaries (and a procedure's tail value, which
-                # goes nowhere, AGAST #2253) drop at the `ret`, before the
+                # goes nowhere) drop at the `ret`, before the
                 # defers: this frame is registered last, and
                 # _emit_drop_for_all_scopes drops what is live newest first
-                # (§13.6 then §13.7, AGAST #2854, #4304).  The frame is
+                # (§13.6 then §13.7).  The frame is
                 # cleared with the fn's state (`_temp_frames.clear()`).
                 self._temp_frames.append([])
                 self._literal_into_slot(fn_def.ret_type, fn_def.body.expr)
                 self._float_slot(fn_def.ret_type, fn_def.body.expr)
-                # AGAST #4112: the tail lands in the fn's return slot (§13),
+                # the tail lands in the fn's return slot (§13),
                 # so `Span.empty()` there takes its T from `-> Span<T>`, as
                 # after `return`.  A procedure's tail lands nowhere.
                 saved_tail_expected = self.expected_ritz_type
                 self.expected_ritz_type = fn_def.ret_type
                 try:
                     if fn_def.ret_type is None and isinstance(fn_def.body.expr, rast.If):
-                        # A procedure's tail if/else is a statement (#4070).
+                        # A procedure's tail if/else is a statement.
                         last_val = (self._emit_if(fn_def.body.expr, discard=True)
                                     or ir.Constant(self.i32, 0))
                     elif self._is_range_index(fn_def.body.expr):
-                        # AGAST #2877: a Vec slice as a `-> Span<T>` tail is
+                        # a Vec slice as a `-> Span<T>` tail is
                         # a view, as after `return`.
                         last_val = self._emit_for_slot(fn_def.body.expr, fn_def.ret_type)
                     else:
-                        # #1444: the tail is a `return`, so it gets the #1396
+                        # the tail is a `return`, so it gets the
                         # literal context a `return` gets: `8 << (k & 3)` in a
                         # `-> i32` fn shifts at i32 either way.
                         with self._int_slot_context(fn_def.ret_type, fn_def.body.expr):
@@ -6254,7 +6252,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     self.expected_ritz_type = saved_tail_expected
                 self._reject_missing_tail_value(
                     fn_def, lambda e: id(e) in self._procedure_calls)
-                # AGAST #3205: every arm of the tail left by `return` (`0 =>
+                # every arm of the tail left by `return` (`0 =>
                 # return A.V(7)`), so we sit in its dead merge block and the
                 # tail's value is the match's dummy `i32 0`.  Converting that
                 # to a data-carrying enum emitted `ret i32 0` in a `-> A` fn.
@@ -6274,11 +6272,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 # because only this site knows whether the value is wanted:
                 # the dummy made an ill-typed `let v = match ...` in VALUE
                 # position compile clean and silently evaluate to 0.
-                # AGAST #1321 (angelo font.ritz ensure_cmap is the procedure
-                # case); see test_match_mixed_type_arms.py for both directions.
+                # A procedure tail is the exception;
+                # see test_match_mixed_type_arms.py for both directions.
                 if has_no_value(last_val):
                     if fn_def.ret_type is not None and isinstance(last_val, NoValue):
-                        raise last_val.why or MatchHasNoValue(last_val.span)  # #1357
+                        raise last_val.why or MatchHasNoValue(last_val.span)  #
                     if fn_def.ret_type is not None:
                         raise EmitError(
                             f"function '{display_name(fn_def.name)}' declares a return type "
@@ -6303,21 +6301,19 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 # A procedure's tail is discarded (LANGUAGE_SPEC §5.1, LARB
                 # R69): a bool there (a call, or a statement match whose arms
                 # store one beside `_ => pass`) isn't converted into the
-                # dummy return, which refused it as "bool as an integer"
-                # (AGAST #3491).
+                # dummy return, which refused it as "bool as an integer".
                 if not self._declares_value(fn_def) and last_val.type == self.i1:
                     self._emit_drop_for_all_scopes(exclude_var)
                     self.builder.ret(ir.Constant(ret_type, 0))
                     return fn
-                # #4199: `-> f64` with tail `p` emitted `ret double %p`.
+                # `-> f64` with tail `p` emitted `ret double %p`.
                 self._reject_pointer_into_float(last_val, ret_type, fn_def.body.expr)
                 last_val = self._convert_type(last_val, ret_type, fn_def.body.expr)
                 # A fn with no declared return type is a procedure: its tail
                 # expression is evaluated for effect only. _convert_type
                 # silently no-ops on aggregates, so without this check a
-                # struct-valued tail (e.g. `self.entries.pop()`) was emitted
-                # as `ret %Struct` in an i32 function — invalid IR (AGAST
-                # #1321, angelo cache.ritz evict_lru).
+                # struct-valued tail (e.g. `self.entries.pop()`) would be emitted
+                # as `ret %Struct` in an i32 function — invalid IR.
                 if not self._declares_value(fn_def) and last_val.type != ret_type:
                     self._emit_drop_for_all_scopes(exclude_var)
                     self.builder.ret(ir.Constant(ret_type, 0))
@@ -6333,7 +6329,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             # Every path already returned: an `if`/`else` or `match` whose
             # arms all diverge leaves us in its dead merge block, perhaps
             # holding dead statements. Nothing reaches it, but LLVM needs a
-            # terminator (AGAST #2485, #2271).
+            # terminator.
             self.builder.unreachable()
 
         return fn
@@ -6886,7 +6882,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         """
         # We need to emit this as raw IR text since llvmlite doesn't support naked functions
         # This will be appended after the module is stringified
-        # One entry path (docs/V1_ABI_CLEANUP.md, AGAST #200): every `main`
+        # One entry path (docs/V1_ABI_CLEANUP.md): every `main`
         # is called as `main(argc, argv, envp)`. A user's `fn main() -> i32`
         # ignores the registers (SysV); every other main is reached through
         # the adapter main_abi.py adds.
@@ -6923,7 +6919,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # so envp = argv + (argc+1)*8. Harland passes argc/argv/envp in
         # RDI/RSI/RDX already.
         #
-        # envp is also stored in `__ritz_envp` (AGAST #3737), which
+        # envp is also stored in `__ritz_envp`, which
         # ritzlib.os.env reads first: /proc/self/environ is closed to a
         # process that isn't dumpable.  Same as the runtime/*.ll shims.
         self._define_ritz_envp()
@@ -7150,7 +7146,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         """
         saved_expected_enum = getattr(self, '_expected_enum_name', None)
         self._expected_enum_name = None
-        # The statement's temporaries drop at its end (AGAST #2161).
+        # The statement's temporaries drop at its end.
         self._temp_frames.append([])
         try:
             if isinstance(stmt, rast.AssignStmt) and stmt.op is not None:
@@ -7165,13 +7161,13 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 self._drop_temp_frame(frame)
             return result
         except TempPlace as exc:
-            # `mk().x = 1`: the store is lost with the temporary (AGAST #2518).
+            # `mk().x = 1`: the store is lost with the temporary.
             if isinstance(stmt, rast.AssignStmt) and exc.call is temp_root(stmt.target):
                 raise EmitError(ref_rules.STORE_INTO_TEMP, stmt.target.span) from None
             raise
         except TypeError as exc:
-            # AGAST #1384. #1366 gave call-argument mismatches a location by
-            # wrapping `_emit_call`; stores were never covered, and stores are
+            # Call-argument mismatches get a location by
+            # wrapping `_emit_call`; stores are not covered that way, and stores are
             # where the workspace's remaining anonymous diagnostics come from
             # (`projects/http`, `projects/tempest`). There are 90 distinct
             # `builder.store` call sites in this file, so the location is
@@ -7256,7 +7252,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         name = expr.func.name
         if name in self.locals:
             return   # a local fn pointer, not the fn of that name
-        # AGAST #1395 (LANGUAGE_SPEC §16.2): a bare call to an async fn only
+        # (LANGUAGE_SPEC §16.2): a bare call to an async fn only
         # builds its future.  Dropped, nothing runs -- not even when the body
         # has no await, which is the case that read as "callable synchronously".
         if name in self.async_functions:
@@ -7580,20 +7576,20 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             )
 
     # ------------------------------------------------------------------
-    # format_into(sink, "...") -- AGAST #1824
+    # format_into(sink, "...")
     # ------------------------------------------------------------------
     #
     # The literal is split exactly as print's (the parser builds the same
     # InterpString), and every piece -- literal text or a formatted value --
     # is appended with one call to `sink.push_bytes(data: Span<u8>)`,
     # resolved the way a method call on the sink's type would be.
-    # `Vec<u8>.push_bytes` (the impl method #4537 moved off `vec_push_bytes`)
+    # `Vec<u8>.push_bytes` (the impl method, not `vec_push_bytes`)
     # still takes `(data, len)`, and that shape is still accepted.
     #
     # A value is formatted into a stack buffer by two module-internal
     # helpers, @__ritz_fmt_int and @__ritz_fmt_strlen, which ritz1 defines
     # identically (emitter_print.ritz). print / eprint format integers with
-    # the same @__ritz_fmt_int (_format_int_digits, AGAST #2128) and write
+    # the same @__ritz_fmt_int (_format_int_digits) and write
     # the digits with a syscall.
 
     def _emit_format_into(self, call: rast.Call):
@@ -7604,7 +7600,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 "the buffer and a string literal", span)
         sink_expr, lit = call.args
         if isinstance(lit, rast.CStringLit) and self._has_interp_placeholder(lit.value):
-            # #1374, as print: a c"..." placeholder would be appended verbatim.
+            # As print: a c"..." placeholder would be appended verbatim.
             raise EmitError(
                 "`c\"...\"` literals do not interpolate: the placeholder would "
                 "be appended verbatim. Use a plain string literal `\"...\"` "
@@ -7625,7 +7621,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         else:
             text = lit.value
             if isinstance(lit, rast.StringLit) and lit.print_value is not None:
-                text = lit.print_value   # `{{` -> `{` (AGAST #1913)
+                text = lit.print_value   # `{{` -> `{`
             parts, exprs = [text], []
 
         for i, part in enumerate(parts):
@@ -7656,8 +7652,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         fn, fn_def = self.functions[mangled]
         params = list(fn_def.params)
         ptys = self._fn_param_types(fn)
-        # Span is the protocol (AGAST #4555). The 3-arg form remains for
-        # Vec<u8>.push_bytes, which #4537 moved into the impl and left raw.
+        # Span is the protocol. The 3-arg form remains for
+        # Vec<u8>.push_bytes, an impl method that stays raw.
         span_sink = len(params) == 2 and self._is_u8_span(params[1].type)
         raw_sink = len(ptys) == 3 and ptys[2] == self.i64
         if not span_sink and not raw_sink:
@@ -7867,7 +7863,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 raise EmitError(interp_spec.not_printed_message(spec), lit.span)
 
     # ------------------------------------------------------------------
-    # Display dispatch (#202). `{x}` is `x.show(w)`, where `w` is the
+    # Display dispatch. `{x}` is `x.show(w)`, where `w` is the
     # implicit stdout Writer, or stderr's for eprint, or the one the
     # program passed to write/writeln. The compiler's primitive formatters
     # remain only as the fallback for a self-contained program that has no
@@ -7908,7 +7904,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                                   getattr(expr, "span", None))
 
     # ------------------------------------------------------------------
-    # A print builtin's value (AGAST #4962): every count a piece returns (a
+    # A print builtin's value: every count a piece returns (a
     # sink write's, or a Display/Debug method's) is checked as it comes
     # back, and the first negative one -- the -errno -- branches to the end
     # with it as the status. Nothing after it is written. The status is
@@ -8112,7 +8108,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         return got
 
     # ------------------------------------------------------------------
-    # Debug's auto-derive (#202): a struct with no `impl Debug` prints as
+    # Debug's auto-derive: a struct with no `impl Debug` prints as
     # `Name { field: value, ... }`, each field through its own Debug (a real
     # impl, an auto-derived one, or a scalar's intrinsic). A field the
     # compiler cannot print is the same located diagnostic the top level
@@ -8528,7 +8524,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             value = self.builder.load(value)
             ty = value.type
 
-        # Integers: decimal by Ritz signedness, via @__ritz_fmt_int (#2128).
+        # Integers: decimal by Ritz signedness, via @__ritz_fmt_int.
         if ty in (self.i8, self.i16, self.i32, self.i64):
             ptr, length = self._format_int_digits(value, expr)
             return self._sink_write_ptr(sink, ptr, length)
@@ -8542,7 +8538,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         # Other pointers print the NUL-terminated bytes they point at
         # (LANGUAGE_SPEC "other pointers"; ritz1's fmt_write_cstr). The scan
-        # is in bytes whatever the pointee: a `*Point` (AGAST #4585) used to
+        # is in bytes whatever the pointee: a `*Point` must not
         # load a whole `%Point` per step and `icmp` it against 0.
         elif isinstance(ty, ir.PointerType):
             if ty.pointee != self.i8:
@@ -8572,7 +8568,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         len_done = self.current_fn.append_basic_block("strlen.done")
 
         # Initialize length counter
-        len_ptr = self.builder._entry_alloca(self.i64, "strlen.len")  # AGAST #3661
+        len_ptr = self.builder._entry_alloca(self.i64, "strlen.len")  #
         self.builder.store(ir.Constant(self.i64, 0), len_ptr)
         self.builder.branch(len_loop)
 
@@ -8618,7 +8614,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 if self._emit_stmt(body_stmt):
                     break  # Block terminated (return/break/continue)
             # The body's trailing expression, as _emit_while's. It was
-            # dropped, so `unsafe` + `if c` + `break` never ran (AGAST #2248).
+            # dropped, so `unsafe` + `if c` + `break` never ran.
             self._emit_discarded_tail(stmt.body.expr)
         finally:
             # Restore previous state
@@ -8699,7 +8695,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 if reg:
                     clobbered.add(reg)
         # Never rsp / rbp (as ritz1); nor a register pinned to an output:
-        # LLVM would drop an `inout`'s tie to its input (AGAST #3425).
+        # LLVM would drop an `inout`'s tie to its input.
         clobbered -= {'rsp', 'rbp'} | {o.reg for o in outputs if o.reg}
         constraints += [f"~{{{reg}}}" for reg in self._ASM_REG_PARTS if reg in clobbered]
         constraints += ["~{memory}", "~{dirflag}", "~{fpsr}", "~{flags}"]
@@ -8934,19 +8930,19 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         # If both branches have values with different types, convert BEFORE branching
         target_type = None
-        # The arms as they were before the merge converted them (#1444).
+        # The arms as they were before the merge converted them.
         pre_merge = (then_value, else_value)
-        # A discarded if whose arm has no value (AGAST #4450: a statement
+        # A discarded if whose arm has no value (a statement
         # match ending the tail `else` of a procedure) merges nothing, so the
         # arms' types are not compared: reading that arm's type was an error.
         # Two valued arms are still compared when discarded, so a clash such
-        # as `if c then h() else q()` (f64 vs *u8) is still refused (#4199).
+        # as `if c then h() else q()` (f64 vs *u8) is still refused.
         valueless_arm = (has_no_value(then_value) or has_no_value(else_value)
                          or self._ends_in_procedure_call(if_expr.then_block)
                          or self._ends_in_procedure_call(if_expr.else_block))
         # A discarded if whose arms are a bool and something else (a unit
         # call's dummy i32 beside `s.push(c)`) merges nothing either: there
-        # is no slot for the bool to land in (AGAST #4924; ritz1 agrees).
+        # is no slot for the bool to land in (ritz1 agrees).
         bool_beside_other = (
             discard and not valueless_arm
             and then_value is not None and else_value is not None
@@ -8955,28 +8951,28 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if (then_value is not None and else_value is not None
                 and not (discard and valueless_arm) and not bool_beside_other):
             if then_value.type != else_value.type:
-                # A float-annotated initialiser fixes the merge type (#2027):
+                # A float-annotated initialiser fixes the merge type:
                 # by size alone, i64 vs f64 kept the THEN type and `if c then
                 # 0 else 1.5` truncated 1.5 to 1.
                 float_ty = self._float_merge_type(if_expr)
                 arm_types = (then_value.type, else_value.type)
                 # Unannotated, an int arm next to a float arm has no merge
                 # type: by size, i64 vs f64 kept the THEN type and truncated
-                # 1.5 to 1 (#2094).
+                # 1.5 to 1.
                 if float_ty is None:
                     self._reject_mixed_int_float_arms(if_expr, arm_types)
-                    # #4199: unannotated, by size `then 1.5 else p` merged
+                    # unannotated, by size `then 1.5 else p` merged
                     # at i8* too: a float arm makes it a float merge.
                     self._reject_pointer_beside_float([
                         (then_value, if_expr.then_block.expr),
                         (else_value, if_expr.else_block.expr)])
                 else:
-                    # #2093: by size, `then p else 1.5` merged at i8*.
+                    # by size, `then p else 1.5` merged at i8*.
                     self._reject_pointer_into_float(
                         then_value, float_ty, if_expr.then_block.expr)
                     self._reject_pointer_into_float(
                         else_value, float_ty, if_expr.else_block.expr)
-                # All-int arms convert too, each on its own (#3313): merged
+                # All-int arms convert too, each on its own: merged
                 # at i64 first, `if c then k else 1` (k: i32) was refused
                 # as a lossy i64 -> f64.
                 if (float_ty is not None
@@ -8985,7 +8981,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     target_type = float_ty
                 # An f32 arm next to a float-literal arm merges at f32: the
                 # literal takes the other side's width (§7.5), so `if d > 0.0
-                # then x / d else 0.0` (x: f32) stays an f32 (AGAST #3802).
+                # then x / d else 0.0` (x: f32) stays an f32.
                 elif (then_value.type == self.f32
                         and isinstance(else_value.type, ir.DoubleType)
                         and self._float_literal_only(if_expr.else_block)):
@@ -9048,8 +9044,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             self._note_int_merge(phi, pre_merge)
             return phi
 
-        # One arm diverged (return/break/continue) and the other has a value
-        # (AGAST #1752): end_block's only predecessor is the surviving arm, so
+        # One arm diverged (return/break/continue) and the other has a value:
+        # end_block's only predecessor is the surviving arm, so
         # its value dominates the use. Returning None here bound 0 instead.
         if if_expr.else_block:
             if then_value is not None and else_value is None and else_terminated:
@@ -9203,7 +9199,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # This handles common case: for i in 0..count where count is i32
         loop_ty = start_val.type
         if start_val.type != end_val.type:
-            # AGAST #4080: an untyped literal bound takes the other bound's
+            # an untyped literal bound takes the other bound's
             # type when it fits, as a binary operator's literal operand does
             # (LARB R21): `for i in 1..n` with `n: i32` binds `i: i32`, as
             # `0..n` always did. One that doesn't fit widens, as below.
@@ -9212,7 +9208,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 loop_ty, start_val, end_val = adopted
             else:
                 # Otherwise widen the narrower bound to the larger type, by its
-                # own Ritz type as binary operators do (AGAST #3327): a u32
+                # own Ritz type as binary operators do: a u32
                 # start of 3000000000 zero-extends; an i32 of -3 sign-extends.
                 # The narrower bound is under 64 bits, hence `narrowed`.
                 if self._type_size(start_val.type) > self._type_size(end_val.type):
@@ -9226,7 +9222,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         loop_var = self._alloca_in_entry_block(loop_ty, stmt.var)
         self.builder.store(start_val, loop_var)
 
-        # AGAST #1636 / #3328: the range compares unsigned when a bound is
+        # the range compares unsigned when a bound is
         # unsigned, and the loop variable has that same type in the body, so
         # `j / 2` with `j = 1 << 63` is a udiv. Decided once, from the bounds
         # as they read before `j` is bound, so the two can't disagree.
@@ -9362,7 +9358,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         # Special-case bare identifiers that don't materialize through
         # `_emit_expr` (const arrays, global arrays, locals storing arrays).
-        # Locals first, as every other read (AGAST #2386): binder_names keeps a
+        # Locals first, as every other read: binder_names keeps a
         # local from taking a global's name, so the order can't change what is
         # read, but an order unique to this path is a trap.
         iter_val = None
@@ -9411,7 +9407,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                         elem_ty = src_elems[0].pointee
 
         if iter_kind is None or elem_ty is None:
-            # A user error, located at the iterable (AGAST #3007): `b.ptr` on a
+            # A user error, located at the iterable: `b.ptr` on a
             # `Box<H>` is the Box's own `*H` (LARB R17), and a `*H` is no
             # iterable.  A bare NotImplementedError escaped as a traceback.
             iter_ty_repr = iter_val.type if iter_val is not None else type(stmt.iter).__name__
@@ -9434,7 +9430,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.builder.branch(cond_block)
 
         prev_param = self.params.get(stmt.var)
-        # AGAST #1755: the element binding is a `let`, so it must also hide
+        # the element binding is a `let`, so it must also hide
         # a same-named `var` for the body, and give it back afterwards.
         prev_local = self.locals.get(stmt.var)
         prev_ritz = self.ritz_types.get(stmt.var) if stmt.var in self.ritz_types else None
@@ -9459,7 +9455,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             elem_ptr = self.builder.gep(arr_ptr, [ir.Constant(self.i32, 0), idx_val])
             elem_val = self.builder.load(elem_ptr)
         else:
-            # The element in place, `*(v.data + i)` (AGAST #4843): never the
+            # The element in place, `*(v.data + i)`: never the
             # by-value `Vec<T>.get`, whose body is refused for a move-only T.
             data_ptr_ptr = self.builder.gep(vec_ptr, [ir.Constant(self.i32, 0), ir.Constant(self.i32, 0)])
             data_ptr = self.builder.load(data_ptr_ptr)
@@ -9467,8 +9463,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             elem_val = self.builder.load(elem_ptr)
 
         self._bind_let(stmt.var, elem_val, elem_val.type)
-        # AGAST #2406: the binding's Ritz type, for signedness. Without it a
-        # u8 element widened with sext: `b as i32` was -56 for 200 (as #2170).
+        # the binding's Ritz type, for signedness. Without it a
+        # u8 element widened with sext: `b as i32` was -56 for 200.
         elem_ritz = self._for_elem_ritz_type(stmt.iter, iter_kind, vec_ptr, elem_ty)
         if elem_ritz is not None:
             self.ritz_types[stmt.var] = elem_ritz
@@ -9656,7 +9652,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return addr
         return self.builder.load(addr)
 
-    # AGAST #1869: comparison operators a failing assert reports both sides of.
+    # comparison operators a failing assert reports both sides of.
     _ASSERT_CMP_OPS = ('==', '!=', '<', '<=', '>', '>=')
 
     # __ritz_assert_val's `kind` argument. ritz1 passes the same numbers.
@@ -9729,7 +9725,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             head += f": left {cond_expr.op} right"
 
         if getattr(self, "is_freestanding", False):
-            # A kernel has no exit syscall and no fd 2 (AGAST #4607): the
+            # A kernel has no exit syscall and no fd 2: the
             # head line at the assert's own location goes to
             # ritz_platform_fatal, which adds the newline, in one call.  The
             # operand values and a helper's call site, which take a write
@@ -10012,7 +10008,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return None
         name, _, _, traits = info
         where = expr.bracket or expr.span
-        # `Pair$i64` is `Pair<i64>` in the source (AGAST #2847).
+        # `Pair$i64` is `Pair<i64>` in the source.
         refused = index_rules.message(traits, self._show_type(name), use)
         if refused is not None:
             raise EmitError(refused, where)
@@ -10055,13 +10051,13 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         place = self._struct_index(target, "m[k] = v")
         self._literal_into_slot(self._infer_ritz_type(place), value)
         # `*index_mut(@&m, k) = v`: `m`, `k` and `index_mut`, then `v`, as any
-        # `*f() = v` (LARB R61, AGAST #1740).
+        # `*f() = v` (LARB R61).
         ptr = self._emit_expr(place.operand)
         val = self._emit_expr(value)
         self.builder.store(self._convert_type(val, ptr.type.pointee, value), ptr)
         return True
 
-    # -- `.` through `Deref` / `DerefMut` (LANGUAGE_SPEC §7.7, LARB R17, #3015) --
+    # -- `.` through `Deref` / `DerefMut` (LANGUAGE_SPEC §7.7, LARB R17) --
     #
     # `s.f` is S's own field first. Otherwise, when S implements `Deref`, it's
     # T's field through the trait: `(*S_deref(@s)).f` for a shared use and
@@ -10124,7 +10120,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             ty = resolve_alias_in(ty.inner, self.type_aliases)
         if not isinstance(ty, rast.NamedType):
             return None
-        # A global keeps its type as written: `Wrap<H>` is `Wrap$H` (#3016).
+        # A global keeps its type as written: `Wrap<H>` is `Wrap$H`.
         name = mangle_generic_name(ty.name, ty.args) if ty.args else ty.name
         if name not in self.struct_fields or self._struct_has_field(name, expr.field):
             return None
@@ -10246,7 +10242,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             finally:
                 self._evaluated_once = outer
         else:
-            # The place (and its `deref_mut`), then `v`: LARB R61, AGAST #1740.
+            # The place (and its `deref_mut`), then `v`: LARB R61.
             self._literal_into_slot(self._infer_ritz_type(target), value)
             ptr = place()
             val = self._emit_into_array_slot(value, self._assign_slot(stmt))
@@ -10291,8 +10287,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         root = base.operand if deref else base
         if deref:
             self._refuse_deref_of_value(base)
-            # AGAST #3132: `(*p)[i]` with `*p` a scalar, `p: *i32` or `p:& *i32`:
-            # nothing to index, as `n[1]` (#2886).  A struct `*p` was _struct_index's.
+            # `(*p)[i]` with `*p` a scalar, `p: *i32` or `p:& *i32`:
+            # nothing to index, as `n[1]`.  A struct `*p` was _struct_index's.
             # The emitter raised a bare ValueError ("Cannot index type: i32").
             pointee = self._infer_ritz_type(base)
             if pointee is not None:
@@ -10300,19 +10296,19 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if (isinstance(pointee, rast.NamedType) and pointee.name in index_rules.SCALARS
                     and not isinstance(expr.index, rast.Range)):
                 raise EmitError(index_rules.needs_index(pointee.name), expr.bracket or expr.span)
-        # A name, or an element that is itself a Vec: `v[i][j]`, `p[i][j]` (#2442).
+        # A name, or an element that is itself a Vec: `v[i][j]`, `p[i][j]`.
         if not isinstance(root, (rast.Ident, rast.Index)):
             return self._index_through_pointer_value(expr, root, deref)
         ty = self._infer_ritz_type(root)
         if ty is not None:
             ty = resolve_alias_in(ty, self.type_aliases)
-        # An element that is a scalar has nothing to index (#2452), and nor does a
-        # scalar name, `n[1]` (#2886).  One that is a struct was _struct_index's, above.
+        # An element that is a scalar has nothing to index, and nor does a
+        # scalar name, `n[1]`.  One that is a struct was _struct_index's, above.
         if (not deref and isinstance(ty, rast.NamedType)
                 and ty.name in index_rules.SCALARS and not isinstance(expr.index, rast.Range)):
             raise EmitError(index_rules.needs_index(ty.name), expr.bracket or expr.span)
         # The value itself, `v[i]` on a Vec, Span or String local: the same place,
-        # `*(v.data + i)`, as through a pointer to it (#2442).  A slice keeps its own.
+        # `*(v.data + i)`, as through a pointer to it.  A slice keeps its own.
         # So does a value whose struct this module never declared, the bare
         # `{ ptr, i64 }` of `s.as_bytes()`: `.ptr` can't name a field of it.
         if not deref:
@@ -10326,7 +10322,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         inner = resolve_alias_in(ty.inner, self.type_aliases)
         path = self._buffer_field_path(inner)
         # One level out, `(*q)[i]` with `q` a `**Vec<T>`, `@*Vec<T>` or `@&*Vec<T>`:
-        # `*q` is the pointer to the Vec, so the place is `*((*q).data + i)` (#2331).
+        # `*q` is the pointer to the Vec, so the place is `*((*q).data + i)`.
         if (path is None and deref and isinstance(inner, (rast.PtrType, rast.RefType))
                 and not isinstance(expr.index, rast.Range)):
             outer = self._buffer_field_path(resolve_alias_in(inner.inner, self.type_aliases))
@@ -10334,13 +10330,13 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 return self._buffer_element(expr, base, outer)
         if path is None:
             # `let p = @x` is an `@T` too, and `let p = @&x` an `@&T`: PtrType's
-            # shared and mut_ref are how that shows (#2335, #2445).
+            # shared and mut_ref are how that shows.
             is_ref = isinstance(ty, rast.RefType) or ty.shared or ty.mut_ref
             if is_ref and not deref and not isinstance(inner, rast.ArrayType):
                 raise EmitError(array_rules.NOT_A_BUFFER, expr.span)
             # An element that's a `*T` over anything else is a raw buffer (R9):
             # `pv[i][j]` is the place `*(pv[i] + j)`, which every position lowers
-            # at stride T with `pv[i]` evaluated once (#2968, ritz1's #2887).
+            # at stride T with `pv[i]` evaluated once (as ritz1 does).
             if (not deref and isinstance(root, rast.Index)
                     and not isinstance(inner, rast.ArrayType)
                     and not isinstance(expr.index, rast.Range)):
@@ -10348,9 +10344,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                                     rast.BinOp(expr.span, '+', root, expr.index))
             # An element that's a `*[N]T` points at one array (R9): `pg[i][j]`
             # and `(*pg[i])[j]` are element j of it at stride T, the place
-            # `*((pg[i] as *T) + j)`, with `pg[i]` evaluated once, as above (#3000).
+            # `*((pg[i] as *T) + j)`, with `pg[i]` evaluated once, as above.
             # `*p` is a place, so `(*p)[i]` over a `*[N]T`, `@[N]T` or `@&[N]T` is
-            # `p[i]`, the same place `*((p as *T) + i)` (LARB R9, #2331).
+            # `p[i]`, the same place `*((p as *T) + i)` (LARB R9).
             if ((deref or isinstance(root, rast.Index)) and isinstance(inner, rast.ArrayType)
                     and not isinstance(expr.index, rast.Range)):
                 elem = rast.PtrType(expr.span, inner.inner, mutable=False)
@@ -10493,7 +10489,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         # LARB R61: base, then index.  A call base (`arr()[idx(1)]`,
         # `b.arr()[idx(1)]`) runs first; every route below re-emits it and
-        # gets this value back (AGAST #3562).
+        # gets this value back.
         if isinstance(expr.expr, (rast.Call, rast.MethodCall)):
             self._evaluate_once(expr.expr)
         index = self._emit_index_value(expr.index)
@@ -10561,7 +10557,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     return self.builder.load(ptr)
 
         # A String's `s[i]` is `String.get(@s, i)`.  A Vec's `v[i]` is the
-        # element in place, below (AGAST #4843).
+        # element in place, below.
         if isinstance(expr.expr, rast.Ident):
             name = expr.expr.name
             if name in self.ritz_types:
@@ -10570,7 +10566,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     type_name = base_ritz_type.name
 
                     # Handle String indexing: s[i] -> String_get(&s, i)
-                    # (AGAST #4533: the free `string_get` is gone; resolve the
+                    # (the free `string_get` is gone; resolve the
                     # impl method the way every other method call does.)
                     if type_name == 'String':
                         fn_name = self.method_lookup.get(('String', 'get'))
@@ -10591,7 +10587,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # `*(v.data + i)`.  An index is a place (LANGUAGE_SPEC, "`[]` sees
         # through one level"): it never calls the by-value `Vec<T>.get`, whose
         # body is refused for a move-only T, so `v[i].f` on a Vec of move-only
-        # elements failed inside gvec.ritz (AGAST #4843).  The move checker
+        # elements failed inside gvec.ritz.  The move checker
         # refuses a by-value read of a move-only element at the program's `[]`.
         inferred_base_type = self._infer_ritz_type(expr.expr)
         if isinstance(inferred_base_type, rast.NamedType):
@@ -10676,7 +10672,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 elem_ptr = self.builder.gep(data_ptr, [index])
                 return self.builder.load(elem_ptr)
 
-        # The array a call returns (`mka()[1]`, AGAST #3234): read from a
+        # The array a call returns (`mka()[1]`): read from a
         # spill, as a `let` array is above.
         if isinstance(base.type, ir.ArrayType) and isinstance(
                 expr.expr, (rast.Call, rast.MethodCall)):
@@ -10773,7 +10769,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Non-identifier receivers (e.g. `self.data[a..b]`, parameters, call
         # results): fall back to the inferred Ritz type.  Through one pointer
         # or reference only (R9 rule 5): behind a `**Vec` is a pointer, and
-        # stripping every level handed vec_slice the `*Vec` (AGAST #2521).
+        # stripping every level handed vec_slice the `*Vec`.
         base_type = self._infer_ritz_type(expr.expr)
         inferred = base_type
         if isinstance(inferred, (rast.PtrType, rast.RefType)):
@@ -10865,7 +10861,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
     def _emit_string_slice(self, expr: rast.SliceExpr) -> ir.Value:
         """Emit string slice: s[1:5] → String_slice(&s, 1, 5)."""
-        # AGAST #4533: the free fns are gone; use the impl methods.
+        # the free fns are gone; use the impl methods.
         fn_name = self.method_lookup.get(('String', 'slice'))
         if fn_name is None or fn_name not in self.functions:
             raise self._err("String slicing requires `impl String` with `slice` "
@@ -10888,7 +10884,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if end.type != self.i64:
                 end = self.builder.sext(end, self.i64)
         else:
-            # Get length via impl String's `len` (AGAST #4533).
+            # Get length via impl String's `len`.
             len_fn_name = self.method_lookup.get(('String', 'len'))
             if len_fn_name is None or len_fn_name not in self.functions:
                 raise self._err("String slicing requires `impl String` with "
@@ -10905,13 +10901,13 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if type_name.startswith('Vec$'):
             elem_type_name = type_name[4:]  # Strip "Vec$"
         elif base_ritz_type.args:
-            # An unmangled `Vec<T>`, as a built-in Option's `Some(x)` binds it
-            # (AGAST #2725): spell T as monomorph mangled vec_slice<T>.
+            # An unmangled `Vec<T>`, as a built-in Option's `Some(x)` binds it:
+            # spell T as monomorph mangled vec_slice<T>.
             elem_type_name = mangle_type_name(base_ritz_type.args[0])
         else:
             raise self._err("Vec type without element type")
 
-        # AGAST #4537: the free `vec_slice` / `vec_len` are gone; resolve the
+        # the free `vec_slice` / `vec_len` are gone; resolve the
         # impl methods the way every other method call does.
         fn_name = self.method_lookup.get((f"Vec${elem_type_name}", 'slice'))
         if fn_name is None or fn_name not in self.functions:
@@ -11081,7 +11077,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         saved_expected = self.expected_ritz_type
         expected = self._expected_array()
         element_type = expected.inner if isinstance(expected, rast.ArrayType) else None
-        # AGAST #2509: a constructor element builds the element's enum, as a
+        # a constructor element builds the element's enum, as a
         # typed `let` does. Variant names are global, so without this
         # `[Some(5), None]` into `[2]Option<i32>` built whichever Option
         # registered last (`Option$i64`) and llvmlite refused the insert.
@@ -11117,9 +11113,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if element_type is not None:
                 self._check_element_narrowing(element, val.type, elem_type, element_type)
             converted.append(self._convert_type(val, elem_type, element))
-        # AGAST #4656: an element no conversion brings to the element type
+        # an element no conversion brings to the element type
         # (a struct beside an integer) is refused at itself; llvmlite's
-        # insert_value used to raise a TypeError traceback with no position.
+        # insert_value would raise a TypeError traceback with no position.
         for i, (element, val) in enumerate(zip(expr.elements, converted)):
             if val.type != elem_type:
                 raise self._err(f"array literal element {i} is not the array's "
@@ -11189,7 +11185,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # 1. `store [65536 x i32] zeroinitializer, ptr` causes LLVM SelectionDAG to crash
         # 2. Even if it didn't crash, it would generate a huge store operation
         # Instead, we allocate and use memset which generates efficient code.
-        arr_alloca = self.builder._entry_alloca(arr_type, "fill.arr")  # AGAST #3661
+        arr_alloca = self.builder._entry_alloca(arr_type, "fill.arr")  #
 
         if is_zero_fill:
             # Use memset to zero the array (efficient O(1) IR)
@@ -11209,7 +11205,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 ptr = self.builder.bitcast(arr_alloca, self.i8.as_pointer())
                 byte_val = val
                 if byte_val.type != self.i8:
-                    # A bool (i1) fill is 1 byte too (#3654): widen it.
+                    # A bool (i1) fill is 1 byte too: widen it.
                     byte_val = (self.builder.zext(val, self.i8) if val.type.width < 8
                                 else self.builder.trunc(val, self.i8))
                 count = ir.Constant(self.i64, expr.count)
@@ -11298,7 +11294,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 ptr = self.builder.bitcast(alloca, self.i8.as_pointer())
                 byte_val = val
                 if byte_val.type != self.i8:
-                    # A bool (i1) fill is 1 byte too (#3654): widen it.
+                    # A bool (i1) fill is 1 byte too: widen it.
                     byte_val = (self.builder.zext(val, self.i8) if val.type.width < 8
                                 else self.builder.trunc(val, self.i8))
                 count = ir.Constant(self.i64, expr.count)
@@ -11417,7 +11413,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         loop_end = self.builder.append_basic_block("fill_end")
 
         # Initialize counter
-        counter_alloca = self.builder._entry_alloca(self.i64, "fill.i")  # AGAST #3661
+        counter_alloca = self.builder._entry_alloca(self.i64, "fill.i")  #
         self.builder.store(ir.Constant(self.i64, 0), counter_alloca)
         self.builder.branch(loop_header)
 
@@ -11493,13 +11489,13 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 # For params/let bindings that are SSA values, create a temp alloca
                 # This allows borrowing of immutable bindings (for RERITZ @ and call-site borrows)
                 val, ty = self.params[name]
-                temp_alloca = self.builder._entry_alloca(ty, f"{name}.addr")  # AGAST #1734
+                temp_alloca = self.builder._entry_alloca(ty, f"{name}.addr")  #
                 self.builder.store(val, temp_alloca)
                 return temp_alloca
             elif self._is_const_array_name(name):
                 # LARB R48: a const array's place is its read-only global.
-                # Every write and `@&` of it is refused before emission
-                # (#3337), so this address is only ever read through.
+                # Every write and `@&` of it is refused before emission,
+                # so this address is only ever read through.
                 return self.const_arrays[name][0]
             else:
                 raise self._err(f"Unknown variable: {name}")
@@ -11522,7 +11518,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             through = self._index_through(expr)
             if through is not None:
                 return self._emit_expr(through.operand)
-            # AGAST #3088: `@x[lo..hi]` is no element.  A String, Vec or Span
+            # `@x[lo..hi]` is no element.  A String, Vec or Span
             # slice is a new value with no place; anything else isn't sliced.
             if isinstance(expr.index, rast.Range):
                 if self._slice_ritz_type(expr.expr) is not None:
@@ -11530,7 +11526,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 raise self._slice_refusal(expr, self._infer_ritz_type(expr.expr))
             # arr[i] -> GEP to element.  Each route addresses the base
             # first, then emits the index (index_of), as the AssignStmt
-            # Index arm does: LARB R61, AGAST #3582.
+            # Index arm does: LARB R61.
             def index_of():
                 return self._emit_index_value(expr.index)
 
@@ -11548,16 +11544,16 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                         zero = ir.Constant(self.i32, 0)
                         return self.builder.gep(gvar, [zero, index_of()])
                 elif self._is_const_array_name(name):
-                    # AGAST #3360: `PS[1].get()` lends the element read-only
+                    # `PS[1].get()` lends the element read-only
                     # (`self: @P`), and `@PS[i]` is an `@P` (LARB R48). Every
                     # mutable use of a const element is refused before
-                    # emission (#3337), so this address is only ever read
+                    # emission, so this address is only ever read
                     # through.
                     gvar, ty = self.const_arrays[name]
                     zero = ir.Constant(self.i32, 0)
                     return self.builder.gep(gvar, [zero, index_of()])
                 elif name in self.params and rvalue_root:
-                    # AGAST #3299: a let-bound array is an SSA value (`let g =
+                    # a let-bound array is an SSA value (`let g =
                     # h.m`, `m: [2][3]i32`).  The row `g[i]` of `g[i][j]` is
                     # read through a spilled copy, as _emit_index_core reads
                     # a 1-D `g[i]`; "Cannot index type" was raised here.
@@ -11569,7 +11565,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                         return self.builder.gep(slot, [zero, index_of()])
             # Handle struct field that is an array (e.g., buf.data[0] = x)
             # `mk().q[i]`, `q` a pointer, is no element of the temporary: it
-            # takes the pointer route below (AGAST #2518).
+            # takes the pointer route below.
             if isinstance(expr.expr, rast.Field) and (
                     rvalue_root or not self._through_temp_pointer(expr.expr)):
                 field_addr = self._emit_lvalue_addr(expr.expr, rvalue_root)
@@ -11607,8 +11603,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             index = index_of()
             if isinstance(base.type, ir.ArrayType) and isinstance(expr.expr, TEMP_ROOTS):
                 # `mka()[1]`, an array returned by value: a read spills it,
-                # as `mk().n[1]` does (AGAST #3234); a store or `@` is into a
-                # temporary, as for a field of one (#2518, #3050).
+                # as `mk().n[1]` does; a store or `@` is into a
+                # temporary, as for a field of one.
                 if rvalue_root:
                     self._evaluated_once[id(expr.expr)] = base
                     slot = self._alloca_in_entry_block(base.type, "call.val")
@@ -11631,10 +11627,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 return self.builder.gep(self.builder.extract_value(base, 0), [index])
             if isinstance(base.type, ir.PointerType):
                 if isinstance(base.type.pointee, ir.ArrayType):
-                    # AGAST #2330, LARB R9: `p[i]` on a `*[N]T`, `@[N]T` or `@&[N]T`
+                    # LARB R9: `p[i]` on a `*[N]T`, `@[N]T` or `@&[N]T`
                     # is element i at stride T, as _emit_index_core reads it.  GEP
-                    # [i] strode `[N]T`: `@p[1]` was past the end, and a store
-                    # took a whole `[N]T`.
+                    # [i] would stride `[N]T`: `@p[1]` is past the end, and a store
+                    # would take a whole `[N]T`.
                     return self.builder.gep(base, [ir.Constant(self.i32, 0), index])
                 return self.builder.gep(base, [index])
             raise self._err(f"Cannot index type: {base.type}")
@@ -11654,7 +11650,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                         return self._field_addr(ptr_val, expr.field, 0)
             if not rvalue_root and self._through_temp_pointer(expr.expr):
                 # `mk().p.a`, `p` a pointer: the place is what `p` points at,
-                # not in the temporary, so `p` is only read (AGAST #2518).
+                # not in the temporary, so `p` is only read.
                 return self._field_addr(self._emit_lvalue_addr(expr.expr, True),
                                         expr.field, 1)
             if isinstance(expr.expr, rast.Index) and self._index_use is None:
@@ -11666,9 +11662,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     self._index_use = None
                 return self._field_addr(root, expr.field, 1)
             if not rvalue_root and isinstance(expr.expr, TEMP_ROOTS):
-                # AGAST #2879: a field of a `*S` call's result is a place,
+                # a field of a `*S` call's result is a place,
                 # `sp(@s).arr[2] = 5`: the call yields the struct's address.
-                # A struct returned by value has none to store into (#2518).
+                # A struct returned by value has none to store into.
                 base = self._emit_expr(expr.expr)
                 if not isinstance(base.type, ir.PointerType):
                     if not self._lending_temp:
@@ -11681,7 +11677,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return self._spill_call_root(expr)
         elif isinstance(expr, TEMP_ROOTS):
             # A call's value: a store into it is lost, and an `@` of it
-            # outlives it unless it's lent to a call (AGAST #2518, #3050).
+            # outlives it unless it's lent to a call.
             if not self._lending_temp:
                 raise TempPlace(expr)
             val = self._emit_expr(expr)
@@ -11689,7 +11685,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 return val
             return self._lend_temp_slot(expr, val)
         elif isinstance(expr, rast.Cast):
-            # AGAST #3586: `(p as @&S).arr[i] = v` / `(p as *S).arr[i] = v`.
+            # `(p as @&S).arr[i] = v` / `(p as *S).arr[i] = v`.
             # A cast to a pointer or reference is the address of what it
             # points at, so its value is the base's place.  A cast to a
             # non-pointer is a value with no place.
@@ -11847,7 +11843,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if held is not None:
             return self._emit_poll_until_ready(held, self._emit_lvalue_addr(inner_expr))
 
-        # Anything else is a poll source (AGAST #4558), which only an async fn
+        # Anything else is a poll source, which only an async fn
         # can await: it may be Pending, and nothing here can suspend.
         raise EmitError(poll_source_outside_async(), await_expr.span)
 
@@ -11880,12 +11876,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         constructor_fn, constructor_def = self.functions[fn_name]
 
         # The arguments as a direct call of the constructor passes them: a
-        # `name:& T` param lends its place (AGAST #5023), where converting
+        # `name:& T` param lends its place, where converting
         # the value made an `inttoptr` of it.
         emit_args = self._emit_user_call_args(call, fn_name, constructor_fn, constructor_def)
 
         # Create the future: var future = fn_name(args)
-        future_alloca = self.builder._entry_alloca(future_llvm_type, "future")  # AGAST #3661
+        future_alloca = self.builder._entry_alloca(future_llvm_type, "future")  #
         future_val = self.builder.call(constructor_fn, emit_args, name="future_init")
         self.builder.store(future_val, future_alloca)
         return self._emit_poll_until_ready(fn_name, future_alloca)
@@ -11961,7 +11957,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         # The exact alloc size, padding included: `gep (T* null, 1)`.  The
         # unpadded _type_size_bytes malloc'd 10 bytes for a 24-byte
-        # `{u8, i64, u8}` and the store overran the block (AGAST #3654).
+        # `{u8, i64, u8}` and the store overran the block.
         size_val = ir.Constant(llvm_type.as_pointer(), None).gep(
             [ir.Constant(self.i32, 1)]).ptrtoint(self.i64)
 
@@ -12037,7 +12033,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             self._reject_struct_as_int(ret_val, ret_type, ret_ritz, expr.value, ret_span)
             self._reject_another_struct_return(ret_val, ret_type, getattr(expr, 'span', None) or ret_span)
             self._check_return_narrowing(expr.value, ret_val, ret_type, ret_ritz)
-            self._reject_pointer_into_float(ret_val, ret_type, expr.value)  # #4199
+            self._reject_pointer_into_float(ret_val, ret_type, expr.value)  #
             ret_val = self._convert_type(ret_val, ret_type)
             self._emit_drop_for_all_scopes()
             self.builder.ret(ret_val)
@@ -12082,7 +12078,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         try:
             return self._emit_assign_expr_core(expr)
         except TempPlace as exc:
-            if exc.call is temp_root(expr.target):     # AGAST #2518
+            if exc.call is temp_root(expr.target):     #
                 raise EmitError(ref_rules.STORE_INTO_TEMP, expr.target.span) from None
             raise
 
@@ -12093,7 +12089,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # enum, exactly as the AssignStmt path does — variant names are
         # global, so `Some` otherwise resolves to whichever Option was
         # specialized last (font.ritz: `Ok(cmap) => self.cmap = Some(cmap)`
-        # built an Option$Glyph). AGAST #1321.
+        # built an Option$Glyph).
         target_ritz_type = None
         ctor = self._variant_ctor_name(expr.value)
         if ctor is not None:
@@ -12111,7 +12107,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         target_slot = self._infer_ritz_type(expr.target)
         self._literal_into_slot(target_slot, expr.value)
         # LARB R61 (§13.6): the place is addressed before `v` is emitted:
-        # `a[i] = v`, `f().x = v`, `*f() = v` (AGAST #1740).
+        # `a[i] = v`, `f().x = v`, `*f() = v`.
         ptr = (None if isinstance(expr.target, rast.Ident)
                else self._emit_lvalue_addr(expr.target))
         if target_enum is not None:
@@ -12255,11 +12251,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if isinstance(tail, rast.StringLit):
                 if wants_ptr:
                     self._refuse_strview_literal_as_ptr(tail)
-                # AGAST #3353: a `Span<u8>` in a `Span<u8>` slot, so the
-                # answer no longer hangs on whether StrView is registered.
+                # a `Span<u8>` in a `Span<u8>` slot, so the
+                # answer does not hang on whether StrView is registered.
                 tail.as_span = self._is_u8_span(tail_slot)
             elif isinstance(tail, rast.CStringLit) and fit:
-                # AGAST #3440: a `c"..."` is a bare `*u8` with no length, so a
+                # a `c"..."` is a bare `*u8` with no length, so a
                 # `{ ptr, len }` slot read garbage (`.len` was 120).
                 self._refuse_cstring_in_view(tail, tail_slot)
             if wants_ptr:
@@ -12270,7 +12266,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 # A cast (fit=False) isn't a slot: `(m + 1) as i64` is R21's u32.
                 self._register_slot_arith(tail, tail_slot)
 
-    # AGAST #3225: the operators that run in a wider slot's type. `& | ^` can't
+    # the operators that run in a wider slot's type. `& | ^` can't
     # wrap, but are followed so a sum below them doesn't either; `>>` and `~`
     # read their operand's high bits at its own type, so they stop the walk.
     _SLOT_ARITH_OPS = ('+', '-', '*', '/', '%', '<<', '&', '|', '^')
@@ -12302,7 +12298,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if isinstance(node, rast.Grouped):
                 stack.append(node.expr)
             elif isinstance(node, rast.BinOp) and node.wrapping:
-                # `+%` asked to wrap at its operand type (LARB R63, #3485): the
+                # `+%` asked to wrap at its operand type (LARB R63): the
                 # slot doesn't widen it, or anything below it, as for a cast.
                 self._slot_arith[id(node)] = None
             elif isinstance(node, rast.BinOp) and node.op in self._SLOT_ARITH_OPS:
@@ -12456,7 +12452,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     # For params/let bindings that are SSA values, create a temp alloca
                     # This allows taking address of immutable bindings (for @ operator in RERITZ)
                     val, ty = self.params[name]
-                    temp_alloca = self.builder._entry_alloca(ty, f"{name}.addr")  # AGAST #1734
+                    temp_alloca = self.builder._entry_alloca(ty, f"{name}.addr")  #
                     self.builder.store(val, temp_alloca)
                     return temp_alloca
                 elif self._is_const_array_name(name):
@@ -12475,7 +12471,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 # For &struct.field, use _emit_lvalue_addr to get the field's address
                 return self._emit_lvalue_addr(expr.operand)
             elif isinstance(expr.operand, rast.UnaryOp) and expr.operand.op == '*':
-                # AGAST #2045: `@*e` / `@&*e` is the pointer `e` itself, not
+                # `@*e` / `@&*e` is the pointer `e` itself, not
                 # the value loaded through it. For a `h:& T` borrow, `*h` is
                 # the referent and its address is the incoming pointer.
                 inner = expr.operand.operand
@@ -12484,7 +12480,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     return slot
                 ptr = self._emit_expr(inner)
                 if not isinstance(ptr.type, ir.PointerType):
-                    raise EmitError(array_rules.NOT_A_POINTER, expr.operand.span)  # AGAST #2885
+                    raise EmitError(array_rules.NOT_A_POINTER, expr.operand.span)  #
                 return ptr
             else:
                 # Any other operand is a value: a pointer is its own address,
@@ -12507,7 +12503,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                                 self._value_span(expr.operand))
             # Negation
             if isinstance(operand.type, ir.IntType):
-                # AGAST #3225: `let w: i64 = -k` (k: i32) negates in the slot.
+                # `let w: i64 = -k` (k: i32) negates in the slot.
                 wider_slot = self._wider_slot(expr)
                 if wider_slot is not None:
                     operand = self._widen_to(expr.operand, operand, wider_slot[0])
@@ -12522,13 +12518,13 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         elif expr.op == '*':
             # Dereference
             if self._borrow_referent_slot(expr.operand) is not None:
-                # AGAST #2045: `h:& T` already reads as the referent `T`;
+                # `h:& T` already reads as the referent `T`;
                 # the borrow is the pointer, so `*h` is `h`.
                 return operand
             if isinstance(operand.type, ir.PointerType):
                 return self.builder.load(operand)
             else:
-                raise EmitError(array_rules.NOT_A_POINTER, expr.span)  # AGAST #2885
+                raise EmitError(array_rules.NOT_A_POINTER, expr.span)  #
 
         elif expr.op == '~':
             # Bitwise NOT: ~x = xor x, -1
@@ -12545,9 +12541,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         """Emit a struct literal: MyStruct { field1: value1, field2: value2 }."""
         struct_type, field_defs = self._struct_lit_layout(expr)
 
-        # AGAST #1741: a large literal is built field-by-field in memory and
+        # a large literal is built field-by-field in memory and
         # yields `load %T, slot`, which its consumer turns into an sret
-        # store, a #1732 pointer-to-pointer copy or a byval pointer.  An
+        # store, a pointer-to-pointer copy or a byval pointer.  An
         # insertvalue chain of a 22 KB %T timed clang -O2 out.
         if self._sret_struct_type(struct_type) is not None:
             slot = self._alloca_in_entry_block(struct_type, "lit.tmp")
@@ -12596,7 +12592,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if field_enum is not None:
             field_val = self._emit_enum_variant_with_type(field_expr, field_enum)
         elif self._is_range_index(field_expr):
-            # AGAST #1293: a `Span<T>` field is a view slot, as for a let.
+            # a `Span<T>` field is a view slot, as for a let.
             field_val = self._emit_for_slot(field_expr, expected_type)
         elif self._is_generic_static_call(field_expr):
             # `S<T> { c: Cell.mk() }` in a generic body, which monomorph_infer
@@ -12605,7 +12601,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         else:
             field_val = self._emit_into_array_slot(field_expr, expected_type)
         field_ty = self._ritz_type_to_llvm(expected_type)
-        # Section 7.5 (#4157): the field's type is a declared slot, like a
+        # Section 7.5: the field's type is a declared slot, like a
         # typed let's. Checked before `_convert_type`, which truncates.
         self._check_slot_narrowing(
             field_expr, field_val, field_ty, expected_type,
@@ -12613,8 +12609,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         field_val = self._convert_type(field_val, field_ty, field_expr)
         if field_val.type != field_ty:
             # _convert_type passes what it can't convert through unchanged:
-            # an aggregate into an aggregate field (AGAST #1293), or into a
-            # scalar one (`S { v: T { .. } }` with `v: u8`, #3424).
+            # an aggregate into an aggregate field, or into a
+            # scalar one (`S { v: T { .. } }` with `v: u8`).
             # insertvalue would refuse either with an llvmlite TypeError.
             got = self._named_aggregates().get(field_val.type) or str(field_val.type)
             raise EmitError(f"field `{field_name}` of `{struct_name}` is "
@@ -12741,7 +12737,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             elif name in self.params:
                 # A `@T` / `@&T` reference param is the struct's address: a
                 # `*T` pointer. Reading `p.field` through it is a GEP + field
-                # load, never a whole-struct load (AGAST #5032). A by-value
+                # load, never a whole-struct load. A by-value
                 # struct param is an SSA value with no address to GEP through.
                 val, ty = self.params[name]
                 if isinstance(ty, ir.PointerType) and isinstance(
@@ -12771,8 +12767,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if isinstance(expr, rast.Index):
             # `ps[i].f` on an array of structs: the element is stored in the
             # array, so address it and read the field through a GEP — as the
-            # store path already does (AGAST #1914) — never a whole-element
-            # load + extractvalue (AGAST #5032). A struct with an `index`
+            # store path already does — never a whole-element
+            # load + extractvalue. A struct with an `index`
             # trait is that trait's place, left to the general path. A range
             # index `s[a..b]` is a fresh slice value, not a place.
             if isinstance(expr.index, rast.Range):
@@ -12867,9 +12863,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         the entire struct into a register (which can crash LLVM for large structs).
         """
         if getattr(expr, 'moves_field', False):
-            # Moved out (AGAST #2171): the binding's drop must skip it.
+            # Moved out: the binding's drop must skip it.
             self._set_field_flag(expr, 0)
-        # `m.K` / `m.f`: no `module.item` access (§15.3, AGAST #2215).  Was a
+        # `m.K` / `m.f`: no `module.item` access (§15.3).  Was a
         # flat lookup of K, so it compiled while `m.f()` did not.
         if isinstance(expr.expr, rast.Ident):
             self._refuse_module_item(expr.expr.name, expr.field, expr.span)
@@ -12893,9 +12889,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 self._emit_expr(expr.expr)      # a call still runs for its effects
             return ir.Constant(self.i64, array_len)
 
-        # A field S doesn't have, read through S's `Deref` (§7.7, #3015). First,
+        # A field S doesn't have, read through S's `Deref` (§7.7). First,
         # so `h.0` of a struct is S's lack of a field `0`, and not read by
-        # position below (AGAST #3233).
+        # position below.
         derefed = self._deref_field(expr, "read")
         if derefed is not None:
             return self._emit_expr(derefed)
@@ -12934,7 +12930,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     return self.builder.load(field_ptr)
 
         # A field of a struct *place* (a global, or a chain like `l.a.b` /
-        # `g.a.b`): GEP to it and load only the field (AGAST #1914).
+        # `g.a.b`): GEP to it and load only the field.
         field_ptr = self._struct_place_field_ptr(expr)
         if field_ptr is not None:
             return self.builder.load(field_ptr)
@@ -12943,7 +12939,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         # Determine if we're accessing through a pointer or value
         if isinstance(struct_val.type, ir.PointerType):
-            # Through every level of pointer to the struct (§5.4, #2398).
+            # Through every level of pointer to the struct (§5.4).
             levels, end = self._pointer_levels(struct_val.type)
             if levels > 1 and isinstance(end, ir.BaseStructType):
                 struct_val = self._through_pointers(struct_val)
@@ -12987,7 +12983,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             struct_name = self._get_struct_name_from_type(struct_val.type)
             if struct_name is None and self._is_builtin_strview(expr.expr):
                 # A "..." literal with no StrView registered is a bare
-                # `{ i8*, i64 }`: name it from its Ritz type (AGAST #3326).
+                # `{ i8*, i64 }`: name it from its Ritz type.
                 self._ensure_strview_type()
                 struct_name = 'StrView'
             if struct_name:
@@ -13073,8 +13069,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             another = self._another_struct_arg_message(key, nargs, fname, n, llvm_msg)
             if another is not None:
                 return another
-            # AGAST #1387: a pointer to another struct, which _convert_type
-            # no longer bitcasts, in _check_struct_ptr_arg's (#1948's) words.
+            # a pointer to another struct, which _convert_type
+            # does not bitcast, in _check_struct_ptr_arg's words.
             p = re.search(r"arg mismatch: (.+)\* != (.+)\*$", llvm_msg.strip())
             pair = p and self._another_struct_names(p.group(1), p.group(2))
             if pair:
@@ -13206,7 +13202,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         tag_const = self._enum_tag_const(type_name, target_variant)
 
         receiver = receiver_probe if receiver_probe is not None else self._emit_expr(expr.expr)
-        # Through every level of pointer to the enum (§5.4, #2398).
+        # Through every level of pointer to the enum (§5.4).
         levels, end = self._pointer_levels(receiver.type)
         if levels and end == enum_type:
             receiver = self.builder.load(self._through_pointers(receiver))
@@ -13243,7 +13239,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         # A `Span<u8>` this module never declared is materialized, as a named
         # struct with its fields: a bare `{ ptr, i64 }`'s `.len` named no
-        # field, an unlocated ValueError (AGAST #3699).
+        # field, an unlocated ValueError.
         u8_span = rast.NamedType(expr.span, 'Span', [rast.NamedType(expr.span, 'u8', [])])
         span_ty = self.struct_types[self._ensure_builtin_generic_struct_specialization(u8_span)]
         span = self.builder.insert_value(ir.Constant(span_ty, ir.Undefined), ptr, 0)
@@ -13346,7 +13342,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if expr.method == 'unwrap_or':
             default = expr.args[0]
             if isinstance(default, rast.StringLit) and llvm_payload_type == self.i8.as_pointer():
-                # `"q"` in a `*u8` slot is its bytes (AGAST #4679), as in a
+                # `"q"` in a `*u8` slot is its bytes, as in a
                 # `let p: *u8 = "q"`; a StrView converted to `ptr` was bad IR.
                 bad_val = self._const_str_ptr(default.value)
             else:
@@ -13449,7 +13445,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 type_name = expected.name
         if type_name is None:
             if base_name == 'Span':
-                # AGAST #2296: nothing else can type a bare `Span`; falling
+                # nothing else can type a bare `Span`; falling
                 # through emitted it as a value ("Unknown identifier: Span").
                 raise EmitError(span_empty_needs_slot(expr.method), expr.span)
             return None
@@ -14097,14 +14093,14 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._check_bool_slot(val, target_type, at)
 
         # Floating-point conversions: f32 widens silently; f64 narrows only
-        # from a literal (LANGUAGE_SPEC §7.5 "Float narrowing", AGAST #3802).
+        # from a literal (LANGUAGE_SPEC §7.5 "Float narrowing").
         if isinstance(val.type, ir.FloatType) and isinstance(target_type, ir.DoubleType):
             return self.builder.fpext(val, target_type)
         if isinstance(val.type, ir.DoubleType) and isinstance(target_type, ir.FloatType):
             return self._f64_into_f32_slot(val, target_type, at)
 
         # Integer -> floating-point: only where exact, by the source's
-        # signedness (LANGUAGE_SPEC §7.5, AGAST #2945).
+        # signedness (LANGUAGE_SPEC §7.5).
         if isinstance(val.type, ir.IntType) and isinstance(target_type, (ir.FloatType, ir.DoubleType)):
             return self._int_into_float_slot(val, target_type, at)
         if isinstance(val.type, (ir.FloatType, ir.DoubleType)) and isinstance(target_type, ir.IntType):
@@ -14114,7 +14110,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if isinstance(val.type, ir.IntType) and isinstance(target_type, ir.IntType):
             if val.type.width < target_type.width:
                 # zext for i1 (boolean) to preserve 0/1 and for an unsigned
-                # source (AGAST #3085: `let w: i64 = x` with x: u8 = 200 was
+                # source (`let w: i64 = x` with x: u8 = 200 was
                 # sext'd to -56); sext for a signed one.
                 if val.type.width == 1 or self._int_source_unsigned(val, at):
                     return self.builder.zext(val, target_type)
@@ -14138,8 +14134,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Pointer to pointer (bitcast). At a call argument only what LARB R71
         # allows: a `*u8` of any pointer, or any pointer of a `*u8` (the same
         # pointee returned above). Any other pointer goes to the call as it
-        # is, and llvmlite's mismatch is #1366's located "argument N of `f`
-        # has the wrong type" (AGAST #1387). A fn pointer into a fn pointer
+        # is, and llvmlite's mismatch is the located "argument N of `f`
+        # has the wrong type". A fn pointer into a fn pointer
         # isn't R71's: a procedure is emitted `i32 (..)` for a `fn(..)`'s void.
         if isinstance(val.type, ir.PointerType) and isinstance(target_type, ir.PointerType):
             byte_ptr = self.i8.as_pointer()
@@ -14176,7 +14172,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 return result
 
         # No int -> single-field struct wrap: nothing converts to a struct
-        # (LARB R47, LANGUAGE_SPEC §9.2, AGAST #3389). The int reaches the
+        # (LARB R47, LANGUAGE_SPEC §9.2). The int reaches the
         # call unconverted and is "argument N of `f` has the wrong type".
 
         # Span-shape conversions: target is `{ *T, i64 }` and source is an
@@ -14380,8 +14376,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             arms = [arm.body for arm in expr.arms]
         else:
             return None
-        # An arm that leaves (return/break/continue) yields no value to fit
-        # (AGAST #1752): `let n: i32 = if c then 2 else return 40` is provable.
+        # An arm that leaves (return/break/continue) yields no value to fit:
+        # `let n: i32 = if c then 2 else return 40` is provable.
         ranges = [self._provable_int_range(arm) for arm in arms
                   if not arm_diverges(arm)]
         if not ranges or any(r is None for r in ranges):
@@ -14533,7 +14529,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # An async fn's `let v: T = await e` is a store into `*self.v`: the
         # user wrote `v`, at the `let`, and the value has no position.
         # An async fn's `return e` is a store into `*self.__result`: the user
-        # wrote a return, so say what `_check_return_narrowing` says (#4166).
+        # wrote a return, so say what `_check_return_narrowing` says.
         place = lowered_let if lowered_let is not None else self._place_text(target)
         if lowered_return is not None:
             what = f"`{lowered_return}` returns `{{t}}`"
@@ -14579,7 +14575,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return      # a procedure's tail is evaluated for effect, not returned
         if getattr(fn_def, 'is_async_poll', False):
             return      # PollAbi's bool answer (R78); the async fn's result is
-                        # judged at its `__result` store (#4166)
+                        # judged at its `__result` store
         name = getattr(fn_def, 'name', None)
         what = f"`{name}` returns `{{t}}`" if name else "this fn returns `{t}`"
         self._check_slot_narrowing(value, val, ret_type, ret_ritz, what, "return")
@@ -14721,7 +14717,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if not ((self._is_aggregate(actual) and self._is_scalar(declared_ty))
                 or (self._is_scalar(actual) and self._is_aggregate(declared_ty))):
             return
-        # AGAST #1395: `let r: i32 = g()` for an async g is the missing
+        # `let r: i32 = g()` for an async g is the missing
         # `await`; naming only the internal future kept 53/54/55_async on the
         # known-failures list as "unmigrated async" for months.
         call = stmt.value
@@ -14849,7 +14845,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if isinstance(expr, rast.UnaryOp) and expr.op in ('-', '~'):
             return self._int_shape(expr.operand, narrowed)
         if isinstance(expr, rast.BinOp) and expr.op in self._INT_ARITH_OPS:
-            # A folded all-literal operand took its sibling's type too (#4082).
+            # A folded all-literal operand took its sibling's type too.
             if narrowed and (isinstance(expr.right, rast.IntLit)
                              or fold_literal_i64(expr.right) is not None):
                 return self._int_shape(expr.left, narrowed)
@@ -14964,7 +14960,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Get the enum name from the expression type
         enum_name = self._get_enum_name_from_expr(expr.expr)
         if not enum_name:
-            # Ritz-level words, as ritz1 says them (AGAST #4665): no Python
+            # Ritz-level words, as ritz1 says them: no Python
             # class name.
             raise self._err("Try operator requires a Result or an Option")
 
@@ -15122,7 +15118,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # LANGUAGE_SPEC §14.2: the enclosing fn must return a Result, not
         # just any enum.  `not in self.enum_types` let an Option-returning fn
         # compile `Err` as `None` and an unrelated user enum reach
-        # `_get_enum_data_index` ("Enum X has no data buffer", AGAST #4467).
+        # `_get_enum_data_index` ("Enum X has no data buffer").
         if not fn_ret_type_name or not fn_ret_type_name.startswith("Result$"):
             raise self._err(f"Try operator used in function not returning Result type (got {fn_ret_type_name})")
 
@@ -15260,7 +15256,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 return self._get_specialized_type_name(ty)
             return ty.name
         elif isinstance(ty, rast.PtrType):
-            # `*mut T` is another spelling of `*T` (LARB R74, AGAST #3959).
+            # `*mut T` is another spelling of `*T` (LARB R74).
             return "ptr_" + suffix(ty.inner)
         elif isinstance(ty, rast.RefType):
             return ("refmut_" if ty.mutable else "ref_") + suffix(ty.inner)
@@ -15405,7 +15401,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             enum_int = self._try_emit_enum_to_int(val, target_type, expr)
             if enum_int is not None:
                 return enum_int
-            # AGAST #2999: `a[1] as i32` on a `[3]S`, or `s as i32`, fell
+            # `a[1] as i32` on a `[3]S`, or `s as i32`, fell
             # through to _convert_type, which no-ops on a struct: clang then
             # refused the IR.  Its address casts (`@a[1] as *u8`), a field does.
             if (isinstance(val.type, ir.BaseStructType)
@@ -15420,7 +15416,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # When casting to unsigned (e.g., i32 as u64), use zext to avoid sign pollution
         # When casting from unsigned (e.g., u8 as u64), also use zext
         # An operator expression is its operands' type (_int_shape): with
-        # `x: u8`, `(x + 1) as i64` zero-extends the u8 sum (LARB R21, #3112).
+        # `x: u8`, `(x + 1) as i64` zero-extends the u8 sum (LARB R21).
         src_unsigned = (self._int_shape(expr.expr, val.type.width < 64)[1]
                         if isinstance(val.type, ir.IntType)
                         else self._expr_unsigned(expr.expr))
@@ -15441,7 +15437,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             else:
                 return val  # Same width
 
-        # Integer <-> float (AGAST #2192): the integer side's signedness picks
+        # Integer <-> float: the integer side's signedness picks
         # the instruction.  _convert_type can't know it and assumes signed.
         floats = (ir.FloatType, ir.DoubleType)
         if isinstance(val.type, ir.IntType) and isinstance(target_type, floats):
@@ -15452,7 +15448,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             unsigned = self._is_unsigned_type(resolve_alias_in(expr.target, self.type_aliases))
             return self._emit_float_to_int_sat(val, target_type, unsigned)
 
-        # f64 <-> f32: `as` is how a non-literal f64 narrows (AGAST #3802).
+        # f64 <-> f32: `as` is how a non-literal f64 narrows.
         if isinstance(val.type, ir.DoubleType) and isinstance(target_type, ir.FloatType):
             return self.builder.fptrunc(val, target_type)
 
@@ -15784,7 +15780,7 @@ def _extract_fn_ir_blocks(ir_str: str) -> Dict[str, str]:
     pattern = re.compile(r'^(define\s+[^@]+@"?([^"(]+)"?\([^)]*\)[^{]*\{)', re.MULTILINE)
 
     for match in pattern.finditer(ir_str):
-        # A private fn's symbol carries its defining file (AGAST #1858, with
+        # A private fn's symbol carries its defining file (with
         # `@`); the sig keys blocks by the Ritz name.
         fn_name = re.sub(r'__[0-9a-f]{8}$', '', match.group(2))
         start = match.start()
@@ -15804,7 +15800,7 @@ def _extract_fn_ir_blocks(ir_str: str) -> Dict[str, str]:
     return fn_blocks
 
 
-# AGAST #1736: the CPU feature each family of x86 intrinsics needs, keyed by
+# the CPU feature each family of x86 intrinsics needs, keyed by
 # intrinsic-name prefix. Without the feature, instruction selection aborts
 # with "Cannot select: intrinsic %llvm.x86.sha256rnds2" (clang exit 70)
 # unless clang happens to be run with -msha / -maes / -mpclmul / -march=native.
@@ -15855,7 +15851,7 @@ def _add_intrinsic_target_features(ir_str: str) -> str:
     return '\n'.join(lines)
 
 
-# AGAST #1921: the CPU that an intrinsic-calling function is compiled for.
+# the CPU that an intrinsic-calling function is compiled for.
 # LLVM builds a function's subtarget from its own "target-cpu" (else the
 # command line's) and its own "target-features", which REPLACES the command
 # line's feature string instead of extending it. With "+sha" alone the function
@@ -15894,7 +15890,7 @@ def _splice_cached_ir(ir_str: str, cached_fns: Dict[str, str]) -> str:
         # declare <ret> @"<name>"(<params>)
         escaped_name = re.escape(fn_name)
         # Try both quoted and unquoted forms
-        # _IR_PARAMS: an sret declare has `sret(%T)` inside its params (#1736).
+        # _IR_PARAMS: an sret declare has `sret(%T)` inside its params.
         pattern = rf'^declare\s+[^@]+@"?{escaped_name}"?{_IR_PARAMS}\s*$'
         match = re.search(pattern, ir_str, re.MULTILINE)
         if match:

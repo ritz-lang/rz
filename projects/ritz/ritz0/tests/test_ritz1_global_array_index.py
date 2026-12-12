@@ -32,7 +32,7 @@ RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 EXPECTED = 7
 
 
-# --- forms #1504 miscompiles -------------------------------------------------
+# --- forms that miscompile ---------------------------------------------------
 
 # The ticket's repro, verbatim.
 REPRO_I64 = """\
@@ -153,7 +153,7 @@ pub fn main() -> i32
     return (g[1] + g[2] + g[3] + 1) as i32
 """
 
-# A local can't take a global's name (AGAST #2407): test_local_takes_module_name.py.
+# A local can't take a global's name: test_local_takes_module_name.py.
 
 BROKEN_FORMS = {
     "repro_i64": REPRO_I64,
@@ -169,7 +169,7 @@ BROKEN_FORMS = {
 
 # --- forms that already worked, pinned against regression -------------------
 
-# A global *pointer* still indexes through the pointer (AGAST #1332's path).
+# A global *pointer* still indexes through the pointer (the path).
 GLOBAL_PTR_INDEX = """\
 var backing: [4]i64
 var p: *i64

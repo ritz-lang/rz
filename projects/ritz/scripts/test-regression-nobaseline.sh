@@ -1,18 +1,16 @@
 #!/bin/bash
-# Self-test: examples with no ritz0 (Stage 1) baseline still reach Stage 5
-# (AGAST #1341).
+# Self-test: examples with no ritz0 (Stage 1) baseline still reach Stage 5.
 #
-# Stages 3 and 4 used to open each example with
+# Stages 3 and 4 must not open each example with
 #     no stage1_<key>.exit?  ->  warn "no Stage 1 baseline"; skip
 # BEFORE compile_with and BEFORE record_compile_outcome.  An example ritz0
-# cannot compile (allowlisted in regression-known-failures.txt) was therefore
-# never shown to ritz1_bootstrap or ritz1 at all: absent from both accept
-# sets, so the sets agreed and Stage 5 printed "fixed point holds (N
-# examples)" with N silently short of the corpus.  On 2026-09-04 that was 9
-# of 80 examples, and nothing anywhere recorded that their ritz1 behaviour was
-# unknown.
+# cannot compile (allowlisted in regression-known-failures.txt) would then
+# never be shown to ritz1_bootstrap or ritz1 at all: absent from both accept
+# sets, so the sets would agree and Stage 5 would print "fixed point holds (N
+# examples)" with N silently short of the corpus, and nothing anywhere would
+# record that their ritz1 behaviour was unknown.
 #
-# The fix keeps the baseline gate (there is no ritz0 output to diff, and
+# So the baseline gate stays (there is no ritz0 output to diff, and
 # inventing one is worse than skipping) but still asks both compilers to
 # COMPILE such an example and records accept/reject for Stage 5.  These checks
 # drive the real run_stage3 / run_stage4 / run_stage5 / differential_worker
@@ -21,8 +19,7 @@
 #
 #   * a no-baseline example is compiled by ritz1_bootstrap and by ritz1, its
 #     outcome is recorded, and the stage still skips it (no comparison)
-#   * a ritz1_bootstrap vs ritz1 divergence on it turns Stage 5 RED -- before
-#     the fix this exact setup was green
+#   * a ritz1_bootstrap vs ritz1 divergence on it turns Stage 5 RED
 #   * Stage 5's line states its denominator, and that denominator is the same
 #     number as Stage 3's and Stage 4's passed+failed+skipped
 #

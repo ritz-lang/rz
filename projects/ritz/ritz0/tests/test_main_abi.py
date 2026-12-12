@@ -67,7 +67,7 @@ fn seven() -> i32
 pub fn main()
     seven()
 """, 0),
-    # #4198: a main that takes the C symbol directly may call itself; only
+    # A main that takes the C symbol directly may call itself; only
     # an adapted main's calls are refused (REFUSED below).
     "unit_i32": ("""\
 var n: i32 = 0
@@ -99,20 +99,20 @@ REFUSED = {
     "three_spans": ("^pub fn main(a: Span<StrView>, b: Span<StrView>, c: Span<StrView>) -> i32\n    0\n",
                     main_abi.MSG_SHAPE),
     "ret": ("^pub fn main() -> i64\n    0\n", main_abi.MSG_RET),
-    # #204: C's argc/argv shapes are refused at `main`, `pub` or not,
+    # C's argc/argv shapes are refused at `main`, `pub` or not,
     # whatever the names, with or without envp; MSG_C names the replacement.
     "c_argv": ("^fn main(c: i32, v: **u8) -> i32\n    0\n", main_abi.MSG_C),
     "c_envp": ("^pub fn main(argc: i32, argv: **u8, envp: **u8) -> i32\n    0\n", main_abi.MSG_C),
     "not_pub": ("^fn main(args: Span<StrView>) -> i32\n    0\n", main_abi.MSG_PUB),
-    # #4018: a diagnostic inside an adapted main names it `main`, not
+    # A diagnostic inside an adapted main names it `main`, not
     # `__ritz_main`. One row per message that names the enclosing fn (the
     # frame-limit one is test_frame_limit.py's first row).
     "gap_names_main": ("pub fn main(args: Span<StrView>) -> i32\n    ^if args.len > 1\n        return 1\n",
                        "function 'main' declares a return type but can reach its end without producing a value"),
     "assert_names_main": ("pub fn main()\n    ^assert 1 == 1\n",
                           "assert is only allowed in [[test]] and [[test_helper]] functions, not in 'main'"),
-    # #4198: a call to an adapted main is refused at the call, in both
-    # shapes that take the adapter; it used to bind to the C adapter and
+    # A call to an adapted main is refused at the call, in both
+    # shapes that take the adapter; it must not bind to the C adapter and
     # report "`main` called with 1 argument(s) but defined with 3".
     "call_span_main": ("pub fn main(args: Span<StrView>) -> i32\n    if args.len > 5\n        return ^main(args)\n    0\n",
                        main_abi.MSG_CALL),

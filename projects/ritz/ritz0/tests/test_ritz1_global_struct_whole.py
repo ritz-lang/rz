@@ -55,7 +55,7 @@ SITES = {
              + CLOBBER + _check("h") + "    return 0\n"),
     "var": MAIN + FILL + "    var h: H = gh\n" + CLOBBER + _check("h") + "    return 0\n",
     "let": MAIN + FILL + "    let h: H = gh\n" + CLOBBER + _check("h") + "    return 0\n",
-    # AGAST #3275: unannotated, the local takes the global's type (it was an
+    # Unannotated, the local takes the global's type (it was an
     # i64 slot, so clang rejected `store i64 %<%H>`).
     "var_unannotated": MAIN + FILL + "    var h = gh\n" + CLOBBER + _check("h") + "    return 0\n",
     "let_unannotated": MAIN + FILL + "    let h = gh\n" + CLOBBER + _check("h") + "    return 0\n",
@@ -71,7 +71,7 @@ SITES = {
                       + "    return 0\n"),
 }
 
-# Vec is move-only now (AGAST #2159), so a module-level `var g: Vec<i32>` is
+# Vec is move-only now, so a module-level `var g: Vec<i32>` is
 # refused, as is a generic struct literal in a global initialiser.  This row is
 # about a monomorphised global struct's mangled name, not about the allocator:
 # a local copy-only `Vec<T>` keeps the same layout and the same `Vec$i32` name,
@@ -90,7 +90,7 @@ GENERIC_SITES = {
     "argument": GVEC + "fn f(v: Vec<i32>) -> i32\n" + VCHECK + "\n" + MAIN + VFILL + "    return f(g)\n",
 }
 
-# AGAST #3275: an unannotated local from a whole enum global is that enum
+# An unannotated local from a whole enum global is that enum
 # (ritz1 gave it an i64 slot, so `match x` refused its variant patterns).
 ENUM_SITES = {
     "payload": ("enum E\n    A\n    B(i32)\n\nvar ge: E\n\n" + MAIN + "    ge = E.B(4)\n"

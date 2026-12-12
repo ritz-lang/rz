@@ -93,7 +93,7 @@ def test_readme_says_who_applies_it():
     )
 
 
-@pytest.mark.integration  # spawns a process (spawn_guard, AGAST #1805)
+@pytest.mark.integration  # spawns a process (spawn_guard)
 @pytest.mark.skipif(shutil.which("terraform") is None, reason="terraform not installed")
 def test_terraform_fmt_clean():
     """Offline: fmt reads the files only, no init, no backend, no provider."""

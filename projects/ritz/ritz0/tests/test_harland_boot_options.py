@@ -90,7 +90,7 @@ def test_boot_info_v3_appends_the_network_self_test_flag():
     code = _code(HANDOFF)
     assert _const(code, "HARLAND_BOOT_VERSION_FLAGS") == 3
     assert _const(code, "HARLAND_BOOT_FLAG_NET_SELFTEST") == 1
-    # AGAST #1851: a second boot option, so the EC2 acceptance image can ask
+    # A second boot option, so the EC2 acceptance image can ask
     # the kernel to keep polling until a peer instance's ping is answered
     # without making every other net-selftest boot wait for a peer.
     assert _const(code, "HARLAND_BOOT_FLAG_NET_RESPONDER") == 2
@@ -164,7 +164,7 @@ def test_loader_reads_the_net_responder_marker():
 
 
 def test_kernel_hands_the_responder_option_to_postinit():
-    # kernel_tail: the boot after the ring-1 cutover's steps (#4735)
+    # kernel_tail: the boot after the ring-1 cutover's steps
     body = _fn_body(_code(MAIN), "kernel_tail")
     assert "let run_net_responder: bool = boot_option(HARLAND_BOOT_FLAG_NET_RESPONDER)" in body
     # The crash-export boot raises its panic inside the network self-test.

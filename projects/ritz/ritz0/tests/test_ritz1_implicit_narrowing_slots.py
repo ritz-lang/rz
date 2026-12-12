@@ -71,13 +71,13 @@ _TAIL_LET = ("fn f(x: i32) -> i32\n    if x > 0\n        let w: {t} = {e}\n"
              "        w\n    else\n        0\n")
 # A store the user wrote in the lowered poll's spelling, `(*self).__result = v`
 # in a `g_poll` that is not `fn g_poll(self: *g_Future)`, is an assignment to
-# that place: ritz1 must not call it a return of `g` (AGAST #4221; ritz1 tells
+# that place: ritz1 must not call it a return of `g` (ritz1 tells
 # the lowered poll by that shape alone).
 WRITTEN_POLL_RESULT = ("struct S\n    __result: i32\n\n"
                        "fn g_poll(self: *S)\n    (*self).__result = big()\n")
 # A typed literal is a cast (`1u32` is `1 as u32`, ritz0's
 # _apply_literal_suffix), so an unannotated local bound to one has the
-# suffix's type, as do the operators it feeds (AGAST #4245: angelo's
+# suffix's type, as do the operators it feeds (angelo's
 # render.ritz `padding` and cmap.ritz binary search).
 _SFX = "fn take_u32(v: u32) -> u32\n    return v\n\n"
 _SFX_WIDTH = _SFX + ("fn f(w: f32) -> u32\n    let padding = 1u32\n"
@@ -87,9 +87,9 @@ _SFX_SEARCH = ("fn f(n: u16) -> u16\n    var low = 0u16\n    var high = n\n"
                "        if mid < 7\n            low = mid + 1\n"
                "        else\n            high = mid\n    low\n")
 
-# A range loop's variable has its bounds' type (LANGUAGE_SPEC §6.3, #4080), so
+# A range loop's variable has its bounds' type (LANGUAGE_SPEC §6.3), so
 # `take(i)` narrows when the end is an i64 and not when it is an i32: Sema
-# used to leave `i` untyped and accept both (AGAST #4165).
+# types `i`; leaving it untyped would accept both.
 _RANGE_VAR_ARG = "fn g(n: {t}) -> i32\n    for i in 0..n\n        take(i)\n    0\n"
 EXTRA_REJECTED = {
     "range_var_arg":             _RANGE_VAR_ARG.format(t="i64"),

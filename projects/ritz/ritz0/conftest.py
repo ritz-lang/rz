@@ -176,12 +176,12 @@ from pathlib import Path
 
 import pytest
 
-# The test harness lives in ritz0/harness/ (AGAST #3915): outside the files
+# The test harness lives in ritz0/harness/: outside the files
 # ritz0 imports, so editing it, or this file, leaves the compiler hash (and
 # every sig and cached artifact) alone.  Tests still `import fast_link` etc.
 # by bare name.
 #
-# The tests themselves live in ritz0/tests/ (AGAST #4373).  pytest inserts a
+# The tests themselves live in ritz0/tests/.  pytest inserts a
 # test file's own directory (tests/) on sys.path, not ritz0/, so put ritz0 on
 # it explicitly: the tests import the compiler modules (`import lexer`, ...)
 # by bare name.  Without this, `pytest ritz0/tests/test_lexer.py` from
@@ -207,15 +207,15 @@ import fast_link  # noqa: E402
 import ritz0_inproc  # noqa: E402
 import refusal_capture  # noqa: E402
 
-# warnings_gate (AGAST #5011): pytest's collection warnings are errors.
+# warnings_gate: pytest's collection warnings are errors.
 pytest_plugins = ["spawn_guard", "cost_meter", "only_files", "read_guard",
                   "warnings_gate"]
 
 RITZ_ROOT = Path(__file__).resolve().parent.parent
 
 
-# IR text with ritz1's private-symbol suffixes taken off (AGAST #5027). ritz1
-# names a private module-level var, as a private fn (#4356), by its name and
+# IR text with ritz1's private-symbol suffixes taken off. ritz1
+# names a private module-level var, as a private fn, by its name and
 # 8 hex digits of its defining file's hash (`g__5e0ed276`), so two files'
 # privates of one name stay two symbols. A test that reads a global's IR by
 # its name, and is not about that naming, reads it through plain_globals.
@@ -240,7 +240,7 @@ _SESSION_CACHE = None
 
 # The smoke tier's files (item 7), relative to ritz0/.  In-process tests of the
 # front end and of the build/test tooling: no compiler subprocess, no ritz1.
-# tools/test_smoke.py fails if an entry no longer exists or contributes no test.
+# tools/test_smoke.py fails if an entry does not exist or contributes no test.
 SMOKE_FILES = (
     "tests/test_parser.py",
     "tests/test_lexer.py",
@@ -319,7 +319,7 @@ def _ritz1_stale() -> bool:
     build-if-missing rule and asserts the two disagree on a broken tree, so
     keep it a single literal line.
     """
-    return True  # make decides freshness from mtimes (#1322)
+    return True  # make decides freshness from mtimes
 
 
 def _ritz1_jobs() -> str:
@@ -358,7 +358,7 @@ def build_ritz1_artifacts() -> str:
                 f"could not build ritz1 (make exit {proc.returncode}):\n"
                 f"{proc.stdout[-4000:]}\n{proc.stderr[-4000:]}"
             )
-    # RITZ_START is gitignored; build it rather than assume it exists (#1327).
+    # RITZ_START is gitignored; build it rather than assume it exists.
     proc = _make(["-C", "runtime", RITZ_START.name], timeout=300)
     if proc.returncode != 0 or not RITZ_START.exists():
         return (
@@ -420,7 +420,7 @@ def _warm_process_memos() -> None:
 
 def pytest_configure(config):
     global _SESSION_CACHE
-    # AGAST #4669: with RITZ_REFUSAL_CAPTURE set, record the in-process
+    # with RITZ_REFUSAL_CAPTURE set, record the in-process
     # sources the ritz0-only test files lex (ritz0/harness/refusal_capture.py).
     refusal_capture.install_lexer_hook()
     if not os.environ.get("RITZ_CACHE_DIR"):
@@ -444,7 +444,7 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "inproc: no integration mark, no ritz1 build fixture (item 13)"
     )
-    # Item 9: an `integration` test must start something (AGAST #4627).
+    # Item 9: an `integration` test must start something.
     config.pluginmanager.get_plugin("spawn_guard").require_spawns(
         config, allowlist=NOSPAWN_ALLOWLIST, exempt_fixtures=_BUILD_FIXTURES)
     _warm_process_memos()
@@ -558,7 +558,7 @@ def clang_link():
 
 
 def pytest_runtest_logreport(report):
-    # AGAST #4669: the ritz0-only tests that ran, for tools/refusal_parity.py's
+    # the ritz0-only tests that ran, for tools/refusal_parity.py's
     # strict-xpass rule.  Off (one environ lookup) unless capturing.
     if report.when == "call" and os.environ.get(refusal_capture.ENV):
         refusal_capture.on_test_ran(report.nodeid)

@@ -88,7 +88,7 @@ WALKS = {f"{form}_{ty}": (FORMS[form](ty, SCALARS[ty]), 0)
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_address_of_an_iterable_walks_it(tmp_path, compiler):
-    from test_table_rows import assert_runs  # #3566: it imports for_header
+    from test_table_rows import assert_runs  # It imports for_header
     assert_runs(compiler, tmp_path, WALKS)
 
 
@@ -112,7 +112,7 @@ def test_struct_elements_through_the_address(run_with, compiler, name):
     assert run_with(compiler, name, STRUCTS[name]) == 7
 
 
-# The loop walks the caller's array in place (#2387): a store through the borrow
+# The loop walks the caller's array in place: a store through the borrow
 # shows on a later pass, and the caller sees it.  1 + 2 + 50.
 _LIVE = ("    var t: i32 = 0\n    for x in {it}\n        {place}[2] = 50\n        t = t + x\n"
          "    return t\n")
@@ -145,7 +145,7 @@ REFUSED = {
     "pointer_to_vec": VEC + "fn f(v: *Vec<i32>) -> i32\n" + _SUM.format(n="v") + "\n" + _MAIN_V,
 }
 # `@K` of a const array is `@[3]i32` into its read-only data (LARB R48): ritz0
-# walks it since #3391, ritz1 since #3392.
+# walks it, and so does ritz1.
 CONST_WALK = "const K: [3]i32 = [1, 2, 4]\n\n" + MAIN + _SUM.format(n="K")
 
 
@@ -166,7 +166,7 @@ def test_address_of_a_non_iterable_is_refused(compile_with, compiler, name):
         assert "this `for` iterable is not supported in ritz1" in comp.stdout + comp.stderr
 
 
-# AGAST #2533: `@h.a` walks the array field `h.a` in place, as `h.a` does.  The
+# `@h.a` walks the array field `h.a` in place, as `h.a` does.  The
 # member is reached once: emit_for_iterable hands what it reached to the header
 # path rather than reaching it again.  Canaries either side of the array show up
 # a wrong offset; i8 and i64 a stride taken from anything but the field.
@@ -194,7 +194,7 @@ FIELDS = {
                        decl="    var o: O\n"),
     "global": _in_main("g.a", pre="var g: H\n\n", fill="g.a", decl=""),
     "array_element": _in_main("hs[1].a", fill="hs[1].a", decl="    var hs: [2]H\n"),
-    # AGAST #2870: an element of a `*H` call's result is a place; the call runs once.
+    # An element of a `*H` call's result is a place; the call runs once.
     "element_of_a_pointer_call": _for_iterable._through_a_call("mkp()[1].a", "@"),
     "element_of_a_pointer_call_mut": _for_iterable._through_a_call("mkp()[1].a", "@&"),
     "pointer_param": _field_param("h: *H", "h.a", "f(@h)"),
@@ -222,7 +222,7 @@ def test_a_write_to_the_field_in_the_body_is_seen(run_with, compiler, op):
     assert run_with(compiler, f"live_field{op == '@&'}", program) == 53
 
 
-# A call's field has no address: `@` of it would outlive the call (AGAST #2518),
+# A call's field has no address: `@` of it would outlive the call,
 # and ritz0 says so.  ritz1 refuses it before reaching the member, so the call
 # isn't run for nothing.
 _MK = "fn mk() -> O\n    var o: O\n    return o\n\n"
@@ -247,7 +247,7 @@ def test_address_of_a_field_that_isnt_a_place_is_refused(compile_with, compiler,
     assert comp.returncode != 0
     assert not ll.exists()
     assert "Traceback" not in out, out[-2000:]
-    # ritz1's call-temporary check runs on Sema since AGAST #4011, so it stops
+    # ritz1's call-temporary check runs on Sema, so it stops
     # the compile with ritz0's words before the emitter's `for` refusal.
     if name != "scalar_field":
         assert ref_rules.ADDR_OF_TEMP in out, out[-2000:]
@@ -256,8 +256,8 @@ def test_address_of_a_field_that_isnt_a_place_is_refused(compile_with, compiler,
 
 
 # A pointer field of a call's result points at a place that isn't the
-# temporary's (AGAST #2518), so its `@` is no `@` of a temporary: each compiler
-# walks it, in place, calling `mk()` once (AGAST #3207).  `n` counts the calls,
+# temporary's, so its `@` is no `@` of a temporary: each compiler
+# walks it, in place, calling `mk()` once.  `n` counts the calls,
 # so a second call shows as 107 rather than 7.  `@mk().h.a` stays refused above:
 # `h` is by value, so `h.a` is in the temporary.
 _P = "struct P\n    k: i8\n    p: *H\n\n" + _h("i32")

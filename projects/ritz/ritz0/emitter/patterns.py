@@ -63,7 +63,7 @@ class PatternEmitter:
         For enum types with VariantPattern arms, generates a switch on the tag.
         Each arm extracts the appropriate type from the enum data.
         """
-        # A bare constructor names its enum by its payload alone (#2433).
+        # A bare constructor names its enum by its payload alone.
         built = self._emit_bare_ctor_scrutinee(expr)
         if built is not None:
             self._check_lowered_try(expr, built[1])
@@ -72,7 +72,7 @@ class PatternEmitter:
         # Emit the match expression
         match_val = self._emit_expr(expr.expr)
 
-        # A StrView compares with string literal arms (§8.2, AGAST #1876);
+        # A StrView compares with string literal arms (§8.2);
         # nothing else takes one.
         strview_ty = self.struct_types.get('StrView')
         if strview_ty is not None and match_val.type == strview_ty:
@@ -81,9 +81,9 @@ class PatternEmitter:
 
         # Check if matching on an enum type. `match @place` (angelo's
         # `match @self.cmap`) matches the enum the borrow addresses:
-        # _emit_enum_match loads through a pointer-to-enum. Since #2124 `@x`
-        # infers as a pointer, so the enum is named by the operand (AGAST
-        # #2140). Kept here, not in _get_enum_name_from_expr: `(@e)?` and
+        # _emit_enum_match loads through a pointer-to-enum. `@x`
+        # infers as a pointer, so the enum is named by the operand.
+        # Kept here, not in _get_enum_name_from_expr: `(@e)?` and
         # `(@e) as T` are pointer operations, not enum ones.
         enum_src = expr.expr
         if (isinstance(enum_src, rast.UnaryOp)
@@ -100,11 +100,11 @@ class PatternEmitter:
         # value already knows: its LLVM type is the enum's identified struct.
         # Falling through instead sent Option matches to _emit_integer_match,
         # where `Some(x)` binds nothing and the arm dies with `Unknown
-        # identifier: x` (AGAST #1321). Compare the type itself: a user enum's
-        # struct is named `enum.<module>.Opt`, not its enum_types key (#2101).
+        # identifier: x`. Compare the type itself: a user enum's
+        # struct is named `enum.<module>.Opt`, not its enum_types key.
         # A borrowed instance (`o: @Result<i32, E>`, a param) is the enum its
         # pointer addresses, as `match @place` is above: its declared type
-        # names a generic enum, never the instance's key (AGAST #4693).
+        # names a generic enum, never the instance's key.
         scrut_ty = match_val.type
         if isinstance(scrut_ty, ir.PointerType):
             scrut_ty = scrut_ty.pointee
@@ -118,8 +118,8 @@ class PatternEmitter:
         if isinstance(match_val.type, ir.IntType):
             return self._emit_integer_match(expr, match_val)
 
-        # A char pattern is refused on every scrutinee but a u8 (LARB R72,
-        # #4196); a type none of the above took (a pointer, say) says so at
+        # A char pattern is refused on every scrutinee but a u8 (LARB R72);
+        # a type none of the above took (a pointer, say) says so at
         # the pattern rather than with the generic "not supported" below.
         self._refuse_char_arms(expr, False)
         raise NotImplementedError(f"Match on type {match_val.type} not yet supported")
@@ -279,7 +279,7 @@ class PatternEmitter:
             scrut = scrut.operand
         if expr.ctor_type is not None:
             # A generic user enum's instance, as monomorph inferred it from
-            # the payload (`match Hold(5)` is a `W$i64`, AGAST #2437).
+            # the payload (`match Hold(5)` is a `W$i64`).
             enum_name = self._resolve_enum_type_name(expr.ctor_type)
             if enum_name is not None:
                 return self._emit_enum_variant_with_type(scrut, enum_name), enum_name
@@ -366,7 +366,7 @@ class PatternEmitter:
         value = const.constant
         return -(1 << (width - 1)) <= value < (1 << width)
 
-    # --- AGAST #2027: arms of a float-annotated initialiser ------------------
+    # --- arms of a float-annotated initialiser ------------------
     #
     # `let a: f64 = 0` and `let a: f64 = <int expr>` convert the initialiser
     # to the annotation (sitofp, via _convert_type); so does `let a: f32 =
@@ -374,7 +374,7 @@ class PatternEmitter:
     # conversion per arm, so its arms merge at the annotation's float type
     # instead of being called irreconcilable (match: no value, once a raw
     # AttributeError in LetStmt) or merged at the "larger" int type (if:
-    # `if c then 0 else 1.5` truncated 1.5 to 1). Same rule as ritz1 #1946.
+    # `if c then 0 else 1.5` truncated 1.5 to 1). Same rule as ritz1.
 
     def _float_tail_ids(self, root: Optional[rast.Expr]) -> set:
         """Ids of the Match / If nodes that are value tails of `root`.
@@ -491,10 +491,10 @@ class PatternEmitter:
             phi.add_incoming(val, block)
         return phi
 
-    # --- AGAST #2094: the same arms with no float annotation -----------------
+    # --- the same arms with no float annotation -----------------
     #
     # With nothing to fix the merge type, an integer arm next to a float arm
-    # is a located error, worded as ritz1's (#1946). It applies only when the
+    # is a located error, worded as ritz1's. It applies only when the
     # merge's value is used: a statement-position if / match whose arm tails
     # are an int call and a float call has no merge to type.
 
@@ -502,7 +502,7 @@ class PatternEmitter:
         "match arms yield both an integer and a float value; write the "
         "integer arm as a float (`0.0`) or annotate the binding")
 
-    # --- AGAST #2093: a pointer into a float slot -----------------------------
+    # --- a pointer into a float slot -----------------------------
     #
     # LARB R1 / R4: nothing converts implicitly into a float but a number.
     # `let a: f64 = p` bound the pointer as an f64, and an if arm `p` next to
@@ -511,7 +511,7 @@ class PatternEmitter:
 
     POINTER_AS_FLOAT = "cannot use a pointer as a float"
 
-    # AGAST #3759: `pass` where a value is wanted, worded as ritz1's
+    # `pass` where a value is wanted, worded as ritz1's
     # (ritz1/src/pass_value.ritz). Located at the `pass`.
     PASS_HAS_NO_VALUE = (
         "`pass` has no value, so it can't be used where a value is wanted; "
@@ -526,7 +526,7 @@ class PatternEmitter:
         if at is None:
             origin = self._value_origin.get(id(val))
             at = origin[1] if origin is not None and origin[0] is val else None
-        # #4199: an arm block's value is its tail (`let q: *u8 ...` then
+        # an arm block's value is its tail (`let q: *u8 ...` then
         # `q`), reported there rather than at the block's first line.
         while isinstance(at, rast.Block) and at.expr is not None:
             at = at.expr
@@ -700,7 +700,7 @@ class PatternEmitter:
         self._note_int_merge(phi, [v for v, _ in incoming])
         return phi
 
-    # The trap's text after the value (AGAST #4586); ritz1's
+    # The trap's text after the value; ritz1's
     # MATCH_TRAP_TAIL is the same bytes.
     MATCH_TRAP_TAIL = " names no variant"
 
@@ -833,12 +833,12 @@ class PatternEmitter:
         self._refuse_arm_names(expr, lambda name: name in variant_names)
         names = [variant.name for variant in variants]
         # Ahead of coverage, which judges the fields a pattern has: `Two(a)`
-        # covered `Two(i32, i32)` (AGAST #2408).
+        # covered `Two(i32, i32)`.
         for arm in expr.arms:
             self._require_field_count(enum_name, arm.pattern)
         self._require_covered(expr, match_coverage.enum_gap(expr.arms, names))
         # An arm naming a variant this enum doesn't declare is that error, not
-        # an unreachable arm, though it follows every variant (AGAST #2349).
+        # an unreachable arm, though it follows every variant.
         for _arm, pattern in self._arm_patterns(expr):
             if isinstance(pattern, rast.VariantPattern):
                 self._require_enum_variant(enum_name, pattern.name, pattern.span)
@@ -859,7 +859,7 @@ class PatternEmitter:
                 enum_val = self.builder.load(enum_val)
             enum_alloca = self.builder._entry_alloca(enum_type, "match.enum")
             self.builder.store(enum_val, enum_alloca)
-        # A match owns a scrutinee it moved (AGAST #2177, set by the move
+        # A match owns a scrutinee it moved (set by the move
         # checker): the spill is a nameless binding in a drop scope of its
         # own, dropped after the arms meet unless an arm took its payload.
         scrut_flag = self._own_match_scrutinee(expr, enum_alloca)
@@ -878,7 +878,7 @@ class PatternEmitter:
 
         # The default when no arm is a catch-all.  Coverage (R6) means every
         # variant has an arm, so only a repr enum's stored value that names
-        # no variant reaches it (§10.1): that traps (AGAST #4586).  An
+        # no variant reaches it (§10.1): that traps.  An
         # untyped enum's index tag can't name no variant short of memory
         # corruption, so its default stays `unreachable`.
         unreachable_block = self.current_fn.append_basic_block("match.unreachable")
@@ -888,7 +888,7 @@ class PatternEmitter:
         switch = self.builder.switch(tag, default_block)
 
         # Add cases for each VariantPattern arm; an or-pattern's alternatives
-        # are each a case of its arm's block (AGAST #4450).
+        # are each a case of its arm's block.
         for i, (arm, arm_block) in enumerate(zip(expr.arms, arm_blocks)):
             for pattern in match_coverage.alternatives(arm.pattern):
                 if isinstance(pattern, rast.VariantPattern):
@@ -903,7 +903,7 @@ class PatternEmitter:
                 elif isinstance(pattern, rast.IdentPattern):
                     # IdentPattern with a variant name (e.g., just `None` without parens)
                     # `variant_to_enum` is global across every enum in scope, so a
-                    # bare name belonging to a *different* enum used to pass this
+                    # bare name belonging to a *different* enum would pass this
                     # test and then crash in the tag lookup. An unqualified name is
                     # only a variant case when it belongs to *this* enum; otherwise
                     # it is an ordinary catch-all binding.
@@ -933,7 +933,7 @@ class PatternEmitter:
         for i, (arm, arm_block) in enumerate(zip(expr.arms, arm_blocks)):
             self.builder.position_at_end(arm_block)
             pattern = arm.pattern
-            # The arm's payload bindings drop at its end (AGAST #2177).
+            # The arm's payload bindings drop at its end.
             if scrut_flag is not None:
                 self._push_drop_scope()
                 takes = getattr(arm, 'takes_payload', False)
@@ -987,7 +987,7 @@ class PatternEmitter:
                     # Wildcard patterns just discard the value
 
             # A bare name that isn't one of this enum's variants binds the
-            # scrutinee (§8.2, AGAST #4596): the enum value itself, so a
+            # scrutinee (§8.2): the enum value itself, so a
             # repr enum's `other as i32` sees a discriminant naming no
             # variant too. It reads the spill, never re-evaluates the place.
             binds_scrutinee = (isinstance(pattern, rast.IdentPattern)
@@ -1002,14 +1002,14 @@ class PatternEmitter:
                 self.ritz_types[pattern.name] = rast.NamedType(None, enum_name, [])
                 if scrut_flag is not None and takes:
                     # The binding took the scrutinee (its drop flag is
-                    # clear): it drops it once, unless moved (AGAST #4602).
+                    # clear): it drops it once, unless moved.
                     self._register_let_drop(pattern.name, scrut_val, expr.owns_scrutinee)
 
             # Emit the arm body
             # A `return` inside one arm must not leak has_returned past
             # the match — _emit_if saves/restores per branch; matches must
             # too, or the function's trailing expression is skipped and the
-            # merge block is left empty and unterminated (AGAST #1321,
+            # merge block is left empty and unterminated (
             # angelo loader/ttf.ritz). Reset per arm, recombined at merge.
             _saved_arm_returned = self.has_returned
             self.has_returned = False
@@ -1025,7 +1025,7 @@ class PatternEmitter:
             # per arm, terminated or not: _enum_match_result zips the values
             # with the exit blocks, so appending a value only for live arms
             # paired a `return` arm's `None` block with the next arm's value
-            # and the tail yielded a dummy 0 (AGAST #3318).
+            # and the tail yielded a dummy 0.
             arm_values.append(_PASS_ARM if self._arm_has_no_value(arm.body) else arm_val)
             if not self.builder.block.is_terminated:
                 arm_exit_blocks.append(self.builder.block)
@@ -1083,7 +1083,7 @@ class PatternEmitter:
         rast.LitPattern: "a literal pattern needs an integer scrutinee"}
 
     # A char literal is u8 (§2.6), so only a u8 scrutinee takes its pattern
-    # (LARB R72, AGAST #4196). On anything else — a wider integer, bool,
+    # (LARB R72). On anything else — a wider integer, bool,
     # StrView or enum — it is an error at the pattern.
     CHAR_PATTERN_NEEDS_U8 = "a character pattern needs a u8 scrutinee"
 
@@ -1219,19 +1219,19 @@ class PatternEmitter:
             # (a block ending in a statement). Those emit ir.Undefined (or a
             # nested match's NoValue), which cannot be phi'd: the match has
             # no value. It fell through to the `i32 0` dummy below, which a
-            # value consumer read as a silent 0 (#1357); a NoValue is
+            # value consumer read as a silent 0; a NoValue is
             # reported at this match instead, as _emit_integer_match does.
             if not all(hasattr(val, 'type') for val, _ in incoming):
                 return NoValue(getattr(expr, "span", None))
-            # A float-annotated initialiser fixes the merge type (#2027).
-            # #2094: unannotated int + float arms are refused if used.
+            # A float-annotated initialiser fixes the merge type.
+            # unannotated int + float arms are refused if used.
             merged = self._merge_float_arms(expr, incoming) if incoming else None
             if merged is not None:
                 return merged
             # Irreconcilable arm types (assignment arm yielding its enum
             # value next to a `pass` arm's dummy i32 0) also make this a
             # statement match — a phi would mix an integer constant into an
-            # enum-typed phi, invalid IR (AGAST #1321, font.ritz ensure_cmap).
+            # enum-typed phi, invalid IR (font.ritz ensure_cmap).
             #
             # Return a NoValue rather than falling through to the `i32 0`
             # dummy at the end of this function, as _emit_integer_match does.
@@ -1240,8 +1240,8 @@ class PatternEmitter:
             # `let v: i64 = match s { A(q) => p; B(q) => 7 }` compiled clean
             # and silently evaluated to 0 (test_match_mixed_type_arms.py).
             # Reading a NoValue raises MatchHasNoValue, located at this match
-            # (#1357; it was a raw `'_Undefined' ... no attribute 'type'`).
-            incoming = self._unify_tuple_arms(incoming)  # AGAST #3022
+            # (it was a raw `'_Undefined' ... no attribute 'type'`).
+            incoming = self._unify_tuple_arms(incoming)  #
             if incoming and not _arms_join(incoming):
                 return NoValue(getattr(expr, "span", None), self._why_arms_dont_join(incoming))
             if incoming:
@@ -1273,7 +1273,7 @@ class PatternEmitter:
         self._resolve_module_consts(expr)
         self._refuse_pattern_kind(expr, rast.VariantPattern)
         # A name that is an integer `const` compares (§8.2); a float or bool
-        # one would bind, and can't (AGAST #2407).
+        # one would bind, and can't.
         self._refuse_arm_names(expr, self._is_integer_const)
         gap = match_coverage.bool_gap if is_bool else match_coverage.scalar_gap
         self._require_covered(expr, gap(expr.arms, self.constants))
@@ -1313,7 +1313,7 @@ class PatternEmitter:
         switch = self.builder.switch(match_val, default_block)
 
         # Add cases for each literal pattern; an or-pattern's alternatives are
-        # each a case of its arm's block (AGAST #4450).
+        # each a case of its arm's block.
         for i, (arm, arm_block) in enumerate(zip(expr.arms, arm_blocks)):
             for pattern in match_coverage.alternatives(arm.pattern):
                 if isinstance(pattern, rast.LitPattern):
@@ -1402,7 +1402,7 @@ class PatternEmitter:
                 # A catch-all; reachability refused any arm after it.
                 self.builder.branch(arm_blocks[i])
                 break
-            # An or-pattern tests each alternative in turn (AGAST #4450).
+            # An or-pattern tests each alternative in turn.
             for pattern in match_coverage.alternatives(arm.pattern):
                 data = pattern.value.encode('utf-8')
                 nxt = self.current_fn.append_basic_block(f"match.next.{i}")
@@ -1454,7 +1454,7 @@ class PatternEmitter:
             if arm_binds:
                 self._bind_arm_name(pattern.name, match_val, match_val.type)
                 # The binding has the scrutinee's Ritz type, so a u32 `n`
-                # reads unsigned in the arm (AGAST #3344). No outer name can
+                # reads unsigned in the arm. No outer name can
                 # share it: a local can't rebind one, nor take a global's.
                 if scrut_ritz is not None:
                     self.ritz_types[pattern.name] = scrut_ritz
@@ -1463,14 +1463,14 @@ class PatternEmitter:
             # A `return` inside one arm must not leak has_returned past
             # the match — _emit_if saves/restores per branch; matches must
             # too, or the function's trailing expression is skipped and the
-            # merge block is left empty and unterminated (AGAST #1321,
+            # merge block is left empty and unterminated (
             # angelo loader/ttf.ritz). Reset per arm, recombined at merge.
             _saved_arm_returned = self.has_returned
             self.has_returned = False
             arm_val = self._emit_arm_body(expr, arm.body)
             self.has_returned = _saved_arm_returned
             self._end_diverging_arm(arm.body)
-            self._pin_arm_unsigned(arm_val)  # `n` still bound (AGAST #3344)
+            self._pin_arm_unsigned(arm_val)  # `n` still bound
             arm_values.append(_PASS_ARM if self._arm_has_no_value(arm.body) else arm_val)
 
             # Check if the arm already terminated (e.g., with return)
@@ -1501,13 +1501,13 @@ class PatternEmitter:
             # A live arm yielding no value (a block ending in a statement,
             # or a unit-typed `?`) makes the match a statement, not a value —
             # it cannot be a phi incoming. Read as one, the NoValue is
-            # reported at this match (#1357).
-            # AGAST #1321 (angelo hinting interpreter: opcode-dispatch match
+            # reported at this match.
+            # (an opcode-dispatch match
             # mixing `self.pop()?` value arms with `self.gs.rp0 = p` tails).
             if any(has_no_value(val) for val, _ in incoming):
                 return NoValue(getattr(expr, "span", None))
-            # A float-annotated initialiser fixes the merge type (#2027).
-            # #2094: unannotated int + float arms are refused if used.
+            # A float-annotated initialiser fixes the merge type.
+            # unannotated int + float arms are refused if used.
             merged = self._merge_float_arms(expr, incoming) if incoming else None
             if merged is not None:
                 return merged
@@ -1515,9 +1515,9 @@ class PatternEmitter:
             # enum value next to a `pass` arm's dummy i32 0) mean nobody can
             # consume this match as a value: it is a statement. Building a
             # phi would put an integer constant into an enum-typed phi —
-            # invalid IR (AGAST #1321, angelo font.ritz ensure_cmap).
+            # invalid IR (angelo font.ritz ensure_cmap).
             # All-integer mixes are fine: they widen below / convert.
-            incoming = self._unify_tuple_arms(incoming)  # AGAST #3022
+            incoming = self._unify_tuple_arms(incoming)  #
             if incoming and not _arms_join(incoming):
                 return NoValue(getattr(expr, "span", None), self._why_arms_dont_join(incoming))
             if incoming:

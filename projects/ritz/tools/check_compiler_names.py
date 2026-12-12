@@ -44,7 +44,7 @@ ALLOWED = frozenset(
 )
 
 # Frozen snapshots of earlier eras may legitimately name the old compiler;
-# #5068 does not rewrite history.
+# they are not rewritten.
 HISTORY_PREFIXES = (
     "projects/ritz/docs/archive/",
     "docs/archive/",

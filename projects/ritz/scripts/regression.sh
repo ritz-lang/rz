@@ -42,15 +42,15 @@ EXAMPLES_DIR="$ROOT_DIR/examples"
 # Set RITZ_PATH for import resolution (ritz1 needs this to find ritzlib)
 export RITZ_PATH="$ROOT_DIR"
 
-# A block of TCP ports per regression run, for the server examples (AGAST
-# #1535, per example since #1806).
+# A block of TCP ports per regression run, for the server examples, one block
+# per example.
 #
-# 74_async_tiers, 75_tier2_uring and 76_tier3_http used to bind fixed ports.
-# Rooms gate in parallel on one host, so the second run to reach 75 found 9002
-# taken, printed "Failed to bind", exited 0 -- and compare_runs called that a
-# termination change: a false red that teaches people to rerun until green.
+# 74_async_tiers, 75_tier2_uring and 76_tier3_http must not bind fixed ports.
+# Rooms gate in parallel on one host, so the second run to reach 75 would find
+# 9002 taken, print "Failed to bind", exit 0 -- and compare_runs would call that
+# a termination change: a false red that teaches people to rerun until green.
 #
-# Examples now run in parallel (AGAST #1806), so each server needs its own
+# Examples run in parallel, so each server needs its own
 # port: example number i (its position in the sorted corpus) gets base + i.
 # The port reaches the program as RITZ_EXAMPLE_PORT in run_binary's fixed
 # `env -i` environment, and ONLY for examples whose source reads
@@ -106,16 +106,16 @@ RUN_STAGE=""
 QUICK_MODE=0
 VERBOSE=0
 
-# Examples built and run at once in Stages 1, 3 and 4 (AGAST #1806).  Output
+# Examples built and run at once in Stages 1, 3 and 4.  Output
 # is still printed in corpus order, so a log does not depend on this.  The
-# default is 8 capped by the cgroup memory limit (AGAST #5076): a 5G room
+# default is 8 capped by the cgroup memory limit: a 5G room
 # cannot host 8 workers at a few hundred MB each beside the compiler and the
 # agent.
 # The harness self-tests source this file from a sandbox with no tools/ tree,
 # so a missing sizer falls back to the old 8 rather than aborting.
 REGRESSION_JOBS="${REGRESSION_JOBS:-$(python3 "$ROOT_DIR/tools/job_sizing.py" regression 2>/dev/null || echo 8)}"
 
-# Stage 1 baseline cache (AGAST #1806): ritz0's observation of an example
+# Stage 1 baseline cache: ritz0's observation of an example
 # (built? test.sh result, stdout, exit) depends only on inputs that
 # regression_baseline_keys.py hashes, so it is reused until one changes.
 # Outside BUILD_DIR, which the gate wipes.  Only clean passes are cached.
@@ -193,10 +193,10 @@ fi
 # Setup
 mkdir -p "$BUILD_DIR"
 
-# Keep the captured stdout/exit files when anything failed.  This used to be an
-# unconditional `rm -rf` on EXIT, which meant a failing run in CI destroyed the
-# only evidence of *why* it failed -- you got "output mismatch" and nothing to
-# diff.  On success there is nothing worth keeping, so clean up as before.
+# Keep the captured stdout/exit files when anything failed.  An
+# unconditional `rm -rf` on EXIT would destroy the only evidence of *why* a
+# failing run in CI failed -- you would get "output mismatch" and nothing to
+# diff.  On success there is nothing worth keeping, so clean up.
 cleanup_build_dir() {
     if [[ ${KEEP_ARTIFACTS:-0} -eq 1 ]]; then
         echo ""
@@ -228,18 +228,18 @@ warn() {
 # produces the *right* answer.  Everything else compares stage against stage,
 # which three compilers agreeing on the same wrong output passes.
 #
-# This used to be gated on a hardcoded name list:
+# The gate is the file's existence, not a hardcoded name list such as
 #
 #     INTERACTIVE_EXAMPLES="05_cat 06_grep 07_wc 08_echo 09_head 10_tail"
 #
-# Four of those six names no longer existed (the corpus was renumbered: 08_echo
-# is 03_echo, 09_head is 06_head, 06_grep and 10_tail are gone).  So of the 68
-# examples that ship a test.sh, exactly 2 ever had it executed.  66 files of
-# real assertions -- 06_head/test.sh checks default-10-lines, `-n 5` and the
-# stdin path against `seq` output and exits 1 on mismatch -- had never run in
-# CI.  See AGAST #1359.
+# A list rots when the corpus is renumbered: four of those six names do not
+# exist (08_echo is 03_echo, 09_head is 06_head, 06_grep and 10_tail are gone).
+# So of the 68 examples that ship a test.sh, exactly 2 would have it executed.
+# 66 files of real assertions -- 06_head/test.sh checks default-10-lines,
+# `-n 5` and the stdin path against `seq` output and exits 1 on mismatch --
+# would never run in CI.
 #
-# The trigger is now the file's existence.  There is no list to rot, and
+# With the file's existence as the trigger there is no list to rot, and
 # assert_test_scripts_all_ran() below fails the suite if the number executed
 # ever drops below the number on disk, so adding an example with a test.sh
 # cannot silently opt out of correctness checking.
@@ -284,19 +284,19 @@ resolve_bin_name() {
 # Get the list of example directories.
 #
 # Examples are NOT all at examples/<name>/ — the tier5_async corpus lives one
-# level deeper at examples/tier5_async/<name>/.  A `-maxdepth 1` walk (what
-# this used to do) saw 17 of 85 example dirs, and the 11 of those with a
-# src/main.ritz happened to be exactly the known-broken set.  Every stage
-# then skipped everything and the suite exited 0 having asserted nothing.
+# level deeper at examples/tier5_async/<name>/.  A `-maxdepth 1` walk would
+# see only 17 of 85 example dirs, and the 11 of those with a
+# src/main.ritz happen to be exactly the known-broken set.  Every stage
+# would then skip everything and the suite exit 0 having asserted nothing.
 # Walk the whole tree and let the per-directory probe decide.
 #
 # src/main.ritz is the usual entry point but NOT the only one.  An example that
 # declares its binaries explicitly is free to name their sources anything:
 # 04_true_false builds `true` from src/true.ritz and `false` from src/false.ritz
-# and has no main.ritz at all.  Keying discovery on main.ritz made that example
+# and has no main.ritz at all.  Keying discovery on main.ritz would make that example
 # invisible to every stage of this suite -- never compiled, never run, and its
 # test.sh (which checks `./true` exits 0 and `./false` exits 1) never executed.
-# It was reported neither as a pass nor a failure; it simply did not appear.
+# It would be reported neither as a pass nor a failure; it simply would not appear.
 #
 # So: a directory is an example if it has src/main.ritz, OR if its ritz.toml
 # declares at least one [[bin]].  A ritz.toml with neither (test_deps/squeeze,
@@ -315,9 +315,9 @@ get_examples() {
 # entries in known-failures/<agast>.toml (workspace root), unit = the example
 # key.  Listed failures are reported and skipped; anything NOT listed that
 # fails to compile is a hard failure.  The one parser and the one outcome rule
-# live in tools/known_failures.py (AGAST #1834); this file only asks it.
+# live in tools/known_failures.py; this file only asks it.
 #
-# Previously every ritz0 compile failure was a silent `skip`, so the suite
+# Were every ritz0 compile failure a silent `skip`, the suite
 # could not go red no matter how much broke.  The list is the difference
 # between "we know about these" and "we assert nothing".  ritz0 and ritz1 have
 # separate entries: a shared list would let a ritz1 regression hide behind a
@@ -369,15 +369,15 @@ KNOWN_FAILURES_CLI="$ROOT_DIR/tools/known_failures.py"
 
 # Strict xpass: a listed example that COMPILES fails the stage.
 #
-# This used to be a warn().  A warning does not force anything: the entry stays,
+# This is not a warn().  A warning does not force anything: the entry stays,
 # the suite stays green, and the list drifts from the compiler it claims to
 # describe.  That is the same "advisory gate is not a gate" shape main.yml
 # rejects for continue-on-error.
 #
-# Discovered 2026-09-07 (AGAST #1365): 74_async_tiers and 75_tier2_uring were
+# Why a warning is not enough: 74_async_tiers and 75_tier2_uring were
 # allowlisted as "async/uring corpus -- unmigrated against the current async
 # framework".  Both were in fact blocked only on the legacy `&x` address-of
-# syntax that commit 6da1440 migrated everywhere else; 76_tier3_http, the third
+# syntax that was migrated everywhere else; 76_tier3_http, the third
 # member of the same ladder, was migrated and is not on the list.  Two lines of
 # sed made both compile.  Nothing told anyone, because the check only warned.
 #
@@ -465,20 +465,20 @@ example_key() {
 # Args: $1=compiler ("ritz0" | "ritz1_bootstrap" | "ritz1"), $2=source,
 #       $3=output_binary
 #
-# All three compilers go through build.py.  The old ritz1 path hand-rolled
+# All three compilers go through build.py.  A hand-rolled
 #     $compiler main.ritz -o out.ll && clang out.ll -o bin -nostdlib
-# which links neither the runtime `_start` shim nor any ritzlib object, so it
-# could only ever have worked for a single-file program with no imports.  In
-# practice every multi-module example failed to link and the handful that did
-# link segfaulted immediately for want of an entry point (exit 139).  That is
-# a property of the harness, not of ritz1 — measuring it told us nothing.
+# links neither the runtime `_start` shim nor any ritzlib object, so it
+# could only ever work for a single-file program with no imports.  Every
+# multi-module example would fail to link and the handful that did
+# link would segfault immediately for want of an entry point (exit 139).  That is
+# a property of the harness, not of ritz1 -- measuring it tells nothing.
 # Args: $1=compiler, $2=example_dir, $3=output_binary
 #
-# Takes the example DIRECTORY, not a source path.  It used to take
-# "$example_dir/src/main.ritz" and recover the directory with
-# dirname(dirname(...)) -- which happened to work even for examples that have
-# no main.ritz, but only by accident, and it made the callers assert a file
-# exists that for 04_true_false does not.  build.py builds the package by path
+# Takes the example DIRECTORY, not a source path.  Recovering the directory
+# from "$example_dir/src/main.ritz" with dirname(dirname(...)) happens to work
+# even for examples that have no main.ritz, but only by accident, and it
+# would make the callers assert a file exists that for 04_true_false does not.
+# build.py builds the package by path
 # and decides for itself which sources to compile.
 compile_with() {
     local compiler="$1"
@@ -512,18 +512,18 @@ compile_with() {
         # examples have no [[bin]] section at all, so the [package] fallback is
         # the common case, not the exception.  Shared with run_test_script so
         # the two cannot drift apart -- they did, and run_test_script's copy
-        # (which fell back to basename) is what #1359 records.
+        # (which fell back to basename) is what the baseline records.
         local bin_name
         bin_name=$(resolve_bin_name "$example_dir")
         local built_bin=""
         for cand_name in "$bin_name" "$example_name"; do
             # Skip an empty name: "$dir/build/debug/" is the *directory*, and
-            # `-x` is true for directories, so an empty bin_name used to select
-            # the build dir itself.  `cp` then failed with "omitting directory"
-            # and the caller sailed on to `return 0` -- a build reported as
+            # `-x` is true for directories, so an empty bin_name would select
+            # the build dir itself.  `cp` then fails with "omitting directory"
+            # and the caller sails on to `return 0` -- a build reported as
             # successful with no binary produced.  Downstream, `timeout` on the
-            # missing path yielded exit 127, which every stage happily recorded
-            # as a legitimate baseline.  41 of 68 stage-1 "passes" were that.
+            # missing path yields exit 127, which every stage would happily record
+            # as a legitimate baseline.
             [[ -n "$cand_name" ]] || continue
             local cand="$example_dir/build/debug/$cand_name"
             if [[ -f "$cand" && -x "$cand" ]]; then
@@ -537,8 +537,8 @@ compile_with() {
         if [[ -z "$built_bin" ]]; then
             return 1
         fi
-        # Propagate cp's status.  This used to be the last command in the
-        # block, followed by an unconditional `return 0`, so a failed copy was
+        # Propagate cp's status.  It must not be the last command in the
+        # block, followed by an unconditional `return 0`: a failed copy would be
         # indistinguishable from a successful build.
         cp "$built_bin" "$output" || return 1
         [[ -f "$output" && -x "$output" ]] || return 1
@@ -589,7 +589,7 @@ RUN_TIMEOUT=""
 # SIGDFL -- a command prefix that execs its arguments with every signal
 # disposition reset to SIG_DFL.  run_binary and run_test_script put it in
 # front of the program, so it sees the dispositions it would see run by hand
-# from a shell -- AGAST #3180, #3171.
+# from a shell.
 #
 # The harness's own parent can hand it ignored signals: a GitHub Actions job
 # starts with SIGPIPE ignored (SigIgn 0x1000), and an `&` job of a
@@ -624,7 +624,7 @@ fi
 # The budget is enforced here, not by timeout(1), whose behaviour depends on
 # which one is installed: GNU `timeout --signal=KILL` exits 137, uutils 0.10
 # exits 124 for the same KILL, and uutils 0.2.2 never delivers the KILL at
-# all -- AGAST #3139, #3157.  A watchdog `sleep` races the job under
+# all.  A watchdog `sleep` races the job under
 # `wait -n`; if the watchdog wins, the session is KILLed and the result is
 # 137 on every host.  Either way the loser is killed and reaped, so neither
 # outlives us.  `wait -n -p` (bash >= 5.1) names the job that finished and
@@ -636,7 +636,7 @@ fi
 # caller's own shell (not a subshell), which alone can wait for its jobs;
 # wrap the call in `{ ...; } 2>/dev/null` to swallow bash's "Killed" report.
 #
-# The ticker -- AGAST #3228.  bash's `wait -n` can lose a child's exit: it
+# The ticker.  bash's `wait -n` can lose a child's exit: it
 # checks its job table for a dead job, unblocks SIGCHLD, and only then
 # blocks in waitpid(-1).  A job that exits in between is reaped by the
 # SIGCHLD handler, so that waitpid sleeps until the *next* child exits and
@@ -647,7 +647,7 @@ fi
 # short `sleep` ticks alongside: whatever wakeup is lost, another child is
 # due within WATCHDOG_TICK, and the next `wait -n` sees the dead job.
 #
-# On bash 5.2 it does not -- AGAST #3242.  There, every wait_for() ends in
+# On bash 5.2 it does not.  There, every wait_for() ends in
 # a bare notify_and_cleanup() (5.2 jobs.c:3203; 5.3 retires only the job
 # it waited for), and inside a command substitution that retires every
 # dead job but the newest async one: deleted from the job table, its
@@ -661,7 +661,7 @@ fi
 WATCHDOG_TICK=0.1
 
 # kill_session SID -- KILL every process in session SID, pass after pass,
-# until a pass finds none -- AGAST #3222.  One `pkill -s` is a single /proc
+# until a pass finds none.  One `pkill -s` is a single /proc
 # scan: a process forked after the scan read the directory, by a parent it
 # then KILLs, is never seen.  Once its parent is dead it can fork no more,
 # so the next pass finds it; each pass shrinks the session by a generation.
@@ -700,7 +700,7 @@ watchdog_wait() {
     # can lose its wakeup the same way, and must then find the next exit
     # already on its way, not a budget away.
     #
-    # KILL, never TERM -- AGAST #3211.  After a fast job a sleep is often
+    # KILL, never TERM.  After a fast job a sleep is often
     # still a fork of this shell that has not exec'd yet.  Sent TERM there,
     # bash catches it and either runs the EXIT trap it inherited
     # (regression.sh's cleanup_build_dir; a self-test's `rm -rf $SCRATCH`),
@@ -710,7 +710,7 @@ watchdog_wait() {
     kill -KILL "$tick" 2>/dev/null
     if [[ "$first" == "$wd" ]]; then
         # Watchdog fired with the job still running: timed out.  KILL the
-        # leader by pid first -- AGAST #3222.  SID names a session only once
+        # leader by pid first.  SID names a session only once
         # the job has exec'd setsid and setsid() has run; a job stalled
         # before that is still in our session, `pkill -s` matches nothing,
         # and `wait SID` waited for it to end on its own.  Its pid is SID
@@ -733,10 +733,10 @@ run_binary() {
     local stdout_file="$2"
     local exit_file="$3"
 
-    # A missing binary must never become a baseline.  `env` (`timeout`, until
-    # #3157) reports 127 ("command not found") for a path that does not exist,
+    # A missing binary must never become a baseline.  `env` (`timeout`)
+    # reports 127 ("command not found") for a path that does not exist,
     # which is indistinguishable from a program that genuinely exited 127 -- so an
-    # absent binary used to be recorded as "exit=127, no output", and the next
+    # absent binary would be recorded as "exit=127, no output", and the next
     # stage's equally-absent binary matched it perfectly.  Two things that
     # never ran comparing equal is not a passing test.
     if [[ ! -f "$binary" || ! -x "$binary" ]]; then
@@ -768,7 +768,7 @@ run_binary() {
     # real difference is now genuinely attributable to the compiler.
     # A *fixed* path, not mktemp: a random directory name would leak into the
     # output of any program that prints its own cwd, reintroducing the very
-    # nondeterminism this is meant to remove.  Per example since #1806
+    # nondeterminism this is meant to remove.  One path per example
     # ($BUILD_DIR/sandbox/<key>, set by the stage worker): the same path in
     # every stage, and never shared with an example running alongside.
     local sandbox="${RUN_SANDBOX:-$BUILD_DIR/sandbox/default}"
@@ -777,8 +777,7 @@ run_binary() {
     # Close stdin (</dev/null) to prevent programs like cat/grep from hanging.
     # Bound it with a KILL at the budget (watchdog_wait, below).
     #
-    # Write straight to a file.  Do NOT reintroduce a pipe here.  The original
-    # form was:
+    # Write straight to a file.  Do NOT use a pipe here.  A form like:
     #
     #     ( timeout --signal=KILL 5s "$binary" ) | head -c 1048576 > "$stdout_file"
     #
@@ -792,8 +791,8 @@ run_binary() {
     # which is why it never reproduced locally.
     #
     # No pipe means nothing can hold an EOF hostage.  The runaway-output cap
-    # that `head -c` used to provide is now an RLIMIT_FSIZE (`ulimit -f`),
-    # enforced by the kernel on the process itself.  bash counts `ulimit -f` in
+    # is an RLIMIT_FSIZE (`ulimit -f`), not a `head -c`, enforced by the kernel
+    # on the process itself.  bash counts `ulimit -f` in
     # 1024-byte blocks (not the 512 that POSIX names for some other tools), so
     # 1024 here is 1 MiB -- the same cap `head -c 1048576` applied, kept in
     # agreement with the truncation check below.
@@ -832,14 +831,14 @@ run_binary() {
     # own stderr, three times per gate.  That death is the expected outcome
     # and is recorded below as exit 153 / non-terminating.
     #
-    # Bounded by watchdog_wait (see there), not timeout(1) -- AGAST #3157:
+    # Bounded by watchdog_wait (see there), not timeout(1):
     # under uutils 0.2.2 `timeout --signal=KILL` never KILLed, so a hung
     # example ran unbounded.  The program runs as its own session leader
     # (`&` + exec setsid, which execs in place), so on timeout the whole
     # session is KILLed and recorded as 137.  "${SIGDFL[@]}" resets every
     # signal to its default (see SIGDFL): the program must not inherit the
     # SIG_IGN on SIGINT/SIGQUIT bash gives an `&` job, nor any its own parent
-    # gave the harness (SIGPIPE, on a CI runner -- AGAST #3180).
+    # gave the harness (SIGPIPE, on a CI runner).
     local sid exit_code
     { ( cd "$sandbox" && ulimit -f 1024 && \
       exec setsid "${SIGDFL[@]}" env -i \
@@ -883,8 +882,8 @@ run_binary() {
     # actually supports.  See compare_runs.
     #
     # 153 is 128+25 (SIGXFSZ): the kernel killed the program for exceeding the
-    # `ulimit -f` output cap.  That is the rlimit's way of saying what `head -c`
-    # used to say by closing the pipe -- a runaway generator -- so it belongs in
+    # `ulimit -f` output cap.  That is the rlimit's way of saying what a
+    # `head -c` pipe would say by closing it -- a runaway generator -- so it belongs in
     # the same bucket as 124/137 rather than being reported as a crash.
     local truncated=0
     [[ $(wc -c < "$stdout_file") -ge 1048576 ]] && truncated=1
@@ -895,8 +894,8 @@ run_binary() {
     # A server that could not bind its port never ran: what we captured says
     # something about the host (another process, another regression run),
     # nothing about the compiler.  Record that separately so compare_runs can
-    # say so, rather than reading "exited at once" as a termination change --
-    # AGAST #1535.  Matches every server's wording ("Failed to bind",
+    # say so, rather than reading "exited at once" as a termination change.
+    # Matches every server's wording ("Failed to bind",
     # "Failed to bind to port N") at the start of a line.
     if grep -q '^Failed to bind' "$stdout_file" 2>/dev/null; then
         echo "1" > "${exit_file}.infra"
@@ -962,7 +961,7 @@ run_test_script() {
     done < <(resolve_bin_names "$example_dir")
 
     # Run test.sh in a session of its own and kill that whole session once it
-    # returns -- AGAST #3139.  59_async_net and 60_echo_server fork a server
+    # returns.  59_async_net and 60_echo_server fork a server
     # and a client; when the parent bails out early its test.sh exits while
     # the children sit in accept/connect, reparented to init, holding ports
     # and memory on a shared gate host.  timeout's own group KILL only covers
@@ -971,7 +970,7 @@ run_test_script() {
     #
     # Bounded by watchdog_wait (see there), not timeout(1): a timeout is
     # reported as 137 whichever timeout is installed.  "${SIGDFL[@]}": test.sh
-    # starts with default dispositions, as it would by hand -- AGAST #3171.
+    # starts with default dispositions, as it would by hand.
     local sid result
     { setsid "${SIGDFL[@]}" bash "$test_script" >/dev/null 2>&1 </dev/null &
       sid=$!
@@ -1028,8 +1027,8 @@ check_test_script() {
 #
 # The point of this is that the fix above must not itself rot.  The previous
 # mechanism was correct on the day it was written and matched 2 of 68 examples
-# by the time anyone looked; #1327 and #1333 are two more allowlists that
-# decayed the same way.  A floor keyed off the filesystem cannot drift: add an
+# by the time anyone looked; other allowlists have decayed the same way.
+# A floor keyed off the filesystem cannot drift: add an
 # example with a test.sh and either it runs or the suite goes red.
 #
 # Legitimate non-runs are compile failures, which are already reported (or
@@ -1128,7 +1127,7 @@ compare_runs() {
 }
 
 # ============================================================================
-# Parallel corpus runs (AGAST #1806)
+# Parallel corpus runs
 # ============================================================================
 #
 # Stages 1, 3 and 4 each build and run every example.  One at a time that was
@@ -1294,12 +1293,12 @@ stage1_judge() {
 
     # Correctness gate: the example's own test.sh, if it ships one.
     #
-    # This no longer REPLACES the run-and-record below -- it precedes it.
-    # The old code, for the 2 examples it reached, wrote the literal string
-    # "TESTED_VIA_SCRIPT" as the stage-1 baseline, which removed those
-    # examples from the cross-stage differential entirely.  Running both
-    # means an example with a test.sh is checked for the right answer here
-    # AND for ritz0/ritz1_bootstrap/ritz1 agreement in stages 3 and 4.
+    # This does not REPLACE the run-and-record below -- it precedes it.
+    # Writing the literal string "TESTED_VIA_SCRIPT" as the stage-1 baseline
+    # would remove the example from the cross-stage differential entirely.
+    # Running both means an example with a test.sh is checked for the right
+    # answer here AND for ritz0/ritz1_bootstrap/ritz1 agreement in stages 3
+    # and 4.
     # (Reported as check_test_script does; see there.)
     if [[ -f "$obs/testrc" ]]; then
         local rc
@@ -1480,8 +1479,8 @@ run_stage2() {
     echo "----------------------------------------"
 
     # Build ritz1 with its own Makefile, into ritz1/build/ritz1_bootstrap, the path
-    # Stage 3 runs.  (This used to cd into ritz1/ and then `cp build/ritz1_bootstrap`
-    # onto that same path, which only ever failed with "are the same file".)
+    # Stage 3 runs.  (Not a cd into ritz1/ followed by `cp build/ritz1_bootstrap`
+    # onto that same path, which fails with "are the same file".)
     local make_output make_status
     make_output=$(make -C "$ROOT_DIR/ritz1" -j"$(sh "$SCRIPT_DIR/ritz1-jobs.sh")" ritz1_bootstrap 2>&1)
     make_status=$?
@@ -1512,11 +1511,11 @@ run_stage2() {
 # compile, record the raw accept/reject for Stage 5 (before any allowlist),
 # run the example's test.sh, run it and compare with the Stage 1 baseline.
 
-# Stage 5 proof hooks (AGAST #3200).  scripts/prove-stage5-divergence.sh
+# Stage 5 proof hooks.  scripts/prove-stage5-divergence.sh
 # synthesises a ritz1_bootstrap vs ritz1 divergence that the allowlist
-# silences in Stage 4, and asserts Stage 5 still fails the suite.  It used to
-# text-patch a copy of this file at Stage 4's compile line, and rotted when
-# that line moved here.  Two env vars replace the patch:
+# silences in Stage 4, and asserts Stage 5 still fails the suite.  Text-patching
+# a copy of this file at Stage 4's compile line would rot when that line
+# moves, so two env vars drive it:
 #
 #   RITZ_KNOWN_FAILURES                       a known-failures directory
 #                                             (see known_verdict)
@@ -1550,9 +1549,8 @@ differential_worker() {
     # No Stage 1 baseline (ritz0 cannot compile it): there is nothing to diff
     # the output against, and inventing a baseline would be worse than not
     # comparing.  But the compiler is still ASKED to compile it, and its
-    # accept/reject goes into Stage 5's record.  This used to skip before
-    # compile_with (AGAST #1341), so neither ritz1_bootstrap nor ritz1 ever
-    # saw these examples, they were absent from both accept sets, and a
+    # accept/reject goes into Stage 5's record.  Skipping before
+    # compile_with would keep these examples out of both accept sets, and a
     # divergence on them could not turn Stage 5 red.  No allowlist is
     # consulted: a rejection here is expected (ritz0 rejects it too) and is a
     # skip either way; only Stage 5 judges it, by comparing the two compilers.
@@ -1610,8 +1608,8 @@ record_stage_tally() {
     TOTAL_SKIPPED=$((TOTAL_SKIPPED + $4))
 }
 
-# Stages 3 and 4 (AGAST #1838: they were the same 55 lines with the compiler
-# swapped).  Run differential_worker over the corpus with <compiler>, mark its
+# Stages 3 and 4 share one body, differing only in the compiler.  Run
+# differential_worker over the corpus with <compiler>, mark its
 # accept set as complete for Stage 5, and record the tally.  Each stage's own
 # function keeps only what differs: making sure its compiler exists.
 # scripts/test-regression-compare-stage.sh tests it.
@@ -1650,7 +1648,7 @@ run_stage3() {
     run_compare_stage 3 ritz1_bootstrap "ritz1_bootstrap"
 }
 
-# --- Per-stage timing (AGAST #1802) -----------------------------------------
+# --- Per-stage timing -----------------------------------------
 # Nobody could say where the gate's time went: every baseline in the
 # fast-iteration review had to be reconstructed from log timestamps.  Each
 # stage the suite runs goes through run_timed, and the Summary prints the list.
@@ -1686,14 +1684,14 @@ run_stage4() {
     local ritz1="$ROOT_DIR/ritz1/build/ritz1"
 
     # Make ritz1 current, reusing the one matrix-full (or
-    # `make ritz1-bootstrap`) already built -- AGAST #1802.
+    # `make ritz1-bootstrap`) already built.
     #
-    # This used to be `make -s bootstrap BUILD_DIR="$BUILD_DIR" 2>/dev/null`.
+    # Not `make -s bootstrap BUILD_DIR="$BUILD_DIR" 2>/dev/null`.
     # A command-line BUILD_DIR overrides ritz1/Makefile's for every object and
     # .d file (only build/ritz1_bootstrap and build/ritz1 are hard-coded), so
-    # Stage 4 recompiled all of ritz1 into an empty .regression/, relinked
-    # build/ritz1_bootstrap mid-run and rebuilt ritz1 from scratch: 55 s on
-    # CI, 3-4 min locally, with the build's stderr thrown away.  Now make
+    # Stage 4 would recompile all of ritz1 into an empty .regression/, relink
+    # build/ritz1_bootstrap mid-run and rebuild ritz1 from scratch: 55 s on
+    # CI, 3-4 min locally, with the build's stderr thrown away.  So make
     # decides: the -q probe answers "current" and nothing is built; otherwise
     # it is an ordinary incremental build in ritz1/build, -j capped by
     # RITZ1_JOBS, with its output in the log.
@@ -1750,8 +1748,8 @@ run_stage4() {
 # examples at least one compiler handles.  Wherever BOTH compilers reject
 # the same program, the name is absent from both sets, the sets match, and
 # Stage 5 goes green — agreement-by-shared-breakage, not a fixed point.
-# That is exactly how AGAST #1325 (a monomorphization divergence) hid behind
-# #1309's phi bug: the phi bug made both compilers reject 49_ritzgen, so the
+# That is exactly how a monomorphization divergence hid behind
+# a phi bug: the phi bug made both compilers reject 49_ritzgen, so the
 # sets agreed.  Fixing the phi bug made ritz1_bootstrap accept it, ritz1
 # still rejected it, and only then did Stage 5 correctly go red.
 #
@@ -1761,7 +1759,7 @@ run_stage4() {
 # is correct".  Shrinking the known-failures lists is what narrows the blind
 # spot; nothing inside this function can.
 #
-# A second door into the same blind spot, now closed (AGAST #1341): an
+# A second door into the same blind spot, now closed: an
 # example with no ritz0 baseline was skipped by Stages 3/4 before either
 # compiler was even ASKED to compile it, so it was absent from both sets
 # without anyone having rejected it.  On 2026-09-04 that hid 9 of 80
@@ -1788,12 +1786,12 @@ run_stage5() {
         return 0
     fi
 
-    # The denominator (AGAST #1341).  This line used to say "fixed point holds
-    # (N examples)" with N = |accept set|, which on 2026-09-04 was 53 of an
-    # 80-example corpus and never said so.  Now every corpus example must have
-    # an outcome, accepted or rejected, from BOTH compilers.  One that does
-    # not was never asked, and agreement about it is not evidence of anything,
-    # so a gap fails here rather than shrinking the count.
+    # The denominator.  A line saying "fixed point holds (N examples)" with
+    # N = |accept set| would never say how much of the corpus it covered.
+    # Every corpus example must have an outcome, accepted or rejected, from
+    # BOTH compilers.  One that does not was never asked, and agreement about
+    # it is not evidence of anything, so a gap fails here rather than
+    # shrinking the count.
     local corpus="$BUILD_DIR/stage5_corpus" d k
     while IFS= read -r d; do
         example_key "$d"
@@ -1877,8 +1875,8 @@ if [[ -n "${RITZ_REGRESSION_LIB_ONLY:-}" ]]; then
     return 0 2>/dev/null || exit 0
 fi
 
-# Every stage runs from projects/ritz.  Stages 3-5 used to get there as a side
-# effect of Stage 2's trailing `cd "$ROOT_DIR"`.
+# Every stage runs from projects/ritz, not as a side effect of Stage 2's
+# trailing `cd "$ROOT_DIR"`.
 cd "$ROOT_DIR" || exit 1
 
 echo ""

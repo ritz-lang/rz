@@ -119,7 +119,7 @@ def _emit(compiler, path, ll, work):
     if compiler == "ritz0":
         return run_ritz0([str(path), "-o", str(ll)], cwd=work, env=env, timeout=300)
     binary = RITZ1_BUILD / compiler
-    # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
+    # Never skip: the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     return subprocess.run([str(binary), str(path), "-o", str(ll)], check=False, cwd=work, env=env,
                           capture_output=True, text=True, timeout=300)
@@ -148,7 +148,7 @@ def _batch_compile(compiler, path, work):
 
 
 def _run(compiler, tmp_path, name, src):
-    got = batching.run(compiler, src, _batch_build, compile=_batch_compile)  # #2806
+    got = batching.run(compiler, src, _batch_build, compile=_batch_compile)
     if got is not None:
         return got
     batching.per_row()
@@ -179,8 +179,8 @@ def test_cryptosec_shape_runs_as_ritz0_runs_it(compiler, tmp_path, name):
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_cryptosec_mem_compiles(compiler, tmp_path):
     assert MEM_RITZ.is_file(), "projects/cryptosec/lib/mem.ritz is tracked; its absence is a broken checkout, not an environment (AGAST #3797)"
-    # mem_burn_stack wipes through ritzlib's secure_zero (#1864),
-    # which replaced the `nopl ({ptr})` barrier (#1986, ritz1 since #3395).
+    # mem_burn_stack wipes through ritzlib's secure_zero,
+    # which replaced the `nopl ({ptr})` barrier (ritz1 too).
     comp = _emit(compiler, MEM_RITZ, tmp_path / "mem.ll", tmp_path)
     assert comp.returncode == 0, comp.stdout + comp.stderr
     assert "secure_zero" in (tmp_path / "mem.ll").read_text()

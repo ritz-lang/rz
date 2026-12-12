@@ -31,8 +31,8 @@ BUILTIN_TYPES = {
 }
 
 
-# The scalars: built-in types closed to `impl`, inherent or trait (LARB R36,
-# AGAST #3370; spec §12.2).  R36's revisit (Aaron, 2026-11-20, AGAST #4294)
+# The scalars: built-in types closed to `impl`, inherent or trait (LARB R36;
+# spec §12.2).  R36's revisit
 # admits a *trait* impl on one — `impl Display for i64` — but only in the file
 # that declares the trait.  SIMD vectors aren't in R36.
 PRIMITIVES = frozenset({
@@ -140,9 +140,9 @@ def check_unknown_impl_targets(module: rast.Module) -> list[str]:
                   if isinstance(item, rast.TraitDef)}
     known = {item.name for item in module.items
              if isinstance(item, (rast.StructDef, rast.EnumDef))}
-    # A type alias is known, but not an impl target (LARB R35, #3368): a
+    # A type alias is known, but not an impl target (LARB R35): a
     # type's methods live under the name it was declared with, and an alias
-    # of an imported type would be a way around #3256.
+    # of an imported type would be a way around the rule.
     aliases = {item.name: item.target for item in module.items
                if isinstance(item, rast.TypeAlias)}
     # Scalars, SIMD vectors and the built-ins.  Not `Self` (it names no type
@@ -161,7 +161,7 @@ def check_unknown_impl_targets(module: rast.Module) -> list[str]:
             errors.append(f"{item.type_span}: `{item.type_name}` is a type alias "
                           f"for `{target}`: write `impl {target}`")
         elif item.type_name in PRIMITIVES or item.type_name in POINTER_TARGETS:
-            # R36's revisit (#4294): a trait impl on a primitive / `*u8` is
+            # R36's revisit: a trait impl on a primitive / `*u8` is
             # legal in the trait's file, and nowhere else.  An inherent impl
             # is still the old refusal.
             if item.trait_name is None:

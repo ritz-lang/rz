@@ -143,7 +143,7 @@ def test_get_or_build_stores_every_artifact_meta_and_identity(tmp_path, private_
     assert store.path(KEY, "ll").read_text() == "ir"
     assert json.loads(store.meta_path(KEY).read_text()) == {"module": "ritzlib/io.ritz"}
     # One miss, recorded once (with the identity) for the gate summary. No
-    # material was passed, so the reason is empty (AGAST #5066).
+    # material was passed, so the reason is empty.
     assert cas.STATS.misses == 1
     assert cas.STATS.missed == [[KEY, "o", "ritzlib/io.ritz", str(private_store), ""]]
     leftovers = [p for p in private_store.rglob(".*") if p.is_file()]
@@ -207,7 +207,7 @@ def test_summary_counts_double_compiles_per_store(tmp_path, private_store):
     log.write_text(json.dumps(cas.STATS.as_dict()) + "\n")
     assert cas.summarise(log)["compiled_more_than_once"] == {}
 
-    # The same store twice still is one; so are pre-#1911 records with no root.
+    # The same store twice still is one; so are older records with no root.
     log.write_text(2 * (json.dumps(cas.STATS.as_dict()) + "\n"))
     s = cas.summarise(log)
     assert list(s["compiled_more_than_once"].values()) == ["ext/main.ritz"] * 2

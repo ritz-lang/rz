@@ -13,7 +13,7 @@ Each row's exit code is worked out from the program: p is Pair { a: 2, b: 3 }.
 import pytest
 from test_ref_into_value import COMPILERS, _assert_refused, _run
 
-# AGAST #2806: each test's rows share one compile per compiler (batching.py).
+# Each test's rows share one compile per compiler (batching.py).
 pytestmark = [pytest.mark.integration, pytest.mark.batched]
 
 HEAD = """\
@@ -97,8 +97,8 @@ ROWS = {
         "let e: E = E.M(q)\nmatch e\n    E.M(v) => v.a = 6\n    _ => pass\np.a",
         6,
     ),
-    # Built from an `@&Pair` / `@Pair` value: ritz1 stored the ptr as an i64 (#3046)
-    # and gave `Option<@&Pair>` no payload type (#2384) until #2384.
+    # Built from an `@&Pair` / `@Pair` value: ritz1 must store the ptr, not an i64,
+    # and give `Option<@&Pair>` a payload type.
     "enum_mut_ref_value": (
         "let e: E = E.M(@&p)\nmatch e\n    E.M(v) => v.a = 6\n    _ => pass\np.a",
         6,
@@ -111,7 +111,7 @@ ROWS = {
         "let o: Option<@&Pair> = Some(@&p)\nmatch o\n    Some(v) => v.a = 4\n    _ => pass\np.a",
         4,
     ),
-    # AGAST #3047: two levels.  `v` is a `**Pair`; `(*v)` is the `*Pair`.
+    # Two levels.  `v` is a `**Pair`; `(*v)` is the `*Pair`.
     "option_ptr_ptr_read": (
         "let o: Option<**Pair> = Some(@&r)\nmatch o\n    Some(v) => (*v).b\n    _ => 50",
         3,
@@ -150,7 +150,7 @@ ROWS = {
         "let e: E = E.PP(@&r)\nmatch e\n    E.PP(v) => (**v).b = 8\n    _ => pass\np.b",
         8,
     ),
-    # AGAST #3114: a `**Pair` reaches a field through `let w = *v` (w is the
+    # A `**Pair` reaches a field through `let w = *v` (w is the
     # `*Pair`), `(*v)[0]` (index the `*Pair`) and `v[0]` (index the `**Pair`),
     # for a typed local and for a `Some(v)` payload alike.
     "ptr_ptr_local_let_deref": (

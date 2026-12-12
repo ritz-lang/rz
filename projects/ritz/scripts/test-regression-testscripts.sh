@@ -1,19 +1,19 @@
 #!/bin/bash
-# Self-test for regression.sh's test.sh correctness gate — AGAST #1359.
+# Self-test for regression.sh's test.sh correctness gate.
 #
 # An example's test.sh is the only thing in the whole regression suite that
 # asserts a program produces the *right* answer.  Every other stage compares
 # ritz0 against ritz1_bootstrap against ritz1, and three compilers agreeing on
 # the same wrong output passes that comparison.
 #
-# The gate used to be keyed on a hardcoded list of example names:
+# The gate is not keyed on a hardcoded list of example names such as
 #
 #     INTERACTIVE_EXAMPLES="05_cat 06_grep 07_wc 08_echo 09_head 10_tail"
 #
-# Four of those six names had stopped existing when the corpus was renumbered.
-# So of the 68 examples shipping a test.sh, exactly 2 ever had it executed, and
-# the suite reported green the whole time.  That is the third allowlist in this
-# repo to rot silently (see also #1327, #1333).
+# Four of those six names stop existing when the corpus is renumbered.
+# So of the 68 examples shipping a test.sh, exactly 2 would have it executed,
+# and the suite would report green the whole time.  That is the third allowlist in this
+# repo to rot silently.
 #
 # Being freshly correct is therefore not good enough — the replacement has to
 # be *unable* to rot.  It keys off the filesystem, and

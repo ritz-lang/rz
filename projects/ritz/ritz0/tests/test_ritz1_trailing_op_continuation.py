@@ -32,7 +32,7 @@ import pytest
 
 from test_ritz1_builtin_struct_shadow import _run
 
-# AGAST #2806: each test's rows share one compile per compiler (batching.py).
+# Each test's rows share one compile per compiler (batching.py).
 pytestmark = pytest.mark.batched
 
 # `and`: prism rect.ritz:88 / damage.ritz:104.  f(0, 0) true, f(0, 1) false.

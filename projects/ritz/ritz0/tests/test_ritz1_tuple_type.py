@@ -129,7 +129,7 @@ pub fn main() -> i32
     t.0 + t.1 as i32 + t.2 as i32 + a + b + c
 """
 
-# AGAST #2974: `let (x, y) = ..` of a tuple literal, or of an if / match whose
+# `let (x, y) = ..` of a tuple literal, or of an if / match whose
 # arms are tuple literals, has no tuple type to name; ritz1 binds each name to
 # its element instead.  `sp` is the ticket's program (angelo
 # raster/fill.ritz:59).  sp(1, 4) + sp(4, 1) + pick(0) + pick(1) + pick(7)
@@ -195,7 +195,7 @@ pub fn main() -> i32
 """
 
 
-# AGAST #2975: a tuple type over a generic parameter is the tuple over the
+# A tuple type over a generic parameter is the tuple over the
 # instantiation's argument, `(T, T)` at T = i32 being `tuple_i32_i32`.
 # The ticket's program: sw<i32>(1, 2) = (2, 1) -> 21.
 GEN_FN = """\
@@ -279,7 +279,7 @@ pub fn main() -> i32
     k * 10 + v as i32 + m.items.len as i32
 """
 
-# AGAST #3173: an element pointing at the parameter, at T = i32, at a
+# An element pointing at the parameter, at T = i32, at a
 # struct and at T = *u8 (`tuple_ptr_ptr_u8_i32`):
 # (5 + 1) + (9 + 1) + (11 + 1) = 28.
 GEN_PTR = """\
@@ -307,7 +307,7 @@ pub fn main() -> i32
 # a u16 0x07C8, so a wider load reads 1992 or more, compared in full (an
 # exit status keeps only the low byte).  A destructured name is typed by its
 # tuple element, generic or not: ritz0 dropped that type, so `b` and `**w`
-# were bare LLVM `i8`s and widened signed, 200 -> -56 (AGAST #3192).
+# were bare LLVM `i8`s and widened signed, 200 -> -56.
 GEN_PTR_U8 = """\
 fn pp<T>(p: *T) -> (*T, i32)
     (p, 1)
@@ -349,7 +349,7 @@ pub fn main() -> i32
     (t.0.a + t.1) * 10 + *u.0 as i32 + u.1
 """
 
-# AGAST #3184: an element `**T`, at T = i32 (the ticket's program,
+# An element `**T`, at T = i32 (the ticket's program,
 # `tuple_ptr_ptr_i32_i32`) and at a struct (`tuple_ptr_ptr_Foo_i32`):
 # (5 + 1) + (9 + 1) = 16.
 GEN_PTR_PTR = """\
@@ -403,7 +403,7 @@ pub fn main() -> i32
     3
 """
 
-# AGAST #3005: a tuple no slot types (the rejections of #2956 / #2974), typed
+# A tuple no slot types, typed
 # from its elements.  `let x = (a, a)`: f(1) = 1 + 1 + 1 = 3.
 INFER_LET = """\
 fn f(a: i32) -> i32
@@ -429,7 +429,7 @@ pub fn main() -> i32
     f(true) + f(false)
 """
 
-# A match arm binding a name its tuple reads (ritz0 since #3022).
+# A match arm binding a name its tuple reads (ritz0 too).
 # f(Some(2)) + f(None) = 3 + 0.
 INFER_MATCH_ARM_BINDS = """\
 import ritzlib.option
@@ -445,14 +445,14 @@ pub fn main() -> i32
 """
 
 
-# Every program runs as a table row (AGAST #3889), its id the old
+# Every program runs as a table row, its id the old
 # parametrised test's less the compiler, and less the program text and exit
 # status pytest spelled out in it: `test_tuple_programs_run[tuple_return-<text>-45-ritz0]`
 # is `tuple_programs_run[tuple_return]` on ritz0.  ROWS is assembled below.
 BOTH = ("ritz0", "ritz1_bootstrap")
 
-# The programs ritz1 refused until AGAST #3005 now run, as on ritz0.  ritz0
-# builds INFER_MATCH_ARM_BINDS since #3022.
+# These programs run on ritz1 as on ritz0.  ritz0
+# builds INFER_MATCH_ARM_BINDS.
 NO_SLOT = [
     ("tuple_infer_let", INFER_LET, 3, BOTH),
     ("tuple_infer_if_arm_stmts", INFER_IF_ARM_STMTS, 4, BOTH),
@@ -594,9 +594,9 @@ def test_ritz1_substitutes_tuple_element_double_pointer_at_generic_param(ritz1_b
     assert "ptr_T" not in proc.ir, proc.ir[:3000]
 
 
-# AGAST #3232: a number straight after `.` is a tuple field index, never a
+# A number straight after `.` is a tuple field index, never a
 # float.  The lexer's `[0-9]+\.[0-9]+` took `0.1` in `p.0.1` as one FLOAT
-# (ritz1: "unexpected '0.1'"); ritz0 had the same defect until #2284.
+# (ritz1: "unexpected '0.1'"); ritz0 had the same defect.
 # (3, 4), 5 -> p.0.1 + p.1 = 4 + 5 = 9.  `q.1.0` checks the other order, and
 # `2.5` after a `+` (not a `.`) must still lex as a float: 9 + 0 + 2 = 11.
 NESTED_INDEX = """\
@@ -624,10 +624,10 @@ ROWS = (
      for name, program, want, compilers in NO_SLOT]
     + [Row(f"tuple_programs_run[{name}]", BOTH, Run(program, want))
        for name, program, want in PROGRAMS]
-    # AGAST #3173/#3192: `(*T, i32)` at T = *u8 binds a `**u8`, and a
+    # `(*T, i32)` at T = *u8 binds a `**u8`, and a
     # destructured `u8` (generic or not) widens as a u8.
     + [Row("destructured_u8_widens_unsigned", BOTH, Run(GEN_PTR_U8, 11))]
-    # AGAST #3232: `p.0.1` is p . 0 . 1, not p . <float 0.1>.
+    # `p.0.1` is p . 0 . 1, not p . <float 0.1>.
     + [Row(f"nested_tuple_index_lexes_as_ints[{name}]", BOTH, Run(program, want))
        for name, program, want in NESTED_INDEX_PROGRAMS]
 )

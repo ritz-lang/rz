@@ -86,7 +86,7 @@ STORES = {
 
 # Primitive pointees keep their width-specific loads: a call or cast to
 # `*i32` must not start loading anything wider.  (`f() + k` / `(x as *i32)
-# + k` on a primitive pointee still steps bytes on ritz1: AGAST #2540.)
+# + k` on a primitive pointee still steps bytes on ritz1.)
 CONTROLS = {
     "prim_call": (
         "var buf: [4]i32\nbuf[0] = 7\nbuf[1] = 9\nlet p: *i32 = @buf[0]\n"

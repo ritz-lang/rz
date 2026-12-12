@@ -64,7 +64,7 @@ fn run(flag: i32, out: @&i32)
     *out = *out + 100
 """
 
-# A nested else-if chain, struct arm first, as the tail.  AGAST #4924: its
+# A nested else-if chain, struct arm first, as the tail.  Its
 # inner if/else ends in a bool-valued call (`s.push(c)` on a String) beside a
 # unit call's dummy i32, which ritz0 refused as "bool as an integer".
 NESTED = """\
@@ -77,7 +77,7 @@ fn run(flag: i32, out: @&i32)
         flip(out)
 """
 
-# AGAST #4450: the tail else ends in a statement match, which has no value.
+# The tail else ends in a statement match, which has no value.
 MATCH = """\
 fn run(flag: i32, out: @&i32)
     if flag == 1
@@ -122,7 +122,7 @@ fn run(flag: i32, out: @&i32)
             mk(out)
 """
 
-# The if/else is an `unsafe` block's tail (AGAST #2248 runs it).
+# The if/else is an `unsafe` block's tail .
 UNSAFE = """\
 fn run(flag: i32, out: @&i32)
     unsafe

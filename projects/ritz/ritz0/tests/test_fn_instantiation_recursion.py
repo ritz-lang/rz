@@ -36,9 +36,10 @@ fn main() -> i32
 
 # mid<T> names the deeper leaf<Cell<T>> once, at three types: mid<i32> ->
 # leaf<Cell<i32>>, mid<i64> -> leaf<Cell<i64>>, and mid<Cell<i32>> ->
-# leaf<Cell<Cell<i32>>>, where T is itself generic.  ritz0 used to name that
-# last Cell<Cell<i32>> two ways (`Cell$Cell$i32` for the let annotation,
-# `Cell$Cell_i32` for leaf's argument) and refuse the program (AGAST #3356).
+# leaf<Cell<Cell<i32>>>, where T is itself generic.  That
+# last Cell<Cell<i32>> must get one name, not two (`Cell$Cell$i32` for the
+# let annotation, `Cell$Cell_i32` for leaf's argument): two names refuse the
+# program.
 # Exits 0 only if each kept its value.
 FINITE = """\
 struct Cell<T>
@@ -75,7 +76,7 @@ def test_fixed_depth_deeper_instance_compiles(request, compiler, tmp_path):
 
 # A generic impl's method body is substituted the same way: get() at
 # T = Cell<i32> first names Cell<Cell<i32>> in its own body.  ritz0 declared
-# `c` a bare `Cell` while its initialiser was a `Cell$Cell_i32` (AGAST #3356).
+# `c` a bare `Cell` while its initialiser was a `Cell$Cell_i32`.
 IMPL_BODY = """\
 struct Cell<T>
     v: T

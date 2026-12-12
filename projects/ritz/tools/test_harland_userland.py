@@ -37,7 +37,7 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-# git grep and real mkiso.sh runs spawn processes (AGAST #1805).
+# git grep and real mkiso.sh runs spawn processes.
 pytestmark = pytest.mark.integration
 
 REPO = Path(__file__).resolve().parents[3]
@@ -114,7 +114,7 @@ def test_ritzlib_has_harland_sys_open_and_close():
     assert "syscall1(SYS_CLOSE, fd as i64)" in fns["sys_close"], fns["sys_close"]
 
 
-# What libharland no longer exports: ritzlib.sys owns them.
+# What libharland does not export: ritzlib.sys owns them.
 MOVED_TO_RITZLIB = {
     "sys_open",
     "sys_close",
@@ -189,8 +189,8 @@ def fake_world(tmp_path: Path):
     plan = indium_build.make_plan(REPO)
     pkgs = [p.name for p in plan.packages]
     assert "rzsh" in pkgs, pkgs
-    # A pinned package (Buddhafinger, AGAST #4834) builds with ritz1
-    # (#5039), whatever COMPILER says.
+    # A pinned package (Buddhafinger) builds with ritz1,
+    # whatever COMPILER says.
     pins = {p.name: p.compiler for p in plan.packages}
     staged = []
     for unit in plan.units:
@@ -280,7 +280,7 @@ def test_mkiso_fails_when_rzsh_builds_no_elf(fake_world):
 
 
 # --------------------------------------------------------------------------
-# An [indium] compiler pin overrides only ritz0 (AGAST #5070)
+# An [indium] compiler pin overrides only ritz0
 # --------------------------------------------------------------------------
 
 STAGER = INDIUM / "tools" / "indium_build.py"

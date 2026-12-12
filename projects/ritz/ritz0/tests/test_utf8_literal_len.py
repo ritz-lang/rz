@@ -62,8 +62,8 @@ pub fn main() -> i32
 """,
         "C7😀",
     ),
-    # The plain (non-interpolated) print literal: calls.py sized it with
-    # Python's len() until #1694's fix reached this one site too.
+    # The plain (non-interpolated) print literal: calls.py must size it by its
+    # UTF-8 bytes, not Python's len().
     "print_plain_literal": (
         BOTH,
         """\
@@ -85,7 +85,7 @@ pub fn main() -> i32
 """,
         "K😀|",
     ),
-    # #3325: ritz1 emitted each "..." element as `%StrView zeroinitializer`
+    # ritz1 emitted each "..." element as `%StrView zeroinitializer`
     # and refused `KS[1]` as a whole array.
     "const_strview_array": (
         BOTH,
@@ -127,8 +127,8 @@ def test_literal_sized_by_utf8_bytes(tmp_path, name, compiler):
     assert err == b""
 
 
-# A non-ASCII char literal is more than one byte, so it is not a u8: ritz0
-# used to emit ord() of it ('€' became an out-of-range i8 8364).  Both
+# A non-ASCII char literal is more than one byte, so it is not a u8: emitting
+# ord() of it would make '€' an out-of-range i8 8364.  Both
 # compilers refuse it.  One row per width beyond ASCII would only re-test the
 # same `> 0x7F` check, so '€' (3 bytes) stands for all of them.
 CHAR_PROGRAM = "pub fn main() -> i32\n    let c: u8 = '€'\n    c as i32\n"
@@ -144,7 +144,7 @@ def test_non_ascii_char_literal_refused(tmp_path, compiler):
         assert "'€' is 3 bytes in UTF-8" in out, out[-1500:]
 
 
-# LARB R49: the String let that ritz0 used to size is refused, on both, even
+# LARB R49: the String let is refused, on both, even
 # with the two names its old lowering needed declared.  The message quotes the
 # literal back with its 4-byte character whole.
 STRING_LET_PROGRAM = """\
