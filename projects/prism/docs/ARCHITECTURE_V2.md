@@ -53,8 +53,9 @@ The mega key is **ALT**. It is a configuration value, not a constant.
 | Process | Authority | Responsibility |
 |---|---|---|
 | `prismd` | `CAP_DISPLAY`, `CAP_INPUT`, SHM create | scanout, scene graph, compositing, frame pacing, input routing, grab table |
-| `prism-session` | `CAP_SPAWN`, capability grant | app registry, spawn with a capability bundle, session lifetime, connection brokering |
-| `prism-greeter` | display client, auth channel | splash and login as an ordinary fullscreen client; exits at hand-off |
+| `prism-session` | broker channel, authd's login and seat lines, GRANT on each session's job | the seat: runs the greeter while nobody is logged in, connection brokering for each session |
+| `session` | its login's job, the account's bundle and view | one per login, spawned by authd: app registry, spawn with a capability bundle, session lifetime |
+| `prism-greeter` | display client, authd's login channel | splash and login as an ordinary fullscreen client; exits once someone logs in |
 | `prism-wm` | display client + WM role | layout tree, focus, desktops, grabs registration, animation requests |
 | `prismterm` | display client + pty | one pane: pty, shell, VT parser, cell grid, RGBA surface |
 | `prism-launcher` | display client + popup role | spotlight UI, search; sends launch requests, never spawns |
@@ -105,29 +106,33 @@ Then:
 
 1. `init` spawns `prismd` with `CAP_DISPLAY` and `CAP_INPUT`, and waits.
 2. `prismd` maps the frame, opens the input device, and starts its loop.
-3. `init` spawns `prism-session`. It has no display authority.
-4. `prism-session` spawns `prism-greeter` with a display connection and an
-   auth channel, and tells `prismd` to map its fullscreen layer surface.
-5. The greeter draws the splash and the login. It sends each password to
-   `prism-session` on the auth channel (`protocol/auth`), which checks it
-   (`auth/account`) and answers; a refusal is shown in the field. On
-   success it sends `begin session` and exits. It never holds spawn
-   authority or a user namespace. `prism-session` takes `begin session`
-   only after an accepted password (`broker/auth`), and starts the session
-   only once it has reaped a greeter that sent it: a greeter that exits any
-   other way is started again, never a session.
-6. `prism-session` revokes the greeter's connection and buffers, then
-   spawns `prism-wm`, `prismterm`, and `prism-launcher`, each with a fresh
-   capability bundle: a display connection, its buffer handles, and for
-   the WM the role bit.
-7. Logout: `prism-session` kills and revokes the session's processes;
-   `prismd` falls back to the greeter.
+3. `init` spawns `authd` (projects/harland/docs/USERS.md, "Login") and
+   `prism-session`, the seat. prism-session has no display authority.
+4. `prism-session` spawns `prism-greeter` with a display connection and a
+   copy of authd's login channel, and tells `prismd` to map its fullscreen
+   layer surface.
+5. The greeter draws the splash and the login, which asks for a name, then
+   its password, and logs them in through authd. A refusal comes after
+   authd's fixed delay and is shown in the field. It never holds spawn
+   authority or a user namespace.
+6. On success authd creates a job under `users`, spawns `/bin/session`
+   into it with exactly the account's bundle and view, grants prism-session
+   GRANT on the job and one end of a grant line to the session
+   (`protocol/grant`), says `SessionStarted` on the seat line, and answers
+   the greeter, which exits.
+7. `session` spawns `prism-wm`, `prismterm`, and `prism-launcher` in its
+   job and asks prism-session on the grant line for each one's display
+   connection. prism-session makes it only for a pid inside the session's
+   job (the kernel's word for it) and answers with where the client's end
+   landed; the session sends it down the child's stdin.
+8. Logout: the session's last program exits, and `session` ends its job,
+   which takes everything in it. authd sees the session exit, revokes
+   everything it and the seat were given for it, and says `SessionEnded`;
+   prism-session drops the session's connections and starts the greeter.
 
-"Belongs to the user" means **a capability bundle**, not a uid. Harland has
-no ambient identity to inherit. `prism-session` is the only authority that
-mints a bundle, and it hands the greeter a different, disjoint one. A
-per-user credential service (`authd`, hashed credentials) replaces the
-single built-in account later without changing this boundary.
+"Belongs to the user" means **a capability bundle and a job**, not a uid.
+Harland has no ambient identity to inherit. authd mints the session's
+bundle; the greeter's is a different, disjoint one.
 
 ### Boot: the broker channel
 

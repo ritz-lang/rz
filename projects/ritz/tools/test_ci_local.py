@@ -1097,6 +1097,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_svcd_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_login_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/tempest/tools/test_indium_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_dns_acceptance_boot.sh",
@@ -1896,10 +1898,10 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     the SVM guest #6255, /bin/tempest-dump from rzsh #5977, less the second
     self-hosted image's Tier-1 boot #6107, plus the loader's splash under
     quiet #5957, svcd supervising a service from its manifest #6011, the
-    VMX guest #6044, vidz playing a clip in sync on Prism #5873, and Alpine
-    under lx #6317)."""
+    VMX guest #6044, vidz playing a clip in sync on Prism #5873, Alpine
+    under lx #6317, and the console login through authd #5952)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 47, names
+    assert len(names) == 48, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")

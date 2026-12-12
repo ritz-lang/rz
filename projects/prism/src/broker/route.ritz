@@ -1,0 +1,153 @@
+# broker/route: the two ways a display connection is made.
+#
+# prism-session reaches prismd itself, on the broker channel init gave it
+# (`DisplayPeer`): it makes a channel, grants one end to prismd, names it
+# there with a broker Connect, and grants the other end to the client. It
+# keeps both ends for as long as the connection lasts, because revoking an
+# end revokes every copy granted from it: that is how it ends one.
+#
+# A user session runs in its own job and cannot grant into prismd, so it
+# asks prism-session on its grant line (`GrantLine`, protocol.grant), and
+# waits for where the client's end landed.
+
+import ritzlib.cap { CapHandle, ChannelPair, channel_create, CAP_RIGHT_RECV, CAP_RIGHT_SEND }
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.instant { Instant }
+import ritzlib.ipc { Message, Received, Watch, recv, send }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.time { duration_ms, sleep_ms }
+
+import protocol.broker { BrokerMessage, Connection, MSG_BROKER, put_broker, read_broker }
+import protocol.grant { GrantMessage, GrantRequest, MSG_GRANT, read_grant }
+
+const ENDPOINT_RIGHTS: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
+const READY_POLL_MS: i64 = 10
+# How long a session waits for prism-session to answer a grant request:
+# prism-session answers once the greeter that logged it in has gone.
+const GRANT_ANSWER_MS: i64 = 30000
+
+# prismd as the broker reaches it: the channel init gave this process, and
+# prismd's pid, which its Ready named.
+pub struct DisplayPeer
+    broker: CapHandle
+    pid: u32
+
+# A connection made through prismd: both ends of its channel, which keep it
+# alive, and where the client's end landed in the client's table.
+pub struct Wired
+    pair: ChannelPair
+    client_end: CapHandle
+
+impl DisplayPeer
+    # Connect `client` to prismd as connection `id`. The caller keeps the
+    # pair until it ends the connection with `unwire`.
+    pub fn wire(self: @DisplayPeer, id: u32, client: u32, fullscreen: bool,
+                wm: bool) -> Result<Wired, Errno>
+        let pair: ChannelPair = channel_create()?
+        let connection = Connection { id: id, endpoint: 0, client: client, fullscreen: fullscreen, wm: wm }
+        match self.wire_pair(@pair, connection)
+            Ok(client_end) => Ok(Wired { pair: pair, client_end: client_end })
+            Err(e) =>
+                let _ = pair.endpoint_a.revoke()
+                let _ = pair.endpoint_b.revoke()
+                Err(e)
+
+    # Grant `pair`'s ends to prismd and the client and tell prismd: where the
+    # client's end landed.
+    fn wire_pair(self: @DisplayPeer, pair: @ChannelPair, connection: Connection) -> Result<CapHandle, Errno>
+        let server_end: CapHandle = pair.endpoint_a.grant(self.pid, ENDPOINT_RIGHTS)?
+        var told: Connection = connection
+        told.endpoint = server_end.packed()
+        self.tell(BrokerMessage.Connect(told))?
+        match pair.endpoint_b.grant(connection.client, ENDPOINT_RIGHTS)
+            Ok(h) => Ok(h)
+            Err(e) =>
+                let _ = self.tell(BrokerMessage.Revoke(connection.id))
+                Err(e)
+
+    # End connection `id`, made by `wire` over `pair`: prismd drops it, and
+    # revoking the pair takes prismd's and the client's ends.
+    pub fn unwire(self: @DisplayPeer, id: u32, pair: @ChannelPair) -> Result<(), Errno>
+        let told: Result<(), Errno> = self.tell(BrokerMessage.Revoke(id))
+        let _ = pair.endpoint_a.revoke()
+        let _ = pair.endpoint_b.revoke()
+        told
+
+    # Tell prismd `message` on the broker channel.
+    pub fn tell(self: @DisplayPeer, message: BrokerMessage) -> Result<(), Errno>
+        var msg: Message = Message.new(MSG_BROKER)
+        match put_broker(@&msg, message)
+            Ok(_) => send(@self.broker, @msg)
+            Err(_) => Err(Errno.Inval)
+
+# A session's grant line to prism-session.
+pub struct GrantLine
+    endpoint: CapHandle
+
+impl GrantLine
+    pub fn new(endpoint: CapHandle) -> GrantLine
+        GrantLine { endpoint: endpoint }
+
+    # Tell prism-session `message`.
+    pub fn tell(self: @GrantLine, message: GrantMessage) -> Result<(), Errno>
+        var msg: Message = Message.new(MSG_GRANT)
+        match message.put(@&msg)
+            Ok(_) => send(@self.endpoint, @msg)
+            Err(_) => Err(Errno.Inval)
+
+    # Ask for `request`'s connection and wait up to GRANT_ANSWER_MS for the
+    # answer: where the client's end landed. A Refused answer is its errno;
+    # no answer is Err(TimedOut).
+    pub fn ask(self: @GrantLine, request: GrantRequest) -> Result<CapHandle, Errno>
+        self.tell(GrantMessage.Connect(request))?
+        var watch: Watch = Watch.new()
+        watch.add_endpoint(@self.endpoint)
+        let started: Instant = Instant.now()
+        var msg: Message = Message.new(MSG_GRANT)
+        loop
+            match recv(@self.endpoint, @&msg)
+                Ok(got) =>
+                    match answer_to(request.id, @msg, got)
+                        Some(answer) => return answer
+                        None => pass
+                Err(e) =>
+                    match e
+                        Again => pass
+                        _ => return Err(e)
+            let left: i64 = GRANT_ANSWER_MS - started.elapsed().as_millis()
+            if left <= 0
+                return Err(Errno.TimedOut)
+            watch.wait(duration_ms(left))?
+
+# The answer to request `id` in `msg`; None for anything else.
+fn answer_to(id: u32, msg: @Message, got: Received) -> Option<Result<CapHandle, Errno>>
+    let answer: GrantMessage = match read_grant(msg, got.len())
+        Ok(m) => m
+        Err(_) => return None
+    match answer
+        Granted(answered, handle) =>
+            if answered == id then Some(Ok(CapHandle.from_packed(handle))) else None
+        Refused(answered, errno) =>
+            if answered == id then Some(Err(errno_from_raw(errno as i32))) else None
+        Connect(_) => None
+        Revoke(_) => None
+
+# prismd's Ready on `broker`, within `window_ms`: the display peer it names.
+# None when prismd says nothing in time or sends something else first.
+pub fn await_display(broker: CapHandle, window_ms: i64) -> Option<DisplayPeer>
+    var msg: Message = Message.new(MSG_BROKER)
+    for _ in 0..window_ms / READY_POLL_MS
+        match recv(@broker, @&msg)
+            Ok(got) => return ready_from(broker, @msg, got)
+            Err(_) => sleep_ms(READY_POLL_MS)
+    None
+
+# The display peer when `msg` is prismd's Ready; None for anything else.
+fn ready_from(broker: CapHandle, msg: @Message, got: Received) -> Option<DisplayPeer>
+    match read_broker(msg, got.len())
+        Ok(m) =>
+            match m
+                Ready => Some(DisplayPeer { broker: broker, pid: got.sender() })
+                _ => None
+        Err(_) => None

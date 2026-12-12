@@ -1,0 +1,151 @@
+# console_login: the text console's login (projects/harland/docs/USERS.md,
+# part 2, "Login"), with the terminal and authd behind traits so a host test
+# drives it.
+#
+# It asks for a name and a password, the password with echo off, and asks
+# authd to log in. A refusal says so and asks again. A login's session runs
+# on the same console, started by authd; login waits until authd no longer
+# names an owner for the session's job, which it stops doing once the job
+# has ended, and then returns so init can start it for the next person.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.authd { JobId }
+import lib.client { AuthChannel, AuthClient, CallError }
+import lib.wire { MAX_TEXT }
+
+# How often login asks authd whether the session has ended.
+pub const SESSION_POLL_MS: i64 = 250
+# How long login waits after authd could not answer before it asks again.
+pub const RETRY_PAUSE_MS: i64 = 2000
+
+# The terminal login talks on.
+pub trait Terminal
+    fn write(self: @&Self, text: StrView)
+    # The next byte typed; None once the input has ended.
+    fn read_byte(self: @&Self) -> Option<u8>
+    # Stop echoing what is typed, until echo_on.
+    fn echo_off(self: @&Self)
+    fn echo_on(self: @&Self)
+    fn pause_ms(self: @&Self, ms: i64)
+
+# Why no line was read.
+pub enum LineError
+    Ended                       # the input ended before a newline
+    TooLong                     # past the buffer; the rest of the line was read and dropped
+
+# One line from `term` into `buf`, without its newline or a carriage return
+# before it: how many bytes.
+pub fn read_line<T: Terminal>(term: @&T, buf: [u8]) -> Result<i64, LineError>
+    var len: i64 = 0
+    var overflowed: bool = false
+    loop
+        let byte: u8 = match term.read_byte()
+            Some(b) => b
+            None => return Err(LineError.Ended)
+        if byte == '\n'
+            break
+        if len < buf.len
+            buf[len] = byte
+            len += 1
+        else
+            overflowed = true
+    if overflowed
+        return Err(LineError.TooLong)
+    if len > 0 and buf[len - 1] == '\r'
+        len -= 1
+    Ok(len)
+
+# What one try at the prompt came to.
+pub enum Attempt
+    LoggedIn(JobId)             # the new session's job
+    Refused(CallError)          # authd said no, or could not answer
+    Blank                       # no name was typed
+    TooLong                     # a name or password past MAX_TEXT
+    Ended                       # the input ended
+
+# Prompt for a name and a password and ask authd to log in. The password
+# is wiped before this returns, whatever the answer.
+pub fn attempt<C: AuthChannel, T: Terminal>(client: @&AuthClient<C>, term: @&T) -> Attempt
+    var name_buf: [MAX_TEXT]u8 = [0; MAX_TEXT]
+    let name_bytes: [u8] = @name_buf
+    term.write("login: ")
+    let name_len: i64 = match read_line(term, name_bytes)
+        Ok(n) => n
+        Err(e) => return line_failed(e)
+    let name: StrView = name_bytes[0..name_len].as_strview().trim()
+    if name.len == 0
+        return Attempt.Blank
+
+    var secret: [MAX_TEXT]u8 = [0; MAX_TEXT]
+    let secret_bytes: [u8] = @secret
+    defer secret_bytes.secure_zero()
+    term.write("password: ")
+    term.echo_off()
+    let read: Result<i64, LineError> = read_line(term, secret_bytes)
+    term.echo_on()
+    term.write("\n")
+    let secret_len: i64 = match read
+        Ok(n) => n
+        Err(e) => return line_failed(e)
+    match client.login(name, secret_bytes[0..secret_len].as_strview())
+        Ok(job) => Attempt.LoggedIn(job)
+        Err(e) => Attempt.Refused(e)
+
+fn line_failed(e: LineError) -> Attempt
+    match e
+        Ended => Attempt.Ended
+        TooLong => Attempt.TooLong
+
+# Ask until a login starts a session: its job. None once the input ends.
+pub fn log_in<C: AuthChannel, T: Terminal>(client: @&AuthClient<C>, term: @&T) -> Option<JobId>
+    loop
+        match attempt(client, term)
+            LoggedIn(job) =>
+                var line: String = string_new()
+                format_into(@&line, "login: session job {job.value} started\n")
+                term.write(line.as_view())
+                return Some(job)
+            Refused(e) => say_refused(term, e)
+            Blank => pass
+            TooLong => term.write("login: that is too long\n")
+            Ended => return None
+
+fn say_refused<T: Terminal>(term: @&T, e: CallError)
+    match e
+        Rejected => term.write("Login incorrect\n")
+        Throttled => term.write("Too many failed logins; try again later\n")
+        Channel | Encode | Decode | Refused | Unexpected =>
+            var line: String = string_new()
+            format_into(@&line, "login: {e.message()}\n")
+            term.write(line.as_view())
+            term.pause_ms(RETRY_PAUSE_MS)
+
+# Wait until the session in `job` has ended: until authd, which forgets a
+# session once its job has ended, names no owner for it. Err when authd
+# cannot answer.
+pub fn wait_for_session<C: AuthChannel, T: Terminal>(
+        client: @&AuthClient<C>, term: @&T, job: JobId) -> Result<(), CallError>
+    loop
+        match client.owner_of(job)?
+            Some(_) => term.pause_ms(SESSION_POLL_MS)
+            None => return Ok(())
+
+# How a login's turn at the console ended.
+pub enum LoginEnd
+    SessionEnded(JobId)
+    InputEnded
+    LostAuthd(CallError)        # authd stopped answering while the session ran
+
+# One turn at the console: prompt until someone logs in, then wait for
+# their session to end.
+pub fn serve_console<C: AuthChannel, T: Terminal>(client: @&AuthClient<C>, term: @&T) -> LoginEnd
+    let job: JobId = match log_in(client, term)
+        Some(j) => j
+        None => return LoginEnd.InputEnded
+    match wait_for_session(client, term, job)
+        Ok(_) => LoginEnd.SessionEnded(job)
+        Err(e) => LoginEnd.LostAuthd(e)

@@ -1,10 +1,12 @@
-# The session broker: the only process that starts a user-session program.
+# The session supervisor: what starts and tracks a login's programs.
 #
-# `prism-session` owns CAP_SPAWN. It reads the app registry, starts each
-# process with a capability bundle minted from that registry, asks prismd
-# over the broker channel for the child's display connection, and tracks
-# what it started. When a child exits it revokes the display connection it
-# had and reaps the child; a logout terminates and revokes every child.
+# The `session` process (usersession/) runs one for each login, in the
+# login's job. It reads the app registry, starts each process with a
+# capability bundle minted from that registry, gets the child its display
+# connection through `BrokerIo`, and tracks what it started. When a child
+# exits it revokes the display connection it had and reaps the child; the
+# last one gone is the logout. prism-session runs one too, for the greeter
+# alone.
 #
 # It never maps the frame, reads input or holds CAP_DISPLAY. The display
 # peer is behind `BrokerIo` so the supervisor is host-testable: the tests
@@ -24,7 +26,6 @@ import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
-import broker.auth { AuthGate, AuthRefusal, AuthStep }
 import broker.bundle { Bundle, DisplayAccess, bundle_for }
 import broker.registry { AppEntry, Registry, TERMINAL_PROGRAM }
 import broker.request {
@@ -36,15 +37,6 @@ import broker.request {
 # then the launcher. Each one the registry lists is started; one it does not
 # list is not installed, and the session goes on without it.
 const SESSION_APPS: [3]StrView = ["prism-wm", "prismterm", "prism-launcher"]
-# The app that runs before authentication and after the last session process
-# exits. The supervisor compares a child's id with this too.
-pub const GREETER_APP: StrView = "prism-greeter"
-# Greeters in a row that may exit before they ask anything and still be
-# started again, and the pause before the first of those restarts; each
-# pause doubles the one before. One that dies at once would otherwise be
-# respawned until the process table is full.
-const GREETER_RESTARTS: i64 = 3
-const GREETER_FIRST_BACKOFF_MS: i64 = 250
 
 # What the broker cannot do by itself: start and stop processes, and ask
 # prismd for a child's display connection. A host test supplies a mock; the
@@ -72,7 +64,6 @@ pub enum LaunchError
     NoHandler(String)            # no registered app accepts the path
     Spawn(Errno)
     Connect(Errno)               # prismd refused or could not grant
-    GreeterRunning               # the session starts only once the greeter is gone
 
 impl LaunchError
     # One line for the console.
@@ -91,8 +82,6 @@ impl LaunchError
                 format_into(@&out, "cannot start it: {e.name()}")
             Connect(e) =>
                 format_into(@&out, "cannot connect it to prismd: {e.name()}")
-            GreeterRunning =>
-                out.push_str("the greeter has not exited")
         out
 
 # Why the broker could not tear a child down.
@@ -117,12 +106,10 @@ impl SessionError
                 format_into(@&out, "cannot reap it: {e.name()}")
         out
 
-# What the supervisor does after a child has exited and been reaped.
+# What follows a child's exit, once it is reaped.
 pub enum AfterExit
     Continue        # the session goes on
-    StartSession    # the greeter handed off and is gone
-    StartGreeter    # no one is logged in: show the greeter (again)
-    GiveUp          # greeter after greeter died before it asked anything
+    LoggedOut       # its last process is gone: the login is over
 
 # The pid the broker assigned the request.
 pub struct LaunchReply
@@ -150,10 +137,6 @@ pub struct Session<I: BrokerIo>
     registry: Registry
     children: Vec<SessionChild>
     next_request: i64
-    greeter: Option<i32>    # the running greeter's pid
-    gate: AuthGate          # the running greeter's login
-    greeter_spoke: bool     # the running greeter has sent an auth request
-    greeter_failures: i64   # greeters in a row that exited before speaking
 
 impl<I: BrokerIo> Session<I>
     # A session over `io`, launching from `registry`, with no children.
@@ -163,10 +146,6 @@ impl<I: BrokerIo> Session<I>
             registry: registry,
             children: vec_new<SessionChild>(),
             next_request: 0,
-            greeter: None,
-            gate: AuthGate.new(),
-            greeter_spoke: false,
-            greeter_failures: 0,
         }
 
     # How many children the session is tracking.
@@ -207,66 +186,12 @@ impl<I: BrokerIo> Session<I>
         self.next_request += 1
         Ok(LaunchReply { request: self.next_request, pid: pid })
 
-    # Start the greeter with its own bundle and a fresh login; it exits at
-    # hand-off.
-    pub fn start_greeter(self: @&Session<I>) -> Result<i32, LaunchError>
-        let pid: i32 = self.launch_app(GREETER_APP)?
-        self.greeter = Some(pid)
-        self.gate = AuthGate.new()
-        self.greeter_spoke = false
-        Ok(pid)
-
-    # How long to wait before the next start_greeter: 0 unless the last
-    # greeters exited before they asked anything, then a pause that doubles
-    # with each one.
-    pub fn greeter_backoff_ms(self: @Session<I>) -> i64
-        if self.greeter_failures == 0
-            return 0
-        GREETER_FIRST_BACKOFF_MS << (self.greeter_failures - 1)
-
-    # Answer one auth-channel request `frame` from `from_pid`, writing any
-    # reply into `out`. Only the running greeter may ask.
-    pub fn auth_message(
-        self: @&Session<I>,
-        from_pid: i32,
-        frame: [u8],
-        out: [u8]
-    ) -> Result<AuthStep, AuthRefusal>
-        match self.greeter
-            Some(pid) =>
-                if pid != from_pid
-                    return Err(AuthRefusal.NotGreeter)
-            None => return Err(AuthRefusal.NotGreeter)
-        self.greeter_spoke = true
-        self.gate.handle(frame, out)
-
-    # The child `pid` exited: revoke and reap it, then say what comes next.
-    # The session starts only after a greeter that handed off is reaped, so
-    # its pid is gone before the session's first process exists; a greeter
-    # that exits any other way is shown again, unless greeter after greeter
-    # has exited before asking anything.
+    # The child `pid` exited: revoke and reap it, then say whether the
+    # session goes on.
     pub fn after_exit(self: @&Session<I>, pid: i32) -> Result<AfterExit, SessionError>
-        var was_greeter: bool = false
-        match self.greeter
-            Some(g) => was_greeter = g == pid
-            None => pass
         self.child_exited(pid)?
-        if was_greeter
-            self.greeter = None
-            let handed_off: bool = self.gate.begun()
-            self.gate = AuthGate.new()
-            if handed_off
-                self.greeter_failures = 0
-                return Ok(AfterExit.StartSession)
-            if self.greeter_spoke
-                self.greeter_failures = 0
-                return Ok(AfterExit.StartGreeter)
-            if self.greeter_failures >= GREETER_RESTARTS
-                return Ok(AfterExit.GiveUp)
-            self.greeter_failures += 1
-            return Ok(AfterExit.StartGreeter)
         if self.children.len() == 0
-            return Ok(AfterExit.StartGreeter)
+            return Ok(AfterExit.LoggedOut)
         Ok(AfterExit.Continue)
 
     # Start the user session: each of `SESSION_APPS` the registry lists, in
@@ -274,8 +199,6 @@ impl<I: BrokerIo> Session<I>
     # the failure is returned: a half-started session is not left holding
     # display connections.
     pub fn start_session(self: @&Session<I>) -> Result<i64, LaunchError>
-        if self.greeter.is_some()
-            return Err(LaunchError.GreeterRunning)
         var started: Vec<i32> = vec_new<i32>()
         for app in SESSION_APPS
             if self.registry.find(app).is_none()
@@ -290,8 +213,8 @@ impl<I: BrokerIo> Session<I>
                     return Err(e)
         Ok(started.len())
 
-    # Start the registered app `id` without a control request: the broker's
-    # own path for the greeter and the session's standard processes.
+    # Start the registered app `id` without a control request: the path for
+    # the session's standard processes, and prism-session's for the greeter.
     pub fn launch_app(self: @&Session<I>, id: StrView) -> Result<i32, LaunchError>
         let entry: @AppEntry = match self.registry.find(id)
             Some(e) => e
@@ -331,7 +254,6 @@ impl<I: BrokerIo> Session<I>
         let stopped: Option<SessionError> = self.stop(pid)
         let reaped: Option<SessionError> = self.reap(pid)
         self.children.remove_at(idx)
-        self.forget_greeter(pid)
         match first_failure(first_failure(revoked, stopped), reaped)
             Some(e) => Err(e)
             None => Ok(())
@@ -361,15 +283,6 @@ impl<I: BrokerIo> Session<I>
     # The pid of a started child that has exited, or None.
     pub fn poll_exit(self: @&Session<I>) -> Option<i32>
         self.io.poll_exit()
-
-    # A torn-down greeter takes its unfinished login with it.
-    fn forget_greeter(self: @&Session<I>, pid: i32)
-        match self.greeter
-            Some(g) =>
-                if g == pid
-                    self.greeter = None
-                    self.gate = AuthGate.new()
-            None => pass
 
     fn index_of(self: @&Session<I>, pid: i32) -> Option<i64>
         for i in 0..self.children.len()

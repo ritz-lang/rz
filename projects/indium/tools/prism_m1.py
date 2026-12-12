@@ -18,14 +18,18 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
           console. A line that merely mentions prismd (init's "starting
           prismd") is not it.
   SPLASH  the greeter's splash: the Indium art with its translucent bar.
-  GREETER the login: the art with one empty field under the bar.
+  GREETER the login: the art with one empty field under the bar, asking for
+          a name; harland is typed, and it asks for harland's password.
   KEYLAG  each key of the wrong password, struck one at a time, shows in
           the field within the key budget: the time from QMP send-key to
           the first screendump whose field differs. The budget is 250 ms
           under TCG and 100 ms under KVM (`--key-budget-ms` overrides it).
-  DENIED  a wrong password leaves the login up, saying so in the field.
+  DENIED  a wrong password leaves the login up, saying so in the field, no
+          sooner than authd's REJECT_DELAY_MS after Enter.
   TERM    the right password brings prismterm's shell prompt: the
           greeter is gone and the user's terminal is what is on screen.
+  JOB     authd started the login's session in a job of its own, and every
+          process prism-session connected for it is inside that job.
   TAB     `ec<TAB>` completes to `echo` (AGAST #5470's path, now through
           prismd's input routing rather than the console).
   ECHO    a completed command's output appears in the framebuffer.
@@ -34,8 +38,8 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
           samples the glyph pixels of that row and requires red ones.
   DOOM    `printf "\033]5466;$PRISM_CONTROL_TOKEN;launch doom\007"` in the
           shell, quoting the token prismterm gave it: prismterm relays
-          `launch doom` to prism-session, which starts /bin/doom on a display
-          connection of its own. The serial log must show prism-session's
+          `launch doom` to the session, which starts /bin/doom on a display
+          connection of its own. The serial log must show the session's
           `launched doom` line, prismd's `connection N for pid P` for a new
           N (the pid the launched line names, when it names one), and DOOM's
           `doom: a Prism client` line.
@@ -57,9 +61,12 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
           refusal.
   LOGOUT  `exit` in the terminal ends the session and the greeter's login
           comes back, never the console's boot log.
+  GONE    authd saw the first session's job end: every process in it has
+          exited.
   SAMEPID one prismd served both logins: one ready line, one pid, and no
           "stopped" line.
-  RELOGIN the right password opens a new terminal with a shell prompt.
+  RELOGIN the right password opens a new terminal with a shell prompt, in a
+          new job.
 
 The boot ends with prism_session.py's `TIMELINE` line: each wait is a
 phase, named as its failure would name it.
@@ -106,6 +113,20 @@ from prism_session import (  # noqa: E402  (the DOOM scenario's keys and verdict
 EXIT_FAIL = 1
 EXIT_SETUP = 3
 POLL_S = 0.2
+
+# authd answers a wrong password no sooner than REJECT_DELAY_MS, read from
+# its source so the two cannot drift.
+AUTHD_SRC = Path(__file__).resolve().parents[2] / "authd" / "lib" / "authd.ritz"
+
+
+def _authd_reject_delay_ms(src: Path = AUTHD_SRC) -> int:
+    m = re.search(r"^pub const REJECT_DELAY_MS: i64 = (\d+)$", src.read_text(), re.M)
+    if m is None:
+        raise SystemExit(f"no REJECT_DELAY_MS in {src}")
+    return int(m.group(1))
+
+
+AUTHD_REJECT_DELAY_MS = _authd_reject_delay_ms()
 
 # prismd's readiness announcement, as init reads it. One line, naming both
 # the server and the state; init's own chatter ("starting prismd") is not.
@@ -183,13 +204,39 @@ DOOM_COAST_S = math.log(0.001) / math.log(prism_session.DOOM_FRICTION) / prism_s
 BACK_COMMAND = "echo back"
 BACK_TEXT = "back"
 
-# prism-session's line for a program it started: `prism-session: launched
-# doom, pid 42`. The name may be the registry id or the binary's path; the
-# pid is optional.
-_LAUNCHED = re.compile(r"prism-session: launched ([\w./-]+)")
+# The session's line for a program it started: `session: launched doom,
+# pid 42`. The name may be the registry id or the binary's path; the pid is
+# optional.
+_LAUNCHED = re.compile(r"(?<![\w-])session: launched ([\w./-]+)")
+# The login's session process, in its job; each of its processes prism-session
+# connected, by pid and job; and authd's word that a session's job ended.
+_SESSION_JOB = re.compile(r"(?<![\w-])session: job (\d+) prism")
+_CONNECTED = re.compile(r"prism-session: pid (\d+) of job (\d+) connected")
+_REFUSED = re.compile(r"prism-session: no connection for pid (\d+) of job (\d+)")
+_JOB_ENDED = re.compile(r"authd: session job (\d+) ended")
 _PID = re.compile(r"\bpid (\d+)")
 # prismd's line for each connection it attaches.
 _CONNECTION = re.compile(r"prismd: connection (\d+) for pid (\d+)")
+
+
+def session_jobs(text: str) -> list[int]:
+    """The job of each login's session, in the order they started."""
+    return [int(m.group(1)) for m in _SESSION_JOB.finditer(text)]
+
+
+def job_members(text: str, job: int) -> list[int]:
+    """The pids prism-session connected for the session in `job`."""
+    return [int(m.group(1)) for m in _CONNECTED.finditer(text) if int(m.group(2)) == job]
+
+
+def job_refusals(text: str) -> list[str]:
+    """prism-session's refusals to connect a pid, each as its line."""
+    return [m.group(0) for m in _REFUSED.finditer(text)]
+
+
+def jobs_ended(text: str) -> list[int]:
+    """The jobs authd saw end, in order."""
+    return [int(m.group(1)) for m in _JOB_ENDED.finditer(text)]
 
 
 @dataclass(frozen=True)
@@ -473,13 +520,27 @@ def selftest() -> int:
         print("FAIL: selftest second client verdict before it answered")
         return EXIT_FAIL
 
+    jobs_log = ("session: job 7 prism\nprism-session: pid 9 of job 7 connected\n"
+                "prism-session: pid 11 of job 7 connected\nprism-session: pid 12 of job 8 connected\n"
+                "authd: session job 7 ended\nprism-session: session pid 3 started in job 8\n")
+    if session_jobs(jobs_log) != [7]:
+        print(f"FAIL: selftest session jobs: {session_jobs(jobs_log)}")
+        return EXIT_FAIL
+    if job_members(jobs_log, 7) != [9, 11] or jobs_ended(jobs_log) != [7]:
+        print("FAIL: selftest job members or ended jobs")
+        return EXIT_FAIL
+    if job_refusals("prism-session: no connection for pid 4 of job 7: EPERM\n") == []:
+        print("FAIL: selftest a refused connection is not seen")
+        return EXIT_FAIL
+
     launched_cases = [
-        ("prism-session: launched doom, pid 42\n", Launched("prism-session: launched doom, pid 42", 42)),
-        ("x\nprism-session: launched /bin/doom (pid 9)\n", Launched("prism-session: launched /bin/doom (pid 9)", 9)),
-        ("prism-session: launched doom\n", Launched("prism-session: launched doom", None)),
-        ("prism-session: launched doomed, pid 3\n", None),
-        ("prism-session: launched prismterm, pid 5\n", None),
-        ("prism-session: cannot launch doom\n", None),
+        ("session: launched doom, pid 42\n", Launched("session: launched doom, pid 42", 42)),
+        ("x\nsession: launched /bin/doom (pid 9)\n", Launched("session: launched /bin/doom (pid 9)", 9)),
+        ("session: launched doom\n", Launched("session: launched doom", None)),
+        ("session: launched doomed, pid 3\n", None),
+        ("session: launched prismterm, pid 5\n", None),
+        ("session: cannot launch doom\n", None),
+        ("prism-session: launched doom, pid 4\n", None),
     ]
     for text, want in launched_cases:
         got = parse_launched(text, DOOM_APP)
@@ -647,26 +708,46 @@ class Watch:
         return self.wait(qmp, what, check)
 
     def login(self, qmp: fbcon_screen.Qmp, tag: str) -> bool:
-        """At the greeter's login: a wrong password is denied, then the
-        right one brings the terminal's prompt."""
-        placeholder = _art().k.placeholder
-        denied = _art().k.denied
+        """At the greeter's login: a name, then a wrong password, which
+        authd refuses no sooner than its fixed delay; then the name again
+        and the right password, which brings the terminal's prompt."""
+        art = _art()
         if self.wait_frame(
             qmp, f"{tag}: the greeter's login",
-            lambda f: login_field(f) == placeholder,
+            lambda f: login_field(f) == art.k.name_prompt,
         ) is None:
             return False
-        print(f"{tag} the login is up, one field under the bar")
+        print(f"{tag} the login is up, one field under the bar asking for a name")
+        if not self.give_name(qmp, tag):
+            return False
         if not self.type_timed(qmp, tag, prism_session.WRONG):
             return False
+        entered = time.monotonic()
         if self.wait_frame(
             qmp, f"{tag}: a wrong password denied",
-            lambda f: login_field(f) == denied,
+            lambda f: login_field(f) == art.k.denied,
         ) is None:
             return False
-        print(f"DENIED {tag.lower()}: a wrong password left the login up")
+        waited_ms = (time.monotonic() - entered) * 1000
+        if waited_ms < AUTHD_REJECT_DELAY_MS:
+            print(f"FAIL: {tag}: the refusal came {waited_ms:.0f} ms after Enter, "
+                  f"before authd's {AUTHD_REJECT_DELAY_MS} ms delay")
+            return False
+        print(f"DENIED {tag.lower()}: a wrong password left the login up, "
+              f"refused {waited_ms:.0f} ms after Enter (authd's delay {AUTHD_REJECT_DELAY_MS} ms)")
+        if not self.give_name(qmp, tag):
+            return False
         self.send(qmp, prism_session.PASSWORD)
         return True
+
+    def give_name(self, qmp: fbcon_screen.Qmp, tag: str) -> bool:
+        """Type the account's name at the greeter; its password is asked
+        for next."""
+        self.send(qmp, prism_session.LOGIN_NAME)
+        return self.wait_frame(
+            qmp, f"{tag}: the greeter to ask for the password",
+            lambda f: login_field(f) == _art().k.placeholder,
+        ) is not None
 
     def key_to_frame(self, qmp: fbcon_screen.Qmp, probe: FieldProbe,
                      key: str) -> float | None:
@@ -777,7 +858,36 @@ def _to_prompt(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     if state.wait_screen(qmp, "the prismterm shell prompt", lambda s: s.prompt_ready()) is None:
         return False
     print("TERM prismterm surface shows a shell prompt")
-    return True
+    return _session_job(state, qmp, 1) is not None
+
+
+def _session_job(state: Watch, qmp: fbcon_screen.Qmp, nth: int) -> int | None:
+    """JOB: login `nth`'s session runs in a job of its own, and every
+    process prism-session connected for it is inside that job (prism-session
+    asks the kernel each pid's job before it grants, and refuses one
+    outside)."""
+    serial = state.serial_path
+
+    def nth_job(_q):
+        jobs = session_jobs(_serial(serial))
+        return jobs[nth - 1] if len(jobs) >= nth else None
+
+    job = state.wait(qmp, f"login {nth}'s session job", nth_job)
+    if job is None:
+        return None
+    members = state.wait(
+        qmp, f"the processes of job {job}",
+        lambda _q: job_members(_serial(serial), job) or None,
+    )
+    if members is None:
+        return None
+    refused = job_refusals(_serial(serial))
+    if refused:
+        print(f"FAIL: prism-session refused a session's process: {refused[0]}")
+        return None
+    pids = ", ".join(str(p) for p in members)
+    print(f"JOB login {nth}'s session runs in job {job}; its processes (pids {pids}) share it")
+    return job
 
 
 def _signature(frame: Frame) -> int:
@@ -957,9 +1067,16 @@ def watch(args: argparse.Namespace) -> int:
         verdict = second_verdict(_serial(serial), second.lines)
         print(f"SECOND second connection {verdict}")
 
+        first_job = session_jobs(_serial(serial))[0]
         state.send(qmp, prism_session.EXIT)
         if not state.login(qmp, "LOGOUT"):
             return EXIT_FAIL
+        if state.wait(
+            qmp, f"authd to see job {first_job} end",
+            lambda _q: first_job in jobs_ended(_serial(serial)),
+        ) is None:
+            return EXIT_FAIL
+        print(f"GONE job {first_job} ended with every process in it, and the greeter is back")
         pid = one_prismd(_serial(serial))
         if pid is None:
             print(f"FAIL: prismd did not persist across the logout: ready pids "
@@ -968,7 +1085,13 @@ def watch(args: argparse.Namespace) -> int:
         print(f"SAMEPID one prismd, pid {pid}, served both logins")
         if state.wait_screen(qmp, "the second login's prompt", lambda s: s.prompt_ready()) is None:
             return EXIT_FAIL
-        print("RELOGIN the right password opened a new terminal")
+        second_job = _session_job(state, qmp, 2)
+        if second_job is None:
+            return EXIT_FAIL
+        if second_job == first_job:
+            print(f"FAIL: the second login reused job {first_job}")
+            return EXIT_FAIL
+        print(f"RELOGIN the right password opened a new terminal in a new job, {second_job}")
 
         print("PASS: make prism boots splash, greeter, a live shell in a prismterm surface, "
               "DOOM launched beside it and back, and back to the greeter")

@@ -1,0 +1,82 @@
+# ipc_channel: an AuthChannel over a Harland channel endpoint.
+#
+# A request is one MSG_AUTHD message and so is its reply. authd answers a
+# login only after the Argon2id work, and a refusal only after
+# REJECT_DELAY_MS, so a caller waits up to `patience` for the reply,
+# parked on the endpoint rather than polling it. One caller at a time uses
+# an endpoint: whoever receives first takes the reply.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.ipc { Message, MSG_MAX_PAYLOAD, Received, Watch, recv, send }
+import ritzlib.result { Result }
+import ritzlib.time { Duration, duration_ms }
+
+import lib.client { AuthChannel }
+import lib.seat { MSG_AUTHD }
+
+# How long a caller waits for authd's reply by default: a login's Argon2id
+# work on a slow machine, with room to spare.
+pub const DEFAULT_PATIENCE_MS: i64 = 30000
+
+# A channel endpoint that reaches authd.
+pub struct IpcChannel
+    endpoint: CapHandle
+    patience_ms: i64
+
+impl IpcChannel
+    # A channel over `endpoint`, waiting DEFAULT_PATIENCE_MS for each reply.
+    pub fn new(endpoint: CapHandle) -> IpcChannel
+        IpcChannel { endpoint: endpoint, patience_ms: DEFAULT_PATIENCE_MS }
+
+    # The endpoint, for a caller that watches it alongside others.
+    pub fn endpoint(self: @IpcChannel) -> @CapHandle
+        @self.endpoint
+
+impl AuthChannel for IpcChannel
+    # Send `request` and wait for authd's reply: its bytes. Err(TooBig) for
+    # a request past one message, Err(TimedOut) when no reply came in time,
+    # Err(Pipe) once authd's end is gone, Err(Inval) for a reply of another
+    # type.
+    fn call(self: @&IpcChannel, request: [u8]) -> Result<Vec<u8>, Errno>
+        if request.len > MSG_MAX_PAYLOAD
+            return Err(Errno.TooBig)
+        var msg: Message = Message.new(MSG_AUTHD)
+        for i in 0..request.len
+            msg.payload[i] = request[i]
+        msg.set_payload_len(request.len)
+        let sent: Result<(), Errno> = send(@self.endpoint, @msg)
+        let copy: [u8] = @msg.payload
+        copy.secure_zero()
+        sent?
+        await_reply(@self.endpoint, self.patience_ms)
+
+# The next message on `endpoint`, within `patience_ms`, as its payload.
+fn await_reply(endpoint: @CapHandle, patience_ms: i64) -> Result<Vec<u8>, Errno>
+    var watch: Watch = Watch.new()
+    watch.add_endpoint(endpoint)
+    let started: Instant = Instant.now()
+    var reply: Message = Message.new(MSG_AUTHD)
+    loop
+        match recv(endpoint, @&reply)
+            Ok(got) => return reply_bytes(@reply, got)
+            Err(e) =>
+                match e
+                    Again => pass
+                    _ => return Err(e)
+        let left: i64 = patience_ms - started.elapsed().as_millis()
+        if left <= 0
+            return Err(Errno.TimedOut)
+        watch.wait(duration_ms(left))?
+
+# The payload of `msg`, a reply authd sent.
+fn reply_bytes(msg: @Message, got: Received) -> Result<Vec<u8>, Errno>
+    let n: i64 = got.len()
+    if msg.msg_type() != MSG_AUTHD or n < 0 or n > MSG_MAX_PAYLOAD
+        return Err(Errno.Inval)
+    var out: Vec<u8> = vec_new<u8>()
+    for i in 0..n
+        out.push(msg.payload[i])
+    Ok(out)

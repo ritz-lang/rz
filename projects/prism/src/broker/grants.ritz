@@ -1,0 +1,131 @@
+# broker/grants: prism-session's end of a session's grant line.
+#
+# authd hands prism-session, with each session it starts, GRANT on the
+# session's job and one end of a line whose other end the session holds
+# (authd lib/seat.ritz). On that line the session asks for a display
+# connection for each process it starts (protocol.grant). prism-session
+# makes it as it makes its own children's, through prismd, but only for a
+# process inside the session's job: the kernel's word for a pid's job,
+# which no process can forge, decides. The grant into the process is under
+# the session's job handle, so a pid outside it could not be granted to
+# anyway.
+#
+# prismd grants each client its surface buffers, so it needs GRANT on the
+# session's job too: prism-session grants it a copy of its own, which goes
+# when that handle is revoked. Each connection's channel is kept here until
+# the session revokes it or ends, so the session's processes lose their
+# connections when it does.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { Message, Received, recv, send }
+import ritzlib.job { JOB_RIGHT_GRANT, job_of }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import broker.io { ProcessIo }
+import broker.route { DisplayPeer, Wired }
+import protocol.grant { GrantMessage, GrantRequest, MSG_GRANT, read_grant }
+
+# Requests served per session per turn, so a session that keeps asking
+# cannot hold up the rest.
+const GRANT_BATCH: i64 = 16
+
+# A connection made for one of a session's processes: the session's id for
+# it, prism-session's id with prismd, and its channel.
+struct SessionConnection
+    request: u32
+    id: u32
+    wired: Wired
+
+# A session's line, and what was granted on it.
+pub struct SessionGrants
+    job: u64                    # the session's job id
+    job_handle: CapHandle       # GRANT on the session's job
+    line: CapHandle             # prism-session's end of the grant line
+    connections: Vec<SessionConnection>
+
+impl SessionGrants
+    # The session in `job`, whose job and line authd granted this process
+    # as `job_handle` and `line`, with prismd given GRANT on the job.
+    pub fn start(job: u64, job_handle: CapHandle, line: CapHandle,
+                 display: @DisplayPeer) -> Result<SessionGrants, Errno>
+        job_handle.grant(display.pid, JOB_RIGHT_GRANT)?
+        Ok(SessionGrants {
+            job: job,
+            job_handle: job_handle,
+            line: line,
+            connections: vec_new<SessionConnection>(),
+        })
+
+    # The session's job id.
+    pub fn job(self: @SessionGrants) -> u64
+        self.job
+
+    # Answer what the session has asked, up to GRANT_BATCH requests.
+    pub fn serve(self: @&SessionGrants, display: @DisplayPeer, io: @&ProcessIo)
+        var msg: Message = Message.new(MSG_GRANT)
+        for _ in 0..GRANT_BATCH
+            let got: Received = match recv(@self.line, @&msg)
+                Ok(r) => r
+                Err(_) => return
+            match read_grant(@msg, got.len())
+                Ok(m) =>
+                    match m
+                        Connect(request) => self.connect(display, io, request)
+                        Revoke(request) => self.revoke(display, request)
+                        Granted(_, _) => print("prism-session: a session sent Granted\n")
+                        Refused(_, _) => print("prism-session: a session sent Refused\n")
+                Err(e) => print("prism-session: grant line of job {self.job}: {e.describe()}\n")
+
+    # End every connection the session holds, and prismd's grant on its
+    # job: it has ended.
+    pub fn end(self: @&SessionGrants, display: @DisplayPeer)
+        while self.connections.len() > 0
+            let c: SessionConnection = self.connections[0]
+            let _ = display.unwire(c.id, @c.wired.pair)
+            self.connections.remove_at(0)
+        let _ = self.job_handle.revoke()
+
+    # Make `request`'s connection and answer it.
+    fn connect(self: @&SessionGrants, display: @DisplayPeer, io: @&ProcessIo, request: GrantRequest)
+        let answer: GrantMessage = match self.make(display, io, request)
+            Ok(client_end) =>
+                print("prism-session: pid {request.client} of job {self.job} connected\n")
+                GrantMessage.Granted(request.id, client_end.packed())
+            Err(e) =>
+                let pid: u32 = request.client
+                print("prism-session: no connection for pid {pid} of job {self.job}: {e.name()}\n")
+                GrantMessage.Refused(request.id, e.code() as u32)
+        self.answer(answer)
+
+    # The connection for `request`, when its client is in the session's job:
+    # where the client's end landed. Err(Perm) for a pid outside the job.
+    fn make(self: @&SessionGrants, display: @DisplayPeer, io: @&ProcessIo,
+            request: GrantRequest) -> Result<CapHandle, Errno>
+        let in_job: u64 = job_of(request.client as i32)?
+        if in_job != self.job
+            return Err(Errno.Perm)
+        let id: u32 = io.take_connection_id()
+        let wired: Wired = display.wire(id, request.client, request.fullscreen, request.wm)?
+        self.connections.push(SessionConnection { request: request.id, id: id, wired: wired })
+        Ok(wired.client_end)
+
+    # End the connection the session calls `request`.
+    fn revoke(self: @&SessionGrants, display: @DisplayPeer, request: u32)
+        for i in 0..self.connections.len()
+            let c: SessionConnection = self.connections[i]
+            if c.request == request
+                let _ = display.unwire(c.id, @c.wired.pair)
+                self.connections.remove_at(i)
+                return
+
+    fn answer(self: @SessionGrants, message: GrantMessage)
+        var msg: Message = Message.new(MSG_GRANT)
+        match message.put(@&msg)
+            Ok(_) =>
+                match send(@self.line, @msg)
+                    Ok(_) => pass
+                    Err(e) => print("prism-session: job {self.job} missed an answer: {e.name()}\n")
+            Err(_) => pass

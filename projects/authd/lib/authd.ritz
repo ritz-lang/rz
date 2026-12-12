@@ -7,8 +7,9 @@
 # the Throttle has locked out answers Throttled without a password being
 # tried.
 #
-# A login creates a job through the Host and records whose it is; owner_of
-# answers from that record (projects/harland/docs/USERS.md, "Users").
+# A login starts a session through the Host, a job with the session process
+# in it, and records whose it is; owner_of answers from that record until
+# end_session forgets it (projects/harland/docs/USERS.md, "Users").
 #
 # Each account has keys (lib/keys.ritz), made when it is added and sealed
 # under its password and its recovery code. Only a session a login created
@@ -53,8 +54,10 @@ pub trait Host
     fn sleep_ms(self: @&Self, ms: i64)
     # Fill `out` with random bytes fit for a key.
     fn fill_random(self: @&Self, out: [u8]) -> Result<(), Errno>
-    # A fresh job under the `users` job, for a session to run in.
-    fn create_user_job(self: @&Self) -> Result<JobId, Errno>
+    # Start a session of `account`: a fresh job under the `users` job, and
+    # the session process in it, holding the account's bundle and view. Ok
+    # is the job; on an Err nothing of the session is left running.
+    fn start_session(self: @&Self, account: @Account) -> Result<JobId, Errno>
 
 # A name and the password that is to open it. Both view the caller's text.
 pub struct Credentials
@@ -114,7 +117,7 @@ impl AuthError
             Store(e) => out.push_string(@e.describe())
             Hash(e) => format_into(@&out, "password hash: {e.message()}")
             Entropy(e) => format_into(@&out, "no random bytes: {e.message()}")
-            Job(e) => format_into(@&out, "cannot create the session's job: {e.message()}")
+            Job(e) => format_into(@&out, "cannot start the session: {e.message()}")
             Keys(e) => format_into(@&out, "account keys: {e.message()}")
         out
 
@@ -134,20 +137,15 @@ pub struct Authd<H: Host>
     sessions: Vec<Session>
 
 # A service over `store` that makes new hashes at `params`.
-pub fn authd_new<H: Host>(host: H, store: AccountStore,
-                          params: Argon2Params) -> Result<Authd<H>, AuthError>
-    let zero_salt: [16]u8 = [0; 16]
-    let decoy = match PasswordHash.new("", zero_salt, @params)
-        Ok(h) => h
-        Err(e) => return Err(AuthError.Hash(e))
-    Ok(Authd {
+pub fn authd_new<H: Host>(host: H, store: AccountStore, params: Argon2Params) -> Authd<H>
+    Authd {
         host: host,
         store: store,
         params: params,
-        decoy: decoy,
+        decoy: PasswordHash.decoy(@params),
         throttle: Throttle.new(),
         sessions: vec_new<Session>(),
-    })
+    }
 
 impl<H: Host> Authd<H>
     # The accounts, to read.
@@ -177,11 +175,14 @@ impl<H: Host> Authd<H>
                 self.host.sleep_ms(REJECT_DELAY_MS)
                 Verdict.Rejected
 
-    # Log `name` in: verify the password, create the session's job and
-    # record that it is the account's.
+    # Log `name` in: verify the password, start the account's session and
+    # record that its job is the account's.
     pub fn login(self: @&Authd<H>, name: StrView, password: StrView) -> Result<JobId, AuthError>
         let account: AccountId = self.accepted(name, password)?
-        let job: JobId = match self.host.create_user_job()
+        let started: Result<JobId, Errno> = match self.store.by_id(account)
+            Some(a) => self.host.start_session(a)
+            None => return Err(AuthError.Rejected)
+        let job: JobId = match started
             Ok(j) => j
             Err(e) => return Err(AuthError.Job(e))
         self.sessions.push(Session { job: job, account: account })

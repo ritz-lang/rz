@@ -1,0 +1,162 @@
+# session: the process at the root of one login.
+#
+#     session (--prism | --console)
+#
+# authd starts it when someone logs in, alone in a new job under `users`,
+# with exactly the capabilities authd lib/seat.ritz lists as SESSION_SEED_*
+# and the account's view of the filesystem (projects/harland/docs/USERS.md,
+# "The session process"). Everything it starts runs in that job and
+# inherits that view.
+#
+# On a display (--prism) it starts the session's programs from the app
+# registry and launches what they ask for on their session-control lines
+# (`broker.session`); each display connection comes from prism-session, on
+# the grant line authd made. On the text console (--console) it runs rzsh
+# on the console it inherited.
+#
+# The login ends when the last of its programs exits: the session ends its
+# job, which takes whatever is still running in it, and itself last. authd
+# sees the session exit and tells the seat, which shows the greeter again.
+
+import ritzlib.cap { CapHandle, seeded_handle }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.ipc { Message }
+import ritzlib.job { Job }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+
+import lib.seat { SESSION_SEED_JOB, SESSION_SEED_SEAT_LINE }
+import broker.io { ControlMessage, ProcessIo }
+import broker.registry { Registry, load_registry }
+import broker.session { AfterExit, Session }
+import protocol.control { MSG_CONTROL }
+
+const APPS_PATH: StrView = "/etc/prism/apps.conf"
+const SHELL: StrView = "/bin/rzsh"
+const POLL_MS: i64 = 50
+# The control requests served per turn of the loop, so a child that keeps
+# asking cannot keep exits from being collected.
+const CONTROL_BATCH: i64 = 16
+const EXIT_USAGE: i32 = 2
+const EXIT_FAILED: i32 = 1
+
+# Where the login is.
+enum Seat
+    Prism
+    Console
+
+# The seat `args` name; None for anything else.
+fn parse_seat(args: Span<StrView>) -> Option<Seat>
+    if args.len != 2
+        return None
+    match args[1]
+        "--prism" => Some(Seat.Prism)
+        "--console" => Some(Seat.Console)
+        _ => None
+
+pub fn main(args: Span<StrView>) -> i32
+    let seat: Seat = match parse_seat(args)
+        Some(s) => s
+        None =>
+            eprint("usage: session (--prism | --console)\n")
+            return EXIT_USAGE
+    let job: Job = Job.from_handle(seeded_handle(SESSION_SEED_JOB))
+    let id: u64 = match job.id()
+        Ok(i) => i
+        Err(e) =>
+            eprint("session: no job of its own: {e.message()}\n")
+            return EXIT_FAILED
+    let status: i32 = match seat
+        Prism =>
+            print("session: job {id} prism\n")
+            run_prism()
+        Console =>
+            print("session: job {id} console\n")
+            run_console()
+    log_out(@job, id)
+    status
+
+# End the login: everything in the job exits, this process last.
+fn log_out(job: @Job, id: u64)
+    print("session: job {id} logging out\n")
+    match job.end()
+        Ok(_) => pass
+        Err(e) => eprint("session: cannot end job {id}: {e.message()}\n")
+
+# rzsh on the console, until it exits.
+fn run_console() -> i32
+    let args: [1]StrView = [SHELL]
+    let cmd: Command = command(SHELL, @args)
+    var shell: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) =>
+            eprint("session: cannot start {SHELL}: {e.message()}\n")
+            return EXIT_FAILED
+    print("session: shell is pid {shell.pid()}\n")
+    match shell.wait()
+        Ok(code) => code
+        Err(e) =>
+            eprint("session: lost {SHELL}: {e.message()}\n")
+            EXIT_FAILED
+
+# The session's programs on the display, until the last one exits.
+fn run_prism() -> i32
+    let registry: Registry = match load_registry(APPS_PATH)
+        Ok(r) => r
+        Err(e) =>
+            eprint("session: {e.describe().as_view()}\n")
+            return EXIT_FAILED
+    let io: ProcessIo = ProcessIo.with_seat(seeded_handle(SESSION_SEED_SEAT_LINE))
+    var session: Session<ProcessIo> = Session.new(io, registry)
+    match session.start_session()
+        Ok(n) => print("session: started {n} programs\n")
+        Err(e) =>
+            eprint("session: cannot start: {e.describe().as_view()}\n")
+            return EXIT_FAILED
+    loop
+        serve_control(@&session)
+        match session.poll_exit()
+            Some(pid) =>
+                match session.after_exit(pid)
+                    Ok(next) =>
+                        match next
+                            AfterExit.Continue => pass
+                            AfterExit.LoggedOut => return 0
+                    Err(e) =>
+                        eprint("session: {e.describe().as_view()}\n")
+                        return EXIT_FAILED
+            None => sleep_ms(POLL_MS)
+
+# Start what the session's processes have asked for, up to CONTROL_BATCH
+# requests.
+fn serve_control(session: @&Session<ProcessIo>)
+    var msg: Message = Message.new(MSG_CONTROL)
+    for _ in 0..CONTROL_BATCH
+        match session.io().control_message(@&msg)
+            Some(m) => answer_control(session, m)
+            None => return
+
+# Start the request in `message`, or say why not.
+fn answer_control(session: @&Session<ProcessIo>, message: ControlMessage)
+    let pid: i32 = message.pid
+    let text: StrView = match message.request
+        Ok(t) => t
+        Err(refusal) =>
+            let why: String = refusal.describe()
+            print("session: control request from {pid} refused: {why.as_view()}\n")
+            return
+    match session.submit(pid, text)
+        Ok(reply) =>
+            match session.child(reply.pid)
+                Some(child) =>
+                    let app: StrView = child.app.as_view()
+                    print("session: launched {app}, pid {reply.pid}\n")
+                None => print("session: launched `{text}`, pid {reply.pid}\n")
+        Err(e) =>
+            let why: String = e.describe()
+            print("session: control request from {pid} refused: {why.as_view()}\n")

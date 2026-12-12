@@ -1,0 +1,95 @@
+# broker/seat: when prism-session shows the greeter.
+#
+# The greeter runs while nobody is logged in. It logs someone in by asking
+# authd, which starts the session and tells prism-session on the seat line
+# (authd lib/seat.ritz) before the greeter hears the answer; the greeter
+# then exits. So by the time the greeter's exit is collected, a login that
+# worked has its session here, and the greeter stays down until authd says
+# the session's job has ended. A greeter that exits with no session is shown
+# again, after a pause that doubles each time, and after GREETER_RESTARTS
+# such exits in a row prism-session gives up: one that dies at once would
+# otherwise be respawned until the process table is full.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+# The app that runs while nobody is logged in.
+pub const GREETER_APP: StrView = "prism-greeter"
+# Greeters in a row that may exit with no session and still be started
+# again, and the pause before the first of those restarts.
+pub const GREETER_RESTARTS: i64 = 3
+pub const GREETER_FIRST_BACKOFF_MS: i64 = 250
+
+# What prism-session does next.
+pub enum SeatStep
+    Wait            # a session runs, or the greeter does
+    StartGreeter    # nobody is logged in: show the greeter, after backoff_ms
+    GiveUp          # greeter after greeter exited with no session
+
+# The greeter, if it runs, and the sessions authd has started here.
+pub struct Seat
+    greeter: Option<i32>
+    sessions: Vec<u64>          # their job ids
+    failures: i64               # greeters in a row that exited with no session
+
+impl Seat
+    pub fn new() -> Seat
+        Seat { greeter: None, sessions: vec_new<u64>(), failures: 0 }
+
+    # The running greeter's pid.
+    pub fn greeter(self: @Seat) -> Option<i32>
+        self.greeter
+
+    # Whether `pid` is the running greeter.
+    pub fn is_greeter(self: @Seat, pid: i32) -> bool
+        match self.greeter
+            Some(g) => g == pid
+            None => false
+
+    # How many sessions are running.
+    pub fn sessions(self: @Seat) -> i64
+        self.sessions.len()
+
+    # The greeter started as `pid`.
+    pub fn greeter_started(self: @&Seat, pid: i32)
+        self.greeter = Some(pid)
+
+    # The greeter exited and was reaped.
+    pub fn greeter_exited(self: @&Seat) -> SeatStep
+        self.greeter = None
+        if self.sessions.len() > 0
+            return SeatStep.Wait
+        if self.failures >= GREETER_RESTARTS
+            return SeatStep.GiveUp
+        self.failures += 1
+        SeatStep.StartGreeter
+
+    # authd started the session whose job is `job`.
+    pub fn session_started(self: @&Seat, job: u64)
+        self.failures = 0
+        self.sessions.push(job)
+
+    # The session whose job is `job` has ended. False when no session here
+    # has that job.
+    pub fn session_ended(self: @&Seat, job: u64) -> bool
+        for i in 0..self.sessions.len()
+            if self.sessions[i] == job
+                self.sessions.remove_at(i)
+                return true
+        false
+
+    # What to do now that nothing is pending: show the greeter when nobody
+    # is logged in and it is not up.
+    pub fn next(self: @Seat) -> SeatStep
+        if self.greeter.is_some() or self.sessions.len() > 0
+            return SeatStep.Wait
+        SeatStep.StartGreeter
+
+    # How long to wait before the next greeter: 0 after a session or at
+    # boot, then a pause that doubles with each greeter that exited with no
+    # session.
+    pub fn backoff_ms(self: @Seat) -> i64
+        if self.failures == 0
+            return 0
+        GREETER_FIRST_BACKOFF_MS << (self.failures - 1)

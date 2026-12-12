@@ -1,0 +1,258 @@
+# session_host: the Host authd's service runs on, which starts sessions.
+#
+# A session is a job under `users` with the `session` program in it
+# (projects/harland/docs/USERS.md, "The session process"). It is spawned
+# with exactly its capabilities: its job, the CHANNEL and RESOLVER
+# capabilities, the account's view (lib/view.ritz), and on a display a line
+# to the seat (lib/seat.ritz). Nothing else of authd's reaches it.
+#
+# Every capability a session or its seat holds is a copy of one authd
+# keeps, and revoking authd's copy revokes theirs. So authd keeps them while
+# the session runs and revokes them all once its job has ended: the seat
+# loses its grant on the job and its end of the line with the session.
+
+import ritzlib.cap { CapHandle, ChannelPair, channel_create, CAP_RIGHT_GRANT, CAP_RIGHT_RECV }
+import ritzlib.cap { CAP_RIGHT_SEND }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fs { mkdir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { Message, send }
+import ritzlib.job { Job, JOB_RIGHT_GRANT, JOB_RIGHT_INSPECT, JOB_RIGHT_KILL, JOB_RIGHT_SPAWN }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.account { Account }
+import lib.authd { Host, JobId }
+import lib.seat { MSG_SEAT, NewSession, SeatMessage }
+import lib.system_host { SystemHost, system_host }
+import lib.view { ViewError, session_view }
+
+# The program every session runs.
+pub const SESSION_PROGRAM: StrView = "/bin/session"
+# What a session holds on its own job: start and end processes in it, grant
+# into them, and list them. It makes no child jobs.
+const SESSION_RIGHTS: u32 = JOB_RIGHT_SPAWN | JOB_RIGHT_KILL | JOB_RIGHT_GRANT | JOB_RIGHT_INSPECT
+# What a seat holds on a session's job: granting display connections into
+# its processes, nothing more.
+const SEAT_JOB_RIGHTS: u32 = JOB_RIGHT_GRANT
+const LINE_RIGHTS: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
+
+# The process on a display that people log in through: prism-session.
+pub struct Seat
+    line: CapHandle             # authd's end of the seat line
+    job: CapHandle              # GRANT on the job the seat runs in
+
+impl Seat
+    pub fn new(line: CapHandle, job: CapHandle) -> Seat
+        Seat { line: line, job: job }
+
+    # Tell the seat `message`.
+    pub fn tell(self: @Seat, message: SeatMessage) -> Result<(), Errno>
+        var msg: Message = Message.new(MSG_SEAT)
+        match message.put(@&msg)
+            Ok(_) => send(@self.line, @msg)
+            Err(_) => Err(Errno.Inval)
+
+# A running session: its job, its process, and authd's copies of what it
+# and its seat were given.
+struct Running
+    id: JobId
+    job: Job
+    child: Child
+    held: Vec<CapHandle>
+
+# The service's machine: the clock, entropy and the `users` job, the
+# capabilities sessions are made from, the seat, and the running sessions.
+pub struct SessionHost
+    clock: SystemHost
+    users: Job
+    whole: CapHandle            # NAMESPACE over the whole tree, with DERIVE
+    channel: CapHandle          # the CHANNEL capability lines are made with
+    resolver: CapHandle
+    seat: Option<Seat>          # None: the text console
+    seat_pid: Option<u32>       # the seat's pid, once it has said Hello
+    sessions: Vec<Running>
+
+impl SessionHost
+    # A host that starts sessions under `users` from `whole`, `channel` and
+    # `resolver`, for `seat` (None for the text console).
+    pub fn new(users: Job, whole: CapHandle, channel: CapHandle, resolver: CapHandle,
+               seat: Option<Seat>) -> SessionHost
+        SessionHost {
+            clock: system_host(),
+            users: users,
+            whole: whole,
+            channel: channel,
+            resolver: resolver,
+            seat: seat,
+            seat_pid: None,
+            sessions: vec_new<Running>(),
+        }
+
+    # authd's end of the seat line, to read the seat's Hello on; None on
+    # the console.
+    pub fn seat_line(self: @SessionHost) -> Option<CapHandle>
+        match self.seat
+            Some(s) => Some(s.line)
+            None => None
+
+    # Record that `pid`, which said Hello on the seat line, is the seat.
+    pub fn seat_said_hello(self: @&SessionHost, pid: u32)
+        if self.seat.is_some()
+            self.seat_pid = Some(pid)
+
+    # Tell the seat `message`; nothing to tell on the console.
+    pub fn tell_seat(self: @SessionHost, message: SeatMessage) -> Result<(), Errno>
+        match self.seat
+            Some(s) => s.tell(message)
+            None => Ok(())
+
+    # How many sessions are running.
+    pub fn running(self: @SessionHost) -> i64
+        self.sessions.len()
+
+    # The job of a session whose process has exited, after ending the job
+    # (and whatever the session left in it) and revoking everything it and
+    # its seat held. None while every session runs.
+    pub fn reap_ended(self: @&SessionHost) -> Option<JobId>
+        for i in 0..self.sessions.len()
+            let exited: bool = match self.sessions[i].child.try_wait()
+                Ok(status) => status.is_some()
+                Err(_) => true
+            if exited
+                let id: JobId = self.sessions[i].id
+                self.finish(i)
+                return Some(id)
+        None
+
+    # End session `i`'s job, revoke what it held and forget it. A session
+    # that logged out has ended its job itself: Err(Srch) is that.
+    fn finish(self: @&SessionHost, i: i64)
+        let running: @Running = @self.sessions[i]
+        match running.job.end()
+            Ok(_) => pass
+            Err(e) =>
+                match e
+                    Srch => pass
+                    _ => eprint("authd: ending job {running.id.value}: {e.message()}\n")
+        revoke_all(@running.held)
+        let _ = running.job.handle().revoke()
+        self.sessions.remove_at(i)
+
+    # Spawn the session of `account` into `job`, recording what it was
+    # given in `held`.
+    fn spawn_session(self: @&SessionHost, job: @Job, account: @Account,
+                     held: @&Vec<CapHandle>) -> Result<Child, Errno>
+        let name: StrView = account.name.as_view()
+        let home: StrView = account.home.as_view()
+        mkdir_all(home)?
+        let view: Vec<CapHandle> = match session_view(name, @self.whole)
+            Ok(v) => v
+            Err(e) =>
+                match e
+                    BadName(_) => return Err(Errno.Inval)
+                    Narrow(errno) => return Err(errno)
+        for i in 0..view.len()
+            held.push(view[i])
+        let own: Job = job.narrow(SESSION_RIGHTS)?
+        held.push(own.handle())
+        var env_home: String = string_new()
+        format_into(@&env_home, "HOME={home}")
+        var env_user: String = string_new()
+        format_into(@&env_user, "USER={name}")
+        var env: [2]StrView = [env_home.as_view(), env_user.as_view()]
+        var args: [2]StrView = ["session", self.seat_flag()]
+        var cmd: Command = command(SESSION_PROGRAM, @args)
+        cmd.in_job(job)
+        cmd.exact_caps()
+        cmd.environment(@env)
+        cmd.seed_cap(@own.handle())?
+        cmd.seed_cap(@self.channel)?
+        cmd.seed_cap(@self.resolver)?
+        let line: Option<ChannelPair> = self.new_session_line()?
+        match line
+            Some(pair) =>
+                held.push(pair.endpoint_a)
+                held.push(pair.endpoint_b)
+                cmd.seed_cap(@pair.endpoint_a)?
+            None => pass
+        for i in 0..view.len()
+            cmd.seed_cap(@view[i])?
+        let child: Child = cmd.spawn()?
+        match line
+            Some(pair) =>
+                match self.announce(job, child.pid() as u32, @pair.endpoint_b, held)
+                    Ok(_) => pass
+                    Err(e) =>
+                        let _ = child.kill()
+                        return Err(e)
+            None => pass
+        Ok(child)
+
+    # The session's argument naming its seat.
+    fn seat_flag(self: @SessionHost) -> StrView
+        match self.seat
+            Some(_) => "--prism"
+            None => "--console"
+
+    # A new line between a session and the seat; None on the console. Err
+    # when the seat has not said Hello, so there is no one to give it to.
+    fn new_session_line(self: @SessionHost) -> Result<Option<ChannelPair>, Errno>
+        if self.seat.is_none()
+            return Ok(None)
+        if self.seat_pid.is_none()
+            return Err(Errno.Again)
+        Ok(Some(channel_create()?))
+
+    # Give the seat GRANT on `job` and `line`, the seat's end of the
+    # session's line, and tell it the session `session` has started.
+    fn announce(self: @SessionHost, job: @Job, session: u32, line: @CapHandle,
+                held: @&Vec<CapHandle>) -> Result<(), Errno>
+        let seat: @Seat = match self.seat
+            Some(s) => @s
+            None => return Ok(())
+        let pid: u32 = match self.seat_pid
+            Some(p) => p
+            None => return Err(Errno.Again)
+        let seat_job: CapHandle = job.handle().grant(pid, SEAT_JOB_RIGHTS)?
+        let seat_line: CapHandle = line.grant(pid, LINE_RIGHTS)?
+        let started = NewSession {
+            job: job.id()?,
+            session: session,
+            job_handle: seat_job.packed(),
+            line: seat_line.packed(),
+        }
+        seat.tell(SeatMessage.SessionStarted(started))
+
+impl Host for SessionHost
+    fn now_ms(self: @&SessionHost) -> i64
+        self.clock.now_ms()
+
+    fn sleep_ms(self: @&SessionHost, ms: i64)
+        self.clock.sleep_ms(ms)
+
+    fn fill_random(self: @&SessionHost, out: [u8]) -> Result<(), Errno>
+        self.clock.fill_random(out)
+
+    fn start_session(self: @&SessionHost, account: @Account) -> Result<JobId, Errno>
+        let job: Job = self.users.create_child()?
+        let id = JobId { value: job.id()? }
+        var held: Vec<CapHandle> = vec_new<CapHandle>()
+        match self.spawn_session(@job, account, @&held)
+            Ok(child) =>
+                self.sessions.push(Running { id: id, job: job, child: child, held: held })
+                Ok(id)
+            Err(e) =>
+                let _ = job.end()
+                revoke_all(@held)
+                let _ = job.handle().revoke()
+                Err(e)
+
+# Revoke each of `handles`, and with each every copy made from it.
+fn revoke_all(handles: @Vec<CapHandle>)
+    for i in 0..handles.len()
+        let _ = handles[i].revoke()

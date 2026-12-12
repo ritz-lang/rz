@@ -1,0 +1,86 @@
+# mode=login: the text console's login (projects/harland/docs/USERS.md,
+# part 2). authd runs in init's job, serving logins on one end of a channel
+# and starting each session in a job under `users`; /bin/login holds the
+# other end on the console. login returns once its session has ended and
+# init starts it again, on svcd's backoff and budget when it fails. All
+# three share init's console as their stdio.
+
+import ritzlib.cap { CapHandle, ChannelPair, channel_create }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.instant { Instant }
+import ritzlib.job { Job }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import init_modes { AUTHD_PATH, INIT_ROOT_JOB_HANDLE, authd_command, exit_code, start_resolvd }
+import init_modes { stay_alive }
+import svc_restart { Restarts, Verdict, restarts_new }
+
+const LOGIN_PATH: StrView = "/bin/login"
+
+# Start authd and serve logins on the console; never returns.
+pub fn login_mode() -> i32
+    start_resolvd()
+    let root: Job = Job.from_handle(CapHandle.from_packed(INIT_ROOT_JOB_HANDLE))
+    let users: Job = match root.create_child()
+        Ok(j) => j
+        Err(e) =>
+            print("[init] no users job (errno {e.code()})\n")
+            return stay_alive()
+    let line: ChannelPair = match channel_create()
+        Ok(p) => p
+        Err(e) =>
+            print("[init] no login channel (errno {e.code()})\n")
+            return stay_alive()
+    var authd: Child = match spawn_authd(@users, @line.endpoint_a)
+        Ok(c) => c
+        Err(e) =>
+            print("[init] authd did not start (errno {e.code()})\n")
+            return stay_alive()
+    # init keeps authd's end and never revokes it: a revoke reaches every
+    # copy made from the handle, authd's seed among them.
+    print("[init] authd started (pid {authd.pid()})\n")
+    run_logins(@line.endpoint_b, @&authd)
+    stay_alive()
+
+# Start authd for the console's logins.
+fn spawn_authd(users: @Job, login: @CapHandle) -> Result<Child, Errno>
+    let args: [2]StrView = [AUTHD_PATH, "--console"]
+    let cmd: Command = authd_command(@args, users, login)?
+    cmd.spawn()
+
+# Run /bin/login on the console, again each time it returns, while authd
+# runs. A login that ends its session exits 0 and is started again at once;
+# one that fails is restarted on svcd's backoff, until the budget is spent.
+fn run_logins(login: @CapHandle, authd: @&Child)
+    let clock: Instant = Instant.now()
+    var restarts: Restarts = restarts_new()
+    loop
+        match exit_code(authd)
+            Some(code) =>
+                print("[init] authd exited {code}; no more logins\n")
+                return
+            None => pass
+        let code: i32 = match spawn_login(login)
+            Ok(c) => c
+            Err(e) =>
+                print("[init] login did not start (errno {e.code()})\n")
+                1
+        if code == 0
+            continue
+        print("[init] login exited {code}\n")
+        match restarts.on_crash(clock.elapsed().as_millis())
+            RestartAfter(ms) => sleep_ms(ms)
+            Failed =>
+                print("[init] login failed five times in ten minutes; giving up\n")
+                return
+
+# Start /bin/login holding only its end of the login channel, and wait for it.
+fn spawn_login(login: @CapHandle) -> Result<i32, Errno>
+    let args: [1]StrView = [LOGIN_PATH]
+    var cmd: Command = command(LOGIN_PATH, @args)
+    cmd.exact_caps()
+    cmd.seed_cap(login)?
+    var child: Child = cmd.spawn()?
+    child.wait()

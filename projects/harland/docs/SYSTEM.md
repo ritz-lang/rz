@@ -248,8 +248,9 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   ([`K/cap/namespace.ritz`](../kernel/src/cap/namespace.ritz)). `NsNarrow`
   makes a capability for a subdirectory with fewer rights; one narrowed
   from the whole tree is a mount, which no narrower capability above it
-  reaches. A login session gets five ([`../../authd/lib/view.ritz`](../../authd/lib/view.ritz)):
-  `/bin`, `/usr`, `/etc` read-only, its home and `/tmp` read-write.
+  reaches. A login session gets seven ([`../../authd/lib/view.ritz`](../../authd/lib/view.ritz)):
+  `/bin`, `/usr`, `/etc`, `/share` read-only, `/dev`, its home and `/tmp`
+  read-write.
 - **Not gated today:** which binary in the namespace a spawn may start
   (spawning needs JOB SPAWN, not a per-binary right), and `FbInfo`.
   `VmCreate` needs HYPERVISOR, which init holds and spawn inherits like
@@ -258,9 +259,10 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
 - **No users.** A process has no uid or gid. Mode bits are stored and shown
   by `stat` but not enforced.
   - [`USERS.md`](USERS.md) is the plan for accounts on top of capabilities.
-  - [`../../authd`](../../authd) (accounts, Argon2id) is built but not
-    started.
-  - Prism's login is one built-in account, `harland`.
+  - [`../../authd`](../../authd) (accounts, Argon2id) runs in `mode=prism-v2`
+    and `mode=login`: a login starts the `session` process in a new job
+    under `users`, exact-caps, with the account's view.
+  - The v1 desktop's login is still one built-in account, `harland`.
 - **Sandboxes:** a sandbox is a process spawned with fewer capabilities;
   there is no separate jail mechanism. The following are designs, not code:
   - containers ([`OCI.md`](OCI.md));
@@ -434,7 +436,8 @@ For QEMU it is a directory per mode; for EC2 it is a GPT disk
 |---|---|
 | `mode=shell` | resolvd, then `rzsh` on the console, seeded POWER |
 | `mode=prism` / `prism-session` | the v1 desktop |
-| `mode=prism-v2` | the split session |
+| `mode=prism-v2` | the split session: prismd, authd, prism-session |
+| `mode=login` | authd, then `/bin/login` on the console; a login runs rzsh in its session's job |
 | `mode=test [suite=NAME]` (the default) | the Tier-1 suite, then power-off |
 | `run=PATH ARGS...` | one program, then power-off |
 | `mode=prismd` / `client=PATH ARGS...` | prismd and one client (`prism_client`, or `PATH`), then power-off |
@@ -458,10 +461,15 @@ nothing. The kernel starts netd itself, and `resolvd` restarts itself
   terminals and the ALT chords, holding DISPLAY and INPUT itself.
 - **v2** (`mode=prism-v2`) separates the parts by capability:
   - `/bin/prismd`, the display server, gets DISPLAY and INPUT;
-  - `/bin/prism-session` gets the other end of a broker channel
-    (`Ready`, `Connect`, `Revoke`);
-  - the session runs `/bin/prism-greeter`, then one fullscreen
-    `/bin/prismterm` after login.
+  - `/bin/prism-session`, the seat, gets the other end of a broker channel
+    (`Ready`, `Connect`, `Revoke`), authd's login channel and the seat line
+    to authd;
+  - it runs `/bin/prism-greeter`, which logs a name and password in
+    through authd and exits;
+  - authd starts `/bin/session` in the login's job, which starts the
+    session's programs and asks prism-session for their display
+    connections; the session ending its job is the logout, and the greeter
+    comes back.
 
   Each client talks to prismd over its own IPC channel (`MSG_DISPLAY`
   messages: surfaces with roles Toplevel, Fullscreen, Popup, Layer and
@@ -469,8 +477,9 @@ nothing. The kernel starts netd itself, and `resolvd` restarts itself
   grants. If a v2 binary or grant is missing, init falls back to v1. The
   window manager, launcher and opener processes are designed and not yet
   built.
-- **Login** is checked against one built-in account (`harland`/`harland`,
-  `projects/prism/src/auth/account.ritz`) until authd is wired in.
+- **Login** in v2 goes through authd ([`USERS.md`](USERS.md), "Login");
+  the v1 desktop still checks one built-in account (`harland`/`harland`,
+  `projects/prism/src/auth/account.ritz`).
 
 ## 8. Where older documents disagree with the code
 
