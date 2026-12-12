@@ -1456,8 +1456,16 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
                              self._specialize_expr(expr.expr, subst),
                              expr.field, expr.name_span, expr.bare_carrier)
         elif isinstance(expr, rast.MethodCall):
+            recv = expr.expr
+            if isinstance(recv, rast.TypeExpr) and isinstance(recv.ty, rast.NamedType) \
+                    and recv.ty.args:
+                # `Sync<A>.new(out)`, named in the template: the instance's
+                # static call, on `Sync$Fake`, as _rewrite_expr spells it.
+                recv = rast.Ident(recv.span, subst.apply(recv.ty).name)
+            else:
+                recv = self._specialize_expr(recv, subst)
             return rast.MethodCall(expr.span,
-                                   self._specialize_expr(expr.expr, subst),
+                                   recv,
                                    expr.method,
                                    [self._specialize_expr(arg, subst) for arg in expr.args],
                                    expr.name_span, expr.bare_carrier)

@@ -6,7 +6,7 @@ import copy
 from typing import List, Optional
 
 import ritz_ast as rast
-from monomorph_core import bind_type_params
+from monomorph_core import TypeSubstitution, bind_type_params
 
 # The emitter's own carriers and the variants each declares.
 CARRIER_VARIANTS = {'Option': ('Some', 'None'), 'Result': ('Ok', 'Err')}
@@ -275,6 +275,41 @@ class SlotInferMixin:
         if all(tp in bound and tp not in conflict for tp in params):
             return rast.NamedType(expr.span, enum_name, [bound[tp] for tp in params])
         return bare
+
+    def _method_ret(self, fn_sig, receiver: rast.Type, own_method: bool) -> rast.Type:
+        """`fn_sig`'s return type for a method call on `receiver` (AGAST
+        #3554): `Self` is the receiver, and a generic receiver's type args
+        substitute the impl's type params (an impl method)."""
+        ret = fn_sig.ret_type
+        if isinstance(ret, rast.NamedType) and ret.name == 'Self' and not ret.args:
+            return receiver
+        if not isinstance(receiver, rast.NamedType):
+            return ret
+        if own_method:
+            params = [] if fn_sig.type_params else fn_sig.owner_params
+        else:
+            params = []
+        if params and len(params) == len(receiver.args):
+            return TypeSubstitution(dict(zip(params, receiver.args))).apply(ret)
+        return ret
+
+    def _static_call_instance(self, fn_sig, receiver: rast.NamedType, expr: rast.MethodCall,
+                              arg_types: List[rast.Type]) -> rast.NamedType:
+        """The instance a static call `Sync.new(out)` on `impl<C> Sync<C>`
+        is on, when its arguments bind every C (§4.4), as
+        monomorph_infer._infer_static_call names it: `out: Fake` makes it
+        `Sync<Fake>`, so `match Sync.new(out)`'s arms bind a `Sync<Fake>`,
+        not the template's `Sync<C>`.  Unbound, `receiver` is returned as it
+        was, the bare type name."""
+        params = fn_sig.owner_params
+        if not params:
+            return receiver
+        pairs = [(param_type, arg, self._binding_type(arg, ty))
+                 for (_name, param_type), arg, ty in zip(fn_sig.params, expr.args, arg_types)]
+        bound, conflict = bind_type_params(params, pairs, self._resolve_alias)
+        if any(tp not in bound or tp in conflict for tp in params):
+            return receiver
+        return rast.NamedType(receiver.span, receiver.name, [bound[tp] for tp in params])
 
     def _binding_type(self, arg: rast.Expr, ty: Optional[rast.Type]) -> Optional[rast.Type]:
         """The type `arg` (typed `ty`) binds a type param as, as monomorph's
