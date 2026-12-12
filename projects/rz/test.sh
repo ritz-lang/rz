@@ -403,6 +403,46 @@ elif [ "$(cat "$SWEEP/j4.secs")" -ge $(( $(cat "$SWEEP/j1.secs") - 2 )) ]; then
 else
     echo "ok: test-all-jobs"
 fi
+
+# A package's test file spawns the binary its build unit produces: at -j 8 the
+# file must not start before the build finishes.
+BINWS=$TMP/binws
+mkdir -p "$BINWS/projects/ritz" "$BINWS/projects/binpkg/test"
+cp "$BIN" "$BINWS/bin-rz"
+cat >"$BINWS/projects/ritz/build.py" <<'PY'
+#!/usr/bin/env python3
+"""Fake build.py: `build` takes two seconds and then leaves the package's
+binary; a test file passes only if that binary exists."""
+import json, os, sys, time
+
+argv = sys.argv
+verb, pkg = argv[1], argv[2]
+marker = os.path.join(pkg, "built-bin")
+if verb == "build":
+    time.sleep(2)
+    open(marker, "w").close()
+    sys.exit(0)
+if verb == "test" and "--unit-file" in argv:
+    ok = os.path.exists(marker)
+    with open(argv[argv.index("--unit-result") + 1], "w") as f:
+        f.write(json.dumps({"status": "pass" if ok else "fail", "passed": int(ok),
+                            "failed": int(not ok), "skipped": 0, "wall_ms": 1}))
+    sys.exit(0 if ok else 1)
+sys.exit(0)
+PY
+printf '[package]\nname = "binpkg"\nversion = "0.1.0"\n' >"$BINWS/projects/binpkg/ritz.toml"
+printf '%s\n' '[[test]]' 'fn t() -> i32' '    0' >"$BINWS/projects/binpkg/test/test_spawns_bin.ritz"
+printf '%s\n' '[workspace]' 'name = "binfixture"' 'version = "0.1.0"' \
+    'members = ["projects/*"]' >"$BINWS/rz.toml"
+mkdir -p "$BINWS/tmp"
+( cd "$BINWS" && TMPDIR=$BINWS/tmp "$BINWS/bin-rz" test --all -j 8 ) >"$BINWS/out" 2>&1
+binrc=$?
+if [ "$binrc" != 0 ] || ! grep -q '^PKG PASS binpkg$' "$BINWS/out"; then
+    echo "FAIL: test-all-jobs-build-first: a test file ran before its package's build: $(tail -5 "$BINWS/out")"
+    fails=$((fails+1))
+else
+    echo "ok: test-all-jobs-build-first"
+fi
 }
 
 # --- part clean: native clean on a fixture workspace
