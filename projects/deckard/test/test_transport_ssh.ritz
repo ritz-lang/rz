@@ -1,0 +1,106 @@
+# test/test_transport_ssh.ritz - choosing a remote's transport
+# (lib/transport/remote), setting up an ssh one (lib/transport/ssh) and
+# reading one answer from a stream of packets (lib/transport/answer). The
+# exchanges themselves are test_ssh_cmd's twins against git over sshd.
+
+import ritzlib.strview { StrView }
+
+import lib.proto.pktline { PktReader }
+import lib.proto.v2 { AdvertReader, Capabilities, Step }
+import lib.transport.answer { take_packets }
+import lib.transport.connect { GitConn, linux_connector }
+import lib.transport.options { RemoteOptions }
+import lib.transport.remote { open_remote }
+import lib.transport.ssh { ssh_remote }
+
+# A v2 advertisement: `version 2`, two capabilities and the flush.
+const ADVERT: StrView = "000eversion 2\n000cls-refs\n000afetch\n0000"
+
+[[test]]
+fn test_open_remote_picks_the_transport_the_url_names() -> i32
+    let urls: [4]StrView = ["ssh://host/repo.git", "git@host:repo.git", "git+ssh://h/r", "h:r"]
+    for url in urls
+        match open_remote<GitConn>(url, RemoteOptions.new(), linux_connector())
+            Ok(remote) =>
+                match remote
+                    Ssh(_) => pass
+                    Http(_) =>
+                        assert false, "an ssh URL is ssh"
+            Err(_) =>
+                assert false, "an ssh remote opens without connecting"
+    let http_url: StrView = "http://127.0.0.1:9/repo.git"
+    match open_remote<GitConn>(http_url, RemoteOptions.new(), linux_connector())
+        Ok(remote) =>
+            match remote
+                Http(_) => pass
+                Ssh(_) =>
+                    assert false, "http is smart HTTP"
+        Err(_) =>
+            assert false, "an http remote at an address opens without connecting"
+    0
+
+[[test]]
+fn test_ssh_remote_refuses_a_bad_url_or_ssh_command() -> i32
+    match ssh_remote("ssh://host", None)
+        Ok(_) =>
+            assert false, "a URL with no path"
+        Err(e) =>
+            match e
+                BadUrl(why) =>
+                    assert why.as_view().eq("no path in the ssh URL"), "the URL's reason"
+                _ =>
+                    assert false, "BadUrl"
+    match ssh_remote("host:repo", Some("ssh -o 'unbalanced"))
+        Ok(_) =>
+            assert false, "an ssh command with an open quote"
+        Err(e) =>
+            match e
+                Ssh(why) =>
+                    assert why.as_view().starts_with("bad ssh command: "), "said as such"
+                _ =>
+                    assert false, "Ssh"
+    match ssh_remote("host:repo", Some("ssh -i key -o BatchMode=yes"))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a well-formed ssh command is taken"
+    0
+
+[[test]]
+fn test_take_packets_reads_one_answer_fed_in_pieces() -> i32
+    var packets: PktReader = PktReader.new()
+    var reader: AdvertReader = AdvertReader.new()
+    let whole: StrView = ADVERT
+    let split: i64 = 20
+    packets.feed(whole.take(split).as_bytes())
+    match take_packets<AdvertReader>(@&packets, @&reader)
+        Ok(step) =>
+            assert step == Step.More, "half an advertisement asks for more"
+        Err(_) =>
+            assert false, "the first half reads"
+    packets.feed(whole.skip(split).as_bytes())
+    packets.feed("0009extra".as_bytes())
+    match take_packets<AdvertReader>(@&packets, @&reader)
+        Ok(step) =>
+            assert step == Step.Complete, "the flush completes it"
+        Err(_) =>
+            assert false, "the second half reads"
+    let caps: Capabilities = reader.finish()
+    assert caps.has("ls-refs"), "ls-refs advertised"
+    assert caps.has("fetch"), "fetch advertised"
+    assert packets.buffered() > 0, "the next answer's bytes stay in the reader"
+    0
+
+[[test]]
+fn test_take_packets_reports_a_malformed_frame() -> i32
+    var packets: PktReader = PktReader.new()
+    var reader: AdvertReader = AdvertReader.new()
+    packets.feed("zzzz".as_bytes())
+    match take_packets<AdvertReader>(@&packets, @&reader)
+        Ok(_) =>
+            assert false, "a length that is not hex"
+        Err(e) =>
+            match e
+                Framing(_) => pass
+                _ =>
+                    assert false, "Framing"
+    0

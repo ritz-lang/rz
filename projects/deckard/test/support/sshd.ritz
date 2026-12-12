@@ -1,0 +1,242 @@
+# test/support/sshd: repositories served over ssh by a throwaway OpenSSH
+# sshd on 127.0.0.1, the way the ssh package's own tests run one.
+#
+# The server accepts one generated key and passes GIT_PROTOCOL through, so
+# its git-upload-pack speaks protocol v2. The client side is an ssh_config
+# in the sandbox naming the server `gitbox`, its port, the login, the key
+# and a known_hosts that holds the server's key, and both git and deckard
+# reach it through `GIT_SSH_COMMAND=ssh -F <that config>`. Nothing reads or
+# writes the real ~/.ssh. Without sshd or ssh-keygen a test is skipped
+# with its reason.
+
+import ritzlib.fs { is_file, mkdir, path_join, read_file, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket, socket_tcp }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.process { ProcessResult, find_command }
+import ritzlib.span { Span, span_empty, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, exec_capture }
+import ritzlib.time { sleep_ms }
+
+import test.support.twin { twin_env }
+
+# The alias the sandbox's ssh_config gives the server.
+pub const HOST_ALIAS: StrView = "gitbox"
+const PRIVATE_DIR_MODE: i32 = 448  # 0700
+const CONNECT_ATTEMPTS: i64 = 100
+const CONNECT_RETRY_MS: i64 = 50
+const SSHD: StrView = "/usr/sbin/sshd"
+const SSH_KEYGEN: StrView = "/usr/bin/ssh-keygen"
+
+# A running sshd serving `root`'s repositories, and what a client needs to
+# reach it. Killed when this drops; the root is the caller's.
+pub struct SshServed
+    root: String
+    port: i64
+    config: String              # the client's ssh_config path
+    known_hosts: String
+    env: Vec<String>            # twin_env, HOME, USER and GIT_SSH_COMMAND
+    pid_path: String
+
+impl Drop for SshServed
+    fn drop(self: @&SshServed)
+        var kill: String = string_new()
+        format_into(@&kill, "kill $(cat {self.pid_path.as_view()}) 2>/dev/null")
+        shell(kill.as_view())
+
+impl SshServed
+    # The sandbox root the server serves.
+    pub fn root(self: @SshServed) -> StrView
+        self.root.as_view()
+
+    # `ssh://gitbox/<root>/<repo>`.
+    pub fn url(self: @SshServed, repo: StrView) -> String
+        var out: String = string_new()
+        format_into(@&out, "ssh://{HOST_ALIAS}{self.root.as_view()}/{repo}")
+        out
+
+    # `gitbox:<root>/<repo>`, git's scp-like form.
+    pub fn scp_url(self: @SshServed, repo: StrView) -> String
+        var out: String = string_new()
+        format_into(@&out, "{HOST_ALIAS}:{self.root.as_view()}/{repo}")
+        out
+
+    # The environment both git and deckard run in.
+    pub fn env(self: @SshServed) -> Vec<StrView>
+        var out: Vec<StrView> = vec_new<StrView>()
+        for i in 0..self.env.len()
+            out.push(self.env[i].as_view())
+        out
+
+
+# Empty `served`'s known_hosts: the server's key becomes unknown.
+[[test_helper]]
+pub fn forget_host_key(served: @SshServed)
+    assert write_file(served.known_hosts.as_view(), "").is_ok(), "known_hosts empties"
+
+# Run `bin -C root <args...>` in the served environment, whatever its exit
+# status.
+[[test_helper]]
+pub fn run_served(served: @SshServed, bin: StrView, root: StrView, args: Span<StrView>) -> Captured
+    var full: Vec<StrView> = vec_new<StrView>()
+    full.push("-C")
+    full.push(root)
+    for i in 0..args.len
+        full.push(args.get(i))
+    let env: Vec<StrView> = served.env()
+    match exec_capture(bin, span_from_vec<StrView>(@full), span_from_vec<StrView>(@env), "")
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the child process spawns"
+            let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+            Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+# Serve `root` over ssh, or None after saying why it cannot be: no sshd,
+# no ssh-keygen, no USER.
+[[test_helper]]
+pub fn serve_ssh(root: String) -> Option<SshServed>
+    let user: StrView = match env_get("USER")
+        Some(name) => name
+        None =>
+            eprint("SKIP: USER is not set, so no login user is known\n")
+            return None
+    if find_command("ssh").is_none()
+        eprint("SKIP: ssh is not installed\n")
+        return None
+    let sshd: String = match tool(SSHD)
+        Some(path) => path
+        None => return None
+    let keygen: String = match tool(SSH_KEYGEN)
+        Some(path) => path
+        None => return None
+    let dir: String = path_join(root.as_view(), ".ssh-test")
+    assert mkdir(dir.as_view(), PRIVATE_DIR_MODE).is_ok(), "the ssh scratch directory"
+    let host_key: String = generate_key(keygen.as_view(), dir.as_view(), "host_ed25519")
+    let user_key: String = generate_key(keygen.as_view(), dir.as_view(), "id_ed25519")
+    let port: i64 = free_port()
+    let pid_path: String = path_join(dir.as_view(), "sshd.pid")
+    start_sshd(sshd.as_view(), dir.as_view(), port, host_key.as_view(), user_key.as_view(),
+               pid_path.as_view())
+    let host_line: String = read_line(host_key.as_view())
+    let known_hosts: String = path_join(dir.as_view(), "known_hosts")
+    var known: String = string_new()
+    format_into(@&known, "[127.0.0.1]:{port} {host_line.as_view()}")
+    assert write_file(known_hosts.as_view(), known.as_view()).is_ok(), "known_hosts"
+    let config: String = path_join(dir.as_view(), "ssh_config")
+    var text: String = string_new()
+    format_into(@&text, "Host {HOST_ALIAS}\n    HostName 127.0.0.1\n    Port {port}\n")
+    format_into(@&text, "    User {user}\n    IdentityFile {user_key.as_view()}\n")
+    format_into(@&text, "    IdentitiesOnly yes\n    BatchMode yes\n")
+    format_into(@&text, "    StrictHostKeyChecking yes\n")
+    format_into(@&text, "    UserKnownHostsFile {known_hosts.as_view()}\n")
+    assert write_file(config.as_view(), text.as_view()).is_ok(), "the client's ssh_config"
+    var env: Vec<String> = vec_new<String>()
+    let fixed = twin_env()
+    for i in 0..fixed.len
+        env.push(string_from(fixed[i]))
+    env.push(assignment("HOME", dir.as_view()))
+    env.push(assignment("USER", user))
+    env.push(string_from("PATH=/usr/bin:/bin"))
+    var command: String = string_from("GIT_SSH_COMMAND=ssh -F ")
+    command.push_str(config.as_view())
+    env.push(command)
+    wait_for(port)
+    Some(SshServed {
+        root: root,
+        port: port,
+        config: config,
+        known_hosts: known_hosts,
+        env: env,
+        pid_path: pid_path
+    })
+
+fn assignment(name: StrView, value: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "{name}={value}")
+    out
+
+fn tool(path: StrView) -> Option<String>
+    if is_file(path)
+        return Some(string_from(path))
+    eprint("SKIP: {path} is not installed\n")
+    None
+
+# A fresh ed25519 key pair at `dir/name`; the private key's path.
+[[test_helper]]
+fn generate_key(keygen: StrView, dir: StrView, name: StrView) -> String
+    let path: String = path_join(dir, name)
+    let args: [7]StrView = ["-q", "-t", "ed25519", "-N", "", "-f", path.as_view()]
+    match exec_capture(keygen, @args, span_empty<StrView>(), "")
+        Ok(made) =>
+            assert made.status.exit_code == 0, "ssh-keygen makes the key"
+        Err(_) =>
+            assert false, "ssh-keygen runs"
+    path
+
+# The first line of `key`'s .pub file, without its newline.
+[[test_helper]]
+fn read_line(key: StrView) -> String
+    var pub_path: String = string_from(key)
+    pub_path.push_str(".pub")
+    match read_file(pub_path.as_view())
+        Ok(text) => string_from(text.as_view().trim())
+        Err(_) =>
+            assert false, "the public key reads"
+            string_new()
+
+# sshd in the foreground on `port`, its pid in `pid_path`.
+[[test_helper]]
+fn start_sshd(sshd: StrView, dir: StrView, port: i64, host_key: StrView, user_key: StrView,
+              pid_path: StrView)
+    let config: String = path_join(dir, "sshd_config")
+    var text: String = string_new()
+    format_into(@&text, "ListenAddress 127.0.0.1\nPort {port}\nHostKey {host_key}\n")
+    format_into(@&text, "AuthorizedKeysFile {user_key}.pub\n")
+    text.push_str("UsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n")
+    text.push_str("PubkeyAuthentication yes\nStrictModes no\nUseDNS no\nLogLevel ERROR\n")
+    text.push_str("AcceptEnv GIT_PROTOCOL\nPidFile none\n")
+    assert write_file(config.as_view(), text.as_view()).is_ok(), "the sshd config"
+    var script: String = string_new()
+    format_into(@&script, "{sshd} -D -e -f {config.as_view()} >/dev/null 2>&1 ")
+    format_into(@&script, "& echo $! > {pid_path}")
+    assert shell(script.as_view()), "sshd starts"
+
+fn shell(command: StrView) -> bool
+    let args: [2]StrView = ["-c", command]
+    match exec_capture("/bin/sh", @args, span_empty<StrView>(), "")
+        Ok(c) => c.status.exit_code == 0
+        Err(_) => false
+
+# A loopback port nothing listens on now.
+[[test_helper]]
+fn free_port() -> i64
+    var probe: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a TCP socket opens"
+            return 0
+    defer probe.close()
+    assert probe.bind("127.0.0.1", 0).is_ok(), "the probe binds"
+    match probe.local_port()
+        Ok(port) => port as i64
+        Err(_) =>
+            assert false, "the probe has a port"
+            0
+
+# Wait until sshd accepts connections on `port`.
+[[test_helper]]
+fn wait_for(port: i64)
+    for _ in 0..CONNECT_ATTEMPTS
+        match socket_tcp()
+            Ok(s) =>
+                var candidate: Socket = s
+                let up: bool = candidate.connect("127.0.0.1", port as i32).is_ok()
+                candidate.close()
+                if up
+                    return
+            Err(_) => pass
+        sleep_ms(CONNECT_RETRY_MS)
+    assert false, "sshd listens"

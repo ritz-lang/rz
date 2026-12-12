@@ -11,7 +11,10 @@ socket, no server.
 
 ## 1. Layers
 
-All layers live in `lib/` and none of them calls a syscall. Bytes cross the
+All layers live in `lib/` and none of them calls a syscall; the one
+exception is `lib/linux/`, the Linux platform glue (connect and host-key
+settling, key files, the agent socket, the terminal, and `exec.ritz`'s
+command channel) that `ssh`, `scp` and deckard's ssh transport share. Bytes cross the
 library boundary as `Span<u8>` (`[u8]`); a layer never holds a raw pointer it
 did not receive as a slice. Allocation is bounded by the input: every length
 read from the wire is checked against both the remaining input and a cap
@@ -225,7 +228,7 @@ Pseudo-methods: `ext-info-c` (RFC 8308) and `kex-strict-c-v00@openssh.com`.
 **Strict KEX is required.** The client sends `kex-strict-c-v00@openssh.com`
 and, if the server's KEXINIT does not offer `kex-strict-s-v00@openssh.com`,
 **refuses to continue**: it sends a `Disconnect` and returns
-`TransportError.StrictKexUnavailable`. With strict KEX negotiated, the first
+`SshTransportError.StrictKexUnavailable`. With strict KEX negotiated, the first
 key-exchange message must be `SSH_MSG_KEX_ECDH_INIT`, no IGNORE/DEBUG/unknown
 message may appear inside the key exchange, and the sequence number is reset
 on `NEWKEYS`; any violation disconnects.
