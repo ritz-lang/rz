@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""An Alpine tree for the lx boot tests, symlinks and all.
+"""Alpine for `linux` (projects/lx): the minirootfs an Indium image carries,
+and package trees for the lx boot tests, symlinks and all.
 
-Packages and the minirootfs are cached under
-$XDG_CACHE_HOME/ritz/alpine (default ~/.cache/ritz/alpine), so a second
-run fetches nothing.
+The minirootfs is pinned: one release, MINIROOTFS_VERSION, whose file must
+hash to MINIROOTFS_SHA256 (Alpine's latest-releases.yaml publishes it).
+Moving the pin is a commit that changes both. Packages and the minirootfs
+are cached under $XDG_CACHE_HOME/ritz/alpine (default ~/.cache/ritz/alpine),
+so a second run fetches nothing.
 
-  alpine_tree.py packages DEST PKG...   unpack PKG and its dependencies
-  alpine_tree.py minirootfs DEST.tar.gz copy the release minirootfs there
+  alpine_tree.py packages DEST PKG...    unpack PKG and its dependencies
+  alpine_tree.py minirootfs DEST.tar.gz  copy the pinned minirootfs there
+  alpine_tree.py check-image IMAGE.tar   the image carries it at IMAGE_PATH
 
-`packages` prints the tree it leaves. Exit 1 on any failure.
+`packages` and `minirootfs` print what they leave. Exit 1 on any failure,
+a digest that is not the pin among them.
 """
 
 import gzip
+import hashlib
 import os
 import shutil
 import sys
@@ -21,6 +27,16 @@ import urllib.request
 MIRROR = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/"
 REPOS = ("main", "community")
 ARCH = "x86_64"
+
+MINIROOTFS_VERSION = "3.25.0"
+MINIROOTFS_SHA256 = "2ca566adec81d9e0002c2a50366c3a139236bfc9b5763165fd02809613bab568"
+MINIROOTFS_NAME = "alpine-minirootfs-" + MINIROOTFS_VERSION + "-" + ARCH + ".tar.gz"
+MINIROOTFS_URL = ("https://dl-cdn.alpinelinux.org/alpine/v"
+                  + ".".join(MINIROOTFS_VERSION.split(".")[:2])
+                  + "/releases/" + ARCH + "/" + MINIROOTFS_NAME)
+# Where an image carries it: lx's MINIROOTFS (lib/linuxcmd.ritz), unrooted
+# as a tar member is.
+IMAGE_PATH = "usr/share/linux/alpine-minirootfs.tar.gz"
 
 
 def cache_dir():
@@ -117,21 +133,45 @@ def unpack_packages(dest, seeds):
     return dest
 
 
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
 def minirootfs(dest):
-    index = fetch(MIRROR + "releases/" + ARCH + "/latest-releases.yaml",
-                  os.path.join(cache_dir(), "latest-releases.yaml"))
-    name = None
-    with open(index, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line.startswith("file:") and "minirootfs" in line:
-                name = line.split(":", 1)[1].strip()
-                break
-    if name is None:
-        raise SystemExit("no minirootfs in latest-releases.yaml")
-    path = fetch(MIRROR + "releases/" + ARCH + "/" + name, os.path.join(cache_dir(), name))
+    """Copy the pinned minirootfs to dest, fetching it into the cache once."""
+    path = fetch(MINIROOTFS_URL, os.path.join(cache_dir(), MINIROOTFS_NAME))
+    got = sha256_of(path)
+    if got != MINIROOTFS_SHA256:
+        raise SystemExit(path + ": sha256 " + got + ", not the pinned " + MINIROOTFS_SHA256
+                         + " of Alpine " + MINIROOTFS_VERSION + "; remove it to fetch it again")
     shutil.copyfile(path, dest)
     return dest
+
+
+def check_image(image):
+    """Refuse an image tar without the pinned minirootfs at IMAGE_PATH."""
+    with tarfile.open(image, "r:") as tar:
+        member = None
+        for name in (IMAGE_PATH, "./" + IMAGE_PATH):
+            try:
+                member = tar.extractfile(name)
+            except KeyError:
+                continue
+            if member is not None:
+                break
+        if member is None:
+            raise SystemExit(image + ": no Alpine minirootfs at /" + IMAGE_PATH)
+        h = hashlib.sha256()
+        for block in iter(lambda: member.read(1 << 20), b""):
+            h.update(block)
+    if h.hexdigest() != MINIROOTFS_SHA256:
+        raise SystemExit(image + ": /" + IMAGE_PATH + " has sha256 " + h.hexdigest()
+                         + ", not the pinned " + MINIROOTFS_SHA256)
+    return image
 
 
 def main(argv):
@@ -140,6 +180,9 @@ def main(argv):
         return 0
     if len(argv) == 3 and argv[1] == "minirootfs":
         print(minirootfs(argv[2]))
+        return 0
+    if len(argv) == 3 and argv[1] == "check-image":
+        print(check_image(argv[2]) + ": Alpine " + MINIROOTFS_VERSION + " at /" + IMAGE_PATH)
         return 0
     print(__doc__, file=sys.stderr)
     return 1

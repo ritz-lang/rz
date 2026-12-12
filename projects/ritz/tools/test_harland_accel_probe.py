@@ -9,7 +9,8 @@ mode up front (`boot: KVM`, `boot: TCG (<why>)`).
 
 These tests hold every `tools/test_*boot*.sh` to it, and Indium's Prism boot
 (`projects/indium/tools/test_prism_boot.sh`: on TCG alone its
-stages could neither overlap in the boot pool nor finish in a gate's time):
+stages could neither overlap in the boot pool nor finish in a gate's time)
+and its `linux` boot (`test_linux_boot.sh`):
 none may run under TCG
 unconditionally without saying why, carry its own copy of the probe, or
 size its boot cap for one mode only.  Each rule is one test over every
@@ -29,7 +30,8 @@ HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parents[1] / "harland" / "tools"
 ACCEL_SH = TOOLS / "accel.sh"
 # Boot scripts outside harland/tools held to the same rules.
-OTHER_BOOTS = (HERE.parents[1] / "indium" / "tools" / "test_prism_boot.sh",)
+OTHER_BOOTS = tuple(HERE.parents[1] / "indium" / "tools" / name
+                    for name in ("test_prism_boot.sh", "test_linux_boot.sh"))
 
 SOURCES = re.compile(
     r'^\s*\. "\$(SCRIPT_DIR|PROJECTS_DIR/harland/tools)/accel\.sh"\s*$', re.M)

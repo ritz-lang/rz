@@ -209,8 +209,9 @@ PATH_SESSION = [
     ("cd /", "returns to the root directory", _no_error("cd:")),
 ]
 
-# (command, description, check(lines) -> bool). Each command's output is
-# what the guest sent between the typed line and the next prompt.
+# (command, description, check(lines) -> bool[, prompt]). Each command's
+# output is what the guest sent between the typed line and the next prompt:
+# PROMPT, or the step's own when a command opens another shell (`linux`).
 SESSION = [
     ("echo hi", "builtin echo prints its argument",
      lambda ls: "hi" in ls),
@@ -1081,13 +1082,15 @@ def main(argv: list[str]) -> int:
                 if net_session(con, host, timeout):
                     rc = 1
             else:
-                for cmd, what, check in SESSION:
+                for step in SESSION:
+                    cmd, what, check = step[:3]
+                    prompt = step[3] if len(step) > 3 else PROMPT
                     con.type_line(cmd)
-                    out = con.expect(PROMPT, timeout)
+                    out = con.expect(prompt, timeout)
                     if out is None:
-                        print(f"FAIL: `{cmd}`: no prompt afterwards within {timeout:.0f}s")
+                        print(f"FAIL: `{cmd}`: no {prompt.decode()!r} prompt afterwards within {timeout:.0f}s")
                         return 1
-                    lines = _lines(out[: -len(PROMPT)])
+                    lines = _lines(out[: -len(prompt)])
                     if check(lines):
                         print(f"PASS: `{cmd}`: {what}")
                     else:
