@@ -66,9 +66,9 @@ vouches that the subsystems you changed pass **in full** on that commit.
    the changed sources. Add those as `+<target>` (`run +pkg:<p>
    +ritzlib-ritz1 +build-all-ritz1 ...`; the targets are in the script's
    `cmd_of`), so the quote lists them, and run anything no target covers by
-   hand, in full. Compiler and language changes test more: if you're
-   unsure, run the full gate below. If you judged no extras were needed,
-   say why in your REAP's one line.
+   hand, in full. Compiler and language changes test more: add the
+   compiler targets (`+matrix +ritz1-unit +build-all-ritz1 +parity:<p>`).
+   If you judged no extras were needed, say why in your REAP's one line.
 
    **Packages and the OS under ritz1, not ritz0** (#5656). A diff that
    does not touch the language (leaves ritz1's build closure as it was:
@@ -81,25 +81,15 @@ vouches that the subsystems you changed pass **in full** on that commit.
    your diff touches the language
    (`projects/ritz/docs/TESTING.md`, "Which compiler tests a package").
 
-   **A full room gate is optional, and the stronger quote:**
-   ```bash
-   W=~/dev/ritz-lang/rz-task-<id>
-   LOG=$(bash "$W/.claude/skills/rz-iterate/run-gate.sh" "$W" <id>)
-   timeout 540 bash "$W/.claude/skills/rz-iterate/run-gate.sh" --wait "$LOG"
-   ```
-   Repeat the wait on exit 124. Only exit 0 passes, with one exception: if
-   the only failing step is `[compiler-suites] ritz0 unit tests`, the log prints
-   `test budget: … breach(es)` and pytest reports `0 failed`, the
-   budget-only verdict is terminal. Quote it as `EXIT=2 budget-only: <raw> /
-   factor <f> = <norm> vs cap` and do not re-gate. `test budget: no
-   calibration` or `SETUP ERROR` is a host setup error: fix it (a stale
-   venv: `python3 -m pip install -r projects/ritz/requirements.lock`) and
-   re-gate. 98 = no verdict, 99 = HEAD moved.
+   **No room gates** (Aaron, 2026-12-12): the smoke plan is the whole
+   check. The train gate runs the full suite on every car, and a red
+   train is fixed forward. A room gate only competes with it for the
+   host.
 
    You run at CPUWeight=20 under a 5G cap and `systemd-run` is denied: a
    test that needs a real unit uses `bash .claude/room-unit.sh [--pipe]
-   [--unit=NAME] -- <cmd>`. The full suite runs only through `run-gate.sh`:
-   never start `ci_local.py` or `make ci-local` yourself. Never `pkill -f`,
+   [--unit=NAME] -- <cmd>`. The full suite runs only in the train gate:
+   never start `run-gate.sh`, `ci_local.py` or `make ci-local` yourself. Never `pkill -f`,
    `kill -- -PGID` or any pattern that can match another room's processes;
    kill only PIDs you spawned, else tell `rz`.
 7. **Don't chase `main`.** REAP the commit you checked; `rz` may land it

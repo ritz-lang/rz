@@ -444,8 +444,8 @@ def test_run_gate_runs_smoke_as_the_toolchain_jobs_first_step():
 @pytest.mark.unit
 def test_rz_iterate_briefing_asks_for_smoke_before_gate():
     """AGAST #4580: a room runs smoke-plan.sh (smoke first, then its
-    subsystems' targets) before REAP; a full room gate is optional and comes
-    after it in ROOM.md."""
+    subsystems' targets) before REAP; the full suite (run-gate.sh) is the
+    train's, named after it in ROOM.md."""
     # The room's rules moved from the briefing to ROOM.md.
     text = (REPO_ROOT / ".claude" / "skills" / "rz-iterate" / "ROOM.md").read_text()
     check_at = text.index("**Smoke-check your subsystems, in full**")

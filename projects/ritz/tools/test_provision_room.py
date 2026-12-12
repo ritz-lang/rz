@@ -468,16 +468,13 @@ def test_briefing_says_fleet_runs_default_harness_host_decides_config():
 
 @pytest.mark.unit
 def test_briefing_says_budget_only_gate_verdict_is_terminal():
-    """AGAST #4423: a budget-only verdict is final, not a reason to re-queue."""
+    """AGAST #4423: a budget-only verdict is final, not a reason to re-queue.
+
+    Rooms no longer run gates (ROOM.md, "No room gates"), so the rule lives
+    only on the coordinator's gate page."""
     text = GATES.read_text()
-    # The room's rules (ROOM.md).
-    # Normalise the prose: it is hard-wrapped, so phrases straddle lines.
     flat = " ".join(ROOM.read_text().split())
-    # The terminal case, stated next to the exit-124 rule it is confused with.
-    assert "budget-only" in flat
-    assert "terminal" in flat
-    assert "0 failed" in flat
-    assert "do not re-gate" in flat
+    assert "No room gates" in flat
     # The gate section must name it too, and say rz accepts such a REAP.
     gate_at = text.index("### Gate coverage: what runs before a merge")
     gate = " ".join(text[gate_at:].split())
@@ -487,14 +484,15 @@ def test_briefing_says_budget_only_gate_verdict_is_terminal():
 
 @pytest.mark.unit
 def test_briefing_bans_machine_wide_kills_and_direct_ci_local():
-    """AGAST #4468: the full suite runs only through run-gate.sh, and a room
+    """AGAST #4468: the full suite runs only in the train gate, and a room
     may stop only the PIDs it spawned -- never pkill -f or a negative PGID."""
     text = HOSTS.read_text()
     # 1. The room's rules (ROOM.md), step 6, where the gate is
     # explained.  Normalise the hard-wrapped prose so phrases can straddle lines.
     flat = " ".join(ROOM.read_text().split())
     # Gate-slot-only builds: no hand-started ci_local.py/make ci-local.
-    assert "only through `run-gate.sh`" in flat
+    assert "runs only in the train gate" in flat
+    assert "run-gate.sh" in flat
     assert "ci_local.py" in flat
     assert "make ci-local" in flat
     # No machine-wide kill may reach another room's pytest.
