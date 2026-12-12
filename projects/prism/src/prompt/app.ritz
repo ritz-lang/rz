@@ -1,0 +1,194 @@
+# prompt/app: prism-prompt's loop between its display and its prompt channel.
+#
+# On the display prism-prompt is an ordinary toplevel client; prism-session
+# has already asked prismd to put its surface on the secure layer, so prismd
+# centres it over the scrim and sends it every key. On the prompt channel it
+# sends the typed password and acts on the verdict, or sends Cancel on
+# Escape. Both are traits, so the host tests drive every path.
+
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.time { Duration, duration_ms }
+
+import backend.scanout { RamFrame }
+import greeter.core { copy_area }
+import input.key_event { KeyBytes, key_bytes }
+import prompt.core { Prompt, PromptEnd, PromptKey, prompt_paint, prompt_size }
+import protocol.event { KeyCode }
+import protocol.prompt { Verdict }
+import term.display { Buffer, DisplayEvent, DisplayPort, KeyInput }
+import term.font { Face }
+import term.render { Surface }
+import types.rect { Rect, Size }
+
+# The longest the prompt parks with nothing from prismd: a backstop, since
+# a key or a frame callback wakes it.
+pub const IDLE_BACKSTOP_MS: i64 = 1000
+
+const ESC: u8 = 0x1B
+
+# Why the prompt channel could not carry a message.
+pub enum PortError
+    Send        # the message did not leave
+    Receive     # no answer arrived
+    Closed      # prism-session's end is gone
+
+impl PortError
+    # A sentence for the console.
+    pub fn describe(self: PortError) -> StrView
+        match self
+            Send => "the prompt message was not sent"
+            Receive => "prism-session did not answer"
+            Closed => "the prompt channel is closed"
+
+# prism-session's end of the prompt channel, as the prompt uses it.
+pub trait PromptPort
+    # Send `password` for checking: prism-session's verdict.
+    fn check(self: @&Self, password: StrView) -> Result<Verdict, PortError>
+    # Tell prism-session the user refused the request.
+    fn cancel(self: @&Self) -> Result<(), PortError>
+
+# Where the prompt's life has reached.
+pub enum Asked
+    Asking
+    Approved    # prism-session accepted a password: it makes the grant
+    Refused     # TRIES wrong passwords, or elevation is locked
+    Cancelled   # the user pressed Escape
+    Closed      # prismd closed the surface: the request was cancelled from outside
+
+# The prompt and the canvas it is painted on.
+pub struct PromptApp
+    prompt: Prompt
+    face: Face
+    canvas: RamFrame
+    dirty: bool             # the canvas is behind the prompt, or not yet committed
+
+impl PromptApp
+    # The app for `prompt`, drawn in `face`, whose MonoFont must outlive it.
+    pub fn new(prompt: Prompt, face: Face) -> PromptApp
+        let size: Size = prompt_size(face)
+        PromptApp {
+            prompt: prompt,
+            face: face,
+            canvas: RamFrame.new(size.width as i64, size.height as i64),
+            dirty: true,
+        }
+
+    pub fn prompt(self: @PromptApp) -> @Prompt
+        @self.prompt
+
+    # The surface size the prompt asks prismd for.
+    pub fn size(self: @PromptApp) -> Size
+        prompt_size(self.face)
+
+    # The last painted canvas.
+    pub fn canvas(self: @PromptApp) -> @RamFrame
+        @self.canvas
+
+# One key from prismd. Only a press types; a key that sends an escape
+# sequence (an arrow, a function key) types nothing, and Escape itself
+# cancels the request.
+fn prompt_key<S: PromptPort>(
+    app: @&PromptApp, port: @&S, input: KeyInput
+) -> Result<Asked, PortError>
+    if not input.pressed or input.repeat
+        return Ok(Asked.Asking)
+    if input.code == KeyCode.Escape
+        app.prompt.wipe()
+        port.cancel()?
+        return Ok(Asked.Cancelled)
+    let bytes: KeyBytes = key_bytes(input.code, input.mods)
+    if bytes.len > 0 and bytes.bytes[0] == ESC
+        return Ok(Asked.Asking)
+    for i in 0..bytes.len
+        match app.prompt.key(bytes.bytes[i])
+            PromptKey.Ignored => pass
+            PromptKey.Redraw => app.dirty = true
+            PromptKey.Submit =>
+                app.dirty = true
+                match check(app, port)?
+                    PromptEnd.Asking => pass
+                    PromptEnd.Approved => return Ok(Asked.Approved)
+                    PromptEnd.Refused => return Ok(Asked.Refused)
+    Ok(Asked.Asking)
+
+# Send the typed password and act on the verdict. The password is wiped on
+# every path, a failed channel included.
+fn check<S: PromptPort>(app: @&PromptApp, port: @&S) -> Result<PromptEnd, PortError>
+    let verdict: Verdict = match port.check(app.prompt.password())
+        Ok(v) => v
+        Err(e) =>
+            app.prompt.wipe()
+            return Err(e)
+    Ok(app.prompt.answer(verdict))
+
+# Apply one event from prismd.
+fn prompt_event<D: DisplayPort, S: PromptPort>(
+    app: @&PromptApp, display: @&D, port: @&S, event: DisplayEvent
+) -> Result<Asked, PortError>
+    match event
+        DisplayEvent.Configure(c) =>
+            display.ack_configure(c.serial)
+            app.dirty = true
+            Ok(Asked.Asking)
+        DisplayEvent.Key(k) => prompt_key(app, port, k)
+        DisplayEvent.Close =>
+            app.prompt.wipe()
+            Ok(Asked.Closed)
+        DisplayEvent.Focus(_) => Ok(Asked.Asking)
+        DisplayEvent.FrameCallback(_) => Ok(Asked.Asking)
+        DisplayEvent.BufferRelease(_) => Ok(Asked.Asking)
+
+# Paint the prompt and commit it whole in the next idle buffer. True when a
+# frame was committed; a frame that found no idle buffer waits for the next
+# turn.
+pub fn prompt_frame<D: DisplayPort>(app: @&PromptApp, display: @&D) -> bool
+    if not app.dirty
+        return false
+    prompt_paint(@app.prompt, app.face, @&app.canvas)
+    let buffer: Buffer = match display.acquire()
+        Some(b) => b
+        None => return false
+    let surface: Surface = match buffer.surface()
+        Some(s) => s
+        None => return false
+    let whole: Rect = Rect.new(0, 0, buffer.width() as u32, buffer.height() as u32)
+    copy_area(@app.canvas, @surface, whole)
+    let damage: [1]Rect = [whole]
+    match display.commit(buffer.id(), @damage)
+        Ok(_) =>
+            app.dirty = false
+            true
+        Err(_) => false
+
+# One turn: apply every pending event, then commit what changed.
+pub fn prompt_step<D: DisplayPort, S: PromptPort>(
+    app: @&PromptApp, display: @&D, port: @&S
+) -> Result<Asked, PortError>
+    loop
+        match display.poll()
+            Some(event) =>
+                match prompt_event(app, display, port, event)?
+                    Asked.Asking => pass
+                    Asked.Approved => return Ok(Asked.Approved)
+                    Asked.Refused => return Ok(Asked.Refused)
+                    Asked.Cancelled => return Ok(Asked.Cancelled)
+                    Asked.Closed => return Ok(Asked.Closed)
+            None => break
+    let _ = prompt_frame(app, display)
+    Ok(Asked.Asking)
+
+# Run the prompt on a surface already created, until it is answered,
+# refused, cancelled or closed. Between turns it parks on the display.
+pub fn ask<D: DisplayPort, S: PromptPort>(
+    app: @&PromptApp, display: @&D, port: @&S
+) -> Result<Asked, PortError>
+    display.set_title("prism-prompt")
+    let idle: Duration = duration_ms(IDLE_BACKSTOP_MS)
+    loop
+        match prompt_step(app, display, port)?
+            Asked.Asking => display.wait(idle)
+            Asked.Approved => return Ok(Asked.Approved)
+            Asked.Refused => return Ok(Asked.Refused)
+            Asked.Cancelled => return Ok(Asked.Cancelled)
+            Asked.Closed => return Ok(Asked.Closed)

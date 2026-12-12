@@ -45,15 +45,18 @@ Prism:
   `begin-session` exactly once. `auth/account.ritz` is one built-in account
   compared in constant time; stored, hashed credentials are meant to
   replace it without changing its callers.
-- `greeter/` already draws a masked password field and talks to
-  prism-session over a granted auth channel (`protocol/auth.ritz`,
-  `MSG_AUTH`, passwords of at most 255 bytes).
+- `greeter/` draws a masked password field and logs in through authd's
+  login channel (`greeter/auth_port.ritz`).
 - `input/chords.ritz`: prismd sees every key first and consumes the WM's
   chords before the focused surface does.
 - Modal windows dim their parent with a scrim (#5895, on the `flags` field
   `WM_COMPONENTS.md` D2 reserves).
 - The secure layer of §4.2 is in prismd (`prismd/secure.ritz`,
-  `prismd/scene.ritz`). No screen-capture path exists yet; the scene's
+  `prismd/scene.ritz`).
+- prism-prompt (§4.1, `prism_prompt.ritz`, `prompt/`) draws a request's
+  header and takes the password over its prompt channel
+  (`protocol/prompt.ritz`, `MSG_AUTH`, passwords of at most 255 bytes).
+  prism-session does not start it yet (B4). No screen-capture path exists yet; the scene's
   `capture` is the one any path must use.
 - The Secure Attention chord of §5 is in prismd too: `SecureLayer.route_key`
   matches Ctrl+Alt+Del before any key reaches a surface, and so before the
@@ -209,8 +212,9 @@ chord cancels the request (§5).
 
 ### 4.3 The password path
 
-prism-prompt sends the password to prism-session over its own auth channel,
-exactly as the greeter does (`MSG_AUTH`). It checks it the way login
+prism-prompt sends the password to prism-session over its own prompt
+channel (`MSG_AUTH`, `protocol/prompt.ritz`), and gets back a verdict:
+accepted, wrong (another try, up to three) or locked. It checks it the way login
 does: `password_accepted` today, and `authd` once U3 (#5952) moves login
 there. Elevation never keeps its own credential store. Both ends wipe the buffer with `secure_zero` as soon as it has been
 compared. The password never crosses the requester's channel, the pty or

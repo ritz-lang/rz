@@ -1,0 +1,283 @@
+# The prompt channel between prism-session and prism-prompt.
+#
+# prism-session starts one prism-prompt per elevation request
+# (docs/ELEVATION.md §4.1) and grants it this channel. It sends the
+# request's Header first; the prompt answers each Enter with the typed
+# Password and gets a Verdict back, or sends Cancel when the user refuses.
+# The password crosses only this channel, never the requester's.
+#
+# A message is one op byte and little-endian fields; text is a u16 length
+# and its bytes. decode checks every length against the frame before it
+# reads, and the frame must end where its last field does. Text the prompt
+# shows carries no control bytes, so a reason cannot move the cursor or
+# draw a line of its own.
+
+import ritzlib.ipc { Message, MSG_MAX_PAYLOAD }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+# The ipc message type every prompt frame travels under ('P' 'A').
+pub const MSG_AUTH: u32 = 0x5041
+
+# The longest password, and the longest text field of a header, in bytes.
+pub const MAX_PASSWORD: i64 = 255
+pub const MAX_TEXT: i64 = 255
+
+const OP_HEADER: u8 = 1
+const OP_PASSWORD: u8 = 2
+const OP_CANCEL: u8 = 3
+const OP_VERDICT: u8 = 4
+
+const LEASE_ONCE: u8 = 0
+const LEASE_FOR: u8 = 1
+
+# The fixed part of a header: op, kind, rights u32, lease tag, seconds u32.
+const HEADER_FIXED: i64 = 11
+const HEADER_TEXTS: i64 = 4
+const TEXT_LEN_BYTES: i64 = 2
+const CANCEL_LEN: i64 = 1
+const VERDICT_LEN: i64 = 2
+
+# The largest frame: a header with every text at its longest.
+pub const PROMPT_FRAME_MAX: i64 = HEADER_FIXED + HEADER_TEXTS * (TEXT_LEN_BYTES + MAX_TEXT)
+
+# What kind of capability a request asks for (ELEVATION.md §7.1).
+pub enum ElevateKind: u8
+    Namespace = 1
+    Power = 2
+    Clock = 3
+    ResolverWrite = 4
+    Service = 5
+    Process = 6
+
+# How long a grant lasts.
+pub enum Lifetime
+    Once            # until the holder exits
+    For(u32)        # this many seconds
+
+# What the prompt shows. The kind, rights, lifetime, app and scope are what
+# prism-session will grant and to whom; the reason is the requester's own
+# words; the phrase is the user's, empty while none is set. The text views
+# the frame it was decoded from, or the sender's strings.
+pub struct PromptHeader
+    kind: ElevateKind
+    rights: u32
+    lifetime: Lifetime
+    app: StrView
+    scope: StrView
+    reason: StrView
+    phrase: StrView
+
+# prism-session's answer to one password.
+pub enum Verdict: u8
+    Accepted = 1    # the grant is made
+    Wrong = 2       # not the password: the prompt may ask again
+    Locked = 3      # elevation is locked after wrong passwords: no more tries
+
+# What crosses the prompt channel.
+pub enum PromptMessage
+    Header(PromptHeader)    # prism-session -> prompt: what to show
+    Password(StrView)       # prompt -> prism-session: check this
+    Cancel                  # prompt -> prism-session: the user refused
+    Verdict(Verdict)        # prism-session -> prompt: the password's answer
+
+# Why a frame is not a prompt message.
+pub enum PromptError
+    BufferTooSmall      # the caller's packet cannot hold the message
+    Short               # no op byte
+    BadLength           # the frame does not end where its fields do
+    UnknownOp           # the first byte is no prompt operation
+    TooLong             # a password or text past its limit
+    BadText             # a control byte in text the prompt shows
+    BadKind             # no ElevateKind has that byte
+    BadLifetime         # no lease has that tag
+    BadVerdict          # no Verdict has that byte
+
+impl PromptError
+    # A sentence for a caller to print.
+    pub fn describe(self: PromptError) -> StrView
+        match self
+            BufferTooSmall => "the packet buffer is too small"
+            Short => "no prompt message"
+            BadLength => "the frame does not end where its fields do"
+            UnknownOp => "no prompt message has that operation"
+            TooLong => "a field is past its limit"
+            BadText => "a control byte in text the prompt shows"
+            BadKind => "no elevation kind has that byte"
+            BadLifetime => "no lease has that tag"
+            BadVerdict => "no verdict has that byte"
+
+# Where encode writes next, refusing to write past the caller's packet.
+struct Writer
+    out: [u8]
+    at: i64
+
+impl Writer
+    fn room(self: @Writer, n: i64) -> Result<(), PromptError>
+        if n > self.out.len - self.at
+            return Err(PromptError.BufferTooSmall)
+        Ok(())
+
+    fn byte(self: @&Writer, b: u8) -> Result<(), PromptError>
+        self.room(1)?
+        self.out[self.at] = b
+        self.at += 1
+        Ok(())
+
+    fn short(self: @&Writer, v: i64) -> Result<(), PromptError>
+        self.byte((v & 0xFF) as u8)?
+        self.byte(((v >> 8) & 0xFF) as u8)
+
+    fn word(self: @&Writer, v: u32) -> Result<(), PromptError>
+        self.byte((v & 0xFF) as u8)?
+        self.byte(((v >> 8) & 0xFF) as u8)?
+        self.byte(((v >> 16) & 0xFF) as u8)?
+        self.byte(((v >> 24) & 0xFF) as u8)
+
+    # `text`, at most `max` bytes, as its length and its bytes.
+    fn text(self: @&Writer, text: StrView, max: i64) -> Result<(), PromptError>
+        if text.len > max
+            return Err(PromptError.TooLong)
+        self.room(TEXT_LEN_BYTES + text.len)?
+        self.short(text.len)?
+        for b in text
+            self.byte(b)?
+        Ok(())
+
+# Where decode reads next; every read checks the frame holds it.
+struct Reader
+    frame: [u8]
+    at: i64
+
+impl Reader
+    fn take(self: @&Reader, n: i64) -> Result<[u8], PromptError>
+        if n > self.frame.len - self.at
+            return Err(PromptError.BadLength)
+        let got: [u8] = self.frame[self.at..self.at + n]
+        self.at += n
+        Ok(got)
+
+    fn byte(self: @&Reader) -> Result<u8, PromptError>
+        let b: [u8] = self.take(1)?
+        Ok(b[0])
+
+    fn short(self: @&Reader) -> Result<i64, PromptError>
+        let b: [u8] = self.take(2)?
+        Ok((b[0] as i64) | ((b[1] as i64) << 8))
+
+    fn word(self: @&Reader) -> Result<u32, PromptError>
+        let b: [u8] = self.take(4)?
+        Ok((b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | ((b[3] as u32) << 24))
+
+    # A length-prefixed text of at most `max` bytes.
+    fn text(self: @&Reader, max: i64) -> Result<StrView, PromptError>
+        let len: i64 = self.short()?
+        if len > max
+            return Err(PromptError.TooLong)
+        let bytes: [u8] = self.take(len)?
+        Ok(strview_from_bytes(bytes))
+
+    # The frame must end here.
+    fn end(self: @Reader) -> Result<(), PromptError>
+        if self.at != self.frame.len
+            return Err(PromptError.BadLength)
+        Ok(())
+
+# `msg` in `out`; the number of bytes written. A header's text with a
+# control byte is BadText, a field past its limit TooLong.
+pub fn encode_prompt(msg: PromptMessage, out: [u8]) -> Result<i64, PromptError>
+    var w: Writer = Writer { out: out, at: 0 }
+    match msg
+        Header(h) =>
+            w.byte(OP_HEADER)?
+            w.byte(h.kind as u8)?
+            w.word(h.rights)?
+            match h.lifetime
+                Once =>
+                    w.byte(LEASE_ONCE)?
+                    w.word(0)?
+                For(seconds) =>
+                    w.byte(LEASE_FOR)?
+                    w.word(seconds)?
+            for text in [h.app, h.scope, h.reason, h.phrase]
+                shown_text(text)?
+                w.text(text, MAX_TEXT)?
+        Password(p) =>
+            if p.len > MAX_PASSWORD
+                return Err(PromptError.TooLong)
+            w.byte(OP_PASSWORD)?
+            w.text(p, MAX_PASSWORD)?
+        Cancel => w.byte(OP_CANCEL)?
+        Verdict(v) =>
+            w.byte(OP_VERDICT)?
+            w.byte(v as u8)?
+    Ok(w.at)
+
+# The message `frame` carries. Text in the result views `frame`.
+pub fn decode_prompt(frame: [u8]) -> Result<PromptMessage, PromptError>
+    var r: Reader = Reader { frame: frame, at: 0 }
+    let op: u8 = match r.byte()
+        Ok(b) => b
+        Err(_) => return Err(PromptError.Short)
+    let msg: PromptMessage = match op
+        OP_HEADER => PromptMessage.Header(read_header(@&r)?)
+        OP_PASSWORD => PromptMessage.Password(r.text(MAX_PASSWORD)?)
+        OP_CANCEL => PromptMessage.Cancel
+        OP_VERDICT =>
+            if frame.len != VERDICT_LEN
+                return Err(PromptError.BadLength)
+            let verdict: Option<Verdict> = Verdict.from(r.byte()?)
+            match verdict
+                Some(v) => PromptMessage.Verdict(v)
+                None => return Err(PromptError.BadVerdict)
+        _ => return Err(PromptError.UnknownOp)
+    r.end()?
+    Ok(msg)
+
+fn read_header(r: @&Reader) -> Result<PromptHeader, PromptError>
+    let named: Option<ElevateKind> = ElevateKind.from(r.byte()?)
+    let kind: ElevateKind = match named
+        Some(k) => k
+        None => return Err(PromptError.BadKind)
+    let rights: u32 = r.word()?
+    let tag: u8 = r.byte()?
+    let seconds: u32 = r.word()?
+    let lifetime: Lifetime = match tag
+        LEASE_ONCE => Lifetime.Once
+        LEASE_FOR => Lifetime.For(seconds)
+        _ => return Err(PromptError.BadLifetime)
+    let app: StrView = shown_text(r.text(MAX_TEXT)?)?
+    let scope: StrView = shown_text(r.text(MAX_TEXT)?)?
+    let reason: StrView = shown_text(r.text(MAX_TEXT)?)?
+    let phrase: StrView = shown_text(r.text(MAX_TEXT)?)?
+    Ok(PromptHeader {
+        kind: kind, rights: rights, lifetime: lifetime,
+        app: app, scope: scope, reason: reason, phrase: phrase,
+    })
+
+# `text`, if it has no control byte (below space, or DEL).
+fn shown_text(text: StrView) -> Result<StrView, PromptError>
+    for b in text
+        if b < 0x20 or b == 0x7F
+            return Err(PromptError.BadText)
+    Ok(text)
+
+# `msg` as one MSG_AUTH ipc message in `out`.
+pub fn put_prompt(out: @&Message, msg: PromptMessage) -> Result<(), PromptError>
+    let payload: [u8] = @out.payload
+    let n: i64 = encode_prompt(msg, payload[0..MSG_MAX_PAYLOAD])?
+    out.set_msg_type(MSG_AUTH)
+    out.set_payload_len(n)
+    Ok(())
+
+# The prompt message in the first `len` payload bytes of `msg`; its text
+# views `msg`. A message of another type, or a length outside the payload,
+# is not one.
+pub fn read_prompt(msg: @Message, len: i64) -> Result<PromptMessage, PromptError>
+    if msg.msg_type() != MSG_AUTH
+        return Err(PromptError.UnknownOp)
+    if len < 0 or len > MSG_MAX_PAYLOAD
+        return Err(PromptError.BadLength)
+    let payload: [u8] = @msg.payload
+    decode_prompt(payload[0..len])

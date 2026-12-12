@@ -1,0 +1,290 @@
+# test_prompt_app.ritz - prism-prompt as a display client on the secure layer.
+#
+# It sends the typed password over its prompt channel and acts on the
+# verdict: Approved on acceptance, another try after a wrong one, Refused
+# after the third; Escape cancels and a closed surface ends it. What it
+# commits, put on prismd's secure layer, is drawn above everything inside
+# the frame and never captured.
+#
+# The port here stands in for prism-session: it records each password and
+# answers from a script.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.cap { CAP_RIGHT_WRITE }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import backend.scanout { RamFrame }
+import prismd.scene { ROLE_TOPLEVEL, Scene, SurfaceView, capture, composite }
+import prompt.app {
+    Asked, IDLE_BACKSTOP_MS, PortError, PromptApp, PromptPort, ask, prompt_frame, prompt_step,
+}
+import prompt.core { Prompt }
+import protocol.event { KeyCode }
+import protocol.prompt { ElevateKind, Lifetime, PromptHeader, Verdict }
+import term.display { DisplayEvent, SurfaceConfigure }
+import term.font { MonoFont, SMALL_PX }
+import types.rect { Size }
+import test.support.faces { repo_font }
+import test.support.term_display { MockDisplay, key_press, key_release, key_repeat }
+
+# The output the secure layer is drawn on, and its bare background under the
+# default scrim, as the scanout holds it.
+const SCREEN_W: i64 = 800
+const SCREEN_H: i64 = 600
+const BACKGROUND_UNDER_SCRIM: u32 = 0x000C1320
+# The default secure frame, amber, on the scanout.
+const FRAME_RGB: u32 = 0x00FFB000
+
+# prism-session, as far as the prompt can tell: it answers each password
+# with the next scripted verdict, and can be told to fail its channel.
+struct MockSession
+    verdicts: Vec<Verdict>
+    passwords: Vec<String>
+    cancels: i64
+    fail: bool
+
+impl MockSession
+    fn answering(verdicts: [Verdict]) -> MockSession
+        var script: Vec<Verdict> = vec_new<Verdict>()
+        for v in verdicts
+            script.push(v)
+        MockSession { verdicts: script, passwords: vec_new<String>(), cancels: 0, fail: false }
+
+    fn checks(self: @MockSession) -> i64
+        self.passwords.len()
+
+    # The password sent in check `i`.
+    fn password_at(self: @MockSession, i: i64) -> StrView
+        let p: *String = self.passwords.as_ptr() + i
+        let sent: @String = @*p
+        sent.as_view()
+
+impl PromptPort for MockSession
+    fn check(self: @&MockSession, password: StrView) -> Result<Verdict, PortError>
+        if self.fail
+            return Err(PortError.Closed)
+        let i: i64 = self.passwords.len()
+        self.passwords.push(string_from(password))
+        if i >= self.verdicts.len()
+            return Err(PortError.Receive)
+        Ok(self.verdicts.get(i))
+
+    fn cancel(self: @&MockSession) -> Result<(), PortError>
+        if self.fail
+            return Err(PortError.Closed)
+        self.cancels += 1
+        Ok(())
+
+fn header() -> PromptHeader
+    PromptHeader {
+        kind: ElevateKind.Clock, rights: CAP_RIGHT_WRITE, lifetime: Lifetime.Once,
+        app: "Settings", scope: "", reason: "set the time", phrase: "",
+    }
+
+fn app_on(font: @&MonoFont) -> PromptApp
+    let h: PromptHeader = header()
+    PromptApp.new(Prompt.new(@h), font.face(SMALL_PX))
+
+fn display_for(app: @PromptApp) -> MockDisplay
+    let size: Size = app.size()
+    MockDisplay.new(size.width, size.height)
+
+# Queue the presses that type "ab" and Enter.
+fn type_ab_enter(d: @&MockDisplay)
+    d.push(key_press(KeyCode.A))
+    d.push(key_press(KeyCode.B))
+    d.push(key_press(KeyCode.Enter))
+
+[[test_helper]]
+fn stepped(app: @&PromptApp, d: @&MockDisplay, port: @&MockSession) -> Asked
+    match prompt_step(app, d, port)
+        Ok(a) => a
+        Err(_) =>
+            assert false, "the channel works"
+            Asked.Closed
+
+[[test]]
+fn test_prompt_app_sends_the_password_and_ends_approved() -> i32
+    var font: MonoFont = repo_font()
+    var app: PromptApp = app_on(@&font)
+    var d: MockDisplay = display_for(@app)
+    let script: [1]Verdict = [Verdict.Accepted]
+    var port: MockSession = MockSession.answering(@script)
+    type_ab_enter(@&d)
+    assert stepped(@&app, @&d, @&port) == Asked.Approved
+    assert port.checks() == 1
+    assert port.password_at(0).eq("ab"), "the typed password"
+    assert app.prompt().password().is_empty(), "wiped once sent"
+    0
+
+[[test]]
+fn test_prompt_app_asks_again_after_a_wrong_password_and_refuses_after_three() -> i32
+    var font: MonoFont = repo_font()
+    var app: PromptApp = app_on(@&font)
+    var d: MockDisplay = display_for(@app)
+    let script: [3]Verdict = [Verdict.Wrong, Verdict.Wrong, Verdict.Wrong]
+    var port: MockSession = MockSession.answering(@script)
+    type_ab_enter(@&d)
+    assert stepped(@&app, @&d, @&port) == Asked.Asking, "a second try"
+    assert d.commits() == 1, "the wrong-password note is drawn"
+    assert app.prompt().password().is_empty(), "the wrong password is wiped"
+    type_ab_enter(@&d)
+    assert stepped(@&app, @&d, @&port) == Asked.Asking, "a third try"
+    type_ab_enter(@&d)
+    assert stepped(@&app, @&d, @&port) == Asked.Refused
+    assert port.checks() == 3
+    0
+
+[[test]]
+fn test_prompt_app_ends_refused_when_elevation_is_locked() -> i32
+    var font: MonoFont = repo_font()
+    var app: PromptApp = app_on(@&font)
+    var d: MockDisplay = display_for(@app)
+    let script: [1]Verdict = [Verdict.Locked]
+    var port: MockSession = MockSession.answering(@script)
+    type_ab_enter(@&d)
+    assert stepped(@&app, @&d, @&port) == Asked.Refused
+    0
+
+[[test]]
+fn test_prompt_app_escape_cancels_without_sending_a_password() -> i32
+    var font: MonoFont = repo_font()
+    var app: PromptApp = app_on(@&font)
+    var d: MockDisplay = display_for(@app)
+    let script: [1]Verdict = [Verdict.Accepted]
+    var port: MockSession = MockSession.answering(@script)
+    d.push(key_press(KeyCode.A))
+    d.push(key_press(KeyCode.Escape))
+    d.push(key_press(KeyCode.Enter))
+    assert stepped(@&app, @&d, @&port) == Asked.Cancelled
+    assert port.cancels == 1
+    assert port.checks() == 0, "the typed byte never left"
+    assert app.prompt().password().is_empty(), "and is wiped"
+    0
+
+[[test]]
+fn test_prompt_app_ends_when_prismd_closes_the_surface() -> i32
+    var font: MonoFont = repo_font()
+    var app: PromptApp = app_on(@&font)
+    var d: MockDisplay = display_for(@app)
+    let script: [1]Verdict = [Verdict.Accepted]
+    var port: MockSession = MockSession.answering(@script)
+    d.push(key_press(KeyCode.A))
+    d.push(DisplayEvent.Close)
+    assert stepped(@&app, @&d, @&port) == Asked.Closed
+    assert port.checks() == 0
+    assert port.cancels == 0, "prism-session closed it, so it knows"
+    assert app.prompt().password().is_empty(), "what was typed is wiped"
+    0
+
+[[test]]
+fn test_prompt_app_wipes_the_password_when_the_channel_fails() -> i32
+    var font: MonoFont = repo_font()
+    var app: PromptApp = app_on(@&font)
+    var d: MockDisplay = display_for(@app)
+    let script: [1]Verdict = [Verdict.Accepted]
+    var port: MockSession = MockSession.answering(@script)
+    port.fail = true
+    type_ab_enter(@&d)
+    match prompt_step(@&app, @&d, @&port)
+        Ok(_) =>
+            assert false, "a failed channel is an error"
+        Err(e) =>
+            assert e == PortError.Closed
+    assert app.prompt().password().is_empty(), "wiped on the failed path too"
+    0
+
+[[test]]
+fn test_prompt_app_types_only_presses_of_printable_keys() -> i32
+    var font: MonoFont = repo_font()
+    var app: PromptApp = app_on(@&font)
+    var d: MockDisplay = display_for(@app)
+    let script: [1]Verdict = [Verdict.Accepted]
+    var port: MockSession = MockSession.answering(@script)
+    d.push(key_press(KeyCode.A))
+    d.push(key_repeat(KeyCode.A))
+    d.push(key_release(KeyCode.A))
+    d.push(key_press(KeyCode.Up))
+    d.push(key_press(KeyCode.Left))
+    assert stepped(@&app, @&d, @&port) == Asked.Asking
+    assert app.prompt().password().eq("a"), "one press, no repeat, no arrow sequence"
+    0
+
+[[test]]
+fn test_prompt_app_acks_a_configure_and_commits_one_frame_per_change() -> i32
+    var font: MonoFont = repo_font()
+    var app: PromptApp = app_on(@&font)
+    var d: MockDisplay = display_for(@app)
+    let script: [1]Verdict = [Verdict.Accepted]
+    var port: MockSession = MockSession.answering(@script)
+    d.push(DisplayEvent.Configure(SurfaceConfigure {
+        width: app.size().width, height: app.size().height, scale: 1, serial: 7,
+    }))
+    assert stepped(@&app, @&d, @&port) == Asked.Asking
+    assert d.acked() == 7
+    assert d.commits() == 1, "the first frame"
+    assert not prompt_frame(@&app, @&d), "nothing changed"
+    0
+
+[[test]]
+fn test_prompt_app_ask_runs_until_the_surface_closes() -> i32
+    var font: MonoFont = repo_font()
+    var app: PromptApp = app_on(@&font)
+    var d: MockDisplay = display_for(@app)
+    let script: [1]Verdict = [Verdict.Accepted]
+    var port: MockSession = MockSession.answering(@script)
+    d.close_when_waited()
+    match ask(@&app, @&d, @&port)
+        Ok(a) =>
+            assert a == Asked.Closed
+        Err(_) =>
+            assert false, "no channel error"
+    assert d.waits() == 1, "it parked between turns"
+    assert d.last_wait_ms() == IDLE_BACKSTOP_MS
+    0
+
+# The words `d`'s buffer holds, as a surface's pixels.
+fn buffer_words(d: @MockDisplay, w: i64, h: i64) -> Vec<u32>
+    var words: Vec<u32> = vec_new<u32>()
+    for y in 0..h
+        for x in 0..w
+            words.push(d.pixel(x, y))
+    words
+
+[[test]]
+fn test_prompt_app_is_drawn_through_the_secure_layer_and_never_captured() -> i32
+    var font: MonoFont = repo_font()
+    var app: PromptApp = app_on(@&font)
+    let size: Size = app.size()
+    let w: i64 = size.width as i64
+    let h: i64 = size.height as i64
+    var d: MockDisplay = display_for(@app)
+    let script: [1]Verdict = [Verdict.Accepted]
+    var port: MockSession = MockSession.answering(@script)
+    assert stepped(@&app, @&d, @&port) == Asked.Asking
+    assert d.commits() == 1
+    let words: Vec<u32> = buffer_words(@d, w, h)
+    var scene: Scene = Scene.new(SCREEN_W, SCREEN_H)
+    let x: i64 = (SCREEN_W - w) / 2
+    let y: i64 = (SCREEN_H - h) / 2
+    let view: SurfaceView = SurfaceView.new(w, h, w, span_from_vec(@words), ROLE_TOPLEVEL, true)
+    let node: u64 = scene.add_surface(view, x, y, 0)
+    assert scene.open_secure(node)
+    var screen: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
+    composite(@&scene, @&screen)
+    let canvas: @RamFrame = app.canvas()
+    for py in 0..h
+        for px in 0..w
+            assert screen.pixel(x + px, y + py) == canvas.pixel(px, py), "the prompt as painted"
+    assert screen.pixel(x - 1, y - 1) == FRAME_RGB, "inside prismd's frame"
+    assert screen.pixel(0, 0) == BACKGROUND_UNDER_SCRIM, "over the scrim"
+    var shot: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
+    capture(@&scene, @&shot)
+    for py in 0..h
+        for px in 0..w
+            let got: u32 = shot.pixel(x + px, y + py)
+            assert got == BACKGROUND_UNDER_SCRIM, "a capture shows only the scrim"
+    0
