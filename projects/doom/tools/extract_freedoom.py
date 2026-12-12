@@ -98,19 +98,19 @@ def lump_bytes(data, lumps, name):
     return found
 
 
-def texture_patches(texture1: bytes, wanted: set):
-    count = struct.unpack_from("<i", texture1, 0)[0]
+def texture_patches(table: bytes, wanted: set):
+    count = struct.unpack_from("<i", table, 0)[0]
     used = []
     patches = set()
     for i in range(count):
-        offset = struct.unpack_from("<i", texture1, 4 + i * 4)[0]
-        name = name_of(texture1[offset:offset + 8])
+        offset = struct.unpack_from("<i", table, 4 + i * 4)[0]
+        name = name_of(table[offset:offset + 8])
         if name not in wanted:
             continue
-        patch_count = struct.unpack_from("<h", texture1, offset + 20)[0]
+        patch_count = struct.unpack_from("<h", table, offset + 20)[0]
         for p in range(patch_count):
             at = offset + 22 + p * 10
-            patches.add(struct.unpack_from("<h", texture1, at + 4)[0])
+            patches.add(struct.unpack_from("<h", table, at + 4)[0])
         used.append(name)
     return used, patches
 
@@ -146,9 +146,11 @@ def build(data: bytes) -> bytes:
             if flat and flat != "-":
                 wanted_flats.add(flat)
 
-    texture1 = lump_bytes(data, lumps, "TEXTURE1")
+    tables = [(t, lump_bytes(data, lumps, t)) for t in ("TEXTURE1", "TEXTURE2") if t in by_name]
     pnames_blob = lump_bytes(data, lumps, "PNAMES")
-    _used, patch_ids = texture_patches(texture1, wanted_walls)
+    patch_ids = set()
+    for _t, table in tables:
+        patch_ids |= texture_patches(table, wanted_walls)[1]
     pnames = pnames_of(pnames_blob)
 
     out_lumps = []
@@ -159,7 +161,7 @@ def build(data: bytes) -> bytes:
         out_lumps.append((name, data[pos:pos + size]))
     out_lumps.append(("PLAYPAL", lump_bytes(data, lumps, "PLAYPAL")[:768]))
     out_lumps.append(("PNAMES", pnames_blob))
-    out_lumps.append(("TEXTURE1", texture1))
+    out_lumps.extend(tables)
     for sound in SOUNDS:
         out_lumps.append((sound, lump_bytes(data, lumps, sound)))
     seen = {name for name, _blob in out_lumps}

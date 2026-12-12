@@ -29,6 +29,7 @@ const MAX_IMAGES: i64 = 1024
 # Pickups: their standing frame is all the game draws.
 const PICKUP_SPRITES: [13]StrView = ["CLIP", "SHEL", "SHOT", "BON1", "BON2", "STIM", "MEDI", "BKEY",
                                      "YKEY", "RKEY", "BSKU", "YSKU", "RSKU"]
+const TEXTURE_TABLES: [2]StrView = ["TEXTURE1", "TEXTURE2"]
 const HUD_PREFIXES: [9]StrView = ["STBAR", "STARMS", "STTNUM", "STTPRCNT", "STTMINUS", "STYSNUM",
                                   "STGNUM", "STKEYS", "STF"]
 
@@ -88,6 +89,8 @@ pub struct Side
     lower: [8]u8
     mid: [8]u8
     sector: i64
+    x_off: i64                      # texture shift along the line
+    y_off: i64                      # texture shift down the wall
 
 pub struct Sector
     floor_h: i64
@@ -342,7 +345,10 @@ fn push_sides(buf: [u8], lump: Lump, out: @&Vec<Side>) -> Result<(), WadError>
         let lower: [8]u8 = name_copy(buf, at + 12)
         let mid: [8]u8 = name_copy(buf, at + 20)
         let sector: i64 = read_i16(buf, at + 28)?
-        let side = Side { upper: upper, lower: lower, mid: mid, sector: sector }
+        let x_off: i64 = read_i16(buf, at)?
+        let y_off: i64 = read_i16(buf, at + 2)?
+        let side = Side { upper: upper, lower: lower, mid: mid, sector: sector,
+                          x_off: x_off, y_off: y_off }
         if not out.push(side)
             return Err(WadError.NoMem)
     Ok(())
@@ -672,7 +678,8 @@ fn read_pnames(buf: [u8], lump: Lump) -> Result<Vec<Lump>, WadError>
         i += 1
     Ok(names)
 
-fn texture_dir(buf: [u8], lump: Lump) -> Result<Vec<Lump>, WadError>
+# Append the textures `lump` defines to `rows`, each row running to the end of the lump.
+fn texture_dir(buf: [u8], lump: Lump, rows: @&Vec<Lump>) -> Result<(), WadError>
     if lump.size < 4
         return Err(WadError.Truncated)
     let count: i64 = read_i32(buf, lump.pos)?
@@ -680,7 +687,6 @@ fn texture_dir(buf: [u8], lump: Lump) -> Result<Vec<Lump>, WadError>
         return Err(WadError.TooBig)
     if count > (lump.size - 4) / 4
         return Err(WadError.Truncated)
-    var rows: Vec<Lump> = vec_new<Lump>()
     var i: i64 = 0
     while i < count
         let rel: i64 = read_i32(buf, lump.pos + 4 + i * 4)?
@@ -690,24 +696,25 @@ fn texture_dir(buf: [u8], lump: Lump) -> Result<Vec<Lump>, WadError>
         if not rows.push(row)
             return Err(WadError.NoMem)
         i += 1
-    Ok(rows)
+    Ok(())
 
+# The last definition of `name`: TEXTURE2 overrides TEXTURE1, as in DOOM.
 fn find_texture(rows: @Vec<Lump>, name: [8]u8) -> i64
-    var i: i64 = 0
-    while i < rows.len
+    var i: i64 = rows.len - 1
+    while i >= 0
         if name_eq(rows.get(i).name, name)
             return i
-        i += 1
+        i -= 1
     -1
 
-fn load_one(buf: [u8], lumps: @Vec<Lump>, pnames: @Vec<Lump>, rows: @Vec<Lump>, tex_blob: [u8], tex_pos: i64, name: [8]u8, images: @&Vec<Image>) -> Result<(), WadError>
+fn load_one(buf: [u8], lumps: @Vec<Lump>, pnames: @Vec<Lump>, rows: @Vec<Lump>, name: [8]u8,
+            images: @&Vec<Image>) -> Result<(), WadError>
     if already_have(images, name) or images.len >= MAX_IMAGES
         return Ok(())
     let composed: i64 = find_texture(rows, name)
     if composed >= 0
         let row = rows.get(composed)
-        let local: i64 = row.pos - tex_pos
-        match compose_texture(buf, lumps, pnames, tex_blob, local)?
+        match compose_texture(buf, lumps, pnames, buf.slice(row.pos, row.pos + row.size), 0)?
             Some(image) => return push_image(images, image)
             None => pass
     let index: i64 = last_named_bytes(lumps, name)
@@ -749,28 +756,23 @@ fn wanted_frame(name: [8]u8, frame_at: i64, frames: Frames) -> bool
             let frame: u8 = if frame_at < 8 then name[frame_at] else 0
             frame == 0 or frame == 'A'
 
-# Pictures the map names, composed when TEXTURE1 defines them, plus every
+# Pictures the map names, composed when TEXTURE1 or TEXTURE2 defines them, plus every
 # frame of each sprite the states draw, the standing frame of each pickup,
 # and the fixture's stand-in SPRITE.
 fn load_pictures(buf: [u8], lumps: @Vec<Lump>, start: i64, end: i64, images: @&Vec<Image>) -> Result<(), WadError>
     let names: Vec<Lump> = wall_names(buf, lumps, start, end)?
     var pnames: Vec<Lump> = vec_new<Lump>()
     var rows: Vec<Lump> = vec_new<Lump>()
-    var tex_pos: i64 = 0
-    var tex_len: i64 = 0
     let pindex: i64 = last_named(lumps, "PNAMES")
     if pindex >= 0
         pnames = read_pnames(buf, lumps.get(pindex))?
-    let tindex: i64 = last_named(lumps, "TEXTURE1")
-    if tindex >= 0
-        let tlump = lumps.get(tindex)
-        tex_pos = tlump.pos
-        tex_len = tlump.size
-        rows = texture_dir(buf, tlump)?
-    let tex_blob: [u8] = if tex_len > 0 and fits(buf, tex_pos, tex_len) then buf.slice(tex_pos, tex_pos + tex_len) else buf.slice(0, 0)
+    for table in TEXTURE_TABLES
+        let tindex: i64 = last_named(lumps, table)
+        if tindex >= 0
+            texture_dir(buf, lumps.get(tindex), @&rows)?
     var i: i64 = 0
     while i < names.len
-        load_one(buf, lumps, @pnames, @rows, tex_blob, tex_pos, names.get(i).name, images)?
+        load_one(buf, lumps, @pnames, @rows, names.get(i).name, images)?
         i += 1
     for code in 0..SPRITE_COUNT
         let animated: Option<Sprite> = Sprite.from(code as u8)
