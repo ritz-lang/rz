@@ -374,8 +374,9 @@ first milestones need `init`, `add`, `rm`, `status`, `commit`,
 `cat-file`, `fsck`, `gc`, `merge-base`, `merge`, `rebase`, `cherry-pick`,
 `remote`, `clone`, `fetch`, `pull`, `push`. The network commands run through
 the function each platform's entry gives `run_cli`: `src/main.ritz` runs them
-over Linux's connections, and `src/main_harland.ritz` refuses them until
-DM6 wires Harland's. `clone`, `fetch` and `pull` share one engine
+over Linux's connections (`lib/transport/connect.ritz`), and
+`src/main_harland.ritz` over Harland's (`lib/transport/harland_connect.ritz`:
+libnet's TCP through netd, resolvd's DNS, TLS over the stream). `clone`, `fetch` and `pull` share one engine
 (`src/remote_fetch.ritz`): no ref moves until the pack is verified and
 installed, then each moves only by fast-forward unless its refspec forces it.
 

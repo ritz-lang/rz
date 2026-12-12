@@ -1,0 +1,78 @@
+# transport/harland_connect: the Harland connection a remote's exchanges run
+# over.
+#
+# The connect is libnet's TCP through netd to the first of the endpoint's
+# addresses that accepts; an https endpoint then runs TLS 1.3 over the
+# stream (http.tls). Host names resolve through resolvd
+# (libnet.resolve_client). A Harland process has no sockets, so only the
+# Harland binary links this module.
+
+import ritzlib.result { Result }
+
+import http.stream { Stream, StreamError }
+import http.tls { TlsConn, Trust, secure_conn }
+
+import libnet.blocking { BlockingTcp }
+import libnet.error { NetError }
+import libnet.resolve_client { lookup_host }
+
+import grab.harland_dial { HarlandStream, attach, detach, net_stream_error }
+
+import lib.transport.dial { ConnectError, Connector, Endpoint }
+
+# One connection: the stream itself for http, TLS over it for https.
+pub enum HarlandConn
+    Plain(HarlandStream)
+    Secure(TlsConn<HarlandStream>)
+
+impl Stream for HarlandConn
+    fn read(self: @&HarlandConn, buf: [u8]) -> Result<i64, StreamError>
+        match @&*self
+            Plain(tcp) => tcp.read(buf)
+            Secure(tls) => tls.read(buf)
+
+    fn write_all(self: @&HarlandConn, data: [u8]) -> Result<(), StreamError>
+        match @&*self
+            Plain(tcp) => tcp.write_all(data)
+            Secure(tls) => tls.write_all(data)
+
+# The Harland lookup and connect.
+pub fn harland_connector() -> Connector<HarlandConn>
+    Connector<HarlandConn> { lookup: lookup_host, dial: connect_harland }
+
+# A connection to the first of `at`'s addresses to answer, wrapped in TLS
+# when `at` is https. One ServiceGone re-attaches to netd and tries the
+# addresses once more.
+pub fn connect_harland(at: @Endpoint) -> Result<HarlandConn, ConnectError>
+    let tcp: HarlandStream = connect_first(at)?
+    let trust: Trust = match at.trust()
+        Some(found) => found
+        None => return Ok(HarlandConn.Plain(tcp))
+    match secure_conn(tcp, at.host(), trust)
+        Ok(conn) => Ok(HarlandConn.Secure(conn))
+        Err(e) =>
+            match e
+                CertificateStore(why) => Err(ConnectError.CertificateStore(why))
+                Handshake(why) => Err(ConnectError.Handshake(why))
+
+fn connect_first(at: @Endpoint) -> Result<HarlandStream, ConnectError>
+    var recovered: bool = false
+    loop
+        match attach()
+            Ok(_) => pass
+            Err(e) => return Err(ConnectError.Connect(e))
+        var last: NetError = NetError.Unreachable
+        var gone: bool = false
+        for addr in at.addrs()
+            match BlockingTcp.connect(addr, None)
+                Ok(stream) => return Ok(HarlandStream { inner: stream })
+                Err(error) =>
+                    last = error
+                    match error
+                        ServiceGone => gone = true
+                        _ => pass
+        if gone and not recovered
+            recovered = true
+            detach()
+            continue
+        return Err(ConnectError.Connect(net_stream_error(last)))

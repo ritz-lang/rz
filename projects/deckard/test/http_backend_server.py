@@ -2,10 +2,12 @@
 # test/http_backend_server.py - git http-backend behind a minimal CGI host.
 #
 # Usage: http_backend_server.py <project-root> [<token>] [--tls <cert> <key>]
+#                               [--lifetime <seconds>]
 #
 # Binds 127.0.0.1 on an ephemeral port, prints the port as its first line,
 # then runs `git http-backend` as a CGI script for every request until killed
-# or 60 seconds pass (so a failed test cannot leave a server behind). With a
+# or --lifetime seconds (default 60) pass (so a failed test cannot leave a
+# server behind). With a
 # token, a request without `Authorization: Bearer <token>` is answered 401
 # before git sees it. With --tls, every connection is TLS with the given
 # certificate chain and key (PEM). Every request's Authorization header is appended to
@@ -107,6 +109,11 @@ def main():
         at = args.index("--tls")
         tls = (args[at + 1], args[at + 2])
         args = args[:at] + args[at + 3:]
+    lifetime = LIFETIME_SECONDS
+    if "--lifetime" in args:
+        at = args.index("--lifetime")
+        lifetime = int(args[at + 1])
+        args = args[:at] + args[at + 2:]
     Handler.root = os.path.abspath(args[0])
     Handler.token = args[1] if len(args) > 1 else None
     Handler.backend = http_backend()
@@ -116,7 +123,7 @@ def main():
         context.load_cert_chain(tls[0], tls[1])
         server.socket = context.wrap_socket(server.socket, server_side=True)
     print(server.server_address[1], flush=True)
-    threading.Timer(LIFETIME_SECONDS, server.shutdown).start()
+    threading.Timer(lifetime, server.shutdown).start()
     server.serve_forever()
 
 

@@ -1,0 +1,175 @@
+#!/bin/bash
+# Boot Harland with a slirp user network and run /bin/deckard in rzsh: clone
+# and fetch a repository over smart HTTP and over verified HTTPS, then check
+# the checkout against the one git makes from the same server.
+#
+# The repository is a slice of this monorepo (deckard's object layer and
+# docs, grab's library) served
+# by `git http-backend` behind projects/deckard/test/http_backend_server.py,
+# plain and with TLS, on the host's loopback; QEMU's user network maps the
+# guest's 10.0.2.2 to it, so no internet is needed. Before the boot this
+# script makes a throwaway CA and a leaf issued to 10.0.2.2 with openssl; a
+# third server hands out the CA's bundle. tools/deckard_session.py then types
+# the deckard commands and checks each one's output, exit code and the files
+# it wrote: a clone over http, the same files' SHA-256 against git's own
+# clone, deckard's status, fsck and log, a fetch of a commit made after the
+# clone, a clone over https refused for an untrusted certificate and then
+# accepted with http.sslCAInfo set to the CA grab fetched.
+#
+#   bash projects/harland/tools/test_deckard_boot.sh
+#   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
+#   KEEP_WORK=DIR ...         keep the serial and server logs there
+#   NIC=virtio|e1000e         the NIC (default virtio)
+#
+# Exit: 0 = every check passed; 1 = a check failed; 3 = a required tool is
+# missing (a SETUP ERROR).
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HARLAND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+PROJECTS_DIR="$(cd "$HARLAND_DIR/.." && pwd)"
+ROOT_DIR="$(cd "$PROJECTS_DIR/.." && pwd)"
+NIC="${NIC:-virtio}"
+
+EXIT_SETUP=3
+setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
+
+command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
+command -v qemu-img >/dev/null || setup_error "qemu-img not found (qemu-utils)"
+command -v python3 >/dev/null || setup_error "python3 not found"
+command -v openssl >/dev/null || setup_error "openssl not found (the servers' CA and leaf)"
+command -v git >/dev/null || setup_error "git not found (the served repository and the reference clone)"
+if [ -n "${OVMF_CODE:-}" ]; then
+    [ -f "$OVMF_CODE" ] || setup_error "OVMF firmware not found: $OVMF_CODE"
+else
+    for p in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd; do
+        if [ -f "$p" ]; then OVMF_CODE="$p"; break; fi
+    done
+    [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
+fi
+OVMF_VARS=""
+for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
+    if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
+done
+. "$SCRIPT_DIR/accel.sh"
+accel_setup
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
+
+# The kernel, loader and staged initramfs are the gate's one OS build,
+# consumed read-only.
+. "$HARLAND_DIR/tools/os_out.sh"
+os_out_build
+BACKEND="$PROJECTS_DIR/deckard/test/http_backend_server.py"
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init_interactive.elf" \
+         "$INITRAMFS_BIN/deckard.elf" "$INITRAMFS_BIN/grab.elf" \
+         "$INITRAMFS_BIN/sha256sum.elf" "$INITRAMFS_BIN/rzsh.elf" "$BACKEND"; do
+    [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
+done
+
+WORK="$(mktemp -d)"
+SERVER_PIDS=()
+cleanup() {
+    for pid in "${SERVER_PIDS[@]}"; do kill "$pid" 2>/dev/null; done
+    [ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland" "$WORK/served" "$WORK/ca"
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+    --init init_interactive --output "$WORK/initramfs.qcow2" >/dev/null \
+    || { echo "FAIL: mkinitramfs failed"; exit 1; }
+cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
+cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
+
+vars=()
+if [ -n "$OVMF_VARS" ]; then
+    cp "$OVMF_VARS" "$WORK/vars.fd"
+    vars=(-drive "if=pflash,format=raw,file=$WORK/vars.fd")
+fi
+
+# The served repository: two commits over a slice of this tree, the second
+# editing a file and adding an executable one, so the pack carries deltas
+# and the checkout carries a mode.
+make_repo() {
+    export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+    export GIT_AUTHOR_NAME=Boot GIT_AUTHOR_EMAIL=boot@example.com
+    export GIT_COMMITTER_NAME=Boot GIT_COMMITTER_EMAIL=boot@example.com
+    local src="$WORK/src"
+    mkdir -p "$src" &&
+    git -C "$ROOT_DIR" archive HEAD projects/deckard/lib/object projects/deckard/docs projects/grab/lib \
+        | tar -x -C "$src" &&
+    git -C "$src" init -q -b main &&
+    git -C "$src" add -A && git -C "$src" commit -q -m "slice of the monorepo" &&
+    printf '\n# edited by the second commit\n' >> "$src/projects/deckard/docs/DESIGN.md" &&
+    printf '#!/bin/sh\necho hello\n' > "$src/run.sh" && chmod 755 "$src/run.sh" &&
+    git -C "$src" add -A && git -C "$src" commit -q -m "edit a file, add a script" &&
+    git clone -q --bare "$src" "$WORK/served/repo.git"
+}
+make_repo >"$WORK/repo.log" 2>&1 || { echo "FAIL: could not build the served repository"; cat "$WORK/repo.log"; exit 1; }
+
+# A throwaway CA and a leaf for the address the guest dials.
+make_pki() {
+    openssl genpkey -algorithm ed25519 -out "$WORK/ca.key" &&
+    openssl req -new -x509 -key "$WORK/ca.key" -out "$WORK/ca/ca.pem" \
+        -days 2 -subj "/CN=Ritz Deckard Boot CA" &&
+    openssl genpkey -algorithm ed25519 -out "$WORK/leaf.key" &&
+    openssl req -new -key "$WORK/leaf.key" -out "$WORK/leaf.csr" -subj "/CN=10.0.2.2" &&
+    openssl x509 -req -in "$WORK/leaf.csr" -CA "$WORK/ca/ca.pem" -CAkey "$WORK/ca.key" \
+        -set_serial 1 -out "$WORK/leaf.pem" -days 2
+}
+make_pki >"$WORK/openssl.log" 2>&1 \
+    || { echo "FAIL: openssl could not make the CA and leaf"; cat "$WORK/openssl.log"; exit 1; }
+
+LIFETIME=$((TIMEOUT + 60))
+start_server() {   # start_server NAME ARGS... : sets PORT_<NAME>
+    local name="$1"; shift
+    exec {fd}< <("$@" 2>"$WORK/$name.log")
+    SERVER_PIDS+=("$!")
+    local port=""
+    read -r -t 30 port <&$fd
+    case "$port" in ''|*[!0-9]*) echo "FAIL: the $name server did not print its port"
+                                 cat "$WORK/$name.log" 2>/dev/null; exit 1 ;; esac
+    printf -v "PORT_$name" '%s' "$port"
+}
+start_server http python3 "$BACKEND" "$WORK/served" --lifetime "$LIFETIME"
+start_server tls python3 "$BACKEND" "$WORK/served" --lifetime "$LIFETIME" \
+    --tls "$WORK/leaf.pem" "$WORK/leaf.key"
+start_server ca python3 "$PROJECTS_DIR/harland/tools/static_server.py" "$WORK/ca" "$LIFETIME"
+
+case "$NIC" in
+    virtio) NIC_DEV="virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on" ;;
+    e1000e) NIC_DEV="e1000e,netdev=net0,romfile=" ;;
+    *) setup_error "NIC must be virtio or e1000e, not '$NIC'" ;;
+esac
+
+SERIAL="$WORK/serial.log"
+: > "$SERIAL"
+echo "=== Boot ($NIC): /bin/deckard against 127.0.0.1:$PORT_http (http), :$PORT_tls (https), CA on :$PORT_ca"
+timeout "$TIMEOUT" python3 "$SCRIPT_DIR/deckard_session.py" \
+    "$SERIAL" "$TIMEOUT" "$PORT_http" "$PORT_tls" "$PORT_ca" "$WORK/served/repo.git" "$WORK/src" -- \
+    qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
+    -smp 4 -m 2G \
+    -device intel-iommu,intremap=on,eim=on \
+    -display none -no-reboot -monitor none \
+    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
+    -drive "format=raw,file=fat:rw:$WORK/esp" \
+    -device virtio-blk-pci,drive=initramfs,disable-legacy=on \
+    -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
+    -device "$NIC_DEV" \
+    -netdev "user,id=net0"
+rc=$?
+
+[ "$rc" -eq 3 ] && setup_error "QEMU could not be started"
+grep -aq "KERNEL PANIC\|EXCEPTION" "$SERIAL" && rc=1
+if [ "$rc" -ne 0 ]; then
+    echo "--- serial (tail) ---"
+    tail -n 100 "$SERIAL" 2>/dev/null
+    for log in http tls ca; do
+        echo "--- $log server ---"
+        cat "$WORK/$log.log" 2>/dev/null
+    done
+    exit 1
+fi
+echo "PASS: /bin/deckard clones and fetches over http and verified https on Harland, and its checkout matches git's byte for byte"
+exit 0
