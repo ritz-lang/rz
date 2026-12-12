@@ -1,0 +1,113 @@
+# scp_roundtrip: the shipped /bin/scp copies a file out and back
+#
+# Usage: scp_roundtrip PORT USER REMOTE_PATH
+#
+# Against the hermetic sshd that projects/ssh/tools/test_ssh_boot.sh starts on
+# the host (10.0.2.2): upload /keys/id_ed25519 to REMOTE_PATH, download it to
+# a scratch file, and require the bytes to match; a download of a path the
+# host does not have must exit 1. The host checks the uploaded file too.
+#
+# Prints `[scp_roundtrip] PASS` when every claim held. The exit code is the
+# failing claim's (Failed.code).
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+const SCP: StrView = "/bin/scp"
+const SSH_HOST: StrView = "10.0.2.2"
+const SSH_KEY: StrView = "/keys/id_ed25519"
+const SCRATCH: StrView = "/tmp/scp_roundtrip.back"
+const MISSING: StrView = "/nonexistent/scp_roundtrip"
+const EXIT_PARTIAL: i32 = 1
+
+# Which claim failed.
+enum Failed
+    Usage
+    SpawnFailed(Errno)
+    WaitFailed(Errno)
+    UploadFailed(i32)
+    DownloadFailed(i32)
+    Unreadable
+    BytesDiffer
+    MissingNotRefused(i32)
+
+impl Failed
+    fn code(self: @Failed) -> i32
+        match *self
+            Usage => 2
+            SpawnFailed(_) => 21
+            WaitFailed(_) => 22
+            UploadFailed(_) => 30
+            DownloadFailed(_) => 31
+            Unreadable => 32
+            BytesDiffer => 33
+            MissingNotRefused(_) => 34
+
+    fn report(self: @Failed)
+        match *self
+            Usage => print("[scp_roundtrip] usage: scp_roundtrip PORT USER REMOTE_PATH\n")
+            SpawnFailed(e) => print("[scp_roundtrip] FAIL: spawn /bin/scp: {e.code()}\n")
+            WaitFailed(e) => print("[scp_roundtrip] FAIL: wait for /bin/scp: {e.code()}\n")
+            UploadFailed(code) => print("[scp_roundtrip] FAIL: the upload exited {code}\n")
+            DownloadFailed(code) => print("[scp_roundtrip] FAIL: the download exited {code}\n")
+            Unreadable => print("[scp_roundtrip] FAIL: a file cannot be read back\n")
+            BytesDiffer => print("[scp_roundtrip] FAIL: the downloaded bytes differ\n")
+            MissingNotRefused(code) =>
+                print("[scp_roundtrip] FAIL: a missing file exited {code}, not 1\n")
+
+# Run /bin/scp with `args` (argv[0] included) and return its exit status.
+fn run_scp(args: Span<StrView>) -> Result<i32, Failed>
+    var cmd: Command = command(SCP, args)
+    var child: Child = match cmd.spawn()
+        Ok(value) => value
+        Err(e) => return Err(Failed.SpawnFailed(e))
+    match child.wait()
+        Ok(code) => Ok(code)
+        Err(e) => Err(Failed.WaitFailed(e))
+
+fn remote(user: StrView, path: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "{user}@{SSH_HOST}:{path}")
+    out
+
+fn run(args: Span<StrView>) -> Result<(), Failed>
+    if args.len != 4
+        return Err(Failed.Usage)
+    let port: StrView = args[1]
+    let there: String = remote(args[2], args[3])
+    let up: [7]StrView = ["scp", "-i", SSH_KEY, "-P", port, SSH_KEY, there.as_view()]
+    let sent: i32 = run_scp(@up)?
+    if sent != 0
+        return Err(Failed.UploadFailed(sent))
+    let down: [7]StrView = ["scp", "-i", SSH_KEY, "-P", port, there.as_view(), SCRATCH]
+    let fetched: i32 = run_scp(@down)?
+    if fetched != 0
+        return Err(Failed.DownloadFailed(fetched))
+    let original: String = match read_file(SSH_KEY)
+        Ok(text) => text
+        Err(_) => return Err(Failed.Unreadable)
+    let back: String = match read_file(SCRATCH)
+        Ok(text) => text
+        Err(_) => return Err(Failed.Unreadable)
+    if not original.as_view().eq(back.as_view())
+        return Err(Failed.BytesDiffer)
+    let nothing: String = remote(args[2], MISSING)
+    let absent: [7]StrView = ["scp", "-i", SSH_KEY, "-P", port, nothing.as_view(), SCRATCH]
+    let refused: i32 = run_scp(@absent)?
+    if refused != EXIT_PARTIAL
+        return Err(Failed.MissingNotRefused(refused))
+    Ok(())
+
+pub fn main(args: Span<StrView>) -> i32
+    match run(args)
+        Ok(_) =>
+            print("[scp_roundtrip] PASS\n")
+            0
+        Err(failed) =>
+            failed.report()
+            failed.code()

@@ -1,0 +1,341 @@
+# projects/ssh/test/test_scp.ritz - the legacy scp protocol, sans-IO
+#
+# A Sink is fed what `scp -f` sends and must answer with the status bytes
+# `scp -f` waits for; a ReplyReader reads what a sender is told back.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import ssh.scp {
+    Header, Reply, ReplyReader, Role, ScpError, Sink, SinkEvent, header_line,
+    remote_command, shell_quote, status_line
+}
+
+# Feed `text` to the sink; it must take it.
+[[test_helper]]
+fn feed_ok(sink: @&Sink, text: StrView)
+    match sink.feed(text.as_bytes())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sink takes it"
+
+[[test_helper]]
+fn accept_ok(sink: @&Sink)
+    match sink.accept()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the held header is accepted"
+
+# The held header the sink next reports: a file's, else a directory's.
+[[test_helper]]
+fn header_of(sink: @&Sink) -> Header
+    match sink.next()
+        Some(event) =>
+            match event
+                File(h) => return h
+                Dir(h) => return h
+                _ =>
+                    assert false, "a header event"
+        None =>
+            assert false, "an event"
+    Header { mode: 0, size: 0, name: String.from("") }
+
+# The bytes of the next Data event.
+[[test_helper]]
+fn data_of(sink: @&Sink) -> Vec<u8>
+    match sink.next()
+        Some(event) =>
+            match event
+                Data(bytes) => return bytes
+                _ =>
+                    assert false, "a Data event"
+        None =>
+            assert false, "an event"
+    vec_new<u8>()
+
+[[test_helper]]
+fn expect_event_end(sink: @&Sink)
+    match sink.next()
+        Some(event) =>
+            match event
+                FileEnd => pass
+                _ =>
+                    assert false, "FileEnd"
+        None =>
+            assert false, "an event"
+
+[[test]]
+fn test_scp_sink_starts_the_source_with_one_ok_byte() -> i32
+    var sink: Sink = Sink.new(false)
+    let first: Vec<u8> = sink.take_replies()
+    assert first.len() == 1, "one byte"
+    assert first.get(0) == 0, "the byte is OK"
+    assert sink.take_replies().len() == 0, "nothing more until the source speaks"
+    0
+
+[[test]]
+fn test_scp_sink_holds_a_file_header_until_it_is_accepted() -> i32
+    var sink: Sink = Sink.new(false)
+    sink.take_replies()
+    feed_ok(@&sink, "C0644 5 hello.txt\n")
+    assert sink.deciding(), "the header waits"
+    assert sink.take_replies().len() == 0, "no answer yet"
+    let h: Header = header_of(@&sink)
+    assert h.mode == 420, "0644 is 420"
+    assert h.size == 5, "size"
+    assert h.name.eq("hello.txt"), "name"
+    accept_ok(@&sink)
+    let ack: Vec<u8> = sink.take_replies()
+    assert ack.len() == 1 and ack.get(0) == 0, "accepting answers OK"
+    0
+
+[[test]]
+fn test_scp_sink_delivers_file_bytes_and_acknowledges_the_end() -> i32
+    var sink: Sink = Sink.new(false)
+    sink.take_replies()
+    feed_ok(@&sink, "C0600 5 a\n")
+    header_of(@&sink)
+    accept_ok(@&sink)
+    sink.take_replies()
+    feed_ok(@&sink, "hel")
+    feed_ok(@&sink, "lo")
+    assert data_of(@&sink).len() == 3, "the first piece"
+    assert data_of(@&sink).len() == 2, "the second piece"
+    assert sink.next().is_none(), "no end before the trailing NUL"
+    assert sink.take_replies().len() == 0, "nothing to say yet"
+    feed_ok(@&sink, "\0")
+    expect_event_end(@&sink)
+    let reply: Vec<u8> = sink.take_replies()
+    assert reply.len() == 1 and reply.get(0) == 0, "the file is acknowledged"
+    0
+
+[[test]]
+fn test_scp_sink_takes_a_header_split_across_feeds() -> i32
+    var sink: Sink = Sink.new(false)
+    feed_ok(@&sink, "C06")
+    feed_ok(@&sink, "44 0 e")
+    assert not sink.deciding(), "the line is not whole"
+    feed_ok(@&sink, "mpty\n")
+    assert header_of(@&sink).name.eq("empty"), "name"
+    accept_ok(@&sink)
+    feed_ok(@&sink, "\0")
+    expect_event_end(@&sink)
+    0
+
+[[test]]
+fn test_scp_sink_keeps_spaces_in_a_name() -> i32
+    var sink: Sink = Sink.new(false)
+    feed_ok(@&sink, "C0644 1 my file.txt\n")
+    assert header_of(@&sink).name.eq("my file.txt"), "name"
+    0
+
+[[test]]
+fn test_scp_sink_refusing_sends_a_warning_and_skips_the_file() -> i32
+    var sink: Sink = Sink.new(false)
+    sink.take_replies()
+    feed_ok(@&sink, "C0644 3 a\n")
+    header_of(@&sink)
+    match sink.refuse("a: Permission denied")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "refusing a held header"
+    let reply: Vec<u8> = sink.take_replies()
+    assert reply.get(0) == 1, "a warning"
+    assert reply.get(reply.len() - 1) == '\n', "ends the line"
+    feed_ok(@&sink, "C0644 0 b\n")
+    assert header_of(@&sink).name.eq("b"), "the next header is read as a header"
+    0
+
+[[test]]
+fn test_scp_sink_refuses_a_name_that_leaves_the_directory() -> i32
+    var names: [4]StrView = ["../evil", "a/b", "..", "."]
+    for i in 0..4
+        var sink: Sink = Sink.new(false)
+        var line: String = String.from("C0644 1 ")
+        line.push_str(names[i])
+        line.push('\n')
+        match sink.feed(line.as_view().as_bytes())
+            Ok(_) =>
+                assert false, "a path with a slash or a dot name is refused"
+            Err(e) =>
+                match e
+                    BadName => pass
+                    _ =>
+                        assert false, "BadName"
+    0
+
+[[test]]
+fn test_scp_sink_refuses_bad_modes_and_sizes() -> i32
+    var lines: [5]StrView = [
+        "C0999 1 a\n", "C644 1 a\n", "C0644 -1 a\n", "C0644 x a\n", "C0644 1\n"
+    ]
+    for i in 0..5
+        var sink: Sink = Sink.new(false)
+        match sink.feed(lines[i].as_bytes())
+            Ok(_) =>
+                assert false, "a malformed header is refused"
+            Err(_) => pass
+    0
+
+[[test]]
+fn test_scp_sink_takes_directories_only_when_recursive() -> i32
+    var flat: Sink = Sink.new(false)
+    match flat.feed("D0755 0 d\n".as_bytes())
+        Ok(_) =>
+            assert false, "a directory without -r"
+        Err(e) =>
+            match e
+                Unexpected => pass
+                _ =>
+                    assert false, "Unexpected"
+    var deep: Sink = Sink.new(true)
+    deep.take_replies()
+    feed_ok(@&deep, "D0755 0 d\n")
+    assert header_of(@&deep).name.eq("d"), "name"
+    accept_ok(@&deep)
+    feed_ok(@&deep, "E\n")
+    match deep.next()
+        Some(event) =>
+            match event
+                EndDir => pass
+                _ =>
+                    assert false, "EndDir"
+        None =>
+            assert false, "an event"
+    assert deep.take_replies().len() == 2, "the directory and its end are acknowledged"
+    0
+
+[[test]]
+fn test_scp_sink_refuses_an_end_without_a_directory() -> i32
+    var sink: Sink = Sink.new(true)
+    match sink.feed("E\n".as_bytes())
+        Ok(_) =>
+            assert false, "E at the top"
+        Err(_) => pass
+    0
+
+[[test]]
+fn test_scp_sink_reports_a_warning_and_fails_on_a_fatal() -> i32
+    var sink: Sink = Sink.new(false)
+    feed_ok(@&sink, "\x01scp: x: No such file\n")
+    match sink.next()
+        Some(event) =>
+            match event
+                Warning(text) =>
+                    assert text.eq("scp: x: No such file"), "the message"
+                _ =>
+                    assert false, "Warning"
+        None =>
+            assert false, "an event"
+    match sink.feed("\x02boom\n".as_bytes())
+        Ok(_) =>
+            assert false, "fatal"
+        Err(e) =>
+            match e
+                Remote(text) =>
+                    assert text.eq("boom"), "the message"
+                _ =>
+                    assert false, "Remote"
+    0
+
+[[test]]
+fn test_scp_sink_warning_text_has_no_control_bytes() -> i32
+    var sink: Sink = Sink.new(false)
+    feed_ok(@&sink, "\x01a\x1b[2Jb\n")
+    match sink.next()
+        Some(event) =>
+            match event
+                Warning(text) =>
+                    assert text.eq("a?[2Jb"), "the escape byte is not passed on"
+                _ =>
+                    assert false, "Warning"
+        None =>
+            assert false, "an event"
+    0
+
+[[test]]
+fn test_scp_sink_refuses_a_line_that_never_ends() -> i32
+    var sink: Sink = Sink.new(false)
+    var long: Vec<u8> = vec_new<u8>()
+    for _ in 0..5000
+        long.push('C')
+    match sink.feed(span_from_vec<u8>(@long))
+        Ok(_) =>
+            assert false, "an endless line"
+        Err(e) =>
+            match e
+                LineTooLong => pass
+                _ =>
+                    assert false, "LineTooLong"
+    0
+
+[[test]]
+fn test_scp_header_line_formats_mode_in_octal() -> i32
+    assert header_line(false, 420, 5, "a").eq("C0644 5 a\n"), "file"
+    assert header_line(true, 493, 0, "d").eq("D0755 0 d\n"), "directory"
+    assert header_line(false, 2048 + 420, 1, "s").eq("C4644 1 s\n"), "setuid bit"
+    0
+
+[[test]]
+fn test_scp_status_line_marks_warning_and_fatal() -> i32
+    assert status_line(false, "x").eq("\x01x\n"), "warning"
+    assert status_line(true, "x").eq("\x02x\n"), "fatal"
+    0
+
+[[test]]
+fn test_scp_shell_quote_survives_a_quote() -> i32
+    assert shell_quote("a b").eq("'a b'"), "spaces"
+    assert shell_quote("it's").eq("'it'\\''s'"), "a quote"
+    0
+
+[[test]]
+fn test_scp_remote_command_names_the_role() -> i32
+    let one: [1]StrView = ["/srv/x"]
+    let two: [2]StrView = ["a b", "c"]
+    assert remote_command(Role.Sink, false, false, @one).eq("scp -t -- '/srv/x'"), "sink"
+    let into: String = remote_command(Role.Sink, true, true, @one)
+    assert into.eq("scp -r -d -t -- '/srv/x'"), "sink into a directory"
+    assert remote_command(Role.Source, true, false, @one).eq("scp -r -f -- '/srv/x'"), "source"
+    let several: String = remote_command(Role.Source, false, false, @two)
+    assert several.eq("scp -f -- 'a b' 'c'"), "several paths"
+    0
+
+[[test]]
+fn test_scp_reply_reader_reads_ok_warning_and_fatal() -> i32
+    var reader: ReplyReader = ReplyReader.new()
+    match reader.feed("\0\x01nope\n\0".as_bytes())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the replies are taken"
+    match reader.next()
+        Some(r) =>
+            match r
+                Accepted => pass
+                _ =>
+                    assert false, "Accepted"
+        None =>
+            assert false, "a reply"
+    match reader.next()
+        Some(r) =>
+            match r
+                Warned(text) =>
+                    assert text.eq("nope"), "the message"
+                _ =>
+                    assert false, "Warned"
+        None =>
+            assert false, "a reply"
+    assert reader.next().is_some(), "the last OK"
+    assert reader.next().is_none(), "no more"
+    match reader.feed("\x02dead\n".as_bytes())
+        Ok(_) =>
+            assert false, "fatal"
+        Err(_) => pass
+    var other: ReplyReader = ReplyReader.new()
+    match other.feed("x".as_bytes())
+        Ok(_) =>
+            assert false, "x is not a status"
+        Err(_) => pass
+    0

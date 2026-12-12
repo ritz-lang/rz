@@ -1,0 +1,265 @@
+# projects/ssh/test/test_scp_sshd.ritz - the `scp` binary against a local sshd
+#
+# Each test starts a throwaway OpenSSH sshd on 127.0.0.1 that accepts one
+# generated key, and runs our built `scp` with HOME in the sandbox, so no
+# real ~/.ssh is read or written. OpenSSH's own `scp -t` and `scp -f` are the
+# other end, so these check the wire against the reference implementation.
+# Without sshd, ssh-keygen or scp a test reports SKIPPED with the reason.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { mkdir, path_exists, path_join, read_file, remove_dir_all, write_file_bytes }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, exec_capture, sandbox_path }
+
+import test.support.sshd {
+    PRIVATE_DIR_MODE, Sshd, connect, find_tool, missing, path_in, start_publickey_sshd
+}
+
+const SKIP_STATUS: i32 = 77
+const EXIT_FAILED: i32 = 1
+# More than the 2 MiB window a session grants, so the upload must wait for
+# the peer between chunks.
+const BIG_FILE_BYTES: i64 = 3 * 1024 * 1024
+
+fn our_scp() -> StrView
+    "build/debug/scp"
+
+# A listening sshd, a client key it accepts and the sandbox both live in,
+# removed when this drops.
+struct Fixture
+    dir: String
+    sshd: Sshd
+    key: String
+    user: String
+
+impl Drop for Fixture
+    fn drop(self: @&Fixture)
+        remove_dir_all(self.dir.as_view())
+
+# The fixture, or None after saying why the test cannot run.
+[[test_helper]]
+fn fixture_or_skip(name: StrView) -> Option<Fixture>
+    let user: String = match env_get("USER")
+        Some(value) => String.from(value)
+        None =>
+            eprint("SKIP: USER is not set, so no login user is known\n")
+            return None
+    let sshd_path: String = match find_tool("sshd", "/usr/sbin/sshd")
+        Some(path) => path
+        None =>
+            missing("sshd")
+            return None
+    let keygen: String = match find_tool("ssh-keygen", "/usr/bin/ssh-keygen")
+        Some(path) => path
+        None =>
+            missing("ssh-keygen")
+            return None
+    match find_tool("scp", "/usr/bin/scp")
+        Some(_) => pass
+        None =>
+            missing("scp")
+            return None
+    let dir: String = sandbox_path(name, "")
+    remove_dir_all(dir.as_view())
+    assert mkdir(dir.as_view(), PRIVATE_DIR_MODE).is_ok(), "the scratch directory"
+    let key: String = path_in(dir.as_view(), "id_ed25519")
+    let key_args: [7]StrView = ["-q", "-t", "ed25519", "-N", "", "-f", key.as_view()]
+    match exec_capture(keygen.as_view(), @key_args, span_empty<StrView>(), "")
+        Ok(made) =>
+            assert made.status.exit_code == 0, "the client key is made"
+        Err(_) =>
+            assert false, "ssh-keygen runs"
+    var pub_path: String = string_new()
+    format_into(@&pub_path, "{key.as_view()}.pub")
+    let sshd: Sshd = start_publickey_sshd(dir.as_view(), sshd_path.as_view(),
+                                          keygen.as_view(), pub_path.as_view())
+    match connect(sshd.port)
+        Some(probe) =>
+            var socket: Socket = probe
+            socket.close()
+        None =>
+            assert false, "sshd listens"
+    Some(Fixture { dir: dir, sshd: sshd, key: key, user: user })
+
+# Run our scp against the fixture's sshd with `paths` after the options.
+[[test_helper]]
+fn run_scp(fx: @Fixture, extra: Span<StrView>, paths: Span<StrView>) -> Captured
+    let known: String = path_join(fx.dir.as_view(), "known_hosts")
+    var known_option: String = string_new()
+    format_into(@&known_option, "UserKnownHostsFile={known.as_view()}")
+    var port: String = string_new()
+    format_into(@&port, "{fx.sshd.port}")
+    var args: Vec<StrView> = vec_new<StrView>()
+    args.push("-o")
+    args.push("StrictHostKeyChecking=accept-new")
+    args.push("-o")
+    args.push(known_option.as_view())
+    args.push("-i")
+    args.push(fx.key.as_view())
+    args.push("-P")
+    args.push(port.as_view())
+    for i in 0..extra.len
+        args.push(extra[i])
+    for i in 0..paths.len
+        args.push(paths[i])
+    var home: String = string_new()
+    format_into(@&home, "HOME={fx.dir.as_view()}")
+    var user: String = string_new()
+    format_into(@&user, "USER={fx.user.as_view()}")
+    let env: [2]StrView = [home.as_view(), user.as_view()]
+    match exec_capture(our_scp(), span_from_vec<StrView>(@args), @env, "")
+        Ok(run) => return run
+        Err(_) =>
+            assert false, "our scp runs"
+    exec_capture("/bin/true", span_empty<StrView>(), @env, "").unwrap()
+
+fn scp_said(run: @Captured, text: StrView) -> bool
+    let output: [u8] = run.output()
+    output.as_strview().contains(text)
+
+# `127.0.0.1:path`, the remote end of a command line.
+fn remote(path: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "127.0.0.1:{path}")
+    out
+
+# The text of the file, or "" after failing the test.
+[[test_helper]]
+fn text_of(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the file exists"
+            string_new()
+
+# `size` bytes of a pattern that differs at every offset mod 251.
+fn pattern(size: i64) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    for i in 0..size
+        out.push(((i * 7 + i / 251) % 251) as u8)
+    out
+
+[[test]]
+fn test_scp_uploads_a_file_larger_than_the_window() -> i32
+    let fx: Fixture = match fixture_or_skip("scp_up_big")
+        Some(value) => value
+        None => return SKIP_STATUS
+    let source: String = path_join(fx.dir.as_view(), "big.bin")
+    let content: Vec<u8> = pattern(BIG_FILE_BYTES)
+    let bytes: [u8] = span_from_vec<u8>(@content)
+    let written: Result<i64, Errno> = write_file_bytes(source.as_view(), bytes)
+    assert written.is_ok(), "the source is written"
+    let target: String = path_join(fx.dir.as_view(), "uploaded.bin")
+    let to: String = remote(target.as_view())
+    let paths: [2]StrView = [source.as_view(), to.as_view()]
+    let run: Captured = run_scp(@fx, span_empty<StrView>(), @paths)
+    assert run.status.exit_code == 0, "the upload succeeds"
+    let got: String = text_of(target.as_view())
+    assert got.len() == BIG_FILE_BYTES, "every byte arrived"
+    let sent: String = text_of(source.as_view())
+    assert got.as_view().eq(sent.as_view()), "the bytes are the same"
+    0
+
+[[test]]
+fn test_scp_downloads_a_file() -> i32
+    let fx: Fixture = match fixture_or_skip("scp_down")
+        Some(value) => value
+        None => return SKIP_STATUS
+    let source: String = path_join(fx.dir.as_view(), "remote.txt")
+    let content: Vec<u8> = pattern(70000)
+    let bytes: [u8] = span_from_vec<u8>(@content)
+    let written: Result<i64, Errno> = write_file_bytes(source.as_view(), bytes)
+    assert written.is_ok(), "the source is written"
+    let target: String = path_join(fx.dir.as_view(), "fetched.txt")
+    let from: String = remote(source.as_view())
+    let paths: [2]StrView = [from.as_view(), target.as_view()]
+    let run: Captured = run_scp(@fx, span_empty<StrView>(), @paths)
+    assert run.status.exit_code == 0, "the download succeeds"
+    let got: String = text_of(target.as_view())
+    let sent: String = text_of(source.as_view())
+    assert got.as_view().eq(sent.as_view()), "the bytes are the same"
+    0
+
+[[test]]
+fn test_scp_downloads_into_an_existing_directory() -> i32
+    let fx: Fixture = match fixture_or_skip("scp_down_dir")
+        Some(value) => value
+        None => return SKIP_STATUS
+    let source: String = path_join(fx.dir.as_view(), "named.txt")
+    assert write_file_bytes(source.as_view(), "hello\n".as_bytes()).is_ok(), "the source is written"
+    let into: String = path_join(fx.dir.as_view(), "inbox")
+    assert mkdir(into.as_view(), PRIVATE_DIR_MODE).is_ok(), "the directory"
+    let from: String = remote(source.as_view())
+    let paths: [2]StrView = [from.as_view(), into.as_view()]
+    let run: Captured = run_scp(@fx, span_empty<StrView>(), @paths)
+    assert run.status.exit_code == 0, "the download succeeds"
+    let arrived: String = path_join(into.as_view(), "named.txt")
+    assert text_of(arrived.as_view()).as_view().eq("hello\n"), "the file keeps its name inside"
+    0
+
+[[test]]
+fn test_scp_copies_a_directory_tree_both_ways() -> i32
+    let fx: Fixture = match fixture_or_skip("scp_tree")
+        Some(value) => value
+        None => return SKIP_STATUS
+    let tree: String = path_join(fx.dir.as_view(), "tree")
+    let inner: String = path_join(tree.as_view(), "inner")
+    assert mkdir(tree.as_view(), PRIVATE_DIR_MODE).is_ok(), "tree"
+    assert mkdir(inner.as_view(), PRIVATE_DIR_MODE).is_ok(), "inner"
+    let top: String = path_join(tree.as_view(), "a.txt")
+    let deep: String = path_join(inner.as_view(), "b.txt")
+    assert write_file_bytes(top.as_view(), "top\n".as_bytes()).is_ok(), "a"
+    assert write_file_bytes(deep.as_view(), "deep\n".as_bytes()).is_ok(), "b"
+    let out: String = path_join(fx.dir.as_view(), "out")
+    assert mkdir(out.as_view(), PRIVATE_DIR_MODE).is_ok(), "out"
+    let to: String = remote(out.as_view())
+    let up: [2]StrView = [tree.as_view(), to.as_view()]
+    let flags: [1]StrView = ["-r"]
+    let uploaded: Captured = run_scp(@fx, @flags, @up)
+    assert uploaded.status.exit_code == 0, "the tree uploads"
+    let up_deep: String = path_join(out.as_view(), "tree/inner/b.txt")
+    assert text_of(up_deep.as_view()).as_view().eq("deep\n"), "the nested file arrived"
+    let back: String = path_join(fx.dir.as_view(), "back")
+    let from: String = remote(tree.as_view())
+    let down: [2]StrView = [from.as_view(), back.as_view()]
+    let downloaded: Captured = run_scp(@fx, @flags, @down)
+    assert downloaded.status.exit_code == 0, "the tree downloads"
+    let down_deep: String = path_join(back.as_view(), "inner/b.txt")
+    assert text_of(down_deep.as_view()).as_view().eq("deep\n"), "the nested file came back"
+    let down_top: String = path_join(back.as_view(), "a.txt")
+    assert text_of(down_top.as_view()).as_view().eq("top\n"), "the top file came back"
+    0
+
+[[test]]
+fn test_scp_a_missing_remote_file_exits_1_and_says_so() -> i32
+    let fx: Fixture = match fixture_or_skip("scp_missing")
+        Some(value) => value
+        None => return SKIP_STATUS
+    let source: String = path_join(fx.dir.as_view(), "nope.txt")
+    let target: String = path_join(fx.dir.as_view(), "never.txt")
+    let from: String = remote(source.as_view())
+    let paths: [2]StrView = [from.as_view(), target.as_view()]
+    let run: Captured = run_scp(@fx, span_empty<StrView>(), @paths)
+    assert run.status.exit_code == EXIT_FAILED, "exit 1"
+    assert scp_said(@run, "No such file"), "the remote's message reaches the user"
+    assert not path_exists(target.as_view()), "nothing was created"
+    0
+
+[[test]]
+fn test_scp_refuses_a_directory_without_r() -> i32
+    let fx: Fixture = match fixture_or_skip("scp_no_r")
+        Some(value) => value
+        None => return SKIP_STATUS
+    let to: String = remote(fx.dir.as_view())
+    let paths: [2]StrView = [fx.dir.as_view(), to.as_view()]
+    let run: Captured = run_scp(@fx, span_empty<StrView>(), @paths)
+    assert run.status.exit_code == EXIT_FAILED, "exit 1"
+    assert scp_said(@run, "not a regular file"), "says why"
+    0

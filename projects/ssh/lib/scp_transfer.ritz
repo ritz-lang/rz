@@ -1,0 +1,453 @@
+# projects/ssh/lib/scp_transfer.ritz - scp transfers between local files and a channel
+#
+# `Transfer` is what both binaries run on the session channel: an Upload
+# reads local files and speaks the source half of the scp protocol to the
+# remote `scp -t`; a Download is the sink for the remote `scp -f` and writes
+# what arrives. The engine owns no socket. The binary's loop hands it what
+# the channel delivered (`on_data`) and calls `pump` after every wake-up, so
+# a large upload waits in the file, not in memory, while the peer's window
+# is full (the same rule as ssh's stdin, lib/input.ritz).
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, fd_open }
+import ritzlib.fs { access, file_size, is_dir, is_file, list_dir, mkdir, path_basename, path_join }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import ssh.connection { ChannelId, Connection, ConnectionError }
+import ssh.scp {
+    Header, Reply, ReplyReader, ScpError, Sink, SinkEvent, header_line, status_line
+}
+
+const CHUNK: i64 = 32768
+const DEFAULT_FILE_MODE: i64 = 420
+const EXECUTABLE_FILE_MODE: i64 = 493
+const DEFAULT_DIR_MODE: i64 = 493
+const PERMISSION_BITS: i64 = 511
+const OWNER_RWX: i64 = 448
+const NUL: u8 = 0
+const ACCESS_EXECUTE: i32 = 1
+
+# Why a transfer stopped.
+pub enum TransferError
+    Channel(ConnectionError)
+    Protocol(ScpError)
+
+impl TransferError
+    pub fn describe(self: TransferError) -> String
+        match self
+            Channel(e) =>
+                var out: String = string_new()
+                format_into(@&out, "{e.describe()}")
+                out
+            Protocol(e) => e.describe()
+
+# What an upload is waiting for.
+enum UploadState
+    AwaitStart              # the remote sink's first OK
+    Ready                   # nothing outstanding: send the next header
+    AwaitHeader(bool)       # the answer to a header; true for a directory
+    Streaming(i64)          # file bytes left to send
+    AwaitFileEnd
+    AwaitEndDir
+    Done
+
+# One directory being sent: what it holds and how far along.
+struct DirFrame
+    path: String
+    names: Vec<String>
+    next: i64
+
+# Sends local files and directories to a remote `scp -t`.
+pub struct Upload
+    recursive: bool
+    paths: Vec<String>      # the command-line sources, in order
+    next_path: i64
+    frames: Vec<DirFrame>
+    state: UploadState
+    file: Option<Fd>        # the file being streamed
+    size: i64               # its size, from the header just sent
+    entered: Vec<DirFrame>  # the directory whose header was just sent, until answered
+    replies: ReplyReader
+    failures: i64
+
+# Receives what a remote `scp -f` sends into local files.
+pub struct Download
+    destination: String
+    into_dir: bool          # the destination is a directory: names go inside
+    sink: Sink
+    dirs: Vec<String>       # the directories entered, innermost last
+    file: Option<Fd>
+    failures: i64
+
+# Which way a transfer goes.
+enum Direction
+    Idle                    # no transfer: the session is a plain command
+    Up
+    Down
+
+# The transfer a binary runs: one of the two, the other left empty, or
+# neither (`Transfer.none`) for a session that is not a transfer.
+pub struct Transfer
+    direction: Direction
+    up: Upload
+    down: Download
+
+# Say what failed locally, in scp's words, on stderr.
+fn complain(path: StrView, why: StrView)
+    eprint("scp: {path}: {why}\n")
+
+impl Transfer
+    # No transfer: every method does nothing, `active` is false.
+    pub fn none() -> Transfer
+        Transfer { direction: Direction.Idle, up: Upload.empty(), down: Download.empty() }
+
+    # True for an upload or a download.
+    pub fn active(self: @Transfer) -> bool
+        match self.direction
+            Idle => false
+            Up => true
+            Down => true
+
+    # Send `paths` to the remote sink.
+    pub fn upload(paths: Vec<String>, recursive: bool) -> Transfer
+        Transfer {
+            direction: Direction.Up,
+            up: Upload {
+                recursive: recursive,
+                paths: paths,
+                next_path: 0,
+                frames: vec_new<DirFrame>(),
+                state: UploadState.AwaitStart,
+                file: None,
+                size: 0,
+                entered: vec_new<DirFrame>(),
+                replies: ReplyReader.new(),
+                failures: 0
+            },
+            down: Download.empty()
+        }
+
+    # Receive from the remote source into `destination`.
+    pub fn download(destination: String, recursive: bool) -> Transfer
+        let into_dir: bool = is_dir(destination.as_view())
+        Transfer {
+            direction: Direction.Down,
+            up: Upload.empty(),
+            down: Download {
+                destination: destination,
+                into_dir: into_dir,
+                sink: Sink.new(recursive),
+                dirs: vec_new<String>(),
+                file: None,
+                failures: 0
+            }
+        }
+
+    # Start: a download tells the source to begin.
+    pub fn start(self: @&Transfer, channels: @&Connection,
+                 channel: ChannelId) -> Result<(), TransferError>
+        match self.direction
+            Idle => Ok(())
+            Up => Ok(())
+            Down => self.down.send_replies(channels, channel)
+
+    # Take what the channel delivered and act on it.
+    pub fn on_data(self: @&Transfer, channels: @&Connection, channel: ChannelId,
+                   data: [u8]) -> Result<(), TransferError>
+        match self.direction
+            Idle => Ok(())
+            Up =>
+                match self.up.replies.feed(data)
+                    Ok(_) => pass
+                    Err(e) => return Err(TransferError.Protocol(e))
+                self.up.advance(channels, channel)
+            Down => self.down.take(channels, channel, data)
+
+    # Send what the peer's window now admits.
+    pub fn pump(self: @&Transfer, channels: @&Connection,
+                channel: ChannelId) -> Result<(), TransferError>
+        match self.direction
+            Idle => Ok(())
+            Up => self.up.advance(channels, channel)
+            Down => Ok(())
+
+    # True once everything was sent and acknowledged, or for a download
+    # when nothing is half written.
+    pub fn complete(self: @Transfer) -> bool
+        match self.direction
+            Idle => true
+            Up =>
+                match self.up.state
+                    Done => true
+                    _ => false
+            Down => self.down.file.is_none() and self.down.dirs.len() == 0
+
+    # How many files or directories could not be transferred.
+    pub fn failures(self: @Transfer) -> i64
+        match self.direction
+            Idle => 0
+            Up => self.up.failures
+            Down => self.down.failures
+
+impl Upload
+    fn empty() -> Upload
+        Upload {
+            recursive: false,
+            paths: vec_new<String>(),
+            next_path: 0,
+            frames: vec_new<DirFrame>(),
+            state: UploadState.Done,
+            file: None,
+            size: 0,
+            entered: vec_new<DirFrame>(),
+            replies: ReplyReader.new(),
+            failures: 0
+        }
+
+    fn advance(self: @&Upload, channels: @&Connection,
+               channel: ChannelId) -> Result<(), TransferError>
+        loop
+            match self.state
+                Done => return Ok(())
+                Streaming(left) =>
+                    if channels.unsent(channel).unwrap_or(0) > 0
+                        return Ok(())
+                    self.stream(channels, channel, left)?
+                Ready => self.begin_next(channels, channel)?
+                _ =>
+                    match self.replies.next()
+                        Some(reply) => self.on_reply(reply)
+                        None => return Ok(())
+
+    fn on_reply(self: @&Upload, reply: Reply)
+        match reply
+            Accepted =>
+                match self.state
+                    AwaitHeader(is_dir) =>
+                        if is_dir
+                            if self.entered.len() > 0
+                                self.frames.push(self.entered.pop())
+                            self.state = UploadState.Ready
+                        else
+                            self.state = UploadState.Streaming(self.size)
+                    _ => self.state = UploadState.Ready
+            Warned(text) =>
+                eprint("scp: {text.as_view()}\n")
+                self.failures += 1
+                self.close_file()
+                self.entered.clear()
+                self.state = UploadState.Ready
+
+    # Send the header of the next file or directory, or the end of the
+    # current directory, or finish.
+    fn begin_next(self: @&Upload, channels: @&Connection,
+                  channel: ChannelId) -> Result<(), TransferError>
+        if self.frames.len() > 0
+            let top: i64 = self.frames.len() - 1
+            if self.frames[top].next >= self.frames[top].names.len()
+                self.frames.pop()
+                self.state = UploadState.AwaitEndDir
+                return send(channels, channel, "E\n".as_bytes())
+            let path: String = path_join(self.frames[top].path.as_view(),
+                                         self.frames[top].names[self.frames[top].next].as_view())
+            self.frames[top].next += 1
+            return self.begin_entry(channels, channel, path.as_view())
+        if self.next_path >= self.paths.len()
+            self.state = UploadState.Done
+            return match channels.send_eof(channel)
+                Ok(_) => Ok(())
+                Err(e) => Err(TransferError.Channel(e))
+        let path: String = self.paths[self.next_path].clone()
+        self.next_path += 1
+        self.begin_entry(channels, channel, path.as_view())
+
+    # Announce `path`, or say why it cannot be sent and stay Ready.
+    fn begin_entry(self: @&Upload, channels: @&Connection, channel: ChannelId,
+                   path: StrView) -> Result<(), TransferError>
+        let name: StrView = path_basename(path)
+        if is_dir(path)
+            if not self.recursive
+                complain(path, "not a regular file")
+                self.failures += 1
+                return Ok(())
+            let names: Vec<String> = match list_dir(path)
+                Ok(found) => found
+                Err(e) =>
+                    complain(path, e.message())
+                    self.failures += 1
+                    return Ok(())
+            self.entered.push(DirFrame { path: string_from(path), names: names, next: 0 })
+            self.state = UploadState.AwaitHeader(true)
+            let line: String = header_line(true, DEFAULT_DIR_MODE, 0, name)
+            return send(channels, channel, line.as_view().as_bytes())
+        if not is_file(path)
+            complain(path, "not a regular file")
+            self.failures += 1
+            return Ok(())
+        let size: i64 = match file_size(path)
+            Ok(n) => n
+            Err(e) =>
+                complain(path, e.message())
+                self.failures += 1
+                return Ok(())
+        match fd_open(path, O_RDONLY, 0)
+            Ok(fd) => self.file = Some(fd)
+            Err(e) =>
+                complain(path, e.message())
+                self.failures += 1
+                return Ok(())
+        self.size = size
+        self.state = UploadState.AwaitHeader(false)
+        let executable: bool = access(path, ACCESS_EXECUTE).is_ok()
+        let mode: i64 = if executable then EXECUTABLE_FILE_MODE else DEFAULT_FILE_MODE
+        let line: String = header_line(false, mode, size, name)
+        send(channels, channel, line.as_view().as_bytes())
+
+    # Send one chunk of the open file, or its closing NUL once all of it
+    # went. A file that shrinks or fails to read is padded with zeros to the
+    # size already announced.
+    fn stream(self: @&Upload, channels: @&Connection, channel: ChannelId,
+              left: i64) -> Result<(), TransferError>
+        if left == 0
+            self.close_file()
+            self.state = UploadState.AwaitFileEnd
+            var end: [1]u8 = [NUL]
+            return send(channels, channel, @end)
+        let want: i64 = if left < CHUNK then left else CHUNK
+        var buf: Vec<u8> = vec_zeroed<u8>(want)
+        var got: i64 = 0
+        match self.file
+            Some(fd) =>
+                match fd.read(span_from_vec<u8>(@buf))
+                    Ok(n) => got = n
+                    Err(_) => pass
+            None => pass
+        if got == 0
+            complain("local file", "it ended early; the rest is sent as zeros")
+            self.failures += 1
+            got = want
+        self.state = UploadState.Streaming(left - got)
+        send(channels, channel, span_from_vec<u8>(@buf).slice(0, got))
+
+    fn close_file(self: @&Upload)
+        match self.file
+            Some(fd) =>
+                var open: Fd = fd
+                match open.close()
+                    Ok(_) => pass
+                    Err(_) => pass
+            None => pass
+        self.file = None
+
+fn send(channels: @&Connection, channel: ChannelId, data: [u8]) -> Result<(), TransferError>
+    match channels.write(channel, data)
+        Ok(_) => Ok(())
+        Err(e) => Err(TransferError.Channel(e))
+
+impl Download
+    fn empty() -> Download
+        Download {
+            destination: string_new(),
+            into_dir: false,
+            sink: Sink.new(false),
+            dirs: vec_new<String>(),
+            file: None,
+            failures: 0
+        }
+
+    # Send the status bytes the sink has queued.
+    fn send_replies(self: @&Download, channels: @&Connection,
+                    channel: ChannelId) -> Result<(), TransferError>
+        let replies: Vec<u8> = self.sink.take_replies()
+        if replies.len() == 0
+            return Ok(())
+        send(channels, channel, span_from_vec<u8>(@replies))
+
+    fn take(self: @&Download, channels: @&Connection, channel: ChannelId,
+            data: [u8]) -> Result<(), TransferError>
+        match self.sink.feed(data)
+            Ok(_) => pass
+            Err(e) => return Err(TransferError.Protocol(e))
+        self.drain()?
+        self.send_replies(channels, channel)
+
+    fn drain(self: @&Download) -> Result<(), TransferError>
+        loop
+            let event: SinkEvent = match self.sink.next()
+                Some(value) => value
+                None => return Ok(())
+            match event
+                File(header) => self.on_file(header)?
+                Dir(header) => self.on_dir(header)?
+                Data(bytes) => self.write_bytes(span_from_vec<u8>(@bytes))
+                FileEnd => self.close_file()
+                EndDir => self.dirs.pop()
+                Warning(text) =>
+                    eprint("scp: {text.as_view()}\n")
+                    self.failures += 1
+
+    # Where an entry called `name` goes.
+    fn target_for(self: @Download, name: StrView) -> String
+        if self.dirs.len() > 0
+            return path_join(self.dirs[self.dirs.len() - 1].as_view(), name)
+        if self.into_dir
+            return path_join(self.destination.as_view(), name)
+        self.destination.clone()
+
+    fn refuse(self: @&Download, path: StrView, why: StrView) -> Result<(), TransferError>
+        complain(path, why)
+        self.failures += 1
+        var text: String = string_new()
+        format_into(@&text, "{path}: {why}")
+        match self.sink.refuse(text.as_view())
+            Ok(_) => Ok(())
+            Err(e) => Err(TransferError.Protocol(e))
+
+    fn on_file(self: @&Download, header: Header) -> Result<(), TransferError>
+        let path: String = self.target_for(header.name.as_view())
+        if is_dir(path.as_view())
+            return self.refuse(path.as_view(), "Is a directory")
+        let flags: i32 = O_WRONLY | O_CREAT | O_TRUNC
+        match fd_open(path.as_view(), flags, (header.mode & PERMISSION_BITS) as i32)
+            Ok(fd) => self.file = Some(fd)
+            Err(e) => return self.refuse(path.as_view(), e.message())
+        match self.sink.accept()
+            Ok(_) => Ok(())
+            Err(e) => Err(TransferError.Protocol(e))
+
+    fn on_dir(self: @&Download, header: Header) -> Result<(), TransferError>
+        let path: String = self.target_for(header.name.as_view())
+        if not is_dir(path.as_view())
+            match mkdir(path.as_view(), ((header.mode | OWNER_RWX) & PERMISSION_BITS) as i32)
+                Ok(_) => pass
+                Err(e) => return self.refuse(path.as_view(), e.message())
+        self.dirs.push(path)
+        match self.sink.accept()
+            Ok(_) => Ok(())
+            Err(e) => Err(TransferError.Protocol(e))
+
+    fn write_bytes(self: @&Download, data: [u8])
+        match self.file
+            Some(fd) =>
+                match fd.write_all(data)
+                    Ok(_) => pass
+                    Err(e) =>
+                        complain("local file", e.message())
+                        self.failures += 1
+                        self.close_file()
+            None => pass
+
+    fn close_file(self: @&Download)
+        match self.file
+            Some(fd) =>
+                var open: Fd = fd
+                match open.close()
+                    Ok(_) => pass
+                    Err(_) => pass
+            None => pass
+        self.file = None

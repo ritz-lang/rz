@@ -212,12 +212,12 @@ os_out_build
 NIC_DEV="virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on"
 
 # The user's tools: each must reach the initramfs as /bin/<tool>.
-SHIPPED_TOOLS="rz ssh ssh-keygen deckard grab"
+SHIPPED_TOOLS="rz ssh scp ssh-keygen deckard grab"
 
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/prism_demo.elf" "$INITRAMFS_BIN/prism_session.elf" \
          "$INITRAMFS_BIN/prismd.elf" "$INITRAMFS_BIN/prism_client.elf" \
-         "$INITRAMFS_BIN/rz.elf" "$INITRAMFS_BIN/ssh.elf" "$INITRAMFS_BIN/ssh-keygen.elf" \
+         "$INITRAMFS_BIN/rz.elf" "$INITRAMFS_BIN/ssh.elf" "$INITRAMFS_BIN/scp.elf" "$INITRAMFS_BIN/ssh-keygen.elf" \
          "$INITRAMFS_BIN/deckard.elf" "$INITRAMFS_BIN/grab.elf" \
          "$INITRAMFS_BIN/prismterm.elf" "$INITRAMFS_BIN/prism-session.elf" \
          "$INITRAMFS_BIN/prism-greeter.elf"; do
@@ -843,9 +843,9 @@ stage_serial() {
     if [ ! -f "$log" ]; then
         echo "FAIL: the serial-file boot wrote no serial log" >&2
         rc=1
-    elif grep -aqE 'rz 0\.1\.0|[Uu]sage: (ssh|ssh-keygen|deckard|grab)\b|\[init_prism\] /bin/(rz|ssh|ssh-keygen|deckard|grab) ' "$log"; then
+    elif grep -aqE 'rz 0\.1\.0|[Uu]sage: (ssh|scp|ssh-keygen|deckard|grab)\b|\[init_prism\] /bin/(rz|ssh|scp|ssh-keygen|deckard|grab) ' "$log"; then
         echo "FAIL: init ran a program besides the session at boot:" >&2
-        grep -aE 'rz 0\.1\.0|[Uu]sage: (ssh|ssh-keygen|deckard|grab)\b|\[init_prism\] /bin/(rz|ssh|ssh-keygen|deckard|grab) ' "$log" \
+        grep -aE 'rz 0\.1\.0|[Uu]sage: (ssh|scp|ssh-keygen|deckard|grab)\b|\[init_prism\] /bin/(rz|ssh|scp|ssh-keygen|deckard|grab) ' "$log" \
             | sed 's/^/  serial: /' >&2
         rc=1
     fi
@@ -853,7 +853,7 @@ stage_serial() {
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: a wrong password was denied, harland logged in, exit logged out, and the login came back in the same process (pid $(login_pids "$log" | head -1))"
     echo "PASS: Alt+Tab repaints only the two rims"
-    echo "PASS: rz, ssh, ssh-keygen, deckard and grab are in the initramfs; init ran none at boot"
+    echo "PASS: rz, ssh, scp, ssh-keygen, deckard and grab are in the initramfs; init ran none at boot"
     echo "Indium first frame, serial file: $(frame_time "$out")s"
 }
 

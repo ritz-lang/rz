@@ -1,0 +1,91 @@
+# harland_client.ritz - what the Harland `ssh` and `scp` share
+#
+# The CSPRNG, the key files named by -i, and a TCP connection to a host: the
+# name resolved through the resolver capability, the first IPv4 address
+# preferred, the stream made through netd. Each failure is said on stderr
+# under the caller's program name and ends in None.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprints }
+import ritzlib.net_addr { IpAddr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import cryptosec.crypto_error { CryptoError }
+import cryptosec.random { random_bytes }
+
+import ssh.driver { load_identity }
+import ssh.transport { Rng }
+import ssh.userauth { AuthIdentity, merge_identities }
+
+import libnet.resolve_client { resolve }
+import libnet.session { Session }
+
+import ssh_harland_net { HarlandSocket, connect, net_init, wait_for_service }
+import ssh_harland_tty { ConsoleTty }
+
+# The Harland CSPRNG (getrandom, the kernel's ChaCha20).
+pub struct HarlandRng
+
+impl Rng for HarlandRng
+    fn fill(self: @&HarlandRng, buf: [u8]) -> Result<(), CryptoError>
+        if random_bytes(buf.ptr, buf.len as u64) == 0
+            return Ok(())
+        Err(CryptoError.RandomFailed)
+
+# The first IPv4 address in `addrs`, else the first IPv6 one, as a socket
+# address on `port`.
+fn socket_address(addrs: @Vec<IpAddr>, port: i64) -> Option<SocketAddr>
+    var fallback: Option<IpAddr> = None
+    for i in 0..addrs.len()
+        let ip: IpAddr = addrs[i]
+        match ip
+            V4(_) => return Some(SocketAddr.new(ip, port as u16))
+            V6(_) =>
+                if fallback.is_none()
+                    fallback = Some(ip)
+    match fallback
+        Some(ip) => Some(SocketAddr.new(ip, port as u16))
+        None => None
+
+# The identities in the key files `paths` name. A key file has to exist in
+# the image: without HOME there is no default ~/.ssh/id_ed25519.
+pub fn load_identities(program: StrView, tty: @&ConsoleTty,
+                       paths: @Vec<StrView>) -> Vec<AuthIdentity>
+    var file_keys: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    for i in 0..paths.len()
+        let path: StrView = paths[i]
+        match load_identity(tty, path, "")
+            Some(identity) => file_keys.push(identity)
+            None => eprint("{program}: cannot use the identity file {path}\n")
+    merge_identities(vec_new<AuthIdentity>(), file_keys, false)
+
+# A TCP connection to `host` on `port`.
+pub fn dial(program: StrView, host: StrView, port: i64) -> Option<HarlandSocket>
+    if not wait_for_service()
+        eprint("{program}: no network service\n")
+        return None
+    let session: Session = match Session.attach()
+        Ok(value) => value
+        Err(error) =>
+            eprint("{program}: cannot attach to the network service: {error.message()}\n")
+            return None
+    net_init(@session)
+    let resolved: Vec<IpAddr> = match resolve(host)
+        Ok(value) => value
+        Err(error) =>
+            let text: String = error.describe()
+            eprint("{program}: cannot resolve the host: {text.as_view()}\n")
+            return None
+    let addr: SocketAddr = match socket_address(@resolved, port)
+        Some(value) => value
+        None =>
+            eprint("{program}: the host resolved to no address\n")
+            return None
+    match connect(@session, addr)
+        Ok(socket) => Some(socket)
+        Err(error) =>
+            eprint("{program}: cannot connect: {error.message()}\n")
+            None

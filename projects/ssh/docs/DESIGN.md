@@ -129,6 +129,34 @@ packets to it once userauth succeeds.
   that wants a reply gets `REQUEST_FAILURE`. A channel the server opens
   towards us is refused.
 
+## 1a. scp
+
+`scp` runs `scp -t` (an upload) or `scp -f` (a download) on the server over
+the same exec channel `ssh host command` uses, and speaks the legacy scp
+protocol (RFC 4254 carries it; OpenSSH documents it in `scp.c`). The
+protocol is a lock-step exchange of control lines (`C0644 5 name`,
+`D0755 0 name`, `E`) and file bytes, each answered by a status byte: 0 for
+yes, 1 or 2 plus a message line for a warning or a fatal error.
+
+- `scp.ritz` is the sans-IO codec: `Sink` (the receiving end, which holds a
+  header until the caller accepts or refuses it), `ReplyReader` (what a
+  sender is told back), the header formatter and the remote command line.
+- `scp_transfer.ritz` is the engine both binaries run: an `Upload` reads
+  local files and sends a chunk only when nothing it wrote still waits for
+  the peer's window; a `Download` writes what arrives. It does only file I/O
+  through ritzlib, so it is the same on Linux and Harland.
+- `scp_cli.ritz` parses `[-P port] [-i key] [-o option] [-r] [-q] [-v]
+  source... target` and the `[user@]host:path` ends.
+- The hosted `scp` shares `remote.ritz` with `ssh` (known_hosts, agent, key
+  files, config); `scp.harland` shares `lib/driver.ritz` with the Harland
+  `ssh` (`-i` keys, any host key accepted, no `-o`).
+
+A hostile server is held to the directory the user named: a name that holds
+a slash, or is `.` or `..`, ends the transfer, a status message's control
+bytes are replaced before they are printed, and a control line is capped at
+4 KiB. The exit code is the remote scp's, or 1 when it was happy but a file
+was skipped or the stream ended mid-file.
+
 ## 2. Platform traits
 
 Five traits isolate the platform, plus a sixth for the local authentication
@@ -315,6 +343,6 @@ a malicious server. They are not assumed to control the client's machine.
 - SSH **server** (no listening side).
 - **Agent server** (`SSH_AUTH_SOCK` serving) and agent forwarding.
 - **Port forwarding**: `direct-tcpip`, `tcpip-forward`, remote forwarding.
-- **scp / sftp** (later epics).
+- **sftp** and the SFTP subsystem. `scp` speaks the legacy protocol (§1a); `-p` (preserved times), `-3`, `-l`, `-S` and remote-to-remote copies are not offered.
 - **Post-quantum KEX** `mlkem768x25519-sha256` (its own later card).
 - **zlib compression**.

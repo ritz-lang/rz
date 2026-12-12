@@ -1,0 +1,194 @@
+# projects/ssh/lib/scp_cli.ritz - the `scp` command line
+#
+#   scp [-P port] [-i key] [-o option] [-r] [-q] [-v] source... target
+#
+# One end is `[user@]host:path` and the other local: files go to the remote
+# (an upload, several sources allowed) or come from it (a download, several
+# remote paths on the same host). A path with a colon before its first slash
+# is remote, as in OpenSSH; `./a:b` is local. Nothing here touches the
+# network or the disk.
+
+import ritzlib.argspec { ARGS_UNLIMITED, ArgSpec, ParsedArgs, argspec_new }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import ssh.scp { Role, remote_command }
+import ssh.scp_transfer { Transfer }
+
+const HIGHEST_PORT: i64 = 65535
+const HOME_PATH: StrView = "."
+
+# Why a command line is not a transfer.
+pub enum ScpCliError
+    NoRemoteEnd             # every path is local
+    RemoteToRemote          # a remote source for a remote target
+    MixedHosts              # remote sources on different hosts or users
+    EmptyHost(StrView)      # the path as given
+    BadPort(StrView)
+
+impl ScpCliError
+    pub fn describe(self: ScpCliError) -> String
+        var out: String = string_new()
+        match self
+            NoRemoteEnd => format_into(@&out, "one of the paths must be [user@]host:path")
+            RemoteToRemote =>
+                format_into(@&out, "copying between two remote hosts is not supported")
+            MixedHosts => format_into(@&out, "all remote sources must be on the same host and user")
+            EmptyHost(text) => format_into(@&out, "no host in '{text}'")
+            BadPort(text) => format_into(@&out, "Bad port '{text}'")
+        out
+
+# `[user@]host:path`, viewing the command line.
+struct RemoteSpec
+    user: Option<StrView>
+    host: StrView
+    path: StrView
+
+# Which way the files go.
+pub enum ScpDirection
+    Up
+    Down
+
+# One `scp` invocation. Text views main's arguments.
+pub struct ScpPlan
+    direction: ScpDirection
+    user: Option<StrView>
+    host: StrView
+    port: Option<i64>
+    identity_files: Vec<StrView>
+    settings: Vec<StrView>          # each -o, unread
+    verbosity: i64
+    recursive: bool
+    quiet: bool
+    remote_paths: Vec<StrView>      # the paths on the remote host
+    local_paths: Vec<StrView>       # an upload's sources, or a download's target
+
+# The `scp` argument spec; a `help` switch asks for `print_help`.
+pub fn scp_spec() -> ArgSpec
+    var spec: ArgSpec = argspec_new("scp", "Copy files to or from a remote host over ssh.")
+    spec.option('P', "", "PORT", "Port to connect to", None)
+    spec.option('i', "", "FILE", "Identity (private key) file; repeatable", None)
+    spec.option('o', "", "OPTION", "An ssh_config option, as Keyword=Value; repeatable", None)
+    spec.switch('r', "", "Copy directories recursively")
+    spec.switch('q', "", "Say nothing but errors")
+    spec.switch('v', "", "Verbose; repeat for more")
+    spec.switch('h', "help", "Print this help")
+    spec.positionals("SOURCE... TARGET", "[user@]host:path and local paths", 2, ARGS_UNLIMITED)
+    spec
+
+# The remote end `text` names, or None for a local path.
+fn split_remote(text: StrView) -> Option<RemoteSpec>
+    var user: Option<StrView> = None
+    var rest: StrView = text
+    let at: i64 = text.find_byte('@')
+    if at < text.len and at < text.find_byte('/')
+        user = Some(text.take(at))
+        rest = text.skip(at + 1)
+    var host: StrView = rest
+    var path: StrView = rest
+    if rest.starts_with("[")
+        let close: i64 = rest.find_byte(']')
+        if close + 1 >= rest.len or rest.get(close + 1) != ':'
+            return None
+        host = rest.slice(1, close)
+        path = rest.skip(close + 2)
+    else
+        let colon: i64 = rest.find_byte(':')
+        if colon >= rest.len or rest.find_byte('/') < colon
+            return None
+        host = rest.take(colon)
+        path = rest.skip(colon + 1)
+    if path.len == 0
+        path = HOME_PATH
+    Some(RemoteSpec { user: user, host: host, path: path })
+
+fn same_user(a: Option<StrView>, b: Option<StrView>) -> bool
+    match a
+        Some(x) =>
+            match b
+                Some(y) => x.eq(y)
+                None => false
+        None => b.is_none()
+
+fn parse_port(text: StrView) -> Result<i64, ScpCliError>
+    match text.parse_i64()
+        Some(n) =>
+            if n < 1 or n > HIGHEST_PORT
+                return Err(ScpCliError.BadPort(text))
+            Ok(n)
+        None => Err(ScpCliError.BadPort(text))
+
+impl ScpPlan
+    # The plan a parsed `scp_spec` command line describes.
+    pub fn from_args(p: @ParsedArgs) -> Result<ScpPlan, ScpCliError>
+        let words: [StrView] = p.positionals()
+        let target: StrView = words[words.len - 1]
+        let port: Option<i64> = match p.value("P")
+            Some(text) => Some(parse_port(text)?)
+            None => None
+        var plan: ScpPlan = ScpPlan {
+            direction: ScpDirection.Up,
+            user: None,
+            host: "",
+            port: port,
+            identity_files: p.values("i"),
+            settings: p.values("o"),
+            verbosity: p.count("v"),
+            recursive: p.switch("r"),
+            quiet: p.switch("q"),
+            remote_paths: vec_new<StrView>(),
+            local_paths: vec_new<StrView>()
+        }
+        match split_remote(target)
+            Some(end) =>
+                plan.direction = ScpDirection.Up
+                plan.set_end(end)?
+                plan.remote_paths.push(end.path)
+                for i in 0..words.len - 1
+                    if split_remote(words[i]).is_some()
+                        return Err(ScpCliError.RemoteToRemote)
+                    plan.local_paths.push(words[i])
+            None =>
+                plan.direction = ScpDirection.Down
+                plan.local_paths.push(target)
+                for i in 0..words.len - 1
+                    match split_remote(words[i])
+                        Some(end) =>
+                            if i == 0
+                                plan.set_end(end)?
+                            else if not end.host.eq(plan.host) or not same_user(end.user, plan.user)
+                                return Err(ScpCliError.MixedHosts)
+                            plan.remote_paths.push(end.path)
+                        None => return Err(ScpCliError.NoRemoteEnd)
+        Ok(plan)
+
+    fn set_end(self: @&ScpPlan, end: RemoteSpec) -> Result<(), ScpCliError>
+        if end.host.len == 0
+            return Err(ScpCliError.EmptyHost(end.host))
+        self.user = end.user
+        self.host = end.host
+        Ok(())
+
+    # The transfer that moves the files: an upload of the local sources, or
+    # a download into the one local target.
+    pub fn transfer(self: @ScpPlan) -> Transfer
+        match self.direction
+            Up =>
+                var paths: Vec<String> = vec_new<String>()
+                for i in 0..self.local_paths.len()
+                    paths.push(string_from(self.local_paths[i]))
+                Transfer.upload(paths, self.recursive)
+            Down => Transfer.download(string_from(self.local_paths[0]), self.recursive)
+
+    # The command to run on the remote host.
+    pub fn command(self: @ScpPlan) -> String
+        let into_dir: bool = self.local_paths.len() > 1
+        match self.direction
+            Up => remote_command(Role.Sink, self.recursive, into_dir,
+                                 span_from_vec<StrView>(@self.remote_paths))
+            Down => remote_command(Role.Source, self.recursive, false,
+                                   span_from_vec<StrView>(@self.remote_paths))

@@ -29,7 +29,7 @@ What the ticket asks for, and what these pin:
     (projects/indium/tools/prism_session.py): splash, login for harland,
     then a terminal that runs echo, then /bin/prism_demo, whose frame owns
     the screen until the next key (AGAST #5444). init starts the session
-    and runs no other program: rz, ssh, ssh-keygen, deckard and grab are in
+    and runs no other program: rz, ssh, scp, ssh-keygen, deckard and grab are in
     the initramfs, the shell runs their help, and the serial-file boot's log
     carries none of their output.
   * the boot's GOP mode is 1600x900 (AGAST #5459): QEMU advertises it in
@@ -649,7 +649,7 @@ def test_init_prism_starts_the_session_and_runs_no_tool():
     """init starts the session and nothing else: no boot-time run of a
     shipped tool, whose output would land on COM1 or delay the first frame."""
     module = INIT.read_text()
-    for tool in ("/bin/rz", "/bin/ssh", "/bin/ssh-keygen", "/bin/deckard", "/bin/grab"):
+    for tool in ("/bin/rz", "/bin/ssh", "/bin/scp", "/bin/ssh-keygen", "/bin/deckard", "/bin/grab"):
         assert f'"{tool}"' not in module, tool
     for gone in ("print_version", "probe(", '"--version"', '"--help"'):
         assert gone not in module, gone
@@ -790,12 +790,12 @@ def test_boot_driver_refuses_a_frame_under_1400x900():
 
 @pytest.mark.unit
 def test_prism_boot_script_proves_the_tools_ship_without_running_at_boot():
-    """The image carries rz, ssh, ssh-keygen, deckard and grab: the boot
+    """The image carries rz, ssh, scp, ssh-keygen, deckard and grab: the boot
     script finds each in the initramfs file list, the shell runs the help of
     deckard, grab and ssh-keygen, and the serial-file boot, which always
     runs, must carry no tool's output."""
     text = BOOT_SCRIPT.read_text()
-    assert 'SHIPPED_TOOLS="rz ssh ssh-keygen deckard grab"' in text, text
+    assert 'SHIPPED_TOOLS="rz ssh scp ssh-keygen deckard grab"' in text, text
     assert 'tar -tf "$WORK/initramfs.tar"' in text, text
     assert 'grep -qxF "./bin/$tool"' in text, text
     for marker in ("TOOL /bin/deckard --help", "TOOL /bin/grab --help", "TOOL /bin/ssh-keygen -h"):

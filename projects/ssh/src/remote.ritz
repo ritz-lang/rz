@@ -1,0 +1,316 @@
+# projects/ssh/src/remote.ritz - reaching a remote host and running a session
+#
+# Wires the sans-IO stack in lib/ to Linux (docs/DESIGN.md) for `ssh` and
+# `scp`: the invocation and its -o options become a Target; connect.ritz resolves and connects and
+# settles the host key; the Client runs the key exchange and authenticates
+# with the agent's keys and the key files, and session.ritz runs the shell or
+# command. The client stops after the key exchange until an unknown host key
+# is settled, so no credential reaches a server the user has not accepted.
+# The exit code is the remote command's; every failure exits 255, as
+# OpenSSH's do. An scp transfer rides the same session channel.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.timer { now_millis }
+import ritzlib.tty { is_terminal }
+
+import ssh.agent { Agent, NoAgent, StreamAgent }
+import ssh.cli { EXIT_CONNECTION_FAILED, Invocation, PtyDecision, SessionKind }
+import ssh.scp_transfer { Transfer }
+import ssh.client { Client, ClientError, ClientEvent, client_new }
+import ssh.config { Config }
+import ssh.target { SYSTEM_CONFIG_DIR, Target, configure }
+import ssh.transport { HostPolicy }
+import ssh.terminal { answer_info_request, ask_password }
+import ssh.userauth { AuthIdentity, AuthOptions, InfoRequest, agent_identities, merge_identities }
+
+import agent_socket { UnixAgentSocket, unix_agent_connect }
+import connect {
+    ConnectError, KnownHosts, SystemRng, load_known_hosts, open_socket,
+    settle_unknown_key, transport_refusal
+}
+import guard { Guarded, guard_terminal }
+import identity { file_identities }
+import session { SessionPlan, run_session }
+import tty { Terminal }
+
+const STDIN: i32 = 0
+const RECV_BYTES: i64 = 16384
+
+# Connect to the invocation's host and run `fixed_plan`, or the session
+# the invocation asks for when there is none, with `transfer` on its channel.
+# Returns the exit code.
+pub fn run_remote(inv: @Invocation, fixed_plan: Option<SessionPlan>,
+                  transfer: @&Transfer) -> i32
+    let home: StrView = match env_get("HOME")
+        Some(value) => value
+        None =>
+            eprint("ssh: HOME is not set\n")
+            return EXIT_CONNECTION_FAILED
+    let local_user: StrView = local_user_name().unwrap_or("")
+    let config: Config = match configure(inv, home, SYSTEM_CONFIG_DIR)
+        Ok(value) => value
+        Err(error) =>
+            eprint("ssh: {error.describe().as_view()}\n")
+            return EXIT_CONNECTION_FAILED
+    let target: Target = Target.of(inv, @config, home, local_user)
+    if target.user.len == 0
+        eprint("ssh: cannot tell the local user: set USER or give -l\n")
+        return EXIT_CONNECTION_FAILED
+    let plan: SessionPlan = match fixed_plan
+        Some(given) => given
+        None => session_plan(inv, @target)
+    if plan.escapes
+        match guard_terminal()
+            Finished(code) => return code
+            RunHere => pass
+    let known: KnownHosts = match load_known_hosts(target.known_hosts.as_view())
+        Ok(value) => value
+        Err(error) => return report(error)
+    let file_keys: Vec<AuthIdentity> = file_identities(@target, home)
+    let socket: Socket = match open_socket(@target)
+        Ok(value) => value
+        Err(error) => return report(error)
+    authenticate(socket, @target, @known, file_keys, @plan, transfer)
+
+
+# The agent at SSH_AUTH_SOCK and the keys it holds.
+struct LocalAgent
+    agent: StreamAgent<UnixAgentSocket>
+    keys: Vec<AuthIdentity>
+
+# The local agent when one answers; None without SSH_AUTH_SOCK, when it
+# cannot be reached, or when it answers badly (said on stderr).
+fn local_agent() -> Option<LocalAgent>
+    let path: StrView = match env_get("SSH_AUTH_SOCK")
+        Some(value) => value
+        None => return None
+    let stream: UnixAgentSocket = match unix_agent_connect(path)
+        Ok(value) => value
+        Err(_) => return None
+    var agent: StreamAgent<UnixAgentSocket> = StreamAgent.new(stream)
+    match agent_identities(@&agent)
+        Ok(keys) => Some(LocalAgent { agent: agent, keys: keys })
+        Err(error) =>
+            eprint("ssh: {error.describe().as_view()}\n")
+            None
+
+# Run the client with the local agent's keys ahead of the key files, or
+# with the key files alone when there is no agent.
+fn authenticate(socket: Socket, target: @Target, known: @KnownHosts,
+                file_keys: Vec<AuthIdentity>, plan: @SessionPlan,
+                transfer: @&Transfer) -> i32
+    match local_agent()
+        Some(local) =>
+            let agent_keys: Vec<AuthIdentity> = local.keys
+            let keys: Vec<AuthIdentity> = merge_identities(agent_keys, file_keys,
+                                                           target.identities_only)
+            run_client(socket, target, known, keys, local.agent, plan, transfer)
+        None =>
+            let keys: Vec<AuthIdentity> = merge_identities(vec_new<AuthIdentity>(), file_keys,
+                                                           target.identities_only)
+            run_client(socket, target, known, keys, NoAgent {}, plan, transfer)
+
+# Print a connection failure; the exit code it means.
+fn report(error: ConnectError) -> i32
+    eprint("{error.describe().as_view()}")
+    EXIT_CONNECTION_FAILED
+
+# Authenticate on one connection, then run the plan's session. Returns the
+# exit code.
+fn run_client<A: Agent>(socket: Socket, target: @Target, known: @KnownHosts,
+                        identities: Vec<AuthIdentity>, agent: A,
+                        plan: @SessionPlan, transfer: @&Transfer) -> i32
+    var connection: Socket = socket
+    defer connection.close()
+    let policy: HostPolicy = HostPolicy.Pinned {
+        host: target.host,
+        port: target.port,
+        entries: @known.parsed.entries
+    }
+    let started: Result<Client<SystemRng, A>, ClientError> = client_new(
+        SystemRng {}, policy, now_millis(), target.user, identities, agent,
+        auth_options(target))
+    var client: Client<SystemRng, A> = match started
+        Ok(value) => value
+        Err(error) => return client_failed(error, target)
+    var methods: String = string_new()
+    var shown: bool = target.verbosity == 0
+    while not client.is_done() and not client.in_session()
+        match step(@&connection, @&client, target, @&methods)
+            Ok(_) => pass
+            Err(code) => return code
+        if not shown
+            shown = show_algorithms(@client)
+    if client.in_session()
+        return run_session(@&connection, @&client, target, plan, transfer)
+    if methods.len() > 0
+        eprint("{target.user}@{target.host}: Permission denied ({methods.as_view()}).\n")
+    else
+        eprint("ssh: authentication did not complete\n")
+    EXIT_CONNECTION_FAILED
+
+# One round: send what the client queued, read what the server sent, run
+# the client over it and act on its events. Err is the exit code to stop
+# with.
+fn step<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A>,
+                  target: @Target, methods: @&String) -> Result<(), i32>
+    send_pending(connection, client, target)?
+    if client.is_done()
+        return Ok(())
+    let received: Vec<u8> = receive(connection, target)?
+    client.feed(span_from_vec<u8>(@received))
+    match client.advance(now_millis())
+        Ok(_) => pass
+        Err(error) => return Err(client_failed(error, target))
+    drain_events(client, target, methods)
+
+fn send_pending<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A>,
+                          target: @Target) -> Result<(), i32>
+    let out: Vec<u8> = match client.take_output()
+        Ok(bytes) => bytes
+        Err(error) => return Err(client_failed(error, target))
+    if out.len() == 0
+        return Ok(())
+    match connection.send_all(span_from_vec<u8>(@out))
+        Ok(_) => Ok(())
+        Err(_) =>
+            eprint("ssh: the connection was lost\n")
+            Err(EXIT_CONNECTION_FAILED)
+
+fn receive(connection: @&Socket, target: @Target) -> Result<Vec<u8>, i32>
+    var buf: Vec<u8> = vec_new<u8>()
+    match connection.recv_into(@&buf, RECV_BYTES)
+        Ok(read) =>
+            if read == 0
+                eprint("Connection closed by {target.host} port {target.port}\n")
+                return Err(EXIT_CONNECTION_FAILED)
+            Ok(buf)
+        Err(_) =>
+            eprint("ssh: the connection was lost\n")
+            Err(EXIT_CONNECTION_FAILED)
+
+# Act on the client's events: settle an unknown host key, print banners,
+# keep the methods a failure offered. Err is the exit code to stop with.
+fn drain_events<A: Agent>(client: @&Client<SystemRng, A>, target: @Target,
+                          methods: @&String) -> Result<(), i32>
+    loop
+        let event: ClientEvent = match client.next_event()
+            Some(value) => value
+            None => return Ok(())
+        match event
+            ClientEvent.HostKeyUnknown(fingerprint, key) =>
+                settle(client, target, fingerprint.as_view(), span_from_vec<u8>(@key))?
+            ClientEvent.Banner(text) => eprint("{text.as_view()}\n")
+            ClientEvent.ServerSigAlgs(_) => pass
+            ClientEvent.Authenticated => pass
+            ClientEvent.Failed(offered, _) => *methods = offered
+            ClientEvent.Channel(_) => pass
+            ClientEvent.PasswordNeeded(retry) =>
+                match answer_password(client, target, retry)
+                    Ok(_) => pass
+                    Err(error) => return Err(client_failed(error, target))
+            ClientEvent.InfoRequest(request) =>
+                match answer_info(client, @request)
+                    Ok(_) => pass
+                    Err(error) => return Err(client_failed(error, target))
+            ClientEvent.Disconnected(_, description) =>
+                eprint("Received disconnect from {target.host} port {target.port}: ")
+                eprint("{description.as_view()}\n")
+                return Err(EXIT_CONNECTION_FAILED)
+
+# Print the negotiated algorithms as `ssh -v` does, once known. True once
+# printed.
+fn show_algorithms<A: Agent>(client: @Client<SystemRng, A>) -> bool
+    match client.algorithms()
+        Some(agreed) =>
+            eprint("debug1: kex: algorithm: {agreed.kex.as_view()}\n")
+            eprint("debug1: kex: host key algorithm: {agreed.host_key.as_view()}\n")
+            eprint("debug1: kex: server->client cipher: {agreed.cipher_s2c.as_view()}\n")
+            eprint("debug1: kex: client->server cipher: {agreed.cipher_c2s.as_view()}\n")
+            true
+        None => false
+
+# The authentication methods and prompting the target allows.
+fn auth_options(target: @Target) -> AuthOptions
+    var options: AuthOptions = AuthOptions.new()
+    match target.preferred_authentications
+        Some(names) => options.set_preferred(names)
+        None => pass
+    options.set_batch_mode(target.batch)
+    match target.password_prompts
+        Some(count) => options.set_password_prompts(count)
+        None => pass
+    options
+
+# Ask the user for the password the server wants, or decline when they
+# cannot be asked.
+fn answer_password<A: Agent>(client: @&Client<SystemRng, A>, target: @Target,
+                             retry: bool) -> Result<(), ClientError>
+    var terminal: Terminal = Terminal {}
+    match ask_password(@&terminal, target.user, target.host, retry)
+        Ok(password) => client.answer_password(password)
+        Err(error) =>
+            eprint("ssh: {error.describe()}\n")
+            client.decline()
+
+# Ask the user each keyboard-interactive prompt, or decline when they cannot
+# be asked.
+fn answer_info<A: Agent>(client: @&Client<SystemRng, A>,
+                         request: @InfoRequest) -> Result<(), ClientError>
+    var terminal: Terminal = Terminal {}
+    match answer_info_request(@&terminal, request)
+        Ok(answers) => client.answer_info(answers)
+        Err(error) =>
+            eprint("ssh: {error.describe()}\n")
+            client.decline()
+
+# Trust or refuse a host key known_hosts does not hold, by the target's
+# policy; the client waits for this before it authenticates.
+fn settle<A: Agent>(client: @&Client<SystemRng, A>, target: @Target,
+                    fingerprint: StrView, key: [u8]) -> Result<(), i32>
+    match settle_unknown_key(target, fingerprint, key)
+        Ok(_) =>
+            match client.trust_host_key()
+                Ok(_) => Ok(())
+                Err(error) => Err(client_failed(error, target))
+        Err(error) =>
+            client.reject_host_key()
+            Err(report(error))
+
+fn client_failed(error: ClientError, target: @Target) -> i32
+    match error
+        Transport(e) => report(transport_refusal(e, target))
+        Userauth(_) => describe_failure(error)
+        NoSessionId | RekeyHostKeyChanged => describe_failure(error)
+        Connection(_) => describe_failure(error)
+
+fn describe_failure(error: ClientError) -> i32
+    eprint("ssh: {error.describe().as_view()}\n")
+    EXIT_CONNECTION_FAILED
+
+# What to run once authenticated, and whether the terminal goes raw: a pty
+# only as `target.tty` decides for this command and this stdin, as OpenSSH.
+fn session_plan(inv: @Invocation, target: @Target) -> SessionPlan
+    let command: Option<String> = inv.command_line()
+    let on_terminal: bool = is_terminal(STDIN)
+    let kind: SessionKind = if command.is_some() then SessionKind.Command else SessionKind.Shell
+    let pty: bool = match target.tty.decide(kind, on_terminal)
+        Allocate => true
+        Skip => false
+        NotATerminal =>
+            eprint("Pseudo-terminal will not be allocated because stdin is not a terminal.\n")
+            false
+    SessionPlan { command: command, pty: pty, escapes: pty and on_terminal }
+
+# The login name of the user running ssh, from the environment.
+fn local_user_name() -> Option<StrView>
+    match env_get("USER")
+        Some(name) => Some(name)
+        None => env_get("LOGNAME")

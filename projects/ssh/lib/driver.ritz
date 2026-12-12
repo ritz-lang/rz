@@ -38,6 +38,7 @@ import ssh.connection.modes { PtyRequest, TermSize, TerminalModes }
 import ssh.console { Console, Typed }
 import ssh.input { ChannelInput, Forwarded }
 import ssh.keyfile { Ed25519Key, KeyFileError, parse_private }
+import ssh.scp_transfer { Transfer }
 import ssh.secret { Secret }
 import ssh.socket { SocketStream, Wake }
 import ssh.terminal { Tty, answer_info_request, ask_password }
@@ -46,6 +47,7 @@ import ssh.userauth { AuthIdentity, AuthOptions, InfoRequest }
 
 pub const EXIT_OK: i32 = 0
 pub const EXIT_USAGE: i32 = 2
+pub const EXIT_TRANSFER_FAILED: i32 = 1
 pub const EXIT_FAIL: i32 = 255
 pub const USAGE: StrView = "usage: ssh [-n] [-p PORT] [-i KEY] [-l USER] [-o OPTION] user@host [command]\n"
 pub const DEFAULT_PORT: i64 = 22
@@ -236,6 +238,7 @@ struct RemoteSession
     took_terminal: bool          # enter_raw has been tried
     input: ChannelInput
     size: TermSize               # the size the server was last told
+    transfer: Transfer           # an scp transfer on the channel, or none
 
 impl RemoteSession
     # Act on one client event: report it, hand a question for the user back
@@ -280,7 +283,9 @@ impl RemoteSession
             OpenFailed(_, _, description) =>
                 eprint("ssh: the server refused the session: {description.as_view()}\n")
                 Session.Finished(EXIT_FAIL)
-            Data(_, data) =>
+            Data(channel, data) =>
+                if self.transfer.active()
+                    return self.hand_over(channels, channel, span_from_vec<u8>(@data))
                 copy_out(fd_stdout().write_all(span_from_vec<u8>(@data)))
             Stderr(_, data) =>
                 copy_out(fd_stderr().write_all(span_from_vec<u8>(@data)))
@@ -290,7 +295,39 @@ impl RemoteSession
                 self.exit_code = status.exit_code()
                 Session.Waiting
             Eof(_) => Session.Waiting
-            Closed(_) => Session.Finished(self.exit_code)
+            Closed(_) => Session.Finished(self.finished_code())
+
+    # What the channel's data means to the transfer: act on it, or end the
+    # session when the transfer cannot go on.
+    fn hand_over(self: @&RemoteSession, channels: @&Connection, channel: ChannelId,
+                 data: [u8]) -> Session
+        match self.transfer.on_data(channels, channel, data)
+            Ok(_) => Session.Waiting
+            Err(error) =>
+                let text: String = error.describe()
+                eprints("scp: {text.as_view()}\n")
+                Session.Finished(EXIT_FAIL)
+
+    # The exit code once the channel closed: the remote command's, or 1 when
+    # the command was happy but the transfer lost a file or stopped early.
+    fn finished_code(self: @RemoteSession) -> i32
+        if self.exit_code == EXIT_OK and self.transfer.active()
+            if self.transfer.failures() > 0 or not self.transfer.complete()
+                return EXIT_TRANSFER_FAILED
+        self.exit_code
+
+    # Send what the peer's window now admits of an upload. Some(code) when
+    # the transfer cannot go on.
+    fn pump(self: @&RemoteSession, channels: @&Connection) -> Option<i32>
+        let channel: ChannelId = match self.channel
+            Some(value) => value
+            None => return None
+        match self.transfer.pump(channels, channel)
+            Ok(_) => None
+            Err(error) =>
+                let text: String = error.describe()
+                eprints("scp: {text.as_view()}\n")
+                Some(EXIT_FAIL)
 
     # A refused pty is reported and the shell runs without one, as OpenSSH;
     # a refused shell or command closes the channel. An accepted one starts
@@ -299,7 +336,7 @@ impl RemoteSession
                        request: RequestKind, accepted: bool) -> Session
         if accepted
             match request
-                Shell | Exec => self.reading = true
+                Shell | Exec => return self.begin(channels, channel)
                 Pty => pass
             return Session.Waiting
         match request
@@ -312,6 +349,18 @@ impl RemoteSession
             Ok(_) => Session.Waiting
             Err(error) =>
                 eprint("ssh: {error.describe()}\n")
+                Session.Finished(EXIT_FAIL)
+
+    # The shell or command runs: forward stdin, or start the transfer.
+    fn begin(self: @&RemoteSession, channels: @&Connection, channel: ChannelId) -> Session
+        if not self.transfer.active()
+            self.reading = true
+            return Session.Waiting
+        match self.transfer.start(channels, channel)
+            Ok(_) => Session.Waiting
+            Err(error) =>
+                let text: String = error.describe()
+                eprints("scp: {text.as_view()}\n")
                 Session.Finished(EXIT_FAIL)
 
     # Ask for the pty and the login shell, or run the command, with LANG if
@@ -545,15 +594,24 @@ pub fn run_client<S: SocketStream, R: Rng, A: Agent, T: Tty, C: Console>(
     socket: S, rng: R, tty: @&T, console: @&C, host: StrView, user: StrView,
     remote: Remote, identities: Vec<AuthIdentity>,
     agent: A, options: AuthOptions) -> i32
+    run_transfer(socket, rng, tty, console, host, user, remote, identities, agent,
+                 options, Transfer.none())
+
+# run_client with an scp `transfer` on the channel `remote` starts: what the
+# channel carries goes to the transfer, not to stdout, and stdin is left alone.
+pub fn run_transfer<S: SocketStream, R: Rng, A: Agent, T: Tty, C: Console>(
+    socket: S, rng: R, tty: @&T, console: @&C, host: StrView, user: StrView,
+    remote: Remote, identities: Vec<AuthIdentity>,
+    agent: A, options: AuthOptions, transfer: Transfer) -> i32
     let code: i32 = run_connection(socket, rng, tty, console, host, user, remote,
-                                   identities, agent, options)
+                                   identities, agent, options, transfer)
     console.restore()
     code
 
 fn run_connection<S: SocketStream, R: Rng, A: Agent, T: Tty, C: Console>(
     socket: S, rng: R, tty: @&T, console: @&C, host: StrView, user: StrView,
     remote: Remote, identities: Vec<AuthIdentity>,
-    agent: A, options: AuthOptions) -> i32
+    agent: A, options: AuthOptions, transfer: Transfer) -> i32
     defer socket.close()
     var client: Client<R, A> = match client_new(
         rng, HostPolicy.AcceptAny, now_nanos() / 1_000_000,
@@ -573,7 +631,8 @@ fn run_connection<S: SocketStream, R: Rng, A: Agent, T: Tty, C: Console>(
         reading: false,
         took_terminal: false,
         input: ChannelInput.new(),
-        size: console.size()
+        size: console.size(),
+        transfer: transfer
     }
     var rounds: i64 = 0
     while not client.is_done() and (client.in_session() or rounds < MAX_ROUNDS)
@@ -591,6 +650,9 @@ fn run_connection<S: SocketStream, R: Rng, A: Agent, T: Tty, C: Console>(
                 match take_in(@&client, @&session, tty, span_from_vec<u8>(@buf), user, host)
                     Some(code) => return code
                     None => pass
+        match session.pump(client.channels())
+            Some(code) => return code
+            None => pass
         if session.reading
             match serve_stdin(@&client, @&session, console, host)
                 Some(code) => return code

@@ -1,0 +1,181 @@
+# projects/ssh/test/test_scp_transfer.ritz - scp transfers on a scripted channel
+#
+# A scripted server confirms a session channel; each test plays the remote
+# scp's half of a transfer and checks the bytes the engine puts on the
+# channel and the files it reads or writes.
+
+import ritzlib.fs { mkdir, path_exists, path_join, read_file, remove_dir_all, write_file_bytes }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import ssh.connection { ChannelId, Connection, ConnectionError }
+import ssh.connection.messages {
+    ConnectionMessage, encode_data, encode_open_confirmation, encode_window_adjust
+}
+import ssh.scp_transfer { Transfer, TransferError }
+import ssh.wire { WireError }
+
+const REMOTE: u32 = 7
+const PRIVATE: i32 = 448
+
+[[test_helper]]
+fn deliver(connection: @&Connection, message: Result<Vec<u8>, WireError>)
+    match message
+        Ok(payload) =>
+            let body: [u8] = span_from_vec<u8>(@payload)
+            let handled: Result<(), ConnectionError> = connection.handle(body)
+            assert handled.is_ok(), "the connection accepts it"
+        Err(_) =>
+            assert false, "the scripted message encodes"
+
+# Everything queued for the server so far, as the data bytes in order.
+fn sent_data(connection: @&Connection) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    loop
+        match connection.take_message()
+            Some(payload) =>
+                match ConnectionMessage.parse(span_from_vec<u8>(@payload))
+                    Ok(message) =>
+                        match message
+                            Data(_, bytes) => out.push_span(bytes)
+                            _ => pass
+                    Err(_) => pass
+            None => break
+    out
+
+[[test_helper]]
+fn opened(connection: @&Connection, window: u32) -> ChannelId
+    let id: ChannelId = match connection.open_session()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "a session opens"
+            ChannelId { value: 0 }
+    deliver(connection, encode_open_confirmation(id.number(), REMOTE, window, 100))
+    loop
+        match connection.next_event()
+            Some(_) => pass
+            None => break
+    id
+
+# The remote's bytes reach the transfer.
+[[test_helper]]
+fn say(transfer: @&Transfer, connection: @&Connection, channel: ChannelId, text: StrView)
+    let served: Result<(), TransferError> = transfer.on_data(connection, channel, text.as_bytes())
+    assert served.is_ok(), "the transfer takes it"
+
+# A scratch directory for the test, empty.
+[[test_helper]]
+fn scratch(name: StrView) -> String
+    let dir: String = sandbox_path(name, "")
+    remove_dir_all(dir.as_view())
+    assert mkdir(dir.as_view(), PRIVATE).is_ok(), "the scratch directory"
+    dir
+
+[[test]]
+fn test_scp_download_writes_the_file_and_answers_each_step() -> i32
+    let dir: String = scratch("scp_transfer_down")
+    defer remove_dir_all(dir.as_view())
+    var connection: Connection = Connection.new()
+    let channel: ChannelId = opened(@&connection, 1000)
+    var transfer: Transfer = Transfer.download(string_from(dir.as_view()), false)
+    assert transfer.start(@&connection, channel).is_ok(), "the transfer starts"
+    say(@&transfer, @&connection, channel, "C0640 5 got.txt\nhel")
+    say(@&transfer, @&connection, channel, "lo\0")
+    let answers: Vec<u8> = sent_data(@&connection)
+    assert answers.len() == 3, "start, the header and the file are each answered"
+    for i in 0..3
+        assert answers.get(i) == 0, "each answer is OK"
+    let written: String = path_join(dir.as_view(), "got.txt")
+    match read_file(written.as_view())
+        Ok(text) =>
+            assert text.as_view().eq("hello"), "the bytes were written"
+        Err(_) =>
+            assert false, "the file exists"
+    assert transfer.complete(), "nothing is half written"
+    assert transfer.failures() == 0, "no failure"
+    0
+
+[[test]]
+fn test_scp_download_refuses_a_file_it_cannot_create() -> i32
+    let dir: String = scratch("scp_transfer_refuse")
+    defer remove_dir_all(dir.as_view())
+    var connection: Connection = Connection.new()
+    let channel: ChannelId = opened(@&connection, 1000)
+    let missing: String = path_join(dir.as_view(), "no/such/dir")
+    var transfer: Transfer = Transfer.download(missing, false)
+    assert transfer.start(@&connection, channel).is_ok(), "the transfer starts"
+    say(@&transfer, @&connection, channel, "C0644 1 x\n")
+    let answers: Vec<u8> = sent_data(@&connection)
+    assert answers.len() > 2, "a message follows the first OK"
+    assert answers.get(1) == 1, "the header is answered with a warning"
+    assert transfer.failures() == 1, "the failure is counted"
+    assert transfer.complete(), "no file is left open"
+    0
+
+[[test]]
+fn test_scp_upload_waits_for_the_window_between_chunks() -> i32
+    let dir: String = scratch("scp_transfer_up")
+    defer remove_dir_all(dir.as_view())
+    let source: String = path_join(dir.as_view(), "src.bin")
+    var content: Vec<u8> = vec_new<u8>()
+    for i in 0..300
+        content.push((i % 250) as u8)
+    assert write_file_bytes(source.as_view(), span_from_vec<u8>(@content)).is_ok(), "the source"
+    var connection: Connection = Connection.new()
+    let channel: ChannelId = opened(@&connection, 100)
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(source)
+    var transfer: Transfer = Transfer.upload(paths, false)
+    say(@&transfer, @&connection, channel, "\0")
+    say(@&transfer, @&connection, channel, "\0")
+    assert connection.unsent(channel).unwrap_or(0) > 0, "the window holds the file back"
+    assert not transfer.complete(), "not done while bytes wait"
+    deliver(@&connection, encode_window_adjust(channel.number(), 1000))
+    assert transfer.pump(@&connection, channel).is_ok(), "the pump continues"
+    say(@&transfer, @&connection, channel, "\0")
+    assert transfer.complete(), "the last answer ends the transfer"
+    let wire: Vec<u8> = sent_data(@&connection)
+    let header: StrView = "C0644 300 src.bin\n"
+    assert wire.len() == header.len + 300 + 1, "header, bytes and the closing NUL"
+    assert wire.get(header.len + 299) == (299 % 250) as u8, "the last byte is the file's"
+    assert wire.get(wire.len() - 1) == 0, "the NUL ends the file"
+    0
+
+[[test]]
+fn test_scp_upload_skips_a_file_the_remote_refuses() -> i32
+    let dir: String = scratch("scp_transfer_skip")
+    defer remove_dir_all(dir.as_view())
+    let source: String = path_join(dir.as_view(), "src.txt")
+    assert write_file_bytes(source.as_view(), "abc".as_bytes()).is_ok(), "the source"
+    var connection: Connection = Connection.new()
+    let channel: ChannelId = opened(@&connection, 1000)
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(source)
+    var transfer: Transfer = Transfer.upload(paths, false)
+    say(@&transfer, @&connection, channel, "\0")
+    say(@&transfer, @&connection, channel, "\x01no space\n")
+    assert transfer.failures() == 1, "the refusal is counted"
+    assert transfer.complete(), "the transfer moved on and finished"
+    let wire: Vec<u8> = sent_data(@&connection)
+    assert wire.len() == "C0644 3 src.txt\n".len, "only the header was sent"
+    0
+
+[[test]]
+fn test_scp_upload_of_a_directory_needs_recursion() -> i32
+    let dir: String = scratch("scp_transfer_dir")
+    defer remove_dir_all(dir.as_view())
+    var connection: Connection = Connection.new()
+    let channel: ChannelId = opened(@&connection, 1000)
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(string_from(dir.as_view()))
+    var transfer: Transfer = Transfer.upload(paths, false)
+    say(@&transfer, @&connection, channel, "\0")
+    assert transfer.failures() == 1, "a directory without -r is a failure"
+    assert transfer.complete(), "the rest of the line was done"
+    assert sent_data(@&connection).len() == 0, "nothing was announced"
+    assert path_exists(dir.as_view()), "the directory is untouched"
+    0

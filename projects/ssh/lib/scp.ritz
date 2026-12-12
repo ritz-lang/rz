@@ -1,0 +1,403 @@
+# projects/ssh/lib/scp.ritz - the legacy scp protocol, sans-IO
+#
+# What `scp -t` (the sink, receiving) and `scp -f` (the source, sending) say
+# over a session channel. Every transfer is lock-step: the sender writes a
+# control line (`C0644 5 name\n`, `D0755 0 name\n`, `E\n`) or a file's bytes
+# plus one NUL, and the receiver answers each with one status byte, 0 for
+# yes, 1 plus a message line for a warning, 2 plus one for a fatal error.
+#
+# `Sink` is the receiving end: it is fed what the peer sent, queues events
+# and the status bytes to send back, and holds each file or directory header
+# until the caller accepts or refuses it. `ReplyReader` reads the status
+# bytes a sender gets back. A name the peer announces must be a single path
+# component: one holding a slash, or `.` or `..`, is refused, so a hostile
+# server cannot write outside the directory the user named.
+
+import ritzlib.ascii { ascii_is_digit }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_from_bytes, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+import ssh.terminal { printable }
+
+# The longest control line, name included, a peer may send.
+pub const MAX_LINE: i64 = 4096
+
+const STATUS_OK: u8 = 0
+const STATUS_WARNING: u8 = 1
+const STATUS_FATAL: u8 = 2
+const LARGEST_MODE: i64 = 4095
+const MODE_DIGITS: i64 = 4
+const OCTAL: i32 = 8
+const MAX_SIZE_DIGITS: i64 = 18
+const SHELL_QUOTE: u8 = '\''
+
+# Why a transfer cannot go on.
+pub enum ScpError
+    LineTooLong
+    BadLine                 # not a control line the protocol has
+    BadMode
+    BadSize
+    BadName                 # not a single path component
+    Unexpected              # a header the protocol does not allow here
+    Remote(String)          # the peer's fatal message
+
+impl ScpError
+    pub fn describe(self: ScpError) -> String
+        var out: String = string_new()
+        match self
+            LineTooLong => format_into(@&out, "a control line is too long")
+            BadLine => format_into(@&out, "the peer sent a line scp does not know")
+            BadMode => format_into(@&out, "the peer sent a bad file mode")
+            BadSize => format_into(@&out, "the peer sent a bad file size")
+            BadName =>
+                format_into(@&out, "the peer sent a file name that is not one path component")
+            Unexpected => format_into(@&out, "the peer sent a header out of turn")
+            Remote(text) => format_into(@&out, "{text.as_view()}")
+        out
+
+# The header of one file or directory.
+pub struct Header
+    mode: i64               # permission bits, 0..=0o7777
+    size: i64               # bytes of file data; 0 for a directory
+    name: String            # one path component
+
+# What a source tells a sink, and a sink the caller about.
+pub enum SinkEvent
+    File(Header)            # a file follows: accept or refuse it
+    Dir(Header)             # a directory follows: accept or refuse it
+    Data(Vec<u8>)           # bytes of the accepted file
+    FileEnd                 # the file is complete
+    EndDir                  # the current directory is complete
+    Warning(String)         # the peer reported a problem and went on
+
+enum SinkState
+    Line
+    Decision(bool)          # a header waits; true for a directory
+    Body(i64)               # bytes of file data left
+    Trailer                 # the status byte after file data
+    Message(bool, bool)     # a peer message line: fatal, and it ends a file
+
+# Receives what `scp -f` sends.
+pub struct Sink
+    recursive: bool
+    state: SinkState
+    held: Header            # the header waiting for a decision
+    input: Vec<u8>
+    line: Vec<u8>
+    depth: i64
+    events: Vec<SinkEvent>
+    replies: Vec<u8>
+
+# A peer's status message as text safe to print: control bytes become `?`,
+# so a peer cannot drive the user's terminal.
+fn message_text(bytes: [u8]) -> String
+    let raw: String = string_from_bytes(bytes)
+    printable(raw.as_view())
+
+fn valid_name(name: StrView) -> bool
+    if name.len == 0 or name.eq(".") or name.eq("..")
+        return false
+    for b in name
+        if b == '/' or b == 0
+            return false
+    true
+
+fn parse_mode(text: StrView) -> Result<i64, ScpError>
+    if text.len != MODE_DIGITS
+        return Err(ScpError.BadMode)
+    var mode: i64 = 0
+    for b in text
+        if b < '0' or b > '7'
+            return Err(ScpError.BadMode)
+        mode = mode * OCTAL + (b - '0') as i64
+    if mode > LARGEST_MODE
+        return Err(ScpError.BadMode)
+    Ok(mode)
+
+fn parse_size(text: StrView) -> Result<i64, ScpError>
+    if text.len == 0 or text.len > MAX_SIZE_DIGITS
+        return Err(ScpError.BadSize)
+    for b in text
+        if not ascii_is_digit(b)
+            return Err(ScpError.BadSize)
+    match text.parse_i64()
+        Some(n) => Ok(n)
+        None => Err(ScpError.BadSize)
+
+# The `0644 5 name` after a C or D.
+fn parse_header(rest: StrView) -> Result<Header, ScpError>
+    let first: i64 = rest.find_byte(' ')
+    if first >= rest.len
+        return Err(ScpError.BadLine)
+    let after_mode: StrView = rest.skip(first + 1)
+    let second: i64 = after_mode.find_byte(' ')
+    if second >= after_mode.len
+        return Err(ScpError.BadLine)
+    let mode: i64 = parse_mode(rest.take(first))?
+    let size: i64 = parse_size(after_mode.take(second))?
+    let name: StrView = after_mode.skip(second + 1)
+    if not valid_name(name)
+        return Err(ScpError.BadName)
+    Ok(Header { mode: mode, size: size, name: string_from(name) })
+
+# `C0644 5 name\n` for a file, or `D0755 0 name\n` for a directory.
+pub fn header_line(is_dir: bool, mode: i64, size: i64, name: StrView) -> String
+    var out: String = string_with_cap(name.len + 32)
+    let kind: u8 = if is_dir then 'D' else 'C'
+    out.push(kind)
+    for shift in 0..MODE_DIGITS
+        let digit: i64 = (mode >> ((MODE_DIGITS - 1 - shift) * 3)) & 7
+        out.push('0' + digit as u8)
+    format_into(@&out, " {size} {name}\n")
+    out
+
+# A status line to send: a warning or a fatal error with its message.
+pub fn status_line(fatal: bool, text: StrView) -> String
+    var out: String = string_with_cap(text.len + 2)
+    out.push(if fatal then STATUS_FATAL else STATUS_WARNING)
+    out.push_str(text)
+    out.push('\n')
+    out
+
+# `text` as one shell word, for the remote command line.
+pub fn shell_quote(text: StrView) -> String
+    var out: String = string_with_cap(text.len + 8)
+    out.push(SHELL_QUOTE)
+    for b in text
+        if b == SHELL_QUOTE
+            out.push_str("'\\''")
+        else
+            out.push(b)
+    out.push(SHELL_QUOTE)
+    out
+
+# Which end the remote scp plays.
+pub enum Role
+    Sink                    # `scp -t`: the remote receives (an upload)
+    Source                  # `scp -f`: the remote sends (a download)
+
+# The command that starts the remote end for `paths`. `into_dir` asks a sink
+# to insist that its one path is a directory, as OpenSSH does for more than
+# one file.
+pub fn remote_command(role: Role, recursive: bool, into_dir: bool, paths: [StrView]) -> String
+    var out: String = string_with_cap(64)
+    out.push_str("scp")
+    if recursive
+        out.push_str(" -r")
+    match role
+        Sink =>
+            if into_dir
+                out.push_str(" -d")
+            out.push_str(" -t")
+        Source => out.push_str(" -f")
+    out.push_str(" --")
+    for path in paths
+        let quoted: String = shell_quote(path)
+        format_into(@&out, " {quoted.as_view()}")
+    out
+
+impl Sink
+    # A sink that has already asked the source to begin: one status byte is
+    # queued. `recursive` allows directories.
+    pub fn new(recursive: bool) -> Sink
+        var replies: Vec<u8> = vec_new<u8>()
+        replies.push(STATUS_OK)
+        Sink {
+            recursive: recursive,
+            state: SinkState.Line,
+            held: Header { mode: 0, size: 0, name: string_new() },
+            input: vec_new<u8>(),
+            line: vec_new<u8>(),
+            depth: 0,
+            events: vec_new<SinkEvent>(),
+            replies: replies
+        }
+
+    # Take what the source sent and advance as far as it allows.
+    pub fn feed(self: @&Sink, bytes: [u8]) -> Result<(), ScpError>
+        self.input.push_span(bytes)
+        self.run()
+
+    # The next thing that happened, oldest first.
+    pub fn next(self: @&Sink) -> Option<SinkEvent>
+        if self.events.len() == 0
+            return None
+        Some(self.events.remove(0))
+
+    # The status bytes and lines to send to the source.
+    pub fn take_replies(self: @&Sink) -> Vec<u8>
+        let out: Vec<u8> = self.replies.clone()
+        self.replies.clear()
+        out
+
+    # True while a header waits for accept or refuse.
+    pub fn deciding(self: @Sink) -> bool
+        match self.state
+            Decision(_) => true
+            _ => false
+
+    # Take the held file or directory.
+    pub fn accept(self: @&Sink) -> Result<(), ScpError>
+        match self.state
+            Decision(is_dir) =>
+                self.replies.push(STATUS_OK)
+                if is_dir
+                    self.depth += 1
+                    self.state = SinkState.Line
+                else if self.held.size == 0
+                    self.state = SinkState.Trailer
+                else
+                    self.state = SinkState.Body(self.held.size)
+                self.run()
+            _ => Err(ScpError.Unexpected)
+
+    # Turn down the held file or directory with `text`; the source skips it.
+    pub fn refuse(self: @&Sink, text: StrView) -> Result<(), ScpError>
+        match self.state
+            Decision(_) =>
+                let line: String = status_line(false, text)
+                self.replies.push_span(line.as_view().as_bytes())
+                self.state = SinkState.Line
+                self.run()
+            _ => Err(ScpError.Unexpected)
+
+    fn run(self: @&Sink) -> Result<(), ScpError>
+        var at: i64 = 0
+        loop
+            let left: i64 = self.input.len() - at
+            if left == 0
+                break
+            match self.state
+                Decision(_) => break
+                Body(owed) =>
+                    let take: i64 = if left < owed then left else owed
+                    let chunk: Vec<u8> = self.input.slice(at, at + take)
+                    self.events.push(SinkEvent.Data(chunk))
+                    at += take
+                    if take == owed
+                        self.state = SinkState.Trailer
+                    else
+                        self.state = SinkState.Body(owed - take)
+                Trailer =>
+                    let status: u8 = self.input.get(at)
+                    at += 1
+                    if status == STATUS_OK
+                        self.events.push(SinkEvent.FileEnd)
+                        self.replies.push(STATUS_OK)
+                        self.state = SinkState.Line
+                    else if status == STATUS_WARNING or status == STATUS_FATAL
+                        self.line.clear()
+                        self.state = SinkState.Message(status == STATUS_FATAL, true)
+                    else
+                        return Err(ScpError.BadLine)
+                Line =>
+                    let b: u8 = self.input.get(at)
+                    at += 1
+                    if self.line.len() == 0 and (b == STATUS_WARNING or b == STATUS_FATAL)
+                        self.state = SinkState.Message(b == STATUS_FATAL, false)
+                    else if b == '\n'
+                        self.on_line()?
+                    else
+                        self.line.push(b)
+                        if self.line.len() > MAX_LINE
+                            return Err(ScpError.LineTooLong)
+                Message(fatal, ends_file) =>
+                    let b: u8 = self.input.get(at)
+                    at += 1
+                    if b == '\n'
+                        let text: String = message_text(span_from_vec<u8>(@self.line))
+                        self.line.clear()
+                        if fatal
+                            return Err(ScpError.Remote(text))
+                        self.events.push(SinkEvent.Warning(text))
+                        if ends_file
+                            self.events.push(SinkEvent.FileEnd)
+                        self.state = SinkState.Line
+                    else
+                        self.line.push(b)
+                        if self.line.len() > MAX_LINE
+                            return Err(ScpError.LineTooLong)
+        let rest: Vec<u8> = self.input.slice(at, self.input.len())
+        self.input = rest
+        Ok(())
+
+    # A whole control line is in `self.line`.
+    fn on_line(self: @&Sink) -> Result<(), ScpError>
+        let kind: u8 = self.line.get(0)
+        let text: String = string_from_bytes(span_from_vec<u8>(@self.line))
+        self.line.clear()
+        match kind
+            'C' =>
+                self.held = parse_header(text.as_view().skip(1))?
+                self.state = SinkState.Decision(false)
+                self.events.push(SinkEvent.File(self.held.clone()))
+            'D' =>
+                if not self.recursive
+                    return Err(ScpError.Unexpected)
+                self.held = parse_header(text.as_view().skip(1))?
+                self.state = SinkState.Decision(true)
+                self.events.push(SinkEvent.Dir(self.held.clone()))
+            'E' =>
+                if self.depth == 0
+                    return Err(ScpError.Unexpected)
+                self.depth -= 1
+                self.events.push(SinkEvent.EndDir)
+                self.replies.push(STATUS_OK)
+            'T' => self.replies.push(STATUS_OK)
+            _ => return Err(ScpError.BadLine)
+        Ok(())
+
+impl Header
+    pub fn clone(self: @Header) -> Header
+        Header { mode: self.mode, size: self.size, name: self.name.clone() }
+
+# What a sender got back for something it sent.
+pub enum Reply
+    Accepted
+    Warned(String)          # refused or failed, the transfer goes on
+
+# Reads the status bytes a sender gets back.
+pub struct ReplyReader
+    line: Vec<u8>
+    reading: Option<bool>   # in a message line; true when it is fatal
+    replies: Vec<Reply>
+
+impl ReplyReader
+    pub fn new() -> ReplyReader
+        ReplyReader { line: vec_new<u8>(), reading: None, replies: vec_new<Reply>() }
+
+    # Take what the peer sent. Err for a fatal message or a byte that is not
+    # a status.
+    pub fn feed(self: @&ReplyReader, bytes: [u8]) -> Result<(), ScpError>
+        for b in bytes
+            match self.reading
+                None =>
+                    if b == STATUS_OK
+                        self.replies.push(Reply.Accepted)
+                    else if b == STATUS_WARNING or b == STATUS_FATAL
+                        self.reading = Some(b == STATUS_FATAL)
+                    else
+                        return Err(ScpError.BadLine)
+                Some(fatal) =>
+                    if b == '\n'
+                        let text: String = message_text(span_from_vec<u8>(@self.line))
+                        self.line.clear()
+                        self.reading = None
+                        if fatal
+                            return Err(ScpError.Remote(text))
+                        self.replies.push(Reply.Warned(text))
+                    else
+                        self.line.push(b)
+                        if self.line.len() > MAX_LINE
+                            return Err(ScpError.LineTooLong)
+        Ok(())
+
+    # The next status, oldest first.
+    pub fn next(self: @&ReplyReader) -> Option<Reply>
+        if self.replies.len() == 0
+            return None
+        Some(self.replies.remove(0))

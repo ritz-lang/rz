@@ -25,6 +25,7 @@ import ritzlib.timer { now_millis }
 
 import ssh.agent { Agent }
 import ssh.cli { EXIT_CONNECTION_FAILED }
+import ssh.driver { EXIT_TRANSFER_FAILED }
 import ssh.client { Client, ClientError, ClientEvent }
 import ssh.connection {
     ChannelEvent, ChannelId, Connection, ConnectionError, RequestKind,
@@ -32,6 +33,7 @@ import ssh.connection {
 }
 import ssh.connection.modes { PtyRequest, TermSize, TerminalModes }
 import ssh.input { ChannelInput, Forwarded }
+import ssh.scp_transfer { Transfer, TransferError }
 import ssh.target { Target }
 
 import connect { SystemRng }
@@ -71,6 +73,7 @@ enum SessionEnd
     OpenRefused(String)         # the server's description
     Refused(RequestKind)        # the shell or exec request
     Disconnected(String)        # the server's SSH_MSG_DISCONNECT description
+    Transfer(TransferError)     # the scp transfer cannot go on
 
 impl SessionEnd
     # The line ssh prints for it, in OpenSSH's words where it has them.
@@ -90,12 +93,14 @@ impl SessionEnd
             Disconnected(text) =>
                 format_into(@&out, "Received disconnect from {target.host} port {target.port}: ")
                 format_into(@&out, "{text.as_view()}")
+            Transfer(error) => format_into(@&out, "scp: {error.describe().as_view()}")
         out
 
 # Run `plan` on an authenticated client. Returns the exit code: the remote
 # command's, or EXIT_CONNECTION_FAILED when the session ends without one.
 pub fn run_session<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A>,
-                             target: @Target, plan: @SessionPlan) -> i32
+                             target: @Target, plan: @SessionPlan,
+                             transfer: @&Transfer) -> i32
     let channel: ChannelId = match client.channels().open_session()
         Ok(value) => value
         Err(error) => return stopped(SessionEnd.Channel(error), target)
@@ -113,6 +118,11 @@ pub fn run_session<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A
     if plan.pty
         winch = window_signals()
     loop
+        match pump_transfer(client, state.channel, transfer)
+            Ok(_) => pass
+            Err(end) =>
+                state.raw = None
+                return stopped(end, target)
         match flush(connection, client)
             Ok(_) => pass
             Err(end) =>
@@ -121,7 +131,7 @@ pub fn run_session<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A
         match state.finished
             Some(code) => return code
             None => pass
-        match wait_and_serve(connection, client, plan, @&state, @winch)
+        match wait_and_serve(connection, client, plan, @&state, @winch, transfer)
             Ok(_) => pass
             Err(end) =>
                 state.raw = None            # the terminal back before the message
@@ -135,10 +145,11 @@ fn stopped(end: SessionEnd, target: @Target) -> i32
 # Wait for the socket, stdin or a window change and serve what is ready.
 fn wait_and_serve<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A>,
                             plan: @SessionPlan, state: @&SessionState,
-                            winch: @Option<Fd>) -> Result<(), SessionEnd>
+                            winch: @Option<Fd>, transfer: @&Transfer) -> Result<(), SessionEnd>
     var fds: Vec<PollFd> = vec_new<PollFd>()
     fds.push(PollFd { fd: connection.raw(), events: POLLIN, revents: 0 })
-    if state.started and state.input.wants_more(client.channels(), state.channel)
+    let wants_stdin: bool = state.started and not transfer.active()
+    if wants_stdin and state.input.wants_more(client.channels(), state.channel)
         fds.push(PollFd { fd: STDIN, events: POLLIN, revents: 0 })
     match *winch
         Some(fd) => fds.push(PollFd { fd: fd.raw(), events: POLLIN, revents: 0 })
@@ -154,7 +165,7 @@ fn wait_and_serve<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A>
         if (ready.revents & (POLLIN | POLLHUP | POLLERR)) == 0
             continue
         if ready.fd == connection.raw()
-            serve_socket(connection, client, plan, state)?
+            serve_socket(connection, client, plan, state, transfer)?
         else if ready.fd == STDIN
             serve_stdin(client, state)?
         else
@@ -174,7 +185,8 @@ fn flush<A: Agent>(connection: @&Socket,
         Err(_) => Err(SessionEnd.Lost)
 
 fn serve_socket<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A>,
-                          plan: @SessionPlan, state: @&SessionState) -> Result<(), SessionEnd>
+                          plan: @SessionPlan, state: @&SessionState,
+                          transfer: @&Transfer) -> Result<(), SessionEnd>
     state.incoming.clear()
     match connection.recv_into(@&state.incoming, READ_BYTES)
         Ok(read) =>
@@ -194,7 +206,7 @@ fn serve_socket<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A>,
             None => return Ok(())
         match event
             ClientEvent.Channel(channel_event) =>
-                on_channel(client.channels(), plan, state, channel_event)?
+                on_channel(client.channels(), plan, state, transfer, channel_event)?
             ClientEvent.Disconnected(_, description) =>
                 return Err(SessionEnd.Disconnected(description))
             ClientEvent.Banner(_) => pass
@@ -207,28 +219,32 @@ fn serve_socket<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A>,
 
 # Act on one channel event.
 fn on_channel(channels: @&Connection, plan: @SessionPlan, state: @&SessionState,
-              event: ChannelEvent) -> Result<(), SessionEnd>
+              transfer: @&Transfer, event: ChannelEvent) -> Result<(), SessionEnd>
     match event
         Opened(channel) =>
             match request_session(channels, plan, channel)
                 Ok(_) => Ok(())
                 Err(error) => Err(SessionEnd.Channel(error))
         OpenFailed(_, _, description) => Err(SessionEnd.OpenRefused(description))
-        Data(_, data) =>
+        Data(channel, data) =>
+            if transfer.active()
+                return match transfer.on_data(channels, channel, span_from_vec<u8>(@data))
+                    Ok(_) => Ok(())
+                    Err(error) => Err(SessionEnd.Transfer(error))
             copy_out(fd_stdout(), span_from_vec<u8>(@data))
             Ok(())
         Stderr(_, data) =>
             copy_out(fd_stderr(), span_from_vec<u8>(@data))
             Ok(())
         RequestDone(channel, request, accepted) =>
-            on_request_done(plan, state, channel, request, accepted)
+            on_request_done(channels, plan, state, transfer, channel, request, accepted)
         Exited(_, status) =>
             state.exit_status = Some(status.exit_code())
             Ok(())
         Eof(_) => Ok(())
         Closed(_) =>
             state.raw = None
-            state.finished = Some(state.exit_status.unwrap_or(EXIT_CONNECTION_FAILED))
+            state.finished = Some(exit_code(state, transfer))
             Ok(())
 
 # Ask for the pty, pass LANG, then run the command or the login shell.
@@ -254,7 +270,8 @@ fn request_session(channels: @&Connection, plan: @SessionPlan,
 # A refused pty is reported and the session goes on without one, as
 # OpenSSH; a refused shell or command ends it. Once one is accepted, stdin
 # is forwarded, through raw mode when the escapes apply.
-fn on_request_done(plan: @SessionPlan, state: @&SessionState, channel: ChannelId,
+fn on_request_done(channels: @&Connection, plan: @SessionPlan, state: @&SessionState,
+                   transfer: @&Transfer, channel: ChannelId,
                    request: RequestKind, accepted: bool) -> Result<(), SessionEnd>
     match request
         Pty =>
@@ -265,12 +282,32 @@ fn on_request_done(plan: @SessionPlan, state: @&SessionState, channel: ChannelId
             if not accepted
                 return Err(SessionEnd.Refused(request))
             state.started = true
+            if transfer.active()
+                return match transfer.start(channels, channel)
+                    Ok(_) => Ok(())
+                    Err(error) => Err(SessionEnd.Transfer(error))
             if plan.escapes
                 match term_enter_raw(STDIN)
                     Ok(session) => state.raw = Some(session)
                     Err(e) => eprint("ssh: no raw mode, so no ~ escapes: {e.message()}\n")
                 state.input.use_escapes()
             Ok(())
+
+# The remote command's exit code, or 1 when it was happy but the transfer
+# lost a file or stopped early.
+fn exit_code(state: @SessionState, transfer: @Transfer) -> i32
+    let status: i32 = state.exit_status.unwrap_or(EXIT_CONNECTION_FAILED)
+    if status == 0 and transfer.active()
+        if transfer.failures() > 0 or not transfer.complete()
+            return EXIT_TRANSFER_FAILED
+    status
+
+# Send what the peer's window now admits of an upload.
+fn pump_transfer<A: Agent>(client: @&Client<SystemRng, A>, channel: ChannelId,
+                           transfer: @&Transfer) -> Result<(), SessionEnd>
+    match transfer.pump(client.channels(), channel)
+        Ok(_) => Ok(())
+        Err(error) => Err(SessionEnd.Transfer(error))
 
 # A local stdout or stderr that stopped taking bytes (`| head`) ends
 # nothing: the remote command still decides the exit code, as OpenSSH.

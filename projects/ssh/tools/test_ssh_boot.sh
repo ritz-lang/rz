@@ -12,7 +12,7 @@
 # needs no known_hosts and no agent: it is the client's `-i` path
 # (docs/DESIGN.md section 2).
 #
-# Three boots share that image and server:
+# Four boots share that image and server:
 #
 #   run    the ESP's harland/cmdline is
 #          `-- run=/bin/ssh -i /keys/id_ed25519 -p PORT -l USER 10.0.2.2 id`.
@@ -20,6 +20,14 @@
 #          a `uid=` line on COM1 and init reports
 #          `[init] run /bin/ssh exited 0`. This is the transport, userauth
 #          and connection layers end to end against a real server.
+#
+#   scp    `-- run=/test/scp_roundtrip PORT USER REMOTE` (harland/tier1's
+#          scp_roundtrip): the shipped /bin/scp uploads /keys/id_ed25519 to a
+#          file on the host, downloads it back and compares the bytes, and a
+#          download of a path the host lacks exits 1. The host compares the
+#          uploaded file with the key. init reports
+#          `[init] run /test/scp_roundtrip exited 0` after its
+#          `[scp_roundtrip] PASS`.
 #
 #   idle   `-- run=/test/ssh_idle PORT USER` (harland/tier1's ssh_idle):
 #          /bin/ssh on a pty, idle at the password prompt and then idle in
@@ -147,8 +155,8 @@ SSH_PTY="$(awk '/^PTY /{print $2; exit}' "$WORK/sshd.out")"
 os_out_build
 
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
-         "$INITRAMFS_BIN/ssh.elf" "$INITRAMFS_BIN/prism_session.elf" \
-         "$INITRAMFS_TEST/ssh_idle.elf"; do
+         "$INITRAMFS_BIN/ssh.elf" "$INITRAMFS_BIN/scp.elf" "$INITRAMFS_BIN/prism_session.elf" \
+         "$INITRAMFS_TEST/ssh_idle.elf" "$INITRAMFS_TEST/scp_roundtrip.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -207,7 +215,44 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS (run): /bin/ssh handshake and command round-trip at 10.0.2.2:$SSH_PORT"
 fi
 
-# --- boot 2: /bin/ssh idles on a pty without spinning ---------------------
+# --- boot 2: /bin/scp copies a file each way ------------------------------
+if [ "$rc" -eq 0 ]; then
+    SCP_REMOTE="$WORK/sshd/scp_uploaded"
+    printf '%s\n' "-- run=/test/scp_roundtrip $SSH_PORT $SSH_USER $SCP_REMOTE" > "$WORK/esp/harland/cmdline"
+    SCP_LOG="$WORK/scp.log"
+    echo "--- boot: run /test/scp_roundtrip $SSH_PORT $SSH_USER $SCP_REMOTE"
+    timeout "$TIMEOUT" qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 4 -m 2G \
+        -machine q35,kernel-irqchip=split -accel "$ACCEL" \
+        -device intel-iommu,intremap=on,eim=on \
+        -device "$NIC_DEV" -netdev user,id=net0 \
+        -display none -no-reboot -monitor none \
+        -serial "file:$SCP_LOG" \
+        -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
+        -drive "format=raw,file=fat:rw:$WORK/esp" >"$WORK/qemu-scp.err" 2>&1
+    qrc=$?
+    scp_fail() { echo "FAIL (scp): $*" >&2; rc=1; }
+    grep -a '^\[scp_roundtrip\]' "$SCP_LOG" | tr -d '\r'
+    grep -aqF '[scp_roundtrip] PASS' "$SCP_LOG" \
+        || scp_fail "scp_roundtrip did not pass"
+    grep -aqF '[init] run /test/scp_roundtrip exited 0' "$SCP_LOG" \
+        || scp_fail "init did not report /test/scp_roundtrip's exit 0"
+    cmp -s "$SSH_KEY" "$SCP_REMOTE" \
+        || scp_fail "the file on the host is not the key the guest uploaded"
+    grep -aqE 'KERNEL PANIC|!!! EXCEPTION !!!' "$SCP_LOG" \
+        && scp_fail "kernel exception or panic on the serial console"
+    grep -aqF '[fault]' "$SCP_LOG" && scp_fail "a process faulted"
+    if [ "$qrc" -eq 124 ]; then scp_fail "the boot did not power off within ${TIMEOUT}s"; fi
+    if [ "$qrc" -ne 0 ]; then scp_fail "QEMU exited $qrc"; fi
+    if [ "$rc" -eq 0 ]; then
+        echo "PASS (scp): /bin/scp uploaded and downloaded a file at 10.0.2.2:$SSH_PORT and refused a missing one"
+    else
+        echo "----- serial tail (scp) -----"
+        tail -c 3000 "$SCP_LOG" 2>/dev/null | tr -d '\r'
+        echo
+    fi
+fi
+
+# --- boot 3: /bin/ssh idles on a pty without spinning ---------------------
 if [ "$rc" -eq 0 ]; then
     printf '%s\n' "-- run=/test/ssh_idle $SSH_PORT $SSH_USER" > "$WORK/esp/harland/cmdline"
     IDLE_LOG="$WORK/idle.log"
@@ -241,7 +286,7 @@ if [ "$rc" -eq 0 ]; then
     fi
 fi
 
-# --- boot 3: a prismterm runs the same binary ----------------------------
+# --- boot 4: a prismterm runs the same binary ----------------------------
 if [ "$rc" -eq 0 ]; then
     printf '%s\n' "-- mode=prism" > "$WORK/esp/harland/cmdline"
     echo "--- boot: prism session, /bin/ssh in the terminal"
