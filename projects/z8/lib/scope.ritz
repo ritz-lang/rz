@@ -4,8 +4,9 @@
 # counts records outward from the innermost, slot indexes the record. A
 # record is pushed by PushScope, popped by PopScope, and captured by
 # MakeClosure, so a closure keeps the records it was created under alive.
-# Records live in one arena and are named by their index; nothing here
-# frees a record, which is the collector's job once it traces scopes.
+# Records live in one arena and are named by their index. The collector
+# marks the records a frame or a closure reaches and sweeps the rest; a swept
+# record's index is reused.
 #
 # A `let` or `const` slot starts in the temporal dead zone: a read or a
 # write before its InitBinding is the ReferenceError the VM throws, and a
@@ -50,15 +51,20 @@ struct Slot
 struct Record
     parent: Option<i64>
     slots: Vec<Slot>
+    live: bool
+    marked: bool
 
-# Every scope record of one VM, named by index.
+# Every scope record of one VM, named by index, and the indices of swept
+# records `push` reuses.
 pub struct ScopeArena
     records: Vec<Record>
+    free: Vec<i64>
+    live: i64
 
 impl ScopeArena
     # An arena with no records.
     pub fn new() -> ScopeArena
-        ScopeArena { records: vec_new<Record>() }
+        ScopeArena { records: vec_new<Record>(), free: vec_new<i64>(), live: 0 }
 
     # A record of `size` undefined, live slots inside `parent`, by index.
     # None when the arena cannot grow.
@@ -67,9 +73,16 @@ impl ScopeArena
         for _ in 0..size
             if not slots.push(Slot { value: Value.from_undefined(), state: SlotState.Live })
                 return None
+        let record: Record = Record { parent: parent, slots: slots, live: true, marked: false }
+        if self.free.len > 0
+            let reused: i64 = self.free.pop()
+            self.records.set(reused, record)
+            self.live = self.live + 1
+            return Some(reused)
         let at: i64 = self.records.len
-        if not self.records.push(Record { parent: parent, slots: slots })
+        if not self.records.push(record)
             return None
+        self.live = self.live + 1
         Some(at)
 
     # The record `scope` is nested in, or None for an outermost record.
@@ -78,9 +91,57 @@ impl ScopeArena
             return None
         self.records[scope].parent
 
-    # How many records the arena holds.
+    # How many records the arena holds, live and swept.
     pub fn len(self: @ScopeArena) -> i64
         self.records.len
+
+    # How many records are live.
+    pub fn live_count(self: @ScopeArena) -> i64
+        self.live
+
+    # --- Collector primitives ---
+
+    # Clear every mark bit, before marking starts.
+    pub fn clear_marks(self: @&ScopeArena)
+        for i in 0..self.records.len
+            self.records[i].marked = false
+
+    # Mark `scope` and every record outside it, adding the values each newly
+    # marked record holds to `values`. Stops at the first record already
+    # marked: everything outside it is marked too.
+    pub fn mark(self: @&ScopeArena, scope: i64, values: @&Vec<Value>)
+        var at: Option<i64> = Some(scope)
+        loop
+            let index: i64 = match at
+                Some(found) => found
+                None => return
+            if index < 0 or index >= self.records.len
+                return
+            if self.records[index].marked or not self.records[index].live
+                return
+            self.records[index].marked = true
+            for i in 0..self.records[index].slots.len
+                values.push(self.records[index].slots[i].value)
+            at = self.records[index].parent
+
+    # Free every live record left unmarked, dropping its slots, and clear
+    # the survivors' marks. Returns how many records were freed.
+    pub fn sweep(self: @&ScopeArena) -> i64
+        var freed: i64 = 0
+        for i in 0..self.records.len
+            if self.records[i].live and not self.records[i].marked
+                self.records.set(i, Record {
+                    parent: None,
+                    slots: vec_new<Slot>(),
+                    live: false,
+                    marked: false
+                })
+                self.free.push(i)
+                self.live = self.live - 1
+                freed = freed + 1
+            else
+                self.records[i].marked = false
+        freed
 
     # Put `slot` of `scope` into the state DeclareBinding's `kind` names.
     pub fn declare(self: @&ScopeArena, scope: i64, slot: i64,

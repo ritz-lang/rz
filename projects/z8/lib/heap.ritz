@@ -98,6 +98,7 @@ pub struct Heap
     used_bytes: i64
     max_bytes: i64
     live: i64
+    pinned: i64                 # slots below this index are permanent roots
 
 # True when `index` names a live slot that still holds `generation`.
 fn heap_slot_holds(slots: @Vec<Slot>, index: i64, generation: i64) -> bool
@@ -118,7 +119,8 @@ pub fn heap_new(max_bytes: i64) -> Heap
         roots: vec_new<HeapHandle>(),
         used_bytes: 0,
         max_bytes: cap,
-        live: 0
+        live: 0,
+        pinned: 0
     }
 
 # The entry pointers below are sound: each index is bounds-checked against
@@ -208,23 +210,23 @@ impl Heap
         self.roots.clear()
 
     # Bytes currently charged to live entries.
-    pub fn used_bytes(self: @&Heap) -> i64
+    pub fn used_bytes(self: @Heap) -> i64
         self.used_bytes
 
     # Slots in the table, live and free.
-    pub fn slot_count(self: @&Heap) -> i64
+    pub fn slot_count(self: @Heap) -> i64
         self.slots.len
 
     # Live entries.
-    pub fn live_count(self: @&Heap) -> i64
+    pub fn live_count(self: @Heap) -> i64
         self.live
 
     # Roots currently held.
-    pub fn root_count(self: @&Heap) -> i64
+    pub fn root_count(self: @Heap) -> i64
         self.roots.len
 
     # The root at `i`, or None outside 0..root_count.
-    pub fn root_at(self: @&Heap, i: i64) -> Option<HeapHandle>
+    pub fn root_at(self: @Heap, i: i64) -> Option<HeapHandle>
         if i < 0 or i >= self.roots.len
             return None
         Some(self.roots[i])
@@ -260,23 +262,67 @@ impl Heap
     # Free every live unmarked entry, clearing the marks of the survivors.
     # Returns how many entries were freed. Call after marking.
     pub fn sweep(self: @&Heap) -> i64
-        var freed: i64 = 0
+        var freed: Vec<HeapHandle> = vec_new<HeapHandle>()
+        self.sweep_into(@&freed)
+
+    # `sweep`, adding the handle each freed entry had to `freed`, so the
+    # owner of the payloads can drop them. Returns how many were freed.
+    pub fn sweep_into(self: @&Heap, freed: @&Vec<HeapHandle>) -> i64
+        var count: i64 = 0
         for i in 0..self.slots.len
             let slot: *Slot = self.slots.get_ptr(i)
             if slot.live and not slot.marked
                 let generation: i64 = slot.generation
                 let bytes: i64 = slot.bytes
                 slot.live = false
-                slot.marked = false
                 slot.bytes = 0
                 self.used_bytes = self.used_bytes - bytes
                 self.live = self.live - 1
+                freed.push(HeapHandle { index: i, generation: generation })
                 match next_generation(generation)
                     Some(next) =>
                         slot.generation = next
                         self.free.push(i)
                     None => pass
-                freed = freed + 1
+                count = count + 1
             else
                 slot.marked = false
-        freed
+        count
+
+    # True when `h` resolves and the collector has marked it.
+    pub fn is_marked(self: @Heap, h: HeapHandle) -> bool
+        if not heap_slot_holds(@self.slots, h.index, h.generation)
+            return false
+        self.slots[h.index].marked
+
+    # Live entries the collector has marked since `clear_marks`.
+    pub fn marked_count(self: @Heap) -> i64
+        var count: i64 = 0
+        for i in 0..self.slots.len
+            if self.slots[i].live and self.slots[i].marked
+                count = count + 1
+        count
+
+    # --- Permanent entries: the realm's own, made before any script runs. ---
+
+    # Make every slot allocated so far permanent: a root of each collection,
+    # never freed. Call once, before the first slot is freed, so every slot
+    # below the boundary is live.
+    pub fn pin_all(self: @&Heap)
+        self.pinned = self.slots.len
+
+    # How many slots are permanent.
+    pub fn pinned_count(self: @Heap) -> i64
+        self.pinned
+
+    # The handle of permanent slot `i`, or None outside 0..pinned_count.
+    pub fn pinned_at(self: @Heap, i: i64) -> Option<HeapHandle>
+        if i < 0 or i >= self.pinned
+            return None
+        Some(HeapHandle { index: i, generation: self.slots[i].generation })
+
+    # Let the heap hold `extra` bytes beyond what it holds now: the cap a
+    # script gets on top of the realm it runs in.
+    pub fn cap_above_used(self: @&Heap, extra: i64)
+        let room: i64 = if extra < 0 then 0 else extra
+        self.max_bytes = self.used_bytes + room

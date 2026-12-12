@@ -1,0 +1,157 @@
+# test_gc_realm: the collector over the realm's object model, driven by
+# JavaScript parsed from source and run under GcMode.Stress, so a value
+# the roots miss is freed before the script reads it again.
+
+import ritzlib.fs { read_file }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.compile { CompiledProgram, compile_program }
+import lib.fault { Completion }
+import lib.gc { GcMode }
+import lib.host { Host, HostError, TimerId }
+import lib.parse { ParsedScript, parse_script }
+import lib.vm { Vm, vm_new }
+
+const STACK_SLOTS: i64 = 64
+const HEAP_BYTES: i64 = 1_048_576
+
+# A host that keeps what the script logs; it has no clock, timers or modules.
+struct LogHost
+    console: String
+
+impl Host for LogHost
+    fn write_console(self: @&LogHost, text: StrView) -> Result<(), HostError>
+        self.console.push_str(text)
+        Ok(())
+
+    fn now_ms(self: @LogHost) -> Result<f64, HostError>
+        Ok(0.0)
+
+    fn schedule_timer(self: @&LogHost, delay_ms: i64) -> Result<TimerId, HostError>
+        Err(HostError.Timer)
+
+    fn fetch_module(self: @&LogHost, specifier: StrView,
+                    referrer: StrView) -> Result<String, HostError>
+        Err(HostError.Fetch)
+
+    fn random_seed(self: @&LogHost) -> Result<u64, HostError>
+        Ok(1)
+
+# What the script on `vm` has logged.
+fn logged(vm: @Vm<LogHost>) -> String
+    vm.host().console.clone()
+
+# A Vm that collects before every allocation.
+[[test_helper]]
+fn stress_vm() -> Vm<LogHost>
+    match vm_new(LogHost { console: string_new() }, STACK_SLOTS, HEAP_BYTES)
+        Ok(found) =>
+            var vm: Vm<LogHost> = found
+            vm.set_gc_mode(GcMode.Stress)
+            vm
+        Err(_) =>
+            assert false, "the realm installs"
+            vm_new(LogHost { console: string_new() }, STACK_SLOTS, HEAP_BYTES).unwrap()
+
+# Run `source` on `vm`, failing the test unless it completes normally.
+[[test_helper]]
+fn run_source(vm: @&Vm<LogHost>, source: StrView)
+    let script: ParsedScript = match parse_script(source)
+        Ok(found) => found
+        Err(e) =>
+            print("SyntaxError at {e.line}:{e.column}: {e.message}\n")
+            assert false, "the source parses"
+            return
+    let program: CompiledProgram = match compile_program(@script.ast, script.root)
+        Ok(found) => found
+        Err(e) =>
+            print("compile error: {e.describe().as_view()}\n")
+            assert false, "the source compiles"
+            return
+    match vm.run_program(program)
+        Ok(done) =>
+            match done
+                Completion.Normal(_) => pass
+                Completion.Throw(v) =>
+                    print("threw: {vm.describe_thrown(v).as_view()}\n")
+                    assert false, "the script does not throw"
+                _ =>
+                    assert false, "the script completes normally"
+        Err(fault) =>
+            print("fault: {fault.to_string().as_view()}\n")
+            assert false, "the script runs without an engine fault"
+
+# Run the script at `path`, relative to the package, as run_source does.
+[[test_helper]]
+fn run_file(vm: @&Vm<LogHost>, path: StrView)
+    match read_file(path)
+        Ok(source) => run_source(vm, source.as_view())
+        Err(_) =>
+            assert false, "the script reads"
+
+[[test]]
+fn test_closures_in_loops_survive_stress_and_leave_nothing_behind() -> i32
+    var vm: Vm<LogHost> = stress_vm()
+    run_file(@&vm, "test/support/gc_realm/closures_in_loops.js")
+    assert logged(@vm).as_view().eq("10 1035\n"), "each closure kept its own loop scope"
+    assert vm.collections() > 40, "the loop ran under stress"
+    match vm.end_script()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the end-of-script check finds no leak"
+    assert vm.live_objects() == 0, "the function's objects are all freed"
+    assert vm.live_scopes() == 0, "every scope record is freed"
+    0
+
+[[test]]
+fn test_a_closure_keeps_its_captured_scope_and_object_alive() -> i32
+    var vm: Vm<LogHost> = stress_vm()
+    run_file(@&vm, "test/support/gc_realm/captured_scope.js")
+    assert logged(@vm).as_view().eq("42\n"), "the captured object outlived its function"
+    vm.collect()
+    let live: i64 = vm.live_objects()
+    assert vm.collect() == 0, "a second collection finds nothing new to free"
+    assert vm.live_objects() == live, "everything the globals reach stays"
+    run_source(@&vm, "console.log(get());")
+    assert logged(@vm).as_view().eq("42\n42\n"), "the closure still reads its scope"
+    0
+
+[[test]]
+fn test_a_suspended_generator_keeps_its_frame_values() -> i32
+    var vm: Vm<LogHost> = stress_vm()
+    run_file(@&vm, "test/support/gc_realm/suspended_generator.js")
+    assert logged(@vm).as_view().eq("7\n"), "the parked frame's object survived"
+    match vm.end_script()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the end-of-script check finds no leak"
+    assert vm.live_objects() == 0, "the generator and its frame are freed"
+    0
+
+[[test]]
+fn test_strings_and_thrown_errors_are_collected() -> i32
+    var vm: Vm<LogHost> = stress_vm()
+    run_file(@&vm, "test/support/gc_realm/strings_and_errors.js")
+    assert logged(@vm).as_view().eq("80\n"), "the built string and the caught errors read back"
+    match vm.end_script()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the end-of-script check finds no leak"
+    assert vm.live_objects() == 0, "the thrown errors are freed"
+    0
+
+[[test]]
+fn test_a_native_calling_back_into_the_machine_keeps_what_it_holds() -> i32
+    var vm: Vm<LogHost> = stress_vm()
+    run_file(@&vm, "test/support/gc_realm/native_callbacks.js")
+    assert logged(@vm).as_view().eq("2,4,6\n"), "map's result array survived its callbacks"
+    0
+
+[[test]]
+fn test_a_property_name_made_at_run_time_outlives_its_string() -> i32
+    var vm: Vm<LogHost> = stress_vm()
+    run_file(@&vm, "test/support/gc_realm/runtime_names.js")
+    assert logged(@vm).as_view().eq("dynamic\n"), "the interned name is a root"
+    0

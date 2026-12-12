@@ -420,6 +420,22 @@ ZM1–ZM3 use a **non-moving precise mark-sweep**:
   marking and before sweeping, as the spec requires, and finalizers run as
   jobs.
 
+As built, the realm's three stores (objects, strings, BigInts) each own a
+`lib/heap` table, and a handle is a (slot, generation) pair in one of them.
+Everything the realm holds once its intrinsics are installed is pinned:
+permanent, a root of every collection, and outside the script's heap cap.
+The machine adds the embedder's held values, every live frame (registers,
+arguments, callee, `this`, `new.target`, its scope and its handlers'
+scopes), and, through the objects it reaches, each closure's scope record,
+home object and captured `this` and each suspended generator's parked frame.
+A collection runs only where no Rust local holds a value those roots miss:
+at an embedder call and between instructions of the outermost dispatch loop,
+never inside a native that has called back into the machine.
+`GcMode.Stress` collects at each of those points before anything allocates.
+The end-of-script check abandons the frames, drops the held values,
+collects, marks again, and reports a leak when a live entry is one the
+realm's roots do not reach.
+
 ### 5.3 Generational in ZM4
 
 ZM4 adds a nursery and an old generation: allocate in a young semi-space;

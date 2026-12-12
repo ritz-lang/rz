@@ -52,6 +52,7 @@ import lib.convert {
     to_js_string, to_number_abstract, to_property_key
 }
 import lib.fault { Abrupt, Completion, Fault }
+import lib.gc { GcMode, LeakError }
 import lib.host { Host }
 import lib.native {
     ErrorClass, Native, NativeFailure, Natives, VmNative, builtin_failure, call_native,
@@ -155,13 +156,18 @@ struct VmState<H: Host>
     max_depth: i64
     budget: i64                 # instructions left; negative is unlimited
     executed: i64
+    gc: GcMode
+    collections: i64
+    nested: i64                 # nested dispatch loops running (natives calling back)
+    holds: Vec<Value>           # the embedder's handle table
 
 # A machine over a fresh realm with every intrinsic installed, `max_depth`
-# call frames and `max_heap_bytes` of string heap, writing to `host`. Free
-# because a generic type's associated constructor cannot take its type
-# argument from a `Result` slot.
+# call frames, writing to `host`. The realm's own entries are permanent; the
+# objects, strings and BigInts the scripts make may take `max_heap_bytes` in
+# each store beyond them. Free because a generic type's associated
+# constructor cannot take its type argument from a `Result` slot.
 pub fn vm_new<H: Host>(host: H, max_depth: i64, max_heap_bytes: i64) -> Result<Vm<H>, Fault>
-    var realm: Intrinsics = intrinsics_new(max_heap_bytes, MAX_INTERNED_NAMES)
+    var realm: Intrinsics = intrinsics_new(DEFAULT_MAX_HEAP_BYTES, MAX_INTERNED_NAMES)
     let globals: GlobalIntrinsics = match install(@&realm)
         Ok(g) => g
         Err(cause) => return Err(realm_fault(cause))
@@ -177,6 +183,7 @@ pub fn vm_new<H: Host>(host: H, max_depth: i64, max_heap_bytes: i64) -> Result<V
     let generators: Generators = match install_generators(@&realm)
         Ok(found) => found
         Err(cause) => return Err(realm_fault(cause))
+    realm.seal(max_heap_bytes)
     Ok(Vm<H> {
         state: VmState<H> {
             realm: realm,
@@ -192,7 +199,11 @@ pub fn vm_new<H: Host>(host: H, max_depth: i64, max_heap_bytes: i64) -> Result<V
             stack: vec_new<Frame>(),
             max_depth: max_depth,
             budget: UNLIMITED,
-            executed: 0
+            executed: 0,
+            gc: GcMode.OnDemand,
+            collections: 0,
+            nested: 0,
+            holds: vec_new<Value>()
         }
     })
 
@@ -321,6 +332,7 @@ impl<H: Host> Vm<H>
     # Make `def` into a function value: a realm function object running its
     # code. Fails with OutOfMemory when a table cannot grow.
     pub fn make_closure(self: @&Vm<H>, def: FunctionDef) -> Result<Value, Fault>
+        stress_point(@&self.state)
         let lexical: bool = def.code.has_lexical_this()
         let code: i64 = match self.state.functions.add_code(def.code)
             Ok(at) => at
@@ -343,6 +355,7 @@ impl<H: Host> Vm<H>
     # Take every function of `program` and return its entry function, ready
     # to run, closed over no scope.
     pub fn load_program(self: @&Vm<H>, program: CompiledProgram) -> Result<Value, Fault>
+        stress_point(@&self.state)
         match load_code(@&self.state, program)
             Ok(v) => Ok(v)
             Err(abrupt) => Err(fault_of(abrupt))
@@ -368,6 +381,7 @@ impl<H: Host> Vm<H>
 
     # An ordinary object with no properties, linked to Object.prototype.
     pub fn allocate_object(self: @&Vm<H>) -> Result<Value, Fault>
+        stress_point(@&self.state)
         match self.state.realm.new_object_with(self.state.realm.object_prototype())
             Ok(h) => Ok(Value.from_object(h))
             Err(cause) => Err(realm_fault(cause))
@@ -384,6 +398,69 @@ impl<H: Host> Vm<H>
     # Call frames currently live.
     pub fn frames(self: @Vm<H>) -> i64
         self.state.stack.len
+
+    # Collect on demand only, or under Stress at every allocation point: each
+    # embedder allocation and each instruction of the outermost loop that
+    # may allocate.
+    pub fn set_gc_mode(self: @&Vm<H>, mode: GcMode)
+        self.state.gc = mode
+
+    # Collections this Vm has run, on demand and under stress.
+    pub fn collections(self: @Vm<H>) -> i64
+        self.state.collections
+
+    # Objects live beyond the realm's own.
+    pub fn live_objects(self: @Vm<H>) -> i64
+        self.state.realm.script_objects()
+
+    # Object bytes charged against the heap cap beyond the realm's own.
+    pub fn heap_used(self: @Vm<H>) -> i64
+        self.state.realm.script_object_bytes()
+
+    # Scope records live.
+    pub fn live_scopes(self: @Vm<H>) -> i64
+        self.state.scopes.live_count()
+
+    # Keep `v` alive across collections until `release`: the embedder's
+    # handle table. A value that names no heap entry needs no hold, and
+    # holding a held value again changes nothing. OutOfMemory when the table
+    # cannot grow.
+    pub fn hold(self: @&Vm<H>, v: Value) -> Result<(), Fault>
+        if v.handle().is_none() or held_at(@self.state.holds, v).is_some()
+            return Ok(())
+        if not self.state.holds.push(v)
+            return Err(Fault.OutOfMemory)
+        Ok(())
+
+    # Stop holding `v`, leaving it collectable. Internal when `v` names a
+    # heap entry that is not held.
+    pub fn release(self: @&Vm<H>, v: Value) -> Result<(), Fault>
+        if v.handle().is_none()
+            return Ok(())
+        match held_at(@self.state.holds, v)
+            Some(at) =>
+                self.state.holds.remove_at(at)
+                Ok(())
+            None => Err(Fault.Internal("the value is not held"))
+
+    # Collect from the held values, the realm and every live frame. Returns
+    # how many objects were freed.
+    pub fn collect(self: @&Vm<H>) -> i64
+        collect_state(@&self.state)
+
+    # The script is over: abandon its frames, drop every held value and
+    # collect from the realm's roots alone. Leaked when a live entry is one
+    # those roots do not reach: what a sweep that missed it leaves behind.
+    pub fn end_script(self: @&Vm<H>) -> Result<(), LeakError>
+        self.state.stack.clear()
+        self.state.holds.clear()
+        collect_state(@&self.state)
+        mark_roots(@&self.state)
+        let reached: i64 = self.state.realm.marked_entries()
+        let live: i64 = self.state.realm.live_entries()
+        if reached != live
+            return Err(LeakError.Leaked { baseline: reached, live: live })
+        Ok(())
 
     # Call `callee` with `args` and run to a completion, or until the step
     # budget runs out. A run after BudgetExhausted resumes the frames already
@@ -556,7 +633,10 @@ fn step<H: Host>(s: @&VmState<H>, f: i64, base: i64) -> Result<Flow, Abrupt>
                 None => return Err(internal("no instruction at the program counter"))
         None => return Err(internal("the frame names no compiled code"))
     s.stack[f].pc = pc + 1
-    match family_of(insn.op)
+    let family: Family = family_of(insn.op)
+    if may_allocate(family)
+        stress_point(s)
+    match family
         Family.Return =>
             let v: Value = get_reg(s, f, insn.a as i64)?
             return finish_frame(s, base, v)
@@ -570,6 +650,15 @@ fn step<H: Host>(s: @&VmState<H>, f: i64, base: i64) -> Result<Flow, Abrupt>
         Family.Handler => handler_step(s, f, code_len, insn)?
         Family.Enumerate => enumerate_step(s, f, code_index, code_len, insn)?
     Ok(Flow.Next)
+
+# True for a family whose instructions may allocate: every one but a
+# return, a jump and a handler push or pop.
+fn may_allocate(family: Family) -> bool
+    match family
+        Family.Return => false
+        Family.Jump => false
+        Family.Handler => false
+        _ => true
 
 # The step function each opcode belongs to.
 enum Family
@@ -1370,7 +1459,9 @@ fn call_function<H: Host>(s: @&VmState<H>, callee: Value, this: Value,
 fn run_nested<H: Host>(s: @&VmState<H>, base: i64) -> Result<Value, Abrupt>
     let saved: i64 = s.budget
     s.budget = UNLIMITED
+    s.nested += 1
     let done: Result<Completion, Fault> = dispatch(s, base)
+    s.nested -= 1
     s.budget = saved
     match done
         Ok(c) =>
@@ -2135,3 +2226,116 @@ fn uncaught_text<H: Host>(s: @&VmState<H>, value: Value) -> Result<String, Abrup
     var out: String = string_new()
     format_into(@&out, "{name_text.as_view()}: {message_text.as_view()}")
     Ok(out)
+
+# ============================================================================
+# The collector's roots
+# ============================================================================
+#
+# The realm marks its own permanent entries and its property names; the
+# machine adds what it keeps outside the realm: the embedder's held values,
+# every value a live frame holds, the scope records frames and closures
+# reach, and the frames of suspended generators, reached through their
+# generator objects. A collection runs only where no local of the machine's
+# own code holds a value the roots miss: between instructions of the
+# outermost loop, and at an embedder call.
+
+# Collect before an allocation when Stress asks for it and no nested loop is
+# running: a native that calls back into the machine holds values the roots
+# cannot see.
+fn stress_point<H: Host>(s: @&VmState<H>)
+    if s.gc == GcMode.Stress and s.nested == 0
+        collect_state(s)
+
+# One full collection. Returns how many objects were freed.
+fn collect_state<H: Host>(s: @&VmState<H>) -> i64
+    s.collections += 1
+    mark_roots(s)
+    var freed: Vec<HeapHandle> = vec_new<HeapHandle>()
+    let count: i64 = s.realm.finish_collection(@&freed)
+    s.scopes.sweep()
+    for gone in freed
+        forget_generator(s, gone)
+    count
+
+# Mark everything reachable from the realm and the machine.
+fn mark_roots<H: Host>(s: @&VmState<H>)
+    var gray: Vec<HeapHandle> = s.realm.begin_collection()
+    s.scopes.clear_marks()
+    var values: Vec<Value> = vec_new<Value>()
+    for v in s.holds
+        values.push(v)
+    for f in 0..s.stack.len
+        frame_values(@s.stack[f], @&s.scopes, @&values)
+    loop
+        while values.len > 0
+            s.realm.mark_value(values.pop(), @&gray)
+        if gray.len == 0
+            break
+        let h: HeapHandle = gray.pop()
+        s.realm.trace_object(h, @&gray)
+        trace_machine_payload(s, h, @&values)
+
+# Add every value frame `frame` holds to `values`, marking its scopes.
+fn frame_values(frame: @Frame, scopes: @&ScopeArena, values: @&Vec<Value>)
+    for r in 0..frame.regs.len
+        values.push(frame.regs[r])
+    for a in 0..frame.args.len
+        values.push(frame.args[a])
+    values.push(frame.callee)
+    values.push(frame.this)
+    match frame.new_target
+        Some(v) => values.push(v)
+        None => pass
+    match frame.scope
+        Some(scope) => scopes.mark(scope, values)
+        None => pass
+    for i in 0..frame.handlers.len
+        match frame.handlers[i].scope
+            Some(scope) => scopes.mark(scope, values)
+            None => pass
+
+# Add what the machine keeps beside object `h` to `values`: a closure's
+# scope, home object and captured `this`; a suspended generator's frame.
+fn trace_machine_payload<H: Host>(s: @&VmState<H>, h: HeapHandle, values: @&Vec<Value>)
+    let object: Value = Value.from_object(h)
+    match s.functions.resolve(object)
+        Some(info) =>
+            match info.env
+                Some(scope) => s.scopes.mark(scope, values)
+                None => pass
+            match info.home_object
+                Some(home) => values.push(Value.from_object(home))
+                None => pass
+            values.push(info.this)
+        None => pass
+    match generator_record(s, object)
+        Some(record) =>
+            if is_parked(s.generators.records[record].status)
+                let at: i64 = s.generators.records[record].parked_at
+                frame_values(@s.generators.parked[at], @&s.scopes, values)
+        None => pass
+
+# True while a generator's frame waits in `parked`.
+fn is_parked(status: GeneratorStatus) -> bool
+    match status
+        GeneratorStatus.SuspendedStart => true
+        GeneratorStatus.SuspendedYield => true
+        GeneratorStatus.Running => false
+        GeneratorStatus.Completed => false
+
+# Drop the generator record of `gone`, a freed object, and its parked frame.
+fn forget_generator<H: Host>(s: @&VmState<H>, gone: HeapHandle)
+    let record: i64 = match s.generators.by_object.get(gone.index())
+        Some(found) => found
+        None => return
+    s.generators.by_object.remove(gone.index())
+    if is_parked(s.generators.records[record].status)
+        unpark(s, record)
+    s.generators.records[record].status = GeneratorStatus.Completed
+
+# The index of `v` in the handle table, or None when it is not held.
+fn held_at(holds: @Vec<Value>, v: Value) -> Option<i64>
+    for i in 0..holds.len
+        if holds[i].tag == v.tag and same_handle(holds[i].payload, v.payload)
+            return Some(i)
+    None

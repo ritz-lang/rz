@@ -12,6 +12,7 @@ import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 
 import lib.bytecode { Function, FrameShape, Insn, Opcode, SourceSpan }
+import lib.gc { GcMode }
 import lib.heap { HeapHandle }
 import lib.closure { FunctionDef, FunctionKind }
 import lib.value { Value, ValueTag }
@@ -771,4 +772,274 @@ fn test_try_leave_without_a_handler_is_an_internal_fault() -> i32
         Fault.Internal(_) => pass
         _ =>
             assert false, "an unbalanced TryLeave is an engine bug"
+    0
+
+# ============================================================================
+# The collector, its roots and the heap cap
+# ============================================================================
+
+# A program that jumps to itself and never returns.
+[[test_helper]]
+fn spin_program() -> Function
+    var f: Function = new_function(1, 1)
+    let at: i64 = f.emit(Insn.forward_jump(Opcode.Jump))
+    match f.patch_jump(at, 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the spin jumps to itself"
+    f
+
+# A new ordinary object, failing the calling test when the heap refuses it.
+[[test_helper]]
+fn new_object(vm: @&Vm<QuietHost>) -> Value
+    match vm.allocate_object()
+        Ok(v) => v
+        Err(_) =>
+            assert false, "an ordinary object fits the heap"
+            Value.from_undefined()
+
+[[test]]
+fn test_collection_keeps_frame_values_and_sweeps_the_rest() -> i32
+    var vm: Vm<QuietHost> = small_vm(8)
+    let callee: Value = closure_of(@&vm, spin_program())
+    let rooted: Value = new_object(@&vm)
+    var args: Vec<Value> = vec_new<Value>()
+    args.push(rooted)
+    vm.set_budget(2)
+    match ran_fault(@&vm, callee, @args)
+        Fault.BudgetExhausted => pass
+        _ =>
+            assert false, "the spin stops on its budget"
+    let doomed: Value = new_object(@&vm)
+    assert doomed.tag() == ValueTag.Object, "allocate_object makes an object"
+    assert vm.live_objects() == 4, "the closure, its prototype, the rooted object, the doomed one"
+    assert vm.collect() == 1, "only the unrooted object is freed"
+    assert vm.live_objects() == 3, "the frame's values and what they reach survive"
+    match vm.closure_info(callee)
+        Some(_) => pass
+        None =>
+            assert false, "the callee is rooted by its frame"
+    match vm.closure_info(doomed)
+        Some(_) =>
+            assert false, "a freed object resolves to nothing"
+        None => pass
+    0
+
+[[test]]
+fn test_gc_stress_keeps_the_live_heap_bounded() -> i32
+    var vm: Vm<QuietHost> = small_vm(8)
+    for _ in 0..10
+        for _ in 0..100
+            new_object(@&vm)
+        assert vm.live_objects() == 100, "the round's objects are live until collection"
+        assert vm.collect() == 100, "the round's objects are all unreachable"
+        assert vm.live_objects() == 0, "nothing survives without a root"
+    0
+
+[[test]]
+fn test_an_allocation_past_the_heap_cap_is_out_of_memory() -> i32
+    var vm: Vm<QuietHost> = match vm_new(QuietHost {}, 8, 0)
+        Ok(made) => made
+        Err(_) =>
+            assert false, "the realm installs outside the script's cap"
+            return 1
+    match vm.make_closure(FunctionDef.new(new_function(0, 0), FunctionKind.Normal))
+        Ok(_) =>
+            assert false, "a function object does not fit a zero-byte heap"
+        Err(fault) =>
+            match fault
+                Fault.OutOfMemory => pass
+                _ =>
+                    assert false, "the cap refusal is OutOfMemory"
+    match vm.allocate_object()
+        Ok(_) =>
+            assert false, "an ordinary object does not fit either"
+        Err(fault) =>
+            match fault
+                Fault.OutOfMemory => pass
+                _ =>
+                    assert false, "the cap refusal is OutOfMemory"
+    0
+
+[[test]]
+fn test_a_function_object_is_charged_its_payload_bytes() -> i32
+    var roomy: Vm<QuietHost> = small_vm(8)
+    let before: i64 = roomy.heap_used()
+    closure_of(@&roomy, new_function(0, 0))
+    let one_function: i64 = roomy.heap_used() - before
+    assert one_function > 0, "a function object costs bytes"
+    var vm: Vm<QuietHost> = match vm_new(QuietHost {}, 8, one_function)
+        Ok(made) => made
+        Err(_) =>
+            assert false, "the realm installs"
+            return 1
+    match vm.make_closure(FunctionDef.new(new_function(0, 0), FunctionKind.Normal))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "one function fits a heap of one function's bytes"
+    match vm.make_closure(FunctionDef.new(new_function(0, 0), FunctionKind.Normal))
+        Ok(_) =>
+            assert false, "a second function does not fit"
+        Err(fault) =>
+            match fault
+                Fault.OutOfMemory => pass
+                _ =>
+                    assert false, "the cap refusal is OutOfMemory"
+    assert vm.collect() > 0, "the unheld function is collectable"
+    match vm.make_closure(FunctionDef.new(new_function(0, 0), FunctionKind.Normal))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a collection returns the freed bytes to the cap"
+    0
+
+# ============================================================================
+# GcMode.Stress, held values and the end-of-script leak check
+# ============================================================================
+
+# A Vm that collects before every allocation.
+fn stress_vm() -> Vm<QuietHost>
+    var vm: Vm<QuietHost> = small_vm(8)
+    vm.set_gc_mode(GcMode.Stress)
+    vm
+
+# The function value `code` makes, held so collections keep it.
+[[test_helper]]
+fn held_closure(vm: @&Vm<QuietHost>, code: Function) -> Value
+    let v: Value = closure_of(vm, code)
+    match vm.hold(v)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the handle table takes the closure"
+    v
+
+[[test]]
+fn test_gc_stress_collects_before_every_allocation() -> i32
+    var stressed: Vm<QuietHost> = stress_vm()
+    var calm: Vm<QuietHost> = small_vm(8)
+    for _ in 0..3
+        new_object(@&stressed)
+        new_object(@&calm)
+    assert stressed.collections() == 3, "one collection per allocation"
+    assert calm.collections() == 0, "on demand collects only when asked"
+    assert calm.live_objects() == 3, "nothing collected the calm heap"
+    0
+
+[[test]]
+fn test_gc_stress_frees_a_value_nothing_holds() -> i32
+    var vm: Vm<QuietHost> = stress_vm()
+    new_object(@&vm)
+    new_object(@&vm)
+    assert vm.live_objects() == 1, "the first object went at the second allocation"
+    0
+
+[[test]]
+fn test_a_held_value_survives_every_collection_until_released() -> i32
+    var vm: Vm<QuietHost> = stress_vm()
+    let kept: Value = new_object(@&vm)
+    match vm.hold(kept)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the handle table takes the object"
+    new_object(@&vm)
+    new_object(@&vm)
+    assert vm.live_objects() == 2, "the held object and the newest one"
+    assert vm.collect() == 1, "an on-demand collection keeps the held object too"
+    match vm.release(kept)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a held value releases"
+    assert vm.collect() == 1, "a released value is collectable"
+    assert vm.live_objects() == 0, "nothing is held"
+    0
+
+[[test]]
+fn test_releasing_a_value_not_held_is_an_internal_fault() -> i32
+    var vm: Vm<QuietHost> = small_vm(8)
+    let loose: Value = new_object(@&vm)
+    match vm.release(loose)
+        Ok(_) =>
+            assert false, "an object that was never held does not release"
+        Err(f) =>
+            match f
+                Fault.Internal(_) => pass
+                _ =>
+                    assert false, "the refusal is Internal"
+    match vm.release(Value.from_number(1.0))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a number needs no hold and releases trivially"
+    0
+
+[[test]]
+fn test_gc_stress_keeps_frame_values_through_a_mid_call_allocation() -> i32
+    var f: Function = new_function(1, 1)
+    f.emit(Insn { op: Opcode.Call, a: 0, b: 0, c: 0 })
+    var vm: Vm<QuietHost> = stress_vm()
+    let callee: Value = closure_of(@&vm, f)
+    var args: Vec<Value> = vec_new<Value>()
+    args.push(Value.from_number(1.0))
+    let before: i64 = vm.collections()
+    let thrown: Value = thrown_value(ran(@&vm, callee, @args))
+    assert thrown.tag() == ValueTag.Object, "calling a number throws a TypeError object"
+    assert vm.collections() == before + 1, "the call collected before it allocated the TypeError"
+    match vm.closure_info(callee)
+        Some(_) => pass
+        None =>
+            assert false, "the frame rooted its callee"
+    assert vm.live_objects() >= 3, "the callee, its prototype and the thrown object"
+    0
+
+[[test]]
+fn test_gc_stress_call_and_construct_finish_with_held_functions() -> i32
+    var callee_code: Function = new_function(1, 1)
+    emit_return(@&callee_code, 0)
+    var f: Function = new_function(1, 2)
+    emit_load_number(@&f, 1, 7.0)
+    f.emit(Insn { op: Opcode.Call, a: 0, b: 1, c: 1 })
+    emit_return(@&f, 0)
+    var ctor_code: Function = new_function(0, 1)
+    emit_return(@&ctor_code, 0)
+    var vm: Vm<QuietHost> = stress_vm()
+    let callee_fn: Value = held_closure(@&vm, callee_code)
+    let root: Value = held_closure(@&vm, f)
+    let ctor: Value = held_closure(@&vm, ctor_code)
+    var args: Vec<Value> = vec_new<Value>()
+    args.push(callee_fn)
+    assert normal_number(ran(@&vm, root, @args)) == 7.0, "the callee returns its argument"
+    match constructed(@&vm, ctor, @no_args())
+        Completion.Normal(v) =>
+            assert v.tag() == ValueTag.Object, "construct yields an object"
+            match vm.closure_info(v)
+                Some(_) =>
+                    assert false, "the constructed object is not the constructor"
+                None => pass
+        Completion.Throw(_) =>
+            assert false, "a held constructor survives the allocation of `this`"
+        Completion.Return(_) =>
+            assert false, "construct does not return"
+        Completion.Break(_) =>
+            assert false, "nothing breaks here"
+        Completion.Continue(_) =>
+            assert false, "nothing continues here"
+    assert vm.live_objects() == 7, "three held functions, their prototypes and the new object"
+    0
+
+[[test]]
+fn test_end_script_returns_the_heap_to_the_realm_baseline() -> i32
+    var vm: Vm<QuietHost> = stress_vm()
+    let spin: Value = held_closure(@&vm, spin_program())
+    var args: Vec<Value> = vec_new<Value>()
+    args.push(new_object(@&vm))
+    vm.set_budget(2)
+    match ran_fault(@&vm, spin, @args)
+        Fault.BudgetExhausted => pass
+        _ =>
+            assert false, "the spin stops on its budget"
+    assert vm.frames() == 1, "the spin's frame is live"
+    match vm.end_script()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "nothing outlives the script"
+    assert vm.frames() == 0, "the script's frames are abandoned"
+    assert vm.live_objects() == 0, "only the realm's own objects are live"
     0
