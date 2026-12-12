@@ -3,10 +3,11 @@
 #
 # A Machine reads its input a byte at a time; a CR or a CR LF pair reads as
 # one LF, as the spec's input stream preprocessing makes it. Tokens view the
-# machine's buffers and are good until the next token is asked for. No heap.
+# machine's buffers and are good until the next token is asked for. A tag's
+# name, attributes and values grow in heap buffers, so none is cut short.
 
 import ritzlib.ascii { ascii_to_lower }
-import ritzlib.int_ops { int_min }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.span
 import ritzlib.strview { StrView }
@@ -16,16 +17,10 @@ import lib.dom.attribute { Attribute, attribute_new }
 import lib.html.token
 import lib.html.tokenizer_state { State, content_state }
 
-# Maximum sizes for buffers
-pub const MAX_TAG_NAME_LEN: u32 = 256
-const MAX_ATTR_NAME_LEN: u32 = 256
-const MAX_ATTR_VALUE_LEN: u32 = 4096
-const MAX_ATTRS: u32 = 64
-
-# Bytes shared by one tag's attribute names and values. Holds at least
-# seven attributes of maximal name+value length; past that, a name that no
-# longer fits drops its attribute and a value is truncated.
-const MAX_ATTR_BYTES: u32 = 32768
+# Sizes of the buffers that stay fixed: a DOCTYPE's name and identifiers, the
+# `script` spotter and a comment. Longer input is cut.
+const MAX_DOCTYPE_NAME_LEN: u32 = 256
+const MAX_DOCTYPE_ID_LEN: u32 = 4096
 const MAX_COMMENT_LEN: u32 = 65536
 
 pub const REPLACEMENT_CHAR: u32 = 0xFFFD
@@ -39,9 +34,16 @@ pub struct InputMark
     pos: u64
     col: u32
 
+# Where one attribute's name and value sit in Machine.attr_bytes.
+struct AttrSpan
+    name_start: i64
+    name_len: i64
+    value_start: i64
+    value_len: i64
+
 # A DOCTYPE's public or system identifier: missing until its opening quote.
 pub struct DoctypeId
-    bytes: [MAX_ATTR_VALUE_LEN]u8
+    bytes: [MAX_DOCTYPE_ID_LEN]u8
     len: u32
     present: bool
 
@@ -72,26 +74,22 @@ pub struct Machine
     return_state: State      # State to return to after character reference
 
     # Current token being built
-    # Tag name buffer
-    tag_name: [MAX_TAG_NAME_LEN]u8
-    tag_name_len: u32
+    tag_name: Vec<u8>
     is_end_tag: i32
 
-    # The attribute being read, if any, and its buffers
+    # The names and values of the tag's attributes, one after the other: the
+    # name being read, then its value, are appended in place. The bytes live
+    # until the next tag starts (clear_tag).
+    attr_bytes: Vec<u8>
+    # The attribute being read, if any: where its name and value begin.
     attr_open: bool
-    attr_name: [MAX_ATTR_NAME_LEN]u8
-    attr_name_len: u32
-    attr_value: [MAX_ATTR_VALUE_LEN]u8
-    attr_value_len: u32
-
-    # Attribute storage. Each finished attribute's name and value are
-    # copied into attr_bytes, so attrs[i] stays intact when the next
-    # attribute reuses attr_name/attr_value. Like tag_name, the bytes live
-    # until the next tag starts (clear_tag); no heap, no free.
-    attrs: [MAX_ATTRS]Attribute
-    attr_count: u32
-    attr_bytes: [MAX_ATTR_BYTES]u8
-    attr_bytes_len: u32
+    attr_name_start: i64
+    attr_value_start: i64
+    # The finished attributes, as offsets: the buffer moves as it grows.
+    attr_spans: Vec<AttrSpan>
+    # The same, as the Attributes a start tag token points at; made when the
+    # token is emitted, when the buffer has stopped moving.
+    attrs: Vec<Attribute>
 
     # Self-closing flag
     self_closing: i32
@@ -101,14 +99,14 @@ pub struct Machine
     comment_len: u32
 
     # DOCTYPE data
-    doctype_name: [MAX_TAG_NAME_LEN]u8
+    doctype_name: [MAX_DOCTYPE_NAME_LEN]u8
     doctype_name_len: u32
     doctype_public_id: DoctypeId
     doctype_system_id: DoctypeId
     doctype_force_quirks: i32
 
     # The letters after `<` in escaped script data, to spot `script`
-    temp_buffer: [MAX_TAG_NAME_LEN]u8
+    temp_buffer: [MAX_DOCTYPE_NAME_LEN]u8
     temp_buffer_len: u32
 
     # Character reference decoding
@@ -121,8 +119,7 @@ pub struct Machine
     raw_lt_mark: InputMark
 
     # Last emitted start tag name (for end tag matching in raw text)
-    last_start_tag: [MAX_TAG_NAME_LEN]u8
-    last_start_tag_len: u32
+    last_start_tag: Vec<u8>
 
 # Appends `b` to `dst[0..*len]` when there is room.
 fn push_byte(dst: [u8], len: @&u32, b: u8)
@@ -152,6 +149,26 @@ fn push_name_char(dst: [u8], len: @&u32, c: i32)
     else
         push_byte(dst, len, ascii_to_lower(c as u8))
 
+# Appends `cp` to `dst` as UTF-8.
+fn vec_push_code_point(dst: @&Vec<u8>, cp: u32)
+    let e = utf8_encode_cp(cp)
+    for k in 0..e.len
+        dst.push(e.bytes[k])
+
+# Appends input char `c`; NUL, a parse error, becomes U+FFFD.
+fn vec_push_input_char(dst: @&Vec<u8>, c: i32)
+    if c == 0
+        vec_push_code_point(dst, REPLACEMENT_CHAR)
+    else
+        dst.push(c as u8)
+
+# As `vec_push_input_char`, with ASCII upper case lowered, for names.
+fn vec_push_name_char(dst: @&Vec<u8>, c: i32)
+    if c == 0
+        vec_push_code_point(dst, REPLACEMENT_CHAR)
+    else
+        dst.push(ascii_to_lower(c as u8))
+
 pub fn emit_character(c: u32) -> Token
     var tok = token_eof()
     tok.kind = TOKEN_CHARACTER
@@ -171,9 +188,12 @@ impl Machine
         t.state = State.Data
         t.return_state = State.Data
 
+        t.tag_name = vec_new<u8>()
+        t.attr_bytes = vec_new<u8>()
+        t.attr_spans = vec_new<AttrSpan>()
+        t.attrs = vec_new<Attribute>()
+        t.last_start_tag = vec_new<u8>()
         t.clear_tag()
-        t.attr_name_len = 0
-        t.attr_value_len = 0
         t.start_comment()
         t.start_doctype()
 
@@ -182,7 +202,6 @@ impl Machine
         t.char_ref_mark = InputMark { pos: 0, col: 1 }
         t.queued_char = None
         t.raw_lt_mark = InputMark { pos: 0, col: 1 }
-        t.last_start_tag_len = 0
 
         t
 
@@ -234,11 +253,12 @@ impl Machine
         true
 
     fn clear_tag(self: @&Machine)
-        self.tag_name_len = 0
+        self.tag_name.clear()
         self.is_end_tag = 0
         self.attr_open = false
-        self.attr_count = 0
-        self.attr_bytes_len = 0
+        self.attr_bytes.clear()
+        self.attr_spans.clear()
+        self.attrs.clear()
         self.self_closing = 0
 
     pub fn start_tag_token(self: @&Machine, is_end: bool)
@@ -246,59 +266,53 @@ impl Machine
         self.is_end_tag = if is_end then 1 else 0
 
     pub fn append_to_tag_name(self: @&Machine, c: i32)
-        push_name_char(@&self.tag_name, @&self.tag_name_len, c)
+        vec_push_name_char(@&self.tag_name, c)
 
-    fn attr_name_view(self: @Machine) -> StrView
-        let name: [u8] = @self.attr_name
-        name[0..self.attr_name_len as i64].as_strview()
+    # The bytes of attr_bytes from `start`, `len` long.
+    fn attr_text(self: @Machine, start: i64, len: i64) -> StrView
+        self.attr_bytes.as_view().skip(start).take(len)
 
-    # True when the tag already has an attribute named as the one being read.
+    # True when the tag already has an attribute named as the one being read,
+    # whose name is attr_bytes[name_start..value_start).
     fn is_duplicate_attr(self: @Machine) -> bool
-        let name = self.attr_name_view()
-        for i in 0..self.attr_count as i64
-            if self.attrs[i].name.eq(name)
+        let name_len = self.attr_value_start - self.attr_name_start
+        let name = self.attr_text(self.attr_name_start, name_len)
+        for i in 0..self.attr_spans.len()
+            let span = self.attr_spans.get(i)
+            if self.attr_text(span.name_start, span.name_len).eq(name)
                 return true
         false
 
     # Adds the attribute being read to the tag. A duplicate (a parse error) is
-    # dropped, as is one whose name no longer fits; a value that doesn't fit is
-    # truncated.
+    # dropped, and its bytes with it.
     fn finish_attr(self: @&Machine)
         if not self.attr_open
             return
         self.attr_open = false
-        if self.attr_count >= MAX_ATTRS or self.is_duplicate_attr()
+        if self.is_duplicate_attr()
+            self.attr_bytes.truncate(self.attr_name_start)
             return
-        if self.attr_name_len > MAX_ATTR_BYTES - self.attr_bytes_len
-            return
-        let name_start = self.attr_bytes_len
-        for i in 0..self.attr_name_len
-            self.attr_bytes[name_start + i] = self.attr_name[i]
-        self.attr_bytes_len = name_start + self.attr_name_len
-
-        let value_len = int_min(self.attr_value_len, MAX_ATTR_BYTES - self.attr_bytes_len)
-        let value_start = self.attr_bytes_len
-        for i in 0..value_len
-            self.attr_bytes[value_start + i] = self.attr_value[i]
-        self.attr_bytes_len = value_start + value_len
-
-        let name = StrView { ptr: @self.attr_bytes[name_start], len: self.attr_name_len as u64 }
-        let value = StrView { ptr: @self.attr_bytes[value_start], len: value_len as u64 }
-        self.attrs[self.attr_count] = attribute_new(name, value)
-        self.attr_count = self.attr_count + 1
+        self.attr_spans.push(AttrSpan {
+            name_start: self.attr_name_start,
+            name_len: self.attr_value_start - self.attr_name_start,
+            value_start: self.attr_value_start,
+            value_len: self.attr_bytes.len() - self.attr_value_start
+        })
 
     # Starts a new attribute, finishing the one before it.
     pub fn start_attr(self: @&Machine)
         self.finish_attr()
         self.attr_open = true
-        self.attr_name_len = 0
-        self.attr_value_len = 0
+        self.attr_name_start = self.attr_bytes.len()
+        self.attr_value_start = self.attr_name_start
 
+    # The value starts where the name ends, so a name only grows before it.
     pub fn append_to_attr_name(self: @&Machine, c: i32)
-        push_name_char(@&self.attr_name, @&self.attr_name_len, c)
+        vec_push_name_char(@&self.attr_bytes, c)
+        self.attr_value_start = self.attr_bytes.len()
 
     pub fn append_to_attr_value(self: @&Machine, c: i32)
-        push_input_char(@&self.attr_value, @&self.attr_value_len, c)
+        vec_push_input_char(@&self.attr_bytes, c)
 
     pub fn start_comment(self: @&Machine)
         self.comment_len = 0
@@ -340,13 +354,18 @@ impl Machine
         var tok = token_eof()
         tok.kind = TOKEN_START_TAG
         tok.start_tag.name = self.tag_name_view()
-        tok.start_tag.attrs = @self.attrs[0]
-        tok.start_tag.attr_count = self.attr_count
+        self.attrs.clear()
+        for i in 0..self.attr_spans.len()
+            let span = self.attr_spans.get(i)
+            self.attrs.push(attribute_new(
+                self.attr_text(span.name_start, span.name_len),
+                self.attr_text(span.value_start, span.value_len)))
+        tok.start_tag.attrs = self.attrs.as_ptr()
+        tok.start_tag.attr_count = self.attrs.len() as u32
         tok.start_tag.self_closing = self.self_closing
 
-        for i in 0..self.tag_name_len
-            self.last_start_tag[i] = self.tag_name[i]
-        self.last_start_tag_len = self.tag_name_len
+        self.last_start_tag.clear()
+        self.last_start_tag.push_span(self.tag_name.as_view().as_bytes())
         tok
 
     fn emit_end_tag(self: @Machine) -> Token
@@ -406,13 +425,11 @@ impl Machine
         Some(self.emit_start_tag())
 
     fn tag_name_view(self: @Machine) -> StrView
-        let name: [u8] = @self.tag_name
-        name[0..self.tag_name_len as i64].as_strview()
+        self.tag_name.as_view()
 
     # True when the end tag being read closes the last start tag emitted.
     pub fn is_appropriate_end_tag(self: @Machine) -> bool
-        let last: [u8] = @self.last_start_tag
-        self.tag_name_view().eq(last[0..self.last_start_tag_len as i64].as_strview())
+        self.tag_name_view().eq(self.last_start_tag.as_view())
 
     pub fn close_comment(self: @&Machine) -> Option<Token>
         self.state = State.Data
@@ -450,9 +467,9 @@ impl Machine
     pub fn char_ref_result(self: @&Machine, first: u32, second: Option<u32>) -> Option<Token>
         self.state = self.return_state
         if self.return_state.is_attribute_value()
-            push_code_point(@&self.attr_value, @&self.attr_value_len, first)
+            vec_push_code_point(@&self.attr_bytes, first)
             match second
-                Some(cp) => push_code_point(@&self.attr_value, @&self.attr_value_len, cp)
+                Some(cp) => vec_push_code_point(@&self.attr_bytes, cp)
                 None => pass
             return None
         self.queued_char = second
