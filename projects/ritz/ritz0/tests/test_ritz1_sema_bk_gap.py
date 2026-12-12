@@ -309,3 +309,47 @@ def test_a_field_through_an_address_has_no_bool_kind_gap(request, tmp_path, comp
     assert int(gap.group(1)) == 0, f"{compiler}: {gap.group(1)} bool-kind gaps\n{out}"
     assert comp.returncode == 0 and (work / "main.ll").exists(), \
         f"{compiler} refused a bool field through an address:\n{out}"
+
+
+# A match arm's binding that reuses the name of the `let` / `var`
+# the match initialises.  sema_bool_kind judged the arms after the arm's scope
+# had closed, so `Ok(s) => s` found no `s` (or the let's own) and Sema was
+# unsure where the emitter, reading the declared type, was not.  Each row is a
+# typed binding the emitter names, so the gap shows as `bk-gap`.
+SHADOW_STRUCT = """\
+struct S
+    n: i32
+    ok: bool
+
+fn mk() -> Result<S, i32>
+    Ok(S { n: 1, ok: true })
+
+fn mo() -> Option<S>
+    Some(S { n: 1, ok: true })
+
+fn main() -> i32
+    let a: S = match mk()
+        Ok(a) => a
+        Err(e) => return 3
+    var b: S = match mo()
+        Some(b) => b
+        None => return 4
+    let c: S = match mo()
+        Some(c) => match mk()
+            Ok(d) => d
+            Err(e) => c
+        None => return 5
+    let d: S = match mk()
+        Ok(d) => if d.ok then d else a
+        Err(e) => return 6
+    if a.ok and b.ok and c.ok and d.ok
+        return 0
+    1
+"""
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_match_arm_binding_that_reuses_the_lets_name_has_no_bool_kind_gap(request, tmp_path, compiler):
+    request.getfixturevalue("ritz1_bin")
+    comp, out = _run_probe(compiler, tmp_path, "bk_gap_shadow", SHADOW_STRUCT, "1")
+    _assert_no_gap(compiler, out, comp, "a match arm binding the let's own name")
