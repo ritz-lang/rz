@@ -411,7 +411,7 @@ image, `/bin/init`, `/etc` and the layout. Other projects own the programs.
 | `/bin` | every shipped program, all static PIE: `init`, `rzsh`, coreutils, `netd`, `resolvd`, `prismd`, `ritz1`, `rz`, `lx`, ... |
 | `/test` | Tier-1 fixtures and boot checks (test image only) |
 | `/etc` | `hostname`, `motd`, the CA bundle, `localtime` |
-| `/usr/share` | `zoneinfo`, fonts, `indium` art, the Alpine rootfs for `linux` (once `make alpine-rootfs` has fetched it) |
+| `/usr/share` | `zoneinfo`, fonts, `indium` art, the Alpine minirootfs `linux` unpacks (`linux/`; the release and its sha256 are pinned in `tools/alpine_tree.py`) |
 | `/lib`, `/share/ritzlib`, `/src/rz` | the dev-box layer: runtime objects and linker scripts, ritzlib, and the monorepo, so the system can rebuild itself |
 | `/tmp` | RAM scratch |
 | `/var` or `/home` | the persistent subtree (section 3) |

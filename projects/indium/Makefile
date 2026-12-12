@@ -106,13 +106,18 @@ DEVBOX_INITRAMFS = \
 	--file $(DOOM_WAD):/share/doom/e1m1.wad \
 	--file $(SPLASH_XRGB):/usr/share/indium/indium.xrgb \
 	--file $(INDIUM_ASSETS)/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png \
-	$(if $(wildcard $(ALPINE_MINIROOTFS)),--file $(ALPINE_MINIROOTFS):/usr/share/linux/alpine-minirootfs.tar.gz) \
+	$(ALPINE_IMAGE_FILE) \
 	--layer $(SRC_LAYER_TAR)
 
 # Alpine's minirootfs, which `linux` (projects/lx) unpacks into its root on
-# the first run. The image carries it only once `make alpine-rootfs` has
-# fetched it: no other step of an image build touches the network.
+# the first run, at lx's MINIROOTFS path. Every image carries it: the
+# release and its sha256 are pinned in harland's tools/alpine_tree.py, which
+# fetches it once into ~/.cache/ritz/alpine and refuses any other bytes.
+# ALPINE_IMAGE_FILE is the mkinitramfs argument, one definition that
+# tools/test_linux_boot.sh packs too (`make print-alpine-file`).
 ALPINE_MINIROOTFS = $(BUILD_DIR)/alpine-minirootfs.tar.gz
+ALPINE_TREE = $(HARLAND_DIR)/tools/alpine_tree.py
+ALPINE_IMAGE_FILE = --file $(abspath $(ALPINE_MINIROOTFS)):/usr/share/linux/alpine-minirootfs.tar.gz
 
 # The compiler, picked once for everything this Makefile builds: ritz1 when
 # it is built, else ritz0, as tools/build_os.sh builds the image the gate
@@ -262,7 +267,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image alpine-rootfs shell shell-image native-check devbox-smoke rdb-smoke prism prism-image prism-reset-home fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-prism-cmdline help
+.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image prism-reset-home fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline help
 
 all: iso
 
@@ -460,13 +465,14 @@ $(BOOT_SPLASH_STAMP): $(INDIUM_ASSETS)/indium.png tools/splash_art.py tools/pris
 # build/src/src.tar. The image is packed to a scratch file and moved in only
 # when its bytes changed (mkinitramfs.py packs reproducibly), so a mode that
 # finds the image current replaces nothing.
-$(INDIUM_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(STEVEN_HOME_STAMP) $(STEVEN_SHARE_STAMP) $(wildcard $(ALPINE_MINIROOTFS))
+$(INDIUM_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(STEVEN_HOME_STAMP) $(STEVEN_SHARE_STAMP) $(ALPINE_MINIROOTFS)
 	@$(PHASE) "=== Staging the monorepo for /src/rz ==="
 	python3 tools/src_layer.py stage --root $(REPO_ROOT) --out $(SRC_LAYER_DIR)
 	@mkdir -p $(DEVBOX_HOME)
 	@$(PHASE) "=== Packing the Indium image ==="
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
 		--test-dir $(INITRAMFS_TEST) $(DEVBOX_INITRAMFS) --output $@.new
+	python3 $(ALPINE_TREE) check-image $@.new
 	@if cmp -s $@.new $@; then rm -f $@.new; echo "indium image unchanged: $@"; else mv -f $@.new $@; fi
 
 # The flag file changes only when STEVEN_PACK_ACCOUNT does, so turning it on
@@ -498,11 +504,18 @@ $(STEVEN_SHARE_STAMP): $(STEVEN_STAGE_SHARE) $(shell find $(STEVEN_SHARE_SRC) -t
 
 image: $(INDIUM_TAR)
 
-# Fetch Alpine's latest minirootfs (cached under ~/.cache/ritz/alpine) for
-# the next image build.
-alpine-rootfs:
-	@mkdir -p $(BUILD_DIR)
-	python3 $(HARLAND_DIR)/tools/alpine_tree.py minirootfs $(ALPINE_MINIROOTFS)
+# The pinned minirootfs, checked against its sha256. Remade when the pin
+# moves; `make alpine-rootfs` names it.
+alpine-rootfs: $(ALPINE_MINIROOTFS)
+
+$(ALPINE_MINIROOTFS): $(ALPINE_TREE)
+	@mkdir -p $(@D)
+	python3 $(ALPINE_TREE) minirootfs $@.new >/dev/null
+	@mv -f $@.new $@
+
+# The minirootfs, fetched and checked, as mkinitramfs arguments.
+print-alpine-file: $(ALPINE_MINIROOTFS)
+	@echo $(ALPINE_IMAGE_FILE)
 
 # A mode's boot volume (SHELL_BOOT, PRISM_BOOT): a directory QEMU serves as a
 # FAT disk, holding links to the loader, the kernel and the one image, and
@@ -670,6 +683,9 @@ print-net-dev:
 print-prism-cmdline:
 	@echo '$(CMDLINE_prism)'
 
+print-shell-cmdline:
+	@echo '$(CMDLINE_shell)'
+
 # Run with GDB server for debugging (BIOS mode). No IOMMU here either: ring-3
 # networking needs run-uefi or shell.
 debug: iso $(INITRAMFS) $(STORAGE)
@@ -746,7 +762,7 @@ help:
 	@echo "  initramfs-bin - Build and stage every Harland [[bin]] (tools/indium_build.py)"
 	@echo "  iso         - Create bootable ISO with GRUB"
 	@echo "  image       - Build the one Indium initramfs every mode boots"
-	@echo "  alpine-rootfs - Fetch Alpine's minirootfs; the next image carries it for \`linux\`"
+	@echo "  alpine-rootfs - Fetch and check the pinned Alpine minirootfs every image carries for \`linux\`"
 	@echo "  shell-image - Build the image, the shell's boot volume (-- mode=shell) and its Goliath disk"
 	@echo "  prism-image - Build the image and Prism's boot volume (-- mode=prism)"
 	@echo "  fde         - Build the encrypted data volume (FDE_PASSPHRASE_FILE=... outside git)"
