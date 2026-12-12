@@ -3,6 +3,7 @@
 # repaint gives: the box is cleared and every item touching it repaints,
 # back to front, clipped to it.
 import ritzlib.gvec { Vec }
+import ritzlib.int_ops { int_max }
 import ritzlib.math.bits { sqrt }
 import ritzlib.math.round { round }
 import ritzlib.option { Option }
@@ -11,11 +12,17 @@ import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
 import imaging.image { Image }
 import iris.core.color { Color }
 import iris.core.geom { Rect }
+import iris.core.page { SetRun, TextPage }
 import iris.core.paint { Damage, PaintItem, PaintList, PaintOp }
 import iris.core.pixels { PixelBuffer, PixelRect }
 import iris.core.theme { Theme }
 
 const FOCUS_RING_WIDTH: f32 = 2.0
+# How far an italic glyph's row leans right per pixel above the baseline.
+const SLANT: f32 = 0.2
+# An underline's depth below the baseline and its thickness, in type sizes.
+const UNDERLINE_DEPTH: f32 = 0.12
+const UNDERLINE_THICKNESS: f32 = 0.06
 
 # One glyph's coverage at one physical size.
 pub struct GlyphMask
@@ -84,6 +91,8 @@ fn paint_item<G: GlyphSource>(
                 blit_part(@images[part.index], @part.source, @box, @cut, out)
         PaintOp.Canvas(paint_canvas, _) =>
             paint_canvas(out, box, box.intersect(clip))
+        PaintOp.Page(page) =>
+            draw_page(@page, @box, theme, glyphs, @box.intersect(clip), out)
         PaintOp.FocusRing =>
             stroke(@box, FOCUS_RING_WIDTH, theme.focus_ring, clip, out)
 
@@ -150,6 +159,103 @@ fn draw_text<G: GlyphSource>(
                 draw_mask(@mask, x0, y0, ink, clip, out)
                 pen += mask.advance
             None => pass
+
+# `page`'s runs, then its marks over them, placed from `box`'s top-left.
+fn draw_page<G: GlyphSource>(
+    page: @TextPage,
+    box: @PixelRect,
+    theme: @Theme,
+    glyphs: @&G,
+    clip: @PixelRect,
+    out: @&PixelBuffer
+)
+    let scale: f32 = out.scale
+    for i in 0..page.run_count()
+        match page.run(i)
+            Some(run) => draw_run(page.text_of(run).as_bytes(), @run, box, theme, glyphs, clip, out)
+            None => pass
+    for i in 0..page.mark_count()
+        match page.mark_at(i)
+            Some(m) =>
+                let r: Rect = Rect {
+                    x: m.area.x + (box.x0 as f32) / scale,
+                    y: m.area.y + (box.y0 as f32) / scale,
+                    width: m.area.width,
+                    height: m.area.height
+                }
+                out.fill(@PixelRect.covering(@r, scale).intersect(clip), theme.tone(m.tone))
+            None => pass
+
+# One run of `text` at its pen and baseline in `box`, in its look.
+fn draw_run<G: GlyphSource>(
+    text: [u8],
+    run: @SetRun,
+    box: @PixelRect,
+    theme: @Theme,
+    glyphs: @&G,
+    clip: @PixelRect,
+    out: @&PixelBuffer
+)
+    let scale: f32 = out.scale
+    let size_px: i64 = round((run.size * scale) as f64) as i64
+    let ink: Color = theme.tone(run.tone)
+    let baseline: i64 = box.y0 + round((run.baseline * scale) as f64) as i64
+    let embolden: i64 = at_least_one(scale)
+    let start: f32 = box.x0 as f32 + run.x * scale
+    var pen: f32 = start
+    var i: i64 = 0
+    while i < text.len
+        let unit: Utf8Unit = utf8_unit_at(text, i)
+        i += unit.len
+        match glyphs.glyph(unit.cp, size_px)
+            Some(mask) =>
+                let x0: i64 = round(pen as f64) as i64 + mask.left
+                let y0: i64 = baseline - mask.top
+                if run.look.italic
+                    draw_slanted(@mask, x0, y0, baseline, ink, clip, out)
+                    if run.look.bold
+                        draw_slanted(@mask, x0 + embolden, y0, baseline, ink, clip, out)
+                else
+                    draw_mask(@mask, x0, y0, ink, clip, out)
+                    if run.look.bold
+                        draw_mask(@mask, x0 + embolden, y0, ink, clip, out)
+                pen += mask.advance
+            None => pass
+    if run.look.underline
+        let size: f32 = size_px as f32
+        let top: i64 = baseline + round((size * UNDERLINE_DEPTH) as f64) as i64
+        let thick: i64 = int_max<i64>(1, round((size * UNDERLINE_THICKNESS) as f64) as i64)
+        let rule: PixelRect = PixelRect.new(
+            round(start as f64) as i64, top, round(pen as f64) as i64, top + thick)
+        out.fill(@rule.intersect(clip), ink)
+
+# `mask` as draw_mask draws it, each row shifted right by SLANT for each
+# pixel it is above `baseline`.
+fn draw_slanted(
+    mask: @GlyphMask,
+    x0: i64,
+    y0: i64,
+    baseline: i64,
+    ink: Color,
+    clip: @PixelRect,
+    out: @&PixelBuffer
+)
+    let area: PixelRect = clip.intersect(@out.area())
+    for row in 0..mask.height
+        let y: i64 = y0 + row
+        if y < area.y0 or y >= area.y1
+            continue
+        let shift: i64 = round(((baseline - y) as f32 * SLANT) as f64) as i64
+        for col in 0..mask.width
+            let x: i64 = x0 + col + shift
+            if x >= area.x0 and x < area.x1
+                let cover: u8 = mask.coverage[row * mask.width + col]
+                if cover != 0
+                    ink.at_coverage(cover).blend_over(out.at(x, y))
+
+# One physical pixel per logical one, and never none.
+fn at_least_one(scale: f32) -> i64
+    int_max<i64>(1, round(scale as f64) as i64)
 
 fn draw_mask(mask: @GlyphMask, x0: i64, y0: i64, ink: Color, clip: @PixelRect, out: @&PixelBuffer)
     let placed: PixelRect = PixelRect.new(x0, y0, x0 + mask.width, y0 + mask.height)

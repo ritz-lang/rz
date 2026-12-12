@@ -1,0 +1,383 @@
+# test/test_app.ritz - the editor app driven through TestUi as a user
+# would: open, type, the style chords and buttons, block kinds, undo and
+# redo, caret moves, save, and what the page draws.
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file, unlink }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { sandbox_path }
+
+import iris.core.geom { Size }
+import iris.core.page { Look, SetRun, TextPage }
+import iris.core.paint { PaintList, PaintOp }
+import iris.core.theme { Tone }
+import iris.ui.app { App, Effect }
+import iris.ui.key { Key }
+import iris.ui.node { Role }
+import iris.ui.testui { TestUi, click }
+
+import richtext.app { DiskFiles, Input, PAGE_MARGIN, RichText, Saved }
+import richtext.block { BlockKind }
+import richtext.document { Pos }
+
+import test.support.files { MemFiles }
+import test.support.grid { GridMetrics, PLAIN_ADVANCE, grid_metrics }
+
+const PATH: StrView = "note.md"
+const VIEW_W: f32 = 700.0
+const VIEW_H: f32 = 600.0
+
+fn editor_over(files: MemFiles) -> TestUi<RichText<GridMetrics, MemFiles>, Input>
+    let app: RichText<GridMetrics, MemFiles> = RichText.open(PATH, grid_metrics(), files)
+    TestUi.sized(app, Size { width: VIEW_W, height: VIEW_H })
+
+fn editor_of(markdown: StrView) -> TestUi<RichText<GridMetrics, MemFiles>, Input>
+    editor_over(MemFiles.holding(markdown))
+
+fn ctrl(c: StrView) -> Key
+    Key.Ctrl(c.as_bytes()[0] as u32)
+
+fn press_n(ui: @&TestUi<RichText<GridMetrics, MemFiles>, Input>, key: Key, n: i64)
+    for _ in 0..n
+        ui.press(key)
+
+# The text of the fixture at `path`. Fails the calling test when it does
+# not read.
+[[test_helper]]
+fn fixture_text(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the fixture reads"
+            String.new()
+
+# The document as the editor would save it.
+fn saved_text(ui: @TestUi<RichText<GridMetrics, MemFiles>, Input>) -> String
+    ui.app().markdown()
+
+# The page the frame paints. Fails the calling test when there is none.
+[[test_helper]]
+fn page_of(ui: @TestUi<RichText<GridMetrics, MemFiles>, Input>) -> TextPage
+    let list: @PaintList = ui.ui().paint_list()
+    for i in 0..list.len()
+        match list.get(i).op
+            PaintOp.Page(p) => return p.clone()
+            _ => pass
+    assert false, "the page is painted"
+    TextPage.new(0)
+
+# The run of `page` showing `text`. Fails the calling test when there is none.
+[[test_helper]]
+fn run_showing(page: @TextPage, text: StrView) -> SetRun
+    for i in 0..page.run_count()
+        match page.run(i)
+            Some(run) =>
+                if page.text_of(run).eq(text)
+                    return run
+            None => pass
+    assert false, "a run shows the text"
+    page.run(0).unwrap_or(SetRun {
+        start: 0, len: 0, x: 0.0, baseline: 0.0, size: 0.0,
+        look: Look.plain(), tone: Tone.Normal
+    })
+
+[[test]]
+fn test_open_shows_the_file_as_a_document_and_saved() -> i32
+    let ui = editor_of("# Notes\n\nSome *text*.\n")
+    assert ui.app().document().block_count() == 2
+    match ui.read(Role.Document)
+        Some(words) =>
+            assert words.eq("Notes\nSome text."), "the page is named by its text"
+        None =>
+            assert false, "the page is on show"
+    match ui.read(Role.Status)
+        Some(s) =>
+            assert s.eq("note.md: saved")
+        None =>
+            assert false, "the status is on show"
+    0
+
+[[test]]
+fn test_open_of_a_missing_file_is_an_empty_document_that_saves() -> i32
+    var ui = editor_over(MemFiles.empty())
+    assert ui.app().document().block_count() == 1
+    ui.type_text("hi")
+    ui.press(ctrl("s"))
+    assert ui.app().files().contents().eq("hi\n")
+    0
+
+[[test]]
+fn test_a_file_that_does_not_load_is_never_overwritten() -> i32
+    var ui = editor_over(MemFiles.unreadable(Errno.Acces))
+    ui.type_text("x")
+    ui.press(ctrl("s"))
+    assert ui.app().files().writes == 0, "no save reaches the file"
+    match ui.app().saved()
+        Unloadable => pass
+        _ =>
+            assert false, "the editor still says the file did not load"
+    var bytes: [3]u8 = ['o', 0xC3, '(']
+    var broken = editor_over(MemFiles.holding(strview_from_bytes(@bytes)))
+    broken.press(ctrl("s"))
+    assert broken.app().files().writes == 0, "nor does one over text that is not UTF-8"
+    0
+
+[[test]]
+fn test_typing_inserts_at_the_caret_and_marks_the_file_edited() -> i32
+    var ui = editor_of("world\n")
+    ui.type_text("hello ")
+    assert saved_text(@ui).as_view().eq("hello world\n")
+    assert ui.app().caret().eq(Pos.new(0, 6))
+    match ui.read(Role.Status)
+        Some(s) =>
+            assert s.eq("note.md: edited")
+        None =>
+            assert false, "the status is on show"
+    0
+
+[[test]]
+fn test_ctrl_b_i_u_toggle_a_style_over_the_word_at_the_caret() -> i32
+    var ui = editor_of("one two three\n")
+    press_n(@&ui, Key.Right, 5)                 # inside "two"
+    ui.press(ctrl("b"))
+    assert saved_text(@ui).as_view().eq("one **two** three\n")
+    ui.press(ctrl("b"))
+    assert saved_text(@ui).as_view().eq("one two three\n"), "a second toggle takes it off"
+    ui.press(Key.End)
+    ui.press(ctrl("i"))
+    assert saved_text(@ui).as_view().eq("one two *three*\n"), "the word just before the caret"
+    ui.press(Key.Home)
+    ui.press(ctrl("u"))
+    assert saved_text(@ui).as_view().eq("<u>one</u> two *three*\n"), "the word just after it"
+    0
+
+[[test]]
+fn test_a_style_chord_between_spaces_changes_nothing() -> i32
+    var ui = editor_of("a  b\n")
+    press_n(@&ui, Key.Right, 2)
+    ui.press(ctrl("b"))
+    assert saved_text(@ui).as_view().eq("a  b\n")
+    0
+
+[[test]]
+fn test_the_style_buttons_toggle_as_their_chords_do() -> i32
+    var ui = editor_of("word\n")
+    click(@&ui, "Bold")
+    click(@&ui, "Italic")
+    click(@&ui, "Underline")
+    assert saved_text(@ui).as_view().eq("***<u>word</u>***\n")
+    0
+
+[[test]]
+fn test_heading_buttons_set_the_caret_block_and_a_second_press_undoes_it() -> i32
+    var ui = editor_of("Title\n\nbody\n")
+    click(@&ui, "Heading 1")
+    assert saved_text(@ui).as_view().eq("# Title\n\nbody\n")
+    click(@&ui, "Heading 2")
+    assert saved_text(@ui).as_view().eq("## Title\n\nbody\n")
+    click(@&ui, "Heading 2")
+    assert saved_text(@ui).as_view().eq("Title\n\nbody\n"), "back to a paragraph"
+    ui.press(Key.Down)
+    click(@&ui, "Heading 3")
+    assert saved_text(@ui).as_view().eq("Title\n\n### body\n"), "the caret's block only"
+    0
+
+[[test]]
+fn test_a_list_continues_on_enter_and_ends_on_an_empty_item() -> i32
+    var ui = editor_over(MemFiles.empty())
+    click(@&ui, "Bulleted list")
+    ui.type_text("one")
+    ui.press(Key.Enter)
+    ui.type_text("two")
+    ui.press(Key.Enter)
+    ui.press(Key.Enter)
+    ui.type_text("after")
+    assert saved_text(@ui).as_view().eq("- one\n- two\n\nafter\n")
+    0
+
+[[test]]
+fn test_a_numbered_list_numbers_its_items_on_the_page() -> i32
+    var ui = editor_over(MemFiles.empty())
+    click(@&ui, "Numbered list")
+    ui.type_text("a")
+    ui.press(Key.Enter)
+    ui.type_text("b")
+    assert saved_text(@ui).as_view().eq("1. a\n2. b\n")
+    let page: TextPage = page_of(@ui)
+    let first: SetRun = run_showing(@page, "1.")
+    let second: SetRun = run_showing(@page, "2.")
+    assert first.baseline < second.baseline, "a number on each item's line"
+    assert first.tone == Tone.Muted
+    0
+
+[[test]]
+fn test_ctrl_z_undoes_and_ctrl_y_redoes() -> i32
+    var ui = editor_of("x\n")
+    ui.type_text("ab")
+    ui.press(ctrl("b"))
+    assert saved_text(@ui).as_view().eq("**abx**\n")
+    ui.press(ctrl("z"))
+    assert saved_text(@ui).as_view().eq("abx\n"), "the style"
+    ui.press(ctrl("z"))
+    assert saved_text(@ui).as_view().eq("x\n"), "the typing, as one step"
+    ui.press(ctrl("y"))
+    ui.press(ctrl("y"))
+    assert saved_text(@ui).as_view().eq("**abx**\n")
+    ui.press(ctrl("y"))
+    assert saved_text(@ui).as_view().eq("**abx**\n"), "nothing left to redo"
+    0
+
+[[test]]
+fn test_undo_that_takes_the_caret_text_away_leaves_the_caret_in_the_document() -> i32
+    var ui = editor_of("\n")
+    ui.type_text("abc")
+    ui.press(ctrl("z"))
+    assert ui.app().caret().eq(Pos.new(0, 0))
+    ui.type_text("z")
+    assert saved_text(@ui).as_view().eq("z\n")
+    0
+
+[[test]]
+fn test_backspace_and_delete_remove_a_character_and_join_blocks() -> i32
+    var ui = editor_of("ab\n\ncd\n")
+    ui.press(Key.Down)
+    ui.press(Key.Home)
+    ui.press(Key.Backspace)
+    assert saved_text(@ui).as_view().eq("abcd\n"), "at a block's start it joins the one above"
+    ui.press(Key.Delete)
+    assert saved_text(@ui).as_view().eq("abd\n")
+    ui.press(Key.Backspace)
+    assert saved_text(@ui).as_view().eq("ad\n")
+    press_n(@&ui, Key.Backspace, 3)
+    assert saved_text(@ui).as_view().eq("d\n"), "nothing before the start"
+    press_n(@&ui, Key.Delete, 3)
+    assert ui.app().document().block_count() == 1, "nothing after the end"
+    0
+
+[[test]]
+fn test_arrows_home_and_end_move_the_caret() -> i32
+    var ui = editor_of("abcd\n\nxy\n")
+    ui.press(Key.End)
+    assert ui.app().caret().eq(Pos.new(0, 4))
+    ui.press(Key.Right)
+    assert ui.app().caret().eq(Pos.new(1, 0)), "across the block break"
+    ui.press(Key.Left)
+    ui.press(Key.Left)
+    assert ui.app().caret().eq(Pos.new(0, 3))
+    ui.press(Key.Down)
+    assert ui.app().caret().eq(Pos.new(1, 2)), "down to the nearest stop"
+    ui.press(Key.Up)
+    assert ui.app().caret().eq(Pos.new(0, 3)), "back to the column it came from"
+    ui.press(Key.Home)
+    assert ui.app().caret().eq(Pos.new(0, 0))
+    0
+
+[[test]]
+fn test_ctrl_s_saves_markdown_and_a_failed_save_says_why() -> i32
+    var ui = editor_of("plain\n")
+    ui.type_text("x")
+    ui.press(ctrl("s"))
+    assert ui.app().files().contents().eq("xplain\n")
+    match ui.app().saved()
+        Clean => pass
+        _ =>
+            assert false, "saved"
+    var locked = editor_over(MemFiles.read_only("plain\n", Errno.NoSpc))
+    locked.type_text("x")
+    click(@&locked, "Save")
+    assert locked.app().files().contents().eq("plain\n"), "the file is as it was"
+    match locked.read(Role.Status)
+        Some(s) =>
+            assert s.starts_with("note.md: not saved: ")
+        None =>
+            assert false, "the status is on show"
+    0
+
+[[test]]
+fn test_escape_closes_the_editor() -> i32
+    var ui = editor_of("x\n")
+    match ui.press(Key.Escape)
+        Close => pass
+        _ =>
+            assert false, "Escape closes"
+    match ui.press(Key.Tab)
+        None => pass
+        _ =>
+            assert false, "Tab means nothing to the page"
+    0
+
+[[test]]
+fn test_the_page_draws_runs_in_their_looks_and_the_caret() -> i32
+    var ui = editor_of("# Big\n\nsome **bold** text\n")
+    ui.press(Key.Down)
+    ui.press(Key.End)
+    let page: TextPage = page_of(@ui)
+    let big: SetRun = run_showing(@page, "Big")
+    let bold: SetRun = run_showing(@page, "bold")
+    let some: SetRun = run_showing(@page, "some ")
+    assert big.size > bold.size, "a heading is set larger"
+    assert bold.look.bold and not some.look.bold
+    assert bold.x == PAGE_MARGIN + 5.0 * PLAIN_ADVANCE, "after the plain text before it"
+    assert bold.baseline == some.baseline and bold.baseline > big.baseline
+    assert page.mark_count() == 1, "the caret"
+    match page.mark_at(0)
+        Some(m) =>
+            assert m.tone == Tone.Accent
+            assert m.area.y > big.baseline, "on the caret's line"
+        None => pass
+    0
+
+[[test]]
+fn test_a_bulleted_item_draws_its_bullet_before_its_text() -> i32
+    let ui = editor_of("- item\n")
+    let page: TextPage = page_of(@ui)
+    let bullet: SetRun = run_showing(@page, "•")
+    let item: SetRun = run_showing(@page, "item")
+    assert bullet.x < item.x and bullet.baseline == item.baseline
+    0
+
+[[test]]
+fn test_a_long_paragraph_wraps_on_the_page() -> i32
+    var ui = editor_over(MemFiles.empty())
+    for _ in 0..20
+        ui.type_text("word ")
+    let page: TextPage = page_of(@ui)
+    assert page.run_count() >= 2, "a run per line"
+    match page.run(1)
+        Some(second) =>
+            assert second.x == PAGE_MARGIN, "the next line starts at the margin"
+        None => pass
+    0
+
+# The boot gate's edit (tools/test_richtext_boot.sh), on the host: open its
+# fixture, type at the end, bold the word typed, save.
+[[test]]
+fn test_the_boot_gate_edit_saves_the_expected_markdown() -> i32
+    let fixture: String = fixture_text("test/fixtures/boot_note.md")
+    let expected: String = fixture_text("test/fixtures/boot_note.expected.md")
+    var ui = editor_of(fixture.as_view())
+    ui.press(Key.Down)
+    ui.press(Key.End)
+    ui.type_text(" Bold me")
+    ui.press(Key.Left)
+    ui.press(ctrl("b"))
+    ui.press(ctrl("s"))
+    assert ui.app().files().contents().eq(expected.as_view())
+    0
+
+[[test]]
+fn test_disk_files_open_a_missing_file_empty_and_save_it() -> i32
+    let path: String = sandbox_path("richtext_app", ".md")
+    let files: DiskFiles = DiskFiles.new()
+    var app: RichText<GridMetrics, DiskFiles> = RichText.open(path.as_view(), grid_metrics(), files)
+    let _typed: Effect = app.update(Input.Typed(0x61))
+    let _saved: Effect = app.update(Input.Save)
+    let back = read_file(path.as_view())
+    let _gone = unlink(path.as_view())
+    match back
+        Ok(text) =>
+            assert text.as_view().eq("a\n"), "the save is on disk"
+        Err(_) =>
+            assert false, "the saved file reads"
+    0

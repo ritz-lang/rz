@@ -5,9 +5,11 @@ blocks, each holding UTF-8 text and the inline styles over it, the edits a
 user makes to it, and undo and redo that restore it exactly. It loads and
 saves documents as Markdown, and sets blocks into lines for display: the
 caret's place for a position and the position under a point. It has no
-views and no UI; those are built on it by Iris. It depends on ritzlib,
-angelo (font measurement) and iris.core (geometry and the measure
-protocol).
+views of its own beyond `richtext.app`, the editor as an iris.ui app, and
+`richtext`, the program that runs it in a window on Prism. It depends on
+ritzlib, angelo (font measurement), iris (geometry, the measure protocol
+and the app runtime) and prism (the app host on a prismd surface, for the
+program only).
 
 ## Using it
 
@@ -41,7 +43,8 @@ fn demo() -> Result<(), EditError>
 | `richtext.editor` | `Editor`: `insert_text`, `type_text`, `split_block`, `delete`, `toggle_style`, `set_kind`, `undo`, `redo` |
 | `richtext.markdown` | `load_markdown(text)` (a `Result<Document, MarkdownError>`), `save_markdown(doc)` (a `String`) |
 | `richtext.layout` | `TextMetrics` (what layout asks of fonts), `layout_block` (a `Paragraph`: `line(i)`, `size`, `caret_rect`, `hit`, `offset_on_line`), `layout_document` (a `DocumentLayout`: `caret_rect`, `hit`, `up`, `down`), `BlockMeasure` (iris.core's `Measure` over a document's blocks) |
-| `richtext.fonts` | `AngeloMetrics` (`TextMetrics` from angelo fonts: `new(regular, sizes)`, `set_face`), `Face`, `TypeSizes` |
+| `richtext.fonts` | `AngeloMetrics` (`TextMetrics` from angelo fonts: `new(regular, sizes)`, `set_face`), `Typeface`, `TypeSizes` |
+| `richtext.app` | `RichText<T: TextMetrics, F: Files>` (an iris.ui `App<Input>`: `open(path, metrics, files)`, `document`, `caret`, `saved`, `markdown`, `status`), `Input`, `Files` (`DiskFiles`, or a test's fake), `Saved` |
 
 ## The model
 
@@ -101,6 +104,39 @@ a pixel size per block kind. Coordinates are iris.core's logical pixels.
   caret's x or at a goal x the caller keeps from the move before, so a
   run of moves across short lines comes back to its column.
 
+## The editor
+
+`richtext FILE` (`src/main.ritz`) edits a Markdown file in a window on
+Prism; FILE need not exist yet. `richtext.app` is the app: a toolbar (B,
+I, U, H1-H3, bulleted and numbered list, Save) over a page that shows the
+document as `richtext.layout` sets it at a fixed page width, and a status
+line saying whether the file is saved.
+
+- **Keys.** Text types at the caret. Enter splits the block; on an empty
+  list item it ends the list. Backspace and Delete remove a character and
+  join blocks at a block's edge. The arrows, Home and End move the caret;
+  Up and Down keep their column across short lines.
+- **Styles.** Ctrl+B, Ctrl+I and Ctrl+U (and the B, I and U buttons)
+  toggle the style over the word at the caret: the characters other than
+  spaces on both sides of it. With spaces on both sides they do nothing.
+  A heading or list button turns the caret's block into that kind, or
+  back into a paragraph when it is that kind already.
+- **History and files.** Ctrl+Z undoes, Ctrl+Y redoes, Ctrl+S saves the
+  document as Markdown; Escape closes. A file that does not load (unreadable,
+  or not UTF-8) opens as an empty document and is never written.
+- **Drawing.** The page is an iris `text_page` leaf: the app sets each line
+  of each run itself and hands iris the runs, each with its pen position,
+  baseline, size and look (bold, italic, underline), and the caret as a
+  mark. Code shows in the accent tone.
+
+`tools/test_richtext_boot.sh` is its QEMU gate: prismd with
+`/test/richtext_boot` as its one client opens `test/fixtures/boot_note.md`,
+`tools/richtext_keys.py` types an edit over QMP (a word typed at the end of
+the paragraph, then bolded, then Ctrl+S and Escape), and the file saved
+must equal `test/fixtures/boot_note.expected.md`.
+`test_the_boot_gate_edit_saves_the_expected_markdown` makes the same edit
+on the host.
+
 ## Markdown
 
 `richtext.markdown` loads and saves a document as a subset of Markdown, and
@@ -121,8 +157,10 @@ a pixel size per block kind. Coordinates are iris.core's logical pixels.
 - **Escapes.** `\` before ASCII punctuation is that character. `&#N;` and
   `&#xH;` are the character they name, except NUL and line feed. Saving
   escapes the characters that would read as markup and writes as
-  references the whitespace loading would trim or that sits beside a `*`,
-  and every carriage return outside code.
+  references the whitespace loading would trim or that sits just inside a
+  `*` (`a* b *c` keeps its spaces as `a*&#32;b&#32;*c`; the spaces in
+  `one **two** three` are outside and stay as they are), and every
+  carriage return outside code.
 - **Unknown Markdown is text.** `####`, `* ` and `+ ` lists, quotes,
   links, `_` emphasis, other HTML and named entities, and any delimiter
   without a partner load as the characters they are; nothing is dropped.
@@ -134,7 +172,9 @@ that what it loads is well formed and saves and loads back to itself:
 
 ## Tests
 
-`./rz test richtext`. `test/test_editor.ritz` includes a property test:
+`./rz test richtext`. `test/test_app.ritz` drives the editor through
+iris's `TestUi` over an in-memory `Files`, including a file whose writes
+fail. `test/test_editor.ritz` includes a property test:
 seeded random sequences of every edit, over multi-byte text, then undo-all
 must give back the original document and redo-all the result.
 `test/test_layout.ritz` checks breaking, caret and hit mapping on fake
