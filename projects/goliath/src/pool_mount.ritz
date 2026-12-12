@@ -18,8 +18,11 @@
 # The space map a state commits holds the blocks of that state and the
 # states before it whose frees are still pending (txg.ritz), so the mount
 # walks those states (`state_runs`) and restores the pending frees from the
-# blocks each state stopped reaching. A commit cut after some copies of its
-# uberblock landed is finished: the state is written to every label again.
+# blocks each state stopped reaching. Intent log blocks written since the
+# newest commit (zil.ritz) are reached but not yet recorded, so the mount
+# holds them before anything allocates. A commit cut after some copies of
+# its uberblock landed is finished: the state is written to every label
+# again.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
@@ -34,7 +37,7 @@ import goliath.uberblock_ring {
     DeviceError, LabelDevice, RingError, Ring, RingScan, label_byte, ring_import, ring_commit,
     ring_rewrite
 }
-import goliath.chunk_bitmap { ChunkBitmap, SpaceError, bitmap_header_blocks }
+import goliath.chunk_bitmap { ChunkBitmap, BlockRun, SpaceError, bitmap_header_blocks }
 import goliath.chunk { ChunkItem }
 import goliath.chunk_table { ChunkTable, chunk_table_open }
 import goliath.tree { NodeStore, StoreError }
@@ -47,6 +50,7 @@ import goliath.txg {
 import ritzlib.string { String, string_with_cap }
 import goliath.pool { PoolError, FIRST_DEVICE, POOL_TREE, pool_devices, pool_io, block_byte }
 import goliath.pool_check { Finding, Held, held_states, state_runs }
+import goliath.zil_chain { CopySource }
 
 # Why a pool could not be opened.
 pub enum MountError
@@ -107,6 +111,10 @@ impl<D: LabelDevice> PoolDevices<D>
     pub fn close(self: PoolDevices<D>) -> Vec<D>
         self.devs
 
+    # The id of the pool the devices hold.
+    pub fn pool_id(self: @PoolDevices<D>) -> [16]u8
+        self.next.pool_id
+
     # Read `into` at block `at` from the first device that answers.
     fn read_first(self: @&PoolDevices<D>, at: Laddr, into: [u8]) -> Result<(), StoreError>
         let byte: i64 = match block_byte(at.block, into.len / BLOCK_SIZE, self.devs[0].byte_count())
@@ -141,6 +149,20 @@ impl<D: LabelDevice> NodeStore for PoolDevices<D>
 
     fn keep_node(self: @&PoolDevices<D>, node: VerifiedNode)
         pass
+
+impl<D: LabelDevice> CopySource for PoolDevices<D>
+    fn copy_count(self: @&PoolDevices<D>) -> i64
+        self.devs.len()
+
+    # Read `into` at block `at` from device `copy` alone.
+    fn read_copy(self: @&PoolDevices<D>, copy: i64, at: Laddr, into: [u8]) -> Result<(), StoreError>
+        if copy < 0 or copy >= self.devs.len()
+            return Err(StoreError.OutOfRange)
+        let count: i64 = into.len / BLOCK_SIZE
+        let byte: i64 = match block_byte(at.block, count, self.devs[copy].byte_count())
+            Some(b) => b
+            None => return Err(StoreError.OutOfRange)
+        store_io(self.devs[copy].read_at(byte, into))
 
 impl<D: LabelDevice> RecordStore for PoolDevices<D>
     fn read_blocks(self: @&PoolDevices<D>, at: Laddr, into: [u8]) -> Result<(), StoreError>
@@ -204,6 +226,13 @@ impl PoolSpace
             if b >= start and b < start + self.chunk_blocks
                 return Some(c)
         None
+
+    # Hold the run at `at`: the blocks of it not yet allocated become so.
+    pub fn hold(self: @&PoolSpace, at: Laddr, blocks: u64) -> Result<(), SpaceError>
+        let b: i64 = at.block as i64
+        match self.chunk_of(b)
+            Some(c) => self.bitmaps[c].hold(b - self.chunk_start(c), blocks as i64)
+            None => Err(SpaceError.OutOfRange(b))
 
     # Free blocks across every chunk.
     pub fn free_blocks(self: @PoolSpace) -> i64
@@ -336,11 +365,12 @@ fn load_space<D: LabelDevice>(
         fault: None,
     })
 
-# The runs `uber` holds, from the first device; Damaged at the first fault.
+# The runs `uber` holds, its tree read from the first device; Damaged at
+# the first fault.
 fn runs_of<D: LabelDevice + NodeStore>(devs: [D], uber: @Uberblock) -> Result<Held, MountError>
     var findings: Vec<Finding> = vec_new<Finding>()
     var held: Held = Held.new()
-    state_runs<D>(@&devs[0], 0, uber, @&findings, @&held)
+    state_runs<D>(devs, 0, uber, @&findings, @&held)
     if findings.len() > 0
         return Err(MountError.Damaged(findings[0]))
     Ok(held)
@@ -364,7 +394,14 @@ pub fn pool_open<D: LabelDevice + NodeStore>(
     var reach: Vec<Held> = vec_new<Held>()
     for s in 0..states.len()
         reach.push(runs_of<D>(set, @states[s])?)
-    let space: PoolSpace = load_space<D>(set, @uber, @label)?
+    var space: PoolSpace = load_space<D>(set, @uber, @label)?
+    for s in 0..reach.len()
+        let log_runs: @Vec<BlockRun> = @reach[s].log_runs
+        for r in 0..log_runs.len()
+            let run: BlockRun = log_runs[r]
+            match space.hold(Laddr { block: run.start as u64 }, run.count as u64)
+                Ok(_) => pass
+                Err(why) => return Err(MountError.Pool(PoolError.Space(why)))
     let pool: PoolDevices<D> = PoolDevices { devs: devs, ring: scan.ring(), next: uber }
     let last: Committed = Committed { txg: uber.txg, root: uber.root }
     let opening = groups_open(pool, space, POOL_TREE, HashId.Blake3, last)

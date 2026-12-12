@@ -1,0 +1,151 @@
+# The intent log's chain as a reader finds it (docs/GOLIATH2_FORMAT.md 8,
+# "The intent log"): a block continues the chain only with the sequence and
+# previous hash its predecessor promised and the pool's id, from the first
+# copy that holds it so.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.result { Result }
+import goliath.format { BLOCK_SIZE, Hash256, hash256_zero }
+import goliath.ref { Laddr }
+import goliath.tree { StoreError }
+import goliath.zil_block { LogHead, LogBlock }
+import goliath.zil_chain { CopySource, LogWalk, log_walk }
+
+const BLOCKS: i64 = 16
+
+# Copies of a small device, each a run of BLOCKS blocks in memory.
+struct Copies
+    copies: Vec<Vec<u8>>
+
+impl CopySource for Copies
+    fn copy_count(self: @&Copies) -> i64
+        self.copies.len()
+
+    fn read_copy(self: @&Copies, copy: i64, at: Laddr, into: [u8]) -> Result<(), StoreError>
+        if at.block >= BLOCKS as u64
+            return Err(StoreError.OutOfRange)
+        let from: i64 = at.block as i64 * BLOCK_SIZE
+        for i in 0..into.len
+            into[i] = self.copies[copy].get(from + i)
+        Ok(())
+
+fn device_set(n: i64) -> Copies
+    var copies: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    for _ in 0..n
+        copies.push(vec_zeroed<u8>(BLOCKS * BLOCK_SIZE))
+    Copies { copies: copies }
+
+fn pool(flip: u8) -> [16]u8
+    var id: [16]u8 = [0; 16]
+    for i in 0..16
+        id[i] = (i + 7) as u8
+    id[0] = id[0] ^ flip
+    id
+
+# Seal block `at` of copy `copy`: sequence `seq`, `previous`, naming `next`,
+# under the pool `pool(flip)`. Its hash.
+[[test_helper]]
+fn put(
+    set: @&Copies,
+    copy: i64,
+    at: u64,
+    seq: u64,
+    previous: Hash256,
+    next: u64,
+    flip: u8,
+) -> Hash256
+    let h: LogBlock = LogBlock {
+        sequence: seq,
+        batch: 1,
+        ends_batch: true,
+        next: Laddr { block: next },
+        previous: previous,
+        hash: hash256_zero(),
+        length: 0,
+    }
+    var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    let id: [16]u8 = pool(flip)
+    let payload: Vec<u8> = vec_zeroed<u8>(0)
+    let digest: Hash256 = match h.seal(@id, payload[0..0], block[0..BLOCK_SIZE])
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the block seals"
+            hash256_zero()
+    let base: i64 = at as i64 * BLOCK_SIZE
+    for i in 0..BLOCK_SIZE
+        set.copies[copy].set(base + i, block.get(i))
+    digest
+
+fn head_at(block: u64, seq: u64) -> LogHead
+    LogHead { at: Laddr { block: block }, sequence: seq, previous: hash256_zero() }
+
+fn walked(set: @&Copies, head: @LogHead) -> LogWalk
+    let id: [16]u8 = pool(0)
+    log_walk<Copies>(set, @id, head)
+
+[[test]]
+fn test_zil_chain_walks_every_block_and_ends_where_the_next_goes() -> i32
+    var set: Copies = device_set(1)
+    let a: Hash256 = put(@&set, 0, 3, 5, hash256_zero(), 9, 0)
+    let b: Hash256 = put(@&set, 0, 9, 6, a, 4, 0)
+    let head: LogHead = head_at(3, 5)
+    let walk: LogWalk = walked(@&set, @head)
+    assert walk.blocks.len() == 2, "both blocks"
+    assert walk.blocks[1].at.block == 9, "the second where the first said"
+    assert walk.end.at.block == 4 and walk.end.sequence == 7, "the next block and sequence"
+    let reach: Vec<Laddr> = walk.reach(@head)
+    assert reach.len() == 3, "the head, and each block's next"
+    assert reach[0].block == 3 and reach[1].block == 9 and reach[2].block == 4, "in chain order"
+    0
+
+[[test]]
+fn test_zil_chain_ends_at_a_block_with_another_sequence() -> i32
+    var set: Copies = device_set(1)
+    let a: Hash256 = put(@&set, 0, 3, 5, hash256_zero(), 9, 0)
+    put(@&set, 0, 9, 7, a, 4, 0)
+    let head: LogHead = head_at(3, 5)
+    let walk: LogWalk = walked(@&set, @head)
+    assert walk.blocks.len() == 1, "a sequence skipped is no successor"
+    0
+
+[[test]]
+fn test_zil_chain_ends_at_a_stale_block_with_the_right_sequence() -> i32
+    var set: Copies = device_set(1)
+    put(@&set, 0, 3, 5, hash256_zero(), 9, 0)
+    let other: Hash256 = put(@&set, 0, 12, 5, hash256_zero(), 13, 0)
+    put(@&set, 0, 9, 6, other, 4, 0)
+    let head: LogHead = head_at(3, 5)
+    let walk: LogWalk = walked(@&set, @head)
+    assert walk.blocks.len() == 1, "a block after another predecessor"
+    0
+
+[[test]]
+fn test_zil_chain_ends_at_another_pools_block() -> i32
+    var set: Copies = device_set(1)
+    put(@&set, 0, 3, 5, hash256_zero(), 9, 1)
+    let head: LogHead = head_at(3, 5)
+    let walk: LogWalk = walked(@&set, @head)
+    assert walk.blocks.len() == 0, "a foreign block is no part of the chain"
+    assert walk.end.at.block == 3, "the head is where the next block goes"
+    0
+
+[[test]]
+fn test_zil_chain_reads_the_copy_that_continues_it() -> i32
+    var set: Copies = device_set(2)
+    let a: Hash256 = put(@&set, 1, 3, 5, hash256_zero(), 9, 0)
+    put(@&set, 0, 3, 5, hash256_zero(), 11, 1)
+    put(@&set, 1, 9, 6, a, 4, 0)
+    let head: LogHead = head_at(3, 5)
+    let walk: LogWalk = walked(@&set, @head)
+    assert walk.blocks.len() == 2, "the second copy carries the chain"
+    0
+
+[[test]]
+fn test_zil_chain_ends_at_a_next_past_the_device() -> i32
+    var set: Copies = device_set(1)
+    put(@&set, 0, 3, 5, hash256_zero(), 1000, 0)
+    let head: LogHead = head_at(3, 5)
+    let walk: LogWalk = walked(@&set, @head)
+    assert walk.blocks.len() == 1, "the block, then nothing to read"
+    assert walk.end.at.block == 1000, "the next block, unread"
+    0

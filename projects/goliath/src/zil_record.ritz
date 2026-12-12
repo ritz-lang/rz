@@ -1,0 +1,477 @@
+# zil_record: the intent log's records (docs/GOLIATH2_FORMAT.md 8,
+# "The intent log")
+#
+# A record, one after another in a log block's payload, integers
+# little-endian:
+#
+#   0    kind       u8            (LogKind)
+#   1    length     u16           (body bytes)
+#   3    txg        u64           (the group the operation changed)
+#   11   body       length bytes, laid out per kind
+#
+# A body's names are a length byte and the name's bytes; a Write's data is
+# the rest of its body. A record describes an operation with every input it
+# took, the times and change stamp included, so replaying it on the state it
+# was made on reproduces its result exactly.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le,
+    endian_write_u32_le, endian_write_u64_le
+}
+import goliath.format { FormatError, format_fits }
+import goliath.record { RecordSize }
+import goliath.file_data { Owner, Stamp }
+import goliath.zil_block { LOG_PAYLOAD_MAX }
+
+pub const RECORD_KIND_OFF: i64 = 0
+pub const RECORD_LENGTH_OFF: i64 = 1
+pub const RECORD_TXG_OFF: i64 = 3
+pub const RECORD_HEADER_SIZE: i64 = 11
+
+# The bodies' fixed parts: a stamp (time i64, change u64) is 16 bytes, an
+# owner (mode, uid, gid, each u32) 12.
+const STAMP_SIZE: i64 = 16
+const OWNER_SIZE: i64 = 12
+const U64_SIZE: i64 = 8
+const U32_SIZE: i64 = 4
+const NAME_LEN_SIZE: i64 = 1
+
+# The longest name a record carries: its length is one byte.
+pub const LOG_NAME_MAX: i64 = 255
+
+# The fixed part of a Write body: ino, offset, record size, stamp.
+pub const WRITE_FIXED_SIZE: i64 = U64_SIZE + U64_SIZE + U32_SIZE + STAMP_SIZE
+
+# The most data one Write record carries, so that it fits one block.
+pub const LOG_WRITE_MAX: i64 = LOG_PAYLOAD_MAX - RECORD_HEADER_SIZE - WRITE_FIXED_SIZE
+
+# What a record is, as its kind byte spells it.
+pub enum LogKind: u8
+    FileCreate = 1
+    RootCreate = 2
+    Mkdir = 3
+    Create = 4
+    Link = 5
+    Unlink = 6
+    Rmdir = 7
+    Rename = 8
+    Write = 9
+    Truncate = 10
+    FileUnlink = 11
+    GroupClosed = 12
+
+# A file made by number, without a name.
+pub struct Made
+    ino: u64
+    owner: Owner
+    at: Stamp
+
+# The root directory made.
+pub struct Rooted
+    owner: Owner
+    at: Stamp
+
+# An inode made under a name in a directory.
+pub struct Named
+    dir: u64
+    name: [u8]
+    ino: u64
+    owner: Owner
+    at: Stamp
+
+# A new name for an existing inode.
+pub struct Linked
+    dir: u64
+    name: [u8]
+    target: u64
+    at: Stamp
+
+# A name taken away.
+pub struct Gone
+    dir: u64
+    name: [u8]
+    at: Stamp
+
+pub struct Moved
+    from_dir: u64
+    from_name: [u8]
+    to_dir: u64
+    to_name: [u8]
+    at: Stamp
+
+# Bytes written at an offset; `records` is the record size the write gives
+# a file that leaves the inline limit.
+pub struct Written
+    ino: u64
+    offset: u64
+    records: RecordSize
+    at: Stamp
+    data: [u8]
+
+pub struct Resized
+    ino: u64
+    size: u64
+    records: RecordSize
+    at: Stamp
+
+# A file dropped by number.
+pub struct Dropped
+    ino: u64
+    at: Stamp
+
+# One namespace or file operation with every input it took. Views borrow
+# the caller's bytes, or the block a record was decoded from.
+pub enum LogOp
+    FileCreate(Made)
+    RootCreate(Rooted)
+    Mkdir(Named)
+    Create(Named)
+    Link(Linked)
+    Unlink(Gone)
+    Rmdir(Gone)
+    Rename(Moved)
+    Write(Written)
+    Truncate(Resized)
+    FileUnlink(Dropped)
+
+# What a record says happened in its group.
+pub enum LogEntry
+    Op(LogOp)
+    GroupClosed             # every record of the group is in the log before this one
+
+pub struct LogRecord
+    txg: u64
+    entry: LogEntry
+
+fn name_size(name: [u8]) -> i64
+    NAME_LEN_SIZE + name.len
+
+fn body_size(entry: @LogEntry) -> i64
+    match *entry
+        LogEntry.GroupClosed => 0
+        LogEntry.Op(op) =>
+            match op
+                LogOp.FileCreate(_) => U64_SIZE + OWNER_SIZE + STAMP_SIZE
+                LogOp.RootCreate(_) => OWNER_SIZE + STAMP_SIZE
+                LogOp.Mkdir(n) => 2 * U64_SIZE + OWNER_SIZE + STAMP_SIZE + name_size(n.name)
+                LogOp.Create(n) => 2 * U64_SIZE + OWNER_SIZE + STAMP_SIZE + name_size(n.name)
+                LogOp.Link(l) => 2 * U64_SIZE + STAMP_SIZE + name_size(l.name)
+                LogOp.Unlink(g) => U64_SIZE + STAMP_SIZE + name_size(g.name)
+                LogOp.Rmdir(g) => U64_SIZE + STAMP_SIZE + name_size(g.name)
+                LogOp.Rename(m) =>
+                    2 * U64_SIZE + STAMP_SIZE + name_size(m.from_name) + name_size(m.to_name)
+                LogOp.Write(w) => WRITE_FIXED_SIZE + w.data.len
+                LogOp.Truncate(_) => 2 * U64_SIZE + U32_SIZE + STAMP_SIZE
+                LogOp.FileUnlink(_) => U64_SIZE + STAMP_SIZE
+
+fn kind_of(entry: @LogEntry) -> LogKind
+    match *entry
+        LogEntry.GroupClosed => LogKind.GroupClosed
+        LogEntry.Op(op) =>
+            match op
+                LogOp.FileCreate(_) => LogKind.FileCreate
+                LogOp.RootCreate(_) => LogKind.RootCreate
+                LogOp.Mkdir(_) => LogKind.Mkdir
+                LogOp.Create(_) => LogKind.Create
+                LogOp.Link(_) => LogKind.Link
+                LogOp.Unlink(_) => LogKind.Unlink
+                LogOp.Rmdir(_) => LogKind.Rmdir
+                LogOp.Rename(_) => LogKind.Rename
+                LogOp.Write(_) => LogKind.Write
+                LogOp.Truncate(_) => LogKind.Truncate
+                LogOp.FileUnlink(_) => LogKind.FileUnlink
+
+fn record_size(entry: @LogEntry) -> i64
+    RECORD_HEADER_SIZE + body_size(entry)
+
+# A cursor that writes a body's fields in order. Its buffer was sized by
+# the record's size, so no field can pass its end.
+struct Put
+    out: [u8]
+    at: i64
+
+impl Put
+    fn le32(self: @&Put, v: u32)
+        endian_write_u32_le(self.out, self.at, v)
+        self.at += U32_SIZE
+
+    fn le64(self: @&Put, v: u64)
+        endian_write_u64_le(self.out, self.at, v)
+        self.at += U64_SIZE
+
+    fn name(self: @&Put, name: [u8])
+        self.out[self.at] = name.len as u8
+        self.at += NAME_LEN_SIZE
+        self.bytes(name)
+
+    fn bytes(self: @&Put, b: [u8])
+        for i in 0..b.len
+            self.out[self.at + i] = b[i]
+        self.at += b.len
+
+    fn stamp(self: @&Put, s: Stamp)
+        self.le64(s.time_ns as u64)
+        self.le64(s.change)
+
+    fn owner(self: @&Put, o: Owner)
+        self.le32(o.mode)
+        self.le32(o.uid)
+        self.le32(o.gid)
+
+fn names_fit(entry: @LogEntry) -> bool
+    match *entry
+        LogEntry.GroupClosed => true
+        LogEntry.Op(op) =>
+            match op
+                LogOp.Mkdir(n) => n.name.len <= LOG_NAME_MAX
+                LogOp.Create(n) => n.name.len <= LOG_NAME_MAX
+                LogOp.Link(l) => l.name.len <= LOG_NAME_MAX
+                LogOp.Unlink(g) => g.name.len <= LOG_NAME_MAX
+                LogOp.Rmdir(g) => g.name.len <= LOG_NAME_MAX
+                LogOp.Rename(m) => m.from_name.len <= LOG_NAME_MAX and m.to_name.len <= LOG_NAME_MAX
+                LogOp.FileCreate | LogOp.RootCreate | LogOp.Write | LogOp.Truncate => true
+                LogOp.FileUnlink => true
+
+fn record_encode(txg: u64, entry: @LogEntry, out: [u8]) -> Result<(), FormatError>
+    let size: i64 = record_size(entry)
+    if size > LOG_PAYLOAD_MAX
+        return Err(FormatError.BadLength(size as u32))
+    if not names_fit(entry)
+        return Err(FormatError.BadLength(LOG_NAME_MAX as u32 + 1))
+    if not format_fits(out, 0, size)
+        return Err(FormatError.Short)
+    out[RECORD_KIND_OFF] = kind_of(entry) as u8
+    endian_write_u16_le(out, RECORD_LENGTH_OFF, (size - RECORD_HEADER_SIZE) as u16)
+    endian_write_u64_le(out, RECORD_TXG_OFF, txg)
+    var put: Put = Put { out: out, at: RECORD_HEADER_SIZE }
+    match *entry
+        LogEntry.GroupClosed => pass
+        LogEntry.Op(op) =>
+            match op
+                LogOp.FileCreate(m) =>
+                    put.le64(m.ino)
+                    put.owner(m.owner)
+                    put.stamp(m.at)
+                LogOp.RootCreate(m) =>
+                    put.owner(m.owner)
+                    put.stamp(m.at)
+                LogOp.Mkdir(n) => put_named(@&put, @n)
+                LogOp.Create(n) => put_named(@&put, @n)
+                LogOp.Link(l) =>
+                    put.le64(l.dir)
+                    put.le64(l.target)
+                    put.stamp(l.at)
+                    put.name(l.name)
+                LogOp.Unlink(g) => put_gone(@&put, @g)
+                LogOp.Rmdir(g) => put_gone(@&put, @g)
+                LogOp.Rename(m) =>
+                    put.le64(m.from_dir)
+                    put.le64(m.to_dir)
+                    put.stamp(m.at)
+                    put.name(m.from_name)
+                    put.name(m.to_name)
+                LogOp.Write(w) =>
+                    put.le64(w.ino)
+                    put.le64(w.offset)
+                    put.le32(w.records.bytes as u32)
+                    put.stamp(w.at)
+                    put.bytes(w.data)
+                LogOp.Truncate(r) =>
+                    put.le64(r.ino)
+                    put.le64(r.size)
+                    put.le32(r.records.bytes as u32)
+                    put.stamp(r.at)
+                LogOp.FileUnlink(d) =>
+                    put.le64(d.ino)
+                    put.stamp(d.at)
+    Ok(())
+
+fn put_named(put: @&Put, n: @Named)
+    put.le64(n.dir)
+    put.le64(n.ino)
+    put.owner(n.owner)
+    put.stamp(n.at)
+    put.name(n.name)
+
+fn put_gone(put: @&Put, g: @Gone)
+    put.le64(g.dir)
+    put.stamp(g.at)
+    put.name(g.name)
+
+impl LogEntry
+    # Bytes this record takes in a payload.
+    pub fn size(self: @LogEntry) -> i64
+        record_size(self)
+
+    # Write this record, of group `txg`, at the front of `out`, which holds at
+    # least size() bytes. Refuses a record that would not fit one block's
+    # payload, or a name longer than LOG_NAME_MAX.
+    pub fn encode(self: @LogEntry, txg: u64, out: [u8]) -> Result<(), FormatError>
+        record_encode(txg, self, out)
+
+# A cursor that reads a body's fields in order, each checked against the
+# body's end.
+struct Take
+    body: [u8]
+    at: i64
+
+impl Take
+    fn room(self: @Take, n: i64) -> Result<(), FormatError>
+        if not format_fits(self.body, self.at, n)
+            return Err(FormatError.Short)
+        Ok(())
+
+    fn le32(self: @&Take) -> Result<u32, FormatError>
+        self.room(U32_SIZE)?
+        let v: u32 = endian_read_u32_le(self.body, self.at)
+        self.at += U32_SIZE
+        Ok(v)
+
+    fn le64(self: @&Take) -> Result<u64, FormatError>
+        self.room(U64_SIZE)?
+        let v: u64 = endian_read_u64_le(self.body, self.at)
+        self.at += U64_SIZE
+        Ok(v)
+
+    fn name(self: @&Take) -> Result<[u8], FormatError>
+        self.room(NAME_LEN_SIZE)?
+        let n: i64 = self.body[self.at] as i64
+        self.at += NAME_LEN_SIZE
+        self.bytes(n)
+
+    fn bytes(self: @&Take, n: i64) -> Result<[u8], FormatError>
+        self.room(n)?
+        let view: [u8] = self.body[self.at..self.at + n]
+        self.at += n
+        Ok(view)
+
+    fn rest(self: @&Take) -> [u8]
+        let view: [u8] = self.body[self.at..self.body.len]
+        self.at = self.body.len
+        view
+
+    fn stamp(self: @&Take) -> Result<Stamp, FormatError>
+        let time: u64 = self.le64()?
+        let change: u64 = self.le64()?
+        Ok(Stamp { time_ns: time as i64, change: change })
+
+    fn owner(self: @&Take) -> Result<Owner, FormatError>
+        let mode: u32 = self.le32()?
+        let uid: u32 = self.le32()?
+        let gid: u32 = self.le32()?
+        Ok(Owner { mode: mode, uid: uid, gid: gid })
+
+    fn records(self: @&Take) -> Result<RecordSize, FormatError>
+        let r: u32 = self.le32()?
+        match RecordSize.new(r as i64)
+            Some(size) => Ok(size)
+            None => Err(FormatError.BadLength(r))
+
+    # Ok when every byte of the body was read.
+    fn done(self: @Take) -> Result<(), FormatError>
+        if self.at != self.body.len
+            return Err(FormatError.BadLength(self.body.len as u32))
+        Ok(())
+
+fn take_named(t: @&Take) -> Result<Named, FormatError>
+    let dir: u64 = t.le64()?
+    let ino: u64 = t.le64()?
+    let owner: Owner = t.owner()?
+    let at: Stamp = t.stamp()?
+    let name: [u8] = t.name()?
+    Ok(Named { dir: dir, name: name, ino: ino, owner: owner, at: at })
+
+fn take_gone(t: @&Take) -> Result<Gone, FormatError>
+    let dir: u64 = t.le64()?
+    let at: Stamp = t.stamp()?
+    let name: [u8] = t.name()?
+    Ok(Gone { dir: dir, name: name, at: at })
+
+fn take_made(t: @&Take) -> Result<Made, FormatError>
+    let ino: u64 = t.le64()?
+    let owner: Owner = t.owner()?
+    Ok(Made { ino: ino, owner: owner, at: t.stamp()? })
+
+fn take_rooted(t: @&Take) -> Result<Rooted, FormatError>
+    let owner: Owner = t.owner()?
+    Ok(Rooted { owner: owner, at: t.stamp()? })
+
+fn take_linked(t: @&Take) -> Result<Linked, FormatError>
+    let dir: u64 = t.le64()?
+    let target: u64 = t.le64()?
+    let at: Stamp = t.stamp()?
+    Ok(Linked { dir: dir, name: t.name()?, target: target, at: at })
+
+fn take_moved(t: @&Take) -> Result<Moved, FormatError>
+    let from_dir: u64 = t.le64()?
+    let to_dir: u64 = t.le64()?
+    let at: Stamp = t.stamp()?
+    let from_name: [u8] = t.name()?
+    let to_name: [u8] = t.name()?
+    Ok(Moved { from_dir: from_dir, from_name: from_name, to_dir: to_dir, to_name: to_name, at: at })
+
+fn take_written(t: @&Take) -> Result<Written, FormatError>
+    let ino: u64 = t.le64()?
+    let offset: u64 = t.le64()?
+    let records: RecordSize = t.records()?
+    let at: Stamp = t.stamp()?
+    Ok(Written { ino: ino, offset: offset, records: records, at: at, data: t.rest() })
+
+fn take_resized(t: @&Take) -> Result<Resized, FormatError>
+    let ino: u64 = t.le64()?
+    let size: u64 = t.le64()?
+    let records: RecordSize = t.records()?
+    Ok(Resized { ino: ino, size: size, records: records, at: t.stamp()? })
+
+fn take_dropped(t: @&Take) -> Result<Dropped, FormatError>
+    let ino: u64 = t.le64()?
+    Ok(Dropped { ino: ino, at: t.stamp()? })
+
+fn take_op(kind: LogKind, t: @&Take) -> Result<LogEntry, FormatError>
+    let op: LogOp = match kind
+        LogKind.GroupClosed => return Ok(LogEntry.GroupClosed)
+        LogKind.FileCreate => LogOp.FileCreate(take_made(t)?)
+        LogKind.RootCreate => LogOp.RootCreate(take_rooted(t)?)
+        LogKind.Mkdir => LogOp.Mkdir(take_named(t)?)
+        LogKind.Create => LogOp.Create(take_named(t)?)
+        LogKind.Link => LogOp.Link(take_linked(t)?)
+        LogKind.Unlink => LogOp.Unlink(take_gone(t)?)
+        LogKind.Rmdir => LogOp.Rmdir(take_gone(t)?)
+        LogKind.Rename => LogOp.Rename(take_moved(t)?)
+        LogKind.Write => LogOp.Write(take_written(t)?)
+        LogKind.Truncate => LogOp.Truncate(take_resized(t)?)
+        LogKind.FileUnlink => LogOp.FileUnlink(take_dropped(t)?)
+    Ok(LogEntry.Op(op))
+
+# The records of one block's payload, in order. Each borrows the payload.
+pub struct LogRecords
+    payload: [u8]
+    at: i64
+
+impl LogRecords
+    pub fn new(payload: [u8]) -> LogRecords
+        LogRecords { payload: payload, at: 0 }
+
+    # The next record; None at the payload's end. A record that does not
+    # decode is refused, and the cursor stays on it.
+    pub fn next(self: @&LogRecords) -> Result<Option<LogRecord>, FormatError>
+        if self.at >= self.payload.len
+            return Ok(None)
+        if not format_fits(self.payload, self.at, RECORD_HEADER_SIZE)
+            return Err(FormatError.Short)
+        let byte: u8 = self.payload[self.at + RECORD_KIND_OFF]
+        let kind: LogKind = match LogKind.from(byte)
+            Some(k) => k
+            None => return Err(FormatError.BadKind(byte))
+        let length: i64 = endian_read_u16_le(self.payload, self.at + RECORD_LENGTH_OFF) as i64
+        let txg: u64 = endian_read_u64_le(self.payload, self.at + RECORD_TXG_OFF)
+        let start: i64 = self.at + RECORD_HEADER_SIZE
+        if not format_fits(self.payload, start, length)
+            return Err(FormatError.Short)
+        var t: Take = Take { body: self.payload[start..start + length], at: 0 }
+        let entry: LogEntry = take_op(kind, @&t)?
+        t.done()?
+        self.at = start + length
+        Ok(Some(LogRecord { txg: txg, entry: entry }))

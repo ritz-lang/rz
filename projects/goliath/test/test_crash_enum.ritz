@@ -3,31 +3,34 @@
 # each device in turn dropping the write (docs/GOLIATH2_FORMAT.md 8, 10).
 #
 # The workload creates files, grows one past the inline limit, cuts and
-# grows records, unlinks, makes directories, renames across and over, and
-# commits. Run k stops the faulting device
-# after its k-th write: that write and every later one on it fail, the
-# engine stops at the first failure it sees, and the power goes, either
-# losing every unflushed write or keeping them all; the device comes back
-# taking writes. Each crash state must
-# mount, pass `pool_check`, and hold exactly the files of the last group a
-# commit acknowledged or of the one after it, never a mix.
+# grows records, unlinks, makes directories, renames across and over, every
+# operation through the intent log, and makes them durable two ways: a sync
+# of the log and a group commit. Run k stops the faulting device after its
+# k-th write: that write and every later one on it fail, the engine stops at
+# the first failure it sees, and the power goes, either losing every
+# unflushed write or keeping them all; the device comes back taking writes.
+# Each crash state must mount, replay its log, pass `pool_check`, and hold
+# exactly the files of the last sync or commit acknowledged or of the one
+# after it, never a mix.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.span { Bytes, span_from_strview }
 import goliath.inode { inode_key_decode }
-import goliath.pool { FIRST_TXG }
 import goliath.pool_mount { PoolDevices, PoolSpace, pool_open }
 import goliath.txg { Groups }
+import goliath.zil_record { LogOp, Made, Rooted, Named, Gone, Moved, Written, Resized, Dropped }
+import goliath.zil { IntentLog, log_run, log_sync, log_commit, log_replay }
 import goliath.tree { Item }
-import goliath.file_data { file_create, file_write, file_truncate, file_unlink, file_stat }
+import goliath.file_data { file_stat }
 import goliath.inode { Inode, InodeKind }
 import goliath.names { SipNames }
 import goliath.directory {
-    DirEntry, DirPage, ROOT_INO, root_create, mkdir, create, lookup, readdir, rename, unlink, rmdir
+    DirEntry, DirPage, ROOT_INO, lookup, readdir
 }
 import ritzlib.strview { StrView }
 import test.support.sim_device { SIM_UNLIMITED }
 import test.support.sim_labels { SimLabels }
-import test.support.file_volume { owner, at, bytes_of, same }
+import test.support.file_volume { owner, at, bytes_of }
 import test.support.sim_pool { formatted_set, opened, checks_clean, contents, small_records }
 
 # What the power cut does with the writes since the last flush.
@@ -41,6 +44,7 @@ enum Act
     Truncate        # to `len` bytes
     Unlink
     Commit
+    Sync            # the log, written and flushed
     Root            # the root directory, inode 1
     Mkdir           # directory `ino` named `name` in `dir`
     CreateIn        # file `ino` named `name` in `dir`
@@ -67,8 +71,8 @@ fn named(act: Act, dir: u64, name: StrView, ino: u64) -> Op
 fn moved(dir: u64, name: StrView, to_dir: u64, to_name: StrView) -> Op
     Op { act: Act.Rename, ino: 0, len: 0, seed: 0, dir: dir, name: name, to_dir: to_dir, to_name: to_name }
 
-# The groups a commit acknowledges.
-const COMMITS: u64 = 9
+# The syncs and commits the script acknowledges.
+const POINTS: i64 = 17
 
 # Nine groups. Five of files by number: create two inline files; grow one
 # past the inline limit; cut it inside its records and grow the other;
@@ -76,22 +80,27 @@ const COMMITS: u64 = 9
 # unlink the third. Then four of names: the root and two directories with
 # a file; a rename across directories and a new directory; a rename that
 # replaces a file with records and one that moves a directory; unlink and
-# rmdir.
+# rmdir. Eight syncs of the log fall between the commits, one of them a
+# write of several log blocks.
 fn script() -> Vec<Op>
     var s: Vec<Op> = vec_new<Op>()
     s.push(op(Act.Create, 2, 0, 0))
     s.push(op(Act.Write, 2, 100, 1))
+    s.push(op(Act.Sync, 0, 0, 0))
     s.push(op(Act.Create, 3, 0, 0))
     s.push(op(Act.Write, 3, 500, 2))
     s.push(op(Act.Commit, 0, 0, 0))
     s.push(op(Act.Write, 2, 9000, 3))
+    s.push(op(Act.Sync, 0, 0, 0))
     s.push(op(Act.Commit, 0, 0, 0))
     s.push(op(Act.Truncate, 2, 5000, 0))
+    s.push(op(Act.Sync, 0, 0, 0))
     s.push(op(Act.Write, 3, 6000, 4))
     s.push(op(Act.Commit, 0, 0, 0))
     s.push(op(Act.Unlink, 3, 0, 0))
     s.push(op(Act.Create, 4, 0, 0))
     s.push(op(Act.Write, 4, 200, 5))
+    s.push(op(Act.Sync, 0, 0, 0))
     s.push(op(Act.Commit, 0, 0, 0))
     s.push(op(Act.Write, 2, 9000, 6))
     s.push(op(Act.Unlink, 4, 0, 0))
@@ -99,19 +108,23 @@ fn script() -> Vec<Op>
     s.push(op(Act.Root, ROOT_INO, 0, 0))
     s.push(named(Act.Mkdir, ROOT_INO, "a", 10))
     s.push(named(Act.Mkdir, ROOT_INO, "b", 11))
+    s.push(op(Act.Sync, 0, 0, 0))
     s.push(named(Act.CreateIn, ROOT_INO, "f", 12))
     s.push(op(Act.Write, 12, 300, 7))
     s.push(op(Act.Commit, 0, 0, 0))
     s.push(moved(ROOT_INO, "f", 10, "f"))
     s.push(named(Act.Mkdir, 11, "c", 13))
+    s.push(op(Act.Sync, 0, 0, 0))
     s.push(op(Act.Write, 12, 9000, 8))
     s.push(op(Act.Commit, 0, 0, 0))
     s.push(named(Act.CreateIn, 10, "g", 14))
     s.push(op(Act.Write, 14, 100, 9))
     s.push(moved(10, "g", 10, "f"))
+    s.push(op(Act.Sync, 0, 0, 0))
     s.push(moved(ROOT_INO, "b", 10, "b"))
     s.push(op(Act.Commit, 0, 0, 0))
     s.push(named(Act.UnlinkName, 10, "f", 0))
+    s.push(op(Act.Sync, 0, 0, 0))
     s.push(named(Act.Rmdir, 11, "c", 0))
     s.push(op(Act.Commit, 0, 0, 0))
     s
@@ -197,7 +210,7 @@ fn model_apply(m: @&Model, o: @Op)
         Act.Unlink =>
             let i: i64 = model_slot(@m.files, o.ino)
             m.files.remove_at(i)
-        Act.Commit =>
+        Act.Commit | Act.Sync =>
             pass
         Act.Root =>
             model_add_file(@&m.files, o.ino, true)
@@ -271,8 +284,8 @@ fn serialize(m: @Model) -> Vec<u8>
             out.push(blobs[i].get(b))
     out
 
-# The state of every committed group, by group: the format's empty pool,
-# then one per Commit of the script.
+# The state at every point the script makes durable: the format's empty
+# pool, then one per Commit or Sync of the script.
 [[test_helper]]
 fn expected_states() -> Vec<Vec<u8>>
     var m: Model = Model { files: vec_new<ModelFile>(), names: vec_new<ModelName>() }
@@ -282,48 +295,92 @@ fn expected_states() -> Vec<Vec<u8>>
     for i in 0..ops.len()
         model_apply(@&m, @ops[i])
         match ops[i].act
-            Act.Commit => states.push(serialize(@m))
+            Act.Commit | Act.Sync => states.push(serialize(@m))
             _ => pass
     states
-
-# The state of txg `txg`.
-fn state_at(states: @Vec<Vec<u8>>, txg: u64) -> @Vec<u8>
-    @states[(txg - FIRST_TXG) as i64]
 
 # --- The engine --------------------------------------------------------------
 
 fn dataset_names() -> SipNames
     SipNames { k0: 0x0706050403020100, k1: 0x0F0E0D0C0B0A0908 }
 
-# Run the script until an operation fails: the last group a commit
-# acknowledged.
-fn run_script(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> u64
-    var acked: u64 = FIRST_TXG
+# The log of the pool `g` was just opened on, replayed.
+[[test_helper]]
+fn log_of(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> IntentLog
     let h: SipNames = dataset_names()
+    match log_replay(g, @h, g.device().pool_id())
+        Ok(r) => r.log
+        Err(_) =>
+            assert false, "the log replays"
+            unreachable("the assert stops the test")
+
+# The operation `o`, the `n`th of the script, as the log records it.
+# `data` holds a write's bytes.
+fn log_op(o: @Op, n: i64, data: @Vec<u8>) -> LogOp
+    let stamp = at(n)
+    match o.act
+        Act.Create => LogOp.FileCreate(Made { ino: o.ino, owner: owner(), at: stamp })
+        Act.Write =>
+            LogOp.Write(Written {
+                ino: o.ino,
+                offset: 0,
+                records: small_records(),
+                at: stamp,
+                data: data[0..data.len()],
+            })
+        Act.Truncate =>
+            LogOp.Truncate(Resized {
+                ino: o.ino,
+                size: o.len as u64,
+                records: small_records(),
+                at: stamp,
+            })
+        Act.Unlink => LogOp.FileUnlink(Dropped { ino: o.ino, at: stamp })
+        Act.Root => LogOp.RootCreate(Rooted { owner: owner(), at: stamp })
+        Act.Mkdir =>
+            LogOp.Mkdir(Named {
+                dir: o.dir, name: span_from_strview(o.name), ino: o.ino, owner: owner(), at: stamp
+            })
+        Act.CreateIn =>
+            LogOp.Create(Named {
+                dir: o.dir, name: span_from_strview(o.name), ino: o.ino, owner: owner(), at: stamp
+            })
+        Act.Rename =>
+            LogOp.Rename(Moved {
+                from_dir: o.dir,
+                from_name: span_from_strview(o.name),
+                to_dir: o.to_dir,
+                to_name: span_from_strview(o.to_name),
+                at: stamp,
+            })
+        Act.UnlinkName =>
+            LogOp.Unlink(Gone { dir: o.dir, name: span_from_strview(o.name), at: stamp })
+        Act.Rmdir => LogOp.Rmdir(Gone { dir: o.dir, name: span_from_strview(o.name), at: stamp })
+        Act.Commit | Act.Sync => unreachable("a durability point is no operation")
+
+# Run the script, every operation through the log, until one fails: the
+# syncs and commits it acknowledged.
+[[test_helper]]
+fn run_script(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> i64
+    var acked: i64 = 0
+    let h: SipNames = dataset_names()
+    var log: IntentLog = log_of(g)
     let ops: Vec<Op> = script()
     for i in 0..ops.len()
         let o: @Op = @ops[i]
         let ok: bool = match o.act
-            Act.Create => file_create(g, o.ino, @owner(), at(i)).is_ok()
-            Act.Write =>
+            Act.Commit => log_commit(@&log, g).is_ok()
+            Act.Sync => log_sync(@&log, g).is_ok()
+            _ =>
                 let data: Vec<u8> = bytes_of(o.len, o.seed)
-                file_write(g, o.ino, 0, data[0..o.len], at(i), small_records()).is_ok()
-            Act.Truncate => file_truncate(g, o.ino, o.len as u64, at(i), small_records()).is_ok()
-            Act.Unlink => file_unlink(g, o.ino, at(i)).is_ok()
-            Act.Root => root_create(g, @owner(), at(i)).is_ok()
-            Act.Mkdir => mkdir(g, @h, o.dir, o.name, o.ino, @owner(), at(i)).is_ok()
-            Act.CreateIn => create(g, @h, o.dir, o.name, o.ino, @owner(), at(i)).is_ok()
-            Act.Rename => rename(g, @h, o.dir, o.name, o.to_dir, o.to_name, at(i)).is_ok()
-            Act.UnlinkName => unlink(g, @h, o.dir, o.name, at(i)).is_ok()
-            Act.Rmdir => rmdir(g, @h, o.dir, o.name, at(i)).is_ok()
-            Act.Commit =>
-                match g.commit()
-                    Ok(c) =>
-                        acked = c.txg
-                        true
-                    Err(_) => false
+                let logged: LogOp = log_op(o, i, @data)
+                log_run(@&log, g, @h, @logged).is_ok()
         if not ok
             return acked
+        match o.act
+            Act.Commit | Act.Sync =>
+                acked += 1
+            _ => pass
     acked
 
 # The mounted pool as `serialize` writes a state: every Inode item in key
@@ -388,9 +445,14 @@ fn mounted_inode(
 fn writes_of_script(devices: i64, side: i64) -> i64
     var g = opened(formatted_set(devices))
     let before: i64 = g.device().device(side).sim.write_count()
-    let acked: u64 = run_script(@&g)
-    assert acked == FIRST_TXG + COMMITS, "the script commits every group"
+    let acked: i64 = run_script(@&g)
+    assert acked == POINTS, "the script makes every point durable"
     g.device().device(side).sim.write_count() - before
+
+fn same_bytes(a: @Vec<u8>, b: @Vec<u8>) -> bool
+    let x: [u8] = a[0..a.len()]
+    let y: [u8] = b[0..b.len()]
+    x.eq(@y)
 
 # Cut the script after each write of the device at `side`, then the power,
 # and check every state the cut leaves.
@@ -402,7 +464,7 @@ fn enumerate(devices: i64, side: i64, cut: Cut)
     for k in 0..total + 1
         var g = opened(formatted_set(devices))
         g.device().device(side).sim.set_write_calls(k)
-        let acked: u64 = run_script(@&g)
+        let acked: i64 = run_script(@&g)
         var devs: Vec<SimLabels> = g.close().close()
         for d in 0..devs.len()
             match cut
@@ -416,16 +478,15 @@ fn enumerate(devices: i64, side: i64, cut: Cut)
                 eprint("cut after write {k} of {total}: {text.as_view()}\n")
                 assert false, "every crash state mounts"
                 return
-        let txg: u64 = match mounted.last_committed()
-            Some(c) => c.txg
-            None => 0
-        if txg != acked and txg != acked + 1
-            eprintln("cut after write {k}: mounted txg {txg}, acknowledged {acked}")
-        assert txg == acked or txg == acked + 1, "the acknowledged group or the one after"
+        log_of(@&mounted)
         let found: Vec<u8> = mounted_state(@&mounted)
-        same(@found, state_at(@states, txg))
+        let at_acked: bool = same_bytes(@found, @states[acked])
+        let at_next: bool = acked < POINTS and same_bytes(@found, @states[acked + 1])
+        if not at_acked and not at_next
+            eprintln("cut after write {k} of {total}: {acked} acknowledged, neither state")
+        assert at_acked or at_next, "the acknowledged point or the one after"
         if k == total
-            assert txg == FIRST_TXG + COMMITS, "with no fault the last group is mounted"
+            assert acked == POINTS and at_acked, "with no fault every point is durable"
         checks_clean(mounted.device().all())
 
 [[test]]

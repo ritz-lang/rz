@@ -432,8 +432,10 @@ the proposal (5.7):
 | Usage | per-project or per-user usage, when enabled |
 
 `Inode` is kind 1, `Parent` kind 2, `Dirent` kind 4 and `Extent` kind 5.
-The other kinds take their numbers when the dataset tree first encodes
-them, and that change adds them to this table.
+The intent log's head is kind 6, the one item keyed (0, 6, 0): object 0 is
+the dataset itself, since no inode is 0 (section 8, "The intent log"). The
+other kinds take their numbers when the dataset tree first encodes them,
+and that change adds them to this table.
 
 A Dirent item is keyed (directory, 4, name hash) and a Parent item
 (child, 2, offset), the offset being the name hash plus the parent
@@ -528,7 +530,8 @@ changes only in part, writes the new record to newly allocated blocks,
 and only then changes the Extent items and the inode in the open group;
 the blocks of a record it replaces are freed through the group's deferred
 frees (section 8), so no record the last committed trees reach is
-overwritten. An operation that fails before its items change hands its
+overwritten. A record the open group itself wrote is reached by no
+committed tree, and its blocks come back at once. An operation that fails before its items change hands its
 new blocks back and changes nothing; a crash before the next commit
 leaves the last committed file. A read checks a record's Ref against R
 (`record_check`) before reading it, and its bytes against the Ref's hash
@@ -611,8 +614,10 @@ block the uberblock's bootstrap entry names; the old table is freed like
 any block the group stopped reaching). It walks the newest state and the
 held states before it, restores the frees still pending from the blocks
 each stopped reaching, and refuses a state whose tree does not verify
-(`MountError.Damaged`). A state only some labels hold, the trace of a
-commit cut part way through step 5, is first written to every label
+(`MountError.Damaged`). It holds, in the bitmaps it loaded, the intent
+log blocks those states reach that the newest space map does not yet
+record ("The intent log" below). A state only some labels hold, the trace
+of a commit cut part way through step 5, is first written to every label
 (`ring_rewrite`).
 
 ### The durability contract
@@ -636,9 +641,104 @@ What an application may rely on after a crash:
    behind a file could not be made durable, the next sync on every open
    handle to that file reports it; none reports success first.
 
-The intent log records the operations that make the last committed state
-walk forward without a group commit; its block layout is section 5.9 of
-the proposal and is not fixed by this revision.
+### The intent log
+
+The intent log records the operations that walk the last committed state
+forward without a group commit (proposal 5.9 and 6.2). `src/zil_block.ritz`
+owns the head and block codecs, `src/zil_record.ritz` the records,
+`src/zil_chain.ritz` the chain as a reader finds it, and `src/zil.ritz` the
+writer and replay.
+
+**The head.** The dataset item (0, 6, 0) holds where the chain continues
+past the state that holds it, 48 bytes:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 8 | block: where the chain's next block goes |
+| 8 | 8 | sequence: the sequence that block carries |
+| 16 | 32 | previous: the hash that block carries as `previous` |
+
+A value of any other length is refused (`BadLength`).
+
+**A log block** is one 4,096-byte block:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 4 | magic `GLG2` |
+| 4 | 2 | version, 1 |
+| 6 | 1 | flags: bit 0, the last block of its batch |
+| 7 | 1 | reserved, zero |
+| 8 | 4 | payload length, at most 3,976 |
+| 12 | 4 | reserved, zero |
+| 16 | 16 | pool id |
+| 32 | 8 | sequence: one more than the previous block's |
+| 40 | 8 | batch: the flush the block was written in |
+| 48 | 8 | next: the block reserved for the next one |
+| 56 | 32 | previous: the hash of the previous block |
+| 88 | 32 | hash: BLAKE3-256 of the block with this field zero |
+| 120 | | payload: records, then zero to the end of the block |
+
+A block is believed only when it hashes to its own hash, holds the pool's
+id, decodes, and carries the sequence and previous hash the chain expects
+(the head's for the first block, and for each later one the sequence after
+its predecessor's and its predecessor's hash). A stale block at a reused
+address therefore ends the chain. The walk ends at the first block that no
+device's copy holds that way.
+
+**A record** is a kind byte, a body length (u16), the group it changed
+(u64) and the body. A body holds every input of its operation, the time
+and change stamp included, so replay on the state it was made on gives the
+same result. A stamp is a time (i64) and a change stamp (u64), an owner is
+mode, uid and gid (u32 each), and a name is a length byte and its bytes:
+
+| Kind | Record | Body |
+|---:|---|---|
+| 1 | FileCreate | ino, owner, stamp |
+| 2 | RootCreate | owner, stamp |
+| 3 | Mkdir | directory, ino, owner, stamp, name |
+| 4 | Create | directory, ino, owner, stamp, name |
+| 5 | Link | directory, target, stamp, name |
+| 6 | Unlink | directory, stamp, name |
+| 7 | Rmdir | directory, stamp, name |
+| 8 | Rename | from directory, to directory, stamp, from name, to name |
+| 9 | Write | ino, offset, record size (u32), stamp, the bytes (the rest of the body) |
+| 10 | Truncate | ino, size, record size (u32), stamp |
+| 11 | FileUnlink | ino, stamp |
+| 12 | GroupClosed | empty: every record of its group is in the log before it |
+
+A record fits one block's payload: a write is logged as pieces of at most
+3,929 bytes, which replay applies in order. A record is refused for an
+unknown kind (`BadKind`), a body shorter or longer than its kind's
+(`Short`, `BadLength`) or a record size that is none (`BadLength`).
+
+**Writing.** An operation run through the log changes the open group and
+appends its record to a buffer. A sync writes the whole buffer as one
+batch, block by block along the chain, each block reserving the next, then
+flushes; the sync returns when that flush does. With no committed head
+naming the chain, a sync commits a group instead. The first record of a
+later group follows the GroupClosed of the group before it; both are
+dropped from the buffer with the rest of a group that commits. A block
+whose write fails gives back the block it reserved, and the log takes no
+sync until a commit, which starts a new chain at a fresh block. A commit
+through the log writes the head at the chain's end into the group, and
+frees the blocks before it as that group's frees (section 8).
+
+**What a state reaches.** A state reaches its head's block, each block of
+the chain that verifies and the block the last of them reserved. Blocks
+written since the newest commit are not in its space map: `pool_open`
+holds them in the bitmaps it loads, and `pool_check` compares the bitmaps
+with them held, so a crash leaves no leak and no double allocation.
+
+**Replay**, on a pool just opened at group M: walk the chain, take the
+blocks batch by batch, and apply a batch only when its last block is
+present, since an incomplete batch was never acknowledged. Skip records of
+groups up to M, apply those of M + 1, and those of each later group only
+after the GroupClosed of the one before it. Then commit, which moves the
+head past what was walked. A record that does not decode or an operation
+that is refused ends replay with that error and changes nothing durable.
+Records written as copies of their bytes need no block outside the log;
+the proposal's `WriteRecord` and `ShareRecord`, which name a record
+already on the device, are not encoded by this revision.
 
 ## 9. Versioning
 
@@ -658,8 +758,8 @@ what it has been shown not to do.
 - **A layout test per codec.** `test/test_format_ref.ritz`,
   `test_format_chunk.ritz`, `test_format_record.ritz`,
   `test_format_inode.ritz`,
-  `test_format_node.ritz`, `test_format_uberblock.ritz` and
-  `test_format_label.ritz` assert every
+  `test_format_node.ritz`, `test_format_uberblock.ritz`,
+  `test_format_label.ritz` and `test_format_log.ritz` assert every
   size, every field offset, encode, round trip, and each refusal a decoder
   can return. A layout change without its test is a failing test.
 - **A deterministic fuzz target per decoder.** `test/test_fuzz.ritz`
@@ -667,7 +767,9 @@ what it has been shown not to do.
   and requires Ok or `FormatError`, never a trap, and termination: 2,000
   rounds for Ref/Place/Edge, 1,000 for chunk, record (the Extent key,
   `record_check` and `record_decode`) and inode (the Inode item, half the
-  rounds with a plausible header that must decode, and its key), 128 for
+  rounds with a plausible header that must decode, and its key) and the
+  intent log (records, half the rounds a Write record with one byte
+  flipped, the head, and a block that must fail its hash), 128 for
   node and 64 each for the
   uberblock and the pool label, each followed by an all-ones buffer that
   must be refused. A finding replays from the seed.
@@ -675,7 +777,8 @@ what it has been shown not to do.
   one `[[fuzz]]` target per decoder: `ref` (Ref, Place and Edge),
   `chunk`, `record` (the Extent key, and `record_decode` under a Ref the
   input chooses), `inode` (the Inode item and its key), `node` (the envelope, then the leaf or branch body),
-  `uberblock` (decode and verify) and `label` (decode and verify).
+  `uberblock` (decode and verify), `label` (decode and verify) and `log`
+  (the head, the records and a block).
   `fuzz/<codec>/corpus/` holds valid encodings as seeds and the inputs
   campaigns kept for new coverage. `./rz fuzz goliath` runs a campaign;
   `./rz test goliath` replays every corpus and crash file on each change.
@@ -745,15 +848,28 @@ what it has been shown not to do.
 - **Crash enumeration.** `test/test_crash_enum.ritz` runs a scripted
   workload (create two inline files, grow one past the inline limit into
   4 KiB records, cut it inside a record and grow the other, unlink one,
-  rewrite every record and unlink again, committing five groups) on a
-  pool of one simulated device and on a Mirror(2), and cuts it after
-  each write the faulting device takes: that device drops that write and
-  every later one, the engine stops at its first failure, and the power
-  goes, losing every unflushed write or keeping all of them. On the
-  mirror each device takes its turn as the faulting one. Every crash
-  state mounts (`pool_open`), passes `pool_check`, and holds exactly the
-  files of the group the last acknowledged commit made or of the one
-  after it, compared byte for byte with the model of each group.
+  rewrite every record and unlink again, then directories, renames across
+  and over, unlink and rmdir: nine groups), every operation through the
+  intent log, with eight syncs of the log between the commits, one of
+  them a batch of several blocks. It runs on a pool of one simulated
+  device and on a Mirror(2), and cuts it after each write the faulting
+  device takes: that device drops that write and every later one, the
+  engine stops at its first failure, and the power goes, losing every
+  unflushed write or keeping all of them. On the mirror each device takes
+  its turn as the faulting one. Every crash state mounts (`pool_open`),
+  replays its log, passes `pool_check`, and holds exactly the files of the
+  last sync or commit acknowledged or of the one after it, compared byte
+  for byte with the model at each.
+- **The intent log.** `test/test_zil.ritz` syncs operations and cuts the
+  power: what a sync covered is replayed and what it did not is lost
+  whole, a sync with no committed head commits, a second mount replays
+  nothing again, a write larger than a block replays whole, records of a
+  committed group are skipped, a batch missing its last block is not
+  replayed, a rotted block ends the chain on one device and is read from
+  the other copy on a mirror, a failed write refuses every sync until a
+  commit, a group logged after a quiesced one replays after its
+  GroupClosed, names, renames and unlinks replay, and a head that does not
+  decode is refused by replay and named by `pool_check`.
   `test/test_pool_mount.ritz` opens a pool on one device and on a mirror,
   reopens it with frees pending and ends with the space map of a pool
   that never closed, finishes a commit cut after some labels' copies,
@@ -815,7 +931,7 @@ test in the same commit (section 10).
 | F5 | Pool label (section 2) | Incompatible feature bit 0, *encryption*. Machine-key keyslots (passphrase, recovery, TPM) in bytes 112 to 4,096, which are zero today and covered by the label hash. A keyslot change rewrites the four labels one at a time, and any one that verifies will do. | Yes. Bytes 112 to 4,096 are refused when non-zero today | K6 #6007 (passphrase and recovery slots), K7 #6008 (TPM slot) |
 | F6 | Root tree items (section 6) | The dataset record gains the key family id, the master key generation, a MAC under the dataset's key, and for a drop box the drop public key and an Edge to the staging tree. New items: a key table per key family, a member slot per (dataset, member key id) holding an X25519 sealed box, and the re-key cursor. | Yes. G1 encodes no root-tree item yet | K3 #6005 (record, key table), K5 #6006 (member and drop slots, rotation cursor) |
 | F7 | Chunk table and bitmap pages (section 3) | Encrypted under the machine key. A bitmap page is sealed in place: its slot in the chunk item carries the key index, the counter and the 16-byte tag, so the page stays one block. The chunk table's items are sealed with its header as associated data; the header carries the key index, counter and tag. Both hashes are over the stored bytes. | Not in G1: its 40-byte slot and 48-byte table header had no room for a key index, a nonce or a tag. Decision #6023 (Option A) revised the format: the slot is 68 bytes, the item 364, and the table is version 2 with an 80-byte header and at most 11 items. G1 images are not migrated | K2 #6004 |
-| F8 | Intent log records (proposal 5.9) | Encrypted under the dataset's key, header plain, as section 6.16 says. | Yes. Their layout is not fixed in this revision | K3 #6005 |
+| F8 | Intent log records (section 8) | Encrypted under the dataset's key, header plain, as section 6.16 says: the payload is the ciphertext and a 16-byte tag, and the hash covers the stored bytes. | Yes. The block header stays plain; K3 fixes where the key index and the tag go | K3 #6005 |
 
 Until K2 seals them, a sealed bitmap page or chunk table is refused
 (`SpaceError.Sealed`, `TableError.Sealed`), and no writer sets the

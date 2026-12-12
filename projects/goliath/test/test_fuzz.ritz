@@ -18,6 +18,10 @@ import goliath.node { decode_node, decode_node_header }
 import goliath.uberblock { uberblock_decode }
 import goliath.label { label_decode, label_verify }
 import goliath.inode { INODE_HEADER_SIZE, INLINE_MAX, inode_decode, inode_inline, inode_key_decode }
+import goliath.record { RecordSize }
+import goliath.file_data { Stamp }
+import goliath.zil_block { LOG_PAYLOAD_MAX, log_head_decode, log_block_open }
+import goliath.zil_record { LogEntry, LogOp, LogRecords, Written, LOG_WRITE_MAX }
 import test.support.fuzz { fuzz_next, fuzz_fill, fuzz_fill_all_ones }
 
 const SEED: u64 = 0x9E3779B97F4A7C15
@@ -28,6 +32,7 @@ const NODE_FUZZ_ROUNDS: i64 = 128
 const UBERBLOCK_FUZZ_ROUNDS: i64 = 64
 const LABEL_FUZZ_ROUNDS: i64 = 64
 const INODE_FUZZ_ROUNDS: i64 = 1000
+const LOG_FUZZ_ROUNDS: i64 = 1000
 
 fn random_ref(state: @&u64) -> Ref
     var hb: [32]u8
@@ -296,4 +301,68 @@ fn test_fuzz_inode_never_traps() -> i32
             assert false, "type 255 is no inode"
         Err(_) =>
             pass
+    0
+
+# Every record of `payload` until the end or the first refusal; the count
+# that decoded. A refusal leaves the cursor where it was, so it ends the walk.
+fn decode_all(payload: [u8]) -> i64
+    var it: LogRecords = LogRecords.new(payload)
+    var n: i64 = 0
+    loop
+        match it.next()
+            Ok(found) =>
+                match found
+                    Some(_) =>
+                        n += 1
+                    None => return n
+            Err(_) => return n
+
+# A Write record of `len` bytes in the front of `buf`; its size.
+fn write_record(buf: [u8], len: i64) -> i64
+    let records: RecordSize = match RecordSize.new(4096)
+        Some(r) => r
+        None => unreachable("4 KiB is a record size")
+    let w: Written = Written {
+        ino: 2,
+        offset: 0,
+        records: records,
+        at: Stamp { time_ns: 1, change: 1 },
+        data: buf[0..len],
+    }
+    let entry: LogEntry = LogEntry.Op(LogOp.Write(w))
+    let size: i64 = entry.size()
+    match entry.encode(3, buf)
+        Ok(_) => size
+        Err(_) => 0
+
+[[test]]
+fn test_fuzz_log_never_traps() -> i32
+    var state: u64 = SEED + 8
+    var buf: Vec<u8> = vec_zeroed<u8>(LOG_PAYLOAD_MAX)
+    var block: Vec<u8> = vec_zeroed<u8>(4096)
+    let pool_id: [16]u8 = [0; 16]
+    var decoded: i64 = 0
+    for round in 0..LOG_FUZZ_ROUNDS
+        let len: i64 = (fuzz_next(@&state) % (LOG_PAYLOAD_MAX as u64 + 1)) as i64
+        fill_prefix(@&buf, len, @&state)
+        if (fuzz_next(@&state) & 1) == 0 and len > 64
+            let data: i64 = (fuzz_next(@&state) % (LOG_WRITE_MAX as u64 / 2)) as i64
+            let size: i64 = write_record(buf[0..LOG_PAYLOAD_MAX], data)
+            let at: i64 = (fuzz_next(@&state) % (size as u64)) as i64
+            buf.set(at, buf.get(at) ^ (fuzz_next(@&state) as u8))
+        decoded += decode_all(buf[0..len])
+        match log_head_decode(buf[0..(len % 49)])
+            Ok(_) =>
+                pass
+            Err(_) =>
+                pass
+        fill_prefix(@&block, 4096, @&state)
+        match log_block_open(block[0..4096], @pool_id)
+            Ok(_) =>
+                assert false, "random bytes do not hash to themselves"
+            Err(_) =>
+                pass
+    assert decoded > 0, "some rounds decode a record"
+    fuzz_fill_all_ones(buf[0..LOG_PAYLOAD_MAX])
+    assert decode_all(buf[0..LOG_PAYLOAD_MAX]) == 0, "kind 255 is no record"
     0

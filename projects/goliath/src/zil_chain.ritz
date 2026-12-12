@@ -1,0 +1,87 @@
+# zil_chain: the intent log's chain of blocks as a reader finds it
+# (docs/GOLIATH2_FORMAT.md 8, "The intent log")
+#
+# The committed state's log head names a block, the sequence it carries and
+# the hash it carries as `previous`; each block names the block reserved for
+# the one after it. A block is believed only when it hashes to its own hash,
+# belongs to the pool and carries the sequence and previous hash the chain
+# expects, so a stale block at a reused address ends the chain. A state
+# reaches its head's block, every block of the chain that verifies and the
+# block the last of them reserved (`LogWalk.reach`).
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Bytes }
+import goliath.format { BLOCK_SIZE, Hash256 }
+import goliath.ref { Laddr }
+import goliath.tree { StoreError }
+import goliath.zil_block { LogHead, LogBlock, LOG_HEADER_SIZE, log_block_open }
+
+# Where a pool's blocks can be read one copy at a time: each device of a
+# mirror is one copy.
+pub trait CopySource
+    fn copy_count(self: @&Self) -> i64
+    fn read_copy(self: @&Self, copy: i64, at: Laddr, into: [u8]) -> Result<(), StoreError>
+
+# One block of a chain that verified, and its payload.
+pub struct WalkedBlock
+    at: Laddr
+    header: LogBlock
+    payload: Vec<u8>
+
+# The chain from a head: every block that verified, in order, and where
+# the next block goes.
+pub struct LogWalk
+    blocks: Vec<WalkedBlock>
+    end: LogHead
+
+fn same_hash(a: @Hash256, b: @Hash256) -> bool
+    let x: [u8] = @a.bytes
+    let y: [u8] = @b.bytes
+    x.eq(@y)
+
+# The header of the block `want` expects, from the first copy that holds it.
+fn read_expected<S: CopySource>(
+    src: @&S,
+    pool_id: [u8],
+    want: @LogHead,
+    block: [u8],
+) -> Option<LogBlock>
+    for c in 0..src.copy_count()
+        if src.read_copy(c, want.at, block).is_err()
+            continue
+        match log_block_open(block, pool_id)
+            Ok(h) =>
+                if h.sequence == want.sequence and same_hash(@h.previous, @want.previous)
+                    return Some(h)
+            Err(_) => pass
+    None
+
+# The chain of pool `pool_id` from `head`. It ends at the first block that
+# no copy holds as the chain expects; each block names its successor by a
+# sequence one higher, so no address is visited twice.
+pub fn log_walk<S: CopySource>(src: @&S, pool_id: [u8], head: @LogHead) -> LogWalk
+    var walk: LogWalk = LogWalk { blocks: vec_new<WalkedBlock>(), end: *head }
+    var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    loop
+        let want: LogHead = walk.end
+        let h: LogBlock = match read_expected<S>(src, pool_id, @want, block[0..BLOCK_SIZE])
+            Some(found) => found
+            None => return walk
+        var payload: Vec<u8> = vec_zeroed<u8>(h.length)
+        for i in 0..h.length
+            payload.set(i, block.get(LOG_HEADER_SIZE + i))
+        walk.blocks.push(WalkedBlock { at: want.at, header: h, payload: payload })
+        walk.end = LogHead { at: h.next, sequence: h.sequence +% 1, previous: h.hash }
+
+impl LogWalk
+    # The blocks a state whose log head is `head`, the head this walk began
+    # at, reaches through its log: the head's block, and the block each
+    # verified block reserved.
+    pub fn reach(self: @LogWalk, head: @LogHead) -> Vec<Laddr>
+        var out: Vec<Laddr> = vec_new<Laddr>()
+        out.push(head.at)
+        for i in 0..self.blocks.len()
+            out.push(self.blocks[i].header.next)
+        out

@@ -11,7 +11,9 @@
 # The space map the newest state commits holds the blocks of that state and
 # of the HELD_STATES - 1 before it (txg.ritz), so those are the states the
 # check walks, and a mount restores its deferred frees from the same walk
-# (`state_runs`).
+# (`state_runs`). A state also holds its intent log's blocks (zil.ritz); the
+# ones written since the newest commit are not in its space map yet, and a
+# mount holds them, so the check takes the bitmap with them held.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.hashmap { HashMapI64, hashmap_i64_new }
@@ -30,6 +32,8 @@ import goliath.chunk { ChunkItem }
 import goliath.chunk_bitmap { ChunkBitmap, BlockRun, SpaceError, bitmap_header_blocks }
 import goliath.chunk_table { ChunkTable, TableError, chunk_table_open }
 import goliath.tree { NodeStore, StoreError, NODE_BLOCKS }
+import goliath.zil_chain { CopySource, LogWalk, log_walk }
+import goliath.zil_block { LogHead, log_head_key, log_head_decode }
 import goliath.tree_block { BlockFault }
 import goliath.tree_body { BodyError, LeafEntry, decode_leaf_body, decode_branch_body }
 import goliath.txg { HELD_STATES }
@@ -60,6 +64,7 @@ pub enum Finding
     BitmapUnreadable(i64, i64, DeviceError) # device, chunk, why its bitmap could not be read
     Bitmap(i64, i64, SpaceError)    # device, chunk, why its bitmap is wrong
     Stray(i64, u64)             # a block the pool holds that lies in no chunk
+    LogHead(i64, Laddr, FormatError)    # the log head item of the node there does not decode
 
 impl Finding
     # One line naming the fault and where it is.
@@ -104,6 +109,8 @@ impl Finding
                 format_into(@&out, "device {d}: bitmap: chunk {c}: {text.as_view()}")
             Finding.Stray(d, b) =>
                 format_into(@&out, "device {d}: space: block {b} lies in no chunk")
+            Finding.LogHead(d, at, _) =>
+                format_into(@&out, "device {d}: node {at.block}: the log head does not decode")
         out
 
 # The runs some states hold on one device, each once. A node already in
@@ -112,10 +119,11 @@ impl Finding
 pub struct Held
     runs: Vec<BlockRun>
     starts: HashMapI64          # first block of each run, to its length
+    log_runs: Vec<BlockRun>     # the runs of `runs` that are intent log blocks
 
 impl Held
     pub fn new() -> Held
-        Held { runs: vec_new<BlockRun>(), starts: hashmap_i64_new() }
+        Held { runs: vec_new<BlockRun>(), starts: hashmap_i64_new(), log_runs: vec_new<BlockRun>() }
 
     # True when a run starting at `block` is in the set.
     pub fn has(self: @Held, block: i64) -> bool
@@ -128,6 +136,35 @@ impl Held
         self.starts.insert(start, count)
         self.runs.push(BlockRun { start: start, count: count })
         true
+
+    # Add a block of the intent log.
+    fn add_log(self: @&Held, block: i64)
+        if self.add(block, 1)
+            self.log_runs.push(BlockRun { start: block, count: 1 })
+
+# The devices of a set, each one copy of every block.
+struct DeviceCopies<D>
+    devs: [D]
+
+impl<D: LabelDevice> CopySource for DeviceCopies<D>
+    fn copy_count(self: @&DeviceCopies<D>) -> i64
+        self.devs.len
+
+    fn read_copy(
+        self: @&DeviceCopies<D>,
+        copy: i64,
+        at: Laddr,
+        into: [u8],
+    ) -> Result<(), StoreError>
+        if copy < 0 or copy >= self.devs.len
+            return Err(StoreError.OutOfRange)
+        let count: i64 = into.len / BLOCK_SIZE
+        let byte: i64 = match block_byte(at.block, count, self.devs[copy].byte_count())
+            Some(b) => b
+            None => return Err(StoreError.OutOfRange)
+        match self.devs[copy].read_at(byte, into)
+            Ok(_) => Ok(())
+            Err(_) => Err(StoreError.Io)
 
 # Every fault on the pool, in the order a mount meets them; none for a
 # clean pool. Err only when a device cannot be read or the set is not one
@@ -162,7 +199,7 @@ pub fn pool_check<D: LabelDevice + NodeStore>(devs: [D]) -> Result<Vec<Finding>,
     for d in 0..devs.len
         var held: Held = Held.new()
         for s in 0..states.len()
-            state_runs<D>(@&devs[d], d, @states[s], @&findings, @&held)
+            state_runs<D>(devs, d, @states[s], @&findings, @&held)
         check_space<D>(@&devs[d], d, @uber, @label, @&held, @&findings)
     Ok(findings)
 
@@ -215,18 +252,21 @@ struct Visit
     edge: Edge
     level: Option<u8>
 
-# Add to `held` every run state `uber` holds on device `d`: its chunk table,
-# and each node and file record its tree reaches, each verified against
-# the Ref that names it. A node that does not verify is reported and not
-# descended: nothing it names can be believed. A tree that names more nodes
-# than the device holds revisits some, and the walk stops there.
+# Add to `held` every run state `uber` holds on device `d` of `devs`: its
+# chunk table, each node and file record its tree reaches, each verified
+# against the Ref that names it, and the blocks of its intent log, each
+# read from the first device whose copy continues the chain. A node that
+# does not verify is reported and not descended: nothing it names can be
+# believed. A tree that names more nodes than the device holds revisits
+# some, and the walk stops there.
 pub fn state_runs<D: LabelDevice + NodeStore>(
-    dev: @&D,
+    devs: [D],
     d: i64,
     uber: @Uberblock,
     findings: @&Vec<Finding>,
     held: @&Held,
 )
+    let dev: @&D = @&devs[d]
     let bytes: i64 = dev.byte_count()
     if uber.bootstrap_count > 0
         held.add(uber.bootstrap[0].block as i64, 1)
@@ -234,6 +274,7 @@ pub fn state_runs<D: LabelDevice + NodeStore>(
     var visited: i64 = 0
     var block: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
     var todo: Vec<Visit> = vec_new<Visit>()
+    var head: Option<LogHead> = None
     todo.push(Visit { edge: uber.root, level: None })
     while todo.len() > 0
         if visited >= max_nodes
@@ -262,6 +303,9 @@ pub fn state_runs<D: LabelDevice + NodeStore>(
                 Ok(items) =>
                     for i in 0..items.len()
                         leaf_record<D>(dev, d, at, @items[i], findings, held)
+                        match leaf_log_head(d, at, @items[i], findings)
+                            Some(found) => head = Some(found)
+                            None => pass
                 Err(why) => findings.push(Finding.Body(d, at, why))
             continue
         match decode_branch_body(view.body, view.places, count)
@@ -270,6 +314,28 @@ pub fn state_runs<D: LabelDevice + NodeStore>(
                     let child: Edge = Edge { want: children[i].want, hint: children[i].hint }
                     todo.push(Visit { edge: child, level: Some(level - 1) })
             Err(why) => findings.push(Finding.Body(d, at, why))
+    match head
+        Some(found) =>
+            var copies: DeviceCopies<D> = DeviceCopies { devs: devs }
+            let walk: LogWalk = log_walk<DeviceCopies<D>>(@&copies, @uber.pool_id, @found)
+            let reach: Vec<Laddr> = walk.reach(@found)
+            for i in 0..reach.len()
+                held.add_log(reach[i].block as i64)
+        None => pass
+
+# The log head a leaf item holds, when it is the log head item.
+fn leaf_log_head(d: i64, node: Laddr, item: @LeafEntry, findings: @&Vec<Finding>) -> Option<LogHead>
+    let key: [17]u8 = log_head_key()
+    if item.key.len != 17
+        return None
+    for i in 0..17
+        if item.key[i] != key[i]
+            return None
+    match log_head_decode(item.value)
+        Ok(found) => Some(found)
+        Err(why) =>
+            findings.push(Finding.LogHead(d, node, why))
+            None
 
 # Hold and verify the record a leaf item names, when it is an Extent item.
 fn leaf_record<D: LabelDevice>(
@@ -371,7 +437,14 @@ fn check_space<D: LabelDevice>(
                 findings.push(Finding.BitmapUnreadable(d, c, why))
                 continue
         match ChunkBitmap.load(chunk_blocks, @item, header[0..header_len])
-            Ok(bm) =>
+            Ok(loaded) =>
+                var bm: ChunkBitmap = loaded
+                for r in 0..held.log_runs.len()
+                    let run: BlockRun = held.log_runs[r]
+                    if run.start >= start and run.start < start + chunk_blocks
+                        match bm.hold(run.start - start, run.count)
+                            Ok(_) => pass
+                            Err(why) => findings.push(Finding.Bitmap(d, c, why))
                 match bm.check(runs[0..runs.len()])
                     Ok(_) => pass
                     Err(why) => findings.push(Finding.Bitmap(d, c, why))

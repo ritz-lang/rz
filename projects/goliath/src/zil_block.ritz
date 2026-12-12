@@ -1,0 +1,213 @@
+# zil_block: the intent log's head item and block envelope
+# (docs/GOLIATH2_FORMAT.md 8, "The intent log")
+#
+# Integers little-endian. The log head, the value of the dataset item
+# (0, KIND_LOG, 0): where the chain continues past the state that holds it.
+#
+#   0    block      u64           (where the first block of the chain goes)
+#   8    sequence   u64           (the sequence that block carries)
+#   16   previous   32 x u8       (the hash that block carries as `previous`)
+#
+# A log block, one BLOCK_SIZE block:
+#
+#   0    magic      u32           (GLG2)
+#   4    version    u16           (1)
+#   6    flags      u8            (bit 0: the last block of its batch)
+#   7    reserved   u8            (zero)
+#   8    length     u32           (payload bytes)
+#   12   reserved   u32           (zero)
+#   16   pool id    16 x u8
+#   32   sequence   u64           (one more than the previous block's)
+#   40   batch      u64           (the flush the block was written in)
+#   48   next       u64           (the block reserved for the next one)
+#   56   previous   32 x u8       (the hash of the previous block)
+#   88   hash       32 x u8       (the pool hash, over the block with this field zero)
+#   120  payload    length bytes of records (zil_record.ritz)
+#   zero to 4096
+
+import ritzlib.result { Result }
+import ritzlib.span { Bytes }
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le,
+    endian_write_u32_le, endian_write_u64_le
+}
+import cryptosec.hash { hash_256 }
+import goliath.format {
+    FormatError, BLOCK_SIZE, HASH_LEN, Hash256, hash256_zero, hash256_read, hash256_write,
+    format_fits, format_transfer, format_zero
+}
+import goliath.ref { Laddr, HASH_ALG_DEFAULT }
+import goliath.record { link_key }
+
+# The dataset-tree kind of the log head item, keyed (LOG_OBJECT, KIND_LOG, 0).
+pub const KIND_LOG: u8 = 6
+
+# The object the dataset's own items are filed under: no inode is 0.
+pub const LOG_OBJECT: u64 = 0
+
+pub const LOG_HEAD_SIZE: i64 = 48
+pub const LOG_HEAD_BLOCK_OFF: i64 = 0
+pub const LOG_HEAD_SEQUENCE_OFF: i64 = 8
+pub const LOG_HEAD_PREVIOUS_OFF: i64 = 16
+
+pub const LOG_MAGIC: u32 = 0x32474C47
+pub const LOG_VERSION: u16 = 1
+
+pub const LOG_MAGIC_OFF: i64 = 0
+pub const LOG_VERSION_OFF: i64 = 4
+pub const LOG_FLAGS_OFF: i64 = 6
+pub const LOG_RESERVED_A_OFF: i64 = 7
+pub const LOG_LENGTH_OFF: i64 = 8
+pub const LOG_RESERVED_B_OFF: i64 = 12
+pub const LOG_POOL_ID_OFF: i64 = 16
+pub const LOG_SEQUENCE_OFF: i64 = 32
+pub const LOG_BATCH_OFF: i64 = 40
+pub const LOG_NEXT_OFF: i64 = 48
+pub const LOG_PREVIOUS_OFF: i64 = 56
+pub const LOG_HASH_OFF: i64 = 88
+pub const LOG_HEADER_SIZE: i64 = 120
+
+# The flag of a batch's last block.
+pub const LOG_FLAG_BATCH_END: u8 = 1
+
+# Payload bytes one block carries.
+pub const LOG_PAYLOAD_MAX: i64 = BLOCK_SIZE - LOG_HEADER_SIZE
+# Why a block is not the next block of a pool's log.
+pub enum LogBlockError
+    Format(FormatError)     # the header does not decode
+    Hash                    # the block does not hash to the hash it carries
+    Foreign                 # the block belongs to another pool
+
+# Where a log's chain continues: the block, its sequence and the hash it
+# must carry as `previous`.
+pub struct LogHead
+    at: Laddr
+    sequence: u64
+    previous: Hash256
+
+# A verified log block's header.
+pub struct LogBlock
+    sequence: u64
+    batch: u64
+    ends_batch: bool
+    next: Laddr
+    previous: Hash256
+    hash: Hash256
+    length: i64             # payload bytes, at most LOG_PAYLOAD_MAX
+
+# The key of the log head item.
+pub fn log_head_key() -> [17]u8
+    link_key(LOG_OBJECT, KIND_LOG, 0)
+
+impl LogHead
+    # The head as its item's value, LOG_HEAD_SIZE bytes into `out`.
+    pub fn encode(self: @LogHead, out: [u8]) -> Result<(), FormatError>
+        if not format_fits(out, 0, LOG_HEAD_SIZE)
+            return Err(FormatError.Short)
+        endian_write_u64_le(out, LOG_HEAD_BLOCK_OFF, self.at.block)
+        endian_write_u64_le(out, LOG_HEAD_SEQUENCE_OFF, self.sequence)
+        hash256_write(@self.previous, out, LOG_HEAD_PREVIOUS_OFF)
+
+# The head a log head item's value holds: exactly LOG_HEAD_SIZE bytes.
+pub fn log_head_decode(value: [u8]) -> Result<LogHead, FormatError>
+    if value.len != LOG_HEAD_SIZE
+        return Err(FormatError.BadLength(value.len as u32))
+    var previous: Hash256 = hash256_zero()
+    hash256_read(@&previous, value, LOG_HEAD_PREVIOUS_OFF)?
+    Ok(LogHead {
+        at: Laddr { block: endian_read_u64_le(value, LOG_HEAD_BLOCK_OFF) },
+        sequence: endian_read_u64_le(value, LOG_HEAD_SEQUENCE_OFF),
+        previous: previous,
+    })
+
+# The pool hash of a log block with its hash field zero.
+fn block_digest(block: [u8]) -> Result<Hash256, FormatError>
+    if block.len != BLOCK_SIZE
+        return Err(FormatError.BadLength(block.len as u32))
+    var scratch: [4096]u8
+    for i in 0..BLOCK_SIZE
+        scratch[i] = block[i]
+    format_zero(@scratch, LOG_HASH_OFF, HASH_LEN)?
+    var digest: Hash256 = hash256_zero()
+    match hash_256(HASH_ALG_DEFAULT, @scratch, @digest.bytes)
+        Ok(_) => Ok(digest)
+        Err(_) => Err(FormatError.BadHashAlg(HASH_ALG_DEFAULT))
+
+impl LogBlock
+    # Seal `payload` as a log block of pool `pool_id` into `out`, BLOCK_SIZE
+    # bytes, with this header's fields; its hash is filled in and returned.
+    pub fn seal(
+        self: @LogBlock,
+        pool_id: [u8],
+        payload: [u8],
+        out: [u8],
+    ) -> Result<Hash256, FormatError>
+        if out.len != BLOCK_SIZE
+            return Err(FormatError.BadLength(out.len as u32))
+        if payload.len > LOG_PAYLOAD_MAX
+            return Err(FormatError.BadLength(payload.len as u32))
+        if pool_id.len != 16
+            return Err(FormatError.BadLength(pool_id.len as u32))
+        format_zero(out, 0, BLOCK_SIZE)?
+        endian_write_u32_le(out, LOG_MAGIC_OFF, LOG_MAGIC)
+        endian_write_u16_le(out, LOG_VERSION_OFF, LOG_VERSION)
+        out[LOG_FLAGS_OFF] = if self.ends_batch then LOG_FLAG_BATCH_END else 0
+        endian_write_u32_le(out, LOG_LENGTH_OFF, payload.len as u32)
+        format_transfer(out, LOG_POOL_ID_OFF, pool_id, 0, 16)?
+        endian_write_u64_le(out, LOG_SEQUENCE_OFF, self.sequence)
+        endian_write_u64_le(out, LOG_BATCH_OFF, self.batch)
+        endian_write_u64_le(out, LOG_NEXT_OFF, self.next.block)
+        hash256_write(@self.previous, out, LOG_PREVIOUS_OFF)?
+        format_transfer(out, LOG_HEADER_SIZE, payload, 0, payload.len)?
+        let digest: Hash256 = block_digest(out)?
+        hash256_write(@digest, out, LOG_HASH_OFF)?
+        Ok(digest)
+
+fn lift(r: Result<(), FormatError>) -> Result<(), LogBlockError>
+    match r
+        Ok(_) => Ok(())
+        Err(why) => Err(LogBlockError.Format(why))
+
+# The header of the log block in `block` when it hashes to the hash it
+# carries, belongs to pool `pool_id` and decodes. Its payload is
+# block[LOG_HEADER_SIZE..LOG_HEADER_SIZE + length].
+pub fn log_block_open(block: [u8], pool_id: [u8]) -> Result<LogBlock, LogBlockError>
+    let digest: Hash256 = match block_digest(block)
+        Ok(d) => d
+        Err(why) => return Err(LogBlockError.Format(why))
+    var carried: Hash256 = hash256_zero()
+    lift(hash256_read(@&carried, block, LOG_HASH_OFF))?
+    let computed: [u8] = @digest.bytes
+    let stored: [u8] = @carried.bytes
+    if not computed.eq(@stored)
+        return Err(LogBlockError.Hash)
+    if endian_read_u32_le(block, LOG_MAGIC_OFF) != LOG_MAGIC
+        return Err(LogBlockError.Format(FormatError.BadMagic))
+    let version: u16 = endian_read_u16_le(block, LOG_VERSION_OFF)
+    if version != LOG_VERSION
+        return Err(LogBlockError.Format(FormatError.BadVersion(version)))
+    let flags: u8 = block[LOG_FLAGS_OFF]
+    if (flags & ~LOG_FLAG_BATCH_END) != 0
+        return Err(LogBlockError.Format(FormatError.BadFlag(flags as u16)))
+    if block[LOG_RESERVED_A_OFF] != 0 or endian_read_u32_le(block, LOG_RESERVED_B_OFF) != 0
+        return Err(LogBlockError.Format(FormatError.Reserved))
+    let length: u32 = endian_read_u32_le(block, LOG_LENGTH_OFF)
+    if length as i64 > LOG_PAYLOAD_MAX
+        return Err(LogBlockError.Format(FormatError.BadLength(length)))
+    for i in LOG_HEADER_SIZE + length as i64..BLOCK_SIZE
+        if block[i] != 0
+            return Err(LogBlockError.Format(FormatError.Reserved))
+    let owner: [u8] = block[LOG_POOL_ID_OFF..LOG_POOL_ID_OFF + 16]
+    if not owner.eq(@pool_id)
+        return Err(LogBlockError.Foreign)
+    var previous: Hash256 = hash256_zero()
+    lift(hash256_read(@&previous, block, LOG_PREVIOUS_OFF))?
+    Ok(LogBlock {
+        sequence: endian_read_u64_le(block, LOG_SEQUENCE_OFF),
+        batch: endian_read_u64_le(block, LOG_BATCH_OFF),
+        ends_batch: flags == LOG_FLAG_BATCH_END,
+        next: Laddr { block: endian_read_u64_le(block, LOG_NEXT_OFF) },
+        previous: previous,
+        hash: digest,
+        length: length as i64,
+    })

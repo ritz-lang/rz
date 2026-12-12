@@ -1,0 +1,422 @@
+# zil: the intent log, which makes operations durable between group commits
+# and replays them after a crash (docs/GOLIATH2_FORMAT.md 8, "The intent log")
+#
+# An operation run through the log (`log_run`) changes the open group and
+# appends its record, every input included, to a buffer in memory.
+# `log_sync` writes the buffer as one batch of log blocks (zil_chain.ritz)
+# and flushes: from then on a crash loses none of it. `log_commit` commits
+# the open group with the log head moved past everything written, and frees
+# the blocks before the head like any block a group stops reaching. Blocks
+# written since the newest commit are not yet in its space map: `pool_open`
+# holds them and `pool_check` allows them.
+#
+# Replay (`log_replay`), on a pool just opened at group M: walk the chain
+# from the head, take each whole batch (one whose last block is missing was
+# never acknowledged), skip the records of groups up to M, apply group M + 1,
+# and each later group only after the GroupClosed of the one before it, then
+# commit so the head moves past what was replayed. Replay starts from the
+# exact state the records were made on, so records need not be idempotent.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Bytes }
+import ritzlib.strview { StrView }
+import goliath.format { FormatError, BLOCK_SIZE, Hash256, hash256_zero }
+import goliath.ref { Laddr }
+import goliath.tree { NodeStore, StoreError }
+import goliath.txg { Groups, Committed, Space, RootSink, RecordStore, TxgError }
+import goliath.names { NameHash }
+import goliath.file_records { FileError }
+import goliath.inode { Inode }
+import goliath.file_data { file_create, file_write, file_truncate, file_unlink }
+import goliath.directory { DirError, root_create, mkdir, create, link, unlink, rmdir, rename }
+import goliath.zil_block { LogHead, LogBlock, LOG_PAYLOAD_MAX, log_head_key, log_head_decode }
+import goliath.zil_record { LogOp, LogEntry, LogRecords, Written, LOG_WRITE_MAX }
+import goliath.zil_chain { CopySource, LogWalk, log_walk }
+
+# The sequence of a pool's first log block.
+pub const FIRST_SEQUENCE: u64 = 1
+
+# Why a logged operation, a sync, a commit or a replay did not complete.
+pub enum LogError
+    File(FileError)
+    Dir(DirError)
+    Txg(TxgError)
+    Store(StoreError)       # a log block's write or the flush failed
+    Format(FormatError)     # a record does not encode, or a replayed one does not decode
+    NoSpace                 # no free block for the next log block
+    Failed                  # a log write failed: nothing more is logged until a commit
+
+# A record in the buffer, encoded, and the group whose change it describes.
+struct Pending
+    txg: u64
+    bytes: Vec<u8>
+
+# The log of one pool's dataset: where its chain continues, the blocks it
+# holds and the records not yet written.
+pub struct IntentLog
+    pool_id: [16]u8
+    at: LogHead             # where the next block goes
+    batch: u64              # the last batch written
+    held: Vec<Laddr>        # blocks taken since the committed head, `at` among them
+    pending: Vec<Pending>
+    stream_txg: u64         # the group of the newest record buffered
+    anchored: bool          # a committed head names this chain
+    failed: bool
+
+# Where a block falls in the batch it is written in.
+enum BatchPart
+    Inner
+    Last
+
+# A log opened by replay, and how many operations it applied.
+pub struct LogReplay
+    log: IntentLog
+    applied: i64
+
+impl IntentLog
+    # Records buffered and not yet written to the log.
+    pub fn pending_records(self: @IntentLog) -> i64
+        self.pending.len()
+
+    # True when a log write failed since the last commit.
+    pub fn is_failed(self: @IntentLog) -> bool
+        self.failed
+
+    # Buffer a record of group `txg`. The first record of a later group
+    # follows the GroupClosed of the group before it, which is dropped with
+    # that group's records if the group commits before they are written.
+    fn push(self: @&IntentLog, txg: u64, bytes: Vec<u8>) -> Result<(), LogError>
+        if self.stream_txg != 0 and txg > self.stream_txg
+            let entry: LogEntry = LogEntry.GroupClosed
+            let closed: Vec<u8> = encoded(self.stream_txg, @entry)?
+            self.pending.push(Pending { txg: self.stream_txg, bytes: closed })
+        self.stream_txg = txg
+        self.pending.push(Pending { txg: txg, bytes: bytes })
+        Ok(())
+
+    # Forget the records of every group up to `txg`, which committed.
+    fn committed_through(self: @&IntentLog, txg: u64)
+        var i: i64 = 0
+        while i < self.pending.len()
+            if self.pending[i].txg <= txg
+                self.pending.remove_at(i)
+            else
+                i += 1
+
+fn encoded(txg: u64, entry: @LogEntry) -> Result<Vec<u8>, LogError>
+    var out: Vec<u8> = vec_zeroed<u8>(entry.size())
+    match entry.encode(txg, out[0..out.len()])
+        Ok(_) => Ok(out)
+        Err(why) => Err(LogError.Format(why))
+
+# The records of `op` in group `txg`: one, or a write cut into pieces that
+# each fit a block. A write of no bytes changes nothing and has none.
+fn records_of(txg: u64, op: @LogOp) -> Result<Vec<Vec<u8>>, LogError>
+    var out: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    match write_of(op)
+        Some(w) =>
+            var done: i64 = 0
+            while done < w.data.len
+                let left: i64 = w.data.len - done
+                let n: i64 = if left < LOG_WRITE_MAX then left else LOG_WRITE_MAX
+                let piece: Written = Written {
+                    ino: w.ino,
+                    offset: w.offset + done as u64,
+                    records: w.records,
+                    at: w.at,
+                    data: w.data[done..done + n],
+                }
+                let entry: LogEntry = LogEntry.Op(LogOp.Write(piece))
+                out.push(encoded(txg, @entry)?)
+                done += n
+        None =>
+            let entry: LogEntry = LogEntry.Op(*op)
+            out.push(encoded(txg, @entry)?)
+    Ok(out)
+
+fn write_of(op: @LogOp) -> Option<Written>
+    match *op
+        LogOp.Write(w) => Some(w)
+        _ => None
+
+fn via_file(r: Result<(), FileError>) -> Result<(), LogError>
+    match r
+        Ok(_) => Ok(())
+        Err(why) => Err(LogError.File(why))
+
+fn via_create(r: Result<Inode, FileError>) -> Result<(), LogError>
+    match r
+        Ok(_) => Ok(())
+        Err(why) => Err(LogError.File(why))
+
+fn via_dir(r: Result<(), DirError>) -> Result<(), LogError>
+    match r
+        Ok(_) => Ok(())
+        Err(why) => Err(LogError.Dir(why))
+
+fn via_txg<T>(r: Result<T, TxgError>) -> Result<T, LogError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(LogError.Txg(why))
+
+# Run `op` on the open group.
+fn apply<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    op: @LogOp,
+) -> Result<(), LogError>
+    match *op
+        LogOp.FileCreate(m) => via_create(file_create(g, m.ino, @m.owner, m.at))
+        LogOp.RootCreate(m) => via_dir(root_create(g, @m.owner, m.at))
+        LogOp.Mkdir(n) => via_dir(mkdir(g, h, n.dir, n.name.as_strview(), n.ino, @n.owner, n.at))
+        LogOp.Create(n) => via_dir(create(g, h, n.dir, n.name.as_strview(), n.ino, @n.owner, n.at))
+        LogOp.Link(l) => via_dir(link(g, h, l.dir, l.name.as_strview(), l.target, l.at))
+        LogOp.Unlink(x) => via_dir(unlink(g, h, x.dir, x.name.as_strview(), x.at))
+        LogOp.Rmdir(x) => via_dir(rmdir(g, h, x.dir, x.name.as_strview(), x.at))
+        LogOp.Rename(m) =>
+            let from: StrView = m.from_name.as_strview()
+            via_dir(rename(g, h, m.from_dir, from, m.to_dir, m.to_name.as_strview(), m.at))
+        LogOp.Write(w) => via_file(file_write(g, w.ino, w.offset, w.data, w.at, w.records))
+        LogOp.Truncate(r) => via_file(file_truncate(g, r.ino, r.size, r.at, r.records))
+        LogOp.FileUnlink(d) => via_file(file_unlink(g, d.ino, d.at))
+
+# Run `op` on the open group and buffer its record. An operation that is
+# refused changes nothing and is not logged; one whose record cannot be
+# encoded is refused before it runs.
+pub fn log_run<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
+    log: @&IntentLog,
+    g: @&Groups<D, A>,
+    h: @H,
+    op: @LogOp,
+) -> Result<(), LogError>
+    let txg: u64 = g.open_txg()
+    let records: Vec<Vec<u8>> = records_of(txg, op)?
+    apply(g, h, op)?
+    for i in 0..records.len()
+        log.push(txg, records[i].clone())?
+    Ok(())
+
+# Make every operation run so far durable: write the buffer as one batch and
+# flush. With no committed head naming the chain yet, commit instead. A
+# failed write leaves the log failed until the next commit.
+pub fn log_sync<D: NodeStore + RootSink + RecordStore, A: Space>(
+    log: @&IntentLog,
+    g: @&Groups<D, A>,
+) -> Result<(), LogError>
+    if log.failed
+        return Err(LogError.Failed)
+    if log.pending.len() == 0
+        return Ok(())
+    if not log.anchored
+        log_commit(log, g)?
+        return Ok(())
+    match write_batch(log, g)
+        Ok(_) =>
+            log.pending.clear()
+            Ok(())
+        Err(why) =>
+            log.failed = true
+            Err(why)
+
+fn write_batch<D: NodeStore + RootSink + RecordStore, A: Space>(
+    log: @&IntentLog,
+    g: @&Groups<D, A>,
+) -> Result<(), LogError>
+    let batch: u64 = log.batch +% 1
+    var payload: Vec<u8> = vec_zeroed<u8>(LOG_PAYLOAD_MAX)
+    var i: i64 = 0
+    while i < log.pending.len()
+        var used: i64 = 0
+        while i < log.pending.len() and used + log.pending[i].bytes.len() <= LOG_PAYLOAD_MAX
+            let rec: @Vec<u8> = @log.pending[i].bytes
+            for b in 0..rec.len()
+                payload.set(used + b, rec.get(b))
+            used += rec.len()
+            i += 1
+        let part: BatchPart = if i == log.pending.len() then BatchPart.Last else BatchPart.Inner
+        write_block(log, g, batch, part, payload[0..used])?
+    match g.device().flush()
+        Ok(_) => pass
+        Err(why) => return Err(LogError.Store(why))
+    log.batch = batch
+    Ok(())
+
+# Write `payload` as the next block of the chain, reserving the block after.
+# A block that fails gives its reservation back: no block that verifies
+# names it.
+fn write_block<D: NodeStore + RootSink + RecordStore, A: Space>(
+    log: @&IntentLog,
+    g: @&Groups<D, A>,
+    batch: u64,
+    part: BatchPart,
+    payload: [u8],
+) -> Result<(), LogError>
+    let next: Laddr = match g.space().alloc(1)
+        Some(at) => at
+        None => return Err(LogError.NoSpace)
+    let ends_batch: bool = match part
+        BatchPart.Inner => false
+        BatchPart.Last => true
+    let header: LogBlock = LogBlock {
+        sequence: log.at.sequence,
+        batch: batch,
+        ends_batch: ends_batch,
+        next: next,
+        previous: log.at.previous,
+        hash: hash256_zero(),
+        length: payload.len,
+    }
+    match sealed_to(g, @log.pool_id, @header, log.at.at, payload)
+        Ok(hash) =>
+            log.held.push(next)
+            log.at = LogHead { at: next, sequence: log.at.sequence +% 1, previous: hash }
+            Ok(())
+        Err(why) =>
+            g.space().release(next, 1)
+            Err(why)
+
+# Seal `payload` under `header` and write it at `at`; the block's hash.
+fn sealed_to<D: NodeStore + RootSink + RecordStore, A: Space>(
+    g: @&Groups<D, A>,
+    pool_id: [u8],
+    header: @LogBlock,
+    at: Laddr,
+    payload: [u8],
+) -> Result<Hash256, LogError>
+    var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    let hash: Hash256 = match header.seal(pool_id, payload, block[0..BLOCK_SIZE])
+        Ok(digest) => digest
+        Err(why) => return Err(LogError.Format(why))
+    match g.device().write_blocks(at, block[0..BLOCK_SIZE])
+        Ok(_) => Ok(hash)
+        Err(why) => Err(LogError.Store(why))
+
+# Commit the open group with the log head at the chain's end, then free the
+# blocks before it once the groups that reach them are gone. A failed log
+# starts a new chain at a fresh block.
+pub fn log_commit<D: NodeStore + RootSink + RecordStore, A: Space>(
+    log: @&IntentLog,
+    g: @&Groups<D, A>,
+) -> Result<Committed, LogError>
+    if log.failed
+        let fresh: Laddr = match g.space().alloc(1)
+            Some(at) => at
+            None => return Err(LogError.NoSpace)
+        log.held.push(fresh)
+        log.at = LogHead { at: fresh, sequence: log.at.sequence +% 1, previous: hash256_zero() }
+    var value: [48]u8 = [0; 48]
+    match log.at.encode(@value)
+        Ok(_) => pass
+        Err(why) => return Err(LogError.Format(why))
+    let key: [17]u8 = log_head_key()
+    via_txg(g.insert(@key, @value))?
+    let c: Committed = via_txg(g.commit())?
+    let head: Laddr = log.at.at
+    for i in 0..log.held.len()
+        if log.held[i].block != head.block
+            g.free_made_in(c.txg, log.held[i], 1)
+    log.held.clear()
+    log.held.push(head)
+    log.committed_through(c.txg)
+    log.anchored = true
+    log.failed = false
+    Ok(c)
+
+# Open the log of the pool `g` was just opened on, `pool_id` its id, and
+# replay it: the operations its chain holds past the mounted state, each
+# whole batch in order, then a commit that moves the head past them. A
+# record that does not decode or an operation replay refuses ends it with
+# that error, the state left as the mount found it on the device.
+pub fn log_replay<D: NodeStore + RootSink + RecordStore + CopySource, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    pool_id: [16]u8,
+) -> Result<LogReplay, LogError>
+    let key: [17]u8 = log_head_key()
+    let stored: Option<Vec<u8>> = via_txg(g.get(@key))?
+    let value: Vec<u8> = match stored
+        Some(v) => v
+        None => return fresh_log(g, pool_id)
+    let head: LogHead = match log_head_decode(value[0..value.len()])
+        Ok(hd) => hd
+        Err(why) => return Err(LogError.Format(why))
+    let walk: LogWalk = log_walk<D>(g.device(), @pool_id, @head)
+    let mounted: u64 = match g.last_committed()
+        Some(c) => c.txg
+        None => 0
+    let applied: i64 = replay_walk(g, h, @walk, mounted)?
+    var log: IntentLog = IntentLog {
+        pool_id: pool_id,
+        at: walk.end,
+        batch: 0,
+        held: walk.reach(@head),
+        pending: vec_new<Pending>(),
+        stream_txg: 0,
+        anchored: true,
+        failed: false,
+    }
+    if walk.blocks.len() > 0
+        log_commit(@&log, g)?
+    Ok(LogReplay { log: log, applied: applied })
+
+# A log for a state that holds no head: its first block reserved, and no
+# committed head naming it until the first commit.
+fn fresh_log<D: NodeStore + RootSink + RecordStore, A: Space>(
+    g: @&Groups<D, A>,
+    pool_id: [16]u8,
+) -> Result<LogReplay, LogError>
+    let first: Laddr = match g.space().alloc(1)
+        Some(at) => at
+        None => return Err(LogError.NoSpace)
+    var held: Vec<Laddr> = vec_new<Laddr>()
+    held.push(first)
+    let log: IntentLog = IntentLog {
+        pool_id: pool_id,
+        at: LogHead { at: first, sequence: FIRST_SEQUENCE, previous: hash256_zero() },
+        batch: 0,
+        held: held,
+        pending: vec_new<Pending>(),
+        stream_txg: 0,
+        anchored: false,
+        failed: false,
+    }
+    Ok(LogReplay { log: log, applied: 0 })
+
+# Apply the whole batches of `walk` past group `mounted`; the count applied.
+fn replay_walk<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    walk: @LogWalk,
+    mounted: u64,
+) -> Result<i64, LogError>
+    var applying: u64 = mounted +% 1
+    var applied: i64 = 0
+    var first: i64 = 0
+    for i in 0..walk.blocks.len()
+        if walk.blocks[i].header.batch != walk.blocks[first].header.batch
+            return Ok(applied)
+        if not walk.blocks[i].header.ends_batch
+            continue
+        for b in first..i + 1
+            let payload: @Vec<u8> = @walk.blocks[b].payload
+            var records: LogRecords = LogRecords.new(payload[0..payload.len()])
+            loop
+                let found = match records.next()
+                    Ok(r) => r
+                    Err(why) => return Err(LogError.Format(why))
+                let rec = match found
+                    Some(r) => r
+                    None => break
+                if rec.txg < applying
+                    continue
+                if rec.txg > applying
+                    return Ok(applied)
+                match rec.entry
+                    LogEntry.GroupClosed => applying = applying +% 1
+                    LogEntry.Op(op) =>
+                        apply(g, h, @op)?
+                        applied += 1
+        first = i + 1
+    Ok(applied)
