@@ -1,0 +1,223 @@
+# vulkan-samples: list the catalog, or run one sample, or run them all.
+#
+# `list` prints every upstream id, one per line. `run` and `sweep` submit
+# each sample's own SPIR-V and check the readback. Linux uses the Vulkan
+# loader. Harland submits through the guest's virtio-gpu Venus device.
+
+import ritzlib.fd { Fd, fd_stdin, fd_stdout }
+import ritzlib.io { eprints }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { exit_process }
+
+import catalog { find_sample, sample_at, sample_count }
+import device { Device, Frame, RunError }
+import readback { hello_triangle_frame, pixel_hash, shader_pixels, shows_shader }
+import kind { Sample, SampleKind }
+import nbody { is_nbody, particle_integrated }
+import run { run_sample }
+import triangle { is_hello_triangle }
+import venus_gpu { VenusGpu }
+import vk_gpu { VkGpu }
+import vs1 { Link, Step, apply, guest_compute_line, guest_frame_line, link_new, parse_command }
+
+fn list_ids() -> i32
+    var index: i64 = 0
+    let total: i64 = sample_count()
+    while index < total
+        let id: StrView = sample_at(index).id
+        print("{id}\n")
+        index += 1
+    0
+
+fn report(id: StrView, err: RunError) -> i32
+    let msg: String = err.describe()
+    eprint("sample {id} fail ")
+    eprints(msg.as_view())
+    eprint("\n")
+    1
+
+fn judge(sample: Sample, frame: @Frame) -> bool
+    let pixels: Span<u8> = span_from_vec<u8>(@frame.pixels)
+    let compute: Span<u8> = span_from_vec<u8>(@frame.compute)
+    if is_hello_triangle(sample.id)
+        return hello_triangle_frame(pixels, frame.width, frame.height)
+    if is_nbody(sample.id)
+        return particle_integrated(compute)
+    match sample.kind
+        Graphics => shows_shader(pixels, frame.width, frame.height)
+        Mixed => shows_shader(pixels, frame.width, frame.height)
+        Ray => shows_shader(pixels, frame.width, frame.height)
+        Mesh => shows_shader(pixels, frame.width, frame.height)
+        Compute => true
+        Plain => true
+
+# The guest serial is the readback. One write per line, so a kernel
+# message cannot split the frame from its newline.
+fn write_evidence(sample: Sample, frame: @Frame)
+    let pixels: Span<u8> = span_from_vec<u8>(@frame.pixels)
+    let compute: Span<u8> = span_from_vec<u8>(@frame.compute)
+    if is_hello_triangle(sample.id) and frame.width > 1 and pixels.len > 0
+        let line: String = guest_frame_line(frame.width, frame.height, pixels)
+        write_reply(line.as_view())
+    if is_nbody(sample.id) and compute.len >= 16
+        let line: String = guest_compute_line(compute)
+        write_reply(line.as_view())
+    if frame.width > 1 and pixels.len > 0
+        let hash: u64 = pixel_hash(pixels)
+        let far: i64 = shader_pixels(pixels, frame.width, frame.height)
+        let id: StrView = sample.id
+        var note: String = string_new()
+        format_into(@&note, "pixels {id} {hash} covered {far}")
+        write_reply(note.as_view())
+
+fn accept(sample: Sample, frame: Frame) -> bool
+    judge(sample, @frame)
+
+fn run_one<D: Device>(gpu: @&D, id: StrView) -> i32
+    let sample: Sample = match find_sample(id)
+        Some(found) => found
+        None => return report(id, RunError.UnknownSample(id))
+    match run_sample(gpu, id)
+        Ok(frame) =>
+            write_evidence(sample, @frame)
+            if accept(sample, frame)
+                print("sample {id} pass\n")
+                0
+            else
+                eprint("sample {id} fail readback\n")
+                1
+        Err(err) => report(id, err)
+
+fn sweep<D: Device>(gpu: @&D) -> i32
+    var index: i64 = 0
+    let total: i64 = sample_count()
+    var failed: i64 = 0
+    while index < total
+        let id: StrView = sample_at(index).id
+        failed += run_one(gpu, id) as i64
+        index += 1
+    if failed != 0
+        eprint("{failed} samples failed\n")
+        return 1
+    print("{total} samples passed\n")
+    0
+
+# Linux draws through the Vulkan loader.
+[[target_os = "linux"]]
+fn open_run(args: Span<StrView>, sweep_all: bool) -> i32
+    var gpu: VkGpu = match VkGpu.open()
+        Ok(opened) => opened
+        Err(err) =>
+            if sweep_all
+                return report("sweep", err)
+            return report(args[2], err)
+    let name: StrView = gpu.device_name()
+    print("device {name}\n")
+    # The Indium console carries a 6x6 frame. Judge the same picture here.
+    gpu.use_link_frame()
+    if sweep_all
+        return sweep(@&gpu)
+    run_one(@&gpu, args[2])
+
+# Harland draws through virtio-gpu. There is no host-link fallback:
+# a missing device is a failed open.
+[[target_os = "harland"]]
+fn open_run(args: Span<StrView>, sweep_all: bool) -> i32
+    var gpu: VenusGpu = match VenusGpu.open()
+        Ok(opened) => opened
+        Err(err) =>
+            if sweep_all
+                return report("sweep", err)
+            return report(args[2], err)
+    let name: StrView = gpu.device_name()
+    print("device {name}\n")
+    if sweep_all
+        return sweep(@&gpu)
+    run_one(@&gpu, args[2])
+
+# One write, so a kernel line cannot split the reply from its newline.
+fn write_reply(text: StrView)
+    var line: String = string_new()
+    format_into(@&line, "{text}\n")
+    match fd_stdout().write_str(line.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+
+# One request line from the guest. EOF is an error the caller treats as done.
+fn read_stdin_line() -> Result<String, RunError>
+    let input: Fd = fd_stdin()
+    var line: String = string_new()
+    var byte: [1]u8
+    loop
+        let n: i64 = match input.read(span_from_ptr<u8>(@byte[0], 1))
+            Ok(got) => got
+            Err(err) => return Err(RunError.Rejected(string_from(err.message())))
+        if n == 0
+            return Err(RunError.Rejected(string_from("end of input")))
+        if byte[0] == '\n'
+            break
+        if byte[0] != '\r'
+            if not line.push(byte[0])
+                return Err(RunError.Rejected(string_from("out of memory")))
+    Ok(line)
+
+# Linux answers the guest on stdout. Harland is the guest, so it has no host.
+[[target_os = "linux"]]
+fn serve_main() -> i32
+    var gpu: VkGpu = match VkGpu.open()
+        Ok(opened) => opened
+        Err(err) => return report("serve", err)
+    gpu.use_link_frame()
+    let name: StrView = gpu.device_name()
+    eprint("serve {name}\n")
+    var link: Link = link_new()
+    var running: bool = true
+    while running
+        let line: String = match read_stdin_line()
+            Ok(got) => got
+            Err(_) =>
+                running = false
+                string_new()
+        if running
+            match parse_command(line.as_view())
+                Ok(cmd) =>
+                    match apply(@&link, @&gpu, cmd)
+                        Silent => pass
+                        Reply(text) => write_reply(text.as_view())
+                        Stop => running = false
+                Err(err) =>
+                    if link.fault.len() == 0
+                        link.fault = err.describe()
+    0
+
+[[target_os = "harland"]]
+fn serve_main() -> i32
+    eprint("serve is the linux host\n")
+    1
+
+# `exit_group` on Linux, so a driver thread cannot keep the process alive
+# after the device is destroyed. The argument runs first, so its drops run.
+fn finish(code: i32) -> i32
+    exit_process(code)
+    code
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len < 2
+        eprint("usage: vulkan-samples list | run ID | sweep | serve\n")
+        return finish(1)
+    if args[1].eq("list")
+        return finish(list_ids())
+    if args[1].eq("run")
+        if args.len < 3
+            eprint("usage: vulkan-samples run ID\n")
+            return finish(1)
+        return finish(open_run(args, false))
+    if args[1].eq("sweep")
+        return finish(open_run(args, true))
+    if args[1].eq("serve")
+        return finish(serve_main())
+    eprint("usage: vulkan-samples list | run ID | sweep | serve\n")
+    finish(1)

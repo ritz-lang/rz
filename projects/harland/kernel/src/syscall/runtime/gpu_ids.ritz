@@ -1,0 +1,89 @@
+# The context and resource ids user processes have created.
+#
+# GpuSubmit admits a command against this table before it is posted, and
+# records the id only after the device accepts it. Process exit drops that
+# process's ids. The device is not told: its objects stay until the next
+# boot, so a second run in one boot may see a device error for an id the
+# table has already forgotten.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import sync.spin { SpinGuard, SpinLock, spin_lock, spin_unlock }
+import syscall.errno { Errno }
+import virtio_abi.gpu_user {
+    BlobMap, GpuBlob, GpuIdTable, GpuReply, GpuUserCmd, GpuUserError,
+    blob_window, gpu_reply_ok,
+}
+
+var g_ids: GpuIdTable
+
+# The id table is not one CPU's. A syscall on any CPU admits and records,
+# and process exit forgets. irqsave stays off: the holder does not sleep,
+# and a hosted test cannot clear IF.
+var g_ids_lock: SpinLock = SpinLock {
+    next: 0, serving: 0, irqsave: false, _pad: [0, 0, 0, 0, 0, 0, 0]
+}
+
+# The errno a refused command comes back as. A malformed command is Inval.
+# Naming a command or an id the process may not use is Perm. A full table
+# is NoMem.
+pub fn gpu_fault(err: GpuUserError) -> Errno
+    match err
+        Short => Errno.Inval
+        Trailing => Errno.Inval
+        Unknown => Errno.Inval
+        Range => Errno.Inval
+        Denied => Errno.Perm
+        Reserved => Errno.Perm
+        NotOwner => Errno.Perm
+        Busy => Errno.Perm
+        Full => Errno.NoMem
+
+# The command `bytes` are, if `pid` may send it. Does not record an id.
+pub fn gpu_ids_admit(pid: u32, bytes: [u8]) -> Result<GpuUserCmd, Errno>
+    let guard: SpinGuard = spin_lock(@g_ids_lock)
+    let result: Result<GpuUserCmd, Errno> = match g_ids.admit(pid, bytes)
+        Ok(cmd) => Ok(cmd)
+        Err(e) => Err(gpu_fault(e))
+    spin_unlock(@g_ids_lock, guard)
+    result
+
+# Record `cmd` when the device accepted it. A device error leaves the
+# table as it was and is Ok: the response carries the device's code.
+# A map the device accepted with no offset is Inval, and the id stays
+# unmapped.
+pub fn gpu_ids_finish(pid: u32, cmd: GpuUserCmd, reply: GpuReply) -> Result<(), Errno>
+    let guard: SpinGuard = spin_lock(@g_ids_lock)
+    let result: Result<(), Errno> = finish_locked(pid, cmd, reply)
+    spin_unlock(@g_ids_lock, guard)
+    result
+
+fn finish_locked(pid: u32, cmd: GpuUserCmd, reply: GpuReply) -> Result<(), Errno>
+    if not gpu_reply_ok(reply.code)
+        return Ok(())
+    match g_ids.note(pid, cmd, reply.offset)
+        Ok(_) => Ok(())
+        Err(e) => Err(gpu_fault(e))
+
+# The pages of `pid`'s mapped blob `id` inside a host window of `window`
+# bytes. Perm when this process has no such blob. Inval when those pages
+# do not fit the window.
+pub fn gpu_ids_blob_pages(pid: u32, id: u32, window: u64) -> Result<BlobMap, Errno>
+    let guard: SpinGuard = spin_lock(@g_ids_lock)
+    let result: Result<BlobMap, Errno> = pages_locked(pid, id, window)
+    spin_unlock(@g_ids_lock, guard)
+    result
+
+fn pages_locked(pid: u32, id: u32, window: u64) -> Result<BlobMap, Errno>
+    let blob: GpuBlob = match g_ids.blob(pid, id)
+        Some(found) => found
+        None => return Err(Errno.Perm)
+    match blob_window(blob.offset, blob.bytes, window)
+        Some(pages) => Ok(pages)
+        None => Err(Errno.Inval)
+
+# Forget every id `pid` owns.
+pub fn gpu_process_end(pid: u32)
+    let guard: SpinGuard = spin_lock(@g_ids_lock)
+    g_ids.forget(pid)
+    spin_unlock(@g_ids_lock, guard)

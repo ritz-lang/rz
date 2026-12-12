@@ -1,0 +1,444 @@
+# gpu_user: the virtio-gpu commands a process may send.
+#
+# The kernel's own scanout uses the 2D commands (virtio_abi.gpu) and
+# resource ids 1 and 2. A process may send only the Venus commands below,
+# and only for context and resource ids it created. A blob may be host
+# memory with no guest-physical runs: a run would name pages the device
+# then reads and writes. This module does not touch the device. The caller
+# owns the id table and records an id only after the device accepts it.
+
+import ritzlib.endian { endian_read_u32_le, endian_read_u64_le }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+# The kernel scanout's resource ids (drivers/virtio/gpu.ritz).
+pub const GPU_KERNEL_RESOURCE: u32 = 1
+pub const GPU_KERNEL_RESOURCE_NEXT: u32 = 2
+
+# RESOURCE_MAP_BLOB. The device writes the blob's offset at byte 32.
+pub const GPU_CMD_MAP_BLOB: u32 = 0x0208
+pub const GPU_MAP_BLOB_BYTES: i64 = 40
+
+# A host window is at most this many bytes. A larger blob is refused.
+pub const GPU_HOST_CAP: u64 = 268435456
+
+const PAGE_BYTES: u64 = 4096
+const U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+const OP_DISPLAY_INFO: u32 = 0x0100
+const OP_CREATE_2D: u32 = 0x0101
+const OP_UNREF: u32 = 0x0102
+const OP_SET_SCANOUT: u32 = 0x0103
+const OP_FLUSH: u32 = 0x0104
+const OP_TRANSFER: u32 = 0x0105
+const OP_ATTACH: u32 = 0x0106
+const OP_DETACH: u32 = 0x0107
+const OP_CAPSET_INFO: u32 = 0x0108
+const OP_CAPSET: u32 = 0x0109
+const OP_ASSIGN_UUID: u32 = 0x010b
+const OP_CREATE_BLOB: u32 = 0x010c
+const OP_SET_SCANOUT_BLOB: u32 = 0x010d
+const OP_CTX_CREATE: u32 = 0x0200
+const OP_CTX_DESTROY: u32 = 0x0201
+const OP_CTX_ATTACH: u32 = 0x0202
+const OP_CTX_DETACH: u32 = 0x0203
+const OP_SUBMIT: u32 = 0x0207
+const OP_UNMAP_BLOB: u32 = 0x0209
+
+const HDR_BYTES: i64 = 24
+const CAPSET_BYTES: i64 = 32
+const ASSIGN_BYTES: i64 = 32
+const BLOB_BYTES: i64 = 56
+const CTX_CREATE_BYTES: i64 = 96
+const CTX_RES_BYTES: i64 = 32
+const SUBMIT_HEAD: i64 = 32
+const UNMAP_BYTES: i64 = 32
+
+const BLOB_MEM_HOST3D: u32 = 2
+const RESP_OK_LO: u32 = 0x1100
+const RESP_OK_HI: u32 = 0x1106
+
+# How many context and resource ids the table holds, both kinds together.
+pub const GPU_ID_SLOTS: i64 = 64
+const KIND_CONTEXT: u8 = 1
+const KIND_RESOURCE: u8 = 2
+
+# Why a process's command is not posted.
+pub enum GpuUserError
+    Short                       # fewer bytes than the command needs
+    Trailing                    # bytes after the one command
+    Unknown                     # not a command this parser knows
+    Denied                      # a 2D, scanout, or guest-backed command
+    Reserved                    # a kernel scanout id, or id 0
+    NotOwner                    # an id this process did not create
+    Busy                        # an id some process already created
+    Full                        # the id table has no free slot
+    Range                       # a blob length the window cannot hold
+
+# One allowed command. A create names the id the device will own.
+pub enum GpuUserCmd
+    CapsetInfo
+    Capset
+    CtxCreate(u32)
+    CtxDestroy(u32)
+    Attach
+        ctx: u32
+        resource: u32
+    Detach
+        ctx: u32
+        resource: u32
+    Submit(u32)
+    CreateBlob
+        resource: u32
+        bytes: u64
+    MapBlob(u32)
+    UnmapBlob(u32)
+    AssignUuid(u32)
+
+# A host blob this process created and mapped. `offset` is into the
+# device's host window. `bytes` is the size the process declared.
+pub struct GpuBlob
+    bytes: u64
+    offset: u64
+
+# The pages of one blob: `phys_off` bytes into the host window, `bytes`
+# long, both page-aligned. `slide` is how far the blob's first byte sits
+# into the first page. `size` is the blob's own length.
+pub struct BlobMap
+    phys_off: u64
+    bytes: u64
+    slide: u64
+    size: u64
+
+# One context or resource id. `live` is the only field a zeroed slot reads.
+struct GpuSlot
+    live: bool
+    mapped: bool
+    kind: u8
+    pid: u32
+    id: u32
+    bytes: u64
+    offset: u64
+
+# The ids processes have created. The caller owns it; a zeroed one is empty.
+pub struct GpuIdTable
+    slots: [GPU_ID_SLOTS]GpuSlot
+
+impl GpuIdTable
+    # An empty table.
+    pub fn new() -> GpuIdTable
+        GpuIdTable {
+            slots: [GpuSlot {
+                live: false, mapped: false, kind: 0, pid: 0, id: 0, bytes: 0, offset: 0,
+            }; GPU_ID_SLOTS],
+        }
+
+    # The command `bytes` are, if this process may send it. Does not record
+    # an id: the caller does that once the device has accepted the command.
+    # Short or Trailing or Unknown or Range when the bytes are not one
+    # well-formed allowed command. Denied for a 2D, scanout, or
+    # guest-backed command. Reserved for a kernel resource id or id 0.
+    # NotOwner when the id is not this process's. Busy when a create names
+    # an id that already exists. Full when a create has nowhere to go.
+    pub fn admit(self: @GpuIdTable, pid: u32, bytes: [u8]) -> Result<GpuUserCmd, GpuUserError>
+        if bytes.len() < 4
+            return Err(GpuUserError.Short)
+        let op: u32 = endian_read_u32_le(bytes, 0)
+        if opcode_denied(op)
+            return Err(GpuUserError.Denied)
+        if op == OP_CAPSET_INFO
+            return bare(bytes, CAPSET_BYTES, GpuUserCmd.CapsetInfo)
+        if op == OP_CAPSET
+            return bare(bytes, CAPSET_BYTES, GpuUserCmd.Capset)
+        if op == OP_ASSIGN_UUID
+            return self.resource_cmd(pid, bytes, ASSIGN_BYTES, false)
+        if op == OP_CREATE_BLOB
+            return self.admit_blob(pid, bytes)
+        if op == OP_CTX_CREATE
+            return self.admit_context(bytes)
+        if op == OP_CTX_DESTROY
+            return self.context_cmd(pid, bytes, HDR_BYTES)
+        if op == OP_CTX_ATTACH or op == OP_CTX_DETACH
+            return self.admit_link(pid, bytes, op == OP_CTX_ATTACH)
+        if op == OP_SUBMIT
+            return self.admit_submit(pid, bytes)
+        if op == GPU_CMD_MAP_BLOB
+            return self.resource_cmd(pid, bytes, GPU_MAP_BLOB_BYTES, true)
+        if op == OP_UNMAP_BLOB
+            return self.resource_cmd(pid, bytes, UNMAP_BYTES, false)
+        Err(GpuUserError.Unknown)
+
+    # Record `cmd` for `pid` after the device accepted it. `offset` is the
+    # blob offset the device wrote, and it is required for MapBlob. Full
+    # when a create finds no slot. NotOwner when the id is gone. Short
+    # when a map has no offset. Busy when the id was created already.
+    pub fn note(self: @&GpuIdTable, pid: u32, cmd: GpuUserCmd, offset: Option<u64>) -> Result<(), GpuUserError>
+        match cmd
+            CapsetInfo => Ok(())
+            Capset => Ok(())
+            AssignUuid(_) => Ok(())
+            Attach(_, _) => Ok(())
+            Detach(_, _) => Ok(())
+            Submit(_) => Ok(())
+            CtxCreate(id) => self.put(pid, KIND_CONTEXT, id, 0)
+            CtxDestroy(id) => self.clear_kind(KIND_CONTEXT, id, pid)
+            CreateBlob { resource, bytes } => self.put(pid, KIND_RESOURCE, resource, bytes)
+            MapBlob(id) => self.mark_mapped(pid, id, offset)
+            UnmapBlob(id) => self.mark_unmapped(pid, id)
+
+    # The mapped blob `id` of `pid`. None when this process has no such
+    # mapped resource.
+    pub fn blob(self: @GpuIdTable, pid: u32, id: u32) -> Option<GpuBlob>
+        match self.find(KIND_RESOURCE, id)
+            Some(at) =>
+                let slot: GpuSlot = self.slots[at]
+                if slot.pid == pid and slot.mapped
+                    Some(GpuBlob { bytes: slot.bytes, offset: slot.offset })
+                else
+                    None
+            None => None
+
+    # Forget every id `pid` owns. The device is not told.
+    pub fn forget(self: @&GpuIdTable, pid: u32)
+        var i: i64 = 0
+        while i < GPU_ID_SLOTS
+            if self.slots[i].live and self.slots[i].pid == pid
+                self.slots[i].live = false
+                self.slots[i].mapped = false
+            i += 1
+
+    fn admit_context(self: @GpuIdTable, bytes: [u8]) -> Result<GpuUserCmd, GpuUserError>
+        exact(bytes, CTX_CREATE_BYTES)?
+        let id: u32 = ctx_of(bytes)
+        if id == 0
+            return Err(GpuUserError.Reserved)
+        self.free_for(KIND_CONTEXT, id)?
+        Ok(GpuUserCmd.CtxCreate(id))
+
+    fn admit_blob(self: @GpuIdTable, pid: u32, bytes: [u8]) -> Result<GpuUserCmd, GpuUserError>
+        if bytes.len() < BLOB_BYTES
+            return Err(GpuUserError.Short)
+        let count: u32 = endian_read_u32_le(bytes, 36)
+        let mem: u32 = endian_read_u32_le(bytes, 28)
+        if count != 0 or mem != BLOB_MEM_HOST3D
+            return Err(GpuUserError.Denied)
+        if bytes.len() != BLOB_BYTES
+            return Err(GpuUserError.Trailing)
+        let id: u32 = resource_of(bytes)
+        if reserved_resource(id)
+            return Err(GpuUserError.Reserved)
+        let size: u64 = endian_read_u64_le(bytes, 48)
+        if size == 0 or size > GPU_HOST_CAP
+            return Err(GpuUserError.Range)
+        self.free_for(KIND_RESOURCE, id)?
+        Ok(GpuUserCmd.CreateBlob { resource: id, bytes: size })
+
+    fn admit_submit(self: @GpuIdTable, pid: u32, bytes: [u8]) -> Result<GpuUserCmd, GpuUserError>
+        if bytes.len() < SUBMIT_HEAD
+            return Err(GpuUserError.Short)
+        let size: i64 = endian_read_u32_le(bytes, 24) as i64
+        if size > bytes.len() - SUBMIT_HEAD
+            return Err(GpuUserError.Short)
+        if bytes.len() != SUBMIT_HEAD + size
+            return Err(GpuUserError.Trailing)
+        let id: u32 = ctx_of(bytes)
+        self.owns(KIND_CONTEXT, id, pid)?
+        Ok(GpuUserCmd.Submit(id))
+
+    fn admit_link(self: @GpuIdTable, pid: u32, bytes: [u8], attach: bool) -> Result<GpuUserCmd, GpuUserError>
+        exact(bytes, CTX_RES_BYTES)?
+        let ctx: u32 = ctx_of(bytes)
+        let resource: u32 = resource_of(bytes)
+        self.owns(KIND_CONTEXT, ctx, pid)?
+        self.owns(KIND_RESOURCE, resource, pid)?
+        if attach
+            Ok(GpuUserCmd.Attach { ctx: ctx, resource: resource })
+        else
+            Ok(GpuUserCmd.Detach { ctx: ctx, resource: resource })
+
+    fn context_cmd(self: @GpuIdTable, pid: u32, bytes: [u8], n: i64) -> Result<GpuUserCmd, GpuUserError>
+        exact(bytes, n)?
+        let id: u32 = ctx_of(bytes)
+        self.owns(KIND_CONTEXT, id, pid)?
+        Ok(GpuUserCmd.CtxDestroy(id))
+
+    fn resource_cmd(self: @GpuIdTable, pid: u32, bytes: [u8], n: i64, map: bool) -> Result<GpuUserCmd, GpuUserError>
+        exact(bytes, n)?
+        let id: u32 = resource_of(bytes)
+        self.owns(KIND_RESOURCE, id, pid)?
+        let op: u32 = endian_read_u32_le(bytes, 0)
+        if op == OP_ASSIGN_UUID
+            return Ok(GpuUserCmd.AssignUuid(id))
+        if map
+            return Ok(GpuUserCmd.MapBlob(id))
+        Ok(GpuUserCmd.UnmapBlob(id))
+
+    fn free_for(self: @GpuIdTable, kind: u8, id: u32) -> Result<(), GpuUserError>
+        if self.find(kind, id).is_some()
+            return Err(GpuUserError.Busy)
+        if self.free_slot().is_none()
+            return Err(GpuUserError.Full)
+        Ok(())
+
+    fn owns(self: @GpuIdTable, kind: u8, id: u32, pid: u32) -> Result<(), GpuUserError>
+        if id == 0 or (kind == KIND_RESOURCE and reserved_resource(id))
+            return Err(GpuUserError.Reserved)
+        match self.find(kind, id)
+            Some(at) =>
+                if self.slots[at].pid == pid
+                    Ok(())
+                else
+                    Err(GpuUserError.NotOwner)
+            None => Err(GpuUserError.NotOwner)
+
+    fn put(self: @&GpuIdTable, pid: u32, kind: u8, id: u32, bytes: u64) -> Result<(), GpuUserError>
+        if self.find(kind, id).is_some()
+            return Err(GpuUserError.Busy)
+        match self.free_slot()
+            None => Err(GpuUserError.Full)
+            Some(at) =>
+                self.slots[at].live = true
+                self.slots[at].mapped = false
+                self.slots[at].kind = kind
+                self.slots[at].pid = pid
+                self.slots[at].id = id
+                self.slots[at].bytes = bytes
+                self.slots[at].offset = 0
+                Ok(())
+
+    fn clear_kind(self: @&GpuIdTable, kind: u8, id: u32, pid: u32) -> Result<(), GpuUserError>
+        match self.find(kind, id)
+            Some(at) =>
+                if self.slots[at].pid != pid
+                    return Err(GpuUserError.NotOwner)
+                self.slots[at].live = false
+                self.slots[at].mapped = false
+                Ok(())
+            None => Err(GpuUserError.NotOwner)
+
+    fn mark_mapped(self: @&GpuIdTable, pid: u32, id: u32, offset: Option<u64>) -> Result<(), GpuUserError>
+        let at: i64 = match self.find(KIND_RESOURCE, id)
+            Some(i) => i
+            None => return Err(GpuUserError.NotOwner)
+        if self.slots[at].pid != pid
+            return Err(GpuUserError.NotOwner)
+        match offset
+            Some(off) =>
+                self.slots[at].mapped = true
+                self.slots[at].offset = off
+                Ok(())
+            None => Err(GpuUserError.Short)
+
+    fn mark_unmapped(self: @&GpuIdTable, pid: u32, id: u32) -> Result<(), GpuUserError>
+        let at: i64 = match self.find(KIND_RESOURCE, id)
+            Some(i) => i
+            None => return Err(GpuUserError.NotOwner)
+        if self.slots[at].pid != pid
+            return Err(GpuUserError.NotOwner)
+        self.slots[at].mapped = false
+        Ok(())
+
+    fn find(self: @GpuIdTable, kind: u8, id: u32) -> Option<i64>
+        var i: i64 = 0
+        while i < GPU_ID_SLOTS
+            if self.slots[i].live and self.slots[i].kind == kind and self.slots[i].id == id
+                return Some(i)
+            i += 1
+        None
+
+    fn free_slot(self: @GpuIdTable) -> Option<i64>
+        var i: i64 = 0
+        while i < GPU_ID_SLOTS
+            if not self.slots[i].live
+                return Some(i)
+            i += 1
+        None
+
+# What the device answered, read from the driver's slot. `offset` is set
+# only for RESOURCE_MAP_BLOB, from byte 32 of that command. The caller's
+# command buffer is not written.
+pub struct GpuReply
+    code: u32
+    offset: Option<u64>
+
+# Copy `cmd` into `dst` and return that copy. A RESOURCE_MAP_BLOB offset
+# is cleared: the device writes it, and the caller does not choose which
+# host pages the blob occupies. None when `cmd` is empty or longer than
+# `dst`. Admit and post this copy, not the caller's buffer.
+pub fn gpu_command_freeze(dst: [u8], cmd: [u8]) -> Option<[u8]>
+    if cmd.len() < 1 or cmd.len() > dst.len()
+        return None
+    let out: [u8] = dst.slice(0, cmd.len())
+    if out.copy_from(cmd) != cmd.len()
+        return None
+    if out.len() >= GPU_MAP_BLOB_BYTES
+        if endian_read_u32_le(out, 0) == GPU_CMD_MAP_BLOB
+            let offset: [u8] = out.slice(32, 40)
+            offset.zero()
+    Some(out)
+
+# The response code at byte 0, and the map offset when `cmd` is
+# RESOURCE_MAP_BLOB. A response shorter than 4 bytes has code 0. A command
+# that is not a complete map has no offset.
+pub fn gpu_reply_read(cmd: [u8], response: [u8]) -> GpuReply
+    var code: u32 = 0
+    if response.len() >= 4
+        code = endian_read_u32_le(response, 0)
+    var offset: Option<u64> = None
+    if cmd.len() >= GPU_MAP_BLOB_BYTES
+        if endian_read_u32_le(cmd, 0) == GPU_CMD_MAP_BLOB
+            offset = Some(endian_read_u64_le(cmd, 32))
+    GpuReply { code: code, offset: offset }
+
+# True when `code` is a virtio-gpu success response (0x1100 through 0x1106).
+pub fn gpu_reply_ok(code: u32) -> bool
+    code >= RESP_OK_LO and code <= RESP_OK_HI
+
+# The pages that cover the blob at `offset` of length `size` inside a host
+# window of `window` bytes. None when the blob is empty, or does not fit
+# in the window, or its pages would extend past the window. The mapped
+# length is the blob's pages, not the whole window.
+pub fn blob_window(offset: u64, size: u64, window: u64) -> Option<BlobMap>
+    if size == 0 or offset > window
+        return None
+    if size > window - offset
+        return None
+    let start: u64 = offset & ~(PAGE_BYTES - 1)
+    let end: u64 = offset + size
+    # Rounding the last byte up to a page must not wrap.
+    if end > U64_MAX - (PAGE_BYTES - 1)
+        return None
+    let end_page: u64 = (end + (PAGE_BYTES - 1)) & ~(PAGE_BYTES - 1)
+    if end_page < end or end_page > window
+        return None
+    Some(BlobMap {
+        phys_off: start,
+        bytes: end_page - start,
+        slide: offset - start,
+        size: size,
+    })
+
+fn opcode_denied(op: u32) -> bool
+    op == OP_DISPLAY_INFO or op == OP_CREATE_2D or op == OP_UNREF or op == OP_SET_SCANOUT or
+        op == OP_FLUSH or op == OP_TRANSFER or op == OP_ATTACH or op == OP_DETACH or
+        op == OP_SET_SCANOUT_BLOB
+
+fn reserved_resource(id: u32) -> bool
+    id == 0 or id == GPU_KERNEL_RESOURCE or id == GPU_KERNEL_RESOURCE_NEXT
+
+fn exact(bytes: [u8], n: i64) -> Result<(), GpuUserError>
+    if bytes.len() < n
+        return Err(GpuUserError.Short)
+    if bytes.len() != n
+        return Err(GpuUserError.Trailing)
+    Ok(())
+
+fn bare(bytes: [u8], n: i64, cmd: GpuUserCmd) -> Result<GpuUserCmd, GpuUserError>
+    exact(bytes, n)?
+    Ok(cmd)
+
+fn ctx_of(bytes: [u8]) -> u32
+    endian_read_u32_le(bytes, 16)
+
+fn resource_of(bytes: [u8]) -> u32
+    endian_read_u32_le(bytes, 24)

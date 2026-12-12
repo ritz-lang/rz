@@ -1,0 +1,151 @@
+# The shipped entry submits hello_triangle's and compute_nbody's own SPIR-V.
+# The recorder keeps those bytes; it does not rasterise them.
+
+import ritzlib.fs { read_file }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import device { RecordOp, Recorder }
+import kind { Stage }
+import run { run_sample, spirv_magic }
+
+[[test_helper]]
+fn same_file(got: [u8], path: StrView) -> bool
+    var full: String = string_new()
+    if not full.push_str("shaders/")
+        assert false, "path fits"
+        return false
+    if not full.push_str(path)
+        assert false, "path fits"
+        return false
+    match read_file(full.as_view())
+        Ok(text) =>
+            let want: Span<u8> = span_from_strview(text.as_view())
+            if got.len != want.len
+                assert false, "recorded length is the file"
+                return false
+            var index: i64 = 0
+            while index < got.len
+                if got.get(index) != want.get(index)
+                    assert false, "recorded bytes are the file"
+                    return false
+                index += 1
+            true
+        Err(_) =>
+            assert false, "shader file reads"
+            false
+
+[[test]]
+fn test_hello_triangle_submits_its_own_spirv_and_draws() -> i32
+    var rec: Recorder = Recorder.new()
+    assert rec.device_name().eq("recorder"), "the recording device"
+    match run_sample(@&rec, "hello_triangle")
+        Ok(frame) =>
+            assert frame.width == 0, "the recorder has no framebuffer"
+            assert rec.ended, "the sample was closed"
+        Err(_) =>
+            assert false, "hello_triangle submits"
+            return 1
+    assert rec.modules.len == 2, "vertex and fragment"
+    let vert_bytes = rec.module_bytes(0)
+    let frag_bytes = rec.module_bytes(1)
+    assert spirv_magic(vert_bytes), "vertex magic"
+    assert spirv_magic(frag_bytes), "fragment magic"
+    assert rec.modules.get(0).stage == Stage.Vertex, "first module is the vertex stage"
+    assert rec.modules.get(1).stage == Stage.Fragment, "second module is the fragment stage"
+    if not same_file(vert_bytes, "hello_triangle/glsl/triangle.vert.spv")
+        return 1
+    if not same_file(frag_bytes, "hello_triangle/glsl/triangle.frag.spv")
+        return 1
+    assert rec.ops.len == 1, "one draw"
+    match rec.ops.get(0)
+        Draw { vert, frag, count, at, len } =>
+            assert vert == 0, "vertex handle"
+            assert frag == 1, "fragment handle"
+            assert count == 3, "three vertices"
+            let bytes = rec.bytes_at(at, len)
+            assert bytes.len == 72, "three 24-byte vertices"
+            # 0.5, -0.5 as little-endian f32: the sample's first corner.
+            assert bytes.get(0) == 0x00u8, "0.5 b0"
+            assert bytes.get(1) == 0x00u8, "0.5 b1"
+            assert bytes.get(2) == 0x00u8, "0.5 b2"
+            assert bytes.get(3) == 0x3fu8, "0.5 b3"
+            assert bytes.get(4) == 0x00u8, "-0.5 b0"
+            assert bytes.get(5) == 0x00u8, "-0.5 b1"
+            assert bytes.get(6) == 0x00u8, "-0.5 b2"
+            assert bytes.get(7) == 0xbfu8, "-0.5 b3"
+            # The first color is red, 1, 0, 0.
+            assert bytes.get(12) == 0x00u8, "red b0"
+            assert bytes.get(13) == 0x00u8, "red b1"
+            assert bytes.get(14) == 0x80u8, "red b2"
+            assert bytes.get(15) == 0x3fu8, "red b3"
+        Dispatch { comp, x, y, z } =>
+            let unused: i64 = comp + x + y + z
+            assert unused == -1, "hello_triangle draws, it does not dispatch"
+        Trace(_) =>
+            assert false, "hello_triangle draws"
+        Mesh(_) =>
+            assert false, "hello_triangle draws"
+    0
+
+[[test]]
+fn test_compute_nbody_submits_its_own_spirv_and_dispatches() -> i32
+    var rec: Recorder = Recorder.new()
+    match run_sample(@&rec, "compute_nbody")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "compute_nbody submits"
+            return 1
+    assert rec.modules.len == 4, "vert, frag, calculate, integrate"
+    let integrate = rec.module_bytes(3)
+    assert spirv_magic(integrate), "integrate magic"
+    assert rec.modules.get(3).stage == Stage.Compute, "integrate is compute"
+    if not same_file(integrate, "compute_nbody/glsl/particle_integrate.comp.spv")
+        return 1
+    var draws: i64 = 0
+    var dispatches: i64 = 0
+    var index: i64 = 0
+    while index < rec.ops.len
+        match rec.ops.get(index)
+            Draw { vert, frag, count, at, len } =>
+                let ignored: i64 = vert + frag + at + len
+                if ignored < 0
+                    assert false, "handles are assigned"
+                assert count == 3, "the particle draw"
+                draws += 1
+            Dispatch { comp, x, y, z } =>
+                assert comp >= 2, "a compute module"
+                assert x == 1, "group x"
+                assert y == 1, "group y"
+                assert z == 1, "group z"
+                dispatches += 1
+            Trace(_) =>
+                assert false, "nbody does not trace"
+            Mesh(_) =>
+                assert false, "nbody does not mesh"
+        index += 1
+    assert draws == 1, "one draw"
+    assert dispatches == 2, "calculate and integrate"
+    0
+
+[[test]]
+fn test_unknown_sample_is_refused() -> i32
+    var rec: Recorder = Recorder.new()
+    match run_sample(@&rec, "not-a-sample")
+        Ok(_) =>
+            assert false, "unknown id is refused"
+        Err(err) =>
+            match err
+                UnknownSample(id) =>
+                    assert id.eq("not-a-sample"), "the id comes back"
+                Unreadable(_) =>
+                    assert false, "unknown, not unreadable"
+                BadShader(_) =>
+                    assert false, "unknown, not a bad shader"
+                Rejected(_) =>
+                    assert false, "unknown, not rejected"
+                BadCatalog =>
+                    assert false, "unknown, not a bad catalog"
+    assert rec.modules.len == 0, "nothing was submitted"
+    0

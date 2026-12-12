@@ -23,9 +23,10 @@
 # interrupt must not. The display owner's input read follows it
 # (virtio_gpu_follow): GET_DISPLAY_INFO, a resource of the new mode on the
 # same frame when its rows fit, or on a new one, SET_SCANOUT, the old
-# resource unreferenced, and the display told (display_change). Meanwhile
-# the tick stands aside: the device is held under g_gpu_lock by whichever
-# of the two runs.
+# resource unreferenced, and the display told (display_change). A userspace
+# submit uses the same control queue, in slot 3. The tick, the follow and
+# the submit hold the device under g_gpu_lock. The tick never waits, so a
+# lock it cannot take is a skipped tick.
 #
 # Every control command bring-up sends goes out through post_chain: one
 # CtrlWindow.chain on the control queue. SUBMIT_3D and the blob map and
@@ -35,6 +36,7 @@
 
 import klog { klog, klog_dec, klog_hex }
 import ritzlib.result { Result }
+import syscall.errno { Errno }
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.strview { StrView }
 import ritzlib.option { Option }
@@ -47,6 +49,7 @@ import drivers.display.mod {
 import drivers.display.boot_fb { PIXEL_FORMAT_BGRX }
 import arch.x86_64.apic { lapic_is_bsp }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import io { cpu_pause }
 import proc.sched { SCHED_HZ }
 import sync.spin { SpinLock, SpinGuard, spin_trylock, spin_unlock }
 import drivers.virtio.common {
@@ -68,12 +71,15 @@ import virtio_abi.gpu {
     GpuCommand, GpuFormat, GpuRect, GpuRequest, GpuResponse, MemEntries, MemEntry,
     GET_CAPSET_INFO_BYTES, read_display_mode, write_get_capset_info,
 }
+import virtio_abi.gpu_user {
+    GPU_HOST_CAP, GPU_KERNEL_RESOURCE, GPU_KERNEL_RESOURCE_NEXT, GpuReply, gpu_reply_read,
+}
 
 # The two resources the driver alternates between (0 is "no resource"):
 # a display change creates the next while the last is on the scanout. And
 # the scanout they are shown on.
-const FRAME_RESOURCE: u32 = 1
-const FRAME_RESOURCE_NEXT: u32 = 2
+const FRAME_RESOURCE: u32 = GPU_KERNEL_RESOURCE
+const FRAME_RESOURCE_NEXT: u32 = GPU_KERNEL_RESOURCE_NEXT
 const FRAME_SCANOUT: u32 = 0
 
 # The tick shows the frame at most FLUSH_HZ times a second.
@@ -86,13 +92,17 @@ const COMMAND_TIMEOUT_US: u64 = 1000000
 # The DMA page the driver's commands and responses live in: four slots of
 # SLOT_BYTES, each a command and, from RESPONSE_AT, the response to it (a
 # display-info response, the largest 2D one, is 408 bytes). Slot 0 is
-# bring-up's; the tick's pair uses slots 1 and 2. SUBMIT_3D and the blob
-# map and unmap use a slot of this same size.
+# bring-up's; the tick's pair uses slots 1 and 2. Slot 3 is the one
+# userspace command in flight. A command longer than the command half
+# would overlap the response, so it is refused.
+pub const GPU_CMD_BYTES: i64 = 512
+pub const GPU_RESP_BYTES: i64 = 512
 const SLOT_BYTES: i64 = 1024
 const RESPONSE_AT: i64 = 512
 const SLOT_BRINGUP: i64 = 0
 const SLOT_TRANSFER: i64 = 1
 const SLOT_FLUSH: i64 = 2
+const SLOT_USER: i64 = 3
 
 # Why there is no virtio-gpu display.
 pub enum GpuInitError
@@ -124,8 +134,10 @@ impl GpuInitError
             DisplayRefused => "the frame could not be mapped"
             FramesHeld => "old frames are still mapped"
 
-# The device, once bring-up has finished. Written only by bring-up, before
-# `ready`; read by the BSP tick after. Module state because the timer
+# The device, once bring-up has finished. Bring-up writes it before
+# `ready`. After that the BSP tick, a display follow and a userspace
+# submit share the control queue under g_gpu_lock. The tick never waits,
+# so it skips a tick it cannot take. Module state because the timer
 # interrupt is what reaches it, and it has no caller to be handed it by.
 struct GpuState
     dev: *VirtioDevice
@@ -141,13 +153,14 @@ struct GpuState
     pacer: FlushPacer
     pair_heads: u32         # descriptor chains of the pair in flight not yet collected
     refusals: u64           # tick pairs the device answered with an error
+    user_owed: bool         # slot 3 is still in the device
     ready: bool
 
 var g_gpu: GpuState
 
-# Held by the tick or by virtio_gpu_follow while it drives the device. No
-# IRQ save: the tick on the CPU of a follow in progress finds it held and
-# skips.
+# Held by the tick, by virtio_gpu_follow, or by a userspace submit while
+# it drives the device. No IRQ save: the tick on the CPU of a holder finds
+# it held and skips, and taking the lock does not change IF.
 var g_gpu_lock: SpinLock = SpinLock {
     next: 0, serving: 0, irqsave: false, _pad: [0, 0, 0, 0, 0, 0, 0]
 }
@@ -200,6 +213,14 @@ pub fn virtio_gpu_tick()
     let guard: SpinGuard = match spin_trylock(@g_gpu_lock)
         Some(g) => g
         None => return
+    # Slot 3 may still be in the device after a submit timed out. Reap it
+    # once and leave: the tick must not wait, and it must not post a
+    # scanout pair onto a queue that still holds that command.
+    if g_gpu.user_owed
+        if reclaim_one()
+            g_gpu.user_owed = false
+        spin_unlock(@g_gpu_lock, guard)
+        return
     match g_gpu.pacer.tick()
         Idle => pass
         Reap => reap_pair()
@@ -237,9 +258,15 @@ pub fn virtio_gpu_follow()
             klog("\n")
     spin_unlock(@g_gpu_lock, guard)
 
-# Wait out the tick's pair in flight: the control queue is the follow's.
+# Wait out a userspace command still in slot 3, then the tick's pair.
+# The control queue is the follow's for the rest of the read.
 fn finish_pair()
     let deadline: u64 = deadline_after_us(COMMAND_TIMEOUT_US)
+    while g_gpu.user_owed and not deadline_passed(deadline)
+        if reclaim_one()
+            g_gpu.user_owed = false
+        else
+            cpu_pause()
     while g_gpu.pair_heads > 0 and not deadline_passed(deadline)
         if reclaim_one()
             g_gpu.pair_heads -= 1
@@ -390,6 +417,7 @@ fn virtio_gpu_init() -> Result<(), GpuInitError>
     g_gpu.pacer = FlushPacer.new(FLUSH_TICKS)
     g_gpu.pair_heads = 0
     g_gpu.refusals = 0
+    g_gpu.user_owed = false
     g_gpu.ready = true
     Ok(())
 
@@ -502,11 +530,140 @@ fn reap_pair()
         g_gpu.pair_heads -= 1
     if g_gpu.pair_heads > 0
         return
+    close_scanout_pair()
+
+# The pair is back. Count a refusal, then let the pacer send again.
+fn close_scanout_pair()
     if not answered_ok(SLOT_TRANSFER) or not answered_ok(SLOT_FLUSH)
         if g_gpu.refusals == 0
             klog("[virtio-gpu] the device refused a frame update\n")
         g_gpu.refusals += 1
     g_gpu.pacer.done()
+
+# Take the device until `deadline`. The lock does not change IF, so this
+# wait does not re-enable interrupts. None when the deadline passes first.
+fn acquire_gpu(deadline: u64) -> Option<SpinGuard>
+    while true
+        match spin_trylock(@g_gpu_lock)
+            Some(g) => return Some(g)
+            None => pass
+        if deadline_passed(deadline)
+            return None
+        cpu_pause()
+
+# Reap a scanout pair or a previous user command. The caller holds
+# g_gpu_lock, so the tick cannot post while this waits. False when the
+# deadline passes with a chain still out.
+fn drain_quiet(deadline: u64) -> bool
+    while g_gpu.pair_heads != 0 or g_gpu.user_owed
+        if g_gpu.user_owed
+            if reclaim_one()
+                g_gpu.user_owed = false
+            else if deadline_passed(deadline)
+                return false
+            else
+                cpu_pause()
+        else if reclaim_one()
+            g_gpu.pair_heads -= 1
+            if g_gpu.pair_heads == 0
+                close_scanout_pair()
+        else if deadline_passed(deadline)
+            return false
+        else
+            cpu_pause()
+    true
+
+# One userspace control command in slot 3. Copies `cmd` into the driver's
+# slot and copies the response back. The command is not copied back: the
+# device reads it, and a RESOURCE_MAP_BLOB offset is read from the slot
+# here. Err when the device is down, the buffers do not fit, or the device
+# does not answer. Ok carries the response code and, for a map, the offset
+# left in the slot. The caller has already checked the pointers.
+pub fn virtio_gpu_submit(cmd: Span<u8>, resp: Span<u8>) -> Result<GpuReply, Errno>
+    if not g_gpu.ready
+        return Err(Errno.NoDev)
+    if cmd.len() < 1 or cmd.len() > RESPONSE_AT
+        return Err(Errno.Inval)
+    if resp.len() < 0 or resp.len() > SLOT_BYTES - RESPONSE_AT
+        return Err(Errno.Inval)
+    let deadline: u64 = deadline_after_us(COMMAND_TIMEOUT_US)
+    let guard: SpinGuard = match acquire_gpu(deadline)
+        Some(g) => g
+        None => return Err(Errno.Io)
+    let reply: Result<GpuReply, Errno> = submit_locked(cmd, resp, deadline)
+    spin_unlock(@g_gpu_lock, guard)
+    reply
+
+# The body of virtio_gpu_submit. The caller holds g_gpu_lock.
+fn submit_locked(cmd: Span<u8>, resp: Span<u8>, deadline: u64) -> Result<GpuReply, Errno>
+    if not drain_quiet(deadline)
+        return Err(Errno.Io)
+    let at: i64 = SLOT_USER * SLOT_BYTES
+    let slot_cmd: Span<u8> = g_gpu.dma.slice(at, at + RESPONSE_AT)
+    slot_cmd.zero()
+    let copied: i64 = slot_cmd.copy_from(cmd)
+    if copied != cmd.len()
+        return Err(Errno.Io)
+    if not post_user(at, cmd.len())
+        return Err(Errno.Io)
+    vq_notify(g_gpu.ctrl)
+    let wait: u64 = deadline_after_us(COMMAND_TIMEOUT_US)
+    while not reclaim_one()
+        if deadline_passed(wait)
+            g_gpu.user_owed = true
+            return Err(Errno.Io)
+        cpu_pause()
+    let reply: GpuReply = gpu_reply_read(
+        g_gpu.dma.slice(at, at + cmd.len()),
+        g_gpu.dma.slice(at + RESPONSE_AT, at + SLOT_BYTES),
+    )
+    if resp.len() > 0
+        let resp_at: i64 = at + RESPONSE_AT
+        let got: i64 = resp.copy_from(g_gpu.dma.slice(resp_at, resp_at + resp.len()))
+        if got != resp.len()
+            return Err(Errno.Io)
+    Ok(reply)
+
+fn post_user(at: i64, n: i64) -> bool
+    let win: CtrlWindow = CtrlWindow {
+        vq: g_gpu.ctrl,
+        dma_phys: g_gpu.dma_phys,
+        dma: g_gpu.dma,
+        slot_bytes: SLOT_BYTES,
+        response_at: RESPONSE_AT,
+    }
+    win.chain(at, n)
+
+# Where a host-visible window is, once the device is up.
+pub struct GpuHostWindow
+    phys: u64
+    size: u64
+
+# What virtio_gpu_host_claim found. The syscall maps `Ready`; this driver
+# does not touch the caller's page tables.
+pub enum GpuHostClaim
+    Ready(GpuHostWindow)
+    Absent
+    Bad
+
+# The host-visible shared-memory window, page-aligned and at most
+# GPU_HOST_CAP. Absent when bring-up did not finish or the device has no
+# such window. Bad when it is not page-aligned or shorter than a page.
+pub fn virtio_gpu_host_claim() -> GpuHostClaim
+    if not g_gpu.ready or g_gpu.dev == 0 as *VirtioDevice
+        return GpuHostClaim.Absent
+    match vio_shm_region(g_gpu.dev, VIRTIO_GPU_SHM_ID_HOST_VISIBLE)
+        None => GpuHostClaim.Absent
+        Some(region) =>
+            if (region.phys & (PAGE_SIZE - 1)) != 0 or region.length < PAGE_SIZE
+                return GpuHostClaim.Bad
+            var bytes: u64 = region.length
+            if bytes > GPU_HOST_CAP
+                bytes = GPU_HOST_CAP
+            bytes = bytes & ~(PAGE_SIZE - 1)
+            if bytes < PAGE_SIZE
+                return GpuHostClaim.Bad
+            GpuHostClaim.Ready(GpuHostWindow { phys: region.phys, size: bytes })
 
 fn answered_ok(slot: i64) -> bool
     match response_of(response(slot))

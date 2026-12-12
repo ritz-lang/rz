@@ -1,0 +1,109 @@
+# run: load a catalog sample's own SPIR-V and submit it to a device.
+#
+# The shader bytes are the files the catalog names. A module whose first
+# word is not the SPIR-V magic is refused, so a stand-in cannot pass the
+# recording test.
+
+import ritzlib.fs { read_file }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import catalog { find_sample, shader_of }
+import device { Device, Frame, RunError }
+import kind { Sample, ShaderModule, Stage }
+import triangle { vertices_for }
+
+# Where a shader file may live: the package, the workspace, the guest tree.
+const ROOTS: [3]StrView = [
+    "shaders/",
+    "projects/vulkan-samples/shaders/",
+    "/src/rz/projects/vulkan-samples/shaders/"
+]
+
+# SPIR-V's magic word, little-endian 0x07230203.
+pub fn spirv_magic(code: [u8]) -> bool
+    if code.len < 4
+        return false
+    if code.get(0) != 0x03u8
+        return false
+    if code.get(1) != 0x02u8
+        return false
+    if code.get(2) != 0x23u8
+        return false
+    code.get(3) == 0x07u8
+
+fn read_at(root: StrView, path: StrView) -> Result<String, RunError>
+    var full: String = string_new()
+    if not full.push_str(root)
+        return Err(RunError.Unreadable(path))
+    if not full.push_str(path)
+        return Err(RunError.Unreadable(path))
+    match read_file(full.as_view())
+        Ok(text) => Ok(text)
+        Err(_) => Err(RunError.Unreadable(path))
+
+# The bytes of `path` under the first root that has the file.
+pub fn read_shader(path: StrView) -> Result<String, RunError>
+    match read_at(ROOTS[0], path)
+        Ok(text) => return Ok(text)
+        Err(_) => pass
+    match read_at(ROOTS[1], path)
+        Ok(text) => return Ok(text)
+        Err(_) => pass
+    match read_at(ROOTS[2], path)
+        Ok(text) => return Ok(text)
+        Err(_) => pass
+    Err(RunError.Unreadable(path))
+
+struct Handles
+    vert: i64
+    frag: i64
+    dispatched: bool
+
+fn submit_module<D: Device>(device: @&D, sample: Sample, module: ShaderModule, handles: @&Handles) -> Result<(), RunError>
+    let bytes: String = read_shader(module.path)?
+    let code: Span<u8> = span_from_strview(bytes.as_view())
+    if not spirv_magic(code)
+        return Err(RunError.BadShader(module.path))
+    let handle: i64 = device.shader_module(module.stage, code)?
+    match module.stage
+        Vertex =>
+            if handles.vert < 0
+                handles.vert = handle
+        Fragment =>
+            if handles.frag < 0
+                handles.frag = handle
+        Compute =>
+            device.dispatch(handle, sample.group_x, sample.group_y, sample.group_z)?
+            handles.dispatched = true
+        Ray => device.trace(handle)?
+        Mesh => device.mesh(handle)?
+        Geometry => pass
+        Other => pass
+    Ok(())
+
+# Run catalog sample `id` on `device`. The frame is whatever the device
+# read back. Unknown ids, unreadable files and non-SPIR-V modules come back
+# as Err without a draw.
+pub fn run_sample<D: Device>(device: @&D, id: StrView) -> Result<Frame, RunError>
+    let sample: Sample = match find_sample(id)
+        Some(found) => found
+        None => return Err(RunError.UnknownSample(id))
+    device.begin_sample(sample.id)?
+    var handles: Handles = Handles { vert: -1, frag: -1, dispatched: false }
+    var index: i64 = 0
+    while index < sample.shader_count
+        let module: ShaderModule = match shader_of(sample, index)
+            Some(found) => found
+            None => return Err(RunError.BadCatalog)
+        submit_module(device, sample, module, @&handles)?
+        index += 1
+    if sample.draw_vertices > 0
+        if handles.vert < 0 or handles.frag < 0
+            return Err(RunError.BadCatalog)
+        device.draw(handles.vert, handles.frag, vertices_for(sample.id), sample.draw_vertices)?
+    if sample.group_x > 0 and not handles.dispatched
+        return Err(RunError.BadCatalog)
+    device.end_sample()

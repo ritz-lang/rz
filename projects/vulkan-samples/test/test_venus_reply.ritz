@@ -1,0 +1,2016 @@
+# The Venus reply parser and the properties command it is paired with.
+# A counted 256-byte name is the protocol layout. A buffer that is not
+# that layout can still carry a printable name. The properties command
+# asks the host to write that reply.
+
+import ritzlib.endian { endian_read_u32_le, endian_read_u64_le, endian_write_u32_le, endian_write_u64_le }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_empty, span_from_ptr, span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import venus_draw {
+    copied_pixels, desc_pool_id, desc_sampler_id, desc_set_id, desc_set_layout_id,
+    memory_type_from_reply, queue_reply_ok, requirements_from_reply,
+    address_buffer_usage, address_bytes, address_from_reply, address_refs_id, address_refs_word, STAGE_COMPUTE,
+    address_index, address_index_bytes, address_pos_bytes,
+    stage_alloc_sets, stage_buffer_address, stage_copy, stage_desc_pool, stage_destroy_device,
+    stage_destroy_pipeline, stage_fence, stage_memory, stage_memory_address, stage_pipeline_address, stage_record_address, stage_record_address_draw,
+    stage_compute_pipeline, stage_fill, stage_fill_layers, stage_image, stage_image_cube, stage_image_id,
+    stage_layout_sets, stage_layout_stages, stage_memory_query, stage_pass, stage_pass_inputs, stage_transition, stage_transition_layers,
+    stage_pipeline, stage_pipeline_hello, stage_pipeline_mesh, stage_pipeline_patch, stage_pipeline_tasks, stage_pipeline_tex_index, clear_tex_index,
+    stage_record_mesh, stage_compute_set_layout,
+    stage_queue_get, stage_record, stage_record_dispatch, stage_record_draws, stage_record_sets, stage_sampler, stage_set_layout,
+    stage_shader_module, stage_submit, stage_view_cube, stage_view_id, stage_wait, stage_write_buffer, stage_write_buffer_range, stage_write_image,
+    vertex_module_id, fragment_module_id, task_module_id, mesh_module_id, mesh_uniform_id, mesh_descriptor_stages, PoolKind, SetBinding,
+    AsSizes, RayGroup, RayRegion, RayStage,
+    GROUP_GENERAL, GROUP_TRIANGLES, SHADER_UNUSED, STAGE_RAYGEN, STAGE_RAY_MASK,
+    acceleration_address_from_reply, as_sizes_from_reply, pipeline_layout_id, ray_handle_from_reply,
+    ray_pipeline_id, ray_scratch_usage, ray_sbt_usage, ray_storage_usage, ray_vertex_usage,
+    DESC_ACCEL, stage_as_address, stage_as_fragment_barrier, stage_as_sizes, stage_as_trace_barrier, stage_build_as, stage_create_as, stage_ray_handles, stage_ray_pipeline,
+    stage_record_trace, stage_sbt_barrier, stage_set_layout_mask, stage_trace_rays, stage_write_as,
+    write_ray_instance, write_ray_mats, write_ray_triangle,
+}
+import kind { SampleKind, Stage }
+import triangle { vertices_for }
+import venus_gpu {
+    CMD_BYTES, ComputeStep, address_compute_ready, address_pair_ready, compute_ready, compute_step, cube_descriptors_ready, descriptors_ready, device_name_from_reply,
+    finishes_without_frame, fixed_triangle_shader, graphics_family_from_reply, input_binding_count,
+    indexing_descriptors_ready, indexing_draw_instances, input_descriptors_ready, light_word, long_descriptors_ready, mesh_stage_records, module_refusal, push_bits,
+    query_accel_type, query_descriptors_ready,
+    sample_allows_address, sample_allows_cube, sample_allows_indexing, sample_allows_long_descriptors, sample_allows_query, sample_binds_extended_scene,
+    remember_module, stage_device_address, stage_device_command, stage_device_indexing, stage_device_mesh, stage_device_query, stage_device_ray, stage_device_tessellation, stage_instance_command, tess_binding_count, mesh_draw_sample,
+    stage_properties_command, stage_queue_count_command, stage_ring_create, venus_label,
+}
+
+[[test]]
+fn test_device_name_from_reply_reads_the_counted_name() -> i32
+    var buf: [320]u8 = [0; 320]
+    let all: [u8] = @buf
+    let decoy: [u8] = span_from_strview("NotTheDeviceNameAtAll")
+    let _ = all.slice(0, decoy.len).copy_from(decoy)
+    endian_write_u64_le(all, 24, 256)
+    let name: [u8] = span_from_strview("AMD Radeon 610M")
+    let _ = all.slice(32, 32 + name.len).copy_from(name)
+    match device_name_from_reply(all)
+        Some(got) =>
+            assert got.eq("AMD Radeon 610M"), "counted device name"
+        None =>
+            assert false, "counted name is present"
+    0
+
+[[test]]
+fn test_device_name_from_reply_scans_when_the_count_is_absent() -> i32
+    var buf: [64]u8 = [0; 64]
+    let all: [u8] = @buf
+    let name: [u8] = span_from_strview("Radeon 610M")
+    let _ = all.slice(8, 8 + name.len).copy_from(name)
+    match device_name_from_reply(all)
+        Some(got) =>
+            assert got.eq("Radeon 610M"), "scanned name"
+        None =>
+            assert false, "a printable run is a name"
+    0
+
+[[test]]
+fn test_device_name_from_reply_refuses_a_short_buffer() -> i32
+    var buf: [8]u8 = [0; 8]
+    assert device_name_from_reply(@buf).is_none(), "eight bytes are not a name"
+    0
+
+[[test]]
+fn test_venus_label_prefixes_a_raw_device_name() -> i32
+    let labeled: String = venus_label("AMD Radeon 610M")
+    assert labeled.as_view().eq("Virtio-GPU Venus (AMD Radeon 610M)"), "prefix"
+    let again: String = venus_label(labeled.as_view())
+    assert again.as_view().eq("Virtio-GPU Venus (AMD Radeon 610M)"), "once"
+    0
+
+[[test]]
+fn test_properties_command_asks_for_a_reply() -> i32
+    var buf: [512]u8 = [0; 512]
+    let n: i64 = stage_properties_command(@buf)
+    assert n == 60, "set-reply plus a properties query, and nothing after it"
+    let kind: u32 = endian_read_u32_le(@buf, 36)
+    let flags: u32 = endian_read_u32_le(@buf, 40)
+    assert kind == 6, "vkGetPhysicalDeviceProperties"
+    assert flags == 1, "the query asks the host to reply"
+    assert endian_read_u64_le(@buf, 52) == 1, "the properties pointer is eight bytes"
+    0
+
+[[test]]
+fn test_ring_create_uses_eight_byte_pointers() -> i32
+    var buf: [256]u8 = [0; 256]
+    let n: i64 = stage_ring_create(@buf)
+    assert n == 124, "vkCreateRingMESA with an 8-byte pNext"
+    assert endian_read_u32_le(@buf, 0) == 188, "vkCreateRingMESA"
+    assert endian_read_u64_le(@buf, 16) == 1, "create-info pointer"
+    assert endian_read_u32_le(@buf, 24) == 1000384000, "VkRingCreateInfoMESA"
+    assert endian_read_u64_le(@buf, 28) == 0, "pNext is an absent 8-byte pointer"
+    assert endian_read_u32_le(@buf, 40) == 3, "ring resource id"
+    assert endian_read_u64_le(@buf, 100) == 65536, "power-of-two command buffer"
+    assert endian_read_u64_le(@buf, 108) == 65728, "the reply window follows the command buffer"
+    0
+
+[[test]]
+fn test_queue_count_command_asks_for_families() -> i32
+    var buf: [128]u8 = [0; 128]
+    let n: i64 = stage_queue_count_command(@buf)
+    assert n == 72, "set-reply plus a count-only queue query"
+    assert endian_read_u32_le(@buf, 36) == 7, "vkGetPhysicalDeviceQueueFamilyProperties"
+    assert endian_read_u64_le(@buf, 64) == 0, "the property array is absent"
+    0
+
+[[test]]
+fn test_graphics_family_from_reply_skips_a_compute_queue() -> i32
+    var buf: [80]u8 = [0; 80]
+    let all: [u8] = @buf
+    endian_write_u32_le(all, 12, 2)
+    endian_write_u64_le(all, 16, 2)
+    endian_write_u32_le(all, 24, 0)
+    endian_write_u32_le(all, 48, 1)
+    match graphics_family_from_reply(all)
+        Some(family) =>
+            assert family == 1, "the second family has the graphics bit"
+        None =>
+            assert false, "a graphics family is present"
+    endian_write_u32_le(all, 48, 0)
+    assert graphics_family_from_reply(all).is_none(), "no graphics bit"
+    0
+
+[[test]]
+fn test_device_command_creates_one_queue() -> i32
+    var buf: [256]u8 = [0; 256]
+    let n: i64 = stage_device_command(@buf, 0)
+    assert n == 228, "set-reply plus vkCreateDevice"
+    assert endian_read_u32_le(@buf, 36) == 11, "vkCreateDevice"
+    assert endian_read_u32_le(@buf, 72) == 1000270000, "host image copy features"
+    assert endian_read_u32_le(@buf, 84) == 1, "hostImageCopy is enabled"
+    assert endian_read_u32_le(@buf, 120) == 0, "queue family 0"
+    assert endian_read_u32_le(@buf, 136) == 0x3f800000, "priority 1.0"
+    assert endian_read_u64_le(@buf, 164) == 23, "the extension name includes its NUL"
+    assert endian_read_u64_le(@buf, 220) == 0x501, "the guest device id"
+    let all: [u8] = @buf
+    let needle: [u8] = span_from_strview("VK_EXT_host_image_copy")
+    var at: i64 = 0
+    var found: bool = false
+    while at + needle.len <= n
+        var same: bool = true
+        var i: i64 = 0
+        while i < needle.len
+            if all[at + i] != needle[i]
+                same = false
+            i += 1
+        if same
+            found = true
+        at += 1
+    assert found, "VK_EXT_host_image_copy is enabled"
+    0
+
+[[test]]
+fn test_instance_command_uses_eight_byte_pointers() -> i32
+    var buf: [512]u8 = [0; 512]
+    let n: i64 = stage_instance_command(@buf)
+    assert n == 164, "set-reply plus vkCreateInstance"
+    assert endian_read_u32_le(@buf, 36) == 0, "vkCreateInstance"
+    assert endian_read_u32_le(@buf, 40) == 1, "the command asks the host to reply"
+    assert endian_read_u64_le(@buf, 140) == 0, "the allocator pointer is absent"
+    assert endian_read_u64_le(@buf, 148) == 1, "the instance pointer is present"
+    assert endian_read_u64_le(@buf, 156) == 0x301, "the guest instance id"
+    0
+
+[[test]]
+fn test_shader_module_command_carries_the_code() -> i32
+    var code: [8]u8 = [0x03, 0x02, 0x23, 0x07, 0, 0, 0, 0]
+    var buf: [256]u8 = [0; 256]
+    let n: i64 = stage_shader_module(@buf, @code, vertex_module_id())
+    assert n == 124, "set-reply plus an 8-byte module"
+    assert endian_read_u32_le(@buf, 36) == 59, "vkCreateShaderModule"
+    assert endian_read_u32_le(@buf, 40) == 1, "the command asks the host to reply"
+    assert endian_read_u32_le(@buf, 60) == 16, "VkShaderModuleCreateInfo"
+    assert endian_read_u64_le(@buf, 76) == 8, "code size"
+    assert endian_read_u64_le(@buf, 84) == 2, "two words"
+    assert endian_read_u32_le(@buf, 92) == 0x07230203, "the SPIR-V magic is the code"
+    assert endian_read_u64_le(@buf, 116) == 0x681, "the vertex module id"
+    var short: [3]u8 = [1, 2, 3]
+    assert stage_shader_module(@buf, @short, vertex_module_id()) == 0, "a fragment of a word is not a module"
+    0
+
+[[test]]
+fn test_memory_query_names_thirty_two_types() -> i32
+    var buf: [128]u8 = [0; 128]
+    let n: i64 = stage_memory_query(@buf)
+    assert n == 76, "set-reply plus the memory-properties query"
+    assert endian_read_u32_le(@buf, 36) == 8, "vkGetPhysicalDeviceMemoryProperties"
+    assert endian_read_u64_le(@buf, 60) == 32, "VK_MAX_MEMORY_TYPES"
+    assert endian_read_u64_le(@buf, 68) == 16, "VK_MAX_MEMORY_HEAPS"
+    0
+
+[[test]]
+fn test_queue_get_publishes_the_queue() -> i32
+    var buf: [128]u8 = [0; 128]
+    let n: i64 = stage_queue_get(@buf, 2)
+    assert n == 116, "set-reply plus vkGetDeviceQueue2"
+    assert endian_read_u32_le(@buf, 36) == 155, "vkGetDeviceQueue2"
+    assert endian_read_u32_le(@buf, 60) == 1000145003, "VkDeviceQueueInfo2"
+    assert endian_read_u32_le(@buf, 72) == 1000384005, "the timeline"
+    assert endian_read_u32_le(@buf, 84) == 1, "ring index 1"
+    assert endian_read_u32_le(@buf, 92) == 2, "the graphics family"
+    assert endian_read_u64_le(@buf, 108) == 0x601, "the guest queue id"
+    var reply: [24]u8 = [0; 24]
+    endian_write_u32_le(@reply, 0, 155)
+    endian_write_u64_le(@reply, 4, 1)
+    endian_write_u64_le(@reply, 12, 0x601)
+    assert queue_reply_ok(@reply), "a published queue"
+    endian_write_u64_le(@reply, 12, 0)
+    assert not queue_reply_ok(@reply), "a different id is not our queue"
+    0
+
+[[test]]
+fn test_requirements_reply_reads_size_and_bits() -> i32
+    var buf: [32]u8 = [0; 32]
+    endian_write_u32_le(@buf, 0, 30)
+    endian_write_u64_le(@buf, 4, 1)
+    endian_write_u64_le(@buf, 12, 256)
+    endian_write_u32_le(@buf, 28, 5)
+    match requirements_from_reply(@buf)
+        Some(need) =>
+            assert need.size == 256, "allocation size"
+            assert need.bits == 5, "type bits"
+        None =>
+            assert false, "a requirements reply parses"
+    endian_write_u64_le(@buf, 12, 0)
+    assert requirements_from_reply(@buf).is_none(), "a zero size is not a requirement"
+    0
+
+[[test]]
+fn test_memory_type_prefers_device_local() -> i32
+    var buf: [64]u8 = [0; 64]
+    let all: [u8] = @buf
+    endian_write_u32_le(all, 0, 8)
+    endian_write_u32_le(all, 12, 2)
+    endian_write_u64_le(all, 16, 32)
+    endian_write_u32_le(all, 24, 0)
+    endian_write_u32_le(all, 32, 1)
+    match memory_type_from_reply(all, 3)
+        Some(index) =>
+            assert index == 1, "device-local wins"
+        None =>
+            assert false, "both types match"
+    match memory_type_from_reply(all, 1)
+        Some(index) =>
+            assert index == 0, "the only matching type"
+        None =>
+            assert false, "type 0 matches"
+    assert memory_type_from_reply(all, 4).is_none(), "no type has that bit"
+    0
+
+[[test]]
+fn test_copied_pixels_start_after_the_result() -> i32
+    var buf: [32]u8 = [0; 32]
+    endian_write_u32_le(@buf, 0, 297)
+    endian_write_u32_le(@buf, 4, 0)
+    endian_write_u64_le(@buf, 8, 8)
+    assert copied_pixels(@buf, 8) == 16, "pixels follow the array size"
+    endian_write_u32_le(@buf, 4, 1)
+    assert copied_pixels(@buf, 8) == -1, "a failed copy has no pixels"
+    0
+
+[[test]]
+fn test_destroy_device_names_the_open_device() -> i32
+    var buf: [64]u8 = [0; 64]
+    let n: i64 = stage_destroy_device(@buf)
+    assert n == 60, "set-reply plus vkDestroyDevice"
+    assert endian_read_u32_le(@buf, 36) == 12, "vkDestroyDevice"
+    assert endian_read_u64_le(@buf, 44) == 0x501, "the open device"
+    assert endian_read_u64_le(@buf, 52) == 0, "the allocator is absent"
+    0
+
+[[test]]
+fn test_fence_create_publishes_an_unsignaled_fence() -> i32
+    var buf: [128]u8 = [0; 128]
+    let n: i64 = stage_fence(@buf)
+    assert n == 100, "set-reply plus vkCreateFence"
+    assert endian_read_u32_le(@buf, 36) == 35, "vkCreateFence"
+    assert endian_read_u32_le(@buf, 60) == 8, "VkFenceCreateInfo"
+    assert endian_read_u32_le(@buf, 72) == 0, "the fence starts unsignaled"
+    assert endian_read_u64_le(@buf, 76) == 0, "the allocator is absent"
+    assert endian_read_u64_le(@buf, 92) == 0x6e1, "the guest fence id"
+    0
+
+[[test]]
+fn test_submit_signals_the_fence() -> i32
+    var buf: [160]u8 = [0; 160]
+    let n: i64 = stage_submit(@buf)
+    assert n == 136, "set-reply plus vkQueueSubmit"
+    assert endian_read_u32_le(@buf, 36) == 18, "vkQueueSubmit"
+    assert endian_read_u64_le(@buf, 128) == 0x6e1, "the submit fence"
+    0
+
+[[test]]
+fn test_wait_uses_the_fence() -> i32
+    var buf: [96]u8 = [0; 96]
+    let n: i64 = stage_wait(@buf)
+    assert n == 84, "set-reply plus vkWaitForFences"
+    assert endian_read_u32_le(@buf, 36) == 39, "vkWaitForFences"
+    assert endian_read_u32_le(@buf, 36) != 19, "vkQueueWaitIdle is not the wait"
+    assert endian_read_u32_le(@buf, 52) == 1, "one fence"
+    assert endian_read_u64_le(@buf, 64) == 0x6e1, "the submit fence"
+    assert endian_read_u32_le(@buf, 72) == 1, "wait for every fence"
+    0
+
+[[test]]
+fn test_image_can_be_copied_on_the_host() -> i32
+    var buf: [256]u8 = [0; 256]
+    let n: i64 = stage_image(@buf)
+    assert n > 36, "the image command fits"
+    assert endian_read_u32_le(@buf, 36) == 54, "vkCreateImage"
+    var usage_at: i64 = 0
+    var saw_usage: bool = false
+    while usage_at + 4 <= n
+        if endian_read_u32_le(@buf, usage_at) == 0x00400011
+            saw_usage = true
+        usage_at += 4
+    assert saw_usage, "color, transfer, and host transfer"
+    let copied: i64 = stage_copy(@buf)
+    assert copied > 84, "the copy command fits"
+    assert endian_read_u32_le(@buf, 36) == 297, "vkCopyImageToMemoryMESA"
+    assert endian_read_u64_le(@buf, 20) == 65728, "the reply is written after the command buffer"
+    assert endian_read_u32_le(@buf, 84) == 1, "the image is in the general layout"
+    0
+
+[[test]]
+fn test_record_starts_with_the_vertex_upload() -> i32
+    var verts: [8]u8 = [1, 0, 0, 0, 2, 0, 0, 0]
+    var buf: [1024]u8 = [0; 1024]
+    let n: i64 = stage_record(@buf, @verts, 1)
+    assert n > 8, "the recorded commands fit"
+    assert endian_read_u32_le(@buf, 0) == 117, "vkCmdUpdateBuffer"
+    assert endian_read_u32_le(@buf, 4) == 0, "recording asks for no reply"
+    var odd: [2]u8 = [1, 2]
+    assert stage_record(@buf, @odd, 1) == 0, "a short vertex blob is refused"
+    0
+
+[[test]]
+fn test_pipeline_names_the_main_entry() -> i32
+    var buf: [8192]u8 = [0; 8192]
+    let n: i64 = stage_pipeline(@buf)
+    assert n > 36, "the pipeline command fits"
+    assert endian_read_u32_le(@buf, 36) == 65, "vkCreateGraphicsPipelines"
+    let all: [u8] = @buf
+    var at: i64 = 0
+    var found: bool = false
+    while at + 5 <= n
+        if all.get(at) == 'm' and all.get(at + 1) == 'a' and all.get(at + 2) == 'i' and all.get(at + 3) == 'n' and all.get(at + 4) == 0
+            found = true
+        at += 1
+    assert found, "entry point main"
+    0
+
+# -3.25 and 10.5. The sample centroid stays on pixel (3, 3) and both
+# corners of the six-pixel frame stay outside the triangle.
+const HELLO_ORIGIN_BITS: u32 = 0xc0500000
+const HELLO_SPAN_BITS: u32 = 0x41280000
+const FRAME_SIDE_BITS: u32 = 0x40c00000
+
+[[test]]
+fn test_hello_pipeline_maps_the_sample_corners_onto_the_frame() -> i32
+    var hello: [8192]u8 = [0; 8192]
+    var plain: [8192]u8 = [0; 8192]
+    let hello_n: i64 = stage_pipeline_hello(@hello)
+    let plain_n: i64 = stage_pipeline(@plain)
+    assert hello_n > 36, "the hello pipeline fits"
+    assert plain_n > 36, "the plain pipeline fits"
+    assert word_is(@hello, hello_n, HELLO_ORIGIN_BITS), "viewport origin is -3.25"
+    assert word_is(@hello, hello_n, HELLO_SPAN_BITS), "viewport span is 10.5"
+    assert not word_is(@plain, plain_n, HELLO_SPAN_BITS), "other draws keep the six-pixel viewport"
+    assert word_is(@plain, plain_n, FRAME_SIDE_BITS), "the plain viewport is six pixels"
+    0
+
+fn shader_file(path: StrView) -> String
+    var full: String = string_new()
+    if not full.push_str("shaders/")
+        return string_new()
+    if not full.push_str(path)
+        return string_new()
+    match read_file(full.as_view())
+        Ok(text) => text
+        Err(_) => string_new()
+
+[[test]]
+fn test_fixed_triangle_shader_accepts_hello_and_refuses_a_uniform() -> i32
+    let hello_vert: String = shader_file("hello_triangle/glsl/triangle.vert.spv")
+    let hello_frag: String = shader_file("hello_triangle/glsl/triangle.frag.spv")
+    assert fixed_triangle_shader(span_from_strview(hello_vert.as_view()), Stage.Vertex), "hello vertex has no descriptors"
+    assert fixed_triangle_shader(span_from_strview(hello_frag.as_view()), Stage.Fragment), "hello fragment has no descriptors"
+    let ubo: String = shader_file("dynamic_uniform_buffers/glsl/base.vert.spv")
+    assert not fixed_triangle_shader(span_from_strview(ubo.as_view()), Stage.Vertex), "a uniform buffer is not this pipeline"
+    0
+
+fn word_is(buf: [u8], n: i64, want: u32) -> bool
+    var at: i64 = 0
+    while at + 4 <= n
+        if endian_read_u32_le(buf, at) == want
+            return true
+        at += 4
+    false
+
+[[test]]
+fn test_set_layout_encodes_one_binding() -> i32
+    var buf: [256]u8 = [0; 256]
+    var binds: [1]SetBinding = [SetBinding { binding: 1u32, kind: 6u32, count: 1u32 }; 1]
+    let n: i64 = stage_set_layout(@buf, desc_set_layout_id(0), @binds)
+    assert n == 136, "one binding, and the allocator after it"
+    assert endian_read_u32_le(@buf, 36) == 72, "vkCreateDescriptorSetLayout"
+    assert endian_read_u32_le(@buf, 40) == 1, "the command asks for a reply"
+    assert endian_read_u32_le(@buf, 60) == 32, "VkDescriptorSetLayoutCreateInfo"
+    assert endian_read_u32_le(@buf, 76) == 1, "one binding"
+    assert endian_read_u64_le(@buf, 80) == 1, "the binding array is present"
+    assert endian_read_u32_le(@buf, 88) == 1, "binding number"
+    assert endian_read_u32_le(@buf, 92) == 6, "uniform buffer"
+    assert endian_read_u32_le(@buf, 96) == 1, "one descriptor"
+    assert endian_read_u32_le(@buf, 100) == 0x1f, "every graphics stage"
+    assert endian_read_u64_le(@buf, 104) == 0, "no immutable samplers"
+    assert endian_read_u64_le(@buf, 128) == desc_set_layout_id(0), "the layout id"
+    0
+
+[[test]]
+fn test_desc_pool_encodes_one_size() -> i32
+    var buf: [256]u8 = [0; 256]
+    var sizes: [1]PoolKind = [PoolKind { kind: 6u32, count: 4u32 }; 1]
+    let n: i64 = stage_desc_pool(@buf, 1, @sizes)
+    assert n == 124, "one pool size"
+    assert endian_read_u32_le(@buf, 36) == 74, "vkCreateDescriptorPool"
+    assert endian_read_u32_le(@buf, 60) == 33, "VkDescriptorPoolCreateInfo"
+    assert endian_read_u32_le(@buf, 76) == 1, "one set"
+    assert endian_read_u32_le(@buf, 80) == 1, "one pool size"
+    assert endian_read_u64_le(@buf, 84) == 1, "the size array is present"
+    assert endian_read_u32_le(@buf, 92) == 6, "uniform buffer"
+    assert endian_read_u32_le(@buf, 96) == 4, "four descriptors"
+    assert endian_read_u64_le(@buf, 116) == desc_pool_id(), "the pool id"
+    0
+
+[[test]]
+fn test_alloc_sets_names_one_set() -> i32
+    var buf: [256]u8 = [0; 256]
+    var layouts: [1]u64 = [desc_set_layout_id(0); 1]
+    var sets: [1]u64 = [desc_set_id(0); 1]
+    let n: i64 = stage_alloc_sets(@buf, @layouts, @sets)
+    assert n == 116, "one set"
+    assert endian_read_u32_le(@buf, 36) == 77, "vkAllocateDescriptorSets"
+    assert endian_read_u32_le(@buf, 60) == 34, "VkDescriptorSetAllocateInfo"
+    assert endian_read_u64_le(@buf, 72) == desc_pool_id(), "the pool"
+    assert endian_read_u32_le(@buf, 80) == 1, "one set"
+    assert endian_read_u64_le(@buf, 92) == desc_set_layout_id(0), "the layout"
+    assert endian_read_u64_le(@buf, 108) == desc_set_id(0), "the set id"
+    0
+
+[[test]]
+fn test_write_buffer_encodes_one_uniform() -> i32
+    var buf: [256]u8 = [0; 256]
+    let n: i64 = stage_write_buffer(@buf, desc_set_id(0), 1, 1, 6, 0x720)
+    assert n == 160, "one uniform write"
+    assert endian_read_u32_le(@buf, 36) == 79, "vkUpdateDescriptorSets"
+    assert endian_read_u32_le(@buf, 52) == 1, "one write"
+    assert endian_read_u64_le(@buf, 56) == 1, "the write array is present"
+    assert endian_read_u32_le(@buf, 64) == 35, "VkWriteDescriptorSet"
+    assert endian_read_u64_le(@buf, 68) == 0, "no pNext"
+    assert endian_read_u64_le(@buf, 76) == desc_set_id(0), "the set"
+    assert endian_read_u32_le(@buf, 84) == 1, "binding number"
+    assert endian_read_u32_le(@buf, 92) == 1, "one descriptor"
+    assert endian_read_u32_le(@buf, 96) == 6, "uniform buffer"
+    assert endian_read_u64_le(@buf, 100) == 0, "no image infos"
+    assert endian_read_u64_le(@buf, 108) == 1, "one buffer info"
+    assert endian_read_u64_le(@buf, 116) == 0x720, "the buffer"
+    assert endian_read_u64_le(@buf, 132) == 4096, "the whole block"
+    assert endian_read_u32_le(@buf, 148) == 0, "no copies"
+    0
+
+[[test]]
+fn test_layout_sets_names_one_set_and_a_push_range() -> i32
+    var buf: [256]u8 = [0; 256]
+    var layouts: [1]u64 = [desc_set_layout_id(0); 1]
+    let bare: i64 = stage_layout_sets(@buf, @layouts, false)
+    assert bare == 132, "one set and no push range"
+    assert endian_read_u32_le(@buf, 36) == 68, "vkCreatePipelineLayout"
+    assert endian_read_u32_le(@buf, 60) == 30, "VkPipelineLayoutCreateInfo"
+    assert endian_read_u32_le(@buf, 76) == 1, "one set layout"
+    assert endian_read_u64_le(@buf, 88) == desc_set_layout_id(0), "the set layout"
+    assert endian_read_u32_le(@buf, 96) == 0, "no push range"
+    assert endian_read_u64_le(@buf, 124) == 0x6a1, "the pipeline layout"
+    let pushed: i64 = stage_layout_sets(@buf, @layouts, true)
+    assert pushed == 144, "one set and a 128-byte push range"
+    assert endian_read_u32_le(@buf, 96) == 1, "one push range"
+    assert endian_read_u32_le(@buf, 108) == 0x1f, "every graphics stage"
+    assert endian_read_u32_le(@buf, 112) == 0, "push starts at zero"
+    assert endian_read_u32_le(@buf, 116) == 128, "128 bytes"
+    assert endian_read_u64_le(@buf, 136) == 0x6a1, "the pipeline layout still"
+    0
+
+[[test]]
+fn test_sampler_is_linear_clamp() -> i32
+    var buf: [256]u8 = [0; 256]
+    let n: i64 = stage_sampler(@buf)
+    assert n == 160, "the sampler create info"
+    assert endian_read_u32_le(@buf, 36) == 70, "vkCreateSampler"
+    assert endian_read_u32_le(@buf, 60) == 31, "VkSamplerCreateInfo"
+    assert endian_read_u32_le(@buf, 76) == 1, "linear mag filter"
+    assert endian_read_u32_le(@buf, 80) == 1, "linear min filter"
+    assert endian_read_u32_le(@buf, 88) == 2, "clamp to edge"
+    assert endian_read_u64_le(@buf, 152) == desc_sampler_id(), "the sampler id"
+    0
+
+[[test]]
+fn test_record_sets_binds_the_set() -> i32
+    var verts: [8]u8 = [1, 0, 0, 0, 2, 0, 0, 0]
+    var blocks: [1]u64 = [0x720; 1]
+    var sets: [1]u64 = [desc_set_id(0); 1]
+    var push: [128]u8 = [0; 128]
+    var buf: [2048]u8 = [0; 2048]
+    let n: i64 = stage_record_sets(@buf, @verts, 1, @blocks, @sets, @push)
+    assert n > 8, "the recorded commands fit"
+    assert endian_read_u32_le(@buf, 0) == 117, "vkCmdUpdateBuffer"
+    assert endian_read_u32_le(@buf, 4) == 0, "recording asks for no reply"
+    assert word_is(@buf, n, 103), "vkCmdBindDescriptorSets"
+    assert word_is(@buf, n, 132), "vkCmdPushConstants"
+    let quiet: i64 = stage_record_sets(@buf, @verts, 1, @blocks, @sets, span_empty<u8>())
+    assert quiet > 8, "a draw without push still records"
+    assert not word_is(@buf, quiet, 132), "no push command"
+    0
+
+[[test]]
+fn test_descriptors_ready_skips_hello_and_accepts_a_uniform() -> i32
+    let hello_vert: String = shader_file("hello_triangle/glsl/triangle.vert.spv")
+    let hello_frag: String = shader_file("hello_triangle/glsl/triangle.frag.spv")
+    assert hello_vert.len() > 20, "hello vertex is in the tree"
+    assert hello_frag.len() > 20, "hello fragment is in the tree"
+    assert not descriptors_ready(span_from_strview(hello_vert.as_view()), span_from_strview(hello_frag.as_view())), "hello binds nothing"
+    let ubo_vert: String = shader_file("dynamic_uniform_buffers/glsl/base.vert.spv")
+    let ubo_frag: String = shader_file("dynamic_uniform_buffers/glsl/base.frag.spv")
+    assert ubo_vert.len() > 20, "uniform vertex is in the tree"
+    assert ubo_frag.len() > 20, "uniform fragment is in the tree"
+    assert descriptors_ready(span_from_strview(ubo_vert.as_view()), span_from_strview(ubo_frag.as_view())), "the uniform buffer is filled and bound"
+    0
+
+[[test]]
+fn test_mesh_pipeline_fetches_the_normal() -> i32
+    var triangle: [8192]u8 = [0; 8192]
+    var mesh: [8192]u8 = [0; 8192]
+    let triangle_n: i64 = stage_pipeline(@triangle)
+    let mesh_n: i64 = stage_pipeline_mesh(@mesh)
+    assert triangle_n > 36, "the triangle pipeline fits"
+    assert mesh_n == triangle_n + 16, "the normal is one more vec3"
+    var found: bool = false
+    var at: i64 = 0
+    while at + 4 <= triangle_n
+        if endian_read_u32_le(@triangle, at) == 24 and endian_read_u32_le(@mesh, at) == 36
+            found = true
+        at += 4
+    assert found, "the mesh binding stride is 36"
+    assert endian_read_u32_le(@mesh, 36) == 65, "vkCreateGraphicsPipelines"
+    0
+
+[[test]]
+fn test_shader_module_fits_the_shared_fragment() -> i32
+    assert CMD_BYTES == 65536, "the draw command is one ring slot"
+    var wide: [33688]u8 = [0; 33688]
+    var narrow: [32768]u8 = [0; 32768]
+    assert stage_shader_module(@narrow, @wide, vertex_module_id()) == 0, "mobile_nerf does not fit a 32 KiB slot"
+    var code: [8452]u8 = [0; 8452]
+    var small: [8192]u8 = [0; 8192]
+    assert stage_shader_module(@small, @code, vertex_module_id()) == 0, "8192 bytes cannot hold the shared fragment"
+    var cmd: [CMD_BYTES]u8 = [0; CMD_BYTES]
+    let n: i64 = stage_shader_module(@cmd, @code, vertex_module_id())
+    assert n > 8452, "the shared fragment encodes in the draw command"
+    assert n <= CMD_BYTES, "the module stays inside one ring slot"
+    let wide_n: i64 = stage_shader_module(@cmd, @wide, vertex_module_id())
+    assert wide_n > 33688, "mobile_nerf encodes in the 64 KiB slot"
+    assert wide_n <= CMD_BYTES, "mobile_nerf stays inside one ring slot"
+    0
+
+[[test]]
+fn test_compute_pipeline_is_command_66() -> i32
+    var plain: [1024]u8 = [0; 1024]
+    var spec: [1024]u8 = [0; 1024]
+    let plain_n: i64 = stage_compute_pipeline(@plain, false)
+    let spec_n: i64 = stage_compute_pipeline(@spec, true)
+    assert plain_n > 36, "the compute pipeline fits"
+    assert spec_n > plain_n, "the specialization constant is in the command"
+    assert endian_read_u32_le(@plain, 36) == 66, "vkCreateComputePipelines"
+    assert endian_read_u32_le(@spec, 36) == 66, "the specialized pipeline is the same command"
+    var saw_stage: bool = false
+    var at: i64 = 0
+    while at + 4 <= plain_n
+        if endian_read_u32_le(@plain, at) == 0x20
+            saw_stage = true
+        at += 4
+    assert saw_stage, "the stage is compute"
+    0
+
+[[test]]
+fn test_dispatch_records_groups_and_a_storage_copy() -> i32
+    var buf: [512]u8 = [0; 512]
+    let bare: i64 = stage_record_dispatch(@buf, span_empty<u64>(), span_empty<u64>(), span_empty<u64>(), span_empty<u8>(), 0, 0, 0, 0)
+    assert bare > 16, "a dispatch with no descriptors fits"
+    var found: bool = false
+    var at: i64 = 0
+    while at + 24 <= bare
+        if endian_read_u32_le(@buf, at) == 110 and endian_read_u64_le(@buf, at + 8) == 0x6d1
+            assert endian_read_u32_le(@buf, at + 16) == 1, "a zero group count dispatches once"
+            assert endian_read_u32_le(@buf, at + 20) == 1, "y is one"
+            found = true
+        at += 4
+    assert found, "vkCmdDispatch"
+    var blocks: [1]u64 = [0x720]
+    var sets: [1]u64 = [0x711]
+    let full: i64 = stage_record_dispatch(@buf, @blocks, span_empty<u64>(), @sets, span_empty<u8>(), 2, 3, 4, 0x720)
+    assert full > bare, "the storage copy lengthens the command"
+    var copied: bool = false
+    var scan: i64 = 0
+    while scan + 4 <= full
+        if endian_read_u32_le(@buf, scan) == 115
+            copied = true
+        scan += 4
+    assert copied, "vkCmdCopyBufferToImage"
+    0
+
+# The copy of the storage buffer has to wait for the compute shader.
+# 0x20 is VK_SHADER_STAGE_COMPUTE_BIT, which as a pipeline stage is
+# tessellation control, so a barrier that names it does not order the dispatch.
+# 0x800 is VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT. 0x40 is shader-write.
+# 0x60 is shader read and write. 0x8 is uniform-read, and it is not a storage access.
+[[test]]
+fn test_storage_copy_waits_for_the_compute_shader() -> i32
+    var buf: [1024]u8 = [0; 1024]
+    var blocks: [1]u64 = [0x720]
+    let n: i64 = stage_record_dispatch(@buf, @blocks, span_empty<u64>(), span_empty<u64>(), span_empty<u8>(), 1, 1, 1, 0x720)
+    assert n > 32, "the dispatch and the copy fit"
+    var saw_upload: bool = false
+    var saw_store: bool = false
+    var at: i64 = 0
+    while at + 68 <= n
+        if endian_read_u32_le(@buf, at) == 126
+            let src: u32 = endian_read_u32_le(@buf, at + 16)
+            let dst: u32 = endian_read_u32_le(@buf, at + 20)
+            if src == 0x1000
+                saw_upload = true
+                assert dst == 0x800, "the fill is visible to the compute shader"
+                assert endian_read_u32_le(@buf, at + 68) == 0x60, "storage uses shader read and write"
+            if dst == 0x1000
+                saw_store = true
+                assert src == 0x800, "the copy waits for the compute shader"
+                assert (endian_read_u32_le(@buf, at + 64) & 0x40) != 0, "the copy sees shader writes"
+        at += 4
+    assert saw_upload, "the fill barrier"
+    assert saw_store, "the copy barrier"
+    0
+
+# Compute is not one of the graphics stages. 0x1f hides the bindings from the shader.
+[[test]]
+fn test_compute_set_layout_is_visible_to_compute() -> i32
+    var buf: [256]u8 = [0; 256]
+    var binds: [1]SetBinding = [SetBinding { binding: 1u32, kind: 6u32, count: 1u32 }; 1]
+    let n: i64 = stage_compute_set_layout(@buf, 0x701, @binds)
+    assert n > 100, "the compute layout fits"
+    assert endian_read_u32_le(@buf, 100) == 0x20, "the compute stage can read the uniform"
+    0
+
+# A uniform buffer is not a storage buffer. Shader-write on it is not an access.
+[[test]]
+fn test_uniform_barrier_is_only_uniform_read() -> i32
+    var buf: [1024]u8 = [0; 1024]
+    var uniforms: [1]u64 = [0x721]
+    let n: i64 = stage_record_dispatch(@buf, span_empty<u64>(), @uniforms, span_empty<u64>(), span_empty<u8>(), 1, 1, 1, 0)
+    assert n > 32, "the uniform barrier fits"
+    var saw: bool = false
+    var at: i64 = 0
+    while at + 68 <= n
+        if endian_read_u32_le(@buf, at) == 126 and endian_read_u32_le(@buf, at + 16) == 0x1000
+            saw = true
+            assert endian_read_u32_le(@buf, at + 20) == 0x800, "the fill is visible to the compute shader"
+            assert endian_read_u32_le(@buf, at + 68) == 0x8, "a uniform is read, not written"
+        at += 4
+    assert saw, "the uniform barrier"
+    0
+
+[[test]]
+fn test_compute_plan_accepts_the_nbody_integrate_shader() -> i32
+    let code: String = shader_file("compute_nbody/glsl/particle_integrate.comp.spv")
+    assert code.len() > 20, "the integrate shader is in the tree"
+    assert compute_ready(span_from_strview(code.as_view())), "integrate's buffers are ones this encoder fills"
+    0
+
+[[test]]
+fn test_later_shader_pairs_are_kept() -> i32
+    var list: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    var first: [4]u8 = [0x03, 0x02, 0x23, 0x07]
+    var second: [8]u8 = [0x03, 0x02, 0x23, 0x07, 1, 0, 0, 0]
+    assert remember_module(@&list, @first), "the first module is kept"
+    assert remember_module(@&list, @second), "a later module is kept"
+    assert list.len == 2, "both modules"
+    assert list[1].len == 8, "the second module is the later shader"
+    var extra: i64 = 0
+    while extra < 8
+        assert remember_module(@&list, @first), "a module past the cap is ignored"
+        extra += 1
+    assert list.len == 8, "eight modules is the draw limit"
+    var odd: [2]u8 = [1, 2]
+    assert not remember_module(@&list, @odd), "a short blob is not a module"
+    0
+
+[[test]]
+fn test_descriptor_heap_push_is_a_zero_index() -> i32
+    assert push_bits("descriptor_heap", 2, 0) == 0, "samplerIndex"
+    assert push_bits("descriptor_heap", 2, 4) == 0, "frameIndex"
+    assert push_bits("instancing", 2, 0) == 4, "an integer push stays a count"
+    0
+
+# The first pair of these samples is a depth or instance pass. The color
+# picture is a later pair, and that pair has to be one this encoder can submit.
+[[test]]
+fn test_clear_samples_have_a_later_pair_this_encoder_can_draw() -> i32
+    let planet_vert: String = shader_file("instancing/glsl/planet.vert.spv")
+    let planet_frag: String = shader_file("instancing/glsl/planet.frag.spv")
+    assert planet_vert.len() > 20, "planet vertex is in the tree"
+    assert descriptors_ready(span_from_strview(planet_vert.as_view()), span_from_strview(planet_frag.as_view())), "planet is a later instancing pair"
+    let star_vert: String = shader_file("instancing/glsl/starfield.vert.spv")
+    let star_frag: String = shader_file("instancing/glsl/starfield.frag.spv")
+    assert fixed_triangle_shader(span_from_strview(star_vert.as_view()), Stage.Vertex), "starfield vertex has no descriptors"
+    assert fixed_triangle_shader(span_from_strview(star_frag.as_view()), Stage.Fragment), "starfield fragment has no descriptors"
+    let sky_vert: String = shader_file("terrain_tessellation/glsl/skysphere.vert.spv")
+    let sky_frag: String = shader_file("terrain_tessellation/glsl/skysphere.frag.spv")
+    assert descriptors_ready(span_from_strview(sky_vert.as_view()), span_from_strview(sky_frag.as_view())), "the skysphere is the terrain color pair"
+    let shadow_vert: String = shader_file("shadows/main.vert.spv")
+    let shadow_frag: String = shader_file("shadows/main.frag.spv")
+    assert descriptors_ready(span_from_strview(shadow_vert.as_view()), span_from_strview(shadow_frag.as_view())), "the shadow color pass"
+    let model_vert: String = shader_file("render_octomap/glsl/gltf.vert.spv")
+    let model_frag: String = shader_file("render_octomap/glsl/gltf.frag.spv")
+    assert descriptors_ready(span_from_strview(model_vert.as_view()), span_from_strview(model_frag.as_view())), "the octomap model"
+    let heap_vert: String = shader_file("descriptor_heap/glsl/cube.vert.spv")
+    let heap_frag: String = shader_file("descriptor_heap/glsl/cube.frag.spv")
+    assert descriptors_ready(span_from_strview(heap_vert.as_view()), span_from_strview(heap_frag.as_view())), "the heap cube"
+    0
+
+# The first u32 equal to `want`, or -1. Pipeline sTypes are four-byte aligned.
+fn first_u32(buf: [u8], n: i64, want: u32) -> i64
+    var at: i64 = 0
+    while at + 4 <= n
+        if endian_read_u32_le(buf, at) == want
+            return at
+        at += 4
+    -1
+
+# Tessellation is a second device. The ordinary create stays 228 bytes.
+[[test]]
+fn test_tessellation_device_enables_only_that_feature() -> i32
+    var buf: [512]u8 = [0; 512]
+    let n: i64 = stage_device_tessellation(@buf, 0)
+    assert n == 448, "features lengthen vkCreateDevice"
+    assert endian_read_u32_le(@buf, 36) == 11, "vkCreateDevice"
+    assert endian_read_u32_le(@buf, 204) == 0, "robustBufferAccess stays off"
+    assert endian_read_u32_le(@buf, 224) == 1, "tessellationShader"
+    assert endian_read_u64_le(@buf, 440) == 0x501, "the guest device id"
+    0
+
+# A patch pipeline names the tessellation state. A triangle list does not.
+[[test]]
+fn test_patch_pipeline_sets_three_control_points() -> i32
+    var triangle: [8192]u8 = [0; 8192]
+    var patch: [8192]u8 = [0; 8192]
+    let triangle_n: i64 = stage_pipeline(@triangle)
+    let patch_n: i64 = stage_pipeline_patch(@patch, 3)
+    assert triangle_n > 36, "the triangle pipeline fits"
+    assert patch_n > triangle_n, "control and evaluation stages lengthen the pipeline"
+    assert stage_pipeline_patch(@patch, 0) == 0, "zero control points is not a patch"
+    assert stage_pipeline_patch(@patch, 33) == 0, "thirty-three control points is not a patch"
+    let asm_at: i64 = first_u32(@triangle, triangle_n, 20)
+    assert asm_at >= 0, "input assembly is present"
+    assert endian_read_u32_le(@triangle, asm_at + 16) == 3, "a triangle list"
+    let patch_asm: i64 = first_u32(@patch, patch_n, 20)
+    assert patch_asm >= 0, "the patch pipeline has input assembly"
+    assert endian_read_u32_le(@patch, patch_asm + 16) == 10, "a patch list"
+    assert first_u32(@triangle, triangle_n, 21) < 0, "a triangle list has no tessellation state"
+    let tess_at: i64 = first_u32(@patch, patch_n, 21)
+    assert tess_at >= 0, "tessellation state is present"
+    assert endian_read_u32_le(@patch, tess_at + 16) == 3, "three control points"
+    0
+
+# Three input attachments add their descriptors to the simple color pass.
+[[test]]
+fn test_input_pass_adds_three_attachments() -> i32
+    var simple: [1024]u8 = [0; 1024]
+    var inputs: [2048]u8 = [0; 2048]
+    let simple_n: i64 = stage_pass(@simple)
+    let input_n: i64 = stage_pass_inputs(@inputs, 3)
+    assert simple_n > 36, "the color pass fits"
+    assert input_n == simple_n + 188, "three attachments, their refs, and two dependencies"
+    assert endian_read_u32_le(@inputs, 36) == 82, "vkCreateRenderPass"
+    assert stage_pass_inputs(@inputs, 0) == 0, "no input attachments"
+    assert stage_pass_inputs(@inputs, 4) == 0, "four input attachments do not fit"
+    0
+
+# The composition light is one std140 record. A 4096-byte range would shade the zeros after it.
+[[test]]
+fn test_light_range_is_one_record() -> i32
+    var buf: [256]u8 = [0; 256]
+    let n: i64 = stage_write_buffer_range(@buf, desc_set_id(0), 3, 1, 7, 0x720, 32)
+    assert n == 160, "one storage write"
+    assert endian_read_u64_le(@buf, 132) == 32, "thirty-two bytes is one light"
+    assert light_word(0) == 0, "position x"
+    assert light_word(8) == 0x3f800000, "position z"
+    assert light_word(28) == 0x40800000, "radius 4"
+    0
+
+# composition is an input-attachment pass. The default descriptor plan refuses it.
+[[test]]
+fn test_composition_inputs_encode_and_the_default_plan_refuses_them() -> i32
+    let vert: String = shader_file("dynamic_rendering_local_read/glsl/composition.vert.spv")
+    let frag: String = shader_file("dynamic_rendering_local_read/glsl/composition.frag.spv")
+    assert vert.len() > 20, "composition vertex is in the tree"
+    assert frag.len() > 20, "composition fragment is in the tree"
+    assert not descriptors_ready(span_from_strview(vert.as_view()), span_from_strview(frag.as_view())), "input attachments are not the default plan"
+    assert input_descriptors_ready(span_from_strview(vert.as_view()), span_from_strview(frag.as_view())), "the input plan accepts them"
+    assert input_binding_count(span_from_strview(vert.as_view()), span_from_strview(frag.as_view())) == 4, "three inputs and the light buffer"
+    0
+
+# The tessellation factor is a second uniform. Vertex and fragment alone do not name it.
+[[test]]
+fn test_patch_control_stages_share_two_uniforms() -> i32
+    let vert: String = shader_file("patch_control_points/glsl/tess.vert.spv")
+    let ctrl: String = shader_file("patch_control_points/glsl/tess.tesc.spv")
+    let eval: String = shader_file("patch_control_points/glsl/tess.tese.spv")
+    let frag: String = shader_file("patch_control_points/glsl/tess.frag.spv")
+    assert vert.len() > 20, "tess vertex is in the tree"
+    assert ctrl.len() > 20, "tess control is in the tree"
+    assert eval.len() > 20, "tess evaluation is in the tree"
+    assert frag.len() > 20, "tess fragment is in the tree"
+    assert tess_binding_count(span_from_strview(vert.as_view()), span_from_strview(ctrl.as_view()), span_from_strview(eval.as_view()), span_from_strview(frag.as_view())) == 2, "the matrix block and the tessellation factor"
+    0
+
+# A plain sample has no shader. Compute finishes only after its dispatch.
+# A graphics sample with no frame stays undrawn.
+[[test]]
+fn test_plain_and_ran_compute_finish_without_a_frame() -> i32
+    assert finishes_without_frame(SampleKind.Plain, false), "plain has no shader"
+    assert finishes_without_frame(SampleKind.Compute, true), "the compute shader was submitted"
+    assert not finishes_without_frame(SampleKind.Compute, false), "compute with no dispatch stays undrawn"
+    assert not finishes_without_frame(SampleKind.Graphics, true), "graphics needs a frame"
+    assert not finishes_without_frame(SampleKind.Mixed, true), "mixed needs a frame"
+    assert not finishes_without_frame(SampleKind.Ray, false), "ray needs a frame"
+    assert not finishes_without_frame(SampleKind.Mesh, false), "mesh needs a frame"
+    0
+
+# A physical-address vertex shader is not the empty triangle pipeline.
+[[test]]
+fn test_physical_pointer_vertex_is_not_a_fixed_triangle() -> i32
+    let address: String = shader_file("buffer_device_address/glsl/render.vert.spv")
+    let fault: String = shader_file("device_fault/glsl/render.vert.spv")
+    let frag: String = shader_file("buffer_device_address/glsl/render.frag.spv")
+    assert address.len() > 20, "the address vertex shader is in the tree"
+    assert fault.len() > 20, "the fault vertex shader is in the tree"
+    assert frag.len() > 20, "the address fragment shader is in the tree"
+    assert not fixed_triangle_shader(span_from_strview(address.as_view()), Stage.Vertex), "buffer device address is not the empty pipeline"
+    assert not fixed_triangle_shader(span_from_strview(fault.as_view()), Stage.Vertex), "device fault is not the empty pipeline"
+    assert not descriptors_ready(span_from_strview(address.as_view()), span_from_strview(frag.as_view())), "the address pair is not submitted"
+    0
+
+# The address cull runs only after the encodable cull. Tensor stays refused.
+[[test]]
+fn test_address_cull_is_skipped_only_after_a_dispatch() -> i32
+    let cull: String = shader_file("multi_draw_indirect/cull.comp.spv")
+    let address: String = shader_file("multi_draw_indirect/cull_address.comp.spv")
+    let update: String = shader_file("buffer_device_address/glsl/update_vbo.comp.spv")
+    let tensor: String = shader_file("tensor_and_data_graph/glsl/visualization_two_tensors.comp.spv")
+    let binary: String = shader_file("pipeline_binary/glsl/binary_demo.comp.spv")
+    let relaxed: String = shader_file("shader_relaxed_extended_instruction/hlsl/relaxed_demo.comp.spv")
+    assert cull.len() > 20, "the cull shader is in the tree"
+    assert address.len() > 20, "the address cull is in the tree"
+    assert update.len() > 20, "the address update shader is in the tree"
+    assert tensor.len() > 20, "the tensor shader is in the tree"
+    assert binary.len() > 20, "the pipeline binary shader is in the tree"
+    assert relaxed.len() > 20, "the relaxed shader is in the tree"
+    assert compute_step("multi_draw_indirect", false, span_from_strview(cull.as_view())) == ComputeStep.Dispatch, "the first cull encodes"
+    assert compute_step("multi_draw_indirect", false, span_from_strview(address.as_view())) == ComputeStep.Refuse, "the address cull is not the first shader"
+    assert compute_step("multi_draw_indirect", true, span_from_strview(address.as_view())) == ComputeStep.Skip, "the address cull is skipped after the first dispatch"
+    assert compute_step("buffer_device_address", true, span_from_strview(update.as_view())) == ComputeStep.Dispatch, "the address update dispatches on its own device"
+    assert compute_step("tensor_and_data_graph", true, span_from_strview(tensor.as_view())) == ComputeStep.Dispatch, "the tensor shader is dispatched"
+    assert compute_step("pipeline_binary", false, span_from_strview(binary.as_view())) == ComputeStep.Dispatch, "the binary shader has no bindings and still dispatches"
+    assert compute_step("shader_relaxed_extended_instruction", false, span_from_strview(relaxed.as_view())) == ComputeStep.Dispatch, "the relaxed shader dispatches"
+    let draw_vert: String = shader_file("multi_draw_indirect/multi_draw_indirect.vert.spv")
+    let draw_frag: String = shader_file("multi_draw_indirect/multi_draw_indirect.frag.spv")
+    let indexed: String = shader_file("descriptor_indexing/glsl/nonuniform-quads.frag.spv")
+    let indexed_vert: String = shader_file("descriptor_indexing/glsl/nonuniform-quads.vert.spv")
+    assert draw_vert.len() > 20, "the indirect vertex shader is in the tree"
+    assert draw_frag.len() > 20, "the indirect fragment shader is in the tree"
+    assert indexed.len() > 20, "the indexing fragment shader is in the tree"
+    assert not descriptors_ready(span_from_strview(draw_vert.as_view()), span_from_strview(draw_frag.as_view())), "225 images are above the default cap"
+    assert long_descriptors_ready(span_from_strview(draw_vert.as_view()), span_from_strview(draw_frag.as_view())), "the indirect draw's fixed array encodes"
+    assert not long_descriptors_ready(span_from_strview(indexed_vert.as_view()), span_from_strview(indexed.as_view())), "a runtime array stays refused"
+    assert sample_allows_long_descriptors("multi_draw_indirect"), "this sample uses the long array"
+    assert not sample_allows_long_descriptors("descriptor_indexing"), "indexing stays on the short cap"
+    var image_buf: [8192]u8 = [0; 8192]
+    let one: i64 = stage_write_image(@image_buf, 0x711, 1, 1, 1, 0x741, 0x751, 5)
+    let many: i64 = stage_write_image(@image_buf, 0x711, 1, 225, 1, 0x741, 0x751, 5)
+    assert one > 0, "one image info encodes"
+    assert many == one + 224 * 20, "each extra image info is one sampler, view, and layout"
+    assert endian_read_u32_le(@image_buf, 92) == 225, "the write names all 225 descriptors"
+    assert stage_write_image(@image_buf, 0x711, 1, 256, 1, 0x741, 0x751, 5) == 0, "256 descriptors do not fit"
+    0
+
+# True when the staged shader-module command carries capability `cap`.
+fn staged_has_capability(buf: [u8], cap: u32) -> bool
+    if buf.len < 100
+        return false
+    let code_bytes: i64 = endian_read_u64_le(buf, 76) as i64
+    if code_bytes < 20 or 92 + code_bytes > buf.len
+        return false
+    var at: i64 = 92 + 20
+    let end: i64 = 92 + code_bytes
+    while at + 8 <= end
+        let word: u32 = endian_read_u32_le(buf, at)
+        let count: i64 = (word >> 16) as i64
+        let op: u32 = word & 0xffffu32
+        if count < 1 or at + count * 4 > end
+            return false
+        if op == 17u32 and endian_read_u32_le(buf, at + 4) == cap
+            return true
+        at = at + count * 4
+    false
+
+# True when the staged shader-module payload is `code`, byte for byte.
+fn staged_matches_file(buf: [u8], code: [u8]) -> bool
+    let n: i64 = code.len
+    if n < 4 or 92 + n > buf.len
+        return false
+    if endian_read_u64_le(buf, 76) != n as u64
+        return false
+    var i: i64 = 0
+    while i < n
+        if buf.get(92 + i) != code.get(i)
+            return false
+        i += 1
+    true
+
+# Tensor and invocation reorder are staged as their own SPIR-V modules.
+[[test]]
+fn test_tensor_and_reorder_modules_are_staged() -> i32
+    let tensor: String = shader_file("tensor_and_data_graph/glsl/visualization_two_tensors.comp.spv")
+    let reorder: String = shader_file("ray_tracing_invocation_reorder/slang/raygen.rgen.spv")
+    let hello: String = shader_file("hello_triangle/glsl/triangle.vert.spv")
+    assert tensor.len() > 20, "the tensor shader is in the tree"
+    assert reorder.len() > 20, "the reorder raygen is in the tree"
+    assert hello.len() > 20, "hello is in the tree"
+    match module_refusal(span_from_strview(tensor.as_view()))
+        Some(_) =>
+            assert false, "the tensor shader is staged"
+        None => pass
+    match module_refusal(span_from_strview(reorder.as_view()))
+        Some(_) =>
+            assert false, "the reorder shader is staged"
+        None => pass
+    match module_refusal(span_from_strview(hello.as_view()))
+        Some(_) =>
+            assert false, "hello is created"
+        None => pass
+    var tensor_buf: [16384]u8 = [0; 16384]
+    var reorder_buf: [16384]u8 = [0; 16384]
+    let tensor_n: i64 = stage_shader_module(@tensor_buf, span_from_strview(tensor.as_view()), 0x681u64)
+    let reorder_n: i64 = stage_shader_module(@reorder_buf, span_from_strview(reorder.as_view()), 0x681u64)
+    assert tensor_n > 92, "the tensor module command fits"
+    assert reorder_n > 92, "the reorder module command fits"
+    assert endian_read_u32_le(@tensor_buf, 92) == 0x07230203u32, "the tensor magic is the file"
+    assert endian_read_u32_le(@reorder_buf, 92) == 0x07230203u32, "the reorder magic is the file"
+    assert staged_has_capability(@tensor_buf, 4174u32), "TensorsARM is in the staged module"
+    assert staged_has_capability(@reorder_buf, 5383u32), "ShaderInvocationReorderNV is in the staged module"
+    assert endian_read_u64_le(@tensor_buf, 76) == tensor.len() as u64, "the tensor byte count is the file"
+    assert endian_read_u64_le(@reorder_buf, 76) == reorder.len() as u64, "the reorder byte count is the file"
+    assert staged_matches_file(@tensor_buf, span_from_strview(tensor.as_view())), "the tensor words are the file"
+    assert staged_matches_file(@reorder_buf, span_from_strview(reorder.as_view())), "the reorder words are the file"
+    assert not staged_matches_file(@tensor_buf, span_from_strview(hello.as_view())), "hello is not the tensor module"
+    assert sample_binds_extended_scene("ray_tracing_invocation_reorder"), "reorder closest-hit reads the extended scene"
+    assert sample_binds_extended_scene("ray_tracing_extended"), "extended closest-hit reads the extended scene"
+    assert not sample_binds_extended_scene("ray_tracing_basic"), "the basic trace keeps the three bindings"
+    0
+
+# The geometry-shader sample's raster pairs encode. The mesh stage is recorded
+# so those pairs are reached. The mesh-only draw is still absent.
+[[test]]
+fn test_gshader_raster_pairs_encode_and_the_mesh_stage_is_recorded() -> i32
+    let main_vert: String = shader_file("gshader_to_mshader/glsl/gshader_to_mshader.vert.spv")
+    let main_frag: String = shader_file("gshader_to_mshader/glsl/gshader_to_mshader.frag.spv")
+    let base_vert: String = shader_file("gshader_to_mshader/glsl/gshader_to_mshader_base.vert.spv")
+    let base_frag: String = shader_file("gshader_to_mshader/glsl/gshader_to_mshader_base.frag.spv")
+    assert main_vert.len() > 20, "the geometry vertex shader is in the tree"
+    assert main_frag.len() > 20, "the geometry fragment shader is in the tree"
+    assert base_vert.len() > 20, "the base vertex shader is in the tree"
+    assert base_frag.len() > 20, "the base fragment shader is in the tree"
+    assert descriptors_ready(span_from_strview(main_vert.as_view()), span_from_strview(main_frag.as_view())), "the lit pair encodes"
+    assert fixed_triangle_shader(span_from_strview(base_vert.as_view()), Stage.Vertex), "the base vertex has no descriptors"
+    assert fixed_triangle_shader(span_from_strview(base_frag.as_view()), Stage.Fragment), "the base fragment has no descriptors"
+    assert mesh_stage_records(0), "a mesh handle lets the raster pair continue"
+    assert not mesh_stage_records(-1), "a missing mesh handle is incomplete"
+    0
+
+# The two single-pair gbuffer samples bind a cube. Every other sample keeps the flat image.
+[[test]]
+fn test_gbuffer_cube_encodes_six_layers_and_stays_off_for_other_samples() -> i32
+    let dyn_vert: String = shader_file("dynamic_rendering/glsl/gbuffer.vert.spv")
+    let dyn_frag: String = shader_file("dynamic_rendering/glsl/gbuffer.frag.spv")
+    let state_vert: String = shader_file("vertex_dynamic_state/glsl/gbuffer.vert.spv")
+    let state_frag: String = shader_file("vertex_dynamic_state/glsl/gbuffer.frag.spv")
+    assert dyn_vert.len() > 20, "dynamic rendering vertex shader is in the tree"
+    assert dyn_frag.len() > 20, "dynamic rendering fragment shader is in the tree"
+    assert state_vert.len() > 20, "vertex dynamic state vertex shader is in the tree"
+    assert state_frag.len() > 20, "vertex dynamic state fragment shader is in the tree"
+    assert not descriptors_ready(span_from_strview(dyn_vert.as_view()), span_from_strview(dyn_frag.as_view())), "a cube stays off the default path"
+    assert cube_descriptors_ready(span_from_strview(dyn_vert.as_view()), span_from_strview(dyn_frag.as_view())), "dynamic rendering's cube encodes"
+    assert cube_descriptors_ready(span_from_strview(state_vert.as_view()), span_from_strview(state_frag.as_view())), "vertex dynamic state's cube encodes"
+    assert sample_allows_cube("dynamic_rendering"), "dynamic rendering is one cube pair"
+    assert sample_allows_cube("vertex_dynamic_state"), "vertex dynamic state is one cube pair"
+    assert not sample_allows_cube("hdr"), "hdr paints a later pair"
+    assert not sample_allows_cube("extended_dynamic_state2"), "the background cube is not the pair that paints"
+    assert not sample_allows_cube("hello_triangle"), "hello has no cube"
+    var flat_img: [1024]u8 = [0; 1024]
+    var cube_img: [1024]u8 = [0; 1024]
+    let flat_n: i64 = stage_image_id(@flat_img, 0x7f1, 4, 4, 0x0040_0004)
+    let cube_n: i64 = stage_image_cube(@cube_img, 0x7f1, 4, 4, 0x0040_0004)
+    assert flat_n > 0, "the flat image encodes"
+    assert cube_n == flat_n, "a cube image is the same command with two fields changed"
+    var diffs: i64 = 0
+    var flags_at: i64 = -1
+    var layers_at: i64 = -1
+    var word: i64 = 0
+    while word + 4 <= flat_n
+        let left: u32 = endian_read_u32_le(@flat_img, word)
+        let right: u32 = endian_read_u32_le(@cube_img, word)
+        if left != right
+            diffs += 1
+            if left == 0 and right == 0x10
+                flags_at = word
+            if left == 1 and right == 6
+                layers_at = word
+        word += 4
+    assert diffs == 2, "only the cube flag and the layer count change"
+    assert flags_at >= 0, "cube-compatible is set"
+    assert layers_at == flags_at + 28, "array layers sit seven words after the flags"
+    var flat_view: [1024]u8 = [0; 1024]
+    var cube_view: [1024]u8 = [0; 1024]
+    let view_n: i64 = stage_view_id(@flat_view, 0x7f1, 0x7f3)
+    let cube_view_n: i64 = stage_view_cube(@cube_view, 0x7f1, 0x7f3)
+    assert view_n > 0, "the flat view encodes"
+    assert cube_view_n == view_n, "a cube view is the same command with two fields changed"
+    diffs = 0
+    var type_at: i64 = -1
+    layers_at = -1
+    word = 0
+    while word + 4 <= view_n
+        let left_view: u32 = endian_read_u32_le(@flat_view, word)
+        let right_view: u32 = endian_read_u32_le(@cube_view, word)
+        if left_view != right_view
+            diffs += 1
+            if left_view == 1 and right_view == 3
+                type_at = word
+            if left_view == 1 and right_view == 6
+                layers_at = word
+        word += 4
+    assert diffs == 2, "only the view type and the layer count change"
+    assert type_at >= 0, "the view type is cube"
+    assert layers_at == type_at + 40, "the cube view covers six layers"
+    var one_fill: [2048]u8 = [0; 2048]
+    var six_fill: [2048]u8 = [0; 2048]
+    let one_n: i64 = stage_fill(@one_fill, 0x7f1, 4, 255, 255, 255, 255)
+    let six_n: i64 = stage_fill_layers(@six_fill, 0x7f1, 4, 6, 255, 255, 255, 255)
+    assert one_n > 0, "one face encodes"
+    assert six_n == one_n + 5 * 4 * 4 * 4, "five more faces of opaque white"
+    assert endian_read_u32_le(@six_fill, six_n - 28) == 6, "the copy covers six layers"
+    assert stage_fill_layers(@six_fill, 0x7f1, 0, 6, 255, 255, 255, 255) == 0, "a zero side is refused"
+    assert stage_fill_layers(@six_fill, 0x7f1, 4, 7, 255, 255, 255, 255) == 0, "a seventh face is refused"
+    var one_barrier: [512]u8 = [0; 512]
+    var six_barrier: [512]u8 = [0; 512]
+    let barrier_n: i64 = stage_transition(@one_barrier, 0x7f1, 0, 5)
+    let six_barrier_n: i64 = stage_transition_layers(@six_barrier, 0x7f1, 0, 5, 6)
+    assert barrier_n > 0, "one layer transitions"
+    assert six_barrier_n == barrier_n, "the layer count is one word"
+    diffs = 0
+    word = 0
+    while word + 4 <= barrier_n
+        if endian_read_u32_le(@one_barrier, word) != endian_read_u32_le(@six_barrier, word)
+            diffs += 1
+            assert endian_read_u32_le(@six_barrier, word) == 6, "the transition covers six layers"
+        word += 4
+    assert diffs == 1, "only the layer count changes"
+    assert stage_transition_layers(@six_barrier, 0x7f1, 0, 5, 0) == 0, "zero layers are refused"
+    0
+
+# buffer_device_address and device_fault query a real device address.
+# The default device stays without that feature. The fault flag stays clear.
+[[test]]
+fn test_address_device_queries_a_pointer_and_leaves_the_default_device() -> i32
+    var ordinary: [1024]u8 = [0; 1024]
+    var addressed: [1024]u8 = [0; 1024]
+    let ordinary_n: i64 = stage_device_command(@ordinary, 0)
+    let addressed_n: i64 = stage_device_address(@addressed, 0)
+    assert ordinary_n == 228, "the default device is unchanged"
+    assert addressed_n == 472, "address features and shaderInt64 lengthen the command"
+    assert endian_read_u32_le(@addressed, 72) == 1000270000, "host image copy stays on the chain"
+    assert endian_read_u64_le(@addressed, 76) == 1, "the address struct is the host-copy pNext"
+    assert endian_read_u32_le(@addressed, 84) == 1000257000, "buffer device address features"
+    assert endian_read_u64_le(@addressed, 88) == 0, "the address struct ends the chain"
+    assert endian_read_u32_le(@addressed, 96) == 1, "bufferDeviceAddress is enabled"
+    assert endian_read_u32_le(@addressed, 100) == 0, "capture replay stays off"
+    assert endian_read_u32_le(@addressed, 104) == 0, "multi-device stays off"
+    assert endian_read_u32_le(@addressed, 108) == 1, "hostImageCopy stays enabled"
+    assert endian_read_u32_le(@addressed, addressed_n - 244 + 20) == 0, "tessellation stays off"
+    assert endian_read_u32_le(@addressed, addressed_n - 244 + 160) == 1, "shaderInt64 is feature 40"
+    assert endian_read_u64_le(@addressed, addressed_n - 8) == 0x501, "the guest device id"
+    var plain_mem: [512]u8 = [0; 512]
+    var addr_mem: [512]u8 = [0; 512]
+    let plain_n: i64 = stage_memory(@plain_mem, 0x802, 512, 0)
+    let addr_n: i64 = stage_memory_address(@addr_mem, 0x802, 512, 0)
+    assert plain_n > 0, "an ordinary allocation encodes"
+    assert addr_n == plain_n + 20, "the allocate-flags chain is twenty bytes"
+    assert endian_read_u32_le(@addr_mem, 72) == 1000060000, "memory allocate flags"
+    assert endian_read_u32_le(@addr_mem, 84) == 2, "the device-address allocate bit"
+    var query: [256]u8 = [0; 256]
+    let query_n: i64 = stage_buffer_address(@query, address_refs_id())
+    assert query_n == 80, "set-reply plus vkGetBufferDeviceAddress"
+    assert endian_read_u32_le(@query, 36) == 175, "vkGetBufferDeviceAddress"
+    assert endian_read_u32_le(@query, 60) == 1000244001, "buffer device address info"
+    assert endian_read_u64_le(@query, 72) == address_refs_id(), "the pointer-array buffer"
+    var reply: [16]u8 = [0; 16]
+    endian_write_u32_le(@reply, 0, 175)
+    endian_write_u64_le(@reply, 4, 0x10000abc0)
+    match address_from_reply(@reply)
+        Some(addr) =>
+            assert addr == 0x10000abc0, "the reply address"
+        None =>
+            assert false, "a non-zero address parses"
+    endian_write_u64_le(@reply, 4, 0)
+    assert address_from_reply(@reply).is_none(), "a zero address is refused"
+    assert address_refs_word(0x10000abc0, 0) == 0x0000abc0, "slot 0 low half"
+    assert address_refs_word(0x10000abc0, 4) == 1, "slot 0 high half"
+    assert address_refs_word(0x10000abc0, 8) == 0x0000abc0, "slot 1 repeats the address"
+    assert address_refs_word(0x10000abc0, 12) == 1, "slot 1 high half"
+    assert address_refs_word(0x10000abc0, 512) == 0, "past the pointer array"
+    assert (address_buffer_usage() & 0x00020000) != 0, "shader device address usage"
+    assert (address_buffer_usage() & 0x20) != 0, "storage usage"
+    assert (address_buffer_usage() & 0x2) != 0, "transfer destination usage"
+    assert address_bytes() == 512, "sixty-four pointers"
+    var refs: [512]u8 = [0; 512]
+    var push: [128]u8 = [0; 128]
+    var slot: i64 = 0
+    while slot < 512
+        endian_write_u32_le(@refs, slot, address_refs_word(0x10000abc0, slot))
+        slot += 4
+    endian_write_u32_le(@push, 0, 0x10000abc0 as u32)
+    endian_write_u32_le(@push, 4, 1)
+    var recorded: [2048]u8 = [0; 2048]
+    let recorded_n: i64 = stage_record_address(@recorded, address_refs_id(), @refs, @push)
+    assert recorded_n > 512, "the pointer array is in the command"
+    assert stage_record_address(@recorded, address_refs_id(), @refs, span_empty<u8>()) == 0, "a short push is refused"
+    var saw_push: bool = false
+    var at: i64 = 0
+    while at + 28 <= recorded_n
+        if endian_read_u32_le(@recorded, at) == 128 and endian_read_u64_le(@recorded, at + 4) == 128
+            saw_push = true
+            assert endian_read_u32_le(@recorded, at - 8) == STAGE_COMPUTE, "the compute stage receives the pointer"
+            assert endian_read_u32_le(@recorded, at + 24) == 0, "the fault flag in the push stays off"
+        at += 4
+    assert saw_push, "the dispatch pushes 128 bytes"
+    var saw_dispatch: bool = false
+    var disp: i64 = 0
+    while disp + 28 <= recorded_n
+        if endian_read_u32_le(@recorded, disp) == 110
+            saw_dispatch = true
+            assert endian_read_u32_le(@recorded, disp + 16) == 2, "the mesh is two groups wide"
+            assert endian_read_u32_le(@recorded, disp + 20) == 2, "the mesh is two groups tall"
+            assert endian_read_u32_le(@recorded, disp + 24) == 1, "one slice writes the shared mesh"
+        if endian_read_u32_le(@recorded, disp) == 126
+            assert endian_read_u32_le(@recorded, disp + 20) == 0x800, "the pointer upload is visible to compute"
+        disp += 4
+    assert saw_dispatch, "the address shader is dispatched"
+    var layout_buf: [256]u8 = [0; 256]
+    let layout_n: i64 = stage_layout_stages(@layout_buf, span_empty<u64>(), STAGE_COMPUTE)
+    assert layout_n > 0, "a compute push layout encodes"
+    var saw_compute: bool = false
+    var lay: i64 = 0
+    while lay + 12 <= layout_n
+        if endian_read_u32_le(@layout_buf, lay) == STAGE_COMPUTE and endian_read_u32_le(@layout_buf, lay + 4) == 0 and endian_read_u32_le(@layout_buf, lay + 8) == 128
+            saw_compute = true
+        lay += 4
+    assert saw_compute, "the layout range includes the compute stage"
+    var dropped: [256]u8 = [0; 256]
+    let dropped_n: i64 = stage_destroy_pipeline(@dropped)
+    assert dropped_n > 0, "the compute pipeline can be destroyed"
+    assert endian_read_u32_le(@dropped, 36) == 67, "vkDestroyPipeline"
+    assert endian_read_u64_le(@dropped, 44) == 0x501, "the device"
+    assert endian_read_u64_le(@dropped, 52) == 0x6b1, "the pipeline id"
+    assert endian_read_u64_le(@dropped, 60) == 0, "no allocator"
+    assert sample_allows_address("buffer_device_address"), "the address sample"
+    assert sample_allows_address("device_fault"), "the fault sample"
+    assert not sample_allows_address("hello_triangle"), "hello keeps the default device"
+    assert not sample_allows_address("multi_draw_indirect"), "the indirect address cull is not this path"
+    let update: String = shader_file("buffer_device_address/glsl/update_vbo.comp.spv")
+    let vert: String = shader_file("buffer_device_address/glsl/render.vert.spv")
+    let frag: String = shader_file("buffer_device_address/glsl/render.frag.spv")
+    let fault_update: String = shader_file("device_fault/glsl/update_vbo.comp.spv")
+    let fault_vert: String = shader_file("device_fault/glsl/render.vert.spv")
+    let fault_frag: String = shader_file("device_fault/glsl/render.frag.spv")
+    assert update.len() > 20, "the address compute shader is in the tree"
+    assert vert.len() > 20, "the address vertex shader is in the tree"
+    assert frag.len() > 20, "the address fragment shader is in the tree"
+    assert fault_update.len() > 20, "the fault compute shader is in the tree"
+    assert fault_vert.len() > 20, "the fault vertex shader is in the tree"
+    assert fault_frag.len() > 20, "the fault fragment shader is in the tree"
+    assert address_compute_ready("buffer_device_address", span_from_strview(update.as_view())), "the address update encodes"
+    assert address_compute_ready("device_fault", span_from_strview(fault_update.as_view())), "the fault update encodes"
+    assert not address_compute_ready("hello_triangle", span_from_strview(update.as_view())), "another sample does not take the address device"
+    assert address_pair_ready(span_from_strview(vert.as_view()), span_from_strview(frag.as_view())), "the address pair encodes"
+    assert address_pair_ready(span_from_strview(fault_vert.as_view()), span_from_strview(fault_frag.as_view())), "the fault pair encodes"
+    assert not descriptors_ready(span_from_strview(vert.as_view()), span_from_strview(frag.as_view())), "the address pair is not the descriptor path"
+    assert compute_step("buffer_device_address", false, span_from_strview(update.as_view())) == ComputeStep.Dispatch, "the first address update dispatches"
+    assert compute_step("multi_draw_indirect", false, span_from_strview(update.as_view())) == ComputeStep.Refuse, "the indirect sample does not dispatch this shader"
+    0
+
+# The address mesh is an indexed strip of 64 instances, not three vertices.
+[[test]]
+fn test_address_draw_is_an_indexed_triangle_strip() -> i32
+    assert address_pos_bytes() == 2048, "sixteen by sixteen vec2s"
+    assert address_index_bytes() == 992, "495 indices padded to a multiple of four"
+    assert address_index(0) == 0, "the first corner"
+    assert address_index(1) == 16, "the next row"
+    assert address_index(30) == 15, "the end of the first row"
+    assert address_index(31) == 31, "the end of the next row"
+    assert address_index(32) == 0xffff, "primitive restart"
+    assert address_index(33) == 16, "the second strip starts on the next row"
+    assert address_index(494) == 0xffff, "the last restart"
+    assert address_index(495) == 0, "past the index list"
+    var pipe: [2048]u8 = [0; 2048]
+    let pipe_n: i64 = stage_pipeline_address(@pipe)
+    assert pipe_n > 0, "the address pipeline encodes"
+    var saw_strip: bool = false
+    var at: i64 = 0
+    while at + 8 <= pipe_n
+        if endian_read_u32_le(@pipe, at) == 4 and endian_read_u32_le(@pipe, at + 4) == 1
+            saw_strip = true
+        at += 4
+    assert saw_strip, "triangle strip with primitive restart"
+    var draw: [4096]u8 = [0; 4096]
+    var push: [128]u8 = [0; 128]
+    let draw_n: i64 = stage_record_address_draw(@draw, 0x805, 0x801, @push)
+    assert draw_n > 992, "the index list is in the command"
+    var saw_bind: bool = false
+    var saw_indexed: bool = false
+    var saw_plain: bool = false
+    var scan: i64 = 0
+    while scan + 36 <= draw_n
+        if endian_read_u32_le(@draw, scan) == 104
+            saw_bind = true
+            assert endian_read_u64_le(@draw, scan + 16) == 0x805, "the index buffer"
+            assert endian_read_u32_le(@draw, scan + 32) == 0, "uint16 indices"
+        if endian_read_u32_le(@draw, scan) == 107
+            saw_indexed = true
+            assert endian_read_u32_le(@draw, scan + 16) == 495, "every strip index"
+            assert endian_read_u32_le(@draw, scan + 20) == 64, "one instance per slice"
+        if endian_read_u32_le(@draw, scan) == 105 or endian_read_u32_le(@draw, scan) == 106
+            saw_plain = true
+        scan += 4
+    assert saw_bind, "the index buffer is bound"
+    assert saw_indexed, "the draw is indexed"
+    assert not saw_plain, "the address draw does not fetch a vertex buffer"
+    var saw_words: bool = false
+    var b: i64 = 0
+    while b + 8 <= draw_n
+        if draw[b] == 0 and draw[b + 1] == 0 and draw[b + 2] == 16 and draw[b + 3] == 0 and draw[b + 4] == 1 and draw[b + 5] == 0 and draw[b + 6] == 17 and draw[b + 7] == 0
+            saw_words = true
+        b += 1
+    assert saw_words, "the first strip is uploaded"
+    0
+
+# The indexing device chains VkPhysicalDeviceDescriptorIndexingFeatures.
+# The default device and the address device do not.
+[[test]]
+fn test_indexing_device_enables_the_runtime_array() -> i32
+    var ordinary: [1024]u8 = [0; 1024]
+    var addressed: [1024]u8 = [0; 1024]
+    var indexed: [1024]u8 = [0; 1024]
+    let ordinary_n: i64 = stage_device_command(@ordinary, 0)
+    let addressed_n: i64 = stage_device_address(@addressed, 0)
+    let indexed_n: i64 = stage_device_indexing(@indexed, 0)
+    assert ordinary_n == 228, "the default device is unchanged"
+    assert addressed_n == 472, "the address device is unchanged"
+    assert indexed_n == 320, "twenty indexing bools lengthen the command"
+    assert endian_read_u32_le(@indexed, 72) == 1000270000, "host image copy stays on the chain"
+    assert endian_read_u64_le(@indexed, 76) == 1, "indexing features are the host-copy pNext"
+    assert endian_read_u32_le(@indexed, 84) == 1000161001, "descriptor indexing features"
+    assert endian_read_u64_le(@indexed, 88) == 0, "the indexing struct ends the chain"
+    assert endian_read_u32_le(@indexed, 96) == 0, "input attachments stay off"
+    assert endian_read_u32_le(@indexed, 112) == 1, "sampled images may be indexed nonuniformly"
+    assert endian_read_u32_le(@indexed, 168) == 0, "variable counts stay off"
+    assert endian_read_u32_le(@indexed, 172) == 1, "a runtime descriptor array is enabled"
+    assert endian_read_u32_le(@indexed, 176) == 1, "hostImageCopy stays enabled"
+    assert endian_read_u64_le(@indexed, indexed_n - 8) == 0x501, "the guest device id"
+    let quads_vert: String = shader_file("descriptor_indexing/glsl/nonuniform-quads.vert.spv")
+    let quads_frag: String = shader_file("descriptor_indexing/glsl/nonuniform-quads.frag.spv")
+    let profiles_vert: String = shader_file("profiles/glsl/profiles.vert.spv")
+    let profiles_frag: String = shader_file("profiles/glsl/profiles.frag.spv")
+    let hello_vert: String = shader_file("hello_triangle/glsl/triangle.vert.spv")
+    assert quads_vert.len() > 20, "the nonuniform vertex shader is in the tree"
+    assert quads_frag.len() > 20, "the nonuniform fragment shader is in the tree"
+    assert profiles_vert.len() > 20, "the profiles vertex shader is in the tree"
+    assert profiles_frag.len() > 20, "the profiles fragment shader is in the tree"
+    assert indexing_descriptors_ready(span_from_strview(quads_vert.as_view()), span_from_strview(quads_frag.as_view())), "the runtime texture array encodes"
+    assert indexing_descriptors_ready(span_from_strview(profiles_vert.as_view()), span_from_strview(profiles_frag.as_view())), "profiles encodes its runtime array"
+    assert not descriptors_ready(span_from_strview(quads_vert.as_view()), span_from_strview(quads_frag.as_view())), "the ordinary device still refuses it"
+    assert not long_descriptors_ready(span_from_strview(quads_vert.as_view()), span_from_strview(quads_frag.as_view())), "the long cap is not the indexing device"
+    assert sample_allows_indexing("descriptor_indexing"), "this sample opens the indexing device"
+    assert sample_allows_indexing("profiles"), "profiles opens the indexing device"
+    assert not sample_allows_indexing("multi_draw_indirect"), "a fixed array stays on the long cap"
+    assert not sample_allows_indexing("hello_triangle"), "hello keeps the ordinary device"
+    assert indexing_draw_instances(span_from_strview(quads_vert.as_view())) == 64, "one quad per descriptor"
+    assert indexing_draw_instances(span_from_strview(profiles_vert.as_view())) == 1, "profiles has no instance index"
+    assert indexing_draw_instances(span_from_strview(hello_vert.as_view())) == 1, "hello is one instance"
+    var verts: [8]u8 = [1, 0, 0, 0, 2, 0, 0, 0]
+    var blocks: [1]u64 = [0x720; 1]
+    var sets: [1]u64 = [desc_set_id(0); 1]
+    var push: [128]u8 = [0; 128]
+    var drawn: [4096]u8 = [0; 4096]
+    let many: i64 = stage_record_draws(@drawn, @verts, 3, @blocks, @sets, @push, 64)
+    assert many > 8, "sixty-four instances record"
+    var saw_many: bool = false
+    var at: i64 = 0
+    while at + 24 <= many
+        if endian_read_u32_le(@drawn, at) == 106
+            saw_many = true
+            assert endian_read_u32_le(@drawn, at + 16) == 3, "three vertices"
+            assert endian_read_u32_le(@drawn, at + 20) == 64, "one instance per descriptor"
+        at += 4
+    assert saw_many, "vkCmdDraw"
+    let one: i64 = stage_record_sets(@drawn, @verts, 3, @blocks, @sets, @push)
+    var saw_one: bool = false
+    at = 0
+    while at + 24 <= one
+        if endian_read_u32_le(@drawn, at) == 106
+            saw_one = true
+            assert endian_read_u32_le(@drawn, at + 20) == 1, "the ordinary record stays one instance"
+        at += 4
+    assert saw_one, "the ordinary record still draws"
+    assert stage_record_draws(@drawn, @verts, 3, @blocks, @sets, @push, 0) == 0, "zero instances are refused"
+    0
+
+# Location 2's format word. 0 when that attribute is absent.
+[[test_helper]]
+fn location_two_format(buf: [u8], n: i64) -> u32
+    var at: i64 = 0
+    while at + 16 <= n
+        if endian_read_u32_le(buf, at) == 2 and endian_read_u32_le(buf, at + 4) == 0 and endian_read_u32_le(buf, at + 12) == 24
+            return endian_read_u32_le(buf, at + 8)
+        at += 4
+    0u32
+
+# profiles samples textures[inTexIndex]. The mesh normal is not that index.
+[[test]]
+fn test_profiles_pipeline_reads_a_zero_texture_index() -> i32
+    var mesh: [8192]u8 = [0; 8192]
+    var indexed: [8192]u8 = [0; 8192]
+    let mesh_n: i64 = stage_pipeline_mesh(@mesh)
+    let indexed_n: i64 = stage_pipeline_tex_index(@indexed)
+    assert mesh_n > 36, "the mesh pipeline fits"
+    assert indexed_n == mesh_n, "the index format does not change the length"
+    assert location_two_format(@mesh, mesh_n) == 106, "the mesh normal stays a float"
+    assert location_two_format(@indexed, indexed_n) == 99, "profiles reads an int index"
+    var cleared: [128]u8 = [0; 128]
+    let src: [u8] = vertices_for("profiles")
+    let copied: i64 = clear_tex_index(@cleared, src)
+    assert copied == src.len, "the triangle is copied"
+    assert endian_read_u32_le(@cleared, 0) == 0xbf800000, "the first position stays"
+    assert endian_read_u32_le(@cleared, 12) == 0x3f800000, "the uv stays"
+    assert endian_read_u32_le(@cleared, 24) == 0, "vertex 0 index"
+    assert endian_read_u32_le(@cleared, 60) == 0, "vertex 1 index"
+    assert endian_read_u32_le(@cleared, 96) == 0, "vertex 2 index"
+    0
+
+# True when `needle` occurs in the first `n` bytes.
+[[test_helper]]
+fn has_bytes(buf: [u8], n: i64, needle: StrView) -> bool
+    let raw: [u8] = span_from_strview(needle)
+    if raw.len == 0 or n < raw.len
+        return false
+    var at: i64 = 0
+    while at + raw.len <= n
+        var same: bool = true
+        var i: i64 = 0
+        while i < raw.len
+            if buf[at + i] != raw[i]
+                same = false
+            i += 1
+        if same
+            return true
+        at += 1
+    false
+
+# vkCreateAccelerationStructureKHR. The guest id is the reply slot.
+[[test]]
+fn test_create_acceleration_structure_names_the_guest_id() -> i32
+    var buf: [256]u8 = [0; 256]
+    let n: i64 = stage_create_as(@buf, 0x833, 0x831, 4096, true)
+    assert n == 136, "create info, a null allocator, and the guest id"
+    assert endian_read_u32_le(@buf, 36) == 304, "vkCreateAccelerationStructureKHR"
+    assert endian_read_u32_le(@buf, 40) == 1, "the command asks for a reply"
+    assert endian_read_u64_le(@buf, 44) == 0x501, "the open device"
+    assert endian_read_u64_le(@buf, 52) == 1, "the create info is present"
+    assert endian_read_u32_le(@buf, 60) == 1000150017, "VkAccelerationStructureCreateInfoKHR"
+    assert endian_read_u64_le(@buf, 64) == 0, "the create info has no pNext"
+    assert endian_read_u32_le(@buf, 72) == 0, "no create flags"
+    assert endian_read_u64_le(@buf, 76) == 0x831, "the storage buffer"
+    assert endian_read_u64_le(@buf, 84) == 0, "the structure starts at the buffer"
+    assert endian_read_u64_le(@buf, 92) == 4096, "the queried byte count"
+    assert endian_read_u32_le(@buf, 100) == 1, "a bottom-level structure"
+    assert endian_read_u64_le(@buf, 104) == 0, "the device address is assigned by the build"
+    assert endian_read_u64_le(@buf, 112) == 0, "the allocator is null"
+    assert endian_read_u64_le(@buf, 120) == 1, "the guest id is present"
+    assert endian_read_u64_le(@buf, 128) == 0x833, "the guest acceleration structure id"
+    let top: i64 = stage_create_as(@buf, 0x853, 0x851, 8192, false)
+    assert top == 136, "a top-level structure is the same command"
+    assert endian_read_u32_le(@buf, 100) == 0, "top level"
+    assert stage_create_as(@buf, 0, 0x831, 4096, true) == 0, "a zero structure id is refused"
+    assert stage_create_as(@buf, 0x833, 0, 4096, true) == 0, "a zero buffer id is refused"
+    assert stage_create_as(@buf, 0x833, 0x831, 0, true) == 0, "a zero size is refused"
+    0
+
+# vkGetAccelerationStructureDeviceAddressKHR is not vkGetBufferDeviceAddress.
+[[test]]
+fn test_acceleration_address_reply_is_not_a_buffer_address() -> i32
+    var buf: [128]u8 = [0; 128]
+    let n: i64 = stage_as_address(@buf, 0x833)
+    assert n == 80, "the address query"
+    assert endian_read_u32_le(@buf, 36) == 316, "vkGetAccelerationStructureDeviceAddressKHR"
+    assert endian_read_u32_le(@buf, 60) == 1000150002, "VkAccelerationStructureDeviceAddressInfoKHR"
+    assert endian_read_u64_le(@buf, 64) == 0, "the info has no pNext"
+    assert endian_read_u64_le(@buf, 72) == 0x833, "the structure"
+    assert stage_as_address(@buf, 0) == 0, "a zero structure id is refused"
+    var reply: [16]u8 = [0; 16]
+    endian_write_u32_le(@reply, 0, 316)
+    endian_write_u64_le(@reply, 4, 0xabc)
+    match acceleration_address_from_reply(@reply)
+        Some(as_addr) =>
+            assert as_addr == 0xabc, "the device address"
+        None =>
+            assert false, "command 316 carries an address"
+    assert address_from_reply(@reply).is_none(), "a buffer-address parser refuses command 316"
+    endian_write_u32_le(@reply, 0, 175)
+    assert acceleration_address_from_reply(@reply).is_none(), "command 175 is a buffer address"
+    match address_from_reply(@reply)
+        Some(buf_addr) =>
+            assert buf_addr == 0xabc, "the buffer address stays"
+        None =>
+            assert false, "command 175 carries an address"
+    endian_write_u64_le(@reply, 4, 0)
+    endian_write_u32_le(@reply, 0, 316)
+    assert acceleration_address_from_reply(@reply).is_none(), "a zero address is absent"
+    var short: [8]u8 = [0; 8]
+    assert acceleration_address_from_reply(@short).is_none(), "eight bytes are not an address"
+    0
+
+# vkGetAccelerationStructureBuildSizesKHR for one triangle, then one instance.
+[[test]]
+fn test_build_sizes_query_names_one_triangle() -> i32
+    var buf: [512]u8 = [0; 512]
+    let n: i64 = stage_as_sizes(@buf, true, 0, 0x1000, 0, false)
+    assert n == 260, "one triangle and a partial size info"
+    assert endian_read_u32_le(@buf, 36) == 319, "vkGetAccelerationStructureBuildSizesKHR"
+    assert endian_read_u32_le(@buf, 40) == 1, "the sizes come back in the reply"
+    assert endian_read_u64_le(@buf, 44) == 0x501, "the open device"
+    assert endian_read_u32_le(@buf, 52) == 0, "a device build"
+    assert endian_read_u64_le(@buf, 56) == 1, "the geometry info is present"
+    assert endian_read_u32_le(@buf, 64) == 1000150000, "VkAccelerationStructureBuildGeometryInfoKHR"
+    assert endian_read_u64_le(@buf, 68) == 0, "the geometry info has no pNext"
+    assert endian_read_u32_le(@buf, 76) == 1, "bottom level"
+    assert endian_read_u32_le(@buf, 80) == 4, "prefer fast trace"
+    assert endian_read_u32_le(@buf, 104) == 1, "one geometry"
+    assert endian_read_u64_le(@buf, 108) == 1, "the geometry array is present"
+    assert endian_read_u32_le(@buf, 128) == 0, "triangles"
+    assert endian_read_u32_le(@buf, 132) == 0, "the union tag is triangles again"
+    assert endian_read_u32_le(@buf, 136) == 1000150005, "VkAccelerationStructureGeometryTrianglesDataKHR"
+    assert endian_read_u32_le(@buf, 148) == 106, "vec3 positions"
+    assert endian_read_u32_le(@buf, 152) == 0, "a device address, not a host pointer"
+    assert endian_read_u64_le(@buf, 156) == 0x1000, "the vertex address"
+    assert endian_read_u32_le(@buf, 176) == 1000165000, "no index buffer"
+    assert endian_read_u32_le(@buf, 236) == 1, "one primitive"
+    assert endian_read_u32_le(@buf, 248) == 1000150020, "VkAccelerationStructureBuildSizesInfoKHR"
+    assert endian_read_u64_le(@buf, 252) == 0, "the size info has no pNext"
+    let instances: i64 = stage_as_sizes(@buf, false, 0, 0x2000, 0, true)
+    assert instances == 220, "one instance is shorter than one triangle"
+    assert endian_read_u32_le(@buf, 76) == 0, "top level"
+    assert endian_read_u32_le(@buf, 128) == 2, "instances"
+    assert endian_read_u32_le(@buf, 132) == 2, "the union tag is instances again"
+    assert endian_read_u32_le(@buf, 136) == 1000150004, "VkAccelerationStructureGeometryInstancesDataKHR"
+    var reply: [48]u8 = [0; 48]
+    endian_write_u32_le(@reply, 0, 319)
+    endian_write_u64_le(@reply, 4, 1)
+    endian_write_u32_le(@reply, 12, 1000150020)
+    endian_write_u64_le(@reply, 24, 128)
+    endian_write_u64_le(@reply, 32, 64)
+    endian_write_u64_le(@reply, 40, 256)
+    match as_sizes_from_reply(@reply)
+        Some(sizes) =>
+            assert sizes.accel == 128, "acceleration structure size"
+            assert sizes.update == 64, "update scratch"
+            assert sizes.build == 256, "build scratch"
+        None =>
+            assert false, "the three sizes are present"
+    endian_write_u32_le(@reply, 0, 304)
+    assert as_sizes_from_reply(@reply).is_none(), "a create reply is not sizes"
+    var short: [40]u8 = [0; 40]
+    assert as_sizes_from_reply(@short).is_none(), "forty bytes omit the build scratch"
+    0
+
+# vkCmdBuildAccelerationStructuresKHR. One range follows the geometry.
+[[test]]
+fn test_build_command_records_one_range() -> i32
+    var buf: [512]u8 = [0; 512]
+    let n: i64 = stage_build_as(@buf, true, 0x833, 0x1000, 0x3000, false)
+    assert n == 224, "one geometry and one range"
+    assert endian_read_u32_le(@buf, 0) == 306, "vkCmdBuildAccelerationStructuresKHR"
+    assert endian_read_u32_le(@buf, 4) == 0, "a recorded command has no reply"
+    assert endian_read_u64_le(@buf, 8) == 0x6d1, "the recording command buffer"
+    assert endian_read_u32_le(@buf, 16) == 1, "one geometry info"
+    assert endian_read_u64_le(@buf, 20) == 1, "the info array is present"
+    assert endian_read_u32_le(@buf, 28) == 1000150000, "the geometry info"
+    assert endian_read_u64_le(@buf, 60) == 0x833, "the destination structure"
+    assert endian_read_u32_le(@buf, 208) == 1, "one primitive"
+    assert endian_read_u32_le(@buf, 212) == 0, "no primitive offset"
+    assert endian_read_u32_le(@buf, 216) == 0, "the first vertex"
+    assert endian_read_u32_le(@buf, 220) == 0, "no transform"
+    assert stage_build_as(@buf, true, 0, 0x1000, 0x3000, false) == 0, "a zero destination is refused"
+    0
+
+# vkCmdTraceRaysKHR. All four regions are present, including an empty callable.
+[[test]]
+fn test_trace_rays_presents_four_regions() -> i32
+    let raygen: RayRegion = RayRegion { address: 0x1000u64, stride: 64u64, size: 64u64 }
+    let miss: RayRegion = RayRegion { address: 0x1040u64, stride: 64u64, size: 64u64 }
+    let hit: RayRegion = RayRegion { address: 0x1080u64, stride: 64u64, size: 64u64 }
+    let callable: RayRegion = RayRegion { address: 0u64, stride: 0u64, size: 0u64 }
+    var buf: [256]u8 = [0; 256]
+    let n: i64 = stage_trace_rays(@buf, raygen, miss, hit, callable, 6u32, 6u32, 1u32)
+    assert n == 156, "four regions and the launch size"
+    assert endian_read_u32_le(@buf, 0) == 320, "vkCmdTraceRaysKHR"
+    assert endian_read_u64_le(@buf, 8) == 0x6d1, "the recording command buffer"
+    assert endian_read_u64_le(@buf, 16) == 1, "the raygen region is present"
+    assert endian_read_u64_le(@buf, 24) == 0x1000, "the raygen address"
+    assert endian_read_u64_le(@buf, 32) == 64, "the raygen stride"
+    assert endian_read_u64_le(@buf, 40) == 64, "the raygen size"
+    assert endian_read_u64_le(@buf, 48) == 1, "the miss region is present"
+    assert endian_read_u64_le(@buf, 80) == 1, "the hit region is present"
+    assert endian_read_u64_le(@buf, 112) == 1, "the callable region is present"
+    assert endian_read_u64_le(@buf, 120) == 0, "the callable address may be zero"
+    assert endian_read_u32_le(@buf, 144) == 6, "width"
+    assert endian_read_u32_le(@buf, 148) == 6, "height"
+    assert endian_read_u32_le(@buf, 152) == 1, "depth"
+    assert stage_trace_rays(@buf, raygen, miss, hit, callable, 0u32, 6u32, 1u32) == 0, "a zero width is refused"
+    var record: [512]u8 = [0; 512]
+    let recorded: i64 = stage_record_trace(@record, 0x893, 0x6a1, 0x711, raygen, miss, hit, callable, 6u32, 6u32, 1u32)
+    assert recorded > n, "the bind and the barrier surround the trace"
+    var saw_bind: bool = false
+    var saw_trace: bool = false
+    var saw_barrier: bool = false
+    var at: i64 = 0
+    while at + 24 <= recorded
+        if endian_read_u32_le(@record, at) == 93 and endian_read_u32_le(@record, at + 16) == 1000165000
+            saw_bind = true
+            assert endian_read_u64_le(@record, at + 20) == 0x893, "the ray pipeline"
+        if endian_read_u32_le(@record, at) == 320
+            saw_trace = true
+        if endian_read_u32_le(@record, at) == 126 and endian_read_u32_le(@record, at + 16) == 0x00200000
+            saw_barrier = true
+            assert endian_read_u32_le(@record, at + 20) == 0x4000, "the host reads the image"
+            assert endian_read_u32_le(@record, at + 52) == 0x40, "the shader write"
+            assert endian_read_u32_le(@record, at + 56) == 0x2000, "the host read"
+        at += 4
+    assert saw_bind, "the ray pipeline bind point"
+    assert saw_trace, "the trace is recorded"
+    assert saw_barrier, "the storage image is visible to the host"
+    0
+
+# vkCreateRayTracingPipelinesKHR for one general group.
+[[test]]
+fn test_ray_pipeline_names_one_group() -> i32
+    var stages: [1]RayStage = [RayStage { stage: STAGE_RAYGEN, module_id: 0x811u64 }; 1]
+    var groups: [1]RayGroup = [RayGroup { kind: GROUP_GENERAL, general: 0u32, closest: SHADER_UNUSED }; 1]
+    var buf: [512]u8 = [0; 512]
+    let n: i64 = stage_ray_pipeline(@buf, @stages, @groups, pipeline_layout_id(), ray_pipeline_id())
+    assert n == 284, "one stage and one group"
+    assert ray_pipeline_id() == 0x893, "the ray pipeline is not the graphics pipeline"
+    assert pipeline_layout_id() == 0x6a1, "the layout stage_layout_stages publishes"
+    assert endian_read_u32_le(@buf, 36) == 321, "vkCreateRayTracingPipelinesKHR"
+    assert endian_read_u32_le(@buf, 40) == 1, "the command asks for a reply"
+    assert endian_read_u64_le(@buf, 52) == 0, "no deferred operation"
+    assert endian_read_u64_le(@buf, 60) == 0, "no pipeline cache"
+    assert endian_read_u32_le(@buf, 68) == 1, "one pipeline"
+    assert endian_read_u32_le(@buf, 80) == 1000150015, "VkRayTracingPipelineCreateInfoKHR"
+    assert endian_read_u64_le(@buf, 84) == 0, "the pipeline has no pNext"
+    assert endian_read_u32_le(@buf, 96) == 1, "one stage"
+    assert endian_read_u32_le(@buf, 108) == 18, "VkPipelineShaderStageCreateInfo"
+    assert endian_read_u32_le(@buf, 124) == 0x100, "raygen"
+    assert endian_read_u64_le(@buf, 128) == 0x811, "the shader module"
+    assert endian_read_u64_le(@buf, 136) == 5, "the entry name length"
+    assert buf[144] == 'm' and buf[145] == 'a' and buf[146] == 'i' and buf[147] == 'n', "the entry is main"
+    assert endian_read_u32_le(@buf, 172) == 1000150016, "VkRayTracingShaderGroupCreateInfoKHR"
+    assert endian_read_u64_le(@buf, 176) == 0, "the group has no pNext"
+    assert endian_read_u32_le(@buf, 184) == 0, "a general group"
+    assert endian_read_u32_le(@buf, 188) == 0, "stage zero"
+    assert endian_read_u32_le(@buf, 196) == 0xffffffff, "no any-hit shader"
+    assert endian_read_u32_le(@buf, 200) == 0xffffffff, "no intersection shader"
+    assert endian_read_u64_le(@buf, 204) == 0, "no capture-replay handle"
+    assert endian_read_u32_le(@buf, 212) == 4, "recursion depth"
+    assert endian_read_u64_le(@buf, 240) == 0x6a1, "the pipeline layout"
+    assert endian_read_u32_le(@buf, 256) == 0xffffffff, "no base pipeline"
+    assert endian_read_u64_le(@buf, 276) == 0x893, "the guest pipeline id"
+    let empty: [RayStage] = span_from_ptr<RayStage>(@stages[0], 0)
+    assert stage_ray_pipeline(@buf, empty, @groups, pipeline_layout_id(), ray_pipeline_id()) == 0, "no stages"
+    var handles: [128]u8 = [0; 128]
+    let hn: i64 = stage_ray_handles(@handles, 0x893, 1u32, 32)
+    assert hn > 36, "the handle query"
+    assert endian_read_u32_le(@handles, 36) == 322, "vkGetRayTracingShaderGroupHandlesKHR"
+    assert endian_read_u32_le(@handles, 60) == 0, "the first group"
+    assert endian_read_u32_le(@handles, 64) == 1, "one group"
+    assert endian_read_u64_le(@handles, 68) == 32, "the blob length"
+    assert endian_read_u64_le(@handles, 76) == 32, "the array size matches the blob"
+    var reply: [48]u8 = [0; 48]
+    endian_write_u32_le(@reply, 0, 322)
+    endian_write_u32_le(@reply, 4, 0)
+    endian_write_u64_le(@reply, 8, 32)
+    reply[16] = 0x11u8
+    match ray_handle_from_reply(@reply, 0)
+        Some(got) =>
+            assert got[0] == 0x11u8, "the first handle byte"
+        None =>
+            assert false, "one group handle"
+    endian_write_u32_le(@reply, 4, 1)
+    assert ray_handle_from_reply(@reply, 0).is_none(), "a failed result has no handle"
+    endian_write_u32_le(@reply, 4, 0)
+    assert ray_handle_from_reply(@reply, 1).is_none(), "the blob holds one group"
+    assert ray_handle_from_reply(@reply, -1).is_none(), "a negative group"
+    0
+
+# The acceleration-structure descriptor is the pNext, not an image or a buffer.
+[[test]]
+fn test_acceleration_descriptor_write_carries_the_handle() -> i32
+    var buf: [256]u8 = [0; 256]
+    let n: i64 = stage_write_as(@buf, 0x711, 0u32, 0x853)
+    assert n == 168, "the write, its acceleration pNext, and no copies"
+    assert endian_read_u32_le(@buf, 36) == 79, "vkUpdateDescriptorSets"
+    assert endian_read_u32_le(@buf, 64) == 35, "VkWriteDescriptorSet"
+    assert endian_read_u64_le(@buf, 68) == 1, "the acceleration structure is the pNext"
+    assert endian_read_u32_le(@buf, 76) == 1000150007, "VkWriteDescriptorSetAccelerationStructureKHR"
+    assert endian_read_u64_le(@buf, 80) == 0, "that struct has no pNext"
+    assert endian_read_u32_le(@buf, 88) == 1, "one structure"
+    assert endian_read_u64_le(@buf, 100) == 0x853, "the top-level structure"
+    assert endian_read_u64_le(@buf, 108) == 0x711, "the destination set"
+    assert endian_read_u32_le(@buf, 116) == 0, "binding zero"
+    assert endian_read_u32_le(@buf, 128) == 1000150000, "an acceleration-structure descriptor"
+    assert endian_read_u64_le(@buf, 132) == 0, "no image"
+    assert endian_read_u64_le(@buf, 140) == 0, "no buffer"
+    assert endian_read_u64_le(@buf, 148) == 0, "no texel view"
+    assert endian_read_u32_le(@buf, 156) == 0, "no descriptor copies"
+    assert endian_read_u64_le(@buf, 160) == 0, "the copy array is absent"
+    assert stage_write_as(@buf, 0, 0u32, 0x853) == 0, "a zero set is refused"
+    var binds: [1]SetBinding = [SetBinding { binding: 0u32, kind: 1000150000u32, count: 1u32 }; 1]
+    let laid: i64 = stage_set_layout_mask(@buf, 0x701, @binds, STAGE_RAY_MASK)
+    assert laid == 136, "one binding, the same length as a graphics layout"
+    assert endian_read_u32_le(@buf, 100) == 0xD00, "raygen, closest-hit, and miss"
+    let graphics: i64 = stage_set_layout(@buf, 0x701, @binds)
+    assert graphics == 136, "the graphics layout is unchanged"
+    assert endian_read_u32_le(@buf, 100) == 0x1f, "every graphics stage"
+    0
+
+# The ray device chains the five feature structs under host image copy.
+[[test]]
+fn test_ray_device_chains_the_feature_structs() -> i32
+    var ordinary: [1024]u8 = [0; 1024]
+    var addressed: [1024]u8 = [0; 1024]
+    var indexed: [1024]u8 = [0; 1024]
+    var traced: [2048]u8 = [0; 2048]
+    let ordinary_n: i64 = stage_device_command(@ordinary, 0u32)
+    let addressed_n: i64 = stage_device_address(@addressed, 0u32)
+    let indexed_n: i64 = stage_device_indexing(@indexed, 0u32)
+    let traced_n: i64 = stage_device_ray(@traced, 0u32)
+    assert ordinary_n == 228, "the default device is unchanged"
+    assert addressed_n == 472, "the address device is unchanged"
+    assert indexed_n == 320, "the indexing device is unchanged"
+    assert traced_n == 756, "six names and the ray feature chain"
+    assert endian_read_u32_le(@traced, 36) == 11, "vkCreateDevice"
+    assert endian_read_u32_le(@traced, 72) == 1000270000, "host image copy stays on the chain"
+    assert endian_read_u64_le(@traced, 76) == 1, "acceleration features are the host-copy pNext"
+    assert endian_read_u32_le(@traced, 84) == 1000150013, "acceleration structure features"
+    assert endian_read_u32_le(@traced, 96) == 1000347000, "ray tracing pipeline features"
+    assert endian_read_u32_le(@traced, 108) == 1000348013, "ray query features"
+    assert endian_read_u32_le(@traced, 120) == 1000481000, "position fetch features"
+    assert endian_read_u32_le(@traced, 132) == 1000257000, "buffer device address features"
+    assert endian_read_u64_le(@traced, 136) == 0, "the address struct ends the chain"
+    assert endian_read_u32_le(@traced, 144) == 1, "bufferDeviceAddress"
+    assert endian_read_u32_le(@traced, 148) == 0, "capture replay stays off"
+    assert endian_read_u32_le(@traced, 156) == 1, "position fetch"
+    assert endian_read_u32_le(@traced, 160) == 1, "ray query"
+    assert endian_read_u32_le(@traced, 164) == 1, "rayTracingPipeline"
+    assert endian_read_u32_le(@traced, 168) == 0, "handle capture stays off"
+    assert endian_read_u32_le(@traced, 184) == 1, "accelerationStructure"
+    assert endian_read_u32_le(@traced, 188) == 0, "structure capture stays off"
+    assert endian_read_u32_le(@traced, 204) == 1, "hostImageCopy stays enabled"
+    assert endian_read_u32_le(@traced, 272) == 6, "six extension names"
+    assert endian_read_u64_le(@traced, 276) == 6, "the name array matches the count"
+    assert has_bytes(@traced, traced_n, "VK_KHR_acceleration_structure"), "acceleration structure"
+    assert has_bytes(@traced, traced_n, "VK_KHR_ray_tracing_pipeline"), "ray tracing pipeline"
+    assert has_bytes(@traced, traced_n, "VK_KHR_ray_query"), "ray query"
+    assert has_bytes(@traced, traced_n, "VK_KHR_ray_tracing_position_fetch"), "position fetch"
+    assert has_bytes(@traced, traced_n, "VK_KHR_deferred_host_operations"), "deferred host operations"
+    assert not has_bytes(@traced, traced_n, "VK_EXT_mesh_shader"), "mesh shaders are not in this protocol"
+    assert not has_bytes(@traced, traced_n, "VK_NV_ray_tracing_invocation_reorder"), "invocation reorder is not on this device"
+    assert endian_read_u32_le(@traced, traced_n - 84) == 1, "shaderInt64"
+    assert endian_read_u32_le(@traced, traced_n - 88) == 0, "the feature before shaderInt64 stays off"
+    assert endian_read_u64_le(@traced, traced_n - 8) == 0x501, "the guest device id"
+    0
+
+# The triangle, the instance, and the binding-table barrier the trace records.
+[[test]]
+fn test_ray_triangle_instance_and_binding_barrier() -> i32
+    var tri: [36]u8 = [0; 36]
+    assert write_ray_triangle(@tri) == 36, "three vec3s"
+    assert endian_read_u32_le(@tri, 0) == 0xbf800000, "x of the first vertex"
+    assert endian_read_u32_le(@tri, 32) == 0x40000000, "z of the third vertex"
+    var short: [16]u8 = [0; 16]
+    assert write_ray_triangle(@short) == 0, "sixteen bytes are not a triangle"
+    var inst: [64]u8 = [0; 64]
+    assert write_ray_instance(@inst, 0x100000000) == 64, "one instance"
+    assert endian_read_u32_le(@inst, 0) == 0x3f800000, "the identity scale"
+    assert endian_read_u32_le(@inst, 20) == 0x3f800000, "the second diagonal"
+    assert endian_read_u32_le(@inst, 40) == 0x3f800000, "the third diagonal"
+    assert endian_read_u32_le(@inst, 48) == 0xff000000, "the instance mask"
+    assert endian_read_u32_le(@inst, 52) == 0x01000000, "one instance, the bottom level"
+    assert endian_read_u32_le(@inst, 56) == 0, "the address low half"
+    assert endian_read_u32_le(@inst, 60) == 1, "the address high half"
+    var mats: [192]u8 = [0; 192]
+    assert write_ray_mats(@mats) == 192, "three matrices"
+    assert endian_read_u32_le(@mats, 0) == 0x3f800000, "the first diagonal"
+    assert endian_read_u32_le(@mats, 64) == 0x3f800000, "the second matrix"
+    assert endian_read_u32_le(@mats, 128) == 0x3f800000, "the third matrix"
+    assert write_ray_mats(@short) == 0, "a short uniform is refused"
+    assert ray_vertex_usage() == 0x000A0002, "build input, transfer, and a device address"
+    assert ray_scratch_usage() == 0x00020020, "storage and a device address"
+    assert ray_sbt_usage() == 0x00020402, "the binding table"
+    assert ray_storage_usage() == 0x00100000, "acceleration structure storage"
+    var bar: [128]u8 = [0; 128]
+    let bn: i64 = stage_sbt_barrier(@bar)
+    assert bn > 56, "one memory barrier"
+    assert endian_read_u32_le(@bar, 0) == 126, "vkCmdPipelineBarrier"
+    assert endian_read_u32_le(@bar, 16) == 0x1000, "after the upload"
+    assert endian_read_u32_le(@bar, 20) == 0x00200000, "before the trace"
+    assert endian_read_u32_le(@bar, 40) == 46, "VkMemoryBarrier"
+    assert endian_read_u32_le(@bar, 52) == 0x1000, "the transfer write"
+    assert endian_read_u32_le(@bar, 56) == 0x28, "uniform read and shader read"
+    0
+
+# The top-level build's write is visible to the trace recorded after it.
+[[test]]
+fn test_acceleration_build_is_visible_to_the_trace() -> i32
+    var bar: [128]u8 = [0; 128]
+    let bn: i64 = stage_as_trace_barrier(@bar)
+    assert bn > 56, "one memory barrier"
+    assert endian_read_u32_le(@bar, 0) == 126, "vkCmdPipelineBarrier"
+    assert endian_read_u32_le(@bar, 16) == 0x02000000, "after the build"
+    assert endian_read_u32_le(@bar, 20) == 0x00200000, "before the trace"
+    assert endian_read_u32_le(@bar, 40) == 46, "VkMemoryBarrier"
+    assert endian_read_u32_le(@bar, 52) == 0x00400000, "the build write"
+    assert endian_read_u32_le(@bar, 56) == 0x00200000, "the trace reads the structure"
+    0
+
+# ray_queries and mobile_nerf_rayquery are graphics shaders. The fragment
+# queries a top-level structure, so the plan has to name that binding.
+# The ordinary plan still refuses the pair.
+[[test]]
+fn test_ray_query_plans_the_acceleration_structure() -> i32
+    let vert: String = shader_file("ray_queries/glsl/ray_shadow.vert.spv")
+    let frag: String = shader_file("ray_queries/glsl/ray_shadow.frag.spv")
+    assert vert.len() > 20, "ray_shadow vertex is in the tree"
+    assert frag.len() > 20, "ray_shadow fragment is in the tree"
+    let vert_bytes: [u8] = span_from_strview(vert.as_view())
+    let frag_bytes: [u8] = span_from_strview(frag.as_view())
+    assert not descriptors_ready(vert_bytes, frag_bytes), "a ray query stays off the ordinary plan"
+    assert query_descriptors_ready(vert_bytes, frag_bytes), "the ray query plans the acceleration structure"
+    assert query_accel_type(vert_bytes, frag_bytes) == DESC_ACCEL, "the structure is an acceleration descriptor"
+    assert sample_allows_query("ray_queries"), "ray_queries may bind an acceleration structure"
+    assert sample_allows_query("mobile_nerf_rayquery"), "mobile_nerf_rayquery may bind an acceleration structure"
+    assert not sample_allows_query("hello_triangle"), "hello stays on the ordinary device"
+    let nerf_vert: String = shader_file("mobile_nerf_rayquery/quad.vert.spv")
+    let nerf_frag: String = shader_file("mobile_nerf_rayquery/rayquery_morpheus_combo.frag.spv")
+    assert nerf_vert.len() > 20, "the nerf quad is in the tree"
+    assert nerf_frag.len() > 20, "the nerf fragment is in the tree"
+    let nerf_v: [u8] = span_from_strview(nerf_vert.as_view())
+    let nerf_f: [u8] = span_from_strview(nerf_frag.as_view())
+    assert not descriptors_ready(nerf_v, nerf_f), "the nerf ray query stays off the ordinary plan"
+    assert query_descriptors_ready(nerf_v, nerf_f), "the nerf fragment plans the acceleration structure"
+    assert query_accel_type(nerf_v, nerf_f) == DESC_ACCEL, "the nerf structure is an acceleration descriptor"
+    let hello_vert: String = shader_file("hello_triangle/glsl/triangle.vert.spv")
+    let hello_frag: String = shader_file("hello_triangle/glsl/triangle.frag.spv")
+    assert not query_descriptors_ready(span_from_strview(hello_vert.as_view()), span_from_strview(hello_frag.as_view())), "hello has no acceleration structure"
+    0
+
+# A fragment ray query reads the structure after the build in the same command buffer.
+[[test]]
+fn test_acceleration_build_is_visible_to_the_fragment() -> i32
+    var bar: [128]u8 = [0; 128]
+    let bn: i64 = stage_as_fragment_barrier(@bar)
+    assert bn > 56, "one memory barrier"
+    assert endian_read_u32_le(@bar, 0) == 126, "vkCmdPipelineBarrier"
+    assert endian_read_u32_le(@bar, 16) == 0x02000000, "after the build"
+    assert endian_read_u32_le(@bar, 20) == 0x80, "before the fragment shader"
+    assert endian_read_u32_le(@bar, 40) == 46, "VkMemoryBarrier"
+    assert endian_read_u32_le(@bar, 52) == 0x00400000, "the build write"
+    assert endian_read_u32_le(@bar, 56) == 0x00200000, "the fragment reads the structure"
+    0
+
+# The query device adds indexing features under the address struct.
+# The ray device stays the chain the tracing samples already submit.
+[[test]]
+fn test_query_device_adds_the_runtime_array() -> i32
+    var traced: [2048]u8 = [0; 2048]
+    var queried: [2048]u8 = [0; 2048]
+    let traced_n: i64 = stage_device_ray(@traced, 0u32)
+    let queried_n: i64 = stage_device_query(@queried, 0u32)
+    assert traced_n == 756, "the ray device is unchanged"
+    assert queried_n == 848, "twenty indexing bools and one struct header"
+    assert endian_read_u32_le(@queried, 36) == 11, "vkCreateDevice"
+    assert endian_read_u32_le(@queried, 132) == 1000257000, "buffer device address features"
+    assert endian_read_u64_le(@queried, 136) == 1, "indexing features follow the address struct"
+    assert endian_read_u32_le(@queried, 144) == 1000161001, "descriptor indexing features"
+    assert endian_read_u64_le(@queried, 148) == 0, "indexing ends the chain"
+    assert endian_read_u32_le(@queried, 156) == 0, "the first indexing flag stays off"
+    assert endian_read_u32_le(@queried, 172) == 1, "sampled-image nonuniform indexing"
+    assert endian_read_u32_le(@queried, 228) == 0, "the flag before the runtime array stays off"
+    assert endian_read_u32_le(@queried, 232) == 1, "runtime descriptor array"
+    assert endian_read_u32_le(@queried, 236) == 1, "bufferDeviceAddress"
+    assert endian_read_u32_le(@queried, 296) == 1, "hostImageCopy stays enabled"
+    assert endian_read_u32_le(@queried, 364) == 6, "six extension names"
+    assert endian_read_u64_le(@queried, 368) == 6, "the name array matches the count"
+    assert has_bytes(@queried, queried_n, "VK_KHR_ray_query"), "ray query"
+    assert not has_bytes(@queried, queried_n, "VK_EXT_mesh_shader"), "mesh shaders are not in this protocol"
+    assert not has_bytes(@queried, queried_n, "VK_NV_ray_tracing_invocation_reorder"), "invocation reorder is not on this device"
+    assert endian_read_u32_le(@queried, queried_n - 84) == 1, "shaderInt64"
+    assert endian_read_u64_le(@queried, queried_n - 8) == 0x501, "the guest device id"
+    0
+
+# How many times `word` appears as a little-endian u32 in the first `n` bytes.
+[[test_helper]]
+fn stage_words(buf: [u8], n: i64, word: u32) -> i64
+    var count: i64 = 0
+    var at: i64 = 0
+    while at + 4 <= n
+        if endian_read_u32_le(buf, at) == word
+            count += 1
+        at += 4
+    count
+
+# The shader-stage bit of the `which`-th stage create info. Zero when it is absent.
+[[test_helper]]
+fn stage_bit(buf: [u8], n: i64, which: i64) -> u32
+    var seen: i64 = 0
+    var at: i64 = 0
+    while at + 20 <= n
+        if endian_read_u32_le(buf, at) == 18
+            if seen == which
+                return endian_read_u32_le(buf, at + 16)
+            seen += 1
+        at += 4
+    0u32
+
+# The binding count of the first vertex-input state.
+[[test_helper]]
+fn binding_count_at(buf: [u8], n: i64) -> u32
+    var at: i64 = 0
+    while at + 20 <= n
+        if endian_read_u32_le(buf, at) == 19
+            return endian_read_u32_le(buf, at + 16)
+        at += 4
+    0u32
+
+# The module id of the `which`-th shader-stage create info.
+[[test_helper]]
+fn stage_module(buf: [u8], n: i64, which: i64) -> u64
+    var seen: i64 = 0
+    var at: i64 = 0
+    while at + 28 <= n
+        if endian_read_u32_le(buf, at) == 18
+            if seen == which
+                return endian_read_u64_le(buf, at + 20)
+            seen += 1
+        at += 4
+    0
+
+# The topology of the first input-assembly state.
+[[test_helper]]
+fn topology_at(buf: [u8], n: i64) -> u32
+    var at: i64 = 0
+    while at + 20 <= n
+        if endian_read_u32_le(buf, at) == 20
+            return endian_read_u32_le(buf, at + 16)
+        at += 4
+    0u32
+
+# vkCmdDrawMeshTasksEXT launches one group on each axis. The host does the same.
+[[test]]
+fn test_mesh_draw_records_one_task_group() -> i32
+    var drawn: [512]u8 = [0; 512]
+    let bare: i64 = stage_record_mesh(@drawn, span_empty<u8>(), span_empty<u64>())
+    assert bare > 28, "one mesh task group is recorded"
+    var found: bool = false
+    var at: i64 = 0
+    while at + 28 <= bare
+        if endian_read_u32_le(@drawn, at) == 332
+            assert endian_read_u32_le(@drawn, at + 4) == 0, "the draw asks for no reply"
+            assert endian_read_u64_le(@drawn, at + 8) == 0x6d1, "the draw is on the command buffer"
+            assert endian_read_u32_le(@drawn, at + 16) == 1, "one group on x"
+            assert endian_read_u32_le(@drawn, at + 20) == 1, "one group on y"
+            assert endian_read_u32_le(@drawn, at + 24) == 1, "one group on z"
+            found = true
+        at += 4
+    assert found, "vkCmdDrawMeshTasksEXT"
+    var cull: [16]u8 = [0; 16]
+    var one: [1]u64 = [0x711; 1]
+    let with_cull: i64 = stage_record_mesh(@drawn, @cull, @one)
+    assert with_cull > bare, "the cull uniform is uploaded before the draw"
+    assert endian_read_u32_le(@drawn, 0) == 117, "vkCmdUpdateBuffer"
+    assert endian_read_u64_le(@drawn, 16) == mesh_uniform_id(), "the cull block's buffer"
+    assert endian_read_u32_le(@drawn, 64) == 126, "the uniform is visible to the mesh shaders"
+    assert endian_read_u32_le(@drawn, 84) == 0x00180080, "task, mesh, and fragment wait for the upload"
+    var short: [8]u8 = [0; 8]
+    assert stage_record_mesh(@drawn, @short, span_empty<u64>()) == 0, "eight bytes are not the cull block"
+    assert stage_record_mesh(@drawn, span_empty<u8>(), @one) == 0, "a set needs the uniform it binds"
+    0
+
+# The mesh pipeline has no vertex inputs. A task shader is a third stage.
+[[test]]
+fn test_mesh_pipeline_names_mesh_and_fragment_stages() -> i32
+    var bare: [4096]u8 = [0; 4096]
+    var tasked: [4096]u8 = [0; 4096]
+    let bare_n: i64 = stage_pipeline_tasks(@bare, false, false)
+    let tasked_n: i64 = stage_pipeline_tasks(@tasked, true, false)
+    assert bare_n > 36, "the mesh pipeline fits"
+    assert tasked_n > bare_n, "the task stage is extra"
+    assert endian_read_u32_le(@bare, 36) == 65, "vkCreateGraphicsPipelines"
+    assert stage_words(@bare, bare_n, 18) == 2, "mesh and fragment"
+    assert stage_bit(@bare, bare_n, 0) == 0x80, "the mesh shader stage"
+    assert stage_module(@bare, bare_n, 0) == mesh_module_id(), "the mesh module"
+    assert stage_bit(@bare, bare_n, 1) == 0x10, "the fragment shader stage"
+    assert stage_module(@bare, bare_n, 1) == fragment_module_id(), "the fragment module"
+    assert stage_words(@tasked, tasked_n, 18) == 3, "task, mesh, and fragment"
+    assert stage_bit(@tasked, tasked_n, 0) == 0x40, "the task shader stage"
+    assert stage_module(@tasked, tasked_n, 0) == task_module_id(), "the task module"
+    assert stage_bit(@tasked, tasked_n, 1) == 0x80, "the mesh shader follows the task shader"
+    assert binding_count_at(@bare, bare_n) == 0, "a mesh shader has no vertex buffer"
+    var lines: [4096]u8 = [0; 4096]
+    let lines_n: i64 = stage_pipeline_tasks(@lines, false, true)
+    assert topology_at(@lines, lines_n) == 1, "line primitives stay lines"
+    assert topology_at(@bare, bare_n) == 3, "the red triangle is a triangle list"
+    assert mesh_descriptor_stages() == 0xd0, "the cull uniform is visible to task, mesh, and fragment"
+    0
+
+# The mesh device chains the five mesh-shader bools under host image copy.
+[[test]]
+fn test_mesh_device_enables_mesh_and_task_shaders() -> i32
+    var ordinary: [1024]u8 = [0; 1024]
+    var meshed: [2048]u8 = [0; 2048]
+    let ordinary_n: i64 = stage_device_command(@ordinary, 0u32)
+    let meshed_n: i64 = stage_device_mesh(@meshed, 0u32)
+    assert ordinary_n == 228, "the default device is unchanged"
+    assert meshed_n > ordinary_n, "the mesh feature struct is extra"
+    assert endian_read_u32_le(@meshed, 36) == 11, "vkCreateDevice"
+    var at: i64 = 0
+    var found: bool = false
+    while at + 36 <= meshed_n
+        if endian_read_u32_le(@meshed, at) == 1000328000
+            assert endian_read_u64_le(@meshed, at + 4) == 0, "mesh features end the chain"
+            assert endian_read_u32_le(@meshed, at + 12) == 1, "taskShader"
+            assert endian_read_u32_le(@meshed, at + 16) == 1, "meshShader"
+            assert endian_read_u32_le(@meshed, at + 20) == 0, "multiview stays off"
+            assert endian_read_u32_le(@meshed, at + 24) == 0, "fragment shading rate stays off"
+            assert endian_read_u32_le(@meshed, at + 28) == 0, "mesh queries stay off"
+            assert endian_read_u32_le(@meshed, at + 32) == 1, "hostImageCopy stays enabled"
+            found = true
+        at += 4
+    assert found, "VkPhysicalDeviceMeshShaderFeaturesEXT"
+    assert has_bytes(@meshed, meshed_n, "VK_EXT_mesh_shader"), "the mesh shader extension"
+    assert has_bytes(@meshed, meshed_n, "VK_EXT_host_image_copy"), "host image copy stays enabled"
+    assert endian_read_u64_le(@meshed, meshed_n - 8) == 0x501, "the guest device id"
+    0
+
+# Only the three mesh-shader samples take the mesh draw. The geometry sample stays a vertex draw.
+[[test]]
+fn test_mesh_draw_is_only_the_three_mesh_samples() -> i32
+    assert mesh_draw_sample("mesh_shading"), "mesh_shading draws its mesh shader"
+    assert mesh_draw_sample("hpp_mesh_shading"), "hpp_mesh_shading draws its mesh shader"
+    assert mesh_draw_sample("mesh_shader_culling"), "mesh_shader_culling draws its mesh shader"
+    assert not mesh_draw_sample("gshader_to_mshader"), "the geometry sample stays on the raster path"
+    assert not mesh_draw_sample("hello_triangle"), "a triangle is not a mesh draw"
+    0

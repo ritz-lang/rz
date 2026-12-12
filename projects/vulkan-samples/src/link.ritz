@@ -1,0 +1,222 @@
+# link: the text protocol between the guest and the GPU host.
+#
+# The guest writes VS1 lines on stdout. The host replies on stdin, one line
+# each, after HELLO and after END. Shader handles are the order the guest
+# submitted them, starting at 0 for each sample. Kernel log lines on the
+# console do not start with VS1, so the host ignores them.
+
+import ritzlib.base64 { Alphabet, base64_decode, base64_encode }
+import ritzlib.fd { Fd, fd_stdin, fd_stdout }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import device { Device, Frame, RunError, frame_empty }
+import kind { Stage }
+
+# One reply from the host. Payloads are owned, so the line can be dropped.
+pub enum Reply
+    Name(String)
+    Handle(i64)
+    Frame
+        width: i64
+        height: i64
+        pixels: Vec<u8>
+    Compute(Vec<u8>)
+    Ok
+    Fail(String)
+
+# The reply `line` is. `line` may carry a trailing newline; it is trimmed.
+pub fn parse_reply(line: StrView) -> Result<Reply, RunError>
+    let text: StrView = line.trim()
+    if not text.starts_with("VS1 ")
+        return Err(RunError.Rejected(string_from("reply is not VS1")))
+    let rest: StrView = text.skip(4)
+    if rest.eq("OK")
+        return Ok(Reply.Ok)
+    let pair = match rest.split_once(' ')
+        Some(found) => found
+        None => return Err(RunError.Rejected(string_from("short reply")))
+    match pair.before
+        "OK" => Ok(Reply.Ok)
+        "NAME" => Ok(Reply.Name(string_from(pair.after)))
+        "FAIL" => Ok(Reply.Fail(string_from(pair.after)))
+        "HANDLE" =>
+            match pair.after.parse_i64()
+                Some(n) => Ok(Reply.Handle(n))
+                None => Err(RunError.Rejected(string_from("bad handle")))
+        "COMPUTE" =>
+            match base64_decode(pair.after, Alphabet.Standard)
+                Ok(bytes) => Ok(Reply.Compute(bytes))
+                Err(_) => Err(RunError.Rejected(string_from("bad compute payload")))
+        "FRAME" => parse_frame(pair.after)
+        _ => Err(RunError.Rejected(string_from("unknown reply")))
+
+fn parse_frame(text: StrView) -> Result<Reply, RunError>
+    let size = match text.split_once(' ')
+        Some(found) => found
+        None => return Err(RunError.Rejected(string_from("frame is missing its size")))
+    let width: i64 = match size.before.parse_i64()
+        Some(n) => n
+        None => return Err(RunError.Rejected(string_from("frame width")))
+    let rest = match size.after.split_once(' ')
+        Some(found) => found
+        None => return Err(RunError.Rejected(string_from("frame is missing its pixels")))
+    let height: i64 = match rest.before.parse_i64()
+        Some(n) => n
+        None => return Err(RunError.Rejected(string_from("frame height")))
+    match base64_decode(rest.after, Alphabet.Standard)
+        Ok(pixels) => Ok(Reply.Frame { width: width, height: height, pixels: pixels })
+        Err(_) => Err(RunError.Rejected(string_from("frame pixels")))
+
+# `VS1 MODULE <stage> <base64>` for `code`. No newline.
+pub fn module_line(stage: Stage, code: [u8]) -> String
+    let encoded: String = base64_encode(code, Alphabet.Standard)
+    let stage_name: StrView = stage.name()
+    let b64: StrView = encoded.as_view()
+    var line: String = string_new()
+    format_into(@&line, "VS1 MODULE {stage_name} {b64}")
+    line
+
+fn draw_line(vert: i64, frag: i64, count: i64, vertices: [u8]) -> String
+    let encoded: String = base64_encode(vertices, Alphabet.Standard)
+    let b64: StrView = encoded.as_view()
+    var line: String = string_new()
+    format_into(@&line, "VS1 DRAW {vert} {frag} {count} {b64}")
+    line
+
+# The guest end of the link. `input` is the host's replies, `output` the
+# requests. Handles restart at 0 in each sample.
+pub struct HostGpu
+    input: Fd
+    output: Fd
+    name: String
+    next: i64
+
+impl HostGpu
+    # Stdin and stdout. The name is empty until connect.
+    pub fn new() -> HostGpu
+        HostGpu {
+            input: fd_stdin(),
+            output: fd_stdout(),
+            name: string_new(),
+            next: 0,
+        }
+
+    fn send_text(self: @&HostGpu, line: StrView) -> Result<(), RunError>
+        match self.output.write_str(line)
+            Ok(_) => pass
+            Err(err) => return Err(RunError.Rejected(string_from(err.message())))
+        match self.output.write_str("\n")
+            Ok(_) => Ok(())
+            Err(err) => Err(RunError.Rejected(string_from(err.message())))
+
+    fn read_line(self: @&HostGpu) -> Result<String, RunError>
+        var line: String = string_new()
+        var byte: [1]u8
+        loop
+            let n: i64 = match self.input.read(span_from_ptr<u8>(@byte[0], 1))
+                Ok(got) => got
+                Err(err) => return Err(RunError.Rejected(string_from(err.message())))
+            if n == 0
+                return Err(RunError.Rejected(string_from("end of input")))
+            if byte[0] == '\n'
+                break
+            if byte[0] != '\r'
+                if not line.push(byte[0])
+                    return Err(RunError.Rejected(string_from("out of memory")))
+        Ok(line)
+
+    fn read_reply(self: @&HostGpu) -> Result<Reply, RunError>
+        var skips: i64 = 0
+        while skips < 64
+            let line: String = self.read_line()?
+            let text: StrView = line.as_view().trim()
+            if text.starts_with("VS1 ")
+                return parse_reply(text)
+            skips += 1
+        Err(RunError.Rejected(string_from("no VS1 reply")))
+
+    # Ask the host which GPU it has. The name stays on this value.
+    pub fn connect(self: @&HostGpu) -> Result<(), RunError>
+        self.send_text("VS1 HELLO")?
+        match self.read_reply()
+            Ok(reply) =>
+                match reply
+                    Name(n) =>
+                        self.name = n
+                        Ok(())
+                    Fail(reason) => Err(RunError.Rejected(reason))
+                    Handle(_) => Err(RunError.Rejected(string_from("hello reply was not a name")))
+                    Ok => Err(RunError.Rejected(string_from("hello reply was not a name")))
+                    Compute(_) => Err(RunError.Rejected(string_from("hello reply was not a name")))
+                    Frame { width, height, pixels } =>
+                        var why: String = string_new()
+                        let nbytes: i64 = pixels.len
+                        format_into(@&why, "hello reply was a {width}x{height} frame ({nbytes} bytes)")
+                        Err(RunError.Rejected(why))
+            Err(err) => Err(err)
+
+    # Tell the host the sweep is over.
+    pub fn quit(self: @&HostGpu) -> Result<(), RunError>
+        self.send_text("VS1 QUIT")
+
+fn frame_from(reply: Reply) -> Result<Frame, RunError>
+    match reply
+        Frame { width, height, pixels } =>
+            Ok(Frame { width: width, height: height, pixels: pixels, compute: vec_new<u8>() })
+        Compute(bytes) =>
+            Ok(Frame { width: 0, height: 0, pixels: vec_new<u8>(), compute: bytes })
+        Ok => Ok(frame_empty())
+        Fail(reason) => Err(RunError.Rejected(reason))
+        Name(text) => Err(RunError.Rejected(text))
+        Handle(n) =>
+            var why: String = string_new()
+            format_into(@&why, "end replied with handle {n}")
+            Err(RunError.Rejected(why))
+
+impl Device for HostGpu
+    fn begin_sample(self: @&HostGpu, id: StrView) -> Result<(), RunError>
+        self.next = 0
+        var line: String = string_new()
+        format_into(@&line, "VS1 BEGIN {id}")
+        self.send_text(line.as_view())
+
+    fn shader_module(self: @&HostGpu, stage: Stage, code: [u8]) -> Result<i64, RunError>
+        let line: String = module_line(stage, code)
+        self.send_text(line.as_view())?
+        let handle: i64 = self.next
+        self.next += 1
+        Ok(handle)
+
+    fn draw(self: @&HostGpu, vert: i64, frag: i64, vertices: [u8], count: i64) -> Result<(), RunError>
+        let line: String = draw_line(vert, frag, count, vertices)
+        self.send_text(line.as_view())
+
+    fn dispatch(self: @&HostGpu, comp: i64, x: i64, y: i64, z: i64) -> Result<(), RunError>
+        var line: String = string_new()
+        format_into(@&line, "VS1 DISPATCH {comp} {x} {y} {z}")
+        self.send_text(line.as_view())
+
+    fn trace(self: @&HostGpu, raygen: i64) -> Result<(), RunError>
+        var line: String = string_new()
+        format_into(@&line, "VS1 TRACE {raygen}")
+        self.send_text(line.as_view())
+
+    fn mesh(self: @&HostGpu, shader: i64) -> Result<(), RunError>
+        var line: String = string_new()
+        format_into(@&line, "VS1 MESH {shader}")
+        self.send_text(line.as_view())
+
+    fn end_sample(self: @&HostGpu) -> Result<Frame, RunError>
+        self.send_text("VS1 END")?
+        match self.read_reply()
+            Ok(reply) => frame_from(reply)
+            Err(err) => Err(err)
+
+    fn device_name(self: @&HostGpu) -> StrView
+        if self.name.as_view().len == 0
+            return "unconnected"
+        self.name.as_view()

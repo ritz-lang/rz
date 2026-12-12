@@ -1,0 +1,289 @@
+# vs1: the host's replies and the guest's request lines.
+#
+# A reply is one line. The guest's console keeps 255 bytes of a line, so a
+# frame reply is a 6x6 image: 144 bytes, 192 of base64, 206 with the prefix.
+
+import ritzlib.base64 { Alphabet, base64_decode, base64_encode }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import device { Device, Frame, RunError }
+import kind { Stage, stage_from }
+import nbody { is_nbody }
+
+# One guest request. Non-VS1 console text is `Ignore`.
+pub enum Command
+    Hello
+    Quit
+    End
+    Begin(String)
+    Module
+        stage: Stage
+        code: Vec<u8>
+    Draw
+        vert: i64
+        frag: i64
+        count: i64
+        vertices: Vec<u8>
+    Dispatch
+        comp: i64
+        x: i64
+        y: i64
+        z: i64
+    Trace(i64)
+    Mesh(i64)
+    Ignore
+
+# `VS1 NAME <device>`.
+pub fn name_reply(name: StrView) -> String
+    var line: String = string_new()
+    format_into(@&line, "VS1 NAME {name}")
+    line
+
+# `VS1 FAIL <reason>`, shortened so the console line can hold it.
+pub fn fail_reply(reason: StrView) -> String
+    let room: i64 = 200 - 9
+    let why: StrView = reason.take(room)
+    var line: String = string_new()
+    format_into(@&line, "VS1 FAIL {why}")
+    line
+
+# `VS1 COMPUTE <base64>`.
+pub fn compute_reply(bytes: [u8]) -> String
+    let encoded: String = base64_encode(bytes, Alphabet.Standard)
+    let b64: StrView = encoded.as_view()
+    var line: String = string_new()
+    format_into(@&line, "VS1 COMPUTE {b64}")
+    line
+
+# `VS1 FRAME <width> <height> <base64>`.
+pub fn frame_reply(width: i64, height: i64, pixels: [u8]) -> String
+    let encoded: String = base64_encode(pixels, Alphabet.Standard)
+    let b64: StrView = encoded.as_view()
+    var line: String = string_new()
+    format_into(@&line, "VS1 FRAME {width} {height} {b64}")
+    line
+
+# `readback frame <width> <height> <base64>`. The Venus queue already
+# copied these pixels; the line is not a host-link request.
+pub fn guest_frame_line(width: i64, height: i64, pixels: [u8]) -> String
+    let encoded: String = base64_encode(pixels, Alphabet.Standard)
+    let b64: StrView = encoded.as_view()
+    var line: String = string_new()
+    format_into(@&line, "readback frame {width} {height} {b64}")
+    line
+
+# `readback compute <base64>`. The Venus queue already copied this buffer.
+pub fn guest_compute_line(bytes: [u8]) -> String
+    let encoded: String = base64_encode(bytes, Alphabet.Standard)
+    let b64: StrView = encoded.as_view()
+    var line: String = string_new()
+    format_into(@&line, "readback compute {b64}")
+    line
+
+fn bad(text: StrView) -> Result<Command, RunError>
+    Err(RunError.Rejected(string_from(text)))
+
+fn word_i64(text: StrView) -> Option<i64>
+    text.parse_i64()
+
+fn parse_module(rest: StrView) -> Result<Command, RunError>
+    let pair = match rest.split_once(' ')
+        Some(found) => found
+        None => return bad("module is missing its bytes")
+    let stage: Stage = match stage_from(pair.before)
+        Some(found) => found
+        None => return bad("unknown stage")
+    match base64_decode(pair.after, Alphabet.Standard)
+        Ok(code) => Ok(Command.Module { stage: stage, code: code })
+        Err(_) => bad("module bytes")
+
+fn parse_draw(rest: StrView) -> Result<Command, RunError>
+    let vert_pair = match rest.split_once(' ')
+        Some(found) => found
+        None => return bad("draw is short")
+    let frag_pair = match vert_pair.after.split_once(' ')
+        Some(found) => found
+        None => return bad("draw is short")
+    let count_pair = match frag_pair.after.split_once(' ')
+        Some(found) => found
+        None => return bad("draw is short")
+    let vert: i64 = match word_i64(vert_pair.before)
+        Some(n) => n
+        None => return bad("draw vertex")
+    let frag: i64 = match word_i64(frag_pair.before)
+        Some(n) => n
+        None => return bad("draw fragment")
+    let count: i64 = match word_i64(count_pair.before)
+        Some(n) => n
+        None => return bad("draw count")
+    match base64_decode(count_pair.after, Alphabet.Standard)
+        Ok(vertices) => Ok(Command.Draw { vert: vert, frag: frag, count: count, vertices: vertices })
+        Err(_) => bad("draw vertices")
+
+fn parse_dispatch(rest: StrView) -> Result<Command, RunError>
+    let comp_pair = match rest.split_once(' ')
+        Some(found) => found
+        None => return bad("dispatch is short")
+    let x_pair = match comp_pair.after.split_once(' ')
+        Some(found) => found
+        None => return bad("dispatch is short")
+    let y_pair = match x_pair.after.split_once(' ')
+        Some(found) => found
+        None => return bad("dispatch is short")
+    let comp: i64 = match word_i64(comp_pair.before)
+        Some(n) => n
+        None => return bad("dispatch handle")
+    let x: i64 = match word_i64(x_pair.before)
+        Some(n) => n
+        None => return bad("dispatch x")
+    let y: i64 = match word_i64(y_pair.before)
+        Some(n) => n
+        None => return bad("dispatch y")
+    let z: i64 = match word_i64(y_pair.after)
+        Some(n) => n
+        None => return bad("dispatch z")
+    Ok(Command.Dispatch { comp: comp, x: x, y: y, z: z })
+
+fn parse_one(rest: StrView, trace: bool) -> Result<Command, RunError>
+    match word_i64(rest)
+        Some(n) =>
+            if trace
+                Ok(Command.Trace(n))
+            else
+                Ok(Command.Mesh(n))
+        None => bad("bad handle")
+
+# The request `line` is. A kernel log line is `Ignore`.
+pub fn parse_command(line: StrView) -> Result<Command, RunError>
+    let text: StrView = line.trim()
+    if not text.starts_with("VS1 ")
+        return Ok(Command.Ignore)
+    let rest: StrView = text.skip(4)
+    # A kernel line can land between the word and its newline.
+    if rest.eq("HELLO") or rest.starts_with("HELLO")
+        return Ok(Command.Hello)
+    if rest.eq("QUIT")
+        return Ok(Command.Quit)
+    if rest.eq("END")
+        return Ok(Command.End)
+    # The console echoes a reply. The guest never sends these words.
+    if rest.eq("OK") or rest.starts_with("NAME ") or rest.starts_with("FAIL ") or rest.starts_with("HANDLE ") or rest.starts_with("FRAME ") or rest.starts_with("COMPUTE ")
+        return Ok(Command.Ignore)
+    let pair = match rest.split_once(' ')
+        Some(found) => found
+        None => return bad("short request")
+    match pair.before
+        "BEGIN" => Ok(Command.Begin(string_from(pair.after)))
+        "MODULE" => parse_module(pair.after)
+        "DRAW" => parse_draw(pair.after)
+        "DISPATCH" => parse_dispatch(pair.after)
+        "TRACE" => parse_one(pair.after, true)
+        "MESH" => parse_one(pair.after, false)
+        _ => bad("unknown request")
+
+# What the host writes back. `Silent` is a request the guest does not read.
+pub enum Step
+    Silent
+    Reply(String)
+    Stop
+
+# The sample in progress. `id` stays alive for the device's view of it.
+# `fault` is the first rejection, reported when the guest sends END.
+pub struct Link
+    fault: String
+    id: String
+
+# A link with no sample and no fault.
+pub fn link_new() -> Link
+    Link { fault: string_new(), id: string_new() }
+
+fn note_fault(link: @&Link, err: RunError)
+    if link.fault.len() != 0
+        return
+    link.fault = err.describe()
+
+fn has_fault(link: @Link) -> bool
+    link.fault.len() != 0
+
+fn ok_reply() -> String
+    var line: String = string_new()
+    format_into(@&line, "VS1 OK")
+    line
+
+fn reply_for(link: @Link, frame: Frame) -> String
+    let pixels: Span<u8> = span_from_vec<u8>(@frame.pixels)
+    let compute: Span<u8> = span_from_vec<u8>(@frame.compute)
+    let bytes: i64 = frame.width * frame.height * 4
+    if is_nbody(link.id.as_view()) and compute.len > 0
+        return compute_reply(compute)
+    if frame.width > 0 and bytes > 0 and pixels.len >= bytes
+        return frame_reply(frame.width, frame.height, pixels)
+    if compute.len > 0
+        return compute_reply(compute)
+    ok_reply()
+
+fn remember(link: @&Link, err: RunError) -> Step
+    note_fault(link, err)
+    Step.Silent
+
+# Run `cmd` on `gpu`. HELLO and END are the only requests that get a reply.
+# A rejection stays on `link` until END, because the guest does not read
+# between them.
+pub fn apply<D: Device>(link: @&Link, gpu: @&D, cmd: Command) -> Step
+    match cmd
+        Hello => Step.Reply(name_reply(gpu.device_name()))
+        Quit => Step.Stop
+        Ignore => Step.Silent
+        Begin(name) =>
+            link.fault.clear()
+            link.id = name
+            match gpu.begin_sample(link.id.as_view())
+                Ok(_) => Step.Silent
+                Err(err) => remember(link, err)
+        Module { stage, code } =>
+            if has_fault(link)
+                return Step.Silent
+            let bytes: Span<u8> = span_from_vec<u8>(@code)
+            match gpu.shader_module(stage, bytes)
+                Ok(_) => Step.Silent
+                Err(err) => remember(link, err)
+        Command.Draw { vert, frag, count, vertices } =>
+            if has_fault(link)
+                return Step.Silent
+            let bytes: Span<u8> = span_from_vec<u8>(@vertices)
+            match gpu.draw(vert, frag, bytes, count)
+                Ok(_) => Step.Silent
+                Err(err) => remember(link, err)
+        Command.Dispatch { comp, x, y, z } =>
+            if has_fault(link)
+                return Step.Silent
+            match gpu.dispatch(comp, x, y, z)
+                Ok(_) => Step.Silent
+                Err(err) => remember(link, err)
+        Trace(handle) =>
+            if has_fault(link)
+                return Step.Silent
+            match gpu.trace(handle)
+                Ok(_) => Step.Silent
+                Err(err) => remember(link, err)
+        Mesh(handle) =>
+            if has_fault(link)
+                return Step.Silent
+            match gpu.mesh(handle)
+                Ok(_) => Step.Silent
+                Err(err) => remember(link, err)
+        End =>
+            if has_fault(link)
+                let reply: String = fail_reply(link.fault.as_view())
+                link.fault.clear()
+                return Step.Reply(reply)
+            match gpu.end_sample()
+                Ok(frame) => Step.Reply(reply_for(link, frame))
+                Err(err) =>
+                    let reply: String = fail_reply(err.describe().as_view())
+                    Step.Reply(reply)
