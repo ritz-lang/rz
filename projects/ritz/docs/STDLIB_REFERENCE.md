@@ -3498,6 +3498,7 @@ pub struct Received
 |----------|-----------|-------------|
 | `send` | `fn(to: @CapHandle, msg: @Message) -> Result<(), Errno>` | Send on the endpoint `to` names; `Err(Perm)` without SEND |
 | `recv` | `fn(from: @CapHandle, msg: @&Message) -> Result<Received, Errno>` | Take one message; `Err(Again)` when empty, `Err(Perm)` without RECV |
+| `recv_within` | `fn(from: @CapHandle, msg: @&Message, patience: Duration) -> Result<Received, Errno>` | `recv`, parked on the endpoint while it is empty; `Err(TimedOut)` when nothing came within `patience` |
 | `close` | `fn(endpoint: @CapHandle) -> Result<(), Errno>` | Drop the caller's endpoint handle |
 
 | `Watch` method | Signature | Description |

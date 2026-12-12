@@ -1,0 +1,124 @@
+# test_prompt_channel.ritz - prism-prompt's end of the prompt channel: a
+# header becomes a prompt, a verdict is an answer and nothing else is, and
+# a failed call names how the channel failed.
+
+import ritzlib.cap { CAP_RIGHT_WRITE, CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.ipc { Message }
+import ritzlib.strview { StrView }
+
+import prompt.app { PortError, PromptPort }
+import prompt.channel { HeaderError, PromptChannel, port_error, prompt_of, verdict_of }
+import protocol.prompt {
+    ElevateKind, Lifetime, MSG_AUTH, PromptError, PromptHeader, PromptMessage, Verdict, put_prompt,
+}
+
+[[test_helper]]
+fn framed(msg: PromptMessage) -> Message
+    var out: Message = Message.new(MSG_AUTH)
+    match put_prompt(@&out, msg)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the message fits"
+    out
+
+[[test]]
+fn test_prompt_channel_builds_the_prompt_from_a_header() -> i32
+    let h: PromptHeader = PromptHeader {
+        kind: ElevateKind.Power, rights: CAP_RIGHT_WRITE, lifetime: Lifetime.Once,
+        app: "Settings", scope: "", reason: "restart", phrase: "",
+    }
+    let msg: Message = framed(PromptMessage.Header(h))
+    match prompt_of(@msg, msg.payload_len())
+        Ok(p) =>
+            assert p.password().is_empty(), "nothing typed yet"
+        Err(_) =>
+            assert false, "a header is a prompt"
+    0
+
+[[test]]
+fn test_prompt_channel_refuses_a_first_message_that_is_no_header() -> i32
+    let verdict: Message = framed(PromptMessage.Verdict(Verdict.Accepted))
+    match prompt_of(@verdict, verdict.payload_len())
+        Ok(_) =>
+            assert false, "a verdict is no header"
+        Err(e) =>
+            match e
+                NotHeader => pass
+                _ =>
+                    assert false, "NotHeader"
+    var junk: Message = Message.new(MSG_AUTH)
+    junk.payload[0] = 99
+    match prompt_of(@junk, 1)
+        Ok(_) =>
+            assert false, "junk is no header"
+        Err(e) =>
+            match e
+                Frame(f) =>
+                    assert f == PromptError.UnknownOp
+                _ =>
+                    assert false, "a bad frame"
+    0
+
+[[test]]
+fn test_prompt_channel_takes_only_a_verdict_as_the_answer() -> i32
+    let wrong: Message = framed(PromptMessage.Verdict(Verdict.Wrong))
+    match verdict_of(@wrong, wrong.payload_len())
+        Ok(v) =>
+            assert v == Verdict.Wrong
+        Err(_) =>
+            assert false, "a verdict"
+    let cancel: Message = framed(PromptMessage.Cancel)
+    match verdict_of(@cancel, cancel.payload_len())
+        Ok(_) =>
+            assert false, "a cancel is no verdict"
+        Err(e) =>
+            assert e == PortError.Receive
+    var other: Message = framed(PromptMessage.Verdict(Verdict.Accepted))
+    other.set_msg_type(MSG_AUTH + 1)
+    match verdict_of(@other, other.payload_len())
+        Ok(_) =>
+            assert false, "another message type is no verdict"
+        Err(e) =>
+            assert e == PortError.Receive
+    0
+
+[[test]]
+fn test_prompt_channel_names_how_a_call_failed() -> i32
+    assert port_error(Errno.Pipe) == PortError.Closed
+    assert port_error(Errno.TimedOut) == PortError.Receive
+    assert port_error(Errno.Perm) == PortError.Send
+    0
+
+[[test]]
+fn test_prompt_channel_header_errors_describe_themselves() -> i32
+    let not_header: StrView = HeaderError.NotHeader.describe()
+    assert not not_header.is_empty()
+    let port: StrView = HeaderError.Port(PortError.Closed).describe()
+    assert port.eq("the prompt channel is closed")
+    0
+
+[[test]]
+fn test_prompt_channel_reports_a_channel_that_cannot_carry_anything() -> i32
+    # Off Harland every channel call fails, as a revoked endpoint's would.
+    var channel: PromptChannel = PromptChannel.new(CapHandle.from_packed(1))
+    match channel.await_prompt()
+        Ok(_) =>
+            assert false, "no header can arrive"
+        Err(e) =>
+            match e
+                Port(p) =>
+                    assert p == PortError.Send
+                _ =>
+                    assert false, "the channel failed"
+    match channel.check("pw")
+        Ok(_) =>
+            assert false, "no verdict can arrive"
+        Err(e) =>
+            assert e == PortError.Send
+    match channel.cancel()
+        Ok(_) =>
+            assert false, "the cancel cannot leave"
+        Err(e) =>
+            assert e == PortError.Send
+    0
