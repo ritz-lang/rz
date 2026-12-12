@@ -1,99 +1,280 @@
-# audio: the fixture pistol becomes PCM that is not silence.
+# audio: the wad's sounds decoded, placed by distance and side, mixed once
+# per shot, and fed to a speaker ahead of the device.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
 
 import lib.audio
-import lib.sim
+import lib.input { Held, command_from, held_none }
+import lib.play { Game, GameKey, game_from_file }
+import lib.sfx { Emitter, Noise, SFX_COUNT, Sfx }
+import lib.sim { World, world_from_file }
+import lib.wad { SoundLump }
 
 const ENODEV: i32 = 19
+const E1M1: StrView = "test/fixtures/e1m1.wad"
+const MAP: StrView = "test/fixtures/map.wad"
+const NORTH: u32 = 1073741824
+# A held trigger fires the pistol on tic 5 and every fourteenth tic after.
+const THREE_SHOTS: i64 = 33
+const ITEMUP_RATE: i64 = 11025          # Freedoom's DSITEMUP
 
+# A speaker that takes everything and measures it.
 struct Heard
-    len: i64
+    frames: i64
     energy: i64
+    queued: i64
 
 impl Speaker for Heard
-    fn play(self: @&Heard, pcm: [u8]) -> Result<(), AudioError>
-        self.len = pcm.len
-        var energy: i64 = 0
+    fn queued(self: @Heard) -> Result<i64, AudioError>
+        Ok(self.queued)
+
+    fn write(self: @&Heard, pcm: [u8]) -> Result<i64, AudioError>
+        self.frames += pcm.len / 4
         var i: i64 = 0
-        while i < pcm.len
-            let b: i64 = pcm[i] as i64
-            if b >= 128
-                energy += 256 - b
-            else if b != 0
-                energy += b
-            i += 1
-        self.energy = energy
-        Ok(())
+        while i + 1 < pcm.len
+            var v: i64 = (pcm[i] as i64) | ((pcm[i + 1] as i64) << 8)
+            if v >= 32768
+                v = 65536 - v
+            self.energy += v
+            i += 2
+        Ok(pcm.len)
 
-[[test]]
-fn test_the_pistol_lump_plays_as_pcm() -> i32
-    match world_from_file("test/fixtures/map.wad")
+fn heard() -> Heard
+    Heard { frames: 0, energy: 0, queued: 0 }
+
+[[test_helper]]
+fn lump_of(world: @World, sfx: Sfx) -> [u8]
+    for i in 0..world.sounds.len
+        if world.sounds[i].sfx == sfx
+            return span_from_vec<u8>(@world.sounds[i].bytes)
+    assert false, "the wad has the sound"
+    span_from_vec<u8>(@world.sounds[0].bytes)
+
+[[test_helper]]
+fn mixer_of(world: @World) -> Mixer
+    match Mixer.new(@world.sounds)
+        Ok(m) => m
         Err(_) =>
-            assert false, "the fixture map loads"
-            1
-        Ok(loaded) =>
-            let world: World = loaded
-            var heard = Heard { len: 0, energy: 0 }
-            match play_weapon(@&heard, @world.pistol)
-                Err(_) =>
-                    assert false, "the pistol lump plays"
-                    1
-                Ok(_) =>
-                    assert (heard.len % 128) == 0, "pcm is whole 128-byte units"
-                    assert heard.len > 128, "pcm is more than a header"
-                    assert heard.energy > 1000, "the shot is not silence"
-                    0
+            assert false, "the mixer fits"
+            Mixer.new(@world.sounds).unwrap()
+
+[[test_helper]]
+fn e1m1() -> World
+    match world_from_file(E1M1)
+        Ok(w) => w
+        Err(_) =>
+            assert false, "e1m1 loads"
+            world_from_file(E1M1).unwrap()
 
 [[test]]
-fn test_a_short_lump_is_truncated() -> i32
-    var heard = Heard { len: 0, energy: 0 }
-    let junk: [4]u8 = [1, 2, 3, 4]
-    match play_weapon(@&heard, @junk)
+fn test_every_sound_the_game_plays_is_in_the_fixture_and_decodes() -> i32
+    let world: World = e1m1()
+    assert world.sounds.len == SFX_COUNT, "one lump a sound"
+    let mixer: Mixer = mixer_of(@world)
+    for code in 0..SFX_COUNT
+        match Sfx.from(code as u8)
+            Some(sfx) =>
+                assert mixer.has(sfx), "each sound decodes"
+            None =>
+                assert false, "every value below SFX_COUNT is a sound"
+    0
+
+[[test]]
+fn test_dspistol_decodes_to_its_22050_hz_samples() -> i32
+    let world: World = e1m1()
+    let lump: [u8] = lump_of(@world, Sfx.Pistol)
+    match clip_of(lump)
+        Ok(clip) =>
+            assert clip.rate == 22050, "Freedoom's DSPISTOL is 22050 Hz"
+            assert clip.samples.len == lump.len - 8, "every byte after the header"
+            var loud: i64 = 0
+            for i in 0..clip.samples.len
+                if clip.samples.get(i) != 128
+                    loud += 1
+            assert loud > 1000, "the shot is not silence"
+        Err(_) =>
+            assert false, "DSPISTOL decodes"
+    0
+
+[[test]]
+fn test_a_short_or_foreign_lump_is_refused() -> i32
+    let short: [4]u8 = [3, 0, 0x11, 0x2B]
+    match clip_of(@short)
         Ok(_) =>
-            assert false, "a short lump is not a weapon"
-            1
-        Err(err) =>
-            match err
-                Truncated =>
-                    assert heard.len == 0, "a short lump is not played"
-                    0
-                _ =>
-                    assert false, "a short lump is truncated"
-                    1
-
-[[test]]
-fn test_a_lump_with_the_wrong_format_is_refused() -> i32
-    var heard = Heard { len: 0, energy: 0 }
-    let junk: [8]u8 = [0, 0, 0x11, 0x2B, 1, 0, 0, 0]
-    match play_weapon(@&heard, @junk)
+            assert false, "a short lump is no sound"
+        Err(e) =>
+            assert e.describe().eq("truncated"), "short"
+    let foreign: [8]u8 = [0, 0, 0x11, 0x2B, 1, 0, 0, 0]
+    match clip_of(@foreign)
         Ok(_) =>
             assert false, "format 0 is not a doom sound"
-            1
-        Err(err) =>
-            match err
-                BadFormat => 0
-                _ =>
-                    assert false, "format 0 is a bad format"
-                    1
+        Err(e) =>
+            assert e.describe().eq("bad format"), "format"
+    let overlong: [10]u8 = [3, 0, 0x11, 0x2B, 9, 0, 0, 0, 128, 128]
+    match clip_of(@overlong)
+        Ok(_) =>
+            assert false, "a count past the lump"
+        Err(e) =>
+            assert e.describe().eq("truncated"), "count past the end"
+    0
+
+fn monster_at(x: i64, y: i64) -> Noise
+    Noise { sfx: Sfx.PossPain, emitter: Emitter.Monster(0), x: x, y: y }
+
+fn placement(angle: u32, x: i64, y: i64) -> Option<Gains>
+    let ear = Listener { x: 0, y: 0, angle: angle }
+    ear.gains_for(@monster_at(x, y))
+
+# The volume of a sound `dist` units straight ahead of the listener.
+[[test_helper]]
+fn gain_at(dist: i64) -> i64
+    match placement(0, dist, 0)
+        Some(g) => g.left
+        None =>
+            assert false, "within S_CLIPPING_DIST is heard"
+            0
 
 [[test]]
-fn test_linux_play_reaches_the_pcm_device() -> i32
-    match world_from_file("test/fixtures/map.wad")
+fn test_the_players_own_sounds_are_full_and_centred() -> i32
+    let ear = Listener { x: 5000, y: 5000, angle: NORTH }
+    let own = Noise { sfx: Sfx.Pistol, emitter: Emitter.Player, x: 0, y: 0 }
+    match ear.gains_for(@own)
+        Some(g) =>
+            assert g.left == g.right, "centred"
+            assert g.left == centred().left, "full"
+        None =>
+            assert false, "the player always hears itself"
+    0
+
+[[test]]
+fn test_placement_fades_with_distance_and_pans_to_the_near_ear() -> i32
+    match placement(0, 100, 0)
+        Some(g) =>
+            assert g.left == g.right, "straight ahead is centred"
+            assert g.left > FULL / 2, "and loud"
+        None =>
+            assert false, "close by is heard"
+    match placement(0, 0, 100)
+        Some(g) =>
+            assert g.left > g.right, "north of an east-facing listener is the left ear"
+        None =>
+            assert false, "heard"
+    match placement(NORTH, 100, 0)
+        Some(g) =>
+            assert g.right > g.left, "east of a north-facing listener is the right ear"
+        None =>
+            assert false, "heard"
+    assert gain_at(150) == centred().left, "within S_CLOSE_DIST, full volume"
+    assert gain_at(700) < gain_at(300), "farther is quieter"
+    assert gain_at(700) > 0, "but heard"
+    assert placement(0, 1201, 0).is_none(), "past S_CLIPPING_DIST is silent"
+    0
+
+# DSPISTOL starts once for each shot, on the player's own channel.
+[[test]]
+fn test_the_mixer_plays_the_pistol_once_per_shot() -> i32
+    match game_from_file(MAP)
         Err(_) =>
             assert false, "the fixture map loads"
-            1
+        Ok(opened) =>
+            var game: Game = opened
+            game.on_key(GameKey.Enter)
+            var fire: Held = held_none()
+            fire.ctrl = true
+            for _ in 0..THREE_SHOTS
+                game.tic(fire)
+            assert game.bullets() == 47, "three shots"
+            assert game.mixer.starts(Sfx.Pistol) == 3, "one DSPISTOL a shot"
+            assert game.mixer.playing() == 1, "each cuts the last off: one channel"
+            var speaker: Heard = heard()
+            match feed(@&game.mixer, @&speaker)
+                Ok(frames) =>
+                    assert frames == LEAD_FRAMES, "topped up to the lead"
+                    assert speaker.energy > 0, "the shot is heard"
+                Err(_) =>
+                    assert false, "the fake speaker takes it"
+    0
+
+[[test]]
+fn test_a_sound_plays_to_its_end_then_the_channel_frees() -> i32
+    let world: World = e1m1()
+    var mixer: Mixer = mixer_of(@world)
+    mixer.start(Sfx.ItemUp, Emitter.Player, centred())
+    assert mixer.playing() == 1, "playing"
+    var pcm: Vec<u8> = vec_new<u8>()
+    let samples: i64 = lump_of(@world, Sfx.ItemUp).len - 8
+    let frames: i64 = samples * OUT_RATE / ITEMUP_RATE + 2
+    assert mixer.mix(@&pcm, frames), "mixed"
+    assert pcm.len == frames * 4, "four bytes a frame"
+    assert mixer.mix(@&pcm, 1), "one more frame"
+    assert mixer.playing() == 0, "the sound is over"
+    0
+
+[[test]]
+fn test_feed_tops_the_stream_up_in_whole_units_and_not_past_the_lead() -> i32
+    let world: World = e1m1()
+    var mixer: Mixer = mixer_of(@world)
+    var speaker: Heard = heard()
+    speaker.queued = LEAD_FRAMES - 100
+    match feed(@&mixer, @&speaker)
+        Ok(frames) =>
+            assert frames == 96, "three 32-frame units fit below the lead"
+            assert speaker.energy == 0, "nothing playing is silence"
+        Err(_) =>
+            assert false, "fed"
+    speaker.queued = LEAD_FRAMES
+    match feed(@&mixer, @&speaker)
+        Ok(frames) =>
+            assert frames == 0, "a full stream takes nothing"
+        Err(_) =>
+            assert false, "fed"
+    0
+
+[[test]]
+fn test_linux_has_no_hda_output() -> i32
+    match Hda.open()
+        Ok(_) =>
+            assert false, "linux has no pcm device"
+        Err(e) =>
+            match e
+                Device(errno) =>
+                    assert errno.code() == ENODEV, "no device"
+                _ =>
+                    assert false, "the device refuses"
+    0
+
+fn heard_from(world: @World, emitter_index: i64, first: Sfx, last: Sfx) -> bool
+    for noise in world.noises()
+        let code: i64 = noise.sfx as i64
+        let from_it: bool = match noise.emitter
+            Monster(i) => i == emitter_index
+            Player | Door => false
+        if from_it and code >= (first as i64) and code <= (last as i64)
+            return true
+    false
+
+# The former human cries out as it falls (A_Scream on its second death
+# frame), one of its three death cries, from where it stands.
+[[test]]
+fn test_a_dying_former_human_cries_out_from_its_place() -> i32
+    match world_from_file(MAP)
+        Err(_) =>
+            assert false, "the fixture map loads"
         Ok(loaded) =>
-            let world: World = loaded
-            var hda = Hda { on: true }
-            match play_weapon(@&hda, @world.pistol)
-                Ok(_) =>
-                    assert false, "linux does not play pcm"
-                    1
-                Err(err) =>
-                    match err
-                        Device(e) =>
-                            assert e.code() == ENODEV, "linux has no pcm device"
-                            0
-                        _ =>
-                            assert false, "the device refuses the play"
-                            1
+            var world: World = loaded
+            var fire: Held = held_none()
+            fire.ctrl = true
+            var n: i64 = 0
+            while n < 100 and world.foe_at(0).health > 0
+                world.tic(command_from(fire))
+                n += 1
+            assert world.foe_at(0).health == 0, "shot dead"
+            var cried: bool = false
+            for _ in 0..6
+                world.tic(command_from(held_none()))
+                cried = cried or heard_from(@world, 0, Sfx.PossDeath1, Sfx.PossDeath3)
+            assert cried, "a death cry"
+    0

@@ -1,20 +1,42 @@
-# audio: the pistol lump as 48 kHz stereo PCM for Harland HDA.
+# audio: the wad's sound effects mixed into 48 kHz stereo PCM for Harland
+# HDA, each placed by its distance and side from the player as vanilla's
+# S_AdjustSoundParams does.
 import ritzlib.errno { Errno }
-import ritzlib.gvec { Vec, vec_new }
-import ritzlib.pcm { pcm_play }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.pcm { PcmStream, pcm_open }
 import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
 import ritzlib.strview { StrView }
 
-const HEADER: i64 = 8
-const OUT_RATE: i64 = 48000
-const FRAME_BYTES: i64 = 4
-const ALIGN: i64 = 128
-const MAX_SAMPLES: i64 = 200000
-const MAX_PCM: i64 = 262144
-const SILENCE: i64 = 128
-const DOOM_SOUND: i64 = 3
+import lib.sfx { Emitter, Noise, SFX_COUNT, Sfx }
+import lib.wad { SoundLump }
+import lib.trig { FRAC, cos_bam, sin_bam }
 
-# Why a weapon lump did not play.
+const HEADER: i64 = 8
+const DOOM_SOUND: i64 = 3
+const SILENCE: i64 = 128
+const MAX_SAMPLES: i64 = 200000
+pub const OUT_RATE: i64 = 48000
+const FRAME_BYTES: i64 = 4
+# The stream takes whole 128-byte units: 32 frames.
+const UNIT_FRAMES: i64 = 32
+const CHANNELS: i64 = 8
+# Full volume, as a gain out of FULL.
+pub const FULL: i64 = 256
+# S_CLOSE_DIST and S_CLIPPING_DIST, map units: full volume within the one,
+# silence past the other.
+const CLOSE_DIST: i64 = 200
+const CLIP_DIST: i64 = 1200
+const STEREO_SWING: i64 = 96
+# Separation runs 0 (all left) to SEP_RANGE (all right); the middle is equally
+# loud in both ears.
+const SEP_RANGE: i64 = 254
+const SEP_CENTRE: i64 = 127
+# How far ahead of the device the mixer keeps the stream: three tics.
+pub const LEAD_FRAMES: i64 = 4096
+
+# Why a sound did not play.
 pub enum AudioError
     Truncated
     BadFormat
@@ -30,81 +52,297 @@ impl AudioError
             NoMem => "out of memory"
             Device(_) => "device"
 
-# Something that accepts one PCM buffer.
+# Where mixed PCM goes: 48 kHz signed 16-bit stereo, whole 128-byte units.
 pub trait Speaker
-    fn play(self: @&Self, pcm: [u8]) -> Result<(), AudioError>
+    # Frames written and not yet played.
+    fn queued(self: @Self) -> Result<i64, AudioError>
+    # Queue what fits of `pcm`: the bytes taken.
+    fn write(self: @&Self, pcm: [u8]) -> Result<i64, AudioError>
 
-# Harland's HD Audio output. On Linux the call is refused: there is no device.
+# No output: every frame is taken and never played. A machine with no
+# audio output plays the game silent through it.
+pub struct Mute
+    frames: i64                 # frames taken so far
+
+impl Speaker for Mute
+    fn queued(self: @Mute) -> Result<i64, AudioError>
+        Ok(LEAD_FRAMES)
+
+    fn write(self: @&Mute, pcm: [u8]) -> Result<i64, AudioError>
+        self.frames += pcm.len / FRAME_BYTES
+        Ok(pcm.len)
+
+# Harland's HD Audio output stream.
 pub struct Hda
-    on: bool
+    stream: PcmStream
 
-impl Speaker for Hda
-    fn play(self: @&Hda, pcm: [u8]) -> Result<(), AudioError>
-        if not self.on
-            return Err(AudioError.BadFormat)
-        match pcm_play(pcm)
-            Ok(_) => Ok(())
+impl Hda
+    # The output stream. Device(ENODEV) on Linux and on a machine with no
+    # audio output; Device(EBUSY) while another process plays.
+    pub fn open() -> Result<Hda, AudioError>
+        match pcm_open()
+            Ok(stream) => Ok(Hda { stream: stream })
             Err(e) => Err(AudioError.Device(e))
 
-fn read_u16(buf: [u8], at: i64) -> i64
-    (buf[at] as i64) | ((buf[at + 1] as i64) << 8)
+impl Speaker for Hda
+    fn queued(self: @Hda) -> Result<i64, AudioError>
+        match self.stream.status()
+            Ok(st) => Ok(st.queued)
+            Err(e) => Err(AudioError.Device(e))
 
-fn read_u32(buf: [u8], at: i64) -> i64
-    read_u16(buf, at) | (read_u16(buf, at + 2) << 16)
+    fn write(self: @&Hda, pcm: [u8]) -> Result<i64, AudioError>
+        match self.stream.write(pcm)
+            Ok(n) => Ok(n)
+            Err(e) => Err(AudioError.Device(e))
 
-fn sample_at(buf: [u8], count: i64, index: i64) -> i64
-    if index < 0 or index >= count
-        return 0
-    let u: i64 = buf[HEADER + index] as i64
-    (u - SILENCE) * 256
+# One sound lump's samples: unsigned 8-bit at `rate` Hz. A sound the wad
+# lacks has none.
+pub struct Clip
+    rate: i64
+    samples: Vec<u8>
 
-fn push_frame(out: @&Vec<u8>, sample: i64) -> bool
-    var bits: i64 = sample
-    if bits < -32768
-        bits = -32768
-    if bits > 32767
-        bits = 32767
-    if bits < 0
-        bits = bits + 65536
-    let lo: u8 = (bits & 255) as u8
-    let hi: u8 = ((bits >> 8) & 255) as u8
-    out.push(lo) and out.push(hi) and out.push(lo) and out.push(hi)
-
-fn weapon_pcm(lump: [u8]) -> Result<Vec<u8>, AudioError>
+# The samples of a DMX sound lump (format 3: rate, count, then the bytes).
+pub fn clip_of(lump: [u8]) -> Result<Clip, AudioError>
     if lump.len < HEADER
         return Err(AudioError.Truncated)
     let format: i64 = read_u16(lump, 0)
     let rate: i64 = read_u16(lump, 2)
-    let count: i64 = read_u32(lump, 4)
-    if format != DOOM_SOUND or rate <= 0
-        return Err(AudioError.BadFormat)
-    if count <= 0 or count > MAX_SAMPLES
+    let count: i64 = read_u16(lump, 4) | (read_u16(lump, 6) << 16)
+    if format != DOOM_SOUND or rate <= 0 or count <= 0 or count > MAX_SAMPLES
         return Err(AudioError.BadFormat)
     if count > lump.len - HEADER
         return Err(AudioError.Truncated)
-    let frames: i64 = (count * OUT_RATE) / rate
-    if frames <= 0 or frames > MAX_PCM / FRAME_BYTES
-        return Err(AudioError.BadFormat)
-    var out: Vec<u8> = vec_new<u8>()
-    var i: i64 = 0
-    while i < frames
-        let pos: i64 = i * rate
-        let idx: i64 = pos / OUT_RATE
-        let frac: i64 = pos % OUT_RATE
-        let a: i64 = sample_at(lump, count, idx)
-        let b: i64 = sample_at(lump, count, idx + 1)
-        let mixed: i64 = a + ((b - a) * frac) / OUT_RATE
-        if not push_frame(@&out, mixed)
+    var samples: Vec<u8> = vec_with_cap<u8>(count)
+    for i in 0..count
+        if not samples.push(lump[HEADER + i])
             return Err(AudioError.NoMem)
-        i += 1
-    let zero: u8 = 0
-    while (out.len % ALIGN) != 0
-        if not out.push(zero)
-            return Err(AudioError.NoMem)
-    Ok(out)
+    Ok(Clip { rate: rate, samples: samples })
 
-# Resample `lump` (Doom format 3) and play it. The PCM is 48 kHz signed
-# 16-bit stereo, a whole number of 128-byte units.
-pub fn play_weapon<S: Speaker>(speaker: @&S, lump: [u8]) -> Result<(), AudioError>
-    let pcm: Vec<u8> = weapon_pcm(lump)?
-    speaker.play(@pcm)
+impl Clip
+    # The sample `frac` (of FRAC) of the way from `index` to the next, as
+    # signed 16-bit: the last sample holds to the end.
+    fn at(self: @Clip, index: i64, frac: i64) -> i64
+        let a: i64 = (self.samples.get(index) as i64) - SILENCE
+        if index + 1 >= self.samples.len
+            return a * 256
+        let b: i64 = (self.samples.get(index + 1) as i64) - SILENCE
+        a * 256 + (b - a) * frac / 256
+
+fn silent() -> Clip
+    Clip { rate: 0, samples: vec_new<u8>() }
+
+fn read_u16(buf: [u8], at: i64) -> i64
+    (buf[at] as i64) | ((buf[at + 1] as i64) << 8)
+
+# How loud a sound is in each ear, out of FULL.
+pub struct Gains
+    left: i64
+    right: i64
+
+# Full volume, straight ahead: the player's own sounds.
+pub fn centred() -> Gains
+    split(FULL, SEP_CENTRE)
+
+# I_StartSound's split of `volume` between the ears by separation `sep`.
+fn split(volume: i64, sep: i64) -> Gains
+    let other: i64 = SEP_RANGE - sep
+    Gains {
+        left: volume - volume * sep * sep / 65536,
+        right: volume - volume * other * other / 65536,
+    }
+
+# Where the player hears from: map units, and the way they face.
+pub struct Listener
+    x: i64
+    y: i64
+    angle: u32
+
+impl Listener
+    # How `noise` reaches this listener: the player's own sounds at full
+    # volume, straight ahead; any other quieter with distance past
+    # CLOSE_DIST, None past CLIP_DIST, and louder in the ear on its side
+    # (S_AdjustSoundParams, I_StartSound's split).
+    pub fn gains_for(self: @Listener, noise: @Noise) -> Option<Gains>
+        match noise.emitter
+            Player => Some(centred())
+            Monster | Door => self.gains_at(noise.x, noise.y)
+
+    fn gains_at(self: @Listener, x: i64, y: i64) -> Option<Gains>
+        let dx: i64 = x - self.x
+        let dy: i64 = y - self.y
+        let angle: u32 = self.angle
+        let ax: i64 = if dx < 0 then 0 - dx else dx
+        let ay: i64 = if dy < 0 then 0 - dy else dy
+        let near: i64 = if ax < ay then ax else ay
+        let dist: i64 = ax + ay - near / 2
+        if dist > CLIP_DIST
+            return None
+        var volume: i64 = FULL
+        if dist > CLOSE_DIST
+            volume = FULL * (CLIP_DIST - dist) / (CLIP_DIST - CLOSE_DIST)
+        var sep: i64 = SEP_CENTRE
+        if dist > 0
+            let left_of: i64 = (cos_bam(angle) as i64) * dy - (sin_bam(angle) as i64) * dx
+            sep = SEP_CENTRE - STEREO_SWING * left_of / (dist * FRAC)
+        Some(split(volume, sep))
+
+# One sound playing: which, from whom, how far in and how fast.
+struct Voice
+    sfx: Sfx
+    emitter: Emitter
+    pos: i64                    # 16.16 samples into the clip
+    step: i64                   # 16.16 samples a frame
+    gains: Gains
+
+# The sounds playing, eight at most, and every clip the wad has.
+pub struct Mixer
+    clips: Vec<Clip>            # by Sfx value; a sound the wad lacks has none
+    channels: Vec<Option<Voice>>
+    next: i64                   # the channel a ninth sound takes
+    started: Vec<i64>           # sounds started, by Sfx value
+
+impl Mixer
+    # The mixer for the wad's sound `lumps`. A sound whose lump is missing
+    # or is not a DMX sound stays silent. NoMem when the tables do not fit.
+    pub fn new(lumps: @Vec<SoundLump>) -> Result<Mixer, AudioError>
+        var clips: Vec<Clip> = vec_new<Clip>()
+        var started: Vec<i64> = vec_new<i64>()
+        for _ in 0..SFX_COUNT
+            if not clips.push(silent()) or not started.push(0)
+                return Err(AudioError.NoMem)
+        for i in 0..lumps.len
+            let lump: @SoundLump = @lumps[i]
+            match clip_of(span_from_vec<u8>(@lump.bytes))
+                Ok(clip) => clips.set(lump.sfx as i64, clip)
+                Err(e) =>
+                    match e
+                        NoMem => return Err(AudioError.NoMem)
+                        Truncated | BadFormat | Device => pass
+        var channels: Vec<Option<Voice>> = vec_new<Option<Voice>>()
+        for _ in 0..CHANNELS
+            if not channels.push(None)
+                return Err(AudioError.NoMem)
+        Ok(Mixer { clips: clips, channels: channels, next: 0, started: started })
+
+    # True when the wad had this sound.
+    pub fn has(self: @Mixer, sfx: Sfx) -> bool
+        self.clips[sfx as i64].samples.len > 0
+
+    # How many times `sfx` has started.
+    pub fn starts(self: @Mixer, sfx: Sfx) -> i64
+        self.started.get(sfx as i64)
+
+    # Channels playing now.
+    pub fn playing(self: @Mixer) -> i64
+        var n: i64 = 0
+        for i in 0..self.channels.len
+            if self.channels.get(i).is_some()
+                n += 1
+        n
+
+    # Each of `noises` from the start, placed for `ear`; one out of its
+    # reach is not started.
+    pub fn hear(self: @&Mixer, noises: [Noise], ear: @Listener)
+        for noise in noises
+            match ear.gains_for(@noise)
+                Some(g) => self.start(noise.sfx, noise.emitter, g)
+                None => pass
+
+    # `sfx` from the start at `gains`, on the emitter's own channel, else a
+    # free one, else the oldest.
+    pub fn start(self: @&Mixer, sfx: Sfx, emitter: Emitter, gains: Gains)
+        if not self.has(sfx)
+            return
+        let at: i64 = sfx as i64
+        let slot: i64 = self.slot_for(emitter)
+        self.channels.set(slot, Some(Voice {
+            sfx: sfx,
+            emitter: emitter,
+            pos: 0,
+            step: self.clips[at].rate * FRAC / OUT_RATE,
+            gains: gains,
+        }))
+        self.started.set(at, self.started.get(at) + 1)
+
+    fn slot_for(self: @&Mixer, emitter: Emitter) -> i64
+        for i in 0..self.channels.len
+            match self.channels.get(i)
+                Some(v) =>
+                    if same_emitter(v.emitter, emitter)
+                        return i
+                None => pass
+        for i in 0..self.channels.len
+            if self.channels.get(i).is_none()
+                return i
+        let oldest: i64 = self.next
+        self.next = (self.next + 1) % CHANNELS
+        oldest
+
+    # `frames` frames of every playing sound, appended to `out` as 48 kHz
+    # signed 16-bit stereo. False when memory ran out.
+    pub fn mix(self: @&Mixer, out: @&Vec<u8>, frames: i64) -> bool
+        for _ in 0..frames
+            var left: i64 = 0
+            var right: i64 = 0
+            for c in 0..self.channels.len
+                match self.channels.get(c)
+                    Some(v) =>
+                        let clip: @Clip = @self.clips[v.sfx as i64]
+                        let index: i64 = v.pos / FRAC
+                        if index >= clip.samples.len
+                            self.channels.set(c, None)
+                        else
+                            let sample: i64 = clip.at(index, v.pos % FRAC)
+                            left += sample * v.gains.left / FULL
+                            right += sample * v.gains.right / FULL
+                            var moved: Voice = v
+                            moved.pos += v.step
+                            self.channels.set(c, Some(moved))
+                    None => pass
+            if not push_frame(out, left, right)
+                return false
+        true
+
+fn same_emitter(a: Emitter, b: Emitter) -> bool
+    match a
+        Player =>
+            match b
+                Player => true
+                Monster | Door => false
+        Monster(i) =>
+            match b
+                Monster(j) => i == j
+                Player | Door => false
+        Door(i) =>
+            match b
+                Door(j) => i == j
+                Player | Monster => false
+
+fn clamp16(v: i64) -> i64
+    if v < -32768
+        return -32768
+    if v > 32767
+        return 32767
+    v
+
+fn push_frame(out: @&Vec<u8>, left: i64, right: i64) -> bool
+    let l: i64 = clamp16(left) & 0xFFFF
+    let r: i64 = clamp16(right) & 0xFFFF
+    let bytes: [4]u8 = [(l & 255) as u8, (l >> 8) as u8, (r & 255) as u8, (r >> 8) as u8]
+    for b in bytes
+        if not out.push(b)
+            return false
+    true
+
+# Top `speaker` up to LEAD_FRAMES ahead of the device from `mixer`, in whole
+# units: the frames written.
+pub fn feed<S: Speaker>(mixer: @&Mixer, speaker: @&S) -> Result<i64, AudioError>
+    let queued: i64 = speaker.queued()?
+    let want: i64 = ((LEAD_FRAMES - queued) / UNIT_FRAMES) * UNIT_FRAMES
+    if want <= 0
+        return Ok(0)
+    var pcm: Vec<u8> = vec_with_cap<u8>(want * FRAME_BYTES)
+    if not mixer.mix(@&pcm, want)
+        return Err(AudioError.NoMem)
+    let taken: i64 = speaker.write(span_from_vec<u8>(@pcm))?
+    Ok(taken / FRAME_BYTES)

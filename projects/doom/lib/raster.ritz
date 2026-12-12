@@ -1,17 +1,26 @@
 # raster: the play view. One column at a time, from the map's own pictures,
 # then the game image nearest-scaled into the framebuffer.
 import ritzlib.gvec { Vec, vec_with_cap, vec_zeroed }
+import ritzlib.option { Option }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.strview { StrView }
 
-import lib.paint { Cam, Column, FlatRows, Surface, along_of, clamp_hi, clamp_lo, paint_sprite,
-                  proj_y }
+import lib.paint { Cam, Column, FlatRows, Pic, Surface, along_of, clamp_hi, clamp_lo, paint_overlay,
+                  paint_sprite, proj_y }
 import lib.scene { Grid, Pics, Scene }
+import lib.sprites { SpriteTable, rotation_of }
+import lib.states { Frame }
+import lib.weapon { Psprite }
 import lib.sim { World }
-import lib.trig { cos_bam, sin_bam }
-import lib.wad { ActorKind, Line }
+import lib.trig { FRAC, cos_bam, sin_bam }
+import lib.wad { Actor, Line, Offsets }
 
 const WALL_GAP: i64 = 56
+# The psprite layer is laid out on vanilla's 320-wide screen, about the
+# middle of a 200-row view (BASEYCENTER).
+const PSPRITE_W: f64 = 320.0
+const PSPRITE_CENTRE_X: f64 = 160.0
+const PSPRITE_CENTRE_Y: f64 = 100.0
 const MAX_DIM: i64 = 4096
 const MAX_HITS: i64 = 128
 struct RayHit
@@ -339,30 +348,56 @@ fn walk_hits(world: @World, pics: @Pics, cam: @Cam, col: @&Column, flats: @&Flat
                        rest.floor_h, Surface.Floor)
     solid
 
-fn sprite_image(world: @World, kind: ActorKind) -> i64
-    let prefixed: i64 = match kind
-        Zombie => find_prefix(world, "POSS")
-        Imp => find_prefix(world, "TROO")
-    if prefixed >= 0
-        return prefixed
-    find_prefix(world, "SPRITE")
+# The picture `actor` shows an eye `dx`, `dy` map units from it: its frame
+# at its rotation, or the map's stand-in SPRITE when the map has no lump
+# for that frame.
+fn sprite_pic(world: @World, sprites: @SpriteTable, actor: @Actor, dx: f64, dy: f64) -> Option<Pic>
+    match sprites.pick(actor.anim.frame(), rotation_of(dx, dy, actor.angle))
+        Some(pic) => Some(pic)
+        None =>
+            let stand_in: i64 = find_prefix(world, "SPRITE")
+            if stand_in < 0
+                return None
+            Some(Pic { image: stand_in, flip: false })
 
-fn draw_sprites(world: @World, cam: @Cam, color: Span<u8>, width: i64, height: i64, solid: @Vec<f64>)
-    var i: i64 = 0
-    while i < world.monsters.len
-        let actor = world.monsters.get(i)
-        if actor.health > 0
-            let mx: f64 = (actor.x as f64) / 65536.0
-            let my: f64 = (actor.y as f64) / 65536.0
-            let dx: f64 = mx - cam.px
-            let dy: f64 = my - cam.py
-            let fwd: f64 = dx * cam.fx + dy * cam.fy
-            let right: f64 = dx * cam.rx + dy * cam.ry
-            if fwd > 8.0
-                let image_i: i64 = sprite_image(world, actor.kind)
-                paint_sprite(world, image_i, cam, color, width, height, span_from_vec<f64>(solid),
-                             fwd, right)
-        i += 1
+# Every monster, a corpse included, in its frame from where the eye stands.
+fn draw_sprites(world: @World, sprites: @SpriteTable, cam: @Cam, color: Span<u8>, width: i64,
+                height: i64, solid: @Vec<f64>)
+    for i in 0..world.monsters.len
+        let actor: @Actor = @world.monsters[i]
+        let dx: f64 = (actor.x as f64) / (FRAC as f64) - cam.px
+        let dy: f64 = (actor.y as f64) / (FRAC as f64) - cam.py
+        let fwd: f64 = dx * cam.fx + dy * cam.fy
+        let right: f64 = dx * cam.rx + dy * cam.ry
+        if fwd > 8.0
+            match sprite_pic(world, sprites, actor, 0.0 - dx, 0.0 - dy)
+                Some(pic) =>
+                    paint_sprite(world, pic, cam, color, width, height, span_from_vec<f64>(solid),
+                                 fwd, right)
+                None => pass
+
+# The weapon in hand, then its muzzle flash, over the view (R_DrawPSprite).
+fn draw_psprites(world: @World, sprites: @SpriteTable, color: Span<u8>, width: i64, height: i64)
+    let gun: Psprite = world.gun()
+    draw_psprite(world, sprites, @gun, gun.frame(), color, width, height)
+    match gun.flash_frame()
+        Some(flash) => draw_psprite(world, sprites, @gun, flash, color, width, height)
+        None => pass
+
+fn draw_psprite(world: @World, sprites: @SpriteTable, gun: @Psprite, frame: Frame, color: Span<u8>,
+                width: i64, height: i64)
+    let pic: Pic = match sprites.pick(frame, 0)
+        Some(p) => p
+        None => return
+    let anchor: Offsets = match world.images[pic.image].offsets
+        Some(o) => o
+        None => return
+    let scale: f64 = (width as f64) / PSPRITE_W
+    let sx: f64 = (gun.x as f64) / (FRAC as f64)
+    let sy: f64 = (gun.y as f64) / (FRAC as f64)
+    let x: f64 = (width as f64) / 2.0 + (sx - PSPRITE_CENTRE_X - (anchor.left as f64)) * scale
+    let y: f64 = (height as f64) / 2.0 - (PSPRITE_CENTRE_Y - sy + (anchor.top as f64)) * scale
+    paint_overlay(world, pic.image, color, width, height, x, y, scale)
 
 fn draw_world(world: @World, scene: @Scene, color: Span<u8>, width: i64, height: i64) -> bool
     let angle: u32 = world.player_angle()
@@ -402,11 +437,13 @@ fn draw_world(world: @World, scene: @Scene, color: Span<u8>, width: i64, height:
         if not solid.push(dist)
             return false
         x += 1
-    draw_sprites(world, @cam, color, width, height, @solid)
+    draw_sprites(world, @scene.sprites, @cam, color, width, height, @solid)
+    draw_psprites(world, @scene.sprites, color, width, height)
     true
 
-# The player's view at `width` by `height`, RGBA. Walls, flats and sprites
-# come from the wad, found through `scene`, which must be `world`'s map.
+# The player's view at `width` by `height`, RGBA, with the weapon in hand
+# over it. Walls, flats and sprites come from the wad, found through
+# `scene`, which must be `world`'s map.
 # Every pixel is written, whatever `color` held: one no picture covers is
 # black with alpha 0. False when the buffer is the wrong size.
 pub fn draw_level(world: @World, scene: @Scene, color: Span<u8>, width: i64, height: i64) -> bool

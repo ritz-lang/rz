@@ -1,0 +1,214 @@
+# weapon: the psprite's fire sequences, the muzzle flash, the shotgun and the bob.
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+
+import lib.input { Held, command_from, held_none }
+import lib.raster { draw_level }
+import lib.scene { Scene }
+import lib.sim { Pickup, World, world_from_file }
+import lib.states { Frame, Sprite }
+import lib.wad { ItemKind }
+import lib.weapon { FLASH_STATES, Psprite, WEAPON_STATES, WEAPON_TOP, WEAPON_X, Weapon }
+
+import test.support.walk { steps }
+
+const MAP: StrView = "test/fixtures/map.wad"
+const FRAC: i64 = 65536
+const VIEW_W: i64 = 320
+const VIEW_H: i64 = 168
+const MAX_BOB: i64 = 1048576
+# Tics from the trigger to S_SGUN9, whose A_ReFire finds no shell: S_SGUN1
+# is entered a tic after the trigger, and lasts 3 + 7 + 5 + 5 + 4 + 5 + 5 + 3.
+const SHOTGUN_CYCLE: i64 = 38
+
+fn hold_ctrl() -> Held
+    var held: Held = held_none()
+    held.ctrl = true
+    held
+
+fn hold_up() -> Held
+    var held: Held = held_none()
+    held.up = true
+    held
+
+[[test_helper]]
+fn map_world() -> World
+    match world_from_file(MAP)
+        Ok(world) => world
+        Err(_) =>
+            assert false, "the fixture map loads"
+            world_from_file(MAP).unwrap()
+
+[[test_helper]]
+fn gun_shows(world: @World, sprite: Sprite, letter: u8)
+    let frame: Frame = world.gun().frame()
+    assert frame.sprite == sprite, "the weapon sprite"
+    assert frame.frame == letter, "the weapon frame"
+
+[[test_helper]]
+fn flash_shows(world: @World, sprite: Sprite, letter: u8)
+    match world.gun().flash_frame()
+        Some(frame) =>
+            assert frame.sprite == sprite, "the flash sprite"
+            assert frame.frame == letter, "the flash frame"
+        None =>
+            assert false, "the muzzle flashes"
+
+# The pistol: S_PISTOL1 (A, 4 tics), S_PISTOL2 (B, 6, fires), S_PISTOL3
+# (C, 4), S_PISTOL4 (B, 5), whose A_ReFire starts the next shot at once
+# while the trigger is held.
+[[test]]
+fn test_a_held_trigger_runs_the_pistol_fire_sequence_and_refires() -> i32
+    var world: World = map_world()
+    gun_shows(@world, Sprite.Pisg, 'A')
+    assert world.gun().flash_frame().is_none(), "no flash before a shot"
+    steps(@&world, hold_ctrl(), 4)
+    gun_shows(@world, Sprite.Pisg, 'A')
+    assert world.bullets() == 50, "S_PISTOL1 does not fire"
+    steps(@&world, hold_ctrl(), 1)
+    gun_shows(@world, Sprite.Pisg, 'B')
+    flash_shows(@world, Sprite.Pisf, 'A')
+    assert world.bullets() == 49, "S_PISTOL2 fires"
+    steps(@&world, hold_ctrl(), 6)
+    gun_shows(@world, Sprite.Pisg, 'C')
+    flash_shows(@world, Sprite.Pisf, 'A')
+    steps(@&world, hold_ctrl(), 1)
+    assert world.gun().flash_frame().is_none(), "the flash lasts seven tics"
+    steps(@&world, hold_ctrl(), 3)
+    gun_shows(@world, Sprite.Pisg, 'A')
+    assert world.bullets() == 49, "the refire starts with S_PISTOL1"
+    steps(@&world, hold_ctrl(), 4)
+    gun_shows(@world, Sprite.Pisg, 'B')
+    assert world.bullets() == 48, "and fires fourteen tics after the first shot"
+    0
+
+[[test]]
+fn test_a_released_trigger_lets_the_pistol_settle_back_to_ready() -> i32
+    var world: World = map_world()
+    steps(@&world, hold_ctrl(), 5)
+    steps(@&world, held_none(), 10)
+    gun_shows(@world, Sprite.Pisg, 'B')
+    steps(@&world, held_none(), 5)
+    gun_shows(@world, Sprite.Pisg, 'A')
+    steps(@&world, held_none(), 30)
+    assert world.bullets() == 49, "one shot only"
+    0
+
+fn shotgun_index(world: @World) -> i64
+    for i in 0..world.item_count()
+        if world.item_at(i).kind == ItemKind.Shotgun
+            return i
+    -1
+
+# The shotgun is raised when it is picked up: S_SGUN1 (A, 3 tics), then
+# S_SGUN2 (A, 7) fires seven pellets for one shell, and the frames pump.
+[[test]]
+fn test_the_shotgun_is_raised_on_pickup_and_fires_a_shell() -> i32
+    var world: World = map_world()
+    let index: i64 = shotgun_index(@world)
+    assert index >= 0, "the fixture has a shotgun"
+    let gun: Pickup = world.item_at(index)
+    world.place(gun.x, gun.y, 0)
+    steps(@&world, held_none(), 1)
+    assert world.has_shotgun(), "picked up"
+    assert world.gun().weapon == Weapon.Shotgun, "and raised"
+    gun_shows(@world, Sprite.Shtg, 'A')
+    assert world.vitals().ammo == 8, "the big number is shells"
+    steps(@&world, hold_ctrl(), 3)
+    assert world.shells() == 8, "S_SGUN1 does not fire"
+    steps(@&world, hold_ctrl(), 1)
+    assert world.shells() == 7, "S_SGUN2 fires one shell"
+    flash_shows(@world, Sprite.Shtf, 'A')
+    steps(@&world, held_none(), 7)
+    gun_shows(@world, Sprite.Shtg, 'B')
+    steps(@&world, held_none(), 10)
+    gun_shows(@world, Sprite.Shtg, 'D')
+    0
+
+[[test]]
+fn test_an_empty_shotgun_is_put_away_for_the_pistol() -> i32
+    var world: World = map_world()
+    let gun: Pickup = world.item_at(shotgun_index(@world))
+    world.place(gun.x, gun.y, 0)
+    steps(@&world, held_none(), 1)
+    world.player.shells = 1
+    steps(@&world, hold_ctrl(), SHOTGUN_CYCLE)
+    assert world.shells() == 0, "the last shell is fired"
+    assert world.health() > 0, "the player lives to see it"
+    steps(@&world, hold_ctrl(), 1)
+    assert world.gun().weapon == Weapon.Pistol, "out of shells, the pistol"
+    assert world.vitals().ammo == world.bullets(), "the big number is bullets again"
+    0
+
+[[test]]
+fn test_the_weapon_bobs_while_walking_and_rests_when_still() -> i32
+    var world: World = map_world()
+    steps(@&world, held_none(), 3)
+    assert world.gun().x == WEAPON_X, "still: centred"
+    assert world.gun().y == WEAPON_TOP, "still: at the top"
+    steps(@&world, hold_up(), 12)
+    let moved: bool = world.gun().x != WEAPON_X or world.gun().y != WEAPON_TOP
+    assert moved, "walking swings it"
+    assert world.gun().y >= WEAPON_TOP, "the bob only lowers it"
+    0
+
+[[test]]
+fn test_the_bob_is_capped_at_sixteen_units_and_swings_a_figure_of_eight() -> i32
+    var gun: Psprite = Psprite.raised(Weapon.Pistol)
+    gun.bob(100 * FRAC, 0, 0)
+    assert gun.x == WEAPON_X + MAX_BOB, "full right at phase zero"
+    assert gun.y == WEAPON_TOP, "and at the top"
+    gun.bob(100 * FRAC, 0, 16)
+    assert gun.x == WEAPON_X, "a quarter cycle on, centred"
+    assert gun.y == WEAPON_TOP + MAX_BOB, "and lowest"
+    gun.bob(0, 0, 16)
+    assert gun.x == WEAPON_X, "no speed, no swing"
+    assert gun.y == WEAPON_TOP
+    0
+
+[[test]]
+fn test_weapon_and_flash_tables_rows_are_in_id_order() -> i32
+    for i in 0..WEAPON_STATES.len
+        assert (WEAPON_STATES[i].id as i64) == i, "row i names weapon state i"
+    for i in 0..FLASH_STATES.len
+        assert (FLASH_STATES[i].id as i64) == i, "row i names flash state i"
+    0
+
+# Pixels of the bottom-middle of a `VIEW_W` by `VIEW_H` view that differ
+# between `a` and `b`.
+fn changed_below_centre(a: @Vec<u8>, b: @Vec<u8>) -> i64
+    var n: i64 = 0
+    for y in (VIEW_H / 2)..VIEW_H
+        for x in (VIEW_W / 3)..(VIEW_W * 2 / 3)
+            let at: i64 = (y * VIEW_W + x) * 4
+            if a.get(at) != b.get(at) or a.get(at + 1) != b.get(at + 1)
+                n += 1
+    n
+
+[[test_helper]]
+fn view_of(world: @World, scene: @Scene) -> Vec<u8>
+    var color: Vec<u8> = vec_zeroed<u8>(VIEW_W * VIEW_H * 4)
+    assert draw_level(world, scene, span_from_vec<u8>(@color), VIEW_W, VIEW_H), "the view draws"
+    color
+
+# The weapon is drawn over the view: the firing frame and its flash change
+# the bottom middle, and nothing else moves while the player stands still.
+[[test]]
+fn test_the_view_draws_the_weapon_and_its_flash() -> i32
+    match world_from_file("test/fixtures/e1m1.wad")
+        Err(_) =>
+            assert false, "e1m1 loads"
+        Ok(loaded) =>
+            var world: World = loaded
+            let scene: Scene = Scene.new(@world)
+            let ready: Vec<u8> = view_of(@world, @scene)
+            steps(@&world, hold_ctrl(), 5)
+            flash_shows(@world, Sprite.Pisf, 'A')
+            let firing: Vec<u8> = view_of(@world, @scene)
+            assert changed_below_centre(@ready, @firing) > 100, "the shot is drawn"
+            steps(@&world, held_none(), 40)
+            let again: Vec<u8> = view_of(@world, @scene)
+            assert changed_below_centre(@ready, @again) == 0, "ready again, as before"
+    0

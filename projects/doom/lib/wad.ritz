@@ -10,6 +10,8 @@ import ritzlib.span { span_from_vec }
 import ritzlib.strview { StrView }
 
 import lib.patch { Patch, PatchError }
+import lib.sfx { SFX_COUNT, Sfx }
+import lib.states { Anim, Breed, SPRITE_COUNT, Species, Sprite }
 
 # A Freedoom Phase 1 IWAD is about 28 MB. Shareware doom1.wad is just over 4 MB.
 const MAX_FILE: i64 = 41943040
@@ -21,9 +23,12 @@ const MAX_SECTORS: i64 = 2048
 const MAX_THINGS: i64 = 4096
 const MAX_TEX: i64 = 1024
 const MAX_PIXELS: i64 = 262144
-const MAX_IMAGES: i64 = 512
+const MAX_IMAGES: i64 = 1024
 # The status bar's lumps: its background, the arms panel, the numbers, the
 # keys and the faces.
+# Pickups: their standing frame is all the game draws.
+const PICKUP_SPRITES: [13]StrView = ["CLIP", "SHEL", "SHOT", "BON1", "BON2", "STIM", "MEDI", "BKEY",
+                                     "YKEY", "RKEY", "BSKU", "YSKU", "RSKU"]
 const HUD_PREFIXES: [9]StrView = ["STBAR", "STARMS", "STTNUM", "STTPRCNT", "STTMINUS", "STYSNUM",
                                   "STGNUM", "STKEYS", "STF"]
 
@@ -103,6 +108,13 @@ pub enum Stance
     Face
     Recover
 
+impl ActorKind
+    # The state tables and cries of this kind.
+    pub fn breed(self: ActorKind) -> Breed
+        match self
+            Zombie => Breed.Possessed
+            Imp => Breed.Imp
+
 pub struct Actor
     x: i64
     y: i64
@@ -117,6 +129,7 @@ pub struct Actor
     tics: i64                   # tics left in the stance
     move_count: i64             # chase calls left on the current heading
     just_attacked: bool         # the next chase call picks a heading, no attack
+    anim: Anim                  # the frame on show, from the breed's states
 
 # A pickup. `x` and `y` are map units.
 pub enum ItemKind
@@ -133,12 +146,25 @@ pub struct Item
     kind: ItemKind
     taken: bool
 
+# Where a patch's anchor lies in it: `left` columns in and `top` rows down.
+# A sprite stands with its anchor on the thing's spot on the floor.
+pub struct Offsets
+    left: i64
+    top: i64
+
 # Palette indices, row-major. A flat is 64 by 64. A missing picture is absent.
+# A patch has offsets; a flat or a composed texture has none.
 pub struct Image
     name: [8]u8
     width: i64
     height: i64
+    offsets: Option<Offsets>
     pixels: Vec<u8>
+
+# One sound effect's lump, as the wad stores it.
+pub struct SoundLump
+    sfx: Sfx
+    bytes: Vec<u8>
 
 # Everything the sim keeps from one map.
 pub struct Loaded
@@ -150,7 +176,7 @@ pub struct Loaded
     items: Vec<Item>
     images: Vec<Image>
     hud: Vec<Patch>             # the status bar's pictures, by lump name
-    pistol: Vec<u8>
+    sounds: Vec<SoundLump>      # the sound effects the wad has
     palette: Vec<u8>
     player_x: i64
     player_y: i64
@@ -376,12 +402,12 @@ fn push_sectors(buf: [u8], lump: Lump, out: @&Vec<Sector>) -> Result<(), WadErro
     Ok(())
 
 fn actor_new(kind: ActorKind, x: i64, y: i64, angle: u32) -> Actor
-    let health: i64 = if kind == ActorKind.Zombie then 20 else 60
+    let species: Species = kind.breed().species()
     Actor {
         x: x << 16,
         y: y << 16,
         angle: angle,
-        health: health,
+        health: species.health,
         radius: 20,
         speed: 8,
         kind: kind,
@@ -391,6 +417,7 @@ fn actor_new(kind: ActorKind, x: i64, y: i64, angle: u32) -> Actor
         tics: 10,
         move_count: 0,
         just_attacked: false,
+        anim: Anim.at(species.spawn),
     }
 
 fn consider_thing(x: i64, y: i64, angle: i64, kind: i64, flags: i64, loaded: @&Loaded) -> Result<(), WadError>
@@ -463,7 +490,7 @@ fn copy_bytes(buf: [u8], pos: i64, size: i64) -> Result<Vec<u8>, WadError>
 
 fn decode_flat(buf: [u8], lump: Lump) -> Result<Image, WadError>
     let pixels: Vec<u8> = copy_bytes(buf, lump.pos, 4096)?
-    Ok(Image { name: lump.name, width: 64, height: 64, pixels: pixels })
+    Ok(Image { name: lump.name, width: 64, height: 64, offsets: None, pixels: pixels })
 
 # A lump that is not a patch is no picture; running out of memory ends the load.
 fn lost_patch(e: PatchError) -> Result<Option<Image>, WadError>
@@ -480,6 +507,7 @@ fn decode_patch(buf: [u8], lump: Lump) -> Result<Option<Image>, WadError>
     match patch.rows()
         Ok(pixels) =>
             let image = Image { name: lump.name, width: patch.width, height: patch.height,
+                                offsets: Some(Offsets { left: patch.left, top: patch.top }),
                                 pixels: pixels }
             Ok(Some(image))
         Err(_) => Err(WadError.NoMem)
@@ -574,7 +602,7 @@ fn compose_texture(buf: [u8], lumps: @Vec<Lump>, pnames: @Vec<Lump>, tex: [u8], 
                     Some(image) => blit_patch(@&pixels, wide, high, @image, ox, oy)
                     None => pass
         p += 1
-    Ok(Some(Image { name: name, width: wide, height: high, pixels: pixels }))
+    Ok(Some(Image { name: name, width: wide, height: high, offsets: None, pixels: pixels }))
 
 fn last_named_bytes(lumps: @Vec<Lump>, name: [8]u8) -> i64
     var found: i64 = -1
@@ -695,24 +723,35 @@ fn load_one(buf: [u8], lumps: @Vec<Lump>, pnames: @Vec<Lump>, rows: @Vec<Lump>, 
             push_image(images, named)
         None => Ok(())
 
-fn load_sprites(buf: [u8], lumps: @Vec<Lump>, prefix: StrView, images: @&Vec<Image>) -> Result<(), WadError>
+# Which frames of a sprite to load.
+enum Frames
+    Standing        # the first frame: a pickup
+    Every           # every frame: a monster or a weapon
+
+fn load_sprites(buf: [u8], lumps: @Vec<Lump>, prefix: StrView, frames: Frames,
+                images: @&Vec<Image>) -> Result<(), WadError>
     var i: i64 = 0
     while i < lumps.len
         if images.len >= MAX_IMAGES
             return Ok(())
         let lump = lumps.get(i)
-        if name_starts(lump.name, prefix)
-            let frame_at: i64 = prefix.len
-            let frame: u8 = if frame_at < 8 then lump.name[frame_at] else 0
-            if frame == 0 or frame == 'A'
-                match decode_patch(buf, lump)?
-                    Some(image) => push_image(images, image)?
-                    None => pass
+        if name_starts(lump.name, prefix) and wanted_frame(lump.name, prefix.len, frames)
+            match decode_patch(buf, lump)?
+                Some(image) => push_image(images, image)?
+                None => pass
         i += 1
     Ok(())
 
-# Pictures the map names, composed when TEXTURE1 defines them, plus the
-# standing sprite of each actor the sim knows and the pistol lump's neighbours.
+fn wanted_frame(name: [8]u8, frame_at: i64, frames: Frames) -> bool
+    match frames
+        Every => true
+        Standing =>
+            let frame: u8 = if frame_at < 8 then name[frame_at] else 0
+            frame == 0 or frame == 'A'
+
+# Pictures the map names, composed when TEXTURE1 defines them, plus every
+# frame of each sprite the states draw, the standing frame of each pickup,
+# and the fixture's stand-in SPRITE.
 fn load_pictures(buf: [u8], lumps: @Vec<Lump>, start: i64, end: i64, images: @&Vec<Image>) -> Result<(), WadError>
     let names: Vec<Lump> = wall_names(buf, lumps, start, end)?
     var pnames: Vec<Lump> = vec_new<Lump>()
@@ -733,23 +772,13 @@ fn load_pictures(buf: [u8], lumps: @Vec<Lump>, start: i64, end: i64, images: @&V
     while i < names.len
         load_one(buf, lumps, @pnames, @rows, tex_blob, tex_pos, names.get(i).name, images)?
         i += 1
-    load_sprites(buf, lumps, "POSS", images)?
-    load_sprites(buf, lumps, "SPOS", images)?
-    load_sprites(buf, lumps, "TROO", images)?
-    load_sprites(buf, lumps, "SARG", images)?
-    load_sprites(buf, lumps, "CLIP", images)?
-    load_sprites(buf, lumps, "SHEL", images)?
-    load_sprites(buf, lumps, "SHOT", images)?
-    load_sprites(buf, lumps, "BON1", images)?
-    load_sprites(buf, lumps, "BON2", images)?
-    load_sprites(buf, lumps, "STIM", images)?
-    load_sprites(buf, lumps, "MEDI", images)?
-    load_sprites(buf, lumps, "BKEY", images)?
-    load_sprites(buf, lumps, "YKEY", images)?
-    load_sprites(buf, lumps, "RKEY", images)?
-    load_sprites(buf, lumps, "BSKU", images)?
-    load_sprites(buf, lumps, "YSKU", images)?
-    load_sprites(buf, lumps, "RSKU", images)?
+    for code in 0..SPRITE_COUNT
+        let animated: Option<Sprite> = Sprite.from(code as u8)
+        match animated
+            Some(sprite) => load_sprites(buf, lumps, sprite.name(), Frames.Every, images)?
+            None => pass
+    for pickup in PICKUP_SPRITES
+        load_sprites(buf, lumps, pickup, Frames.Standing, images)?
     let sprite: i64 = last_named(lumps, "SPRITE")
     if sprite >= 0
         match decode_patch(buf, lumps.get(sprite))?
@@ -776,13 +805,28 @@ fn load_hud(buf: [u8], lumps: @Vec<Lump>, hud: @&Vec<Patch>) -> Result<(), WadEr
             Err(e) => lost_patch(e)?
     Ok(())
 
+# The lump of each sound effect the wad has, the last of each name.
+fn load_sounds(buf: [u8], lumps: @Vec<Lump>, sounds: @&Vec<SoundLump>) -> Result<(), WadError>
+    for code in 0..SFX_COUNT
+        let named: Option<Sfx> = Sfx.from(code as u8)
+        let sfx: Sfx = match named
+            Some(s) => s
+            None => return Ok(())
+        let index: i64 = last_named(lumps, sfx.lump())
+        if index >= 0
+            let lump = lumps.get(index)
+            let sound = SoundLump { sfx: sfx, bytes: copy_bytes(buf, lump.pos, lump.size)? }
+            if not sounds.push(sound)
+                return Err(WadError.NoMem)
+    Ok(())
+
 fn require_lump(lumps: @Vec<Lump>, text: StrView, from: i64, until: i64) -> Result<Lump, WadError>
     let index: i64 = find_named(lumps, text, from, until)
     if index < 0
         return Err(WadError.BadLump)
     Ok(lumps.get(index))
 
-# The first map in `buf`, plus pictures, the palette and the pistol lump.
+# The first map in `buf`, plus pictures, the palette and the sound effects.
 pub fn load_from_bytes(buf: [u8]) -> Result<Loaded, WadError>
     if buf.len > MAX_FILE
         return Err(WadError.TooBig)
@@ -798,7 +842,7 @@ pub fn load_from_bytes(buf: [u8]) -> Result<Loaded, WadError>
         items: vec_new<Item>(),
         images: vec_new<Image>(),
         hud: vec_new<Patch>(),
-        pistol: vec_new<u8>(),
+        sounds: vec_new<SoundLump>(),
         palette: vec_new<u8>(),
         player_x: 0,
         player_y: 0,
@@ -819,10 +863,7 @@ pub fn load_from_bytes(buf: [u8]) -> Result<Loaded, WadError>
         let lump = lumps.get(pal)
         if lump.size >= 768
             loaded.palette = copy_bytes(buf, lump.pos, 768)?
-    let gun: i64 = find_named(@lumps, "DSPISTOL", 0, lumps.len)
-    if gun >= 0
-        let lump = lumps.get(gun)
-        loaded.pistol = copy_bytes(buf, lump.pos, lump.size)?
+    load_sounds(buf, @lumps, @&loaded.sounds)?
     Ok(loaded)
 
 fn read_path(path: StrView) -> Result<Vec<u8>, WadError>

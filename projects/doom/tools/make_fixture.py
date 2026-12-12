@@ -70,9 +70,10 @@ def texel(index: int, col: int, row: int) -> int:
     return index
 
 
-def patch(index: int, w: int = 16, h: int = 16) -> bytes:
-    # One post per column, topdelta 0, then a 0xFF end.
-    header = i16(w) + i16(h) + i16(0) + i16(0)
+def patch(index: int, w: int = 16, h: int = 16, left: int = 0, top: int = 0) -> bytes:
+    # One post per column, topdelta 0, then a 0xFF end. `left` and `top`
+    # place a sprite: its anchor is `left` columns in and `top` rows down.
+    header = i16(w) + i16(h) + i16(left) + i16(top)
     columns = bytearray()
     offsets = []
     for col in range(w):
@@ -225,7 +226,7 @@ def build_wad() -> bytes:
         ("WALLORG", patch(2)),
         ("DOORYEL", patch(3)),
         ("FENCE", patch(4)),
-        ("SPRITE", patch(7, 16, 32)),
+        ("SPRITE", patch(7, 16, 32, 8, 32)),
         ("FLOOR", flat(5)),
         ("CEIL", flat(6)),
         ("DSPISTOL", pistol()),
@@ -251,6 +252,9 @@ def write_trig() -> None:
         rows.append("    " + ", ".join(str(v) for v in vals[i:i + 8]) + comma)
     text = "\n".join([
         "# trig: quarter-turn BAM sine. Index 0 is 0, index 256 is FRACUNIT.",
+        "",
+        "# FRACUNIT: one map unit in 16.16 fixed point.",
+        "pub const FRAC: i64 = 65536",
         "",
         "const FINE_SIN: [257]i32 = [",
         *rows,

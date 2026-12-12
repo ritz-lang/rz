@@ -10,11 +10,13 @@ import lib.input { Command }
 import lib.motion { Momentum }
 import lib.patch { Patch }
 import lib.rng { rng_at }
-import lib.trig { cos_bam, sin_bam }
+import lib.sfx { Emitter, Noise, Noises, Sfx }
+import lib.states { Act, Anim, Frame, Species }
+import lib.trig { FRAC, cos_bam, sin_bam }
 import lib.vitals { Bearing, Vitals, bearing_of }
+import lib.weapon { Psprite, Weapon, WeaponAct }
 import lib.wad
 
-const FRAC: i64 = 65536
 const PLAYER_RADIUS: f64 = 16.0
 const PLAYER_HEIGHT: i64 = 56
 const MAX_STEP: i64 = 24
@@ -32,7 +34,8 @@ pub const MAX_CELLS: i64 = 300
 pub const MAX_ROCKETS: i64 = 50
 const MAX_DAMAGE_COUNT: i64 = 100
 const BONUS_ADD: i64 = 6                # tics of bonus flash a pickup adds
-const PISTOL_TICS: i64 = 4
+const SHOTGUN_PELLETS: i64 = 7
+const PELLET_SPREAD_SHIFT: i64 = 18     # (P_Random() - P_Random()) << 18
 # info.c's monster states: A_Look runs every STAND_TICS, A_Chase every
 # CHASE_TICS, and an attack is its face frames, a firing frame, then the
 # frames that follow it.
@@ -82,6 +85,7 @@ pub struct Foe
     health: i64
     awake: bool
     kind: ActorKind
+    frame: Frame                # the sprite frame on show
 
 enum DoorPhase
     Shut
@@ -114,6 +118,7 @@ struct Player
     bonus_count: i64
     attacker: Option<i64>       # the monster that last hurt the player
     firing: bool
+    gun: Psprite                # the weapon in hand, as drawn
 
 # The running level. `tic` is the whole 35 Hz step.
 pub struct World
@@ -125,7 +130,8 @@ pub struct World
     items: Vec<Item>
     images: Vec<Image>
     hud: Vec<Patch>             # the status bar's pictures
-    pistol: Vec<u8>
+    sounds: Vec<SoundLump>      # the wad's sound effects, for the mixer
+    noises: Noises              # the sounds the last tic made
     palette: Vec<u8>
     doors: Vec<Door>
     base_lines: Vec<Line>
@@ -136,8 +142,9 @@ pub struct World
     player: Player
     base_player: Player
     use_down: bool
-    weapon_tic: i64
+    level_tics: i64             # tics run since the level started
     rng_i: i64
+    cry_i: i64                  # the sound variants' own random index, apart from the sim's
     deaths: i64
     outcome: Outcome
     walk_tics: i64              # tics run with a move held, since the map loaded
@@ -268,6 +275,7 @@ fn fresh_player(x: i64, y: i64, angle: u32) -> Player
         bonus_count: 0,
         attacker: None,
         firing: false,
+        gun: Psprite.raised(Weapon.Pistol),
     }
 
 fn world_from_loaded(src: Loaded) -> Result<World, WadError>
@@ -289,7 +297,8 @@ fn world_from_loaded(src: Loaded) -> Result<World, WadError>
         items: src.items,
         images: src.images,
         hud: src.hud,
-        pistol: src.pistol,
+        sounds: src.sounds,
+        noises: Noises.new(),
         palette: src.palette,
         doors: doors,
         base_lines: base_lines,
@@ -300,8 +309,9 @@ fn world_from_loaded(src: Loaded) -> Result<World, WadError>
         player: player,
         base_player: player,
         use_down: false,
-        weapon_tic: 0,
+        level_tics: 0,
         rng_i: 0,
+        cry_i: 0,
         deaths: 0,
         outcome: Outcome.Playing,
         walk_tics: 0,
@@ -352,6 +362,7 @@ impl World
         Vitals {
             health: p.health,
             armor: p.armor,
+            ammo: self.ammo_in_hand(),
             bullets: p.bullets,
             shells: p.shells,
             shotgun: p.shotgun,
@@ -406,19 +417,9 @@ impl World
     pub fn palette_len(self: @World) -> i64
         self.palette.len
 
-    pub fn weapon_len(self: @World) -> i64
-        self.pistol.len
-
-    # True when the pistol lump is missing or every sample is silence.
-    pub fn weapon_silent(self: @World) -> bool
-        if self.pistol.len <= 8
-            return true
-        var i: i64 = 8
-        while i < self.pistol.len
-            if self.pistol.get(i) != 128
-                return false
-            i += 1
-        true
+    # The sounds the last tic made, oldest first.
+    pub fn noises(self: @World) -> [Noise]
+        self.noises.all()
 
     # The door's ceiling, in map units. Doors are in linedef order.
     pub fn door_height(self: @World, index: i64) -> i64
@@ -469,7 +470,8 @@ impl World
     # One monster, positions in map units. A bad index has health -1.
     pub fn foe_at(self: @World, index: i64) -> Foe
         if index < 0 or index >= self.monsters.len
-            return Foe { x: 0, y: 0, angle: 0, health: -1, awake: false, kind: ActorKind.Zombie }
+            return Foe { x: 0, y: 0, angle: 0, health: -1, awake: false, kind: ActorKind.Zombie,
+                         frame: Anim.at(ActorKind.Zombie.breed().species().spawn).frame() }
         let m = self.monsters.get(index)
         Foe {
             x: m.x / FRAC,
@@ -478,6 +480,7 @@ impl World
             health: m.health,
             awake: m.awake,
             kind: m.kind,
+            frame: m.anim.frame(),
         }
 
     # The ceiling of the door on this linedef, or -1 when it is not a door.
@@ -516,6 +519,7 @@ impl World
 
     # One 35 Hz step from `cmd`.
     pub fn tic(self: @&World, cmd: Command)
+        self.noises.clear()
         if self.outcome == Outcome.Cleared or self.outcome == Outcome.Dead
             return
         if self.player.damage_count > 0
@@ -534,20 +538,18 @@ impl World
         if cmd.use and not self.use_down
             self.use_lines()
         self.use_down = cmd.use
-        # S_PISTOL1 lasts four tics. Holding fire shoots on the tic that
-        # state is entered, then again when it ends, not on the tics between.
-        if self.weapon_tic > 0
-            self.weapon_tic -= 1
-        if self.weapon_tic == 0 and cmd.fire
-            let loaded: i64 = self.player.bullets
-            self.fire()
-            if self.player.bullets < loaded
-                self.weapon_tic = PISTOL_TICS
+        self.move_psprites(cmd.fire)
+        self.level_tics += 1
+        let unhurt: i64 = self.player.health
         self.think_monsters()
+        self.animate_monsters()
         if self.player.health <= 0
             self.player.health = 0
             self.deaths += 1
             self.outcome = Outcome.Dead
+            self.player_noise(Sfx.PlayerDeath)
+        else if self.player.health < unhurt
+            self.player_noise(Sfx.PlayerPain)
 
     fn tick_doors(self: @&World)
         for i in 0..self.doors.len
@@ -567,6 +569,7 @@ impl World
                     door.wait -= 1
                     if door.wait <= 0
                         door.phase = DoorPhase.Closing
+                        self.door_noise(i, Sfx.DoorClose)
                 Closing =>
                     sec.ceil_h -= DOOR_SPEED
                     if sec.ceil_h <= door.closed_h
@@ -672,8 +675,11 @@ impl World
             let dy: f64 = py - (item.y as f64)
             let reach: f64 = PLAYER_RADIUS + 20.0
             if dx * dx + dy * dy < reach * reach
+                let had_shotgun: bool = self.player.shotgun
                 self.give(item.kind)
                 self.player.bonus_count += BONUS_ADD
+                let new_weapon: bool = self.player.shotgun and not had_shotgun
+                self.player_noise(if new_weapon then Sfx.WeaponUp else Sfx.ItemUp)
                 item.taken = true
                 self.items.set(i, item)
 
@@ -689,6 +695,7 @@ impl World
             Shotgun =>
                 if not self.player.shotgun
                     self.player.shotgun = true
+                    self.player.gun = Psprite.raised(Weapon.Shotgun)
                     self.player.shells += 8
                     if self.player.shells > MAX_SHELLS
                         self.player.shells = MAX_SHELLS
@@ -749,17 +756,68 @@ impl World
             if door.line == line_index and door.phase == DoorPhase.Shut
                 door.phase = DoorPhase.Opening
                 self.doors.set(i, door)
+                self.door_noise(i, Sfx.DoorOpen)
                 return
 
-    fn fire(self: @&World)
-        if self.player.bullets <= 0
-            return
-        self.player.bullets -= 1
+    # P_MovePsprites: the weapon and its flash one tic on, doing what the
+    # state each enters does. `trigger` is fire held this tic.
+    fn move_psprites(self: @&World, trigger: bool)
+        match self.player.gun.tic()
+            WeaponAct.Ready =>
+                self.player.gun.bob(self.player.mom.x, self.player.mom.y, self.level_tics)
+                if trigger
+                    self.fire_weapon()
+            WeaponAct.ReFire =>
+                if trigger
+                    self.fire_weapon()
+                else
+                    self.check_ammo()
+            WeaponAct.FirePistol =>
+                self.player_noise(Sfx.Pistol)
+                self.player.gun.light()
+                self.player.bullets -= 1
+                self.gun_shot(self.player.angle)
+            WeaponAct.FireShotgun =>
+                self.player_noise(Sfx.Shotgun)
+                self.player.gun.light()
+                self.player.shells -= 1
+                for _ in 0..SHOTGUN_PELLETS
+                    let spread: i64 = (self.p_random() - self.p_random()) << PELLET_SPREAD_SHIFT
+                    self.gun_shot(bam_add(self.player.angle, spread))
+            WeaponAct.Nothing => pass
+
+    # P_FireWeapon: the shot starts when the weapon has ammo.
+    fn fire_weapon(self: @&World)
+        if self.check_ammo()
+            self.player.gun.pull()
+
+    # P_CheckAmmo: true when the weapon in hand has a shot left; else the
+    # shotgun is put away for the pistol.
+    fn check_ammo(self: @&World) -> bool
+        match self.player.gun.weapon
+            Weapon.Pistol => self.player.bullets > 0
+            Weapon.Shotgun =>
+                if self.player.shells > 0
+                    return true
+                self.player.gun = Psprite.raised(Weapon.Pistol)
+                false
+
+    fn ammo_in_hand(self: @World) -> i64
+        match self.player.gun.weapon
+            Weapon.Pistol => self.player.bullets
+            Weapon.Shotgun => self.player.shells
+
+    # The weapon in hand, as the view draws it.
+    pub fn gun(self: @World) -> Psprite
+        self.player.gun
+
+    # P_GunShot: one bullet along `angle`, for 5, 10 or 15.
+    fn gun_shot(self: @&World, angle: u32)
         let damage: i64 = ((self.p_random() % 3) + 1) * 5
         let px: f64 = map_of(self.player.x)
         let py: f64 = map_of(self.player.y)
-        let dx: f64 = (cos_bam(self.player.angle) as f64) / 65536.0
-        let dy: f64 = (sin_bam(self.player.angle) as f64) / 65536.0
+        let dx: f64 = (cos_bam(angle) as f64) / 65536.0
+        let dy: f64 = (sin_bam(angle) as f64) / 65536.0
         match self.aim_monster(px, py, dx, dy)
             Some(index) => self.damage_monster(index, damage)
             None => pass
@@ -800,17 +858,64 @@ impl World
                 None => pass
         best
 
+    # P_DamageMobj: death, or the pain chance, and waking the monster that
+    # was shot. Pain cuts short whatever the monster was doing, and it
+    # chases when the pain frames end.
     fn damage_monster(self: @&World, index: i64, damage: i64)
         var m = self.monsters.get(index)
+        let species: Species = m.kind.breed().species()
         m.health -= damage
         let pain: i64 = self.p_random()
         if m.health <= 0
+            m.anim.enter(species.death_for(m.health))
             m.health = 0
-        else if pain < 256 and not m.awake
-            m.awake = true
+            self.monsters.set(index, m)
+            return
+        if pain < species.painchance
+            m.anim.enter(species.pain)
+            m.stance = Stance.Chase
+            m.tics = species.pain_tics()
+        else if not m.awake
             m.stance = Stance.Chase
             m.tics = 0
+        m.awake = true
+        rouse(@&m)
         self.monsters.set(index, m)
+
+    # Every monster, live or dead, one tic further through its frames.
+    fn animate_monsters(self: @&World)
+        for i in 0..self.monsters.len
+            var m = self.monsters.get(i)
+            let act: Act = m.anim.tic()
+            self.monsters.set(i, m)
+            let species: Species = m.kind.breed().species()
+            match act
+                Act.Scream => self.monster_noise(i, species.death_cry)
+                Act.XScream => self.monster_noise(i, Sfx.Gib)
+                Act.Pain => self.monster_noise(i, species.pain_cry)
+                Act.Attack => self.monster_noise(i, species.attack_cry)
+                Act.Nothing | Act.Fall => pass
+
+    # A sound the player makes: heard at full volume, in both ears.
+    fn player_noise(self: @&World, sfx: Sfx)
+        self.noise(Noise { sfx: sfx, emitter: Emitter.Player, x: self.player.x / FRAC,
+                           y: self.player.y / FRAC })
+
+    # A cry from monster `index`, one of its breed's variants of `sfx`.
+    fn monster_noise(self: @&World, index: i64, sfx: Sfx)
+        self.cry_i = (self.cry_i + 1) & 255
+        let m = self.monsters.get(index)
+        self.noise(Noise { sfx: sfx.variant(rng_at(self.cry_i)), emitter: Emitter.Monster(index),
+                           x: m.x / FRAC, y: m.y / FRAC })
+
+    # The sound of door `index`, from the middle of its line.
+    fn door_noise(self: @&World, index: i64, sfx: Sfx)
+        let line: Linedef = self.line_at(self.doors.get(index).line)
+        self.noise(Noise { sfx: sfx, emitter: Emitter.Door(index), x: (line.x1 + line.x2) / 2,
+                           y: (line.y1 + line.y2) / 2 })
+
+    fn noise(self: @&World, made: Noise)
+        self.noises.push(made)
 
     fn p_random(self: @&World) -> i64
         self.rng_i = (self.rng_i + 1) & 255
@@ -864,7 +969,9 @@ impl World
             return
         m.awake = true
         m.stance = Stance.Chase
+        rouse(@&m)
         self.monsters.set(index, m)
+        self.monster_noise(index, m.kind.breed().species().sight)
         self.chase(index)
 
     # A_Chase: count down the reaction time, then attack if the monster
@@ -918,6 +1025,7 @@ impl World
     fn begin_attack(self: @&World, index: i64)
         var m = self.monsters.get(index)
         m.stance = Stance.Face
+        m.anim.enter(m.kind.breed().species().attack)
         m.angle = self.angle_to_player(m)
         m.tics = if m.kind == ActorKind.Zombie then ZOMBIE_FACE_TICS else IMP_FACE_TICS
         self.monsters.set(index, m)
@@ -1036,14 +1144,23 @@ impl World
     fn restart(self: @&World)
         self.player = self.base_player
         self.use_down = false
-        self.weapon_tic = 0
+        self.level_tics = 0
         self.rng_i = 0
+        self.cry_i = 0
+        self.noises.clear()
         self.outcome = Outcome.Playing
         restore<Line>(@&self.lines, @self.base_lines)
         restore<Sector>(@&self.sectors, @self.base_sectors)
         restore<Actor>(@&self.monsters, @self.base_monsters)
         restore<Item>(@&self.items, @self.base_items)
         restore<Door>(@&self.doors, @self.base_doors)
+
+# The run frames, for a monster that has seen or been shot by the player
+# and was still standing.
+fn rouse(m: @&Actor)
+    let species: Species = m.kind.breed().species()
+    if species.standing(@m.anim)
+        m.anim.enter(species.see)
 
 fn restore<T>(dst: @&Vec<T>, src: @Vec<T>)
     if dst.len != src.len

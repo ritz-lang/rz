@@ -1,8 +1,9 @@
 # Build test/fixtures/e1m1.wad from a Freedoom Phase 1 IWAD.
 #
 # The committed wad is E1M1 plus the palette, the textures and flats that
-# map uses, the standing frame of each actor sprite, and the status bar's
-# pictures. Freedoom is
+# map uses, every frame of each monster and weapon sprite, the standing
+# frame of each pickup, the status bar's pictures and the game's sound
+# effects. Freedoom is
 # 3-clause BSD; FREEDOOM-COPYING.txt sits next to the wad. id's doom1.wad
 # is never written here.
 #
@@ -15,11 +16,24 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "test" / "fixtures" / "e1m1.wad"
 
+# Every frame: the monsters the sim knows and the player's weapons.
+ANIMATED_PREFIXES = (
+    "POSS", "SPOS", "TROO", "SARG", "PISG", "PISF", "SHTG", "SHTF",
+)
+
 # Standing frame only: the byte after the four-character sprite name.
 SPRITE_PREFIXES = (
-    "POSS", "SPOS", "TROO", "SARG", "CLIP", "SHEL", "SHOT",
+    "CLIP", "SHEL", "SHOT",
     "BON1", "BON2", "STIM", "MEDI", "BKEY", "YKEY", "RKEY",
     "BSKU", "YSKU", "RSKU",
+)
+
+# The sound effects lib/sfx.ritz names, in its order.
+SOUNDS = (
+    "DSPISTOL", "DSSHOTGN", "DSDOROPN", "DSDORCLS", "DSITEMUP", "DSWPNUP", "DSPLPAIN", "DSPLDETH",
+    "DSPOSIT1", "DSPOSIT2", "DSPOSIT3", "DSBGSIT1", "DSBGSIT2", "DSSGTSIT", "DSPOPAIN", "DSDMPAIN",
+    "DSPODTH1", "DSPODTH2", "DSPODTH3", "DSBGDTH1", "DSBGDTH2", "DSSGTDTH", "DSSGTATK", "DSCLAW",
+    "DSFIRSHT", "DSSLOP",
 )
 
 # The status bar: its background, the arms panel, the numbers, the keys and
@@ -146,8 +160,8 @@ def build(data: bytes) -> bytes:
     out_lumps.append(("PLAYPAL", lump_bytes(data, lumps, "PLAYPAL")[:768]))
     out_lumps.append(("PNAMES", pnames_blob))
     out_lumps.append(("TEXTURE1", texture1))
-    if "DSPISTOL" in by_name:
-        out_lumps.append(("DSPISTOL", by_name["DSPISTOL"]))
+    for sound in SOUNDS:
+        out_lumps.append((sound, lump_bytes(data, lumps, sound)))
     seen = {name for name, _blob in out_lumps}
     for pid in sorted(patch_ids):
         if pid < 0 or pid >= len(pnames):
@@ -164,6 +178,10 @@ def build(data: bytes) -> bytes:
         if len(blob) >= 4096:
             out_lumps.append((flat, blob[:4096]))
             seen.add(flat)
+    for name, blob in by_name.items():
+        if name[:4] in ANIMATED_PREFIXES and name not in seen:
+            out_lumps.append((name, blob))
+            seen.add(name)
     for name, blob in by_name.items():
         if len(name) < 4 or name[:4] not in SPRITE_PREFIXES:
             continue
