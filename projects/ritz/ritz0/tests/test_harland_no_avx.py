@@ -21,11 +21,10 @@ import pytest
 ELF = Path(__file__).resolve().parents[3] / "harland" / "build" / "debug" / "harland.elf"
 
 # `v`-prefixed mnemonics that are VMX/SVM or segment checks, not VEX.
-NOT_VEX = {
-    "vmread", "vmwrite", "vmlaunch", "vmresume", "vmptrld", "vmptrst",
-    "vmclear", "vmxon", "vmxoff", "vmcall", "vmfunc", "vmrun", "vmload",
-    "vmsave", "vmmcall", "verr", "verw",
-}
+NOT_VEX = re.compile(
+    r"(vmread|vmwrite|vmlaunch|vmresume|vmptrld|vmptrst|vmclear|vmxon|vmxoff"
+    r"|vmcall|vmfunc|vmrun|vmload|vmsave|vmmcall|verr|verw)[bwlq]?"
+)
 
 
 def _avx_lines(disassembly: str) -> list[str]:
@@ -35,7 +34,7 @@ def _avx_lines(disassembly: str) -> list[str]:
             hits.append(line)
             continue
         m = re.match(r"\s*[0-9a-f]+:\s+(?:rex[.A-Z]*\s+)?(v[a-z0-9]+)\b", line)
-        if m and m.group(1) not in NOT_VEX:
+        if m and not NOT_VEX.fullmatch(m.group(1)):
             hits.append(line)
     return hits
 
@@ -47,6 +46,7 @@ def test_the_guard_flags_vex_and_spares_vmx():
     assert _avx_lines("  ffff:\tvmulps %xmm1,%xmm0,%xmm0")
     assert not _avx_lines("  ffff:\tvmread %rax,%rcx")
     assert not _avx_lines("  ffff:\tvmrun  %rax")
+    assert not _avx_lines("  ffff:\tvmwriteq\t%rdx, %rax")
     assert not _avx_lines("  ffff:\tmovups %xmm0,0x30(%r13)")
 
 
