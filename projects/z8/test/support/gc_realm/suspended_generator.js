@@ -1,0 +1,1 @@
+(function () { function* g() { let o = { v: 7 }; yield 0; let s = []; for (let i = 0; i < 5; i++) s.push({}); yield o.v; } const it = g(); it.next(); for (let i = 0; i < 10; i++) [i]; console.log(it.next().value); })();

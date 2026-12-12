@@ -12,6 +12,7 @@ import lib.object {
     elements_new,
     object_store_new
 }
+import lib.property { AccessorPair, PropertyDescriptor }
 import lib.shape { Attributes, PropertyKey, ShapeId }
 import lib.value { HeapHandle, Value, ValueTag }
 import ritzlib.gvec { Vec, vec_new }
@@ -688,4 +689,120 @@ fn test_set_element_refuses_an_index_past_the_array_limit() -> i32
                 _ =>
                     assert false, "the refusal is InvalidLength"
     assert length_of(@&store, target) == 0, "the refused index changed nothing"
+    0
+
+# ============================================================================
+# The collector's view: references and sweep
+# ============================================================================
+
+[[test]]
+fn test_references_name_the_prototype_properties_accessors_and_elements() -> i32
+    var store: ObjectStore = object_store_new()
+    let proto: HeapHandle = ordinary(@&store)
+    let getter: HeapHandle = ordinary(@&store)
+    let target: HeapHandle = match store.create_array(Some(proto))
+        Ok(h) => h
+        Err(_) =>
+            assert false, "an array is created"
+            return 1
+    match store.define(target, PropertyKey.string(1), number(5), attributes_data())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a data property defines"
+    let pair: AccessorPair = AccessorPair { getter: Some(getter), setter: None }
+    match store.define_own(target, PropertyKey.string(2),
+                           PropertyDescriptor.accessor(pair, attributes_data()))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an accessor property defines"
+    match store.set_element(target, 0, number(9))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an element stores"
+    var refs: Vec<Value> = vec_new<Value>()
+    store.references(target, @&refs)
+    assert refs.len == 4, "prototype, data value, getter, element"
+    assert refs[0].tag() == ValueTag.Object and refs[0].payload.eq(proto), "the prototype first"
+    var saw_getter: bool = false
+    var sum: i64 = 0
+    for v in refs
+        if v.tag() == ValueTag.Object and v.payload.eq(getter)
+            saw_getter = true
+        if v.tag() == ValueTag.Number
+            sum += number_of(v)
+    assert saw_getter, "the accessor's getter is referenced"
+    assert sum == 14, "the data value and the element"
+    0
+
+[[test]]
+fn test_a_swept_object_is_stale_and_its_slot_comes_back_under_a_new_generation() -> i32
+    var store: ObjectStore = object_store_new()
+    let kept: HeapHandle = ordinary(@&store)
+    let lost: HeapHandle = ordinary(@&store)
+    store.backing_mut().clear_marks()
+    store.backing_mut().try_mark(kept)
+    var freed: Vec<HeapHandle> = vec_new<HeapHandle>()
+    assert store.sweep(@&freed) == 1, "the unmarked object is freed"
+    assert freed[0].eq(lost), "and reported"
+    match store.is_extensible(lost)
+        Ok(_) =>
+            assert false, "a freed object's handle is stale"
+        Err(e) =>
+            match e
+                ObjectError.StaleHandle => pass
+                _ =>
+                    assert false, "the refusal is StaleHandle"
+    assert store.is_extensible(kept).unwrap_or(false), "the marked object survives"
+    let reused: HeapHandle = ordinary(@&store)
+    assert reused.index() == lost.index(), "the freed slot is reused"
+    assert reused.generation() != lost.generation(), "under a new generation"
+    assert store.is_extensible(lost).is_err(), "the old handle stays stale"
+    0
+
+[[test]]
+fn test_an_object_whose_prototype_takes_a_freed_slot_gets_a_new_shape() -> i32
+    var store: ObjectStore = object_store_new()
+    let proto: HeapHandle = ordinary(@&store)
+    let child: HeapHandle = match store.create_ordinary(Some(proto))
+        Ok(h) => h
+        Err(_) =>
+            assert false, "a child is created"
+            return 1
+    let old_shape: ShapeId = match store.shape_of(child)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "a live object has a shape"
+            return 1
+    store.backing_mut().clear_marks()
+    var freed: Vec<HeapHandle> = vec_new<HeapHandle>()
+    assert store.sweep(@&freed) == 2, "the prototype and its child are freed"
+    ordinary(@&store)
+    let new_proto: HeapHandle = ordinary(@&store)
+    assert new_proto.index() == proto.index(), "the prototype's freed slot is reused"
+    let new_child: HeapHandle = match store.create_ordinary(Some(new_proto))
+        Ok(h) => h
+        Err(_) =>
+            assert false, "a new child is created"
+            return 1
+    match store.shape_of(new_child)
+        Ok(found) =>
+            assert not found.eq(old_shape), "no base shape carries over from the freed prototype"
+        Err(_) =>
+            assert false, "a live object has a shape"
+    0
+
+[[test]]
+fn test_values_into_lists_every_present_element_packed_or_sparse() -> i32
+    var packed: Elements = elements_new()
+    packed.set(0, number(1))
+    packed.set(2, number(3))
+    var out: Vec<Value> = vec_new<Value>()
+    packed.values_into(@&out)
+    assert out.len == 2, "a hole lists nothing"
+    var sparse: Elements = elements_new()
+    sparse.set(1_000_000, number(7))
+    assert sparse.kind() == ElementsKind.Dictionary, "a far index makes a dictionary"
+    sparse.values_into(@&out)
+    assert out.len == 3, "the sparse element is added"
+    assert number_of(out[2]) == 7, "with its value"
     0

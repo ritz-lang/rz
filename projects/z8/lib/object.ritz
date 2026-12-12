@@ -29,6 +29,7 @@ import lib.shape {
     attributes_data,
     shape_table_new
 }
+import lib.heap { Heap, heap_new }
 import lib.value { HeapHandle, Value }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.indexmap { IndexMap, indexmap_new }
@@ -109,18 +110,55 @@ struct Object
     extensible: bool
     internal: InternalSlots
 
-# The object side table, and the shape tree its objects share.
+# The object side table, the shape tree its objects share, and the heap
+# whose slots name them: an object's handle is its heap slot, so a freed
+# object's handle is stale rather than a name for whatever is made next.
 pub struct ObjectStore
     objects: Vec<Object>
     shapes: ShapeTable
+    backing: Heap
 
-# An empty store: no objects, no shapes. The first base shape is created on
-# the first object.
+# The cap of a store nobody has capped yet: no allocation reaches it.
+const UNCAPPED_BYTES: i64 = 9223372036854775807
+
+# An empty, uncapped store: no objects, no shapes. The first base shape is
+# created on the first object; `heap_mut().cap_above_used` sets a cap.
 pub fn object_store_new() -> ObjectStore
     ObjectStore {
         objects: vec_with_cap<Object>(16),
-        shapes: shape_table_new()
+        shapes: shape_table_new(),
+        backing: heap_new(UNCAPPED_BYTES)
     }
+
+# The bytes an object is charged against the heap cap: its table entry. Its
+# properties and elements grow in Vecs the entry owns.
+fn object_bytes() -> i64
+    sizeof(Object)
+
+# An entry holding nothing: what a freed object's payload becomes.
+fn empty_object(shape: ShapeId) -> Object
+    Object {
+        shape: shape,
+        slots: vec_new<PropertyContent>(),
+        elements: elements_new(),
+        dictionary: indexmap_new<PropertyKey, PropertySlot>(),
+        dictionary_mode: false,
+        prototype: None,
+        extensible: false,
+        internal: InternalSlots.Ordinary
+    }
+
+# Add `content`'s values to `out`: a data value, or an accessor's functions.
+fn push_content(content: @PropertyContent, out: @&Vec<Value>)
+    match content
+        PropertyContent.Data(v) => out.push(v)
+        PropertyContent.Accessor(pair) =>
+            match pair.getter
+                Some(h) => out.push(Value.from_object(h))
+                None => pass
+            match pair.setter
+                Some(h) => out.push(Value.from_object(h))
+                None => pass
 
 # True when both attribute sets agree in every bit a transition is keyed by.
 fn attributes_equal(first: Attributes, second: Attributes) -> bool
@@ -293,6 +331,9 @@ impl ObjectStore
         let index: i64 = target.index() as i64
         if index < 0 or index >= self.objects.len
             return Err(ObjectError.StaleHandle)
+        match self.backing.deref(target)
+            Ok(_) => pass
+            Err(_) => return Err(ObjectError.StaleHandle)
         Ok(@self.objects[index])
 
     # The object `target` names, writable.
@@ -300,6 +341,9 @@ impl ObjectStore
         let index: i64 = target.index() as i64
         if index < 0 or index >= self.objects.len
             return Err(ObjectError.StaleHandle)
+        match self.backing.deref(target)
+            Ok(_) => pass
+            Err(_) => return Err(ObjectError.StaleHandle)
         Ok(@&self.objects[index])
 
     # True when following `prototype` from `ancestor` never reaches `target`,
@@ -329,7 +373,10 @@ impl ObjectStore
             Some(ancestor) =>
                 self.object_at(ancestor)?
             None => pass
-        let index: i64 = self.objects.len
+        let handle: HeapHandle = match self.backing.allocate(object_bytes())
+            Ok(h) => h
+            Err(_) => return Err(ObjectError.OutOfMemory)
+        let index: i64 = handle.index()
         let entry: Object = Object {
             shape: self.shapes.base_shape(prototype),
             slots: vec_new<PropertyContent>(),
@@ -340,9 +387,14 @@ impl ObjectStore
             extensible: true,
             internal: internal
         }
-        if not self.objects.push(entry)
+        if index < self.objects.len
+            self.objects.set(index, entry)
+        else if not self.objects.push(entry)
+            match self.backing.release(handle)
+                Ok(_) => pass
+                Err(_) => pass
             return Err(ObjectError.OutOfMemory)
-        Ok(HeapHandle.new(index, 0))
+        Ok(handle)
 
     # An ordinary object: a plain property bag with `prototype`.
     pub fn create_ordinary(self: @&ObjectStore,
@@ -721,3 +773,49 @@ impl ObjectStore
         let entry: @&Object = self.object_at_mut(target)?
         entry.elements.delete(index)
         Ok(true)
+
+# The collector's view of the store: the heap its objects live in, the
+# values each object references, and the sweep that frees the payloads.
+impl ObjectStore
+    # The heap whose slots name this store's objects.
+    pub fn backing(self: @ObjectStore) -> @Heap
+        @self.backing
+
+    # The heap, for the collector to mark, pin and cap.
+    pub fn backing_mut(self: @&ObjectStore) -> @&Heap
+        @&self.backing
+
+    # Add every value `target` references to `out`: its prototype, each
+    # property's value or accessor functions, and each element. A stale
+    # handle references nothing.
+    pub fn references(self: @ObjectStore, target: HeapHandle, out: @&Vec<Value>)
+        let entry: @Object = match self.object_at(target)
+            Ok(found) => found
+            Err(_) => return
+        match entry.prototype
+            Some(parent) => out.push(Value.from_object(parent))
+            None => pass
+        for i in 0..entry.slots.len
+            push_content(@entry.slots[i], out)
+        var it = entry.dictionary.iter()
+        loop
+            match it.next()
+                Some(item) =>
+                    let slot: PropertySlot = *item.value
+                    push_content(@slot.content, out)
+                None => break
+        entry.elements.values_into(out)
+
+    # Free every live object the collector left unmarked, dropping its
+    # payload and adding its handle to `freed`. Returns how many it freed.
+    pub fn sweep(self: @&ObjectStore, freed: @&Vec<HeapHandle>) -> i64
+        let first: i64 = freed.len
+        let count: i64 = self.backing.sweep_into(freed)
+        for i in first..freed.len
+            let gone: HeapHandle = freed[i]
+            let index: i64 = gone.index()
+            if index < self.objects.len
+                let shape: ShapeId = self.objects[index].shape
+                self.objects.set(index, empty_object(shape))
+            self.shapes.forget_prototype(gone)
+        count

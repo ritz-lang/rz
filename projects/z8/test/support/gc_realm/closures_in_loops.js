@@ -1,0 +1,1 @@
+(function () { const fns = []; for (let i = 0; i < 40; i++) { const k = i * 2; fns.push(() => i + k); if (fns.length > 10) fns.shift(); } let t = 0; for (const f of fns) t += f(); console.log(fns.length, t); })();

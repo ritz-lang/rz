@@ -14,14 +14,14 @@
 import ritzlib.bigint { BigInt }
 import ritzlib.cmp { Ordering }
 import ritzlib.float { float_bits, float_from_bits }
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_from_i64, string_new, string_with_cap }
 import ritzlib.strview { StrView }
 
 import lib.bigint { BigIntStore, bigint_store_new }
-import lib.heap { HeapError }
+import lib.heap { Heap, HeapError }
 import lib.host { HostError }
 import lib.object {
     InternalSlots,
@@ -842,3 +842,108 @@ impl Intrinsics
     # a numeric-key map must not spend.
     pub fn string_bytes(self: @&Intrinsics) -> i64
         self.strings.heap_used()
+
+# ============================================================================
+# The collector's view of the realm
+# ============================================================================
+
+# Precise mark-sweep over the realm's three stores. Objects are traced
+# through an explicit gray stack; a string or BigInt references nothing, so
+# it is marked where it is found. The machine supplies its own roots (frames,
+# scopes, closures) between `begin_collection` and `finish_collection`.
+impl Intrinsics
+    # The realm is installed: make everything it holds permanent, and give
+    # each store `max_heap_bytes` beyond it for the scripts it runs.
+    pub fn seal(self: @&Intrinsics, max_heap_bytes: i64)
+        self.objects.backing_mut().pin_all()
+        self.objects.backing_mut().cap_above_used(max_heap_bytes)
+        self.strings.backing_mut().pin_all()
+        self.strings.backing_mut().cap_above_used(max_heap_bytes)
+        self.bigints.backing_mut().pin_all()
+        self.bigints.backing_mut().cap_above_used(max_heap_bytes)
+
+    # Clear every mark, then mark the realm's own roots: its permanent
+    # entries and the property-name table, which holds every interned text. Returns the
+    # gray stack, reserved for every object slot so a push never reallocates.
+    pub fn begin_collection(self: @&Intrinsics) -> Vec<HeapHandle>
+        var gray: Vec<HeapHandle> = vec_with_cap<HeapHandle>(self.objects.backing().slot_count())
+        self.objects.backing_mut().clear_marks()
+        self.strings.backing_mut().clear_marks()
+        self.bigints.backing_mut().clear_marks()
+        for i in 0..self.objects.backing().pinned_count()
+            match self.objects.backing().pinned_at(i)
+                Some(h) => self.mark_object(h, @&gray)
+                None => pass
+        for i in 0..self.strings.backing().pinned_count()
+            match self.strings.backing().pinned_at(i)
+                Some(h) => self.strings.backing_mut().try_mark(h)
+                None => pass
+        for i in 0..self.names.len
+            self.strings.backing_mut().try_mark(self.names[i])
+        gray
+
+    # Mark object `h`, adding it to `gray` the first time it is reached.
+    pub fn mark_object(self: @&Intrinsics, h: HeapHandle, gray: @&Vec<HeapHandle>)
+        if self.objects.backing_mut().try_mark(h)
+            gray.push(h)
+
+    # Mark the heap entry `value` names, if any.
+    pub fn mark_value(self: @&Intrinsics, value: Value, gray: @&Vec<HeapHandle>)
+        match value.tag
+            ValueTag.Object => self.mark_object(value.payload, gray)
+            ValueTag.String => self.strings.backing_mut().try_mark(value.payload)
+            ValueTag.BigInt => self.bigints.backing_mut().try_mark(value.payload)
+            _ => pass
+
+    # Mark everything object `h` references: its prototype, properties and
+    # elements.
+    pub fn trace_object(self: @&Intrinsics, h: HeapHandle, gray: @&Vec<HeapHandle>)
+        var refs: Vec<Value> = vec_new<Value>()
+        self.objects.references(h, @&refs)
+        for v in refs
+            self.mark_value(v, gray)
+
+    # Free every entry left unmarked, adding each freed object's handle to
+    # `freed` so the machine can drop what it keeps beside it. Returns how
+    # many objects were freed.
+    pub fn finish_collection(self: @&Intrinsics, freed: @&Vec<HeapHandle>) -> i64
+        let first: i64 = freed.len
+        let count: i64 = self.objects.sweep(freed)
+        for i in first..freed.len
+            let at: i64 = freed[i].index()
+            if at < self.functions.len
+                self.functions.set(at, FunctionSlot {
+                    present: false,
+                    info: FunctionInfo { name: 0, arity: 0, constructable: false }
+                })
+        self.strings.sweep()
+        self.bigints.sweep()
+        count
+
+    # Objects live beyond the realm's own permanent ones.
+    pub fn script_objects(self: @Intrinsics) -> i64
+        self.objects.backing().live_count() - self.objects.backing().pinned_count()
+
+    # Object bytes charged beyond what the realm itself holds.
+    pub fn script_object_bytes(self: @Intrinsics) -> i64
+        var permanent: i64 = 0
+        let table: @Heap = self.objects.backing()
+        for i in 0..table.pinned_count()
+            match table.pinned_at(i)
+                Some(h) =>
+                    match table.deref(h)
+                        Ok(slot) => permanent = permanent + slot.bytes()
+                        Err(_) => pass
+                None => pass
+        table.used_bytes() - permanent
+
+    # Live entries across the three stores.
+    pub fn live_entries(self: @Intrinsics) -> i64
+        self.objects.backing().live_count() + self.strings.backing().live_count() +
+            self.bigints.backing().live_count()
+
+    # Live entries the last marking reached: every live one, unless a sweep
+    # left an unreached entry alive.
+    pub fn marked_entries(self: @Intrinsics) -> i64
+        self.objects.backing().marked_count() + self.strings.backing().marked_count() +
+            self.bigints.backing().marked_count()

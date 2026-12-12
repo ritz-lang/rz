@@ -14,9 +14,7 @@
 # the same way. Every case in both directories also runs under --gc-stress
 # and must behave exactly as it does without it: the same stdout and exit
 # status, never a leak (exit 3, the end-of-script check) and never a signal.
-# The collector does not yet trace the realm's object model the VM runs on
-# (#6018), so for now the check proves only that the flag is accepted; once
-# it does, a difference is a rooting bug.
+# A difference is a rooting bug: a value the collector's roots missed.
 #
 # RITZ_REF_NODE=/path/to/node re-runs every case against the reference and
 # fails if an expectation has drifted. An unset or missing reference is a
