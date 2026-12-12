@@ -198,6 +198,17 @@ LOGIN_NAME = "h a r l a n d ret"
 # yet, so these bytes must be dropped: if they were buffered they would land
 # in the login's password field as `*` in place of the placeholder.
 SPLASH_KEYS = "s p o i l"
+# The evdev code the kernel logs for each splash key, so a verdict names it.
+SPLASH_KEY_CODES = {"s": 31, "p": 25, "o": 24, "i": 23, "l": 38}
+# With a serial log, the splash keys are typed when the session prints this
+# line, as one burst, and judged against the line after its drain. The
+# session prints `art loaded` with its splash up and at least its 250 ms fade
+# before the drain, however fast the kernel boots; a screendump trigger
+# raced that drain once the -O1 kernel shortened the loader's splash.
+SPLASH_MARKER = "prism: art loaded"
+LOGIN_MARKER = "prism: login up"
+# One key event as the kernel's virtio-input driver logs it.
+KEY_EVENT = re.compile(r"\[virtio-input\] event type=1 code=(\d+) value=(\d+)")
 # How long the login must stay clean after it is first seen, so a leak that
 # renders just after the phase change is caught rather than raced past.
 LOGIN_SETTLE_S = 1.0
@@ -2004,6 +2015,112 @@ def serial_file(qemu_argv: list[str]) -> Path | None:
     return None
 
 
+class SerialTail:
+    """COM1's log as the guest writes it, each whole line stamped with the
+    host's monotonic second it was read. Removes the log first: QEMU writes
+    a new one, and an old boot's lines must not fire anything."""
+
+    POLL_S = 0.005
+
+    def __init__(self, path: Path):
+        self._path = path
+        path.unlink(missing_ok=True)
+        self._lines: list[tuple[float, str]] = []
+        self._lock = threading.Lock()
+        self._grew = threading.Condition(self._lock)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        f = None
+        partial = b""
+        while not self._stop.wait(self.POLL_S):
+            if f is None:
+                try:
+                    f = self._path.open("rb")
+                except FileNotFoundError:
+                    continue
+            chunk = f.read()
+            if not chunk:
+                continue
+            now = time.monotonic()
+            *whole, partial = (partial + chunk).split(b"\n")
+            if whole:
+                with self._grew:
+                    self._lines += [(now, w.decode(errors="replace").rstrip("\r")) for w in whole]
+                    self._grew.notify_all()
+        if f is not None:
+            f.close()
+
+    def lines(self) -> list[tuple[float, str]]:
+        with self._lock:
+            return list(self._lines)
+
+    def wait_for(self, marker: str, timeout: float) -> bool:
+        """Whether a line starting with `marker` has been read, waiting up
+        to `timeout` seconds for one."""
+        until = time.monotonic() + timeout
+        with self._grew:
+            while not any(text.startswith(marker) for _, text in self._lines):
+                left = until - time.monotonic()
+                if left <= 0:
+                    return False
+                self._grew.wait(left)
+            return True
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join()
+
+
+def splash_burst(keys: str) -> list[dict]:
+    """`keys` as one input-send-event: each pressed and released in order."""
+    return [{"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": k}}}
+            for k in keys.split() for down in (True, False)]
+
+
+def send_splash_keys(qmp: fbcon_screen.Qmp) -> None:
+    reply = qmp.call("input-send-event", events=splash_burst(SPLASH_KEYS))
+    if "error" in reply:
+        raise ConnectionError(f"input-send-event {SPLASH_KEYS}: {reply['error']}")
+
+
+def splash_key_verdict(lines: list[tuple[float, str]], keys: str, final: bool) -> str | None:
+    """Why the splash keys failed, or None. `lines` is SerialTail's
+    transcript. Nothing else is typed before the login, so the first key
+    events are the splash keys; each must reach the guest before
+    `prism: login up`, the session's drain, so the drain drops it. One that
+    lands after it is named with how late it was. `final` is the login
+    checked: by then every one must have arrived."""
+    names = {code: name for name, code in SPLASH_KEY_CODES.items()}
+    want = 2 * len(keys.split())
+    login_at = None
+    before = 0
+    late: list[tuple[float, int, int]] = []
+    for at, text in lines:
+        if login_at is None and text.startswith(LOGIN_MARKER):
+            login_at = at
+            continue
+        m = KEY_EVENT.search(text)
+        if m is None or before + len(late) == want:
+            continue
+        if login_at is None:
+            before += 1
+        else:
+            late.append((at, int(m.group(1)), int(m.group(2))))
+    if late:
+        at, code, down = late[0]
+        key = f"`{names[code]}`" if code in names else f"code {code}"
+        return (f"splash key {key} ({'press' if down else 'release'}) reached the guest "
+                f"{(at - login_at) * 1000:.0f} ms after `{LOGIN_MARKER}`, past its drain: "
+                f"{len(late)} of {want} splash key events were late")
+    if final and before < want:
+        return (f"only {before} of {want} splash key events reached the guest "
+                f"before `{LOGIN_MARKER}`")
+    return None
+
+
 def guest_frame(serial_log: str) -> tuple[int, int] | None:
     """(physical address, bytes a row) of the virtio-gpu's guest frame, as
     the kernel logged it; None when it logged none."""
@@ -2312,6 +2429,10 @@ def watch(args: argparse.Namespace) -> int:
     start = time.monotonic()
     timeline = Timeline(start)
     last_rgb = b""
+    # With COM1 on a file, the splash keys are typed from SPLASH_MARKER and
+    # judged by the transcript; without one, from the loader's splash on the
+    # screen, and judged by the login field alone.
+    tail = SerialTail(serial_log) if serial_log is not None else None
     try:
         with open(shots / "qemu.out", "wb") as qemu_out:
             qemu = subprocess.Popen(
@@ -2321,6 +2442,8 @@ def watch(args: argparse.Namespace) -> int:
                 stderr=subprocess.STDOUT,
             )
     except OSError as e:
+        if tail is not None:
+            tail.close()
         print(f"SETUP ERROR: QEMU could not be started: {e}", file=sys.stderr)
         return EXIT_SETUP
 
@@ -2393,16 +2516,26 @@ def watch(args: argparse.Namespace) -> int:
             last_rgb = rgb
             note = sample_text(width, height, rgb)
             face = faces["LARGE" if width > large_at else "SMALL"]
+            if tail is not None and phase in ("splash", "login", "login-settle"):
+                # A splash key past the session's drain fails here, named,
+                # rather than as a login that never shows its placeholder.
+                if not splash_keys_sent and tail.wait_for(LOGIN_MARKER, 0):
+                    why = f"`{LOGIN_MARKER}` came with no `{SPLASH_MARKER}` before it to type the splash keys on"
+                    break
+                late = splash_key_verdict(tail.lines(), SPLASH_KEYS, final=False)
+                if late is not None:
+                    why = late
+                    break
+            entered = phase
             if phase == "splash":
-                # The session's splash lasts only until the boot is done, so
-                # the keys that must be dropped are typed as soon as the
-                # loader's splash is up at the final size, while the kernel
-                # and init still boot. Firmware's own screen has
-                # a black corner; the loader's splash fills it.
-                if (not splash_keys_sent and screen_is_large_enough(width, height)
+                # Without a serial log, the keys that must be dropped are
+                # typed as soon as the loader's splash is up at the final
+                # size, while the kernel and init still boot. Firmware's own
+                # screen has a black corner; the loader's splash fills it.
+                if (tail is None and not splash_keys_sent and screen_is_large_enough(width, height)
                         and pixel(rgb, width, 0, 0) != BLACK
                         and pixel(rgb, width, width // 2, height // 2) != BLACK):
-                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(SPLASH_KEYS))
+                    send_splash_keys(qmp)
                     splash_keys_sent = True
                     print(f"SPLASH-KEYS typed at {time.monotonic() - start:.2f}, {note}")
                 if art.splash_frame(width, height, rgb, face):
@@ -2414,13 +2547,11 @@ def watch(args: argparse.Namespace) -> int:
                     print(f"FRAME {time.monotonic() - start:.2f}")
                     print(f"SPLASH art with a translucent bar, {note}")
                     print(f"RESOLUTION {width}x{height}")
-                    if not splash_keys_sent:
-                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(SPLASH_KEYS))
+                    if tail is None and not splash_keys_sent:
+                        send_splash_keys(qmp)
                         splash_keys_sent = True
                     phase = "login"
-                time.sleep(0.1)
-                continue
-            if phase == "login":
+            elif phase == "login":
                 # The bar at the boot's total, kept as a screenshot of the progress.
                 if not progress_saved and art.bar_reached_total(width, height, rgb, face) \
                         and art.splash_frame(width, height, rgb, face):
@@ -2429,7 +2560,18 @@ def watch(args: argparse.Namespace) -> int:
                 if art.field_line(width, height, rgb, face) == art.k.placeholder:
                     login_settle_at = time.monotonic() + LOGIN_SETTLE_S
                     phase = "login-settle"
-                time.sleep(0.1)
+            if entered in ("splash", "login"):
+                # With a serial log, the keys go out the moment the session
+                # prints SPLASH_MARKER: the pause between screendumps waits
+                # on the transcript rather than sleeping through it.
+                if tail is not None and not splash_keys_sent:
+                    if tail.wait_for(SPLASH_MARKER, 0.1):
+                        send_splash_keys(qmp)
+                        splash_keys_sent = True
+                        print(f"SPLASH-KEYS typed at {time.monotonic() - start:.2f} "
+                              f"on `{SPLASH_MARKER}`")
+                else:
+                    time.sleep(0.1)
                 continue
             if phase == "login-settle":
                 # Keys typed during the splash must never arrive here: a
@@ -2445,7 +2587,17 @@ def watch(args: argparse.Namespace) -> int:
                         break
                     save(shots, "login", shot, field)
                     print("LOGIN one field under the wordmark")
-                    print("SPLASH-DROPPED: every key typed during the splash")
+                    if tail is not None:
+                        # Nothing else has been typed yet, so the transcript's
+                        # key events so far are the splash keys alone.
+                        missing = splash_key_verdict(tail.lines(), SPLASH_KEYS, final=True)
+                        if missing is not None:
+                            why = missing
+                            break
+                        print(f"SPLASH-DROPPED: every key typed during the splash reached the "
+                              f"guest before `{LOGIN_MARKER}` and none the field")
+                    else:
+                        print("SPLASH-DROPPED: every key typed during the splash")
                     if args.ssh is not None:
                         # The ssh scenario takes the right password first:
                         # the terminal, not the login, is what it proves.
@@ -3710,6 +3862,8 @@ def watch(args: argparse.Namespace) -> int:
             qemu.wait(timeout=5)
         except subprocess.TimeoutExpired:
             qemu.kill()
+        if tail is not None:
+            tail.close()
         print(timeline.report(shots))
 
     if rc != 0:

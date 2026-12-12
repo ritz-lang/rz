@@ -30,6 +30,9 @@ from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from case_table import assert_rows  # noqa: E402
+
 REPO = Path(__file__).resolve().parents[3]
 LIB = REPO / "projects/valet/test/lib_ports.sh"
 
@@ -158,11 +161,16 @@ def test_require_free_port_refuses_a_shared_port():
 FIXED = re.compile(r"""PORT=["']?(\$\{\w*PORT:-)?\d{2,5}|"port":\s*\d""")
 
 
-@pytest.mark.parametrize("script", SCRIPTS)
-def test_script_has_no_fixed_port(script):
-    text = (REPO / script).read_text()
-    assert "lib_ports.sh" in text, f"{script} does not source lib_ports.sh"
-    assert not FIXED.search(text), f"{script} fixes a port: {FIXED.search(text).group(0)}"
+def test_script_has_no_fixed_port():
+    # Table rows, not a matrix (docs/TESTING.md): one body, data only.
+    def check(script):
+        text = (REPO / script).read_text()
+        assert "lib_ports.sh" in text, f"{script} does not source lib_ports.sh"
+        assert not FIXED.search(text), (
+            f"{script} fixes a port: {FIXED.search(text).group(0)}"
+        )
+
+    assert_rows(check, [(script, (script,)) for script in SCRIPTS])
 
 
 @pytest.mark.integration
