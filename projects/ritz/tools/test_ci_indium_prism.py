@@ -788,6 +788,102 @@ def test_boot_driver_refuses_a_frame_under_1400x900():
     assert not ps.screen_is_large_enough(1600, 899)
 
 
+# --------------------------------------------------------------------------
+# The splash keys (AGAST #5463): typed from the serial transcript, judged by it
+# --------------------------------------------------------------------------
+
+
+def _splash_transcript(ps, late: dict[int, float]) -> list[tuple[float, str]]:
+    """COM1 as SerialTail reads it: `art loaded`, the splash keys' press and
+    release as the kernel logs them, and `login up` at host second 10.0. An
+    event whose index is in `late` lands that many seconds after the login."""
+    lines = [(9.0, "prism: art loaded in 355ms"), (9.1, "prism: boot step 7 of 7")]
+    events = []
+    for i, (name, down) in enumerate((k, d) for k in ps.SPLASH_KEYS.split() for d in (1, 0)):
+        stamp = 10.0 + late[i] if i in late else 9.5 + i / 1000
+        code = ps.SPLASH_KEY_CODES[name]
+        events.append((stamp, f"[    8.4{i:02d}] [virtio-input] event type=1 code={code} value={down}"))
+    lines += [e for e in events if e[0] < 10.0]
+    lines.append((10.0, "prism: login up, pid 5"))
+    lines += sorted(e for e in events if e[0] >= 10.0)
+    return lines
+
+
+@pytest.mark.unit
+def test_splash_keys_go_out_as_one_burst_on_the_art_loaded_marker():
+    """The trigger is the session's own line, not a screendump, so how fast
+    the kernel boots does not move the keys past the login's drain; and they
+    go out as one input-send-event, every key pressed and released in order,
+    with no 0.1 s send-key gap for a fast boot to race."""
+    ps = _prism_session()
+    assert ps.SPLASH_MARKER == "prism: art loaded"
+    assert ps.LOGIN_MARKER == "prism: login up"
+    burst = ps.splash_burst(ps.SPLASH_KEYS)
+    names = ps.SPLASH_KEYS.split()
+    assert len(burst) == 2 * len(names), burst
+    for i, name in enumerate(names):
+        assert burst[2 * i] == {"type": "key", "data": {
+            "down": True, "key": {"type": "qcode", "data": name}}}, burst
+        assert burst[2 * i + 1]["data"]["down"] is False, burst
+    assert set(names) <= set(ps.SPLASH_KEY_CODES), "every splash key is named in a verdict"
+
+
+# (row, late events by index, drop the `l` (code=38) events, final, None or
+#  the substrings the failure must carry).  A key past the drain fails at once,
+#  naming the key and how late it was: the login phase neither retypes nor
+#  tolerates it.  A check that saw fewer events than were typed proved nothing.
+SPLASH_VERDICT_ROWS = [
+    ("every-key-before-login", {}, False, True, None),
+    ("l-late-names-key-and-ms", {8: 0.014, 9: 0.029}, False, False,
+     ["`l`", "press", "14 ms after `prism: login up`", "2 of 10"]),
+    ("l-missing-is-not-judged-early", {}, True, False, None),
+    ("l-missing-fails-at-the-end", {}, True, True, ["8 of 10"]),
+]
+
+
+@pytest.mark.unit
+def test_splash_verdict_judges_every_key_by_the_serial_transcript():
+    ps = _prism_session()
+
+    def check(late, drop_l, final, want):
+        lines = [line for line in _splash_transcript(ps, late=late)
+                 if not (drop_l and "code=38" in line[1])]
+        why = ps.splash_key_verdict(lines, ps.SPLASH_KEYS, final=final)
+        if want is None:
+            assert why is None, why
+        else:
+            assert why is not None and all(w in why for w in want), why
+
+    assert_rows(check, [(name, args) for name, *args in SPLASH_VERDICT_ROWS])
+    # Before the login is up there is nothing to judge yet.
+    lines = _splash_transcript(ps, late={})
+    assert ps.splash_key_verdict(lines[:3], ps.SPLASH_KEYS, final=False) is None
+
+
+@pytest.mark.unit
+def test_serial_tail_stamps_each_line_and_ignores_a_stale_log(tmp_path):
+    """The tail starts on a log the previous boot left: the driver removes
+    it first, so an old `art loaded` cannot fire the keys early."""
+    ps = _prism_session()
+    log = tmp_path / "serial.log"
+    log.write_text("prism: art loaded in 1ms\nprism: login up, pid 5\n")
+    tail = ps.SerialTail(log)
+    try:
+        assert not log.exists()
+        assert not tail.wait_for(ps.SPLASH_MARKER, 0.05)
+        with log.open("w") as f:
+            f.write("[init] x\nprism: art lo")
+            f.flush()
+            assert not tail.wait_for(ps.SPLASH_MARKER, 0.05), "half a line is not a line"
+            f.write("aded in 2ms\n")
+        assert tail.wait_for(ps.SPLASH_MARKER, 2.0)
+        lines = tail.lines()
+        assert [text for _, text in lines] == ["[init] x", "prism: art loaded in 2ms"]
+        assert lines[0][0] <= lines[1][0]
+    finally:
+        tail.close()
+
+
 @pytest.mark.unit
 def test_prism_boot_script_proves_the_tools_ship_without_running_at_boot():
     """The image carries rz, ssh, scp, ssh-keygen, deckard and grab: the boot
