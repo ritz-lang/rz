@@ -906,9 +906,16 @@ def test_splash_verdict_judges_every_key_by_the_serial_transcript():
 
 
 @pytest.mark.unit
-def test_serial_tail_stamps_each_line_and_ignores_a_stale_log(tmp_path):
+def test_serial_tail_stamps_lines_ignores_a_stale_log_and_fires_on_its_marker(tmp_path):
     """The tail starts on a log the previous boot left: the driver removes
-    it first, so an old `art loaded` cannot fire the keys early."""
+    it first, so an old `art loaded` cannot fire the keys early.
+
+    The splash keys go out from the reader the moment `art loaded` is
+    read, not from the screendump loop: a slow screendump once let the line
+    and `login up` 250 ms later both arrive between two looks, and the boot
+    failed with the marker in its transcript. A burst holding both lines
+    still fires first, once; a marker read before the action is set fires
+    it at once."""
     ps = _prism_session()
     log = tmp_path / "serial.log"
     log.write_text("prism: art loaded in 1ms\nprism: login up, pid 5\n")
@@ -927,6 +934,39 @@ def test_serial_tail_stamps_each_line_and_ignores_a_stale_log(tmp_path):
         assert lines[0][0] <= lines[1][0]
     finally:
         tail.close()
+
+    seen: list[list[str]] = []
+    tail = ps.SerialTail(log)
+    try:
+        tail.fire_on(
+            ps.SPLASH_MARKER, lambda: seen.append([t for _, t in tail.lines()])
+        )
+        assert tail.fired() is None
+        log.write_text(
+            "[init] x\nprism: art loaded in 2ms\nprism: login up, pid 5\n"
+            "prism: art loaded in 3ms\n"
+        )
+        assert tail.wait_for("prism: art loaded in 3ms", 2.0)
+        assert seen == [["[init] x", "prism: art loaded in 2ms"]]
+        assert tail.fired() is not None
+    finally:
+        tail.close()
+
+    late = ps.SerialTail(log)
+    try:
+        log.write_text("prism: art loaded in 2ms\n")
+        assert late.wait_for(ps.SPLASH_MARKER, 2.0)
+        late.fire_on(ps.SPLASH_MARKER, lambda: seen.append(["late"]))
+        assert seen[-1] == ["late"]
+
+        def broken() -> None:
+            raise ConnectionError("QMP closed")
+
+        late.fire_on(ps.SPLASH_MARKER, broken)
+        with pytest.raises(ConnectionError, match="QMP closed"):
+            late.fired()
+    finally:
+        late.close()
 
 
 @pytest.mark.unit

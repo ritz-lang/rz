@@ -51,6 +51,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -201,6 +202,9 @@ class Qmp:
                     raise
                 time.sleep(0.2)
         self.buf = b""
+        # One command and its reply at a time: a harness may type from a
+        # second thread (prism_session's SerialTail) while it screendumps.
+        self._lock = threading.Lock()
         self._read()  # greeting
         self.call("qmp_capabilities")
 
@@ -217,11 +221,12 @@ class Qmp:
         msg = {"execute": cmd}
         if args:
             msg["arguments"] = args
-        self.sock.sendall(json.dumps(msg).encode() + b"\n")
-        while True:
-            reply = self._read()
-            if "return" in reply or "error" in reply:
-                return reply
+        with self._lock:
+            self.sock.sendall(json.dumps(msg).encode() + b"\n")
+            while True:
+                reply = self._read()
+                if "return" in reply or "error" in reply:
+                    return reply
 
     def hmp(self, command: str) -> str:
         reply = self.call("human-monitor-command", **{"command-line": command})

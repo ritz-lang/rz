@@ -129,6 +129,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -2083,8 +2084,13 @@ class SerialTail:
         self._path = path
         path.unlink(missing_ok=True)
         self._lines: list[tuple[float, str]] = []
-        self._lock = threading.Lock()
+        # Reentrant, so an action fired under it may read the lines.
+        self._lock = threading.RLock()
         self._grew = threading.Condition(self._lock)
+        self._marker: str | None = None
+        self._action: Callable[[], None] | None = None
+        self._fired_at: float | None = None
+        self._error: BaseException | None = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -2105,10 +2111,43 @@ class SerialTail:
             *whole, partial = (partial + chunk).split(b"\n")
             if whole:
                 with self._grew:
-                    self._lines += [(now, w.decode(errors="replace").rstrip("\r")) for w in whole]
+                    for w in whole:
+                        text = w.decode(errors="replace").rstrip("\r")
+                        self._lines.append((now, text))
+                        self._maybe_fire_on(text)
                     self._grew.notify_all()
         if f is not None:
             f.close()
+
+    def fire_on(self, marker: str, action: Callable[[], None]) -> None:
+        """Runs `action` once, on the reader, as soon as a line starting with
+        `marker` is read and before any line after it is; at once if one
+        already has been. A screendump loop that looked for the marker
+        itself could miss a deadline the guest keeps from it."""
+        with self._lock:
+            self._marker, self._action = marker, action
+            for _, text in self._lines:
+                if self._maybe_fire_on(text):
+                    break
+
+    def fired(self) -> float | None:
+        """The host's monotonic second the action ran, or None; raises what
+        the action raised."""
+        with self._lock:
+            if self._error is not None:
+                raise self._error
+            return self._fired_at
+
+    def _maybe_fire_on(self, text: str) -> bool:
+        if self._action is None or self._marker is None or not text.startswith(self._marker):
+            return False
+        action, self._action = self._action, None
+        try:
+            action()
+        except Exception as e:  # the reader must live on; fired() hands it over
+            self._error = e
+        self._fired_at = time.monotonic()
+        return True
 
     def lines(self) -> list[tuple[float, str]]:
         with self._lock:
@@ -2594,6 +2633,11 @@ def watch(args: argparse.Namespace) -> int:
     qmp = None
     try:
         qmp = fbcon_screen.Qmp(args.qmp, deadline)
+        if tail is not None:
+            # The reader types them the moment it reads the marker: the
+            # session keeps the splash up only SPLASH_FADE_MS after it, less
+            # than a screendump of the splash can take under load.
+            tail.fire_on(SPLASH_MARKER, lambda: send_splash_keys(qmp))
         while time.monotonic() < deadline:
             timeline.enter(phase)
             if qemu.poll() is not None:
@@ -2619,9 +2663,17 @@ def watch(args: argparse.Namespace) -> int:
             if tail is not None and phase in ("splash", "login", "login-settle"):
                 # A splash key past the session's drain fails here, named,
                 # rather than as a login that never shows its placeholder.
-                if not splash_keys_sent and tail.wait_for(LOGIN_MARKER, 0):
-                    why = f"`{LOGIN_MARKER}` came with no `{SPLASH_MARKER}` before it to type the splash keys on"
-                    break
+                if not splash_keys_sent:
+                    # The login first: the reader fires before it reads a
+                    # line past the marker, so a login seen unfired had none.
+                    login_seen = tail.wait_for(LOGIN_MARKER, 0)
+                    fired_at = tail.fired()
+                    if fired_at is not None:
+                        splash_keys_sent = True
+                        print(f"SPLASH-KEYS typed at {fired_at - start:.2f} on `{SPLASH_MARKER}`")
+                    elif login_seen:
+                        why = f"`{LOGIN_MARKER}` came with no `{SPLASH_MARKER}` before it to type the splash keys on"
+                        break
                 late = splash_key_verdict(tail.lines(), SPLASH_KEYS, final=False)
                 if late is not None:
                     why = late
@@ -2661,17 +2713,7 @@ def watch(args: argparse.Namespace) -> int:
                     login_settle_at = time.monotonic() + LOGIN_SETTLE_S
                     phase = "login-settle"
             if entered in ("splash", "login"):
-                # With a serial log, the keys go out the moment the session
-                # prints SPLASH_MARKER: the pause between screendumps waits
-                # on the transcript rather than sleeping through it.
-                if tail is not None and not splash_keys_sent:
-                    if tail.wait_for(SPLASH_MARKER, 0.1):
-                        send_splash_keys(qmp)
-                        splash_keys_sent = True
-                        print(f"SPLASH-KEYS typed at {time.monotonic() - start:.2f} "
-                              f"on `{SPLASH_MARKER}`")
-                else:
-                    time.sleep(0.1)
+                time.sleep(0.1)
                 continue
             if phase == "login-settle":
                 # Keys typed during the splash must never arrive here: a
