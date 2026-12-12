@@ -1,5 +1,5 @@
 #!/bin/bash
-# QEMU virtio-keyboard extended-key gate (AGAST #5639).
+# QEMU virtio-keyboard extended-key gate.
 #
 # Boots Harland on q35 with a modern-only virtio-keyboard-pci as the ONLY
 # keyboard (i8042 off, no USB), injects a documented key set through the
@@ -9,7 +9,7 @@
 #   key event code=<code> value=1                     the input syscall
 #
 # init holds CAP_TYPE_INPUT for this read; /test/cap_input_child in the same
-# suite is refused without it (#5551). The set is the keys the i8042 PS/2
+# suite is refused without it. The set is the keys the i8042 PS/2
 # byte path cannot carry: they type no terminal byte and are not modifier
 # edges.
 #
@@ -84,7 +84,7 @@ done
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# The OS image in out/<compiler>/<profile>/, built once per
 # compiler per gate by projects/indium/tools/build_os.sh.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build

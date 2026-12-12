@@ -1,5 +1,5 @@
 #!/bin/bash
-# ritz1 and ritz-lsp run on Harland (AGAST #4959, Buddhafinger M7.5): one
+# ritz1 and ritz-lsp run on Harland (Buddhafinger M7.5): one
 # boot of the Harland kernel with the packaged /bin/ritz1 and /bin/ritz-lsp
 # (indium/tools/indium_build.py), where indium's /bin/init runs the /test/ritz_check
 # fixture as the boot's one job: the ESP's harland/cmdline is
@@ -63,7 +63,7 @@ fi
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# The OS image in out/<compiler>/<profile>/, built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
 # Its staged initramfs holds indium (ritz_check), ritz1's and ritz-lsp's
 # Harland ELFs among every Harland bin the image ships.
@@ -79,7 +79,7 @@ trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm 
 for name in ritz1 ritz-lsp; do
     [ -f "$INITRAMFS_BIN/$name.elf" ] || { echo "FAIL: not in the packaged image: /bin/$name"; exit 1; }
 done
-# ritz_check is a fixture (AGAST #5092): it lives in /test, and init's
+# ritz_check is a fixture: it lives in /test, and init's
 # run mode starts it.
 [ -f "$INITRAMFS_TEST/ritz_check.elf" ] || { echo "FAIL: not in the packaged image: /test/ritz_check"; exit 1; }
 echo "packaged: /bin/ritz1 ($(stat -c %s "$INITRAMFS_BIN/ritz1.elf") bytes), /bin/ritz-lsp, /test/ritz_check"

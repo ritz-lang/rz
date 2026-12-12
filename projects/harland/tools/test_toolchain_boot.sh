@@ -1,5 +1,5 @@
 #!/bin/bash
-# The Harland toolchain builds a program on the guest (AGAST #5094): one
+# The Harland toolchain builds a program on the guest: one
 # boot of the Harland kernel with the packaged /bin/ritz1, /bin/rllvm,
 # /bin/razm and /bin/rld (indium/tools/indium_build.py) and indium's toolchain_check
 # as /bin/init.
@@ -17,7 +17,7 @@
 #   run       /tmp/toolchain/hello prints "Hello, world!" and exits 0
 #   razm      /bin/razm --64 -o isr_stubs.o isr_stubs.s: the kernel's ISR
 #             stubs assemble to an object byte-identical to the Linux-built
-#             one (#4788's acceptance)
+#             one
 #   ritzlib   /share/ritzlib's sources are readable
 #
 # then "[toolchain_check] ALL PASSED" and exits, which powers the machine
@@ -72,7 +72,7 @@ fi
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# The OS image in out/<compiler>/<profile>/, built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
 # Its staged initramfs holds /bin/ritz1, rllvm, razm and rld among every
 # Harland bin the image ships.
@@ -102,7 +102,7 @@ for name in ritz1 rllvm razm rld toolchain_check; do
 done
 echo "packaged: /bin/ritz1 ($(stat -c %s "$INITRAMFS_BIN/ritz1.elf") bytes), /bin/rllvm, /bin/razm, /bin/rld, /bin/toolchain_check as /bin/init"
 
-# The Linux-built object the guest's razm must reproduce (#4788).
+# The Linux-built object the guest's razm must reproduce.
 "$HOST_RAZM" --64 -o "$WORK/isr_stubs.linux.o" "$KERNEL_S" \
     || { echo "FAIL: the host razm did not assemble $KERNEL_S"; exit 1; }
 echo "Linux-built isr_stubs.o: $(stat -c %s "$WORK/isr_stubs.linux.o") bytes"

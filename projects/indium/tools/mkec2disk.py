@@ -48,8 +48,8 @@ def build(out: Path, efi: Path, kernel: Path, initramfs: Path, size_mib: int = 1
         "STARTUP.NSH": STARTUP_NSH,
         "harland/kernel.elf": Path(kernel).read_bytes(),
         "harland/initramfs.tar": Path(initramfs).read_bytes(),
-        # AGAST #1851: EC2 is where ENA lives, so the EC2 image asks for the
-        # pre-init NIC self-tests (#4335 otherwise leaves the NIC alone).
+        # EC2 is where ENA lives, so the EC2 image asks for the pre-init NIC
+        # self-tests (without the marker the kernel leaves the NIC alone).
         "harland/net-selftest": b"",
     }
     if net_responder:

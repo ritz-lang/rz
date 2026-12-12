@@ -72,7 +72,7 @@ accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
 # The kernel, loader, staged initramfs and the host DNS fixture are the
-# gate's one OS build (AGAST #5062), consumed read-only.
+# gate's one OS build, consumed read-only.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 FIXTURE="$PROJECTS_DIR/dns/build/debug/fixture"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Boot the `make shell` image with COM2 on two FIFOs and debug a program on
-# it from the host with rdb (projects/rdb/DESIGN.md, AGAST #5493).
+# it from the host with rdb (projects/rdb/DESIGN.md).
 # tools/shell_session.py drives RZSH over COM1; after the prompt this types
 #   trace /test/hello
 # which holds hello before its first instruction, and runs
@@ -11,7 +11,7 @@
 # hello.ritz line, the source-line step, `exited with code 0`) and that hello
 # printed on the console before rzsh's next prompt; then `exit` powers off.
 # The image's ritz1-built hello carries .debug_line, so rdb names where each
-# stop is in the source (AGAST #5628).
+# stop is in the source.
 #
 # Usage: tools/rdb_smoke.sh
 #        SKIP_BUILD=1      consume build/boot/shell, its storage disk and a

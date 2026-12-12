@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# run.sh: one guarded harland boot on a Nitro EC2 instance (AGAST #1849).
+# run.sh: one guarded harland boot on a Nitro EC2 instance.
 #
 #   account          aws sts get-caller-identity must say 412381736149, or stop
 #   build            make -C projects/indium ec2-disk (rootless)
 #   snapshot         tools/ebs_snapshot.py: the image -> an EBS snapshot, no builder
 #   init / apply     terraform in iac/boot-run (LOCAL state): AMI, SG, one
-#                    t3.micro, and for #1851 one peer t3.micro in the same
-#                    subnet that pings it
+#                    t3.micro, and one peer t3.micro in the same subnet
+#                    that pings it
 #   poll             aws ec2 get-console-output --latest until "rzsh> ", a
 #                    KERNEL PANIC, or the timeout
 #   save-log         projects/indium/boot-logs/<date>-<sha>.txt
@@ -22,8 +22,8 @@
 # rejects anything else), auto-destroy, and at most 15 minutes of instance
 # time per run: polling stops at most CEILING - TERMINATE_RESERVE seconds
 # after apply began, and the clock stops when termination is requested. The
-# #1851 ping peer is the same t3.micro; at most these two run, and --no-peer
-# leaves it out.
+# ping peer is the same t3.micro; at most these two run, and --no-peer leaves
+# it out.
 # Never run from CI: the DEFAULT profile on Aaron's host is the only
 # credential this is meant for.
 #
@@ -177,7 +177,7 @@ TF_TOUCHED=0           # past the account check: destroy + verify are owed
 APPLY_START=0
 TERMINATED_AT=0        # when termination was requested: the billing clock stops
 INSTANCE_ID=
-PEER_INSTANCE_ID=      # #1851: the one ping peer, empty with --no-peer
+PEER_INSTANCE_ID=      # the one ping peer, empty with --no-peer
 PEER_IP=
 CONSOLE=
 RESULT="did not boot"

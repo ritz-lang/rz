@@ -1,5 +1,5 @@
 #!/bin/bash
-# Harland's network latency gate (AGAST #4768, docs/RING2_NET.md "Rollout").
+# Harland's network latency gate (docs/RING2_NET.md "Rollout").
 # Local only: not a CI step. Run it on a host with /dev/kvm (else TCG, and
 # the report says so):
 #
@@ -11,8 +11,8 @@
 # network stack, and a UDP round trip on the ring path:
 #   in-kernel    q35, no IOMMU: an untranslated boot, so virtio_net_init and
 #                the kernel stack own the NIC;
-#   kernel-ring  q35 + intel-iommu: the CPL-3 /bin/netd owns the NIC (D9,
-#                #4875: the driver is a library in it), and the kernel stack
+#   kernel-ring  q35 + intel-iommu: the CPL-3 /bin/netd owns the NIC (D9:
+#                the driver is a library in it), and the kernel stack
 #                is still in the frame seat (the self-test window, before
 #                the handoff);
 #   netd         the same boot after the seat handoff: netd's stack on its
@@ -23,7 +23,7 @@
 #                an app, the whole ring path.
 # Both boots are q35 with the split irqchip, the same CPU, memory and NIC;
 # the translating one adds the IOMMU, which a ring-1 driver needs. NIC picks
-# it (AGAST #4893, docs/E1000E.md "Tests"):
+# it (docs/E1000E.md "Tests"):
 #   virtio   (the default) a modern virtio-net, rx_queue_size=1024, with
 #            VIRTIO_F_ACCESS_PLATFORM on the translating boot;
 #   e1000e   QEMU's 82574L. Harland has no in-kernel e1000e driver, so the
@@ -48,7 +48,7 @@
 # the same hub with no guest in the path, first on the pc boot: subtract it
 # from an owner's numbers for the guest's share, and rerun on a loaded host.
 #
-# Burst mode (AGAST #4876): BURST=B boots the ring boot alone and sends
+# Burst mode: BURST=B boots the ring boot alone and sends
 # netd's window its echoes B at a time, back-to-back (net_latency_wire.py
 # --burst), so netd's drain loop meets many frames per wake-up. COUNT
 # defaults to 1280 (20 groups of 64, inside the 10 s window even when every
@@ -60,15 +60,14 @@
 #
 #   BURST=64 bash projects/harland/tools/net_latency.sh
 #
-# netd on a dedicated AP (AGAST #4877, RING2_NET.md "Polling on a dedicated
-# core"): at SMP > 1 (the default, 4) the kernel pins netd to the last AP,
-# which polls the NIC for 75 us after the last frame before it parks, and
-# the vtd boot also carries \harland\netd-busy: a "netd-busy" window after
-# the handoff, the BSP spinning with interrupts off while the wire pings
-# netd. SPIN=1 adds \harland\netd-spin: netd never parks (0 switches per
-# echo). SMP=1 boots one CPU, where netd runs on the BSP and parks after
-# every pass: the merged netd, before #4877, and no netd-busy window
-# (nothing could answer it).
+# netd on a dedicated AP (RING2_NET.md "Polling on a dedicated core"): at
+# SMP > 1 (the default, 4) the kernel pins netd to the last AP, which polls
+# the NIC for 75 us after the last frame before it parks, and the vtd boot
+# also carries \harland\netd-busy: a "netd-busy" window after the handoff,
+# the BSP spinning with interrupts off while the wire pings netd. SPIN=1
+# adds \harland\netd-spin: netd never parks (0 switches per echo). SMP=1
+# boots one CPU, where netd runs on the BSP and parks after every pass, and
+# no netd-busy window (nothing could answer it).
 #
 #   SPIN=1 bash projects/harland/tools/net_latency.sh
 #   SMP=1 bash projects/harland/tools/net_latency.sh
@@ -155,7 +154,7 @@ cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
 : > "$WORK/esp/harland/net-selftest"
 : > "$WORK/esp/harland/net-responder"
-# netd on its own AP (AGAST #4877): the busy-BSP window wherever there is
+# netd on its own AP: the busy-BSP window wherever there is
 # an AP to answer it, and netd-spin on request.
 [ "$SMP" -gt 1 ] && : > "$WORK/esp/harland/netd-busy"
 [ -n "$SPIN" ] && : > "$WORK/esp/harland/netd-spin"
@@ -226,7 +225,7 @@ measure() {
     kill "$qemu" 2>/dev/null
     wait "$qemu" 2>/dev/null
     grep -a "\[net-latency\]" "$serial"
-    # Which CR3 path the kernel took (AGAST #4878): PCID on, or plain CR3.
+    # Which CR3 path the kernel took: PCID on, or plain CR3.
     grep -a "\[vmm\] PCID" "$serial"
     # A window must be quiet: klog writes COM1 a VM exit per byte, so a log
     # line per echo would be measured as the stack's latency.
