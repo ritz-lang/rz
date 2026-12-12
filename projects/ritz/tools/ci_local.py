@@ -95,13 +95,18 @@ A name that matches no step in the selected job(s) exits 2 before anything
 runs, so a renamed step cannot quietly turn the skip into a no-op. Skipped
 steps are listed in the summary.
 
-`--tier {train,release}` (AGAST #5061) chooses the gate tier. `train`, the
+`--tier {spec,train,release}` (AGAST #5061) chooses the gate tier. `train`, the
 default, skips the release-only steps -- the ones whose `if:` condition runs
 them only on a tag (or a release dispatch): the full ritz0 unit suite, the
 ritz0/key seed cross-check (AGAST #5073) and the bootstrap from the tree's
 release seed (AGAST #5074). The ritz0 unit suite's likely-first pre-pass still runs, so
 a train gate still gets fast ritz0 feedback on the changed files. `release`
-runs every step, the exhaustive suite a tag or release requires.
+runs every step, the exhaustive suite a tag or release requires. `spec`, a
+room's fast gate, also skips the regression-only steps, whose `if:` carries
+SPEC_MARKER (the E2E and feature boots, the differentials, the parity
+sweeps), and its package sweep runs each package's spec-listed tests
+(`rz test --all --tier spec`); the regression tier still gates every train.
+Every step sees its tier in RZ_GATE_TIER.
 
 `--job` is repeatable; the selected jobs run in workflow order, each after the
 jobs it needs. The gate runner runs build-all, test-all, tools-tests and the
@@ -257,14 +262,34 @@ SHARE_KNOBS = ("RZ_GATE_JOBS", "RITZ1_JOBS", "PYTEST_J", "RATCHETS_J",
 # likely-first pre-pass still runs), the seed cross-check and
 # the release-seeded bootstrap.
 # `--tier release` runs every step, the exhaustive suite a tag or release requires.
-TIERS = ("train", "release")
+# `--tier spec`, a room's fast gate, is the train tier minus the
+# regression-only steps: the specs' happy-day cases, and each package's
+# spec-listed tests (`rz test --all --tier spec`).  Each tier runs every step
+# of the one before it in this tuple.
+TIERS = ("spec", "train", "release")
 DEFAULT_TIER = "train"
+
+# The tier a step runs in, in its environment: main.yml's Test workspace reads
+# it to ask rz for the spec-listed tests.  CI sets it from the dispatch input;
+# ci_local sets it from --tier on every step, over the workflow's expression.
+TIER_ENV = "RZ_GATE_TIER"
+
+# The packages a spec-tier gate runs in full, comma-separated, as `rz test
+# --full` takes them: every package the diff since --diff-base touched
+# (touched_packages).  Unset when there is no base, and then the sweep runs
+# every package in full: a spec gate never vouches for code it did not test.
+SPEC_FULL_ENV = "RZ_SPEC_FULL"
 
 # A step whose `if:` contains this string is release-only: it runs on a tag
 # (or a release dispatch), never on a main push or in the train gate.  The
 # `if:` is main.yml's single declaration of the tier; ci_local reads it rather
 # than restating the step names.
 RELEASE_MARKER = "github.ref_type == 'tag'"
+
+# A step whose `if:` contains this string is regression-only: the
+# spec tier leaves it out.  It is a GitHub expression too, so a `tier: spec`
+# dispatch of main.yml skips the same steps the spec gate does.
+SPEC_MARKER = "github.event.inputs.tier != 'spec'"
 
 # The compiler steps: what proves ritz0, ritz1_bootstrap
 # and ritz1 themselves, and the parity runs under ritz0.  A gate that knows
@@ -405,6 +430,52 @@ def is_release_only(step: Step) -> bool:
     train gate.  ci_local reads that condition rather than restating the names.
     """
     return RELEASE_MARKER in (step.if_ or "")
+
+
+def is_regression_only(step: Step) -> bool:
+    """Whether the spec tier leaves `step` out: main.yml marks
+    it with SPEC_MARKER in its `if:`, as it marks a release-only step."""
+    return SPEC_MARKER in (step.if_ or "")
+
+
+def tier_skips(step: Step, tier: str) -> bool:
+    """Whether a gate of `tier` leaves `step` out.  Release runs every step;
+    train skips the release-only ones; spec skips those and the
+    regression-only ones too."""
+    if tier == "release":
+        return False
+    return is_release_only(step) or (tier == "spec" and is_regression_only(step))
+
+
+def touched_packages(repo: Path, diff_base: str) -> list[str]:
+    """The packages, as paths under projects/ (`rz test --all`'s names), that
+    hold a file the work tree changed since `diff_base`: every directory
+    above the changed path with a ritz.toml, a nested package and the ones
+    around it, as smoke-plan.sh's pkg: targets name them.  A path in no
+    package names none."""
+    projects = repo / "projects"
+    out: set[str] = set()
+    for _, path in ritz0_scope.changes(repo, diff_base):
+        d = (repo / path).parent
+        while d != projects and projects in d.parents:
+            if (d / "ritz.toml").is_file() or (not d.exists() and _was_package(repo, diff_base, d)):
+                out.add(d.relative_to(projects).as_posix())
+            d = d.parent
+    return sorted(out)
+
+
+def _was_package(repo: Path, diff_base: str, d: Path) -> bool:
+    """Whether `d`, gone from the work tree, held a ritz.toml at `diff_base`."""
+    rel = (d / "ritz.toml").relative_to(repo).as_posix()
+    return subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{diff_base}:{rel}"],
+                          capture_output=True, check=False).returncode == 0
+
+
+def skipped_tier_heading(tier: str) -> str:
+    """The summary's heading over the steps this tier left out, naming the
+    next tier up, the one that adds them back."""
+    above = TIERS[TIERS.index(tier) + 1]
+    return f"skipped ({tier} tier; --tier {above} to include):"
 
 
 def load_steps(workflow: Path | None = None) -> list[Step]:
@@ -1059,7 +1130,7 @@ def run_job(job: str, job_steps: list[Step], args, scoped_out: list[str],
     boot_by_name = {
         s.name: s for s in job_steps
         if is_boot_step(s.name) and s.name not in plan_skip
-        and not (is_release_only(s) and args.tier == "train")
+        and not tier_skips(s, args.tier)
         and not (s.is_setup and not args.with_setup)
     }
     # When the diff reaches the boots' read set, run them
@@ -1122,7 +1193,7 @@ def run_job(job: str, job_steps: list[Step], args, scoped_out: list[str],
         if s.name in args.skip:
             skipped_by_request.append(f"[{s.job}] {s.name}")
             continue
-        if is_release_only(s) and args.tier == "train":
+        if tier_skips(s, args.tier):
             skipped_tier.append(f"[{s.job}] {s.name}")
             continue
         if s.is_setup and not args.with_setup:
@@ -1164,7 +1235,7 @@ def _report(failures: list[str], setup_errors: list[str], budgets: list[str],
             skipped_tier: list[str], not_run: list[str],
             timings: list[tuple[str, float, int]],
             cas_log: Path | None, cas_log_is_artifact: bool,
-            selected: list[str]) -> int:
+            selected: list[str], tier: str) -> int:
     """The run's tail: timing table, CAS summary + trim, and the verdicts."""
     print(f"\n{'=' * 70}")
     print_timings(timings)
@@ -1186,9 +1257,9 @@ def _report(failures: list[str], setup_errors: list[str], budgets: list[str],
         for s in skipped_by_request:
             print(f"  - {s}")
     if skipped_tier:
-        # A train gate asserts less than the release tier; say which steps a
-        # tag's `--tier release` run would add back.
-        print("skipped (train tier; --tier release to include):")
+        # A train or spec gate asserts less than the tier above it; say which
+        # steps that tier would add back.
+        print(skipped_tier_heading(tier))
         for s in skipped_tier:
             print(f"  - {s}")
     if skipped_by_scope:
@@ -1426,7 +1497,7 @@ def _boot_counts(selected: list[str], chosen: list[Step], args,
     counts = {job: 0 for job in selected}
     for s in chosen:
         if (is_boot_step(s.name) and s.name not in plan_skip
-                and not (is_release_only(s) and args.tier == "train")
+                and not tier_skips(s, args.tier)
                 and not (s.is_setup and not args.with_setup)):
             counts[s.job] += 1
     return counts
@@ -1587,7 +1658,7 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
     shutil.rmtree(tmp, ignore_errors=True)
     return _report(failures, setup_errors, budgets, skipped, skipped_by_request,
                    skipped_by_scope, skipped_tier, not_run, timings,
-                   cas_log, cas_log_is_artifact, selected)
+                   cas_log, cas_log_is_artifact, selected, args.tier)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1599,7 +1670,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tier", choices=TIERS, default=DEFAULT_TIER,
                    help="which gate tier to run: 'train' (the default) skips "
                         "the release-only steps; 'release' runs everything "
-                        "(AGAST #5061)")
+                        "(AGAST #5061); 'spec' also skips the regression-only "
+                        "steps, a room's fast gate")
     p.add_argument("--list", action="store_true",
                    help="print the steps CI declares and exit")
     p.add_argument("--dry-run", action="store_true",
@@ -1642,6 +1714,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     steps = load_steps()
+    for s in steps:
+        s.env[TIER_ENV] = args.tier
     available = jobs_in(steps)
     needs = load_needs()
 
@@ -1654,9 +1728,21 @@ def main(argv: list[str] | None = None) -> int:
                     tags.append("setup")
                 if is_release_only(s):
                     tags.append("release")
+                if is_regression_only(s):
+                    tags.append("regression")
                 tag = "  (" + ", ".join(tags) + ")" if tags else ""
                 print(f"   [{s.workdir}] {s.name}{tag}")
         return 0
+
+    # A spec gate runs the packages its diff touched in full (SPEC_FULL_ENV).
+    if args.tier == "spec":
+        if args.diff_base:
+            full = touched_packages(REPO_ROOT, args.diff_base)
+            print(f"SPEC FULL: {' '.join(full)}", flush=True)
+            for s in steps:
+                s.env[SPEC_FULL_ENV] = ",".join(full)
+        else:
+            print("SPEC FULL: (no --diff-base: every package in full)", flush=True)
 
     if args.jobs:
         selected = available
@@ -1830,7 +1916,7 @@ def _run_selected(args, steps: list[Step], selected: list[str],
     boot_by_name = {
         s.name: s for s in chosen
         if is_boot_step(s.name) and s.name not in plan_skip
-        and not (is_release_only(s) and args.tier == "train")
+        and not tier_skips(s, args.tier)
         and not (s.is_setup and not args.with_setup)
     }
     # When the diff reaches the boots' read set, run them
@@ -1897,7 +1983,7 @@ def _run_selected(args, steps: list[Step], selected: list[str],
         if s.name in args.skip:
             skipped_by_request.append(f"[{s.job}] {s.name}")
             continue
-        if is_release_only(s) and args.tier == "train":
+        if tier_skips(s, args.tier):
             skipped_tier.append(f"[{s.job}] {s.name}")
             continue
         if s.is_setup and not args.with_setup:
@@ -1940,9 +2026,9 @@ def _run_selected(args, steps: list[Step], selected: list[str],
         for s in skipped_by_request:
             print(f"  - {s}")
     if skipped_tier:
-        # A train gate asserts less than the release tier; say which steps a
-        # tag's `--tier release` run would add back.
-        print("skipped (train tier; --tier release to include):")
+        # A train or spec gate asserts less than the tier above it; say which
+        # steps that tier would add back.
+        print(skipped_tier_heading(args.tier))
         for s in skipped_tier:
             print(f"  - {s}")
     if skipped_by_scope:

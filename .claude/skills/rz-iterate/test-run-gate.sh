@@ -140,6 +140,29 @@ out="$(gate --wait "$gone" 2>&1)"; rc=$?
 check '[[ $rc -eq 98 && "$out" == *"GATE LOG HAS NO UNIT="* ]]' \
     "a headerless, verdict-less log exits 98 with a clear diagnostic (rc=$rc)"
 
+# 4e. --wait ends with the REAP quote for a passing gate: its
+# tier, and for a spec gate the packages it ran in full (ci_local's SPEC FULL
+# line), which smoke-plan.sh check holds against the diff's plan.
+quote_of() {
+    local q="$RZ_GATE_DIR/quote-$1-$S12.log"
+    printf '%b' "$2" > "$q"
+    gate --wait "$q" 2>&1 | grep '^QUOTE' || true
+}
+q="$(quote_of spec "UNIT=u\nSHA=$SHA\nTIER=spec\nSPEC FULL: rz harland/netstack\nUNIT=u\nSHA=$SHA\nEXIT=0\n")"
+check '[[ "$q" == "QUOTE gate quote-spec-$S12.log SHA=$S12 TIER=spec FULL=[rz harland/netstack] EXIT=0" ]]' "a spec gate's quote names what ran in full: $q"
+q="$(quote_of none "UNIT=u\nSHA=$SHA\nTIER=spec\nSPEC FULL: \nEXIT=0\n")"
+check '[[ "$q" == *" TIER=spec FULL=[] EXIT=0" ]]' "a spec gate that touched no package: FULL=[]: $q"
+q="$(quote_of nobase "UNIT=u\nSHA=$SHA\nTIER=spec\nSPEC FULL: (no --diff-base: every package in full)\nEXIT=0\n")"
+check '[[ "$q" == *" TIER=spec FULL=[*] EXIT=0" ]]' "a spec gate with no base ran every package: FULL=[*]: $q"
+q="$(quote_of train "UNIT=u\nSHA=$SHA\nTIER=train\nEXIT=0\n")"
+check '[[ "$q" == "QUOTE gate quote-train-$S12.log SHA=$S12 TIER=train EXIT=0" ]]' "a train gate's quote: $q"
+q="$(quote_of old "UNIT=u\nSHA=$SHA\nEXIT=0\n")"
+check '[[ "$q" == "QUOTE gate quote-old-$S12.log SHA=$S12 EXIT=0" ]]' "a log from before the tiers quotes no tier: $q"
+q="$(quote_of lost "UNIT=u\nSHA=$SHA\nTIER=spec\nEXIT=0\n")"
+check '[[ -z "$q" ]]' "a spec gate log with no SPEC FULL line has no quote: $q"
+q="$(quote_of red "UNIT=u\nSHA=$SHA\nTIER=spec\nSPEC FULL: rz\nEXIT=2\n")"
+check '[[ -z "$q" ]]' "a red gate has no quote: $q"
+
 # 5. An unwritable gate dir fails at once instead of looping for a free name.
 if [[ "$(id -u)" -ne 0 ]]; then
     git -C "$W" reset -q --hard "$SHA"
@@ -540,7 +563,7 @@ rm -f "$RZ_TEST_ORDER.make"
 l18="$(gate_hdr "$W18" t18)"
 check '[[ -z "$(base_of "$l18")" ]] && grep -qx "BASE=" "$l18"' "no origin/main, no RZ_GATE_BASE: an empty BASE= line"
 check '! cmd_of "$l18" | grep -q -- --diff-base' "and no --diff-base in the command"
-check 'grep -q "ci-local ARGS=--parallel --job build-all" "$RZ_TEST_ORDER.make"' "make ci-local ran without --diff-base"
+check 'grep -q "ci-local ARGS=--tier spec --parallel --job build-all" "$RZ_TEST_ORDER.make"' "make ci-local ran without --diff-base"
 check 'grep -q -- "--job tools-tests --job toolchain --job compiler-suites --job selfhosted-build --job ritz0-os" "$RZ_TEST_ORDER.make"' "and runs the toolchain job and the three that need it (#5901, #6104)"
 check '! grep -q "smoke" "$RZ_TEST_ORDER.make"' "smoke is the toolchain job's first step, not a make ahead of ci-local (#6103)"
 # A room gate: its merge-base with origin/main.
@@ -592,6 +615,22 @@ rm -f "$RZ_TEST_ORDER.make"
 l18="$(RZ_GATE_COMPILER=1 RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
 check 'grep -q -- "--job toolchain" "$RZ_TEST_ORDER.make" && grep -qx "COMPILER=forced" "$l18"' "RZ_GATE_COMPILER=1 builds it here whatever is published"
 rm -f "$W18/projects/ritz/tools/toolchain_gate.py"
+# The tier: a room gate runs the spec tier, a train gate the
+# train tier; RZ_GATE_TIER names another, and the header says which.
+rm -f "$RZ_TEST_ORDER.make"
+l18="$(RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
+check 'grep -q -- "ARGS=--tier spec " "$RZ_TEST_ORDER.make" && grep -qx "TIER=spec" "$l18"' "a room gate runs the spec tier"
+rm -f "$RZ_TEST_ORDER.make"
+l18="$(RZ_GATE_TRAIN=1 RZ_GATE_POLL=0.1 RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
+check 'grep -q -- "ARGS=--tier train " "$RZ_TEST_ORDER.make" && grep -qx "TIER=train" "$l18"' "a train gate runs the train tier"
+# A train gate reserves the slot as it ends; not for the gates below.
+rm -f "$RZ_GATE_DIR/.train-reserved"
+rm -f "$RZ_TEST_ORDER.make"
+l18="$(RZ_GATE_TIER=release RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
+check 'grep -q -- "ARGS=--tier release " "$RZ_TEST_ORDER.make" && grep -qx "TIER=release" "$l18"' "RZ_GATE_TIER names the tier"
+n18="$(ls "$RZ_GATE_DIR" | wc -l)"
+out="$(RZ_GATE_TIER=fast RZ_GATE_BASE=HEAD gate_hdr "$W18" t18 2>&1)"; rc=$?
+check '[[ $rc -eq 2 && "$out" == *RZ_GATE_TIER* && "$(ls "$RZ_GATE_DIR" | wc -l)" -eq $n18 ]]' "an unknown RZ_GATE_TIER is refused before a log is written"
 rm -rf "$W18/projects"
 rm -f "$T/bin/make"
 

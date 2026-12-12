@@ -18,16 +18,16 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import lib.manifest { Manifest, manifest_load }
 import lib.manifest_types { Package }
-import src.args { Args }
+import src.args { Args, TestTier }
 import src.graph { WorkspaceGraph, build_graph }
 import src.known_failures { KnownEntry, summarize_gate }
 import src.schedule { Edge, Printer, printer_new }
-import src.test_cmd { RULE, absolute, bench_command, build_command, count_bench_files,
-                      count_fuzz_targets, discard_stale, finish, fuzz_command,
+import src.test_cmd { RULE, SPEC_BUILD_ONLY, absolute, bench_command, build_command,
+                      count_bench_files, count_fuzz_targets, discard_stale, finish, fuzz_command,
                       missing_build_system, repo_root, scratch_result_path,
                       test_env_kvs, test_file_command, test_sh_command, test_sh_env,
                       ticket_refs_command }
-import src.test_discovery { discover_test_files }
+import src.test_discovery { discover_test_files, tier_test_files }
 import src.test_pool { Pool, UnitSpec, pool_new }
 import src.test_report { FileOutcome, FileStatus, file_outcome, read_outcome, summary_of }
 
@@ -38,6 +38,7 @@ enum UnitKind
     Bench
     TestSh
     Refs
+    BuildOnly   # the spec tier's note for a package with no `[test] spec` list
     Failed
 
 struct UnitRole
@@ -70,6 +71,8 @@ struct SweepOpts
     debug_keep: bool
     no_cache: bool
     update_snapshots: bool
+    tier: TestTier
+    full: StrView       # `--full`: the packages a spec sweep runs whole
 
 struct Plan
     specs: Vec<UnitSpec>
@@ -88,6 +91,16 @@ impl Plan
 
     fn depend(self: @&Plan, unit: i64, on: i64)
         self.edges.push(Edge { from: unit, to: on })
+
+    # A package that cannot be planned: one unit that reports `why`.
+    fn refuse(self: @&Plan, pkg: i64, out: PkgPlan, why: String) -> PkgPlan
+        var refused: PkgPlan = out
+        let msg: StrView = why.as_view()
+        format_into(@&refused.failure, "error: {msg}\n")
+        refused.last_unit = self.add(pkg, UnitKind.Failed, 0, vec_new<String>(),
+                                     vec_new<String>(), -1, None)
+        self.builds.push(-1)
+        refused
 
 fn clone_strings(items: @Vec<String>) -> Vec<String>
     var out: Vec<String> = vec_new<String>()
@@ -108,27 +121,18 @@ fn plan_package(plan: @&Plan, opts: @SweepOpts, project: StrView, pkg: i64) -> P
 
     let manifest: Manifest = match manifest_load(pkg_dir.as_view())
         Ok(m) => m
-        Err(e) =>
-            let rendered: String = e.render("ritz.toml")
-            let text: StrView = rendered.as_view()
-            format_into(@&out.failure, "error: {text}\n")
-            out.last_unit = plan.add(pkg, UnitKind.Failed, 0, vec_new<String>(),
-                                     vec_new<String>(), -1, None)
-            plan.builds.push(-1)
-            return out
+        Err(e) => return plan.refuse(pkg, out, e.render("ritz.toml"))
     let package: @Package = manifest.package()
     out.name = string_from(package.name())
     out.test_only = package.test_only()
-    out.files = match discover_test_files(pkg_dir.as_view(), package, manifest.document())
+    let discovered: Vec<String> = match discover_test_files(pkg_dir.as_view(), package,
+                                                            manifest.document())
         Ok(f) => f
-        Err(e) =>
-            let rendered: String = e.message()
-            let msg: StrView = rendered.as_view()
-            format_into(@&out.failure, "error: {msg}\n")
-            out.last_unit = plan.add(pkg, UnitKind.Failed, 0, vec_new<String>(),
-                                     vec_new<String>(), -1, None)
-            plan.builds.push(-1)
-            return out
+        Err(e) => return plan.refuse(pkg, out, e.message())
+    let tier: TestTier = opts.tier.for_package(opts.full, project)
+    out.files = match tier_test_files(tier, pkg_dir.as_view(), manifest.document(), discovered)
+        Ok(f) => f
+        Err(e) => return plan.refuse(pkg, out, e.message())
 
     var build: i64 = -1
     if not out.test_only
@@ -157,6 +161,16 @@ fn plan_package(plan: @&Plan, opts: @SweepOpts, project: StrView, pkg: i64) -> P
             plan.depend(unit, build)
         before.push(unit)
         out.last_unit = unit
+
+    match tier
+        TestTier.Spec =>
+            if out.files.len == 0
+                let note: i64 = plan.add(pkg, UnitKind.BuildOnly, 0, vec_new<String>(),
+                                         vec_new<String>(), build, None)
+                plan_after(plan, note, @before, build)
+                out.last_unit = note
+            return out
+        TestTier.Train => pass
 
     out.fuzz_count = count_fuzz_targets(pkg_dir.as_view())
     if out.fuzz_count > 0
@@ -311,6 +325,8 @@ impl Report
                 prints(output)
                 if exit != 0
                     self.fail(pkg)
+            UnitKind.BuildOnly =>
+                prints(SPEC_BUILD_ONLY)
             UnitKind.Failed =>
                 eprints(self.plans[pkg].failure.as_view())
                 self.failed.push(string_from(self.plans[pkg].project.as_view()))
@@ -319,15 +335,16 @@ impl Report
 
 # `rz test --all` with `jobs` workers: plan every package's units, run them on
 # the pool and release the log in plan order.
-pub fn sweep_parallel(args: Args, jobs: i64, compiler: StrView, ran: @Vec<String>,
-                  known: @Vec<KnownEntry>) -> i32
+pub fn sweep_parallel(args: Args, tier: TestTier, jobs: i64, compiler: StrView,
+                      ran: @Vec<String>, known: @Vec<KnownEntry>) -> i32
     let repo: String = match repo_root()
         Some(r) => r
         None => return missing_build_system()
     let opts: SweepOpts = SweepOpts {
         repo: repo.as_view(), compiler: compiler, release: args.release_mode,
         debug_keep: args.debug_keep, no_cache: args.no_cache,
-        update_snapshots: args.update_snapshots }
+        update_snapshots: args.update_snapshots, tier: tier,
+        full: args.full.unwrap_or("") }
     var plan: Plan = Plan { specs: vec_new<UnitSpec>(), roles: vec_new<UnitRole>(),
                             edges: vec_new<Edge>(), builds: vec_new<i64>() }
     var plans: Vec<PkgPlan> = vec_new<PkgPlan>()
