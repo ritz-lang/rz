@@ -2,11 +2,12 @@
 # paints the part of the current picture the engine's View shows, a status
 # line, and the keys: + - 0 1 zoom and fit, r and R turn, the arrows pan a
 # picture larger than the canvas and otherwise Left and Right page through
-# the folder, Escape quits.
+# the folder, Escape quits. An animation plays as the host's Ticks say time
+# passes; `wake_in` says when the next is due.
 #
 # The engine's Viewer owns the folder and the view; this module decodes the
-# file it asks for, through a `Loader`, and keeps the picture turned as the
-# view displays it so the canvas only scales and cuts.
+# file it asks for, through a `Loader`, and keeps the frame shown turned as
+# the view displays it so the canvas only scales and cuts.
 import ritzlib.errno { Errno }
 import ritzlib.fs { read_file }
 import ritzlib.gvec { Vec, vec_new }
@@ -17,8 +18,9 @@ import ritzlib.span { span_from_vec }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
-import imaging.decode { decode_image }
-import imaging.image { Image, ImageError }
+import imaging.decode { FrameLimits, ImageFrame, ImageFrames, decode_frames }
+import imaging.gif_decode { Looping }
+import imaging.image { Image, ImageError, MAX_PIXELS, RGBA_BYTES }
 import iris.core.geom { Length, Rect, Size }
 import iris.core.pixels { PixelRect }
 import iris.core.theme { Space, Surface }
@@ -28,6 +30,7 @@ import iris.ui.node { ImagePlacement, Node, Role, button, column, image_part, ro
 import imgview.folder { Folder }
 import imgview.geometry { Extent, Point, Region }
 import imgview.orientation { Orientation }
+import imgview.playback { Playback }
 import imgview.viewer { Msg, Then, Viewer }
 
 # The toolbar's height, in logical pixels; the canvas takes the rest.
@@ -39,6 +42,12 @@ const PERCENT: f64 = 100.0
 # The window an image opens in, in body-text columns and lines.
 const PREFERRED_COLUMNS: i64 = 80
 const PREFERRED_LINES: i64 = 40
+# How much of an animation a file may hold: the pixels of the largest
+# still, in at most a few minutes of frames at the fastest rate a GIF plays.
+const FRAME_LIMITS: FrameLimits = FrameLimits {
+    max_bytes: MAX_PIXELS * RGBA_BYTES,
+    max_frames: 10000
+}
 
 # What the user did.
 pub enum Input
@@ -55,6 +64,7 @@ pub enum Input
     Up
     Down
     Resized(Size)               # the window's new size, logical pixels
+    Tick(i64)                   # this many milliseconds went by
     Quit
 
 # Why a file shows no picture.
@@ -71,8 +81,8 @@ impl LoadError
 
 # Where pictures come from: the file system, or a test's fake.
 pub trait Loader
-    # The picture at `path`, decoded.
-    fn load(self: @&Self, path: StrView) -> Result<Image, LoadError>
+    # The picture at `path`, decoded: at least one frame.
+    fn load(self: @&Self, path: StrView) -> Result<ImageFrames, LoadError>
 
 # Reads and decodes files.
 pub struct FileLoader
@@ -82,24 +92,22 @@ impl FileLoader
         FileLoader {}
 
 impl Loader for FileLoader
-    fn load(self: @&FileLoader, path: StrView) -> Result<Image, LoadError>
+    fn load(self: @&FileLoader, path: StrView) -> Result<ImageFrames, LoadError>
         let bytes: String = match read_file(path)
             Ok(text) => text
             Err(e) => return Err(LoadError.Read(e))
-        match decode_image(bytes.as_view().as_bytes())
-            Ok(img) => Ok(img)
+        match decode_frames(bytes.as_view().as_bytes(), FRAME_LIMITS)
+            Ok(picture) => Ok(picture)
             Err(e) => Err(LoadError.Decode(e))
-
-# Which of `ImgView.images()` the canvas paints.
-const UPRIGHT: i64 = 0
-const TURNED: i64 = 1
 
 # The viewer app over a `Loader`.
 pub struct ImgView<L>
     viewer: Viewer
     loader: L
-    pictures: Vec<Image>        # the decoded file, then, when turned, it as displayed
-    turned_as: Orientation      # what pictures[TURNED] was turned for
+    pictures: Vec<Image>        # the file's frames, then, when turned, the one shown as displayed
+    frames: i64                 # how many of `pictures` are the file's frames
+    playback: Playback          # which of them shows
+    turned_as: Orientation      # what the turned copy was turned for
     revision: u64               # bumped whenever the painted pixels change
     problem: Option<String>     # why the current file shows no picture
 
@@ -111,6 +119,8 @@ impl<L: Loader> ImgView<L>
             viewer: Viewer.new(folder, canvas_for(window)),
             loader: loader,
             pictures: vec_new<Image>(),
+            frames: 0,
+            playback: Playback.new(vec_new<i64>(), Looping.Once),
             turned_as: Orientation.upright(),
             revision: 0,
             problem: None
@@ -130,33 +140,68 @@ impl<L: Loader> ImgView<L>
     pub fn images(self: @ImgView<L>) -> [Image]
         span_from_vec(@self.pictures)
 
-    # Decodes the folder's current file and shows it fitted, or says why not.
+    # How many milliseconds until the animation shows its next frame, or
+    # None when the picture shown will not change: when the host should
+    # send the next Tick.
+    pub fn wake_in(self: @ImgView<L>) -> Option<i64>
+        self.playback.wake_in()
+
+    # Decodes the folder's current file and shows it fitted, from its first
+    # frame, or says why not.
     fn load_current(self: @&ImgView<L>)
         let path: String = self.viewer.folder().current_path()
         self.pictures.clear()
+        self.frames = 0
+        self.playback = Playback.new(vec_new<i64>(), Looping.Once)
         self.revision += 1
+        self.turned_as = Orientation.upright()
         match self.loader.load(path.as_view())
-            Ok(img) =>
-                let size: Extent = Extent { w: img.width, h: img.height }
-                self.pictures.push(img)
+            Ok(picture) =>
+                let size: Extent = self.take_frames(picture)
                 self.problem = None
                 self.viewer.update(Msg.Loaded(size))
             Err(e) =>
                 self.problem = Some(String.from(e.describe()))
                 self.viewer.update(Msg.Loaded(Extent { w: 0, h: 0 }))
-        self.turned_as = Orientation.upright()
 
-    # Keeps pictures[TURNED] as the view now displays the picture.
+    # Keeps `picture`'s frames, those that fit, in `pictures` and their timing
+    # in `playback`.
+    # The frames' size, nothing when there are none.
+    fn take_frames(self: @&ImgView<L>, picture: ImageFrames) -> Extent
+        let looping: Looping = picture.looping
+        var frames: Vec<ImageFrame> = picture.frames
+        var delays: Vec<i64> = vec_new<i64>()
+        for i in 0..frames.len()
+            let taken = ImageFrame { image: Image.empty(), delay_ms: 0 }
+            let frame: ImageFrame = frames.replace(i, taken)
+            if not self.pictures.push(frame.image)
+                break
+            delays.push(frame.delay_ms)
+        self.frames = self.pictures.len()
+        self.playback = Playback.new(delays, looping)
+        if self.frames == 0
+            return Extent { w: 0, h: 0 }
+        Extent { w: self.pictures[0].width, h: self.pictures[0].height }
+
+    # Lets `ms` go by, showing the frame the animation has reached.
+    fn tick(self: @&ImgView<L>, ms: i64)
+        if not self.playback.advance(ms)
+            return
+        self.pictures.truncate(self.frames)
+        self.turned_as = Orientation.upright()
+        self.revision += 1
+
+    # Keeps the turned copy as the view now displays the frame shown.
     fn follow_orientation(self: @&ImgView<L>)
         let now: Orientation = self.viewer.view().orientation()
-        if now.eq(self.turned_as) or self.pictures.len() == 0
+        if now.eq(self.turned_as) or self.frames == 0
             return
-        self.pictures.truncate(1)
+        self.pictures.truncate(self.frames)
         self.turned_as = now
         self.revision += 1
         if now.eq(Orientation.upright())
             return
-        match now.apply_image(@self.pictures[UPRIGHT])
+        match now.apply_image(@self.pictures[self.playback.frame()])
             Ok(turned) => self.pictures.push(turned)
             Err(e) =>
                 self.problem = Some(String.from(e.describe()))
@@ -171,8 +216,9 @@ impl<L: Loader> ImgView<L>
     # The canvas: the picture's visible part at its place, or nothing.
     fn canvas_node(self: @ImgView<L>) -> Node<Input>
         let name: StrView = self.viewer.folder().current_name()
-        let index: i64 = if self.pictures.len() > TURNED then TURNED else UPRIGHT
-        if self.pictures.len() == 0 or self.problem.is_some()
+        let turned: bool = self.pictures.len() > self.frames
+        let index: i64 = if turned then self.frames else self.playback.frame()
+        if self.frames == 0 or self.problem.is_some()
             return spacer<Input>(1.0).role(Role.Image).label(name).surface(Surface.Sunken)
         let shown: Region = self.viewer.view().shown_rect()
         let dest: Region = self.viewer.view().dest_rect()
@@ -241,6 +287,10 @@ impl<L: Loader> App<Input> for ImgView<L>
             Up => Msg.Pan(Point { x: 0.0, y: PAN_STEP })
             Down => Msg.Pan(Point { x: 0.0, y: -PAN_STEP })
             Resized(window) => Msg.Resized(canvas_for(window))
+            Tick(ms) =>
+                self.tick(ms)
+                self.follow_orientation()
+                return Effect.None
             Quit => return Effect.Close
         match self.viewer.update(step)
             Then.Load => self.load_current()

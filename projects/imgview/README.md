@@ -24,7 +24,8 @@ match viewer.update(Msg.ZoomInAt(cursor))
 
 | Module | API |
 |---|---|
-| `imgview.app` | `ImgView` (`open`, `images`, `canvas`, `loader`) as `App<Input>`, `Input`, `Loader`, `FileLoader`, `LoadError`, `TOOLBAR_HEIGHT` |
+| `imgview.app` | `ImgView` (`open`, `images`, `canvas`, `loader`, `wake_in`) as `App<Input>`, `Input`, `Loader`, `FileLoader`, `LoadError`, `TOOLBAR_HEIGHT` |
+| `imgview.playback` | `Playback` (`new(delays_ms, looping)`, `frame`, `advance(ms)`, `wake_in`): which frame of an animation shows |
 | `imgview.viewer` | `Viewer` (`new`, `update`, `view`, `folder`), `Msg`, `Then` |
 | `imgview.view` | `View`: `show`, `resize`, `fit`, `actual_size`, `zoom_in[_at]`, `zoom_out[_at]`, `pan`, `rotate_cw`, `rotate_ccw`, `flip_horizontal`, `flip_vertical`, `zoom`, `to_image`, `visible_rect`, `shown_rect`, `dest_rect`, `viewport`, `orientation`, `wider_than_viewport`; `MIN_ZOOM`, `MAX_ZOOM` |
 | `imgview.orientation` | `Orientation`: the eight turns and mirrors, `eq`, `apply_size`, `apply_image`, `to_display`, `to_source` |
@@ -51,10 +52,18 @@ match viewer.update(Msg.ZoomInAt(cursor))
 
 A toolbar (Fit, 1:1, Rotate, the status line, Previous, Next) over a canvas
 that fills the rest of the window. The canvas is an iris.ui `image_part`:
-the app keeps the decoded file, and a copy turned as the view displays it
-when it is turned, and paints `shown_rect` of it at `dest_rect`, scaled by
-nearest pixel and cut to the canvas. Hand `images()` to the surface's
-render.
+the app keeps the decoded file's frames, and a copy of the one shown turned
+as the view displays it when it is turned, and paints `shown_rect` of it at
+`dest_rect`, scaled by nearest pixel and cut to the canvas. Hand `images()`
+to the surface's render.
+
+An animated GIF plays: the host sends `Input.Tick(ms)` as time passes, and
+`wake_in()` says how many milliseconds until the next frame is due (None
+for a still, or an animation that has played out). Each frame shows for its
+delay, a delay under 20 ms for 100 ms as browsers do; the NETSCAPE loop
+count plays the animation once and then that many times more, 0 forever,
+and without one it plays once and stays on its last frame. Paging to
+another file and back starts it again.
 
 | Key | Does |
 |---|---|

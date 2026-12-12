@@ -29,7 +29,7 @@ fn show_splash(file: [u8])
 | Module | API |
 |---|---|
 | `imaging.image` | `Image` (`width`, `height`, `bytes()`, `pixel(x, y)`, `set_pixel`, `is_opaque`, `Image.blank(w, h)`, `Image.empty()`, `resize(w, h)`), `Rgba`, `ImageError` (`describe()`), `check_dimensions`, `MAX_DIMENSION`, `MAX_PIXELS` |
-| `imaging.decode` | `decode_image(bytes)` picks the decoder by signature; `sniff_format(bytes) -> Option<ImageFormat>`; `format_for_extension(ext) -> Option<ImageFormat>` for a file name |
+| `imaging.decode` | `decode_image(bytes)` picks the decoder by signature; `decode_frames(bytes, limits) -> Result<ImageFrames, ImageError>` keeps an animated GIF's frames, `ImageFrames` (`frames`, `looping`, `ImageFrames.still(image)`), `ImageFrame` (`image`, `delay_ms`), `FrameLimits` (`max_bytes`, `max_frames`); `sniff_format(bytes) -> Option<ImageFormat>`; `format_for_extension(ext) -> Option<ImageFormat>` for a file name |
 | `imaging.png_decode` | `png_decode(bytes) -> Result<Image, ImageError>` |
 | `imaging.png_encode` | `png_encode(@image) -> Result<Vec<u8>, ImageError>` |
 | `imaging.jpeg_decode` | `jpeg_decode(bytes) -> Result<Image, ImageError>`; `JpegDecoder` (`new()`, `decode_into(bytes, @&image) -> Result<i64, ImageError>`, the bytes used) |
@@ -125,7 +125,10 @@ canvas starts transparent, a frame is clipped to it, "restore to
 background" clears to transparent and "restore to previous" puts back what
 was under the frame. Comments, plain text and other application extensions
 are skipped; a file that ends after a whole frame without its trailer ends
-the animation there.
+the animation there. `decode_frames` is for a viewer: a still is one
+frame, an animated GIF its frames up to `limits.max_frames` and
+`limits.max_bytes` of pixels (the first always), and a frame that fails to decode after the first ends the
+animation there instead of failing the file.
 
 ```ritz
 import imaging.gif_decode { Animation, GifFrame }
@@ -183,7 +186,7 @@ of its padded planes; every length, code and index is checked against what
 is left.
 A malformed file returns an `ImageError`, never a crash. `fuzz/decode.ritz`
 drives every decoder, the MJPEG decoder and a PNG round trip, `fuzz/gif.ritz` plays
-GIFs to the end; `./rz test imaging` replays their corpora and findings, and
+GIFs to the end and holds `decode_frames` to its budget; `./rz test imaging` replays their corpora and findings, and
 `./rz fuzz imaging <target>` runs a campaign.
 
 ## Tests and fixtures

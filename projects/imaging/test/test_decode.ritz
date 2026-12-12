@@ -1,12 +1,22 @@
 # test/test_decode.ritz - choosing the decoder by the file's signature.
 
+import ritzlib.gvec { vec_new }
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
-import imaging.decode { ImageFormat, decode_image, format_for_extension, sniff_format }
-import imaging.image { ImageError }
-import test.support.fixture { fixture }
+import imaging.decode { FrameLimits, ImageFormat, ImageFrame, ImageFrames }
+import imaging.decode { decode_frames, decode_image }
+import imaging.decode { format_for_extension, sniff_format }
+import imaging.gif_decode { Looping }
+import imaging.image { Image, ImageError, RGBA_BYTES }
+import test.support.fixture { fixture, same_bytes }
+
+# Room for every frame of any fixture.
+const AMPLE: FrameLimits = FrameLimits { max_bytes: 1048576, max_frames: 100 }
+# gif_anim.gif: four 16x12 frames, shown 100, 200, 300 and 400 ms, looping forever.
+const ANIM_FRAME_BYTES: i64 = 16 * 12 * RGBA_BYTES
 
 
 [[test]]
@@ -105,4 +115,118 @@ fn test_format_for_extension_refuses_other_extensions() -> i32
     assert format_for_extension("").is_none(), "no extension"
     assert format_for_extension("pngx").is_none(), "a longer word"
     assert format_for_extension(".png").is_none(), "the dot is not part of it"
+    0
+
+
+# The picture decode_frames makes of fixture `name` within `limits`. Fails
+# the calling test when it does not decode.
+[[test_helper]]
+fn picture_of(name: StrView, limits: FrameLimits) -> ImageFrames
+    let bytes: String = fixture(name)
+    match decode_frames(bytes.as_view().as_bytes(), limits)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "the fixture decodes"
+            ImageFrames { frames: vec_new<ImageFrame>(), looping: Looping.Once }
+
+# AMPLE frames but only `max_bytes` of pixels.
+fn bytes_only(max_bytes: i64) -> FrameLimits
+    FrameLimits { max_bytes: max_bytes, max_frames: AMPLE.max_frames }
+
+
+fn is_once(looping: Looping) -> bool
+    match looping
+        Once => true
+        Forever | Times => false
+
+
+fn is_forever(looping: Looping) -> bool
+    match looping
+        Forever => true
+        Once | Times => false
+
+
+const STILLS: [4]StrView = ["rgba8.png", "jpeg_grey.jpg", "bmp_24.bmp", "gif87a.gif"]
+
+[[test]]
+fn test_decode_frames_makes_a_still_one_frame() -> i32
+    for name in STILLS
+        let bytes: String = fixture(name)
+        let still: ImageFrames = picture_of(name, AMPLE)
+        assert still.frames.len() == 1, "one frame"
+        assert still.frames[0].delay_ms == 0, "shown for no time in particular"
+        assert is_once(still.looping), "played once"
+        match decode_image(bytes.as_view().as_bytes())
+            Ok(img) =>
+                let shown: [u8] = still.frames[0].image.bytes()
+                assert same_bytes(shown, img.bytes()), "decode_image's pixels"
+            Err(_) =>
+                assert false, "decode_image reads it too"
+    0
+
+
+[[test]]
+fn test_decode_frames_keeps_every_frame_of_an_animation() -> i32
+    let want: String = fixture("gif_anim.rgba")
+    let canvases: [u8] = want.as_view().as_bytes()
+    let anim: ImageFrames = picture_of("gif_anim.gif", AMPLE)
+    assert anim.frames.len() == 4, "four frames"
+    assert is_forever(anim.looping), "NETSCAPE loop count 0"
+    for i in 0..4
+        let frame: @ImageFrame = @anim.frames[i]
+        assert frame.delay_ms == (i + 1) * 100, "the frame's delay"
+        let start: i64 = i * ANIM_FRAME_BYTES
+        let canvas: [u8] = canvases[start..(start + ANIM_FRAME_BYTES)]
+        assert same_bytes(frame.image.bytes(), canvas), "the composited canvas"
+    0
+
+
+[[test]]
+fn test_decode_frames_stops_at_its_limits() -> i32
+    let two_and_a_half: i64 = 2 * ANIM_FRAME_BYTES + ANIM_FRAME_BYTES / 2
+    let two: ImageFrames = picture_of("gif_anim.gif", bytes_only(two_and_a_half))
+    assert two.frames.len() == 2, "the frames whose pixels fit"
+    assert two.frames[1].delay_ms == 200, "in order"
+    let three_frames = FrameLimits { max_bytes: AMPLE.max_bytes, max_frames: 3 }
+    let three: ImageFrames = picture_of("gif_anim.gif", three_frames)
+    assert three.frames.len() == 3, "as many frames as allowed"
+    let one: ImageFrames = picture_of("gif_anim.gif", FrameLimits { max_bytes: 1, max_frames: 0 })
+    assert one.frames.len() == 1, "the first frame always shows"
+    0
+
+
+[[test]]
+fn test_decode_frames_plays_the_frames_before_a_break() -> i32
+    let gif: String = fixture("gif_anim.gif")
+    let whole: [u8] = gif.as_view().as_bytes()
+    match decode_frames(whole[0..(whole.len - CUT_INTO_LAST_FRAME)], AMPLE)
+        Ok(cut) =>
+            assert cut.frames.len() == 3, "the three whole frames"
+        Err(_) =>
+            assert false, "a GIF that breaks after its first frame still shows"
+    0
+
+# Bytes off gif_anim.gif's end that leave its last frame's data cut short.
+const CUT_INTO_LAST_FRAME: i64 = 5
+
+
+[[test]]
+fn test_decode_frames_reports_what_decode_image_does() -> i32
+    let empty: String = fixture("gif_bad_no_frames.gif")
+    match decode_frames(empty.as_view().as_bytes(), AMPLE)
+        Ok(_) =>
+            assert false, "a GIF with no image"
+        Err(e) =>
+            match e
+                MissingChunk => pass
+                _ =>
+                    assert false, "MissingChunk"
+    match decode_frames("not an image".as_bytes(), AMPLE)
+        Ok(_) =>
+            assert false, "text is not an image"
+        Err(e) =>
+            match e
+                UnknownFormat => pass
+                _ =>
+                    assert false, "text is UnknownFormat"
     0

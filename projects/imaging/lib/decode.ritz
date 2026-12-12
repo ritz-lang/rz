@@ -2,16 +2,18 @@
 #
 # The entry point for a caller that holds a file of unknown type (a splash,
 # a wallpaper, an HTTP body): `decode_image` reads the signature and hands
-# the bytes to the PNG, JPEG, BMP or GIF decoder.
+# the bytes to the PNG, JPEG, BMP or GIF decoder. `decode_frames` does the
+# same for a caller that shows the file, keeping an animation's frames.
 
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 
 import bmp_decode { bmp_decode }
 import bmp_header { is_bmp }
-import gif_decode { gif_decode, is_gif }
-import image { Image, ImageError }
+import gif_decode { Animation, GifFrame, Looping, gif_decode, is_gif }
+import image { Image, ImageError, RGBA_BYTES }
 import jpeg_decode { jpeg_decode }
 import jpeg_markers { is_jpeg }
 import png_chunk { is_png }
@@ -76,3 +78,63 @@ pub fn decode_image(bytes: [u8]) -> Result<Image, ImageError>
                 ImageFormat.Bmp => bmp_decode(bytes)
                 ImageFormat.Gif => gif_decode(bytes)
         None => Err(ImageError.UnknownFormat)
+
+
+# One picture of a file, as it is shown.
+pub struct ImageFrame
+    image: Image
+    delay_ms: i64               # how long to show it, 0 for a still or when the file gives none
+
+
+# A file decoded for showing: its frames in order, at least one, and how
+# often they play.
+pub struct ImageFrames
+    frames: Vec<ImageFrame>
+    looping: Looping
+
+
+impl ImageFrames
+    # `image` alone, played once. OutOfMemory when the frame list does not fit.
+    pub fn still(image: Image) -> Result<ImageFrames, ImageError>
+        var frames: Vec<ImageFrame> = vec_new<ImageFrame>()
+        if not frames.push(ImageFrame { image: image, delay_ms: 0 })
+            return Err(ImageError.OutOfMemory)
+        Ok(ImageFrames { frames: frames, looping: Looping.Once })
+
+
+# How much of an animation decode_frames keeps.
+pub struct FrameLimits
+    max_bytes: i64              # the pixels of the frames together
+    max_frames: i64
+
+
+# Decodes `bytes` as decode_image does, keeping every frame of an animated
+# GIF; any other file is a still. The first frame is always kept; the
+# frames after it stop at `limits`, at a frame that does not decode and at
+# one that does not fit in memory, so an animation broken part way plays
+# the frames before the break.
+#
+# Errors: those of decode_image, for the first frame.
+pub fn decode_frames(bytes: [u8], limits: FrameLimits) -> Result<ImageFrames, ImageError>
+    if not is_gif(bytes)
+        return ImageFrames.still(decode_image(bytes)?)
+    var anim: Animation = Animation.new(bytes)?
+    let first: GifFrame = match anim.next()?
+        Some(f) => f
+        None => return Err(ImageError.MissingChunk("no image in the GIF"))
+    let frame_bytes: i64 = anim.width * anim.height * RGBA_BYTES
+    let fit: i64 = limits.max_bytes / frame_bytes
+    let most: i64 = if fit < limits.max_frames then fit else limits.max_frames
+    var frames: Vec<ImageFrame> = vec_new<ImageFrame>()
+    if not frames.push(ImageFrame { image: first.image, delay_ms: first.delay_ms })
+        return Err(ImageError.OutOfMemory)
+    while frames.len() < most
+        let next: Option<GifFrame> = match anim.next()
+            Ok(n) => n
+            Err(_) => None
+        match next
+            Some(f) =>
+                if not frames.push(ImageFrame { image: f.image, delay_ms: f.delay_ms })
+                    break
+            None => break
+    Ok(ImageFrames { frames: frames, looping: anim.looping })
