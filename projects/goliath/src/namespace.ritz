@@ -335,6 +335,7 @@ fn new_meta(size: u64, modified: u64, mode: u32) -> Metadata
 const OP_WRITE: i32 = 0
 const OP_MKDIR: i32 = 1
 const OP_DELETE: i32 = 2
+const OP_DETACH: i32 = 3   # remove an entry, a non-empty directory too
 
 # Permission bits: what an entry's mode keeps of the mode it is given.
 const MODE_PERM_MASK: u32 = 4095   # 07777
@@ -381,12 +382,13 @@ fn rewrite(ns: *Namespace, dir: *BlobId, iter: *PathIter, change: *Change, err: 
         release(ns, @sub)
         return id
 
-    if (*change).op == OP_DELETE
+    if (*change).op == OP_DELETE or (*change).op == OP_DETACH
         if idx < 0
             *err = ErrorCode.NotFound
             return blob_id_zero()
         var target: NsEntry = read_dir_entry(ns, dir, idx)
-        if dir_entry_is_dir(@target) and read_dir_count(ns, @target.blob_id) != 0
+        let must_be_empty: bool = (*change).op == OP_DELETE
+        if must_be_empty and dir_entry_is_dir(@target) and read_dir_count(ns, @target.blob_id) != 0
             *err = ErrorCode.DirectoryNotEmpty
             return blob_id_zero()
         var none: Metadata = new_meta(0, 0, 0)
@@ -595,6 +597,66 @@ pub fn namespace_copy_entry(ns: *Namespace, from: StrView, to: StrView) -> Resul
     if code != ErrorCode.Ok
         return Err(code)
     Ok(())
+
+# Move the directory at `from`, with everything under it, to `to`: the same
+# blob under a new name, so nothing is copied. An empty directory at `to` is
+# replaced. NotADirectory for a file at `from` or `to`, DirectoryNotEmpty for
+# a `to` that holds entries, InvalidPath for a `to` inside `from`,
+# PermissionDenied for the root, NotFound for a missing `from` or `to`'s
+# directory. `from` == `to` is Ok and changes nothing.
+pub fn namespace_move_dir(ns: *Namespace, from: StrView, to: StrView) -> Result<(), ErrorCode>
+    if check_path(from) != ErrorCode.Ok or check_path(to) != ErrorCode.Ok
+        return Err(ErrorCode.InvalidPath)
+    if path_is_root(from) or path_is_root(to)
+        return Err(ErrorCode.PermissionDenied)
+    let entry: NsEntry = find_entry(ns, from)?
+    if not dir_entry_is_dir(@entry)
+        return Err(ErrorCode.NotADirectory)
+    if same_path(from, to)
+        return Ok(())
+    if is_inside(to, from)
+        return Err(ErrorCode.InvalidPath)
+    match namespace_stat(ns, to)
+        Ok(found) =>
+            if not found.is_dir
+                return Err(ErrorCode.NotADirectory)
+            var gone: Change = removal(OP_DELETE)
+            let freed: ErrorCode = commit(ns, to, @gone)
+            if freed != ErrorCode.Ok
+                return Err(freed)
+        Err(missing) =>
+            if missing != ErrorCode.NotFound
+                return Err(missing)
+    var arrive: Change = Change {
+        op: OP_MKDIR, kind: ENTRY_DIRECTORY, id: blob_id_copy(@entry.blob_id), size: 0,
+        modified: entry.metadata.modified, mode: entry.metadata.mode, keep_mode: false
+    }
+    let placed: ErrorCode = commit(ns, to, @arrive)
+    if placed != ErrorCode.Ok
+        return Err(placed)
+    var leave: Change = removal(OP_DETACH)
+    let left: ErrorCode = commit(ns, from, @leave)
+    if left != ErrorCode.Ok
+        return Err(left)
+    Ok(())
+
+fn removal(op: i32) -> Change
+    Change { op: op, kind: ENTRY_FILE, id: blob_id_zero(), size: 0, modified: 0, mode: 0, keep_mode: false }
+
+# Whether `a` and `b` name the same entry, ignoring a trailing slash.
+fn same_path(a: StrView, b: StrView) -> bool
+    trim_slash(a).eq(trim_slash(b))
+
+# Whether `path` is below `dir`, at any depth.
+fn is_inside(path: StrView, dir: StrView) -> bool
+    let base: StrView = trim_slash(dir)
+    let below: StrView = trim_slash(path)
+    below.len > base.len and below.starts_with(base) and below.get(base.len) == ('/' as u8)
+
+fn trim_slash(path: StrView) -> StrView
+    if path.len > 1 and path.get(path.len - 1) == ('/' as u8)
+        return path.take(path.len - 1)
+    path
 
 # List directory contents: copies up to `max_entries` entries, returns the
 # directory's entry count (-1 if `path` isn't a directory).

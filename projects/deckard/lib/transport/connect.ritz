@@ -6,36 +6,97 @@
 # then the servers /etc/resolv.conf names. This module uses Linux sockets,
 # so only the Linux binary and the tests link it.
 
+import ritzlib.argspec { ArgSpec, ParsedArgs }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.happy_eyeballs { HappyEyeballs }
 import ritzlib.net { Socket }
 import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
 
 import dns.system { lookup_host }
 import http.stream { Stream, StreamError }
 import http.tcp { TcpStream }
 import http.tls { TlsConn, Trust, secure_conn }
+import ssh.cli { Invocation, ssh_spec }
+import ssh.linux.exec { EnvVar, ExecChannel, ExecError, exec_open }
 
 import lib.transport.dial { ConnectError, Connector, Endpoint }
 
-# One connection: the socket itself for http, TLS over it for https.
+# One connection: the socket itself for http, TLS over it for https, or the
+# stdin and stdout of a command run over ssh.
 pub enum GitConn
     Plain(TcpStream)
     Secure(TlsConn<TcpStream>)
+    Exec(ExecChannel)
 
 impl Stream for GitConn
     fn read(self: @&GitConn, buf: [u8]) -> Result<i64, StreamError>
         match @&*self
             Plain(tcp) => tcp.read(buf)
             Secure(tls) => tls.read(buf)
+            Exec(channel) =>
+                match channel.read(buf)
+                    Ok(n) => Ok(n)
+                    Err(e) => Err(exec_stream_error(e))
 
     fn write_all(self: @&GitConn, data: [u8]) -> Result<(), StreamError>
         match @&*self
             Plain(tcp) => tcp.write_all(data)
             Secure(tls) => tls.write_all(data)
+            Exec(channel) =>
+                match channel.write_all(data)
+                    Ok(_) => Ok(())
+                    Err(e) => Err(exec_stream_error(e))
 
 # The Linux lookup and connect.
 pub fn linux_connector() -> Connector<GitConn>
-    Connector<GitConn> { lookup: lookup_host, dial: dial_linux }
+    Connector<GitConn> {
+        lookup: lookup_host,
+        dial: dial_linux,
+        exec: exec_linux,
+        finish: finish_linux
+    }
+
+fn exec_stream_error(e: ExecError) -> StreamError
+    match e
+        Lost => StreamError.Closed
+        _ => StreamError.Failed(Errno.Io)
+
+# `command` on the host the ssh command line `args` names, run as `ssh`
+# would: its configuration, known hosts, keys and agent. The reason, in
+# ssh's words, when it cannot.
+pub fn exec_linux(args: Span<StrView>, command: StrView, v2: bool) -> Result<GitConn, String>
+    let spec: ArgSpec = ssh_spec()
+    let parsed: ParsedArgs = match spec.parse(args)
+        Ok(found) => found
+        Err(e) =>
+            var why: String = string_new()
+            format_into(@&why, "bad ssh command at '{e.dashes}{e.text}'")
+            return Err(why)
+    let inv: Invocation = match Invocation.from_args(@parsed)
+        Ok(found) => found
+        Err(e) =>
+            var why: String = string_new()
+            format_into(@&why, "bad ssh command: {e.describe().as_view()}")
+            return Err(why)
+    var env: Vec<EnvVar> = vec_new<EnvVar>()
+    if v2
+        env.push(EnvVar { name: "GIT_PROTOCOL", value: "version=2" })
+    match exec_open(@inv, command, span_from_vec<EnvVar>(@env))
+        Ok(channel) => Ok(GitConn.Exec(channel))
+        Err(e) => Err(e.describe())
+
+# End the command's input and wait for it to exit.
+pub fn finish_linux(conn: @&GitConn) -> Result<(), String>
+    match @&*conn
+        Exec(channel) =>
+            match channel.finish()
+                Ok(_) => Ok(())
+                Err(e) => Err(e.describe())
+        _ => Ok(())
 
 # A connection to the first of `at`'s addresses to answer, wrapped in TLS
 # when `at` is https.

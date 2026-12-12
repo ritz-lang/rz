@@ -1,7 +1,7 @@
 # transport/ssh: git over ssh, for fetch (git-upload-pack, protocol
 # version 2) and push (git-receive-pack, protocol version 0).
 #
-# Each service is one command on an ssh session channel (ssh.linux.exec),
+# Each service is one command on an ssh session channel (the connector's `exec`),
 # started on first use and kept for the remote's life:
 # `git-upload-pack '<path>'` with GIT_PROTOCOL=version=2 in its
 # environment, `git-receive-pack '<path>'`. The server speaks first, with no
@@ -13,21 +13,19 @@
 # expects its first. The ssh command line is git's GIT_SSH_COMMAND or
 # `core.sshCommand`, read with ssh's own grammar (`-i`, `-p`, `-o`, `-F`,
 # `-l`); the URL's port and user come last, as git passes them. The
-# connection runs over Linux's sockets, so only the Linux binary and the
-# tests link this. gitprotocol-v2(5) and gitprotocol-pack(5) are the
-# grammar.
+# connector's `exec` parses that line and starts the command, so this
+# module is the same on every platform. gitprotocol-v2(5) and
+# gitprotocol-pack(5) are the grammar.
 
-import ritzlib.argspec { ArgError, ArgSpec, ParsedArgs }
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.shlex { split }
-import ritzlib.span { span_from_vec }
+import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
-import ssh.cli { Invocation, ssh_spec }
-import ssh.linux.exec { EnvVar, ExecChannel, exec_open }
+import http.stream { Stream }
 
 import lib.object.id { HashKind }
 import lib.proto.fetch { FetchOptions, FetchReader, Negotiation }
@@ -38,6 +36,7 @@ import lib.proto.v2 { AdvertReader, Capabilities, LsRefsReader, LsRefsRequest }
 import lib.proto.v2 { Ref, RequestCaps, write_ls_refs }
 import lib.transport.answer { AnswerReader, Ended, FetchAnswer, ReportAnswer }
 import lib.transport.answer { require_command, take_packets }
+import lib.transport.dial { Connector }
 import lib.transport.error { TransportError }
 import lib.transport.sink { PackSink }
 import lib.transport.ssh_url { SshUrl, parse_ssh_url, service_command }
@@ -48,27 +47,30 @@ const READ_BYTES: i64 = 16384
 
 # One service's command and the packets it has sent that no answer has
 # taken yet.
-struct Pipe
-    channel: ExecChannel
+struct Pipe<S>
+    channel: S
+    finish: fn(@&S) -> Result<(), String>
     packets: PktReader
     answered: bool              # an answer has been read whole
     requested: bool             # a request has been sent
 
 # An ssh remote: where it is, the ssh command line to reach it with, and
 # the services started on it so far.
-pub struct SshRemote
+pub struct SshRemote<S>
     url: SshUrl
     words: Vec<String>          # the ssh command line's words after the program
-    upload: Option<Pipe>
-    receive: Option<Pipe>
+    connector: Connector<S>
+    upload: Option<Pipe<S>>
+    receive: Option<Pipe<S>>
 
 # The remote `url_text` names, reached with `ssh_command` (git's
 # GIT_SSH_COMMAND or core.sshCommand) when there is one. Nothing connects
 # until the first request.
-pub fn ssh_remote(
+pub fn ssh_remote<S: Stream>(
     url_text: StrView,
-    ssh_command: Option<StrView>
-) -> Result<SshRemote, TransportError>
+    ssh_command: Option<StrView>,
+    connector: Connector<S>
+) -> Result<SshRemote<S>, TransportError>
     let url: SshUrl = match parse_ssh_url(url_text)
         Ok(found) => found
         Err(e) => return Err(TransportError.BadUrl(string_from(e.describe())))
@@ -81,22 +83,22 @@ pub fn ssh_remote(
             for i in 1..all.len()
                 words.push(all[i].clone())
         None => pass
-    Ok(SshRemote { url: url, words: words, upload: None, receive: None })
+    Ok(SshRemote { url: url, words: words, connector: connector, upload: None, receive: None })
 
-impl SshRemote
+impl<S: Stream> SshRemote<S>
     # Start upload-pack and read the advertisement it opens with: the
     # server's fetch capabilities.
-    pub fn advertise(self: @&SshRemote) -> Result<Capabilities, TransportError>
-        var pipe: Pipe = self.start(UPLOAD_PACK)?
+    pub fn advertise(self: @&SshRemote<S>) -> Result<Capabilities, TransportError>
+        var pipe: Pipe<S> = self.start(UPLOAD_PACK)?
         var reader: AdvertReader = AdvertReader.new()
-        read_answer<AdvertReader>(@&pipe, @&reader)?
+        read_answer<S, AdvertReader>(@&pipe, @&reader)?
         self.upload = Some(pipe)
         Ok(reader.finish())
 
     # The refs an ls-refs request lists, in the server's order.
     # Err(Unsupported) unless `server` advertised ls-refs.
     pub fn ls_refs(
-        self: @&SshRemote,
+        self: @&SshRemote<S>,
         server: @Capabilities,
         caps: @RequestCaps,
         req: @LsRefsRequest
@@ -110,26 +112,26 @@ impl SshRemote
         match @&self.upload
             Some(pipe) =>
                 pipe.send(span_from_vec<u8>(@body))?
-                read_answer<LsRefsReader>(pipe, @&reader)?
+                read_answer<S, LsRefsReader>(pipe, @&reader)?
             None => return Err(not_started())
         Ok(reader.finish())
 
     # Start receive-pack and read the refs and capabilities it advertises
     # for a push of `hash` objects.
     pub fn push_advertise(
-        self: @&SshRemote,
+        self: @&SshRemote<S>,
         hash: HashKind
     ) -> Result<Advertisement, TransportError>
-        var pipe: Pipe = self.start(RECEIVE_PACK)?
+        var pipe: Pipe<S> = self.start(RECEIVE_PACK)?
         var reader: PushAdvertReader = PushAdvertReader.new(hash)
-        read_answer<PushAdvertReader>(@&pipe, @&reader)?
+        read_answer<S, PushAdvertReader>(@&pipe, @&reader)?
         self.receive = Some(pipe)
         Ok(reader.into_advertisement())
 
     # Send a push request (`proto/push`'s write_push_request for `updates`
     # with `caps`) and read receive-pack's report of it.
     pub fn push(
-        self: @&SshRemote,
+        self: @&SshRemote<S>,
         hash: HashKind,
         caps: @PushCaps,
         updates: [RefUpdate],
@@ -139,13 +141,13 @@ impl SshRemote
         match @&self.receive
             Some(pipe) =>
                 pipe.send(request)?
-                read_answer<ReportAnswer>(pipe, @&answer)?
+                read_answer<S, ReportAnswer>(pipe, @&answer)?
             None => return Err(not_started())
         Ok(answer.reader.into_report())
 
     # End both services: a flush where each expects its next command, then
     # the end of its input, and wait for it to exit.
-    pub fn close(self: @&SshRemote) -> Result<(), TransportError>
+    pub fn close(self: @&SshRemote<S>) -> Result<(), TransportError>
         match @&self.upload
             Some(pipe) => pipe.end(true)?
             None => pass
@@ -160,7 +162,7 @@ impl SshRemote
 
     # Run `service` on the remote over ssh. When ssh cannot, it says why on
     # stderr, as the ssh git runs would, and the error is git's Hangup.
-    fn start(self: @SshRemote, service: StrView) -> Result<Pipe, TransportError>
+    fn start(self: @SshRemote<S>, service: StrView) -> Result<Pipe<S>, TransportError>
         var args: Vec<StrView> = vec_new<StrView>()
         for i in 0..self.words.len()
             args.push(self.words[i].as_view())
@@ -177,28 +179,41 @@ impl SshRemote
             None => pass
         destination.push_str(self.url.host.as_view())
         args.push(destination.as_view())
-        let spec: ArgSpec = ssh_spec()
-        let parsed: ParsedArgs = match spec.parse(span_from_vec<StrView>(@args))
-            Ok(found) => found
-            Err(e) => return Err(TransportError.Ssh(bad_option(@e)))
-        let inv: Invocation = match Invocation.from_args(@parsed)
-            Ok(found) => found
-            Err(e) => return Err(TransportError.Ssh(bad_command(e.describe().as_view())))
         let command: String = service_command(service, self.url.path.as_view())
-        var env: Vec<EnvVar> = vec_new<EnvVar>()
-        if service.eq(UPLOAD_PACK)
-            env.push(EnvVar { name: "GIT_PROTOCOL", value: "version=2" })
-        match exec_open(@inv, command.as_view(), span_from_vec<EnvVar>(@env))
+        let opened: Result<S, String> = open_exec<S>(
+            @self.connector,
+            span_from_vec<StrView>(@args),
+            command.as_view(),
+            service.eq(UPLOAD_PACK)
+        )
+        match opened
             Ok(channel) =>
                 let packets: PktReader = PktReader.new()
-                Ok(Pipe { channel: channel, packets: packets, answered: false, requested: false })
-            Err(e) =>
-                eprint("{e.describe().as_view()}\n")
+                Ok(Pipe<S> { channel: channel, finish: self.connector.finish, packets: packets, answered: false, requested: false })
+            Err(why) =>
+                eprint("{why.as_view()}\n")
                 Err(TransportError.Hangup)
 
-impl Pipe
+fn open_exec<S: Stream>(
+    connector: @Connector<S>,
+    args: Span<StrView>,
+    command: StrView,
+    v2: bool
+) -> Result<S, String>
+    let exec: fn(Span<StrView>, StrView, bool) -> Result<S, String> = connector.exec
+    exec(args, command, v2)
+
+# End the command's input and wait for it to exit.
+fn close_input<S: Stream>(pipe: @&Pipe<S>) -> Result<(), TransportError>
+    let finish: fn(@&S) -> Result<(), String> = pipe.finish
+    let done: Result<(), String> = finish(@&pipe.channel)
+    match done
+        Ok(_) => Ok(())
+        Err(why) => Err(TransportError.Ssh(why))
+
+impl<S: Stream> Pipe<S>
     # Write `request` to the command's stdin.
-    fn send(self: @&Pipe, request: [u8]) -> Result<(), TransportError>
+    fn send(self: @&Pipe<S>, request: [u8]) -> Result<(), TransportError>
         self.requested = true
         match self.channel.write_all(request)
             Ok(_) => Ok(())
@@ -206,14 +221,12 @@ impl Pipe
 
     # A flush first when `flush`, then the end of input; waits for the
     # command to exit.
-    fn end(self: @&Pipe, flush: bool) -> Result<(), TransportError>
+    fn end(self: @&Pipe<S>, flush: bool) -> Result<(), TransportError>
         if flush
             var body: Vec<u8> = vec_new<u8>()
             write_flush(@&body)
             self.send(span_from_vec<u8>(@body))?
-        match self.channel.finish()
-            Ok(_) => Ok(())
-            Err(e) => Err(TransportError.Ssh(e.describe()))
+        close_input<S>(self)
 
 # Negotiate and receive one pack into `sink`, a round per request on
 # upload-pack's stream, until the server sends the pack; then close the
@@ -221,8 +234,8 @@ impl Pipe
 # `negotiation`. Err(Unsupported) unless `server` advertised fetch. A free
 # function because it is generic over the sink, and a method cannot add a
 # type parameter.
-pub fn ssh_fetch_pack<K: PackSink>(
-    remote: @&SshRemote,
+pub fn ssh_fetch_pack<S: Stream, K: PackSink>(
+    remote: @&SshRemote<S>,
     server: @Capabilities,
     caps: @RequestCaps,
     negotiation: @&Negotiation,
@@ -231,12 +244,12 @@ pub fn ssh_fetch_pack<K: PackSink>(
 ) -> Result<K, TransportError>
     require_command(server, "fetch")?
     match @&remote.upload
-        Some(pipe) => fetch_rounds<K>(pipe, caps, negotiation, options, sink)
+        Some(pipe) => fetch_rounds<S, K>(pipe, caps, negotiation, options, sink)
         None => Err(not_started())
 
 # ssh_fetch_pack's rounds on upload-pack's pipe.
-fn fetch_rounds<K: PackSink>(
-    pipe: @&Pipe,
+fn fetch_rounds<S: Stream, K: PackSink>(
+    pipe: @&Pipe<S>,
     caps: @RequestCaps,
     negotiation: @&Negotiation,
     options: @FetchOptions,
@@ -250,7 +263,7 @@ fn fetch_rounds<K: PackSink>(
             Err(e) => return Err(TransportError.Proto(e))
         pipe.send(span_from_vec<u8>(@body))?
         answer.reader = FetchReader.new(caps.hash)
-        read_answer<FetchAnswer<K>>(pipe, @&answer)?
+        read_answer<S, FetchAnswer<K>>(pipe, @&answer)?
         match answer.ended
             Pack => break
             Round => pass
@@ -265,7 +278,7 @@ fn fetch_rounds<K: PackSink>(
 # Bytes after it stay in the pipe for the next answer. A command that ends
 # before its first answer is a Hangup: git's "Could not read from remote
 # repository", after whatever the server said on stderr.
-fn read_answer<R: AnswerReader>(pipe: @&Pipe, reader: @&R) -> Result<(), TransportError>
+fn read_answer<S: Stream, R: AnswerReader>(pipe: @&Pipe<S>, reader: @&R) -> Result<(), TransportError>
     var buf: Vec<u8> = vec_zeroed<u8>(READ_BYTES)
     loop
         match take_packets<R>(@&pipe.packets, reader)?
@@ -293,11 +306,6 @@ fn read_answer<R: AnswerReader>(pipe: @&Pipe, reader: @&R) -> Result<(), Transpo
 fn bad_command(why: StrView) -> String
     var out: String = string_new()
     format_into(@&out, "bad ssh command: {why}")
-    out
-
-fn bad_option(e: @ArgError) -> String
-    var out: String = string_new()
-    format_into(@&out, "bad ssh command at '{e.dashes}{e.text}'")
     out
 
 # A request before the advertisement that starts its service.
