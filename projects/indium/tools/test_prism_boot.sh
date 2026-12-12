@@ -2,15 +2,14 @@
 # Boot the `make -C projects/indium prism` image headless and prove the
 # Indium session: the splash art with its translucent progress bar, one
 # login field under the wordmark for harland, then an interactive shell on a
-# pseudo-terminal over the wallpaper (AGAST #5115, #5303). There is no
-# serial console.
+# pseudo-terminal over the wallpaper. There is no serial console.
 #
 # The image is the real one: every Harland [[bin]] (tools/indium_build.py) with
 # indium's /bin/init, packed on the ESP as harland/initramfs.tar so
-# BOOTX64.EFI hands it to the kernel in BootInfo (AGAST #4253). The session
+# BOOTX64.EFI hands it to the kernel in BootInfo. The session
 # boots run the command line `make prism` boots, read from the Makefile
 # (`print-prism-cmdline`, `-- mode=prism`), so the desktop and the chords are
-# proved on the mode a person gets (AGAST #5722, #5723): init runs the v1
+# proved on the mode a person gets: init runs the v1
 # desktop, /bin/prism_session. The login opens an empty desktop, desktop 1's
 # dot lit, no tile and the clock at the right of the top margin;
 # every boot then types Alt+Enter for its terminal, which must be one
@@ -22,15 +21,15 @@
 # `clear` clears the screen, and a full-screen program (buddhafinger) draws
 # into the session.
 #
-# QEMU runs the translating machine of `make prism` / AGAST #5086 (q35, an
+# QEMU runs the translating machine of `make prism` (q35, an
 # Intel IOMMU, the VirtIO NIC behind it, so netd starts) with `-display none
 # -serial none`: no COM1 is exactly what the target asks for, and the screen
 # is read back with QMP screendumps through tools/prism_session.py. The VGA
 # device advertises a 1600x900 EDID mode (GOP_WIDTH/GOP_HEIGHT); the loader
 # walks the firmware's modes and sets the largest direct-colour one within
-# 1920x1080 (AGAST #5304), and the session draws its font 1:1 at whatever
+# 1920x1080, and the session draws its font 1:1 at whatever
 # size that is, so the grid is the frame's and not a doubled small grid.
-# The driver refuses a frame under 1400x900 (AGAST #5459). A second
+# The driver refuses a frame under 1400x900. A second
 # boot attaches `-serial file:...`: init starts the session and runs no
 # other program, so no tool's output may reach that transcript, and both
 # boots print their time-to-first-frame, so the cost of driving COM1 is
@@ -38,13 +37,13 @@
 # deckard, grab) must be in the initramfs, and the first boot's shell runs
 # `deckard --help`, `grab --help` and `ssh-keygen -h`. A third boot runs the guest-surface scenario:
 # `vkcube` splits the screen, `Ctrl-T` swaps the split and resizes the cube,
-# and the cube keeps spinning (AGAST #5465). A DOOM boot runs `doom` from
+# and the cube keeps spinning. A DOOM boot runs `doom` from
 # the terminal: the session types the keyboard into its pty while it holds
 # the frame, Enter picks NEW GAME, frames advance, and Ctrl-C returns to a
-# prompt no DOOM key reached (AGAST #5661); held forward walks 35 tics a
-# second of clock, not one tic a frame (AGAST #5818), and Up held with one
-# key-down and one key-up walks the whole hold: the pane reports the
-# release, so there is no keyboard-repeat gap (AGAST #5964). A panda boot
+# prompt no DOOM key reached; held forward walks 35 tics a second of clock,
+# not one tic a frame, and Up held with one key-down and one key-up walks
+# the whole hold: the pane reports the release, so there is no
+# keyboard-repeat gap. A panda boot
 # runs /bin/panda from the terminal on a machine with `make prism`'s ivshmem
 # window, its own ESP's image carrying panic-panda's assets at the
 # /src/rz path panda opens. prism_session.py's fake renderer answers each
@@ -52,19 +51,19 @@
 # centered third, a pointer drag across it must leave at most three rows of
 # text on the terminal (panda reads its pty raw, so the session's `P x y b`
 # lines are not echoed), and `q` must take the window down, the region as it
-# was before panda, after panda counted the drag's pointer lines (AGAST
-# #6141). Another boot runs `-- mode=prismd`:
+# was before panda, after panda counted the drag's pointer lines. Another
+# boot runs `-- mode=prismd`:
 # init starts /bin/prismd and /bin/prism_client, the client creates two
 # surfaces on buffers prismd grants, prismd composites them and logs a frame
 # time, a virtio tablet walks the pointer across both (each entered and left
-# in turn, a drag held by the surface it pressed, AGAST #5892), the client
+# in turn, a drag held by the surface it pressed), the client
 # disconnects, and init's exit powers the machine off. Its transcript
 # is the prismd serial log. Two more boots prove /home persists across a
-# reboot (AGAST #6083): on a fresh qcow2 disk attached as the home-mount
+# reboot: on a fresh qcow2 disk attached as the home-mount
 # machine's second virtio-blk-pci drive, one boot logs in and redirects a
 # token into a file under /home/harland, then a second boot of the SAME
-# disk logs in and cats it back. The write boot also times the /home saves
-# (AGAST #6089): copying 1 MiB into /home saves it within a second on the
+# disk logs in and cats it back. The write boot also times the /home saves:
+# copying 1 MiB into /home saves it within a second on the
 # kernel's clock (/sys/storage), and keys typed while a small copy into
 # /home saves in the background reach the screen within the key budget.
 # `PRISM_STAGES=home` runs these alone. Each session
@@ -75,12 +74,12 @@
 # passwords is timed from send-key to the screendump that shows it in the
 # field (KEYLAG login, KEYLAG relogin): all but the slowest under 250 ms on TCG, 100 ms on KVM.
 #
-# The session boots also type the WM chords (AGAST #5674): Alt+Enter twice
+# The session boots also type the WM chords: Alt+Enter twice
 # tiles three columns, Alt+Space stacks them as rows, Alt+2..Alt+9 and Alt+0
 # each show their empty desktop (the indicator's dot is read off the frame),
 # on a machine with the tablet the pointer is moved across the empty desktop
 # 10 by QMP input-send-event and must leave no trail, its old place the
-# desktop again (AGAST #6140), Alt+Enter on desktop 10 fills it, Alt+1 brings desktop 1's rows back as
+# desktop again, Alt+Enter on desktop 10 fills it, Alt+1 brings desktop 1's rows back as
 # they were, and `exit` empties desktop 10 and retiles desktop 1 to two rows,
 # then one pane. Alt+\` then shows the launcher: `term` and Enter run the
 # Terminal app in a new tiled pane, whose `exit` retiles, and Escape puts
@@ -91,7 +90,7 @@
 # keyboard alone.
 #
 # A virtio-gpu boot repeats it on a machine whose only display is a
-# virtio-gpu-pci (AGAST #5821): the kernel's driver shows the frame the
+# virtio-gpu-pci: the kernel's driver shows the frame the
 # session paints with TRANSFER_TO_HOST_2D and RESOURCE_FLUSH, and the
 # screendumps are the device's scanout.
 #
@@ -105,7 +104,7 @@
 # text, tab/echo/clear/colour assertions, the second-connection verdict,
 # then `exit` back to the greeter under the same prismd and a second login.
 # init must not have fallen back to the v1 session: a fallback there means
-# the split session failed (AGAST #5651, #5652, #5717).
+# the split session failed.
 #
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
@@ -129,8 +128,8 @@
 #                        the weather app with the guest's rz), split (`-- mode=
 #                        prism-v2`), prismd (`-- mode=prismd`, the stress
 #                        run with PRISMD_BOOTS), home (a write and a
-#                        read-back across a reboot of one /home disk, AGAST
-#                        #6083) and home-rebuild (rebuilding prism-image
+#                        read-back across a reboot of one /home disk) and
+#                        home-rebuild (rebuilding prism-image
 #                        must not touch PRISM_STORAGE).
 #        ACCEL=kvm|tcg   the accelerator (default: KVM where QEMU can start
 #                        under it, else TCG; harland's tools/accel.sh). A
@@ -164,7 +163,7 @@ if [ -z "$PRISM_CMDLINE" ]; then
     echo "SETUP ERROR: make print-prism-cmdline gave no command line" >&2
     exit 3
 fi
-# The GOP mode QEMU advertises in EDID, the Makefile's default (AGAST #5459).
+# The GOP mode QEMU advertises in EDID, the Makefile's default.
 GOP_WIDTH="${GOP_WIDTH:-1600}"
 GOP_HEIGHT="${GOP_HEIGHT:-900}"
 # The driver's floor: a smaller frame means firmware's default mode, not
@@ -204,13 +203,13 @@ else
     [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
 fi
 
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# The OS image in out/<compiler>/<profile>/, built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
 . "$PROJECTS_DIR/harland/tools/os_out.sh"
 os_out_build
 
-# The NIC line, exactly the Makefile's NET_DEV and test_msix_boot.sh's NIC
-# (AGAST #5086): the device behind the IOMMU.
+# The NIC line, exactly the Makefile's NET_DEV and test_msix_boot.sh's NIC:
+# the device behind the IOMMU.
 NIC_DEV="virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on"
 
 # The user's tools: each must reach the initramfs as /bin/<tool>.
@@ -305,7 +304,7 @@ vars=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then
         cp "$p" "$WORK/vars.fd"
-        # The home-persistence machine's own copy (AGAST #6083): every other
+        # The home-persistence machine's own copy: every other
         # phase shares $WORK/vars.fd read-write across its whole run, so by
         # the time this phase boots its UEFI NVRAM (the BootOrder variable
         # OVMF persists across boots in the same vars.fd) may have settled
@@ -354,11 +353,11 @@ for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
     qemu_ps2+=("${qemu_machine[$i]}")
 done
 
-# The same machine with a virtio-gpu in place of the VGA device (AGAST
-# #5821): no linear framebuffer the display scans out by itself. The
-# kernel's virtio-gpu driver puts scanout 0 on a guest frame and shows it
-# with TRANSFER_TO_HOST_2D and RESOURCE_FLUSH, so a screendump that holds
-# the session proves that path. The device's mode is the one the loader
+# The same machine with a virtio-gpu in place of the VGA device: no linear
+# framebuffer the display scans out by itself. The kernel's virtio-gpu
+# driver puts scanout 0 on a guest frame and shows it with
+# TRANSFER_TO_HOST_2D and RESOURCE_FLUSH, so a screendump that holds the
+# session proves that path. The device's mode is the one the loader
 # picks on the VGA boots, the largest within 1920x1080, so the session's
 # grid is theirs. hostmem gives the device a host-visible shared memory
 # region, which the kernel finds through its capability and reports.
@@ -378,8 +377,8 @@ for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
     qemu_vgpu+=("${qemu_machine[$i]}")
 done
 
-# The same machine with a second virtio-blk-pci disk for /home (AGAST
-# #6083), the Makefile's PRISM_QEMU shape. The boot volume moves off the
+# The same machine with a second virtio-blk-pci disk for /home, the
+# Makefile's PRISM_QEMU shape. The boot volume moves off the
 # plain `-drive format=raw,file=fat:rw:$WORK/esp` every other phase uses
 # (which q35 defaults to AHCI/SATA) onto an explicit virtio-blk-pci drive:
 # the kernel's STORAGE_BLK_INDEX numbers block devices across every driver
@@ -419,7 +418,7 @@ qemu_home+=(
     -device "virtio-blk-pci,drive=storage"
 )
 
-# The panda machine (AGAST #6141): `make prism`'s ivshmem window, a 64 MiB
+# The panda machine: `make prism`'s ivshmem window, a 64 MiB
 # host file the fake renderer in prism_session.py fills, and its own ESP.
 # /bin/panda opens its assets under /src/rz, the src layer `make prism`'s
 # image carries and this run's image does not: the panda ESP's image adds
@@ -522,7 +521,7 @@ boot_home() {
         qemu-system-x86_64 -audio none "${qemu_home[@]}" -serial none -display none
 }
 
-# The /home-persistence gate (AGAST #6083's TESTS requirement): a fresh
+# The /home-persistence gate: a fresh
 # qcow2 disk, a boot that writes a token under /home/harland, a second boot
 # of the SAME disk that reads it back. Without the kernel's home-mount (or
 # without ensure_home_dir's mkdir) the write boot's /home/harland does not
@@ -564,7 +563,7 @@ run_home_persist_stage() {
     return "$hp_rc"
 }
 
-# The Makefile side of AGAST #6083's TESTS requirement: `make prism-image`
+# The Makefile side of the /home-persistence gate: `make prism-image`
 # must never touch PRISM_STORAGE. A separate script (it needs its own
 # `make` invocations, not QEMU) that this gate runs too. It builds with the
 # OS layer's compiler, so its first build reuses the objects build_os.sh left
@@ -597,7 +596,7 @@ same_session_pid() {
         && [ "$(printf '%s\n' "$pids" | sort -u | grep -c .)" -eq 1 ]
 }
 
-# What the chord phases print, in order (AGAST #5674).
+# What the chord phases print, in order.
 CHORD_MARKERS=(
     "CHORD Alt+Enter split the right pane"
     "CHORD Alt+Space three columns"
@@ -659,8 +658,8 @@ boot_prismd() {
 }
 
 # PRISMD_BOOTS boots of `-- mode=prismd`, each checked in full: init hands
-# each child its endpoint at spawn, so no boot depends on where a grant lands
-# (AGAST #5663). A boot's log is kept as prismd/serial.log for the tail below.
+# each child its endpoint at spawn, so no boot depends on where a grant
+# lands. A boot's log is kept as prismd/serial.log for the tail below.
 run_prismd_boots() {
     local n=1 failed=0
     while [ "$n" -le "$PRISMD_BOOTS" ]; do
@@ -748,7 +747,7 @@ run_doom_boot() {
     return "$doom_rc"
 }
 
-# The size check (AGAST #5459): a session boot's first frame is the GOP
+# The size check: a session boot's first frame is the GOP
 # mode, and one under 1400x900 is the firmware's default mode, not the one
 # this boot asked for. $1 names the boot, $2 is its output.
 frame_large_enough() {
@@ -879,7 +878,7 @@ stage_serial() {
 }
 
 # The PS/2 boot: the same session with no virtio keyboard. The login, the
-# shell and both chords are typed on the i8042 keyboard alone (AGAST #5653).
+# shell and both chords are typed on the i8042 keyboard alone.
 stage_ps2() {
     local rc=0 out marker
     out="$(boot ps2 none ps2)" || rc=1
@@ -899,7 +898,7 @@ stage_ps2() {
 }
 
 # The virtio-gpu boot: the same session on a machine whose only display is
-# a virtio-gpu, read back from the device's scanout (AGAST #5821). The
+# a virtio-gpu, read back from the device's scanout. The
 # kernel must have brought the device up at the requested mode and found
 # its host-visible memory, and the whole session (login, shell, chords,
 # tools, logout) must reach the screen through its transfers and flushes.
@@ -1008,7 +1007,7 @@ stage_dash() {
     echo "PASS: dash draws its measured columns and each process's command at the COMMAND column, refresh after refresh, a busy process shows CPU, rperf shows NET (unless PRISM_DASH_NET=0), and q returns to the prompt"
 }
 
-# The panda boot (AGAST #6141): its ESP is the shared one's loader and
+# The panda boot: its ESP is the shared one's loader and
 # kernel with an image that also carries panda's assets, and its ivshmem
 # window starts empty, so no request is acked before panda publishes one.
 stage_panda() {

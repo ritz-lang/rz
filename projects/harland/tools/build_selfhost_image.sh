@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# The self-host image variant (AGAST #5233): the OS image with the compiler
+# The self-host image variant: the OS image with the compiler
 # source tree a build on Harland reads, at /src/rz, and its MANIFEST.sha256.
 #
 #   tools/build_selfhost_image.sh [OUT]
 #
 # OUT defaults to build/selfhost-initramfs.tar (pass a .qcow2 path for the
 # QEMU disk form). The image is the OS build in out/<compiler>/<profile>/
-# (AGAST #5062, consumed read-only here) plus:
+# (consumed read-only here) plus:
 #
 #   /src/rz/projects/ritz/ritz1/     the compiler (ritz.toml + src/*.ritz)
 #   /src/rz/projects/ritz/ritzlib/   ritzlib's modules (tests excluded)

@@ -33,7 +33,7 @@
 #   <check> table, after echo, reset, refused and timeout: netd's table
 #            holds no connection still in use (TIME_WAIT aside)
 #
-# Passive open (AGAST #5148), tier1's tcp_serve_test as /bin/init:
+# Passive open, tier1's tcp_serve_test as /bin/init:
 #   clients  20 real host clients reach a guest echo server through QEMU's
 #            user-network hostfwd; each round-trips 64 KiB and checks it.
 #   flood    the dgram fixture sends 1000 raw SYNs from distinct ports,

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Boot the hardware-inventory stick image headless under QEMU + OVMF and
-# check the dump it writes back to itself (AGAST #3406).
+# check the dump it writes back to itself.
 #
 #   1. consume HWINV.EFI from out/<compiler>/<profile>/ (built by
 #      projects/indium/tools/build_os.sh) unless SKIP_BUILD=1;
@@ -37,7 +37,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 ROOT_DIR="$(cd "$HARLAND_DIR/../.." && pwd)"
 TIMEOUT="${BOOT_TIMEOUT:-120}"
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# The OS image in out/<compiler>/<profile>/, built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
 # HWINV.EFI lands there beside the kernel and loader.
 . "$HARLAND_DIR/tools/os_out.sh"

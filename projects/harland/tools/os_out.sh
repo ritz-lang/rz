@@ -1,4 +1,4 @@
-# os_out.sh — the OS image in out/<compiler>/<profile>/ (AGAST #5062).
+# os_out.sh — the OS image in out/<compiler>/<profile>/ .
 #
 # Sourced by harland's boot scripts to consume the OS build read-only. The
 # image is built once per compiler per gate by projects/indium/tools/build_os.sh
@@ -12,8 +12,7 @@
 #   KERNEL_ELF      $OUT_DIR/harland.elf
 #   LOADER_EFI      $OUT_DIR/BOOTX64.EFI
 #   INITRAMFS_BIN   $OUT_DIR/initramfs  (the staged /bin ELFs)
-#   INITRAMFS_TEST  $OUT_DIR/initramfs-test  (the staged /test fixtures,
-#                   AGAST #5092)
+#   INITRAMFS_TEST  $OUT_DIR/initramfs-test  (the staged /test fixtures)
 # Functions:
 #   os_out_require  refuse (exit 1) unless the MANIFEST names this tree and
 #                   this compiler and every file hashes as it records, and

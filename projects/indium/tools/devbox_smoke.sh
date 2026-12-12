@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Boot the dev-box shell image and prove, from the serial log, that it is a
-# working /bin (AGAST #5384): /bin holds the toolchain and rzsh/rz and /lib
+# working /bin: /bin holds the toolchain and rzsh/rz and /lib
 # the link inputs, `rz` answers, the monorepo at /src/rz is whole, the guest
 # compiles and runs programs from it with its own ritz1 -> rllvm -> rld, and
 # `rz new`, `rz build` and `rz run` take a fresh package from scaffold to
@@ -39,7 +39,7 @@
 #                                    ✓ build/debug/libgreet.a
 #   cd /src/rz/projects/ritz/ritzlib; rz build
 #                                 -> ✓ build/debug/libritzlib.a: the guest's own
-#                                    deterministic ar writer (AGAST #5530)
+#                                    deterministic ar writer
 #   ritz1 .../devbox-pkg/src/main.ritz; rllvm; rld with that archive
 #   /tmp/pkg                      -> package ok: 2 names, first ritz, and the
 #                                    math line, linked from libritzlib.a
@@ -50,10 +50,10 @@
 #                                 -> each prints its first result while it is
 #                                    still running, proved on the serial: no
 #                                    prompt behind the line, then Ctrl-C and
-#                                    `$?` = 130 (AGAST #5631)
+#                                    `$?` = 130
 # then `exit`, which returns to init's shell mode and powers the machine off.
 # Nothing is compiled on the host: the guest's own toolchain does the work.
-# The package build (AGAST #5258) is a real ritz.toml package with a ritzlib
+# The package build is a real ritz.toml package with a ritzlib
 # dependency, built by the guest's rz, so it fails if /share/ritzlib is
 # missing or too old.
 #
@@ -171,7 +171,7 @@ BIN_TOOLS = ("ls", "ritz1", "rllvm", "razm", "rld", "rz", "rzsh")
 # What a tool reads at a fixed path: /lib's, never /bin's.
 LIB_INPUTS = ("ritz_start.o", "linker_pie.ld", "isr_stubs.s", "isr_stubs.linux.o")
 # Programs that belong to init's Tier-1 suite or the shell's tty checks: a
-# clean /bin must not list any of them (AGAST #5092).
+# clean /bin must not list any of them.
 FIXTURES = ("args_test", "fault_child", "cat_motd", "spin", "sys_test", "hello_tier1")
 
 
@@ -303,7 +303,7 @@ DEVBOX_SESSION = [
      lambda ls: not any("error" in line.lower() for line in ls)),
     ("echo $?", "rld exits 0", only("0")),
     ("/tmp/hello", "the linked program runs and prints", contains("Hello, world!")),
-    # A real package (AGAST #5258): rz builds its ritz.toml [[bin]] and every
+    # A real package: rz builds its ritz.toml [[bin]] and every
     # module it imports from the image's /share/ritzlib, so a missing or
     # stale ritzlib fails the build, and the run pins what it built.
     ("ls /share/ritzlib", "the image ships ritzlib's sources",
@@ -314,7 +314,7 @@ DEVBOX_SESSION = [
     ("echo $?", "the package exits 0", only("0")),
     ("ls /home", "the session's /home directory is still there after the build",
      lambda ls: "devbox" in words(ls)),
-    # rz end to end (AGAST #5488): a fresh package scaffolded, built with the
+    # rz end to end: a fresh package scaffolded, built with the
     # image's toolchain and run, by rz alone.
     ("cd /home", "enters /home", no_error("cd:")),
     ("rz new hello", "rz new scaffolds ./hello", contains("Created hello (bin)")),
@@ -332,7 +332,7 @@ DEVBOX_SESSION = [
      built("greet", "build/debug/libgreet.a", steps=("archive libgreet.a",))),
     ("echo $?", "rz build exits 0", only("0")),
     ("cd /", "returns to the root directory", no_error("cd:")),
-    # The archiver end to end (AGAST #5530): the guest builds ritzlib as a
+    # The archiver end to end: the guest builds ritzlib as a
     # [[lib]] (libritzlib.a, written by rz itself since the image has no ar),
     # then links a program against that archive instead of the module
     # sources, so rld has to pull the members the program uses out of it.
@@ -356,19 +356,19 @@ DEVBOX_SESSION = [
     ("/tmp/pkg", "the program linked from the archive runs",
      contains_all("package ok: 2 names, first ritz", PKG_MATH)),
     # Harland's stat zeroes st_ino, so du's seen set must not collapse every
-    # directory onto one key (AGAST #5631): the nested devbox-pkg and its
+    # directory onto one key: the nested devbox-pkg and its
     # src/ each get a line, as they do on Linux.
     ("du -a /src/rz/projects/indium/test/fixtures",
      "du walks into a nested directory", du_nested),
 ]
 
 # The dev-box checks replace the shell boot's session; the tty and paste
-# checks belong to AGAST #4252's boot, not this one.
+# checks belong to the shell boot, not this one.
 ss.SESSION = DEVBOX_SESSION
 ss.tty_session = lambda con, t: 0
 ss.paste_session = lambda con, t: 0
 
-# Progress on the serial console (#5631). The needle is the first output
+# Progress on the serial console. The needle is the first output
 # line, chosen so it cannot occur in the echoed command. find and du walk
 # thousands of files after printing it; ls reads and sorts one large
 # directory, then writes a line per entry. Each is killed while it is still
@@ -397,7 +397,7 @@ fi
 if [ -f "$SRC_TAR" ]; then
     echo "dev-box: /src/rz $(tar tvf "$SRC_TAR" ./src/rz | awk '$1 ~ /^-/ {n++; b += $3} END {print n " files, " b " bytes"}'); src layer $(stat -c %s "$SRC_TAR") bytes"
 fi
-# The guest's own headroom report, the #5233 measurement: free RAM after
+# The guest's own headroom report: free RAM after
 # boot, which is also /tmp's capacity (it is the RAM runtime tree).
 if [ -f "$LOG" ]; then
     FREE="$(tr -d '\r' < "$LOG" | grep -A1 -F 'cat /sys/mem/free_bytes' | sed -n '2p' | tr -cd '0-9')"

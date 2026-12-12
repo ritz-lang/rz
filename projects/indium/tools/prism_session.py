@@ -145,7 +145,7 @@ ACCENT = (0x7E, 0xC8, 0xE3)
 # Super+Space opens the second pane; Alt+Tab moves focus.
 SUPER_SPACE = "meta_l-spc"
 ALT_TAB = "alt-tab"
-# The WM chords the session's grab table takes (AGAST #5674): Alt+Enter
+# The WM chords the session's grab table takes: Alt+Enter
 # tiles another terminal, Alt+Space cycles the layout (columns, rows, ...),
 # and Alt+1..Alt+9, Alt+0 show desktops 1..10.
 ALT_ENTER = "alt-ret"
@@ -206,7 +206,7 @@ PASSWORD = "h a r l a n d ret"
 # The account the split session's greeter asks for first (test_prism_boot.sh
 # makes it with authd's adduser).
 LOGIN_NAME = "h a r l a n d ret"
-# Typed while the splash is up (AGAST #5463). No session owns the console
+# Typed while the splash is up. No session owns the console
 # yet, so these bytes must be dropped: if they were buffered they would land
 # in the login's password field as `*` in place of the placeholder.
 SPLASH_KEYS = "s p o i l"
@@ -233,12 +233,12 @@ KEY_BUDGET_KVM_MS = 100.0
 KEY_SHOW_TIMEOUT_S = 10.0
 # The shell on the pty is already interactive at login, so a TAB reaches its
 # editor directly, which completes a command from $PATH (`ec` -> `echo`) and
-# a path argument (`/et` -> `/etc/`) (AGAST #5470).
+# a path argument (`/et` -> `/etc/`).
 TAB_COMMAND = "e c tab"
 TAB_COMMAND_TEXT = "rzsh> echo"
 TAB_PATH = "c a t spc slash e t tab"
 TAB_PATH_TEXT = "rzsh> cat /etc/"
-# The tiled desktop (AGAST #5305): Super+Space opens a second pane with its
+# The tiled desktop: Super+Space opens a second pane with its
 # own shell, Alt+Tab moves focus, and each pane's `echo` output is read from
 # its own grid. `exit` in the focused pane closes it; the survivor fills the
 # screen and the single-pane gate below continues on it.
@@ -263,8 +263,8 @@ TOOL_HELP = (
     ("/bin/ssh-keygen -h", "Usage: ssh-keygen"),
 )
 # The graphics demo, run from the terminal. It maps the frame for itself,
-# so its triangle must stay until the next key restores the session
-# (AGAST #5444). `_` is shift-minus on the guest's keyboard.
+# so its triangle must stay until the next key restores the session. `_` is
+# shift-minus on the guest's keyboard.
 NESTED = "slash b i n slash p r i s m shift-minus d e m o ret"
 # How long the demo's frame must stay untouched before a key brings the
 # terminal back.
@@ -284,7 +284,7 @@ NUMBERED = "slash t e s t slash n u m b e r e d spc 2 0 0 ret"
 SCROLL_UP = "esc bracket_left 5 semicolon 2 shift-grave_accent"
 # Shift+PgDn: back to the live view.
 SCROLL_DOWN = "esc bracket_left 6 semicolon 2 shift-grave_accent"
-# A command that keeps running until Ctrl-C reaches it (#5458), and the two
+# A command that keeps running until Ctrl-C reaches it, and the two
 # keys that must travel the same byte path: Ctrl-C (0x03) to the command's
 # pty master, Up (ESC [ A) to the shell's line editor.
 SLEEP_LINE = "s l e e p spc 1 0 0"
@@ -551,7 +551,7 @@ LAST_EXIT = typed_line("exit")
 SESSION_KEPT_S = 2.0
 ALT_SHIFT_Q = "alt-shift-q"
 
-# The home-persistence scenario (--home-persist write|read, AGAST #6083): a
+# The home-persistence scenario (--home-persist write|read): a
 # reboot of the same /home disk must see back what an earlier boot wrote
 # there. The write boot's redirect closes the fd on completion, which the
 # kernel's save-on-close (fs/kfs.ritz kfs_save_later) commits to the
@@ -561,7 +561,7 @@ HOME_PERSIST_FILE = "/home/harland/.persist-test"
 HOME_PERSIST_TOKEN = "prism-home-persists"
 # Typed without Enter (removesuffix("ret")), so prompt_base is captured once
 # the command is on the prompt line and the line is no longer bare, the same
-# two-step send the sleep/ping scenarios use (#5458).
+# two-step send the sleep/ping scenarios use.
 HOME_WRITE_KEYS = typed_line(f"echo {HOME_PERSIST_TOKEN} > {HOME_PERSIST_FILE}").removesuffix("ret")
 HOME_WRITE_TEXT = f"rzsh> echo {HOME_PERSIST_TOKEN} > {HOME_PERSIST_FILE}"
 HOME_READ_KEYS = typed_line(f"cat {HOME_PERSIST_FILE}").removesuffix("ret")
@@ -2589,7 +2589,7 @@ def watch(args: argparse.Namespace) -> int:
             if phase == "login-settle":
                 # Keys typed during the splash must never arrive here: a
                 # buffered one would replace the field's placeholder with
-                # stars (AGAST #5463).
+                # stars.
                 field = art.field_line(width, height, rgb, face)
                 if field != art.k.placeholder:
                     why = "a keystroke typed during the splash reached the login"
@@ -2946,7 +2946,7 @@ def watch(args: argparse.Namespace) -> int:
                     phase = "chord-two"
                 time.sleep(0.1)
                 continue
-            # The WM chords (AGAST #5674). Each step is read off the frame:
+            # The WM chords. Each step is read off the frame:
             # the tiles' rims and gaps, the new pane's prompt, and the lit
             # dot of the desktop indicator.
             if phase == "chord-two":
@@ -2959,7 +2959,7 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             # A new desktop is `tiled`: the second Alt+Enter splits the
-            # selected right pane, not the whole screen (AGAST #5930).
+            # selected right pane, not the whole screen.
             if phase == "chord-three":
                 rects = split_right_rects(width, height)
                 new = decode_pane_rect(width, height, rgb, pane_face(faces, large_at, rects[2]), rects[2])
@@ -3009,7 +3009,7 @@ def watch(args: argparse.Namespace) -> int:
                             phase = "chord-ten-open"
                 time.sleep(0.1)
                 continue
-            # The pointer leaves no trail (AGAST #6140): on the empty desktop
+            # The pointer leaves no trail: on the empty desktop
             # 10, the arrow moved from A to B leaves a frame that differs from
             # the empty desktop only inside one arrow at B, so A's pixels are
             # the desktop's again.
@@ -3733,7 +3733,7 @@ def watch(args: argparse.Namespace) -> int:
             if phase == "nested-hold":
                 # A client owns the frame. The session must leave it alone
                 # until it has input; a repaint would put its text rows over
-                # the triangle (AGAST #5444).
+                # the triangle.
                 if not top_is_the_client_background(width, height, rgb):
                     why = "the session painted over the client's frame"
                     break
@@ -3797,7 +3797,7 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "history-up":
-                # Up must recall the line just entered (#5458).
+                # Up must recall the line just entered.
                 if last_line_is(lines, SLEEP_TEXT):
                     save(shots, "history-up", shot, text)
                     print("HISTORY Up recalled the last line")

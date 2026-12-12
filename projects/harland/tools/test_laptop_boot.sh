@@ -1,5 +1,5 @@
 #!/bin/bash
-# Rehearse the Acer laptop boot (AGAST #5294, for #4870): boot the exact
+# Rehearse the Acer laptop boot: boot the exact
 # laptop stick image, built by tools/build_laptop_image.sh, the way the
 # Acer will be booted, and type into rzsh.
 #
@@ -26,7 +26,7 @@
 #   - the loader's \harland-boot.log on the stick holds the full boot ladder,
 #     and a second, deliberately-failed boot (a \harland\fault-kernel-reserve
 #     marker) leaves a log naming the reserve step and nothing past it
-#     (AGAST #5452: the Acer shows no console, so the stick is the record).
+#     (the Acer shows no console, so the stick is the record).
 #
 # The stick is written with cache=writethrough: the framebuffer harness kills
 # QEMU, so the loader's flushed log must already be in the host image when it
@@ -100,7 +100,7 @@ if [ -n "$OVMF_VARS" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# \harland-boot.log on the stick (AGAST #5452): the Acer shows no console, so
+# \harland-boot.log on the stick: the Acer shows no console, so
 # the loader mirrors its ladder and fatal codes onto the boot ESP.
 # ---------------------------------------------------------------------------
 

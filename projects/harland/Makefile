@@ -35,7 +35,7 @@ build: kernel
 # ============================================================================
 
 # Build kernel using rz workspace CLI. COMPILER=ritz0|ritz1_bootstrap|ritz1
-# picks the compiler (indium's Makefile passes its own, AGAST #5039); unset,
+# picks the compiler (indium's Makefile passes its own); unset,
 # rz's default.
 kernel:
 	@echo "=== Building Harland Kernel ==="
@@ -63,39 +63,38 @@ iso: kernel
 # Test targets
 # ============================================================================
 
-# One boot-test script (#1845's): tools/test_tier1_boot.sh. It boots under
-# OVMF, fails on a KERNEL PANIC or EXCEPTION, and requires init's Tier-1 suite
-# to report ALL TESTS PASSED. The legacy-BIOS and vvfat UEFI scripts it
-# replaces (#1886) are gone rather than left to rot.
+# One boot-test script: tools/test_tier1_boot.sh. It boots under OVMF, fails
+# on a KERNEL PANIC or EXCEPTION, and requires init's Tier-1 suite to report
+# ALL TESTS PASSED.
 test: test-tier1
 
-# AGAST #4192: two CPUs in a ring-3 SYSCALL at once, each on its own per-CPU
+# Two CPUs in a ring-3 SYSCALL at once, each on its own per-CPU
 # stack. The acceptance boot.
 test-smp:
 	@echo "=== Testing per-CPU syscall stacks (-smp 2) ==="
 	QEMU_SMP=2 ./tools/test_tier1_boot.sh native
 
 # Boot the kernel and the indium userspace (native loader and GRUB multiboot2)
-# and check init's Tier-1 suite: the spawn -> exit -> parent resume path (#2132)
+# and check init's Tier-1 suite: the spawn -> exit -> parent resume path
 test-tier1:
 	./tools/test_tier1_boot.sh
 
-# AGAST #5596: QEMU can hide the hardware RNG. Boot with both instructions
+# QEMU can hide the hardware RNG. Boot with both instructions
 # off; the kernel must report no entropy, GetRandom must refuse, and the
 # random boot self-test must pass through the error path, never weak bytes.
 test-entropy-absent:
 	QEMU_CPU='Haswell-v1,-rdrand,-rdseed' ./tools/test_tier1_boot.sh native
 
-# AGAST #5596: QEMU's Haswell model exposes RDRAND but hides RDSEED. Enable
+# QEMU's Haswell model exposes RDRAND but hides RDSEED. Enable
 # RDSEED so the CPU has both instructions; the kernel must report them mixed,
 # proving it reads and combines the two sources, not just one of them.
 test-entropy-both:
 	QEMU_CPU='Haswell-v1,+rdseed' ENTROPY_EXPECT=both ./tools/test_tier1_boot.sh native
 
-# AGAST #4887 (docs/USB.md "Tests"): the xHCI bring-up boot. Two of QEMU's
+# The xHCI bring-up boot (docs/USB.md "Tests"). Two of QEMU's
 # qemu-xhci: two usb-kbd keyboards (high and full speed) on the first, each
 # addressed and configured on MSI-X events; one on the second, which the
-# fault-usb option fails and which must reset alone and come back (#4889).
+# fault-usb option fails and which must reset alone and come back.
 # init's Tier-1 suite must pass.
 test-usb:
 	./tools/test_usb_boot.sh
@@ -123,13 +122,13 @@ test-crash-export:
 test-crash-usb:
 	./tools/test_crash_usb_boot.sh
 
-# The USB keyboard types into rzsh: no COM1, the screen read over QMP (#4888);
+# The USB keyboard types into rzsh: no COM1, the screen read over QMP;
 # it is on the second of two controllers, and is unplugged and replugged
-# over QMP before typing again (#4889).
+# over QMP before typing again.
 test-usb-kbd:
 	./tools/test_usb_boot.sh keyboard
 
-# The fallbacks (#4891): the keyboard boot with MSI-X off (each controller on
+# The fallbacks: the keyboard boot with MSI-X off (each controller on
 # plain MSI, as the X99's Intel xHCI) and with no vector at all (the BSP's
 # tick polls each controller). Typing and Ctrl-C work on each.
 test-usb-msi:
@@ -138,7 +137,7 @@ test-usb-msi:
 test-usb-poll:
 	./tools/test_usb_boot.sh keyboard-poll
 
-# The hub (#4890): the keyboard boot with the keyboard behind QEMU's usb-hub.
+# The hub: the keyboard boot with the keyboard behind QEMU's usb-hub.
 # Typing and Ctrl-C work through it; the hub is unplugged with the keyboard
 # on it and both are plugged back before typing again.
 test-usb-hub:
@@ -149,7 +148,7 @@ test-usb-hub:
 test-usb-mouse:
 	./tools/test_usb_mouse_boot.sh
 
-# Hardware-inventory USB stick (AGAST #3406): HWINV.EFI on a GPT + FAT32
+# Hardware-inventory USB stick: HWINV.EFI on a GPT + FAT32
 # image for `dd` or Etcher. See inventory/README.md.
 INVENTORY_IMG ?= $(BUILD_DIR)/hwinv.img
 INVENTORY_MIB ?= 64
@@ -161,7 +160,7 @@ test-inventory:
 	./inventory/test.sh
 
 # ============================================================================
-# Laptop boot stick (AGAST #5294, for #4870)
+# Laptop boot stick
 # ============================================================================
 
 # The Acer A315-24PT's first-boot stick: a GPT + FAT32 ESP with the UEFI
@@ -174,12 +173,12 @@ laptop-img:
 
 # Boot that exact image as the Acer will: q35, 8 vCPUs, amd-iommu, a
 # qemu-xhci + usb-kbd with no PS/2, USB mass storage, no serial; type
-# `ls /` and `echo hi` into rzsh and check the framebuffer (#5294).
+# `ls /` and `echo hi` into rzsh and check the framebuffer.
 test-laptop:
 	LAPTOP_IMG=$(LAPTOP_IMG) ./tools/test_laptop_boot.sh
 
 # ============================================================================
-# Self-host image (AGAST #5233)
+# Self-host image
 # ============================================================================
 
 # An opt-in image variant: the OS image plus the compiler sources a build on
@@ -194,7 +193,7 @@ image-selfhost:
 test-selfhost:
 	./tools/test_selfhost_boot.sh
 
-# The network latency gate (AGAST #4768, docs/RING2_NET.md "Rollout"): boots
+# The network latency gate (docs/RING2_NET.md "Rollout"): boots
 # QEMU and measures ICMP and UDP round-trip latency, plus the per-echo
 # switch, CR3 and syscall counts, on each owner of the guest's network stack.
 # Local only, not a CI step. NIC, SMP, SPIN, BURST and CPU pass through to

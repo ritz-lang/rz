@@ -1,7 +1,7 @@
 #!/bin/bash
 # Boot Harland under OVMF with a virtio-net NIC (and, on two more boots, an
-# e1000e: AGAST #4893) and an NVMe controller and check that PCI devices
-# interrupt the kernel through MSI-X (AGAST #1852, NVMe: #3630).
+# e1000e) and an NVMe controller and check that PCI devices interrupt the
+# kernel through MSI-X.
 #
 # The kernel walks every PCI device's capability list at boot and logs each
 # MSI-X table it finds ("[msix] BB:DD.F VVVV:DDDD: N vectors ..."). The
@@ -13,7 +13,7 @@
 # Passes only if:
 #   - the NVMe controller (QEMU 1b36:0010) was found to have an MSI-X table;
 #   - virtio-net came up over the modern (MMIO) transport: the NIC is
-#     modern-only (disable-legacy=on, AGAST #3576), so MSI-X and the DHCP
+#     modern-only (disable-legacy=on), so MSI-X and the DHCP
 #     traffic go through the virtio 1.x common config and notify regions;
 #   - its RX queue, offered at 1024 entries (rx_queue_size=1024), was capped
 #     to the 256 the driver's rings hold ("Queue 0: size=256 (device max
@@ -25,11 +25,11 @@
 #     "[net] TX burst: sent=S/300 replies=R". S must be 300 (a driver that
 #     never reclaims used TX descriptors fails every send after 256) and
 #     R > 256 (R counts distinct reply seqs; one that reuses a TX buffer the
-#     device is still reading loses a group's earlier requests) (AGAST #4073);
+#     device is still reading loses a group's earlier requests);
 #   - virtio-net came up in MSI-X mode ("[msix] virtio-net: MSI-X on");
 #   - N > 0: interrupts were really delivered through the table, not polled;
 #   - NVMe came up in MSI-X mode too ("[msix] nvme <serial>: MSI-X on"), its
-#     admin and I/O completion queues on their own vectors (AGAST #3630);
+#     admin and I/O completion queues on their own vectors;
 #   - with interrupts on, it read the last 200 512-byte sectors of its disk,
 #     which this script fills with a known pattern, and logged their FNV-1a
 #     ("[msix] nvme <serial> nsid 1: LBA 32568-32767 fnv1a=H"), matching
@@ -44,13 +44,12 @@
 #     wait that sleeps in hlt (cli/check/sti;hlt, so the wakeup cannot be
 #     missed) halts at least once and wakes only for the few interrupts of
 #     that window; one that spins on the vector's counter halts 0 times, or
-#     a huge number if it still counts its rounds (AGAST #4212). The
+#     a huge number if it still counts its rounds. The
 #     commands' own "[msix] nvme waits halted: H" is only logged: QEMU often
-#     raises the interrupt before the wait checks, so H = 0 is legal
-#     (AGAST #4246);
+#     raises the interrupt before the wait checks, so H = 0 is legal;
 #   - virtio-blk and virtio-input are modern-only too (disable-legacy=on;
 #     QEMU's virtio-keyboard-pci always is), so their MSI-X goes through
-#     common_cfg msix_config and queue_msix_vector (AGAST #3631): both log
+#     common_cfg msix_config and queue_msix_vector: both log
 #     "[msix] virtio-blk: MSI-X on" / "[msix] virtio-input: MSI-X on";
 #   - "[msix] virtio-blk interrupts: N, requests waited: W, halted: H,
 #     data: D" has N > 0, W > 0 and D = same: with interrupts on, disk reads
@@ -58,19 +57,19 @@
 #     only logged: QEMU often completes a request before its wait checks);
 #   - "[virtio-blk] Device 0 caches writes; flushes them on request" and
 #     "[virtio-blk] flush: ok": the disk's write-back cache is negotiated
-#     and a flush request completes (AGAST #6089);
+#     and a flush request completes;
 #   - on the pc run (the in-kernel owner), "[msix] virtio-net rx waits: W,
 #     halted: H" has W > 0 and H > 0: the DHCP window slept on the NIC's RX
-#     vector between polls instead of spinning a fixed delay (AGAST #3631);
+#     vector between polls instead of spinning a fixed delay;
 #     the vtd run's owner parks instead (below);
 #   - the kernel took no exception, and init's Tier-1 suite still reports
 #     ALL TESTS PASSED with the NIC and NVMe attached;
 #   - on every boot, vmm_free_pml4's lazy-CR3 assert ("[vmm] vmm_free_pml4:
-#     ... still loaded", AGAST #4880) never fired: no page table was freed
+#     ... still loaded") never fired: no page table was freed
 #     while a CPU still had it loaded (an exit that slept came back on it).
 #
-# It boots twice, with the same devices and the same checks (AGAST #4723,
-# docs/RING1_DRIVER.md "DMA domain", PR 5b):
+# It boots twice, with the same devices and the same checks
+# (docs/RING1_DRIVER.md "DMA domain", PR 5b):
 #   - "pc": the pc machine, no IOMMU. PCI stays on port I/O ("[pci] no
 #     MCFG: segment 0 only, port I/O"), and DMA is not translated;
 #   - "vtd", the translating boot: q35 with kernel-irqchip=split and
@@ -82,7 +81,7 @@
 #     VIRTIO_F_ACCESS_PLATFORM negotiated"). Every storage, NVMe and NIC
 #     check above must still pass with translation on: the disks and the
 #     NIC were bus-mastering through identity contexts.
-#   - the NIC's private DMA domain (AGAST #4724), on the vtd run only: TE
+#   - the NIC's private DMA domain, on the vtd run only: TE
 #     comes on with the NIC's requester held out of the identity domain
 #     ("1 requester(s) held"), the NIC gets its own domain before its bus
 #     master ("[nic-dma] private domain D for SID ... bus master on"), a
@@ -101,7 +100,7 @@
 #     and every check of the vtd run's NIC, domain, fault probe, netd,
 #     seat, busy window and restarts must pass on it too.
 #
-# The cutover (AGAST #4735, #4875, docs/RING1_DRIVER.md sections 8-9 and
+# The cutover (docs/RING1_DRIVER.md sections 8-9 and
 # PR 8, RING2_NET.md "Drivers inside netd (D9)"): the vtd boot translates
 # DMA, so the NIC is owned by /bin/netd, whose virtio-net driver is a
 # library, not by virtio_net_init. The kernel probe isolates the NIC (its
@@ -125,12 +124,12 @@
 #     received into granted IOVA I" inside one of them);
 #   - each of those runs that is whole 2 MiB leaves (netd's buffer pools)
 #     is mapped one IOMMU entry per leaf ("..., E IOMMU entries").
-# Then the frame-seat handoff (AGAST #4744): after the self-test window
+# Then the frame-seat handoff: after the self-test window
 # the kernel spawns nothing; it tries one DHCPRELEASE and hands the seat to
 # the netd it spawned at step 2 ("[net] seat -> netd pid P", the same P as
 # the "[net-ring1]" line); netd runs DHCP itself and logs "[netd]
 # configured A" after that line. The pc run spawns no netd.
-# Then netd's death and restart (AGAST #4745, #4875): this ESP carries the
+# Then netd's death and restart: this ESP carries the
 # \harland\netd-restart marker, so before init pid 1 kills each netd after
 # its lease. Each death resets the NIC first ("[quiesce] pid P status 0",
 # the reset read back) and leaves NetAddr NoDev; the kernel restarts netd
@@ -138,7 +137,7 @@
 # time ("[netd] configured A" again); the fourth spends the budget and
 # NetAddr stays NoDev ("[net-restart] ..." and "[net] netd restart ..."
 # lines). init's net-tool checks then see no service.
-# Before that, netd on a dedicated AP (AGAST #4877, docs/SMP_USER.md
+# Before that, netd on a dedicated AP (docs/SMP_USER.md
 # section 5, RING2_NET.md "Polling on a dedicated core"): at -smp 4 the
 # kernel spawns netd held, grants it the NIC, aims the NIC's MSI-X entries
 # at the last AP and starts it there ("[net-ring1] /bin/netd pid P on cpu
@@ -151,17 +150,17 @@
 # every one of the wire's 10 timed echoes must be answered. Only an echo
 # path that never touches the BSP (no forwarded syscall, no kick, no
 # BSP-aimed interrupt) can. The e1000e boot runs the same checks, and so
-# do the e1000e-msi boots (AGAST #4895), their one MSI message re-aimed at
+# do the e1000e-msi boots, their one MSI message re-aimed at
 # netd's AP through its IRTE ("[msix] NIC MSI aimed at cpu 3").
 # The pc run keeps the in-kernel driver and every check it had.
 #
-# Then the ring-3 networking acceptance (AGAST #4752, M2.10; docs/
+# Then the ring-3 networking acceptance (M2.10; docs/
 # RING2_NET.md "Ring-3 tools"): a third boot, "vtd-shell", is the same
 # translating machine with init_interactive as /bin/init and no boot
 # options (no self-tests, no netd-restart: that test spends netd's restart
 # budget, and these tools need a live netd). Its NIC also forwards host UDP
 # 127.0.0.1:P to the guest's P (hostfwd=udp), P claimed by
-# tools/shell_session.py --net auto (AGAST #5013), which drives rzsh over
+# tools/shell_session.py --net auto, which drives rzsh over
 # its serial port: `ping -c 3 10.0.2.2` prints three replies and the
 # 3-sent/3-received/0%-loss summary;
 # `udp-send 10.0.2.2 <port> hello` reaches a host listener; `udp-recv P`
@@ -171,7 +170,7 @@
 # datagram. The log also shows the seat handoff and netd's own lease
 # (seat_checks).
 #
-# Then the e1000e (AGAST #4893, docs/E1000E.md "Tests"): two more boots,
+# Then the e1000e (docs/E1000E.md "Tests"): two more boots,
 # "e1000e" and "e1000e-shell", are the vtd and vtd-shell machines with QEMU's
 # 82574L (-device e1000e,netdev=net0,romfile=) in the virtio-net's place.
 # One NIC a boot: the kernel probes the e1000e and no virtio-net, grants
@@ -186,7 +185,7 @@
 # line: E1000eNic keeps no record of its first frame, and the lease is the
 # proof that its DMA lands in the domain. The virtio boots are unchanged.
 #
-# Then the e1000e on MSI (AGAST #4895, docs/E1000E.md section 1): the X99's
+# Then the e1000e on MSI (docs/E1000E.md section 1): the X99's
 # I218-V has MSI and no MSI-X, and QEMU has no model of it, so two more
 # boots, "e1000e-msi" and "e1000e-msi-shell", are the e1000e and
 # e1000e-shell boots with the \harland\nic-msi marker on their ESP: the
@@ -209,7 +208,7 @@
 # The NIC uses QEMU's user-mode network (slirp): its built-in DHCP server
 # answers inside QEMU, so this needs no root and no host network.
 #
-# The kernel's pre-init network self-tests are a boot option (AGAST #4335):
+# The kernel's pre-init network self-tests are a boot option:
 # this ESP carries the empty \harland\net-selftest marker, so the kernel
 # runs DHCP, the gateway ping and the TX burst before init. Without it the
 # kernel leaves the NIC alone until init is up, so a misbehaving driver
@@ -268,10 +267,10 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
 
 # Same packages as test_tier1_boot.sh, from the one list: init's suite
 # spawns them, and harland/system builds /bin/netd, the vtd boot's NIC
-# owner (AGAST #4735, #4875). The vtd-shell boot's init_interactive and rzsh
-# come from the same list.
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
-# compiler per gate by indium/tools/build_os.sh and consumed read-only here.
+# owner. The vtd-shell boot's init_interactive and rzsh come from the same
+# list.
+# The OS image in out/<compiler>/<profile>/, built once per compiler per
+# gate by indium/tools/build_os.sh and consumed read-only here.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 
@@ -284,28 +283,28 @@ trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$WORK"/*.json "$KEEP_WORK"/ 2
 mkdir -p "$WORK/bin" "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
-# The vtd-shell boot (AGAST #4752): the same programs, init_interactive as
+# The vtd-shell boot: the same programs, init_interactive as
 # /bin/init, and an ESP with no boot option markers.
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" --init init_interactive \
     --output "$WORK/initramfs-shell.qcow2" >/dev/null || { echo "FAIL: mkinitramfs (init_interactive) failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
 cp -r "$WORK/esp" "$WORK/esp-shell"
-# This ESP asks for the kernel's pre-init network self-tests (AGAST #4335):
+# This ESP asks for the kernel's pre-init network self-tests:
 # the boot option is the presence of this marker on the boot volume. Every
 # other boot script leaves it out, so a misbehaving NIC can't keep rzsh from
 # starting there; here the NIC coverage below runs.
 : > "$WORK/esp/harland/net-selftest"
-# And the netd restart test (AGAST #4745): a no-op on the pc boot, which
+# And the netd restart test: a no-op on the pc boot, which
 # spawns no netd.
 : > "$WORK/esp/harland/netd-restart"
-# And the busy-BSP echo window (AGAST #4877), before the restart test: a
+# And the busy-BSP echo window, before the restart test: a
 # no-op on the pc boot.
 : > "$WORK/esp/harland/netd-busy"
 # The NVMe disk is block device 1 and holds a pattern: kfs formats it only
-# with storage-format (AGAST #4883).
+# with storage-format.
 : > "$WORK/esp/harland/storage-format"
-# The e1000e-on-MSI boots (AGAST #4895): each ESP as its e1000e boot's,
+# The e1000e-on-MSI boots: each ESP as its e1000e boot's,
 # with the nic-msi marker.
 cp -r "$WORK/esp" "$WORK/esp-msi"
 cp -r "$WORK/esp-shell" "$WORK/esp-msi-shell"
@@ -332,11 +331,11 @@ EOF
 # machine with that ESP directory and initramfs, the NIC's netdev options
 # NETDEV after "user,id=net0"; the serial port is the caller's. NAME "pc" has no
 # IOMMU; every other is q35 with intel-iommu and the NIC behind it. NIC is
-# virtio (the default: a modern-only virtio-net) or e1000e (QEMU's 82574L,
-# AGAST #4893), on the same netdev. WIRE "QEMU_PORT:WIRE_PORT" puts the NIC
+# virtio (the default: a modern-only virtio-net) or e1000e (QEMU's 82574L),
+# on the same netdev. WIRE "QEMU_PORT:WIRE_PORT" puts the NIC
 # on a QEMU hub with slirp and a dgram netdev to 127.0.0.1:WIRE_PORT from
-# QEMU_PORT, net_latency_wire.py's end (the busy-BSP window, AGAST #4877).
-# The e1000e-msi boots (AGAST #4895) run the X99's APIC mode: xAPIC, with
+# QEMU_PORT, net_latency_wire.py's end (the busy-BSP window).
+# The e1000e-msi boots run the X99's APIC mode: xAPIC, with
 # 8-bit IRTE destinations.
 qemu_cmd() {
     local name="$1" esp="$2" initramfs="$3" netdev="$4" nic="${5:-virtio}" wire="${6:-}" machine=(-machine pc) iommu=() platform="" vars=() nic_dev net accel=("${ACCEL_ARGS[@]}")
@@ -392,7 +391,7 @@ qemu_cmd() {
 # with NIC (qemu_cmd) and ESP (default: the boot-option ESP), its serial
 # port written to SERIAL.
 #
-# A translating boot also runs the busy-BSP echo window (AGAST #4877): the
+# A translating boot also runs the busy-BSP echo window: the
 # NIC is on a hub with net_latency_wire.py's dgram end, which waits for the
 # "[net-latency] ready owner=netd-busy" line and pings netd through the
 # window; its JSON verdict goes to $WORK/busy-NAME.json (busy_checks).
@@ -425,8 +424,8 @@ print(*(x.getsockname()[1] for x in s))')
     wait "$pid" 2>/dev/null
     # 124: `timeout` killed QEMU at TIMEOUT, which can come before the loop
     # above has counted to it (each pass sleeps 1 s and greps). That QEMU
-    # exited is then no verdict either (#4876: such boots read as "did not
-    # report" alone).
+    # exited is then no verdict either (such boots read as "did not report"
+    # alone).
     [ $? -eq 124 ] && timed_out=1
     if [ -n "$wire_pid" ]; then
         kill "$wire_pid" 2>/dev/null
@@ -439,7 +438,7 @@ print(*(x.getsockname()[1] for x in s))')
 # ones), 100 ms apart: well inside the kernel's 3 s window.
 BUSY_COUNT=${BUSY_COUNT:-10}
 
-# busy_checks NAME SERIAL: netd on its own AP (AGAST #4877, docs/SMP_USER.md
+# busy_checks NAME SERIAL: netd on its own AP (docs/SMP_USER.md
 # section 5): the kernel spawned it on a CPU other than the BSP and aimed
 # the NIC's MSI-X (or, e1000e-msi, its MSI) there, netd polls there, and every echo the wire sent in
 # the busy-BSP window (the BSP spinning with interrupts off) was answered.
@@ -454,7 +453,7 @@ busy_checks() {
         return
     fi
     echo "PASS: the kernel pinned netd to cpu $cpu, an AP"
-    # The e1000e on MSI (AGAST #4895) has one message, aimed through its IRTE.
+    # The e1000e on MSI has one message, aimed through its IRTE.
     local what="entries 0-2" are="MSI-X entries are" irq="MSI-X"
     case "$name" in e1000e-msi*) what="MSI" are="MSI is" irq="MSI" ;; esac
     if grep -aqF "[msix] NIC $what aimed at cpu $cpu " "$SERIAL"; then
@@ -601,7 +600,7 @@ nic_dma_checks() {
 
 # ring1_checks SERIAL: netd owns the NIC on the translating boot, with the
 # driver inside it, and neither /bin/virtio-net nor the in-kernel driver
-# runs (AGAST #4735, #4875); sets rc=1 on any failure and ring1_pid to
+# runs; sets rc=1 on any failure and ring1_pid to
 # netd's pid.
 ring1_checks() {
     local SERIAL="$1" nic="${2:-virtio-net}" parks line
@@ -647,8 +646,8 @@ ring1_checks() {
     fi
 }
 
-# seat_checks SERIAL: the frame-seat handoff on the translating boot (AGAST
-# #4744, docs/RING2_NET.md "Frame seat"): after the self-test window the
+# seat_checks SERIAL: the frame-seat handoff on the translating boot
+# (docs/RING2_NET.md "Frame seat"): after the self-test window the
 # kernel spawned /bin/netd and handed it the seat ("[net] seat -> netd pid
 # P"), and netd then ran DHCP itself and logged its own lease ("[netd]
 # configured A") after that line. The kernel's DHCPRELEASE is best effort
@@ -693,7 +692,7 @@ seat_checks() {
 }
 
 # restart_checks SERIAL: netd's death and restart on the translating boot
-# (AGAST #4745, docs/RING2_NET.md "Frame seat", "Service binary and
+# (docs/RING2_NET.md "Frame seat", "Service binary and
 # respawn", "Drivers inside netd (D9)"). Pid 1 killed netd four times,
 # each after its lease, and saw NetAddr NoDev after each death; each death
 # reset the NIC ("[quiesce] pid P status 0" for the killed pid, before the
@@ -778,7 +777,7 @@ restart_checks() {
     else
         echo "PASS: the restart budget was spent and NetAddr stayed NoDev"
     fi
-    # /sys/net is netd's prefix (AGAST #5097): once no service is left the
+    # /sys/net is netd's prefix: once no service is left the
     # kernel forwards nothing and answers an Errno instead of waiting.
     if grep -aqF "[net-restart] /sys/net is an Errno after netd died" "$SERIAL"; then
         echo "PASS: a /sys/net read after netd died answered an Errno, not a hang"
@@ -788,12 +787,12 @@ restart_checks() {
     fi
 }
 
-# e1000e_checks SERIAL: the e1000e boot's own lines (AGAST #4893,
-# docs/E1000E.md "Kernel side"): the kernel probed QEMU's 82574L, not a
+# e1000e_checks SERIAL: the e1000e boot's own lines
+# (docs/E1000E.md "Kernel side"): the kernel probed QEMU's 82574L, not a
 # virtio-net (one NIC a boot), named the DMAR unit it is behind, granted
 # BAR0 as one 128 KiB window and kept the MSI-X table; netd's e1000e
 # library came up with the ring's 31 RX buffers and logged the link's
-# speed and duplex (the lines an X99 boot log is read by, AGAST #4896).
+# speed and duplex (the lines an X99 boot log is read by).
 # Sets rc=1 on any failure.
 e1000e_checks() {
     local SERIAL="$1"
@@ -837,7 +836,7 @@ e1000e_checks() {
     fi
 }
 
-# msi_checks SERIAL: the e1000e-msi boots' own lines (AGAST #4895): the
+# msi_checks SERIAL: the e1000e-msi boots' own lines: the
 # 82574L on its one MSI message at the BSP through an IRTE, MSI-X never on,
 # and the X99's APIC mode: the LAPIC in xAPIC mode, remapping on with 8-bit
 # destinations. Sets rc=1 on any failure.
@@ -897,7 +896,7 @@ translated_checks() {
     seat_checks "$SERIAL"
     busy_checks "$name" "$SERIAL"
     restart_checks "$SERIAL"
-    # /sys/pci names the device's bound driver (AGAST #5096): on a
+    # /sys/pci names the device's bound driver: on a
     # translating boot the ring NIC is netd's, so `cat
     # /sys/pci/<addr>/driver` reads netd. sys_test prints it with the
     # vendor ID, which separates virtio-net (0x1af4) from e1000e
@@ -919,7 +918,7 @@ translated_checks() {
 
 # check NAME SERIAL: the verdicts for one boot; sets rc=1 on any failure.
 # The NIC's own lines are its kind's: virtio-net's transport and queue cap,
-# or the e1000e probe's BAR0 grant (AGAST #4893); every NIC-neutral check
+# or the e1000e probe's BAR0 grant; every NIC-neutral check
 # (DHCP, the TX burst, MSI-X, the domain, netd, its restarts) holds on both.
 check() {
     local name="$1" SERIAL="$2" nic
@@ -1084,7 +1083,7 @@ check() {
         echo "PASS: virtio-blk delivered $bk_count MSI-X interrupts, $bk_waited requests waited for theirs, same data as polled"
     fi
     # QEMU's default write-back disk offers VIRTIO_BLK_F_FLUSH: the driver
-    # takes it, and a VIRTIO_BLK_T_FLUSH request completes (AGAST #6089).
+    # takes it, and a VIRTIO_BLK_T_FLUSH request completes.
     if ! grep -aq "\[virtio-blk\] Device 0 caches writes; flushes them on request" "$SERIAL"; then
         grep -a "\[virtio-blk\]" "$SERIAL" | head -5
         echo "FAIL: virtio-blk did not negotiate VIRTIO_BLK_F_FLUSH"
@@ -1104,7 +1103,7 @@ check() {
         rc=1
     fi
     if [ "$name" = pc ]; then
-        # The in-kernel owner sleeps on the RX vector (AGAST #3631)
+        # The in-kernel owner sleeps on the RX vector
         nrx=$(grep -aoE "\[msix\] virtio-net rx waits: [0-9]+, halted: [0-9]+" "$SERIAL" | tail -1)
         nrx_waits=$(echo "$nrx" | sed -nE 's/.*rx waits: ([0-9]+),.*/\1/p')
         nrx_halts=$(echo "$nrx" | sed -nE 's/.*halted: ([0-9]+)$/\1/p')
@@ -1121,7 +1120,7 @@ check() {
             echo "PASS: virtio-net RX waited on its vector $nrx_waits times, halted $nrx_halts"
         fi
         # QEMU's pc machine has no MCFG: PCI stays on port I/O, segment 0 only
-        # (AGAST #4582; tools/test_irq_dest_boot.sh boots q35 through ECAM).
+        # (tools/test_irq_dest_boot.sh boots q35 through ECAM).
         if grep -aqF "[pci] no MCFG: segment 0 only, port I/O" "$SERIAL"; then
             echo "PASS: no MCFG on pc: PCI config access stays on port I/O"
         else
@@ -1129,7 +1128,7 @@ check() {
             echo "FAIL: no \"[pci] no MCFG: segment 0 only, port I/O\" on the pc machine"
             rc=1
         fi
-        # The in-kernel owner keeps its stack: no netd (D7, AGAST #4744)
+        # The in-kernel owner keeps its stack: no netd (D7)
         if grep -aqE "\[net\] seat -> netd" "$SERIAL"; then
             echo "FAIL: the pc machine handed the frame seat to netd: an untranslated boot spawns none"
             rc=1
@@ -1143,7 +1142,7 @@ check() {
             echo "FAIL: DMA translation on on the pc machine, which has no IOMMU"
             rc=1
         fi
-        # ... nor give the NIC a domain, nor allow a ring-1 owner (AGAST #4724)
+        # ... nor give the NIC a domain, nor allow a ring-1 owner
         if grep -aqF "[nic-dma] private domain" "$SERIAL"; then
             echo "FAIL: a private NIC DMA domain on the pc machine, which has no IOMMU"
             rc=1
@@ -1173,7 +1172,7 @@ check() {
         fi
         translated_checks "$name" "$SERIAL" "$nic"
     else
-        # The translating boot (AGAST #4723): interrupt remapping, then TE
+        # The translating boot: interrupt remapping, then TE
         # with an identity context for every requester, and the NIC's DMA
         # through it
         if grep -aq "Interrupt remapping: VT-d on" "$SERIAL"; then
@@ -1201,7 +1200,7 @@ check() {
     fi
 }
 
-# net_shell_boot: the vtd-shell boot (AGAST #4752): rzsh drives ping,
+# net_shell_boot: the vtd-shell boot; rzsh drives ping,
 # udp-send and udp-recv against /bin/netd (shell_session.py --net, which
 # prints each check). Sets rc=1 on any failure.
 net_shell_boot() {
@@ -1211,7 +1210,7 @@ net_shell_boot() {
     # The hostfwd's port is shell_session.py's to claim: it puts the port in
     # place of @PORT@ and holds it until the session ends. A port probed
     # here and released before QEMU bound it could go to another session's
-    # bind(0) in between (AGAST #5013). The guest binds the same number.
+    # bind(0) in between. The guest binds the same number.
     qemu_cmd "$name" "$esp" "$WORK/initramfs-shell.qcow2" ",hostfwd=udp:127.0.0.1:@PORT@-:@PORT@" "$nic"
     python3 "$SCRIPT_DIR/shell_session.py" --net auto "$log" "$TIMEOUT" -- "${qemu[@]}"
     src=$?
@@ -1229,7 +1228,7 @@ net_shell_boot() {
         rc=1
     fi
     pml4_free_check "$log"
-    # The e1000e boot's netd ran its e1000e library (AGAST #4893).
+    # The e1000e boot's netd ran its e1000e library.
     if [ "$nic" = e1000e ]; then
         if grep -aqF "[e1000e] up: MAC published" "$log"; then
             echo "PASS: $name: netd's e1000e library drove the NIC"
@@ -1238,8 +1237,7 @@ net_shell_boot() {
             rc=1
         fi
     fi
-    # The e1000e-msi-shell boot's NIC is on MSI in the X99's APIC mode
-    # (AGAST #4895).
+    # The e1000e-msi-shell boot's NIC is on MSI in the X99's APIC mode.
     case "$name" in e1000e-msi*) msi_checks "$log" ;; esac
     # This boot's own netd: the vtd boot's pid is not this one's.
     ring1_pid=$(grep -aoE "\[net-ring1\] /bin/netd pid [0-9]+ parked" "$log" | head -1 | sed -nE 's/.*pid ([0-9]+) parked.*/\1/p')

@@ -1,5 +1,5 @@
 #!/bin/bash
-# DNS on Harland, end to end (AGAST #5133, docs/DNS.md): boot on fakelan's
+# DNS on Harland, end to end (docs/DNS.md): boot on fakelan's
 # hermetic LAN and exercise the resolver a user sees.
 #
 # fakelan (projects/fakelan) is the guest's whole network: its DHCP lease
