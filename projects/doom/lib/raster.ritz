@@ -13,7 +13,7 @@ import lib.states { Frame }
 import lib.weapon { Psprite }
 import lib.sim { World }
 import lib.trig { FRAC, cos_bam, sin_bam }
-import lib.wad { Actor, Line, Offsets }
+import lib.wad { Actor, Line, Offsets, Sector }
 
 const WALL_GAP: i64 = 56
 # The psprite layer is laid out on vanilla's 320-wide screen, about the
@@ -23,10 +23,50 @@ const PSPRITE_CENTRE_X: f64 = 160.0
 const PSPRITE_CENTRE_Y: f64 = 100.0
 const MAX_DIM: i64 = 4096
 const MAX_HITS: i64 = 128
+const MAX_MASKED: i64 = 16
+# Linedef flags: the upper texture, or the lower and a one-sided wall's, hangs
+# from the other edge.
+const PEG_TOP: i64 = 8
+const PEG_BOTTOM: i64 = 16
 struct RayHit
     t: f64
     u: f64
     line: i64
+
+# A two-sided line's middle texture, seen through its opening: drawn after
+# the walls behind it, so its holes show them.
+struct MaskedMid
+    image: i64
+    y0: i64
+    y1: i64
+    dist: f64
+    along: i64
+    top_z: i64
+
+struct Rows
+    top: i64
+    bot: i64
+
+# The middle texture `mid` of two-sided `line`, in the opening between
+# `front` and `back`, clipped to `rows`; no rows when it is off screen.
+fn masked_mid(world: @World, line: Line, front: Sector, back: Sector, mid: i64, cam: @Cam, dist: f64,
+              along: i64, y_off: i64, rows: Rows) -> MaskedMid
+    let open_top: i64 = clamp_hi(front.ceil_h, back.ceil_h)
+    let open_bot: i64 = clamp_lo(front.floor_h, back.floor_h)
+    let tall: i64 = height_of(world, mid)
+    var top_z: i64 = open_top
+    if (line.flags & PEG_BOTTOM) != 0
+        top_z = open_bot + tall
+    top_z += y_off
+    let y0: i64 = clamp_lo(clamp_lo(rows.top, proj_y(open_top, cam, dist)), proj_y(top_z, cam, dist))
+    let y1: i64 = clamp_hi(clamp_hi(rows.bot, proj_y(open_bot, cam, dist)), proj_y(top_z - tall, cam, dist))
+    MaskedMid { image: mid, y0: y0, y1: y1, dist: dist, along: along, top_z: top_z }
+
+# Rows of picture `image`; 0 when there is none.
+fn height_of(world: @World, image: i64) -> i64
+    if image < 0 or image >= world.images.len
+        return 0
+    world.images[image].height
 
 fn name_starts(n: [8]u8, text: StrView) -> bool
     if text.len > 8
@@ -253,7 +293,8 @@ fn column_hits(world: @World, grid: @Grid, stamp: @&Vec<i64>, mark: i64, hits: @
 # Front sector floor and ceiling, then the wall or the lips, and the sector
 # the ray enters. `clip_top` and `clip_bot` shrink to the opening.
 fn walk_hits(world: @World, pics: @Pics, cam: @Cam, col: @&Column, flats: @&FlatRows, cam_x: f64,
-             hits: @Vec<RayHit>, sector0: i64) -> f64
+             hits: @Vec<RayHit>, masked: @&Vec<MaskedMid>, sector0: i64) -> f64
+    masked.clear()
     var clip_top: i64 = 0
     var clip_bot: i64 = col.height
     var sector: i64 = sector0
@@ -282,12 +323,22 @@ fn walk_hits(world: @World, pics: @Pics, cam: @Cam, col: @&Column, flats: @&Flat
                 y1 = a.y
                 x2 = b.x
                 y2 = b.y
-            let along: i64 = along_of(hit.u, x1, y1, x2, y2)
+            var x_off: i64 = 0
+            var y_off: i64 = 0
+            if side >= 0 and side < world.sides.len
+                x_off = world.sides.get(side).x_off
+                y_off = world.sides.get(side).y_off
+            let from_v1: bool = side == line.side0
+            let u: f64 = if from_v1 then hit.u else 1.0 - hit.u
+            let along: i64 = x_off + along_of(u, x1, y1, x2, y2)
             if occludes(world, line)
                 let wall_top: i64 = clamp_lo(y_ceil, clip_top)
                 let wall_bot: i64 = clamp_hi(y_floor, clip_bot)
-                col.paint_wall(cam, wall_top, wall_bot, world, solid_image(pics, side), hit.t,
-                               along, front.ceil_h)
+                let image: i64 = solid_image(pics, side)
+                var top_z: i64 = front.ceil_h
+                if line.side1 < 0 and (line.flags & PEG_BOTTOM) != 0
+                    top_z = front.floor_h + height_of(world, image)
+                col.paint_wall(cam, wall_top, wall_bot, world, image, hit.t, along, top_z + y_off)
                 solid = hit.t
                 clip_top = clip_bot
             else
@@ -298,12 +349,24 @@ fn walk_hits(world: @World, pics: @Pics, cam: @Cam, col: @&Column, flats: @&Flat
                     let y_back_floor: i64 = proj_y(back.floor_h, cam, hit.t)
                     let up_top: i64 = clamp_lo(y_ceil, clip_top)
                     let up_bot: i64 = clamp_hi(y_back_ceil, clip_bot)
-                    col.paint_wall(cam, up_top, up_bot, world, id_at(@pics.upper, side), hit.t,
-                                   along, front.ceil_h)
+                    let upper: i64 = id_at(@pics.upper, side)
+                    var upper_z: i64 = back.ceil_h + height_of(world, upper)
+                    if (line.flags & PEG_TOP) != 0
+                        upper_z = front.ceil_h
+                    col.paint_wall(cam, up_top, up_bot, world, upper, hit.t, along, upper_z + y_off)
                     let lo_top: i64 = clamp_lo(y_back_floor, clip_top)
                     let lo_bot: i64 = clamp_hi(y_floor, clip_bot)
-                    col.paint_wall(cam, lo_top, lo_bot, world, id_at(@pics.lower, side), hit.t,
-                                   along, back.ceil_h)
+                    var lower_z: i64 = back.floor_h
+                    if (line.flags & PEG_BOTTOM) != 0
+                        lower_z = front.ceil_h
+                    let lower: i64 = id_at(@pics.lower, side)
+                    col.paint_wall(cam, lo_top, lo_bot, world, lower, hit.t, along, lower_z + y_off)
+                    let mid: i64 = id_at(@pics.mid, side)
+                    if mid >= 0 and masked.len < MAX_MASKED
+                        let rows: Rows = Rows { top: clip_top, bot: clip_bot }
+                        let wall: MaskedMid = masked_mid(world, line, front, back, mid, cam, hit.t, along, y_off, rows)
+                        if wall.y0 < wall.y1 and not masked.push(wall)
+                            masked.clear()
                     if y_back_ceil > clip_top
                         clip_top = y_back_ceil
                     if y_back_floor < clip_bot
@@ -319,6 +382,11 @@ fn walk_hits(world: @World, pics: @Pics, cam: @Cam, col: @&Column, flats: @&Flat
                        rest.ceil_h, Surface.Ceiling)
         col.paint_flat(flats, cam, cam_x, clip_top, clip_bot, world, id_at(@pics.floor, sector),
                        rest.floor_h, Surface.Floor)
+    var m: i64 = masked.len
+    while m > 0
+        m -= 1
+        let wall: MaskedMid = masked.get(m)
+        col.paint_wall(cam, wall.y0, wall.y1, world, wall.image, wall.dist, wall.along, wall.top_z)
     solid
 
 # The picture `actor` shows an eye `dx`, `dy` map units from it: its frame
@@ -392,6 +460,7 @@ fn draw_world(world: @World, scene: @Scene, color: Span<u8>, width: i64, height:
     var stamp: Vec<i64> = vec_zeroed<i64>(world.lines.len)
     var solid: Vec<f64> = vec_with_cap<f64>(width)
     var hits: Vec<RayHit> = vec_with_cap<RayHit>(MAX_HITS)
+    var masked: Vec<MaskedMid> = vec_with_cap<MaskedMid>(MAX_MASKED)
     var painted: Vec<i64> = vec_zeroed<i64>(height)
     var flats: FlatRows = FlatRows.new(height, @cam)
     if not flats.whole()
@@ -406,7 +475,7 @@ fn draw_world(world: @World, scene: @Scene, color: Span<u8>, width: i64, height:
         var col: Column = Column.new(color, span_from_vec<i64>(@painted), x, width, height)
         if not col.fits()
             return false
-        let dist: f64 = walk_hits(world, @scene.pics, @cam, @&col, @&flats, cam_x, @hits, sector)
+        let dist: f64 = walk_hits(world, @scene.pics, @cam, @&col, @&flats, cam_x, @hits, @&masked, sector)
         col.black_out_holes()
         if not solid.push(dist)
             return false
