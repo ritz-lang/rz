@@ -6,7 +6,9 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 
+import lib.damage { ArmorClass, Skill, take_blow }
 import lib.input { Command }
+import lib.missile { SHOT_RADIUS, Shot, shot_aimed }
 import lib.motion { Momentum }
 import lib.patch { Patch }
 import lib.rng { rng_at }
@@ -18,6 +20,7 @@ import lib.weapon { Psprite, Weapon, WeaponAct }
 import lib.wad
 
 const PLAYER_RADIUS: f64 = 16.0
+const PLAYER_REACH: i64 = 16
 const PLAYER_HEIGHT: i64 = 56
 const MAX_STEP: i64 = 24
 const GRAVITY: i64 = FRAC
@@ -111,6 +114,8 @@ struct Player
     angle: u32
     health: i64
     armor: i64
+    armor_class: ArmorClass
+    struck: bool                # hurt in the tic that just ran
     bullets: i64
     shells: i64
     shotgun: bool
@@ -139,6 +144,8 @@ pub struct World
     hud: Vec<Patch>             # the status bar's pictures
     sounds: Vec<SoundLump>      # the wad's sound effects, for the mixer
     noises: Noises              # the sounds the last tic made
+    shots: Vec<Shot>            # fireballs in flight
+    skill: Skill
     palette: Vec<u8>
     doors: Vec<Door>
     base_lines: Vec<Line>
@@ -305,6 +312,8 @@ fn fresh_player(x: i64, y: i64, angle: u32, floor: i64) -> Player
         angle: angle,
         health: 100,
         armor: 0,
+        armor_class: ArmorClass.None,
+        struck: false,
         bullets: 50,
         shells: 0,
         shotgun: false,
@@ -346,6 +355,8 @@ fn world_from_loaded(src: Loaded) -> Result<World, WadError>
         hud: src.hud,
         sounds: src.sounds,
         noises: Noises.new(),
+        shots: vec_new<Shot>(),
+        skill: Skill.Medium,
         palette: src.palette,
         doors: doors,
         base_lines: base_lines,
@@ -407,6 +418,20 @@ impl World
 
     pub fn armor(self: @World) -> i64
         self.player.armor
+
+    # Put on a fresh suit of armor of `class`.
+    pub fn wear(self: @&World, class: ArmorClass)
+        self.player.armor_class = class
+        self.player.armor = class.points()
+
+    pub fn set_skill(self: @&World, skill: Skill)
+        self.skill = skill
+
+    pub fn shot_count(self: @World) -> i64
+        self.shots.len
+
+    pub fn shot_at(self: @World, index: i64) -> Shot
+        self.shots.get(index)
 
     pub fn bullets(self: @World) -> i64
         self.player.bullets
@@ -614,7 +639,8 @@ impl World
         self.use_down = cmd.use
         self.move_psprites(cmd.fire)
         self.level_tics += 1
-        let unhurt: i64 = self.player.health
+        self.player.struck = false
+        self.fly_shots()
         self.think_monsters()
         self.animate_monsters()
         if self.player.health <= 0
@@ -622,7 +648,7 @@ impl World
             self.deaths += 1
             self.outcome = Outcome.Dead
             self.player_noise(Sfx.PlayerDeath)
-        else if self.player.health < unhurt
+        else if self.player.struck
             self.player_noise(Sfx.PlayerPain)
 
     # P_ZMovement for the player: gravity pulls the feet down to the floor of
@@ -969,7 +995,7 @@ impl World
     # P_DamageMobj: death, or the pain chance, and waking the monster that
     # was shot. Pain cuts short whatever the monster was doing, and it
     # chases when the pain frames end.
-    fn damage_monster(self: @&World, index: i64, damage: i64)
+    pub fn damage_monster(self: @&World, index: i64, damage: i64)
         var m = self.monsters.get(index)
         let species: Species = m.kind.breed().species()
         m.health -= damage
@@ -1139,12 +1165,14 @@ impl World
         self.monsters.set(index, m)
 
     # The firing frame: the shot is aimed at the player where it stands
-    # now (A_FaceTarget runs first), so only the spread can miss.
+    # now (A_FaceTarget runs first), so only the spread can miss. An imp
+    # claws inside CLAW_RANGE2 and throws a fireball beyond it.
     fn attack(self: @&World, index: i64)
         var m = self.monsters.get(index)
         m.stance = Stance.Recover
         m.tics = if m.kind == ActorKind.Zombie then ZOMBIE_RECOVER_TICS else IMP_RECOVER_TICS
         m.move_count = 0
+        m.angle = self.angle_to_player(m)
         self.monsters.set(index, m)
         let px: f64 = map_of(self.player.x)
         let py: f64 = map_of(self.player.y)
@@ -1152,22 +1180,44 @@ impl World
         let my: f64 = map_of(m.y)
         let dx: f64 = px - mx
         let dy: f64 = py - my
-        var hurt: i64 = 0
         if m.kind == ActorKind.Zombie
             let spread: i64 = self.p_random() - self.p_random()
-            hurt = ((self.p_random() % 5) + 1) * 3
-            if not shot_lands(dx, dy, spread) or not self.los_clear(mx, my, px, py)
-                hurt = 0
+            let hurt: i64 = ((self.p_random() % 5) + 1) * 3
+            if shot_lands(dx, dy, spread) and self.los_clear(mx, my, px, py)
+                self.hurt_player(index, hurt)
+        else if dx * dx + dy * dy < CLAW_RANGE2
+            let hurt: i64 = ((self.p_random() % 8) + 1) * 3
+            if self.los_clear(mx, my, px, py)
+                self.hurt_player(index, hurt)
         else
-            hurt = ((self.p_random() % 8) + 1) * 3
-            if not self.los_clear(mx, my, px, py)
-                hurt = 0
-        if hurt > 0
-            self.player.health -= hurt
-            self.player.attacker = Some(index)
-            self.player.damage_count += hurt
-            if self.player.damage_count > MAX_DAMAGE_COUNT
-                self.player.damage_count = MAX_DAMAGE_COUNT
+            self.shots.push(shot_aimed(m.x, m.y, m.angle, index))
+
+    # P_DamageMobj on the player: the skill level and the armor take their
+    # share, the rest comes off the health.
+    fn hurt_player(self: @&World, attacker: i64, damage: i64)
+        let blow = take_blow(self.skill, self.player.armor_class, self.player.armor, damage)
+        self.player.armor = blow.armor
+        self.player.armor_class = blow.class
+        self.player.health -= blow.health
+        self.player.attacker = Some(attacker)
+        self.player.struck = true
+        self.player.damage_count += blow.health
+        if self.player.damage_count > MAX_DAMAGE_COUNT
+            self.player.damage_count = MAX_DAMAGE_COUNT
+
+    # Every fireball one tic on: gone at a wall, and at the player it
+    # hurts for (P_Random() % 8 + 1) * 3.
+    fn fly_shots(self: @&World)
+        var kept: Vec<Shot> = vec_new<Shot>()
+        for i in 0..self.shots.len
+            let shot: Shot = self.shots.get(i).flown()
+            if self.point_hits_wall(map_of(shot.x), map_of(shot.y), SHOT_RADIUS as f64)
+                continue
+            if shot.touches(self.player.x, self.player.y, PLAYER_REACH)
+                self.hurt_player(shot.owner, ((self.p_random() % 8) + 1) * 3)
+                continue
+            kept.push(shot)
+        self.shots = kept
 
     # P_NewChaseDir: head for the player, along the diagonal or either
     # axis, and hold the heading for up to sixteen chase calls.
@@ -1257,6 +1307,7 @@ impl World
         self.rng_i = 0
         self.cry_i = 0
         self.noises.clear()
+        self.shots.clear()
         self.outcome = Outcome.Playing
         restore<Line>(@&self.lines, @self.base_lines)
         restore<Sector>(@&self.sectors, @self.base_sectors)
