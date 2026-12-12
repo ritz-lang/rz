@@ -4690,6 +4690,7 @@ fn dial(addrs: [SocketAddr]) -> Result<Socket, DialError>
 | `he.with_timeout(ms)` | `fn(timeout_ms: i64) -> HappyEyeballs` | Bound the whole race |
 | `he.connect(addrs)` | `fn(addrs: [SocketAddr]) -> Result<Socket, DialError>` | A blocking socket to the winner; `Err(NoAddresses)`, `Err(TimedOut)`, `Err(Failed(last errno))` or `Err(Poll(errno))` |
 | `e.message()` | `fn() -> StrView` | A `DialError` in words |
+| `e.errno()` | `fn() -> Errno` | A `DialError` as one errno: `Failed`/`Poll` carry theirs, `TimedOut` is `TimedOut`, `NoAddresses` is `Inval` |
 
 ---
 
