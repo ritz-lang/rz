@@ -1,34 +1,23 @@
-# greeter/core: the greeter's picture and its login form.
+# greeter/core: the greeter's login form: what it asks for, what has been
+# typed, and what its one field says.
 #
-# The splash with its filling bar, and the login with one field under it,
-# are the session's own screens (`session.desk`): the greeter shows exactly
-# what the single-process session shows, at whatever size prismd configures.
-# Three things differ. The field asks for a name before the password. The
-# greeter never checks a password itself: it hands the typed name and
-# password to app.ritz, which asks authd, and acts on the answer. And it
-# paints into a canvas it keeps, then copies the canvas into
-# whichever granted buffer is idle, because the buffers take turns and a
-# paint only redraws what changed since the last one. The canvas records
-# where each paint wrote, so a key copies and damages the field, not the
-# screen.
+# The field asks for a name, then for that name's password. The greeter
+# never checks a password itself: app.ritz hands the typed name and
+# password to authd and gives the form authd's answer. The password lives
+# in a `Secret`, wiped at every answer, and the form only ever shows it
+# as one mask per byte.
 
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
-import backend.scanout { RamFrame, TrackedFrame }
-import session.desk { DENIED, Echo, LoginOutcome, NAME_PROMPT, Phase, Session, THROTTLED }
-import session.desk { UNAVAILABLE }
-import session.desk { session_paint }
-import term.font { ScreenFaces }
-import term.render { Surface }
-import types.picture { Picture }
-import types.rect { Rect }
+import auth.secret { Secret }
+import session.desk { DENIED, NAME_PROMPT, THROTTLED, UNAVAILABLE }
 
-# What one typed byte did.
-pub enum KeyOutcome
-    Ignored     # the splash is up, or the byte types nothing
-    Redraw      # the field changed
-    Submit      # Enter at the password: the name and password want checking
+# What the field shows in place of each typed password byte, as many as a
+# secret holds.
+const MASKS: StrView = "********************************"
+const FIRST_PRINTABLE: u32 = 0x20
+const LAST_PRINTABLE: u32 = 0x7E
 
 # What authd answered a login.
 pub enum LoginAnswer
@@ -37,152 +26,125 @@ pub enum LoginAnswer
     Throttled       # too many failures: no password was tried
     Unavailable     # authd could not start the session
 
+# What Enter did.
+pub enum Entry
+    Ignored         # nothing was typed
+    Asked           # a name was taken: the field asks for its password
+    Submit          # the name and password want checking
+
+# What authd's answer did to the form.
+pub enum Verdict
+    Opened          # someone logged in
+    Denied          # the field says why, and asks for a name again
+
+# How the field's text is drawn.
+pub enum Look
+    Prompt          # what it asks for, dimmed: nothing is typed yet
+    Refusal         # why the last login failed
+    Typed           # what was typed, or its masks
+
+# The field's text and how it is drawn, viewing the form.
+pub struct FieldText
+    text: StrView
+    look: Look
+
 # What the field is asking for.
 enum Ask
     Name
     Password
 
-# The greeter one fullscreen layer surface shows.
+# What the empty field says until the first key.
+enum Note
+    Asking          # the prompt
+    Refused(StrView)
+
+# The login form.
 pub struct Greeter
-    screen: Session         # the splash, the login and its field
-    canvas: TrackedFrame    # the last painted frame; empty before the first paint
-    progress: i64           # the bar's last step, so an unchanged one paints nothing
-    dirty: bool             # the canvas is behind the screen
     asking: Ask
     name: String            # the name typed at the first step
+    typed: Secret           # what the field holds: the name, then the password
+    note: Note
+    prompt: String          # what the field asks for
 
 impl Greeter
-    # A greeter showing the splash over `splash` on a width-by-height surface,
-    # its text in `faces`, whose MonoFont must outlive it. Nothing is scaled
-    # or allocated at that size until the first paint, so a configure to
-    # another size before it costs nothing.
-    pub fn new(splash: Picture, width: i64, height: i64, faces: ScreenFaces) -> Greeter
-        let screen: Session = Session.with_splash(width, height, splash, faces)
+    # A form asking for a name.
+    pub fn new() -> Greeter
         Greeter {
-            screen: screen,
-            canvas: TrackedFrame.new(0, 0),
-            progress: 0,
-            dirty: true,
             asking: Ask.Name,
             name: string_new(),
+            typed: Secret.new(),
+            note: Note.Asking,
+            prompt: string_from(NAME_PROMPT)
         }
 
-    pub fn width(self: @Greeter) -> i64
-        self.screen.width
+    # Types codepoint `c`; the field stops showing a refusal. False, and
+    # nothing typed, for a codepoint that is not printable ASCII or that
+    # would overfill the field.
+    pub fn type_char(self: @&Greeter, c: u32) -> bool
+        if c < FIRST_PRINTABLE or c > LAST_PRINTABLE
+            return false
+        if not self.typed.push(c as u8)
+            return false
+        self.note = Note.Asking
+        true
 
-    pub fn height(self: @Greeter) -> i64
-        self.screen.height
-
-    pub fn phase(self: @Greeter) -> Phase
-        self.screen.phase()
-
-    # Refit the greeter to a width-by-height surface; the next paint draws
-    # the whole frame. The typed password is kept.
-    pub fn configure(self: @&Greeter, width: i64, height: i64)
-        self.screen.resize(width, height)
-        self.dirty = true
-
-    # Fill the splash's bar to `done` of `total`.
-    pub fn set_progress(self: @&Greeter, done: i64, total: i64)
-        if done == self.progress
-            return
-        self.progress = done
-        self.screen.set_progress(done, total)
-        self.dirty = true
-
-    # Leave the splash for the login form, which asks for a name.
-    pub fn show_login(self: @&Greeter)
-        if self.screen.phase() == Phase.Splash
-            self.screen.finish_startup()
-            self.screen.ask(NAME_PROMPT, Echo.Shown)
-            self.dirty = true
-
-    # One byte typed on the greeter's surface. Keys pressed during the splash
-    # type nothing, so none of them reaches the password.
-    pub fn key(self: @&Greeter, b: u8) -> KeyOutcome
-        match self.screen.phase()
-            Phase.Login => pass
-            Phase.Splash => return KeyOutcome.Ignored
-            Phase.Terminal => return KeyOutcome.Ignored
-        if b == '\r' or b == '\n'
-            return self.enter()
-        self.screen.type_byte(b)
-        self.dirty = true
-        KeyOutcome.Redraw
+    # Rubs out the last byte typed; false when there is none.
+    pub fn erase(self: @&Greeter) -> bool
+        self.typed.pop()
 
     # Enter: a typed name moves on to its password, and a password is ready
     # for checking. An empty name is no name.
-    fn enter(self: @&Greeter) -> KeyOutcome
+    pub fn enter(self: @&Greeter) -> Entry
         match self.asking
-            Password => KeyOutcome.Submit
+            Password => Entry.Submit
             Name =>
-                let typed: StrView = self.screen.typed_password()
-                if typed.is_empty()
-                    return KeyOutcome.Ignored
-                self.name = string_from(typed)
-                var prompt: String = string_new()
-                format_into(@&prompt, "password for {typed}")
-                self.screen.ask(prompt.as_view(), Echo.Masked)
+                if self.typed.len() == 0
+                    return Entry.Ignored
+                self.name = string_from(self.typed.view())
+                self.prompt = string_new()
+                format_into(@&self.prompt, "password for {self.name.as_view()}")
+                self.typed.wipe()
+                self.note = Note.Asking
                 self.asking = Ask.Password
-                self.dirty = true
-                KeyOutcome.Redraw
+                Entry.Asked
 
     # The name given at the first step.
     pub fn name(self: @Greeter) -> StrView
         self.name.as_view()
 
-    # The password typed so far, viewing the greeter's copy: valid until the
+    # The password typed so far, viewing the form's secret: valid until the
     # next key or `answer`, which wipes it. Empty while the name is asked.
     pub fn password(self: @Greeter) -> StrView
         match self.asking
-            Password => self.screen.typed_password()
+            Password => self.typed.view()
             Name => ""
 
-    # Act on authd's answer for the typed name and password: Opened when the
-    # session is starting, Denied with the refusal in the field otherwise,
-    # which asks for a name again. The password is wiped either way.
-    pub fn answer(self: @&Greeter, answer: LoginAnswer) -> LoginOutcome
-        self.dirty = true
+    # What the field asks for.
+    pub fn prompt(self: @Greeter) -> StrView
+        self.prompt.as_view()
+
+    # Takes authd's answer to the typed name and password. A refusal asks
+    # for a name again, saying why in the field. The password is wiped
+    # either way.
+    pub fn answer(self: @&Greeter, answer: LoginAnswer) -> Verdict
+        self.typed.wipe()
         let why: StrView = match answer
-            LoggedIn => return self.screen.answer(true)
+            LoggedIn => return Verdict.Opened
             Rejected => DENIED
             Throttled => THROTTLED
             Unavailable => UNAVAILABLE
-        self.screen.refuse(why, NAME_PROMPT, Echo.Shown)
+        self.note = Note.Refused(why)
         self.asking = Ask.Name
-        LoginOutcome.Denied
+        self.prompt = string_from(NAME_PROMPT)
+        Verdict.Denied
 
-    # Whether the canvas is behind the greeter's state.
-    pub fn needs_paint(self: @Greeter) -> bool
-        self.dirty
-
-    # Bring the canvas up to date, at the surface's size.
-    pub fn paint(self: @&Greeter)
-        if not self.canvas_fits()
-            self.canvas = TrackedFrame.new(self.screen.width, self.screen.height)
-        session_paint(@&self.screen, @&self.canvas)
-        self.dirty = false
-
-    fn canvas_fits(self: @Greeter) -> bool
-        let frame: @RamFrame = self.canvas.frame()
-        frame.width() == self.screen.width and frame.height() == self.screen.height
-
-    # The last painted frame.
-    pub fn canvas(self: @Greeter) -> @RamFrame
-        self.canvas.frame()
-
-    # The part of the canvas painted since the last call: empty when no
-    # paint wrote anything.
-    pub fn take_damage(self: @&Greeter) -> Rect
-        self.canvas.take_damage()
-
-# Copy the part `area` of `canvas` into `out`, opaque, clipped to both.
-pub fn copy_area(canvas: @RamFrame, out: @Surface, area: Rect)
-    let w: i64 = if canvas.width() < out.width() then canvas.width() else out.width()
-    let h: i64 = if canvas.height() < out.height() then canvas.height() else out.height()
-    let clip: Rect = area.intersection(Rect.new(0, 0, w as u32, h as u32))
-    let left: i64 = clip.x as i64
-    let right: i64 = clip.right() as i64
-    for y in clip.y as i64..clip.bottom() as i64
-        let row: [u32] = canvas.row(y)
-        out.put_opaque_row(left, y, row[left..right])
+    # What the field shows: the prompt or the refusal until a key is typed,
+    # then the name as typed or one mask per password byte.
+    pub fn field(self: @Greeter) -> FieldText
+        if self.typed.len() == 0
+            return match self.note
+                Asking => FieldText { text: self.prompt.as_view(), look: Look.Prompt }
+                Refused(why) => FieldText { text: why, look: Look.Refusal }
+        match self.asking
+            Name => FieldText { text: self.typed.view(), look: Look.Typed }
+            Password => FieldText { text: MASKS.take(self.typed.len()), look: Look.Typed }

@@ -18,9 +18,10 @@ import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.span { span_from_vec }
 import ritzlib.strview { StrView }
-import ritzlib.time { duration_ms }
+import ritzlib.time { Duration, duration_ms }
 
 import apphost.surface { Area, copy_into, draw, logical_size }
+import imaging.image { Image }
 import iris.core.raster { GlyphSource }
 import iris.core.theme { Theme }
 import iris.ui.app { App, Effect, Request }
@@ -57,6 +58,7 @@ pub struct Host<A, M, D, G>
     display: D
     ui: Ui<M, G>
     theme: Theme
+    images: Vec<Image>          # what the app's image nodes index
     pixels: Vec<u8>             # the frame, tight rows of premultiplied RGBA
     width: i64                  # physical pixels
     height: i64
@@ -77,6 +79,7 @@ impl<A: App<M>, M, D: DisplayPort, G: GlyphSource> Host<A, M, D, G>
             display: display,
             ui: ui,
             theme: theme,
+            images: vec_new<Image>(),
             pixels: vec_zeroed<u8>(width * height * TIGHT_BYTES_PER_PIXEL),
             width: width,
             height: height,
@@ -88,9 +91,28 @@ impl<A: App<M>, M, D: DisplayPort, G: GlyphSource> Host<A, M, D, G>
     pub fn display(self: @Host<A, M, D, G>) -> @D
         @self.display
 
+    # The display, for a caller that speaks to it outside the app's turns.
+    pub fn display_mut(self: @&Host<A, M, D, G>) -> @&D
+        @&self.display
+
     # The app, as its updates have left it.
     pub fn app(self: @Host<A, M, D, G>) -> @A
         @self.app
+
+    # The surface's size in physical pixels, as the last Configure gave it.
+    pub fn size(self: @Host<A, M, D, G>) -> Size
+        Size.new(self.width as u32, self.height as u32)
+
+    # The surface's scale, as the last Configure gave it.
+    pub fn scale(self: @Host<A, M, D, G>) -> f32
+        self.scale as f32
+
+    # Gives the app's image nodes `images` to index, in place of the ones
+    # they had. A node shows an image's new pixels once its placement's
+    # revision changes.
+    pub fn show_images(self: @&Host<A, M, D, G>, images: Vec<Image>)
+        self.images = images
+        self.dirty = true
 
     # Maps the app: sends its size hint, then the first frame. The surface
     # appears at that commit, by which time the window manager has the hint.
@@ -105,7 +127,14 @@ impl<A: App<M>, M, D: DisplayPort, G: GlyphSource> Host<A, M, D, G>
 
     # Applies one display event, then commits a frame if the app has one.
     pub fn handle(self: @&Host<A, M, D, G>, event: DisplayEvent) -> HostStep
-        let step: HostStep = match event
+        match self.apply(event)
+            HostStep.Exit => HostStep.Exit
+            HostStep.Continue => self.present()
+
+    # Applies one display event and commits nothing: a caller that changes
+    # the app or its images after the event presents when it is done.
+    pub fn apply(self: @&Host<A, M, D, G>, event: DisplayEvent) -> HostStep
+        match event
             DisplayEvent.Configure(c) =>
                 self.configure(c)
                 HostStep.Continue
@@ -114,14 +143,15 @@ impl<A: App<M>, M, D: DisplayPort, G: GlyphSource> Host<A, M, D, G>
             DisplayEvent.Focus(_) => HostStep.Continue
             DisplayEvent.FrameCallback(_) => HostStep.Continue
             DisplayEvent.BufferRelease(_) => HostStep.Continue
-        match step
-            HostStep.Exit => HostStep.Exit
-            HostStep.Continue => self.present()
+
+    # The display's next event, or None when it has none waiting.
+    pub fn poll(self: @&Host<A, M, D, G>) -> Option<DisplayEvent>
+        self.display.poll()
 
     # One turn: every event the display has, then a frame if one waits.
     pub fn step(self: @&Host<A, M, D, G>) -> HostStep
         loop
-            match self.display.poll()
+            match self.poll()
                 Some(event) =>
                     match self.handle(event)
                         HostStep.Exit => return HostStep.Exit
@@ -131,7 +161,12 @@ impl<A: App<M>, M, D: DisplayPort, G: GlyphSource> Host<A, M, D, G>
 
     # Parks until the display may have an event.
     pub fn park(self: @&Host<A, M, D, G>)
-        self.display.wait(duration_ms(IDLE_MS))
+        self.park_for(duration_ms(IDLE_MS))
+
+    # Parks until the display may have an event, or `most` has passed: for
+    # an app that also follows something the display does not send.
+    pub fn park_for(self: @&Host<A, M, D, G>, most: Duration)
+        self.display.wait(most)
 
     # The surface took the size the compositor chose: lay out at it, then
     # acknowledge it.
@@ -166,7 +201,8 @@ impl<A: App<M>, M, D: DisplayPort, G: GlyphSource> Host<A, M, D, G>
             None => self.finish()
 
     # Gives the app `msg`, shows what its view is now, and carries out what
-    # its effect asks: end the app, or make a request of the host.
+    # its effect asks: end the app, or make a request of the host. A message
+    # that changes no pixel leaves no frame to commit.
     pub fn send(self: @&Host<A, M, D, G>, msg: M) -> HostStep
         let effect: Effect = self.app.update(msg)
         match effect
@@ -174,7 +210,8 @@ impl<A: App<M>, M, D: DisplayPort, G: GlyphSource> Host<A, M, D, G>
             Effect.Request(request) => self.request(request)
             Effect.None => pass
         self.ui.show(self.app.view())
-        self.dirty = true
+        if not self.ui.damage().is_empty()
+            self.dirty = true
         HostStep.Continue
 
     # An app's request of its host. Only CANCEL_CLOSE has a meaning here; the
@@ -189,14 +226,15 @@ impl<A: App<M>, M, D: DisplayPort, G: GlyphSource> Host<A, M, D, G>
 
     # Draws the frame into an idle buffer and commits it. It stays waiting
     # while the display has no buffer; a display that is gone ends the app.
-    fn present(self: @&Host<A, M, D, G>) -> HostStep
+    pub fn present(self: @&Host<A, M, D, G>) -> HostStep
         if not self.dirty
             return HostStep.Continue
         let buffer: Buffer = match self.display.acquire()
             Some(b) => b
             None => return HostStep.Continue
         let drawn: Vec<Area> = match draw(
-            @&self.ui, span_from_vec(@self.pixels), self.width, self.height, self.scale)
+            @&self.ui, span_from_vec(@self.images), span_from_vec(@self.pixels),
+            self.width, self.height, self.scale)
             Some(areas) => areas
             None => return HostStep.Continue
         if not copy_into(span_from_vec(@self.pixels), self.width, self.height, @buffer)

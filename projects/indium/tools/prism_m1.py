@@ -100,6 +100,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(FBCON_TOOLS))
 
 import fbcon_screen  # noqa: E402  (QMP, PPM, send-key)
+import prism_art  # noqa: E402  (the bar's blend)
 import prism_session  # noqa: E402  (font faces and the text decoder)
 from prism_session import (  # noqa: E402  (the login's key-to-frame budget)
     KEY_BUDGET_KVM_MS, KEY_BUDGET_TCG_MS, KEY_SHOW_TIMEOUT_S,
@@ -423,7 +424,8 @@ _ART_CACHE: "prism_session.Art | None" = None
 def _art() -> "prism_session.Art":
     global _ART_CACHE
     if _ART_CACHE is None:
-        _ART_CACHE = prism_session.Art()
+        # The greeter is an Iris app: its bar is Iris's blend over the art.
+        _ART_CACHE = prism_session.Art(blend=prism_art.over)
     return _ART_CACHE
 
 
