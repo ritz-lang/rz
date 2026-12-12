@@ -7968,15 +7968,18 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.builder.position_at_end(sink['done'])
         return self.builder.load(sink['status'])
 
-    @staticmethod
-    def _call_typed_by(call: rast.Call, fname: str) -> str | None:
+    def _call_typed_by(self, call: rast.Call, fname: str) -> str | None:
         """The fn whose return types `call`, a call of `fname`.
 
-        A print builtin is lowered ahead of any fn of its name (emitter/
-        calls.py), so that fn says nothing about it: its value is
+        A local or parameter holding a fn is called ahead of any fn of its
+        name (LANGUAGE_SPEC §4.3), so no fn types its call (None): its own
+        type does. A print builtin is lowered ahead of any fn of its name
+        (emitter/calls.py), so that fn says nothing about it: its value is
         `errno_check`'s, and format_into has none (None). Any other call is
         typed by `fname` itself.
         """
+        if isinstance(self.ritz_types.get(fname), rast.FnType):
+            return None
         args = call.args
         if fname in ('print', 'eprint'):
             return 'errno_check'
