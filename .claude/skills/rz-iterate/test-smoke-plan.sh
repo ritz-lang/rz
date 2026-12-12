@@ -487,4 +487,44 @@ out="$(bash "$SP" check "$full" "gate 4580-$other-1.log SHA=$other EXIT=0")"; rc
 out="$(bash "$SP" check "$full" "gate 4580-$h12-1.log SHA=$h12 EXIT=2")"; rc=$?
 [[ $rc -ne 0 ]] && ok "check refuses a red gate" || bad "check refuses a red gate"
 
+# 5. check: a spec-tier gate quote.  The spec tier runs the
+# specs' happy-day steps, each package's [test] spec files, and in full only
+# the packages its diff touched (FULL=, from ci_local's SPEC FULL line), so it
+# covers a diff only when every planned target is one of those.
+spec_q() { echo "gate 6109-${1:0:12}-1.log SHA=${1:0:12} TIER=spec $2 EXIT=${3:-0}"; }
+pkgsha="$(change projects/nexus/src/n.ritz)"
+eq "$(targets "$pkgsha^!")" "smoke tools-ratchets ritz1-bootstrap pkg:nexus" "(setup) a package diff"
+out="$(bash "$SP" check "$pkgsha" "$(spec_q "$pkgsha" "FULL=[nexus]")")"; rc=$?
+eq "$rc" 0 "check accepts a spec gate that ran the touched package in full"; has "$out" "^OK spec gate" "and says it was the spec tier"
+out="$(bash "$SP" check "$pkgsha" "$(spec_q "$pkgsha" "FULL=[rz nexus]")")"; rc=$?
+eq "$rc" 0 "FULL may name more packages"
+out="$(bash "$SP" check "$pkgsha" "$(spec_q "$pkgsha" "FULL=[*]")")"; rc=$?
+eq "$rc" 0 "FULL=[*], a spec gate with no base, ran every package in full"
+out="$(bash "$SP" check "$pkgsha" "$(spec_q "$pkgsha" "FULL=[]")")"; rc=$?
+[[ $rc -ne 0 ]] && has "$out" "spec gate .* does not cover pkg:nexus" "check refuses a spec gate that ran the package's spec list only" \
+    || bad "check refuses a spec gate that ran the package's spec list only (rc=$rc)"
+out="$(bash "$SP" check "$pkgsha" "$(spec_q "$pkgsha" "FULL=[nexus/sub nex]")")"; rc=$?
+[[ $rc -ne 0 ]] && ok "FULL names whole package paths, not prefixes" || bad "FULL names whole package paths, not prefixes"
+out="$(bash "$SP" check "$pkgsha" "gate 6109-x.log SHA=${pkgsha:0:12} TIER=spec EXIT=0")"; rc=$?
+[[ $rc -ne 0 ]] && has "$out" "not a smoke quote" "a spec gate quote must say what ran in full" \
+    || bad "a spec gate quote must say what ran in full (rc=$rc)"
+out="$(bash "$SP" check "$pkgsha" "$(spec_q "$pkgsha" "FULL=[nexus]" 1)")"; rc=$?
+[[ $rc -ne 0 ]] && ok "check refuses a red spec gate" || bad "check refuses a red spec gate"
+out="$(bash "$SP" check "$pkgsha" "$(spec_q "$other" "FULL=[nexus]")")"; rc=$?
+[[ $rc -ne 0 ]] && has "$out" "not ${pkgsha:0:12}" "check refuses a spec gate for another SHA" || bad "check refuses a spec gate for another SHA"
+out="$(bash "$SP" check "$pkgsha" "gate 6109-x.log SHA=${pkgsha:0:12} TIER=train EXIT=0")"; rc=$?
+eq "$rc" 0 "a train-tier gate is a full gate"
+out="$(bash "$SP" check "$pkgsha" "gate 6109-x.log SHA=${pkgsha:0:12} TIER=release EXIT=0")"; rc=$?
+eq "$rc" 0 "and so is a release-tier one"
+# Targets the spec tier never runs: a skill's tests, a language diff's
+# parity sweep, the full ritz0 suite.
+sksha="$(change .claude/skills/rz-iterate/train.sh)"
+out="$(bash "$SP" check "$sksha" "$(spec_q "$sksha" "FULL=[*]")")"; rc=$?
+[[ $rc -ne 0 ]] && has "$out" "does not cover skill:rz-iterate" "check refuses a spec gate for a skill diff" \
+    || bad "check refuses a spec gate for a skill diff (rc=$rc)"
+ritz0sha="$(change projects/ritz/ritz0/x.py)"
+out="$(bash "$SP" check "$ritz0sha" "$(spec_q "$ritz0sha" "FULL=[*]")")"; rc=$?
+[[ $rc -ne 0 ]] && has "$out" "does not cover suite-count unit matrix build-all-ritz1" "check refuses a spec gate for a compiler diff" \
+    || bad "check refuses a spec gate for a compiler diff (rc=$rc)"
+
 echo; [[ $fails -eq 0 ]] && echo "all passed" || { echo "$fails failed"; exit 1; }

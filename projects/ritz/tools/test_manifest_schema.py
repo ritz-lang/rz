@@ -28,8 +28,10 @@ import pytest
 RITZ = Path(__file__).resolve().parents[1]
 REPO = RITZ.parents[1]
 sys.path.insert(0, str(RITZ))
+sys.path.insert(0, str(RITZ / "tools"))
 
 import manifest
+from case_table import assert_rows
 
 pytestmark = pytest.mark.unit
 
@@ -98,7 +100,48 @@ def test_every_test_sources_dir_exists():
             if not (f.parent / rel).is_dir():
                 missing.append(f"{f.relative_to(REPO)}: [test] sources "
                                f"names '{rel}', which is not a directory")
+        # And each `[test] spec` entry is one of the package's test files, so
+        # every committed package's spec tier can run.
+        try:
+            manifest.spec_test_files(f.parent, manifest.load(f))
+        except manifest.SpecTestError as e:
+            missing.append(f"{f.relative_to(REPO)}: {e}")
     assert not missing, "\n".join(missing)
+
+
+def _spec_package(tmp_path: Path, spec: str) -> tuple[Path, dict]:
+    tmp_path.mkdir()
+    (tmp_path / "test").mkdir()
+    for name in ("a.ritz", "b.ritz"):
+        (tmp_path / "test" / name).write_text("[[test]]\nfn t() -> i32\n    0\n")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "m.ritz").write_text("[[test]]\nfn t() -> i32\n    0\n")
+    text = f'[package]\nname = "x"\n{spec}'
+    (tmp_path / "ritz.toml").write_text(text)
+    return tmp_path, manifest.load(tmp_path / "ritz.toml")
+
+
+def test_spec_test_files_selects_the_listed_test_files(tmp_path):
+    """`[test] spec`: the listed files in discovery order, None without a
+    list, and a listed file that is not a test (renamed, deleted) names it."""
+    def row(spec: str, want) -> None:
+        pkg, config = _spec_package(tmp_path / str(len(list(tmp_path.iterdir()))), spec)
+        if isinstance(want, str):
+            with pytest.raises(manifest.SpecTestError, match=want):
+                manifest.spec_test_files(pkg, config)
+        else:
+            got = manifest.spec_test_files(pkg, config)
+            assert got == (None if want is None else [pkg / w for w in want])
+
+    assert_rows(row, [
+        ("discovery order", ('[test]\nspec = ["test/b.ritz", "src/m.ritz"]\n',
+                             ["src/m.ritz", "test/b.ritz"])),
+        ("no list", ("", None)),
+        ("not a test", ('[test]\nspec = ["test/a.ritz", "test/renamed.ritz"]\n',
+                        "test/renamed.ritz")),
+    ])
+    err = _error(PKG + '[test]\nspec = "test/a.ritz"\n')
+    assert "'test.spec' must be a string list" in str(err)
 
 
 @pytest.mark.parametrize("name", sorted(manifest.SCHEMAS))
@@ -217,6 +260,30 @@ def test_rz_list_shows_the_identity_keys(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "Workspace: wsname 9.8.7" in out and "wsdesc" in out, out
     assert "1.2.3" in out and "pdesc" in out, out
+
+
+def test_rz0_spec_sweep_runs_the_full_packages_in_full(monkeypatch, capsys):
+    """rz0 `test --all --tier spec --full a,c`, as rz's package_tier: a and c
+    run every test, b its spec list; a single project keeps its tier."""
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("rz_cli_6109", str(REPO / "rz0"))
+    rz = importlib.util.module_from_spec(
+        importlib.util.spec_from_loader("rz_cli_6109", loader))
+    loader.exec_module(rz)
+    ran = {}
+    monkeypatch.setattr(rz, "discover_projects", lambda: ["a", "b", "c"])
+    monkeypatch.setattr(rz, "run_test", lambda p, a: ran.setdefault(p, a) and 0)
+    monkeypatch.setattr(rz, "_resolve_or_report", lambda p: p)
+    args = rz.build_parser().parse_args(
+        ["test", "--all", "--tier", "spec", "--full", "a,c", "-j", "4"])
+    assert rz.cmd_test(args) == 0
+    assert ran == {"a": ["--compiler", "ritz1"],
+                   "b": ["--compiler", "ritz1", "--tier", "spec"],
+                   "c": ["--compiler", "ritz1"]}
+    ran.clear()
+    assert rz.cmd_test(rz.build_parser().parse_args(["test", "b", "--tier", "spec"])) == 0
+    assert ran == {"b": ["--compiler", "ritz1", "--tier", "spec"]}
 
 
 # --- `rz build` and build.py stop at a bad manifest -------------------------

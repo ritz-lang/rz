@@ -27,8 +27,11 @@
 #   smoke <sha12> [<target> <target> ...] EXIT=<rc>
 # <sha12> is HEAD when `run` started; `run` refuses a dirty tree and
 # reports EXIT=99 if HEAD moved, as run-gate.sh does.  `check` also accepts
-# a full gate quote, `gate <log> SHA=<12> EXIT=0` (or the terminal
-# `EXIT=2 budget-only: ...` verdict), since a full gate covers any diff, and
+# a full gate quote, `gate <log> SHA=<12> [TIER=train|release] EXIT=0` (or
+# the terminal `EXIT=2 budget-only: ...` verdict), since a full gate covers
+# any diff; a spec-tier gate quote, `gate <log> SHA=<12> TIER=spec
+# FULL=[<pkg> ...] EXIT=0`, only when the spec tier ran every planned target
+# (spec_covers: a pkg: target only if FULL names it); and
 # rz's interim hand-written form of 2026-11-23, `verified
 # <t1>+<t2>+... on <base12> (unit: <N> passed, 0 failed)`: it names no SHA
 # or exit, so only its targets (and any "N failed" being 0) are checked.
@@ -496,15 +499,45 @@ cmd_run() {
     return $rc
 }
 
+# spec_covers <target> <" full ">: whether a spec-tier gate (run-gate.sh's
+# room default) ran <target>.  Its steps run smoke, both doc-example checks,
+# the tools/ suite, ritz1's build, ritzlib under ritz1_bootstrap and ritz1 and
+# `rz build --all`; tools-ratchets' other half, ritz0's in-process tests, is
+# in every train's precheck, as for a full gate quote.  ritz1-unit and the
+# matrix are compiler steps the gate leaves out when the diff does not move
+# ritz1's build closure, so the spec tier does not vouch for them.  A pkg:
+# target is covered when its package is in FULL (ci_local's SPEC FULL line:
+# the packages the gate's diff touched, `rz test --full`), or FULL is `*` (a
+# gate with no base runs every package in full).  Nothing else: no parity
+# sweep, skill test, ci: pin, ritz0 suite or builder image.
+spec_covers() {
+    case "$1" in
+        smoke|doc-examples|tools-unit|tools-ratchets|ritz1-bootstrap|ritzlib-ritz1|build-all) return 0 ;;
+        pkg:*) [[ "$2" == " * " || "$2" == *" ${1#pkg:} "* ]] ;;
+        *) return 1 ;;
+    esac
+}
+
 # cmd_check <sha> <quote...>: does the REAP quote cover <sha>?
 cmd_check() {
     [[ $# -ge 2 ]] || die "usage: $0 check <sha> <quote>"
     local sha q got want missing=() t
     sha="$(git -C "$ROOT" rev-parse -q --verify "$1^{commit}")" || { echo "REFUSED: no such commit $1"; return 1; }
     shift; q="$*"
-    if [[ "$q" =~ ^gate\ [^\ ]+\ SHA=([0-9a-f]{7,40})\ EXIT=(0|2\ budget-only:.*)$ ]]; then
+    if [[ "$q" =~ ^gate\ [^\ ]+\ SHA=([0-9a-f]{7,40})(\ TIER=(train|release))?\ EXIT=(0|2\ budget-only:.*)$ ]]; then
         [[ "$sha" == "${BASH_REMATCH[1]}"* ]] || { echo "REFUSED: gate quote is for ${BASH_REMATCH[1]}, not ${sha:0:12}"; return 1; }
         echo "OK full gate ${sha:0:12}"; return 0
+    fi
+    if [[ "$q" =~ ^gate\ [^\ ]+\ SHA=([0-9a-f]{7,40})\ TIER=spec\ FULL=\[([^]]*)\]\ EXIT=(0|2\ budget-only:.*)$ ]]; then
+        [[ "$sha" == "${BASH_REMATCH[1]}"* ]] || { echo "REFUSED: spec gate quote is for ${BASH_REMATCH[1]}, not ${sha:0:12}"; return 1; }
+        local full=" ${BASH_REMATCH[2]} "
+        want="$(plan_targets "$sha^!")"
+        while IFS= read -r t; do spec_covers "$t" "$full" || missing+=("$t"); done <<<"$want"
+        if [[ ${#missing[@]} -gt 0 ]]; then
+            echo "REFUSED: spec gate for ${sha:0:12} does not cover ${missing[*]} (FULL=[${BASH_REMATCH[2]}]; the plan: $(tr '\n' ' ' <<<"$want" | sed 's/ $//')): quote a smoke run or a train-tier gate"
+            return 1
+        fi
+        echo "OK spec gate ${sha:0:12} [$(tr '\n' ' ' <<<"$want" | sed 's/ $//')]"; return 0
     fi
     if [[ "$q" =~ ^verified\ ([a-z0-9:+_-]+)\ on\ [0-9a-f]{7,40}(\ \((.*)\))?$ ]]; then
         local tl="${BASH_REMATCH[1]}" paren="${BASH_REMATCH[3]}"

@@ -425,6 +425,35 @@ else
     echo "ok: test-all-jobs"
 fi
 
+# The spec tier at any -j: apkg runs only its `[test] spec` file, bpkg (no
+# list) only its build, so its failing file never runs, and cpkg, named by
+# --full, every file. dpkg, test-only with no list, has no build to wait on
+# and still gets its verdict. Two file runs, a build-only note each for bpkg
+# and dpkg, and a green sweep, serial or pooled.
+printf '[test]\nspec = ["test/test_one.ritz"]\n' >>"$SWEEP/projects/apkg/ritz.toml"
+mkdir -p "$SWEEP/projects/dpkg/test"
+printf '[package]\nname = "dpkg"\nversion = "0.1.0"\n[build]\ntest_only = true\n' \
+    >"$SWEEP/projects/dpkg/ritz.toml"
+printf '%s\n' '[[test]]' 'fn t() -> i32' '    0' >"$SWEEP/projects/dpkg/test/test_one.ritz"
+spec_sweep() {
+    : >"$SWEEP/s$1.spans"
+    ( cd "$SWEEP" && SWEEP_SPANS=$SWEEP/s$1.spans TMPDIR=$SWEEP/tmp "$SWEEP/bin-rz" \
+        test --all --tier spec --full cpkg -j "$1" ) >"$SWEEP/s$1.out" 2>&1
+    echo $? >"$SWEEP/s$1.rc"
+}
+spec_sweep 1
+spec_sweep 4
+for j in 1 4; do
+    if [ "$(cat "$SWEEP/s$j.rc")" != 0 ] || [ "$(wc -l <"$SWEEP/s$j.spans")" -ne 2 ] \
+        || [ "$(grep -c '^PKG PASS' "$SWEEP/s$j.out")" -ne 4 ] \
+        || [ "$(grep -c '^  spec tier: no \[test\] spec list, build only$' "$SWEEP/s$j.out")" -ne 2 ]; then
+        echo "FAIL: test-all-spec-tier: -j $j rc=$(cat "$SWEEP/s$j.rc") file runs=$(wc -l <"$SWEEP/s$j.spans") (want 0, 2): $(grep -E '^(PKG |  spec|error)' "$SWEEP/s$j.out")"
+        fails=$((fails+1))
+    else
+        echo "ok: test-all-spec-tier -j $j"
+    fi
+done
+
 # A package's test file spawns the binary its build unit produces: at -j 8 the
 # file must not start before the build finishes.
 BINWS=$TMP/binws
