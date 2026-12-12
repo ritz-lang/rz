@@ -557,8 +557,10 @@ class LayoutEmitter:
             # `%T*` (byval), exactly as in _new_function, so that a named fn
             # converts to this type without a by-value bitcast.  The byval
             # attribute itself goes on each indirect call (_fn_type_byval).
-            param_types = [ir.PointerType(t) if self._sret_struct_type(t) is not None else t
-                           for t in param_types]
+            # _fn_slot_sret_type measures a type with no body yet (a field's
+            # fn type, lowered before the enum or later struct it names).
+            param_types = [ir.PointerType(t) if self._fn_slot_sret_type(p, t) is not None else t
+                           for p, t in zip(ty.params, param_types)]
             # `-> void` is no return, not the `i8` a bare
             # `void` names elsewhere, so `fn(T) -> void` is `fn(T)`.
             ret_type = (self._ritz_type_to_llvm(ty.ret) if self._ret_is_a_value(ty.ret)
@@ -567,7 +569,8 @@ class LayoutEmitter:
             # in _new_function: `fn(i32) -> Big` is `void (%Big*, i32)*`.
             # The sret attribute and result slot come from each indirect call
             # (_fn_type_sret).
-            sret_ty = self._sret_struct_type(ret_type)
+            sret_ty = (self._fn_slot_sret_type(ty.ret, ret_type)
+                       if ret_type is not self.void else None)
             if sret_ty is not None:
                 param_types = [ir.PointerType(sret_ty), *param_types]
                 ret_type = self.void
