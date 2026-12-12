@@ -205,6 +205,47 @@ fn assert_unlocks(header: @Header, index: i64, secret: [u8])
     let expected: [32]u8 = master_bytes()
     assert mem_eq(@got[0], @expected[0], 32) == 1, "the credential unwraps the master key"
 
+# The authorization `secret` opens on `header`, through the real KDF.
+[[test_helper]]
+fn opened(header: @Header, secret: [u8]) -> Opened
+    var kdf: Argon2idKdf = Argon2idKdf {}
+    let result: Result<Opened, KeyslotError> = credential_open(@&kdf, header, secret)
+    assert result.is_ok(), "the fixture credential opens a slot"
+    result.unwrap()
+
+# The real KDF, counting every derivation and those of one watched slot.
+struct CountingKdf
+    real: Argon2idKdf
+    watched: [16]u8             # the salt of the slot whose derivations are counted
+    derivations: i64
+    watched_derivations: i64
+
+impl SlotKdf for CountingKdf
+    fn slot_kek(self: @&CountingKdf, secret: [u8],
+                slot: @Keyslot) -> Result<[32]u8, KeyslotError>
+        self.derivations += 1
+        let salt: [16]u8 = slot.salt()
+        if mem_eq(@salt[0], @self.watched[0], 16) == 1
+            self.watched_derivations += 1
+        self.real.slot_kek(secret, slot)
+
+# A counting KDF watching the slot at `index` of `header`.
+fn watching(header: @Header, index: i64) -> CountingKdf
+    CountingKdf {
+        real: Argon2idKdf {},
+        watched: header.slot(index).unwrap().salt(),
+        derivations: 0,
+        watched_derivations: 0
+    }
+
+# Another volume, its slot 0 holding "other passphrase".
+fn other_volume() -> Header
+    var uuid: [16]u8 = sample_uuid()
+    uuid[0] = 0xEE
+    let other: Header = Header.format(uuid, SECTOR, PAYLOAD,
+                                      CipherId.ChaCha20, KdfId.Argon2id).unwrap()
+    with_credential(@other, 0, @slot_template(1, 100), "other passphrase")
+
 # ============================================================================
 # Add
 # ============================================================================
@@ -215,15 +256,17 @@ fn test_keyslot_add_installs_a_key_file_and_a_recovery_code() -> i32
     let pass: Header = with_credential(@base, 0, @slot_template(1, 100),
                                        "disk passphrase")
     var dev: Device = loaded(@pass)
-    let auth: Credential = Credential.new(0, "disk passphrase")
-    let with_key: Header = match keyslot_add(@&dev, @pass, @auth,
+    var kdf: Argon2idKdf = Argon2idKdf {}
+    let auth: Opened = opened(@pass, "disk passphrase")
+    let with_key: Header = match keyslot_add(@&kdf, @&dev, @pass, @auth,
                                              @slot_template(40, 140),
                                              "key file bytes")
         Ok(updated) => updated
         Err(_) =>
             assert false, "adding a key file succeeds"
             return 1
-    let with_code: Header = match keyslot_add(@&dev, @with_key, @auth,
+    let again: Opened = opened(@with_key, "disk passphrase")
+    let with_code: Header = match keyslot_add(@&kdf, @&dev, @with_key, @again,
                                               @slot_template(80, 180),
                                               "recovery code")
         Ok(updated) => updated
@@ -244,8 +287,9 @@ fn test_keyslot_add_writes_the_next_generation() -> i32
     let pass: Header = with_credential(@base, 0, @slot_template(1, 100),
                                        "disk passphrase")
     var dev: Device = loaded(@pass)
-    let auth: Credential = Credential.new(0, "disk passphrase")
-    let added: Header = match keyslot_add(@&dev, @pass, @auth,
+    var kdf: Argon2idKdf = Argon2idKdf {}
+    let auth: Opened = opened(@pass, "disk passphrase")
+    let added: Header = match keyslot_add(@&kdf, @&dev, @pass, @auth,
                                           @slot_template(40, 140),
                                           "key file bytes")
         Ok(updated) => updated
@@ -262,19 +306,37 @@ fn test_keyslot_add_writes_the_next_generation() -> i32
     0
 
 [[test]]
-fn test_keyslot_add_refuses_a_wrong_authorizing_credential() -> i32
-    let base: Header = base_header()
-    let pass: Header = with_credential(@base, 0, @slot_template(1, 100),
+fn test_keyslot_add_refuses_an_authorization_from_another_volume() -> i32
+    let pass: Header = with_credential(@base_header(), 0, @slot_template(1, 100),
+                                       "disk passphrase")
+    let foreign: Header = other_volume()
+    var dev: Device = loaded(@pass)
+    let before: i64 = dev.writes
+    var kdf: Argon2idKdf = Argon2idKdf {}
+    let auth: Opened = opened(@foreign, "other passphrase")
+    match keyslot_add(@&kdf, @&dev, @pass, @auth,
+                      @slot_template(40, 140), "key file bytes")
+        Err(e) =>
+            assert e.message().eq("keyslot authentication failed"), "its KEK opens no slot here"
+        Ok(_) =>
+            assert false, "another volume's authorization installs nothing here"
+    assert dev.writes == before, "a refused add writes nothing"
+    0
+
+[[test]]
+fn test_keyslot_add_refuses_a_forged_authorization() -> i32
+    let pass: Header = with_credential(@base_header(), 0, @slot_template(1, 100),
                                        "disk passphrase")
     var dev: Device = loaded(@pass)
     let before: i64 = dev.writes
-    let auth: Credential = Credential.new(0, "not the passphrase")
-    match keyslot_add(@&dev, @pass, @auth,
+    var kdf: Argon2idKdf = Argon2idKdf {}
+    let forged: Opened = Opened { index: 0, kek: [0x5A; 32] }
+    match keyslot_add(@&kdf, @&dev, @pass, @forged,
                       @slot_template(40, 140), "key file bytes")
         Err(e) =>
-            assert e.message().eq("keyslot authentication failed"), "no slot is installed"
+            assert e.message().eq("keyslot authentication failed"), "a made-up KEK opens nothing"
         Ok(_) =>
-            assert false, "a wrong credential cannot add a slot"
+            assert false, "an Opened built by hand authorizes nothing"
     assert dev.writes == before, "a refused add writes nothing"
     0
 
@@ -283,8 +345,9 @@ fn test_keyslot_add_refuses_a_full_volume() -> i32
     let header: Header = full_header()
     assert header.live_keyslot_count() == MAX_KEYSLOTS, "all eight are live"
     let dev: Device = Device {}
-    let auth: Credential = Credential.new(0, "disk passphrase")
-    match keyslot_add(@&dev, @header, @auth,
+    var kdf: Argon2idKdf = Argon2idKdf {}
+    let auth: Opened = opened(@header, "disk passphrase")
+    match keyslot_add(@&kdf, @&dev, @header, @auth,
                       @slot_template(160, 200), "one credential too many")
         Err(e) =>
             assert e.message().eq("too many keyslots"), "eight is the bound"
@@ -297,13 +360,15 @@ fn test_keyslot_add_refuses_a_full_volume() -> i32
 fn test_keyslot_add_reuses_a_removed_position() -> i32
     let volume: Header = three_credential_header()
     var dev: Device = loaded(@volume)
-    let auth: Credential = Credential.new(0, "disk passphrase")
+    var kdf: Argon2idKdf = Argon2idKdf {}
+    let auth: Opened = opened(@volume, "disk passphrase")
     let removed: Header = match keyslot_remove(@&dev, @volume, @auth, 1)
         Ok(updated) => updated
         Err(_) =>
             assert false, "removing the key file succeeds"
             return 1
-    let readded: Header = match keyslot_add(@&dev, @removed, @auth,
+    let again: Opened = opened(@removed, "disk passphrase")
+    let readded: Header = match keyslot_add(@&kdf, @&dev, @removed, @again,
                                             @slot_template(200, 220),
                                             "replacement key file")
         Ok(updated) => updated
@@ -318,6 +383,25 @@ fn test_keyslot_add_reuses_a_removed_position() -> i32
     assert_unlocks(@parsed, 2, "recovery code")
     0
 
+[[test]]
+fn test_keyslot_add_derives_the_matched_slot_once() -> i32
+    let volume: Header = three_credential_header()
+    var dev: Device = loaded(@volume)
+    var kdf: CountingKdf = watching(@volume, 1)
+    let auth: Opened = match credential_open(@&kdf, @volume, "key file bytes")
+        Ok(o) => o
+        Err(_) =>
+            assert false, "the key file opens slot 1"
+            return 1
+    match keyslot_add(@&kdf, @&dev, @volume, @auth,
+                      @slot_template(200, 220), "fourth credential")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "adding a credential succeeds"
+    assert kdf.watched_derivations == 1, "the matched slot is derived once"
+    assert kdf.derivations == 3, "slots 0 and 1 are tried and the new slot sealed"
+    0
+
 # ============================================================================
 # Change
 # ============================================================================
@@ -326,8 +410,10 @@ fn test_keyslot_add_reuses_a_removed_position() -> i32
 fn test_keyslot_change_replaces_only_its_credential() -> i32
     let volume: Header = three_credential_header()
     var dev: Device = loaded(@volume)
-    let old: Credential = Credential.new(1, "key file bytes")
-    let changed: Header = match keyslot_change(@&dev, @volume, @old,
+    var kdf: Argon2idKdf = Argon2idKdf {}
+    let old: Opened = opened(@volume, "key file bytes")
+    assert old.index() == 1, "the key file opens slot 1"
+    let changed: Header = match keyslot_change(@&kdf, @&dev, @volume, @old,
                                                @slot_template(200, 220),
                                                "new key file bytes")
         Ok(updated) => updated
@@ -354,39 +440,44 @@ fn test_keyslot_change_replaces_only_its_credential() -> i32
     0
 
 [[test]]
-fn test_keyslot_change_refuses_a_wrong_old_credential() -> i32
+fn test_keyslot_change_refuses_an_authorization_whose_slot_was_removed() -> i32
     let volume: Header = three_credential_header()
     var dev: Device = loaded(@volume)
-    let before: i64 = dev.writes
-    let old: Credential = Credential.new(1, "not the key file")
-    match keyslot_change(@&dev, @volume, @old,
-                         @slot_template(200, 220), "new key file bytes")
-        Err(e) =>
-            assert e.message().eq("keyslot authentication failed"), "it must open the slot"
-        Ok(_) =>
-            assert false, "a wrong old credential changes nothing"
-    assert dev.writes == before, "a refused change writes nothing"
-    0
-
-[[test]]
-fn test_keyslot_change_refuses_an_empty_slot() -> i32
-    let volume: Header = three_credential_header()
-    var dev: Device = loaded(@volume)
-    let auth: Credential = Credential.new(0, "disk passphrase")
+    var kdf: Argon2idKdf = Argon2idKdf {}
+    let old: Opened = opened(@volume, "key file bytes")
+    let auth: Opened = opened(@volume, "disk passphrase")
     let removed: Header = match keyslot_remove(@&dev, @volume, @auth, 1)
         Ok(updated) => updated
         Err(_) =>
             assert false, "removing the key file succeeds"
             return 1
     let before: i64 = dev.writes
-    let old: Credential = Credential.new(1, "key file bytes")
-    match keyslot_change(@&dev, @removed, @old,
+    match keyslot_change(@&kdf, @&dev, @removed, @old,
                          @slot_template(200, 220), "new key file bytes")
         Err(e) =>
-            assert e.message().eq("keyslot is empty"), "the record holds no credential"
+            assert e.message().eq("keyslot is empty"), "its slot is gone"
         Ok(_) =>
-            assert false, "an empty slot cannot be changed"
+            assert false, "a removed credential cannot be changed back in"
     assert dev.writes == before, "a refused change writes nothing"
+    0
+
+[[test]]
+fn test_keyslot_change_derives_the_matched_slot_once() -> i32
+    let volume: Header = three_credential_header()
+    var dev: Device = loaded(@volume)
+    var kdf: CountingKdf = watching(@volume, 1)
+    let old: Opened = match credential_open(@&kdf, @volume, "key file bytes")
+        Ok(o) => o
+        Err(_) =>
+            assert false, "the key file opens slot 1"
+            return 1
+    match keyslot_change(@&kdf, @&dev, @volume, @old,
+                         @slot_template(200, 220), "new key file bytes")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "changing the key file succeeds"
+    assert kdf.watched_derivations == 1, "the matched slot is derived once"
+    assert kdf.derivations == 3, "slots 0 and 1 are tried and the new material sealed"
     0
 
 # ============================================================================
@@ -397,7 +488,8 @@ fn test_keyslot_change_refuses_an_empty_slot() -> i32
 fn test_keyslot_remove_keeps_the_other_credentials() -> i32
     let volume: Header = three_credential_header()
     var dev: Device = loaded(@volume)
-    let auth: Credential = Credential.new(2, "recovery code")
+    let auth: Opened = opened(@volume, "recovery code")
+    assert auth.index() == 2, "the recovery code opens slot 2"
     let removed: Header = match keyslot_remove(@&dev, @volume, @auth, 1)
         Ok(updated) => updated
         Err(_) =>
@@ -426,7 +518,7 @@ fn test_keyslot_remove_refuses_the_last_credential() -> i32
                                          "only secret")
     var dev: Device = loaded(@volume)
     let before: i64 = dev.writes
-    let auth: Credential = Credential.new(0, "only secret")
+    let auth: Opened = opened(@volume, "only secret")
     match keyslot_remove(@&dev, @volume, @auth, 0)
         Err(e) =>
             assert e.message().eq("cannot remove the last keyslot"), "a credential must remain"
@@ -439,7 +531,7 @@ fn test_keyslot_remove_refuses_the_last_credential() -> i32
 fn test_keyslot_remove_refuses_an_empty_or_unknown_slot() -> i32
     let volume: Header = three_credential_header()
     var dev: Device = loaded(@volume)
-    let auth: Credential = Credential.new(0, "disk passphrase")
+    let auth: Opened = opened(@volume, "disk passphrase")
     match keyslot_remove(@&dev, @volume, @auth, 5)
         Err(e) =>
             assert e.message().eq("slot index out of range"), "five is not a record"
@@ -450,7 +542,7 @@ fn test_keyslot_remove_refuses_an_empty_or_unknown_slot() -> i32
         Err(_) =>
             assert false, "removing the key file succeeds"
             return 1
-    let recovery: Credential = Credential.new(2, "recovery code")
+    let recovery: Opened = opened(@removed, "recovery code")
     match keyslot_remove(@&dev, @removed, @recovery, 1)
         Err(e) =>
             assert e.message().eq("keyslot is empty"), "the record was already removed"
@@ -459,17 +551,60 @@ fn test_keyslot_remove_refuses_an_empty_or_unknown_slot() -> i32
     0
 
 [[test]]
-fn test_keyslot_remove_refuses_a_wrong_authorizing_credential() -> i32
+fn test_keyslot_remove_refuses_an_authorization_whose_slot_was_changed() -> i32
     let volume: Header = three_credential_header()
     var dev: Device = loaded(@volume)
+    var kdf: Argon2idKdf = Argon2idKdf {}
+    let old: Opened = opened(@volume, "key file bytes")
+    let changed: Header = match keyslot_change(@&kdf, @&dev, @volume, @old,
+                                               @slot_template(200, 220),
+                                               "new key file bytes")
+        Ok(updated) => updated
+        Err(_) =>
+            assert false, "changing the key file succeeds"
+            return 1
     let before: i64 = dev.writes
-    let auth: Credential = Credential.new(0, "not the passphrase")
-    match keyslot_remove(@&dev, @volume, @auth, 1)
+    match keyslot_remove(@&dev, @changed, @old, 2)
         Err(e) =>
-            assert e.message().eq("keyslot authentication failed"), "another credential authorizes"
+            assert e.message().eq("keyslot authentication failed"), "the old key file is revoked"
         Ok(_) =>
-            assert false, "a wrong credential removes nothing"
+            assert false, "a revoked credential's authorization removes nothing"
     assert dev.writes == before, "a refused remove writes nothing"
+    0
+
+[[test]]
+fn test_keyslot_remove_accepts_an_authorization_whose_slot_is_unchanged() -> i32
+    let volume: Header = three_credential_header()
+    var dev: Device = loaded(@volume)
+    let auth: Opened = opened(@volume, "disk passphrase")
+    let removed: Header = match keyslot_remove(@&dev, @volume, @auth, 1)
+        Ok(updated) => updated
+        Err(_) =>
+            assert false, "removing the key file succeeds"
+            return 1
+    match keyslot_remove(@&dev, @removed, @auth, 2)
+        Ok(updated) =>
+            assert updated.live_keyslot_count() == 1, "only the passphrase remains"
+        Err(_) =>
+            assert false, "slot 0 still opens with the same KEK"
+    0
+
+[[test]]
+fn test_keyslot_remove_derives_the_matched_slot_once() -> i32
+    let volume: Header = three_credential_header()
+    var dev: Device = loaded(@volume)
+    var kdf: CountingKdf = watching(@volume, 1)
+    let auth: Opened = match credential_open(@&kdf, @volume, "key file bytes")
+        Ok(o) => o
+        Err(_) =>
+            assert false, "the key file opens slot 1"
+            return 1
+    match keyslot_remove(@&dev, @volume, @auth, 1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "removing the key file succeeds"
+    assert kdf.watched_derivations == 1, "the matched slot is derived once"
+    assert kdf.derivations == 2, "slots 0 and 1 are tried, and removing derives nothing"
     0
 
 # ============================================================================
@@ -831,40 +966,43 @@ fn test_fresh_keyslot_refuses_a_failed_csprng() -> i32
     0
 
 [[test]]
-fn test_credential_slot_finds_the_slot_a_secret_opens() -> i32
+fn test_credential_open_finds_the_slot_a_secret_opens() -> i32
     let volume: Header = three_credential_header()
-    match credential_slot(@volume, "disk passphrase")
-        Ok(index) =>
-            assert index == 0, "the passphrase is in slot 0"
-        Err(_) =>
-            assert false, "the passphrase opens a slot"
-    match credential_slot(@volume, "recovery code")
-        Ok(index) =>
-            assert index == 2, "the recovery code is in slot 2"
-        Err(_) =>
-            assert false, "the recovery code opens a slot"
+    assert opened(@volume, "disk passphrase").index() == 0, "the passphrase is in slot 0"
+    assert opened(@volume, "recovery code").index() == 2, "the recovery code is in slot 2"
     let gap: Header = volume.remove_slot(1).unwrap()
-    match credential_slot(@gap, "recovery code")
-        Ok(index) =>
-            assert index == 2, "an empty record before it is skipped"
-        Err(_) =>
-            assert false, "the recovery code still opens its slot"
+    assert opened(@gap, "recovery code").index() == 2, "an empty record before it is skipped"
     0
 
 [[test]]
-fn test_credential_slot_refuses_a_secret_no_slot_opens() -> i32
+fn test_credential_open_refuses_a_secret_no_slot_opens() -> i32
     let volume: Header = three_credential_header()
-    match credential_slot(@volume, "not any credential")
+    var kdf: Argon2idKdf = Argon2idKdf {}
+    match credential_open(@&kdf, @volume, "not any credential")
         Err(e) =>
             assert e.message().eq("keyslot authentication failed"), "no slot opens"
         Ok(_) =>
-            assert false, "a wrong secret names no slot"
+            assert false, "a wrong secret opens no slot"
     let gap: Header = volume.remove_slot(1).unwrap()
-    match credential_slot(@gap, "key file bytes")
+    match credential_open(@&kdf, @gap, "key file bytes")
         Err(e) =>
             assert e.message().eq("keyslot authentication failed"), "a removed one opens nothing"
         Ok(_) =>
-            assert false, "a removed credential names no slot"
+            assert false, "a removed credential opens no slot"
+    0
+
+[[test]]
+fn test_credential_open_derives_each_live_slot_it_tries_once() -> i32
+    let volume: Header = three_credential_header()
+    let gap: Header = volume.remove_slot(1).unwrap()
+    var kdf: CountingKdf = watching(@gap, 2)
+    match credential_open(@&kdf, @gap, "recovery code")
+        Ok(o) =>
+            assert o.index() == 2, "the recovery code is in slot 2"
+        Err(_) =>
+            assert false, "the recovery code opens its slot"
+    assert kdf.derivations == 2, "slots 0 and 2 are derived; the empty record is skipped"
+    assert kdf.watched_derivations == 1, "the matched slot is derived once"
     0
 
 # ============================================================================
@@ -886,7 +1024,7 @@ fn test_header_backup_brings_back_a_removed_credential() -> i32
     var dev: Device = loaded(@volume)
     var saved: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
     let n: i64 = backed_up(@&dev, @saved)
-    let auth: Credential = Credential.new(0, "disk passphrase")
+    let auth: Opened = opened(@volume, "disk passphrase")
     match keyslot_remove(@&dev, @volume, @auth, 1)
         Ok(_) => pass
         Err(_) =>
